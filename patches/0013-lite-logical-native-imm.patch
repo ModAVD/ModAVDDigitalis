@@ -1,0 +1,214 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 1a15379d..fbd86426 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -4639,6 +4639,107 @@ TEST_F(Arm64LiteTranslateRegionTest, ScaledWordAndPointerArithmeticPreserveNZCV)
+   EXPECT_EQ(state_.cpu.flags, CPUState::kFlagOverflow | CPUState::kFlagCarry);
+ }
+ 
++TEST_F(Arm64LiteTranslateRegionTest, LogicalImmediateNativeAndWideMasks) {
++  // Assembled AArch64 ALU cases: include exact x86 sign-extended immediate
++  // and X-form masks that MUST retain register materialization, plus W-form
++  // masks with bit 31 set (zero-extended results). Exercise all four opcodes.
++  struct MaskCase {
++    uint32_t insn;  // x2/x1 or w2/w1; register fields are varied below.
++    uint64_t mask;
++  };
++  static constexpr MaskCase cases[] = {
++      {0x92405c22, 0x00ffffffULL},
++      {0xb278dc22, 0xffffffffffffff00ULL},
++      {0xd2407822, 0x7fffffffULL},
++      {0xf2618022, 0xffffffff80000000ULL},
++      {0x92407c22, 0x00000000ffffffffULL},
++      {0xb2600022, 0x0000000100000000ULL},
++      {0xd2009c22, 0x00ff00ff00ff00ffULL},
++      {0xf2410022, 0x8000000000000000ULL},
++      {0x12010022, 0x80000000ULL},
++      {0x3200f022, 0x55555555ULL},
++      {0x5201f022, 0xaaaaaaaaULL},
++      {0x721c6c22, 0xfffffff0ULL},
++      {0x92610022, 0x0000000080000000ULL},
++      {0xb270bc22, 0xffffffffffff0000ULL},
++      {0xd2400022, 1ULL},
++      {0xf2401c22, 0xffULL},
++      {0x12007822, 0x7fffffffULL},
++      {0x32040c22, 0xf0000000ULL},
++      {0x52000022, 1ULL},
++      {0x72010022, 0x80000000ULL},
++  };
++  static constexpr uint8_t regs[][2] = {{1, 2}, {1, 1}, {31, 2}, {1, 31}, {31, 31}};
++  static constexpr uint64_t inputs[] = {
++      0ULL, 1ULL, 0x7fffffffULL, 0x80000000ULL, 0xffffffffULL,
++      0x8000000000000000ULL, 0xffffffff7fffffffULL, 0xfedcba9876543210ULL,
++      0xffffffffffffffffULL,
++  };
++  constexpr uint16_t old_flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++  constexpr uint64_t old_sp = 0x1234567800000000ULL;
++  constexpr uint64_t old_x2 = 0xabcdface12345678ULL;
++  for (const auto& c : cases) {
++    bool is_64bit = (c.insn >> 31) != 0;
++    unsigned opcode = (c.insn >> 29) & 3;
++    for (const auto& rn_rd : regs) {
++      uint8_t rn = rn_rd[0];
++      uint8_t rd = rn_rd[1];
++      const uint32_t code[] = {(c.insn & ~0x3ffu) | (uint32_t{rn} << 5) | rd};
++      GuestAddr start = ToGuestAddr(code);
++      GuestAddr end = start + sizeof(code);
++      for (bool mapping : {false, true}) {
++        SCOPED_TRACE(::testing::Message() << c.insn << " rn=" << int(rn)
++                                          << " rd=" << int(rd) << " mapping=" << mapping);
++        MachineCode mc;
++        auto [success, stop] = TryLiteTranslateRegion(start,
++                                                       &mc,
++                                                       {.end_pc = end,
++                                                        .allow_dispatch = false,
++                                                        .enable_reg_mapping = mapping});
++        ASSERT_TRUE(success);
++        ASSERT_EQ(stop, end);
++        auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++        for (auto input : inputs) {
++          SCOPED_TRACE(input);
++          uint64_t src = rn == 31 ? 0 : input;
++          uint64_t expect;
++          switch (opcode) {
++            case 0:
++            case 3:
++              expect = src & c.mask;
++              break;
++            case 1:
++              expect = src | c.mask;
++              break;
++            default:
++              expect = src ^ c.mask;
++              break;
++          }
++          if (!is_64bit) expect &= 0xffffffffULL;
++          uint16_t flags = old_flags;
++          if (opcode == 3) {
++            flags = 0;
++            if (expect == 0) flags |= CPUState::kFlagZero;
++            if (expect >> (is_64bit ? 63 : 31)) flags |= CPUState::kFlagNegative;
++          }
++          state_.cpu.insn_addr = start;
++          state_.cpu.x[1] = input;
++          state_.cpu.x[2] = old_x2;
++          state_.cpu.sp = old_sp;
++          state_.cpu.flags = old_flags;
++          TestingRunGeneratedCode(&state_, host, end);
++          EXPECT_EQ(state_.cpu.insn_addr, end);
++          EXPECT_EQ(state_.cpu.x[1], rd == 1 ? expect : input);
++          EXPECT_EQ(state_.cpu.x[2], rd == 2 ? expect : old_x2);
++          // ANDS Rd=31 is ZR; nonflag logical immediates Rd=31 write SP.
++          EXPECT_EQ(state_.cpu.sp, rd == 31 && opcode != 3 ? expect : old_sp);
++          EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, flags);
++        }
++      }
++    }
++  }
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, AddImmediate) {
+   static const uint32_t code[] = {
+       MovzX(0, 100),      // MOVZ X0, #100
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 9e96fd9b..5de41767 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -87,43 +87,63 @@
+   Register LogicalImm(Decoder::LogicalImmOpcode opcode, bool is_64bit,
+                       Register src, uint64_t imm) {
+     Register res = AllocTempReg();
+-    Register imm_reg = AllocTempReg();
+-    as_.Movq(imm_reg, static_cast<int64_t>(imm));
+-    if (is_64bit) {
+-      as_.Movq(res, src);
+-      switch (opcode) {
+-        case Decoder::LogicalImmOpcode::kAnd:
+-        case Decoder::LogicalImmOpcode::kAnds:
+-          as_.Andq(res, imm_reg);
+-          break;
+-        case Decoder::LogicalImmOpcode::kOrr:
+-          as_.Orq(res, imm_reg);
+-          break;
+-        case Decoder::LogicalImmOpcode::kEor:
+-          as_.Xorq(res, imm_reg);
+-          break;
+-        default:
+-          Undefined();
+-          return no_register;
++    if (!success()) return no_register;
++
++    // x86 logical W-form instructions take the full 32-bit immediate. X-form
++    // immediates are sign-extended from 32 bits; only use them when that gives
++    // exactly the ARM64 mask (including negative sign-extended masks).
++    // This also keeps one more temporary free in register-pressure-heavy
++    // regions.
++    const int32_t imm32 = static_cast<int32_t>(imm);
++    const bool native_imm =
++        !is_64bit || static_cast<uint64_t>(static_cast<int64_t>(imm32)) == imm;
++    auto emit = [&](auto rhs) {
++      if (is_64bit) {
++        as_.Movq(res, src);
++        switch (opcode) {
++          case Decoder::LogicalImmOpcode::kAnd:
++          case Decoder::LogicalImmOpcode::kAnds:
++            as_.Andq(res, rhs);
++            break;
++          case Decoder::LogicalImmOpcode::kOrr:
++            as_.Orq(res, rhs);
++            break;
++          case Decoder::LogicalImmOpcode::kEor:
++            as_.Xorq(res, rhs);
++            break;
++          default:
++            Undefined();
++            return;
++        }
++      } else {
++        as_.Movl(res, src);
++        switch (opcode) {
++          case Decoder::LogicalImmOpcode::kAnd:
++          case Decoder::LogicalImmOpcode::kAnds:
++            as_.Andl(res, rhs);
++            break;
++          case Decoder::LogicalImmOpcode::kOrr:
++            as_.Orl(res, rhs);
++            break;
++          case Decoder::LogicalImmOpcode::kEor:
++            as_.Xorl(res, rhs);
++            break;
++          default:
++            Undefined();
++            return;
++        }
+       }
++    };
++    if (native_imm) {
++      emit(imm32);
+     } else {
+-      as_.Movl(res, src);
+-      switch (opcode) {
+-        case Decoder::LogicalImmOpcode::kAnd:
+-        case Decoder::LogicalImmOpcode::kAnds:
+-          as_.Andl(res, imm_reg);
+-          break;
+-        case Decoder::LogicalImmOpcode::kOrr:
+-          as_.Orl(res, imm_reg);
+-          break;
+-        case Decoder::LogicalImmOpcode::kEor:
+-          as_.Xorl(res, imm_reg);
+-          break;
+-        default:
+-          Undefined();
+-          return no_register;
+-      }
++      Register imm_reg = AllocTempReg();
++      if (!success()) return no_register;
++      as_.Movq(imm_reg, static_cast<int64_t>(imm));
++      emit(imm_reg);
+     }
++    if (!success()) return no_register;
++
+     if (opcode == Decoder::LogicalImmOpcode::kAnds) {
+       // ANDS/TST: x86 AND clears CF and OF, so ARM64 C=0 and V=0 naturally.
+       EmitStoreArmNZCV(/*is_sub=*/false);
