@@ -116,7 +116,7 @@ index 454d72480051e4938836b1b62e588c6373355551..170b3cae354a5d4e2fa2863f07b3094d
          "ShufpsXRegXRegImm",
          "SublRegImm",
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 958fc21d02f3bfc20503821a231132be64249b76..c3277b32ce339ec77aa077f6c873ba49faf83484 100644
+index 958fc21d02f3bfc20503821a231132be64249b76..2d9398aef50d7fb7598275da84a6c3100d1dedff 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 @@ -28,7 +28,6 @@
@@ -353,7 +353,7 @@ index 958fc21d02f3bfc20503821a231132be64249b76..c3277b32ce339ec77aa077f6c873ba49
      FpRegister t = op.VAdd(qd, op.VXor(op.VBytesDown(vn, 4), op.VBytesUp(vm, 12)));
      FpRegister lo = op.VAdd(t, op.VLittleSigma1(op.VBytesDown(vm, 8)));
      SetVRegFull(rd, op.VAdd(lo, op.VLittleSigma1(op.VBytesUp(lo, 8))), /*q=*/true);
-@@ -16590,6 +16738,38 @@ void HeavyOptimizerFrontend::CryptoSha3Reg(uint8_t rd, uint8_t rn, uint8_t rm, u
+@@ -16590,6 +16738,40 @@ void HeavyOptimizerFrontend::CryptoSha3Reg(uint8_t rd, uint8_t rn, uint8_t rm, u
    // SHA256H (100): X = Vd, Y = Vn; SHA256H2 (101): X = Vn, Y = Vd.
    FpRegister xreg = (opcode == 0b100) ? qd : vn;
    FpRegister yreg = (opcode == 0b100) ? vn : qd;
@@ -371,9 +371,11 @@ index 958fc21d02f3bfc20503821a231132be64249b76..c3277b32ce339ec77aa077f6c873ba49
 +    std::optional<VectorMove> move;
 +    if (opcode == 0b100 && rn != rd && rm != rd) move = FindVectorMoveOf(rd);
 +    FpRegister feba = op.SwapLow(yreg, xreg);
-+    if (move) MayReuseShaState(0, move->src, rn);
++    // SHA-1 rounds leave another state, for a single register. So never match two equal ones.
++    const bool may_reuse = move && move->src != rn;
++    if (may_reuse) MayReuseShaState(0, move->src, rn);
 +    FpRegister hgdc = op.SwapHigh(yreg, xreg);
-+    if (move) MayReuseShaState(1, move->src, rn);
++    if (may_reuse) MayReuseShaState(1, move->src, rn);
 +    FpRegister mid = op.TwoRounds(hgdc, feba, vm);
 +    FpRegister last = op.TwoRounds(feba, mid, op.Permute(vm, 0b01'00'11'10));
 +    SetVRegFull(rd, (opcode == 0b100) ? op.SwapHigh(last, mid) : op.SwapLow(last, mid), /*q=*/true);
@@ -392,7 +394,7 @@ index 958fc21d02f3bfc20503821a231132be64249b76..c3277b32ce339ec77aa077f6c873ba49
    Register x0 = op.Lane(xreg, 0), x1 = op.Lane(xreg, 1), x2 = op.Lane(xreg, 2),
             x3 = op.Lane(xreg, 3);
    Register y0 = op.Lane(yreg, 0), y1 = op.Lane(yreg, 1), y2 = op.Lane(yreg, 2),
-@@ -16624,6 +16804,11 @@ void HeavyOptimizerFrontend::CryptoSha2Reg(uint8_t rd, uint8_t rn, uint8_t opcod
+@@ -16624,6 +16806,11 @@ void HeavyOptimizerFrontend::CryptoSha2Reg(uint8_t rd, uint8_t rn, uint8_t opcod
    builder_.GenGetSimd<16>(vn.machine_reg(), GetVRegOffset(rn));
    if (opcode == 0b00) {
      // SHA1H: Sd = ROL(Sn, 30), upper 96 bits zeroed (MOVD zero-extends).
@@ -404,7 +406,7 @@ index 958fc21d02f3bfc20503821a231132be64249b76..c3277b32ce339ec77aa077f6c873ba49
      Register r = op.Rotr(op.Lane(vn, 0), 2);
      FpRegister res = AllocTempSimdReg();
      GenRaw<x86_64::MovdXRegReg>(res.machine_reg(), r);
-@@ -16637,12 +16822,23 @@ void HeavyOptimizerFrontend::CryptoSha2Reg(uint8_t rd, uint8_t rn, uint8_t opcod
+@@ -16637,12 +16824,23 @@ void HeavyOptimizerFrontend::CryptoSha2Reg(uint8_t rd, uint8_t rn, uint8_t opcod
      // r = ROL(d ^ {n1,n2,n3,0}, 1) gives t0..t2 and r3 = ROL(d3, 1). A rotate
      // distributes over XOR, so t3 = r3 ^ ROL(t0, 1): move r0 up to lane 3
      // (zeros elsewhere), rotate it, and XOR it in.
@@ -621,7 +623,7 @@ index bf2c8d8c6dceae1edb45b0edb70c970138528867..1c8598de9276cd8cc18a51b62c26e39e
 +
  }  // namespace berberis
 diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
-index 8a95fb85b25c5948d3f595562b2f2331fa29344b..bc5f7591951d371df0ebc3c11d02bd7b805fb2ee 100644
+index 8a95fb85b25c5948d3f595562b2f2331fa29344b..4197206dafcf5782946f50d428bb0a4cb22b22cb 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
 @@ -69,6 +69,7 @@
@@ -632,7 +634,7 @@ index 8a95fb85b25c5948d3f595562b2f2331fa29344b..bc5f7591951d371df0ebc3c11d02bd7b
  #include "berberis/runtime_primitives/translation_cache.h"
  #include "berberis/test_utils/scoped_exec_region.h"
  #include "berberis/test_utils/testing_run_generated_code.h"
-@@ -3069,4 +3070,117 @@ TEST_F(Arm64HeavyDifferentialFuzz, JumpIntoFusedCondBranchGap) {
+@@ -3069,4 +3070,132 @@ TEST_F(Arm64HeavyDifferentialFuzz, JumpIntoFusedCondBranchGap) {
    EXPECT_GT(compared, 300) << "heavy declined the jump-into-gap regions";
  }
  
@@ -747,6 +749,21 @@ index 8a95fb85b25c5948d3f595562b2f2331fa29344b..bc5f7591951d371df0ebc3c11d02bd7b
 +    }
 +  }
 +  EXPECT_GT(compared, kIters * 9 / 10) << "heavy declined too many crypto regions";
++}
++
++// The state that SHA-1 rounds leave is of no use for SHA-256 rounds on the same register.
++TEST_F(Arm64HeavyDifferentialFuzz, Sha256RoundsAfterSha1Rounds) {
++  Seed(0x5AA1256ULL);
++  static const uint32_t code[] = {
++      0x5E010020,  // sha1c q0, s1, v1.4s
++      0x4EA01C02,  // mov v2.16b, v0.16b
++      0x5E034002,  // sha256h q2, q0, v3.4s
++      0x5E035000,  // sha256h2 q0, q0, v3.4s
++  };
++  std::string desc;
++  EXPECT_EQ(RunDifferential(code, std::size(code), RandomInit(), /*compare_fpsr=*/false, &desc),
++            kMatch)
++      << desc;
 +}
 +
  }  // namespace berberis

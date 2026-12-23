@@ -101,7 +101,7 @@ index 4af3007c83c5720e154ef5400394e7518dd28407..e6a7b53f7f8cb000db53cf7d5a988cfa
      ],
  }
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 846b9f3cce62cc63d3ba7acfc364ac08599b1481..098becd5f542aa919f85fd0937ef00b0f1f0569f 100644
+index 39514cd6559173281121304d95661b60d06ade30..c08c1f82ccfe2c6ebde92f3bce67b6d95d83a908 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 @@ -1865,13 +1865,13 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv

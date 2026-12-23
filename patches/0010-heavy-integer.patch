@@ -3296,7 +3296,7 @@ index 0000000000000000000000000000000000000000..3761690fed46efe12865dda4f3b6efcb
 +
 +#endif  // defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 diff --git a/cpu_emulation/backend/x86_64/insn_folding.cc b/cpu_emulation/backend/x86_64/insn_folding.cc
-index b8199e54f19c64fba338551216cb64dd244a5b6f..92f798e97804f9edaeac25a6280c1ea0a33521ab 100644
+index b8199e54f19c64fba338551216cb64dd244a5b6f..eafc9fbc57e35883751c3c8326d68be026b35a71 100644
 --- a/cpu_emulation/backend/x86_64/insn_folding.cc
 +++ b/cpu_emulation/backend/x86_64/insn_folding.cc
 @@ -26,6 +26,9 @@
@@ -3309,6 +3309,15 @@ index b8199e54f19c64fba338551216cb64dd244a5b6f..92f798e97804f9edaeac25a6280c1ea0
  
  namespace berberis::x86_64 {
  
+@@ -339,7 +342,7 @@ berberis::MachineInsn* InsnFolding::NewInsnFromTwoImmediatesOperation(
+     case kMachineOpShrlRegReg:
+       // In 32 bit shift operations, count operand is masked to size 5 bits.
+       return machine_ir_->NewInsn<MovlRegImm>(insn->RegAt(0),
+-                                              static_cast<uint32_t>(imm1 >> (imm2 % 32)));
++                                              static_cast<uint32_t>(imm1) >> (imm2 % 32));
+     case kMachineOpShrqRegImm:
+     case kMachineOpShrqRegReg:
+       // In 64 bit shift operations, count operand is masked to size 6 bits.
 @@ -1045,9 +1048,16 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldInsn(
      case kMachineOpAddlRegImm:
      case kMachineOpSublRegImm:
@@ -3326,6 +3335,47 @@ index b8199e54f19c64fba338551216cb64dd244a5b6f..92f798e97804f9edaeac25a6280c1ea0
        return TryFoldCountLeadingZeros<true, true>(insn_it, bb);
      case kMachineOpCountLeadingZerosU32:
        return TryFoldCountLeadingZeros<false, false>(insn_it, bb);
+diff --git a/cpu_emulation/backend/x86_64/insn_folding_test.cc b/cpu_emulation/backend/x86_64/insn_folding_test.cc
+index f500dfbcbb248070a126393d8dc8b914463ec681..7dc71466f447c45c3ecfa14740cd5e4a1e81e53b 100644
+--- a/cpu_emulation/backend/x86_64/insn_folding_test.cc
++++ b/cpu_emulation/backend/x86_64/insn_folding_test.cc
+@@ -177,7 +177,7 @@ void TryTwoImmediatesRegImmInsnFolding(uint64_t imm1, int32_t imm2, uint64_t exp
+   MachineReg flags = machine_ir.AllocVReg();
+ 
+   builder.StartBasicBlock(bb);
+-  if (kInsnIs64Bit) {
++  if (kInsnIs64Bit || imm1 != static_cast<uint32_t>(imm1)) {
+     builder.Gen<MovqRegImm>(vreg1, imm1);
+   } else {
+     builder.Gen<MovlRegImm>(vreg1, static_cast<uint32_t>(imm1));
+@@ -214,7 +214,7 @@ void TryTwoImmediatesRegRegInsnFolding(uint64_t imm1, uint64_t imm2, uint64_t ex
+   MachineReg flags = machine_ir.AllocVReg();
+ 
+   builder.StartBasicBlock(bb);
+-  if (kInsnIs64Bit) {
++  if (kInsnIs64Bit || imm1 != static_cast<uint32_t>(imm1)) {
+     builder.Gen<MovqRegImm>(vreg1, imm1);
+     builder.Gen<MovqRegImm>(vreg2, imm2);
+   } else {
+@@ -1354,6 +1354,9 @@ TEST(InsnFoldingTest, FoldTwoImmediatesRegImmInsn32) {
+       imm, static_cast<int32_t>(0xf0f0'f0f0), imm - uint32_t{0xf0f0'f0f0});
+   TryTwoImmediatesRegImmInsnFolding<ShllRegImm, false>(imm, 10, imm << 10);
+   TryTwoImmediatesRegImmInsnFolding<ShrlRegImm, false>(imm, 11, imm >> 11);
++  // A 32-bit shift sees only the low half of a wider constant.
++  TryTwoImmediatesRegImmInsnFolding<ShrlRegImm, false>(
++      uint64_t{0x9abc'def0'0000'0000} | imm, 11, imm >> 11);
+ }
+ 
+ TEST(InsnFoldingTest, FoldTwoImmediatesRegImmInsn64) {
+@@ -1382,6 +1385,8 @@ TEST(InsnFoldingTest, FoldTwoImmediatesRegRegInsn32) {
+   TryTwoImmediatesRegRegInsnFolding<SublRegReg, false>(imm1, imm2, imm1 - imm2);
+   TryTwoImmediatesRegRegInsnFolding<ShllRegReg, false>(imm1, 10, imm1 << 10);
+   TryTwoImmediatesRegRegInsnFolding<ShrlRegReg, false>(imm1, 11, imm1 >> 11);
++  TryTwoImmediatesRegRegInsnFolding<ShrlRegReg, false>(
++      uint64_t{0x9abc'def0'0000'0000} | imm1, 11, imm1 >> 11);
+ }
+ 
+ TEST(InsnFoldingTest, FoldTwoImmediatesRegRegInsn64) {
 diff --git a/cpu_emulation/backend/x86_64/lir_instructions.json b/cpu_emulation/backend/x86_64/lir_instructions.json
 index 170b3cae354a5d4e2fa2863f07b3094db53ce05c..d6199a2095d0b223f12d0cae42416bb5d1f068f8 100644
 --- a/cpu_emulation/backend/x86_64/lir_instructions.json
@@ -4501,7 +4551,7 @@ index e6a7b53f7f8cb000db53cf7d5a988cfa86aba673..9b7c37f082df556d6f99a95cf5dbd063
          "loop_context_tests.cc",
          "memory_ordering_tests.cc",
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 098becd5f542aa919f85fd0937ef00b0f1f0569f..4b6b441eddcf0b82effaeeb6269ff338e23d4b50 100644
+index c08c1f82ccfe2c6ebde92f3bce67b6d95d83a908..35fd302c3eaf1f9c0f5a9b72d452a374b71782ce 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 @@ -823,9 +823,8 @@ void HeavyOptimizerFrontend::CompareAndBranch(bool is_nonzero,
@@ -4947,7 +4997,7 @@ index 098becd5f542aa919f85fd0937ef00b0f1f0569f..4b6b441eddcf0b82effaeeb6269ff338
      default:
        // Any remaining unhandled DP-1Src opcode: fall back to the interpreter.
        UndefinedReturningReg();
-@@ -16890,6 +16812,16 @@ x86_64::MemoryOperand HeavyOptimizerFrontend::RegOffsetAddress(Register base,
+@@ -16892,6 +16814,16 @@ x86_64::MemoryOperand HeavyOptimizerFrontend::RegOffsetAddress(Register base,
    return {.base = ApplyTbi(std::get<0>(Gen<x86_64::LeaqRegOp>(address)))};
  }
  
@@ -4964,7 +5014,7 @@ index 098becd5f542aa919f85fd0937ef00b0f1f0569f..4b6b441eddcf0b82effaeeb6269ff338
  // Emit `src` shifted by a constant amount (LSL/LSR/ASR/ROR) into a fresh
  // register, mirroring lite_translator.h::EmitShift. A 32-bit shift uses the
  // l-suffix forms (which zero-extend the result, matching ARM64 W-write
-@@ -16916,10 +16848,10 @@ Register HeavyOptimizerFrontend::EmitShiftImm(Register src,
+@@ -16918,10 +16850,10 @@ Register HeavyOptimizerFrontend::EmitShiftImm(Register src,
      }
      return dst;
    }
@@ -5032,10 +5082,64 @@ index e10c7a8bd6fe4fc6b8f76b0087411405c438b882..2f1c536094e130bbdc80b9271d3996dc
    // SBFIZ X0, X1, #8, #8 == SBFM X0, X1, #immr=56, #imms=7 (imms < immr).
    // Low 8 bits 0xAB (bit 7 set -> negative), sign-extended then <<8.
 diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
-index bc5f7591951d371df0ebc3c11d02bd7b805fb2ee..28d487046771d43ab87c8d4b5499c4c66d927285 100644
+index 4197206dafcf5782946f50d428bb0a4cb22b22cb..b2ffd5487e25a845992f43922eecbb4300ebf151 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
-@@ -2914,7 +2914,8 @@ TEST_F(Arm64HeavyDifferentialFuzz, FlagSettersAndConsumersRegion) {
+@@ -71,6 +71,7 @@
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/runtime_primitives/platform.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/arm64_wide_constants.h"
+ #include "berberis/test_utils/scoped_exec_region.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+@@ -1027,6 +1028,45 @@ TEST_F(Arm64HeavyDifferentialFuzz, W32AluDirtyUpperHalves) {
+   EXPECT_GT(compared, kIters / 2) << "heavy accepted too few W-form ALU regions";
+ }
+ 
++// 32-bit right shifts of a constant known at translation time (MOVZ/MOVK/MOVN, ADR) with a
++// nonzero upper half: folding them must not shift that half into the W result.
++TEST_F(Arm64HeavyDifferentialFuzz, W32ShiftOfKnown64BitConstant) {
++  const std::vector<uint32_t> kRegions[] = {
++      // movz x0, #0x1234, lsl #32; movk x0, #0x6789, lsl #16; then
++      {0xd2c24680U, 0xf2acf120U, 0x53047c01U},               // lsr w1, w0, #4
++      {0xd2c24680U, 0xf2acf120U, 0x0b401082U},               // add w2, w4, w0, lsr #4
++      {0xd2c24680U, 0xf2acf120U, 0x2b403483U},               // adds w3, w4, w0, lsr #13
++      {0xd2c24680U, 0xf2acf120U, 0x5280008aU, 0x1aca240bU},  // mov w10, #4; lsr w11, w0, w10
++      {0x92800006U, 0x53017cc7U},                            // movn x6, #0; lsr w7, w6, #1
++      // adrp x8, .; add x8, x8, #0x123; lsr w9, w8, #4; eor w9, w9, w8, lsr #9
++      {0x90000008U, 0x91048d08U, 0x53047d09U, 0x4a482529U},
++  };
++  Seed(0x5EEDC057ULL);
++  for (const auto& region : kRegions) {
++    InitState in = RandomInit();
++    std::string desc;
++    EXPECT_EQ(RunDifferential(region.data(), region.size(), in, /*compare_fpsr=*/false, &desc),
++              kMatch)
++        << desc;
++  }
++}
++
++// Every kind of 32-bit operation on such constants.
++TEST_F(Arm64HeavyDifferentialFuzz, W32OpsOnKnown64BitConstants) {
++  Seed(0xC0457A47ULL);
++  const int kIters = 40000 * FuzzScale();
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    const std::vector<uint32_t> code = GenWideConstantRegion([this] { return Rnd(); });
++    std::string desc;
++    const Result result =
++        RunDifferential(code.data(), code.size(), RandomInit(), /*compare_fpsr=*/false, &desc);
++    ASSERT_NE(result, kDiverge) << desc;
++    compared += result == kMatch;
++  }
++  EXPECT_GT(compared, kIters * 9 / 10);
++}
++
+ // Single-instruction AdvSIMD three-same integer, rd aliasing rn/rm sampled.
+ TEST_F(Arm64HeavyDifferentialFuzz, NeonThreeSame) {
+   Seed(0x3A3E5A3E90ABCDEFULL);
+@@ -2914,7 +2954,8 @@ TEST_F(Arm64HeavyDifferentialFuzz, FlagSettersAndConsumersRegion) {
        case 10: return sf31 | 0x1A800400U | (rm << 16) | (cond << 12) | (rn << 5) | rd;  // csinc
        case 11: return sf31 | 0x7A400000U | (rm << 16) | (cond << 12) | (rn << 5) | (Rnd() % 16);  // ccmp
        case 12: return sf31 | 0x1A000000U | (rm << 16) | (rn << 5) | rd;               // adc
@@ -5045,7 +5149,7 @@ index bc5f7591951d371df0ebc3c11d02bd7b805fb2ee..28d487046771d43ab87c8d4b5499c4c6
        default: {
          // B.cond forward, at most to the loop's decrement or the region end.
          int limit = in_loop ? n - 2 : n;
-@@ -2942,7 +2943,9 @@ TEST_F(Arm64HeavyDifferentialFuzz, FlagSettersAndConsumersRegion) {
+@@ -2942,7 +2983,9 @@ TEST_F(Arm64HeavyDifferentialFuzz, FlagSettersAndConsumersRegion) {
      InitState in = RandomInit();
      in.x[9] = 1 + Rnd() % 4;
      std::string desc;
@@ -5056,7 +5160,7 @@ index bc5f7591951d371df0ebc3c11d02bd7b805fb2ee..28d487046771d43ab87c8d4b5499c4c6
      if (r == kDeclined) continue;
      compared++;
      if (r == kDiverge) {
-@@ -2953,6 +2956,141 @@ TEST_F(Arm64HeavyDifferentialFuzz, FlagSettersAndConsumersRegion) {
+@@ -2953,6 +2996,141 @@ TEST_F(Arm64HeavyDifferentialFuzz, FlagSettersAndConsumersRegion) {
    EXPECT_GT(compared, 1000) << "heavy accepted too few flag regions";
  }
  
@@ -5688,3 +5792,166 @@ index 0000000000000000000000000000000000000000..9eae9391122eb5170abe4c7330f98c84
 +}  // namespace
 +
 +}  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+index b83e102bf3acabfc9ba3caa91a798f9ee91186ab..a8657a0c0b4e41066dd598878bf34666a7fbf773 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+@@ -59,6 +59,7 @@
+ 
+ #include <iterator>
+ #include <string>
++#include <vector>
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -68,6 +69,7 @@
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/platform.h"
++#include "berberis/test_utils/arm64_wide_constants.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ namespace berberis {
+@@ -643,6 +645,21 @@ TEST_F(Arm64DifferentialFuzz, IntegerDataProc) {
+   EXPECT_GT(compared, 1000) << "fuzzer compared too few regions to be meaningful";
+ }
+ 
++TEST_F(Arm64DifferentialFuzz, W32OpsOnKnown64BitConstants) {
++  Seed(0xC0457A47ULL);
++  const int kIters = 20000 * FuzzScale();
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    const std::vector<uint32_t> code = GenWideConstantRegion([this] { return Rnd(); });
++    std::string desc;
++    const Result result =
++        RunDifferential(code.data(), code.size(), RandomInit(), /*compare_fpsr=*/false, &desc);
++    ASSERT_NE(result, kDiverge) << desc;
++    compared += result == kMatch;
++  }
++  EXPECT_GT(compared, kIters * 9 / 10);
++}
++
+ TEST_F(Arm64DifferentialFuzz, NzcvInHostFlags) {
+   Seed(0x2BADF1A65C0DE5EDULL);
+   static const uint64_t kFp[] = {
+diff --git a/test_utils/include/berberis/test_utils/arm64_wide_constants.h b/test_utils/include/berberis/test_utils/arm64_wide_constants.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7be75dd30f372f9f4c1cbff7b28b683a3b1854aa
+--- /dev/null
++++ b/test_utils/include/berberis/test_utils/arm64_wide_constants.h
+@@ -0,0 +1,115 @@
++/*
++ * Copyright (C) 2026 utzcoz
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_TEST_UTILS_ARM64_WIDE_CONSTANTS_H_
++#define BERBERIS_TEST_UTILS_ARM64_WIDE_CONSTANTS_H_
++
++#include <cstdint>
++#include <vector>
++
++namespace berberis {
++
++// Code that computes in W registers, or with extended ones, from constants the translator knows
++// and that have bits above 31: the upper half must not get into any result. X2 and X3 hold the
++// constants, X4-X9 the results. rnd() returns random numbers of at least 31 bits.
++template <typename Rnd>
++std::vector<uint32_t> GenWideConstantRegion(Rnd rnd) {
++  std::vector<uint32_t> code;
++  auto bits = [&](int n) { return static_cast<uint32_t>(rnd() & ((uint64_t{1} << n) - 1)); };
++  auto pick = [&](auto... options) {
++    const uint32_t values[] = {static_cast<uint32_t>(options)...};
++    return values[rnd() % sizeof...(options)];
++  };
++  for (uint32_t rd : {2, 3}) {
++    switch (rnd() % 4) {
++      case 0:  // ADR, ADRP
++        code.push_back(pick(0x10000000, 0x90000000) | bits(2) << 29 | bits(18) << 5 | rd);
++        break;
++      case 1:  // MOVN
++        code.push_back(0x92800000 | bits(2) << 21 | bits(16) << 5 | rd);
++        break;
++      default:  // MOVZ, MOVK
++        code.push_back(0xD2800000 | bits(2) << 21 | bits(16) << 5 | rd);
++        for (uint32_t i = 1 + rnd() % 3; i > 0; i--) {
++          code.push_back(0xF2800000 | bits(2) << 21 | bits(16) << 5 | rd);
++        }
++        break;
++    }
++  }
++  for (uint32_t i = 1 + rnd() % 5; i > 0; i--) {
++    const uint32_t rd = 4 + rnd() % 6;
++    // Mostly the constants, or a result, which can be a known constant as well.
++    const uint32_t rn = pick(2, 2, 3, rd, 4 + rnd() % 6) << 5;
++    const uint32_t rm = pick(2, 3, 3, 4 + rnd() % 6) << 16;
++    const uint32_t rdnm = rd | rn | rm;
++    const uint32_t amount = bits(5) << 10;
++    switch (rnd() % 16) {
++      case 0:  // ADD, ADDS, SUB, SUBS (shifted register)
++        code.push_back(0x0B000000 | bits(2) << 29 | pick(0, 1, 2) << 22 | amount | rdnm);
++        break;
++      case 1:  // AND, BIC, ORR, ORN, EOR, EON, ANDS, BICS (shifted register)
++        code.push_back(0x0A000000 | bits(2) << 29 | bits(3) << 21 | amount | rdnm);
++        break;
++      case 2:  // ADD, ADDS, SUB, SUBS (extended register), W and X
++        code.push_back(0x0B200000 | bits(3) << 29 | bits(3) << 13 | pick(0, 1, 2, 3, 4) << 10 |
++                       rdnm);
++        break;
++      case 3:  // ADD, ADDS, SUB, SUBS (immediate)
++        code.push_back(0x11000000 | bits(2) << 29 | bits(13) << 10 | rd | rn);
++        break;
++      case 4:  // AND, ORR, EOR, ANDS (immediate)
++        code.push_back(0x12000000 | bits(2) << 29 | bits(5) << 16 | rnd() % 31 << 10 | rd | rn);
++        break;
++      case 5:
++      case 6:  // SBFM, BFM, UBFM: the shifts, extensions and field moves
++        code.push_back(pick(0x13000000, 0x33000000, 0x53000000) | bits(5) << 16 | amount | rd |
++                       rn);
++        break;
++      case 7:  // SXTB, SXTH, SXTW, SBFIZ, UBFIZ and the like of a W field into X
++        code.push_back(pick(0x93400000, 0xD3400000) | bits(6) << 16 | amount | rd | rn);
++        break;
++      case 8:  // EXTR, ROR
++        code.push_back(0x13800000 | amount | rdnm);
++        break;
++      case 9:  // UDIV, SDIV, LSLV, LSRV, ASRV, RORV
++        code.push_back(0x1AC00000 | pick(2, 3, 8, 9, 10, 11) << 10 | rdnm);
++        break;
++      case 10:  // RBIT, REV16, REV, CLZ, CLS
++        code.push_back(0x5AC00000 | pick(0, 1, 2, 4, 5) << 10 | rd | rn);
++        break;
++      case 11:  // MADD, MSUB
++        code.push_back(0x1B000000 | bits(1) << 15 | pick(2, 3, 31) << 10 | rdnm);
++        break;
++      case 12:  // SMADDL, SMSUBL, UMADDL, UMSUBL
++        code.push_back(pick(0x9B200000, 0x9BA00000) | bits(1) << 15 | pick(2, 3, 31) << 10 | rdnm);
++        break;
++      case 13:  // CSEL, CSINC, CSINV, CSNEG
++        code.push_back(0x1A800000 | bits(1) << 30 | bits(4) << 12 | bits(1) << 10 | rdnm);
++        break;
++      case 14:  // CCMN, CCMP (register, immediate)
++        code.push_back(pick(0x3A400000, 0x7A400000) | rm | bits(5) << 11 | rn | bits(4));
++        break;
++      case 15:  // ADC, ADCS, SBC, SBCS
++        code.push_back(0x1A000000 | bits(2) << 29 | rdnm);
++        break;
++    }
++  }
++  return code;
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_TEST_UTILS_ARM64_WIDE_CONSTANTS_H_
