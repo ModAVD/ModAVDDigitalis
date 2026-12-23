@@ -385,7 +385,7 @@
 +  auto [end, success, count] = HeavyOptimizeRegion(start, &mc,
 +      {.max_number_of_instructions = 1});
 +  ASSERT_TRUE(success);
-+  ASSERT_EQ(count, 1);
++  ASSERT_EQ(count, 1u);
 +  bool found = false;
 +  for (uint32_t i = 0; i + 5 < mc.code_offset(); ++i) {
 +    const uint8_t* p = mc.AddrAs<uint8_t>(i);
