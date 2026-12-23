@@ -408,7 +408,7 @@ index 637d98bbb460fdbd7f039f9ad126ae4ef681a4d4..a955ff8c250e384c3a97ce697ddc3b06
  #endif  // BERBERIS_GUEST_OS_PRIMITIVES_GUEST_THREAD_MANAGER_IMPL_H_
 \ No newline at end of file
 diff --git a/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread.h b/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread.h
-index ab0301750e2c75a7964556007a37678da213ee6b..b2bd6b41a0a5c0682bf1087b86c5bbd55b94f63d 100644
+index ab0301750e2c75a7964556007a37678da213ee6b..a19fd56240d1b645464f18fc21421637c7f946a7 100644
 --- a/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread.h
 +++ b/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread.h
 @@ -87,6 +87,9 @@ class GuestThread {
@@ -421,14 +421,18 @@ index ab0301750e2c75a7964556007a37678da213ee6b..b2bd6b41a0a5c0682bf1087b86c5bbd5
    // endregion
  
    void ProcessPendingSignals();
-@@ -158,6 +161,7 @@ class GuestThread {
-   bool own_host_pthread_record_ = false;
-   bool joinable_guest_pthread_ = false;
-   uint8_t pthread_key_dtor_rounds_ = 0;
-+  void* last_jni_env_ = nullptr;
-   // endregion
-   GuestAddr scs_base_ = {};
+@@ -174,6 +177,11 @@ class GuestThread {
  
+   void* sig_alt_stack_ = nullptr;
+   size_t sig_alt_stack_size_ = 0;
++
++  // region digitalis
++  // At the end: the proxy libraries read the members above.
++  void* last_jni_env_ = nullptr;
++  // endregion
+ };
+ 
+ using GuestThreadExitListenerFn = void (*)(pid_t);
 diff --git a/jni/jni_trampolines.cc b/jni/jni_trampolines.cc
 index ed8a793eb124db9d6064792bcd0e33c1e1480e79..2c8d8100928b1f170f2e3b1f9f041582bbe07305 100644
 --- a/jni/jni_trampolines.cc

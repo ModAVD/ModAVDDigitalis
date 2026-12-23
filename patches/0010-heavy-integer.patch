@@ -4501,7 +4501,7 @@ index e6a7b53f7f8cb000db53cf7d5a988cfa86aba673..9b7c37f082df556d6f99a95cf5dbd063
          "loop_context_tests.cc",
          "memory_ordering_tests.cc",
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 098becd5f542aa919f85fd0937ef00b0f1f0569f..e5dd9e481a3bdabab1baefaab7a8f12651830b01 100644
+index 098becd5f542aa919f85fd0937ef00b0f1f0569f..4b6b441eddcf0b82effaeeb6269ff338e23d4b50 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 @@ -823,9 +823,8 @@ void HeavyOptimizerFrontend::CompareAndBranch(bool is_nonzero,
@@ -4947,7 +4947,24 @@ index 098becd5f542aa919f85fd0937ef00b0f1f0569f..e5dd9e481a3bdabab1baefaab7a8f126
      default:
        // Any remaining unhandled DP-1Src opcode: fall back to the interpreter.
        UndefinedReturningReg();
-@@ -16916,10 +16838,10 @@ Register HeavyOptimizerFrontend::EmitShiftImm(Register src,
+@@ -16890,6 +16812,16 @@ x86_64::MemoryOperand HeavyOptimizerFrontend::RegOffsetAddress(Register base,
+   return {.base = ApplyTbi(std::get<0>(Gen<x86_64::LeaqRegOp>(address)))};
+ }
+ 
++Register HeavyOptimizerFrontend::EmitLeaBaseIndex(Register base,
++                                                  Register index,
++                                                  uint8_t shift_amount) {
++  CHECK_LE(shift_amount, 3);
++  return std::get<0>(Gen<x86_64::LeaqRegOp>(x86_64::MemoryOperand{
++      .base = base,
++      .index = index,
++      .scale = static_cast<x86_64::Assembler::ScaleFactor>(shift_amount)}));
++}
++
+ // Emit `src` shifted by a constant amount (LSL/LSR/ASR/ROR) into a fresh
+ // register, mirroring lite_translator.h::EmitShift. A 32-bit shift uses the
+ // l-suffix forms (which zero-extend the result, matching ARM64 W-write
+@@ -16916,10 +16848,10 @@ Register HeavyOptimizerFrontend::EmitShiftImm(Register src,
      }
      return dst;
    }
@@ -4960,6 +4977,19 @@ index 098becd5f542aa919f85fd0937ef00b0f1f0569f..e5dd9e481a3bdabab1baefaab7a8f126
    int8_t amt = static_cast<int8_t>(shift_amount);
    switch (shift_type) {
      case Decoder::ShiftType::kLsl:
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 900886bb5f42e12b6762372328e2f2fa4e564265..d12a3349dad6cf02ab425461e0217f4d8ff80872 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -890,6 +890,8 @@ class HeavyOptimizerFrontend {
+                                                        Register offset_reg,
+                                                        uint8_t extend_type,
+                                                        uint8_t shift_amount);
++  // base + (index << shift_amount) in one LEA, for shifts of up to 3.
++  [[nodiscard]] Register EmitLeaBaseIndex(Register base, Register index, uint8_t shift_amount);
+ 
+   [[nodiscard]] Register EmitShiftImm(Register src,
+                                       Decoder::ShiftType shift_type,
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 index e10c7a8bd6fe4fc6b8f76b0087411405c438b882..2f1c536094e130bbdc80b9271d3996dc634c4224 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc

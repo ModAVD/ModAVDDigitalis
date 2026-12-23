@@ -1623,7 +1623,7 @@ index 0ad7d2a94b16bd93d15d5d4824b57213367f0d6c..9aa9c3c6842a42340e6dc35e62124f8f
  udiv 128 128 128
  udot 128 128 128
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index e5dd9e481a3bdabab1baefaab7a8f12651830b01..b81b3676e12d1e86fe6269023978f8573df91dc2 100644
+index 4b6b441eddcf0b82effaeeb6269ff338e23d4b50..b81b3676e12d1e86fe6269023978f8573df91dc2 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 @@ -28,6 +28,8 @@
@@ -4162,24 +4162,7 @@ index e5dd9e481a3bdabab1baefaab7a8f12651830b01..b81b3676e12d1e86fe6269023978f857
      case Decoder::AdvSimdShiftImmOpcode::kShl:
      case Decoder::AdvSimdShiftImmOpcode::kUshr:
      case Decoder::AdvSimdShiftImmOpcode::kSshr: {
-@@ -16812,6 +17100,16 @@ x86_64::MemoryOperand HeavyOptimizerFrontend::RegOffsetAddress(Register base,
-   return {.base = ApplyTbi(std::get<0>(Gen<x86_64::LeaqRegOp>(address)))};
- }
- 
-+Register HeavyOptimizerFrontend::EmitLeaBaseIndex(Register base,
-+                                                  Register index,
-+                                                  uint8_t shift_amount) {
-+  CHECK_LE(shift_amount, 3);
-+  return std::get<0>(Gen<x86_64::LeaqRegOp>(x86_64::MemoryOperand{
-+      .base = base,
-+      .index = index,
-+      .scale = static_cast<x86_64::Assembler::ScaleFactor>(shift_amount)}));
-+}
-+
- // Emit `src` shifted by a constant amount (LSL/LSR/ASR/ROR) into a fresh
- // register, mirroring lite_translator.h::EmitShift. A 32-bit shift uses the
- // l-suffix forms (which zero-extend the result, matching ARM64 W-write
-@@ -16873,13 +17171,20 @@ void HeavyOptimizerFrontend::SetVRegScalar(uint8_t reg, FpRegister value, bool i
+@@ -16883,13 +17171,20 @@ void HeavyOptimizerFrontend::SetVRegScalar(uint8_t reg, FpRegister value, bool i
      return;
    }
    const int32_t off = GetVRegOffset(reg);
@@ -4205,7 +4188,7 @@ index e5dd9e481a3bdabab1baefaab7a8f12651830b01..b81b3676e12d1e86fe6269023978f857
  }
  
  // Write a scalar value held in a GP register (low 4 bytes for S, low 8 for D)
-@@ -17001,99 +17306,221 @@ Register HeavyOptimizerFrontend::TestNaNMask(SimdReg nan_mask, int bytes) {
+@@ -17011,99 +17306,221 @@ Register HeavyOptimizerFrontend::TestNaNMask(SimdReg nan_mask, int bytes) {
    return std::get<0>(Gen<x86_64::TestqRegReg>(low, low));
  }
  
@@ -4485,7 +4468,7 @@ index e5dd9e481a3bdabab1baefaab7a8f12651830b01..b81b3676e12d1e86fe6269023978f857
  }
  
  void HeavyOptimizerFrontend::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args) {
-@@ -17102,20 +17529,21 @@ void HeavyOptimizerFrontend::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArg
+@@ -17112,20 +17529,21 @@ void HeavyOptimizerFrontend::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArg
    const bool min_max = op == O::kFmaxV || op == O::kFminV || op == O::kFmaxnmV ||
                         op == O::kFminnmV || op == O::kFmaxpV || op == O::kFminpV ||
                         op == O::kFmaxnmpV || op == O::kFminnmpV;
@@ -4513,7 +4496,7 @@ index e5dd9e481a3bdabab1baefaab7a8f12651830b01..b81b3676e12d1e86fe6269023978f857
  }
  
  void HeavyOptimizerFrontend::AdvSimdScalarPairwise(const Decoder::AdvSimdScalarPairwiseArgs& args) {
-@@ -17123,7 +17551,7 @@ void HeavyOptimizerFrontend::AdvSimdScalarPairwise(const Decoder::AdvSimdScalarP
+@@ -17133,7 +17551,7 @@ void HeavyOptimizerFrontend::AdvSimdScalarPairwise(const Decoder::AdvSimdScalarP
    if (args.opcode == O::kAddp || args.opcode == O::kFaddpScalar || args.is_fp16) {
      return AdvSimdScalarPairwiseLowering(args);
    }
@@ -4523,7 +4506,7 @@ index e5dd9e481a3bdabab1baefaab7a8f12651830b01..b81b3676e12d1e86fe6269023978f857
  }
  
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
-index 900886bb5f42e12b6762372328e2f2fa4e564265..c664d53c9a1c1973aa8accd4dd7ea10e8e3394e7 100644
+index d12a3349dad6cf02ab425461e0217f4d8ff80872..c664d53c9a1c1973aa8accd4dd7ea10e8e3394e7 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
 @@ -117,7 +117,9 @@ class HeavyOptimizerFrontend {
@@ -4565,16 +4548,7 @@ index 900886bb5f42e12b6762372328e2f2fa4e564265..c664d53c9a1c1973aa8accd4dd7ea10e
    // FCVTZS (op 000) / FCVTZU (op 001), truncating (rmode == 11): FP -> integer
    // via x86 CVTT{SS,SD}2SI plus the ARM by-sign saturation / NaN fix-up ladder.
    // BB-split lowering (a shared `result` GP vreg merged via Copy). Mirrors
-@@ -890,6 +894,8 @@ class HeavyOptimizerFrontend {
-                                                        Register offset_reg,
-                                                        uint8_t extend_type,
-                                                        uint8_t shift_amount);
-+  // base + (index << shift_amount) in one LEA, for shifts of up to 3.
-+  [[nodiscard]] Register EmitLeaBaseIndex(Register base, Register index, uint8_t shift_amount);
- 
-   [[nodiscard]] Register EmitShiftImm(Register src,
-                                       Decoder::ShiftType shift_type,
-@@ -949,6 +955,12 @@ class HeavyOptimizerFrontend {
+@@ -951,6 +955,12 @@ class HeavyOptimizerFrontend {
                                             bool is_nm,
                                             bool is_double);
  
@@ -4587,7 +4561,7 @@ index 900886bb5f42e12b6762372328e2f2fa4e564265..c664d53c9a1c1973aa8accd4dd7ea10e
    // Widen the FP16 lanes of the 16-byte guest V slot at `voff` to FP32 for a heavy
    // vector FP16 op. The low 4 halves (lanes 0..3) land as 4 FP32 in `*lo`; for q (.8H)
    // the high 4 halves (lanes 4..7) land as 4 FP32 in `*hi` (PSRLDQ 8 brings them down
-@@ -1021,6 +1033,8 @@ class HeavyOptimizerFrontend {
+@@ -1023,6 +1033,8 @@ class HeavyOptimizerFrontend {
    [[nodiscard]] FpRegister EmitFpPairwiseMinMaxF32Packed(FpRegister xa, FpRegister xb,
                                                           bool is_max, bool is_nm);
  
@@ -4596,7 +4570,7 @@ index 900886bb5f42e12b6762372328e2f2fa4e564265..c664d53c9a1c1973aa8accd4dd7ea10e
    void SetVRegScalar(uint8_t reg, FpRegister value, bool is_double);
  
    void SetVRegScalarFromGp(uint8_t reg, Register value, bool is_double);
-@@ -1095,13 +1109,6 @@ class HeavyOptimizerFrontend {
+@@ -1097,13 +1109,6 @@ class HeavyOptimizerFrontend {
    static __uint128_t ExpandSimdModifiedImmJit(uint8_t op, uint8_t cmode, uint8_t abc,
                                                uint8_t defgh, bool q);
  
@@ -4610,7 +4584,7 @@ index 900886bb5f42e12b6762372328e2f2fa4e564265..c664d53c9a1c1973aa8accd4dd7ea10e
    // Emit a conditional branch to then_bb when `cond` is met, else_bb otherwise,
    // by testing the NZCV word directly (no 0/1 predicate is built).
    void EmitCondBranch(Decoder::Condition cond,
-@@ -1153,16 +1160,43 @@ class HeavyOptimizerFrontend {
+@@ -1155,16 +1160,43 @@ class HeavyOptimizerFrontend {
      Decoder::Condition cond;
      MachineInsnList::iterator predicate;
      MachineInsnList::iterator cmov;
@@ -4661,7 +4635,7 @@ index 900886bb5f42e12b6762372328e2f2fa4e564265..c664d53c9a1c1973aa8accd4dd7ea10e
  
    [[nodiscard]] Register AllocTempReg() { return builder_.ir()->AllocVReg(); }
    [[nodiscard]] SimdReg AllocTempSimdReg() { return SimdReg{builder_.ir()->AllocVReg()}; }
-@@ -1180,11 +1214,45 @@ class HeavyOptimizerFrontend {
+@@ -1182,11 +1214,45 @@ class HeavyOptimizerFrontend {
    void GenJump(GuestAddr target);
    void ExitGeneratedCode(GuestAddr target);
  
@@ -4711,7 +4685,7 @@ index 900886bb5f42e12b6762372328e2f2fa4e564265..c664d53c9a1c1973aa8accd4dd7ea10e
    // Flags of a test that is non-zero when one of the low `bytes` bytes of nan_mask is set.
    Register TestNaNMask(SimdReg nan_mask, int bytes);
    void ExitRegionIndirect(Register target);
-@@ -1235,6 +1303,8 @@ class HeavyOptimizerFrontend {
+@@ -1237,6 +1303,8 @@ class HeavyOptimizerFrontend {
    ArenaVector<ShaReuse> sha_reuses_;
    // Instructions that rely on the ones before them (see AesRound). A jump to one exits the region.
    ArenaSet<GuestAddr> no_entry_;
