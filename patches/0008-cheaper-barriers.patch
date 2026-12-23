@@ -1,0 +1,513 @@
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index e707de6b78e1491d3b611168f23beea9b9fcfd79..3c393b588a66a3dc27450789148d696ff35195ee 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -244,6 +244,11 @@ const char* GetProfilingConfig() {
+   return var.get();
+ }
+ 
++bool AreMfenceBarriersForced() {
++  static ConfigStr var("BERBERIS_MFENCE_BARRIERS", "berberis.mfence_barriers");
++  return var.get() != nullptr && var.get()[0] == '1';
++}
++
+ uintptr_t GetEntryPointOverride() {
+   static ConfigStr var("BERBERIS_ENTRY_POINT", "berberis.entry_point");
+   static uintptr_t entry_point = ParseAddr(var.get());
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index b36cf4c5d26fbf1d7c2f5587b2bdfd85c2e9a588..897354990b351a11b5dba67d6d27e0f7d74911dc 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -46,6 +46,9 @@ const char* GetTracingConfig();
+ const char* GetTranslationModeConfig();
+ 
+ const char* GetProfilingConfig();
++// Lower every guest barrier that needs a host fence to MFENCE (see StoreLoadFence of the
++// translators). For diagnosis.
++bool AreMfenceBarriersForced();
+ 
+ uintptr_t GetEntryPointOverride();
+ 
+diff --git a/cpu_emulation/decoder/arm64_test/decoder_test.cc b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+index cb9f369341c2511667b5f91bd35dad2aca06a7c5..8567b43641c9278719f1e5ee2ca79e08de13f21e 100644
+--- a/cpu_emulation/decoder/arm64_test/decoder_test.cc
++++ b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+@@ -280,7 +280,7 @@ class Recorder {
+   void DataProc2Src(const Decoder::DataProc2SrcArgs&) { name = "DataProc2Src"; }
+   void DataProc3Src(const Decoder::DataProc3SrcArgs&) { name = "DataProc3Src"; }
+   void Nop() { name = "Nop"; }
+-  void DataMemoryBarrier() { name = "DataMemoryBarrier"; }
++  void DataMemoryBarrier(bool) { name = "DataMemoryBarrier"; }
+   void IcIvau(uint8_t) { name = "IcIvau"; }
+   void MteDataProc(const Decoder::MteDataProcArgs&) { name = "MteDataProc"; }
+   void MteLoadStore(const Decoder::MteLoadStoreArgs&) { name = "MteLoadStore"; }
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+index 705f1fac244a506a04c33378896dbf86928b307a..e7d6009620728a1d3f27600dfda6e875d406f6dc 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+@@ -2421,12 +2421,17 @@ class Decoder {
+         // x86_64 TSO provides StoreStore, LoadLoad and LoadStore ordering for
+         // free, but NOT StoreLoad. A full DMB/DSB (CRm option type 0b11=full or
+         // 0b00=reserved-treated-as-full: SY/ISH/NSH/OSH) is a FULL barrier that
+-        // DOES order a prior store before a later load, so it must lower to an
+-        // MFENCE — NOP-ing it drops StoreLoad ordering and breaks sequentially
++        // DOES order a prior store before a later load, so it must lower to a
++        // fence — NOP-ing it drops StoreLoad ordering and breaks sequentially
+         // consistent guest code (flaky lock-free / seqlock corruption). The
+         // store-only (CRm type 0b10, *ST) and load-only (0b01, *LD) variants
+         // need only orderings x86 already gives, so they stay NOPs.
+         //
++        // DMB ISH/NSH order accesses as seen by coherent CPUs, for which a LOCKed
++        // instruction is enough. DSB and DMB SY/OSH also address other observers
++        // (a GPU reading a write-combining mapping), where Intel does not promise
++        // that a LOCKed instruction waits for earlier loads; those keep MFENCE.
++        //
+         // ISB needs no DATA fence (guest code patching is handled via IC IVAU /
+         // the translator's own cache invalidation, not guest ISB). CLREX clears
+         // the LL/SC monitor, which we model as cmpxchg, and SB/TSB are
+@@ -2435,7 +2440,8 @@ class Decoder {
+         const bool is_dsb = (op2 == 0b100);
+         const uint8_t barrier_type = crm & 0b11;  // 11=full, 00=reserved(full), 10=ST, 01=LD
+         if ((is_dmb || is_dsb) && (barrier_type == 0b11 || barrier_type == 0b00)) {
+-          insn_consumer_->DataMemoryBarrier();
++          const bool cpus_only = is_dmb && (crm == 0b1011 || crm == 0b0111);
++          insn_consumer_->DataMemoryBarrier(cpus_only);
+         } else {
+           insn_consumer_->Nop();
+         }
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index 1d6f79a51ea866f86ed1063f43919279e20494f5..897c919bd1a5ebfdd4ff5a259d9736b9d4bf4ff9 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -349,7 +349,7 @@ class SemanticsPlayer {
+   void Nop() { listener_->Nop(); }
+ 
+   // DMB/DSB full barrier (SY/ISH/...): a StoreLoad fence the host must honor.
+-  void DataMemoryBarrier() { listener_->DataMemoryBarrier(); }
++  void DataMemoryBarrier(bool cpus_only) { listener_->DataMemoryBarrier(cpus_only); }
+ 
+   // IC IVAU, Xt — invalidate the translation cache for the modified code line.
+   void IcIvau(uint8_t rt) { listener_->IcIvau(rt); }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 4af3007c83c5720e154ef5400394e7518dd28407..e6a7b53f7f8cb000db53cf7d5a988cfa86aba673 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -88,6 +88,7 @@ cc_test_library {
+         "heavy_differential_fuzz_tests.cc",
+         "heavy_memory_differential_fuzz_tests.cc",
+         "loop_context_tests.cc",
++        "memory_ordering_tests.cc",
+         "tier_coverage_test.cc",
+     ],
+ }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 846b9f3cce62cc63d3ba7acfc364ac08599b1481..098becd5f542aa919f85fd0937ef00b0f1f0569f 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -1865,13 +1865,13 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+     case Decoder::AtomicOp::kStlr: {
+       // Store-release: x86-TSO gives release ordering for free, but ARM STLR is
+       // sequentially consistent (RCsc) and also orders the store before later
+-      // loads. x86 permits StoreLoad reordering, so emit MFENCE after the store.
++      // LDARs. x86 permits StoreLoad reordering, so emit a fence after the store.
+       Register data = (args.rt != 31) ? GetReg(args.rt) : GetImm(0);
+       if (!success()) {
+         return;
+       }
+       Store(lss, base, 0, data);
+-      GenRaw<x86_64::Mfence>();
++      StoreLoadFence();
+       return;
+     }
+ 
+@@ -2631,9 +2631,23 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+   }
+ }
+ 
+-void HeavyOptimizerFrontend::DataMemoryBarrier() {
+-  // Full DMB/DSB -> MFENCE: recover the StoreLoad ordering x86 TSO omits.
+-  GenRaw<x86_64::Mfence>();
++void HeavyOptimizerFrontend::DataMemoryBarrier(bool cpus_only) {
++  // Full DMB/DSB: recover the StoreLoad ordering x86 TSO omits.
++  if (cpus_only) {
++    StoreLoadFence();
++  } else {
++    GenRaw<x86_64::Mfence>();
++  }
++}
++
++void HeavyOptimizerFrontend::StoreLoadFence() {
++  if (AreMfenceBarriersForced()) {
++    GenRaw<x86_64::Mfence>();
++    return;
++  }
++  // Implicitly LOCKed: a full barrier for write-back memory, cheaper than MFENCE. The word is in
++  // the red zone below the spill slots.
++  Gen<x86_64::XchglRegOp>(GetImm(0), {.base = x86_64::kMachineRegRSP, .disp = -8});
+ }
+ 
+ void HeavyOptimizerFrontend::RecordBail(BailReason reason) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index ce8b9df5b4ed29abde6fa35b85a4a0706653176f..900886bb5f42e12b6762372328e2f2fa4e564265 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -193,9 +193,9 @@ class HeavyOptimizerFrontend {
+   void Undefined(BailReason reason = BailReason::kUnimplemented);
+   void Nop() {}
+ 
+-  // DMB/DSB full barrier: lowers to MFENCE (x86 TSO lacks StoreLoad ordering).
++  // DMB/DSB full barrier: lowers to a fence (x86 TSO lacks StoreLoad ordering).
+   // The store-only/load-only barrier variants are NOPed in the decoder.
+-  void DataMemoryBarrier();
++  void DataMemoryBarrier(bool cpus_only);
+ 
+   //
+   // Immediate-form data processing.
+@@ -697,6 +697,9 @@ class HeavyOptimizerFrontend {
+   // sites. Called from Undefined() only when Tracing::IsOn().
+   void RecordBail(BailReason reason);
+ 
++  // Orders everything before it ahead of every later load.
++  void StoreLoadFence();
++
+   // ThreadState offsets (computed directly; arm64 guest_state has no
+   // GetThreadStateRegOffset helper like riscv64).
+   static int32_t GetThreadStateRegOffset(uint8_t reg);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/memory_ordering_tests.cc b/cpu_emulation/heavy_optimizer/arm64/memory_ordering_tests.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5b3002116ff3d7385a40fda6526e4c611a5c1ad
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/memory_ordering_tests.cc
+@@ -0,0 +1,185 @@
++// Guest store-to-load ordering, the one ordering x86 does not give for free, in both tiers: which
++// instructions emit which fence, and a two-thread litmus test that the fence is enough.
++
++#include "gtest/gtest.h"
++
++#include <atomic>
++#include <cstdint>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/scoped_exec_region.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kStlrX0X1 = 0xc89ffc20;   // stlr x0, [x1]
++constexpr uint32_t kStlrW0X1 = 0x889ffc20;   // stlr w0, [x1]
++constexpr uint32_t kStlrbW0X1 = 0x089ffc20;  // stlrb w0, [x1]
++constexpr uint32_t kLdarX3X2 = 0xc8dffc43;   // ldar x3, [x2]
++constexpr uint32_t kStrX0X1 = 0xf9000020;    // str x0, [x1]
++constexpr uint32_t kLdrX3X2 = 0xf9400043;    // ldr x3, [x2]
++constexpr uint32_t kDmbSy = 0xd5033fbf;
++constexpr uint32_t kDmbIsh = 0xd5033bbf;
++constexpr uint32_t kDmbNsh = 0xd50337bf;
++constexpr uint32_t kDmbOsh = 0xd50333bf;
++constexpr uint32_t kDmbIshst = 0xd5033abf;
++constexpr uint32_t kDmbIshld = 0xd50339bf;
++constexpr uint32_t kDsbSy = 0xd5033f9f;
++constexpr uint32_t kDsbIsh = 0xd5033b9f;
++constexpr uint32_t kDsbIshst = 0xd5033a9f;
++constexpr uint32_t kIsb = 0xd5033fdf;
++constexpr uint32_t kNop = 0xd503201f;
++constexpr uint32_t kAddX0X0Imm1 = 0x91000400;   // add x0, x0, #1
++constexpr uint32_t kStrX3X4Post8 = 0xf8008483;  // str x3, [x4], #8
++constexpr uint32_t kSubsX5X5Imm1 = 0xf10004a5;  // subs x5, x5, #1
++
++// B.NE .+offset
++constexpr uint32_t BneBy(int32_t offset) {
++  return 0x54000001 | ((static_cast<uint32_t>(offset / 4) & 0x7FFFF) << 5);
++}
++
++class Arm64MemoryOrderingTest : public ::testing::TestWithParam<bool> {
++ protected:
++  static void Translate(const uint32_t* code, size_t size, MachineCode* machine_code) {
++    GuestAddr start = ToGuestAddr(code);
++    GuestAddr end_pc = start + size * 4;
++    if (GetParam()) {
++      auto [stop, ok, n] =
++          HeavyOptimizeRegion(start, machine_code, HeavyOptimizeParams{.end_pc = end_pc});
++      ASSERT_TRUE(ok);
++      ASSERT_EQ(stop, end_pc);
++    } else {
++      auto [ok, stop] = TryLiteTranslateRegion(
++          start,
++          machine_code,
++          LiteTranslateParams{
++              .end_pc = end_pc, .allow_dispatch = false, .allow_in_region_loops = true});
++      ASSERT_TRUE(ok);
++      ASSERT_EQ(stop, end_pc);
++    }
++  }
++
++  // "xchg", "mfence" or "" for the fence emitted for a one-instruction region.
++  static std::string FenceFor(uint32_t insn) {
++    static uint32_t code[1];
++    code[0] = insn;
++    MachineCode machine_code;
++    Translate(code, 1, &machine_code);
++    std::string text;
++    machine_code.AsString(&text, InstructionSize::OneByte);
++    std::string bytes;
++    for (char c : text) {
++      if (isxdigit(c)) bytes += static_cast<char>(tolower(c));
++    }
++    std::string found;
++    if (bytes.find("0faef0") != std::string::npos) found += "mfence";
++    // 87 /r with [rsp - 8]: the register field is free.
++    for (size_t i = 0; i + 8 <= bytes.size(); i += 2) {
++      if (bytes.substr(i, 2) == "87" && bytes.substr(i + 4, 4) == "24f8") found += "xchg";
++    }
++    return found;
++  }
++
++  // Thread 0 counts up in X and records what it reads from Y, thread 1 the other way around. If
++  // thread 0 stored i in X and then read y from Y, thread 1's store of y + 1 comes later, so
++  // thread 1 must read at least i from X after it. Returns how often it did not.
++  static size_t CountStoreLoadReorderings(const std::vector<uint32_t>& body) {
++    constexpr size_t kRounds = 2'000'000;
++    static uint32_t code[16];
++    size_t n = 0;
++    code[n++] = kAddX0X0Imm1;
++    for (uint32_t insn : body) code[n++] = insn;
++    code[n++] = kStrX3X4Post8;
++    code[n++] = kSubsX5X5Imm1;
++    code[n] = BneBy(-4 * static_cast<int32_t>(n));
++    n++;
++
++    const GuestAddr stop_pc = ToGuestAddr(code + n);
++    auto* cache = TranslationCache::GetInstance();
++    cache->InvalidateGuestRange(ToGuestAddr(code), stop_pc + 4);
++    MachineCode machine_code;
++    Translate(code, n, &machine_code);
++    ScopedExecRegion exec(&machine_code);
++    cache->SetStop(stop_pc);
++
++    alignas(128) static uint64_t cells[32];
++    cells[0] = cells[16] = 0;
++    std::vector<uint64_t> seen[2] = {std::vector<uint64_t>(kRounds),
++                                     std::vector<uint64_t>(kRounds)};
++    std::atomic<int> ready{0};
++    auto run = [&](int self) {
++      ThreadState state{};
++      state.cpu.x[1] = ToGuestAddr(&cells[self * 16]);
++      state.cpu.x[2] = ToGuestAddr(&cells[(1 - self) * 16]);
++      state.cpu.x[4] = ToGuestAddr(seen[self].data());
++      state.cpu.x[5] = kRounds;
++      ready++;
++      while (ready != 2) {
++      }
++      // A region may leave through its pending-signal check or, in a one-iteration region, at the
++      // back-edge; either way it continues at the loop head.
++      do {
++        state.cpu.insn_addr = ToGuestAddr(code);
++        berberis_RunGeneratedCode(&state, exec.get());
++      } while (state.cpu.insn_addr == ToGuestAddr(code));
++      EXPECT_EQ(state.cpu.insn_addr, stop_pc);
++      EXPECT_EQ(state.cpu.x[0], kRounds);
++    };
++    std::thread other(run, 1);
++    run(0);
++    other.join();
++    cache->TestingClearStop(stop_pc);
++
++    size_t reorderings = 0;
++    for (size_t i = 0; i < kRounds; i++) {
++      // Store number y + 1 is recorded at index y.
++      uint64_t y = seen[0][i];
++      if (y < kRounds && seen[1][y] < i + 1) reorderings++;
++    }
++    return reorderings;
++  }
++};
++
++INSTANTIATE_TEST_SUITE_P(Tiers, Arm64MemoryOrderingTest, ::testing::Bool(), [](const auto& info) {
++  return info.param ? "Heavy" : "Lite";
++});
++
++TEST_P(Arm64MemoryOrderingTest, OnlyFullBarriersEmitAFence) {
++  EXPECT_EQ(FenceFor(kStlrX0X1), "xchg");
++  EXPECT_EQ(FenceFor(kStlrW0X1), "xchg");
++  EXPECT_EQ(FenceFor(kStlrbW0X1), "xchg");
++  EXPECT_EQ(FenceFor(kDmbIsh), "xchg");
++  EXPECT_EQ(FenceFor(kDmbNsh), "xchg");
++  // Also order accesses for observers other than CPUs.
++  EXPECT_EQ(FenceFor(kDmbSy), "mfence");
++  EXPECT_EQ(FenceFor(kDmbOsh), "mfence");
++  EXPECT_EQ(FenceFor(kDsbSy), "mfence");
++  EXPECT_EQ(FenceFor(kDsbIsh), "mfence");
++  // x86 already gives these orderings.
++  for (uint32_t insn : {kLdarX3X2, kDmbIshst, kDmbIshld, kDsbIshst, kIsb, kNop}) {
++    EXPECT_EQ(FenceFor(insn), "") << std::hex << insn;
++  }
++}
++
++TEST_P(Arm64MemoryOrderingTest, StlrThenLdarStaysOrdered) {
++  EXPECT_EQ(CountStoreLoadReorderings({kStlrX0X1, kLdarX3X2}), 0u);
++}
++
++TEST_P(Arm64MemoryOrderingTest, FullBarriersOrderStoreThenLoad) {
++  EXPECT_EQ(CountStoreLoadReorderings({kStrX0X1, kDmbIsh, kLdrX3X2}), 0u);
++  EXPECT_EQ(CountStoreLoadReorderings({kStrX0X1, kDsbSy, kLdrX3X2}), 0u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index f0ba6427ef26a271e5c4c311a29f8029ebf09895..364cf4b63e4b65a2e6e97e77db856acbf4da0a46 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -3376,7 +3376,9 @@ class Interpreter {
+   // DMB/DSB full barrier: a full memory fence. x86 TSO lacks StoreLoad ordering,
+   // so a seq-cst thread fence (MFENCE on x86) is required to honor a guest full
+   // barrier; otherwise sequentially consistent guest code races.
+-  void DataMemoryBarrier() { std::atomic_thread_fence(std::memory_order_seq_cst); }
++  void DataMemoryBarrier(bool /*cpus_only*/) {
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++  }
+ 
+   // IC IVAU, Xt — Instruction Cache Invalidate by VA. ARM64 user-space JITs
+   // (e.g. PCRE2/sljit) issue this after writing new code at a (possibly reused)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
+index d1809e43aec14d17da5dc75a5e5c1f49c06273a8..1768c00ba715a28cf20bbef04ce648fc8f4fe17b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
+@@ -187,7 +187,7 @@ class Recorder {
+   void DataProc2Src(const Decoder::DataProc2SrcArgs&) { h = "DataProc2Src"; }
+   void DataProc3Src(const Decoder::DataProc3SrcArgs&) { h = "DataProc3Src"; }
+   void Nop() { h = "Nop"; }
+-  void DataMemoryBarrier() { h = "DataMemoryBarrier"; }
++  void DataMemoryBarrier(bool) { h = "DataMemoryBarrier"; }
+   void IcIvau(uint8_t) { h = "IcIvau"; }
+   void MteDataProc(const Decoder::MteDataProcArgs&) { h = "MteDataProc"; }
+   void MteLoadStore(const Decoder::MteLoadStoreArgs&) { h = "MteLoadStore"; }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index e029d79f1d4b61890fd3b65a2362796f78adf6fe..780906f46100d33f2ca8d1fb834ae750e90784c9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -676,37 +676,6 @@ TEST_F(Arm64LiteTranslateRegionTest, StructuredLoadStoreInterpreterVsExpected) {
+   EXPECT_EQ(fails, 0);
+ }
+ 
+-// StoreLoad-ordering fix: ARM STLR is sequentially consistent (RCsc) and a full
+-// DMB/DSB is a full barrier, but x86 TSO does NOT provide StoreLoad ordering. The
+-// lite JIT must emit an MFENCE for STLR and for a full DMB (SY/ISH/...), while a
+-// store-only DMB (ISHST) needs none (x86 gives StoreStore for free). Dropping the
+-// fence caused flaky, timing/GPU-dependent lock-free corruption (Helium glyphs).
+-TEST_F(Arm64LiteTranslateRegionTest, StoreLoadBarrierEmitsMfence) {
+-  auto region_bytes = [&](uint32_t insn) -> std::string {
+-    static uint32_t code[1];
+-    code[0] = insn;
+-    GuestAddr start = ToGuestAddr(&code[0]);
+-    MachineCode mc;
+-    auto [ok, stop] = TryLiteTranslateRegion(
+-        start, &mc, LiteTranslateParams{.end_pc = start + 4, .allow_dispatch = false});
+-    EXPECT_TRUE(ok);
+-    std::string s;
+-    mc.AsString(&s, InstructionSize::OneByte);
+-    return s;
+-  };
+-  // MFENCE = 0F AE F0.
+-  auto has_mfence = [](const std::string& s) {
+-    return s.find("0f ae f0") != std::string::npos || s.find("0F AE F0") != std::string::npos;
+-  };
+-  EXPECT_TRUE(has_mfence(region_bytes(0x889ffc01))) << "STLR W must emit MFENCE";
+-  EXPECT_TRUE(has_mfence(region_bytes(0xc89ffc01))) << "STLR X must emit MFENCE";
+-  EXPECT_TRUE(has_mfence(region_bytes(0xd5033bbf))) << "DMB ISH (full) must emit MFENCE";
+-  EXPECT_TRUE(has_mfence(region_bytes(0xd5033fbf))) << "DMB SY (full) must emit MFENCE";
+-  EXPECT_TRUE(has_mfence(region_bytes(0xd5033f9f))) << "DSB SY (full) must emit MFENCE";
+-  EXPECT_FALSE(has_mfence(region_bytes(0xd5033abf))) << "DMB ISHST (store-only) needs no MFENCE";
+-  EXPECT_FALSE(has_mfence(region_bytes(0x88dffc01))) << "LDAR needs no MFENCE (x86 acquire is free)";
+-}
+-
+ // Interpreter-vs-EXPECTED for fused multiply-add (FMLA/FMLS vector, FMADD/FMSUB
+ // scalar) — the core operation for matrix-vector coordinate transforms (e.g. a
+ // glyph-rendering device matrix). ARM FMLA is FUSED (single rounding), so the
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index ef9980a863e1de8c54d3001c57e6ed837f65bbe3..a96cb65fe65fc9add1f19bc4e2e4fcfe904777c7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -31,6 +31,7 @@
+ #include "berberis/assembler/common.h"
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"
+ #include "berberis/base/macros.h"
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/semantics_player.h"
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index d47511ab54b8b8d306f00fb8565d175114e9bf63..9e97af10fd0cb78b27243a1b579d8b5233b46475 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -390,6 +390,18 @@
+     }
+   }
+ 
++  // Orders everything before it ahead of every later load, as MFENCE does for write-back memory,
++  // at a fraction of its cost: XCHG with memory is implicitly LOCKed. It leaves host flags alone.
++  // The word is in the red zone, which nothing here uses; RAX is never allocated to a guest
++  // register.
++  void StoreLoadFence() {
++    if (AreMfenceBarriersForced()) {
++      as_.Mfence();
++      return;
++    }
++    as_.Xchgl(Assembler::rax, {.base = Assembler::rsp, .disp = -8});
++  }
++
+   // Atomics JIT
+   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
+     // The address is also the key of the exclusive monitor, so it never keeps a tag.
+@@ -411,14 +423,16 @@
+       case Decoder::AtomicOp::kStlr: {
+         // Store-release: x86 TSO gives release ordering for free, but ARM STLR is
+         // sequentially consistent (RCsc) — it also orders the store before any
+-        // later load. x86 permits StoreLoad reordering, so emit MFENCE after the
++        // later LDAR. x86 permits StoreLoad reordering, so emit a fence after the
+         // store to recover that ordering (matches the standard seq-cst-store
+-        // lowering). Without it, seq_cst guest code races flakily.
++        // lowering). Without it, seq_cst guest code races flakily. The store itself
++        // stays a plain MOV: an XCHG there would lock guest memory that may be
++        // write-combining or cross a cache line.
+         Register data = (args.rt < 31) ? GetReg(args.rt) : AllocTempReg();
+         if (!success()) return;
+         if (args.rt >= 31) as_.Xorl(data, data);
+         Store(lss, base, 0, data);
+-        as_.Mfence();
++        StoreLoadFence();
+         break;
+       }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index d8d6506cd08fbc526309a51f1c55b05dc1bf9413..eea16aa46fe294ce3f45cc780ff22f4504fbc6b4 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1478,9 +1478,15 @@
+   void Nop() {}
+ 
+   // DMB/DSB full barrier: x86 TSO lacks StoreLoad ordering, so a full guest
+-  // barrier must lower to MFENCE (the store-only/load-only variants are NOPed
++  // barrier must lower to a fence (the store-only/load-only variants are NOPed
+   // upstream in the decoder).
+-  void DataMemoryBarrier() { as_.Mfence(); }
++  void DataMemoryBarrier(bool cpus_only) {
++    if (cpus_only) {
++      StoreLoadFence();
++    } else {
++      as_.Mfence();
++    }
++  }
+ 
+   // IC IVAU, Xt — invalidate the translation cache for self-modified code. The
+   // address is only known at run time, so end the region here and let the
