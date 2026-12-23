@@ -1,0 +1,362 @@
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -675,6 +675,7 @@
+ 
+   void EmitFmaSingle(uint32_t args);
+   void EmitFmaVectorSingle(uint32_t args);
++  void EmitFmaVectorSingleBaseline(uint32_t args);
+   using CallerSavedRegs = std::bitset<16>;
+   CallerSavedRegs CaptureCallerSavedRegs();
+   void CallFmaSingle(uint32_t args, CallerSavedRegs saved);
+@@ -963,6 +964,7 @@
+     uint32_t args;
+     CallerSavedRegs saved;
+     SimdRegister reload = no_simd_register;
++    bool restore_mxcsr = false;
+   };
+   std::vector<FmaSlowPath> fma_slow_paths_;
+ 
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -86,10 +86,99 @@
+   as_.Orl({.base = as_.rbp, .disp = fpsr_off}, as_.rdx);
+ }
+ 
++// Speculate on one hardware FMA for the common RN, FZ=0 case. Only
++// finite normal outputs away from the smallest normal binade are
++// accepted, so host FMA's single rounding and exceptions agree with ARM.
++// Preserve the original no-FMA lowering for other control states.
++void LiteTranslator::EmitFmaVectorSingle(uint32_t args) {
++  if (!host_platform::kHasFMA) return EmitFmaVectorSingleBaseline(args);
++  const unsigned rd = args & 31;
++  const unsigned rn = (args >> 5) & 31;
++  const unsigned rm = (args >> 10) & 31;
++  const unsigned lane = (args >> 22) & 3;
++  const bool four = ((args >> 24) & 3) == 2;
++  const bool indexed = args & (1u << 26);
++  const bool subtract = args & (1u << 20);
++  auto d = AllocTempSimdReg();
++  auto n = AllocTempSimdReg();
++  auto m = AllocTempSimdReg();
++  if (!success()) return;
++  auto* baseline = as_.MakeLabel();
++  auto* restore = as_.MakeLabel();
++  auto* done = as_.MakeLabel();
++  fma_slow_paths_.push_back(
++      {restore, done, args, CaptureCallerSavedRegs(), no_simd_register, true});
++
++  // RN and FZ=0 in guest control and actual host control. In particular,
++  // signal-context restore may leave cached FPCR and MXCSR inconsistent.
++  // Check all host exception masks before speculative FP instructions.
++  as_.Movl(as_.rax, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
++  as_.Testl(as_.rax, int32_t{7 << 22});
++  as_.Jcc(Condition::kNotZero, *baseline);
++  as_.Stmxcsr({.base = as_.rsp, .disp = 0});
++  as_.Movl(as_.rax, {.base = as_.rsp, .disp = 0});
++  as_.Andl(as_.rax, int32_t{0xffc0});
++  as_.Cmpl(as_.rax, int32_t{0x1f80});
++  as_.Jcc(Condition::kNotEqual, *baseline);
++
++  auto load = [&](SimdRegister dst, unsigned v) {
++    if (four)
++      LoadVReg(dst, v);
++    else
++      as_.Movq(dst, {.base = as_.rbp, .disp = VRegOffset(v)});
++  };
++  load(d, rd);
++  load(n, rn);
++  if (indexed) {
++    as_.Movss(m, {.base = as_.rbp, .disp = VRegOffset(rm) + static_cast<int32_t>(lane * 4)});
++    as_.Pshufd(m, m, int8_t{0});
++    if (!four) MaskLow64(m);
++  } else {
++    load(m, rm);
++  }
++  if (subtract)
++    as_.Vfnmadd231ps(d, n, m);
++  else
++    as_.Vfmadd231ps(d, n, m);
++
++  // Any non-finite input produces a non-finite output. Zero, subnormal,
++  // exponent 1 (possible tininess before rounding) and exponent 255
++  // instead recompute from untouched guest registers after restoring
++  // the original MXCSR, including original sticky exception flags.
++  as_.Movdqa(n, d);
++  as_.Pslld(n, int8_t{1});
++  as_.Psrld(n, int8_t{24});
++  as_.Pcmpeqd(m, m);
++  as_.Psrld(m, int8_t{24});
++  as_.Pcmpeqd(m, n);  // exponent == 255
++  as_.Psrld(n, int8_t{1});
++  // Shift exponent by one: 0 and 1 both become zero, other values do not.
++  // All-ones equality masks in m survive unchanged.
++  auto zero = AllocTempSimdReg();
++  if (!success()) return;
++  as_.Pxor(zero, zero);
++  as_.Pcmpeqd(n, zero);
++  as_.Por(n, m);
++  as_.Movmskps(as_.rax, n);
++  as_.Testl(as_.rax, int32_t{four ? 15 : 3});
++  as_.Jcc(Condition::kNotZero, *restore);
++  if (!four) MaskLow64(d);
++  StoreVReg(rd, d);
++  as_.Jmp(*done);
++
++  // The native fast path above has no guest register side effects on the
++  // alternate path. Its temps are dead, so the existing implementation
++  // can allocate its usual physical temporaries for mismatched controls.
++  as_.Bind(baseline);
++  FreeTempRegs();
++  EmitFmaVectorSingleBaseline(args);
++  as_.Bind(done);
++}
++
+ // Process two S lanes at a time as exact binary64 products. Both pairs
+ // are checked before narrowing: a single exceptional lane takes the slow
+ // path with all inputs (even an aliased multiplier) still intact.
+-void LiteTranslator::EmitFmaVectorSingle(uint32_t args) {
++void LiteTranslator::EmitFmaVectorSingleBaseline(uint32_t args) {
+   const unsigned rd = args & 31;
+   const unsigned rn = (args >> 5) & 31;
+   const unsigned rm = (args >> 10) & 31;
+@@ -380,6 +469,9 @@
+   nan_sign_fixes_.clear();
+   for (const auto& path : fma_slow_paths_) {
+     as_.Bind(path.entry);
++    if (path.restore_mxcsr) {
++      as_.Ldmxcsr({.base = as_.rsp, .disp = 0});
++    }
+     CallFmaSingle(path.args, path.saved);
+     if (path.reload != no_simd_register) LoadVReg(path.reload, path.args & 31);
+     as_.Jmp(*path.resume);
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -15617,6 +15617,228 @@
+   return 0x6FC09000u | (static_cast<uint32_t>(rm) << 16) |
+          (static_cast<uint32_t>(k & 1) << 11) |
+          (static_cast<uint32_t>(rn) << 5) | rd;
++}
++
++// Exercise native FMA's normal result path and its speculative rollback.
++TEST_F(Arm64LiteTranslateRegionTest, FmaVectorNativeMatchesInterpreter) {
++  if (!host_platform::kHasFMA) GTEST_SKIP() << "Requires native FMA3";
++  constexpr uint32_t kMsrFpcrX0 = 0xd51b4400;
++  constexpr uint32_t kMrsFpsrX0 = 0xd53b4420;
++  struct RestoreMxcsr {
++    unsigned saved;
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore{_mm_getcsr()};
++  // n, m, addend: ordinary finite, normal-with-inexact, midpoint,
++  // exact cancellation, tiny-before-rounding, overflow and NaN priority.
++  constexpr uint32_t kCases[][3] = {
++      {0x40000000, 0x40400000, 0x3f800000},
++      {0x3f800001, 0x3f800001, 0x3f800001},
++      {0x3f800800, 0x3f800800, 0x1c800000},
++      {0x3f800000, 0x3f800000, 0xbf800000},
++      {0x80800000, 0x00800000, 0x00800000},
++      {0x00800000, 0x00800000, 0x00000000},
++      {0x7f7fffff, 0x40000000, 0x3f800000},
++      {0x7f800000, 0x00000000, 0x7fc01234},
++      {0x7f800123, 0xffc01234, 0x7fc05678},
++      {0x80000000, 0x3f800000, 0x80000000},
++      {0x00000001, 0x40000000, 0x3f800000},
++  };
++  for (bool four : {false, true}) {
++    for (bool indexed : {false, true}) {
++      for (bool subtract : {false, true}) {
++        for (uint8_t rd : {0, 1, 2}) {
++          for (uint8_t rm : {1, 2}) {
++            const uint8_t lane = indexed ? 3 : 0;
++            const uint32_t insn = indexed
++                ? (subtract ? FmlsIdx4S(rd, 1, rm, lane) : FmlaIdx4S(rd, 1, rm, lane))
++                : (subtract ? FmlsVec4S(rd, 1, rm) : FmlaVec4S(rd, 1, rm));
++            const uint32_t code[] = {four ? insn : insn & ~(1u << 30)};
++            const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++            MachineCode generated;
++            auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
++                LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++            ASSERT_TRUE(success);
++            ASSERT_EQ(stop_pc, end);
++            bool found_native = false;
++            for (uint32_t off = 0; off + 4 < generated.code_offset(); ++off) {
++              const uint8_t* p = generated.AddrAs<uint8_t>(off);
++              // VEX.128.66.0F38.W0 B8 /r = VFMADD231PS, BC = VFNMADD231PS.
++              found_native |= p[0] == 0xc4 && (p[1] & 0x1f) == 2 &&
++                              (p[2] & 0x87) == 1 && p[3] == (subtract ? 0xbc : 0xb8) &&
++                              (p[4] & 0xc0) == 0xc0;
++            }
++            EXPECT_TRUE(found_native);
++            TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++            auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
++            for (uint32_t fpcr : {0u, 1u << 25}) {
++              for (size_t i = 0; i < std::size(kCases); ++i) {
++                for (size_t active = 0; active < (four ? 4u : 2u); ++active) {
++                  auto prepare = [&] {
++                    _mm_setcsr(0x1f80);
++                    state_.cpu.x[0] = fpcr;
++                    Interpret(kMsrFpcrX0);
++                    // Prior cumulative flags must survive speculative rollback.
++                    _mm_setcsr(_mm_getcsr() | 4u);
++                    state_.cpu.emulated_fpsr = (1u << 27) | (1u << 1);
++                    uint32_t a[4], n[4], m[4];
++                    for (size_t j = 0; j < 4; ++j) {
++                      n[j] = j == active ? kCases[i][0] : kCases[0][0];
++                      m[j] = j == active ? kCases[i][1] : kCases[0][1];
++                      a[j] = j == active ? kCases[i][2] : kCases[0][2];
++                      if (!four && j >= 2) n[j] = m[j] = a[j] = 0x7f800001u;
++                    }
++                    if (indexed) m[lane] = kCases[i][1];
++                    std::memcpy(&state_.cpu.v[rd], a, sizeof(a));
++                    std::memcpy(&state_.cpu.v[1], n, sizeof(n));
++                    std::memcpy(&state_.cpu.v[rm], m, sizeof(m));
++                  };
++                  prepare();
++                  Interpret(code[0]);
++                  const auto expected = state_.cpu.v[rd];
++                  Interpret(kMrsFpsrX0);
++                  const auto expected_flags = state_.cpu.x[0];
++                  prepare();
++                  state_.cpu.insn_addr = start;
++                  TestingRunGeneratedCode(&state_, host, end);
++                  ASSERT_EQ(state_.cpu.insn_addr, end);
++                  EXPECT_TRUE(state_.cpu.v[rd] == expected) << std::hex << code[0]
++                      << " fpcr " << fpcr << " case " << i << " lane " << active;
++                  Interpret(kMrsFpsrX0);
++                  EXPECT_EQ(state_.cpu.x[0], expected_flags);
++                  if (!four) EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rd] >> 64), 0u);
++                }
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++}
++
++// Verify the preflight gate's unchanged baseline branch with directed
++// rounding, FZ=1, and deliberately mismatched but masked MXCSR controls.
++TEST_F(Arm64LiteTranslateRegionTest, FmaVectorNativeOtherControlStates) {
++  if (!host_platform::kHasFMA) GTEST_SKIP() << "Requires native FMA3";
++  constexpr uint32_t kMsrFpcrX0 = 0xd51b4400;
++  constexpr uint32_t kMrsFpsrX0 = 0xd53b4420;
++  struct RestoreMxcsr {
++    unsigned saved;
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore{_mm_getcsr()};
++  struct Control {
++    uint32_t fpcr;
++    uint32_t host_override;  // Zero selects MXCSR programmed by MSR FPCR.
++  };
++  constexpr Control kControls[] = {
++      {0, 0}, {1u << 22, 0}, {2u << 22, 0}, {3u << 22, 0}, {1u << 24, 0},
++      {0, 0x1fc0}, {0, 0x9f80}, {0, 0x9fc0}, {0, 0x3f80}, {0, 0x5f80},
++      {1u << 24, 0x1f80}, {2u << 22, 0x1f80}};
++  const uint32_t code[] = {FmlaVec4S(0, 1, 2)};
++  const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++  MachineCode generated;
++  auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
++      LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++  ASSERT_TRUE(success);
++  ASSERT_EQ(stop_pc, end);
++  TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++  auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
++  const auto splat = [](uint32_t bits) {
++    return (__uint128_t{bits} << 96) | (__uint128_t{bits} << 64) |
++           (__uint128_t{bits} << 32) | bits;
++  };
++  for (const auto& control : kControls) {
++    auto prepare = [&] {
++      _mm_setcsr(0x1f80);
++      state_.cpu.x[0] = control.fpcr;
++      Interpret(kMsrFpcrX0);
++      if (control.host_override) _mm_setcsr(control.host_override);
++      _mm_setcsr(_mm_getcsr() | 4u);
++      state_.cpu.emulated_fpsr = (1u << 27) | (1u << 1);
++      // A non-midpoint normal result with an inexact residual.
++      state_.cpu.v[0] = splat(0x3f000000);
++      state_.cpu.v[1] = splat(0x3f800001);
++      state_.cpu.v[2] = splat(0x3f800001);
++    };
++    prepare();
++    Interpret(code[0]);
++    const auto expected = state_.cpu.v[0];
++    Interpret(kMrsFpsrX0);
++    const auto expected_flags = state_.cpu.x[0];
++    prepare();
++    state_.cpu.insn_addr = start;
++    TestingRunGeneratedCode(&state_, host, end);
++    ASSERT_EQ(state_.cpu.insn_addr, end);
++    EXPECT_TRUE(state_.cpu.v[0] == expected) << std::hex << control.fpcr
++        << " mxcsr " << control.host_override;
++    Interpret(kMrsFpsrX0);
++    EXPECT_EQ(state_.cpu.x[0], expected_flags);
++  }
++}
++
++// The first and last FMA must take the rollback helper, the middle
++// inexact finite FMA takes the native path. GP values stay live across
++// both helper calls, and earlier sticky flags survive each scratch reuse.
++TEST_F(Arm64LiteTranslateRegionTest, FmaVectorNativeSlowNormalSlow) {
++  if (!host_platform::kHasFMA) GTEST_SKIP() << "Requires native FMA3";
++  constexpr uint32_t kMsrFpcrX0 = 0xd51b4400;
++  constexpr uint32_t kMrsFpsrX0 = 0xd53b4420;
++  struct RestoreMxcsr {
++    unsigned saved;
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore{_mm_getcsr()};
++  const uint32_t code[] = {
++      MovzX(0, 41), MovzX(1, 7),
++      FmlaVec4S(0, 1, 2), AddImmX(0, 0, 1),
++      FmlaVec4S(3, 4, 5), AddImmX(1, 0, 2),
++      FmlsVec4S(6, 7, 8), AddImmX(0, 1, 3)};
++  const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++  const auto splat = [](uint32_t bits) {
++    return (__uint128_t{bits} << 96) | (__uint128_t{bits} << 64) |
++           (__uint128_t{bits} << 32) | bits;
++  };
++  auto prepare = [&] {
++    _mm_setcsr(0x1f80);
++    state_.cpu.x[0] = 0;
++    Interpret(kMsrFpcrX0);
++    _mm_setcsr(_mm_getcsr() | 4u);
++    state_.cpu.emulated_fpsr = (1u << 27) | (1u << 1);
++    state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++    state_.cpu.v[0] = splat(0x3f800000);
++    state_.cpu.v[1] = (splat(0x40000000) & ~__uint128_t{0xffffffffu}) | 0x7f800123u;
++    state_.cpu.v[2] = splat(0x40400000);
++    state_.cpu.v[3] = splat(0x3f000000);
++    state_.cpu.v[4] = state_.cpu.v[5] = splat(0x3f800001);
++    state_.cpu.v[6] = state_.cpu.v[7] = state_.cpu.v[8] = splat(0x00800000);
++  };
++  prepare();
++  for (uint32_t insn : code) Interpret(insn);
++  const __uint128_t expected[] = {state_.cpu.v[0], state_.cpu.v[3], state_.cpu.v[6]};
++  const uint64_t x0 = state_.cpu.x[0], x1 = state_.cpu.x[1];
++  Interpret(kMrsFpsrX0);
++  const auto expected_flags = state_.cpu.x[0];
++  for (bool mapping : {false, true}) {
++    MachineCode generated;
++    auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
++        LiteTranslateParams{.end_pc = end, .allow_dispatch = false,
++                            .enable_reg_mapping = mapping});
++    ASSERT_TRUE(success);
++    ASSERT_EQ(stop_pc, end);
++    TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++    auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
++    prepare();
++    state_.cpu.insn_addr = start;
++    TestingRunGeneratedCode(&state_, host, end);
++    ASSERT_EQ(state_.cpu.insn_addr, end);
++    EXPECT_TRUE(state_.cpu.v[0] == expected[0]);
++    EXPECT_TRUE(state_.cpu.v[3] == expected[1]);
++    EXPECT_TRUE(state_.cpu.v[6] == expected[2]);
++    EXPECT_EQ(state_.cpu.x[0], x0);
++    EXPECT_EQ(state_.cpu.x[1], x1);
++    EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++    Interpret(kMrsFpsrX0);
++    EXPECT_EQ(state_.cpu.x[0], expected_flags);
++  }
+ }
+ 
+ // FMLA .4S by-element: broadcast Vm.s[k] across all four lanes, then Vd += Vn*Vm.

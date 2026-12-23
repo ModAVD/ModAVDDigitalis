@@ -1,0 +1,101 @@
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -269,10 +269,6 @@
+     const bool min_max = op == O::kFmaxV || op == O::kFminV || op == O::kFmaxnmV ||
+                          op == O::kFminnmV || op == O::kFmaxpV || op == O::kFminpV ||
+                          op == O::kFmaxnmpV || op == O::kFminnmpV;
+-    if (!args.is_fp16 && args.q && !(args.size & 1) &&
+-        (op == O::kFmaxV || op == O::kFminV)) {
+-      return AdvSimdThreeSameMinMax4S(args);
+-    }
+     if (args.is_fp16 || (!min_max && op != O::kFdivV)) return AdvSimdThreeSameLowering(args);
+     const bool is_double = args.size & 1;
+     if (min_max) {
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -21,45 +21,6 @@
+ // Family: SIMD three-same-register vector arithmetic.
+ // Methods:
+ //   AdvSimdThreeSame
+-
+-  // Non-number .4S min/max: keep both source operands across the NaN
+-  // guard instead of reloading the committed guest registers.
+-  void AdvSimdThreeSameMinMax4S(const Decoder::AdvSimdThreeSameArgs& args) {
+-    SimdRegister xn = AllocTempSimdReg();
+-    SimdRegister xm = AllocTempSimdReg();
+-    SimdRegister any = AllocTempSimdReg();
+-    SimdRegister x = AllocTempSimdReg();
+-    Register mask = AllocTempReg();
+-    if (!success()) return;
+-    LoadFpBinary(xn, xm, args.rn, args.rm, 16);
+-    as_.Movdqa(any, xn);
+-    as_.Movdqa(x, xm);
+-    // Retain the two quiet self-comparisons: a combined comparison may
+-    // suppress the denormal exception in a mixed NaN/denormal pair.
+-    as_.Cmpunordps(any, any);
+-    as_.Cmpunordps(x, x);
+-    as_.Por(any, x);
+-    as_.Movmskps(mask, any);
+-    as_.Testl(mask, 15);
+-    Assembler::Label* exit = as_.MakeLabel();
+-    as_.Jcc(Assembler::Condition::kNotZero, *exit);
+-    recovery_exits_.push_back(
+-        {exit, GetInsnAddr(), CaptureModifiedRegs(), fp_dirty_, /*interpret=*/true});
+-    // With NaNs routed to the original recovery path, both reversed
+-    // comparisons agree on nonzero values. On a signed-zero tie, AND
+-    // chooses +0 for MAX and OR chooses -0 for MIN, without negations.
+-    as_.Movdqa(any, xm);
+-    if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxV) {
+-      as_.Maxps(any, xn);
+-      as_.Maxps(xn, xm);
+-      as_.Pand(xn, any);
+-    } else {
+-      as_.Minps(any, xn);
+-      as_.Minps(xn, xm);
+-      as_.Por(xn, any);
+-    }
+-    StoreFpResult(args.rd, xn, 16);
+-  }
+ 
+   void AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args) {
+     // JIT for common SIMD three-same ops.
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -14716,9 +14716,8 @@
+   EXPECT_FLOAT_EQ(r[3], -0.5f);
+ }
+ 
+-// Check the fused .4S guard and lowering, including all four active lanes,
+-// aliasing, signed zeros, NaN payloads and sticky flags. A separate finite
+-// chain checks forwarding from a preceding min/max result.
++// Check adjacent .4S arithmetic and min/max through the ordinary guard
++// and lowering, including finite inputs without interpreter fallback.
+ TEST_F(Arm64LiteTranslateRegionTest, FpMinMax4SFaddAdjacency) {
+   // Match the measured owned SIMD loop: FADD -> FADD -> FMAX -> FMIN.
+   // The second chain consumes the freshly committed result as Rm instead
+@@ -14757,6 +14756,7 @@
+           ASSERT_TRUE(success);
+           ASSERT_EQ(stop_pc, end);
+         }
++        TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+         auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
+         for (uint32_t fpcr : {0u, 1u << 24, 1u << 25, 3u << 22}) {
+           auto prepare = [&] {
+@@ -14792,7 +14792,8 @@
+     }
+   }
+ }
+-TEST_F(Arm64LiteTranslateRegionTest, FpMinMax4SGuardReuseParity) {
++// Compare exact results including NaN payloads, aliases and sticky FPSR.
++TEST_F(Arm64LiteTranslateRegionTest, FpMinMax4SExactRegionVsInterpreter) {
+   constexpr uint32_t kValues[] = {
+       0u, 0x80000000u, 0x3f800000u, 0xbf800000u, 0x7f800000u,
+       0xff800000u, 0x7fc01234u, 0xffc05678u, 0x7f800123u, 0xff800456u};
+@@ -14817,6 +14818,7 @@
+             LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
+         ASSERT_TRUE(success);
+         ASSERT_EQ(stop_pc, end);
++        TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+         auto host_code = GetDefaultCodePoolInstance()->Add(&generated);
+         for (uint32_t fpcr : {0u, 1u << 22, 2u << 22, 3u << 22,
+                               1u << 24, 1u << 25, (1u << 24) | (1u << 25)}) {
