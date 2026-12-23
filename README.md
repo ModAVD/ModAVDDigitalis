@@ -16,6 +16,7 @@ ModAVD 用的 [Digitalis](https://github.com/DigitalisX64) ARM64 转译层：让
 现在带的补丁：
 
 - `0001-lite-fp32.patch`：轻量翻译器的单精度融合乘加改走已有的软件实现，结果和 ARM 一致。
+- `0002-vk-layer-enumeration.patch`：系统在应用载入 libvulkan 之前就枚举它自带的 Vulkan 插件时，按正确的参数调用，不再当成 NativeActivity 入口。
 
 ## 组件
 
