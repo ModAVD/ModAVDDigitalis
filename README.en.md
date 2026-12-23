@@ -17,6 +17,7 @@ Current patches:
 
 - `0001-lite-fp32.patch`: single-precision fused multiply-add in the lite translator uses the existing software path, so results match ARM.
 - `0002-vk-layer-enumeration.patch`: when the system enumerates an app's bundled Vulkan layer before the app loads libvulkan, call it with the right arguments instead of treating it as a NativeActivity entry point.
+- `0003-lite-fp-estimate.patch`: translated code calls the existing `FRECPE` / `FRSQRTE` (reciprocal and reciprocal square-root estimate) implementation directly instead of leaving for the interpreter each time. The estimate now comes from a table; results are bit-identical.
 
 ## The component
 
