@@ -1,0 +1,234 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index a407a189..3ceff9ef 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -14716,6 +14716,164 @@ TEST_F(Arm64LiteTranslateRegionTest, FminVec4S) {
+   EXPECT_FLOAT_EQ(r[3], -0.5f);
+ }
+ 
++// Check the fused .4S guard and lowering, including all four active lanes,
++// aliasing, signed zeros, NaN payloads and sticky flags. A separate finite
++// chain checks forwarding from a preceding min/max result.
++TEST_F(Arm64LiteTranslateRegionTest, FpMinMax4SFaddAdjacency) {
++  // Match the measured owned SIMD loop: FADD -> FADD -> FMAX -> FMIN.
++  // The second chain consumes the freshly committed result as Rm instead
++  // of Rn, including a destination alias and identical-source final op.
++  const uint32_t codes[][5] = {
++      {FaddVec4S(3, 1, 1), FaddVec4S(3, 3, 2), FmaxVec4S(3, 3, 4),
++       FminVec4S(0, 3, 5), FmaxVec4S(0, 0, 0)},
++      {FaddVec4S(3, 1, 1), FaddVec4S(3, 2, 3), FmaxVec4S(3, 4, 3),
++       FminVec4S(0, 5, 3), FmaxVec4S(0, 0, 0)}};
++  constexpr uint32_t kMsrFpcrX0 = 0xd51b4400;
++  constexpr uint32_t kMrsFpsrX0 = 0xd53b4420;
++  struct RestoreMxcsr {
++    unsigned saved;
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore{_mm_getcsr()};
++  auto vec = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
++    return (__uint128_t{d} << 96) | (__uint128_t{c} << 64) |
++           (__uint128_t{b} << 32) | a;
++  };
++  for (const auto& code : codes) {
++    const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++    for (bool mapping : {false, true}) {
++      for (bool no_interpreter : {false, true}) {
++        MachineCode generated;
++        {
++          // For finite inputs, expose any unexpected runtime fallback as
++          // an early return, rather than letting interpreter hide it.
++          struct RestoreEntry {
++            HostCodeAddr saved;
++            ~RestoreEntry() { kEntryInterpret = saved; }
++          } restore_entry{kEntryInterpret};
++          if (no_interpreter) kEntryInterpret = kEntryExitGeneratedCode;
++          auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
++              LiteTranslateParams{.end_pc = end, .allow_dispatch = false,
++                                  .enable_reg_mapping = mapping});
++          ASSERT_TRUE(success);
++          ASSERT_EQ(stop_pc, end);
++        }
++        auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
++        for (uint32_t fpcr : {0u, 1u << 24, 1u << 25, 3u << 22}) {
++          auto prepare = [&] {
++            _mm_setcsr(0x1f80);
++            state_.cpu.x[0] = fpcr;
++            Interpret(kMsrFpcrX0);
++            state_.cpu.emulated_fpsr = (1u << 27) | (1u << 1);
++            state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++            state_.cpu.v[0] = ~__uint128_t{0};
++            state_.cpu.v[1] = vec(0x3f800000, 0xbf800000, 0, 0x80000000);
++            state_.cpu.v[2] = vec(0xc0400000, 0x40400000, 0x80000000, 0);
++            state_.cpu.v[3] = ~__uint128_t{0};
++            state_.cpu.v[4] = vec(0, 0xbf800000,
++                no_interpreter ? 0u : 0x7fc01234u, 0x80000000);
++            state_.cpu.v[5] = vec(0x3f800000, 0x40000000, 0, 0x80000000);
++          };
++          prepare();
++          for (uint32_t insn : code) Interpret(insn);
++          __uint128_t expected[6];
++          for (unsigned i = 0; i < 6; ++i) expected[i] = state_.cpu.v[i];
++          Interpret(kMrsFpsrX0);
++          const uint64_t fpsr = state_.cpu.x[0];
++          prepare();
++          state_.cpu.insn_addr = start;
++          TestingRunGeneratedCode(&state_, host, end);
++          ASSERT_EQ(state_.cpu.insn_addr, end);
++          for (unsigned i = 0; i < 6; ++i) EXPECT_TRUE(state_.cpu.v[i] == expected[i]);
++          EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++          Interpret(kMrsFpsrX0);
++          EXPECT_EQ(state_.cpu.x[0], fpsr);
++        }
++      }
++    }
++  }
++}
++TEST_F(Arm64LiteTranslateRegionTest, FpMinMax4SGuardReuseParity) {
++  constexpr uint32_t kValues[] = {
++      0u, 0x80000000u, 0x3f800000u, 0xbf800000u, 0x7f800000u,
++      0xff800000u, 0x7fc01234u, 0xffc05678u, 0x7f800123u, 0xff800456u};
++  constexpr uint32_t kMsrFpcrX0 = 0xd51b4400;
++  constexpr uint32_t kMrsFpsrX0 = 0xd53b4420;
++  struct RestoreMxcsr {
++    unsigned saved;
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore{_mm_getcsr()};
++  auto make_vec = [&](size_t a, size_t b, size_t c, size_t d) {
++    return (__uint128_t{kValues[d]} << 96) | (__uint128_t{kValues[c]} << 64) |
++           (__uint128_t{kValues[b]} << 32) | kValues[a];
++  };
++  for (bool is_max : {false, true}) {
++    for (uint8_t rd : {0, 1, 2}) {
++      for (uint8_t rm : {1, 2}) {
++        const uint32_t code[] = {
++            is_max ? FmaxVec4S(rd, 1, rm) : FminVec4S(rd, 1, rm)};
++        const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++        MachineCode generated;
++        auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
++            LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++        ASSERT_TRUE(success);
++        ASSERT_EQ(stop_pc, end);
++        auto host_code = GetDefaultCodePoolInstance()->Add(&generated);
++        for (uint32_t fpcr : {0u, 1u << 22, 2u << 22, 3u << 22,
++                              1u << 24, 1u << 25, (1u << 24) | (1u << 25)}) {
++          for (size_t i = 0; i < std::size(kValues); ++i) {
++            for (size_t j = 0; j < std::size(kValues); ++j) {
++              auto prepare = [&] {
++                _mm_setcsr(0x1f80);
++                state_.cpu.x[0] = fpcr;
++                Interpret(kMsrFpcrX0);
++                state_.cpu.emulated_fpsr = 1u << 27;
++                state_.cpu.v[0] = ~__uint128_t{0};
++                state_.cpu.v[1] = make_vec(i, j, 0, 1);
++                state_.cpu.v[2] = make_vec(j, i, 1, 0);
++              };
++              prepare();
++              Interpret(code[0]);
++              const __uint128_t expected = state_.cpu.v[rd];
++              Interpret(kMrsFpsrX0);
++              const uint64_t expected_flags = state_.cpu.x[0];
++              prepare();
++              state_.cpu.insn_addr = start;
++              TestingRunGeneratedCode(&state_, AsHostCode(host_code), end);
++              ASSERT_EQ(state_.cpu.insn_addr, end);
++              EXPECT_TRUE(state_.cpu.v[rd] == expected) << std::hex << code[0]
++                  << " fpcr " << fpcr << " values " << i << " " << j;
++              Interpret(kMrsFpsrX0);
++              EXPECT_EQ(state_.cpu.x[0], expected_flags);
++            }
++          }
++        }
++      }
++    }
++  }
++
++  const uint32_t chain[] = {
++      FmaxVec4S(0, 1, 2), FminVec4S(3, 0, 2), FmaxVec4S(2, 1, 3),
++      FminVec4S(1, 2, 2)};
++  auto prepare_chain = [&] {
++    _mm_setcsr(0x1f80);
++    state_.cpu.cached_fpcr = 0;
++    state_.cpu.emulated_fpsr = 0;
++    state_.cpu.v[0] = 0;
++    state_.cpu.v[1] = make_vec(0, 1, 2, 3);
++    state_.cpu.v[2] = make_vec(1, 0, 3, 2);
++    state_.cpu.v[3] = ~__uint128_t{0};
++  };
++  prepare_chain();
++  for (uint32_t insn : chain) Interpret(insn);
++  const __uint128_t expected[] = {state_.cpu.v[0], state_.cpu.v[1],
++                                    state_.cpu.v[2], state_.cpu.v[3]};
++  prepare_chain();
++  EXPECT_TRUE(Run(chain, ToGuestAddr(chain) + sizeof(chain)));
++  for (size_t v = 0; v < std::size(expected); ++v) {
++    EXPECT_TRUE(state_.cpu.v[v] == expected[v]);
++  }
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, FminVec2D) {
+   StoreVec2D(state_.cpu, 1, 1.5,  -8.0);
+   StoreVec2D(state_.cpu, 2, 0.25,  3.0);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 98e0ee8d..4e121f18 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -269,6 +269,10 @@ class LiteTranslator {
+     const bool min_max = op == O::kFmaxV || op == O::kFminV || op == O::kFmaxnmV ||
+                          op == O::kFminnmV || op == O::kFmaxpV || op == O::kFminpV ||
+                          op == O::kFmaxnmpV || op == O::kFminnmpV;
++    if (!args.is_fp16 && args.q && !(args.size & 1) &&
++        (op == O::kFmaxV || op == O::kFminV)) {
++      return AdvSimdThreeSameMinMax4S(args);
++    }
+     if (args.is_fp16 || (!min_max && op != O::kFdivV)) return AdvSimdThreeSameLowering(args);
+     const bool is_double = args.size & 1;
+     if (min_max) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index ada4af34..6ed08c02 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -22,6 +22,45 @@
+ // Methods:
+ //   AdvSimdThreeSame
+ 
++  // Non-number .4S min/max: keep both source operands across the NaN
++  // guard instead of reloading the committed guest registers.
++  void AdvSimdThreeSameMinMax4S(const Decoder::AdvSimdThreeSameArgs& args) {
++    SimdRegister xn = AllocTempSimdReg();
++    SimdRegister xm = AllocTempSimdReg();
++    SimdRegister any = AllocTempSimdReg();
++    SimdRegister x = AllocTempSimdReg();
++    Register mask = AllocTempReg();
++    if (!success()) return;
++    LoadFpBinary(xn, xm, args.rn, args.rm, 16);
++    as_.Movdqa(any, xn);
++    as_.Movdqa(x, xm);
++    // Retain the two quiet self-comparisons: a combined comparison may
++    // suppress the denormal exception in a mixed NaN/denormal pair.
++    as_.Cmpunordps(any, any);
++    as_.Cmpunordps(x, x);
++    as_.Por(any, x);
++    as_.Movmskps(mask, any);
++    as_.Testl(mask, 15);
++    Assembler::Label* exit = as_.MakeLabel();
++    as_.Jcc(Assembler::Condition::kNotZero, *exit);
++    recovery_exits_.push_back(
++        {exit, GetInsnAddr(), CaptureModifiedRegs(), fp_dirty_, /*interpret=*/true});
++    // With NaNs routed to the original recovery path, both reversed
++    // comparisons agree on nonzero values. On a signed-zero tie, AND
++    // chooses +0 for MAX and OR chooses -0 for MIN, without negations.
++    as_.Movdqa(any, xm);
++    if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxV) {
++      as_.Maxps(any, xn);
++      as_.Maxps(xn, xm);
++      as_.Pand(xn, any);
++    } else {
++      as_.Minps(any, xn);
++      as_.Minps(xn, xm);
++      as_.Por(xn, any);
++    }
++    StoreFpResult(args.rd, xn, 16);
++  }
++
+   void AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args) {
+     // JIT for common SIMD three-same ops.
+     //

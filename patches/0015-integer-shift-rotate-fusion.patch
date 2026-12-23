@@ -1,0 +1,399 @@
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -604,7 +604,7 @@
+ 
+   void Extr(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t lsb, bool is_64bit) {
+     Register src_n = GetRegOrZero(rn);
+-    Register src_m = GetRegOrZero(rm);
++    Register src_m = rn == rm ? src_n : GetRegOrZero(rm);
+     Register result = listener_->Extr(src_n, src_m, lsb, is_64bit);
+     SetRegOrIgnore(rd, result);
+   }
+--- a/cpu_emulation/backend/x86_64/lir_instructions.json
++++ b/cpu_emulation/backend/x86_64/lir_instructions.json
+@@ -93,6 +93,7 @@
+         "ImulqRegRegReg",
+         "LahfReg",
+         "LeaqRegMemInsns",
++        "LealRegMemInsns",
+         "MulqRegRegReg",
+         "SahfReg",
+         "SarlRegImm",
+@@ -306,6 +307,8 @@
+         "PunpcklwdXRegXReg",
+         "PxorXRegXReg",
+         "RorlRegImm",
++        "RorxlRegRegImm",
++        "RorxqRegRegImm",
+         "RorlRegReg",
+         "RorqRegImm",
+         "RorqRegReg",
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -850,8 +850,15 @@
+   Register LogicalShiftedReg(Decoder::LogicalShiftedRegOpcode opcode, bool is_64bit,
+                               bool invert, Register src1, Register src2,
+                               Decoder::ShiftType shift_type, uint8_t shift_amount) {
+-    Register op2 = AllocTempReg();
+-    EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
++    if (!success()) return no_register;
++    // An unshifted non-inverted logical operand is read-only. The width
++    // of the final logical op already selects the appropriate low bits.
++    Register op2 = src2;
++    if (shift_amount != 0 || invert) {
++      op2 = AllocTempReg();
++      if (!success()) return no_register;
++      EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
++    }
+     if (invert) {
+       if (is_64bit) {
+         as_.Notq(op2);
+@@ -860,6 +867,7 @@
+       }
+     }
+     Register res = AllocTempReg();
++    if (!success()) return no_register;
+     if (is_64bit) {
+       as_.Movq(res, src1);
+       switch (opcode) {
+@@ -904,9 +912,31 @@
+   Register AddSubShiftedReg(bool is_sub, bool set_flags, bool is_64bit,
+                              Register src1, Register src2,
+                              Decoder::ShiftType shift_type, uint8_t shift_amount) {
+-    Register op2 = AllocTempReg();
+-    EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
++    if (!success()) return no_register;
++    // The unflagged scaled sum is one LEA. LEAL also zero-extends W writes.
++    // The GP allocator excludes RSP, so src2 is a legal SIB index.
++    if (!is_sub && !set_flags && shift_type == Decoder::ShiftType::kLsl &&
++        shift_amount <= 3) {
++      Register result = AllocTempReg();
++      if (!success()) return no_register;
++      Assembler::Operand address{.base = src1,
++                                 .index = src2,
++                                 .scale = static_cast<Assembler::ScaleFactor>(shift_amount)};
++      if (is_64bit) {
++        as_.Leaq(result, address);
++      } else {
++        as_.Leal(result, address);
++      }
++      return result;
++    }
++    Register op2 = src2;
++    if (shift_amount != 0) {
++      op2 = AllocTempReg();
++      if (!success()) return no_register;
++      EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
++    }
+     Register res = AllocTempReg();
++    if (!success()) return no_register;
+     if (is_64bit) {
+       as_.Movq(res, src1);
+       if (is_sub) {
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -246,6 +246,16 @@
+         as_.Movq(res, src_m);
+       } else {
+         as_.Movl(res, src_m);
++      }
++      return res;
++    }
++
++    // The ROR alias can avoid both the copy and the flag-writing SHRD.
++    if (src_n == src_m && host_platform::kHasBMI2) {
++      if (is_64bit) {
++        as_.Rorxq(res, src_m, static_cast<int8_t>(lsb));
++      } else {
++        as_.Rorxl(res, src_m, static_cast<int8_t>(lsb));
+       }
+       return res;
+     }
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -3948,7 +3948,11 @@
+   if (!success()) {
+     return AllocTempReg();
+   }
+-  Register op2 = EmitShiftImm(src2, shift_type, shift_amount, is_64bit);
++  // The final logical op reads op2, so no copy is needed for a zero shift.
++  Register op2 = src2;
++  if (shift_amount != 0 || invert) {
++    op2 = EmitShiftImm(src2, shift_type, shift_amount, is_64bit);
++  }
+   if (invert) {
+     // NotqReg is 64-bit only; for the 32-bit case the upper half is re-cleared
+     // by the subsequent 32-bit op, so a 64-bit NOT is safe.
+@@ -4011,7 +4015,17 @@
+     UndefinedReturningReg();
+     return AllocTempReg();
+   }
+-  Register op2 = EmitShiftImm(src2, shift_type, shift_amount, is_64bit);
++  // Use the same address arithmetic instruction for unflagged scaled sums.
++  if (!is_sub && !set_flags && shift_type == Decoder::ShiftType::kLsl &&
++      shift_amount <= 3) {
++    if (is_64bit) {
++      return EmitLeaBaseIndex(src1, src2, shift_amount);
++    }
++    return std::get<0>(Gen<x86_64::LealRegOp>(x86_64::MemoryOperand{
++        .base = src1, .index = src2,
++        .scale = static_cast<x86_64::Assembler::ScaleFactor>(shift_amount)}));
++  }
++  Register op2 = shift_amount == 0 ? src2 : EmitShiftImm(src2, shift_type, shift_amount, is_64bit);
+   if (is_64bit) {
+     Register res = Copy(src1);
+     if (is_sub) {
+@@ -4650,6 +4664,14 @@
+       return Copy(src_m);
+     }
+     return std::get<0>(Gen<x86_64::MovlRegReg>(src_m));
++  }
++  // EXTR of identical registers is ROR. BMI2 gives it a three-operand,
++  // flag-neutral encoding; preserve the general SHRD and non-BMI2 fallback.
++  if (src_n == src_m && host_platform::kHasBMI2) {
++    if (is_64bit) {
++      return std::get<0>(Gen<x86_64::RorxqRegRegImm>(src_m, static_cast<int8_t>(lsb)));
++    }
++    return std::get<0>(Gen<x86_64::RorxlRegRegImm>(src_m, static_cast<int8_t>(lsb)));
+   }
+   // SHRD dest, src, imm: dest = (src:dest) >> imm.
+   // ARM EXTR Rd = (Rn:Rm) >> lsb = SHRD(Rm, Rn, lsb): dest=Rm, src=Rn.
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -673,6 +673,123 @@
+ 
+   EXPECT_GT(checked, 30);
+   EXPECT_EQ(fails, 0);
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, IntegerFixtureAluAliasesPreserveState) {
++  const uint64_t inputs[] = {0, 1, 0xffffffffULL, 0x100000000ULL,
++                             0x8000000000000000ULL, 0xffffffffffffffffULL,
++                             0xabff12345678f000ULL};
++  struct Regs { uint8_t rd, rn, rm; };
++  const Regs regs[] = {{2, 0, 1}, {0, 0, 1}, {1, 0, 1}, {0, 0, 0},
++                       {2, 0, 0}, {31, 0, 1}, {0, 31, 1}, {0, 0, 31},
++                       {31, 31, 31}};
++  constexpr uint16_t kInitialFlags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++  constexpr uint64_t sp = 0x7000000010ULL;
++  for (bool wide : {false, true}) {
++    const unsigned bits = wide ? 64 : 32;
++    const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
++    const uint64_t sign = uint64_t{1} << (bits - 1);
++    const uint32_t extr = 0x13800000u | (wide ? 1u << 22 : 0);
++    const uint32_t encoding[] = {
++        0x0b000000u, 0x0b000400u, 0x0b000800u, 0x0b000c00u, 0x0b001000u,
++        0x4a000000u,  // EOR
++        0x4a200000u,  // EON (must not modify Rm)
++        0x4b000000u,  // SUB
++        0x2b000000u,  // ADDS
++        0x6b000000u,  // SUBS
++        0x6a000000u,  // ANDS
++        extr, extr | (25u << 10), extr | ((bits - 1) << 10),
++    };
++    for (auto [rd, rn, rm] : regs) {
++      for (unsigned op = 0; op < sizeof(encoding) / sizeof(encoding[0]); ++op) {
++        uint32_t code[] = {encoding[op] | (wide ? 0x80000000u : 0u) |
++            (static_cast<uint32_t>(rm) << 16) |
++            (static_cast<uint32_t>(rn) << 5) | rd};
++        SCOPED_TRACE(code[0]);
++        for (unsigned i = 0; i < 7; ++i) {
++          uint64_t initial[31];
++          for (unsigned j = 0; j < 31; ++j) {
++            initial[j] = inputs[(i + j) % 7];
++          }
++          const uint64_t a = (rn == 31 ? 0 : initial[rn]) & mask;
++          const uint64_t b = (rm == 31 ? 0 : initial[rm]) & mask;
++          uint64_t expected = 0;
++          if (op <= 4) {
++            expected = a + (b << op);
++          } else {
++            switch (op) {
++              case 5: expected = a ^ b; break;
++              case 6: expected = a ^ ~b; break;
++              case 7:
++              case 9: expected = a - b; break;
++              case 8: expected = a + b; break;
++              case 10: expected = a & b; break;
++              case 11: expected = b; break;
++              case 12: expected = (b >> 25) | (a << (bits - 25)); break;
++              case 13: expected = (b >> (bits - 1)) | (a << 1); break;
++            }
++          }
++          expected &= mask;
++          uint16_t flags = kInitialFlags;
++          if (op >= 8 && op <= 10) {
++            flags = (expected & sign ? CPUState::kFlagNegative : 0) |
++                    (expected == 0 ? CPUState::kFlagZero : 0);
++            if (op == 8) {
++              if (expected < a) flags |= CPUState::kFlagCarry;
++              if (~(a ^ b) & (a ^ expected) & sign) flags |= CPUState::kFlagOverflow;
++            } else if (op == 9) {
++              if (a >= b) flags |= CPUState::kFlagCarry;
++              if ((a ^ b) & (a ^ expected) & sign) flags |= CPUState::kFlagOverflow;
++            }
++          }
++          for (bool mapping : {false, true}) {
++            for (unsigned j = 0; j < 31; ++j) {
++              state_.cpu.x[j] = initial[j];
++            }
++            state_.cpu.flags = kInitialFlags;
++            state_.cpu.sp = sp;
++            const GuestAddr start = ToGuestAddr(code);
++            const GuestAddr end = start + sizeof(code);
++            MachineCode mc;
++            auto [ok, stop] = TryLiteTranslateRegion(start, &mc,
++                {.end_pc = end, .allow_dispatch = false, .enable_reg_mapping = mapping});
++            ASSERT_TRUE(ok);
++            ASSERT_EQ(stop, end);
++            TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++            auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++            state_.cpu.insn_addr = start;
++            TestingRunGeneratedCode(&state_, host, end);
++            EXPECT_EQ(state_.cpu.insn_addr, end);
++            for (unsigned j = 0; j < 31; ++j) {
++              EXPECT_EQ(state_.cpu.x[j], j == rd ? expected : initial[j]);
++            }
++            EXPECT_EQ(state_.cpu.flags, flags);
++            EXPECT_EQ(state_.cpu.sp, sp);
++          }
++        }
++      }
++    }
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, RorAliasUsesRorxEncodingOnBmi2) {
++  if (!host_platform::kHasBMI2) GTEST_SKIP();
++  uint32_t code[] = {0x138a654du};  // ROR W13, W10, #25 (actual fixture)
++  const GuestAddr start = ToGuestAddr(code);
++  MachineCode mc;
++  auto [success, end] = TryLiteTranslateRegion(start, &mc,
++      {.end_pc = start + sizeof(code), .allow_dispatch = false});
++  ASSERT_TRUE(success);
++  ASSERT_EQ(end, start + sizeof(code));
++  bool found = false;
++  for (uint32_t i = 0; i + 5 < mc.code_offset(); ++i) {
++    const uint8_t* p = mc.AddrAs<uint8_t>(i);
++    // VEX.128.F2.0F3A.W0 F0 /r ib: RORX r32,r/m32,imm8.
++    found |= p[0] == 0xc4 && (p[1] & 0x1f) == 3 &&
++             (p[2] & 0x87) == 3 && p[3] == 0xf0 &&
++             (p[4] & 0xc0) == 0xc0 && p[5] == 25;
++  }
++  EXPECT_TRUE(found);
+ }
+ 
+ // StoreLoad-ordering fix: ARM STLR is sequentially consistent (RCsc) and a full
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -953,6 +953,110 @@
+   EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
+   EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
+   EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, IntegerFixtureAluAliasesPreserveState) {
++  const uint64_t inputs[] = {0, 1, 0xffffffffULL, 0x100000000ULL,
++                             0x8000000000000000ULL, 0xffffffffffffffffULL,
++                             0xabff12345678f000ULL};
++  struct Regs { uint8_t rd, rn, rm; };
++  const Regs regs[] = {{2, 0, 1}, {0, 0, 1}, {1, 0, 1}, {0, 0, 0},
++                       {2, 0, 0}, {31, 0, 1}, {0, 31, 1}, {0, 0, 31},
++                       {31, 31, 31}};
++  constexpr uint16_t kInitialFlags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++  constexpr uint64_t sp = 0x7000000010ULL;
++  for (bool wide : {false, true}) {
++    const unsigned bits = wide ? 64 : 32;
++    const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
++    const uint64_t sign = uint64_t{1} << (bits - 1);
++    const uint32_t extr = 0x13800000u | (wide ? 1u << 22 : 0);
++    const uint32_t encoding[] = {
++        0x0b000000u, 0x0b000400u, 0x0b000800u, 0x0b000c00u, 0x0b001000u,
++        0x4a000000u,  // EOR
++        0x4a200000u,  // EON (must not modify Rm)
++        0x4b000000u,  // SUB
++        0x2b000000u,  // ADDS
++        0x6b000000u,  // SUBS
++        0x6a000000u,  // ANDS
++        extr, extr | (25u << 10), extr | ((bits - 1) << 10),
++    };
++    for (auto [rd, rn, rm] : regs) {
++      for (unsigned op = 0; op < sizeof(encoding) / sizeof(encoding[0]); ++op) {
++        uint32_t code[] = {encoding[op] | (wide ? 0x80000000u : 0u) |
++            (static_cast<uint32_t>(rm) << 16) |
++            (static_cast<uint32_t>(rn) << 5) | rd};
++        SCOPED_TRACE(code[0]);
++        for (unsigned i = 0; i < 7; ++i) {
++          uint64_t initial[31];
++          for (unsigned j = 0; j < 31; ++j) {
++            initial[j] = inputs[(i + j) % 7];
++          }
++          const uint64_t a = (rn == 31 ? 0 : initial[rn]) & mask;
++          const uint64_t b = (rm == 31 ? 0 : initial[rm]) & mask;
++          uint64_t expected = 0;
++          if (op <= 4) {
++            expected = a + (b << op);
++          } else {
++            switch (op) {
++              case 5: expected = a ^ b; break;
++              case 6: expected = a ^ ~b; break;
++              case 7:
++              case 9: expected = a - b; break;
++              case 8: expected = a + b; break;
++              case 10: expected = a & b; break;
++              case 11: expected = b; break;
++              case 12: expected = (b >> 25) | (a << (bits - 25)); break;
++              case 13: expected = (b >> (bits - 1)) | (a << 1); break;
++            }
++          }
++          expected &= mask;
++          uint16_t flags = kInitialFlags;
++          if (op >= 8 && op <= 10) {
++            flags = (expected & sign ? CPUState::kFlagNegative : 0) |
++                    (expected == 0 ? CPUState::kFlagZero : 0);
++            if (op == 8) {
++              if (expected < a) flags |= CPUState::kFlagCarry;
++              if (~(a ^ b) & (a ^ expected) & sign) flags |= CPUState::kFlagOverflow;
++            } else if (op == 9) {
++              if (a >= b) flags |= CPUState::kFlagCarry;
++              if ((a ^ b) & (a ^ expected) & sign) flags |= CPUState::kFlagOverflow;
++            }
++          }
++          for (unsigned j = 0; j < 31; ++j) {
++            state_.cpu.x[j] = initial[j];
++          }
++          state_.cpu.flags = kInitialFlags;
++          state_.cpu.sp = sp;
++          state_.cpu.insn_addr = ToGuestAddr(code);
++          ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code)));
++          for (unsigned j = 0; j < 31; ++j) {
++            EXPECT_EQ(state_.cpu.x[j], j == rd ? expected : initial[j]);
++          }
++          EXPECT_EQ(state_.cpu.flags, flags);
++          EXPECT_EQ(state_.cpu.sp, sp);
++        }
++      }
++    }
++  }
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, RorAliasUsesRorxEncodingOnBmi2) {
++  if (!host_platform::kHasBMI2) GTEST_SKIP();
++  uint32_t code[] = {0x138a654du};  // ROR W13, W10, #25 (actual fixture)
++  const GuestAddr start = ToGuestAddr(code);
++  MachineCode mc;
++  auto [end, success, count] = HeavyOptimizeRegion(start, &mc,
++      {.max_number_of_instructions = 1});
++  ASSERT_TRUE(success);
++  ASSERT_EQ(count, 1);
++  bool found = false;
++  for (uint32_t i = 0; i + 5 < mc.code_offset(); ++i) {
++    const uint8_t* p = mc.AddrAs<uint8_t>(i);
++    found |= p[0] == 0xc4 && (p[1] & 0x1f) == 3 &&
++             (p[2] & 0x87) == 3 && p[3] == 0xf0 &&
++             (p[4] & 0xc0) == 0xc0 && p[5] == 25;
++  }
++  EXPECT_TRUE(found);
+ }
+ 
+ TEST_F(Arm64HeavyOptimizerFrontendTest, CmnImmPreservesNZCVAtWrapAndOverflow) {
