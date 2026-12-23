@@ -1,0 +1,109 @@
+"""Check a Digitalis build against the pinned hashes and pack the component."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+import zipfile
+
+ROOT = Path(__file__).resolve().parent.parent
+LINE = re.compile(r"([0-9a-f]{64})  (system/[A-Za-z0-9_@.+/-]+)")
+EXTRA = ("LICENSE", "MANIFEST.txt", "SOURCES.json")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def read_sums(data):
+    text = data.decode("ascii")
+    if not text.endswith("\n") or "\r" in text:
+        raise ValueError("SHA256SUMS must use LF and end with a newline")
+    rows = {}
+    for line in text[:-1].split("\n"):
+        match = LINE.fullmatch(line)
+        if not match or ".." in match[2].split("/") or match[2] in rows:
+            raise ValueError(f"Invalid or duplicate SHA256SUMS line: {line!r}")
+        rows[match[2]] = match[1]
+    return rows
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_bundle(bundle, pinned):
+    """The build must list and contain exactly the pinned files."""
+    built = (bundle / "SHA256SUMS").read_bytes()
+    want, got = read_sums(pinned), read_sums(built)
+    files = {p.relative_to(bundle).as_posix() for p in (bundle / "system").rglob("*") if not p.is_dir()}
+    if files != set(got):
+        raise ValueError(f"Files differ from SHA256SUMS: {sorted(files ^ set(got))}")
+    for name, digest in got.items():
+        path = bundle / name
+        if path.is_symlink() or sha256(path) != digest:
+            raise ValueError(f"{name} does not match its own SHA256SUMS")
+    changed = sorted(n for n in want.keys() | got.keys() if want.get(n) != got.get(n))
+    if changed or built != pinned:
+        raise ValueError("The build differs from the pinned SHA256SUMS: " + (", ".join(changed) or "file order"))
+    return sorted(got)
+
+
+def pack(bundle, names, target):
+    """The same input always gives the same ZIP."""
+    entries = [("SHA256SUMS", bundle / "SHA256SUMS"), ("NOTICE", ROOT / "NOTICE")]
+    entries += [(name, bundle / name) for name in EXTRA] + [(name, bundle / name) for name in names]
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        for name, path in sorted(entries):
+            info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            info.compress_type, info.create_system, info.external_attr = zipfile.ZIP_DEFLATED, 3, 0o100644 << 16
+            archive.writestr(info, path.read_bytes())
+
+
+def read_upstream(path=ROOT / "upstream.json"):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if set(data) != {"android", "packaging", "translator"} or data["android"] != "android17":
+        raise ValueError("upstream.json: unexpected fields or Android version")
+    for name in ("packaging", "translator"):
+        item = data[name]
+        if (set(item) != {"url", "commit"} or not COMMIT.fullmatch(item["commit"])
+                or not item["url"].startswith("https://github.com/DigitalisX64/")):
+            raise ValueError(f"upstream.json: {name} needs a Digitalis URL and a full commit")
+    return data
+
+
+def patches():
+    names = sorted(p.name for p in (ROOT / "patches").glob("*.patch"))
+    for i, name in enumerate(names, 1):
+        if not re.fullmatch(rf"{i:04d}-[a-z0-9-]+\.patch", name):
+            raise ValueError(f"patches/: expected {i:04d}-<name>.patch, got {name}")
+    return names
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("env", help="print the pins for GITHUB_OUTPUT")
+    packing = sub.add_parser("pack")
+    packing.add_argument("bundle", type=Path)
+    packing.add_argument("out", type=Path)
+    args = parser.parse_args()
+    try:
+        if args.command == "env":
+            data = read_upstream()
+            for name in ("packaging", "translator"):
+                print(f"{name}_url={data[name]['url']}\n{name}={data[name]['commit']}")
+            print(f"android={data['android']}")
+            return
+        version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
+        names = check_bundle(args.bundle, (ROOT / "SHA256SUMS").read_bytes())
+        args.out.mkdir(parents=True, exist_ok=True)
+        target = args.out / f"modavd-digitalis-{version}.zip"
+        pack(args.bundle, names, target)
+        print(f"{target.name}: {len(names)} files, {sha256(target)}")
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        sys.exit(f"component: {error}")
+
+
+if __name__ == "__main__":
+    main()

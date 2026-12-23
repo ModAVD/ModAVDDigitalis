@@ -1,0 +1,11 @@
+{
+  "android": "android17",
+  "packaging": {
+    "url": "https://github.com/DigitalisX64/digitalis_prebuilts",
+    "commit": "631dc9b3fae1a55bff2aa9f67bc546a09c3365fc"
+  },
+  "translator": {
+    "url": "https://github.com/DigitalisX64/platform_frameworks_libs_binary_translation",
+    "commit": "293807044be2ea9d714d6dd3a14dde50cddaf584"
+  }
+}

@@ -1,0 +1,16 @@
+ModAVDDigitalis: Digitalis ARM64 translator builds for ModAVD
+
+The build files and patches in this repository are licensed under the Apache
+License, Version 2.0. See LICENSE.
+
+The released component is built from:
+
+- Digitalis (https://github.com/DigitalisX64), Apache License 2.0
+- Android Open Source Project sources, including Berberis, bionic and the
+  native bridge support libraries. Most are Apache License 2.0; bionic is
+  mostly BSD.
+- Seven ARM64 guest libraries taken unchanged from an Android 17 AOSP image.
+
+upstream.json pins the Digitalis commits. SOURCES.json inside the component
+lists every source project with its commit and the images that were used.
+patches/ holds every change ModAVD makes.
