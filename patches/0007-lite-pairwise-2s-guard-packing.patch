@@ -1,0 +1,152 @@
+From 19e6cb49579f81618a10779395ac2f009ce42c67 Mon Sep 17 00:00:00 2001
+From: ModAVD QA <qa@localhost>
+Date: Thu, 24 Dec 2026 01:29:20 +0800
+Subject: [PATCH] perf(lite): pack active pairwise 2S lanes before guard
+
+---
+ .../arm64_to_x86_64/lite_translator.cc        | 87 +++++++++++--------
+ .../lite_translator_simd_three_same.inc       | 17 ++--
+ 2 files changed, 60 insertions(+), 44 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 3dbe9152..ce6d39fc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -399,46 +399,59 @@ void LiteTranslator::FpNaNGuardSources(std::initializer_list<uint8_t> srcs,
+   SimdRegister limit = pairwise ? AllocTempSimdReg() : no_simd_register;
+   SimdRegister zero = pairwise ? AllocTempSimdReg() : no_simd_register;
+   if (!success()) return;
+-  bool first = true;
+-  for (uint8_t src : srcs) {
+-    SimdRegister dst = first ? any : x;
+-    LoadVReg(dst, src);
+-    if (pairwise) {
+-      // The retained interpreter handles active NaNs (payload, signalling,
+-      // FPCR.DN) and subnormals (including its existing FZ behavior). Use
+-      // integer classification, which cannot set guest exception flags.
+-      // In .2S, unused upper lanes must never contribute to the guard.
+-      if (!is_double && lanes == 2) MaskLow64(dst);
+-      if (is_double) { as_.Psllq(dst, int8_t{1}); as_.Psrlq(dst, int8_t{1}); }
+-      else { as_.Pslld(dst, int8_t{1}); as_.Psrld(dst, int8_t{1}); }
+-      as_.Pcmpeqd(limit, limit);
+-      as_.Pxor(zero, zero);
+-      if (is_double) {
+-        as_.Psrlq(limit, int8_t{63}); as_.Psllq(limit, int8_t{52});
+-        as_.Pcmpgtq(limit, dst);  // abs < min normal
+-        as_.Pcmpeqq(zero, dst);
+-      } else {
+-        as_.Psrld(limit, int8_t{31}); as_.Pslld(limit, int8_t{23});
+-        as_.Pcmpgtd(limit, dst);
+-        as_.Pcmpeqd(zero, dst);
+-      }
+-      as_.Pandn(zero, limit);  // nonzero subnormal
+-      as_.Pcmpeqd(limit, limit);
+-      if (is_double) {
+-        as_.Psrlq(limit, int8_t{53}); as_.Psllq(limit, int8_t{52});
+-        as_.Pcmpgtq(dst, limit);  // abs > infinity (NaN)
++  auto classify_pairwise = [&](SimdRegister dst) {
++    // The retained interpreter handles active NaNs (payload, signalling,
++    // FPCR.DN) and subnormals (including its existing FZ behavior). Use
++    // integer classification, which cannot set guest exception flags.
++    if (is_double) { as_.Psllq(dst, int8_t{1}); as_.Psrlq(dst, int8_t{1}); }
++    else { as_.Pslld(dst, int8_t{1}); as_.Psrld(dst, int8_t{1}); }
++    as_.Pcmpeqd(limit, limit);
++    as_.Pxor(zero, zero);
++    if (is_double) {
++      as_.Psrlq(limit, int8_t{63}); as_.Psllq(limit, int8_t{52});
++      as_.Pcmpgtq(limit, dst);  // abs < min normal
++      as_.Pcmpeqq(zero, dst);
++    } else {
++      as_.Psrld(limit, int8_t{31}); as_.Pslld(limit, int8_t{23});
++      as_.Pcmpgtd(limit, dst);
++      as_.Pcmpeqd(zero, dst);
++    }
++    as_.Pandn(zero, limit);  // nonzero subnormal
++    as_.Pcmpeqd(limit, limit);
++    if (is_double) {
++      as_.Psrlq(limit, int8_t{53}); as_.Psllq(limit, int8_t{52});
++      as_.Pcmpgtq(dst, limit);  // abs > infinity (NaN)
++    } else {
++      as_.Psrld(limit, int8_t{24}); as_.Pslld(limit, int8_t{23});
++      as_.Pcmpgtd(dst, limit);
++    }
++    as_.Por(dst, zero);
++  };
++  if (pairwise && !is_double && lanes == 2 && srcs.size() == 2) {
++    // .2S has exactly four active source lanes. Concatenate the two low
++    // halves before testing: one packed guard instead of two, without
++    // touching either inactive upper half (including signalling NaNs).
++    LoadVReg(any, *srcs.begin());
++    LoadVReg(x, *(srcs.begin() + 1));
++    as_.Punpcklqdq(any, x);
++    classify_pairwise(any);
++    lanes = 4;
++  } else {
++    bool first = true;
++    for (uint8_t src : srcs) {
++      SimdRegister dst = first ? any : x;
++      LoadVReg(dst, src);
++      if (pairwise) {
++        if (!is_double && lanes == 2) MaskLow64(dst);
++        classify_pairwise(dst);
++      } else if (is_double) {
++        as_.Cmpunordpd(dst, dst);
+       } else {
+-        as_.Psrld(limit, int8_t{24}); as_.Pslld(limit, int8_t{23});
+-        as_.Pcmpgtd(dst, limit);
++        as_.Cmpunordps(dst, dst);
+       }
+-      as_.Por(dst, zero);
+-    } else if (is_double) {
+-      as_.Cmpunordpd(dst, dst);
+-    } else {
+-      as_.Cmpunordps(dst, dst);
++      if (!first) as_.Por(any, x);
++      first = false;
+     }
+-    if (!first) as_.Por(any, x);
+-    first = false;
+   }
+   if (is_double) {
+     as_.Movmskpd(mask, any);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index c6328076..b3312b88 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -5631,12 +5631,18 @@
+         if (!success()) return;
+         LoadVReg(n, args.rn);
+         LoadVReg(m, args.rm);
+-        if (!args.q) { MaskLow64(n); MaskLow64(m); }
+-        as_.Movdqa(evens, n);
+-        if (is_double) {
++        if (!args.q) {
++          // .2S packs only the low halves. The duplicate lane selections
++          // simplify the final write and never process inactive source data.
++          as_.Punpcklqdq(n, m);                       // [n0,n1,m0,m1]
++          as_.Pshufd(evens, n, static_cast<int8_t>(0x88)); // [n0,m0,n0,m0]
++          as_.Pshufd(n, n, static_cast<int8_t>(0xdd));     // [n1,m1,n1,m1]
++        } else if (is_double) {
++          as_.Movdqa(evens, n);
+           as_.Shufpd(evens, m, int8_t{0});     // [n0, m0]
+           as_.Shufpd(n, m, int8_t{3});         // [n1, m1]
+         } else {
++          as_.Movdqa(evens, n);
+           as_.Shufps(evens, m, static_cast<int8_t>(0x88)); // [n0,n2,m0,m2]
+           as_.Shufps(n, m, static_cast<int8_t>(0xdd));     // [n1,n3,m1,m3]
+         }
+@@ -5644,10 +5650,7 @@
+         // guard already routes active NaN inputs to the original interpreter
+         // for its quiet-NaN suppression and signalling-NaN precedence.
+         if (!EmitArmFpMinMax(evens, n, is_max, /*is_nm=*/false, is_double)) return;
+-        if (!args.q) {
+-          as_.Pshufd(evens, evens, int8_t{0x08});  // [n pair, m pair, ...]
+-          MaskLow64(evens);
+-        }
++        if (!args.q) MaskLow64(evens);  // .2S destination has exactly two lanes
+         StoreVReg(args.rd, evens);
+         return;
+       }
+-- 
+2.56.1.windows.2
+

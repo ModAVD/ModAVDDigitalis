@@ -1,0 +1,195 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 958fc21..0b90eba 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -7678,7 +7678,8 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+   // built with the PCMPEQD-self ; PSRLD/PSRLQ 1 idiom. FP16 (needs an F16C
+   // round-trip absent from the backend Gen inputs) bails to lite; the decoder
+   // already rejects the reserved sz=1&&!Q (.1D) shape.
+-  // SSHL / USHL (vector, 16-, 32- and 64-bit lanes). Per-lane variable shift: the
++  // SSHL / USHL / URSHL vector shifts. SSHL/USHL use 16/32/64-bit lanes;
++  // URSHL additionally handles byte lanes and rounds only the right arm. Per-lane variable shift: the
+   // amount is the signed low BYTE of each Vm lane, left when non-negative,
+   // plain (non-rounding) right when negative -- arithmetic for SSHL, logical
+   // for USHL. The bail histogram over real apps put USHL.2D at the top of the
+@@ -7700,11 +7701,14 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+   // ARM halfword result in its low 16 bits for every count (left counts >= 16
+   // clear it; logical rights of a zero-extended value and VPSRAVD's sign fill
+   // of a sign-extended one match ARM's 16-bit right shifts), and the two
+-  // halves are merged back. 8-bit lanes have no such cheap split and bail.
++  // halves are merged back. URSHL byte lanes similarly expand each of four
++  // byte positions into a dword. No arithmetic saturation or FPSR.QC updates.
+   if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSshl ||
+-      args.opcode == Decoder::AdvSimdThreeSameOpcode::kUshl) {
++      args.opcode == Decoder::AdvSimdThreeSameOpcode::kUshl ||
++      args.opcode == Decoder::AdvSimdThreeSameOpcode::kUrshl) {
+     const bool is_64bit = (args.size == 0b11);
+-    if (args.size == 0b00 || !host_platform::kHasAVX2) {
++    const bool is_rounding = args.opcode == Decoder::AdvSimdThreeSameOpcode::kUrshl;
++    if ((args.size == 0b00 && !is_rounding) || !host_platform::kHasAVX2) {
+       UndefinedReturningVoid();
+       return;
+     }
+@@ -7737,6 +7741,23 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+             xright.machine_reg(), xv.machine_reg(), xs.machine_reg());
+       }
+ 
++      if (is_rounding) {
++        // For unsigned rounded-right shifts, avoid overflowing the lane
++        // with the rounding bias: right = (a >> s) + ((a >> (s-1)) & 1).
++        // Logical AVX2 shifts zero oversized counts: at s==32 only the
++        // round bit survives; at s>32 both contributions are zero.
++        // At s==0, s-1 wraps to UINT32_MAX, contributing no rounding.
++        FpRegister xsm1 = AllocOnesSimdReg();
++        GenRaw<x86_64::PadddXRegXReg>(xsm1.machine_reg(), xs.machine_reg());
++        FpRegister xrb = AllocTempSimdReg();
++        GenRaw<x86_64::VpsrlvdXRegXRegXReg>(
++            xrb.machine_reg(), xv.machine_reg(), xsm1.machine_reg());
++        FpRegister xone = AllocOnesSimdReg();
++        GenRaw<x86_64::PsrldXRegImm>(xone.machine_reg(), int8_t{31});
++        GenRaw<x86_64::PandXRegXReg>(xrb.machine_reg(), xone.machine_reg());
++        GenRaw<x86_64::PadddXRegXReg>(xright.machine_reg(), xrb.machine_reg());
++      }
++
+       // A negative count is out of range for a logical shift, so the
+       // inactive direction already contributes zero. For count zero both
+       // directions return the input and OR is idempotent. Only arithmetic
+@@ -7750,6 +7771,31 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+       return xleft;
+     };
+ 
++    if (args.size == 0b00) {
++      // The existing byte shift (SSHL/USHL) is left unchanged. For URSHL,
++      // zero-extend each byte into its containing dword, sign-extend the
++      // corresponding count byte, and use the unsigned dword rounding path.
++      // Results are narrowed before recombining, avoiding cross-byte carry.
++      FpRegister xres = AllocZeroedSimdReg();
++      for (int byte = 0; byte < 4; ++byte) {
++        const auto expand = static_cast<int8_t>(24 - 8 * byte);
++        FpRegister xv = AllocTempSimdReg();
++        FpRegister xc = AllocTempSimdReg();
++        GenRaw<x86_64::MovdqaXRegXReg>(xv.machine_reg(), xa.machine_reg());
++        GenRaw<x86_64::MovdqaXRegXReg>(xc.machine_reg(), xsh.machine_reg());
++        GenRaw<x86_64::PslldXRegImm>(xv.machine_reg(), expand);
++        GenRaw<x86_64::PsrldXRegImm>(xv.machine_reg(), int8_t{24});
++        GenRaw<x86_64::PslldXRegImm>(xc.machine_reg(), expand);
++        GenRaw<x86_64::PsradXRegImm>(xc.machine_reg(), int8_t{24});
++        FpRegister xr = shift_dwords(xv, xc);
++        GenRaw<x86_64::PslldXRegImm>(xr.machine_reg(), int8_t{24});
++        GenRaw<x86_64::PsrldXRegImm>(xr.machine_reg(), expand);
++        GenRaw<x86_64::PorXRegXReg>(xres.machine_reg(), xr.machine_reg());
++      }
++      SetVRegFull(args.rd, xres, args.q);
++      return;
++    }
++
+     if (args.size == 0b10) {
+       // shift = sext8(Vm.lane[7:0]) per dword.
+       GenRaw<x86_64::PslldXRegImm>(xsh.machine_reg(), int8_t{24});
+@@ -7823,6 +7869,20 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+       GenRaw<x86_64::VpsrlvqXRegXRegXReg>(xright.machine_reg(), xa.machine_reg(), xs.machine_reg());
+     }
+ 
++    if (is_rounding) {
++      // Same carry-free rounding identity for 64-bit lanes. In particular a
++      // right shift by 64 returns bit 63, and larger counts return zero.
++      FpRegister xsm1 = AllocOnesSimdReg();
++      GenRaw<x86_64::PaddqXRegXReg>(xsm1.machine_reg(), xs.machine_reg());
++      FpRegister xrb = AllocTempSimdReg();
++      GenRaw<x86_64::VpsrlvqXRegXRegXReg>(
++          xrb.machine_reg(), xa.machine_reg(), xsm1.machine_reg());
++      FpRegister xone = AllocOnesSimdReg();
++      GenRaw<x86_64::PsrlqXRegImm>(xone.machine_reg(), int8_t{63});
++      GenRaw<x86_64::PandXRegXReg>(xrb.machine_reg(), xone.machine_reg());
++      GenRaw<x86_64::PaddqXRegXReg>(xright.machine_reg(), xrb.machine_reg());
++    }
++
+     GenRaw<x86_64::PorXRegXReg>(xleft.machine_reg(), xright.machine_reg());
+     SetVRegFull(args.rd, xleft, /*q=*/true);
+     return;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index bf2c8d8..00bfea0 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -18805,6 +18805,81 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UshlVec4HUpperZero) {
+ }
+ 
+ // 8-bit lanes still have no lowering and must bail.
++// URSHL vector: every legal element width and both Q forms (except
++// reserved .1D). Compare generated code against a wide ARM-style round-add
++// reference, and preserve unrelated NZCV/FPSR/QC and aliased source registers.
++TEST_F(Arm64HeavyOptimizerFrontendTest, UrshlVectorAllWidthsAndAliases) {
++  if (!host_platform::kHasAVX2) GTEST_SKIP();
++  for (unsigned size = 0; size < 4; ++size) {
++    const unsigned bits = 8u << size;
++    const uint64_t lane_mask = bits == 64 ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1);
++    for (bool q : {false, true}) {
++      if (!q && size == 3) continue;
++      const unsigned lanes = (q ? 128u : 64u) / bits;
++      const int shifts[] = {-128, -int(bits)-1, -int(bits), 1-int(bits), -2, -1,
++                            0, 1, int(bits)-1, int(bits), int(bits)+1, 127};
++      const uint64_t values[] = {0, 1, lane_mask, lane_mask >> 1,
++                                 uint64_t{1} << (bits - 1), 0xa5a5a5a5a5a5a5a5ULL};
++      for (unsigned alias = 0; alias < 5; ++alias) {
++        const uint8_t rd = 0;
++        const uint8_t rn = (alias == 1 || alias == 4) ? 0 : 1;
++        const uint8_t rm = (alias == 2 || alias == 4) ? 0 : (alias == 3 ? rn : 2);
++        const uint32_t code[] = {0x2e205400u | (uint32_t(q) << 30) |
++                                 (size << 22) | (uint32_t(rm) << 16) |
++                                 (uint32_t(rn) << 5) | rd};
++        for (unsigned phase = 0; phase < 12; ++phase) {
++          __uint128_t a = 0, m = 0;
++          for (unsigned lane = 0; lane < 128 / bits; ++lane) {
++            a |= __uint128_t{values[(phase + lane) % 6] & lane_mask} << (lane * bits);
++            const auto count = static_cast<uint8_t>(shifts[(phase + lane) % 12]);
++            const uint64_t raw = ((0x5a5a5a5a5a5a5a00ULL | count) & lane_mask);
++            m |= __uint128_t{raw} << (lane * bits);
++          }
++          state_.cpu.v[rd] = ~__uint128_t{0};
++          state_.cpu.v[rn] = a;
++          state_.cpu.v[rm] = m;
++          const __uint128_t source = state_.cpu.v[rn], counts = state_.cpu.v[rm];
++          __uint128_t expected = 0;
++          for (unsigned lane = 0; lane < lanes; ++lane) {
++            const uint64_t x = static_cast<uint64_t>(source >> (lane * bits)) & lane_mask;
++            const uint8_t raw = static_cast<uint8_t>(counts >> (lane * bits));
++            const int shift = raw < 128 ? int(raw) : int(raw) - 256;
++            __uint128_t result = 0;
++            if (shift >= 0 && unsigned(shift) < bits) {
++              result = __uint128_t{x} << shift;
++            } else if (shift < 0 && unsigned(-shift) <= bits) {
++              result = (__uint128_t{x} + (__uint128_t{1} << (-shift - 1))) >> -shift;
++            }
++            expected |= (result & lane_mask) << (lane * bits);
++          }
++          state_.cpu.emulated_fpsr = 0x0800001fu;
++          state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagNegative;
++          const auto flags = state_.cpu.flags;
++          state_.cpu.insn_addr = ToGuestAddr(code);
++          SCOPED_TRACE(::testing::Message() << "bits=" << bits << " q=" << q
++                       << " alias=" << alias << " phase=" << phase);
++          ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code)));
++          EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rd]), static_cast<uint64_t>(expected));
++          EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rd] >> 64),
++                    static_cast<uint64_t>(expected >> 64));
++          if (rn != rd) {
++            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rn]), static_cast<uint64_t>(source));
++            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rn] >> 64),
++                      static_cast<uint64_t>(source >> 64));
++          }
++          if (rm != rd) {
++            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rm]), static_cast<uint64_t>(counts));
++            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rm] >> 64),
++                      static_cast<uint64_t>(counts >> 64));
++          }
++          EXPECT_EQ(state_.cpu.flags, flags);
++          EXPECT_EQ(state_.cpu.emulated_fpsr, 0x0800001fu);
++        }
++      }
++    }
++  }
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, UshlVec16BBails) {
+   static const uint32_t code[] = {0x6e224420u};  // ushl v0.16b, v1.16b, v2.16b
+   state_.cpu.insn_addr = ToGuestAddr(code);

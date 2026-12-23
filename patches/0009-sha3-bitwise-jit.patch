@@ -1,0 +1,354 @@
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
+@@ -28,22 +28,66 @@
+     Undefined();
+   }
+ 
+-  // SHA3 (FEAT_SHA3): interpreter-only — bail.
++  // FEAT_SHA3 integer bitwise operations: lower all 128 bits to SSE2.
++  // No floating-point operations/flags and no host SHA3 ISA requirement.
++  // Read all guest sources first so every source/destination alias is valid.
+   void Eor3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
+-    UNUSED(rd, rn, rm, ra);
+-    Undefined();
++    NonRaisingSimdScope non_raising(this);
++    SimdRegister n = AllocTempSimdReg();
++    SimdRegister m = AllocTempSimdReg();
++    SimdRegister a = AllocTempSimdReg();
++    if (!success()) return;
++    LoadVReg(n, rn);
++    LoadVReg(m, rm);
++    LoadVReg(a, ra);
++    as_.Pxor(n, m);
++    as_.Pxor(n, a);
++    StoreVReg(rd, n);
+   }
+   void Bcax(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
+-    UNUSED(rd, rn, rm, ra);
+-    Undefined();
++    NonRaisingSimdScope non_raising(this);
++    SimdRegister n = AllocTempSimdReg();
++    SimdRegister m = AllocTempSimdReg();
++    SimdRegister a = AllocTempSimdReg();
++    if (!success()) return;
++    LoadVReg(n, rn);
++    LoadVReg(m, rm);
++    LoadVReg(a, ra);
++    as_.Pandn(a, m);  // ~Va & Vm (x86 operand order).
++    as_.Pxor(n, a);
++    StoreVReg(rd, n);
+   }
+   void Rax1(uint8_t rd, uint8_t rn, uint8_t rm) {
+-    UNUSED(rd, rn, rm);
+-    Undefined();
++    NonRaisingSimdScope non_raising(this);
++    SimdRegister n = AllocTempSimdReg();
++    SimdRegister m = AllocTempSimdReg();
++    SimdRegister wrap = AllocTempSimdReg();
++    if (!success()) return;
++    LoadVReg(n, rn);
++    LoadVReg(m, rm);
++    as_.Movdqa(wrap, m);
++    as_.Psllq(m, int8_t{1});
++    as_.Psrlq(wrap, int8_t{63});
++    as_.Por(m, wrap);  // independent rotation of both 64-bit lanes
++    as_.Pxor(n, m);
++    StoreVReg(rd, n);
+   }
+   void Xar(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t imm6) {
+-    UNUSED(rd, rn, rm, imm6);
+-    Undefined();
++    NonRaisingSimdScope non_raising(this);
++    SimdRegister n = AllocTempSimdReg();
++    SimdRegister m = AllocTempSimdReg();
++    if (!success()) return;
++    LoadVReg(n, rn);
++    LoadVReg(m, rm);
++    as_.Pxor(n, m);
++    // The decoder guarantees imm6 < 64. A zero rotate is just EOR.
++    if (imm6 != 0) {
++      as_.Movdqa(m, n);
++      as_.Psrlq(n, static_cast<int8_t>(imm6));
++      as_.Psllq(m, static_cast<int8_t>(64 - imm6));
++      as_.Por(n, m);
++    }
++    StoreVReg(rd, n);
+   }
+ 
+   // SM3/SM4 (interpreter only).
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -16328,24 +16328,63 @@
+   UNUSED_ARGS(op, rd, rn, rm);
+ }
+ 
++// SHA3 integer bitwise operations, using full-width guest-context loads and
++// stores. Every source is read before writing Vd; no sub-lane cache alias.
+ void HeavyOptimizerFrontend::Eor3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
+-  UndefinedReturningVoid();
+-  UNUSED_ARGS(rd, rn, rm, ra);
++  if (!success()) return;
++  FpRegister n = AllocTempSimdReg();
++  FpRegister m = AllocTempSimdReg();
++  FpRegister a = AllocTempSimdReg();
++  builder_.GenGetSimd<16>(n.machine_reg(), GetVRegOffset(rn));
++  builder_.GenGetSimd<16>(m.machine_reg(), GetVRegOffset(rm));
++  builder_.GenGetSimd<16>(a.machine_reg(), GetVRegOffset(ra));
++  GenRaw<x86_64::PxorXRegXReg>(n.machine_reg(), m.machine_reg());
++  GenRaw<x86_64::PxorXRegXReg>(n.machine_reg(), a.machine_reg());
++  builder_.GenSetSimd<16>(GetVRegOffset(rd), n.machine_reg());
+ }
+ 
+ void HeavyOptimizerFrontend::Bcax(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
+-  UndefinedReturningVoid();
+-  UNUSED_ARGS(rd, rn, rm, ra);
++  if (!success()) return;
++  FpRegister n = AllocTempSimdReg();
++  FpRegister m = AllocTempSimdReg();
++  FpRegister a = AllocTempSimdReg();
++  builder_.GenGetSimd<16>(n.machine_reg(), GetVRegOffset(rn));
++  builder_.GenGetSimd<16>(m.machine_reg(), GetVRegOffset(rm));
++  builder_.GenGetSimd<16>(a.machine_reg(), GetVRegOffset(ra));
++  GenRaw<x86_64::PandnXRegXReg>(a.machine_reg(), m.machine_reg());
++  GenRaw<x86_64::PxorXRegXReg>(n.machine_reg(), a.machine_reg());
++  builder_.GenSetSimd<16>(GetVRegOffset(rd), n.machine_reg());
+ }
+ 
+ void HeavyOptimizerFrontend::Rax1(uint8_t rd, uint8_t rn, uint8_t rm) {
+-  UndefinedReturningVoid();
+-  UNUSED_ARGS(rd, rn, rm);
++  if (!success()) return;
++  FpRegister n = AllocTempSimdReg();
++  FpRegister m = AllocTempSimdReg();
++  FpRegister wrap = AllocTempSimdReg();
++  builder_.GenGetSimd<16>(n.machine_reg(), GetVRegOffset(rn));
++  builder_.GenGetSimd<16>(m.machine_reg(), GetVRegOffset(rm));
++  GenRaw<x86_64::MovdqaXRegXReg>(wrap.machine_reg(), m.machine_reg());
++  GenRaw<x86_64::PsllqXRegImm>(m.machine_reg(), int8_t{1});
++  GenRaw<x86_64::PsrlqXRegImm>(wrap.machine_reg(), int8_t{63});
++  GenRaw<x86_64::PorXRegXReg>(m.machine_reg(), wrap.machine_reg());
++  GenRaw<x86_64::PxorXRegXReg>(n.machine_reg(), m.machine_reg());
++  builder_.GenSetSimd<16>(GetVRegOffset(rd), n.machine_reg());
+ }
+ 
+ void HeavyOptimizerFrontend::Xar(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t imm6) {
+-  UndefinedReturningVoid();
+-  UNUSED_ARGS(rd, rn, rm, imm6);
++  if (!success()) return;
++  FpRegister n = AllocTempSimdReg();
++  FpRegister m = AllocTempSimdReg();
++  builder_.GenGetSimd<16>(n.machine_reg(), GetVRegOffset(rn));
++  builder_.GenGetSimd<16>(m.machine_reg(), GetVRegOffset(rm));
++  GenRaw<x86_64::PxorXRegXReg>(n.machine_reg(), m.machine_reg());
++  if (imm6 != 0) {
++    GenRaw<x86_64::MovdqaXRegXReg>(m.machine_reg(), n.machine_reg());
++    GenRaw<x86_64::PsrlqXRegImm>(n.machine_reg(), static_cast<int8_t>(imm6));
++    GenRaw<x86_64::PsllqXRegImm>(m.machine_reg(), static_cast<int8_t>(64 - imm6));
++    GenRaw<x86_64::PorXRegXReg>(n.machine_reg(), m.machine_reg());
++  }
++  builder_.GenSetSimd<16>(GetVRegOffset(rd), n.machine_reg());
+ }
+ 
+ void HeavyOptimizerFrontend::Sm4e(uint8_t rd, uint8_t rn) {
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -32585,6 +32585,95 @@
+   for (int i = 0; i < 16; i++) {
+     EXPECT_EQ(r[i], static_cast<uint8_t>(n[i] ^ m[i])) << "lane " << i;
+   }
++}
++
++
++// SHA3 boolean and rotate instructions are translated, not executed by fallback.
++// Independent scalar reference concatenates the qword twice for a right rotate.
++TEST_F(Arm64LiteTranslateRegionTest, Sha3BitwiseAllAliasesAndRotates) {
++  constexpr uint8_t regs[][4] = {
++      {0, 1, 2, 3}, {1, 1, 2, 3}, {2, 1, 2, 3}, {3, 1, 2, 3},
++      {0, 1, 1, 3}, {0, 1, 2, 2}, {0, 1, 2, 1}, {31, 31, 31, 31},
++      {31, 30, 29, 28}, {2, 2, 2, 3}, {0, 31, 31, 31},
++  };
++  constexpr uint32_t bases[] = {0xce000000, 0xce200000, 0xce608c00, 0xce800000};
++  auto ror = [](uint64_t word, unsigned count) -> uint64_t {
++    __uint128_t twice = (static_cast<__uint128_t>(word) << 64) | word;
++    return static_cast<uint64_t>(twice >> count);
++  };
++  for (unsigned op = 0; op < 4; ++op) {
++    for (unsigned a = 0; a < sizeof(regs) / sizeof(regs[0]); ++a) {
++      const auto& r = regs[a];
++      for (unsigned imm = 0; imm < (op == 3 ? 64u : 1u); ++imm) {
++        // Exhaust every immediate with distinct operands, and boundaries for
++        // every alias layout. Bit 63 and distinct upper/lower lane patterns
++        // catch accidental whole-128-bit rather than per-qword rotation.
++        if (a != 0 && imm != 0 && imm != 1 && imm != 31 && imm != 32 && imm != 63) continue;
++        SCOPED_TRACE(::testing::Message() << "op=" << op << " alias=" << a << " imm=" << imm);
++        const unsigned rd = r[0], rn = r[1], rm = r[2], ra = r[3];
++        uint64_t original[32][2];
++        for (unsigned reg = 0; reg < 32; ++reg) {
++          original[reg][0] = 0x8000000000000001ULL ^ (0x9e3779b97f4a7c15ULL * reg);
++          original[reg][1] = 0x7ffffffffffffffeULL ^ (0xd6e8feb86659fd93ULL * reg);
++          std::memcpy(&state_.cpu.v[reg], original[reg], 16);
++        }
++        state_.cpu.flags = CPUState::kFlagNegative | CPUState::kFlagCarry;
++        state_.cpu.x[0] = 0xfedcba9876543210ULL;
++        uint64_t expected[2];
++        for (unsigned lane = 0; lane < 2; ++lane) {
++          const uint64_t n = original[rn][lane], m = original[rm][lane], v = original[ra][lane];
++          switch (op) {
++            case 0: expected[lane] = n ^ m ^ v; break;
++            case 1: expected[lane] = n ^ (m & ~v); break;
++            case 2: expected[lane] = n ^ ror(m, 63); break;
++            default: expected[lane] = ror(n ^ m, imm); break;
++          }
++        }
++        const uint32_t code[] = {
++            bases[op] | (rm << 16) | (rn << 5) | rd |
++            ((op < 2 ? ra : (op == 3 ? imm : 0)) << 10)};
++        ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++        for (unsigned reg = 0; reg < 32; ++reg) {
++          uint64_t got[2];
++          std::memcpy(got, &state_.cpu.v[reg], 16);
++          EXPECT_EQ(got[0], reg == rd ? expected[0] : original[reg][0]);
++          EXPECT_EQ(got[1], reg == rd ? expected[1] : original[reg][1]);
++        }
++        EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask,
++                  CPUState::kFlagNegative | CPUState::kFlagCarry);
++        EXPECT_EQ(state_.cpu.x[0], 0xfedcba9876543210ULL);
++      }
++    }
++  }
++}
++
++// Exercise guest vector context forwarding in one multi-instruction region:
++// Vd of one operation is an aliased input of subsequent operations.
++TEST_F(Arm64LiteTranslateRegionTest, Sha3BitwiseRegionChain) {
++  const uint32_t code[] = {
++      0xce000000 | (2u << 16) | (3u << 10) | (1u << 5),      // eor3 v0,v1,v2,v3
++      0xce200000 | (2u << 16) | (3u << 10),                  // bcax v0,v0,v2,v3
++      0xce608c00 | (1u << 16) | 4u,                         // rax1 v4,v0,v1
++      0xce800000 | (63u << 10) | (4u << 5) | 4u,             // xar v4,v4,v0,#63
++  };
++  const uint64_t input[][2] = {{0x0123456789abcdefULL, 0xfedcba9876543210ULL},
++                               {0x8000000000000001ULL, 0x00000000f0f0f0f0ULL},
++                               {0x5566778800ff00ffULL, 0x0f0f0f0faaaaaaaaULL}};
++  for (unsigned i = 0; i < 3; ++i) std::memcpy(&state_.cpu.v[i + 1], input[i], 16);
++  uint64_t v0[2], v4[2];
++  for (unsigned lane = 0; lane < 2; ++lane) {
++    uint64_t x = input[0][lane] ^ input[1][lane] ^ input[2][lane];
++    v0[lane] = x ^ (input[1][lane] & ~input[2][lane]);
++    uint64_t y = v0[lane] ^ ((input[0][lane] << 1) | (input[0][lane] >> 63));
++    y ^= v0[lane];
++    v4[lane] = (y << 1) | (y >> 63);
++  }
++  ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++  uint64_t got[2];
++  std::memcpy(got, &state_.cpu.v[0], 16);
++  EXPECT_EQ(got[0], v0[0]); EXPECT_EQ(got[1], v0[1]);
++  std::memcpy(got, &state_.cpu.v[4], 16);
++  EXPECT_EQ(got[0], v4[0]); EXPECT_EQ(got[1], v4[1]);
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, CmeqVec16B) {
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -10831,6 +10831,101 @@
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0x0F0F0F0F0F0F0F0FULL ^ 0x00FF00FF00FF00FFULL);
+ }
+ 
++
++// SHA3 boolean and rotate instructions are translated, not executed by fallback.
++// Independent scalar reference concatenates the qword twice for a right rotate.
++TEST_F(Arm64HeavyOptimizerFrontendTest, Sha3BitwiseAllAliasesAndRotates) {
++  constexpr uint8_t regs[][4] = {
++      {0, 1, 2, 3}, {1, 1, 2, 3}, {2, 1, 2, 3}, {3, 1, 2, 3},
++      {0, 1, 1, 3}, {0, 1, 2, 2}, {0, 1, 2, 1}, {31, 31, 31, 31},
++      {31, 30, 29, 28}, {2, 2, 2, 3}, {0, 31, 31, 31},
++  };
++  constexpr uint32_t bases[] = {0xce000000, 0xce200000, 0xce608c00, 0xce800000};
++  auto ror = [](uint64_t word, unsigned count) -> uint64_t {
++    __uint128_t twice = (static_cast<__uint128_t>(word) << 64) | word;
++    return static_cast<uint64_t>(twice >> count);
++  };
++  for (unsigned op = 0; op < 4; ++op) {
++    for (unsigned a = 0; a < sizeof(regs) / sizeof(regs[0]); ++a) {
++      const auto& r = regs[a];
++      for (unsigned imm = 0; imm < (op == 3 ? 64u : 1u); ++imm) {
++        // Exhaust every immediate with distinct operands, and boundaries for
++        // every alias layout. Bit 63 and distinct upper/lower lane patterns
++        // catch accidental whole-128-bit rather than per-qword rotation.
++        if (a != 0 && imm != 0 && imm != 1 && imm != 31 && imm != 32 && imm != 63) continue;
++        SCOPED_TRACE(::testing::Message() << "op=" << op << " alias=" << a << " imm=" << imm);
++        const unsigned rd = r[0], rn = r[1], rm = r[2], ra = r[3];
++        uint64_t original[32][2];
++        for (unsigned reg = 0; reg < 32; ++reg) {
++          original[reg][0] = 0x8000000000000001ULL ^ (0x9e3779b97f4a7c15ULL * reg);
++          original[reg][1] = 0x7ffffffffffffffeULL ^ (0xd6e8feb86659fd93ULL * reg);
++          std::memcpy(&state_.cpu.v[reg], original[reg], 16);
++        }
++        state_.cpu.flags = CPUState::kFlagNegative | CPUState::kFlagCarry;
++        state_.cpu.x[0] = 0xfedcba9876543210ULL;
++        uint64_t expected[2];
++        for (unsigned lane = 0; lane < 2; ++lane) {
++          const uint64_t n = original[rn][lane], m = original[rm][lane], v = original[ra][lane];
++          switch (op) {
++            case 0: expected[lane] = n ^ m ^ v; break;
++            case 1: expected[lane] = n ^ (m & ~v); break;
++            case 2: expected[lane] = n ^ ror(m, 63); break;
++            default: expected[lane] = ror(n ^ m, imm); break;
++          }
++        }
++        const uint32_t code[] = {
++            bases[op] | (rm << 16) | (rn << 5) | rd |
++            ((op < 2 ? ra : (op == 3 ? imm : 0)) << 10)};
++        bool ok = false;
++        const auto end = ToGuestAddr(code) + sizeof(code);
++        EXPECT_EQ(RunRegion(&state_, code, end, &ok), end);
++        ASSERT_TRUE(ok);
++        for (unsigned reg = 0; reg < 32; ++reg) {
++          uint64_t got[2];
++          std::memcpy(got, &state_.cpu.v[reg], 16);
++          EXPECT_EQ(got[0], reg == rd ? expected[0] : original[reg][0]);
++          EXPECT_EQ(got[1], reg == rd ? expected[1] : original[reg][1]);
++        }
++        EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask,
++                  CPUState::kFlagNegative | CPUState::kFlagCarry);
++        EXPECT_EQ(state_.cpu.x[0], 0xfedcba9876543210ULL);
++      }
++    }
++  }
++}
++
++// Exercise guest vector context forwarding in one multi-instruction region:
++// Vd of one operation is an aliased input of subsequent operations.
++TEST_F(Arm64HeavyOptimizerFrontendTest, Sha3BitwiseRegionChain) {
++  const uint32_t code[] = {
++      0xce000000 | (2u << 16) | (3u << 10) | (1u << 5),      // eor3 v0,v1,v2,v3
++      0xce200000 | (2u << 16) | (3u << 10),                  // bcax v0,v0,v2,v3
++      0xce608c00 | (1u << 16) | 4u,                         // rax1 v4,v0,v1
++      0xce800000 | (63u << 10) | (4u << 5) | 4u,             // xar v4,v4,v0,#63
++  };
++  const uint64_t input[][2] = {{0x0123456789abcdefULL, 0xfedcba9876543210ULL},
++                               {0x8000000000000001ULL, 0x00000000f0f0f0f0ULL},
++                               {0x5566778800ff00ffULL, 0x0f0f0f0faaaaaaaaULL}};
++  for (unsigned i = 0; i < 3; ++i) std::memcpy(&state_.cpu.v[i + 1], input[i], 16);
++  uint64_t v0[2], v4[2];
++  for (unsigned lane = 0; lane < 2; ++lane) {
++    uint64_t x = input[0][lane] ^ input[1][lane] ^ input[2][lane];
++    v0[lane] = x ^ (input[1][lane] & ~input[2][lane]);
++    uint64_t y = v0[lane] ^ ((input[0][lane] << 1) | (input[0][lane] >> 63));
++    y ^= v0[lane];
++    v4[lane] = (y << 1) | (y >> 63);
++  }
++  bool ok = false;
++        const auto end = ToGuestAddr(code) + sizeof(code);
++        EXPECT_EQ(RunRegion(&state_, code, end, &ok), end);
++        ASSERT_TRUE(ok);
++  uint64_t got[2];
++  std::memcpy(got, &state_.cpu.v[0], 16);
++  EXPECT_EQ(got[0], v0[0]); EXPECT_EQ(got[1], v0[1]);
++  std::memcpy(got, &state_.cpu.v[4], 16);
++  EXPECT_EQ(got[0], v4[0]); EXPECT_EQ(got[1], v4[1]);
++}
++
+ // BSL .16B (Q=1): Vd is the select mask — result bit = Vd ? Vn : Vm.
+ TEST_F(Arm64HeavyOptimizerFrontendTest, BslVec16B) {
+   static const uint32_t code[] = {BslVec(/*q=*/true, 0, 1, 2)};

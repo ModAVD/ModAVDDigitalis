@@ -1,0 +1,269 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 0b90eba..25d784f 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -7678,8 +7678,8 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+   // built with the PCMPEQD-self ; PSRLD/PSRLQ 1 idiom. FP16 (needs an F16C
+   // round-trip absent from the backend Gen inputs) bails to lite; the decoder
+   // already rejects the reserved sz=1&&!Q (.1D) shape.
+-  // SSHL / USHL / URSHL vector shifts. SSHL/USHL use 16/32/64-bit lanes;
+-  // URSHL additionally handles byte lanes and rounds only the right arm. Per-lane variable shift: the
++  // SSHL/USHL/SRSHL/URSHL vector shifts. All non-saturating variants
++  // use 8/16/32/64-bit lanes; the rounded forms round only the right arm. Per-lane variable shift: the
+   // amount is the signed low BYTE of each Vm lane, left when non-negative,
+   // plain (non-rounding) right when negative -- arithmetic for SSHL, logical
+   // for USHL. The bail histogram over real apps put USHL.2D at the top of the
+@@ -7701,14 +7701,16 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+   // ARM halfword result in its low 16 bits for every count (left counts >= 16
+   // clear it; logical rights of a zero-extended value and VPSRAVD's sign fill
+   // of a sign-extended one match ARM's 16-bit right shifts), and the two
+-  // halves are merged back. URSHL byte lanes similarly expand each of four
++  // halves are merged back. Byte lanes similarly expand each of four
+   // byte positions into a dword. No arithmetic saturation or FPSR.QC updates.
+   if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSshl ||
+       args.opcode == Decoder::AdvSimdThreeSameOpcode::kUshl ||
++      args.opcode == Decoder::AdvSimdThreeSameOpcode::kSrshl ||
+       args.opcode == Decoder::AdvSimdThreeSameOpcode::kUrshl) {
+     const bool is_64bit = (args.size == 0b11);
+-    const bool is_rounding = args.opcode == Decoder::AdvSimdThreeSameOpcode::kUrshl;
+-    if ((args.size == 0b00 && !is_rounding) || !host_platform::kHasAVX2) {
++    const bool is_rounding = args.opcode == Decoder::AdvSimdThreeSameOpcode::kUrshl ||
++                             args.opcode == Decoder::AdvSimdThreeSameOpcode::kSrshl;
++    if (!host_platform::kHasAVX2) {
+       UndefinedReturningVoid();
+       return;
+     }
+@@ -7716,7 +7718,8 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+       UndefinedReturningVoid();  // .1D is ARM-reserved.
+       return;
+     }
+-    const bool is_signed = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSshl);
++    const bool is_signed = args.opcode == Decoder::AdvSimdThreeSameOpcode::kSshl ||
++                           args.opcode == Decoder::AdvSimdThreeSameOpcode::kSrshl;
+ 
+     FpRegister xa = AllocTempSimdReg();
+     FpRegister xsh = AllocTempSimdReg();
+@@ -7742,16 +7745,22 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+       }
+ 
+       if (is_rounding) {
+-        // For unsigned rounded-right shifts, avoid overflowing the lane
+-        // with the rounding bias: right = (a >> s) + ((a >> (s-1)) & 1).
+-        // Logical AVX2 shifts zero oversized counts: at s==32 only the
+-        // round bit survives; at s>32 both contributions are zero.
+-        // At s==0, s-1 wraps to UINT32_MAX, contributing no rounding.
++        // Avoid overflowing the lane with the rounding bias:
++        // right = (a >> s) + ((a >> (s-1)) & 1), arithmetic for SRSHL.
++        // Unsigned s==32 retains only the top round bit; s>32 gives zero.
++        // Signed oversized arithmetic shifts replicate the sign; adding
++        // the sign bit gives zero, as ARM requires. The signed right arm
++        // is masked below for all non-negative shift counts.
+         FpRegister xsm1 = AllocOnesSimdReg();
+         GenRaw<x86_64::PadddXRegXReg>(xsm1.machine_reg(), xs.machine_reg());
+         FpRegister xrb = AllocTempSimdReg();
+-        GenRaw<x86_64::VpsrlvdXRegXRegXReg>(
+-            xrb.machine_reg(), xv.machine_reg(), xsm1.machine_reg());
++        if (is_signed) {
++          GenRaw<x86_64::VpsravdXRegXRegXReg>(
++              xrb.machine_reg(), xv.machine_reg(), xsm1.machine_reg());
++        } else {
++          GenRaw<x86_64::VpsrlvdXRegXRegXReg>(
++              xrb.machine_reg(), xv.machine_reg(), xsm1.machine_reg());
++        }
+         FpRegister xone = AllocOnesSimdReg();
+         GenRaw<x86_64::PsrldXRegImm>(xone.machine_reg(), int8_t{31});
+         GenRaw<x86_64::PandXRegXReg>(xrb.machine_reg(), xone.machine_reg());
+@@ -7772,10 +7781,9 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+     };
+ 
+     if (args.size == 0b00) {
+-      // The existing byte shift (SSHL/USHL) is left unchanged. For URSHL,
+-      // zero-extend each byte into its containing dword, sign-extend the
+-      // corresponding count byte, and use the unsigned dword rounding path.
+-      // Results are narrowed before recombining, avoiding cross-byte carry.
++      // Extend each byte into its containing dword (zero- or sign-extend
++      // as appropriate), sign-extend its count, and reuse the dword arm.
++      // Narrow before recombining, avoiding cross-byte carry.
+       FpRegister xres = AllocZeroedSimdReg();
+       for (int byte = 0; byte < 4; ++byte) {
+         const auto expand = static_cast<int8_t>(24 - 8 * byte);
+@@ -7784,7 +7792,11 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+         GenRaw<x86_64::MovdqaXRegXReg>(xv.machine_reg(), xa.machine_reg());
+         GenRaw<x86_64::MovdqaXRegXReg>(xc.machine_reg(), xsh.machine_reg());
+         GenRaw<x86_64::PslldXRegImm>(xv.machine_reg(), expand);
+-        GenRaw<x86_64::PsrldXRegImm>(xv.machine_reg(), int8_t{24});
++        if (is_signed) {
++          GenRaw<x86_64::PsradXRegImm>(xv.machine_reg(), int8_t{24});
++        } else {
++          GenRaw<x86_64::PsrldXRegImm>(xv.machine_reg(), int8_t{24});
++        }
+         GenRaw<x86_64::PslldXRegImm>(xc.machine_reg(), expand);
+         GenRaw<x86_64::PsradXRegImm>(xc.machine_reg(), int8_t{24});
+         FpRegister xr = shift_dwords(xv, xc);
+@@ -7860,6 +7872,21 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+       GenRaw<x86_64::VpsrlvqXRegXRegXReg>(
+           xshifted.machine_reg(), xright.machine_reg(), xs.machine_reg());
+       GenRaw<x86_64::PxorXRegXReg>(xshifted.machine_reg(), xm.machine_reg());
++      if (is_rounding) {
++        // Arithmetic shift of a^m then another xor with m, now by s-1.
++        // Using a *logical* round-bit shift would incorrectly leave -1
++        // for negative a at s>64, when SRSHL requires zero.
++        FpRegister xsm1 = AllocOnesSimdReg();
++        GenRaw<x86_64::PaddqXRegXReg>(xsm1.machine_reg(), xs.machine_reg());
++        FpRegister xrb = AllocTempSimdReg();
++        GenRaw<x86_64::VpsrlvqXRegXRegXReg>(
++            xrb.machine_reg(), xright.machine_reg(), xsm1.machine_reg());
++        GenRaw<x86_64::PxorXRegXReg>(xrb.machine_reg(), xm.machine_reg());
++        FpRegister xone = AllocOnesSimdReg();
++        GenRaw<x86_64::PsrlqXRegImm>(xone.machine_reg(), int8_t{63});
++        GenRaw<x86_64::PandXRegXReg>(xrb.machine_reg(), xone.machine_reg());
++        GenRaw<x86_64::PaddqXRegXReg>(xshifted.machine_reg(), xrb.machine_reg());
++      }
+       // Sign restoration also fills inactive lanes. Retain negative counts only.
+       FpRegister neg = AllocZeroedSimdReg();
+       GenRaw<x86_64::PcmpgtqXRegXReg>(neg.machine_reg(), xsh.machine_reg());
+@@ -7869,8 +7896,8 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+       GenRaw<x86_64::VpsrlvqXRegXRegXReg>(xright.machine_reg(), xa.machine_reg(), xs.machine_reg());
+     }
+ 
+-    if (is_rounding) {
+-      // Same carry-free rounding identity for 64-bit lanes. In particular a
++    if (is_rounding && !is_signed) {
++      // Same carry-free rounding identity for unsigned 64-bit lanes. In particular a
+       // right shift by 64 returns bit 63, and larger counts return zero.
+       FpRegister xsm1 = AllocOnesSimdReg();
+       GenRaw<x86_64::PaddqXRegXReg>(xsm1.machine_reg(), xs.machine_reg());
+@@ -7888,10 +7915,10 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+     return;
+   }
+ 
+-  // SRSHL / SQRSHL (vector, 32-bit lanes only). Per-lane variable signed shift:
++  // SQRSHL (vector, 32-bit lanes only). Per-lane variable signed shift:
+   // the amount is the low BYTE of each Vm lane read as a signed value, left when
+-  // non-negative and rounding-right when negative. SQRSHL additionally saturates
+-  // the left arm.
++  // non-negative and rounding-right when negative, saturating the left arm.
++  // Non-saturating SRSHL is handled by the preceding width-general path.
+   //
+   // The lite tier lowers these by looping over lanes in GPRs with real branches,
+   // which is correct but slow and cannot be expressed in MachineIR without
+@@ -7912,8 +7939,7 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+   // The rounding uses the overflow-free identity
+   //     (a + (1 << (s-1))) >> s  ==  (a >> s) + ((a >> (s-1)) & 1)
+   // because computing the bias directly overflows for a == INT32_MAX, s == 1.
+-  if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSrshl ||
+-      args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqrshl) {
++  if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqrshl) {
+     if (args.size != 0b10 || !host_platform::kHasAVX2) {
+       UndefinedReturningVoid();
+       return;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 00bfea0..4289c17 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -18880,12 +18880,104 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UrshlVectorAllWidthsAndAliases) {
+   }
+ }
+ 
+-TEST_F(Arm64HeavyOptimizerFrontendTest, UshlVec16BBails) {
++TEST_F(Arm64HeavyOptimizerFrontendTest, UshlVec16BWithoutAvx2Bails) {
++  if (host_platform::kHasAVX2) GTEST_SKIP();
+   static const uint32_t code[] = {0x6e224420u};  // ushl v0.16b, v1.16b, v2.16b
+   state_.cpu.insn_addr = ToGuestAddr(code);
+   EXPECT_FALSE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code)));
+ }
+ 
++// SSHL/USHL/SRSHL: independent wide arithmetic reference, including
++// floor division for signed rounded right shifts. Verify complete Heavy
++// translation, low-byte-only counts, aliases, upper-half clearing, and
++// unchanged NZCV/FPSR/QC for every legal vector shape.
++TEST_F(Arm64HeavyOptimizerFrontendTest, NonSaturatingVectorShiftsAllWidthsAndAliases) {
++  if (!host_platform::kHasAVX2) GTEST_SKIP();
++  for (unsigned op : {0u, 1u, 2u}) {  // SSHL, USHL, SRSHL
++    const bool is_signed = op != 1;
++    const bool rounding = op == 2;
++    for (unsigned size = 0; size < 4; ++size) {
++      const unsigned bits = 8u << size;
++      const uint64_t mask = bits == 64 ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1);
++      for (bool q : {false, true}) {
++        if (!q && bits == 64) continue;
++        const unsigned lanes = (q ? 128u : 64u) / bits;
++        const int shifts[] = {-128, -int(bits)-1, -int(bits), 1-int(bits), -2, -1,
++                              0, 1, int(bits)-1, int(bits), int(bits)+1, 127};
++        const uint64_t values[] = {0, 1, mask, mask >> 1,
++                                   uint64_t{1} << (bits - 1), 0xa5a5a5a5a5a5a5a5ULL};
++        for (unsigned alias = 0; alias < 5; ++alias) {
++          const uint8_t rd = 0;
++          const uint8_t rn = (alias == 1 || alias == 4) ? 0 : 1;
++          const uint8_t rm = (alias == 2 || alias == 4) ? 0 : (alias == 3 ? rn : 2);
++          const uint32_t code[] = {0x0e204400u | (uint32_t(op == 1) << 29) |
++                                   (uint32_t(rounding) << 12) | (uint32_t(q) << 30) |
++                                   (size << 22) | (uint32_t(rm) << 16) |
++                                   (uint32_t(rn) << 5) | rd};
++          for (unsigned phase = 0; phase < 12; ++phase) {
++            __uint128_t a = 0, m = 0;
++            for (unsigned lane = 0; lane < 128 / bits; ++lane) {
++              a |= __uint128_t{values[(phase + lane) % 6] & mask} << (lane * bits);
++              const auto count = static_cast<uint8_t>(shifts[(phase + lane) % 12]);
++              const uint64_t raw = (0xa5a5a5a5a5a5a500ULL | count) & mask;
++              m |= __uint128_t{raw} << (lane * bits);
++            }
++            state_.cpu.v[rd] = ~__uint128_t{0};
++            state_.cpu.v[rn] = a;
++            state_.cpu.v[rm] = m;
++            const __uint128_t source = state_.cpu.v[rn], counts = state_.cpu.v[rm];
++            __uint128_t expected = 0;
++            for (unsigned lane = 0; lane < lanes; ++lane) {
++              const uint64_t raw = static_cast<uint64_t>(source >> (lane * bits)) & mask;
++              const uint8_t count = static_cast<uint8_t>(counts >> (lane * bits));
++              const int sh = count < 128 ? int(count) : int(count) - 256;
++              const bool negative = is_signed && ((raw >> (bits - 1)) != 0);
++              __int128 value = static_cast<__int128>(raw);
++              if (negative) value -= (__int128{1} << bits);
++              __uint128_t result = 0;
++              if (sh >= 0) {
++                if (unsigned(sh) < bits) result = __uint128_t{raw} << sh;
++              } else if (unsigned(-sh) > bits) {
++                if (!rounding && negative) result = mask;
++              } else {
++                if (rounding) value += (__int128{1} << (-sh - 1));
++                const auto divisor = __int128{1} << -sh;
++                const auto quotient = value / divisor;
++                // C++ divides toward zero; ARM right-shift floors.
++                result = static_cast<__uint128_t>(quotient -
++                         (value < 0 && value % divisor != 0 ? 1 : 0));
++              }
++              expected |= (result & mask) << (lane * bits);
++            }
++            state_.cpu.emulated_fpsr = 0x0800001fu;
++            state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagNegative;
++            const auto flags = state_.cpu.flags;
++            state_.cpu.insn_addr = ToGuestAddr(code);
++            SCOPED_TRACE(::testing::Message() << "op=" << op << " bits=" << bits
++                         << " q=" << q << " alias=" << alias << " phase=" << phase);
++            ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code)));
++            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rd]), static_cast<uint64_t>(expected));
++            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rd] >> 64),
++                      static_cast<uint64_t>(expected >> 64));
++            if (rn != rd) {
++              EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rn]), static_cast<uint64_t>(source));
++              EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rn] >> 64),
++                        static_cast<uint64_t>(source >> 64));
++            }
++            if (rm != rd) {
++              EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rm]), static_cast<uint64_t>(counts));
++              EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rm] >> 64),
++                        static_cast<uint64_t>(counts >> 64));
++            }
++            EXPECT_EQ(state_.cpu.flags, flags);
++            EXPECT_EQ(state_.cpu.emulated_fpsr, 0x0800001fu);
++          }
++        }
++      }
++    }
++  }
++}
++
+ // FRECPE / FRSQRTE must bail: Arm defines their results as 8-bit table estimates
+ // (FPRecipEstimate, FPRSqrtEstimate), which x86 cannot produce; the interpreter computes them.
+ TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpeFrsqrteVecBail) {

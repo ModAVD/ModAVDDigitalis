@@ -1,0 +1,80 @@
+From 1159b7d6453ba92cd9bc68fe234abc547baf0727 Mon Sep 17 00:00:00 2001
+From: ModAVD QA <qa@localhost>
+Date: Thu, 24 Dec 2026 01:23:55 +0800
+Subject: [PATCH] perf(lite): lower guarded FP pairwise
+ minimumNumber/maximumNumber
+
+---
+ .../lite_translate_region_exec_tests.cc                |  5 ++++-
+ .../lite_translator/arm64_to_x86_64/lite_translator.h  |  3 ++-
+ .../lite_translator_simd_three_same.inc                | 10 ++++++++--
+ 3 files changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 734923f3..f7b99e0c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -51035,11 +51035,14 @@ TEST_F(Arm64LiteTranslateRegionTest, FrsqrteMatchesArmPseudocode) {
+ // success for an earlier prefix. Compare each full region with the original
+ // interpreter, including exceptional values that deliberately take its slow
+ // path, signed zeros, aliased operands and inactive signalling-NaN lanes.
+-TEST_F(Arm64LiteTranslateRegionTest, FminpFmaxpVectorExactRegionVsInterpreter) {
++TEST_F(Arm64LiteTranslateRegionTest, FpPairwiseMinMaxVectorExactRegionVsInterpreter) {
+   constexpr uint32_t kBases[] = {
+       0x2E20F400u, 0x2EA0F400u,  // FMAXP/FMINP .2S
+       0x6E20F400u, 0x6EA0F400u,  // .4S
+       0x6E60F400u, 0x6EE0F400u,  // .2D
++      0x2E20C400u, 0x2EA0C400u,  // FMAXNMP/FMINNMP .2S
++      0x6E20C400u, 0x6EA0C400u,  // .4S
++      0x6E60C400u, 0x6EE0C400u,  // .2D
+   };
+   static_assert((0x2EA0F400u | (3u << 16) | (1u << 5) | 4u) == 0x2EA3F424u);
+   constexpr uint32_t kS[] = {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 3a59d7d2..775356e9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -271,7 +271,8 @@ class LiteTranslator {
+     if (args.is_fp16 || (!min_max && op != O::kFdivV)) return AdvSimdThreeSameLowering(args);
+     const bool is_double = args.size & 1;
+     if (min_max) {
+-      const bool pairwise = op == O::kFmaxpV || op == O::kFminpV;
++      const bool pairwise = op == O::kFmaxpV || op == O::kFminpV ||
++                            op == O::kFmaxnmpV || op == O::kFminnmpV;
+       FpNaNGuardSources({args.rn, args.rm}, is_double, FpLanes(args.q, is_double), pairwise);
+     }
+     AdvSimdThreeSameLowering(args);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index 1d1d03d8..c6328076 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -5617,11 +5617,14 @@
+       // Arm min/max lowering is exact for finite normals, signed zeros and
+       // infinities. No approximation or modification of FPCR/FPSR.
+       case Decoder::AdvSimdThreeSameOpcode::kFmaxpV:
+-      case Decoder::AdvSimdThreeSameOpcode::kFminpV: {
++      case Decoder::AdvSimdThreeSameOpcode::kFminpV:
++      case Decoder::AdvSimdThreeSameOpcode::kFmaxnmpV:
++      case Decoder::AdvSimdThreeSameOpcode::kFminnmpV: {
+         if (args.is_fp16) { Undefined(); return; }
+         const bool is_double = (args.size & 1);
+         if (is_double && !args.q) { Undefined(); return; }
+-        const bool is_max = args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxpV;
++        const bool is_max = args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxpV ||
++                            args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxnmpV;
+         SimdRegister n = AllocTempSimdReg();
+         SimdRegister m = AllocTempSimdReg();
+         SimdRegister evens = AllocTempSimdReg();
+@@ -5637,6 +5640,9 @@
+           as_.Shufps(evens, m, static_cast<int8_t>(0x88)); // [n0,n2,m0,m2]
+           as_.Shufps(n, m, static_cast<int8_t>(0xdd));     // [n1,n3,m1,m3]
+         }
++        // Both min/max families have identical non-NaN semantics. The
++        // guard already routes active NaN inputs to the original interpreter
++        // for its quiet-NaN suppression and signalling-NaN precedence.
+         if (!EmitArmFpMinMax(evens, n, is_max, /*is_nm=*/false, is_double)) return;
+         if (!args.q) {
+           as_.Pshufd(evens, evens, int8_t{0x08});  // [n pair, m pair, ...]
+-- 
+2.56.1.windows.2
+

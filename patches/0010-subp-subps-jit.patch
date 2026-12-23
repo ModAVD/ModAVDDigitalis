@@ -1,0 +1,289 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 958fc21d..1e5a1b6a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -4662,8 +4662,29 @@ Register HeavyOptimizerFrontend::Extr(Register src_n, Register src_m, uint8_t ls
+ }
+ 
+ void HeavyOptimizerFrontend::MteDataProc(const Decoder::MteDataProcArgs& args) {
+-  UndefinedReturningVoid();
+-  UNUSED_ARGS(args);
++  if (!success()) return;
++  if (args.opcode != Decoder::MteDataProcOpcode::kSubp &&
++      args.opcode != Decoder::MteDataProcOpcode::kSubps) {
++    UndefinedReturningVoid();
++    return;
++  }
++  // SUBP/SUBPS: both operands are SP-capable 56-bit signed addresses,
++  // sign-extended before the 64-bit subtract. No tag state is consulted.
++  auto sign_extend_address = [&](uint8_t reg) {
++    Register src = reg == 31 ? GetSp() : GetReg(reg);
++    Register result = Copy(src);
++    result = std::get<0>(GenInPlace<x86_64::ShlqRegImm>(result, int8_t{8}));
++    return std::get<0>(GenInPlace<x86_64::SarqRegImm>(result, int8_t{8}));
++  };
++  Register lhs = sign_extend_address(args.src1);
++  Register rhs = sign_extend_address(args.src2);
++  auto [result, flags] = GenInPlace<x86_64::SubqRegReg>(lhs, rhs);
++  if (args.opcode == Decoder::MteDataProcOpcode::kSubps) {
++    EmitMaterializeNZCV(flags, /*is_sub=*/true);
++  }
++  if (args.dst != 31) {
++    SetReg(args.dst, result);
++  }
+ }
+ 
+ void HeavyOptimizerFrontend::MteLoadStore(const Decoder::MteLoadStoreArgs& args) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index bf2c8d8c..397f3647 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -37,6 +37,7 @@
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/runtime_primitives/platform.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/scoped_exec_region.h"
+@@ -591,6 +592,91 @@ class Arm64HeavyOptimizerFrontendTest : public ::testing::Test {
+   ThreadState state_{};
+ };
+ 
++// Pure SUBP/SUBPS semantics (Arm A64): SignExtend address[55:0] individually,
++// then AddWithCarry(64) subtract. Tags/high bytes are ignored, SP is valid in
++// either source, destination 31 is XZR, and only SUBPS updates NZCV.
++TEST_F(Arm64HeavyOptimizerFrontendTest, SubpSubpsPointerArithmeticMatchesInterpreter) {
++  struct Case {
++    uint8_t rd, rn, rm;
++    uint64_t x1, x2, sp;
++  };
++  const Case cases[] = {
++      {0, 1, 2, 0xFA00000000000010ULL, 0x1500000000000000ULL, 0},
++      {1, 1, 2, 0x0A00000000000000ULL, 0x0B00000000000010ULL, 0},
++      {2, 1, 2, 0xFF7FFFFFFFFFFFFFULL, 0x1280000000000000ULL, 0},
++      {0, 1, 2, 0xAA80000000000000ULL, 0x007FFFFFFFFFFFFFULL, 0},
++      {0, 1, 2, 0xFF80000000000000ULL, 0xEA80000000000000ULL, 0},
++      {0, 1, 2, 0xAAFFFFFFFFFFFFFFULL, 0x1280000000000000ULL, 0},
++      {1, 31, 2, 0x1234ULL, 0xAB00000000001000ULL, 0xCD00000000001010ULL},
++      {2, 1, 31, 0xEF00000000001000ULL, 0x5678ULL, 0x0180000000000000ULL},
++      {31, 31, 31, 0xDEADULL, 0xBEEFULL, 0xFF80000000000000ULL},
++      {31, 1, 2, 0x0000000000000000ULL, 0x127FFFFFFFFFFFFFULL, 0x1234ULL},
++      {0, 1, 1, 0xAAFFFFFFFFFFFFF0ULL, 0x1234ULL, 0},
++  };
++  constexpr uint64_t kMask56 = (1ULL << 56) - 1;
++  constexpr uint64_t kSign56 = 1ULL << 55;
++  auto extend = [&](uint64_t p) { return ((p & kMask56) ^ kSign56) - kSign56; };
++  // Flag representation is deliberately nonzero initially; SUBP must preserve it.
++  constexpr uint16_t kInitialFlags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++  for (bool set_flags : {false, true}) {
++    for (const Case& c : cases) {
++      const uint32_t code[] = {
++          (set_flags ? 0xBAC00000u : 0x9AC00000u) | (uint32_t{c.rm} << 16) |
++          (uint32_t{c.rn} << 5) | c.rd,
++      };
++      const GuestAddr pc = ToGuestAddr(code);
++      const GuestAddr end = pc + sizeof(code);
++      SCOPED_TRACE(code[0]);
++      state_.cpu.x[0] = 0xDEADBEEFCAFEBABEULL;
++      state_.cpu.x[1] = c.x1;
++      state_.cpu.x[2] = c.x2;
++      state_.cpu.sp = c.sp;
++      state_.cpu.flags = kInitialFlags;
++      state_.cpu.insn_addr = pc;
++
++      ThreadState expected{};
++      expected.cpu.x[0] = state_.cpu.x[0];
++      expected.cpu.x[1] = c.x1;
++      expected.cpu.x[2] = c.x2;
++      expected.cpu.sp = c.sp;
++      expected.cpu.flags = kInitialFlags;
++      expected.cpu.insn_addr = pc;
++      InterpretInsn(&expected);
++      ASSERT_EQ(expected.cpu.insn_addr, end);
++
++      // Independently check the architectural bit-vector oracle, not just
++      // equality of two paths with potentially shared errors.
++      const uint64_t a = extend(c.rn == 31 ? c.sp : c.x1);
++      const uint64_t b = extend(c.rm == 31 ? c.sp : (c.rm == 1 ? c.x1 : c.x2));
++      const uint64_t result = a - b;
++      const uint16_t flags = set_flags
++          ? ((result >> 63 ? CPUState::kFlagNegative : 0) |
++             (result == 0 ? CPUState::kFlagZero : 0) |
++             (a >= b ? CPUState::kFlagCarry : 0) |
++             (((a ^ b) & (a ^ result)) >> 63 ? CPUState::kFlagOverflow : 0))
++          : kInitialFlags;
++      if (c.rd != 31) EXPECT_EQ(expected.cpu.x[c.rd], result);
++      EXPECT_EQ(expected.cpu.flags, flags);
++
++      MachineCode machine_code;
++      auto [stop_pc, success, instructions] =
++          HeavyOptimizeRegion(pc, &machine_code, HeavyOptimizeParams{.max_number_of_instructions = 1});
++      ASSERT_TRUE(success);
++      ASSERT_EQ(stop_pc, end);
++      ASSERT_EQ(instructions, 1u);
++      TranslationCache::GetInstance()->InvalidateGuestRange(pc, end + 4);
++      ScopedExecRegion exec(&machine_code);
++      TestingRunGeneratedCode(&state_, exec.get(), end);
++      EXPECT_EQ(state_.cpu.insn_addr, end);
++      EXPECT_EQ(state_.cpu.flags, expected.cpu.flags);
++      EXPECT_EQ(state_.cpu.sp, expected.cpu.sp);
++      for (unsigned reg = 0; reg < 3; ++reg) {
++        EXPECT_EQ(state_.cpu.x[reg], expected.cpu.x[reg]);
++      }
++    }
++  }
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, MovzX0Basic) {
+   static const uint32_t code[] = {MovzX(0, 0x1234)};
+   state_.cpu.insn_addr = ToGuestAddr(code);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 1bdfe4f2..dde85a18 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -18675,6 +18675,94 @@ TEST_F(Arm64LiteTranslateRegionTest, AddgSubgTagArithmetic) {
+   EXPECT_EQ(state_.cpu.x[0], 0x0200000000000FE0ULL);  // tag (5-3)=2, addr 0xFE0
+ }
+ 
++// Pure SUBP/SUBPS semantics (Arm A64): SignExtend address[55:0] individually,
++// then AddWithCarry(64) subtract. Tags/high bytes are ignored, SP is valid in
++// either source, destination 31 is XZR, and only SUBPS updates NZCV.
++TEST_F(Arm64LiteTranslateRegionTest, SubpSubpsPointerArithmeticMatchesInterpreter) {
++  struct Case {
++    uint8_t rd, rn, rm;
++    uint64_t x1, x2, sp;
++  };
++  const Case cases[] = {
++      {0, 1, 2, 0xFA00000000000010ULL, 0x1500000000000000ULL, 0},
++      {1, 1, 2, 0x0A00000000000000ULL, 0x0B00000000000010ULL, 0},
++      {2, 1, 2, 0xFF7FFFFFFFFFFFFFULL, 0x1280000000000000ULL, 0},
++      {0, 1, 2, 0xAA80000000000000ULL, 0x007FFFFFFFFFFFFFULL, 0},
++      {0, 1, 2, 0xFF80000000000000ULL, 0xEA80000000000000ULL, 0},
++      {0, 1, 2, 0xAAFFFFFFFFFFFFFFULL, 0x1280000000000000ULL, 0},
++      {1, 31, 2, 0x1234ULL, 0xAB00000000001000ULL, 0xCD00000000001010ULL},
++      {2, 1, 31, 0xEF00000000001000ULL, 0x5678ULL, 0x0180000000000000ULL},
++      {31, 31, 31, 0xDEADULL, 0xBEEFULL, 0xFF80000000000000ULL},
++      {31, 1, 2, 0x0000000000000000ULL, 0x127FFFFFFFFFFFFFULL, 0x1234ULL},
++      {0, 1, 1, 0xAAFFFFFFFFFFFFF0ULL, 0x1234ULL, 0},
++  };
++  constexpr uint64_t kMask56 = (1ULL << 56) - 1;
++  constexpr uint64_t kSign56 = 1ULL << 55;
++  auto extend = [&](uint64_t p) { return ((p & kMask56) ^ kSign56) - kSign56; };
++  // Flag representation is deliberately nonzero initially; SUBP must preserve it.
++  constexpr uint16_t kInitialFlags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++  for (bool set_flags : {false, true}) {
++    for (const Case& c : cases) {
++      const uint32_t code[] = {
++          (set_flags ? 0xBAC00000u : 0x9AC00000u) | (uint32_t{c.rm} << 16) |
++          (uint32_t{c.rn} << 5) | c.rd,
++      };
++      const GuestAddr pc = ToGuestAddr(code);
++      const GuestAddr end = pc + sizeof(code);
++      SCOPED_TRACE(code[0]);
++      state_.cpu.x[0] = 0xDEADBEEFCAFEBABEULL;
++      state_.cpu.x[1] = c.x1;
++      state_.cpu.x[2] = c.x2;
++      state_.cpu.sp = c.sp;
++      state_.cpu.flags = kInitialFlags;
++      state_.cpu.insn_addr = pc;
++
++      ThreadState expected{};
++      expected.cpu.x[0] = state_.cpu.x[0];
++      expected.cpu.x[1] = c.x1;
++      expected.cpu.x[2] = c.x2;
++      expected.cpu.sp = c.sp;
++      expected.cpu.flags = kInitialFlags;
++      expected.cpu.insn_addr = pc;
++      InterpretInsn(&expected);
++      ASSERT_EQ(expected.cpu.insn_addr, end);
++
++      // Independently check the architectural bit-vector oracle, not just
++      // equality of two paths with potentially shared errors.
++      const uint64_t a = extend(c.rn == 31 ? c.sp : c.x1);
++      const uint64_t b = extend(c.rm == 31 ? c.sp : (c.rm == 1 ? c.x1 : c.x2));
++      const uint64_t result = a - b;
++      const uint16_t flags = set_flags
++          ? ((result >> 63 ? CPUState::kFlagNegative : 0) |
++             (result == 0 ? CPUState::kFlagZero : 0) |
++             (a >= b ? CPUState::kFlagCarry : 0) |
++             (((a ^ b) & (a ^ result)) >> 63 ? CPUState::kFlagOverflow : 0))
++          : kInitialFlags;
++      if (c.rd != 31) EXPECT_EQ(expected.cpu.x[c.rd], result);
++      EXPECT_EQ(expected.cpu.flags, flags);
++
++      MachineCode machine_code;
++      auto [success, stop_pc] =
++          TryLiteTranslateRegion(pc,
++                                 &machine_code,
++                                 LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++      ASSERT_TRUE(success);
++      // Reject a partially translated region rather than dispatching the
++      // omitted instruction via the interpreter.
++      ASSERT_EQ(stop_pc, end);
++      TranslationCache::GetInstance()->InvalidateGuestRange(pc, end + 4);
++      HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++      TestingRunGeneratedCode(&state_, AsHostCode(host_code), end);
++      EXPECT_EQ(state_.cpu.insn_addr, end);
++      EXPECT_EQ(state_.cpu.flags, expected.cpu.flags);
++      EXPECT_EQ(state_.cpu.sp, expected.cpu.sp);
++      for (unsigned reg = 0; reg < 3; ++reg) {
++        EXPECT_EQ(state_.cpu.x[reg], expected.cpu.x[reg]);
++      }
++    }
++  }
++}
++
+ // RNDR (FEAT_RNG): MRS Xt, RNDR returns entropy and clears
+ // NZCV (success). Interpreter-only. Two draws differ; flags end cleared.
+ TEST_F(Arm64LiteTranslateRegionTest, RndrReturnsEntropyAndClearsFlags) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 4c5ac632..9e96fd9b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1394,12 +1394,39 @@
+ 
+   void Undefined() { success_ = false; }
+ 
+-  // MTE DP-2src (IRG/GMI/SUBP/SUBPS): bail to the interpreter. These
+-  // are rare in real workloads (MTE-built libraries only) and SUBPS
+-  // sets NZCV based on a 56-bit subtraction, which is awkward to emit
+-  // inline; the interpreter implementation is straightforward and the
+-  // cost is paid once per region containing one of these.
+-  void MteDataProc(const Decoder::MteDataProcArgs&) { success_ = false; }
++  // SUBP/SUBPS are pure pointer arithmetic: sign-extend each address's
++  // low 56 bits, then subtract at 64-bit width. Only SUBPS writes NZCV.
++  // IRG/GMI retain their existing interpreter path; no tag memory or
++  // MTE configuration is accessed here.
++  void MteDataProc(const Decoder::MteDataProcArgs& args) {
++    if (args.opcode != Decoder::MteDataProcOpcode::kSubp &&
++        args.opcode != Decoder::MteDataProcOpcode::kSubps) {
++      success_ = false;
++      return;
++    }
++    // Both inputs use SP for register 31; the destination uses XZR.
++    Register src1 = args.src1 == 31 ? GetSp() : GetReg(args.src1);
++    if (!success()) return;
++    Register src2 = args.src2 == 31 ? GetSp() : GetReg(args.src2);
++    if (!success()) return;
++    Register lhs = AllocTempReg();
++    if (!success()) return;
++    Register rhs = AllocTempReg();
++    if (!success()) return;
++    as_.Movq(lhs, src1);
++    as_.Movq(rhs, src2);
++    as_.Shlq(lhs, int8_t{8});
++    as_.Sarq(lhs, int8_t{8});
++    as_.Shlq(rhs, int8_t{8});
++    as_.Sarq(rhs, int8_t{8});
++    as_.Subq(lhs, rhs);
++    if (args.opcode == Decoder::MteDataProcOpcode::kSubps) {
++      EmitStoreArmNZCV(/*is_sub=*/true);
++    }
++    if (args.dst != 31) {
++      SetReg(args.dst, lhs);
++    }
++  }
+ 
+   // MTE load/store memory tags (LDG/STG/ST2G/STZG/STZ2G): bail to the
+   // interpreter. These are rare in shipping APKs (only emitted when a

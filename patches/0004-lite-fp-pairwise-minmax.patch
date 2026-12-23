@@ -1,0 +1,239 @@
+From 7c724060c45a10e2a3b189f5b1fafab9eb6c9a0b Mon Sep 17 00:00:00 2001
+From: ModAVD QA <qa@localhost>
+Date: Thu, 24 Dec 2026 01:22:46 +0800
+Subject: [PATCH] perf(lite): lower guarded FP32/FP64 pairwise min/max
+
+---
+ .../lite_translate_region_exec_tests.cc       | 85 +++++++++++++++++++
+ .../arm64_to_x86_64/lite_translator.cc        | 38 ++++++++-
+ .../arm64_to_x86_64/lite_translator.h         |  8 +-
+ .../lite_translator_simd_three_same.inc       | 34 ++++++++
+ 4 files changed, 161 insertions(+), 4 deletions(-)
+
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 1bdfe4f2..734923f3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -51031,6 +51031,91 @@ TEST_F(Arm64LiteTranslateRegionTest, FrsqrteMatchesArmPseudocode) {
+   }
+ }
+ 
++// Pairwise min/max must actually lower the instruction, not merely return
++// success for an earlier prefix. Compare each full region with the original
++// interpreter, including exceptional values that deliberately take its slow
++// path, signed zeros, aliased operands and inactive signalling-NaN lanes.
++TEST_F(Arm64LiteTranslateRegionTest, FminpFmaxpVectorExactRegionVsInterpreter) {
++  constexpr uint32_t kBases[] = {
++      0x2E20F400u, 0x2EA0F400u,  // FMAXP/FMINP .2S
++      0x6E20F400u, 0x6EA0F400u,  // .4S
++      0x6E60F400u, 0x6EE0F400u,  // .2D
++  };
++  static_assert((0x2EA0F400u | (3u << 16) | (1u << 5) | 4u) == 0x2EA3F424u);
++  constexpr uint32_t kS[] = {
++      0x3f800000, 0xc0200000, 0x40000000, 0, 0x80000000, 0x7f800000,
++      0xff800000, 0x00800000, 0x80800000, 0x00000001, 0x807fffff,
++      0x7fc01234, 0xffc04321, 0x7f800123, 0xff800321,
++  };
++  constexpr uint64_t kD[] = {
++      0x3ff0000000000000ULL, 0xc004000000000000ULL, 0x4000000000000000ULL,
++      0, 0x8000000000000000ULL, 0x7ff0000000000000ULL, 0xfff0000000000000ULL,
++      0x0010000000000000ULL, 0x8010000000000000ULL, 1, 0x800fffffffffffffULL,
++      0x7ff8000000001234ULL, 0xfff8000000004321ULL, 0x7ff0000000000123ULL,
++      0xfff0000000000321ULL,
++  };
++  constexpr uint32_t kMsrFpcrX0 = 0xd51b4400;
++  constexpr uint32_t kMrsFpsrX0 = 0xd53b4420;
++  const auto saved_mxcsr = _mm_getcsr();
++  struct RestoreMxcsr { unsigned saved; ~RestoreMxcsr() { _mm_setcsr(saved); } } restore{saved_mxcsr};
++  for (uint32_t base : kBases) {
++    const bool is_double = (base & (1u << 22)) != 0;
++    const bool q = (base & (1u << 30)) != 0;
++    for (uint32_t rd : {0u, 1u, 2u}) {
++      for (uint32_t rm : {1u, 2u}) {
++        const uint32_t code[] = {base | (rm << 16) | (1u << 5) | rd};
++        const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++        MachineCode generated;
++        auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
++            LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++        ASSERT_TRUE(success) << std::hex << code[0];
++        ASSERT_EQ(stop_pc, end) << std::hex << code[0];
++        auto host_code = GetDefaultCodePoolInstance()->Add(&generated);
++        for (uint32_t fpcr : {0u, 1u << 24, 1u << 25, (1u << 24) | (1u << 25), 3u << 22}) {
++          for (size_t i = 0; i < std::size(kS); ++i) {
++            for (bool reverse : {false, true}) {
++              const size_t j = (i + 1) % std::size(kS);
++              __uint128_t n, m;
++              if (is_double) {
++                n = (__uint128_t{kD[reverse ? i : j]} << 64) | kD[reverse ? j : i];
++                m = (__uint128_t{kD[i]} << 64) | kD[j];
++              } else {
++                const uint64_t np = (uint64_t{kS[reverse ? i : j]} << 32) | kS[reverse ? j : i];
++                const uint64_t mp = (uint64_t{kS[i]} << 32) | kS[j];
++                // Inactive upper halves in .2S deliberately contain sNaN.
++                n = (__uint128_t{q ? mp : 0x7f8000017f800001ULL} << 64) | np;
++                m = (__uint128_t{q ? np : 0xff800001ff800001ULL} << 64) | mp;
++              }
++              auto prepare = [&] {
++                _mm_setcsr(0x1f80);
++                state_.cpu.x[0] = fpcr;
++                Interpret(kMsrFpcrX0); // actual host MXCSR DAZ/FTZ+rounding update
++                state_.cpu.emulated_fpsr = 1u << 27;
++                state_.cpu.v[0] = ~__uint128_t{0};
++                state_.cpu.v[1] = n;
++                state_.cpu.v[2] = m;
++              };
++              prepare();
++              Interpret(code[0]);
++              const __uint128_t expected = state_.cpu.v[rd];
++              Interpret(kMrsFpsrX0);
++              const uint64_t expected_flags = state_.cpu.x[0];
++              prepare();
++              state_.cpu.insn_addr = start;
++              TestingRunGeneratedCode(&state_, AsHostCode(host_code), end);
++              ASSERT_EQ(state_.cpu.insn_addr, end);
++              EXPECT_TRUE(state_.cpu.v[rd] == expected) << std::hex << code[0] << " fpcr " << fpcr << " case " << i;
++              if (!q) EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rd] >> 64), 0u);
++              Interpret(kMrsFpsrX0);
++              EXPECT_EQ(state_.cpu.x[0], expected_flags) << std::hex << code[0] << " fpcr " << fpcr << " case " << i;
++            }
++          }
++        }
++      }
++    }
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index f0cd428c..3dbe9152 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -389,16 +389,50 @@ void LiteTranslator::EmitRecoveryExits() {
+ 
+ void LiteTranslator::FpNaNGuardSources(std::initializer_list<uint8_t> srcs,
+                                        bool is_double,
+-                                       int lanes) {
++                                       int lanes,
++                                       bool pairwise) {
+   SimdRegister any = AllocTempSimdReg();
+   SimdRegister x = AllocTempSimdReg();
+   Register mask = AllocTempReg();
++  // Only the new pairwise FP32/64 path needs this integer-only exceptional
++  // guard. Leave the existing NaN guards for unrelated operations unchanged.
++  SimdRegister limit = pairwise ? AllocTempSimdReg() : no_simd_register;
++  SimdRegister zero = pairwise ? AllocTempSimdReg() : no_simd_register;
+   if (!success()) return;
+   bool first = true;
+   for (uint8_t src : srcs) {
+     SimdRegister dst = first ? any : x;
+     LoadVReg(dst, src);
+-    if (is_double) {
++    if (pairwise) {
++      // The retained interpreter handles active NaNs (payload, signalling,
++      // FPCR.DN) and subnormals (including its existing FZ behavior). Use
++      // integer classification, which cannot set guest exception flags.
++      // In .2S, unused upper lanes must never contribute to the guard.
++      if (!is_double && lanes == 2) MaskLow64(dst);
++      if (is_double) { as_.Psllq(dst, int8_t{1}); as_.Psrlq(dst, int8_t{1}); }
++      else { as_.Pslld(dst, int8_t{1}); as_.Psrld(dst, int8_t{1}); }
++      as_.Pcmpeqd(limit, limit);
++      as_.Pxor(zero, zero);
++      if (is_double) {
++        as_.Psrlq(limit, int8_t{63}); as_.Psllq(limit, int8_t{52});
++        as_.Pcmpgtq(limit, dst);  // abs < min normal
++        as_.Pcmpeqq(zero, dst);
++      } else {
++        as_.Psrld(limit, int8_t{31}); as_.Pslld(limit, int8_t{23});
++        as_.Pcmpgtd(limit, dst);
++        as_.Pcmpeqd(zero, dst);
++      }
++      as_.Pandn(zero, limit);  // nonzero subnormal
++      as_.Pcmpeqd(limit, limit);
++      if (is_double) {
++        as_.Psrlq(limit, int8_t{53}); as_.Psllq(limit, int8_t{52});
++        as_.Pcmpgtq(dst, limit);  // abs > infinity (NaN)
++      } else {
++        as_.Psrld(limit, int8_t{24}); as_.Pslld(limit, int8_t{23});
++        as_.Pcmpgtd(dst, limit);
++      }
++      as_.Por(dst, zero);
++    } else if (is_double) {
+       as_.Cmpunordpd(dst, dst);
+     } else {
+       as_.Cmpunordps(dst, dst);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 448fb4c1..3a59d7d2 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -231,7 +231,8 @@ class LiteTranslator {
+   // Not covered (the interpreter is exact; a check after every FADD/FMUL/FMADD cost matmul 25%
+   // in two-gear): the sign of NaNs FADD/FSUB/FMUL/FMA make (Inf-Inf, 0*Inf), FPCR.DN and the
+   // signalling-before-quiet order of two NaN sources in arithmetic. FP16 is not guarded.
+-  void FpNaNGuardSources(std::initializer_list<uint8_t> srcs, bool is_double, int lanes);
++  void FpNaNGuardSources(std::initializer_list<uint8_t> srcs, bool is_double, int lanes,
++                         bool pairwise = false);
+   void FpNaNGuardResult(uint8_t rd, bool is_double);
+ 
+   // Mirror host MXCSR cumulative exception bits into emulated_fpsr at ARM FPSR
+@@ -269,7 +270,10 @@ class LiteTranslator {
+                          op == O::kFmaxnmpV || op == O::kFminnmpV;
+     if (args.is_fp16 || (!min_max && op != O::kFdivV)) return AdvSimdThreeSameLowering(args);
+     const bool is_double = args.size & 1;
+-    if (min_max) FpNaNGuardSources({args.rn, args.rm}, is_double, FpLanes(args.q, is_double));
++    if (min_max) {
++      const bool pairwise = op == O::kFmaxpV || op == O::kFminpV;
++      FpNaNGuardSources({args.rn, args.rm}, is_double, FpLanes(args.q, is_double), pairwise);
++    }
+     AdvSimdThreeSameLowering(args);
+     if (op == O::kFdivV) FpNaNGuardResult(args.rd, is_double);
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index d34f3253..1d1d03d8 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -5611,6 +5611,40 @@
+         as_.Addq(Assembler::rsp, 8);
+         return;
+       }
++      // Pairwise FP32/64 minimum/maximum: Vn's adjacent pairs then Vm's.
++      // The wrapper's integer guard preserves interpreter NaN/subnormal
++      // semantics and never examines inactive .2S lanes. The packed
++      // Arm min/max lowering is exact for finite normals, signed zeros and
++      // infinities. No approximation or modification of FPCR/FPSR.
++      case Decoder::AdvSimdThreeSameOpcode::kFmaxpV:
++      case Decoder::AdvSimdThreeSameOpcode::kFminpV: {
++        if (args.is_fp16) { Undefined(); return; }
++        const bool is_double = (args.size & 1);
++        if (is_double && !args.q) { Undefined(); return; }
++        const bool is_max = args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxpV;
++        SimdRegister n = AllocTempSimdReg();
++        SimdRegister m = AllocTempSimdReg();
++        SimdRegister evens = AllocTempSimdReg();
++        if (!success()) return;
++        LoadVReg(n, args.rn);
++        LoadVReg(m, args.rm);
++        if (!args.q) { MaskLow64(n); MaskLow64(m); }
++        as_.Movdqa(evens, n);
++        if (is_double) {
++          as_.Shufpd(evens, m, int8_t{0});     // [n0, m0]
++          as_.Shufpd(n, m, int8_t{3});         // [n1, m1]
++        } else {
++          as_.Shufps(evens, m, static_cast<int8_t>(0x88)); // [n0,n2,m0,m2]
++          as_.Shufps(n, m, static_cast<int8_t>(0xdd));     // [n1,n3,m1,m3]
++        }
++        if (!EmitArmFpMinMax(evens, n, is_max, /*is_nm=*/false, is_double)) return;
++        if (!args.q) {
++          as_.Pshufd(evens, evens, int8_t{0x08});  // [n pair, m pair, ...]
++          MaskLow64(evens);
++        }
++        StoreVReg(args.rd, evens);
++        return;
++      }
+       // FADDP Vd.<T>, Vn.<T>, Vm.<T> (vector) — add adjacent pairs across the
+       // concatenation of Vn and Vm.
+       //
+-- 
+2.56.1.windows.2
+
