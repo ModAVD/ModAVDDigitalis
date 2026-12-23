@@ -1,0 +1,879 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 4af3007c..4408df71 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -39,8 +39,8 @@ cc_library_headers {
+ // to the lite translator/interpreter.
+ //
+ // inline_intrinsic.h drives the guest-agnostic intrinsic->x86_64-SSE lowering
+-// (ProcessBindings); the frontend inlines intrinsics and never emits a call to
+-// one, so it needs no call-intrinsic lowering. That machinery and the
++// (ProcessBindings); most intrinsics are inlined. Exact FP32 estimates use
++// the generic pure integer helper-call ABI. The intrinsic machinery and the
+ // host x86_64 intrinsic implementations live in the riscv64 intrinsics header
+ // set (intrinsics-inl.h / intrinsics_process_bindings-inl.h / macro_assembler.h
+ // are host code-generation, not guest code), so the ARM64 backend reuses
+@@ -58,6 +58,7 @@ cc_library_static {
+         "libberberis_decoder_arm64_headers",
+         "libberberis_guest_state_arm64_headers",
+         "libberberis_heavy_optimizer_arm64_headers",
++        "libberberis_interpreter_arm64_headers",
+         "libberberis_intrinsics_riscv64_headers",
+         "libberberis_runtime_primitives_headers",
+     ],
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 958fc21d..dde69d74 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -35,6 +35,7 @@
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/fp_estimate.h"
+ 
+ namespace berberis {
+ 
+@@ -12295,7 +12296,50 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
+       return;
+     }
+ 
+-    // FRECPE / FRSQRTE: x86's estimates are not Arm's; they bail (default).
++    // Exact FP32 pair helper. Pass source and FPCR by value, receive
++    // vector result and exception flags as two GPRs. Never hide guest
++    // context writes from the optimizer inside a host call.
++    case Decoder::AdvSimdTwoRegMiscOpcode::kFrecpeV:
++    case Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV: {
++      if (args.is_fp16 || (args.size & 1)) { UndefinedReturningVoid(); return; }
++      const uint64_t rsqrt = args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV;
++      const Register fpcr = std::get<0>(Gen<x86_64::MovlRegOp>(
++          {.base = x86_64::kMachineRegRBP,
++           .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.cached_fpcr))}));
++      FpRegister source = AllocTempSimdReg();
++      builder_.GenGetSimd<16>(source.machine_reg(), vn_off);
++      Register lo = std::get<0>(Gen<x86_64::MovqRegXReg>(source.machine_reg()));
++      Register hi = AllocTempReg();
++      if (args.q) {
++        GenRaw<x86_64::PsrldqXRegImm>(source.machine_reg(), int8_t{8});
++        hi = std::get<0>(Gen<x86_64::MovqRegXReg>(source.machine_reg()));
++      }
++      auto estimate = [&](Register src) {
++        return std::get<1>(builder_.GenCallImm<FpEstimateSinglePair>(
++            GetFlagsRegister(), std::tuple{src, fpcr, rsqrt}));
++      };
++      const auto lo_out = estimate(lo);
++      FpRegister out = AllocTempSimdReg();
++      Register flags = lo_out[1];
++      if (args.q) {
++        const auto hi_out = estimate(hi);
++        // Assemble only after the calls: no live XMM across the second call.
++        GenRaw<x86_64::MovqXRegReg>(out.machine_reg(), lo_out[0]);
++        FpRegister upper = AllocTempSimdReg();
++        GenRaw<x86_64::MovqXRegReg>(upper.machine_reg(), hi_out[0]);
++        GenRaw<x86_64::PunpcklqdqXRegXReg>(out.machine_reg(), upper.machine_reg());
++        flags = std::get<0>(GenInPlace<x86_64::OrlRegReg>(flags, hi_out[1]));
++      } else {
++        GenRaw<x86_64::MovqXRegReg>(out.machine_reg(), lo_out[0]);
++      }
++      const int32_t fpsr_off = offsetof(ThreadState, cpu.emulated_fpsr);
++      Register fpsr = std::get<0>(Gen<x86_64::MovlRegOp>(
++          {.base = x86_64::kMachineRegRBP, .disp = fpsr_off}));
++      fpsr = std::get<0>(GenInPlace<x86_64::OrlRegReg>(fpsr, flags));
++      builder_.Gen<x86_64::MovlOpReg>({.base = x86_64::kMachineRegRBP, .disp = fpsr_off}, fpsr);
++      SetVRegFull(args.rd, out, args.q);
++      return;
++    }
+     // SQABS / SQNEG Vd.<T>, Vn.<T> — per-lane saturating signed abs / negate,
+     // size=00 .8B/.16B, 01 .4H/.8H, 10 .2S/.4S. INT_MIN_w is the only saturating
+     // input (|INT_MIN| and -INT_MIN both overflow) and maps to INT_MAX_w.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index bf2c8d8c..e6045b1d 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -38,6 +38,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+ #include "berberis/runtime_primitives/platform.h"
++#include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/scoped_exec_region.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+@@ -18811,12 +18812,9 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UshlVec16BBails) {
+   EXPECT_FALSE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code)));
+ }
+ 
+-// FRECPE / FRSQRTE must bail: Arm defines their results as 8-bit table estimates
+-// (FPRecipEstimate, FPRSqrtEstimate), which x86 cannot produce; the interpreter computes them.
+-TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpeFrsqrteVecBail) {
++// D-precision remains on the interpreter path. FP32 uses the exact helper.
++TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpeFrsqrteVecDoubleBail) {
+   static const uint32_t kInsns[] = {
+-      0x4EA1D820,  // frecpe v0.4s, v1.4s
+-      0x6EA1D820,  // frsqrte v0.4s, v1.4s
+       0x4EE1D820,  // frecpe v0.2d, v1.2d
+       0x6EE1D820,  // frsqrte v0.2d, v1.2d
+   };
+@@ -18829,4 +18827,176 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpeFrsqrteVecBail) {
+   }
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, FpEstimateVectorDifferential) {
++  constexpr uint32_t kValues[][4] = {
++      {0x40000000u, 0x3f800000u, 0x40800000u, 0x40400000u},
++      {0u, 0x80000000u, 0x7f800000u, 0xff800000u},
++      {0x7fc01234u, 0xffa01234u, 0x7f800001u, 0xffc56789u},
++      {0x00000001u, 0x007fffffu, 0x7f7fffffu, 0x80200000u},
++      {0x3f800000u, 0xbf800000u, 0x7f800001u, 0xff800001u},
++  };
++  for (auto rsqrt : {false, true}) {
++    for (auto q : {false, true}) {
++      for (unsigned rn : {0u, 1u}) {
++        const uint32_t code[] = {0x0ea1d800u | (uint32_t(rsqrt) << 29) |
++                                 (uint32_t(q) << 30) | (rn << 5)};
++        for (uint32_t mode = 0; mode < 16; ++mode) {
++          const uint32_t fpcr = mode << 22;
++          for (const auto& v : kValues) {
++            const __uint128_t src = __uint128_t{v[0]} | (__uint128_t{v[1]} << 32) |
++                                    (__uint128_t{v[2]} << 64) | (__uint128_t{v[3]} << 96);
++            auto init = [&] {
++              state_.cpu.insn_addr = ToGuestAddr(code);
++              state_.cpu.v[0] = ~__uint128_t{0};
++              state_.cpu.v[rn] = src;
++              state_.cpu.cached_fpcr = fpcr;
++              state_.cpu.emulated_fpsr = 1u << 27;
++            };
++            init();
++            InterpretInsn(&state_);
++            const auto expected = state_.cpu.v[0];
++            const auto expected_fpsr = state_.cpu.emulated_fpsr;
++            init();
++            ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code)));
++            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), static_cast<uint64_t>(expected));
++            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64),
++                      static_cast<uint64_t>(expected >> 64));
++            EXPECT_EQ(state_.cpu.emulated_fpsr, expected_fpsr);
++            EXPECT_EQ(state_.cpu.cached_fpcr, fpcr);
++            if (rn) EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rn]), static_cast<uint64_t>(src));
++          }
++        }
++      }
++    }
++  }
++}
++
++// Repeated estimate helper calls inside one optimized region. Distinct integer
++// and SIMD values are live across the calls; NZCV must survive the host call
++// clobbers, and later estimates must OR their exceptions into the original QC.
++TEST_F(Arm64HeavyOptimizerFrontendTest, FpEstimateRegionPreservesLiveState) {
++  const uint32_t code[] = {
++      MovzX(1, 100), MovzX(2, 200), MovzX(7, 5),
++      SubsImmX(31, 7, 5),                              // CMP X7, #5 (NZCV live).
++      FaddVec(false, true, 8, 4, 5),                   // V8 = V4 + V5, live across calls.
++      0x4ea1d806u,                                    // FRECPE V6.4S,V0.4S
++      0x6ea1d827u,                                    // FRSQRTE V7.4S,V1.4S
++      0x0ea1d80au,                                    // FRECPE V10.2S,V0.2S
++      CselX(3, 1, 2, kCondEQ),
++      FaddVec(false, true, 9, 8, 4),
++      AddRegX(12, 7, 3),
++      0x6ea1d82bu,                                    // FRSQRTE V11.4S,V1.4S, repeat.
++      CselX(13, 2, 1, kCondEQ),
++      FaddVec(false, true, 14, 9, 4),
++  };
++  constexpr uint32_t kSticky = (1u << 27) | 1u | 2u | 4u | 16u;
++  auto init = [&] {
++    state_.cpu.insn_addr = ToGuestAddr(code);
++    state_.cpu.flags = 0;
++    state_.cpu.cached_fpcr = 0;
++    state_.cpu.emulated_fpsr = 1u << 27;
++    SetV128(&state_, 0, 0x000000013f800000ULL, 0x7f80000080000000ULL);
++    SetV128(&state_, 1, 0x00000000bf800000ULL, 0x7fc012347f800001ULL);
++    SetV128(&state_, 4, 0x400000003f800000ULL, 0x4080000040400000ULL);
++    SetV128(&state_, 5, 0x3f80000040000000ULL, 0x4040000040800000ULL);
++    for (auto reg : {6, 7, 8, 9, 10, 11, 14}) {
++      SetV128(&state_, reg, 0xdeadbeefdeadbeefULL, 0xfedcba98fedcba98ULL);
++    }
++  };
++  init();
++  for (size_t i = 0; i < std::size(code); ++i) {
++    InterpretInsn(&state_);
++    ASSERT_EQ(state_.cpu.insn_addr, ToGuestAddr(code + i + 1));
++  }
++  const unsigned gprs[] = {1, 2, 3, 7, 12, 13};
++  const unsigned vectors[] = {0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 14};
++  uint64_t expected_gprs[std::size(gprs)];
++  __uint128_t expected_vectors[std::size(vectors)];
++  for (size_t i = 0; i < std::size(gprs); ++i) expected_gprs[i] = state_.cpu.x[gprs[i]];
++  for (size_t i = 0; i < std::size(vectors); ++i) expected_vectors[i] = state_.cpu.v[vectors[i]];
++  const auto expected_flags = state_.cpu.flags;
++  ASSERT_EQ(state_.cpu.emulated_fpsr, kSticky);
++
++  init();
++  const GuestAddr begin = ToGuestAddr(code), end = begin + sizeof(code);
++  MachineCode mc;
++  const auto [stop, ok, n] = HeavyOptimizeRegion(begin, &mc, HeavyOptimizeParams{.end_pc = end});
++  ASSERT_TRUE(ok);
++  ASSERT_EQ(stop, end);
++  ASSERT_EQ(n, std::size(code));
++  TranslationCache::GetInstance()->InvalidateGuestRange(begin, end + 4);
++  ScopedExecRegion exec(&mc);
++  TestingRunGeneratedCode(&state_, exec.get(), end);
++  ASSERT_EQ(state_.cpu.insn_addr, end);
++  for (size_t i = 0; i < std::size(gprs); ++i) {
++    EXPECT_EQ(state_.cpu.x[gprs[i]], expected_gprs[i]) << gprs[i];
++  }
++  for (size_t i = 0; i < std::size(vectors); ++i) {
++    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[vectors[i]]),
++              static_cast<uint64_t>(expected_vectors[i])) << vectors[i];
++    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[vectors[i]] >> 64),
++              static_cast<uint64_t>(expected_vectors[i] >> 64)) << vectors[i];
++  }
++  EXPECT_EQ(state_.cpu.x[3], 100u);
++  EXPECT_EQ(state_.cpu.x[12], 105u);
++  EXPECT_EQ(state_.cpu.x[13], 200u);
++  EXPECT_EQ(state_.cpu.flags, expected_flags);
++  EXPECT_EQ(state_.cpu.cached_fpcr, 0u);
++  EXPECT_EQ(state_.cpu.emulated_fpsr, kSticky);
++  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[10] >> 64), 0u);
++}
++
++// Old host arithmetic flags must survive a new estimate helper call and
++// subsequent host arithmetic. Read FPSR at the real interpreter MRS boundary;
++// this catches a lost MXCSR mirror when a formerly split region grows.
++TEST_F(Arm64HeavyOptimizerFrontendTest, FpEstimatePriorAndFollowingFpFlagsAtMrs) {
++  struct RestoreMxcsr {
++    uint32_t saved = _mm_getcsr();
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore;
++  const uint32_t code[] = {
++      0x1e251888u,  // FDIV S8,S4,S5 (1/0 -> DZC)
++      0x4ea1d806u,  // FRECPE V6.4S,V0.4S (tiny -> OFC + IXC)
++      0x1e2518a9u,  // FDIV S9,S5,S5 (0/0 -> IOC)
++  };
++  const uint32_t read_fpsr = 0xd53b4423u;  // MRS X3,FPSR
++  constexpr uint32_t kExpected = (1u << 27) | 1u | 2u | 4u | 16u;
++  auto init = [&] {
++    _mm_setcsr(0x1f80u);
++    state_.cpu.cached_fpcr = 0;
++    state_.cpu.emulated_fpsr = 1u << 27;
++    state_.cpu.v[0] = __uint128_t{1u} | (__uint128_t{0x3f800000u} << 32) |
++                      (__uint128_t{0x40000000u} << 64) | (__uint128_t{0x40800000u} << 96);
++    state_.cpu.v[4] = 0x3f800000u;
++    state_.cpu.v[5] = 0;
++  };
++  auto interpret = [&](const uint32_t& insn) {
++    state_.cpu.insn_addr = ToGuestAddr(&insn);
++    InterpretInsn(&state_);
++  };
++  init();
++  for (const auto& insn : code) interpret(insn);
++  interpret(read_fpsr);
++  ASSERT_EQ(state_.cpu.x[3], kExpected);
++  const auto expected_estimate = state_.cpu.v[6];
++  init();
++  const GuestAddr begin = ToGuestAddr(code), end = begin + sizeof(code);
++  state_.cpu.insn_addr = begin;
++  MachineCode mc;
++  const auto [stop, ok, n] = HeavyOptimizeRegion(begin, &mc, HeavyOptimizeParams{.end_pc = end});
++  ASSERT_TRUE(ok);
++  ASSERT_EQ(stop, end);
++  ASSERT_EQ(n, std::size(code));
++  TranslationCache::GetInstance()->InvalidateGuestRange(begin, end + 4);
++  ScopedExecRegion exec(&mc);
++  TestingRunGeneratedCode(&state_, exec.get(), end);
++  ASSERT_EQ(state_.cpu.insn_addr, end);
++  interpret(read_fpsr);
++  EXPECT_EQ(state_.cpu.x[3], kExpected);
++  EXPECT_EQ(state_.cpu.emulated_fpsr, kExpected);
++  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[6]), static_cast<uint64_t>(expected_estimate));
++  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[6] >> 64),
++            static_cast<uint64_t>(expected_estimate >> 64));
++}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/interpreter/arm64/fp_estimate_qa_standalone.cc b/cpu_emulation/interpreter/arm64/fp_estimate_qa_standalone.cc
+new file mode 100644
+index 00000000..45c1b563
+--- /dev/null
++++ b/cpu_emulation/interpreter/arm64/fp_estimate_qa_standalone.cc
+@@ -0,0 +1,130 @@
++/*
++ * Copyright (C) 2026 utzcoz
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// Standalone independent baseline differential; no Android dependencies.
++// c++ -O2 -std=c++20 -I cpu_emulation/interpreter/include \
++//   cpu_emulation/interpreter/arm64/fp_estimate_qa_standalone.cc -o fp_estimate_qa
++#include "berberis/interpreter/arm64/fp_estimate.h"
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <initializer_list>
++
++using berberis::FpEstimateSingle;
++using berberis::FpEstimateSinglePair;
++
++// Reproduce the original interpreter recurrence (not the new lookup table).
++static uint32_t Reference(uint32_t op, uint32_t fpcr, bool rsqrt, uint32_t& fpsr) {
++  constexpr uint64_t frac52 = (uint64_t{1} << 52) - 1;
++  uint64_t sign = op & 0x80000000u;
++  uint64_t frac = (op & 0x7fffffull) << 29;
++  int64_t exp = (op >> 23) & 0xff;
++  if (exp == 255 && frac) {
++    if (!(op & 0x00400000u)) fpsr |= 1;
++    return fpcr & (1u << 25) ? 0x7fc00000u : (op | 0x00400000u);
++  }
++  if (exp == 0 && frac == 0) {
++    fpsr |= 2u;
++    return static_cast<uint32_t>(sign | 0x7f800000u);
++  }
++  if (rsqrt && sign) {
++    fpsr |= 1u;
++    return 0x7fc00000u;
++  }
++  if (exp == 255) return static_cast<uint32_t>(sign);
++  if (rsqrt) {
++    if (exp == 0) {
++      while (!(frac >> 51)) {
++        frac = (frac << 1) & frac52;
++        --exp;
++      }
++      frac = (frac << 1) & frac52;
++    }
++    uint64_t a = (exp & 1) == 0 ? (0x100 | frac >> 44) : (0x80 | frac >> 45);
++    a = a < 256 ? a * 2 + 1 : (((a >> 1) << 1) + 1) * 2;
++    uint64_t b = 512;
++    while (a * (b + 1) * (b + 1) < (uint64_t{1} << 28)) ++b;
++    return static_cast<uint32_t>(((380 - exp) / 2) << 23) |
++           static_cast<uint32_t>((((b + 1) / 2) & 0xff) << 15);
++  }
++  if (exp == 0 && !(frac >> 50)) {
++    fpsr |= 20u;
++    return static_cast<uint32_t>(sign | 0x7f800000u);
++  }
++  if (exp == 0) {
++    if (!(frac >> 51)) {
++      exp = -1;
++      frac = (frac << 2) & frac52;
++    } else {
++      frac = (frac << 1) & frac52;
++    }
++  }
++  uint64_t a = (0x100 | frac >> 44) * 2 + 1;
++  uint64_t f = ((((uint64_t{1} << 19) / a + 1) / 2) & 0xff) << 44;
++  int64_t rexp = 253 - exp;
++  if (rexp == 0) {
++    f = (uint64_t{1} << 51) | (f >> 1);
++  } else if (rexp == -1) {
++    f = (uint64_t{1} << 50) | (f >> 2);
++    rexp = 0;
++  }
++  return static_cast<uint32_t>(sign | (static_cast<uint64_t>(rexp) << 23) | (f >> 29));
++}
++
++static uint64_t checked = 0;
++static void Check(uint32_t in, uint32_t fpcr, bool rsqrt) {
++  uint32_t expected_flags = 0x08000000u, got_flags = expected_flags;
++  auto expected = Reference(in, fpcr, rsqrt, expected_flags);
++  auto got = FpEstimateSingle(in, fpcr, rsqrt, got_flags);
++  if (got != expected || got_flags != expected_flags) {
++    std::fprintf(stderr, "FAIL input=%08x fpcr=%08x rsqrt=%d expected=%08x/%08x got=%08x/%08x\n",
++                 in, fpcr, rsqrt, expected, expected_flags, got, got_flags);
++    std::exit(1);
++  }
++  ++checked;
++}
++int main() {
++  // Every exponent, both signs, every 8-bit estimate-table index.
++  for (uint32_t e = 0; e <= 255; ++e) {
++    for (uint32_t index = 0; index < 256; ++index) {
++      for (uint32_t sign : {0u, 0x80000000u}) {
++        for (bool rsqrt : {false, true}) {
++          Check(sign | (e << 23) | (index << 15), 0, rsqrt);
++          Check(sign | (e << 23) | (index << 15) | 0x7fffu, 0, rsqrt);
++        }
++      }
++    }
++  }
++  uint32_t random = 0x12345678u;
++  for (int i = 0; i < 200000; ++i) {
++    random ^= random << 13;
++    random ^= random >> 17;
++    random ^= random << 5;
++    const uint32_t fpcr = (i & 15u) << 22;
++    for (bool rsqrt : {false, true}) {
++      Check(random, fpcr, rsqrt);
++      const uint32_t complement = ~random;
++      const uint64_t packed = uint64_t{random} | (uint64_t{complement} << 32);
++      uint32_t flags = 0;
++      const auto lo = Reference(random, fpcr, rsqrt, flags);
++      const auto hi = Reference(complement, fpcr, rsqrt, flags);
++      const auto [value, actual_flags] = FpEstimateSinglePair(packed, fpcr, rsqrt);
++      if (value != (uint64_t{lo} | (uint64_t{hi} << 32)) || flags != actual_flags) return 2;
++      ++checked;
++    }
++  }
++  std::printf("PASS %llu estimate+pair baseline comparisons\n", static_cast<unsigned long long>(checked));
++}
+diff --git a/cpu_emulation/interpreter/arm64/interpreter-main.cc b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+index bf05256e..a9bbb91a 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter-main.cc
++++ b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+@@ -14,6 +14,7 @@
+  * limitations under the License.
+  */
+ 
++#include "berberis/interpreter/arm64/fp_estimate.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+ 
+ #include <bit>
+@@ -199,6 +200,26 @@ void RunFmaSingle(ThreadState* state, uint32_t args) {
+   std::memcpy(&state->cpu.v[rd], result, sizeof(result));
+ }
+ 
++void RunFpEstimateSingle(ThreadState* state, uint32_t args) {
++  const unsigned rd = args & 31;
++  const unsigned rn = (args >> 5) & 31;
++  const bool q = args & (1u << 10);
++  const bool rsqrt = args & (1u << 11);
++  const __uint128_t src = state->cpu.v[rn];
++  auto& fpsr = state->cpu.emulated_fpsr;
++  const auto [lo, flags_lo] =
++      FpEstimateSinglePair(static_cast<uint64_t>(src), state->cpu.cached_fpcr, rsqrt);
++  __uint128_t result = lo;
++  fpsr |= static_cast<uint32_t>(flags_lo);
++  if (q) {
++    const auto [hi, flags_hi] =
++        FpEstimateSinglePair(static_cast<uint64_t>(src >> 64), state->cpu.cached_fpcr, rsqrt);
++    result |= static_cast<__uint128_t>(hi) << 64;
++    fpsr |= static_cast<uint32_t>(flags_hi);
++  }
++  state->cpu.v[rd] = result;
++}
++
+ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache) {
+   // Create interpreter/decoder ONCE and reuse across instructions.
+   // This eliminates per-instruction construction overhead (~60% of cost).
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 69eb6395..bd89dd5f 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -14,6 +14,7 @@
+  * limitations under the License.
+  */
+ 
++#include "berberis/interpreter/arm64/fp_estimate.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+ 
+ #include <atomic>
+@@ -9663,6 +9664,12 @@ class Interpreter {
+   // round-to-nearest overflow; no FPCR.FZ flushing). Raises IOC/DZC/OFC like the pseudocode;
+   // a NaN operand goes through FPProcessNaN (IOC for a signalling NaN, FPCR.DN).
+   uint64_t FpEstimate(uint64_t op, unsigned n, bool rsqrt) {
++    if (n == 32) {
++      return FpEstimateSingle(static_cast<uint32_t>(op),
++                              state_->cpu.cached_fpcr,
++                              rsqrt,
++                              state_->cpu.emulated_fpsr);
++    }
+     constexpr uint64_t kFrac52 = (uint64_t{1} << 52) - 1;
+     const unsigned fb = n == 32 ? 23 : 52;
+     const int64_t emax = n == 32 ? 0xff : 0x7ff;
+diff --git a/cpu_emulation/interpreter/include/berberis/interpreter/arm64/fp_estimate.h b/cpu_emulation/interpreter/include/berberis/interpreter/arm64/fp_estimate.h
+new file mode 100644
+index 00000000..ddb6a8d6
+--- /dev/null
++++ b/cpu_emulation/interpreter/include/berberis/interpreter/arm64/fp_estimate.h
+@@ -0,0 +1,129 @@
++/*
++ * Copyright (C) 2026 utzcoz
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_INTERPRETER_ARM64_FP_ESTIMATE_H_
++#define BERBERIS_INTERPRETER_ARM64_FP_ESTIMATE_H_
++
++#include <array>
++#include <cstdint>
++#include <tuple>
++
++namespace berberis {
++
++namespace fp_estimate_detail {
++
++// Same fixed-point recurrence as Interpreter::FpEstimate. The input range
++// is 128..511, so do the expensive square-root search once at compile time.
++constexpr std::array<uint32_t, 512> MakeRsqrtTable() {
++  std::array<uint32_t, 512> result{};
++  for (uint32_t i = 128; i < result.size(); ++i) {
++    uint64_t a = i < 256 ? i * 2 + 1 : (((i >> 1) << 1) + 1) * 2;
++    // First b >= 512 satisfying the original recurrence's stop condition.
++    uint64_t lo = 512, hi = 1024;
++    while (lo < hi) {
++      const uint64_t mid = (lo + hi) / 2;
++      if (a * (mid + 1) * (mid + 1) < (uint64_t{1} << 28)) {
++        lo = mid + 1;
++      } else {
++        hi = mid;
++      }
++    }
++    result[i] = static_cast<uint32_t>((lo + 1) / 2);
++  }
++  return result;
++}
++
++inline constexpr auto kRsqrt = MakeRsqrtTable();
++
++}  // namespace fp_estimate_detail
++
++// Share the existing FP32 interpreter estimate semantics with the JITs.
++// Exactly as the previous FpEstimate implementation, this implements FPCR.DN
++// and cumulative flags, but does not implement FPCR.FZ flushing or directed
++// FRECPE overflow rounding. Those are a separate architectural fix; do not
++// silently change them as part of an execution-path optimization.
++// Integer-only, with no dependence on host rounding or floating status.
++inline uint32_t FpEstimateSingle(uint32_t op, uint32_t fpcr, bool rsqrt, uint32_t& fpsr) {
++  constexpr uint64_t kFrac52 = (uint64_t{1} << 52) - 1;
++  const uint32_t sign = op & 0x80000000u;
++  constexpr uint32_t inf = 0x7f800000u;
++  uint64_t frac = uint64_t{op & 0x007fffffu} << 29;
++  int64_t exp = (op >> 23) & 0xff;
++  if (exp == 255 && frac) {
++    if (!(op & 0x00400000u)) fpsr |= 1u;  // IOC
++    return (fpcr & (1u << 25)) ? 0x7fc00000u : (op | 0x00400000u);
++  }
++  if (exp == 0 && frac == 0) {
++    fpsr |= 1u << 1;  // DZC
++    return sign | inf;
++  }
++  if (rsqrt && sign) {
++    fpsr |= 1u;  // IOC
++    return 0x7fc00000u;
++  }
++  if (exp == 255) return sign;
++  if (rsqrt) {
++    if (exp == 0) {
++      while (!(frac >> 51)) {
++        frac = (frac << 1) & kFrac52;
++        --exp;
++      }
++      frac = (frac << 1) & kFrac52;
++    }
++    const auto a = (exp & 1) == 0 ? (0x100 | frac >> 44) : (0x80 | frac >> 45);
++    const auto rexp = static_cast<uint32_t>((380 - exp) / 2);
++    return (rexp << 23) | ((fp_estimate_detail::kRsqrt[a] & 0xff) << 15);
++  }
++  if (exp == 0 && !(frac >> 50)) {
++    fpsr |= (1u << 2) | (1u << 4);  // OFC, IXC
++    return sign | inf;
++  }
++  if (exp == 0) {
++    if (!(frac >> 51)) {
++      exp = -1;
++      frac = (frac << 2) & kFrac52;
++    } else {
++      frac = (frac << 1) & kFrac52;
++    }
++  }
++  const uint64_t a = (0x100 | frac >> 44) * 2 + 1;
++  uint64_t f = ((((uint64_t{1} << 19) / a + 1) / 2) & 0xff) << 44;
++  int64_t rexp = 253 - exp;
++  if (rexp == 0) {
++    f = (uint64_t{1} << 51) | (f >> 1);
++  } else if (rexp == -1) {
++    f = (uint64_t{1} << 50) | (f >> 2);
++    rexp = 0;
++  }
++  return sign | (static_cast<uint32_t>(rexp) << 23) | static_cast<uint32_t>(f >> 29);
++}
++
++// Pure pair operation for heavy MachineIR's existing two-GPR return ABI.
++// The second return carries exception flags, not a hidden ThreadState write.
++inline std::tuple<uint64_t, uint64_t> FpEstimateSinglePair(uint64_t src,
++                                                           uint64_t fpcr,
++                                                           uint64_t rsqrt) {
++  uint32_t flags = 0;
++  const auto lo = FpEstimateSingle(static_cast<uint32_t>(src),
++                                   static_cast<uint32_t>(fpcr), rsqrt != 0, flags);
++  const auto hi = FpEstimateSingle(static_cast<uint32_t>(src >> 32),
++                                   static_cast<uint32_t>(fpcr), rsqrt != 0, flags);
++  return {uint64_t{lo} | (uint64_t{hi} << 32), flags};
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_INTERPRETER_ARM64_FP_ESTIMATE_H_
+diff --git a/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interpreter.h
+index 45264169..0213e609 100644
+--- a/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interpreter.h
+@@ -47,6 +47,10 @@ constexpr uint32_t PackFmaSingleArgs(uint8_t rd,
+ // an inline arithmetic operation and mirrors MXCSR on region exit.
+ void RunFmaSingle(ThreadState* state, uint32_t args);
+ 
++// Packed rd[4:0], rn[9:5], Q[10], rsqrt[11]. Vector FP32 estimates only.
++// Touches only Vd and cumulative FPSR; no decoder, dispatch or PC update.
++void RunFpEstimateSingle(ThreadState* state, uint32_t args);
++
+ // Batch interpreter — reuses Interpreter/Decoder objects across instructions
+ // to eliminate per-instruction construction overhead (~3x faster).
+ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index fd918fc5..85afb0ca 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -408,6 +408,22 @@ class Arm64LiteTranslateRegionTest : public ::testing::Test {
+     return true;
+   }
+ 
++  // For estimate tests: reject a partial translated prefix before running.
++  // The shared Run() intentionally permits partial translation in other tests.
++  template <typename T>
++  bool RunEstimateExact(T& code) {
++    const GuestAddr start = ToGuestAddr(code);
++    const GuestAddr end = start + sizeof(code);
++    state_.cpu.insn_addr = start;
++    MachineCode machine_code;
++    auto [success, stop_pc] = TryLiteTranslateRegion(
++        start, &machine_code, LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++    if (!success || stop_pc != end) return false;
++    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
++    TestingRunGeneratedCode(&state_, AsHostCode(host_code), end);
++    return state_.cpu.insn_addr == end;
++  }
++
+   // Like Run(), but takes an explicit (code, count) so variable-length regions
+   // built at runtime (e.g. the all-conditions branch matrix) can be executed.
+   bool RunN(const uint32_t* code, size_t n, GuestAddr expected_stop_addr) {
+@@ -50897,10 +50913,9 @@ TEST_F(Arm64LiteTranslateRegionTest, FaddpV2D) {
+   EXPECT_EQ(out[1], 7.0);  // 3+4
+ }
+ 
+-// FRECPE / FRSQRTE bail in lite: Arm defines their results as 8-bit table estimates
+-// (FPRecipEstimate, FPRSqrtEstimate), which x86 cannot produce. Interp-vs-EXPECTED, with the
+-// values an arm64 CPU gives.
+-TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteBailInterpVsExpected) {
++// ARM's estimates differ from x86 estimates. Scalar paths still bail;
++// 4S now runs the shared integer helper in JIT regions.
++TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteJitInterpVsExpected) {
+   static const uint32_t kFrecpeS[] = {0x5EA1D800};     // frecpe s0, s0
+   static const uint32_t kFrsqrteS[] = {0x7EA1D800};    // frsqrte s0, s0
+   static const uint32_t kFrecpeD[] = {0x5EE1D800};     // frecpe d0, d0
+@@ -50911,8 +50926,6 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteBailInterpVsExpected) {
+   EXPECT_FALSE(Run(kFrsqrteS, ToGuestAddr(kFrsqrteS) + sizeof(kFrsqrteS)));
+   EXPECT_FALSE(Run(kFrecpeD, ToGuestAddr(kFrecpeD) + sizeof(kFrecpeD)));
+   EXPECT_FALSE(Run(kFrsqrteD, ToGuestAddr(kFrsqrteD) + sizeof(kFrsqrteD)));
+-  EXPECT_FALSE(Run(kFrecpeV4S, ToGuestAddr(kFrecpeV4S) + sizeof(kFrecpeV4S)));
+-  EXPECT_FALSE(Run(kFrsqrteV4S, ToGuestAddr(kFrsqrteV4S) + sizeof(kFrsqrteV4S)));
+ 
+   const struct {
+     uint32_t in, frecpe, frsqrte;
+@@ -50937,10 +50950,10 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteBailInterpVsExpected) {
+     const __uint128_t lanes = (__uint128_t{c.in} << 96) | (__uint128_t{c.in} << 64) |
+                               (__uint128_t{c.in} << 32) | c.in;
+     state_.cpu.v[0] = lanes;
+-    Interpret(kFrecpeV4S[0]);
++    ASSERT_TRUE(RunEstimateExact(kFrecpeV4S));
+     EXPECT_EQ(static_cast<uint32_t>(state_.cpu.v[0] >> 96), c.frecpe) << std::hex << c.in;
+     state_.cpu.v[0] = lanes;
+-    Interpret(kFrsqrteV4S[0]);
++    ASSERT_TRUE(RunEstimateExact(kFrsqrteV4S));
+     EXPECT_EQ(static_cast<uint32_t>(state_.cpu.v[0] >> 96), c.frsqrte) << std::hex << c.in;
+   }
+ 
+@@ -50961,6 +50974,108 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteBailInterpVsExpected) {
+   }
+ }
+ 
++// The vector helper preserves every active lane, input aliasing, FPCR and
++// cumulative FPSR. Q=0 must ignore upper signalling NaNs and clear Vd.high.
++TEST_F(Arm64LiteTranslateRegionTest, FpEstimateVectorDifferential) {
++  constexpr uint32_t kValues[][4] = {
++      {0x40000000u, 0x3f800000u, 0x40800000u, 0x40400000u},
++      {0u, 0x80000000u, 0x7f800000u, 0xff800000u},
++      {0x7fc01234u, 0xffa01234u, 0x7f800001u, 0xffc56789u},
++      {0x00000001u, 0x007fffffu, 0x7f7fffffu, 0x80200000u},
++      {0x3f800000u, 0xbf800000u, 0x7f800001u, 0xff800001u},
++  };
++  for (auto rsqrt : {false, true}) {
++    for (auto q : {false, true}) {
++      for (unsigned rn : {0u, 1u}) {
++        const uint32_t code[] = {0x0ea1d800u | (uint32_t(rsqrt) << 29) |
++                                 (uint32_t(q) << 30) | (rn << 5)};
++        for (uint32_t mode = 0; mode < 16; ++mode) {
++          const uint32_t fpcr = mode << 22;
++          for (const auto& v : kValues) {
++            const __uint128_t src = __uint128_t{v[0]} | (__uint128_t{v[1]} << 32) |
++                                    (__uint128_t{v[2]} << 64) | (__uint128_t{v[3]} << 96);
++            auto init = [&] {
++              state_.cpu.v[0] = ~__uint128_t{0};
++              state_.cpu.v[rn] = src;
++              state_.cpu.cached_fpcr = fpcr;
++              state_.cpu.emulated_fpsr = 1u << 27;
++            };
++            init();
++            Interpret(code[0]);
++            const auto expected = state_.cpu.v[0];
++            const auto expected_fpsr = state_.cpu.emulated_fpsr;
++            init();
++            ASSERT_TRUE(RunEstimateExact(code));
++            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), static_cast<uint64_t>(expected));
++            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64),
++                      static_cast<uint64_t>(expected >> 64));
++            EXPECT_EQ(state_.cpu.emulated_fpsr, expected_fpsr);
++            EXPECT_EQ(state_.cpu.cached_fpcr, fpcr);
++            if (rn) EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rn]), static_cast<uint64_t>(src));
++          }
++        }
++      }
++    }
++  }
++}
++
++// A helper call must preserve caller-saved guest GPR mappings and resume
++// the region rather than bouncing through kEntryInterpret.
++TEST_F(Arm64LiteTranslateRegionTest, FpEstimatePreservesGprsAndResumes) {
++  const uint32_t code[] = {
++      MovzX(7, 0x1234), 0x6ea1d800u, AddImmX(7, 7, 1),
++  };
++  state_.cpu.v[0] = __uint128_t{0x3f800000u} | (__uint128_t{0x40000000u} << 32) |
++                    (__uint128_t{0x40400000u} << 64) | (__uint128_t{0x40800000u} << 96);
++  ASSERT_TRUE(RunEstimateExact(code));
++  EXPECT_EQ(state_.cpu.x[7], 0x1235u);
++  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), 0x3f3480003f7f8000ULL);
++  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), 0x3eff80003f138000ULL);
++}
++
++// Old host arithmetic flags must survive a new estimate helper call and
++// subsequent host arithmetic. Read FPSR at the real interpreter MRS boundary;
++// this catches a lost MXCSR mirror when a formerly split region grows.
++TEST_F(Arm64LiteTranslateRegionTest, FpEstimatePriorAndFollowingFpFlagsAtMrs) {
++  struct RestoreMxcsr {
++    uint32_t saved = _mm_getcsr();
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore;
++  const uint32_t code[] = {
++      0x1e251888u,  // FDIV S8,S4,S5 (1/0 -> DZC)
++      0x4ea1d806u,  // FRECPE V6.4S,V0.4S (tiny -> OFC + IXC)
++      0x1e2518a9u,  // FDIV S9,S5,S5 (0/0 -> IOC)
++  };
++  const uint32_t read_fpsr = 0xd53b4423u;  // MRS X3,FPSR
++  constexpr uint32_t kExpected = (1u << 27) | 1u | 2u | 4u | 16u;
++  auto init = [&] {
++    _mm_setcsr(0x1f80u);
++    state_.cpu.cached_fpcr = 0;
++    state_.cpu.emulated_fpsr = 1u << 27;
++    state_.cpu.v[0] = __uint128_t{1u} | (__uint128_t{0x3f800000u} << 32) |
++                      (__uint128_t{0x40000000u} << 64) | (__uint128_t{0x40800000u} << 96);
++    state_.cpu.v[4] = 0x3f800000u;
++    state_.cpu.v[5] = 0;
++  };
++  auto interpret = [&](const uint32_t& insn) {
++    state_.cpu.insn_addr = ToGuestAddr(&insn);
++    InterpretInsn(&state_);
++  };
++  init();
++  for (const auto& insn : code) interpret(insn);
++  interpret(read_fpsr);
++  ASSERT_EQ(state_.cpu.x[3], kExpected);
++  const auto expected_estimate = state_.cpu.v[6];
++  init();
++  ASSERT_TRUE(RunEstimateExact(code));
++  interpret(read_fpsr);
++  EXPECT_EQ(state_.cpu.x[3], kExpected);
++  EXPECT_EQ(state_.cpu.emulated_fpsr, kExpected);
++  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[6]), static_cast<uint64_t>(expected_estimate));
++  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[6] >> 64),
++            static_cast<uint64_t>(expected_estimate >> 64));
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 9e195432..1bd7fcc9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -282,6 +282,12 @@ LiteTranslator::CallerSavedRegs LiteTranslator::CaptureCallerSavedRegs() {
+ }
+ 
+ void LiteTranslator::CallFmaSingle(uint32_t args, CallerSavedRegs saved) {
++  CallFpHelper(RunFmaSingle, args, saved);
++  MarkFpDirty();
++}
++
++void LiteTranslator::CallFpHelper(void (*helper)(ThreadState*, uint32_t),
++                                  uint32_t args, CallerSavedRegs saved) {
+   for (auto reg : kAllocatableRegisters<Register>) {
+     if (saved.test(reg.GetPhysicalIndex())) as_.Push(reg);
+   }
+@@ -292,13 +298,12 @@ void LiteTranslator::CallFmaSingle(uint32_t args, CallerSavedRegs saved) {
+   EmitMxcsrToFpsrMirror();
+   as_.Movq(as_.rdi, as_.rbp);
+   as_.Movl(as_.rsi, static_cast<int32_t>(args));
+-  as_.Call(reinterpret_cast<const void*>(RunFmaSingle));
++  as_.Call(reinterpret_cast<const void*>(helper));
+   if (scratch != 0) as_.Addq(as_.rsp, scratch);
+   for (unsigned i = GpRegAllocator::kNumRegister; i-- > 0;) {
+     const auto reg = kAllocatableRegisters<Register>[i];
+     if (saved.test(reg.GetPhysicalIndex())) as_.Pop(reg);
+   }
+-  MarkFpDirty();
+ }
+ 
+ void LiteTranslator::ExitGeneratedCode(GuestAddr target) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 98be4aac..a6c1aeaf 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -665,6 +665,7 @@ class LiteTranslator {
+   using CallerSavedRegs = std::bitset<16>;
+   CallerSavedRegs CaptureCallerSavedRegs();
+   void CallFmaSingle(uint32_t args, CallerSavedRegs saved);
++  void CallFpHelper(void (*helper)(ThreadState*, uint32_t), uint32_t args, CallerSavedRegs saved);
+ 
+   // A host helper may perform FP arithmetic without allocating an XMM register.
+   void MarkFpDirty() { fp_dirty_ = true; }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+index aa5f6373..f48281ea 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+@@ -509,7 +509,16 @@
+         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+         return;
+       }
+-      // FRECPE/FRSQRTE: x86's estimates are not Arm's; they run in the interpreter (default).
++      // Exact FP32 estimate helper: x86 RCPPS/RSQRTPS would give different bits.
++      // Keep the JIT region alive and use the existing helper call ABI.
++      case Decoder::AdvSimdTwoRegMiscOpcode::kFrecpeV:
++      case Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV: {
++        if (args.is_fp16 || (args.size & 1)) { Undefined(); return; }
++        const bool rsqrt = args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV;
++        const uint32_t packed = args.rd | (args.rn << 5) | (args.q << 10) | (rsqrt << 11);
++        CallFpHelper(RunFpEstimateSingle, packed, CaptureCallerSavedRegs());
++        return;
++      }
+       // SQABS Vd.<T>, Vn.<T> — per-lane saturating signed absolute value.
+       // SQNEG Vd.<T>, Vn.<T> — per-lane saturating signed negate.
+       //   size=00 .8B/.16B  -> byte ops via PCMPGTB / PSUBB / PCMPEQB

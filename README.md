@@ -17,6 +17,7 @@ ModAVD 用的 [Digitalis](https://github.com/DigitalisX64) ARM64 转译层：让
 
 - `0001-lite-fp32.patch`：轻量翻译器的单精度融合乘加改走已有的软件实现，结果和 ARM 一致。
 - `0002-vk-layer-enumeration.patch`：系统在应用载入 libvulkan 之前就枚举它自带的 Vulkan 插件时，按正确的参数调用，不再当成 NativeActivity 入口。
+- `0003-neon-fp32-estimate-jit.patch`：将 ARM64 NEON FP32 向量倒数与平方根倒数估算留在 JIT 转译区内执行，共用现有解释器的整数估算算法、结果和累计异常标志，不使用 x86 近似指令。FP16、FP64 及标量 JIT 路径保持原状；现有解释器未实现的 FZ 和定向溢出舍入不在此补丁范围内。
 
 ## 组件
 
