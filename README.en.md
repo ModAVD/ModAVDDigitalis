@@ -16,6 +16,7 @@ The [Digitalis](https://github.com/DigitalisX64) ARM64 translator as used by Mod
 Current patches:
 
 - `0001-lite-fp32.patch`: single-precision fused multiply-add in the lite translator uses the existing software path, so results match ARM.
+- `0002-vk-layer-enumeration.patch`: when the system enumerates an app's bundled Vulkan layer before the app loads libvulkan, call it with the right arguments instead of treating it as a NativeActivity entry point.
 
 ## The component
 
