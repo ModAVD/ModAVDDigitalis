@@ -32,10 +32,9 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def check_bundle(bundle, pinned):
-    """The build must list and contain exactly the pinned files."""
-    built = (bundle / "SHA256SUMS").read_bytes()
-    want, got = read_sums(pinned), read_sums(built)
+def check_bundle(bundle):
+    """The build must contain exactly the files it lists."""
+    got = read_sums((bundle / "SHA256SUMS").read_bytes())
     files = {p.relative_to(bundle).as_posix() for p in (bundle / "system").rglob("*") if not p.is_dir()}
     if files != set(got):
         raise ValueError(f"Files differ from SHA256SUMS: {sorted(files ^ set(got))}")
@@ -43,10 +42,16 @@ def check_bundle(bundle, pinned):
         path = bundle / name
         if path.is_symlink() or sha256(path) != digest:
             raise ValueError(f"{name} does not match its own SHA256SUMS")
+    return sorted(got)
+
+
+def compare(bundle, pinned):
+    """The build must list exactly the pinned files."""
+    built = (bundle / "SHA256SUMS").read_bytes()
+    want, got = read_sums(pinned), read_sums(built)
     changed = sorted(n for n in want.keys() | got.keys() if want.get(n) != got.get(n))
     if changed or built != pinned:
         raise ValueError("The build differs from the pinned SHA256SUMS: " + (", ".join(changed) or "file order"))
-    return sorted(got)
 
 
 def pack(bundle, names, target):
@@ -84,9 +89,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("env", help="print the pins for GITHUB_OUTPUT")
-    packing = sub.add_parser("pack")
+    packing = sub.add_parser("pack", help="also packs a build that differs from the pinned hashes, as -unpinned")
     packing.add_argument("bundle", type=Path)
     packing.add_argument("out", type=Path)
+    packing.add_argument("--output", type=Path, help="file for pinned=true or false, such as GITHUB_OUTPUT")
+    comparing = sub.add_parser("compare", help="fail if the build differs from the pinned hashes")
+    comparing.add_argument("bundle", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "env":
@@ -95,11 +103,19 @@ def main():
                 print(f"{name}_url={data[name]['url']}\n{name}={data[name]['commit']}")
             print(f"android={data['android']}")
             return
+        pinned = (ROOT / "SHA256SUMS").read_bytes()
+        if args.command == "compare":
+            compare(args.bundle, pinned)
+            return
         version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
-        names = check_bundle(args.bundle, (ROOT / "SHA256SUMS").read_bytes())
+        names = check_bundle(args.bundle)
+        is_pinned = (args.bundle / "SHA256SUMS").read_bytes() == pinned
         args.out.mkdir(parents=True, exist_ok=True)
-        target = args.out / f"modavd-digitalis-{version}.zip"
+        target = args.out / f"modavd-digitalis-{version}{'' if is_pinned else '-unpinned'}.zip"
         pack(args.bundle, names, target)
+        if args.output:
+            with args.output.open("a", encoding="ascii", newline="\n") as stream:
+                stream.write(f"pinned={'true' if is_pinned else 'false'}\n")
         print(f"{target.name}: {len(names)} files, {sha256(target)}")
     except (ValueError, OSError, KeyError, TypeError) as error:
         sys.exit(f"component: {error}")
