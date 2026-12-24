@@ -29,21 +29,34 @@ index c83b2662f2b28f0fa9e2057b6e32e27b9d01833a..060becce6ec4eee7f1586d0017eeaeab
      // Restore FPSIMD from the chained block at the start of __reserved.
      // If the guest handler clobbered or unchained the FPSIMD context, the
 diff --git a/guest_os_primitives/arm64/guest_signal_fp_env_test.cc b/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
-index 590e76ba3047be2eeee5f91ee0bb8a327a76b33e..f952b954c94e8205ac7b59d4501721b2a95ecae3 100644
+index 590e76ba3047be2eeee5f91ee0bb8a327a76b33e..ae652dc7528860649fcb72b8d1e4f141f9a7e86f 100644
 --- a/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
 +++ b/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
-@@ -5,8 +5,10 @@
+@@ -5,14 +5,23 @@
  #include <pthread.h>
  #include <signal.h>
  #include <sys/syscall.h>
++#include <sys/wait.h>
 +#include <time.h>
  #include <unistd.h>
  
++#include <algorithm>
 +#include <atomic>
++#include <cerrno>
  #include <cstdint>
++#include <cstring>
++#include <iterator>
  
  #include "berberis/guest_abi/guest_call.h"
-@@ -83,6 +85,108 @@ TEST(GuestSignalFpEnv, HandlerInheritsFpcrAndFpsr) {
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_os_primitives/guest_signal.h"
+ #include "berberis/guest_os_primitives/guest_signal_arch.h"
++#include "berberis/guest_os_primitives/guest_thread.h"
++#include "berberis/guest_os_primitives/guest_thread_manager.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime/berberis.h"
+ 
+@@ -83,6 +92,167 @@ TEST(GuestSignalFpEnv, HandlerInheritsFpcrAndFpsr) {
    EXPECT_EQ(result.two_thirds, 0x3f2aaaaau);  // Rounded to nearest it ends in b.
  }
  
@@ -145,6 +158,65 @@ index 590e76ba3047be2eeee5f91ee0bb8a327a76b33e..f952b954c94e8205ac7b59d4501721b2
 +    stop = true;
 +    pthread_join(thread, nullptr);
 +    _exit(ok ? 0 : 1);
++  };
++  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
++}
++
++// Signals run their handler right away during a syscall. One that arrives during a fork must not
++// wait for a lock which the fork holds, to translate its handler.
++TEST(GuestSignalAction, ForkWhileSignalsArrive) {
++  auto run = [] {
++    InitBerberis();
++    static uint32_t rets[1 << 17];
++    std::fill(std::begin(rets), std::end(rets), 0xd65f03c0);
++    static uint32_t* next = rets;
++    alignas(8) static uint32_t handler[8] = {
++        0x580000c9,  // ldr x9, &handler[6]
++        0xf940012a,  // ldr x10, [x9]
++        0x9100114b,  // add x11, x10, #4
++        0xf900012b,  // str x11, [x9]
++        0xd61f0140,  // br x10  (to a ret that has not been translated)
++    };
++    const GuestAddr next_addr = ToGuestAddr(&next);
++    memcpy(&handler[6], &next_addr, sizeof(next_addr));
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(rets), sizeof(rets));
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(handler), sizeof(handler));
++    Guest_sigaction action{}, old_action{};
++    action.guest_sa_sigaction = ToGuestAddr(handler);
++    action.sa_flags = SA_SIGINFO;
++    int error = 0;
++    bool ok = SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error);
++    static std::atomic<bool> stop = false;
++    static const pid_t tid = syscall(SYS_gettid);
++    pthread_t thread;
++    ok &= pthread_create(
++              &thread,
++              nullptr,
++              [](void*) -> void* {
++                const time_t begin = time(nullptr);
++                while (!stop && next < std::end(rets) - 1) {
++                  if (time(nullptr) > begin + 20) {
++                    _exit(2);  // The other thread hangs.
++                  }
++                  syscall(SYS_tgkill, getpid(), tid, SIGUSR1);
++                  usleep(20);
++                }
++                return nullptr;
++              },
++              nullptr) == 0;
++    for (int i = 0; ok && i < 200; i++) {
++      pid_t pid = CloneGuestThread(GetCurrentGuestThread(), SIGCHLD, 0, 0, 0, 0);
++      if (pid == 0) {
++        _exit(0);
++      }
++      int status = -1;
++      while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {
++      }
++      ok &= status == 0;
++    }
++    stop = true;
++    pthread_join(thread, nullptr);
++    _exit(ok && next != rets ? 0 : 1);
 +  };
 +  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
 +}
