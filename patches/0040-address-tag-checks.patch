@@ -1,0 +1,2022 @@
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86.json b/cpu_emulation/assembler/instructions/insn_def_x86.json
+index 52fd40869a62b7c297b0340464f85d9d419f043c..946e7824b71c4f20e84f370e9b4fc1b726e98f37 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86.json
+@@ -1800,7 +1800,7 @@
+       "args": [
+         { "class": "Mem8", "usage": "use_def" },
+         { "class": "GeneralReg8", "usage": "use_def" },
+-        { "class": "FLAGS", "usage": "use_def" }
++        { "class": "FLAGS", "usage": "def" }
+       ]
+     },
+     {
+@@ -1811,7 +1811,7 @@
+       "args": [
+         { "class": "Mem32", "usage": "use_def" },
+         { "class": "GeneralReg32", "usage": "use_def" },
+-        { "class": "FLAGS", "usage": "use_def" }
++        { "class": "FLAGS", "usage": "def" }
+       ]
+     },
+     {
+@@ -1822,7 +1822,7 @@
+       "args": [
+         { "class": "Mem16", "usage": "use_def" },
+         { "class": "GeneralReg16", "usage": "use_def" },
+-        { "class": "FLAGS", "usage": "use_def" }
++        { "class": "FLAGS", "usage": "def" }
+       ]
+     },
+     {
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86_64.json b/cpu_emulation/assembler/instructions/insn_def_x86_64.json
+index d44cd1a1ef1606d384873a23883d6a3de8821998..6f8631930d98980539c0d5dcac84e4bbab316d95 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86_64.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86_64.json
+@@ -527,7 +527,7 @@
+       "args": [
+         { "class": "Mem64", "usage": "use_def" },
+         { "class": "GeneralReg64", "usage": "use_def" },
+-        { "class": "FLAGS", "usage": "use_def" }
++        { "class": "FLAGS", "usage": "def" }
+       ]
+     },
+     {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 107e8774930e63f0de97fb32118439137edd8fd5..202712ad96cb2fa90bb8960c29705a029abefd49 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -62,6 +62,7 @@ cc_library_static {
+         "libberberis_runtime_primitives_headers",
+     ],
+     srcs: [
++        "address_bounds.cc",
+         "frontend.cc",
+         "heavy_optimize_region.cc",
+     ],
+@@ -86,6 +87,7 @@ cc_test_library {
+         "libberberis_runtime_primitives_headers",
+     ],
+     srcs: [
++        "address_bounds_tests.cc",
+         "frontend_tests.cc",
+         "heavy_differential_fuzz_tests.cc",
+         "heavy_fault_differential_fuzz_tests.cc",
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc b/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d9c6bd7beb6deba4921ef0d693a130539951c3b
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
+@@ -0,0 +1,387 @@
++/*
++ * Copyright (C) 2026 utzcoz
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "address_bounds.h"
++
++#include <algorithm>
++#include <bit>
++
++namespace berberis {
++
++namespace {
++
++using Bound = AddressBounds::Bound;
++
++constexpr Bound kUnknownBound{AddressBounds::kUnknown, 0};
++constexpr Bound k32Bits{32, 0};
++
++Bound MakeBound(int bits, uint32_t entry_regs) {
++  return bits > AddressBounds::kMaxBits ? kUnknownBound
++                                        : Bound{static_cast<uint8_t>(bits), entry_regs};
++}
++
++// Either of two values.
++Bound Join(Bound a, Bound b) {
++  return MakeBound(std::max(a.bits, b.bits), a.entry_regs | b.entry_regs);
++}
++
++// The same if the result may also be negative or its bits inverted.
++Bound JoinSigned(Bound a, Bound b) {
++  return Join(Join(a, b), k32Bits);
++}
++
++Bound Add(Bound a, Bound b) {
++  Bound sum = JoinSigned(a, b);
++  return MakeBound(sum.bits + 1, sum.entry_regs);
++}
++
++// Adding less than 2^12 does not count: it takes 2^42 steps in a loop, more
++// than an hour, to get from kCheckedBits to kMaxBits this way.
++Bound AddSmall(Bound a) {
++  return Join(a, {AddressBounds::kCheckedBits, 0});
++}
++
++void JoinAll(AddressBounds::Registers* registers, const AddressBounds::Registers& others) {
++  for (size_t reg = 0; reg < registers->size(); reg++) {
++    (*registers)[reg] = Join((*registers)[reg], others[reg]);
++  }
++}
++
++}  // namespace
++
++AddressBounds::AddressBounds(Arena* arena,
++                             GuestAddr start_pc,
++                             GetFailedChecks get_failed_checks,
++                             LoopHeads* loop_heads)
++    : start_pc_(start_pc),
++      get_failed_checks_(get_failed_checks),
++      loop_heads_(loop_heads),
++      pc_(start_pc),
++      at_insn_(arena),
++      checks_(arena),
++      forward_jumps_(arena) {
++  const uint32_t checkable_regs = GetCheckableRegs(start_pc);
++  for (size_t reg = 0; reg < registers_.size(); reg++) {
++    const uint32_t bit = uint32_t{1} << reg;
++    registers_[reg] = checkable_regs & bit ? Bound{kCheckedBits, bit}
++                                           : Bound{get_failed_checks_ ? kTagged : kUnknown, 0};
++  }
++  loop_heads_->num_translations++;
++}
++
++uint32_t AddressBounds::GetCheckableRegs(GuestAddr pc) const {
++  return get_failed_checks_ ? ~get_failed_checks_(pc) : 0;
++}
++
++uint32_t AddressBounds::GetChecksBefore(GuestAddr target) const {
++  const auto head = loop_heads_->map.find(target);
++  if (head == loop_heads_->map.end() || at_insn_.empty()) {
++    return 0;
++  }
++  uint32_t large_regs = 0;
++  for (size_t reg = 0; reg < registers_.size(); reg++) {
++    large_regs |= registers_[reg].bits > kCheckedBits ? uint32_t{1} << reg : 0;
++  }
++  return head->second.checked_regs & large_regs & GetCheckableRegs(target);
++}
++
++void AddressBounds::PassChecksBefore(GuestAddr target, Registers* registers) const {
++  for (uint32_t checks = GetChecksBefore(target); checks != 0; checks &= checks - 1) {
++    (*registers)[std::countr_zero(checks)] = {kCheckedBits, 0};
++  }
++}
++
++void AddressBounds::Jump(GuestAddr target) {
++  if (target > pc_) {
++    auto [it, is_new] = forward_jumps_.try_emplace(target, registers_);
++    if (!is_new || !loop_heads_->map.empty()) {
++      Registers registers = registers_;
++      PassChecksBefore(target, &registers);
++      if (is_new) {
++        it->second = registers;
++      } else {
++        JoinAll(&it->second, registers);
++      }
++    }
++    return;
++  }
++  const size_t index = (target - start_pc_) / 4;
++  if (target < start_pc_ || index >= at_insn_.size()) {
++    return;
++  }
++
++  Registers registers = registers_;
++  PassChecksBefore(target, &registers);
++  LoopHead head{.registers = at_insn_[index]};
++  if (auto it = loop_heads_->map.find(target); it != loop_heads_->map.end()) {
++    head.checked_regs = it->second.checked_regs;
++  }
++  uint32_t checks_in_loop = 0;
++  for (size_t i = index; i < checks_.size(); i++) {
++    checks_in_loop |= checks_[i];
++  }
++  bool is_changed = false;
++  for (size_t reg = 0; reg < registers.size(); reg++) {
++    const uint32_t bit = uint32_t{1} << reg;
++    Bound& bound = head.registers[reg];
++    Bound joined = Join(bound, registers[reg]);
++    if (joined.bits > bound.bits && loop_heads_->num_translations > 1) {
++      joined = kUnknownBound;  // It may keep growing.
++    }
++    if (joined != bound) {
++      bound = joined;
++      is_changed = true;
++    } else if (bound.bits > kMaxBits && registers[reg].bits <= kMaxBits &&
++               checks_in_loop & GetCheckableRegs(target) & ~head.checked_regs & bit) {
++      bound = {};
++      head.checked_regs |= bit;
++      is_changed = true;
++    }
++  }
++  if (is_changed) {
++    at_insn_[index] = head.registers;
++    loop_heads_->map[target] = head;
++    hold_ = false;
++  }
++}
++
++void AddressBounds::StartInsn(GuestAddr pc, uint32_t insn, bool follows_previous) {
++  if (follows_previous) {
++    PassChecksBefore(pc, &registers_);
++  } else {
++    registers_ = {};
++  }
++  if (auto it = forward_jumps_.find(pc); it != forward_jumps_.end()) {
++    JoinAll(&registers_, it->second);
++  }
++  if (auto it = loop_heads_->map.find(pc); it != loop_heads_->map.end()) {
++    JoinAll(&registers_, it->second.registers);
++  }
++  pc_ = pc;
++  insn_ = insn;
++  is_base_checked_ = false;
++  at_insn_.push_back(registers_);
++  checks_.push_back(0);
++}
++
++void AddressBounds::SetReg(uint8_t reg) {
++  registers_[reg] = GetResult(reg);
++}
++
++bool AddressBounds::CanCheckBase() const {
++  return at_insn_.back()[base_reg()].bits != kTagged &&
++         (GetCheckableRegs(pc_) >> base_reg()) & 1;
++}
++
++void AddressBounds::CheckBase() {
++  is_base_checked_ = true;
++  registers_[base_reg()] = GetBase();
++  checks_.back() |= uint32_t{1} << base_reg();
++}
++
++bool AddressBounds::Use(Bound address) {
++  if (address.bits > kMaxBits) {
++    return false;
++  }
++  entry_regs_ |= address.entry_regs;
++  return true;
++}
++
++bool AddressBounds::IsBaseUntagged() {
++  const bool is_pc_relative = (insn_ & 0x3b00'0000) == 0x1800'0000;
++  return is_pc_relative || Use(GetBase());
++}
++
++bool AddressBounds::IsIndexedUntagged(bool is_index_32bit, uint8_t shift) {
++  return Use(Add(GetBase(), is_index_32bit ? MakeBound(32 + shift, 0) : GetSource2(shift)));
++}
++
++Bound AddressBounds::GetBase() const {
++  return is_base_checked_ ? Bound{kCheckedBits, 0} : at_insn_.back()[base_reg()];
++}
++
++Bound AddressBounds::GetSource1() const {
++  return base_reg() == 31 ? Bound{} : at_insn_.back()[base_reg()];
++}
++
++Bound AddressBounds::GetSource2(int shift) const {
++  const uint8_t reg = (insn_ >> 16) & 31;
++  if (reg == 31) {
++    return {};
++  }
++  const Bound source = at_insn_.back()[reg];
++  return MakeBound(source.bits + shift, source.entry_regs);
++}
++
++// Only knows the usual sources of addresses and indices.
++Bound AddressBounds::GetResult(uint8_t reg) const {
++  if ((insn_ & 0x0a00'0000) == 0x0800'0000) {
++    return GetLoadStoreResult(reg);
++  }
++  if (reg != (insn_ & 31)) {
++    return kUnknownBound;
++  }
++  if ((insn_ & 0x1c00'0000) == 0x1000'0000) {
++    return GetImmResult();
++  }
++  if ((insn_ & 0x0e00'0000) == 0x0a00'0000) {
++    return GetRegResult();
++  }
++  return kUnknownBound;
++}
++
++Bound AddressBounds::GetLoadStoreResult(uint8_t reg) const {
++  const uint8_t rt = insn_ & 31;
++  const uint8_t rn = (insn_ >> 5) & 31;
++  const uint8_t rt2 = (insn_ >> 10) & 31;
++  const uint32_t size = insn_ >> 30;
++  const bool is_simd = insn_ & (1 << 26);
++  const bool is_pair = (insn_ & 0x3a00'0000) == 0x2800'0000;
++  const bool is_single = (insn_ & 0x3a00'0000) == 0x3800'0000;
++  const bool is_loaded = !is_simd && (reg == rt || (is_pair && reg == rt2));
++
++  if (reg == rn) {
++    const bool adds_immediate =
++        (insn_ & 0x3b20'0400) == 0x3800'0400 ||  // LDR/STR, pre-index and post-index
++        (insn_ & 0x3a80'0000) == 0x2880'0000 ||  // LDP/STP, pre-index and post-index
++        (insn_ & 0xbfbf'0000) == 0x0c9f'0000 ||  // LD1-4/ST1-4 of multiple structures, post-index
++        (insn_ & 0xbf9f'0000) == 0x0d9f'0000;    // of single structures
++    if (adds_immediate) {
++      return is_loaded ? kUnknownBound : AddSmall(GetBase());
++    }
++  }
++  if (!is_loaded) {
++    return kUnknownBound;
++  }
++  const bool is_literal = (insn_ & 0x3b00'0000) == 0x1800'0000;
++  const bool is_ordered = (insn_ & 0x3f20'0000) == 0x0800'0000;  // LDXR, LDAR
++  const bool is_32bit = is_pair      ? size < 2
++                        : is_literal ? size != 1
++                                     : (is_single || is_ordered) && size != 3;
++  return is_32bit ? k32Bits : kUnknownBound;
++}
++
++Bound AddressBounds::GetImmResult() const {
++  const bool is_64bit = insn_ >> 31;
++  const uint32_t opc = (insn_ >> 29) & 3;
++  const uint32_t immr = (insn_ >> 16) & 63;
++  const uint32_t imms = (insn_ >> 10) & 63;
++
++  switch ((insn_ >> 23) & 7) {
++    case 0:
++    case 1:  // ADR, ADRP
++      return {kCheckedBits, 0};
++    case 2:  // ADD, SUB
++      if (is_64bit) {
++        const bool is_shifted = insn_ & (1 << 22);
++        return is_shifted ? Add(GetBase(), {24, 0}) : AddSmall(GetBase());
++      }
++      break;
++    case 4: {  // AND, ORR, EOR, ANDS
++      const bool is_whole_register = insn_ & (1 << 22);
++      if (is_64bit) {
++        if (!is_whole_register) {
++          return kUnknownBound;
++        }
++        const uint64_t imm = std::rotr((uint64_t{2} << imms) - 1, immr);
++        const bool is_negative = imm >> 63;
++        const Bound mask = MakeBound(std::bit_width(is_negative ? ~imm : imm), 0);
++        if ((opc == 0 || opc == 3) && !is_negative) {
++          return mask;
++        }
++        return JoinSigned(GetSource1(), mask);
++      }
++      break;
++    }
++    case 5: {  // MOVN, MOVZ, MOVK
++      const Bound imm = MakeBound(16 * (((insn_ >> 21) & 3) + 1), 0);
++      if (opc == 2) {
++        return imm;
++      }
++      if (is_64bit) {
++        return opc == 0 ? JoinSigned(imm, {}) : Join(imm, at_insn_.back()[insn_ & 31]);
++      }
++      break;
++    }
++    case 6: {  // SBFM, BFM, UBFM
++      if (!is_64bit) {
++        break;
++      }
++      const Bound source = GetSource1();
++      const Bound field = MakeBound(imms >= immr ? imms - immr + 1 : 64 - immr + imms + 1, 0);
++      if (opc == 1) {
++        return Join(field, at_insn_.back()[insn_ & 31]);
++      }
++      if (field.bits <= kMaxBits) {
++        return opc == 0 ? JoinSigned(field, {}) : field;
++      }
++      if (opc == 0 && imms == 63) {  // ASR
++        return JoinSigned(source, {});
++      }
++      if (opc == 2 && imms + 1 == immr) {  // LSL
++        return JoinSigned(MakeBound(source.bits + 63 - imms, source.entry_regs), {});
++      }
++      return kUnknownBound;
++    }
++    default:
++      if (is_64bit) {
++        return kUnknownBound;
++      }
++      break;
++  }
++  return k32Bits;
++}
++
++Bound AddressBounds::GetRegResult() const {
++  if (!(insn_ >> 31)) {
++    return k32Bits;
++  }
++  const uint32_t imm6 = (insn_ >> 10) & 63;
++  const bool is_lsl = ((insn_ >> 22) & 3) == 0;
++  const Bound source1 = GetSource1();
++  const Bound source2 = is_lsl || imm6 == 0 ? GetSource2(imm6) : kUnknownBound;
++
++  if ((insn_ & 0x1f00'0000) == 0x0a00'0000) {  // logical operations
++    const bool is_inverted = insn_ & (1 << 21);
++    return is_inverted ? JoinSigned(source1, source2) : Join(source1, source2);
++  }
++  if ((insn_ & 0x1f20'0000) == 0x0b00'0000) {  // ADD, SUB
++    return Add(source1, source2);
++  }
++  if ((insn_ & 0x1f20'0000) == 0x0b20'0000) {  // with an extended register
++    const bool is_32bit = ((insn_ >> 13) & 3) != 3;
++    const int shift = (insn_ >> 10) & 7;
++    return Add(GetBase(),
++               is_32bit ? Bound{static_cast<uint8_t>(32 + shift), 0} : GetSource2(shift));
++  }
++  if ((insn_ & 0x1fe0'0000) == 0x1a80'0000) {  // CSEL, CSINC, CSINV, CSNEG
++    return Add(source1, GetSource2(0));
++  }
++  const bool is_madd = (insn_ & 0x1fe0'0000) == 0x1b00'0000;   // MADD, MSUB
++  const bool is_maddl = (insn_ & 0x1f60'0000) == 0x1b20'0000;  // SMADDL, UMADDL, ...
++  if (is_madd || is_maddl) {
++    const uint32_t ra = (insn_ >> 10) & 31;
++    const Bound factor = GetSource2(0);
++    // The long form only reads 32 bits of the factors.
++    const Bound product =
++        is_madd ? MakeBound(source1.bits + factor.bits, source1.entry_regs | factor.entry_regs)
++                : MakeBound(std::min<int>(source1.bits, 32) + std::min<int>(factor.bits, 32), 0);
++    return Add(product, ra == 31 ? Bound{} : at_insn_.back()[ra]);
++  }
++  return kUnknownBound;
++}
++
++}  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds.h b/cpu_emulation/heavy_optimizer/arm64/address_bounds.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..227aebe63d877246ab9ffff1b1a7b8eeea6413e6
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds.h
+@@ -0,0 +1,141 @@
++/*
++ * Copyright (C) 2026 utzcoz
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_HEAVY_OPTIMIZER_ARM64_ADDRESS_BOUNDS_H_
++#define BERBERIS_HEAVY_OPTIMIZER_ARM64_ADDRESS_BOUNDS_H_
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++
++#include "berberis/base/arena_alloc.h"
++#include "berberis/base/arena_map.h"
++#include "berberis/base/arena_vector.h"
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++// ARM64 loads and stores ignore the top byte of an address, x86 ones do not.
++// Clearing it costs every access two instructions and a cycle, and keeps the
++// index of a register offset out of the memory operand. Yet hardly any program
++// puts something there. This class finds the accesses of a region that need no
++// clearing: it tracks how large the value of each guest register can be, given
++// that some registers have been checked, at the entry of the region or later.
++//
++// For an address of at most kMaxBits bits clearing the top byte changes
++// nothing. A negative one faults with and without it.
++class AddressBounds {
++ public:
++  static constexpr uint8_t kSp = 31;
++  static constexpr uint8_t kCheckedBits = 48;
++  static constexpr uint8_t kMaxBits = 54;
++  static constexpr uint8_t kUnknown = 64;
++  // The same, and a check of this value has failed before.
++  static constexpr uint8_t kTagged = 65;
++
++  struct Bound {
++    // -2^bits <= value < 2^bits, and the value is not negative if bits < 32.
++    uint8_t bits = 0;
++    // Provided that these registers were below 2^kCheckedBits at the entry.
++    uint32_t entry_regs = 0;
++
++    friend bool operator==(const Bound&, const Bound&) = default;
++  };
++  using Registers = std::array<Bound, 32>;  // X0-X30, SP
++
++  // What the back edges of a region bring to the instructions they lead to. It
++  // is only known behind them, so the region has to be translated again if this
++  // makes a difference.
++  struct LoopHead {
++    Registers registers;
++    // The loop would check these registers in every iteration, although they stay
++    // small in it. So they are checked wherever the region goes to its head.
++    uint32_t checked_regs = 0;
++  };
++  struct LoopHeads {
++    std::map<GuestAddr, LoopHead> map;
++    int num_translations = 0;
++  };
++
++  // See HeavyOptimizeParams::get_failed_tag_checks.
++  using GetFailedChecks = uint32_t (*)(GuestAddr pc);
++
++  AddressBounds(Arena* arena,
++                GuestAddr start_pc,
++                GetFailedChecks get_failed_checks,
++                LoopHeads* loop_heads);
++
++  // The registers to check before the current instruction continues at target, by
++  // a jump or because the target follows it.
++  [[nodiscard]] uint32_t GetChecksBefore(GuestAddr target) const;
++  void Jump(GuestAddr target);
++  void StartInsn(GuestAddr pc, uint32_t insn, bool follows_previous);
++
++  // The current instruction writes X0-X30 or kSp.
++  void SetReg(uint8_t reg);
++
++  // Whether it can access memory at its base register, or at the sum of base
++  // and index register, as they are.
++  [[nodiscard]] bool IsBaseUntagged();
++  [[nodiscard]] bool IsIndexedUntagged(bool is_index_32bit, uint8_t shift);
++  // Whether it is worth to check the base register right before the access.
++  [[nodiscard]] bool CanCheckBase() const;
++  void CheckBase();
++  // The access clears the top byte. Do not check the same value at the next one.
++  void MaskBase() { registers_[base_reg()] = {kTagged, 0}; }
++
++  // What is known behind the current instruction.
++  [[nodiscard]] const Registers& registers() const { return registers_; }
++  // The registers to check at the entry.
++  [[nodiscard]] uint32_t entry_regs() const { return entry_regs_; }
++  // False if the region has to be translated again.
++  [[nodiscard]] bool hold() const { return hold_; }
++
++ private:
++  [[nodiscard]] uint8_t base_reg() const { return (insn_ >> 5) & 31; }
++  [[nodiscard]] uint32_t GetCheckableRegs(GuestAddr pc) const;
++  // Notes the registers that these checks leave.
++  void PassChecksBefore(GuestAddr target, Registers* registers) const;
++  [[nodiscard]] Bound GetResult(uint8_t reg) const;
++  [[nodiscard]] Bound GetLoadStoreResult(uint8_t reg) const;
++  [[nodiscard]] Bound GetImmResult() const;
++  [[nodiscard]] Bound GetRegResult() const;
++  // The registers in bits 9-5 and 20-16, without and with register 31 as zero.
++  [[nodiscard]] Bound GetBase() const;
++  [[nodiscard]] Bound GetSource1() const;
++  [[nodiscard]] Bound GetSource2(int shift) const;
++  [[nodiscard]] bool Use(Bound address);
++
++  const GuestAddr start_pc_;
++  const GetFailedChecks get_failed_checks_;
++  LoopHeads* const loop_heads_;
++  GuestAddr pc_;
++  uint32_t insn_ = 0;
++  bool is_base_checked_ = false;
++  Registers registers_;
++  // At the beginning of each instruction.
++  ArenaVector<Registers> at_insn_;
++  // The register that each instruction checks.
++  ArenaVector<uint32_t> checks_;
++  ArenaMap<GuestAddr, Registers> forward_jumps_;
++  uint32_t entry_regs_ = 0;
++  bool hold_ = true;
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_HEAVY_OPTIMIZER_ARM64_ADDRESS_BOUNDS_H_
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc b/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..645f04f16cd5b1b7f4725af4947565f386b9361a
+--- /dev/null
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
+@@ -0,0 +1,334 @@
++/*
++ * Copyright (C) 2026 utzcoz
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "gtest/gtest.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <iterator>
++#include <string>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/arena_alloc.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/scoped_exec_region.h"
++#include "berberis/test_utils/testing_run_generated_code.h"
++
++#include "address_bounds.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr uint32_t kNumPointers = 6;  // X0-X5
++constexpr uint32_t kFirstIndex = 6;   // X6, X7
++constexpr uint32_t kOuterCounter = 8;
++constexpr uint32_t kInnerCounter = 9;
++
++uint32_t NoFailedTagChecks(GuestAddr) {
++  return 0;
++}
++
++uint32_t SomeFailedTagChecks(GuestAddr pc) {
++  return static_cast<uint32_t>((pc >> 2) * 0x9e3779b1);
++}
++
++std::string Describe(const std::vector<uint32_t>& code) {
++  std::string d;
++  for (uint32_t insn : code) {
++    char b[16];
++    snprintf(b, sizeof(b), " %08x", insn);
++    d += b;
++  }
++  return d;
++}
++
++class Arm64AddressBoundsTest : public ::testing::Test {
++ protected:
++  uint32_t Rnd() {
++    seed_ = seed_ * 6364136223846793005ULL + 1442695040888963407ULL;
++    return seed_ >> 33;
++  }
++  uint64_t Rnd64() { return (static_cast<uint64_t>(Rnd()) << 33) ^ Rnd(); }
++
++  // An instruction that AddressBounds knows, with random operands.
++  uint32_t GenInt() {
++    static constexpr struct {
++      uint32_t opcode;
++      uint32_t random_bits;
++    } kInsns[] = {
++        {0x10000000, 0xe0ffffff},  // adr, adrp
++        {0x11000000, 0xc07fffff},  // add, sub imm
++        {0x92400000, 0x603f7fff},  // and, orr, eor, ands imm
++        {0x92408000, 0x603f7bff},
++        {0x12000000, 0x603f3fff},
++        {0xd2800000, 0x007fffff},  // movz, movk, movn
++        {0xf2800000, 0x007fffff},
++        {0x92800000, 0x007fffff},
++        {0x52800000, 0x003fffff},
++        {0x93400000, 0x003fffff},  // sbfm, bfm, ubfm
++        {0xb3400000, 0x003fffff},
++        {0xd3400000, 0x003fffff},
++        {0x53000000, 0x001f7fff},
++        {0x8a000000, 0x60ffffff},  // logical operations
++        {0x8b000000, 0x405fffff},  // add, sub
++        {0x0b000000, 0x405f7fff},
++        {0x8b200000, 0x401fefff},  // add, sub, extended register
++        {0x9a800000, 0x401ff7ff},  // csel, csinc, csinv, csneg
++        {0x9b000000, 0x001fffff},  // madd, msub
++        {0x9b200000, 0x009fffff},  // smaddl, umaddl, ...
++        {0x9ac02000, 0x001f0fff},  // lslv, ...
++    };
++    const auto& insn = kInsns[Rnd() % std::size(kInsns)];
++    const uint32_t bits = Rnd() ^ (Rnd() << 16);
++    return insn.opcode | (bits & insn.random_bits);
++  }
++
++  uint64_t seed_ = 0x5eed;
++};
++
++// Runs random integer instructions in the interpreter and compares every
++// register with what is said about it.
++TEST_F(Arm64AddressBoundsTest, ResultsAreInBounds) {
++  int num_known = 0;
++  for (int i = 0; i < 20000 && !HasFailure(); i++) {
++    std::vector<uint32_t> code(8);
++    for (auto& insn : code) {
++      insn = GenInt();
++    }
++    ThreadState state{};
++    for (auto& x : state.cpu.x) {
++      x = Rnd64() >> (16 + Rnd() % 48);
++    }
++    state.cpu.sp = Rnd64() >> 17;
++    state.cpu.insn_addr = ToGuestAddr(code.data());
++
++    Arena arena;
++    AddressBounds::LoopHeads loop_heads;
++    AddressBounds bounds(&arena, state.cpu.insn_addr, NoFailedTagChecks, &loop_heads);
++    for (uint32_t insn : code) {
++      const GuestAddr pc = state.cpu.insn_addr;
++      bounds.StartInsn(pc, insn, /*follows_previous=*/true);
++      InterpretInsn(&state);
++      ASSERT_EQ(state.cpu.insn_addr, pc + 4) << Describe(code);
++      bounds.SetReg(insn & 31);
++      for (uint32_t reg = 0; reg <= AddressBounds::kSp; reg++) {
++        const auto bits = bounds.registers()[reg].bits;
++        // Register 31 may also be XZR, which has no bounds.
++        if (bits > AddressBounds::kMaxBits || (reg == AddressBounds::kSp && (insn & 31) == 31)) {
++          continue;
++        }
++        num_known++;
++        const auto value =
++            static_cast<int64_t>(reg == AddressBounds::kSp ? state.cpu.sp : state.cpu.x[reg]);
++        // Immediates below 2^12 are not counted.
++        const int64_t limit = (int64_t{1} << bits) + code.size() * 0x1000;
++        EXPECT_LT(value, limit) << "reg " << reg << Describe(code);
++        EXPECT_GE(value, bits < 32 ? 0 : -limit) << "reg " << reg << Describe(code);
++      }
++      if ((insn & 31) == 31) {
++        break;
++      }
++    }
++  }
++  EXPECT_GT(num_known, 1000000);
++}
++
++// Random regions with loops that load, compute, tag and untag pointers. Every
++// 8 bytes of the memory they walk through are a pointer to the middle of it.
++class Arm64HeavyTagCheckFuzz : public Arm64AddressBoundsTest {
++ protected:
++  static constexpr size_t kNumSlots = 8192;
++
++  uint64_t RandomPointer() {
++    const uint64_t tag = Rnd() % num_tagged_ == 0 ? uint64_t{Rnd()} << 56 : 0;
++    return ToGuestAddr(&memory_[kNumSlots / 2 + Rnd() % 256]) | tag;
++  }
++
++  uint32_t Pointer() { return Rnd() % kNumPointers; }
++  uint32_t Index() { return kFirstIndex + Rnd() % 2; }
++
++  uint32_t GenInsn() {
++    const uint32_t rt = Pointer(), rn = Pointer() << 5, rm = Pointer() << 16;
++    const uint32_t index = Index() << 16;
++    const uint32_t cond = (Rnd() % 14) << 12;
++    switch (Rnd() % 27) {
++      case 0:
++        return 0xaa0003e0 | rm | rt;  // mov
++      case 1:
++      case 2:
++        return 0x91000000 | ((Rnd() % 8) << 13) | rn | rt;  // add imm
++      case 3:
++        return 0xd1000000 | ((Rnd() % 8) << 13) | rn | rt;  // sub imm
++      case 4:
++        return 0x8b000c00 | index | rn | rt;  // add, lsl #3
++      case 5:
++        return 0x8b204c00 | index | rn | rt;  // add, uxtw #3
++      case 6:
++        return 0x9a800000 | rm | cond | rn | rt;  // csel
++      case 7:
++        return 0xb2480000 | rn | rt;  // orr, 1 << 56
++      case 8:
++        return 0x9240dc00 | rn | rt;  // and, 2^56 - 1
++      case 9:
++        return 0xd340bc00 | rn | rt;  // ubfx, 48 bits
++      case 10:
++        return 0xeb00001f | rm | rn;  // cmp
++      case 11:
++        return 0x12000c00 | (Index() << 5) | Index();  // and, 15
++      case 12:
++      case 13:
++      case 14:
++        return 0xf9400000 | ((Rnd() % 8) << 10) | rn | rt;  // ldr
++      case 15:
++        return 0xf9000000 | ((Rnd() % 8) << 10) | rn | rt;  // str
++      case 16:
++        return 0xf8607800 | index | rn | rt;  // ldr, lsl #3
++      case 17:
++        return 0xf8205800 | index | rn | rt;  // str, uxtw #3
++      case 18: {  // ldr, post-index or pre-index
++        const uint32_t base = (rt + 1) % kNumPointers;
++        return 0xf8408400 | ((Rnd() % 2) << 11) | (base << 5) | rt;
++      }
++      case 19:
++        return 0xf8008400 | ((Rnd() % 2) << 11) | (((rt + 1) % kNumPointers) << 5) | rt;  // str
++      case 20: {  // ldp, post-index
++        const uint32_t rt2 = (rt + 1) % kNumPointers, base = (rt + 2) % kNumPointers;
++        return 0xa8c10000 | (rt2 << 10) | (base << 5) | rt;
++      }
++      case 21:
++        return 0x3dc00000 | rn | rt;  // ldr q
++      case 22:
++        return 0x4c9f7000 | (1 << 22) | rn | rt;  // ld1, post-index
++      case 23:
++        return 0xc8dffc00 | rn | rt;  // ldar
++      case 24:
++        return 0xc89ffc00 | rn | rt;  // stlr
++      case 25:
++        return 0xc85f7c00 | rn | rt;  // ldxr
++      default:
++        return 0x39400000 | rn | Index();  // ldrb
++    }
++  }
++
++  // Two nested loops, with branches out of the inner one and around in it.
++  std::vector<uint32_t> GenRegion() {
++    std::vector<uint32_t> code;
++    auto generate = [&](int max) {
++      for (int i = Rnd() % (max + 1); i > 0; i--) {
++        if (Rnd() % 8 == 0 && i > 1) {
++          code.push_back(0x54000000 | ((1 + Rnd() % (i - 1)) << 5) | (Rnd() % 14));  // b.cond
++        } else {
++          code.push_back(GenInsn());
++        }
++      }
++    };
++    auto generate_loop_end = [&](uint32_t counter, size_t head) {
++      code.push_back(0x51000400 | (counter << 5) | counter);  // sub, 1
++      code.push_back(0x35000000 | counter |
++                     (((head - code.size()) & 0x7ffff) << 5));  // cbnz
++    };
++    generate(6);
++    const size_t outer = code.size();
++    code.push_back(0x52800040 | kInnerCounter);  // mov, 2
++    generate(4);
++    const size_t inner = code.size();
++    generate(8);
++    generate_loop_end(kInnerCounter, inner);
++    generate(4);
++    generate_loop_end(kOuterCounter, outer);
++    generate(4);
++    code.push_back(GenInsn());
++    return code;
++  }
++
++  void Interpret(GuestAddr end) {
++    for (int i = 0; i < 2000 && state_.cpu.insn_addr != end; i++) {
++      InterpretInsn(&state_);
++    }
++    ASSERT_EQ(state_.cpu.insn_addr, end);
++  }
++
++  // Returns whether a tag check left the region.
++  bool RunOne(const std::vector<uint32_t>& code, uint32_t (*get_failed_tag_checks)(GuestAddr)) {
++    const GuestAddr start = ToGuestAddr(code.data());
++    const GuestAddr end = start + code.size() * 4;
++    MachineCode machine_code;
++    auto [stop, success, num_insns] = HeavyOptimizeRegion(
++        start, &machine_code, {.end_pc = end, .get_failed_tag_checks = get_failed_tag_checks});
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop, end);
++    TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++    ScopedExecRegion exec(&machine_code);
++
++    std::vector<uint64_t> seed_memory(kNumSlots);
++    for (auto& slot : seed_memory) {
++      slot = RandomPointer();
++    }
++    ThreadState seed_state{};
++    for (uint32_t reg = 0; reg < std::size(seed_state.cpu.x); reg++) {
++      seed_state.cpu.x[reg] = reg < kNumPointers ? RandomPointer() : Rnd() % 16;
++    }
++    seed_state.cpu.x[kOuterCounter] = 1 + Rnd() % 3;
++    seed_state.cpu.insn_addr = start;
++
++    memory_ = seed_memory;
++    state_.cpu = seed_state.cpu;
++    TestingRunGeneratedCode(&state_, exec.get(), end);
++    const bool is_failed = state_.cpu.insn_addr != end;
++    Interpret(end);
++    const CPUState heavy = state_.cpu;
++    const std::vector<uint64_t> heavy_memory = memory_;
++
++    memory_ = seed_memory;
++    state_.cpu = seed_state.cpu;
++    Interpret(end);
++    for (uint32_t reg = 0; reg < std::size(heavy.x); reg++) {
++      EXPECT_EQ(heavy.x[reg], state_.cpu.x[reg]) << "x" << reg << Describe(code);
++    }
++    EXPECT_EQ(heavy.flags & kFlagsNZCVMask, state_.cpu.flags & kFlagsNZCVMask) << Describe(code);
++    EXPECT_EQ(memcmp(heavy.v, state_.cpu.v, sizeof(heavy.v)), 0) << Describe(code);
++    EXPECT_EQ(heavy_memory, memory_) << Describe(code);
++    return is_failed;
++  }
++
++  std::vector<uint64_t> memory_ = std::vector<uint64_t>(kNumSlots);
++  ThreadState state_{};
++  // One pointer in this many has a tag.
++  uint32_t num_tagged_ = 1;
++};
++
++TEST_F(Arm64HeavyTagCheckFuzz, SameResultAsInterpreter) {
++  int num_failed = 0, num_passed = 0;
++  for (int i = 0; i < 6000 && !HasFailure(); i++) {
++    num_tagged_ = i % 4 == 0 ? 8 : i % 4 == 1 ? 64 : 1 << 20;
++    const bool is_failed =
++        RunOne(GenRegion(), i % 3 == 0 ? SomeFailedTagChecks : NoFailedTagChecks);
++    (is_failed ? num_failed : num_passed)++;
++  }
++  EXPECT_GT(num_failed, 1000);
++  EXPECT_GT(num_passed, 1000);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index d0901f57b8a85be0deb17bd4b90710ae5fbdbfe0..c5c88eb77f86d2cda300176f0a5a1543beec1da8 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -19,6 +19,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <bit>
+ #include <cinttypes>
+ #include <cstddef>
+ #include <cstdint>
+@@ -265,6 +266,11 @@ const StructPermuteMasks& GetStructPermuteMasks(bool is_store, int num_regs, int
+   return (*kTable)[(((is_store ? 1 : 0) * 3 + (num_regs - 2)) * 4 + size) * 2 + (q ? 1 : 0)];
+ }
+ 
++// The first value that fails a tag check, see HeavyOptimizeParams::get_failed_tag_checks.
++x86_64::MemoryOperand TagCheckLimit() {
++  return {.disp = constants_pool::kConst<uint64_t{1} << kTagCheckShift>};
++}
++
+ }  // namespace
+ 
+ using Register = HeavyOptimizerFrontend::Register;
+@@ -278,6 +284,11 @@ int32_t HeavyOptimizerFrontend::GetThreadStateSpOffset() {
+ }
+ 
+ void HeavyOptimizerFrontend::GenJump(GuestAddr target) {
++  if (address_bounds_) {
++    CheckTagsBefore(target);
++    address_bounds_->Jump(target);
++  }
++
+   if (target > GetInsnAddr()) {
+     // Remember that this address was taken to help region formation.
+     forward_targets_.push_back(target);
+@@ -2262,7 +2273,8 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
+ 
+   // Apply the TBI mask before using base as a memory operand or reservation key.
+   // It is needed even if other accesses do without: a tag must not end up in the
+-  // key, and the CMPXCHG of STXR has no recovery block.
++  // key. Do not use Load and Store here: they would add a tag check, which would
++  // pass for the masked base and say nothing about Rn.
+   base = ClearTopByte(base);
+   auto lss = static_cast<Decoder::LoadStoreSize>(args.size);
+   const int32_t resv_addr_off = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_address));
+@@ -2272,7 +2284,7 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
+     case Decoder::AtomicOp::kLdar: {
+       // Load-acquire: x86-TSO provides acquire ordering for all loads.
+       PendingStlrFence();
+-      Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
++      Register res = LoadFrom(lss, /*is_signed=*/false, /*is_64bit_target=*/true, {.base = base});
+       if (!success()) {
+         return;
+       }
+@@ -2294,7 +2306,7 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
+         return;
+       }
+       StoreStoreBarrier();
+-      Store(lss, base, 0, data);
++      StoreTo(lss, {.base = base}, data);
+       if (AreMfenceBarriersForced()) {
+         GenRaw<x86_64::Mfence>();
+       } else {
+@@ -2308,7 +2320,7 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
+       if (args.acquire) {
+         PendingStlrFence();
+       }
+-      Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
++      Register res = LoadFrom(lss, /*is_signed=*/false, /*is_64bit_target=*/true, {.base = base});
+       if (!success()) {
+         return;
+       }
+@@ -2507,26 +2519,18 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
+       // keeps only the value); nothing FLAGS-class is live across the recovery
+       // edge.
+       Register addend = (args.rs != 31) ? GetReg(args.rs) : GetImm(0);
+-      // LOCK XADD models FLAGS as use_def (XADD writes all flags from the sum),
+-      // so the frontend Gen adapter takes an explicit FLAGS operand; the value
+-      // is ignored — Gen overrides it with GetFlagsRegister() — but must be
+-      // passed to satisfy the operand count.
+       switch (args.size) {
+         case 0:
+-          addend =
+-              std::get<0>(Gen<x86_64::LockXaddbOpReg>({.base = base}, addend, GetFlagsRegister()));
++          addend = std::get<0>(Gen<x86_64::LockXaddbOpReg>({.base = base}, addend));
+           break;
+         case 1:
+-          addend =
+-              std::get<0>(Gen<x86_64::LockXaddwOpReg>({.base = base}, addend, GetFlagsRegister()));
++          addend = std::get<0>(Gen<x86_64::LockXaddwOpReg>({.base = base}, addend));
+           break;
+         case 2:
+-          addend =
+-              std::get<0>(Gen<x86_64::LockXaddlOpReg>({.base = base}, addend, GetFlagsRegister()));
++          addend = std::get<0>(Gen<x86_64::LockXaddlOpReg>({.base = base}, addend));
+           break;
+         case 3:
+-          addend =
+-              std::get<0>(Gen<x86_64::LockXaddqOpReg>({.base = base}, addend, GetFlagsRegister()));
++          addend = std::get<0>(Gen<x86_64::LockXaddqOpReg>({.base = base}, addend));
+           break;
+         default:
+           UndefinedReturningVoid();
+@@ -3252,6 +3256,14 @@ void HeavyOptimizerFrontend::StartInsn() {
+   if (is_uncond_branch_) {
+     auto* ir = builder_.ir();
+     builder_.StartBasicBlock(ir->NewBasicBlock());
++  } else if (address_bounds_) {
++    CheckTagsBefore(GetInsnAddr());
++  }
++
++  if (address_bounds_) {
++    address_bounds_->StartInsn(GetInsnAddr(),
++                               *static_cast<const uint32_t*>(GetInsnPtr(GetInsnAddr())),
++                               /*follows_previous=*/!is_uncond_branch_);
+   }
+ 
+   is_uncond_branch_ = false;
+@@ -3337,9 +3349,8 @@ std::optional<MaskedAccess> MatchMaskedAccess(MachineBasicBlock* bb) {
+   auto* access = *it;
+   const auto* mask = *--it;
+   const auto* limit = *--it;
+-  // ClearTopByte emits BZHI on BMI2 hosts and a 64-bit copy followed by a
+-  // pair of destructive shifts on older hosts. Never share a guest vreg
+-  // that the shifts themselves may have overwritten.
++  // ClearTopByte emits BZHI on BMI2 hosts and an AND of a 64-bit copy on older
++  // hosts. Never share a guest vreg that the AND itself may have overwritten.
+   if (mask->opcode() == kMachineOpBzhiqRegRegReg) {
+     if (mask->RegAt(0) != access->RegAt(operand) || limit->opcode() != kMachineOpMovqRegImm ||
+         limit->RegAt(0) != mask->RegAt(2) || x86_64::AsMachineInsnX86_64(limit)->imm() != 56) {
+@@ -3347,15 +3358,16 @@ std::optional<MaskedAccess> MatchMaskedAccess(MachineBasicBlock* bb) {
+     }
+     return MaskedAccess{it, mask->RegAt(1), access, operand};
+   }
+-  if (mask->opcode() != kMachineOpShrqRegImm || limit->opcode() != kMachineOpShlqRegImm ||
++  const auto* copy = limit;
++  if (mask->opcode() != kMachineOpAndqRegReg || copy->opcode() != kMachineOpCopy ||
+       it == insns.begin() || mask->RegAt(0) != access->RegAt(operand) ||
+-      limit->RegAt(0) != mask->RegAt(0) || x86_64::AsMachineInsnX86_64(limit)->imm() != 8 ||
+-      x86_64::AsMachineInsnX86_64(mask)->imm() != 8) {
++      copy->RegAt(0) != mask->RegAt(0) || copy->RegAt(0) == copy->RegAt(1) ||
++      copy->RegKindAt(0).RegClass() != &x86_64::kGeneralReg64) {
+     return std::nullopt;
+   }
+-  const auto* copy = *--it;
+-  if (copy->opcode() != kMachineOpCopy || copy->RegAt(0) != mask->RegAt(0) ||
+-      copy->RegAt(0) == copy->RegAt(1) || copy->RegKindAt(0).RegClass() != &x86_64::kGeneralReg64) {
++  limit = *--it;
++  if (limit->opcode() != kMachineOpMovqRegImm || limit->RegAt(0) != mask->RegAt(1) ||
++      x86_64::AsMachineInsnX86_64(limit)->imm() != 0x00ff'ffff'ffff'ffff) {
+     return std::nullopt;
+   }
+   return MaskedAccess{it, copy->RegAt(1), access, operand};
+@@ -3695,6 +3707,55 @@ void HeavyOptimizerFrontend::Finalize(GuestAddr stop_pc) {
+   }
+   // ResolveJumps has exposed all direct entries that could bypass the mask or MOV.
+   ReuseMaskedAddresses(builder_.ir());
++  CheckTagsAtEntry();
++}
++
++void HeavyOptimizerFrontend::CheckTag(Register address, GuestAddr target) {
++  Register flags = std::get<0>(Gen<x86_64::CmpqRegOp>(address, TagCheckLimit()));
++  EmitInterpretExit(x86_64::Assembler::Condition::kAboveEqual, flags, target | kTagCheckFailed);
++}
++
++void HeavyOptimizerFrontend::CheckTagsBefore(GuestAddr target) {
++  for (uint32_t regs = address_bounds_->GetChecksBefore(target); regs != 0; regs &= regs - 1) {
++    const uint8_t reg = std::countr_zero(regs);
++    CheckTag(reg == AddressBounds::kSp ? GetSp() : GetReg(reg), target);
++  }
++}
++
++// Leaves the region at once if a register that addresses come from has a tag.
++void HeavyOptimizerFrontend::CheckTagsAtEntry() {
++  if (!address_bounds_ || address_bounds_->entry_regs() == 0) {
++    return;
++  }
++  auto* ir = builder_.ir();
++  auto* entry_bb = ir->bb_list().front();
++  auto* cont_bb = entry_bb->out_edges().front()->dst();
++  auto& insns = entry_bb->insn_list();
++  insns.clear();
++  Register all_bits = no_register;
++  for (uint32_t regs = address_bounds_->entry_regs(); regs != 0; regs &= regs - 1) {
++    const uint8_t reg = std::countr_zero(regs);
++    const int32_t offset =
++        reg == AddressBounds::kSp ? GetThreadStateSpOffset() : GetThreadStateRegOffset(reg);
++    Register value = AllocTempReg();
++    insns.push_back(
++        ir->NewInsn<x86_64::MovqRegOp>(value, {.base = x86_64::kMachineRegRBP, .disp = offset}));
++    if (all_bits == no_register) {
++      all_bits = value;
++    } else {
++      insns.push_back(
++          ir->NewInsn<x86_64::OrqRegReg, x86_64::kNoSSA>(all_bits, value, GetFlagsRegister()));
++    }
++  }
++  insns.push_back(ir->NewInsn<x86_64::CmpqRegOp>(all_bits, TagCheckLimit(), GetFlagsRegister()));
++  auto* exit_bb = ir->NewBasicBlock();
++  exit_bb->MarkAsCold();
++  insns.push_back(ir->NewInsn<CondBranch>(
++      x86_64::Assembler::Condition::kAboveEqual, exit_bb, cont_bb, GetFlagsRegister()));
++  ir->AddEdge(entry_bb, exit_bb);
++
++  builder_.StartBasicBlock(exit_bb);
++  builder_.Gen<Jump>(start_pc_ | kTagCheckFailed, Jump::Kind::kInterpret);
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -17279,10 +17340,12 @@ x86_64::MemoryOperand HeavyOptimizerFrontend::RegOffsetAddress(Register base,
+     address.index = std::get<0>(GenInPlace<x86_64::ShlqRegImm>(
+         Copy(address.index), static_cast<int8_t>(shift_amount)));
+   }
+-  if (assume_untagged_addresses_) {
++  const bool is_index_32bit = extend_type == 0b010 || extend_type == 0b110;
++  if (assume_untagged_addresses_ ||
++      (address_bounds_ && address_bounds_->IsIndexedUntagged(is_index_32bit, shift_amount))) {
+     return address;
+   }
+-  return {.base = ApplyTbi(std::get<0>(Gen<x86_64::LeaqRegOp>(address)))};
++  return {.base = ClearTopByte(std::get<0>(Gen<x86_64::LeaqRegOp>(address)))};
+ }
+ 
+ Register HeavyOptimizerFrontend::EmitLeaBaseIndex(Register base,
+@@ -17524,7 +17587,9 @@ void HeavyOptimizerFrontend::EmitScalarNaNGuard(FpRegister n, FpRegister m, bool
+   EmitInterpretExit(x86_64::Assembler::Condition::kParityEven, flags);
+ }
+ 
+-void HeavyOptimizerFrontend::EmitInterpretExit(x86_64::Assembler::Condition cond, Register flags) {
++void HeavyOptimizerFrontend::EmitInterpretExit(x86_64::Assembler::Condition cond,
++                                               Register flags,
++                                               GuestAddr target) {
+   auto* ir = builder_.ir();
+   auto* cur_bb = builder_.bb();
+   MachineBasicBlock* exit_bb = ir->NewBasicBlock();
+@@ -17537,7 +17602,7 @@ void HeavyOptimizerFrontend::EmitInterpretExit(x86_64::Assembler::Condition cond
+   ir->AddEdge(cur_bb, cont_bb);
+   builder_.Gen<CondBranch>(cond, exit_bb, cont_bb, flags);
+   builder_.StartBasicBlock(exit_bb);
+-  builder_.Gen<Jump>(GetInsnAddr(), Jump::Kind::kInterpret);
++  builder_.Gen<Jump>(target, Jump::Kind::kInterpret);
+   builder_.StartBasicBlock(cont_bb);
+ }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 61adecca10d0a36e5ecf58058d48fba861e56ab7..81d283408964431c5813276dae5c5c0b291aca09 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -35,10 +35,12 @@
+ #include "berberis/decoder/arm64/semantics_player.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state_arch.h"
++#include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+ #include "berberis/intrinsics/intrinsics.h"
+ #include "berberis/intrinsics/macro_assembler.h"
+ #include "berberis/runtime_primitives/platform.h"
+ 
++#include "address_bounds.h"
+ #include "inline_intrinsic.h"
+ #include "simd_register.h"
+ 
+@@ -104,11 +106,11 @@ class HeavyOptimizerFrontend {
+ 
+   explicit HeavyOptimizerFrontend(x86_64::MachineIR* machine_ir,
+                                   GuestAddr pc,
+-                                  bool assume_untagged_addresses = false,
+-                                  const void* code = nullptr)
+-      : assume_untagged_addresses_(assume_untagged_addresses),
++                                  const HeavyOptimizeParams& params = {},
++                                  AddressBounds::LoopHeads* loop_heads = nullptr)
++      : assume_untagged_addresses_(params.assume_untagged_addresses),
+         start_pc_(pc),
+-        code_(static_cast<const uint8_t*>(code ? code : ToHostAddr<const void>(pc))),
++        code_(static_cast<const uint8_t*>(params.code ? params.code : ToHostAddr<const void>(pc))),
+         pc_(pc),
+         success_(true),
+         builder_(machine_ir),
+@@ -122,6 +124,9 @@ class HeavyOptimizerFrontend {
+         no_entry_(machine_ir->arena()),
+         cond_branch_tests_(machine_ir->arena()),
+         fp_compares_(machine_ir->arena()) {
++    if (loop_heads) {
++      address_bounds_.emplace(machine_ir->arena(), pc, params.get_failed_tag_checks, loop_heads);
++    }
+     StartRegion();
+   }
+ 
+@@ -156,6 +161,9 @@ class HeavyOptimizerFrontend {
+     CHECK_LT(reg, kNumGuestRegs);
+     if (success()) {
+       builder_.GenPut(GetThreadStateRegOffset(reg), value);
++      if (address_bounds_) {
++        address_bounds_->SetReg(reg);
++      }
+     }
+   }
+ 
+@@ -170,6 +178,9 @@ class HeavyOptimizerFrontend {
+   void SetSp(Register value) {
+     if (success()) {
+       builder_.GenPut(GetThreadStateSpOffset(), value);
++      if (address_bounds_) {
++        address_bounds_->SetReg(AddressBounds::kSp);
++      }
+     }
+   }
+ 
+@@ -196,6 +207,11 @@ class HeavyOptimizerFrontend {
+ 
+   [[nodiscard]] bool success() const { return success_; }
+ 
++  // False if the region has to be translated again, see AddressBounds.
++  [[nodiscard]] bool address_bounds_hold() const {
++    return !address_bounds_ || address_bounds_->hold();
++  }
++
+   void Undefined(BailReason reason = BailReason::kUnimplemented);
+   void Nop() {}
+ 
+@@ -852,29 +868,42 @@ class HeavyOptimizerFrontend {
+                               raw);
+   }
+ 
+-  // The address of a guest memory access that has a recovery block: base, with
+-  // its top byte cleared unless the runtime handles tagged pointers (see
+-  // LiteTranslateParams::assume_untagged_addresses). The result can be base
+-  // itself, so callers must treat it as read-only.
++  // The address of a guest memory access that has a recovery block: base, the
++  // base register of the current instruction, with its top byte cleared unless
++  // that is known to change nothing (see AddressBounds), or the runtime handles
++  // tagged pointers (see LiteTranslateParams::assume_untagged_addresses). The
++  // result can be base itself, so callers must treat it as read-only.
+   [[nodiscard]] Register ApplyTbi(Register base) {
+-    return assume_untagged_addresses_ ? base : ClearTopByte(base);
++    if (assume_untagged_addresses_ || (address_bounds_ && address_bounds_->IsBaseUntagged())) {
++      return base;
++    }
++    if (address_bounds_ && address_bounds_->CanCheckBase()) {
++      address_bounds_->CheckBase();
++      CheckTag(base, GetInsnAddr());
++      return base;
++    }
++    if (address_bounds_) {
++      address_bounds_->MaskBase();
++    }
++    return ClearTopByte(base);
+   }
+ 
++  // Leaves the region before the instruction at target if address has a tag.
++  void CheckTag(Register address, GuestAddr target);
++  void CheckTagsBefore(GuestAddr target);
++
+   // ARM64 TBI (Top Byte Ignore): clear the top 8 bits of an address register
+   // before using it as a host x86 memory operand. ARM64 ignores the top byte of
+   // pointers in load/store; x86 does not, so we mask it ourselves. Returns a
+-  // fresh register holding (base & 0x00FF'FFFF'FFFF'FFFF). Mirrors
+-  // lite_translator.h::ClearTopByte (movq; shlq 8; shrq 8).
++  // fresh register holding (base & 0x00FF'FFFF'FFFF'FFFF).
+   [[nodiscard]] Register ClearTopByte(Register base) {
+     // Clear the top byte after the full address computation. BMI2's BZHI
+     // keeps the low 56 bits without two dependent shifts or a writable copy.
+     if (host_platform::kHasBMI2) {
+       return std::get<0>(Gen<x86_64::BzhiqRegRegReg>(base, GetImm(56)));
+     }
+-    Register tbi = Copy(base);
+-    tbi = std::get<0>(GenInPlace<x86_64::ShlqRegImm>(tbi, int8_t{8}));
+-    tbi = std::get<0>(GenInPlace<x86_64::ShrqRegImm>(tbi, int8_t{8}));
+-    return tbi;
++    Register mask = GetImm(0x00ff'ffff'ffff'ffff);
++    return std::get<0>(GenInPlace<x86_64::AndqRegReg>(Copy(base), mask));
+   }
+ 
+   // LDR/STR (SIMD&FP) of V[rt] at a host address.
+@@ -1271,7 +1300,10 @@ class HeavyOptimizerFrontend {
+                                                       int lanes);
+   void EmitScalarNaNGuard(FpRegister n, FpRegister m, bool is_double);
+   // Leaves the region if cond holds: the interpreter runs the current instruction.
+-  void EmitInterpretExit(x86_64::Assembler::Condition cond, Register flags);
++  void EmitInterpretExit(x86_64::Assembler::Condition cond, Register flags) {
++    EmitInterpretExit(cond, flags, GetInsnAddr());
++  }
++  void EmitInterpretExit(x86_64::Assembler::Condition cond, Register flags, GuestAddr target);
+   void EmitDefaultNaNFix(FpRegister value,
+                          FpRegister n,
+                          FpRegister m,
+@@ -1313,6 +1345,8 @@ class HeavyOptimizerFrontend {
+     return index < insn_positions_.size() ? &insn_positions_[index] : nullptr;
+   }
+ 
++  void CheckTagsAtEntry();
++
+   void StartRegion() {
+     auto* region_entry_bb = builder_.ir()->NewBasicBlock();
+     auto* cont_bb = builder_.ir()->NewBasicBlock();
+@@ -1323,6 +1357,7 @@ class HeavyOptimizerFrontend {
+   }
+ 
+   const bool assume_untagged_addresses_;
++  std::optional<AddressBounds> address_bounds_;
+   const GuestAddr start_pc_;
+   const uint8_t* const code_;
+   GuestAddr pc_;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 1fd365c091740eb8ec110ff7f074d17bdff340ef..c2c9f8320e9e06af7eaa52be9c93e27a8d1c9409 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -1998,7 +1998,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, PairSharesOneTbiMask) {
+     for (auto* bb : ir.bb_list()) {
+       for (auto* op : bb->insn_list()) {
+         masks += op->opcode() ==
+-                 (host_platform::kHasBMI2 ? kMachineOpBzhiqRegRegReg : kMachineOpShrqRegImm);
++                 (host_platform::kHasBMI2 ? kMachineOpBzhiqRegRegReg : kMachineOpAndqRegReg);
+       }
+     }
+     EXPECT_EQ(masks, 1);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+index b7080166e2cd9cc60f7cc2f91dee74f7431b0392..56e4e3ec542a4f02e36d8a6c07972246ed0ef5a0 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+@@ -259,9 +259,9 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+     switch (Rnd() % 3) {
+       case 0:  // LDUR, STUR
+         return top | (((Rnd() % 64 - 32) & 0x1ff) << 12) | rn | rt;
+-      case 1:  // register offset
+-        return top | (1 << 21) | (kIndex << 16) | (3 << 13) | ((Rnd() % 2) << 12) | (2 << 10) | rn |
+-               rt;
++      case 1:  // register offset, UXTW, LSL, SXTW or SXTX
++        return top | (1 << 21) | (kIndex << 16) | ((Rnd() % 2) << 15) | (1 << 14) |
++               ((Rnd() % 2) << 13) | ((Rnd() % 2) << 12) | (2 << 10) | rn | rt;
+       default:
+         return top | (1 << 24) | ((Rnd() % 4) << 10) | rn | rt;
+     }
+@@ -370,7 +370,11 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+     const GuestAddr start = ToGuestAddr(code);
+     const GuestAddr end = start + n * 4;
+     MachineCode machine_code;
+-    auto [stop, ok, num] = HeavyOptimizeRegion(start, &machine_code, {.end_pc = end});
++    HeavyOptimizeParams params{.end_pc = end};
++    if (Rnd() % 2) {
++      params.get_failed_tag_checks = [](GuestAddr) { return uint32_t{0}; };
++    }
++    auto [stop, ok, num] = HeavyOptimizeRegion(start, &machine_code, params);
+     if (!ok || stop != end || num != static_cast<size_t>(n)) {
+       return false;
+     }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
+index 76acd61b522ce199ba4ffbd2a0afd02799243671..a6402c55f07c450da4a113d89155795c9e55ba6f 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
+@@ -53,6 +53,8 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <sys/mman.h>
++
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -177,21 +179,34 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
+   enum Result { kDeclined, kMatch, kDiverge };
+ 
+   // Runs the region through the heavy tier and the interpreter from identical
+-  // register state AND identical scratch contents, then compares both. Without
+-  // tagged addresses in play, also translates it on that assumption.
++  // register state AND identical scratch contents, then compares both. Also
++  // translates it with tag checks and, without tagged addresses in play, on the
++  // assumption that there are none.
+   Result RunDifferential(const uint32_t* code, int n, const InitState& in, std::string* desc) {
+-    Result result = RunDifferential(code, n, in, desc, /*assume_untagged_addresses=*/false);
++    Result result = RunDifferential(code, n, in, desc, HeavyOptimizeParams{});
++    if (result == kMatch) {
++      result = RunDifferential(code, n, in, desc, {.get_failed_tag_checks = [](GuestAddr) {
++                                 return uint32_t{0};
++                               }});
++    }
+     if (result == kMatch && !tagged_) {
+-      result = RunDifferential(code, n, in, desc, /*assume_untagged_addresses=*/true);
++      result = RunDifferential(code, n, in, desc, {.assume_untagged_addresses = true});
+     }
+     return result;
+   }
+ 
++  void InterpretUntil(GuestAddr start, GuestAddr stop) {
++    int guard = 0;
++    while (state_.cpu.insn_addr >= start && state_.cpu.insn_addr < stop && guard++ < 512) {
++      InterpretInsn(&state_);
++    }
++  }
++
+   Result RunDifferential(const uint32_t* code,
+                          int n,
+                          const InitState& in,
+                          std::string* desc,
+-                         bool assume_untagged_addresses) {
++                         HeavyOptimizeParams params) {
+     GuestAddr start = ToGuestAddr(code);
+     GuestAddr code_end = start + static_cast<GuestAddr>(n) * 4;
+ 
+@@ -202,15 +217,19 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
+     ApplyInit(in);
+     state_.cpu.insn_addr = start;
+     MachineCode mc;
+-    auto [stop, ok, num] =
+-        HeavyOptimizeRegion(start,
+-                            &mc,
+-                            {.end_pc = code_end,
+-                             .assume_untagged_addresses = assume_untagged_addresses});
++    params.end_pc = code_end;
++    auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, params);
+     if (!ok || stop != code_end || num != static_cast<size_t>(n)) return kDeclined;
+     TranslationCache::GetInstance()->InvalidateGuestRange(start, code_end + 4);
+     ScopedExecRegion exec(&mc);
+     TestingRunGeneratedCode(&state_, exec.get(), stop);
++    // A failed tag check leaves the region early. Negative indices fail, too.
++    if (params.get_failed_tag_checks) {
++      const bool has_index = (code[0] & 0x3b200c00) == 0x38200800;
++      EXPECT_TRUE(tagged_ || has_index || n > 1 || state_.cpu.insn_addr == stop)
++          << RegionStr(code, n);
++      InterpretUntil(start, stop);
++    }
+     FullState jit = Capture();
+     memcpy(g_jit_mem_heavy, g_scratch_heavy, kScratchBytes);
+ 
+@@ -218,10 +237,7 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
+     memcpy(g_scratch_heavy, g_seed_mem_heavy, kScratchBytes);
+     ApplyInit(in);
+     state_.cpu.insn_addr = start;
+-    int guard = 0;
+-    while (state_.cpu.insn_addr >= start && state_.cpu.insn_addr < stop && guard++ < 512) {
+-      InterpretInsn(&state_);
+-    }
++    InterpretUntil(start, stop);
+     FullState itp = Capture();
+ 
+     return Compare(jit, itp, code, n, desc) ? kMatch : kDiverge;
+@@ -853,6 +869,151 @@ TEST_F(Arm64HeavyMemoryDifferentialFuzz, MixedMemoryRegions) {
+   EXPECT_GT(compared, 0);
+ }
+ 
++// Few bases and indices, some with a tag, that move between the accesses, in
++// branches and loops: a masked address may only be used again while its base and
++// index are the same.
++TEST_F(Arm64HeavyMemoryDifferentialFuzz, AddressesInBranchesAndLoops) {
++  Seed(0x7A65ED01ULL);
++  constexpr int kFirstBase = 20, kFirstIndex = 24, kCounter = 27;
++  const int iters = 4000 * FuzzScale();
++  int compared = 0;
++  for (int i = 0; i < iters; i++) {
++    uint32_t code[32];
++    const int n = 6 + Rnd() % 24;
++    const bool in_loop = Rnd() % 4 != 0;
++    const int body = in_loop ? n - 2 : n;
++    const int num_bases = 1 + Rnd() % 4;
++    const int num_indices = 1 + Rnd() % 3;
++    for (int j = 0; j < body; j++) {
++      const uint32_t rn = kFirstBase + Rnd() % num_bases;
++      const uint32_t rm = kFirstIndex + Rnd() % num_indices;
++      const uint32_t rt = Rnd() % 8;
++      const int size = Rnd() % 4;
++      const int opc = Rnd() % 2;
++      switch (Rnd() % 12) {
++        case 0:
++        case 1:
++          code[j] = EncLoadStoreImm(size, opc, Rnd() % 8, rn, rt);
++          break;
++        case 2:
++          code[j] = EncLoadStorePair(0b10, opc, static_cast<int>(Rnd() % 8) - 4, 8, rn, rt);
++          break;
++        case 3:
++          code[j] = EncSimdLoadStoreImm(0b00, 0b10 | opc, Rnd() % 4, rn, rt);
++          break;
++        case 4:  // Post-index or pre-index.
++          code[j] = EncLoadStoreIdx(
++              size, opc, static_cast<int>(Rnd() % 16) - 8, 0b01 | ((Rnd() % 2) << 1), rn, rt);
++          break;
++        case 5:
++        case 6:
++        case 7: {
++          static const int kOptions[] = {0b010, 0b011, 0b110, 0b111};
++          code[j] = EncLoadStoreReg(size, opc, rm, kOptions[Rnd() % 4], Rnd() % 2, rn, rt);
++          break;
++        }
++        case 8:  // ADD/SUB Xn, Xn, #0-7
++          code[j] = 0x91000000 | ((Rnd() % 2) << 30) | ((Rnd() % 8) << 10) | (rn << 5) | rn;
++          break;
++        case 9:  // MOV Xn, Xbase
++          code[j] = 0xaa0003e0 | ((kFirstBase + Rnd() % num_bases) << 16) | rn;
++          break;
++        case 10:  // AND Xm, Xt, #15
++          code[j] = 0x92400c00 | (rt << 5) | rm;
++          break;
++        default:  // CBZ/CBNZ/TBZ/TBNZ Xt, somewhere behind
++          code[j] = (Rnd() % 2 ? 0xb4000000 : 0x36000000) | ((Rnd() % 2) << 24) |
++                    ((1 + Rnd() % (body - j)) << 5) | rt;
++          break;
++      }
++    }
++    if (in_loop) {
++      const int head = Rnd() % body;
++      code[body] = 0xd1000400 | (kCounter << 5) | kCounter;  // SUB X27, X27, #1
++      code[body + 1] = 0xb5000000 | (((head - (body + 1)) & 0x7ffff) << 5) | kCounter;  // CBNZ
++    }
++
++    SeedScratch();
++    InitState in = RandomInit();
++    for (int reg = kFirstBase; reg < kFirstBase + num_bases; reg++) {
++      PinBase(&in, reg, 16, /*tagged=*/(Rnd() % 2) == 0);
++    }
++    for (int reg = kFirstIndex; reg < kFirstIndex + num_indices; reg++) {
++      in.x[reg] = Rnd() % 16;
++    }
++    in.x[kCounter] = 1 + Rnd() % 4;
++    std::string desc;
++    Result r = RunDifferential(code, n, in, &desc);
++    if (r == kDiverge) {
++      ADD_FAILURE() << "iter " << i << ": " << desc;
++      return;
++    }
++    if (r == kMatch) compared++;
++  }
++  EXPECT_GT(compared, iters / 2);
++}
++
++// Without BMI2 the mask of an address is the same AND, but this one sets NZCV.
++TEST_F(Arm64HeavyMemoryDifferentialFuzz, AndsWithMaskOfAddress) {
++  Seed(0xA2D5ULL);
++  const uint32_t code[] = {EncLoadStoreImm(0b11, 0b01, 0, 1, 2),   // LDR X2, [X1]
++                           0xf240dc20,                             // ANDS X0, X1, #0xffffffffffffff
++                           0x9a9f17e3,                             // CSET X3, EQ
++                           EncLoadStoreImm(0b11, 0b01, 1, 1, 4)};  // LDR X4, [X1, #8]
++  SeedScratch();
++  InitState in = RandomInit();
++  PinBase(&in, 1, 16, /*tagged=*/true);
++  std::string desc;
++  EXPECT_EQ(RunDifferential(code, 4, in, &desc), kMatch) << desc;
++}
++
++// Base and index can lie on different sides of address 0, or of the tag: the
++// sum wraps around at bit 56.
++TEST_F(Arm64HeavyMemoryDifferentialFuzz, IndexedAddressWrapsAround) {
++  // Below 2^31, so that a 32-bit index gets there from a negative base.
++  void* page =
++      mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
++  ASSERT_NE(page, MAP_FAILED);
++  const uint64_t addr = ToGuestAddr(page) + 128;
++  auto* data = static_cast<uint64_t*>(page) + 16;
++  *data = 0x1122'3344'5566'7788ULL;
++  constexpr uint32_t kUxtw = 0b010, kLsl = 0b011, kSxtw = 0b110;
++  struct Case {
++    uint32_t option;
++    uint64_t index;
++  };
++  const Case cases[] = {{kUxtw, 0xffff'ffffULL},
++                        {kUxtw, 0xabcd'0123'ffff'fff0ULL},
++                        {kUxtw, 0x8000'0000ULL},
++                        {kSxtw, 0x7fff'ffffULL},
++                        {kSxtw, 0x8000'0000ULL},
++                        {kSxtw, 0xabcd'0123'ffff'fff0ULL},
++                        {kLsl, 0x00ff'ffff'ffff'fff0ULL},
++                        {kLsl, 0x1234'5678'9abc'def0ULL}};
++  for (const auto& c : cases) {
++    for (int shift : {0, 3}) {
++      for (uint64_t tag : {uint64_t{0}, uint64_t{0xab} << 56, uint64_t{0xff} << 56}) {
++        const uint64_t index = c.option == kUxtw   ? static_cast<uint32_t>(c.index)
++                               : c.option == kSxtw ? static_cast<int64_t>(static_cast<int32_t>(c.index))
++                                                   : c.index;
++        // LDR X0, [X1, X2, option #shift]; STR X3, [X1, X2, option #shift]
++        const uint32_t code[] = {EncLoadStoreReg(0b11, 0b01, 2, c.option, shift != 0, 1, 0),
++                                 EncLoadStoreReg(0b11, 0b00, 2, c.option, shift != 0, 1, 3)};
++        SeedScratch();
++        InitState in = RandomInit();
++        tagged_ = true;
++        in.x[1] = (addr - (index << shift)) ^ tag;
++        in.x[2] = c.index;
++        in.x[3] = *data;
++        std::string desc;
++        EXPECT_EQ(RunDifferential(code, 2, in, &desc), kMatch) << desc;
++        EXPECT_EQ(state_.cpu.x[0], in.x[3]);
++      }
++    }
++  }
++  munmap(page, 4096);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index 70d100c2b24ac07210e14fa61ec6612fbda4a784..3f391fa9b9ddc5c62b83591e1b9b56300d19dbe4 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -19,6 +19,7 @@
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
++#include <optional>
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -31,6 +32,7 @@
+ #include "berberis/decoder/arm64/semantics_player.h"
+ #include "berberis/guest_state/guest_addr.h"
+ 
++#include "address_bounds.h"
+ #include "frontend.h"
+ 
+ namespace berberis {
+@@ -43,24 +45,17 @@ bool IsFmaSingle(uint32_t insn) {
+          (insn & 0xafc0'b400) == 0x0f80'1000;    // FMLA/FMLS by element, vector and scalar
+ }
+ 
+-}  // namespace
+-
+-// Optimizing (second-gear) translation of the ARM64 region at `pc`. Drives the
+-// ARM64 decoder through the SemanticsPlayer into the HeavyOptimizerFrontend,
+-// then lowers the resulting x86_64 MachineIR with x86_64::GenCode. Mirrors
+-// heavy_optimizer/riscv64/heavy_optimize_region.cc.
+-//
+-// Any instruction the frontend does not lower makes it bail (success_ = false),
+-// so the loop stops and the caller falls back to the lite translator /
+-// interpreter for that region.
+-std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+-                                                        MachineCode* machine_code,
+-                                                        const HeavyOptimizeParams& params,
+-                                                        bool* out_has_in_region_backedge) {
++// Returns nothing if the back edges of the region ask for another translation,
++// see AddressBounds.
++std::optional<std::tuple<GuestAddr, bool, size_t>> OptimizeRegion(
++    GuestAddr pc,
++    MachineCode* machine_code,
++    const HeavyOptimizeParams& params,
++    bool* out_has_in_region_backedge,
++    AddressBounds::LoopHeads* loop_heads) {
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+-  HeavyOptimizerFrontend frontend(
+-      &machine_ir, pc, params.assume_untagged_addresses, params.code);
++  HeavyOptimizerFrontend frontend(&machine_ir, pc, params, loop_heads);
+   SemanticsPlayer sem_player(&frontend);
+   Decoder decoder(&sem_player);
+   size_t number_of_instructions = 0;
+@@ -80,6 +75,10 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+     number_of_instructions++;
+   }
+ 
++  if (!frontend.address_bounds_hold()) {
++    return std::nullopt;
++  }
++
+   auto stop_pc = frontend.GetInsnAddr();
+   size_t min_number_of_instructions = params.min_number_of_instructions;
+   if (has_fma_single) {
+@@ -91,7 +90,7 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+     if (out_has_in_region_backedge) {
+       *out_has_in_region_backedge = false;
+     }
+-    return {stop_pc, false, number_of_instructions};
++    return std::tuple{stop_pc, false, number_of_instructions};
+   }
+   frontend.Finalize(stop_pc);
+ 
+@@ -100,7 +99,7 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+   }
+   if (params.skip_bailed_without_backedge && !frontend.success() &&
+       !frontend.has_in_region_backedge()) {
+-    return {stop_pc, false, number_of_instructions};
++    return std::tuple{stop_pc, false, number_of_instructions};
+   }
+ 
+   if (IsConfigFlagSet(kVerboseTranslation) || IsConfigFlagSet(kPrintTranslatedAddrs)) {
+@@ -110,7 +109,33 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+ 
+   x86_64::GenCode(&machine_ir, machine_code);
+ 
+-  return {stop_pc, frontend.success(), number_of_instructions};
++  return std::tuple{stop_pc, frontend.success(), number_of_instructions};
++}
++
++}  // namespace
++
++// Optimizing (second-gear) translation of the ARM64 region at `pc`. Drives the
++// ARM64 decoder through the SemanticsPlayer into the HeavyOptimizerFrontend,
++// then lowers the resulting x86_64 MachineIR with x86_64::GenCode. Mirrors
++// heavy_optimizer/riscv64/heavy_optimize_region.cc.
++//
++// Any instruction the frontend does not lower makes it bail (success_ = false),
++// so the loop stops and the caller falls back to the lite translator /
++// interpreter for that region.
++std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
++                                                        MachineCode* machine_code,
++                                                        const HeavyOptimizeParams& params,
++                                                        bool* out_has_in_region_backedge) {
++  constexpr int kMaxTranslations = 5;
++  AddressBounds::LoopHeads loop_heads;
++  while (loop_heads.num_translations < kMaxTranslations) {
++    auto result = OptimizeRegion(pc, machine_code, params, out_has_in_region_backedge, &loop_heads);
++    if (result) {
++      return *result;
++    }
++  }
++  return *OptimizeRegion(
++      pc, machine_code, params, out_has_in_region_backedge, /*loop_heads=*/nullptr);
+ }
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+index 39feaa442541ebfc8a1ed239a029ad985cdc6a72..8661a1cdf4d7f444ab65b7c153ef8bcde59aafa3 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -34,6 +34,11 @@ struct HeavyOptimizeParams {
+   const void* code = nullptr;
+   // As in LiteTranslateParams.
+   bool assume_untagged_addresses = false;
++  // If set, the region checks that the registers its addresses come from have no
++  // tag, once at its entry or where they are first used, instead of clearing the
++  // top byte of every address. Returns the registers (bit n: Xn, bit 31: SP) that
++  // failed the check at pc before: it is not worth it for them.
++  uint32_t (*get_failed_tag_checks)(GuestAddr pc) = nullptr;
+   // Regions that translate in full but have fewer instructions fail, as if the
+   // frontend had not handled them. Decided before any code is generated.
+   size_t min_number_of_instructions = 0;
+@@ -45,6 +50,13 @@ struct HeavyOptimizeParams {
+   bool skip_bailed_without_backedge = false;
+ };
+ 
++// A failed check leaves the region before the instruction at pc, for the
++// interpreter, with this bit set in pc. No instruction has such an address.
++inline constexpr GuestAddr kTagCheckFailed = 1;
++
++// Values below 2^48 pass the check, as all addresses of a process do.
++inline constexpr int8_t kTagCheckShift = 48;
++
+ // Optimizing (second-gear) translation of the ARM64 region at `pc` into
+ // `machine_code`. Returns {stop_pc, success, number_of_instructions}:
+ //   success == false && stop_pc == pc  -> could not translate the first
+diff --git a/cpu_emulation/intrinsics/riscv64_to_x86_64/constants_pool.cc b/cpu_emulation/intrinsics/riscv64_to_x86_64/constants_pool.cc
+index ef08a4486b773e2dc2eaaf1c7f96425208e01559..6107744640330cdc9f6a60786163a256e6c6684d 100644
+--- a/cpu_emulation/intrinsics/riscv64_to_x86_64/constants_pool.cc
++++ b/cpu_emulation/intrinsics/riscv64_to_x86_64/constants_pool.cc
+@@ -91,6 +91,7 @@ struct MacroAssemblerConstants {
+   // 64 bit constants for use with arithmetic operations.
+   // Used because only 32 bit immediates are supported on x86-64.
+   int64_t k0x8000_0000_0000_00ff = 0x8000'0000'0000'00ff;
++  int64_t k0x0001_0000_0000_0000 = 0x0001'0000'0000'0000;
+   alignas(16) const int8_t kPMovmskwToPMovmskb[16] =
+       {0, 2, 4, 6, 8, 10, 12, 14, -63, -24, -19, -27, -28, -128, -128, -128};
+   alignas(16) const int8_t kPMovmskdToPMovmskb[16] =
+@@ -264,7 +265,7 @@ struct MacroAssemblerConstants {
+ };
+ 
+ // Make sure Layout is the same in 32-bit mode and 64-bit mode.
+-CHECK_STRUCT_LAYOUT(MacroAssemblerConstants, 27520, 128);
++CHECK_STRUCT_LAYOUT(MacroAssemblerConstants, 27648, 128);
+ CHECK_FIELD_LAYOUT(MacroAssemblerConstants, kNanBoxFloat32, 0, 128);
+ CHECK_FIELD_LAYOUT_RELATIVE(MacroAssemblerConstants,
+                             kNanBoxedNansFloat32,
+@@ -305,9 +306,14 @@ CHECK_FIELD_LAYOUT_RELATIVE(MacroAssemblerConstants,
+                             32,
+                             64);
+ CHECK_FIELD_LAYOUT_RELATIVE(MacroAssemblerConstants,
+-                            kPMovmskwToPMovmskb,
++                            k0x0001_0000_0000_0000,
+                             k0x8000_0000_0000_00ff,
+                             64,
++                            64);
++CHECK_FIELD_LAYOUT_RELATIVE(MacroAssemblerConstants,
++                            kPMovmskwToPMovmskb,
++                            k0x0001_0000_0000_0000,
++                            128,
+                             128);
+ CHECK_FIELD_LAYOUT_RELATIVE(MacroAssemblerConstants,
+                             kPMovmskdToPMovmskb,
+@@ -420,6 +426,7 @@ CONST_EXTERN(uint64_t{64}, kWidthInBits64, 0);
+ CONST_EXTERN(uint32_t{63}, kBsrToClzInt32, 0);
+ CONST_EXTERN(uint32_t{32}, kWidthInBits32, 0);
+ CONST_EXTERN(uint64_t{0x8000'0000'0000'00ff}, k0x8000_0000_0000_00ff, 0);
++CONST_EXTERN(uint64_t{0x0001'0000'0000'0000}, k0x0001_0000_0000_0000, 0);
+ 
+ #pragma pop_macro("CONST_EXTERN")
+ 
+diff --git a/cpu_emulation/intrinsics/riscv64_to_x86_64/include/berberis/intrinsics/constants_pool.h b/cpu_emulation/intrinsics/riscv64_to_x86_64/include/berberis/intrinsics/constants_pool.h
+index 83e34245187a4d2a60abfad3d9cd7d26d7ad8e84..2e50a00260008861ff58067a47fc1417a8e0f4f8 100644
+--- a/cpu_emulation/intrinsics/riscv64_to_x86_64/include/berberis/intrinsics/constants_pool.h
++++ b/cpu_emulation/intrinsics/riscv64_to_x86_64/include/berberis/intrinsics/constants_pool.h
+@@ -110,6 +110,7 @@ BERBERIS_CONST_ALIAS(uint64_t{0x0000'0000'0000'0000},
+                      kVectorConst<uint64_t{0x0000'0000'0000'0000}>);
+ 
+ BERBERIS_CONST_EXTERN(uint64_t{0x8000'0000'0000'00ff});
++BERBERIS_CONST_EXTERN(uint64_t{0x0001'0000'0000'0000});
+ 
+ BERBERIS_CONST_ALIAS(int8_t{-1}, kVectorConst<uint64_t{0xffff'ffff'ffff'ffff}>);
+ BERBERIS_CONST_ALIAS(uint8_t{0xff}, kVectorConst<uint64_t{0xffff'ffff'ffff'ffff}>);
+diff --git a/runtime/arm64/execute_guest_test.cc b/runtime/arm64/execute_guest_test.cc
+index e9e81f54ad21cb49fbfe7585c49532d1854b0a7d..f6018581502ee935efe78124d73a686aa32a40e3 100644
+--- a/runtime/arm64/execute_guest_test.cc
++++ b/runtime/arm64/execute_guest_test.cc
+@@ -827,6 +827,106 @@ TEST(Arm64ExecuteGuest, RunNewCodeOnManyThreadsAndFork) {
+   shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
+ }
+ 
++// Optimized code only checks that addresses have no tags. If one does it is
++// translated again, once, without that check.
++TEST(Arm64ExecuteGuest, OptimizedCodeMeetsAddressTags) {
++  alignas(16) static const uint32_t code[] = {
++      0xf9400024,  // callee: ldr x4, [x1]
++      0xf9400082,  // ldr x2, [x4]
++      0x8b020063,  // add x3, x3, x2
++      0xd65f03c0,  // ret
++      0x97fffffc,  // loop: bl callee
++      0xf1000400,  // subs x0, x0, #1
++      0x54ffffc1,  // b.ne loop
++      0x14000001,  // b .+4  (exit the region to stop_pc)
++  };
++  constexpr uint64_t kLoops = 2 * config::kGearSwitchThreshold;
++  constexpr uint64_t kTag = 0xb4ULL << 56;
++  static const uint64_t value = 3;
++  static uint64_t pointer;
++
++  InitBerberis();
++  GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
++  auto* cache = TranslationCache::GetInstance();
++  const GuestAddr callee = ToGuestAddr(code);
++  const GuestAddr stop_pc = callee + sizeof(code);
++  auto& cpu = GetCurrentGuestThread()->state()->cpu;
++  auto run = [&](uint64_t pointer_tag, uint64_t value_tag) {
++    pointer = ToGuestAddr(&value) | value_tag;
++    // Each check that fails takes a round to be translated without.
++    for (int round = 0; round < 3; round++) {
++      cpu.x[0] = kLoops;
++      cpu.x[1] = ToGuestAddr(&pointer) | pointer_tag;
++      cpu.x[3] = 0;
++      cpu.insn_addr = ToGuestAddr(&code[4]);
++      cache->SetStop(stop_pc);
++      ExecuteGuest(GetCurrentGuestThread()->state());
++      cache->TestingClearStop(stop_pc);
++      EXPECT_EQ(cpu.x[3], kLoops * value);
++      OptimizerThread::GetInstance()->WaitUntilIdleForTesting();
++    }
++    auto* entry = cache->LookupGuestCodeEntryUnsafeForTesting(callee);
++    EXPECT_NE(entry, nullptr);
++    EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kHeavyOptimized);
++    return cache->GetHostCodePtr(callee)->load();
++  };
++  const auto checks_both = run(0, 0);
++  EXPECT_EQ(run(0, 0), checks_both);
++  const auto checks_first = run(0, kTag);
++  EXPECT_NE(checks_first, checks_both);
++  EXPECT_EQ(run(0, kTag), checks_first);
++  EXPECT_EQ(run(0, 0), checks_first);
++  const auto checks_none = run(kTag, kTag);
++  EXPECT_NE(checks_none, checks_first);
++  EXPECT_EQ(run(kTag, 0), checks_none);
++
++  GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(code), sizeof(code));
++}
++
++// Not once for each access through the same tagged pointer.
++TEST(Arm64ExecuteGuest, OptimizedCodeMeetsTaggedObject) {
++  alignas(16) static const uint32_t code[] = {
++      0xf9400024,  // callee: ldr x4, [x1]
++      0xf9400082,  // ldr x2, [x4]
++      0xf9400482,  // ldr x2, [x4, #8]
++      0xf9400882,  // ldr x2, [x4, #16]
++      0xf9400c82,  // ldr x2, [x4, #24]
++      0xf9401082,  // ldr x2, [x4, #32]
++      0xf9401482,  // ldr x2, [x4, #40]
++      0xd65f03c0,  // ret
++      0x97fffff8,  // loop: bl callee
++      0xf1000400,  // subs x0, x0, #1
++      0x54ffffc1,  // b.ne loop
++      0x14000001,  // b .+4  (exit the region to stop_pc)
++  };
++  static const uint64_t object[6] = {};
++  static uint64_t pointer;
++
++  InitBerberis();
++  GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
++  auto* cache = TranslationCache::GetInstance();
++  const GuestAddr callee = ToGuestAddr(code);
++  const GuestAddr stop_pc = callee + sizeof(code);
++  auto& cpu = GetCurrentGuestThread()->state()->cpu;
++  auto run = [&](uint64_t tag) {
++    pointer = ToGuestAddr(object) | tag;
++    cpu.x[0] = 3 * config::kGearSwitchThreshold;
++    cpu.x[1] = ToGuestAddr(&pointer);
++    cpu.insn_addr = ToGuestAddr(&code[8]);
++    cache->SetStop(stop_pc);
++    ExecuteGuest(GetCurrentGuestThread()->state());
++    cache->TestingClearStop(stop_pc);
++    OptimizerThread::GetInstance()->WaitUntilIdleForTesting();
++    return cache->GetHostCodePtr(callee)->load();
++  };
++  const auto checks = run(0);
++  const auto masks = run(0xb4ULL << 56);
++  EXPECT_NE(masks, checks);
++  EXPECT_EQ(run(0xb4ULL << 56), masks);
++
++  GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(code), sizeof(code));
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 51331b96ca39fc00bb5cef19af3a514edca33ddd..c9221ca018d13b1848c1935a0d34fad4f838c405 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -16,10 +16,13 @@
+ 
+ #include "translator.h"
+ 
++#include <array>
++#include <atomic>
+ #include <bit>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
++#include <iterator>
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -105,6 +108,34 @@ size_t GetExecutableRegionSize(GuestAddr pc) {
+   return exec_size;
+ }
+ 
++// The registers that failed a tag check at an instruction, see
++// HeavyOptimizeParams::get_failed_tag_checks. Instructions that share a slot by
++// chance only miss an optimization.
++std::array<std::atomic<uint32_t>, 1 << 14> g_failed_tag_checks;
++
++std::atomic<uint32_t>* GetFailedTagChecksSlot(GuestAddr pc) {
++  return &g_failed_tag_checks[(pc >> 2) % g_failed_tag_checks.size()];
++}
++
++uint32_t GetFailedTagChecks(GuestAddr pc) {
++  return GetFailedTagChecksSlot(pc)->load(std::memory_order_relaxed);
++}
++
++// Has the regions with this check translated again, without it.
++void HandleFailedTagCheck(const ThreadState& state) {
++  auto is_tagged = [](uint64_t value) { return value >> kTagCheckShift != 0; };
++  uint32_t regs = is_tagged(state.cpu.sp) ? uint32_t{1} << 31 : 0;
++  for (size_t reg = 0; reg < std::size(state.cpu.x); reg++) {
++    regs |= is_tagged(state.cpu.x[reg]) ? uint32_t{1} << reg : 0;
++  }
++  if (regs == 0) {
++    regs = ~regs;  // A pre-index offset made the address negative.
++  }
++  const GuestAddr pc = state.cpu.insn_addr;
++  GetFailedTagChecksSlot(pc)->fetch_or(regs, std::memory_order_relaxed);
++  TranslationCache::GetInstance()->InvalidateGuestRange(pc, pc + 4);
++}
++
+ }  // namespace
+ 
+ void InitTranslatorArch() {
+@@ -233,6 +264,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+                           &machine_code,
+                           {.end_pc = pc + (code ? code_size : GetExecutableRegionSize(pc)),
+                            .code = code,
++                           .get_failed_tag_checks = GetFailedTagChecks,
+                            .min_number_of_instructions = GetGearUpMinInsns(),
+                            .min_number_of_instructions_with_fma_single = kGearUpMinInsnsWithFmaSingle,
+                            .skip_bailed_without_backedge = true},
+@@ -404,7 +436,12 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleI
+   if (should_log) {
+     g_translation_stats.interpret_invocations++;
+   }
++  const bool is_failed_tag_check = state->cpu.insn_addr & kTagCheckFailed;
+   state->cpu.insn_addr = GetInsnPc(state->cpu.insn_addr);
++  if (is_failed_tag_check) {
++    HandleFailedTagCheck(*state);
++    return;
++  }
+   uint64_t pre_x0 = state->cpu.x[0];
+   if (should_log) {
+     TRACE_AND_ALOGD("berberis: interp #%lu pc=0x%lx x8=%lu x0=0x%lx x1=0x%lx x2=0x%lx",

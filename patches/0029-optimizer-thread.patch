@@ -364,10 +364,10 @@ index 84e6001043987109c412163980649017b54056a3..979140682287a2ab6b4760522827fdf9
  
    return prctl(option, arg2, arg3, arg4, arg5);
 diff --git a/runtime/arm64/execute_guest_test.cc b/runtime/arm64/execute_guest_test.cc
-index 763bf365000cc9e6a2da824704f9762c31704058..7453cbabeef7310789a649a180a01f8917942557 100644
+index 763bf365000cc9e6a2da824704f9762c31704058..7edf345b2ebf2517a313b598c1514f0abee91320 100644
 --- a/runtime/arm64/execute_guest_test.cc
 +++ b/runtime/arm64/execute_guest_test.cc
-@@ -18,16 +18,24 @@
+@@ -18,16 +18,25 @@
  
  #include "berberis/runtime/execute_guest.h"
  
@@ -387,12 +387,13 @@ index 763bf365000cc9e6a2da824704f9762c31704058..7453cbabeef7310789a649a180a01f89
  #include <thread>
  
  #include "berberis/base/config.h"
++#include "berberis/base/fd.h"
  #include "berberis/guest_os_primitives/guest_map_shadow.h"
 +#include "berberis/guest_os_primitives/guest_thread.h"
  #include "berberis/guest_os_primitives/guest_thread_manager.h"
  #include "berberis/guest_state/guest_addr.h"
  #include "berberis/guest_state/guest_state.h"
-@@ -35,6 +43,7 @@
+@@ -35,6 +44,7 @@
  #include "berberis/runtime_library/runtime_library.h"
  #include "berberis/runtime_primitives/host_code.h"
  #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
@@ -400,7 +401,7 @@ index 763bf365000cc9e6a2da824704f9762c31704058..7453cbabeef7310789a649a180a01f89
  #include "berberis/runtime_primitives/translation_cache.h"
  
  namespace berberis {
-@@ -172,6 +181,7 @@ TEST(Arm64ExecuteGuest, IcIvauKeepsState) {
+@@ -172,6 +182,7 @@ TEST(Arm64ExecuteGuest, IcIvauKeepsState) {
      }
      EXPECT_EQ(cpu_state.x[16], 16001u);
      EXPECT_EQ(std::bit_cast<double>(static_cast<uint64_t>(cpu_state.v[0])), 2.0 * loops);
@@ -408,7 +409,7 @@ index 763bf365000cc9e6a2da824704f9762c31704058..7453cbabeef7310789a649a180a01f89
      GuestCodeEntry* entry = cache->LookupGuestCodeEntryUnsafeForTesting(ToGuestAddr(code));
      ASSERT_NE(entry, nullptr);
      EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kLiteTranslated);
-@@ -366,6 +376,291 @@ TEST(Arm64ExecuteGuest, GearUpWhileOtherThreadsRunAndInvalidate) {
+@@ -366,6 +377,291 @@ TEST(Arm64ExecuteGuest, GearUpWhileOtherThreadsRunAndInvalidate) {
    shadow->ClearExecutable(ToGuestAddr(callees), sizeof(callees));
  }
  
@@ -450,7 +451,7 @@ index 763bf365000cc9e6a2da824704f9762c31704058..7453cbabeef7310789a649a180a01f89
 +  shadow->SetExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
 +  const size_t page_size = config::kGuestPageSize;
 +  for (int i = 0; i < 100; i++) {
-+    int fd = memfd_create("code", MFD_CLOEXEC);
++    int fd = CreateMemfdOrDie("code");
 +    ASSERT_EQ(ftruncate(fd, page_size), 0);
 +    void* ptr = mmap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 +    ASSERT_NE(ptr, MAP_FAILED);

@@ -1,0 +1,1764 @@
+diff --git a/cpu_emulation/backend/Android.bp b/cpu_emulation/backend/Android.bp
+index e5f16b5946eecda23b0068fbc4e4a16ceee9e11d..493a2a8292ee0da6de3081f66bde3e81d60a47fc 100644
+--- a/cpu_emulation/backend/Android.bp
++++ b/cpu_emulation/backend/Android.bp
+@@ -187,6 +187,7 @@ filegroup {
+         "common/machine_ir_debug.cc",
+         "common/machine_ir_opt.cc",
+         "common/reg_alloc.cc",
++        "common/reg_alloc_no_spills.cc",
+         "x86_64/code.cc",
+         "x86_64/code_debug.cc",
+         "x86_64/code_emit.cc",
+@@ -369,6 +370,7 @@ cc_test_library {
+     srcs: [
+         "common/lifetime_analysis_test.cc",
+         "common/machine_ir_test.cc",
++        "common/reg_alloc_no_spills_test.cc",
+         "common/reg_alloc_spill_test.cc",
+         "x86_64/cond_branch_emit_test.cc",
+         "x86_64/context_liveness_analyzer_test.cc",
+diff --git a/cpu_emulation/backend/common/lifetime.cc b/cpu_emulation/backend/common/lifetime.cc
+index 7e5ca87acb24d6845142c2487a896c31f851e72d..3f9264516754d269700e7f4cbd25bb4ecfb8b937 100644
+--- a/cpu_emulation/backend/common/lifetime.cc
++++ b/cpu_emulation/backend/common/lifetime.cc
+@@ -142,6 +142,7 @@ void VRegLifetime::AppendAccess(const VRegAccess& access) {
+     }
+   }
+   range_list_.back().AppendAccess(access);
++  weight_ = -1;
+   // We assume reg classes are either nested or unrelated (so have no
+   // common registers).
+   if (reg_class_) {
+@@ -153,6 +154,9 @@ void VRegLifetime::AppendAccess(const VRegAccess& access) {
+ }
+ 
+ int VRegLifetime::ComputeWeight() const {
++  if (weight_ != -1) {
++    return weight_;
++  }
+   int weight = 0;
+   for (const auto& range : range_list_) {
+     const auto& accesses = range.access_list();
+@@ -166,6 +170,7 @@ int VRegLifetime::ComputeWeight() const {
+       ++weight;
+     }
+   }
++  weight_ = weight;
+   return weight;
+ }
+ 
+@@ -199,8 +204,8 @@ bool VRegLifetime::TestInterference(const VRegLifetime& other,
+   return false;
+ }
+ 
+-SplitKind VRegLifetime::FindSplitPos(int begin, SplitPos* pos) {
+-  for (auto range_it = range_list_.begin(); range_it != range_list_.end(); ++range_it) {
++SplitKind VRegLifetime::FindSplitPos(int begin, VRegLiveRangeList::iterator first, SplitPos* pos) {
++  for (auto range_it = first; range_it != range_list_.end(); ++range_it) {
+     if (range_it->end() <= begin) {
+       continue;
+     }
+@@ -231,8 +236,10 @@ void VRegLifetime::Merge(VRegLifetime* other) {
+   CHECK(!IsEmpty() && !other->IsEmpty());
+   // Merges must be done before hard-reg allocations which may trigger spilling.
+   CHECK(spill_slot_ == -1 && other->spill_slot_ == -1);
++  weight_ = -1;
+ 
+-  auto it = range_list_.begin();
++  // Most often everything goes to the end.
++  auto it = LastLiveRangeBegin() < other->begin() ? range_list_.end() : range_list_.begin();
+   auto other_it = other->range_list_.begin();
+ 
+   while (other_it != other->range_list_.end()) {
+@@ -264,6 +271,7 @@ void VRegLifetime::Split(const SplitPos& split_pos,
+   if (split_pos.range_it == range_list_.end()) {
+     return;
+   }
++  weight_ = -1;
+   auto first_range_to_split = split_pos.range_it;
+   auto first_access_to_split = split_pos.access_it;
+   auto& access_list = split_pos.range_it->access_list();
+diff --git a/cpu_emulation/backend/common/lifetime_analysis.cc b/cpu_emulation/backend/common/lifetime_analysis.cc
+index cc176f37c83a7cd55abd0fcd6fb44c7964a4e059..c120f7ace9b736c6ee1dfc08c9ee9448ed3abc61 100644
+--- a/cpu_emulation/backend/common/lifetime_analysis.cc
++++ b/cpu_emulation/backend/common/lifetime_analysis.cc
+@@ -67,7 +67,8 @@ void VRegLifetimeAnalysis::TryLinkCoalescingCandidate(const MachineInsn* insn) {
+   CHECK_EQ(insn->NumRegOperands(), 2);
+   MachineReg dst = insn->RegAt(0);
+   MachineReg src = insn->RegAt(1);
+-  if (!src.IsVReg() || !dst.IsVReg()) {
++  // A copy of a register to itself is left for RemoveNopCopyAndMovq.
++  if (!src.IsVReg() || !dst.IsVReg() || src == dst) {
+     return;
+   }
+ 
+diff --git a/cpu_emulation/backend/common/lifetime_analysis_test.cc b/cpu_emulation/backend/common/lifetime_analysis_test.cc
+index 3f51ac744708b4adb50a504a34d2b8b2f62dfea6..93601db2b5a7e4606c5c6656b2aa0615ed55870e 100644
+--- a/cpu_emulation/backend/common/lifetime_analysis_test.cc
++++ b/cpu_emulation/backend/common/lifetime_analysis_test.cc
+@@ -150,6 +150,22 @@ class GenericInsn : public MachineInsn {
+ 
+ const MachineOpcode GenericInsn::kOpcode = MachineOpcode(0);
+ 
++TEST_F(VRegLifetimeAnalysisTest, CopyToItselfIsNoCoalescingCandidate) {
++  MachineIR machine_ir(&arena_, 0, 0);
++  const MachineReg vreg0 = MachineReg::CreateVRegFromIndex(0);
++  const MachineReg vreg1 = MachineReg::CreateVRegFromIndex(1);
++  MachineInsnList insn_list(&arena_);
++  insn_list.push_back(machine_ir.NewInsn<PseudoDefReg>(vreg0, kMeta<&kRegClass>));
++  insn_list.push_back(machine_ir.NewInsn<Copy>(vreg0, vreg0, kMeta<&kRegClass>));
++  insn_list.push_back(machine_ir.NewInsn<Copy>(vreg1, vreg0, kMeta<&kRegClass>));
++  for (auto it = insn_list.begin(); it != insn_list.end(); ++it) {
++    analysis_.AddInsn(MachineInsnListPosition(&insn_list, it));
++  }
++  ASSERT_EQ(lifetimes_.size(), 2u);
++  EXPECT_EQ(lifetimes_.front().coalescing_candidates().size(), 1u);
++  EXPECT_EQ(lifetimes_.back().coalescing_candidates().size(), 1u);
++}
++
+ class UseDefInsn : public MachineInsn {
+  public:
+   static constexpr int kNumRegs = 2;
+diff --git a/cpu_emulation/backend/common/lifetime_test.cc b/cpu_emulation/backend/common/lifetime_test.cc
+index 59e49b3ccbfe932a705bfac872ac010e8019cdb6..77e0378bdd483d1278d67d0c6a7e62efaafdd229 100644
+--- a/cpu_emulation/backend/common/lifetime_test.cc
++++ b/cpu_emulation/backend/common/lifetime_test.cc
+@@ -327,6 +327,20 @@ TEST_F(VRegLifetimeTest, ComputeWeight) {
+   // Weight contribution: 1.
+   // Lifetime total: 4 + 1 = 5.
+   EXPECT_EQ(lifetime_.ComputeWeight(), 5);
++
++  // Merge changes the weight.
++  VRegLifetime other(&arena_);
++  other.StartLiveRange(100);
++  other.AppendAccess(CreateAccess<true>(100, 110));  // Use
++  lifetime_.Merge(&other);
++  EXPECT_EQ(lifetime_.ComputeWeight(), 6);
++
++  // So does Split, which leaves only Range 1.
++  SplitPos split_pos;
++  SplitKind kind = lifetime_.FindSplitPos(15, &split_pos);
++  VRegLifetime::List new_lifetimes(&arena_);
++  lifetime_.Split(split_pos, kind, &new_lifetimes);
++  EXPECT_EQ(lifetime_.ComputeWeight(), 1);
+ }
+ 
+ } // namespace
+diff --git a/cpu_emulation/backend/common/reg_alloc.cc b/cpu_emulation/backend/common/reg_alloc.cc
+index f1cda7f9f2f97b25c49dfebafc3fe7b84a1bcaf8..b62bd7593c032fb6663bbb165f7143137e883c03 100644
+--- a/cpu_emulation/backend/common/reg_alloc.cc
++++ b/cpu_emulation/backend/common/reg_alloc.cc
+@@ -265,7 +265,8 @@ std::tuple<int, SplitKind> HardRegAllocation::ConsiderSpill(VRegLifetime* new_li
+     }
+ 
+     SplitPos split_pos;
+-    SplitKind split_kind = curr_lifetime->FindSplitPos(new_lifetime->begin(), &split_pos);
++    SplitKind split_kind =
++        curr_lifetime->FindSplitPos(new_lifetime->begin(), curr->first_active_range, &split_pos);
+     if (split_kind == SPLIT_CONFLICT) {
+       // Only one lifetime assigned to this hard register can conflict with the beginning of
+       // new_lifetime.
+@@ -460,14 +461,21 @@ void CollectLifetimes(const MachineIR* machine_ir, VRegLifetimeList* lifetimes)
+   }
+ }
+ 
+-void AllocRegs(MachineIR* machine_ir) {
+-  LOG_REG_ALLOC("Machine IR before reg alloc:\n%s\n", machine_ir->GetDebugString().c_str());
+-  VRegLifetimeList lifetimes(machine_ir->arena());
+-  CollectLifetimes(machine_ir, &lifetimes);
+-  CoalesceLifetimes(&lifetimes);
++void AllocRegsWithSpills(MachineIR* machine_ir) {
++  // Lifetimes only use memory from the arena, so save the time to destroy them.
++  auto* lifetimes = NewInArena<VRegLifetimeList>(machine_ir->arena(), machine_ir->arena());
++  CollectLifetimes(machine_ir, lifetimes);
++  CoalesceLifetimes(lifetimes);
+ 
+-  VRegLifetimeAllocator allocator(machine_ir, &lifetimes);
++  VRegLifetimeAllocator allocator(machine_ir, lifetimes);
+   allocator.Allocate();
++}
++
++void AllocRegs(MachineIR* machine_ir) {
++  LOG_REG_ALLOC("Machine IR before reg alloc:\n%s\n", machine_ir->GetDebugString().c_str());
++  if (!AllocRegsWithoutSpills(machine_ir)) {
++    AllocRegsWithSpills(machine_ir);
++  }
+ // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+   if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {
+diff --git a/cpu_emulation/backend/common/reg_alloc_internal.h b/cpu_emulation/backend/common/reg_alloc_internal.h
+index 99f4a203b39ebb50f50dcb6c618ff3609346f316..3f95985f0658675331c4bfeef0abf4c0dca3c0a2 100644
+--- a/cpu_emulation/backend/common/reg_alloc_internal.h
++++ b/cpu_emulation/backend/common/reg_alloc_internal.h
+@@ -33,7 +33,7 @@ namespace berberis {
+ struct ActiveVRegLifetime {
+   VRegLifetime* lifetime;
+   // Ranges before this one ended before all lifetimes still to allocate begin.
+-  VRegLiveRangeList::const_iterator first_active_range;
++  VRegLiveRangeList::iterator first_active_range;
+ };
+ using ActiveVRegLifetimeList = ArenaList<ActiveVRegLifetime>;
+ 
+@@ -124,6 +124,13 @@ class VRegLifetimeAllocator {
+   ArenaVector<HardRegAllocation> allocations_;
+ };
+ 
++// If there are enough registers, allocates them just as VRegLifetimeAllocator does, only faster.
++// Otherwise returns false and leaves machine IR as is.
++bool AllocRegsWithoutSpills(MachineIR* machine_ir);
++
++// The general case.
++void AllocRegsWithSpills(MachineIR* machine_ir);
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_BACKEND_COMMON_REG_ALLOC_INTERNAL_H_
+diff --git a/cpu_emulation/backend/common/reg_alloc_no_spills.cc b/cpu_emulation/backend/common/reg_alloc_no_spills.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0802d3d2480ac26045ff6b7081b66ac4bd07d8af
+--- /dev/null
++++ b/cpu_emulation/backend/common/reg_alloc_no_spills.cc
+@@ -0,0 +1,423 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// Register allocation for regions that have enough registers, which are nearly all of them.
++//
++// Makes the same decisions as the allocator in reg_alloc.cc, see there for the algorithm. But only
++// spilling needs to know each access of a lifetime. Without spills, a lifetime is just a set of
++// ticks, and lifetimes interfere if they have a tick in common. So, instead of comparing lists of
++// live ranges pair by pair, track what is occupied with bit sets.
++//
++// Whatever is not covered here is left to the other allocator, with machine IR still unchanged:
++// - spills;
++// - live-ins that are overwritten before they are used, as lifetimes might be not sorted by begin;
++// - live-outs that are neither live-in nor defined in the basic block;
++// - merged lifetimes that got two live ranges with the same begin, one of them empty. The other
++//   allocator depends on the order of such ranges.
++
++#include <algorithm>  // std::fill, std::max
++#include <cstddef>
++#include <cstdint>
++
++#include "berberis/backend/common/machine_ir.h"
++#include "berberis/base/arena_alloc.h"
++#include "berberis/base/arena_vector.h"
++#include "berberis/base/checks.h"
++#include "berberis/base/config.h"
++
++#include "reg_alloc_internal.h"
++
++namespace berberis {
++
++namespace {
++
++// Never extends over several basic blocks. Empty for a live-in that is not used.
++struct LiveRange {
++  int begin;
++  int end;
++  // Another live range of the same lifetime, in no particular order.
++  LiveRange* next;
++};
++
++struct Lifetime;
++
++// Another lifetime to coalesce with.
++struct CoalescingLink {
++  Lifetime* lifetime;
++  CoalescingLink* next;
++};
++
++struct Lifetime {
++  // Most lifetimes only have this one, which is the last until other lifetimes are merged in.
++  LiveRange range;
++  // Register class that fits all accesses.
++  const MachineRegClass* reg_class;
++  CoalescingLink* first_link;
++  CoalescingLink* last_link;
++  // If set, this lifetime is not in use anymore.
++  Lifetime* merged_into;
++  MachineReg hard_reg;
++};
++
++class TickSet {
++ public:
++  explicit TickSet(uint64_t* words) : words_(words) {}
++
++  bool Intersects(const Lifetime& lifetime) const {
++    return Visit(lifetime, [](uint64_t& word, uint64_t mask) { return (word & mask) != 0; });
++  }
++
++  void Add(const Lifetime& lifetime) {
++    Visit(lifetime, [](uint64_t& word, uint64_t mask) {
++      word |= mask;
++      return false;
++    });
++  }
++
++  static constexpr uint32_t kWordBits = 64;
++
++ private:
++  // Calls 'visitor' for each word with ticks of the lifetime until it returns true.
++  template <typename Visitor>
++  bool Visit(const Lifetime& lifetime, Visitor visitor) const {
++    for (const LiveRange* range = &lifetime.range; range; range = range->next) {
++      if (range->begin == range->end) {
++        continue;
++      }
++      const uint32_t first_tick = range->begin;
++      const uint32_t last_tick = range->end - 1;
++      uint64_t mask = ~uint64_t{0} << (first_tick % kWordBits);
++      uint32_t i = first_tick / kWordBits;
++      for (; i != last_tick / kWordBits; ++i) {
++        if (visitor(words_[i], mask)) {
++          return true;
++        }
++        mask = ~uint64_t{0};
++      }
++      mask &= ~uint64_t{0} >> (kWordBits - 1 - last_tick % kWordBits);
++      if (visitor(words_[i], mask)) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  uint64_t* words_;
++};
++
++class NoSpillsAllocator {
++ public:
++  explicit NoSpillsAllocator(MachineIR* machine_ir)
++      : machine_ir_(machine_ir),
++        arena_(machine_ir->arena()),
++        lifetimes_(NewArrayInArena<Lifetime>(arena_, machine_ir->NumVReg())),
++        vreg_lifetimes_(machine_ir->NumVReg(), &no_lifetime_, arena_),
++        unused_live_ins_(arena_) {}
++
++  bool Allocate() {
++    if (!CollectLifetimes()) {
++      return false;
++    }
++    CoalesceLifetimes();
++    if (!IsOrderOfRangesUnique() || !AssignHardRegs()) {
++      return false;
++    }
++    Rewrite();
++    return true;
++  }
++
++ private:
++  struct UnusedLiveIn {
++    const Lifetime* lifetime;
++    int tick;
++  };
++
++  bool CollectLifetimes();
++  bool AddInsn(const MachineInsn* insn);
++  bool AddUse(MachineReg vreg, const MachineRegKind& reg_kind);
++  bool AddDef(MachineReg vreg, const MachineRegKind& reg_kind, int begin);
++  void AddLink(Lifetime* lifetime, Lifetime* other);
++  Lifetime* StartLiveRange(MachineReg vreg, int begin);
++
++  void CoalesceLifetimes();
++  void Merge(Lifetime* lifetime, Lifetime* other);
++  bool IsOrderOfRangesUnique() const;
++  bool AssignHardRegs();
++  void Rewrite();
++
++  // Whether the lifetime has a live range in the current basic block.
++  bool IsLive(const Lifetime* lifetime) const { return lifetime->range.begin >= bb_tick_; }
++
++  static const Lifetime* GetMerged(const Lifetime* lifetime) {
++    while (lifetime->merged_into) {
++      lifetime = lifetime->merged_into;
++    }
++    return lifetime;
++  }
++
++  size_t NumTickWords() const { return tick_ / TickSet::kWordBits + 1; }
++
++  MachineIR* machine_ir_;
++  Arena* arena_;
++  // Instruction reads inputs at tick_ and writes outputs at tick_ + 1.
++  int tick_ = 0;
++  // Begin of the current basic block.
++  int bb_tick_ = 0;
++  // Sorted by begin. There is one for each virtual register in use.
++  Lifetime* lifetimes_;
++  int num_lifetimes_ = 0;
++  // Stands for the lifetime of a virtual register that was not seen yet. Never live.
++  Lifetime no_lifetime_{.range = {-1, -1, nullptr}};
++  // Map vreg index -> lifetime.
++  ArenaVector<Lifetime*> vreg_lifetimes_;
++  ArenaVector<UnusedLiveIn> unused_live_ins_;
++};
++
++Lifetime* NoSpillsAllocator::StartLiveRange(MachineReg vreg, int begin) {
++  Lifetime*& lifetime = vreg_lifetimes_[vreg.GetVRegIndex()];
++  LiveRange* next = nullptr;
++  if (lifetime != &no_lifetime_) {
++    next = NewInArena<LiveRange>(arena_, lifetime->range);
++  } else {
++    lifetime = &lifetimes_[num_lifetimes_++];
++    *lifetime = {};
++  }
++  lifetime->range = {begin, begin, next};
++  return lifetime;
++}
++
++void AddAccess(Lifetime* lifetime, int end, const MachineRegClass* reg_class) {
++  // An instruction may use the same register as 'use_def, use', so this access may end earlier.
++  lifetime->range.end = std::max(lifetime->range.end, end);
++  if (lifetime->reg_class != reg_class) {
++    lifetime->reg_class =
++        lifetime->reg_class ? lifetime->reg_class->GetIntersection(reg_class) : reg_class;
++    CHECK(lifetime->reg_class);
++  }
++}
++
++bool NoSpillsAllocator::AddUse(MachineReg vreg, const MachineRegKind& reg_kind) {
++  Lifetime* lifetime = vreg_lifetimes_[vreg.GetVRegIndex()];
++  if (!IsLive(lifetime)) {
++    return false;
++  }
++  AddAccess(lifetime, tick_ + (reg_kind.IsDef() ? 2 : 1), reg_kind.RegClass());
++  return true;
++}
++
++bool NoSpillsAllocator::AddDef(MachineReg vreg, const MachineRegKind& reg_kind, int begin) {
++  Lifetime* lifetime = vreg_lifetimes_[vreg.GetVRegIndex()];
++  if (!IsLive(lifetime)) {
++    lifetime = StartLiveRange(vreg, begin);
++  } else if (lifetime->range.end < begin) {
++    if (lifetime->range.begin == lifetime->range.end) {
++      return false;
++    }
++    // The previous value is not used anymore, so there is a hole in the lifetime.
++    StartLiveRange(vreg, begin);
++  }
++  AddAccess(lifetime, tick_ + 2, reg_kind.RegClass());
++  return true;
++}
++
++void NoSpillsAllocator::AddLink(Lifetime* lifetime, Lifetime* other) {
++  auto* link = NewInArena<CoalescingLink>(arena_, CoalescingLink{other, nullptr});
++  if (lifetime->last_link) {
++    lifetime->last_link->next = link;
++  } else {
++    lifetime->first_link = link;
++  }
++  lifetime->last_link = link;
++}
++
++bool NoSpillsAllocator::AddInsn(const MachineInsn* insn) {
++  const MachineReg* regs = insn->reg_operands();
++  const int num_regs = insn->NumRegOperands();
++  // To get lifetimes sorted by begin, first add what begins at tick_: use, use-def and
++  // def-early-clobber operands. Then add def-only operands.
++  int num_def_only = 0;
++  int first_def_only = 0;
++  for (int i = 0; i < num_regs; ++i) {
++    if (!regs[i].IsVReg()) {
++      continue;
++    }
++    const MachineRegKind& reg_kind = insn->RegKindAt(i);
++    if (reg_kind.IsInput()) {
++      if (!AddUse(regs[i], reg_kind)) {
++        return false;
++      }
++    } else if (reg_kind.IsDefEarlyClobber()) {
++      if (!AddDef(regs[i], reg_kind, tick_)) {
++        return false;
++      }
++    } else if (num_def_only++ == 0) {
++      first_def_only = i;
++    }
++  }
++  for (int i = first_def_only; num_def_only > 0; ++i) {
++    const MachineRegKind& reg_kind = insn->RegKindAt(i);
++    if (regs[i].IsVReg() && !reg_kind.IsInput() && !reg_kind.IsDefEarlyClobber()) {
++      if (!AddDef(regs[i], reg_kind, tick_ + 1)) {
++        return false;
++      }
++      --num_def_only;
++    }
++  }
++  tick_ += 2;
++
++  // A copy of a register to itself is left for RemoveNopCopyAndMovq.
++  if (insn->is_copy() && insn->RegAt(0).IsVReg() && insn->RegAt(1).IsVReg() &&
++      insn->RegAt(0) != insn->RegAt(1)) {
++    Lifetime* dst = vreg_lifetimes_[insn->RegAt(0).GetVRegIndex()];
++    Lifetime* src = vreg_lifetimes_[insn->RegAt(1).GetVRegIndex()];
++    CHECK_NE(dst, src);
++    AddLink(dst, src);
++    AddLink(src, dst);
++  }
++  return true;
++}
++
++bool NoSpillsAllocator::CollectLifetimes() {
++  for (auto* bb : machine_ir_->bb_list()) {
++    for (MachineReg reg : bb->live_in()) {
++      if (!IsLive(vreg_lifetimes_[reg.GetVRegIndex()])) {
++        StartLiveRange(reg, bb_tick_);
++      }
++    }
++    for (auto* insn : bb->insn_list()) {
++      if (!AddInsn(insn)) {
++        return false;
++      }
++    }
++    for (MachineReg reg : bb->live_out()) {
++      Lifetime* lifetime = vreg_lifetimes_[reg.GetVRegIndex()];
++      if (!IsLive(lifetime)) {
++        return false;
++      }
++      lifetime->range.end = tick_;
++    }
++    for (MachineReg reg : bb->live_in()) {
++      const Lifetime* lifetime = vreg_lifetimes_[reg.GetVRegIndex()];
++      if (lifetime->range.end == bb_tick_) {
++        unused_live_ins_.push_back({lifetime, bb_tick_});
++      }
++    }
++    // Basic block should at least have a control transfer instruction.
++    CHECK_GT(tick_, bb_tick_);
++    bb_tick_ = tick_;
++  }
++  return true;
++}
++
++void NoSpillsAllocator::Merge(Lifetime* lifetime, Lifetime* other) {
++  auto* range = NewInArena<LiveRange>(arena_, other->range);
++  LiveRange* last_range = range;
++  while (last_range->next) {
++    last_range = last_range->next;
++  }
++  last_range->next = lifetime->range.next;
++  lifetime->range.next = range;
++
++  // The lifetimes linked to 'other' do not get links to 'lifetime' instead. That makes no
++  // difference: if they do not merge into 'lifetime' now, they interfere with it from now on.
++  lifetime->last_link->next = other->first_link;
++  lifetime->last_link = other->last_link;
++
++  other->merged_into = lifetime;
++}
++
++void NoSpillsAllocator::CoalesceLifetimes() {
++  ArenaVector<uint64_t> words(NumTickWords(), 0, arena_);
++  TickSet ticks(words.data());
++  for (int i = 0; i < num_lifetimes_; ++i) {
++    Lifetime* lifetime = &lifetimes_[i];
++    if (lifetime->merged_into || !lifetime->first_link) {
++      continue;
++    }
++    std::fill(words.begin(), words.end(), 0);
++    ticks.Add(*lifetime);
++    // Merge() adds links.
++    for (auto* link = lifetime->first_link; link; link = link->next) {
++      Lifetime* other = link->lifetime;
++      if (!other->merged_into && other != lifetime &&
++          lifetime->reg_class->HasSameRegs(other->reg_class) && !ticks.Intersects(*other)) {
++        ticks.Add(*other);
++        Merge(lifetime, other);
++      }
++    }
++  }
++}
++
++bool NoSpillsAllocator::IsOrderOfRangesUnique() const {
++  for (auto [lifetime, tick] : unused_live_ins_) {
++    int num_ranges = 0;
++    for (const auto* range = &GetMerged(lifetime)->range; range; range = range->next) {
++      num_ranges += range->begin == tick;
++    }
++    if (num_ranges != 1) {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool NoSpillsAllocator::AssignHardRegs() {
++  const size_t num_words = NumTickWords();
++  ArenaVector<uint64_t> words(num_words * config::kMaxHardRegs, 0, arena_);
++  for (int i = 0; i < num_lifetimes_; ++i) {
++    Lifetime* lifetime = &lifetimes_[i];
++    if (lifetime->merged_into) {
++      continue;
++    }
++    CHECK(lifetime->reg_class);
++    for (MachineReg hard_reg : *lifetime->reg_class) {
++      TickSet occupied(&words[num_words * hard_reg.reg()]);
++      if (!occupied.Intersects(*lifetime)) {
++        occupied.Add(*lifetime);
++        lifetime->hard_reg = hard_reg;
++        break;
++      }
++    }
++    if (lifetime->hard_reg.IsInvalidReg()) {
++      return false;
++    }
++  }
++  return true;
++}
++
++void NoSpillsAllocator::Rewrite() {
++  for (int i = 0; i < num_lifetimes_; ++i) {
++    lifetimes_[i].hard_reg = GetMerged(&lifetimes_[i])->hard_reg;
++  }
++  for (auto* bb : machine_ir_->bb_list()) {
++    for (auto* insn : bb->insn_list()) {
++      MachineReg* regs = insn->reg_operands();
++      for (int i = 0; i < insn->NumRegOperands(); ++i) {
++        if (regs[i].IsVReg()) {
++          regs[i] = vreg_lifetimes_[regs[i].GetVRegIndex()]->hard_reg;
++        }
++      }
++    }
++  }
++}
++
++}  // namespace
++
++bool AllocRegsWithoutSpills(MachineIR* machine_ir) {
++  return NoSpillsAllocator(machine_ir).Allocate();
++}
++
++}  // namespace berberis
+diff --git a/cpu_emulation/backend/common/reg_alloc_no_spills_test.cc b/cpu_emulation/backend/common/reg_alloc_no_spills_test.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bc660c5f6d05b25b9ba6309f5bb7cc8c8bea34c
+--- /dev/null
++++ b/cpu_emulation/backend/common/reg_alloc_no_spills_test.cc
+@@ -0,0 +1,297 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "gtest/gtest.h"
++
++#include <algorithm>
++#include <random>
++#include <string>
++#include <vector>
++
++#include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/base/arena_alloc.h"
++#include "berberis/base/logging.h"
++
++#include "reg_alloc_internal.h"
++
++namespace berberis::x86_64 {
++namespace {
++
++struct Operand {
++  MachineReg reg;
++  MachineRegKind kind;
++};
++
++class TestInsn : public berberis::MachineInsn {
++ public:
++  TestInsn(const std::vector<Operand>& operands, MachineInsnKind kind)
++      : berberis::MachineInsn(kMachineOpUndefined, operands.size(), kinds_, regs_, kind) {
++    for (size_t i = 0; i < operands.size(); ++i) {
++      regs_[i] = operands[i].reg;
++      kinds_[i] = operands[i].kind;
++    }
++  }
++
++  std::string GetDebugString() const override { return "TEST"; }
++  void Emit(CodeEmitter* /*as*/) const override { FATAL("not implemented"); }
++
++ private:
++  berberis::MachineInsn* Clone(Arena* /*arena*/) const override { FATAL("not implemented"); }
++  MachineInsnList Lower(Arena* /*arena*/) const override { FATAL("not implemented"); }
++
++  MachineReg regs_[4];
++  MachineRegKind kinds_[4];
++};
++
++class RegAllocNoSpillsTest : public ::testing::Test {
++ protected:
++  static MachineReg VReg(int index) { return MachineReg::CreateVRegFromIndex(index); }
++
++  static Operand Use(int vreg, const MachineRegClass* reg_class = &kGeneralReg64) {
++    return {VReg(vreg), {reg_class, MachineRegKind::kUse}};
++  }
++  static Operand Def(int vreg, const MachineRegClass* reg_class = &kGeneralReg64) {
++    return {VReg(vreg), {reg_class, MachineRegKind::kDef}};
++  }
++
++  static MachineBasicBlock* AddBasicBlock(berberis::MachineIR* ir,
++                                          const std::vector<int>& live_in,
++                                          const std::vector<std::vector<Operand>>& insns,
++                                          const std::vector<int>& live_out) {
++    auto* bb = ir->NewBasicBlock();
++    ir->bb_list().push_back(bb);
++    for (int vreg : live_in) {
++      bb->live_in().push_back(VReg(vreg));
++    }
++    for (const auto& operands : insns) {
++      AddInsn(ir, bb, operands, kMachineInsnDefault);
++    }
++    for (int vreg : live_out) {
++      bb->live_out().push_back(VReg(vreg));
++    }
++    return bb;
++  }
++
++  static void AddInsn(berberis::MachineIR* ir,
++                      MachineBasicBlock* bb,
++                      const std::vector<Operand>& operands,
++                      MachineInsnKind kind) {
++    bb->insn_list().push_back(NewInArena<TestInsn>(ir->arena(), operands, kind));
++  }
++
++  static void AddCopy(berberis::MachineIR* ir, MachineBasicBlock* bb, Operand dst, Operand src) {
++    AddInsn(ir, bb, {dst, src}, kMachineInsnCopy);
++  }
++
++  static std::vector<int> GetRegs(const berberis::MachineIR& ir) {
++    std::vector<int> regs;
++    for (const auto* bb : ir.bb_list()) {
++      for (const auto* insn : bb->insn_list()) {
++        for (int i = 0; i < insn->NumRegOperands(); ++i) {
++          regs.push_back(insn->RegAt(i).reg());
++        }
++      }
++    }
++    return regs;
++  }
++
++  // Runs both allocators on the same machine IR. Returns whether the one without spills was able to
++  // handle it.
++  template <typename Build>
++  static bool CheckSameResult(Build build) {
++    Arena arena;
++    berberis::MachineIR ir(&arena, kNumVReg, 0);
++    build(&ir);
++    const std::vector<int> before = GetRegs(ir);
++    if (!AllocRegsWithoutSpills(&ir)) {
++      EXPECT_EQ(GetRegs(ir), before);
++      return false;
++    }
++    berberis::MachineIR expected_ir(&arena, kNumVReg, 0);
++    build(&expected_ir);
++    AllocRegsWithSpills(&expected_ir);
++    EXPECT_EQ(GetRegs(ir), GetRegs(expected_ir));
++    EXPECT_EQ(expected_ir.FrameSize(), 0u);
++    return true;
++  }
++
++  static constexpr int kNumVReg = 64;
++};
++
++TEST_F(RegAllocNoSpillsTest, CoalescesAcrossBasicBlocks) {
++  EXPECT_TRUE(CheckSameResult([](berberis::MachineIR* ir) {
++    auto* bb1 = AddBasicBlock(ir, {}, {{Def(0)}, {Def(1)}}, {});
++    AddCopy(ir, bb1, Def(2), Use(0));
++    AddCopy(ir, bb1, Def(3), Use(1));
++    bb1->live_out() = {{VReg(2), VReg(3)}, ir->arena()};
++    auto* bb2 = AddBasicBlock(ir, {2, 3}, {{Use(3), Use(2)}, {Def(4), Use(2)}}, {});
++    AddCopy(ir, bb2, Def(2), Use(4));
++    bb2->live_out() = {{VReg(2)}, ir->arena()};
++    AddBasicBlock(ir, {2}, {{Use(2)}}, {});
++  }));
++}
++
++TEST_F(RegAllocNoSpillsTest, CopyToItself) {
++  EXPECT_TRUE(CheckSameResult([](berberis::MachineIR* ir) {
++    auto* bb = AddBasicBlock(ir, {}, {{Def(0)}}, {});
++    AddCopy(ir, bb, Def(0), Use(0));
++    AddCopy(ir, bb, Def(1), Use(0));
++    AddInsn(ir, bb, {Use(0), Use(1)}, kMachineInsnDefault);
++  }));
++}
++
++TEST_F(RegAllocNoSpillsTest, LeavesSpillsToTheOtherAllocator) {
++  EXPECT_FALSE(CheckSameResult([](berberis::MachineIR* ir) {
++    std::vector<std::vector<Operand>> insns;
++    for (int i = 0; i <= kGeneralReg64.NumRegs(); ++i) {
++      insns.push_back({Def(i)});
++    }
++    for (int i = 0; i <= kGeneralReg64.NumRegs(); ++i) {
++      insns.push_back({Use(i)});
++    }
++    AddBasicBlock(ir, {}, insns, {});
++  }));
++}
++
++TEST_F(RegAllocNoSpillsTest, UnusedLiveIn) {
++  EXPECT_TRUE(CheckSameResult([](berberis::MachineIR* ir) {
++    AddBasicBlock(ir, {}, {{Def(0)}, {Def(1)}}, {0, 1});
++    AddBasicBlock(ir, {0, 1}, {{Use(1)}, {Def(2), Use(1)}, {Use(2)}}, {});
++  }));
++}
++
++TEST_F(RegAllocNoSpillsTest, LiveInOverwrittenBeforeUse) {
++  EXPECT_FALSE(CheckSameResult([](berberis::MachineIR* ir) {
++    AddBasicBlock(ir, {}, {{Def(0)}}, {0});
++    AddBasicBlock(ir, {0}, {{Def(1)}, {Def(0), Use(1)}, {Use(0)}}, {});
++  }));
++}
++
++TEST_F(RegAllocNoSpillsTest, UnusedLiveInMergedWithUsedOne) {
++  EXPECT_FALSE(CheckSameResult([](berberis::MachineIR* ir) {
++    auto* bb = AddBasicBlock(ir, {}, {{Def(0)}}, {});
++    AddCopy(ir, bb, Def(1), Use(0));
++    AddInsn(ir, bb, {Use(1)}, kMachineInsnDefault);
++    AddBasicBlock(ir, {0, 1}, {{Use(1)}}, {});
++  }));
++}
++
++// Random machine IR, not necessarily one that makes sense.
++void BuildRandomIR(berberis::MachineIR* ir,
++                   std::minstd_rand rng,
++                   int num_vreg,
++                   void (*add_insn)(berberis::MachineIR*,
++                                    MachineBasicBlock*,
++                                    const std::vector<Operand>&,
++                                    MachineInsnKind)) {
++  static constexpr const MachineRegClass* kGRegClasses[] = {
++      &kGeneralReg64, &kGeneralReg64, &kGeneralReg32, &kGeneralReg32, &kRAX};
++  static constexpr const MachineRegClass* kXRegClasses[] = {&kXmmReg, &kFpReg64, &kFpReg32};
++  auto random = [&rng](int limit) { return static_cast<int>(rng() / 16 % limit); };
++  auto random_class = [&](int vreg) {
++    return vreg % 4 == 0 ? kXRegClasses[random(3)] : kGRegClasses[random(random(8) ? 4 : 5)];
++  };
++  std::vector<int> prev_live_out;
++  std::vector<int> accessed;
++  const int num_bb = 1 + random(8);
++  for (int b = 0; b < num_bb; ++b) {
++    auto* bb = ir->NewBasicBlock();
++    ir->bb_list().push_back(bb);
++    std::vector<int> live;
++    auto add_live = [&live](int vreg) {
++      if (std::find(live.begin(), live.end(), vreg) == live.end()) {
++        live.push_back(vreg);
++      }
++    };
++    for (int vreg : prev_live_out) {
++      if (random(8)) {
++        bb->live_in().push_back(MachineReg::CreateVRegFromIndex(vreg));
++        add_live(vreg);
++      }
++    }
++    if (!accessed.empty() && !random(8)) {
++      const int vreg = accessed[random(accessed.size())];
++      bb->live_in().push_back(MachineReg::CreateVRegFromIndex(vreg));
++      add_live(vreg);
++    }
++    for (int n = 1 + random(12); n > 0; --n) {
++      std::vector<Operand> operands;
++      std::vector<int> defs;
++      auto add = [&](int vreg, MachineRegKind::StandardAccess access) {
++        operands.push_back({MachineReg::CreateVRegFromIndex(vreg), {random_class(vreg), access}});
++        accessed.push_back(vreg);
++        if (access != MachineRegKind::kUse) {
++          defs.push_back(vreg);
++        }
++      };
++      const bool is_copy = !live.empty() && random(3) == 0;
++      if (is_copy) {
++        const int src = live[random(live.size())];
++        int dst = random(num_vreg);
++        // Copy within a kind of registers.
++        dst += (src % 4 == 0 ? 0 : 1 + random(3)) - dst % 4;
++        if (dst >= num_vreg) {
++          continue;
++        }
++        add(dst, MachineRegKind::kDef);
++        add(src, MachineRegKind::kUse);
++      } else {
++        for (int i = random(5); i > 0; --i) {
++          if (live.empty() || random(2)) {
++            add(random(num_vreg),
++                random(4) ? MachineRegKind::kDef : MachineRegKind::kDefEarlyClobber);
++          } else {
++            add(live[random(live.size())],
++                random(4) ? MachineRegKind::kUse : MachineRegKind::kUseDef);
++          }
++        }
++        if (random(4) == 0 && operands.size() < 4) {
++          operands.push_back({kMachineRegFLAGS, {&kFLAGS, MachineRegKind::kDef}});
++        }
++      }
++      add_insn(ir, bb, operands, is_copy ? kMachineInsnCopy : kMachineInsnDefault);
++      for (int vreg : defs) {
++        add_live(vreg);
++      }
++    }
++    add_insn(ir, bb, {}, kMachineInsnSideEffects);
++    prev_live_out.clear();
++    for (int vreg : live) {
++      if (random(3) == 0) {
++        bb->live_out().push_back(MachineReg::CreateVRegFromIndex(vreg));
++        prev_live_out.push_back(vreg);
++      }
++    }
++  }
++}
++
++TEST_F(RegAllocNoSpillsTest, SameResultForRandomIR) {
++  int num_allocated = 0;
++  constexpr int kNumSeeds = 20000;
++  for (int seed = 1; seed <= kNumSeeds; ++seed) {
++    SCOPED_TRACE(seed);
++    const int num_vreg = 4 + seed % (kNumVReg - 4);
++    num_allocated += CheckSameResult([seed, num_vreg](berberis::MachineIR* ir) {
++      BuildRandomIR(ir, std::minstd_rand(seed), num_vreg, &AddInsn);
++    });
++    ASSERT_FALSE(HasFailure());
++  }
++  // Make sure that the test compares something.
++  EXPECT_GT(num_allocated, kNumSeeds / 4);
++}
++
++}  // namespace
++}  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/include/berberis/backend/common/lifetime.h b/cpu_emulation/backend/include/berberis/backend/common/lifetime.h
+index 77ee4e30495d2f9a2fbeb8dec9e74da3b7b13cf5..6d7a061b79cca664409a4587407110ab7216ac00 100644
+--- a/cpu_emulation/backend/include/berberis/backend/common/lifetime.h
++++ b/cpu_emulation/backend/include/berberis/backend/common/lifetime.h
+@@ -299,10 +299,9 @@ class VRegLifetime {
+   // The same, if the caller knows that all ranges before 'first' end before 'other' begins.
+   bool TestInterference(const VRegLifetime& other, VRegLiveRangeList::const_iterator first) const;
+ 
+-  VRegLiveRangeList::const_iterator FirstRange() const { return range_list_.begin(); }
++  VRegLiveRangeList::iterator FirstRange() { return range_list_.begin(); }
+   // Return the first live range from 'it' on that ends after 'pos'.
+-  VRegLiveRangeList::const_iterator SkipRangesUntil(VRegLiveRangeList::const_iterator it,
+-                                                    int pos) const {
++  VRegLiveRangeList::iterator SkipRangesUntil(VRegLiveRangeList::iterator it, int pos) {
+     while (it != range_list_.end() && it->end() <= pos) {
+       ++it;
+     }
+@@ -311,7 +310,11 @@ class VRegLifetime {
+ 
+   // Consider splitting into tiny lifetimes after 'begin'.
+   // Non-const, as we return non-const iterator?!
+-  SplitKind FindSplitPos(int begin, SplitPos* pos);
++  SplitKind FindSplitPos(int begin, SplitPos* pos) {
++    return FindSplitPos(begin, FirstRange(), pos);
++  }
++  // The same, if the caller knows that all ranges before 'first' end at 'begin' or before.
++  SplitKind FindSplitPos(int begin, VRegLiveRangeList::iterator first, SplitPos* pos);
+ 
+   bool IsEmpty() const { return range_list_.empty(); }
+ 
+@@ -344,6 +347,8 @@ class VRegLifetime {
+   MachineReg hard_reg_;
+   // Where to spill previous value of assigned hard register.
+   int spill_slot_;
++  // Result of ComputeWeight(), or -1 if accesses changed since.
++  mutable int weight_ = -1;
+   ArenaVector<VRegLifetime*> coalescing_candidates_;
+ };
+ 
+diff --git a/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h b/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
+index 2e92e879e7dba41dd4b715d7d7ed7764a28ab72b..c980e385d621881ab4b0dc634d140ffbc849d764 100644
+--- a/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
++++ b/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
+@@ -244,6 +244,10 @@ class MachineInsn {
+     regs_[i] = reg;
+   }
+ 
++  // Array of NumRegOperands() registers, for passes that visit all of them.
++  [[nodiscard]] const MachineReg* reg_operands() const { return regs_; }
++  [[nodiscard]] MachineReg* reg_operands() { return regs_; }
++
+   [[nodiscard]] bool has_side_effects() const {
+     return (kind_ == kMachineInsnSideEffects) || recovery_info_.bb ||
+            (recovery_info_.pc != kNullGuestAddr) ||
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h b/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h
+index f2f9b98f7fb0133ded9939075dc5429987de6f69..93bb9be02e6c8010d218ed56aa61d9d40903b3e4 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h
+@@ -24,28 +24,42 @@
+ 
+ namespace berberis::x86_64 {
+ 
++// Which registers are live at the beginning of each basic block. Leaves it to its user to walk over
++// machine IR, see VRegMap::AssignNewVRegs().
+ class LivenessAnalyzer {
+  public:
+   explicit LivenessAnalyzer(const MachineIR* machine_ir)
+       : machine_ir_(machine_ir),
+-        live_in_(machine_ir->NumBasicBlocks(),
+-                 VRegBitSet(machine_ir->NumVReg(), machine_ir->arena()),
+-                 machine_ir->arena()),
+-        running_liveness_(machine_ir->NumVReg(), machine_ir->arena()) {}
++        num_vreg_(machine_ir->NumVReg()),
++        live_in_(machine_ir->arena()),
++        defs_(machine_ir->arena()) {
++    live_in_.reserve(machine_ir->NumBasicBlocks());
++    defs_.reserve(machine_ir->NumBasicBlocks());
++    for (size_t i = 0; i < machine_ir->NumBasicBlocks(); ++i) {
++      live_in_.emplace_back(num_vreg_, machine_ir->arena());
++      defs_.emplace_back(num_vreg_, machine_ir->arena());
++    }
++  }
+ 
+-  void Run();
++  // Each basic block needs AddUse() for the registers that it uses before it writes them, and
++  // AddDef() for all others that it writes. Then PropagateLiveIns() computes the result.
++  void AddUse(const MachineBasicBlock* bb, MachineReg reg) { live_in_[bb->id()].Set(reg); }
++  void AddDef(const MachineBasicBlock* bb, MachineReg reg) { defs_[bb->id()].Set(reg); }
++  void PropagateLiveIns();
+ 
+   bool IsLiveIn(const MachineBasicBlock* bb, MachineReg reg) const {
+     return live_in_[bb->id()][reg];
+   }
+ 
++  const VRegBitSet& GetLiveIns(const MachineBasicBlock* bb) const { return live_in_[bb->id()]; }
++
+   MachineReg GetFirstLiveIn(const MachineBasicBlock* bb) const {
+     return GetNextLiveIn(bb, kInvalidMachineReg);
+   }
+ 
+   MachineReg GetNextLiveIn(const MachineBasicBlock* bb, MachineReg prev) const {
+     CHECK(prev == kInvalidMachineReg || prev.IsVReg());
+-    CHECK(prev == kInvalidMachineReg || prev.GetVRegIndex() < static_cast<uint32_t>(NumVReg()));
++    CHECK(prev == kInvalidMachineReg || prev.GetVRegIndex() < static_cast<uint32_t>(num_vreg_));
+ 
+     const VRegBitSet& live_in = live_in_[bb->id()];
+     size_t vreg_index = live_in.FindFrom(prev == kInvalidMachineReg ? 0 : prev.GetVRegIndex() + 1);
+@@ -54,18 +68,13 @@ class LivenessAnalyzer {
+   }
+ 
+  private:
+-  [[nodiscard]] int NumVReg() const {
+-    CHECK_GT(live_in_.size(), 0);
+-    return live_in_[0].Size();
+-  }
+-
+-  bool VisitBasicBlock(const MachineBasicBlock* bb);
+-
+   const MachineIR* machine_ir_;
++  const int num_vreg_;
+   // Contains a bit-set of live registers for each basic block.
++  // Before PropagateLiveIns() these are only the registers that the basic block itself uses.
+   ArenaVector<VRegBitSet> live_in_;
+-  // Used by VisitBasicBlock only. Kept to avoid an allocation per visit.
+-  VRegBitSet running_liveness_;
++  // Registers that are written in the basic block.
++  ArenaVector<VRegBitSet> defs_;
+ };
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/rename_vregs.h b/cpu_emulation/backend/include/berberis/backend/x86_64/rename_vregs.h
+index 1c64ae7ce7653de924cc42fc658abd50f1b10843..48cd4b0fed0e029af6c0043897e7f8ce6dc8e9f1 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/rename_vregs.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/rename_vregs.h
+@@ -17,6 +17,7 @@
+ #ifndef BERBERIS_BACKEND_X86_64_RENAME_VREGS_H_
+ #define BERBERIS_BACKEND_X86_64_RENAME_VREGS_H_
+ 
++#include "berberis/backend/x86_64/liveness_analyzer.h"
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_vector.h"
+ #include "berberis/base/logging.h"
+@@ -28,25 +29,47 @@ class VRegMap {
+  public:
+   explicit VRegMap(MachineIR* machine_ir)
+       : machine_ir_(machine_ir),
+-        map_(
+-            machine_ir->NumBasicBlocks(),
+-            ArenaVector<MachineReg>(machine_ir->NumVReg(), kInvalidMachineReg, machine_ir->arena()),
+-            machine_ir->arena()),
+-        max_width_reg_class_(machine_ir->NumVReg(), nullptr, machine_ir->arena()) {}
++        liveness_(machine_ir),
++        vregs_(machine_ir->NumVReg(), VReg{}, machine_ir->arena()),
++        map_(machine_ir->arena()) {}
+ 
+   // Rename vregs so that they have different numbers in different basic blocks.
+-  // Remember the mapping, so that it can be retrieved by Get().
++  // Remember the mapping of those that are live-in somewhere, so that it can be retrieved by Get().
+   void AssignNewVRegs();
+ 
+-  MachineReg Get(MachineReg reg, const MachineBasicBlock* bb);
++  // Liveness of the vregs before renaming.
++  [[nodiscard]] const LivenessAnalyzer& liveness() const { return liveness_; }
++
++  MachineReg Get(MachineReg reg, const MachineBasicBlock* bb) {
++    const int live_in = vregs_[reg.GetVRegIndex()].live_in;
++    CHECK_NE(live_in, -1);
++    MachineReg& mapped_reg = map_[bb->id() * num_live_in_ + live_in];
++    if (mapped_reg == kInvalidMachineReg) {
++      mapped_reg = machine_ir_->AllocVReg();
++    }
++    return mapped_reg;
++  }
++
+   [[nodiscard]] const MachineRegClass* GetMaxRegClass(MachineReg reg) const {
+-    return max_width_reg_class_.at(reg.GetVRegIndex());
++    return vregs_[reg.GetVRegIndex()].max_width_reg_class;
+   }
+ 
+  private:
++  struct VReg {
++    const MachineRegClass* max_width_reg_class = nullptr;
++    // Basic block where the vreg was seen last, and its number there.
++    const MachineBasicBlock* bb = nullptr;
++    MachineReg mapped_reg;
++    // Column in the map, if the vreg is live-in somewhere.
++    int live_in = -1;
++  };
++
+   MachineIR* machine_ir_;
+-  ArenaVector<ArenaVector<MachineReg>> map_;
+-  ArenaVector<const MachineRegClass*> max_width_reg_class_;
++  LivenessAnalyzer liveness_;
++  ArenaVector<VReg> vregs_;
++  size_t num_live_in_ = 0;
++  // A row for each basic block. Most vregs are local to a basic block and have no column.
++  ArenaVector<MachineReg> map_;
+ };
+ 
+ void RenameVRegs(MachineIR* machine_ir);
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/vreg_bit_set.h b/cpu_emulation/backend/include/berberis/backend/x86_64/vreg_bit_set.h
+index 36700142a92f83d5d5ee618d494e3166db128f76..13a1c0c5c7a8f513e6462e6319154833222b82fa 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/vreg_bit_set.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/vreg_bit_set.h
+@@ -22,7 +22,7 @@
+ #include <cstdint>
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
+-#include "berberis/base/arena_vector.h"
++#include "berberis/base/arena_alloc.h"
+ #include "berberis/base/checks.h"
+ 
+ namespace berberis::x86_64 {
+@@ -31,17 +31,35 @@ namespace berberis::x86_64 {
+ class VRegBitSet {
+  public:
+   VRegBitSet(size_t size, Arena* arena)
+-      : size_(size), words_((size + kWordBits - 1) / kWordBits, 0, arena) {}
++      : size_(size),
++        num_words_((size + kWordBits - 1) / kWordBits),
++        words_(NewArrayInArena<uint64_t>(arena, num_words_)) {
++    ResetAll();
++  }
++
++  VRegBitSet(VRegBitSet&&) = default;
+ 
+   void Set(MachineReg reg) { words_[reg.GetVRegIndex() / kWordBits] |= Mask(reg); }
+   void Reset(MachineReg reg) { words_[reg.GetVRegIndex() / kWordBits] &= ~Mask(reg); }
+-  void ResetAll() { words_.assign(words_.size(), 0); }
++  void ResetAll() {
++    for (size_t i = 0; i < num_words_; i++) {
++      words_[i] = 0;
++    }
++  }
+   size_t Size() const { return size_; }
+ 
+   bool operator[](MachineReg reg) const {
+     return words_[reg.GetVRegIndex() / kWordBits] & Mask(reg);
+   }
+ 
++  size_t Count() const {
++    size_t count = 0;
++    for (size_t i = 0; i < num_words_; i++) {
++      count += std::popcount(words_[i]);
++    }
++    return count;
++  }
++
+   // Index of the first register in the set with an index of at least 'index',
+   // or Size() if there is none.
+   size_t FindFrom(size_t index) const {
+@@ -51,7 +69,7 @@ class VRegBitSet {
+     size_t i = index / kWordBits;
+     uint64_t word = words_[i] & (~uint64_t{0} << (index % kWordBits));
+     while (word == 0) {
+-      if (++i == words_.size()) {
++      if (++i == num_words_) {
+         return size_;
+       }
+       word = words_[i];
+@@ -61,13 +79,24 @@ class VRegBitSet {
+ 
+   VRegBitSet& operator|=(const VRegBitSet& other) {
+     CHECK_EQ(size_, other.size_);
+-    for (size_t i = 0; i < words_.size(); i++) {
++    for (size_t i = 0; i < num_words_; i++) {
+       words_[i] |= other.words_[i];
+     }
+     return *this;
+   }
+ 
+-  bool operator!=(const VRegBitSet& other) const { return words_ != other.words_; }
++  // Adds the registers that are in 'other', but not in 'except'. Returns whether any is new.
++  bool AddAllExcept(const VRegBitSet& other, const VRegBitSet& except) {
++    CHECK_EQ(size_, other.size_);
++    CHECK_EQ(size_, except.size_);
++    uint64_t added = 0;
++    for (size_t i = 0; i < num_words_; i++) {
++      uint64_t word = other.words_[i] & ~except.words_[i];
++      added |= word & ~words_[i];
++      words_[i] |= word;
++    }
++    return added != 0;
++  }
+ 
+  private:
+   static constexpr size_t kWordBits = 64;
+@@ -77,7 +106,8 @@ class VRegBitSet {
+   }
+ 
+   size_t size_;
+-  ArenaVector<uint64_t> words_;
++  size_t num_words_;
++  uint64_t* words_;
+ };
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/liveness_analyzer.cc b/cpu_emulation/backend/x86_64/liveness_analyzer.cc
+index 235e5b9ccf47c989165b649c6825552c5124eb4e..432e81c19968bd60208e83a1e41865f54c446ee4 100644
+--- a/cpu_emulation/backend/x86_64/liveness_analyzer.cc
++++ b/cpu_emulation/backend/x86_64/liveness_analyzer.cc
+@@ -24,10 +24,7 @@ namespace berberis {
+ 
+ namespace x86_64 {
+ 
+-void LivenessAnalyzer::Run() {
+-  // IR must not change between analyzer construction and run.
+-  CHECK_EQ(machine_ir_->NumBasicBlocks(), live_in_.size());
+-  CHECK_EQ(machine_ir_->NumVReg(), NumVReg());
++void LivenessAnalyzer::PropagateLiveIns() {
+   // Take the blocks from the end of the list, to foster faster liveness
+   // propagation from successors to predecessors.
+   // TODO(b/179708579): For better post order approximation need to implement an
+@@ -35,12 +32,17 @@ void LivenessAnalyzer::Run() {
+   ArenaVector<MachineBasicBlock*> worklist(machine_ir_->bb_list().begin(),
+                                            machine_ir_->bb_list().end(),
+                                            machine_ir_->arena());
+-  ArenaVector<bool> in_worklist(machine_ir_->NumBasicBlocks(), true, machine_ir_->arena());
++  ArenaVector<bool> in_worklist(live_in_.size(), true, machine_ir_->arena());
+   while (!worklist.empty()) {
+     auto* bb = worklist.back();
+     worklist.pop_back();
+     in_worklist[bb->id()] = false;
+-    if (VisitBasicBlock(bb)) {
++    // Exit blocks have all regs dead at the end.
++    bool changed = false;
++    for (auto edge : bb->out_edges()) {
++      changed |= live_in_[bb->id()].AddAllExcept(live_in_[edge->dst()->id()], defs_[bb->id()]);
++    }
++    if (changed) {
+       // Since there is a change we need to process preds again.
+       for (auto edge : bb->in_edges()) {
+         auto* pred_bb = edge->src();
+@@ -53,42 +55,6 @@ void LivenessAnalyzer::Run() {
+   }
+ }
+ 
+-// Updates live-ins for the basic block. Returns whether there was any change.
+-bool LivenessAnalyzer::VisitBasicBlock(const MachineBasicBlock* bb) {
+-  bool changed = false;
+-
+-  // Compute liveness at the end of basic block.
+-  // Exit blocks have all regs dead - the default value for Liveness.
+-  VRegBitSet& running_liveness = running_liveness_;
+-  running_liveness.ResetAll();
+-  for (auto edge : bb->out_edges()) {
+-    running_liveness |= live_in_.at(edge->dst()->id());
+-  }
+-
+-  // Traverse instructions backward, updating liveness.
+-  for (auto insn_it = bb->insn_list().rbegin(); insn_it != bb->insn_list().rend(); ++insn_it) {
+-    const berberis::MachineInsn* insn = *insn_it;
+-    // Same reg can be def and use, so process all defs first.
+-    for (int i = 0; i < insn->NumRegOperands(); ++i) {
+-      if (insn->RegAt(i).IsVReg() && insn->RegKindAt(i).IsDef()) {
+-        running_liveness.Reset(insn->RegAt(i));
+-      }
+-    }
+-    for (int i = 0; i < insn->NumRegOperands(); ++i) {
+-      if (insn->RegAt(i).IsVReg() && insn->RegKindAt(i).IsInput()) {
+-        running_liveness.Set(insn->RegAt(i));
+-      }
+-    }
+-  }
+-
+-  if (live_in_[bb->id()] != running_liveness) {
+-    live_in_[bb->id()] = running_liveness;
+-    changed = true;
+-  }
+-
+-  return changed;
+-}
+-
+ }  // namespace x86_64
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/backend/x86_64/liveness_analyzer_test.cc b/cpu_emulation/backend/x86_64/liveness_analyzer_test.cc
+index a65992391e6113d5e6d843d2d1f26667fdd2e49e..eeba332dc745564f87bb8b5a16c0d80495c443d2 100644
+--- a/cpu_emulation/backend/x86_64/liveness_analyzer_test.cc
++++ b/cpu_emulation/backend/x86_64/liveness_analyzer_test.cc
+@@ -20,6 +20,7 @@
+ #include "berberis/backend/x86_64/liveness_analyzer.h"
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir_builder.h"
++#include "berberis/backend/x86_64/rename_vregs.h"
+ #include "berberis/backend/x86_64/vreg_bit_set.h"
+ #include "berberis/backend/x86_64/machine_ir_test_corpus.h"
+ #include "berberis/base/arena_alloc.h"
+@@ -82,14 +83,32 @@ TEST(VRegBitSetTest, FindsRegistersAcrossWords) {
+ 
+   x86_64::VRegBitSet other(kSize, &arena);
+   other.Set(MachineReg::CreateVRegFromIndex(130));
+-  EXPECT_TRUE(set != other);
+   set |= other;
+   EXPECT_EQ(set.FindFrom(65), 130u);
++  EXPECT_EQ(set.Count(), 5u);
+   set.Reset(MachineReg::CreateVRegFromIndex(130));
+   EXPECT_EQ(set.FindFrom(65), 199u);
+   set.ResetAll();
+-  other.ResetAll();
+-  EXPECT_FALSE(set != other);
++  EXPECT_EQ(set.FindFrom(0), kSize);
++  EXPECT_EQ(set.Count(), 0u);
++}
++
++TEST(VRegBitSetTest, AddsAllExcept) {
++  Arena arena;
++  constexpr size_t kSize = 200;
++  x86_64::VRegBitSet set(kSize, &arena);
++  x86_64::VRegBitSet other(kSize, &arena);
++  x86_64::VRegBitSet except(kSize, &arena);
++  other.Set(MachineReg::CreateVRegFromIndex(3));
++  other.Set(MachineReg::CreateVRegFromIndex(130));
++  except.Set(MachineReg::CreateVRegFromIndex(130));
++  EXPECT_TRUE(set.AddAllExcept(other, except));
++  EXPECT_EQ(set.FindFrom(0), 3u);
++  EXPECT_EQ(set.Count(), 1u);
++  EXPECT_FALSE(set.AddAllExcept(other, except));
++  except.ResetAll();
++  EXPECT_TRUE(set.AddAllExcept(other, except));
++  EXPECT_EQ(set.FindFrom(4), 130u);
+ }
+ 
+ TEST(MachineLivenessAnalyzerTest, UseProducesLiveIn) {
+@@ -105,8 +124,9 @@ TEST(MachineLivenessAnalyzerTest, UseProducesLiveIn) {
+   builder.Gen<x86_64::MovqRegReg>(kMachineRegRAX, vreg);
+   builder.Gen<Jump>(kNullGuestAddr);
+ 
+-  x86_64::LivenessAnalyzer liveness(&machine_ir);
+-  liveness.Run();
++  x86_64::VRegMap vreg_map(&machine_ir);
++  vreg_map.AssignNewVRegs();
++  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
+ 
+   ExpectSingleLiveIn(&liveness, bb, vreg);
+ }
+@@ -157,8 +177,9 @@ TEST(MachineLivenessAnalyzerTest, DefEarlyClobberDoesNotProduceLiveIn) {
+   builder.Gen<FakeInsnWithDefEarlyClobber>(vreg);
+   builder.Gen<Jump>(kNullGuestAddr);
+ 
+-  x86_64::LivenessAnalyzer liveness(&machine_ir);
+-  liveness.Run();
++  x86_64::VRegMap vreg_map(&machine_ir);
++  vreg_map.AssignNewVRegs();
++  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
+ 
+   ExpectNoLiveIns(&liveness, bb, vreg);
+ }
+@@ -177,8 +198,9 @@ TEST(MachineLivenessAnalyzerTest, DefKillsUse) {
+   builder.Gen<x86_64::MovqRegReg>(kMachineRegRAX, vreg);
+   builder.Gen<Jump>(kNullGuestAddr);
+ 
+-  x86_64::LivenessAnalyzer liveness(&machine_ir);
+-  liveness.Run();
++  x86_64::VRegMap vreg_map(&machine_ir);
++  vreg_map.AssignNewVRegs();
++  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
+ 
+   ExpectNoLiveIns(&liveness, bb, vreg);
+ }
+@@ -196,8 +218,9 @@ TEST(MachineLivenessAnalyzerTest, DefDoesNotKillUseInSameInstruction) {
+   builder.Gen<x86_64::MovqRegReg>(vreg, vreg);
+   builder.Gen<Jump>(kNullGuestAddr);
+ 
+-  x86_64::LivenessAnalyzer liveness(&machine_ir);
+-  liveness.Run();
++  x86_64::VRegMap vreg_map(&machine_ir);
++  vreg_map.AssignNewVRegs();
++  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
+ 
+   ExpectSingleLiveIn(&liveness, bb, vreg);
+ }
+@@ -217,8 +240,9 @@ TEST(MachineLivenessAnalyzerTest, DefDoesNotKillAnotherVReg) {
+   builder.Gen<x86_64::MovqRegReg>(kMachineRegRAX, vreg2);
+   builder.Gen<Jump>(kNullGuestAddr);
+ 
+-  x86_64::LivenessAnalyzer liveness(&machine_ir);
+-  liveness.Run();
++  x86_64::VRegMap vreg_map(&machine_ir);
++  vreg_map.AssignNewVRegs();
++  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
+ 
+   ExpectSingleLiveIn(&liveness, bb, vreg2, vreg1);
+ }
+@@ -229,8 +253,9 @@ TEST(MachineLivenessAnalyzerTest, DataFlowAcrossBasicBlocks) {
+ 
+   auto [bb1, bb2, bb3, vreg1, vreg2] = BuildDataFlowAcrossBasicBlocks(&machine_ir);
+ 
+-  x86_64::LivenessAnalyzer liveness(&machine_ir);
+-  liveness.Run();
++  x86_64::VRegMap vreg_map(&machine_ir);
++  vreg_map.AssignNewVRegs();
++  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
+ 
+   ExpectNoLiveIns(&liveness, bb1, vreg1, vreg2);
+   ExpectTwoLiveIns(&liveness, bb2, vreg1, vreg2);
+@@ -243,8 +268,9 @@ TEST(MachineLivenessAnalyzerTest, DataFlowFromTwoPreds) {
+ 
+   auto [bb1, bb2, bb3, vreg] = BuildDataFlowFromTwoPreds(&machine_ir);
+ 
+-  x86_64::LivenessAnalyzer liveness(&machine_ir);
+-  liveness.Run();
++  x86_64::VRegMap vreg_map(&machine_ir);
++  vreg_map.AssignNewVRegs();
++  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
+ 
+   ExpectNoLiveIns(&liveness, bb1, vreg);
+   ExpectNoLiveIns(&liveness, bb2, vreg);
+@@ -257,8 +283,9 @@ TEST(MachineLivenessAnalyzerTest, DataFlowToTwoSuccs) {
+ 
+   auto [bb1, bb2, bb3, vreg] = BuildDataFlowToTwoSuccs(&machine_ir);
+ 
+-  x86_64::LivenessAnalyzer liveness(&machine_ir);
+-  liveness.Run();
++  x86_64::VRegMap vreg_map(&machine_ir);
++  vreg_map.AssignNewVRegs();
++  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
+ 
+   ExpectNoLiveIns(&liveness, bb1, vreg);
+   ExpectSingleLiveIn(&liveness, bb2, vreg);
+@@ -271,8 +298,9 @@ TEST(MachineLivenessAnalyzerTest, DataFlowAcrossEmptyLoop) {
+ 
+   auto [bb1, bb2, bb3, bb4, vreg] = BuildDataFlowAcrossEmptyLoop(&machine_ir);
+ 
+-  x86_64::LivenessAnalyzer liveness(&machine_ir);
+-  liveness.Run();
++  x86_64::VRegMap vreg_map(&machine_ir);
++  vreg_map.AssignNewVRegs();
++  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
+ 
+   ExpectNoLiveIns(&liveness, bb1, vreg);
+   ExpectSingleLiveIn(&liveness, bb2, vreg);
+diff --git a/cpu_emulation/backend/x86_64/rename_vregs.cc b/cpu_emulation/backend/x86_64/rename_vregs.cc
+index 8bd4bff215c448216a52a6663c76528e2d1f3d3e..32a0e84994585993099fd67db62732de817c136c 100644
+--- a/cpu_emulation/backend/x86_64/rename_vregs.cc
++++ b/cpu_emulation/backend/x86_64/rename_vregs.cc
+@@ -16,90 +16,134 @@
+ 
+ #include "berberis/backend/x86_64/rename_vregs.h"
+ 
+-#include <algorithm>  // std::max
+-
+ #include "berberis/backend/x86_64/liveness_analyzer.h"
+ #include "berberis/backend/x86_64/machine_ir.h"
+ 
+ namespace berberis::x86_64 {
+ 
++namespace {
++
++// Whether the instruction reads the register of its operand 'index'. No operand before that has the
++// same register.
++bool IsUsed(const berberis::MachineInsn* insn, int index) {
++  for (int i = index; i < insn->NumRegOperands(); ++i) {
++    if (insn->RegAt(i) == insn->RegAt(index) && insn->RegKindAt(i).IsInput()) {
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
+ void VRegMap::AssignNewVRegs() {
++  struct Renamed {
++    MachineReg reg;
++    MachineReg mapped_reg;
++    const MachineBasicBlock* bb;
++  };
++  ArenaVector<Renamed> renamed(machine_ir_->arena());
++  renamed.reserve(vregs_.size() * 2);
++
+   for (auto* bb : machine_ir_->bb_list()) {
+     for (auto* insn : bb->insn_list()) {
+       for (int i = 0; i < insn->NumRegOperands(); ++i) {
+         auto reg = insn->RegAt(i);
+-        if (reg.IsVReg()) {
+-          insn->SetRegAt(i, Get(reg, bb));
+-          auto& max_width_reg_class = max_width_reg_class_.at(reg.GetVRegIndex());
+-          const auto* reg_class = insn->RegKindAt(i).RegClass();
+-          if (!max_width_reg_class) {
+-            max_width_reg_class = reg_class;
++        if (!reg.IsVReg()) {
++          continue;
++        }
++        VReg& vreg = vregs_[reg.GetVRegIndex()];
++        if (vreg.bb != bb) {
++          // First access in this basic block. That's all we need to know for liveness.
++          if (IsUsed(insn, i)) {
++            liveness_.AddUse(bb, reg);
+           } else {
+-            CHECK_EQ(IsGReg(max_width_reg_class), IsGReg(reg_class));
+-            CHECK_EQ(IsXReg(max_width_reg_class), IsXReg(reg_class));
+-            if (reg_class->RegSize() > max_width_reg_class->RegSize()) {
+-              max_width_reg_class = reg_class;
+-            }
++            liveness_.AddDef(bb, reg);
++          }
++          vreg.bb = bb;
++          vreg.mapped_reg = machine_ir_->AllocVReg();
++          renamed.push_back({reg, vreg.mapped_reg, bb});
++        }
++        insn->SetRegAt(i, vreg.mapped_reg);
++        const auto* reg_class = insn->RegKindAt(i).RegClass();
++        if (!vreg.max_width_reg_class) {
++          vreg.max_width_reg_class = reg_class;
++        } else if (vreg.max_width_reg_class != reg_class) {
++          CHECK_EQ(IsGReg(vreg.max_width_reg_class), IsGReg(reg_class));
++          CHECK_EQ(IsXReg(vreg.max_width_reg_class), IsXReg(reg_class));
++          if (reg_class->RegSize() > vreg.max_width_reg_class->RegSize()) {
++            vreg.max_width_reg_class = reg_class;
+           }
+         }
+       }
+     }
+   }
+-}
+ 
+-MachineReg VRegMap::Get(MachineReg reg, const MachineBasicBlock* bb) {
+-  CHECK(reg.IsVReg());
+-  MachineReg& mapped_reg = map_.at(bb->id()).at(reg.GetVRegIndex());
+-  if (mapped_reg == kInvalidMachineReg) {
+-    mapped_reg = machine_ir_->AllocVReg();
++  liveness_.PropagateLiveIns();
++
++  VRegBitSet live_ins(vregs_.size(), machine_ir_->arena());
++  for (const auto* bb : machine_ir_->bb_list()) {
++    live_ins |= liveness_.GetLiveIns(bb);
++  }
++  for (size_t i = live_ins.FindFrom(0); i != live_ins.Size(); i = live_ins.FindFrom(i + 1)) {
++    vregs_[i].live_in = num_live_in_++;
++  }
++  map_.resize(machine_ir_->NumBasicBlocks() * num_live_in_);
++  for (auto [reg, mapped_reg, bb] : renamed) {
++    if (int live_in = vregs_[reg.GetVRegIndex()].live_in; live_in != -1) {
++      map_[bb->id() * num_live_in_ + live_in] = mapped_reg;
++    }
+   }
+-  return mapped_reg;
+ }
+ 
+-void GenInterBasicBlockMove(MachineIR* machine_ir,
+-                            VRegMap* vreg_map,
+-                            MachineBasicBlock* pred_bb,
+-                            MachineBasicBlock* succ_bb,
+-                            MachineReg vreg) {
+-  MachineReg pred_vreg = vreg_map->Get(vreg, pred_bb);
+-  MachineReg succ_vreg = vreg_map->Get(vreg, succ_bb);
+-  Copy* insn = machine_ir->NewInsn<Copy>(succ_vreg, pred_vreg, vreg_map->GetMaxRegClass(vreg));
+-
+-  if (succ_bb->in_edges().size() == 1) {
+-    // Successor has single pred.
+-    // Build move at the beginning of succ.
+-    succ_bb->insn_list().insert(succ_bb->insn_list().begin(), insn);
+-    succ_bb->live_in().push_back(pred_vreg);
+-    pred_bb->live_out().push_back(pred_vreg);
+-  } else {
+-    // Successor has multiple preds.
+-    // Assume no critical edges, so pred has just one succ.
+-    // Build move at the end of pred.
+-    CHECK_EQ(pred_bb->out_edges().size(), 1);
+-    pred_bb->insn_list().insert(--pred_bb->insn_list().end(), insn);
+-    succ_bb->live_in().push_back(succ_vreg);
+-    pred_bb->live_out().push_back(succ_vreg);
++namespace {
++
++// Builds the moves for all vregs that are live from 'pred_bb' into 'succ_bb'.
++void GenInterBasicBlockMoves(MachineIR* machine_ir,
++                             VRegMap* vreg_map,
++                             MachineBasicBlock* pred_bb,
++                             MachineBasicBlock* succ_bb) {
++  const LivenessAnalyzer& liveness = vreg_map->liveness();
++  const bool has_single_pred = succ_bb->in_edges().size() == 1;
++  const size_t num_live_ins = liveness.GetLiveIns(succ_bb).Count();
++  succ_bb->live_in().reserve(num_live_ins);
++  pred_bb->live_out().reserve(num_live_ins);
++  for (auto vreg = liveness.GetFirstLiveIn(succ_bb); vreg != kInvalidMachineReg;
++       vreg = liveness.GetNextLiveIn(succ_bb, vreg)) {
++    MachineReg pred_vreg = vreg_map->Get(vreg, pred_bb);
++    MachineReg succ_vreg = vreg_map->Get(vreg, succ_bb);
++    Copy* insn = machine_ir->NewInsn<Copy>(succ_vreg, pred_vreg, vreg_map->GetMaxRegClass(vreg));
++
++    if (has_single_pred) {
++      // Successor has single pred.
++      // Build move at the beginning of succ.
++      succ_bb->insn_list().push_front(insn);
++      succ_bb->live_in().push_back(pred_vreg);
++      pred_bb->live_out().push_back(pred_vreg);
++    } else {
++      // Successor has multiple preds.
++      // Assume no critical edges, so pred has just one succ.
++      // Build move at the end of pred.
++      CHECK_EQ(pred_bb->out_edges().size(), 1);
++      pred_bb->insn_list().insert(--pred_bb->insn_list().end(), insn);
++      succ_bb->live_in().push_back(succ_vreg);
++      pred_bb->live_out().push_back(succ_vreg);
++    }
+   }
+ }
+ 
++}  // namespace
++
+ // Rename vregs so that they have different names in different basic blocks
+ // and build the data-flow connecting moves.
+ void RenameVRegs(MachineIR* machine_ir) {
+-  LivenessAnalyzer liveness(machine_ir);
+   VRegMap vreg_map(machine_ir);
+-
+-  // We want to analyze liveness before assigning new vregs.
+-  liveness.Run();
+   vreg_map.AssignNewVRegs();
+ 
+   // Build moves connecting the data-flow.
+-  for (auto bb : machine_ir->bb_list()) {
+-    for (auto edge : bb->out_edges()) {
+-      auto succ_bb = edge->dst();
+-      for (auto vreg = liveness.GetFirstLiveIn(succ_bb); vreg != kInvalidMachineReg;
+-           vreg = liveness.GetNextLiveIn(succ_bb, vreg)) {
+-        GenInterBasicBlockMove(machine_ir, &vreg_map, bb, succ_bb, vreg);
+-      }
++  for (auto* bb : machine_ir->bb_list()) {
++    for (auto* edge : bb->out_edges()) {
++      GenInterBasicBlockMoves(machine_ir, &vreg_map, bb, edge->dst());
+     }
+   }
+ }
+diff --git a/cpu_emulation/backend/x86_64/rename_vregs_test.cc b/cpu_emulation/backend/x86_64/rename_vregs_test.cc
+index d6c3c9ef0f48d9f4b5620eb107a78d61055ff0fc..84819adb23f8b39ced0df4aba418bbdd371fcafc 100644
+--- a/cpu_emulation/backend/x86_64/rename_vregs_test.cc
++++ b/cpu_emulation/backend/x86_64/rename_vregs_test.cc
+@@ -157,6 +157,56 @@ TEST(MachineRenameVRegsTest, DataFlowAcrossBasicBlocks) {
+   EXPECT_EQ((*it)->RegAt(1), vreg1_in_bb3);
+ }
+ 
++TEST(MachineRenameVRegsTest, UseInSameInstructionAsDefIsLiveIn) {
++  Arena arena;
++  x86_64::MachineIR machine_ir(&arena);
++
++  x86_64::MachineIRBuilder builder(&machine_ir);
++  MachineReg vreg1 = machine_ir.AllocVReg();
++  MachineReg vreg2 = machine_ir.AllocVReg();
++
++  auto* bb1 = machine_ir.NewBasicBlock();
++  auto* bb2 = machine_ir.NewBasicBlock();
++
++  machine_ir.AddEdge(bb1, bb2);
++
++  builder.StartBasicBlock(bb1);
++  builder.Gen<x86_64::MovqRegImm>(vreg1, 0);
++  builder.Gen<x86_64::MovqRegImm>(vreg2, 0);
++  builder.Gen<Branch>(bb2);
++
++  // vreg1 is read by the instruction that writes it, vreg2 only after that.
++  builder.StartBasicBlock(bb2);
++  builder.Gen<x86_64::MovqRegReg>(vreg1, vreg1);
++  builder.Gen<x86_64::MovqRegReg>(vreg2, vreg1);
++  builder.Gen<x86_64::MovqRegReg>(kMachineRegRAX, vreg2);
++  builder.Gen<Jump>(kNullGuestAddr);
++
++  x86_64::RenameVRegs(&machine_ir);
++
++  MachineReg vreg1_in_bb1 = bb1->insn_list().front()->RegAt(0);
++  ASSERT_EQ(bb1->live_out().size(), 1U);
++  EXPECT_EQ(bb1->live_out()[0], vreg1_in_bb1);
++  ASSERT_EQ(bb2->live_in().size(), 1U);
++  EXPECT_EQ(bb2->live_in()[0], vreg1_in_bb1);
++
++  // BB2:
++  // COPY bb2_v1, bb1_v1
++  // MOVQ bb2_v1, bb2_v1
++  // MOVQ bb2_v2, bb2_v1
++  // MOVQ RAX, bb2_v2
++  // JUMP
++  ASSERT_EQ(bb2->insn_list().size(), 5U);
++  auto it = bb2->insn_list().begin();
++  EXPECT_EQ((*it)->opcode(), kMachineOpCopy);
++  MachineReg vreg1_in_bb2 = (*it)->RegAt(0);
++  EXPECT_NE(vreg1_in_bb2, vreg1_in_bb1);
++  EXPECT_EQ((*it)->RegAt(1), vreg1_in_bb1);
++  it++;
++  EXPECT_EQ((*it)->RegAt(0), vreg1_in_bb2);
++  EXPECT_EQ((*it)->RegAt(1), vreg1_in_bb2);
++}
++
+ TEST(MachineRenameVRegsTest, DataFlowFromTwoPreds) {
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
+index 3a32f0668875e802dfb46073f9b79965fabf48aa..74fb3d3ac391ffdd0476e8e215692455aa3c7857 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
+@@ -734,6 +734,25 @@ TEST_F(Arm64HeavyScalarFpLoopFuzz, FlagsOfACompareAheadOfALoop) {
+   EXPECT_TRUE(RunCase(p, Exit::kEnd, Corpus::kArithmetic));
+ }
+ 
++// The INS becomes a copy of a register to itself.
++TEST_F(Arm64HeavyScalarFpLoopFuzz, LaneInsertedIntoItself) {
++  Program block;
++  block.Add(0x6E080400);  // mov v0.d[0], v0.d[0]
++  block.Add(0x1E612800);  // fadd d0, d0, d1
++  Program loop = block;
++  loop.Add(0xF1000529);  // subs x9, x9, #1
++  loop.Add(0x54FFFFC1);  // b.ne .-8
++  init_ = {};
++  init_.memory.assign(kPage, 0);
++  init_.cpu.v[0] = __uint128_t{0x4000000000000000} << 64 | 0x3FF0000000000000;  // 2.0, 1.0
++  init_.cpu.v[1] = 0x3FF8000000000000;                                         // 1.5
++  init_.cpu.x[9] = 3;
++  for (const Program& p : {block, loop}) {
++    ASSERT_TRUE(Translate(p));
++    EXPECT_TRUE(RunCase(p, Exit::kEnd, Corpus::kArithmetic));
++  }
++}
++
+ // Operations with an out-of-line path for NaN, overflow or a large operand.
+ // The next instruction reads the result, the one after it an operand, and all
+ // bits above the result must be zero.
