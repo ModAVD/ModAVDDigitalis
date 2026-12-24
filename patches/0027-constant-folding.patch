@@ -1,0 +1,884 @@
+diff --git a/cpu_emulation/backend/Android.bp b/cpu_emulation/backend/Android.bp
+index 71c085767e7345b9cddadf344139a33bb17151f9..e5f16b5946eecda23b0068fbc4e4a16ceee9e11d 100644
+--- a/cpu_emulation/backend/Android.bp
++++ b/cpu_emulation/backend/Android.bp
+@@ -363,6 +363,7 @@ cc_test_library {
+         "libberberis_base_headers",
+         "libberberis_code_gen_lib_headers",
+         "libberberis_guest_state_arm64_headers",
++        "libberberis_runtime_library_headers",
+         "libberberis_runtime_primitives_headers",
+     ],
+     srcs: [
+diff --git a/cpu_emulation/backend/x86_64/cross_block_guest_context_optimizer_test.cc b/cpu_emulation/backend/x86_64/cross_block_guest_context_optimizer_test.cc
+index 4f16b72c682af03f54175d0d762d8ba802743930..845eabb06f2b1334e38521aaf47a554fc25b2533 100644
+--- a/cpu_emulation/backend/x86_64/cross_block_guest_context_optimizer_test.cc
++++ b/cpu_emulation/backend/x86_64/cross_block_guest_context_optimizer_test.cc
+@@ -135,6 +135,50 @@ class CrossBlockGuestContextTest : public ::testing::Test {
+   MachineBasicBlock* first_;
+ };
+ 
++// Repeated writes of many slots in the same block: only the last one of
++// each slot reaches the exit. Other slots' writes must not hide an overwrite.
++TEST_F(CrossBlockGuestContextTest, InterleavedWritesKeepLatestPerSlot) {
++  MachineReg latest[8];
++  for (int round = 0; round < 8; ++round) {
++    for (int reg = 0; reg < 8; ++reg) {
++      latest[reg] = Put(reg);
++    }
++  }
++  Exit();
++  Optimize();
++
++  for (int reg = 0; reg < 8; ++reg) {
++    EXPECT_EQ(CountPuts(first_, reg), 1);
++  }
++  for (auto* insn : first_->insn_list()) {
++    if (insn->opcode() != kMachineOpMovqMemBaseDispReg ||
++        insn->RegAt(0) != kCPUStatePointer) {
++      continue;
++    }
++    for (int reg = 0; reg < 8; ++reg) {
++      if (AsMachineInsnX86_64(insn)->disp() == GetThreadStateRegOffset(reg)) {
++        EXPECT_EQ(insn->RegAt(1), latest[reg]);
++      }
++    }
++  }
++}
++
++// A read by an unmodeled call prevents an earlier same-slot write from
++// being erased, even if other writes precede the call in the same block.
++TEST_F(CrossBlockGuestContextTest, InterleavedWritesObservedByCall) {
++  Put(0);
++  Put(1);
++  builder_.GenCallImm(
++      static_cast<void (*)(uint64_t)>(nullptr), machine_ir_.AllocVReg(), std::tuple{Value()});
++  Put(0);
++  Put(1);
++  Exit();
++  Optimize();
++
++  EXPECT_EQ(CountPuts(first_, 0), 2);
++  EXPECT_EQ(CountPuts(first_, 1), 2);
++}
++
+ TEST_F(CrossBlockGuestContextTest, ForwardsPutAcrossRecoverySplit) {
+   MachineReg value = Put(0);
+   auto* recovery = GuestLoad();
+diff --git a/cpu_emulation/backend/x86_64/insn_folding.cc b/cpu_emulation/backend/x86_64/insn_folding.cc
+index eafc9fbc57e35883751c3c8326d68be026b35a71..c22f50edf9a33adfd680a64fb29bf686b076e277 100644
+--- a/cpu_emulation/backend/x86_64/insn_folding.cc
++++ b/cpu_emulation/backend/x86_64/insn_folding.cc
+@@ -26,6 +26,7 @@
+ #include "berberis/backend/code_emitter.h"  // for CodeEmitter::Condition
+ #include "berberis/base/algorithm.h"
+ #include "berberis/base/logging.h"
++#include "berberis/code_gen_lib/code_gen_lib.h"
+ // region digitalis
+ #include "berberis/runtime_primitives/platform.h"
+ // endregion
+@@ -156,12 +157,11 @@ std::optional<uint64_t> InsnFolding::GetImmValueIfPossible(MachineReg reg) const
+   }
+   auto non_copy_def = non_copy_def_opt.value();
+   const berberis::MachineInsn* general_insn = *non_copy_def.def_insn_it;
+-  const auto* insn = AsMachineInsnX86_64(general_insn);
+-  if (insn->opcode() == kMachineOpMovqRegImm) {
+-    return insn->imm();
+-  } else if (insn->opcode() == kMachineOpMovlRegImm) {
++  if (general_insn->opcode() == kMachineOpMovqRegImm) {
++    return AsMachineInsnX86_64(general_insn)->imm();
++  } else if (general_insn->opcode() == kMachineOpMovlRegImm) {
+     // Take into account zero-extension by MOVL.
+-    return static_cast<uint64_t>(static_cast<uint32_t>(insn->imm()));
++    return static_cast<uint64_t>(static_cast<uint32_t>(AsMachineInsnX86_64(general_insn)->imm()));
+   }
+   return std::nullopt;
+ }
+@@ -948,6 +948,21 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldInsn(
+     const MachineBasicBlock* bb) {
+   const berberis::MachineInsn* insn = *insn_it;
+   switch (insn->opcode()) {
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++    case kMachineOpIndirectJump: {
++      if (machine_ir_->abi() != MachineIR::ABI::kRegular || insn->NumRegOperands() != 1) {
++        break;
++      }
++      auto target = GetImmValueIfPossible(insn->RegAt(0));
++      if (target && CanEmitDirectDispatchWithoutAllocation(static_cast<GuestAddr>(*target))) {
++        // Indirect exits always check pending signals, including forward targets.
++        return {FoldingType::kReplaceInsn,
++                machine_ir_->NewInsn<Jump>(static_cast<GuestAddr>(*target),
++                                           Jump::Kind::kJumpWithPendingSignalsCheck)};
++      }
++      break;
++    }
++#endif
+     case kMachineOpMovqMemBaseDispReg:
+     case kMachineOpMovqRegReg:
+     case kMachineOpShlqRegReg:
+diff --git a/cpu_emulation/backend/x86_64/insn_folding_test.cc b/cpu_emulation/backend/x86_64/insn_folding_test.cc
+index 7dc71466f447c45c3ecfa14740cd5e4a1e81e53b..47912d52fad677bd7ab327703e3b4d4bf13316d7 100644
+--- a/cpu_emulation/backend/x86_64/insn_folding_test.cc
++++ b/cpu_emulation/backend/x86_64/insn_folding_test.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <cstddef>
+ #include <tuple>
+ 
+ #include "berberis/backend/x86_64/insn_folding.h"
+@@ -27,6 +28,9 @@
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/device_arch_info/x86_64/device_arch_info.h"
+ #include "berberis/guest_state/guest_addr.h"
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++#include "berberis/runtime_primitives/translation_cache.h"
++#endif
+ 
+ #include "x86_64/read_flags_variants_test_helper.h"
+ 
+@@ -539,6 +543,62 @@ void TryReplaceWriteFlagsAfterSubWithCmpRegImmInsn() {
+   EXPECT_EQ(bb->insn_list().size(), 5UL);
+ }
+ 
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++TEST(InsnFoldingTest, ConstantIndirectTargetsUseAllocatedSlotsOnly) {
++  auto* cache = TranslationCache::GetInstance();
++  constexpr GuestAddr kTarget = 0x8000'1000;
++  (void)cache->GetHostCodePtr(kTarget);
++  GuestAddr unused = 0x1234'0000'0000ULL;
++  for (; unused < 0x1235'0000'0000ULL; unused += 1u << 24) {
++    if (!cache->GetHostCodePtrIfAllocated(unused)) break;
++  }
++  ASSERT_LT(unused, 0x1235'0000'0000ULL);
++  ASSERT_EQ(cache->GetHostCodePtrIfAllocated(unused), nullptr);
++  enum class Input { kMovq, kMovl, kCopy, kOverwritten, kDynamic };
++  const auto check = [&](Input input, uint64_t value, bool folded) {
++    Arena arena;
++    MachineIR ir(&arena);
++    auto* bb = ir.NewBasicBlock();
++    MachineIRBuilder builder(&ir);
++    builder.StartBasicBlock(bb);
++    MachineReg reg = ir.AllocVReg();
++    if (input == Input::kDynamic) {
++      builder.GenGet(reg, offsetof(ThreadState, cpu.x[0]));
++    } else if (input == Input::kMovl) {
++      builder.Gen<MovlRegImm>(reg, static_cast<uint32_t>(value));
++    } else {
++      builder.Gen<MovqRegImm>(reg, value);
++      if (input == Input::kCopy || input == Input::kOverwritten) {
++        auto copy = ir.AllocVReg();
++        builder.Gen<Copy>(copy, reg, kMeta<&kGeneralReg64>);
++        if (input == Input::kOverwritten) {
++          builder.Gen<MovqRegImm>(reg, uint64_t{0});
++        }
++        reg = copy;
++      }
++    }
++    builder.Gen<IndirectJump>(reg);
++    const auto* last = *FoldInsnsAndGetLastInsnIt(&ir, bb);
++    if (folded) {
++      ASSERT_EQ(last->opcode(), kMachineOpJump);
++      const auto* jump = static_cast<const Jump*>(last);
++      EXPECT_EQ(jump->target(), static_cast<GuestAddr>(value));
++      EXPECT_EQ(jump->kind(), Jump::Kind::kJumpWithPendingSignalsCheck);
++    } else {
++      EXPECT_EQ(last->opcode(), kMachineOpIndirectJump);
++    }
++  };
++  check(Input::kMovq, kTarget, true);
++  check(Input::kMovl, kTarget, true);
++  check(Input::kCopy, kTarget, true);
++  check(Input::kOverwritten, kTarget, false);
++  check(Input::kDynamic, 0, false);
++  check(Input::kMovq, unused, false);
++  check(Input::kMovq, kTarget | uint64_t{0xab00'0000'0000'0000ULL}, false);
++  EXPECT_EQ(cache->GetHostCodePtrIfAllocated(unused), nullptr);
++}
++#endif
++
+ TEST(InsnFoldingTest, DefMapGetsLatestDef) {
+   Arena arena;
+   MachineIR machine_ir(&arena);
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index d4b8e7ebc21a490827dc34b00e38a58a942e610d..a9c4435457f2db429177a50ead25c3493e5fa895 100644
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -140,6 +140,11 @@ void EmitInterpretInsn(x86_64::Assembler* as, GuestAddr pc) {
+ }
+ // endregion
+ 
++bool CanEmitDirectDispatchWithoutAllocation(GuestAddr pc) {
++  return (pc & 0xffff'0000'0000'0000) == 0 &&
++         TranslationCache::GetInstance()->GetHostCodePtrIfAllocated(pc) != nullptr;
++}
++
+ void EmitDirectDispatch(x86_64::Assembler* as, GuestAddr pc, bool check_pending_signals) {
+   // insn_addr is passed between regions in rax.
+   as->Movq(as->rax, pc);
+diff --git a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+index fb77017ad500bebabff0879cf38c31490a4a743b..1e5c47356199b8fd2ce0176793cdf06321892b4f 100644
+--- a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
++++ b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+@@ -50,6 +50,9 @@ void EmitSyscall(x86_64::Assembler* as, GuestAddr pc);
+ // region digitalis
+ void EmitInterpretInsn(x86_64::Assembler* as, GuestAddr pc);
+ // endregion
++// Whether EmitDirectDispatch can go to a computed address, which need not be code, without
++// allocating a part of the translation cache's table for it.
++bool CanEmitDirectDispatchWithoutAllocation(GuestAddr pc);
+ void EmitDirectDispatch(x86_64::Assembler* as, GuestAddr pc, bool check_pending_signals);
+ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target);
+ void EmitExitGeneratedCode(x86_64::Assembler* as, x86_64::Assembler::Register target);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index a61e28a74434b4056476cf39e24efbbc1e4f8cfe..14f0015843744046990aa06d34bda177f868515d 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -81,6 +81,7 @@ cc_test_library {
+         "libberberis_interpreter_arm64_headers",
+         "libberberis_intrinsics_riscv64_headers",
+         "libberberis_lite_translator_headers",
++        "libberberis_runtime_library_headers",
+         "libberberis_runtime_primitives_headers",
+     ],
+     srcs: [
+diff --git a/cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt b/cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt
+index 9aa9c3c6842a42340e6dc35e62124f8fb79d172f..b7a88f054200877ad11c1db3570d2b0aade1e729 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt
++++ b/cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt
+@@ -76,7 +76,7 @@ bc.nv 6 6 6
+ bc.pl 3 3 3
+ bc.vc 1 1 1
+ bc.vs 2 2 2
+-bcax 35 0 0
++bcax 35 35 35
+ bfcvt 1 1 1
+ bfcvtn 128 128 128
+ bfcvtn2 45 45 45
+@@ -209,7 +209,7 @@ dsb 3 3 3
+ dup 128 128 128
+ eon 128 128 128
+ eor 128 128 128
+-eor3 128 0 0
++eor3 128 128 128
+ ext 128 128 128
+ extr 128 128 128
+ fabd 128 128 128
+@@ -255,15 +255,15 @@ fjcvtzs 1 1 0
+ fmadd 128 128 128
+ fmax 128 128 128
+ fmaxnm 128 128 128
+-fmaxnmp 1 0 1
++fmaxnmp 1 1 1
+ fmaxnmv 13 13 13
+-fmaxp 24 4 24
++fmaxp 24 16 24
+ fmaxv 24 24 24
+ fmin 128 128 128
+ fminnm 128 128 128
+-fminnmp 1 0 1
++fminnmp 1 1 1
+ fminnmv 1 1 1
+-fminp 7 2 7
++fminp 7 6 7
+ fminv 14 14 14
+ fmla 128 128 113
+ fmlal 100 0 0
+@@ -309,7 +309,7 @@ gcspopm 2 2 2
+ gcspushm 1 1 1
+ hlt 128 0 0
+ hvc 1 0 0
+-ic 4 0 0
++ic 4 4 0
+ isb 1 1 1
+ ld1 128 128 128
+ ld1b 50 0 0
+@@ -503,7 +503,7 @@ prfm 128 128 128
+ prfum 80 80 80
+ raddhn 128 128 128
+ raddhn2 128 128 128
+-rax1 6 0 0
++rax1 6 6 6
+ rbit 128 128 128
+ rcwcas 2 2 2
+ rcwcasa 1 1 1
+@@ -575,8 +575,8 @@ sha256su0 13 13 13
+ sha256su1 13 13 13
+ sha512h 27 0 0
+ sha512h2 22 0 0
+-sha512su0 20 0 0
+-sha512su1 25 0 0
++sha512su0 20 20 20
++sha512su1 25 25 25
+ shadd 128 128 128
+ shl 128 128 128
+ shll 128 128 128
+@@ -633,29 +633,29 @@ sqneg 90 90 90
+ sqrdmlah 5 5 0
+ sqrdmlsh 7 7 0
+ sqrdmulh 128 128 128
+-sqrshl 128 128 90
++sqrshl 128 128 128
+ sqrshr 8 0 0
+ sqrshrn 128 128 128
+ sqrshrn2 128 128 128
+ sqrshrun 128 128 128
+ sqrshrun2 128 128 128
+-sqshl 128 128 84
++sqshl 128 128 128
+ sqshlu 56 56 56
+ sqshrn 108 107 105
+ sqshrn2 89 89 89
+ sqshrun 82 80 79
+ sqshrun2 31 31 31
+-sqsub 128 127 127
++sqsub 128 128 128
+ sqxtn 128 128 128
+ sqxtn2 128 128 128
+ sqxtun 128 128 128
+ sqxtun2 128 128 128
+ srhadd 128 128 128
+ sri 128 128 128
+-srshl 128 128 116
++srshl 128 128 128
+ srshr 128 128 123
+ srsra 128 128 128
+-sshl 128 128 127
++sshl 128 128 128
+ sshll 128 128 128
+ sshll2 128 128 128
+ sshr 128 128 128
+@@ -721,7 +721,7 @@ sub 128 128 128
+ subg 23 0 0
+ subhn 26 26 26
+ subhn2 30 30 30
+-subps 2 0 0
++subps 2 2 2
+ subpt 3 3 3
+ subs 128 128 128
+ sudot 6 6 6
+@@ -802,25 +802,25 @@ umsubl 73 73 73
+ umulh 128 128 128
+ umull 128 128 128
+ umull2 128 128 128
+-uqadd 128 119 119
+-uqrshl 10 10 0
++uqadd 128 128 128
++uqrshl 10 10 8
+ uqrshr 1 0 0
+ uqrshrn 124 123 123
+ uqrshrn2 61 61 61
+-uqshl 12 12 7
++uqshl 12 12 10
+ uqshrn 40 40 40
+ uqshrn2 21 21 21
+-uqsub 128 119 119
++uqsub 128 128 128
+ uqxtn 128 128 128
+ uqxtn2 128 128 128
+ urecpe 1 1 1
+ urhadd 128 128 128
+-urshl 54 54 0
++urshl 54 54 54
+ urshr 128 128 128
+ ursqrte 1 1 1
+ ursra 28 28 28
+ usdot 128 128 128
+-ushl 128 128 126
++ushl 128 128 128
+ ushll 128 128 128
+ ushll2 128 128 128
+ ushr 128 128 128
+@@ -843,7 +843,7 @@ uzp1 128 128 128
+ uzp2 128 128 128
+ wfe 1 1 1
+ wfi 1 1 1
+-xar 48 0 0
++xar 48 48 48
+ xpacd 1 1 1
+ xpaci 1 1 1
+ xpaclri 1 1 1
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index ee1825e5c9f540f428462e256078875569496bd3..1fd365c091740eb8ec110ff7f074d17bdff340ef 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -40,6 +40,8 @@
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/platform.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/scoped_exec_region.h"
+@@ -2991,6 +2993,83 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, BranchRegisterBr) {
+   EXPECT_EQ(landed, GuestAddr{0xBEEF});
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, ConstantBranchChecksSignalsAndReloadsSlot) {
++  if (IsConfigFlagSet(kDisableHeavyOptimizations) ||
++      IsConfigFlagSet(kDisableLinkJumpsBetweenRegions) ||
++      IsConfigFlagSet(kOptimizedInterRegionABI)) {
++    GTEST_SKIP();
++  }
++  static uint32_t code[] = {
++      0x10000051u,  // ADR X17, +8
++      BrX(17),
++      MovzX(0, 17),
++  };
++  const GuestAddr start = ToGuestAddr(code);
++  const GuestAddr target = ToGuestAddr(code + 2);
++  const GuestAddr end = target + sizeof(code[2]);
++  auto* cache = TranslationCache::GetInstance();
++  cache->InvalidateGuestRange(start, end);
++  struct Cleanup {
++    TranslationCache* cache;
++    GuestAddr start, end;
++    ~Cleanup() { cache->InvalidateGuestRange(start, end); }
++  } cleanup{cache, start, end};
++  const auto* slot = cache->GetHostCodePtr(target);
++  MachineCode caller;
++  const auto [stop, ok, n] = HeavyOptimizeRegion(start, &caller, {.end_pc = target});
++  ASSERT_TRUE(ok);
++  ASSERT_EQ(stop, target);
++  ASSERT_EQ(n, 2u);
++  const auto contains_imm = [&](uint64_t value) {
++    for (uint32_t i = 0; i < caller.code_offset(); ++i) {
++      if (i + sizeof(value) <= caller.code_offset()) {
++        uint64_t candidate;
++        memcpy(&candidate, caller.AddrAs<uint8_t>(i), sizeof(candidate));
++        if (candidate == value) return true;
++      }
++      if (value <= UINT32_MAX && i + sizeof(uint32_t) <= caller.code_offset()) {
++        uint32_t candidate;
++        memcpy(&candidate, caller.AddrAs<uint8_t>(i), sizeof(candidate));
++        if (candidate == value) return true;
++      }
++    }
++    return false;
++  };
++  // Direct dispatch embeds the stable slot, not the main table.
++  EXPECT_TRUE(contains_imm(reinterpret_cast<uint64_t>(slot)));
++  EXPECT_FALSE(contains_imm(reinterpret_cast<uint64_t>(cache->main_table_ptr())));
++  ScopedExecRegion exec(&caller);
++  for (uint16_t value : {17, 42}) {
++    cache->InvalidateGuestRange(target, end);
++    code[2] = MovzX(0, value);
++    MachineCode callee;
++    auto [translated, next] =
++        TryLiteTranslateRegion(target, &callee, {.end_pc = end, .allow_dispatch = false});
++    ASSERT_TRUE(translated);
++    ASSERT_EQ(next, end);
++    auto body = GetDefaultCodePoolInstance()->Add(&callee);
++    ASSERT_NE(body, kNullHostCodeAddr);
++    auto* entry = cache->AddAndLockForTranslation(target, 0);
++    ASSERT_NE(entry, nullptr);
++    cache->SetTranslatedAndUnlock(target, entry, sizeof(code[2]),
++                                  GuestCodeEntry::Kind::kLiteTranslated,
++                                  {body, callee.install_size()});
++    EXPECT_EQ(cache->GetHostCodePtrIfAllocated(target), slot);
++    for (bool pending : {true, false}) {
++      state_.cpu.insn_addr = start;
++      state_.cpu.x[0] = 0;
++      state_.cpu.x[17] = 0;
++      state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++      state_.pending_signals_status.store(pending ? kPendingSignalsPresent : kPendingSignalsEnabled);
++      berberis_RunGeneratedCode(&state_, AsHostCode(exec.GetHostCodeAddr()));
++      EXPECT_EQ(state_.cpu.insn_addr, pending ? target : end);
++      EXPECT_EQ(state_.cpu.x[17], target);
++      EXPECT_EQ(state_.cpu.x[0], pending ? 0u : value);
++      EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++    }
++  }
++}
++
+ // RET (indirect via X30 by default, here RET X3): same indirect-exit path.
+ TEST_F(Arm64HeavyOptimizerFrontendTest, BranchRegisterRet) {
+   static const uint32_t code[] = {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 9cd93653e0a6eebe8d590da75b46376a51961bcc..0d5115802f3928a112259dfff2446adfcfae43cf 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -15,8 +15,10 @@
+  */
+ #include "berberis/lite_translator/lite_translate_region.h"
+ 
++#include <algorithm>
+ #include <bit>
+ #include <cstdint>
++#include <optional>
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -61,6 +63,74 @@ struct PassResult {
+   LiteTranslator::LoopEntryState loop_entry;
+ };
+ 
++// Folds a run of instructions that only compute constants into one move per
++// register: MOVZ, MOVN, MOVK, ADR, ADRP, and ADD or SUB of an immediate to a
++// constant. Nothing sees the values in between, since none of these can fault
++// and a region handles signals at its exits. Returns the size of the run, or 0
++// if folding does not save a move.
++uint8_t TryFoldConstants(LiteTranslator* translator, GuestAddr end_pc) {
++  constexpr unsigned kMaxInsns = 12, kMaxRegs = 4;
++  struct {
++    uint8_t reg;
++    uint64_t value;
++  } constants[kMaxRegs];
++  unsigned num_insns = 0, num_regs = 0;
++  auto find = [&](uint8_t reg) {
++    return std::find_if(
++        constants, constants + num_regs, [reg](const auto& c) { return c.reg == reg; });
++  };
++  auto get = [&](uint8_t reg) -> std::optional<uint64_t> {
++    auto* found = find(reg);
++    return found != constants + num_regs ? found->value : translator->GetKnownConstant(reg);
++  };
++
++  for (GuestAddr pc = translator->GetInsnAddr(); num_insns < kMaxInsns && pc < end_pc;
++       num_insns++, pc += 4) {
++    const uint32_t insn = *ToHostAddr<const uint32_t>(pc);
++    const bool is_64bit = insn >> 31;
++    const uint8_t rd = insn & 31, rn = insn >> 5 & 31;
++    uint64_t value;
++    if ((insn & 0x1F80'0000) == 0x1280'0000) {  // MOVN, MOVZ, MOVK
++      const unsigned opc = insn >> 29 & 3, shift = (insn >> 21 & 3) * 16;
++      if (opc == 1 || (!is_64bit && shift > 16)) break;
++      const uint64_t imm = uint64_t{insn >> 5 & 0xFFFF} << shift;
++      value = opc == 0 ? ~imm : imm;
++      if (opc == 3 && rd != 31) {
++        const auto old_value = get(rd);
++        if (!old_value) break;
++        value |= *old_value & ~(uint64_t{0xFFFF} << shift);
++      }
++      if (!is_64bit) value = static_cast<uint32_t>(value);
++    } else if ((insn & 0x1F00'0000) == 0x1000'0000) {  // ADR, ADRP
++      const int64_t imm =
++          int64_t{static_cast<int32_t>(insn << 8) >> 13} * 4 + (insn >> 29 & 3);
++      const bool is_adrp = insn >> 31;
++      value = is_adrp ? (pc & ~GuestAddr{0xFFF}) + imm * 0x1000 : pc + imm;
++    } else if ((insn & 0x3F80'0000) == 0x1100'0000 && rd != 31 && rn != 31) {  // ADD, SUB
++      const auto src = get(rn);
++      if (!src) break;
++      const uint64_t imm = uint64_t{insn >> 10 & 0xFFF} << (insn >> 22 & 1) * 12;
++      value = insn >> 30 & 1 ? *src - imm : *src + imm;
++      if (!is_64bit) value = static_cast<uint32_t>(value);
++    } else {
++      break;
++    }
++    if (rd == 31) continue;  // XZR
++    auto* constant = find(rd);
++    if (constant == constants + num_regs) {
++      if (num_regs == kMaxRegs) break;
++      num_regs++;
++    }
++    *constant = {rd, value};
++  }
++
++  if (num_insns <= num_regs) return 0;
++  for (unsigned i = 0; i < num_regs; i++) {
++    translator->SetConstant(constants[i].reg, constants[i].value);
++  }
++  return num_insns * 4;
++}
++
+ // One translation of the region into machine_code. With loop_entry, the
+ // region starts with its preload and loop head (LiteTranslator::EmitLoopHead).
+ PassResult TranslatePass(GuestAddr start_pc,
+@@ -87,7 +157,10 @@ PassResult TranslatePass(GuestAddr start_pc,
+     // here instead would split hot straight-line code (function prologues are
+     // the worst case) into fragments too small for the heavy tier to gear up.
+     translator.PrepareNzcv();
+-    uint8_t insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
++    uint8_t insn_size = TryFoldConstants(&translator, params.end_pc);
++    if (insn_size == 0) {
++      insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
++    }
+     if (!translator.success()) {
+       // JIT break profiling
+       static uint64_t break_count = 0;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 87bc1d4a1b605b2964ad8732863210b72b2b908b..c9849c6c7eea2cfe3301be4687cec90d835f36cb 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -24,7 +24,10 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
++#include <initializer_list>
++#include <iterator>
+ #include <limits>
++#include <random>
+ #include <string>
+ #include <vector>
+ 
+@@ -443,6 +446,149 @@ class Arm64LiteTranslateRegionTest : public ::testing::Test {
+   ThreadState state_{};
+ };
+ 
++// MOVN (opc 0), MOVZ (2) and MOVK (3)
++constexpr uint32_t MoveWide(bool is_64bit, uint32_t opc, uint32_t rd, uint32_t imm16, uint32_t hw) {
++  return 0x12800000 | is_64bit << 31 | opc << 29 | hw << 21 | imm16 << 5 | rd;
++}
++
++// Runs of MOVZ, MOVN, MOVK, ADR, ADRP, ADD and SUB fold into one move per register. Mixed with
++// other instructions, in a loop and with flags in EFLAGS they must do what the interpreter does.
++TEST_F(Arm64LiteTranslateRegionTest, FoldedConstantsMatchInterpreter) {
++  std::mt19937 rng(0xC0175);
++  auto random = [&rng](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
++  // The code crosses a page, which ADRP must notice.
++  constexpr size_t kNumInsns = 18;
++  alignas(4096) static uint32_t page[1024 + kNumInsns];
++  uint32_t* const code = page + 1024 - kNumInsns / 2;
++  const GuestAddr start = ToGuestAddr(code), end = start + kNumInsns * 4;
++  for (int program = 0; program < 3000; program++) {
++    // X0 counts the iterations, X7 is never constant. 31 is XZR or SP.
++    auto reg = [&] { return random(8) == 0 ? 31u : 8 + random(6); };
++    auto constant = [&]() -> uint32_t {
++      switch (random(6)) {
++        case 0:
++          return MoveWide(random(3) != 0, random(2) * 2, reg(), random(0x10000), random(2));
++        case 1:
++        case 2:
++          return MoveWide(true, 3, reg(), random(0x10000), random(4));
++        case 3:
++          return MoveWide(false, 3, reg(), random(0x10000), random(2));
++        case 4:  // ADR, ADRP
++          return 0x10000000 | random(2) << 31 | (rng() & 0x60FFFFE0) | reg();
++        default:  // ADD, SUB (immediate)
++          return 0x11000000 | random(4) << 30 | random(2) << 22 | random(0x1000) << 10 |
++                 (random(8) == 0 ? 7 : reg()) << 5 | (8 + random(6));
++      }
++    };
++    size_t n = 0;
++    code[n++] = SubsImmX(7, 7, 1);
++    while (n < kNumInsns - 3) {
++      code[n++] = random(8) == 0 ? AddRegX(8 + random(6), 8 + random(6), 7) : constant();
++    }
++    code[n++] = 0x9A8707E7;  // csinc x7, x7, x7, eq
++    code[n++] = SubsImmX(0, 0, 1);
++    code[n++] = Bcond(kCondNE, -4 * static_cast<int32_t>(n));
++    ASSERT_EQ(n, kNumInsns);
++
++    auto prepare = [&] {
++      state_.cpu = {};
++      for (int i = 0; i < 31; i++) {
++        state_.cpu.x[i] = 0xFEDC'BA98'7654'3200 + i;
++      }
++      state_.cpu.x[0] = 3;
++      state_.cpu.sp = 0x7123'4567'89A0;
++      state_.cpu.insn_addr = start;
++    };
++    prepare();
++    while (state_.cpu.insn_addr != end) {
++      InterpretInsn(&state_);
++    }
++    const CPUState expected = state_.cpu;
++
++    for (int variant = 0; variant < 3; variant++) {
++      SCOPED_TRACE(testing::Message() << "program " << program << " variant " << variant);
++      MachineCode machine_code;
++      auto [success, stop_pc] = TryLiteTranslateRegion(start,
++                                                       &machine_code,
++                                                       {.end_pc = end,
++                                                        .allow_dispatch = false,
++                                                        .enable_reg_mapping = variant != 0,
++                                                        .allow_in_region_loops = variant == 2});
++      ASSERT_TRUE(success);
++      ASSERT_EQ(stop_pc, end);
++      HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++      prepare();
++      for (int i = 0; i < 3 && state_.cpu.insn_addr != end; i++) {
++        TestingRunGeneratedCode(&state_, host_code, variant == 2 || i == 2 ? end : start);
++      }
++      ASSERT_EQ(state_.cpu.insn_addr, end);
++      ASSERT_EQ(state_.cpu.sp, expected.sp);
++      ASSERT_EQ(state_.cpu.flags, expected.flags);
++      for (int i = 0; i < 31; i++) {
++        ASSERT_EQ(state_.cpu.x[i], expected.x[i]) << "x" << i;
++      }
++    }
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, FoldedConstantsTakeOneMovePerRegister) {
++  auto code_size = [](std::initializer_list<uint32_t> insns) {
++    const GuestAddr start = ToGuestAddr(insns.begin()), end = start + insns.size() * 4;
++    MachineCode machine_code;
++    auto [success, stop_pc] =
++        TryLiteTranslateRegion(start, &machine_code, {.end_pc = end, .allow_dispatch = false});
++    EXPECT_TRUE(success);
++    EXPECT_EQ(stop_pc, end);
++    return machine_code.code_offset();
++  };
++  constexpr uint32_t kAdrpX8 = 0xB0000008, kAdrpX9 = 0xB0000009;
++  const uint32_t one = code_size({kAdrpX8});
++  const uint32_t two = code_size({kAdrpX8, kAdrpX9});
++  EXPECT_EQ(code_size({kAdrpX8, AddImmX(8, 8, 0x123)}), one);
++  EXPECT_EQ(code_size({kAdrpX8, kAdrpX9, AddImmX(9, 9, 0x123), SubImmX(8, 8, 0x45)}), two);
++  EXPECT_EQ(code_size({MoveWide(true, 2, 8, 0x1234, 0), MoveWide(true, 3, 8, 0x5678, 1),
++                       MoveWide(true, 3, 8, 0x9ABC, 2)}),
++            one);
++  // The run may begin with a constant from before.
++  const uint32_t add = AddRegX(1, 1, 8);
++  EXPECT_EQ(code_size({kAdrpX8, add, MoveWide(true, 3, 8, 1, 3), MoveWide(true, 3, 8, 2, 0)}),
++            code_size({kAdrpX8, add, MoveWide(true, 3, 8, 1, 3)}));
++}
++
++// The address of an access needs no mask while its top byte is known to be zero.
++TEST_F(Arm64LiteTranslateRegionTest, FoldedConstantsAsAddresses) {
++  alignas(16) static const uint64_t cells[] = {0x1234'5678'9ABC'DEF0, 0xFEDC'BA98'7654'3210};
++  const uint64_t address = ToGuestAddr(cells);
++  const uint32_t code[] = {
++      MoveWide(true, 2, 8, address & 0xFFFF, 0),
++      MoveWide(true, 3, 8, address >> 16 & 0xFFFF, 1),
++      MoveWide(true, 3, 8, address >> 32 & 0xFFFF, 2),
++      LdrXuoff(1, 8, 0),
++      MoveWide(true, 3, 8, 0xAB00 | address >> 48, 3),
++      AddImmX(8, 8, 8),
++      LdrXuoff(2, 8, 0),
++  };
++  ASSERT_TRUE(Run(code, ToGuestAddr(std::end(code))));
++  EXPECT_EQ(state_.cpu.x[1], cells[0]);
++  EXPECT_EQ(state_.cpu.x[2], cells[1]);
++  EXPECT_EQ(state_.cpu.x[8], (address | uint64_t{0xAB} << 56) + 8);
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, FoldedConstantsEndBeforeReservedEncoding) {
++  const uint32_t code[] = {
++      MoveWide(true, 2, 8, 1, 0),
++      MoveWide(true, 3, 8, 2, 1),
++      MoveWide(false, 2, 8, 0, 2),  // A 32-bit register has no bits 47:32.
++      MoveWide(true, 2, 8, 3, 0),
++  };
++  const GuestAddr start = ToGuestAddr(code);
++  MachineCode machine_code;
++  auto [success, stop_pc] = TryLiteTranslateRegion(
++      start, &machine_code, {.end_pc = start + sizeof(code), .allow_dispatch = false});
++  EXPECT_FALSE(success);
++  EXPECT_EQ(stop_pc, start + 8);
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, IndirectExitPreservesTargetAndFpStatus) {
+   constexpr uint32_t kRet = 0xd65f03c0, kBrX17 = 0xd61f0220, kBlrX30 = 0xd63f03c0;
+   static uint32_t stop;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+index ba7f1e74f477617acc21c9e1be6ac2e2c3da8579..2b6f3275a6b941d1290b1233f9b1005a2d135cca 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+@@ -83,6 +83,26 @@ class Arm64LiteRecoveryTest : public ::testing::Test {
+   struct sigaction old_sa_ = {};
+ };
+ 
++TEST_F(Arm64LiteRecoveryTest, FaultSeesFoldedConstants) {
++  static const uint32_t code[] = {
++      0xd2800028,  // mov x8, #1
++      0x90000009,  // adrp x9, .
++      0xf2a00068,  // movk x8, #3, lsl #16
++      0x91048d29,  // add x9, x9, #0x123
++      kLdrX2X0,
++      0xf2e000a8,  // movk x8, #5, lsl #48
++      0xd1000529,  // sub x9, x9, #1
++  };
++  HostCode host_code = Translate(code);
++  state_.cpu.x[0] = kFaultingAddr;
++  state_.cpu.x[2] = 2;
++  RunUntil(host_code, ToGuestAddr(&code[4]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[2], 2u);
++  EXPECT_EQ(state_.cpu.x[8], 0x30001u);
++  EXPECT_EQ(state_.cpu.x[9], (ToGuestAddr(&code[1]) & ~GuestAddr{0xfff}) + 0x123);
++}
++
+ TEST_F(Arm64LiteRecoveryTest, FaultingLoadsExitWithModifiedRegistersFlushed) {
+   static const uint32_t code[] = {kAddX1X1Imm1, kLdrX2X0, kAddX5X5Imm1, kLdrX4X3};
+   HostCode host_code = Translate(code);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index df7ed244e650064f4c1c742aaa566afb8bb88ad9..c03d06c3e77b4ef50d15349ad96e8b43b6b0e95b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -188,6 +188,24 @@ class LiteTranslator {
+     return result;
+   }
+ 
++  // The value of a register, if translated code before has set it to a constant.
++  [[nodiscard]] std::optional<uint64_t> GetKnownConstant(uint8_t reg) const {
++    if (loop_head_ != nullptr || !gp_maintainer_.IsMapped(reg)) {
++      return std::nullopt;
++    }
++    return known_addresses_[gp_maintainer_.GetMapped(reg).GetPhysicalIndex()];
++  }
++
++  void SetConstant(uint8_t reg, uint64_t value) {
++    Register res = GetImm(value);
++    if (!success()) {
++      return;
++    }
++    known_addresses_[res.GetPhysicalIndex()] = value;
++    SetReg(reg, res);
++    FreeTempRegs();
++  }
++
+   void StoreMappedRegs() { StoreMappedRegs(ModifiedMappedRegs()); }
+ 
+   //
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h b/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
+index d14a45bd480e732b7393b37d29c310c105f06517..39ddc0d41559b8959e8a30281ea1cd9b2763384f 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
+@@ -100,6 +100,13 @@ class TableOfTables {
+     return &main_table_[split_key.high][split_key.low];
+   }
+ 
++  // Child tables remain stable until the table is destroyed.
++  [[nodiscard]] const std::atomic<T>* GetPointerIfAllocated(Key key) const {
++    SplitKey split_key(key, unused_key_bits_);
++    auto* child = main_table_[split_key.high].load(std::memory_order_acquire);
++    return child == default_table_ ? nullptr : &child[split_key.low];
++  }
++
+   [[nodiscard]] const std::atomic<std::atomic<T>*>* main_table() const { return main_table_; }
+ 
+   [[nodiscard]] size_t unused_key_bits() const { return unused_key_bits_; }
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index f9746048082faee83c5fc33b756999352452f72a..2de9e5593fa0dec6f8ebe1844d7d25b8b894ebc1 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -211,6 +211,10 @@ class TranslationCache {
+     return address_map_.Get(pc);
+   }
+ 
++  [[nodiscard]] const std::atomic<HostCodeAddr>* GetHostCodePtrIfAllocated(GuestAddr pc) const {
++    return address_map_.GetPointerIfAllocated(pc);
++  }
++
+   // Returns the host code to run for a pc for which GetHostCodePtr or
+   // PeekHostCode says kEntryExitGeneratedCode. Slow.
+   [[nodiscard]] HostCodeAddr GetHostCodeFromSharedSlot(GuestAddr pc) const;
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index 4671dd35eabc22f2113ae2d14c83abf34e25df9d..55a55743deb3a7b596edbc5a51cb738856213940 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -70,6 +70,7 @@ TEST(TranslationCacheTest, PeekUntranslatedDoesNotAllocate) {
+   auto* const default_child = main_table[0].load();
+   for (GuestAddr offset = 0; offset < 64; offset += 4) {
+     EXPECT_EQ(tc.PeekHostCode(kPc + offset), kEntryNotTranslated);
++    EXPECT_EQ(tc.GetHostCodePtrIfAllocated(kPc + offset), nullptr);
+     EXPECT_FALSE(tc.LookupGuestCodeEntryUnsafeForTesting(kPc + offset));
+   }
+   EXPECT_EQ(main_table[0].load(), default_child);
+@@ -79,6 +80,13 @@ TEST(TranslationCacheTest, PeekUntranslatedDoesNotAllocate) {
+   EXPECT_EQ(tc.GetHostCodePtr(kPc)->load(), kEntryNotTranslated);
+   EXPECT_NE(main_table[0].load(), default_child);
+   EXPECT_EQ(tc.PeekHostCode(kPc), kEntryNotTranslated);
++  const auto* slot = tc.GetHostCodePtrIfAllocated(kPc);
++  ASSERT_NE(slot, nullptr);
++  EXPECT_EQ(slot, tc.GetHostCodePtr(kPc));
++  ASSERT_TRUE(tc.SetStop(kPc));
++  EXPECT_EQ(slot->load(), kEntryStop);
++  tc.TestingClearStop(kPc);
++  EXPECT_EQ(slot->load(), kEntryNotTranslated);
+ }
+ 
+ TEST(TranslationCacheTest, PeekStop) {

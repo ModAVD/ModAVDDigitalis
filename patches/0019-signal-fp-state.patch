@@ -1,0 +1,389 @@
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 119ae66941e2ff4c595df4d219ce67d69f4bc333..3ebd59f6eb7e84757558ef5f9fa27af1b42abae7 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -9580,38 +9580,12 @@ class Interpreter {
+   friend void RunFmaSingle(ThreadState*, uint32_t);
+   friend void RunFpEstimate(ThreadState*, uint32_t);
+ 
+-  // Program host x86 MXCSR rounding mode + FTZ/DAZ from an ARM FPCR value.
+-  // FPSR exception-flag infrastructure: writing FPCR via MSR must
+-  // program MXCSR rounding mode + DAZ/FTZ. Called from the kFpcr MSR case.
+-  //
+-  //   ARM FPCR[23:22] RMode: 00=RNE, 01=RP(+inf), 10=RM(-inf), 11=RZ
+-  //   x86 MXCSR[14:13] RC:   00=RNE, 01=RD(-inf), 10=RU(+inf), 11=RZ
+-  //
+-  // The middle two encodings are swapped, so a 4-entry lookup table is the
+-  // clearest mapping. FZ -> FTZ+DAZ because ARM FZ flushes both inputs and
+-  // outputs, while x86 splits the two into separate bits. Exception masks
+-  // (MXCSR bits 7-12) are forced to 1 so host FP never raises SIGFPE; we
+-  // emulate exception flag reporting via emulated_fpsr instead. Other FPCR
+-  // fields (DN, AHP, IDE/IXE/.../IOE, FZ16) have no clean x86 analog.
++  // Writing FPCR via MSR must program the host's MXCSR, see HostMxcsrWithGuestFpcr.
+   static void ProgramHostMxcsrFromFpcr(uint32_t fpcr) {
+ #if defined(__x86_64__)
+     uint32_t mxcsr;
+     asm volatile("stmxcsr %0" : "=m"(mxcsr));
+-    // Clear RC (bits 13-14), FTZ (bit 15), DAZ (bit 6).
+-    mxcsr &= ~((0b11u << 13) | (1u << 15) | (1u << 6));
+-    // Force all exception masks set (bits 7-12) so host FP doesn't trap.
+-    mxcsr |= (0b111111u << 7);
+-    static constexpr uint8_t kArmRmodeToX86Rc[4] = {
+-        0b00,  // ARM RNE  -> x86 RNE
+-        0b10,  // ARM RP   -> x86 RU
+-        0b01,  // ARM RM   -> x86 RD
+-        0b11,  // ARM RZ   -> x86 RZ
+-    };
+-    uint32_t arm_rmode = (fpcr >> 22) & 0b11;
+-    mxcsr |= static_cast<uint32_t>(kArmRmodeToX86Rc[arm_rmode]) << 13;
+-    if (fpcr & (1u << 24)) {  // FPCR.FZ
+-      mxcsr |= (1u << 15) | (1u << 6);
+-    }
++    mxcsr = HostMxcsrWithGuestFpcr(mxcsr, fpcr);
+     asm volatile("ldmxcsr %0" : : "m"(mxcsr));
+ #else
+     (void)fpcr;
+diff --git a/guest_os_primitives/arm64/guest_context_arch.h b/guest_os_primitives/arm64/guest_context_arch.h
+index 060becce6ec4eee7f1586d0017eeaeab15a550f0..1bdff5b71cfad456e987cabde2da893ad2fe7153 100644
+--- a/guest_os_primitives/arm64/guest_context_arch.h
++++ b/guest_os_primitives/arm64/guest_context_arch.h
+@@ -18,6 +18,9 @@
+ #define BERBERIS_GUEST_OS_PRIMITIVES_ARM64_GUEST_CONTEXT_ARCH_H_
+ 
+ #include <signal.h>  // stack_t
++#if defined(__x86_64__)
++#include <xmmintrin.h>
++#endif
+ 
+ #include <cstdint>
+ #include <cstring>  // memcpy
+@@ -38,6 +41,11 @@ class GuestContext {
+   void Save(const CPUState* cpu) {
+     // Save everything.
+     cpu_ = *cpu;
++    // The arithmetic exception flags are still in MXCSR.
++    cpu_.emulated_fpsr |= GetHostFpsrFlags();
++#if defined(__x86_64__)
++    mxcsr_ = _mm_getcsr();
++#endif
+ 
+     // Save context.
+     memset(&ctx_, 0, sizeof(ctx_));
+@@ -67,9 +75,8 @@ class GuestContext {
+     // FPSR bit layout (ARM ARM C5.2.8): bits[31:27]=N,Z,C,V,QC; bit[7]=IDC;
+     // bit[4]=IXC; etc. Bionic-built handlers reading uc_mcontext FPSIMD see
+     // QC (saturation) — populated when SIMD ops saturate — as well as IDC
+-    // for the emulated input-denormal flag. The arithmetic exception bits are
+-    // still in MXCSR.
+-    fpsimd->fpsr = cpu->emulated_fpsr | GetHostFpsrFlags();
++    // for the emulated input-denormal flag.
++    fpsimd->fpsr = cpu_.emulated_fpsr;
+     fpsimd->fpcr = cpu->cached_fpcr;
+     static_assert(sizeof(cpu->v) == sizeof(fpsimd->vregs));
+     memcpy(fpsimd->vregs, cpu->v, sizeof(fpsimd->vregs));
+@@ -100,6 +107,20 @@ class GuestContext {
+       cpu->emulated_fpsr = fpsimd->fpsr;
+       cpu->cached_fpcr = fpsimd->fpcr;
+     }
++#if defined(__x86_64__)
++    // The handler had its own FP environment. Go back to the interrupted one and apply what the
++    // handler changed in the context. MXCSR need not match FPCR: host code may have been
++    // interrupted, too. Only the rounding mode and FZ of FPCR have a counterpart in it.
++    constexpr uint32_t kRmodeAndFz = 0b111u << 22;
++    uint32_t mxcsr = mxcsr_;
++    if ((cpu->cached_fpcr ^ cpu_.cached_fpcr) & kRmodeAndFz) {
++      mxcsr = HostMxcsrWithGuestFpcr(mxcsr, cpu->cached_fpcr);
++    }
++    if (cpu->emulated_fpsr != cpu_.emulated_fpsr) {
++      mxcsr &= ~_MM_EXCEPT_MASK;
++    }
++    _mm_setcsr(mxcsr);
++#endif
+   }
+ 
+   void* ptr() { return &ctx_; }
+@@ -180,6 +201,9 @@ class GuestContext {
+ 
+   Guest_ucontext ctx_;
+   CPUState cpu_;
++#if defined(__x86_64__)
++  uint32_t mxcsr_;
++#endif
+ };
+ 
+ }  // namespace berberis
+diff --git a/guest_os_primitives/arm64/guest_signal_fp_env_test.cc b/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
+index ae652dc7528860649fcb72b8d1e4f141f9a7e86f..3bdf658bffc3e4aa22f6ebe986bdf689bd59c4d4 100644
+--- a/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
++++ b/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
+@@ -8,6 +8,7 @@
+ #include <sys/wait.h>
+ #include <time.h>
+ #include <unistd.h>
++#include <xmmintrin.h>
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -33,6 +34,10 @@ struct Result {
+   uint64_t fpsr;           // MRS in the handler.
+   uint64_t ucontext_fpsr;  // In fpsimd_context.
+   uint64_t two_thirds;     // Computed in the handler.
++  uint64_t restored_fpsr;
++  uint64_t restored_fpcr;
++  uint64_t restored_two_thirds;
++  uint64_t restored_after_fdiv_fpsr;
+ };
+ 
+ // The signal is delivered inside a syscall, so the guest handler runs on top of the host's.
+@@ -50,6 +55,9 @@ TEST(GuestSignalFpEnv, HandlerInheritsFpcrAndFpsr) {
+         0x1e211800,  // fdiv s0, s0, s1
+         0x1e26000a,  // fmov w10, s0
+         0xf9000aaa,  // str x10, [x21, #16]
++        0xb901d85f,  // str wzr, [x2, #472] (clear restored FPSR)
++        0x52a0080a,  // mov w10, #0x400000 (round toward +infinity)
++        0xb901dc4a,  // str w10, [x2, #476] (restore FPCR)
+         0xd65f03c0,  // ret
+     };
+     static const uint32_t code[] = {
+@@ -66,7 +74,18 @@ TEST(GuestSignalFpEnv, HandlerInheritsFpcrAndFpsr) {
+         0x1e211800,  // fdiv s0, s0, s1
+         0xd2801068,  // mov x8, #131 (tgkill)
+         0xd4000001,  // svc #0
++        0xd53b442a,  // mrs x10, fpsr
++        0xd53b440b,  // mrs x11, fpcr
++        0xa901aeaa,  // stp x10, x11, [x21, #24]
++        0x1e201000,  // fmov s0, #2.0
++        0x1e211001,  // fmov s1, #3.0
++        0x1e211800,  // fdiv s0, s0, s1
++        0x1e26000a,  // fmov w10, s0
++        0xf90016aa,  // str x10, [x21, #40]
++        0xd53b442a,  // mrs x10, fpsr
++        0xf9001aaa,  // str x10, [x21, #48]
+         0xd51b441f,  // msr fpcr, xzr
++        0xd51b443f,  // msr fpsr, xzr
+         0xa8c157fe,  // ldp x30, x21, [sp], #16
+         0xd65f03c0,  // ret
+     };
+@@ -90,6 +109,10 @@ TEST(GuestSignalFpEnv, HandlerInheritsFpcrAndFpsr) {
+   EXPECT_EQ(result.fpsr, 2u);  // DZC
+   EXPECT_EQ(result.ucontext_fpsr, 2u);
+   EXPECT_EQ(result.two_thirds, 0x3f2aaaaau);  // Rounded to nearest it ends in b.
++  EXPECT_EQ(result.restored_fpsr, 0u);  // Handler explicitly cleared saved FPSR.
++  EXPECT_EQ(result.restored_fpcr, 0x400000u);
++  EXPECT_EQ(result.restored_two_thirds, 0x3f2aaaabu);  // New rounding applies to FP hardware.
++  EXPECT_EQ(result.restored_after_fdiv_fpsr, 0x10u);  // Only IXC, not old DZC.
+ }
+ 
+ // The signal arrives in translated code, which handles it at the next loop iteration.
+@@ -155,6 +178,66 @@ TEST(GuestSignalFpEnv, InterruptedCodeKeepsItsFpcr) {
+   EXPECT_EQ(shared.fpcr, 0u);
+ }
+ 
++// The signal arrives in host code, on a thread that runs no guest code but the handler.
++TEST(GuestSignalFpEnv, InterruptedHostCodeKeepsItsMxcsr) {
++  static constexpr uint32_t kMxcsr =
++      _MM_MASK_MASK | _MM_ROUND_DOWN | _MM_FLUSH_ZERO_ON | _MM_EXCEPT_DIV_ZERO;
++  struct Mxcsr {
++    uint32_t unchanged;
++    uint32_t changed;
++    uint32_t default_nan;
++  };
++  Mxcsr mxcsr{};
++  auto body = [](void* arg) -> void* {
++    InitBerberis();
++    alignas(8) static const uint32_t handler[] = {
++        0x52a01803,  // mov w3, #0xc00000
++        0xd51b4403,  // msr fpcr, x3 (round toward zero)
++        0x1e201000,  // fmov s0, #2.0
++        0x1e211001,  // fmov s1, #3.0
++        0x1e211800,  // fdiv s0, s0, s1
++        0xd65f03c0,  // ret
++    };
++    alignas(8) static const uint32_t changing_handler[] = {
++        0x52a0080a,  // mov w10, #0x400000 (round toward +infinity)
++        0xb901dc4a,  // str w10, [x2, #476] (fpsimd_context.fpcr)
++        0xd65f03c0,  // ret
++    };
++    alignas(8) static const uint32_t default_nan_handler[] = {
++        0xb941dc4a,  // ldr w10, [x2, #476] (fpsimd_context.fpcr)
++        0x3207014a,  // orr w10, w10, #0x2000000 (DN, which MXCSR does not have)
++        0xb901dc4a,  // str w10, [x2, #476]
++        0xd65f03c0,  // ret
++    };
++    auto run = [](const uint32_t* handler, size_t size) {
++      GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(handler), size);
++      Guest_sigaction action{}, old_action{};
++      action.guest_sa_sigaction = ToGuestAddr(handler);
++      action.sa_flags = SA_SIGINFO;
++      int error = 0;
++      EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error));
++      const uint32_t saved = _mm_getcsr();
++      _mm_setcsr(kMxcsr);
++      syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), SIGUSR1);
++      const uint32_t mxcsr = _mm_getcsr();
++      _mm_setcsr(saved);
++      EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &old_action, nullptr, &error));
++      return mxcsr;
++    };
++    *static_cast<Mxcsr*>(arg) = {.unchanged = run(handler, sizeof(handler)),
++                                 .changed = run(changing_handler, sizeof(changing_handler)),
++                                 .default_nan =
++                                     run(default_nan_handler, sizeof(default_nan_handler))};
++    return nullptr;
++  };
++  pthread_t thread;
++  ASSERT_EQ(0, pthread_create(&thread, nullptr, body, &mxcsr));
++  ASSERT_EQ(0, pthread_join(thread, nullptr));
++  EXPECT_EQ(mxcsr.unchanged, kMxcsr);
++  EXPECT_EQ(mxcsr.changed, _MM_MASK_MASK | _MM_ROUND_UP | _MM_EXCEPT_DIV_ZERO);
++  EXPECT_EQ(mxcsr.default_nan, kMxcsr);
++}
++
+ // A signal may arrive while this thread changes the table of signal actions.
+ TEST(GuestSignalAction, SetHandlerWhileSignalsArrive) {
+   auto run = [] {
+diff --git a/guest_os_primitives/arm64/ucontext_layout_test.cc b/guest_os_primitives/arm64/ucontext_layout_test.cc
+index 7bbed978ac7a4920656b0d967011b7ef513a9258..0354c485a37c83a286f7f4b4e6340524a7510b44 100644
+--- a/guest_os_primitives/arm64/ucontext_layout_test.cc
++++ b/guest_os_primitives/arm64/ucontext_layout_test.cc
+@@ -29,6 +29,8 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <xmmintrin.h>
++
+ #include <cstdint>
+ #include <cstring>
+ 
+@@ -156,12 +158,20 @@ TEST(UContextLayout, RestoreRoundTrip) {
+   CPUState orig{};
+   FillCpuState(&orig);
+ 
++  // Host code may have been interrupted in a mode that is not the one of FPCR.
++  const uint32_t test_mxcsr = _mm_getcsr();
++  constexpr uint32_t kMxcsr = _MM_MASK_MASK | _MM_ROUND_UP | _MM_EXCEPT_INEXACT;
++  _mm_setcsr(kMxcsr);
+   ctx.Save(&orig);
+ 
+   CPUState restored{};
+   // Pre-poison to ensure Restore writes everything we care about.
+   std::memset(&restored, 0x5A, sizeof(restored));
++  _mm_setcsr(_MM_MASK_MASK | _MM_ROUND_DOWN | _MM_EXCEPT_DIV_ZERO);
+   ctx.Restore(&restored);
++  const uint32_t mxcsr = _mm_getcsr();
++  _mm_setcsr(test_mxcsr);
++  EXPECT_EQ(mxcsr, kMxcsr);
+ 
+   for (size_t i = 0; i < 31; ++i) {
+     EXPECT_EQ(restored.x[i], orig.x[i]) << "x[" << i << "] round-trip";
+@@ -170,7 +180,7 @@ TEST(UContextLayout, RestoreRoundTrip) {
+   EXPECT_EQ(restored.insn_addr, orig.insn_addr);
+   EXPECT_EQ(restored.flags, orig.flags);
+   // Save adds the exception flags that are still in the host's status register.
+-  EXPECT_EQ(restored.emulated_fpsr, orig.emulated_fpsr | GetHostFpsrFlags()) << "fpsr round-trip";
++  EXPECT_EQ(restored.emulated_fpsr, orig.emulated_fpsr | 1u << 4) << "fpsr round-trip";
+   EXPECT_EQ(restored.cached_fpcr, orig.cached_fpcr) << "fpcr round-trip";
+   for (size_t i = 0; i < 32; ++i) {
+     EXPECT_EQ(restored.v[i], orig.v[i]) << "v[" << i << "] round-trip";
+@@ -185,6 +195,8 @@ TEST(UContextLayout, RestoreHonorsHandlerWritesToReserved) {
+   GuestContext ctx;
+   CPUState orig{};
+   FillCpuState(&orig);
++  const uint32_t test_mxcsr = _mm_getcsr();
++  _mm_setcsr(_MM_MASK_MASK | _MM_ROUND_UP | _MM_EXCEPT_INEXACT);
+   ctx.Save(&orig);
+ 
+   uint8_t* base = static_cast<uint8_t*>(ctx.ptr());
+@@ -205,6 +217,9 @@ TEST(UContextLayout, RestoreHonorsHandlerWritesToReserved) {
+ 
+   CPUState restored{};
+   ctx.Restore(&restored);
++  const uint32_t mxcsr = _mm_getcsr();
++  _mm_setcsr(test_mxcsr);
++  EXPECT_EQ(mxcsr, _MM_MASK_MASK | 0x8040u) << "FZ is FTZ and DAZ, FPSR has all flags";
+ 
+   for (size_t i = 0; i < 32; ++i) {
+     const __uint128_t expected =
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index a4d8ac2f69f77c6b2030ebc5f2f1fefb309d335a..834f3898c65d30c191aa8da6f2efdb417619c6a1 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -36,6 +36,7 @@
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/forever_alloc.h"
++#include "berberis/base/host_signal.h"
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_signal.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+@@ -182,11 +183,21 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
+     // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+     // The kernel starts a host handler with a default MXCSR, but an Arm one with the FPCR and FPSR
+-    // of the interrupted code. sigreturn restores MXCSR.
++    // of the interrupted code.
+     _mm_setcsr(ucontext->uc_mcontext.fpregs->mxcsr);
+ #endif
+     // endregion
+     thread->ProcessAndDisablePendingSignals();
++    // region digitalis
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
++    // sigreturn sets MXCSR and the signal mask. The handler may have changed FPCR or FPSR, see
++    // GuestContext::Restore. So may the handler of another signal, until they are blocked.
++    HostSigset mask;
++    HostSigfillset(&mask);
++    RTSigprocmaskSyscallOrDie(SIG_BLOCK, &mask, nullptr);
++    ucontext->uc_mcontext.fpregs->mxcsr = _mm_getcsr();
++#endif
++    // endregion
+     if (attached) {
+       DetachCurrentThread();
+     }
+diff --git a/guest_os_primitives/guest_signal_handling_arch.cc b/guest_os_primitives/guest_signal_handling_arch.cc
+index bc816cd70d6c5255fc017edd66755b310df7cc09..10e853db847dc16eef732ee9cd177161ed0d7bfe 100644
+--- a/guest_os_primitives/guest_signal_handling_arch.cc
++++ b/guest_os_primitives/guest_signal_handling_arch.cc
+@@ -149,17 +149,6 @@ void ProcessGuestSignal(GuestThread* thread, const Guest_sigaction* sa, Guest_si
+   // endregion
+   // Restore state from ucontext, it may be updated by the handler.
+   ctx.Restore(&state->cpu);
+-  // region digitalis
+-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+-  // MXCSR holds the FPCR mode and new FPSR flags of the handler. Go back to the mode of the
+-  // restored FPCR (RMode counts up and down the other way round, FZ is FTZ and DAZ) and no flags:
+-  // Save() moved the older ones to FPSR.
+-  const uint32_t fpcr = state->cpu.cached_fpcr;
+-  const uint32_t mxcsr = 0x1F80 | (fpcr >> 22 & 1) << 14 | (fpcr >> 23 & 1) << 13 |
+-                         ((fpcr >> 24 & 1) ? 0x8040 : 0);
+-  asm volatile("ldmxcsr %0" : : "m"(mxcsr));
+-#endif
+-  // endregion
+ }
+ 
+ }  // namespace berberis
+diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+index 6ef7bf8d9b39a7a6e36eee297d1279721ca672fd..e1661173dff14f99dac1321563c461b9258a8a8c 100644
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -144,6 +144,21 @@ inline uint32_t GetHostFpsrFlags() {
+ #endif
+ }
+ 
++// mxcsr with the rounding mode and flushing of an FPCR value.
++//
++//   FPCR[23:22] RMode: 00=RNE, 01=RP(+inf), 10=RM(-inf), 11=RZ
++//   MXCSR[14:13] RC:   00=RNE, 01=RD(-inf), 10=RU(+inf), 11=RZ
++//
++// FZ flushes both inputs and outputs: DAZ and FTZ. The other fields (DN, AHP,
++// the trap enables, FZ16) have no counterpart. All host exceptions stay masked,
++// so that FP instructions never raise SIGFPE.
++inline constexpr uint32_t HostMxcsrWithGuestFpcr(uint32_t mxcsr, uint32_t fpcr) {
++  constexpr uint32_t kMasks = 0b111111u << 7, kFtzDaz = 1u << 15 | 1u << 6;
++  mxcsr = (mxcsr & ~(0b11u << 13 | kFtzDaz)) | kMasks;
++  mxcsr |= (fpcr >> 22 & 1) << 14 | (fpcr >> 23 & 1) << 13;
++  return fpcr >> 24 & 1 ? mxcsr | kFtzDaz : mxcsr;
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_GUEST_STATE_GUEST_STATE_ARCH_H_

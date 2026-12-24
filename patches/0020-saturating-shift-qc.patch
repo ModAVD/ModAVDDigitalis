@@ -1,0 +1,1170 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 4de25641d046626b5718fb714cd77ca2c3ba5f8b..396edee701597bc4bff0a8134ceaf4d9448c0d17 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -7212,6 +7212,15 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitSqdmulhVec(FpRegi
+   return xp_lo;
+ }
+ 
++void HeavyOptimizerFrontend::EmitOrFpsrQc(Register bits) {
++  const x86_64::MemoryOperand fpsr_slot{.base = x86_64::kMachineRegRBP,
++                                        .disp = offsetof(ThreadState, cpu.emulated_fpsr)};
++  Register qc = std::get<0>(GenInPlace<x86_64::AndlRegImm>(bits, int32_t{1 << 27}));
++  Register fpsr = std::get<0>(Gen<x86_64::MovlRegOp>(fpsr_slot));
++  fpsr = std::get<0>(GenInPlace<x86_64::OrlRegReg>(fpsr, qc));
++  GenRaw<x86_64::MovlOpReg>(fpsr_slot, fpsr);
++}
++
+ // ARM FMAX/FMIN/FMAXNM/FMINNM per FP32/FP64 lane. x86 MINP{S,D}/MAXP{S,D}
+ // return their second operand when either input is NaN or both are zeros of
+ // either sign, while ARM orders -0 below +0 and FMAXNM/FMINNM return the
+@@ -8071,56 +8080,174 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+   // built with the PCMPEQD-self ; PSRLD/PSRLQ 1 idiom. FP16 (needs an F16C
+   // round-trip absent from the backend Gen inputs) bails to lite; the decoder
+   // already rejects the reserved sz=1&&!Q (.1D) shape.
+-  // SSHL / USHL (vector, 16-, 32- and 64-bit lanes). Per-lane variable shift: the
+-  // amount is the signed low BYTE of each Vm lane, left when non-negative,
+-  // plain (non-rounding) right when negative -- arithmetic for SSHL, logical
+-  // for USHL. The bail histogram over real apps put USHL.2D at the top of the
+-  // actionable list (Chromium's V8/Blink emit it heavily), so unlike the
+-  // rounding variants below this block covers the 64-bit lanes too.
++  // SSHL / USHL and their rounding (R) and saturating (Q) forms, vector. The
++  // count is the signed low BYTE of each Vm lane, left when non-negative,
++  // right when negative -- arithmetic for the signed forms, logical for the
++  // unsigned ones. Rounding only concerns right shifts, saturation (and
++  // FPSR.QC) only left ones.
+   //
+   // 32-bit lanes use VPSLLVD/VPSRLVD/VPSRAVD directly; their >= 32 count
+   // behaviour (zero for the logical forms, sign-fill for VPSRAVD, which
+-  // saturates the count to 31) matches ARM exactly. 64-bit lanes use
+-  // VPSLLVQ/VPSRLVQ, with two SSE tricks where AVX2 has no instruction:
++  // saturates the count to 31) matches ARM exactly. Narrower lanes are done in
++  // two or four rounds, each extending one lane to its dword: a dword shift of
++  // an extended lane gives the ARM result in its low bits for every count.
++  // 64-bit lanes use VPSLLVQ/VPSRLVQ, with two SSE tricks where AVX2 has no
++  // instruction:
+   //   * pack the low dwords before sign-extending their low bytes to qwords;
+-  //   * SSHL's arithmetic right shift has no VPSRAVQ below AVX-512, so
+-  //     sar(v, s) = ((v ^ m) >>logical s) ^ m with m = (v < 0 ? ~0 : 0) from
+-  //     PCMPGTQ -- for s >= 64 the logical shift gives 0 and the XOR restores
+-  //     the sign fill, exactly ARM's semantics.
+-  // 16-bit lanes reuse the dword arm twice: the low halfwords, extended to
+-  // dwords (zero for USHL, sign for SSHL) with their own sext8 counts, and the
+-  // high halfwords likewise; a dword shift of an extended halfword gives the
+-  // ARM halfword result in its low 16 bits for every count (left counts >= 16
+-  // clear it; logical rights of a zero-extended value and VPSRAVD's sign fill
+-  // of a sign-extended one match ARM's 16-bit right shifts), and the two
+-  // halves are merged back. 8-bit lanes have no such cheap split and bail.
+-  if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSshl ||
+-      args.opcode == Decoder::AdvSimdThreeSameOpcode::kUshl) {
++  //   * there is no VPSRAVQ below AVX-512, so sar(v, s) = ((v ^ m) >>logical s)
++  //     ^ m with m = (v < 0 ? ~0 : 0) from PCMPGTQ -- for s >= 64 the logical
++  //     shift gives 0 and the XOR restores the sign fill, exactly ARM's
++  //     semantics.
++  //
++  // Rounding: with t = a >> (s - 1), (a + (1 << (s - 1))) >> s is t - (t >> 1),
++  // which cannot overflow, and s - 1 is ~count. Both a count too large and the
++  // unused count of a left shift leave t = 0 or t = -1, which give zero.
++  using ThreeSameOp = Decoder::AdvSimdThreeSameOpcode;
++  const bool is_saturating_shift =
++      args.opcode == ThreeSameOp::kSqshl || args.opcode == ThreeSameOp::kUqshl ||
++      args.opcode == ThreeSameOp::kSqrshl || args.opcode == ThreeSameOp::kUqrshl;
++  const bool is_rounding_shift =
++      args.opcode == ThreeSameOp::kSrshl || args.opcode == ThreeSameOp::kUrshl ||
++      args.opcode == ThreeSameOp::kSqrshl || args.opcode == ThreeSameOp::kUqrshl;
++  if (is_saturating_shift || is_rounding_shift || args.opcode == ThreeSameOp::kSshl ||
++      args.opcode == ThreeSameOp::kUshl) {
+     const bool is_64bit = (args.size == 0b11);
+-    if (args.size == 0b00 || !host_platform::kHasAVX2) {
++    // .1D is ARM-reserved. Saturating .2D stays with lite.
++    if (!host_platform::kHasAVX2 || (is_64bit && (!args.q || is_saturating_shift))) {
+       UndefinedReturningVoid();
+       return;
+     }
+-    if (is_64bit && !args.q) {
+-      UndefinedReturningVoid();  // .1D is ARM-reserved.
+-      return;
+-    }
+-    const bool is_signed = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSshl);
++    const bool is_signed =
++        args.opcode == ThreeSameOp::kSshl || args.opcode == ThreeSameOp::kSrshl ||
++        args.opcode == ThreeSameOp::kSqshl || args.opcode == ThreeSameOp::kSqrshl;
+ 
+     FpRegister xa = AllocTempSimdReg();
+     FpRegister xsh = AllocTempSimdReg();
+     builder_.GenGetSimd<16>(xa.machine_reg(), vn_off);
+     builder_.GenGetSimd<16>(xsh.machine_reg(), vm_off);
+ 
+-    // Per-dword variable shift of xa by the signed counts in xsh (already
+-    // sign-extended to dwords).
+-    auto shift_dwords = [&](FpRegister xv, FpRegister xcount) {
++    if (is_64bit) {
++      // Select dwords 0 and 2, then sign-extend just the count byte.
++      GenRaw<x86_64::PshufdXRegXRegImm>(
++          xsh.machine_reg(), xsh.machine_reg(), static_cast<int8_t>(0x88));
++      GenRaw<x86_64::PslldXRegImm>(xsh.machine_reg(), int8_t{24});
++      GenRaw<x86_64::PsradXRegImm>(xsh.machine_reg(), int8_t{24});
++      GenRaw<x86_64::PmovsxdqXRegXReg>(xsh.machine_reg(), xsh.machine_reg());
++
++      FpRegister xleft = AllocTempSimdReg();
++      GenRaw<x86_64::VpsllvqXRegXRegXReg>(xleft.machine_reg(), xa.machine_reg(), xsh.machine_reg());
++
++      FpRegister xm = no_fp_register;
++      if (is_signed) {
++        xm = AllocZeroedSimdReg();
++        GenRaw<x86_64::PcmpgtqXRegXReg>(xm.machine_reg(), xa.machine_reg());
++        GenRaw<x86_64::PxorXRegXReg>(xa.machine_reg(), xm.machine_reg());
++      }
++      FpRegister xright = AllocTempSimdReg();
++      if (is_rounding_shift) {
++        FpRegister xs = AllocOnesSimdReg();
++        GenRaw<x86_64::PxorXRegXReg>(xs.machine_reg(), xsh.machine_reg());
++        GenRaw<x86_64::VpsrlvqXRegXRegXReg>(
++            xright.machine_reg(), xa.machine_reg(), xs.machine_reg());
++        FpRegister xhalf = AllocTempSimdReg();
++        GenRaw<x86_64::MovdqaXRegXReg>(xhalf.machine_reg(), xright.machine_reg());
++        GenRaw<x86_64::PsrlqXRegImm>(xhalf.machine_reg(), int8_t{1});
++        GenRaw<x86_64::PsubqXRegXReg>(xright.machine_reg(), xhalf.machine_reg());
++        if (is_signed) {
++          // For t = ~u, t - (t >> 1) is -(u - (u >> 1)).
++          GenRaw<x86_64::PxorXRegXReg>(xright.machine_reg(), xm.machine_reg());
++          GenRaw<x86_64::PsubqXRegXReg>(xright.machine_reg(), xm.machine_reg());
++        }
++      } else {
++        FpRegister xs = AllocZeroedSimdReg();
++        GenRaw<x86_64::PsubqXRegXReg>(xs.machine_reg(), xsh.machine_reg());
++        GenRaw<x86_64::VpsrlvqXRegXRegXReg>(
++            xright.machine_reg(), xa.machine_reg(), xs.machine_reg());
++        if (is_signed) {
++          GenRaw<x86_64::PxorXRegXReg>(xright.machine_reg(), xm.machine_reg());
++          // Sign restoration also fills inactive lanes. Retain negative counts only.
++          FpRegister neg = AllocZeroedSimdReg();
++          GenRaw<x86_64::PcmpgtqXRegXReg>(neg.machine_reg(), xsh.machine_reg());
++          GenRaw<x86_64::PandXRegXReg>(xright.machine_reg(), neg.machine_reg());
++        }
++      }
++      GenRaw<x86_64::PorXRegXReg>(xleft.machine_reg(), xright.machine_reg());
++      SetVRegFull(args.rd, xleft, /*q=*/true);
++      return;
++    }
++
++    const int lane_bits = 8 << args.size;
++    const auto expand = static_cast<int8_t>(32 - lane_bits);
++    // All-ones in the dwords without a saturated lane.
++    FpRegister xexact = no_fp_register;
++
++    // Left shift of xv that saturates to the limits of the lane.
++    auto saturating_left = [&](FpRegister xv, FpRegister xcount, bool is_first) {
++      // At the top of its dword the lane loses bits just when it does not
++      // survive the way back.
++      FpRegister xtop = xv;
++      if (expand != 0) {
++        xtop = AllocTempSimdReg();
++        GenRaw<x86_64::MovdqaXRegXReg>(xtop.machine_reg(), xv.machine_reg());
++        GenRaw<x86_64::PslldXRegImm>(xtop.machine_reg(), expand);
++      }
+       FpRegister xleft = AllocTempSimdReg();
+       GenRaw<x86_64::VpsllvdXRegXRegXReg>(
+-          xleft.machine_reg(), xv.machine_reg(), xcount.machine_reg());
++          xleft.machine_reg(), xtop.machine_reg(), xcount.machine_reg());
++      FpRegister xok = AllocTempSimdReg();
++      FpRegister xsat = AllocOnesSimdReg();
++      if (is_signed) {
++        GenRaw<x86_64::VpsravdXRegXRegXReg>(
++            xok.machine_reg(), xleft.machine_reg(), xcount.machine_reg());
++        FpRegister sign = AllocTempSimdReg();
++        GenRaw<x86_64::MovdqaXRegXReg>(sign.machine_reg(), xtop.machine_reg());
++        GenRaw<x86_64::PsradXRegImm>(sign.machine_reg(), int8_t{31});
++        GenRaw<x86_64::PsrldXRegImm>(xsat.machine_reg(), int8_t{1});
++        GenRaw<x86_64::PxorXRegXReg>(xsat.machine_reg(), sign.machine_reg());
++      } else {
++        GenRaw<x86_64::VpsrlvdXRegXRegXReg>(
++            xok.machine_reg(), xleft.machine_reg(), xcount.machine_reg());
++      }
++      GenRaw<x86_64::PcmpeqdXRegXReg>(xok.machine_reg(), xtop.machine_reg());
++      // A right shift does not saturate. Its xleft is zero.
++      FpRegister neg = AllocZeroedSimdReg();
++      GenRaw<x86_64::PcmpgtdXRegXReg>(neg.machine_reg(), xcount.machine_reg());
++      GenRaw<x86_64::PorXRegXReg>(xok.machine_reg(), neg.machine_reg());
++
++      GenRaw<x86_64::PandXRegXReg>(xleft.machine_reg(), xok.machine_reg());
++      FpRegister xlimit = AllocTempSimdReg();
++      GenRaw<x86_64::MovdqaXRegXReg>(xlimit.machine_reg(), xok.machine_reg());
++      GenRaw<x86_64::PandnXRegXReg>(xlimit.machine_reg(), xsat.machine_reg());
++      GenRaw<x86_64::PorXRegXReg>(xleft.machine_reg(), xlimit.machine_reg());
++      if (expand != 0) {
++        GenRaw<x86_64::PsrldXRegImm>(xleft.machine_reg(), expand);
++      }
++      if (is_first) {
++        xexact = xok;
++      } else {
++        GenRaw<x86_64::PandXRegXReg>(xexact.machine_reg(), xok.machine_reg());
++      }
++      return xleft;
++    };
++
++    // Per-dword variable shift of xv by the signed counts in xcount (already
++    // sign-extended to dwords).
++    auto shift_dwords = [&](FpRegister xv, FpRegister xcount, bool is_first) {
++      FpRegister xleft;
++      if (is_saturating_shift) {
++        xleft = saturating_left(xv, xcount, is_first);
++      } else {
++        xleft = AllocTempSimdReg();
++        GenRaw<x86_64::VpsllvdXRegXRegXReg>(
++            xleft.machine_reg(), xv.machine_reg(), xcount.machine_reg());
++      }
+ 
+-      FpRegister xs = AllocZeroedSimdReg();
+-      GenRaw<x86_64::PsubdXRegXReg>(xs.machine_reg(), xcount.machine_reg());
++      FpRegister xs = is_rounding_shift ? AllocOnesSimdReg() : AllocZeroedSimdReg();
++      if (is_rounding_shift) {
++        GenRaw<x86_64::PxorXRegXReg>(xs.machine_reg(), xcount.machine_reg());
++      } else {
++        GenRaw<x86_64::PsubdXRegXReg>(xs.machine_reg(), xcount.machine_reg());
++      }
+       FpRegister xright = AllocTempSimdReg();
+       if (is_signed) {
+         GenRaw<x86_64::VpsravdXRegXRegXReg>(
+@@ -8129,12 +8256,20 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+         GenRaw<x86_64::VpsrlvdXRegXRegXReg>(
+             xright.machine_reg(), xv.machine_reg(), xs.machine_reg());
+       }
+-
+-      // A negative count is out of range for a logical shift, so the
+-      // inactive direction already contributes zero. For count zero both
+-      // directions return the input and OR is idempotent. Only arithmetic
+-      // right shift needs a mask, since an oversized count broadcasts sign.
+-      if (is_signed) {
++      if (is_rounding_shift) {
++        FpRegister xhalf = AllocTempSimdReg();
++        GenRaw<x86_64::MovdqaXRegXReg>(xhalf.machine_reg(), xright.machine_reg());
++        if (is_signed) {
++          GenRaw<x86_64::PsradXRegImm>(xhalf.machine_reg(), int8_t{1});
++        } else {
++          GenRaw<x86_64::PsrldXRegImm>(xhalf.machine_reg(), int8_t{1});
++        }
++        GenRaw<x86_64::PsubdXRegXReg>(xright.machine_reg(), xhalf.machine_reg());
++      } else if (is_signed) {
++        // A negative count is out of range for a logical shift, so the
++        // inactive direction already contributes zero. For count zero both
++        // directions return the input and OR is idempotent. Only arithmetic
++        // right shift needs a mask, since an oversized count broadcasts sign.
+         FpRegister neg = AllocZeroedSimdReg();
+         GenRaw<x86_64::PcmpgtdXRegXReg>(neg.machine_reg(), xcount.machine_reg());
+         GenRaw<x86_64::PandXRegXReg>(xright.machine_reg(), neg.machine_reg());
+@@ -8143,186 +8278,55 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+       return xleft;
+     };
+ 
+-    if (args.size == 0b10) {
+-      // shift = sext8(Vm.lane[7:0]) per dword.
+-      GenRaw<x86_64::PslldXRegImm>(xsh.machine_reg(), int8_t{24});
+-      GenRaw<x86_64::PsradXRegImm>(xsh.machine_reg(), int8_t{24});
+-      SetVRegFull(args.rd, shift_dwords(xa, xsh), args.q);
+-      return;
+-    }
++    auto shift_left_by_imm = [&](FpRegister x, int count) {
++      if (count != 0) GenRaw<x86_64::PslldXRegImm>(x.machine_reg(), static_cast<int8_t>(count));
++    };
++    FpRegister xres = no_fp_register;
++    for (int lane = 0; lane < 32; lane += lane_bits) {
++      // xv = the lane extended to a dword, xcount = its count byte.
++      FpRegister xv = xa;
++      FpRegister xcount = xsh;
++      if (lane + lane_bits < 32) {
++        xv = AllocTempSimdReg();
++        xcount = AllocTempSimdReg();
++        GenRaw<x86_64::MovdqaXRegXReg>(xv.machine_reg(), xa.machine_reg());
++        GenRaw<x86_64::MovdqaXRegXReg>(xcount.machine_reg(), xsh.machine_reg());
++      }
++      shift_left_by_imm(xv, expand - lane);
++      shift_left_by_imm(xcount, 24 - lane);
++      if (expand != 0) {
++        if (is_signed) {
++          GenRaw<x86_64::PsradXRegImm>(xv.machine_reg(), expand);
++        } else {
++          GenRaw<x86_64::PsrldXRegImm>(xv.machine_reg(), expand);
++        }
++      }
++      GenRaw<x86_64::PsradXRegImm>(xcount.machine_reg(), int8_t{24});
+ 
+-    if (args.size == 0b01) {
+-      // Low halfwords: value extended from bits [15:0], count sext8 of bits [7:0].
+-      FpRegister xlo = AllocTempSimdReg();
+-      GenRaw<x86_64::MovdqaXRegXReg>(xlo.machine_reg(), xa.machine_reg());
+-      GenRaw<x86_64::PslldXRegImm>(xlo.machine_reg(), int8_t{16});
+-      FpRegister xclo = AllocTempSimdReg();
+-      GenRaw<x86_64::MovdqaXRegXReg>(xclo.machine_reg(), xsh.machine_reg());
+-      GenRaw<x86_64::PslldXRegImm>(xclo.machine_reg(), int8_t{24});
+-      GenRaw<x86_64::PsradXRegImm>(xclo.machine_reg(), int8_t{24});
+-      // High halfwords: value extended from bits [31:16], count sext8 of bits [23:16].
+-      FpRegister xhi = AllocTempSimdReg();
+-      GenRaw<x86_64::MovdqaXRegXReg>(xhi.machine_reg(), xa.machine_reg());
+-      GenRaw<x86_64::PslldXRegImm>(xsh.machine_reg(), int8_t{8});
+-      GenRaw<x86_64::PsradXRegImm>(xsh.machine_reg(), int8_t{24});
+-      if (is_signed) {
+-        GenRaw<x86_64::PsradXRegImm>(xlo.machine_reg(), int8_t{16});
+-        GenRaw<x86_64::PsradXRegImm>(xhi.machine_reg(), int8_t{16});
++      // Only the low bits are the lane's result. Move them into its place.
++      FpRegister xlane = shift_dwords(xv, xcount, /*is_first=*/lane == 0);
++      shift_left_by_imm(xlane, expand);
++      if (expand - lane != 0) {
++        GenRaw<x86_64::PsrldXRegImm>(xlane.machine_reg(), static_cast<int8_t>(expand - lane));
++      }
++      if (lane == 0) {
++        xres = xlane;
+       } else {
+-        GenRaw<x86_64::PsrldXRegImm>(xlo.machine_reg(), int8_t{16});
+-        GenRaw<x86_64::PsrldXRegImm>(xhi.machine_reg(), int8_t{16});
+-      }
+-      FpRegister xrlo = shift_dwords(xlo, xclo);
+-      FpRegister xrhi = shift_dwords(xhi, xsh);
+-      // Merge: low 16 bits of each dword result into their halfword slots.
+-      GenRaw<x86_64::PslldXRegImm>(xrlo.machine_reg(), int8_t{16});
+-      GenRaw<x86_64::PsrldXRegImm>(xrlo.machine_reg(), int8_t{16});
+-      GenRaw<x86_64::PslldXRegImm>(xrhi.machine_reg(), int8_t{16});
+-      GenRaw<x86_64::PorXRegXReg>(xrlo.machine_reg(), xrhi.machine_reg());
+-      SetVRegFull(args.rd, xrlo, args.q);
+-      return;
+-    }
+-
+-    // Select dwords 0 and 2, then sign-extend just the count byte.
+-    GenRaw<x86_64::PshufdXRegXRegImm>(
+-        xsh.machine_reg(), xsh.machine_reg(), static_cast<int8_t>(0x88));
+-    GenRaw<x86_64::PslldXRegImm>(xsh.machine_reg(), int8_t{24});
+-    GenRaw<x86_64::PsradXRegImm>(xsh.machine_reg(), int8_t{24});
+-    GenRaw<x86_64::PmovsxdqXRegXReg>(xsh.machine_reg(), xsh.machine_reg());
+-
+-    FpRegister xleft = AllocTempSimdReg();
+-    GenRaw<x86_64::VpsllvqXRegXRegXReg>(xleft.machine_reg(), xa.machine_reg(), xsh.machine_reg());
+-
+-    FpRegister xs = AllocZeroedSimdReg();
+-    GenRaw<x86_64::PsubqXRegXReg>(xs.machine_reg(), xsh.machine_reg());
+-
+-    FpRegister xright = AllocTempSimdReg();
+-    if (is_signed) {
+-      // sar via sign-smear XOR: m = (a < 0) ? ~0 : 0.
+-      FpRegister xm = AllocZeroedSimdReg();
+-      GenRaw<x86_64::PcmpgtqXRegXReg>(xm.machine_reg(), xa.machine_reg());
+-      GenRaw<x86_64::MovdqaXRegXReg>(xright.machine_reg(), xa.machine_reg());
+-      GenRaw<x86_64::PxorXRegXReg>(xright.machine_reg(), xm.machine_reg());
+-      FpRegister xshifted = AllocTempSimdReg();
+-      GenRaw<x86_64::VpsrlvqXRegXRegXReg>(
+-          xshifted.machine_reg(), xright.machine_reg(), xs.machine_reg());
+-      GenRaw<x86_64::PxorXRegXReg>(xshifted.machine_reg(), xm.machine_reg());
+-      // Sign restoration also fills inactive lanes. Retain negative counts only.
+-      FpRegister neg = AllocZeroedSimdReg();
+-      GenRaw<x86_64::PcmpgtqXRegXReg>(neg.machine_reg(), xsh.machine_reg());
+-      GenRaw<x86_64::PandXRegXReg>(xshifted.machine_reg(), neg.machine_reg());
+-      xright = xshifted;
+-    } else {
+-      GenRaw<x86_64::VpsrlvqXRegXRegXReg>(xright.machine_reg(), xa.machine_reg(), xs.machine_reg());
++        GenRaw<x86_64::PorXRegXReg>(xres.machine_reg(), xlane.machine_reg());
++      }
+     }
+ 
+-    GenRaw<x86_64::PorXRegXReg>(xleft.machine_reg(), xright.machine_reg());
+-    SetVRegFull(args.rd, xleft, /*q=*/true);
+-    return;
+-  }
+-
+-  // SRSHL / SQRSHL (vector, 32-bit lanes only). Per-lane variable signed shift:
+-  // the amount is the low BYTE of each Vm lane read as a signed value, left when
+-  // non-negative and rounding-right when negative. SQRSHL additionally saturates
+-  // the left arm.
+-  //
+-  // The lite tier lowers these by looping over lanes in GPRs with real branches,
+-  // which is correct but slow and cannot be expressed in MachineIR without
+-  // exploding the CFG. AVX2's per-lane variable shifts make a branchless
+-  // lowering possible instead, so this is gated on AVX2 and on size=10; the
+-  // other element widths have no variable-shift instruction below AVX512 and
+-  // still fall back to lite. .2S/.4S is where this pays: of the SRSHL and SQRSHL
+-  // encodings harvested from real libraries, 116/128 and 90/128 respectively are
+-  // 32-bit lanes.
+-  //
+-  // Two x86 behaviours make the out-of-range cases fall out for free:
+-  //   * VPSLLVD zeroes a lane when the (unsigned) count is >= 32, which is what
+-  //     ARM wants for a left shift that pushes every bit out;
+-  //   * VPSRAVD saturates the count to 31, so the rounding identity below
+-  //     collapses to sign_fill + sign_bit == 0 for every |shift| >= 32, matching
+-  //     ARM's "shift right by at least the element width is zero".
+-  //
+-  // The rounding uses the overflow-free identity
+-  //     (a + (1 << (s-1))) >> s  ==  (a >> s) + ((a >> (s-1)) & 1)
+-  // because computing the bias directly overflows for a == INT32_MAX, s == 1.
+-  if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSrshl ||
+-      args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqrshl) {
+-    if (args.size != 0b10 || !host_platform::kHasAVX2) {
+-      UndefinedReturningVoid();
+-      return;
++    if (is_saturating_shift) {
++      // Ignore the upper lanes of .8B/.4H/.2S. The difference is zero, or
++      // negative if a lane saturated, and then its bit 27 is set as well.
++      const int32_t all = args.q ? 0b1111 : 0b0011;
++      Register qc = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(xexact.machine_reg()));
++      if (!args.q) {
++        qc = std::get<0>(GenInPlace<x86_64::AndlRegImm>(qc, all));
++      }
++      EmitOrFpsrQc(std::get<0>(GenInPlace<x86_64::SublRegImm>(qc, all)));
+     }
+-    const bool is_saturating = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqrshl);
+-
+-    FpRegister xa = AllocTempSimdReg();
+-    FpRegister xsh = AllocTempSimdReg();
+-    builder_.GenGetSimd<16>(xa.machine_reg(), vn_off);
+-    builder_.GenGetSimd<16>(xsh.machine_reg(), vm_off);
+-
+-    // shift = sign-extend(Vm.lane[7:0]) — the ARM shift amount is the low byte
+-    // of the lane, not the whole lane.
+-    GenRaw<x86_64::PslldXRegImm>(xsh.machine_reg(), int8_t{24});
+-    GenRaw<x86_64::PsradXRegImm>(xsh.machine_reg(), int8_t{24});
+-
+-    // is_neg = shift < 0, i.e. 0 > shift.
+-    FpRegister xisneg = AllocZeroedSimdReg();
+-    GenRaw<x86_64::PcmpgtdXRegXReg>(xisneg.machine_reg(), xsh.machine_reg());
+-
+-    // Left arm: a << shift. Lanes where shift < 0 get a huge unsigned count and
+-    // are zeroed by VPSLLVD; they are discarded by the select below.
+-    FpRegister xleft = AllocTempSimdReg();
+-    GenRaw<x86_64::VpsllvdXRegXRegXReg>(xleft.machine_reg(), xa.machine_reg(), xsh.machine_reg());
+-
+-    if (is_saturating) {
+-      // Overflow iff shifting back does not reproduce the input. This also
+-      // covers shift >= 32: VPSLLVD zeroed the lane, so the back-shift differs
+-      // from any non-zero input, and a zero input correctly stays zero.
+-      FpRegister xback = AllocTempSimdReg();
+-      GenRaw<x86_64::VpsravdXRegXRegXReg>(
+-          xback.machine_reg(), xleft.machine_reg(), xsh.machine_reg());
+-      GenRaw<x86_64::PcmpeqdXRegXReg>(xback.machine_reg(), xa.machine_reg());
+-      // xback is now "no overflow" (all-ones where the round trip matched).
+-
+-      // saturated = (a >> 31) ^ INT32_MAX: 0 ^ MAX == INT32_MAX for a >= 0,
+-      // -1 ^ MAX == INT32_MIN for a < 0.
+-      FpRegister xsat = AllocTempSimdReg();
+-      GenRaw<x86_64::MovdqaXRegXReg>(xsat.machine_reg(), xa.machine_reg());
+-      GenRaw<x86_64::PsradXRegImm>(xsat.machine_reg(), int8_t{31});
+-      FpRegister xmax = AllocOnesSimdReg();
+-      GenRaw<x86_64::PsrldXRegImm>(xmax.machine_reg(), int8_t{1});  // 0x7FFFFFFF
+-      GenRaw<x86_64::PxorXRegXReg>(xsat.machine_reg(), xmax.machine_reg());
+-
+-      // left = no_overflow ? left : saturated.
+-      FpRegister xkeep = AllocTempSimdReg();
+-      GenRaw<x86_64::MovdqaXRegXReg>(xkeep.machine_reg(), xback.machine_reg());
+-      GenRaw<x86_64::PandXRegXReg>(xkeep.machine_reg(), xleft.machine_reg());
+-      GenRaw<x86_64::PandnXRegXReg>(xback.machine_reg(), xsat.machine_reg());
+-      GenRaw<x86_64::PorXRegXReg>(xkeep.machine_reg(), xback.machine_reg());
+-      xleft = xkeep;
+-    }
+-
+-    // Right arm: s = -shift, then (a >> s) + ((a >> (s-1)) & 1).
+-    FpRegister xs = AllocZeroedSimdReg();
+-    GenRaw<x86_64::PsubdXRegXReg>(xs.machine_reg(), xsh.machine_reg());
+-    FpRegister xsm1 = AllocOnesSimdReg();  // all-ones == -1 per lane
+-    GenRaw<x86_64::PadddXRegXReg>(xsm1.machine_reg(), xs.machine_reg());
+-
+-    FpRegister xhi = AllocTempSimdReg();
+-    GenRaw<x86_64::VpsravdXRegXRegXReg>(xhi.machine_reg(), xa.machine_reg(), xs.machine_reg());
+-    FpRegister xrb = AllocTempSimdReg();
+-    GenRaw<x86_64::VpsravdXRegXRegXReg>(xrb.machine_reg(), xa.machine_reg(), xsm1.machine_reg());
+-    FpRegister xone = AllocOnesSimdReg();
+-    GenRaw<x86_64::PsrldXRegImm>(xone.machine_reg(), int8_t{31});  // 0x00000001
+-    GenRaw<x86_64::PandXRegXReg>(xrb.machine_reg(), xone.machine_reg());
+-    GenRaw<x86_64::PadddXRegXReg>(xhi.machine_reg(), xrb.machine_reg());
+-
+-    // result = is_neg ? right : left.
+-    FpRegister xres = AllocTempSimdReg();
+-    GenRaw<x86_64::MovdqaXRegXReg>(xres.machine_reg(), xisneg.machine_reg());
+-    GenRaw<x86_64::PandXRegXReg>(xres.machine_reg(), xhi.machine_reg());
+-    GenRaw<x86_64::PandnXRegXReg>(xisneg.machine_reg(), xleft.machine_reg());
+-    GenRaw<x86_64::PorXRegXReg>(xres.machine_reg(), xisneg.machine_reg());
+-
+-    // Q=0 (.2S) zeroes Vd[127:64] via SetVRegFull's D-form merge.
++    // Q=0 zeroes Vd[127:64] via SetVRegFull's D-form merge.
+     SetVRegFull(args.rd, xres, args.q);
+     return;
+   }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 9fe5e567c87fe0f2697cf8b6a06c61824beed805..ae8e29b5c08226ded778f9c00f4d6db6f714171a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -957,7 +957,10 @@ class HeavyOptimizerFrontend {
+                                            bool is_nm,
+                                            bool is_double);
+ 
+-  // The same on lanes without NaNs, for all four instructions. Keeps n and m.
++  // Sets FPSR.QC if bit 27 of bits is set.
++  void EmitOrFpsrQc(Register bits);
++
++  // EmitArmFpMinMax on lanes without NaNs, for all four instructions. Keeps n and m.
+   [[nodiscard]] FpRegister EmitNaNFreeFpMinMax(FpRegister n,
+                                                FpRegister m,
+                                                bool is_max,
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 98643538f0526ee94d2313d51429dcb204d9abf3..eb458b0e3c0d4a144c7db459b2e2efb3a2cde1b2 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -18898,9 +18898,9 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UshlVec4HUpperZero) {
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0ULL);
+ }
+ 
+-// 8-bit lanes still have no lowering and must bail.
+-TEST_F(Arm64HeavyOptimizerFrontendTest, UshlVec16BBails) {
+-  static const uint32_t code[] = {0x6e224420u};  // ushl v0.16b, v1.16b, v2.16b
++TEST_F(Arm64HeavyOptimizerFrontendTest, UshlVec16BWithoutAvx2Bails) {
++  if (host_platform::kHasAVX2) GTEST_SKIP();
++  static const uint32_t code[] = {0x6e224420u};
+   state_.cpu.insn_addr = ToGuestAddr(code);
+   EXPECT_FALSE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code)));
+ }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+index e7f993d36df446a3e4e46349e271d5dcba9f5515..930c75de2d617c95b91db2636fe38228714617eb 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+@@ -71,6 +71,7 @@
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/runtime_primitives/platform.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
++#include "berberis/test_utils/arm64_random_insns.h"
+ #include "berberis/test_utils/arm64_wide_constants.h"
+ #include "berberis/test_utils/scoped_exec_region.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+@@ -2389,72 +2390,23 @@ TEST_F(Arm64HeavyDifferentialFuzz, BfcvtnVector) {
+ }
+ 
+ 
+-// SRSHL / SQRSHL (vector, .2S/.4S) against the interpreter.
+-//
+-// The shift operand is the SIGNED LOW BYTE of each Vm lane -- the upper 24 bits
+-// are ignored -- so the corpus deliberately seeds shift lanes whose upper bits
+-// are garbage. The boundary shifts are where the arms of the lowering meet:
+-// +31/+32 (left shift into and past the sign bit; VPSLLVD zeroing must match
+-// ARM), -31/-32/-33 (rounding right shift at and past the element width, where
+-// the result collapses to 0) and -128 (the most negative byte). Saturation
+-// lanes (INT32_MIN/INT32_MAX inputs with small left shifts) drive SQRSHL's
+-// back-shift overflow detector.
+-TEST_F(Arm64HeavyDifferentialFuzz, SrshlSqrshlVector32) {
++// Rounding, saturation and FPSR.QC of the vector shifts by register, every lane size. Only the
++// saturating shifts of 64-bit lanes and of scalars are left to the lite tier.
++TEST_F(Arm64HeavyDifferentialFuzz, ShiftByRegister) {
+   Seed(0x5259A57BULL);
+-  const int kIters = 4000 * FuzzScale();
+-  static const int8_t kShifts[] = {0,  1,  2,  30,  31,  32,  33,  63, 127,
+-                                   -1, -2, -30, -31, -32, -33, -64, -127, -128};
+-  constexpr int kNumShifts = sizeof(kShifts) / sizeof(kShifts[0]);
+-  static const uint32_t kValues[] = {
+-      0x00000000u, 0x00000001u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu,
+-      0x40000000u, 0xC0000000u, 0x00008000u, 0xAAAAAAAAu, 0x55555555u,
+-  };
+-  constexpr int kNumValues = sizeof(kValues) / sizeof(kValues[0]);
+-
++  const int kIters = 6000 * FuzzScale();
+   int compared = 0;
+   for (int iter = 0; iter < kIters; iter++) {
+-    const bool sat = (Rnd() & 1) != 0;  // SQRSHL vs SRSHL
+-    const bool q = (Rnd() & 1) != 0;
+-    const int rd = Rnd() % 32;
+-    int rn = Rnd() % 32;
+-    int rm = Rnd() % 32;
+-    if (rm == rn) rm = (rm + 1) % 32;
+-    // U=0, size=10; opcode 0b01010 (SRSHL) / 0b01011 (SQRSHL) at bits[15:11],
+-    // bit10 set (three-same). Corpus ground truth: 0x4e6054c6 == srshl.
+-    uint32_t code[1] = {static_cast<uint32_t>(
+-        0x0EA05400u | (q ? (1u << 30) : 0u) | (sat ? (1u << 11) : 0u) |
+-        (static_cast<uint32_t>(rm) << 16) | (static_cast<uint32_t>(rn) << 5) |
+-        static_cast<uint32_t>(rd))};
+-
++    uint32_t code[3];
++    for (uint32_t& insn : code) insn = GenShiftByRegister([this] { return Rnd(); });
+     InitState in = RandomInit();
+-    auto data_word = [&]() -> uint64_t {
+-      return (Rnd() % 3) ? kValues[Rnd() % kNumValues] : (Rnd() & 0xffffffffULL);
+-    };
+-    auto shift_word = [&]() -> uint64_t {
+-      // Boundary shift in the low byte; garbage in the upper 24 bits half the
+-      // time, to prove only the low byte is honoured.
+-      uint32_t sh = static_cast<uint8_t>(kShifts[Rnd() % kNumShifts]);
+-      if (Rnd() & 1) sh |= (Rnd() & 0xffffff00u);
+-      return sh;
+-    };
+-    in.v[rn] = (static_cast<unsigned __int128>(data_word() | (data_word() << 32)) << 64) |
+-               (data_word() | (data_word() << 32));
+-    in.v[rm] = (static_cast<unsigned __int128>(shift_word() | (shift_word() << 32)) << 64) |
+-               (shift_word() | (shift_word() << 32));
+-
++    FillShiftOperands([this] { return Rnd(); }, in.v);
+     std::string desc;
+-    // FPSR not compared: SQRSHL sets QC on saturation through a path whose
+-    // emulation the tiers are allowed to differ on, as with the other classes.
+-    Result r = RunDifferential(code, 1, in, /*compare_fpsr=*/false, &desc);
+-    if (r == kDeclined) continue;
+-    compared++;
+-    if (r == kDiverge) {
+-      ADD_FAILURE() << "iter " << iter << " " << desc;
+-      break;
+-    }
++    Result r = RunDifferential(code, 1 + Rnd() % 3, in, /*compare_fpsr=*/true, &desc);
++    ASSERT_NE(r, kDiverge) << "iter " << iter << " " << desc;
++    if (r == kMatch) compared++;
+   }
+-  fprintf(stderr, "SrshlSqrshlVector32: compared=%d/%d\n", compared, kIters);
+-  EXPECT_GT(compared, 300) << "heavy accepted too few SRSHL/SQRSHL encodings";
++  if (host_platform::kHasAVX2) EXPECT_GT(compared, kIters / 2);
+ }
+ 
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+index 183f98de4fe93695a2ef0d2c26b8f6589e7a381f..4bef692f5bd2c34166ccac9d4eea6a50802a0c0b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+@@ -69,6 +69,7 @@
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/platform.h"
++#include "berberis/test_utils/arm64_random_insns.h"
+ #include "berberis/test_utils/arm64_wide_constants.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+@@ -1262,6 +1263,24 @@ TEST_F(Arm64DifferentialFuzz, Sha1) {
+   EXPECT_EQ(compared, kIters) << "lite declined SHA-1 encodings";
+ }
+ 
++// Rounding, saturation and FPSR.QC of the vector shifts by register, every lane size.
++TEST_F(Arm64DifferentialFuzz, ShiftByRegister) {
++  Seed(0x5259A57BULL);
++  const int kIters = 3000 * FuzzScale();
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    uint32_t code[3];
++    for (uint32_t& insn : code) insn = GenShiftByRegister([this] { return Rnd(); });
++    InitState in = RandomInit();
++    FillShiftOperands([this] { return Rnd(); }, in.v);
++    std::string desc;
++    Result r = RunDifferential(code, 1 + Rnd() % 3, in, /*compare_fpsr=*/true, &desc);
++    ASSERT_NE(r, kDiverge) << "iter " << iter << " " << desc;
++    if (r == kMatch) compared++;
++  }
++  EXPECT_EQ(compared, kIters);
++}
++
+ // AESE+AESMC and AESD+AESIMC pairs become one AESENC or AESDEC. Every output byte is a sum of
+ // terms that each depend on one input byte, so all values of every single byte cover the function.
+ TEST_F(Arm64DifferentialFuzz, AesRoundEveryByte) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 0280b5f650d67a5efde4ea58aeb483840c06b5eb..cd192d2cd0c2adcff6da1a2bcf9bbfb8c43ff644 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -51057,6 +51057,95 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteInterpVsExpected) {
+   }
+ }
+ 
++TEST_F(Arm64LiteTranslateRegionTest, RoundedSaturatingVectorShiftStickyQc) {
++
++  constexpr uint32_t kQc = 1u << 27;
++  constexpr uint32_t kOther = 0x9fu;
++  for (bool is_signed : {false, true}) {
++    for (unsigned size : {0u, 1u, 2u, 3u}) {
++      const unsigned bits = 8u << size;
++      const uint64_t mask = bits == 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1;
++      const uint64_t sign = uint64_t{1} << (bits - 1);
++      for (bool q : {false, true}) {
++        if (!q && bits == 64) continue;
++        const unsigned lanes = (q ? 128u : 64u) / bits;
++        const int counts[] = {-128, -int(bits)-1, -int(bits), -1, 0, 1,
++                              int(bits)-1, int(bits), 127};
++        for (unsigned alias = 0; alias < 5; ++alias) {
++          const uint8_t rd = 0;
++          const uint8_t rn = alias == 1 || alias == 4 ? 0 : 1;
++          const uint8_t rm = alias == 2 || alias == 4 ? 0 : alias == 3 ? rn : 2;
++          const uint32_t code[] = {0x0e205c00u | (uint32_t(!is_signed) << 29) |
++                                   (uint32_t(q) << 30) | (size << 22) |
++                                   (uint32_t(rm) << 16) | (uint32_t(rn) << 5) | rd};
++          for (unsigned phase = 0; phase < 12; ++phase) {
++            // 0: only inactive lanes overflow. 1: negative shifts that
++            // would falsely trigger an unmasked left-arm overflow check.
++            // 2: real saturation. 3+: rotate boundary counts and values.
++            __uint128_t data = 0, shift = 0;
++            const uint64_t vals[] = {0, 1, mask, sign, sign-1, sign/2};
++            for (unsigned lane = 0; lane < 128 / bits; ++lane) {
++              const uint64_t value = phase < 3 ? sign : vals[(phase+lane)%6];
++              const int sh = phase == 0 ? (lane < lanes ? 0 : 1) :
++                             phase == 1 ? -1 : phase == 2 ? int(bits) :
++                             counts[(phase+lane)%9];
++              data |= __uint128_t{value} << (lane*bits);
++              shift |= __uint128_t{(0xa5a5a5a5a5a5a500ULL |
++                                    static_cast<uint8_t>(sh)) & mask} << (lane*bits);
++            }
++            state_.cpu.v[rd] = ~__uint128_t{0};
++            state_.cpu.v[rn] = data;
++            state_.cpu.v[rm] = shift;
++            const auto a = state_.cpu.v[rn], m = state_.cpu.v[rm];
++            __uint128_t expected = 0;
++            const uint32_t initial = kOther | ((phase > 1 && (phase & 1)) ? kQc : 0);
++            uint32_t expected_fpsr = initial;
++            for (unsigned lane = 0; lane < lanes; ++lane) {
++              const uint64_t raw = static_cast<uint64_t>(a >> (lane*bits)) & mask;
++              const unsigned count = static_cast<uint8_t>(m >> (lane*bits));
++              const int sh = count < 128 ? int(count) : int(count)-256;
++              __int128 value = raw;
++              if (is_signed && (raw & sign)) value -= __int128{1} << bits;
++              const __int128 min = is_signed ? -static_cast<__int128>(sign) : 0;
++              const __int128 max = is_signed ? sign-1 : mask;
++              __int128 result;
++              if (sh >= int(bits)) {
++                result = value == 0 ? 0 : value < 0 ? min-1 : max+1;
++              } else if (sh >= 0) {
++                // For 64-bit unsigned and sh=63 the product is <2^127.
++                result = value * (__int128{1} << sh);
++              } else if (-sh > int(bits)) {
++                result = 0;
++              } else {
++                const __int128 divisor = __int128{1} << -sh;
++                value += divisor/2;
++                result = value/divisor - (value < 0 && value%divisor != 0 ? 1 : 0);
++              }
++              if (result < min || result > max) expected_fpsr |= kQc;
++              result = result < min ? min : result > max ? max : result;
++              expected |= (static_cast<__uint128_t>(result) & mask) << (lane*bits);
++            }
++            state_.cpu.emulated_fpsr = initial;
++            state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagNegative;
++            const auto flags = state_.cpu.flags;
++            state_.cpu.insn_addr = ToGuestAddr(code);
++            SCOPED_TRACE(::testing::Message() << "signed=" << is_signed << " bits=" << bits
++                         << " q=" << q << " alias=" << alias << " phase=" << phase);
++            ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rd]), static_cast<uint64_t>(expected));
++            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rd] >> 64),
++                      static_cast<uint64_t>(expected >> 64));
++            EXPECT_EQ(state_.cpu.emulated_fpsr, expected_fpsr);
++            EXPECT_EQ(state_.cpu.flags, flags);
++            if (rn != rd) EXPECT_TRUE(state_.cpu.v[rn] == a);
++            if (rm != rd) EXPECT_TRUE(state_.cpu.v[rm] == m);
++          }
++        }
++      }
++    }
++  }
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteLiteVsInterp) {
+   // Special values of both widths, seen as lanes of either size.
+   const uint64_t kInputs[] = {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index fbb1cd9fe15564caf2fc6f77d1cd603c0640e19a..97261ad3b68159d7960d4e956197544c0b70bb5a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -525,6 +525,13 @@ class LiteTranslator {
+   // Zero the upper 64 bits (Q=0 / D-register semantics).
+   void MaskLow64(SimdRegister xmm) { as_.Movq(xmm, xmm); }
+ 
++  // Of the saturating instructions only the shifts by register set FPSR.QC, here
++  // and in the heavy tier: they have to look for the overflow anyway.
++  void SetFpsrQc() {
++    as_.Orl({.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)},
++            int32_t{1 << 27});
++  }
++
+   // Shared RDX/RCX spill scaffolding for UDIV/SDIV. Both hand-place the
+   // dividend in RDX:RAX and must preserve RDX — and RCX when the guest divisor
+   // maps to RDX — across the host DIV/IDIV. ARM {U,S}DIV return 0 for a zero
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
+index 6d932d4bb2114f6a1bf96e2105fe8f04d986c3bd..9fb27459066a97b4aa25015194bcdf0ea4c72c0c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
+@@ -957,6 +957,7 @@
+       as_.Cmpq(back, sh);              // back == original a ?
+       as_.Jcc(Assembler::Condition::kEqual, *L_done);
+       // Overflow: bits were lost above bit (bits_local-1); saturate to umax_N.
++      SetFpsrQc();
+       LoadUmax(a);
+       as_.Jmp(*L_done);
+ 
+@@ -964,6 +965,7 @@
+       // sh >= bits_local: if a == 0 result is 0, else umax_N.
+       as_.Testq(a, a);
+       as_.Jcc(Assembler::Condition::kZero, *L_zero);
++      SetFpsrQc();
+       LoadUmax(a);
+       as_.Jmp(*L_done);
+ 
+@@ -1119,6 +1121,7 @@
+       // `sh` still holds the saved original a (sign-extended to int64), so
+       // Sarq by 63 produces the width-independent sign broadcast.
+       as_.Sarq(sh, int8_t{63});        // sh = sign broadcast (0 or -1).
++      SetFpsrQc();
+       LoadIntMaxN(a);                  // a = INT_MAX_N.
+       as_.Xorq(a, sh);                 // pos: INT_MAX_N; neg: INT_MIN_N sign-ext.
+       as_.Jmp(*L_done);
+@@ -1130,6 +1133,7 @@
+       as_.Jcc(Assembler::Condition::kZero, *L_zero);
+       as_.Movq(back, a);
+       as_.Sarq(back, int8_t{63});       // back = sign broadcast (0 or -1).
++      SetFpsrQc();
+       LoadIntMaxN(a);
+       as_.Xorq(a, back);
+       as_.Jmp(*L_done);
+@@ -1436,6 +1440,7 @@
+       as_.Cmpq(scratch, sh);           // scratch == original a ?
+       as_.Jcc(Assembler::Condition::kEqual, *L_done);
+       // Overflow: bits were lost above bit (bits_local-1); saturate to umax_N.
++      SetFpsrQc();
+       LoadUmax(a);
+       as_.Jmp(*L_done);
+ 
+@@ -1443,6 +1448,7 @@
+       // sh >= bits_local: if a == 0 result is 0, else umax_N.
+       as_.Testq(a, a);
+       as_.Jcc(Assembler::Condition::kZero, *L_zero);
++      SetFpsrQc();
+       LoadUmax(a);
+       as_.Jmp(*L_done);
+ 
+@@ -1616,6 +1622,7 @@
+       // `sh` still holds the saved original a (sign-extended to int64), so
+       // Sarq by 63 produces the width-independent sign broadcast.
+       as_.Sarq(sh, int8_t{63});        // sh = sign broadcast (0 or -1).
++      SetFpsrQc();
+       LoadIntMaxN(a);                  // a = INT_MAX_N.
+       as_.Xorq(a, sh);                 // pos: INT_MAX_N; neg: INT_MIN_N sign-ext.
+       as_.Jmp(*L_done);
+@@ -1627,6 +1634,7 @@
+       as_.Jcc(Assembler::Condition::kZero, *L_zero);
+       as_.Movq(scratch, a);
+       as_.Sarq(scratch, int8_t{63});   // scratch = sign broadcast (0 or -1).
++      SetFpsrQc();
+       LoadIntMaxN(a);
+       as_.Xorq(a, scratch);
+       as_.Jmp(*L_done);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index 606309d6027ee173d2f9f2cb563c8708c04650ef..5fc388270a8d6f2c3d38a3fcb0c38bb4fd773612 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -3489,6 +3489,7 @@
+             as_.ShrqByCl(back);
+             as_.Cmpq(back, sh);
+             as_.Jcc(Assembler::Condition::kEqual, *L_done);
++            SetFpsrQc();
+             as_.Movq(a, static_cast<int64_t>(-1));  // saturate to UINT64_MAX.
+             as_.Jmp(*L_done);
+ 
+@@ -3496,6 +3497,7 @@
+             // sh >= 64: if a == 0 result is 0, else UINT64_MAX.
+             as_.Testq(a, a);
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
++            SetFpsrQc();
+             as_.Movq(a, static_cast<int64_t>(-1));
+             as_.Jmp(*L_done);
+ 
+@@ -3559,6 +3561,7 @@
+             as_.ShrlByCl(back);
+             as_.Cmpl(back, sh);
+             as_.Jcc(Assembler::Condition::kEqual, *L_done);
++            SetFpsrQc();
+             as_.Movl(a, int32_t{-1});  // saturate to UINT32_MAX.
+             as_.Jmp(*L_done);
+ 
+@@ -3566,6 +3569,7 @@
+             // sh >= 32: if a == 0 result is 0, else UINT32_MAX.
+             as_.Testq(a, a);
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
++            SetFpsrQc();
+             as_.Movl(a, int32_t{-1});
+             as_.Jmp(*L_done);
+ 
+@@ -3634,6 +3638,7 @@
+             as_.Shrl(back, int8_t{16});
+             as_.Testl(back, back);
+             as_.Jcc(Assembler::Condition::kZero, *L_done);
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0xFFFF});  // saturate to UINT16_MAX (low 16).
+             as_.Jmp(*L_done);
+ 
+@@ -3641,6 +3646,7 @@
+             // sh >= 16: if a == 0 result is 0, else UINT16_MAX.
+             as_.Testq(a, a);
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0xFFFF});
+             as_.Jmp(*L_done);
+ 
+@@ -3708,6 +3714,7 @@
+             as_.Shrl(back, int8_t{8});
+             as_.Testl(back, back);
+             as_.Jcc(Assembler::Condition::kZero, *L_done);
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0xFF});  // saturate to UINT8_MAX (low 8).
+             as_.Jmp(*L_done);
+ 
+@@ -3715,6 +3722,7 @@
+             // sh >= 8: if a == 0 result is 0, else UINT8_MAX.
+             as_.Testq(a, a);
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0xFF});
+             as_.Jmp(*L_done);
+ 
+@@ -3822,6 +3830,7 @@
+             // Overflow: saturate to INT64_MAX if sign(a)==0 else INT64_MIN.
+             // `sh` still holds the saved original a value.
+             as_.Sarq(sh, int8_t{63});        // sh = sign broadcast (0 or -1).
++            SetFpsrQc();
+             as_.Movq(a, int64_t{0x7FFFFFFFFFFFFFFFLL});  // a = INT64_MAX.
+             as_.Xorq(a, sh);                 // pos: a = INT64_MAX; neg: a = INT64_MIN.
+             as_.Jmp(*L_done);
+@@ -3833,6 +3842,7 @@
+             // sign-broadcast a into back; then build saturation target.
+             as_.Movq(back, a);
+             as_.Sarq(back, int8_t{63});       // back = sign broadcast (0 or -1).
++            SetFpsrQc();
+             as_.Movq(a, int64_t{0x7FFFFFFFFFFFFFFFLL});
+             as_.Xorq(a, back);
+             as_.Jmp(*L_done);
+@@ -3911,6 +3921,7 @@
+             // INT32_MAX zero-extends 0x7FFFFFFF; Xorl(a, sh) flips to
+             // INT32_MIN on negative.  Result: upper 32 of a stays 0.
+             as_.Sarl(sh, int8_t{31});
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0x7FFFFFFF});
+             as_.Xorl(a, sh);
+             as_.Jmp(*L_done);
+@@ -3921,6 +3932,7 @@
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
+             as_.Movq(back, a);
+             as_.Sarl(back, int8_t{31});
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0x7FFFFFFF});
+             as_.Xorl(a, back);
+             as_.Jmp(*L_done);
+@@ -4015,6 +4027,7 @@
+             // sign across low 32; Movl 0x7FFF zero-extends INT16_MAX;
+             // Xorl flips to 0xFFFF8000 (low 16 = INT16_MIN) on negative.
+             as_.Sarl(sh, int8_t{31});
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0x7FFF});
+             as_.Xorl(a, sh);
+             as_.Jmp(*L_done);
+@@ -4025,6 +4038,7 @@
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
+             as_.Movq(back, a);
+             as_.Sarl(back, int8_t{31});
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0x7FFF});
+             as_.Xorl(a, back);
+             as_.Jmp(*L_done);
+@@ -4117,6 +4131,7 @@
+             // sign across low 32; Movl 0x7F zero-extends INT8_MAX; Xorl
+             // flips to 0xFFFFFF80 (low 8 = INT8_MIN) on negative.
+             as_.Sarl(sh, int8_t{31});
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0x7F});
+             as_.Xorl(a, sh);
+             as_.Jmp(*L_done);
+@@ -4127,6 +4142,7 @@
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
+             as_.Movq(back, a);
+             as_.Sarl(back, int8_t{31});
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0x7F});
+             as_.Xorl(a, back);
+             as_.Jmp(*L_done);
+@@ -4848,6 +4864,7 @@
+             as_.ShrqByCl(scratch);           // scratch = (a << shift) >> shift.
+             as_.Cmpq(scratch, sh);           // scratch == original a ?
+             as_.Jcc(Assembler::Condition::kEqual, *L_done);
++            SetFpsrQc();
+             // Overflow: bits were lost above the qword; saturate to UINT64_MAX.
+             as_.Movq(a, static_cast<int64_t>(-1));
+             as_.Jmp(*L_done);
+@@ -4856,6 +4873,7 @@
+             // sh >= 64: if a == 0 result is 0, else UINT64_MAX.
+             as_.Testq(a, a);
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
++            SetFpsrQc();
+             as_.Movq(a, static_cast<int64_t>(-1));
+             as_.Jmp(*L_done);
+ 
+@@ -4932,6 +4950,7 @@
+             as_.ShrlByCl(scratch);           // scratch = (a << shift) >>u shift.
+             as_.Cmpl(scratch, sh);           // scratch == original a ?
+             as_.Jcc(Assembler::Condition::kEqual, *L_done);
++            SetFpsrQc();
+             // Overflow: bits were lost above the dword; saturate to UINT32_MAX.
+             as_.Movl(a, int32_t{-1});
+             as_.Jmp(*L_done);
+@@ -4940,6 +4959,7 @@
+             // sh >= 32: if a == 0 result is 0, else UINT32_MAX.
+             as_.Testl(a, a);
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
++            SetFpsrQc();
+             as_.Movl(a, int32_t{-1});
+             as_.Jmp(*L_done);
+ 
+@@ -5025,6 +5045,7 @@
+             as_.Shrl(scratch, int8_t{16});
+             as_.Testl(scratch, scratch);
+             as_.Jcc(Assembler::Condition::kZero, *L_done);
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0xFFFF});  // saturate to UINT16_MAX (low 16).
+             as_.Jmp(*L_done);
+ 
+@@ -5032,6 +5053,7 @@
+             // sh >= 16: if a == 0 result is 0, else UINT16_MAX.
+             as_.Testl(a, a);
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0xFFFF});
+             as_.Jmp(*L_done);
+ 
+@@ -5119,6 +5141,7 @@
+             as_.Shrl(scratch, int8_t{8});
+             as_.Testl(scratch, scratch);
+             as_.Jcc(Assembler::Condition::kZero, *L_done);
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0xFF});  // saturate to UINT8_MAX (low 8).
+             as_.Jmp(*L_done);
+ 
+@@ -5126,6 +5149,7 @@
+             // sh >= 8: if a == 0 result is 0, else UINT8_MAX.
+             as_.Testl(a, a);
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
++            SetFpsrQc();
+             as_.Movl(a, int32_t{0xFF});
+             as_.Jmp(*L_done);
+ 
+@@ -5252,6 +5276,7 @@
+             as_.SarqByCl(scratch);           // scratch = (int64_t)(a << shift) >>s shift.
+             as_.Cmpq(scratch, sh);           // scratch == original a ?
+             as_.Jcc(Assembler::Condition::kEqual, *L_done);
++            SetFpsrQc();
+             // Overflow: saturate to INT64_MAX if sign(a)==0 else INT64_MIN.
+             // `sh` still holds the saved original a value.
+             as_.Sarq(sh, int8_t{63});        // sh = sign broadcast (0 or -1).
+@@ -5263,6 +5288,7 @@
+             // sh >= 64: if a == 0 result is 0, else saturate based on sign(a).
+             as_.Testq(a, a);
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
++            SetFpsrQc();
+             // sign-broadcast a into scratch; then build saturation target.
+             as_.Movq(scratch, a);
+             as_.Sarq(scratch, int8_t{63});   // scratch = sign broadcast (0 or -1).
+@@ -5342,6 +5368,7 @@
+             as_.SarlByCl(scratch);
+             as_.Cmpl(scratch, sh);
+             as_.Jcc(Assembler::Condition::kEqual, *L_done);
++            SetFpsrQc();
+             // Overflow: saturate to INT32_MAX (pos a) or INT32_MIN (neg a).
+             // `sh` still holds the saved original a value (low 32; upper
+             // 32 = 0).  Sarl sh, 31 broadcasts sign across low 32; Movl
+@@ -5356,6 +5383,7 @@
+             // sh >= 32: if a == 0 result is 0, else saturate based on sign(a).
+             as_.Testl(a, a);
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
++            SetFpsrQc();
+             as_.Movq(scratch, a);
+             as_.Sarl(scratch, int8_t{31});
+             as_.Movl(a, int32_t{0x7FFFFFFF});
+@@ -5444,6 +5472,7 @@
+             as_.Sarl(scratch, int8_t{16});
+             as_.Cmpl(scratch, a);
+             as_.Jcc(Assembler::Condition::kEqual, *L_done);
++            SetFpsrQc();
+             // Overflow: saturate to INT16_MAX (pos a) or INT16_MIN (neg a).
+             // `sh` holds Movsxwl-loaded saved-original; Sarl 31 broadcasts
+             // sign across low 32; Movl 0x7FFF zero-extends INT16_MAX;
+@@ -5457,6 +5486,7 @@
+             // sh >= 16: if a == 0 result is 0, else sign-aware saturation.
+             as_.Testq(a, a);
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
++            SetFpsrQc();
+             as_.Movq(scratch, a);
+             as_.Sarl(scratch, int8_t{31});
+             as_.Movl(a, int32_t{0x7FFF});
+@@ -5547,6 +5577,7 @@
+             as_.Sarl(scratch, int8_t{24});
+             as_.Cmpl(scratch, a);
+             as_.Jcc(Assembler::Condition::kEqual, *L_done);
++            SetFpsrQc();
+             // Overflow: saturate to INT8_MAX (pos a) or INT8_MIN (neg a).
+             // `sh` holds Movsxbl-loaded saved-original; Sarl 31 broadcasts
+             // sign across low 32; Movl 0x7F zero-extends INT8_MAX;
+@@ -5560,6 +5591,7 @@
+             // sh >= 8: if a == 0 result is 0, else sign-aware saturation.
+             as_.Testq(a, a);
+             as_.Jcc(Assembler::Condition::kZero, *L_zero);
++            SetFpsrQc();
+             as_.Movq(scratch, a);
+             as_.Sarl(scratch, int8_t{31});
+             as_.Movl(a, int32_t{0x7F});
+diff --git a/test_utils/include/berberis/test_utils/arm64_random_insns.h b/test_utils/include/berberis/test_utils/arm64_random_insns.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..665b99a8ee013fd9041d15c45bd99d05bbbe95fb
+--- /dev/null
++++ b/test_utils/include/berberis/test_utils/arm64_random_insns.h
+@@ -0,0 +1,66 @@
++/*
++ * Copyright (C) 2026 utzcoz
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_TEST_UTILS_ARM64_RANDOM_INSNS_H_
++#define BERBERIS_TEST_UTILS_ARM64_RANDOM_INSNS_H_
++
++#include <cstdint>
++
++namespace berberis {
++
++// Random instructions for the differential tests of both translators. rnd() returns random numbers
++// of at least 31 bits. There are few registers, so that results often overwrite sources.
++
++// [SU][Q][R]SHL, vector and sometimes scalar, of V0-V3 by the counts in V4-V7.
++template <typename Rnd>
++uint32_t GenShiftByRegister(Rnd rnd) {
++  const uint32_t op = rnd() % 4;  // bit 0: saturating, bit 1: rounding
++  const uint32_t rd = rnd() % 8, rn = rnd() % 4, rm = rnd() % 8 == 0 ? rn : 4 + rnd() % 4;
++  uint32_t size = rnd() % 4;
++  uint32_t code = 0x0E204400 | rnd() % 2 << 29 | op << 11 | rm << 16 | rn << 5 | rd;
++  if (rnd() % 8 == 0) {
++    if ((op & 1) == 0) size = 3;
++    code |= 0x50000000;
++  } else if (size == 3 || rnd() % 2 == 0) {
++    code |= 0x40000000;
++  }
++  return code | size << 22;
++}
++
++// Operands for them: numbers of any length, zeros among them, and in V4-V7 counts around every
++// lane size.
++template <typename Rnd>
++void FillShiftOperands(Rnd rnd, unsigned __int128 (&v)[32]) {
++  static constexpr int8_t kCounts[] = {0,  1,  3,  7,  8,   9,   15,  16,  17,  31, 32,
++                                       33, 63, 64, 65, 127, -1,  -2,  -7,  -8,  -9, -15,
++                                       -16, -17, -31, -32, -33, -63, -64, -65, -127, -128};
++  for (int reg = 0; reg < 4; reg++) {
++    const int bits = 8 << rnd() % 4;
++    for (int pos = 0; pos < 128; pos += bits) {
++      uint64_t lane = (static_cast<uint64_t>(rnd()) << 33 ^ rnd()) >> (64 - bits + rnd() % bits);
++      if (rnd() % 2) lane = -lane;
++      if (rnd() % 8 == 0) lane = 0;
++      v[reg] = v[reg] << bits | (lane & ~uint64_t{0} >> (64 - bits));
++    }
++    for (int pos = 0; pos < 128; pos += 8) {
++      v[4 + reg] = v[4 + reg] << 8 | static_cast<uint8_t>(kCounts[rnd() % sizeof(kCounts)]);
++    }
++  }
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_TEST_UTILS_ARM64_RANDOM_INSNS_H_
