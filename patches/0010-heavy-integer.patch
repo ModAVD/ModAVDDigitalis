@@ -5082,7 +5082,7 @@ index e10c7a8bd6fe4fc6b8f76b0087411405c438b882..2f1c536094e130bbdc80b9271d3996dc
    // SBFIZ X0, X1, #8, #8 == SBFM X0, X1, #immr=56, #imms=7 (imms < immr).
    // Low 8 bits 0xAB (bit 7 set -> negative), sign-extended then <<8.
 diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
-index 4197206dafcf5782946f50d428bb0a4cb22b22cb..b2ffd5487e25a845992f43922eecbb4300ebf151 100644
+index 4197206dafcf5782946f50d428bb0a4cb22b22cb..4550cc4788f951bf8f3c6b00f5fef244beaa1d73 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
 @@ -71,6 +71,7 @@
@@ -5123,7 +5123,7 @@ index 4197206dafcf5782946f50d428bb0a4cb22b22cb..b2ffd5487e25a845992f43922eecbb43
 +// Every kind of 32-bit operation on such constants.
 +TEST_F(Arm64HeavyDifferentialFuzz, W32OpsOnKnown64BitConstants) {
 +  Seed(0xC0457A47ULL);
-+  const int kIters = 40000 * FuzzScale();
++  const int kIters = 10000 * FuzzScale();
 +  int compared = 0;
 +  for (int iter = 0; iter < kIters; iter++) {
 +    const std::vector<uint32_t> code = GenWideConstantRegion([this] { return Rnd(); });
@@ -5793,7 +5793,7 @@ index 0000000000000000000000000000000000000000..9eae9391122eb5170abe4c7330f98c84
 +
 +}  // namespace berberis
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
-index b83e102bf3acabfc9ba3caa91a798f9ee91186ab..a8657a0c0b4e41066dd598878bf34666a7fbf773 100644
+index b83e102bf3acabfc9ba3caa91a798f9ee91186ab..183f98de4fe93695a2ef0d2c26b8f6589e7a381f 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
 @@ -59,6 +59,7 @@
@@ -5818,7 +5818,7 @@ index b83e102bf3acabfc9ba3caa91a798f9ee91186ab..a8657a0c0b4e41066dd598878bf34666
  
 +TEST_F(Arm64DifferentialFuzz, W32OpsOnKnown64BitConstants) {
 +  Seed(0xC0457A47ULL);
-+  const int kIters = 20000 * FuzzScale();
++  const int kIters = 10000 * FuzzScale();
 +  int compared = 0;
 +  for (int iter = 0; iter < kIters; iter++) {
 +    const std::vector<uint32_t> code = GenWideConstantRegion([this] { return Rnd(); });

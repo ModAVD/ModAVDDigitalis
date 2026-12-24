@@ -145,7 +145,7 @@ index 4e3a4c731c997f43e74b7925425969fa0b093f70..71c085767e7345b9cddadf344139a33b
          "x86_64/use_vex_three_operand_forms_test.cc",
      ],
 diff --git a/cpu_emulation/backend/common/lifetime.cc b/cpu_emulation/backend/common/lifetime.cc
-index 7af3c9f91a399a362911a6f97bcd325adbf4a4d1..5550bf70434526e4f3042ab07b7a0ab715bf2e5d 100644
+index 7af3c9f91a399a362911a6f97bcd325adbf4a4d1..7e5ca87acb24d6845142c2487a896c31f851e72d 100644
 --- a/cpu_emulation/backend/common/lifetime.cc
 +++ b/cpu_emulation/backend/common/lifetime.cc
 @@ -23,6 +23,11 @@
@@ -203,14 +203,54 @@ index 7af3c9f91a399a362911a6f97bcd325adbf4a4d1..5550bf70434526e4f3042ab07b7a0ab7
    }
  }
  
+@@ -256,9 +279,8 @@ void VRegLifetime::Split(const SplitPos& split_pos,
+     first_access_to_split = next_access_it;
+   }
+   // If we split the list of accesses in the first range, create a separate lifetime for them.
+-  if (first_access_to_split != access_list.begin() &&
+-      // May happen if first access is separated above.
+-      first_access_to_split != access_list.end()) {
++  // The list is empty if its only access is separated above.
++  if (!access_list.empty() && first_access_to_split != access_list.begin()) {
+     AddLifetimeFromAccessList(
+         new_lifetimes, first_access_to_split, access_list.end(), GetSpill(), arena_);
+ 
 diff --git a/cpu_emulation/backend/common/reg_alloc_spill_test.cc b/cpu_emulation/backend/common/reg_alloc_spill_test.cc
-index 469b9980c082aa6b44749eaa2ad0dc5bbd79c834..546731ce16c660cc417830ee927346373e781589 100644
+index 469b9980c082aa6b44749eaa2ad0dc5bbd79c834..ef374a9b7cdb5413e5f3784f5fa317f85240a6ba 100644
 --- a/cpu_emulation/backend/common/reg_alloc_spill_test.cc
 +++ b/cpu_emulation/backend/common/reg_alloc_spill_test.cc
-@@ -232,5 +232,30 @@ TEST_F(RegAllocSpillTest, SpillsTwoLifetimesOfOneRegisterInOrder) {
+@@ -232,5 +232,58 @@ TEST_F(RegAllocSpillTest, SpillsTwoLifetimesOfOneRegisterInOrder) {
    EXPECT_EQ(lifetimes.front().begin(), 9);
    EXPECT_EQ(lifetimes.back().begin(), 20);
  }
++
++// The evicted lifetime conflicts with the new one in its last access. Only that
++// access is allocated again: the one before it has its register already.
++TEST_F(RegAllocSpillTest, SeparatesConflictingLastAccess) {
++  auto append = [&](VRegLifetime* lifetime, auto reg_class, int begin) {
++    bb->insn_list().push_back(ir.NewInsn<Copy>(ir.AllocVReg(), ir.AllocVReg(), reg_class));
++    MachineInsnListPosition pos(&bb->insn_list(), std::prev(bb->insn_list().end()));
++    lifetime->AppendAccess(VRegAccess(pos, 1, begin, begin + 1));
++  };
++  VRegLifetime evicted(&arena, 0), next(&arena, 10);
++  append(&evicted, kMeta<&kRAX>, 0);
++  append(&evicted, kMeta<&kGeneralReg64>, 10);
++  append(&next, kMeta<&kRAX>, 10);
++  append(&next, kMeta<&kRAX>, 20);
++
++  HardRegAllocation allocation(&arena);
++  ASSERT_TRUE(allocation.TryAssign(&evicted));
++  ASSERT_FALSE(allocation.TryAssign(&next));
++  const auto [weight, split_kind] = allocation.ConsiderSpill(&next);
++  ASSERT_LT(weight, kInfiniteSpillWeight);
++  ASSERT_EQ(split_kind, SPLIT_CONFLICT_WITH_ACCESS_SEPARATION);
++  VRegLifetimeList lifetimes(&arena);
++  allocation.SpillAndAssign(&next, 0, &lifetimes, lifetimes.end());
++  ASSERT_EQ(lifetimes.size(), 1u);
++  EXPECT_EQ(lifetimes.front().begin(), 10);
++  EXPECT_EQ(evicted.begin(), 0);
++  EXPECT_EQ(evicted.end(), 1);
++}
 +
 +// More scalars than XMM registers. The last access of each before the spill
 +// writes 4 bytes, but the store at the end reads all 16.
@@ -1211,10 +1251,10 @@ index 0000000000000000000000000000000000000000..0271bd620dcf22cc439ba167fed8faf0
 +}  // namespace berberis::x86_64
 diff --git a/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves_test.cc b/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves_test.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..4eda8ac94ccd15c6cdc946572fa40fc203bc53b5
+index 0000000000000000000000000000000000000000..31f911925cb631944288940fd86047d99ecb7f91
 --- /dev/null
 +++ b/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves_test.cc
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,320 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -1514,6 +1554,22 @@ index 0000000000000000000000000000000000000000..4eda8ac94ccd15c6cdc946572fa40fc2
 +    }
 +  }
 +  EXPECT_EQ(copies, 3);
++}
++
++// SHA256RNDS2 reads its last operand from XMM0. Reading x there instead would
++// tie x to XMM0 for its whole lifetime.
++TEST_F(SimplifyScalarSimdMovesTest, KeepCopyToFixedRegister) {
++  auto* bb = ir_.NewBasicBlock();
++  Start(bb);
++  auto x = LoadSlot(), y = LoadSlot(), z = LoadSlot(), fixed = NewReg();
++  builder_.Gen<Copy>(fixed, x, kMeta<&kXmmReg>);
++  auto* rounds = builder_.Gen<Sha256rnds2XRegXRegReg, kNoSSA>(y, z, fixed);
++  builder_.Gen<Jump>(kNullGuestAddr);
++  const auto size = bb->insn_list().size();
++
++  ForwardReadOnlySimdCopies(&ir_);
++  EXPECT_EQ(rounds->RegAt(2), fixed);
++  EXPECT_EQ(bb->insn_list().size(), size);
 +}
 +
 +}  // namespace
@@ -4716,7 +4772,7 @@ index 2f1c536094e130bbdc80b9271d3996dc634c4224..98643538f0526ee94d2313d51429dcb2
        0x6EE1D820,  // frsqrte v0.2d, v1.2d
    };
 diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
-index b2ffd5487e25a845992f43922eecbb4300ebf151..01d776b0fd0e82f5d09517838b801fff5d48fa4f 100644
+index 4550cc4788f951bf8f3c6b00f5fef244beaa1d73..e7f993d36df446a3e4e46349e271d5dcba9f5515 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
 @@ -3361,6 +3361,26 @@ TEST_F(Arm64HeavyDifferentialFuzz, CryptoRoundsRegion) {
@@ -4747,7 +4803,7 @@ index b2ffd5487e25a845992f43922eecbb4300ebf151..01d776b0fd0e82f5d09517838b801fff
  TEST_F(Arm64HeavyDifferentialFuzz, Sha256RoundsAfterSha1Rounds) {
    Seed(0x5AA1256ULL);
 diff --git a/cpu_emulation/heavy_optimizer/arm64/loop_context_tests.cc b/cpu_emulation/heavy_optimizer/arm64/loop_context_tests.cc
-index 0c238d041bf3767abea9c000d1227be0e517eaa4..be3d19a933bc69e9fc05eb9543100ca44b8b996a 100644
+index 0c238d041bf3767abea9c000d1227be0e517eaa4..6bb3a92153f6d78028bcc5d1b71caa03a439bcf6 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/loop_context_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/loop_context_tests.cc
 @@ -1,7 +1,7 @@
@@ -4772,6 +4828,31 @@ index 0c238d041bf3767abea9c000d1227be0e517eaa4..be3d19a933bc69e9fc05eb9543100ca4
  TEST_F(Arm64HeavyLoopContextTest, ScalarChainAcrossGuestMemoryAccesses) {
    static const uint32_t code[] = {
        kLdrS1X0,       // [0] loop top
+@@ -387,6 +386,24 @@ TEST_F(Arm64HeavyLoopContextTest, VectorWriteThenScalarReadAcrossSplit) {
+   EXPECT_EQ(state_.cpu.x[6], 35u);
+ }
+ 
++// The host takes W+K of the SHA-256 rounds from XMM0. Two guest registers with
++// W+K that another instruction reads together must not both be tied to it.
++TEST_F(Arm64HeavyLoopContextTest, TwoSha256SchedulesReadTogether) {
++  static const uint32_t code[] = {
++      0x4ea21c40,  // mov v0.16b, v2.16b
++      0x4e284840,  // aese v0.16b, v2.16b
++      0x5e004000,  // sha256h q0, q0, v0.4s
++      0x5e025041,  // sha256h2 q1, q2, v2.4s
++      0xf1000529,  // subs x9, x9, #1
++      0x54ffff61,  // b.ne .-20
++  };
++  MachineCode machine_code;
++  auto [stop_pc, success, num_insns] = HeavyOptimizeRegion(
++      ToGuestAddr(code), &machine_code, HeavyOptimizeParams{.end_pc = ToGuestAddr(code + 6)});
++  EXPECT_TRUE(success);
++  EXPECT_EQ(num_insns, 6u);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
 diff --git a/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
 new file mode 100644
 index 0000000000000000000000000000000000000000..0c729b3311898d8fc20b2195e6026275e5da71c1
