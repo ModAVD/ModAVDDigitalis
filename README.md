@@ -52,13 +52,16 @@ ModAVD 用的 [Digitalis](https://github.com/DigitalisX64) ARM64 转译层：让
 - `0035-cheaper-code-emission.patch`：写出机器码更快，转译库小约 10%。
 - `0036-cheaper-register-allocation.patch`：寄存器够用时走更快的分配方法，结果不变；修复向量通道复制到自身时可能出现的崩溃。
 - `0037-later-gear-up.patch`：代码跑满 8192 次才优化，原来是 1000 次，少做很多不划算的编译。
-- `0038-per-thread-counters.patch`：运行次数由每个线程各自计，多个线程跑同一段代码时不再互相拖慢。
-- `0039-deferred-stlr-fence.patch`：STLR 后面的全屏障推迟到真正需要时才执行，解锁这类操作更快。
-- `0040-address-tag-checks.patch`：优化翻译器先检查地址带不带标签，不带就不再逐次清掉高位；遇到带标签的地址，重新翻译那段代码。
-- `0041-signal-lock-order.patch`：修复信号到达时线程查找自己、派生子进程时可能出现的几处死锁；应用派生的子进程里不启动后台优化线程。
-- `0042-fp-rounding-fixes.patch`：解释器按元素做双精度标量 `FMLA`、`FMLS` 时只舍入一次；两个操作数都是 NaN 时，`FADD`、`FMUL` 固定取第一个，和 ARM 一致。
-- `0043-scalar-fp-loops.patch`：优化翻译器在浮点循环里少清寄存器高位、少复制寄存器。
-- `0044-fp-selects-and-steps.patch`：优化翻译器用更少的指令翻译 `FCSEL`、`FRECPS`、`FRSQRTS`、`EXT`、`MOVI` 和 `FABD`。
+- `0038-deferred-stlr-fence.patch`：STLR 后面的全屏障推迟到真正需要时才执行，解锁这类操作更快。
+- `0039-address-tag-checks.patch`：优化翻译器先检查地址带不带标签，不带就不再逐次清掉高位；遇到带标签的地址，重新翻译那段代码。
+- `0040-signal-lock-order.patch`：修复信号到达时线程查找自己、派生子进程时可能出现的几处死锁；应用派生的子进程里不启动后台优化线程。
+- `0041-fp-rounding-fixes.patch`：解释器按元素做双精度标量 `FMLA`、`FMLS` 时只舍入一次；两个操作数都是 NaN 时，`FADD`、`FMUL` 固定取第一个，和 ARM 一致。
+- `0042-scalar-fp-loops.patch`：优化翻译器在浮点循环里少清寄存器高位、少复制寄存器。
+- `0043-fp-selects-and-steps.patch`：优化翻译器用更少的指令翻译 `FCSEL`、`FRECPS`、`FRSQRTS`、`EXT`、`MOVI` 和 `FABD`。
+- `0044-code-in-execution-order.patch`：后台线程按执行顺序优化代码，依次运行的代码也依次存放，每帧醒来跑一次的线程不再变慢；翻译 10 秒后还在运行的代码，跑满 1024 次就优化。
+- `0045-address-bounds-carry.patch`：修正优化翻译器推算地址范围时漏算的进位，避免漏掉地址标签检查。
+- `0046-new-code-over-old.patch`：应用把新代码直接映射到旧代码的位置时，不再运行旧的翻译；信号处理函数把代码页改成可执行后，应用可以继续运行。
+- `0047-small-races.patch`：修正两处多线程同时读写的小问题。
 
 ## 组件
 

@@ -52,13 +52,16 @@ Current patches:
 - `0035-cheaper-code-emission.patch`: machine code is written faster, and the translation library is about 10% smaller.
 - `0036-cheaper-register-allocation.patch`: a faster way to allocate registers when there are enough of them, with the same result. Fixes a possible crash when a vector lane is copied to itself.
 - `0037-later-gear-up.patch`: code is optimized after 8192 runs instead of 1000, which avoids many compilations that never pay off.
-- `0038-per-thread-counters.patch`: each thread counts runs on its own, so threads that run the same code no longer slow each other down.
-- `0039-deferred-stlr-fence.patch`: the full fence behind STLR waits until something needs it, which makes unlocking and the like faster.
-- `0040-address-tag-checks.patch`: the optimizing translator checks once whether addresses carry tags instead of clearing the top byte each time. Code that meets a tagged address is translated again.
-- `0041-signal-lock-order.patch`: fixes several possible deadlocks when a thread looks itself up as a signal arrives and when a process forks. A child forked by the app does not start the background optimizer thread.
-- `0042-fp-rounding-fixes.patch`: the interpreter rounds double-precision scalar `FMLA` and `FMLS` by element only once. If both operands are NaNs, `FADD` and `FMUL` always return the first, as on ARM.
-- `0043-scalar-fp-loops.patch`: the optimizing translator clears upper register parts and copies registers less often in floating-point loops.
-- `0044-fp-selects-and-steps.patch`: the optimizing translator needs fewer instructions for `FCSEL`, `FRECPS`, `FRSQRTS`, `EXT`, `MOVI` and `FABD`.
+- `0038-deferred-stlr-fence.patch`: the full fence behind STLR waits until something needs it, which makes unlocking and the like faster.
+- `0039-address-tag-checks.patch`: the optimizing translator checks once whether addresses carry tags instead of clearing the top byte each time. Code that meets a tagged address is translated again.
+- `0040-signal-lock-order.patch`: fixes several possible deadlocks when a thread looks itself up as a signal arrives and when a process forks. A child forked by the app does not start the background optimizer thread.
+- `0041-fp-rounding-fixes.patch`: the interpreter rounds double-precision scalar `FMLA` and `FMLS` by element only once. If both operands are NaNs, `FADD` and `FMUL` always return the first, as on ARM.
+- `0042-scalar-fp-loops.patch`: the optimizing translator clears upper register parts and copies registers less often in floating-point loops.
+- `0043-fp-selects-and-steps.patch`: the optimizing translator needs fewer instructions for `FCSEL`, `FRECPS`, `FRSQRTS`, `EXT`, `MOVI` and `FABD`.
+- `0044-code-in-execution-order.patch`: the background thread optimizes code in the order it runs, so code that runs one after the other is stored that way, and threads that wake up once per frame are no longer slower. Code that still runs 10 seconds after its translation is optimized after 1024 runs.
+- `0045-address-bounds-carry.patch`: counts a carry the optimizing translator missed when it works out how large an address can be, so that no check for address tags is left out.
+- `0046-new-code-over-old.patch`: when an app maps new code right over old code, the old translation no longer runs. If a signal handler makes a page executable, the app can go on.
+- `0047-small-races.patch`: fixes two small issues when several threads read and write at the same time.
 
 ## The component
 

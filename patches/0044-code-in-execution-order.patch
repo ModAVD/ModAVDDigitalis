@@ -1,0 +1,503 @@
+diff --git a/base/include/berberis/base/config.h b/base/include/berberis/base/config.h
+index 247bffa387b9cb6d88dea2619a8aead903e81c12..738c6c8647f506af4d3b7c10a03360ec9b233a4f 100644
+--- a/base/include/berberis/base/config.h
++++ b/base/include/berberis/base/config.h
+@@ -58,6 +58,11 @@ inline constexpr uint32_t kMaxHardRegs = 64u;
+ // Threshold for switching between gears. It takes about 100 us to optimize a region, and saves a
+ // few ns each time it runs.
+ inline constexpr uint32_t kGearSwitchThreshold = 8192;
++// But a region that still runs this long after it was translated probably goes on, e.g. once in
++// every frame of a game, which adds up to few times in a minute. That one switches as soon as it has
++// run kGearCheckPeriod times.
++inline constexpr uint32_t kSteadyRegionSeconds = 10;
++inline constexpr uint32_t kGearCheckPeriod = 1024;
+ // Scratch area size for use in intrinsics with instructions which may only work with memory.
+ inline constexpr uint32_t kScratchAreaSize = 32;
+ // Scratch area alignment (important if we would use Movaps/Movapd).
+diff --git a/runtime/arm64/execute_guest_test.cc b/runtime/arm64/execute_guest_test.cc
+index 3358e28ca248c436c58f68716874e2c7dc03db8f..41ea61d74869be252aa774b8440b3402d486dc07 100644
+--- a/runtime/arm64/execute_guest_test.cc
++++ b/runtime/arm64/execute_guest_test.cc
+@@ -474,6 +474,45 @@ void CallFunctions(uint32_t* code, size_t num, uint64_t loops) {
+   EXPECT_EQ(cpu_state.x[1], loops * num * 7);
+ }
+ 
++// Functions that run one after the other are optimized in this order, also on another thread, and end
++// up next to each other. The second time each runs less than kGearSwitchThreshold times.
++TEST(Arm64ExecuteGuest, OptimizedCodeKeepsOrder) {
++  constexpr size_t kFunctions = 1000;
++  alignas(1024) static uint32_t code[kFunctions * 8];
++  WriteFunctions(code, kFunctions);
++  InitBerberis();
++  auto* cache = TranslationCache::GetInstance();
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++  shadow->SetExecutable(ToGuestAddr(code), sizeof(code));
++  for (bool is_steady : {false, true}) {
++    CallFunctions(code, kFunctions, 2);
++    if (is_steady) {
++      for (size_t i = 0; i < kFunctions; i++) {
++        cache->LookupGuestCodeEntryUnsafeForTesting(ToGuestAddr(&code[i * 8]))->translation_time -=
++            config::kSteadyRegionSeconds;
++      }
++    }
++    CallFunctions(
++        code, kFunctions, is_steady ? config::kGearCheckPeriod : config::kGearSwitchThreshold);
++    OptimizerThread::GetInstance()->WaitUntilIdleForTesting();
++    size_t num_in_order = 0;
++    HostCodeAddr last = 0;
++    for (size_t i = 0; i < kFunctions; i++) {
++      auto* entry = cache->LookupGuestCodeEntryUnsafeForTesting(ToGuestAddr(&code[i * 8]));
++      ASSERT_EQ(entry->kind, GuestCodeEntry::Kind::kHeavyOptimized) << i;
++      const HostCodeAddr addr = entry->host_code->load();
++      num_in_order += last < addr && addr < last + 1024;
++      last = addr;
++    }
++    // Not all: the thread may start before the last ones arrive, and the first ones run on.
++    EXPECT_GT(num_in_order, kFunctions * 9 / 10);
++    InvalidateGuestRange(ToGuestAddr(code), ToGuestAddr(std::end(code)));
++  }
++  shadow->ClearExecutable(ToGuestAddr(code), sizeof(code));
++  shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++}
++
+ // Guest code may disappear while OptimizerThread still has to optimize it. Here it is also right
+ // before a page that is mapped, but behind the end of the file.
+ TEST(Arm64ExecuteGuest, UnmapCodeBeingOptimized) {
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index b6d34f624701e97654db93147ee0db9f19d72cff..50a33a7d7d9f7dabf81a844ffb8100e73b0ba9a1 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -365,6 +365,7 @@ void TranslateLockedRegion(GuestAddr pc,
+     if (g_translation_mode == TranslationMode::kTwoGear) {
+       params.enable_self_profiling = true;
+       params.counter_location = &entry->invocation_counter;
++      params.counter_threshold = config::kGearCheckPeriod;
+     }
+     std::tie(success, host_code_piece, size, kind) = TryLiteTranslateAndInstallRegion(pc, params);
+   }
+@@ -489,6 +490,9 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   // self-profiling is enabled, which the default (single-gear) mode never does.
+   CHECK(g_translation_mode == TranslationMode::kTwoGear);
+   const GuestAddr pc = GetInsnPc(state->cpu.insn_addr);
++  if (!TranslationCache::GetInstance()->IsGearUpDue(pc)) {
++    return;
++  }
+   if (!IsOptimizerThreadEnabled() ||
+       !OptimizerThread::GetInstance()->Add(pc, kOptimizerCallbacks)) {
+     TranslateRegion<TranslationGear::kSecond>(pc);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h b/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h
+index 2374757921fdfe5f34571c7b341298ef1057955e..ca25c3689704ce09b513f078ce71d770486621bc 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h
+@@ -32,7 +32,7 @@ namespace berberis {
+ 
+ // Optimizes hot regions, so that the guest threads which find them do not have to wait: they keep
+ // running the first translation. Regions that wait their turn are locked by
+-// TranslationCache::LockForGearUpTranslation. The one that has run most since then is next.
++// TranslationCache::LockForGearUpTranslation. See TranslationCache::ChooseGearUp for the order.
+ // The thread starts when needed and ends when idle, because a process only exits with its last
+ // thread.
+ class OptimizerThread {
+@@ -83,9 +83,13 @@ class OptimizerThread {
+   void WaitUntilIdleForTesting();
+ 
+  private:
+-  static constexpr size_t kMaxRegions = 512;
++  // All the code that a frame of a game runs once may arrive during the same frame.
++  static constexpr size_t kMaxRegions = 4096;
++  // How many of them to compare for the choice of the next one.
++  static constexpr size_t kMaxChoices = 512;
+ 
+   [[nodiscard]] bool StartUnsafe();
++  void RemoveUnsafe(size_t index);
+   void AbandonWaitingUnsafe();
+   void Run();
+ 
+@@ -99,10 +103,13 @@ class OptimizerThread {
+   GuestAddr optimizing_pc_ = 0;
+   size_t num_forks_ = 0;
+   void (*optimize_)(const Region& region) = nullptr;
+-  // The first num_waiting_ elements of order_ are the indices of the regions that wait, the others
+-  // those of free ones. Only changes with mutex_ held.
+-  Region* regions_ = nullptr;
+-  uint16_t order_[kMaxRegions];
++  // The first num_waiting_ elements of order are the indices of the regions that wait, oldest first,
++  // the others those of free ones. Only changes with mutex_ held. Empty while there is no thread.
++  struct Queue {
++    uint16_t order[kMaxRegions];
++    Region regions[kMaxRegions];
++  };
++  Queue* queue_ = nullptr;
+   std::atomic<size_t> num_waiting_ = 0;
+ };
+ 
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 883d0b1426f446e1d64c232a952bc9f8460ed4c0..979c2ac5daf52bb202ee56708a791c669e80b260 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -52,7 +52,7 @@ struct GuestCodeEntry {
+   // translation-in-progress.
+   uint32_t guest_size;
+ 
+-  enum class Kind {
++  enum class Kind : uint8_t {
+     kInterpreted,
+     kLiteTranslated,
+     kHeavyOptimized,
+@@ -72,7 +72,13 @@ struct GuestCodeEntry {
+ 
+   Kind kind;
+ 
+-  // The number of times this entry has been invoked.
++  // How often TranslationCache::IsGearUpDue has said no.
++  uint8_t num_gear_checks;
++
++  // When the entry was translated, see TranslationCache::GetSeconds.
++  uint16_t translation_time;
++
++  // The number of times this entry has been invoked, for a lite translation since the last check.
+   uint32_t invocation_counter;
+ };
+ 
+@@ -161,15 +167,27 @@ class TranslationCache {
+   // Does so, and returns true, if the lite translation has been invalidated.
+   bool AbandonGearUpIfInvalidated(GuestAddr pc, GuestCodeEntry* entry);
+ 
+-  // Lets a lite translated entry count up to a gear-up again.
++  // Lets a lite translated entry try to gear up again soon.
+   void PutOffGearUp(GuestAddr pc);
+ 
+-  // Which of num entries locked by LockForGearUpTranslation to translate next: returns the index of
+-  // the one that ran most since then, and true. If one of them is not wanted anymore, returns that
+-  // and false. Threads may be waiting until somebody calls AbandonGearUp.
++  // Call when the lite translation of pc has counted to config::kGearCheckPeriod. Returns whether to
++  // optimize it now. If not, it counts again.
++  [[nodiscard]] bool IsGearUpDue(GuestAddr pc);
++
++  // The clock starts again every 18 hours. The worst that can happen is that a region has to run
++  // more often to gear up.
++  [[nodiscard]] static uint16_t GetSeconds();
++
++  // Which of num entries locked by LockForGearUpTranslation, in this order, to translate next:
++  // returns its index and true. That is the first, so that regions which run one after the other end
++  // up next to each other. A thread that wakes up for every frame of a game, with cold caches, may
++  // take 20% more time otherwise. Only a region that has run kMuchHotter times more since it was
++  // locked goes first. If an entry is not wanted anymore, returns that and false. Threads may be
++  // waiting until somebody calls AbandonGearUp.
+   // Needs no mutex: nobody erases locked entries, and the choice may be a little outdated.
+   template <typename GetEntry>
+   [[nodiscard]] static std::pair<size_t, bool> ChooseGearUp(size_t num, GetEntry&& get_entry) {
++    constexpr uint32_t kMuchHotter = 256;
+     size_t best = 0;
+     uint32_t best_count = 0;
+     for (size_t i = 0; i < num; i++) {
+@@ -181,7 +199,9 @@ class TranslationCache {
+       const uint32_t count =
+           std::atomic_ref(entry->invocation_counter).load(std::memory_order_relaxed) -
+           kFarBelowThreshold;
+-      if (count > best_count) {
++      if (i == 0) {
++        best_count = count + kMuchHotter;
++      } else if (count > best_count) {
+         best = i;
+         best_count = count;
+       }
+diff --git a/runtime_primitives/optimizer_thread.cc b/runtime_primitives/optimizer_thread.cc
+index 58ab6310a68259f55363219c3d7998f6d1ad3632..f993b590b3743fac9186389295f8f58772cdf4ad 100644
+--- a/runtime_primitives/optimizer_thread.cc
++++ b/runtime_primitives/optimizer_thread.cc
+@@ -19,6 +19,7 @@
+ #include <pthread.h>
+ #include <sched.h>
+ #include <signal.h>
++#include <sys/mman.h>
+ #include <sys/resource.h>
+ #include <sys/uio.h>
+ 
+@@ -61,9 +62,7 @@ class ScopedAllSignalsBlocker {
+ 
+ }  // namespace
+ 
+-OptimizerThread::OptimizerThread() : pid_(GetpidSyscall()) {
+-  std::iota(std::begin(order_), std::end(order_), 0);
+-}
++OptimizerThread::OptimizerThread() : pid_(GetpidSyscall()) {}
+ 
+ OptimizerThread* OptimizerThread::GetInstance() {
+   static auto* g_optimizer_thread = NewForever<OptimizerThread>();
+@@ -102,6 +101,10 @@ bool OptimizerThread::StartUnsafe() {
+       this);
+   RTSigprocmaskSyscallOrDie(SIG_SETMASK, &old_mask, nullptr);
+   pthread_attr_destroy(&attr);
++  if (!queue_) {
++    queue_ = static_cast<Queue*>(MmapOrDie(sizeof(Queue)));
++  }
++  std::iota(std::begin(queue_->order), std::end(queue_->order), 0);
+   is_started_ = error == 0;
+   is_disabled_ = error != 0;  // Do not try again for each region.
+   return is_started_;
+@@ -127,10 +130,7 @@ bool OptimizerThread::Add(GuestAddr pc, const Callbacks& callbacks) {
+   if (!entry) {
+     return true;
+   }
+-  if (!regions_) {
+-    regions_ = static_cast<Region*>(MmapOrDie(kMaxRegions * sizeof(Region)));
+-  }
+-  Region& region = regions_[order_[num_waiting_]];
++  Region& region = queue_->regions[queue_->order[num_waiting_]];
+   // The region may end long before kMaxCodeSize. Nothing keeps the page behind it from going away,
+   // and a mapping may be longer than its file: let the kernel copy what is there.
+   iovec dst{region.code, std::min(callbacks.get_code_size(pc), kMaxCodeSize)};
+@@ -152,18 +152,25 @@ bool OptimizerThread::Add(GuestAddr pc, const Callbacks& callbacks) {
+ void OptimizerThread::AbandonInvalidated(GuestAddr pc) {
+   std::unique_lock<std::mutex> lock(mutex_);
+   for (size_t i = num_waiting_; i-- > 0;) {
+-    const Region& region = regions_[order_[i]];
++    const Region& region = queue_->regions[queue_->order[i]];
+     if (TranslationCache::GetInstance()->AbandonGearUpIfInvalidated(region.pc, region.entry)) {
+-      std::swap(order_[i], order_[--num_waiting_]);
++      RemoveUnsafe(i);
+     }
+   }
+   // Sleep: the thread may need this CPU to finish.
+   changed_.wait(lock, [this, pc] { return !is_optimizing_ || optimizing_pc_ != pc; });
+ }
+ 
++// Keeps the others in order.
++void OptimizerThread::RemoveUnsafe(size_t index) {
++  uint16_t* order = queue_->order;
++  std::rotate(order + index, order + index + 1, order + num_waiting_);
++  num_waiting_--;
++}
++
+ void OptimizerThread::AbandonWaitingUnsafe() {
+   while (num_waiting_ != 0) {
+-    const Region& region = regions_[order_[--num_waiting_]];
++    const Region& region = queue_->regions[queue_->order[--num_waiting_]];
+     TranslationCache::GetInstance()->AbandonGearUp(region.pc, region.entry);
+   }
+ }
+@@ -195,19 +202,25 @@ void OptimizerThread::Run() {
+       continue;
+     }
+     is_optimizing_ = true;
+-    auto [index, is_wanted] = cache->ChooseGearUp(
+-        num_waiting_, [this](size_t i) { return regions_[order_[i]].entry; });
+-    region = regions_[order_[index]];
+-    std::swap(order_[index], order_[--num_waiting_]);
++    auto [index, is_wanted] =
++        cache->ChooseGearUp(std::min(num_waiting_.load(), kMaxChoices), [this](size_t i) {
++          return queue_->regions[queue_->order[i]].entry;
++        });
++    region = queue_->regions[queue_->order[index]];
++    RemoveUnsafe(index);
+     optimizing_pc_ = region.pc;
++    const auto optimize = optimize_;
+     lock.unlock();
+     if (is_wanted) {
+-      optimize_(region);
++      optimize(region);
+     } else {
+       cache->AbandonGearUp(region.pc, region.entry);
+     }
+     lock.lock();
+   }
++  AbandonWaitingUnsafe();
++  // It may take long until so many wait again.
++  madvise(queue_, sizeof(Queue), MADV_DONTNEED);
+   is_started_ = false;
+   changed_.notify_all();
+ }
+@@ -248,10 +261,10 @@ void OptimizerThread::ResumeAfterFork() {
+ 
+ void OptimizerThread::ResetAfterFork() {
+   // Another thread may have been in Add.
+-  Region* regions = regions_;
++  Queue* queue = queue_;
+   bool is_disabled = is_disabled_;
+   new (this) OptimizerThread();
+-  regions_ = regions;
++  queue_ = queue;
+   is_disabled_ = is_disabled;
+ }
+ 
+diff --git a/runtime_primitives/optimizer_thread_test.cc b/runtime_primitives/optimizer_thread_test.cc
+index 273d5e386ff42dfbd9a9e621c809940f2b2d1b98..3221611d00855f08c46a3cb7b7c68e10da8e831b 100644
+--- a/runtime_primitives/optimizer_thread_test.cc
++++ b/runtime_primitives/optimizer_thread_test.cc
+@@ -31,6 +31,7 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "berberis/base/config.h"
+ #include "berberis/base/host_signal.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -45,7 +46,7 @@ using Kind = GuestCodeEntry::Kind;
+ 
+ constexpr HostCodeAddr kLiteCode = 0x1000;
+ constexpr HostCodeAddr kHeavyCode = 0x2000;
+-constexpr size_t kNumRegions = 600;
++constexpr size_t kNumRegions = 4200;
+ 
+ alignas(64) uint32_t g_code[kNumRegions][16];
+ 
+@@ -151,6 +152,32 @@ TEST_F(OptimizerThreadTest, HottestFirst) {
+   EXPECT_EQ(g_optimized, (std::vector{Pc(0), Pc(3), Pc(2), Pc(1), Pc(4)}));
+ }
+ 
++// Regions that run one after the other should end up next to each other.
++TEST_F(OptimizerThreadTest, KeepsOrder) {
++  Hold(0);
++  std::vector<GuestAddr> expected{Pc(0)};
++  for (size_t i = 1; i <= 1000; i++) {
++    const size_t region = i * 10 % 1001;
++    ASSERT_TRUE(Add(region));
++    Entry(region)->invocation_counter += i % 200;
++    expected.push_back(Pc(region));
++  }
++  cache_->InvalidateGuestRange(Pc(500), Pc(500) + 4);
++  thread_->AbandonInvalidated(Pc(500));
++  Release();
++  // Nor those before it that might have been optimized across it.
++  std::erase_if(expected, [this](GuestAddr pc) {
++    GuestCodeEntry* entry = cache_->LookupGuestCodeEntryUnsafeForTesting(pc);
++    return !entry || entry->kind != Kind::kHeavyOptimized;
++  });
++  EXPECT_GT(expected.size(), 800u);
++  EXPECT_LT(expected.size(), 1001u);
++  ASSERT_EQ(g_optimized.size(), expected.size());
++  for (size_t i = 0; i < expected.size(); i++) {
++    ASSERT_EQ(g_optimized[i], expected[i]) << i;
++  }
++}
++
+ TEST_F(OptimizerThreadTest, SkipsInvalidated) {
+   Hold(0);
+   for (size_t i = 1; i <= 3; i++) {
+@@ -214,7 +241,8 @@ TEST_F(OptimizerThreadTest, PutsOffWhatDoesNotFit) {
+   }
+   EXPECT_LT(num_gearing_up, kNumRegions);
+   EXPECT_EQ(Entry(kNumRegions - 1)->kind, Kind::kLiteTranslated);
+-  EXPECT_EQ(Entry(kNumRegions - 1)->invocation_counter, 0u);
++  EXPECT_GT(Entry(kNumRegions - 1)->invocation_counter, config::kGearCheckPeriod / 2);
++  EXPECT_LT(Entry(kNumRegions - 1)->invocation_counter, config::kGearCheckPeriod);
+   Release();
+   EXPECT_EQ(g_optimized.size(), num_gearing_up);
+   ASSERT_TRUE(Add(kNumRegions - 1));
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 3a74fc466083f517727ffad016f39b5db4c3132f..521bb75bbeb5bfc2c5e4631021c6dd80e577b942 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -16,6 +16,8 @@
+ 
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
++#include <time.h>
++
+ #include <algorithm>
+ #include <atomic>
+ #include <bit>
+@@ -161,10 +163,35 @@ void TranslationCache::PutOffGearUp(GuestAddr pc) {
+   std::lock_guard lock(shard.mutex);
+   auto* entry = shard.LookupGuestCodeEntryUnsafe(pc);
+   if (entry && entry->kind == GuestCodeEntry::Kind::kLiteTranslated) {
+-    SetInvocationCounterUnsafe(entry, 0);
++    SetInvocationCounterUnsafe(entry, config::kGearCheckPeriod * 3 / 4);
+   }
+ }
+ 
++bool TranslationCache::IsGearUpDue(GuestAddr pc) {
++  constexpr uint32_t kMaxChecks = config::kGearSwitchThreshold / config::kGearCheckPeriod;
++  static_assert(kMaxChecks <= UINT8_MAX);
++  Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
++  auto* entry = shard.LookupGuestCodeEntryUnsafe(pc);
++  if (!entry || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
++    // LockForGearUpTranslation deals with it.
++    return true;
++  }
++  const uint16_t age = GetSeconds() - entry->translation_time;
++  if (age >= config::kSteadyRegionSeconds || entry->num_gear_checks + 1u >= kMaxChecks) {
++    return true;
++  }
++  entry->num_gear_checks++;
++  SetInvocationCounterUnsafe(entry, 0);
++  return false;
++}
++
++uint16_t TranslationCache::GetSeconds() {
++  timespec now;
++  clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
++  return static_cast<uint16_t>(now.tv_sec);
++}
++
+ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+                                               GuestCodeEntry* entry,
+                                               uint32_t guest_size,
+@@ -200,6 +227,8 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   entry->host_size = code.size;
+   entry->guest_size = guest_size;
+   entry->kind = kind;
++  entry->num_gear_checks = 0;
++  entry->translation_time = GetSeconds();
+   shard.UpdateEmptyRangeUnsafe(pc, guest_size);
+ 
+   size_t num_erased = shard.translating.erase(pc);
+@@ -309,7 +338,7 @@ GuestCodeEntry* TranslationCache::Shard::AddUnsafe(GuestAddr pc,
+                                                    GuestCodeEntry::Kind kind,
+                                                    bool* added) {
+   auto [it, inserted] = guest_entries.emplace(
+-      std::pair{pc, GuestCodeEntry{host_code_ptr, host_code_piece.size, guest_size, kind, 0}});
++      std::pair{pc, GuestCodeEntry{host_code_ptr, host_code_piece.size, guest_size, kind, 0, 0, 0}});
+ 
+   if (inserted) {
+     UpdateEmptyRangeUnsafe(pc, guest_size);
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index bd876b854f67fb1cef8c68e59cbb003abbdb49ea..1becf4cf5f08364c1a0ae88d34e8703f6ca22c7d 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -939,6 +939,42 @@ TEST(TranslationCacheTest, TranslationStatesTest) {
+   TranslationCacheTestRunThreads<TestTranslationWorker>();
+ }
+ 
++TEST(TranslationCacheTest, IsGearUpDue) {
++  constexpr uint32_t kMaxChecks = config::kGearSwitchThreshold / config::kGearCheckPeriod;
++  TranslationCache tc;
++  ASSERT_TRUE(Translate(&tc, kGuestPC, 4, kHostCodeStub));
++  GuestCodeEntry* entry = tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC);
++  entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
++  EXPECT_LE(static_cast<uint16_t>(TranslationCache::GetSeconds() - entry->translation_time), 1);
++  auto is_due = [&] {
++    entry->invocation_counter = config::kGearCheckPeriod + 1;
++    return tc.IsGearUpDue(kGuestPC);
++  };
++  for (uint32_t i = 1; i < kMaxChecks; i++) {
++    EXPECT_FALSE(is_due());
++    EXPECT_EQ(entry->invocation_counter, 0u);
++  }
++  EXPECT_TRUE(is_due());
++  // It stays so if it has to wait.
++  tc.PutOffGearUp(kGuestPC);
++  EXPECT_GT(entry->invocation_counter, 0u);
++  EXPECT_TRUE(is_due());
++
++  // Code that goes on for long does not have to run that often.
++  entry->num_gear_checks = 0;
++  entry->translation_time = TranslationCache::GetSeconds() - config::kSteadyRegionSeconds / 2;
++  EXPECT_FALSE(is_due());
++  entry->translation_time = TranslationCache::GetSeconds() - config::kSteadyRegionSeconds;
++  EXPECT_TRUE(is_due());
++
++  // The others are for LockForGearUpTranslation.
++  ASSERT_NE(tc.LockForGearUpTranslation(kGuestPC), nullptr);
++  const uint32_t counter = entry->invocation_counter;
++  EXPECT_TRUE(tc.IsGearUpDue(kGuestPC));
++  EXPECT_EQ(entry->invocation_counter, counter);
++  EXPECT_TRUE(tc.IsGearUpDue(kGuestPC + 4));
++}
++
+ constexpr size_t kGuestGearShiftRange = 64;
+ 
+ void TestTriggerGearShiftForAddresses(

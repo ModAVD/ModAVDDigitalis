@@ -785,24 +785,19 @@ index 7ea8ae59597f8e44b92d5ef9afea656326cd1d4d..6eaea498163164afbd2c587ad5c96939
    }
  
 diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
-index 47e66077298aec42c275ce9586ca9c089e845e2c..1f701bea031bd01f35ac4c7bc2890967eb78a243 100644
+index e1661173dff14f99dac1321563c461b9258a8a8c..f7de98af0d9c80b9dbbe7c7561295e3bb0864b8a 100644
 --- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
 +++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
-@@ -73,6 +73,12 @@ struct ThreadState {
+@@ -62,8 +62,21 @@ struct ThreadState {
+ 
    // Is Optimized ABI currently enabled.
    bool is_optimized_inter_region_abi_enabled = false;
- 
++
 +  // An STLR has run since the last full host fence. Arm orders it before every later LDAR and
 +  // LDAXR, x86 does not. The fence costs many times the store, so it is left to those who need
 +  // the order: these loads, and host code, which relies on fences next to stores.
 +  // Not in CPUState, where a guest signal handler's return would take it back.
 +  bool is_stlr_fence_pending = false;
-+
-   // How often the thread entered lite translated regions, in units that make the counter overflow
-   // after kRegionCounterPeriod times. Only then they are added to GuestCodeEntry: threads that run
-   // the same code would otherwise take its cache line from each other every time.
-@@ -80,6 +86,13 @@ struct ThreadState {
-   int32_t region_counters[kNumRegionCounters];
  };
  
 +// The fence translated code left out, for host code.
@@ -840,7 +835,7 @@ index fc2b833d6b0e3fd6f24c39b4956e1b20bd3ab374..043c68fd4d78f852b8266c89fdc96ace
          "libberberis_guest_state_arm64_headers",
          "libberberis_runtime_headers",
 diff --git a/runtime/arm64/execute_guest_test.cc b/runtime/arm64/execute_guest_test.cc
-index b52078727150a6b21b9ed7770a10659453af4fbd..e9e81f54ad21cb49fbfe7585c49532d1854b0a7d 100644
+index 1d3d334ee4ab9d65046ee98a419db39635dbaec3..980ae1d48b01e1282a6da7ab09271dd17a058f7d 100644
 --- a/runtime/arm64/execute_guest_test.cc
 +++ b/runtime/arm64/execute_guest_test.cc
 @@ -35,6 +35,7 @@
