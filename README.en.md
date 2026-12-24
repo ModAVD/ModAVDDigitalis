@@ -26,6 +26,22 @@ Current patches:
 - `0009-jni-thread-lookup.patch`: finding the current thread and its JNIEnv no longer takes system calls or a global lock.
 - `0010-heavy-integer.patch`: the optimizing translator forwards registers across basic blocks, uses the x86 flags and carry directly, and uses BMI instructions for shifts and bit operations.
 - `0011-heavy-fp.patch`: the optimizing translator keeps scalar floating point in registers inside loops, feeds floating-point compares straight into branches and selects, and keeps division, conversions and estimates in line. Fixes double rounding when converting unsigned integers to single precision.
+- `0012-fork-while-translating.patch`: when an app forks, it first waits until other threads are out of the translator's locks, so the child no longer hangs on them.
+- `0013-atomic-faults.patch`: when an atomic instruction in the optimizing translator hits a bad address, the signal reaches the app's own handler.
+- `0014-store-barriers.patch`: store-only barriers and STLR now include an SFENCE, which also orders writes to memory mapped by the graphics driver.
+- `0015-fp-environment.patch`: `FRINTX` and `FRINTI` round the way the app has selected, and the optimizing translator no longer loses the Invalid Operation flag of floating-point compares.
+- `0016-signal-state.patch`: signal handlers find the condition flags where ARM puts them and can change them, the app's rounding mode is restored after a handler returns, and two deadlocks in signal handling are fixed.
+- `0017-icache-clearing.patch`: the lite translator translates `IC IVAU` (instruction cache clearing) itself and cancels only the translations it may affect, so other threads are no longer disturbed.
+- `0018-peek-host-code.patch`: looking up which code to run for an address no longer allocates memory for the jump table on the way.
+- `0019-signal-fp-state.patch`: changes a signal handler makes to FPCR or FPSR take effect after it returns; if it interrupted x86 code, only what the handler changed is applied.
+- `0020-saturating-shift-qc.patch`: saturating shifts by register (`SQSHL`, `UQRSHL` and so on) now set the saturation flag FPSR.QC. The optimizing translator supports the vector shifts of this family; only the saturating ones of 64-bit lanes stay in the lite translator.
+- `0021-saturating-add-2d.patch`: saturating additions and subtractions of two 64-bit lanes (`SQADD`, `UQSUB` and so on) no longer fall back to the interpreter, and the 64-bit forms set FPSR.QC.
+- `0022-pairwise-min-max.patch`: the lite translator translates pairwise vector maximum and minimum (`FMAXP`, `FMINP` and so on), so loops with them reach the optimizing translator. Fixes the results of maximum and minimum instructions in flush-to-zero mode, and Invalid Operation flags they set without a reason.
+- `0023-pair-address-mask.patch`: the optimizing translator removes the address tag of LDP/STP only once.
+- `0024-multiply-without-accumulator.patch`: `MUL`, `SMULL` and `UMULL` no longer add a zero.
+- `0025-subp.patch`: `SUBP` and `SUBPS` (subtracting addresses without their tags) are translated instead of falling back to the interpreter.
+- `0026-sha3-sha512.patch`: `EOR3`, `BCAX`, `RAX1`, `XAR`, `SHA512SU0` and `SHA512SU1` are translated instead of falling back to the interpreter.
+- `0027-constant-folding.patch`: the lite translator turns a run of instructions that compute constants into one assignment. The optimizing translator jumps straight to the target of an indirect branch if it is constant.
 
 ## The component
 

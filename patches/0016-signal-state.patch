@@ -1,0 +1,314 @@
+diff --git a/guest_os_primitives/arm64/guest_context_arch.h b/guest_os_primitives/arm64/guest_context_arch.h
+index c83b2662f2b28f0fa9e2057b6e32e27b9d01833a..060becce6ec4eee7f1586d0017eeaeab15a550f0 100644
+--- a/guest_os_primitives/arm64/guest_context_arch.h
++++ b/guest_os_primitives/arm64/guest_context_arch.h
+@@ -46,7 +46,11 @@ class GuestContext {
+     memcpy(ctx_.uc_mcontext.regs, cpu->x, sizeof(ctx_.uc_mcontext.regs));
+     ctx_.uc_mcontext.sp = cpu->sp;
+     ctx_.uc_mcontext.pc = cpu->insn_addr;
+-    ctx_.uc_mcontext.pstate = cpu->flags;
++    // PSTATE has N, Z, C and V in bits 31-28.
++    ctx_.uc_mcontext.pstate = (cpu->flags & CPUState::kFlagNegative ? 1u << 31 : 0) |
++                              (cpu->flags & CPUState::kFlagZero ? 1u << 30 : 0) |
++                              (cpu->flags & CPUState::kFlagCarry ? 1u << 29 : 0) |
++                              (cpu->flags & CPUState::kFlagOverflow ? 1u << 28 : 0);
+ 
+     // Per the Linux arm64 ABI, FPSIMD state is delivered to the guest signal
+     // handler as a chained _aarch64_ctx block at the start of
+@@ -79,7 +83,11 @@ class GuestContext {
+     memcpy(cpu->x, ctx_.uc_mcontext.regs, sizeof(ctx_.uc_mcontext.regs));
+     cpu->sp = ctx_.uc_mcontext.sp;
+     cpu->insn_addr = ctx_.uc_mcontext.pc;
+-    cpu->flags = static_cast<uint16_t>(ctx_.uc_mcontext.pstate);
++    const uint64_t pstate = ctx_.uc_mcontext.pstate;
++    cpu->flags = (pstate & 1u << 31 ? CPUState::kFlagNegative : 0) |
++                 (pstate & 1u << 30 ? CPUState::kFlagZero : 0) |
++                 (pstate & 1u << 29 ? CPUState::kFlagCarry : 0) |
++                 (pstate & 1u << 28 ? CPUState::kFlagOverflow : 0);
+ 
+     // Restore FPSIMD from the chained block at the start of __reserved.
+     // If the guest handler clobbered or unchained the FPSIMD context, the
+diff --git a/guest_os_primitives/arm64/guest_signal_fp_env_test.cc b/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
+index 590e76ba3047be2eeee5f91ee0bb8a327a76b33e..ae652dc7528860649fcb72b8d1e4f141f9a7e86f 100644
+--- a/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
++++ b/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
+@@ -5,14 +5,23 @@
+ #include <pthread.h>
+ #include <signal.h>
+ #include <sys/syscall.h>
++#include <sys/wait.h>
++#include <time.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
+ #include <cstdint>
++#include <cstring>
++#include <iterator>
+ 
+ #include "berberis/guest_abi/guest_call.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_os_primitives/guest_signal.h"
+ #include "berberis/guest_os_primitives/guest_signal_arch.h"
++#include "berberis/guest_os_primitives/guest_thread.h"
++#include "berberis/guest_os_primitives/guest_thread_manager.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime/berberis.h"
+ 
+@@ -83,6 +92,167 @@ TEST(GuestSignalFpEnv, HandlerInheritsFpcrAndFpsr) {
+   EXPECT_EQ(result.two_thirds, 0x3f2aaaaau);  // Rounded to nearest it ends in b.
+ }
+ 
++// The signal arrives in translated code, which handles it at the next loop iteration.
++TEST(GuestSignalFpEnv, InterruptedCodeKeepsItsFpcr) {
++  struct Shared {
++    std::atomic<uint32_t> tid;
++    std::atomic<uint32_t> started;
++    std::atomic<uint32_t> handled;
++    uint32_t unused;
++    uint64_t third;
++    uint64_t fpcr;
++  };
++  Shared shared{};
++  auto body = [](void* arg) -> void* {
++    InitBerberis();
++    alignas(8) static const uint32_t handler[] = {
++        0x52a01803,  // mov w3, #0xc00000
++        0xd51b4403,  // msr fpcr, x3 (round toward zero)
++        0x5280002a,  // mov w10, #1
++        0xb9000aaa,  // str w10, [x21, #8]
++        0xd65f03c0,  // ret
++    };
++    static const uint32_t code[] = {
++        0xa9bf57fe,  // stp x30, x21, [sp, #-16]!
++        0xaa0003f5,  // mov x21, x0
++        0x5280002a,  // mov w10, #1
++        0xb90006aa,  // str w10, [x21, #4]
++        0xb9400aab,  // ldr w11, [x21, #8]
++        0x34ffffeb,  // cbz w11, .-4
++        0x1e2e1000,  // fmov s0, #1.0
++        0x1e211001,  // fmov s1, #3.0
++        0x1e211800,  // fdiv s0, s0, s1
++        0x1e26000a,  // fmov w10, s0
++        0xf9000aaa,  // str x10, [x21, #16]
++        0xd53b440a,  // mrs x10, fpcr
++        0xf9000eaa,  // str x10, [x21, #24]
++        0xd51b441f,  // msr fpcr, xzr
++        0xa8c157fe,  // ldp x30, x21, [sp], #16
++        0xd65f03c0,  // ret
++    };
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(handler), sizeof(handler));
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
++    Guest_sigaction action{}, old_action{};
++    action.guest_sa_sigaction = ToGuestAddr(handler);
++    action.sa_flags = SA_SIGINFO;
++    int error = 0;
++    EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error));
++    static_cast<Shared*>(arg)->tid = syscall(SYS_gettid);
++    GuestCall call;
++    call.AddArgGuestAddr(ToGuestAddr(arg));
++    call.RunVoid(ToGuestAddr(code));
++    EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &old_action, nullptr, &error));
++    return nullptr;
++  };
++  pthread_t thread;
++  ASSERT_EQ(0, pthread_create(&thread, nullptr, body, &shared));
++  while (shared.started == 0) {
++    usleep(100);
++  }
++  ASSERT_EQ(0, syscall(SYS_tgkill, getpid(), shared.tid.load(), SIGUSR1));
++  ASSERT_EQ(0, pthread_join(thread, nullptr));
++  EXPECT_EQ(shared.third, 0x3eaaaaabu);  // Rounded toward zero it ends in a.
++  EXPECT_EQ(shared.fpcr, 0u);
++}
++
++// A signal may arrive while this thread changes the table of signal actions.
++TEST(GuestSignalAction, SetHandlerWhileSignalsArrive) {
++  auto run = [] {
++    InitBerberis();
++    alignas(8) static const uint32_t handler[] = {0xd65f03c0};  // ret
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(handler), sizeof(handler));
++    Guest_sigaction action{}, old_action{};
++    action.guest_sa_sigaction = ToGuestAddr(handler);
++    action.sa_flags = SA_SIGINFO;
++    int error = 0;
++    bool ok = SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error);
++    static std::atomic<bool> stop = false;
++    static const pid_t tid = syscall(SYS_gettid);
++    pthread_t thread;
++    ok &= pthread_create(
++              &thread,
++              nullptr,
++              [](void*) -> void* {
++                const time_t begin = time(nullptr);
++                while (!stop) {
++                  if (time(nullptr) > begin + 20) {
++                    _exit(2);  // The other thread hangs.
++                  }
++                  syscall(SYS_tgkill, getpid(), tid, SIGUSR1);
++                  usleep(20);
++                }
++                return nullptr;
++              },
++              nullptr) == 0;
++    for (int i = 0; ok && i < 100000; i++) {
++      ok &= SetGuestSignalHandler(SIGUSR2, &action, &old_action, &error);
++    }
++    stop = true;
++    pthread_join(thread, nullptr);
++    _exit(ok ? 0 : 1);
++  };
++  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
++}
++
++// Signals run their handler right away during a syscall. One that arrives during a fork must not
++// wait for a lock which the fork holds, to translate its handler.
++TEST(GuestSignalAction, ForkWhileSignalsArrive) {
++  auto run = [] {
++    InitBerberis();
++    static uint32_t rets[1 << 17];
++    std::fill(std::begin(rets), std::end(rets), 0xd65f03c0);
++    static uint32_t* next = rets;
++    alignas(8) static uint32_t handler[8] = {
++        0x580000c9,  // ldr x9, &handler[6]
++        0xf940012a,  // ldr x10, [x9]
++        0x9100114b,  // add x11, x10, #4
++        0xf900012b,  // str x11, [x9]
++        0xd61f0140,  // br x10  (to a ret that has not been translated)
++    };
++    const GuestAddr next_addr = ToGuestAddr(&next);
++    memcpy(&handler[6], &next_addr, sizeof(next_addr));
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(rets), sizeof(rets));
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(handler), sizeof(handler));
++    Guest_sigaction action{}, old_action{};
++    action.guest_sa_sigaction = ToGuestAddr(handler);
++    action.sa_flags = SA_SIGINFO;
++    int error = 0;
++    bool ok = SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error);
++    static std::atomic<bool> stop = false;
++    static const pid_t tid = syscall(SYS_gettid);
++    pthread_t thread;
++    ok &= pthread_create(
++              &thread,
++              nullptr,
++              [](void*) -> void* {
++                const time_t begin = time(nullptr);
++                while (!stop && next < std::end(rets) - 1) {
++                  if (time(nullptr) > begin + 20) {
++                    _exit(2);  // The other thread hangs.
++                  }
++                  syscall(SYS_tgkill, getpid(), tid, SIGUSR1);
++                  usleep(20);
++                }
++                return nullptr;
++              },
++              nullptr) == 0;
++    for (int i = 0; ok && i < 200; i++) {
++      pid_t pid = CloneGuestThread(GetCurrentGuestThread(), SIGCHLD, 0, 0, 0, 0);
++      if (pid == 0) {
++        _exit(0);
++      }
++      int status = -1;
++      while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {
++      }
++      ok &= status == 0;
++    }
++    stop = true;
++    pthread_join(thread, nullptr);
++    _exit(ok && next != rets ? 0 : 1);
++  };
++  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/guest_os_primitives/arm64/ucontext_layout_test.cc b/guest_os_primitives/arm64/ucontext_layout_test.cc
+index 0e8b55066b5f3a11f7c2127debbdf5bc68ed4024..7bbed978ac7a4920656b0d967011b7ef513a9258 100644
+--- a/guest_os_primitives/arm64/ucontext_layout_test.cc
++++ b/guest_os_primitives/arm64/ucontext_layout_test.cc
+@@ -77,7 +77,7 @@ void FillCpuState(CPUState* cpu) {
+   }
+   cpu->sp = 0xBB00BB00BB00BB00ULL;
+   cpu->insn_addr = 0xCC00CC00CC00CC00ULL;
+-  cpu->flags = 0xABCDU;
++  cpu->flags = CPUState::kFlagNegative | CPUState::kFlagCarry;
+   // FPSR bit 27 (QC, saturation) + bit 7 (IDC) — distinct, non-zero pattern
+   // that maps onto bits we actually emulate.
+   cpu->emulated_fpsr = (1U << 27) | (1U << 7);
+@@ -111,8 +111,7 @@ TEST(UContextLayout, SigcontextOffsetsMatchBionic) {
+   }
+   EXPECT_EQ(ReadAt<uint64_t>(mctx, kSpOff), 0xBB00BB00BB00BB00ULL);
+   EXPECT_EQ(ReadAt<uint64_t>(mctx, kPcOff), 0xCC00CC00CC00CC00ULL);
+-  // pstate is uint64; CPUState::flags is uint16, zero-extended at the boundary.
+-  EXPECT_EQ(ReadAt<uint64_t>(mctx, kPstateOff), 0xABCDULL);
++  EXPECT_EQ(ReadAt<uint64_t>(mctx, kPstateOff), 1u << 31 | 1u << 29) << "PSTATE.N and PSTATE.C";
+ }
+ 
+ TEST(UContextLayout, FpsimdEmbeddedInReservedWithBionicMagic) {
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index 6b8ea917f74e4a2875af2c644b169255b3527de7..a4d8ac2f69f77c6b2030ebc5f2f1fefb309d335a 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -196,7 +196,15 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
+ 
+     // Run recovery code to restore precise context and exit generated code.
+     uintptr_t addr = GetHostRegIP(ucontext);
+-    uintptr_t recovery_addr = FindRecoveryCode(addr, thread->state());
++    // region digitalis
++    // uintptr_t recovery_addr = FindRecoveryCode(addr, thread->state());
++    // Another signal would lock the mutex of the code pool again.
++    uintptr_t recovery_addr;
++    {
++      ScopedSignalBlocker signal_blocker;
++      recovery_addr = FindRecoveryCode(addr, thread->state());
++    }
++    // endregion
+ 
+     if (recovery_addr) {
+       if (!IsConfigFlagSet(kAccurateSigsegv)) {
+@@ -444,6 +452,10 @@ void GuestThread::SetDefaultSignalActionsTable() {
+ }
+ 
+ void GuestThread::CloneSignalActionsTableFrom(GuestSignalActionsTable* from_table) {
++  // region digitalis
++  // A signal that is handled right here would lock the mutex again.
++  ScopedSignalBlocker signal_blocker;
++  // endregion
+   // Need lock to make sure from_table isn't changed concurrently.
+   std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
+   signal_actions_ = std::make_shared<GuestSignalActionsTable>(*from_table);
+@@ -676,6 +688,10 @@ bool SetGuestSignalHandler(int signal,
+     act = nullptr;
+   }
+ 
++  // region digitalis
++  // A signal that is handled right here would lock the mutex again.
++  ScopedSignalBlocker signal_blocker;
++  // endregion
+   std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
+   GuestSignalAction& action = GetCurrentGuestThread()->GetSignalActionsTable()->at(signal - 1);
+   return action.Change(signal, act, HandleHostSignal, old_act, error);
+diff --git a/guest_os_primitives/guest_signal_handling_arch.cc b/guest_os_primitives/guest_signal_handling_arch.cc
+index 10e853db847dc16eef732ee9cd177161ed0d7bfe..bc816cd70d6c5255fc017edd66755b310df7cc09 100644
+--- a/guest_os_primitives/guest_signal_handling_arch.cc
++++ b/guest_os_primitives/guest_signal_handling_arch.cc
+@@ -149,6 +149,17 @@ void ProcessGuestSignal(GuestThread* thread, const Guest_sigaction* sa, Guest_si
+   // endregion
+   // Restore state from ucontext, it may be updated by the handler.
+   ctx.Restore(&state->cpu);
++  // region digitalis
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
++  // MXCSR holds the FPCR mode and new FPSR flags of the handler. Go back to the mode of the
++  // restored FPCR (RMode counts up and down the other way round, FZ is FTZ and DAZ) and no flags:
++  // Save() moved the older ones to FPSR.
++  const uint32_t fpcr = state->cpu.cached_fpcr;
++  const uint32_t mxcsr = 0x1F80 | (fpcr >> 22 & 1) << 14 | (fpcr >> 23 & 1) << 13 |
++                         ((fpcr >> 24 & 1) ? 0x8040 : 0);
++  asm volatile("ldmxcsr %0" : : "m"(mxcsr));
++#endif
++  // endregion
+ }
+ 
+ }  // namespace berberis

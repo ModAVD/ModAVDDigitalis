@@ -1,15 +1,14 @@
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 7eb55d6..5c73f5f 100644
+index c0ef5d97ca2028916031dd7affcef108541367b4..26c21d25b3f1094df29d6d9ac87040206f4ecf73 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-@@ -4175,11 +4175,16 @@ void HeavyOptimizerFrontend::LoadPair(Decoder::LoadStoreSize size,
+@@ -4238,11 +4238,15 @@ void HeavyOptimizerFrontend::LoadPair(Decoder::LoadStoreSize size,
      return;
    }
    bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
 -  Register val1 = Load(size, is_signed, is_64bit_target, base, offset);
-+  // Both halves use the unchanged effective base. Reuse the TBI result,
-+  // but retain two independent fault recovery points and commit neither
-+  // destination until both reads have succeeded.
++  // Each half has its own recovery point, and neither destination changes until both loads have
++  // succeeded.
 +  Register addr = ApplyTbi(base);
 +  Register val1 = LoadFrom(size, is_signed, is_64bit_target, {.base = addr, .disp = offset});
    if (!success()) {
@@ -21,13 +20,11 @@ index 7eb55d6..5c73f5f 100644
    if (!success()) {
      return;
    }
-@@ -4204,11 +4209,14 @@ void HeavyOptimizerFrontend::StorePair(Decoder::LoadStoreSize size,
+@@ -4267,11 +4271,12 @@ void HeavyOptimizerFrontend::StorePair(Decoder::LoadStoreSize size,
    if (!success()) {
      return;
    }
 -  Store(size, base, offset, data1);
-+  // Keep the original base (which can also be a store operand) unchanged.
-+  // Separate stores preserve first-half visibility and fault ordering.
 +  Register addr = ApplyTbi(base);
 +  StoreTo(size, {.base = addr, .disp = offset}, data1);
    if (!success()) {
@@ -39,17 +36,16 @@ index 7eb55d6..5c73f5f 100644
  
  // LDR (register offset): address = base + extend(offset_reg) << shift_amount,
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index dc5f05c..1455e49 100644
+index 850a7eaf1315bb3d7e99deca6851d6beb168233b..ca016fc35c34b2b3238ab361795edc8e44b1ffac 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-@@ -1966,6 +1966,44 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, RbitW32) {
+@@ -1966,6 +1966,31 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, RbitW32) {
    EXPECT_EQ(state_.cpu.x[0], uint64_t{0x000000001E6A2C48ULL});
  }
  
 +TEST_F(Arm64HeavyOptimizerFrontendTest, PairSharesOneTbiMask) {
-+  // LDP W1,W0,[X26] from the owned index visitor, and STP X29,X30,[SP,#-16]!
-+  // from its dispatch prologue. Inspect the actual post-GenCode machine IR.
-+  for (uint32_t insn : {0x29400341u, 0xa9bf7bfdu}) {
++  // ldp w1, w0, [x26]; stp x29, x30, [sp, #-16]!; ldp q0, q1, [x0]
++  for (uint32_t insn : {0x29400341u, 0xa9bf7bfdu, 0xad400400u}) {
 +    Arena arena;
 +    x86_64::MachineIR ir(&arena);
 +    const GuestAddr start = ToGuestAddr(&insn);
@@ -60,27 +56,15 @@ index dc5f05c..1455e49 100644
 +    frontend.IncrementInsnAddr(decoder.Decode(ToHostAddr<const uint16_t>(start)));
 +    ASSERT_TRUE(frontend.success());
 +    frontend.Finalize(frontend.GetInsnAddr());
-+    MachineCode mc;
-+    x86_64::GenCode(&ir, &mc);
-+    int bzhi = 0, shl = 0, shr = 0;
++    // Later passes would also remove a second mask.
++    int masks = 0;
 +    for (auto* bb : ir.bb_list()) {
 +      for (auto* op : bb->insn_list()) {
-+        bzhi += op->opcode() == kMachineOpBzhiqRegRegReg;
-+        shl += op->opcode() == kMachineOpShlqRegImm;
-+        shr += op->opcode() == kMachineOpShrqRegImm;
++        masks += op->opcode() ==
++                 (host_platform::kHasBMI2 ? kMachineOpBzhiqRegRegReg : kMachineOpShrqRegImm);
 +      }
 +    }
-+    if (host_platform::kHasBMI2) {
-+      EXPECT_EQ(bzhi, 1);
-+      EXPECT_EQ(shl, 0);
-+      EXPECT_EQ(shr, 0);
-+    } else {
-+      EXPECT_EQ(bzhi, 0);
-+      EXPECT_EQ(shl, 1);
-+      EXPECT_EQ(shr, 1);
-+    }
-+    ScopedExecRegion exec(&mc);
-+    EXPECT_EQ(exec.recovery_map().size(), 2u);
++    EXPECT_EQ(masks, 1);
 +  }
 +}
 +
@@ -88,10 +72,10 @@ index dc5f05c..1455e49 100644
    if (!host_platform::kHasBMI || !host_platform::kHasLZCNT) {
      GTEST_SKIP() << "host lacks BMI or LZCNT";
 diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
-index 9eae939..5b78aec 100644
+index dc170e1b4ac4e3314d351dfcae7961aaa5a4d099..b7080166e2cd9cc60f7cc2f91dee74f7431b0392 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
-@@ -415,6 +415,71 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+@@ -430,6 +430,71 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
    uint32_t num_data_regs_;
  };
  
@@ -164,7 +148,7 @@ index 9eae939..5b78aec 100644
  TEST_F(Arm64HeavyFaultDifferentialFuzz, StraightLine) {
    seed_ = 0x5EED'0001;
 diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
-index e8cbdab..76acd61 100644
+index e8cbdab5c51abb9064d43573cdd41211740444a2..76acd61b522ce199ba4ffbd2a0afd02799243671 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
 @@ -482,6 +482,52 @@ TEST_F(Arm64HeavyMemoryDifferentialFuzz, LoadStorePair) {

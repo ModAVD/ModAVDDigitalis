@@ -1,0 +1,701 @@
+diff --git a/cpu_emulation/interpreter/arm64/interpreter-main.cc b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+index 4f76500446a88ff5943e7b18ef4a883ea3b6f5e3..cfe8194154997effef36458482c228dbba8d258d 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter-main.cc
++++ b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+@@ -220,6 +220,13 @@ void RunFpEstimate(ThreadState* state, uint32_t args) {
+   state->cpu.v[rd] = result;
+ }
+ 
++void RunIcIvau(GuestAddr addr) {
++  constexpr GuestAddr kCacheLine = 64;  // As CTR_EL0 says.
++  // Pointers to the heap are tagged. Code runs at the address without the tag.
++  const GuestAddr line = Interpreter::ApplyTbi(addr) & ~(kCacheLine - 1);
++  InvalidateGuestRange(line, line + kCacheLine);
++}
++
+ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache) {
+   // Create interpreter/decoder ONCE and reuse across instructions.
+   // This eliminates per-instruction construction overhead (~60% of cost).
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 51b61bcf1568396cd8a3179e8331b2c73404ce96..119ae66941e2ff4c595df4d219ce67d69f4bc333 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -3391,10 +3391,7 @@ class Interpreter {
+     if (rt == 31) {
+       return;
+     }
+-    constexpr uint64_t kCacheLine = 64;
+-    GuestAddr addr = state_->cpu.x[rt];
+-    GuestAddr line = addr & ~(kCacheLine - 1);
+-    InvalidateGuestRange(line, line + kCacheLine);
++    RunIcIvau(state_->cpu.x[rt]);
+   }
+ 
+   void Undefined() {
+diff --git a/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interpreter.h
+index 9f6be695b0ffea0a636d3385225d67743470a9c1..e5eb30d30d47983e8151ff4bb0ce420a880b20c1 100644
+--- a/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/include/berberis/interpreter/arm64/interpreter.h
+@@ -60,6 +60,10 @@ constexpr uint32_t PackFpEstimateArgs(uint8_t rd,
+ // Only touches V registers and FP state, like RunFmaSingle.
+ void RunFpEstimate(ThreadState* state, uint32_t args);
+ 
++// IC IVAU for JITs: drops the translations of a cache line. The caller must look up the code that
++// follows in the translation cache.
++void RunIcIvau(GuestAddr addr);
++
+ // Batch interpreter — reuses Interpreter/Decoder objects across instructions
+ // to eliminate per-instruction construction overhead (~3x faster).
+ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 89ef18b84a0bafd4163fb597b6b1d3a47057f3e7..145415020a5455482df00ab37d8934102fd7d53d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -441,6 +441,22 @@ void LiteTranslator::Svc(uint16_t imm) {
+   EmitSyscall(&as_, GetInsnAddr());
+ }
+ 
++// IC IVAU, Xt: invalidate the translation cache for self-modified code. Code that
++// has just been unpacked is cleared line by line, so avoid the way through the
++// interpreter. But end the region: the code behind may be what has changed, or
++// what another thread has changed and told this one about.
++void LiteTranslator::IcIvau(uint8_t rt) {
++  if (rt == 31) return;
++  Register addr = GetReg(rt);
++  if (!success()) return;
++  StoreMappedRegs();
++  is_region_end_reached_ = true;
++  // RSP is aligned for a SysV call at JIT entry.
++  as_.Movq(as_.rdi, addr);
++  as_.Call(reinterpret_cast<const void*>(RunIcIvau));
++  ExitRegionWithStoredRegs(GetInsnAddr() + 4);
++}
++
+ void LiteTranslator::EmitRecoveryExits() {
+   // Later instructions can rename guest registers.
+   // Emit each exit using the mappings captured at that instruction.
+@@ -568,6 +584,10 @@ void LiteTranslator::FpNaNGuardResult(uint8_t rd, bool is_double) {
+ 
+ void LiteTranslator::ExitRegion(GuestAddr target) {
+   StoreMappedRegs();
++  ExitRegionWithStoredRegs(target);
++}
++
++void LiteTranslator::ExitRegionWithStoredRegs(GuestAddr target) {
+   if (params_.allow_dispatch) {
+     // Every loop has a backward or an indirect transfer, so checking those is enough.
+     EmitDirectDispatch(&as_, target, /* check_pending_signals */ target <= GetInsnAddr());
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index a96cb65fe65fc9add1f19bc4e2e4fcfe904777c7..fbb1cd9fe15564caf2fc6f77d1cd603c0640e19a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -196,6 +196,8 @@ class LiteTranslator {
+ 
+   void ExitGeneratedCode(GuestAddr target);
+   void ExitRegion(GuestAddr target);
++  // The same after StoreMappedRegs. Host registers may have changed since.
++  void ExitRegionWithStoredRegs(GuestAddr target);
+   void ExitRegionIndirect(Register target);
+ 
+   // Binds recovery_label (the fault handler of the memory access just emitted)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index b31e8fd3997d847b012805fbcc62e9b8ccd89686..0ff6e26271990aac774f4b407b0b9c7582cb9f63 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1491,13 +1491,7 @@
+   // Only stores to write-combining memory need it on x86.
+   void StoreStoreBarrier() { as_.Sfence(); }
+ 
+-  // IC IVAU, Xt — invalidate the translation cache for self-modified code. The
+-  // address is only known at run time, so end the region here and let the
+-  // interpreter perform the invalidation (see Interpreter::IcIvau).
+-  void IcIvau(uint8_t rt) {
+-    UNUSED(rt);
+-    success_ = false;
+-  }
++  void IcIvau(uint8_t rt);
+ 
+   void Undefined() { success_ = false; }
+ 
+diff --git a/runtime/arm64/execute_guest_test.cc b/runtime/arm64/execute_guest_test.cc
+index db68859e44eb72ee62be82dedd3ae661a33b4a1f..29268174e5daae6652b365e0565fe8fe4ee91e94 100644
+--- a/runtime/arm64/execute_guest_test.cc
++++ b/runtime/arm64/execute_guest_test.cc
+@@ -20,8 +20,10 @@
+ 
+ #include <array>
+ #include <atomic>
++#include <bit>
+ #include <chrono>
+ #include <cstdint>
++#include <iterator>
+ #include <thread>
+ 
+ #include "berberis/base/config.h"
+@@ -121,6 +123,101 @@ void RunToLastInsn(const uint32_t* code, size_t size) {
+   cache->TestingClearStop(stop_pc);
+ }
+ 
++// Clearing the instruction cache is translated, changes no guest state, and
++// ends the region: the code behind it may have changed.
++TEST(Arm64ExecuteGuest, IcIvauKeepsState) {
++  constexpr unsigned kNumRegs = 15;  // More than there are host registers.
++  alignas(64) static uint32_t code[2 * kNumRegs + 50];
++  size_t n = 0;
++  auto increment_all = [&n] {
++    for (unsigned r = 1; r <= kNumRegs; r++) {
++      code[n++] = 0x91000400 | (r << 5) | r;  // add xr, xr, #1
++    }
++  };
++  increment_all();
++  code[n++] = 0xf1000c1f;  // cmp x0, #3
++  code[n++] = 0x1e612800;  // fadd d0, d0, d1
++  code[n++] = 0xd50b7534;  // ic ivau, x20
++  const size_t behind = n;
++  code[n++] = 0x1e612800;  // fadd d0, d0, d1
++  code[n++] = 0x9a901610;  // cinc x16, x16, eq
++  increment_all();
++  code[n++] = 0xf1000400;  // subs x0, x0, #1
++  const size_t branch = n++;
++  code[branch] = 0x54000001 | ((-branch & 0x7ffff) << 5);  // b.ne start
++  // The last instruction, where the test stops, is in no region.
++  code[n] = 0x14000000 | (std::size(code) - 1 - n);  // b end
++  const size_t size = sizeof(code);
++  alignas(64) static const uint32_t other[32] = {0xd503201f, 0x14000001};  // nop; b .+4
++
++  InitBerberis();
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(code), size);
++  shadow->SetExecutable(ToGuestAddr(other), sizeof(other));
++  auto* cache = TranslationCache::GetInstance();
++  auto& cpu_state = GetCurrentGuestThread()->state()->cpu;
++  // Before, while and after the region gears up.
++  for (uint64_t loops : {uint64_t{5}, uint64_t{3 * config::kGearSwitchThreshold}}) {
++    for (unsigned r = 0; r <= 16; r++) {
++      cpu_state.x[r] = r == 0 ? loops : 1000 * r;
++    }
++    cpu_state.x[20] = ToGuestAddr(other) + 60;
++    cpu_state.v[0] = 0;
++    cpu_state.v[1] = std::bit_cast<uint64_t>(1.0);
++    RunToLastInsn(other, 12);
++    EXPECT_NE(cache->GetHostCodePtr(ToGuestAddr(other))->load(), kEntryNotTranslated);
++    RunToLastInsn(code, size);
++    EXPECT_EQ(cache->GetHostCodePtr(ToGuestAddr(other))->load(), kEntryNotTranslated);
++    for (unsigned r = 1; r <= kNumRegs; r++) {
++      EXPECT_EQ(cpu_state.x[r], 1000 * r + 2 * loops) << r;
++    }
++    EXPECT_EQ(cpu_state.x[16], 16001u);
++    EXPECT_EQ(std::bit_cast<double>(static_cast<uint64_t>(cpu_state.v[0])), 2.0 * loops);
++    GuestCodeEntry* entry = cache->LookupGuestCodeEntryUnsafeForTesting(ToGuestAddr(code));
++    ASSERT_NE(entry, nullptr);
++    EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kLiteTranslated);
++    EXPECT_EQ(entry->guest_size, behind * 4);
++    entry = cache->LookupGuestCodeEntryUnsafeForTesting(ToGuestAddr(&code[behind]));
++    ASSERT_NE(entry, nullptr);
++    EXPECT_EQ(entry->kind,
++              loops > config::kGearSwitchThreshold ? GuestCodeEntry::Kind::kHeavyOptimized
++                                                   : GuestCodeEntry::Kind::kLiteTranslated);
++  }
++
++  shadow->ClearExecutable(ToGuestAddr(code), size);
++  shadow->ClearExecutable(ToGuestAddr(other), sizeof(other));
++}
++
++// Code may replace instructions right behind itself, which are part of the same
++// region, and may name them by a tagged pointer.
++TEST(Arm64ExecuteGuest, IcIvauOfTheRunningRegion) {
++  // The last instruction, where the test stops, is in another cache line.
++  alignas(64) static uint32_t code[17] = {
++      0xb9000062,  // str w2, [x3]
++      0xd50b7b23,  // dc cvau, x3
++      0xd5033b9f,  // dsb ish
++      0xd50b7523,  // ic ivau, x3
++      0xd5033b9f,  // dsb ish
++      0xd5033fdf,  // isb
++      0xd2800001,  // mov x1, #0  (replaced)
++      0x91000421,  // add x1, x1, #1
++      0x14000008,  // b &code[16]
++  };
++
++  InitBerberis();
++  GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
++  auto& cpu_state = GetCurrentGuestThread()->state()->cpu;
++  for (uint64_t tag : {uint64_t{0}, uint64_t{0xb4} << 56}) {
++    for (uint32_t i = 1; i < 20; i++) {
++      cpu_state.x[2] = 0xd2800001 | (i << 5);  // mov x1, #i
++      cpu_state.x[3] = ToGuestAddr(&code[6]) | tag;
++      RunToLastInsn(code, sizeof(code));
++      EXPECT_EQ(cpu_state.x[1], i + 1) << std::hex << tag;
++    }
++  }
++  GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(code), sizeof(code));
++}
++
+ // The low two bits of a branch target are ignored, whatever state the target is
+ // in: not translated, interpreted, lite translated, about to gear up, optimized.
+ TEST(Arm64ExecuteGuest, BranchToUnalignedAddress) {
+@@ -255,10 +352,9 @@ TEST(Arm64ExecuteGuest, GearUpWhileOtherThreadsRunAndInvalidate) {
+       running--;
+     });
+   }
+-  // From time to time update a callee, or something that nobody runs.
+-  static uint32_t unrelated[1];
++  // From time to time update a callee, or something behind them that nobody runs.
+   for (size_t i = 0; running.load() != 0; i++) {
+-    GuestAddr start = i % 3 == 0 ? ToGuestAddr(callees[i % kCallees]) + 64 : ToGuestAddr(unrelated);
++    GuestAddr start = ToGuestAddr(callees) + (i % 3 == 0 ? i % kCallees * 128 + 64 : sizeof(callees));
+     InvalidateGuestRange(start, start + 4);
+     std::this_thread::sleep_for(std::chrono::microseconds(i % 7 * 20));
+   }
+diff --git a/runtime/arm64/ic_ivau_invalidation_test.cc b/runtime/arm64/ic_ivau_invalidation_test.cc
+index 42cf1453f08c6a6df656197c310cd86f40a3a3ec..92ef2d2443f02d9e7e5a09e7a831a0a791a06db5 100644
+--- a/runtime/arm64/ic_ivau_invalidation_test.cc
++++ b/runtime/arm64/ic_ivau_invalidation_test.cc
+@@ -23,10 +23,9 @@
+ // address-reuse dependent, which makes it very hard to find from the symptom --
+ // it presented as a wedged Qt fill loop.
+ //
+-// Both JIT tiers deliberately decline this instruction (lite sets success_ =
+-// false, the heavy frontend bails), so the invalidation is performed by the
+-// interpreter and the contract lives there. These tests drive it through
+-// InterpretInsn exactly as a region would on-device.
++// The interpreter and the lite tier share RunIcIvau (the heavy frontend bails),
++// so the contract lives there. These tests drive it through InterpretInsn; see
++// execute_guest_test.cc for the lite tier.
+ //
+ // The negative case matters as much as the positive one: invalidating the whole
+ // cache would satisfy the positive test while destroying performance, so an
+@@ -145,6 +144,19 @@ TEST_F(Arm64IcIvauInvalidation, InvalidatesFromAnyAddressInTheSameCacheLine) {
+   EXPECT_FALSE(IsTranslated(pc)) << "IC IVAU only honoured the exact region start address";
+ }
+ 
++// Code on the heap may be named by the tagged pointer the allocator returned.
++TEST_F(Arm64IcIvauInvalidation, IgnoresTheTopByte) {
++  GuestAddr pc = ToGuestAddr(kRegionA);
++  ScopedGuestExecRegion exec_region(pc, sizeof(kRegionA));
++
++  ASSERT_TRUE(InstallRegion(pc));
++  ASSERT_TRUE(IsTranslated(pc));
++
++  RunIcIvau(pc | GuestAddr{0xb4} << 56);
++
++  EXPECT_FALSE(IsTranslated(pc)) << "IC IVAU did not ignore the tag";
++}
++
+ // Negative control. Invalidating everything would pass the tests above while
+ // throwing away every translation on the device, so a translation in an
+ // unrelated cache line must survive.
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index b70b4bdfa4f831fa123a67de2a76c5d15ff51645..f147a5de064306dc72dff90455a3d57171c8958a 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -21,8 +21,8 @@
+ #include <cstdint>
+ #include <mutex>
+ 
++#include "berberis/base/config.h"
+ #include "berberis/base/forever_map.h"
+-#include "berberis/base/forever_set.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/checks.h"
+@@ -31,6 +31,10 @@
+ 
+ namespace berberis {
+ 
++// No translated region is longer than this: translators look at no more than
++// what is left of the first guest page, and one more page.
++inline const size_t kMaxGuestRegionSize = 2 * config::kGuestPageSize;
++
+ // Translated code entry.
+ // ATTENTION: associated guest pc never changes!
+ // TODO(b/232598137): consider making TranslationCache-internal!
+@@ -92,14 +96,14 @@ struct GuestCodeEntry {
+ //   At this point the guest range for a region is still unknown, since we don't know how much of
+ //   the guest code at the start address can be translated to a continuous region until it is
+ //   translated.
+-//   If ANY guest code gets updated, translation should be abandoned (invalidated). Because we don't
+-//   know the size of the region before translation, any updated code could overlap with a region
+-//   that is being translated, and thereby invalidates the translation. (Also, in the future
+-//   translated regions may not be simple linear blocks.)
++//   If guest code gets updated less than kMaxGuestRegionSize after the start address, translation
++//   should be abandoned (invalidated): it could overlap with the region that is being translated.
++//   Other updates must not disturb it. Guest code that clears the instruction cache for a large
++//   area, line by line, would otherwise keep all other threads from translating anything.
+ // - Gearing up. 'Locked' by a thread that optimizes a translated region. Execution should run the
+ //   existing generated code.
+-//   If ANY guest code gets updated, the new translation should be abandoned, for the same reason as
+-//   above. The existing one is only invalidated if it overlaps the update.
++//   The new translation should be abandoned for the same updates as above. The existing one is only
++//   invalidated if it overlaps the update.
+ // - Invalidating. Execution should interpret or wait.
+ //   'Locked' by a translating thread, which should abandon the translation.
+ //   Nothing to track.
+@@ -238,17 +242,20 @@ class TranslationCache {
+                                           GuestCodeEntry::Kind kind,
+                                           bool* added);
+ 
+-  void LockForTranslationUnsafe(GuestCodeEntry* entry);
++  void LockForTranslationUnsafe(GuestAddr pc, GuestCodeEntry* entry);
+ 
+   void SetInvocationCounterUnsafe(GuestCodeEntry* entry, uint32_t value);
+ 
+-  void InvalidateEntriesBeingTranslatedUnsafe();
++  void InvalidateEntriesBeingTranslatedUnsafe(GuestAddr start, GuestAddr end);
++
++  // Call when an entry starts to cover these addresses.
++  void UpdateEmptyRangeUnsafe(GuestAddr pc, uint32_t guest_size);
+ 
+   // ATTENTION: all GuestCodeEntry state transitions must be protected by mutex!
+   mutable std::mutex mutex_;
+ 
+   // Stores guest entries that are in Translating state. These will also be in guest_entries_.
+-  ForeverSet<GuestCodeEntry*> translating_;
++  ForeverMap<GuestAddr, GuestCodeEntry*> translating_;
+ 
+   // Guest code entries for all guest PCs ever looked up.
+   ForeverMap<GuestAddr, GuestCodeEntry> guest_entries_;
+@@ -261,6 +268,11 @@ class TranslationCache {
+   // Wrapped entries do not update it, so if we only have wrapped the size
+   // should be 1 at least. This is practically only important for tests.
+   size_t max_guest_size_{1};
++
++  // No entry overlaps with this range. Guest code that clears the instruction cache for a large
++  // area, line by line, stays in it, and needs no lookup per line.
++  GuestAddr empty_start_{0};
++  GuestAddr empty_end_{0};
+ };
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index cc998c1cffda113212d3a67b17af0816a52ec23d..626dee57574607d4a4cb1f74e18af1872a3cc379 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -63,7 +63,7 @@ GuestCodeEntry* TranslationCache::AddAndLockForTranslation(GuestAddr pc,
+     return nullptr;
+   }
+ 
+-  LockForTranslationUnsafe(entry);
++  LockForTranslationUnsafe(pc, entry);
+   return entry;
+ }
+ 
+@@ -96,7 +96,7 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+ 
+   entry->kind = GuestCodeEntry::Kind::kGearingUp;
+   SetInvocationCounterUnsafe(entry, kFarBelowThreshold);
+-  bool inserted = translating_.insert(entry).second;
++  bool inserted = translating_.emplace(pc, entry).second;
+   CHECK(inserted);
+   return entry;
+ }
+@@ -107,11 +107,11 @@ void TranslationCache::SetInvocationCounterUnsafe(GuestCodeEntry* entry, uint32_
+   std::bit_cast<std::atomic<uint32_t>*>(&entry->invocation_counter)->store(value);
+ }
+ 
+-void TranslationCache::LockForTranslationUnsafe(GuestCodeEntry* entry) {
++void TranslationCache::LockForTranslationUnsafe(GuestAddr pc, GuestCodeEntry* entry) {
+   entry->host_code->store(kEntryTranslating);
+   entry->kind = GuestCodeEntry::Kind::kUnderProcessing;
+ 
+-  bool inserted = translating_.insert(entry).second;
++  bool inserted = translating_.emplace(pc, entry).second;
+   CHECK(inserted);
+ }
+ 
+@@ -157,11 +157,14 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   entry->host_code->store(code.code);
+ 
+   CHECK_GT(guest_size, 0);
++  // InvalidateEntriesBeingTranslatedUnsafe relies on it.
++  CHECK_LE(guest_size, kMaxGuestRegionSize);
+   entry->host_size = code.size;
+   entry->guest_size = guest_size;
+   entry->kind = kind;
++  UpdateEmptyRangeUnsafe(pc, guest_size);
+ 
+-  size_t num_erased = translating_.erase(entry);
++  size_t num_erased = translating_.erase(pc);
+   CHECK_EQ(num_erased, 1);
+ 
+   if (max_guest_size_ < guest_size) {
+@@ -266,6 +269,7 @@ GuestCodeEntry* TranslationCache::AddUnsafe(GuestAddr pc,
+       std::pair{pc, GuestCodeEntry{host_code_ptr, host_code_piece.size, guest_size, kind, 0}});
+ 
+   if (inserted) {
++    UpdateEmptyRangeUnsafe(pc, guest_size);
+     host_code_ptr->store(host_code_piece.code);
+   }
+ 
+@@ -318,8 +322,19 @@ GuestAddr TranslationCache::SlowLookupGuestCodeEntryPCByHostPC(HostCode pc) {
+   return 0;
+ }
+ 
+-void TranslationCache::InvalidateEntriesBeingTranslatedUnsafe() {
+-  for (GuestCodeEntry* entry : translating_) {
++void TranslationCache::UpdateEmptyRangeUnsafe(GuestAddr pc, uint32_t guest_size) {
++  if (pc < empty_end_ && pc + guest_size > empty_start_) {
++    empty_end_ = empty_start_;
++  }
++}
++
++// Invalidates the entries whose translation may turn out to overlap with the range.
++void TranslationCache::InvalidateEntriesBeingTranslatedUnsafe(GuestAddr start, GuestAddr end) {
++  auto it = start < kMaxGuestRegionSize ? translating_.begin()
++                                        : translating_.upper_bound(start - kMaxGuestRegionSize);
++  while (it != translating_.end() && it->first < end) {
++    GuestCodeEntry* entry = it->second;
++    it = translating_.erase(it);
+     if (entry->kind == GuestCodeEntry::Kind::kGearingUp) {
+       // Only the new translation may overlap with the update without anybody
+       // knowing. InvalidateGuestRange looks at the existing one.
+@@ -333,19 +348,16 @@ void TranslationCache::InvalidateEntriesBeingTranslatedUnsafe() {
+     // entry->guest_size and entry->kind remain from 'translating'.
+     // The entry will be erased on SetTranslatedAndUnlock.
+   }
+-  translating_.clear();
+ }
+ 
+ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+   std::lock_guard<std::mutex> lock(mutex_);
+ 
+-  // Also invalidate all entries being translated, since they may possibly overlap with the
+-  // start/end invalidation range. Technically, in the current implementation where we only
+-  // translate regions that are a linear range of addresses, we would not need to invalidate the
+-  // Translating entries that come after the end of the region being invalidated. But whether this
+-  // would be beneficial is unclear and unlikely, and furthermore we may change the "linear" aspect
+-  // later e.g. to follow static jumps.
+-  InvalidateEntriesBeingTranslatedUnsafe();
++  InvalidateEntriesBeingTranslatedUnsafe(start, end);
++
++  if (start >= empty_start_ && end <= empty_end_) {
++    return false;
++  }
+ 
+   std::map<GuestAddr, GuestCodeEntry>::iterator first;
+   if (start <= max_guest_size_) {
+@@ -370,6 +382,7 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+       continue;
+     }
+     if (guest_pc >= end) {
++      first = curr;
+       break;
+     }
+ 
+@@ -393,6 +406,11 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+       invalidated_executable = true;
+     }
+   }
++  if (!invalidated_executable) {
++    // Entries that are being invalidated may be in there. Nobody has to invalidate them again.
++    empty_start_ = start;
++    empty_end_ = first == guest_entries_.end() ? ~GuestAddr{0} : first->first;
++  }
+   return invalidated_executable;
+ }
+ 
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index 119c2baace01bfac70e96b1cf87c6b4638553efb..284ca1c107dd25e4c5c99b1fc3034a7991056eee 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -18,6 +18,7 @@
+ 
+ #include <chrono>  // chrono_literals::operator""ms
+ #include <initializer_list>
++#include <random>
+ #include <string>
+ #include <thread>  // this_thread::sleep_for
+ 
+@@ -272,10 +273,15 @@ TEST(TranslationCacheTest, InvalidateTranslatingOutOfRange) {
+   ASSERT_TRUE(entry);
+   ASSERT_EQ(kEntryTranslating, tc.GetHostCodePtr(kGuestPC)->load());
+ 
++  // The translated region cannot overlap with these.
++  tc.InvalidateGuestRange(kGuestPC - 100, kGuestPC);
++  tc.InvalidateGuestRange(kGuestPC + kMaxGuestRegionSize, kGuestPC + kMaxGuestRegionSize + 100);
++  ASSERT_EQ(kEntryTranslating, tc.GetHostCodePtr(kGuestPC)->load());
++
+   // Invalidate range that does *not* contain translating address.
+   // The entry should still be invalidated, as translated region is only known after translation,
+   // and it might overlap with the invalidated range.
+-  tc.InvalidateGuestRange(kGuestPC + 100, kGuestPC + 101);
++  tc.InvalidateGuestRange(kGuestPC + kMaxGuestRegionSize - 1, kGuestPC + kMaxGuestRegionSize);
+   ASSERT_EQ(kEntryInvalidating, tc.GetHostCodePtr(kGuestPC)->load());
+ 
+   tc.SetTranslatedAndUnlock(
+@@ -283,6 +289,27 @@ TEST(TranslationCacheTest, InvalidateTranslatingOutOfRange) {
+   ASSERT_EQ(kEntryNotTranslated, tc.GetHostCodePtr(kGuestPC)->load());
+ }
+ 
++TEST(TranslationCacheTest, InvalidateOneOfTranslating) {
++  TranslationCache tc;
++  const GuestAddr pcs[] = {kGuestPC, kGuestPC + kMaxGuestRegionSize, kGuestPC + 8 * kMaxGuestRegionSize};
++  GuestCodeEntry* entries[3];
++  for (size_t i = 0; i < 3; i++) {
++    entries[i] = tc.AddAndLockForTranslation(pcs[i], 0);
++    ASSERT_TRUE(entries[i]);
++  }
++
++  tc.InvalidateGuestRange(pcs[1] + 4, pcs[1] + 8);
++  EXPECT_EQ(tc.GetHostCodePtr(pcs[0])->load(), kEntryTranslating);
++  EXPECT_EQ(tc.GetHostCodePtr(pcs[1])->load(), kEntryInvalidating);
++  EXPECT_EQ(tc.GetHostCodePtr(pcs[2])->load(), kEntryTranslating);
++
++  for (size_t i = 0; i < 3; i++) {
++    tc.SetTranslatedAndUnlock(
++        pcs[i], entries[i], 4, GuestCodeEntry::Kind::kSpecialHandler, {kHostCodeStub, 4});
++    EXPECT_EQ(tc.GetHostCodePtr(pcs[i])->load(), i == 1 ? kEntryNotTranslated : kHostCodeStub);
++  }
++}
++
+ bool Translate(TranslationCache* tc, GuestAddr pc, uint32_t size, HostCodeAddr host_code) {
+   GuestCodeEntry* entry = tc->AddAndLockForTranslation(pc, 0);
+   if (!entry) {
+@@ -361,6 +388,12 @@ TEST(TranslationCacheTest, InvalidateGearingUpOutOfRange) {
+   GuestCodeEntry* entry = tc.LockForGearUpTranslation(kGuestPC);
+   ASSERT_TRUE(entry);
+ 
++  // Neither translation can overlap with these.
++  EXPECT_FALSE(tc.InvalidateGuestRange(kGuestPC - 4, kGuestPC));
++  EXPECT_FALSE(tc.InvalidateGuestRange(kGuestPC + kMaxGuestRegionSize,
++                                       kGuestPC + kMaxGuestRegionSize + 4));
++  EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kGearingUp);
++
+   // Only the new translation might overlap with the update.
+   EXPECT_FALSE(tc.InvalidateGuestRange(kGuestPC + 8, kGuestPC + 9));
+   EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kHostCodeStub);
+@@ -402,6 +435,110 @@ TEST(TranslationCacheTest, InvalidateRange) {
+   ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 8)->load());
+ }
+ 
++// A range that was empty is not any more when a region grows into it.
++TEST(TranslationCacheTest, InvalidateRangeAfterGearUp) {
++  TranslationCache tc;
++  ASSERT_TRUE(Translate(&tc, kGuestPC, 8, kHostCodeStub));
++  tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC)->kind = GuestCodeEntry::Kind::kLiteTranslated;
++  EXPECT_FALSE(tc.InvalidateGuestRange(kGuestPC + 8, kGuestPC + 12));
++
++  GuestCodeEntry* entry = tc.LockForGearUpTranslation(kGuestPC);
++  ASSERT_TRUE(entry);
++  tc.SetTranslatedAndUnlock(
++      kGuestPC, entry, 16, GuestCodeEntry::Kind::kHeavyOptimized, {kEntryNoExec, 0});
++  EXPECT_TRUE(tc.InvalidateGuestRange(kGuestPC + 8, kGuestPC + 12));
++  EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kEntryNotTranslated);
++}
++
++// Random operations, compared with a plain list of what is translated.
++TEST(TranslationCacheTest, InvalidateRandomRanges) {
++  constexpr uint32_t kSlots = 64;
++  constexpr uint32_t kMaxSlotsPerRegion = 9;
++  struct Region {
++    enum State { kNone, kLite, kGearingUp, kTranslating } state = kNone;
++    bool cancelled = false;  // Of a translation in progress.
++    bool alive = false;      // The lite translation while gearing up.
++    uint32_t size = 0;
++    GuestCodeEntry* entry = nullptr;
++  };
++  TranslationCache tc;
++  Region regions[kSlots];
++  auto pc = [](uint32_t slot) { return kGuestPC + slot * 4; };
++  std::mt19937 rng(7);
++  auto finish = [&](uint32_t slot, uint32_t size) {
++    Region& r = regions[slot];
++    const bool gear_up = r.state == Region::kGearingUp;
++    // Optimized regions count as lite ones here, so that they can be optimized again.
++    tc.SetTranslatedAndUnlock(
++        pc(slot), r.entry, size * 4, GuestCodeEntry::Kind::kLiteTranslated, {kHostCodeStub, 4});
++    if (!r.cancelled) {
++      r.size = size;
++      r.state = Region::kLite;
++    } else {
++      r.state = gear_up && r.alive ? Region::kLite : Region::kNone;
++    }
++    r.cancelled = false;
++  };
++
++  static_assert(kSlots * 4 <= 4096);  // All regions are closer than kMaxGuestRegionSize.
++  uint32_t next = 0;
++  for (int i = 0; i < 200000; i++) {
++    const uint32_t slot = rng() % kSlots;
++    const uint32_t size = 1 + rng() % kMaxSlotsPerRegion;
++    Region& r = regions[slot];
++    switch (rng() % 8) {
++      case 0:
++      case 1:
++      case 2:
++        if (r.state == Region::kNone) {
++          r.entry = tc.AddAndLockForTranslation(pc(slot), 0);
++          ASSERT_TRUE(r.entry);
++          r.state = Region::kTranslating;
++        } else if (r.state == Region::kLite) {
++          r.entry = tc.LockForGearUpTranslation(pc(slot));
++          ASSERT_TRUE(r.entry);
++          r.state = Region::kGearingUp;
++          r.alive = true;
++        }
++        break;
++      case 3:
++      case 4:
++      case 5:
++        if (r.state == Region::kTranslating || r.state == Region::kGearingUp) {
++          finish(slot, size);
++        }
++        break;
++      default: {
++        // Mostly step through the area, as guest code does, but also go back a little.
++        const uint32_t step = rng() % 8;
++        const uint32_t first = step == 0 ? slot : (next + (step == 1 ? kSlots - 2 : 0)) % kSlots;
++        next = first + 1;
++        bool expected = false;
++        for (uint32_t s = 0; s < kSlots; s++) {
++          Region& other = regions[s];
++          if (other.state == Region::kTranslating || other.state == Region::kGearingUp) {
++            other.cancelled |= s <= first;
++          }
++          const bool translated = other.state == Region::kLite ||
++                                  (other.state == Region::kGearingUp && other.alive);
++          if (translated && s <= first && s + other.size > first) {
++            expected = true;
++            other.alive = false;
++            if (other.state == Region::kLite) {
++              other.state = Region::kNone;
++            }
++          }
++        }
++        ASSERT_EQ(tc.InvalidateGuestRange(pc(first), pc(first + 1)), expected) << i;
++      }
++    }
++    const HostCodeAddr code = tc.GetHostCodePtr(pc(slot))->load();
++    const bool translated =
++        r.state == Region::kLite || (r.state == Region::kGearingUp && r.alive);
++    ASSERT_EQ(code == kHostCodeStub, translated) << i;
++  }
++}
++
+ bool Wrap(TranslationCache* tc, GuestAddr pc, HostCodeAddr host_code) {
+   GuestCodeEntry* entry = tc->AddAndLockForWrapping(pc);
+   if (!entry) {
+@@ -471,6 +608,15 @@ TEST(TranslationCacheTest, UnalignedWrappedFunctionsKeepTheirOwnCode) {
+   EXPECT_EQ(tc.GetHostCodePtr(kGuestPC - 4)->load(), kEntryNotTranslated);
+ }
+ 
++TEST(TranslationCacheTest, InvalidateWrappedInRangeThatWasEmpty) {
++  TranslationCache tc;
++
++  EXPECT_FALSE(tc.InvalidateGuestRange(kGuestPC, kGuestPC + 4));
++  ASSERT_TRUE(Wrap(&tc, kGuestPC, kHostCodeStub));
++  EXPECT_TRUE(tc.InvalidateGuestRange(kGuestPC, kGuestPC + 4));
++  EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kEntryNotTranslated);
++}
++
+ TEST(TranslationCacheTest, InvalidateWrappingWrap) {
+   TranslationCache tc;
+ 
+@@ -557,6 +703,7 @@ TEST(TranslationCacheTest, UnlockAfterFork) {
+   ASSERT_TRUE(tc.LockForGearUpTranslation(pc(2)));
+   ASSERT_TRUE(tc.AddAndLockForTranslation(pc(4), 0));
+   tc.InvalidateGuestRange(pc(2), pc(3));
++  tc.InvalidateGuestRange(pc(4), pc(5));
+   ASSERT_TRUE(tc.LockForGearUpTranslation(pc(3)));
+   ASSERT_TRUE(tc.AddAndLockForTranslation(pc(5), 0));
+   ASSERT_TRUE(tc.AddAndLockForWrapping(pc(6)));

@@ -1,0 +1,611 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 5f68a8dc8f062c102f67b2557604128aa53c342f..6dffebcb4260fc6690d8cdbc7948e6f5c281d276 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -16635,29 +16635,104 @@ void HeavyOptimizerFrontend::AdvSimdMultiStruct(uint8_t rt,
+   }
+ }
+ 
++// SHA512SU0/SU1: a sigma of FIPS 180-4 per qword. SHA512H/H2 bail.
+ void HeavyOptimizerFrontend::Sha512(Decoder::Sha512Op op, uint8_t rd, uint8_t rn, uint8_t rm) {
+-  UndefinedReturningVoid();
+-  UNUSED_ARGS(op, rd, rn, rm);
++  const bool su0 = op == Decoder::Sha512Op::kSha512su0;
++  if (!su0 && op != Decoder::Sha512Op::kSha512su1) {
++    UndefinedReturningVoid();
++    return;
++  }
++  FpRegister d = AllocTempSimdReg();
++  FpRegister x = AllocTempSimdReg();
++  builder_.GenGetSimd<16>(d.machine_reg(), GetVRegOffset(rd));
++  if (su0) {
++    // {Vd[1], Vn[0]}
++    FpRegister n = AllocTempSimdReg();
++    builder_.GenGetSimd<16>(n.machine_reg(), GetVRegOffset(rn));
++    GenRaw<x86_64::MovdqaXRegXReg>(x.machine_reg(), d.machine_reg());
++    GenRaw<x86_64::ShufpdXRegXRegImm>(x.machine_reg(), n.machine_reg(), int8_t{1});
++  } else {
++    builder_.GenGetSimd<16>(x.machine_reg(), GetVRegOffset(rn));
++  }
++  auto ror = [&](int8_t count) {
++    FpRegister right = AllocTempSimdReg();
++    FpRegister left = AllocTempSimdReg();
++    GenRaw<x86_64::MovdqaXRegXReg>(right.machine_reg(), x.machine_reg());
++    GenRaw<x86_64::MovdqaXRegXReg>(left.machine_reg(), x.machine_reg());
++    GenRaw<x86_64::PsrlqXRegImm>(right.machine_reg(), count);
++    GenRaw<x86_64::PsllqXRegImm>(left.machine_reg(), static_cast<int8_t>(64 - count));
++    GenRaw<x86_64::PorXRegXReg>(right.machine_reg(), left.machine_reg());
++    return right;
++  };
++  FpRegister sigma = ror(su0 ? 1 : 19);
++  GenRaw<x86_64::PxorXRegXReg>(sigma.machine_reg(), ror(su0 ? 8 : 61).machine_reg());
++  GenRaw<x86_64::PsrlqXRegImm>(x.machine_reg(), su0 ? int8_t{7} : int8_t{6});
++  GenRaw<x86_64::PxorXRegXReg>(sigma.machine_reg(), x.machine_reg());
++  GenRaw<x86_64::PaddqXRegXReg>(d.machine_reg(), sigma.machine_reg());
++  if (!su0) {
++    FpRegister m = AllocTempSimdReg();
++    builder_.GenGetSimd<16>(m.machine_reg(), GetVRegOffset(rm));
++    GenRaw<x86_64::PaddqXRegXReg>(d.machine_reg(), m.machine_reg());
++  }
++  builder_.GenSetSimd<16>(GetVRegOffset(rd), d.machine_reg());
+ }
+ 
++// SHA3: EOR3, BCAX, RAX1, XAR.
+ void HeavyOptimizerFrontend::Eor3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
+-  UndefinedReturningVoid();
+-  UNUSED_ARGS(rd, rn, rm, ra);
++  if (!success()) return;
++  FpRegister n = AllocTempSimdReg();
++  FpRegister m = AllocTempSimdReg();
++  FpRegister a = AllocTempSimdReg();
++  builder_.GenGetSimd<16>(n.machine_reg(), GetVRegOffset(rn));
++  builder_.GenGetSimd<16>(m.machine_reg(), GetVRegOffset(rm));
++  builder_.GenGetSimd<16>(a.machine_reg(), GetVRegOffset(ra));
++  GenRaw<x86_64::PxorXRegXReg>(n.machine_reg(), m.machine_reg());
++  GenRaw<x86_64::PxorXRegXReg>(n.machine_reg(), a.machine_reg());
++  builder_.GenSetSimd<16>(GetVRegOffset(rd), n.machine_reg());
+ }
+ 
+ void HeavyOptimizerFrontend::Bcax(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
+-  UndefinedReturningVoid();
+-  UNUSED_ARGS(rd, rn, rm, ra);
++  if (!success()) return;
++  FpRegister n = AllocTempSimdReg();
++  FpRegister m = AllocTempSimdReg();
++  FpRegister a = AllocTempSimdReg();
++  builder_.GenGetSimd<16>(n.machine_reg(), GetVRegOffset(rn));
++  builder_.GenGetSimd<16>(m.machine_reg(), GetVRegOffset(rm));
++  builder_.GenGetSimd<16>(a.machine_reg(), GetVRegOffset(ra));
++  GenRaw<x86_64::PandnXRegXReg>(a.machine_reg(), m.machine_reg());
++  GenRaw<x86_64::PxorXRegXReg>(n.machine_reg(), a.machine_reg());
++  builder_.GenSetSimd<16>(GetVRegOffset(rd), n.machine_reg());
+ }
+ 
+ void HeavyOptimizerFrontend::Rax1(uint8_t rd, uint8_t rn, uint8_t rm) {
+-  UndefinedReturningVoid();
+-  UNUSED_ARGS(rd, rn, rm);
++  if (!success()) return;
++  FpRegister n = AllocTempSimdReg();
++  FpRegister m = AllocTempSimdReg();
++  FpRegister wrap = AllocTempSimdReg();
++  builder_.GenGetSimd<16>(n.machine_reg(), GetVRegOffset(rn));
++  builder_.GenGetSimd<16>(m.machine_reg(), GetVRegOffset(rm));
++  GenRaw<x86_64::MovdqaXRegXReg>(wrap.machine_reg(), m.machine_reg());
++  GenRaw<x86_64::PsllqXRegImm>(m.machine_reg(), int8_t{1});
++  GenRaw<x86_64::PsrlqXRegImm>(wrap.machine_reg(), int8_t{63});
++  GenRaw<x86_64::PorXRegXReg>(m.machine_reg(), wrap.machine_reg());
++  GenRaw<x86_64::PxorXRegXReg>(n.machine_reg(), m.machine_reg());
++  builder_.GenSetSimd<16>(GetVRegOffset(rd), n.machine_reg());
+ }
+ 
+ void HeavyOptimizerFrontend::Xar(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t imm6) {
+-  UndefinedReturningVoid();
+-  UNUSED_ARGS(rd, rn, rm, imm6);
++  if (!success()) return;
++  FpRegister n = AllocTempSimdReg();
++  FpRegister m = AllocTempSimdReg();
++  builder_.GenGetSimd<16>(n.machine_reg(), GetVRegOffset(rn));
++  builder_.GenGetSimd<16>(m.machine_reg(), GetVRegOffset(rm));
++  GenRaw<x86_64::PxorXRegXReg>(n.machine_reg(), m.machine_reg());
++  if (imm6 != 0) {
++    GenRaw<x86_64::MovdqaXRegXReg>(m.machine_reg(), n.machine_reg());
++    GenRaw<x86_64::PsrlqXRegImm>(n.machine_reg(), static_cast<int8_t>(imm6));
++    GenRaw<x86_64::PsllqXRegImm>(m.machine_reg(), static_cast<int8_t>(64 - imm6));
++    GenRaw<x86_64::PorXRegXReg>(n.machine_reg(), m.machine_reg());
++  }
++  builder_.GenSetSimd<16>(GetVRegOffset(rd), n.machine_reg());
+ }
+ 
+ void HeavyOptimizerFrontend::Sm4e(uint8_t rd, uint8_t rn) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index c0ae3f3aaf9bf2df2cd9444900d3573cb73319b8..ee1825e5c9f540f428462e256078875569496bd3 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -18672,6 +18672,19 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Int64LaneMisc) {
+ // SHA-1 ops in the heavy tier (mirror of the lite lowerings, built on the
+ // same 32-bit ALU helper the SHA-256 lowerings use). Script-computed goldens;
+ // encodings objdump-verified.
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, Sha512FullRoundsStillFallback) {
++  for (uint32_t insn : {0xce628020u, 0xce628420u}) {  // SHA512H/H2, v0,v1,v2
++    const uint32_t code[] = {insn};
++    const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++    MachineCode generated;
++    auto [stop, ok, count] = HeavyOptimizeRegion(start, &generated,
++        HeavyOptimizeParams{.end_pc = end});
++    EXPECT_EQ(count, 0u);
++    EXPECT_EQ(stop, start);
++  }
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, Sha1Ops) {
+   auto set_v = [&](int vreg, uint32_t l0, uint32_t l1, uint32_t l2, uint32_t l3) {
+     uint32_t lanes[4] = {l0, l1, l2, l3};
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+index a9659d9ab86a58f42a6f048855196a20920182e2..547e505f78c2f00fbd79158c5bc0d3ba1054aa95 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+@@ -2496,6 +2496,23 @@ TEST_F(Arm64HeavyDifferentialFuzz, FpMinMax) {
+   }
+ }
+ 
++// SHA3 and the SHA-512 schedule, sources overwritten by results.
++TEST_F(Arm64HeavyDifferentialFuzz, Sha3AndSha512) {
++  Seed(0x5AA3512ULL);
++  const int kIters = 6000 * FuzzScale();
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    uint32_t code[3];
++    for (uint32_t& insn : code) insn = GenSha3OrSha512([this] { return Rnd(); });
++    InitState in = RandomInit();
++    std::string desc;
++    Result r = RunDifferential(code, 1 + Rnd() % 3, in, /*compare_fpsr=*/true, &desc);
++    ASSERT_NE(r, kDiverge) << "iter " << iter << " " << desc;
++    if (r == kMatch) compared++;
++  }
++  EXPECT_EQ(compared, kIters);
++}
++
+ // Multiplies with and without an accumulator, and SUBP with SP and flags.
+ TEST_F(Arm64HeavyDifferentialFuzz, MultiplyAndSubp) {
+   Seed(0x3AD5B9ULL);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+index e57265c7ff0f2667aa0ab8837a348f105d9786ec..c8488ea6ca971cab205b36b2d8daa2eb5924e9d3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+@@ -1302,6 +1302,23 @@ TEST_F(Arm64DifferentialFuzz, SaturatingAddSub) {
+   if (host_platform::kHasSSE4_2) EXPECT_EQ(compared, kIters);
+ }
+ 
++// SHA3 and the SHA-512 schedule, sources overwritten by results.
++TEST_F(Arm64DifferentialFuzz, Sha3AndSha512) {
++  Seed(0x5AA3512ULL);
++  const int kIters = 6000 * FuzzScale();
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    uint32_t code[3];
++    for (uint32_t& insn : code) insn = GenSha3OrSha512([this] { return Rnd(); });
++    InitState in = RandomInit();
++    std::string desc;
++    Result r = RunDifferential(code, 1 + Rnd() % 3, in, /*compare_fpsr=*/true, &desc);
++    ASSERT_NE(r, kDiverge) << "iter " << iter << " " << desc;
++    if (r == kMatch) compared++;
++  }
++  EXPECT_EQ(compared, kIters);
++}
++
+ // Multiplies with and without an accumulator, and SUBP with SP and flags.
+ TEST_F(Arm64DifferentialFuzz, MultiplyAndSubp) {
+   Seed(0x3AD5B9ULL);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index c59b22702067054484de41acd4727c4c4e3c3a67..87bc1d4a1b605b2964ad8732863210b72b2b908b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -32707,6 +32707,128 @@ TEST_F(Arm64LiteTranslateRegionTest, SubVec16B) {
+   }
+ }
+ 
++
++// A raw ThreadState is not a dispatcher fixture. Require every guest instruction
++// to lower before execution and clear stale stop entries for reused stack PCs.
++template <size_t N>
++bool RunSha3BitwiseGeneratedRegion(ThreadState* state, const uint32_t (&code)[N]) {
++  const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++  MachineCode generated;
++  auto [ok, stop] = TryLiteTranslateRegion(start, &generated,
++      LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++  if (!ok || stop != end) return false;
++  TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++  const auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
++  struct RestoreMxcsr {
++    unsigned saved;
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore{_mm_getcsr()};
++  // Seed actual host sticky state with non-default rounding and guest QC/IDC.
++  constexpr uint32_t kGuestFpcr = 1u << 22;
++  constexpr uint32_t kGuestFpsr = (1u << 27) | (1u << 7);
++  constexpr uint32_t kHostMxcsr = 0x5f95;
++  state->cpu.cached_fpcr = kGuestFpcr;
++  state->cpu.emulated_fpsr = kGuestFpsr;
++  state->cpu.insn_addr = start;
++  _mm_setcsr(kHostMxcsr);
++  TestingRunGeneratedCode(state, host, end);
++  const unsigned actual_mxcsr = _mm_getcsr();
++  _mm_setcsr(restore.saved);
++  TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++  EXPECT_EQ(actual_mxcsr, kHostMxcsr);
++  EXPECT_EQ(state->cpu.cached_fpcr, kGuestFpcr);
++  EXPECT_EQ(state->cpu.emulated_fpsr, kGuestFpsr);
++  return state->cpu.insn_addr == end;
++}
++
++// SHA3 boolean and rotate instructions are translated, not executed by fallback.
++// Independent scalar reference concatenates the qword twice for a right rotate.
++TEST_F(Arm64LiteTranslateRegionTest, Sha3BitwiseAllAliasesAndRotates) {
++  constexpr uint8_t regs[][4] = {
++      {0, 1, 2, 3}, {1, 1, 2, 3}, {2, 1, 2, 3}, {3, 1, 2, 3},
++      {0, 1, 1, 3}, {0, 1, 2, 2}, {0, 1, 2, 1}, {31, 31, 31, 31},
++      {31, 30, 29, 28}, {2, 2, 2, 3}, {0, 31, 31, 31},
++  };
++  constexpr uint32_t bases[] = {0xce000000, 0xce200000, 0xce608c00, 0xce800000};
++  auto ror = [](uint64_t word, unsigned count) -> uint64_t {
++    __uint128_t twice = (static_cast<__uint128_t>(word) << 64) | word;
++    return static_cast<uint64_t>(twice >> count);
++  };
++  for (unsigned op = 0; op < 4; ++op) {
++    for (unsigned a = 0; a < sizeof(regs) / sizeof(regs[0]); ++a) {
++      const auto& r = regs[a];
++      for (unsigned imm = 0; imm < (op == 3 ? 64u : 1u); ++imm) {
++        // Exhaust every immediate with distinct operands, and boundaries for
++        // every alias layout. Bit 63 and distinct upper/lower lane patterns
++        // catch accidental whole-128-bit rather than per-qword rotation.
++        if (a != 0 && imm != 0 && imm != 1 && imm != 31 && imm != 32 && imm != 63) continue;
++        SCOPED_TRACE(::testing::Message() << "op=" << op << " alias=" << a << " imm=" << imm);
++        const unsigned rd = r[0], rn = r[1], rm = r[2], ra = r[3];
++        uint64_t original[32][2];
++        for (unsigned reg = 0; reg < 32; ++reg) {
++          original[reg][0] = 0x8000000000000001ULL ^ (0x9e3779b97f4a7c15ULL * reg);
++          original[reg][1] = 0x7ffffffffffffffeULL ^ (0xd6e8feb86659fd93ULL * reg);
++          std::memcpy(&state_.cpu.v[reg], original[reg], 16);
++        }
++        state_.cpu.flags = CPUState::kFlagNegative | CPUState::kFlagCarry;
++        state_.cpu.x[0] = 0xfedcba9876543210ULL;
++        uint64_t expected[2];
++        for (unsigned lane = 0; lane < 2; ++lane) {
++          const uint64_t n = original[rn][lane], m = original[rm][lane], v = original[ra][lane];
++          switch (op) {
++            case 0: expected[lane] = n ^ m ^ v; break;
++            case 1: expected[lane] = n ^ (m & ~v); break;
++            case 2: expected[lane] = n ^ ror(m, 63); break;
++            default: expected[lane] = ror(n ^ m, imm); break;
++          }
++        }
++        const uint32_t code[] = {
++            bases[op] | (rm << 16) | (rn << 5) | rd |
++            ((op < 2 ? ra : (op == 3 ? imm : 0)) << 10)};
++        ASSERT_TRUE(RunSha3BitwiseGeneratedRegion(&state_, code));
++        for (unsigned reg = 0; reg < 32; ++reg) {
++          uint64_t got[2];
++          std::memcpy(got, &state_.cpu.v[reg], 16);
++          EXPECT_EQ(got[0], reg == rd ? expected[0] : original[reg][0]);
++          EXPECT_EQ(got[1], reg == rd ? expected[1] : original[reg][1]);
++        }
++        EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask,
++                  CPUState::kFlagNegative | CPUState::kFlagCarry);
++        EXPECT_EQ(state_.cpu.x[0], 0xfedcba9876543210ULL);
++      }
++    }
++  }
++}
++
++// Exercise guest vector context forwarding in one multi-instruction region:
++// Vd of one operation is an aliased input of subsequent operations.
++TEST_F(Arm64LiteTranslateRegionTest, Sha3BitwiseRegionChain) {
++  const uint32_t code[] = {
++      0xce000000 | (2u << 16) | (3u << 10) | (1u << 5),      // eor3 v0,v1,v2,v3
++      0xce200000 | (2u << 16) | (3u << 10),                  // bcax v0,v0,v2,v3
++      0xce608c00 | (1u << 16) | 4u,                         // rax1 v4,v0,v1
++      0xce800000 | (63u << 10) | (4u << 5) | 4u,             // xar v4,v4,v0,#63
++  };
++  const uint64_t input[][2] = {{0x0123456789abcdefULL, 0xfedcba9876543210ULL},
++                               {0x8000000000000001ULL, 0x00000000f0f0f0f0ULL},
++                               {0x5566778800ff00ffULL, 0x0f0f0f0faaaaaaaaULL}};
++  for (unsigned i = 0; i < 3; ++i) std::memcpy(&state_.cpu.v[i + 1], input[i], 16);
++  uint64_t v0[2], v4[2];
++  for (unsigned lane = 0; lane < 2; ++lane) {
++    uint64_t x = input[0][lane] ^ input[1][lane] ^ input[2][lane];
++    v0[lane] = x ^ (input[1][lane] & ~input[2][lane]);
++    uint64_t y = v0[lane] ^ ((input[0][lane] << 1) | (input[0][lane] >> 63));
++    y ^= v0[lane];
++    v4[lane] = (y << 1) | (y >> 63);
++  }
++  ASSERT_TRUE(RunSha3BitwiseGeneratedRegion(&state_, code));
++  uint64_t got[2];
++  std::memcpy(got, &state_.cpu.v[0], 16);
++  EXPECT_EQ(got[0], v0[0]); EXPECT_EQ(got[1], v0[1]);
++  std::memcpy(got, &state_.cpu.v[4], 16);
++  EXPECT_EQ(got[0], v4[0]); EXPECT_EQ(got[1], v4[1]);
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, SubVec8H) {
+   int16_t n_lanes[8] = {100, 0, INT16_MIN, INT16_MAX, 1, -1, 0x1234, 0x4321};
+   int16_t m_lanes[8] = {50,  1, 1,         -1,        2,  1, 0x0001, 0x0001};
+@@ -42861,6 +42983,130 @@ constexpr uint32_t DotProdIdx(uint8_t q, uint8_t u, uint8_t index,
+ // AES via host AES-NI. Expected values are the interpreter's (from-scratch,
+ // FIPS-197) reference outputs for the same vectors, so JIT == interpreter proves
+ // the AES-NI mapping.
++
++// A raw ThreadState is not a dispatcher fixture. Require every guest instruction
++// to lower before execution and clear stale stop entries for reused stack PCs.
++template <size_t N>
++bool RunSha512ScheduleGeneratedRegion(ThreadState* state, const uint32_t (&code)[N]) {
++  const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++  MachineCode generated;
++  auto [ok, stop] = TryLiteTranslateRegion(start, &generated,
++      LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++  if (!ok || stop != end) return false;
++  TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++  const auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
++  struct RestoreMxcsr {
++    unsigned saved;
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore{_mm_getcsr()};
++  // Seed actual host sticky state with non-default rounding and guest QC/IDC.
++  constexpr uint32_t kGuestFpcr = 1u << 22;
++  constexpr uint32_t kGuestFpsr = (1u << 27) | (1u << 7);
++  constexpr uint32_t kHostMxcsr = 0x5f95;
++  state->cpu.cached_fpcr = kGuestFpcr;
++  state->cpu.emulated_fpsr = kGuestFpsr;
++  state->cpu.insn_addr = start;
++  _mm_setcsr(kHostMxcsr);
++  TestingRunGeneratedCode(state, host, end);
++  const unsigned actual_mxcsr = _mm_getcsr();
++  _mm_setcsr(restore.saved);
++  TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++  EXPECT_EQ(actual_mxcsr, kHostMxcsr);
++  EXPECT_EQ(state->cpu.cached_fpcr, kGuestFpcr);
++  EXPECT_EQ(state->cpu.emulated_fpsr, kGuestFpsr);
++  return state->cpu.insn_addr == end;
++}
++
++// SHA512SU0/SU1 compute the FIPS 180-4 message schedule, not full H/H2 rounds.
++// The scalar reference rotates a repeated qword via an unsigned 128-bit window.
++TEST_F(Arm64LiteTranslateRegionTest, Sha512ScheduleAliases) {
++  constexpr unsigned aliases[][3] = {{0, 1, 2}, {1, 1, 2}, {2, 1, 2}, {0, 1, 1},
++                                       {31, 31, 31}, {31, 30, 29}, {0, 31, 31}};
++  auto ror = [](uint64_t x, unsigned n) -> uint64_t {
++    return static_cast<uint64_t>(((static_cast<__uint128_t>(x) << 64) | x) >> n);
++  };
++  auto s0 = [&](uint64_t x) { return ror(x, 1) ^ ror(x, 8) ^ (x >> 7); };
++  auto s1 = [&](uint64_t x) { return ror(x, 19) ^ ror(x, 61) ^ (x >> 6); };
++  for (bool su0 : {false, true}) {
++    for (const auto& r : aliases) {
++      for (unsigned trial = 0; trial < 4; ++trial) {
++        SCOPED_TRACE(::testing::Message() << "su0=" << su0 << " rd=" << r[0]
++                     << " rn=" << r[1] << " rm=" << r[2] << " trial=" << trial);
++        unsigned rd = r[0], rn = r[1], rm = r[2];
++        uint64_t initial[32][2];
++        for (unsigned i = 0; i < 32; ++i) {
++          initial[i][0] = (0x8000000000000001ULL + 0x9e3779b97f4a7c15ULL * i) ^ trial;
++          initial[i][1] = (0xffffffffffffffffULL - 0xd6e8feb86659fd93ULL * i) ^ (trial * 0x1234u);
++          std::memcpy(&state_.cpu.v[i], initial[i], 16);
++        }
++        const uint64_t expected[2] = {
++            initial[rd][0] + (su0 ? s0(initial[rd][1]) : s1(initial[rn][0]) + initial[rm][0]),
++            initial[rd][1] + (su0 ? s0(initial[rn][0]) : s1(initial[rn][1]) + initial[rm][1]),
++        };
++        state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++        state_.cpu.x[0] = 0xfedcba9876543210ULL;
++        const uint32_t code[] = {(su0 ? 0xcec08000u : 0xce608800u) |
++                                 (su0 ? 0u : (rm << 16)) | (rn << 5) | rd};
++        ASSERT_TRUE(RunSha512ScheduleGeneratedRegion(&state_, code));
++        for (unsigned i = 0; i < 32; ++i) {
++          uint64_t got[2];
++          std::memcpy(got, &state_.cpu.v[i], 16);
++          for (unsigned lane = 0; lane < 2; ++lane) {
++            EXPECT_EQ(got[lane], i == rd ? expected[lane] : initial[i][lane]);
++          }
++        }
++        EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask,
++                  CPUState::kFlagCarry | CPUState::kFlagOverflow);
++        EXPECT_EQ(state_.cpu.x[0], 0xfedcba9876543210ULL);
++      }
++    }
++  }
++}
++
++// Run both schedule instructions in every 2-word group of SHA512("abc").
++// FIPS message schedule recurrence provides an independent oracle and checks
++// guest-context forwarding of SU0 output to the next SU1 instruction.
++TEST_F(Arm64LiteTranslateRegionTest, Sha512ScheduleFullBlock) {
++  uint64_t expected[80] = {0x6162638000000000ULL};
++  uint64_t actual[80] = {0x6162638000000000ULL};
++  expected[15] = actual[15] = 24;
++  auto ror = [](uint64_t x, unsigned n) -> uint64_t {
++    return static_cast<uint64_t>(((static_cast<__uint128_t>(x) << 64) | x) >> n);
++  };
++  for (unsigned i = 16; i < 80; ++i) {
++    const uint64_t a = expected[i - 15], b = expected[i - 2];
++    expected[i] = expected[i - 16] + expected[i - 7] +
++        (ror(a, 1) ^ ror(a, 8) ^ (a >> 7)) +
++        (ror(b, 19) ^ ror(b, 61) ^ (b >> 6));
++  }
++  const uint32_t code[] = {0xcec08020u, 0xce638840u};  // su0 v0,v1; su1 v0,v2,v3
++  for (unsigned i = 16; i < 80; i += 2) {
++    const uint64_t v0[2] = {actual[i - 16], actual[i - 15]};
++    const uint64_t v1[2] = {actual[i - 14], actual[i - 13]};
++    const uint64_t v2[2] = {actual[i - 2], actual[i - 1]};
++    const uint64_t v3[2] = {actual[i - 7], actual[i - 6]};
++    std::memcpy(&state_.cpu.v[0], v0, 16);
++    std::memcpy(&state_.cpu.v[1], v1, 16);
++    std::memcpy(&state_.cpu.v[2], v2, 16);
++    std::memcpy(&state_.cpu.v[3], v3, 16);
++    ASSERT_TRUE(RunSha512ScheduleGeneratedRegion(&state_, code));
++    std::memcpy(actual + i, &state_.cpu.v[0], 16);
++    ASSERT_EQ(actual[i], expected[i]);
++    ASSERT_EQ(actual[i + 1], expected[i + 1]);
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, Sha512FullRoundsStillFallback) {
++  for (uint32_t insn : {0xce628020u, 0xce628420u}) {  // SHA512H/H2, v0,v1,v2
++    const uint32_t code[] = {insn};
++    const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++    MachineCode generated;
++    auto [ok, stop] = TryLiteTranslateRegion(start, &generated,
++        LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++    EXPECT_EQ(stop, start);
++  }
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, AeseNI) {
+   uint64_t vd[2] = {0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL};
+   uint64_t vn[2] = {0x0f0f0f0f0f0f0f0fULL, 0x0f0f0f0f0f0f0f0fULL};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
+index 5ee04c76d36cd40a6c30175f8fa425eb3c00eaac..ea294a99657351be2ee3b961db78e916365491e6 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
+@@ -23,27 +23,101 @@
+ //   Sha512, Eor3, Bcax, Rax1, Xar, Sm4e, Sm4ekey, Sm3ss1, Sm3tt, Sm3partw1,
+ //   Sm3partw2, CryptoAes, Sha3RegNi, CryptoSha3Reg, CryptoSha2Reg
+ 
++  // SHA512SU0/SU1: a sigma of FIPS 180-4 per qword. SHA512H/H2 bail.
+   void Sha512(Decoder::Sha512Op op, uint8_t rd, uint8_t rn, uint8_t rm) {
+-    UNUSED(op, rd, rn, rm);
+-    Undefined();
++    const bool su0 = op == Decoder::Sha512Op::kSha512su0;
++    if (!su0 && op != Decoder::Sha512Op::kSha512su1) {
++      Undefined();
++      return;
++    }
++    SimdRegister d = AllocTempSimdReg();
++    SimdRegister x = AllocTempSimdReg();
++    SimdRegister acc = AllocTempSimdReg();
++    SimdRegister tmp = AllocTempSimdReg();
++    SimdRegister wrap = AllocTempSimdReg();
++    if (!success()) return;
++    LoadVReg(d, rd);
++    if (su0) {
++      // {Vd[1], Vn[0]}
++      as_.Movdqa(x, d);
++      LoadVReg(acc, rn);
++      as_.Shufpd(x, acc, int8_t{1});
++    } else {
++      LoadVReg(x, rn);
++    }
++    auto ror = [&](SimdRegister dst, int8_t count) {
++      as_.Movdqa(dst, x);
++      as_.Movdqa(wrap, x);
++      as_.Psrlq(dst, count);
++      as_.Psllq(wrap, static_cast<int8_t>(64 - count));
++      as_.Por(dst, wrap);
++    };
++    ror(acc, su0 ? 1 : 19);
++    ror(tmp, su0 ? 8 : 61);
++    as_.Pxor(acc, tmp);
++    as_.Psrlq(x, su0 ? int8_t{7} : int8_t{6});
++    as_.Pxor(acc, x);
++    as_.Paddq(d, acc);
++    if (!su0) {
++      LoadVReg(x, rm);
++      as_.Paddq(d, x);
++    }
++    StoreVReg(rd, d);
+   }
+ 
+-  // SHA3 (FEAT_SHA3): interpreter-only — bail.
++  // SHA3: EOR3, BCAX, RAX1, XAR.
+   void Eor3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
+-    UNUSED(rd, rn, rm, ra);
+-    Undefined();
++    SimdRegister n = AllocTempSimdReg();
++    SimdRegister m = AllocTempSimdReg();
++    SimdRegister a = AllocTempSimdReg();
++    if (!success()) return;
++    LoadVReg(n, rn);
++    LoadVReg(m, rm);
++    LoadVReg(a, ra);
++    as_.Pxor(n, m);
++    as_.Pxor(n, a);
++    StoreVReg(rd, n);
+   }
+   void Bcax(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
+-    UNUSED(rd, rn, rm, ra);
+-    Undefined();
++    SimdRegister n = AllocTempSimdReg();
++    SimdRegister m = AllocTempSimdReg();
++    SimdRegister a = AllocTempSimdReg();
++    if (!success()) return;
++    LoadVReg(n, rn);
++    LoadVReg(m, rm);
++    LoadVReg(a, ra);
++    as_.Pandn(a, m);  // ~Va & Vm (x86 operand order).
++    as_.Pxor(n, a);
++    StoreVReg(rd, n);
+   }
+   void Rax1(uint8_t rd, uint8_t rn, uint8_t rm) {
+-    UNUSED(rd, rn, rm);
+-    Undefined();
++    SimdRegister n = AllocTempSimdReg();
++    SimdRegister m = AllocTempSimdReg();
++    SimdRegister wrap = AllocTempSimdReg();
++    if (!success()) return;
++    LoadVReg(n, rn);
++    LoadVReg(m, rm);
++    as_.Movdqa(wrap, m);
++    as_.Psllq(m, int8_t{1});
++    as_.Psrlq(wrap, int8_t{63});
++    as_.Por(m, wrap);
++    as_.Pxor(n, m);
++    StoreVReg(rd, n);
+   }
+   void Xar(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t imm6) {
+-    UNUSED(rd, rn, rm, imm6);
+-    Undefined();
++    SimdRegister n = AllocTempSimdReg();
++    SimdRegister m = AllocTempSimdReg();
++    if (!success()) return;
++    LoadVReg(n, rn);
++    LoadVReg(m, rm);
++    as_.Pxor(n, m);
++    if (imm6 != 0) {
++      as_.Movdqa(m, n);
++      as_.Psrlq(n, static_cast<int8_t>(imm6));
++      as_.Psllq(m, static_cast<int8_t>(64 - imm6));
++      as_.Por(n, m);
++    }
++    StoreVReg(rd, n);
+   }
+ 
+   // SM3/SM4 (interpreter only).
+diff --git a/test_utils/include/berberis/test_utils/arm64_random_insns.h b/test_utils/include/berberis/test_utils/arm64_random_insns.h
+index 021cbeb7bef275040a7f0b3d0c30edcaf9a57f54..e15a6c9a83e1306cb2305e7e2ecda2f1f222365a 100644
+--- a/test_utils/include/berberis/test_utils/arm64_random_insns.h
++++ b/test_utils/include/berberis/test_utils/arm64_random_insns.h
+@@ -70,6 +70,26 @@ void FillShiftOperands(Rnd rnd, unsigned __int128 (&v)[32]) {
+   }
+ }
+ 
++// EOR3, BCAX, RAX1, XAR, SHA512SU0 or SHA512SU1 of V0-V3.
++template <typename Rnd>
++uint32_t GenSha3OrSha512(Rnd rnd) {
++  const uint32_t rd_rn = rnd() % 4 | rnd() % 4 << 5, rm = rnd() % 4 << 16, ra = rnd() % 4 << 10;
++  switch (rnd() % 6) {
++    case 0:
++      return 0xCE000000 | rm | ra | rd_rn;
++    case 1:
++      return 0xCE200000 | rm | ra | rd_rn;
++    case 2:
++      return 0xCE608C00 | rm | rd_rn;
++    case 3:
++      return 0xCE800000 | rm | (rnd() % 4 == 0 ? 0 : rnd() % 64) << 10 | rd_rn;
++    case 4:
++      return 0xCEC08000 | rd_rn;
++    default:
++      return 0xCE608800 | rm | rd_rn;
++  }
++}
++
+ // MADD, MSUB and the widening ones, often without an accumulator, or SUBP or SUBPS, of X0-X3 and
+ // XZR or SP.
+ template <typename Rnd>

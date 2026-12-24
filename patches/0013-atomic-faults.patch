@@ -1,0 +1,230 @@
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir.h b/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir.h
+index d797a783cfa80e80ac73c3cf9b0ee3838280054f..7fbdd929576d90ba9b93e6da4efb309b238ebd7d 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir.h
+@@ -750,6 +750,9 @@ class MachineInsn final : public MachineInsnX86_64 {
+                       static_assert(kDependentTypeFalse<Operand>);
+                     }
+                   })));
++      // A fault of the lowered access must still find its way out of the region.
++      result.back()->set_recovery_bb(recovery_bb());
++      result.back()->set_recovery_pc(recovery_pc());
+       return result;
+     } else {
+       return {1, NewInArena<MachineInsn, const MachineInsn&>(arena, *this), arena};
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 64798ecfe1a979de8b5970f45e7528c58f9153f5..1f7d740cae594cfcda44faee281e6747afc955ba 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -319,6 +319,24 @@ void HeavyOptimizerFrontend::GenRecoveryBlockForLastInsn() {
+   builder_.StartBasicBlock(continue_bb);
+ }
+ 
++void HeavyOptimizerFrontend::GenCondBranchOnLastAccess(x86_64::Assembler::Condition cond,
++                                                       MachineBasicBlock* then_bb,
++                                                       MachineBasicBlock* else_bb,
++                                                       Register flags) {
++  auto* ir = builder_.ir();
++  auto* current_bb = builder_.bb();
++  auto* recovery_bb = ir->NewBasicBlock();
++  ir->AddEdge(current_bb, then_bb);
++  ir->AddEdge(current_bb, else_bb);
++  ir->AddEdge(current_bb, recovery_bb);
++
++  builder_.SetRecoveryPointAtLastInsn(recovery_bb);
++  builder_.Gen<CondBranch>(cond, then_bb, else_bb, flags);
++
++  builder_.StartBasicBlock(recovery_bb);
++  ExitGeneratedCode(GetInsnAddr());
++}
++
+ //
+ // Branches.
+ //
+@@ -2279,18 +2297,10 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+           UndefinedReturningVoid();
+           return;
+       }
+-      // No fault-recovery split here (unlike Load()/Store()): the CMPXCHG runs
+-      // only when reservation_address == base, i.e. a prior LDXR already faulted
+-      // in this page, so a fault is pathological. Splitting the block would also
+-      // strand the CMPXCHG's FLAGS output across the recovery edge. This mirrors
+-      // the riscv64 heavy frontend's MemoryRegionReservationExchange, which also
+-      // omits recovery around the swap CMPXCHG.
+-
+       // ZF=0 (kNotZero) means CMPXCHG failed -> fail_bb (status = 1); ZF=1 ->
+-      // swap_ok_bb (status = 0).
+-      ir->AddEdge(builder_.bb(), fail_bb);
+-      ir->AddEdge(builder_.bb(), swap_ok_bb);
+-      builder_.Gen<CondBranch>(
++      // swap_ok_bb (status = 0). It can fault even after a successful LDXR: the
++      // page may be read-only.
++      GenCondBranchOnLastAccess(
+           x86_64::Assembler::Condition::kNotZero, fail_bb, swap_ok_bb, host_flags);
+ 
+       // --- success: status = 0 (XOR self, with a PseudoDef to seat the value). ---
+@@ -2320,8 +2330,7 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+       // match, and leaves the old memory value in RAX. GenRecoveryBlockForLastInsn()
+       // delivers a guest fault on a bad pointer. Plain CAS never branches, so the
+       // CMPXCHG's FLAGS output is discarded (std::get<0> keeps only the RAX
+-      // result); nothing FLAGS-class is live across the recovery edge — unlike
+-      // STXR, where the FLAGS feed a branch and recovery is therefore omitted.
++      // result); nothing FLAGS-class is live across the recovery edge.
+       Register expected = (args.rs != 31) ? GetReg(args.rs) : GetImm(0);
+       Register desired = (args.rt != 31) ? GetReg(args.rt) : GetImm(0);
+       switch (args.size) {
+@@ -2502,6 +2511,7 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+           old = std::get<0>(Gen<x86_64::MovqRegOp>({.base = base}));
+           break;
+       }
++      GenRecoveryBlockForLastInsn();
+       Register new_val = Copy(old);
+       switch (args.op) {
+         case Decoder::AtomicOp::kLdclr:
+@@ -2540,9 +2550,7 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+           break;
+       }
+       UNUSED_ARGS(unused_rax);
+-      ir->AddEdge(loop_bb, loop_bb);
+-      ir->AddEdge(loop_bb, exit_bb);
+-      builder_.Gen<CondBranch>(
++      GenCondBranchOnLastAccess(
+           x86_64::Assembler::Condition::kNotZero, loop_bb, exit_bb, cmpxchg_flags);
+ 
+       builder_.StartBasicBlock(exit_bb);
+@@ -2610,6 +2618,7 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+           old = std::get<0>(Gen<x86_64::MovqRegOp>({.base = base}));
+           break;
+       }
++      GenRecoveryBlockForLastInsn();
+       // Extend both operands to a full 64-bit signed/unsigned value for Cmpq.
+       Register ext_old = old;
+       Register ext_op = operand;
+@@ -2652,8 +2661,8 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+                  : (is_signed ? x86_64::Assembler::Condition::kLessEqual
+                               : x86_64::Assembler::Condition::kBelowEqual);
+       Register new_val = AllocTempReg();
+-      ir->AddEdge(loop_bb, pick_old_bb);
+-      ir->AddEdge(loop_bb, pick_op_bb);
++      ir->AddEdge(builder_.bb(), pick_old_bb);
++      ir->AddEdge(builder_.bb(), pick_op_bb);
+       builder_.Gen<CondBranch>(keep_old, pick_old_bb, pick_op_bb, cmp_flags);
+ 
+       builder_.StartBasicBlock(pick_old_bb);
+@@ -2689,9 +2698,7 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+           break;
+       }
+       UNUSED_ARGS(unused_rax);
+-      ir->AddEdge(cmpxchg_bb, loop_bb);
+-      ir->AddEdge(cmpxchg_bb, exit_bb);
+-      builder_.Gen<CondBranch>(
++      GenCondBranchOnLastAccess(
+           x86_64::Assembler::Condition::kNotZero, loop_bb, exit_bb, cmpxchg_flags);
+ 
+       builder_.StartBasicBlock(exit_bb);
+@@ -2721,8 +2728,7 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+         // back to Rs:Rs+1 and does not branch on the result, so the CMPXCHG16B
+         // FLAGS output is discarded and GenRecoveryBlockForLastInsn() can wrap
+         // the memory access (nothing FLAGS-class is live across the recovery
+-        // edge — unlike STXP, where FLAGS feed the status branch). Each half is
+-        // read/written as a full 64-bit guest register; XZR (31) reads 0 and
++        // edge). Each half is read/written as a full 64-bit guest register; XZR (31) reads 0 and
+         // discards its write-back half.
+         Register exp_lo = (rs_lo != 31) ? GetReg(rs_lo) : GetImm(0);
+         Register exp_hi = (rs_hi != 31) ? GetReg(rs_hi) : GetImm(0);
+@@ -2829,11 +2835,7 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+       // clears the reservation. Mirrors lite's kStxp and the single-register
+       // STXR structure: the status vreg is written only in the terminal
+       // predecessors of the merge block (never in the entry block), so its live
+-      // range keeps the two-def/one-use shape the lifetime analyzer expects, and
+-      // — like STXR — the CMPXCHG's FLAGS feed the status branch, so NO recovery
+-      // split wraps the CMPXCHG (a split would strand the FLAGS across the edge;
+-      // and a faulting STXP is pathological because a prior LDXP already
+-      // validated the address when it armed the reservation).
++      // range keeps the two-def/one-use shape the lifetime analyzer expects.
+       if (args.size == 2) {
+         // 32-bit pair: new = (Rt2_lo32 << 32) | Rt_lo32; single 64-bit CAS
+         // against the reserved 64-bit value.
+@@ -2868,9 +2870,7 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+         auto [unused_rax, host_flags] =
+             Gen<x86_64::LockCmpXchgqRegOpReg>(expected, {.base = base}, new_val);
+         UNUSED_ARGS(unused_rax);
+-        ir->AddEdge(builder_.bb(), fail_bb);
+-        ir->AddEdge(builder_.bb(), swap_ok_bb);
+-        builder_.Gen<CondBranch>(
++        GenCondBranchOnLastAccess(
+             x86_64::Assembler::Condition::kNotZero, fail_bb, swap_ok_bb, host_flags);
+ 
+         builder_.StartBasicBlock(swap_ok_bb);
+@@ -2923,10 +2923,7 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+         auto res = Gen<x86_64::LockCmpXchg16bRegRegRegRegOp>(
+             exp_lo, exp_hi, des_lo, des_hi, {.base = base});
+         Register host_flags = std::get<2>(res);  // FLAGS (== GetFlagsRegister())
+-        // No recovery split here (like STXR): FLAGS feed the status branch.
+-        ir->AddEdge(builder_.bb(), fail_bb);
+-        ir->AddEdge(builder_.bb(), swap_ok_bb);
+-        builder_.Gen<CondBranch>(
++        GenCondBranchOnLastAccess(
+             x86_64::Assembler::Condition::kNotZero, fail_bb, swap_ok_bb, host_flags);
+ 
+         builder_.StartBasicBlock(swap_ok_bb);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index c664d53c9a1c1973aa8accd4dd7ea10e8e3394e7..689bf757b3b608f48f133d579f8d270dfecf857f 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -1262,6 +1262,13 @@ class HeavyOptimizerFrontend {
+   // verbatim from heavy_optimizer/riscv64/frontend.cc.
+   void GenRecoveryBlockForLastInsn();
+ 
++  // Branch on the host FLAGS of the guest memory access just emitted, with the same recovery.
++  // FLAGS cannot cross that split, so the recovery block is a third successor of this block.
++  void GenCondBranchOnLastAccess(x86_64::Assembler::Condition cond,
++                                 MachineBasicBlock* then_bb,
++                                 MachineBasicBlock* else_bb,
++                                 Register flags);
++
+   void ResolveJumps();
+   void ReplaceJumpWithBranch(MachineBasicBlock* bb, MachineBasicBlock* target_bb);
+   void UpdateBranchTargetsAfterSplit(GuestAddr addr,
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+index 9eae9391122eb5170abe4c7330f98c84bb4a4d18..dc170e1b4ac4e3314d351dfcae7961aaa5a4d099 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+@@ -173,7 +173,10 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+   bool GetAccess(uint64_t* addr, uint64_t* size) {
+     const uint32_t insn = *ToHostAddr<const uint32_t>(state_.cpu.insn_addr);
+     const uint64_t base = state_.cpu.x[(insn >> 5) & 31];
+-    if ((insn & 0x3a000000) == 0x28000000) {  // LDP, STP
++    if ((insn & 0x3fa07c00) == 0x08a07c00 || (insn & 0x3f200c00) == 0x38200000) {
++      *addr = base;
++      *size = uint64_t{1} << (insn >> 30);
++    } else if ((insn & 0x3a000000) == 0x28000000) {  // LDP, STP
+       const bool simd = insn & (1 << 26);
+       const uint32_t opc = insn >> 30;
+       const uint64_t scale = simd ? 4 << opc : (opc == 2 ? 8 : 4);
+@@ -225,6 +228,14 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+     const uint32_t simd = Rnd() % 4 == 0;
+     // Post-index or pre-index by 16 or 32 bytes, or a signed offset.
+     const uint32_t post = Rnd() % 2;
++    if (!writeback && Rnd() % 4 == 0) {
++      const uint32_t size = Rnd() % 4 << 30, rs = Data() << 16;
++      switch (Rnd() % 3) {
++        case 0: return size | 0x08a07c00 | rs | rn | rt;  // cas
++        case 1: return size | 0x38208000 | rs | rn | rt;  // swp
++        default: return size | 0x38200000 | (Rnd() % 8 << 12) | rs | rn | rt;  // ldadd ... ldumin
++      }
++    }
+     if (Rnd() % 3 == 0) {
+       const uint32_t other = Data();
+       const uint32_t rt2 = other != rt ? other : rt == 0 ? 1 : 0;
+@@ -394,6 +405,10 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+ 
+     EXPECT_EQ(heavy_stopped_at_guard, stopped_at_guard) << Describe(code, n);
+     EXPECT_EQ(heavy.pc, interpreted.pc) << Describe(code, n);
++    // LDCLR ... LDUMIN are loops of their own.
++    for (int j = 0; j < n; j++) {
++      has_loop |= (code[j] & 0x3f208c00) == 0x38200000 && (code[j] & 0x7000) != 0;
++    }
+     EXPECT_EQ(Difference(heavy, interpreted, !has_loop || !*faulted), "")
+         << "at " << (heavy.pc - start) / 4 << (*faulted ? " (fault)" : "") << Describe(code, n);
+     EXPECT_EQ(heavy_end.pc, interpreted_end.pc) << Describe(code, n);

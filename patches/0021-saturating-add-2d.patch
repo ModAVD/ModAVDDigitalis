@@ -1,0 +1,639 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 396edee701597bc4bff0a8134ceaf4d9448c0d17..a7984ab2b005824b8b4f8a6f5ab3257faa29a049 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -7221,6 +7221,69 @@ void HeavyOptimizerFrontend::EmitOrFpsrQc(Register bits) {
+   GenRaw<x86_64::MovlOpReg>(fpsr_slot, fpsr);
+ }
+ 
++// Saturating xn + xm or xn - xm of qwords, with FPSR.QC. Clobbers both. The unsigned forms need
++// SSE4.2. Mirrors lite_translator.h.
++HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitSaturatingAddSub64(FpRegister xn,
++                                                                                  FpRegister xm,
++                                                                                  bool is_add,
++                                                                                  bool is_signed) {
++  const MachineReg a = xn.machine_reg();
++  const MachineReg b = xm.machine_reg();
++  const MachineReg res = AllocTempSimdReg().machine_reg();
++  GenRaw<x86_64::MovdqaXRegXReg>(res, a);
++  if (is_add) {
++    GenRaw<x86_64::PaddqXRegXReg>(res, b);
++  } else {
++    GenRaw<x86_64::PsubqXRegXReg>(res, b);
++  }
++  // The sign bits of the mask tell which qwords overflowed. Any of them carries into bit 27.
++  auto set_qc = [&](MachineReg overflow) {
++    Register lanes = std::get<0>(Gen<x86_64::MovmskpdRegXReg>(overflow));
++    EmitOrFpsrQc(std::get<0>(GenInPlace<x86_64::AddlRegImm>(lanes, int32_t{(1 << 27) - 1})));
++  };
++  const MachineReg ones = AllocOnesSimdReg().machine_reg();
++  if (is_signed) {
++    // Overflow: the result has not the sign of a, though b has the same sign
++    // as a (add) or the other one (sub).
++    const MachineReg changed = AllocTempSimdReg().machine_reg();
++    GenRaw<x86_64::MovdqaXRegXReg>(changed, a);
++    GenRaw<x86_64::PxorXRegXReg>(changed, res);
++    GenRaw<x86_64::PxorXRegXReg>(b, a);
++    if (is_add) {
++      GenRaw<x86_64::PandnXRegXReg>(b, changed);
++    } else {
++      GenRaw<x86_64::PandXRegXReg>(b, changed);
++    }
++    set_qc(b);
++    // There is no PSRAQ below AVX-512. Spread the sign of the upper dwords.
++    for (MachineReg x : {a, b}) {
++      GenRaw<x86_64::PsradXRegImm>(x, int8_t{31});
++      GenRaw<x86_64::PshufdXRegXRegImm>(x, x, static_cast<int8_t>(0xF5));
++    }
++    GenRaw<x86_64::PsrlqXRegImm>(ones, int8_t{1});
++    GenRaw<x86_64::PxorXRegXReg>(a, ones);  // INT64_MAX, or INT64_MIN for a negative a.
++    GenRaw<x86_64::PxorXRegXReg>(a, res);
++    GenRaw<x86_64::PandXRegXReg>(a, b);
++    GenRaw<x86_64::PxorXRegXReg>(a, res);
++    return xn;
++  }
++  // Overflow: the sum is below a, the difference above. PCMPGTQ compares signed
++  // numbers, so flip the signs.
++  GenRaw<x86_64::PsllqXRegImm>(ones, int8_t{63});
++  GenRaw<x86_64::PxorXRegXReg>(a, ones);
++  GenRaw<x86_64::PxorXRegXReg>(ones, res);
++  if (is_add) {
++    GenRaw<x86_64::PcmpgtqXRegXReg>(a, ones);
++    set_qc(a);
++    GenRaw<x86_64::PorXRegXReg>(a, res);
++    return xn;
++  }
++  GenRaw<x86_64::PcmpgtqXRegXReg>(ones, a);
++  set_qc(ones);
++  GenRaw<x86_64::PandnXRegXReg>(ones, res);
++  return FpRegister{ones};
++}
++
+ // ARM FMAX/FMIN/FMAXNM/FMINNM per FP32/FP64 lane. x86 MINP{S,D}/MAXP{S,D}
+ // return their second operand when either input is NaN or both are zeros of
+ // either sign, while ARM orders -0 below +0 and FMAXNM/FMINNM return the
+@@ -8648,24 +8711,30 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+   // 16-bit (size=01) forms have direct SSE2 saturating packed ops; the 32-bit
+   // (size=10) forms have no native saturating dword op, so they are emulated
+   // exactly as lite_translator.h does (wrap-add/sub + overflow detect +
+-  // saturate). These read only Vn/Vm (never Vd) but need multiple temps and a
+-  // per-op emulation sequence, so they are handled here rather than in the
+-  // shared vn-only switch. The reserved .2D (size=11, 64-bit) form has no
+-  // packed 64-bit saturating path in either tier and bails to lite (which in
+-  // turn routes it to the interpreter) — mirroring lite's `size==0b11` bail.
++  // saturate), and so are the 64-bit ones (EmitSaturatingAddSub64). These read
++  // only Vn/Vm (never Vd) but need multiple temps and a per-op emulation
++  // sequence, so they are handled here rather than in the shared vn-only switch.
+   // The result always lands in xn; SetVRegFull's Q=0 merge zeroes Vd[127:64].
+   if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqadd ||
+       args.opcode == Decoder::AdvSimdThreeSameOpcode::kUqadd ||
+       args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqsub ||
+       args.opcode == Decoder::AdvSimdThreeSameOpcode::kUqsub) {
+-    if (args.size == 0b11) {
+-      UndefinedReturningVoid();
+-      return;
+-    }
+     FpRegister xn = AllocTempSimdReg();
+     FpRegister xm = AllocTempSimdReg();
+     builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+     builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
++    if (args.size == 0b11) {
++      const bool is_signed = args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqadd ||
++                             args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqsub;
++      const bool is_add = args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqadd ||
++                          args.opcode == Decoder::AdvSimdThreeSameOpcode::kUqadd;
++      if (!is_signed && !host_platform::kHasSSE4_2) {
++        UndefinedReturningVoid();
++        return;
++      }
++      SetVRegFull(args.rd, EmitSaturatingAddSub64(xn, xm, is_add, is_signed), /*q=*/true);
++      return;
++    }
+     if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqadd) {
+       if (args.size == 0b00) {
+         GenRaw<x86_64::PaddsbXRegXReg>(xn.machine_reg(), xm.machine_reg());
+@@ -13467,86 +13536,8 @@ void HeavyOptimizerFrontend::AdvSimdScalarThreeSame(const Decoder::AdvSimdScalar
+       SetVRegFull(args.rd, xn, /*q=*/false);
+       return;
+     }
+-    // args.size == 0b11 (D, 64-bit lane). Per-qword recipes; qword 1 = 0 after
+-    // scrub, SetVRegFull q=false re-zeroes Vd[127:64].
+-    if (is_add && !is_unsigned) {
+-      // SQADD 64: wrap-add + sign-bit XOR-blend; PSRAD 31 + PSHUFD 0xF5 fans
+-      // bit63 across the qword (no PSRAQ in baseline SSE).
+-      FpRegister t_sum = AllocTempSimdReg();
+-      FpRegister t_ovf = AllocTempSimdReg();
+-      FpRegister t_sat = AllocTempSimdReg();
+-      GenRaw<x86_64::MovdqaXRegXReg>(t_sum.machine_reg(), xn.machine_reg());
+-      GenRaw<x86_64::PaddqXRegXReg>(t_sum.machine_reg(), xm.machine_reg());
+-      GenRaw<x86_64::MovdqaXRegXReg>(t_ovf.machine_reg(), xn.machine_reg());
+-      GenRaw<x86_64::PxorXRegXReg>(t_ovf.machine_reg(), xm.machine_reg());
+-      GenRaw<x86_64::MovdqaXRegXReg>(t_sat.machine_reg(), xn.machine_reg());
+-      GenRaw<x86_64::PxorXRegXReg>(t_sat.machine_reg(), t_sum.machine_reg());
+-      GenRaw<x86_64::PcmpeqdXRegXReg>(xm.machine_reg(), xm.machine_reg());  // -1
+-      GenRaw<x86_64::PxorXRegXReg>(t_ovf.machine_reg(), xm.machine_reg());  // ~(a^b)
+-      GenRaw<x86_64::PandXRegXReg>(t_ovf.machine_reg(), t_sat.machine_reg());
+-      GenRaw<x86_64::PsradXRegImm>(t_ovf.machine_reg(), int8_t{31});
+-      GenRaw<x86_64::PshufdXRegXRegImm>(
+-          t_ovf.machine_reg(), t_ovf.machine_reg(), static_cast<int8_t>(0xF5));
+-      GenRaw<x86_64::PsradXRegImm>(xn.machine_reg(), int8_t{31});
+-      GenRaw<x86_64::PshufdXRegXRegImm>(
+-          xn.machine_reg(), xn.machine_reg(), static_cast<int8_t>(0xF5));
+-      GenRaw<x86_64::PsrlqXRegImm>(xm.machine_reg(), int8_t{1});         // 0x7FFF..FF
+-      GenRaw<x86_64::PxorXRegXReg>(xn.machine_reg(), xm.machine_reg());  // sat
+-      GenRaw<x86_64::PxorXRegXReg>(xn.machine_reg(), t_sum.machine_reg());
+-      GenRaw<x86_64::PandXRegXReg>(xn.machine_reg(), t_ovf.machine_reg());
+-      GenRaw<x86_64::PxorXRegXReg>(xn.machine_reg(), t_sum.machine_reg());
+-    } else if (is_add && is_unsigned) {
+-      // UQADD 64: wrap-add + PCMPGTQ(sign-flipped) overflow detect (SSE4.2).
+-      FpRegister t_a = AllocTempSimdReg();
+-      GenRaw<x86_64::MovdqaXRegXReg>(t_a.machine_reg(), xn.machine_reg());
+-      GenRaw<x86_64::PaddqXRegXReg>(xn.machine_reg(), xm.machine_reg());  // sum
+-      GenRaw<x86_64::PcmpeqdXRegXReg>(xm.machine_reg(), xm.machine_reg());
+-      GenRaw<x86_64::PsllqXRegImm>(xm.machine_reg(), int8_t{63});            // sign mask
+-      GenRaw<x86_64::PxorXRegXReg>(t_a.machine_reg(), xm.machine_reg());     // a ^ sign
+-      GenRaw<x86_64::PxorXRegXReg>(xm.machine_reg(), xn.machine_reg());      // sum ^ sign
+-      GenRaw<x86_64::PcmpgtqXRegXReg>(t_a.machine_reg(), xm.machine_reg());  // -1 where a>sum (ovf)
+-      GenRaw<x86_64::PorXRegXReg>(xn.machine_reg(), t_a.machine_reg());
+-    } else if (!is_add && !is_unsigned) {
+-      // SQSUB 64: wrap-sub + sign-bit XOR-blend.
+-      FpRegister t_diff = AllocTempSimdReg();
+-      FpRegister t_ovf = AllocTempSimdReg();
+-      FpRegister t_sat = AllocTempSimdReg();
+-      GenRaw<x86_64::MovdqaXRegXReg>(t_diff.machine_reg(), xn.machine_reg());
+-      GenRaw<x86_64::PsubqXRegXReg>(t_diff.machine_reg(), xm.machine_reg());
+-      GenRaw<x86_64::MovdqaXRegXReg>(t_ovf.machine_reg(), xn.machine_reg());
+-      GenRaw<x86_64::PxorXRegXReg>(t_ovf.machine_reg(), xm.machine_reg());  // a^b
+-      GenRaw<x86_64::MovdqaXRegXReg>(t_sat.machine_reg(), xn.machine_reg());
+-      GenRaw<x86_64::PxorXRegXReg>(t_sat.machine_reg(), t_diff.machine_reg());  // a^diff
+-      GenRaw<x86_64::PandXRegXReg>(t_ovf.machine_reg(), t_sat.machine_reg());
+-      GenRaw<x86_64::PsradXRegImm>(t_ovf.machine_reg(), int8_t{31});
+-      GenRaw<x86_64::PshufdXRegXRegImm>(
+-          t_ovf.machine_reg(), t_ovf.machine_reg(), static_cast<int8_t>(0xF5));
+-      GenRaw<x86_64::PsradXRegImm>(xn.machine_reg(), int8_t{31});
+-      GenRaw<x86_64::PshufdXRegXRegImm>(
+-          xn.machine_reg(), xn.machine_reg(), static_cast<int8_t>(0xF5));
+-      GenRaw<x86_64::PcmpeqdXRegXReg>(xm.machine_reg(), xm.machine_reg());
+-      GenRaw<x86_64::PsrlqXRegImm>(xm.machine_reg(), int8_t{1});         // 0x7FFF..FF
+-      GenRaw<x86_64::PxorXRegXReg>(xn.machine_reg(), xm.machine_reg());  // sat
+-      GenRaw<x86_64::PxorXRegXReg>(xn.machine_reg(), t_diff.machine_reg());
+-      GenRaw<x86_64::PandXRegXReg>(xn.machine_reg(), t_ovf.machine_reg());
+-      GenRaw<x86_64::PxorXRegXReg>(xn.machine_reg(), t_diff.machine_reg());
+-    } else {
+-      // UQSUB 64: (a>=b) ? a-b : 0, via sign-flipped PCMPGTQ (SSE4.2).
+-      FpRegister t_diff = AllocTempSimdReg();
+-      FpRegister t_mask = AllocOnesSimdReg();  // -1 (AllocOnes avoids fresh self-PCMPEQ trap)
+-      GenRaw<x86_64::MovdqaXRegXReg>(t_diff.machine_reg(), xn.machine_reg());
+-      GenRaw<x86_64::PsubqXRegXReg>(t_diff.machine_reg(), xm.machine_reg());
+-      GenRaw<x86_64::PsllqXRegImm>(t_mask.machine_reg(), int8_t{63});        // sign mask
+-      GenRaw<x86_64::PxorXRegXReg>(xn.machine_reg(), t_mask.machine_reg());  // a ^ sign
+-      GenRaw<x86_64::PxorXRegXReg>(t_mask.machine_reg(), xm.machine_reg());  // b ^ sign
+-      GenRaw<x86_64::PcmpgtqXRegXReg>(t_mask.machine_reg(),
+-                                      xn.machine_reg());  // -1 where b>a (underflow)
+-      GenRaw<x86_64::PcmpeqdXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-      GenRaw<x86_64::PxorXRegXReg>(t_mask.machine_reg(), xn.machine_reg());  // -1 where a>=b
+-      GenRaw<x86_64::PandXRegXReg>(t_diff.machine_reg(), t_mask.machine_reg());
+-      GenRaw<x86_64::MovdqaXRegXReg>(xn.machine_reg(), t_diff.machine_reg());
+-    }
+-    SetVRegFull(args.rd, xn, /*q=*/false);
++    // args.size == 0b11 (D, 64-bit lane). qword 1 = 0 after the scrub.
++    SetVRegFull(args.rd, EmitSaturatingAddSub64(xn, xm, is_add, !is_unsigned), /*q=*/true);
+     return;
+   }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index ae8e29b5c08226ded778f9c00f4d6db6f714171a..3baaea8ab5c8ad5c02d5ed651634665d71352749 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -959,6 +959,10 @@ class HeavyOptimizerFrontend {
+ 
+   // Sets FPSR.QC if bit 27 of bits is set.
+   void EmitOrFpsrQc(Register bits);
++  [[nodiscard]] FpRegister EmitSaturatingAddSub64(FpRegister xn,
++                                                  FpRegister xm,
++                                                  bool is_add,
++                                                  bool is_signed);
+ 
+   // EmitArmFpMinMax on lanes without NaNs, for all four instructions. Keeps n and m.
+   [[nodiscard]] FpRegister EmitNaNFreeFpMinMax(FpRegister n,
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index eb458b0e3c0d4a144c7db459b2e2efb3a2cde1b2..850a7eaf1315bb3d7e99deca6851d6beb168233b 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -11403,15 +11403,17 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SqaddVec2SUpperZero) {
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0u);  // upper 64 zeroed
+ }
+ 
+-// SQADD .2D (size=11, 64-bit) has no packed saturating qword path in either
+-// tier and must bail to lite (which routes it to the interpreter).
+-TEST_F(Arm64HeavyOptimizerFrontendTest, SqaddVec2DBails) {
++// SQADD .2D (size=11): one lane saturates to each limit.
++TEST_F(Arm64HeavyOptimizerFrontendTest, SqaddVec2D) {
+   static const uint32_t code[] = {SqaddVec(0b11, /*q=*/true, 0, 1, 2)};
+-  state_.cpu.insn_addr = ToGuestAddr(code);
+-  MachineCode mc;
+-  auto [stop, ok, n] = HeavyOptimizeRegion(
+-      ToGuestAddr(code), &mc, HeavyOptimizeParams{.end_pc = ToGuestAddr(code) + sizeof(code)});
+-  EXPECT_EQ(n, 0u);
++  SetV128(&state_, 1, 0x7FFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFBULL);
++  SetV128(&state_, 2, 0x0000000000000001ULL, 0x8000000000000000ULL);
++  GuestAddr end_pc = ToGuestAddr(code) + sizeof(code);
++  bool ok = false;
++  RunRegion(&state_, code, end_pc, &ok);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(VLo64(&state_, 0), 0x7FFFFFFFFFFFFFFFULL);
++  EXPECT_EQ(VUpperHi64(&state_, 0), 0x8000000000000000ULL);
+ }
+ 
+ // SMAX .16B (size=00, Q=1): per-byte signed max. Needs SSE4.1 (PMAXSB).
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+index 930c75de2d617c95b91db2636fe38228714617eb..6902587eb6dc83028d5a5669ae3228f3af8607c4 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+@@ -2409,6 +2409,27 @@ TEST_F(Arm64HeavyDifferentialFuzz, ShiftByRegister) {
+   if (host_platform::kHasAVX2) EXPECT_GT(compared, kIters / 2);
+ }
+ 
++// Translated code sets FPSR.QC for 64-bit lanes only.
++TEST_F(Arm64HeavyDifferentialFuzz, SaturatingAddSub) {
++  Seed(0x5ADD5BULL);
++  const int kIters = 6000 * FuzzScale();
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    uint32_t code[3];
++    const bool only_64bit = iter % 2 == 0;
++    for (uint32_t& insn : code) {
++      insn = GenSaturatingAddSub([this] { return Rnd(); }, only_64bit);
++    }
++    InitState in = RandomInit();
++    FillShiftOperands([this] { return Rnd(); }, in.v);
++    std::string desc;
++    Result r = RunDifferential(code, 1 + Rnd() % 3, in, /*compare_fpsr=*/only_64bit, &desc);
++    ASSERT_NE(r, kDiverge) << "iter " << iter << " " << desc;
++    if (r == kMatch) compared++;
++  }
++  if (host_platform::kHasSSE4_2) EXPECT_EQ(compared, kIters);
++}
++
+ 
+ // SSHL / USHL (vector, .2S/.4S/.2D) against the interpreter.
+ //
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+index 4bef692f5bd2c34166ccac9d4eea6a50802a0c0b..c6d26d6083c6df8c1541a405e9045dea79310f97 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+@@ -1281,6 +1281,27 @@ TEST_F(Arm64DifferentialFuzz, ShiftByRegister) {
+   EXPECT_EQ(compared, kIters);
+ }
+ 
++// Translated code sets FPSR.QC for 64-bit lanes only.
++TEST_F(Arm64DifferentialFuzz, SaturatingAddSub) {
++  Seed(0x5ADD5BULL);
++  const int kIters = 3000 * FuzzScale();
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    uint32_t code[3];
++    const bool only_64bit = iter % 2 == 0;
++    for (uint32_t& insn : code) {
++      insn = GenSaturatingAddSub([this] { return Rnd(); }, only_64bit);
++    }
++    InitState in = RandomInit();
++    FillShiftOperands([this] { return Rnd(); }, in.v);
++    std::string desc;
++    Result r = RunDifferential(code, 1 + Rnd() % 3, in, /*compare_fpsr=*/only_64bit, &desc);
++    ASSERT_NE(r, kDiverge) << "iter " << iter << " " << desc;
++    if (r == kMatch) compared++;
++  }
++  if (host_platform::kHasSSE4_2) EXPECT_EQ(compared, kIters);
++}
++
+ // AESE+AESMC and AESD+AESIMC pairs become one AESENC or AESDEC. Every output byte is a sum of
+ // terms that each depend on one input byte, so all values of every single byte cover the function.
+ TEST_F(Arm64DifferentialFuzz, AesRoundEveryByte) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 97261ad3b68159d7960d4e956197544c0b70bb5a..997f328d574c873673efc0f3dfc6aa26472d71dd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -525,13 +525,96 @@ class LiteTranslator {
+   // Zero the upper 64 bits (Q=0 / D-register semantics).
+   void MaskLow64(SimdRegister xmm) { as_.Movq(xmm, xmm); }
+ 
+-  // Of the saturating instructions only the shifts by register set FPSR.QC, here
+-  // and in the heavy tier: they have to look for the overflow anyway.
++  // Of the saturating instructions only the shifts by register and the additions
++  // and subtractions of 64-bit lanes set FPSR.QC, here and in the heavy tier:
++  // they have to look for the overflow anyway.
+   void SetFpsrQc() {
+     as_.Orl({.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)},
+             int32_t{1 << 27});
+   }
+ 
++  // The same if one of the qwords is negative.
++  void SetFpsrQcIfNegative(SimdRegister qwords) {
++    Register mask = AllocTempReg();
++    if (!success()) return;
++    as_.Movmskpd(mask, qwords);
++    as_.Testl(mask, mask);
++    auto* exact = as_.MakeLabel();
++    as_.Jcc(Assembler::Condition::kZero, *exact);
++    SetFpsrQc();
++    as_.Bind(exact);
++  }
++
++  // Saturating xn + xm or xn - xm of qwords into xn, with FPSR.QC. Clobbers xm.
++  // The unsigned forms need SSE4.2.
++  void EmitSaturatingAddSub64(SimdRegister xn, SimdRegister xm, bool is_add, bool is_signed) {
++    SimdRegister res = AllocTempSimdReg();
++    SimdRegister t = AllocTempSimdReg();
++    if (!success()) return;
++    as_.Movdqa(res, xn);
++    if (is_add) {
++      as_.Paddq(res, xm);
++    } else {
++      as_.Psubq(res, xm);
++    }
++    if (is_signed) {
++      // Overflow: the result has not the sign of xn, though xm has the same
++      // sign as xn (add) or the other one (sub).
++      as_.Movdqa(t, xn);
++      as_.Pxor(t, res);
++      as_.Pxor(xm, xn);
++      if (is_add) {
++        as_.Pandn(xm, t);
++      } else {
++        as_.Pand(xm, t);
++      }
++      SetFpsrQcIfNegative(xm);
++      // There is no PSRAQ below AVX-512. Spread the sign of the upper dwords.
++      auto spread_sign = [&](SimdRegister x) {
++        as_.Psrad(x, int8_t{31});
++        as_.Pshufd(x, x, static_cast<int8_t>(0xF5));
++      };
++      spread_sign(xm);
++      spread_sign(xn);
++      as_.Pcmpeqd(t, t);
++      as_.Psrlq(t, int8_t{1});
++      as_.Pxor(xn, t);  // INT64_MAX, or INT64_MIN for a negative xn.
++      as_.Pxor(xn, res);
++      as_.Pand(xn, xm);
++      as_.Pxor(xn, res);
++    } else {
++      // Overflow: the sum is below xn, the difference above. PCMPGTQ compares
++      // signed numbers, so flip the signs.
++      as_.Pcmpeqd(t, t);
++      as_.Psllq(t, int8_t{63});
++      as_.Pxor(xn, t);
++      as_.Pxor(t, res);
++      if (is_add) {
++        as_.Pcmpgtq(xn, t);
++        SetFpsrQcIfNegative(xn);
++        as_.Por(xn, res);
++      } else {
++        as_.Pcmpgtq(t, xn);
++        SetFpsrQcIfNegative(t);
++        as_.Pandn(t, res);
++        as_.Movdqa(xn, t);
++      }
++    }
++  }
++
++  // SQADD/UQADD/SQSUB/UQSUB .2D.
++  void SaturatingAddSub2D(const Decoder::AdvSimdThreeSameArgs& args, bool is_add, bool is_signed) {
++    if (!is_signed && !host_platform::kHasSSE4_2) return Undefined();
++    SimdRegister xn = AllocTempSimdReg();
++    SimdRegister xm = AllocTempSimdReg();
++    if (!success()) return;
++    LoadVReg(xn, args.rn);
++    LoadVReg(xm, args.rm);
++    EmitSaturatingAddSub64(xn, xm, is_add, is_signed);
++    if (!success()) return;
++    StoreVReg(args.rd, xn);
++  }
++
+   // Shared RDX/RCX spill scaffolding for UDIV/SDIV. Both hand-place the
+   // dividend in RDX:RAX and must preserve RDX — and RCX when the guest divisor
+   // maps to RDX — across the host DIV/IDIV. ARM {U,S}DIV return 0 for a zero
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
+index 9fb27459066a97b4aa25015194bcdf0ea4c72c0c..ba7be19ee9acd826e9e7ee04b1c7b87a95b4c9cc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
+@@ -663,108 +663,11 @@
+         // the end zeroes Vd[127:64] naturally.
+         as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
+         as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
+-        if (is_sqadd_scalar) {
+-          // 64-bit signed SQADD: wrap-add + sign-bit XOR-blend.
+-          // ovf = ~(a^b) & (a^sum) has MSB (bit 63) set iff signed overflow.
+-          // sat = (a < 0) ? INT64_MIN : INT64_MAX = sign_bcast(a) ^ INT64_MAX.
+-          // Broadcast bit 63 across the qword via PSRAD 31 + PSHUFD 0xF5
+-          // (PSRAQ is AVX-512F-VL only; this two-instruction sequence is
+-          // the SSE2-baseline equivalent — PSRAD 31 sign-extends each dword,
+-          // then PSHUFD 0xF5 fans dword 1's sign across qword 0 and dword
+-          // 3's sign across qword 1).
+-          SimdRegister t_sum = AllocTempSimdReg();
+-          SimdRegister t_ovf = AllocTempSimdReg();
+-          SimdRegister t_sat = AllocTempSimdReg();
+-          if (!success()) { return; }
+-          as_.Movdqa(t_sum, xn);
+-          as_.Paddq(t_sum, xm);                        // t_sum = a + b (mod 2^64).
+-          as_.Movdqa(t_ovf, xn);
+-          as_.Pxor(t_ovf, xm);                         // t_ovf = a ^ b.
+-          as_.Movdqa(t_sat, xn);
+-          as_.Pxor(t_sat, t_sum);                      // t_sat = a ^ sum.
+-          as_.Pcmpeqd(xm, xm);                         // xm = -1 (reuse: b done).
+-          as_.Pxor(t_ovf, xm);                         // t_ovf = ~(a ^ b).
+-          as_.Pand(t_ovf, t_sat);                      // t_ovf = ~(a^b)&(a^sum).
+-          as_.Psrad(t_ovf, int8_t{31});                // sign-extend each dword.
+-          as_.Pshufd(t_ovf, t_ovf, static_cast<int8_t>(0xF5));
+-                                                       // overflow mask broadcast
+-                                                       // (qword-wide).
+-          as_.Psrad(xn, int8_t{31});                   // sign-extend each dword.
+-          as_.Pshufd(xn, xn, static_cast<int8_t>(0xF5));
+-                                                       // xn qword = -1 if a<0,
+-                                                       // 0 else.
+-          as_.Psrlq(xm, int8_t{1});                    // xm = 0x7FFFFFFFFFFFFFFF.
+-          as_.Pxor(xn, xm);                            // xn = sat.
+-          as_.Pxor(xn, t_sum);                         // xn = sat ^ sum.
+-          as_.Pand(xn, t_ovf);                         // xn = (sat^sum)&ovf.
+-          as_.Pxor(xn, t_sum);                         // xn = sum ^ above.
+-        } else if (is_uqadd_scalar) {
+-          // 64-bit unsigned UQADD: wrap-add + PCMPGTQ overflow detect.
+-          // Overflow iff sum < a (unsigned) ↔ a > sum (unsigned).
+-          // Sign-flip both operands; signed PCMPGTQ on flipped pair implements
+-          // unsigned > comparison.  PMAXUQ is AVX-512F-VL only; PCMPGTQ is
+-          // SSE4.2 baseline (and gated above).
+-          SimdRegister t_save_a = AllocTempSimdReg();
+-          if (!success()) { return; }
+-          as_.Movdqa(t_save_a, xn);                    // preserve a.
+-          as_.Paddq(xn, xm);                           // xn = sum.
+-          as_.Pcmpeqd(xm, xm);                         // xm = -1 (reuse).
+-          as_.Psllq(xm, int8_t{63});                   // xm = 0x80...0 sign mask.
+-          as_.Pxor(t_save_a, xm);                      // t_save_a = a ^ sign.
+-          as_.Pxor(xm, xn);                            // xm = sum ^ sign
+-                                                       // (sign mask consumed).
+-          as_.Pcmpgtq(t_save_a, xm);                   // -1 where a > sum unsigned
+-                                                       // (== overflow).
+-          as_.Por(xn, t_save_a);                       // saturate to UINT64_MAX.
+-        } else if (is_sqsub_scalar) {
+-          // 64-bit signed SQSUB: wrap-sub + sign-bit XOR-blend.
+-          // ovf = (a^b) & (a^diff) has bit 63 set iff signed overflow.
+-          SimdRegister t_diff = AllocTempSimdReg();
+-          SimdRegister t_ovf = AllocTempSimdReg();
+-          SimdRegister t_sat = AllocTempSimdReg();
+-          if (!success()) { return; }
+-          as_.Movdqa(t_diff, xn);
+-          as_.Psubq(t_diff, xm);                       // t_diff = a - b (mod 2^64).
+-          as_.Movdqa(t_ovf, xn);
+-          as_.Pxor(t_ovf, xm);                         // t_ovf = a ^ b.
+-          as_.Movdqa(t_sat, xn);
+-          as_.Pxor(t_sat, t_diff);                     // t_sat = a ^ diff.
+-          as_.Pand(t_ovf, t_sat);                      // t_ovf = (a^b)&(a^diff).
+-          as_.Psrad(t_ovf, int8_t{31});
+-          as_.Pshufd(t_ovf, t_ovf, static_cast<int8_t>(0xF5));
+-                                                       // overflow mask broadcast.
+-          as_.Psrad(xn, int8_t{31});
+-          as_.Pshufd(xn, xn, static_cast<int8_t>(0xF5));
+-                                                       // xn = -1 if a<0, 0 else.
+-          as_.Pcmpeqd(xm, xm);                         // xm = -1.
+-          as_.Psrlq(xm, int8_t{1});                    // xm = 0x7FFFFFFFFFFFFFFF.
+-          as_.Pxor(xn, xm);                            // xn = sat.
+-          as_.Pxor(xn, t_diff);                        // xn = sat ^ diff.
+-          as_.Pand(xn, t_ovf);                         // xn = (sat^diff)&ovf.
+-          as_.Pxor(xn, t_diff);                        // xn = diff ^ above.
+-        } else {
+-          // 64-bit unsigned UQSUB: result = (a >= b) ? a - b : 0.
+-          // PMINUQ is AVX-512F-VL only.  Use sign-flip + PCMPGTQ to compare
+-          // unsigned 64-bit values.
+-          SimdRegister t_diff = AllocTempSimdReg();
+-          SimdRegister t_mask = AllocTempSimdReg();
+-          if (!success()) { return; }
+-          as_.Movdqa(t_diff, xn);
+-          as_.Psubq(t_diff, xm);                       // t_diff = a - b (mod 2^64).
+-          as_.Pcmpeqd(t_mask, t_mask);                 // t_mask = -1.
+-          as_.Psllq(t_mask, int8_t{63});               // t_mask = 0x80...0 sign mask.
+-          as_.Pxor(xn, t_mask);                        // xn = a ^ sign.
+-          as_.Pxor(t_mask, xm);                        // t_mask = b ^ sign
+-                                                       // (sign mask consumed).
+-          as_.Pcmpgtq(t_mask, xn);                     // -1 where (b^sign) >
+-                                                       // (a^sign) signed = b > a
+-                                                       // unsigned (underflow).
+-          as_.Pcmpeqd(xn, xn);                         // xn = -1 (reuse).
+-          as_.Pxor(t_mask, xn);                        // t_mask = -1 where a >= b
+-                                                       // (no underflow).
+-          as_.Pand(t_diff, t_mask);                    // zero underflow lane.
+-          as_.Movdqa(xn, t_diff);                      // xn = result.
+-        }
++        EmitSaturatingAddSub64(xn,
++                               xm,
++                               /*is_add=*/is_sqadd_scalar || is_uqadd_scalar,
++                               /*is_signed=*/is_sqadd_scalar || is_sqsub_scalar);
++        if (!success()) { return; }
+       }
+       as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+       return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index 5fc388270a8d6f2c3d38a3fcb0c38bb4fd773612..22fc15688d90acd924796dbae4d21899041ba915 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -324,10 +324,11 @@
+       // match ARM's per-lane signed/unsigned saturation semantics exactly.
+       // 32-bit (.4S/.2S) lanes have no direct SSE saturating add/sub; emulate
+       // via wrap-add/sub + PMAXUD/PMINUD-based overflow detect (unsigned) or
+-      // sign-bit / XOR-blend (signed). 64-bit lanes need AVX-512 PMAXUQ etc.
+-      // and bail to the interpreter.
++      // sign-bit / XOR-blend (signed). 64-bit lanes: EmitSaturatingAddSub64.
+       case Decoder::AdvSimdThreeSameOpcode::kSqadd: {
+-        if (args.size == 0b11) { Undefined(); return; }
++        if (args.size == 0b11) {
++          return SaturatingAddSub2D(args, /*is_add=*/true, /*is_signed=*/true);
++        }
+         SimdRegister xn = AllocTempSimdReg();
+         SimdRegister xm = AllocTempSimdReg();
+         if (!success()) { return; }
+@@ -368,7 +369,9 @@
+         return;
+       }
+       case Decoder::AdvSimdThreeSameOpcode::kUqadd: {
+-        if (args.size == 0b11) { Undefined(); return; }
++        if (args.size == 0b11) {
++          return SaturatingAddSub2D(args, /*is_add=*/true, /*is_signed=*/false);
++        }
+         if (args.size == 0b10 && !host_platform::kHasSSE4_1) {
+           Undefined(); return;                        // PMAXUD is SSE4.1.
+         }
+@@ -401,7 +404,9 @@
+         return;
+       }
+       case Decoder::AdvSimdThreeSameOpcode::kSqsub: {
+-        if (args.size == 0b11) { Undefined(); return; }
++        if (args.size == 0b11) {
++          return SaturatingAddSub2D(args, /*is_add=*/false, /*is_signed=*/true);
++        }
+         SimdRegister xn = AllocTempSimdReg();
+         SimdRegister xm = AllocTempSimdReg();
+         if (!success()) { return; }
+@@ -439,7 +444,9 @@
+         return;
+       }
+       case Decoder::AdvSimdThreeSameOpcode::kUqsub: {
+-        if (args.size == 0b11) { Undefined(); return; }
++        if (args.size == 0b11) {
++          return SaturatingAddSub2D(args, /*is_add=*/false, /*is_signed=*/false);
++        }
+         if (args.size == 0b10 && !host_platform::kHasSSE4_1) {
+           Undefined(); return;                        // PMINUD is SSE4.1.
+         }
+diff --git a/runtime/arm64/execute_guest_test.cc b/runtime/arm64/execute_guest_test.cc
+index 29268174e5daae6652b365e0565fe8fe4ee91e94..763bf365000cc9e6a2da824704f9762c31704058 100644
+--- a/runtime/arm64/execute_guest_test.cc
++++ b/runtime/arm64/execute_guest_test.cc
+@@ -74,8 +74,8 @@ TEST(Arm64ExecuteGuest, Basic) {
+ TEST(Arm64ExecuteGuest, TranslatesCodeAfterInterpretedInsn) {
+   alignas(16) static const uint32_t code[] = {
+       0x91000421,  // loop: add x1, x1, #1
+-      0x4ee10c00,  // sqadd v0.2d, v0.2d, v1.2d  (neither tier translates it)
+-      0x4ee10c00,  // sqadd v0.2d, v0.2d, v1.2d
++      0x918100a5,  // addg x5, x5, #16, #0  (neither tier translates it)
++      0x918100a5,  // addg x5, x5, #16, #0
+       0x91000442,  // add x2, x2, #1
+       0xf1000400,  // subs x0, x0, #1
+       0x54ffff61,  // b.ne loop
+@@ -92,8 +92,7 @@ TEST(Arm64ExecuteGuest, TranslatesCodeAfterInterpretedInsn) {
+   cpu_state.x[0] = 1000;
+   cpu_state.x[1] = 0;
+   cpu_state.x[2] = 0;
+-  cpu_state.v[0] = 0;
+-  cpu_state.v[1] = 3;
++  cpu_state.x[5] = 0;
+   GuestAddr stop_pc = pc + sizeof(code);
+   auto cache = TranslationCache::GetInstance();
+   cache->SetStop(stop_pc);
+@@ -101,7 +100,7 @@ TEST(Arm64ExecuteGuest, TranslatesCodeAfterInterpretedInsn) {
+   cache->TestingClearStop(stop_pc);
+   EXPECT_EQ(cpu_state.x[1], 1000u);
+   EXPECT_EQ(cpu_state.x[2], 1000u);
+-  EXPECT_EQ(cpu_state.v[0], __uint128_t{6000});
++  EXPECT_EQ(cpu_state.x[5], 32000u);
+ 
+   EXPECT_EQ(cache->GetHostCodePtr(pc + 4)->load(), kEntryInterpret);
+   EXPECT_EQ(cache->GetHostCodePtr(pc + 8)->load(), kEntryInterpret);
+diff --git a/test_utils/include/berberis/test_utils/arm64_random_insns.h b/test_utils/include/berberis/test_utils/arm64_random_insns.h
+index 665b99a8ee013fd9041d15c45bd99d05bbbe95fb..05ae3ad850ee4b5b0e3022f946995f0874a326fd 100644
+--- a/test_utils/include/berberis/test_utils/arm64_random_insns.h
++++ b/test_utils/include/berberis/test_utils/arm64_random_insns.h
+@@ -40,6 +40,15 @@ uint32_t GenShiftByRegister(Rnd rnd) {
+   return code | size << 22;
+ }
+ 
++// SQADD, UQADD, SQSUB, UQSUB, vector and sometimes scalar, of V0-V3.
++template <typename Rnd>
++uint32_t GenSaturatingAddSub(Rnd rnd, bool only_64bit) {
++  const uint32_t size = only_64bit ? 3 : rnd() % 4, scalar = rnd() % 4 == 0 ? 0x50000000 : 0;
++  const uint32_t q = size == 3 || rnd() % 2 == 0 ? 0x40000000 : 0;
++  return 0x0E200C00 | rnd() % 2 << 29 | rnd() % 2 << 13 | scalar | q | size << 22 |
++         rnd() % 4 << 16 | rnd() % 4 << 5 | rnd() % 4;
++}
++
+ // Operands for them: numbers of any length, zeros among them, and in V4-V7 counts around every
+ // lane size.
+ template <typename Rnd>

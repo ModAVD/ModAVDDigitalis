@@ -1,8 +1,8 @@
 diff --git a/cpu_emulation/interpreter/arm64/interpreter-main.cc b/cpu_emulation/interpreter/arm64/interpreter-main.cc
-index 4f76500446a88ff5943e7b18ef4a883ea3b6f5e3..d9f887effaba517d3b78eb93823ee1bb157389a7 100644
+index cfe8194154997effef36458482c228dbba8d258d..a9118790e5337f416c7570ea8d29d7260523f67b 100644
 --- a/cpu_emulation/interpreter/arm64/interpreter-main.cc
 +++ b/cpu_emulation/interpreter/arm64/interpreter-main.cc
-@@ -247,7 +247,7 @@ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache)
+@@ -254,7 +254,7 @@ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache)
      // rest of a hot loop in the interpreter for good.
      GuestAddr new_pc = state->cpu.insn_addr;
      if (new_pc == 0) break;
@@ -38,10 +38,10 @@ index 2eff2e8e81fe887647b6d699b9dbe9f63d8b9881..437e503007cbc4d14643b7c17590c698
        // Set by the cache for slots which depend on more than the slot's address.
        code = cache->GetHostCodeFromSharedSlot(pc);
 diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
-index 3f04484e07b3ec510ee79f491e444a13aa1475b2..8cb614a0ddf61551d032e379b9b07f1d7c74b330 100644
+index f147a5de064306dc72dff90455a3d57171c8958a..f9746048082faee83c5fc33b756999352452f72a 100644
 --- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
 +++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
-@@ -201,8 +201,14 @@ class TranslationCache {
+@@ -205,8 +205,14 @@ class TranslationCache {
      return address_map_.GetPointer(pc);
    }
  
@@ -57,9 +57,9 @@ index 3f04484e07b3ec510ee79f491e444a13aa1475b2..8cb614a0ddf61551d032e379b9b07f1d
 +  // PeekHostCode says kEntryExitGeneratedCode. Slow.
    [[nodiscard]] HostCodeAddr GetHostCodeFromSharedSlot(GuestAddr pc) const;
  
-   void PreZygoteForkUnsafe() {
+   // A forked process only has a copy of the forking thread. Keep the others out
 diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
-index ead177c3111f93a8dfc6560cda4f4f99cb3278cb..05f085f660f6aaa386a64b2e6938c317e7229de2 100644
+index 284ca1c107dd25e4c5c99b1fc3034a7991056eee..4671dd35eabc22f2113ae2d14c83abf34e25df9d 100644
 --- a/runtime_primitives/translation_cache_test.cc
 +++ b/runtime_primitives/translation_cache_test.cc
 @@ -16,6 +16,7 @@
@@ -69,8 +69,8 @@ index ead177c3111f93a8dfc6560cda4f4f99cb3278cb..05f085f660f6aaa386a64b2e6938c317
 +#include <atomic>
  #include <chrono>  // chrono_literals::operator""ms
  #include <initializer_list>
- #include <string>
-@@ -59,6 +60,35 @@ TEST(TranslationCacheTest, DefaultNotTranslated) {
+ #include <random>
+@@ -60,6 +61,35 @@ TEST(TranslationCacheTest, DefaultNotTranslated) {
    EXPECT_EQ(tc.GetInvocationCounter(kGuestPC), 0U);
  }
  
@@ -106,7 +106,7 @@ index ead177c3111f93a8dfc6560cda4f4f99cb3278cb..05f085f660f6aaa386a64b2e6938c317
  TEST(TranslationCacheTest, UpdateInvocationCounter) {
    TranslationCache tc;
  
-@@ -293,6 +323,72 @@ bool Translate(TranslationCache* tc, GuestAddr pc, uint32_t size, HostCodeAddr h
+@@ -320,6 +350,72 @@ bool Translate(TranslationCache* tc, GuestAddr pc, uint32_t size, HostCodeAddr h
    return true;
  }
  
@@ -179,7 +179,7 @@ index ead177c3111f93a8dfc6560cda4f4f99cb3278cb..05f085f660f6aaa386a64b2e6938c317
  TEST(TranslationCacheTest, LockForGearUpTranslation) {
    TranslationCache tc;
  
-@@ -441,6 +537,9 @@ TEST(TranslationCacheTest, UnalignedWrappedFunctionsKeepTheirOwnCode) {
+@@ -578,6 +674,9 @@ TEST(TranslationCacheTest, UnalignedWrappedFunctionsKeepTheirOwnCode) {
  
    for (GuestAddr offset = 0; offset < 4; offset++) {
      EXPECT_EQ(tc.GetHostCodePtr(kGuestPC + offset)->load(), kEntryExitGeneratedCode);
@@ -189,7 +189,7 @@ index ead177c3111f93a8dfc6560cda4f4f99cb3278cb..05f085f660f6aaa386a64b2e6938c317
    }
    EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC), kCode0);
    EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC + 1), kCode1);
-@@ -465,6 +564,7 @@ TEST(TranslationCacheTest, UnalignedWrappedFunctionsKeepTheirOwnCode) {
+@@ -602,6 +701,7 @@ TEST(TranslationCacheTest, UnalignedWrappedFunctionsKeepTheirOwnCode) {
    EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC + 3), kEntryNotTranslated);
    ASSERT_TRUE(Translate(&tc, kGuestPC, 4, kCode1));
    EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kEntryExitGeneratedCode);

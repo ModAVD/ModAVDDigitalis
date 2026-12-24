@@ -1,0 +1,204 @@
+diff --git a/cpu_emulation/decoder/arm64_test/decoder_test.cc b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+index 8567b43641c9278719f1e5ee2ca79e08de13f21e..6f014fb1a6f5c6c1480e815898c3b0c1cdd103f5 100644
+--- a/cpu_emulation/decoder/arm64_test/decoder_test.cc
++++ b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+@@ -281,6 +281,7 @@ class Recorder {
+   void DataProc3Src(const Decoder::DataProc3SrcArgs&) { name = "DataProc3Src"; }
+   void Nop() { name = "Nop"; }
+   void DataMemoryBarrier(bool) { name = "DataMemoryBarrier"; }
++  void StoreStoreBarrier() { name = "StoreStoreBarrier"; }
+   void IcIvau(uint8_t) { name = "IcIvau"; }
+   void MteDataProc(const Decoder::MteDataProcArgs&) { name = "MteDataProc"; }
+   void MteLoadStore(const Decoder::MteLoadStoreArgs&) { name = "MteLoadStore"; }
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+index e7d6009620728a1d3f27600dfda6e875d406f6dc..afd514d8c57ee94085d0baa64b1a4f2bee92286e 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+@@ -2423,9 +2423,10 @@ class Decoder {
+         // 0b00=reserved-treated-as-full: SY/ISH/NSH/OSH) is a FULL barrier that
+         // DOES order a prior store before a later load, so it must lower to a
+         // fence — NOP-ing it drops StoreLoad ordering and breaks sequentially
+-        // consistent guest code (flaky lock-free / seqlock corruption). The
+-        // store-only (CRm type 0b10, *ST) and load-only (0b01, *LD) variants
+-        // need only orderings x86 already gives, so they stay NOPs.
++        // consistent guest code (flaky lock-free / seqlock corruption). x86
++        // orders stores among themselves too, except to write-combining memory,
++        // which the graphics driver maps for the guest: the store-only variants
++        // (CRm type 0b10, *ST) need SFENCE. The load-only ones (0b01, *LD) stay NOPs.
+         //
+         // DMB ISH/NSH order accesses as seen by coherent CPUs, for which a LOCKed
+         // instruction is enough. DSB and DMB SY/OSH also address other observers
+@@ -2442,6 +2443,8 @@ class Decoder {
+         if ((is_dmb || is_dsb) && (barrier_type == 0b11 || barrier_type == 0b00)) {
+           const bool cpus_only = is_dmb && (crm == 0b1011 || crm == 0b0111);
+           insn_consumer_->DataMemoryBarrier(cpus_only);
++        } else if ((is_dmb || is_dsb) && barrier_type == 0b10) {
++          insn_consumer_->StoreStoreBarrier();
+         } else {
+           insn_consumer_->Nop();
+         }
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index 897c919bd1a5ebfdd4ff5a259d9736b9d4bf4ff9..b8ce3ab0503069d4116ed9096945fedb5714afe7 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -351,6 +351,9 @@ class SemanticsPlayer {
+   // DMB/DSB full barrier (SY/ISH/...): a StoreLoad fence the host must honor.
+   void DataMemoryBarrier(bool cpus_only) { listener_->DataMemoryBarrier(cpus_only); }
+ 
++  // DMB/DSB of stores only (ST/ISHST/...).
++  void StoreStoreBarrier() { listener_->StoreStoreBarrier(); }
++
+   // IC IVAU, Xt — invalidate the translation cache for the modified code line.
+   void IcIvau(uint8_t rt) { listener_->IcIvau(rt); }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 1f7d740cae594cfcda44faee281e6747afc955ba..1c99078bff98fdcc5dd0c7becee5279a915adff5 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -2211,10 +2211,12 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+       // Store-release: x86-TSO gives release ordering for free, but ARM STLR is
+       // sequentially consistent (RCsc) and also orders the store before later
+       // LDARs. x86 permits StoreLoad reordering, so emit a fence after the store.
++      // The SFENCE before it orders earlier stores to write-combining memory.
+       Register data = (args.rt != 31) ? GetReg(args.rt) : GetImm(0);
+       if (!success()) {
+         return;
+       }
++      StoreStoreBarrier();
+       Store(lss, base, 0, data);
+       StoreLoadFence();
+       return;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 689bf757b3b608f48f133d579f8d270dfecf857f..9fe5e567c87fe0f2697cf8b6a06c61824beed805 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -196,8 +196,10 @@ class HeavyOptimizerFrontend {
+   void Nop() {}
+ 
+   // DMB/DSB full barrier: lowers to a fence (x86 TSO lacks StoreLoad ordering).
+-  // The store-only/load-only barrier variants are NOPed in the decoder.
++  // The load-only barrier variants are NOPed in the decoder.
+   void DataMemoryBarrier(bool cpus_only);
++  // Only stores to write-combining memory need it on x86.
++  void StoreStoreBarrier() { GenRaw<x86_64::Sfence>(); }
+ 
+   //
+   // Immediate-form data processing.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/memory_ordering_tests.cc b/cpu_emulation/heavy_optimizer/arm64/memory_ordering_tests.cc
+index e5b3002116ff3d7385a40fda6526e4c611a5c1ad..36dbfdf9a0a467e02afe6a8f562195eb63325dac 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/memory_ordering_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/memory_ordering_tests.cc
+@@ -69,7 +69,7 @@ class Arm64MemoryOrderingTest : public ::testing::TestWithParam<bool> {
+     }
+   }
+ 
+-  // "xchg", "mfence" or "" for the fence emitted for a one-instruction region.
++  // "sfence", "xchg", "mfence" or "" for the fences emitted for a one-instruction region.
+   static std::string FenceFor(uint32_t insn) {
+     static uint32_t code[1];
+     code[0] = insn;
+@@ -82,6 +82,7 @@ class Arm64MemoryOrderingTest : public ::testing::TestWithParam<bool> {
+       if (isxdigit(c)) bytes += static_cast<char>(tolower(c));
+     }
+     std::string found;
++    if (bytes.find("0faef8") != std::string::npos) found += "sfence";
+     if (bytes.find("0faef0") != std::string::npos) found += "mfence";
+     // 87 /r with [rsp - 8]: the register field is free.
+     for (size_t i = 0; i + 8 <= bytes.size(); i += 2) {
+@@ -154,10 +155,10 @@ INSTANTIATE_TEST_SUITE_P(Tiers, Arm64MemoryOrderingTest, ::testing::Bool(), [](c
+   return info.param ? "Heavy" : "Lite";
+ });
+ 
+-TEST_P(Arm64MemoryOrderingTest, OnlyFullBarriersEmitAFence) {
+-  EXPECT_EQ(FenceFor(kStlrX0X1), "xchg");
+-  EXPECT_EQ(FenceFor(kStlrW0X1), "xchg");
+-  EXPECT_EQ(FenceFor(kStlrbW0X1), "xchg");
++TEST_P(Arm64MemoryOrderingTest, FencePerBarrier) {
++  EXPECT_EQ(FenceFor(kStlrX0X1), "sfencexchg");
++  EXPECT_EQ(FenceFor(kStlrW0X1), "sfencexchg");
++  EXPECT_EQ(FenceFor(kStlrbW0X1), "sfencexchg");
+   EXPECT_EQ(FenceFor(kDmbIsh), "xchg");
+   EXPECT_EQ(FenceFor(kDmbNsh), "xchg");
+   // Also order accesses for observers other than CPUs.
+@@ -165,8 +166,11 @@ TEST_P(Arm64MemoryOrderingTest, OnlyFullBarriersEmitAFence) {
+   EXPECT_EQ(FenceFor(kDmbOsh), "mfence");
+   EXPECT_EQ(FenceFor(kDsbSy), "mfence");
+   EXPECT_EQ(FenceFor(kDsbIsh), "mfence");
++  // Write-combining stores.
++  EXPECT_EQ(FenceFor(kDmbIshst), "sfence");
++  EXPECT_EQ(FenceFor(kDsbIshst), "sfence");
+   // x86 already gives these orderings.
+-  for (uint32_t insn : {kLdarX3X2, kDmbIshst, kDmbIshld, kDsbIshst, kIsb, kNop}) {
++  for (uint32_t insn : {kLdarX3X2, kDmbIshld, kIsb, kNop}) {
+     EXPECT_EQ(FenceFor(insn), "") << std::hex << insn;
+   }
+ }
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 364cf4b63e4b65a2e6e97e77db856acbf4da0a46..51b61bcf1568396cd8a3179e8331b2c73404ce96 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -3380,6 +3380,9 @@ class Interpreter {
+     std::atomic_thread_fence(std::memory_order_seq_cst);
+   }
+ 
++  // Only stores to write-combining memory need it on x86.
++  void StoreStoreBarrier() { asm volatile("sfence" ::: "memory"); }
++
+   // IC IVAU, Xt — Instruction Cache Invalidate by VA. ARM64 user-space JITs
+   // (e.g. PCRE2/sljit) issue this after writing new code at a (possibly reused)
+   // address. Invalidate the translation cache for that cache line so the next
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
+index 1768c00ba715a28cf20bbef04ce648fc8f4fe17b..7bfcf270a8715d3282b7ee10b148ac1f0ea5f219 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
+@@ -188,6 +188,7 @@ class Recorder {
+   void DataProc3Src(const Decoder::DataProc3SrcArgs&) { h = "DataProc3Src"; }
+   void Nop() { h = "Nop"; }
+   void DataMemoryBarrier(bool) { h = "DataMemoryBarrier"; }
++  void StoreStoreBarrier() { h = "StoreStoreBarrier"; }
+   void IcIvau(uint8_t) { h = "IcIvau"; }
+   void MteDataProc(const Decoder::MteDataProcArgs&) { h = "MteDataProc"; }
+   void MteLoadStore(const Decoder::MteLoadStoreArgs&) { h = "MteLoadStore"; }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 9e97af10fd0cb78b27243a1b579d8b5233b46475..7ea8ae59597f8e44b92d5ef9afea656326cd1d4d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -427,10 +427,12 @@
+         // store to recover that ordering (matches the standard seq-cst-store
+         // lowering). Without it, seq_cst guest code races flakily. The store itself
+         // stays a plain MOV: an XCHG there would lock guest memory that may be
+-        // write-combining or cross a cache line.
++        // write-combining or cross a cache line. That leaves earlier stores to
++        // write-combining memory unordered: SFENCE.
+         Register data = (args.rt < 31) ? GetReg(args.rt) : AllocTempReg();
+         if (!success()) return;
+         if (args.rt >= 31) as_.Xorl(data, data);
++        StoreStoreBarrier();
+         Store(lss, base, 0, data);
+         StoreLoadFence();
+         break;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index eea16aa46fe294ce3f45cc780ff22f4504fbc6b4..b31e8fd3997d847b012805fbcc62e9b8ccd89686 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1478,8 +1478,8 @@
+   void Nop() {}
+ 
+   // DMB/DSB full barrier: x86 TSO lacks StoreLoad ordering, so a full guest
+-  // barrier must lower to a fence (the store-only/load-only variants are NOPed
+-  // upstream in the decoder).
++  // barrier must lower to a fence (the load-only variants are NOPed upstream in
++  // the decoder).
+   void DataMemoryBarrier(bool cpus_only) {
+     if (cpus_only) {
+       StoreLoadFence();
+@@ -1488,6 +1488,9 @@
+     }
+   }
+ 
++  // Only stores to write-combining memory need it on x86.
++  void StoreStoreBarrier() { as_.Sfence(); }
++
+   // IC IVAU, Xt — invalidate the translation cache for self-modified code. The
+   // address is only known at run time, so end the region here and let the
+   // interpreter perform the invalidation (see Interpreter::IcIvau).
