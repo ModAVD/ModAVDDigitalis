@@ -1,0 +1,330 @@
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index d4b8e7e..9994e4c 100644
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -16,7 +16,9 @@
+ 
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ 
++#include <atomic>
+ #include <bit>
++#include <cstdlib>
+ #include <cstdint>
+ #include <iterator>
+ 
+@@ -57,6 +59,35 @@ void EmitCheckSignalsAndMaybeReturn(x86_64::Assembler* as) {
+   as->Jcc32(x86_64::Assembler::Condition::kEqual, kEntryExitGeneratedCode);
+ }
+ 
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++// QA-only experimental branch predictor split. These are immutable target tags,
++// NOT host code pointers or translation-slot addresses. No global setting or
++// guest-wide property changes; exact opt-in process environment at emission.
++struct alignas(16) IndirectSplitTags {
++  std::atomic<GuestAddr> first{0};
++  std::atomic<GuestAddr> second{0};
++};
++static_assert(sizeof(GuestAddr) == 8);
++static_assert(sizeof(std::atomic<GuestAddr>) == sizeof(GuestAddr));
++static_assert(std::atomic<GuestAddr>::is_always_lock_free);
++static_assert(offsetof(IndirectSplitTags, second) == 8);
++IndirectSplitTags* AllocateIndirectSplitTags(bool force) {
++  const char* option = std::getenv("BERBERIS_INDIRECT_SPLIT_QA");
++  if (!force && (!option || option[0] != '1' || option[1] != '\0')) return nullptr;
++  // Permanent bounded sites (no reuse even after invalidation/gear-up). Sites
++  // share only write-once atomic PC tags across threads. No address logging.
++  static constexpr size_t kMaxSites = 4096;
++  static IndirectSplitTags sites[kMaxSites];
++  static std::atomic<size_t> next{0};
++  size_t id = next.load(std::memory_order_relaxed);
++  while (id < kMaxSites) {
++    if (next.compare_exchange_weak(id, id + 1, std::memory_order_relaxed))
++      return &sites[id];
++  }
++  return nullptr;
++}
++#endif
++
+ }  // namespace
+ 
+ void GenTrampolineAdaptor(MachineCode* mc,
+@@ -169,7 +200,8 @@ void EmitExitGeneratedCode(x86_64::Assembler* as, x86_64::Assembler::Register ta
+   as->Jmp32(kEntryExitGeneratedCode);
+ }
+ 
+-void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target) {
++void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target,
++                          [[maybe_unused]] bool qa_force_split) {
+   // insn_addr is passed between regions in rax.
+   if (target != as->rax) {
+     as->Movq(as->rax, target);
+@@ -185,35 +217,98 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
+   auto* cache = TranslationCache::GetInstance();
+   auto main_table_ptr = cache->main_table_ptr();
+ 
+-  // Rax holds insn_addr. We use target and/or rcx/rdx for scratches.
+-  x86_64::Assembler::Register scratch1 = target;
+-  x86_64::Assembler::Register scratch2 = as->rcx;
+-  if (target == as->rcx) {
+-    scratch1 = as->rcx;
+-    scratch2 = as->rdx;
+-  } else if (target == as->rax || IsConfigFlagSet(kOptimizedInterRegionABI)) {
+-    as->Movq(as->rdx, target);
+-    scratch1 = as->rdx;
++  auto emit_lookup = [&](x86_64::Assembler::Register lookup_target) {
++    // Rax holds insn_addr. We use lookup_target and/or rcx/rdx for scratches.
++    x86_64::Assembler::Register scratch1 = lookup_target;
++    x86_64::Assembler::Register scratch2 = as->rcx;
++    if (lookup_target == as->rcx) {
++      scratch1 = as->rcx;
++      scratch2 = as->rdx;
++    } else if (lookup_target == as->rax || IsConfigFlagSet(kOptimizedInterRegionABI)) {
++      as->Movq(as->rdx, lookup_target);
++      scratch1 = as->rdx;
++    }
++    // scratch1 always holds insn_addr at this point.
++    as->Shrq(scratch1, int8_t{24});
++    as->Andl(scratch1, 0xff'ffff);
++    as->Movq(scratch2, std::bit_cast<uint64_t>(main_table_ptr));
++    as->Movq(scratch2,
++             {.base = scratch2, .index = scratch1, .scale = x86_64::Assembler::kTimesEight});
++
++    // The child table has no slots for the unused low bits of the address. With
++    // these cleared, scale to the 4 bytes of a slot by as much as is missing.
++    static_assert(sizeof(HostCodeAddr) == 4);
++    constexpr x86_64::Assembler::ScaleFactor kScales[] = {
++        x86_64::Assembler::kTimesFour, x86_64::Assembler::kTimesTwo, x86_64::Assembler::kTimesOne};
++    const size_t num_unused_pc_bits = cache->num_unused_pc_bits();
++    CHECK_LT(num_unused_pc_bits, std::size(kScales));
++    as->Movq(scratch1, as->rax);
++    as->Andl(scratch1, 0xff'ffff & (-1 << num_unused_pc_bits));
++    as->Movl(scratch2, {.base = scratch2, .index = scratch1, .scale = kScales[num_unused_pc_bits]});
++
++    return scratch2;
++  };
++
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++  // Only standard region ABI (RAX/RCX/RDX scratch) is supported by this
++  // diagnostic. The exact original lookup emits a host pointer into RCX
++  // using RDX as scratch when the guest target is RAX.
++  if (!IsConfigFlagSet(kOptimizedInterRegionABI)) {
++    if (auto* tags = AllocateIndirectSplitTags(qa_force_split)) {
++      using Cond = x86_64::Assembler::Condition;
++      auto* way0 = as->MakeLabel();
++      auto* way1 = as->MakeLabel();
++      auto* fallback = as->MakeLabel();
++      auto* fill0 = as->MakeLabel();
++      auto* fill1 = as->MakeLabel();
++      auto* refill = as->MakeLabel();
++      // Lookup on every execution, including the hits. This intentionally
++      // does not cache pointers: isolate host indirect predictor site effects.
++      emit_lookup(as->rax);
++      as->Movq(as->rdx, reinterpret_cast<uint64_t>(tags));
++      as->Testq(as->rax, as->rax);
++      as->Jcc(Cond::kEqual, *fallback);  // 0 is the empty tag sentinel.
++      as->Cmpq({.base = as->rdx, .disp = 0}, as->rax);
++      as->Jcc(Cond::kEqual, *way0);
++      as->Cmpq({.base = as->rdx, .disp = 8}, as->rax);
++      as->Jcc(Cond::kEqual, *way1);
++      as->Cmpq({.base = as->rdx, .disp = 0}, int32_t{0});
++      as->Jcc(Cond::kEqual, *fill0);
++      as->Cmpq({.base = as->rdx, .disp = 8}, int32_t{0});
++      as->Jcc(Cond::kEqual, *fill1);
++
++      // Unknown targets, including 3+/random, use the original lookup result.
++      as->Bind(fallback);
++      as->Jmp(as->rcx);
++      // Distinct indirect JMP host PCs for two predictable target classes.
++      as->Bind(way0);
++      as->Jmp(as->rcx);
++      as->Bind(way1);
++      as->Jmp(as->rcx);
++
++      // Publish a whole immutable PC with one atomic CAS. Races merely
++      // lose a profiling opportunity, never change the architectural target.
++      // Discard the prior lookup on these rare fills to avoid extra scratch
++      // registers; RAX restored exactly on successful and failed CAS.
++      auto fill = [&](int32_t disp) {
++        as->Movq(as->rcx, as->rax);
++        as->Xorl(as->rax, as->rax);
++        as->LockCmpXchgq({.base = as->rdx, .disp = disp}, as->rcx);
++        as->Movq(as->rax, as->rcx);
++        as->Jmp(*refill);
++      };
++      as->Bind(fill0);
++      fill(0);
++      as->Bind(fill1);
++      fill(8);
++      as->Bind(refill);
++      EmitCheckSignalsAndMaybeReturn(as);
++      as->Jmp(emit_lookup(as->rax));
++      return;
++    }
+   }
+-  // scratch1 always holds insn_addr at this point.
+-  as->Shrq(scratch1, int8_t{24});
+-  as->Andl(scratch1, 0xff'ffff);
+-  as->Movq(scratch2, std::bit_cast<uint64_t>(main_table_ptr));
+-  as->Movq(scratch2,
+-           {.base = scratch2, .index = scratch1, .scale = x86_64::Assembler::kTimesEight});
+-
+-  // The child table has no slots for the unused low bits of the address. With
+-  // these cleared, scale to the 4 bytes of a slot by as much as is missing.
+-  static_assert(sizeof(HostCodeAddr) == 4);
+-  constexpr x86_64::Assembler::ScaleFactor kScales[] = {
+-      x86_64::Assembler::kTimesFour, x86_64::Assembler::kTimesTwo, x86_64::Assembler::kTimesOne};
+-  const size_t num_unused_pc_bits = cache->num_unused_pc_bits();
+-  CHECK_LT(num_unused_pc_bits, std::size(kScales));
+-  as->Movq(scratch1, as->rax);
+-  as->Andl(scratch1, 0xff'ffff & (-1 << num_unused_pc_bits));
+-  as->Movl(scratch2, {.base = scratch2, .index = scratch1, .scale = kScales[num_unused_pc_bits]});
+-
+-  as->Jmp(scratch2);
++#endif
++  as->Jmp(emit_lookup(target));
+ }
+ 
+ void EmitAllocStackFrame(x86_64::Assembler* as, uint32_t frame_size) {
+diff --git a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+index fb77017..4dfeb9e 100644
+--- a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
++++ b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+@@ -51,7 +51,8 @@ void EmitSyscall(x86_64::Assembler* as, GuestAddr pc);
+ void EmitInterpretInsn(x86_64::Assembler* as, GuestAddr pc);
+ // endregion
+ void EmitDirectDispatch(x86_64::Assembler* as, GuestAddr pc, bool check_pending_signals);
+-void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target);
++void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target,
++                          bool qa_force_split = false);
+ void EmitExitGeneratedCode(x86_64::Assembler* as, x86_64::Assembler::Register target);
+ void EmitAllocStackFrame(x86_64::Assembler* as, uint32_t frame_size);
+ void EmitFreeStackFrame(x86_64::Assembler* as, uint32_t frame_size);
+diff --git a/cpu_emulation/lite_translator/Android.bp b/cpu_emulation/lite_translator/Android.bp
+index 156a2af..e6f295b 100644
+--- a/cpu_emulation/lite_translator/Android.bp
++++ b/cpu_emulation/lite_translator/Android.bp
+@@ -91,6 +91,7 @@ cc_test_library {
+     ],
+     header_libs: [
+         "libberberis_base_headers",
++        "libberberis_code_gen_lib_headers",
+         "libberberis_decoder_arm64_headers",
+         "libberberis_guest_os_primitives_headers",
+         "libberberis_guest_state_arm64_headers",
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 8a9e2cd..9eee9f1 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -16,7 +16,11 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <atomic>
+ #include <bit>
++#include <cstddef>
++#include <iterator>
++#include <thread>
+ #include <csetjmp>
+ #include <csignal>
+ 
+@@ -31,6 +35,9 @@
+ #include <xmmintrin.h>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/assembler/x86_64.h"
++#include "berberis/base/config_globals.h"
++#include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+@@ -537,6 +544,90 @@ TEST_F(Arm64LiteTranslateRegionTest, IndirectDispatchChecksSignalsAndReloadsSlot
+   }
+ }
+ 
++// Force the isolated predictor experiment directly (no process env change).
++// All ways must still resolve through TranslationCache, including after
++// invalidation/tier replacement; distinct JMP sites are emitted.
++TEST_F(Arm64LiteTranslateRegionTest, IndirectSplitQaParityAndMutableSlots) {
++  if (IsConfigFlagSet(kOptimizedInterRegionABI) ||
++      IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) GTEST_SKIP();
++  static uint32_t callee[4][1];
++  auto* cache = TranslationCache::GetInstance();
++  auto make_site = [] {
++    MachineCode site;
++    x86_64::Assembler as(&site);
++    as.Movq(as.rdx, {.base = as.rbp, .disp = offsetof(ThreadState, cpu.x[17])});
++    EmitIndirectDispatch(&as, as.rdx, true);
++    as.Finalize();
++    unsigned jumps = 0;
++    for (uint32_t i = 0; i + 1 < site.code_offset(); ++i) {
++      auto* p = site.AddrAs<uint8_t>(i);
++      jumps += p[0] == 0xff && p[1] == 0xe1;  // JMP RCX.
++    }
++    EXPECT_GE(jumps, 4u);  // two ways, fallback, rare refill.
++    return AsHostCode(GetDefaultCodePoolInstance()->Add(&site));
++  };
++  HostCode host = make_site();
++  auto install = [&](unsigned i, uint16_t value, GuestCodeEntry::Kind kind) {
++    GuestAddr pc = ToGuestAddr(callee[i]);
++    cache->InvalidateGuestRange(pc, pc + sizeof(callee[i]));
++    callee[i][0] = MovzX(0, value);
++    MachineCode body;
++    auto [ok, next] = TryLiteTranslateRegion(pc, &body,
++        {.end_pc=pc+sizeof(callee[i]), .allow_dispatch=false});
++    ASSERT_TRUE(ok);
++    ASSERT_EQ(next, pc + sizeof(callee[i]));
++    auto* entry = cache->AddAndLockForTranslation(pc, 0);
++    ASSERT_NE(entry, nullptr);
++    cache->SetTranslatedAndUnlock(pc, entry, sizeof(callee[i]), kind,
++        {GetDefaultCodePoolInstance()->Add(&body), body.install_size()});
++  };
++  auto run = [&](ThreadState& st, HostCode site, unsigned i, uint16_t expected, bool pending) {
++    GuestAddr pc = ToGuestAddr(callee[i]);
++    st.cpu.x[0] = 0;
++    st.cpu.x[17] = pc;
++    st.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++    st.cpu.insn_addr = pc;
++    st.pending_signals_status.store(pending ? kPendingSignalsPresent : kPendingSignalsEnabled);
++    berberis_RunGeneratedCode(&st, site);
++    EXPECT_EQ(st.cpu.insn_addr, pending ? pc : pc+sizeof(callee[i]));
++    EXPECT_EQ(st.cpu.x[0], pending ? 0u : expected);
++    EXPECT_EQ(st.cpu.x[17], pc);
++    EXPECT_EQ(st.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++  };
++  for (unsigned i=0;i<4;++i) install(i, 10+i, GuestCodeEntry::Kind::kLiteTranslated);
++  // Signal before any target can be collected; then fill two tags and exercise
++  // both guard paths plus two additional unknown targets.
++  run(state_,host,3,13,true);
++  for (unsigned i : {0u,1u,0u,1u,2u,3u,1u,0u})
++    run(state_,host,i,10+i,false);
++  for (unsigned i=0;i<4;++i) run(state_,host,i,10+i,true);
++  // Reinstall same guest PCs with distinct code and kind. No old host code may
++  // be used by the learned tag paths or generic fallback.
++  for (unsigned i=0;i<4;++i) install(i, 50+i, GuestCodeEntry::Kind::kHeavyOptimized);
++  for (unsigned i : {1u,0u,3u,2u,1u,0u})
++    run(state_,host,i,50+i,false);
++  // Concurrent first fills on one newly emitted site. Each thread has its own
++  // CPU state, and target code exits directly without touching guest TLS.
++  HostCode shared = make_site();
++  std::atomic<unsigned> ready{0};
++  auto worker = [&](unsigned start) {
++    ThreadState st{};
++    ready.fetch_add(1, std::memory_order_release);
++    while (ready.load(std::memory_order_acquire) != 2) std::this_thread::yield();
++    for (unsigned j=0;j<64;++j) {
++      unsigned i=(j+start)&3;
++      run(st, shared, i, 50+i, false);
++    }
++  };
++  std::thread t0(worker,0),t1(worker,1);
++  t0.join();
++  t1.join();
++  for (unsigned i=0;i<4;++i) {
++    GuestAddr pc=ToGuestAddr(callee[i]);
++    cache->InvalidateGuestRange(pc,pc+sizeof(callee[i]));
++  }
++}
++
+ // Interpreter-vs-EXPECTED for the NEON structured load/store family (LD1-4 /
+ // ST1-4, multi-register interleaved and single-lane + replicate). Skia's glyph
+ // blitter and pixel-format conversion lean heavily on these to de/interleave

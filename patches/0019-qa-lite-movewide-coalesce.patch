@@ -1,0 +1,284 @@
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -46,6 +46,7 @@
+   uint32_t counter_threshold = config::kGearSwitchThreshold;
+   HostCode counter_threshold_callback =
+       AsHostCode(berberis::berberis_entry_HandleLiteCounterThresholdReached);
++  bool qa_coalesce_movewide = false;  // Temporary owned QA experiment.
+ };
+ 
+ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -186,6 +186,17 @@
+     Register result = AllocTempReg();
+     as_.Movq(result, value);
+     return result;
++  }
++
++  // Pure final constant from a validated straight-line MoveWide run.
++  void EmitCoalescedMoveWide(uint8_t dst, uint64_t value) {
++    if (dst == 31 || !success()) return;
++    Register res = AllocTempReg();
++    if (!success()) return;
++    as_.Movq(res, static_cast<int64_t>(value));
++    known_addresses_[res.GetPhysicalIndex()] = value;
++    SetReg(dst, res);
++    FreeTempRegs();
+   }
+ 
+   void StoreMappedRegs() { StoreMappedRegs(ModifiedMappedRegs()); }
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -15,7 +15,9 @@
+  */
+ #include "berberis/lite_translator/lite_translate_region.h"
+ 
++#include <array>
+ #include <bit>
++#include <cstdlib>
+ #include <cstdint>
+ #include <tuple>
+ 
+@@ -60,6 +62,60 @@
+   bool saw_self_back_edge;
+   LiteTranslator::LoopEntryState loop_entry;
+ };
++
++// QA: coalesce a bounded sequence of pure MOVZ/MOVN/MOVK writes whose
++// initial values are defined within the sequence. No other instruction,
++// including a read, branch, memory access, unknown MOVK or reserved encoding,
++// may be crossed. Since Lite regions already defer asynchronous signals to
++// exits, this does not change the guest observation boundary. Final constants
++// are committed before the next decoded instruction and every fault snapshot.
++uint8_t TryCoalesceMoveWide(LiteTranslator* translator, GuestAddr end_pc) {
++  constexpr unsigned kMaxInsns = 12, kMaxRegs = 4;
++  struct Value {
++    uint8_t reg;
++    uint64_t value;
++  };
++  std::array<Value, kMaxRegs> values{};
++  unsigned regs = 0, count = 0;
++  const GuestAddr start = translator->GetInsnAddr();
++  if ((start & 3) != 0) return 0;
++  GuestAddr pc = start;
++  for (; count < kMaxInsns && pc < end_pc && end_pc - pc >= 4; ++count, pc += 4) {
++    const uint32_t insn = *ToHostAddr<const uint32_t>(pc);
++    if ((insn & 0x1f800000u) != 0x12800000u) break;
++    const bool wide = (insn >> 31) != 0;
++    const unsigned opc = (insn >> 29) & 3;
++    const unsigned hw = (insn >> 21) & 3;
++    const uint8_t rd = insn & 31;
++    if (opc == 1 || (!wide && hw >= 2)) break;
++    // MoveWide to ZR discards the result (not SP), even MOVK.
++    if (rd == 31) continue;
++    unsigned index = 0;
++    while (index < regs && values[index].reg != rd) ++index;
++    if (index == regs) {
++      if (opc == 3 || regs == kMaxRegs) break;
++      values[regs++].reg = rd;
++    }
++    const unsigned shift = hw * 16;
++    const uint64_t field = uint64_t{(insn >> 5) & 0xffffu} << shift;
++    uint64_t value = opc == 0 ? ~field : field;
++    if (opc == 3) {
++      const uint64_t mask = uint64_t{0xffff} << shift;
++      value = (values[index].value & ~mask) | field;
++    }
++    if (!wide) value &= 0xffffffffULL;
++    values[index].value = value;
++  }
++  // No win from a single instruction or distinct one-off writes.
++  if (count < 2 || count <= regs) return 0;
++  for (unsigned i = 0; i < regs; ++i) {
++    translator->EmitCoalescedMoveWide(values[i].reg, values[i].value);
++    if (!translator->success()) break;
++  }
++  // If allocation fails, caller's ordinary failure path discards this
++  // partially emitted translation at the unchanged start PC.
++  return static_cast<uint8_t>(4 * count);
++}
+ 
+ // One translation of the region into machine_code. With loop_entry, the
+ // region starts with its preload and loop head (LiteTranslator::EmitLoopHead).
+@@ -87,7 +143,10 @@
+     // here instead would split hot straight-line code (function prologues are
+     // the worst case) into fragments too small for the heavy tier to gear up.
+     translator.PrepareNzcv();
+-    uint8_t insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
++    uint8_t insn_size = params.qa_coalesce_movewide
++        ? TryCoalesceMoveWide(&translator, params.end_pc) : 0;
++    if (insn_size == 0)
++      insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
+     if (!translator.success()) {
+       // JIT break profiling
+       static uint64_t break_count = 0;
+@@ -125,6 +184,8 @@
+                                                    MachineCode* machine_code,
+                                                    LiteTranslateParams params) {
+   CHECK_LT(start_pc, params.end_pc);
++  const char* qa = std::getenv("BERBERIS_MOVEWIDE_COALESCE_QA");
++  if (qa && qa[0] == '1' && qa[1] == '\0') params.qa_coalesce_movewide = true;
+   if (params.allow_in_region_loops && !params.enable_self_profiling) {
+     // Pass 1 learns whether the region branches back to its start and the
+     // register state at that back-edge. Without such a branch its code is
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -441,6 +441,117 @@
+  protected:
+   ThreadState state_{};
+ };
++
++TEST_F(Arm64LiteTranslateRegionTest, CoalescedMoveWideQaEveryPrefix) {
++  const auto mw = [](bool wide, unsigned opc, unsigned rd, unsigned imm, unsigned hw) {
++    return 0x12800000u | (uint32_t(wide) << 31) | (opc << 29) |
++           (hw << 21) | (imm << 5) | rd;
++  };
++  const uint32_t code[] = {
++      SubsImmX(5, 5, 1),  // NZCV is live across the pure run.
++      mw(true,2,8,0x7c15,0), mw(true,2,9,0xdef0,0),
++      mw(true,3,8,0x7f4a,1), mw(true,3,9,0x9abc,1),
++      mw(true,3,8,0x79b9,2), mw(true,3,9,0x5678,2),
++      mw(true,3,8,0x9e37,3), mw(true,3,9,0x1234,3),
++      mw(true,3,7,0x5555,3),  // unknown destination: never fold across.
++      mw(false,0,8,0xaaaa,1), mw(true,3,8,0xbbbb,3),
++      mw(false,3,8,0xcccc,0), mw(true,3,8,0xdddd,2),
++      mw(true,3,31,0xffff,3), mw(false,2,31,0,0),
++      mw(true,2,10,0x1212,0), mw(true,3,10,0x3434,0),
++      AddImmX(11,8,1),  // consumes final coalesced value.
++  };
++  const GuestAddr start = ToGuestAddr(code);
++  auto prepare = [&] {
++    for (unsigned i=0;i<31;++i)
++      state_.cpu.x[i] = 0xfedcba9876543200ULL + i;
++    state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++    state_.cpu.sp = 0x1122334455667788ULL;
++    state_.cpu.insn_addr = start;
++  };
++  for (unsigned n=1;n<=std::size(code);++n) {
++    prepare();
++    for (unsigned i=0;i<n;++i) Interpret(code[i]);
++    uint64_t expected[31];
++    std::memcpy(expected, state_.cpu.x, sizeof(expected));
++    const auto flags = state_.cpu.flags;
++    for (bool mapping : {false,true}) {
++      MachineCode mc;
++      const GuestAddr end = start + 4*n;
++      auto [ok, next] = TryLiteTranslateRegion(start, &mc,
++          {.end_pc=end, .allow_dispatch=false, .enable_reg_mapping=mapping,
++           .qa_coalesce_movewide=true});
++      ASSERT_TRUE(ok);
++      ASSERT_EQ(next, end);
++      prepare();
++      TranslationCache::GetInstance()->InvalidateGuestRange(start,end+4);
++      TestingRunGeneratedCode(&state_,
++          AsHostCode(GetDefaultCodePoolInstance()->Add(&mc)), end);
++      for (unsigned i=0;i<31;++i) EXPECT_EQ(state_.cpu.x[i],expected[i]);
++      EXPECT_EQ(state_.cpu.flags,flags);
++      EXPECT_EQ(state_.cpu.sp,0x1122334455667788ULL);
++      EXPECT_EQ(state_.cpu.insn_addr,end);
++    }
++  }
++  // The real owned fixture's eight interleaved writes should emit only the
++  // two final constants rather than eight intermediate materializations.
++  MachineCode normal, folded;
++  const GuestAddr begin=start+4, end=start+9*4;
++  auto [ok1, next1]=TryLiteTranslateRegion(begin,&normal,
++      {.end_pc=end,.allow_dispatch=false});
++  auto [ok2, next2]=TryLiteTranslateRegion(begin,&folded,
++      {.end_pc=end,.allow_dispatch=false,.qa_coalesce_movewide=true});
++  ASSERT_TRUE(ok1 && ok2);
++  EXPECT_EQ(next1,end);
++  EXPECT_EQ(next2,end);
++  EXPECT_LT(folded.code_offset(),normal.code_offset());
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, CoalescedMoveWideQaKnownAddressRewrite) {
++  alignas(16) static const uint64_t cells[] = {0x123456789abcdef0ULL,0xfedcba9876543210ULL};
++  const uint64_t addr=ToGuestAddr(cells);
++  const auto mov = [](unsigned opc,unsigned rd,unsigned imm,unsigned hw) {
++    return 0x92800000u | (opc << 29) | (hw << 21) | (imm << 5) | rd;
++  };
++  ASSERT_EQ(addr & 15u,0u);
++  const uint32_t code[] = {
++      mov(2,8,addr & 0xffff,0), mov(3,8,(addr >> 16)&0xffff,1),
++      mov(3,8,(addr >> 32)&0xffff,2), mov(3,8,(addr >> 48)&0xffff,3),
++      0xf9400101,  // LDR X1,[X8]
++      mov(3,8,(addr+8)&0xffff,0),  // separate unknown MOVK; prior metadata must update
++      0xf9400102,  // LDR X2,[X8]
++  };
++  const GuestAddr start=ToGuestAddr(code),end=start+sizeof(code);
++  for(bool mapping : {false,true}) {
++    MachineCode mc;
++    auto [ok, next]=TryLiteTranslateRegion(start,&mc,
++        {.end_pc=end,.allow_dispatch=false,.enable_reg_mapping=mapping,
++         .qa_coalesce_movewide=true});
++    ASSERT_TRUE(ok);
++    ASSERT_EQ(next,end);
++    state_.cpu.x[8]=~uint64_t{0};
++    state_.cpu.insn_addr=start;
++    TranslationCache::GetInstance()->InvalidateGuestRange(start,end+4);
++    TestingRunGeneratedCode(&state_,AsHostCode(GetDefaultCodePoolInstance()->Add(&mc)),end);
++    EXPECT_EQ(state_.cpu.x[1],cells[0]);
++    EXPECT_EQ(state_.cpu.x[2],cells[1]);
++    EXPECT_EQ(state_.cpu.x[8],addr+8);
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, CoalescedMoveWideQaReservedBoundary) {
++  const uint32_t code[] = {
++      0xd2800028,  // MOVZ X8, #1
++      0xf2a00048,  // MOVK X8, #2, LSL #16
++      0x52c00008,  // invalid W MOVZ hw=2
++      0xd2800068,
++  };
++  MachineCode mc;
++  GuestAddr start=ToGuestAddr(code);
++  auto [ok, stop]=TryLiteTranslateRegion(start,&mc,
++      {.end_pc=start+sizeof(code), .allow_dispatch=false,.qa_coalesce_movewide=true});
++  EXPECT_FALSE(ok);
++  EXPECT_EQ(stop,start+8);
++}
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, IndirectExitPreservesTargetAndFpStatus) {
+   constexpr uint32_t kRet = 0xd65f03c0, kBrX17 = 0xd61f0220, kBlrX30 = 0xd63f03c0;
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+@@ -82,6 +82,37 @@
+   ThreadState state_{};
+   struct sigaction old_sa_ = {};
+ };
++
++TEST_F(Arm64LiteRecoveryTest, CoalescedMoveWideQaFaultObservesFinalConstants) {
++  static const uint32_t code[] = {
++      0xd2800028,  // MOVZ X8,#1
++      0xd2800049,  // MOVZ X9,#2
++      0xf2a00068,  // MOVK X8,#3,LSL#16
++      0xf2c00089,  // MOVK X9,#4,LSL#32
++      kLdrX2X0,    // precise fault must see both final constants
++      0xf2e000a8,  // MOVK X8,#5,LSL#48 must not run before fault
++  };
++  const GuestAddr start=ToGuestAddr(code),end=start+sizeof(code);
++  for (bool mapping : {false,true}) {
++    MachineCode mc;
++    auto [ok, stop]=TryLiteTranslateRegion(start,&mc,
++        {.end_pc=end,.allow_dispatch=false,.enable_reg_mapping=mapping,
++         .qa_coalesce_movewide=true});
++    ASSERT_TRUE(ok);
++    ASSERT_EQ(stop,end);
++    state_.cpu.x[0]=kFaultingAddr;
++    state_.cpu.x[2]=0x1234;
++    state_.cpu.x[8]=state_.cpu.x[9]=UINT64_MAX;
++    state_.cpu.flags=CPUState::kFlagCarry|CPUState::kFlagOverflow;
++    state_.cpu.insn_addr=start;
++    RunUntil(AsHostCode(GetDefaultCodePoolInstance()->Add(&mc)), start+16);
++    ASSERT_NE(g_recovery_rip,0u);
++    EXPECT_EQ(state_.cpu.x[8],0x0000000000030001ULL);
++    EXPECT_EQ(state_.cpu.x[9],0x0000000400000002ULL);
++    EXPECT_EQ(state_.cpu.x[2],0x1234u);
++    EXPECT_EQ(state_.cpu.flags,CPUState::kFlagCarry|CPUState::kFlagOverflow);
++  }
++}
+ 
+ TEST_F(Arm64LiteRecoveryTest, FaultingLoadsExitWithModifiedRegistersFlushed) {
+   static const uint32_t code[] = {kAddX1X1Imm1, kLdrX2X0, kAddX5X5Imm1, kLdrX4X3};

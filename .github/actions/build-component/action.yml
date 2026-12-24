@@ -54,7 +54,22 @@ runs:
     - name: Run the host tests
       shell: bash
       run: |
-        "$RUNNER_TEMP/packaging/scripts/run-host-tests.sh" "$DIGITALIS_WORK/aosp" "$DIGITALIS_WORK/reports"
+        if "$RUNNER_TEMP/packaging/scripts/run-host-tests.sh" "$DIGITALIS_WORK/aosp" "$DIGITALIS_WORK/reports"; then
+          exit 0
+        else
+          status=$?
+          # Keep the original nonzero result. Print only whitelisted GoogleTest
+          # case identifiers, not raw report content or host data.
+          for name in berberis_native_bridge_load_error_tests berberis_arm64_host_tests; do
+            report="$DIGITALIS_WORK/reports/$name.txt"
+            [[ -f "$report" ]] || continue
+            last=$(sed -nE 's/^\[ RUN +\] ([A-Za-z0-9_./-]+)$/\1/p' "$report" | tail -n 1)
+            if [[ -n "$last" ]]; then
+              echo "$name: last started GoogleTest case: $last"
+            fi
+          done
+          exit "$status"
+        fi
     - name: Bundle
       shell: bash
       env:

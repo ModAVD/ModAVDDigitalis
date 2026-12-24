@@ -1,0 +1,105 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index bb2b290..8a9e2cd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -51273,8 +51273,8 @@ TEST_F(Arm64LiteTranslateRegionTest, FpPairwise2SSubnormalFastPathDoesNotInterpr
+             state_.cpu.v[2] = 0;
+             state_.cpu.insn_addr = start;
+             TestingRunGeneratedCode(&state_, host, end);
+-            EXPECT_EQ(state_.cpu.insn_addr, start);
+             _mm_setcsr(0x1f80);
++            EXPECT_EQ(state_.cpu.insn_addr, start);
+           }
+           for (uint32_t fpcr : {0u, 1u << 24}) {
+             // FZ=1 subnormal still requires the untouched interpreter;
+@@ -51322,10 +51322,21 @@ TEST_F(Arm64LiteTranslateRegionTest, FpPairwise2SExactRegionVsInterpreter) {
+         const uint32_t code[] = {base | (rm << 16) | (1u << 5) | rd};
+         const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
+         MachineCode generated;
+-        auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
+-            LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
+-        ASSERT_TRUE(success) << std::hex << code[0];
+-        ASSERT_EQ(stop_pc, end) << std::hex << code[0];
++        {
++          // This fixture has a raw ThreadState, not an attached GuestThread.
++          // Verify the generated recovery exit without dispatching its stack
++          // code as a real executable guest mapping.
++          const HostCodeAddr saved_entry = kEntryInterpret;
++          struct RestoreEntry {
++            HostCodeAddr saved;
++            ~RestoreEntry() { kEntryInterpret = saved; }
++          } restore_entry{saved_entry};
++          kEntryInterpret = kEntryExitGeneratedCode;
++          auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
++              LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++          ASSERT_TRUE(success) << std::hex << code[0];
++          ASSERT_EQ(stop_pc, end) << std::hex << code[0];
++        }
+         TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+         auto host_code = GetDefaultCodePoolInstance()->Add(&generated);
+         for (uint32_t fpcr : {0u, 1u << 24, 1u << 25, (1u << 24) | (1u << 25), 3u << 22}) {
+@@ -51353,7 +51364,16 @@ TEST_F(Arm64LiteTranslateRegionTest, FpPairwise2SExactRegionVsInterpreter) {
+               prepare();
+               state_.cpu.insn_addr = start;
+               TestingRunGeneratedCode(&state_, AsHostCode(host_code), end);
++              auto exceptional = [&](uint32_t bits) {
++                const uint32_t mag = bits & 0x7fffffffu;
++                return mag > 0x7f800000u ||
++                       ((fpcr & (1u << 24)) && mag && mag < 0x00800000u);
++              };
++              const bool fallback = exceptional(kS[i]) || exceptional(kS[j]);
++              ASSERT_EQ(state_.cpu.insn_addr, fallback ? start : end);
++              if (fallback) InterpretInsn(&state_);
+               ASSERT_EQ(state_.cpu.insn_addr, end);
++              TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+               EXPECT_TRUE(state_.cpu.v[rd] == expected) << std::hex << code[0] << " fpcr " << fpcr << " case " << i;
+               EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rd] >> 64), 0u);
+               Interpret(kMrsFpsrX0);
+@@ -51382,11 +51402,22 @@ TEST_F(Arm64LiteTranslateRegionTest, FpPairwise2SPreservesAdjacentNzcv) {
+   } restore{_mm_getcsr()};
+   for (bool mapping : {false, true}) {
+     MachineCode generated;
+-    auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
+-        LiteTranslateParams{.end_pc = end, .allow_dispatch = false,
+-                            .enable_reg_mapping = mapping});
+-    ASSERT_TRUE(success);
+-    ASSERT_EQ(stop_pc, end);
++    {
++      // On recovery, return the generated state to this raw-state fixture.
++      // Dispatching a stack-local continuation as guest executable code
++      // would violate the runtime's GuestThread/GuestMapShadow contract.
++      const HostCodeAddr saved_entry = kEntryInterpret;
++      struct RestoreEntry {
++        HostCodeAddr saved;
++        ~RestoreEntry() { kEntryInterpret = saved; }
++      } restore_entry{saved_entry};
++      kEntryInterpret = kEntryExitGeneratedCode;
++      auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
++          LiteTranslateParams{.end_pc = end, .allow_dispatch = false,
++                              .enable_reg_mapping = mapping});
++      ASSERT_TRUE(success);
++      ASSERT_EQ(stop_pc, end);
++    }
+     TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+     auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
+     for (uint64_t x : {0ull, 1ull, ~0ull}) {
+@@ -51412,7 +51443,18 @@ TEST_F(Arm64LiteTranslateRegionTest, FpPairwise2SPreservesAdjacentNzcv) {
+         prepare();
+         state_.cpu.insn_addr = start;
+         TestingRunGeneratedCode(&state_, host, end);
+-        EXPECT_EQ(state_.cpu.insn_addr, end);
++        const bool fallback = (v & 0x7fffffffu) > 0x7f800000u;
++        ASSERT_EQ(state_.cpu.insn_addr, fallback ? start + 4 : end);
++        if (fallback) {
++          // The generated CMP must have spilled NZCV before the guard.
++          EXPECT_EQ(state_.cpu.flags, expected_flags);
++          EXPECT_EQ(state_.cpu.x[3], x);
++          InterpretInsn(&state_);
++          ASSERT_EQ(state_.cpu.insn_addr, start + 8);
++          InterpretInsn(&state_);
++        }
++        ASSERT_EQ(state_.cpu.insn_addr, end);
++        TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+         EXPECT_TRUE(state_.cpu.v[0] == expected_v);
+         EXPECT_EQ(state_.cpu.x[5], expected_x5);
+         EXPECT_EQ(state_.cpu.flags, expected_flags);
