@@ -1,0 +1,1764 @@
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index dc75c09e7bafac7bd872343061f8511151fa204d..1d6f79a51ea866f86ed1063f43919279e20494f5 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -205,18 +205,14 @@ class SemanticsPlayer {
+   void LoadStorePair(const typename Decoder::LoadStorePairArgs& args) {
+     Register base = GetRegOrSp(args.rn);
+ 
+-    // For pre-index and signed-offset, compute address with offset.
+-    // // For pre-index, compute address first and write back.
+-    // Register addr = base;
+-    // if (args.is_preindex) {
+-    //   addr = listener_->AddImm(base, args.offset);
+-    // }
++    // The pre-index form writes the sum back, so compute it. The listener adds
++    // the offset of the signed-offset form to both addresses.
+     Register addr = base;
++    int32_t offset = 0;
+     if (args.is_preindex) {
+       addr = listener_->AddImm(base, args.offset);
+-    } else if (!args.is_postindex && args.offset != 0) {
+-      // Signed-offset: apply offset without writeback.
+-      addr = listener_->AddImm(base, args.offset);
++    } else if (!args.is_postindex) {
++      offset = args.offset;
+     }
+ 
+     uint8_t scale = (args.size == Decoder::LoadStoreSize::k64bit) ? 8 : 4;
+@@ -224,9 +220,9 @@ class SemanticsPlayer {
+     if (args.is_store) {
+       Register data1 = GetRegOrZero(args.rt1);
+       Register data2 = GetRegOrZero(args.rt2);
+-      listener_->StorePair(args.size, addr, 0, data1, data2, scale);
++      listener_->StorePair(args.size, addr, offset, data1, data2, scale);
+     } else {
+-      listener_->LoadPair(args.size, addr, 0, args.rt1, args.rt2, scale, args.is_signed);
++      listener_->LoadPair(args.size, addr, offset, args.rt1, args.rt2, scale, args.is_signed);
+     }
+ 
+     // Write back for pre-index and post-index.
+@@ -455,13 +451,16 @@ class SemanticsPlayer {
+   void SimdLoadStorePair(const typename Decoder::SimdLoadStorePairArgs& args) {
+     Register base = GetRegOrSp(args.rn);
+ 
++    // As in LoadStorePair.
+     Register addr = base;
+-    if (args.is_preindex || !args.is_postindex) {
+-      // Pre-index or signed-offset: apply offset before access.
++    int32_t offset = 0;
++    if (args.is_preindex) {
+       addr = listener_->AddImm(base, args.offset);
++    } else if (!args.is_postindex) {
++      offset = args.offset;
+     }
+ 
+-    listener_->SimdLoadStorePair(args, addr);
++    listener_->SimdLoadStorePair(args, addr, offset);
+ 
+     if (args.is_preindex) {
+       SetRegOrSp(args.rn, addr);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 2d9398aef50d7fb7598275da84a6c3100d1dedff..39514cd6559173281121304d95661b60d06ade30 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -1842,7 +1842,9 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+   }
+ 
+   // Apply the TBI mask before using base as a memory operand or reservation key.
+-  base = ApplyTbi(base);
++  // It is needed even if other accesses do without: a tag must not end up in the
++  // key, and the CMPXCHG of STXR has no recovery block.
++  base = ClearTopByte(base);
+   auto lss = static_cast<Decoder::LoadStoreSize>(args.size);
+   const int32_t resv_addr_off = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_address));
+   const int32_t resv_val_off = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_value));
+@@ -2839,18 +2841,15 @@ void HeavyOptimizerFrontend::StartInsn() {
+ 
+ namespace {
+ 
+-// An integer memory access ending a recovery split. Require the exact
+-// ApplyTbi sequence so the saved address is a fresh, full-width vreg.
+-struct MaskedAccess {
+-  MachineInsnList::iterator limit;
+-  MachineReg base;
+-  MachineInsn* access;
++// An integer memory access ending a recovery split.
++struct GuestAccess {
++  MachineInsnList::iterator position;
+   int base_operand;
+ };
+ 
+-std::optional<MaskedAccess> MatchMaskedAccess(MachineBasicBlock* bb) {
++std::optional<GuestAccess> MatchGuestAccess(MachineBasicBlock* bb) {
+   auto& insns = bb->insn_list();
+-  if (bb->is_recovery() || insns.size() < 4 || insns.back()->opcode() != kMachineOpBranch) {
++  if (bb->is_recovery() || insns.size() < 2 || insns.back()->opcode() != kMachineOpBranch) {
+     return std::nullopt;
+   }
+   auto it = std::prev(insns.end(), 2);
+@@ -2874,6 +2873,9 @@ std::optional<MaskedAccess> MatchMaskedAccess(MachineBasicBlock* bb) {
+     case kMachineOpMovsxwqRegMemBaseDisp:
+     case kMachineOpMovzxblRegMemBaseDisp:
+     case kMachineOpMovzxwlRegMemBaseDisp:
++    case kMachineOpMovlRegMemBaseIndexDisp:
++    case kMachineOpMovzxblRegMemBaseIndexDisp:
++    case kMachineOpMovzxwlRegMemBaseIndexDisp:
+       operand = 1;
+       break;
+     case kMachineOpMovqMemBaseDispReg:
+@@ -2885,9 +2887,29 @@ std::optional<MaskedAccess> MatchMaskedAccess(MachineBasicBlock* bb) {
+     default:
+       return std::nullopt;
+   }
++  return GuestAccess{it, operand};
++}
++
++// The same with its address computation. Require the exact ClearTopByte
++// sequence so the saved address is a fresh, full-width vreg.
++struct MaskedAccess {
++  MachineInsnList::iterator limit;
++  MachineReg base;
++  MachineInsn* access;
++  int base_operand;
++};
++
++std::optional<MaskedAccess> MatchMaskedAccess(MachineBasicBlock* bb) {
++  auto& insns = bb->insn_list();
++  auto guest_access = MatchGuestAccess(bb);
++  if (!guest_access || insns.size() < 4) {
++    return std::nullopt;
++  }
++  auto [it, operand] = *guest_access;
++  auto* access = *it;
+   const auto* mask = *--it;
+   const auto* limit = *--it;
+-  // ApplyTbi emits BZHI on BMI2 hosts and a 64-bit copy followed by a
++  // ClearTopByte emits BZHI on BMI2 hosts and a 64-bit copy followed by a
+   // pair of destructive shifts on older hosts. Never share a guest vreg
+   // that the shifts themselves may have overwritten.
+   if (mask->opcode() == kMachineOpBzhiqRegRegReg) {
+@@ -2991,17 +3013,21 @@ bool HasNonnegativeBound(x86_64::MachineIR* ir,
+     return false;
+   }
+   auto* pred = bb->in_edges().front()->src();
+-  auto load = MatchMaskedAccess(pred);
++  auto load = MatchGuestAccess(pred);
+   if (!load || static_cast<const Branch*>(pred->insn_list().back())->then_bb() != bb) return false;
+-  const auto op = load->access->opcode();
+-  if (op != kMachineOpMovzxblRegMemBaseDisp && op != kMachineOpMovzxwlRegMemBaseDisp &&
+-      !(op == kMachineOpMovlRegMemBaseDisp && opcode == kMachineOpCmpqRegReg)) {
++  const auto* access = *load->position;
++  const auto op = access->opcode();
++  if (op == kMachineOpMovlRegMemBaseDisp || op == kMachineOpMovlRegMemBaseIndexDisp) {
++    if (opcode != kMachineOpCmpqRegReg) return false;
++  } else if (op != kMachineOpMovzxblRegMemBaseDisp && op != kMachineOpMovzxwlRegMemBaseDisp &&
++             op != kMachineOpMovzxblRegMemBaseIndexDisp &&
++             op != kMachineOpMovzxwlRegMemBaseIndexDisp) {
+     return false;
+   }
+   auto get = std::prev(cmp);
+   const auto* put = bb->insn_list().front();
+   if (put->opcode() != kMachineOpMovqMemBaseDispReg || put->RegAt(0) != x86_64::kMachineRegRBP ||
+-      put->RegAt(1) != load->access->RegAt(0) || (*get)->opcode() != kMachineOpMovqRegMemBaseDisp ||
++      put->RegAt(1) != access->RegAt(0) || (*get)->opcode() != kMachineOpMovqRegMemBaseDisp ||
+       (*get)->RegAt(1) != x86_64::kMachineRegRBP || (*get)->RegAt(0) != (*cmp)->RegAt(1)) {
+     return false;
+   }
+@@ -3674,8 +3700,8 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+ }
+ 
+ // Integer load with a base+imm offset. Mirrors lite_translator.h::Load: ApplyTbi
+-// masks the top byte of the address (ARM64 TBI), then a size/sign-appropriate
+-// host load reads from {masked, offset}. A <32-bit unsigned load zero-extends to
++// sees to the top byte of the address (ARM64 TBI), then a size/sign-appropriate
++// host load reads from {base, offset}. A <32-bit unsigned load zero-extends to
+ // 32 (a 32-bit dest reg clears the upper 32); a signed load sign-extends to 32 or
+ // 64 per is_64bit_target; a 32-bit unsigned load zero-extends to 64 (Movl), and
+ // LDRSW (signed 32->64) uses Movsxlq. GenRecoveryBlockForLastInsn() exits the
+@@ -3688,41 +3714,47 @@ Register HeavyOptimizerFrontend::Load(Decoder::LoadStoreSize size,
+   if (!success()) {
+     return AllocTempReg();
+   }
+-  Register masked = ApplyTbi(base);
++  return LoadFrom(size, is_signed, is_64bit_target, {.base = ApplyTbi(base), .disp = offset});
++}
++
++Register HeavyOptimizerFrontend::LoadFrom(Decoder::LoadStoreSize size,
++                                          bool is_signed,
++                                          bool is_64bit_target,
++                                          const x86_64::MemoryOperand& mem) {
+   Register res;
+   switch (size) {
+     case Decoder::LoadStoreSize::k64bit:
+-      res = std::get<0>(Gen<x86_64::MovqRegOp>({.base = masked, .disp = offset}));
++      res = std::get<0>(Gen<x86_64::MovqRegOp>(mem));
+       break;
+     case Decoder::LoadStoreSize::k32bit:
+       if (is_signed && is_64bit_target) {
+         // LDRSW: 32 -> sign-extend to 64.
+-        res = std::get<0>(Gen<x86_64::MovsxlqRegOp>({.base = masked, .disp = offset}));
++        res = std::get<0>(Gen<x86_64::MovsxlqRegOp>(mem));
+       } else {
+         // 32-bit unsigned: zero-extends to 64.
+-        res = std::get<0>(Gen<x86_64::MovlRegOp>({.base = masked, .disp = offset}));
++        res = std::get<0>(Gen<x86_64::MovlRegOp>(mem));
+       }
+       break;
+     case Decoder::LoadStoreSize::k16bit:
+       if (is_signed) {
+         if (is_64bit_target) {
+-          res = std::get<0>(Gen<x86_64::MovsxwqRegOp>({.base = masked, .disp = offset}));
++          res = std::get<0>(Gen<x86_64::MovsxwqRegOp>(mem));
+         } else {
+-          res = std::get<0>(Gen<x86_64::MovsxwlRegOp>({.base = masked, .disp = offset}));
++          res = std::get<0>(Gen<x86_64::MovsxwlRegOp>(mem));
+         }
+       } else {
+-        res = std::get<0>(Gen<x86_64::MovzxwlRegOp>({.base = masked, .disp = offset}));
++        res = std::get<0>(Gen<x86_64::MovzxwlRegOp>(mem));
+       }
+       break;
+     case Decoder::LoadStoreSize::k8bit:
+       if (is_signed) {
+         if (is_64bit_target) {
+-          res = std::get<0>(Gen<x86_64::MovsxbqRegOp>({.base = masked, .disp = offset}));
++          res = std::get<0>(Gen<x86_64::MovsxbqRegOp>(mem));
+         } else {
+-          res = std::get<0>(Gen<x86_64::MovsxblRegOp>({.base = masked, .disp = offset}));
++          res = std::get<0>(Gen<x86_64::MovsxblRegOp>(mem));
+         }
+       } else {
+-        res = std::get<0>(Gen<x86_64::MovzxblRegOp>({.base = masked, .disp = offset}));
++        res = std::get<0>(Gen<x86_64::MovzxblRegOp>(mem));
+       }
+       break;
+     default:
+@@ -3740,19 +3772,24 @@ void HeavyOptimizerFrontend::Store(Decoder::LoadStoreSize size, Register base, i
+   if (!success()) {
+     return;
+   }
+-  Register masked = ApplyTbi(base);
++  StoreTo(size, {.base = ApplyTbi(base), .disp = offset}, data);
++}
++
++void HeavyOptimizerFrontend::StoreTo(Decoder::LoadStoreSize size,
++                                     const x86_64::MemoryOperand& mem,
++                                     Register data) {
+   switch (size) {
+     case Decoder::LoadStoreSize::k64bit:
+-      Gen<x86_64::MovqOpReg>({.base = masked, .disp = offset}, data);
++      Gen<x86_64::MovqOpReg>(mem, data);
+       break;
+     case Decoder::LoadStoreSize::k32bit:
+-      Gen<x86_64::MovlOpReg>({.base = masked, .disp = offset}, data);
++      Gen<x86_64::MovlOpReg>(mem, data);
+       break;
+     case Decoder::LoadStoreSize::k16bit:
+-      Gen<x86_64::MovwOpReg>({.base = masked, .disp = offset}, data);
++      Gen<x86_64::MovwOpReg>(mem, data);
+       break;
+     case Decoder::LoadStoreSize::k8bit:
+-      Gen<x86_64::MovbOpReg>({.base = masked, .disp = offset}, data);
++      Gen<x86_64::MovbOpReg>(mem, data);
+       break;
+     default:
+       UndefinedReturningVoid();
+@@ -3776,7 +3813,8 @@ Register HeavyOptimizerFrontend::AddImm(Register base, int32_t offset) {
+   return res;
+ }
+ 
+-// LDP/LDPSW: load two adjacent sized elements at {base, 0} and {base, scale}.
++// LDP/LDPSW: load two adjacent sized elements at {base, offset} and
++// {base, offset + scale}.
+ // The SemanticsPlayer passes rt1/rt2 as register NUMBERS and applies any
+ // pre/post-index base writeback itself; this method commits the two loaded
+ // values to the destination registers. Mirrors lite_translator.h::LoadPair:
+@@ -3794,13 +3832,12 @@ void HeavyOptimizerFrontend::LoadPair(Decoder::LoadStoreSize size,
+   if (!success()) {
+     return;
+   }
+-  UNUSED_ARGS(offset);  // Already applied by the SemanticsPlayer.
+   bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
+-  Register val1 = Load(size, is_signed, is_64bit_target, base, 0);
++  Register val1 = Load(size, is_signed, is_64bit_target, base, offset);
+   if (!success()) {
+     return;
+   }
+-  Register val2 = Load(size, is_signed, is_64bit_target, base, static_cast<int32_t>(scale));
++  Register val2 = Load(size, is_signed, is_64bit_target, base, offset + scale);
+   if (!success()) {
+     return;
+   }
+@@ -3812,7 +3849,8 @@ void HeavyOptimizerFrontend::LoadPair(Decoder::LoadStoreSize size,
+   }
+ }
+ 
+-// STP: store two adjacent sized elements at {base, 0} and {base, scale}.
++// STP: store two adjacent sized elements at {base, offset} and
++// {base, offset + scale}.
+ // The SemanticsPlayer applies any pre/post-index base writeback itself.
+ // Mirrors lite_translator.h::StorePair.
+ void HeavyOptimizerFrontend::StorePair(Decoder::LoadStoreSize size,
+@@ -3824,17 +3862,16 @@ void HeavyOptimizerFrontend::StorePair(Decoder::LoadStoreSize size,
+   if (!success()) {
+     return;
+   }
+-  UNUSED_ARGS(offset);  // Already applied by the SemanticsPlayer.
+-  Store(size, base, 0, data1);
++  Store(size, base, offset, data1);
+   if (!success()) {
+     return;
+   }
+-  Store(size, base, static_cast<int32_t>(scale), data2);
++  Store(size, base, offset + scale, data2);
+ }
+ 
+ // LDR (register offset): address = base + extend(offset_reg) << shift_amount,
+-// then the same TBI + sized/sign-appropriate access + recovery as Load().
+-// Mirrors lite_translator.h::LoadReg (+ ApplyOffsetExtend). The decoder only
++// then the same sized/sign-appropriate access + recovery as Load().
++// Mirrors lite_translator.h::LoadReg. The decoder only
+ // emits the word-or-larger options (010=UXTW, 011=LSL/UXTX, 110=SXTW,
+ // 111=SXTX); any other option was already rejected as UNDEFINED.
+ Register HeavyOptimizerFrontend::LoadReg(Decoder::LoadStoreSize size,
+@@ -3847,8 +3884,10 @@ Register HeavyOptimizerFrontend::LoadReg(Decoder::LoadStoreSize size,
+   if (!success()) {
+     return AllocTempReg();
+   }
+-  Register addr = EmitRegOffsetAddr(base, offset_reg, extend_type, shift_amount);
+-  return Load(size, is_signed, is_64bit_target, addr, 0);
++  return LoadFrom(size,
++                  is_signed,
++                  is_64bit_target,
++                  RegOffsetAddress(base, offset_reg, extend_type, shift_amount));
+ }
+ 
+ // STR (register offset): mirrors lite_translator.h::StoreReg (+
+@@ -3862,8 +3901,7 @@ void HeavyOptimizerFrontend::StoreReg(Decoder::LoadStoreSize size,
+   if (!success()) {
+     return;
+   }
+-  Register addr = EmitRegOffsetAddr(base, offset_reg, extend_type, shift_amount);
+-  Store(size, addr, 0, data);
++  StoreTo(size, RegOffsetAddress(base, offset_reg, extend_type, shift_amount), data);
+ }
+ 
+ // SVC #imm: lowered as a region exit of kind Jump::Kind::kSyscall, which
+@@ -6145,8 +6183,7 @@ void HeavyOptimizerFrontend::SimdLoadLiteral(const Decoder::SimdLoadLiteralArgs&
+ 
+ void HeavyOptimizerFrontend::EmitSimdLoadStoreNarrow(bool is_store,
+                                                      Decoder::SimdLoadStoreSize size,
+-                                                     Register masked,
+-                                                     int32_t disp,
++                                                     const x86_64::MemoryOperand& mem,
+                                                      int32_t vreg_off) {
+   const bool is_byte = (size == Decoder::SimdLoadStoreSize::k8bit);
+   if (is_store) {
+@@ -6154,16 +6191,15 @@ void HeavyOptimizerFrontend::EmitSimdLoadStoreNarrow(bool is_store,
+     builder_.GenGetSimd<16>(xmm.machine_reg(), vreg_off);
+     Register data = std::get<0>(Gen<x86_64::MovdRegXReg>(xmm.machine_reg()));
+     if (is_byte) {
+-      Gen<x86_64::MovbOpReg>({.base = masked, .disp = disp}, data);
++      Gen<x86_64::MovbOpReg>(mem, data);
+     } else {
+-      Gen<x86_64::MovwOpReg>({.base = masked, .disp = disp}, data);
++      Gen<x86_64::MovwOpReg>(mem, data);
+     }
+     GenRecoveryBlockForLastInsn();
+     return;
+   }
+-  Register data = is_byte
+-                      ? std::get<0>(Gen<x86_64::MovzxblRegOp>({.base = masked, .disp = disp}))
+-                      : std::get<0>(Gen<x86_64::MovzxwlRegOp>({.base = masked, .disp = disp}));
++  Register data = is_byte ? std::get<0>(Gen<x86_64::MovzxblRegOp>(mem))
++                          : std::get<0>(Gen<x86_64::MovzxwlRegOp>(mem));
+   GenRecoveryBlockForLastInsn();
+   FpRegister xmm = AllocTempSimdReg();
+   GenRaw<x86_64::MovdXRegReg>(xmm.machine_reg(), data);
+@@ -6182,40 +6218,47 @@ void HeavyOptimizerFrontend::SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArg
+   if (!success()) {
+     return;
+   }
+-  Register masked = ApplyTbi(base);
+-  const int32_t off = static_cast<int32_t>(args.offset);
+-  const int32_t vreg_off = GetVRegOffset(args.rt);
+-  if (args.size == Decoder::SimdLoadStoreSize::k8bit ||
+-      args.size == Decoder::SimdLoadStoreSize::k16bit) {
+-    EmitSimdLoadStoreNarrow(args.is_store, args.size, masked, off, vreg_off);
++  EmitSimdLoadStore(args.is_store,
++                    args.size,
++                    args.rt,
++                    {.base = ApplyTbi(base), .disp = static_cast<int32_t>(args.offset)});
++}
++
++void HeavyOptimizerFrontend::EmitSimdLoadStore(bool is_store,
++                                               Decoder::SimdLoadStoreSize size,
++                                               uint8_t rt,
++                                               const x86_64::MemoryOperand& mem) {
++  const int32_t vreg_off = GetVRegOffset(rt);
++  if (size == Decoder::SimdLoadStoreSize::k8bit || size == Decoder::SimdLoadStoreSize::k16bit) {
++    EmitSimdLoadStoreNarrow(is_store, size, mem, vreg_off);
+     return;
+   }
+   FpRegister xmm = AllocTempSimdReg();
+-  if (args.is_store) {
++  if (is_store) {
+     builder_.GenGetSimd<16>(xmm.machine_reg(), vreg_off);
+-    switch (args.size) {
++    switch (size) {
+       case Decoder::SimdLoadStoreSize::k128bit:
+-        GenRaw<x86_64::MovdquOpXReg>({.base = masked, .disp = off}, xmm.machine_reg());
++        GenRaw<x86_64::MovdquOpXReg>(mem, xmm.machine_reg());
+         break;
+       case Decoder::SimdLoadStoreSize::k64bit:
+-        GenRaw<x86_64::MovsdOpXReg>({.base = masked, .disp = off}, xmm.machine_reg());
++        GenRaw<x86_64::MovsdOpXReg>(mem, xmm.machine_reg());
+         break;
+       default:  // k32bit
+-        GenRaw<x86_64::MovssOpXReg>({.base = masked, .disp = off}, xmm.machine_reg());
++        GenRaw<x86_64::MovssOpXReg>(mem, xmm.machine_reg());
+         break;
+     }
+     GenRecoveryBlockForLastInsn();
+   } else {
+-    switch (args.size) {
++    switch (size) {
+       case Decoder::SimdLoadStoreSize::k128bit:
+-        xmm = FpRegister{std::get<0>(Gen<x86_64::MovdquXRegOp>({.base = masked, .disp = off}))};
++        xmm = FpRegister{std::get<0>(Gen<x86_64::MovdquXRegOp>(mem))};
+         break;
+       case Decoder::SimdLoadStoreSize::k64bit:
+         // MOVSD reg<-mem zero-extends the upper 64 bits of the XMM.
+-        xmm = FpRegister{std::get<0>(Gen<x86_64::MovsdXRegOp>({.base = masked, .disp = off}))};
++        xmm = FpRegister{std::get<0>(Gen<x86_64::MovsdXRegOp>(mem))};
+         break;
+       default:  // k32bit; MOVSS reg<-mem zero-extends the upper 96 bits.
+-        xmm = FpRegister{std::get<0>(Gen<x86_64::MovssXRegOp>({.base = masked, .disp = off}))};
++        xmm = FpRegister{std::get<0>(Gen<x86_64::MovssXRegOp>(mem))};
+         break;
+     }
+     GenRecoveryBlockForLastInsn();
+@@ -6224,14 +6267,16 @@ void HeavyOptimizerFrontend::SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArg
+ }
+ 
+ // LDP/STP (SIMD&FP): 128-bit Q-pair, 64-bit D-pair, and 32-bit S-pair. The two
+-// elements sit at [addr] and [addr + element_size] (16/8/4). Each memory access
++// elements sit at [addr + offset] and element_size (16/8/4) bytes after it. Each memory access
+ // is recovery-wrapped. A load zero-extends the unused lanes (MOVDQU is full
+ // width; MOVSD zeroes bits 127:64; MOVSS zeroes bits 127:32) and the full
+ // 16-byte v[] slot is committed so the guest register's upper bits read as
+ // zero. The 64/32-bit D/S pair is the ubiquitous callee-saved FP save/restore
+ // (ldp/stp d8-d15) in function prologues/epilogues. Mirrors
+ // lite_translator.h::SimdLoadStorePair.
+-void HeavyOptimizerFrontend::SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args, Register addr) {
++void HeavyOptimizerFrontend::SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args,
++                                               Register addr,
++                                               int32_t offset) {
+   if (!success()) {
+     return;
+   }
+@@ -6244,7 +6289,8 @@ void HeavyOptimizerFrontend::SimdLoadStorePair(const Decoder::SimdLoadStorePairA
+       UndefinedReturningVoid();
+       return;
+   }
+-  Register masked = ApplyTbi(addr);
++  const x86_64::MemoryOperand mem1{.base = ApplyTbi(addr), .disp = offset};
++  const x86_64::MemoryOperand mem2{.base = mem1.base, .disp = offset + element_size};
+   const int32_t v1_off = GetVRegOffset(args.rt1);
+   const int32_t v2_off = GetVRegOffset(args.rt2);
+   if (args.is_store) {
+@@ -6254,21 +6300,21 @@ void HeavyOptimizerFrontend::SimdLoadStorePair(const Decoder::SimdLoadStorePairA
+     builder_.GenGetSimd<16>(xmm2.machine_reg(), v2_off);
+     switch (args.size) {
+       case Decoder::SimdLoadStoreSize::k128bit:
+-        GenRaw<x86_64::MovdquOpXReg>({.base = masked, .disp = 0}, xmm1.machine_reg());
++        GenRaw<x86_64::MovdquOpXReg>(mem1, xmm1.machine_reg());
+         GenRecoveryBlockForLastInsn();
+-        GenRaw<x86_64::MovdquOpXReg>({.base = masked, .disp = element_size}, xmm2.machine_reg());
++        GenRaw<x86_64::MovdquOpXReg>(mem2, xmm2.machine_reg());
+         GenRecoveryBlockForLastInsn();
+         break;
+       case Decoder::SimdLoadStoreSize::k64bit:
+-        GenRaw<x86_64::MovsdOpXReg>({.base = masked, .disp = 0}, xmm1.machine_reg());
++        GenRaw<x86_64::MovsdOpXReg>(mem1, xmm1.machine_reg());
+         GenRecoveryBlockForLastInsn();
+-        GenRaw<x86_64::MovsdOpXReg>({.base = masked, .disp = element_size}, xmm2.machine_reg());
++        GenRaw<x86_64::MovsdOpXReg>(mem2, xmm2.machine_reg());
+         GenRecoveryBlockForLastInsn();
+         break;
+       default:  // k32bit
+-        GenRaw<x86_64::MovssOpXReg>({.base = masked, .disp = 0}, xmm1.machine_reg());
++        GenRaw<x86_64::MovssOpXReg>(mem1, xmm1.machine_reg());
+         GenRecoveryBlockForLastInsn();
+-        GenRaw<x86_64::MovssOpXReg>({.base = masked, .disp = element_size}, xmm2.machine_reg());
++        GenRaw<x86_64::MovssOpXReg>(mem2, xmm2.machine_reg());
+         GenRecoveryBlockForLastInsn();
+         break;
+     }
+@@ -6277,25 +6323,22 @@ void HeavyOptimizerFrontend::SimdLoadStorePair(const Decoder::SimdLoadStorePairA
+     FpRegister xmm2;
+     switch (args.size) {
+       case Decoder::SimdLoadStoreSize::k128bit:
+-        xmm1 = FpRegister{std::get<0>(Gen<x86_64::MovdquXRegOp>({.base = masked, .disp = 0}))};
++        xmm1 = FpRegister{std::get<0>(Gen<x86_64::MovdquXRegOp>(mem1))};
+         GenRecoveryBlockForLastInsn();
+-        xmm2 = FpRegister{
+-            std::get<0>(Gen<x86_64::MovdquXRegOp>({.base = masked, .disp = element_size}))};
++        xmm2 = FpRegister{std::get<0>(Gen<x86_64::MovdquXRegOp>(mem2))};
+         GenRecoveryBlockForLastInsn();
+         break;
+       case Decoder::SimdLoadStoreSize::k64bit:
+         // MOVSD reg<-mem zero-extends the upper 64 bits of the XMM.
+-        xmm1 = FpRegister{std::get<0>(Gen<x86_64::MovsdXRegOp>({.base = masked, .disp = 0}))};
++        xmm1 = FpRegister{std::get<0>(Gen<x86_64::MovsdXRegOp>(mem1))};
+         GenRecoveryBlockForLastInsn();
+-        xmm2 = FpRegister{
+-            std::get<0>(Gen<x86_64::MovsdXRegOp>({.base = masked, .disp = element_size}))};
++        xmm2 = FpRegister{std::get<0>(Gen<x86_64::MovsdXRegOp>(mem2))};
+         GenRecoveryBlockForLastInsn();
+         break;
+       default:  // k32bit; MOVSS reg<-mem zero-extends the upper 96 bits.
+-        xmm1 = FpRegister{std::get<0>(Gen<x86_64::MovssXRegOp>({.base = masked, .disp = 0}))};
++        xmm1 = FpRegister{std::get<0>(Gen<x86_64::MovssXRegOp>(mem1))};
+         GenRecoveryBlockForLastInsn();
+-        xmm2 = FpRegister{
+-            std::get<0>(Gen<x86_64::MovssXRegOp>({.base = masked, .disp = element_size}))};
++        xmm2 = FpRegister{std::get<0>(Gen<x86_64::MovssXRegOp>(mem2))};
+         GenRecoveryBlockForLastInsn();
+         break;
+     }
+@@ -6304,57 +6347,17 @@ void HeavyOptimizerFrontend::SimdLoadStorePair(const Decoder::SimdLoadStorePairA
+   }
+ }
+ 
+-// LDR/STR (SIMD&FP, register offset): 128/64/32-bit (Q/D/S). Compute the
+-// register-offset address (offset extend + shift + base add) with the same
+-// EmitRegOffsetAddr helper the GP register-offset load/store uses, apply TBI,
+-// then reuse SimdLoadStoreImm's mem<->xmm<->v[] path at disp=0. A load's
+-// MOVSD/MOVSS zero-extends the unused lanes and the full 16-byte v[] slot is
+-// committed; the memory access uses the unaligned MOVDQU/MOVSD/MOVSS forms and
+-// a recovery block. 8/16-bit (B/H) go through a GP register, as in
+-// SimdLoadStoreImm. Mirrors lite_translator.h::SimdLoadStoreReg.
++// LDR/STR (SIMD&FP, register offset). The address is that of the GP register-offset
++// load/store, the access that of SimdLoadStoreImm. Mirrors
++// lite_translator.h::SimdLoadStoreReg.
+ void HeavyOptimizerFrontend::SimdLoadStoreReg(const Decoder::SimdLoadStoreRegArgs& args, Register base, Register offset) {
+   if (!success()) {
+     return;
+   }
+-  Register addr = EmitRegOffsetAddr(base, offset, args.extend_type, args.shift_amount);
+-  Register masked = ApplyTbi(addr);
+-  const int32_t vreg_off = GetVRegOffset(args.rt);
+-  if (args.size == Decoder::SimdLoadStoreSize::k8bit ||
+-      args.size == Decoder::SimdLoadStoreSize::k16bit) {
+-    EmitSimdLoadStoreNarrow(args.is_store, args.size, masked, 0, vreg_off);
+-    return;
+-  }
+-  FpRegister xmm = AllocTempSimdReg();
+-  if (args.is_store) {
+-    builder_.GenGetSimd<16>(xmm.machine_reg(), vreg_off);
+-    switch (args.size) {
+-      case Decoder::SimdLoadStoreSize::k128bit:
+-        GenRaw<x86_64::MovdquOpXReg>({.base = masked, .disp = 0}, xmm.machine_reg());
+-        break;
+-      case Decoder::SimdLoadStoreSize::k64bit:
+-        GenRaw<x86_64::MovsdOpXReg>({.base = masked, .disp = 0}, xmm.machine_reg());
+-        break;
+-      default:  // k32bit
+-        GenRaw<x86_64::MovssOpXReg>({.base = masked, .disp = 0}, xmm.machine_reg());
+-        break;
+-    }
+-    GenRecoveryBlockForLastInsn();
+-  } else {
+-    switch (args.size) {
+-      case Decoder::SimdLoadStoreSize::k128bit:
+-        xmm = FpRegister{std::get<0>(Gen<x86_64::MovdquXRegOp>({.base = masked, .disp = 0}))};
+-        break;
+-      case Decoder::SimdLoadStoreSize::k64bit:
+-        // MOVSD reg<-mem zero-extends the upper 64 bits of the XMM.
+-        xmm = FpRegister{std::get<0>(Gen<x86_64::MovsdXRegOp>({.base = masked, .disp = 0}))};
+-        break;
+-      default:  // k32bit; MOVSS reg<-mem zero-extends the upper 96 bits.
+-        xmm = FpRegister{std::get<0>(Gen<x86_64::MovssXRegOp>({.base = masked, .disp = 0}))};
+-        break;
+-    }
+-    GenRecoveryBlockForLastInsn();
+-    builder_.GenSetSimd<16>(vreg_off, xmm.machine_reg());
+-  }
++  EmitSimdLoadStore(args.is_store,
++                    args.size,
++                    args.rt,
++                    RegOffsetAddress(base, offset, args.extend_type, args.shift_amount));
+ }
+ 
+ // AdvSIMD copy. DUP (general), INS (general), UMOV, SMOV, and INS (element)
+@@ -16845,55 +16848,34 @@ void HeavyOptimizerFrontend::CryptoSha2Reg(uint8_t rd, uint8_t rn, uint8_t opcod
+   SetVRegFull(rd, op.VAdd(qd, op.VLittleSigma0(next)), /*q=*/true);
+ }
+ 
+-// Compute the address for a register-offset load/store:
++// The address of a register-offset load/store:
+ //   base + extend(offset_reg) << shift_amount
+ // The extend applies the correct 32->64 widening (UXTW zero-extends, SXTW
+ // sign-extends, LSL/UXTX/SXTX use the full 64-bit value), mirroring
+-// lite_translator.h::ApplyOffsetExtend. Returns a fresh register; the base is
+-// not modified (so an aliased base/dest stays correct).
+-//
+-// A shift of 0-3 (every access but a 128-bit Q one) folds the shift and the
+-// base add into one LEA, which writes a fresh register and leaves the inputs
+-// and the flags alone: `lea addr, [base + offset * (1 << shift)]` instead of
+-// `mov addr, offset; shl addr, shift; add addr, base`.
+-Register HeavyOptimizerFrontend::EmitRegOffsetAddr(Register base,
+-                                                   Register offset_reg,
+-                                                   uint8_t extend_type,
+-                                                   uint8_t shift_amount) {
+-  Register addr;
+-  switch (extend_type) {
+-    case 0b010:  // UXTW: zero-extend the low 32 bits (a 32-bit mov zero-extends).
+-      addr = std::get<0>(Gen<x86_64::MovlRegReg>(offset_reg));
+-      break;
+-    case 0b110:  // SXTW: sign-extend the low 32 bits to 64.
+-      addr = std::get<0>(Gen<x86_64::MovsxlqRegReg>(offset_reg));
+-      break;
+-    case 0b011:  // LSL / UXTX: full 64-bit value, no extension.
+-    case 0b111:  // SXTX: full 64-bit value, sign-extend is a no-op here.
+-    default:
+-      if (shift_amount <= 3) {
+-        return EmitLeaBaseIndex(base, offset_reg, shift_amount);
+-      }
+-      addr = Copy(offset_reg);
+-      break;
++// lite_translator.h::ApplyOffsetExtend. The memory operand itself adds the base
++// and shifts by 0-3 (every access but a 128-bit Q one), without touching its
++// registers or the flags. If the top byte must be cleared, a LEA does that and
++// the operand is the masked sum.
++x86_64::MemoryOperand HeavyOptimizerFrontend::RegOffsetAddress(Register base,
++                                                               Register offset_reg,
++                                                               uint8_t extend_type,
++                                                               uint8_t shift_amount) {
++  x86_64::MemoryOperand address{.base = base, .index = offset_reg};
++  if (extend_type == 0b010) {  // UXTW: zero-extend the low 32 bits (a 32-bit mov zero-extends).
++    address.index = std::get<0>(Gen<x86_64::MovlRegReg>(offset_reg));
++  } else if (extend_type == 0b110) {  // SXTW: sign-extend the low 32 bits to 64.
++    address.index = std::get<0>(Gen<x86_64::MovsxlqRegReg>(offset_reg));
+   }
+   if (shift_amount <= 3) {
+-    return EmitLeaBaseIndex(base, addr, shift_amount);
++    address.scale = static_cast<x86_64::Assembler::ScaleFactor>(shift_amount);
++  } else {
++    address.index = std::get<0>(GenInPlace<x86_64::ShlqRegImm>(
++        Copy(address.index), static_cast<int8_t>(shift_amount)));
+   }
+-  if (shift_amount != 0) {
+-    addr = std::get<0>(GenInPlace<x86_64::ShlqRegImm>(addr, static_cast<int8_t>(shift_amount)));
++  if (assume_untagged_addresses_) {
++    return address;
+   }
+-  return std::get<0>(GenInPlace<x86_64::AddqRegReg>(addr, base));
+-}
+-
+-Register HeavyOptimizerFrontend::EmitLeaBaseIndex(Register base,
+-                                                  Register index,
+-                                                  uint8_t shift_amount) {
+-  CHECK_LE(shift_amount, 3);
+-  return std::get<0>(Gen<x86_64::LeaqRegOp>(x86_64::MemoryOperand{
+-      .base = base,
+-      .index = index,
+-      .scale = static_cast<x86_64::Assembler::ScaleFactor>(shift_amount)}));
++  return {.base = ApplyTbi(std::get<0>(Gen<x86_64::LeaqRegOp>(address)))};
+ }
+ 
+ // Emit `src` shifted by a constant amount (LSL/LSR/ASR/ROR) into a fresh
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 30170fd868981fe5bb5be5344f2494a273f17063..ce8b9df5b4ed29abde6fa35b85a4a0706653176f 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -103,8 +103,11 @@ class HeavyOptimizerFrontend {
+   using Float32 = berberis::Float32;
+   using Float64 = berberis::Float64;
+ 
+-  explicit HeavyOptimizerFrontend(x86_64::MachineIR* machine_ir, GuestAddr pc)
+-      : start_pc_(pc),
++  explicit HeavyOptimizerFrontend(x86_64::MachineIR* machine_ir,
++                                  GuestAddr pc,
++                                  bool assume_untagged_addresses = false)
++      : assume_untagged_addresses_(assume_untagged_addresses),
++        start_pc_(pc),
+         pc_(pc),
+         success_(true),
+         builder_(machine_ir),
+@@ -297,6 +300,13 @@ class HeavyOptimizerFrontend {
+ 
+   void Store(Decoder::LoadStoreSize size, Register base, int32_t offset, Register data);
+ 
++  // The accesses of Load and Store at a host address.
++  Register LoadFrom(Decoder::LoadStoreSize size,
++                    bool is_signed,
++                    bool is_64bit_target,
++                    const x86_64::MemoryOperand& mem);
++  void StoreTo(Decoder::LoadStoreSize size, const x86_64::MemoryOperand& mem, Register data);
++
+   Register AddImm(Register base, int32_t offset);
+ 
+   void LoadPair(Decoder::LoadStoreSize size,
+@@ -541,7 +551,9 @@ class HeavyOptimizerFrontend {
+ 
+   void SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArgs& args, Register base);
+ 
+-  void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args, Register addr);
++  void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args,
++                         Register addr,
++                         int32_t offset);
+ 
+   void SimdLoadStoreReg(const Decoder::SimdLoadStoreRegArgs& args, Register base, Register offset);
+ 
+@@ -821,12 +833,20 @@ class HeavyOptimizerFrontend {
+                               raw);
+   }
+ 
++  // The address of a guest memory access that has a recovery block: base, with
++  // its top byte cleared unless the runtime handles tagged pointers (see
++  // LiteTranslateParams::assume_untagged_addresses). The result can be base
++  // itself, so callers must treat it as read-only.
++  [[nodiscard]] Register ApplyTbi(Register base) {
++    return assume_untagged_addresses_ ? base : ClearTopByte(base);
++  }
++
+   // ARM64 TBI (Top Byte Ignore): clear the top 8 bits of an address register
+   // before using it as a host x86 memory operand. ARM64 ignores the top byte of
+   // pointers in load/store; x86 does not, so we mask it ourselves. Returns a
+   // fresh register holding (base & 0x00FF'FFFF'FFFF'FFFF). Mirrors
+-  // lite_translator.h::ApplyTbi (movq; shlq 8; shrq 8).
+-  [[nodiscard]] Register ApplyTbi(Register base) {
++  // lite_translator.h::ClearTopByte (movq; shlq 8; shrq 8).
++  [[nodiscard]] Register ClearTopByte(Register base) {
+     // Clear the top byte after the full address computation. BMI2's BZHI
+     // keeps the low 56 bits without two dependent shifts or a writable copy.
+     if (host_platform::kHasBMI2) {
+@@ -838,15 +858,20 @@ class HeavyOptimizerFrontend {
+     return tbi;
+   }
+ 
+-  // 8/16-bit (B/H) LDR/STR (SIMD&FP) at [masked + disp] through a GP register:
++  // LDR/STR (SIMD&FP) of V[rt] at a host address.
++  void EmitSimdLoadStore(bool is_store,
++                         Decoder::SimdLoadStoreSize size,
++                         uint8_t rt,
++                         const x86_64::MemoryOperand& mem);
++
++  // 8/16-bit (B/H) LDR/STR (SIMD&FP) at a host address through a GP register:
+   // a load zero-extends with MOVZX, moves into a fresh XMM with MOVD (which
+   // clears bits 127:32) and commits the full 16-byte V[rt] slot; a store reads
+   // the low lane with MOVD and writes one byte or word. The memory access is
+   // recovery-wrapped.
+   void EmitSimdLoadStoreNarrow(bool is_store,
+                                Decoder::SimdLoadStoreSize size,
+-                               Register masked,
+-                               int32_t disp,
++                               const x86_64::MemoryOperand& mem,
+                                int32_t vreg_off);
+ 
+   // Vector SQDMULH/SQRDMULH (size 01 or 10) on loaded operands; the caller
+@@ -857,13 +882,11 @@ class HeavyOptimizerFrontend {
+   // Broadcast lane `index` of xm (16-bit lanes when is_halfword, else 32-bit).
+   void EmitBroadcastVmLane(FpRegister xm, bool is_halfword, uint8_t index);
+ 
+-  // `lea addr, [base + index * (1 << shift_amount)]` into a fresh register;
+-  // shift_amount is 0-3.
+-  [[nodiscard]] Register EmitLeaBaseIndex(Register base, Register index, uint8_t shift_amount);
+-  [[nodiscard]] Register EmitRegOffsetAddr(Register base,
+-                                           Register offset_reg,
+-                                           uint8_t extend_type,
+-                                           uint8_t shift_amount);
++  // The address of a register-offset load or store.
++  [[nodiscard]] x86_64::MemoryOperand RegOffsetAddress(Register base,
++                                                       Register offset_reg,
++                                                       uint8_t extend_type,
++                                                       uint8_t shift_amount);
+ 
+   [[nodiscard]] Register EmitShiftImm(Register src,
+                                       Decoder::ShiftType shift_type,
+@@ -1183,6 +1206,7 @@ class HeavyOptimizerFrontend {
+     builder_.StartBasicBlock(cont_bb);
+   }
+ 
++  const bool assume_untagged_addresses_;
+   const GuestAddr start_pc_;
+   GuestAddr pc_;
+   bool success_;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
+index ad71ea7ee22c0944975b7e8375dc76a712bdc4e6..e8cbdab5c51abb9064d43573cdd41211740444a2 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_memory_differential_fuzz_tests.cc
+@@ -98,6 +98,8 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
+  protected:
+   ThreadState state_{};
+   uint64_t seed_ = 0;
++  // Whether PinBase gave an address of this state a tag.
++  bool tagged_ = false;
+ 
+   void Seed(uint64_t s) { seed_ = s; }
+   uint64_t Rnd() {
+@@ -138,6 +140,7 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
+   }
+ 
+   InitState RandomInit() {
++    tagged_ = false;
+     InitState in;
+     for (int i = 0; i < 31; i++) in.x[i] = Rnd64();
+     in.sp = Rnd64() & ~0xFULL;
+@@ -173,9 +176,22 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
+ 
+   enum Result { kDeclined, kMatch, kDiverge };
+ 
+-  // Runs the region through the lite JIT and the interpreter from identical
+-  // register state AND identical scratch contents, then compares both.
++  // Runs the region through the heavy tier and the interpreter from identical
++  // register state AND identical scratch contents, then compares both. Without
++  // tagged addresses in play, also translates it on that assumption.
+   Result RunDifferential(const uint32_t* code, int n, const InitState& in, std::string* desc) {
++    Result result = RunDifferential(code, n, in, desc, /*assume_untagged_addresses=*/false);
++    if (result == kMatch && !tagged_) {
++      result = RunDifferential(code, n, in, desc, /*assume_untagged_addresses=*/true);
++    }
++    return result;
++  }
++
++  Result RunDifferential(const uint32_t* code,
++                         int n,
++                         const InitState& in,
++                         std::string* desc,
++                         bool assume_untagged_addresses) {
+     GuestAddr start = ToGuestAddr(code);
+     GuestAddr code_end = start + static_cast<GuestAddr>(n) * 4;
+ 
+@@ -187,7 +203,10 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
+     state_.cpu.insn_addr = start;
+     MachineCode mc;
+     auto [stop, ok, num] =
+-        HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = code_end});
++        HeavyOptimizeRegion(start,
++                            &mc,
++                            {.end_pc = code_end,
++                             .assume_untagged_addresses = assume_untagged_addresses});
+     if (!ok || stop != code_end || num != static_cast<size_t>(n)) return kDeclined;
+     TranslationCache::GetInstance()->InvalidateGuestRange(start, code_end + 4);
+     ScopedExecRegion exec(&mc);
+@@ -269,6 +288,7 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
+       // Any non-zero top byte. ARM64 ignores it on access; x86_64 does not even
+       // consider such an address canonical, so both tiers must strip it.
+       addr |= (0x11ULL + (Rnd() & 0x7f)) << 56;
++      tagged_ = true;
+     }
+     in->x[rn] = addr;
+   }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index 5191e35a6aa482a87fc52b738b2b58242b806df2..4c27b15bd6453a7c4ad25e399691984c435c1970 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -59,7 +59,7 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+                                                         bool* out_has_in_region_backedge) {
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+-  HeavyOptimizerFrontend frontend(&machine_ir, pc);
++  HeavyOptimizerFrontend frontend(&machine_ir, pc, params.assume_untagged_addresses);
+   SemanticsPlayer sem_player(&frontend);
+   Decoder decoder(&sem_player);
+   size_t number_of_instructions = 0;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+index b57cd0c8920560ab95d1c727d1695cc83d86afd5..ba0b1d843c8c3a7d3c7b3aa24c1d4eab4821adbc 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -30,6 +30,8 @@ struct HeavyOptimizeParams {
+   // use grows with region length, so cap region size like the riscv64 tier.
+   size_t max_number_of_instructions = 200;
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
++  // As in LiteTranslateParams.
++  bool assume_untagged_addresses = false;
+   // Regions that translate in full but have fewer instructions fail, as if the
+   // frontend had not handled them. Decided before any code is generated.
+   size_t min_number_of_instructions = 0;
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 92a79de040b7f4496163d3d630fe7bb8495addfc..f0ba6427ef26a271e5c4c311a29f8029ebf09895 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -122,7 +122,7 @@ class Interpreter {
+   // has no equivalent — such an address is not even canonical — so the tag has
+   // to be stripped before the host touches memory.
+   //
+-  // Mirrors LiteTranslator::ApplyTbi (`shl 8; shr 8`), which is why the JIT
++  // Mirrors LiteTranslator::ClearTopByte (`shl 8; shr 8`), which is why the JIT
+   // tiers already ran tagged pointers correctly while the interpreter faulted
+   // on the first Scudo allocation of any statically-linked binary.
+   //
+@@ -3444,7 +3444,9 @@ class Interpreter {
+     SimdLoadFromMemory(host_addr, args.rt, args.size);
+   }
+ 
+-  void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args, Register base) {
++  void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args,
++                         Register base,
++                         int32_t offset) {
+     CHECK(!exception_raised_);
+     uint8_t element_size;
+     switch (args.size) {
+@@ -3454,14 +3456,17 @@ class Interpreter {
+       default: Undefined(); return;
+     }
+ 
+-    void* addr1 = ToHostAddr<void>(ApplyTbi(base));
+-    void* addr2 = ToHostAddr<void>(ApplyTbi(base + element_size));
++    void* addr1 = ToHostAddr<void>(ApplyTbi(base + offset));
++    void* addr2 = ToHostAddr<void>(ApplyTbi(base + offset + element_size));
+ 
++    // One instruction raises one fault.
+     if (args.is_store) {
+       SimdStoreToMemory(addr1, args.rt1, args.size);
++      if (exception_raised_) return;
+       SimdStoreToMemory(addr2, args.rt2, args.size);
+     } else {
+       SimdLoadFromMemory(addr1, args.rt1, args.size);
++      if (exception_raised_) return;
+       SimdLoadFromMemory(addr2, args.rt2, args.size);
+     }
+   }
+@@ -4028,7 +4033,10 @@ class Interpreter {
+ 
+   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
+     CHECK(!exception_raised_);
+-    void* host_addr = ToHostAddr<void>(ApplyTbi(base));
++    // The reservation holds the untagged address, as in the JIT tiers: an
++    // LDXR in one and its STXR in the other must agree on a tagged pointer.
++    base = ApplyTbi(base);
++    void* host_addr = ToHostAddr<void>(base);
+     // Atomic ops use __atomic builtins which handle their own faults via
+     // the registered FaultyLoad/FaultyStore recovery code addresses.
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 4ccf80839391beb3e1346e14ea2bc04fccadc4bd..e029d79f1d4b61890fd3b65a2362796f78adf6fe 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -8020,6 +8020,33 @@ TEST_F(Arm64LiteTranslateRegionTest, LdxpLoadsPairX) {
+   EXPECT_EQ(state_.cpu.reservation_address, ToGuestAddr(&pair_mem));
+ }
+ 
++// Either half of an exclusive pair can run in the interpreter while the other is
++// translated. The reservation must match for a tagged pointer too.
++TEST_F(Arm64LiteTranslateRegionTest, TaggedReservationMatchesAcrossTiers) {
++  static uint64_t cell;
++  static const uint32_t ldxr[] = {0xc85f7c01};  // ldxr x1, [x0]
++  static const uint32_t stxr[] = {0xc8027c03};  // stxr w2, x3, [x0]
++  for (bool load_in_jit : {false, true}) {
++    SCOPED_TRACE(load_in_jit);
++    cell = 5;
++    state_.cpu.x[0] = ToGuestAddr(&cell) | (0xb4ULL << 56);
++    state_.cpu.x[3] = 6;
++    auto step = [&](const uint32_t (&code)[1], bool jit) {
++      if (jit) {
++        EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++      } else {
++        state_.cpu.insn_addr = ToGuestAddr(code);
++        InterpretInsn(&state_);
++      }
++    };
++    step(ldxr, load_in_jit);
++    step(stxr, !load_in_jit);
++    EXPECT_EQ(state_.cpu.x[1], 5u);
++    EXPECT_EQ(state_.cpu.x[2], 0u);
++    EXPECT_EQ(cell, 6u);
++  }
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, RenamedMoveAndImmediatePreserveFlagsAndWidth) {
+   state_.cpu.x[0] = 0x12345678ffffffffULL;
+   state_.cpu.x[3] = 7;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+index 95f106a5039c9961554411ed21a704c1b85dd490..ba7f1e74f477617acc21c9e1be6ac2e2c3da8579 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+@@ -9,6 +9,7 @@
+ #include <csignal>
+ #include <cstdint>
+ #include <cstring>
++#include <iterator>
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/mmap.h"
+@@ -223,6 +224,95 @@ TEST_F(Arm64LiteRecoveryTest, TaggedPairFaultsAtEitherAccessBeforeWriteback) {
+   }
+ }
+ 
++// Every SIMD and FP load and store form. A fault exits at the instruction with
++// the base not written back, and a load of one element or a pair leaves its
++// destinations alone.
++TEST_F(Arm64LiteRecoveryTest, SimdAccessFaultsAtEitherEnd) {
++  struct Access {
++    uint32_t insn;
++    uint8_t bytes;
++    bool keeps_v;  // LD1-LD4 may have loaded some registers before the fault.
++  };
++  static constexpr Access kAccesses[] = {
++      {0x3d400002, 1, true},   // ldr b2, [x0]
++      {0x7d400002, 2, true},   // ldr h2, [x0]
++      {0xbd400002, 4, true},   // ldr s2, [x0]
++      {0xfd400002, 8, true},   // ldr d2, [x0]
++      {0x3dc00002, 16, true},  // ldr q2, [x0]
++      {0x3d000002, 1, true},   // str b2, [x0]
++      {0x7d000002, 2, true},   // str h2, [x0]
++      {0xbd000002, 4, true},   // str s2, [x0]
++      {0xfd000002, 8, true},   // str d2, [x0]
++      {0x3d800002, 16, true},  // str q2, [x0]
++      {0x3cc00c02, 16, true},  // ldr q2, [x0, #0]!
++      {0x3c810402, 16, true},  // str q2, [x0], #16
++      {0x3c656802, 1, true},   // ldr b2, [x0, x5]
++      {0x7c656802, 2, true},   // ldr h2, [x0, x5]
++      {0xbc656802, 4, true},   // ldr s2, [x0, x5]
++      {0xfc656802, 8, true},   // ldr d2, [x0, x5]
++      {0x3ce56802, 16, true},  // ldr q2, [x0, x5]
++      {0x3c256802, 1, true},   // str b2, [x0, x5]
++      {0x7c256802, 2, true},   // str h2, [x0, x5]
++      {0xbc256802, 4, true},   // str s2, [x0, x5]
++      {0xfc256802, 8, true},   // str d2, [x0, x5]
++      {0x3ca56802, 16, true},  // str q2, [x0, x5]
++      {0x2cc10c02, 8, true},   // ldp s2, s3, [x0], #8
++      {0x6cc10c02, 16, true},  // ldp d2, d3, [x0], #16
++      {0xacc10c02, 32, true},  // ldp q2, q3, [x0], #32
++      {0x2c810c02, 8, true},   // stp s2, s3, [x0], #8
++      {0x6c810c02, 16, true},  // stp d2, d3, [x0], #16
++      {0xac810c02, 32, true},  // stp q2, q3, [x0], #32
++      {0x0cdf7002, 8, true},   // ld1 {v2.8b}, [x0], #8
++      {0x4cdfa002, 32, false},  // ld1 {v2.16b-v3.16b}, [x0], #32
++      {0x4cdf6002, 48, false},  // ld1 {v2.16b-v4.16b}, [x0], #48
++      {0x4cdf2002, 64, false},  // ld1 {v2.16b-v5.16b}, [x0], #64
++      {0x0c9f7002, 8, true},   // st1 {v2.8b}, [x0], #8
++      {0x4c9fa002, 32, true},  // st1 {v2.16b-v3.16b}, [x0], #32
++      {0x4c9f6002, 48, true},  // st1 {v2.16b-v4.16b}, [x0], #48
++      {0x4c9f2002, 64, true},  // st1 {v2.16b-v5.16b}, [x0], #64
++      {0x4cdf8002, 32, false},  // ld2 {v2.16b-v3.16b}, [x0], #32
++      {0x4cdf4402, 48, false},  // ld3 {v2.8h-v4.8h}, [x0], #48
++      {0x4cdf0802, 64, false},  // ld4 {v2.4s-v5.4s}, [x0], #64
++      {0x4cdf8c02, 32, false},  // ld2 {v2.2d-v3.2d}, [x0], #32
++      {0x4c9f8002, 32, true},  // st2 {v2.16b-v3.16b}, [x0], #32
++      {0x4c9f4402, 48, true},  // st3 {v2.8h-v4.8h}, [x0], #48
++      {0x4c9f0802, 64, true},  // st4 {v2.4s-v5.4s}, [x0], #64
++      {0x4c9f8c02, 32, true},  // st2 {v2.2d-v3.2d}, [x0], #32
++      {0x0ddf9002, 4, true},   // ld1 {v2.s}[1], [x0], #4
++      {0x4d9f8402, 8, true},   // st1 {v2.d}[1], [x0], #8
++      {0x4ddfc802, 4, true},   // ld1r {v2.4s}, [x0], #4
++      {0x4dffe802, 16, false},  // ld4r {v2.4s-v5.4s}, [x0], #16
++  };
++  ScopedMmap pages(2 * kPageSize);
++  auto* guard = static_cast<uint8_t*>(pages.data()) + kPageSize;
++  MprotectOrDie(guard, kPageSize, PROT_NONE);
++  const uint64_t tagged_guard = ToGuestAddr(guard) | 0xab00'0000'0000'0000ULL;
++  static uint32_t code[std::size(kAccesses)][2];
++  for (size_t i = 0; i < std::size(kAccesses); i++) {
++    const Access& access = kAccesses[i];
++    SCOPED_TRACE(testing::Message() << std::hex << "0x" << access.insn);
++    code[i][0] = kAddX1X1Imm1;
++    code[i][1] = access.insn;
++    HostCode host_code = Translate(code[i]);
++    // The first byte faults, then only the last one.
++    for (uint64_t x0 : {tagged_guard, tagged_guard - access.bytes + 1}) {
++      state_.cpu.x[0] = x0;
++      state_.cpu.x[1] = 41;
++      state_.cpu.x[5] = 0;
++      for (int v = 0; v < 32; v++) state_.cpu.v[v] = ~static_cast<__uint128_t>(v);
++      RunUntil(host_code, ToGuestAddr(&code[i][1]));
++      EXPECT_NE(g_recovery_rip, 0u);
++      EXPECT_EQ(state_.cpu.x[0], x0);
++      EXPECT_EQ(state_.cpu.x[1], 42u);
++      if (access.keeps_v) {
++        for (int v = 0; v < 32; v++) {
++          EXPECT_TRUE(state_.cpu.v[v] == ~static_cast<__uint128_t>(v)) << "v" << v;
++        }
++      }
++    }
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 0941ca64303a53c298e474b0e789a5521e800e67..d47511ab54b8b8d306f00fb8565d175114e9bf63 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -392,8 +392,8 @@
+ 
+   // Atomics JIT
+   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
+-    // apply TBI mask before using base as memory operand.
+-    base = ApplyTbi(base);
++    // The address is also the key of the exclusive monitor, so it never keeps a tag.
++    base = ClearTopByte(base);
+     auto lss = static_cast<Decoder::LoadStoreSize>(args.size);
+     Assembler::Operand mem{.base = base, .disp = 0};
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index a72ddcc4c031175bb9ab3598e39f1b0c2345cee7..d8d6506cd08fbc526309a51f1c55b05dc1bf9413 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -555,9 +555,16 @@
+     }
+   }
+ 
+-  // Clear the top byte for ARM64 Top Byte Ignore before a host memory access.
++  // The address of a guest memory access that has a recovery point: base, with
++  // its top byte cleared unless the runtime handles tagged pointers.
+   // The result can alias the input register, so callers must treat it as read-only.
+   Register ApplyTbi(Register base) {
++    return params_.assume_untagged_addresses ? base : ClearTopByte(base);
++  }
++
++  // Clear the top byte for ARM64 Top Byte Ignore before a host memory access.
++  // The result can alias the input register, too.
++  Register ClearTopByte(Register base) {
+     if (success() && loop_head_ == nullptr) {
+       auto address = known_addresses_[base.GetPhysicalIndex()];
+       if (address && (*address >> 56) == 0) {
+@@ -579,21 +586,30 @@
+     return tbi;
+   }
+ 
++  // emit() generates one host instruction that accesses guest memory. A fault
++  // there exits the region at the current guest instruction.
++  template <typename EmitInsn>
++  void EmitGuestAccess(EmitInsn emit) {
++    AssemblerBase::Label* recovery_label = as_.MakeLabel();
++    as_.SetRecoveryPoint(recovery_label);
++    emit();
++    AddRecoveryExit(recovery_label);
++  }
++
+   Register Load(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
+                 Register base, int32_t offset) {
+-    return LoadWithUntaggedBase(size, is_signed, is_64bit_target, ApplyTbi(base), offset);
++    return LoadFrom(
++        size, is_signed, is_64bit_target, {.base = ApplyTbi(base), .disp = offset});
+   }
+ 
+-  Register LoadWithUntaggedBase(Decoder::LoadStoreSize size,
+-                                bool is_signed,
+-                                bool is_64bit_target,
+-                                Register base,
+-                                int32_t offset) {
++  Register LoadFrom(Decoder::LoadStoreSize size,
++                    bool is_signed,
++                    bool is_64bit_target,
++                    const Assembler::Operand& mem) {
+     AssemblerBase::Label* recovery_label = as_.MakeLabel();
+     as_.SetRecoveryPoint(recovery_label);
+ 
+     Register res = AllocTempReg();
+-    Assembler::Operand mem{.base = base, .disp = offset};
+     switch (size) {
+       case Decoder::LoadStoreSize::k64bit:
+         as_.Movq(res, mem);
+@@ -636,17 +652,13 @@
+   }
+ 
+   void Store(Decoder::LoadStoreSize size, Register base, int32_t offset, Register data) {
+-    StoreWithUntaggedBase(size, ApplyTbi(base), offset, data);
++    StoreTo(size, {.base = ApplyTbi(base), .disp = offset}, data);
+   }
+ 
+-  void StoreWithUntaggedBase(Decoder::LoadStoreSize size,
+-                             Register base,
+-                             int32_t offset,
+-                             Register data) {
++  void StoreTo(Decoder::LoadStoreSize size, const Assembler::Operand& mem, Register data) {
+     AssemblerBase::Label* recovery_label = as_.MakeLabel();
+     as_.SetRecoveryPoint(recovery_label);
+ 
+-    Assembler::Operand mem{.base = base, .disp = offset};
+     switch (size) {
+       case Decoder::LoadStoreSize::k64bit:
+         as_.Movq(mem, data);
+@@ -676,7 +688,6 @@
+ 
+   void LoadPair(Decoder::LoadStoreSize size, Register base, int32_t offset,
+                 uint8_t rt1, uint8_t rt2, uint8_t scale, bool is_signed) {
+-    UNUSED(offset);  // Already applied by caller in semantics_player.
+     // LDP Xt1, Xt2, [Xn]: when Xt1 (or Xt2) aliases Xn, the
+     // ARM64 architecture loads BOTH pair elements using the *original* base
+     // (post-index/writeback are decoded separately into base updates). The
+@@ -692,9 +703,11 @@
+     // intact for writeback and use a separate recovery point for each load.
+     Register addr = ApplyTbi(base);
+     if (!success()) return;
+-    Register val1 = LoadWithUntaggedBase(size, is_signed, is_64bit_target, addr, 0);
++    Register val1 =
++        LoadFrom(size, is_signed, is_64bit_target, {.base = addr, .disp = offset});
+     if (!success()) return;
+-    Register val2 = LoadWithUntaggedBase(size, is_signed, is_64bit_target, addr, scale);
++    Register val2 =
++        LoadFrom(size, is_signed, is_64bit_target, {.base = addr, .disp = offset + scale});
+     if (!success()) return;
+     if (rt1 != 31) SetReg(rt1, val1);
+     if (rt2 != 31) SetReg(rt2, val2);
+@@ -702,13 +715,12 @@
+ 
+   void StorePair(Decoder::LoadStoreSize size, Register base, int32_t offset,
+                  Register data1, Register data2, uint8_t scale) {
+-    UNUSED(offset);  // Already applied by caller in semantics_player.
+     // The tagged base can also be either of the values being stored.
+     Register addr = ApplyTbi(base);
+     if (!success()) return;
+-    StoreWithUntaggedBase(size, addr, 0, data1);
++    StoreTo(size, {.base = addr, .disp = offset}, data1);
+     if (!success()) return;
+-    StoreWithUntaggedBase(size, addr, scale, data2);
++    StoreTo(size, {.base = addr, .disp = offset + scale}, data2);
+   }
+ 
+   // Apply the correct 32->64 extension to the offset
+@@ -735,31 +747,43 @@
+     }
+   }
+ 
++  // The guest address base + extend(offset_reg) << shift_amount.
++  Assembler::Operand RegOffsetAddress(Register base, Register offset_reg, uint8_t extend_type,
++                                      uint8_t shift_amount) {
++    Assembler::Operand address{.base = base, .index = offset_reg};
++    if (shift_amount <= 3) {
++      address.scale = static_cast<Assembler::ScaleFactor>(shift_amount);
++      shift_amount = 0;
++    }
++    if (extend_type == 0b010 || extend_type == 0b110 || shift_amount != 0) {  // UXTW, SXTW, Q
++      address.index = AllocTempReg();
++      if (!success()) return {};
++      ApplyOffsetExtend(address.index, offset_reg, extend_type);
++      if (shift_amount != 0) {
++        as_.Shlq(address.index, static_cast<int8_t>(shift_amount));
++      }
++    }
++    if (params_.assume_untagged_addresses) return address;
++    // Clear the top byte of the sum.
++    Register sum = address.index == offset_reg ? AllocTempReg() : address.index;
++    if (!success()) return {};
++    as_.Leaq(sum, address);
++    return {.base = ApplyTbi(sum)};
++  }
++
+   Register LoadReg(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
+                    Register base, Register offset_reg, uint8_t extend_type,
+                    uint8_t shift_amount) {
+-    // Compute address: base + extend(offset_reg) << shift_amount
+-    Register addr = AllocTempReg();
++    const auto address = RegOffsetAddress(base, offset_reg, extend_type, shift_amount);
+     if (!success()) return no_register;
+-    ApplyOffsetExtend(addr, offset_reg, extend_type);
+-    if (shift_amount != 0) {
+-      as_.Shlq(addr, static_cast<int8_t>(shift_amount));
+-    }
+-    as_.Addq(addr, base);
+-    return Load(size, is_signed, is_64bit_target, addr, 0);
++    return LoadFrom(size, is_signed, is_64bit_target, address);
+   }
+ 
+   void StoreReg(Decoder::LoadStoreSize size, Register base, Register offset_reg,
+                 uint8_t extend_type, uint8_t shift_amount, Register data) {
+-    // Compute address: base + extend(offset_reg) << shift_amount
+-    Register addr = AllocTempReg();
++    const auto address = RegOffsetAddress(base, offset_reg, extend_type, shift_amount);
+     if (!success()) return;
+-    ApplyOffsetExtend(addr, offset_reg, extend_type);
+-    if (shift_amount != 0) {
+-      as_.Shlq(addr, static_cast<int8_t>(shift_amount));
+-    }
+-    as_.Addq(addr, base);
+-    Store(size, addr, 0, data);
++    StoreTo(size, address, data);
+   }
+ 
+   // Emits the syscall inline and chains to the next instruction's region
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+index ca55d2810b7b907b09719d3c686c5ef337c83ab6..e37146f3d2be6694ba17bcbeb72dca075f33f20f 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+@@ -1274,244 +1274,131 @@
+   void SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArgs& args, Register base) {
+     // apply TBI mask before using base as memory operand.
+     base = ApplyTbi(base);
+-    // Handle 128-bit SIMD load/store with immediate offset (STR/LDR Q-register).
+-    if (args.size == Decoder::SimdLoadStoreSize::k128bit) {
+-      SimdRegister xmm = AllocTempSimdReg();
+-      if (!success()) { return; }
++    if (!success()) { return; }
++    SimdLoadStore(args.is_store,
++                  args.size,
++                  args.rt,
++                  {.base = base, .disp = static_cast<int32_t>(args.offset)});
++  }
+ 
+-      int32_t offset = args.offset;
+-      if (args.is_store) {
+-        // Load from ThreadState SIMD register, then store to memory.
+-        int32_t vreg_offset = VRegOffset(args.rt);
+-        as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
+-        as_.Movdqu({.base = base, .disp = offset}, xmm);
+-      } else {
+-        // Load from memory, store to ThreadState SIMD register.
+-        as_.Movdqu(xmm, {.base = base, .disp = offset});
+-        StoreFpResult(args.rt, xmm, 16);
++  // Moves V[rt] to or from guest memory. A load commits V[rt] after the access,
++  // so a fault leaves its old value intact, and clears its unused upper bytes.
++  void SimdLoadStore(bool is_store,
++                     Decoder::SimdLoadStoreSize size,
++                     uint8_t rt,
++                     const Assembler::Operand& mem) {
++    const Assembler::Operand vreg{.base = Assembler::rbp, .disp = VRegOffset(rt)};
++    const bool is_byte = size == Decoder::SimdLoadStoreSize::k8bit;
++    if (is_byte || size == Decoder::SimdLoadStoreSize::k16bit ||
++        (is_store && size == Decoder::SimdLoadStoreSize::k32bit)) {
++      Register tmp = AllocTempReg();
++      if (!success()) { return; }
++      if (is_store) {
++        as_.Movl(tmp, vreg);
++        EmitGuestAccess([&] {
++          if (is_byte) {
++            as_.Movb(mem, tmp);
++          } else if (size == Decoder::SimdLoadStoreSize::k16bit) {
++            as_.Movw(mem, tmp);
++          } else {
++            as_.Movl(mem, tmp);
++          }
++        });
++        return;
+       }
+-      return;
+-    }
+-    // 64-bit (D-register) load/store.
+-    if (args.size == Decoder::SimdLoadStoreSize::k64bit) {
+       SimdRegister xmm = AllocTempSimdReg();
+       if (!success()) { return; }
+-
+-      int32_t offset = args.offset;
+-      if (args.is_store) {
+-        int32_t vreg_offset = VRegOffset(args.rt);
+-        as_.Movq(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
+-        as_.Movq({.base = base, .disp = offset}, xmm);
+-      } else {
+-        as_.Movq(xmm, {.base = base, .disp = offset});
+-        StoreFpResult(args.rt, xmm, 8);
+-      }
+-      return;
+-    }
+-    // 32-bit (S-register) load/store.
+-    if (args.size == Decoder::SimdLoadStoreSize::k32bit) {
+-      const int32_t offset = static_cast<int32_t>(args.offset);
+-      if (args.is_store) {
+-        Register tmp = AllocTempReg();
+-        if (tmp == no_register) {
+-          Undefined();
+-          return;
++      EmitGuestAccess([&] {
++        if (is_byte) {
++          as_.Movzxbl(tmp, mem);
++        } else {
++          as_.Movzxwl(tmp, mem);
+         }
+-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = VRegOffset(args.rt)});
+-        as_.Movl({.base = base, .disp = offset}, tmp);
+-      } else {
+-        // Load before committing Vt. A fault must leave its old value intact.
+-        SimdRegister xmm = AllocTempSimdReg();
+-        if (!success()) { return; }
+-        as_.Movss(xmm, {.base = base, .disp = offset});
+-        StoreFpResult(args.rt, xmm, 4);
+-      }
+-      return;
+-    }
+-    // 16-bit (H-register) load/store.
+-    if (args.size == Decoder::SimdLoadStoreSize::k16bit) {
+-      Register tmp = AllocTempReg();
+-      if (tmp == no_register) { Undefined(); return; }
+-
+-      int32_t offset = args.offset;
+-      int32_t vreg_offset = VRegOffset(args.rt);
+-      if (args.is_store) {
+-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
+-        as_.Movw({.base = base, .disp = offset}, tmp);
+-      } else {
+-        SimdRegister xmm = AllocTempSimdReg();
+-        if (!success()) { return; }
+-        as_.Pxor(xmm, xmm);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+-        as_.Movzxwl(tmp, {.base = base, .disp = offset});
+-        as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
+-      }
+-      return;
+-    }
+-    // 8-bit (B-register) load/store.
+-    if (args.size == Decoder::SimdLoadStoreSize::k8bit) {
+-      Register tmp = AllocTempReg();
+-      if (tmp == no_register) { Undefined(); return; }
+-
+-      int32_t offset = args.offset;
+-      int32_t vreg_offset = VRegOffset(args.rt);
+-      if (args.is_store) {
+-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
+-        as_.Movb({.base = base, .disp = offset}, tmp);
+-      } else {
+-        SimdRegister xmm = AllocTempSimdReg();
+-        if (!success()) { return; }
+-        as_.Pxor(xmm, xmm);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+-        as_.Movzxbl(tmp, {.base = base, .disp = offset});
+-        as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
+-      }
++      });
++      as_.Movd(xmm, tmp);
++      StoreVReg(rt, xmm);
+       return;
+     }
+-    Undefined();
+-  }
+-
+-  void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args, Register addr) {
+-    // apply TBI mask before using addr as memory operand.
+-    addr = ApplyTbi(addr);
+-    // Handle 128-bit pair store/load (STP/LDP q-register).
+-    if (args.size == Decoder::SimdLoadStoreSize::k128bit) {
+-      SimdRegister xmm1 = AllocTempSimdReg();
+-      SimdRegister xmm2 = AllocTempSimdReg();
+-      if (!success()) { return; }
+ 
+-      if (args.is_store) {
+-        int32_t vreg1_off = VRegOffset(args.rt1);
+-        int32_t vreg2_off = VRegOffset(args.rt2);
+-        as_.Movdqu(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
+-        as_.Movdqu(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
+-        as_.Movdqu({.base = addr, .disp = 0}, xmm1);
+-        as_.Movdqu({.base = addr, .disp = 16}, xmm2);
+-      } else {
+-        as_.Movdqu(xmm1, {.base = addr, .disp = 0});
+-        as_.Movdqu(xmm2, {.base = addr, .disp = 16});
+-        int32_t vreg1_off = VRegOffset(args.rt1);
+-        int32_t vreg2_off = VRegOffset(args.rt2);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
+-      }
+-      return;
+-    }
+-    // Handle 64-bit (D) and 32-bit (S) pairs (LDP/STP d/s registers). The two
+-    // elements sit at [addr] and [addr + element_size]. A load zero-extends the
+-    // unused upper lanes (MOVSD zeroes bits 127:64, MOVSS zeroes bits 127:32),
+-    // then the full 16-byte v[] slot is committed via MOVDQU so the guest
+-    // register's upper bits read as zero.
+-    if (args.size == Decoder::SimdLoadStoreSize::k64bit ||
+-        args.size == Decoder::SimdLoadStoreSize::k32bit) {
+-      SimdRegister xmm1 = AllocTempSimdReg();
+-      SimdRegister xmm2 = AllocTempSimdReg();
+-      if (!success()) { return; }
+-      int32_t vreg1_off = VRegOffset(args.rt1);
+-      int32_t vreg2_off = VRegOffset(args.rt2);
+-      const int32_t element_size =
+-          (args.size == Decoder::SimdLoadStoreSize::k64bit) ? 8 : 4;
+-      if (args.size == Decoder::SimdLoadStoreSize::k64bit) {
+-        if (args.is_store) {
+-          as_.Movsd(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
+-          as_.Movsd(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
+-          as_.Movsd({.base = addr, .disp = 0}, xmm1);
+-          as_.Movsd({.base = addr, .disp = element_size}, xmm2);
++    SimdRegister xmm = AllocTempSimdReg();
++    if (!success()) { return; }
++    switch (size) {
++      case Decoder::SimdLoadStoreSize::k128bit:
++        if (is_store) {
++          as_.Movdqu(xmm, vreg);
++          EmitGuestAccess([&] { as_.Movdqu(mem, xmm); });
+         } else {
+-          as_.Movsd(xmm1, {.base = addr, .disp = 0});  // zero-extends upper 64
+-          as_.Movsd(xmm2, {.base = addr, .disp = element_size});
+-          as_.Movdqu({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
+-          as_.Movdqu({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
++          EmitGuestAccess([&] { as_.Movdqu(xmm, mem); });
++          StoreFpResult(rt, xmm, 16);
+         }
+-      } else {  // k32bit
+-        if (args.is_store) {
+-          as_.Movss(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
+-          as_.Movss(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
+-          as_.Movss({.base = addr, .disp = 0}, xmm1);
+-          as_.Movss({.base = addr, .disp = element_size}, xmm2);
++        return;
++      case Decoder::SimdLoadStoreSize::k64bit:
++        if (is_store) {
++          as_.Movq(xmm, vreg);
++          EmitGuestAccess([&] { as_.Movq(mem, xmm); });
+         } else {
+-          as_.Movss(xmm1, {.base = addr, .disp = 0});  // zero-extends upper 96
+-          as_.Movss(xmm2, {.base = addr, .disp = element_size});
+-          as_.Movdqu({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
+-          as_.Movdqu({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
++          EmitGuestAccess([&] { as_.Movq(xmm, mem); });
++          StoreFpResult(rt, xmm, 8);
+         }
+-      }
+-      return;
++        return;
++      case Decoder::SimdLoadStoreSize::k32bit:
++        EmitGuestAccess([&] { as_.Movss(xmm, mem); });
++        StoreFpResult(rt, xmm, 4);
++        return;
++      default:
++        Undefined();
+     }
+-    Undefined();
+   }
+ 
+-  void SimdLoadStoreReg(const Decoder::SimdLoadStoreRegArgs& args,
+-                        Register base, Register offset_reg) {
+-    // Handle SIMD load/store with register offset:
+-    //   LDR/STR Vt, [Xn, (X|W)m{, extend{ #shift}}]
+-    // The offset register may need UXTW / SXTW / UXTX / SXTX extension
+-    // before shift+add, exactly like the GP load/store path.
+-    Register addr = AllocTempReg();
+-    if (addr == no_register) { Undefined(); return; }
+-
+-    ApplyOffsetExtend(addr, offset_reg, args.extend_type);
+-    if (args.shift_amount > 0) {
+-      as_.Shlq(addr, static_cast<int8_t>(args.shift_amount));
++  // LDP/STP of Q, D or S registers. The two elements sit at [addr + offset] and
++  // [addr + offset + element_size]. A load of a D or S element zero-extends (MOVSD,
++  // MOVSS), and the full 16-byte v[] slot is committed so the guest register's
++  // upper bits read as zero.
++  void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args,
++                         Register addr,
++                         int32_t offset) {
++    int32_t element_size;
++    switch (args.size) {
++      case Decoder::SimdLoadStoreSize::k128bit: element_size = 16; break;
++      case Decoder::SimdLoadStoreSize::k64bit: element_size = 8; break;
++      case Decoder::SimdLoadStoreSize::k32bit: element_size = 4; break;
++      default: Undefined(); return;
+     }
+-    as_.Addq(addr, base);
+-    // apply TBI mask (top byte ignored on ARM64).
+-    as_.Shlq(addr, static_cast<int8_t>(8));
+-    as_.Shrq(addr, static_cast<int8_t>(8));
+-
+-    int32_t vreg_offset = VRegOffset(args.rt);
++    // apply TBI mask before using addr as memory operand.
++    addr = ApplyTbi(addr);
++    SimdRegister xmm1 = AllocTempSimdReg();
++    SimdRegister xmm2 = AllocTempSimdReg();
++    if (!success()) { return; }
+ 
+-    if (args.size == Decoder::SimdLoadStoreSize::k128bit) {
+-      SimdRegister xmm = AllocTempSimdReg();
+-      if (!success()) { return; }
+-      if (args.is_store) {
+-        as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
+-        as_.Movdqu({.base = addr, .disp = 0}, xmm);
+-      } else {
+-        as_.Movdqu(xmm, {.base = addr, .disp = 0});
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+-      }
+-    } else if (args.size == Decoder::SimdLoadStoreSize::k64bit) {
+-      SimdRegister xmm = AllocTempSimdReg();
+-      if (!success()) { return; }
+-      if (args.is_store) {
+-        as_.Movq(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
+-        as_.Movq({.base = addr, .disp = 0}, xmm);
++    auto move = [&](const auto& dst, const auto& src) {
++      if (element_size == 16) {
++        as_.Movdqu(dst, src);
++      } else if (element_size == 8) {
++        as_.Movsd(dst, src);
+       } else {
+-        as_.Pxor(xmm, xmm);
+-        as_.Movq(xmm, {.base = addr, .disp = 0});
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
++        as_.Movss(dst, src);
+       }
++    };
++    const Assembler::Operand mem1{.base = addr, .disp = offset};
++    const Assembler::Operand mem2{.base = addr, .disp = offset + element_size};
++    if (args.is_store) {
++      move(xmm1, Assembler::Operand{.base = Assembler::rbp, .disp = VRegOffset(args.rt1)});
++      move(xmm2, Assembler::Operand{.base = Assembler::rbp, .disp = VRegOffset(args.rt2)});
++      EmitGuestAccess([&] { move(mem1, xmm1); });
++      EmitGuestAccess([&] { move(mem2, xmm2); });
+     } else {
+-      // 8-bit, 16-bit, 32-bit: use GP register for transfer
+-      Register tmp = AllocTempReg();
+-      if (tmp == no_register) { Undefined(); return; }
+-      if (args.is_store) {
+-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
+-        if (args.size == Decoder::SimdLoadStoreSize::k8bit) {
+-          as_.Movb({.base = addr, .disp = 0}, tmp);
+-        } else if (args.size == Decoder::SimdLoadStoreSize::k16bit) {
+-          as_.Movw({.base = addr, .disp = 0}, tmp);
+-        } else {  // k32bit
+-          as_.Movl({.base = addr, .disp = 0}, tmp);
+-        }
+-      } else {
+-        // Zero the full 128-bit SIMD register first
+-        SimdRegister xmm = AllocTempSimdReg();
+-        if (!success()) { return; }
+-        as_.Pxor(xmm, xmm);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+-        // Load only the relevant bytes
+-        if (args.size == Decoder::SimdLoadStoreSize::k8bit) {
+-          as_.Movzxbl(tmp, {.base = addr, .disp = 0});
+-        } else if (args.size == Decoder::SimdLoadStoreSize::k16bit) {
+-          as_.Movzxwl(tmp, {.base = addr, .disp = 0});
+-        } else {  // k32bit
+-          as_.Movl(tmp, {.base = addr, .disp = 0});
+-        }
+-        as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
+-      }
++      EmitGuestAccess([&] { move(xmm1, mem1); });
++      EmitGuestAccess([&] { move(xmm2, mem2); });
++      StoreVReg(args.rt1, xmm1);
++      StoreVReg(args.rt2, xmm2);
+     }
+-    return;
++  }
++
++  void SimdLoadStoreReg(const Decoder::SimdLoadStoreRegArgs& args,
++                        Register base, Register offset_reg) {
++    const auto address =
++        RegOffsetAddress(base, offset_reg, args.extend_type, args.shift_amount);
++    if (!success()) { return; }
++    SimdLoadStore(args.is_store, args.size, args.rt, address);
+   }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
+index 797ea7c7bb050633aa089064828edcda35c0e466..eb619cd4bf02d13eba2a3fd57d9646e1b1399fc1 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
+@@ -63,6 +63,8 @@
+       SimdRegister xmm = AllocTempSimdReg();
+       if (!success()) { return; }
+ 
++      // All elements leave through one exit: no guest register changes in between.
++      AssemblerBase::Label* recovery_label = as_.MakeLabel();
+       for (uint8_t r = 0; r < num_regs; r++) {
+         const uint8_t vreg = (rt + r) & 31;
+         const int32_t vt_off = VRegOffset(vreg);
+@@ -75,6 +77,7 @@
+           const int32_t mem_off = (l * num_regs + r) * esize;
+           Assembler::Operand mem{.base = ibase, .disp = mem_off};
+           const int8_t lane = static_cast<int8_t>(l);
++          as_.SetRecoveryPoint(recovery_label);
+           if (is_store) {
+             switch (esize) {
+               case 1: as_.Pextrb(mem, xmm, lane); break;
+@@ -95,6 +98,7 @@
+           as_.Movdqu({.base = Assembler::rbp, .disp = vt_off}, xmm);
+         }
+       }
++      AddRecoveryExit(recovery_label);
+ 
+       if (postindex) {
+         Register new_base = AllocTempReg();
+@@ -136,20 +140,20 @@
+       if (is_store) {
+         if (q) {
+           as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = vt_off});
+-          as_.Movdqu(mem, xmm);
++          EmitGuestAccess([&] { as_.Movdqu(mem, xmm); });
+         } else {
+           // Q=0: store low 64 bits of v[vreg].
+           as_.Movq(xmm, {.base = Assembler::rbp, .disp = vt_off});
+-          as_.Movq(mem, xmm);
++          EmitGuestAccess([&] { as_.Movq(mem, xmm); });
+         }
+       } else {
+         if (q) {
+-          as_.Movdqu(xmm, mem);
++          EmitGuestAccess([&] { as_.Movdqu(xmm, mem); });
+           as_.Movdqu({.base = Assembler::rbp, .disp = vt_off}, xmm);
+         } else {
+           // Q=0: load 8 bytes and zero-extend the upper 64 of v[vreg].
+           as_.Pxor(xmm, xmm);
+-          as_.Movq(xmm, mem);
++          EmitGuestAccess([&] { as_.Movq(xmm, mem); });
+           as_.Movdqu({.base = Assembler::rbp, .disp = vt_off}, xmm);
+         }
+       }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/memory_differential_fuzz_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/memory_differential_fuzz_tests.cc
+index 291d1bd63c551efb283fb981df068edff428836e..b83f9c6ad0790c2bc47fed28b0bb8fd84e85f027 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/memory_differential_fuzz_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/memory_differential_fuzz_tests.cc
+@@ -96,6 +96,8 @@ class Arm64MemoryDifferentialFuzz : public ::testing::Test {
+  protected:
+   ThreadState state_{};
+   uint64_t seed_ = 0;
++  // Whether PinBase gave an address of this state a tag.
++  bool tagged_ = false;
+ 
+   void Seed(uint64_t s) { seed_ = s; }
+   uint64_t Rnd() {
+@@ -136,6 +138,7 @@ class Arm64MemoryDifferentialFuzz : public ::testing::Test {
+   }
+ 
+   InitState RandomInit() {
++    tagged_ = false;
+     InitState in;
+     for (int i = 0; i < 31; i++) in.x[i] = Rnd64();
+     in.sp = Rnd64() & ~0xFULL;
+@@ -172,8 +175,21 @@ class Arm64MemoryDifferentialFuzz : public ::testing::Test {
+   enum Result { kDeclined, kMatch, kDiverge };
+ 
+   // Runs the region through the lite JIT and the interpreter from identical
+-  // register state AND identical scratch contents, then compares both.
++  // register state AND identical scratch contents, then compares both. Without
++  // tagged addresses in play, also translates it on that assumption.
+   Result RunDifferential(const uint32_t* code, int n, const InitState& in, std::string* desc) {
++    Result result = RunDifferential(code, n, in, desc, /*assume_untagged_addresses=*/false);
++    if (result == kMatch && !tagged_) {
++      result = RunDifferential(code, n, in, desc, /*assume_untagged_addresses=*/true);
++    }
++    return result;
++  }
++
++  Result RunDifferential(const uint32_t* code,
++                         int n,
++                         const InitState& in,
++                         std::string* desc,
++                         bool assume_untagged_addresses) {
+     GuestAddr start = ToGuestAddr(code);
+     GuestAddr code_end = start + static_cast<GuestAddr>(n) * 4;
+ 
+@@ -183,7 +199,11 @@ class Arm64MemoryDifferentialFuzz : public ::testing::Test {
+     state_.cpu.insn_addr = start;
+     MachineCode mc;
+     auto [ok, stop] = TryLiteTranslateRegion(
+-        start, &mc, LiteTranslateParams{.end_pc = code_end, .allow_dispatch = false});
++        start,
++        &mc,
++        LiteTranslateParams{.end_pc = code_end,
++                            .allow_dispatch = false,
++                            .assume_untagged_addresses = assume_untagged_addresses});
+     if (!ok || stop > code_end || stop == start) return kDeclined;
+     HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
+     TestingRunGeneratedCode(&state_, AsHostCode(hc), stop);
+@@ -264,6 +284,7 @@ class Arm64MemoryDifferentialFuzz : public ::testing::Test {
+       // Any non-zero top byte. ARM64 ignores it on access; x86_64 does not even
+       // consider such an address canonical, so both tiers must strip it.
+       addr |= (0x11ULL + (Rnd() & 0x7f)) << 56;
++      tagged_ = true;
+     }
+     in->x[rn] = addr;
+   }
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index b9c82528a489bad666218ddeae4c4685e3562f07..00eb86c023695e47fb73086c40204fd4e87e3010 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -38,6 +38,10 @@ struct LiteTranslateParams {
+   // staying in the lite tier set it. Ignored with enable_self_profiling: the
+   // hotness counter at the region start must count every iteration.
+   bool allow_in_region_loops = false;
++  // Use guest addresses as they are instead of clearing their top byte. An
++  // access through a tagged pointer then faults, and the caller must see to it
++  // that it is repeated with the tag ignored.
++  bool assume_untagged_addresses = false;
+   uint32_t* counter_location = nullptr;
+   uint32_t counter_threshold = config::kGearSwitchThreshold;
+   HostCode counter_threshold_callback =

@@ -1,0 +1,2730 @@
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index 2472b0481976584cd737ab7ba4286164b28a3c81..dc75c09e7bafac7bd872343061f8511151fa204d 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -111,9 +111,8 @@ class SemanticsPlayer {
+ 
+   void Bitfield(const typename Decoder::BitfieldArgs& args) {
+     Register src = GetRegOrZero(args.src);
+-    Register dst_val = (args.opcode == Decoder::BitfieldOpcode::kBfm)
+-                           ? GetRegOrZero(args.dst)
+-                           : listener_->GetImm(0);
++    // Only BFM merges with the old destination; the others ignore dst_val.
++    Register dst_val = (args.opcode == Decoder::BitfieldOpcode::kBfm) ? GetRegOrZero(args.dst) : src;
+     Register result = listener_->Bitfield(args.opcode, args.is_64bit, dst_val, src,
+                                           args.immr, args.imms);
+     SetRegOrIgnore(args.dst, result);
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 62eb161c3ca4ea7098ae7295bc21fc474f37640b..92a79de040b7f4496163d3d630fe7bb8495addfc 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -9622,39 +9622,9 @@ class Interpreter {
+ #endif
+   }
+ 
+-  // Read host x86 MXCSR cumulative exception flags, map them to ARM FPSR
+-  // bit positions, and OR (cumulatively) into emulated_fpsr.
+-  // Called from the kFpsr MRS read case (lazy mirror). MXCSR sticky bits
+-  // accumulate across all host FP ops — both interpreter and JIT-emitted —
+-  // so this single readback at MRS time captures the full cumulative
+-  // exception state without per-op JIT instrumentation.
+-  //
+-  //   MXCSR[0] IE (invalid)   -> FPSR[0] IOC
+-  //   MXCSR[1] DE has no direct equivalent. It is raised when DAZ
+-  //   is off. Arm IDC needs FZ enabled and an input actually flushed,
+-  //   handled by FpCheckFlushedInputs before the arithmetic.
+-  //   MXCSR[2] ZE (div-zero)  -> FPSR[1] DZC
+-  //   MXCSR[3] OE (overflow)  -> FPSR[2] OFC
+-  //   MXCSR[4] UE (underflow) -> FPSR[3] UFC
+-  //   MXCSR[5] PE (inexact)   -> FPSR[4] IXC
+-  //
+-  // Bit positions per ARM ARM C5.2.8 (FPSR) and Intel SDM 11.6.6 (MXCSR).
+-  // The flags are sticky on both architectures, so OR-into matches the
+-  // cumulative ARM semantics naturally.
+-  void MirrorHostMxcsrToFpsr() {
+-#if defined(__x86_64__)
+-    uint32_t mxcsr;
+-    asm volatile("stmxcsr %0" : "=m"(mxcsr));
+-    uint32_t exc = mxcsr & 0b111111u;
+-    uint32_t fpsr_add =
+-        (((exc >> 0) & 1u) << 0) |   // IE -> IOC
+-        (((exc >> 2) & 1u) << 1) |   // ZE -> DZC
+-        (((exc >> 3) & 1u) << 2) |   // OE -> OFC
+-        (((exc >> 4) & 1u) << 3) |   // UE -> UFC
+-        (((exc >> 5) & 1u) << 4);    // PE -> IXC
+-    state_->cpu.emulated_fpsr |= fpsr_add;
+-#endif
+-  }
++  // Called from the kFpsr MRS read case: host FP operations, interpreted or
++  // translated, have accumulated their exception flags in MXCSR.
++  void MirrorHostMxcsrToFpsr() { state_->cpu.emulated_fpsr |= GetHostFpsrFlags(); }
+ 
+   // Compute element mask: all-ones for element of esize bytes.
+   // Avoids UB from (1ULL << 64) when esize == 8.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+index 15449cd5f3d1b16c0209d16a152756d1bc0e5dde..adc2d2fc4c2c6589a99d5f4d020ea118c8bb337e 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+@@ -298,6 +298,49 @@ class Arm64DifferentialFuzz : public ::testing::Test {
+     return 0xD503201FU;  // nop
+   }
+ 
++  // NZCV producers, consumers and the instructions around them. Flags stay in
++  // EFLAGS across some of these, go to memory before others, and are dropped
++  // when overwritten unread. X0-X7 and V0-V7 (comparisons) hold edge values,
++  // V16-V19 are finite. end_offset is the distance to the end of the region.
++  uint32_t GenNzcvMix(uint32_t end_offset) {
++    const uint32_t sf = (Rnd() & 1) << 31, op = (Rnd() & 1) << 30, d = (Rnd() & 1) << 22;
++    const uint32_t rn = (Rnd() % 8) << 5, rm = (Rnd() % 8) << 16;
++    const uint32_t rd = (Rnd() & 1) ? 31 : Rnd() % 8, x = Rnd() % 8;
++    const uint32_t cond = (Rnd() % 16) << 12, nzcv = Rnd() % 16, imm = (Rnd() % 4096) << 10;
++    const uint32_t shift = (Rnd() % 32) << 10, frd = 24 + Rnd() % 4;
++    const uint32_t frn = (16 + Rnd() % 4) << 5, frm = (16 + Rnd() % 4) << 16;
++    switch (Rnd() % 28) {
++      case 0: return 0x31000000 | sf | op | imm | rn | rd;                // adds/subs imm
++      case 1: return 0x31000000 | sf | op | rn | rd;                      // adds/subs #0
++      case 2: return 0x2B000000 | sf | op | rm | rn | rd;                 // adds/subs
++      case 3: return 0x2B000000 | sf | op | rm | shift | rn | rd;         // adds/subs, LSL
++      case 4: return 0x2B200000 | sf | op | rm | ((Rnd() % 8) << 13) | rn | rd;  // extended
++      case 5: return 0x6A000000 | sf | rm | ((Rnd() & 1) << 21) | rn | rd;  // ands/bics
++      case 6: return 0x72001C00 | sf | rn | rd;                           // ands #0xff
++      case 7: return 0xF2410000 | rn | rd;                                // ands #1<<63
++      case 8:
++      case 9: return 0x3A400000 | sf | op | rm | cond | rn | nzcv;        // ccmn/ccmp
++      case 10: return 0x3A400800 | sf | op | rm | cond | rn | nzcv;       // ... imm
++      case 11: return 0x3A000000 | sf | op | rm | rn | rd;                // adcs/sbcs
++      case 12: return 0x1A000000 | sf | op | rm | rn | x;                 // adc/sbc
++      case 13:
++      case 14: return 0x1E202000 | d | rm | rn | ((Rnd() & 1) << 4);      // fcmp/fcmpe
++      case 15: return 0x1E202008 | d | rn;                                // fcmp #0.0
++      case 16: return 0x1E200400 | d | rm | cond | rn | nzcv;             // fccmp
++      case 17:
++      case 18: return 0x1A800000 | sf | op | rm | cond | ((Rnd() & 1) << 10) | rn | x;  // csel...
++      case 19: return 0x1E200C00 | d | rm | cond | rn | frd;              // fcsel
++      case 20: return 0xD53B4200 | x;                                     // mrs nzcv
++      case 21: return 0x54000000 | ((end_offset / 4) << 5) | (cond >> 12);  // b.cond end
++      case 22: return 0x2A0003E0 | sf | rm | x;                           // mov
++      case 23: return 0x52800000 | sf | ((Rnd() & 1) << 29) | ((Rnd() & 0xFFFF) << 5) | x;  // movz/movk
++      case 24: return 0x11000000 | sf | op | imm | rn | x;                // add/sub imm
++      case 25: return 0x0B000000 | sf | rm | ((Rnd() % 5) << 10) | rn | x;  // add, LSL #0-4
++      case 26: return 0x1E200800 | d | frm | ((Rnd() % 2) << 13) | frn | frd;  // fmul/fadd
++      default: return 0x4A000000 | sf | rm | rn | x;                      // eor
++    }
++  }
++
+   // AdvSIMD shift-by-immediate: 0 Q U 011110 immh immb opcode 1 Rn Rd.
+   // opcode 0b11100 = SCVTF/UCVTF (fixed-point), 0b11111 = FCVTZS/FCVTZU.
+   // rd==rn is frequently chosen to exercise the in-place-convert path.
+@@ -598,6 +641,38 @@ TEST_F(Arm64DifferentialFuzz, IntegerDataProc) {
+   EXPECT_GT(compared, 1000) << "fuzzer compared too few regions to be meaningful";
+ }
+ 
++TEST_F(Arm64DifferentialFuzz, NzcvInHostFlags) {
++  Seed(0x2BADF1A65C0DE5EDULL);
++  static const uint64_t kFp[] = {
++      0x3FF0'0000'3F80'0000ULL, 0xBFF0'0000'BF80'0000ULL, 0x0000'0000'0000'0000ULL,
++      0x8000'0000'8000'0000ULL, 0x7FF8'0000'7FC0'0000ULL, 0x7FF0'0000'7F80'0000ULL,
++      0xFFF0'0000'FF80'0000ULL, 0x4000'0000'4000'0000ULL,
++  };
++  const int kIters = 20000 * FuzzScale();
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    const int n = 2 + static_cast<int>(Rnd() % 12);
++    uint32_t code[16];
++    for (int i = 0; i < n; i++) code[i] = GenNzcvMix((n - i) * 4);
++    InitState in = RandomInit();
++    for (int i = 0; i < 8; i++) {
++      in.v[i] = kFp[Rnd() % 8];
++      // Equal operands and carries out of either width.
++      if (Rnd() % 3 == 0) in.x[i] = in.x[Rnd() % 8];
++    }
++    for (int i = 16; i < 20; i++) in.v[i] = kFp[Rnd() % 2] + (Rnd() & 0xFFFF);
++    std::string desc;
++    Result r = RunDifferential(code, n, in, /*compare_fpsr=*/false, &desc);
++    if (r == kDeclined) continue;
++    compared++;
++    if (r == kDiverge) {
++      ADD_FAILURE() << "iter " << iter << " " << desc;
++      if (iter > kIters / 2) return;
++    }
++  }
++  EXPECT_GT(compared, kIters / 2) << "fuzzer compared too few regions to be meaningful";
++}
++
+ // Single-instruction AdvSIMD shift-by-immediate. Home of the vector
+ // SCVTF/UCVTF multi-lane drop and the rd==rn in-place-convert Vd-zeroing
+ // clobber. rd==rn is sampled ~half the time by the generator.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 2d7f1fb82b08d1b395519b5f8ee6c858982f04c8..7450090a5d39c89e9d65bc9d60bd1f7312884d62 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -36,6 +36,7 @@ namespace {
+ void Finalize(LiteTranslator* translator, GuestAddr pc) {
+   // A terminal transfer already emitted its exit.
+   if (!translator->is_region_end_reached()) {
++    translator->SpillNzcv();
+     translator->ExitRegion(pc);
+   }
+   translator->EmitRecoveryExits();
+@@ -85,6 +86,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+     // and translation continues to the region's natural end. Ending the region
+     // here instead would split hot straight-line code (function prologues are
+     // the worst case) into fragments too small for the heavy tier to gear up.
++    translator.PrepareNzcv();
+     uint8_t insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
+     if (!translator.success()) {
+       // JIT break profiling
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 1bdfe4f231fdd634337583a596ddb23c66567e33..b36b0ccfcf7d7a69eb5a34c9ad2de288b1fcd7e6 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -481,13 +481,14 @@ TEST_F(Arm64LiteTranslateRegionTest, IndirectExitPreservesTargetAndFpStatus) {
+           const auto mxcsr = _mm_getcsr();
+           _mm_setcsr(0x1f80);
+           TestingRunGeneratedCode(&state_, host, plain);
++          const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+           _mm_setcsr(mxcsr);
+           EXPECT_EQ(state_.cpu.insn_addr, target);
+           EXPECT_EQ(state_.cpu.x[30], branch == kBlrX30 ? end : (rn == 30 ? target : plain));
+           EXPECT_EQ(state_.cpu.x[17], rn == 17 ? target : plain);
+           EXPECT_EQ(state_.cpu.x[5], 11u);
+           EXPECT_EQ(state_.cpu.x[6], 13u);
+-          EXPECT_EQ(state_.cpu.emulated_fpsr, fp ? 3u : 1u);
++          EXPECT_EQ(fpsr, fp ? 3u : 1u);
+         }
+       }
+     }
+@@ -14658,8 +14659,81 @@ constexpr uint32_t FmlsVec2D(uint8_t rd, uint8_t rn, uint8_t rm) {
+          (static_cast<uint32_t>(rn) << 5) | rd;
+ }
+ 
++// Every FMLA/FMADD S form against the interpreter: results, FPSR, all of
++// FPCR.RMode, FZ and DN, unused lanes and overlapping registers.
++TEST_F(Arm64LiteTranslateRegionTest, FmaSingleMatchesInterpreter) {
++  constexpr uint32_t kMsrFpcrX9 = 0xd51b4409, kMsrFpsrX10 = 0xd51b442a, kMrsX11Fpsr = 0xd53b442b;
++  static const uint32_t msr_fpcr = kMsrFpcrX9, msr_fpsr = kMsrFpsrX10, mrs_fpsr = kMrsX11Fpsr;
++  static const uint32_t kInsns[] = {
++      0x1f010802,  // fmadd s2, s0, s1, s2
++      0x1f018802,  // fmsub s2, s0, s1, s2
++      0x1f210802,  // fnmadd s2, s0, s1, s2
++      0x1f218802,  // fnmsub s2, s0, s1, s2
++      0x1f020021,  // fmadd s1, s1, s2, s0
++      0x5f811802,  // fmla s2, s0, v1.s[2]
++      0x5f815002,  // fmls s2, s0, v1.s[0]
++      0x0e21cc02,  // fmla v2.2s, v0.2s, v1.2s
++      0x0ea1cc02,  // fmls v2.2s, v0.2s, v1.2s
++      0x4e21cc02,  // fmla v2.4s, v0.4s, v1.4s
++      0x4ea1cc02,  // fmls v2.4s, v0.4s, v1.4s
++      0x4e20cc00,  // fmla v0.4s, v0.4s, v0.4s
++      0x4f811002,  // fmla v2.4s, v0.4s, v1.s[0]
++      0x4f815802,  // fmls v2.4s, v0.4s, v1.s[2]
++      0x0fa11802,  // fmla v2.2s, v0.2s, v1.s[3]
++      0x4f811001,  // fmla v1.4s, v0.4s, v1.s[0]
++  };
++  constexpr uint32_t kValues[] = {
++      0x00000000, 0x80000000, 0x3f800000, 0xbf800000, 0x3f800001, 0x00000001, 0x80000001, 0x007fffff,
++      0x00800000, 0x80800000, 0x00800001, 0x3f000000, 0x34000001, 0x7f7fffff, 0xff7fffff, 0x40000000,
++      0x7f800000, 0xff800000, 0x7fc00011, 0xffc000aa, 0x7f800123, 0x19ffff00, 0x1a000080, 0x3f800800,
++  };
++  uint32_t seed = 71;
++  auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
++  auto value = [&] { return (next() >> 30) ? kValues[(next() >> 8) % std::size(kValues)] : next(); };
++  const auto saved = _mm_getcsr();
++  for (uint32_t mode = 0; mode < 16; ++mode) {
++    for (const uint32_t& insn : kInsns) {
++      const uint32_t code[] = {insn};
++      for (int i = 0; i < 150; ++i) {
++        __uint128_t in[3];
++        for (auto& v : in) {
++          for (int lane = 0; lane < 4; ++lane) v = (v << 32) | value();
++        }
++        const uint32_t sticky = next() & 0x0800009fu;
++        __uint128_t result[2];
++        uint64_t fpsr[2];
++        for (int jit = 0; jit < 2; ++jit) {
++          state_.cpu.v[0] = in[0];
++          state_.cpu.v[1] = in[1];
++          state_.cpu.v[2] = in[2];
++          state_.cpu.x[9] = mode << 22;
++          state_.cpu.x[10] = sticky;
++          Interpret(msr_fpcr);
++          Interpret(msr_fpsr);
++          if (jit) {
++            ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++          } else {
++            Interpret(insn);
++          }
++          Interpret(mrs_fpsr);
++          result[jit] = state_.cpu.v[(insn & 31)];
++          fpsr[jit] = state_.cpu.x[11];
++        }
++        if (result[0] != result[1] || fpsr[0] != fpsr[1]) {
++          _mm_setcsr(saved);
++          FAIL() << std::hex << "insn " << insn << " mode " << mode << " lane 0 of n, m, a: "
++                 << uint32_t(in[0]) << " " << uint32_t(in[1]) << " " << uint32_t(in[2])
++                 << " interpreter " << uint32_t(result[0]) << " fpsr " << fpsr[0] << " lite "
++                 << uint32_t(result[1]) << " fpsr " << fpsr[1];
++        }
++      }
++    }
++  }
++  _mm_setcsr(saved);
++  state_.cpu.cached_fpcr = 0;
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, FmaSingleSubnormalOperand) {
+-  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
+   const auto saved = _mm_getcsr();
+   for (bool flush : {false, true}) {
+     state_.cpu.cached_fpcr = flush ? 1u << 24 : 0;
+@@ -14678,7 +14752,6 @@ TEST_F(Arm64LiteTranslateRegionTest, FmaSingleSubnormalOperand) {
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, FmaSingleTinyBeforeRounding) {
+-  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
+   const auto saved = _mm_getcsr();
+   for (bool flush : {false, true}) {
+     state_.cpu.cached_fpcr = flush ? 1u << 24 : 0;
+@@ -14688,10 +14761,11 @@ TEST_F(Arm64LiteTranslateRegionTest, FmaSingleTinyBeforeRounding) {
+     static const uint32_t code[] = {0x1f020c23u};  // fmadd s3, s1, s2, s3
+     _mm_setcsr(flush ? 0x9fc0u : 0x1f80u);
+     const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
++    const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+     _mm_setcsr(saved);
+     ASSERT_TRUE(ok);
+     EXPECT_EQ(state_.cpu.v[3], static_cast<__uint128_t>(flush ? 0u : 0x00800000u));
+-    EXPECT_EQ(state_.cpu.emulated_fpsr, (1u << 27) | (flush ? 8u : 24u));
++    EXPECT_EQ(fpsr, (1u << 27) | (flush ? 8u : 24u));
+   }
+ }
+ 
+@@ -14736,7 +14810,6 @@ TEST_F(Arm64LiteTranslateRegionTest, FmaSingleVectorRoundingAcrossPairs) {
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, FmaSingleVectorIgnoresUnusedNaNs) {
+-  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
+   uint32_t x[]{0x3f800000, 0x40000000, 0x7f800001, 0x7f800001};
+   std::memcpy(&state_.cpu.v[0], x, sizeof(x));
+   const auto saved = _mm_getcsr();
+@@ -14751,7 +14824,6 @@ TEST_F(Arm64LiteTranslateRegionTest, FmaSingleVectorIgnoresUnusedNaNs) {
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, DeferredFmaKeepsRegisterBeforeRename) {
+-  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
+   // FZ forces the deferred helper. The ADD after it changes X0's mapping,
+   // but must read the value held in the previous physical register.
+   static const uint32_t code[] = {
+@@ -31293,7 +31365,6 @@ constexpr uint32_t FdivD(uint8_t rd, uint8_t rn, uint8_t rm) {
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, AdjacentFpAcrossFastAndSlowFma) {
+-  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
+   const auto saved = _mm_getcsr();
+   for (bool flush : {false, true}) {
+     state_.cpu.cached_fpcr = flush ? 1u << 24 : 0;
+@@ -31341,11 +31412,12 @@ TEST_F(Arm64LiteTranslateRegionTest, AdjacentFpObservesNanCorrection) {
+   state_.cpu.v[1] = 0;
+   static const uint32_t code[] = {FdivS(2, 1, 1), FaddS(3, 2, 1)};
+   const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
++  const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+   _mm_setcsr(saved);
+   ASSERT_TRUE(ok);
+   EXPECT_EQ(state_.cpu.v[2], static_cast<__uint128_t>(0x7fc00000u));
+   EXPECT_EQ(state_.cpu.v[3], state_.cpu.v[2]);
+-  EXPECT_NE(state_.cpu.emulated_fpsr & 1u, 0u);
++  EXPECT_NE(fpsr & 1u, 0u);
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, AdjacentScalarNaNFixKeepsPayloadAndFlags) {
+@@ -31373,12 +31445,13 @@ TEST_F(Arm64LiteTranslateRegionTest, AdjacentScalarNaNFixKeepsPayloadAndFlags) {
+     state_.cpu.emulated_fpsr = 1u << 27;
+     _mm_setcsr(0x1f80u);
+     const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
++    const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+     _mm_setcsr(saved);
+     ASSERT_TRUE(ok);
+     EXPECT_EQ(state_.cpu.v[1], static_cast<__uint128_t>(c.output));
+     EXPECT_EQ(state_.cpu.v[4], state_.cpu.v[1]);
+     EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry);
+-    EXPECT_EQ(state_.cpu.emulated_fpsr & ((1u << 27) | 1u), (1u << 27) | c.invalid);
++    EXPECT_EQ(fpsr & ((1u << 27) | 1u), (1u << 27) | c.invalid);
+   }
+ }
+ 
+@@ -36787,8 +36860,7 @@ TEST_F(Arm64LiteTranslateRegionTest, MemsetAarch64_1024ByteZeroFill_Unrolled) {
+ // allow_dispatch=true (runtime/arm64/translator_x86_64.cc), so the backward
+ // b.hi at __memset_aarch64+0x10c becomes a region exit + EmitDirectDispatch
+ // per iteration: each iteration's tail spills mapped guest regs via
+-// StoreMappedRegs(), mirrors MXCSR->FPSR (gated on fp_dirty_), Movq's the
+-// target guest PC into rax, and re-enters the dispatcher; the dispatcher's
++// StoreMappedRegs(), Movq's the target guest PC into rax, and re-enters the dispatcher; the dispatcher's
+ // TranslationCache lookup for the loop-body PC finds the cached region and
+ // jumps right back in.  If anything that path drops — a stale q0/x3/x2
+ // mapping, a CodePool collision, a wrong NZCV save/restore around the
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
+index 796b2f3447c86ab04bfc2a7955567f27847a8d3a..189140bafcb5e1564e932aace2305369534f2bdd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
+@@ -1,6 +1,5 @@
+-// The MXCSR -> FPSR mirror at a lite region's exits: regions whose SIMD/FP
+-// instructions only move data cannot raise an FP exception and skip it; a
+-// region with FP arithmetic keeps it and reports the exception in FPSR.
++// FP exception flags of lite regions: they stay in MXCSR until the guest reads
++// FPSR.
+ 
+ #include "gtest/gtest.h"
+ 
+@@ -11,6 +10,7 @@
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -109,34 +109,35 @@ TEST_F(Arm64LiteFpsrMirrorTest, DataMoveOnlyRegionSkipsMirror) {
+   EXPECT_EQ(state_.cpu.emulated_fpsr, 0u);
+ }
+ 
+-TEST_F(Arm64LiteFpsrMirrorTest, ArithmeticRegionMirrorsExceptionIntoFpsr) {
++// Reading MXCSR costs more than the arithmetic of a short region, so regions
++// leave the exception flags there. The guest must not notice.
++TEST_F(Arm64LiteFpsrMirrorTest, ExceptionReachesMrsFpsr) {
++  constexpr uint32_t kMrsX5Fpsr = 0xd53b4425;
++  constexpr uint32_t kMsrFpsrXzr = 0xd51b443f;
+   static const uint32_t code[] = {kLdrQ0X0, kFdivS0S0S1, kAddX4X4Imm1};
+-  bool has_mirror = false;
++  static const uint32_t mrs = kMrsX5Fpsr, msr = kMsrFpsrXzr;
++  bool has_mirror = true;
+   HostCode host_code = Translate(code, &has_mirror);
+-  EXPECT_TRUE(has_mirror);
++  EXPECT_FALSE(has_mirror);
+ 
+   alignas(16) static float src[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+   state_.cpu.x[0] = ToGuestAddr(src);
+   memset(&state_.cpu.v[1], 0, sizeof(state_.cpu.v[1]));  // s1 = +0.0
+   state_.cpu.emulated_fpsr = 0;
+-  Run(host_code, ToGuestAddr(&code[3]), 0);
+-
+-  EXPECT_EQ(state_.cpu.emulated_fpsr & kFpsrDzc, kFpsrDzc);
+-}
+-
+-TEST_F(Arm64LiteFpsrMirrorTest, DataMoveBeforeArithmeticKeepsMirror) {
+-  static const uint32_t code[] = {kLdrQ0X0, kStrQ0X1, kFdivS0S0S1};
+-  bool has_mirror = false;
+-  Translate(code, &has_mirror);
+-  EXPECT_TRUE(has_mirror);
+-}
+-
+-TEST_F(Arm64LiteFpsrMirrorTest, ConversionIsNotTreatedAsDataMove) {
+-  constexpr uint32_t kScvtfD1X2 = 0x9e620041;  // scvtf d1, x2
+-  static const uint32_t code[] = {kFmovD1X2, kScvtfD1X2};
+-  bool has_mirror = false;
+-  Translate(code, &has_mirror);
+-  EXPECT_TRUE(has_mirror);
++  _mm_setcsr(_mm_getcsr() & ~kMxcsrFlags);
++  TestingRunGeneratedCode(&state_, host_code, ToGuestAddr(&code[3]));
++
++  auto interpret = [&](const uint32_t& insn) {
++    state_.cpu.insn_addr = ToGuestAddr(&insn);
++    InterpretInsn(&state_);
++  };
++  interpret(mrs);
++  EXPECT_EQ(state_.cpu.x[5], kFpsrDzc);
++  interpret(mrs);  // Sticky.
++  EXPECT_EQ(state_.cpu.x[5], kFpsrDzc);
++  interpret(msr);
++  interpret(mrs);
++  EXPECT_EQ(state_.cpu.x[5], 0u);
+ }
+ 
+ }  // namespace
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+index b0345c97b21d2a57cf00dfff32cedcdd038f9f9d..b172fe5296c49f6c82ad455aad981bef2d00c49b 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+@@ -242,9 +242,10 @@ TEST_F(Arm64LiteLoopTest, FpExceptionOfEarlierIterationReachesFpsrAtSideExit) {
+   state_.cpu.emulated_fpsr = 0;
+   _mm_setcsr(_mm_getcsr() & ~kMxcsrFlags);
+   RunOnce(host_code, ToGuestAddr(code) + sizeof(code));
++  const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+   _mm_setcsr(_mm_getcsr() & ~kMxcsrFlags);
+   EXPECT_EQ(state_.cpu.x[4], 0u);
+-  EXPECT_NE(state_.cpu.emulated_fpsr & kFpsrDzc, 0u);
++  EXPECT_NE(fpsr & kFpsrDzc, 0u);
+ }
+ 
+ TEST_F(Arm64LiteLoopTest, LoopUnderRegisterPressureSpillsCorrectly) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index f0cd428cbad0e675837d01291f414e615baae6d9..89ef18b84a0bafd4163fb597b6b1d3a47057f3e7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -17,11 +17,14 @@
+ #include "lite_translator.h"
+ 
+ #include <cstddef>
++#include <cstdint>
++#include <utility>
+ 
+ #include "berberis/base/checks.h"
+ #include "berberis/base/macros.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime_primitives/platform.h"
+ 
+ namespace berberis {
+ 
+@@ -32,60 +35,6 @@ using Condition = LiteTranslator::Condition;
+ // Region exit methods.
+ //
+ 
+-// Capture host MXCSR cumulative exception bits and OR-mirror them into
+-// emulated_fpsr at ARM FPSR bit positions, before exiting the JIT region.
+-//
+-// Why at region exit, not per FP op: the System V x86_64 ABI treats MXCSR
+-// exception bits 0-5 as caller-saved status flags, so the C++ runtime in the
+-// dispatch path (berberis_HandleInterpret, InterpretBatch, ...) is permitted
+-// to clobber them. A lazy mirror in the interpreter MRS-FPSR handler reads
+-// MXCSR after that C++ has already run and may have wiped the bits set by
+-// JIT-emitted DIVSS/MULSS/SQRTSS/etc. Capturing here, while still in JIT
+-// context, preserves the cumulative state for the interpreter to read out
+-// of emulated_fpsr.
+-//
+-//   MXCSR[0] IE (invalid)   -> FPSR[0] IOC
+-//   MXCSR[1] DE is raised for an input processed without DAZ, the
+-//   opposite of Arm IDC (an input flushed under FPCR.FZ). Do not
+-//   report it. The software FMA path records IDC before the operation.
+-//   MXCSR[2] ZE (div-zero)  -> FPSR[1] DZC
+-//   MXCSR[3] OE (overflow)  -> FPSR[2] OFC
+-//   MXCSR[4] UE (underflow) -> FPSR[3] UFC
+-//   MXCSR[5] PE (inexact)   -> FPSR[4] IXC
+-//
+-// (ARM ARM C5.2.8 / Intel SDM 11.6.6.)
+-//
+-// The translated code below uses rax/rdx as scratches (caller-saved at the
+-// region boundary) and a 4-byte slot at [rsp] inside the JIT region's
+-// kFrameSizeAtTranslatedCode-byte frame (already reserved by
+-// berberis_RunGeneratedCode).
+-void LiteTranslator::EmitMxcsrToFpsrMirror() {
+-  // skip mirror entirely if no SIMD/FP op was emitted in
+-  // the region: MXCSR cannot have been dirtied by this region, so the mirror
+-  // would only OR in already-stale bits (which are no-ops) at significant
+-  // host cost. Integer-only hot loops like CdEntryMapZip32::AddToMap probe
+-  // hit 9+ region exits per iteration; this elides the ~12-insn mirror per
+-  // exit. Correctness: any earlier region's MXCSR bits were already mirrored
+-  // into emulated_fpsr at *its* exit, and the dispatch-loop C++ between
+-  // regions can only clear MXCSR exception bits (caller-saved per SysV
+-  // x86_64 ABI 3.2.1), not set them.
+-  if (!fp_dirty_) {
+-    return;
+-  }
+-  // stmxcsr [rsp]
+-  as_.Stmxcsr({.base = as_.rsp, .disp = 0});
+-  // Keep IE in bit 0 and shift ZE, OE, UE and PE down by one.
+-  as_.Movzxbl(as_.rax, {.base = as_.rsp, .disp = 0});
+-  as_.Movl(as_.rdx, as_.rax);
+-  as_.Andl(as_.rdx, int32_t{1});
+-  as_.Shrl(as_.rax, int8_t{1});
+-  as_.Andl(as_.rax, int32_t{0x1e});
+-  as_.Orl(as_.rdx, as_.rax);
+-  // or [rbp + offsetof(cpu.emulated_fpsr)], edx
+-  int32_t fpsr_off = offsetof(ThreadState, cpu.emulated_fpsr);
+-  as_.Orl({.base = as_.rbp, .disp = fpsr_off}, as_.rdx);
+-}
+-
+ // Process two S lanes at a time as exact binary64 products. Both pairs
+ // are checked before narrowing: a single exceptional lane takes the slow
+ // path with all inputs (even an aliased multiplier) still intact.
+@@ -183,6 +132,10 @@ void LiteTranslator::EmitFmaVectorSingle(uint32_t args) {
+ // implementation before modifying any input. Zero from exact cancellation
+ // needs no adjustment (including the sign under directed rounding).
+ void LiteTranslator::EmitFmaSingle(uint32_t args) {
++  if (host_platform::kHasFMA) {
++    EmitFmaSingleHost(args);
++    return;
++  }
+   const unsigned size = (args >> 24) & 3;
+   const bool negate_addend = args & (1u << 21);
+   if (size != 0) {
+@@ -266,6 +219,160 @@ void LiteTranslator::EmitFmaSingle(uint32_t args) {
+   as_.Bind(resume);
+ }
+ 
++namespace {
++
++// 2 * bits - 1 - 2 * FLT_MIN is at most kFmaPlainMax for a normal result above FLT_MIN or an
++// infinity, and kFmaZero for a zero. The vector test has only a signed compare: flip the top bit.
++constexpr uint32_t kFmaBias = 2 * 0x0080'0000u + 1;
++constexpr uint32_t kFmaPlainMax = 2 * 0x7f80'0000u - kFmaBias;
++constexpr uint32_t kFmaZero = 0u - kFmaBias;
++constexpr uint32_t kFmaVectorBias = 0x8000'0000u - kFmaBias;
++constexpr uint32_t kFmaVectorMax = kFmaPlainMax ^ 0x8000'0000u;
++alignas(16) constexpr uint32_t kFmaVectorTest[] = {
++    kFmaVectorBias, kFmaVectorBias, kFmaVectorBias, kFmaVectorBias,
++    kFmaVectorMax,  kFmaVectorMax,  kFmaVectorMax,  kFmaVectorMax};
++
++}  // namespace
++
++// FMA3 rounds once, in the mode MXCSR takes from FPCR.RMode, so its result and flags are Arm's
++// except when the result is
++// - a NaN: Arm chooses and signs NaNs differently, and signals Inf * 0 + QNaN;
++// - nonzero and at most the smallest normal: Arm detects tininess before rounding, x86 after it.
++// Those leave for the helper, before anything the instruction reads has changed. The trial has
++// raised only flags that Arm raises as well. FPCR.FZ is the helper's too: it records IDC and
++// flushes before rounding. One comparison finds the special results; it also finds zeros, which
++// are right as they are, so the out-of-line code sends those back.
++void LiteTranslator::EmitFmaSingleHost(uint32_t args) {
++  const unsigned rd = args & 31;
++  const unsigned rn = (args >> 5) & 31;
++  const unsigned rm = (args >> 10) & 31;
++  const unsigned ra = (args >> 15) & 31;
++  const bool subtract = args & (1u << 20);
++  const bool negate_addend = args & (1u << 21);
++  const unsigned lane = (args >> 22) & 3;
++  const unsigned size = (args >> 24) & 3;
++  const bool indexed = args & (1u << 26);
++  const bool scalar = size == 0;
++  const unsigned bytes = scalar ? 4 : size * 8;
++
++  auto a = AllocTempSimdReg();
++  auto n = AllocTempSimdReg();
++  auto m = AllocTempSimdReg();
++  auto t = scalar ? no_simd_register : AllocTempSimdReg();
++  if (!success()) return;
++
++  // At most one source can still be in the register the previous instruction left it in. The
++  // addend keeps its upper lanes, so there they have to be zero. A wider Vn or Vm would only
++  // matter for .2S, whose unused lanes must not raise flags.
++  const unsigned source_bytes = scalar ? 16 : bytes;
++  auto* forwarded = CanForwardFp(ra, bytes)                              ? &a
++                    : CanForwardFp(rn, source_bytes)                     ? &n
++                    : !indexed && lane == 0 && CanForwardFp(rm, source_bytes) ? &m
++                                                                         : nullptr;
++  if (forwarded != nullptr) {
++    const auto value = ForwardedFp();
++    // Rename the temporaries instead of copying when one of them has it.
++    auto* holder = value == a ? &a : value == n ? &n : value == m ? &m : value == t ? &t : nullptr;
++    if (holder != nullptr) {
++      std::swap(*holder, *forwarded);
++    } else {
++      as_.Movaps(*forwarded, value);
++    }
++  }
++
++  auto* suspect = as_.MakeLabel();
++  auto* helper = as_.MakeLabel();
++  auto* store = as_.MakeLabel();
++  auto* resume = as_.MakeLabel();
++  const int32_t fz_byte = offsetof(ThreadState, cpu.cached_fpcr) + 3;
++  as_.Testb({.base = as_.rbp, .disp = fz_byte}, int8_t{1});
++  as_.Jcc(Condition::kNotZero, *helper);
++
++  auto load = [&](SimdRegister dst, unsigned v, unsigned offset, unsigned width) {
++    const Assembler::Operand from{.base = as_.rbp,
++                                  .disp = VRegOffset(v) + static_cast<int32_t>(offset)};
++    if (width == 4) {
++      as_.Movss(dst, from);
++    } else if (width == 8) {
++      as_.Movsd(dst, from);
++    } else {
++      as_.Movdqu(dst, from);
++    }
++  };
++  if (forwarded != &a) load(a, ra, 0, bytes);
++  if (forwarded != &n) load(n, rn, 0, bytes);
++  if (indexed) {
++    // The lanes above .2S stay zero.
++    load(m, rm, lane * 4, 4);
++    as_.Pshufd(m, m, static_cast<int8_t>(bytes == 16 ? 0b00'00'00'00 : 0b01'01'00'00));
++  } else if (forwarded != &m) {
++    load(m, rm, lane * 4, bytes);
++  }
++  if (scalar) {
++    if (!subtract && !negate_addend) {
++      as_.Vfmadd231ss(a, n, m);
++    } else if (!negate_addend) {
++      as_.Vfnmadd231ss(a, n, m);
++    } else if (subtract) {
++      as_.Vfnmsub231ss(a, n, m);
++    } else {
++      as_.Vfmsub231ss(a, n, m);
++    }
++    as_.Movd(as_.rax, a);
++    as_.Leal(as_.rax,
++             {.base = as_.rax,
++              .index = as_.rax,
++              .scale = Assembler::kTimesOne,
++              .disp = static_cast<int32_t>(0u - kFmaBias)});
++    as_.Cmpl(as_.rax, static_cast<int32_t>(kFmaPlainMax));
++    as_.Jcc(Condition::kAbove, *suspect);
++  } else {
++    if (subtract) {
++      as_.Vfnmadd231ps(a, n, m);
++      // 0 - 0 * 0 is -0 when rounding down.
++      if (bytes == 8) MaskLow64(a);
++    } else {
++      as_.Vfmadd231ps(a, n, m);
++    }
++    as_.Movaps(t, a);
++    as_.Paddd(t, t);
++    as_.Movq(as_.rax, reinterpret_cast<int64_t>(kFmaVectorTest));
++    as_.Paddd(t, {.base = as_.rax});
++    as_.Pcmpgtd(t, {.base = as_.rax, .disp = 16});
++    as_.Movmskps(as_.rax, t);
++    as_.Testl(as_.rax, bytes == 16 ? int32_t{0b1111} : int32_t{0b0011});
++    as_.Jcc(Condition::kNotZero, *suspect);
++  }
++  as_.Bind(store);
++  fma_slow_paths_.push_back({helper, resume, args, CaptureCallerSavedRegs()});
++  auto& path = fma_slow_paths_.back();
++  path.suspect = suspect;
++  path.store = store;
++  path.result = a;
++  path.scratch = n;
++  path.zero = m;
++  path.special = t;
++  StoreFpResult(rd, a, bytes, fma_slow_paths_.size());
++  as_.Bind(resume);
++}
++
++// Out-of-line part of EmitFmaSingleHost: go back if the special results were only zeros.
++void LiteTranslator::EmitFmaSuspect(const FmaSlowPath& path) {
++  as_.Bind(path.suspect);
++  if (path.special == no_simd_register) {
++    as_.Cmpl(as_.rax, static_cast<int32_t>(kFmaZero));
++  } else {
++    as_.Movaps(path.scratch, path.result);
++    as_.Paddd(path.scratch, path.scratch);
++    as_.Pxor(path.zero, path.zero);
++    as_.Pcmpeqd(path.scratch, path.zero);
++    as_.Pandn(path.scratch, path.special);
++    as_.Movmskps(as_.rax, path.scratch);
++    as_.Testl(as_.rax, ((path.args >> 24) & 3) == 2 ? int32_t{0b1111} : int32_t{0b0011});
++  }
++  as_.Jcc(Condition::kEqual, *path.store);
++}
++
+ // A later instruction may promote a different temporary to the same guest
+ // register. Record the physical caller-saved registers at the FMA, including
+ // read-only inputs, before deferring the helper call to the end of the region.
+@@ -295,25 +402,21 @@ void LiteTranslator::CallFpHelper(void (*helper)(ThreadState*, uint32_t),
+   for (auto reg : kAllocatableRegisters<Register>) {
+     if (saved.test(reg.GetPhysicalIndex())) as_.Push(reg);
+   }
+-  // RSP is aligned for a SysV call at JIT entry. The mirror writes to
+-  // [rsp], so keep a scratch slot below all spills, even with an even count.
+-  const int32_t scratch = (saved.count() & 1) ? 8 : (fp_dirty_ && saved.any() ? 16 : 0);
+-  if (scratch != 0) as_.Subq(as_.rsp, scratch);
+-  EmitMxcsrToFpsrMirror();
++  // RSP is aligned for a SysV call at JIT entry.
++  const int32_t padding = (saved.count() & 1) ? 8 : 0;
++  if (padding != 0) as_.Subq(as_.rsp, padding);
+   as_.Movq(as_.rdi, as_.rbp);
+   as_.Movl(as_.rsi, static_cast<int32_t>(args));
+   as_.Call(reinterpret_cast<const void*>(helper));
+-  if (scratch != 0) as_.Addq(as_.rsp, scratch);
++  if (padding != 0) as_.Addq(as_.rsp, padding);
+   for (unsigned i = GpRegAllocator::kNumRegister; i-- > 0;) {
+     const auto reg = kAllocatableRegisters<Register>[i];
+     if (saved.test(reg.GetPhysicalIndex())) as_.Pop(reg);
+   }
+-  MarkFpDirty();
+ }
+ 
+ void LiteTranslator::ExitGeneratedCode(GuestAddr target) {
+   StoreMappedRegs();
+-  EmitMxcsrToFpsrMirror();
+   as_.Movq(as_.rax, target);
+   EmitExitGeneratedCode(&as_, as_.rax);
+ }
+@@ -328,34 +431,29 @@ void LiteTranslator::Svc(uint16_t imm) {
+   //
+   // RunGuestSyscall reads and writes the guest register file in ThreadState
+   // directly (x8 = number, x0-x5 = args, x0 = result) and may run a guest
+-  // signal handler, so flush the mapped guest registers and mirror the FP
+-  // status first, exactly as a region exit does. EmitSyscall then stamps
++  // signal handler, so flush the mapped guest registers first, exactly as a
++  // region exit does. EmitSyscall then stamps
+   // insn_addr, calls RunGuestSyscall, and direct-dispatches to pc+4, so this
+   // ends the region (like Branch). It does NOT exit to the SVC's own PC, which
+   // is what made an earlier attempt loop forever.
+   StoreMappedRegs();
+-  EmitMxcsrToFpsrMirror();
+   is_region_end_reached_ = true;
+   EmitSyscall(&as_, GetInsnAddr());
+ }
+ 
+ void LiteTranslator::EmitRecoveryExits() {
+-  // Later instructions can rename guest registers or change the FP state.
+-  // Emit each exit using the mappings and FP state captured at that instruction.
+-  bool fp_dirty = fp_dirty_;
++  // Later instructions can rename guest registers.
++  // Emit each exit using the mappings captured at that instruction.
+   for (const auto& exit : recovery_exits_) {
+     as_.Bind(exit.label);
+     StoreMappedRegs(exit.modified);
+-    fp_dirty_ = exit.fp_dirty;
+-    EmitMxcsrToFpsrMirror();
+-    if (exit.interpret) {
++      if (exit.interpret) {
+       EmitInterpretInsn(&as_, exit.pc);
+     } else {
+       as_.Movq(as_.rax, exit.pc);
+       EmitExitGeneratedCode(&as_, as_.rax);
+     }
+   }
+-  fp_dirty_ = fp_dirty;
+   recovery_exits_.clear();
+   for (const auto& fix : nan_sign_fixes_) {
+     as_.Bind(fix.label);
+@@ -379,6 +477,7 @@ void LiteTranslator::EmitRecoveryExits() {
+   }
+   nan_sign_fixes_.clear();
+   for (const auto& path : fma_slow_paths_) {
++    if (path.suspect != nullptr) EmitFmaSuspect(path);
+     as_.Bind(path.entry);
+     CallFmaSingle(path.args, path.saved);
+     if (path.reload != no_simd_register) LoadVReg(path.reload, path.args & 31);
+@@ -415,7 +514,7 @@ void LiteTranslator::FpNaNGuardSources(std::initializer_list<uint8_t> srcs,
+   Assembler::Label* exit = as_.MakeLabel();
+   as_.Jcc(Assembler::Condition::kNotZero, *exit);
+   recovery_exits_.push_back(
+-      {exit, GetInsnAddr(), CaptureModifiedRegs(), fp_dirty_, /*interpret=*/true});
++      {exit, GetInsnAddr(), CaptureModifiedRegs(), /*interpret=*/true});
+   FreeTempRegs();
+ }
+ 
+@@ -469,9 +568,9 @@ void LiteTranslator::FpNaNGuardResult(uint8_t rd, bool is_double) {
+ 
+ void LiteTranslator::ExitRegion(GuestAddr target) {
+   StoreMappedRegs();
+-  EmitMxcsrToFpsrMirror();
+   if (params_.allow_dispatch) {
+-    EmitDirectDispatch(&as_, target, /* check_pending_signals */ true);
++    // Every loop has a backward or an indirect transfer, so checking those is enough.
++    EmitDirectDispatch(&as_, target, /* check_pending_signals */ target <= GetInsnAddr());
+   } else {
+     as_.Movq(as_.rax, target);
+     EmitExitGeneratedCode(&as_, as_.rax);
+@@ -495,7 +594,6 @@ void LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
+       gp_maintainer_.NoticeModified(i);
+     }
+   }
+-  fp_dirty_ = state.fp_dirty;
+   loop_head_ = as_.MakeLabel();
+   as_.Bind(loop_head_);
+ }
+@@ -517,13 +615,6 @@ void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
+ 
+ void LiteTranslator::ExitRegionIndirect(Register target) {
+   StoreMappedRegs();
+-  // Only the branch target is live after writeback. Keep it in a register
+-  // across the mirror, which uses RAX, RCX, RDX and the existing [rsp] slot.
+-  if (fp_dirty_ && (target == as_.rax || target == as_.rcx || target == as_.rdx)) {
+-    as_.Movq(as_.rsi, target);
+-    target = as_.rsi;
+-  }
+-  EmitMxcsrToFpsrMirror();
+   // Dispatch copies the guest PC to RAX and can reuse target for the lookup.
+   if (params_.allow_dispatch) {
+     EmitIndirectDispatch(&as_, target);
+@@ -549,8 +640,19 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+   // satisfied. EmitJumpIfCondNotMet tests cpu.flags in memory directly.
+   EmitJumpIfCondNotMet(cond, *cont);
+ 
++  // Both paths leave with the flags in EFLAGS, if that is where they are.
++  Nzcv fall_through = nzcv_;
++  if (IsFpNzcv()) {
++    nzcv_.outcomes &= FpOutcomes(cond);
++    fall_through.outcomes &= static_cast<uint8_t>(~FpOutcomes(cond));
++  }
++
+   // forward branch extension with back-edge detection
+   GuestAddr target = GetInsnAddr() + offset;
++  if (HasHostNzcv() && !(target == start_pc_ && IsNzcvDeadAt(target))) {
++    StoreHostNzcv();
++  }
++  nzcv_ = {};
+   if (offset <= 0) {
+     // Backward branch (or self-loop): end region to prevent infinite loops.
+     is_region_end_reached_ = true;
+@@ -559,7 +661,10 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+   ExitRegionOrLoop(target);
+   // Fall-through: continue translating if forward branch (is_region_end_reached_ not set).
+   as_.Bind(cont);
++  nzcv_ = fall_through;
+   if (is_region_end_reached_) {
++    if (HasHostNzcv()) StoreHostNzcv();
++    nzcv_ = {};
+     ExitRegion(GetInsnAddr() + 4);
+   }
+ }
+@@ -574,14 +679,11 @@ void LiteTranslator::ConditionalCompare(bool is_neg, bool is_64bit, Register rn,
+   // We need to evaluate the condition from the current flags, then either
+   // do a CMP/CMN (updating flags) or set flags to the nzcv immediate.
+ 
+-  int32_t flags_offset = offsetof(ThreadState, cpu.flags);
+-
+   Assembler::Label* cond_false = as_.MakeLabel();
+   Assembler::Label* done = as_.MakeLabel();
+ 
+-  // Evaluate condition — jump to cond_false if NOT met. Tests cpu.flags in
+-  // memory directly (shared with BranchCond / CSEL); flags_offset is still
+-  // used below to write the immediate-nzcv result on the false path.
++  // Evaluate condition — jump to cond_false if NOT met (shared with
++  // BranchCond / CSEL).
+   EmitJumpIfCondNotMet(cond, *cond_false);
+ 
+   // Condition is true: perform CMP (is_neg=false) or CMN (is_neg=true).
+@@ -610,24 +712,13 @@ void LiteTranslator::ConditionalCompare(bool is_neg, bool is_64bit, Register rn,
+       as_.Cmpl(rn, rm);
+     }
+   }
+-  // Store the resulting x86 flags as ARM64 NZCV.
+-  EmitStoreArmNZCV(/*is_sub=*/!is_neg);
+   as_.Jmp(*done);
+ 
+-  // Condition is false: set NZCV to the immediate value.
++  // Condition is false: set NZCV to the immediate value. Either way the
++  // result is in EFLAGS.
+   as_.Bind(cond_false);
+-  {
+-    // ARM64 nzcv immediate: bit3=N, bit2=Z, bit1=C, bit0=V
+-    // Map to x86_64 flag positions: N=bit15, Z=bit14, C=bit8, V=bit0
+-    uint16_t flags_val = 0;
+-    if (nzcv & 0x8) flags_val |= CPUState::kFlagNegative;
+-    if (nzcv & 0x4) flags_val |= CPUState::kFlagZero;
+-    if (nzcv & 0x2) flags_val |= CPUState::kFlagCarry;
+-    if (nzcv & 0x1) flags_val |= CPUState::kFlagOverflow;
+-    Register imm_reg = AllocTempReg();
+-    as_.Movl(imm_reg, static_cast<int32_t>(flags_val));
+-    as_.Movw({.base = Assembler::rbp, .disp = flags_offset}, imm_reg);
+-  }
++  SetHostNzcv(is_neg ? NzcvKind::kAdd : NzcvKind::kSub);
++  EmitSetHostNzcv(nzcv);
+   as_.Bind(done);
+ }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 448fb4c15151cae0ad3198d7ceac851a4e35207a..ef9980a863e1de8c54d3001c57e6ed837f65bbe3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -18,6 +18,7 @@
+ #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
+ 
+ #include <array>
++#include <cstring>
+ #include <bitset>
+ #include <cstddef>
+ #include <cstdint>
+@@ -63,17 +64,7 @@ class LiteTranslator {
+         pc_(pc),
+         start_pc_(pc),
+         params_(params),
+-        is_region_end_reached_(false),
+-        // track whether any SIMD/FP register was allocated.
+-        // If not, this region can't have dirtied MXCSR exception bits, so the
+-        // MXCSR -> FPSR mirror at region exit can be elided. Integer-only hot
+-        // loops (e.g. bionic linker CdEntryMapZip32::AddToMap hash probe) hit
+-        // 9+ region exits per iteration; eliding the 12-x86-insn mirror saves
+-        // ~100 host insns per iteration there. Instructions that only move
+-        // SIMD/FP data (NonRaisingSimdScope) don't count, so a region of
+-        // integer work plus vector loads, stores and permutes elides it too.
+-        fp_dirty_(false)
+-        {}
++        is_region_end_reached_(false) {}
+ 
+   //
+   // Guest state getters/setters.
+@@ -211,10 +202,10 @@ class LiteTranslator {
+   // line, after the region's last exit (EmitRecoveryExits), so the fault-free
+   // path falls through the access instead of jumping over an inline stub after
+   // every load and store. The stub flushes the mapped registers modified so
+-  // far and mirrors MXCSR if FP work happened so far: exactly what an inline
+-  // ExitGeneratedCode(GetInsnAddr()) at this point would emit.
++  // far: exactly what an inline ExitGeneratedCode(GetInsnAddr()) at this point
++  // would emit.
+   void AddRecoveryExit(AssemblerBase::Label* recovery_label) {
+-    recovery_exits_.push_back({recovery_label, GetInsnAddr(), CaptureModifiedRegs(), fp_dirty_});
++    recovery_exits_.push_back({recovery_label, GetInsnAddr(), CaptureModifiedRegs()});
+   }
+ 
+   // Emits the stubs AddRecoveryExit deferred. Call once, after the region's
+@@ -234,11 +225,8 @@ class LiteTranslator {
+   void FpNaNGuardSources(std::initializer_list<uint8_t> srcs, bool is_double, int lanes);
+   void FpNaNGuardResult(uint8_t rd, bool is_double);
+ 
+-  // Mirror host MXCSR cumulative exception bits into emulated_fpsr at ARM FPSR
+-  // positions. Called from every region-exit path: System V x86_64 ABI lets
+-  // C++ runtime callees clobber MXCSR exception bits, so the capture must
+-  // happen here in JIT context, not in the interpreter MRS-FPSR handler.
+-  void EmitMxcsrToFpsrMirror();
++  // FP exception flags stay in MXCSR, whose flags are as sticky as those of
++  // FPSR. Whoever reads FPSR merges them (GetHostFpsrFlags).
+ 
+   //
+   // Instruction implementations.
+@@ -290,6 +278,8 @@ class LiteTranslator {
+     AdvSimdScalarPairwiseLowering(args);
+   }
+ 
++  // guest flags kept in EFLAGS between instructions (see lite_translator_nzcv.inc).
++#include "lite_translator_nzcv.inc"
+   // integer data-processing, branches, scalar load/store, system handlers (see lite_translator_integer_ctrl.inc).
+ #include "lite_translator_integer_ctrl.inc"
+   // SIMD complex-FP / dot-product / modified-immediate / SIMD load-store handlers (see lite_translator_simd_fp_misc.inc).
+@@ -341,8 +331,8 @@ class LiteTranslator {
+   //  - every iteration checks pending signals and exits through dispatch when
+   //    one is pending, as every region exit does;
+   //  - the loop head sees the register state the back-edge leaves. A first
+-  //    pass records the region's final guest-register mappings, modified set
+-  //    and fp_dirty_; the looping pass maps and loads all those registers
++  //    pass records the region's final guest-register mappings and modified
++  //    set; the looping pass maps and loads all those registers
+   //    before the head and marks the modified ones, so no lazy first-use load
+   //    re-reads stale ThreadState in a later iteration, and every exit and
+   //    recovery stub stores what any iteration may have changed. A back-edge
+@@ -350,7 +340,6 @@ class LiteTranslator {
+   struct LoopEntryState {
+     std::bitset<kNumGuestRegs> mapped;
+     std::bitset<kNumGuestRegs> modified;
+-    bool fp_dirty = false;
+   };
+ 
+   [[nodiscard]] bool saw_self_back_edge() const { return saw_self_back_edge_; }
+@@ -361,7 +350,6 @@ class LiteTranslator {
+       state.mapped[i] = gp_maintainer_.IsMapped(i);
+     }
+     state.modified = ModifiedMappedRegs();
+-    state.fp_dirty = fp_dirty_;
+     return state;
+   }
+ 
+@@ -460,12 +448,6 @@ class LiteTranslator {
+   }
+ 
+   SimdRegister AllocTempSimdReg() {
+-    // any SIMD/FP work in the region marks MXCSR as
+-    // possibly-dirty so the mirror at region exit isn't elided, except in an
+-    // instruction that only moves data (see NonRaisingSimdScope).
+-    if (!in_non_raising_simd_insn_) {
+-      fp_dirty_ = true;
+-    }
+     if (auto reg_option = simd_allocator_.AllocTemp()) {
+       return reg_option.value();
+     }
+@@ -509,14 +491,21 @@ class LiteTranslator {
+   // host destinations, never the guest operands (in particular for FSUB).
+   void LoadFpBinary(SimdRegister& n, SimdRegister& m, unsigned rn, unsigned rm, unsigned bytes) {
+     SimdRegister reused = no_simd_register;
+-    if (CanForwardFp(rn, bytes)) {
++    auto adopt = [&](SimdRegister& role, SimdRegister& other) {
+       reused = ForwardedFp();
+-      if (reused == m) std::swap(n, m);
++      if (reused == other) {
++        std::swap(role, other);
++      } else if (reused != role) {
++        // The previous instruction had more temporaries than this one.
++        as_.Movaps(role, reused);
++        reused = role;
++      }
++    };
++    if (CanForwardFp(rn, bytes)) {
++      adopt(n, m);
+     } else if (CanForwardFp(rm, bytes)) {
+-      reused = ForwardedFp();
+-      if (reused == n) std::swap(n, m);
++      adopt(m, n);
+     }
+-    if (reused != no_simd_register) CHECK(reused == n || reused == m);
+     auto load = [&](SimdRegister dst, unsigned v) {
+       if (dst == reused) return;
+       if (bytes == 4)
+@@ -661,6 +650,7 @@ class LiteTranslator {
+   }
+ 
+   void EmitFmaSingle(uint32_t args);
++  void EmitFmaSingleHost(uint32_t args);
+   void EmitFmaVectorSingle(uint32_t args);
+   using CallerSavedRegs = std::bitset<16>;
+   CallerSavedRegs CaptureCallerSavedRegs();
+@@ -668,36 +658,6 @@ class LiteTranslator {
+   void EmitFpEstimate(uint32_t args);
+   void CallFpHelper(void (*helper)(ThreadState*, uint32_t), uint32_t args, CallerSavedRegs saved);
+ 
+-  // A host helper may perform FP arithmetic without allocating an XMM register.
+-  void MarkFpDirty() { fp_dirty_ = true; }
+-
+-  // Wraps the translation of an instruction whose host lowering only moves
+-  // data: SIMD/FP loads and stores, lane and register moves, immediates,
+-  // permutes, EXT and TBL. None of the x86 instructions these emit (moves,
+-  // inserts and extracts, shuffles, integer packs/compares/logic) can set an
+-  // MXCSR exception flag, so their temp SIMD registers leave the region's
+-  // FP-dirty bit alone. A region that does nothing else keeps the
+-  // MXCSR -> FPSR mirror elided, like an integer-only region. Instructions
+-  // that can raise (FP arithmetic, compares, conversions, rounding) must not
+-  // use this scope.
+-  class NonRaisingSimdScope {
+-   public:
+-    // `active` false makes the scope a no-op, for handlers where only some
+-    // encodings just move data.
+-    explicit NonRaisingSimdScope(LiteTranslator* translator, bool active = true)
+-        : translator_(translator), saved_(translator->in_non_raising_simd_insn_) {
+-      translator_->in_non_raising_simd_insn_ = saved_ || active;
+-    }
+-    ~NonRaisingSimdScope() { translator_->in_non_raising_simd_insn_ = saved_; }
+-    NonRaisingSimdScope(const NonRaisingSimdScope&) = delete;
+-    NonRaisingSimdScope& operator=(const NonRaisingSimdScope&) = delete;
+-
+-   private:
+-    LiteTranslator* translator_;
+-    bool saved_;
+-  };
+-  bool fp_dirty() const { return fp_dirty_; }
+-
+  private:
+   // Helper: extract ARM64 NZCV flags from x86_64 EFLAGS after ADD/SUB.
+   //
+@@ -735,6 +695,10 @@ class LiteTranslator {
+   // the tested bit, so the Jcc polarity mirrors the previous Btl-on-register
+   // form exactly.
+   void EmitJumpIfCondNotMet(Decoder::Condition cond, const Assembler::Label& not_met) {
++    if (HasHostNzcv()) {
++      EmitJumpIfHostCondNotMet(cond, not_met);
++      return;
++    }
+     const int32_t f = offsetof(ThreadState, cpu.flags);
+     // (N xor V) in CF, then jump to not_met with the given polarity. Used by
+     // the signed comparisons; needs flags in a scratch for the XOR.
+@@ -822,45 +786,8 @@ class LiteTranslator {
+     }
+   }
+ 
+-  // emit ARM FP-compare NZCV from x86 UCOMIS flags.
+-  //
+-  // UCOMISS/UCOMISD set ZF/PF/CF and leave SF/OF untouched, so the integer
+-  // EmitStoreArmNZCV path (which copies SF into ARM N and OF into ARM V)
+-  // produced random N and V.  Map the four ordered outcomes by jump-table:
+-  //   x86 ZF PF CF   ARM NZCV (bit15 N, bit14 Z, bit8 C, bit0 V)   value
+-  //   gt:  0 0 0  -> 0 0 1 0                                       0x0100
+-  //   lt:  0 0 1  -> 1 0 0 0                                       0x8000
+-  //   eq:  1 0 0  -> 0 1 1 0                                       0x4100
+-  //   uo:  1 1 1  -> 0 0 1 1                                       0x0101
+-  // The Movl-imm sequence below preserves EFLAGS (MOV doesn't touch them),
+-  // so the Jcc reads UCOMISS's flags directly.
+-  void EmitStoreArmFpNZCV() {
+-    Assembler::Label* uo_label = as_.MakeLabel();
+-    Assembler::Label* eq_label = as_.MakeLabel();
+-    Assembler::Label* lt_label = as_.MakeLabel();
+-    Assembler::Label* done = as_.MakeLabel();
+-
+-    as_.Movl(Assembler::rax, static_cast<int32_t>(kFlagsFpGreater));  // gt (default)
+-    as_.Jcc(Condition::kParityEven, *uo_label);  // PF=1 -> unordered (NaN)
+-    as_.Jcc(Condition::kEqual, *eq_label);       // ZF=1 (PF=0) -> equal
+-    as_.Jcc(Condition::kBelow, *lt_label);       // CF=1 -> less
+-    as_.Jmp(*done);                              // else gt
+-
+-    as_.Bind(lt_label);
+-    as_.Movl(Assembler::rax, static_cast<int32_t>(kFlagsFpLess));
+-    as_.Jmp(*done);
+-
+-    as_.Bind(eq_label);
+-    as_.Movl(Assembler::rax, static_cast<int32_t>(kFlagsFpEqual));
+-    as_.Jmp(*done);
+-
+-    as_.Bind(uo_label);
+-    as_.Movl(Assembler::rax, static_cast<int32_t>(kFlagsFpUnordered));
+-
+-    as_.Bind(done);
+-    int32_t flags_offset = offsetof(ThreadState, cpu.flags);
+-    as_.Movw({.base = Assembler::rbp, .disp = flags_offset}, Assembler::rax);
+-  }
++  // Where the guest flags are (see lite_translator_nzcv.inc).
++  Nzcv nzcv_;
+ 
+   // Helper: emit shift of src into dst by a compile-time constant amount.
+   void EmitShift(Register dst, Register src, Decoder::ShiftType shift_type,
+@@ -922,17 +849,12 @@ class LiteTranslator {
+   LastFpResult last_fp_{0, 0, 32, 0, no_simd_register, 0};
+   const LiteTranslateParams params_;
+   bool is_region_end_reached_;
+-  // see constructor comment.
+-  bool fp_dirty_;
+-  // Set while a NonRaisingSimdScope is open.
+-  bool in_non_raising_simd_insn_ = false;
+   // Fault exits deferred by AddRecoveryExit, with the state captured at the
+   // faulting access, and the interpreter exits of the FP NaN guards.
+   struct RecoveryExit {
+     AssemblerBase::Label* label;
+     GuestAddr pc;
+     RegisterSnapshot modified;
+-    bool fp_dirty;
+     bool interpret = false;
+   };
+   // Out-of-line stubs of FpNaNGuardResult, with two free temporaries.
+@@ -950,8 +872,16 @@ class LiteTranslator {
+     uint32_t args;
+     CallerSavedRegs saved;
+     SimdRegister reload = no_simd_register;
++    // EmitFmaSingleHost: where its result test goes, where a zero returns to, and its registers.
++    AssemblerBase::Label* suspect = nullptr;
++    AssemblerBase::Label* store = nullptr;
++    SimdRegister result = no_simd_register;
++    SimdRegister scratch = no_simd_register;
++    SimdRegister zero = no_simd_register;
++    SimdRegister special = no_simd_register;
+   };
+   std::vector<FmaSlowPath> fma_slow_paths_;
++  void EmitFmaSuspect(const FmaSlowPath& path);
+ 
+   std::vector<RecoveryExit> recovery_exits_;
+   // In-region loop state (see LoopEntryState).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+index 01b65802ff226212b6df552ab239623c5291d0d7..f961eeca2c6e12e7b62fb2dbc108d682a3ec0615 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+@@ -62,8 +62,6 @@
+ 
+     int32_t src_offset = VRegOffset(args.rn);
+     int32_t dst_offset = VRegOffset(args.rd);
+-    // FMOV, FABS and FNEG copy or patch bits through GP registers.
+-    NonRaisingSimdScope non_raising(this, args.opcode <= 0b000010);
+ 
+     if (args.ftype == 0b11) {
+       // FP16 (half-precision) ops.
+@@ -192,50 +190,36 @@
+     if (args.ftype != 0b00 && args.ftype != 0b01) { Undefined(); return; }
+     bool is_double = (args.ftype == 0b01);
+ 
+-    // FMOV, FABS, FNEG: GP-register mask/copy lowering.
+-    if (args.opcode == 0b000000 || args.opcode == 0b000001 ||
+-        args.opcode == 0b000010) {
++    // FMOV, FABS, FNEG: only bits move, no FP operation may see the value.
++    if (args.opcode <= 0b000010) {
+       SimdRegister xmm = AllocTempSimdReg();
++      Register tmp = AllocTempReg();
+       if (!success()) { return; }
+-      Register tmp_lo = AllocTempReg();
+-
+-      if (!is_double) {
+-        // FP32: one 4-byte word.
+-        as_.Movl(tmp_lo, {.base = Assembler::rbp, .disp = src_offset});
++      const Assembler::Operand src{.base = Assembler::rbp, .disp = src_offset};
++      if (args.opcode == 0b000000) {
++        if (is_double) {
++          as_.Movsd(xmm, src);
++        } else {
++          as_.Movss(xmm, src);
++        }
++      } else if (is_double) {
++        as_.Movq(tmp, src);
+         if (args.opcode == 0b000001) {
+-          as_.Andl(tmp_lo, int32_t{0x7FFFFFFF});  // FABS
+-        } else if (args.opcode == 0b000010) {
+-          as_.Xorl(tmp_lo, static_cast<int32_t>(0x80000000));  // FNEG
++          as_.Btrq(tmp, int8_t{63});  // FABS
++        } else {
++          as_.Btcq(tmp, int8_t{63});  // FNEG
+         }
+-        as_.Pxor(xmm, xmm);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm);
+-        as_.Movl({.base = Assembler::rbp, .disp = dst_offset}, tmp_lo);
+-        return;
+-      }
+-
+-      // FP64: load low 4 bytes verbatim, load high 4 bytes and patch sign
+-      // bit there.  Splitting into two MOVL avoids needing a 64-bit
+-      // immediate (MOVABSQ) for the FABS/FNEG masks.
+-      if (args.opcode == 0b000000) {
+-        // FMOV Dd, Dn: copy all 8 bytes.
+-        as_.Movq(tmp_lo, {.base = Assembler::rbp, .disp = src_offset});
+-        as_.Pxor(xmm, xmm);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm);
+-        as_.Movq({.base = Assembler::rbp, .disp = dst_offset}, tmp_lo);
+-        return;
+-      }
+-      Register tmp_hi = AllocTempReg();
+-      as_.Movl(tmp_lo, {.base = Assembler::rbp, .disp = src_offset});
+-      as_.Movl(tmp_hi, {.base = Assembler::rbp, .disp = src_offset + 4});
+-      if (args.opcode == 0b000001) {
+-        as_.Andl(tmp_hi, int32_t{0x7FFFFFFF});  // FABS Dd
++        as_.Movq(xmm, tmp);
+       } else {
+-        as_.Xorl(tmp_hi, static_cast<int32_t>(0x80000000));  // FNEG Dd
++        as_.Movl(tmp, src);
++        if (args.opcode == 0b000001) {
++          as_.Andl(tmp, int32_t{0x7FFFFFFF});  // FABS
++        } else {
++          as_.Xorl(tmp, static_cast<int32_t>(0x80000000));  // FNEG
++        }
++        as_.Movd(xmm, tmp);
+       }
+-      as_.Pxor(xmm, xmm);
+-      as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm);
+-      as_.Movl({.base = Assembler::rbp, .disp = dst_offset}, tmp_lo);
+-      as_.Movl({.base = Assembler::rbp, .disp = dst_offset + 4}, tmp_hi);
++      StoreFpResult(args.rd, xmm, is_double ? 8 : 4);
+       return;
+     }
+ 
+@@ -682,66 +666,56 @@
+     SimdRegister xmm_m = AllocTempSimdReg();
+     if (!success()) { return; }
+ 
+-    if (is_double) {
+-      as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
+-      if (args.with_zero) {
+-        as_.Pxor(xmm_m, xmm_m);
+-      } else {
+-        as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
+-      }
+-      as_.Ucomisd(xmm_n, xmm_m);
+-    } else if (is_half) {
++    // With the operands swapped, some conditions become a single x86 one.
++    const auto tested = NextTestedCondition(pc_ + 4);
++    const bool swapped = tested && PrefersSwappedCompare(*tested);
++    if (is_half) {
+       // Widen both operands FP16->FP32 via F16C, then UCOMISS. FP16 zero
+       // (0x0000) round-trips through Vcvtph2ps to FP32 +0.0, so the with_zero
+       // path simply leaves xmm_m as Pxor'd (FP32 zero in lane 0).
+       as_.Pxor(xmm_n, xmm_n);
+       as_.Pinsrw(xmm_n, {.base = Assembler::rbp, .disp = src_n_off}, int8_t{0});
+       as_.Vcvtph2ps(xmm_n, xmm_n);
+-      if (args.with_zero) {
+-        as_.Pxor(xmm_m, xmm_m);
+-      } else {
+-        as_.Pxor(xmm_m, xmm_m);
++      as_.Pxor(xmm_m, xmm_m);
++      if (!args.with_zero) {
+         as_.Pinsrw(xmm_m, {.base = Assembler::rbp, .disp = src_m_off}, int8_t{0});
+         as_.Vcvtph2ps(xmm_m, xmm_m);
+       }
+-      as_.Ucomiss(xmm_n, xmm_m);
+     } else {
+-      as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
++      const unsigned bytes = is_double ? 8 : 4;
+       if (args.with_zero) {
++        if (CanForwardFp(args.rn, 16)) {
++          const SimdRegister value = ForwardedFp();
++          if (value == xmm_m) std::swap(xmm_n, xmm_m);
++          if (value != xmm_n) as_.Movaps(xmm_n, value);
++        } else if (is_double) {
++          as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
++        } else {
++          as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
++        }
+         as_.Pxor(xmm_m, xmm_m);
+       } else {
+-        as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
++        LoadFpBinary(xmm_n, xmm_m, args.rn, args.rm, bytes);
+       }
++    }
++    if (swapped) std::swap(xmm_n, xmm_m);
++    if (is_double) {
++      as_.Ucomisd(xmm_n, xmm_m);
++    } else {
+       as_.Ucomiss(xmm_n, xmm_m);
+     }
+ 
+-    // fix: emit the correct FP-specific ARM NZCV
+-    // mapping, not the integer-SUB EmitStoreArmNZCV.  UCOMISS/UCOMISD set
+-    // only ZF/PF/CF; SF and OF retain stale values, so the integer-flag
+-    // emission produced random N and V bits.  This silently broke any
+-    // FCMP-then-CSET-{ge,gt,lt,le} sequence (only EQ/NE worked because
+-    // they only depend on Z, which the integer mapping happened to set
+-    // correctly).  See note in EmitStoreArmFpNZCV below.
+-    EmitStoreArmFpNZCV();
++    // UCOMIS sets ZF, PF and CF and clears SF and OF, which is not the integer layout.
++    SetHostNzcv(swapped ? NzcvKind::kFpSwapped : NzcvKind::kFp);
+   }
+ 
+-  // FCCMP / FCCMPE: if cond evaluates true, perform UCOMISS/UCOMISD and map
+-  // x86 EFLAGS -> ARM NZCV via EmitStoreArmFpNZCV (same as FCMP); otherwise
+-  // write the immediate NZCV field directly to ThreadState::cpu.flags.
++  // FCCMP / FCCMPE: compare as FCMP does if cond holds, else set NZCV to an
++  // immediate.
+   //
+   // ftype 00 (S), 01 (D) and 11 (H, Armv8.2-FP16) are all encoded; 10 is
+   // reserved.  FP16 widens both operands to FP32 via F16C (UCOMISS), matching
+   // FpCompare; without host F16C the region bails to the interpreter.
+   //
+-  // Layout mirrors the integer ConditionalSelect / FCSEL NZCV decoder:
+-  //   1. Read existing flags into flags_reg (Btl source).
+-  //   2. Write the nzcv immediate into ThreadState::cpu.flags (FALSE default).
+-  //   3. Condition switch: each arm Jcc-s to `done` if the condition is FALSE
+-  //      (so the imm just written wins).
+-  //   4. Fall-through = condition TRUE: do the UCOMIS compare, then
+-  //      EmitStoreArmFpNZCV reads x86 EFLAGS and overwrites cpu.flags.
+-  //   5. done.
+-  //
+   // The 'signal_nans' (FCCMPE) bit only changes the FP-exception behaviour
+   // (signal vs quiet) — the architectural NZCV output is identical for both
+   // FCCMP and FCCMPE.  UCOMISS/UCOMISD on x86 already signal on SNaN by
+@@ -758,8 +732,6 @@
+     if (!success()) { return; }
+     SimdRegister xmm_m = AllocTempSimdReg();
+     if (!success()) { return; }
+-    Register flags_reg = AllocTempReg();
+-    if (flags_reg == no_register) { success_ = false; return; }
+     Register imm_reg = AllocTempReg();
+     if (imm_reg == no_register) { success_ = false; return; }
+ 
+@@ -775,120 +747,15 @@
+         ((args.nzcv & 0b0010) ? CPUState::kFlagCarry : 0) |
+         ((args.nzcv & 0b0001) ? CPUState::kFlagOverflow : 0);
+ 
+-    // Step 1: snapshot flags for the condition test.
+-    as_.Movzxwl(flags_reg, {.base = Assembler::rbp, .disp = flags_off});
+-
+-    // Step 2: write nzcv imm as the FALSE-branch default.
+-    as_.Movl(imm_reg, imm_flags);
+-    as_.Movw({.base = Assembler::rbp, .disp = flags_off}, imm_reg);
+-
++    // An arbitrary immediate is not always the outcome of a UCOMIS, so the
++    // result of either path goes to memory. PrepareNzcv has stored the
++    // incoming flags there as well.
++    CHECK(!HasHostNzcv());
+     Assembler::Label* done = as_.MakeLabel();
++    Assembler::Label* not_met = as_.MakeLabel();
++    EmitJumpIfCondNotMet(args.cond, *not_met);
+ 
+-    // Step 3: condition switch (same shape as FCSEL — each arm jumps to
+-    // `done` if the condition is FALSE).
+-    switch (args.cond) {
+-      case Decoder::Condition::kEq:
+-        as_.Btl(flags_reg, kFlagZeroBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        break;
+-      case Decoder::Condition::kNe:
+-        as_.Btl(flags_reg, kFlagZeroBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      case Decoder::Condition::kCs:
+-        as_.Btl(flags_reg, kFlagCarryBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        break;
+-      case Decoder::Condition::kCc:
+-        as_.Btl(flags_reg, kFlagCarryBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      case Decoder::Condition::kMi:
+-        as_.Btl(flags_reg, kFlagNegativeBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        break;
+-      case Decoder::Condition::kPl:
+-        as_.Btl(flags_reg, kFlagNegativeBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      case Decoder::Condition::kVs:
+-        as_.Btl(flags_reg, kFlagOverflowBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        break;
+-      case Decoder::Condition::kVc:
+-        as_.Btl(flags_reg, kFlagOverflowBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      case Decoder::Condition::kHi:
+-        as_.Btl(flags_reg, kFlagCarryBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        as_.Btl(flags_reg, kFlagZeroBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      case Decoder::Condition::kLs: {
+-        Assembler::Label* true_path = as_.MakeLabel();
+-        as_.Btl(flags_reg, kFlagCarryBit);
+-        as_.Jcc(Condition::kNotCarry, *true_path);
+-        as_.Btl(flags_reg, kFlagZeroBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        as_.Bind(true_path);
+-        break;
+-      }
+-      case Decoder::Condition::kGe: {
+-        Register tmp = AllocTempReg();
+-        if (tmp == no_register) { success_ = false; return; }
+-        as_.Movl(tmp, flags_reg);
+-        as_.Shrl(tmp, kFlagNegativeBit);
+-        as_.Xorl(tmp, flags_reg);
+-        as_.Btl(tmp, kFlagOverflowBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      }
+-      case Decoder::Condition::kLt: {
+-        Register tmp = AllocTempReg();
+-        if (tmp == no_register) { success_ = false; return; }
+-        as_.Movl(tmp, flags_reg);
+-        as_.Shrl(tmp, kFlagNegativeBit);
+-        as_.Xorl(tmp, flags_reg);
+-        as_.Btl(tmp, kFlagOverflowBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        break;
+-      }
+-      case Decoder::Condition::kGt: {
+-        as_.Btl(flags_reg, kFlagZeroBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        Register tmp = AllocTempReg();
+-        if (tmp == no_register) { success_ = false; return; }
+-        as_.Movl(tmp, flags_reg);
+-        as_.Shrl(tmp, kFlagNegativeBit);
+-        as_.Xorl(tmp, flags_reg);
+-        as_.Btl(tmp, kFlagOverflowBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      }
+-      case Decoder::Condition::kLe: {
+-        Assembler::Label* true_path = as_.MakeLabel();
+-        as_.Btl(flags_reg, kFlagZeroBit);
+-        as_.Jcc(Condition::kCarry, *true_path);
+-        Register tmp = AllocTempReg();
+-        if (tmp == no_register) { success_ = false; return; }
+-        as_.Movl(tmp, flags_reg);
+-        as_.Shrl(tmp, kFlagNegativeBit);
+-        as_.Xorl(tmp, flags_reg);
+-        as_.Btl(tmp, kFlagOverflowBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        as_.Bind(true_path);
+-        break;
+-      }
+-      case Decoder::Condition::kAl:
+-      case Decoder::Condition::kNv:
+-        // Reserved on FCCMP per the ARM ARM; ConditionalSelect/FCSEL treat
+-        // these as always-true, so we fall through to the compare path too.
+-        break;
+-    }
+-
+-    // Step 4: condition TRUE path — perform the FP compare.  UCOMIS sets
+-    // ZF/PF/CF; EmitStoreArmFpNZCV reads them and writes ARM NZCV.
++    // The condition holds: compare.
+     if (is_double) {
+       as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
+       as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
+@@ -908,8 +775,14 @@
+       as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
+       as_.Ucomiss(xmm_n, xmm_m);
+     }
+-    EmitStoreArmFpNZCV();
++    SetHostNzcv(NzcvKind::kFp);
++    StoreHostNzcv();
++    nzcv_ = {};
++    as_.Jmp(*done);
+ 
++    as_.Bind(not_met);
++    as_.Movl(imm_reg, imm_flags);
++    as_.Movw({.base = Assembler::rbp, .disp = flags_off}, imm_reg);
+     as_.Bind(done);
+   }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
+index fc8efad756f65f47a85e329593199e9bece162e3..98316272022461e7b3cd21b74bde1a4f7e7ec52e 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
+@@ -35,10 +35,6 @@
+   // V[rd], matching the interpreter's `state_->cpu.v[rd] = 0` followed
+   // by a sized partial copy.
+   //
+-  // The condition switch mirrors ConditionalSelect() exactly (bit 14=Z,
+-  // 15=N, 8=C, 0=V in ThreadState::cpu.flags) -- the convention is "jump
+-  // to `done` if the condition is FALSE" so the fall-through path loads
+-  // V[rn] (the true case).
+   void FpCondSelect(uint8_t rd, uint8_t rn, uint8_t rm,
+                     uint8_t ftype, Decoder::Condition cond) {
+     if (ftype != 0b00 && ftype != 0b01 && ftype != 0b11) {
+@@ -48,13 +44,10 @@
+ 
+     SimdRegister xmm = AllocTempSimdReg();
+     if (!success()) { return; }
+-    Register flags_reg = AllocTempReg();
+-    if (flags_reg == no_register) { success_ = false; return; }
+ 
+     const int32_t v_rn_off = VRegOffset(rn);
+     const int32_t v_rm_off = VRegOffset(rm);
+     const int32_t v_rd_off = VRegOffset(rd);
+-    const int32_t flags_off = offsetof(ThreadState, cpu.flags);
+ 
+     auto load_fp = [&](int32_t off) {
+       switch (ftype) {
+@@ -71,120 +64,12 @@
+       }
+     };
+ 
+-    // Default: load V[rm] (the condition-FALSE result).
++    // Default: V[rm], replaced by V[rn] if the condition holds.
+     load_fp(v_rm_off);
+-
+-    // Read NZCV (low 16 bits of ThreadState::cpu.flags).
+-    as_.Movzxwl(flags_reg, {.base = Assembler::rbp, .disp = flags_off});
+-
+     Assembler::Label* done = as_.MakeLabel();
+-
+-    switch (cond) {
+-      case Decoder::Condition::kEq:
+-        as_.Btl(flags_reg, kFlagZeroBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        break;
+-      case Decoder::Condition::kNe:
+-        as_.Btl(flags_reg, kFlagZeroBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      case Decoder::Condition::kCs:
+-        as_.Btl(flags_reg, kFlagCarryBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        break;
+-      case Decoder::Condition::kCc:
+-        as_.Btl(flags_reg, kFlagCarryBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      case Decoder::Condition::kMi:
+-        as_.Btl(flags_reg, kFlagNegativeBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        break;
+-      case Decoder::Condition::kPl:
+-        as_.Btl(flags_reg, kFlagNegativeBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      case Decoder::Condition::kVs:
+-        as_.Btl(flags_reg, kFlagOverflowBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        break;
+-      case Decoder::Condition::kVc:
+-        as_.Btl(flags_reg, kFlagOverflowBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      case Decoder::Condition::kHi:
+-        as_.Btl(flags_reg, kFlagCarryBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        as_.Btl(flags_reg, kFlagZeroBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      case Decoder::Condition::kLs: {
+-        Assembler::Label* true_path = as_.MakeLabel();
+-        as_.Btl(flags_reg, kFlagCarryBit);
+-        as_.Jcc(Condition::kNotCarry, *true_path);
+-        as_.Btl(flags_reg, kFlagZeroBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        as_.Bind(true_path);
+-        break;
+-      }
+-      case Decoder::Condition::kGe: {
+-        Register tmp = AllocTempReg();
+-        if (tmp == no_register) { success_ = false; return; }
+-        as_.Movl(tmp, flags_reg);
+-        as_.Shrl(tmp, kFlagNegativeBit);
+-        as_.Xorl(tmp, flags_reg);
+-        as_.Btl(tmp, kFlagOverflowBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      }
+-      case Decoder::Condition::kLt: {
+-        Register tmp = AllocTempReg();
+-        if (tmp == no_register) { success_ = false; return; }
+-        as_.Movl(tmp, flags_reg);
+-        as_.Shrl(tmp, kFlagNegativeBit);
+-        as_.Xorl(tmp, flags_reg);
+-        as_.Btl(tmp, kFlagOverflowBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        break;
+-      }
+-      case Decoder::Condition::kGt: {
+-        as_.Btl(flags_reg, kFlagZeroBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        Register tmp = AllocTempReg();
+-        if (tmp == no_register) { success_ = false; return; }
+-        as_.Movl(tmp, flags_reg);
+-        as_.Shrl(tmp, kFlagNegativeBit);
+-        as_.Xorl(tmp, flags_reg);
+-        as_.Btl(tmp, kFlagOverflowBit);
+-        as_.Jcc(Condition::kCarry, *done);
+-        break;
+-      }
+-      case Decoder::Condition::kLe: {
+-        Assembler::Label* true_path = as_.MakeLabel();
+-        as_.Btl(flags_reg, kFlagZeroBit);
+-        as_.Jcc(Condition::kCarry, *true_path);
+-        Register tmp = AllocTempReg();
+-        if (tmp == no_register) { success_ = false; return; }
+-        as_.Movl(tmp, flags_reg);
+-        as_.Shrl(tmp, kFlagNegativeBit);
+-        as_.Xorl(tmp, flags_reg);
+-        as_.Btl(tmp, kFlagOverflowBit);
+-        as_.Jcc(Condition::kNotCarry, *done);
+-        as_.Bind(true_path);
+-        break;
+-      }
+-      case Decoder::Condition::kAl:
+-      case Decoder::Condition::kNv:
+-        // Reserved encodings on FCSEL; ConditionalSelect treats them
+-        // as always-true (fall through to the V[rn] override).
+-        break;
+-    }
+-
+-    // Condition TRUE: overwrite with V[rn].
++    EmitJumpIfCondNotMet(cond, *done);
+     load_fp(v_rn_off);
+-
+     as_.Bind(done);
+-
+     as_.Movdqu({.base = Assembler::rbp, .disp = v_rd_off}, xmm);
+   }
+ 
+@@ -519,9 +404,26 @@
+     if (!success()) { return; }
+ 
+     if (is_double) {
+-      as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
+-      as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
+-      as_.Movsd(xmm_a, {.base = Assembler::rbp, .disp = src_a_off});
++      // One source may still be in the register of the previous result.
++      SimdRegister* forwarded = CanForwardFp(ra, 8)    ? &xmm_a
++                                : CanForwardFp(rn, 16) ? &xmm_n
++                                : CanForwardFp(rm, 16) ? &xmm_m
++                                                       : nullptr;
++      if (forwarded != nullptr) {
++        const SimdRegister value = ForwardedFp();
++        SimdRegister* holder = value == xmm_a   ? &xmm_a
++                               : value == xmm_n ? &xmm_n
++                               : value == xmm_m ? &xmm_m
++                                                : nullptr;
++        if (holder != nullptr) {
++          std::swap(*holder, *forwarded);
++        } else {
++          as_.Movaps(*forwarded, value);
++        }
++      }
++      if (forwarded != &xmm_n) as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
++      if (forwarded != &xmm_m) as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
++      if (forwarded != &xmm_a) as_.Movsd(xmm_a, {.base = Assembler::rbp, .disp = src_a_off});
+     } else if (is_half) {
+       // FP16 -> FP32 -> FP64 lift.  Pxor + Pinsrw isolates the 16-bit
+       // input in lane 0 with FP16 +0.0 in lanes 1..3; Vcvtph2ps then
+@@ -579,30 +481,16 @@
+       return;
+     }
+ 
+-    // ARM zero-extends Vd above the result lane.  Zero the full 128 bits
+-    // (reusing xmm_n as a scratch — n is no longer needed), then write the
+-    // scalar lane on top.
+-    as_.Pxor(xmm_n, xmm_n);
+-    as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_n);
+-    if (is_double) {
+-      as_.Movsd({.base = Assembler::rbp, .disp = dst_off}, xmm_a);
+-    } else {
+-      as_.Movss({.base = Assembler::rbp, .disp = dst_off}, xmm_a);
+-    }
++    // ARM zero-extends Vd above the result lane. The scalar load of Ra
++    // cleared the upper lanes of xmm_a and the FMA left them alone.
++    StoreFpResult(rd, xmm_a, is_double ? 8 : 4);
+   }
+ 
+   // FMOV (scalar, immediate): JIT - load a FP constant into SIMD register
+   void FpMovImmediate(uint8_t rd, uint8_t imm8, uint8_t ftype) {
+-    NonRaisingSimdScope non_raising(this);
+-    int32_t vreg_offset = VRegOffset(rd);
+     SimdRegister xmm = AllocTempSimdReg();
+-    if (xmm == no_simd_register) {
+-      success_ = false;  // fallback to interpreter
+-      return;
+-    }
+-    // Zero the full 128-bit register
+-    as_.Pxor(xmm, xmm);
+-    as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
++    Register tmp = AllocTempReg();
++    if (!success()) { return; }
+ 
+     if (ftype == 0b00) {
+       // Single-precision: expand imm8 to 32-bit float
+@@ -614,9 +502,9 @@
+       uint32_t exp = (exp_top << 7) | (exp_rep << 2) | exp_low;
+       uint32_t frac = (imm8 & 0xF) << 19;
+       uint32_t imm32 = (sign << 31) | (exp << 23) | frac;
+-      Register tmp = AllocTempReg();
+       as_.Movl(tmp, imm32);
+-      as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
++      as_.Movd(xmm, tmp);
++      StoreFpResult(rd, xmm, 4);
+     } else if (ftype == 0b01) {
+       // Double-precision: expand imm8 to 64-bit double
+       uint64_t sign = (imm8 >> 7) & 1;
+@@ -627,9 +515,9 @@
+       uint64_t exp = (exp_top << 10) | (exp_rep << 2) | exp_low;
+       uint64_t frac = static_cast<uint64_t>(imm8 & 0xF) << 48;
+       uint64_t imm64 = (sign << 63) | (exp << 52) | frac;
+-      Register tmp = AllocTempReg();
+       as_.Movq(tmp, imm64);
+-      as_.Movq({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
++      as_.Movq(xmm, tmp);
++      StoreFpResult(rd, xmm, 8);
+     } else {
+       success_ = false;  // fallback for half-precision
+     }
+@@ -639,30 +527,21 @@
+     // JIT support for FMOV GP↔FP conversions
+     uint8_t rmode = args.rmode;
+     uint8_t opcode = args.op;
+-    // The FMOV forms only move bits; conversions can raise.
+-    NonRaisingSimdScope non_raising(
+-        this, (rmode == 0b00 || rmode == 0b01) && (opcode == 0b110 || opcode == 0b111));
+ 
+     // FMOV GP → FP: opcode=0b111, rmode=0b00
+     if (rmode == 0b00 && opcode == 0b111) {
+       SimdRegister xmm = AllocTempSimdReg();
+       if (!success()) { return; }
+-      int32_t vreg_offset = VRegOffset(args.rd);
+-      // Zero the full 128-bit SIMD register first
+-      as_.Pxor(xmm, xmm);
+-      as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+-      if (args.rn < 31) {
+-        // Use GetReg to read the latest GP value (may be in a mapped register)
+-        Register gp_val = GetReg(args.rn);
+-        if (args.ftype == 0b00) {
+-          // FMOV Sd, Wn: 32-bit
+-          as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, gp_val);
+-        } else {
+-          // FMOV Dd, Xn: 64-bit
+-          as_.Movq({.base = Assembler::rbp, .disp = vreg_offset}, gp_val);
+-        }
++      // One full-width store: a wider read cannot be forwarded from two.
++      if (args.rn == 31) {
++        as_.Pxor(xmm, xmm);
++      } else if (args.ftype == 0b00) {
++        as_.Movd(xmm, GetReg(args.rn));
++      } else {
++        as_.Movq(xmm, GetReg(args.rn));
+       }
+-      // else: rn=31 (XZR), register is already zeroed
++      if (!success()) { return; }
++      StoreFpResult(args.rd, xmm, args.ftype == 0b00 ? 4 : 8);
+       return;
+     }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 05ea446df241bf590b3dbd4f855ceaf33d6db7b0..0941ca64303a53c298e474b0e789a5521e800e67 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -32,7 +32,7 @@
+   //   SBC — x86 SBB computes src1 - src2 - CF = src1 + ~src2 + (1 - CF), while
+   //         ARM SBC wants src1 + ~src2 + C, so SBB needs CF = !C: complement
+   //         the loaded CF with CMC. On output x86 SBB's CF is the borrow, and
+-  //         EmitStoreArmNZCV(is_sub=true) already inverts it back to ARM's
++  //         StoreHostNzcv() already inverts it back to ARM's
+   //         "carry = no borrow" convention.
+   // res is a fresh temp (never aliases the mapped rn/rm), and MOV does not
+   // touch FLAGS, so the carry loaded by Btw survives up to the ADC/SBB.
+@@ -46,10 +46,18 @@
+     } else {
+       as_.Movl(res, src1);
+     }
+-    const int32_t flags_offset = offsetof(ThreadState, cpu.flags);
+-    as_.Btw({.base = Assembler::rbp, .disp = flags_offset}, static_cast<int8_t>(8));
+-    if (is_sub) {
+-      as_.Cmc();  // SBB wants CF = !(ARM carry).
++    if (HasHostNzcv()) {
++      // CF is the guest carry after an addition and its complement after a subtraction.
++      if (is_sub != (nzcv_.kind == NzcvKind::kSub)) {
++        as_.Cmc();
++      }
++      nzcv_ = {};
++    } else {
++      const int32_t flags_offset = offsetof(ThreadState, cpu.flags);
++      as_.Btw({.base = Assembler::rbp, .disp = flags_offset}, static_cast<int8_t>(8));
++      if (is_sub) {
++        as_.Cmc();  // SBB wants CF = !(ARM carry).
++      }
+     }
+     if (is_64bit) {
+       if (is_sub) {
+@@ -65,7 +73,7 @@
+       }
+     }
+     if (set_flags) {
+-      EmitStoreArmNZCV(is_sub);
++      SetHostNzcv(is_sub ? NzcvKind::kSub : NzcvKind::kAdd);
+     }
+     return res;
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 4c5ac632b8e0f690dbe0b767d6d9caff4910bf4b..a72ddcc4c031175bb9ab3598e39f1b0c2345cee7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -68,11 +68,48 @@
+       }
+     }
+     if (set_flags) {
+-      EmitStoreArmNZCV(is_sub);
++      SetHostNzcv(is_sub ? NzcvKind::kSub : NzcvKind::kAdd);
+     }
+     return res;
+   }
+ 
++  // CMP/CMN and TST: only the flags are wanted.
++  void CompareImm(bool is_64bit, Register src, uint32_t imm) {
++    if (!success()) return;
++    const auto value = static_cast<int32_t>(imm);
++    if (is_64bit) {
++      as_.Cmpq(src, value);
++    } else {
++      as_.Cmpl(src, value);
++    }
++    SetHostNzcv(NzcvKind::kSub);
++  }
++
++  void CompareReg(bool is_64bit, Register src1, Register src2) {
++    if (!success()) return;
++    if (is_64bit) {
++      as_.Cmpq(src1, src2);
++    } else {
++      as_.Cmpl(src1, src2);
++    }
++    SetHostNzcv(NzcvKind::kSub);
++  }
++
++  void TestBits(bool is_64bit, Register src, uint64_t imm) {
++    if (!success()) return;
++    if (!is_64bit) {
++      as_.Testl(src, static_cast<int32_t>(imm));
++    } else if (static_cast<int64_t>(imm) == static_cast<int32_t>(imm)) {
++      as_.Testq(src, static_cast<int32_t>(imm));
++    } else {
++      Register mask = AllocTempReg();
++      if (!success()) return;
++      as_.Movq(mask, static_cast<int64_t>(imm));
++      as_.Testq(src, mask);
++    }
++    SetHostNzcv(NzcvKind::kAdd);
++  }
++
+   // ADDG/SUBG (MTE tag arithmetic). Rare; handled by the
+   // interpreter. End the region before this instruction (success_=false); the
+   // returned register is discarded along with the un-installed region.
+@@ -87,46 +124,38 @@
+   Register LogicalImm(Decoder::LogicalImmOpcode opcode, bool is_64bit,
+                       Register src, uint64_t imm) {
+     Register res = AllocTempReg();
+-    Register imm_reg = AllocTempReg();
+-    as_.Movq(imm_reg, static_cast<int64_t>(imm));
+-    if (is_64bit) {
+-      as_.Movq(res, src);
++    if (!success()) return res;
++    auto apply = [&](auto operand) {
+       switch (opcode) {
+         case Decoder::LogicalImmOpcode::kAnd:
+         case Decoder::LogicalImmOpcode::kAnds:
+-          as_.Andq(res, imm_reg);
++          is_64bit ? as_.Andq(res, operand) : as_.Andl(res, operand);
+           break;
+         case Decoder::LogicalImmOpcode::kOrr:
+-          as_.Orq(res, imm_reg);
++          is_64bit ? as_.Orq(res, operand) : as_.Orl(res, operand);
+           break;
+         case Decoder::LogicalImmOpcode::kEor:
+-          as_.Xorq(res, imm_reg);
++          is_64bit ? as_.Xorq(res, operand) : as_.Xorl(res, operand);
+           break;
+         default:
+           Undefined();
+-          return no_register;
+       }
++    };
++    const auto imm32 = static_cast<int32_t>(imm);
++    if (!is_64bit || static_cast<int64_t>(imm) == imm32) {
++      is_64bit ? as_.Movq(res, src) : as_.Movl(res, src);
++      apply(imm32);
+     } else {
+-      as_.Movl(res, src);
+-      switch (opcode) {
+-        case Decoder::LogicalImmOpcode::kAnd:
+-        case Decoder::LogicalImmOpcode::kAnds:
+-          as_.Andl(res, imm_reg);
+-          break;
+-        case Decoder::LogicalImmOpcode::kOrr:
+-          as_.Orl(res, imm_reg);
+-          break;
+-        case Decoder::LogicalImmOpcode::kEor:
+-          as_.Xorl(res, imm_reg);
+-          break;
+-        default:
+-          Undefined();
+-          return no_register;
+-      }
++      Register imm_reg = AllocTempReg();
++      if (!success()) return res;
++      as_.Movq(imm_reg, static_cast<int64_t>(imm));
++      as_.Movq(res, src);
++      apply(imm_reg);
+     }
++    if (!success()) return no_register;
+     if (opcode == Decoder::LogicalImmOpcode::kAnds) {
+       // ANDS/TST: x86 AND clears CF and OF, so ARM64 C=0 and V=0 naturally.
+-      EmitStoreArmNZCV(/*is_sub=*/false);
++      SetHostNzcv(NzcvKind::kAdd);
+     }
+     return res;
+   }
+@@ -142,6 +171,9 @@
+       value &= 0xFFFFFFFFULL;
+     }
+     as_.Movq(res, static_cast<int64_t>(value));
++    if (success()) {
++      known_addresses_[res.GetPhysicalIndex()] = value;
++    }
+     return res;
+   }
+ 
+@@ -149,6 +181,17 @@
+     Register res = AllocTempReg();
+     uint64_t mask = static_cast<uint64_t>(0xFFFF) << shift;
+     uint64_t value = static_cast<uint64_t>(imm16) << shift;
++    if (!success()) return res;
++    if (const auto known = known_addresses_[current.GetPhysicalIndex()];
++        known && loop_head_ == nullptr) {
++      uint64_t constant = (*known & ~mask) | value;
++      if (!is_64bit) {
++        constant &= 0xFFFFFFFFULL;
++      }
++      as_.Movq(res, static_cast<int64_t>(constant));
++      known_addresses_[res.GetPhysicalIndex()] = constant;
++      return res;
++    }
+     // Clear the 16-bit window, then OR in the new value.
+     Register mask_reg = AllocTempReg();
+     as_.Movq(res, current);
+@@ -850,8 +893,11 @@
+   Register LogicalShiftedReg(Decoder::LogicalShiftedRegOpcode opcode, bool is_64bit,
+                               bool invert, Register src1, Register src2,
+                               Decoder::ShiftType shift_type, uint8_t shift_amount) {
+-    Register op2 = AllocTempReg();
+-    EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
++    Register op2 = src2;
++    if (shift_amount != 0 || invert) {
++      op2 = AllocTempReg();
++      EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
++    }
+     if (invert) {
+       if (is_64bit) {
+         as_.Notq(op2);
+@@ -896,7 +942,7 @@
+       }
+     }
+     if (opcode == Decoder::LogicalShiftedRegOpcode::kAnds) {
+-      EmitStoreArmNZCV(/*is_sub=*/false);
++      SetHostNzcv(NzcvKind::kAdd);
+     }
+     return res;
+   }
+@@ -904,8 +950,24 @@
+   Register AddSubShiftedReg(bool is_sub, bool set_flags, bool is_64bit,
+                              Register src1, Register src2,
+                              Decoder::ShiftType shift_type, uint8_t shift_amount) {
+-    Register op2 = AllocTempReg();
+-    EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
++    if (!is_sub && !set_flags && shift_type == Decoder::ShiftType::kLsl && shift_amount <= 3) {
++      Register res = AllocTempReg();
++      if (!success()) return res;
++      const Assembler::Operand sum{.base = src1,
++                                   .index = src2,
++                                   .scale = static_cast<Assembler::ScaleFactor>(shift_amount)};
++      if (is_64bit) {
++        as_.Leaq(res, sum);
++      } else {
++        as_.Leal(res, sum);
++      }
++      return res;
++    }
++    Register op2 = src2;
++    if (shift_amount != 0) {
++      op2 = AllocTempReg();
++      EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
++    }
+     Register res = AllocTempReg();
+     if (is_64bit) {
+       as_.Movq(res, src1);
+@@ -923,7 +985,7 @@
+       }
+     }
+     if (set_flags) {
+-      EmitStoreArmNZCV(is_sub);
++      SetHostNzcv(is_sub ? NzcvKind::kSub : NzcvKind::kAdd);
+     }
+     return res;
+   }
+@@ -1012,7 +1074,7 @@
+     }
+ 
+     if (set_flags) {
+-      EmitStoreArmNZCV(is_sub);
++      SetHostNzcv(is_sub ? NzcvKind::kSub : NzcvKind::kAdd);
+     }
+     return res;
+   }
+@@ -1033,10 +1095,11 @@
+         // No transformation on src2.
+         break;
+       case Decoder::ConditionalSelectOpcode::kCsinc:
++        // LEA and NOT leave the flags in EFLAGS alone.
+         if (is_64bit) {
+-          as_.Addq(result, static_cast<int32_t>(1));
++          as_.Leaq(result, {.base = result, .disp = 1});
+         } else {
+-          as_.Addl(result, static_cast<int32_t>(1));
++          as_.Leal(result, {.base = result, .disp = 1});
+         }
+         break;
+       case Decoder::ConditionalSelectOpcode::kCsinv:
+@@ -1048,17 +1111,28 @@
+         break;
+       case Decoder::ConditionalSelectOpcode::kCsneg:
+         if (is_64bit) {
+-          as_.Negq(result);
++          as_.Notq(result);
++          as_.Leaq(result, {.base = result, .disp = 1});
+         } else {
+-          as_.Negl(result);
++          as_.Notl(result);
++          as_.Leal(result, {.base = result, .disp = 1});
+         }
+         break;
+     }
+ 
++    if (auto cc = HasHostNzcv() ? HostCondition(cond) : std::nullopt) {
++      if (is_64bit) {
++        as_.Cmovq(*cc, result, src1);
++      } else {
++        as_.Cmovl(*cc, result, src1);
++      }
++      return result;
++    }
++
+     // EQ/NE, CS/CC, MI/PL and VS/VC test one saved NZCV bit. The low
+     // condition bit inverts the test. Emit TEST after the false-case
+     // arithmetic so that CMOV reads its flags, even for CSINC and CSNEG.
+-    if (cond <= Decoder::Condition::kVc) {
++    if (!HasHostNzcv() && cond <= Decoder::Condition::kVc) {
+       constexpr uint16_t kMasks[] = {CPUState::kFlagZero,
+                                      CPUState::kFlagCarry,
+                                      CPUState::kFlagNegative,
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..077f7dcac9c4a2ae91b18c2a456b4aa108f141c4
+--- /dev/null
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc
+@@ -0,0 +1,294 @@
++// Textual fragment of class LiteTranslator; included by lite_translator.h
++// inside the class body. Not a standalone header -- no include guards on
++// purpose (no #ifndef / #include / namespace). See lite_translator.h.
++//
++// Family: guest NZCV kept in the host EFLAGS.
++//
++// A flag-setting instruction leaves its result in EFLAGS and does not write
++// ThreadState::cpu.flags. The next instructions may test EFLAGS as long as
++// what they emit leaves them alone. Before anything else is emitted the flags
++// go to memory, unless the guest code ahead overwrites them unread.
++
++  enum class NzcvKind : uint8_t {
++    kMemory,     // ThreadState::cpu.flags is current, EFLAGS means nothing.
++    kAdd,        // ADD, AND: CF is the guest carry.
++    kSub,        // SUB, CMP: CF is the inverted guest carry.
++    kFp,         // UCOMIS n, m.
++    kFpSwapped,  // UCOMIS m, n.
++  };
++  // Outcomes of an FP comparison that are still possible on this path.
++  static constexpr uint8_t kFpGt = 1, kFpLt = 2, kFpEq = 4, kFpUo = 8, kFpAny = 15;
++  struct Nzcv {
++    NzcvKind kind = NzcvKind::kMemory;
++    uint8_t outcomes = kFpAny;
++  };
++
++  bool HasHostNzcv() const { return nzcv_.kind != NzcvKind::kMemory; }
++
++  uint32_t GuestInsnAt(GuestAddr pc) const {
++    uint32_t insn;
++    memcpy(&insn, ToHostAddr<const void>(pc), sizeof(insn));
++    return insn;
++  }
++
++  // Encoding classes of the A64 instructions that write or read NZCV.
++  static bool WritesNzcvOnly(uint32_t insn) {
++    return (insn & 0x3F80'0000) == 0x3100'0000 ||  // ADDS/SUBS (immediate)
++           (insn & 0x3F20'0000) == 0x2B00'0000 ||  // ADDS/SUBS (shifted register)
++           (insn & 0x3FE0'0000) == 0x2B20'0000 ||  // ADDS/SUBS (extended register)
++           (insn & 0x7F80'0000) == 0x7200'0000 ||  // ANDS (immediate)
++           (insn & 0x7F00'0000) == 0x6A00'0000 ||  // ANDS/BICS (shifted register)
++           (insn & 0xFF20'FC07) == 0x1E20'2000;    // FCMP/FCMPE
++  }
++  static bool IsCondBranch(uint32_t insn) { return (insn & 0xFF00'0010) == 0x5400'0000; }
++  static bool IsCondSelect(uint32_t insn) { return (insn & 0x3FE0'0800) == 0x1A80'0000; }
++  static bool IsFpCondSelect(uint32_t insn) { return (insn & 0xFF20'0C00) == 0x1E20'0C00; }
++  static bool IsCondCompare(uint32_t insn) { return (insn & 0x3FE0'0410) == 0x3A40'0000; }
++  static bool IsFpCondCompare(uint32_t insn) { return (insn & 0xFF20'0C00) == 0x1E20'0400; }
++  static bool IsAddSubWithCarry(uint32_t insn) { return (insn & 0x1FE0'FC00) == 0x1A00'0000; }
++
++  // Neither touches NZCV nor leaves the straight path. Whatever is not known
++  // to qualify does not.
++  static bool PassesNzcv(uint32_t insn) {
++    if ((insn & 0x1C00'0000) == 0x1000'0000) return true;  // Data processing, immediate.
++    if ((insn & 0x0A00'0000) == 0x0800'0000) return true;  // Loads and stores.
++    if ((insn & 0x0E00'0000) == 0x0A00'0000) {             // Data processing, register.
++      // All of carry, RMIF/SETF, conditional compare and select have bits 28:24 = 11010 and
++      // 23:21 != 11x; 11x are the two- and one-source operations.
++      return (insn & 0x1F00'0000) != 0x1A00'0000 || (insn & 0x00C0'0000) == 0x00C0'0000;
++    }
++    if ((insn & 0x0E00'0000) == 0x0E00'0000) {  // SIMD and FP.
++      return !IsFpCondSelect(insn) && !IsFpCondCompare(insn);
++    }
++    return false;
++  }
++
++  // Whether the flags on entry to pc are overwritten before anything reads
++  // them or leaves the region. Only guest code of this region is examined, so
++  // the answer lives as long as the region does.
++  bool IsNzcvDeadAt(GuestAddr pc) const {
++    constexpr int kMaxInsns = 24;
++    for (int i = 0; i < kMaxInsns && pc >= start_pc_ && pc < params_.end_pc; i++, pc += 4) {
++      const uint32_t insn = GuestInsnAt(pc);
++      if (WritesNzcvOnly(insn)) return true;
++      if (!PassesNzcv(insn)) return false;
++    }
++    return false;
++  }
++
++  // Condition of the first conditional instruction after pc on the straight path.
++  std::optional<Decoder::Condition> NextTestedCondition(GuestAddr pc) const {
++    constexpr int kMaxInsns = 8;
++    for (int i = 0; i < kMaxInsns && pc < params_.end_pc; i++, pc += 4) {
++      const uint32_t insn = GuestInsnAt(pc);
++      if (IsCondBranch(insn)) return static_cast<Decoder::Condition>(insn & 0xF);
++      if (IsCondSelect(insn) || IsFpCondSelect(insn) || IsCondCompare(insn) ||
++          IsFpCondCompare(insn)) {
++        return static_cast<Decoder::Condition>((insn >> 12) & 0xF);
++      }
++      if (WritesNzcvOnly(insn) || !PassesNzcv(insn)) break;
++    }
++    return std::nullopt;
++  }
++
++  // Instructions whose lowering here emits only moves, LEA and SSE/AVX
++  // arithmetic. None of those changes EFLAGS.
++  static bool KeepsHostFlags(uint32_t insn) {
++    if ((insn & 0x7FE0'FFE0) == 0x2A00'03E0) return true;  // MOV (register)
++    if ((insn & 0x1F80'0000) == 0x1280'0000) return ((insn >> 29) & 3) != 3;  // MOVN, MOVZ
++    if ((insn & 0x1F00'0000) == 0x1000'0000) return true;  // ADR, ADRP
++    if ((insn & 0x3F80'0000) == 0x1100'0000) return true;  // ADD/SUB (immediate)
++    if ((insn & 0x7FE0'0000) == 0x0B00'0000) return ((insn >> 10) & 0x3F) <= 3;  // ADD, LSL #0-3
++    if ((insn & 0xFFA0'0C00) == 0x1E20'0800) {  // FMUL, FADD, FSUB (S, D)
++      const uint32_t opcode = (insn >> 12) & 0xF;
++      return opcode == 0b0000 || opcode == 0b0010 || opcode == 0b0011;
++    }
++    if ((insn & 0xFFC0'0000) == 0x1F40'0000) return host_platform::kHasFMA;  // FMADD.. (D)
++    return false;
++  }
++
++  // Call before each instruction is decoded.
++  void PrepareNzcv() {
++    if (!HasHostNzcv()) return;
++    const uint32_t insn = GuestInsnAt(pc_);
++    if (IsCondBranch(insn) || IsCondSelect(insn) || IsFpCondSelect(insn) || IsCondCompare(insn) ||
++        KeepsHostFlags(insn)) {
++      return;
++    }
++    // ADC and SBC change EFLAGS after reading the carry.
++    if (IsAddSubWithCarry(insn) && !IsFpNzcv() &&
++        ((insn & 0x2000'0000) != 0 || IsNzcvDeadAt(pc_ + 4))) {
++      return;
++    }
++    SpillNzcv();
++  }
++
++  bool IsFpNzcv() const {
++    return nzcv_.kind == NzcvKind::kFp || nzcv_.kind == NzcvKind::kFpSwapped;
++  }
++
++  void SetHostNzcv(NzcvKind kind, uint8_t outcomes = kFpAny) { nzcv_ = {kind, outcomes}; }
++
++  // Give up EFLAGS. Writes ThreadState::cpu.flags unless nothing reads it.
++  void SpillNzcv() {
++    if (HasHostNzcv() && !IsNzcvDeadAt(pc_)) StoreHostNzcv();
++    nzcv_ = {};
++  }
++
++  // ThreadState::cpu.flags = the guest flags in EFLAGS. Clobbers RAX and EFLAGS.
++  void StoreHostNzcv() {
++    if (!IsFpNzcv()) {
++      EmitStoreArmNZCV(nzcv_.kind == NzcvKind::kSub);
++      return;
++    }
++    const bool swapped = nzcv_.kind == NzcvKind::kFpSwapped;
++    // The order matters: unordered sets ZF and CF too.
++    const struct {
++      uint8_t outcome;
++      uint16_t value;
++      Condition when;
++    } cases[] = {{kFpUo, kFlagsFpUnordered, Condition::kParityEven},
++                 {kFpEq, kFlagsFpEqual, Condition::kEqual},
++                 {swapped ? kFpGt : kFpLt,
++                  swapped ? kFlagsFpGreater : kFlagsFpLess,
++                  Condition::kBelow},
++                 {swapped ? kFpLt : kFpGt,
++                  swapped ? kFlagsFpLess : kFlagsFpGreater,
++                  Condition::kAbove}};
++    // No outcome is left on a path that cannot be taken.
++    uint8_t left = nzcv_.outcomes ? nzcv_.outcomes : kFpAny;
++    Assembler::Label* done = as_.MakeLabel();
++    for (const auto& c : cases) {
++      if ((left & c.outcome) == 0) continue;
++      left &= ~c.outcome;
++      as_.Movl(Assembler::rax, static_cast<int32_t>(c.value));  // Leaves EFLAGS alone.
++      if (left == 0) break;
++      as_.Jcc(c.when, *done);
++    }
++    as_.Bind(done);
++    as_.Movw({.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.flags)}, Assembler::rax);
++  }
++
++  // FP comparison outcomes that satisfy an Arm condition.
++  static constexpr uint8_t FpOutcomes(Decoder::Condition cond) {
++    switch (cond) {
++      case Decoder::Condition::kEq: return kFpEq;
++      case Decoder::Condition::kNe: return kFpAny & ~kFpEq;
++      case Decoder::Condition::kCs:
++      case Decoder::Condition::kPl: return kFpAny & ~kFpLt;
++      case Decoder::Condition::kCc:
++      case Decoder::Condition::kMi: return kFpLt;
++      case Decoder::Condition::kVs: return kFpUo;
++      case Decoder::Condition::kVc: return kFpAny & ~kFpUo;
++      case Decoder::Condition::kHi: return kFpGt | kFpUo;
++      case Decoder::Condition::kLs: return kFpLt | kFpEq;
++      case Decoder::Condition::kGe: return kFpGt | kFpEq;
++      case Decoder::Condition::kLt: return kFpLt | kFpUo;
++      case Decoder::Condition::kGt: return kFpGt;
++      case Decoder::Condition::kLe: return kFpAny & ~kFpGt;
++      default: return kFpAny;
++    }
++  }
++
++  // Whether testing cond after UCOMIS m, n takes one jump where UCOMIS n, m takes two.
++  static constexpr bool PrefersSwappedCompare(Decoder::Condition cond) {
++    return cond == Decoder::Condition::kMi || cond == Decoder::Condition::kPl ||
++           cond == Decoder::Condition::kCc || cond == Decoder::Condition::kCs ||
++           cond == Decoder::Condition::kHi || cond == Decoder::Condition::kLs;
++  }
++
++  // The x86 condition equivalent to cond for the flags in EFLAGS, if there is a single one.
++  std::optional<Condition> HostCondition(Decoder::Condition cond) const {
++    using C = Decoder::Condition;
++    const bool sub = nzcv_.kind == NzcvKind::kSub;
++    if (IsFpNzcv()) {
++      const bool swapped = nzcv_.kind == NzcvKind::kFpSwapped;
++      switch (cond) {
++        case C::kVs: return Condition::kParityEven;
++        case C::kVc: return Condition::kParityOdd;
++        case C::kMi:
++        case C::kCc: if (swapped) return Condition::kAbove; break;
++        case C::kPl:
++        case C::kCs: if (swapped) return Condition::kBelowEqual; break;
++        case C::kLs: if (swapped) return Condition::kAboveEqual; break;
++        case C::kHi: if (swapped) return Condition::kBelow; break;
++        case C::kGe: if (!swapped) return Condition::kAboveEqual; break;
++        case C::kLt: if (!swapped) return Condition::kBelow; break;
++        case C::kGt: if (!swapped) return Condition::kAbove; break;
++        case C::kLe: if (!swapped) return Condition::kBelowEqual; break;
++        default: break;
++      }
++      return std::nullopt;
++    }
++    switch (cond) {
++      case C::kEq: return Condition::kEqual;
++      case C::kNe: return Condition::kNotEqual;
++      case C::kCs: return sub ? Condition::kAboveEqual : Condition::kBelow;
++      case C::kCc: return sub ? Condition::kBelow : Condition::kAboveEqual;
++      case C::kMi: return Condition::kNegative;
++      case C::kPl: return Condition::kPositiveOrZero;
++      case C::kVs: return Condition::kOverflow;
++      case C::kVc: return Condition::kNoOverflow;
++      case C::kHi: if (sub) return Condition::kAbove; break;
++      case C::kLs: if (sub) return Condition::kBelowEqual; break;
++      case C::kGe: return Condition::kGreaterEqual;
++      case C::kLt: return Condition::kLess;
++      case C::kGt: return Condition::kGreater;
++      case C::kLe: return Condition::kLessEqual;
++      default: break;
++    }
++    return std::nullopt;
++  }
++
++  // Jump to not_met unless cond holds for the flags in EFLAGS, which stay as they are.
++  void EmitJumpIfHostCondNotMet(Decoder::Condition cond, const Assembler::Label& not_met) {
++    using C = Decoder::Condition;
++    if (cond == C::kAl || cond == C::kNv) return;
++    if (auto host = HostCondition(cond)) {
++      as_.Jcc(ToReverseCond(*host), not_met);
++      return;
++    }
++    if (!IsFpNzcv()) {
++      // HI and LS after an addition: C is CF.
++      if (cond == C::kHi) {
++        as_.Jcc(Condition::kAboveEqual, not_met);
++        as_.Jcc(Condition::kEqual, not_met);
++      } else {
++        CHECK(cond == C::kLs);
++        Assembler::Label* met = as_.MakeLabel();
++        as_.Jcc(Condition::kAboveEqual, *met);
++        as_.Jcc(Condition::kNotEqual, not_met);
++        as_.Bind(met);
++      }
++      return;
++    }
++    // Take unordered out first; the ordered outcomes then have a condition of their own.
++    const uint8_t wanted = FpOutcomes(cond);
++    const bool swapped = nzcv_.kind == NzcvKind::kFpSwapped;
++    Assembler::Label* met = as_.MakeLabel();
++    as_.Jcc(Condition::kParityEven, (wanted & kFpUo) ? *met : not_met);
++    Condition fails;
++    switch (wanted & ~kFpUo) {
++      case kFpEq: fails = Condition::kNotEqual; break;
++      case kFpGt | kFpLt: fails = Condition::kEqual; break;
++      case kFpGt: fails = swapped ? Condition::kAboveEqual : Condition::kBelowEqual; break;
++      case kFpLt: fails = swapped ? Condition::kBelowEqual : Condition::kAboveEqual; break;
++      case kFpGt | kFpEq: fails = swapped ? Condition::kAbove : Condition::kBelow; break;
++      case kFpLt | kFpEq: fails = swapped ? Condition::kBelow : Condition::kAbove; break;
++      default: LOG_ALWAYS_FATAL("unexpected FP condition");
++    }
++    as_.Jcc(fails, not_met);
++    as_.Bind(met);
++  }
++
++  // EFLAGS = an immediate NZCV, in the convention of nzcv_.kind (not for FP).
++  void EmitSetHostNzcv(uint8_t nzcv) {
++    bool carry = nzcv & 0b0010;
++    if (nzcv_.kind == NzcvKind::kSub) carry = !carry;
++    // SAHF loads SF, ZF and CF from AH. It leaves OF, which the ADD sets from AL.
++    const int32_t value = ((nzcv & 0b1000) ? 0x8000 : 0) | ((nzcv & 0b0100) ? 0x4000 : 0) |
++                          (carry ? 0x100 : 0) | ((nzcv & 0b0001) ? 1 : 0);
++    as_.Movl(Assembler::rax, value);
++    as_.Addb(Assembler::rax, int8_t{0x7f});
++    as_.Sahf();
++  }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_copy.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_copy.inc
+index 29341392ee79298e5236a0c65cc6b957a24d93ce..0bca69d698b30f6c5911a9d6074a6be7ff9fd416 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_copy.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_copy.inc
+@@ -23,7 +23,6 @@
+ //   AdvSimdCopy
+ 
+   void AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args) {
+-    NonRaisingSimdScope non_raising(this);
+     // Decode element size + lane index from imm5. The encoding is shared by
+     // every AdvSimdCopy opcode that selects a lane (UMOV / SMOV / INS-general
+     // / DUP-element). UMOV and INS-general are JIT-implemented below; the
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+index a27392a9aee2ade0be1236a6500ff2ba0d318af5..ca55d2810b7b907b09719d3c686c5ef337c83ab6 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+@@ -1195,7 +1195,6 @@
+   }
+ 
+   void SimdModifiedImm(const Decoder::SimdModifiedImmArgs& args) {
+-    NonRaisingSimdScope non_raising(this);
+     const uint8_t cmode = args.cmode;
+     // ORR/BIC (vector, immediate) — cmode<0>==1 and cmode<3:2>!=11 — are
+     // read-modify-write, unlike the MOVI/MVNI/FMOV replace forms. The immediate
+@@ -1263,7 +1262,6 @@
+   // passed as the base). The integer LDR (literal) JIT follows the same
+   // pattern.
+   void SimdLoadLiteral(const Decoder::SimdLoadLiteralArgs& args) {
+-    NonRaisingSimdScope non_raising(this);
+     GuestAddr target = GetInsnAddr() + args.offset;
+     Register addr = AllocTempReg();
+     if (addr == no_register) { Undefined(); return; }
+@@ -1274,7 +1272,6 @@
+   }
+ 
+   void SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArgs& args, Register base) {
+-    NonRaisingSimdScope non_raising(this);
+     // apply TBI mask before using base as memory operand.
+     base = ApplyTbi(base);
+     // Handle 128-bit SIMD load/store with immediate offset (STR/LDR Q-register).
+@@ -1375,7 +1372,6 @@
+   }
+ 
+   void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args, Register addr) {
+-    NonRaisingSimdScope non_raising(this);
+     // apply TBI mask before using addr as memory operand.
+     addr = ApplyTbi(addr);
+     // Handle 128-bit pair store/load (STP/LDP q-register).
+@@ -1447,7 +1443,6 @@
+ 
+   void SimdLoadStoreReg(const Decoder::SimdLoadStoreRegArgs& args,
+                         Register base, Register offset_reg) {
+-    NonRaisingSimdScope non_raising(this);
+     // Handle SIMD load/store with register offset:
+     //   LDR/STR Vt, [Xn, (X|W)m{, extend{ #shift}}]
+     // The offset register may need UXTW / SXTW / UXTX / SXTX extension
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
+index 0db7c36b69d52f01482c2d94dd0d7cf8c633c222..797ea7c7bb050633aa089064828edcda35c0e466 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_struct_ldst.inc
+@@ -33,7 +33,6 @@
+   void AdvSimdMultiStruct(uint8_t rt, uint8_t rn, uint8_t num_regs, uint8_t size,
+                           bool q, bool is_store, bool postindex, uint8_t rm,
+                           bool is_interleaved) {
+-    NonRaisingSimdScope non_raising(this);
+     UNUSED(size);  // For LD1/ST1 contiguous, the element size only matters
+                    // for post-index immediate math, and that is encoded by Q
+                    // (16- or 8-byte stride per register) — the transfer is
+@@ -178,7 +177,6 @@
+   }
+ 
+   void AdvSimdSingleStruct(const Decoder::AdvSimdSingleStructArgs& args) {
+-    NonRaisingSimdScope non_raising(this);
+     // JIT for LD1R / LD1 / ST1 single-element variants
+     // with num_regs == 1.  Critical for `calculate_gnu_hash_neon`'s tail
+     // (`ld1r v3.4s, [x10], #4`) in the dynamic linker — without this the
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc
+index 2439226c61568caa7ec89d7c6467fe14c9a2ad4f..1ec450644de093d345f8489104ab139f9352dde5 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc
+@@ -585,7 +585,6 @@
+   }
+ 
+   void AdvSimdExtract(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t index, bool q) {
+-    NonRaisingSimdScope non_raising(this);
+     // JIT for EXT Vd.<T>, Vn.<T>, Vm.<T>, #imm.
+     // Concatenates Vn:Vm and extracts a vector starting at byte `index`
+     // from Vn. Equivalent to:
+@@ -655,7 +654,6 @@
+ 
+   void AdvSimdPermute(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t size,
+                       uint8_t opcode, bool q) {
+-    NonRaisingSimdScope non_raising(this);
+     // ZIP / UZP / TRN vector permute JIT
+     //
+     // opcode encoding (3 bits, from Decoder::DecodeAdvSimd at decoder.h:2808):
+@@ -1000,7 +998,6 @@
+   // (Vd == Vn, Vd == Vm, Vd == V(n+1)..) read the original source bytes.
+   void AdvSimdTableLookup(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t len,
+                           uint8_t op, bool q) {
+-    NonRaisingSimdScope non_raising(this);
+     const uint8_t table_regs = static_cast<uint8_t>(len + 1);  // 1..4
+     const int32_t vm_off = VRegOffset(rm);
+     const int32_t vd_off = VRegOffset(rd);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index d34f32535edd907e9ed2482ffd64edaaf10a209b..606309d6027ee173d2f9f2cb563c8708c04650ef 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -3087,7 +3087,6 @@
+         const bool is_signed =
+             (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSshl);
+         if (args.size == 0b10 && host_platform::kHasAVX2) {
+-          NonRaisingSimdScope non_raising(this);
+           SimdRegister value = AllocTempSimdReg();
+           SimdRegister count = AllocTempSimdReg();
+           SimdRegister left = AllocTempSimdReg();
+diff --git a/guest_os_primitives/Android.bp b/guest_os_primitives/Android.bp
+index 2d78d6c441ae2573535f4ba532027920cfa8aa67..54d4c9dc57f9bcfe7b27ec1eb4f2f0805bf00676 100644
+--- a/guest_os_primitives/Android.bp
++++ b/guest_os_primitives/Android.bp
+@@ -294,6 +294,7 @@ cc_test_library {
+     srcs: [
+         "arm64/guest_setjmp_test.cc",
+         "arm64/guest_signal_action_dual_abi_test.cc",
++        "arm64/guest_signal_fp_env_test.cc",
+         "arm64/guest_signal_handling_glibc_test.cc",
+         "arm64/guest_thread_clone_glibc_test.cc",
+         "arm64/ucontext_layout_test.cc",
+diff --git a/guest_os_primitives/arm64/guest_context_arch.h b/guest_os_primitives/arm64/guest_context_arch.h
+index 374b15b937105b5452f23df537a74b0c19ee4d95..c83b2662f2b28f0fa9e2057b6e32e27b9d01833a 100644
+--- a/guest_os_primitives/arm64/guest_context_arch.h
++++ b/guest_os_primitives/arm64/guest_context_arch.h
+@@ -63,10 +63,9 @@ class GuestContext {
+     // FPSR bit layout (ARM ARM C5.2.8): bits[31:27]=N,Z,C,V,QC; bit[7]=IDC;
+     // bit[4]=IXC; etc. Bionic-built handlers reading uc_mcontext FPSIMD see
+     // QC (saturation) — populated when SIMD ops saturate — as well as IDC
+-    // for the emulated input-denormal flag. We don't currently emulate the
+-    // arithmetic exception bits beyond IDC, so this is the full set of FPSR
+-    // bits we can faithfully report.
+-    fpsimd->fpsr = cpu->emulated_fpsr;
++    // for the emulated input-denormal flag. The arithmetic exception bits are
++    // still in MXCSR.
++    fpsimd->fpsr = cpu->emulated_fpsr | GetHostFpsrFlags();
+     fpsimd->fpcr = cpu->cached_fpcr;
+     static_assert(sizeof(cpu->v) == sizeof(fpsimd->vregs));
+     memcpy(fpsimd->vregs, cpu->v, sizeof(fpsimd->vregs));
+diff --git a/guest_os_primitives/arm64/guest_signal_fp_env_test.cc b/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..590e76ba3047be2eeee5f91ee0bb8a327a76b33e
+--- /dev/null
++++ b/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
+@@ -0,0 +1,88 @@
++// A handler must see the FP environment of the code it interrupts, as the kernel leaves it on Arm.
++
++#include "gtest/gtest.h"
++
++#include <pthread.h>
++#include <signal.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include <cstdint>
++
++#include "berberis/guest_abi/guest_call.h"
++#include "berberis/guest_os_primitives/guest_map_shadow.h"
++#include "berberis/guest_os_primitives/guest_signal.h"
++#include "berberis/guest_os_primitives/guest_signal_arch.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime/berberis.h"
++
++namespace berberis {
++
++namespace {
++
++struct Result {
++  uint64_t fpsr;           // MRS in the handler.
++  uint64_t ucontext_fpsr;  // In fpsimd_context.
++  uint64_t two_thirds;     // Computed in the handler.
++};
++
++// The signal is delivered inside a syscall, so the guest handler runs on top of the host's.
++TEST(GuestSignalFpEnv, HandlerInheritsFpcrAndFpsr) {
++  pthread_t thread;
++  Result result{};
++  auto body = [](void* arg) -> void* {
++    InitBerberis();
++    alignas(8) static const uint32_t handler[] = {
++        0xd53b442a,  // mrs x10, fpsr
++        0xb941d84b,  // ldr w11, [x2, #472] (fpsimd_context.fpsr)
++        0xa9002eaa,  // stp x10, x11, [x21]
++        0x1e201000,  // fmov s0, #2.0
++        0x1e211001,  // fmov s1, #3.0
++        0x1e211800,  // fdiv s0, s0, s1
++        0x1e26000a,  // fmov w10, s0
++        0xf9000aaa,  // str x10, [x21, #16]
++        0xd65f03c0,  // ret
++    };
++    static const uint32_t code[] = {
++        0xa9bf57fe,  // stp x30, x21, [sp, #-16]!
++        0xaa0003f5,  // mov x21, x0
++        0xaa0103e0,  // mov x0, x1
++        0xaa0203e1,  // mov x1, x2
++        0xd2800142,  // mov x2, #10 (SIGUSR1)
++        0x52a01803,  // mov w3, #0xc00000
++        0xd51b4403,  // msr fpcr, x3 (round toward zero)
++        0xd51b443f,  // msr fpsr, xzr
++        0x1e2e1000,  // fmov s0, #1.0
++        0x1e2703e1,  // fmov s1, wzr
++        0x1e211800,  // fdiv s0, s0, s1
++        0xd2801068,  // mov x8, #131 (tgkill)
++        0xd4000001,  // svc #0
++        0xd51b441f,  // msr fpcr, xzr
++        0xa8c157fe,  // ldp x30, x21, [sp], #16
++        0xd65f03c0,  // ret
++    };
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(handler), sizeof(handler));
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
++    Guest_sigaction action{}, old_action{};
++    action.guest_sa_sigaction = ToGuestAddr(handler);
++    action.sa_flags = SA_SIGINFO;
++    int error = 0;
++    EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error));
++    GuestCall call;
++    call.AddArgGuestAddr(ToGuestAddr(arg));
++    call.AddArgInt64(getpid());
++    call.AddArgInt64(syscall(SYS_gettid));
++    call.RunVoid(ToGuestAddr(code));
++    EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &old_action, nullptr, &error));
++    return nullptr;
++  };
++  ASSERT_EQ(0, pthread_create(&thread, nullptr, body, &result));
++  ASSERT_EQ(0, pthread_join(thread, nullptr));
++  EXPECT_EQ(result.fpsr, 2u);  // DZC
++  EXPECT_EQ(result.ucontext_fpsr, 2u);
++  EXPECT_EQ(result.two_thirds, 0x3f2aaaaau);  // Rounded to nearest it ends in b.
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/guest_os_primitives/arm64/ucontext_layout_test.cc b/guest_os_primitives/arm64/ucontext_layout_test.cc
+index bfe634588f16ad9266047f4b2fd6ca8ad486398f..0e8b55066b5f3a11f7c2127debbdf5bc68ed4024 100644
+--- a/guest_os_primitives/arm64/ucontext_layout_test.cc
++++ b/guest_os_primitives/arm64/ucontext_layout_test.cc
+@@ -135,7 +135,7 @@ TEST(UContextLayout, FpsimdEmbeddedInReservedWithBionicMagic) {
+   // FPSR/FPCR must be populated from the matching CPUState fields. Bionic
+   // signal handlers reading uc_mcontext to inspect saturation (QC) or the
+   // rounding mode expect these at offsets 8/12 inside the FPSIMD block.
+-  EXPECT_EQ(ReadAt<uint32_t>(reserved, kFpsimdFpsrOff), cpu.emulated_fpsr);
++  EXPECT_EQ(ReadAt<uint32_t>(reserved, kFpsimdFpsrOff), cpu.emulated_fpsr | GetHostFpsrFlags());
+   EXPECT_EQ(ReadAt<uint32_t>(reserved, kFpsimdFpcrOff), cpu.cached_fpcr);
+ 
+   for (size_t i = 0; i < 32; ++i) {
+@@ -170,7 +170,8 @@ TEST(UContextLayout, RestoreRoundTrip) {
+   EXPECT_EQ(restored.sp, orig.sp);
+   EXPECT_EQ(restored.insn_addr, orig.insn_addr);
+   EXPECT_EQ(restored.flags, orig.flags);
+-  EXPECT_EQ(restored.emulated_fpsr, orig.emulated_fpsr) << "fpsr round-trip";
++  // Save adds the exception flags that are still in the host's status register.
++  EXPECT_EQ(restored.emulated_fpsr, orig.emulated_fpsr | GetHostFpsrFlags()) << "fpsr round-trip";
+   EXPECT_EQ(restored.cached_fpcr, orig.cached_fpcr) << "fpcr round-trip";
+   for (size_t i = 0; i < 32; ++i) {
+     EXPECT_EQ(restored.v[i], orig.v[i]) << "v[" << i << "] round-trip";
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index a6a923d4ced38b8a74c9ea0308fdb063038fa402..6b8ea917f74e4a2875af2c644b169255b3527de7 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -24,6 +24,9 @@
+ #include <mutex>
+ // region digitalis
+ #include <android/log.h>
++#if defined(__x86_64__)
++#include <xmmintrin.h>
++#endif
+ // endregion
+ 
+ #if defined(__BIONIC__)
+@@ -176,6 +179,13 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
+   thread->EnqueueSignalFromHost(*info, ucontext);
+   if (!prev_pending_signals_enabled) {
+     CHECK_EQ(GetResidence(*thread->state()), kOutsideGeneratedCode);
++    // region digitalis
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
++    // The kernel starts a host handler with a default MXCSR, but an Arm one with the FPCR and FPSR
++    // of the interrupted code. sigreturn restores MXCSR.
++    _mm_setcsr(ucontext->uc_mcontext.fpregs->mxcsr);
++#endif
++    // endregion
+     thread->ProcessAndDisablePendingSignals();
+     if (attached) {
+       DetachCurrentThread();
+diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+index 4ac53df1999092e9ebbab9e9d742c1d1c3d0a593..6ef7bf8d9b39a7a6e36eee297d1279721ca672fd 100644
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -118,6 +118,32 @@ static_assert(kFlagsFpEqual == 0x4100);
+ static_assert(kFlagsFpUnordered == 0x0101);
+ #endif
+ 
++// The cumulative exception flags guest FP instructions have left in MXCSR, at
++// their FPSR positions:
++//
++//   MXCSR[0] IE (invalid)   -> FPSR[0] IOC
++//   MXCSR[2] ZE (div-zero)  -> FPSR[1] DZC
++//   MXCSR[3] OE (overflow)  -> FPSR[2] OFC
++//   MXCSR[4] UE (underflow) -> FPSR[3] UFC
++//   MXCSR[5] PE (inexact)   -> FPSR[4] IXC
++//
++// MXCSR[1] DE has no counterpart. It is raised when DAZ is off, whereas Arm's
++// IDC needs FPCR.FZ and an input actually flushed.
++//
++// Translated code does not copy the flags to CPUState::emulated_fpsr, which
++// costs about 20 cycles: both registers are sticky, and nothing but the guest's
++// own writes to FPSR clears MXCSR. So whoever shows FPSR to the guest has to
++// merge them. (Arm ARM C5.2.8, Intel SDM 11.6.6.)
++inline uint32_t GetHostFpsrFlags() {
++#if defined(__x86_64__)
++  uint32_t mxcsr;
++  asm volatile("stmxcsr %0" : "=m"(mxcsr));
++  return (mxcsr & 1u) | ((mxcsr >> 1) & 0x1eu);
++#else
++  return 0;
++#endif
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_GUEST_STATE_GUEST_STATE_ARCH_H_

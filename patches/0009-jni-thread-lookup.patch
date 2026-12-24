@@ -1,0 +1,621 @@
+diff --git a/guest_os_primitives/Android.bp b/guest_os_primitives/Android.bp
+index 54d4c9dc57f9bcfe7b27ec1eb4f2f0805bf00676..4a2a95bd9d3f5822b780585e2b48320bc06d0432 100644
+--- a/guest_os_primitives/Android.bp
++++ b/guest_os_primitives/Android.bp
+@@ -292,6 +292,7 @@ cc_test_library {
+     name: "libberberis_guest_os_primitives_arm64_unit_tests",
+     defaults: ["berberis_test_library_defaults_64"],
+     srcs: [
++        "arm64/current_guest_thread_test.cc",
+         "arm64/guest_setjmp_test.cc",
+         "arm64/guest_signal_action_dual_abi_test.cc",
+         "arm64/guest_signal_fp_env_test.cc",
+diff --git a/guest_os_primitives/arm64/current_guest_thread_test.cc b/guest_os_primitives/arm64/current_guest_thread_test.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e2c777744351c36a9de52ce920154426137a52a
+--- /dev/null
++++ b/guest_os_primitives/arm64/current_guest_thread_test.cc
+@@ -0,0 +1,204 @@
++// GetCurrentGuestThread() remembers its answer in host TLS. It must do so on ordinary threads, and
++// must not hand out another thread's GuestThread where host TLS is shared (raw CLONE_VM clones) or
++// copied (fork).
++
++#include "gtest/gtest.h"
++
++#include <linux/futex.h>
++#include <pthread.h>
++#include <sched.h>
++#include <sys/syscall.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cstdint>
++#include <functional>
++
++#include "berberis/base/gettid.h"
++#include "berberis/guest_abi/function_wrappers.h"
++#include "berberis/guest_os_primitives/guest_map_shadow.h"
++#include "berberis/guest_os_primitives/guest_thread.h"
++#include "berberis/guest_os_primitives/guest_thread_manager.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime/berberis.h"
++
++#include "guest_thread_manager_impl.h"
++#include "guest_thread_map.h"
++
++namespace berberis {
++
++namespace {
++
++// Each test marks or replaces the TLS of the thread it runs on.
++void RunOnNewThread(std::function<void()> body) {
++  pthread_t thread;
++  ASSERT_EQ(0,
++            pthread_create(
++                &thread,
++                nullptr,
++                [](void* arg) -> void* {
++                  InitBerberis();
++                  (*static_cast<std::function<void()>*>(arg))();
++                  return nullptr;
++                },
++                &body));
++  ASSERT_EQ(0, pthread_join(thread, nullptr));
++}
++
++// Whether the current thread is found without the thread table.
++bool IsRememberedInTls() {
++  GuestThreadMap* map = GuestThreadMap::GetInstance();
++  GuestThread* thread = GetCurrentGuestThread();
++  map->RemoveThread(GettidSyscall());
++  bool attached = false;
++  GuestThread* found = AttachCurrentThread(false, &attached);
++  if (attached) {
++    DetachCurrentThread();
++  }
++  map->InsertThread(GettidSyscall(), thread);
++  return found == thread;
++}
++
++struct CloneResult {
++  std::atomic<pid_t> tid = 0;
++  std::atomic<uint32_t> release = 1;
++  GuestThread* thread = nullptr;
++  GuestThread* thread_in_table = nullptr;
++};
++
++void RecordClone(CloneResult* result) {
++  result->thread = GetCurrentGuestThread();
++  result->thread_in_table = GuestThreadMap::GetInstance()->FindThread(GettidSyscall());
++  result->tid = GettidSyscall();
++  while (result->release == 0) {
++    sched_yield();
++  }
++}
++
++pid_t Clone(int flags, CloneResult* result, std::atomic<pid_t>* child_tid) {
++  static const uint32_t code[] = {
++      0xd4000001,  // svc #0 (the clone, skipped)
++      0xaa0103e0,  // mov x0, x1
++      0xd63f0040,  // blr x2
++      0xd2800000,  // mov x0, #0
++      0xd2800ba8,  // mov x8, #93 (__NR_exit)
++      0xd4000001,  // svc #0
++  };
++  alignas(16) static uint8_t stack[64 * 1024];
++  GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
++  WrapHostFunction(RecordClone, "RecordClone");
++  GuestThread* parent = GetCurrentGuestThread();
++  auto& cpu = parent->state()->cpu;
++  cpu.insn_addr = ToGuestAddr(code);
++  cpu.x[1] = ToGuestAddr(result);
++  cpu.x[2] = ToGuestAddr(RecordClone);
++  return CloneGuestThread(
++      parent, flags, ToGuestAddr(stack + sizeof(stack)), 0, 0, ToGuestAddr(child_tid));
++}
++
++TEST(CurrentGuestThread, IsRememberedInTls) {
++  RunOnNewThread([] {
++    GuestThread* thread = GetCurrentGuestThread();
++    EXPECT_EQ(thread, GuestThreadMap::GetInstance()->FindThread(GettidSyscall()));
++    EXPECT_TRUE(IsRememberedInTls());
++    bool attached = true;
++    EXPECT_EQ(thread, AttachCurrentThread(false, &attached));
++    EXPECT_FALSE(attached);
++  });
++}
++
++TEST(CurrentGuestThread, IsForgottenOnDetach) {
++  RunOnNewThread([] {
++    for (int i = 0; i < 2; i++) {
++      bool attached = false;
++      GuestThread* thread = AttachCurrentThread(false, &attached);
++      EXPECT_TRUE(attached);
++      EXPECT_EQ(thread, GetCurrentGuestThread());
++      DetachCurrentThread();
++    }
++  });
++}
++
++TEST(CurrentGuestThread, RawCloneIsNotMistakenForItsParent) {
++  RunOnNewThread([] {
++    GuestThread* parent = GetCurrentGuestThread();
++    CloneResult result;
++    result.release = 0;
++    std::atomic<pid_t> child_tid = 1;
++    pid_t tid = Clone(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
++                          CLONE_SYSVSEM | CLONE_CHILD_CLEARTID,
++                      &result,
++                      &child_tid);
++    ASSERT_GT(tid, 0);
++    while (result.tid == 0) {
++      sched_yield();
++    }
++    // Both are running.
++    EXPECT_EQ(parent, GetCurrentGuestThread());
++    result.release = 1;
++    while (pid_t value = child_tid) {
++      syscall(SYS_futex, &child_tid, FUTEX_WAIT, value, nullptr, nullptr, 0);
++    }
++    EXPECT_EQ(tid, result.tid);
++    EXPECT_NE(nullptr, result.thread);
++    EXPECT_NE(parent, result.thread);
++    EXPECT_EQ(result.thread_in_table, result.thread);
++    EXPECT_EQ(parent, GetCurrentGuestThread());
++  });
++}
++
++TEST(CurrentGuestThread, VforkChildIsNotMistakenForItsParent) {
++  RunOnNewThread([] {
++    GuestThread* parent = GetCurrentGuestThread();
++    CloneResult result;
++    pid_t pid = Clone(CLONE_VM | CLONE_VFORK | SIGCHLD, &result, nullptr);
++    ASSERT_GT(pid, 0);
++    ASSERT_EQ(pid, waitpid(pid, nullptr, 0));
++    EXPECT_EQ(pid, result.tid);
++    EXPECT_NE(nullptr, result.thread);
++    EXPECT_NE(parent, result.thread);
++    EXPECT_EQ(result.thread_in_table, result.thread);
++    EXPECT_EQ(parent, GetCurrentGuestThread());
++    // The child is gone, so host TLS tells the thread again.
++    EXPECT_TRUE(IsRememberedInTls());
++  });
++}
++
++// Runs check in the child of make_child.
++void ExpectInChild(const std::function<pid_t()>& make_child, const std::function<bool()>& check) {
++  pid_t pid = make_child();
++  if (pid == 0) {
++    _exit(check() ? 0 : 1);
++  }
++  ASSERT_GT(pid, 0);
++  int status = -1;
++  ASSERT_EQ(pid, waitpid(pid, &status, 0));
++  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
++}
++
++TEST(CurrentGuestThread, HostForkAttachesAnew) {
++  RunOnNewThread([] {
++    GuestThread* parent = GetCurrentGuestThread();
++    ExpectInChild(fork, [parent] {
++      GuestThread* thread = GetCurrentGuestThread();
++      return thread != parent &&
++             thread == GuestThreadMap::GetInstance()->FindThread(GettidSyscall());
++    });
++    EXPECT_EQ(parent, GetCurrentGuestThread());
++  });
++}
++
++TEST(CurrentGuestThread, GuestForkKeepsGuestThread) {
++  RunOnNewThread([] {
++    GuestThread* parent = GetCurrentGuestThread();
++    ExpectInChild([parent] { return CloneGuestThread(parent, SIGCHLD, 0, 0, 0, 0); },
++                  [parent] { return GetCurrentGuestThread() == parent && IsRememberedInTls(); });
++    EXPECT_EQ(parent, GetCurrentGuestThread());
++  });
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/guest_os_primitives/guest_thread_clone.cc b/guest_os_primitives/guest_thread_clone.cc
+index 204de80130ee4dc957ecde3037e4d23f66283201..fb738871ffea291c5e3a8cfc5b45f90f6b7bb8bc 100644
+--- a/guest_os_primitives/guest_thread_clone.cc
++++ b/guest_os_primitives/guest_thread_clone.cc
+@@ -259,14 +259,21 @@ pid_t CloneGuestThread(GuestThread* thread,
+       pid = error == 0 ? 0 : -1;
+     } else
+ #endif
++    {
++      BeginHostTlsSharing();
++      pid = clone(RunClonedGuestThread,
++                  info.thread->GetHostStackTop(),
++                  flags & ~CLONE_SETTLS,
++                  &info,
++                  parent_tid,
++                  nullptr,
++                  child_tid);
++      // With CLONE_VFORK the kernel resumes the parent once the child has exited or called exec.
++      if (pid == -1 || (flags & CLONE_VFORK)) {
++        EndHostTlsSharing();
++      }
++    }
+     // endregion
+-    pid = clone(RunClonedGuestThread,
+-                info.thread->GetHostStackTop(),
+-                flags & ~CLONE_SETTLS,
+-                &info,
+-                parent_tid,
+-                nullptr,
+-                child_tid);
+     if (pid != -1) {
+       CHECK_EQ(0, sem_wait(&info.sem));  // Wait with blocked signals to avoid EINTR.
+     }
+diff --git a/guest_os_primitives/guest_thread_manager.cc b/guest_os_primitives/guest_thread_manager.cc
+index 80bacac3d14faba17b67bd7859a736794b77e9ba..c9ed477a5bd368fb7c134a28ed8ba2c263f1391b 100644
+--- a/guest_os_primitives/guest_thread_manager.cc
++++ b/guest_os_primitives/guest_thread_manager.cc
+@@ -19,7 +19,10 @@
+ // endregion
+ #include <pthread.h>
+ #include <sys/types.h>  // pid_t
+-#include <cstddef>      // size_t
++// region digitalis
++#include <atomic>
++// endregion
++#include <cstddef>  // size_t
+ 
+ #include "berberis/base/checks.h"
+ #include "berberis/base/tracing.h"
+@@ -41,6 +44,25 @@ namespace {
+ GuestThreadExitListenerFn g_guest_thread_exit_listener = nullptr;
+ 
+ // region digitalis
++// The current thread's entry of the thread table, so that calls into guest code need neither a
++// syscall nor the table's lock to find it. nullptr: look in the table.
++thread_local GuestThread* g_current_thread = nullptr;
++
++// How many raw CLONE_VM clones may be running on this host TLS block besides its owner (see
++// BeginHostTlsSharing). While there are any, thread-locals do not tell which thread is running.
++thread_local std::atomic<int> g_host_tls_sharers = 0;
++
++void SetCurrentThread(GuestThread* thread) {
++  g_current_thread = g_host_tls_sharers.load(std::memory_order_relaxed) == 0 ? thread : nullptr;
++}
++
++// A host fork() copies the parent's thread-locals, but the child has a new tid and so attaches
++// anew. (Forks by the guest go through ResetCurrentGuestThreadAfterFork.)
++void ForgetCurrentThread() {
++  g_host_tls_sharers.store(0, std::memory_order_relaxed);
++  g_current_thread = nullptr;
++}
++
+ void GuestThreadDtor(void* arg) {
+ // endregion
+   // TLS cache was cleared by pthread_exit.
+@@ -73,15 +95,39 @@ GuestThreadExitListenerFn RegisterGuestThreadExitListener(GuestThreadExitListene
+ void InitGuestThreadManager() {
+   // Here we don't need pthread_once, which is not reentrant due to spinlocks.
+   CHECK_EQ(0, pthread_key_create(&g_guest_thread_key, GuestThreadDtor));
++  // region digitalis
++  CHECK_EQ(0, pthread_atfork(nullptr, nullptr, ForgetCurrentThread));
++  // endregion
++}
++
++// region digitalis
++void BeginHostTlsSharing() {
++  g_host_tls_sharers.fetch_add(1, std::memory_order_relaxed);
++  g_current_thread = nullptr;
+ }
+ 
++void EndHostTlsSharing() {
++  g_host_tls_sharers.fetch_sub(1, std::memory_order_relaxed);
++}
++// endregion
++
+ GuestThread* GetCurrentGuestThread() {
++  // region digitalis
++  if (GuestThread* thread = g_current_thread) {
++    return thread;
++  }
++  // endregion
+   bool attached;
+   return AttachCurrentThread(true, &attached);
+ }
+ 
+ void ResetCurrentGuestThreadAfterFork(GuestThread* thread) {
+   GuestThreadMap::GetInstance()->ResetThreadTable(GettidSyscall(), thread);
++  // region digitalis
++  // The child has its own copy of the host TLS.
++  g_host_tls_sharers.store(0, std::memory_order_relaxed);
++  g_current_thread = thread;
++  // endregion
+ #if defined(__BIONIC__)
+   // Force (host) bionic to update cached tid if necessary
+   // 1. Bionic `clone` implementation resets cached `tid` before syscall
+@@ -122,6 +168,9 @@ void ExitCurrentThread(int status) {
+ 
+   // Remove thread from global table.
+   GuestThread* thread = GuestThreadMap::GetInstance()->RemoveThread(tid);
++  // region digitalis
++  SetCurrentThread(nullptr);
++  // endregion
+   if (kInstrumentGuestThread) {
+     OnRemoveGuestThread(tid, thread);
+   }
+@@ -177,6 +226,12 @@ void FlushGuestCodeCache() {
+ //
+ // ATTENTION: Can be interrupted!
+ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached) {
++  // region digitalis
++  if (GuestThread* thread = g_current_thread) {
++    *attached = false;
++    return thread;
++  }
++  // endregion
+   // The following code is not reentrant!
+   ScopedSignalBlocker signal_blocker;
+ 
+@@ -184,6 +239,9 @@ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached) {
+   GuestThread* thread = GuestThreadMap::GetInstance()->FindThread(tid);
+   if (thread) {
+     // Thread was already attached.
++    // region digitalis
++    SetCurrentThread(thread);
++    // endregion
+     *attached = false;
+     return thread;
+   }
+@@ -226,6 +284,9 @@ void InsertCurrentThread(GuestThread* thread, bool register_dtor) {
+   // If signal came after we checked tls cache or table but before we blocked signals, it should
+   // have attached AND detached the thread!
+   GuestThreadMap::GetInstance()->InsertThread(tid, thread);
++  // region digitalis
++  SetCurrentThread(thread);
++  // endregion
+   if (register_dtor) {
+     CHECK_EQ(0, pthread_setspecific(g_guest_thread_key, thread));
+   }
+@@ -248,6 +309,9 @@ void DetachCurrentThread() {
+ 
+   // Remove thread from global table.
+   GuestThread* thread = GuestThreadMap::GetInstance()->RemoveThread(tid);
++  // region digitalis
++  SetCurrentThread(nullptr);
++  // endregion
+   if (kInstrumentGuestThread) {
+     OnRemoveGuestThread(tid, thread);
+   }
+diff --git a/guest_os_primitives/guest_thread_manager_impl.h b/guest_os_primitives/guest_thread_manager_impl.h
+index 637d98bbb460fdbd7f039f9ad126ae4ef681a4d4..a955ff8c250e384c3a97ce697ddc3b0672de61a3 100644
+--- a/guest_os_primitives/guest_thread_manager_impl.h
++++ b/guest_os_primitives/guest_thread_manager_impl.h
+@@ -25,6 +25,13 @@ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached);
+ void DetachCurrentThread();
+ void InsertCurrentThread(GuestThread* thread, bool register_dtor);
+ 
++// region digitalis
++// Call before a raw CLONE_VM clone: the child runs on the caller's host TLS, so from then on
++// neither of them may be found by a thread-local. End it if the child is known to be gone.
++void BeginHostTlsSharing();
++void EndHostTlsSharing();
++// endregion
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_GUEST_OS_PRIMITIVES_GUEST_THREAD_MANAGER_IMPL_H_
+\ No newline at end of file
+diff --git a/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread.h b/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread.h
+index ab0301750e2c75a7964556007a37678da213ee6b..a19fd56240d1b645464f18fc21421637c7f946a7 100644
+--- a/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread.h
++++ b/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread.h
+@@ -87,6 +87,9 @@ class GuestThread {
+   void SetJoinableGuestPthread() { joinable_guest_pthread_ = true; }
+   // Counts the calls of the guest thread key destructor (GuestThreadDtor) and returns the count.
+   uint8_t CountPthreadKeyDtorRound() { return ++pthread_key_dtor_rounds_; }
++  // For the JNI layer: its record of the JNIEnv this thread used last.
++  void* last_jni_env() const { return last_jni_env_; }
++  void set_last_jni_env(void* jni_env) { last_jni_env_ = jni_env; }
+   // endregion
+ 
+   void ProcessPendingSignals();
+@@ -174,6 +177,11 @@ class GuestThread {
+ 
+   void* sig_alt_stack_ = nullptr;
+   size_t sig_alt_stack_size_ = 0;
++
++  // region digitalis
++  // At the end: the proxy libraries read the members above.
++  void* last_jni_env_ = nullptr;
++  // endregion
+ };
+ 
+ using GuestThreadExitListenerFn = void (*)(pid_t);
+diff --git a/jni/jni_trampolines.cc b/jni/jni_trampolines.cc
+index ed8a793eb124db9d6064792bcd0e33c1e1480e79..2c8d8100928b1f170f2e3b1f9f041582bbe07305 100644
+--- a/jni/jni_trampolines.cc
++++ b/jni/jni_trampolines.cc
+@@ -16,8 +16,9 @@
+ 
+ #include "berberis/jni/jni_trampolines.h"
+ 
+-#include <bit>
+ #include <sys/mman.h>
++#include <atomic>
++#include <bit>
+ 
+ #include <cstdint>
+ #include <cstring>
+@@ -37,6 +38,9 @@
+ #include "berberis/guest_abi/guest_params.h"
+ #include "berberis/guest_abi/guest_type.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
++// region digitalis
++#include "berberis/guest_os_primitives/guest_thread_manager.h"  // GetCurrentGuestThread
++// endregion
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/native_bridge/jmethod_shorty.h"
+@@ -310,6 +314,19 @@ void WrapJvmtiExtensionFunctionInfosIfNeeded(int extension_count,
+ #include "jvmti_ext_trampolines-inl.h"     // NOLINT(build/include)
+ #include "jvmti_trampolines-inl.h"         // NOLINT(build/include)
+ 
++// region digitalis
++// The JNIEnv a guest thread gets, together with what it was made from. The thread's GuestThread
++// points at the one used last, which answers nearly every conversion without the global map below.
++// It cannot dangle: a mapping is only removed when its thread exits.
++struct GuestJNIEnv {
++  JNIEnv env;
++  JNIEnv* host_env;
++  // The table host_env had when env was given guest_table, the guest's copy of it.
++  const JNINativeInterface* host_table;
++  const JNINativeInterface* guest_table;
++};
++// endregion
++
+ // According to our observations there is only one instance of JavaVM
+ // and there are 1 or sometimes more instances of JNIEnv per thread created
+ // by Java Runtime (JNIEnv instances are not shared between different threads).
+@@ -321,15 +338,20 @@ void WrapJvmtiExtensionFunctionInfosIfNeeded(int extension_count,
+ // It is likely that the new JNIEnv instance for the thread supersedes the
+ // previous one but the code below does not make this assumption.
+ struct JNIEnvMapping {
+-  std::deque<JNIEnv> guest_jni_envs;
+-  std::map<GuestType<JNIEnv*>, JNIEnv*> guest_to_host_jni_env;
+-  std::map<JNIEnv*, GuestType<JNIEnv*>> host_to_guest_jni_env;
++  // region digitalis
++  std::deque<GuestJNIEnv> guest_jni_envs;
++  std::map<GuestType<JNIEnv*>, GuestJNIEnv*> guest_to_host_jni_env;
++  std::map<JNIEnv*, GuestJNIEnv*> host_to_guest_jni_env;
++  // endregion
+ };
+ 
+ std::mutex g_jni_guard_mutex;
+ 
+ JavaVM g_guest_java_vm;
+-JavaVM* g_host_java_vm;
++// region digitalis
++// Set once, under g_jni_guard_mutex, before the guest gets to see g_guest_java_vm.
++std::atomic<JavaVM*> g_host_java_vm;
++// endregion
+ 
+ // TODO(b/399909631): Add a callback from GuestThread::Destroy to remove entries
+ // from this map.
+@@ -568,10 +590,20 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
+     return 0;
+   }
+   // region digitalis
++  GuestThread* thread = GetCurrentGuestThread();
++  auto* last = static_cast<GuestJNIEnv*>(thread->last_jni_env());
++  // ART swaps a thread's table in place to turn CheckJNI on or off and on runtime shutdown, and
++  // the guest may have replaced env.functions: the code below re-points the guest env then.
++  if (last && last->host_env == host_jni_env && last->host_table == host_jni_env->functions &&
++      last->env.functions == last->guest_table) {
++    return &last->env;
++  }
++
+   // Wrap this host env's JNINativeInterface table the first time we see it, and
+   // take the guest-private copy of it to point the guest env at. Per-table (not
+   // a single process-global flag) so a second Java runtime's fresh table — e.g.
+   // Chromium's forked sandboxed renderer — is wrapped too.
++  const JNINativeInterface* host_table = host_jni_env->functions;
+   const JNINativeInterface* guest_table = WrapJNIEnvTableOnce(host_jni_env);
+   // endregion
+ 
+@@ -579,37 +611,40 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
+   pid_t thread_id = GettidSyscall();
+   JNIEnvMapping& mapping = g_jni_env_mappings[thread_id];
+ 
++  // region digitalis
++  GuestJNIEnv* guest_jni_env;
+   auto it = mapping.host_to_guest_jni_env.find(host_jni_env);
+   if (it != mapping.host_to_guest_jni_env.end()) {
+-    // region digitalis
+-    // ART swaps a thread's table in place to turn CheckJNI on or off and on
+-    // runtime shutdown, so a cached guest env can be pointing at the copy of a
+-    // table the host no longer uses. Re-point it at the current table's copy.
+-    JNIEnv* cached_guest_jni_env = ToHostAddr(it->second);
+-    if (cached_guest_jni_env->functions != guest_table) {
+-      cached_guest_jni_env->functions = guest_table;
+-    }
+-    // endregion
+-    return it->second;
+-  }
+-
+-  mapping.guest_jni_envs.emplace_back(*host_jni_env);
+-  JNIEnv* guest_jni_env = &mapping.guest_jni_envs.back();
+-  // region digitalis
+-  guest_jni_env->functions = guest_table;
++    guest_jni_env = it->second;
++  } else {
++    guest_jni_env = &mapping.guest_jni_envs.emplace_back();
++    guest_jni_env->env = *host_jni_env;
++    guest_jni_env->host_env = host_jni_env;
++    auto [unused_it1, host_to_guest_inserted] =
++        mapping.host_to_guest_jni_env.try_emplace(host_jni_env, guest_jni_env);
++    CHECK(host_to_guest_inserted);
++
++    auto [unused_it2, guest_to_host_inserted] =
++        mapping.guest_to_host_jni_env.try_emplace(&guest_jni_env->env, guest_jni_env);
++    CHECK(guest_to_host_inserted);
++  }
++  guest_jni_env->env.functions = guest_table;
++  guest_jni_env->host_table = host_table;
++  guest_jni_env->guest_table = guest_table;
++  thread->set_last_jni_env(guest_jni_env);
++  return &guest_jni_env->env;
+   // endregion
+-  auto [unused_it1, host_to_guest_inserted] =
+-      mapping.host_to_guest_jni_env.try_emplace(host_jni_env, guest_jni_env);
+-  CHECK(host_to_guest_inserted);
+-
+-  auto [unused_it2, guest_to_host_inserted] =
+-      mapping.guest_to_host_jni_env.try_emplace(guest_jni_env, host_jni_env);
+-  CHECK(guest_to_host_inserted);
+-
+-  return guest_jni_env;
+ }
+ 
+ JNIEnv* ToHostJNIEnv(GuestType<JNIEnv*> guest_jni_env) {
++  // region digitalis
++  GuestThread* thread = GetCurrentGuestThread();
++  auto* last = static_cast<GuestJNIEnv*>(thread->last_jni_env());
++  if (last && &last->env == ToHostAddr(guest_jni_env)) {
++    return last->host_env;
++  }
++  // endregion
++
+   std::lock_guard<std::mutex> lock(g_jni_guard_mutex);
+   pid_t thread_id = GettidSyscall();
+   JNIEnvMapping& mapping = g_jni_env_mappings[thread_id];
+@@ -623,7 +658,10 @@ JNIEnv* ToHostJNIEnv(GuestType<JNIEnv*> guest_jni_env) {
+     return ToHostAddr(guest_jni_env);
+   }
+ 
+-  return it->second;
++  // region digitalis
++  thread->set_last_jni_env(it->second);
++  return it->second->host_env;
++  // endregion
+ }
+ 
+ // region digitalis
+@@ -719,7 +757,7 @@ GuestType<JavaVM*> ToGuestJavaVM(JavaVM* host_java_vm) {
+   if (g_host_java_vm != host_java_vm) {
+     TRACE("Warning: Unexpected host JavaVM: %p (expecting %p), passing as is",
+           host_java_vm,
+-          g_host_java_vm);
++          g_host_java_vm.load());
+     return host_java_vm;
+   }
+ 
+@@ -727,7 +765,6 @@ GuestType<JavaVM*> ToGuestJavaVM(JavaVM* host_java_vm) {
+ }
+ 
+ JavaVM* ToHostJavaVM(GuestType<JavaVM*> guest_java_vm) {
+-  std::lock_guard<std::mutex> lock(g_jni_guard_mutex);
+   if (ToHostAddr(guest_java_vm) == &g_guest_java_vm) {
+     return g_host_java_vm;
+   }

@@ -1,0 +1,1086 @@
+diff --git a/cpu_emulation/assembler/asm_defs.py b/cpu_emulation/assembler/asm_defs.py
+index 7b961bbd3cb0032cf6a818fc2abf52f0bdcde558..556d284a9a8f8322a60989a9e555c36b32838928 100644
+--- a/cpu_emulation/assembler/asm_defs.py
++++ b/cpu_emulation/assembler/asm_defs.py
+@@ -143,7 +143,7 @@ def is_implicit_reg(arg_type):
+                       'RCX', 'ECX', 'CL', 'ST', 'ST1',
+                       'RDX', 'EDX', 'DX', 'CC',
+                       'RBX', 'EBX', 'BX', 'SW',
+-                      'RDI', 'RSI', 'ESP', 'RSP', 'FLAGS')
++                      'RDI', 'RSI', 'ESP', 'RSP', 'XMM0', 'FLAGS')
+ 
+ 
+ def exactly_one_of(iterable):
+diff --git a/cpu_emulation/assembler/gen_asm_tests_x86.py b/cpu_emulation/assembler/gen_asm_tests_x86.py
+index 5517ad7e80e44bf857f1da506d07cb028a1160b3..28728898a8e3af58ffb89433ad53f7761dd448e4 100644
+--- a/cpu_emulation/assembler/gen_asm_tests_x86.py
++++ b/cpu_emulation/assembler/gen_asm_tests_x86.py
+@@ -239,7 +239,7 @@ FIXED_REGISTER_CLASSES = (
+     'CL', 'ECX', 'RCX', 'ST', 'ST1',
+     'DX', 'EDX', 'RDX', 'CC',
+     'BX', 'EBX', 'RBX', 'SW',
+-    'EBP', 'ESP', 'RSP', 'FLAGS'
++    'EBP', 'ESP', 'RSP', 'XMM0', 'FLAGS'
+ )
+ 
+ 
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86.json b/cpu_emulation/assembler/instructions/insn_def_x86.json
+index b16e69976febb16bef264d11f15d66462058b214..b6524b179540303c62b17f02e1d2c38a5f23b5e9 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86.json
+@@ -433,6 +433,9 @@
+         "Punpcklqdq": { "opcodes": [ "66", "0F", "6C" ] },
+         "Punpcklwd": { "opcodes": [ "66", "0F", "61" ] },
+         "Pxor": { "dependency_breaking": "true", "opcodes": [ "66", "0F", "EF" ] },
++        "Sha1msg2": { "feature": "SHA", "opcodes": [ "0F", "38", "CA" ] },
++        "Sha256msg1": { "feature": "SHA", "opcodes": [ "0F", "38", "CC" ] },
++        "Sha256msg2": { "feature": "SHA", "opcodes": [ "0F", "38", "CD" ] },
+         "Subpd": { "opcodes": [ "66", "0F", "5C" ] },
+         "Subps": { "opcodes": [ "0F", "5C" ] },
+         "Unpckhpd": { "opcodes": [ "66", "0F", "15" ] },
+@@ -2173,7 +2176,9 @@
+     },
+     {
+       "encodings": {
++        "Palignr": { "feature": "SSSE3", "opcodes": [ "66", "0F", "3A", "0F" ] },
+         "Pclmulqdq": { "feature": "CLMUL", "opcodes": [ "66", "0F", "3A", "44" ] },
++        "Sha1rnds4": { "feature": "SHA", "opcodes": [ "0F", "3A", "CC" ] },
+         "Shufpd": { "opcodes": [ "66", "0F", "C6" ] },
+         "Shufps": { "opcodes": [ "0F", "C6" ] }
+       },
+@@ -2514,6 +2519,16 @@
+         { "class": "FLAGS", "usage": "use" }
+       ]
+     },
++    {
++      "encodings": {
++        "Sha256rnds2": { "feature": "SHA", "opcodes": [ "0F", "38", "CB" ] }
++      },
++      "args": [
++        { "class": "XmmReg", "usage": "use_def" },
++        { "class": "XmmReg/VecMem128", "usage": "use" },
++        { "class": "XMM0", "usage": "use" }
++      ]
++    },
+     {
+       "encodings": {
+         "Shldl": { "opcodes": [ "0F", "A4" ], "type": "reg_to_rm" },
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir_builder.h b/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir_builder.h
+index 68eef9b1be368b96fccd672329c4dc816a1e6d77..83aea8438d0b17887ebea3171c063c8989d3ff53 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir_builder.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir_builder.h
+@@ -99,11 +99,8 @@ class MachineIRBuilder : public MachineIRBuilderBase<MachineIR> {
+             if constexpr (std::tuple_size_v<typename Operand::Class::RegistersList> == 1 &&
+                           !device_arch_info::kIsFLAGS<Operand>) {
+               auto dst = ir()->AllocVReg();
+-              if constexpr (Operand::Class::kSizeInBits > 32) {
+-                Gen<Copy>(dst, src, kMeta<&kGeneralReg64>);
+-              } else {
+-                Gen<Copy>(dst, src, kMeta<&kGeneralReg32>);
+-              }
++              Gen<Copy>(
++                  dst, src, kMeta<GetRegClassForCopy(&kRegisterClass<typename Operand::Class>)>);
+               src = dst;
+             }
+             if constexpr (HaveOutput(Binding::kArgInfo)) {
+diff --git a/cpu_emulation/backend/x86_64/lir_instructions.json b/cpu_emulation/backend/x86_64/lir_instructions.json
+index 454d72480051e4938836b1b62e588c6373355551..170b3cae354a5d4e2fa2863f07b3094db53ce05c 100644
+--- a/cpu_emulation/backend/x86_64/lir_instructions.json
++++ b/cpu_emulation/backend/x86_64/lir_instructions.json
+@@ -35,6 +35,7 @@
+         "HaddpsXRegXReg",
+         "AddsdXRegXReg",
+         "AddssXRegXReg",
++        "AesdecXRegXReg",
+         "AesdeclastXRegXReg",
+         "AesencXRegXReg",
+         "AesenclastXRegXReg",
+@@ -226,6 +227,7 @@
+         "PaddusbXRegXReg",
+         "PadduswXRegXReg",
+         "PaddwXRegXReg",
++        "PalignrXRegXRegImm",
+         "PandXRegXReg",
+         "PandnXRegXReg",
+         "PclmulqdqXRegXRegImm",
+@@ -313,6 +315,11 @@
+         "RoundsdXRegXRegImm",
+         "SetccReg",
+         "Sfence",
++        "Sha1msg2XRegXReg",
++        "Sha1rnds4XRegXRegImm",
++        "Sha256msg1XRegXReg",
++        "Sha256msg2XRegXReg",
++        "Sha256rnds2XRegXRegReg",
+         "ShufpdXRegXRegImm",
+         "ShufpsXRegXRegImm",
+         "SublRegImm",
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 958fc21d02f3bfc20503821a231132be64249b76..2d9398aef50d7fb7598275da84a6c3100d1dedff 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -28,7 +28,6 @@
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/backend/common/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir.h"
+-#include "berberis/base/arena_set.h"
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config.h"
+ #include "berberis/base/config_globals.h"
+@@ -2719,7 +2718,7 @@ void HeavyOptimizerFrontend::ResolveJumps() {
+ 
+     MachineInsnPosition pos = map_it->second;
+     MachineBasicBlock* target_containing_bb = pos.first;
+-    if (!target_containing_bb) {
++    if (!target_containing_bb || no_entry_.contains(target)) {
+       // Branch target is not in the current region.
+       continue;
+     }
+@@ -3176,6 +3175,7 @@ void HeavyOptimizerFrontend::Finalize(GuestAddr stop_pc) {
+   }
+ 
+   ResolveJumps();
++  ReuseShaStates();
+   FuseCondSelects();
+   FoldUnsignedCompareNZCV();
+   // A B.EQ/B.NE separated from CMP/TST by integer arithmetic could not use
+@@ -16382,6 +16382,8 @@ void HeavyOptimizerFrontend::Sm3partw2(uint8_t rd, uint8_t rn, uint8_t rm) {
+ //   AESE  Vd = AESENCLAST(Vd^Vn, 0)   AESD   Vd = AESDECLAST(Vd^Vn, 0)
+ //   AESMC Vd = AESENC(AESDECLAST(Vn, 0), 0)   (standalone MixColumns identity)
+ //   AESIMC Vd = AESIMC(Vn)
++// An AESMC right after the AESE that wrote its Vn makes a full round: AESENC(Vd^Vn, 0), where Vd
++// and Vn are the operands of the AESE. AESD and AESIMC pair up as AESDEC.
+ // opcode: 00=AESE, 01=AESD, 10=AESMC, 11=AESIMC. Bail to lite if no host AES-NI.
+ void HeavyOptimizerFrontend::CryptoAes(uint8_t rd, uint8_t rn, uint8_t opcode) {
+   if (!success()) {
+@@ -16395,6 +16397,16 @@ void HeavyOptimizerFrontend::CryptoAes(uint8_t rd, uint8_t rn, uint8_t opcode) {
+   const int32_t vn_off = GetVRegOffset(rn);
+   FpRegister zero = AllocZeroedSimdReg();  // zero round key / round constant
+   FpRegister result;
++  if (opcode >= 0b10 && aes_round_.next_pc == GetInsnAddr() && aes_round_.vreg == rn &&
++      aes_round_.opcode == opcode - 0b10) {
++    MachineReg input = aes_round_.input.machine_reg();
++    result = FpRegister{opcode == 0b10
++                            ? std::get<0>(Gen<x86_64::AesencXRegXReg>(input, zero.machine_reg()))
++                            : std::get<0>(Gen<x86_64::AesdecXRegXReg>(input, zero.machine_reg()))};
++    no_entry_.insert(GetInsnAddr());
++    builder_.GenSetSimd<16>(vd_off, result.machine_reg());
++    return;
++  }
+   switch (opcode) {
+     case 0b00:      // AESE
+     case 0b01: {    // AESD
+@@ -16403,12 +16415,11 @@ void HeavyOptimizerFrontend::CryptoAes(uint8_t rd, uint8_t rn, uint8_t opcode) {
+       FpRegister xn = AllocTempSimdReg();
+       builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+       GenRaw<x86_64::PxorXRegXReg>(xd.machine_reg(), xn.machine_reg());
+-      if (opcode == 0b00) {
+-        GenRaw<x86_64::AesenclastXRegXReg>(xd.machine_reg(), zero.machine_reg());
+-      } else {
+-        GenRaw<x86_64::AesdeclastXRegXReg>(xd.machine_reg(), zero.machine_reg());
+-      }
+-      result = xd;
++      result = FpRegister{
++          opcode == 0b00
++              ? std::get<0>(Gen<x86_64::AesenclastXRegXReg>(xd.machine_reg(), zero.machine_reg()))
++              : std::get<0>(Gen<x86_64::AesdeclastXRegXReg>(xd.machine_reg(), zero.machine_reg()))};
++      aes_round_ = {.next_pc = GetInsnAddr() + 4, .opcode = opcode, .vreg = rd, .input = xd};
+       break;
+     }
+     case 0b10: {    // AESMC = AESENC(AESDECLAST(Vn, 0), 0)
+@@ -16510,6 +16521,32 @@ struct HeavyOptimizerFrontend::Sha256Ops {
+     return VXor(VXor(VRotr(x, 17), VRotr(x, 19)), VShr(x, 10));
+   }
+ 
++  // The forms below are for hosts with SHA-NI (host_platform::kHasSHA).
++  template <template <typename> typename Insn>
++  FpRegister Binary(FpRegister a, FpRegister b) {
++    return FpRegister{std::get<0>(self->Gen<Insn>(a.machine_reg(), b.machine_reg()))};
++  }
++  FpRegister Permute(FpRegister x, int8_t imm) {
++    return FpRegister{std::get<0>(self->Gen<x86_64::PshufdXRegXRegImm>(x.machine_reg(), imm))};
++  }
++  FpRegister Reverse(FpRegister x) { return Permute(x, 0b00'01'10'11); }
++  // {x1,x0,y1,y0} and {x3,x2,y3,y2}. They turn Arm's SHA-256 state {e,f,g,h}, {a,b,c,d} into the
++  // host's {f,e,b,a}, {h,g,d,c}, and that into {e,f,g,h}, {a,b,c,d}.
++  FpRegister SwapLow(FpRegister x, FpRegister y) {
++    return FpRegister{std::get<0>(self->Gen<x86_64::ShufpsXRegXRegImm>(
++        x.machine_reg(), y.machine_reg(), int8_t{0b00'01'00'01}))};
++  }
++  FpRegister SwapHigh(FpRegister x, FpRegister y) {
++    return FpRegister{std::get<0>(self->Gen<x86_64::ShufpsXRegXRegImm>(
++        x.machine_reg(), y.machine_reg(), static_cast<int8_t>(0b10'11'10'11)))};
++  }
++  // Two rounds, with W+K in lanes 0 and 1 of wk. Returns the next {f,e,b,a}; the next {h,g,d,c}
++  // is the current {f,e,b,a}.
++  FpRegister TwoRounds(FpRegister hgdc, FpRegister feba, FpRegister wk) {
++    return FpRegister{std::get<0>(self->Gen<x86_64::Sha256rnds2XRegXRegReg>(
++        hgdc.machine_reg(), feba.machine_reg(), wk.machine_reg()))};
++  }
++
+   FpRegister Pack(Register w0, Register w1, Register w2, Register w3) {
+     FpRegister x = self->AllocTempSimdReg();
+     self->GenRaw<x86_64::MovdXRegReg>(x.machine_reg(), w0);
+@@ -16520,6 +16557,91 @@ struct HeavyOptimizerFrontend::Sha256Ops {
+   }
+ };
+ 
++// SHA256H overwrites {a,b,c,d}, which SHA256H2 needs too. So there is a MOV before SHA256H, right
++// before it or some vector operations earlier, and SHA256H uses either register of that MOV.
++std::optional<HeavyOptimizerFrontend::VectorMove> HeavyOptimizerFrontend::FindVectorMoveOf(
++    uint8_t vreg) {
++  constexpr GuestAddr kMaxDistance = 4 * 4;
++  uint32_t written = 0;
++  for (GuestAddr pc = GetInsnAddr(); pc > start_pc_ && GetInsnAddr() - pc < kMaxDistance;) {
++    pc -= 4;
++    const uint32_t insn = *ToHostAddr<const uint32_t>(pc);
++    const uint8_t dst = insn & 31;
++    const uint8_t src = insn >> 5 & 31;
++    // MOV Vd.16B, Vn.16B is ORR with twice the same source.
++    if ((insn & 0xFFE0FC00) == 0x4EA01C00 && (insn >> 16 & 31) == src &&
++        (dst == vreg || src == vreg)) {
++      if (dst == src || (written & (1u << dst | 1u << src))) return std::nullopt;
++      return VectorMove{pc, dst, src};
++    }
++    // SIMD and FP data processing writes no other V register than Vd.
++    if ((insn & 0x0E000000) != 0x0E000000) return std::nullopt;
++    written |= 1u << dst;
++  }
++  return std::nullopt;
++}
++
++void HeavyOptimizerFrontend::MayReuseShaState(int part, uint8_t vreg1, uint8_t vreg2) {
++  if (sha_rounds_.put && sha_rounds_.vregs[0] == vreg1 && sha_rounds_.vregs[1] == vreg2) {
++    sha_reuses_.push_back({.shuffle = builder_.bb()->insn_list().back(),
++                           .state = sha_rounds_.state[part].machine_reg(),
++                           .put = sha_rounds_.put,
++                           .vreg_offsets = {GetVRegOffset(vreg1), GetVRegOffset(vreg2)}});
++  }
++}
++
++// Replaces a shuffle by a copy of the state it would rebuild if nothing else can have written the
++// V registers in between: going back from the shuffle, every block has a single predecessor and
++// no instruction may write them, up to the one that did. Runs once ResolveJumps has split the
++// blocks at the targets of jumps.
++void HeavyOptimizerFrontend::ReuseShaStates() {
++  if (sha_reuses_.empty()) {
++    return;
++  }
++  auto* ir = builder_.ir();
++  auto may_write = [ir](const MachineInsn* insn, const ShaReuse& reuse) {
++    if (insn->opcode() == kMachineOpCallImm) return true;
++    if (ir->IsCPUStateGet(insn)) return false;
++    if (ir->IsCPUStatePut(insn)) {
++      // No access is wider than a V register.
++      constexpr int32_t kSize = 16;
++      const int32_t disp = x86_64::AsMachineInsnX86_64(insn)->disp();
++      return std::any_of(std::begin(reuse.vreg_offsets),
++                         std::end(reuse.vreg_offsets),
++                         [disp](int32_t off) { return disp < off + kSize && off < disp + kSize; });
++    }
++    for (int i = 0; i < insn->NumRegOperands(); ++i) {
++      if (insn->RegAt(i) == x86_64::kMachineRegRBP) return true;
++    }
++    return false;
++  };
++  auto is_unchanged =
++      [&](const ShaReuse& reuse, const MachineBasicBlock* bb, MachineInsnList::const_iterator it) {
++        // Between two groups of rounds there are a few loads, each of which ends a block.
++        for (int blocks = 0; blocks < 8; ++blocks) {
++          while (it != bb->insn_list().begin()) {
++            const MachineInsn* insn = *--it;
++            if (insn == reuse.put) return true;
++            if (may_write(insn, reuse)) return false;
++          }
++          if (bb->in_edges().size() != 1) return false;
++          bb = bb->in_edges()[0]->src();
++          it = bb->insn_list().end();
++        }
++        return false;
++      };
++  for (auto* bb : ir->bb_list()) {
++    for (auto it = bb->insn_list().begin(); it != bb->insn_list().end(); ++it) {
++      auto reuse = std::find_if(sha_reuses_.begin(), sha_reuses_.end(), [&](const ShaReuse& r) {
++        return r.shuffle == *it;
++      });
++      if (reuse != sha_reuses_.end() && is_unchanged(*reuse, bb, it)) {
++        *it = ir->NewInsn<berberis::Copy>((*it)->RegAt(0), reuse->state, &x86_64::kXmmReg);
++      }
++    }
++  }
++}
++
+ void HeavyOptimizerFrontend::CryptoSha3Reg(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t opcode) {
+   if (!success()) {
+     return;
+@@ -16536,6 +16658,25 @@ void HeavyOptimizerFrontend::CryptoSha3Reg(uint8_t rd, uint8_t rn, uint8_t rm, u
+   builder_.GenGetSimd<16>(vn.machine_reg(), GetVRegOffset(rn));
+   builder_.GenGetSimd<16>(vm.machine_reg(), GetVRegOffset(rm));
+ 
++  if (opcode <= 0b010 && host_platform::kHasSHA) {
++    // SHA1C (000) / SHA1P (001) / SHA1M (010) are SHA1RNDS4 with the lanes reversed. It takes the
++    // choice of f together with its round constant K, which Vm already contains, and e added to
++    // the word of the first round.
++    static constexpr uint32_t kRoundConstants[] = {0x5A827999, 0x6ED9EBA1, 0x8F1BBCDC};
++    FpRegister minus_k = AllocTempSimdReg();
++    GenRaw<x86_64::MovdXRegReg>(minus_k.machine_reg(), GetImm(-kRoundConstants[opcode]));
++    // Add e last: it comes out of earlier rounds, the rest is ready long before.
++    FpRegister w = op.VAdd(op.VAdd(op.Reverse(vm), op.Permute(minus_k, 0)), op.VBytesUp(vn, 12));
++    FpRegister dcba = op.Reverse(qd);
++    MayReuseShaState(0, rd, rd);
++    dcba = FpRegister{std::get<0>(Gen<x86_64::Sha1rnds4XRegXRegImm>(
++        dcba.machine_reg(), w.machine_reg(), static_cast<int8_t>(opcode)))};
++    SetVRegFull(rd, op.Reverse(dcba), /*q=*/true);
++    sha_rounds_ = {.vregs = {rd, rd},
++                   .state = {dcba, no_fp_register},
++                   .put = builder_.bb()->insn_list().back()};
++    return;
++  }
+   if (opcode <= 0b010) {
+     // SHA1C (000) / SHA1P (001) / SHA1M (010): four SHA-1 rounds.
+     // {a,b,c,d} = Vd lanes, e = Sn (Vn lane 0), w[j] = Vm lanes. Per round:
+@@ -16581,6 +16722,13 @@ void HeavyOptimizerFrontend::CryptoSha3Reg(uint8_t rd, uint8_t rn, uint8_t rm, u
+     // zero lanes the byte shifts bring in:
+     //   lo = t + σ1({m2,m3,0,0})    = {nd0, nd1, t2, t3};
+     //   nd = lo + σ1({0,0,nd0,nd1}) = {nd0, nd1, nd2, nd3}.
++    // SHA256MSG2 does both steps.
++    if (host_platform::kHasSHA) {
++      FpRegister n1n2n3m0{std::get<0>(
++          Gen<x86_64::PalignrXRegXRegImm>(vm.machine_reg(), vn.machine_reg(), int8_t{4}))};
++      SetVRegFull(rd, op.Binary<x86_64::Sha256msg2XRegXReg>(op.VAdd(n1n2n3m0, qd), vm), /*q=*/true);
++      return;
++    }
+     FpRegister t = op.VAdd(qd, op.VXor(op.VBytesDown(vn, 4), op.VBytesUp(vm, 12)));
+     FpRegister lo = op.VAdd(t, op.VLittleSigma1(op.VBytesDown(vm, 8)));
+     SetVRegFull(rd, op.VAdd(lo, op.VLittleSigma1(op.VBytesUp(lo, 8))), /*q=*/true);
+@@ -16590,6 +16738,40 @@ void HeavyOptimizerFrontend::CryptoSha3Reg(uint8_t rd, uint8_t rn, uint8_t rm, u
+   // SHA256H (100): X = Vd, Y = Vn; SHA256H2 (101): X = Vn, Y = Vd.
+   FpRegister xreg = (opcode == 0b100) ? qd : vn;
+   FpRegister yreg = (opcode == 0b100) ? vn : qd;
++  if (host_platform::kHasSHA) {
++    if (opcode == 0b101 && sha_rounds_.next_pc == GetInsnAddr() && sha_rounds_.old_abcd == rn &&
++        sha_rounds_.vregs[1] == rd && sha_rounds_.wk == rm) {
++      // The SHA256H did these rounds already, provided that the MOV ran before it.
++      for (GuestAddr pc = sha_rounds_.move_pc + 4; pc <= GetInsnAddr(); pc += 4) {
++        no_entry_.insert(pc);
++      }
++      SetVRegFull(rd, op.SwapLow(sha_rounds_.state[0], sha_rounds_.state[1]), /*q=*/true);
++      sha_rounds_.put = builder_.bb()->insn_list().back();
++      return;
++    }
++    std::optional<VectorMove> move;
++    if (opcode == 0b100 && rn != rd && rm != rd) move = FindVectorMoveOf(rd);
++    FpRegister feba = op.SwapLow(yreg, xreg);
++    // SHA-1 rounds leave another state, for a single register. So never match two equal ones.
++    const bool may_reuse = move && move->src != rn;
++    if (may_reuse) MayReuseShaState(0, move->src, rn);
++    FpRegister hgdc = op.SwapHigh(yreg, xreg);
++    if (may_reuse) MayReuseShaState(1, move->src, rn);
++    FpRegister mid = op.TwoRounds(hgdc, feba, vm);
++    FpRegister last = op.TwoRounds(feba, mid, op.Permute(vm, 0b01'00'11'10));
++    SetVRegFull(rd, (opcode == 0b100) ? op.SwapHigh(last, mid) : op.SwapLow(last, mid), /*q=*/true);
++    sha_rounds_ = {};
++    if (move) {
++      sha_rounds_ = {.move_pc = move->pc,
++                     .next_pc = GetInsnAddr() + 4,
++                     .old_abcd = rd == move->dst ? move->src : move->dst,
++                     .wk = rm,
++                     .vregs = {rd, rn},
++                     .state = {last, mid},
++                     .put = nullptr};
++    }
++    return;
++  }
+   Register x0 = op.Lane(xreg, 0), x1 = op.Lane(xreg, 1), x2 = op.Lane(xreg, 2),
+            x3 = op.Lane(xreg, 3);
+   Register y0 = op.Lane(yreg, 0), y1 = op.Lane(yreg, 1), y2 = op.Lane(yreg, 2),
+@@ -16624,6 +16806,11 @@ void HeavyOptimizerFrontend::CryptoSha2Reg(uint8_t rd, uint8_t rn, uint8_t opcod
+   builder_.GenGetSimd<16>(vn.machine_reg(), GetVRegOffset(rn));
+   if (opcode == 0b00) {
+     // SHA1H: Sd = ROL(Sn, 30), upper 96 bits zeroed (MOVD zero-extends).
++    if (host_platform::kHasSHA) {
++      // The rounds before and after it are vector operations: stay there.
++      SetVRegFull(rd, op.VBytesDown(op.VRotr(op.VBytesUp(vn, 12), 2), 12), /*q=*/true);
++      return;
++    }
+     Register r = op.Rotr(op.Lane(vn, 0), 2);
+     FpRegister res = AllocTempSimdReg();
+     GenRaw<x86_64::MovdXRegReg>(res.machine_reg(), r);
+@@ -16637,12 +16824,23 @@ void HeavyOptimizerFrontend::CryptoSha2Reg(uint8_t rd, uint8_t rn, uint8_t opcod
+     // r = ROL(d ^ {n1,n2,n3,0}, 1) gives t0..t2 and r3 = ROL(d3, 1). A rotate
+     // distributes over XOR, so t3 = r3 ^ ROL(t0, 1): move r0 up to lane 3
+     // (zeros elsewhere), rotate it, and XOR it in.
++    // SHA1MSG2 is the same with the lanes reversed.
++    if (host_platform::kHasSHA) {
++      SetVRegFull(rd,
++                  op.Reverse(op.Binary<x86_64::Sha1msg2XRegXReg>(op.Reverse(qd), op.Reverse(vn))),
++                  /*q=*/true);
++      return;
++    }
+     FpRegister r = op.VRotr(op.VXor(qd, op.VBytesDown(vn, 4)), 31);
+     SetVRegFull(rd, op.VXor(r, op.VRotr(op.VBytesUp(r, 12), 31)), /*q=*/true);
+     return;
+   }
+   // SHA256SU0: out_i = d_i + σ0(d_{i+1}), with d_4 taken from Vn[0]:
+   // out = d + σ0({d1,d2,d3,n0}).
++  if (host_platform::kHasSHA) {
++    SetVRegFull(rd, op.Binary<x86_64::Sha256msg1XRegXReg>(qd, vn), /*q=*/true);
++    return;
++  }
+   FpRegister next = op.VXor(op.VBytesDown(qd, 4), op.VBytesUp(vn, 12));
+   SetVRegFull(rd, op.VAdd(qd, op.VLittleSigma0(next)), /*q=*/true);
+ }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 15e6693bab18d89d303ed2cdb26d8177295fe499..30170fd868981fe5bb5be5344f2494a273f17063 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -28,6 +28,7 @@
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir_builder.h"
+ #include "berberis/base/arena_map.h"
++#include "berberis/base/arena_set.h"
+ #include "berberis/base/arena_vector.h"
+ #include "berberis/base/checks.h"
+ #include "berberis/base/float.h"
+@@ -103,14 +104,17 @@ class HeavyOptimizerFrontend {
+   using Float64 = berberis::Float64;
+ 
+   explicit HeavyOptimizerFrontend(x86_64::MachineIR* machine_ir, GuestAddr pc)
+-      : pc_(pc),
++      : start_pc_(pc),
++        pc_(pc),
+         success_(true),
+         builder_(machine_ir),
+         flag_register_(machine_ir->AllocVReg()),
+         is_uncond_branch_(false),
+         branch_targets_(machine_ir->arena()),
+         fused_cond_branches_(machine_ir->arena()),
+-        cond_selects_(machine_ir->arena()) {
++        cond_selects_(machine_ir->arena()),
++        sha_reuses_(machine_ir->arena()),
++        no_entry_(machine_ir->arena()) {
+     StartRegion();
+   }
+ 
+@@ -622,6 +626,45 @@ class HeavyOptimizerFrontend {
+   // the frontend's emit helpers while keeping the round math out of the header.
+   struct Sha256Ops;
+ 
++  // Compilers emit AESE+AESMC, AESD+AESIMC and MOV+SHA256H+SHA256H2 back to back. The host does
++  // each group in one step, so the last instruction of a group starts from what the ones before
++  // it left here instead of from their results; those then are dead stores.
++  struct AesRound {
++    GuestAddr next_pc = kNullGuestAddr;
++    uint8_t opcode = 0;
++    uint8_t vreg = 0;
++    FpRegister input{};  // the state with the round key added
++  };
++  struct ShaRounds {
++    GuestAddr move_pc = kNullGuestAddr;
++    GuestAddr next_pc = kNullGuestAddr;
++    uint8_t old_abcd = 0;  // the register of the MOV that SHA256H did not overwrite
++    uint8_t wk = 0;
++    // The V registers with the state after the rounds, and that state in the host's lane order.
++    uint8_t vregs[2]{};
++    FpRegister state[2]{};
++    // What wrote the last of vregs.
++    const MachineInsn* put = nullptr;
++  };
++
++  struct VectorMove {
++    GuestAddr pc;
++    uint8_t dst;
++    uint8_t src;
++  };
++  std::optional<VectorMove> FindVectorMoveOf(uint8_t vreg);
++
++  // The next rounds would undo the shuffles from the host's lane order. Note the shuffle just
++  // emitted, which reads part `part` of the state in these V registers, for ReuseShaStates.
++  void MayReuseShaState(int part, uint8_t vreg1, uint8_t vreg2);
++  void ReuseShaStates();
++  struct ShaReuse {
++    const MachineInsn* shuffle;
++    MachineReg state;
++    const MachineInsn* put;
++    int32_t vreg_offsets[2];
++  };
++
+   //
+   // Region machinery (not part of the SemanticsListener interface).
+   //
+@@ -1140,6 +1183,7 @@ class HeavyOptimizerFrontend {
+     builder_.StartBasicBlock(cont_bb);
+   }
+ 
++  const GuestAddr start_pc_;
+   GuestAddr pc_;
+   bool success_;
+   x86_64::MachineIRBuilder builder_;
+@@ -1159,6 +1203,11 @@ class HeavyOptimizerFrontend {
+   // Every B.cond of the region that BranchCond fused with its setter.
+   ArenaVector<FusedCondBranch> fused_cond_branches_;
+   ArenaVector<CondSelect> cond_selects_;
++  AesRound aes_round_;
++  ShaRounds sha_rounds_;
++  ArenaVector<ShaReuse> sha_reuses_;
++  // Instructions that rely on the ones before them (see AesRound). A jump to one exits the region.
++  ArenaSet<GuestAddr> no_entry_;
+ 
+   template <typename... T>
+   static constexpr void UNUSED_ARGS(const T&...) {}
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index bf2c8d8c6dceae1edb45b0edb70c970138528867..1c8598de9276cd8cc18a51b62c26e39ee2e18993 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <array>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -18829,4 +18830,81 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpeFrsqrteVecBail) {
+   }
+ }
+ 
++// How many host instructions of some kinds the frontend emits for a region.
++template <size_t kOpcodes>
++std::array<int, kOpcodes> CountHostInsns(std::initializer_list<uint32_t> code,
++                                         const MachineOpcode (&opcodes)[kOpcodes]) {
++  std::array<int, kOpcodes> counts{};
++  Arena arena;
++  x86_64::MachineIR ir(&arena);
++  HeavyOptimizerFrontend frontend(&ir, ToGuestAddr(code.begin()));
++  SemanticsPlayer player(&frontend);
++  Decoder decoder(&player);
++  while (frontend.GetInsnAddr() < ToGuestAddr(code.end())) {
++    frontend.StartInsn();
++    auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
++    EXPECT_TRUE(frontend.success());
++    frontend.IncrementInsnAddr(size);
++  }
++  frontend.Finalize(frontend.GetInsnAddr());
++  for (auto* bb : ir.bb_list()) {
++    for (auto* insn : bb->insn_list()) {
++      for (size_t i = 0; i < kOpcodes; i++) {
++        counts[i] += (insn->opcode() & ~(1 << kSSAOpcodeBit)) == opcodes[i];
++      }
++    }
++  }
++  return counts;
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, AesRoundIsOneHostInsn) {
++  if (!host_platform::kHasAES) GTEST_SKIP() << "Host has no AES-NI";
++  constexpr uint32_t aese = 0x4E284820, aesmc = 0x4E286800;  // v0, v1; v0, v0
++  constexpr uint32_t aesd = 0x4E285820, aesimc = 0x4E287800;
++  constexpr MachineOpcode kOpcodes[] = {kMachineOpAesencXRegXReg,
++                                        kMachineOpAesdecXRegXReg,
++                                        kMachineOpAesdeclastXRegXReg,
++                                        kMachineOpAesimcXRegXReg};
++  using Counts = std::array<int, 4>;
++  EXPECT_EQ(CountHostInsns({aese, aesmc}, kOpcodes), (Counts{1, 0, 0, 0}));
++  EXPECT_EQ(CountHostInsns({aesd, aesimc}, kOpcodes), (Counts{0, 1, 1, 0}));
++  // The wrong half, another register, or another instruction in between.
++  EXPECT_EQ(CountHostInsns({aese, aesimc}, kOpcodes), (Counts{0, 0, 0, 1}));
++  EXPECT_EQ(CountHostInsns({aese, aesmc | 2 << 5}, kOpcodes), (Counts{1, 0, 1, 0}));
++  EXPECT_EQ(CountHostInsns({aese, MovzX(0, 1), aesmc}, kOpcodes), (Counts{1, 0, 1, 0}));
++}
++
++// SHA256H2 takes the rounds from the SHA256H before it, and the next rounds take the state from
++// these without a detour over Arm's lane order, but only if nothing can interfere.
++TEST_F(Arm64HeavyOptimizerFrontendTest, Sha256RoundsShareState) {
++  if (!host_platform::kHasSHA) GTEST_SKIP() << "Host has no SHA-NI";
++  constexpr uint32_t mov = 0x4EA01C02;      // mov v2.16b, v0.16b
++  constexpr uint32_t h = 0x5E034020;        // sha256h q0, q1, v3.4s
++  constexpr uint32_t h2 = 0x5E035041;       // sha256h2 q1, q2, v3.4s
++  constexpr uint32_t h_copy = 0x5E034022;   // sha256h q2, q1, v3.4s
++  constexpr uint32_t h2_copy = 0x5E035001;  // sha256h2 q1, q0, v3.4s
++  constexpr uint32_t back = 0x4EA21C40;     // mov v0.16b, v2.16b
++  constexpr uint32_t ldr = 0x3DC00083;      // ldr q3, [x4]
++  constexpr uint32_t add4 = 0x4EA38484;     // add v4.4s, v4.4s, v3.4s
++  constexpr uint32_t add0 = 0x4EA38400;     // add v0.4s, v0.4s, v3.4s
++  constexpr uint32_t ins1 = 0x4E0C1C61;     // mov v1.s[1], w3
++  constexpr MachineOpcode kOpcodes[] = {kMachineOpSha256rnds2XRegXRegReg,
++                                        kMachineOpShufpsXRegXRegImm};
++  using Counts = std::array<int, 2>;
++  // Two instructions for four rounds, and two shuffles each to enter and leave the host's order.
++  EXPECT_EQ(CountHostInsns({mov, h, h2}, kOpcodes), (Counts{2, 4}));
++  EXPECT_EQ(CountHostInsns({mov, h, h2, mov, h, h2}, kOpcodes), (Counts{4, 6}));
++  EXPECT_EQ(CountHostInsns({mov, h, h2, ldr, add4, mov, h, h2}, kOpcodes), (Counts{4, 6}));
++  // Compilers also update the copy, and may put something between the MOV and SHA256H.
++  EXPECT_EQ(CountHostInsns({mov, h_copy, h2_copy, back, add4, h, h2}, kOpcodes), (Counts{4, 6}));
++  // SHA256H2 without the MOV, or with something in between.
++  EXPECT_EQ(CountHostInsns({h, h2}, kOpcodes), (Counts{4, 6}));
++  EXPECT_EQ(CountHostInsns({mov, h, add0, h2}, kOpcodes), (Counts{4, 6}));
++  EXPECT_EQ(CountHostInsns({mov, add0, h, h2}, kOpcodes), (Counts{4, 6}));
++  // The state is written, or jumped over, between the rounds.
++  EXPECT_EQ(CountHostInsns({mov, h, h2, add0, mov, h, h2}, kOpcodes), (Counts{4, 8}));
++  EXPECT_EQ(CountHostInsns({mov, h, h2, ins1, mov, h, h2}, kOpcodes), (Counts{4, 8}));
++  EXPECT_EQ(CountHostInsns({CbzX(2, 16), mov, h, h2, add4, mov, h, h2}, kOpcodes), (Counts{4, 8}));
++}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+index 8a95fb85b25c5948d3f595562b2f2331fa29344b..4197206dafcf5782946f50d428bb0a4cb22b22cb 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+@@ -69,6 +69,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/runtime_primitives/platform.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/scoped_exec_region.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+@@ -3069,4 +3070,132 @@ TEST_F(Arm64HeavyDifferentialFuzz, JumpIntoFusedCondBranchGap) {
+   EXPECT_GT(compared, 300) << "heavy declined the jump-into-gap regions";
+ }
+ 
++// AESE+AESMC and AESD+AESIMC pairs become one AESENC or AESDEC. Every output byte is a sum of
++// terms that each depend on one input byte, so all values of every single byte cover the function.
++TEST_F(Arm64HeavyDifferentialFuzz, AesRoundEveryByte) {
++  if (!host_platform::kHasAES) GTEST_SKIP() << "Host has no AES-NI";
++  static const uint32_t kEncrypt[] = {0x4E284820u, 0x4E286800u};  // aese v0, v1; aesmc v0, v0
++  static const uint32_t kDecrypt[] = {0x4E285820u, 0x4E287800u};  // aesd v0, v1; aesimc v0, v0
++  Seed(0xAE5E4C0DEULL);
++  InitState in = RandomInit();
++  in.v[1] = 0;
++  for (int byte = 0; byte < 16; byte++) {
++    for (int value = 0; value < 256; value++) {
++      in.v[0] = static_cast<unsigned __int128>(value) << (byte * 8);
++      for (const uint32_t* code : {kEncrypt, kDecrypt}) {
++        std::string desc;
++        ASSERT_EQ(RunDifferential(code, 2, in, /*compare_fpsr=*/false, &desc), kMatch) << desc;
++      }
++    }
++  }
++}
++
++// Regions of AES, SHA-256 and SHA-1 rounds as compilers emit them, which the heavy tier translates
++// in groups, with other instructions between and sometimes inside the groups that may write the
++// registers of the state, and with jumps from the start and from a loop to anywhere in the region.
++TEST_F(Arm64HeavyDifferentialFuzz, CryptoRoundsRegion) {
++  Seed(0xC4170905E9ULL);
++  alignas(16) static uint8_t data[64];
++  for (auto& byte : data) byte = static_cast<uint8_t>(Rnd());
++  const int kIters = 6000 * FuzzScale();
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    uint32_t code[128];
++    int n = 0;
++    // Mostly the register a compiler would use, else any of a few so that they alias.
++    auto reg = [&](uint32_t usual, uint32_t one_in = 6) -> uint32_t {
++      return Rnd() % one_in == 0 ? static_cast<uint32_t>(Rnd() % 6) : usual;
++    };
++    // Now and then keep all host registers busy.
++    const uint32_t others = Rnd() % 4 == 0 ? 28 : 3;
++    auto other = [&]() {
++      uint32_t vd = reg(4 + Rnd() % others), vn = reg(4 + Rnd() % others);
++      uint32_t vm = reg(4 + Rnd() % others), index = Rnd() % 4;
++      switch (Rnd() % 11) {
++        case 0: return 0x4EA08400u | vm << 16 | vn << 5 | vd;     // add v.4s
++        case 1: return 0x5E282800u | vn << 5 | vd;                // sha256su0
++        case 2: return 0x5E006000u | vm << 16 | vn << 5 | vd;     // sha256su1
++        case 3: return 0x5E003000u | vm << 16 | vn << 5 | vd;     // sha1su0
++        case 4: return 0x5E281800u | vn << 5 | vd;                // sha1su1
++        case 5: return 0x4E041C00u | index << 19 | 3u << 5 | vd;  // mov v.s[index], w3
++        case 6: return 0xBD400280u | vd;                          // ldr s, [x20]
++        case 7: return 0x91000463u;                               // add x3, x3, #1
++        case 8: return 0xAD400280u | (vd ^ 1) << 10 | vd;         // ldp q, q, [x20]
++        default: return 0x3DC00280u | index << 10 | vd;           // ldr q, [x20, #index * 16]
++      }
++    };
++    auto maybe_inside = [&]() {
++      while (Rnd() % 5 == 0) code[n++] = other();
++    };
++    const bool enter_anywhere = Rnd() % 2 == 0;
++    if (enter_anywhere) n++;
++    const int kind = host_platform::kHasAES ? Rnd() % 3 : 1 + Rnd() % 2;
++    const int groups = 1 + static_cast<int>(Rnd() % 4);
++    uint32_t abcd = 0;  // the register with this part of the SHA state
++    for (int group = 0; group < groups; group++) {
++      if (kind == 0) {
++        const uint32_t vd = reg(0), decrypt = Rnd() % 2;
++        code[n++] = 0x4E284800u | decrypt << 12 | reg(4) << 5 | vd;  // aese/aesd
++        maybe_inside();
++        const uint32_t inverse = Rnd() % 10 == 0 ? decrypt ^ 1 : decrypt;
++        code[n++] = 0x4E286800u | inverse << 12 | reg(vd) << 5 | reg(vd);  // aesmc/aesimc
++      } else if (kind == 1) {
++        const uint32_t efgh = reg(1, 12), wk = reg(3, 12);
++        const uint32_t src = reg(abcd, 12), dst = reg(abcd == 0 ? 2 : 0, 12);
++        if (Rnd() % 10) code[n++] = 0x4EA01C00u | src << 16 | src << 5 | dst;  // mov v.16b
++        maybe_inside();
++        // SHA256H overwrites either the original or the copy.
++        const bool original = Rnd() % 2 == 0;
++        abcd = original ? src : dst;
++        // sha256h
++        code[n++] = 0x5E004000u | reg(wk, 20) << 16 | reg(efgh, 20) << 5 | reg(abcd, 20);
++        if (Rnd() % 20 == 0) code[n++] = other();
++        code[n++] = 0x5E005000u | wk << 16 | (original ? dst : src) << 5 | efgh;  // sha256h2
++      } else {
++        abcd = reg(0, 12);
++        code[n++] = 0x5E280800u | abcd << 5 | reg(1 + group % 2);  // sha1h
++        code[n++] = 0x5E000000u | static_cast<uint32_t>(Rnd() % 3) << 12 | reg(3) << 16 |
++                    reg(2 - group % 2) << 5 | abcd;  // sha1c/sha1p/sha1m
++      }
++      for (uint32_t i = Rnd() % (others / 2 + 2); i > 0; i--) code[n++] = other();
++    }
++    // cbz x2
++    if (enter_anywhere) code[0] = 0xB4000002u | static_cast<uint32_t>(1 + Rnd() % n) << 5;
++    if (Rnd() % 2) {
++      code[n++] = 0xF1000529u;  // subs x9, x9, #1
++      const int back = 1 + static_cast<int>(Rnd() % n);
++      code[n++] = 0x54000001u | (static_cast<uint32_t>(-back) & 0x7FFFF) << 5;  // b.ne
++    }
++    InitState in = RandomInit();
++    if (Rnd() % 2) in.x[2] = 0;
++    in.x[9] = 1 + Rnd() % 2;
++    in.x[20] = ToGuestAddr(data);
++    std::string desc;
++    Result r = RunDifferential(
++        code, n, in, /*compare_fpsr=*/false, &desc, /*interpret_after_exit=*/true);
++    if (r == kDeclined) continue;
++    compared++;
++    if (r == kDiverge) {
++      ADD_FAILURE() << "iter " << iter << " " << desc;
++      break;
++    }
++  }
++  EXPECT_GT(compared, kIters * 9 / 10) << "heavy declined too many crypto regions";
++}
++
++// The state that SHA-1 rounds leave is of no use for SHA-256 rounds on the same register.
++TEST_F(Arm64HeavyDifferentialFuzz, Sha256RoundsAfterSha1Rounds) {
++  Seed(0x5AA1256ULL);
++  static const uint32_t code[] = {
++      0x5E010020,  // sha1c q0, s1, v1.4s
++      0x4EA01C02,  // mov v2.16b, v0.16b
++      0x5E034002,  // sha256h q2, q0, v3.4s
++      0x5E035000,  // sha256h2 q0, q0, v3.4s
++  };
++  std::string desc;
++  EXPECT_EQ(RunDifferential(code, std::size(code), RandomInit(), /*compare_fpsr=*/false, &desc),
++            kMatch)
++      << desc;
++}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/intrinsics/all_to_x86_32_or_x86_64/include/berberis/intrinsics/all_to_x86_32_or_x86_64/text_assembler_x86_32_or_x86_64.h b/cpu_emulation/intrinsics/all_to_x86_32_or_x86_64/include/berberis/intrinsics/all_to_x86_32_or_x86_64/text_assembler_x86_32_or_x86_64.h
+index 34e9ae6f080c0ff05054ec2bf32ee2376eb0f861..ef48e49501f0c0f083a8738cb50a9d7995474104 100644
+--- a/cpu_emulation/intrinsics/all_to_x86_32_or_x86_64/include/berberis/intrinsics/all_to_x86_32_or_x86_64/text_assembler_x86_32_or_x86_64.h
++++ b/cpu_emulation/intrinsics/all_to_x86_32_or_x86_64/include/berberis/intrinsics/all_to_x86_32_or_x86_64/text_assembler_x86_32_or_x86_64.h
+@@ -334,6 +334,8 @@ class TextAssembler {
+       return "host_platform::kHasLZCNT";
+     } else if constexpr (std::is_same_v<CPUIDRestriction, device_arch_info::HasPOPCNT>) {
+       return "host_platform::kHasPOPCNT";
++    } else if constexpr (std::is_same_v<CPUIDRestriction, device_arch_info::HasSHA>) {
++      return "host_platform::kHasSHA";
+     } else if constexpr (std::is_same_v<CPUIDRestriction, device_arch_info::HasSSE3>) {
+       return "host_platform::kHasSSE3";
+     } else if constexpr (std::is_same_v<CPUIDRestriction, device_arch_info::HasSSSE3>) {
+@@ -415,6 +417,8 @@ class TextAssembler {
+ 
+   void SetRequiredFeaturePOPCNT() {}
+ 
++  void SetRequiredFeatureSHA() {}
++
+   void SetRequiredFeatureSSE3() {}
+ 
+   void SetRequiredFeatureSSSE3() {}
+diff --git a/cpu_emulation/intrinsics/all_to_x86_32_or_x86_64/include/berberis/intrinsics/all_to_x86_32_or_x86_64/verifier_assembler_x86_32_or_x86_64.h b/cpu_emulation/intrinsics/all_to_x86_32_or_x86_64/include/berberis/intrinsics/all_to_x86_32_or_x86_64/verifier_assembler_x86_32_or_x86_64.h
+index 575934c0087ac79eb82f7a278725eec7ea0dd430..260d70364977ce0b621b1bffac17368ba5dedf18 100644
+--- a/cpu_emulation/intrinsics/all_to_x86_32_or_x86_64/include/berberis/intrinsics/all_to_x86_32_or_x86_64/verifier_assembler_x86_32_or_x86_64.h
++++ b/cpu_emulation/intrinsics/all_to_x86_32_or_x86_64/include/berberis/intrinsics/all_to_x86_32_or_x86_64/verifier_assembler_x86_32_or_x86_64.h
+@@ -200,6 +200,7 @@ class VerifierAssembler {
+   bool need_fma4 = false;
+   bool need_lzcnt = false;
+   bool need_popcnt = false;
++  bool need_sha = false;
+   bool need_sse_or_sse2 = false;
+   bool need_sse3 = false;
+   bool need_ssse3 = false;
+@@ -733,14 +734,15 @@ class VerifierAssembler {
+         std::is_same_v<CPUIDRestriction, device_arch_info::HasCLMULAVX> || expect_vpclmulqd;
+     constexpr bool expect_clmul = std::is_same_v<CPUIDRestriction, device_arch_info::HasCLMUL>;
+     constexpr bool expect_popcnt = std::is_same_v<CPUIDRestriction, device_arch_info::HasPOPCNT>;
++    constexpr bool expect_sha = std::is_same_v<CPUIDRestriction, device_arch_info::HasSHA>;
+     constexpr bool expect_avx2 = std::is_same_v<CPUIDRestriction, device_arch_info::HasAVX2>;
+     constexpr bool expect_avx = std::is_same_v<CPUIDRestriction, device_arch_info::HasAVX> ||
+                                 expect_avx2 || expect_aesavx || expect_clmulavx || expect_f16c ||
+                                 expect_fma || expect_fma4;
+     constexpr bool expect_sse4_2 =
+         std::is_same_v<CPUIDRestriction, device_arch_info::HasSSE4_2> || expect_aes || expect_clmul;
+-    constexpr bool expect_sse4_1 =
+-        std::is_same_v<CPUIDRestriction, device_arch_info::HasSSE4_1> || expect_sse4_2;
++    constexpr bool expect_sse4_1 = std::is_same_v<CPUIDRestriction, device_arch_info::HasSSE4_1> ||
++                                   expect_sse4_2 || expect_sha;
+     constexpr bool expect_ssse3 =
+         std::is_same_v<CPUIDRestriction, device_arch_info::HasSSSE3> || expect_sse4_1;
+     constexpr bool expect_sse3 =
+@@ -784,6 +786,9 @@ class VerifierAssembler {
+     if (expect_popcnt != need_popcnt) {
+       FATAL("error: expect_popcnt != need_popcnt");
+     }
++    if (expect_sha != need_sha) {
++      FATAL("error: expect_sha != need_sha");
++    }
+     if (expect_sse3 != need_sse3) {
+       FATAL("error: expect_sse3 != need_sse3");
+     }
+@@ -900,6 +905,11 @@ class VerifierAssembler {
+ 
+   constexpr void SetRequiredFeaturePOPCNT() { need_popcnt = true; }
+ 
++  constexpr void SetRequiredFeatureSHA() {
++    need_sha = true;
++    SetRequiredFeatureSSE4_1();
++  }
++
+   constexpr void SetRequiredFeatureSSEOrSSE2() { need_sse_or_sse2 = true; }
+ 
+   constexpr void SetRequiredFeatureSSE3() {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+index adc2d2fc4c2c6589a99d5f4d020ea118c8bb337e..b83e102bf3acabfc9ba3caa91a798f9ee91186ab 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/differential_fuzz_tests.cc
+@@ -57,6 +57,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
++#include <iterator>
+ #include <string>
+ 
+ #include "berberis/assembler/machine_code.h"
+@@ -66,6 +67,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/platform.h"
+ #include "berberis/test_utils/testing_run_generated_code.h"
+ 
+ namespace berberis {
+@@ -1206,4 +1208,86 @@ TEST_F(Arm64DifferentialFuzz, Sha256) {
+   EXPECT_GT(compared, 300) << "lite accepted too few SHA-256 encodings";
+ }
+ 
++// SHA-1 (SHA1C/P/M/SU0/H/SU1) lite-vs-interpreter, with random V-registers that often alias.
++TEST_F(Arm64DifferentialFuzz, Sha1) {
++  Seed(0x54A15A1ULL);
++  const int kIters = 3000 * FuzzScale();
++  struct Form {
++    uint32_t base;
++    bool three;
++  };
++  static const Form kForms[] = {
++      {0x5E000000u, true},   // sha1c
++      {0x5E001000u, true},   // sha1p
++      {0x5E002000u, true},   // sha1m
++      {0x5E003000u, true},   // sha1su0
++      {0x5E280800u, false},  // sha1h
++      {0x5E281800u, false},  // sha1su1
++  };
++  int compared = 0;
++  for (int iter = 0; iter < kIters; iter++) {
++    const Form& f = kForms[Rnd() % 6];
++    const uint32_t rd = Rnd() % 32;
++    const uint32_t rn = Rnd() % 4 ? Rnd() % 32 : rd;
++    const uint32_t rm = Rnd() % 4 ? Rnd() % 32 : rd;
++    uint32_t code[1] = {f.base | rn << 5 | rd};
++    if (f.three) code[0] |= rm << 16;
++    InitState in = RandomInit();
++    std::string desc;
++    Result r = RunDifferential(code, 1, in, /*compare_fpsr=*/false, &desc);
++    if (r == kDeclined) continue;
++    compared++;
++    if (r == kDiverge) {
++      ADD_FAILURE() << "iter " << iter << " " << desc;
++      return;
++    }
++  }
++  EXPECT_EQ(compared, kIters) << "lite declined SHA-1 encodings";
++}
++
++// AESE+AESMC and AESD+AESIMC pairs become one AESENC or AESDEC. Every output byte is a sum of
++// terms that each depend on one input byte, so all values of every single byte cover the function.
++TEST_F(Arm64DifferentialFuzz, AesRoundEveryByte) {
++  if (!host_platform::kHasAES) GTEST_SKIP() << "Host has no AES-NI";
++  static const uint32_t kEncrypt[] = {0x4E284820u, 0x4E286800u};  // aese v0, v1; aesmc v0, v0
++  static const uint32_t kDecrypt[] = {0x4E285820u, 0x4E287800u};  // aesd v0, v1; aesimc v0, v0
++  Seed(0xAE5E4C0DEULL);
++  InitState in = RandomInit();
++  in.v[1] = 0;
++  for (int byte = 0; byte < 16; byte++) {
++    for (int value = 0; value < 256; value++) {
++      in.v[0] = static_cast<unsigned __int128>(value) << (byte * 8);
++      for (const uint32_t* code : {kEncrypt, kDecrypt}) {
++        std::string desc;
++        ASSERT_EQ(RunDifferential(code, 2, in, /*compare_fpsr=*/false, &desc), kMatch) << desc;
++      }
++    }
++  }
++}
++
++// AES instructions on a few registers, so that many of them pair up and many almost do. The
++// region ends anywhere, also inside a pair, and must not run past its end.
++TEST_F(Arm64DifferentialFuzz, AesRegion) {
++  if (!host_platform::kHasAES) GTEST_SKIP() << "Host has no AES-NI";
++  Seed(0xAE54E610ULL);
++  const int kIters = 6000 * FuzzScale();
++  for (int iter = 0; iter < kIters; iter++) {
++    uint32_t code[9];
++    uint32_t vd = Rnd() % 3;
++    for (size_t i = 0; i < std::size(code); i++) {
++      // AESE or AESD, then AESMC or AESIMC, and so on.
++      const uint32_t opcode = (i % 2) * 2 + Rnd() % 2;
++      if (Rnd() % 4 == 0) vd = Rnd() % 3;
++      const uint32_t vn = i % 2 && Rnd() % 4 ? vd : Rnd() % 3;
++      code[i] = 0x4E284800u | opcode << 12 | vn << 5 | vd;
++    }
++    const int n = 1 + static_cast<int>(Rnd() % 8);
++    InitState in = RandomInit();
++    std::string desc;
++    // Declined would mean that the region stopped behind instruction n.
++    ASSERT_EQ(RunDifferential(code, n, in, /*compare_fpsr=*/false, &desc), kMatch)
++        << "iter " << iter << " " << desc;
++  }
++}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
+index e8fba79bcad046b8082d04086d9c09a49e6e1c62..5ee04c76d36cd40a6c30175f8fa425eb3c00eaac 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
+@@ -21,7 +21,7 @@
+ // Family: cryptographic extension (SHA/SM3/SM4/AES).
+ // Methods:
+ //   Sha512, Eor3, Bcax, Rax1, Xar, Sm4e, Sm4ekey, Sm3ss1, Sm3tt, Sm3partw1,
+-//   Sm3partw2, CryptoAes, CryptoSha3Reg, CryptoSha2Reg
++//   Sm3partw2, CryptoAes, Sha3RegNi, CryptoSha3Reg, CryptoSha2Reg
+ 
+   void Sha512(Decoder::Sha512Op op, uint8_t rd, uint8_t rn, uint8_t rm) {
+     UNUSED(op, rd, rn, rm);
+@@ -78,6 +78,8 @@
+   //   AESMC Vd = MixColumns(Vn)                   = AESENC(AESDECLAST(Vn, 0), 0)
+   //        (SubBytes/InvSubBytes and ShiftRows/InvShiftRows cancel, leaving Mix.)
+   //   AESIMC Vd = InvMixColumns(Vn)               = AESIMC(Vn)
++  // Compilers emit AESE Vd,Vn + AESMC Vd,Vd and AESD Vd,Vn + AESIMC Vd,Vd back to back, which
++  // together are AESENC(Vd^Vn, 0) and AESDEC(Vd^Vn, 0).
+   // opcode: 00=AESE, 01=AESD, 10=AESMC, 11=AESIMC. Bail to the interpreter if the
+   // host lacks AES-NI.
+   void CryptoAes(uint8_t rd, uint8_t rn, uint8_t opcode) {
+@@ -96,7 +98,16 @@
+         as_.Movdqu(xd, {.base = Assembler::rbp, .disp = vd_off});
+         as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
+         as_.Pxor(xd, xn);
+-        if (opcode == 0b00) {
++        const uint32_t mix_columns = 0x4E286800u | opcode << 12 | rd << 5 | rd;
++        if (GetInsnAddr() + 8 <= params_.end_pc &&
++            *ToHostAddr<const uint32_t>(GetInsnAddr() + 4) == mix_columns) {
++          if (opcode == 0b00) {
++            as_.Aesenc(xd, xzero);
++          } else {
++            as_.Aesdec(xd, xzero);
++          }
++          IncrementInsnAddr(4);  // The caller only steps over the first instruction.
++        } else if (opcode == 0b00) {
+           as_.Aesenclast(xd, xzero);
+         } else {
+           as_.Aesdeclast(xd, xzero);
+@@ -156,11 +167,71 @@
+     as_.Xorl(acc, t);
+   }
+ 
++  // SHA1C/P/M (opcode 000/001/010), SHA256H/H2 (100/101) and SHA256SU1 (110) for hosts with
++  // SHA-NI. HeavyOptimizerFrontend::CryptoSha3Reg uses the same instructions and says more about
++  // the lane orders.
++  void Sha3RegNi(int32_t vd_off, int32_t vn_off, int32_t vm_off, uint8_t opcode) {
++    auto m = [](int32_t off) { return Assembler::Operand{.base = Assembler::rbp, .disp = off}; };
++    SimdRegister xd = AllocTempSimdReg();
++    SimdRegister xn = AllocTempSimdReg();
++    SimdRegister xm = AllocTempSimdReg();
++    if (!success()) { return; }
++    if (opcode <= 0b010) {
++      // The host adds the round constant K that Vm already contains.
++      static constexpr uint32_t kRoundConstants[] = {0x5A827999, 0x6ED9EBA1, 0x8F1BBCDC};
++      SimdRegister minus_k = AllocTempSimdReg();
++      Register k = AllocTempReg();
++      if (!success()) { return; }
++      as_.Movl(k, static_cast<int32_t>(-kRoundConstants[opcode]));
++      as_.Movd(minus_k, k);
++      as_.Pshufd(minus_k, minus_k, int8_t{0});
++      as_.Movdqu(xm, m(vm_off));
++      as_.Pshufd(xm, xm, int8_t{0b00'01'10'11});
++      as_.Paddd(xm, minus_k);
++      as_.Movd(xn, m(vn_off));  // e, added to the word of the first round
++      as_.Pslldq(xn, int8_t{12});
++      as_.Paddd(xm, xn);
++      as_.Movdqu(xd, m(vd_off));
++      as_.Pshufd(xd, xd, int8_t{0b00'01'10'11});
++      as_.Sha1rnds4(xd, xm, static_cast<int8_t>(opcode));
++      as_.Pshufd(xd, xd, int8_t{0b00'01'10'11});
++    } else if (opcode == 0b110) {
++      as_.Movdqu(xm, m(vm_off));
++      as_.Movdqa(xd, xm);
++      as_.Movdqu(xn, m(vn_off));
++      as_.Palignr(xd, xn, int8_t{4});
++      as_.Movdqu(xn, m(vd_off));
++      as_.Paddd(xd, xn);  // Vd + {n1,n2,n3,m0}
++      as_.Sha256msg2(xd, xm);
++    } else {
++      SimdRegister feba = xd, hgdc = xn, abcd = xm;
++      as_.Movdqu(feba, m(opcode == 0b100 ? vn_off : vd_off));  // {e,f,g,h}
++      as_.Movdqu(abcd, m(opcode == 0b100 ? vd_off : vn_off));
++      as_.Movdqa(hgdc, feba);
++      as_.Shufps(feba, abcd, int8_t{0b00'01'00'01});
++      as_.Shufps(hgdc, abcd, static_cast<int8_t>(0b10'11'10'11));
++      // SHA256RNDS2 reads W+K for its two rounds from xmm0, which is the last register to be
++      // handed out as a temp.
++      static_assert(kAllocatableRegisters<SimdRegister>[0] == Assembler::xmm0);
++      as_.Movdqu(Assembler::xmm0, m(vm_off));
++      as_.Sha256rnds2(hgdc, feba);  // the next {f,e,b,a}; its {h,g,d,c} is the old feba
++      as_.Pshufd(Assembler::xmm0, Assembler::xmm0, int8_t{0b01'00'11'10});
++      as_.Sha256rnds2(feba, hgdc);
++      as_.Shufps(
++          feba, hgdc, opcode == 0b100 ? static_cast<int8_t>(0b10'11'10'11) : int8_t{0b00'01'00'01});
++    }
++    as_.Movdqu(m(vd_off), xd);
++  }
++
+   void CryptoSha3Reg(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t opcode) {
+     if (opcode > 0b110) { Undefined(); return; }
+     const int32_t vd_off = VRegOffset(rd);
+     const int32_t vn_off = VRegOffset(rn);
+     const int32_t vm_off = VRegOffset(rm);
++    if (host_platform::kHasSHA && opcode != 0b011) {
++      Sha3RegNi(vd_off, vn_off, vm_off, opcode);
++      return;
++    }
+     SimdRegister xtmp = AllocTempSimdReg();
+     Register r0 = AllocTempReg(), r1 = AllocTempReg(), r2 = AllocTempReg(),
+              r3 = AllocTempReg(), r4 = AllocTempReg();
+@@ -343,6 +414,23 @@
+     }
+     auto m = [](int32_t off) { return Assembler::Operand{.base = Assembler::rbp, .disp = off}; };
+ 
++    if (opcode != 0b00 && host_platform::kHasSHA) {
++      SimdRegister xn = AllocTempSimdReg();
++      if (!success()) { return; }
++      as_.Movdqu(xtmp, m(vd_off));
++      as_.Movdqu(xn, m(vn_off));
++      if (opcode == 0b01) {
++        // SHA1SU1: the host has the lanes in reverse.
++        as_.Pshufd(xtmp, xtmp, int8_t{0b00'01'10'11});
++        as_.Pshufd(xn, xn, int8_t{0b00'01'10'11});
++        as_.Sha1msg2(xtmp, xn);
++        as_.Pshufd(xtmp, xtmp, int8_t{0b00'01'10'11});
++      } else {
++        as_.Sha256msg1(xtmp, xn);  // SHA256SU0
++      }
++      as_.Movdqu(m(vd_off), xtmp);
++      return;
++    }
+     if (opcode == 0b00) {
+       // SHA1H: Sd = ROL(Sn, 30), upper 96 bits of Vd zeroed.
+       as_.Movl(r0, m(vn_off + 0));

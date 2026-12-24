@@ -18,6 +18,14 @@ Current patches:
 - `0001-lite-fp32.patch`: single-precision fused multiply-add in the lite translator uses the existing software path, so results match ARM.
 - `0002-vk-layer-enumeration.patch`: when the system enumerates an app's bundled Vulkan layer before the app loads libvulkan, call it with the right arguments instead of treating it as a NativeActivity entry point.
 - `0003-lite-fp-estimate.patch`: translated code calls the existing `FRECPE` / `FRSQRTE` (reciprocal and reciprocal square-root estimate) implementation directly instead of leaving for the interpreter each time. The estimate now comes from a table; results are bit-identical.
+- `0004-lite-flags-and-fma.patch`: the lite translator keeps the condition flags in the x86 flags register and writes them back only when needed. Single-precision fused multiply-add uses FMA3, checks every result, and takes the software path where it could differ from ARM.
+- `0005-crypto-extensions.patch`: SHA-1 and SHA-256 use the x86 SHA instructions, and one AES round becomes one AES-NI instruction. CPUs without them keep the old path.
+- `0006-runtime-tiering.patch`: very short hot code also goes to the optimizing translator, and the old code keeps running while it compiles. The optimizing translator compiles faster, and a process fills about 96 MB less of its jump tables at start. Fixes a crash in register allocation.
+- `0007-memory-operands.patch`: LDP/STP offsets go straight into the memory operand. A fault in a floating-point or vector access of the lite translator now reaches the app's own signal handler.
+- `0008-cheaper-barriers.patch`: STLR, DMB ISH and DMB NSH use a locked instruction instead of MFENCE. Other barriers are unchanged. The property `berberis.mfence_barriers=1` goes back to MFENCE.
+- `0009-jni-thread-lookup.patch`: finding the current thread and its JNIEnv no longer takes system calls or a global lock.
+- `0010-heavy-integer.patch`: the optimizing translator forwards registers across basic blocks, uses the x86 flags and carry directly, and uses BMI instructions for shifts and bit operations.
+- `0011-heavy-fp.patch`: the optimizing translator keeps scalar floating point in registers inside loops, feeds floating-point compares straight into branches and selects, and keeps division, conversions and estimates in line. Fixes double rounding when converting unsigned integers to single precision.
 
 ## The component
 

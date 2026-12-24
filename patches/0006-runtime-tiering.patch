@@ -1,0 +1,2956 @@
+diff --git a/Android.bp b/Android.bp
+index 7ab7b65b6177e4152a5439832eb28e44d27a8f67..022ecf4948b183694e8aa767e7a391791e748703 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -446,6 +446,7 @@ cc_test_host {
+                 "libberberis_decoder_arm64_unit_tests",
+                 "libberberis_interpreter_arm64_unit_tests",
+                 "libberberis_runtime_arm64_unit_tests",
++                "libberberis_runtime_primitives_arm64_unit_tests",
+                 // Guest-ABI argument marshalling and trampoline generation:
+                 // the riscv64 twin has always been in its host suite, the
+                 // arm64 one was defined but linked into nothing, so these
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 16857af7e3ad36521b9650d4e47cafcfcfd43a81..e707de6b78e1491d3b611168f23beea9b9fcfd79 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -175,8 +175,8 @@ std::string ToString(ConfigFlag flag) {
+     case kGlobalContextOptimization:
+       return "global-context-optimization";
+     // region digitalis
+-    case kDisableIrCheck:
+-      return "disable-ir-check";
++    case kEnableIrCheck:
++      return "enable-ir-check";
+     case kGlibcHostThreadIdHandoff:
+       return "glibc-host-thread-id-handoff";
+     // endregion
+diff --git a/base/config_globals_test.cc b/base/config_globals_test.cc
+index 50e6d853f26e39428e25a43fa821919fccfc7092..1900d4d14ae54e0f76c8ab0aafb839f3ed042a0f 100644
+--- a/base/config_globals_test.cc
++++ b/base/config_globals_test.cc
+@@ -58,7 +58,7 @@ TEST(ConfigGlobalsGlibcTest, GlibcHostThreadIdHandoffFlagFromEnv) {
+     if (!IsConfigFlagSet(kGlibcHostThreadIdHandoff)) {
+       _exit(2);
+     }
+-    if (IsConfigFlagSet(kDisableIrCheck)) {
++    if (IsConfigFlagSet(kEnableIrCheck)) {
+       _exit(3);
+     }
+     _exit(0);
+@@ -68,9 +68,9 @@ TEST(ConfigGlobalsGlibcTest, GlibcHostThreadIdHandoffFlagFromEnv) {
+ 
+ TEST(ConfigGlobalsGlibcTest, MultipleCommaSeparatedFlagsAndUnknownIgnored) {
+   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+-  ScopedEnv env("BERBERIS_FLAGS", "unknown-flag,disable-ir-check,glibc-host-thread-id-handoff");
++  ScopedEnv env("BERBERIS_FLAGS", "unknown-flag,enable-ir-check,glibc-host-thread-id-handoff");
+   auto run = [] {
+-    if (!IsConfigFlagSet(kDisableIrCheck)) {
++    if (!IsConfigFlagSet(kEnableIrCheck)) {
+       _exit(2);
+     }
+     if (!IsConfigFlagSet(kGlibcHostThreadIdHandoff)) {
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index 349bbe20f7f3f8329a59970f0c0e66abfc434991..b36cf4c5d26fbf1d7c2f5587b2bdfd85c2e9a588 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -81,11 +81,9 @@ enum ConfigFlag {
+   kDisableLinkJumpsWithinRegion,
+   kGlobalContextOptimization,
+   // region digitalis
+-  // Skip the MachineIR validation passes in GenCode. The checks stay on by
+-  // default (host tests and any product that does not opt out); a product can
+-  // ship ro.berberis.flags=disable-ir-check to drop the per-translation
+-  // validation cost in production.
+-  kDisableIrCheck,
++  // Validate the MachineIR of every optimized region in GenCode. The tests turn
++  // it on; on a device it costs compile time and is off by default.
++  kEnableIrCheck,
+   // Read the host bionic pthread_internal_t* for a new guest thread from
+   // TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE instead of TLS_SLOT_THREAD_ID. Set this
+   // when the translator runs on a glibc host under a bionic compatibility
+diff --git a/base/memfd_backed_mmap.cc b/base/memfd_backed_mmap.cc
+index eb80108de6d90733bf1e6814805b5ff6c8b80628..258dc4a1db5168ac93b7796fed7c253ae24f193e 100644
+--- a/base/memfd_backed_mmap.cc
++++ b/base/memfd_backed_mmap.cc
+@@ -19,6 +19,7 @@
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <type_traits>
+ 
+@@ -38,13 +39,14 @@ int CreateAndFillMemfd(const char* name, size_t memfd_file_size, T value) {
+   CHECK_EQ(memfd_file_size % sizeof(value), 0);
+   CHECK_EQ(memfd_file_size % kPageSize, 0);
+ 
+-  // Use intermediate map to fully initialize file content. It lets compiler
+-  // optimize the loop below and limits WriteFully to fd to one call. Running
+-  // the Memfd.uintptr_t test on this showed 4x performance improvement.
+-  T* memfd_file_content = static_cast<T*>(MmapOrDie(memfd_file_size));
++  // Write a buffer that fits into the cache repeatedly. This is faster than
++  // initializing the full content in memory, and takes no memory besides the file.
++  const size_t buffer_size = std::min(memfd_file_size, size_t{256} * 1024);
++  CHECK_EQ(memfd_file_size % buffer_size, 0);
++  T* buffer = static_cast<T*>(MmapOrDie(buffer_size));
+ 
+-  for (size_t i = 0; i < memfd_file_size / sizeof(value); ++i) {
+-    memfd_file_content[i] = value;
++  for (size_t i = 0; i < buffer_size / sizeof(value); ++i) {
++    buffer[i] = value;
+   }
+ 
+   int memfd = CreateMemfdOrDie(name);
+@@ -57,9 +59,11 @@ int CreateAndFillMemfd(const char* name, size_t memfd_file_size, T value) {
+   TagHostOwnedFdUnsafe(memfd);
+   // endregion
+ 
+-  WriteFullyOrDie(memfd, memfd_file_content, memfd_file_size);
++  for (size_t written = 0; written < memfd_file_size; written += buffer_size) {
++    WriteFullyOrDie(memfd, buffer, buffer_size);
++  }
+ 
+-  MunmapOrDie(memfd_file_content, memfd_file_size);
++  MunmapOrDie(buffer, buffer_size);
+ 
+   return memfd;
+ }
+diff --git a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+index d90d7d01804d07614192b99595f872261456f39c..9d7816f3085c0a6b0468bad2be3b8a7083f7fdca 100644
+--- a/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
++++ b/cpu_emulation/assembler/include/berberis/assembler/machine_code.h
+@@ -65,6 +65,12 @@ class MachineCode {
+ 
+   Arena* arena() { return &arena_; }
+ 
++  // Drops the code, to generate it anew. Labels of the old code must be gone.
++  void Reset() {
++    code_.clear();
++    relocations_.clear();
++  }
++
+   // TODO(eaeltsin): this will include const pool size when supported.
+   [[nodiscard]] uint32_t install_size() const { return code_.size(); }
+ 
+diff --git a/cpu_emulation/backend/Android.bp b/cpu_emulation/backend/Android.bp
+index ce9bec53641c620f1ad99073343cae90528400ab..9550381ae15d4520361c17ea1cfd05b997ab90eb 100644
+--- a/cpu_emulation/backend/Android.bp
++++ b/cpu_emulation/backend/Android.bp
+@@ -351,17 +351,41 @@ cc_test_library {
+         "-DNATIVE_BRIDGE_GUEST_ARCH_ARM64",
+     ],
+     header_libs: [
++        "berberis_test_utils_headers",
+         "libberberis_backend_headers_arm64_to_x86_64",
++        "libberberis_backend_testing_x86_64_headers",
+         "libberberis_base_headers",
+         "libberberis_code_gen_lib_headers",
+         "libberberis_guest_state_arm64_headers",
+         "libberberis_runtime_primitives_headers",
+     ],
+     srcs: [
++        "common/lifetime_analysis_test.cc",
++        "common/machine_ir_test.cc",
+         "common/reg_alloc_spill_test.cc",
++        "x86_64/cond_branch_emit_test.cc",
++        "x86_64/context_liveness_analyzer_test.cc",
++        "x86_64/insn_folding_test.cc",
++        "x86_64/liveness_analyzer_test.cc",
+         "x86_64/local_guest_context_optimizer_test.cc",
++        "x86_64/loop_guest_context_optimizer_overlap_test.cc",
++        "x86_64/loop_guest_context_optimizer_test.cc",
++        "x86_64/lower_ssa_instructions_test.cc",
++        "x86_64/machine_ir_check_test.cc",
++        "x86_64/machine_ir_debug_test.cc",
++        "x86_64/machine_ir_exec_test.cc",
++        "x86_64/machine_ir_opt_test.cc",
++        "x86_64/machine_ir_test.cc",
++        "x86_64/machine_ir_test_corpus.cc",
++        "x86_64/merge_basic_blocks_test.cc",
++        "x86_64/place_blocks_before_branch_targets_test.cc",
++        "x86_64/read_flags_optimizer_test.cc",
+         "x86_64/remove_nop_reg_moves_test.cc",
+         "x86_64/rename_copy_uses_order_test.cc",
++        "x86_64/rename_copy_uses_test.cc",
++        "x86_64/rename_vregs_test.cc",
++        "x86_64/use_lea_for_copied_adds_test.cc",
++        "x86_64/use_vex_three_operand_forms_test.cc",
+     ],
+ }
+ // endregion
+diff --git a/cpu_emulation/backend/common/lifetime.cc b/cpu_emulation/backend/common/lifetime.cc
+index 87dd645aca030b4b53000734278be6653c0b8a16..7af3c9f91a399a362911a6f97bcd325adbf4a4d1 100644
+--- a/cpu_emulation/backend/common/lifetime.cc
++++ b/cpu_emulation/backend/common/lifetime.cc
+@@ -155,9 +155,15 @@ std::string VRegLifetime::GetDebugString() const {
+   return out;
+ }
+ 
+-bool VRegLifetime::TestInterference(const VRegLifetime& other) const {
++bool VRegLifetime::TestInterference(const VRegLifetime& other,
++                                    VRegLiveRangeList::const_iterator first) const {
++  // Most pairs do not overlap at all.
++  if (range_list_.empty() || other.range_list_.empty() || end() <= other.begin() ||
++      other.end() <= begin()) {
++    return false;
++  }
+   VRegLiveRangeList::const_iterator j = other.range_list_.begin();
+-  for (VRegLiveRangeList::const_iterator i = range_list_.begin();
++  for (VRegLiveRangeList::const_iterator i = first;
+        i != range_list_.end() && j != other.range_list_.end();) {
+     if (i->end() <= j->begin()) {
+       ++i;
+diff --git a/cpu_emulation/backend/common/reg_alloc.cc b/cpu_emulation/backend/common/reg_alloc.cc
+index 4bfef7687cd1649f740cdb826166acaad29b91dc..f1cda7f9f2f97b25c49dfebafc3fe7b84a1bcaf8 100644
+--- a/cpu_emulation/backend/common/reg_alloc.cc
++++ b/cpu_emulation/backend/common/reg_alloc.cc
+@@ -227,11 +227,15 @@ bool HardRegAllocation::TryAssign(VRegLifetime* new_lifetime) {
+   active_lifetimes_begin_ = new_lifetime->begin() - 1;
+ 
+   for (auto curr = lifetimes_.begin(); curr != lifetimes_.end();) {
+-    VRegLifetime* curr_lifetime = *curr;
++    VRegLifetime* curr_lifetime = curr->lifetime;
+ 
+     if (curr_lifetime->end() <= active_lifetimes_begin_) {
+       curr = lifetimes_.erase(curr);
+-    } else if (curr_lifetime->TestInterference(*new_lifetime)) {
++      continue;
++    }
++    curr->first_active_range =
++        curr_lifetime->SkipRangesUntil(curr->first_active_range, active_lifetimes_begin_);
++    if (curr_lifetime->TestInterference(*new_lifetime, curr->first_active_range)) {
+       // Lifetimes interfere, can't assign.
+       return false;
+     } else {
+@@ -240,7 +244,7 @@ bool HardRegAllocation::TryAssign(VRegLifetime* new_lifetime) {
+   }
+ 
+   // No lifetimes interfere with new, can assign.
+-  lifetimes_.push_back(new_lifetime);
++  lifetimes_.push_back({new_lifetime, new_lifetime->FirstRange()});
+   return true;
+ }
+ 
+@@ -253,9 +257,9 @@ std::tuple<int, SplitKind> HardRegAllocation::ConsiderSpill(VRegLifetime* new_li
+   const int kNewRegClassNumRegs = new_lifetime->GetRegClass()->NumRegs();
+ 
+   for (auto curr = lifetimes_.begin(); curr != lifetimes_.end(); ++curr) {
+-    VRegLifetime* curr_lifetime = *curr;
++    VRegLifetime* curr_lifetime = curr->lifetime;
+ 
+-    if (!curr_lifetime->TestInterference(*new_lifetime)) {
++    if (!curr_lifetime->TestInterference(*new_lifetime, curr->first_active_range)) {
+       // No interference, no need to spill.
+       continue;
+     }
+@@ -304,8 +308,13 @@ void HardRegAllocation::SpillAndAssign(VRegLifetime* new_lifetime,
+   CHECK_EQ(new_lifetime_, new_lifetime);
+   CHECK(!spills_.empty());
+ 
++  // Merge what all spills split off before inserting it: with an insertion per
++  // spill, a lifetime that belongs in front of one inserted earlier at 'pos'
++  // would end up behind it, but allocation relies on the order.
++  VRegLifetimeList new_lifetimes(arena_);
++
+   for (const auto& spill : spills_) {
+-    VRegLifetime* spill_lifetime = *spill.lifetime;
++    VRegLifetime* spill_lifetime = spill.lifetime->lifetime;
+ 
+     // Assign spill slot.
+     // Lifetimes being spilled do not interfere, can share spill slot!
+@@ -319,14 +328,15 @@ void HardRegAllocation::SpillAndAssign(VRegLifetime* new_lifetime,
+     // Split spilled lifetime into tiny lifetimes, enqueue them for allocation.
+     VRegLifetimeList split(arena_);
+     spill_lifetime->Split(spill.realloc_pos, spill.split_kind, &split);
+-    MergeVRegLifetimeList(lifetimes, pos, &split);
++    MergeVRegLifetimeList(&new_lifetimes, new_lifetimes.begin(), &split);
+ 
+     // Expire spilled lifetime.
+     lifetimes_.erase(spill.lifetime);
+   }
++  MergeVRegLifetimeList(lifetimes, pos, &new_lifetimes);
+ 
+   // Spilled all interfering lifetimes, can assign.
+-  lifetimes_.push_back(new_lifetime);
++  lifetimes_.push_back({new_lifetime, new_lifetime->FirstRange()});
+ }
+ 
+ VRegLifetimeAllocator::VRegLifetimeAllocator(MachineIR* machine_ir, VRegLifetimeList* lifetimes)
+diff --git a/cpu_emulation/backend/common/reg_alloc_internal.h b/cpu_emulation/backend/common/reg_alloc_internal.h
+index 8781e7e4cc77514d8ec8f7a11a9617c6ff12e83b..99f4a203b39ebb50f50dcb6c618ff3609346f316 100644
+--- a/cpu_emulation/backend/common/reg_alloc_internal.h
++++ b/cpu_emulation/backend/common/reg_alloc_internal.h
+@@ -30,11 +30,16 @@ namespace berberis {
+ // Lifetimes themselves are owned by lifetime list populated by lifetime
+ // analysis. Use list of pointers to track lifetimes currently allocated
+ // to particular hard register.
+-using VRegLifetimePtrList = ArenaList<VRegLifetime*>;
++struct ActiveVRegLifetime {
++  VRegLifetime* lifetime;
++  // Ranges before this one ended before all lifetimes still to allocate begin.
++  VRegLiveRangeList::const_iterator first_active_range;
++};
++using ActiveVRegLifetimeList = ArenaList<ActiveVRegLifetime>;
+ 
+ // How to spill one virtual register.
+ struct VRegLifetimeSpill {
+-  VRegLifetimePtrList::iterator lifetime;
++  ActiveVRegLifetimeList::iterator lifetime;
+   SplitPos realloc_pos;
+   SplitKind split_kind;
+ };
+@@ -74,7 +79,7 @@ class HardRegAllocation {
+   // Arena for allocations.
+   Arena* arena_;
+   // Lifetimes currently allocated to this hard register.
+-  VRegLifetimePtrList lifetimes_;
++  ActiveVRegLifetimeList lifetimes_;
+ 
+   // Lifetimes ending before this point are erased from the list.
+   int active_lifetimes_begin_;
+diff --git a/cpu_emulation/backend/common/reg_alloc_spill_test.cc b/cpu_emulation/backend/common/reg_alloc_spill_test.cc
+index 4b5244c10be8752008e4be6834a7eef48b3871ee..7f648139e98905b27a9aef04f92e2574a99d5fa8 100644
+--- a/cpu_emulation/backend/common/reg_alloc_spill_test.cc
++++ b/cpu_emulation/backend/common/reg_alloc_spill_test.cc
+@@ -17,12 +17,16 @@
+ #include "gtest/gtest.h"
+ 
+ #include <iterator>
++#include <tuple>
+ 
++#include "berberis/backend/common/lifetime.h"
+ #include "berberis/backend/common/reg_alloc.h"
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir_builder.h"
+ #include "berberis/base/arena_alloc.h"
+ 
++#include "reg_alloc_internal.h"
++
+ namespace berberis::x86_64 {
+ namespace {
+ 
+@@ -168,5 +172,36 @@ TEST_F(RegAllocSpillTest, ForwardsReloadAfterDeadStoreElimination) {
+   EXPECT_EQ(bb->insn_list().size(), 3u);
+   EXPECT_EQ(reload->RegAt(1), MachineRegs::kR9);
+ }
++
++// One lifetime evicts two from a register: the first of these continues at 100
++// and the second at 60, in the hole of the first. Allocation walks the list in
++// order, so the pieces must come out sorted.
++TEST_F(RegAllocSpillTest, KeepsOrderOfLifetimesSplitFromSeveralSpills) {
++  // Written at 'begin', read last at 'end' - 1.
++  auto add_range = [this](VRegLifetime* lifetime, MachineReg reg, int begin, int end) {
++    bb->insn_list().push_back(ir.NewInsn<Copy>(reg, reg, &kGeneralReg64));
++    MachineInsnListPosition pos(&bb->insn_list(), std::prev(bb->insn_list().end()));
++    lifetime->AppendAccess(VRegAccess(pos, 0, begin, begin + 1));
++    lifetime->AppendAccess(VRegAccess(pos, 1, end - 1, end));
++  };
++  VRegLifetime first(&arena), second(&arena), evicting(&arena);
++  auto reg = ir.AllocVReg();
++  add_range(&first, reg, 10, 20);
++  add_range(&first, reg, 100, 110);
++  add_range(&second, ir.AllocVReg(), 30, 61);
++  add_range(&evicting, ir.AllocVReg(), 35, 105);
++
++  HardRegAllocation allocation(&arena);
++  ASSERT_TRUE(allocation.TryAssign(&first));
++  ASSERT_TRUE(allocation.TryAssign(&second));
++  ASSERT_FALSE(allocation.TryAssign(&evicting));
++  ASSERT_LT(std::get<0>(allocation.ConsiderSpill(&evicting)), kInfiniteSpillWeight);
++  VRegLifetimeList lifetimes(&arena);
++  allocation.SpillAndAssign(&evicting, 0, &lifetimes, lifetimes.end());
++
++  ASSERT_EQ(lifetimes.size(), 2u);
++  EXPECT_EQ(lifetimes.front().begin(), 60);
++  EXPECT_EQ(lifetimes.back().begin(), 100);
++}
+ }  // namespace
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/include/berberis/backend/common/lifetime.h b/cpu_emulation/backend/include/berberis/backend/common/lifetime.h
+index d7ec81f03ea1017504f3830ba7176c38b074fcc4..77ee4e30495d2f9a2fbeb8dec9e74da3b7b13cf5 100644
+--- a/cpu_emulation/backend/include/berberis/backend/common/lifetime.h
++++ b/cpu_emulation/backend/include/berberis/backend/common/lifetime.h
+@@ -293,7 +293,21 @@ class VRegLifetime {
+   }
+ 
+   // Return true if lifetimes interfere.
+-  bool TestInterference(const VRegLifetime& other) const;
++  bool TestInterference(const VRegLifetime& other) const {
++    return TestInterference(other, range_list_.begin());
++  }
++  // The same, if the caller knows that all ranges before 'first' end before 'other' begins.
++  bool TestInterference(const VRegLifetime& other, VRegLiveRangeList::const_iterator first) const;
++
++  VRegLiveRangeList::const_iterator FirstRange() const { return range_list_.begin(); }
++  // Return the first live range from 'it' on that ends after 'pos'.
++  VRegLiveRangeList::const_iterator SkipRangesUntil(VRegLiveRangeList::const_iterator it,
++                                                    int pos) const {
++    while (it != range_list_.end() && it->end() <= pos) {
++      ++it;
++    }
++    return it;
++  }
+ 
+   // Consider splitting into tiny lifetimes after 'begin'.
+   // Non-const, as we return non-const iterator?!
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h b/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h
+index 1ebed6597e31d81e6071584011bdda10f1b28c28..bc2837ae06b6342a804f9afca101828d1a50b706 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h
+@@ -61,6 +61,7 @@ class DefMap {
+  public:
+   DefMap(MachineIR* machine_ir)
+       : def_map_(machine_ir->NumVReg(), std::nullopt, machine_ir->arena()),
++        mapped_vregs_(machine_ir->arena()),
+         machine_ir_(machine_ir),
+         flags_reg_(kInvalidMachineReg),
+         index_(0),
+@@ -122,26 +123,30 @@ class DefMap {
+       return;
+     }
+     uint32_t reg_index = reg.GetVRegIndex();
+-    if (reg_index >= def_map_.size()) {
+-      // Resize with a buffer to avoid frequent resizes.
+-      def_map_.resize(reg_index + 256, std::nullopt);
+-    }
+-    def_map_.at(reg_index) = {insn_it, index_, reg_pos, false};
++    SetEntry(reg_index, {insn_it, index_, reg_pos, false});
+   }
+   void SetLiveIn(MachineReg reg, const MachineInsnList::iterator insn_it, int reg_pos) {
+     if (!reg.IsVReg()) {
+       return;
+     }
+     uint32_t reg_index = reg.GetVRegIndex();
++    SetEntry(reg_index, {insn_it, index_, reg_pos, true});
++  }
++  void SetEntry(uint32_t reg_index, const DefMapEntry& entry) {
+     if (reg_index >= def_map_.size()) {
+       // Resize with a buffer to avoid frequent resizes.
+       def_map_.resize(reg_index + 256, std::nullopt);
+     }
+-    def_map_.at(reg_index) = {insn_it, index_, reg_pos, true};
++    if (!def_map_[reg_index].has_value()) {
++      mapped_vregs_.push_back(reg_index);
++    }
++    def_map_[reg_index] = entry;
+   }
+   void MapDefRegs(MachineInsnList::iterator insn_it);
+ 
+   ArenaVector<std::optional<DefMapEntry>> def_map_;
++  // Indices of all vregs with a value in def_map_, for Initialize.
++  ArenaVector<uint32_t> mapped_vregs_;
+   MachineIR* machine_ir_;
+   MachineReg flags_reg_;
+   int index_;
+@@ -156,6 +161,7 @@ class ContextAccessInfo {
+   ContextAccessInfo(MachineIR* machine_ir)
+       : machine_ir_(machine_ir),
+         reg_to_offset_map_(machine_ir->NumVReg(), std::nullopt, machine_ir->arena()),
++        mapped_vregs_(machine_ir->arena()),
+         context_read_usage_map_(sizeof(CPUState), {0}, machine_ir->arena()) {}
+ 
+   [[nodiscard]] uint32_t GetContextReadUsageCount(uint32_t disp) const {
+@@ -178,6 +184,7 @@ class ContextAccessInfo {
+       return;
+     }
+     reg_to_offset_map_.at(reg.GetVRegIndex()) = offset;
++    mapped_vregs_.push_back(reg.GetVRegIndex());
+   }
+ 
+   void UnmapReg(MachineReg reg) {
+@@ -198,6 +205,9 @@ class ContextAccessInfo {
+   // nullopt if the register is unwritten or contains a value that isn't the result of a context
+   // read.
+   ArenaVector<std::optional<uint32_t>> reg_to_offset_map_;
++  // Indices of all vregs that may have a value in reg_to_offset_map_, for
++  // Initialize.
++  ArenaVector<uint32_t> mapped_vregs_;
+ 
+   // context_read_usage_map_[i] stores the number of times the value loaded from
+   // kCPUStatePointer + (8 * i) was used in an instruction.
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h b/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h
+index 7d68ca205a79c8b2c39e72f29609d78b969926d8..f2f9b98f7fb0133ded9939075dc5429987de6f69 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/liveness_analyzer.h
+@@ -30,7 +30,8 @@ class LivenessAnalyzer {
+       : machine_ir_(machine_ir),
+         live_in_(machine_ir->NumBasicBlocks(),
+                  VRegBitSet(machine_ir->NumVReg(), machine_ir->arena()),
+-                 machine_ir->arena()) {}
++                 machine_ir->arena()),
++        running_liveness_(machine_ir->NumVReg(), machine_ir->arena()) {}
+ 
+   void Run();
+ 
+@@ -38,9 +39,6 @@ class LivenessAnalyzer {
+     return live_in_[bb->id()][reg];
+   }
+ 
+-  // We provide live-in iterators instead of exposing individual bit-sets
+-  // because with an efficient VRegBitSet implementation these methods can be made
+-  // faster.
+   MachineReg GetFirstLiveIn(const MachineBasicBlock* bb) const {
+     return GetNextLiveIn(bb, kInvalidMachineReg);
+   }
+@@ -49,15 +47,10 @@ class LivenessAnalyzer {
+     CHECK(prev == kInvalidMachineReg || prev.IsVReg());
+     CHECK(prev == kInvalidMachineReg || prev.GetVRegIndex() < static_cast<uint32_t>(NumVReg()));
+ 
+-    for (uint32_t vreg_index = (prev == kInvalidMachineReg ? 0 : prev.GetVRegIndex() + 1);
+-         vreg_index < static_cast<uint32_t>(NumVReg());
+-         vreg_index++) {
+-      MachineReg vreg = MachineReg::CreateVRegFromIndex(vreg_index);
+-      if (IsLiveIn(bb, vreg)) {
+-        return vreg;
+-      }
+-    }
+-    return kInvalidMachineReg;
++    const VRegBitSet& live_in = live_in_[bb->id()];
++    size_t vreg_index = live_in.FindFrom(prev == kInvalidMachineReg ? 0 : prev.GetVRegIndex() + 1);
++    return vreg_index == live_in.Size() ? kInvalidMachineReg
++                                        : MachineReg::CreateVRegFromIndex(vreg_index);
+   }
+ 
+  private:
+@@ -71,6 +64,8 @@ class LivenessAnalyzer {
+   const MachineIR* machine_ir_;
+   // Contains a bit-set of live registers for each basic block.
+   ArenaVector<VRegBitSet> live_in_;
++  // Used by VisitBasicBlock only. Kept to avoid an allocation per visit.
++  VRegBitSet running_liveness_;
+ };
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h b/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
+index 3873b5a9a6452300e409589d4dca8a4e1c13e956..1ad992791ac9ddec28927e2de966f53f9ec423d9 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/local_guest_context_optimizer.h
+@@ -111,14 +111,15 @@ class LocalGuestContextOptimizer {
+   void RemoveMappingsIf(Predicate should_remove);
+   // endregion
+ 
+-  bool EligibleForGlobalOpt(const MachineBasicBlockList& nonloop_nodes, MachineBasicBlock* bb);
++  // is_nonloop is indexed by basic block id.
++  bool EligibleForGlobalOpt(const ArenaVector<bool>& is_nonloop, MachineBasicBlock* bb);
+   void InitMemRegMapFromPreds(MachineBasicBlock* bb);
+   void PopulateOffsetsUsed(MachineBasicBlock* bb, ArenaVector<uint32_t>& offsets);
+   std::optional<MachineReg> ReplaceGetAndUpdateMap(MachineBasicBlock* bb,
+                                                    const MachineInsnList::iterator insn_it);
+   void ReplacePutAndUpdateMap(MachineBasicBlock* bb, const MachineInsnList::iterator insn_it);
+   void PrepareGlobalMappingsForSuccessors(MachineBasicBlock* bb,
+-                                          const MachineBasicBlockList& nonloop_nodes);
++                                          const ArenaVector<bool>& is_nonloop);
+   // Updates register lifetimes and mem_reg_map when a register's lifetime is extended.
+   void UpdateRegLastUse(MachineReg reg, size_t new_pos, uint32_t offset);
+   // region digitalis
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/place_blocks_before_branch_targets.h b/cpu_emulation/backend/include/berberis/backend/x86_64/place_blocks_before_branch_targets.h
+index 5242377467a8a9d6ede8f6a6767e3aabd27507f8..4b98a426cb9483a288c4a7f2038410b9a2346649 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/place_blocks_before_branch_targets.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/place_blocks_before_branch_targets.h
+@@ -5,12 +5,12 @@
+ 
+ namespace berberis::x86_64 {
+ 
+-// Moves a basic block that ends in an unconditional Branch to just
+-// before the block it branches to, so the emitter can drop that JMP, when
+-// fewer jumps run after the move. Each jump is weighted by the loop nesting
+-// depth of the block that runs it. Only the layout changes: every block keeps
+-// its explicit terminator, the entry block stays first and recovery blocks
+-// stay where they are.
++// Moves the blocks that interrupt a loop behind it. Then moves a basic block
++// that ends in an unconditional Branch to just before the block it branches
++// to, so the emitter can drop that JMP, when fewer jumps run after the move.
++// Each jump is weighted by the loop nesting depth of the block that runs it.
++// Only the layout changes: every block keeps its explicit terminator, the entry
++// block stays first and recovery blocks do not move in front of anything.
+ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir);
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/reg_lifetime.h b/cpu_emulation/backend/include/berberis/backend/x86_64/reg_lifetime.h
+index 0e3d5980db2613ce8913dc36d03a736f6d951b8d..c2896ae836076cb7c2995d817ad64dc75b62f58d 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/reg_lifetime.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/reg_lifetime.h
+@@ -62,6 +62,7 @@ class RegLifetimeCounter {
+   RegLifetimeCounter(MachineIR* machine_ir)
+       : machine_ir_(machine_ir),
+         lifetime_map_(machine_ir->NumVReg(), machine_ir->arena()),
++        mapped_vregs_(machine_ir->arena()),
+         lifetime_counts_(machine_ir->arena()) {}
+ 
+   void AddLiveInLifetime(const MachineReg& reg, RegType reg_type);
+@@ -82,11 +83,15 @@ class RegLifetimeCounter {
+   const RegLifetimeCounts& GetCounts() const { return lifetime_counts_; }
+ 
+  private:
++  void AddLifetime(MachineReg reg, const RegLifetime& lifetime);
+   void CountRegLifetimeMap(MachineBasicBlock* bb);
+   void CountRegLifetimes(MachineBasicBlock* bb);
+ 
+   MachineIR* machine_ir_;
+   RegLifetimeMap lifetime_map_;
++  // Indices of all vregs with a value in lifetime_map_. A basic block uses few
++  // of the region's vregs: only look at and reset these.
++  ArenaVector<uint32_t> mapped_vregs_;
+   RegLifetimeCounts lifetime_counts_;
+ };
+ 
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/vreg_bit_set.h b/cpu_emulation/backend/include/berberis/backend/x86_64/vreg_bit_set.h
+index b8a99df886929fd9105e4d65455a084330147b29..36700142a92f83d5d5ee618d494e3166db128f76 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/vreg_bit_set.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/vreg_bit_set.h
+@@ -17,38 +17,67 @@
+ #ifndef BERBERIS_BACKEND_X86_64_VREG_BIT_SET_H_
+ #define BERBERIS_BACKEND_X86_64_VREG_BIT_SET_H_
+ 
++#include <bit>
+ #include <cstddef>
++#include <cstdint>
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_vector.h"
++#include "berberis/base/checks.h"
+ 
+ namespace berberis::x86_64 {
+ 
+-// TODO(b/179708579): Use something with fast bitwise operators like std::bitset,
+-// but with the dynamic size.
++// Bit set of virtual registers, with a size known at run time.
+ class VRegBitSet {
+  public:
+-  VRegBitSet(size_t size, Arena* arena) : bit_set_(size, false, arena) {}
++  VRegBitSet(size_t size, Arena* arena)
++      : size_(size), words_((size + kWordBits - 1) / kWordBits, 0, arena) {}
+ 
+-  void Set(MachineReg reg) { bit_set_[reg.GetVRegIndex()] = true; }
+-  void Reset(MachineReg reg) { bit_set_[reg.GetVRegIndex()] = false; }
+-  void ResetAll() { bit_set_.assign(bit_set_.size(), false); }
+-  size_t Size() const { return bit_set_.size(); }
++  void Set(MachineReg reg) { words_[reg.GetVRegIndex() / kWordBits] |= Mask(reg); }
++  void Reset(MachineReg reg) { words_[reg.GetVRegIndex() / kWordBits] &= ~Mask(reg); }
++  void ResetAll() { words_.assign(words_.size(), 0); }
++  size_t Size() const { return size_; }
+ 
+-  bool operator[](MachineReg reg) const { return bit_set_[reg.GetVRegIndex()]; }
++  bool operator[](MachineReg reg) const {
++    return words_[reg.GetVRegIndex() / kWordBits] & Mask(reg);
++  }
++
++  // Index of the first register in the set with an index of at least 'index',
++  // or Size() if there is none.
++  size_t FindFrom(size_t index) const {
++    if (index >= size_) {
++      return size_;
++    }
++    size_t i = index / kWordBits;
++    uint64_t word = words_[i] & (~uint64_t{0} << (index % kWordBits));
++    while (word == 0) {
++      if (++i == words_.size()) {
++        return size_;
++      }
++      word = words_[i];
++    }
++    return i * kWordBits + std::countr_zero(word);
++  }
+ 
+   VRegBitSet& operator|=(const VRegBitSet& other) {
+-    CHECK_EQ(this->bit_set_.size(), other.bit_set_.size());
+-    for (size_t i = 0; i < this->bit_set_.size(); i++) {
+-      this->bit_set_[i] = this->bit_set_[i] || other.bit_set_[i];
++    CHECK_EQ(size_, other.size_);
++    for (size_t i = 0; i < words_.size(); i++) {
++      words_[i] |= other.words_[i];
+     }
+     return *this;
+   }
+ 
+-  bool operator!=(const VRegBitSet& other) const { return this->bit_set_ != other.bit_set_; }
++  bool operator!=(const VRegBitSet& other) const { return words_ != other.words_; }
+ 
+  private:
+-  ArenaVector<bool> bit_set_;
++  static constexpr size_t kWordBits = 64;
++
++  static uint64_t Mask(MachineReg reg) {
++    return uint64_t{1} << (reg.GetVRegIndex() % kWordBits);
++  }
++
++  size_t size_;
++  ArenaVector<uint64_t> words_;
+ };
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/code_gen.cc b/cpu_emulation/backend/x86_64/code_gen.cc
+index 58b8ab902190e750d3bfdf48a1abc7a308991222..4239f47f33135ffadc3c4cd0b9243e53472dbc21 100644
+--- a/cpu_emulation/backend/x86_64/code_gen.cc
++++ b/cpu_emulation/backend/x86_64/code_gen.cc
+@@ -49,10 +49,9 @@ namespace berberis::x86_64 {
+ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodeParams& params) {
+   LowerSSAInstructions(machine_ir);
+   // region digitalis
+-  // MachineIR validation costs a full IR walk per translation; production
+-  // images opt out via ro.berberis.flags=disable-ir-check, while host tests
+-  // (no flags configured) always validate.
+-  if (!IsConfigFlagSet(kDisableIrCheck)) {
++  // MachineIR validation costs a full IR walk per translation: only the tests
++  // (see tests_main.cc) and debugging ask for it.
++  if (IsConfigFlagSet(kEnableIrCheck)) {
+     // endregion
+     CHECK_EQ(CheckMachineIR(*machine_ir), kMachineIRCheckSuccess);
+     // region digitalis
+@@ -144,7 +143,7 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
+   }
+ 
+   // region digitalis
+-  if (!IsConfigFlagSet(kDisableIrCheck)) {
++  if (IsConfigFlagSet(kEnableIrCheck)) {
+     // endregion
+     CHECK_EQ(CheckMachineIR(*machine_ir), kMachineIRCheckSuccess);
+     // region digitalis
+diff --git a/cpu_emulation/backend/x86_64/context_liveness_analyzer.cc b/cpu_emulation/backend/x86_64/context_liveness_analyzer.cc
+index ff334b792cab7546816281b08d7429633c66a180..3e069f2cbfe3dce488e34e9a07340f5a1eb44709 100644
+--- a/cpu_emulation/backend/x86_64/context_liveness_analyzer.cc
++++ b/cpu_emulation/backend/x86_64/context_liveness_analyzer.cc
+@@ -17,25 +17,29 @@
+ #include "berberis/backend/x86_64/context_liveness_analyzer.h"
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
+-#include "berberis/base/algorithm.h"
+-#include "berberis/base/arena_alloc.h"
++#include "berberis/base/arena_vector.h"
+ 
+ namespace berberis::x86_64 {
+ 
+ void ContextLivenessAnalyzer::Init() {
++  // Take the blocks from the end of the list, to foster faster liveness
++  // propagation from successors to predecessors.
+   // TODO(b/179708579): For better post order approximation need to implement an
+   // analog of BackwardDataFlowWorkList from High-level IR.
+-  MachineBasicBlockList worklist(machine_ir_->bb_list().rbegin(),
+-                                 machine_ir_->bb_list().rend(),
+-                                 ArenaAllocator<MachineBasicBlock*>(machine_ir_->arena()));
++  ArenaVector<MachineBasicBlock*> worklist(machine_ir_->bb_list().begin(),
++                                           machine_ir_->bb_list().end(),
++                                           machine_ir_->arena());
++  ArenaVector<bool> in_worklist(machine_ir_->NumBasicBlocks(), true, machine_ir_->arena());
+   while (!worklist.empty()) {
+     auto* bb = worklist.back();
+     worklist.pop_back();
++    in_worklist[bb->id()] = false;
+     if (VisitBasicBlock(bb)) {
+       // Since there is a change we need to process preds again.
+       for (auto edge : bb->in_edges()) {
+         auto* pred_bb = edge->src();
+-        if (!Contains(worklist, pred_bb)) {
++        if (!in_worklist[pred_bb->id()]) {
++          in_worklist[pred_bb->id()] = true;
+           worklist.push_back(pred_bb);
+         }
+       }
+diff --git a/cpu_emulation/backend/x86_64/insn_folding.cc b/cpu_emulation/backend/x86_64/insn_folding.cc
+index a8ee3ba3c88168ae3b250e152506f17f72fbb607..b8199e54f19c64fba338551216cb64dd244a5b6f 100644
+--- a/cpu_emulation/backend/x86_64/insn_folding.cc
++++ b/cpu_emulation/backend/x86_64/insn_folding.cc
+@@ -62,7 +62,10 @@ void DefMap::ProcessInsn(MachineInsnList::iterator insn_it) {
+ }
+ 
+ void DefMap::Initialize() {
+-  std::fill(def_map_.begin(), def_map_.end(), std::nullopt);
++  for (uint32_t reg_index : mapped_vregs_) {
++    def_map_[reg_index] = std::nullopt;
++  }
++  mapped_vregs_.clear();
+   flags_reg_ = kInvalidMachineReg;
+   index_ = 0;
+   last_context_write_insn_ = 0;
+@@ -134,7 +137,10 @@ void ContextAccessInfo::ProcessInsn(const berberis::MachineInsn* insn) {
+ 
+ void ContextAccessInfo::Initialize(const MachineInsnList& insn_list) {
+   std::fill(context_read_usage_map_.begin(), context_read_usage_map_.end(), 0);
+-  std::fill(reg_to_offset_map_.begin(), reg_to_offset_map_.end(), std::nullopt);
++  for (uint32_t reg_index : mapped_vregs_) {
++    reg_to_offset_map_[reg_index] = std::nullopt;
++  }
++  mapped_vregs_.clear();
+   for (const auto* insn : insn_list) {
+     ProcessInsn(insn);
+   }
+diff --git a/cpu_emulation/backend/x86_64/liveness_analyzer.cc b/cpu_emulation/backend/x86_64/liveness_analyzer.cc
+index 64636b7cea3c2b7d18a545c2047d43ecb574aa68..235e5b9ccf47c989165b649c6825552c5124eb4e 100644
+--- a/cpu_emulation/backend/x86_64/liveness_analyzer.cc
++++ b/cpu_emulation/backend/x86_64/liveness_analyzer.cc
+@@ -18,7 +18,7 @@
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/vreg_bit_set.h"
+-#include "berberis/base/algorithm.h"
++#include "berberis/base/arena_vector.h"
+ 
+ namespace berberis {
+ 
+@@ -28,21 +28,24 @@ void LivenessAnalyzer::Run() {
+   // IR must not change between analyzer construction and run.
+   CHECK_EQ(machine_ir_->NumBasicBlocks(), live_in_.size());
+   CHECK_EQ(machine_ir_->NumVReg(), NumVReg());
+-  // Copy the original list in reverse order to foster faster liveness
++  // Take the blocks from the end of the list, to foster faster liveness
+   // propagation from successors to predecessors.
+   // TODO(b/179708579): For better post order approximation need to implement an
+   // analog of BackwardDataFlowWorkList from High-level IR.
+-  MachineBasicBlockList worklist(machine_ir_->bb_list().rbegin(),
+-                                 machine_ir_->bb_list().rend(),
+-                                 ArenaAllocator<MachineBasicBlock*>(machine_ir_->arena()));
++  ArenaVector<MachineBasicBlock*> worklist(machine_ir_->bb_list().begin(),
++                                           machine_ir_->bb_list().end(),
++                                           machine_ir_->arena());
++  ArenaVector<bool> in_worklist(machine_ir_->NumBasicBlocks(), true, machine_ir_->arena());
+   while (!worklist.empty()) {
+     auto* bb = worklist.back();
+     worklist.pop_back();
++    in_worklist[bb->id()] = false;
+     if (VisitBasicBlock(bb)) {
+       // Since there is a change we need to process preds again.
+       for (auto edge : bb->in_edges()) {
+         auto* pred_bb = edge->src();
+-        if (!Contains(worklist, pred_bb)) {
++        if (!in_worklist[pred_bb->id()]) {
++          in_worklist[pred_bb->id()] = true;
+           worklist.push_back(pred_bb);
+         }
+       }
+@@ -56,7 +59,8 @@ bool LivenessAnalyzer::VisitBasicBlock(const MachineBasicBlock* bb) {
+ 
+   // Compute liveness at the end of basic block.
+   // Exit blocks have all regs dead - the default value for Liveness.
+-  VRegBitSet running_liveness(NumVReg(), machine_ir_->arena());
++  VRegBitSet& running_liveness = running_liveness_;
++  running_liveness.ResetAll();
+   for (auto edge : bb->out_edges()) {
+     running_liveness |= live_in_.at(edge->dst()->id());
+   }
+diff --git a/cpu_emulation/backend/x86_64/liveness_analyzer_test.cc b/cpu_emulation/backend/x86_64/liveness_analyzer_test.cc
+index 69d10484bcaa33c79c86667258fa51e52cd0855f..e98e804b313c6fd26eee1214d8733ae926e82224 100644
+--- a/cpu_emulation/backend/x86_64/liveness_analyzer_test.cc
++++ b/cpu_emulation/backend/x86_64/liveness_analyzer_test.cc
+@@ -20,6 +20,7 @@
+ #include "berberis/backend/x86_64/liveness_analyzer.h"
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir_builder.h"
++#include "berberis/backend/x86_64/vreg_bit_set.h"
+ #include "berberis/backend/x86_64/machine_ir_test_corpus.h"
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -64,6 +65,33 @@ void ExpectTwoLiveIns(const x86_64::LivenessAnalyzer* liveness,
+   EXPECT_EQ(liveness->GetNextLiveIn(bb, live_in2), kInvalidMachineReg);
+ }
+ 
++TEST(VRegBitSetTest, FindsRegistersAcrossWords) {
++  Arena arena;
++  constexpr size_t kSize = 200;
++  x86_64::VRegBitSet set(kSize, &arena);
++  EXPECT_EQ(set.FindFrom(0), kSize);
++  EXPECT_EQ(set.FindFrom(kSize), kSize);
++  for (uint32_t index : {0, 63, 64, 199}) {
++    set.Set(MachineReg::CreateVRegFromIndex(index));
++    EXPECT_TRUE(set[MachineReg::CreateVRegFromIndex(index)]);
++  }
++  EXPECT_EQ(set.FindFrom(0), 0u);
++  EXPECT_EQ(set.FindFrom(1), 63u);
++  EXPECT_EQ(set.FindFrom(64), 64u);
++  EXPECT_EQ(set.FindFrom(65), 199u);
++
++  x86_64::VRegBitSet other(kSize, &arena);
++  other.Set(MachineReg::CreateVRegFromIndex(130));
++  EXPECT_TRUE(set != other);
++  set |= other;
++  EXPECT_EQ(set.FindFrom(65), 130u);
++  set.Reset(MachineReg::CreateVRegFromIndex(130));
++  EXPECT_EQ(set.FindFrom(65), 199u);
++  set.ResetAll();
++  other.ResetAll();
++  EXPECT_FALSE(set != other);
++}
++
+ TEST(MachineLivenessAnalyzerTest, UseProducesLiveIn) {
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+diff --git a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
+index 54f8eff3ce44abf09b1ec683338a5e2ba49cf6b5..716928bf2a5f7f335878f31c59a52af460c70361 100644
+--- a/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
++++ b/cpu_emulation/backend/x86_64/local_guest_context_optimizer.cc
+@@ -141,10 +141,12 @@ void LocalGuestContextOptimizer::InvalidateMappingsForDefs(const berberis::Machi
+ // endregion
+ 
+ void LocalGuestContextOptimizer::RemoveLocalGuestContextAccesses() {
+-  MachineBasicBlockList nonloop_nodes(machine_ir_->arena());
+   // We need reverse post order for global guest context optimization.
+   ReorderBasicBlocksInReversePostOrder(machine_ir_);
+-  nonloop_nodes = FindNonloopNodes(machine_ir_);
++  ArenaVector<bool> is_nonloop(machine_ir_->NumBasicBlocks(), false, machine_ir_->arena());
++  for (auto* bb : FindNonloopNodes(machine_ir_)) {
++    is_nonloop[bb->id()] = true;
++  }
+ 
+   for (auto* bb : machine_ir_->bb_list()) {
+     // region digitalis
+@@ -205,18 +207,18 @@ void LocalGuestContextOptimizer::RemoveLocalGuestContextAccesses() {
+       }
+     }
+ 
+-    PrepareGlobalMappingsForSuccessors(bb, nonloop_nodes);
++    PrepareGlobalMappingsForSuccessors(bb, is_nonloop);
+   }
+ }
+ 
+-bool LocalGuestContextOptimizer::EligibleForGlobalOpt(const MachineBasicBlockList& nonloop_nodes,
++bool LocalGuestContextOptimizer::EligibleForGlobalOpt(const ArenaVector<bool>& is_nonloop,
+                                                       MachineBasicBlock* bb) {
+-  if (!Contains(nonloop_nodes, bb)) {
++  if (!is_nonloop[bb->id()]) {
+     return false;
+   }
+   for (auto in_edge : bb->in_edges()) {
+     MachineBasicBlock* pred = in_edge->src();
+-    if (!Contains(nonloop_nodes, pred)) {
++    if (!is_nonloop[pred->id()]) {
+       return false;
+     }
+   }
+@@ -360,7 +362,7 @@ void LocalGuestContextOptimizer::ReplacePutAndUpdateMap(MachineBasicBlock* bb,
+ 
+ void LocalGuestContextOptimizer::PrepareGlobalMappingsForSuccessors(
+     MachineBasicBlock* bb,
+-    const MachineBasicBlockList& nonloop_nodes) {
++    const ArenaVector<bool>& is_nonloop) {
+   auto& offsets_used = offsets_used_reservation_;
+   auto& mem_reg_map = context_map_.mem_reg_map;
+   auto& reg_counter = context_map_.reg_counter;
+@@ -368,7 +370,7 @@ void LocalGuestContextOptimizer::PrepareGlobalMappingsForSuccessors(
+   offsets_used.clear();
+   for (auto* edge : bb->out_edges()) {
+     // TODO(449996703): we should probably coalesce when there are two successors.
+-    if (EligibleForGlobalOpt(nonloop_nodes, edge->dst())) {
++    if (EligibleForGlobalOpt(is_nonloop, edge->dst())) {
+       PopulateOffsetsUsed(edge->dst(), offsets_used);
+     }
+   }
+@@ -452,6 +454,7 @@ class RecoverySplitGetForwarder {
+       : machine_ir_(machine_ir),
+         params_(params),
+         map_(sizeof(CPUState), std::nullopt, machine_ir->arena()),
++        counts_(sizeof(CPUState), 0, machine_ir->arena()),
+         optimized_offsets_(sizeof(CPUState), false, machine_ir->arena()),
+         optimized_offset_list_(machine_ir->arena()) {}
+ 
+@@ -480,6 +483,9 @@ class RecoverySplitGetForwarder {
+   MachineIR* machine_ir_;
+   OptimizeLocalParams params_;
+   ArenaVector<std::optional<MappedValue>> map_;
++  // Number of accesses to each slot. Only used, and all zero between uses, in
++  // SelectOffsets.
++  ArenaVector<int> counts_;
+   ArenaVector<bool> optimized_offsets_;
+   ArenaVector<size_t> optimized_offset_list_;
+   size_t position_ = 0;
+@@ -496,23 +502,25 @@ void RecoverySplitGetForwarder::SelectOffsets(const ArenaVector<MachineBasicBloc
+   }
+   optimized_offset_list_.clear();
+ 
+-  ArenaVector<int> counts(sizeof(CPUState), 0, machine_ir_->arena());
++  OffsetCounterMap sorted(machine_ir_->arena());
+   for (auto* bb : chain) {
+     for (auto* insn : bb->insn_list()) {
+       if ((machine_ir_->IsCPUStateGet(insn) || machine_ir_->IsCPUStatePut(insn)) &&
+           GetContextAccess(insn).size != 2) {
+-        counts.at(AsMachineInsnX86_64(insn)->disp())++;
++        size_t offset = AsMachineInsnX86_64(insn)->disp();
++        if (counts_.at(offset)++ == 0) {
++          sorted.push_back({offset, 0});
++        }
+       }
+     }
+   }
+-  OffsetCounterMap sorted(machine_ir_->arena());
+-  for (size_t offset = 0; offset < sizeof(CPUState); offset++) {
+-    if (counts[offset] > 0) {
+-      sorted.push_back({offset, counts[offset]});
+-    }
++  for (auto& [offset, count] : sorted) {
++    count = counts_[offset];
++    counts_[offset] = 0;
+   }
+-  std::stable_sort(
+-      sorted.begin(), sorted.end(), [](auto a, auto b) { return a.second > b.second; });
++  std::sort(sorted.begin(), sorted.end(), [](auto a, auto b) {
++    return a.second != b.second ? a.second > b.second : a.first < b.first;
++  });
+   size_t general_reg_count = 0;
+   size_t simd_reg_count = 0;
+   for (auto [offset, unused_count] : sorted) {
+@@ -670,7 +678,8 @@ void RecoverySplitGetForwarder::ForwardChain(const ArenaVector<MachineBasicBlock
+ 
+ void ForwardGuestContextGetsAcrossRecoverySplits(x86_64::MachineIR* machine_ir,
+                                                  const OptimizeLocalParams& params) {
+-  RecoverySplitGetForwarder forwarder(machine_ir, params);
++  // Has tables of the size of CPUState: only create it for the first chain.
++  std::optional<RecoverySplitGetForwarder> forwarder;
+   ArenaVector<MachineBasicBlock*> chain(machine_ir->arena());
+   for (auto* bb : machine_ir->bb_list()) {
+     if (bb->in_edges().size() == 1 && GetRecoveryContinuation(bb->in_edges()[0]->src()) == bb) {
+@@ -681,7 +690,10 @@ void ForwardGuestContextGetsAcrossRecoverySplits(x86_64::MachineIR* machine_ir,
+       chain.push_back(link);
+     }
+     if (chain.size() > 1) {
+-      forwarder.ForwardChain(chain);
++      if (!forwarder.has_value()) {
++        forwarder.emplace(machine_ir, params);
++      }
++      forwarder->ForwardChain(chain);
+     }
+   }
+ }
+diff --git a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc
+index 22cd42eea44ddc1f78a224ccf19d93602c4213ad..7ac7d4f5b62f8dd3d52461e9688a823b6e689d3c 100644
+--- a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc
++++ b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets.cc
+@@ -43,6 +43,39 @@ bool BranchesTo(const MachineBasicBlock* from, const MachineBasicBlock* to) {
+   return false;
+ }
+ 
++// Moves blocks that lie between the blocks of a loop without belonging to it,
++// such as its exits, to right behind the loop. Reverse postorder often leaves
++// the exit of the bottom test in front of the block that checks for pending
++// signals and branches back: every iteration then takes a jump over the exit.
++void MoveOtherBlocksBehindLoops(MachineIR* machine_ir, LoopVector* loops) {
++  // Inner loops first. Blocks moved for an outer loop are in none of its inner
++  // loops, so these stay in one piece.
++  std::sort(loops->begin(), loops->end(), [](const Loop* a, const Loop* b) {
++    return a->size() < b->size();
++  });
++  auto& bb_list = machine_ir->bb_list();
++  ArenaVector<const Loop*> in_loop(machine_ir->NumBasicBlocks(), nullptr, machine_ir->arena());
++  for (const auto* loop : *loops) {
++    for (const auto* bb : *loop) {
++      in_loop[bb->id()] = loop;
++    }
++    auto first = std::find_if(bb_list.begin(), bb_list.end(), [&](const auto* bb) {
++      return in_loop[bb->id()] == loop;
++    });
++    auto end = bb_list.end();
++    while (end != first && in_loop[(*std::prev(end))->id()] != loop) {
++      --end;
++    }
++    size_t num_left = std::distance(first, end);
++    for (auto it = first; num_left != 0; num_left--) {
++      auto bb_it = it++;
++      if (in_loop[(*bb_it)->id()] != loop) {
++        bb_list.splice(end, bb_list, bb_it);
++      }
++    }
++  }
++}
++
+ }  // namespace
+ 
+ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir) {
+@@ -51,8 +84,11 @@ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir) {
+     return;
+   }
+ 
++  auto loops = FindLoops(machine_ir);
++  MoveOtherBlocksBehindLoops(machine_ir, &loops);
++
+   ArenaVector<uint32_t> depth(machine_ir->NumBasicBlocks(), 0, machine_ir->arena());
+-  for (const auto* loop : FindLoops(machine_ir)) {
++  for (const auto* loop : loops) {
+     for (const auto* bb : *loop) {
+       depth[bb->id()]++;
+     }
+diff --git a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc
+index a4e1ca04a90ed974137e9f2c5707ede6e80ee75c..0d0fc1baebb8ae9bd9a33f29ac803ccd73283e0e 100644
+--- a/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc
++++ b/cpu_emulation/backend/x86_64/place_blocks_before_branch_targets_test.cc
+@@ -1,5 +1,7 @@
+ #include "gtest/gtest.h"
+ 
++#include <algorithm>
++#include <cstdlib>
+ #include <vector>
+ 
+ #include "berberis/backend/code_emitter.h"
+@@ -49,6 +51,92 @@ TEST(MachineIRPlaceBlocksBeforeBranchTargetsTest, MovesLoopHeaderBeforeItsBody)
+   EXPECT_EQ(Layout(machine_ir), (std::vector<const MachineBasicBlock*>{bb0, bb3, bb1, bb2}));
+ }
+ 
++// A loop with a bottom test in bb1 and its exit bb2 in front of bb3, which
++// closes the loop unless it leaves through bb4. The exit moves out of the way,
++// so that an iteration takes no other jump than the one back.
++TEST(MachineIRPlaceBlocksBeforeBranchTargetsTest, MovesExitBehindLoop) {
++  Arena arena;
++  MachineIR machine_ir(&arena);
++  auto* bb0 = machine_ir.NewBasicBlock();
++  auto* bb1 = machine_ir.NewBasicBlock();
++  auto* bb2 = machine_ir.NewBasicBlock();
++  auto* bb3 = machine_ir.NewBasicBlock();
++  auto* bb4 = machine_ir.NewBasicBlock();
++  machine_ir.AddEdge(bb0, bb1);
++  machine_ir.AddEdge(bb1, bb3);
++  machine_ir.AddEdge(bb1, bb2);
++  machine_ir.AddEdge(bb3, bb4);
++  machine_ir.AddEdge(bb3, bb1);
++
++  MachineIRBuilder builder(&machine_ir);
++  builder.StartBasicBlock(bb0);
++  builder.Gen<Branch>(bb1);
++  builder.StartBasicBlock(bb1);
++  builder.Gen<CondBranch>(CodeEmitter::Condition::kNotZero, bb3, bb2, kMachineRegFLAGS);
++  builder.StartBasicBlock(bb2);
++  builder.Gen<Jump>(kNullGuestAddr);
++  builder.StartBasicBlock(bb3);
++  builder.Gen<CondBranch>(CodeEmitter::Condition::kEqual, bb4, bb1, kMachineRegFLAGS);
++  builder.StartBasicBlock(bb4);
++  builder.Gen<Jump>(kNullGuestAddr);
++  ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++
++  PlaceBlocksBeforeBranchTargets(&machine_ir);
++
++  EXPECT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++  EXPECT_EQ(Layout(machine_ir), (std::vector<const MachineBasicBlock*>{bb0, bb1, bb3, bb2, bb4}));
++}
++
++// bb3 leaves the inner loop {bb2, bb4} for the latch bb5 of the outer loop
++// {bb1, bb2, bb3, bb4, bb5}, whose exit is bb6.
++TEST(MachineIRPlaceBlocksBeforeBranchTargetsTest, KeepsNestedLoopsInOnePiece) {
++  Arena arena;
++  MachineIR machine_ir(&arena);
++  auto* bb0 = machine_ir.NewBasicBlock();
++  auto* bb1 = machine_ir.NewBasicBlock();
++  auto* bb2 = machine_ir.NewBasicBlock();
++  auto* bb3 = machine_ir.NewBasicBlock();
++  auto* bb6 = machine_ir.NewBasicBlock();
++  auto* bb4 = machine_ir.NewBasicBlock();
++  auto* bb5 = machine_ir.NewBasicBlock();
++  machine_ir.AddEdge(bb0, bb1);
++  machine_ir.AddEdge(bb1, bb2);
++  machine_ir.AddEdge(bb1, bb6);
++  machine_ir.AddEdge(bb2, bb4);
++  machine_ir.AddEdge(bb2, bb3);
++  machine_ir.AddEdge(bb3, bb5);
++  machine_ir.AddEdge(bb4, bb2);
++  machine_ir.AddEdge(bb5, bb1);
++
++  MachineIRBuilder builder(&machine_ir);
++  builder.StartBasicBlock(bb0);
++  builder.Gen<Branch>(bb1);
++  builder.StartBasicBlock(bb1);
++  builder.Gen<CondBranch>(CodeEmitter::Condition::kNotZero, bb2, bb6, kMachineRegFLAGS);
++  builder.StartBasicBlock(bb2);
++  builder.Gen<CondBranch>(CodeEmitter::Condition::kNotZero, bb4, bb3, kMachineRegFLAGS);
++  builder.StartBasicBlock(bb3);
++  builder.Gen<Branch>(bb5);
++  builder.StartBasicBlock(bb6);
++  builder.Gen<Jump>(kNullGuestAddr);
++  builder.StartBasicBlock(bb4);
++  builder.Gen<Branch>(bb2);
++  builder.StartBasicBlock(bb5);
++  builder.Gen<Branch>(bb1);
++  ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++
++  PlaceBlocksBeforeBranchTargets(&machine_ir);
++
++  EXPECT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++  EXPECT_EQ(machine_ir.bb_list().front(), bb0);
++  EXPECT_EQ(machine_ir.bb_list().back(), bb6);
++  auto layout = Layout(machine_ir);
++  auto position = [&](const MachineBasicBlock* bb) {
++    return std::find(layout.begin(), layout.end(), bb) - layout.begin();
++  };
++  EXPECT_EQ(std::abs(position(bb2) - position(bb4)), 1);
++}
++
+ // Moving bb1 before bb3 would let bb0 fall through to bb2 instead, and bb2
+ // would stop falling through to bb3: no jump is saved, so nothing moves.
+ TEST(MachineIRPlaceBlocksBeforeBranchTargetsTest, KeepsLayoutWhenNoJumpIsSaved) {
+diff --git a/cpu_emulation/backend/x86_64/reg_lifetime.cc b/cpu_emulation/backend/x86_64/reg_lifetime.cc
+index fff9d0ae0465afe2656cf9744a3164074125ef46..498e9cbb08e4acc4d69ff6693734b91c61ac6e49 100644
+--- a/cpu_emulation/backend/x86_64/reg_lifetime.cc
++++ b/cpu_emulation/backend/x86_64/reg_lifetime.cc
+@@ -27,9 +27,16 @@
+ 
+ namespace berberis::x86_64 {
+ 
++void RegLifetimeCounter::AddLifetime(MachineReg reg, const RegLifetime& lifetime) {
++  auto& entry = lifetime_map_.at(reg.GetVRegIndex());
++  if (!entry.has_value()) {
++    mapped_vregs_.push_back(reg.GetVRegIndex());
++  }
++  entry = lifetime;
++}
++
+ void RegLifetimeCounter::AddLiveInLifetime(const MachineReg& reg, RegType reg_type) {
+-  lifetime_map_.at(reg.GetVRegIndex()) =
+-      RegLifetime{.start_pos = 0, .end_pos = 0, .reg_type = reg_type};
++  AddLifetime(reg, {.start_pos = 0, .end_pos = 0, .reg_type = reg_type});
+ }
+ 
+ void RegLifetimeCounter::Count(MachineBasicBlock* bb) {
+@@ -71,15 +78,14 @@ std::optional<size_t> RegLifetimeCounter::UpdateLastUse(MachineReg reg,
+ 
+ void RegLifetimeCounter::CountRegLifetimeMap(MachineBasicBlock* bb) {
+   CHECK(!bb->insn_list().empty());
+-  std::fill(lifetime_map_.begin(), lifetime_map_.end(), std::nullopt);
++  for (uint32_t vreg_index : mapped_vregs_) {
++    lifetime_map_[vreg_index] = std::nullopt;
++  }
++  mapped_vregs_.clear();
+   // First get all live_ins.
+   for (auto reg : bb->live_in()) {
+     if (reg.IsVReg()) {
+-      lifetime_map_[reg.GetVRegIndex()] = RegLifetime{
+-          .start_pos = 0,
+-          .end_pos = 0,
+-          .reg_type = RegType::kUnknown,
+-      };
++      AddLifetime(reg, {.start_pos = 0, .end_pos = 0, .reg_type = RegType::kUnknown});
+     }
+   }
+ 
+@@ -105,10 +111,7 @@ void RegLifetimeCounter::CountRegLifetimeMap(MachineBasicBlock* bb) {
+         continue;
+       }
+       if (!LifetimeAt(reg).has_value()) {
+-        lifetime_map_[reg.GetVRegIndex()] = RegLifetime{
+-            .start_pos = pos,
+-            .reg_type = RegType::kUnknown,
+-        };
++        AddLifetime(reg, {.start_pos = pos, .reg_type = RegType::kUnknown});
+       }
+       auto& lifetime = lifetime_map_.at(reg.GetVRegIndex()).value();
+       lifetime.end_pos = pos + 1;
+@@ -181,12 +184,10 @@ void RegLifetimeCounter::CountRegLifetimes(MachineBasicBlock* bb) {
+   // This is more complicated than just going through insn_list and checking for
+   // start/ends but that would require O(insns * regs) time to loop over regs while
+   // this is O(insns) + O(regs) at the expense of using more memory.
+-  for (const auto& lifetime_opt : lifetime_map_) {
+-    if (lifetime_opt.has_value()) {
+-      auto lifetime = lifetime_opt.value();
+-      increment_map[lifetime.start_pos].Increment(lifetime.reg_type);
+-      increment_map[lifetime.end_pos].Decrement(lifetime.reg_type);
+-    }
++  for (uint32_t vreg_index : mapped_vregs_) {
++    const auto& lifetime = lifetime_map_[vreg_index].value();
++    increment_map[lifetime.start_pos].Increment(lifetime.reg_type);
++    increment_map[lifetime.end_pos].Decrement(lifetime.reg_type);
+   }
+ 
+   RegLifetimeCount current_count = {
+diff --git a/cpu_emulation/code_gen_lib/all_to_riscv64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_riscv64/code_gen_lib.cc
+index f16a543acd113666cf020e86ae89af01e636a857..5b5faaf0464f25e3cdc51bc6b52e8a5d63333329 100644
+--- a/cpu_emulation/code_gen_lib/all_to_riscv64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_riscv64/code_gen_lib.cc
+@@ -68,7 +68,8 @@ void EmitIndirectDispatch(rv64i::Assembler* as, rv64i::Assembler::Register targe
+ 
+   // TODO(b/352784623): Add check for signals.
+ 
+-  auto main_table_ptr = TranslationCache::GetInstance()->main_table_ptr();
++  auto* cache = TranslationCache::GetInstance();
++  auto main_table_ptr = cache->main_table_ptr();
+ 
+   as->Lui(as->t1, 0x100'0000);
+   as->Addi(as->t1, as->t1, -1);
+@@ -79,6 +80,10 @@ void EmitIndirectDispatch(rv64i::Assembler* as, rv64i::Assembler::Register targe
+   as->Ld(as->t2, {.base = rv64i::Assembler::t2, .disp = 0});
+ 
+   as->And(as->t1, as->t1, as->s11);
++  // The child table has no slots for the unused low bits of the address.
++  if (cache->num_unused_pc_bits() != 0) {
++    as->Srli(as->t1, as->t1, cache->num_unused_pc_bits());
++  }
+   as->Sh3add(as->t1, as->t1, as->t2);
+   as->Ld(as->t1, {.base = rv64i::Assembler::t1, .disp = 0});
+ 
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index 67e5e65dd417a61a45bb0375d43b177671765b98..d4b8e7ebc21a490827dc34b00e38a58a942e610d 100644
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -18,6 +18,7 @@
+ 
+ #include <bit>
+ #include <cstdint>
++#include <iterator>
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/assembler/x86_64.h"
+@@ -181,7 +182,8 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
+ 
+   EmitCheckSignalsAndMaybeReturn(as);
+ 
+-  auto main_table_ptr = TranslationCache::GetInstance()->main_table_ptr();
++  auto* cache = TranslationCache::GetInstance();
++  auto main_table_ptr = cache->main_table_ptr();
+ 
+   // Rax holds insn_addr. We use target and/or rcx/rdx for scratches.
+   x86_64::Assembler::Register scratch1 = target;
+@@ -200,9 +202,16 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
+   as->Movq(scratch2,
+            {.base = scratch2, .index = scratch1, .scale = x86_64::Assembler::kTimesEight});
+ 
++  // The child table has no slots for the unused low bits of the address. With
++  // these cleared, scale to the 4 bytes of a slot by as much as is missing.
++  static_assert(sizeof(HostCodeAddr) == 4);
++  constexpr x86_64::Assembler::ScaleFactor kScales[] = {
++      x86_64::Assembler::kTimesFour, x86_64::Assembler::kTimesTwo, x86_64::Assembler::kTimesOne};
++  const size_t num_unused_pc_bits = cache->num_unused_pc_bits();
++  CHECK_LT(num_unused_pc_bits, std::size(kScales));
+   as->Movq(scratch1, as->rax);
+-  as->Andl(scratch1, 0xff'ffff);
+-  as->Movl(scratch2, {.base = scratch2, .index = scratch1, .scale = x86_64::Assembler::kTimesFour});
++  as->Andl(scratch1, 0xff'ffff & (-1 << num_unused_pc_bits));
++  as->Movl(scratch2, {.base = scratch2, .index = scratch1, .scale = kScales[num_unused_pc_bits]});
+ 
+   as->Jmp(scratch2);
+ }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 1c8598de9276cd8cc18a51b62c26e39ee2e18993..e10c7a8bd6fe4fc6b8f76b0087411405c438b882 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -23,6 +23,7 @@
+ #include <initializer_list>
+ #include <iterator>
+ #include <limits>
++#include <tuple>
+ #include <utility>
+ 
+ #include <sys/mman.h>
+@@ -33,6 +34,7 @@
+ #include "berberis/backend/x86_64/code_gen.h"
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/base/arena_alloc.h"
++#include "berberis/base/config_globals.h"
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/semantics_player.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -2002,6 +2004,11 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SbfizW32) {
+ // real multi-insn IR (the 1-insn tests above do not).
+ //
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, SuiteValidatesMachineIR) {
++  // Devices do not validate by default. The tests here count on it.
++  EXPECT_TRUE(IsConfigFlagSet(kEnableIrCheck));
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, MultiAluRegionNoBail) {
+   // MOVZ X0,#5; ADD X1,X0,#3; SUB X2,X1,#1; ORR X3,X2,X0.
+   static const uint32_t code[] = {
+@@ -2025,6 +2032,62 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, MultiAluThenBailRegion) {
+   EXPECT_EQ(n, 3u);
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, DeclinedRegionGeneratesNoCode) {
++  static const uint32_t small[] = {MovzX(0, 5), AddImmX(1, 0, 3), SubImmX(2, 1, 1)};
++  static const uint32_t bails[] = {MovzX(0, 5), AddImmX(1, 0, 3), MrsMidrEl1(3)};
++  // SUBS X0, X0, #1; B.NE .-4 before the instruction that bails.
++  static const uint32_t loop_bails[] = {0xf1000400, 0x54ffffe1, MrsMidrEl1(3)};
++  auto translate = [](const uint32_t(&code)[3], size_t min_insns, bool* backedge) {
++    MachineCode mc;
++    auto [stop, ok, n] = HeavyOptimizeRegion(ToGuestAddr(code),
++                                             &mc,
++                                             {.end_pc = ToGuestAddr(code) + sizeof(code),
++                                              .min_number_of_instructions = min_insns,
++                                              .skip_bailed_without_backedge = true},
++                                             backedge);
++    EXPECT_EQ(stop, ToGuestAddr(code) + n * 4);
++    return std::tuple{ok, n, mc.install_size() != 0};
++  };
++  bool backedge = true;
++  EXPECT_EQ(translate(small, 3, &backedge), (std::tuple{true, size_t{3}, true}));
++  EXPECT_FALSE(backedge);
++  backedge = true;
++  EXPECT_EQ(translate(small, 4, &backedge), (std::tuple{false, size_t{3}, false}));
++  EXPECT_FALSE(backedge);
++  backedge = true;
++  EXPECT_EQ(translate(bails, 0, &backedge), (std::tuple{false, size_t{2}, false}));
++  EXPECT_FALSE(backedge);
++  // A single-precision FMA has a minimum of its own; FMADD D0, ... does not count.
++  auto translate_fma = [](uint32_t insn) {
++    static uint32_t code[2];
++    code[0] = insn;
++    code[1] = MovzX(0, 5);
++    MachineCode mc;
++    auto [stop, ok, n] = HeavyOptimizeRegion(
++        ToGuestAddr(code),
++        &mc,
++        {.end_pc = ToGuestAddr(code) + sizeof(code),
++         .min_number_of_instructions_with_fma_single = 3});
++    return ok;
++  };
++  EXPECT_FALSE(translate_fma(0x1f010802));  // fmadd s2, s0, s1, s2
++  EXPECT_FALSE(translate_fma(0x1f218802));  // fnmsub s2, s0, s1, s2
++  EXPECT_FALSE(translate_fma(0x0e21cc02));  // fmla v2.2s, v0.2s, v1.2s
++  EXPECT_FALSE(translate_fma(0x4ea1cc02));  // fmls v2.4s, v0.4s, v1.4s
++  EXPECT_FALSE(translate_fma(0x4fa15802));  // fmls v2.4s, v0.4s, v1.s[3]
++  EXPECT_FALSE(translate_fma(0x5f811802));  // fmla s2, s0, v1.s[2]
++  if (host_platform::kHasFMA) {
++    EXPECT_TRUE(translate_fma(0x1f410802));  // fmadd d2, d0, d1, d2
++    EXPECT_TRUE(translate_fma(0x4e61cc02));  // fmla v2.2d, v0.2d, v1.2d
++    EXPECT_TRUE(translate_fma(0x4fc11002));  // fmla v2.2d, v0.2d, v1.d[0]
++  }
++  EXPECT_TRUE(translate_fma(0x4e21d402));  // fadd v2.4s, v0.4s, v1.4s
++  EXPECT_TRUE(translate_fma(0x0f801000 | 0x8000));  // fmul v0.2s, v0.2s, v0.s[0]
++  // The minimum is for regions that translate in full: this loop is worth it.
++  EXPECT_EQ(translate(loop_bails, 20, &backedge), (std::tuple{false, size_t{2}, true}));
++  EXPECT_TRUE(backedge);
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, MultiAluMixedShiftRegion) {
+   // A mix of shifted-register, extended-register, logical-immediate and a
+   // multiply, then a bailing MRS. Exercises CheckMachineIR over the whole run.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index eff0b75322fa742aebe0080dc6339ede685ec62e..5191e35a6aa482a87fc52b738b2b58242b806df2 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+ #include <tuple>
+@@ -34,6 +35,16 @@
+ 
+ namespace berberis {
+ 
++namespace {
++
++bool IsFmaSingle(uint32_t insn) {
++  return (insn & 0xffc0'0000) == 0x1f00'0000 ||  // FMADD/FMSUB/FNMADD/FNMSUB Sd
++         (insn & 0xbf60'fc00) == 0x0e20'cc00 ||  // FMLA/FMLS .2S/.4S
++         (insn & 0xafc0'b400) == 0x0f80'1000;    // FMLA/FMLS by element, vector and scalar
++}
++
++}  // namespace
++
+ // Optimizing (second-gear) translation of the ARM64 region at `pc`. Drives the
+ // ARM64 decoder through the SemanticsPlayer into the HeavyOptimizerFrontend,
+ // then lowers the resulting x86_64 MachineIR with x86_64::GenCode. Mirrors
+@@ -52,6 +63,7 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+   SemanticsPlayer sem_player(&frontend);
+   Decoder decoder(&sem_player);
+   size_t number_of_instructions = 0;
++  bool has_fma_single = false;
+ 
+   while (number_of_instructions != params.max_number_of_instructions &&
+          frontend.GetInsnAddr() < params.end_pc && !frontend.IsRegionEndReached()) {
+@@ -61,22 +73,38 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+       // Do not increment the insn counter if we could not generate the instruction.
+       break;
+     }
++    has_fma_single |= IsFmaSingle(*ToHostAddr<const uint32_t>(frontend.GetInsnAddr()));
+     frontend.IncrementInsnAddr(size);
+     number_of_instructions++;
+   }
+ 
+   auto stop_pc = frontend.GetInsnAddr();
++  size_t min_number_of_instructions = params.min_number_of_instructions;
++  if (has_fma_single) {
++    min_number_of_instructions = std::max(min_number_of_instructions,
++                                          params.min_number_of_instructions_with_fma_single);
++  }
++  if (frontend.success() && number_of_instructions < min_number_of_instructions) {
++    if (out_has_in_region_backedge) {
++      *out_has_in_region_backedge = false;
++    }
++    return {stop_pc, false, number_of_instructions};
++  }
+   frontend.Finalize(stop_pc);
+ 
++  if (out_has_in_region_backedge) {
++    *out_has_in_region_backedge = frontend.has_in_region_backedge();
++  }
++  if (params.skip_bailed_without_backedge && !frontend.success() &&
++      !frontend.has_in_region_backedge()) {
++    return {stop_pc, false, number_of_instructions};
++  }
++
+   if (IsConfigFlagSet(kVerboseTranslation) || IsConfigFlagSet(kPrintTranslatedAddrs)) {
+     // Trace only after all the potential failure points.
+     TRACE("Heavy optimizing 0x%lx (%lu bytes)", pc, stop_pc - pc);
+   }
+ 
+-  if (out_has_in_region_backedge) {
+-    *out_has_in_region_backedge = frontend.has_in_region_backedge();
+-  }
+-
+   x86_64::GenCode(&machine_ir, machine_code);
+ 
+   return {stop_pc, frontend.success(), number_of_instructions};
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+index 23ec272176c548d9c6a8f6241d09d0ce4103ad91..b57cd0c8920560ab95d1c727d1695cc83d86afd5 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -30,6 +30,15 @@ struct HeavyOptimizeParams {
+   // use grows with region length, so cap region size like the riscv64 tier.
+   size_t max_number_of_instructions = 200;
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
++  // Regions that translate in full but have fewer instructions fail, as if the
++  // frontend had not handled them. Decided before any code is generated.
++  size_t min_number_of_instructions = 0;
++  // The same for regions with a single-precision fused multiply-add. The lite
++  // tier computes those as Arm does; FMA3 differs for NaNs, FZ, DN and in FPSR.
++  size_t min_number_of_instructions_with_fma_single = 0;
++  // The caller only uses a bailed region if it captured a loop: do not generate
++  // code for one that did not.
++  bool skip_bailed_without_backedge = false;
+ };
+ 
+ // Optimizing (second-gear) translation of the ARM64 region at `pc` into
+diff --git a/cpu_emulation/interpreter/arm64/interpreter-main.cc b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+index a86703124fd74ebf49dba571c3c5d9b63778a268..4f76500446a88ff5943e7b18ef4a883ea3b6f5e3 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter-main.cc
++++ b/cpu_emulation/interpreter/arm64/interpreter-main.cc
+@@ -241,15 +241,14 @@ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache)
+       break;
+     }
+ 
+-    // always check cache after each instruction
+-    // Previously only checked on non-sequential PCs (branches). This caused
+-    // the interpreter to run over JIT'd code at consecutive PCs, executing
+-    // up to 500 instructions at interpreter speed when JIT'd code was available.
++    // Only stay for code that is known to need the interpreter, or that another
++    // thread is translating right now. A PC nobody has translated yet must leave
++    // too: only the dispatcher translates it, so running on here would keep the
++    // rest of a hot loop in the interpreter for good.
+     GuestAddr new_pc = state->cpu.insn_addr;
+     if (new_pc == 0) break;
+     auto code = cache->GetHostCodePtr(new_pc)->load();
+-    if (code != kEntryInterpret && code != kEntryNotTranslated &&
+-        code != kEntryTranslating) {
++    if (code != kEntryInterpret && code != kEntryTranslating) {
+       break;
+     }
+   }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 7450090a5d39c89e9d65bc9d60bd1f7312884d62..9cd93653e0a6eebe8d590da75b46376a51961bcc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -126,24 +126,22 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+                                                    LiteTranslateParams params) {
+   CHECK_LT(start_pc, params.end_pc);
+   if (params.allow_in_region_loops && !params.enable_self_profiling) {
+-    // MachineCode cannot be reset, so the probing passes write scratch code.
+     // Pass 1 learns whether the region branches back to its start and the
+-    // register state at that back-edge. Pass 2 checks that the region still
+-    // translates with that state preloaded (all mappings live from the start
+-    // leave fewer temps to early instructions). Only then is the looping
+-    // version written to machine_code.
+-    MachineCode probe_code;
+-    auto probe = TranslatePass(start_pc, &probe_code, params, nullptr);
+-    if (probe.success && probe.saw_self_back_edge) {
+-      MachineCode check_code;
+-      auto check = TranslatePass(start_pc, &check_code, params, &probe.loop_entry);
+-      if (check.success && check.stop_pc == probe.stop_pc) {
+-        auto looped = TranslatePass(start_pc, machine_code, params, &probe.loop_entry);
+-        CHECK(looped.success);
+-        CHECK_EQ(looped.stop_pc, probe.stop_pc);
+-        return {true, looped.stop_pc};
+-      }
++    // register state at that back-edge. Without such a branch its code is
++    // final: looping changes nothing else.
++    auto probe = TranslatePass(start_pc, machine_code, params, nullptr);
++    if (!probe.success || !probe.saw_self_back_edge) {
++      return {probe.success, probe.stop_pc};
++    }
++    // Pass 2 preloads that state. The region may then not translate as before
++    // (all mappings live from the start leave fewer temps to early
++    // instructions), in which case it settles for the code without the loop.
++    machine_code->Reset();
++    auto looped = TranslatePass(start_pc, machine_code, params, &probe.loop_entry);
++    if (looped.success && looped.stop_pc == probe.stop_pc) {
++      return {true, looped.stop_pc};
+     }
++    machine_code->Reset();
+   }
+   params.allow_in_region_loops = false;
+   auto result = TranslatePass(start_pc, machine_code, params, nullptr);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index b36b0ccfcf7d7a69eb5a34c9ad2de288b1fcd7e6..4ccf80839391beb3e1346e14ea2bc04fccadc4bd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -3985,6 +3985,11 @@ TEST_F(Arm64LiteTranslateRegionTest, ScalarFpDifferentialFuzz) {
+     if (!ok || stop > code_end || stop == start) continue;
+     HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
+     TestingRunGeneratedCode(&state_, AsHostCode(hc), stop);
++    // A NaN operand sends its instruction to the interpreter, which then returns
++    // to the dispatcher. There is none here: finish the region, and drop the
++    // entry made for its rest, since `code` is reused.
++    while (state_.cpu.insn_addr > start && state_.cpu.insn_addr < stop) InterpretInsn(&state_);
++    TranslationCache::GetInstance()->InvalidateGuestRange(start, code_end);
+     uint64_t jit_x[31];
+     unsigned __int128 jit_v[32];
+     for (int i = 0; i < 31; i++) jit_x[i] = state_.cpu.x[i];
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+index b172fe5296c49f6c82ad455aad981bef2d00c49b..f6c66d6f3738d82c29655cbc2cadfb8df08bb21a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+@@ -11,6 +11,7 @@
+ 
+ #include <cstdint>
+ #include <cstring>
++#include <string>
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/bit_util.h"
+@@ -176,6 +177,34 @@ TEST_F(Arm64LiteLoopTest, StackPointerAndCounterKeepTheirLoopHomes) {
+   EXPECT_EQ(state_.cpu.x[0], 0u);
+ }
+ 
++TEST_F(Arm64LiteLoopTest, ParamChangesNothingWithoutBackEdge) {
++  // The probing pass is then the final one, so its code must be that of a
++  // plain translation, including the recovery point of the load.
++  static const uint32_t code[] = {
++      0xf9400020,      // ldr x0, [x1]
++      kAddX1X1Imm1,
++      0x14000001,      // b .+4
++  };
++  MachineCode plain;
++  MachineCode allowed;
++  TranslateInto(code, &plain, false);
++  TranslateInto(code, &allowed, true);
++  std::string plain_bytes;
++  std::string allowed_bytes;
++  plain.AsString(&plain_bytes, InstructionSize::OneByte);
++  allowed.AsString(&allowed_bytes, InstructionSize::OneByte);
++  EXPECT_EQ(plain_bytes, allowed_bytes);
++
++  uint64_t value = 42;
++  state_.cpu.x[1] = reinterpret_cast<uint64_t>(&value);
++  auto host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&allowed));
++  RunOnce(host_code, ToGuestAddr(code) + sizeof(code));
++  EXPECT_EQ(state_.cpu.x[0], 42u);
++  state_.cpu.x[1] = kFaultingAddr;
++  RunOnce(host_code, ToGuestAddr(code));
++  EXPECT_NE(g_recovery_rip, 0u);
++}
++
+ TEST_F(Arm64LiteLoopTest, WithoutParamBackEdgeExitsRegion) {
+   static const uint32_t code[] = {kAddX1X1X2, kSubsX0X0Imm1, kBack2Cond};
+   HostCode host_code = Translate(code, /*allow_loops=*/false);
+diff --git a/enable_arm64_to_x86_64.mk b/enable_arm64_to_x86_64.mk
+index 891ce8bca25c548947f185368d34851fd765c011..57b76e9762a400e44c499201f32c94d128d9c5ad 100644
+--- a/enable_arm64_to_x86_64.mk
++++ b/enable_arm64_to_x86_64.mk
+@@ -28,11 +28,6 @@ PRODUCT_SYSTEM_PROPERTIES += \
+     ro.dalvik.vm.isa.arm64=x86_64 \
+     ro.enable.native.bridge.exec=1
+ 
+-# Skip the translator's per-translation MachineIR validation passes on the
+-# shipped image; host tests (which configure no flags) always validate.
+-PRODUCT_SYSTEM_PROPERTIES += \
+-    ro.berberis.flags=disable-ir-check
+-
+ PRODUCT_SOONG_NAMESPACES += frameworks/libs/native_bridge_support/android_api/libc
+ 
+ PRODUCT_ARTIFACT_PATH_REQUIREMENT_ALLOWED_LIST += \
+diff --git a/runtime/arm64/execute_guest_test.cc b/runtime/arm64/execute_guest_test.cc
+index fbcc4ef0c0b588367f2f45075d98578ba26315d9..db68859e44eb72ee62be82dedd3ae661a33b4a1f 100644
+--- a/runtime/arm64/execute_guest_test.cc
++++ b/runtime/arm64/execute_guest_test.cc
+@@ -18,13 +18,21 @@
+ 
+ #include "berberis/runtime/execute_guest.h"
+ 
++#include <array>
++#include <atomic>
++#include <chrono>
+ #include <cstdint>
++#include <thread>
+ 
++#include "berberis/base/config.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/runtime/berberis.h"
++#include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/host_function_wrapper_impl.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+ namespace berberis {
+@@ -59,6 +67,210 @@ TEST(Arm64ExecuteGuest, Basic) {
+   GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(&code[0]), sizeof(code));
+ }
+ 
++// An instruction only the interpreter runs must not keep the code after it out
++// of the translator: control returns to the dispatcher right behind it.
++TEST(Arm64ExecuteGuest, TranslatesCodeAfterInterpretedInsn) {
++  alignas(16) static const uint32_t code[] = {
++      0x91000421,  // loop: add x1, x1, #1
++      0x4ee10c00,  // sqadd v0.2d, v0.2d, v1.2d  (neither tier translates it)
++      0x4ee10c00,  // sqadd v0.2d, v0.2d, v1.2d
++      0x91000442,  // add x2, x2, #1
++      0xf1000400,  // subs x0, x0, #1
++      0x54ffff61,  // b.ne loop
++  };
++
++  InitBerberis();
++
++  GuestAddr pc = ToGuestAddr(&code[0]);
++  GuestMapShadow::GetInstance()->SetExecutable(pc, sizeof(code));
++
++  GuestThread* thread = GetCurrentGuestThread();
++  auto& cpu_state = thread->state()->cpu;
++  cpu_state.insn_addr = pc;
++  cpu_state.x[0] = 1000;
++  cpu_state.x[1] = 0;
++  cpu_state.x[2] = 0;
++  cpu_state.v[0] = 0;
++  cpu_state.v[1] = 3;
++  GuestAddr stop_pc = pc + sizeof(code);
++  auto cache = TranslationCache::GetInstance();
++  cache->SetStop(stop_pc);
++  ExecuteGuest(thread->state());
++  cache->TestingClearStop(stop_pc);
++  EXPECT_EQ(cpu_state.x[1], 1000u);
++  EXPECT_EQ(cpu_state.x[2], 1000u);
++  EXPECT_EQ(cpu_state.v[0], __uint128_t{6000});
++
++  EXPECT_EQ(cache->GetHostCodePtr(pc + 4)->load(), kEntryInterpret);
++  EXPECT_EQ(cache->GetHostCodePtr(pc + 8)->load(), kEntryInterpret);
++  GuestCodeEntry* entry = cache->LookupGuestCodeEntryUnsafeForTesting(pc + 12);
++  ASSERT_NE(entry, nullptr);
++  EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kLiteTranslated);
++
++  GuestMapShadow::GetInstance()->ClearExecutable(pc, sizeof(code));
++}
++
++// Runs code up to its last instruction.
++void RunToLastInsn(const uint32_t* code, size_t size) {
++  GuestThread* thread = GetCurrentGuestThread();
++  thread->state()->cpu.insn_addr = ToGuestAddr(code);
++  GuestAddr stop_pc = ToGuestAddr(code) + size - 4;
++  auto cache = TranslationCache::GetInstance();
++  cache->SetStop(stop_pc);
++  ExecuteGuest(thread->state());
++  cache->TestingClearStop(stop_pc);
++}
++
++// The low two bits of a branch target are ignored, whatever state the target is
++// in: not translated, interpreted, lite translated, about to gear up, optimized.
++TEST(Arm64ExecuteGuest, BranchToUnalignedAddress) {
++  alignas(16) static const uint32_t caller[] = {
++      0xd63f0120,  // loop: blr x9
++      0xd63f0140,  // blr x10
++      0xf1000400,  // subs x0, x0, #1
++      0x54ffffa1,  // b.ne loop
++      0xd503201f,  // nop
++  };
++  alignas(16) static const uint32_t callees[] = {
++      0x91000421,  // add x1, x1, #1
++      0xd65f03c0,  // ret
++      0x4ee10c00,  // sqadd v0.2d, v0.2d, v1.2d  (interpreted)
++      0xd65f03c0,  // ret
++  };
++
++  InitBerberis();
++
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(caller), sizeof(caller));
++  shadow->SetExecutable(ToGuestAddr(callees), sizeof(callees));
++  auto& cpu_state = GetCurrentGuestThread()->state()->cpu;
++  constexpr uint64_t kCalls = 2 * config::kGearSwitchThreshold;
++  for (uint64_t low_bits : {1, 2, 3}) {
++    cpu_state.x[0] = kCalls;
++    cpu_state.x[1] = 0;
++    cpu_state.x[9] = ToGuestAddr(&callees[0]) + low_bits;
++    cpu_state.x[10] = ToGuestAddr(&callees[2]) + low_bits;
++    cpu_state.v[0] = 0;
++    cpu_state.v[1] = 1;
++    RunToLastInsn(caller, sizeof(caller));
++    EXPECT_EQ(cpu_state.x[1], kCalls);
++    EXPECT_EQ(cpu_state.v[0], __uint128_t{kCalls});
++    // Start over, now with the caller hot.
++    shadow->ClearExecutable(ToGuestAddr(callees), sizeof(callees));
++    shadow->SetExecutable(ToGuestAddr(callees), sizeof(callees));
++  }
++  shadow->ClearExecutable(ToGuestAddr(caller), sizeof(caller));
++  shadow->ClearExecutable(ToGuestAddr(callees), sizeof(callees));
++}
++
++template <uint64_t kIncrement>
++void AddToX1(HostCode /* callee */, ThreadState* state) {
++  state->cpu.x[1] += kIncrement;
++}
++
++// Host functions keep their address when they are wrapped for the guest, and it
++// may be any address.
++TEST(Arm64ExecuteGuest, CallUnalignedWrappedHostFunctions) {
++  alignas(16) static const uint32_t caller[] = {
++      0xd63f0120,  // loop: blr x9
++      0xd63f0140,  // blr x10
++      0xd63f0160,  // blr x11
++      0xf1000400,  // subs x0, x0, #1
++      0x54ffff81,  // b.ne loop
++      0xd503201f,  // nop
++  };
++  alignas(4) static const uint8_t functions[4] = {};
++
++  InitBerberis();
++
++  GuestAddr pc = ToGuestAddr(functions);
++  auto& cpu_state = GetCurrentGuestThread()->state()->cpu;
++  GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(caller), sizeof(caller));
++  auto run = [&](uint64_t calls) {
++    cpu_state.x[0] = calls;
++    cpu_state.x[1] = 0;
++    cpu_state.x[9] = pc + 3;
++    cpu_state.x[10] = pc;
++    cpu_state.x[11] = pc + 1;
++    RunToLastInsn(caller, sizeof(caller));
++    return cpu_state.x[1];
++  };
++  MakeTrampolineCallable(pc + 3, true, AddToX1<1>, nullptr, "f3");
++  MakeTrampolineCallable(pc, true, AddToX1<100>, nullptr, "f0");
++  MakeTrampolineCallable(pc + 1, true, AddToX1<10000>, nullptr, "f1");
++  EXPECT_EQ(run(3), 30303u);
++  EXPECT_EQ(run(2 * config::kGearSwitchThreshold), 10101u * 2 * config::kGearSwitchThreshold);
++  EXPECT_EQ(UnwrapHostFunction(pc + 1), functions + 1);
++  EXPECT_EQ(UnwrapHostFunction(pc + 2), nullptr);
++
++  GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(caller), sizeof(caller));
++  TranslationCache::GetInstance()->InvalidateGuestRange(pc, pc + sizeof(functions));
++}
++
++// Several threads run the same regions through their gear-up while others drop
++// translations, so gear-ups finish, get cancelled and hit invalidated regions.
++TEST(Arm64ExecuteGuest, GearUpWhileOtherThreadsRunAndInvalidate) {
++  constexpr size_t kThreads = 4, kCallees = 8, kCalleeInsns = 32;
++  // x9: first callee, x10: callees left.
++  alignas(16) static const uint32_t caller[] = {
++      0xaa0903ec,  // loop: mov x12, x9
++      0xd280010a,  // mov x10, #8
++      0xd63f0180,  // next: blr x12
++      0x9102018c,  // add x12, x12, #128
++      0xf100054a,  // subs x10, x10, #1
++      0x54ffffa1,  // b.ne next
++      0xf1000400,  // subs x0, x0, #1
++      0x54ffff21,  // b.ne loop
++      0xd503201f,  // nop
++  };
++  alignas(128) static uint32_t callees[kCallees][kCalleeInsns];
++  for (auto& callee : callees) {
++    for (auto& insn : callee) {
++      insn = 0x91000421;  // add x1, x1, #1
++    }
++    callee[kCalleeInsns - 1] = 0xd65f03c0;  // ret
++  }
++
++  InitBerberis();
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(caller), sizeof(caller));
++  shadow->SetExecutable(ToGuestAddr(callees), sizeof(callees));
++  GuestAddr stop_pc = ToGuestAddr(caller) + sizeof(caller) - 4;
++  auto* cache = TranslationCache::GetInstance();
++  cache->SetStop(stop_pc);
++
++  constexpr uint64_t kLoops = 20 * config::kGearSwitchThreshold;
++  std::atomic<size_t> running{kThreads};
++  std::array<std::thread, kThreads> threads;
++  for (auto& thread : threads) {
++    thread = std::thread([&running] {
++      ThreadState* state = GetCurrentGuestThread()->state();
++      state->cpu.x[0] = kLoops;
++      state->cpu.x[1] = 0;
++      state->cpu.x[9] = ToGuestAddr(callees);
++      state->cpu.insn_addr = ToGuestAddr(caller);
++      ExecuteGuest(state);
++      EXPECT_EQ(state->cpu.x[0], 0u);
++      EXPECT_EQ(state->cpu.x[1], kLoops * kCallees * (kCalleeInsns - 1));
++      running--;
++    });
++  }
++  // From time to time update a callee, or something that nobody runs.
++  static uint32_t unrelated[1];
++  for (size_t i = 0; running.load() != 0; i++) {
++    GuestAddr start = i % 3 == 0 ? ToGuestAddr(callees[i % kCallees]) + 64 : ToGuestAddr(unrelated);
++    InvalidateGuestRange(start, start + 4);
++    std::this_thread::sleep_for(std::chrono::microseconds(i % 7 * 20));
++  }
++  for (auto& thread : threads) {
++    thread.join();
++  }
++
++  cache->TestingClearStop(stop_pc);
++  shadow->ClearExecutable(ToGuestAddr(caller), sizeof(caller));
++  shadow->ClearExecutable(ToGuestAddr(callees), sizeof(callees));
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 823a9a38e078d72ee40c524fa63104c6a4ed9302..6baaf58922535b947ab2714163d71c79404edbf5 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -183,15 +183,17 @@ static struct TranslationStats {
+   uint64_t interpret_invocations = 0;
+ } g_translation_stats;
+ 
+-// Minimum guest-instruction count for a region to be worth gearing up to the
+-// heavy optimizer. Below this, the optimizing tier's global passes (register
+-// allocation, loop-invariant hoisting, flag folding) have too little scope to
+-// recoup their higher per-instruction codegen overhead, so the heavy region
+-// runs no faster — and on tiny flag-heavy regions, slower — than the lite tier's
+-// tight single-pass output. Declining gear-up keeps the lite region, which is
+-// always correct and never slower than lite. Tunable via BERBERIS_GEARUP_MIN_INSNS
+-// for measurement sweeps.
+-constexpr size_t kDefaultGearUpMinInsns = 20;
++// Regions with fewer guest instructions stay in the lite tier. There is no
++// such region by default: measured shape by shape (calls, getters, selects,
++// compare chains, loops, FP helpers), regions of a few instructions gain from
++// the heavy tier or run as fast, except for loops around one scalar FP
++// accumulator. BERBERIS_GEARUP_MIN_INSNS overrides it for measurement sweeps.
++constexpr size_t kDefaultGearUpMinInsns = 1;
++
++// Except with a single-precision fused multiply-add, which only the lite tier
++// computes exactly: do not take small helpers away from it. In a larger region
++// the heavy tier's speed has always been preferred.
++constexpr size_t kGearUpMinInsnsWithFmaSingle = 20;
+ 
+ size_t GetGearUpMinInsns() {
+   static const size_t value = []() -> size_t {
+@@ -210,15 +212,22 @@ size_t GetGearUpMinInsns() {
+ }
+ 
+ // Optimizing (second-gear) translation install. The heavy optimizer translates
+-// the region; if it bails on an instruction it does not yet handle, this returns
+-// {false, ...} and the caller re-lite-translates the whole region.
++// the region; if it bails on an instruction it does not yet handle, or declines
++// a region under the gear-up minimum, this returns {false, ...} and the caller
++// re-lite-translates the whole region without self-profiling, so the region
++// settles on the lite tier instead of re-attempting gear-up every threshold.
+ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndInstallRegion(
+     GuestAddr pc) {
+   MachineCode machine_code;
+   bool has_in_region_backedge = false;
+-  auto [stop_pc, success, number_of_instructions] = HeavyOptimizeRegion(
+-      pc, &machine_code, {.end_pc = pc + GetExecutableRegionSize(pc)}, &has_in_region_backedge);
+-  size_t size = stop_pc - pc;
++  auto [stop_pc, success, number_of_instructions] =
++      HeavyOptimizeRegion(pc,
++                          &machine_code,
++                          {.end_pc = pc + GetExecutableRegionSize(pc),
++                           .min_number_of_instructions = GetGearUpMinInsns(),
++                           .min_number_of_instructions_with_fma_single = kGearUpMinInsnsWithFmaSingle,
++                           .skip_bailed_without_backedge = true},
++                          &has_in_region_backedge);
+   // When the heavy frontend bails partway through, the prefix it did translate is
+   // still a valid region ending in an exit to the bailing PC. Install that prefix
+   // ONLY when it captured an in-region loop back-edge — i.e. the hot loop is
+@@ -228,36 +237,16 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+   // it is the heavy tier's biggest win. Without a captured back-edge, a partial
+   // prefix would just fragment a still-incomplete loop into extra region
+   // boundaries (slower than the single lite region) — so discard and re-lite.
+-  if (!success) {
+-    if (has_in_region_backedge && size > 0) {
+-      // region digitalis
+-      HostCodePiece heavy_piece = InstallTranslated(&machine_code, pc, size, "heavy");
+-      if (heavy_piece.code == kNullHostCodeAddr) {
+-        return {false, {}, 0, {}};
+-      }
+-      return {true, heavy_piece, size, kHeavyOptimized};
+-      // endregion
+-    }
+-    return {false, {}, 0, {}};
+-  }
+-  // Decline gear-up for fully-translated regions too small for the heavy
+-  // optimizer to help. The size threshold (not the back-edge signal) governs the
+-  // full-success path on purpose: a small loop the heavy tier translates in full
+-  // is not automatically a win — e.g. a tight data-dependent CSEL loop is *slower*
+-  // heavy than lite, so keep it lite. The back-edge signal only rescues a region
+-  // that BAILED (above): there the alternative is re-liting and losing an
+-  // already-captured in-region loop. The caller re-lite-translates a declined
+-  // gear-up without self-profiling, so the region settles on the lite tier
+-  // permanently instead of re-attempting gear-up every threshold.
+-  if (number_of_instructions < GetGearUpMinInsns()) {
++  if (!success && !has_in_region_backedge) {
+     return {false, {}, 0, {}};
+   }
++  size_t size = stop_pc - pc;
+   // region digitalis
+-  HostCodePiece heavy_piece2 = InstallTranslated(&machine_code, pc, size, "heavy");
+-  if (heavy_piece2.code == kNullHostCodeAddr) {
++  HostCodePiece heavy_piece = InstallTranslated(&machine_code, pc, size, "heavy");
++  if (heavy_piece.code == kNullHostCodeAddr) {
+     return {false, {}, 0, {}};
+   }
+-  return {true, heavy_piece2, size, kHeavyOptimized};
++  return {true, heavy_piece, size, kHeavyOptimized};
+   // endregion
+ }
+ 
+@@ -350,19 +339,31 @@ void TranslateRegion(GuestAddr pc) {
+   }
+ }
+ 
++// Arm raises an alignment fault for a branch to an address that is not a
++// multiple of 4. The dispatch between regions does not look at these bits (see
++// TranslationCache::GetHostCodePtr) and goes to the instruction the address
++// points into. Do the same wherever such an address may arrive here.
++GuestAddr GetInsnPc(GuestAddr pc) {
++  return pc & ~GuestAddr{3};
++}
++
+ // ATTENTION: This symbol gets called directly, without PLT. To keep text
+ // sharable we should prevent preemption of this symbol, so do not export it!
+ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleNotTranslated(
+     ThreadState* state) {
+-  TranslateRegion(state->cpu.insn_addr);
++  TranslateRegion(GetInsnPc(state->cpu.insn_addr));
+ }
+ 
+ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleInterpret(
+     ThreadState* state) {
+   // interpreter invocation counter with syscall diagnostics
+-  g_translation_stats.interpret_invocations++;
+-  bool should_log = g_translation_stats.interpret_invocations <= 25 ||
+-                    g_translation_stats.interpret_invocations % 5000000 == 0;
++  // Counts only what is logged: all threads share the counter, and one that
++  // falls back in a loop must not keep taking its cache line from the others.
++  bool should_log = g_translation_stats.interpret_invocations < 25;
++  if (should_log) {
++    g_translation_stats.interpret_invocations++;
++  }
++  state->cpu.insn_addr = GetInsnPc(state->cpu.insn_addr);
+   uint64_t pre_x0 = state->cpu.x[0];
+   if (should_log) {
+     TRACE_AND_ALOGD("berberis: interp #%lu pc=0x%lx x8=%lu x0=0x%lx x1=0x%lx x2=0x%lx",
+@@ -409,7 +410,7 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   // Only reachable in two-gear mode: the hotness counter is only emitted when
+   // self-profiling is enabled, which the default (single-gear) mode never does.
+   CHECK(g_translation_mode == TranslationMode::kTwoGear);
+-  TranslateRegion<TranslationGear::kSecond>(state->cpu.insn_addr);
++  TranslateRegion<TranslationGear::kSecond>(GetInsnPc(state->cpu.insn_addr));
+ }
+ 
+ }  // namespace berberis
+diff --git a/runtime/arm64/translator_x86_64_test.cc b/runtime/arm64/translator_x86_64_test.cc
+index 7623a347432be315dc94dea2d15f3f9e7233be2e..a02b2db7b7575b1bcc22e7d00d042677712d210e 100644
+--- a/runtime/arm64/translator_x86_64_test.cc
++++ b/runtime/arm64/translator_x86_64_test.cc
+@@ -28,7 +28,9 @@
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/scoped_guest_exec_region.h"
+@@ -103,6 +105,39 @@ TEST_F(Arm64RuntimeTranslator, LiteTranslatePartiallySupportedRegion) {
+   EXPECT_EQ(kind, GuestCodeEntry::Kind::kLiteTranslated);
+ }
+ 
++// The interpreter stays for a run of instructions known to need it and leaves at
++// the first PC that is not, even if nobody has translated that PC yet.
++TEST_F(Arm64RuntimeTranslator, InterpretBatchStopsAtUntranslatedCode) {
++  static const uint32_t code[] = {
++      0x91000421,  // add x1, x1, #1
++      0x91000442,  // add x2, x2, #1
++      0x91000463,  // add x3, x3, #1
++  };
++  GuestAddr pc = ToGuestAddr(code);
++  ScopedGuestExecRegion exec_region(pc, sizeof(code));
++  TranslationCache* cache = TranslationCache::GetInstance();
++  cache->InvalidateGuestRange(pc, pc + sizeof(code));
++
++  ThreadState state{};
++  state.cpu.insn_addr = pc;
++  InterpretBatch(&state, 500, cache);
++  EXPECT_EQ(state.cpu.insn_addr, pc + 4);
++  EXPECT_EQ(state.cpu.x[1], 1u);
++  EXPECT_EQ(state.cpu.x[2], 0u);
++
++  GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc + 4, 0);
++  ASSERT_NE(entry, nullptr);
++  cache->SetTranslatedAndUnlock(
++      pc + 4, entry, 4, GuestCodeEntry::Kind::kInterpreted, {kEntryInterpret, 0});
++  state.cpu.insn_addr = pc;
++  InterpretBatch(&state, 500, cache);
++  EXPECT_EQ(state.cpu.insn_addr, pc + 8);
++  EXPECT_EQ(state.cpu.x[1], 2u);
++  EXPECT_EQ(state.cpu.x[2], 1u);
++  EXPECT_EQ(state.cpu.x[3], 0u);
++  cache->InvalidateGuestRange(pc, pc + sizeof(code));
++}
++
+ // The heavy optimizer bails on BRK exactly like the lite tier; with no prefix
+ // translated and no in-region back-edge, the install wrapper reports failure so
+ // the runtime re-lite-translates (and ultimately interprets) the region.
+@@ -119,12 +154,9 @@ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeUnsupportedRegion) {
+   EXPECT_EQ(guest_size, 0U);
+ }
+ 
+-// A region the heavy optimizer fully translates but that is smaller than the
+-// gear-up threshold (GetGearUpMinInsns, default 20) is declined: gearing up a
+-// tiny region cannot recoup the optimizing tier's codegen overhead, so the
+-// wrapper returns failure and the runtime keeps the lite region. This exercises
+-// runtime/arm64/translator_x86_64.cc's gear-up policy, which riscv64 lacks.
+-TEST_F(Arm64RuntimeTranslator, HeavyOptimizeDeclinesSmallSupportedRegion) {
++// Small regions gear up too (kDefaultGearUpMinInsns). See
++// Arm64HeavyOptimizerFrontendTest.DeclinedRegionGeneratesNoCode for a minimum.
++TEST_F(Arm64RuntimeTranslator, HeavyOptimizeSmallSupportedRegion) {
+   static const uint32_t code[] = {
+       0xd2800220,  // movz x0, #0x11
+       0xd2800441,  // movz x1, #0x22
+@@ -135,12 +167,13 @@ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeDeclinesSmallSupportedRegion) {
+   auto [success, host_code_piece, guest_size, kind] =
+       HeavyOptimizeAndInstallRegion(ToGuestAddr(code));
+ 
+-  // Fully heavy-translatable, but 3 < 20 instructions -> gear-up declined.
+-  EXPECT_FALSE(success);
++  EXPECT_TRUE(success);
++  EXPECT_NE(host_code_piece.code, kNullHostCodeAddr);
++  EXPECT_EQ(guest_size, sizeof(code));
++  EXPECT_EQ(kind, GuestCodeEntry::Kind::kHeavyOptimized);
+ }
+ 
+-// A region above the gear-up threshold that the heavy optimizer fully translates
+-// installs a kHeavyOptimized entry.
++// So does a larger one.
+ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeLargeSupportedRegion) {
+   static const uint32_t code[] = {
+       0x91000400, 0x91000400, 0x91000400, 0x91000400, 0x91000400,  // add x0, x0, #1
+diff --git a/runtime/execute_guest.cc b/runtime/execute_guest.cc
+index f5b02576008f1fda5ff398a41098096484b5c6ac..2eff2e8e81fe887647b6d699b9dbe9f63d8b9881 100644
+--- a/runtime/execute_guest.cc
++++ b/runtime/execute_guest.cc
+@@ -50,6 +50,10 @@ void ExecuteGuest(ThreadState* state) {
+     }
+ 
+     auto code = cache->GetHostCodePtr(pc)->load();
++    if (code == kEntryExitGeneratedCode) {
++      // Set by the cache for slots which depend on more than the slot's address.
++      code = cache->GetHostCodeFromSharedSlot(pc);
++    }
+     if (code == kEntryStop) {
+       break;
+     }
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index e5d4bf10cefd4ebc0c6443c58de487335ffbac7c..efce2d47b6b67c2de9be604c7046c6f2063647ff 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -197,6 +197,27 @@ cc_test_library {
+     ],
+ }
+ 
++// region digitalis
++// The translation cache and its table depend on the guest: run their tests with
++// the ARM64 runtime too.
++cc_test_library {
++    name: "libberberis_runtime_primitives_arm64_unit_tests",
++    defaults: ["berberis_test_library_defaults_64"],
++    srcs: [
++        "exec_region_anonymous_test.cc",
++        "signal_queue_test.cc",
++        "table_of_tables_test.cc",
++        "translation_cache_test.cc",
++    ],
++    header_libs: [
++        "berberis_test_utils_headers",
++        "libberberis_guest_state_arm64_headers",
++        "libberberis_runtime_library_headers",
++        "libberberis_runtime_primitives_headers",
++    ],
++}
++// endregion
++
+ cc_library_static {
+     name: "libberberis_elf_backed_exec_region",
+     defaults: [
+diff --git a/runtime_primitives/arm32/checks.cc b/runtime_primitives/arm32/checks.cc
+index 8fe646fb19fbb8fc5a637b1f864cb3e4c68b346e..49234f907c014706f7e6b0b0cfa7c170a0f38a41 100644
+--- a/runtime_primitives/arm32/checks.cc
++++ b/runtime_primitives/arm32/checks.cc
+@@ -28,4 +28,8 @@ bool IsProgramCounterProperlyAlignedForArch(GuestAddr pc) {
+   return (pc & 0b11) != 0b10;
+ }
+ 
++size_t GetNumUnusedProgramCounterBits() {
++  return 0;
++}
++
+ }  // namespace berberis
+diff --git a/runtime_primitives/arm64/checks.cc b/runtime_primitives/arm64/checks.cc
+index e3078e7fe88d27e2af1abf3f78bb5b916d1061f2..04353726faf82b634ae4ed98799da59f382059ce 100644
+--- a/runtime_primitives/arm64/checks.cc
++++ b/runtime_primitives/arm64/checks.cc
+@@ -26,4 +26,8 @@ bool IsProgramCounterProperlyAlignedForArch(GuestAddr pc) {
+   return (pc & 0b11) == 0b00;
+ }
+ 
++size_t GetNumUnusedProgramCounterBits() {
++  return 0;
++}
++
+ }  // namespace berberis
+diff --git a/runtime_primitives/checks_arm64.cc b/runtime_primitives/checks_arm64.cc
+index a4cc0128a346e41a726fe9183aaa0412425043ee..b6ae225da18f72fc2ae9c0ac6b67312dd43b3deb 100644
+--- a/runtime_primitives/checks_arm64.cc
++++ b/runtime_primitives/checks_arm64.cc
+@@ -23,4 +23,8 @@ bool IsProgramCounterProperlyAlignedForArch(GuestAddr pc) {
+   return (pc & 0x3) == 0;
+ }
+ 
++size_t GetNumUnusedProgramCounterBits() {
++  return 2;
++}
++
+ }  // namespace berberis
+diff --git a/runtime_primitives/checks_riscv64.cc b/runtime_primitives/checks_riscv64.cc
+index 07629d066186019210e5de1bb9c00c593175c1df..483fc98012ef7a8e8a63508086febf9b61e03293 100644
+--- a/runtime_primitives/checks_riscv64.cc
++++ b/runtime_primitives/checks_riscv64.cc
+@@ -24,4 +24,8 @@ bool IsProgramCounterProperlyAlignedForArch(GuestAddr pc) {
+   return (pc & 0x1) == 0;
+ }
+ 
++size_t GetNumUnusedProgramCounterBits() {
++  return 0;
++}
++
+ }  // namespace berberis
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/checks.h b/runtime_primitives/include/berberis/runtime_primitives/checks.h
+index 5f829510339a7b260106c9932c2ca89338a79495..c8d8e5fc0a4efa4afeae1a75ee93139dfb67cd7b 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/checks.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/checks.h
+@@ -17,12 +17,19 @@
+ #ifndef BERBERIS_RUNTIME_PRIMITIVES_CHECKS_H_
+ #define BERBERIS_RUNTIME_PRIMITIVES_CHECKS_H_
+ 
++#include <cstddef>
++
+ #include "berberis/guest_state/guest_addr.h"
+ 
+ namespace berberis {
+ 
+ bool IsProgramCounterProperlyAlignedForArch(GuestAddr pc);
+ 
++// Number of low bits of a program counter that carry no information: they are
++// zero in the address of any guest instruction. The translation cache ignores
++// them to keep its tables small. 0 is always correct.
++size_t GetNumUnusedProgramCounterBits();
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_RUNTIME_PRIMITIVES_CHECKS_H_
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h b/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
+index dc9bf836881b30b446fd22ef4f2b9f7d395d5596..d14a45bd480e732b7393b37d29c310c105f06517 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
+@@ -19,7 +19,9 @@
+ 
+ #include <sys/mman.h>
+ 
++#include <algorithm>
+ #include <atomic>
++#include <cstddef>
+ #include <cstdint>
+ #include <mutex>
+ 
+@@ -37,15 +39,19 @@ namespace berberis {
+ template <typename Key, typename T>
+ class TableOfTables {
+  public:
+-  explicit TableOfTables(T default_value) : default_value_(default_value) {
++  // The table ignores the lowest unused_key_bits bits of its keys: keys that
++  // only differ there share a value.
++  explicit TableOfTables(T default_value, size_t unused_key_bits = 0)
++      : unused_key_bits_(unused_key_bits),
++        child_table_bytes_((kTableSize >> unused_key_bits) * sizeof(T)),
++        default_value_(default_value) {
+     static_assert(sizeof(T) == sizeof(uintptr_t) || sizeof(T) == sizeof(uint32_t));
+     CHECK_NE(default_value, T{0});
+-    default_table_ = static_cast<decltype(default_table_)>(CreateMemfdBackedMapOrDie(
+-        GetOrAllocDefaultMemfdUnsafe(), kChildTableBytes, kMemfdRegionSize));
++    default_table_ = MapDefaultMemfdUnsafe();
+ 
+-    int main_memfd = CreateAndFillMemfd("main", kMemfdRegionSize, default_table_);
++    int main_memfd = CreateAndFillMemfd("main", kMainMemfdRegionSize, default_table_);
+     main_table_ = static_cast<decltype(main_table_)>(
+-        CreateMemfdBackedMapOrDie(main_memfd, kTableSize * sizeof(T*), kMemfdRegionSize));
++        CreateMemfdBackedMapOrDie(main_memfd, kTableSize * sizeof(T*), kMainMemfdRegionSize));
+     // region digitalis - CreateAndFillMemfd tags its memfds as host-owned;
+     // close with the tag so the fdsan slot is left clean for reuse.
+     // close(main_memfd);
+@@ -53,23 +59,23 @@ class TableOfTables {
+     // endregion
+ 
+     // The default table is read-only.
+-    MprotectOrDie(default_table_, kChildTableBytes, PROT_READ);
++    MprotectOrDie(default_table_, child_table_bytes_, PROT_READ);
+   }
+ 
+   ~TableOfTables() {
+     for (size_t i = 0; i < kTableSize; ++i) {
+       if (main_table_[i] != default_table_) {
+-        MunmapOrDie(main_table_[i], kChildTableBytes);
++        MunmapOrDie(main_table_[i], child_table_bytes_);
+       }
+     }
+ 
+     MunmapOrDie(main_table_, kTableSize * sizeof(T*));
+-    MunmapOrDie(default_table_, kChildTableBytes);
++    MunmapOrDie(default_table_, child_table_bytes_);
+     CloseDefaultMemfdUnsafe();
+   }
+ 
+   /*may_discard*/ std::atomic<T>* Put(Key key, T value) {
+-    SplitKey split_key(key);
++    SplitKey split_key(key, unused_key_bits_);
+ 
+     AllocateIfNecessary(split_key.high);
+ 
+@@ -78,7 +84,7 @@ class TableOfTables {
+   }
+ 
+   [[nodiscard]] T Get(Key key) const {
+-    SplitKey split_key(key);
++    SplitKey split_key(key, unused_key_bits_);
+     return main_table_[split_key.high][split_key.low];
+   }
+ 
+@@ -87,7 +93,7 @@ class TableOfTables {
+   // Note that since this function has additional checks and may
+   // result in memory allocation, it is considerably slower than Get().
+   [[nodiscard]] std::atomic<T>* GetPointer(Key key) {
+-    SplitKey split_key(key);
++    SplitKey split_key(key, unused_key_bits_);
+ 
+     AllocateIfNecessary(split_key.high);
+ 
+@@ -96,6 +102,8 @@ class TableOfTables {
+ 
+   [[nodiscard]] const std::atomic<std::atomic<T>*>* main_table() const { return main_table_; }
+ 
++  [[nodiscard]] size_t unused_key_bits() const { return unused_key_bits_; }
++
+   void CloseDefaultMemfdUnsafe() {
+     if (default_memfd_ == -1) {
+       return;
+@@ -117,8 +125,8 @@ class TableOfTables {
+     // the two-level table; the masked bits are guaranteed to fit. On
+     // 32-bit Key types and on RISC-V (which doesn't use pointer tagging)
+     // the mask is a no-op.
+-    explicit SplitKey(Key key)
+-        : low(key & (kTableSize - 1)),
++    SplitKey(Key key, size_t unused_key_bits)
++        : low((key & (kTableSize - 1)) >> unused_key_bits),
+           high((key >> kTableBits) & (kTableSize - 1)) {
+       // (No CHECK needed — the mask on 'high' makes the range invariant
+       // hold trivially. Without the mask, ARM64 PAC-signed PCs would
+@@ -155,7 +163,7 @@ class TableOfTables {
+     }
+     // endregion
+     if (default_memfd_ == -1) {
+-      default_memfd_ = CreateAndFillMemfd("child", kMemfdRegionSize, default_value_);
++      default_memfd_ = CreateAndFillMemfd("child", ChildMemfdRegionSize(), default_value_);
+       // region digitalis - stamp the memfd identity so a later dup replacement
+       // is detectable above.
+       default_memfd_id_ = GetFdIdentityUnsafe(default_memfd_);
+@@ -164,6 +172,16 @@ class TableOfTables {
+     return default_memfd_;
+   }
+ 
++  // No more than one child table is backed by the same part of the file.
++  [[nodiscard]] size_t ChildMemfdRegionSize() const {
++    return std::min(child_table_bytes_, kMemfdRegionSize);
++  }
++
++  std::atomic<T>* MapDefaultMemfdUnsafe() {
++    return static_cast<std::atomic<T>*>(CreateMemfdBackedMapOrDie(
++        GetOrAllocDefaultMemfdUnsafe(), child_table_bytes_, ChildMemfdRegionSize()));
++  }
++
+   // TODO(b/191390557): Inlining this function breaks app execution. Need to figure out
+   // the root cause and remove noinline.
+   void __attribute__((noinline)) AllocateIfNecessary(uint32_t high_word) {
+@@ -175,8 +193,7 @@ class TableOfTables {
+     std::lock_guard<std::mutex> lock(mutex_);
+     // Check again since the value could have been modified by other threads.
+     if (main_table_[high_word] == default_table_) {
+-      auto tmp = static_cast<std::atomic<T>*>(CreateMemfdBackedMapOrDie(
+-          GetOrAllocDefaultMemfdUnsafe(), kChildTableBytes, kMemfdRegionSize));
++      auto tmp = MapDefaultMemfdUnsafe();
+       // Use fence to make sure the allocated table has been fully initialized
+       // before main_table_ is updated to point to it.
+       std::atomic_thread_fence(std::memory_order_release);
+@@ -203,7 +220,10 @@ class TableOfTables {
+   // headroom. Reserved address space is unchanged, so this does not help
+   // against an RLIMIT_AS ceiling.
+   // static constexpr size_t kMemfdRegionSize = 1 << 24;
++  // The above is about child tables. There is just one main table: fill only
++  // 16Mb for it, and map them eight times.
+   static constexpr size_t kMemfdRegionSize = 1 << 26;
++  static constexpr size_t kMainMemfdRegionSize = 1 << 24;
+   // endregion
+   static_assert(sizeof(Key) == 8);
+ #elif !defined(BERBERIS_GUEST_LP64)
+@@ -212,12 +232,14 @@ class TableOfTables {
+   // Linux has a limited number of maps (sysctl vm.max_map_count).
+   // A larger region size allows us to stay within the limit.
+   static constexpr size_t kMemfdRegionSize = 1 << 16;
++  static constexpr size_t kMainMemfdRegionSize = kMemfdRegionSize;
+   static_assert(sizeof(Key) == 4);
+ #else
+ #error "Unsupported combination of a 32-bit host with a 64-bit guest"
+ #endif
+   static constexpr size_t kTableSize = 1 << kTableBits;
+-  static constexpr size_t kChildTableBytes = kTableSize * sizeof(T);
++  const size_t unused_key_bits_;
++  const size_t child_table_bytes_;
+   std::mutex mutex_;
+   std::atomic<std::atomic<T>*>* main_table_;
+   std::atomic<T>* default_table_;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index eddde2e254e5e39c2610f8afe70f1830bcee19ef..3f04484e07b3ec510ee79f491e444a13aa1475b2 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -25,18 +25,21 @@
+ #include "berberis/base/forever_set.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/checks.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/table_of_tables.h"
+ 
+ namespace berberis {
+ 
+ // Translated code entry.
+-// ATTENTION: associated guest pc and host code pointer never change!
++// ATTENTION: associated guest pc never changes!
+ // TODO(b/232598137): consider making TranslationCache-internal!
+ struct GuestCodeEntry {
+-  std::atomic<HostCodeAddr>* const host_code;
++  // Fields are protected by TranslationCache mutex.
+ 
+-  // Fields below are protected by TranslationCache mutex.
++  // The slot for guest pc in TranslationCache::address_map_, unless that slot
++  // is shared, see TranslationCache::GetHostCodePtrForEntryUnsafe.
++  std::atomic<HostCodeAddr>* host_code;
+ 
+   uint32_t host_size;
+ 
+@@ -54,6 +57,12 @@ struct GuestCodeEntry {
+     kUnderProcessing,
+     // E.g. non-executable, unpredictable.
+     kSpecialHandler,
++    // Lite translated, and a thread is optimizing the region. Other threads
++    // keep running the lite translation.
++    kGearingUp,
++    // The same, but the optimized translation is going to be thrown away, since
++    // guest code was updated in the meantime.
++    kGearUpCancelled,
+   };
+ 
+   Kind kind;
+@@ -87,6 +96,10 @@ struct GuestCodeEntry {
+ //   know the size of the region before translation, any updated code could overlap with a region
+ //   that is being translated, and thereby invalidates the translation. (Also, in the future
+ //   translated regions may not be simple linear blocks.)
++// - Gearing up. 'Locked' by a thread that optimizes a translated region. Execution should run the
++//   existing generated code.
++//   If ANY guest code gets updated, the new translation should be abandoned, for the same reason as
++//   above. The existing one is only invalidated if it overlaps the update.
+ // - Invalidating. Execution should interpret or wait.
+ //   'Locked' by a translating thread, which should abandon the translation.
+ //   Nothing to track.
+@@ -131,6 +144,8 @@ class TranslationCache {
+ 
+   // Locks entry for the given PC for translation if it's currently in LiteTranslated state.
+   // If successful returns the locked entry, otherwise returns nullptr.
++  // Until SetTranslatedAndUnlock other threads run the lite translation. This also stops its
++  // counter from reaching the threshold again.
+   [[nodiscard]] GuestCodeEntry* LockForGearUpTranslation(GuestAddr pc);
+ 
+   // Transitions the entry for the given guest address from Translating to Translated, making it
+@@ -177,10 +192,19 @@ class TranslationCache {
+     return address_map_.main_table();
+   }
+ 
++  // Low bits of the program counter that main_table_ptr() is not indexed by.
++  [[nodiscard]] size_t num_unused_pc_bits() const { return address_map_.unused_key_bits(); }
++
++  // Ignores the low bits of a guest pc that are zero for any instruction: a
++  // branch to an unaligned address goes to the instruction it points into.
+   [[nodiscard]] const std::atomic<HostCodeAddr>* GetHostCodePtr(GuestAddr pc) {
+     return address_map_.GetPointer(pc);
+   }
+ 
++  // Returns the host code to run for a pc for which GetHostCodePtr says
++  // kEntryExitGeneratedCode. Slow.
++  [[nodiscard]] HostCodeAddr GetHostCodeFromSharedSlot(GuestAddr pc) const;
++
+   void PreZygoteForkUnsafe() {
+     // Zygote's fork doesn't allow unrecognized open file descriptors, so we close them.
+     address_map_.CloseDefaultMemfdUnsafe();
+@@ -197,6 +221,10 @@ class TranslationCache {
+     return address_map_.GetPointer(pc);
+   }
+ 
++  // Returns where the entry for pc, existing or about to be added, keeps its
++  // host code.
++  [[nodiscard]] std::atomic<HostCodeAddr>* GetHostCodePtrForEntryUnsafe(GuestAddr pc);
++
+   // Add call record for an address, reuse if already here.
+   [[nodiscard]] GuestCodeEntry* AddUnsafe(GuestAddr pc,
+                                           std::atomic<HostCodeAddr>* host_code_ptr,
+@@ -207,6 +235,8 @@ class TranslationCache {
+ 
+   void LockForTranslationUnsafe(GuestCodeEntry* entry);
+ 
++  void SetInvocationCounterUnsafe(GuestCodeEntry* entry, uint32_t value);
++
+   void InvalidateEntriesBeingTranslatedUnsafe();
+ 
+   // ATTENTION: all GuestCodeEntry state transitions must be protected by mutex!
+@@ -219,7 +249,8 @@ class TranslationCache {
+   ForeverMap<GuestAddr, GuestCodeEntry> guest_entries_;
+ 
+   // Maps guest code addresses to the host address of the translated code.
+-  TableOfTables<GuestAddr, HostCodeAddr> address_map_{kEntryNotTranslated};
++  TableOfTables<GuestAddr, HostCodeAddr> address_map_{kEntryNotTranslated,
++                                                      GetNumUnusedProgramCounterBits()};
+ 
+   // The size of the largest entry.
+   // Wrapped entries do not update it, so if we only have wrapped the size
+diff --git a/runtime_primitives/table_of_tables_test.cc b/runtime_primitives/table_of_tables_test.cc
+index 9c9f3fdf9115085e2a928171e3eb6994cfba1e81..747ca0aba6351bb3ac4284188cf5fb2d14a4ae07 100644
+--- a/runtime_primitives/table_of_tables_test.cc
++++ b/runtime_primitives/table_of_tables_test.cc
+@@ -86,6 +86,33 @@ TEST(TableOfTables, GetPointer) {
+   ASSERT_EQ(42U, tot.Get(255));
+ }
+ 
++TEST(TableOfTables, UnusedKeyBits) {
++  berberis::TableOfTables<berberis::GuestAddr, uint32_t> tot(42, 2);
++  ASSERT_EQ(tot.unused_key_bits(), 2u);
++  tot.Put(0x1000, 1);
++  tot.Put(0x1004, 2);
++  EXPECT_EQ(tot.Get(0x1000), 1u);
++  EXPECT_EQ(tot.Get(0x1003), 1u);
++  EXPECT_EQ(tot.Get(0x1004), 2u);
++  EXPECT_EQ(tot.Get(0x1008), 42u);
++  EXPECT_EQ(tot.Get(0xffc), 42u);
++  EXPECT_EQ(tot.GetPointer(0x1004), tot.GetPointer(0x1000) + 1);
++
++  // Both ends of a child table and the start of the next one.
++#ifdef BERBERIS_GUEST_LP64
++  constexpr berberis::GuestAddr kTable = berberis::GuestAddr{0x7f12} << 24, kSize = 1 << 24;
++#else
++  constexpr berberis::GuestAddr kTable = berberis::GuestAddr{0x7f12} << 16, kSize = 1 << 16;
++#endif
++  tot.Put(kTable, 3);
++  tot.Put(kTable + kSize - 4, 4);
++  EXPECT_EQ(tot.Get(kTable), 3u);
++  EXPECT_EQ(tot.Get(kTable + kSize - 1), 4u);
++  EXPECT_EQ(tot.Get(kTable + kSize - 8), 42u);
++  EXPECT_EQ(tot.Get(kTable + kSize), 42u);
++  EXPECT_EQ(tot.Get(kTable - 4), 42u);
++}
++
+ TEST(TableOfTables, Stress) {
+   berberis::TableOfTables<berberis::GuestAddr, uintptr_t> tot(42);
+ 
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index c30cadcaa3f7b8b3f106738e94bd180c7ff0b0ff..44ad5763d9ef981a59ef2c5752214e503b965fdb 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -21,6 +21,7 @@
+ #include <map>
+ #include <mutex>  // std::lock_guard, std::mutex
+ 
++#include "berberis/base/bit_util.h"
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config.h"
+ #include "berberis/base/forever_alloc.h"
+@@ -41,7 +42,7 @@ GuestCodeEntry* TranslationCache::AddAndLockForTranslation(GuestAddr pc,
+   // the set of the translating regions (e.g as invalidation observes it).
+   std::lock_guard<std::mutex> lock(mutex_);
+ 
+-  auto* host_code_ptr = GetHostCodePtrWritable(pc);
++  auto* host_code_ptr = GetHostCodePtrForEntryUnsafe(pc);
+   bool added;
+   auto* entry = AddUnsafe(pc,
+                           host_code_ptr,
+@@ -75,16 +76,37 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+     return nullptr;
+   }
+ 
++  // The lite translation compares the counter as a signed value, so this keeps
++  // it running for much longer than any translation takes.
++  constexpr uint32_t kFarBelowThreshold = 1U << 31;
++
++  if (entry->kind == GuestCodeEntry::Kind::kGearingUp ||
++      entry->kind == GuestCodeEntry::Kind::kGearUpCancelled) {
++    // Lite translations do not update the counter atomically: another thread
++    // may have overwritten the value set below with an old one.
++    SetInvocationCounterUnsafe(entry, kFarBelowThreshold);
++    return nullptr;
++  }
++
+   // This method should be called for lite-translated region, but we cannot
+   // guarantee they stay as such before we lock the mutex.
+   if (entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
+     return nullptr;
+   }
+ 
+-  LockForTranslationUnsafe(entry);
++  entry->kind = GuestCodeEntry::Kind::kGearingUp;
++  SetInvocationCounterUnsafe(entry, kFarBelowThreshold);
++  bool inserted = translating_.insert(entry).second;
++  CHECK(inserted);
+   return entry;
+ }
+ 
++void TranslationCache::SetInvocationCounterUnsafe(GuestCodeEntry* entry, uint32_t value) {
++  // Lite translator may update the counter non-atomically for efficiency, but here
++  // we can be more strict.
++  std::bit_cast<std::atomic<uint32_t>*>(&entry->invocation_counter)->store(value);
++}
++
+ void TranslationCache::LockForTranslationUnsafe(GuestCodeEntry* entry) {
+   entry->host_code->store(kEntryTranslating);
+   entry->kind = GuestCodeEntry::Kind::kUnderProcessing;
+@@ -101,6 +123,8 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   CHECK(kind != GuestCodeEntry::Kind::kUnderProcessing);
+   CHECK(kind != GuestCodeEntry::Kind::kGuestWrapped);
+   CHECK(kind != GuestCodeEntry::Kind::kHostWrapped);
++  CHECK(kind != GuestCodeEntry::Kind::kGearingUp);
++  CHECK(kind != GuestCodeEntry::Kind::kGearUpCancelled);
+   // Make sure host code is updated under the mutex, so that it's in sync with
+   // the set of the translating regions (e.g as invalidation observes it).
+   std::lock_guard<std::mutex> lock(mutex_);
+@@ -115,9 +139,19 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+     return;
+   }
+ 
++  if (entry->kind == GuestCodeEntry::Kind::kGearUpCancelled) {
++    // The update was somewhere else, the lite translation is still good. Count
++    // up to the next attempt.
++    entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
++    SetInvocationCounterUnsafe(entry, 0);
++    return;
++  }
++
+   // Must be translating
+-  CHECK_EQ(current, kEntryTranslating);
+-  CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
++  if (entry->kind != GuestCodeEntry::Kind::kGearingUp) {
++    CHECK_EQ(current, kEntryTranslating);
++    CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
++  }
+ 
+   // ATTENTION: all transitions from kEntryTranslating are protected by mutex!
+   entry->host_code->store(code.code);
+@@ -142,7 +176,7 @@ GuestCodeEntry* TranslationCache::AddAndLockForWrapping(GuestAddr pc) {
+   // ATTENTION: kEntryWrapping is a locked state, can return the entry.
+   bool locked;
+   auto* entry = AddUnsafe(pc,
+-                          GetHostCodePtrWritable(pc),
++                          GetHostCodePtrForEntryUnsafe(pc),
+                           {kEntryWrapping, 0},  // TODO(b/232598137): set true host_size?
+                           1,                    // Non-zero size simplifies invalidation.
+                           GuestCodeEntry::Kind::kUnderProcessing,
+@@ -188,6 +222,40 @@ bool TranslationCache::IsHostFunctionWrapped(GuestAddr pc) const {
+   return false;
+ }
+ 
++// Guest instructions are aligned, but host functions wrapped at their own
++// address need not be. Such a function shares its slot in address_map_ with all
++// addresses that only differ in the unused low bits, and maybe with another
++// wrapped function. From then on the slot holds kEntryExitGeneratedCode, so that
++// all threads go through ExecuteGuest, which looks up the exact address.
++std::atomic<HostCodeAddr>* TranslationCache::GetHostCodePtrForEntryUnsafe(GuestAddr pc) {
++  auto* slot = GetHostCodePtrWritable(pc);
++  if (slot->load() != kEntryExitGeneratedCode) {
++    const GuestAddr aligned_pc = AlignDown(pc, size_t{1} << num_unused_pc_bits());
++    if (pc == aligned_pc) {
++      return slot;
++    }
++    if (auto* entry = LookupGuestCodeEntryUnsafe(aligned_pc)) {
++      entry->host_code = NewForever<std::atomic<HostCodeAddr>>();
++      entry->host_code->store(slot->load());
++    }
++    slot->store(kEntryExitGeneratedCode);
++  }
++  if (auto* entry = LookupGuestCodeEntryUnsafe(pc)) {
++    return entry->host_code;
++  }
++  // Initialized with the code of the new entry in AddUnsafe.
++  return NewForever<std::atomic<HostCodeAddr>>();
++}
++
++HostCodeAddr TranslationCache::GetHostCodeFromSharedSlot(GuestAddr pc) const {
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  if (!entry) {
++    entry = LookupGuestCodeEntryUnsafe(AlignDown(pc, size_t{1} << num_unused_pc_bits()));
++  }
++  return entry ? entry->host_code->load() : kEntryNotTranslated;
++}
++
+ GuestCodeEntry* TranslationCache::AddUnsafe(GuestAddr pc,
+                                             std::atomic<HostCodeAddr>* host_code_ptr,
+                                             HostCodePiece host_code_piece,
+@@ -252,6 +320,12 @@ GuestAddr TranslationCache::SlowLookupGuestCodeEntryPCByHostPC(HostCode pc) {
+ 
+ void TranslationCache::InvalidateEntriesBeingTranslatedUnsafe() {
+   for (GuestCodeEntry* entry : translating_) {
++    if (entry->kind == GuestCodeEntry::Kind::kGearingUp) {
++      // Only the new translation may overlap with the update without anybody
++      // knowing. InvalidateGuestRange looks at the existing one.
++      entry->kind = GuestCodeEntry::Kind::kGearUpCancelled;
++      continue;
++    }
+     CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
+     CHECK_EQ(entry->host_code->load(), kEntryTranslating);
+     entry->host_code->store(kEntryInvalidating);
+@@ -308,6 +382,11 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+       entry->host_code->store(kEntryInvalidating);
+       invalidated_executable = true;
+       // Wrapping but invalidated entry is handled in SetWrappedAndUnlock.
++    } else if (entry->kind == GuestCodeEntry::Kind::kGearUpCancelled) {
++      // Another thread holds on to the entry, and still has to call
++      // SetTranslatedAndUnlock.
++      entry->host_code->store(kEntryInvalidating);
++      invalidated_executable = true;
+     } else {
+       entry->host_code->store(kEntryNotTranslated);
+       guest_entries_.erase(curr);
+@@ -328,10 +407,7 @@ void TranslationCache::TriggerGearShift(GuestAddr target, size_t range) {
+       break;
+     }
+     if (entry.kind == GuestCodeEntry::Kind::kLiteTranslated) {
+-      // Lite translator may update the counter non-atomically for efficiency, but here
+-      // we can be more strict.
+-      auto* counter = std::bit_cast<std::atomic<uint32_t>*>(&entry.invocation_counter);
+-      *counter = config::kGearSwitchThreshold;
++      SetInvocationCounterUnsafe(&entry, config::kGearSwitchThreshold);
+     }
+   }
+ }
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index 49af3670f6c613d784c65d3aea309468601c8452..ead177c3111f93a8dfc6560cda4f4f99cb3278cb 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -24,6 +24,7 @@
+ #include "berberis/base/config.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"  // kEntry*
++#include "berberis/runtime_primitives/checks.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+@@ -308,10 +309,19 @@ TEST(TranslationCacheTest, LockForGearUpTranslation) {
+ 
+   entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
+ 
++  // The existing translation stays in use.
+   entry = tc.LockForGearUpTranslation(kGuestPC);
+   ASSERT_TRUE(entry);
+-  ASSERT_EQ(kEntryTranslating, tc.GetHostCodePtr(kGuestPC)->load());
+-  ASSERT_EQ(entry->kind, GuestCodeEntry::Kind::kUnderProcessing);
++  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC)->load());
++  ASSERT_EQ(entry->kind, GuestCodeEntry::Kind::kGearingUp);
++  // The comparison in the lite translation is signed.
++  EXPECT_LT(static_cast<int32_t>(entry->invocation_counter), 0);
++
++  // Another thread runs it, reaches the threshold as well and must not get stuck.
++  entry->invocation_counter = config::kGearSwitchThreshold + 1;
++  ASSERT_FALSE(tc.LockForGearUpTranslation(kGuestPC));
++  EXPECT_LT(static_cast<int32_t>(entry->invocation_counter), 0);
++  ASSERT_EQ(entry->kind, GuestCodeEntry::Kind::kGearingUp);
+ 
+   // Unlock.
+   tc.SetTranslatedAndUnlock(
+@@ -323,22 +333,73 @@ TEST(TranslationCacheTest, LockForGearUpTranslation) {
+   ASSERT_FALSE(tc.AddAndLockForTranslation(kGuestPC, 0));
+ }
+ 
++TEST(TranslationCacheTest, InvalidateGearingUp) {
++  TranslationCache tc;
++  ASSERT_TRUE(Translate(&tc, kGuestPC, 8, kHostCodeStub));
++  tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC)->kind = GuestCodeEntry::Kind::kLiteTranslated;
++  GuestCodeEntry* entry = tc.LockForGearUpTranslation(kGuestPC);
++  ASSERT_TRUE(entry);
++
++  // The update overlaps with the lite translation. Threads must leave it.
++  EXPECT_TRUE(tc.InvalidateGuestRange(kGuestPC + 4, kGuestPC + 5));
++  EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kEntryInvalidating);
++  EXPECT_FALSE(tc.LockForGearUpTranslation(kGuestPC));
++  EXPECT_FALSE(tc.AddAndLockForTranslation(kGuestPC, 0));
++  // Nothing is left to invalidate.
++  EXPECT_FALSE(tc.InvalidateGuestRange(kGuestPC, kGuestPC + 8));
++
++  tc.SetTranslatedAndUnlock(
++      kGuestPC, entry, 8, GuestCodeEntry::Kind::kHeavyOptimized, {kEntryNoExec, 0});
++  EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kEntryNotTranslated);
++  EXPECT_FALSE(tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC));
++}
++
++TEST(TranslationCacheTest, InvalidateGearingUpOutOfRange) {
++  TranslationCache tc;
++  ASSERT_TRUE(Translate(&tc, kGuestPC, 8, kHostCodeStub));
++  tc.LookupGuestCodeEntryUnsafeForTesting(kGuestPC)->kind = GuestCodeEntry::Kind::kLiteTranslated;
++  GuestCodeEntry* entry = tc.LockForGearUpTranslation(kGuestPC);
++  ASSERT_TRUE(entry);
++
++  // Only the new translation might overlap with the update.
++  EXPECT_FALSE(tc.InvalidateGuestRange(kGuestPC + 8, kGuestPC + 9));
++  EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kHostCodeStub);
++  // Still locked.
++  EXPECT_FALSE(tc.LockForGearUpTranslation(kGuestPC));
++
++  tc.SetTranslatedAndUnlock(
++      kGuestPC, entry, 16, GuestCodeEntry::Kind::kHeavyOptimized, {kEntryNoExec, 0});
++  EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kHostCodeStub);
++  EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kLiteTranslated);
++  EXPECT_EQ(entry->guest_size, 8u);
++  EXPECT_EQ(entry->invocation_counter, 0u);
++
++  // The next attempt succeeds.
++  ASSERT_EQ(tc.LockForGearUpTranslation(kGuestPC), entry);
++  tc.SetTranslatedAndUnlock(
++      kGuestPC, entry, 16, GuestCodeEntry::Kind::kHeavyOptimized, {kEntryNoExec, 0});
++  EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kEntryNoExec);
++  EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kHeavyOptimized);
++  EXPECT_EQ(entry->guest_size, 16u);
++}
++
+ TEST(TranslationCacheTest, InvalidateRange) {
+   TranslationCache tc;
+ 
++  // The distance of instructions, which have slots of their own for any guest.
+   ASSERT_TRUE(Translate(&tc, kGuestPC + 0, 1, kHostCodeStub));
+-  ASSERT_TRUE(Translate(&tc, kGuestPC + 1, 1, kHostCodeStub));
+-  ASSERT_TRUE(Translate(&tc, kGuestPC + 2, 1, kHostCodeStub));
++  ASSERT_TRUE(Translate(&tc, kGuestPC + 4, 1, kHostCodeStub));
++  ASSERT_TRUE(Translate(&tc, kGuestPC + 8, 1, kHostCodeStub));
+ 
+   ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 0)->load());
+-  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 1)->load());
+-  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 2)->load());
++  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 4)->load());
++  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 8)->load());
+ 
+-  tc.InvalidateGuestRange(kGuestPC + 1, kGuestPC + 2);
++  tc.InvalidateGuestRange(kGuestPC + 4, kGuestPC + 5);
+ 
+   ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 0)->load());
+-  ASSERT_EQ(kEntryNotTranslated, tc.GetHostCodePtr(kGuestPC + 1)->load());
+-  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 2)->load());
++  ASSERT_EQ(kEntryNotTranslated, tc.GetHostCodePtr(kGuestPC + 4)->load());
++  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 8)->load());
+ }
+ 
+ bool Wrap(TranslationCache* tc, GuestAddr pc, HostCodeAddr host_code) {
+@@ -360,6 +421,56 @@ TEST(TranslationCacheTest, InvalidateWrapped) {
+   ASSERT_EQ(kEntryNotTranslated, tc.GetHostCodePtr(kGuestPC)->load());
+ }
+ 
++// Host functions may be closer to each other than guest instructions.
++TEST(TranslationCacheTest, UnalignedWrappedFunctionsKeepTheirOwnCode) {
++  if (GetNumUnusedProgramCounterBits() != 2) {
++    GTEST_SKIP() << "Needs a guest with aligned instructions";
++  }
++  static_assert(kGuestPC % 4 == 0);
++  constexpr HostCodeAddr kCode0{0x1000}, kCode1{0x2000}, kCode3{0x3000};
++  TranslationCache tc;
++
++  // The first function is still being wrapped when the second one appears.
++  GuestCodeEntry* entry = tc.AddAndLockForWrapping(kGuestPC);
++  ASSERT_TRUE(entry);
++  ASSERT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kEntryWrapping);
++  ASSERT_TRUE(Wrap(&tc, kGuestPC + 1, kCode1));
++  EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC), kEntryWrapping);
++  tc.SetWrappedAndUnlock(kGuestPC, entry, kWrappedHostFunc, {kCode0, 0});
++  ASSERT_TRUE(Wrap(&tc, kGuestPC + 3, kCode3));
++
++  for (GuestAddr offset = 0; offset < 4; offset++) {
++    EXPECT_EQ(tc.GetHostCodePtr(kGuestPC + offset)->load(), kEntryExitGeneratedCode);
++  }
++  EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC), kCode0);
++  EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC + 1), kCode1);
++  EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC + 3), kCode3);
++  EXPECT_TRUE(tc.IsHostFunctionWrapped(kGuestPC + 1));
++  // Nobody wrapped this one: the unused bits are ignored as usual.
++  EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC + 2), kCode0);
++  EXPECT_FALSE(tc.IsHostFunctionWrapped(kGuestPC + 2));
++  // Not wrapped again.
++  EXPECT_FALSE(tc.AddAndLockForWrapping(kGuestPC + 3));
++
++  EXPECT_TRUE(tc.InvalidateGuestRange(kGuestPC + 1, kGuestPC + 2));
++  EXPECT_FALSE(tc.IsHostFunctionWrapped(kGuestPC + 1));
++  EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC), kCode0);
++  EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC + 3), kCode3);
++  ASSERT_TRUE(Wrap(&tc, kGuestPC + 1, kCode3));
++  EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC + 1), kCode3);
++
++  // The slot stays shared, also for translated code.
++  EXPECT_TRUE(tc.InvalidateGuestRange(kGuestPC, kGuestPC + 4));
++  EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC), kEntryNotTranslated);
++  EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC + 3), kEntryNotTranslated);
++  ASSERT_TRUE(Translate(&tc, kGuestPC, 4, kCode1));
++  EXPECT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kEntryExitGeneratedCode);
++  EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC), kCode1);
++  // Neighbours are not affected.
++  EXPECT_EQ(tc.GetHostCodePtr(kGuestPC + 4)->load(), kEntryNotTranslated);
++  EXPECT_EQ(tc.GetHostCodePtr(kGuestPC - 4)->load(), kEntryNotTranslated);
++}
++
+ TEST(TranslationCacheTest, InvalidateWrappingWrap) {
+   TranslationCache tc;
+ 
+diff --git a/test_utils/Android.bp b/test_utils/Android.bp
+index 45d257b76b9f02db87fb0377e109b5fd64dd9737..49c294180bc020402ebb5a63b90b3fac0974d4c7 100644
+--- a/test_utils/Android.bp
++++ b/test_utils/Android.bp
+@@ -42,6 +42,7 @@ cc_test_library {
+     host_supported: true,
+     header_libs: [
+         "berberis_test_utils_headers",
++        "libberberis_base_headers",
+         "libberberis_runtime_headers",
+     ],
+     srcs: ["tests_main.cc"],
+diff --git a/test_utils/tests_main.cc b/test_utils/tests_main.cc
+index f8a2e42f3a1ba83fc6d2b52d64d7087d445c86f9..b0cfef592e4e53960ba395b107409635933ef60a 100644
+--- a/test_utils/tests_main.cc
++++ b/test_utils/tests_main.cc
+@@ -16,8 +16,23 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <cstdlib>
++#include <string>
++
++#include "berberis/base/config_globals.h"
+ #include "berberis/runtime/berberis.h"
+ 
++// Validate all MachineIR, on top of the flags configured for this run. Static
++// initializers read the flags already, so this has to run before them.
++__attribute__((constructor(101))) static void EnableIrCheck() {
++  berberis::ConfigStr configured("BERBERIS_FLAGS", "ro.berberis.flags");
++  std::string flags = "enable-ir-check";
++  if (configured.get()) {
++    flags = std::string(configured.get()) + "," + flags;
++  }
++  setenv("BERBERIS_FLAGS", flags.c_str(), 1);
++}
++
+ int main(int argc, char** argv) {
+   testing::InitGoogleTest(&argc, argv);
+   berberis::InitBerberis();
