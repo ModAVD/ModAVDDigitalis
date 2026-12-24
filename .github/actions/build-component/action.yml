@@ -90,6 +90,30 @@ runs:
         cat "$DIGITALIS_WORK/dist/digitalis-prebuilts/MANIFEST.txt"
         mkdir -p "$RUNNER_TEMP/built"
         cp "$DIGITALIS_WORK/dist/digitalis-prebuilts/SHA256SUMS" "$RUNNER_TEMP/built/"
+    # PR-only QA artifact: official host tests and verify_bundle.py have
+    # succeeded. This is not a pinned/release component. Keep the normal
+    # checksum comparison below, including its failure on a stale pin.
+    - name: Select the verified QA archive
+      if: success() && github.event_name == 'pull_request'
+      id: qa_bundle
+      shell: bash
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        archives=("$DIGITALIS_WORK/dist"/digitalis-prebuilts-*.tar.gz)
+        if [[ "${#archives[@]}" != 1 || ! -f "${archives[0]}" || -L "${archives[0]}" ]]; then
+          echo "::error::Expected exactly one regular verified QA archive"
+          exit 1
+        fi
+        printf 'path=%s\n' "${archives[0]}" >> "$GITHUB_OUTPUT"
+    - name: Keep the verified unpinned QA archive (PR only)
+      if: success() && github.event_name == 'pull_request'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: qa-verified-unpinned-bundle
+        path: ${{ steps.qa_bundle.outputs.path }}
+        if-no-files-found: error
+        compression-level: 0
     # A change to a pin or a patch also changes the hashes. Take the new list from this
     # artifact and commit it as SHA256SUMS; the next run must then reproduce it.
     - name: Keep the built hash list
