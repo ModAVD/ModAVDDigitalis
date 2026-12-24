@@ -1,5 +1,5 @@
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 2cce475..167e42a 100644
+index 2cce475f842d974d778ce428dd12dfc0621291d7..167e42a6daa8f53c5f365980ed7af25083ee130e 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 @@ -16630,9 +16630,46 @@ void HeavyOptimizerFrontend::AdvSimdMultiStruct(uint8_t rt,
@@ -52,7 +52,7 @@ index 2cce475..167e42a 100644
  
  // SHA3 integer bitwise operations, using full-width guest-context loads and
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index b922323..e95cce6 100644
+index b9223231f9f73018d56920f5fc07baf4f8e4e293..e95cce6cec8aa7d2d2710bd196f788c22879c920 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 @@ -18926,6 +18926,132 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Int64LaneMisc) {
@@ -189,10 +189,10 @@ index b922323..e95cce6 100644
    auto set_v = [&](int vreg, uint32_t l0, uint32_t l1, uint32_t l2, uint32_t l3) {
      uint32_t lanes[4] = {l0, l1, l2, l3};
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
-index e351105..57cff2f 100644
+index 1358a246df86b59a66973605011a46fbc0e950db..81a4b7e5d7aad7ed47d718c622b9d1589c3af406 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
-@@ -43156,6 +43156,130 @@ constexpr uint32_t DotProdIdx(uint8_t q, uint8_t u, uint8_t index,
+@@ -42954,6 +42954,130 @@ constexpr uint32_t DotProdIdx(uint8_t q, uint8_t u, uint8_t index,
  // AES via host AES-NI. Expected values are the interpreter's (from-scratch,
  // FIPS-197) reference outputs for the same vectors, so JIT == interpreter proves
  // the AES-NI mapping.
@@ -324,15 +324,14 @@ index e351105..57cff2f 100644
    uint64_t vd[2] = {0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL};
    uint64_t vn[2] = {0x0f0f0f0f0f0f0f0fULL, 0x0f0f0f0f0f0f0f0fULL};
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
-index f514325..3b1ac41 100644
+index f5143253e6108f8ae4b179d3a5a4fa1d05e9e181..e58f385bf2cec23125c5964a5b6e7bb143abef97 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
-@@ -23,9 +23,48 @@
+@@ -23,9 +23,47 @@
  //   Sha512, Eor3, Bcax, Rax1, Xar, Sm4e, Sm4ekey, Sm3ss1, Sm3tt, Sm3partw1,
  //   Sm3partw2, CryptoAes, Sha3RegNi, CryptoSha3Reg, CryptoSha2Reg
  
-+  // SHA-512 schedule helpers only; H/H2 remain interpreter fallback pending
-+  // independent full-round semantics verification.
++  // SHA-512 schedule helpers; H/H2 use the interpreter.
    void Sha512(Decoder::Sha512Op op, uint8_t rd, uint8_t rn, uint8_t rm) {
 -    UNUSED(op, rd, rn, rm);
 -    Undefined();

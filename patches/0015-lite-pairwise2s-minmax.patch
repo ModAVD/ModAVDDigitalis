@@ -1,12 +1,11 @@
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
-@@ -486,6 +486,84 @@
+@@ -486,6 +486,79 @@ void LiteTranslator::EmitRecoveryExits() {
    fma_slow_paths_.clear();
  }
  
 +void LiteTranslator::AdvSimdPairwise2SMinMax(const Decoder::AdvSimdThreeSameArgs& args) {
-+  // Load only the four active source lanes once and keep them live through
-+  // the guard. This avoids the duplicate loads/packing in the generic path.
++  // Retain the four active lanes across the guard.
 +  auto packed = AllocTempSimdReg();
 +  auto abs = AllocTempSimdReg();
 +  auto limit = AllocTempSimdReg();
@@ -31,9 +30,7 @@
 +  as_.Pslld(limit, int8_t{23});
 +  as_.Pcmpgtd(abs, limit);  // abs > infinity (NaN)
 +
-+  // Keep the normal path identical to the old combined classification:
-+  // no extra FPCR load or branch when all active values are ordinary.
-+  // Only the rare exceptional branch distinguishes NaN and subnormal.
++  // Check FPCR only for exceptional inputs.
 +  as_.Por(exceptional, abs);
 +  as_.Movmskps(mask, exceptional);
 +  as_.Testl(mask, mask);
@@ -46,9 +43,7 @@
 +  as_.Movl(mask, {.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
 +  as_.Testl(mask, int32_t{1 << 24});
 +  as_.Jcc(Assembler::Condition::kNotZero, *exit);  // Preserve FZ=1 tie semantics.
-+  // Cache and actual controls must agree. Require DAZ/FTZ clear and
-+  // denormal exception masked
-+  // too, so a subnormal never takes a new host-dependent execution path.
++  // Require DAZ/FTZ clear and denormal exceptions masked.
 +  // [rsp] is the existing generated-code MXCSR scratch slot.
 +  as_.Stmxcsr({.base = Assembler::rsp, .disp = 0});
 +  as_.Movl(mask, {.base = Assembler::rsp, .disp = 0});

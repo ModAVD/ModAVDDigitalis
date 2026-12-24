@@ -103,7 +103,7 @@
  #include "berberis/base/tracing.h"
  #include "berberis/guest_os_primitives/guest_signal.h"
  #include "berberis/guest_os_primitives/guest_thread.h"
-@@ -183,10 +184,27 @@
+@@ -183,10 +184,26 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
  #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
      // The kernel starts a host handler with a default MXCSR, but an Arm one with the FPCR and FPSR
      // of the interrupted code. sigreturn restores MXCSR.
@@ -115,8 +115,7 @@
      // endregion
      thread->ProcessAndDisablePendingSignals();
 +#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
-+    // For a signal handled immediately on an existing guest thread, the
-+    // kernel's host sigreturn must not undo the guest ucontext's FP changes.
++    // Preserve guest FP changes across host sigreturn.
 +    // A temporarily attached host-only thread has no guest continuation.
 +    if (!attached && ucontext->uc_mcontext.fpregs) {
 +      // A nested immediate handler can run until this point. Block blockable

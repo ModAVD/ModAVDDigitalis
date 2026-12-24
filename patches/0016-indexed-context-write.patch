@@ -1,5 +1,5 @@
 diff --git a/cpu_emulation/backend/x86_64/cross_block_guest_context_optimizer.cc b/cpu_emulation/backend/x86_64/cross_block_guest_context_optimizer.cc
-index 8c6de40..caec341 100644
+index 8c6de4038b3630f4ffb5d700e71e2d55e672ebd3..500ccc2692fa20ef9432bd19910ef33988257507 100644
 --- a/cpu_emulation/backend/x86_64/cross_block_guest_context_optimizer.cc
 +++ b/cpu_emulation/backend/x86_64/cross_block_guest_context_optimizer.cc
 @@ -55,6 +55,7 @@ class CrossBlockGuestContextOptimizer {
@@ -18,17 +18,16 @@ index 8c6de40..caec341 100644
    // Bounds the time to look for the most loaded position of a longer lifetime.
    static constexpr size_t kMaxExtension = 256;
  
-@@ -173,6 +175,9 @@ class CrossBlockGuestContextOptimizer {
+@@ -173,6 +175,8 @@ class CrossBlockGuestContextOptimizer {
    ArenaVector<uint16_t> num_live_[2];
    ArenaVector<Holder> holders_;
    ArenaVector<Write> writes_;
-+  // Index of the latest write of each slot in writes_. A block check lets the
-+  // same table be reused across blocks without clearing it on every block.
++  // Latest write index per slot; check block identity before reuse.
 +  ArenaVector<size_t> latest_write_;
    ArenaVector<SinkPoint> points_;
    ArenaVector<MachineBasicBlock*> worklist_;
  };
-@@ -335,12 +340,11 @@ void CrossBlockGuestContextOptimizer::RecordAccess(MachineBasicBlock* bb,
+@@ -335,12 +339,11 @@ void CrossBlockGuestContextOptimizer::RecordAccess(MachineBasicBlock* bb,
    if (!block.first_reads[slot] && !block.first_writes[slot]) {
      (access == Access::kRead ? block.first_reads : block.first_writes).set(slot);
    }
@@ -46,7 +45,7 @@ index 8c6de40..caec341 100644
      }
    }
  }
-@@ -442,6 +446,7 @@ void CrossBlockGuestContextOptimizer::VisitBlock(MachineBasicBlock* bb) {
+@@ -442,6 +445,7 @@ void CrossBlockGuestContextOptimizer::VisitBlock(MachineBasicBlock* bb) {
                           .version = states[slot].version,
                           .is_movable = is_stable && !block.is_resume_exit &&
                                         range.end - range.begin == slots_[slot].size});
@@ -54,7 +53,7 @@ index 8c6de40..caec341 100644
      }
  
      for (int i = 0; i < insn->NumRegOperands(); i++) {
-@@ -564,6 +569,7 @@ void CrossBlockGuestContextOptimizer::Run() {
+@@ -564,6 +568,7 @@ void CrossBlockGuestContextOptimizer::Run() {
    }
    in_.resize(ir_->NumBasicBlocks() * slots_.size());
    out_.resize(ir_->NumBasicBlocks() * slots_.size());
@@ -63,7 +62,7 @@ index 8c6de40..caec341 100644
    ComputeLifetimes(rpo);
    for (auto* bb : rpo) {
 diff --git a/cpu_emulation/backend/x86_64/cross_block_guest_context_optimizer_test.cc b/cpu_emulation/backend/x86_64/cross_block_guest_context_optimizer_test.cc
-index 4f16b72..845eabb 100644
+index 4f16b72c682af03f54175d0d762d8ba802743930..845eabb06f2b1334e38521aaf47a554fc25b2533 100644
 --- a/cpu_emulation/backend/x86_64/cross_block_guest_context_optimizer_test.cc
 +++ b/cpu_emulation/backend/x86_64/cross_block_guest_context_optimizer_test.cc
 @@ -135,6 +135,50 @@ class CrossBlockGuestContextTest : public ::testing::Test {

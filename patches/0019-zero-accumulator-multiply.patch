@@ -1,13 +1,12 @@
 diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
-index 897c919..be7ae2e 100644
+index 897c919bd1a5ebfdd4ff5a259d9736b9d4bf4ff9..37f0f26353e33544ea49bd6c4bb30dc44ed1cd14 100644
 --- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
 +++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
-@@ -341,6 +341,19 @@ class SemanticsPlayer {
+@@ -341,6 +341,18 @@ class SemanticsPlayer {
    void DataProc3Src(const typename Decoder::DataProc3SrcArgs& args) {
      Register src1 = GetRegOrZero(args.src1);
      Register src2 = GetRegOrZero(args.src2);
 +    // MUL/SMULL/UMULL are the respective add forms with Ra == ZR.
-+    // A translating listener can use that decoded fact before materializing zero.
 +    if constexpr (requires { listener_->MultiplyNoAccumulator(args.opcode, args.is_64bit,
 +                                                               src1, src2); }) {
 +      using Op = typename Decoder::DataProc3SrcOpcode;
@@ -23,7 +22,7 @@ index 897c919..be7ae2e 100644
      Register result = listener_->DataProc3Src(args.opcode, args.is_64bit, src1, src2, src3);
      SetRegOrIgnore(args.dst, result);
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 5c73f5f..46b8c91 100644
+index 5c73f5fef566b369f162e3f42b09b8b9ffef0406..46b8c91fca35281ada9fb3db4a4b7f10954a5864 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 @@ -4720,6 +4720,27 @@ Register HeavyOptimizerFrontend::DataProc2Src(Decoder::DataProc2SrcOpcode opcode
@@ -76,7 +75,7 @@ index 5c73f5f..46b8c91 100644
      case Decoder::DataProc3SrcOpcode::kMsub: {
        if (is_64bit) {
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
-index c664d53..6230b3e 100644
+index c664d53c9a1c1973aa8accd4dd7ea10e8e3394e7..6230b3ea760405de1507ca7f9893ac5009f5e208 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
 @@ -414,6 +414,11 @@ class HeavyOptimizerFrontend {
@@ -92,7 +91,7 @@ index c664d53..6230b3e 100644
                          bool is_64bit,
                          Register src1,
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index 1455e49..0e4eae2 100644
+index 1455e49761b369254c6feb8e486f980d9045e761..0e4eae2431caae0b39af369392af501ae626641d 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 @@ -19036,6 +19036,73 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Sha256RoundsShareState) {
@@ -170,10 +169,10 @@ index 1455e49..0e4eae2 100644
    if (!host_platform::kHasAVX2) GTEST_SKIP();
    constexpr uint32_t kQc = 1u << 27;
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
-index c5fd23b..294cc8f 100644
+index 8a9e2cd536eb83d467974da8c8c2acf04bf4497c..bcdc5fcf25063369407706f2e4517b5a4084428e 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
-@@ -51667,6 +51667,94 @@ TEST_F(Arm64LiteTranslateRegionTest, FpPairwise2SPreservesAdjacentNzcv) {
+@@ -51465,6 +51465,94 @@ TEST_F(Arm64LiteTranslateRegionTest, FpPairwise2SPreservesAdjacentNzcv) {
    }
  }
  
@@ -269,15 +268,14 @@ index c5fd23b..294cc8f 100644
  
  }  // namespace berberis
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
-index eea16aa..ab3a5b8 100644
+index eea16aa46fe294ce3f45cc780ff22f4504fbc6b4..117905fa889e1c610f2378d518b7d8f21a561d93 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
-@@ -1359,6 +1359,36 @@
+@@ -1359,6 +1359,35 @@
      return res;
    }
  
-+  // The decoder has proved that Ra is architectural ZR, not a numeric
-+  // guess about any mapped register. The low product needs no accumulator.
++  // The decoded Ra is architectural ZR.
 +  Register MultiplyNoAccumulator(Decoder::DataProc3SrcOpcode opcode, bool is_64bit,
 +                                 Register src1, Register src2) {
 +    Register result = AllocTempReg();

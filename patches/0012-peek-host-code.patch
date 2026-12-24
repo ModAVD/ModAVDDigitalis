@@ -1,5 +1,5 @@
 diff --git a/cpu_emulation/interpreter/arm64/interpreter-main.cc b/cpu_emulation/interpreter/arm64/interpreter-main.cc
-index 4f76500..d9f887e 100644
+index 4f76500446a88ff5943e7b18ef4a883ea3b6f5e3..d9f887effaba517d3b78eb93823ee1bb157389a7 100644
 --- a/cpu_emulation/interpreter/arm64/interpreter-main.cc
 +++ b/cpu_emulation/interpreter/arm64/interpreter-main.cc
 @@ -247,7 +247,7 @@ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache)
@@ -12,7 +12,7 @@ index 4f76500..d9f887e 100644
        break;
      }
 diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
-index 6baaf58..258af36 100644
+index 6baaf58922535b947ab2714163d71c79404edbf5..258af362b049d6bf4d2e6b6efc076a54ab0e2811 100644
 --- a/runtime/arm64/translator_x86_64.cc
 +++ b/runtime/arm64/translator_x86_64.cc
 @@ -402,7 +402,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) const void* berberis_
@@ -25,7 +25,7 @@ index 6baaf58..258af36 100644
  
  extern "C" __attribute__((used, __visibility__("hidden"))) void
 diff --git a/runtime/execute_guest.cc b/runtime/execute_guest.cc
-index 2eff2e8..437e503 100644
+index 2eff2e8e81fe887647b6d699b9dbe9f63d8b9881..437e503007cbc4d14643b7c17590c698768032ef 100644
 --- a/runtime/execute_guest.cc
 +++ b/runtime/execute_guest.cc
 @@ -49,7 +49,7 @@ void ExecuteGuest(ThreadState* state) {
@@ -38,17 +38,16 @@ index 2eff2e8..437e503 100644
        // Set by the cache for slots which depend on more than the slot's address.
        code = cache->GetHostCodeFromSharedSlot(pc);
 diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
-index 3f04484..4cc2ac2 100644
+index 3f04484e07b3ec510ee79f491e444a13aa1475b2..8cb614a0ddf61551d032e379b9b07f1d7c74b330 100644
 --- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
 +++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
-@@ -201,8 +201,15 @@ class TranslationCache {
+@@ -201,8 +201,14 @@ class TranslationCache {
      return address_map_.GetPointer(pc);
    }
  
 -  // Returns the host code to run for a pc for which GetHostCodePtr says
 -  // kEntryExitGeneratedCode. Slow.
-+  // Read the current slot without allocating a child table. The main-table
-+  // pointer and the slot are loaded atomically, just as in TableOfTables::Get.
++  // Read without allocating a child table.
 +  // Use GetHostCodePtr to obtain a stable slot address for generated code.
 +  [[nodiscard]] HostCodeAddr PeekHostCode(GuestAddr pc) const {
 +    return address_map_.Get(pc);
@@ -60,7 +59,7 @@ index 3f04484..4cc2ac2 100644
  
    void PreZygoteForkUnsafe() {
 diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
-index ead177c..05f085f 100644
+index ead177c3111f93a8dfc6560cda4f4f99cb3278cb..05f085f660f6aaa386a64b2e6938c317e7229de2 100644
 --- a/runtime_primitives/translation_cache_test.cc
 +++ b/runtime_primitives/translation_cache_test.cc
 @@ -16,6 +16,7 @@

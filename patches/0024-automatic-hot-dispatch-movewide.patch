@@ -12,7 +12,7 @@ index 2df3eba129229b03668fd2ace3fa2015e39c5699..21033ca8a0761ebd2726b362f4d4af1b
  
  void Copy::Emit(CodeEmitter* as) const {
 diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
-index d4b8e7ebc21a490827dc34b00e38a58a942e610d..1db28b5ec8f046d487e2ab61c41b90fdd7d1c15c 100644
+index d4b8e7ebc21a490827dc34b00e38a58a942e610d..06c7a862c7ee9373c134543e24f5dc8c6ce78768 100644
 --- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
 +++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
 @@ -16,6 +16,7 @@
@@ -42,7 +42,7 @@ index d4b8e7ebc21a490827dc34b00e38a58a942e610d..1db28b5ec8f046d487e2ab61c41b90fd
 +static_assert(offsetof(IndirectSplitTags, mono_samples) == 20);
 +IndirectSplitTags* AllocateIndirectSplitTags() {
 +  // Permanent bounded sites (no reuse even after invalidation/gear-up). Sites
-+  // share immutable atomic PC tags and bounded training state. No logging.
++  // share immutable atomic PC tags and bounded training state.
 +  static constexpr size_t kMaxSites = 4096;
 +  static IndirectSplitTags sites[kMaxSites];
 +  static std::atomic<size_t> next{0};
@@ -69,7 +69,7 @@ index d4b8e7ebc21a490827dc34b00e38a58a942e610d..1db28b5ec8f046d487e2ab61c41b90fd
    // insn_addr is passed between regions in rax.
    if (target != as->rax) {
      as->Movq(as->rax, target);
-@@ -185,37 +216,139 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
+@@ -185,37 +216,137 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
    auto* cache = TranslationCache::GetInstance();
    auto main_table_ptr = cache->main_table_ptr();
  
@@ -116,7 +116,6 @@ index d4b8e7ebc21a490827dc34b00e38a58a942e610d..1db28b5ec8f046d487e2ab61c41b90fd
 +
 +#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 +  // Cold Lite regions and shared trampolines retain the original dispatch.
-+  // Heavy compilation selects hot regions through the existing profiler.
 +  // Standard ABI only: RAX/RCX/RDX are the available scratch registers.
 +  if (hot_region && !IsConfigFlagSet(kOptimizedInterRegionABI)) {
 +    if (auto* tags = site ? site : AllocateIndirectSplitTags()) {
@@ -129,8 +128,7 @@ index d4b8e7ebc21a490827dc34b00e38a58a942e610d..1db28b5ec8f046d487e2ab61c41b90fd
 +      auto* refill = as->MakeLabel();
 +      auto* first_hit = as->MakeLabel();
 +      auto* retire_and_refill = as->MakeLabel();
-+      // Always reload the current translation slot, even on trained hits.
-+      // No stale host pointers across invalidation or gear-up.
++      // Reload the slot on every hit to respect invalidation and gear-up.
 +      emit_lookup(as->rax);
 +      as->Movq(as->rdx, reinterpret_cast<uint64_t>(tags));
 +      as->Cmpl({.base = as->rdx, .disp = 16}, 0);
@@ -238,7 +236,7 @@ index d4b8e7ebc21a490827dc34b00e38a58a942e610d..1db28b5ec8f046d487e2ab61c41b90fd
    if (frame_size > config::kFrameSizeAtTranslatedCode) {
      uint32_t extra_size = AlignUp(frame_size - config::kFrameSizeAtTranslatedCode,
 diff --git a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
-index fb77017ad500bebabff0879cf38c31490a4a743b..718ee02b8b94cd05182aa7a5464ec0d41605bbe8 100644
+index fb77017ad500bebabff0879cf38c31490a4a743b..bf67f1f5cb878d4dcab5fa6096b10478269c3768 100644
 --- a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
 +++ b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
 @@ -17,6 +17,8 @@
@@ -265,7 +263,7 @@ index fb77017ad500bebabff0879cf38c31490a4a743b..718ee02b8b94cd05182aa7a5464ec0d4
 +  std::atomic<uint32_t> disabled{0};
 +  std::atomic<uint32_t> mono_samples{0};
 +};
-+// site must outlive the generated code. No runtime option or force switch.
++// The site must outlive the generated code.
 +void EmitHotIndirectDispatchWithSite(x86_64::Assembler* as,
 +                                     x86_64::Assembler::Register target,
 +                                     IndirectDispatchSite* site);
@@ -371,7 +369,7 @@ index 9cd93653e0a6eebe8d590da75b46376a51961bcc..d4620c077da726b0e93c5f127bf0a020
        // JIT break profiling
        static uint64_t break_count = 0;
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
-index 81a4b7e5d7aad7ed47d718c622b9d1589c3af406..0e3ea767b46300735462eef97d6483f1f18e859c 100644
+index 81a4b7e5d7aad7ed47d718c622b9d1589c3af406..5d18c6e93b407cb344ea7c089dadaba3825a75d3 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 @@ -16,7 +16,11 @@
@@ -396,7 +394,7 @@ index 81a4b7e5d7aad7ed47d718c622b9d1589c3af406..0e3ea767b46300735462eef97d6483f1
  #include "berberis/guest_state/guest_addr.h"
  #include "berberis/guest_state/guest_state.h"
  #include "berberis/interpreter/arm64/interpreter.h"
-@@ -443,6 +450,124 @@ class Arm64LiteTranslateRegionTest : public ::testing::Test {
+@@ -443,6 +450,122 @@ class Arm64LiteTranslateRegionTest : public ::testing::Test {
    ThreadState state_{};
  };
  
@@ -449,9 +447,7 @@ index 81a4b7e5d7aad7ed47d718c622b9d1589c3af406..0e3ea767b46300735462eef97d6483f1
 +      EXPECT_EQ(state_.cpu.insn_addr,end);
 +    }
 +  }
-+  // Repeated pure writes must produce only the final materializations.
-+  // This compares the ordinary translator to two single MOVZ instructions
-+  // with the same final values, without an optimizer-disable switch.
++  // Compare repeated writes against two MOVZ instructions with matching values.
 +  const uint32_t repeated[] = {
 +      mw(true,2,8,1,0), mw(true,2,9,2,0),
 +      mw(true,3,8,3,0), mw(true,3,9,4,0),
@@ -521,7 +517,7 @@ index 81a4b7e5d7aad7ed47d718c622b9d1589c3af406..0e3ea767b46300735462eef97d6483f1
  TEST_F(Arm64LiteTranslateRegionTest, IndirectExitPreservesTargetAndFpStatus) {
    constexpr uint32_t kRet = 0xd65f03c0, kBrX17 = 0xd61f0220, kBlrX30 = 0xd63f03c0;
    static uint32_t stop;
-@@ -537,6 +662,105 @@ TEST_F(Arm64LiteTranslateRegionTest, IndirectDispatchChecksSignalsAndReloadsSlot
+@@ -537,6 +660,105 @@ TEST_F(Arm64LiteTranslateRegionTest, IndirectDispatchChecksSignalsAndReloadsSlot
    }
  }
  
