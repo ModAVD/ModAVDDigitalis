@@ -1,0 +1,201 @@
+diff --git a/guest_os_primitives/guest_thread_clone.cc b/guest_os_primitives/guest_thread_clone.cc
+index fb738871ffea291c5e3a8cfc5b45f90f6b7bb8bc..4910c63f3928a610df5a87458ee36f15357476ca 100644
+--- a/guest_os_primitives/guest_thread_clone.cc
++++ b/guest_os_primitives/guest_thread_clone.cc
+@@ -37,6 +37,8 @@
+ #include "berberis/guest_state/guest_state_opaque.h"
+ #include "berberis/runtime/execute_guest.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/translation_cache.h"
+ 
+ #include "guest_signal_action.h"
+ #include "guest_thread_manager_impl.h"
+@@ -172,7 +174,24 @@ pid_t CloneGuestThread(GuestThread* thread,
+     // The child gets a copy of guest thread object.
+     // ATTENTION: Do not set new tls for the host - tls might be incompatible.
+     // TODO(b/280551726): Consider forcing new host tls to 0.
++    // region digitalis
++    // Guest signal handlers run right away here. They must not wait for the locks below, and not
++    // run in the child before it has its own thread table and code pools.
++    ScopedSignalBlocker signal_blocker;
++    // Other threads may be translating. With CLONE_VFORK this thread only returns once the child
++    // has exited or called exec: do not stop the others for so long.
++    const bool lock = !(flags & CLONE_VFORK);
++    auto* cache = TranslationCache::GetInstance();
++    if (lock) {
++      cache->LockForFork();
++      LockAllCodePoolsForFork();
++    }
+     long pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
++    if (lock) {
++      UnlockAllCodePoolsAfterFork();
++      cache->UnlockAfterFork(/* in_child= */ pid == 0);
++    }
++    // endregion
+     if (pid == 0) {
+       // Child, reset thread table.
+       ResetCurrentGuestThreadAfterFork(thread);
+diff --git a/runtime_primitives/code_pool.cc b/runtime_primitives/code_pool.cc
+index 6ca7a50ba76dc38a45c5c17eb4a3416c403d0642..d1eb030f3c2254e89277950f164bdc6a6a1be31b 100644
+--- a/runtime_primitives/code_pool.cc
++++ b/runtime_primitives/code_pool.cc
+@@ -45,6 +45,22 @@ void ResetAllExecRegions() {
+   GetFunctionWrapperCodePoolInstance()->ResetExecRegion();
+ }
+ 
++void LockAllCodePoolsForFork() {
++  GetDefaultCodePoolInstance()->LockForFork();
++  GetColdCodePoolInstance()->LockForFork();
++#if defined(__BIONIC__)  // Otherwise it is the default code pool.
++  GetFunctionWrapperCodePoolInstance()->LockForFork();
++#endif
++}
++
++void UnlockAllCodePoolsAfterFork() {
++#if defined(__BIONIC__)
++  GetFunctionWrapperCodePoolInstance()->UnlockAfterFork();
++#endif
++  GetColdCodePoolInstance()->UnlockAfterFork();
++  GetDefaultCodePoolInstance()->UnlockAfterFork();
++}
++
+ CodePool<ExecRegionAnonymousFactory>* GetDefaultCodePoolInstance() {
+   static auto* g_code_pool = NewForever<CodePool<ExecRegionAnonymousFactory>>();
+   return g_code_pool;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index c27adf1f81e678e43370aa4dbba4521df06f798c..e2e93482c17d20f36a7c40ec8bc126a1a7c380e1 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -167,6 +167,10 @@ class CodePool {
+   }
+   // endregion
+ 
++  // See TranslationCache::LockForFork.
++  void LockForFork() { mutex_.lock(); }
++  void UnlockAfterFork() { mutex_.unlock(); }
++
+   size_t GetTotalSize() const { return detached_size_ + (current_address_ - exec_.begin()); }
+ 
+  private:
+@@ -206,6 +210,10 @@ class DataPool {
+ // Resets exec regions for all CodePools
+ void ResetAllExecRegions();
+ 
++// The same as CodePool::LockForFork and UnlockAfterFork, for all CodePools.
++void LockAllCodePoolsForFork();
++void UnlockAllCodePoolsAfterFork();
++
+ // Returns default code pool.
+ [[nodiscard]] CodePool<ExecRegionAnonymousFactory>* GetDefaultCodePoolInstance();
+ // Use cold code pool to avoid interleaving cold code with hot code, as it induces more cache and
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 3f04484e07b3ec510ee79f491e444a13aa1475b2..b70b4bdfa4f831fa123a67de2a76c5d15ff51645 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -205,6 +205,11 @@ class TranslationCache {
+   // kEntryExitGeneratedCode. Slow.
+   [[nodiscard]] HostCodeAddr GetHostCodeFromSharedSlot(GuestAddr pc) const;
+ 
++  // A forked process only has a copy of the forking thread. Keep the others out
++  // of the cache during the fork, so that the copy is consistent and unlocked.
++  void LockForFork() { mutex_.lock(); }
++  void UnlockAfterFork(bool in_child);
++
+   void PreZygoteForkUnsafe() {
+     // Zygote's fork doesn't allow unrecognized open file descriptors, so we close them.
+     address_map_.CloseDefaultMemfdUnsafe();
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 44ad5763d9ef981a59ef2c5752214e503b965fdb..cc998c1cffda113212d3a67b17af0816a52ec23d 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -396,6 +396,27 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+   return invalidated_executable;
+ }
+ 
++void TranslationCache::UnlockAfterFork(bool in_child) {
++  if (in_child) {
++    // The threads which locked these entries do not exist here.
++    for (auto it = guest_entries_.begin(); it != guest_entries_.end();) {
++      auto curr = it++;
++      GuestCodeEntry* entry = &curr->second;
++      const bool gearing_up = entry->kind == GuestCodeEntry::Kind::kGearingUp ||
++                              entry->kind == GuestCodeEntry::Kind::kGearUpCancelled;
++      if (gearing_up && entry->host_code->load() != kEntryInvalidating) {
++        entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
++        SetInvocationCounterUnsafe(entry, 0);
++      } else if (gearing_up || entry->kind == GuestCodeEntry::Kind::kUnderProcessing) {
++        entry->host_code->store(kEntryNotTranslated);
++        guest_entries_.erase(curr);
++      }
++    }
++    translating_.clear();
++  }
++  mutex_.unlock();
++}
++
+ void TranslationCache::TriggerGearShift(GuestAddr target, size_t range) {
+   std::lock_guard<std::mutex> lock(mutex_);
+   GuestAddr start = (target > range) ? target - range : kNullGuestAddr;
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index ead177c3111f93a8dfc6560cda4f4f99cb3278cb..119c2baace01bfac70e96b1cf87c6b4638553efb 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -538,6 +538,57 @@ void TestTriggerGearShiftForAddresses(
+   }
+ }
+ 
++TEST(TranslationCacheTest, UnlockAfterFork) {
++  TranslationCache tc;
++  auto pc = [](size_t i) { return kGuestPC + i * 4; };
++  auto code = [&](size_t i) { return tc.GetHostCodePtr(pc(i))->load(); };
++  auto kind = [&](size_t i) { return tc.LookupGuestCodeEntryUnsafeForTesting(pc(i))->kind; };
++  auto lite_translate = [&](size_t i) {
++    GuestCodeEntry* entry = tc.AddAndLockForTranslation(pc(i), 0);
++    tc.SetTranslatedAndUnlock(
++        pc(i), entry, 4, GuestCodeEntry::Kind::kLiteTranslated, {kHostCodeStub, 4});
++  };
++  for (size_t i = 0; i < 4; i++) {
++    lite_translate(i);
++  }
++  // 0: translated, 1 and 2: cancelled gear-up, 3: gearing up, 4: invalidating,
++  // 5: translating, 6: wrapping.
++  ASSERT_TRUE(tc.LockForGearUpTranslation(pc(1)));
++  ASSERT_TRUE(tc.LockForGearUpTranslation(pc(2)));
++  ASSERT_TRUE(tc.AddAndLockForTranslation(pc(4), 0));
++  tc.InvalidateGuestRange(pc(2), pc(3));
++  ASSERT_TRUE(tc.LockForGearUpTranslation(pc(3)));
++  ASSERT_TRUE(tc.AddAndLockForTranslation(pc(5), 0));
++  ASSERT_TRUE(tc.AddAndLockForWrapping(pc(6)));
++  ASSERT_EQ(kind(1), GuestCodeEntry::Kind::kGearUpCancelled);
++  ASSERT_EQ(code(2), kEntryInvalidating);
++  ASSERT_EQ(code(4), kEntryInvalidating);
++
++  // The parent goes on as before.
++  tc.LockForFork();
++  tc.UnlockAfterFork(/* in_child= */ false);
++  EXPECT_EQ(kind(1), GuestCodeEntry::Kind::kGearUpCancelled);
++  EXPECT_EQ(code(2), kEntryInvalidating);
++  EXPECT_EQ(kind(3), GuestCodeEntry::Kind::kGearingUp);
++  EXPECT_EQ(code(4), kEntryInvalidating);
++  EXPECT_EQ(code(5), kEntryTranslating);
++  EXPECT_EQ(code(6), kEntryWrapping);
++
++  // Nobody is going to unlock the entries in the child.
++  tc.LockForFork();
++  tc.UnlockAfterFork(/* in_child= */ true);
++  for (size_t i : {0, 1, 3}) {
++    EXPECT_EQ(code(i), kHostCodeStub);
++    EXPECT_EQ(kind(i), GuestCodeEntry::Kind::kLiteTranslated);
++    EXPECT_TRUE(tc.LockForGearUpTranslation(pc(i)));
++  }
++  for (size_t i : {2, 4, 5, 6}) {
++    EXPECT_EQ(code(i), kEntryNotTranslated);
++    EXPECT_FALSE(tc.LookupGuestCodeEntryUnsafeForTesting(pc(i)));
++    EXPECT_TRUE(tc.AddAndLockForTranslation(pc(i), 0));
++  }
++}
++
+ TEST(TranslationCacheTest, TriggerGearShift) {
+   TestTriggerGearShiftForAddresses(kGuestPC,
+                                    {{kGuestPC, config::kGearSwitchThreshold},
