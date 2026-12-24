@@ -7,10 +7,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: checks-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   scripts:
     runs-on: ubuntu-24.04
