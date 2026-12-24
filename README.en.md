@@ -26,6 +26,12 @@ Current patches:
 - `0009-jni-thread-lookup.patch`: finding the current thread and its JNIEnv no longer takes system calls or a global lock.
 - `0010-heavy-integer.patch`: the optimizing translator forwards registers across basic blocks, uses the x86 flags and carry directly, and uses BMI instructions for shifts and bit operations.
 - `0011-heavy-fp.patch`: the optimizing translator keeps scalar floating point in registers inside loops, feeds floating-point compares straight into branches and selects, and keeps division, conversions and estimates in line. Fixes double rounding when converting unsigned integers to single precision.
+- `0012-fork-while-translating.patch`: when an app forks, it first waits until other threads are out of the translator's locks, so the child no longer hangs on them.
+- `0013-atomic-faults.patch`: when an atomic instruction in the optimizing translator hits a bad address, the signal reaches the app's own handler.
+- `0014-store-barriers.patch`: store-only barriers and STLR now include an SFENCE, which also orders writes to memory mapped by the graphics driver.
+- `0015-fp-environment.patch`: `FRINTX` and `FRINTI` round the way the app has selected, and the optimizing translator no longer loses the Invalid Operation flag of floating-point compares.
+- `0016-signal-state.patch`: signal handlers find the condition flags where ARM puts them and can change them, the app's rounding mode is restored after a handler returns, and two deadlocks in signal handling are fixed.
+- `0017-icache-clearing.patch`: the lite translator translates `IC IVAU` (instruction cache clearing) itself and cancels only the translations it may affect, so other threads are no longer disturbed.
 
 ## The component
 

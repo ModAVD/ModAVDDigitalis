@@ -1,0 +1,354 @@
+diff --git a/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h b/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
+index a258032f47280190dadf4315158d7cac17ff42aa..2e92e879e7dba41dd4b715d7d7ed7764a28ab72b 100644
+--- a/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
++++ b/cpu_emulation/backend/include/berberis/backend/common/machine_ir.h
+@@ -251,6 +251,10 @@ class MachineInsn {
+            NumRegOperands() == 0;
+   }
+ 
++  // region digitalis
++  void set_has_side_effects() { kind_ = kMachineInsnSideEffects; }
++  // endregion
++
+   [[nodiscard]] bool is_copy() const { return kind_ == kMachineInsnCopy; }
+ 
+   [[nodiscard]] const MachineBasicBlock* recovery_bb() const { return recovery_info_.bb; }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 1c99078bff98fdcc5dd0c7becee5279a915adff5..4de25641d046626b5718fb714cd77ca2c3ba5f8b 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -1222,6 +1222,8 @@ struct HeavyOptimizerFrontend::FpCompareFuser {
+     int compare;
+     ArenaVector<Position> readers;
+     ArenaVector<MachineEdge*> edges;
++    // Whether the host compare has to stay where it is for its exceptions.
++    bool keep_compare;
+   };
+ 
+   // Which FCMP wrote cpu.flags last: its index in fp_compares_, or
+@@ -1238,6 +1240,8 @@ struct HeavyOptimizerFrontend::FpCompareFuser {
+         tests_(ir()->arena()),
+         selects_(ir()->arena()),
+         compare_bbs_(ir()->arena()),
++        is_repeated_(ir()->arena()),
++        repeats_entry_(ir()->arena()),
+         live_in_(ir()->arena()) {}
+ 
+   void Run() {
+@@ -1357,6 +1361,8 @@ struct HeavyOptimizerFrontend::FpCompareFuser {
+       readers[*frontend_->cond_selects_[i].predicate] = &selects_[i];
+     }
+     compare_bbs_.assign(compares.size(), nullptr);
++    is_repeated_.assign(compares.size(), false);
++    repeats_entry_.assign(num_bbs, false);
+     for (auto* bb : ir()->bb_list()) {
+       int state = at_entry_[bb->id()];
+       for (auto* insn : bb->insn_list()) {
+@@ -1370,6 +1376,13 @@ struct HeavyOptimizerFrontend::FpCompareFuser {
+           }
+         } else if (auto it = readers.find(insn); it != readers.end() && state != kUnreached) {
+           *it->second = {state, bb};
++          if (state != kOther) {
++            if (compare_bbs_[state] == bb) {
++              is_repeated_[state] = true;
++            } else {
++              repeats_entry_[bb->id()] = true;
++            }
++          }
+         }
+       }
+     }
+@@ -1557,7 +1570,10 @@ struct HeavyOptimizerFrontend::FpCompareFuser {
+   // NZCV store there, no path stores more often than before.
+   void FindReaders(int index, ArenaVector<Move>* moves) {
+     MachineBasicBlock* compare_bb = compare_bbs_[index];
+-    Move move{index, ArenaVector<Position>(ir()->arena()), ArenaVector<MachineEdge*>(ir()->arena())};
++    Move move{index,
++              ArenaVector<Position>(ir()->arena()),
++              ArenaVector<MachineEdge*>(ir()->arena()),
++              /*keep_compare=*/false};
+     ArenaVector<bool> visited(live_in_.size(), false, ir()->arena());
+     ArenaVector<Position> worklist(ir()->arena());
+     worklist.push_back({compare_bb, std::next(frontend_->fp_compares_[index].store)});
+@@ -1595,10 +1611,46 @@ struct HeavyOptimizerFrontend::FpCompareFuser {
+           return reader.first == compare_bb;
+         });
+     if (!stays_in_block && move.readers.size() + move.edges.size() <= kMaxStores) {
++      move.keep_compare = NeedsExceptions(index);
+       moves->push_back(move);
+     }
+   }
+ 
++  // Whether the region has a path from a compare on which nothing repeats it,
++  // neither a branch or select nor a moved store: then only the compare itself
++  // raises Invalid Operation there.
++  bool NeedsExceptions(int index) const {
++    if (is_repeated_[index]) {
++      return false;
++    }
++    ArenaVector<bool> visited(live_in_.size(), false, ir()->arena());
++    ArenaVector<Position> worklist(ir()->arena());
++    worklist.push_back({compare_bbs_[index], std::next(frontend_->fp_compares_[index].store)});
++    while (!worklist.empty()) {
++      auto [bb, it] = worklist.back();
++      worklist.pop_back();
++      it = std::find_if(it, bb->insn_list().end(), AccessesNZCV);
++      if (it != bb->insn_list().end()) {
++        if (IsNZCVStore(*it)) {
++          return true;
++        }
++        continue;
++      }
++      for (auto* edge : bb->out_edges()) {
++        auto* dst = edge->dst();
++        if (at_entry_[dst->id()] != index) {
++          if (!live_in_[dst->id()]) {
++            return true;
++          }
++        } else if (!repeats_entry_[dst->id()] && !visited[dst->id()]) {
++          visited[dst->id()] = true;
++          worklist.push_back({dst, dst->insn_list().begin()});
++        }
++      }
++    }
++    return false;
++  }
++
+   void MoveStore(const Move& move) {
+     const ScalarCompare& compare = frontend_->fp_compares_[move.compare];
+     for (auto [bb, it] : move.readers) {
+@@ -1616,7 +1668,15 @@ struct HeavyOptimizerFrontend::FpCompareFuser {
+         frontend_->EmitFpNZCV(compare);
+       });
+     }
+-    compare_bbs_[move.compare]->insn_list().erase(compare.first, std::next(compare.store));
++    auto first = compare.first;
++    if (move.keep_compare) {
++      while ((*first)->opcode() != kMachineOpUcomissXRegXReg &&
++             (*first)->opcode() != kMachineOpUcomisdXRegXReg) {
++        ++first;
++      }
++      (*first++)->set_has_side_effects();
++    }
++    compare_bbs_[move.compare]->insn_list().erase(first, std::next(compare.store));
+   }
+ 
+   HeavyOptimizerFrontend* frontend_;
+@@ -1627,6 +1687,10 @@ struct HeavyOptimizerFrontend::FpCompareFuser {
+   ArenaVector<Reader> tests_;
+   ArenaVector<Reader> selects_;
+   ArenaVector<MachineBasicBlock*> compare_bbs_;
++  // Whether a branch or select repeats each compare behind it in its block, and
++  // whether one in each block repeats the compare of at_entry_.
++  ArenaVector<bool> is_repeated_;
++  ArenaVector<bool> repeats_entry_;
+   // Whether cpu.flags may be read before it is written, from the entry of each block.
+   ArenaVector<bool> live_in_;
+ };
+@@ -5380,8 +5444,8 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
+       case 0b001001: round_imm = int8_t{0x02}; break;  // FRINTP
+       case 0b001010: round_imm = int8_t{0x01}; break;  // FRINTM
+       case 0b001011: round_imm = int8_t{0x03}; break;  // FRINTZ
+-      case 0b001110: round_imm = int8_t{0x00}; break;  // FRINTX
+-      case 0b001111: round_imm = int8_t{0x08}; break;  // FRINTI
++      case 0b001110: round_imm = int8_t{0x04}; break;  // FRINTX
++      case 0b001111: round_imm = int8_t{0x0C}; break;  // FRINTI
+       default:
+         UndefinedReturningVoid();
+         return;
+@@ -5552,7 +5616,7 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
+   // away, 0b001100) has no native ROUND* imm; it is handled just below via the
+   // copysign(0.5)+truncate sequence with a magnitude gate. Mirrors
+   // lite_translator.h::FpDataProc1's FP32/FP64 FRINT switch (FRINTN->0x00,
+-  // FRINTP->0x02, FRINTM->0x01, FRINTZ->0x03, FRINTX->0x00, FRINTI->0x08).
++  // FRINTP->0x02, FRINTM->0x01, FRINTZ->0x03, FRINTX->0x04, FRINTI->0x0C).
+   {
+     int8_t round_imm = 0;
+     bool is_frint = true;
+@@ -5561,8 +5625,8 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
+       case 0b001001: round_imm = int8_t{0x02}; break;  // FRINTP (toward +inf)
+       case 0b001010: round_imm = int8_t{0x01}; break;  // FRINTM (toward -inf)
+       case 0b001011: round_imm = int8_t{0x03}; break;  // FRINTZ (toward zero)
+-      case 0b001110: round_imm = int8_t{0x00}; break;  // FRINTX (FPCR; RNE)
+-      case 0b001111: round_imm = int8_t{0x08}; break;  // FRINTI (SAE+RNE)
++      case 0b001110: round_imm = int8_t{0x04}; break;  // FRINTX (FPCR.RMode)
++      case 0b001111: round_imm = int8_t{0x0C}; break;  // FRINTI (SAE+FPCR.RMode)
+       default: is_frint = false; break;
+     }
+     if (is_frint) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index 4c27b15bd6453a7c4ad25e399691984c435c1970..c99c5bd43801196dbdec066aab57ac79020a87d7 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -84,7 +84,8 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+     min_number_of_instructions = std::max(min_number_of_instructions,
+                                           params.min_number_of_instructions_with_fma_single);
+   }
+-  if (frontend.success() && number_of_instructions < min_number_of_instructions) {
++  if ((frontend.success() || has_fma_single) &&
++      number_of_instructions < min_number_of_instructions) {
+     if (out_has_in_region_backedge) {
+       *out_has_in_region_backedge = false;
+     }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
+index 0c729b3311898d8fc20b2195e6026275e5da71c1..3a32f0668875e802dfb46073f9b79965fabf48aa 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
+@@ -659,6 +659,57 @@ TEST_F(Arm64HeavyScalarFpLoopFuzz, EveryConditionAfterACompare) {
+   EXPECT_EQ(compared, 2 * 3 * 5 * 14 * 100);
+ }
+ 
++// A comparison raises Invalid Operation also on a path where nothing reads its result.
++TEST_F(Arm64HeavyScalarFpLoopFuzz, InvalidOperationOfAnUnreadCompare) {
++  Program unread;
++  unread.Add(0x1E212000);  // fcmp s0, s1
++  unread.Add(0xEB02003F);  // cmp x1, x2
++  Program read_on_other_path;
++  read_on_other_path.Add(0x1E202008);  // fcmp s0, #0.0
++  read_on_other_path.Add(0xB5000042);  // cbnz x2, .+8
++  read_on_other_path.Add(0x9A9F17E4);  // cset x4, eq
++  read_on_other_path.Add(0xEB02003F);  // cmp x1, x2
++  init_ = {};
++  init_.memory.assign(kPage, 0);
++  init_.cpu.v[0] = 0x7f800001;  // signaling NaN
++  init_.cpu.x[2] = 1;
++  for (const Program& p : {unread, read_on_other_path}) {
++    ASSERT_TRUE(Translate(p));
++    EXPECT_TRUE(RunCase(p, Exit::kEnd, Corpus::kSpecialValues));
++    EXPECT_EQ(heavy_fpsr_ & kFpsrIoc, kFpsrIoc);
++  }
++}
++
++// FRINTX and FRINTI round in the mode of FPCR, which MSR FPCR copies to MXCSR.
++TEST_F(Arm64HeavyScalarFpLoopFuzz, RoundingModeOfFrint) {
++  const uint32_t kFrints[] = {
++      0x1E274020, 0x1E27C020,  // frintx, frinti s0, s1
++      0x1E674020, 0x1E67C020,  // frintx, frinti d0, d1
++      0x1EE74020, 0x1EE7C020,  // frintx, frinti h0, h1
++  };
++  const uint32_t mxcsr = _mm_getcsr();
++  for (uint32_t frint : kFrints) {
++    const uint32_t type = frint >> 22 & 3;
++    if (type == 3 && !host_platform::kHasF16C) continue;
++    Program p;
++    p.Add(frint);
++    ASSERT_TRUE(Translate(p));
++    for (uint32_t mode : {_MM_ROUND_NEAREST, _MM_ROUND_DOWN, _MM_ROUND_UP, _MM_ROUND_TOWARD_ZERO}) {
++      for (uint64_t sign : {0, 1}) {
++        init_ = {};
++        init_.memory.assign(kPage, 0);
++        // +-2.5
++        init_.cpu.v[1] = type == 0 ? sign << 31 | 0x40200000
++                                   : type == 1 ? sign << 63 | 0x4004000000000000
++                                               : sign << 15 | 0x4100;
++        _mm_setcsr((mxcsr & ~_MM_ROUND_MASK) | mode);
++        EXPECT_TRUE(RunCase(p, Exit::kEnd, Corpus::kSpecialValues));
++        _mm_setcsr(mxcsr);
++      }
++    }
++  }
++}
++
+ // The CSEL in the loop repeats the comparison instead of reading the flags. The
+ // exits of the loop still need them.
+ TEST_F(Arm64HeavyScalarFpLoopFuzz, FlagsOfACompareAheadOfALoop) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 780906f46100d33f2ca8d1fb834ae750e90784c9..0280b5f650d67a5efde4ea58aeb483840c06b5eb 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -31208,8 +31208,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FmovScalarDoubleZeroExtends) {
+ //   1e24c041 frintp s1, s2 / 1e64c041 frintp d1, d2  (toward +inf)
+ //   1e25c041 frintz s1, s2 / 1e65c041 frintz d1, d2  (toward zero)
+ // The JIT path at `lite_translator.h:8001` lowers these via
+-// ROUNDSS/ROUNDSD imm[1:0]={00,01,10,11} respectively (bit 2 forced
+-// clear; Berberis does not sync MXCSR.RC with FPCR.RMode).
++// ROUNDSS/ROUNDSD imm[1:0]={00,01,10,11} respectively (bit 2 clear).
+ constexpr uint32_t FrintnS(uint8_t rd, uint8_t rn) {
+   return FpUnaryScalar(0x1E244000, rd, rn);
+ }
+@@ -31229,6 +31228,36 @@ constexpr uint32_t FrintzD(uint8_t rd, uint8_t rn) {
+   return FpUnaryScalar(0x1E65C000, rd, rn);
+ }
+ 
++// FRINTX and FRINTI round in the mode of FPCR, which MSR FPCR copies to MXCSR.
++TEST_F(Arm64LiteTranslateRegionTest, FrintxFrintiRoundingMode) {
++  static const uint32_t frints[][1] = {
++      {0x1E274020}, {0x1E27C020},  // frintx, frinti s0, s1
++      {0x1E674020}, {0x1E67C020},  // frintx, frinti d0, d1
++  };
++  const auto mxcsr = _mm_getcsr();
++  for (const auto& code : frints) {
++    const bool is_double = (code[0] >> 22 & 1) != 0;
++    for (uint32_t mode : {_MM_ROUND_NEAREST, _MM_ROUND_DOWN, _MM_ROUND_UP, _MM_ROUND_TOWARD_ZERO}) {
++      for (double x : {2.5, -2.5}) {
++        const double down = x > 0 ? 2.0 : -3.0, up = x > 0 ? 3.0 : -2.0;
++        const double truncated = x > 0 ? 2.0 : -2.0;
++        const double expected = mode == _MM_ROUND_DOWN ? down : mode == _MM_ROUND_UP ? up : truncated;
++        if (is_double) {
++          StoreFp64(state_.cpu, 1, x);
++        } else {
++          StoreFp32(state_.cpu, 1, static_cast<float>(x));
++        }
++        _mm_setcsr((mxcsr & ~_MM_ROUND_MASK) | mode);
++        const bool ran = Run(code, ToGuestAddr(code) + sizeof(code));
++        _mm_setcsr(mxcsr);
++        EXPECT_TRUE(ran);
++        EXPECT_EQ(is_double ? LoadFp64(state_.cpu, 0) : LoadFp32(state_.cpu, 0), expected)
++            << std::hex << code[0] << " mode " << mode;
++      }
++    }
++  }
++}
++
+ // FRINTN S — RNE rounds 2.5 -> 2.0 (banker's rounding).
+ TEST_F(Arm64LiteTranslateRegionTest, FrintnSTiesToEvenDown) {
+   StoreFp32(state_.cpu, 1, 2.5f);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+index f961eeca2c6e12e7b62fb2dbc108d682a3ec0615..0860d6794e6bc06489c66b871c5bcc452b487fc4 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+@@ -42,17 +42,16 @@
+     //
+     // ROUNDSS / ROUNDSD imm[3:0]:
+     //   bit 3   : SAE (suppress all FP exceptions)
+-    //   bit 2   : 1 -> route rounding through MXCSR.RC (NEVER set here;
+-    //             Berberis doesn't sync MXCSR.RC with guest FPCR.RMode)
++    //   bit 2   : 1 -> route rounding through MXCSR.RC, which MSR FPCR sets
++    //             from FPCR.RMode
+     //   bits[1:0] : rounding mode when bit 2 == 0:
+     //     00 = RNE (FRINTN)
+     //     01 = -inf (FRINTM)
+     //     10 = +inf (FRINTP)
+     //     11 = zero (FRINTZ)
+-    //   FRINTX uses current FPCR (assume default RNE) and signals Inexact
+-    //     -> imm 0x00.
+-    //   FRINTI uses current FPCR without raising Inexact -> imm 0x08
+-    //     (SAE + RNE).  Berberis doesn't track FPSR yet, so the SAE bit
++    //   FRINTX uses current FPCR and signals Inexact -> imm 0x04.
++    //   FRINTI uses current FPCR without raising Inexact -> imm 0x0C
++    //     (SAE + MXCSR.RC).  Berberis doesn't track FPSR yet, so the SAE bit
+     //     is documentary; setting it keeps the lowering spec-faithful.
+     //
+     // The F16C round-trip is exact for FP16 FSQRT / FRINT* because
+@@ -163,8 +162,8 @@
+         case 0b001001: round_imm = 0x02; break;     // FRINTP
+         case 0b001010: round_imm = 0x01; break;     // FRINTM
+         case 0b001011: round_imm = 0x03; break;     // FRINTZ
+-        case 0b001110: round_imm = 0x00; break;     // FRINTX
+-        case 0b001111: round_imm = 0x08; break;     // FRINTI
++        case 0b001110: round_imm = 0x04; break;     // FRINTX
++        case 0b001111: round_imm = 0x0C; break;     // FRINTI
+         default:
+           // Unknown FP16 unary opcode -> interpreter.
+           success_ = false;
+@@ -424,8 +423,8 @@
+       case 0b001001: round_imm = 0x02; break;     // FRINTP
+       case 0b001010: round_imm = 0x01; break;     // FRINTM
+       case 0b001011: round_imm = 0x03; break;     // FRINTZ
+-      case 0b001110: round_imm = 0x00; break;     // FRINTX
+-      case 0b001111: round_imm = 0x08; break;     // FRINTI
++      case 0b001110: round_imm = 0x04; break;     // FRINTX
++      case 0b001111: round_imm = 0x0C; break;     // FRINTI
+       default:
+         // Unknown FP unary opcode -> interpreter.
+         success_ = false;

@@ -26,6 +26,12 @@ ModAVD 用的 [Digitalis](https://github.com/DigitalisX64) ARM64 转译层：让
 - `0009-jni-thread-lookup.patch`：查当前线程和它的 JNIEnv 时不再做系统调用，也不再抢全局锁。
 - `0010-heavy-integer.patch`：优化翻译器跨基本块转发寄存器，条件标志和进位直接用 x86 的，移位和位操作用 BMI 指令。
 - `0011-heavy-fp.patch`：优化翻译器在循环里把标量浮点留在寄存器中，浮点比较直接接到跳转和选择上，除法、转换、估算不再绕路；修复无符号整数转单精度时的重复舍入。
+- `0012-fork-while-translating.patch`：应用派生子进程时先等其他线程的翻译告一段落，子进程不会再卡在它们留下的锁上。
+- `0013-atomic-faults.patch`：优化翻译器里的原子指令访问坏地址时，信号能到应用自己的处理函数。
+- `0014-store-barriers.patch`：只管写的屏障和 STLR 补上 SFENCE，写到显卡驱动映射的内存时顺序也有保证。
+- `0015-fp-environment.patch`：`FRINTX`、`FRINTI` 按应用设的舍入方式取整；优化翻译器不再漏掉浮点比较的“无效操作”标志。
+- `0016-signal-state.patch`：信号处理函数看到的条件标志放在 ARM 规定的位置，改了也会生效；返回后恢复应用的浮点舍入方式；修复处理信号时的两处死锁。
+- `0017-icache-clearing.patch`：`IC IVAU`（清指令缓存）由轻量翻译器直接翻译，只取消可能受影响的翻译，不再打断其他线程。
 
 ## 组件
 
