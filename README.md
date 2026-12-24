@@ -32,6 +32,16 @@ ModAVD 用的 [Digitalis](https://github.com/DigitalisX64) ARM64 转译层：让
 - `0015-fp-environment.patch`：`FRINTX`、`FRINTI` 按应用设的舍入方式取整；优化翻译器不再漏掉浮点比较的“无效操作”标志。
 - `0016-signal-state.patch`：信号处理函数看到的条件标志放在 ARM 规定的位置，改了也会生效；返回后恢复应用的浮点舍入方式；修复处理信号时的两处死锁。
 - `0017-icache-clearing.patch`：`IC IVAU`（清指令缓存）由轻量翻译器直接翻译，只取消可能受影响的翻译，不再打断其他线程。
+- `0018-peek-host-code.patch`：只查一个地址该跑哪段代码时，不再顺带给跳转表分配内存。
+- `0019-signal-fp-state.patch`：信号处理函数改了 FPCR 或 FPSR，返回后会生效；被打断的是 x86 代码时，只改处理函数动过的部分。
+- `0020-saturating-shift-qc.patch`：按寄存器移位的饱和指令（`SQSHL`、`UQRSHL` 等）补上饱和标志 FPSR.QC；优化翻译器支持这一族的向量移位，只有 64 位通道的饱和形式留在轻量翻译器。
+- `0021-saturating-add-2d.patch`：两个 64 位通道的饱和加减（`SQADD`、`UQSUB` 等）不再退回解释器，64 位的饱和加减也会置 FPSR.QC。
+- `0022-pairwise-min-max.patch`：轻量翻译器直接翻译向量的成对最大、最小值（`FMAXP`、`FMINP` 等），用到它们的循环因此能进优化翻译器；修正最大、最小值指令在清零模式下的结果和多置的“无效操作”标志。
+- `0023-pair-address-mask.patch`：优化翻译器翻译 LDP/STP 时只去一次地址标签。
+- `0024-multiply-without-accumulator.patch`：`MUL`、`SMULL`、`UMULL` 不再多加一次零。
+- `0025-subp.patch`：`SUBP`、`SUBPS`（不带标签的地址相减）直接翻译，不再退回解释器。
+- `0026-sha3-sha512.patch`：`EOR3`、`BCAX`、`RAX1`、`XAR` 和 `SHA512SU0`、`SHA512SU1` 直接翻译，不再退回解释器。
+- `0027-constant-folding.patch`：轻量翻译器把连续几条算常数的指令合成一次赋值；优化翻译器遇到目标固定的间接跳转时，直接跳过去。
 
 ## 组件
 

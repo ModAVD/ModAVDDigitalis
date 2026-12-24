@@ -1,0 +1,1141 @@
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86.json b/cpu_emulation/assembler/instructions/insn_def_x86.json
+index 189640596294f718587cffb4b5a2ce017c6cefcd..52fd40869a62b7c297b0340464f85d9d419f043c 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86.json
+@@ -477,6 +477,8 @@
+         "Cmpordsd": { "opcodes": [ "F2", "0F", "C2", "07" ] },
+         "Cmpunordsd": { "opcodes": [ "F2", "0F", "C2", "03" ] },
+         "Divsd": { "opcodes": [ "F2", "0F", "5E" ] },
++        "Maxsd": { "opcodes": [ "F2", "0F", "5F" ] },
++        "Minsd": { "opcodes": [ "F2", "0F", "5D" ] },
+         "Mulsd": { "opcodes": [ "F2", "0F", "59" ] },
+         "Subsd": { "opcodes": [ "F2", "0F", "5C" ] }
+       },
+@@ -497,6 +499,8 @@
+         "Cmpordss": { "opcodes": [ "F3", "0F", "C2", "07" ] },
+         "Cmpunordss": { "opcodes": [ "F3", "0F", "C2", "03" ] },
+         "Divss": { "opcodes": [ "F3", "0F", "5E" ] },
++        "Maxss": { "opcodes": [ "F3", "0F", "5F" ] },
++        "Minss": { "opcodes": [ "F3", "0F", "5D" ] },
+         "Mulss": { "opcodes": [ "F3", "0F", "59" ] },
+         "Subss": { "opcodes": [ "F3", "0F", "5C" ] }
+       },
+@@ -2931,6 +2935,8 @@
+         "Vcmpordsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "07" ], "type": "vex_rm_to_reg" },
+         "Vcmpunordsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "03" ], "type": "vex_rm_to_reg" },
+         "Vdivsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "5E" ], "type": "vex_rm_to_reg" },
++        "Vmaxsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "5F" ], "type": "vex_rm_to_reg" },
++        "Vminsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "5D" ], "type": "vex_rm_to_reg" },
+         "Vmulsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "59" ], "type": "vex_rm_to_reg" },
+         "Vsqrtsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "51" ], "type": "vex_rm_to_reg" },
+         "Vsubsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "5C" ], "type": "vex_rm_to_reg" }
+@@ -2957,6 +2963,8 @@
+         "Vcmpordss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "07" ], "type": "vex_rm_to_reg" },
+         "Vcmpunordss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "03" ], "type": "vex_rm_to_reg" },
+         "Vdivss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "5E" ], "type": "vex_rm_to_reg" },
++        "Vmaxss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "5F" ], "type": "vex_rm_to_reg" },
++        "Vminss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "5D" ], "type": "vex_rm_to_reg" },
+         "Vmulss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "59" ], "type": "vex_rm_to_reg" },
+         "Vsqrtss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "51" ], "type": "vex_rm_to_reg" },
+         "Vsubss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "5C" ], "type": "vex_rm_to_reg" }
+diff --git a/cpu_emulation/backend/x86_64/lir_instructions.json b/cpu_emulation/backend/x86_64/lir_instructions.json
+index d6199a2095d0b223f12d0cae42416bb5d1f068f8..a66efec7848ae7ae6da4fa71dafa48e00bc9e375 100644
+--- a/cpu_emulation/backend/x86_64/lir_instructions.json
++++ b/cpu_emulation/backend/x86_64/lir_instructions.json
+@@ -159,8 +159,12 @@
+         "MovdMemXRegInsns",
+         "MaxpdXRegXReg",
+         "MaxpsXRegXReg",
++        "MaxsdXRegXReg",
++        "MaxssXRegXReg",
+         "MinpdXRegXReg",
+         "MinpsXRegXReg",
++        "MinsdXRegXReg",
++        "MinssXRegXReg",
+         "MovdRegXReg",
+         "MovdqaMemXRegInsns",
+         "MovdqaXRegMemInsns",
+@@ -377,8 +381,12 @@
+         "VhaddpsXRegXRegXReg",
+         "VmaxpdXRegXRegXReg",
+         "VmaxpsXRegXRegXReg",
++        "VmaxsdXRegXRegXReg",
++        "VmaxssXRegXRegXReg",
+         "VminpdXRegXRegXReg",
+         "VminpsXRegXRegXReg",
++        "VminsdXRegXRegXReg",
++        "VminssXRegXRegXReg",
+         "VmulpdXRegXRegXReg",
+         "VmulpsXRegXRegXReg",
+         "VmulsdXRegXRegXReg",
+diff --git a/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves.cc b/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves.cc
+index 0271bd620dcf22cc439ba167fed8faf01e3b7496..7c7a203cb4d0a1edee492facec086830efe55502 100644
+--- a/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves.cc
++++ b/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves.cc
+@@ -88,6 +88,8 @@ SimdInsn GetSimdInsn(const berberis::MachineInsn* insn) {
+     case kMachineOpSubssXRegXReg:
+     case kMachineOpMulssXRegXReg:
+     case kMachineOpDivssXRegXReg:
++    case kMachineOpMaxssXRegXReg:
++    case kMachineOpMinssXRegXReg:
+     case kMachineOpCmpeqssXRegXReg:
+     case kMachineOpCmpunordssXRegXReg:
+     case kMachineOpVfmadd132ssXRegXRegXReg:
+@@ -107,6 +109,8 @@ SimdInsn GetSimdInsn(const berberis::MachineInsn* insn) {
+     case kMachineOpSubsdXRegXReg:
+     case kMachineOpMulsdXRegXReg:
+     case kMachineOpDivsdXRegXReg:
++    case kMachineOpMaxsdXRegXReg:
++    case kMachineOpMinsdXRegXReg:
+     case kMachineOpCmpeqsdXRegXReg:
+     case kMachineOpCmpunordsdXRegXReg:
+     case kMachineOpVfmadd132sdXRegXRegXReg:
+diff --git a/cpu_emulation/backend/x86_64/use_vex_three_operand_forms.cc b/cpu_emulation/backend/x86_64/use_vex_three_operand_forms.cc
+index 29b4788b893066ac8de7d13c363b39281a266d10..93bc207e98d1b3f8d99567cf6be2da7964327331 100644
+--- a/cpu_emulation/backend/x86_64/use_vex_three_operand_forms.cc
++++ b/cpu_emulation/backend/x86_64/use_vex_three_operand_forms.cc
+@@ -37,8 +37,12 @@ namespace {
+   REG_FORM(Subss, Vsubss) \
+   REG_FORM(Maxpd, Vmaxpd) \
+   REG_FORM(Maxps, Vmaxps) \
++  REG_FORM(Maxsd, Vmaxsd) \
++  REG_FORM(Maxss, Vmaxss) \
+   REG_FORM(Minpd, Vminpd) \
+   REG_FORM(Minps, Vminps) \
++  REG_FORM(Minsd, Vminsd) \
++  REG_FORM(Minss, Vminss) \
+   REG_FORM(Mulpd, Vmulpd) \
+   REG_FORM(Mulps, Vmulps) \
+   REG_FORM(Mulsd, Vmulsd) \
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index a7984ab2b005824b8b4f8a6f5ab3257faa29a049..c0ef5d97ca2028916031dd7affcef108541367b4 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -5814,12 +5814,11 @@ void HeavyOptimizerFrontend::FpDataProc2Lowering(const Decoder::FpDataProc2Args&
+   FpRegister src1 = GetVRegScalar(args.rn, is_double);
+   FpRegister src2 = GetVRegScalar(args.rm, is_double);
+ 
+-  // FMAX/FMIN/FMAXNM/FMINNM (0b0100..0b0111) run the packed sequence of
+-  // EmitNaNFreeFpMinMax on the scalar-loaded registers; only lane 0 is written
+-  // back by SetVRegScalar, so the upper lanes are irrelevant.
++  // FMAX/FMIN/FMAXNM/FMINNM (0b0100..0b0111), behind their NaN guard.
+   if (args.opcode >= 0b0100 && args.opcode <= 0b0111) {
+     const bool is_max = (args.opcode == 0b0100 || args.opcode == 0b0110);
+-    SetVRegScalar(args.rd, EmitNaNFreeFpMinMax(src1, src2, is_max, is_double), is_double);
++    FpRegister result = EmitNaNFreeFpMinMax(src1, src2, is_max, is_double, /*is_scalar=*/true);
++    SetVRegScalar(args.rd, result, is_double);
+     return;
+   }
+ 
+@@ -7293,14 +7292,22 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitSaturatingAddSub6
+ // The same for FP32/FP64 lanes that FpNaNGuardSources has found free of NaNs,
+ // where FMAX and FMAXNM are one operation. Only the +-0 tie is left: the two
+ // orders of the operands return the two zeros, and combine to the right sign.
++// The scalar form leaves out the other lanes, which may hold signalling NaNs
++// and would raise the invalid flag.
+ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitNaNFreeFpMinMax(FpRegister n,
+                                                                                FpRegister m,
+                                                                                bool is_max,
+-                                                                               bool is_double) {
++                                                                               bool is_double,
++                                                                               bool is_scalar) {
+   auto min_max = [&](FpRegister a, FpRegister b) -> MachineReg {
+-    MachineReg result = AllocTempSimdReg().machine_reg();
+-    GenRaw<x86_64::MovdqaXRegXReg>(result, a.machine_reg());
+-    if (is_max) {
++    MachineReg result = CopySimd(a).machine_reg();
++    if (is_scalar && is_max) {
++      is_double ? (void)GenRaw<x86_64::MaxsdXRegXReg>(result, b.machine_reg())
++                : (void)GenRaw<x86_64::MaxssXRegXReg>(result, b.machine_reg());
++    } else if (is_scalar) {
++      is_double ? (void)GenRaw<x86_64::MinsdXRegXReg>(result, b.machine_reg())
++                : (void)GenRaw<x86_64::MinssXRegXReg>(result, b.machine_reg());
++    } else if (is_max) {
+       is_double ? (void)GenRaw<x86_64::MaxpdXRegXReg>(result, b.machine_reg())
+                 : (void)GenRaw<x86_64::MaxpsXRegXReg>(result, b.machine_reg());
+     } else {
+@@ -7430,7 +7437,9 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitArmFpMinMax(FpReg
+ //     Handled in a self-contained pre-switch block (result register varies).
+ // Everything else (saturating, shifts, polynomial, FP, pairwise, widening,
+ // CMTST, etc.) bails to the lite translator/interpreter.
+-void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args) {
++void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args,
++                                                      FpRegister guarded_n,
++                                                      FpRegister guarded_m) {
+   if (!success()) {
+     return;
+   }
+@@ -7674,13 +7683,10 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+     const bool is_max = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxV ||
+                          args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxnmV);
+     const bool is_double = (args.size & 1);
+-    FpRegister xn = AllocTempSimdReg();
+-    FpRegister xm = AllocTempSimdReg();
+-    builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+-    builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
+-    FpRegister result = EmitNaNFreeFpMinMax(xn, xm, is_max, is_double);
+-    // Q=0 (.2S) zeroes Vd[127:64] via SetVRegFull's D-form merge.
+-    SetVRegFull(args.rd, result, args.q);
++    FpRegister result =
++        EmitNaNFreeFpMinMax(guarded_n, guarded_m, is_max, is_double, /*is_scalar=*/false);
++    // For .2S the upper half is that of the guarded sources, zero.
++    SetVRegFull(args.rd, result, /*q=*/true);
+     return;
+   }
+ 
+@@ -7843,8 +7849,8 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+     if (!args.is_fp16 && !is_add) {
+       // FP32/FP64, free of NaNs: gather the even and the odd elements of Vn:Vm.
+       const bool is_double = args.size & 1;
+-      FpRegister xn = GetVRegVector(args.rn, args.q);
+-      FpRegister xm = GetVRegVector(args.rm, args.q);
++      FpRegister xn = guarded_n;
++      FpRegister xm = guarded_m;
+       FpRegister evens = AllocTempSimdReg();
+       FpRegister odds = AllocTempSimdReg();
+       GenRaw<x86_64::MovdqaXRegXReg>(evens.machine_reg(), xn.machine_reg());
+@@ -7863,7 +7869,9 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+         GenRaw<x86_64::PshufdXRegXRegImm>(
+             odds.machine_reg(), evens.machine_reg(), static_cast<int8_t>(0b11'10'11'10));
+       }
+-      SetVRegFull(args.rd, EmitNaNFreeFpMinMax(evens, odds, is_max, is_double), args.q);
++      FpRegister result =
++          EmitNaNFreeFpMinMax(evens, odds, is_max, is_double, /*is_scalar=*/false);
++      SetVRegFull(args.rd, result, args.q);
+       return;
+     }
+     if (!args.is_fp16 || !host_platform::kHasF16C) {
+@@ -12035,11 +12043,11 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
+       // Step 1: fold lanes {2,3} into {0,1}. PSHUFD 0x4E swaps the 64-bit halves.
+       GenRaw<x86_64::PshufdXRegXRegImm>(
+           xt.machine_reg(), xn.machine_reg(), static_cast<int8_t>(0x4E));
+-      xn = EmitNaNFreeFpMinMax(xn, xt, is_max, /*is_double=*/false);
++      xn = EmitNaNFreeFpMinMax(xn, xt, is_max, /*is_double=*/false, /*is_scalar=*/false);
+       // Step 2: fold lane 1 into lane 0. PSHUFD 0xB1 swaps adjacent dwords.
+       GenRaw<x86_64::PshufdXRegXRegImm>(
+           xt.machine_reg(), xn.machine_reg(), static_cast<int8_t>(0xB1));
+-      xn = EmitNaNFreeFpMinMax(xn, xt, is_max, /*is_double=*/false);
++      xn = EmitNaNFreeFpMinMax(xn, xt, is_max, /*is_double=*/false, /*is_scalar=*/false);
+       // Keep only the low 32-bit result lane; zero the upper 96 bits.
+       GenRaw<x86_64::PslldqXRegImm>(xn.machine_reg(), int8_t{12});
+       GenRaw<x86_64::PsrldqXRegImm>(xn.machine_reg(), int8_t{12});
+@@ -14122,7 +14130,7 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpPairwiseMinMaxF
+   return corr;
+ }
+ 
+-void HeavyOptimizerFrontend::AdvSimdScalarPairwiseLowering(const Decoder::AdvSimdScalarPairwiseArgs& args) {
++void HeavyOptimizerFrontend::AdvSimdScalarPairwise(const Decoder::AdvSimdScalarPairwiseArgs& args) {
+   if (!success()) {
+     return;
+   }
+@@ -14196,7 +14204,8 @@ void HeavyOptimizerFrontend::AdvSimdScalarPairwiseLowering(const Decoder::AdvSim
+     }
+   } else {
+     // FMAXP/FMINP/FMAXNMP/FMINNMP scalar, on lane 0.
+-    result = EmitNaNFreeFpMinMax(xa, xb, is_fmax_family, is_double);
++    EmitScalarNaNGuard(xa, xb, is_double);
++    result = EmitNaNFreeFpMinMax(xa, xb, is_fmax_family, is_double, /*is_scalar=*/true);
+   }
+   SetVRegScalar(args.rd, result, is_double);
+ }
+@@ -17366,38 +17375,37 @@ Register HeavyOptimizerFrontend::TestNaNMask(SimdReg nan_mask, int bytes) {
+   return std::get<0>(Gen<x86_64::TestqRegReg>(low, low));
+ }
+ 
+-void HeavyOptimizerFrontend::FpNaNGuardSources(uint8_t rn,
+-                                               uint8_t rm,
+-                                               bool is_double,
+-                                               int lanes) {
++std::pair<HeavyOptimizerFrontend::FpRegister, HeavyOptimizerFrontend::FpRegister>
++HeavyOptimizerFrontend::FpNaNGuardSources(uint8_t rn, uint8_t rm, bool is_double, int lanes) {
+   if (!success()) {
+-    return;
++    return {no_fp_register, no_fp_register};
+   }
+-  // One comparison is unordered if either operand is a NaN.
+-  auto nan = x86_64::Assembler::Condition::kNotZero;
+-  Register flags;
+   if (lanes == 1) {
+-    MachineReg n = GetVRegScalar(rn, is_double).machine_reg();
+-    MachineReg m = rm == rn ? n : GetVRegScalar(rm, is_double).machine_reg();
+-    flags = is_double ? std::get<0>(Gen<x86_64::UcomisdXRegXReg>(n, m))
+-                      : std::get<0>(Gen<x86_64::UcomissXRegXReg>(n, m));
+-    nan = x86_64::Assembler::Condition::kParityEven;
++    FpRegister n = GetVRegScalar(rn, is_double);
++    FpRegister m = rm == rn ? n : GetVRegScalar(rm, is_double);
++    EmitScalarNaNGuard(n, m, is_double);
++    return {n, m};
++  }
++  // An inactive lane must not raise the invalid flag for a signalling NaN.
++  const int bytes = lanes * (is_double ? 8 : 4);
++  FpRegister n = GetVRegVector(rn, /*q=*/bytes == 16);
++  FpRegister m = rm == rn ? n : GetVRegVector(rm, /*q=*/bytes == 16);
++  // One comparison is unordered if either operand is a NaN.
++  FpRegister mask = CopySimd(n);
++  if (is_double) {
++    GenRaw<x86_64::CmpunordpdXRegXReg>(mask.machine_reg(), m.machine_reg());
+   } else {
+-    FpRegister n = AllocTempSimdReg();
+-    builder_.GenGetSimd<16>(n.machine_reg(), GetVRegOffset(rn));
+-    FpRegister m = n;
+-    if (rm != rn) {
+-      m = AllocTempSimdReg();
+-      builder_.GenGetSimd<16>(m.machine_reg(), GetVRegOffset(rm));
+-    }
+-    if (is_double) {
+-      GenRaw<x86_64::CmpunordpdXRegXReg>(n.machine_reg(), m.machine_reg());
+-    } else {
+-      GenRaw<x86_64::CmpunordpsXRegXReg>(n.machine_reg(), m.machine_reg());
+-    }
+-    flags = TestNaNMask(n, lanes * (is_double ? 8 : 4));
++    GenRaw<x86_64::CmpunordpsXRegXReg>(mask.machine_reg(), m.machine_reg());
+   }
+-  EmitInterpretExit(nan, flags);
++  EmitInterpretExit(x86_64::Assembler::Condition::kNotZero, TestNaNMask(mask, bytes));
++  return {n, m};
++}
++
++void HeavyOptimizerFrontend::EmitScalarNaNGuard(FpRegister n, FpRegister m, bool is_double) {
++  Register flags =
++      is_double ? std::get<0>(Gen<x86_64::UcomisdXRegXReg>(n.machine_reg(), m.machine_reg()))
++                : std::get<0>(Gen<x86_64::UcomissXRegXReg>(n.machine_reg(), m.machine_reg()));
++  EmitInterpretExit(x86_64::Assembler::Condition::kParityEven, flags);
+ }
+ 
+ void HeavyOptimizerFrontend::EmitInterpretExit(x86_64::Assembler::Condition cond, Register flags) {
+@@ -17589,11 +17597,13 @@ void HeavyOptimizerFrontend::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArg
+   const bool min_max = op == O::kFmaxV || op == O::kFminV || op == O::kFmaxnmV ||
+                        op == O::kFminnmV || op == O::kFmaxpV || op == O::kFminpV ||
+                        op == O::kFmaxnmpV || op == O::kFminnmpV;
++  FpRegister n = no_fp_register, m = no_fp_register;
+   if (min_max && !args.is_fp16) {
+     const bool is_double = args.size & 1;
+-    FpNaNGuardSources(args.rn, args.rm, is_double, FpLanes(args.q, is_double));
++    std::tie(n, m) =
++        FpNaNGuardSources(args.rn, args.rm, is_double, FpLanes(args.q, is_double));
+   }
+-  AdvSimdThreeSameLowering(args);
++  AdvSimdThreeSameLowering(args, n, m);
+ }
+ 
+ void HeavyOptimizerFrontend::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& args) {
+@@ -17606,13 +17616,4 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscA
+   AdvSimdTwoRegMiscLowering(args);
+ }
+ 
+-void HeavyOptimizerFrontend::AdvSimdScalarPairwise(const Decoder::AdvSimdScalarPairwiseArgs& args) {
+-  using O = Decoder::AdvSimdScalarPairwiseOpcode;
+-  if (args.opcode == O::kAddp || args.opcode == O::kFaddpScalar || args.is_fp16) {
+-    return AdvSimdScalarPairwiseLowering(args);
+-  }
+-  FpNaNGuardSources(args.rn, args.rn, args.size & 1, 2);
+-  AdvSimdScalarPairwiseLowering(args);
+-}
+-
+ }  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 3baaea8ab5c8ad5c02d5ed651634665d71352749..ace0ed5a19bb8366882a130eb712094988282d94 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -566,7 +566,10 @@ class HeavyOptimizerFrontend {
+   void AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args);
+ 
+   void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args);
+-  void AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args);
++  // guarded_n and guarded_m are the sources of a minimum or maximum behind the NaN guard.
++  void AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args,
++                                FpRegister guarded_n,
++                                FpRegister guarded_m);
+ 
+   void AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArgs& args);
+ 
+@@ -580,7 +583,6 @@ class HeavyOptimizerFrontend {
+   void AdvSimdScalarThreeSame(const Decoder::AdvSimdScalarThreeSameArgs& args);
+ 
+   void AdvSimdScalarPairwise(const Decoder::AdvSimdScalarPairwiseArgs& args);
+-  void AdvSimdScalarPairwiseLowering(const Decoder::AdvSimdScalarPairwiseArgs& args);
+ 
+   void AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArgs& args);
+ 
+@@ -964,11 +966,20 @@ class HeavyOptimizerFrontend {
+                                                   bool is_add,
+                                                   bool is_signed);
+ 
+-  // EmitArmFpMinMax on lanes without NaNs, for all four instructions. Keeps n and m.
++  // Unlike MOVDQA, the backend merges this copy into the AVX form of the operation on it.
++  [[nodiscard]] FpRegister CopySimd(FpRegister src) {
++    FpRegister res = AllocTempSimdReg();
++    builder_.Gen<berberis::Copy>(
++        res.machine_reg(), src.machine_reg(), kMeta<&x86_64::kXmmReg>);
++    return res;
++  }
++
++  // EmitArmFpMinMax on lanes (or lane 0) without NaNs, for all four instructions. Keeps n and m.
+   [[nodiscard]] FpRegister EmitNaNFreeFpMinMax(FpRegister n,
+                                                FpRegister m,
+                                                bool is_max,
+-                                               bool is_double);
++                                               bool is_double,
++                                               bool is_scalar);
+ 
+   // Widen the FP16 lanes of the 16-byte guest V slot at `voff` to FP32 for a heavy
+   // vector FP16 op. The low 4 halves (lanes 0..3) land as 4 FP32 in `*lo`; for q (.8H)
+@@ -1245,7 +1256,12 @@ class HeavyOptimizerFrontend {
+   // NaN guards: FMAX/FMIN-family instructions with a NaN source leave the region for the
+   // interpreter (Jump kind kInterpret); results of an operation on n and m holding x86's negative
+   // default NaN get Arm's positive one. Lite's FpNaNGuardSources/FpNaNGuardResult say more.
+-  void FpNaNGuardSources(uint8_t rn, uint8_t rm, bool is_double, int lanes);
++  // Returns the sources, of a vector with zeros in the inactive lanes.
++  std::pair<FpRegister, FpRegister> FpNaNGuardSources(uint8_t rn,
++                                                      uint8_t rm,
++                                                      bool is_double,
++                                                      int lanes);
++  void EmitScalarNaNGuard(FpRegister n, FpRegister m, bool is_double);
+   // Leaves the region if cond holds: the interpreter runs the current instruction.
+   void EmitInterpretExit(x86_64::Assembler::Condition cond, Register flags);
+   void EmitDefaultNaNFix(FpRegister value,
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+index 6902587eb6dc83028d5a5669ae3228f3af8607c4..b1a694db783d1dc3d335fddf78a5ba330c921bdc 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+@@ -56,11 +56,14 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <xmmintrin.h>
++
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ 
++#include <iterator>
+ #include <string>
+ #include <vector>
+ 
+@@ -2430,6 +2433,69 @@ TEST_F(Arm64HeavyDifferentialFuzz, SaturatingAddSub) {
+   if (host_platform::kHasSSE4_2) EXPECT_EQ(compared, kIters);
+ }
+ 
++// Minimum and maximum of all shapes, also under FPCR.FZ. The lanes that do not count hold
++// signalling NaNs, which must not raise the invalid flag. In half of the runs the operands are
++// already in host registers.
++TEST_F(Arm64HeavyDifferentialFuzz, FpMinMax) {
++  struct Form {
++    uint32_t insn;  // FMAX, FMAXP or FMAXV of V1 and V2
++    int lanes;
++    bool is_double;
++  };
++  static constexpr Form kForms[] = {
++      {0x1E224820, 1, false}, {0x1E624820, 1, true},                           // S, D
++      {0x0E22F420, 2, false}, {0x4E22F420, 4, false}, {0x4E62F420, 2, true},   // .2S, .4S, .2D
++      {0x2E22F420, 2, false}, {0x6E22F420, 4, false}, {0x6E62F420, 2, true},   // pairwise
++      {0x7E30F820, 2, false}, {0x7E70F820, 2, true},  {0x6E30F820, 4, false},  // to S, D, S
++  };
++  static constexpr uint32_t kSingles[] = {0, 1u << 31, 1, 0x80000001, 0x007fffff, 0x807fffff,
++                                          0x00800000, 0x3f800000, 0xc0200000, 0x7f800000,
++                                          0xff800000};
++  static constexpr uint64_t kDoubles[] = {0, 1ULL << 63, 1, 0x8000000000000001,
++                                          0x000fffffffffffff, 0x800fffffffffffff,
++                                          0x0010000000000000, 0x3ff0000000000000,
++                                          0xc004000000000000, 0x7ff0000000000000,
++                                          0xfff0000000000000};
++  Seed(0x3142A5ULL);
++  const int kIters = 20000 * FuzzScale();
++  for (int iter = 0; iter < kIters; iter++) {
++    const Form& form = kForms[Rnd() % std::size(kForms)];
++    uint32_t insn = form.insn | Rnd() % 3;  // Vd is V0, V1 or V2.
++    const bool is_min = Rnd() % 2, is_nm = Rnd() % 2;
++    if (form.lanes == 1) {
++      insn |= is_min << 12 | is_nm << 13;
++    } else {
++      insn = (insn | is_min << 23) ^ (is_nm ? 0x3000 : 0);
++    }
++    const uint32_t code[] = {0x4EA31C61, 0x4EA41C82, insn};  // V1 = V3, V2 = V4
++    const int first = Rnd() % 2 * 2;
++
++    InitState in = RandomInit();
++    for (int reg = 0; reg < 2; reg++) {
++      unsigned __int128 v = 0;
++      for (int lane = form.is_double ? 1 : 3; lane >= 0; lane--) {
++        const bool counts = lane < form.lanes;
++        if (form.is_double) {
++          v = v << 64 | (counts ? kDoubles[Rnd() % std::size(kDoubles)] : 0x7ff0000000000001);
++        } else {
++          v = v << 32 | (counts ? kSingles[Rnd() % std::size(kSingles)] : 0x7f800001);
++        }
++      }
++      in.v[1 + reg] = in.v[3 + reg] = v;
++    }
++    const uint32_t fpcr = Rnd() % 2 << 24;  // FZ
++    const unsigned saved = _mm_getcsr();
++    state_.cpu.cached_fpcr = fpcr;
++    _mm_setcsr(HostMxcsrWithGuestFpcr(_MM_MASK_MASK, fpcr));
++    std::string desc;
++    Result r = RunDifferential(code + first, 3 - first, in, /*compare_fpsr=*/false, &desc);
++    const unsigned invalid = _mm_getcsr() & _MM_EXCEPT_INVALID;
++    _mm_setcsr(saved);
++    ASSERT_EQ(r, kMatch) << "iter " << iter << " fpcr " << fpcr << " " << desc;
++    ASSERT_EQ(invalid, 0u) << RegionStr(code + first, 3 - first);
++  }
++}
++
+ 
+ // SSHL / USHL (vector, .2S/.4S/.2D) against the interpreter.
+ //
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 3ebd59f6eb7e84757558ef5f9fa27af1b42abae7..e4144a335e786d8c3142a736f1eb9752e3a49113 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -10393,9 +10393,24 @@ class Interpreter {
+   //   - FMAXNM/FMINNM: single NaN input -> the other (non-NaN) operand;
+   //                    both-NaN input -> default NaN.
+   // The +0/-0 disambiguation is the same in both families.
++  //
++  // Under FPCR.FZ a denormal operand is a zero, also as the result.
++  template <typename FpType>
++  FpType FpFlushInput(FpType x) const {
++    using U = FpBitsOf<FpType>;
++    constexpr U kExp = (sizeof(FpType) == 4 ? U{0xff} : U{0x7ff})
++                       << (std::numeric_limits<FpType>::digits - 1);
++    constexpr U kSign = U{1} << (sizeof(FpType) * 8 - 1);
++    const U u = std::bit_cast<U>(x);
++    if (!(state_->cpu.cached_fpcr & (1u << 24)) || (u & kExp)) return x;
++    return std::bit_cast<FpType>(u & kSign);
++  }
++
+   template <typename FpType>
+   FpType FmaxScalar(FpType a, FpType b) {
+     if (std::isnan(a) || std::isnan(b)) return FpProcessNaNs({a, b});
++    a = FpFlushInput(a);
++    b = FpFlushInput(b);
+     if (a == FpType{0} && b == FpType{0}) {
+       return std::signbit(a) ? b : a;
+     }
+@@ -10405,6 +10420,8 @@ class Interpreter {
+   template <typename FpType>
+   FpType FminScalar(FpType a, FpType b) {
+     if (std::isnan(a) || std::isnan(b)) return FpProcessNaNs({a, b});
++    a = FpFlushInput(a);
++    b = FpFlushInput(b);
+     if (a == FpType{0} && b == FpType{0}) {
+       return std::signbit(a) ? a : b;
+     }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index cd192d2cd0c2adcff6da1a2bcf9bbfb8c43ff644..3598e5ac65948b87921f3d39495a22fd2da87dfc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -35,6 +35,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/platform.h"
+@@ -51222,6 +51223,178 @@ TEST_F(Arm64LiteTranslateRegionTest, FrsqrteMatchesArmPseudocode) {
+   }
+ }
+ 
++// Minimum and maximum, lane by lane and pairwise, of all shapes against the interpreter, with the
++// rounding, flush and NaN modes of FPCR, aliased operands, and signalling NaNs in the inactive
++// lanes, which must not count. Instructions with a NaN source, and no others, are left to the
++// interpreter.
++TEST_F(Arm64LiteTranslateRegionTest, FpMinMaxVsInterpreter) {
++  constexpr uint32_t kBases[] = {
++      0x0E20F400, 0x0EA0F400, 0x0E20C400, 0x0EA0C400,   // FMAX, FMIN, FMAXNM, FMINNM
++      0x2E20F400, 0x2EA0F400, 0x2E20C400, 0x2EA0C400,   // the same pairwise
++      0x7E30F800, 0x7EB0F800, 0x7E30C800, 0x7EB0C800};  // and scalar pairwise
++  constexpr uint32_t kShapes[] = {0, 1u << 30, 1u << 30 | 1u << 22};  // .2S, .4S, .2D
++  constexpr size_t kValues = 13, kFirstNaN = 11;  // coprime to the lanes: any pair is met
++  constexpr uint32_t kSingles[kValues] = {
++      0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x807fffff, 0x00800000, 0x3f800000, 0xc0200000,
++      0x7f800000, 0xff800000, 0x7fc01234, 0xff800123};
++  constexpr uint64_t kDoubles[kValues] = {
++      0, 1ULL << 63, 1, 0x8000000000000001, 0x000fffffffffffff, 0x800fffffffffffff,
++      0x0010000000000000, 0x3ff0000000000000, 0xc004000000000000, 0x7ff0000000000000,
++      0xfff0000000000000, 0x7ff8000000001234, 0xfff0000000000123};
++  constexpr uint32_t kFz = 1u << 24, kDn = 1u << 25, kIdc = 1u << 7;
++  struct RestoreMxcsr {
++    unsigned saved;
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore{_mm_getcsr()};
++  for (uint32_t base : kBases) {
++    const bool is_scalar = base >> 28 == 7;
++    for (uint32_t shape : kShapes) {
++      if (is_scalar && shape == 1u << 30) continue;
++      const bool is_double = shape & 1u << 22;
++      const size_t active = shape == 0 ? 2 : is_double ? 2 : 4;
++      for (uint32_t rd : {0u, 1u, 2u}) {
++        for (uint32_t rm : {1u, 2u}) {
++          if (is_scalar && rm == 2) continue;  // The two lanes of Vn, .2S or .2D, are the sources.
++          const uint32_t code[] = {base | shape | (is_scalar ? 0 : rm << 16) | 1u << 5 | rd};
++          const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++          MachineCode generated;
++          // Return to the test instead of running the interpreter.
++          const HostCodeAddr saved_entry = kEntryInterpret;
++          kEntryInterpret = kEntryExitGeneratedCode;
++          auto [success, stop_pc] = TryLiteTranslateRegion(
++              start, &generated, LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++          kEntryInterpret = saved_entry;
++          ASSERT_TRUE(success);
++          ASSERT_EQ(stop_pc, end) << std::hex << code[0];
++          TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++          auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
++          for (uint32_t fpcr : {0u, kFz, kDn, kFz | kDn, 3u << 22}) {
++            for (size_t i = 0; i < kValues * kValues; i++) {
++              // Lane k of Vn, then of Vm: neighbours are any pair of values.
++              auto index = [&](size_t k) { return (i % kValues + k * (i / kValues)) % kValues; };
++              __uint128_t v[2] = {};
++              bool has_nan = false;
++              for (size_t reg = 0; reg < 2; reg++) {
++                for (size_t lane = 0; lane < (is_double ? 2 : 4); lane++) {
++                  const size_t k = index(reg * active + lane);
++                  const uint64_t bits = is_double ? kDoubles[k] : kSingles[k];
++                  v[reg] |= __uint128_t{lane < active ? bits : 0x7f800001}
++                            << (lane * (is_double ? 64 : 32));
++                  has_nan |= lane < active && k >= kFirstNaN && (reg == 0 || rm == 2);
++                }
++              }
++              auto prepare = [&] {
++                _mm_setcsr(0x1f80);
++                state_.cpu.x[0] = fpcr;
++                Interpret(0xd51b4400);  // msr fpcr, x0
++                state_.cpu.emulated_fpsr = 1u << 27;
++                state_.cpu.v[0] = ~__uint128_t{0};
++                state_.cpu.v[1] = v[0];
++                state_.cpu.v[2] = v[1];
++              };
++              SCOPED_TRACE(::testing::Message() << std::hex << code[0] << " fpcr " << fpcr
++                                                << " case " << i);
++              prepare();
++              Interpret(code[0]);
++              const __uint128_t expected = state_.cpu.v[rd];
++              Interpret(0xd53b4420);  // mrs x0, fpsr
++              const uint64_t expected_fpsr = state_.cpu.x[0];
++              prepare();
++              state_.cpu.insn_addr = start;
++              TestingRunGeneratedCode(&state_, host, end);
++              ASSERT_EQ(state_.cpu.insn_addr, has_nan ? start : end);
++              if (has_nan) continue;
++              EXPECT_TRUE(state_.cpu.v[rd] == expected);
++              Interpret(0xd53b4420);
++              // Flushed inputs do not set FPSR.IDC in translated code.
++              const uint64_t ignored = fpcr & kFz ? kIdc : 0;
++              EXPECT_EQ(state_.cpu.x[0] | ignored, expected_fpsr | ignored);
++            }
++          }
++        }
++      }
++    }
++  }
++}
++
++// The NaN guard clobbers host flags, so the lazy NZCV must spill the
++// preceding real CMP before it, including on a NaN interpreter recovery.
++TEST_F(Arm64LiteTranslateRegionTest, FpPairwise2SPreservesAdjacentNzcv) {
++  constexpr uint32_t code[] = {
++      0xf100007f,  // cmp x3, #0
++      0x2ea2f420,  // fminp v0.2s, v1.2s, v2.2s
++      0x9a8700c5,  // csel x5, x6, x7, eq
++  };
++  const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++  struct RestoreMxcsr {
++    unsigned saved;
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore{_mm_getcsr()};
++  for (bool mapping : {false, true}) {
++    MachineCode generated;
++    {
++      // On recovery, return the generated state to this raw-state fixture.
++      // Dispatching a stack-local continuation as guest executable code
++      // would violate the runtime's GuestThread/GuestMapShadow contract.
++      const HostCodeAddr saved_entry = kEntryInterpret;
++      struct RestoreEntry {
++        HostCodeAddr saved;
++        ~RestoreEntry() { kEntryInterpret = saved; }
++      } restore_entry{saved_entry};
++      kEntryInterpret = kEntryExitGeneratedCode;
++      auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
++          LiteTranslateParams{.end_pc = end, .allow_dispatch = false,
++                              .enable_reg_mapping = mapping});
++      ASSERT_TRUE(success);
++      ASSERT_EQ(stop_pc, end);
++    }
++    TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++    auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
++    for (uint64_t x : {0ull, 1ull, ~0ull}) {
++      for (uint32_t v : {0x3f800000u, 1u, 0x7fc01234u, 0x7f800001u}) {
++        auto prepare = [&] {
++          _mm_setcsr(0x1f80);
++          state_.cpu.cached_fpcr = 0;
++          state_.cpu.emulated_fpsr = 0;
++          state_.cpu.x[3] = x;
++          state_.cpu.x[6] = 0x1234;
++          state_.cpu.x[7] = 0x5678;
++          state_.cpu.v[1] = (__uint128_t{0x7f8000017f800001ULL} << 64) |
++                            (uint64_t{0x3f800000} << 32) | v;
++          state_.cpu.v[2] = uint64_t{0xbf800000} << 32;
++        };
++        prepare();
++        for (auto insn : code) Interpret(insn);
++        const auto expected_v = state_.cpu.v[0];
++        const auto expected_flags = state_.cpu.flags;
++        const auto expected_x5 = state_.cpu.x[5];
++        Interpret(0xd53b4420);  // mrs x0, fpsr
++        const auto expected_fpsr = state_.cpu.x[0];
++        prepare();
++        state_.cpu.insn_addr = start;
++        TestingRunGeneratedCode(&state_, host, end);
++        const bool fallback = (v & 0x7fffffffu) > 0x7f800000u;
++        ASSERT_EQ(state_.cpu.insn_addr, fallback ? start + 4 : end);
++        if (fallback) {
++          // The generated CMP must have spilled NZCV before the guard.
++          EXPECT_EQ(state_.cpu.flags, expected_flags);
++          EXPECT_EQ(state_.cpu.x[3], x);
++          InterpretInsn(&state_);
++          ASSERT_EQ(state_.cpu.insn_addr, start + 8);
++          InterpretInsn(&state_);
++        }
++        ASSERT_EQ(state_.cpu.insn_addr, end);
++        TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++        EXPECT_TRUE(state_.cpu.v[0] == expected_v);
++        EXPECT_EQ(state_.cpu.x[5], expected_x5);
++        EXPECT_EQ(state_.cpu.flags, expected_flags);
++        Interpret(0xd53b4420);
++        EXPECT_EQ(state_.cpu.x[0], expected_fpsr);
++      }
++    }
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 145415020a5455482df00ab37d8934102fd7d53d..c9595b32c1d2c49cc9608a0903f423766ceba2fb 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -502,24 +502,18 @@ void LiteTranslator::EmitRecoveryExits() {
+   fma_slow_paths_.clear();
+ }
+ 
+-void LiteTranslator::FpNaNGuardSources(std::initializer_list<uint8_t> srcs,
+-                                       bool is_double,
+-                                       int lanes) {
++void LiteTranslator::FpNaNGuardSources(uint8_t rn, uint8_t rm, bool is_double, int lanes) {
+   SimdRegister any = AllocTempSimdReg();
+   SimdRegister x = AllocTempSimdReg();
+   Register mask = AllocTempReg();
+   if (!success()) return;
+-  bool first = true;
+-  for (uint8_t src : srcs) {
+-    SimdRegister dst = first ? any : x;
+-    LoadVReg(dst, src);
+-    if (is_double) {
+-      as_.Cmpunordpd(dst, dst);
+-    } else {
+-      as_.Cmpunordps(dst, dst);
+-    }
+-    if (!first) as_.Por(any, x);
+-    first = false;
++  // One comparison finds the NaNs of both sources. An inactive lane must not
++  // raise the invalid flag for a signalling NaN.
++  LoadFpBinary(any, x, rn, rm, lanes * (is_double ? 8 : 4));
++  if (is_double) {
++    as_.Cmpunordpd(any, x);
++  } else {
++    as_.Cmpunordps(any, x);
+   }
+   if (is_double) {
+     as_.Movmskpd(mask, any);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 997f328d574c873673efc0f3dfc6aa26472d71dd..df7ed244e650064f4c1c742aaa566afb8bb88ad9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -225,7 +225,7 @@ class LiteTranslator {
+   // Not covered (the interpreter is exact; a check after every FADD/FMUL/FMADD cost matmul 25%
+   // in two-gear): the sign of NaNs FADD/FSUB/FMUL/FMA make (Inf-Inf, 0*Inf), FPCR.DN and the
+   // signalling-before-quiet order of two NaN sources in arithmetic. FP16 is not guarded.
+-  void FpNaNGuardSources(std::initializer_list<uint8_t> srcs, bool is_double, int lanes);
++  void FpNaNGuardSources(uint8_t rn, uint8_t rm, bool is_double, int lanes);
+   void FpNaNGuardResult(uint8_t rd, bool is_double);
+ 
+   // FP exception flags stay in MXCSR, whose flags are as sticky as those of
+@@ -247,7 +247,7 @@ class LiteTranslator {
+   void FpDataProc2(const Decoder::FpDataProc2Args& args) {
+     if (args.ftype > 0b01) return FpDataProc2Lowering(args);
+     if (args.opcode >= 0b0100 && args.opcode <= 0b0111) {  // FMAX, FMIN, FMAXNM, FMINNM
+-      FpNaNGuardSources({args.rn, args.rm}, args.ftype == 0b01, 1);
++      FpNaNGuardSources(args.rn, args.rm, args.ftype == 0b01, 1);
+     }
+     FpDataProc2Lowering(args);
+     if (args.opcode == 0b0001) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FDIV
+@@ -260,7 +260,7 @@ class LiteTranslator {
+                          op == O::kFmaxnmpV || op == O::kFminnmpV;
+     if (args.is_fp16 || (!min_max && op != O::kFdivV)) return AdvSimdThreeSameLowering(args);
+     const bool is_double = args.size & 1;
+-    if (min_max) FpNaNGuardSources({args.rn, args.rm}, is_double, FpLanes(args.q, is_double));
++    if (min_max) FpNaNGuardSources(args.rn, args.rm, is_double, FpLanes(args.q, is_double));
+     AdvSimdThreeSameLowering(args);
+     if (op == O::kFdivV) FpNaNGuardResult(args.rd, is_double);
+   }
+@@ -268,7 +268,7 @@ class LiteTranslator {
+     using O = Decoder::AdvSimdTwoRegMiscOpcode;
+     const bool across_min_max = args.opcode == O::kFmaxv || args.opcode == O::kFminv ||
+                                args.opcode == O::kFmaxnmv || args.opcode == O::kFminnmv;
+-    if (across_min_max && !args.is_fp16) FpNaNGuardSources({args.rn}, /*is_double=*/false, 4);  // .4S
++    if (across_min_max && !args.is_fp16) FpNaNGuardSources(args.rn, args.rn, /*is_double=*/false, 4);  // .4S
+     AdvSimdTwoRegMiscLowering(args);
+     if (args.opcode == O::kFsqrtV && !args.is_fp16) FpNaNGuardResult(args.rd, args.size & 1);
+   }
+@@ -277,7 +277,7 @@ class LiteTranslator {
+     if (args.opcode == O::kAddp || args.opcode == O::kFaddpScalar || args.is_fp16) {
+       return AdvSimdScalarPairwiseLowering(args);
+     }
+-    FpNaNGuardSources({args.rn}, args.size & 1, 2);
++    FpNaNGuardSources(args.rn, args.rn, args.size & 1, 2);
+     AdvSimdScalarPairwiseLowering(args);
+   }
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+index 0860d6794e6bc06489c66b871c5bcc452b487fc4..8a043262314d0323af1c07c3d77c7d966ddcbdec 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+@@ -459,15 +459,45 @@
+     StoreFpResult(args.rd, xmm_val, bytes);
+   }
+ 
+-  // ARM FMAX/FMIN/FMAXNM/FMINNM on every FP32 (or FP64) lane of `xn` and `xm`,
+-  // leaving the result in `xn` (`xm` is clobbered). Returns false when a
+-  // temporary register is unavailable (success() is then false). Shared by
+-  // the vector, scalar and FP16 forms.
++  // ARM FMAX/FMIN/FMAXNM/FMINNM on every FP32 (or FP64) lane of `n` and `m`,
++  // none of them a NaN, leaving the result in `n` (`t` is clobbered). x86
++  // returns the second operand for zeros of either sign, so do it both ways
++  // round: Arm's maximum is +0 if any of them is, its minimum -0 if any is.
++  void EmitNaNFreeFpMinMax(SimdRegister n,
++                           SimdRegister m,
++                           SimdRegister t,
++                           bool is_max,
++                           bool is_double) {
++    as_.Movdqa(t, m);
++    if (is_max) {
++      if (is_double) {
++        as_.Maxpd(t, n);
++        as_.Maxpd(n, m);
++      } else {
++        as_.Maxps(t, n);
++        as_.Maxps(n, m);
++      }
++      as_.Pand(n, t);
++    } else {
++      if (is_double) {
++        as_.Minpd(t, n);
++        as_.Minpd(n, m);
++      } else {
++        as_.Minps(t, n);
++        as_.Minps(n, m);
++      }
++      as_.Por(n, t);
++    }
++  }
++
++  // ARM FMAX/FMIN/FMAXNM/FMINNM on every FP32 lane of `xn` and `xm`, leaving
++  // the result in `xn` (`xm` is clobbered). Returns false when a
++  // temporary register is unavailable (success() is then false). Only
++  // for the scalar FP16 forms, which are not behind the NaN guard.
+   bool EmitArmFpMinMax(SimdRegister xn,
+                        SimdRegister xm,
+                        bool is_max,
+-                       bool is_nm,
+-                       bool is_double) {
++                       bool is_nm) {
+     // ARM FMAX/FMAXNM are computed as -FMIN(-a,-b). x86 MAXPS/MINPS return
+     // the SECOND source on a +-0 tie (OR-of-signs), which is correct only
+     // for FMIN (most-negative). Negating inputs+output makes FMAX reuse the
+@@ -479,17 +509,16 @@
+       sign_mask = AllocTempSimdReg();
+       if (sign_mask == no_simd_register) { success_ = false; return false; }
+       as_.Pcmpeqd(sign_mask, sign_mask);
+-      if (is_double) as_.Psllq(sign_mask, static_cast<int8_t>(63));
+-      else as_.Pslld(sign_mask, static_cast<int8_t>(31));
++      as_.Pslld(sign_mask, static_cast<int8_t>(31));
+       as_.Pxor(xn, sign_mask);
+       as_.Pxor(xm, sign_mask);
+     }
+     auto cmpunord = [&](SimdRegister dst, SimdRegister src) {
+-      if (is_double) as_.Cmpunordpd(dst, src); else as_.Cmpunordps(dst, src);
++      as_.Cmpunordps(dst, src);
+     };
+     // Always FMIN now (FMAX reaches here with negated operands).
+     auto minmax = [&](SimdRegister dst, SimdRegister src) {
+-      if (is_double) as_.Minpd(dst, src); else as_.Minps(dst, src);
++      as_.Minps(dst, src);
+     };
+     if (!is_nm) {
+       // FMAX / FMIN — NaN-propagating: minab|minba|OR.
+@@ -595,22 +624,23 @@
+         if (is_double) as_.Subsd(xmm_n, xmm_m);
+         else as_.Subss(xmm_n, xmm_m);
+         break;
+-      // scalar FMAX / FMIN / FMAXNM / FMINNM run the packed sequence of
+-      // EmitArmFpMinMax (the SS/SD scalar MAX/MIN mnemonics are not exposed
+-      // in the Berberis x86 assembler). Both inputs have +0 in every
+-      // unused lane, so min/max preserves +0 there, including for H.
+-      case 0b0100:  // FMAX
+-      case 0b0101:  // FMIN
+-      case 0b0110:  // FMAXNM
+-      case 0b0111:  // FMINNM
+-        if (!EmitArmFpMinMax(xmm_n,
+-                             xmm_m,
+-                             /*is_max=*/args.opcode == 0b0100 || args.opcode == 0b0110,
+-                             /*is_nm=*/args.opcode >= 0b0110,
+-                             is_double)) {
+-          return;
++      // scalar FMAX / FMIN / FMAXNM / FMINNM run the packed sequence. Both
++      // inputs have +0 in every unused lane, so min/max preserves +0 there,
++      // including for H, the only form not behind the NaN guard.
++      case 0b0100:    // FMAX
++      case 0b0101:    // FMIN
++      case 0b0110:    // FMAXNM
++      case 0b0111: {  // FMINNM
++        const bool is_max = args.opcode == 0b0100 || args.opcode == 0b0110;
++        if (is_half) {
++          if (!EmitArmFpMinMax(xmm_n, xmm_m, is_max, /*is_nm=*/args.opcode >= 0b0110)) return;
++          break;
+         }
++        SimdRegister t = AllocTempSimdReg();
++        if (!success()) { return; }
++        EmitNaNFreeFpMinMax(xmm_n, xmm_m, t, is_max, is_double);
+         break;
++      }
+       case 0b1000: {  // FNMUL: -(n * m)
+         SimdRegister sign_xmm = AllocTempSimdReg();
+         if (!success()) { return; }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc
+index 6489c02bdfdc66bfa4d29a35e993e39edeec1e4d..4602db2db9c735c1845bea48232723245f0cd3a6 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc
+@@ -30,36 +30,17 @@
+   // Currently implemented:
+   //   kAddp           — ADDP scalar D-form (Vd.D = Vn.D[0] + Vn.D[1]) via Paddq.
+   //   kFaddpScalar    — FADDP scalar S/D via Addss / Addsd.
+-  //   kFmaxpScalar    — FMAXP scalar S/D via NaN-propagating max idiom
+-  //                     (Maxss/Maxsd × 2 + Por) + ±0 sign disambiguation.
+-  //   kFminpScalar    — FMINP scalar S/D via NaN-propagating min idiom.
+-  //   kFmaxnmpScalar  — FMAXNMP scalar S/D via NaN-suppressing substitution.
+-  //   kFminnmpScalar  — FMINNMP scalar S/D via NaN-suppressing substitution.
++  //   kFmaxpScalar, kFminpScalar, kFmaxnmpScalar, kFminnmpScalar —
++  //     EmitNaNFreeFpMinMax behind the NaN guard, or EmitArmFpMinMax for FP16.
+   //
+   // FP16 path (Armv8.2-FP16 forms at U=0 + size[0]=0): F16C round-trip.
+   // The two FP16 source lanes are lifted to FP32 via Pinsrw + Vcvtph2ps,
+-  // the existing FP32 reduction core runs on them unchanged, then the
+-  // FP32 result is narrowed back to FP16 via Vcvtps2ph.  Vcvtph2ps
+-  // preserves NaN-ness and ±0 sign, and the upper FP32 lanes stay 0
++  // reduced there, and the result is narrowed back to FP16 via Vcvtps2ph.
++  // Vcvtph2ps preserves NaN-ness and ±0 sign, and the upper FP32 lanes stay 0
+   // throughout the reduction (the inputs were 16-bit zero-extended and
+   // x86 MAX/MIN/AND/OR on (0,0) returns 0), so Vcvtps2ph's narrowed
+   // upper FP16 lanes are also 0; Movdqu then writes Vd[15:0]=result with
+   // Vd[127:16]=0.  Falls back to interpreter when F16C is absent.
+-  //
+-  // FMAX/FMIN-vs-FMAXNM/FMINNM NaN policy (matches the vector lowering at
+-  // AdvSimdThreeSame{kFmaxV,kFminV,kFmaxnmV,kFminnmV}):
+-  //   - FMAX/FMIN: any NaN input -> NaN result (NaN propagation).
+-  //   - FMAXNM/FMINNM: single NaN -> the other operand; both NaN -> NaN.
+-  //
+-  // ±0 sign disambiguation (ARM ARM C7.2):
+-  //   - FMAX(+0,-0)=FMAX(-0,+0)=+0 regardless of operand order;
+-  //   - FMIN(+0,-0)=FMIN(-0,+0)=-0 regardless of operand order.
+-  // x86 MAXSS/MAXSD/MINSS/MINSD on (0,0) return the source operand bits,
+-  // which is order-sensitive, so we apply a corrective blend:
+-  // when both inputs are zero we replace the result with AND(a,b) for
+-  // FMAX-family (gives +0 if either is +0) or OR(a,b) for FMIN-family
+-  // (gives -0 if either is -0).  In the (-0,-0) case AND/OR both produce
+-  // -0, which matches ARM's "sign of -0 is preserved" for both families.
+   void AdvSimdScalarPairwiseLowering(const Decoder::AdvSimdScalarPairwiseArgs& args) {
+     using Op = Decoder::AdvSimdScalarPairwiseOpcode;
+     if (args.is_fp16 && !host_platform::kHasF16C) { success_ = false; return; }
+@@ -118,116 +99,12 @@
+     } else if (is_faddp) {
+       if (is_double) as_.Addsd(xmm_a, xmm_b);
+       else            as_.Addss(xmm_a, xmm_b);
++    } else if (args.is_fp16) {
++      if (!EmitArmFpMinMax(xmm_a, xmm_b, is_fmax_family, is_nm)) { return; }
+     } else {
+-      // FMAXP / FMINP / FMAXNMP / FMINNMP scalar.
+-      //
+-      // Compute the ±0 corrective value and the "both zero" mask from the
+-      // original loads BEFORE the min/max op clobbers xmm_a.  After the
+-      // min/max we blend the corrective value over the result where the
+-      // mask says both inputs were zero.
+-      SimdRegister xmm_corr = AllocTempSimdReg();
+-      SimdRegister xmm_eq_a = AllocTempSimdReg();
+-      SimdRegister xmm_eq_b = AllocTempSimdReg();
+-      SimdRegister xmm_zero = AllocTempSimdReg();
++      SimdRegister t = AllocTempSimdReg();
+       if (!success()) { return; }
+-
+-      // Corrective value: AND(a,b) for FMAX family, OR(a,b) for FMIN family.
+-      as_.Movdqa(xmm_corr, xmm_a);
+-      if (is_fmax_family) as_.Pand(xmm_corr, xmm_b);
+-      else                as_.Por(xmm_corr, xmm_b);
+-
+-      // "Both zero" mask in xmm_eq_a (low lane all-ones iff both ==0; IEEE
+-      // -0 compares equal to +0, so this catches both sign forms).
+-      as_.Pxor(xmm_zero, xmm_zero);
+-      as_.Movdqa(xmm_eq_a, xmm_a);
+-      if (is_double) as_.Cmpeqsd(xmm_eq_a, xmm_zero);
+-      else            as_.Cmpeqss(xmm_eq_a, xmm_zero);
+-      as_.Movdqa(xmm_eq_b, xmm_b);
+-      if (is_double) as_.Cmpeqsd(xmm_eq_b, xmm_zero);
+-      else            as_.Cmpeqss(xmm_eq_b, xmm_zero);
+-      as_.Pand(xmm_eq_a, xmm_eq_b);
+-
+-      if (!is_nm) {
+-        // FMAX/FMIN: NaN-propagating idiom (mirrors the vector lowering at
+-        // AdvSimdThreeSame kFmaxV/kFminV).
+-        //   tmp = b; (Min|Max)ps tmp, a  -> tmp = a if any NaN, else min/max
+-        //   (Min|Max)ps a, b              -> a   = b if any NaN, else min/max
+-        //   POR a, tmp                    -> bitwise OR keeps all-1 exponent
+-        //                                    (NaN) if either was NaN; equals
+-        //                                    min/max otherwise.
+-        // We use the packed (PS/PD) variants because the assembler does not
+-        // expose scalar Maxss/Minss/Maxsd/Minsd; upper lanes hold zero (from
+-        // the Movsd/Movss zero-extending memory load) and stay zero through
+-        // the packed op since x86 MAX/MIN on (0,0) returns src2 = 0.
+-        SimdRegister xmm_tmp = AllocTempSimdReg();
+-        if (!success()) { return; }
+-        as_.Movdqa(xmm_tmp, xmm_b);
+-        if (is_fmax_family) {
+-          if (is_double) {
+-            as_.Maxpd(xmm_tmp, xmm_a);
+-            as_.Maxpd(xmm_a, xmm_b);
+-          } else {
+-            as_.Maxps(xmm_tmp, xmm_a);
+-            as_.Maxps(xmm_a, xmm_b);
+-          }
+-        } else {
+-          if (is_double) {
+-            as_.Minpd(xmm_tmp, xmm_a);
+-            as_.Minpd(xmm_a, xmm_b);
+-          } else {
+-            as_.Minps(xmm_tmp, xmm_a);
+-            as_.Minps(xmm_a, xmm_b);
+-          }
+-        }
+-        as_.Por(xmm_a, xmm_tmp);
+-      } else {
+-        // FMAXNM/FMINNM: substitute NaN lanes with the other operand, then
+-        // take min/max.  After substitution:
+-        //   - a NaN, b non-NaN -> a' = b, b' = b -> MAXSS/MINSS = b. ✓
+-        //   - b NaN, a non-NaN -> a' = a, b' = a -> MAXSS/MINSS = a. ✓
+-        //   - both NaN         -> a' = b (NaN), b' = a (NaN); the result
+-        //                          must be NaN per ARM ARM.  MAXSS/MINSS on
+-        //                          (NaN, NaN) returns the SRC2 operand bits,
+-        //                          which is still a NaN, satisfying ARM.
+-        //   - neither NaN      -> a' = a, b' = b -> normal MAXSS/MINSS.
+-        SimdRegister xmm_mask_a = AllocTempSimdReg();
+-        SimdRegister xmm_mask_b = AllocTempSimdReg();
+-        SimdRegister xmm_sub_a  = AllocTempSimdReg();
+-        SimdRegister xmm_sub_b  = AllocTempSimdReg();
+-        if (xmm_mask_a == no_simd_register || xmm_mask_b == no_simd_register ||
+-            xmm_sub_a == no_simd_register || xmm_sub_b == no_simd_register) {
+-          success_ = false; return;
+-        }
+-        as_.Movdqa(xmm_mask_a, xmm_a);
+-        if (is_double) as_.Cmpunordsd(xmm_mask_a, xmm_mask_a);
+-        else            as_.Cmpunordss(xmm_mask_a, xmm_mask_a);
+-        as_.Movdqa(xmm_mask_b, xmm_b);
+-        if (is_double) as_.Cmpunordsd(xmm_mask_b, xmm_mask_b);
+-        else            as_.Cmpunordss(xmm_mask_b, xmm_mask_b);
+-        as_.Movdqa(xmm_sub_a, xmm_mask_a);
+-        as_.Pand(xmm_sub_a, xmm_b);
+-        as_.Movdqa(xmm_sub_b, xmm_mask_b);
+-        as_.Pand(xmm_sub_b, xmm_a);
+-        as_.Pandn(xmm_mask_a, xmm_a);
+-        as_.Pandn(xmm_mask_b, xmm_b);
+-        as_.Por(xmm_mask_a, xmm_sub_a);
+-        as_.Por(xmm_mask_b, xmm_sub_b);
+-        if (is_fmax_family) {
+-          if (is_double) as_.Maxpd(xmm_mask_a, xmm_mask_b);
+-          else            as_.Maxps(xmm_mask_a, xmm_mask_b);
+-        } else {
+-          if (is_double) as_.Minpd(xmm_mask_a, xmm_mask_b);
+-          else            as_.Minps(xmm_mask_a, xmm_mask_b);
+-        }
+-        as_.Movdqa(xmm_a, xmm_mask_a);
+-      }
+-
+-      // ±0 disambiguation: blend xmm_corr over xmm_a where both inputs were
+-      // zero.  Result: xmm_a := (mask & corr) | (~mask & xmm_a).
+-      as_.Pand(xmm_corr, xmm_eq_a);
+-      as_.Pandn(xmm_eq_a, xmm_a);
+-      as_.Por(xmm_corr, xmm_eq_a);
+-      as_.Movdqa(xmm_a, xmm_corr);
++      EmitNaNFreeFpMinMax(xmm_a, xmm_b, t, is_fmax_family, is_double);
+     }
+ 
+     // Zero Vd above the result lane, then write the scalar at lane 0.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index 22fc15688d90acd924796dbae4d21899041ba915..c11f3a7f4a2f667332ee53446f45730abb5ec045 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -1831,9 +1831,10 @@
+           SimdRegister xn = AllocTempSimdReg();
+           SimdRegister xm = AllocTempSimdReg();
+           if (!success()) { return; }
+-          LoadVReg(xn, args.rn);
+-          LoadVReg(xm, args.rm);
+-          if (!EmitArmFpMinMax(xn, xm, is_max, is_nm, is_double)) { return; }
++          SimdRegister t = AllocTempSimdReg();
++          if (!success()) { return; }
++          LoadFpBinary(xn, xm, args.rn, args.rm, args.q ? 16 : 8);
++          EmitNaNFreeFpMinMax(xn, xm, t, is_max, is_double);
+           // .2S (q=0, FP32 only) zeroes upper 64 bits of the destination.
+           if (!args.q) MaskLow64(xn);
+           StoreVReg(args.rd, xn);
+@@ -1997,6 +1998,41 @@
+         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+         return;
+       }
++      // FMAXP / FMINP / FMAXNMP / FMINNMP (FP32 .2S/.4S, FP64 .2D). The NaN guard
++      // has run, and without NaNs the number forms are no different.
++      case Decoder::AdvSimdThreeSameOpcode::kFmaxpV:
++      case Decoder::AdvSimdThreeSameOpcode::kFminpV:
++      case Decoder::AdvSimdThreeSameOpcode::kFmaxnmpV:
++      case Decoder::AdvSimdThreeSameOpcode::kFminnmpV: {
++        if (args.is_fp16) { Undefined(); return; }
++        const bool is_max = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxpV ||
++                             args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxnmpV);
++        const bool is_double = (args.size & 1);
++        SimdRegister evens = AllocTempSimdReg();
++        SimdRegister odds = AllocTempSimdReg();
++        SimdRegister t = AllocTempSimdReg();
++        if (!success()) { return; }
++        // Gather the even and the odd elements of Vn:Vm.
++        LoadVReg(evens, args.rn);
++        LoadVReg(t, args.rm);
++        if (is_double) {
++          as_.Movdqa(odds, evens);
++          as_.Shufpd(evens, t, int8_t{0b00});
++          as_.Shufpd(odds, t, int8_t{0b11});
++        } else if (args.q) {
++          as_.Movdqa(odds, evens);
++          as_.Shufps(evens, t, static_cast<int8_t>(0b10'00'10'00));
++          as_.Shufps(odds, t, static_cast<int8_t>(0b11'01'11'01));
++        } else {
++          // [n0, m0, n1, m1], and its upper half brought down.
++          as_.Punpckldq(evens, t);
++          as_.Pshufd(odds, evens, static_cast<int8_t>(0b11'10'11'10));
++        }
++        EmitNaNFreeFpMinMax(evens, odds, t, is_max, is_double);
++        if (!args.q) MaskLow64(evens);
++        StoreVReg(args.rd, evens);
++        return;
++      }
+       // FMULX vector three-same (FP32 .2S/.4S, FP64 .2D).
+       //
+       // Direct lift of the AdvSimdScalarThreeSame FMULX scalar pattern to

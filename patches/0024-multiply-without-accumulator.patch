@@ -1,0 +1,394 @@
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index b8ce3ab0503069d4116ed9096945fedb5714afe7..c8f28d92648bb0b15ea293d56806097eb9626287 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -341,6 +341,18 @@ class SemanticsPlayer {
+   void DataProc3Src(const typename Decoder::DataProc3SrcArgs& args) {
+     Register src1 = GetRegOrZero(args.src1);
+     Register src2 = GetRegOrZero(args.src2);
++    // MUL/SMULL/UMULL are the respective add forms with Ra == ZR.
++    if constexpr (requires { listener_->MultiplyNoAccumulator(args.opcode, args.is_64bit,
++                                                               src1, src2); }) {
++      using Op = typename Decoder::DataProc3SrcOpcode;
++      if (args.src3 == 31 &&
++          (args.opcode == Op::kMadd ||
++           (args.is_64bit && (args.opcode == Op::kSmaddl || args.opcode == Op::kUmaddl)))) {
++        Register product = listener_->MultiplyNoAccumulator(args.opcode, args.is_64bit, src1, src2);
++        SetRegOrIgnore(args.dst, product);
++        return;
++      }
++    }
+     Register src3 = GetRegOrZero(args.src3);
+     Register result = listener_->DataProc3Src(args.opcode, args.is_64bit, src1, src2, src3);
+     SetRegOrIgnore(args.dst, result);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 26c21d25b3f1094df29d6d9ac87040206f4ecf73..8ae7d23a22c90babc9e9faff821754c036858f59 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -4774,6 +4774,30 @@ Register HeavyOptimizerFrontend::DataProc2Src(Decoder::DataProc2SrcOpcode opcode
+   }
+ }
+ 
++// The product of the multiply-accumulates below, which is all of MUL, SMULL and
++// UMULL. The widening forms extend both 32-bit sources, then multiply 64 bits.
++Register HeavyOptimizerFrontend::MultiplyNoAccumulator(Decoder::DataProc3SrcOpcode opcode,
++                                                       bool is_64bit,
++                                                       Register src1,
++                                                       Register src2) {
++  if (!success()) {
++    return AllocTempReg();
++  }
++  using Op = Decoder::DataProc3SrcOpcode;
++  if (opcode == Op::kMadd || opcode == Op::kMsub) {
++    return is_64bit ? std::get<0>(Gen<x86_64::ImulqRegReg>(src1, src2))
++                    : std::get<0>(Gen<x86_64::ImullRegReg>(src1, src2));
++  }
++  const bool is_signed = opcode == Op::kSmaddl || opcode == Op::kSmsubl;
++  auto extend = [&](Register src) {
++    return is_signed ? std::get<0>(Gen<x86_64::MovsxlqRegReg>(src))
++                     : std::get<0>(Gen<x86_64::MovlRegReg>(src));
++  };
++  Register lhs = extend(src1);
++  Register rhs = extend(src2);
++  return std::get<0>(GenInPlace<x86_64::ImulqRegReg>(lhs, rhs));
++}
++
+ // MADD/MSUB and the signed/unsigned widening multiply-accumulates
+ // (SMADDL/SMSUBL/UMADDL/UMSUBL), plus SMULH/UMULH (high 64 bits of a 64x64
+ // product via the widening x86 IMUL/MUL into RDX:RAX). Mirrors
+@@ -4789,53 +4813,23 @@ Register HeavyOptimizerFrontend::DataProc3Src(Decoder::DataProc3SrcOpcode opcode
+     return AllocTempReg();
+   }
+   switch (opcode) {
+-    case Decoder::DataProc3SrcOpcode::kMadd: {
+-      // MUL is MADD with XZR, for which the decoder just materialized zero.
+-      const auto& list = builder_.bb()->insn_list();
+-      const bool is_mul = !list.empty() && list.back()->opcode() == kMachineOpMovqRegImm &&
+-                          list.back()->RegAt(0) == src3 &&
+-                          x86_64::AsMachineInsnX86_64(list.back())->imm() == 0;
+-      if (is_64bit) {
+-        Register prod = std::get<0>(Gen<x86_64::ImulqRegReg>(src1, src2));
+-        return is_mul ? prod : std::get<0>(GenInPlace<x86_64::AddqRegReg>(prod, src3));
+-      }
+-      Register prod = std::get<0>(Gen<x86_64::ImullRegReg>(src1, src2));
+-      return is_mul ? prod : std::get<0>(GenInPlace<x86_64::AddlRegReg>(prod, src3));
++    case Decoder::DataProc3SrcOpcode::kMadd:
++    case Decoder::DataProc3SrcOpcode::kSmaddl:
++    case Decoder::DataProc3SrcOpcode::kUmaddl: {
++      Register prod = MultiplyNoAccumulator(opcode, is_64bit, src1, src2);
++      return is_64bit ? std::get<0>(GenInPlace<x86_64::AddqRegReg>(prod, src3))
++                      : std::get<0>(GenInPlace<x86_64::AddlRegReg>(prod, src3));
+     }
+-    case Decoder::DataProc3SrcOpcode::kMsub: {
++    case Decoder::DataProc3SrcOpcode::kMsub:
++    case Decoder::DataProc3SrcOpcode::kSmsubl:
++    case Decoder::DataProc3SrcOpcode::kUmsubl: {
++      Register prod = MultiplyNoAccumulator(opcode, is_64bit, src1, src2);
+       if (is_64bit) {
+-        Register prod = std::get<0>(Gen<x86_64::ImulqRegReg>(src1, src2));
+-        Register res = Copy(src3);
+-        return std::get<0>(GenInPlace<x86_64::SubqRegReg>(res, prod));
++        return std::get<0>(GenInPlace<x86_64::SubqRegReg>(Copy(src3), prod));
+       }
+-      Register prod = std::get<0>(Gen<x86_64::ImullRegReg>(src1, src2));
+       Register res = std::get<0>(Gen<x86_64::MovlRegReg>(src3));
+       return std::get<0>(GenInPlace<x86_64::SublRegReg>(res, prod));
+     }
+-    case Decoder::DataProc3SrcOpcode::kSmaddl:
+-    case Decoder::DataProc3SrcOpcode::kSmsubl: {
+-      // Sign-extend both 32-bit sources to 64-bit, then 64-bit multiply.
+-      Register ext1 = std::get<0>(Gen<x86_64::MovsxlqRegReg>(src1));
+-      Register ext2 = std::get<0>(Gen<x86_64::MovsxlqRegReg>(src2));
+-      Register prod = std::get<0>(GenInPlace<x86_64::ImulqRegReg>(ext1, ext2));
+-      Register res = Copy(src3);
+-      if (opcode == Decoder::DataProc3SrcOpcode::kSmaddl) {
+-        return std::get<0>(GenInPlace<x86_64::AddqRegReg>(res, prod));
+-      }
+-      return std::get<0>(GenInPlace<x86_64::SubqRegReg>(res, prod));
+-    }
+-    case Decoder::DataProc3SrcOpcode::kUmaddl:
+-    case Decoder::DataProc3SrcOpcode::kUmsubl: {
+-      // Zero-extend both 32-bit sources to 64-bit (Movl), then 64-bit multiply.
+-      Register ext1 = std::get<0>(Gen<x86_64::MovlRegReg>(src1));
+-      Register ext2 = std::get<0>(Gen<x86_64::MovlRegReg>(src2));
+-      Register prod = std::get<0>(GenInPlace<x86_64::ImulqRegReg>(ext1, ext2));
+-      Register res = Copy(src3);
+-      if (opcode == Decoder::DataProc3SrcOpcode::kUmaddl) {
+-        return std::get<0>(GenInPlace<x86_64::AddqRegReg>(res, prod));
+-      }
+-      return std::get<0>(GenInPlace<x86_64::SubqRegReg>(res, prod));
+-    }
+     case Decoder::DataProc3SrcOpcode::kUmulh:
+       // UMULH: Xd = high 64 bits of (Xn * Xm), unsigned. MulqRegRegReg returns
+       // [low(RAX), high(RDX), flags]; the high half is the result. X-form only.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index ace0ed5a19bb8366882a130eb712094988282d94..1b0f3d8d6c23886eebcf01790b0cec609d2d485d 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -416,6 +416,11 @@ class HeavyOptimizerFrontend {
+                         Register src1,
+                         Register src2);
+ 
++  Register MultiplyNoAccumulator(Decoder::DataProc3SrcOpcode opcode,
++                                 bool is_64bit,
++                                 Register src1,
++                                 Register src2);
++
+   Register DataProc3Src(Decoder::DataProc3SrcOpcode opcode,
+                         bool is_64bit,
+                         Register src1,
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index ca016fc35c34b2b3238ab361795edc8e44b1ffac..b1792f4a6de2bffb79fad01ccb73ca91acac3520 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -19024,5 +19024,20 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Sha256RoundsShareState) {
+   EXPECT_EQ(CountHostInsns({mov, h, h2, ins1, mov, h, h2}, kOpcodes), (Counts{4, 8}));
+   EXPECT_EQ(CountHostInsns({CbzX(2, 16), mov, h, h2, add4, mov, h, h2}, kOpcodes), (Counts{4, 8}));
+ }
++TEST_F(Arm64HeavyOptimizerFrontendTest, ZeroAccumulatorMultiplyNoAddInFrontend) {
++  constexpr MachineOpcode kOpcodes[] = {kMachineOpImullRegReg,
++                                        kMachineOpImulqRegReg,
++                                        kMachineOpAddlRegReg,
++                                        kMachineOpAddqRegReg};
++  constexpr uint32_t kBases[] = {0x1B000000u, 0x9B000000u, 0x9B200000u, 0x9BA00000u};
++  using Counts = std::array<int, 4>;
++  for (size_t form = 0; form < std::size(kBases); ++form) {
++    uint32_t code = kBases[form] | (2u << 16) | (1u << 5);
++    EXPECT_EQ(CountHostInsns({code | (31u << 10)}, kOpcodes),
++              (form == 0 ? Counts{1,0,0,0} : Counts{0,1,0,0}));
++    EXPECT_EQ(CountHostInsns({code | (3u << 10)}, kOpcodes),
++              (form == 0 ? Counts{1,0,1,0} : Counts{0,1,0,1}));
++  }
++}
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 3598e5ac65948b87921f3d39495a22fd2da87dfc..b355d163c2b1c335097b09bdce91a2d0b365f964 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -51395,6 +51395,94 @@ TEST_F(Arm64LiteTranslateRegionTest, FpPairwise2SPreservesAdjacentNzcv) {
+   }
+ }
+ 
++TEST_F(Arm64LiteTranslateRegionTest, ZeroAccumulatorMultiplyExactValues) {
++  // MADD W/X, SMADDL X and UMADDL X, encoded with either ZR or real Ra.
++  constexpr uint32_t kBases[] = {0x1B000000u, 0x9B000000u, 0x9B200000u, 0x9BA00000u};
++  constexpr uint8_t kAliases[][3] = {{0,1,2}, {1,1,2}, {2,1,2}, {1,1,1},
++                                      {0,31,2}, {0,1,31}, {31,1,2}, {0,31,31}};
++  constexpr uint64_t kPairs[][2] = {
++      {0, 0xffffffffffffffffULL}, {1, 0xffffffffULL},
++      {0xdeadbeef80000000ULL, 0xcafebabeffffffffULL},
++      {0xffffffff7fffffffULL, 0x1234567880000000ULL},
++      {0xfffffffffffffffeULL, 0xfffffffffffffffdULL},
++      {0x12345678abcdef01ULL, 0x99887766fedcba98ULL},
++  };
++  auto sign_extend_w = [](uint64_t v) -> int64_t {
++    uint32_t lo = static_cast<uint32_t>(v);
++    return static_cast<int64_t>(lo) - ((lo >> 31) ? int64_t{0x100000000LL} : 0);
++  };
++  for (size_t form = 0; form < std::size(kBases); ++form) {
++    for (const auto& regs : kAliases) {
++      uint8_t rd = regs[0], rn = regs[1], rm = regs[2];
++      for (uint8_t ra : {uint8_t{31}, uint8_t{3}, rd}) {
++        const uint32_t code[] = {kBases[form] | (uint32_t{rm} << 16) |
++                                 (uint32_t{ra} << 10) | (uint32_t{rn} << 5) | rd};
++        const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++        MachineCode generated;
++        auto [ok, stop] = TryLiteTranslateRegion(start, &generated,
++            LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++        ASSERT_TRUE(ok);
++        ASSERT_EQ(stop, end);
++        TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++        auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
++        for (const auto& pair : kPairs) {
++          for (uint32_t i = 0; i < 31; ++i) state_.cpu.x[i] = 0xa5a5000000000000ULL + i;
++          state_.cpu.sp = 0x1234567890ULL;
++          if (rn != 31) state_.cpu.x[rn] = pair[0];
++          if (rm != 31) state_.cpu.x[rm] = pair[1];
++          state_.cpu.x[3] = 0x8070605040302010ULL;
++          auto read = [&](uint8_t reg) { return reg == 31 ? uint64_t{0} : state_.cpu.x[reg]; };
++          uint64_t a = read(rn), b = read(rm), c = read(ra);
++          uint64_t expected =
++              form == 2 ? static_cast<uint64_t>(sign_extend_w(a) * sign_extend_w(b)) + c :
++              form == 3 ? uint64_t{static_cast<uint32_t>(a)} * static_cast<uint32_t>(b) + c :
++              form == 0 ? static_cast<uint32_t>(a * b + c) : a * b + c;
++          uint64_t before[31];
++          memcpy(before, state_.cpu.x, sizeof(before));
++          state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++          state_.cpu.insn_addr = start;
++          SCOPED_TRACE(::testing::Message() << std::hex << code[0] << " a=" << a << " b=" << b);
++          TestingRunGeneratedCode(&state_, host, end);
++          ASSERT_EQ(state_.cpu.insn_addr, end);
++          EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++          EXPECT_EQ(state_.cpu.sp, 0x1234567890ULL);
++          for (uint32_t i = 0; i < 31; ++i) {
++            EXPECT_EQ(state_.cpu.x[i], i == rd ? expected : before[i]);
++          }
++        }
++      }
++    }
++  }
++}
++// Verify code actually omits the zero accumulator at the emitter, not just
++// an interpreter-equivalent result. The real-Ra control has the same sources.
++TEST_F(Arm64LiteTranslateRegionTest, ZeroAccumulatorMultiplyShorterEmission) {
++  constexpr uint32_t kBases[] = {0x1B000000u, 0x9B000000u, 0x9B200000u, 0x9BA00000u};
++  for (bool mapping : {false, true}) {
++    for (uint32_t base : kBases) {
++      uint32_t sizes[2]{};
++      for (unsigned i = 0; i < 2; ++i) {
++        const uint32_t code[] = {base | (2u << 16) | ((i ? 3u : 31u) << 10) | (1u << 5)};
++        GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++        MachineCode generated;
++        auto [ok, stop] = TryLiteTranslateRegion(start, &generated,
++            LiteTranslateParams{.end_pc = end, .allow_dispatch = false,
++                                .enable_reg_mapping = mapping});
++        ASSERT_TRUE(ok);
++        ASSERT_EQ(stop, end);
++        sizes[i] = generated.code_offset();
++        bool imul = false;
++        for (uint32_t off = 0; off + 2 < sizes[i]; ++off) {
++          auto* bytes = generated.AddrAs<uint8_t>(off);
++          imul |= bytes[0] == 0x0f && bytes[1] == 0xaf && (bytes[2] & 0xc0) == 0xc0;
++        }
++        EXPECT_TRUE(imul);
++      }
++      EXPECT_LT(sizes[0], sizes[1]);
++    }
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+index 0ff6e26271990aac774f4b407b0b9c7582cb9f63..13afa08b06a25ba960f20fdc018346c346d130a4 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1359,76 +1359,65 @@
+     return res;
+   }
+ 
++  // The product of the multiply-accumulates below, which is all of MUL, SMULL and
++  // UMULL. The widening forms extend both 32-bit sources, then multiply 64 bits.
++  Register MultiplyNoAccumulator(Decoder::DataProc3SrcOpcode opcode, bool is_64bit,
++                                 Register src1, Register src2) {
++    using Op = Decoder::DataProc3SrcOpcode;
++    Register res = AllocTempReg();
++    if (!success()) return no_register;
++    if (opcode == Op::kMadd || opcode == Op::kMsub) {
++      if (is_64bit) {
++        as_.Movq(res, src1);
++        as_.Imulq(res, src2);
++      } else {
++        as_.Movl(res, src1);
++        as_.Imull(res, src2);
++      }
++      return res;
++    }
++    Register rhs = AllocTempReg();
++    if (!success()) return no_register;
++    if (opcode == Op::kSmaddl || opcode == Op::kSmsubl) {
++      as_.Movsxlq(res, src1);
++      as_.Movsxlq(rhs, src2);
++    } else {
++      as_.Movl(res, src1);  // 32-bit mov zero-extends
++      as_.Movl(rhs, src2);
++    }
++    as_.Imulq(res, rhs);
++    return res;
++  }
++
+   Register DataProc3Src(Decoder::DataProc3SrcOpcode opcode, bool is_64bit,
+                          Register src1, Register src2, Register src3) {
++    if (opcode == Decoder::DataProc3SrcOpcode::kMadd ||
++        opcode == Decoder::DataProc3SrcOpcode::kSmaddl ||
++        opcode == Decoder::DataProc3SrcOpcode::kUmaddl) {
++      // Rd = Ra + Rn * Rm
++      Register prod = MultiplyNoAccumulator(opcode, is_64bit, src1, src2);
++      if (!success()) return no_register;
++      if (is_64bit) {
++        as_.Addq(prod, src3);
++      } else {
++        as_.Addl(prod, src3);
++      }
++      return prod;
++    }
+     Register res = AllocTempReg();
+     switch (opcode) {
+-      case Decoder::DataProc3SrcOpcode::kMadd:
+-        // MADD: Rd = Ra + Rn * Rm  (MUL is MADD with Ra=XZR, so src3=0)
+-        if (is_64bit) {
+-          as_.Movq(res, src1);
+-          as_.Imulq(res, src2);
+-          as_.Addq(res, src3);
+-        } else {
+-          as_.Movl(res, src1);
+-          as_.Imull(res, src2);
+-          as_.Addl(res, src3);
+-        }
+-        break;
+       case Decoder::DataProc3SrcOpcode::kMsub:
+-        // MSUB: Rd = Ra - Rn * Rm  (MNEG is MSUB with Ra=XZR)
+-        if (is_64bit) {
+-          Register tmp = AllocTempReg();
+-          as_.Movq(tmp, src1);
+-          as_.Imulq(tmp, src2);
+-          as_.Movq(res, src3);
+-          as_.Subq(res, tmp);
+-        } else {
+-          Register tmp = AllocTempReg();
+-          as_.Movl(tmp, src1);
+-          as_.Imull(tmp, src2);
+-          as_.Movl(res, src3);
+-          as_.Subl(res, tmp);
+-        }
+-        break;
+-      // wider multiply JIT
+-      case Decoder::DataProc3SrcOpcode::kSmaddl:
+-      case Decoder::DataProc3SrcOpcode::kSmsubl: {
+-        // SMADDL/SMSUBL: Xd = Xa ± (Wn * Wm) [signed 32×32→64]
+-        // Sign-extend both 32-bit sources to 64-bit, then 64-bit multiply.
+-        Register ext1 = AllocTempReg();
+-        if (!success()) return no_register;
+-        as_.Movsxlq(ext1, src1);
+-        Register ext2 = AllocTempReg();
+-        if (!success()) return no_register;
+-        as_.Movsxlq(ext2, src2);
+-        as_.Imulq(ext1, ext2);
+-        if (opcode == Decoder::DataProc3SrcOpcode::kSmaddl) {
+-          as_.Movq(res, src3);
+-          as_.Addq(res, ext1);
+-        } else {
+-          as_.Movq(res, src3);
+-          as_.Subq(res, ext1);
+-        }
+-        break;
+-      }
+-      case Decoder::DataProc3SrcOpcode::kUmaddl:
++      case Decoder::DataProc3SrcOpcode::kSmsubl:
+       case Decoder::DataProc3SrcOpcode::kUmsubl: {
+-        // UMADDL/UMSUBL: Xd = Xa ± (Wn * Wm) [unsigned 32×32→64]
+-        // Zero-extend both 32-bit sources to 64-bit, then 64-bit multiply.
+-        Register ext1 = AllocTempReg();
+-        if (!success()) return no_register;
+-        as_.Movl(ext1, src1);  // 32-bit mov zero-extends
+-        Register ext2 = AllocTempReg();
++        // Rd = Ra - Rn * Rm  (MNEG is MSUB with Ra=XZR)
++        Register prod = MultiplyNoAccumulator(opcode, is_64bit, src1, src2);
+         if (!success()) return no_register;
+-        as_.Movl(ext2, src2);
+-        as_.Imulq(ext1, ext2);
+-        if (opcode == Decoder::DataProc3SrcOpcode::kUmaddl) {
++        if (is_64bit) {
+           as_.Movq(res, src3);
+-          as_.Addq(res, ext1);
++          as_.Subq(res, prod);
+         } else {
+-          as_.Movq(res, src3);
+-          as_.Subq(res, ext1);
++          as_.Movl(res, src3);
++          as_.Subl(res, prod);
+         }
+         break;
+       }

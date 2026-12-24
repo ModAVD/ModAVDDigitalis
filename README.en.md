@@ -32,6 +32,16 @@ Current patches:
 - `0015-fp-environment.patch`: `FRINTX` and `FRINTI` round the way the app has selected, and the optimizing translator no longer loses the Invalid Operation flag of floating-point compares.
 - `0016-signal-state.patch`: signal handlers find the condition flags where ARM puts them and can change them, the app's rounding mode is restored after a handler returns, and two deadlocks in signal handling are fixed.
 - `0017-icache-clearing.patch`: the lite translator translates `IC IVAU` (instruction cache clearing) itself and cancels only the translations it may affect, so other threads are no longer disturbed.
+- `0018-peek-host-code.patch`: looking up which code to run for an address no longer allocates memory for the jump table on the way.
+- `0019-signal-fp-state.patch`: changes a signal handler makes to FPCR or FPSR take effect after it returns; if it interrupted x86 code, only what the handler changed is applied.
+- `0020-saturating-shift-qc.patch`: saturating shifts by register (`SQSHL`, `UQRSHL` and so on) now set the saturation flag FPSR.QC. The optimizing translator supports the vector shifts of this family; only the saturating ones of 64-bit lanes stay in the lite translator.
+- `0021-saturating-add-2d.patch`: saturating additions and subtractions of two 64-bit lanes (`SQADD`, `UQSUB` and so on) no longer fall back to the interpreter, and the 64-bit forms set FPSR.QC.
+- `0022-pairwise-min-max.patch`: the lite translator translates pairwise vector maximum and minimum (`FMAXP`, `FMINP` and so on), so loops with them reach the optimizing translator. Fixes the results of maximum and minimum instructions in flush-to-zero mode, and Invalid Operation flags they set without a reason.
+- `0023-pair-address-mask.patch`: the optimizing translator removes the address tag of LDP/STP only once.
+- `0024-multiply-without-accumulator.patch`: `MUL`, `SMULL` and `UMULL` no longer add a zero.
+- `0025-subp.patch`: `SUBP` and `SUBPS` (subtracting addresses without their tags) are translated instead of falling back to the interpreter.
+- `0026-sha3-sha512.patch`: `EOR3`, `BCAX`, `RAX1`, `XAR`, `SHA512SU0` and `SHA512SU1` are translated instead of falling back to the interpreter.
+- `0027-constant-folding.patch`: the lite translator turns a run of instructions that compute constants into one assignment. The optimizing translator jumps straight to the target of an indirect branch if it is constant.
 
 ## The component
 
