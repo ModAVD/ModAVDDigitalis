@@ -58,7 +58,7 @@ Current patches:
 - `0041-fp-rounding-fixes.patch`: the interpreter rounds double-precision scalar `FMLA` and `FMLS` by element only once. If both operands are NaNs, `FADD` and `FMUL` always return the first, as on ARM.
 - `0042-scalar-fp-loops.patch`: the optimizing translator clears upper register parts and copies registers less often in floating-point loops.
 - `0043-fp-selects-and-steps.patch`: the optimizing translator needs fewer instructions for `FCSEL`, `FRECPS`, `FRSQRTS`, `EXT`, `MOVI` and `FABD`.
-- `0044-code-in-execution-order.patch`: the background thread optimizes code in the order it runs, so code that runs one after the other is stored that way, and threads that wake up once per frame are no longer slower. Code that still runs 10 seconds after its translation is optimized after 1024 runs.
+- `0044-code-in-execution-order.patch`: the background thread optimizes code in the order it runs, so code that runs one after the other is stored that way, and threads that wake up once per frame are no longer slower. Code that still runs 10 seconds after its translation is optimized after 1024 runs. The app's threads no longer pause when a lot of code gets hot at once.
 - `0045-address-bounds-carry.patch`: counts a carry the optimizing translator missed when it works out how large an address can be, so that no check for address tags is left out.
 - `0046-new-code-over-old.patch`: when an app maps new code right over old code, the old translation no longer runs. If a signal handler makes a page executable, the app can go on.
 - `0047-small-races.patch`: fixes two small issues when several threads read and write at the same time.

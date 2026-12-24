@@ -58,7 +58,7 @@ ModAVD 用的 [Digitalis](https://github.com/DigitalisX64) ARM64 转译层：让
 - `0041-fp-rounding-fixes.patch`：解释器按元素做双精度标量 `FMLA`、`FMLS` 时只舍入一次；两个操作数都是 NaN 时，`FADD`、`FMUL` 固定取第一个，和 ARM 一致。
 - `0042-scalar-fp-loops.patch`：优化翻译器在浮点循环里少清寄存器高位、少复制寄存器。
 - `0043-fp-selects-and-steps.patch`：优化翻译器用更少的指令翻译 `FCSEL`、`FRECPS`、`FRSQRTS`、`EXT`、`MOVI` 和 `FABD`。
-- `0044-code-in-execution-order.patch`：后台线程按执行顺序优化代码，依次运行的代码也依次存放，每帧醒来跑一次的线程不再变慢；翻译 10 秒后还在运行的代码，跑满 1024 次就优化。
+- `0044-code-in-execution-order.patch`：后台线程按执行顺序优化代码，依次运行的代码也依次存放，每帧醒来跑一次的线程不再变慢；翻译 10 秒后还在运行的代码，跑满 1024 次就优化。大批代码同时要优化时，应用线程不再停顿。
 - `0045-address-bounds-carry.patch`：修正优化翻译器推算地址范围时漏算的进位，避免漏掉地址标签检查。
 - `0046-new-code-over-old.patch`：应用把新代码直接映射到旧代码的位置时，不再运行旧的翻译；信号处理函数把代码页改成可执行后，应用可以继续运行。
 - `0047-small-races.patch`：修正两处多线程同时读写的小问题。

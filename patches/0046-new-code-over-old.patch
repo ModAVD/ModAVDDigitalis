@@ -120,7 +120,7 @@ index 1a19af70fdb27c97bb8238b8731e16732e9ed45a..d5f55d5ed5c1215eea288d33d5b5d42c
    // region digitalis - zero .bss partial pages for ELF segment mappings
  #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 diff --git a/runtime/arm64/execute_guest_test.cc b/runtime/arm64/execute_guest_test.cc
-index 41ea61d74869be252aa774b8440b3402d486dc07..4c1e078b06760b605d253f81846a0c52413f645f 100644
+index 4a430ff4a08887d3651f8aa273b629a70f701226..49ec9df0ef8e6c5dad8025d92abf101256450996 100644
 --- a/runtime/arm64/execute_guest_test.cc
 +++ b/runtime/arm64/execute_guest_test.cc
 @@ -41,6 +41,7 @@
@@ -131,7 +131,7 @@ index 41ea61d74869be252aa774b8440b3402d486dc07..4c1e078b06760b605d253f81846a0c52
  #include "berberis/runtime/berberis.h"
  #include "berberis/runtime_library/runtime_library.h"
  #include "berberis/runtime_primitives/host_code.h"
-@@ -513,6 +514,61 @@ TEST(Arm64ExecuteGuest, OptimizedCodeKeepsOrder) {
+@@ -524,6 +525,61 @@ TEST(Arm64ExecuteGuest, OptimizedCodeKeepsOrder) {
    shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
  }
  
@@ -194,7 +194,7 @@ index 41ea61d74869be252aa774b8440b3402d486dc07..4c1e078b06760b605d253f81846a0c52
  // before a page that is mapped, but behind the end of the file.
  TEST(Arm64ExecuteGuest, UnmapCodeBeingOptimized) {
 diff --git a/runtime/runtime_library/runtime_library.cc b/runtime/runtime_library/runtime_library.cc
-index 35096e8db9dcb5ca1118ac3359e3898b96b37573..b1b75fb6be5c16d7596a2274a8df7e03042f288b 100644
+index 35096e8db9dcb5ca1118ac3359e3898b96b37573..89ea244c795234d3150b9665e14ab1d6adb3aa47 100644
 --- a/runtime/runtime_library/runtime_library.cc
 +++ b/runtime/runtime_library/runtime_library.cc
 @@ -20,6 +20,7 @@
@@ -205,16 +205,18 @@ index 35096e8db9dcb5ca1118ac3359e3898b96b37573..b1b75fb6be5c16d7596a2274a8df7e03
  #include "berberis/guest_os_primitives/guest_thread_manager.h"
  #include "berberis/guest_os_primitives/scoped_pending_signals.h"
  #include "berberis/guest_state/guest_addr.h"
-@@ -59,6 +60,12 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
+@@ -59,6 +60,14 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
    if (g_handle_no_exec_hook != nullptr && g_handle_no_exec_hook(state)) {
      return;
    }
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 +  // The guest may have made the code executable since then, maybe in its handler of this signal.
 +  const GuestAddr pc = GetInsnAddr(cpu);
 +  if (GuestMapShadow::GetInstance()->IsExecutable(pc, 1)) {
 +    TranslationCache::GetInstance()->InvalidateGuestRange(pc, pc + 1);
 +    return;
 +  }
++#endif
    // endregion
    // We are about to raise SIGSEGV. Let guest handler (if any) run immediately.
    // It's safe since guest state is synchronized here. More context at b/143786256.
