@@ -1,0 +1,355 @@
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -486,6 +486,84 @@
+   fma_slow_paths_.clear();
+ }
+ 
++void LiteTranslator::AdvSimdPairwise2SMinMax(const Decoder::AdvSimdThreeSameArgs& args) {
++  // Load only the four active source lanes once and keep them live through
++  // the guard. This avoids the duplicate loads/packing in the generic path.
++  auto packed = AllocTempSimdReg();
++  auto abs = AllocTempSimdReg();
++  auto limit = AllocTempSimdReg();
++  auto exceptional = AllocTempSimdReg();
++  auto mask = AllocTempReg();
++  if (!success()) return;
++  LoadVReg(packed, args.rn);
++  LoadVReg(abs, args.rm);
++  as_.Punpcklqdq(packed, abs);
++  as_.Movdqa(abs, packed);
++  as_.Pslld(abs, int8_t{1});
++  as_.Psrld(abs, int8_t{1});
++  as_.Pcmpeqd(limit, limit);
++  as_.Psrld(limit, int8_t{31});
++  as_.Pslld(limit, int8_t{23});
++  as_.Pcmpgtd(limit, abs);  // abs < min normal
++  as_.Pxor(exceptional, exceptional);
++  as_.Pcmpeqd(exceptional, abs);
++  as_.Pandn(exceptional, limit);  // nonzero subnormal
++  as_.Pcmpeqd(limit, limit);
++  as_.Psrld(limit, int8_t{24});
++  as_.Pslld(limit, int8_t{23});
++  as_.Pcmpgtd(abs, limit);  // abs > infinity (NaN)
++
++  // Keep the normal path identical to the old combined classification:
++  // no extra FPCR load or branch when all active values are ordinary.
++  // Only the rare exceptional branch distinguishes NaN and subnormal.
++  as_.Por(exceptional, abs);
++  as_.Movmskps(mask, exceptional);
++  as_.Testl(mask, mask);
++  auto* ready = as_.MakeLabel();
++  auto* exit = as_.MakeLabel();
++  as_.Jcc(Assembler::Condition::kZero, *ready);
++  as_.Movmskps(mask, abs);
++  as_.Testl(mask, mask);
++  as_.Jcc(Assembler::Condition::kNotZero, *exit);  // Preserve exact NaN semantics.
++  as_.Movl(mask, {.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
++  as_.Testl(mask, int32_t{1 << 24});
++  as_.Jcc(Assembler::Condition::kNotZero, *exit);  // Preserve FZ=1 tie semantics.
++  // Cache and actual controls must agree. Require DAZ/FTZ clear and
++  // denormal exception masked
++  // too, so a subnormal never takes a new host-dependent execution path.
++  // [rsp] is the existing generated-code MXCSR scratch slot.
++  as_.Stmxcsr({.base = Assembler::rsp, .disp = 0});
++  as_.Movl(mask, {.base = Assembler::rsp, .disp = 0});
++  as_.Andl(mask, int32_t{0x8140});
++  as_.Cmpl(mask, int32_t{0x0100});
++  as_.Jcc(Assembler::Condition::kNotEqual, *exit);
++  recovery_exits_.push_back(
++      {exit, GetInsnAddr(), CaptureModifiedRegs(), /*interpret=*/true});
++  as_.Bind(ready);
++
++  // With FZ=0, MSR FPCR cleared both DAZ and FTZ; host compares are exact even
++  // for subnormal operands. Host DE is intentionally not mirrored into FPSR.
++  // Non-NaN inputs (including infinities) have symmetric min/max results,
++  // except +/-0 ties: OR of both MINs or AND of both MAXs gives ARM's sign.
++  // .2S source packing duplicates only active pairs, never inactive sNaNs.
++  using O = Decoder::AdvSimdThreeSameOpcode;
++  const bool is_max = args.opcode == O::kFmaxpV || args.opcode == O::kFmaxnmpV;
++  as_.Pshufd(abs, packed, static_cast<int8_t>(0x88));
++  as_.Pshufd(packed, packed, static_cast<int8_t>(0xdd));
++  as_.Movdqa(limit, packed);
++  if (is_max) {
++    as_.Maxps(limit, abs);
++    as_.Maxps(abs, packed);
++    as_.Pand(abs, limit);
++  } else {
++    as_.Minps(limit, abs);
++    as_.Minps(abs, packed);
++    as_.Por(abs, limit);
++  }
++  MaskLow64(abs);
++  StoreVReg(args.rd, abs);
++}
++
+ void LiteTranslator::FpNaNGuardSources(std::initializer_list<uint8_t> srcs,
+                                        bool is_double,
+                                        int lanes) {
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -250,6 +250,7 @@
+     FpDataProc2Lowering(args);
+     if (args.opcode == 0b0001) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FDIV
+   }
++  void AdvSimdPairwise2SMinMax(const Decoder::AdvSimdThreeSameArgs& args);
+   void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args) {
+     using O = Decoder::AdvSimdThreeSameOpcode;
+     const O op = args.opcode;
+@@ -258,6 +259,11 @@
+                          op == O::kFmaxnmpV || op == O::kFminnmpV;
+     if (args.is_fp16 || (!min_max && op != O::kFdivV)) return AdvSimdThreeSameLowering(args);
+     const bool is_double = args.size & 1;
++    const bool pairwise = op == O::kFmaxpV || op == O::kFminpV ||
++                          op == O::kFmaxnmpV || op == O::kFminnmpV;
++    if (pairwise && !is_double && !args.q) {
++      return AdvSimdPairwise2SMinMax(args);
++    }
+     if (min_max) FpNaNGuardSources({args.rn, args.rm}, is_double, FpLanes(args.q, is_double));
+     AdvSimdThreeSameLowering(args);
+     if (op == O::kFdivV) FpNaNGuardResult(args.rd, is_double);
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -35,6 +35,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/platform.h"
+@@ -51104,6 +51105,235 @@
+   }
+ }
+ 
++TEST_F(Arm64LiteTranslateRegionTest, FpPairwise2SSubnormalFastPathDoesNotInterpret) {
++  constexpr uint32_t kBases[] = {0x2E20F400u, 0x2EA0F400u, 0x2E20C400u, 0x2EA0C400u};
++  constexpr uint32_t kMsrFpcrX0 = 0xd51b4400;
++  constexpr uint32_t kMrsFpsrX0 = 0xd53b4420;
++  constexpr uint32_t kValues[] = {0u, 0x80000000u, 1u, 0x80000001u,
++                                  0x007fffffu, 0x807fffffu, 0x00800000u,
++                                  0x80800000u, 0x3f800000u, 0xbf800000u,
++                                  0x7f800000u, 0xff800000u};
++  constexpr uint32_t kSticky = (1u << 27) | (1u << 1) | (1u << 4);
++  const auto saved_mxcsr = _mm_getcsr();
++  struct RestoreMxcsr { unsigned saved; ~RestoreMxcsr() { _mm_setcsr(saved); } } restore{saved_mxcsr};
++  for (uint32_t base : kBases) {
++    for (uint32_t rd : {0u, 1u, 2u}) {
++      for (uint32_t rm : {1u, 2u}) {
++        const uint32_t code[] = {base | (rm << 16) | (1u << 5) | rd};
++        const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++        for (bool mapping : {false, true}) {
++          MachineCode generated;
++          // Compile the recovery's interpreter jump to the ordinary exit
++          // trampoline for this test only. The emitted immediate is fixed at
++          // translation, so any runtime fallback returns at the instruction
++          // rather than invisibly executing it in the interpreter.
++          {
++            const HostCodeAddr saved_entry = kEntryInterpret;
++            struct RestoreEntry {
++              HostCodeAddr saved;
++              ~RestoreEntry() { kEntryInterpret = saved; }
++            } restore_entry{saved_entry};
++            kEntryInterpret = kEntryExitGeneratedCode;
++            auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
++                LiteTranslateParams{.end_pc = end, .allow_dispatch = false,
++                                    .enable_reg_mapping = mapping});
++            ASSERT_TRUE(success);
++            ASSERT_EQ(stop_pc, end);
++          }
++          TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++          auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
++          for (uint32_t fpcr : {0u, 1u << 25, 1u << 22, 2u << 22, 3u << 22}) {
++            for (uint32_t a : kValues) {
++              for (uint32_t b : kValues) {
++                auto prepare = [&] {
++                  _mm_setcsr(0x1f80);
++                  state_.cpu.x[0] = fpcr;
++                  Interpret(kMsrFpcrX0);
++                  state_.cpu.emulated_fpsr = (a & 1) ? kSticky : 0;
++                  state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++                  state_.cpu.v[0] = ~__uint128_t{0};
++                  // Inactive upper lanes deliberately contain sNaNs.
++                  state_.cpu.v[1] = (__uint128_t{0x7f800001ff800001ULL} << 64) |
++                                     (uint64_t{a} << 32) | b;
++                  state_.cpu.v[2] = (__uint128_t{0xff8000017f800001ULL} << 64) |
++                                     (uint64_t{b} << 32) | a;
++                };
++                prepare();
++                Interpret(code[0]);
++                const auto expected = state_.cpu.v[rd];
++                Interpret(kMrsFpsrX0);
++                const uint64_t expected_flags = state_.cpu.x[0];
++                prepare();
++                state_.cpu.insn_addr = start;
++                TestingRunGeneratedCode(&state_, host, end);
++                ASSERT_EQ(state_.cpu.insn_addr, end) << "unexpected interpreter exit";
++                EXPECT_TRUE(state_.cpu.v[rd] == expected);
++                EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++                Interpret(kMrsFpsrX0);
++                EXPECT_EQ(state_.cpu.x[0], expected_flags);
++              }
++            }
++          }
++          // Signal restoration can make cached FPCR.FZ diverge from actual
++          // host flush controls. Even with cached FZ=0, do not take the
++          // subnormal fast path in those cases or with unmasked host DE.
++          for (uint32_t mxcsr : {0x1fc0u, 0x9f80u, 0x9fc0u, 0x1e80u}) {
++            _mm_setcsr(mxcsr);
++            state_.cpu.cached_fpcr = 0;
++            state_.cpu.v[1] = 1u;
++            state_.cpu.v[2] = 0;
++            state_.cpu.insn_addr = start;
++            TestingRunGeneratedCode(&state_, host, end);
++            EXPECT_EQ(state_.cpu.insn_addr, start);
++            _mm_setcsr(0x1f80);
++          }
++          for (uint32_t fpcr : {0u, 1u << 24}) {
++            // FZ=1 subnormal still requires the untouched interpreter;
++            // every active NaN requires it even when FZ=0.
++            for (uint32_t input : {1u, 0x7f800001u, 0x7fc01234u}) {
++              if (input == 1u && fpcr == 0u) continue;
++              _mm_setcsr(0x1f80);
++              state_.cpu.x[0] = fpcr;
++              Interpret(kMsrFpcrX0);
++              state_.cpu.v[1] = input;
++              state_.cpu.v[2] = 0;
++              state_.cpu.insn_addr = start;
++              TestingRunGeneratedCode(&state_, host, end);
++              EXPECT_EQ(state_.cpu.insn_addr, start);
++            }
++          }
++        }
++      }
++    }
++  }
++}
++
++// Pairwise min/max must actually lower the instruction, not merely return
++// success for an earlier prefix. Compare each full region with the original
++// interpreter, including exceptional values that deliberately take its slow
++// path, signed zeros, aliased operands and inactive signalling-NaN lanes.
++TEST_F(Arm64LiteTranslateRegionTest, FpPairwise2SExactRegionVsInterpreter) {
++  constexpr uint32_t kBases[] = {
++      0x2E20F400u, 0x2EA0F400u,  // FMAXP/FMINP .2S
++      0x2E20C400u, 0x2EA0C400u,  // FMAXNMP/FMINNMP .2S
++  };
++  static_assert((0x2EA0F400u | (3u << 16) | (1u << 5) | 4u) == 0x2EA3F424u);
++  constexpr uint32_t kS[] = {
++      0x3f800000, 0xc0200000, 0x40000000, 0, 0x80000000, 0x7f800000,
++      0xff800000, 0x00800000, 0x80800000, 0x00000001, 0x807fffff,
++      0x7fc01234, 0xffc04321, 0x7f800123, 0xff800321,
++  };
++  constexpr uint32_t kMsrFpcrX0 = 0xd51b4400;
++  constexpr uint32_t kMrsFpsrX0 = 0xd53b4420;
++  const auto saved_mxcsr = _mm_getcsr();
++  struct RestoreMxcsr { unsigned saved; ~RestoreMxcsr() { _mm_setcsr(saved); } } restore{saved_mxcsr};
++  for (uint32_t base : kBases) {
++    for (uint32_t rd : {0u, 1u, 2u}) {
++      for (uint32_t rm : {1u, 2u}) {
++        const uint32_t code[] = {base | (rm << 16) | (1u << 5) | rd};
++        const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++        MachineCode generated;
++        auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
++            LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++        ASSERT_TRUE(success) << std::hex << code[0];
++        ASSERT_EQ(stop_pc, end) << std::hex << code[0];
++        TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++        auto host_code = GetDefaultCodePoolInstance()->Add(&generated);
++        for (uint32_t fpcr : {0u, 1u << 24, 1u << 25, (1u << 24) | (1u << 25), 3u << 22}) {
++          for (size_t i = 0; i < std::size(kS); ++i) {
++            for (bool reverse : {false, true}) {
++              const size_t j = (i + 1) % std::size(kS);
++              const uint64_t np = (uint64_t{kS[reverse ? i : j]} << 32) | kS[reverse ? j : i];
++              const uint64_t mp = (uint64_t{kS[i]} << 32) | kS[j];
++              const __uint128_t n = (__uint128_t{0x7f8000017f800001ULL} << 64) | np;
++              const __uint128_t m = (__uint128_t{0xff800001ff800001ULL} << 64) | mp;
++              auto prepare = [&] {
++                _mm_setcsr(0x1f80);
++                state_.cpu.x[0] = fpcr;
++                Interpret(kMsrFpcrX0); // actual host MXCSR DAZ/FTZ+rounding update
++                state_.cpu.emulated_fpsr = 1u << 27;
++                state_.cpu.v[0] = ~__uint128_t{0};
++                state_.cpu.v[1] = n;
++                state_.cpu.v[2] = m;
++              };
++              prepare();
++              Interpret(code[0]);
++              const __uint128_t expected = state_.cpu.v[rd];
++              Interpret(kMrsFpsrX0);
++              const uint64_t expected_flags = state_.cpu.x[0];
++              prepare();
++              state_.cpu.insn_addr = start;
++              TestingRunGeneratedCode(&state_, AsHostCode(host_code), end);
++              ASSERT_EQ(state_.cpu.insn_addr, end);
++              EXPECT_TRUE(state_.cpu.v[rd] == expected) << std::hex << code[0] << " fpcr " << fpcr << " case " << i;
++              EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rd] >> 64), 0u);
++              Interpret(kMrsFpsrX0);
++              EXPECT_EQ(state_.cpu.x[0], expected_flags) << std::hex << code[0] << " fpcr " << fpcr << " case " << i;
++            }
++          }
++        }
++      }
++    }
++  }
++}
++
++
++// The new guard clobbers host flags, so #4's lazy NZCV must spill the
++// preceding real CMP before it, including on a NaN interpreter recovery.
++TEST_F(Arm64LiteTranslateRegionTest, FpPairwise2SPreservesAdjacentNzcv) {
++  constexpr uint32_t code[] = {
++      0xf100007f,  // cmp x3, #0
++      0x2ea2f420,  // fminp v0.2s, v1.2s, v2.2s
++      0x9a8700c5,  // csel x5, x6, x7, eq
++  };
++  const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++  struct RestoreMxcsr {
++    unsigned saved;
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore{_mm_getcsr()};
++  for (bool mapping : {false, true}) {
++    MachineCode generated;
++    auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
++        LiteTranslateParams{.end_pc = end, .allow_dispatch = false,
++                            .enable_reg_mapping = mapping});
++    ASSERT_TRUE(success);
++    ASSERT_EQ(stop_pc, end);
++    TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++    auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
++    for (uint64_t x : {0ull, 1ull, ~0ull}) {
++      for (uint32_t v : {0x3f800000u, 1u, 0x7fc01234u, 0x7f800001u}) {
++        auto prepare = [&] {
++          _mm_setcsr(0x1f80);
++          state_.cpu.cached_fpcr = 0;
++          state_.cpu.emulated_fpsr = 0;
++          state_.cpu.x[3] = x;
++          state_.cpu.x[6] = 0x1234;
++          state_.cpu.x[7] = 0x5678;
++          state_.cpu.v[1] = (__uint128_t{0x7f8000017f800001ULL} << 64) |
++                            (uint64_t{0x3f800000} << 32) | v;
++          state_.cpu.v[2] = uint64_t{0xbf800000} << 32;
++        };
++        prepare();
++        for (auto insn : code) Interpret(insn);
++        const auto expected_v = state_.cpu.v[0];
++        const auto expected_flags = state_.cpu.flags;
++        const auto expected_x5 = state_.cpu.x[5];
++        Interpret(0xd53b4420);  // mrs x0, fpsr
++        const auto expected_fpsr = state_.cpu.x[0];
++        prepare();
++        state_.cpu.insn_addr = start;
++        TestingRunGeneratedCode(&state_, host, end);
++        EXPECT_EQ(state_.cpu.insn_addr, end);
++        EXPECT_TRUE(state_.cpu.v[0] == expected_v);
++        EXPECT_EQ(state_.cpu.x[5], expected_x5);
++        EXPECT_EQ(state_.cpu.flags, expected_flags);
++        Interpret(0xd53b4420);
++        EXPECT_EQ(state_.cpu.x[0], expected_fpsr);
++      }
++    }
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
