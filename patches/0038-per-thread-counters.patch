@@ -1,0 +1,319 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 31d5569fd7ce8f0b7fb7567787a9daae25c6df12..02bcd29a8cdfd246c741b39c3afde1ad6987407d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -16,7 +16,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ 
+ #include <algorithm>
+-#include <bit>
++#include <cstddef>
+ #include <cstdint>
+ #include <optional>
+ #include <tuple>
+@@ -28,6 +28,7 @@
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/semantics_player.h"
+ #include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state_arch.h"
+ 
+ #include "arm64_to_x86_64/lite_translator.h"
+ 
+@@ -45,15 +46,14 @@ void Finalize(LiteTranslator* translator, GuestAddr pc) {
+   translator->as()->Finalize();
+ }
+ 
+-void GenIncrementProfileCounter(x86_64::Assembler* as, const LiteTranslateParams& params) {
+-  CHECK(params.counter_location);
+-  *params.counter_location = 0;
+-
+-  as->Movq(as->rcx, std::bit_cast<int64_t>(params.counter_location));
+-  static_assert(sizeof(*params.counter_location) == 4);
+-  as->Addl({.base = as->rcx}, 1);
+-  as->Cmpl({.base = as->rcx}, params.counter_threshold);
+-  as->Jcc(x86_64::Assembler::Condition::kGreater, params.counter_threshold_callback);
++void GenIncrementProfileCounter(x86_64::Assembler* as,
++                                GuestAddr pc,
++                                const LiteTranslateParams& params) {
++  constexpr int32_t kStep = (uint32_t{1} << 31) / kRegionCounterPeriod;
++  const size_t offset = offsetof(ThreadState, region_counters) + 4 * GetRegionCounterIndex(pc);
++  static_assert(sizeof(ThreadState::region_counters[0]) == 4);
++  as->Addl({.base = as->rbp, .disp = static_cast<int32_t>(offset)}, kStep);
++  as->Jcc(x86_64::Assembler::Condition::kOverflow, params.counter_threshold_callback);
+ }
+ 
+ struct PassResult {
+@@ -142,7 +142,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+   Decoder decoder(&sem_player);
+ 
+   if (params.enable_self_profiling) {
+-    GenIncrementProfileCounter(translator.as(), params);
++    GenIncrementProfileCounter(translator.as(), start_pc, params);
+   }
+   if (loop_entry != nullptr) {
+     translator.EmitLoopHead(*loop_entry);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+index f6c66d6f3738d82c29655cbc2cadfb8df08bb21a..3ac38217bbb45de4cf83a4ea1b8e136a58fce565 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+@@ -17,6 +17,7 @@
+ #include "berberis/base/bit_util.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/guest_state/guest_state_arch.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -306,7 +307,6 @@ TEST_F(Arm64LiteLoopTest, LoopUnderRegisterPressureSpillsCorrectly) {
+ TEST_F(Arm64LiteLoopTest, SelfProfilingRegionIsUnchanged) {
+   static const uint32_t code[] = {kAddX1X1X2, kSubsX0X0Imm1, kBack2Cond};
+   GuestAddr start = ToGuestAddr(code);
+-  uint32_t counter = 0;
+   auto translate = [&](MachineCode* machine_code, bool allow_loops) {
+     auto [success, stop_pc] = TryLiteTranslateRegion(start,
+                                                      machine_code,
+@@ -315,7 +315,6 @@ TEST_F(Arm64LiteLoopTest, SelfProfilingRegionIsUnchanged) {
+                                                          .allow_dispatch = false,
+                                                          .enable_self_profiling = true,
+                                                          .allow_in_region_loops = allow_loops,
+-                                                         .counter_location = &counter,
+                                                      });
+     EXPECT_TRUE(success);
+     EXPECT_EQ(stop_pc, start + sizeof(code));
+@@ -329,6 +328,40 @@ TEST_F(Arm64LiteLoopTest, SelfProfilingRegionIsUnchanged) {
+             0);
+ }
+ 
++TEST_F(Arm64LiteLoopTest, SelfProfilingRegionCallsBackPeriodically) {
++  static const uint32_t code[] = {kAddX1X1Imm1, 0xd503201f};  // nop
++  const GuestAddr start = ToGuestAddr(code);
++  const GuestAddr end = start + sizeof(code);
++  MachineCode machine_code;
++  auto [success, stop_pc] = TryLiteTranslateRegion(
++      start,
++      &machine_code,
++      LiteTranslateParams{
++          .end_pc = end,
++          .allow_dispatch = false,
++          .enable_self_profiling = true,
++          .counter_threshold_callback = AsHostCode(kEntryExitGeneratedCode),
++      });
++  ASSERT_TRUE(success);
++  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  const size_t index = GetRegionCounterIndex(start);
++  for (int round = 0; round < 3; round++) {
++    state_.cpu.x[1] = 0;
++    for (uint32_t i = 1; i < kRegionCounterPeriod; i++) {
++      RunOnce(host_code, end);
++    }
++    EXPECT_EQ(state_.cpu.x[1], kRegionCounterPeriod - 1);
++    for (size_t i = 0; i < kNumRegionCounters; i++) {
++      EXPECT_EQ(state_.region_counters[i] != 0, i == index) << i;
++    }
++    // It has not run anything of the region yet.
++    state_.cpu.insn_addr = start;
++    RunOnce(host_code, start);
++    EXPECT_EQ(state_.cpu.x[1], kRegionCounterPeriod - 1);
++    state_.region_counters[index] = 0;
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 6e98e10904e7c57f1b66df05ac0b987715a7c322..32edcc40f9a2a9c1a74bc5b9543d20e5b95e5f4d 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -44,6 +44,8 @@ struct LiteTranslateParams {
+   // access through a tagged pointer then faults, and the caller must see to it
+   // that it is repeated with the tag ignored.
+   bool assume_untagged_addresses = false;
++  // Where riscv64 counts, and how far. Arm64 counts in ThreadState::region_counters, and calls back
++  // every kRegionCounterPeriod times.
+   uint32_t* counter_location = nullptr;
+   uint32_t counter_threshold = config::kGearSwitchThreshold;
+   HostCode counter_threshold_callback =
+diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+index e1661173dff14f99dac1321563c461b9258a8a8c..47e66077298aec42c275ce9586ca9c089e845e2c 100644
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -19,6 +19,7 @@
+ 
+ #include <array>
+ #include <atomic>
++#include <cstddef>
+ #include <cstdint>
+ 
+ #include "berberis/base/config.h"
+@@ -28,6 +29,15 @@
+ 
+ namespace berberis {
+ 
++// See ThreadState::region_counters.
++inline constexpr size_t kNumRegionCounters = 4096;
++inline constexpr uint32_t kRegionCounterPeriod = 4096;
++
++// Regions share a counter if they start in the same 16 bytes, or 64 KB apart.
++constexpr size_t GetRegionCounterIndex(GuestAddr pc) {
++  return pc / 16 % kNumRegionCounters;
++}
++
+ // Guest CPU state + interface to access guest memory.
+ struct ThreadState {
+   CPUState cpu;
+@@ -62,6 +72,12 @@ struct ThreadState {
+ 
+   // Is Optimized ABI currently enabled.
+   bool is_optimized_inter_region_abi_enabled = false;
++
++  // How often the thread entered lite translated regions, in units that make the counter overflow
++  // after kRegionCounterPeriod times. Only then they are added to GuestCodeEntry: threads that run
++  // the same code would otherwise take its cache line from each other every time.
++  // At the end, so that pages without a counter in use take no memory.
++  int32_t region_counters[kNumRegionCounters];
+ };
+ 
+ inline constexpr unsigned kNumGuestRegs = std::size(CPUState{}.x);
+diff --git a/runtime/arm64/execute_guest_test.cc b/runtime/arm64/execute_guest_test.cc
+index 1abf14e5afea6a0107879d35090a7a4bb9be8df1..0c2f075fd8dc8dc9bcccfb74c39fc7989b4c4ef8 100644
+--- a/runtime/arm64/execute_guest_test.cc
++++ b/runtime/arm64/execute_guest_test.cc
+@@ -377,7 +377,8 @@ TEST(Arm64ExecuteGuest, GearUpWhileOtherThreadsRunAndInvalidate) {
+ }
+ 
+ // Calls x10 functions of 32 bytes, starting at x9, x0 times.
+-alignas(16) constexpr uint32_t kCallFunctions[] = {
++// Aligned not to share ThreadState::region_counters with functions at the end of a page.
++alignas(1024) constexpr uint32_t kCallFunctions[] = {
+     0xaa0903ec,  // loop: mov x12, x9
+     0xaa0a03ed,  // mov x13, x10
+     0xd63f0180,  // next: blr x12
+@@ -405,6 +406,29 @@ void CallFunctions(uint32_t* code, size_t num, uint64_t loops) {
+   EXPECT_EQ(cpu_state.x[1], loops * num * 7);
+ }
+ 
++// Every thread counts on its own at first, but it takes all of them together to gear up.
++TEST(Arm64ExecuteGuest, ThreadsGearUpTogether) {
++  alignas(1024) static uint32_t area[256];
++  uint32_t* code = &area[128];
++  WriteFunctions(code, 1);
++  InitBerberis();
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++  shadow->SetExecutable(ToGuestAddr(code), 32);
++  auto kind_after = [&](uint64_t loops) {
++    std::thread([&] { CallFunctions(code, 1, loops); }).join();
++    OptimizerThread::GetInstance()->WaitUntilIdleForTesting();
++    return TranslationCache::GetInstance()
++        ->LookupGuestCodeEntryUnsafeForTesting(ToGuestAddr(code))
++        ->kind;
++  };
++  constexpr uint64_t kLoops = config::kGearSwitchThreshold / 2 + kRegionCounterPeriod / 2;
++  EXPECT_EQ(kind_after(kLoops), GuestCodeEntry::Kind::kLiteTranslated);
++  EXPECT_EQ(kind_after(kLoops), GuestCodeEntry::Kind::kHeavyOptimized);
++  shadow->ClearExecutable(ToGuestAddr(code), 32);
++  shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++}
++
+ // Guest code may disappear while OptimizerThread still has to optimize it. Here it is also right
+ // before a page that is mapped, but behind the end of the file.
+ TEST(Arm64ExecuteGuest, UnmapCodeBeingOptimized) {
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 46e9bc6ce73a380838d1340cbcba78be6dc85cec..51331b96ca39fc00bb5cef19af3a514edca33ddd 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -30,6 +30,7 @@
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_os_primitives/guest_signal.h"
+ #include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state_arch.h"
+ #include "berberis/guest_state/guest_state_opaque.h"
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+@@ -332,7 +333,6 @@ void TranslateLockedRegion(GuestAddr pc,
+     LiteTranslateParams params;
+     if (g_translation_mode == TranslationMode::kTwoGear) {
+       params.enable_self_profiling = true;
+-      params.counter_location = &entry->invocation_counter;
+     }
+     std::tie(success, host_code_piece, size, kind) = TryLiteTranslateAndInstallRegion(pc, params);
+   }
+@@ -452,6 +452,11 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   // self-profiling is enabled, which the default (single-gear) mode never does.
+   CHECK(g_translation_mode == TranslationMode::kTwoGear);
+   const GuestAddr pc = GetInsnPc(state->cpu.insn_addr);
++  state->region_counters[GetRegionCounterIndex(pc)] = 0;
++  if (TranslationCache::GetInstance()->AddInvocations(pc, kRegionCounterPeriod) <
++      int32_t{config::kGearSwitchThreshold}) {
++    return;
++  }
+   if (!IsOptimizerThreadEnabled() ||
+       !OptimizerThread::GetInstance()->Add(pc, kOptimizerCallbacks)) {
+     TranslateRegion<TranslationGear::kSecond>(pc);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 883d0b1426f446e1d64c232a952bc9f8460ed4c0..cd9c6e7368ac063df02557b03b794d2662c109ea 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -154,6 +154,10 @@ class TranslationCache {
+   // counter from reaching the threshold again.
+   [[nodiscard]] GuestCodeEntry* LockForGearUpTranslation(GuestAddr pc);
+ 
++  // Adds to the invocation counter of the entry for pc. Returns the new value, which is negative
++  // while a thread gears it up, or 0 if there is no entry.
++  int32_t AddInvocations(GuestAddr pc, uint32_t num);
++
+   // Gives up an entry locked by LockForGearUpTranslation. If its lite translation is still valid,
+   // that counts up to the next attempt.
+   void AbandonGearUp(GuestAddr pc, GuestCodeEntry* entry);
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 3a74fc466083f517727ffad016f39b5db4c3132f..03ad517a4f02ef87098b0baa7dc54a5a201e02d7 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -105,6 +105,14 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+   return entry;
+ }
+ 
++int32_t TranslationCache::AddInvocations(GuestAddr pc, uint32_t num) {
++  Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
++  auto* entry = shard.LookupGuestCodeEntryUnsafe(pc);
++  // ChooseGearUp may be looking.
++  return entry ? static_cast<int32_t>(std::atomic_ref(entry->invocation_counter) += num) : 0;
++}
++
+ void TranslationCache::SetInvocationCounterUnsafe(GuestCodeEntry* entry, uint32_t value) {
+   // Lite translator may update the counter non-atomically for efficiency, but here
+   // we can be more strict.
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index bd876b854f67fb1cef8c68e59cbb003abbdb49ea..4e674ac8639139167a1e88214c85b416546455c3 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -471,6 +471,27 @@ TEST(TranslationCacheTest, LockForGearUpTranslation) {
+   ASSERT_FALSE(tc.AddAndLockForTranslation(kGuestPC, 0));
+ }
+ 
++TEST(TranslationCacheTest, AddInvocations) {
++  TranslationCache tc;
++  EXPECT_EQ(tc.AddInvocations(kGuestPC, 1000), 0);
++  for (GuestAddr pc : {kGuestPC, kGuestPC + 4}) {
++    ASSERT_TRUE(Translate(&tc, pc, 4, kHostCodeStub));
++    tc.LookupGuestCodeEntryUnsafeForTesting(pc)->kind = GuestCodeEntry::Kind::kLiteTranslated;
++  }
++  EXPECT_EQ(tc.AddInvocations(kGuestPC, 1000), 1000);
++  EXPECT_EQ(tc.AddInvocations(kGuestPC, 1000), 2000);
++  EXPECT_EQ(tc.AddInvocations(kGuestPC + 4, 1000), 1000);
++
++  // Then it tells which one is hotter.
++  GuestCodeEntry* entries[] = {tc.LockForGearUpTranslation(kGuestPC),
++                               tc.LockForGearUpTranslation(kGuestPC + 4)};
++  auto choose = [&] { return tc.ChooseGearUp(2, [&](size_t i) { return entries[i]; }); };
++  EXPECT_LT(tc.AddInvocations(kGuestPC, 1000), 0);
++  EXPECT_EQ(choose(), (std::pair{size_t{0}, true}));
++  EXPECT_LT(tc.AddInvocations(kGuestPC + 4, 2000), 0);
++  EXPECT_EQ(choose(), (std::pair{size_t{1}, true}));
++}
++
+ TEST(TranslationCacheTest, InvalidateGearingUp) {
+   TranslationCache tc;
+   ASSERT_TRUE(Translate(&tc, kGuestPC, 8, kHostCodeStub));

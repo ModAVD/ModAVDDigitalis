@@ -1,0 +1,939 @@
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index a9c4435457f2db429177a50ead25c3493e5fa895..c0760c84ef38afabfb7cda9e47b9411630b79d55 100644
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -82,6 +82,7 @@ void GenTrampolineAdaptor(MachineCode* mc,
+   }
+ 
+   EmitStoreMappedRegsIfNeeded(&as);
++  EmitPendingFenceIfNeeded(&as);
+ 
+   // void Trampoline(void*, ThreadState*);
+   as.Movq(as.rdi, reinterpret_cast<intptr_t>(callee));
+diff --git a/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
+index e54a9223e93bbda7e99d483d248bd85c72e8e850..3619a12de6ddc9215fb4dd36644e3846ffd1b069 100644
+--- a/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/arm64_to_x86_64/code_gen_lib.cc
+@@ -60,4 +60,16 @@ void EmitLoadMappedRegsIfNeeded(x86_64::Assembler* as) {
+   as->Bind(end_label);
+ }
+ 
++void EmitPendingFenceIfNeeded(x86_64::Assembler* as) {
++  const x86_64::Assembler::Operand pending{.base = as->rbp,
++                                           .disp = offsetof(ThreadState, is_stlr_fence_pending)};
++  x86_64::Assembler::Label* end_label = as->MakeLabel();
++  as->Cmpb(pending, int8_t{0});
++  as->Jcc(x86_64::Assembler::Condition::kEqual, *end_label);
++  // XCHG with memory is implicitly LOCKed: a full fence, which also clears the note.
++  as->Xorl(as->rax, as->rax);
++  as->Xchgb(as->rax, pending);
++  as->Bind(end_label);
++}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+index 1e5c47356199b8fd2ce0176793cdf06321892b4f..30e84b0bbed87cb9b6ea6fa31cf8fecda0f01423 100644
+--- a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
++++ b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/code_gen_lib.h
+@@ -45,6 +45,8 @@ void EmitIndirectJump(Assembler* as, Assembler::Register target);
+ 
+ void EmitStoreMappedRegsIfNeeded(x86_64::Assembler* as);
+ void EmitLoadMappedRegsIfNeeded(x86_64::Assembler* as);
++// The full fence that earlier guest stores still lack, if any. Clobbers rax and flags.
++void EmitPendingFenceIfNeeded(x86_64::Assembler* as);
+ 
+ void EmitSyscall(x86_64::Assembler* as, GuestAddr pc);
+ // region digitalis
+diff --git a/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc
+index 50c97608dddecac85fca7d60ebf85436e2c41a7b..2ac1af02a3358e53401cce868c00eae3b5be3f95 100644
+--- a/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/riscv64_to_x86_64/code_gen_lib.cc
+@@ -28,4 +28,8 @@ void EmitLoadMappedRegsIfNeeded(x86_64::Assembler* /*as*/) {
+   // This feature is not currently enabled for riscv64.
+ }
+ 
++void EmitPendingFenceIfNeeded(x86_64::Assembler* /*as*/) {
++  // The riscv64 translators emit every fence where it belongs.
++}
++
+ }  // namespace berberis
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+index afd514d8c57ee94085d0baa64b1a4f2bee92286e..79b5e277b75ab93b8fba9c6a34ef1c18a94002d8 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+@@ -852,6 +852,11 @@ class Decoder {
+     kLdumin,   // Atomic unsigned min
+   };
+ 
++  // The atomics that load and store in one instruction. On x86 all of them take a LOCKed one.
++  static constexpr bool IsReadModifyWrite(AtomicOp op) {
++    return op >= AtomicOp::kCas && op != AtomicOp::kLdxp && op != AtomicOp::kStxp;
++  }
++
+   struct LoadStoreExclusiveArgs {
+     AtomicOp op;
+     uint8_t rt;        // Data register
+diff --git a/cpu_emulation/heavy_optimizer/arm64/Android.bp b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+index 14f0015843744046990aa06d34bda177f868515d..107e8774930e63f0de97fb32118439137edd8fd5 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/Android.bp
++++ b/cpu_emulation/heavy_optimizer/arm64/Android.bp
+@@ -75,6 +75,7 @@ cc_test_library {
+         "berberis_test_utils_headers",
+         "libberberis_backend_headers_arm64_to_x86_64",
+         "libberberis_base_headers",
++        "libberberis_code_gen_lib_headers",
+         "libberberis_decoder_arm64_headers",
+         "libberberis_guest_state_arm64_headers",
+         "libberberis_heavy_optimizer_arm64_headers",
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index bfd765f2c2a31dfe6b2fc2068ca563935a801b3a..d0901f57b8a85be0deb17bd4b90710ae5fbdbfe0 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -43,6 +43,10 @@ namespace berberis {
+ 
+ namespace {
+ 
++constexpr x86_64::MemoryOperand kStlrFencePending{
++    .base = x86_64::kMachineRegRBP,
++    .disp = offsetof(ThreadState, is_stlr_fence_pending)};
++
+ // Process-global heavy-tier bail histogram. Relaxed atomics: best-effort
+ // diagnostic counters, not a synchronization point. Only mutated under
+ // Tracing::IsOn(), so production builds never touch it.
+@@ -2243,6 +2247,15 @@ void HeavyOptimizerFrontend::EmitFcvtz(const Decoder::FpIntConvArgs& args,
+ // interpreter tiers share one monitor scheme for the same guest.
+ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args,
+                                                 Register base) {
++  EmitLoadStoreExclusive(args, base);
++  // LOCKed instructions are full fences.
++  if (success() && Decoder::IsReadModifyWrite(args.op)) {
++    GenRaw<x86_64::MovbOpImm>(kStlrFencePending, int8_t{0});
++  }
++}
++
++void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args,
++                                                    Register base) {
+   if (!success()) {
+     return;
+   }
+@@ -2258,6 +2271,7 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+   switch (args.op) {
+     case Decoder::AtomicOp::kLdar: {
+       // Load-acquire: x86-TSO provides acquire ordering for all loads.
++      PendingStlrFence();
+       Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
+       if (!success()) {
+         return;
+@@ -2271,7 +2285,9 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+     case Decoder::AtomicOp::kStlr: {
+       // Store-release: x86-TSO gives release ordering for free, but ARM STLR is
+       // sequentially consistent (RCsc) and also orders the store before later
+-      // LDARs. x86 permits StoreLoad reordering, so emit a fence after the store.
++      // LDARs. x86 permits StoreLoad reordering, so a fence has to come between them.
++      // It costs many times the store: only note that it is due (see
++      // is_stlr_fence_pending).
+       // The SFENCE before it orders earlier stores to write-combining memory.
+       Register data = (args.rt != 31) ? GetReg(args.rt) : GetImm(0);
+       if (!success()) {
+@@ -2279,12 +2295,19 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+       }
+       StoreStoreBarrier();
+       Store(lss, base, 0, data);
+-      StoreLoadFence();
++      if (AreMfenceBarriersForced()) {
++        GenRaw<x86_64::Mfence>();
++      } else {
++        GenRaw<x86_64::MovbOpImm>(kStlrFencePending, int8_t{1});
++      }
+       return;
+     }
+ 
+     case Decoder::AtomicOp::kLdxr: {
+       // Load-exclusive: load the value, then record the reservation.
++      if (args.acquire) {
++        PendingStlrFence();
++      }
+       Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
+       if (!success()) {
+         return;
+@@ -2842,9 +2865,12 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
+       // LDXP/LDAXP (load-exclusive pair). Loads Rt:Rt2 atomically and arms the
+       // monitor (reservation_address = base, reservation_value = the full pair).
+       // Mirrors lite_translator_int_carry_excl.inc's kLdxp. x86 TSO gives
+-      // acquire order for free, so LDAXP needs no extra fence.
++      // acquire order for free, so LDAXP needs no fence after it.
+       if (args.size == 2) {
+         // 32-bit pair: a single aligned 64-bit load is atomic on x86.
++        if (args.acquire) {
++          PendingStlrFence();
++        }
+         Register pair = std::get<0>(Gen<x86_64::MovqRegOp>({.base = base}));
+         GenRecoveryBlockForLastInsn();
+         // reservation_address = base; reservation_value = the 64-bit pair.
+@@ -3032,9 +3058,15 @@ void HeavyOptimizerFrontend::StoreLoadFence() {
+     GenRaw<x86_64::Mfence>();
+     return;
+   }
+-  // Implicitly LOCKed: a full barrier for write-back memory, cheaper than MFENCE. The word is in
+-  // the red zone below the spill slots.
+-  Gen<x86_64::XchglRegOp>(GetImm(0), {.base = x86_64::kMachineRegRSP, .disp = -8});
++  // Implicitly LOCKed: a full barrier for write-back memory, cheaper than MFENCE. That settles the
++  // fence of an earlier STLR, too.
++  Gen<x86_64::XchgbRegOp>(GetImm(0), kStlrFencePending);
++}
++
++void HeavyOptimizerFrontend::PendingStlrFence() {
++  EmitCold(x86_64::Assembler::Condition::kNotEqual,
++           std::get<0>(Gen<x86_64::CmpbOpImm>(kStlrFencePending, int8_t{0})),
++           [this] { StoreLoadFence(); });
+ }
+ 
+ void HeavyOptimizerFrontend::RecordBail(BailReason reason) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 17c2437c3ac2b32ffea83761fd1fa73558b07af7..61adecca10d0a36e5ecf58058d48fba861e56ab7 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -710,8 +710,11 @@ class HeavyOptimizerFrontend {
+   // sites. Called from Undefined() only when Tracing::IsOn().
+   void RecordBail(BailReason reason);
+ 
++  void EmitLoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base);
+   // Orders everything before it ahead of every later load.
+   void StoreLoadFence();
++  // The same, if an earlier STLR has left its fence to the loads it has to stay ahead of.
++  void PendingStlrFence();
+ 
+   // ThreadState offsets (computed directly; arm64 guest_state has no
+   // GetThreadStateRegOffset helper like riscv64).
+diff --git a/cpu_emulation/heavy_optimizer/arm64/memory_ordering_tests.cc b/cpu_emulation/heavy_optimizer/arm64/memory_ordering_tests.cc
+index 36dbfdf9a0a467e02afe6a8f562195eb63325dac..390c489998127eab25d07b426e6e648e663f84f1 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/memory_ordering_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/memory_ordering_tests.cc
+@@ -1,20 +1,29 @@
+-// Guest store-to-load ordering, the one ordering x86 does not give for free, in both tiers: which
+-// instructions emit which fence, and a two-thread litmus test that the fence is enough.
++// Guest store-to-load ordering, the one ordering x86 does not give for free: which instructions
++// emit which fence in both tiers, and litmus tests with two and three threads that the fences are
++// enough, wherever the store and the load run.
+ 
+ #include "gtest/gtest.h"
+ 
+ #include <atomic>
++#include <cctype>
++#include <cstddef>
+ #include <cstdint>
++#include <cstdio>
++#include <functional>
++#include <memory>
+ #include <string>
+ #include <thread>
+ #include <vector>
+ 
+ #include "berberis/assembler/machine_code.h"
++#include "berberis/code_gen_lib/gen_adaptor.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
++#include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/scoped_exec_region.h"
+ 
+@@ -22,12 +31,26 @@ namespace berberis {
+ 
+ namespace {
+ 
+-constexpr uint32_t kStlrX0X1 = 0xc89ffc20;   // stlr x0, [x1]
+-constexpr uint32_t kStlrW0X1 = 0x889ffc20;   // stlr w0, [x1]
+-constexpr uint32_t kStlrbW0X1 = 0x089ffc20;  // stlrb w0, [x1]
+-constexpr uint32_t kLdarX3X2 = 0xc8dffc43;   // ldar x3, [x2]
+-constexpr uint32_t kStrX0X1 = 0xf9000020;    // str x0, [x1]
+-constexpr uint32_t kLdrX3X2 = 0xf9400043;    // ldr x3, [x2]
++constexpr uint32_t kStlrX0X1 = 0xc89ffc20;       // stlr x0, [x1]
++constexpr uint32_t kStlrW0X1 = 0x889ffc20;       // stlr w0, [x1]
++constexpr uint32_t kStlrbW0X1 = 0x089ffc20;      // stlrb w0, [x1]
++constexpr uint32_t kLdarX3X2 = 0xc8dffc43;       // ldar x3, [x2]
++constexpr uint32_t kLdarX6X7 = 0xc8dffce6;       // ldar x6, [x7]
++constexpr uint32_t kLdxrX6X7 = 0xc85f7ce6;       // ldxr x6, [x7]
++constexpr uint32_t kStxrW8X6X7 = 0xc8087ce6;     // stxr w8, x6, [x7]
++constexpr uint32_t kLdaxrX3X2 = 0xc85ffc43;      // ldaxr x3, [x2]
++constexpr uint32_t kLdaxpW3W6X2 = 0x887f9843;    // ldaxp w3, w6, [x2]
++constexpr uint32_t kLdaxpX3X6X2 = 0xc87f9843;    // ldaxp x3, x6, [x2]
++constexpr uint32_t kLdaddaXzrX3X2 = 0xf8bf0043;  // ldadda xzr, x3, [x2]
++constexpr uint32_t kLdsetaXzrX3X2 = 0xf8bf3043;  // ldseta xzr, x3, [x2]
++constexpr uint32_t kLdaddXzrX6X7 = 0xf83f00e6;   // ldadd xzr, x6, [x7]
++constexpr uint32_t kLdclrXzrX6X7 = 0xf83f10e6;   // ldclr xzr, x6, [x7]
++constexpr uint32_t kLdsmaxXzrX6X7 = 0xf83f40e6;  // ldsmax xzr, x6, [x7]
++constexpr uint32_t kSwpXzrX6X7 = 0xf83f80e6;     // swp xzr, x6, [x7]
++constexpr uint32_t kCasX6X6X7 = 0xc8a67ce6;      // cas x6, x6, [x7]
++constexpr uint32_t kCaspX8X8X7 = 0x48287ce8;     // casp x8, x9, x8, x9, [x7]
++constexpr uint32_t kStrX0X1 = 0xf9000020;        // str x0, [x1]
++constexpr uint32_t kLdrX3X2 = 0xf9400043;        // ldr x3, [x2]
+ constexpr uint32_t kDmbSy = 0xd5033fbf;
+ constexpr uint32_t kDmbIsh = 0xd5033bbf;
+ constexpr uint32_t kDmbNsh = 0xd50337bf;
+@@ -50,10 +73,13 @@ constexpr uint32_t BneBy(int32_t offset) {
+ 
+ class Arm64MemoryOrderingTest : public ::testing::TestWithParam<bool> {
+  protected:
+-  static void Translate(const uint32_t* code, size_t size, MachineCode* machine_code) {
++  static void Translate(const uint32_t* code,
++                        size_t size,
++                        MachineCode* machine_code,
++                        bool heavy = GetParam()) {
+     GuestAddr start = ToGuestAddr(code);
+     GuestAddr end_pc = start + size * 4;
+-    if (GetParam()) {
++    if (heavy) {
+       auto [stop, ok, n] =
+           HeavyOptimizeRegion(start, machine_code, HeavyOptimizeParams{.end_pc = end_pc});
+       ASSERT_TRUE(ok);
+@@ -69,8 +95,9 @@ class Arm64MemoryOrderingTest : public ::testing::TestWithParam<bool> {
+     }
+   }
+ 
+-  // "sfence", "xchg", "mfence" or "" for the fences emitted for a one-instruction region.
+-  static std::string FenceFor(uint32_t insn) {
++  // What a one-instruction region does about ordering: "sfence", "mfence", and with
++  // is_stlr_fence_pending: "note" (sets it), "settle" (clears it), "check" and "xchg".
++  static std::string FencesFor(uint32_t insn) {
+     static uint32_t code[1];
+     code[0] = insn;
+     MachineCode machine_code;
+@@ -81,107 +108,284 @@ class Arm64MemoryOrderingTest : public ::testing::TestWithParam<bool> {
+     for (char c : text) {
+       if (isxdigit(c)) bytes += static_cast<char>(tolower(c));
+     }
++    // Little-endian disp32 behind opcode and ModRM.
++    char pending[9];
++    snprintf(pending,
++             sizeof(pending),
++             "%08x",
++             __builtin_bswap32(offsetof(ThreadState, is_stlr_fence_pending)));
+     std::string found;
+-    if (bytes.find("0faef8") != std::string::npos) found += "sfence";
+-    if (bytes.find("0faef0") != std::string::npos) found += "mfence";
+-    // 87 /r with [rsp - 8]: the register field is free.
+-    for (size_t i = 0; i + 8 <= bytes.size(); i += 2) {
+-      if (bytes.substr(i, 2) == "87" && bytes.substr(i + 4, 4) == "24f8") found += "xchg";
++    for (size_t i = 0; i + 6 <= bytes.size(); i += 2) {
++      if (bytes.compare(i, 6, "0faef8") == 0) found += "sfence ";
++      if (bytes.compare(i, 6, "0faef0") == 0) found += "mfence ";
++      if (i < 4 || bytes.compare(i, 8, pending) != 0) continue;
++      const std::string opcode = bytes.substr(i - 4, 2);
++      if (opcode == "86") found += "xchg ";
++      if (opcode == "80") found += "check ";
++      if (opcode == "c6") found += bytes.substr(i + 8, 2) == "01" ? "note " : "settle ";
+     }
+     return found;
+   }
+ 
+-  // Thread 0 counts up in X and records what it reads from Y, thread 1 the other way around. If
+-  // thread 0 stored i in X and then read y from Y, thread 1's store of y + 1 comes later, so
+-  // thread 1 must read at least i from X after it. Returns how often it did not.
+-  static size_t CountStoreLoadReorderings(const std::vector<uint32_t>& body) {
+-    constexpr size_t kRounds = 2'000'000;
+-    static uint32_t code[16];
+-    size_t n = 0;
+-    code[n++] = kAddX0X0Imm1;
+-    for (uint32_t insn : body) code[n++] = insn;
+-    code[n++] = kStrX3X4Post8;
+-    code[n++] = kSubsX5X5Imm1;
+-    code[n] = BneBy(-4 * static_cast<int32_t>(n));
+-    n++;
+-
+-    const GuestAddr stop_pc = ToGuestAddr(code + n);
+-    auto* cache = TranslationCache::GetInstance();
+-    cache->InvalidateGuestRange(ToGuestAddr(code), stop_pc + 4);
+-    MachineCode machine_code;
+-    Translate(code, n, &machine_code);
+-    ScopedExecRegion exec(&machine_code);
+-    cache->SetStop(stop_pc);
++  static constexpr size_t kRounds = 1'000'000;
++  using Log = std::vector<uint64_t>;
+ 
+-    alignas(128) static uint64_t cells[32];
+-    cells[0] = cells[16] = 0;
+-    std::vector<uint64_t> seen[2] = {std::vector<uint64_t>(kRounds),
+-                                     std::vector<uint64_t>(kRounds)};
+-    std::atomic<int> ready{0};
+-    auto run = [&](int self) {
++  // Counts up in x0 and runs body, kRounds times, logging x3 each time.
++  class GuestLoop {
++   public:
++    explicit GuestLoop(const std::vector<uint32_t>& body) {
++      size_t n = 0;
++      code_[n++] = kAddX0X0Imm1;
++      for (uint32_t insn : body) code_[n++] = insn;
++      code_[n++] = kStrX3X4Post8;
++      code_[n++] = kSubsX5X5Imm1;
++      code_[n] = BneBy(-4 * static_cast<int32_t>(n));
++      n++;
++      stop_pc_ = ToGuestAddr(code_ + n);
++      auto* cache = TranslationCache::GetInstance();
++      cache->InvalidateGuestRange(ToGuestAddr(code_), stop_pc_ + 4);
++      Translate(code_, n, &machine_code_);
++      exec_ = std::make_unique<ScopedExecRegion>(&machine_code_);
++      cache->SetStop(stop_pc_);
++    }
++    ~GuestLoop() { TranslationCache::GetInstance()->TestingClearStop(stop_pc_); }
++
++    void Run(uint64_t* x1, uint64_t* x2, Log* log) const {
++      alignas(16) uint64_t scratch[2] = {};
+       ThreadState state{};
+-      state.cpu.x[1] = ToGuestAddr(&cells[self * 16]);
+-      state.cpu.x[2] = ToGuestAddr(&cells[(1 - self) * 16]);
+-      state.cpu.x[4] = ToGuestAddr(seen[self].data());
++      state.cpu.x[1] = ToGuestAddr(x1);
++      state.cpu.x[2] = ToGuestAddr(x2);
++      state.cpu.x[4] = ToGuestAddr(log->data());
+       state.cpu.x[5] = kRounds;
+-      ready++;
+-      while (ready != 2) {
+-      }
++      state.cpu.x[7] = ToGuestAddr(scratch);
+       // A region may leave through its pending-signal check or, in a one-iteration region, at the
+       // back-edge; either way it continues at the loop head.
+       do {
+-        state.cpu.insn_addr = ToGuestAddr(code);
+-        berberis_RunGeneratedCode(&state, exec.get());
+-      } while (state.cpu.insn_addr == ToGuestAddr(code));
+-      EXPECT_EQ(state.cpu.insn_addr, stop_pc);
++        state.cpu.insn_addr = ToGuestAddr(code_);
++        berberis_RunGeneratedCode(&state, exec_->get());
++      } while (state.cpu.insn_addr == ToGuestAddr(code_));
++      EXPECT_EQ(state.cpu.insn_addr, stop_pc_);
+       EXPECT_EQ(state.cpu.x[0], kRounds);
+-    };
+-    std::thread other(run, 1);
+-    run(0);
+-    other.join();
+-    cache->TestingClearStop(stop_pc);
++    }
++
++   private:
++    static inline uint32_t code_[16];
++    GuestAddr stop_pc_;
++    MachineCode machine_code_;
++    std::unique_ptr<ScopedExecRegion> exec_;
++  };
++
++  enum Runner { kLite, kHeavy, kInterpreter, kHostCall };
++
++  // One guest instruction, or a host function that does a seq_cst load like kLdarX3X2.
++  class Step {
++   public:
++    Step(Runner runner, uint32_t insn) : runner_(runner), code_{insn} {
++      auto* cache = TranslationCache::GetInstance();
++      cache->InvalidateGuestRange(pc(), stop_pc() + 4);
++      if (runner == kInterpreter) return;
++      if (runner == kHostCall) {
++        GenTrampolineAdaptor(&machine_code_, pc(), AsHostCode(HostLoad), nullptr, "HostLoad");
++      } else {
++        Translate(code_, 1, &machine_code_, runner == kHeavy);
++      }
++      exec_ = std::make_unique<ScopedExecRegion>(&machine_code_);
++      cache->SetStop(stop_pc());
++    }
++    ~Step() {
++      if (exec_) TranslationCache::GetInstance()->TestingClearStop(stop_pc());
++    }
++
++    void Run(ThreadState* state) const {
++      state->cpu.insn_addr = pc();
++      if (runner_ == kInterpreter) {
++        InterpretInsn(state);
++      } else {
++        state->cpu.x[30] = stop_pc();
++        berberis_RunGeneratedCode(state, exec_->get());
++      }
++    }
++
++   private:
++    static void HostLoad(void*, ThreadState* state) {
++      state->cpu.x[3] =
++          ToHostAddr<std::atomic<uint64_t>>(state->cpu.x[2])->load(std::memory_order_seq_cst);
++    }
++    GuestAddr pc() const { return ToGuestAddr(code_); }
++    GuestAddr stop_pc() const { return pc() + 4; }
++
++    Runner runner_;
++    uint32_t code_[2];
++    MachineCode machine_code_;
++    std::unique_ptr<ScopedExecRegion> exec_;
++  };
+ 
++  // Starts all functions at the same time and waits for them.
++  static void RunThreads(const std::vector<std::function<void()>>& functions) {
++    std::atomic<size_t> ready{0};
++    std::vector<std::thread> threads;
++    for (const auto& function : functions) {
++      threads.emplace_back([&] {
++        ready++;
++        while (ready != functions.size()) {
++        }
++        function();
++      });
++    }
++    for (auto& thread : threads) thread.join();
++  }
++
++  // Thread 0 counts up in X and logs what it reads from Y, thread 1 the other way around. If
++  // thread 0 stored i in X and then read y from Y, thread 1's store of y + 1 comes later, so
++  // thread 1 must read at least i from X after it. Returns how often it did not.
++  template <typename RunFunction>
++  static size_t CountStoreBuffering(RunFunction run) {
++    alignas(128) static uint64_t cells[32];
++    cells[0] = cells[16] = 0;
++    Log seen[2] = {Log(kRounds), Log(kRounds)};
++    RunThreads({[&] { run(&cells[0], &cells[16], &seen[0]); },
++                [&] { run(&cells[16], &cells[0], &seen[1]); }});
+     size_t reorderings = 0;
+     for (size_t i = 0; i < kRounds; i++) {
+-      // Store number y + 1 is recorded at index y.
++      // Store number y + 1 is logged at index y.
+       uint64_t y = seen[0][i];
+       if (y < kRounds && seen[1][y] < i + 1) reorderings++;
+     }
+     return reorderings;
+   }
++
++  static size_t CountStoreBuffering(const std::vector<uint32_t>& body) {
++    GuestLoop loop(body);
++    return CountStoreBuffering(
++        [&](uint64_t* x1, uint64_t* x2, Log* log) { loop.Run(x1, x2, log); });
++  }
++
++  static size_t CountStoreBuffering(const Step& store, const Step& load) {
++    return CountStoreBuffering([&](uint64_t* x1, uint64_t* x2, Log* log) {
++      ThreadState state{};
++      state.cpu.x[1] = ToGuestAddr(x1);
++      state.cpu.x[2] = ToGuestAddr(x2);
++      for (uint64_t& entry : *log) {
++        state.cpu.x[0]++;
++        store.Run(&state);
++        load.Run(&state);
++        entry = state.cpu.x[3];
++      }
++    });
++  }
++
++  // Host thread 0 counts up in X, the guest in Y and logs what it reads from X, host thread 1
++  // reads X, then Y. If that read x and y, the guest's store of y + 1 comes later than thread 0's
++  // of x, so the guest must read at least x after it. Returns how often it did not.
++  static size_t CountThreeThreadReorderings(const std::vector<uint32_t>& body) {
++    GuestLoop loop(body);
++    alignas(128) static uint64_t cells[32];
++    cells[0] = cells[16] = 0;
++    uint64_t *x = &cells[0], *y = &cells[16];
++    Log guest_x(kRounds), host_x(kRounds), host_y(kRounds);
++    std::atomic<bool> done{false};
++    RunThreads({[&] {
++                  for (uint64_t i = 1; !done; i++) __atomic_store_n(x, i, __ATOMIC_RELEASE);
++                },
++                [&] {
++                  loop.Run(y, x, &guest_x);
++                  done = true;
++                },
++                [&] {
++                  for (size_t i = 0; i < kRounds; i++) {
++                    host_x[i] = __atomic_load_n(x, __ATOMIC_ACQUIRE);
++                    host_y[i] = __atomic_load_n(y, __ATOMIC_ACQUIRE);
++                  }
++                }});
++    size_t reorderings = 0;
++    for (size_t i = 0; i < kRounds; i++) {
++      if (host_y[i] < kRounds && guest_x[host_y[i]] < host_x[i]) reorderings++;
++    }
++    return reorderings;
++  }
+ };
+ 
+ INSTANTIATE_TEST_SUITE_P(Tiers, Arm64MemoryOrderingTest, ::testing::Bool(), [](const auto& info) {
+   return info.param ? "Heavy" : "Lite";
+ });
+ 
+-TEST_P(Arm64MemoryOrderingTest, FencePerBarrier) {
+-  EXPECT_EQ(FenceFor(kStlrX0X1), "sfencexchg");
+-  EXPECT_EQ(FenceFor(kStlrW0X1), "sfencexchg");
+-  EXPECT_EQ(FenceFor(kStlrbW0X1), "sfencexchg");
+-  EXPECT_EQ(FenceFor(kDmbIsh), "xchg");
+-  EXPECT_EQ(FenceFor(kDmbNsh), "xchg");
++TEST_P(Arm64MemoryOrderingTest, FencesPerInstruction) {
++  for (uint32_t insn : {kStlrX0X1, kStlrW0X1, kStlrbW0X1}) {
++    EXPECT_EQ(FencesFor(insn), "sfence note ") << std::hex << insn;
++  }
++  for (uint32_t insn : {kLdarX3X2, kLdaxrX3X2, kLdaxpW3W6X2}) {
++    EXPECT_EQ(FencesFor(insn), "check xchg ") << std::hex << insn;
++  }
++  for (uint32_t insn : {kLdaddaXzrX3X2,
++                        kLdsetaXzrX3X2,
++                        kLdaddXzrX6X7,
++                        kLdclrXzrX6X7,
++                        kLdsmaxXzrX6X7,
++                        kSwpXzrX6X7,
++                        kCasX6X6X7,
++                        kCaspX8X8X7}) {
++    EXPECT_EQ(FencesFor(insn), "settle ") << std::hex << insn;
++  }
++  EXPECT_EQ(FencesFor(kDmbIsh), "xchg ");
++  EXPECT_EQ(FencesFor(kDmbNsh), "xchg ");
+   // Also order accesses for observers other than CPUs.
+-  EXPECT_EQ(FenceFor(kDmbSy), "mfence");
+-  EXPECT_EQ(FenceFor(kDmbOsh), "mfence");
+-  EXPECT_EQ(FenceFor(kDsbSy), "mfence");
+-  EXPECT_EQ(FenceFor(kDsbIsh), "mfence");
++  EXPECT_EQ(FencesFor(kDmbSy), "mfence ");
++  EXPECT_EQ(FencesFor(kDmbOsh), "mfence ");
++  EXPECT_EQ(FencesFor(kDsbSy), "mfence ");
++  EXPECT_EQ(FencesFor(kDsbIsh), "mfence ");
+   // Write-combining stores.
+-  EXPECT_EQ(FenceFor(kDmbIshst), "sfence");
+-  EXPECT_EQ(FenceFor(kDsbIshst), "sfence");
++  EXPECT_EQ(FencesFor(kDmbIshst), "sfence ");
++  EXPECT_EQ(FencesFor(kDsbIshst), "sfence ");
+   // x86 already gives these orderings.
+-  for (uint32_t insn : {kLdarX3X2, kDmbIshld, kIsb, kNop}) {
+-    EXPECT_EQ(FenceFor(insn), "") << std::hex << insn;
++  for (uint32_t insn : {kLdxrX6X7, kStxrW8X6X7, kDmbIshld, kIsb, kNop}) {
++    EXPECT_EQ(FencesFor(insn), "") << std::hex << insn;
+   }
+ }
+ 
+-TEST_P(Arm64MemoryOrderingTest, StlrThenLdarStaysOrdered) {
+-  EXPECT_EQ(CountStoreLoadReorderings({kStlrX0X1, kLdarX3X2}), 0u);
++TEST_P(Arm64MemoryOrderingTest, StlrThenAcquireStaysOrdered) {
++  // The 64-bit LDAXP and the atomics order themselves: they are LOCKed.
++  for (uint32_t load :
++       {kLdarX3X2, kLdaxrX3X2, kLdaxpW3W6X2, kLdaxpX3X6X2, kLdaddaXzrX3X2, kLdsetaXzrX3X2}) {
++    EXPECT_EQ(CountStoreBuffering({kStlrX0X1, load}), 0u) << std::hex << load;
++  }
++}
++
++TEST_P(Arm64MemoryOrderingTest, StlrThenLdarStaysOrderedAcrossOthers) {
++  // Accesses to memory of the thread's own, some of which settle the fence.
++  for (uint32_t other : {kLdarX6X7,
++                         kLdxrX6X7,
++                         kStxrW8X6X7,
++                         kLdaddXzrX6X7,
++                         kLdclrXzrX6X7,
++                         kSwpXzrX6X7,
++                         kDmbIsh,
++                         kDmbIshld}) {
++    EXPECT_EQ(CountStoreBuffering({kStlrX0X1, other, kLdarX3X2}), 0u) << std::hex << other;
++  }
++  EXPECT_EQ(CountStoreBuffering({kStlrX0X1, kLdxrX6X7, kStxrW8X6X7, kLdarX3X2}), 0u);
+ }
+ 
+ TEST_P(Arm64MemoryOrderingTest, FullBarriersOrderStoreThenLoad) {
+-  EXPECT_EQ(CountStoreLoadReorderings({kStrX0X1, kDmbIsh, kLdrX3X2}), 0u);
+-  EXPECT_EQ(CountStoreLoadReorderings({kStrX0X1, kDsbSy, kLdrX3X2}), 0u);
++  EXPECT_EQ(CountStoreBuffering({kStrX0X1, kDmbIsh, kLdrX3X2}), 0u);
++  EXPECT_EQ(CountStoreBuffering({kStrX0X1, kDsbSy, kLdrX3X2}), 0u);
++}
++
++TEST_P(Arm64MemoryOrderingTest, StlrThenLdarStaysOrderedForAThirdThread) {
++  EXPECT_EQ(CountThreeThreadReorderings({kStlrX0X1, kLdarX3X2}), 0u);
++}
++
++TEST_P(Arm64MemoryOrderingTest, StlrStaysOrderedBeforeLoadsElsewhere) {
++  Step store(GetParam() ? kHeavy : kLite, kStlrX0X1);
++  for (Runner runner : {kLite, kHeavy, kInterpreter, kHostCall}) {
++    EXPECT_EQ(CountStoreBuffering(store, Step(runner, kLdarX3X2)), 0u) << runner;
++  }
++  EXPECT_EQ(CountStoreBuffering(store, Step(kInterpreter, kLdaxrX3X2)), 0u);
++  EXPECT_EQ(CountStoreBuffering(store, Step(kInterpreter, kLdaxpW3W6X2)), 0u);
++}
++
++TEST_P(Arm64MemoryOrderingTest, InterpretedStlrStaysOrderedBeforeLdar) {
++  Step load(GetParam() ? kHeavy : kLite, kLdarX3X2);
++  EXPECT_EQ(CountStoreBuffering(Step(kInterpreter, kStlrX0X1), load), 0u);
+ }
+ 
+ }  // namespace
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index e4144a335e786d8c3142a736f1eb9752e3a49113..1d4a4eb99504be8efc93175874f2616d8c28171d 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -4042,6 +4042,8 @@ class Interpreter {
+     // Atomic ops use __atomic builtins which handle their own faults via
+     // the registered FaultyLoad/FaultyStore recovery code addresses.
+ 
++    if (args.acquire) FencePendingStlr(state_);
++
+     switch (args.op) {
+       case Decoder::AtomicOp::kLdxr:
+       case Decoder::AtomicOp::kLdar: {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index ff5cba75cabda055033d77c0f1998732afc35d14..3830ab8b6361b8798bdb303d6e145059dbdd0bc9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -441,6 +441,10 @@ void LiteTranslator::Svc(uint16_t imm) {
+   EmitSyscall(&as_, GetInsnAddr());
+ }
+ 
++void LiteTranslator::PendingStlrFence() {
++  EmitPendingFenceIfNeeded(&as_);
++}
++
+ // IC IVAU, Xt: invalidate the translation cache for self-modified code. Code that
+ // has just been unpacked is cleared line by line, so avoid the way through the
+ // interpreter. But end the region: the code behind may be what has changed, or
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 7ea8ae59597f8e44b92d5ef9afea656326cd1d4d..6eaea498163164afbd2c587ad5c9693983d88ca3 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -390,18 +390,25 @@
+     }
+   }
+ 
++  static constexpr Assembler::Operand kStlrFencePending{
++      .base = Assembler::rbp,
++      .disp = offsetof(ThreadState, is_stlr_fence_pending)};
++
+   // Orders everything before it ahead of every later load, as MFENCE does for write-back memory,
+-  // at a fraction of its cost: XCHG with memory is implicitly LOCKed. It leaves host flags alone.
+-  // The word is in the red zone, which nothing here uses; RAX is never allocated to a guest
+-  // register.
++  // at a fraction of its cost: XCHG with memory is implicitly LOCKed. That settles the fence of
++  // an earlier STLR, too. RAX is never allocated to a guest register.
+   void StoreLoadFence() {
+     if (AreMfenceBarriersForced()) {
+       as_.Mfence();
+       return;
+     }
+-    as_.Xchgl(Assembler::rax, {.base = Assembler::rsp, .disp = -8});
++    as_.Xorl(Assembler::rax, Assembler::rax);
++    as_.Xchgb(Assembler::rax, kStlrFencePending);
+   }
+ 
++  // The fence an earlier STLR left to the loads it has to stay ahead of. Clobbers RAX.
++  void PendingStlrFence();  // implemented in .cc
++
+   // Atomics JIT
+   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
+     // The address is also the key of the exclusive monitor, so it never keeps a tag.
+@@ -412,6 +419,7 @@
+     switch (args.op) {
+       case Decoder::AtomicOp::kLdar: {
+         // Load-acquire: x86 TSO provides acquire semantics for all loads.
++        PendingStlrFence();
+         Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
+         if (!success()) return;
+         if (args.rt < 31) {
+@@ -423,18 +431,22 @@
+       case Decoder::AtomicOp::kStlr: {
+         // Store-release: x86 TSO gives release ordering for free, but ARM STLR is
+         // sequentially consistent (RCsc) — it also orders the store before any
+-        // later LDAR. x86 permits StoreLoad reordering, so emit a fence after the
+-        // store to recover that ordering (matches the standard seq-cst-store
+-        // lowering). Without it, seq_cst guest code races flakily. The store itself
+-        // stays a plain MOV: an XCHG there would lock guest memory that may be
+-        // write-combining or cross a cache line. That leaves earlier stores to
+-        // write-combining memory unordered: SFENCE.
++        // later LDAR. x86 permits StoreLoad reordering, so a fence has to come
++        // between them, or seq_cst guest code races flakily. It costs many times
++        // the store: only note that it is due (see is_stlr_fence_pending). The
++        // store itself stays a plain MOV: an XCHG there would lock guest memory
++        // that may be write-combining or cross a cache line. That leaves earlier
++        // stores to write-combining memory unordered: SFENCE.
+         Register data = (args.rt < 31) ? GetReg(args.rt) : AllocTempReg();
+         if (!success()) return;
+         if (args.rt >= 31) as_.Xorl(data, data);
+         StoreStoreBarrier();
+         Store(lss, base, 0, data);
+-        StoreLoadFence();
++        if (AreMfenceBarriersForced()) {
++          as_.Mfence();
++        } else {
++          as_.Movb(kStlrFencePending, int8_t{1});
++        }
+         break;
+       }
+ 
+@@ -573,6 +585,7 @@
+ 
+       case Decoder::AtomicOp::kLdxr: {
+         // Load-exclusive: load value and set reservation in ThreadState.
++        if (args.acquire) PendingStlrFence();
+         Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
+         if (!success()) return;
+ 
+@@ -956,12 +969,13 @@
+       // exclusive monitor (reservation_address = base, reservation_value = the
+       // full pair). size=2 -> 32-bit pair (8 bytes), size=3 -> 64-bit pair
+       // (16 bytes). Mirrors interpreter.h's kLdxp. x86 TSO gives acquire order
+-      // for free, so LDAXP needs no extra fence.
++      // for free, so LDAXP needs no fence after it.
+       case Decoder::AtomicOp::kLdxp: {
+         const int32_t resv_addr_off = offsetof(ThreadState, cpu.reservation_address);
+         const int32_t resv_val_off = offsetof(ThreadState, cpu.reservation_value);
+         if (args.size == 2) {
+           // 32-bit pair: a single aligned 64-bit load is atomic on x86.
++          if (args.acquire) PendingStlrFence();
+           Register pair = AllocTempReg();
+           if (!success()) return;
+           AssemblerBase::Label* recovery_label = as_.MakeLabel();
+@@ -1075,5 +1089,7 @@
+         Undefined();
+         break;
+     }
++    // LOCKed instructions are full fences.
++    if (Decoder::IsReadModifyWrite(args.op)) as_.Movb(kStlrFencePending, int8_t{0});
+   }
+ 
+diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+index 47e66077298aec42c275ce9586ca9c089e845e2c..1f701bea031bd01f35ac4c7bc2890967eb78a243 100644
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -73,6 +73,12 @@ struct ThreadState {
+   // Is Optimized ABI currently enabled.
+   bool is_optimized_inter_region_abi_enabled = false;
+ 
++  // An STLR has run since the last full host fence. Arm orders it before every later LDAR and
++  // LDAXR, x86 does not. The fence costs many times the store, so it is left to those who need
++  // the order: these loads, and host code, which relies on fences next to stores.
++  // Not in CPUState, where a guest signal handler's return would take it back.
++  bool is_stlr_fence_pending = false;
++
+   // How often the thread entered lite translated regions, in units that make the counter overflow
+   // after kRegionCounterPeriod times. Only then they are added to GuestCodeEntry: threads that run
+   // the same code would otherwise take its cache line from each other every time.
+@@ -80,6 +86,13 @@ struct ThreadState {
+   int32_t region_counters[kNumRegionCounters];
+ };
+ 
++// The fence translated code left out, for host code.
++inline void FencePendingStlr(ThreadState* state) {
++  if (state->is_stlr_fence_pending) {
++    __atomic_exchange_n(&state->is_stlr_fence_pending, false, __ATOMIC_SEQ_CST);
++  }
++}
++
+ inline constexpr unsigned kNumGuestRegs = std::size(CPUState{}.x);
+ inline constexpr unsigned kNumGuestSimdRegs = std::size(CPUState{}.v);
+ 
+diff --git a/kernel_api/arm64/syscall_emulation.cc b/kernel_api/arm64/syscall_emulation.cc
+index 368057071e4369365e42d2581436bf79014c27a6..ab3d71da76669b8f82303dff67ac73570a8cc7fe 100644
+--- a/kernel_api/arm64/syscall_emulation.cc
++++ b/kernel_api/arm64/syscall_emulation.cc
+@@ -180,6 +180,7 @@ void RunGuestSyscall(ThreadState* state) {
+   // In this case, pending signals will never run...
+   ScopedPendingSignalsDisabler scoped_pending_signals_disabler(state->thread);
+   ScopedErrno scoped_errno;
++  FencePendingStlr(state);
+ 
+   // ARM64 Linux takes arguments in x0-x5 and syscall number in x8.
+   long guest_nr = state->cpu.x[8];
+diff --git a/runtime/arm64/Android.bp b/runtime/arm64/Android.bp
+index fc2b833d6b0e3fd6f24c39b4956e1b20bd3ab374..043c68fd4d78f852b8266c89fdc96ace55c2492f 100644
+--- a/runtime/arm64/Android.bp
++++ b/runtime/arm64/Android.bp
+@@ -78,6 +78,7 @@ cc_test_library {
+     ],
+     header_libs: [
+         "libberberis_base_headers",
++        "libberberis_guest_abi_arm64_headers",
+         "libberberis_guest_os_primitives_headers",
+         "libberberis_guest_state_arm64_headers",
+         "libberberis_runtime_headers",
+diff --git a/runtime/arm64/execute_guest_test.cc b/runtime/arm64/execute_guest_test.cc
+index 0c2f075fd8dc8dc9bcccfb74c39fc7989b4c4ef8..01f1f5de6c0a73182204363c714aaf17e0eb48e9 100644
+--- a/runtime/arm64/execute_guest_test.cc
++++ b/runtime/arm64/execute_guest_test.cc
+@@ -34,6 +34,7 @@
+ #include <thread>
+ 
+ #include "berberis/base/config.h"
++#include "berberis/guest_abi/guest_arguments_arch.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"
+@@ -313,6 +314,73 @@ TEST(Arm64ExecuteGuest, CallUnalignedWrappedHostFunctions) {
+   TranslationCache::GetInstance()->InvalidateGuestRange(pc, pc + sizeof(functions));
+ }
+ 
++bool g_fence_pending_in_host_function;
++
++void CheckPendingFence(HostCode /* callee */, ThreadState* state) {
++  g_fence_pending_in_host_function = state->is_stlr_fence_pending;
++}
++
++// Translated code leaves the fence of an STLR to whoever needs it. Host code
++// does not know about that, so it must not run before the fence.
++TEST(Arm64ExecuteGuest, HostCodeRunsBehindFenceOfStlr) {
++  constexpr uint32_t kStlrX0X1 = 0xc89ffc20;  // stlr x0, [x1]
++  constexpr uint32_t kNop = 0xd503201f;
++  alignas(16) static const uint32_t only_store[] = {
++      kStlrX0X1,
++      0x14000001,  // b .+4
++      kNop,
++  };
++  alignas(16) static const uint32_t syscall[] = {
++      kStlrX0X1,
++      0xd2801588,  // mov x8, #172  (getpid)
++      0xd4000001,  // svc #0
++      kNop,
++  };
++  alignas(16) static const uint32_t host_call[] = {
++      kStlrX0X1,
++      0xd63f0120,  // blr x9
++      kNop,
++  };
++  alignas(16) static const uint32_t function[] = {
++      kStlrX0X1,
++      0xd65f03c0,  // ret
++  };
++  alignas(4) static const uint8_t host_function[4] = {};
++
++  InitBerberis();
++  auto* shadow = GuestMapShadow::GetInstance();
++  ThreadState* state = GetCurrentGuestThread()->state();
++  uint64_t cell = 0;
++  auto run = [&]<size_t kSize>(const uint32_t (&code)[kSize]) {
++    shadow->SetExecutable(ToGuestAddr(code), sizeof(code));
++    state->cpu.x[0] = ++cell + 1;
++    state->cpu.x[1] = ToGuestAddr(&cell);
++    state->cpu.x[9] = ToGuestAddr(host_function);
++    RunToLastInsn(code, sizeof(code));
++    shadow->ClearExecutable(ToGuestAddr(code), sizeof(code));
++  };
++
++  run(only_store);
++  EXPECT_TRUE(state->is_stlr_fence_pending);
++
++  run(syscall);
++  EXPECT_FALSE(state->is_stlr_fence_pending);
++
++  MakeTrampolineCallable(ToGuestAddr(host_function), true, CheckPendingFence, nullptr, "check");
++  g_fence_pending_in_host_function = true;
++  run(host_call);
++  EXPECT_FALSE(g_fence_pending_in_host_function);
++  TranslationCache::GetInstance()->InvalidateGuestRange(ToGuestAddr(host_function),
++                                                        ToGuestAddr(host_function) + 4);
++
++  shadow->SetExecutable(ToGuestAddr(function), sizeof(function));
++  GuestArgumentBuffer buf{.argc = 2, .argv = {42, ToGuestAddr(&cell)}};
++  RunGuestCall(ToGuestAddr(function), &buf);
++  EXPECT_EQ(cell, 42u);
++  EXPECT_FALSE(state->is_stlr_fence_pending);
++  shadow->ClearExecutable(ToGuestAddr(function), sizeof(function));
++}
++
+ // Several threads run the same regions through their gear-up while others drop
+ // translations, so gear-ups finish, get cancelled and hit invalidated regions.
+ TEST(Arm64ExecuteGuest, GearUpWhileOtherThreadsRunAndInvalidate) {
+diff --git a/runtime/arm64/run_guest_call.cc b/runtime/arm64/run_guest_call.cc
+index 1e9f6d05596cbd416dca7f14008a21a3209295ca..a1dcc69c200898dbe9de5a70c628ee7fdc981b00 100644
+--- a/runtime/arm64/run_guest_call.cc
++++ b/runtime/arm64/run_guest_call.cc
+@@ -53,6 +53,7 @@ void RunGuestCall(GuestAddr pc, GuestArgumentBuffer* buf) {
+   }
+ 
+   ExecuteGuestCall(state);
++  FencePendingStlr(state);
+ 
+   if (kInstrumentWrappers) {
+     OnWrappedGuestReturn(state, pc);
