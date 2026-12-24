@@ -1,0 +1,241 @@
+--- a/cpu_emulation/assembler/instructions/insn_def_x86.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86.json
+@@ -386,6 +386,7 @@
+         "Pcmpgtw": { "dependency_breaking": "true", "opcodes": [ "66", "0F", "65" ] },
+         "Phaddd": { "feature": "SSSE3", "opcodes": [ "66", "0F", "38", "02" ] },
+         "Phaddw": { "feature": "SSSE3", "opcodes": [ "66", "0F", "38", "01" ] },
++        "Pmaddubsw": { "feature": "SSSE3", "opcodes": [ "66", "0F", "38", "04" ] },
+         "Pmaddwd": { "opcodes": [ "66", "0F", "F5" ] },
+         "Pmaxsb": { "feature": "SSE4_1", "opcodes": [ "66", "0F", "38", "3C" ] },
+         "Pmaxsd": { "feature": "SSE4_1", "opcodes": [ "66", "0F", "38", "3D" ] },
+--- a/cpu_emulation/backend/x86_64/lir_instructions.json
++++ b/cpu_emulation/backend/x86_64/lir_instructions.json
+@@ -248,6 +248,7 @@
+         "PinsrdXRegRegImm",
+         "PinsrqXRegRegImm",
+         "PinsrwXRegRegImm",
++        "PmaddubswXRegXReg",
+         "PmaddwdXRegXReg",
+         "PmaxsbXRegXReg",
+         "PmaxsdXRegXReg",
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+@@ -638,7 +638,22 @@
+         as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
+         switch (args.size) {
+           case 0b00: {  // byte -> half
+-            if (is_signed) {
++            if (host_platform::kHasSSSE3) {
++              // Each pair adds two signed [-128,127] or unsigned [0,255]
++              // bytes via multiplication by one. The resulting signed
++              // [-256,254] / unsigned [0,510] range never saturates int16,
++              // despite the host instruction's saturating name. No QC.
++              SimdRegister ones = is_signed ? xres : xtmp;
++              as_.Pcmpeqw(ones, ones);
++              as_.Psrlw(ones, int8_t{15});
++              as_.Packuswb(ones, ones);  // 16 lanes of byte value 1
++              if (is_signed) {
++                as_.Pmaddubsw(xres, xn);  // unsigned ones * signed input
++              } else {
++                std::swap(xn, xres);
++                as_.Pmaddubsw(xres, ones);  // unsigned input * signed ones
++              }
++            } else if (is_signed) {
+               as_.Movdqa(xres, xn);
+               as_.Psllw(xres, int8_t{8});
+               as_.Psraw(xres, int8_t{8});  // low byte sign-extended to 16
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -12178,7 +12178,21 @@
+       builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+       switch (args.size) {
+         case 0b00: {  // byte -> half
+-          if (is_signed) {
++          if (host_platform::kHasSSSE3) {
++            // PMADDUBSW with byte multiplier one is an exact pairwise
++            // sum: [-256,254] or [0,510], always inside signed int16.
++            // Keep the source's incoming virtual register intact.
++            GenRaw<x86_64::PcmpeqwXRegXReg>(xtmp.machine_reg(), xtmp.machine_reg());
++            GenRaw<x86_64::PsrlwXRegImm>(xtmp.machine_reg(), int8_t{15});
++            GenRaw<x86_64::PackuswbXRegXReg>(xtmp.machine_reg(), xtmp.machine_reg());
++            if (is_signed) {
++              xres = xtmp;
++              GenRaw<x86_64::PmaddubswXRegXReg>(xres.machine_reg(), xn.machine_reg());
++            } else {
++              GenRaw<x86_64::MovdqaXRegXReg>(xres.machine_reg(), xn.machine_reg());
++              GenRaw<x86_64::PmaddubswXRegXReg>(xres.machine_reg(), xtmp.machine_reg());
++            }
++          } else if (is_signed) {
+             GenRaw<x86_64::MovdqaXRegXReg>(xres.machine_reg(), xn.machine_reg());
+             GenRaw<x86_64::PsllwXRegImm>(xres.machine_reg(), int8_t{8});
+             GenRaw<x86_64::PsrawXRegImm>(xres.machine_reg(), int8_t{8});
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -14326,6 +14326,82 @@
+ 
+ // SADDLP .16B: signed pairwise add of 16 bytes -> 8 halves.  Validates
+ // signed extension via PSLLW/PSRAW (low byte) and PSRAW (high byte).
++TEST_F(Arm64LiteTranslateRegionTest, BytePairwiseLongSumExact) {
++  const unsigned saved_mxcsr = _mm_getcsr();
++  struct RestoreMxcsr {
++    unsigned saved;
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore{saved_mxcsr};
++  constexpr uint8_t kBytes[] = {0, 1, 2, 63, 126, 127, 128, 129, 192, 254, 255};
++  for (bool q : {false, true}) {
++    for (bool is_signed : {false, true}) {
++      for (bool accum : {false, true}) {
++        for (bool alias : {false, true}) {
++          const uint8_t rd = alias ? 1 : 0;
++          const uint32_t code[] = {0x0e202800u | (q ? 1u << 30 : 0u) |
++              (!is_signed ? 1u << 29 : 0u) | (accum ? 1u << 14 : 0u) | (1u << 5) | rd};
++          const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++          MachineCode generated;
++          auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
++              LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++          ASSERT_TRUE(success);
++          ASSERT_EQ(stop_pc, end);
++          if (host_platform::kHasSSSE3) {
++            bool found_madd = false;
++            for (uint32_t off = 0; off + 4 < generated.code_offset(); ++off) {
++              const uint8_t* p = generated.AddrAs<uint8_t>(off);
++              // PMADDUBSW xmm,xmm/m128: 66 [REX] 0F 38 04 /r.
++              if (p[0] != 0x66) continue;
++              const uint32_t j = (p[1] & 0xf0) == 0x40 ? 2 : 1;
++              if (off + j + 3 < generated.code_offset()) {
++                found_madd |= p[j] == 0x0f && p[j + 1] == 0x38 && p[j + 2] == 0x04;
++              }
++            }
++            EXPECT_TRUE(found_madd);
++          }
++          TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++          auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
++          for (size_t j = 0; j < std::size(kBytes); ++j) {
++            for (size_t k = 0; k < std::size(kBytes); ++k) {
++              const unsigned lanes = q ? 8 : 4;
++              __uint128_t src = 0, dst = 0, expected = 0;
++              for (unsigned lane = 0; lane < 8; ++lane) {
++                const uint8_t a = kBytes[(j + lane) % std::size(kBytes)];
++                const uint8_t b = kBytes[(k + 3 * lane) % std::size(kBytes)];
++                const uint16_t word = uint16_t{a} | (uint16_t{b} << 8);
++                const uint16_t old = alias ? word : (lane & 1 ? 0x0007 : 0xfff8);
++                src |= __uint128_t{word} << (16 * lane);
++                dst |= __uint128_t{old} << (16 * lane);
++                if (lane < lanes) {
++                  const int x = is_signed && a >= 128 ? int{a} - 256 : int{a};
++                  const int y = is_signed && b >= 128 ? int{b} - 256 : int{b};
++                  const auto result = static_cast<uint16_t>(x + y + (accum ? old : 0));
++                  expected |= __uint128_t{result} << (16 * lane);
++                }
++              }
++              // Exercise both clear and already-set QC. Pairwise long
++              // addition never sets QC (even with a wrapping accumulator).
++              const uint32_t sticky = (1u << 1) | (((j + k) & 1) ? (1u << 27) : 0);
++              _mm_setcsr(0x1f84);  // pre-existing divide-by-zero sticky only
++              state_.cpu.emulated_fpsr = sticky;
++              state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++              state_.cpu.v[1] = src;
++              if (!alias) state_.cpu.v[0] = dst;
++              state_.cpu.insn_addr = start;
++              TestingRunGeneratedCode(&state_, host, end);
++              ASSERT_EQ(state_.cpu.insn_addr, end);
++              EXPECT_TRUE(state_.cpu.v[rd] == expected) << std::hex << code[0];
++              EXPECT_EQ(state_.cpu.emulated_fpsr, sticky);
++              EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++              EXPECT_EQ(_mm_getcsr() & 0x3f, 4u);
++            }
++          }
++        }
++      }
++    }
++  }
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, SaddlpVec16B) {
+   const int8_t n[16] = {
+        1,  2,
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -16383,6 +16383,82 @@
+ 
+ // UADDLP v0.4h, v1.8b (Q=0): unsigned pair-sum of bytes
+ // {0xFF,0x01,0x80,0x80,0x10,0x20,0x00,0xFF} -> {0x100,0x100,0x30,0xFF}.
++TEST_F(Arm64HeavyOptimizerFrontendTest, BytePairwiseLongSumExact) {
++  const unsigned saved_mxcsr = _mm_getcsr();
++  struct RestoreMxcsr {
++    unsigned saved;
++    ~RestoreMxcsr() { _mm_setcsr(saved); }
++  } restore{saved_mxcsr};
++  constexpr uint8_t kBytes[] = {0, 1, 2, 63, 126, 127, 128, 129, 192, 254, 255};
++  for (bool q : {false, true}) {
++    for (bool is_signed : {false, true}) {
++      for (bool accum : {false, true}) {
++        for (bool alias : {false, true}) {
++          const uint8_t rd = alias ? 1 : 0;
++          const uint32_t code[] = {0x0e202800u | (q ? 1u << 30 : 0u) |
++              (!is_signed ? 1u << 29 : 0u) | (accum ? 1u << 14 : 0u) | (1u << 5) | rd};
++          const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++          MachineCode generated;
++          auto [stop_pc, success, count] = HeavyOptimizeRegion(start, &generated, {.end_pc = end});
++          EXPECT_EQ(count, 1u);
++          ASSERT_TRUE(success);
++          ASSERT_EQ(stop_pc, end);
++          if (host_platform::kHasSSSE3) {
++            bool found_madd = false;
++            for (uint32_t off = 0; off + 4 < generated.code_offset(); ++off) {
++              const uint8_t* p = generated.AddrAs<uint8_t>(off);
++              // PMADDUBSW xmm,xmm/m128: 66 [REX] 0F 38 04 /r.
++              if (p[0] != 0x66) continue;
++              const uint32_t j = (p[1] & 0xf0) == 0x40 ? 2 : 1;
++              if (off + j + 3 < generated.code_offset()) {
++                found_madd |= p[j] == 0x0f && p[j + 1] == 0x38 && p[j + 2] == 0x04;
++              }
++            }
++            EXPECT_TRUE(found_madd);
++          }
++          TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++          ScopedExecRegion exec(&generated);
++          for (size_t j = 0; j < std::size(kBytes); ++j) {
++            for (size_t k = 0; k < std::size(kBytes); ++k) {
++              const unsigned lanes = q ? 8 : 4;
++              __uint128_t src = 0, dst = 0, expected = 0;
++              for (unsigned lane = 0; lane < 8; ++lane) {
++                const uint8_t a = kBytes[(j + lane) % std::size(kBytes)];
++                const uint8_t b = kBytes[(k + 3 * lane) % std::size(kBytes)];
++                const uint16_t word = uint16_t{a} | (uint16_t{b} << 8);
++                const uint16_t old = alias ? word : (lane & 1 ? 0x0007 : 0xfff8);
++                src |= __uint128_t{word} << (16 * lane);
++                dst |= __uint128_t{old} << (16 * lane);
++                if (lane < lanes) {
++                  const int x = is_signed && a >= 128 ? int{a} - 256 : int{a};
++                  const int y = is_signed && b >= 128 ? int{b} - 256 : int{b};
++                  const auto result = static_cast<uint16_t>(x + y + (accum ? old : 0));
++                  expected |= __uint128_t{result} << (16 * lane);
++                }
++              }
++              // Exercise both clear and already-set QC. Pairwise long
++              // addition never sets QC (even with a wrapping accumulator).
++              const uint32_t sticky = (1u << 1) | (((j + k) & 1) ? (1u << 27) : 0);
++              _mm_setcsr(0x1f84);  // pre-existing divide-by-zero sticky only
++              state_.cpu.emulated_fpsr = sticky;
++              state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++              state_.cpu.v[1] = src;
++              if (!alias) state_.cpu.v[0] = dst;
++              state_.cpu.insn_addr = start;
++              TestingRunGeneratedCode(&state_, exec.get(), end);
++              ASSERT_EQ(state_.cpu.insn_addr, end);
++              EXPECT_TRUE(state_.cpu.v[rd] == expected) << std::hex << code[0];
++              EXPECT_EQ(state_.cpu.emulated_fpsr, sticky);
++              EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++              EXPECT_EQ(_mm_getcsr() & 0x3f, 4u);
++            }
++          }
++        }
++      }
++    }
++  }
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, UaddlpVec4H) {
+   static const uint32_t code[] = {AddlpVec(false, false, 0b00, /*q=*/false, 0, 1)};
+   SetV128(&state_, 1, 0xFF002010808001FFULL, 0xAAAAAAAAAAAAAAAAULL);  // hi = poison

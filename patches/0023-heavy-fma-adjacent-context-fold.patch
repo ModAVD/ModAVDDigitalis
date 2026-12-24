@@ -1,0 +1,255 @@
+--- a/cpu_emulation/backend/x86_64/lir_instructions.json
++++ b/cpu_emulation/backend/x86_64/lir_instructions.json
+@@ -326,12 +326,14 @@
+         "TzcntqRegReg",
+         "Vfmadd231pdXRegXRegXReg",
+         "Vfmadd231psXRegXRegXReg",
++        "Vfmadd231psXRegXRegMemInsns",
+         "Vfmadd231sdXRegXRegXReg",
+         "Vfmadd231ssXRegXRegXReg",
+         "Vfmsub231sdXRegXRegXReg",
+         "Vfmsub231ssXRegXRegXReg",
+         "Vfnmadd231pdXRegXRegXReg",
+         "Vfnmadd231psXRegXRegXReg",
++        "Vfnmadd231psXRegXRegMemInsns",
+         "Vfnmadd231sdXRegXRegXReg",
+         "Vfnmadd231ssXRegXRegXReg",
+         "Vfnmsub231sdXRegXRegXReg",
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/insn_folding.h
+@@ -245,6 +245,8 @@
+   std::tuple<FoldingType, berberis::MachineInsn*> TryFoldContextRead(
+       const berberis::MachineInsn* insn,
+       int32_t mem_reg_pos);
++  std::tuple<FoldingType, berberis::MachineInsn*> TryFoldAdjacentFmaContextRead(
++      MachineInsnList::iterator insn_it, const MachineBasicBlock* bb);
+   std::tuple<FoldingType, berberis::MachineInsn*> TryFoldContextReadAndSwapOperands(
+       const berberis::MachineInsn* insn);
+   template <bool kIsInput64Bit>
+--- a/cpu_emulation/backend/x86_64/insn_folding.cc
++++ b/cpu_emulation/backend/x86_64/insn_folding.cc
+@@ -934,6 +934,71 @@
+   return {folding_type, new_write_flags};
+ }
+ 
++// Packed FMA's last operand accepts a 128-bit memory source. Fold only a
++// nearby full guest-vector state read, not a guest memory read or a narrow
++// load: those have different fault/upper-lane semantics. No operand swapping
++// (including multiplication operands) is allowed here.
++std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldAdjacentFmaContextRead(
++    MachineInsnList::iterator insn_it, const MachineBasicBlock* bb) {
++  const auto* insn = *insn_it;
++  // Restrict this rule to the ARM64 non-SSA packed-FMA form.
++  if (!DoesCpuStateHaveDedicatedSimdRegs() || insn->NumRegOperands() != 3 ||
++      !insn->RegKindAt(0).IsInput() || !insn->RegKindAt(0).IsDef()) {
++    return {FoldingType::kImpossible, nullptr};
++  }
++  const MachineReg src = insn->RegAt(2);
++  auto has_recovery = [](const berberis::MachineInsn* i) {
++    return i->recovery_bb() != nullptr || i->recovery_pc() != 0;
++  };
++  if (!src.IsVReg() || src == insn->RegAt(0) || src == insn->RegAt(1) ||
++      Contains(bb->live_out(), src) || has_recovery(insn) ||
++      insn_it == bb->insn_list().begin()) {
++    return {FoldingType::kImpossible, nullptr};
++  }
++  auto is_wide_get = [&](const berberis::MachineInsn* i) {
++    if (i->opcode() != kMachineOpMovdqaXRegMemBaseDisp ||
++        !machine_ir_->IsCPUStateGet(i) || has_recovery(i)) {
++      return false;
++    }
++    const auto disp = AsMachineInsnX86_64(i)->disp();
++    // Check complete aligned SIMD slot range, not just its starting byte.
++    return disp % 16 == 0 && disp <= sizeof(CPUState) - 16 &&
++           IsSimdOffset(disp) && IsSimdOffset(disp + 15);
++  };
++  auto prev = std::prev(insn_it);
++  if (is_wide_get(*prev) && (*prev)->RegAt(0) != src) {
++    // The frontend loads Vd after Vm. Allow that one harmless state read
++    // between Vm's load and the FMA, but no stores/calls/recovery or other
++    // intervening instructions.
++    if ((*prev)->RegAt(0) != insn->RegAt(0) ||
++        prev == bb->insn_list().begin()) {
++      return {FoldingType::kImpossible, nullptr};
++    }
++    --prev;
++  }
++  if (!is_wide_get(*prev) || (*prev)->RegAt(0) != src) {
++    return {FoldingType::kImpossible, nullptr};
++  }
++  const auto def = def_map_.FindNonCopyDef(src);
++  if (!def.has_value() || def->def_insn_it != prev ||
++      !def_map_.IsContextReadActive(def->def_insn_index)) {
++    return {FoldingType::kImpossible, nullptr};
++  }
++  const int32_t disp = AsMachineInsnX86_64(*prev)->disp();
++  if (context_access_info_.GetContextReadUsageCount(disp) != 1) {
++    return {FoldingType::kImpossible, nullptr};
++  }
++  MemoryOperand mem{.base = kCPUStatePointer, .disp = disp};
++  if (insn->opcode() == kMachineOpVfmadd231psXRegXRegXReg) {
++    return {FoldingType::kReplaceInsn,
++            machine_ir_->NewInsn<Vfmadd231psXRegXRegOp, kNoSSA>(
++                insn->RegAt(0), insn->RegAt(1), mem)};
++  }
++  return {FoldingType::kReplaceInsn,
++          machine_ir_->NewInsn<Vfnmadd231psXRegXRegOp, kNoSSA>(
++              insn->RegAt(0), insn->RegAt(1), mem)};
++}
++
+ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldInsn(
+     const MachineInsnList::iterator insn_it,
+     const MachineBasicBlock* bb) {
+@@ -1056,6 +1121,9 @@
+     case kMachineOpMovsxwlRegMemBaseIndexDisp:
+     case kMachineOpMovsxlqRegMemBaseIndexDisp:
+       return TryFoldScaleIntoMemAccess<false>(insn);
++    case kMachineOpVfmadd231psXRegXRegXReg:
++    case kMachineOpVfnmadd231psXRegXRegXReg:
++      return TryFoldAdjacentFmaContextRead(insn_it, bb);
+     case kMachineOpPandXRegXReg:
+     case kMachineOpPadddXRegXReg:
+     case kMachineOpPsubdXRegXReg:
+--- a/cpu_emulation/backend/x86_64/insn_folding_test.cc
++++ b/cpu_emulation/backend/x86_64/insn_folding_test.cc
+@@ -1466,6 +1466,68 @@
+   TryFoldContextReadIntoMemImmArithmetic<BtlRegImm, kMachineOpBtlMemBaseDispImm>();
+   TryFoldContextReadIntoMemImmArithmetic<TestqRegImm, kMachineOpTestqMemBaseDispImm>();
+   TryFoldContextReadIntoMemImmArithmetic<TestlRegImm, kMachineOpTestlMemBaseDispImm>();
++}
++
++TEST(InsnFoldingTest, FoldOnlyAdjacentFullFmaContextRead) {
++  if (!DoesCpuStateHaveDedicatedSimdRegs()) GTEST_SKIP();
++  for (bool sub : {false, true}) {
++    for (int variant = 0; variant < 8; ++variant) {
++      Arena arena;
++      MachineIR ir(&arena);
++      auto* bb = ir.NewBasicBlock();
++      MachineIRBuilder builder(&ir);
++      builder.StartBasicBlock(bb);
++      MachineReg dst = ir.AllocVReg();
++      MachineReg lhs = ir.AllocVReg();
++      MachineReg rhs = ir.AllocVReg();
++      const int32_t off = static_cast<int32_t>(GetThreadStateSimdRegOffset(2));
++      builder.GenGetSimd<16>(lhs, GetThreadStateSimdRegOffset(1));
++      if (variant == 6) rhs = dst;  // an in-place accumulator alias must not fold
++      if (variant != 1) builder.GenGetSimd<16>(dst, GetThreadStateSimdRegOffset(0));
++      if (variant == 2) {
++        builder.GenGetSimd<8>(rhs, off);
++      } else if (variant == 3) {
++        builder.Gen<MovdqaXRegOp>(rhs, {.base = kMachineRegRAX, .disp = off});
++      } else {
++        builder.GenGetSimd<16>(rhs, off);
++      }
++      if (variant == 7) {
++        // Conservatively reject a load marked as having guest recovery.
++        (*std::prev(bb->insn_list().end()))->set_recovery_pc(0x1000);
++      }
++      if (variant == 1) {
++        // The normal frontend's Vd read between Vm and the FMA.
++        builder.GenGetSimd<16>(dst, GetThreadStateSimdRegOffset(0));
++      } else if (variant == 4) {
++        // An intervening context write must prevent folding.
++        builder.GenSetSimd<16>(off, dst);
++      }
++      if (sub) {
++        builder.Gen<MachineInsnType<Vfnmadd231psXRegXRegXReg>>(std::tuple{dst, lhs, rhs});
++      } else {
++        builder.Gen<MachineInsnType<Vfmadd231psXRegXRegXReg>>(std::tuple{dst, lhs, rhs});
++      }
++      if (variant == 5) {
++        // Another use of the loaded source must keep it in a register.
++        builder.GenSetSimd<16>(GetThreadStateSimdRegOffset(3), rhs);
++      }
++      FoldInsns(&ir);
++      auto it = std::prev(bb->insn_list().end());
++      if (variant == 5) --it;
++      const auto* folded = *it;
++      if (variant <= 1) {
++        EXPECT_EQ(folded->opcode(), sub ? kMachineOpVfnmadd231psXRegXRegMemBaseDisp
++                                        : kMachineOpVfmadd231psXRegXRegMemBaseDisp);
++        EXPECT_EQ(folded->RegAt(0), dst);
++        EXPECT_EQ(folded->RegAt(1), lhs);
++        EXPECT_EQ(folded->RegAt(2), kCPUStatePointer);
++        EXPECT_EQ(AsMachineInsnX86_64(folded)->disp(), static_cast<uint32_t>(off));
++      } else {
++        EXPECT_EQ(folded->opcode(), sub ? kMachineOpVfnmadd231psXRegXRegXReg
++                                        : kMachineOpVfmadd231psXRegXRegXReg);
++      }
++    }
++  }
+ }
+ 
+ TEST(InsnFoldingTest, FoldXMMContextRead) {
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -953,6 +953,69 @@
+   EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
+   EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
+   EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, FmaContextReadUsesMemoryOperand) {
++  if (!host_platform::kHasFMA) GTEST_SKIP();
++  for (bool subtract : {false, true}) {
++    // FMLA/FMLS V0.4S,V1.4S,V2.4S, all distinct guest registers.
++    const uint32_t code[] = {0x4e22cc20u | (subtract ? 1u << 23 : 0u)};
++    const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
++    MachineCode generated;
++    auto [stop_pc, success, count] = HeavyOptimizeRegion(start, &generated, {.end_pc = end});
++    ASSERT_TRUE(success);
++    ASSERT_EQ(stop_pc, end);
++    ASSERT_EQ(count, 1u);
++    bool found = false;
++    for (uint32_t i = 0; i + 4 < generated.code_offset(); ++i) {
++      const auto* p = generated.AddrAs<uint8_t>(i);
++      // VEX.128.66.0F38.W0 B8/BC; memory ModRM with base RBP and disp.
++      const uint8_t mod = p[4] & 0xc0;
++      found |= p[0] == 0xc4 && (p[1] & 0x3f) == 0x22 &&
++               (p[2] & 0x87) == 1 && p[3] == (subtract ? 0xbc : 0xb8) &&
++               (p[4] & 7) == 5 && (mod == 0x40 || mod == 0x80);
++    }
++    EXPECT_TRUE(found);
++    // The separate MOVDQA of Vm must also have disappeared. Count only an
++    // exact [RBP + V2 displacement] load, not other vector inputs or spills.
++    const uint32_t vm_disp = static_cast<uint32_t>(GetThreadStateSimdRegOffset(2));
++    bool redundant_load = false;
++    for (uint32_t i = 0; i + 4 < generated.code_offset(); ++i) {
++      const auto* p = generated.AddrAs<uint8_t>(i);
++      if (p[0] != 0x66) continue;
++      const uint32_t j = (p[1] & 0xf0) == 0x40 ? 2 : 1;
++      if (j == 2 && (p[1] & 1)) continue;  // R13, not RBP.
++      if (i + j + 2 >= generated.code_offset() ||
++          p[j] != 0x0f || p[j + 1] != 0x6f) continue;
++      const uint8_t modrm = p[j + 2];
++      if ((modrm & 7) != 5) continue;
++      if ((modrm & 0xc0) == 0x40 && i + j + 3 < generated.code_offset()) {
++        redundant_load |= static_cast<uint32_t>(static_cast<int8_t>(p[j + 3])) == vm_disp;
++      } else if ((modrm & 0xc0) == 0x80 && i + j + 6 < generated.code_offset()) {
++        const uint32_t disp = uint32_t{p[j + 3]} | (uint32_t{p[j + 4]} << 8) |
++                              (uint32_t{p[j + 5]} << 16) | (uint32_t{p[j + 6]} << 24);
++        redundant_load |= disp == vm_disp;
++      }
++    }
++    EXPECT_FALSE(redundant_load);
++    TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++    ScopedExecRegion exec(&generated);
++    auto splat = [](uint32_t bits) {
++      return (__uint128_t{bits} << 96) | (__uint128_t{bits} << 64) |
++             (__uint128_t{bits} << 32) | bits;
++    };
++    state_.cpu.v[0] = splat(0x3f800000u);
++    state_.cpu.v[1] = splat(0x40000000u);
++    state_.cpu.v[2] = splat(0x40400000u);
++    state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++    state_.cpu.insn_addr = start;
++    TestingRunGeneratedCode(&state_, exec.get(), end);
++    ASSERT_EQ(state_.cpu.insn_addr, end);
++    EXPECT_TRUE(state_.cpu.v[0] == splat(subtract ? 0xc0a00000u : 0x40e00000u));
++    EXPECT_TRUE(state_.cpu.v[1] == splat(0x40000000u));
++    EXPECT_TRUE(state_.cpu.v[2] == splat(0x40400000u));
++    EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++  }
+ }
+ 
+ TEST_F(Arm64HeavyOptimizerFrontendTest, IntegerFixtureAluAliasesPreserveState) {

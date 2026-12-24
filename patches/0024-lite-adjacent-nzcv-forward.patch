@@ -1,0 +1,294 @@
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -720,7 +720,7 @@
+   // use AL for overflow (avoids clobbering rcx in allocator pool).
+   // LAHF stores SF|ZF|CF to AH (bits 8-15). SETCC OF stores to AL (bits 0-7).
+   // AND kFlagsNZCVMask keeps N(bit15), Z(bit14), C(bit8), V(bit0). No rcx save/restore needed.
+-  void EmitStoreArmNZCV(bool is_sub) {
++  void EmitStoreArmNZCV(bool is_sub, bool allow_adjacent_branch = false) {
+     as_.Lahf();
+     as_.Setcc(Condition::kOverflow, Assembler::rax);
+     as_.Andl(Assembler::rax, static_cast<int32_t>(kFlagsNZCVMask));
+@@ -729,6 +729,43 @@
+     }
+     int32_t flags_offset = offsetof(ThreadState, cpu.flags);
+     as_.Movw({.base = Assembler::rbp, .disp = flags_offset}, Assembler::rax);
++    // The state store remains authoritative on every exit. Only simple
++    // integer arithmetic callbacks opt into forwarding the packed RAX;
++    // conditional compare (CCMP/CCMN) does not, since its false arm stores
++    // an immediate NZCV instead of executing the RAX-producing arm.
++    if (allow_adjacent_branch && success()) {
++      last_integer_nzcv_ = LastIntegerNzcv{pc_ + 4, as_.pc()};
++    } else {
++      last_integer_nzcv_.reset();
++    }
++  }
++
++  // RAX is reserved (not in the GP allocator). Require both the very next
++  // guest PC and unchanged emission offset, as for the FP forwarding path.
++  // Lite has no interior region entry, so this value necessarily dominates
++  // the branch. A SetReg writeback, intervening operation, or helper emission
++  // prevents reuse. The original cpu.flags store is never removed.
++  bool TryForwardIntegerCondition(Decoder::Condition cond, const Assembler::Label& not_met) {
++    if (!last_integer_nzcv_ || last_integer_nzcv_->next_pc != pc_ ||
++        last_integer_nzcv_->end_offset != as_.pc()) {
++      return false;
++    }
++    uint16_t mask;
++    bool expect_set;
++    switch (cond) {
++      case Decoder::Condition::kEq: mask = CPUState::kFlagZero; expect_set = true; break;
++      case Decoder::Condition::kNe: mask = CPUState::kFlagZero; expect_set = false; break;
++      case Decoder::Condition::kCs: mask = CPUState::kFlagCarry; expect_set = true; break;
++      case Decoder::Condition::kCc: mask = CPUState::kFlagCarry; expect_set = false; break;
++      case Decoder::Condition::kMi: mask = CPUState::kFlagNegative; expect_set = true; break;
++      case Decoder::Condition::kPl: mask = CPUState::kFlagNegative; expect_set = false; break;
++      case Decoder::Condition::kVs: mask = CPUState::kFlagOverflow; expect_set = true; break;
++      case Decoder::Condition::kVc: mask = CPUState::kFlagOverflow; expect_set = false; break;
++      default: return false;
++    }
++    as_.Testl(Assembler::rax, static_cast<int32_t>(mask));
++    as_.Jcc(expect_set ? Condition::kEqual : Condition::kNotEqual, not_met);
++    return true;
+   }
+ 
+   // Emit a jump to `not_met` when the ARM64 condition `cond` is NOT satisfied
+@@ -930,6 +967,11 @@
+     size_t fma_path;  // One-based index, stable across vector reallocations.
+   };
+   LastFpResult last_fp_{0, 0, 32, 0, no_simd_register, 0};
++  struct LastIntegerNzcv {
++    GuestAddr next_pc;
++    uint32_t end_offset;
++  };
++  std::optional<LastIntegerNzcv> last_integer_nzcv_;
+   const LiteTranslateParams params_;
+   bool is_region_end_reached_;
+   // see constructor comment.
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -68,7 +68,7 @@
+       }
+     }
+     if (set_flags) {
+-      EmitStoreArmNZCV(is_sub);
++      EmitStoreArmNZCV(is_sub, /*allow_adjacent_branch=*/true);
+     }
+     return res;
+   }
+@@ -146,7 +146,7 @@
+ 
+     if (opcode == Decoder::LogicalImmOpcode::kAnds) {
+       // ANDS/TST: x86 AND clears CF and OF, so ARM64 C=0 and V=0 naturally.
+-      EmitStoreArmNZCV(/*is_sub=*/false);
++      EmitStoreArmNZCV(/*is_sub=*/false, /*allow_adjacent_branch=*/true);
+     }
+     return res;
+   }
+@@ -924,7 +924,7 @@
+       }
+     }
+     if (opcode == Decoder::LogicalShiftedRegOpcode::kAnds) {
+-      EmitStoreArmNZCV(/*is_sub=*/false);
++      EmitStoreArmNZCV(/*is_sub=*/false, /*allow_adjacent_branch=*/true);
+     }
+     return res;
+   }
+@@ -973,7 +973,7 @@
+       }
+     }
+     if (set_flags) {
+-      EmitStoreArmNZCV(is_sub);
++      EmitStoreArmNZCV(is_sub, /*allow_adjacent_branch=*/true);
+     }
+     return res;
+   }
+@@ -1062,7 +1062,7 @@
+     }
+ 
+     if (set_flags) {
+-      EmitStoreArmNZCV(is_sub);
++      EmitStoreArmNZCV(is_sub, /*allow_adjacent_branch=*/true);
+     }
+     return res;
+   }
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -65,7 +65,7 @@
+       }
+     }
+     if (set_flags) {
+-      EmitStoreArmNZCV(is_sub);
++      EmitStoreArmNZCV(is_sub, /*allow_adjacent_branch=*/true);
+     }
+     return res;
+   }
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -762,9 +762,11 @@
+ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
+   Assembler::Label* cont = as_.MakeLabel();
+ 
+-  // Jump over the branch-taken path (to cont) when the condition is not
+-  // satisfied. EmitJumpIfCondNotMet tests cpu.flags in memory directly.
+-  EmitJumpIfCondNotMet(cond, *cont);
++  // Use freshly packed integer NZCV only when the exact guest/host
++  // adjacency is proven; otherwise read the authoritative ThreadState word.
++  if (!TryForwardIntegerCondition(cond, *cont)) {
++    EmitJumpIfCondNotMet(cond, *cont);
++  }
+ 
+   // forward branch extension with back-edge detection
+   GuestAddr target = GetInsnAddr() + offset;
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -4472,6 +4472,149 @@
+       if (j == ~0ULL) continue;
+       uint64_t i = branch_pc(insn, 0, x0, false);
+       EXPECT_EQ(j, i) << "test-branch insn=0x" << std::hex << insn << " x0=0x" << x0;
++    }
++  }
++}
++
++// Exercise actual emitted integer setter + conditional exit, both mapping
++// modes and all ARM condition codes. NZCV must remain committed to memory on
++// the taken and untaken paths, including conditions that do not forward.
++TEST_F(Arm64LiteTranslateRegionTest, AdjacentIntegerNzcvBranchAllConditions) {
++  constexpr uint64_t sign = uint64_t{1} << 63;
++  const uint64_t values[] = {0, 1, 2, sign, sign - 1, UINT64_MAX};
++  const uint32_t setters[] = {
++      0xf100041fu, // CMP X0,#1
++      0xb100041fu, // CMN X0,#1
++      0xea01001fu, // TST X0,X1
++      0xf1000402u, // SUBS X2,X0,#1
++  };
++  for (unsigned op = 0; op < 4; ++op) {
++    for (uint64_t x : values) {
++      constexpr uint64_t y = 0x8000000000000001ULL;
++      const uint64_t result = op == 1 ? x + 1 : op == 2 ? x & y : x - 1;
++      const bool n = (result & sign) != 0, z = result == 0;
++      const bool c = op == 1 ? result < x : op == 2 ? false : x >= 1;
++      const bool v = op == 1 ? x == sign - 1 : op == 2 ? false : x == sign;
++      const uint16_t flags = (n ? CPUState::kFlagNegative : 0) |
++                             (z ? CPUState::kFlagZero : 0) |
++                             (c ? CPUState::kFlagCarry : 0) |
++                             (v ? CPUState::kFlagOverflow : 0);
++      const bool taken[] = {z, !z, c, !c, n, !n, v, !v,
++                             c && !z, !c || z, n == v, n != v,
++                             !z && n == v, z || n != v, true, true};
++      for (unsigned cond = 0; cond < 16; ++cond) {
++        for (bool mapping : {false, true}) {
++          uint32_t code[] = {setters[op], 0x54000040u | cond,
++                             0xd503201fu, 0xd503201fu};
++          const GuestAddr start = ToGuestAddr(code);
++          const GuestAddr end = start + 8;
++          const GuestAddr expected_pc = taken[cond] ? start + 12 : end;
++          SCOPED_TRACE(code[0]);
++          SCOPED_TRACE(cond);
++          SCOPED_TRACE(x);
++          state_.cpu.x[0] = x;
++          state_.cpu.x[1] = y;
++          state_.cpu.x[2] = 0x1111222233334444ULL;
++          state_.cpu.flags = flags ^ CPUState::kFlagZero;
++          state_.cpu.insn_addr = start;
++          MachineCode mc;
++          auto [ok, stop] = TryLiteTranslateRegion(start, &mc,
++              {.end_pc = end, .allow_dispatch = false, .enable_reg_mapping = mapping});
++          ASSERT_TRUE(ok);
++          ASSERT_EQ(stop, end);
++          TranslationCache::GetInstance()->InvalidateGuestRange(start, start + sizeof(code));
++          auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++          TestingRunGeneratedCode(&state_, host, expected_pc);
++          EXPECT_EQ(state_.cpu.insn_addr, expected_pc);
++          EXPECT_EQ(state_.cpu.flags, flags);
++          EXPECT_EQ(state_.cpu.x[0], x);
++          EXPECT_EQ(state_.cpu.x[1], y);
++          EXPECT_EQ(state_.cpu.x[2], op == 3 ? result : 0x1111222233334444ULL);
++        }
++      }
++    }
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, IntegerNzcvForwardingRejectsInterveningAndConditionalSetter) {
++  // CMP X0,#1 sets Z. UDIV clobbers the host scratch path but preserves guest
++  // NZCV. NOP tests the distinct guest-PC guard even when it emits no bytes.
++  // CCMP NE is false after CMP and writes an immediate NZCV=0, so the final
++  // branch must see that false-path store, not the earlier packed RAX.
++  const uint32_t code[][5] = {
++      {0xf100041fu, 0x9ac40862u, 0x54000040u, 0xd503201fu, 0xd503201fu},
++      {0xf100041fu, 0xd503201fu, 0x54000040u, 0xd503201fu, 0xd503201fu},
++      {0xf100041fu, CcmpRegX(0, 1, 0, kCondNE), 0x54000040u, 0xd503201fu, 0xd503201fu},
++  };
++  for (unsigned which = 0; which < 3; ++which) {
++    for (bool mapping : {false, true}) {
++      const GuestAddr start = ToGuestAddr(code[which]);
++      const GuestAddr end = start + 12;
++      const GuestAddr expected_pc = which == 2 ? end : start + 16;
++      state_.cpu.x[0] = 1;
++      state_.cpu.x[1] = 3;
++      state_.cpu.x[3] = 9;
++      state_.cpu.x[4] = 3;
++      state_.cpu.flags = 0;
++      state_.cpu.insn_addr = start;
++      MachineCode mc;
++      auto [ok, stop] = TryLiteTranslateRegion(start, &mc,
++          {.end_pc = end, .allow_dispatch = false, .enable_reg_mapping = mapping});
++      ASSERT_TRUE(ok);
++      ASSERT_EQ(stop, end);
++      TranslationCache::GetInstance()->InvalidateGuestRange(start, start + sizeof(code[which]));
++      auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++      TestingRunGeneratedCode(&state_, host, expected_pc);
++      EXPECT_EQ(state_.cpu.insn_addr, expected_pc);
++      EXPECT_EQ(state_.cpu.flags, which == 2 ? 0 : CPUState::kFlagZero | CPUState::kFlagCarry);
++      if (which == 0) EXPECT_EQ(state_.cpu.x[2], 3u);
++    }
++  }
++}
++
++
++TEST_F(Arm64LiteTranslateRegionTest, IntegerNzcvForwardingConditionalAndWidthAliases) {
++  struct Case {
++    uint32_t setter;
++    bool conditional;
++    uint64_t x0;
++    uint64_t expected_x0;
++    uint16_t flags;
++  };
++  const Case cases[] = {
++      {CcmpRegX(0, 1, 0, kCondEQ), true, 1, 1, CPUState::kFlagNegative},
++      {CcmnRegX(0, 1, 0, kCondEQ), true, 1, 1, 0},
++      {CcmnRegX(0, 1, 0, kCondNE), true, 1, 1, 0},
++      {0x71000400u, false, 0x1234567800000001ULL, 0,
++       CPUState::kFlagZero | CPUState::kFlagCarry},  // SUBS W0,W0,#1
++      {0x7100041fu, false, 0x1234567880000000ULL, 0x1234567880000000ULL,
++       CPUState::kFlagCarry | CPUState::kFlagOverflow},  // CMP W0,#1
++      {0xf1000400u, false, 0x8000000000000000ULL, 0x7fffffffffffffffULL,
++       CPUState::kFlagCarry | CPUState::kFlagOverflow},  // SUBS X0,X0,#1
++  };
++  for (const auto& tc : cases) {
++    for (bool mapping : {false, true}) {
++      // The conditional compare sees true EQ or false NE after CMP X0,#1.
++      uint32_t code[] = {0xf100041fu, tc.setter, 0x54000040u, 0xd503201fu, 0xd503201fu};
++      const GuestAddr start = ToGuestAddr(code + (tc.conditional ? 0 : 1));
++      const GuestAddr end = ToGuestAddr(code + 3);
++      const GuestAddr expected_pc = (tc.flags & CPUState::kFlagZero) ? end + 4 : end;
++      state_.cpu.x[0] = tc.x0;
++      state_.cpu.x[1] = 3;
++      state_.cpu.flags = CPUState::kFlagZero;
++      state_.cpu.insn_addr = start;
++      MachineCode mc;
++      auto [ok, stop] = TryLiteTranslateRegion(start, &mc,
++          {.end_pc = end, .allow_dispatch = false, .enable_reg_mapping = mapping});
++      ASSERT_TRUE(ok);
++      ASSERT_EQ(stop, end);
++      TranslationCache::GetInstance()->InvalidateGuestRange(start, ToGuestAddr(code + 5));
++      auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++      TestingRunGeneratedCode(&state_, host, expected_pc);
++      EXPECT_EQ(state_.cpu.insn_addr, expected_pc);
++      EXPECT_EQ(state_.cpu.flags, tc.flags);
++      EXPECT_EQ(state_.cpu.x[0], tc.expected_x0);
++      EXPECT_EQ(state_.cpu.x[1], 3u);
+     }
+   }
+ }

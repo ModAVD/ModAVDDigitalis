@@ -1,0 +1,340 @@
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -102,12 +102,17 @@
+   using Float32 = berberis::Float32;
+   using Float64 = berberis::Float64;
+ 
+-  explicit HeavyOptimizerFrontend(x86_64::MachineIR* machine_ir, GuestAddr pc)
++  explicit HeavyOptimizerFrontend(x86_64::MachineIR* machine_ir,
++                                  GuestAddr pc,
++                                  bool qa_restore_eor_shift0_copy = false,
++                                  bool qa_restore_same_reg_extr = false)
+       : pc_(pc),
+         success_(true),
+         builder_(machine_ir),
+         flag_register_(machine_ir->AllocVReg()),
+         is_uncond_branch_(false),
++        qa_restore_eor_shift0_copy_(qa_restore_eor_shift0_copy),
++        qa_restore_same_reg_extr_(qa_restore_same_reg_extr),
+         branch_targets_(machine_ir->arena()),
+         fused_cond_branches_(machine_ir->arena()),
+         cond_selects_(machine_ir->arena()) {
+@@ -1146,6 +1151,9 @@
+   x86_64::MachineIRBuilder builder_;
+   MachineReg flag_register_;
+   bool is_uncond_branch_;
++  // Isolated diagnostic A/B only; never a production tuning option.
++  const bool qa_restore_eor_shift0_copy_;
++  const bool qa_restore_same_reg_extr_;
+   // Set when ResolveJumps links a backward branch into an in-region loop
+   // (a real hot loop captured in this region). Used by the runtime to decide
+   // whether a small region — or a region that later bailed — is still worth
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -3985,7 +3985,8 @@
+   }
+   // The final logical op reads op2, so no copy is needed for a zero shift.
+   Register op2 = src2;
+-  if (shift_amount != 0 || invert) {
++  if (shift_amount != 0 || invert ||
++      (qa_restore_eor_shift0_copy_ && opcode == Decoder::LogicalShiftedRegOpcode::kEor)) {
+     op2 = EmitShiftImm(src2, shift_type, shift_amount, is_64bit);
+   }
+   if (invert) {
+@@ -4702,7 +4703,7 @@
+   }
+   // EXTR of identical registers is ROR. BMI2 gives it a three-operand,
+   // flag-neutral encoding; preserve the general SHRD and non-BMI2 fallback.
+-  if (src_n == src_m && host_platform::kHasBMI2) {
++  if (!qa_restore_same_reg_extr_ && src_n == src_m && host_platform::kHasBMI2) {
+     if (is_64bit) {
+       return std::get<0>(Gen<x86_64::RorxqRegRegImm>(src_m, static_cast<int8_t>(lsb)));
+     }
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -25,11 +25,27 @@
+ 
+ namespace berberis {
+ 
++// Static emitted IR metrics for owned generated-code unit tests only. Counts
++// are not execution frequency, and never carry guest/host addresses.
++struct HeavyCodegenQaMetrics {
++  size_t pre_movl = 0;
++  size_t post_rorx = 0;
++  size_t post_shrd = 0;
++  size_t non_recovery_ir_insns = 0;
++  size_t non_recovery_spill_stores = 0;
++  size_t non_recovery_spill_reloads = 0;
++  size_t frame_bytes = 0;
++  size_t host_code_bytes = 0;
++};
++
+ struct HeavyOptimizeParams {
+   // Regions longer than ~200 insns are rare and the LivenessAnalyzer's memory
+   // use grows with region length, so cap region size like the riscv64 tier.
+   size_t max_number_of_instructions = 200;
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
++  bool qa_restore_eor_shift0_copy = false;
++  bool qa_restore_same_reg_extr = false;
++  HeavyCodegenQaMetrics* qa_metrics = nullptr;
+ };
+ 
+ // Optimizing (second-gear) translation of the ARM64 region at `pc` into
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -49,7 +49,9 @@
+                                                         bool* out_has_resolved_short_diamond_loop) {
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+-  HeavyOptimizerFrontend frontend(&machine_ir, pc);
++  HeavyOptimizerFrontend frontend(&machine_ir, pc,
++                                  params.qa_restore_eor_shift0_copy,
++                                  params.qa_restore_same_reg_extr);
+   SemanticsPlayer sem_player(&frontend);
+   Decoder decoder(&sem_player);
+   size_t number_of_instructions = 0;
+@@ -83,7 +85,36 @@
+         frontend.success() && frontend.has_resolved_short_diamond_loop();
+   }
+ 
++  if (params.qa_metrics) {
++    *params.qa_metrics = {};
++    for (auto* bb : machine_ir.bb_list()) {
++      if (bb->is_recovery()) continue;
++      for (auto* insn : bb->insn_list()) {
++        const int opcode = static_cast<int>(insn->opcode()) & ~(1 << kSSAOpcodeBit);
++        if (opcode == kMachineOpMovlRegReg) ++params.qa_metrics->pre_movl;
++      }
++    }
++  }
+   x86_64::GenCode(&machine_ir, machine_code);
++  if (params.qa_metrics) {
++    auto& m = *params.qa_metrics;
++    m.frame_bytes = machine_ir.FrameSize();
++    m.host_code_bytes = machine_code->code_offset();
++    for (auto* bb : machine_ir.bb_list()) {
++      if (bb->is_recovery()) continue;
++      for (auto* insn : bb->insn_list()) {
++        ++m.non_recovery_ir_insns;
++        if (insn->opcode() == kMachineOpRorxlRegRegImm ||
++            insn->opcode() == kMachineOpRorxqRegRegImm) ++m.post_rorx;
++        if (insn->opcode() == kMachineOpShrdlRegRegImm ||
++            insn->opcode() == kMachineOpShrdqRegRegImm) ++m.post_shrd;
++        if (insn->is_copy()) {
++          if (insn->RegAt(0).IsSpilledReg()) ++m.non_recovery_spill_stores;
++          if (insn->RegAt(1).IsSpilledReg()) ++m.non_recovery_spill_reloads;
++        }
++      }
++    }
++  }
+ 
+   return {stop_pc, frontend.success(), number_of_instructions};
+ }
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -227,6 +227,20 @@
+   return count >= minimum;
+ }
+ 
++// Temporary diagnostics for exact same owned executable, never persisted in
++// manager/position or Android properties. Only the optimizing tier changes.
++static unsigned GetHeavyIntegerQaMode() {
++  static const unsigned mode = [] {
++    const char* value = getenv("BERBERIS_HEAVY_INTEGER_QA");
++    if (!value) return 0u;
++    if (strcmp(value, "eor-copy") == 0) return 1u;
++    if (strcmp(value, "extr-shrd") == 0) return 2u;
++    if (strcmp(value, "both") == 0) return 3u;
++    return 0u;
++  }();
++  return mode;
++}
++
+ // Optimizing (second-gear) translation install. The heavy optimizer translates
+ // the region; if it bails on an instruction it does not yet handle, this returns
+ // {false, ...} and the caller re-lite-translates the whole region.
+@@ -235,8 +249,11 @@
+   MachineCode machine_code;
+   bool has_in_region_backedge = false;
+   bool has_resolved_short_diamond_loop = false;
++  const unsigned qa_mode = GetHeavyIntegerQaMode();
+   auto [stop_pc, success, number_of_instructions] = HeavyOptimizeRegion(
+-      pc, &machine_code, {.end_pc = pc + GetExecutableRegionSize(pc)},
++      pc, &machine_code, {.end_pc = pc + GetExecutableRegionSize(pc),
++                          .qa_restore_eor_shift0_copy = (qa_mode & 1u) != 0,
++                          .qa_restore_same_reg_extr = (qa_mode & 2u) != 0},
+       &has_in_region_backedge, &has_resolved_short_diamond_loop);
+   size_t size = stop_pc - pc;
+   // When the heavy frontend bails partway through, the prefix it did translate is
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -22,6 +22,7 @@
+ #include <initializer_list>
+ #include <iterator>
+ #include <limits>
++#include <string>
+ #include <utility>
+ 
+ #include <sys/mman.h>
+@@ -1057,6 +1058,161 @@
+              (p[4] & 0xc0) == 0xc0 && p[5] == 25;
+   }
+   EXPECT_TRUE(found);
++}
++
++// Exact owned native-compare mixed-FP loop body, unchanged guest bytes in
++// all four Heavy diagnostic modes. Compare semantic output and static
++// post-allocation emitted metrics, not a different guest register schedule.
++TEST_F(Arm64HeavyOptimizerFrontendTest, HeavyIntegerQaWidthsAliasesAndFlags) {
++  constexpr uint16_t flags = CPUState::kFlagNegative | CPUState::kFlagOverflow;
++  const uint64_t values[] = {0, 1, UINT32_MAX, 0x8000000000000000ULL, UINT64_MAX};
++  struct Alias { unsigned rd, rn, rm; };
++  const Alias aliases[] = {{0,0,1},{1,0,1},{2,0,1},{31,0,1},
++                           {0,0,0},{2,0,0},{31,0,0},{0,31,31}};
++  for (unsigned mode=0; mode<4; ++mode) {
++    for (bool wide : {false,true}) {
++      const unsigned bits=wide?64u:32u;
++      const uint64_t mask=wide?UINT64_MAX:UINT32_MAX;
++      for (auto alias : aliases) {
++        for (bool rotate : {false,true}) {
++          if (rotate && alias.rm != alias.rn) continue;
++          uint32_t code[] = {
++              (rotate ? 0x13800000u | (wide?1u<<22:0u) | (25u<<10)
++                      : 0x4a000000u) |
++              (wide?0x80000000u:0u) |
++              (alias.rm<<16) | (alias.rn<<5) | alias.rd};
++          const GuestAddr start=ToGuestAddr(code),end=start+sizeof(code);
++          MachineCode mc;
++          HeavyCodegenQaMetrics m;
++          auto [stop,ok,count]=HeavyOptimizeRegion(start,&mc,
++              {.end_pc=end,.qa_restore_eor_shift0_copy=(mode&1u)!=0,
++               .qa_restore_same_reg_extr=(mode&2u)!=0,.qa_metrics=&m});
++          ASSERT_TRUE(ok);
++          ASSERT_EQ(stop,end);
++          ASSERT_EQ(count,1u);
++          if (rotate && host_platform::kHasBMI2 && !(mode&2u) && alias.rd!=31 &&
++              alias.rn!=31) {
++            bool found=false;
++            for (uint32_t i=0;i+5<mc.code_offset();++i) {
++              const uint8_t* p=mc.AddrAs<uint8_t>(i);
++              found |= p[0]==0xc4 && (p[1]&0x1f)==3 &&
++                       (p[2]&0x87)==(wide?0x83:0x03) && p[3]==0xf0 &&
++                       (p[4]&0xc0)==0xc0 && p[5]==25;
++            }
++            EXPECT_TRUE(found);
++          }
++          ScopedExecRegion exec(&mc);
++          for (unsigned i=0;i<sizeof(values)/sizeof(values[0]);++i) {
++            uint64_t initial[31];
++            for (unsigned j=0;j<31;++j) {
++              initial[j]=values[(i+j)%(sizeof(values)/sizeof(values[0]))];
++              state_.cpu.x[j]=initial[j];
++            }
++            const uint64_t a=(alias.rn==31?0:initial[alias.rn])&mask;
++            const uint64_t b=(alias.rm==31?0:initial[alias.rm])&mask;
++            const uint64_t result=(rotate?((a>>25)|(a<<(bits-25))):(a^b))&mask;
++            state_.cpu.flags=flags;
++            state_.cpu.insn_addr=start;
++            state_.pending_signals_status.store(kPendingSignalsDisabled);
++            TranslationCache::GetInstance()->InvalidateGuestRange(start,end+4);
++            TestingRunGeneratedCode(&state_,exec.get(),end);
++            for (unsigned j=0;j<31;++j) {
++              EXPECT_EQ(state_.cpu.x[j],j==alias.rd?result:initial[j]);
++            }
++            EXPECT_EQ(state_.cpu.flags,flags);
++            EXPECT_EQ(state_.cpu.insn_addr,end);
++          }
++        }
++      }
++    }
++  }
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, HeavyIntegerQaExactMixedLoopParity) {
++  const uint32_t code[] = {
++      0x12002d0du, 0x11000508u, 0xd37c7dadu, 0x6b08001fu,
++      0x3ced6923u, 0x3ced6942u, 0x4e23d463u, 0x4e22d463u,
++      0x4e20f463u, 0x4ea1f463u, 0x0e143c6du, 0x1e260070u,
++      0x0e0c3c6eu, 0x0e1c3c6fu, 0x4a0c020cu, 0x4a0b01abu,
++      0x138c658cu, 0x138b556bu, 0x0b0e018cu, 0x0b0f016bu,
++      0x54fffd81u, 0xaa0c8160u, 0xd65f03c0u,
++  };
++  const GuestAddr start = ToGuestAddr(code);
++  const GuestAddr end = start + sizeof(code);
++  alignas(16) const float in[4][4] = {
++      {5, 30, -20, 3}, {-5, 2, 65, -20},
++      {0, -2, 5, -5}, {20, -20, 15, -15}};
++  alignas(16) const float rhs[4][4] = {
++      {1, 2, 5, -7}, {7, -3, -4, 2},
++      {3, 4, 5, 6}, {-2, 2, 15, -15}};
++  const float lo[4] = {-32, -32, -32, -32};
++  const float hi[4] = {32, 32, 32, 32};
++  uint32_t a = 0x12345678u, b = 0x87654321u;
++  auto rot = [](uint32_t x, unsigned n) { return (x << n) | (x >> (32 - n)); };
++  uint32_t final_bits[4] = {};
++  for (unsigned i = 0; i < 4; ++i) {
++    for (unsigned j = 0; j < 4; ++j) {
++      float value = in[i][j] * 2 + rhs[i][j];
++      value = value < -32 ? -32 : value > 32 ? 32 : value;
++      std::memcpy(&final_bits[j], &value, sizeof(value));
++    }
++    a = rot(a ^ final_bits[0], 7) + final_bits[1];
++    b = rot(b ^ final_bits[2], 11) + final_bits[3];
++  }
++  const uint64_t expected = (static_cast<uint64_t>(a) << 32) | b;
++  HeavyCodegenQaMetrics metrics[4];
++  for (unsigned mode = 0; mode < 4; ++mode) {
++    SCOPED_TRACE(mode);
++    MachineCode mc;
++    bool backedge = false;
++    auto [stop, ok, count] = HeavyOptimizeRegion(start, &mc,
++        {.end_pc=end, .qa_restore_eor_shift0_copy=(mode & 1u) != 0,
++         .qa_restore_same_reg_extr=(mode & 2u) != 0,
++         .qa_metrics=&metrics[mode]}, &backedge);
++    ASSERT_TRUE(ok);
++    ASSERT_TRUE(backedge);
++    ASSERT_EQ(stop,end);
++    ASSERT_EQ(count,23u);
++    ScopedExecRegion exec(&mc);
++    TranslationCache::GetInstance()->InvalidateGuestRange(start,end+4);
++    state_.cpu.insn_addr=start;
++    state_.cpu.x[0]=4; state_.cpu.x[8]=0;
++    state_.cpu.x[9]=ToGuestAddr(in); state_.cpu.x[10]=ToGuestAddr(rhs);
++    state_.cpu.x[11]=0x87654321u; state_.cpu.x[12]=0x12345678u;
++    state_.cpu.x[30]=end;
++    state_.cpu.flags=0;
++    state_.pending_signals_status.store(kPendingSignalsDisabled);
++    std::memcpy(&state_.cpu.v[0],lo,sizeof(lo));
++    std::memcpy(&state_.cpu.v[1],hi,sizeof(hi));
++    TestingRunGeneratedCode(&state_,exec.get(),end);
++    EXPECT_EQ(state_.cpu.insn_addr,end);
++    EXPECT_EQ(state_.cpu.x[0],expected);
++    EXPECT_EQ(state_.cpu.x[8],4u);
++    EXPECT_EQ(state_.cpu.x[11],b);
++    EXPECT_EQ(state_.cpu.x[12],a);
++    EXPECT_EQ(state_.cpu.flags,CPUState::kFlagZero | CPUState::kFlagCarry);
++    EXPECT_EQ(std::memcmp(&state_.cpu.v[3],final_bits,sizeof(final_bits)),0);
++    const auto& m=metrics[mode];
++    EXPECT_GT(m.host_code_bytes,0u);
++    // The exact same guest code selects two RORX or two SHRD in the backend.
++    if (host_platform::kHasBMI2 && !(mode & 2u)) {
++      EXPECT_EQ(m.post_rorx,2u);
++      EXPECT_EQ(m.post_shrd,0u);
++    } else {
++      EXPECT_EQ(m.post_rorx,0u);
++      EXPECT_EQ(m.post_shrd,2u);
++    }
++    // Record static, non-recovery metrics in test XML only (no addresses).
++    RecordProperty("mode"+std::to_string(mode)+"_host_bytes",static_cast<int>(m.host_code_bytes));
++    RecordProperty("mode"+std::to_string(mode)+"_ir_insns",static_cast<int>(m.non_recovery_ir_insns));
++    RecordProperty("mode"+std::to_string(mode)+"_spill_stores",static_cast<int>(m.non_recovery_spill_stores));
++    RecordProperty("mode"+std::to_string(mode)+"_spill_reloads",static_cast<int>(m.non_recovery_spill_reloads));
++    RecordProperty("mode"+std::to_string(mode)+"_frame_bytes",static_cast<int>(m.frame_bytes));
++  }
++  // Before optimization the old 32-bit EOR shift0 lowering adds exactly two
++  // Movl copies in the same code, regardless of EXTR selection.
++  EXPECT_EQ(metrics[1].pre_movl,metrics[0].pre_movl+2);
++  EXPECT_EQ(metrics[3].pre_movl,metrics[2].pre_movl+2);
+ }
+ 
+ TEST_F(Arm64HeavyOptimizerFrontendTest, CmnImmPreservesNZCVAtWrapAndOverflow) {

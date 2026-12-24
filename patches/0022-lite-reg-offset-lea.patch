@@ -1,0 +1,231 @@
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -692,30 +692,45 @@
+     }
+   }
+ 
++  // Full effective address, including all 64 bits, before applying TBI.
++  // LEA folds the offset scale/add without changing the input registers.
++  // The allocator excludes RSP, so either input or addr is a legal SIB
++  // index. Keep the existing extension and shift/add for unsupported scales.
++  Register EmitRegOffsetAddr(Register base, Register offset_reg,
++                             uint8_t extend_type, uint8_t shift_amount) {
++    Register addr = AllocTempReg();
++    if (!success()) return no_register;
++    if (shift_amount <= 3 && (extend_type == 0b011 || extend_type == 0b111)) {
++      as_.Leaq(addr, {.base = base, .index = offset_reg,
++                      .scale = static_cast<Assembler::ScaleFactor>(shift_amount)});
++      return addr;
++    }
++    ApplyOffsetExtend(addr, offset_reg, extend_type);
++    if (shift_amount != 0 && shift_amount <= 3 &&
++        (extend_type == 0b010 || extend_type == 0b110)) {
++      as_.Leaq(addr, {.base = base, .index = addr,
++                      .scale = static_cast<Assembler::ScaleFactor>(shift_amount)});
++      return addr;
++    }
++    if (shift_amount != 0) {
++      as_.Shlq(addr, static_cast<int8_t>(shift_amount));
++    }
++    as_.Addq(addr, base);
++    return addr;
++  }
++
+   Register LoadReg(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
+                    Register base, Register offset_reg, uint8_t extend_type,
+                    uint8_t shift_amount) {
+-    // Compute address: base + extend(offset_reg) << shift_amount
+-    Register addr = AllocTempReg();
++    Register addr = EmitRegOffsetAddr(base, offset_reg, extend_type, shift_amount);
+     if (!success()) return no_register;
+-    ApplyOffsetExtend(addr, offset_reg, extend_type);
+-    if (shift_amount != 0) {
+-      as_.Shlq(addr, static_cast<int8_t>(shift_amount));
+-    }
+-    as_.Addq(addr, base);
+     return Load(size, is_signed, is_64bit_target, addr, 0);
+   }
+ 
+   void StoreReg(Decoder::LoadStoreSize size, Register base, Register offset_reg,
+                 uint8_t extend_type, uint8_t shift_amount, Register data) {
+-    // Compute address: base + extend(offset_reg) << shift_amount
+-    Register addr = AllocTempReg();
++    Register addr = EmitRegOffsetAddr(base, offset_reg, extend_type, shift_amount);
+     if (!success()) return;
+-    ApplyOffsetExtend(addr, offset_reg, extend_type);
+-    if (shift_amount != 0) {
+-      as_.Shlq(addr, static_cast<int8_t>(shift_amount));
+-    }
+-    as_.Addq(addr, base);
+     Store(size, addr, 0, data);
+   }
+ 
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+@@ -1452,14 +1452,8 @@
+     //   LDR/STR Vt, [Xn, (X|W)m{, extend{ #shift}}]
+     // The offset register may need UXTW / SXTW / UXTX / SXTX extension
+     // before shift+add, exactly like the GP load/store path.
+-    Register addr = AllocTempReg();
+-    if (addr == no_register) { Undefined(); return; }
+-
+-    ApplyOffsetExtend(addr, offset_reg, args.extend_type);
+-    if (args.shift_amount > 0) {
+-      as_.Shlq(addr, static_cast<int8_t>(args.shift_amount));
+-    }
+-    as_.Addq(addr, base);
++    Register addr = EmitRegOffsetAddr(base, offset_reg, args.extend_type, args.shift_amount);
++    if (!success()) return;
+     // apply TBI mask (top byte ignored on ARM64).
+     as_.Shlq(addr, static_cast<int8_t>(8));
+     as_.Shrq(addr, static_cast<int8_t>(8));
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -49998,6 +49998,147 @@
+   }
+ }
+ 
++// Isolate one guest instruction at a time. In the no-dispatch test path the
++// register-offset address computation is the only possible scaled LEA or
++// shift-by-four: TBI masking shifts by eight, and the region exit has neither.
++TEST_F(Arm64LiteTranslateRegionTest, RegOffsetLeaAndQScaleFourFallbackEncoding) {
++  const uint32_t code[] = {
++      0xf8617802u, // LDR X2,[X0,X1,LSL #3]
++      0x3ce17802u, // LDR Q2,[X0,X1,LSL #4]
++  };
++  for (unsigned which = 0; which < 2; ++which) {
++    for (bool mapping : {false, true}) {
++      const GuestAddr start = ToGuestAddr(&code[which]);
++      MachineCode mc;
++      auto [ok, stop] = TryLiteTranslateRegion(start, &mc,
++          {.end_pc = start + 4, .allow_dispatch = false, .enable_reg_mapping = mapping});
++      ASSERT_TRUE(ok);
++      ASSERT_EQ(stop, start + 4);
++      bool scaled_lea = false, shift_four = false;
++      for (uint32_t i = 0; i + 3 < mc.code_offset(); ++i) {
++        const uint8_t* p = mc.AddrAs<uint8_t>(i);
++        // REX.W + LEA r64,m with a real SIB index and scale eight.
++        if ((p[0] & 0xf8) == 0x48 && p[1] == 0x8d &&
++            (p[2] & 0xc0) != 0xc0 && (p[2] & 7) == 4 &&
++            (p[3] & 0xc0) == 0xc0 &&
++            (((p[3] >> 3) & 7) != 4 || (p[0] & 2))) {
++          scaled_lea = true;
++        }
++        // REX.W + SHL r64,imm8 (ModRM /4, register), imm8=4.
++        if ((p[0] & 0xf8) == 0x48 && p[1] == 0xc1 &&
++            (p[2] & 0xf8) == 0xe0 && p[3] == 4) {
++          shift_four = true;
++        }
++      }
++      EXPECT_EQ(scaled_lea, which == 0);
++      EXPECT_EQ(shift_four, which == 1);
++    }
++  }
++}
++
++// Actual generated scalar/Q register-offset accesses with signed/unsigned
++// W extension, X offsets, writeback-free aliases, SP/ZR and carry into tag.
++// Each base is chosen by modulo-64 arithmetic so the final TBI address is
++// a valid owned cell even when the intermediate tagged base is unusual.
++TEST_F(Arm64LiteTranslateRegionTest, RegOffsetLeaPreservesEffectiveAddressAndState) {
++  struct Access { uint32_t ldr, str; size_t size; unsigned shift; bool simd; };
++  const Access accesses[] = {
++      {0xb8600800u, 0xb8200800u, 4, 2, false}, // W
++      {0xf8600800u, 0xf8200800u, 8, 3, false}, // X
++      {0x3ce00800u, 0x3ca00800u, 16, 4, true}, // Q (scale 4 fallback)
++  };
++  struct Regs { uint8_t rn, rm, rt; };
++  const Regs regs[] = {{0, 1, 2}, {0, 1, 0}, {0, 1, 1},
++                       {31, 1, 2}, {0, 31, 2}, {0, 1, 31}, {0, 0, 2}};
++  const uint64_t indices[] = {0xfaceb00c80000003ULL, 0x0123456700000005ULL};
++  constexpr uint16_t flags = CPUState::kFlagNegative | CPUState::kFlagCarry;
++  constexpr uint64_t tag = 0xab00000000000000ULL;
++  for (const auto& access : accesses) {
++    for (uint32_t option : {2u, 3u, 6u, 7u}) {
++      for (bool scaled : {false, true}) {
++        const unsigned shift = scaled ? access.shift : 0;
++        for (auto [rn, rm, rt] : regs) {
++          // The identical X base/index case has a simple exact half-address
++          // solution for scale zero. Other alias cases cover normal loading
++          // destinations and storing original source register values.
++          if (rn == rm && (scaled || (option != 3 && option != 7))) continue;
++          for (uint64_t raw_index : indices) {
++            for (bool store : {false, true}) {
++              for (bool mapping : {false, true}) {
++                alignas(16) uint64_t mem[4] = {
++                    0x1234567890abcde0ULL, 0xa1b2c3d4e5f60718ULL,
++                    0x9988776655443322ULL, 0x0123456789abcdefULL};
++                uint64_t expected_mem[4];
++                memcpy(expected_mem, mem, sizeof(mem));
++                const uint64_t target = ToGuestAddr(&mem[1]) | tag;
++                uint64_t offset = rm == 31 ? 0 : raw_index;
++                if (option == 2) offset = static_cast<uint32_t>(offset);
++                if (option == 6) {
++                  offset = static_cast<uint64_t>(
++                      static_cast<int64_t>(static_cast<int32_t>(offset)));
++                }
++                uint64_t base = target - (offset << shift);
++                const uint64_t sp_initial = 0x7000000010ULL;
++                state_.cpu.sp = rn == 31 ? base : sp_initial;
++                for (unsigned j = 0; j < 31; ++j) {
++                  state_.cpu.x[j] = 0x5555555500000000ULL + j;
++                }
++                if (rm != 31) state_.cpu.x[rm] = raw_index;
++                if (rn != 31) {
++                  if (rn == rm) base = target >> 1;
++                  state_.cpu.x[rn] = base;
++                }
++                uint64_t expected_regs[31];
++                for (unsigned j = 0; j < 31; ++j) expected_regs[j] = state_.cpu.x[j];
++                const uint64_t expected_sp = state_.cpu.sp;
++                state_.cpu.flags = flags;
++                uint64_t vec[2] = {0x0f0e0d0c0b0a0908ULL, 0x0706050403020100ULL};
++                memcpy(&state_.cpu.v[rt], vec, sizeof(vec));
++                if (store) {
++                  if (access.simd) {
++                    memcpy(&expected_mem[1], vec, access.size);
++                  } else {
++                    const uint64_t data = rt == 31 ? 0 : expected_regs[rt];
++                    memcpy(&expected_mem[1], &data, access.size);
++                  }
++                } else if (access.simd) {
++                  memcpy(vec, &mem[1], access.size);
++                } else if (rt != 31) {
++                  uint64_t data = 0;
++                  memcpy(&data, &mem[1], access.size);
++                  expected_regs[rt] = data;
++                }
++                uint32_t code[] = {(store ? access.str : access.ldr) |
++                    (static_cast<uint32_t>(rm) << 16) | (option << 13) |
++                    (scaled ? 1u << 12 : 0) | (static_cast<uint32_t>(rn) << 5) | rt};
++                SCOPED_TRACE(code[0]);
++                SCOPED_TRACE(mapping);
++                const GuestAddr start = ToGuestAddr(code);
++                const GuestAddr end = start + sizeof(code);
++                MachineCode mc;
++                auto [ok, stop] = TryLiteTranslateRegion(start, &mc,
++                    {.end_pc = end, .allow_dispatch = false, .enable_reg_mapping = mapping});
++                ASSERT_TRUE(ok);
++                ASSERT_EQ(stop, end);
++                TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++                state_.cpu.insn_addr = start;
++                auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++                TestingRunGeneratedCode(&state_, host, end);
++                EXPECT_EQ(state_.cpu.insn_addr, end);
++                EXPECT_EQ(memcmp(mem, expected_mem, sizeof(mem)), 0);
++                for (unsigned j = 0; j < 31; ++j) EXPECT_EQ(state_.cpu.x[j], expected_regs[j]);
++                EXPECT_EQ(memcmp(&state_.cpu.v[rt], vec, sizeof(vec)), 0);
++                EXPECT_EQ(state_.cpu.flags, flags);
++                EXPECT_EQ(state_.cpu.sp, expected_sp);
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++}
++
+ // Register-offset (extended/shifted) load/store differential fuzzer. C++ array,
+ // std::vector and vtable accesses compile to LDR Xt,[Xn,Xm,LSL#3] /
+ // [Xn,Wm,UXTW#3] / SXTW etc.; the extend path (ApplyOffsetExtend) has been a
