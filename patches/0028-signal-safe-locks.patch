@@ -15,10 +15,10 @@ index 4a2a95bd9d3f5822b780585e2b48320bc06d0432..f36b083f3964cd14d575110ea0a93ab0
      local_include_dirs: [
 diff --git a/guest_os_primitives/arm64/guest_signal_lock_test.cc b/guest_os_primitives/arm64/guest_signal_lock_test.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..063f5b20bfab0e93ba48af0194bd8c64b4592c53
+index 0000000000000000000000000000000000000000..99c819e3a81276aabca647c42a3265a7240e525e
 --- /dev/null
 +++ b/guest_os_primitives/arm64/guest_signal_lock_test.cc
-@@ -0,0 +1,501 @@
+@@ -0,0 +1,502 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -55,6 +55,7 @@ index 0000000000000000000000000000000000000000..063f5b20bfab0e93ba48af0194bd8c64
 +#include <cstring>
 +#include <iterator>
 +
++#include "berberis/base/mmap.h"
 +#include "berberis/guest_abi/guest_call.h"
 +#include "berberis/guest_os_primitives/guest_map_shadow.h"
 +#include "berberis/guest_os_primitives/guest_signal.h"
@@ -459,7 +460,7 @@ index 0000000000000000000000000000000000000000..063f5b20bfab0e93ba48af0194bd8c64
 +  const size_t size = getpagesize();
 +  const uintptr_t addr = next.fetch_add(1 << 24);
 +  void* page = mmap(reinterpret_cast<void*>(addr), size, PROT_READ | PROT_WRITE,
-+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++                    MAP_PRIVATE | MAP_ANONYMOUS | kMmapFixedNoReplace, -1, 0);
 +  if (page == MAP_FAILED) {
 +    _exit(4);
 +  }
