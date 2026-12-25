@@ -158,6 +158,73 @@ index 835a3d6..f6fbf99 100644
  }  // namespace berberis
  
  #endif  // BERBERIS_CODE_GEN_LIB_GEN_ADAPTOR_H_
+diff --git a/guest_abi/arm64/host_function_wrapper_test.cc b/guest_abi/arm64/host_function_wrapper_test.cc
+index a7842ba..86d7956 100644
+--- a/guest_abi/arm64/host_function_wrapper_test.cc
++++ b/guest_abi/arm64/host_function_wrapper_test.cc
+@@ -99,6 +99,62 @@ TEST_F(HostFunctionWrapperTest, WrapTwoInt) {
+   EXPECT_EQ(-2, CallWrappedHostFunctionFromWrappedGuestFunction<int>(pc, sub));
+ }
+ 
++#if defined(__x86_64__)
++int g_direct_args_calls = 0;
++int g_direct_arg_a = 0;
++int g_direct_arg_e = 0;
++
++void CheckDirectVoidSixArguments(void* a,
++                                 int32_t b,
++                                 uint64_t c,
++                                 uint32_t d,
++                                 const void* e,
++                                 int32_t f) {
++  EXPECT_EQ(&g_direct_arg_a, a);
++  EXPECT_EQ(-17, b);
++  EXPECT_EQ(0x1234'5678'9abc'def0ULL, c);
++  EXPECT_EQ(0xffff'ff11u, d);
++  EXPECT_EQ(&g_direct_arg_e, e);
++  EXPECT_EQ(-257, f);
++  ++g_direct_args_calls;
++}
++
++TEST_F(HostFunctionWrapperTest, WrapNamedDirectVoidSixArguments) {
++  using Fn = decltype(&CheckDirectVoidSixArguments);
++  const NamedTrampolineFunc named{"CheckDirectVoidSixArguments", GetTrampolineFunc<Fn>()};
++  if (!named.trampoline.direct.enabled()) {
++    // Compiler CFI/sanitizer builds intentionally retain the typed marshaller.
++    GTEST_SKIP() << "direct machine-code calls disabled by compiler instrumentation";
++  }
++  EXPECT_EQ((DirectVoidCallSpec{6, 0b010101}), named.trampoline.direct);
++  WrapHostFunctionImpl(AsHostCode(CheckDirectVoidSixArguments), named.trampoline, named.name);
++  // The guest caller receives the host function address in x0 and six values
++  // in x1..x6. Preserve deliberately nonzero upper bits of 32-bit arguments.
++  GuestAddr pc = MakeGuestExecRegion<uint32_t>({
++      0xaa00'03e7,  // mov x7, x0
++      0xaa01'03e0,  // mov x0, x1
++      0xaa02'03e1,  // mov x1, x2
++      0xaa03'03e2,  // mov x2, x3
++      0xaa04'03e3,  // mov x3, x4
++      0xaa05'03e4,  // mov x4, x5
++      0xaa06'03e5,  // mov x5, x6
++      0xd61f'00e0,  // br x7
++  });
++  using Caller = void (*)(Fn, void*, uint64_t, uint64_t, uint64_t, const void*, uint64_t);
++  auto caller = WrapGuestFunction(std::bit_cast<GuestType<Caller>>(pc), "DirectVoidCaller");
++  g_direct_args_calls = 0;
++  caller(CheckDirectVoidSixArguments,
++         &g_direct_arg_a,
++         0xdead'beef'ffff'ffefULL,
++         0x1234'5678'9abc'def0ULL,
++         0xcafe'cafe'ffff'ff11ULL,
++         &g_direct_arg_e,
++         0xfeed'face'ffff'feffULL);
++  EXPECT_EQ(1, g_direct_args_calls);
++  EXPECT_EQ(AsHostCode(CheckDirectVoidSixArguments), UnwrapHostFunction(ToGuestAddr(CheckDirectVoidSixArguments)));
++}
++#endif
++
+ float fsub(float x, float y) {
+   return x - y;
+ }
 diff --git a/guest_abi/arm64/trampoline_func_generator_test_arm64.cc b/guest_abi/arm64/trampoline_func_generator_test_arm64.cc
 index cb12eab..a542297 100644
 --- a/guest_abi/arm64/trampoline_func_generator_test_arm64.cc
@@ -407,11 +474,40 @@ index 99d8ad3..795ca3f 100644
    num_variables_ = size_data_symbols;
    variables_ = variables;
  }
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index 6187bfd..fb46feb 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -140,6 +140,7 @@ cc_library_static {
+     host_supported: true,
+     srcs: [
+         "checks_arm64.cc",
++        "host_function_wrapper_impl_arm64.cc",
+         "interpret_helpers_arm64.cc",
+         "virtual_guest_call_frame_arm64.cc",
+     ],
+@@ -149,6 +150,7 @@ cc_library_static {
+     header_libs: [
+         "libberberis_assembler_headers",
+         "libberberis_base_headers",
++        "libberberis_code_gen_lib_headers",
+         "libberberis_guest_state_arm64_headers",
+         "libberberis_runtime_primitives_headers",
+     ],
 diff --git a/runtime_primitives/host_function_wrapper_impl.cc b/runtime_primitives/host_function_wrapper_impl.cc
-index e147fba..8b927e2 100644
+index e147fba..b1af920 100644
 --- a/runtime_primitives/host_function_wrapper_impl.cc
 +++ b/runtime_primitives/host_function_wrapper_impl.cc
-@@ -30,11 +30,13 @@
+@@ -16,6 +16,8 @@
+ 
+ #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
+ 
++#include "host_function_wrapper_install.h"
++
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/tracing.h"
+ #include "berberis/code_gen_lib/gen_adaptor.h"
+@@ -30,11 +32,13 @@
  
  namespace berberis {
  
@@ -430,7 +526,7 @@ index e147fba..8b927e2 100644
    if (!pc) {
      return;
    }
-@@ -53,7 +55,7 @@ void MakeTrampolineCallable(GuestAddr pc,
+@@ -53,7 +57,7 @@ void MakeTrampolineCallable(GuestAddr pc,
    GuestCodeEntry* entry = cache->AddAndLockForWrapping(pc);
    if (entry) {
      MachineCode mc;
@@ -439,7 +535,7 @@ index e147fba..8b927e2 100644
      cache->SetWrappedAndUnlock(pc,
                                 entry,
                                 is_host_func,
-@@ -62,6 +64,30 @@ void MakeTrampolineCallable(GuestAddr pc,
+@@ -62,6 +66,28 @@ void MakeTrampolineCallable(GuestAddr pc,
    }
  }
  
@@ -455,21 +551,119 @@ index e147fba..8b927e2 100644
 +  });
 +}
 +
++void InstallTrampolineWithGenerator(GuestAddr pc,
++                                    bool is_host_func,
++                                    const char* name,
++                                    void (*generate)(MachineCode*, const void*),
++                                    const void* context) {
++  MakeTrampolineCallableImpl(pc, is_host_func, name, [&](MachineCode* mc) {
++    generate(mc, context);
++  });
++}
++
+ void* UnwrapHostFunction(GuestAddr pc) {
+   if (TranslationCache::GetInstance()->IsHostFunctionWrapped(pc)) {
+     // Wrapped entry.
+diff --git a/runtime_primitives/host_function_wrapper_impl_arm64.cc b/runtime_primitives/host_function_wrapper_impl_arm64.cc
+new file mode 100644
+index 0000000..2e57a53
+--- /dev/null
++++ b/runtime_primitives/host_function_wrapper_impl_arm64.cc
+@@ -0,0 +1,51 @@
++/*
++ * Copyright (C) 2023 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "berberis/runtime_primitives/host_function_wrapper_impl.h"
++
 +#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
++#include "berberis/code_gen_lib/gen_adaptor.h"
++
++#include "host_function_wrapper_install.h"
++
++namespace berberis {
++
 +void MakeDirectVoidTrampolineCallable(GuestAddr pc,
 +                                      bool is_host_func,
 +                                      HostCode func,
 +                                      const char* name,
 +                                      DirectVoidCallSpec spec) {
-+  MakeTrampolineCallableImpl(pc, is_host_func, name, [&](MachineCode* mc) {
-+    GenDirectVoidTrampolineAdaptor(mc, pc, func, name, spec);
-+  });
++  // This TU belongs to libberberis_runtime_primitives_arm64, not the
++  // guest-agnostic runtime archive. It can reference the ARM64-only emitter.
++  struct Context {
++    GuestAddr pc;
++    HostCode func;
++    const char* name;
++    DirectVoidCallSpec spec;
++  } context{pc, func, name, spec};
++  InstallTrampolineWithGenerator(
++      pc,
++      is_host_func,
++      name,
++      [](MachineCode* mc, const void* opaque) {
++        const auto& c = *static_cast<const Context*>(opaque);
++        GenDirectVoidTrampolineAdaptor(mc, c.pc, c.func, c.name, c.spec);
++      },
++      &context);
 +}
-+#endif
 +
- void* UnwrapHostFunction(GuestAddr pc) {
-   if (TranslationCache::GetInstance()->IsHostFunctionWrapped(pc)) {
-     // Wrapped entry.
++}  // namespace berberis
++#endif
+diff --git a/runtime_primitives/host_function_wrapper_install.h b/runtime_primitives/host_function_wrapper_install.h
+new file mode 100644
+index 0000000..3eef0d7
+--- /dev/null
++++ b/runtime_primitives/host_function_wrapper_install.h
+@@ -0,0 +1,37 @@
++/*
++ * Copyright (C) 2023 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_HOST_FUNCTION_WRAPPER_INSTALL_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_HOST_FUNCTION_WRAPPER_INSTALL_H_
++
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++class MachineCode;
++
++// Cold-time installation seam for guest-specific adaptors. The generator is
++// invoked synchronously while the common wrapper installation lock is held;
++// the context may therefore refer to the caller's stack.
++void InstallTrampolineWithGenerator(GuestAddr pc,
++                                    bool is_host_func,
++                                    const char* name,
++                                    void (*generate)(MachineCode*, const void*),
++                                    const void* context);
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_HOST_FUNCTION_WRAPPER_INSTALL_H_
 diff --git a/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h b/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h
 index 1f21eda..9fb3812 100644
 --- a/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h
