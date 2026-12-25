@@ -1,8 +1,8 @@
 # 补丁 / Patches
 
-我们对 Digitalis 转译器的改动，按编号顺序打上去。构建只读这里的 `*.patch`，文件名是 `NNNN-<名字>.patch`，编号从 `0001` 起连续。增删补丁时，在同一个 PR 里改下面的表。
+本目录下的补丁打到 `frameworks/libs/binary_translation`，`native_bridge_support/` 下的补丁打到 `frameworks/libs/native_bridge_support`。两组都按 `NNNN-<名字>.patch` 的编号顺序应用，各自从 `0001` 起连续编号。增删补丁时，在同一个 PR 里改下面的表。
 
-Our changes to the Digitalis translator, applied in numeric order. The build reads only the `*.patch` files here, named `NNNN-<name>.patch` and numbered from `0001` without gaps. When you add or remove a patch, change the tables below in the same PR.
+Patches here apply to `frameworks/libs/binary_translation`. Those under `native_bridge_support/` apply to `frameworks/libs/native_bridge_support`. Each series is applied in numeric order and uses `NNNN-<name>.patch` filenames numbered from `0001` without gaps. Update the tables below in the same PR when adding or removing a patch.
 
 「轻量翻译器」翻译得快，先用它；「优化翻译器」翻译得慢，生成的代码更快，用于热点代码。
 
@@ -45,6 +45,12 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0024-multiply-without-accumulator`](0024-multiply-without-accumulator.patch) | `MUL`、`SMULL`、`UMULL` 不再多加一次零。 | `MUL`, `SMULL` and `UMULL` no longer add a zero. |
 | [`0025-subp`](0025-subp.patch) | `SUBP`、`SUBPS`（不带标签的地址相减）直接翻译，不再退回解释器。 | `SUBP` and `SUBPS` (subtracting addresses without their tags) are translated instead of falling back to the interpreter. |
 | [`0026-sha3-sha512`](0026-sha3-sha512.patch) | `EOR3`、`BCAX`、`RAX1`、`XAR` 和 `SHA512SU0`、`SHA512SU1` 直接翻译，不再退回解释器。 | `EOR3`, `BCAX`, `RAX1`, `XAR`, `SHA512SU0` and `SHA512SU1` are translated instead of falling back to the interpreter. |
+| [`0051-ccmp-cold-path-layout`](0051-ccmp-cold-path-layout.patch) | 轻量翻译器把字符串比较循环里 `CCMP` 的冷路径移到循环外，常走的路径少跳转一次。 | The lite translator moves the cold path of `CCMP` out of certain string comparison loops, saving a jump on the common path. |
+| [`0055-lite-scalar-clz`](0055-lite-scalar-clz.patch) | 宿主支持 `LZCNT` 时，轻量翻译器用它计算标量的前导零数。 | The lite translator uses `LZCNT` for scalar `CLZ` when the host supports it. |
+| [`0062-lite-bmi2-register-shifts`](0062-lite-bmi2-register-shifts.patch) | 宿主支持 BMI2 时，轻量翻译器用三操作数指令翻译 `LSLV`、`LSRV` 和 `ASRV`。 | On hosts with BMI2, the lite translator uses three-operand shifts for `LSLV`, `LSRV` and `ASRV`. |
+| [`0063-lite-ubfx-improve`](0063-lite-ubfx-improve.patch) | 宿主支持 BMI1 时，轻量翻译器可用 `BEXTR` 提取无符号位域。 | On hosts with BMI1, the lite translator can use `BEXTR` to extract unsigned bit fields. |
+| [`0064-lite-bmi1-bic`](0064-lite-bmi1-bic.patch) | 宿主支持 BMI1 时，轻量翻译器可用 `ANDN` 翻译 `BIC` 和 `BICS`。 | On hosts with BMI1, the lite translator can use `ANDN` for `BIC` and `BICS`. |
+| [`0065-lite-scaled-extended-add`](0065-lite-scaled-extended-add.patch) | 轻量翻译器用 `LEA` 把部分扩展寄存器 `ADD` 的移位和加法合成一条指令。 | The lite translator uses one `LEA` for the shift and addition in eligible extended-register `ADD` instructions. |
 
 ## 内存访问和屏障 / Memory access and barriers
 
@@ -57,6 +63,9 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0038-deferred-stlr-fence`](0038-deferred-stlr-fence.patch) | STLR 后面的全屏障推迟到真正需要时才执行，解锁这类操作更快。 | The full fence behind STLR waits until something needs it, which makes unlocking and the like faster. |
 | [`0039-address-tag-checks`](0039-address-tag-checks.patch) | 优化翻译器先检查地址带不带标签，不带就不再逐次清掉高位；遇到带标签的地址，重新翻译那段代码。 | The optimizing translator checks once whether addresses carry tags instead of clearing the top byte each time. Code that meets a tagged address is translated again. |
 | [`0045-address-bounds-carry`](0045-address-bounds-carry.patch) | 修正优化翻译器推算地址范围时漏算的进位，避免漏掉地址标签检查。 | Counts a carry the optimizing translator missed when it works out how large an address can be, so that no check for address tags is left out. |
+| [`0056-lite-redundant-pcrel`](0056-lite-redundant-pcrel.patch) | `ADR` 或 `ADRP` 算出的地址已在目标寄存器里时，轻量翻译器省去重复写入。 | The lite translator skips redundant writes when the destination already holds the address computed by `ADR` or `ADRP`. |
+| [`0057-lite-adjacent-qpair-forward`](0057-lite-adjacent-qpair-forward.patch) | 成对加载两个 128 位向量后立即按原顺序存储时，轻量翻译器可直接复用宿主寄存器里的值。 | When a pair of 128-bit vectors is loaded and immediately stored in the same order, the lite translator can reuse the values in host registers. |
+| [`0060-residence-byte-store-correctness`](0060-residence-byte-store-correctness.patch) | 进出生成的代码时，只写一个字节的 `residence` 标志，避免覆盖相邻的线程状态。 | Writes just one byte for the `residence` flag when entering or leaving generated code, preserving adjacent thread state. |
 
 ## 启动、翻译和优化 / Startup, translation and optimization
 
@@ -75,6 +84,8 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0036-cheaper-register-allocation`](0036-cheaper-register-allocation.patch) | 寄存器够用时走更快的分配方法，结果不变；修复向量通道复制到自身时可能出现的崩溃。 | A faster way to allocate registers when there are enough of them, with the same result. Fixes a possible crash when a vector lane is copied to itself. |
 | [`0037-later-gear-up`](0037-later-gear-up.patch) | 代码跑满 8192 次才优化，原来是 1000 次，少做很多不划算的编译。 | Code is optimized after 8192 runs instead of 1000, which avoids many compilations that never pay off. |
 | [`0044-code-in-execution-order`](0044-code-in-execution-order.patch) | 后台线程按执行顺序优化代码，依次运行的代码也依次存放，每帧醒来跑一次的线程不再变慢；翻译 10 秒后还在运行的代码，跑满 1024 次就优化。大批代码同时要优化时，应用线程不再停顿。 | The background thread optimizes code in the order it runs, so code that runs one after the other is stored that way, and threads that wake up once per frame are no longer slower. Code that still runs 10 seconds after its translation is optimized after 1024 runs. The app's threads no longer pause when a lot of code gets hot at once. |
+| [`0048-adaptive-polymorphic-blr`](0048-adaptive-polymorphic-blr.patch) | `BLR` 反复调用两个不同目标时，优化翻译器为这两个目标生成快速跳转。 | When a `BLR` repeatedly calls two distinct targets, the optimizing translator emits fast branches for both. |
+| [`0049-runtime-diagnostics`](0049-runtime-diagnostics.patch) | 用 `runtime-diagnostics` 打开 `JIT break`、客体库加载和解释器采样日志。 | The `runtime-diagnostics` flag enables `JIT break`, guest library loading and interpreter sample logs. |
 
 ## 更换代码和系统接口 / Replaced code and system interfaces
 
@@ -84,3 +95,20 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0009-jni-thread-lookup`](0009-jni-thread-lookup.patch) | 查当前线程和它的 JNIEnv 时不再做系统调用，也不再抢全局锁。 | Finding the current thread and its JNIEnv no longer takes system calls or a global lock. |
 | [`0017-icache-clearing`](0017-icache-clearing.patch) | `IC IVAU`（清指令缓存）由轻量翻译器直接翻译，只取消可能受影响的翻译，不再打断其他线程。 | The lite translator translates `IC IVAU` (instruction cache clearing) itself and cancels only the translations it may affect, so other threads are no longer disturbed. |
 | [`0046-new-code-over-old`](0046-new-code-over-old.patch) | 应用把新代码直接映射到旧代码的位置时，不再运行旧的翻译；信号处理函数把代码页改成可执行后，应用可以继续运行。 | When an app maps new code right over old code, the old translation no longer runs. If a signal handler makes a page executable, the app can go on. |
+| [`0050-arm64-libc-byte-fast-paths`](0050-arm64-libc-byte-fast-paths.patch) | 简化 `memcmp` 的参数和返回值传递，内联符合条件的 16 字节 `memcpy`。 | Simplifies argument and result handling for `memcmp` and inlines eligible 16-byte `memcpy` calls. |
+| [`0052-typed-void-direct-thunks`](0052-typed-void-direct-thunks.patch) | 按函数签名直接调用部分无返回值的宿主函数，ARM64 主机测试覆盖这些调用。 | Calls selected host functions returning `void` directly based on their signatures and tests them in the ARM64 host suite. |
+| [`0053-arm64-libc-memset`](0053-arm64-libc-memset.patch) | 内联符合条件的 16 字节 `memset`。 | Inlines eligible 16-byte `memset` calls. |
+| [`0054-proxy-symbol-index`](0054-proxy-symbol-index.patch) | 代理库中较大的有序符号表改用二分查找。 | Uses binary search for larger, sorted proxy library symbol tables. |
+| [`0058-vulkan-stack-typed-thunks`](0058-vulkan-stack-typed-thunks.patch) | 直接调用部分 Vulkan 函数时，可通过宿主栈传递第 7、8 个参数。 | Direct calls to selected Vulkan functions can pass the seventh and eighth arguments on the host stack. |
+| [`0059-direct-libc-return-thunks`](0059-direct-libc-return-thunks.patch) | 直接调用宿主的 `memcmp`、`memchr` 和 `strlen`，按各自的返回类型写回结果。 | Calls the host `memcmp`, `memchr` and `strlen` directly and writes back each result at the correct width. |
+| [`0061-vulkan-direct-return-thunks`](0061-vulkan-direct-return-thunks.patch) | 直接调用部分返回 32 位结果的 Vulkan 函数。 | Calls selected Vulkan functions that return a 32-bit result directly. |
+
+## Vulkan 代理 / Vulkan proxy (`native_bridge_support/`)
+
+| 补丁 / Patch | 作用 | What it does |
+|---|---|---|
+| [`0001-vulkan-submit-borrow`](native_bridge_support/0001-vulkan-submit-borrow.patch) | 提交队列时可直接读取符合条件的小型 `VkSubmitInfo` 数组。 | Queue submissions can read eligible small `VkSubmitInfo` arrays in place. |
+| [`0002-vulkan-barrier-borrow`](native_bridge_support/0002-vulkan-barrier-borrow.patch) | 可直接读取符合条件的小型内存、缓冲区和图像屏障数组。 | Reads eligible small arrays of memory, buffer and image barriers in place. |
+| [`0003-vulkan-descriptor-borrow`](native_bridge_support/0003-vulkan-descriptor-borrow.patch) | 更新描述符集时，可直接读取符合条件的小型写入和复制操作数组。 | Descriptor set updates can read eligible small arrays of writes and copies in place. |
+| [`0004-vulkan-command-buffer-bookkeeping`](native_bridge_support/0004-vulkan-command-buffer-bookkeeping.patch) | 代理转换用不到命令缓冲区的继承信息时，省去相应的跟踪。 | Skips tracking command buffer inheritance when the generated converter cannot use it. |
+| [`0005-vulkan-sync2-borrow`](native_bridge_support/0005-vulkan-sync2-borrow.patch) | 可直接读取符合条件的小型 Synchronization2 提交和屏障数组。 | Reads eligible small Synchronization2 submission and barrier arrays in place. |

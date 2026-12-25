@@ -11,7 +11,7 @@ The ModAVD package for Windows includes this component, and Google Play instance
 | File | Purpose |
 |---|---|
 | `upstream.json` | The pinned commits of the upstream packaging tools and translator |
-| [`patches/`](patches/README.md) | Our patches, applied to the translator repository in numeric order. The README there says what each one does |
+| [`patches/`](patches/README.md) | Patches for the translator and `native_bridge_support`, numbered separately in each directory. The index describes each patch |
 | `SHA256SUMS` | The hash of every file under `system/` in the component. A build must match them |
 | `VERSION`, `changelog.d/` | The component version and release notes |
 | [`bench/`](bench/README.en.md) | Tools that measure translation speed and check floating-point results. Not part of the component |
@@ -39,6 +39,16 @@ To use a component you built yourself:
 3. Cold boot. If the instance already has an older version, the first cold boot still uses it and the second one switches to the new version.
 
 In the ZIP's `MANIFEST.txt`, `modavd-version` comes from the repository's `VERSION` file and `modavd-patch-count` counts the patches at packaging time. Compare `SHA256SUMS` to tell builds of the same version apart.
+
+## Troubleshooting logs
+
+If an app stalls at startup or an instruction fails to translate, you can temporarily enable detailed logs on an instance using Digitalis. In an Android shell with permission to set system properties, run `getprop | grep -F 'berberis.flags]'` and note the original value of `berberis.flags`. Use the value of `ro.berberis.flags` only if the list has no entry for `berberis.flags`.
+
+Append `runtime-diagnostics` to the existing comma-separated list and write the full list with `setprop berberis.flags`. For example, if the only flag was `accurate-sigsegv`, run `setprop berberis.flags accurate-sigsegv,runtime-diagnostics`. If no flags were set, run `setprop berberis.flags runtime-diagnostics`.
+
+Fully stop and restart the app, reproduce the problem and collect logcat. Look for `JIT break` (the first 20 and every 50,000th occurrence), `DlOpen ENTER` and `DlOpen EXIT` (the start and end of guest library loading), and `interp #` (samples from the first 25 interpreter entries).
+
+Afterwards, restore the original value of `berberis.flags` and restart the app. If the property was originally unset, cold boot the instance to clear the temporary setting.
 
 ## License
 
