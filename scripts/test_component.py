@@ -1,8 +1,12 @@
+from contextlib import redirect_stdout
 import hashlib
 import importlib.util
+import io
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -39,7 +43,7 @@ class BundleTest(unittest.TestCase):
             (self.bundle / name).write_bytes(b"x")
 
     def test_same_input_gives_the_same_zip(self):
-        names = component.check_bundle(self.bundle, self.sums)
+        names = component.check_bundle(self.bundle)
         for target in ("1.zip", "2.zip"):
             component.pack(self.bundle, names, self.dir / target)
         self.assertEqual((self.dir / "1.zip").read_bytes(), (self.dir / "2.zip").read_bytes())
@@ -48,16 +52,42 @@ class BundleTest(unittest.TestCase):
             self.assertEqual(sorted(archive.namelist()), sorted([*names, *component.EXTRA, "NOTICE", "SHA256SUMS"]))
 
     def test_rejects_a_build_that_differs_from_the_pins(self):
+        component.compare(self.bundle, self.sums)
         with self.assertRaisesRegex(ValueError, "a.so"):
-            component.check_bundle(self.bundle, self.sums.replace(b"  system/lib64/a.so", b"  system/lib64/b.so"))
+            component.compare(self.bundle, self.sums.replace(b"  system/lib64/a.so", b"  system/lib64/b.so"))
+        with self.assertRaisesRegex(ValueError, "file order"):
+            component.compare(self.bundle, b"".join(reversed(self.sums.splitlines(keepends=True))))
+
+    def test_packs_a_build_that_differs_from_the_pins_under_another_name(self):
+        root, out, output = self.dir / "root", self.dir / "out", self.dir / "output"
+        root.mkdir()
+        (root / "VERSION").write_text("1.2.3\n", encoding="ascii")
+        (root / "NOTICE").write_bytes(b"x")
+        bundle = str(self.bundle)
+        for pinned, name, flag in ((self.sums, "modavd-digitalis-1.2.3.zip", "true"),
+                                   (b"0" * 64 + self.sums[64:], "modavd-digitalis-1.2.3-unpinned.zip", "false")):
+            (root / "SHA256SUMS").write_bytes(pinned)
+            output.write_bytes(b"")
+            with self.subTest(flag=flag), mock.patch.object(component, "ROOT", root), redirect_stdout(io.StringIO()):
+                with mock.patch.object(sys, "argv", ["component.py", "pack", bundle, str(out), "--output", str(output)]):
+                    component.main()
+                self.assertTrue((out / name).is_file())
+                self.assertEqual(output.read_bytes(), f"pinned={flag}\n".encode())
+                with mock.patch.object(sys, "argv", ["component.py", "compare", bundle]):
+                    if flag == "true":
+                        component.main()
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "differs from the pinned"):
+                            component.main()
+        self.assertEqual(*(path.read_bytes() for path in out.iterdir()))
 
     def test_rejects_changed_and_unlisted_files(self):
         (self.bundle / "system/lib64/a.so").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "own SHA256SUMS"):
-            component.check_bundle(self.bundle, self.sums)
+            component.check_bundle(self.bundle)
         (self.bundle / "system/extra").write_bytes(b"x")
         with self.assertRaisesRegex(ValueError, "system/extra"):
-            component.check_bundle(self.bundle, self.sums)
+            component.check_bundle(self.bundle)
 
     def test_rejects_unsafe_hash_lists(self):
         for bad in (b"", b"0" * 64 + b"  system/../x\n", b"0" * 64 + b"  /etc/x\n", self.sums * 2, self.sums[:-1]):

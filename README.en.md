@@ -50,8 +50,8 @@ Current patches:
 ## Changing a patch or the upstream version
 
 1. Change `patches/` or `upstream.json` and open a PR.
-2. The checks build the new component and fail when comparing it with `SHA256SUMS`. Take the new list from that run's `built-SHA256SUMS` artifact and replace the one in the repository.
-3. Push again. The build must now match the new list.
+2. The checks build the new component, run the tests and fail when comparing the result with `SHA256SUMS`. The `modavd-digitalis-unpinned` artifact already holds the component, so it can be tried on a device right away.
+3. Take the new list from the same run's `built-SHA256SUMS` artifact, replace the one in the repository and push again. The build must now match the new list. This run and the device test can go on at the same time: if the `SHA256SUMS` in the ZIP that was tried is the same as the new list in the repository, it is the same component. The ZIPs themselves may differ, because they contain the build date.
 
 The ModAVD manager also pins the hash of `SHA256SUMS`, so it has to change together with the component. Please send general fixes upstream as well. Once upstream has a fix, it is removed here.
 
