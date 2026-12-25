@@ -14,6 +14,7 @@ The ModAVD package for Windows includes this component, and Google Play instance
 | [`patches/`](patches/README.md) | Our patches, applied to the translator repository in numeric order. The README there says what each one does |
 | `SHA256SUMS` | The hash of every file under `system/` in the component. A build must match them |
 | `VERSION`, `changelog.d/` | The component version and release notes |
+| [`bench/`](bench/README.en.md) | Tools that measure translation speed and check floating-point results. Not part of the component |
 
 ## Changing a patch or the upstream version
 
@@ -41,4 +42,4 @@ In the ZIP's `MANIFEST.txt`, `modavd-version` comes from the repository's `VERSI
 
 ## License
 
-The build files and patches are under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for where the component comes from.
+The build files and patches are under the [Apache License 2.0](LICENSE), `bench/` is under [AGPL-3.0-or-later](bench/LICENSE). See [NOTICE](NOTICE) for where the component comes from.
