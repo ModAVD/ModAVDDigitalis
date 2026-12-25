@@ -1,0 +1,710 @@
+diff --git a/guest_os_primitives/arm64/guest_signal_lock_test.cc b/guest_os_primitives/arm64/guest_signal_lock_test.cc
+index e7e6d7e55ff7962f0aefa752aa3d18a00a74d4d5..5c3bd83836d6b86570f7f8db850306599404b639 100644
+--- a/guest_os_primitives/arm64/guest_signal_lock_test.cc
++++ b/guest_os_primitives/arm64/guest_signal_lock_test.cc
+@@ -19,7 +19,10 @@
+
+ #include "gtest/gtest.h"
+
++#include <linux/futex.h>
++#include <linux/sched.h>
+ #include <pthread.h>
++#include <sched.h>
+ #include <signal.h>
+ #include <sys/mman.h>
+ #include <sys/syscall.h>
+@@ -30,9 +33,12 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cerrno>
++#include <chrono>
+ #include <cstdint>
+ #include <cstring>
+ #include <iterator>
++#include <mutex>
++#include <thread>
+
+ #include "berberis/base/mmap.h"
+ #include "berberis/guest_abi/guest_call.h"
+@@ -45,7 +51,11 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/runtime/berberis.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/guest_function_wrapper_impl.h"
+ #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
++#include "berberis/runtime_primitives/optimizer_thread.h"
++#include "berberis/runtime_primitives/translation_cache.h"
+
+ #include "guest_thread_manager_impl.h"
+
+@@ -399,6 +409,265 @@ TEST(GuestSignal, HandlerMakesCodeExecutable) {
+   EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+ }
+
++// The clone caller blocks signals and may be suspended in the kernel. Keep the
++// deadline outside the process group, so it also covers the child and setup.
++template <typename Body>
++void CheckFork(const Body& body) {
++  pid_t pid = fork();
++  ASSERT_NE(pid, -1);
++  if (pid == 0) {
++    if (setpgid(0, 0) != 0) {
++      _exit(1);
++    }
++    InitBerberis();
++    body();
++    _exit(0);
++  }
++  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
++  int status;
++  while (true) {
++    pid_t result = waitpid(pid, &status, WNOHANG);
++    if (result == pid) {
++      if (status != 0) {
++        kill(-pid, SIGKILL);
++      }
++      ASSERT_EQ(status, 0);
++      return;
++    }
++    ASSERT_TRUE(result == 0 || errno == EINTR);
++    if (std::chrono::steady_clock::now() >= deadline) {
++      kill(-pid, SIGKILL);
++      kill(pid, SIGKILL);
++      while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {
++      }
++      FAIL() << "fork timed out";
++    }
++    usleep(1000);
++  }
++}
++
++bool ExitedCleanly(pid_t pid) {
++  int status;
++  return pid > 0 && waitpid(pid, &status, 0) == pid && status == 0;
++}
++
++TEST(GuestFork, WaitsForWrapperCache) {
++  CheckFork([] {
++    static const uint32_t code = 0xd65f03c0;  // ret
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(&code), sizeof(code));
++    std::atomic<bool> held = false;
++    std::thread holder([&] {
++      auto& mutex = GuestFunctionWrapperMutexForFork();
++      std::lock_guard lock(mutex);
++      held = true;
++      // On glibc and bionic the first word is the mutex futex. Release only
++      // after observing a real waiter, independently of scheduling or timing.
++      long waiters;
++      while ((waiters = syscall(SYS_futex, mutex.native_handle(), FUTEX_WAKE_PRIVATE, 1)) == 0) {
++        sched_yield();
++      }
++      if (waiters != 1) {
++        _exit(4);
++      }
++      // Complete the same lock sequence as WrapperCache::Insert. Taking
++      // these locks in the opposite order in the fork would deadlock here.
++      auto* pool = GetFunctionWrapperCodePoolInstance();
++      pool->LockForFork();
++      pool->UnlockAfterFork();
++    });
++    while (!held) {
++      sched_yield();
++    }
++    pid_t pid = CallGuestSyscall(kGuestNrClone, SIGCHLD);
++    if (pid != 0) {
++      holder.join();
++      if (!ExitedCleanly(pid)) {
++        _exit(2);
++      }
++    }
++    if (!WrapGuestFunctionImpl(
++            ToGuestAddr(&code), "v", [](GuestAddr, GuestArgumentBuffer*) {}, "callback")) {
++      _exit(3);
++    }
++    _exit(0);
++  });
++}
++
++TEST(GuestFork, VforkWithoutVmDropsUnfinishedTranslation) {
++  CheckFork([] {
++    alignas(64) static uint32_t code = 0xd65f03c0;  // ret
++    GuestAddr pc = ToGuestAddr(&code);
++    GuestMapShadow::GetInstance()->SetExecutable(pc, sizeof(code));
++    auto* cache = TranslationCache::GetInstance();
++    // Keep the entry in kEntryTranslating until the child exits. Only the
++    // child's copy of the cache may drop it and translate this instruction.
++    auto* entry = cache->AddAndLockForTranslation(pc, 0);
++    if (!entry) {
++      _exit(2);
++    }
++    pid_t pid = CallGuestSyscall(kGuestNrClone, CLONE_VFORK | SIGCHLD);
++    if (pid == 0) {
++      GuestCall().RunVoid(pc);
++      // This caller is itself a raw fork child.
++      pid_t nested = CallGuestSyscall(kGuestNrClone, CLONE_VFORK | SIGCHLD);
++      _exit(nested == 0 || ExitedCleanly(nested) ? 0 : 4);
++    }
++    if (!ExitedCleanly(pid) || cache->PeekHostCode(pc) != kEntryTranslating) {
++      _exit(3);
++    }
++    cache->SetTranslatedAndUnlock(
++        pc, entry, sizeof(code), GuestCodeEntry::Kind::kLiteTranslated, {kEntryInterpret, 0});
++  });
++}
++
++TEST(GuestFork, FailedClonesAndReturningVforkResumeOptimizer) {
++  CheckFork([] {
++    auto* thread = GetCurrentGuestThread();
++    // SIGHAND requires VM. PIDFD and PARENT_SETTID cannot share the same output.
++    alignas(16) static uint8_t stack[64 * 1024];
++    if (CloneGuestThread(thread, CLONE_VFORK | CLONE_SIGHAND | SIGCHLD, 0, 0, 0, 0) != -1 ||
++        errno != EINVAL ||
++        CloneGuestThread(thread,
++                         CLONE_VM | CLONE_PIDFD | CLONE_PARENT_SETTID | SIGCHLD,
++                         ToGuestAddr(stack + sizeof(stack)),
++                         0,
++                         0,
++                         0) != -1 ||
++        errno != EINVAL) {
++      _exit(2);
++    }
++    pid_t pid = CloneGuestThread(thread, SIGCHLD, 0, 0, 0, 0);
++    if (pid == 0) {
++      _exit(0);
++    }
++    if (!ExitedCleanly(pid)) {
++      _exit(3);
++    }
++    // The temporary pause must also end after a successful sharing vfork.
++    static const uint32_t child[] = {
++        0xd4000001,  // svc (skipped)
++        0xd2800ba8,  // mov x8, #93 (__NR_exit, x0 already holds 0)
++        0xd4000001,  // svc
++    };
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(child), sizeof(child));
++    thread->state()->cpu.insn_addr = ToGuestAddr(child);
++    if (!ExitedCleanly(CloneGuestThread(thread,
++                                        CLONE_VM | CLONE_VFORK | SIGCHLD,
++                                        ToGuestAddr(stack + sizeof(stack)),
++                                        0,
++                                        0,
++                                        0))) {
++      _exit(7);
++    }
++    alignas(64) static uint32_t code = 0xd65f03c0;
++    auto* cache = TranslationCache::GetInstance();
++    GuestAddr pc = ToGuestAddr(&code);
++    auto* entry = cache->AddAndLockForTranslation(pc, 0);
++    if (!entry) {
++      _exit(4);
++    }
++    cache->SetTranslatedAndUnlock(
++        pc, entry, sizeof(code), GuestCodeEntry::Kind::kLiteTranslated, {kEntryInterpret, 0});
++    auto* optimizer = OptimizerThread::GetInstance();
++    static std::atomic<bool> ran;
++    if (!optimizer->Add(pc,
++                        {[](GuestAddr) { return sizeof(code); },
++                         [](const OptimizerThread::Region& region) {
++                           TranslationCache::GetInstance()->AbandonGearUp(region.pc, region.entry);
++                           ran = true;
++                         }})) {
++      _exit(5);
++    }
++    optimizer->WaitUntilIdleForTesting();
++    _exit(ran ? 0 : 6);
++  });
++}
++
++void CheckOptimizerOwnerExit(int flags) {
++  CheckFork([flags] {
++    static int gate[2];
++    if (pipe(gate) != 0) {
++      _exit(2);
++    }
++    pid_t owner = fork();
++    if (owner == 0) {
++      static std::atomic<bool> ready, returned, optimizing;
++      alignas(64) static uint32_t code[] = {0xd4000001, 0xd65f03c0};  // svc (skipped), trampoline
++      alignas(16) static uint8_t stack[64 * 1024];
++      MakeTrampolineCallable(
++          ToGuestAddr(&code[1]),
++          true,
++          [](HostCode, ThreadState*) {
++            ready = true;
++            char c;
++            if (read(gate[0], &c, 1) != 1) {
++              _exit(3);
++            }
++            pid_t pid = CloneGuestThread(GetCurrentGuestThread(), SIGCHLD, 0, 0, 0, 0);
++            _exit(pid == 0 || ExitedCleanly(pid) ? 0 : 4);
++          },
++          nullptr,
++          "survivor");
++      GuestAddr pc = ToGuestAddr(code);
++      auto* cache = TranslationCache::GetInstance();
++      auto* entry = cache->AddAndLockForTranslation(pc, 0);
++      if (!entry) {
++        _exit(6);
++      }
++      cache->SetTranslatedAndUnlock(
++          pc, entry, sizeof(uint32_t), GuestCodeEntry::Kind::kLiteTranslated, {kEntryInterpret, 0});
++      // Use a sibling thread: the cloning thread may be suspended in vfork.
++      // If it is still possible to start the worker, exit the whole process
++      // while it is busy. Its peer would wait forever in PauseForFork.
++      std::thread exit_owner([pc, flags] {
++        while (!ready || (!(flags & CLONE_VFORK) && !returned)) {
++          sched_yield();
++        }
++        OptimizerThread::Callbacks callbacks{[](GuestAddr) { return sizeof(uint32_t); },
++                                             [](const OptimizerThread::Region&) {
++                                               optimizing = true;
++                                               for (;;) {
++                                                 pause();
++                                               }
++                                             }};
++        if (OptimizerThread::GetInstance()->Add(pc, callbacks)) {
++          while (!optimizing) {
++            sched_yield();
++          }
++        }
++        _exit(0);
++      });
++      auto* thread = GetCurrentGuestThread();
++      thread->state()->cpu.insn_addr = pc;
++      // Make both processes children of the test, so it can reap the owner
++      // before letting the other process fork.
++      if (CloneGuestThread(thread,
++                           CLONE_VM | CLONE_PARENT | SIGCHLD | flags,
++                           ToGuestAddr(stack + sizeof(stack)),
++                           0,
++                           0,
++                           0) <= 0) {
++        _exit(5);
++      }
++      returned = true;
++      exit_owner.join();
++    }
++    int status;
++    if (!ExitedCleanly(owner) || write(gate[1], "x", 1) != 1 || waitpid(-1, &status, 0) <= 0 ||
++        status != 0) {
++      _exit(7);
++    }
++  });
++}
++
++TEST(GuestFork, SharedVmOutlivesOptimizerOwner) {
++  CheckOptimizerOwnerExit(0);
++}
++
++TEST(GuestFork, SharedVmOutlivesSuspendedVforkOwner) {
++  CheckOptimizerOwnerExit(CLONE_VFORK);
++}
++
+ // Forks while another thread runs body. Then the child does, too: it has a copy of the locks, but
+ // not of the other thread.
+ [[noreturn]] void ForkWhileOtherThreadRuns(void (*body)()) {
+diff --git a/guest_os_primitives/guest_thread_clone.cc b/guest_os_primitives/guest_thread_clone.cc
+index 0c7080054009fc7f1745a75c409ff620736ccecb..27689b6d9a37d98e5b2a11b0373e07d96dc3d345 100644
+--- a/guest_os_primitives/guest_thread_clone.cc
++++ b/guest_os_primitives/guest_thread_clone.cc
+@@ -14,20 +14,24 @@
+  * limitations under the License.
+  */
+
++#include <linux/futex.h>
+ #include <linux/unistd.h>
+ #include <sched.h>
+ #include <semaphore.h>
++#include <sys/mman.h>
+ // region digitalis
+ #if defined(__GLIBC__)
+ #include <pthread.h>
++#endif
+ #include <sys/syscall.h>
+ #include <unistd.h>
+-#endif
+ // endregion
+
++#include <atomic>
+ #include <cstring>  // strerror
+
+ #include "berberis/base/checks.h"
++#include "berberis/base/scoped_errno.h"
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_os_primitives/guest_signal.h"
+@@ -40,6 +44,7 @@
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ // region digitalis
++#include "berberis/runtime_primitives/guest_function_wrapper_impl.h"
+ #include "berberis/runtime_primitives/optimizer_thread.h"
+ // endregion
+ #include "berberis/runtime_primitives/translation_cache.h"
+@@ -107,6 +112,105 @@ void SemPostOrDie(sem_t* sem) {
+ #endif  // defined(__GLIBC__)
+ }
+
++void LockForFork(ForkFileLocks files) {
++  files.lock();
++  OptimizerThread::GetInstance()->PauseForFork();
++  GuestMapShadow::GetInstance()->LockForFork();
++  LockSignalActionsForFork();
++  TranslationCache::GetInstance()->LockForFork();
++  // Insert installs code while holding the wrapper cache lock.
++  GuestFunctionWrapperMutexForFork().lock();
++  LockAllCodePoolsForFork();
++  // A signal can look up its thread while any of the other locks is held.
++  GuestThreadMap::GetInstance()->LockForFork();
++}
++
++void UnlockAfterFork(ForkFileLocks files, bool in_child) {
++  GuestThreadMap::GetInstance()->UnlockAfterFork();
++  UnlockAllCodePoolsAfterFork();
++  GuestFunctionWrapperMutexForFork().unlock();
++  TranslationCache::GetInstance()->UnlockAfterFork(in_child);
++  UnlockSignalActionsAfterFork();
++  GuestMapShadow::GetInstance()->UnlockAfterFork();
++  if (!in_child) {
++    OptimizerThread::GetInstance()->ResumeAfterFork();
++  }
++  files.unlock();
++}
++
++// CLONE_VFORK suspends the caller until exec or exit, but the child can depend
++// on other threads of the parent making progress. Have a helper hold the locks
++// just until the kernel has copied the address space. Keep the actual clone on
++// the calling thread, with all the guest's flags and tid pointers intact.
++long CloneWithVfork(int flags, GuestAddr parent_tid, GuestAddr child_tid, ForkFileLocks files) {
++  // This can itself be a raw fork child. pthread_create may wait forever
++  // for a libc lock inherited from a thread that no longer exists. The helper
++  // inherits our blocked signals and never runs guest code on the shared TLS.
++  constexpr size_t kStackSize = 64 * 1024;
++  size_t size = 2 * getpagesize() + kStackSize;
++  auto* base = static_cast<char*>(
++      mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
++  if (base == MAP_FAILED) {
++    return -1;
++  }
++  if (mprotect(base + getpagesize(), getpagesize(), PROT_NONE) != 0) {
++    ScopedErrno scoped_errno;
++    munmap(base, size);
++    return -1;
++  }
++  auto* copied = reinterpret_cast<sem_t*>(base);
++  struct Handshake {
++    ForkFileLocks files;
++    sem_t* copied;
++    sem_t locked;
++  } sync{files, copied, {}};
++  CHECK_EQ(0, sem_init(copied, /* pshared= */ 1, 0));
++  CHECK_EQ(0, sem_init(&sync.locked, 0, 0));
++  int tid = 0;
++  BeginHostTlsSharing();
++  int helper = clone(
++      [](void* arg) {
++        auto& sync = *static_cast<Handshake*>(arg);
++        LockForFork(sync.files);
++        SemPostOrDie(&sync.locked);
++        CHECK_EQ(0, sem_wait(sync.copied));
++        UnlockAfterFork(sync.files, /* in_child= */ false);
++        return 0;
++      },
++      base + size,
++      CLONE_VM | CLONE_THREAD | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_SYSVSEM |
++          CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID,
++      &sync,
++      &tid,
++      nullptr,
++      &tid);
++  int error = errno;
++  long pid = -1;
++  if (helper != -1) {
++    CHECK_EQ(0, sem_wait(&sync.locked));
++    pid = CloneSyscall(flags, 0, parent_tid, 0, child_tid);
++    error = errno;
++    // The parent also posts on failure or if the child died before it could post.
++    SemPostOrDie(copied);
++    if (pid == 0) {
++      UnlockAfterFork(files, /* in_child= */ true);
++    } else {
++      // Only the kernel's exit notification makes it safe to unmap the stack.
++      while (int value = std::atomic_ref(tid).load()) {
++        syscall(SYS_futex, &tid, FUTEX_WAIT, value, nullptr, nullptr, 0);
++      }
++    }
++  }
++  EndHostTlsSharing();
++  if (pid != 0) {
++    sem_destroy(copied);
++    sem_destroy(&sync.locked);
++  }
++  munmap(base, size);
++  errno = error;
++  return pid;
++}
++
+ int RunClonedGuestThread(void* arg) {
+   GuestThreadCloneInfo* info = static_cast<GuestThreadCloneInfo*>(arg);
+   GuestThread* thread = info->thread;
+@@ -171,7 +275,8 @@ pid_t CloneGuestThread(GuestThread* thread,
+                        GuestAddr guest_stack_top,
+                        GuestAddr parent_tid,
+                        GuestAddr new_tls,
+-                       GuestAddr child_tid) {
++                       GuestAddr child_tid,
++                       ForkFileLocks files) {
+   ThreadState& thread_state = *thread->state();
+   if (!(flags & CLONE_VM)) {
+     // Memory is *not* shared with the child.
+@@ -183,34 +288,14 @@ pid_t CloneGuestThread(GuestThread* thread,
+     // Guest signal handlers run right away here. They must not wait for the locks below, and not
+     // run in the child before it has its own thread table and code pools.
+     ScopedSignalBlocker signal_blocker;
+-    // Other threads may be translating, starting, or handling signals. With CLONE_VFORK this thread
+-    // only returns once the child has exited or called exec: do not stop the others for so long.
+-    const bool lock = !(flags & CLONE_VFORK);
+-    auto* thread_map = GuestThreadMap::GetInstance();
+-    auto* cache = TranslationCache::GetInstance();
+-    auto* optimizer_thread = OptimizerThread::GetInstance();
+-    if (lock) {
+-      optimizer_thread->PauseForFork();
+-      GuestMapShadow::GetInstance()->LockForFork();
+-      LockSignalActionsForFork();
+-      cache->LockForFork();
+-      LockAllCodePoolsForFork();
+-      // Last: a thread that gets a signal while it holds one of the others may look itself up.
+-      thread_map->LockForFork();
++    long pid;
++    if (flags & CLONE_VFORK) {
++      pid = CloneWithVfork(flags & ~CLONE_SETTLS, parent_tid, child_tid, files);
+     } else {
+-      // The child must not get a copy of a lock that a thread it does not know of holds.
+-      optimizer_thread->Stop();
+-    }
+-    long pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
+-    if (lock) {
+-      thread_map->UnlockAfterFork();
+-      UnlockAllCodePoolsAfterFork();
+-      cache->UnlockAfterFork(/* in_child= */ pid == 0);
+-      UnlockSignalActionsAfterFork();
+-      GuestMapShadow::GetInstance()->UnlockAfterFork();
+-      if (pid != 0) {
+-        optimizer_thread->ResumeAfterFork();
+-      }
++      LockForFork(files);
++      pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
++      ScopedErrno scoped_errno;
++      UnlockAfterFork(files, /* in_child= */ pid == 0);
+     }
+     // endregion
+     if (pid == 0) {
+@@ -300,6 +385,13 @@ pid_t CloneGuestThread(GuestThread* thread,
+     } else
+ #endif
+     {
++      // A separate process sharing this address space can outlive the owner
++      // of the optimizer. Even with vfork, another thread can exit_group.
++      const bool separate_process = !(flags & CLONE_THREAD);
++      auto* optimizer = OptimizerThread::GetInstance();
++      if (separate_process) {
++        optimizer->BeginSharedClone();
++      }
+       BeginHostTlsSharing();
+       pid = clone(RunClonedGuestThread,
+                   info.thread->GetHostStackTop(),
+@@ -312,6 +404,10 @@ pid_t CloneGuestThread(GuestThread* thread,
+       if (pid == -1 || (flags & CLONE_VFORK)) {
+         EndHostTlsSharing();
+       }
++      if (separate_process) {
++        ScopedErrno scoped_errno;
++        optimizer->EndSharedClone(/* still_shared= */ pid != -1 && !(flags & CLONE_VFORK));
++      }
+     }
+     // endregion
+     if (pid != -1) {
+diff --git a/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread.h b/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread.h
+index a19fd56240d1b645464f18fc21421637c7f946a7..78fe64ec97b1eeeb6b8015364de3e1fef5bb5873 100644
+--- a/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread.h
++++ b/guest_os_primitives/include/berberis/guest_os_primitives/guest_thread.h
+@@ -42,12 +42,20 @@ int CreateNewGuestThread(pthread_t* thread_id,
+                          GuestAddr func,
+                          GuestAddr arg);
+
++// The kernel API owns the emulated file descriptor table. Protect it for the
++// same interval as the guest runtime locks, including in a non-sharing vfork.
++struct ForkFileLocks {
++  void (*lock)() = [] {};
++  void (*unlock)() = [] {};
++};
++
+ pid_t CloneGuestThread(GuestThread* thread,
+                        int flags,
+                        GuestAddr guest_stack_top,
+                        GuestAddr parent_tid,
+                        GuestAddr new_tls,
+-                       GuestAddr child_tid);
++                       GuestAddr child_tid,
++                       ForkFileLocks files = {});
+
+ struct GuestArgumentBuffer;
+ void RunGuestPthreadKeyDtor(GuestAddr pc, GuestArgumentBuffer* buf);
+diff --git a/kernel_api/runtime_bridge.cc b/kernel_api/runtime_bridge.cc
+index 12ef396e16daf5069e79492b365d5104dbe312a6..c74fba9f338d5dad7fc289ccb1a0755bef0b9f04 100644
+--- a/kernel_api/runtime_bridge.cc
++++ b/kernel_api/runtime_bridge.cc
+@@ -24,9 +24,6 @@
+ #include <linux/sched.h>
+
+ #include "berberis/base/config.h"
+-// region digitalis
+-#include "berberis/base/host_signal.h"
+-// endregion
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_signal.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+@@ -62,20 +59,14 @@ long CloneCurrentGuestThread(int flags,
+                              GuestAddr parent_tid,
+                              GuestAddr new_tls,
+                              GuestAddr child_tid) {
+-  GuestThread* thread = GetCurrentGuestThread();
+-  if (flags & (CLONE_VM | CLONE_VFORK)) {
+-    return CloneGuestThread(thread, flags, guest_stack_top, parent_tid, new_tls, child_tid);
+-  }
+-  // Another thread may be closing a file. CloneGuestThread takes care of the other locks.
+-  // Block signals: if they were pending the child would handle them, too.
+-  HostSigset mask, old_mask;
+-  HostSigfillset(&mask);
+-  RTSigprocmaskSyscallOrDie(SIG_BLOCK, &mask, &old_mask);
+-  LockEmulatedFileDescriptorsForFork();
+-  long pid = CloneGuestThread(thread, flags, guest_stack_top, parent_tid, new_tls, child_tid);
+-  UnlockEmulatedFileDescriptorsAfterFork();
+-  RTSigprocmaskSyscallOrDie(SIG_SETMASK, &old_mask, nullptr);
+-  return pid;
++  return CloneGuestThread(
++      GetCurrentGuestThread(),
++      flags,
++      guest_stack_top,
++      parent_tid,
++      new_tls,
++      child_tid,
++      {LockEmulatedFileDescriptorsForFork, UnlockEmulatedFileDescriptorsAfterFork});
+ }
+ // endregion
+
+diff --git a/runtime_primitives/guest_function_wrapper_impl.cc b/runtime_primitives/guest_function_wrapper_impl.cc
+index 17c7b3fdc736b57b6a9b41719131a29c74afc227..16e7b03c95061ab8c7c8b0e2ebd171e4a508fcb1 100644
+--- a/runtime_primitives/guest_function_wrapper_impl.cc
++++ b/runtime_primitives/guest_function_wrapper_impl.cc
+@@ -63,6 +63,8 @@ class WrapperCache {
+     return g_wrapper_cache;
+   }
+
++  std::mutex& MutexForFork() { return mutex_; }
++
+   HostCode Find(GuestAddr pc, const char* signature, HostCode guest_runner) const {
+     std::lock_guard<std::mutex> lock(mutex_);
+     auto it = map_.find(std::make_tuple(pc, signature, guest_runner));
+@@ -111,6 +113,10 @@ IsAddressGuestExecutableFunc g_is_address_guest_executable_func = nullptr;
+
+ }  // namespace
+
++std::mutex& GuestFunctionWrapperMutexForFork() {
++  return WrapperCache::GetInstance()->MutexForFork();
++}
++
+ void InitGuestFunctionWrapper(IsAddressGuestExecutableFunc func) {
+   g_is_address_guest_executable_func = func;
+ }
+@@ -147,6 +153,7 @@ HostCode WrapGuestFunctionImpl(GuestAddr pc,
+ }
+
+ GuestAddr SlowFindGuestAddrByWrapperAddr(void* wrapper_addr) {
++  ScopedGuestSignalsDeferrer signals_deferrer;
+   return WrapperCache::GetInstance()->SlowFindGuestAddrByWrapperAddr(wrapper_addr);
+ }
+
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/guest_function_wrapper_impl.h b/runtime_primitives/include/berberis/runtime_primitives/guest_function_wrapper_impl.h
+index b77f75874bc4adec623bd5717513a043a7beb401..3ac86a6d3b9f93832617cd4e4f017321e5a2dfb9 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/guest_function_wrapper_impl.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/guest_function_wrapper_impl.h
+@@ -18,6 +18,7 @@
+ #define BERBERIS_RUNTIME_PRIMITIVES_GUEST_FUNCTION_WRAPPER_IMPL_H_
+
+ #include <cstddef>
++#include <mutex>
+
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -54,6 +55,9 @@ GuestAddr SlowFindGuestAddrByWrapperAddr(void* wrapper_addr);
+
+ void InitGuestFunctionWrapper(IsAddressGuestExecutableFunc func);
+
++// WrapperCache::Insert takes the code pool lock while holding this one.
++std::mutex& GuestFunctionWrapperMutexForFork();
++
+ }  // namespace berberis
+
+ #endif  // BERBERIS_RUNTIME_PRIMITIVES_GUEST_FUNCTION_WRAPPER_IMPL_H_
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h b/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h
+index 1794e3ce67a8f7002fecc1f49ccda78c63e033b9..14a8183788cadd1b10c73efefc4b7941f3534944 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h
+@@ -74,6 +74,11 @@ class OptimizerThread {
+   // The same, but for good. A guest that filters its system calls does not expect new threads.
+   void Disable();
+
++  // With two processes in the same address space the worker can disappear
++  // even while holding a lock. Optimize synchronously while the VM is shared.
++  void BeginSharedClone();
++  void EndSharedClone(bool still_shared);
++
+   // A child gets a copy of every lock, also of those the thread holds, but not of the thread. Call
+   // PauseForFork before a fork, then ResumeAfterFork in the parent and ResetAfterFork in the child.
+   // Meanwhile no entry is locked for the thread.
+@@ -111,6 +116,7 @@ class OptimizerThread {
+   bool is_optimizing_ = false;
+   GuestAddr optimizing_pc_ = 0;
+   size_t num_forks_ = 0;
++  size_t shared_clones_ = 0;
+   Callbacks callbacks_{};
+   // The regions that wait, oldest first, are num_waiting_ elements of this ring from first_waiting_.
+   // Only changes with mutex_ held.
+diff --git a/runtime_primitives/optimizer_thread.cc b/runtime_primitives/optimizer_thread.cc
+index ee2690f04e58e2bbaef84406738c8c5c873153db..55bd8a265cbaa5c5739b4506a8df5d12015f0a97 100644
+--- a/runtime_primitives/optimizer_thread.cc
++++ b/runtime_primitives/optimizer_thread.cc
+@@ -80,7 +80,7 @@ bool OptimizerThread::CopyCode(GuestAddr pc, size_t max_size, Region* region) {
+ }
+
+ bool OptimizerThread::StartUnsafe() {
+-  if (is_disabled_) {
++  if (is_disabled_ || shared_clones_ != 0) {
+     return false;
+   }
+   if (GetpidSyscall() != pid_) {
+@@ -239,6 +239,22 @@ void OptimizerThread::Disable() {
+   Stop();
+ }
+
++void OptimizerThread::BeginSharedClone() {
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    ++shared_clones_;
++  }
++  Stop();
++}
++
++void OptimizerThread::EndSharedClone(bool still_shared) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  --shared_clones_;
++  // A failed clone or a returning vfork no longer shares memory. Otherwise
++  // there is no notification when the peer detaches from this address space.
++  is_disabled_ |= still_shared;
++}
++
+ void OptimizerThread::Stop() {
+   ScopedAllSignalsBlocker signal_blocker;
+   std::unique_lock<std::mutex> lock(mutex_);
