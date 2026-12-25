@@ -1,0 +1,86 @@
+# 补丁 / Patches
+
+我们对 Digitalis 转译器的改动，按编号顺序打上去。构建只读这里的 `*.patch`，文件名是 `NNNN-<名字>.patch`，编号从 `0001` 起连续。增删补丁时，在同一个 PR 里改下面的表。
+
+Our changes to the Digitalis translator, applied in numeric order. The build reads only the `*.patch` files here, named `NNNN-<name>.patch` and numbered from `0001` without gaps. When you add or remove a patch, change the tables below in the same PR.
+
+「轻量翻译器」翻译得快，先用它；「优化翻译器」翻译得慢，生成的代码更快，用于热点代码。
+
+The lite translator translates quickly and is used first. The optimizing translator takes longer, produces faster code and is used for hot code.
+
+## 信号、派生和多线程 / Signals, fork and threads
+
+| 补丁 / Patch | 作用 | What it does |
+|---|---|---|
+| [`0012-fork-while-translating`](0012-fork-while-translating.patch) | 应用派生子进程时先等其他线程的翻译告一段落，子进程不会再卡在它们留下的锁上。 | When an app forks, it first waits until other threads are out of the translator's locks, so the child no longer hangs on them. |
+| [`0013-atomic-faults`](0013-atomic-faults.patch) | 优化翻译器里的原子指令访问坏地址时，信号能到应用自己的处理函数。 | When an atomic instruction in the optimizing translator hits a bad address, the signal reaches the app's own handler. |
+| [`0016-signal-state`](0016-signal-state.patch) | 信号处理函数看到的条件标志放在 ARM 规定的位置，改了也会生效；返回后恢复应用的浮点舍入方式；修复处理信号时的两处死锁。 | Signal handlers find the condition flags where ARM puts them and can change them, the app's rounding mode is restored after a handler returns, and two deadlocks in signal handling are fixed. |
+| [`0019-signal-fp-state`](0019-signal-fp-state.patch) | 信号处理函数改了 FPCR 或 FPSR，返回后会生效；被打断的是 x86 代码时，只改处理函数动过的部分。 | Changes a signal handler makes to FPCR or FPSR take effect after it returns; if it interrupted x86 code, only what the handler changed is applied. |
+| [`0028-signal-safe-locks`](0028-signal-safe-locks.patch) | 转译层拿着锁时来的信号，等锁放开再交给应用的处理函数，用信号暂停线程（Unity 的垃圾回收就这样做）时不会因此卡住；子进程不再卡在其他线程留下的锁上；多个线程同时映射内存时，代码页不再丢失可执行标记。 | A signal that arrives while the translation layer holds a lock reaches the app's handler once the lock is released, so stopping threads with signals, as Unity's garbage collector does, no longer hangs because of it. A forked child no longer hangs on locks other threads held, and code pages no longer lose their executable mark when several threads map memory at once. |
+| [`0040-signal-lock-order`](0040-signal-lock-order.patch) | 修复信号到达时线程查找自己、派生子进程时可能出现的几处死锁；应用派生的子进程里不启动后台优化线程。 | Fixes several possible deadlocks when a thread looks itself up as a signal arrives and when a process forks. A child forked by the app does not start the background optimizer thread. |
+| [`0047-small-races`](0047-small-races.patch) | 修正两处多线程同时读写的小问题。 | Fixes two small issues when several threads read and write at the same time. |
+
+## 浮点 / Floating point
+
+| 补丁 / Patch | 作用 | What it does |
+|---|---|---|
+| [`0001-lite-fp32`](0001-lite-fp32.patch) | 轻量翻译器的单精度融合乘加改走已有的软件实现，结果和 ARM 一致。 | Single-precision fused multiply-add in the lite translator uses the existing software path, so results match ARM. |
+| [`0003-lite-fp-estimate`](0003-lite-fp-estimate.patch) | `FRECPE` / `FRSQRTE`（倒数、平方根倒数估算）由翻译后的代码直接调用现有实现，不再逐条退回解释器；估算值改为查表，结果逐位不变。 | Translated code calls the existing `FRECPE` / `FRSQRTE` (reciprocal and reciprocal square-root estimate) implementation directly instead of leaving for the interpreter each time. The estimate now comes from a table; results are bit-identical. |
+| [`0004-lite-flags-and-fma`](0004-lite-flags-and-fma.patch) | 轻量翻译器把条件标志留在 x86 标志寄存器里，用到时才写回；单精度融合乘加改用 FMA3，逐次检查结果，可能和 ARM 不同的情况再走软件实现。 | The lite translator keeps the condition flags in the x86 flags register and writes them back only when needed. Single-precision fused multiply-add uses FMA3, checks every result, and takes the software path where it could differ from ARM. |
+| [`0011-heavy-fp`](0011-heavy-fp.patch) | 优化翻译器在循环里把标量浮点留在寄存器中，浮点比较直接接到跳转和选择上，除法、转换、估算不再绕路；修复无符号整数转单精度时的重复舍入。 | The optimizing translator keeps scalar floating point in registers inside loops, feeds floating-point compares straight into branches and selects, and keeps division, conversions and estimates in line. Fixes double rounding when converting unsigned integers to single precision. |
+| [`0015-fp-environment`](0015-fp-environment.patch) | `FRINTX`、`FRINTI` 按应用设的舍入方式取整；优化翻译器不再漏掉浮点比较的“无效操作”标志。 | `FRINTX` and `FRINTI` round the way the app has selected, and the optimizing translator no longer loses the Invalid Operation flag of floating-point compares. |
+| [`0022-pairwise-min-max`](0022-pairwise-min-max.patch) | 轻量翻译器直接翻译向量的成对最大、最小值（`FMAXP`、`FMINP` 等），用到它们的循环因此能进优化翻译器；修正最大、最小值指令在清零模式下的结果和多置的“无效操作”标志。 | The lite translator translates pairwise vector maximum and minimum (`FMAXP`, `FMINP` and so on), so loops with them reach the optimizing translator. Fixes the results of maximum and minimum instructions in flush-to-zero mode, and Invalid Operation flags they set without a reason. |
+| [`0041-fp-rounding-fixes`](0041-fp-rounding-fixes.patch) | 解释器按元素做双精度标量 `FMLA`、`FMLS` 时只舍入一次；两个操作数都是 NaN 时，`FADD`、`FMUL` 固定取第一个，和 ARM 一致。 | The interpreter rounds double-precision scalar `FMLA` and `FMLS` by element only once. If both operands are NaNs, `FADD` and `FMUL` always return the first, as on ARM. |
+| [`0042-scalar-fp-loops`](0042-scalar-fp-loops.patch) | 优化翻译器在浮点循环里少清寄存器高位、少复制寄存器。 | The optimizing translator clears upper register parts and copies registers less often in floating-point loops. |
+| [`0043-fp-selects-and-steps`](0043-fp-selects-and-steps.patch) | 优化翻译器用更少的指令翻译 `FCSEL`、`FRECPS`、`FRSQRTS`、`EXT`、`MOVI` 和 `FABD`。 | The optimizing translator needs fewer instructions for `FCSEL`, `FRECPS`, `FRSQRTS`, `EXT`, `MOVI` and `FABD`. |
+
+## 整数、向量和加密指令 / Integer, vector and crypto instructions
+
+| 补丁 / Patch | 作用 | What it does |
+|---|---|---|
+| [`0005-crypto-extensions`](0005-crypto-extensions.patch) | SHA-1、SHA-256 用 x86 的 SHA 指令，AES 的一轮合成一条 AES-NI 指令；CPU 不支持时走原来的路径。 | SHA-1 and SHA-256 use the x86 SHA instructions, and one AES round becomes one AES-NI instruction. CPUs without them keep the old path. |
+| [`0010-heavy-integer`](0010-heavy-integer.patch) | 优化翻译器跨基本块转发寄存器，条件标志和进位直接用 x86 的，移位和位操作用 BMI 指令。 | The optimizing translator forwards registers across basic blocks, uses the x86 flags and carry directly, and uses BMI instructions for shifts and bit operations. |
+| [`0020-saturating-shift-qc`](0020-saturating-shift-qc.patch) | 按寄存器移位的饱和指令（`SQSHL`、`UQRSHL` 等）补上饱和标志 FPSR.QC；优化翻译器支持这一族的向量移位，只有 64 位通道的饱和形式留在轻量翻译器。 | Saturating shifts by register (`SQSHL`, `UQRSHL` and so on) now set the saturation flag FPSR.QC. The optimizing translator supports the vector shifts of this family; only the saturating ones of 64-bit lanes stay in the lite translator. |
+| [`0021-saturating-add-2d`](0021-saturating-add-2d.patch) | 两个 64 位通道的饱和加减（`SQADD`、`UQSUB` 等）不再退回解释器，64 位的饱和加减也会置 FPSR.QC。 | Saturating additions and subtractions of two 64-bit lanes (`SQADD`, `UQSUB` and so on) no longer fall back to the interpreter, and the 64-bit forms set FPSR.QC. |
+| [`0024-multiply-without-accumulator`](0024-multiply-without-accumulator.patch) | `MUL`、`SMULL`、`UMULL` 不再多加一次零。 | `MUL`, `SMULL` and `UMULL` no longer add a zero. |
+| [`0025-subp`](0025-subp.patch) | `SUBP`、`SUBPS`（不带标签的地址相减）直接翻译，不再退回解释器。 | `SUBP` and `SUBPS` (subtracting addresses without their tags) are translated instead of falling back to the interpreter. |
+| [`0026-sha3-sha512`](0026-sha3-sha512.patch) | `EOR3`、`BCAX`、`RAX1`、`XAR` 和 `SHA512SU0`、`SHA512SU1` 直接翻译，不再退回解释器。 | `EOR3`, `BCAX`, `RAX1`, `XAR`, `SHA512SU0` and `SHA512SU1` are translated instead of falling back to the interpreter. |
+
+## 内存访问和屏障 / Memory access and barriers
+
+| 补丁 / Patch | 作用 | What it does |
+|---|---|---|
+| [`0007-memory-operands`](0007-memory-operands.patch) | LDP/STP 的偏移直接写进内存操作数；轻量翻译器的浮点和向量内存访问出错时，交给应用自己的信号处理。 | LDP/STP offsets go straight into the memory operand. A fault in a floating-point or vector access of the lite translator now reaches the app's own signal handler. |
+| [`0008-cheaper-barriers`](0008-cheaper-barriers.patch) | STLR、DMB ISH、DMB NSH 用带锁指令代替 MFENCE，其他屏障不变。属性 `berberis.mfence_barriers=1` 可以退回 MFENCE。 | STLR, DMB ISH and DMB NSH use a locked instruction instead of MFENCE. Other barriers are unchanged. The property `berberis.mfence_barriers=1` goes back to MFENCE. |
+| [`0014-store-barriers`](0014-store-barriers.patch) | 只管写的屏障和 STLR 补上 SFENCE，写到显卡驱动映射的内存时顺序也有保证。 | Store-only barriers and STLR now include an SFENCE, which also orders writes to memory mapped by the graphics driver. |
+| [`0023-pair-address-mask`](0023-pair-address-mask.patch) | 优化翻译器翻译 LDP/STP 时只去一次地址标签。 | The optimizing translator removes the address tag of LDP/STP only once. |
+| [`0038-deferred-stlr-fence`](0038-deferred-stlr-fence.patch) | STLR 后面的全屏障推迟到真正需要时才执行，解锁这类操作更快。 | The full fence behind STLR waits until something needs it, which makes unlocking and the like faster. |
+| [`0039-address-tag-checks`](0039-address-tag-checks.patch) | 优化翻译器先检查地址带不带标签，不带就不再逐次清掉高位；遇到带标签的地址，重新翻译那段代码。 | The optimizing translator checks once whether addresses carry tags instead of clearing the top byte each time. Code that meets a tagged address is translated again. |
+| [`0045-address-bounds-carry`](0045-address-bounds-carry.patch) | 修正优化翻译器推算地址范围时漏算的进位，避免漏掉地址标签检查。 | Counts a carry the optimizing translator missed when it works out how large an address can be, so that no check for address tags is left out. |
+
+## 启动、翻译和优化 / Startup, translation and optimization
+
+| 补丁 / Patch | 作用 | What it does |
+|---|---|---|
+| [`0006-runtime-tiering`](0006-runtime-tiering.patch) | 很短的热点代码也交给优化翻译器，编译期间继续跑旧代码；优化翻译器编译更快，进程启动时少填约 96 MB 的跳转表；修复寄存器分配的一处崩溃。 | Very short hot code also goes to the optimizing translator, and the old code keeps running while it compiles. The optimizing translator compiles faster, and a process fills about 96 MB less of its jump tables at start. Fixes a crash in register allocation. |
+| [`0018-peek-host-code`](0018-peek-host-code.patch) | 只查一个地址该跑哪段代码时，不再顺带给跳转表分配内存。 | Looking up which code to run for an address no longer allocates memory for the jump table on the way. |
+| [`0027-constant-folding`](0027-constant-folding.patch) | 轻量翻译器把连续几条算常数的指令合成一次赋值；优化翻译器遇到目标固定的间接跳转时，直接跳过去。 | The lite translator turns a run of instructions that compute constants into one assignment. The optimizing translator jumps straight to the target of an indirect branch if it is constant. |
+| [`0029-optimizer-thread`](0029-optimizer-thread.patch) | 热点代码交给一个后台线程优化，应用线程继续跑旧代码，不用停下来等。属性 `berberis.optimizer_thread=0` 可以关掉后台线程。 | A background thread optimizes hot code while the app's threads keep running the old code instead of waiting. The property `berberis.optimizer_thread=0` switches the background thread off. |
+| [`0030-cheaper-lite-translation`](0030-cheaper-lite-translation.patch) | 轻量翻译器改用位掩码记录寄存器状态，翻译更快，生成的代码不变。 | The lite translator keeps its register state in bit masks and translates faster. The generated code is the same. |
+| [`0031-cheaper-code-installation`](0031-cheaper-code-installation.patch) | 登记翻译好的代码时少分配内存、少触发缺页；每个进程启动时少填约 27 MB 的跳转表。 | Installing translated code takes less memory and fewer page faults, and each process fills about 27 MB less of its jump tables at start. |
+| [`0032-parallel-translation`](0032-parallel-translation.patch) | 多个线程可以同时翻译，不再排队等同一把锁。 | Several threads can translate at the same time instead of queueing for one lock. |
+| [`0033-cheaper-context-passes`](0033-cheaper-context-passes.patch) | 优化翻译器整理 ARM 寄存器读写的几步少走几遍代码，编译更快，生成的代码不变。 | The optimizing translator walks over the code less often to tidy up accesses to ARM registers, so it compiles faster. The generated code is the same. |
+| [`0034-cheaper-backend-passes`](0034-cheaper-backend-passes.patch) | 优化翻译器后面几步只看可能要改的指令，编译更快，生成的代码不变。 | Later steps of the optimizing translator only visit instructions they may change, so it compiles faster. The generated code is the same. |
+| [`0035-cheaper-code-emission`](0035-cheaper-code-emission.patch) | 写出机器码更快，转译库小约 10%。 | Machine code is written faster, and the translation library is about 10% smaller. |
+| [`0036-cheaper-register-allocation`](0036-cheaper-register-allocation.patch) | 寄存器够用时走更快的分配方法，结果不变；修复向量通道复制到自身时可能出现的崩溃。 | A faster way to allocate registers when there are enough of them, with the same result. Fixes a possible crash when a vector lane is copied to itself. |
+| [`0037-later-gear-up`](0037-later-gear-up.patch) | 代码跑满 8192 次才优化，原来是 1000 次，少做很多不划算的编译。 | Code is optimized after 8192 runs instead of 1000, which avoids many compilations that never pay off. |
+| [`0044-code-in-execution-order`](0044-code-in-execution-order.patch) | 后台线程按执行顺序优化代码，依次运行的代码也依次存放，每帧醒来跑一次的线程不再变慢；翻译 10 秒后还在运行的代码，跑满 1024 次就优化。大批代码同时要优化时，应用线程不再停顿。 | The background thread optimizes code in the order it runs, so code that runs one after the other is stored that way, and threads that wake up once per frame are no longer slower. Code that still runs 10 seconds after its translation is optimized after 1024 runs. The app's threads no longer pause when a lot of code gets hot at once. |
+
+## 更换代码和系统接口 / Replaced code and system interfaces
+
+| 补丁 / Patch | 作用 | What it does |
+|---|---|---|
+| [`0002-vk-layer-enumeration`](0002-vk-layer-enumeration.patch) | 系统在应用载入 libvulkan 之前就枚举它自带的 Vulkan 插件时，按正确的参数调用，不再当成 NativeActivity 入口。 | When the system enumerates an app's bundled Vulkan layer before the app loads libvulkan, call it with the right arguments instead of treating it as a NativeActivity entry point. |
+| [`0009-jni-thread-lookup`](0009-jni-thread-lookup.patch) | 查当前线程和它的 JNIEnv 时不再做系统调用，也不再抢全局锁。 | Finding the current thread and its JNIEnv no longer takes system calls or a global lock. |
+| [`0017-icache-clearing`](0017-icache-clearing.patch) | `IC IVAU`（清指令缓存）由轻量翻译器直接翻译，只取消可能受影响的翻译，不再打断其他线程。 | The lite translator translates `IC IVAU` (instruction cache clearing) itself and cancels only the translations it may affect, so other threads are no longer disturbed. |
+| [`0046-new-code-over-old`](0046-new-code-over-old.patch) | 应用把新代码直接映射到旧代码的位置时，不再运行旧的翻译；信号处理函数把代码页改成可执行后，应用可以继续运行。 | When an app maps new code right over old code, the old translation no longer runs. If a signal handler makes a page executable, the app can go on. |
