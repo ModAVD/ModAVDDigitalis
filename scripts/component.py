@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import zipfile
 
@@ -12,6 +13,13 @@ ROOT = Path(__file__).resolve().parent.parent
 LINE = re.compile(r"([0-9a-f]{64})  (system/[A-Za-z0-9_@.+/-]+)")
 EXTRA = ("LICENSE", "MANIFEST.txt", "SOURCES.json")
 COMMIT = re.compile(r"[0-9a-f]{40}")
+NATIVE_BRIDGE_SUPPORT = "frameworks/libs/native_bridge_support"
+NATIVE_BRIDGE_PIN = {
+    "url": "https://android.googlesource.com/platform/frameworks/libs/native_bridge_support",
+    "commit": "3d6ed1bcc2f0be54f92cf40458253647e8891176",
+}
+PATCH_GROUPS = (("", "frameworks/libs/binary_translation"),
+                ("native_bridge_support", NATIVE_BRIDGE_SUPPORT))
 
 
 def read_sums(data):
@@ -86,17 +94,64 @@ def read_upstream(path=ROOT / "upstream.json"):
 
 
 def patches():
-    names = sorted(p.name for p in (ROOT / "patches").glob("*.patch"))
-    for i, name in enumerate(names, 1):
-        if not re.fullmatch(rf"{i:04d}-[a-z0-9-]+\.patch", name):
-            raise ValueError(f"patches/: expected {i:04d}-<name>.patch, got {name}")
+    """Validate independent contiguous numbering and return every patch in apply order."""
+    directory = ROOT / "patches"
+    names = []
+    for group, _ in PATCH_GROUPS:
+        source = directory / group
+        if source.is_symlink():
+            raise ValueError(f"Patch group must not be a symlink: {source}")
+        for i, file in enumerate(sorted(source.glob("*.patch")), 1):
+            if (not file.is_file() or file.is_symlink()
+                    or not re.fullmatch(rf"{i:04d}-[a-z0-9-]+\.patch", file.name)):
+                raise ValueError(f"patches/{group}: expected {i:04d}-<name>.patch, got {file.name}")
+            names.append(file.relative_to(directory).as_posix())
+    discovered = {p.relative_to(directory).as_posix() for p in directory.rglob("*.patch")}
+    if discovered != set(names):
+        raise ValueError(f"Patch outside a supported source group: {sorted(discovered - set(names))}")
     return names
+
+
+def apply_patches(top):
+    """Apply only the source groups verified by the pinned AOSP fetch receipt."""
+    top = top.resolve(strict=True)
+    sources = json.loads((top / ".digitalis-sources.json").read_text())
+    upstream = read_upstream(ROOT / "upstream.json")
+    if sources.get("android") != upstream["android"]:
+        raise ValueError("AOSP patch target Android version does not match the pin")
+    expected = {"frameworks/libs/binary_translation": upstream["translator"],
+                NATIVE_BRIDGE_SUPPORT: NATIVE_BRIDGE_PIN}
+    groups = dict(PATCH_GROUPS)
+    targets = {}
+    plan = []
+    # Resolve and verify every target before applying any patch.
+    for name in patches():
+        group = name.rpartition("/")[0]
+        target = groups[group]
+        if target not in targets:
+            actual = sources["projects"].get(target, {})
+            if any(actual.get(key) != value for key, value in expected[target].items()):
+                raise ValueError(f"Source pin mismatch for {target}")
+            destination = (top / target).resolve(strict=True)
+            if destination != top / target or not destination.is_dir():
+                raise ValueError(f"Unexpected patch target path: {destination}")
+            targets[target] = destination
+        plan.append((ROOT / "patches" / name, targets[target]))
+    if not plan:
+        raise ValueError("No ModAVD patches")
+    for file, destination in plan:
+        print(f"== {file.relative_to(ROOT)} -> {destination.relative_to(top)}", flush=True)
+        with file.open("rb") as source:
+            subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1",
+                            "-d", str(destination)], stdin=source, check=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("env", help="print the pins for GITHUB_OUTPUT")
+    apply = sub.add_parser("apply", help="apply both verified source patch series")
+    apply.add_argument("top", type=Path)
     packing = sub.add_parser("pack", help="also packs a build that differs from the pinned hashes, as -unpinned")
     packing.add_argument("bundle", type=Path)
     packing.add_argument("out", type=Path)
@@ -110,6 +165,9 @@ def main():
             for name in ("packaging", "translator"):
                 print(f"{name}_url={data[name]['url']}\n{name}={data[name]['commit']}")
             print(f"android={data['android']}")
+            return
+        if args.command == "apply":
+            apply_patches(args.top)
             return
         pinned = (ROOT / "SHA256SUMS").read_bytes()
         if args.command == "compare":
@@ -125,7 +183,7 @@ def main():
             with args.output.open("a", encoding="ascii", newline="\n") as stream:
                 stream.write(f"pinned={'true' if is_pinned else 'false'}\n")
         print(f"{target.name}: {len(names)} files, {sha256(target)}")
-    except (ValueError, OSError, KeyError, TypeError) as error:
+    except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         sys.exit(f"component: {error}")
 
 

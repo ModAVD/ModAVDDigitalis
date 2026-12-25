@@ -1,0 +1,96 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -286,6 +286,22 @@
+       if (imms >= immr) {
+         // UBFX-like: extract bits.
+         unsigned width = imms - immr + 1;
++        // BMI1 BEXTR takes a start/width control value and zeroes all other
++        // bits. For these non-wrapping fields it is exactly UBFM, with fewer
++        // instructions and no extra mask register. The new path changes
++        // EFLAGS like the original shift/AND path; PrepareNzcv still spills
++        // live guest NZCV before this instruction. Reuse the result register
++        // for the control value; BEXTR reads it before writing its output.
++        if (host_platform::kHasBMI && immr != 0 && width <= 32) {
++          if (!success()) return no_register;
++          as_.Movl(res, static_cast<int32_t>(immr | (width << 8)));
++          if (is_64bit) {
++            as_.Bextrq(res, src, res);
++          } else {
++            as_.Bextrl(res, src, res);
++          }
++          return res;
++        }
+         uint64_t mask = (width >= 64) ? ~uint64_t{0} : ((uint64_t{1} << width) - 1);
+         if (is_64bit) {
+           as_.Movq(res, src);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -7465,6 +7465,66 @@
+                 if (a.rd != 1) EXPECT_EQ(state_.cpu.x[1], value);
+                 if (a.rd != 2) EXPECT_EQ(state_.cpu.x[2], count);
+               }
++            }
++          }
++        }
++      }
++    }
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, UbfxMiddleFieldWidthAliasAndNzcv) {
++  struct Field {
++    unsigned start;
++    unsigned width;
++  };
++  // Real compiler_rt exponent and limb fields, plus operand boundaries and
++  // fields that deliberately retain the original lowering (LSR, UXTB, wide).
++  const Field fields[] = {{0, 8}, {0, 32}, {1, 1}, {3, 23}, {7, 8},
++                          {21, 32}, {23, 8}, {30, 32}, {31, 1}, {32, 16},
++                          {47, 16}, {52, 11}, {62, 1}, {63, 1}, {1, 47},
++                          {0, 64}};
++  const uint64_t values[] = {0, 1, 0xffff'ffffULL, 0x8000'0000ULL,
++                             0xfedc'ba98'7654'3210ULL,
++                             0x8000'0000'0000'0000ULL, ~uint64_t{0}};
++  for (bool mapping : {false, true}) {
++    for (bool wide : {false, true}) {
++      const unsigned bits = wide ? 64 : 32;
++      for (const auto& f : fields) {
++        if (f.start + f.width > bits) continue;
++        for (uint8_t rd : {uint8_t{0}, uint8_t{1}}) {
++          uint32_t insn = UbfmX(rd, 1, f.start, f.start + f.width - 1);
++          if (!wide) {
++            insn &= ~uint32_t{0x8040'0000};
++          }
++          const uint32_t code[] = {CmpImmX(3, 5), insn, CselX(4, 10, 11, kCondEQ)};
++          MachineCode mc;
++          const GuestAddr start = ToGuestAddr(code);
++          auto [success, end] = TryLiteTranslateRegion(
++              start, &mc,
++              {.end_pc = start + sizeof(code), .allow_dispatch = false,
++               .enable_reg_mapping = mapping});
++          ASSERT_TRUE(success);
++          ASSERT_EQ(end, start + sizeof(code));
++          auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++          const uint64_t mask = f.width == 64 ? ~uint64_t{0}
++                                             : (uint64_t{1} << f.width) - 1;
++          for (uint64_t value : values) {
++            for (uint64_t pred : {4u, 5u}) {
++              state_.cpu.insn_addr = start;
++              state_.cpu.x[1] = value;
++              state_.cpu.x[3] = pred;
++              state_.cpu.x[10] = 11;
++              state_.cpu.x[11] = 22;
++              const uint64_t in = wide ? value : static_cast<uint32_t>(value);
++              const uint64_t want = (in >> f.start) & mask;
++              TestingRunGeneratedCode(&state_, host, end);
++              EXPECT_EQ(state_.cpu.x[rd], want);
++              EXPECT_EQ(state_.cpu.x[4], pred == 5 ? 11u : 22u);
++              EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask,
++                        pred == 5 ? CPUState::kFlagZero | CPUState::kFlagCarry
++                                  : CPUState::kFlagNegative);
++              if (rd != 1) EXPECT_EQ(state_.cpu.x[1], value);
+             }
+           }
+         }

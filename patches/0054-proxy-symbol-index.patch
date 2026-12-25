@@ -1,0 +1,219 @@
+diff --git a/android_api/digitalis_extra_proxy/Android.bp b/android_api/digitalis_extra_proxy/Android.bp
+--- a/android_api/digitalis_extra_proxy/Android.bp
++++ b/android_api/digitalis_extra_proxy/Android.bp
+@@ -112,6 +112,7 @@
+         "digitalis_extra_proxy_no_crash_test.cc",
+         "named_trampoline_override.cc",
+         "named_trampoline_override_test.cc",
++        "proxy_symbol_search_test.cc",
+         "vulkan_android_external_memory_test.cc",
+     ],
+     shared: {
+diff --git a/android_api/digitalis_extra_proxy/proxy_symbol_search_test.cc b/android_api/digitalis_extra_proxy/proxy_symbol_search_test.cc
+new file mode 100644
+--- /dev/null
++++ b/android_api/digitalis_extra_proxy/proxy_symbol_search_test.cc
+@@ -0,0 +1,75 @@
++/*
++ * Copyright (C) 2023 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "berberis/proxy_loader/symbol_search.h"
++
++#include <array>
++#include <cstddef>
++#include <cstring>
++
++#include "gtest/gtest.h"
++
++namespace berberis {
++namespace {
++
++struct Entry {
++  const char* name;
++};
++
++constexpr std::array<Entry, 18> kTable =
++    {{{"A"}, {"B"}, {"C"}, {"D"}, {"E"}, {"F"}, {"G"}, {"H"}, {"J"}, {"J"},
++      {"J"}, {"K"}, {"L"}, {"M"}, {"N"}, {"P"}, {"Q"}, {"T"}}};
++
++std::size_t Lookup(const Entry* entries, std::size_t n, bool sorted, const char* name) {
++  const auto range = proxy_lookup::Candidates(entries, n, sorted, name);
++  for (std::size_t i = range.begin; i < range.end; ++i) {
++    if (std::strcmp(entries[i].name, name) == 0) {
++      return i;
++    }
++  }
++  return n;
++}
++
++TEST(ProxySymbolSearch, SortedKeepsFirstDuplicateAndMisses) {
++  ASSERT_TRUE(proxy_lookup::CanNarrowSearch(kTable.data(), kTable.size()));
++  for (const auto& e : kTable) {
++    EXPECT_EQ(Lookup(kTable.data(), kTable.size(), true, e.name),
++              Lookup(kTable.data(), kTable.size(), false, e.name));
++  }
++  EXPECT_EQ(Lookup(kTable.data(), kTable.size(), true, "J"), 8u);
++  for (const char* unknown : {"", "I", "JA", "Z"}) {
++    EXPECT_EQ(Lookup(kTable.data(), kTable.size(), true, unknown), kTable.size());
++  }
++}
++
++TEST(ProxySymbolSearch, UnsortedAndSmallUseOriginalOrder) {
++  auto unsorted = kTable;
++  unsorted[0].name = "J";
++  const bool narrow = proxy_lookup::CanNarrowSearch(unsorted.data(), unsorted.size());
++  ASSERT_FALSE(narrow);
++  EXPECT_EQ(Lookup(unsorted.data(), unsorted.size(), narrow, "J"), 0u);
++  EXPECT_EQ(Lookup(unsorted.data(), unsorted.size(), narrow, "T"), 17u);
++  auto with_sentinel = kTable;
++  with_sentinel.back().name = nullptr;
++  EXPECT_FALSE(proxy_lookup::CanNarrowSearch(with_sentinel.data(), with_sentinel.size()));
++  EXPECT_EQ(Lookup(with_sentinel.data(), with_sentinel.size(), false, "A"), 0u);
++  EXPECT_FALSE(proxy_lookup::CanNarrowSearch(kTable.data(), 2));
++  EXPECT_FALSE(proxy_lookup::CanNarrowSearch(static_cast<const Entry*>(nullptr), 0));
++  EXPECT_EQ(Lookup(nullptr, 0, false, "absent"), 0u);
++}
++
++}  // namespace
++}  // namespace berberis
+diff --git a/proxy_loader/include/berberis/proxy_loader/proxy_library_builder.h b/proxy_loader/include/berberis/proxy_loader/proxy_library_builder.h
+--- a/proxy_loader/include/berberis/proxy_loader/proxy_library_builder.h
++++ b/proxy_loader/include/berberis/proxy_loader/proxy_library_builder.h
+@@ -151,6 +151,8 @@
+   // Cold, per-library direct-call decisions. No game or device identifiers.
+   std::vector<bool> shared_direct_calls_;
+ #endif
++  bool functions_sorted_ = false;
++  bool variables_sorted_ = false;
+ };
+ 
+ // Assume kKnownTrampolines and kKnownVariables defined.
+diff --git a/proxy_loader/include/berberis/proxy_loader/symbol_search.h b/proxy_loader/include/berberis/proxy_loader/symbol_search.h
+new file mode 100644
+--- /dev/null
++++ b/proxy_loader/include/berberis/proxy_loader/symbol_search.h
+@@ -0,0 +1,68 @@
++/*
++ * Copyright (C) 2023 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_PROXY_LOADER_SYMBOL_SEARCH_H_
++#define BERBERIS_PROXY_LOADER_SYMBOL_SEARCH_H_
++
++#include <cstddef>
++#include <cstring>
++
++namespace berberis::proxy_lookup {
++
++// Only useful for tables large enough to amortize the one-time ordering check.
++template <typename Entry>
++bool CanNarrowSearch(const Entry* entries, std::size_t count) {
++  if (count < 16 || entries == nullptr) {
++    return false;
++  }
++  for (std::size_t i = 1; i < count; ++i) {
++    if (entries[i - 1].name == nullptr || entries[i].name == nullptr ||
++        std::strcmp(entries[i - 1].name, entries[i].name) > 0) {
++      return false;
++    }
++  }
++  return true;
++}
++
++struct Range {
++  std::size_t begin;
++  std::size_t end;
++};
++
++// The caller still performs its normal equality check. For a sorted table the
++// lower bound is its only possible first match, even when names are duplicated.
++// Unsorted and small tables retain the original first-match linear scan.
++template <typename Entry>
++Range Candidates(const Entry* entries, std::size_t count, bool sorted, const char* name) {
++  if (!sorted) {
++    return {0, count};
++  }
++  std::size_t lo = 0;
++  std::size_t hi = count;
++  while (lo < hi) {
++    const std::size_t mid = lo + (hi - lo) / 2;
++    if (std::strcmp(entries[mid].name, name) < 0) {
++      lo = mid + 1;
++    } else {
++      hi = mid;
++    }
++  }
++  return {lo, lo < count ? lo + 1 : lo};
++}
++
++}  // namespace berberis::proxy_lookup
++
++#endif  // BERBERIS_PROXY_LOADER_SYMBOL_SEARCH_H_
+diff --git a/proxy_loader/proxy_library_builder.cc b/proxy_loader/proxy_library_builder.cc
+--- a/proxy_loader/proxy_library_builder.cc
++++ b/proxy_loader/proxy_library_builder.cc
+@@ -15,6 +15,8 @@
+  */
+ 
+ #include "berberis/proxy_loader/proxy_library_builder.h"
++
++#include "berberis/proxy_loader/symbol_search.h"
+ 
+ #include <dlfcn.h>
+ // region digitalis
+@@ -268,8 +270,8 @@
+ void ProxyLibraryBuilder::InterceptSymbol(GuestAddr guest_addr, const char* name) {
+   CHECK(guest_addr);
+ 
+-  // TODO(b/287342829): functions_ are sorted, use binary search!
+-  for (size_t i = 0; i < num_functions_; ++i) {
++  const auto fn = proxy_lookup::Candidates(functions_, num_functions_, functions_sorted_, name);
++  for (size_t i = fn.begin; i < fn.end; ++i) {
+     const auto& function = functions_[i];
+     if (strcmp(name, function.name) == 0) {
+       void* thunk = function.thunk;
+@@ -402,8 +404,8 @@
+ #endif  // NATIVE_BRIDGE_GUEST_ARCH_ARM64
+   // endregion
+ 
+-  // TODO(b/287342829): variables_ are sorted, use binary search!
+-  for (size_t i = 0; i < num_variables_; ++i) {
++  const auto var = proxy_lookup::Candidates(variables_, num_variables_, variables_sorted_, name);
++  for (size_t i = var.begin; i < var.end; ++i) {
+     const auto& variable = variables_[i];
+     if (strcmp(name, variable.name) == 0) {
+       if (variable.size != sizeof(GuestAddr)) {
+@@ -484,6 +486,8 @@
+ #endif
+   num_variables_ = size_data_symbols;
+   variables_ = variables;
++  functions_sorted_ = proxy_lookup::CanNarrowSearch(translations, size_translation);
++  variables_sorted_ = proxy_lookup::CanNarrowSearch(variables, size_data_symbols);
+ }
+ 
+ }  // namespace berberis

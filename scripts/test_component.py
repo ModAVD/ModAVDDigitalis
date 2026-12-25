@@ -2,6 +2,7 @@ from contextlib import redirect_stdout
 import hashlib
 import importlib.util
 import io
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -18,11 +19,78 @@ spec.loader.exec_module(component)
 class RepositoryTest(unittest.TestCase):
     def test_pins_patches_and_hash_list(self):
         component.read_upstream()
-        self.assertTrue(component.patches())
+        patch_names = component.patches()
+        self.assertEqual(len(patch_names), len(list((ROOT / "patches").rglob("*.patch"))))
+        self.assertIn("native_bridge_support/0001-vulkan-submit-borrow.patch", patch_names)
+        self.assertIn("native_bridge_support/0002-vulkan-barrier-borrow.patch", patch_names)
+        self.assertIn("native_bridge_support/0003-vulkan-descriptor-borrow.patch", patch_names)
         rows = component.read_sums((ROOT / "SHA256SUMS").read_bytes())
         self.assertEqual(len(rows), 74)
         self.assertIn("system/lib64/libberberis_arm64.so", rows)
         self.assertIn("system/bin/berberis_program_runner_binfmt_misc_arm64", rows)
+
+
+class PatchRoutingTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "repo"
+        self.top = Path(temp.name) / "aosp"
+        self.root.mkdir()
+        self.top.mkdir()
+        self.translator = self.top / "frameworks/libs/binary_translation"
+        self.support = self.top / component.NATIVE_BRIDGE_SUPPORT
+        for target in (self.translator, self.support):
+            target.mkdir(parents=True)
+            (target / "example.txt").write_text("original\n")
+        upstream = component.read_upstream()
+        (self.root / "upstream.json").write_text(json.dumps(upstream))
+        self.sources = {"android": upstream["android"],
+                        "projects": {"frameworks/libs/binary_translation": upstream["translator"],
+                                     component.NATIVE_BRIDGE_SUPPORT: component.NATIVE_BRIDGE_PIN.copy()}}
+        self.write_sources()
+        self.add_patch("0001-root.patch", "original", "translator")
+        self.add_patch("native_bridge_support/0001-external.patch", "original", "external-1")
+        self.add_patch("native_bridge_support/0002-external.patch", "external-1", "external-2")
+        self.add_patch("native_bridge_support/0003-external.patch", "external-2", "external-3")
+        patch = mock.patch.object(component, "ROOT", self.root)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def write_sources(self):
+        (self.top / ".digitalis-sources.json").write_text(json.dumps(self.sources))
+
+    def add_patch(self, name, old, new):
+        file = self.root / "patches" / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(f"--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-{old}\n+{new}\n")
+
+    def test_separate_numbering_and_exact_root_routing(self):
+        self.assertEqual(component.patches(), ["0001-root.patch",
+            "native_bridge_support/0001-external.patch",
+            "native_bridge_support/0002-external.patch",
+            "native_bridge_support/0003-external.patch"])
+        component.apply_patches(self.top)
+        self.assertEqual((self.translator / "example.txt").read_text(), "translator\n")
+        self.assertEqual((self.support / "example.txt").read_text(), "external-3\n")
+
+    def test_wrong_pin_rejected_before_any_patch(self):
+        self.sources["projects"][component.NATIVE_BRIDGE_SUPPORT]["commit"] = "0" * 40
+        self.write_sources()
+        with self.assertRaisesRegex(ValueError, "Source pin mismatch"):
+            component.apply_patches(self.top)
+        self.assertEqual((self.translator / "example.txt").read_text(), "original\n")
+        self.assertEqual((self.support / "example.txt").read_text(), "original\n")
+
+    def test_rejects_noncontiguous_and_unknown_patch_group(self):
+        path = self.root / "patches/native_bridge_support/0002-external.patch"
+        path.rename(path.with_name("0004-external.patch"))
+        with self.assertRaisesRegex(ValueError, "expected 0002"):
+            component.patches()
+        path.with_name("0004-external.patch").rename(path)
+        self.add_patch("other/0001-extra.patch", "original", "unexpected")
+        with self.assertRaisesRegex(ValueError, "outside a supported source group"):
+            component.patches()
 
 
 class BundleTest(unittest.TestCase):

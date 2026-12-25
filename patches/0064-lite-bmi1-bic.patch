@@ -1,0 +1,108 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -933,6 +933,28 @@
+   Register LogicalShiftedReg(Decoder::LogicalShiftedRegOpcode opcode, bool is_64bit,
+                               bool invert, Register src1, Register src2,
+                               Decoder::ShiftType shift_type, uint8_t shift_amount) {
++    // BIC/BICS = src1 & ~Shift(src2). BMI1 ANDN also gives ARM NZ for
++    // the result and clears CF/OF; for BICS this is exactly guest NZCV.
++    // No extra copy/inversion register for an unshifted second operand.
++    const bool set_flags = opcode == Decoder::LogicalShiftedRegOpcode::kAnds;
++    if (host_platform::kHasBMI && invert &&
++        (opcode == Decoder::LogicalShiftedRegOpcode::kAnd || set_flags)) {
++      Register op2 = src2;
++      if (shift_amount != 0) {
++        op2 = AllocTempReg();
++        if (!success()) return no_register;
++        EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
++      }
++      Register res = AllocTempReg();
++      if (!success()) return no_register;
++      if (is_64bit) {
++        as_.Andnq(res, op2, src1);
++      } else {
++        as_.Andnl(res, op2, src1);
++      }
++      if (set_flags) SetHostNzcv(NzcvKind::kAdd);
++      return res;
++    }
+     Register op2 = src2;
+     if (shift_amount != 0 || invert) {
+       op2 = AllocTempReg();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -7464,6 +7464,72 @@
+                                     : CPUState::kFlagNegative);
+                 if (a.rd != 1) EXPECT_EQ(state_.cpu.x[1], value);
+                 if (a.rd != 2) EXPECT_EQ(state_.cpu.x[2], count);
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, BicAndBicsShiftWidthsAliasesAndNzcv) {
++  struct Alias { uint8_t rd, rn, rm; };
++  const Alias aliases[] = {{0, 1, 2}, {1, 1, 2}, {2, 1, 2},
++                           {1, 1, 1}, {2, 1, 1}, {0, 31, 2}, {0, 1, 31}, {31, 1, 2}};
++  const uint64_t values[] = {0, 1, ~uint64_t{0}, 0x8000'0000ULL,
++                             0x8000'0000'0000'0000ULL, 0xfedc'ba98'7654'3210ULL};
++  for (bool mapping : {false, true}) {
++    for (bool wide : {false, true}) {
++      const unsigned bits = wide ? 64 : 32;
++      const uint64_t mask = wide ? ~uint64_t{0} : 0xffff'ffffULL;
++      for (bool sets_flags : {false, true}) {
++        for (uint32_t shift_type = 0; shift_type < 4; ++shift_type) {
++          for (unsigned k : {0u, 1u, bits / 2, bits - 1}) {
++            for (const Alias& a : aliases) {
++              // BIC/BICS (shifted register), not SIMD BIC.
++              const uint32_t insn = 0x0a20'0000u | (wide ? 0x8000'0000u : 0u) |
++                  (sets_flags ? 0x6000'0000u : 0u) | (shift_type << 22) |
++                  (uint32_t(a.rm) << 16) | (uint32_t(k) << 10) |
++                  (uint32_t(a.rn) << 5) | a.rd;
++              const uint32_t code[] = {CmpImmX(3, 5), insn, CselX(4, 10, 11, kCondEQ)};
++              MachineCode mc;
++              const GuestAddr start = ToGuestAddr(code);
++              auto [success, end] = TryLiteTranslateRegion(
++                  start, &mc, {.end_pc = start + sizeof(code), .allow_dispatch = false,
++                               .enable_reg_mapping = mapping});
++              ASSERT_TRUE(success);
++              ASSERT_EQ(end, start + sizeof(code));
++              auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++              for (uint64_t x : values) for (uint64_t y : values) {
++                for (uint64_t pred : {4u, 5u}) {
++                  state_.cpu.insn_addr = start;
++                  state_.cpu.x[1] = x; state_.cpu.x[2] = y;
++                  state_.cpu.x[3] = pred; state_.cpu.x[10] = 11; state_.cpu.x[11] = 22;
++                  const uint64_t lhs = a.rn == 31 ? 0 : x & mask;
++                  const uint64_t rhs = a.rm == 31 ? 0 : (a.rm == a.rn ? x : y) & mask;
++                  uint64_t shifted = rhs;
++                  if (k != 0) {
++                    if (shift_type == 0) shifted = rhs << k;
++                    else if (shift_type == 1) shifted = rhs >> k;
++                    else if (shift_type == 2) {
++                      shifted = rhs >> k;
++                      if ((rhs >> (bits - 1)) & 1) shifted |= mask << (bits - k);
++                    } else shifted = (rhs >> k) | (rhs << (bits - k));
++                  }
++                  const uint64_t want = lhs & ~shifted & mask;
++                  auto flags = sets_flags ?
++                      ((want == 0 ? CPUState::kFlagZero : 0u) |
++                       ((want >> (bits - 1)) ? CPUState::kFlagNegative : 0u)) :
++                      (pred == 5 ? CPUState::kFlagZero | CPUState::kFlagCarry
++                                 : CPUState::kFlagNegative);
++                  TestingRunGeneratedCode(&state_, host, end);
++                  if (a.rd != 31) EXPECT_EQ(state_.cpu.x[a.rd], want);
++                  EXPECT_EQ(state_.cpu.x[4], (flags & CPUState::kFlagZero) ? 11u : 22u);
++                  EXPECT_EQ(static_cast<uint32_t>(state_.cpu.flags & kFlagsNZCVMask), flags);
++                  if (a.rd != 1) EXPECT_EQ(state_.cpu.x[1], x);
++                  if (a.rd != 2) EXPECT_EQ(state_.cpu.x[2], y);
++                }
+               }
+             }
+           }

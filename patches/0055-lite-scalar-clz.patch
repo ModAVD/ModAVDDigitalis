@@ -1,0 +1,57 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -146,6 +146,16 @@
+         }
+         return res;
+       case 0b000100: {  // CLZ (count leading zeros) — maps to x86 LZCNT or BSR
++        // On CPUs without LZCNT its encoding executes BSR, including the
++        // wrong behavior for zero. Keep the baseline sequence on those hosts.
++        if (host_platform::kHasLZCNT) {
++          if (is_64bit) {
++            as_.Lzcntq(res, src);
++          } else {
++            as_.Lzcntl(res, src);
++          }
++          return res;
++        }
+         // Use BSR (bit scan reverse) to find highest set bit.
+         // CLZ = (regsize - 1) - BSR, or regsize if input is 0.
+         Assembler::Label* nonzero = as_.MakeLabel();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -35272,6 +35272,33 @@
+   }
+   for (int i = 8; i < 16; ++i) {
+     EXPECT_EQ(r[i], 0u) << "upper lane " << i << " not zeroed";
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, ScalarClzPreservesFlagsAndRegisterWidth) {
++  // CMP produces a live predicate across CLZ. Both X and W source/destination
++  // aliases must survive, and W writes must discard the original upper half.
++  const uint64_t values[] = {0, 1, 2, 0xff, 0x80000000ULL, 0xffffffffULL,
++                             0x100000000ULL, 0x8000000000000000ULL, ~uint64_t{0}};
++  for (bool wide : {false, true}) {
++    const uint32_t code[] = {CmpImmX(2, 1), wide ? 0xdac01021u : 0x5ac01021u,
++                             CselX(3, 4, 5, kCondEQ)};
++    for (uint64_t value : values) {
++      for (uint64_t predicate : {0u, 1u}) {
++        state_.cpu.x[1] = value;
++        state_.cpu.x[2] = predicate;
++        state_.cpu.x[4] = 17;
++        state_.cpu.x[5] = 23;
++        ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++        uint64_t bits = wide ? value : static_cast<uint32_t>(value);
++        uint64_t expected = wide ? 64 : 32;
++        for (; bits != 0; bits >>= 1) {
++          --expected;
++        }
++        EXPECT_EQ(state_.cpu.x[1], expected);
++        EXPECT_EQ(state_.cpu.x[3], predicate == 1 ? 17u : 23u);
++      }
++    }
+   }
+ }
+ 

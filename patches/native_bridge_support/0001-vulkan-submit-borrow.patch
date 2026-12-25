@@ -1,0 +1,144 @@
+diff --git a/android_api/libvulkan/proxy/gen_vulkan.go b/android_api/libvulkan/proxy/gen_vulkan.go
+index c2779e9..3979949 100644
+--- a/android_api/libvulkan/proxy/gen_vulkan.go
++++ b/android_api/libvulkan/proxy/gen_vulkan.go
+@@ -2758,6 +2758,10 @@ inline GuestType<const %[1]s*>::GuestType(const %[1]s* const new_value, GuestTyp
+ 				holder = "std::unique_ptr<HostHolderBase> extensions_;\n  "
+ 			}
+ 			holder += name + "* data_ = nullptr;"
++			data_borrow := ""
++			if name == "VkSubmitInfo" && host_arch == cpp_types.X86_64 && guest_arch == cpp_types.Arm64 {
++				data_borrow = "  if (size <= 4) {\n    if (auto* borrowed = TryBorrowVulkanSubmitArray<VkSubmitInfo, GuestType<VkSubmitInfo>, GuestType<VkSemaphore>, GuestType<VkPipelineStageFlags>, GuestType<VkCommandBuffer>>(ToGuestAddr(new_value), size, GetGuestAddrRangeEnd(), BERBERIS_VK_STRUCTURE_TYPE_SUBMIT_INFO)) {\n      return borrowed;\n    }\n  }\n"
++			}
+ 			if isInputCompatible(typе, host_arch, guest_arch) {
+ 				_, err = fmt.Fprintf(w, `class GuestType<const %[1]s*>::HostArrayHolder {
+  public:
+@@ -2808,7 +2812,7 @@ inline const %[1]s* ToHostType(const GuestType<const %[1]s*>& new_value, GuestTy
+ 						makeHolderList("GuestType<%s>::Host%sHolder* %s_holder_ = nullptr;", true, typе, host_arch, guest_arch)...), "\n  "),
+ 					strings.Join(append([]string{"delete[] data_;"},
+ 						makeHolderList("delete[] %[3]s_holder_;", true, typе, host_arch, guest_arch)...), "\n  "),
+-					strings.Join(append([]string{"if (size == 0 || ToGuestAddr(new_value) == kNullGuestAddr) {\n    return nullptr;\n  }\n  holder.size_ = size;\n  if ((holder.data_ = new (std::nothrow) " + name + "[size]) == nullptr) {\n    out_of_memory = true;\n    return nullptr;\n  }"},
++					strings.Join(append([]string{"if (size == 0 || ToGuestAddr(new_value) == kNullGuestAddr) {\n    return nullptr;\n  }\n" + data_borrow + "  holder.size_ = size;\n  if ((holder.data_ = new (std::nothrow) " + name + "[size]) == nullptr) {\n    out_of_memory = true;\n    return nullptr;\n  }"},
+ 						makeHolderList("if ((holder.%[3]s_holder_ = new (std::nothrow) GuestType<%[1]s>::Host%[2]sHolder[size]) == nullptr) {\n    out_of_memory = true;\n    return nullptr;\n  };", true, typе, host_arch, guest_arch)...), "\n  "),
+ 					strings.Join(makeHostInitializerListForArray(initializeConstStruct, name, typе, host_arch, guest_arch), "\n      "))
+ 			}
+diff --git a/android_api/libvulkan/proxy/vulkan_borrow_submit_array.h b/android_api/libvulkan/proxy/vulkan_borrow_submit_array.h
+new file mode 100644
+index 0000000..5167217
+--- /dev/null
++++ b/android_api/libvulkan/proxy/vulkan_borrow_submit_array.h
+@@ -0,0 +1,102 @@
++// Copyright (C) 2026 The Android Open Source Project
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//     http://www.apache.org/licenses/LICENSE-2.0
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#ifndef BERBERIS_VULKAN_BORROW_SUBMIT_ARRAY_H_
++#define BERBERIS_VULKAN_BORROW_SUBMIT_ARRAY_H_
++
++#include <bit>
++#include <cstddef>
++#include <type_traits>
++#include <utility>
++
++#include "berberis/guest_state/guest_addr.h"
++
++namespace berberis {
++
++// The generated ordinary path already passes the semaphore, stage and
++// command-buffer arrays through unchanged. Prove each element's representation
++// as well as every field's representation and offset in VkSubmitInfo itself.
++template <typename H, typename G>
++constexpr bool SubmitMemberLayoutMatches() {
++  return std::is_same_v<H, typename G::Type> &&
++         sizeof(H) == sizeof(G) && alignof(H) == alignof(G) &&
++         std::is_trivially_copyable_v<H> && std::is_trivially_copyable_v<G> &&
++         std::is_standard_layout_v<G>;
++}
++
++template <typename H, typename G, typename GSemaphore, typename GStage, typename GCommand>
++constexpr bool SubmitArrayLayoutMatches() {
++  if constexpr (std::endian::native != std::endian::little ||
++                sizeof(void*) != 8 || sizeof(GuestAddr) != 8 ||
++                !std::is_standard_layout_v<H> || !std::is_standard_layout_v<G> ||
++                !std::is_trivially_copyable_v<H> || !std::is_trivially_copyable_v<G> ||
++                sizeof(H) != sizeof(G) || alignof(H) != alignof(G)) {
++    return false;
++  } else {
++#define BERBERIS_SUBMIT_FIELD_MATCHES(member) \
++    (offsetof(H, member) == offsetof(G, member) && \
++     SubmitMemberLayoutMatches<decltype(std::declval<H>().member), \
++                               decltype(std::declval<G>().member)>())
++    using Semaphore = std::remove_cv_t<std::remove_pointer_t<decltype(std::declval<H>().pWaitSemaphores)>>;
++    using Stage = std::remove_cv_t<std::remove_pointer_t<decltype(std::declval<H>().pWaitDstStageMask)>>;
++    using Command = std::remove_cv_t<std::remove_pointer_t<decltype(std::declval<H>().pCommandBuffers)>>;
++    return BERBERIS_SUBMIT_FIELD_MATCHES(sType) &&
++           BERBERIS_SUBMIT_FIELD_MATCHES(pNext) &&
++           BERBERIS_SUBMIT_FIELD_MATCHES(waitSemaphoreCount) &&
++           BERBERIS_SUBMIT_FIELD_MATCHES(pWaitSemaphores) &&
++           BERBERIS_SUBMIT_FIELD_MATCHES(pWaitDstStageMask) &&
++           BERBERIS_SUBMIT_FIELD_MATCHES(commandBufferCount) &&
++           BERBERIS_SUBMIT_FIELD_MATCHES(pCommandBuffers) &&
++           BERBERIS_SUBMIT_FIELD_MATCHES(signalSemaphoreCount) &&
++           BERBERIS_SUBMIT_FIELD_MATCHES(pSignalSemaphores) &&
++           std::is_same_v<decltype(std::declval<H>().pWaitSemaphores),
++                          decltype(std::declval<H>().pSignalSemaphores)> &&
++           SubmitMemberLayoutMatches<Semaphore, GSemaphore>() &&
++           SubmitMemberLayoutMatches<Stage, GStage>() &&
++           SubmitMemberLayoutMatches<Command, GCommand>();
++#undef BERBERIS_SUBMIT_FIELD_MATCHES
++  }
++}
++
++// Vulkan input memory is required to remain valid and unmodified during a
++// call. This optimization relies on that API contract, exactly like the
++// existing pass-through of compatible Vulkan arrays. An unsynchronized guest
++// modifying pNext after the check violates that contract; zero-copy cannot
++// provide a snapshot against such invalid concurrent mutation.
++template <typename H, typename G, typename GSemaphore, typename GStage, typename GCommand,
++          typename SType>
++const H* TryBorrowVulkanSubmitArray(GuestAddr address, size_t count, GuestAddr limit,
++                                    SType expected_type) {
++  if constexpr (!SubmitArrayLayoutMatches<H, G, GSemaphore, GStage, GCommand>()) {
++    return nullptr;
++  } else {
++    // Bound the scan; use the original allocator/converter for any larger
++    // array or unexpected element. Check the whole top-level range before any
++    // reads, without probing unrelated guest memory.
++    if (count == 0 || count > 4 || address == kNullGuestAddr ||
++        address % alignof(G) != 0 || address >= limit ||
++        count > (limit - address) / sizeof(G)) {
++      return nullptr;
++    }
++    const G* entries = ToHostAddr<const G>(address);
++    for (size_t i = 0; i < count; ++i) {
++      if (static_cast<SType>(entries[i].sType) != expected_type ||
++          ToGuestAddr(entries[i].pNext) != kNullGuestAddr) {
++        return nullptr;
++      }
++    }
++    return ToHostAddr<const H>(address);
++  }
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_VULKAN_BORROW_SUBMIT_ARRAY_H_
+diff --git a/android_api/libvulkan/proxy/vulkan_xml.h b/android_api/libvulkan/proxy/vulkan_xml.h
+index 5706810..972bb16 100644
+--- a/android_api/libvulkan/proxy/vulkan_xml.h
++++ b/android_api/libvulkan/proxy/vulkan_xml.h
+@@ -37,6 +37,7 @@
+ #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
+ 
+ #include "binary_search.h"
++#include "vulkan_borrow_submit_array.h"
+ #endif
+ 
+ // Note: we only need these defines at the end of xvulkan_xml-inl.h and would like to not include it

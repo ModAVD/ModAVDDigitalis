@@ -1,0 +1,128 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1036,6 +1036,29 @@
+                               uint8_t extend_type, uint8_t shift_amount) {
+     if (shift_amount > 4) { Undefined(); return no_register; }
+ 
++    // Fold a scaled, extended index into x86 LEA for ordinary ADD. No
++    // change to ADDS, SUB, SUBS, shift 4, or the unscaled path.
++    const bool use_lea = !is_sub && !set_flags && shift_amount > 0 && shift_amount <= 3;
++    auto add_scaled = [&](Register ext) {
++      Register res = AllocTempReg();
++      if (!success()) return no_register;
++      const Assembler::Operand sum{.base = src1,
++                                   .index = ext,
++                                   .scale = static_cast<Assembler::ScaleFactor>(shift_amount)};
++      if (is_64bit) {
++        as_.Leaq(res, sum);
++      } else {
++        as_.Leal(res, sum);
++      }
++      return res;
++    };
++    // UXTX/SXTX are identities for 64-bit results; the 32-bit form needs
++    // only the low word, so UXTW/SXTW also need no temporary extension.
++    if (use_lea && (extend_type == 0b011 || extend_type == 0b111 ||
++        (!is_64bit && (extend_type == 0b010 || extend_type == 0b110)))) {
++      return add_scaled(src2);
++    }
++
+     // Apply extension to src2 into a temp register.
+     Register ext = AllocTempReg();
+     if (!success()) return no_register;
+@@ -1083,6 +1106,8 @@
+         Undefined();
+         return no_register;
+     }
++
++    if (use_lea) return add_scaled(ext);
+ 
+     // Apply shift.
+     if (shift_amount > 0) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -7525,6 +7525,67 @@
+                         pred == 5 ? CPUState::kFlagZero | CPUState::kFlagCarry
+                                   : CPUState::kFlagNegative);
+               if (rd != 1) EXPECT_EQ(state_.cpu.x[1], value);
++            }
++          }
++        }
++      }
++    }
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, ExtendedIndexAddWidthsAliasesAndNzcv) {
++  // Scaled index ADD and unchanged zero/four shift; SP as the base/destination
++  // and ZR as the second operand have distinct architectural semantics.
++  struct Alias { uint8_t rd, rn, rm; };
++  const Alias aliases[] = {{0, 1, 2}, {1, 1, 2}, {2, 1, 2}, {1, 1, 1},
++                           {0, 31, 2}, {31, 31, 2}, {0, 1, 31}};
++  const uint64_t values[] = {0, 1, ~uint64_t{0}, 0x80, 0x8000, 0x8000'0000ULL,
++                             0x8000'0000'0000'0000ULL, 0x1234'fedc'5678'ba98ULL};
++  for (bool mapping : {false, true}) {
++    for (bool wide : {false, true}) {
++      const uint64_t mask = wide ? ~uint64_t{0} : 0xffff'ffffULL;
++      for (unsigned ext = 0; ext < 8; ++ext) {
++        for (unsigned shift = 0; shift <= 4; ++shift) {
++          for (const Alias& a : aliases) {
++            const uint32_t insn = 0x0b20'0000u | (wide ? 0x8000'0000u : 0u) |
++                (uint32_t(a.rm) << 16) | (ext << 13) | (shift << 10) |
++                (uint32_t(a.rn) << 5) | a.rd;
++            const uint32_t code[] = {CmpImmX(3, 5), insn, CselX(4, 10, 11, kCondEQ)};
++            MachineCode mc;
++            const GuestAddr start = ToGuestAddr(code);
++            auto [success, end] = TryLiteTranslateRegion(
++                start, &mc, {.end_pc = start + sizeof(code), .allow_dispatch = false,
++                             .enable_reg_mapping = mapping});
++            ASSERT_TRUE(success);
++            ASSERT_EQ(end, start + sizeof(code));
++            auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++            for (uint64_t x : values) for (uint64_t y : values) {
++              for (uint64_t pred : {4u, 5u}) {
++                state_.cpu.insn_addr = start;
++                state_.cpu.x[1] = x; state_.cpu.x[2] = y;
++                state_.cpu.x[3] = pred; state_.cpu.x[10] = 11; state_.cpu.x[11] = 22;
++                const uint64_t sp = 0x1234'0000'5678'0000ULL;
++                state_.cpu.sp = sp;
++                const uint64_t lhs = a.rn == 31 ? sp : x;
++                uint64_t rhs = a.rm == 31 ? 0 : (a.rm == a.rn ? x : y);
++                const unsigned bits = 8u << (ext & 3u);
++                if (bits < 64) {
++                  const uint64_t low_mask = (uint64_t{1} << bits) - 1;
++                  rhs &= low_mask;
++                  if (ext >= 4 && ((rhs >> (bits - 1)) & 1)) rhs |= ~low_mask;
++                }
++                const uint64_t want = (lhs + (rhs << shift)) & mask;
++                TestingRunGeneratedCode(&state_, host, end);
++                if (a.rd == 31) EXPECT_EQ(state_.cpu.sp, want);
++                else EXPECT_EQ(state_.cpu.x[a.rd], want);
++                EXPECT_EQ(state_.cpu.x[4], pred == 5 ? 11u : 22u);
++                EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask,
++                          pred == 5 ? CPUState::kFlagZero | CPUState::kFlagCarry
++                                    : CPUState::kFlagNegative);
++                if (a.rd != 31) EXPECT_EQ(state_.cpu.sp, sp);
++                if (a.rd != 1) EXPECT_EQ(state_.cpu.x[1], x);
++                if (a.rd != 2) EXPECT_EQ(state_.cpu.x[2], y);
++              }
+             }
+           }
+         }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc
+@@ -99,6 +99,11 @@
+     if ((insn & 0x1F00'0000) == 0x1000'0000) return true;  // ADR, ADRP
+     if ((insn & 0x3F80'0000) == 0x1100'0000) return true;  // ADD/SUB (immediate)
+     if ((insn & 0x7FE0'0000) == 0x0B00'0000) return ((insn >> 10) & 0x3F) <= 3;  // ADD, LSL #0-3
++    // Match our exact ADD extended-register LEA path; MOVSX/MOVZX/LEA preserve EFLAGS.
++    if ((insn & 0x7FE0'0000) == 0x0B20'0000) {
++      const unsigned shift = (insn >> 10) & 7;
++      return shift > 0 && shift <= 3;
++    }
+     if ((insn & 0xFFA0'0C00) == 0x1E20'0800) {  // FMUL, FADD, FSUB (S, D)
+       const uint32_t opcode = (insn >> 12) & 0xF;
+       return opcode == 0b0000 || opcode == 0b0010 || opcode == 0b0011;

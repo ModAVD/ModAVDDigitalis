@@ -42,11 +42,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        for file in patches/*.patch; do
-          echo "== $file"
-          patch --batch --forward --fuzz=0 -p1 \
-            -d "$DIGITALIS_WORK/aosp/frameworks/libs/binary_translation" < "$file"
-        done
+        python3 -I -B scripts/component.py apply "$DIGITALIS_WORK/aosp"
     - name: Build
       shell: bash
       run: |

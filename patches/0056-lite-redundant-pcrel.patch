@@ -1,0 +1,130 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -107,8 +107,18 @@
+       const int64_t imm =
+           int64_t{static_cast<int32_t>(insn << 8) >> 13} * 4 + (insn >> 29 & 3);
+       const bool is_adrp = insn >> 31;
+       value = is_adrp ? (pc & ~GuestAddr{0xFFF}) + imm * 0x1000 : pc + imm;
++      // Constant pools often rematerialize the same page base between
++      // independent loads (for example, the guest libm polynomial kernels).
++      // An identical non-faulting ADR/ADRP write needs no x86 MOV. Reuse the
++      // existing mapped-register constant proof: it is unavailable for
++      // unmapped registers and for a preloaded in-region loop head.
++      // Consume the original guest PC normally; all accesses and their
++      // precise fault-recovery points remain intact.
++      if (num_insns == 0 && rd != 31 && translator->GetKnownConstant(rd) == value) {
++        return sizeof(uint32_t);
++      }
+     } else if ((insn & 0x3F80'0000) == 0x1100'0000 && rd != 31 && rn != 31) {  // ADD, SUB
+       const auto src = get(rn);
+       if (!src) break;
+       const uint64_t imm = uint64_t{insn >> 10 & 0xFFF} << (insn >> 22 & 1) * 12;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -555,8 +555,68 @@
+             code_size({kAdrpX8, add, MoveWide(true, 3, 8, 1, 3)}));
+ }
+ 
+ // The address of an access needs no mask while its top byte is known to be zero.
++TEST_F(Arm64LiteTranslateRegionTest, RepeatedPcRelativePoolBase) {
++  // Model the guest's independent loads from a coefficient page, using
++  // only owned code and memory. The second ADRP is redundant only because
++  // both instructions name the identical page and X8 has not changed.
++  alignas(4096) static uint8_t page[4096];
++  constexpr uint64_t kFirst = 0x3fd1'2345'6789'abcd;
++  constexpr uint64_t kSecond = 0x3fe1'2345'6789'abcd;
++  memcpy(page + 64, &kFirst, sizeof(kFirst));
++  memcpy(page + 72, &kSecond, sizeof(kSecond));
++  constexpr uint32_t kAdrpX8 = 0x90000008;
++  constexpr uint32_t kLdrD0X8 = 0xfd402100;  // ldr d0, [x8, #64]
++  constexpr uint32_t kLdrD1X8 = 0xfd402501;  // ldr d1, [x8, #72]
++  static const uint32_t repeated[] = {kAdrpX8, kLdrD0X8, kAdrpX8, kLdrD1X8};
++  static const uint32_t nop[] = {kAdrpX8, kLdrD0X8, kNop, kLdrD1X8};
++  const GuestAddr start = ToGuestAddr(page);
++  const GuestAddr end = start + sizeof(repeated);
++  MachineCode optimized;
++  auto [success, stop] = TryLiteTranslateRegion(
++      start, &optimized, {.end_pc = end, .code = repeated, .allow_dispatch = false});
++  ASSERT_TRUE(success);
++  ASSERT_EQ(stop, end);
++  MachineCode expected;
++  auto [success_nop, stop_nop] = TryLiteTranslateRegion(
++      start, &expected, {.end_pc = end, .code = nop, .allow_dispatch = false});
++  ASSERT_TRUE(success_nop);
++  ASSERT_EQ(stop_nop, end);
++  EXPECT_EQ(optimized.install_size(), expected.install_size());
++  state_.cpu.insn_addr = start;
++  auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&optimized));
++  TestingRunGeneratedCode(&state_, host, end);
++  EXPECT_EQ(state_.cpu.insn_addr, end);
++  EXPECT_EQ(state_.cpu.x[8], start);
++  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), kFirst);
++  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[1]), kSecond);
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, PcRelativePoolBaseNotElidedAfterChangeOrCrossingPage) {
++  alignas(4096) static uint8_t pages[8192];
++  constexpr uint32_t kAdrpX8 = 0x90000008;
++  static const uint32_t clobber[] = {kAdrpX8, AddRegX(8, 8, 7), kAdrpX8};
++  static const uint32_t crossing[] = {kAdrpX8, kNop, kAdrpX8};
++  const auto run = [&](GuestAddr start, const uint32_t* code, GuestAddr want) {
++    const GuestAddr end = start + sizeof(clobber);
++    MachineCode machine_code;
++    auto [ok, stop] = TryLiteTranslateRegion(
++        start, &machine_code, {.end_pc = end, .code = code, .allow_dispatch = false});
++    ASSERT_TRUE(ok);
++    ASSERT_EQ(stop, end);
++    state_.cpu.insn_addr = start;
++    state_.cpu.x[7] = 1;  // unknown at translation time: the middle ADD really clobbers X8
++    TestingRunGeneratedCode(&state_,
++        AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code)), end);
++    EXPECT_EQ(state_.cpu.insn_addr, end);
++    EXPECT_EQ(state_.cpu.x[8], want);
++  };
++  const GuestAddr base = ToGuestAddr(pages);
++  run(base, clobber, base);
++  run(base + 4096 - 8, crossing, base + 4096);
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, FoldedConstantsAsAddresses) {
+   alignas(16) static const uint64_t cells[] = {0x1234'5678'9ABC'DEF0, 0xFEDC'BA98'7654'3210};
+   const uint64_t address = ToGuestAddr(cells);
+   const uint32_t code[] = {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+@@ -100,8 +100,32 @@
+   ASSERT_NE(g_recovery_rip, 0u);
+   EXPECT_EQ(state_.cpu.x[2], 2u);
+   EXPECT_EQ(state_.cpu.x[8], 0x30001u);
+   EXPECT_EQ(state_.cpu.x[9], (ToGuestAddr(&code[1]) & ~GuestAddr{0xfff}) + 0x123);
++}
++
++TEST_F(Arm64LiteRecoveryTest, FaultAfterRepeatedPcRelativePoolBase) {
++  // The redundant ADRP cannot delete or replace any memory operation.
++  // On the next LDR fault, the earlier load and identical X8 value are
++  // visible while X2 still has its original contents.
++  alignas(4096) static const uint32_t code[] = {
++      0x90000008,  // adrp x8, .
++      0xf9400061,  // ldr x1, [x3]
++      0x90000008,  // same page base in x8
++      kLdrX2X0,
++  };
++  HostCode host = Translate(code);
++  alignas(8) static const uint64_t cell = 0x1122'3344'5566'7788;
++  state_.cpu.x[0] = kFaultingAddr;
++  state_.cpu.x[2] = 123;
++  state_.cpu.x[3] = ToGuestAddr(&cell);
++  state_.cpu.flags = CPUState::kFlagCarry;
++  RunUntil(host, ToGuestAddr(&code[3]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[1], cell);
++  EXPECT_EQ(state_.cpu.x[2], 123u);
++  EXPECT_EQ(state_.cpu.x[8], ToGuestAddr(code) & ~GuestAddr{0xfff});
++  EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, CPUState::kFlagCarry);
+ }
+ 
+ TEST_F(Arm64LiteRecoveryTest, FaultingLoadsExitWithModifiedRegistersFlushed) {
+   static const uint32_t code[] = {kAddX1X1Imm1, kLdrX2X0, kAddX5X5Imm1, kLdrX4X3};

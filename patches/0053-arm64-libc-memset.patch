@@ -1,0 +1,113 @@
+diff --git a/android_api/digitalis_extra_proxy/arm64_libc_bytes_test.cc b/android_api/digitalis_extra_proxy/arm64_libc_bytes_test.cc
+index fe48fa2..c2ecebb 100644
+--- a/android_api/digitalis_extra_proxy/arm64_libc_bytes_test.cc
++++ b/android_api/digitalis_extra_proxy/arm64_libc_bytes_test.cc
+@@ -158,6 +158,66 @@ TEST(Arm64LibcMemcpy, NeverReadsOrWritesAfterTheLastSixteenBytesOfAPage) {
+   EXPECT_EQ(munmap(m, 4 * page), 0);
+ }
+ 
++
++size_t fill_calls;
++void* FillWitness(void* dst, int value, size_t n) {
++  ++fill_calls;
++  return std::memset(dst, value, n);
++}
++TEST(Arm64LibcMemset, FillsExactRangeAndPreservesReturnAndOtherRegs) {
++  alignas(256) std::array<uint8_t, 128> real{}, expected{};
++  ThreadState state{};
++  for (size_t n : std::array<size_t, 8>{0, 1, 4, 8, 15, 16, 17, 64}) {
++    for (unsigned off = 0; off < 16; ++off) {
++      for (int value : {0, 1, 127, 128, 255, -1, 0x1234, -1025}) {
++        real.fill(0xbc);
++        expected = real;
++        std::memset(expected.data() + off + 1, value, n);
++        state.cpu.x[0] = ToGuestAddr(real.data() + off + 1);
++        state.cpu.x[1] = (UINT64_C(0x12345678) << 32) | static_cast<uint32_t>(value);
++        state.cpu.x[2] = n;
++        state.cpu.x[30] = 0xabcd;
++        errno = EAGAIN;
++        fill_calls = 0;
++        Arm64LibcMemset(AsHostCode(&FillWitness), &state);
++        ASSERT_EQ(errno, EAGAIN);
++        ASSERT_EQ(real, expected);
++        ASSERT_EQ(state.cpu.x[0], ToGuestAddr(real.data() + off + 1));
++        ASSERT_EQ(state.cpu.x[1], (UINT64_C(0x12345678) << 32) | static_cast<uint32_t>(value));
++        ASSERT_EQ(state.cpu.x[2], n);
++        ASSERT_EQ(state.cpu.x[30], 0xabcdu);
++        ASSERT_EQ(fill_calls, n == 16 ? 0u : 1u);
++      }
++    }
++  }
++}
++
++TEST(Arm64LibcMemset, KeepExactPageEndAndOriginalCrossPageBehavior) {
++  const auto page = static_cast<size_t>(getpagesize());
++  void* m = mmap(nullptr, 2 * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  ASSERT_NE(m, MAP_FAILED);
++  auto* front = static_cast<uint8_t*>(m);
++  ASSERT_EQ(mprotect(front, page, PROT_READ | PROT_WRITE), 0);
++  auto* end = front + page - 16;
++  ThreadState state{};
++  const auto fill = [&](uint8_t* dst, int value) {
++    state.cpu.x[0] = ToGuestAddr(dst);
++    state.cpu.x[1] = static_cast<uint32_t>(value);
++    state.cpu.x[2] = 16;
++    fill_calls = 0;
++    Arm64LibcMemset(AsHostCode(&FillWitness), &state);
++    EXPECT_EQ(state.cpu.x[0], ToGuestAddr(dst));
++    EXPECT_EQ(fill_calls, dst == end ? 0u : 1u);
++  };
++  fill(end, 0x5a);
++  EXPECT_EQ(end[15], 0x5au);
++  ASSERT_EQ(mprotect(front + page, page, PROT_READ | PROT_WRITE), 0);
++  fill(end + 1, -1);
++  EXPECT_EQ(end[0], 0x5au);
++  EXPECT_EQ(end[16], 0xffu);
++  EXPECT_EQ(munmap(m, 2 * page), 0);
++}
++
+ }  // namespace
+ }  // namespace berberis
+ #endif
+diff --git a/proxy_loader/include/berberis/proxy_loader/arm64_libc_bytes.h b/proxy_loader/include/berberis/proxy_loader/arm64_libc_bytes.h
+index d5189d8..f981d6c 100644
+--- a/proxy_loader/include/berberis/proxy_loader/arm64_libc_bytes.h
++++ b/proxy_loader/include/berberis/proxy_loader/arm64_libc_bytes.h
+@@ -53,6 +53,22 @@ inline void Arm64LibcMemcpy(HostCode callee, ThreadState* state) {
+   host_memcpy(dst, src, n);
+ }
+ 
++// Keep the established host-registered stub and exact host target for normal
++// lengths. Specialize one 16-byte fill when it stays inside a 4 KiB subpage.
++// As for memcpy, the canonical memset always returns x0 unchanged, so the
++// fallback also needs no register spill merely to copy back the result.
++inline void Arm64LibcMemset(HostCode callee, ThreadState* state) {
++  auto& cpu = state->cpu;
++  void* dst = ToHostAddr<void>(cpu.x[0]);
++  const int value = static_cast<int32_t>(cpu.x[1]);
++  const size_t n = static_cast<size_t>(cpu.x[2]);
++  if (n == 16 && (cpu.x[0] & 4095) <= 4080) {
++    __builtin_memset(dst, value, 16);
++    return;
++  }
++  AsFuncPtr<void* (*)(void*, int, size_t)>(callee)(dst, value, n);
++}
++
+ // bionic int memcmp(const void*, const void*, size_t), ARM64 -> x86_64 LP64.
+ // The upstream generated primary marshaller narrows x2 to unsigned int. Keep
+ // its resolved host target and its usual entry, signal and return machinery;
+diff --git a/proxy_loader/proxy_library_builder.cc b/proxy_loader/proxy_library_builder.cc
+index 99d8ad3..1cb4152 100644
+--- a/proxy_loader/proxy_library_builder.cc
++++ b/proxy_loader/proxy_library_builder.cc
+@@ -346,6 +346,10 @@ void ProxyLibraryBuilder::InterceptSymbol(GuestAddr guest_addr, const char* name
+             MakeTrampolineCallable(guest_addr, false, Arm64LibcMemcpy, thunk, name);
+             return;
+           }
++          if (strcmp(name, "memset") == 0 && thunk == AsHostCode(&std::memset)) {
++            MakeTrampolineCallable(guest_addr, false, Arm64LibcMemset, thunk, name);
++            return;
++          }
+         }
+ #endif
+ #endif  // NATIVE_BRIDGE_GUEST_ARCH_ARM64
