@@ -1,0 +1,194 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc b/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
+index 9d9c6bd7beb6deba4921ef0d693a130539951c3b..0196185a85d0f4bd16af4960da4394cf7777f4df 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
+@@ -54,6 +54,16 @@ Bound AddSmall(Bound a) {
+   return Join(a, {AddressBounds::kCheckedBits, 0});
+ }
+ 
++// Bits below the bound of the mask change. A value that AddSmall took just above
++// its bound may then have all bits set below that, and the next carry goes one
++// bit further: count it. The lowest 12 bits are like adding a small number.
++Bound ChangeBits(Bound value, Bound mask) {
++  const bool may_exceed_bound = value.bits >= AddressBounds::kCheckedBits;
++  return Join(may_exceed_bound && mask.bits > 12 ? MakeBound(value.bits + 1, value.entry_regs)
++                                                 : value,
++              mask);
++}
++
+ void JoinAll(AddressBounds::Registers* registers, const AddressBounds::Registers& others) {
+   for (size_t reg = 0; reg < registers->size(); reg++) {
+     (*registers)[reg] = Join((*registers)[reg], others[reg]);
+@@ -302,7 +312,7 @@ Bound AddressBounds::GetImmResult() const {
+         if ((opc == 0 || opc == 3) && !is_negative) {
+           return mask;
+         }
+-        return JoinSigned(GetSource1(), mask);
++        return JoinSigned(ChangeBits(GetSource1(), mask), {});
+       }
+       break;
+     }
+@@ -312,7 +322,7 @@ Bound AddressBounds::GetImmResult() const {
+         return imm;
+       }
+       if (is_64bit) {
+-        return opc == 0 ? JoinSigned(imm, {}) : Join(imm, at_insn_.back()[insn_ & 31]);
++        return opc == 0 ? JoinSigned(imm, {}) : ChangeBits(at_insn_.back()[insn_ & 31], imm);
+       }
+       break;
+     }
+@@ -323,7 +333,7 @@ Bound AddressBounds::GetImmResult() const {
+       const Bound source = GetSource1();
+       const Bound field = MakeBound(imms >= immr ? imms - immr + 1 : 64 - immr + imms + 1, 0);
+       if (opc == 1) {
+-        return Join(field, at_insn_.back()[insn_ & 31]);
++        return ChangeBits(at_insn_.back()[insn_ & 31], field);
+       }
+       if (field.bits <= kMaxBits) {
+         return opc == 0 ? JoinSigned(field, {}) : field;
+@@ -356,7 +366,8 @@ Bound AddressBounds::GetRegResult() const {
+ 
+   if ((insn_ & 0x1f00'0000) == 0x0a00'0000) {  // logical operations
+     const bool is_inverted = insn_ & (1 << 21);
+-    return is_inverted ? JoinSigned(source1, source2) : Join(source1, source2);
++    const Bound result = Join(ChangeBits(source1, source2), ChangeBits(source2, source1));
++    return is_inverted ? JoinSigned(result, {}) : result;
+   }
+   if ((insn_ & 0x1f20'0000) == 0x0b00'0000) {  // ADD, SUB
+     return Add(source1, source2);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc b/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
+index 645f04f16cd5b1b7f4725af4947565f386b9361a..8e8caee6b586c1ef8d76c9744ad2f8475454ca8a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <algorithm>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
+@@ -103,33 +104,19 @@ class Arm64AddressBoundsTest : public ::testing::Test {
+     return insn.opcode | (bits & insn.random_bits);
+   }
+ 
+-  uint64_t seed_ = 0x5eed;
+-};
+-
+-// Runs random integer instructions in the interpreter and compares every
+-// register with what is said about it.
+-TEST_F(Arm64AddressBoundsTest, ResultsAreInBounds) {
+-  int num_known = 0;
+-  for (int i = 0; i < 20000 && !HasFailure(); i++) {
+-    std::vector<uint32_t> code(8);
+-    for (auto& insn : code) {
+-      insn = GenInt();
+-    }
+-    ThreadState state{};
+-    for (auto& x : state.cpu.x) {
+-      x = Rnd64() >> (16 + Rnd() % 48);
+-    }
+-    state.cpu.sp = Rnd64() >> 17;
+-    state.cpu.insn_addr = ToGuestAddr(code.data());
+-
++  // Runs the instructions in the interpreter and compares every register with what is said about
++  // it. Returns how many instructions had a result with a bound.
++  int CheckBounds(const std::vector<uint32_t>& code, ThreadState* state) {
++    int num_known = 0;
++    state->cpu.insn_addr = ToGuestAddr(code.data());
+     Arena arena;
+     AddressBounds::LoopHeads loop_heads;
+-    AddressBounds bounds(&arena, state.cpu.insn_addr, NoFailedTagChecks, &loop_heads);
++    AddressBounds bounds(&arena, state->cpu.insn_addr, NoFailedTagChecks, &loop_heads);
+     for (uint32_t insn : code) {
+-      const GuestAddr pc = state.cpu.insn_addr;
++      const GuestAddr pc = state->cpu.insn_addr;
+       bounds.StartInsn(pc, insn, /*follows_previous=*/true);
+-      InterpretInsn(&state);
+-      ASSERT_EQ(state.cpu.insn_addr, pc + 4) << Describe(code);
++      InterpretInsn(state);
++      EXPECT_EQ(state->cpu.insn_addr, pc + 4) << Describe(code);
+       bounds.SetReg(insn & 31);
+       for (uint32_t reg = 0; reg <= AddressBounds::kSp; reg++) {
+         const auto bits = bounds.registers()[reg].bits;
+@@ -137,20 +124,74 @@ TEST_F(Arm64AddressBoundsTest, ResultsAreInBounds) {
+         if (bits > AddressBounds::kMaxBits || (reg == AddressBounds::kSp && (insn & 31) == 31)) {
+           continue;
+         }
+-        num_known++;
++        num_known += reg == (insn & 31);
+         const auto value =
+-            static_cast<int64_t>(reg == AddressBounds::kSp ? state.cpu.sp : state.cpu.x[reg]);
+-        // Immediates below 2^12 are not counted.
+-        const int64_t limit = (int64_t{1} << bits) + code.size() * 0x1000;
++            static_cast<int64_t>(reg == AddressBounds::kSp ? state->cpu.sp : state->cpu.x[reg]);
++        // Immediates below 2^12 are not counted. What makes the value larger may do so with them.
++        const int64_t limit =
++            (int64_t{1} << bits) +
++            (code.size() * 0x1000 << std::max(bits - AddressBounds::kCheckedBits, 0));
+         EXPECT_LT(value, limit) << "reg " << reg << Describe(code);
+         EXPECT_GE(value, bits < 32 ? 0 : -limit) << "reg " << reg << Describe(code);
+       }
+-      if ((insn & 31) == 31) {
++      if ((insn & 31) == 31 || HasFailure()) {
+         break;
+       }
+     }
++    return num_known;
++  }
++
++  uint64_t seed_ = 0x5eed;
++};
++
++// Random integer instructions.
++TEST_F(Arm64AddressBoundsTest, ResultsAreInBounds) {
++  int num_known = 0;
++  for (int i = 0; i < 20000 && !HasFailure(); i++) {
++    std::vector<uint32_t> code(8);
++    for (auto& insn : code) {
++      insn = GenInt();
++    }
++    ThreadState state{};
++    for (auto& x : state.cpu.x) {
++      x = Rnd64() >> (16 + Rnd() % 48);
++    }
++    state.cpu.sp = Rnd64() >> 17;
++    num_known += CheckBounds(code, &state);
++  }
++  EXPECT_GT(num_known, 80000);
++}
++
++// Adding a small number can carry into the bit above the bound. A bitwise operation can then set all
++// bits below that one, so that the next carry goes one bit further.
++TEST_F(Arm64AddressBoundsTest, BitwiseOperationsAfterCarry) {
++  // With X0 and X1.
++  static constexpr struct {
++    uint32_t opcode;
++    uint32_t random_bits;
++  } kInsns[] = {
++      {0x92748c00, 0x60000021},  // and, orr, eor, ands with 0x0000fffffffff000
++      {0x92507c00, 0x60000021},  // with 0xffff00000000ffff
++      {0x9274cc00, 0x60000021},  // with 0xfffffffffffff000
++      {0xf2dfffe0, 0x00000001},  // movk 0xffff, lsl 32
++      {0xb3748c00, 0x00000021},  // bfi, 36 bits from bit 12
++      {0x8a000000, 0x60210021},  // logical operations
++      {0x8b000000, 0x40010021},  // add, sub
++  };
++  int num_known = 0;
++  for (int i = 0; i < 5000 && !HasFailure(); i++) {
++    std::vector<uint32_t> code(48);
++    for (auto& insn : code) {
++      const auto& random = kInsns[Rnd() % std::size(kInsns)];
++      insn = Rnd() % 2 ? 0x913ffc00 | (Rnd() & 0x40000021)  // add, sub 4095
++                       : random.opcode | (Rnd() & random.random_bits);
++    }
++    ThreadState state{};
++    state.cpu.x[0] = Rnd64() >> 16;
++    state.cpu.x[1] = Rnd64() >> 16;
++    num_known += CheckBounds(code, &state);
+   }
+-  EXPECT_GT(num_known, 1000000);
++  EXPECT_GT(num_known, 150000);
+ }
+ 
+ // Random regions with loops that load, compute, tag and untag pointers. Every

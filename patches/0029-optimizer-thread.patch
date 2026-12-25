@@ -1,0 +1,1871 @@
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 3c393b588a66a3dc27450789148d696ff35195ee..7c99d6a3aa8f6ee3f4e4f29f0f8aa37b7a82c5e5 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -249,6 +249,15 @@ bool AreMfenceBarriersForced() {
+   return var.get() != nullptr && var.get()[0] == '1';
+ }
+ 
++bool IsOptimizerThreadEnabled() {
++  static const bool enabled = [] {
++    static ConfigStr var("BERBERIS_OPTIMIZER_THREAD", "berberis.optimizer_thread");
++    const char* str = var.get();
++    return str == nullptr || strcmp(str, "0") != 0;
++  }();
++  return enabled;
++}
++
+ uintptr_t GetEntryPointOverride() {
+   static ConfigStr var("BERBERIS_ENTRY_POINT", "berberis.entry_point");
+   static uintptr_t entry_point = ParseAddr(var.get());
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index 897354990b351a11b5dba67d6d27e0f7d74911dc..a98dd8549bf0eee1578609b99852a37d149883f3 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -50,6 +50,10 @@ const char* GetProfilingConfig();
+ // translators). For diagnosis.
+ bool AreMfenceBarriersForced();
+ 
++// Optimize hot regions on a thread of their own instead of the one that runs them. On by default;
++// berberis.optimizer_thread=0 turns it off.
++[[nodiscard]] bool IsOptimizerThreadEnabled();
++
+ uintptr_t GetEntryPointOverride();
+ 
+ enum ConfigFlag {
+diff --git a/base/include/berberis/base/host_signal.h b/base/include/berberis/base/host_signal.h
+index 5bb025eeceffb0b8a7ef1fdb93d7f91eb2da881c..c31ace8e2db1d6e60c7f7d8690f95fd454156eed 100644
+--- a/base/include/berberis/base/host_signal.h
++++ b/base/include/berberis/base/host_signal.h
+@@ -30,6 +30,7 @@ using HostSigset = sigset64_t;
+ using HostStructSigaction = struct sigaction64;
+ 
+ #define HostSigaddset sigaddset64
++#define HostSigdelset sigdelset64
+ #define HostSigfillset sigfillset64
+ #define HostSigaction sigaction64
+ 
+@@ -39,6 +40,7 @@ using HostSigset = sigset_t;
+ using HostStructSigaction = struct sigaction;
+ 
+ #define HostSigaddset sigaddset
++#define HostSigdelset sigdelset
+ #define HostSigfillset sigfillset
+ #define HostSigaction sigaction
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 6dffebcb4260fc6690d8cdbc7948e6f5c281d276..0004187aba8f6992b8200c327970adf16a7df31b 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -3042,9 +3042,9 @@ void HeavyOptimizerFrontend::StoreLoadFence() {
+ 
+ void HeavyOptimizerFrontend::RecordBail(BailReason reason) {
+   const GuestAddr pc = GetInsnAddr();
+-  // The frontend doesn't retain the 32-bit word; read it back from guest memory
++  // The frontend doesn't retain the 32-bit word; read it back from guest code
+   // so the trace line carries the encoding for offline per-opcode bucketing.
+-  const uint32_t insn = *ToHostAddr<const uint32_t>(pc);
++  const uint32_t insn = *static_cast<const uint32_t*>(GetInsnPtr(pc));
+ 
+   g_heavy_bail_stats.by_reason[static_cast<size_t>(reason)].fetch_add(1,
+                                                                       std::memory_order_relaxed);
+@@ -16952,7 +16952,7 @@ std::optional<HeavyOptimizerFrontend::VectorMove> HeavyOptimizerFrontend::FindVe
+   uint32_t written = 0;
+   for (GuestAddr pc = GetInsnAddr(); pc > start_pc_ && GetInsnAddr() - pc < kMaxDistance;) {
+     pc -= 4;
+-    const uint32_t insn = *ToHostAddr<const uint32_t>(pc);
++    const uint32_t insn = *static_cast<const uint32_t*>(GetInsnPtr(pc));
+     const uint8_t dst = insn & 31;
+     const uint8_t src = insn >> 5 & 31;
+     // MOV Vd.16B, Vn.16B is ORR with twice the same source.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 1b0f3d8d6c23886eebcf01790b0cec609d2d485d..cd6c748c3e837e449d80f8897e76cebf2eb558ee 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -105,9 +105,11 @@ class HeavyOptimizerFrontend {
+ 
+   explicit HeavyOptimizerFrontend(x86_64::MachineIR* machine_ir,
+                                   GuestAddr pc,
+-                                  bool assume_untagged_addresses = false)
++                                  bool assume_untagged_addresses = false,
++                                  const void* code = nullptr)
+       : assume_untagged_addresses_(assume_untagged_addresses),
+         start_pc_(pc),
++        code_(static_cast<const uint8_t*>(code ? code : ToHostAddr<const void>(pc))),
+         pc_(pc),
+         success_(true),
+         builder_(machine_ir),
+@@ -129,6 +131,8 @@ class HeavyOptimizerFrontend {
+ 
+   [[nodiscard]] GuestAddr GetInsnAddr() const { return pc_; }
+   void IncrementInsnAddr(uint8_t insn_size) { pc_ += insn_size; }
++  // Where to read the instruction at pc, one of this region.
++  [[nodiscard]] const void* GetInsnPtr(GuestAddr pc) const { return code_ + (pc - start_pc_); }
+ 
+   // Once the region has bailed (success_ == false) the IR-emitting read helpers
+   // must emit NOTHING more: a single guest instruction can call several listener
+@@ -1316,6 +1320,7 @@ class HeavyOptimizerFrontend {
+ 
+   const bool assume_untagged_addresses_;
+   const GuestAddr start_pc_;
++  const uint8_t* const code_;
+   GuestAddr pc_;
+   bool success_;
+   x86_64::MachineIRBuilder builder_;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index c99c5bd43801196dbdec066aab57ac79020a87d7..70d100c2b24ac07210e14fa61ec6612fbda4a784 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -59,7 +59,8 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+                                                         bool* out_has_in_region_backedge) {
+   Arena arena;
+   x86_64::MachineIR machine_ir(&arena);
+-  HeavyOptimizerFrontend frontend(&machine_ir, pc, params.assume_untagged_addresses);
++  HeavyOptimizerFrontend frontend(
++      &machine_ir, pc, params.assume_untagged_addresses, params.code);
+   SemanticsPlayer sem_player(&frontend);
+   Decoder decoder(&sem_player);
+   size_t number_of_instructions = 0;
+@@ -68,12 +69,13 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(GuestAddr pc,
+   while (number_of_instructions != params.max_number_of_instructions &&
+          frontend.GetInsnAddr() < params.end_pc && !frontend.IsRegionEndReached()) {
+     frontend.StartInsn();
+-    auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
++    const void* insn = frontend.GetInsnPtr(frontend.GetInsnAddr());
++    auto size = decoder.Decode(static_cast<const uint16_t*>(insn));
+     if (!frontend.success()) {
+       // Do not increment the insn counter if we could not generate the instruction.
+       break;
+     }
+-    has_fma_single |= IsFmaSingle(*ToHostAddr<const uint32_t>(frontend.GetInsnAddr()));
++    has_fma_single |= IsFmaSingle(*static_cast<const uint32_t*>(insn));
+     frontend.IncrementInsnAddr(size);
+     number_of_instructions++;
+   }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+index ba0b1d843c8c3a7d3c7b3aa24c1d4eab4821adbc..39feaa442541ebfc8a1ed239a029ad985cdc6a72 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -30,6 +30,8 @@ struct HeavyOptimizeParams {
+   // use grows with region length, so cap region size like the riscv64 tier.
+   size_t max_number_of_instructions = 200;
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
++  // The instructions from pc to end_pc, if not to be read from guest memory.
++  const void* code = nullptr;
+   // As in LiteTranslateParams.
+   bool assume_untagged_addresses = false;
+   // Regions that translate in full but have fewer instructions fail, as if the
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 0d5115802f3928a112259dfff2446adfcfae43cf..31d5569fd7ce8f0b7fb7567787a9daae25c6df12 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -86,7 +86,7 @@ uint8_t TryFoldConstants(LiteTranslator* translator, GuestAddr end_pc) {
+ 
+   for (GuestAddr pc = translator->GetInsnAddr(); num_insns < kMaxInsns && pc < end_pc;
+        num_insns++, pc += 4) {
+-    const uint32_t insn = *ToHostAddr<const uint32_t>(pc);
++    const uint32_t insn = *static_cast<const uint32_t*>(translator->GetInsnPtr(pc));
+     const bool is_64bit = insn >> 31;
+     const uint8_t rd = insn & 31, rn = insn >> 5 & 31;
+     uint64_t value;
+@@ -159,7 +159,8 @@ PassResult TranslatePass(GuestAddr start_pc,
+     translator.PrepareNzcv();
+     uint8_t insn_size = TryFoldConstants(&translator, params.end_pc);
+     if (insn_size == 0) {
+-      insn_size = decoder.Decode(ToHostAddr<const uint16_t>(translator.GetInsnAddr()));
++      insn_size = decoder.Decode(
++          static_cast<const uint16_t*>(translator.GetInsnPtr(translator.GetInsnAddr())));
+     }
+     if (!translator.success()) {
+       // JIT break profiling
+@@ -167,7 +168,7 @@ PassResult TranslatePass(GuestAddr start_pc,
+       break_count++;
+       if (break_count <= 20 || break_count % 50000 == 0) {
+         GuestAddr fail_pc = translator.GetInsnAddr();
+-        uint32_t insn = *ToHostAddr<const uint32_t>(fail_pc);
++        uint32_t insn = *static_cast<const uint32_t*>(translator.GetInsnPtr(fail_pc));
+         TRACE_AND_ALOGD("berberis: JIT break #%lu pc=0x%lx insn=0x%08x",
+                         (unsigned long)break_count,
+                         (unsigned long)fail_pc,
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index c03d06c3e77b4ef50d15349ad96e8b43b6b0e95b..df139db9f465503eb6eecb1fb80aad564247a648 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -75,6 +75,12 @@ class LiteTranslator {
+ 
+   void IncrementInsnAddr(uint8_t insn_size) { pc_ += insn_size; }
+ 
++  // Where to read the instruction at pc, which is before params_.end_pc.
++  const void* GetInsnPtr(GuestAddr pc) const {
++    return params_.code ? static_cast<const uint8_t*>(params_.code) + (pc - start_pc_)
++                        : ToHostAddr<const void>(pc);
++  }
++
+   Register GetReg(uint8_t reg) {
+     CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
+     // bail early if already in error state (e.g. from Undefined())
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
+index ea294a99657351be2ee3b961db78e916365491e6..0cd5fd037b01f49c241d244ce6a282dcf3778d62 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_crypto.inc
+@@ -174,7 +174,7 @@
+         as_.Pxor(xd, xn);
+         const uint32_t mix_columns = 0x4E286800u | opcode << 12 | rd << 5 | rd;
+         if (GetInsnAddr() + 8 <= params_.end_pc &&
+-            *ToHostAddr<const uint32_t>(GetInsnAddr() + 4) == mix_columns) {
++            GuestInsnAt(GetInsnAddr() + 4) == mix_columns) {
+           if (opcode == 0b00) {
+             as_.Aesenc(xd, xzero);
+           } else {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc
+index 077f7dcac9c4a2ae91b18c2a456b4aa108f141c4..d7aa15d48f938e15ed18b6c066d7149de1203d59 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc
+@@ -27,7 +27,7 @@
+ 
+   uint32_t GuestInsnAt(GuestAddr pc) const {
+     uint32_t insn;
+-    memcpy(&insn, ToHostAddr<const void>(pc), sizeof(insn));
++    memcpy(&insn, GetInsnPtr(pc), sizeof(insn));
+     return insn;
+   }
+ 
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 00eb86c023695e47fb73086c40204fd4e87e3010..6e98e10904e7c57f1b66df05ac0b987715a7c322 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -29,6 +29,8 @@ namespace berberis {
+ 
+ struct LiteTranslateParams {
+   GuestAddr end_pc = GetGuestAddrRangeEnd();
++  // The instructions from the start to end_pc, if not to be read from guest memory.
++  const void* code = nullptr;
+   bool allow_dispatch = true;
+   bool enable_reg_mapping = true;
+   bool enable_self_profiling = false;
+diff --git a/guest_os_primitives/guest_thread_clone.cc b/guest_os_primitives/guest_thread_clone.cc
+index f3b62774d1e2a972db5918f2d94687ffc65f288e..0e27d581ec1a1bf59011681cd59c010aa1e7d1ac 100644
+--- a/guest_os_primitives/guest_thread_clone.cc
++++ b/guest_os_primitives/guest_thread_clone.cc
+@@ -39,6 +39,9 @@
+ #include "berberis/runtime/execute_guest.h"
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/code_pool.h"
++// region digitalis
++#include "berberis/runtime_primitives/optimizer_thread.h"
++// endregion
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+ #include "guest_signal_action.h"
+@@ -185,12 +188,17 @@ pid_t CloneGuestThread(GuestThread* thread,
+     const bool lock = !(flags & CLONE_VFORK);
+     auto* thread_map = GuestThreadMap::GetInstance();
+     auto* cache = TranslationCache::GetInstance();
++    auto* optimizer_thread = OptimizerThread::GetInstance();
+     if (lock) {
++      optimizer_thread->PauseForFork();
+       GuestMapShadow::GetInstance()->LockForFork();
+       LockSignalActionsForFork();
+       thread_map->LockForFork();
+       cache->LockForFork();
+       LockAllCodePoolsForFork();
++    } else {
++      // The child must not get a copy of a lock that a thread it does not know of holds.
++      optimizer_thread->Stop();
+     }
+     long pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
+     if (lock) {
+@@ -199,6 +207,9 @@ pid_t CloneGuestThread(GuestThread* thread,
+       thread_map->UnlockAfterFork();
+       UnlockSignalActionsAfterFork();
+       GuestMapShadow::GetInstance()->UnlockAfterFork();
++      if (pid != 0) {
++        optimizer_thread->ResumeAfterFork();
++      }
+     }
+     // endregion
+     if (pid == 0) {
+diff --git a/guest_os_primitives/guest_thread_manager.cc b/guest_os_primitives/guest_thread_manager.cc
+index ac3721f303a06600115b13b8a0930aa5f0682e20..1d72ddc7e7686b73fbd2f0cef22c65de90057213 100644
+--- a/guest_os_primitives/guest_thread_manager.cc
++++ b/guest_os_primitives/guest_thread_manager.cc
+@@ -25,6 +25,7 @@
+ #include <cstddef>  // size_t
+ 
+ #include "berberis/base/checks.h"
++#include "berberis/base/macros.h"  // UNUSED
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"
+@@ -33,6 +34,9 @@
+ // endregion
+ #include "berberis/instrument/guest_thread.h"
+ #include "berberis/runtime_primitives/code_pool.h"  // ResetAllExecRegions
++// region digitalis
++#include "berberis/runtime_primitives/optimizer_thread.h"
++// endregion
+ #include "guest_thread_manager_impl.h"
+ #include "guest_thread_map.h"
+ #include "scoped_signal_blocker.h"
+@@ -64,6 +68,7 @@ void SetCurrentThread(GuestThread* thread) {
+ void ForgetCurrentThread() {
+   g_host_tls_sharers.store(0, std::memory_order_relaxed);
+   g_current_thread = nullptr;
++  OptimizerThread::GetInstance()->ResetAfterFork();
+ }
+ 
+ void GuestThreadDtor(void* arg) {
+@@ -99,7 +104,12 @@ void InitGuestThreadManager() {
+   // Here we don't need pthread_once, which is not reentrant due to spinlocks.
+   CHECK_EQ(0, pthread_key_create(&g_guest_thread_key, GuestThreadDtor));
+   // region digitalis
+-  CHECK_EQ(0, pthread_atfork(nullptr, nullptr, ForgetCurrentThread));
++  // Creates the instance: the child of a vfork must not do it.
++  UNUSED(OptimizerThread::GetInstance());
++  CHECK_EQ(0,
++           pthread_atfork([] { OptimizerThread::GetInstance()->PauseForFork(); },
++                          [] { OptimizerThread::GetInstance()->ResumeAfterFork(); },
++                          ForgetCurrentThread));
+   // endregion
+ }
+ 
+@@ -163,6 +173,9 @@ void ResetCurrentGuestThreadAfterFork(GuestThread* thread) {
+   CHECK_NE(gettid(), -1);
+ #endif
+   ResetAllExecRegions();
++  // region digitalis
++  OptimizerThread::GetInstance()->ResetAfterFork();
++  // endregion
+ }
+ 
+ bool GetGuestThreadAttr(pid_t tid,
+diff --git a/kernel_api/sys_prctl_emulation.cc b/kernel_api/sys_prctl_emulation.cc
+index 84e6001043987109c412163980649017b54056a3..979140682287a2ab6b4760522827fdf9901c878e 100644
+--- a/kernel_api/sys_prctl_emulation.cc
++++ b/kernel_api/sys_prctl_emulation.cc
+@@ -27,6 +27,9 @@
+ 
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/syscall_numbers.h"
++// region digitalis
++#include "berberis/runtime_primitives/optimizer_thread.h"
++// endregion
+ 
+ namespace berberis {
+ 
+@@ -52,6 +55,9 @@ int PrctlForGuest(int option,
+       }
+       filter.k = host_nr;
+     }
++    // region digitalis
++    OptimizerThread::GetInstance()->Disable();
++    // endregion
+   }
+ 
+   return prctl(option, arg2, arg3, arg4, arg5);
+diff --git a/runtime/arm64/execute_guest_test.cc b/runtime/arm64/execute_guest_test.cc
+index 763bf365000cc9e6a2da824704f9762c31704058..7edf345b2ebf2517a313b598c1514f0abee91320 100644
+--- a/runtime/arm64/execute_guest_test.cc
++++ b/runtime/arm64/execute_guest_test.cc
+@@ -18,16 +18,25 @@
+ 
+ #include "berberis/runtime/execute_guest.h"
+ 
++#include <sched.h>
++#include <signal.h>
++#include <sys/mman.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
+ #include <array>
+ #include <atomic>
+ #include <bit>
+ #include <chrono>
+ #include <cstdint>
+ #include <iterator>
++#include <mutex>
+ #include <thread>
+ 
+ #include "berberis/base/config.h"
++#include "berberis/base/fd.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
++#include "berberis/guest_os_primitives/guest_thread.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+@@ -35,6 +44,7 @@
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
++#include "berberis/runtime_primitives/optimizer_thread.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+ namespace berberis {
+@@ -172,6 +182,7 @@ TEST(Arm64ExecuteGuest, IcIvauKeepsState) {
+     }
+     EXPECT_EQ(cpu_state.x[16], 16001u);
+     EXPECT_EQ(std::bit_cast<double>(static_cast<uint64_t>(cpu_state.v[0])), 2.0 * loops);
++    OptimizerThread::GetInstance()->WaitUntilIdleForTesting();
+     GuestCodeEntry* entry = cache->LookupGuestCodeEntryUnsafeForTesting(ToGuestAddr(code));
+     ASSERT_NE(entry, nullptr);
+     EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kLiteTranslated);
+@@ -366,6 +377,291 @@ TEST(Arm64ExecuteGuest, GearUpWhileOtherThreadsRunAndInvalidate) {
+   shadow->ClearExecutable(ToGuestAddr(callees), sizeof(callees));
+ }
+ 
++// Calls x10 functions of 32 bytes, starting at x9, x0 times.
++alignas(16) constexpr uint32_t kCallFunctions[] = {
++    0xaa0903ec,  // loop: mov x12, x9
++    0xaa0a03ed,  // mov x13, x10
++    0xd63f0180,  // next: blr x12
++    0x9100818c,  // add x12, x12, #32
++    0xf10005ad,  // subs x13, x13, #1
++    0x54ffffa1,  // b.ne next
++    0xf1000400,  // subs x0, x0, #1
++    0x54ffff21,  // b.ne loop
++    0xd503201f,  // nop
++};
++
++void WriteFunctions(uint32_t* code, size_t num) {
++  for (size_t i = 0; i < num * 8; i++) {
++    code[i] = i % 8 == 7 ? 0xd65f03c0 : 0x91000421;  // ret : add x1, x1, #1
++  }
++}
++
++void CallFunctions(uint32_t* code, size_t num, uint64_t loops) {
++  auto& cpu_state = GetCurrentGuestThread()->state()->cpu;
++  cpu_state.x[0] = loops;
++  cpu_state.x[1] = 0;
++  cpu_state.x[9] = ToGuestAddr(code);
++  cpu_state.x[10] = num;
++  RunToLastInsn(kCallFunctions, sizeof(kCallFunctions));
++  EXPECT_EQ(cpu_state.x[1], loops * num * 7);
++}
++
++// Guest code may disappear while OptimizerThread still has to optimize it. Here it is also right
++// before a page that is mapped, but behind the end of the file.
++TEST(Arm64ExecuteGuest, UnmapCodeBeingOptimized) {
++  constexpr size_t kFunctions = 16;
++  InitBerberis();
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++  const size_t page_size = config::kGuestPageSize;
++  for (int i = 0; i < 100; i++) {
++    int fd = CreateMemfdOrDie("code");
++    ASSERT_EQ(ftruncate(fd, page_size), 0);
++    void* ptr = mmap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    ASSERT_NE(ptr, MAP_FAILED);
++    close(fd);
++    auto* code = static_cast<uint32_t*>(ptr) + page_size / 4 - kFunctions * 8;
++    WriteFunctions(code, kFunctions);
++    shadow->SetExecutable(ToGuestAddr(ptr), 2 * page_size);
++    CallFunctions(code, kFunctions, config::kGearSwitchThreshold + 2 + i % 3);
++    if (i % 10 == 0) {
++      OptimizerThread::GetInstance()->WaitUntilIdleForTesting();
++      auto* entry = TranslationCache::GetInstance()->LookupGuestCodeEntryUnsafeForTesting(
++          ToGuestAddr(code + (kFunctions - 1) * 8));
++      ASSERT_NE(entry, nullptr);
++      EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kHeavyOptimized);
++      EXPECT_EQ(entry->guest_size, 32u);
++    }
++    shadow->ClearExecutable(ToGuestAddr(ptr), 2 * page_size);
++    munmap(ptr, 2 * page_size);
++  }
++  shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++}
++
++// A function that gets hot near the end of a page does not need the next one, which another thread
++// may unmap at any time.
++TEST(Arm64ExecuteGuest, GearUpNextToChangingPage) {
++  constexpr size_t kFunctions = 16;
++  InitBerberis();
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++  const size_t page_size = config::kGuestPageSize;
++  void* ptr = mmap(
++      nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  ASSERT_NE(ptr, MAP_FAILED);
++  uint8_t* next_page = static_cast<uint8_t*>(ptr) + page_size;
++  auto* code = reinterpret_cast<uint32_t*>(next_page) - kFunctions * 8;
++  WriteFunctions(code, kFunctions);
++  shadow->SetExecutable(ToGuestAddr(ptr), page_size);
++  std::atomic<bool> stop = false;
++  std::thread other([&] {
++    while (!stop) {
++      // As for mprotect by the guest.
++      mprotect(next_page, page_size, PROT_READ | PROT_WRITE);
++      shadow->SetExecutable(ToGuestAddr(next_page), page_size);
++      std::this_thread::yield();
++      shadow->ClearExecutable(ToGuestAddr(next_page), page_size);
++      mprotect(next_page, page_size, PROT_NONE);
++    }
++  });
++  for (int i = 0; i < 1000; i++) {
++    CallFunctions(code, kFunctions, config::kGearSwitchThreshold + 5);
++    InvalidateGuestRange(ToGuestAddr(code), ToGuestAddr(next_page));
++  }
++  stop = true;
++  other.join();
++  shadow->ClearExecutable(ToGuestAddr(ptr), 2 * page_size);
++  munmap(ptr, 2 * page_size);
++  shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++}
++
++// The child gets a copy of all locks and only one thread. Its parent waits for it.
++TEST(Arm64ExecuteGuest, VforkWhileOptimizing) {
++  constexpr size_t kFunctions = 256;
++  alignas(16) static uint32_t code[kFunctions * 8], other_code[8];
++  WriteFunctions(code, kFunctions);
++  WriteFunctions(other_code, 1);
++  InitBerberis();
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++  shadow->SetExecutable(ToGuestAddr(code), sizeof(code));
++  shadow->SetExecutable(ToGuestAddr(other_code), sizeof(other_code));
++  for (int i = 0; i < 50; i++) {
++    CallFunctions(code, kFunctions, config::kGearSwitchThreshold + 1 + i % 5);
++    pid_t pid = CloneGuestThread(GetCurrentGuestThread(), CLONE_VFORK | SIGCHLD, 0, 0, 0, 0);
++    ASSERT_NE(pid, -1);
++    if (pid == 0) {
++      signal(SIGALRM, SIG_DFL);
++      alarm(5);
++      CallFunctions(other_code, 1, 1);
++      CallFunctions(code, kFunctions, 1);
++      _exit(::testing::Test::HasFailure() ? 1 : 0);
++    }
++    int status;
++    ASSERT_EQ(waitpid(pid, &status, 0), pid);
++    ASSERT_EQ(status, 0) << i;
++    InvalidateGuestRange(ToGuestAddr(code), ToGuestAddr(code) + sizeof(code));
++  }
++  shadow->ClearExecutable(ToGuestAddr(other_code), sizeof(other_code));
++  shadow->ClearExecutable(ToGuestAddr(code), sizeof(code));
++  shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++}
++
++// Such a clone only returns when the child has ended. Other threads go on meanwhile.
++TEST(Arm64ExecuteGuest, OptimizesDuringVfork) {
++  constexpr size_t kFunctions = 16;
++  alignas(16) static uint32_t code[kFunctions * 8];
++  WriteFunctions(code, kFunctions);
++  InitBerberis();
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++  shadow->SetExecutable(ToGuestAddr(code), sizeof(code));
++  std::atomic<int> rounds = 0;
++  std::atomic<bool> stop = false;
++  std::thread other([&] {
++    for (; !stop; rounds++) {
++      CallFunctions(code, kFunctions, config::kGearSwitchThreshold + 5);
++      InvalidateGuestRange(ToGuestAddr(code), ToGuestAddr(code) + sizeof(code));
++      CallFunctions(code, kFunctions, 10);
++    }
++  });
++  while (rounds < 10) {
++    std::this_thread::yield();
++  }
++  int rounds_before = rounds;
++  pid_t pid = CloneGuestThread(GetCurrentGuestThread(), CLONE_VFORK | SIGCHLD, 0, 0, 0, 0);
++  ASSERT_NE(pid, -1);
++  if (pid == 0) {
++    usleep(300'000);
++    _exit(0);
++  }
++  EXPECT_GT(rounds, rounds_before + 10);
++  stop = true;
++  other.join();
++  int status;
++  ASSERT_EQ(waitpid(pid, &status, 0), pid);
++  EXPECT_EQ(status, 0);
++  shadow->ClearExecutable(ToGuestAddr(code), sizeof(code));
++  shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++}
++
++// OptimizerThread has a copy of the first part only, also when it falls back to the lite tier.
++TEST(Arm64ExecuteGuest, GearUpLongRegion) {
++  constexpr size_t kInsns = 400;
++  alignas(16) static uint32_t code[kInsns + 3];
++  code[0] = 0xd51b4202;  // msr nzcv, x2  (not optimized)
++  for (size_t i = 1; i <= kInsns; i++) {
++    code[i] = 0x91000421;  // add x1, x1, #1
++  }
++  code[kInsns + 1] = 0xd65f03c0;  // ret
++  InitBerberis();
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++  shadow->SetExecutable(ToGuestAddr(code), sizeof(code));
++  auto& cpu_state = GetCurrentGuestThread()->state()->cpu;
++  for (uint64_t loops : {uint64_t{3} * config::kGearSwitchThreshold, uint64_t{10}}) {
++    cpu_state.x[0] = loops;
++    cpu_state.x[1] = 0;
++    cpu_state.x[2] = 0;
++    cpu_state.x[9] = ToGuestAddr(code);
++    cpu_state.x[10] = 1;
++    RunToLastInsn(kCallFunctions, sizeof(kCallFunctions));
++    EXPECT_EQ(cpu_state.x[1], loops * kInsns);
++    OptimizerThread::GetInstance()->WaitUntilIdleForTesting();
++  }
++  auto* entry =
++      TranslationCache::GetInstance()->LookupGuestCodeEntryUnsafeForTesting(ToGuestAddr(code));
++  ASSERT_NE(entry, nullptr);
++  EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kLiteTranslated);
++  EXPECT_EQ(entry->guest_size, OptimizerThread::kMaxCodeSize);
++  shadow->ClearExecutable(ToGuestAddr(code), sizeof(code));
++  shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++}
++
++// The thread holds no lock while the guest forks.
++TEST(Arm64ExecuteGuest, ForkPausesOptimizerThread) {
++  static std::mutex mutex;
++  alignas(16) static const uint32_t code[] = {0xd65f03c0};  // ret
++  InitBerberis();
++  auto* shadow = GuestMapShadow::GetInstance();
++  auto* cache = TranslationCache::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(code), sizeof(code));
++  for (int i = 0; i < 10; i++) {
++    GuestCodeEntry* entry = cache->AddAndLockForTranslation(ToGuestAddr(code), 0);
++    ASSERT_NE(entry, nullptr);
++    cache->SetTranslatedAndUnlock(ToGuestAddr(code),
++                                  entry,
++                                  sizeof(code),
++                                  GuestCodeEntry::Kind::kLiteTranslated,
++                                  {kEntryInterpret, 0});
++    static std::atomic<bool> is_locked;
++    is_locked = false;
++    ASSERT_TRUE(OptimizerThread::GetInstance()->Add(
++        ToGuestAddr(code),
++        {.get_code_size = [](GuestAddr) { return sizeof(code); },
++         .optimize =
++             [](const OptimizerThread::Region& region) {
++               std::lock_guard<std::mutex> lock(mutex);
++               is_locked = true;
++               std::this_thread::sleep_for(std::chrono::milliseconds(5));
++               TranslationCache::GetInstance()->SetTranslatedAndUnlock(
++                   region.pc,
++                   region.entry,
++                   region.code_size,
++                   GuestCodeEntry::Kind::kHeavyOptimized,
++                   {kEntryInterpret, 0});
++             }}));
++    while (!is_locked) {
++      std::this_thread::yield();
++    }
++    pid_t pid = CloneGuestThread(GetCurrentGuestThread(), SIGCHLD, 0, 0, 0, 0);
++    ASSERT_NE(pid, -1);
++    if (pid == 0) {
++      _exit(mutex.try_lock() ? 0 : 1);
++    }
++    int status;
++    ASSERT_EQ(waitpid(pid, &status, 0), pid);
++    ASSERT_EQ(status, 0);
++    cache->InvalidateGuestRange(ToGuestAddr(code), ToGuestAddr(code) + sizeof(code));
++  }
++  shadow->ClearExecutable(ToGuestAddr(code), sizeof(code));
++}
++
++// The child has no OptimizerThread, but copies of its work and of all locks.
++TEST(Arm64ExecuteGuest, ForkWhileOptimizing) {
++  constexpr size_t kFunctions = 64;
++  alignas(16) static uint32_t code[kFunctions * 8];
++  WriteFunctions(code, kFunctions);
++  InitBerberis();
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++  for (int i = 0; i < 50; i++) {
++    shadow->SetExecutable(ToGuestAddr(code), sizeof(code));
++    CallFunctions(code, kFunctions, config::kGearSwitchThreshold + 2);
++    pid_t pid = CloneGuestThread(GetCurrentGuestThread(), SIGCHLD, 0, 0, 0, 0);
++    ASSERT_NE(pid, -1);
++    if (pid == 0) {
++      CallFunctions(code, kFunctions, 3 * config::kGearSwitchThreshold);
++      OptimizerThread::GetInstance()->WaitUntilIdleForTesting();
++      auto* entry =
++          TranslationCache::GetInstance()->LookupGuestCodeEntryUnsafeForTesting(ToGuestAddr(code));
++      const bool ok = !::testing::Test::HasFailure() && entry &&
++                      entry->kind == GuestCodeEntry::Kind::kHeavyOptimized;
++      _exit(ok ? 0 : 1);
++    }
++    int status = -1;
++    for (int ms = 0; waitpid(pid, &status, WNOHANG) == 0; ms++) {
++      if (ms == 5000) {
++        kill(pid, SIGKILL);
++      }
++      usleep(1000);
++    }
++    ASSERT_EQ(status, 0) << i;
++    shadow->ClearExecutable(ToGuestAddr(code), sizeof(code));
++  }
++  shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 258af362b049d6bf4d2e6b6efc076a54ab0e2811..1f5101927c5b6ff650f483343d54948ed3624fc7 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -35,6 +35,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/optimizer_thread.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+ namespace berberis {
+@@ -121,7 +122,9 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+     LiteTranslateParams params = LiteTranslateParams()) {
+   MachineCode machine_code;
+ 
+-  params.end_pc = pc + GetExecutableRegionSize(pc);
++  if (!params.code) {
++    params.end_pc = pc + GetExecutableRegionSize(pc);
++  }
+   // enable direct dispatch
+   // JIT is stable (16 breaks total, all register pressure). Enable direct
+   // dispatch so regions chain directly through the translation cache instead
+@@ -216,14 +219,18 @@ size_t GetGearUpMinInsns() {
+ // a region under the gear-up minimum, this returns {false, ...} and the caller
+ // re-lite-translates the whole region without self-profiling, so the region
+ // settles on the lite tier instead of re-attempting gear-up every threshold.
++// The region is read from the code_size bytes at code, if given.
+ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndInstallRegion(
+-    GuestAddr pc) {
++    GuestAddr pc,
++    const void* code = nullptr,
++    size_t code_size = 0) {
+   MachineCode machine_code;
+   bool has_in_region_backedge = false;
+   auto [stop_pc, success, number_of_instructions] =
+       HeavyOptimizeRegion(pc,
+                           &machine_code,
+-                          {.end_pc = pc + GetExecutableRegionSize(pc),
++                          {.end_pc = pc + (code ? code_size : GetExecutableRegionSize(pc)),
++                           .code = code,
+                            .min_number_of_instructions = GetGearUpMinInsns(),
+                            .min_number_of_instructions_with_fma_single = kGearUpMinInsnsWithFmaSingle,
+                            .skip_bailed_without_backedge = true},
+@@ -250,6 +257,12 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+   // endregion
+ }
+ 
++template <TranslationGear kGear>
++void TranslateLockedRegion(GuestAddr pc,
++                           GuestCodeEntry* entry,
++                           const void* code = nullptr,
++                           size_t code_size = 0);
++
+ template <TranslationGear kGear = TranslationGear::kFirst>
+ void TranslateRegion(GuestAddr pc) {
+   TranslationCache* cache = TranslationCache::GetInstance();
+@@ -271,10 +284,19 @@ void TranslateRegion(GuestAddr pc) {
+     cache->SetTranslatedAndUnlock(pc, entry, first_insn_size, kSpecialHandler, {kEntryNoExec, 0});
+     return;
+   }
++  TranslateLockedRegion<kGear>(pc, entry);
++}
+ 
++template <TranslationGear kGear>
++void TranslateLockedRegion(GuestAddr pc,
++                           GuestCodeEntry* entry,
++                           const void* code,
++                           size_t code_size) {
++  TranslationCache* cache = TranslationCache::GetInstance();
++  constexpr size_t kInsnSize = 4;
+   bool success = false;
+   HostCodePiece host_code_piece{kEntryInterpret, 0};
+-  size_t size = first_insn_size;
++  size_t size = kInsnSize;
+   GuestCodeEntry::Kind kind = kInterpreted;
+ 
+   if (g_translation_mode == TranslationMode::kInterpretOnly) {
+@@ -287,12 +309,17 @@ void TranslateRegion(GuestAddr pc) {
+     // Hot region gearing up: try the optimizing tier; if the heavy frontend
+     // bails on an instruction it does not yet handle, re-lite so the hot region
+     // stays JIT-compiled; only then interpret.
+-    std::tie(success, host_code_piece, size, kind) = HeavyOptimizeAndInstallRegion(pc);
++    std::tie(success, host_code_piece, size, kind) =
++        HeavyOptimizeAndInstallRegion(pc, code, code_size);
+     if (!success) {
+       // The region is hot and settles on the lite tier for good (no
+       // self-profiling), so let a loop back to its start run in-region.
+       LiteTranslateParams params;
+       params.allow_in_region_loops = true;
++      if (code) {
++        params.code = code;
++        params.end_pc = pc + code_size;
++      }
+       std::tie(success, host_code_piece, size, kind) =
+           TryLiteTranslateAndInstallRegion(pc, params);
+     }
+@@ -311,7 +338,7 @@ void TranslateRegion(GuestAddr pc) {
+ 
+   if (!success) {
+     host_code_piece = {kEntryInterpret, 0};
+-    size = first_insn_size;
++    size = kInsnSize;
+     kind = kInterpreted;
+   }
+   cache->SetTranslatedAndUnlock(pc, entry, size, kind, host_code_piece);
+@@ -347,6 +374,19 @@ GuestAddr GetInsnPc(GuestAddr pc) {
+   return pc & ~GuestAddr{3};
+ }
+ 
++constexpr OptimizerThread::Callbacks kOptimizerCallbacks{
++    .get_code_size = [](GuestAddr pc) -> size_t {
++      auto [is_exec, size] = GuestMapShadow::GetInstance()->GetExecutableRegionSize(
++          pc, OptimizerThread::kMaxCodeSize);
++      return is_exec ? size : 0;
++    },
++    .optimize =
++        [](const OptimizerThread::Region& region) {
++          TranslateLockedRegion<TranslationGear::kSecond>(
++              region.pc, region.entry, region.code, region.code_size);
++        },
++};
++
+ // ATTENTION: This symbol gets called directly, without PLT. To keep text
+ // sharable we should prevent preemption of this symbol, so do not export it!
+ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleNotTranslated(
+@@ -410,7 +450,11 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   // Only reachable in two-gear mode: the hotness counter is only emitted when
+   // self-profiling is enabled, which the default (single-gear) mode never does.
+   CHECK(g_translation_mode == TranslationMode::kTwoGear);
+-  TranslateRegion<TranslationGear::kSecond>(GetInsnPc(state->cpu.insn_addr));
++  const GuestAddr pc = GetInsnPc(state->cpu.insn_addr);
++  if (!IsOptimizerThreadEnabled() ||
++      !OptimizerThread::GetInstance()->Add(pc, kOptimizerCallbacks)) {
++    TranslateRegion<TranslationGear::kSecond>(pc);
++  }
+ }
+ 
+ }  // namespace berberis
+diff --git a/runtime/arm64/translator_x86_64_test.cc b/runtime/arm64/translator_x86_64_test.cc
+index a02b2db7b7575b1bcc22e7d00d042677712d210e..97ad563d59775d4803c2167a1c81e1182369ae63 100644
+--- a/runtime/arm64/translator_x86_64_test.cc
++++ b/runtime/arm64/translator_x86_64_test.cc
+@@ -17,6 +17,7 @@
+ #include "gtest/gtest.h"
+ 
+ #include <fcntl.h>
++#include <sys/mman.h>
+ #include <unistd.h>
+ 
+ #include <cstddef>
+@@ -25,6 +26,7 @@
+ #include <memory>
+ #include <tuple>
+ 
++#include "berberis/base/config.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+@@ -47,7 +49,9 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+     GuestAddr pc,
+     LiteTranslateParams params = LiteTranslateParams());
+ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndInstallRegion(
+-    GuestAddr pc);
++    GuestAddr pc,
++    const void* code = nullptr,
++    size_t code_size = 0);
+ 
+ namespace {
+ 
+@@ -154,6 +158,35 @@ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeUnsupportedRegion) {
+   EXPECT_EQ(guest_size, 0U);
+ }
+ 
++// OptimizerThread passes a copy of the code, since the guest may unmap it at any time. Neither tier
++// may look at the original.
++TEST_F(Arm64RuntimeTranslator, TranslatesFromCopyOfUnreadableCode) {
++  static const uint32_t code[] = {
++      0xd2800220,  // movz x0, #0x11
++      0xf2a00440,  // movk x0, #0x22, lsl #16
++      0x90000001,  // adrp x1, .
++      0x91004021,  // add x1, x1, #16
++      0xf9400002,  // ldr x2, [x0]
++      0xf9400443,  // ldr x3, [x2, #8]
++      0xf100047f,  // cmp x3, #1
++      0x54ffff80,  // b.eq .-16
++      0xd65f03c0,  // ret
++  };
++  const size_t size = config::kGuestPageSize;
++  void* ptr = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  ASSERT_NE(ptr, MAP_FAILED);
++  const GuestAddr pc = ToGuestAddr(ptr);
++
++  auto lite = TryLiteTranslateAndInstallRegion(pc, {.end_pc = pc + sizeof(code), .code = code});
++  EXPECT_TRUE(std::get<bool>(lite));
++  EXPECT_EQ(std::get<size_t>(lite), sizeof(code) - 4);  // up to the branch
++  auto heavy = HeavyOptimizeAndInstallRegion(pc, code, sizeof(code));
++  EXPECT_TRUE(std::get<bool>(heavy));
++  EXPECT_EQ(std::get<size_t>(heavy), sizeof(code));
++
++  munmap(ptr, size);
++}
++
+ // Small regions gear up too (kDefaultGearUpMinInsns). See
+ // Arm64HeavyOptimizerFrontendTest.DeclinedRegionGeneratesNoCode for a minimum.
+ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeSmallSupportedRegion) {
+diff --git a/runtime/berberis.cc b/runtime/berberis.cc
+index 9897e2bdd352d8a9be5045974f30d125532dee89..8a4536f689424fb8a042f550196232abf3218464 100644
+--- a/runtime/berberis.cc
++++ b/runtime/berberis.cc
+@@ -24,6 +24,9 @@
+ #include "berberis/runtime/init_guest_arch.h"
+ #include "berberis/translator/translator.h"
+ #include "berberis/runtime_primitives/guest_function_wrapper_impl.h"
++// region digitalis
++#include "berberis/runtime_primitives/optimizer_thread.h"
++// endregion
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+ namespace berberis {
+@@ -66,6 +69,9 @@ void InitBerberis() {
+ }
+ 
+ void PreZygoteForkUnsafe() {
++  // region digitalis
++  OptimizerThread::GetInstance()->Stop();
++  // endregion
+   TranslationCache::GetInstance()->PreZygoteForkUnsafe();
+ }
+ 
+diff --git a/runtime/execute_guest.cc b/runtime/execute_guest.cc
+index 437e503007cbc4d14643b7c17590c698768032ef..60b57de832e40606bcab3eda6a3abac054f66c81 100644
+--- a/runtime/execute_guest.cc
++++ b/runtime/execute_guest.cc
+@@ -23,6 +23,9 @@
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state_opaque.h"
+ #include "berberis/runtime_library/runtime_library.h"
++// region digitalis
++#include "berberis/runtime_primitives/optimizer_thread.h"
++// endregion
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
+ namespace berberis {
+@@ -54,6 +57,12 @@ void ExecuteGuest(ThreadState* state) {
+       // Set by the cache for slots which depend on more than the slot's address.
+       code = cache->GetHostCodeFromSharedSlot(pc);
+     }
++    // region digitalis
++    if (code == kEntryInvalidating) {
++      OptimizerThread::GetInstance()->AbandonInvalidated(pc);
++      continue;
++    }
++    // endregion
+     if (code == kEntryStop) {
+       break;
+     }
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index e5fd0146098b4ebfb5e79778079534532a25f6d9..e701fbd1ca8d02189c2b4f4227d9b61839dc1564 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -53,6 +53,7 @@ cc_library_static {
+         "host_entries.cc",
+         "host_function_wrapper_impl.cc",
+         "known_guest_function_wrapper.cc",
++        "optimizer_thread.cc",
+         "platform.cc",
+         "profiler_interface.cc",
+         "recovery_code.cc",
+@@ -206,6 +207,7 @@ cc_test_library {
+     defaults: ["berberis_test_library_defaults_64"],
+     srcs: [
+         "exec_region_anonymous_test.cc",
++        "optimizer_thread_test.cc",
+         "signal_queue_test.cc",
+         "table_of_tables_test.cc",
+         "translation_cache_test.cc",
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h b/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a013a3c50e1bbcf9c37d3d2198899de80036ee15
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h
+@@ -0,0 +1,110 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_OPTIMIZER_THREAD_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_OPTIMIZER_THREAD_H_
++
++#include <sys/types.h>
++
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <mutex>
++
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++
++// Optimizes hot regions, so that the guest threads which find them do not have to wait: they keep
++// running the first translation. Regions that wait their turn are locked by
++// TranslationCache::LockForGearUpTranslation. The one that has run most since then is next.
++// The thread starts when needed and ends when idle, because a process only exits with its last
++// thread.
++class OptimizerThread {
++ public:
++  static constexpr size_t kMaxCodeSize = 200 * 4;
++
++  struct Region {
++    GuestAddr pc;
++    GuestCodeEntry* entry;
++    size_t code_size;
++    // A copy, since the guest may unmap the code at any time.
++    alignas(8) uint8_t code[kMaxCodeSize];
++  };
++
++  struct Callbacks {
++    // How much code there may be at pc. Called when the entry is locked: later changes cancel it.
++    size_t (*get_code_size)(GuestAddr pc);
++    // Has to call TranslationCache::SetTranslatedAndUnlock.
++    void (*optimize)(const Region& region);
++  };
++
++  OptimizerThread();
++  OptimizerThread(const OptimizerThread&) = delete;
++  OptimizerThread& operator=(const OptimizerThread&) = delete;
++
++  [[nodiscard]] static OptimizerThread* GetInstance();
++
++  // Takes over the optimization of the region at pc. Returns false if there is no thread: the caller
++  // has to do it.
++  bool Add(GuestAddr pc, const Callbacks& callbacks);
++
++  // Call while the code at pc is being invalidated, instead of waiting for the thread to get to it.
++  void AbandonInvalidated(GuestAddr pc);
++
++  // Ends the thread until the next Add. Zygotes may only fork without other threads.
++  void Stop();
++
++  // The same, but for good. A guest that filters its system calls does not expect new threads.
++  void Disable();
++
++  // A child gets a copy of every lock, also of those the thread holds, but not of the thread. Call
++  // PauseForFork before a fork, then ResumeAfterFork in the parent and ResetAfterFork in the child.
++  // Meanwhile no entry is locked for the thread.
++  void PauseForFork();
++  void ResumeAfterFork();
++  void ResetAfterFork();
++
++  void WaitUntilIdleForTesting();
++
++ private:
++  static constexpr size_t kMaxRegions = 512;
++
++  [[nodiscard]] bool StartUnsafe();
++  void AbandonWaitingUnsafe();
++  void Run();
++
++  std::mutex mutex_;
++  std::condition_variable changed_;
++  const pid_t pid_;
++  bool is_disabled_ = false;
++  bool is_started_ = false;
++  bool is_stopping_ = false;
++  bool is_optimizing_ = false;
++  GuestAddr optimizing_pc_ = 0;
++  size_t num_forks_ = 0;
++  void (*optimize_)(const Region& region) = nullptr;
++  // The first num_waiting_ elements of order_ are the indices of the regions that wait, the others
++  // those of free ones.
++  Region* regions_ = nullptr;
++  uint16_t order_[kMaxRegions];
++  size_t num_waiting_ = 0;
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_OPTIMIZER_THREAD_H_
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 4826d35736f5cfbb0ece3fd12606750318aadde2..ed320d82b4814924f852a851dad7bbbdc8c682be 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -152,6 +152,38 @@ class TranslationCache {
+   // counter from reaching the threshold again.
+   [[nodiscard]] GuestCodeEntry* LockForGearUpTranslation(GuestAddr pc);
+ 
++  // Gives up an entry locked by LockForGearUpTranslation. If its lite translation is still valid,
++  // that counts up to the next attempt.
++  void AbandonGearUp(GuestAddr pc, GuestCodeEntry* entry);
++
++  // Does so, and returns true, if the lite translation has been invalidated.
++  bool AbandonGearUpIfInvalidated(GuestAddr pc, GuestCodeEntry* entry);
++
++  // Lets a lite translated entry count up to a gear-up again.
++  void PutOffGearUp(GuestAddr pc);
++
++  // Which of num entries locked by LockForGearUpTranslation to translate next: returns the index of
++  // the one that ran most since then, and true. If one of them is not wanted anymore, returns that
++  // and false. Threads may be waiting until somebody calls AbandonGearUp.
++  template <typename GetEntry>
++  [[nodiscard]] std::pair<size_t, bool> ChooseGearUp(size_t num, GetEntry&& get_entry) const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    size_t best = 0;
++    uint32_t best_count = 0;
++    for (size_t i = 0; i < num; i++) {
++      const GuestCodeEntry* entry = get_entry(i);
++      if (entry->kind == GuestCodeEntry::Kind::kGearUpCancelled) {
++        return {i, false};
++      }
++      const uint32_t count = entry->invocation_counter - kFarBelowThreshold;
++      if (count > best_count) {
++        best = i;
++        best_count = count;
++      }
++    }
++    return {best, true};
++  }
++
+   // Transitions the entry for the given guest address from Translating to Translated, making it
+   // available to other threads.
+   void SetTranslatedAndUnlock(GuestAddr pc,
+@@ -237,6 +269,11 @@ class TranslationCache {
+   }
+ 
+  private:
++  // The lite translation compares its counter as a signed value, so this keeps it running for longer
++  // than a gear-up takes. But not for good: it does not update the counter atomically, so that a
++  // thread may restore this value when the counter has just been reset.
++  static constexpr uint32_t kFarBelowThreshold = -(1U << 20);
++
+   [[nodiscard]] GuestCodeEntry* LookupGuestCodeEntryUnsafe(GuestAddr pc);
+   [[nodiscard]] const GuestCodeEntry* LookupGuestCodeEntryUnsafe(GuestAddr pc) const;
+   [[nodiscard]] std::atomic<HostCodeAddr>* GetHostCodePtrWritable(GuestAddr pc) {
+@@ -259,6 +296,8 @@ class TranslationCache {
+ 
+   void SetInvocationCounterUnsafe(GuestCodeEntry* entry, uint32_t value);
+ 
++  [[nodiscard]] bool UnlockIfCancelledUnsafe(GuestAddr pc, GuestCodeEntry* entry);
++
+   void InvalidateEntriesBeingTranslatedUnsafe(GuestAddr start, GuestAddr end);
+ 
+   // Call when an entry starts to cover these addresses.
+diff --git a/runtime_primitives/optimizer_thread.cc b/runtime_primitives/optimizer_thread.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4221ca6b0fd5ee0ad2a5fc40eb6860fc8066302
+--- /dev/null
++++ b/runtime_primitives/optimizer_thread.cc
+@@ -0,0 +1,258 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "berberis/runtime_primitives/optimizer_thread.h"
++
++#include <pthread.h>
++#include <sched.h>
++#include <signal.h>
++#include <sys/resource.h>
++#include <sys/uio.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <chrono>
++#include <cstring>
++#include <mutex>
++#include <numeric>
++#include <utility>
++
++#include "berberis/base/bit_util.h"
++#include "berberis/base/checks.h"
++#include "berberis/base/forever_alloc.h"
++#include "berberis/base/gettid.h"
++#include "berberis/base/host_signal.h"
++#include "berberis/base/mmap.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++
++namespace {
++
++// For functions called where guest signal handlers run right away: a handler may get to Add.
++class ScopedAllSignalsBlocker {
++ public:
++  ScopedAllSignalsBlocker() {
++    HostSigset mask;
++    HostSigfillset(&mask);
++    RTSigprocmaskSyscallOrDie(SIG_BLOCK, &mask, &old_mask_);
++  }
++  ~ScopedAllSignalsBlocker() { RTSigprocmaskSyscallOrDie(SIG_SETMASK, &old_mask_, nullptr); }
++  ScopedAllSignalsBlocker(const ScopedAllSignalsBlocker&) = delete;
++  ScopedAllSignalsBlocker& operator=(const ScopedAllSignalsBlocker&) = delete;
++
++ private:
++  HostSigset old_mask_;
++};
++
++}  // namespace
++
++OptimizerThread::OptimizerThread() : pid_(GetpidSyscall()) {
++  std::iota(std::begin(order_), std::end(order_), 0);
++}
++
++OptimizerThread* OptimizerThread::GetInstance() {
++  static auto* g_optimizer_thread = NewForever<OptimizerThread>();
++  return g_optimizer_thread;
++}
++
++bool OptimizerThread::StartUnsafe() {
++  if (is_disabled_) {
++    return false;
++  }
++  if (GetpidSyscall() != pid_) {
++    // The child of a vfork shares this memory, but would take the thread with it.
++    return false;
++  }
++  // Leave the signals of the process to the threads of the guest: a handler must not run here. That
++  // includes SIGSEGV, so the kernel ends the process without a tombstone if this thread faults.
++  // Except for the signals that libc keeps to itself: ART waits 10 seconds for an answer to one
++  // when it dumps the stacks.
++  HostSigset mask, old_mask;
++  HostSigfillset(&mask);
++  for (int sig = __SIGRTMIN; sig < SIGRTMIN; sig++) {
++    HostSigdelset(&mask, sig);
++  }
++  pthread_attr_t attr;
++  pthread_attr_init(&attr);
++  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++  pthread_t thread;
++  RTSigprocmaskSyscallOrDie(SIG_BLOCK, &mask, &old_mask);
++  int error = pthread_create(
++      &thread,
++      &attr,
++      [](void* arg) -> void* {
++        static_cast<OptimizerThread*>(arg)->Run();
++        return nullptr;
++      },
++      this);
++  RTSigprocmaskSyscallOrDie(SIG_SETMASK, &old_mask, nullptr);
++  pthread_attr_destroy(&attr);
++  is_started_ = error == 0;
++  is_disabled_ = error != 0;  // Do not try again for each region.
++  return is_started_;
++}
++
++bool OptimizerThread::Add(GuestAddr pc, const Callbacks& callbacks) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (!is_started_ && !StartUnsafe()) {
++    return false;
++  }
++  auto* cache = TranslationCache::GetInstance();
++  if (num_waiting_ == kMaxRegions || num_forks_ != 0) {
++    // It comes back if it stays hot.
++    cache->PutOffGearUp(pc);
++    return true;
++  }
++  GuestCodeEntry* entry = cache->LockForGearUpTranslation(pc);
++  if (!entry) {
++    return true;
++  }
++  if (!regions_) {
++    regions_ = static_cast<Region*>(MmapOrDie(kMaxRegions * sizeof(Region)));
++  }
++  Region& region = regions_[order_[num_waiting_]];
++  // The region may end long before kMaxCodeSize. Nothing keeps the page behind it from going away,
++  // and a mapping may be longer than its file: let the kernel copy what is there.
++  iovec dst{region.code, std::min(callbacks.get_code_size(pc), kMaxCodeSize)};
++  iovec src{ToHostAddr<void>(pc), dst.iov_len};
++  const ssize_t size = process_vm_readv(GettidSyscall(), &dst, 1, &src, 1, 0);
++  if (size < static_cast<ssize_t>(sizeof(uint32_t))) {
++    cache->AbandonGearUp(pc, entry);
++    return size != -1 || errno == EFAULT;
++  }
++  region.pc = pc;
++  region.entry = entry;
++  region.code_size = AlignDown(static_cast<size_t>(size), sizeof(uint32_t));
++  num_waiting_++;
++  optimize_ = callbacks.optimize;
++  changed_.notify_all();
++  return true;
++}
++
++void OptimizerThread::AbandonInvalidated(GuestAddr pc) {
++  std::unique_lock<std::mutex> lock(mutex_);
++  for (size_t i = num_waiting_; i-- > 0;) {
++    const Region& region = regions_[order_[i]];
++    if (TranslationCache::GetInstance()->AbandonGearUpIfInvalidated(region.pc, region.entry)) {
++      std::swap(order_[i], order_[--num_waiting_]);
++    }
++  }
++  // Sleep: the thread may need this CPU to finish.
++  changed_.wait(lock, [this, pc] { return !is_optimizing_ || optimizing_pc_ != pc; });
++}
++
++void OptimizerThread::AbandonWaitingUnsafe() {
++  while (num_waiting_ != 0) {
++    const Region& region = regions_[order_[--num_waiting_]];
++    TranslationCache::GetInstance()->AbandonGearUp(region.pc, region.entry);
++  }
++}
++
++void OptimizerThread::Run() {
++  pthread_setname_np(pthread_self(), "optimizer");
++  // Do not inherit the priority and the CPUs of whichever thread came first.
++  sched_param param{};
++  sched_setscheduler(0, SCHED_OTHER, &param);
++  setpriority(PRIO_PROCESS, 0, 0);
++  cpu_set_t cpus;
++  memset(&cpus, 0xff, sizeof(cpus));
++  sched_setaffinity(0, sizeof(cpus), &cpus);
++
++  constexpr std::chrono::seconds kMaxIdleTime{1};
++  auto* cache = TranslationCache::GetInstance();
++  Region region;
++  std::unique_lock<std::mutex> lock(mutex_);
++  while (true) {
++    is_optimizing_ = false;
++    changed_.notify_all();
++    bool is_ready = changed_.wait_for(lock, kMaxIdleTime, [this] {
++      return is_stopping_ || (num_waiting_ != 0 && num_forks_ == 0);
++    });
++    if (is_stopping_ || num_waiting_ == 0) {
++      break;
++    }
++    if (!is_ready) {
++      continue;
++    }
++    is_optimizing_ = true;
++    auto [index, is_wanted] = cache->ChooseGearUp(
++        num_waiting_, [this](size_t i) { return regions_[order_[i]].entry; });
++    region = regions_[order_[index]];
++    std::swap(order_[index], order_[--num_waiting_]);
++    optimizing_pc_ = region.pc;
++    lock.unlock();
++    if (is_wanted) {
++      optimize_(region);
++    } else {
++      cache->AbandonGearUp(region.pc, region.entry);
++    }
++    lock.lock();
++  }
++  is_started_ = false;
++  changed_.notify_all();
++}
++
++void OptimizerThread::Disable() {
++  {
++    ScopedAllSignalsBlocker signal_blocker;
++    std::lock_guard<std::mutex> lock(mutex_);
++    is_disabled_ = true;
++  }
++  Stop();
++}
++
++void OptimizerThread::Stop() {
++  ScopedAllSignalsBlocker signal_blocker;
++  std::unique_lock<std::mutex> lock(mutex_);
++  is_stopping_ = true;
++  changed_.notify_all();
++  changed_.wait(lock, [this] { return !is_started_; });
++  AbandonWaitingUnsafe();
++  is_stopping_ = false;
++}
++
++void OptimizerThread::PauseForFork() {
++  ScopedAllSignalsBlocker signal_blocker;
++  std::unique_lock<std::mutex> lock(mutex_);
++  num_forks_++;
++  changed_.wait(lock, [this] { return !is_optimizing_; });
++  AbandonWaitingUnsafe();
++}
++
++void OptimizerThread::ResumeAfterFork() {
++  ScopedAllSignalsBlocker signal_blocker;
++  std::lock_guard<std::mutex> lock(mutex_);
++  num_forks_--;
++  changed_.notify_all();
++}
++
++void OptimizerThread::ResetAfterFork() {
++  // Another thread may have been in Add.
++  Region* regions = regions_;
++  bool is_disabled = is_disabled_;
++  new (this) OptimizerThread();
++  regions_ = regions;
++  is_disabled_ = is_disabled;
++}
++
++void OptimizerThread::WaitUntilIdleForTesting() {
++  std::unique_lock<std::mutex> lock(mutex_);
++  changed_.wait(lock, [this] { return num_waiting_ == 0 && !is_optimizing_; });
++}
++
++}  // namespace berberis
+diff --git a/runtime_primitives/optimizer_thread_test.cc b/runtime_primitives/optimizer_thread_test.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..273d5e386ff42dfbd9a9e621c809940f2b2d1b98
+--- /dev/null
++++ b/runtime_primitives/optimizer_thread_test.cc
+@@ -0,0 +1,346 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "gtest/gtest.h"
++
++#include <sched.h>
++#include <signal.h>
++#include <sys/resource.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <iterator>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include "berberis/base/host_signal.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/optimizer_thread.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++
++namespace {
++
++using Kind = GuestCodeEntry::Kind;
++
++constexpr HostCodeAddr kLiteCode = 0x1000;
++constexpr HostCodeAddr kHeavyCode = 0x2000;
++constexpr size_t kNumRegions = 600;
++
++alignas(64) uint32_t g_code[kNumRegions][16];
++
++// What the optimizer thread did, and what lets it continue.
++std::mutex g_mutex;
++std::vector<GuestAddr> g_optimized;
++std::vector<uint32_t> g_first_insns;
++std::atomic<bool> g_hold;
++std::atomic<bool> g_is_held;
++
++void Optimize(const OptimizerThread::Region& region) {
++  while (g_hold) {
++    g_is_held = true;
++    std::this_thread::sleep_for(std::chrono::microseconds(100));
++  }
++  {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    g_optimized.push_back(region.pc);
++    uint32_t insn;
++    memcpy(&insn, region.code, sizeof(insn));
++    g_first_insns.push_back(insn);
++  }
++  TranslationCache::GetInstance()->SetTranslatedAndUnlock(
++      region.pc, region.entry, region.code_size, Kind::kHeavyOptimized, {kHeavyCode, 1});
++}
++
++constexpr OptimizerThread::Callbacks kCallbacks{
++    .get_code_size = [](GuestAddr) { return sizeof(g_code[0]); },
++    .optimize = Optimize,
++};
++
++class OptimizerThreadTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    g_optimized.clear();
++    g_first_insns.clear();
++    g_hold = false;
++    LiteTranslate(0, kNumRegions);
++  }
++
++  void LiteTranslate(size_t begin, size_t end) {
++    for (size_t i = begin; i < end; i++) {
++      g_code[i][0] = i;
++      GuestCodeEntry* entry = cache_->AddAndLockForTranslation(Pc(i), 0);
++      ASSERT_NE(entry, nullptr);
++      cache_->SetTranslatedAndUnlock(
++          Pc(i), entry, sizeof(g_code[i]), Kind::kLiteTranslated, {kLiteCode, 1});
++    }
++  }
++
++  void TearDown() override {
++    g_hold = false;
++    thread_->WaitUntilIdleForTesting();
++    cache_->InvalidateGuestRange(Pc(0), Pc(kNumRegions));
++  }
++
++  static GuestAddr Pc(size_t i) { return ToGuestAddr(&g_code[0]) + i * sizeof(g_code[0]); }
++  GuestCodeEntry* Entry(size_t i) { return cache_->LookupGuestCodeEntryUnsafeForTesting(Pc(i)); }
++  bool Add(size_t i) { return thread_->Add(Pc(i), kCallbacks); }
++
++  // Keeps the thread busy with this region, so that others have to wait.
++  void Hold(size_t i) {
++    g_hold = true;
++    g_is_held = false;
++    ASSERT_TRUE(Add(i));
++    while (!g_is_held) {
++      std::this_thread::yield();
++    }
++  }
++
++  void Release() {
++    g_hold = false;
++    thread_->WaitUntilIdleForTesting();
++  }
++
++  TranslationCache* cache_ = TranslationCache::GetInstance();
++  OptimizerThread* thread_ = OptimizerThread::GetInstance();
++};
++
++TEST_F(OptimizerThreadTest, OptimizesCopy) {
++  Hold(0);
++  EXPECT_EQ(Entry(0)->host_code->load(), kLiteCode);
++  ASSERT_TRUE(Add(1));
++  EXPECT_EQ(Entry(1)->kind, Kind::kGearingUp);
++  // Nobody has to run it for a second request.
++  ASSERT_TRUE(Add(1));
++  g_code[1][0] = 0xdead;
++  Release();
++  EXPECT_EQ(g_optimized, (std::vector{Pc(0), Pc(1)}));
++  EXPECT_EQ(g_first_insns, (std::vector{0u, 1u}));
++  EXPECT_EQ(Entry(1)->host_code->load(), kHeavyCode);
++}
++
++TEST_F(OptimizerThreadTest, HottestFirst) {
++  Hold(0);
++  for (size_t i = 1; i <= 4; i++) {
++    ASSERT_TRUE(Add(i));
++  }
++  Entry(1)->invocation_counter += 5;
++  Entry(2)->invocation_counter += 700;
++  Entry(3)->invocation_counter += 3'000'000'000u;  // The signed value is positive again.
++  Release();
++  EXPECT_EQ(g_optimized, (std::vector{Pc(0), Pc(3), Pc(2), Pc(1), Pc(4)}));
++}
++
++TEST_F(OptimizerThreadTest, SkipsInvalidated) {
++  Hold(0);
++  for (size_t i = 1; i <= 3; i++) {
++    ASSERT_TRUE(Add(i));
++  }
++  // Drops the lite translation of region 2 too. Region 1 might have been optimized across it.
++  cache_->InvalidateGuestRange(Pc(2), Pc(2) + 4);
++  EXPECT_EQ(Entry(2)->host_code->load(), kEntryInvalidating);
++  Release();
++  EXPECT_EQ(g_optimized, (std::vector{Pc(0), Pc(3)}));
++  EXPECT_EQ(Entry(1)->kind, Kind::kLiteTranslated);
++  EXPECT_EQ(Entry(1)->host_code->load(), kLiteCode);
++  EXPECT_EQ(Entry(1)->invocation_counter, 0u);
++  EXPECT_EQ(Entry(2), nullptr);
++  EXPECT_EQ(cache_->GetHostCodePtr(Pc(2))->load(), kEntryNotTranslated);
++}
++
++// Threads that need the new code do not wait for the thread to get to the old one.
++TEST_F(OptimizerThreadTest, AbandonsInvalidatedOnRequest) {
++  Hold(0);
++  for (size_t i = 1; i <= 3; i++) {
++    ASSERT_TRUE(Add(i));
++  }
++  thread_->AbandonInvalidated(Pc(2));
++  EXPECT_EQ(Entry(2)->kind, Kind::kGearingUp);
++  cache_->InvalidateGuestRange(Pc(2), Pc(2) + 4);
++  EXPECT_EQ(Entry(2)->host_code->load(), kEntryInvalidating);
++  thread_->AbandonInvalidated(Pc(2));
++  EXPECT_EQ(Entry(2), nullptr);
++  EXPECT_EQ(cache_->GetHostCodePtr(Pc(2))->load(), kEntryNotTranslated);
++  Release();
++  EXPECT_EQ(g_optimized, (std::vector{Pc(0), Pc(3)}));
++}
++
++TEST_F(OptimizerThreadTest, Disable) {
++  Hold(0);
++  ASSERT_TRUE(Add(1));
++  Release();
++  pid_t pid = fork();
++  ASSERT_NE(pid, -1);
++  if (pid == 0) {
++    bool ok = Add(2);
++    thread_->Disable();
++    ok &= !Add(3) && Entry(3)->kind == Kind::kLiteTranslated;
++    thread_->ResetAfterFork();
++    _exit(ok && !Add(4) ? 0 : 1);
++  }
++  int status;
++  ASSERT_EQ(waitpid(pid, &status, 0), pid);
++  EXPECT_EQ(status, 0);
++}
++
++TEST_F(OptimizerThreadTest, PutsOffWhatDoesNotFit) {
++  Hold(0);
++  for (size_t i = 1; i < kNumRegions; i++) {
++    ASSERT_TRUE(Add(i));
++  }
++  size_t num_gearing_up = 0;
++  for (size_t i = 0; i < kNumRegions; i++) {
++    num_gearing_up += Entry(i)->kind == Kind::kGearingUp;
++  }
++  EXPECT_LT(num_gearing_up, kNumRegions);
++  EXPECT_EQ(Entry(kNumRegions - 1)->kind, Kind::kLiteTranslated);
++  EXPECT_EQ(Entry(kNumRegions - 1)->invocation_counter, 0u);
++  Release();
++  EXPECT_EQ(g_optimized.size(), num_gearing_up);
++  ASSERT_TRUE(Add(kNumRegions - 1));
++  thread_->WaitUntilIdleForTesting();
++  EXPECT_EQ(Entry(kNumRegions - 1)->kind, Kind::kHeavyOptimized);
++}
++
++TEST_F(OptimizerThreadTest, Stop) {
++  Hold(0);
++  ASSERT_TRUE(Add(1));
++  std::thread release([] {
++    std::this_thread::sleep_for(std::chrono::milliseconds(5));
++    g_hold = false;
++  });
++  thread_->Stop();
++  release.join();
++  EXPECT_LE(g_optimized.size(), 1u);
++  EXPECT_EQ(Entry(0)->kind, Kind::kHeavyOptimized);
++  EXPECT_EQ(Entry(1)->kind, Kind::kLiteTranslated);
++  EXPECT_EQ(Entry(1)->invocation_counter, 0u);
++  thread_->Stop();
++  ASSERT_TRUE(Add(1));
++  thread_->WaitUntilIdleForTesting();
++  EXPECT_EQ(Entry(1)->kind, Kind::kHeavyOptimized);
++}
++
++// Whatever the thread does, the child gets no lock that it holds, and can start one of its own.
++TEST_F(OptimizerThreadTest, Fork) {
++  for (int i = 0; i < 100; i++) {
++    for (size_t j = 1; j <= 100; j++) {
++      ASSERT_TRUE(Add(j));
++    }
++    pid_t pid = fork();
++    ASSERT_NE(pid, -1);
++    if (pid == 0) {
++      // Regions that were waiting are not locked for good.
++      cache_->InvalidateGuestRange(Pc(1), Pc(101));
++      bool ok = true;
++      for (size_t j = 1; j <= 100; j++) {
++        ok &= cache_->GetHostCodePtr(Pc(j))->load() == kEntryNotTranslated;
++      }
++      ok &= Add(0);
++      thread_->WaitUntilIdleForTesting();
++      _exit(ok && Entry(0)->kind == Kind::kHeavyOptimized ? 0 : 1);
++    }
++    int status = -1;
++    for (int ms = 0; waitpid(pid, &status, WNOHANG) == 0; ms++) {
++      if (ms == 5000) {
++        kill(pid, SIGKILL);
++      }
++      usleep(1000);
++    }
++    ASSERT_EQ(status, 0) << i;
++    ASSERT_TRUE(Add(1));
++    thread_->WaitUntilIdleForTesting();
++    ASSERT_EQ(Entry(1)->kind, Kind::kHeavyOptimized);
++    cache_->InvalidateGuestRange(Pc(1), Pc(101));
++    LiteTranslate(1, 101);
++  }
++}
++
++// Nothing depends on which thread came first, and no handler of the guest runs on this one.
++TEST_F(OptimizerThreadTest, Environment) {
++  static cpu_set_t cpus;
++  static int policy;
++  static int priority;
++  static HostSigset mask;
++  thread_->Stop();
++  std::thread starter([this] {
++    cpu_set_t one_cpu;
++    CPU_ZERO(&one_cpu);
++    CPU_SET(sched_getcpu(), &one_cpu);
++    ASSERT_EQ(sched_setaffinity(0, sizeof(one_cpu), &one_cpu), 0);
++    sched_param param{};
++    ASSERT_EQ(sched_setscheduler(0, SCHED_BATCH, &param), 0);
++    ASSERT_EQ(setpriority(PRIO_PROCESS, 0, 5), 0);
++    ASSERT_TRUE(
++        thread_->Add(Pc(0), {kCallbacks.get_code_size, [](const OptimizerThread::Region& region) {
++                               sched_getaffinity(0, sizeof(cpus), &cpus);
++                               policy = sched_getscheduler(0);
++                               priority = getpriority(PRIO_PROCESS, 0);
++                               RTSigprocmaskSyscallOrDie(SIG_BLOCK, nullptr, &mask);
++                               Optimize(region);
++                             }}));
++  });
++  starter.join();
++  thread_->WaitUntilIdleForTesting();
++  cpu_set_t all_cpus;
++  ASSERT_EQ(sched_getaffinity(0, sizeof(all_cpus), &all_cpus), 0);
++  EXPECT_TRUE(CPU_EQUAL(&cpus, &all_cpus));
++  EXPECT_EQ(policy, SCHED_OTHER);
++  // Raising it again may not be allowed.
++  EXPECT_TRUE(priority == 0 || priority == 5) << priority;
++  for (int sig : {SIGTRAP, SIGABRT, SIGUSR1, SIGCHLD, SIGPROF, SIGSEGV, SIGBUS, SIGRTMIN, SIGRTMAX}) {
++    EXPECT_EQ(sigismember(&mask, sig), 1) << sig;
++  }
++#if defined(__BIONIC__)
++  // BIONIC_SIGNAL_BACKTRACE. It is not a member for libc.
++  uint64_t bits;
++  memcpy(&bits, &mask, sizeof(bits));
++  EXPECT_EQ(bits >> 32 & 1, 0u);
++#endif
++}
++
++// The child would take the thread with it when it ends.
++TEST_F(OptimizerThreadTest, DoesNotStartInVforkChild) {
++  thread_->Stop();
++  alignas(16) static char stack[64 << 10];
++  static bool is_added;
++  is_added = true;
++  pid_t pid = clone(
++      [](void* thread) {
++        is_added = static_cast<OptimizerThread*>(thread)->Add(Pc(0), kCallbacks);
++        return 0;
++      },
++      std::end(stack),
++      CLONE_VM | CLONE_VFORK | SIGCHLD,
++      thread_);
++  ASSERT_NE(pid, -1);
++  ASSERT_EQ(waitpid(pid, nullptr, 0), pid);
++  EXPECT_FALSE(is_added);
++  ASSERT_TRUE(Add(0));
++  thread_->WaitUntilIdleForTesting();
++  EXPECT_EQ(Entry(0)->kind, Kind::kHeavyOptimized);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index f0351b656c6adf47e94ae57b08b061fb3b03627d..387f30065eddef4241857c22491e6d6896e15fdb 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -76,10 +76,6 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+     return nullptr;
+   }
+ 
+-  // The lite translation compares the counter as a signed value, so this keeps
+-  // it running for much longer than any translation takes.
+-  constexpr uint32_t kFarBelowThreshold = 1U << 31;
+-
+   if (entry->kind == GuestCodeEntry::Kind::kGearingUp ||
+       entry->kind == GuestCodeEntry::Kind::kGearUpCancelled) {
+     // Lite translations do not update the counter atomically: another thread
+@@ -115,6 +111,49 @@ void TranslationCache::LockForTranslationUnsafe(GuestAddr pc, GuestCodeEntry* en
+   CHECK(inserted);
+ }
+ 
++// Returns true if the translation, wanted when the entry was locked, is not wanted anymore.
++bool TranslationCache::UnlockIfCancelledUnsafe(GuestAddr pc, GuestCodeEntry* entry) {
++  if (entry->host_code->load() == kEntryInvalidating) {
++    // ATTENTION: all transitions from kEntryInvalidating are protected by mutex!
++    entry->host_code->store(kEntryNotTranslated);
++    guest_entries_.erase(pc);
++    return true;
++  }
++  if (entry->kind == GuestCodeEntry::Kind::kGearUpCancelled) {
++    // The update was somewhere else, the lite translation is still good. Count
++    // up to the next attempt.
++    entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
++    SetInvocationCounterUnsafe(entry, 0);
++    return true;
++  }
++  return false;
++}
++
++void TranslationCache::AbandonGearUp(GuestAddr pc, GuestCodeEntry* entry) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (UnlockIfCancelledUnsafe(pc, entry)) {
++    return;
++  }
++  CHECK(entry->kind == GuestCodeEntry::Kind::kGearingUp);
++  size_t num_erased = translating_.erase(pc);
++  CHECK_EQ(num_erased, 1);
++  entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
++  SetInvocationCounterUnsafe(entry, 0);
++}
++
++bool TranslationCache::AbandonGearUpIfInvalidated(GuestAddr pc, GuestCodeEntry* entry) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  return entry->host_code->load() == kEntryInvalidating && UnlockIfCancelledUnsafe(pc, entry);
++}
++
++void TranslationCache::PutOffGearUp(GuestAddr pc) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  if (entry && entry->kind == GuestCodeEntry::Kind::kLiteTranslated) {
++    SetInvocationCounterUnsafe(entry, 0);
++  }
++}
++
+ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+                                               GuestCodeEntry* entry,
+                                               uint32_t guest_size,
+@@ -129,27 +168,14 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   // the set of the translating regions (e.g as invalidation observes it).
+   std::lock_guard<std::mutex> lock(mutex_);
+ 
+-  auto current = entry->host_code->load();
+-
+   // Might have been invalidated while translating.
+-  if (current == kEntryInvalidating) {
+-    // ATTENTION: all transitions from kEntryInvalidating are protected by mutex!
+-    entry->host_code->store(kEntryNotTranslated);
+-    guest_entries_.erase(pc);
+-    return;
+-  }
+-
+-  if (entry->kind == GuestCodeEntry::Kind::kGearUpCancelled) {
+-    // The update was somewhere else, the lite translation is still good. Count
+-    // up to the next attempt.
+-    entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
+-    SetInvocationCounterUnsafe(entry, 0);
++  if (UnlockIfCancelledUnsafe(pc, entry)) {
+     return;
+   }
+ 
+   // Must be translating
+   if (entry->kind != GuestCodeEntry::Kind::kGearingUp) {
+-    CHECK_EQ(current, kEntryTranslating);
++    CHECK_EQ(entry->host_code->load(), kEntryTranslating);
+     CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
+   }
+ 
