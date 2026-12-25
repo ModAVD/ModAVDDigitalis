@@ -63,6 +63,15 @@ class BundleTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "file order"):
             component.compare(self.bundle, b"".join(reversed(self.sums.splitlines(keepends=True))))
 
+    def test_repack_replaces_the_old_version_and_count(self):
+        old = b"branch: android17\r\nmodavd-version: 0.1.2\r\nmodavd-patch-count: 9\r\n"
+        (self.bundle / "MANIFEST.txt").write_bytes(old)
+        component.pack(self.bundle, component.check_bundle(self.bundle), self.dir / "new.zip", "1.2.3")
+        with zipfile.ZipFile(self.dir / "new.zip") as archive:
+            lines = archive.read("MANIFEST.txt").decode("ascii").splitlines()
+            self.assertEqual(lines, ["branch: android17", "modavd-version:         1.2.3",
+                                     f"modavd-patch-count:     {len(component.patches())}"])
+
     def test_packs_a_build_that_differs_from_the_pins_under_another_name(self):
         root, out, output = self.dir / "root", self.dir / "out", self.dir / "output"
         root.mkdir()

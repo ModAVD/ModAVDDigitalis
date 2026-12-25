@@ -64,6 +64,8 @@ def pack(bundle, names, target, version):
             info.compress_type, info.create_system, info.external_attr = zipfile.ZIP_DEFLATED, 3, 0o100644 << 16
             data = path.read_bytes()
             if name == "MANIFEST.txt":
+                # A repacked component can already carry these fields.
+                data = re.sub(rb"(?m)^modavd-(?:version|patch-count):[^\n]*(?:\n|$)", b"", data)
                 data = data.rstrip(b"\r\n") + (
                     f"\nmodavd-version:         {version}\n"
                     f"modavd-patch-count:     {len(patches())}\n"
