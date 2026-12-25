@@ -1,0 +1,361 @@
+diff --git a/base/config_globals.cc b/base/config_globals.cc
+index 7c99d6a3aa8f6ee3f4e4f29f0f8aa37b7a82c5e5..93ee0f1b53c328338266e27c566efded23f65063 100644
+--- a/base/config_globals.cc
++++ b/base/config_globals.cc
+@@ -180,6 +180,8 @@ std::string ToString(ConfigFlag flag) {
+     case kGlibcHostThreadIdHandoff:
+       return "glibc-host-thread-id-handoff";
+     // endregion
++    case kRuntimeDiagnostics:
++      return "runtime-diagnostics";
+     case kNumConfigFlags:
+       break;
+   }
+diff --git a/base/config_globals_test.cc b/base/config_globals_test.cc
+index 1900d4d14ae54e0f76c8ab0aafb839f3ed042a0f..cd3073a7da91db6cdf19c0ec2ce1947b3360cdf3 100644
+--- a/base/config_globals_test.cc
++++ b/base/config_globals_test.cc
+@@ -84,6 +84,22 @@ TEST(ConfigGlobalsGlibcTest, MultipleCommaSeparatedFlagsAndUnknownIgnored) {
+   ASSERT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+ }
+ 
++TEST(ConfigGlobalsGlibcTest, RuntimeDiagnosticsDefaultOff) {
++  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
++  ScopedEnv env("BERBERIS_FLAGS", "accurate-sigsegv");
++  ASSERT_EXIT([] {
++    _exit(RuntimeDiagnosticsEnabled() || !IsConfigFlagSet(kAccurateSigsegv) ? 1 : 0);
++  }(), ::testing::ExitedWithCode(0), "");
++}
++
++TEST(ConfigGlobalsGlibcTest, RuntimeDiagnosticsExplicitOptIn) {
++  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
++  ScopedEnv env("BERBERIS_FLAGS", "accurate-sigsegv,runtime-diagnostics");
++  ASSERT_EXIT([] {
++    _exit(RuntimeDiagnosticsEnabled() && IsConfigFlagSet(kAccurateSigsegv) ? 0 : 1);
++  }(), ::testing::ExitedWithCode(0), "");
++}
++
+ TEST(ConfigGlobalsGlibcTest, ConfigStrReadsEnvOnNonBionic) {
+   ASSERT_EQ(0, setenv("BERBERIS_TEST_GLIBC_VAR", "hello-glibc", 1));
+   ConfigStr set_var("BERBERIS_TEST_GLIBC_VAR", "ro.berberis.unused");
+diff --git a/base/include/berberis/base/config_globals.h b/base/include/berberis/base/config_globals.h
+index a98dd8549bf0eee1578609b99852a37d149883f3..1d3e5401203394ccd28ebe3f95ed71eeb86a1a22 100644
+--- a/base/include/berberis/base/config_globals.h
++++ b/base/include/berberis/base/config_globals.h
+@@ -102,11 +102,20 @@ enum ConfigFlag {
+   // real bionic host.
+   kGlibcHostThreadIdHandoff,
+   // endregion
++  // Opt-in sampled ARM64 runtime statistics (not the gear-up counter).
++  kRuntimeDiagnostics,
+   kNumConfigFlags
+ };
+ 
+ [[nodiscard]] bool IsConfigFlagSet(ConfigFlag flag);
+ 
++// Cache the diagnostic opt-in (like other process configuration) so the
++// default execution path does not access counters or format log arguments.
++inline bool RuntimeDiagnosticsEnabled() {
++  static const bool enabled = IsConfigFlagSet(kRuntimeDiagnostics);
++  return enabled;
++}
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_BASE_CONFIG_GLOBALS_H_
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+index 31d5569fd7ce8f0b7fb7567787a9daae25c6df12..70d5f90e3d04fbf41765bfaeefdd20e4084e06ba 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region.cc
+@@ -16,6 +16,7 @@
+ #include "berberis/lite_translator/lite_translate_region.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <bit>
+ #include <cstdint>
+ #include <optional>
+@@ -23,6 +24,7 @@
+ 
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"
+ #include "berberis/base/tracing.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/decoder/arm64/decoder.h"
+@@ -163,16 +165,18 @@ PassResult TranslatePass(GuestAddr start_pc,
+           static_cast<const uint16_t*>(translator.GetInsnPtr(translator.GetInsnAddr())));
+     }
+     if (!translator.success()) {
+-      // JIT break profiling
+-      static uint64_t break_count = 0;
+-      break_count++;
+-      if (break_count <= 20 || break_count % 50000 == 0) {
+-        GuestAddr fail_pc = translator.GetInsnAddr();
+-        uint32_t insn = *static_cast<const uint32_t*>(translator.GetInsnPtr(fail_pc));
+-        TRACE_AND_ALOGD("berberis: JIT break #%lu pc=0x%lx insn=0x%08x",
+-                        (unsigned long)break_count,
+-                        (unsigned long)fail_pc,
+-                        insn);
++      if (RuntimeDiagnosticsEnabled()) {
++        // JIT break profiling
++        static std::atomic<uint64_t> breaks{0};
++        const uint64_t break_count = breaks.fetch_add(1, std::memory_order_relaxed) + 1;
++        if (break_count <= 20 || break_count % 50000 == 0) {
++          GuestAddr fail_pc = translator.GetInsnAddr();
++          uint32_t insn = *static_cast<const uint32_t*>(translator.GetInsnPtr(fail_pc));
++          TRACE_AND_ALOGD("berberis: JIT break #%lu pc=0x%lx insn=0x%08x",
++                          (unsigned long)break_count,
++                          (unsigned long)fail_pc,
++                          insn);
++        }
+       }
+       return {false, translator.GetInsnAddr(), false, {}};
+     }
+diff --git a/guest_loader/linker_callbacks.cc b/guest_loader/linker_callbacks.cc
+index 2f4f96ba8c65c15a651dd884d1b91fd954c19f56..f2a382c828db13f046db762cb8a36df90636ead5 100644
+--- a/guest_loader/linker_callbacks.cc
++++ b/guest_loader/linker_callbacks.cc
+@@ -25,6 +25,7 @@
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+ #include <chrono>
+ 
++#include "berberis/base/config_globals.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #endif
+ // endregion
+@@ -123,28 +124,34 @@ void* GuestLoader::DlOpenExt(const char* libpath, int flags, const android_dlext
+   // The Set/Clear counts isolate "linker mprotect churn" as a fraction of the
+   // total wall-clock — Qt6Widgets vs Qt6Network etc. arm64-guest only.
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-  TRACE_AND_ALOGD(
+-      "berberis: DlOpen ENTER libpath=\"%s\" flags=0x%x",
+-      libpath ? libpath : "(null)",
+-      flags);
+-  GuestMapShadowResetExecutableCounts();
+-  auto t0 = std::chrono::steady_clock::now();
++  const bool diagnostics = RuntimeDiagnosticsEnabled();
++  std::chrono::steady_clock::time_point t0;
++  if (diagnostics) {
++    TRACE_AND_ALOGD(
++        "berberis: DlOpen ENTER libpath=\"%s\" flags=0x%x",
++        libpath ? libpath : "(null)",
++        flags);
++    GuestMapShadowResetExecutableCounts();
++    t0 = std::chrono::steady_clock::now();
++  }
+ #endif
+   // endregion
+   auto handle = linker_callbacks_.dlopen_ext_fn_(libpath, flags, extinfo, caller_addr_);
+   // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-  auto t1 = std::chrono::steady_clock::now();
+-  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+-  auto set_count = GuestMapShadowGetSetExecutableCount();
+-  auto clear_count = GuestMapShadowGetClearExecutableCount();
+-  TRACE_AND_ALOGD(
+-      "berberis: DlOpen EXIT  %lldms set=%llu clear=%llu libpath=\"%s\" handle=%p",
+-      (long long)ms,
+-      (unsigned long long)set_count,
+-      (unsigned long long)clear_count,
+-      libpath ? libpath : "(null)",
+-      handle);
++  if (diagnostics) {
++    auto t1 = std::chrono::steady_clock::now();
++    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
++    auto set_count = GuestMapShadowGetSetExecutableCount();
++    auto clear_count = GuestMapShadowGetClearExecutableCount();
++    TRACE_AND_ALOGD(
++        "berberis: DlOpen EXIT  %lldms set=%llu clear=%llu libpath=\"%s\" handle=%p",
++        (long long)ms,
++        (unsigned long long)set_count,
++        (unsigned long long)clear_count,
++        libpath ? libpath : "(null)",
++        handle);
++  }
+ #endif
+   // endregion
+   TRACE("GuestLoader::DlOpen(...) = %p", handle);
+diff --git a/guest_os_primitives/guest_map_shadow.cc b/guest_os_primitives/guest_map_shadow.cc
+index 343926b6668978dfda45e5de0a0f37c19e9a894b..bded97e4f9cc0cc3285bd5c052e4efe0e10cec99 100644
+--- a/guest_os_primitives/guest_map_shadow.cc
++++ b/guest_os_primitives/guest_map_shadow.cc
+@@ -200,7 +200,9 @@ void GuestMapShadow::SetExecutable(GuestAddr start, size_t size, bool is_new_map
+   }
+   // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-  ++g_set_executable_count;
++  if (RuntimeDiagnosticsEnabled()) {
++    ++g_set_executable_count;
++  }
+ #endif
+   // endregion
+   GuestAddr end = AlignUpGuestPageSize(start + size);
+@@ -223,7 +225,9 @@ void GuestMapShadow::ClearExecutable(GuestAddr start, size_t size) {
+   }
+   // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-  ++g_clear_executable_count;
++  if (RuntimeDiagnosticsEnabled()) {
++    ++g_clear_executable_count;
++  }
+ #endif
+   // endregion
+   GuestAddr end = AlignUpGuestPageSize(start + size);
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 50a33a7d7d9f7dabf81a844ffb8100e73b0ba9a1..781e0f34816eba166c2fbaff6258222ddb9940b8 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -209,14 +209,17 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+   return {true, range_piece, size, kLiteTranslated};
+ }
+ 
+-// translation profiling counters
+-static struct TranslationStats {
+-  uint64_t total_translations = 0;
+-  uint64_t jit_successes = 0;
+-  uint64_t jit_failures = 0;  // fell back to interpreter
+-  uint64_t total_jit_insns = 0;  // sum of region sizes (in ARM64 instructions)
+-  uint64_t interpret_invocations = 0;
+-} g_translation_stats;
++// Diagnostic-only global counters. The sampling ordinal is process-wide; unrelated
++// totals read for the same log line may be at slightly different points in time.
++// None of these atomics participate in region installation or tiering.
++struct TranslationStats {
++  std::atomic<uint64_t> total_translations{0};
++  std::atomic<uint64_t> jit_successes{0};
++  std::atomic<uint64_t> jit_failures{0};
++  std::atomic<uint64_t> total_jit_insns{0};
++  std::atomic<uint64_t> interpret_invocations{0};
++};
++static TranslationStats g_translation_stats;
+ 
+ // Regions with fewer guest instructions stay in the lite tier. There is no
+ // such region by default: measured shape by shape (calls, getters, selects,
+@@ -377,26 +380,28 @@ void TranslateLockedRegion(GuestAddr pc,
+   }
+   cache->SetTranslatedAndUnlock(pc, entry, size, kind, host_code_piece);
+ 
+-  // profiling
+-  if (success) {
+-    g_translation_stats.jit_successes++;
+-    g_translation_stats.total_jit_insns += size / 4;
+-  } else {
+-    g_translation_stats.jit_failures++;
+-  }
+-  g_translation_stats.total_translations++;
+-  // Log at powers of 2: a line takes as long as several translations.
+-  if (std::has_single_bit(g_translation_stats.total_translations)) {
+-    TRACE_AND_ALOGD("berberis: trans#%lu pc=0x%lx size=%lu %s jit=%lu interp=%lu avg=%lu",
+-                    (unsigned long)g_translation_stats.total_translations,
+-                    (unsigned long)pc,
+-                    (unsigned long)(success ? size / 4 : 0),
+-                    kind == kHeavyOptimized ? "HEAVY" : (success ? "JIT" : "INTERP"),
+-                    (unsigned long)g_translation_stats.jit_successes,
+-                    (unsigned long)g_translation_stats.jit_failures,
+-                    g_translation_stats.jit_successes > 0
+-                        ? (unsigned long)(g_translation_stats.total_jit_insns / g_translation_stats.jit_successes)
+-                        : 0UL);
++  if (RuntimeDiagnosticsEnabled()) {
++    if (success) {
++      g_translation_stats.jit_successes.fetch_add(1, std::memory_order_relaxed);
++      g_translation_stats.total_jit_insns.fetch_add(size / 4, std::memory_order_relaxed);
++    } else {
++      g_translation_stats.jit_failures.fetch_add(1, std::memory_order_relaxed);
++    }
++    const uint64_t n =
++        g_translation_stats.total_translations.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (std::has_single_bit(n)) {
++      const auto jit = g_translation_stats.jit_successes.load(std::memory_order_relaxed);
++      const auto interp = g_translation_stats.jit_failures.load(std::memory_order_relaxed);
++      const auto insns = g_translation_stats.total_jit_insns.load(std::memory_order_relaxed);
++      TRACE_AND_ALOGD("berberis: trans#%lu pc=0x%lx size=%lu %s jit=%lu interp=%lu avg=%lu",
++                      (unsigned long)n,
++                      (unsigned long)pc,
++                      (unsigned long)(success ? size / 4 : 0),
++                      kind == kHeavyOptimized ? "HEAVY" : (success ? "JIT" : "INTERP"),
++                      (unsigned long)jit,
++                      (unsigned long)interp,
++                      (unsigned long)(jit ? insns / jit : 0));
++    }
+   }
+ }
+ 
+@@ -430,12 +435,18 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
+ 
+ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleInterpret(
+     ThreadState* state) {
+-  // interpreter invocation counter with syscall diagnostics
+-  // Counts only what is logged: all threads share the counter, and one that
+-  // falls back in a loop must not keep taking its cache line from the others.
+-  bool should_log = g_translation_stats.interpret_invocations < 25;
+-  if (should_log) {
+-    g_translation_stats.interpret_invocations++;
++  // Only the first 25 interpreter entries are sampled (including failed-tag
++  // entries). The counter saturates: after warmup, even opt-in runs only load it.
++  uint64_t sample = 0;
++  if (RuntimeDiagnosticsEnabled()) {
++    auto& count = g_translation_stats.interpret_invocations;
++    auto n = count.load(std::memory_order_relaxed);
++    while (n < 25) {
++      if (count.compare_exchange_weak(n, n + 1, std::memory_order_relaxed)) {
++        sample = n + 1;
++        break;
++      }
++    }
+   }
+   const bool is_failed_tag_check = state->cpu.insn_addr & kTagCheckFailed;
+   state->cpu.insn_addr = GetInsnPc(state->cpu.insn_addr);
+@@ -443,10 +454,11 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleI
+     HandleFailedTagCheck(*state);
+     return;
+   }
+-  uint64_t pre_x0 = state->cpu.x[0];
+-  if (should_log) {
++  uint64_t pre_x0 = 0;
++  if (sample) {
++    pre_x0 = state->cpu.x[0];
+     TRACE_AND_ALOGD("berberis: interp #%lu pc=0x%lx x8=%lu x0=0x%lx x1=0x%lx x2=0x%lx",
+-                    (unsigned long)g_translation_stats.interpret_invocations,
++                    (unsigned long)sample,
+                     (unsigned long)state->cpu.insn_addr,
+                     (unsigned long)state->cpu.x[8],
+                     (unsigned long)state->cpu.x[0],
+@@ -455,7 +467,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleI
+   }
+   InterpretBatch(state, 500, TranslationCache::GetInstance());
+   // post-SVC diagnostics
+-  if (should_log && state->cpu.x[0] != pre_x0) {
++  if (sample && state->cpu.x[0] != pre_x0) {
+     TRACE_AND_ALOGD("berberis: post-interp x0=0x%lx (was 0x%lx) pc=0x%lx",
+                     (unsigned long)state->cpu.x[0],
+                     (unsigned long)pre_x0,
+@@ -467,16 +479,18 @@ extern "C" __attribute__((used, __visibility__("hidden"))) const void* berberis_
+     ThreadState* state) {
+   CHECK(state);
+   // dispatch watchdog for hang diagnosis
+-  static thread_local uint64_t dispatch_count = 0;
+-  dispatch_count++;
+-  if (dispatch_count % 10000 == 0) {
+-    TRACE_AND_ALOGD("berberis: dispatch#%lu pc=0x%lx x0=0x%lx x29=0x%lx x30=0x%lx sp=0x%lx",
+-                    (unsigned long)dispatch_count,
+-                    (unsigned long)state->cpu.insn_addr,
+-                    (unsigned long)state->cpu.x[0],
+-                    (unsigned long)state->cpu.x[29],
+-                    (unsigned long)state->cpu.x[30],
+-                    (unsigned long)state->cpu.x[1]);  // x1 for context
++  if (RuntimeDiagnosticsEnabled()) {
++    static thread_local uint64_t dispatch_count = 0;
++    dispatch_count++;
++    if (dispatch_count % 10000 == 0) {
++      TRACE_AND_ALOGD("berberis: dispatch#%lu pc=0x%lx x0=0x%lx x29=0x%lx x30=0x%lx x1=0x%lx",
++                      (unsigned long)dispatch_count,
++                      (unsigned long)state->cpu.insn_addr,
++                      (unsigned long)state->cpu.x[0],
++                      (unsigned long)state->cpu.x[29],
++                      (unsigned long)state->cpu.x[30],
++                      (unsigned long)state->cpu.x[1]);  // x1 for context
++    }
+   }
+   if (ArePendingSignalsPresent(*state)) {
+     return AsHostCode(kEntryExitGeneratedCode);
