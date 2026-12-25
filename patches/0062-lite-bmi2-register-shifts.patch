@@ -1,0 +1,120 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -1198,6 +1198,37 @@
+       case Decoder::DataProc2SrcOpcode::kAsrv:
+       case Decoder::DataProc2SrcOpcode::kRorv: {
+         if (!success()) return res;
++        // A64 shifts mask the count to the operand width, as do x86 BMI2
++        // shifts. The three-register forms avoid copying the value and saving
++        // or restoring a mapped RCX. RORV has no variable BMI2 equivalent.
++        // As with the heavy tier, keep the original CL path on older hosts.
++        if (host_platform::kHasBMI2) {
++          switch (opcode) {
++            case Decoder::DataProc2SrcOpcode::kLslv:
++              if (is_64bit) {
++                as_.Shlxq(res, src1, src2);
++              } else {
++                as_.Shlxl(res, src1, src2);
++              }
++              return res;
++            case Decoder::DataProc2SrcOpcode::kLsrv:
++              if (is_64bit) {
++                as_.Shrxq(res, src1, src2);
++              } else {
++                as_.Shrxl(res, src1, src2);
++              }
++              return res;
++            case Decoder::DataProc2SrcOpcode::kAsrv:
++              if (is_64bit) {
++                as_.Sarxq(res, src1, src2);
++              } else {
++                as_.Sarxl(res, src1, src2);
++              }
++              return res;
++            default:
++              break;
++          }
++        }
+         // The shift count goes in CL. RAX is outside the allocator pool,
+         // so it can preserve a mapped RCX without a store/load pair. Copy
+         // the value first in case it is itself mapped to RCX.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -7401,6 +7401,75 @@
+     EXPECT_EQ(state_.cpu.x[8], 0xffff'1234u);
+     EXPECT_EQ(state_.cpu.x[9], 130u);
+     EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, VariableShiftWidthAliasesAndNzcv) {
++  // Cover the variable left/logical-right/arithmetic-right opcodes with
++  // overlapping guest operands and both mapped/unmapped register generation.
++  // The same tests exercise the CL fallback on hosts without BMI2.
++  struct Alias {
++    uint8_t rd, rn, rm;
++  };
++  const Alias aliases[] = {{0, 1, 2}, {1, 1, 2}, {2, 1, 2},
++                           {1, 1, 1}, {2, 1, 1}};
++  const uint64_t inputs[] = {0, 1, 0xffff'ffffULL, 0x8000'0000ULL,
++                             0x8000'0000'0000'0000ULL, ~uint64_t{0}};
++  for (bool mapping : {false, true}) {
++    for (bool wide : {false, true}) {
++      for (unsigned op = 0; op != 3; ++op) {
++        for (const auto& a : aliases) {
++          uint32_t insn = op == 0 ? LslvX(a.rd, a.rn, a.rm)
++                                  : op == 1 ? LsrvX(a.rd, a.rn, a.rm)
++                                            : AsrvX(a.rd, a.rn, a.rm);
++          if (!wide) {
++            insn &= 0x7fff'ffffu;
++          }
++          const uint32_t code[] = {CmpImmX(3, 5), insn, CselX(4, 10, 11, kCondEQ)};
++          MachineCode mc;
++          const GuestAddr start = ToGuestAddr(code);
++          auto [success, end] = TryLiteTranslateRegion(
++              start, &mc,
++              {.end_pc = start + sizeof(code), .allow_dispatch = false,
++               .enable_reg_mapping = mapping});
++          ASSERT_TRUE(success);
++          ASSERT_EQ(end, start + sizeof(code));
++          auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
++          const unsigned bits = wide ? 64 : 32;
++          for (uint64_t value : inputs) {
++            for (unsigned i = 0; i != 130; ++i) {
++              const uint64_t count = i < 128 ? i : i == 128 ? ~uint64_t{0}
++                                                           : 0x8000'0000'0000'0000ULL;
++              for (uint64_t pred : {4u, 5u}) {
++                state_.cpu.insn_addr = start;
++                state_.cpu.x[1] = value;
++                state_.cpu.x[2] = count;
++                state_.cpu.x[3] = pred;
++                state_.cpu.x[10] = 11;
++                state_.cpu.x[11] = 22;
++                const uint64_t in = wide ? value : static_cast<uint32_t>(value);
++                const unsigned k = (a.rm == a.rn ? value : count) & (bits - 1);
++                uint64_t want = op == 0 ? in << k : in >> k;
++                if (op == 2 && k != 0 && ((in >> (bits - 1)) & 1)) {
++                  want |= (~uint64_t{0}) << (bits - k);
++                }
++                if (!wide) {
++                  want = static_cast<uint32_t>(want);
++                }
++                TestingRunGeneratedCode(&state_, host, end);
++                EXPECT_EQ(state_.cpu.x[a.rd], want);
++                EXPECT_EQ(state_.cpu.x[4], pred == 5 ? 11u : 22u);
++                EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask,
++                          pred == 5 ? CPUState::kFlagZero | CPUState::kFlagCarry
++                                    : CPUState::kFlagNegative);
++                if (a.rd != 1) EXPECT_EQ(state_.cpu.x[1], value);
++                if (a.rd != 2) EXPECT_EQ(state_.cpu.x[2], count);
++              }
++            }
++          }
++        }
++      }
++    }
+   }
+ }
+ 

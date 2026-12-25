@@ -1,0 +1,250 @@
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h b/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h
+--- a/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h
+@@ -32,16 +32,17 @@
+ // 'name' is used for debugging.
+ using TrampolineFunc = void (*)(HostCode, ThreadState*);
+ 
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+-// Compile-time proof of a void AAPCS64 signature whose parameters fit entirely in
+-// SysV's six integer registers. Each wide bit selects a full 64-bit argument;
++// Compile-time proof of a void AAPCS64 signature with at most eight integer-
++// class register arguments. SysV's last two arguments use stack slots.
++// Each wide bit selects a full 64-bit argument;
+ // unset bits select the low 32 bits. All other signatures use the old marshaller.
+ struct DirectVoidCallSpec {
+   uint8_t argc = 0xff;
+   uint8_t wide_mask = 0;
+ 
+-  constexpr bool enabled() const { return argc <= 6 && (wide_mask >> argc) == 0; }
++  constexpr bool enabled() const { return argc <= 8 && (wide_mask >> argc) == 0; }
+   constexpr bool operator==(const DirectVoidCallSpec&) const = default;
+ };
+ 
+ // Preserve the normal callable function pointer for callers that do not carry
+@@ -124,10 +125,10 @@
+ inline void WrapHostFunctionImpl(HostCode func,
+                                  DynamicTypedTrampolineBinding binding,
+                                  const char* name) {
+   // Named proc-address bindings need their own route: they are not present in
+-  // the primary dlsym table. Use only five/six arguments here, where the fixed
+-  // callee cost also benefits from removing the extra register moves; smaller
++  // the primary dlsym table. Use five/six register arguments as before, or
++  // seven/eight guest register arguments with SysV stack slots. Smaller
+   // shapes are accelerated only when the primary table proved marshal sharing.
+   if (!func || !binding.direct.enabled() || binding.direct.argc < 5) {
+     WrapHostFunctionImpl(func, binding.func, name);
+     return;
+diff --git a/guest_abi/include/berberis/guest_abi/function_wrappers.h b/guest_abi/include/berberis/guest_abi/function_wrappers.h
+--- a/guest_abi/include/berberis/guest_abi/function_wrappers.h
++++ b/guest_abi/include/berberis/guest_abi/function_wrappers.h
+@@ -31,8 +31,16 @@
+ #include "berberis/guest_abi/guest_type.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
+ 
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
++// Vulkan's public VK_DEFINE_NON_DISPATCHABLE_HANDLE uses these exact
++// opaque struct tags on LP64. Forward declarations avoid a Vulkan header
++// dependency for the generic ABI layer.
++struct VkDescriptorSet_T;
++struct VkBuffer_T;
++#endif
++
+ namespace berberis {
+ 
+ extern JNIEnv* ToHostJNIEnv(GuestType<JNIEnv*> guest_jni_env);
+ 
+@@ -99,18 +107,38 @@
+ 
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+ namespace detail {
+ 
++// The typed ordinary marshaller forwards const VkDescriptorSet* and
++// const VkBuffer* as the outer pointer without a conversion. Both ARM64
++// and x86-64 are LP64, where their immutable handle-array elements are
++// eight-byte opaque handles. Admit only these exact two types for the
++// measured seven/eight-argument path, not arbitrary nested pointers.
+ template <typename T>
++constexpr bool IsImmutableVulkanHandleArray() {
++  if constexpr (std::is_pointer_v<T>) {
++    using Element = std::remove_pointer_t<T>;
++    if constexpr (std::is_const_v<Element> && std::is_pointer_v<std::remove_cv_t<Element>>) {
++      using Handle = std::remove_cv_t<Element>;
++      using Tag = std::remove_pointer_t<Handle>;
++      return std::is_same_v<Tag, ::VkDescriptorSet_T> || std::is_same_v<Tag, ::VkBuffer_T>;
++    }
++  }
++  return false;
++}
++
++template <typename T, bool kAllowVulkanHandleArray = false>
+ constexpr unsigned DirectVoidArgumentWidth() {
+   if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) {
+     return sizeof(T) == 4 || sizeof(T) == 8 ? sizeof(T) : 0;
+   } else if constexpr (std::is_pointer_v<T>) {
+     using Pointee = std::remove_cv_t<std::remove_pointer_t<T>>;
+     // Callback/JNI pointers use distinct marshalling and must not reach the fast
+-    // path. Nested pointer types also stay with the ordinary typed marshaller.
+-    if constexpr (!std::is_function_v<Pointee> && !std::is_pointer_v<Pointee> &&
+-                  !std::is_same_v<Pointee, JNIEnv> && sizeof(T) == 8) {
++    // path. Arbitrary nested pointers retain the ordinary typed marshaller.
++    if constexpr (sizeof(T) == 8 &&
++                  ((!std::is_function_v<Pointee> && !std::is_pointer_v<Pointee> &&
++                    !std::is_same_v<Pointee, JNIEnv>) ||
++                   (kAllowVulkanHandleArray && IsImmutableVulkanHandleArray<T>()))) {
+       return 8;
+     }
+   }
+   return 0;
+@@ -123,13 +151,14 @@
+   // The direct machine-code call cannot reproduce compiler CFI checks.
+   return {};
+ #endif
+ #endif
+-  if constexpr (std::is_same_v<Res, void> && sizeof...(Args) <= 6 &&
+-                ((DirectVoidArgumentWidth<Args>() != 0) && ...)) {
++  constexpr bool kStackArgs = sizeof...(Args) > 6;
++  if constexpr (std::is_same_v<Res, void> && sizeof...(Args) <= 8 &&
++                ((DirectVoidArgumentWidth<Args, kStackArgs>() != 0) && ...)) {
+     unsigned mask = 0;
+     [[maybe_unused]] unsigned index = 0;
+-    ((mask |= unsigned(DirectVoidArgumentWidth<Args>() == 8) << index++), ...);
++    ((mask |= unsigned(DirectVoidArgumentWidth<Args, kStackArgs>() == 8) << index++), ...);
+     return {static_cast<uint8_t>(sizeof...(Args)), static_cast<uint8_t>(mask)};
+   }
+   return {};
+ }
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -127,12 +127,29 @@
+   CHECK(spec.enabled());
+   CHECK(callee);
+   GenTrampolineAdaptorImpl(mc, pc, name, [&](x86_64::Assembler& as) {
+     // State is already synchronized, residence is outside generated code and
+-    // the same host stack/TLS as the ordinary marshaller is active. Load the
+-    // six integer-class arguments directly from the AAPCS64 register slots.
++    // the same host stack/TLS as the ordinary marshaller is active. The
++    // first six AAPCS64 integer-class arguments go in SysV registers;
++    // x6 and x7, if used, go in two eight-byte outgoing stack slots.
++    // The adaptor is 16-byte aligned at the SysV call boundary. Reserving
++    // 16 bytes for either arity keeps that alignment, including arity seven.
++    if (spec.argc > 6) {
++      as.Subq(as.rsp, int32_t{16});
++      for (unsigned i = 6; i < spec.argc; ++i) {
++        int32_t offset = offsetof(ThreadState, cpu.x) + i * sizeof(uint64_t);
++        if (spec.wide_mask & (1u << i)) {
++          as.Movq(as.rax, {.base = as.rbp, .disp = offset});
++        } else {
++          // Preserve the argument's low 32-bit signed/unsigned representation.
++          // A 32-bit MOV zero-extends RAX; the typed SysV callee reads W-width.
++          as.Movl(as.rax, {.base = as.rbp, .disp = offset});
++        }
++        as.Movq({.base = as.rsp, .disp = static_cast<int32_t>((i - 6) * sizeof(uint64_t))}, as.rax);
++      }
++    }
+     x86_64::Assembler::Register args[] = {as.rdi, as.rsi, as.rdx, as.rcx, as.r8, as.r9};
+-    for (unsigned i = 0; i < spec.argc; ++i) {
++    for (unsigned i = 0; i < spec.argc && i < 6; ++i) {
+       int32_t offset = offsetof(ThreadState, cpu.x) + i * sizeof(uint64_t);
+       if (spec.wide_mask & (1u << i)) {
+         as.Movq(args[i], {.base = as.rbp, .disp = offset});
+       } else {
+@@ -141,8 +158,11 @@
+     }
+     // The same call/ret boundary as the tail-called C++ marshaller, but this
+     // static call site names the bound callee instead of a shared indirect JMP.
+     as.Call(callee);
++    if (spec.argc > 6) {
++      as.Addq(as.rsp, int32_t{16});
++    }
+   });
+ }
+ #endif
+ 
+diff --git a/cpu_emulation/code_gen_lib/code_gen_lib_test.cc b/cpu_emulation/code_gen_lib/code_gen_lib_test.cc
+--- a/cpu_emulation/code_gen_lib/code_gen_lib_test.cc
++++ b/cpu_emulation/code_gen_lib/code_gen_lib_test.cc
+@@ -106,8 +106,50 @@
+   EXPECT_TRUE(g_called);
+   EXPECT_EQ(ToGuestAddr(&g_ret_insn), g_state.cpu.insn_addr);
+   EXPECT_EQ(ToGuestAddr(&g_arg), g_state.cpu.x[0]);
+   EXPECT_EQ(0xdead'beef'ffff'ffefULL, g_state.cpu.x[1]);
++}
++
++void CheckDirectVoidStack7(void* a, int32_t b, uint64_t c, uint32_t d, void* e, uint32_t f,
++                           int32_t g) {
++  CheckDirectVoidArgs(a, b, c, d, e, static_cast<int32_t>(f));
++  EXPECT_EQ(INT32_MIN, g);
++  EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) & 15u);
++}
++
++void CheckDirectVoidStack8(void* a, int32_t b, uint64_t c, uint32_t d, void* e, int32_t f,
++                           uint32_t g, uint64_t h) {
++  CheckDirectVoidArgs(a, b, c, d, e, f);
++  EXPECT_EQ(0x8000'0000u, g);
++  EXPECT_EQ(0x1234'5678'cafe'beefULL, h);
++  EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) & 15u);
++}
++
++TEST(CodeGenLib, DirectVoidStackArgumentsSevenAndEight) {
++  const HostCode targets[] = {AsHostCode(CheckDirectVoidStack7), AsHostCode(CheckDirectVoidStack8)};
++  const DirectVoidCallSpec specs[] = {{7, 0b00010101}, {8, 0b10010101}};
++  for (unsigned i = 0; i < 2; ++i) {
++    MachineCode machine_code;
++    GenDirectVoidTrampolineAdaptor(&machine_code, ToGuestAddr(&g_insn), targets[i],
++                                    "CheckDirectVoidStack", specs[i]);
++    ScopedExecRegion exec(&machine_code);
++    g_called = false;
++    g_state.cpu.insn_addr = 0;
++    g_state.cpu.x[0] = ToGuestAddr(&g_arg);
++    g_state.cpu.x[1] = 0xdead'beef'ffff'ffefULL;
++    g_state.cpu.x[2] = 0x1234'5678'9abc'def0ULL;
++    g_state.cpu.x[3] = 0xcafe'cafe'ffff'ff11ULL;
++    g_state.cpu.x[4] = ToGuestAddr(&g_insn);
++    g_state.cpu.x[5] = 0xfeed'face'ffff'feffULL;
++    g_state.cpu.x[6] = 0xa5a5'face'8000'0000ULL;
++    g_state.cpu.x[7] = 0x1234'5678'cafe'beefULL;
++    SetLinkRegister(g_state.cpu, ToGuestAddr(&g_ret_insn));
++    TestingRunGeneratedCode(&g_state, exec.get(), ToGuestAddr(&g_ret_insn));
++    EXPECT_TRUE(g_called);
++    EXPECT_EQ(ToGuestAddr(&g_ret_insn), g_state.cpu.insn_addr);
++    EXPECT_EQ(0xa5a5'face'8000'0000ULL, g_state.cpu.x[6]);
++    EXPECT_EQ(0x1234'5678'cafe'beefULL, g_state.cpu.x[7]);
++  }
+ }
+ #endif
+ 
+ #if defined(__i386__)
+diff --git a/guest_abi/arm64/trampoline_func_generator_test_arm64.cc b/guest_abi/arm64/trampoline_func_generator_test_arm64.cc
+--- a/guest_abi/arm64/trampoline_func_generator_test_arm64.cc
++++ b/guest_abi/arm64/trampoline_func_generator_test_arm64.cc
+@@ -82,10 +82,26 @@
+   EXPECT_FALSE((GetDirectVoidCallSpec<void, uint16_t>()).enabled());
+   EXPECT_FALSE((GetDirectVoidCallSpec<void, JNIEnv*>()).enabled());
+   EXPECT_FALSE((GetDirectVoidCallSpec<void, void**>()).enabled());
+   EXPECT_FALSE((GetDirectVoidCallSpec<void, void(*)()>()).enabled());
++  EXPECT_EQ((DirectVoidCallSpec{7, 0x7f}),
++            (GetDirectVoidCallSpec<void, uint64_t, uint64_t, uint64_t,
++                                   uint64_t, uint64_t, uint64_t, uint64_t>()));
++  EXPECT_EQ((DirectVoidCallSpec{8, 0xA5}),
++            (GetDirectVoidCallSpec<void, void*, uint32_t, void*, uint32_t, uint32_t,
++                                   ::VkDescriptorSet_T* const*, uint32_t, const uint32_t*>()));
++  EXPECT_EQ((DirectVoidCallSpec{7, 0x79}),
++            (GetDirectVoidCallSpec<void, void*, uint32_t, uint32_t, ::VkBuffer_T* const*,
++                                   const uint64_t*, const uint64_t*, const uint64_t*>()));
++  EXPECT_FALSE((GetDirectVoidCallSpec<void, void*, uint32_t, uint32_t, ::VkBuffer_T* const*,
++                                        const uint64_t*>()).enabled());
+   EXPECT_FALSE((GetDirectVoidCallSpec<void, uint64_t, uint64_t, uint64_t,
+-                                      uint64_t, uint64_t, uint64_t, uint64_t>()).enabled());
++                                        uint64_t, uint64_t, uint64_t, void**>()).enabled());
++  EXPECT_FALSE((GetDirectVoidCallSpec<void, uint64_t, uint64_t, uint64_t,
++                                        uint64_t, uint64_t, uint64_t, ::VkBuffer_T**>()).enabled());
++  EXPECT_FALSE((GetDirectVoidCallSpec<void, uint64_t, uint64_t, uint64_t,
++                                        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
++                                        uint64_t>()).enabled());
+   const auto typed = GetTrampolineFunc<void(void*, uint32_t)>();
+   EXPECT_EQ((DirectVoidCallSpec{2, 1}), typed.direct);
+   TrampolineFunc original = typed;
+   EXPECT_NE(nullptr, original);

@@ -1,0 +1,263 @@
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index 7654f49..5729cf0 100644
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -164,6 +164,45 @@ void GenDirectVoidTrampolineAdaptor(MachineCode* mc,
+     }
+   });
+ }
++
++// Same host call, same synchronized guest state, same residence and pending
++// signal handling as the ordinary registered stub. Only the redundant C++
++// ABI-wrapper call/return and its saved ThreadState pointer are removed.
++void GenDirectLibcTrampolineAdaptor(MachineCode* mc,
++                                    GuestAddr pc,
++                                    HostCode callee,
++                                    const char* name,
++                                    DirectLibcCallKind kind) {
++  CHECK(callee);
++  GenTrampolineAdaptorImpl(mc, pc, name, [&](x86_64::Assembler& as) {
++    constexpr int32_t kX0 = offsetof(ThreadState, cpu.x[0]);
++    constexpr int32_t kX1 = offsetof(ThreadState, cpu.x[1]);
++    constexpr int32_t kX2 = offsetof(ThreadState, cpu.x[2]);
++    as.Movq(as.rdi, {.base = as.rbp, .disp = kX0});
++    switch (kind) {
++      case DirectLibcCallKind::kMemcmp:
++        // int memcmp(const void*, const void*, size_t), all args full-width.
++        as.Movq(as.rsi, {.base = as.rbp, .disp = kX1});
++        as.Movq(as.rdx, {.base = as.rbp, .disp = kX2});
++        break;
++      case DirectLibcCallKind::kMemchr:
++        // void* memchr(const void*, int, size_t); int is the low 32 bits.
++        as.Movl(as.rsi, {.base = as.rbp, .disp = kX1});
++        as.Movq(as.rdx, {.base = as.rbp, .disp = kX2});
++        break;
++      case DirectLibcCallKind::kStrlen:
++        // size_t strlen(const char*), a single pointer argument.
++        break;
++    }
++    as.Call(callee);
++    if (kind == DirectLibcCallKind::kMemcmp) {
++      // The SysV high half of an int result is unspecified. Match the
++      // current corrected 0050 marshaller: return through w0, not signed x0.
++      as.Movl(as.rax, as.rax);
++    }
++    as.Movq({.base = as.rbp, .disp = kX0}, as.rax);
++  });
++}
+ #endif
+ 
+ void EmitSyscall(x86_64::Assembler* as, GuestAddr pc) {
+diff --git a/cpu_emulation/code_gen_lib/code_gen_lib_test.cc b/cpu_emulation/code_gen_lib/code_gen_lib_test.cc
+index 3e2d2af..031a9d9 100644
+--- a/cpu_emulation/code_gen_lib/code_gen_lib_test.cc
++++ b/cpu_emulation/code_gen_lib/code_gen_lib_test.cc
+@@ -17,6 +17,7 @@
+ #include "gtest/gtest.h"
+ 
+ #include <bit>
++#include <cerrno>
+ #include <cstdint>
+ 
+ #if defined(__i386__)
+@@ -150,6 +151,86 @@ TEST(CodeGenLib, DirectVoidStackArgumentsSevenAndEight) {
+     EXPECT_EQ(0x1234'5678'cafe'beefULL, g_state.cpu.x[7]);
+   }
+ }
++
++// Raw ABI witness intentionally puts unrelated bits above the int result.
++// The direct memcmp adaptor must materialize only its low 32 bits in x0.
++uint64_t DirectMemcmpWitness(const void* a, const void* b, size_t n) {
++  EXPECT_EQ(&g_arg, a);
++  EXPECT_EQ(&g_insn, b);
++  EXPECT_EQ(0x100000057ULL, n);
++  EXPECT_EQ(kOutsideGeneratedCode, g_state.residence);
++  EXPECT_EQ(ToGuestAddr(&g_insn), g_state.cpu.insn_addr);
++  g_called = true;
++  errno = EDOM;
++  return 0xdecafbad'fffffff9ULL;
++}
++
++void* DirectMemchrWitness(const void* a, int value, size_t n) {
++  EXPECT_EQ(&g_arg, a);
++  EXPECT_EQ(-17, value);
++  EXPECT_EQ(0x100000057ULL, n);
++  EXPECT_EQ(kOutsideGeneratedCode, g_state.residence);
++  EXPECT_EQ(ToGuestAddr(&g_insn), g_state.cpu.insn_addr);
++  g_called = true;
++  errno = EDOM;
++  return &g_ret_insn;
++}
++
++size_t DirectStrlenWitness(const char* a) {
++  EXPECT_EQ(ToGuestAddr(&g_arg), ToGuestAddr(a));
++  EXPECT_EQ(kOutsideGeneratedCode, g_state.residence);
++  EXPECT_EQ(ToGuestAddr(&g_insn), g_state.cpu.insn_addr);
++  g_called = true;
++  errno = EDOM;
++  return 0x100000057ULL;
++}
++
++TEST(CodeGenLib, GenDirectLibcTrampolineAdaptorExactWidthAndReturn) {
++  struct Case {
++    DirectLibcCallKind kind;
++    HostCode callee;
++    uint64_t arg1;
++    uint64_t expected;
++  };
++  const Case cases[] = {
++      {DirectLibcCallKind::kMemcmp,
++       AsHostCode(DirectMemcmpWitness),
++       ToGuestAddr(&g_insn),
++       0xfffffff9ULL},
++      {DirectLibcCallKind::kMemchr,
++       AsHostCode(DirectMemchrWitness),
++       0xdeadbeef'ffffffefULL,
++       ToGuestAddr(&g_ret_insn)},
++      {DirectLibcCallKind::kStrlen,
++       AsHostCode(DirectStrlenWitness),
++       0x12345678'9abcdef0ULL,
++       0x100000057ULL},
++  };
++  for (const auto& c : cases) {
++    MachineCode mc;
++    GenDirectLibcTrampolineAdaptor(
++        &mc, ToGuestAddr(&g_insn), c.callee, "direct_libc_witness", c.kind);
++    ScopedExecRegion exec(&mc);
++    g_called = false;
++    g_state.cpu.insn_addr = 0;
++    g_state.cpu.x[0] = ToGuestAddr(&g_arg);
++    g_state.cpu.x[1] = c.arg1;
++    g_state.cpu.x[2] = 0x100000057ULL;
++    g_state.cpu.x[3] = 0xfeedface'abcdef12ULL;
++    SetLinkRegister(g_state.cpu, ToGuestAddr(&g_ret_insn));
++    errno = ECHILD;
++    TestingRunGeneratedCode(&g_state, exec.get(), ToGuestAddr(&g_ret_insn));
++    int observed_errno = errno;
++    EXPECT_TRUE(g_called);
++    EXPECT_EQ(EDOM, observed_errno);
++    EXPECT_EQ(c.expected, g_state.cpu.x[0]);
++    EXPECT_EQ(c.arg1, g_state.cpu.x[1]);
++    EXPECT_EQ(0x100000057ULL, g_state.cpu.x[2]);
++    EXPECT_EQ(0xfeedface'abcdef12ULL, g_state.cpu.x[3]);
++    EXPECT_EQ(ToGuestAddr(&g_ret_insn), g_state.cpu.insn_addr);
++    EXPECT_EQ(ToGuestAddr(&g_ret_insn), GetLinkRegister(g_state.cpu));
++  }
++}
+ #endif
+ 
+ #if defined(__i386__)
+diff --git a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/gen_adaptor.h b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/gen_adaptor.h
+index f6fbf99..b4564cc 100644
+--- a/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/gen_adaptor.h
++++ b/cpu_emulation/code_gen_lib/include/berberis/code_gen_lib/gen_adaptor.h
+@@ -38,6 +38,12 @@ void GenDirectVoidTrampolineAdaptor(MachineCode* mc,
+                                     HostCode callee,
+                                     const char* name,
+                                     DirectVoidCallSpec spec);
++
++void GenDirectLibcTrampolineAdaptor(MachineCode* mc,
++                                    GuestAddr pc,
++                                    HostCode callee,
++                                    const char* name,
++                                    DirectLibcCallKind kind);
+ #endif
+ 
+ }  // namespace berberis
+diff --git a/proxy_loader/proxy_library_builder.cc b/proxy_loader/proxy_library_builder.cc
+index a8557b4..ea96eff 100644
+--- a/proxy_loader/proxy_library_builder.cc
++++ b/proxy_loader/proxy_library_builder.cc
+@@ -343,6 +343,39 @@ void ProxyLibraryBuilder::InterceptSymbol(GuestAddr guest_addr, const char* name
+         // symbols and guest/local implementations on their original paths.
+         if (function.thunk == nullptr && thunk != reinterpret_cast<void*>(DoBadThunk) &&
+             strcmp(library_name_, "libc.so") == 0) {
++          // Preserve compiler checks in instrumented builds, just like the
++          // typed-void direct path. No call-target-name lookup on a hot call.
++#if !defined(__clang__)
++          constexpr bool kDirectLibcAllowed = true;
++#elif __has_feature(cfi_icall) || __has_feature(kcfi) || \
++    __has_feature(undefined_behavior_sanitizer)
++          constexpr bool kDirectLibcAllowed = false;
++#else
++          constexpr bool kDirectLibcAllowed = true;
++#endif
++          if (kDirectLibcAllowed) {
++            if (strcmp(name, "memcmp") == 0 && thunk == AsHostCode(&std::memcmp)) {
++              MakeDirectLibcTrampolineCallable(
++                  guest_addr, false, thunk, name, DirectLibcCallKind::kMemcmp);
++              return;
++            }
++            if (strcmp(name, "strlen") == 0 && thunk == AsHostCode(&std::strlen)) {
++              MakeDirectLibcTrampolineCallable(
++                  guest_addr, false, thunk, name, DirectLibcCallKind::kStrlen);
++              return;
++            }
++#if defined(__BIONIC__)
++            using MemchrFn = void* (*)(const void*, int, size_t);
++#else
++            using MemchrFn = const void* (*)(const void*, int, size_t);
++#endif
++            if (strcmp(name, "memchr") == 0 &&
++                thunk == AsHostCode(static_cast<MemchrFn>(&std::memchr))) {
++              MakeDirectLibcTrampolineCallable(
++                  guest_addr, false, thunk, name, DirectLibcCallKind::kMemchr);
++              return;
++            }
++          }
+           if (strcmp(name, "memcmp") == 0) {
+             MakeTrampolineCallable(guest_addr, false, Arm64LibcMemcmp, thunk, name);
+             return;
+diff --git a/runtime_primitives/host_function_wrapper_impl_arm64.cc b/runtime_primitives/host_function_wrapper_impl_arm64.cc
+index 2e57a53..f1fa96a 100644
+--- a/runtime_primitives/host_function_wrapper_impl_arm64.cc
++++ b/runtime_primitives/host_function_wrapper_impl_arm64.cc
+@@ -47,5 +47,27 @@ void MakeDirectVoidTrampolineCallable(GuestAddr pc,
+       &context);
+ }
+ 
++void MakeDirectLibcTrampolineCallable(GuestAddr pc,
++                                      bool is_host_func,
++                                      HostCode func,
++                                      const char* name,
++                                      DirectLibcCallKind kind) {
++  struct Context {
++    GuestAddr pc;
++    HostCode func;
++    const char* name;
++    DirectLibcCallKind kind;
++  } context{pc, func, name, kind};
++  InstallTrampolineWithGenerator(
++      pc,
++      is_host_func,
++      name,
++      [](MachineCode* mc, const void* opaque) {
++        const auto& c = *static_cast<const Context*>(opaque);
++        GenDirectLibcTrampolineAdaptor(mc, c.pc, c.func, c.name, c.kind);
++      },
++      &context);
++}
++
+ }  // namespace berberis
+ #endif
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h b/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h
+index a2b2eeb..61eae46 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h
+@@ -70,6 +70,16 @@ void MakeDirectVoidTrampolineCallable(GuestAddr pc,
+                                       HostCode func,
+                                       const char* name,
+                                       DirectVoidCallSpec spec);
++
++// Existing system libc stubs with exact integer-class LP64 signatures. No
++// guest IFUNC discovery, callback or floating-point/aggregate ABI is involved.
++enum class DirectLibcCallKind : uint8_t { kMemcmp, kMemchr, kStrlen };
++
++void MakeDirectLibcTrampolineCallable(GuestAddr pc,
++                                      bool is_host_func,
++                                      HostCode func,
++                                      const char* name,
++                                      DirectLibcCallKind kind);
+ #endif
+ 
+ struct NamedTrampolineFunc {

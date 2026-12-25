@@ -1,0 +1,131 @@
+--- a/android_api/libvulkan/proxy/gen_vulkan.go
++++ b/android_api/libvulkan/proxy/gen_vulkan.go
+@@ -2762,6 +2762,20 @@
+ 			if name == "VkSubmitInfo" && host_arch == cpp_types.X86_64 && guest_arch == cpp_types.Arm64 {
+ 				data_borrow = "  if (size <= 4) {\n    if (auto* borrowed = TryBorrowVulkanSubmitArray<VkSubmitInfo, GuestType<VkSubmitInfo>, GuestType<VkSemaphore>, GuestType<VkPipelineStageFlags>, GuestType<VkCommandBuffer>>(ToGuestAddr(new_value), size, GetGuestAddrRangeEnd(), BERBERIS_VK_STRUCTURE_TYPE_SUBMIT_INFO)) {\n      return borrowed;\n    }\n  }\n"
+ 			}
++			if host_arch == cpp_types.X86_64 && guest_arch == cpp_types.Arm64 {
++				var barrierKind, expectedType string
++				switch name {
++				case "VkMemoryBarrier":
++					barrierKind, expectedType = "Memory", "MEMORY_BARRIER"
++				case "VkBufferMemoryBarrier":
++					barrierKind, expectedType = "Buffer", "BUFFER_MEMORY_BARRIER"
++				case "VkImageMemoryBarrier":
++					barrierKind, expectedType = "Image", "IMAGE_MEMORY_BARRIER"
++				}
++				if barrierKind != "" {
++					data_borrow = fmt.Sprintf("  if (size <= 4) {\n    if (auto* borrowed = TryBorrowVulkanBarrierArray<BarrierArrayKind::%s, %s, GuestType<%s>>(ToGuestAddr(new_value), size, GetGuestAddrRangeEnd(), BERBERIS_VK_STRUCTURE_TYPE_%s)) {\n      return borrowed;\n    }\n  }\n", barrierKind, name, name, expectedType)
++				}
++			}
+ 			if isInputCompatible(typе, host_arch, guest_arch) {
+ 				_, err = fmt.Fprintf(w, `class GuestType<const %[1]s*>::HostArrayHolder {
+  public:
+--- /dev/null
++++ b/android_api/libvulkan/proxy/vulkan_borrow_barrier_array.h
+@@ -0,0 +1,95 @@
++// Copyright (C) 2026 ModAVD contributors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//     http://www.apache.org/licenses/LICENSE-2.0
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#ifndef BERBERIS_VULKAN_BORROW_BARRIER_ARRAY_H_
++#define BERBERIS_VULKAN_BORROW_BARRIER_ARRAY_H_
++
++#include "vulkan_borrow_submit_array.h"
++
++namespace berberis {
++
++enum class BarrierArrayKind { Memory, Buffer, Image };
++
++// Restricted to the three original Vulkan barrier types. Their generated
++// marshaller's only semantic conversion is pNext; GuestType of a scalar,
++// handle or inline compatible structure converts identically. Prove every
++// field and the whole array stride at compile time, including the inline
++// subresourceRange wrapper (whose Type is exactly the host struct).
++template <BarrierArrayKind Kind, typename H, typename G>
++constexpr bool BarrierArrayLayoutMatches() {
++  if constexpr (std::endian::native != std::endian::little ||
++                sizeof(void*) != 8 || sizeof(GuestAddr) != 8 ||
++                !std::is_same_v<H, typename G::Type> ||
++                !std::is_standard_layout_v<H> || !std::is_standard_layout_v<G> ||
++                !std::is_trivially_copyable_v<H> || !std::is_trivially_copyable_v<G> ||
++                sizeof(H) != sizeof(G) || alignof(H) != alignof(G)) {
++    return false;
++  } else {
++#define BERBERIS_BARRIER_FIELD_MATCHES(member) \
++    (offsetof(H, member) == offsetof(G, member) && \
++     SubmitMemberLayoutMatches<decltype(std::declval<H>().member), \
++                               decltype(std::declval<G>().member)>())
++    constexpr bool common = BERBERIS_BARRIER_FIELD_MATCHES(sType) &&
++                            BERBERIS_BARRIER_FIELD_MATCHES(pNext) &&
++                            BERBERIS_BARRIER_FIELD_MATCHES(srcAccessMask) &&
++                            BERBERIS_BARRIER_FIELD_MATCHES(dstAccessMask);
++    if constexpr (Kind == BarrierArrayKind::Memory) {
++      return common;
++    } else if constexpr (Kind == BarrierArrayKind::Buffer) {
++      return common &&
++             BERBERIS_BARRIER_FIELD_MATCHES(srcQueueFamilyIndex) &&
++             BERBERIS_BARRIER_FIELD_MATCHES(dstQueueFamilyIndex) &&
++             BERBERIS_BARRIER_FIELD_MATCHES(buffer) &&
++             BERBERIS_BARRIER_FIELD_MATCHES(offset) &&
++             BERBERIS_BARRIER_FIELD_MATCHES(size);
++    } else if constexpr (Kind == BarrierArrayKind::Image) {
++      return common &&
++             BERBERIS_BARRIER_FIELD_MATCHES(oldLayout) &&
++             BERBERIS_BARRIER_FIELD_MATCHES(newLayout) &&
++             BERBERIS_BARRIER_FIELD_MATCHES(srcQueueFamilyIndex) &&
++             BERBERIS_BARRIER_FIELD_MATCHES(dstQueueFamilyIndex) &&
++             BERBERIS_BARRIER_FIELD_MATCHES(image) &&
++             BERBERIS_BARRIER_FIELD_MATCHES(subresourceRange);
++    } else {
++      return false;
++    }
++#undef BERBERIS_BARRIER_FIELD_MATCHES
++  }
++}
++
++// Vulkan input objects must remain valid and unchanged in this synchronous
++// call. An extension-bearing or otherwise unproven array ALWAYS uses the
++// original allocator and field/extension conversion.
++template <BarrierArrayKind Kind, typename H, typename G, typename SType>
++const H* TryBorrowVulkanBarrierArray(GuestAddr address, size_t count, GuestAddr limit,
++                                     SType expected_type) {
++  if constexpr (!BarrierArrayLayoutMatches<Kind, H, G>()) {
++    return nullptr;
++  } else {
++    if (count == 0 || count > 4 || address == kNullGuestAddr ||
++        address % alignof(G) != 0 || address >= limit ||
++        count > (limit - address) / sizeof(G)) {
++      return nullptr;
++    }
++    const G* entries = ToHostAddr<const G>(address);
++    for (size_t i = 0; i < count; ++i) {
++      if (static_cast<SType>(entries[i].sType) != expected_type ||
++          ToGuestAddr(entries[i].pNext) != kNullGuestAddr) {
++        return nullptr;
++      }
++    }
++    return ToHostAddr<const H>(address);
++  }
++}
++
++}  // namespace berberis
++
++#endif  // BERBERIS_VULKAN_BORROW_BARRIER_ARRAY_H_
+--- a/android_api/libvulkan/proxy/vulkan_xml.h
++++ b/android_api/libvulkan/proxy/vulkan_xml.h
+@@ -38,6 +38,7 @@
+ 
+ #include "binary_search.h"
+ #include "vulkan_borrow_submit_array.h"
++#include "vulkan_borrow_barrier_array.h"
+ #endif
+ 
+ // Note: we only need these defines at the end of xvulkan_xml-inl.h and would like to not include it
