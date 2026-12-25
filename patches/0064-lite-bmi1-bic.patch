@@ -99,7 +99,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region
 +                  TestingRunGeneratedCode(&state_, host, end);
 +                  if (a.rd != 31) EXPECT_EQ(state_.cpu.x[a.rd], want);
 +                  EXPECT_EQ(state_.cpu.x[4], (flags & CPUState::kFlagZero) ? 11u : 22u);
-+                  EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, flags);
++                  EXPECT_EQ(static_cast<uint32_t>(state_.cpu.flags & kFlagsNZCVMask), flags);
 +                  if (a.rd != 1) EXPECT_EQ(state_.cpu.x[1], x);
 +                  if (a.rd != 2) EXPECT_EQ(state_.cpu.x[2], y);
 +                }
