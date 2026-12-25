@@ -1,0 +1,82 @@
+--- a/android_api/libvulkan/proxy/gen_vulkan.go
++++ b/android_api/libvulkan/proxy/gen_vulkan.go
+@@ -202,6 +202,27 @@
+ 		return err
+ 	}
+ 
++	// Only skip side-channel command-buffer tracking if the exact generated
++	// host converter cannot consult it. doesNeedHolder is the same predicate
++	// makeInitializerList uses to emit the conditional inheritance conversion.
++	// Preserve tracking on every other architecture and when the field changes.
++	trackCommandBufferInheritance := true
++	if host_arch == cpp_types.X86_64 && guest_arch == cpp_types.Arm64 {
++		if t, ok := types["VkCommandBufferBeginInfo"]; ok {
++			for i := uint(0); i < t.NumField(cpp_types.FirstArch); i++ {
++				f := t.Field(i, cpp_types.FirstArch)
++				if f.Name() == "pInheritanceInfo" {
++					trackCommandBufferInheritance = doesNeedHolder(cpp_types.ConstType(f.Type()), host_arch, guest_arch)
++					break
++				}
++			}
++		}
++	}
++	_, err = fmt.Fprintf(out_file, "\ninline constexpr bool kTrackCommandBufferInheritance = %t;\n", trackCommandBufferInheritance)
++	if err != nil {
++		return err
++	}
++
+ 	_, err = fmt.Fprint(out_file,
+ 		`
+ 
+--- a/android_api/libvulkan/proxy/vulkan_trampolines.cc
++++ b/android_api/libvulkan/proxy/vulkan_trampolines.cc
+@@ -59,18 +59,20 @@
+   VkCommandBuffer* pCommandBuffers_host = pCommandBuffers_guest;
+   auto&& [ret] = GuestReturnReference<PFN_vkAllocateCommandBuffers>(state);
+   ret = callee_function(device_host, pAllocateInfo_host, pCommandBuffers_host);
+-  if (ret >= VkResult::BERBERIS_VK_SUCCESS) {
+-    std::lock_guard lock(g_primary_command_buffer_mutex);
+-    for (uint32_t idx = 0; idx < pAllocateInfo_host->commandBufferCount; ++idx) {
+-      VkCommandBuffer command_buffer = pCommandBuffers_host[idx];
+-      // We may be called with the same set of command buffers because of layers.
+-      if (g_primary_command_buffer.find(command_buffer) != g_primary_command_buffer.end()) {
+-        continue;
++  if constexpr (kTrackCommandBufferInheritance) {
++    if (ret >= VkResult::BERBERIS_VK_SUCCESS) {
++      std::lock_guard lock(g_primary_command_buffer_mutex);
++      for (uint32_t idx = 0; idx < pAllocateInfo_host->commandBufferCount; ++idx) {
++        VkCommandBuffer command_buffer = pCommandBuffers_host[idx];
++        // We may be called with the same set of command buffers because of layers.
++        if (g_primary_command_buffer.find(command_buffer) != g_primary_command_buffer.end()) {
++          continue;
++        }
++        g_primary_command_buffer.insert(
++            std::pair{command_buffer,
++                      pAllocateInfo_host->level ==
++                          VkCommandBufferLevel::BERBERIS_VK_COMMAND_BUFFER_LEVEL_PRIMARY});
+       }
+-      g_primary_command_buffer.insert(
+-          std::pair{command_buffer,
+-                    pAllocateInfo_host->level ==
+-                        VkCommandBufferLevel::BERBERIS_VK_COMMAND_BUFFER_LEVEL_PRIMARY});
+     }
+   }
+ }
+@@ -81,7 +83,7 @@
+   bool out_of_memory;
+   VkCommandBuffer commandBuffer_host = commandBuffer_guest;
+   bool convert_inheritance_info = false;
+-  {
++  if constexpr (kTrackCommandBufferInheritance) {
+     std::lock_guard lock(g_primary_command_buffer_mutex);
+     if (auto it = g_primary_command_buffer.find(commandBuffer_guest);
+         it != g_primary_command_buffer.end()) {
+@@ -103,7 +105,7 @@
+   VkCommandPool commandPool_host = commandPool_guest;
+   std::uint32_t commandBufferCount_host = commandBufferCount_guest;
+   const VkCommandBuffer* pCommandBuffers_host = pCommandBuffers_guest;
+-  {
++  if constexpr (kTrackCommandBufferInheritance) {
+     std::lock_guard lock(g_primary_command_buffer_mutex);
+     for (uint32_t idx = 0; idx < commandBufferCount_host; ++idx) {
+       VkCommandBuffer command_buffer = pCommandBuffers_host[idx];
