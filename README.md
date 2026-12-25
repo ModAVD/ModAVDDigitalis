@@ -14,6 +14,7 @@ ModAVD 的 Windows 整包自带这个组件，新引擎的 Google Play 实例默
 | [`patches/`](patches/README.md) | 我们的补丁，按编号顺序打在转译器仓库上，每个补丁做什么见其中的 README |
 | `SHA256SUMS` | 组件 `system/` 目录下每个文件的哈希，构建结果必须和它一致 |
 | `VERSION`、`changelog.d/` | 组件版本和更新说明 |
+| [`bench/`](bench/README.md) | 测转译速度、核对浮点结果的工具，不进组件 |
 
 ## 改补丁或换上游版本
 
@@ -41,4 +42,4 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 
 ## 许可
 
-构建文件和补丁按 [Apache License 2.0](LICENSE) 发布，组件的来源见 [NOTICE](NOTICE)。
+构建文件和补丁按 [Apache License 2.0](LICENSE) 发布，`bench/` 按 [AGPL-3.0-or-later](bench/LICENSE) 发布。组件的来源见 [NOTICE](NOTICE)。
