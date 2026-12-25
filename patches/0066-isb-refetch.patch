@@ -1,0 +1,321 @@
+diff --git a/cpu_emulation/decoder/arm64_test/decoder_test.cc b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+--- a/cpu_emulation/decoder/arm64_test/decoder_test.cc
++++ b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+@@ -282,6 +282,7 @@
+   void Nop() { name = "Nop"; }
+   void DataMemoryBarrier(bool) { name = "DataMemoryBarrier"; }
+   void StoreStoreBarrier() { name = "StoreStoreBarrier"; }
++  void Isb() { name = "Isb"; }
+   void IcIvau(uint8_t) { name = "IcIvau"; }
+   void MteDataProc(const Decoder::MteDataProcArgs&) { name = "MteDataProc"; }
+   void MteLoadStore(const Decoder::MteLoadStoreArgs&) { name = "MteLoadStore"; }
+@@ -326,6 +327,18 @@
+   return rec;
+ }
+
++TEST(Arm64DecoderTest, InstructionSynchronizationBarrier) {
++  for (uint32_t imm = 0; imm < 16; ++imm) {
++    EXPECT_STREQ(Decode(0xd50330df | (imm << 8)).name, "Isb") << imm;
++  }
++  EXPECT_STREQ(Decode(0xd5033fbf).name, "DataMemoryBarrier");  // dmb sy
++  EXPECT_STREQ(Decode(0xd5033f9f).name, "DataMemoryBarrier");  // dsb sy
++  EXPECT_STREQ(Decode(0xd503305f).name, "Nop");                // clrex #0
++  EXPECT_STREQ(Decode(0xd50330ff).name, "Nop");                // sb
++  EXPECT_STRNE(Decode(0xd5023fdf).name, "Isb");                // different op1
++  EXPECT_STRNE(Decode(0xd5033fde).name, "Isb");                // different Rt
++}
++
+ // ============================================================================
+ // Load/store pair — LDPSW vs LDP (opc/bit30). The historical bug: the decoder
+ // ignored opc bit30, so LDPSW zero-extended instead of sign-extending, turning
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+@@ -2438,10 +2438,9 @@
+         // (a GPU reading a write-combining mapping), where Intel does not promise
+         // that a LOCKed instruction waits for earlier loads; those keep MFENCE.
+         //
+-        // ISB needs no DATA fence (guest code patching is handled via IC IVAU /
+-        // the translator's own cache invalidation, not guest ISB). CLREX clears
+-        // the LL/SC monitor, which we model as cmpxchg, and SB/TSB are
+-        // speculation/trace barriers — all remain NOPs.
++        // IC IVAU drops stale translations, but another thread may still be
++        // running one. ISB must fetch the next instruction again on that thread.
++        // CLREX (we model LL/SC as cmpxchg), SB and TSB remain NOPs.
+         const bool is_dmb = (op2 == 0b101);
+         const bool is_dsb = (op2 == 0b100);
+         const uint8_t barrier_type = crm & 0b11;  // 11=full, 00=reserved(full), 10=ST, 01=LD
+@@ -2450,6 +2449,8 @@
+           insn_consumer_->DataMemoryBarrier(cpus_only);
+         } else if ((is_dmb || is_dsb) && barrier_type == 0b10) {
+           insn_consumer_->StoreStoreBarrier();
++        } else if (op1 == 0b011 && op2 == 0b110 && rt == 31) {
++          insn_consumer_->Isb();
+         } else {
+           insn_consumer_->Nop();
+         }
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -366,6 +366,8 @@
+   // DMB/DSB of stores only (ST/ISHST/...).
+   void StoreStoreBarrier() { listener_->StoreStoreBarrier(); }
+
++  void Isb() { listener_->Isb(); }
++
+   // IC IVAU, Xt — invalidate the translation cache for the modified code line.
+   void IcIvau(uint8_t rt) { listener_->IcIvau(rt); }
+
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -3142,6 +3142,11 @@
+ }
+
+ bool HeavyOptimizerFrontend::IsRegionEndReached() const {
++  // Even if another branch targets the next instruction, ResolveJumps must
++  // not turn the dispatch after ISB into a branch within the old translation.
++  if (ends_with_isb_) {
++    return true;
++  }
+   if (!is_uncond_branch_) {
+     return false;
+   }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -223,6 +223,9 @@
+   void DataMemoryBarrier(bool cpus_only);
+   // Only stores to write-combining memory need it on x86.
+   void StoreStoreBarrier() { GenRaw<x86_64::Sfence>(); }
++
++  // Finalize emits the dispatch to the instruction after ISB.
++  void Isb() { ends_with_isb_ = true; }
+
+   //
+   // Immediate-form data processing.
+@@ -1374,6 +1377,7 @@
+   x86_64::MachineIRBuilder builder_;
+   MachineReg flag_register_;
+   bool is_uncond_branch_;
++  bool ends_with_isb_ = false;
+   // Set when ResolveJumps links a backward branch into an in-region loop
+   // (a real hot loop captured in this region). Used by the runtime to decide
+   // whether a small region — or a region that later bailed — is still worth
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -3382,6 +3382,9 @@
+
+   // Only stores to write-combining memory need it on x86.
+   void StoreStoreBarrier() { asm volatile("sfence" ::: "memory"); }
++
++  // The interpreter already fetches each instruction as it executes it.
++  void Isb() {}
+
+   // IC IVAU, Xt — Instruction Cache Invalidate by VA. ARM64 user-space JITs
+   // (e.g. PCRE2/sljit) issue this after writing new code at a (possibly reused)
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
+@@ -189,6 +189,7 @@
+   void Nop() { h = "Nop"; }
+   void DataMemoryBarrier(bool) { h = "DataMemoryBarrier"; }
+   void StoreStoreBarrier() { h = "StoreStoreBarrier"; }
++  void Isb() { h = "Isb"; }
+   void IcIvau(uint8_t) { h = "IcIvau"; }
+   void MteDataProc(const Decoder::MteDataProcArgs&) { h = "MteDataProc"; }
+   void MteLoadStore(const Decoder::MteLoadStoreArgs&) { h = "MteLoadStore"; }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -8931,22 +8931,24 @@
+   EXPECT_EQ(pair_mem.hi, 0x9ABCDEF09ABCDEF0ULL);
+ }
+
+-// Barrier instructions in the middle of a JIT region must compile through
+-// without breaking up the region or corrupting register values.  Catches a
+-// future Nop-handler regression that drops to interpreter (success_ = false)
+-// for any of DMB/DSB/ISB/WFE/YIELD.
+-TEST_F(Arm64LiteTranslateRegionTest, BarriersDoNotBreakRegion) {
++TEST_F(Arm64LiteTranslateRegionTest, DataBarriersAndHintsDoNotBreakRegion) {
+   static const uint32_t code[] = {
+       MovzX(0, 7),         // X0 = 7
+-      kDmbIsh,             // dmb ish — Nop in JIT
+-      kDsbIsh,             // dsb ish — Nop
+-      kIsb,                // isb     — Nop
++      kDmbIsh,
++      kDsbIsh,
+       kWfe,                // wfe     — Nop (HINT)
+       kYield,              // yield   — Nop (HINT)
+       AddImmX(0, 0, 5),    // X0 += 5 → 12
+   };
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+   EXPECT_EQ(state_.cpu.x[0], 12ULL);
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, IsbEndsRegionWithRegistersAndFlagsIntact) {
++  static const uint32_t code[] = {MovzX(0, 7), CmpImmX(0, 7), kIsb, AddImmX(0, 0, 5)};
++  ASSERT_TRUE(Run(code, ToGuestAddr(&code[3])));
++  EXPECT_EQ(state_.cpu.x[0], 7u);
++  EXPECT_NE(state_.cpu.flags & CPUState::kFlagZero, 0);
+ }
+
+ // FCVT*S/U scalar saturation diagnostic tests.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -26,7 +26,7 @@
+ //   StorePair, ApplyOffsetExtend, LoadReg, StoreReg, Svc(decl), Brk, Mrs,
+ //   Msr, LogicalShiftedReg, AddSubShiftedReg, AddSubExtendedReg,
+ //   ConditionalSelect, DataProc2Src, DataProc3Src, Nop, DataMemoryBarrier,
+-//   IcIvau, Undefined, MteDataProc, MteLoadStore
++//   StoreStoreBarrier, Isb, IcIvau, Undefined, MteDataProc, MteLoadStore
+
+   Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit,
+                      Register src, uint32_t imm) {
+@@ -1574,6 +1574,9 @@
+   // Only stores to write-combining memory need it on x86.
+   void StoreStoreBarrier() { as_.Sfence(); }
+
++  // Dispatch through the translation cache even on straight-line fall-through.
++  void Isb() { Branch(4); }
++
+   void IcIvau(uint8_t rt);
+
+   void Undefined() { success_ = false; }
+diff --git a/runtime/arm64/translator_x86_64_test.cc b/runtime/arm64/translator_x86_64_test.cc
+--- a/runtime/arm64/translator_x86_64_test.cc
++++ b/runtime/arm64/translator_x86_64_test.cc
+@@ -24,14 +24,17 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <memory>
++#include <thread>
+ #include <tuple>
+
+ #include "berberis/base/config.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
++#include "berberis/guest_os_primitives/guest_thread_manager.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/lite_translator/lite_translate_region.h"
++#include "berberis/runtime/execute_guest.h"
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+@@ -56,6 +59,113 @@
+ namespace {
+
+ class Arm64RuntimeTranslator : public TranslationTest {};
++
++// A branch around ISB must not let the optimizer link its fall-through back
++// into the same region. Stop at the dispatch and inspect the state there.
++TEST_F(Arm64RuntimeTranslator, IsbEndsRegionEvenAtForwardTarget) {
++  static const uint32_t code[] = {
++      0xf100041f,  // cmp x0, #1
++      0x54000041,  // b.ne next
++      0xd5033fdf,  // isb
++      0xd2800004,  // next: mov x4, #0
++      0xd65f03c0,  // ret
++  };
++  const GuestAddr pc = ToGuestAddr(code);
++  const GuestAddr next = ToGuestAddr(&code[3]);
++  ScopedGuestExecRegion exec(pc, sizeof(code));
++  for (bool heavy : {false, true}) {
++    SCOPED_TRACE(heavy);
++    auto [ok, piece, size, kind] = heavy ? HeavyOptimizeAndInstallRegion(pc)
++                                         : TryLiteTranslateAndInstallRegion(pc);
++    ASSERT_TRUE(ok);
++    EXPECT_EQ(size, next - pc);
++    ThreadState state{};
++    state.cpu.insn_addr = pc;
++    state.cpu.x[0] = 1;
++    state.cpu.x[4] = 7;
++    state.cpu.x[30] = next;
++    TestingRunGeneratedCode(&state, AsHostCode(piece.code), next);
++    EXPECT_EQ(state.cpu.insn_addr, next);
++    EXPECT_EQ(state.cpu.x[4], 7u);
++    EXPECT_NE(state.cpu.flags & CPUState::kFlagZero, 0);
++  }
++}
++
++// Keep the host entry that a reader has already fetched when the writer
++// changes the code. Re-entering at the guest PC would look up a new entry,
++// missing the bug whenever the writer finishes before the reader starts.
++TEST_F(Arm64RuntimeTranslator, IsbSeesCodePublishedByAnotherThread) {
++  alignas(128) static uint32_t reader[17] = {
++      0x88dffc03,  // ldar w3, [x0]
++      0x7100047f,  // cmp w3, #1
++      0x540001c1,  // b.ne done
++      0xd5033fdf,  // isb
++      0x52800004,  // mov w4, #0 (replaced)
++      0x1400000b,  // b done (reader[16], outside the invalidated cache line)
++  };
++  alignas(64) static const uint32_t writer[] = {
++      0xb9000041,  // str w1, [x2]
++      0xd50b7b22,  // dc cvau, x2
++      0xd5033b9f,  // dsb ish
++      0xd50b7522,  // ic ivau, x2
++      0xd5033b9f,  // dsb ish
++      0x889ffc03,  // stlr w3, [x0]
++      0x14000001,  // b .+4
++      0xd503201f,  // stop
++  };
++  const GuestAddr pc = ToGuestAddr(reader);
++  const GuestAddr target = ToGuestAddr(&reader[4]);
++  const GuestAddr done = ToGuestAddr(&reader[16]);
++  const GuestAddr published = ToGuestAddr(&writer[7]);
++  ScopedGuestExecRegion read_region(pc, sizeof(reader));
++  ScopedGuestExecRegion write_region(ToGuestAddr(writer), sizeof(writer));
++  auto* cache = TranslationCache::GetInstance();
++  auto* state = GetCurrentGuestThread()->state();
++  for (bool heavy : {false, true}) {
++    SCOPED_TRACE(heavy);
++    reader[4] = 0x52800004;
++    cache->InvalidateGuestRange(pc, done + 4);
++    auto [ok, piece, size, kind] = heavy ? HeavyOptimizeAndInstallRegion(pc)
++                                         : TryLiteTranslateAndInstallRegion(pc);
++    ASSERT_TRUE(ok);
++    EXPECT_EQ(size, target - pc);
++    ASSERT_TRUE(cache->SetStop(done));
++    ASSERT_TRUE(cache->SetStop(published));
++    // The writer must invalidate an existing translation of the target.
++    state->cpu.insn_addr = target;
++    state->cpu.x[4] = 42;
++    ExecuteGuest(state);
++    EXPECT_EQ(state->cpu.x[4], 0u);
++    EXPECT_NE(cache->PeekHostCode(target), kEntryNotTranslated);
++    EXPECT_NE(cache->PeekHostCode(target), kEntryInterpret);
++    for (uint32_t i = 1; i <= 16; ++i) {
++      uint32_t ready = 0;
++      std::thread publisher([&] {
++        auto* other = GetCurrentGuestThread()->state();
++        other->cpu.insn_addr = ToGuestAddr(writer);
++        other->cpu.x[0] = ToGuestAddr(&ready);
++        other->cpu.x[1] = 0x52800004 | (i << 5);  // mov w4, #i
++        other->cpu.x[2] = target;
++        other->cpu.x[3] = 1;
++        ExecuteGuest(other);
++      });
++      auto run = [&] {
++        state->cpu.insn_addr = pc;
++        state->cpu.x[0] = ToGuestAddr(&ready);
++        berberis_RunGeneratedCode(state, AsHostCode(piece.code));
++        ExecuteGuest(state);
++      };
++      run();
++      publisher.join();
++      // If the first LDAR preceded publication, retry the same entry once.
++      if (state->cpu.x[3] == 0) run();
++      EXPECT_EQ(state->cpu.x[3], 1u);
++      EXPECT_EQ(state->cpu.x[4], i);
++    }
++    cache->TestingClearStop(published);
++    cache->TestingClearStop(done);
++  }
++}
+
+ // A region the lite translator fully handles installs a kLiteTranslated entry.
+ TEST_F(Arm64RuntimeTranslator, LiteTranslateSupportedRegion) {
