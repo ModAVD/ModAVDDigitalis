@@ -1,0 +1,612 @@
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/simplify_scalar_simd_moves.h b/cpu_emulation/backend/include/berberis/backend/x86_64/simplify_scalar_simd_moves.h
+index 9091f873533b06b8cb1809c77ee1c7bac8a765e4..b086edfa84288f174f106813afbce8cbf5457208 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/simplify_scalar_simd_moves.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/simplify_scalar_simd_moves.h
+@@ -30,8 +30,8 @@ namespace berberis::x86_64 {
+ //   t = MOVQ(v);   x.s += t.s      // only 4 bytes of t are read: no MOVQ
+ //
+ // Replaces those with a full-width Copy, which later passes and the register
+-// allocator can remove. Also loads only 4 bytes of a guest register if no more
+-// are read, which gives the value a clean upper part.
++// allocator can remove. Also loads only 4 or 8 bytes of a guest register if no
++// more are read, which gives the value a clean upper part.
+ //
+ // Must run after RenameVRegs (each virtual register crosses a block boundary
+ // only through live_in and live_out) and the guest context passes, which do not
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/use_vex_three_operand_forms.h b/cpu_emulation/backend/include/berberis/backend/x86_64/use_vex_three_operand_forms.h
+index a1146cd47ec9bcbd9eee2f25db6f00a3030fc7e5..3c39e48787a2fe607eeb99b272ba1ffd9b688536 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/use_vex_three_operand_forms.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/use_vex_three_operand_forms.h
+@@ -18,6 +18,8 @@ namespace berberis::x86_64 {
+ // The AVX form reads a and writes d, so d no longer has to start as a copy of
+ // a: the allocator drops the move whenever a stays live past the operation.
+ // The caller runs this pass only on hosts with AVX.
++//
++// Operations with one source, like "PSHUFD d, d, imm", simply read a.
+ void UseVexThreeOperandForms(MachineIR* machine_ir);
+ 
+ }  // namespace berberis::x86_64
+diff --git a/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves.cc b/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves.cc
+index 5f89dd35509ca49a8ef1cb2bc24569d83e07f7a9..33ab2755fa598f808f27a86d4a47a359bbad7e88 100644
+--- a/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves.cc
++++ b/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves.cc
+@@ -59,6 +59,8 @@ enum class Shape {
+   kOrXor,
+   // dst = dst shifted by a constant within each lane of `size` bytes.
+   kShift,
++  // dst = op(dst or src1, src...) in each lane of `size` bytes, with op(0...) = 0.
++  kLanes,
+   // A definition without a value.
+   kUndefined,
+ };
+@@ -199,6 +201,17 @@ SimdInsn GetSimdInsn(const berberis::MachineInsn* insn) {
+     case kMachineOpPsllqXRegImm:
+     case kMachineOpPsrlqXRegImm:
+       return {Shape::kShift, kDouble};
++    case kMachineOpCvtdq2psXRegXReg:
++    case kMachineOpCvttps2dqXRegXReg:
++    case kMachineOpMaxpsXRegXReg:
++    case kMachineOpMinpsXRegXReg:
++    case kMachineOpPabsdXRegXReg:
++    case kMachineOpRoundpsXRegXRegImm:
++      return {Shape::kLanes, kSingle};
++    case kMachineOpMaxpdXRegXReg:
++    case kMachineOpMinpdXRegXReg:
++    case kMachineOpRoundpdXRegXRegImm:
++      return {Shape::kLanes, kDouble};
+     case kMachineOpPseudoDefReg:
+       return {Shape::kUndefined, kFull};
+     default:
+@@ -207,11 +220,24 @@ SimdInsn GetSimdInsn(const berberis::MachineInsn* insn) {
+ #undef BERBERIS_MEM_FORMS
+ }
+ 
++// Whether insn loads more than `bytes` low bytes of a guest register.
++bool IsWiderGuestLoad(const berberis::MachineInsn* insn, ByteCount bytes) {
++  switch (insn->opcode()) {
++    case kMachineOpMovdqaXRegMemBaseDisp:
++      return bytes <= kDouble && insn->RegAt(1) == kCPUStatePointer;
++    case kMachineOpMovsdXRegMemBaseDisp:
++      return bytes <= kSingle && insn->RegAt(1) == kCPUStatePointer;
++    default:
++      return false;
++  }
++}
++
+ class ScalarSimdMoves {
+  public:
+   explicit ScalarSimdMoves(MachineIR* machine_ir)
+       : machine_ir_(machine_ir),
+         blocks_(machine_ir->arena()),
++        block_of_id_(machine_ir->arena()),
+         insns_(machine_ir->arena()),
+         operands_(machine_ir->arena()),
+         live_regs_(machine_ir->arena()),
+@@ -259,6 +285,7 @@ class ScalarSimdMoves {
+   };
+ 
+   struct Block {
++    const MachineBasicBlock* bb;
+     Range insns;
+     Range live_in;
+     Range live_out;
+@@ -271,7 +298,7 @@ class ScalarSimdMoves {
+   void CollectInsns() {
+     blocks_.reserve(machine_ir_->bb_list().size());
+     for (auto* bb : machine_ir_->bb_list()) {
+-      Block block{};
++      Block block{.bb = bb};
+       block.insns.begin = insns_.size();
+       for (auto it = bb->insn_list().begin(); it != bb->insn_list().end(); ++it) {
+         const auto* insn = *it;
+@@ -286,7 +313,8 @@ class ScalarSimdMoves {
+           SetInsn(simd_insn, insn->opcode() == kMachineOpCopy ? NewCopy(insn) : *it);
+           block.has_moves |= simd_insn.kind.shape == Shape::kZeroExtend ||
+                              simd_insn.kind.shape == Shape::kInsertLow ||
+-                             simd_insn.kind.shape == Shape::kLoadLow;
++                             simd_insn.kind.shape == Shape::kLoadLow ||
++                             IsWiderGuestLoad(insn, kNone);
+           break;
+         }
+       }
+@@ -316,7 +344,6 @@ class ScalarSimdMoves {
+ 
+   // Leaves out the registers and the blocks without any SIMD.
+   void CollectLiveRegs() {
+-    at_edge_.resize(OtherReg());
+     bytes_.resize(OtherReg() + 1, kNone);
+     bytes_[OtherReg()] = kFull;
+     ArenaVector<bool> is_simd(OtherReg(), false, machine_ir_->arena());
+@@ -338,11 +365,15 @@ class ScalarSimdMoves {
+       block->live_out = add_live_regs(bb->live_out());
+       ++block;
+     }
+-    // Keep the blocks that only pass registers on: the visit of one clears what
+-    // the analysis before left in bytes_, before the next block looks at it.
++    // Keep the blocks that only pass registers on: these pass on their state.
+     std::erase_if(blocks_, [](const Block& block) {
+       return block.insns.begin == block.insns.end && block.live_in.begin == block.live_out.end;
+     });
++    at_edge_.resize(live_regs_.size());
++    block_of_id_.resize(machine_ir_->NumBasicBlocks(), nullptr);
++    for (const auto& block : blocks_) {
++      block_of_id_[block.bb->id()] = &block;
++    }
+   }
+ 
+   // Both fixed points start from "no bytes" and only ever add some, since every
+@@ -361,8 +392,8 @@ class ScalarSimdMoves {
+       for (auto block = begin; block != end; ++block) {
+         const auto [first, last] = (*block).*inputs;
+         if (block->visited_at == 0 ||
+-            std::any_of(live_regs_.begin() + first, live_regs_.begin() + last, [&](uint32_t reg) {
+-              return at_edge_[reg].grown_at >= block->visited_at;
++            std::any_of(at_edge_.begin() + first, at_edge_.begin() + last, [&](const Edge& edge) {
++              return edge.grown_at >= block->visited_at;
+             })) {
+           block->visited_at = ++now_;
+           visit_block(*block, /*rewrite=*/false);
+@@ -374,13 +405,19 @@ class ScalarSimdMoves {
+ 
+   void LoadFromEdge(Range regs) {
+     for (uint32_t i = regs.begin; i < regs.end; i++) {
+-      bytes_[live_regs_[i]] = at_edge_[live_regs_[i]].bytes;
++      bytes_[live_regs_[i]] = at_edge_[i].bytes;
+     }
+   }
+ 
+-  void StoreToEdge(Range regs) {
+-    for (uint32_t i = regs.begin; i < regs.end; i++) {
+-      auto& edge = at_edge_[live_regs_[i]];
++  // Adds the current state to that of `regs`, the registers of `bb` at its side
++  // of an edge.
++  void StoreToEdge(const MachineBasicBlock* bb, Range Block::*regs) {
++    const Block* block = block_of_id_[bb->id()];
++    if (block == nullptr) {
++      return;
++    }
++    for (uint32_t i = (block->*regs).begin; i < (block->*regs).end; i++) {
++      auto& edge = at_edge_[i];
+       if (bytes_[live_regs_[i]] > edge.bytes) {
+         edge = {bytes_[live_regs_[i]], now_};
+       }
+@@ -400,12 +437,18 @@ class ScalarSimdMoves {
+       for (uint32_t i = block.insns.begin; i < block.insns.end; i++) {
+         VisitForward(block, i, rewrite);
+       }
+-      StoreToEdge(block.live_out);
++      if (!rewrite) {
++        for (const auto* edge : block.bb->out_edges()) {
++          StoreToEdge(edge->dst(), &Block::live_in);
++        }
++      }
+     };
+     Iterate(blocks_.begin(), blocks_.end(), &Block::live_in, visit_block);
+     for (const auto& block : blocks_) {
+       visit_block(block, /*rewrite=*/true);
+     }
++    // The backward analysis expects it so.
++    std::fill(bytes_.begin(), bytes_.begin() + OtherReg(), kNone);
+   }
+ 
+   void VisitForward(const Block& block, uint32_t i, bool rewrite) {
+@@ -455,6 +498,12 @@ class ScalarSimdMoves {
+       case Shape::kShift:
+         result = dst == kNone ? kNone : std::max(dst, size);
+         break;
++      case Shape::kLanes:
++        result = std::max(source, size);
++        if ((*simd_insn.it)->RegKindAt(0).IsInput()) {
++          result = std::max(result, dst);
++        }
++        break;
+       case Shape::kOther: {
+         // The immediate's low bits zero lanes after the insertion.
+         const auto* insn = *simd_insn.it;
+@@ -565,7 +614,11 @@ class ScalarSimdMoves {
+       for (uint32_t i = block.insns.end; i > block.insns.begin; i--) {
+         VisitBackward(insns_[i - 1], rewrite);
+       }
+-      StoreToEdge(block.live_in);
++      if (!rewrite) {
++        for (const auto* edge : block.bb->in_edges()) {
++          StoreToEdge(edge->src(), &Block::live_out);
++        }
++      }
+       for (uint32_t i = block.live_out.begin; i < block.live_out.end; i++) {
+         bytes_[live_regs_[i]] = kNone;
+       }
+@@ -591,12 +644,14 @@ class ScalarSimdMoves {
+       if (read <= simd_insn.kind.size && (simd_insn.kind.shape == Shape::kZeroExtend ||
+                                           simd_insn.kind.shape == Shape::kInsertLow)) {
+         SetInsn(simd_insn, NewCopy(insn));
+-      } else if (read <= kSingle && insn->opcode() == kMachineOpMovsdXRegMemBaseDisp &&
+-                 insn->RegAt(1) == kCPUStatePointer) {
++      } else if (read != kNone && IsWiderGuestLoad(insn, read)) {
+         const auto disp = static_cast<int32_t>(AsMachineInsnX86_64(insn)->disp());
+-        SetInsn(simd_insn,
+-                machine_ir_->NewInsn<MovssXRegOp>(insn->RegAt(0),
+-                                                  {.base = kCPUStatePointer, .disp = disp}));
++        const MemoryOperand mem = {.base = kCPUStatePointer, .disp = disp};
++        if (read <= kSingle) {
++          SetInsn(simd_insn, machine_ir_->NewInsn<MovssXRegOp>(insn->RegAt(0), mem));
++        } else {
++          SetInsn(simd_insn, machine_ir_->NewInsn<MovsdXRegOp>(insn->RegAt(0), mem));
++        }
+       }
+     }
+     const auto [shape, size] = simd_insn.kind;
+@@ -637,6 +692,8 @@ class ScalarSimdMoves {
+         break;
+       case Shape::kLoadLow:
+       case Shape::kUndefined:
++      // The lanes no one reads can still raise FP exceptions.
++      case Shape::kLanes:
+       case Shape::kOther:
+         break;
+     }
+@@ -661,10 +718,14 @@ class ScalarSimdMoves {
+ 
+   MachineIR* machine_ir_;
+   ArenaVector<Block> blocks_;
++  // Null for the blocks left out.
++  ArenaVector<const Block*> block_of_id_;
+   ArenaVector<Insn> insns_;
+   ArenaVector<Operand> operands_;
+   ArenaVector<uint32_t> live_regs_;
+-  // For each register live across a block boundary, the union over its edges.
++  // For each element of live_regs_, the union over the edges at this end of the
++  // block. The forward analysis uses those of live_in, the backward one those of
++  // live_out.
+   ArenaVector<Edge> at_edge_;
+   // The same at the current instruction.
+   ArenaVector<ByteCount> bytes_;
+diff --git a/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves_test.cc b/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves_test.cc
+index a20e71a3925d7de6654610235d5bfceeff10a624..1913bcff7f7bd01f3201d30bc00e36657aa62e0d 100644
+--- a/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves_test.cc
++++ b/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves_test.cc
+@@ -45,7 +45,13 @@ class SimplifyScalarSimdMovesTest : public ::testing::Test {
+     return reg;
+   }
+ 
+-  // A register of which nothing is known.
++  // A register of which nothing is known: all of it is read from guest memory.
++  MachineReg LoadVector() {
++    auto reg = NewReg();
++    builder_.Gen<MovdqaXRegOp>(reg, {.base = MachineRegs::kRAX});
++    return reg;
++  }
++
+   MachineReg LoadSlot() {
+     auto reg = NewReg();
+     builder_.Gen<MovdqaXRegOp>(reg, {.base = kMachineRegRBP, .disp = kSlot});
+@@ -82,7 +88,7 @@ class SimplifyScalarSimdMovesTest : public ::testing::Test {
+ TEST_F(SimplifyScalarSimdMovesTest, ScalarOpsKeepACleanUpperPart) {
+   auto* bb = ir_.NewBasicBlock();
+   Start(bb);
+-  auto x = LoadSingle(), y = LoadSlot(), merged = NewReg();
++  auto x = LoadSingle(), y = LoadVector(), merged = NewReg();
+   builder_.Gen<MulssXRegXReg, kNoSSA>(x, y);
+   builder_.Gen<Vfmadd231ssXRegXRegXReg, kNoSSA>(x, y, y);
+   InsertIntoZero(merged, x);
+@@ -95,7 +101,7 @@ TEST_F(SimplifyScalarSimdMovesTest, ScalarOpsKeepACleanUpperPart) {
+ TEST_F(SimplifyScalarSimdMovesTest, UnknownUpperPartIsCleared) {
+   auto* bb = ir_.NewBasicBlock();
+   Start(bb);
+-  auto x = LoadSingle(), y = LoadSlot(), merged = NewReg();
++  auto x = LoadSingle(), y = LoadVector(), merged = NewReg();
+   // The result keeps the upper part of y.
+   builder_.Gen<MulssXRegXReg, kNoSSA>(y, x);
+   InsertIntoZero(merged, y);
+@@ -105,6 +111,25 @@ TEST_F(SimplifyScalarSimdMovesTest, UnknownUpperPartIsCleared) {
+   EXPECT_EQ(LastBeforeJump(bb, 2)->opcode(), kMachineOpMovssXRegXReg);
+ }
+ 
++// MAXPS gives 0 for the lanes that are 0 in both operands.
++TEST_F(SimplifyScalarSimdMovesTest, PackedOpsKeepACleanUpperPart) {
++  auto* bb = ir_.NewBasicBlock();
++  Start(bb);
++  auto x = LoadSingle(), y = LoadSingle(), unknown = LoadVector();
++  auto rounded = NewReg(), merged = NewReg(), merged_unknown = NewReg();
++  builder_.Gen<MaxpsXRegXReg, kNoSSA>(x, y);
++  builder_.Gen<RoundpsXRegXRegImm>(rounded, x, int8_t{1});
++  builder_.Gen<MaxpsXRegXReg, kNoSSA>(y, unknown);
++  InsertIntoZero(merged, rounded);
++  StoreSlot(merged);
++  InsertIntoZero(merged_unknown, y);
++  StoreSlot(merged_unknown);
++  builder_.Gen<Jump>(kNullGuestAddr);
++  Simplify();
++  EXPECT_EQ(LastBeforeJump(bb, 2)->opcode(), kMachineOpMovssXRegXReg);
++  EXPECT_EQ(LastBeforeJump(bb, 6)->opcode(), kMachineOpCopy);
++}
++
+ class SimplifyFmaTest : public SimplifyScalarSimdMovesTest,
+         public ::testing::WithParamInterface<bool> {};
+ 
+@@ -112,9 +137,9 @@ TEST_P(SimplifyFmaTest, StartsWithACleanOperand) {
+   const bool clean_first_factor = GetParam();
+   auto* bb = ir_.NewBasicBlock();
+   Start(bb);
+-  auto a = LoadSlot(), sum = NewReg(), merged = NewReg();
+-  auto n = clean_first_factor ? LoadSingle() : LoadSlot();
+-  auto m = clean_first_factor ? LoadSlot() : LoadSingle();
++  auto a = LoadVector(), sum = NewReg(), merged = NewReg();
++  auto n = clean_first_factor ? LoadSingle() : LoadVector();
++  auto m = clean_first_factor ? LoadVector() : LoadSingle();
+   builder_.Gen<Copy>(sum, a, kMeta<&kXmmReg>);
+   builder_.Gen<Vfnmadd231ssXRegXRegXReg, kNoSSA>(sum, n, m);
+   InsertIntoZero(merged, sum);
+@@ -154,7 +179,7 @@ TEST_P(SimplifyGuestLoadTest, ReadsFourBytesOfASingle) {
+   const bool is_double = GetParam();
+   auto* bb = ir_.NewBasicBlock();
+   Start(bb);
+-  auto x = NewReg(), y = LoadSlot(), merged = NewReg();
++  auto x = NewReg(), y = LoadVector(), merged = NewReg();
+   builder_.Gen<MovsdXRegOp>(x, {.base = kMachineRegRBP, .disp = kSlot});
+   if (is_double) {
+     builder_.Gen<AddsdXRegXReg, kNoSSA>(x, y);
+@@ -174,6 +199,30 @@ TEST_P(SimplifyGuestLoadTest, ReadsFourBytesOfASingle) {
+   EXPECT_EQ(AsMachineInsnX86_64(load)->disp(), static_cast<uint32_t>(kSlot));
+ }
+ 
++// The loads that the loop pass places before a loop have 16 bytes.
++TEST_P(SimplifyGuestLoadTest, ReadsOnlyAScalarOfAVector) {
++  const bool is_double = GetParam();
++  auto* bb = ir_.NewBasicBlock();
++  Start(bb);
++  auto x = LoadSlot(), merged = NewReg();
++  if (is_double) {
++    builder_.Gen<AddsdXRegXReg, kNoSSA>(x, x);
++    builder_.Gen<MovqXRegXReg>(merged, x);
++  } else {
++    builder_.Gen<AddssXRegXReg, kNoSSA>(x, x);
++    InsertIntoZero(merged, x);
++  }
++  StoreSlot(merged);
++  builder_.Gen<Jump>(kNullGuestAddr);
++  Simplify();
++  EXPECT_EQ(LastBeforeJump(bb, 2)->opcode(), kMachineOpCopy);
++  auto* load = *bb->insn_list().begin();
++  EXPECT_EQ(load->opcode(),
++            is_double ? kMachineOpMovsdXRegMemBaseDisp : kMachineOpMovssXRegMemBaseDisp);
++  EXPECT_EQ(load->RegAt(0), x);
++  EXPECT_EQ(AsMachineInsnX86_64(load)->disp(), static_cast<uint32_t>(kSlot));
++}
++
+ INSTANTIATE_TEST_SUITE_P(, SimplifyGuestLoadTest, ::testing::Bool());
+ 
+ TEST_F(SimplifyScalarSimdMovesTest, CleanDoubleIsNotACleanSingle) {
+@@ -194,7 +243,7 @@ TEST_F(SimplifyScalarSimdMovesTest, CleanDoubleIsNotACleanSingle) {
+ TEST_F(SimplifyScalarSimdMovesTest, UnreadUpperPartIsNotCleared) {
+   auto* bb = ir_.NewBasicBlock();
+   Start(bb);
+-  auto x = LoadSlot(), y = LoadSlot(), narrow = NewReg(), wide = NewReg();
++  auto x = LoadVector(), y = LoadVector(), narrow = NewReg(), wide = NewReg();
+   auto* unread = builder_.Gen<MovqXRegXReg>(narrow, x);
+   builder_.Gen<UcomissXRegXReg>(narrow, narrow, kMachineRegFLAGS);
+   // Reading 8 bytes of a value cleared from byte 8 on needs no clearing, but
+@@ -211,7 +260,7 @@ TEST_F(SimplifyScalarSimdMovesTest, UnreadUpperPartIsNotCleared) {
+ TEST_F(SimplifyScalarSimdMovesTest, UpperPartReadThroughAnotherOperation) {
+   auto* bb = ir_.NewBasicBlock();
+   Start(bb);
+-  auto x = LoadSlot(), cleared = NewReg();
++  auto x = LoadVector(), cleared = NewReg();
+   builder_.Gen<MovqXRegXReg>(cleared, x);
+   // The sum keeps bits 127:32 of `cleared`, and the store writes them.
+   builder_.Gen<AddssXRegXReg, kNoSSA>(cleared, x);
+@@ -240,7 +289,7 @@ TEST_F(SimplifyScalarSimdMovesTest, LoopCarriedScalar) {
+     if (clean_before_loop) {
+       builder.Gen<MovssXRegOp>(x, {.base = MachineRegs::kRAX});
+     } else {
+-      builder.Gen<MovdqaXRegOp>(x, {.base = kMachineRegRBP, .disp = kSlot});
++      builder.Gen<MovdqaXRegOp>(x, {.base = MachineRegs::kRAX});
+     }
+     builder.Gen<Branch>(body);
+     before->live_out().push_back(x);
+@@ -295,7 +344,7 @@ TEST_F(SimplifyScalarSimdMovesTest, UnknownValueReachesVisitedBlock) {
+   head->live_out().assign({y});
+ 
+   Start(latch);
+-  builder_.Gen<MovdqaXRegOp>(x, {.base = kMachineRegRBP, .disp = kSlot});
++  builder_.Gen<MovdqaXRegOp>(x, {.base = MachineRegs::kRAX});
+   builder_.Gen<CondBranch>(CodeEmitter::Condition::kZero, head, after, kMachineRegFLAGS);
+   latch->live_in().assign({y});
+   latch->live_out().assign({x, y});
+@@ -324,7 +373,7 @@ TEST_F(SimplifyScalarSimdMovesTest, UnknownValueReachesOwnBlock) {
+   InsertIntoZero(merged, y);
+   StoreSlot(merged);
+   builder_.Gen<Copy>(y, x, kMeta<&kXmmReg>);
+-  builder_.Gen<MovdqaXRegOp>(x, {.base = kMachineRegRBP, .disp = kSlot});
++  builder_.Gen<MovdqaXRegOp>(x, {.base = MachineRegs::kRAX});
+   builder_.Gen<CondBranch>(CodeEmitter::Condition::kZero, body, after, kMachineRegFLAGS);
+   body->live_in().assign({x, y});
+   body->live_out().assign({x, y});
+@@ -365,10 +414,73 @@ TEST_F(SimplifyScalarSimdMovesTest, GuestLoadIsReadBehindAnotherBlock) {
+   EXPECT_EQ(LastBeforeJump(load, 1)->opcode(), kMachineOpMovsdXRegMemBaseDisp);
+ }
+ 
++// Behind the loop all of the running sum is stored, but in the first iteration
++// only its low part is read. So the load can clear the rest, unless there is an
++// exit from the loop before the sum has changed.
++TEST_F(SimplifyScalarSimdMovesTest, LoopCarriedScalarStoredInFull) {
++  for (bool has_exit_before_sum : {false, true}) {
++    Arena arena;
++    MachineIR ir(&arena);
++    MachineIRBuilder builder(&ir);
++    auto* before = ir.NewBasicBlock();
++    auto* head = ir.NewBasicBlock();
++    auto* body = ir.NewBasicBlock();
++    auto* exit = ir.NewBasicBlock();
++    auto* after = ir.NewBasicBlock();
++    ir.AddEdge(before, head);
++    ir.AddEdge(head, body);
++    if (has_exit_before_sum) ir.AddEdge(head, exit);
++    ir.AddEdge(body, head);
++    ir.AddEdge(body, after);
++    auto sum = ir.AllocVReg();
++
++    builder.StartBasicBlock(before);
++    builder.Gen<MovdqaXRegOp>(sum, {.base = kMachineRegRBP, .disp = kSlot});
++    builder.Gen<Branch>(head);
++    before->live_out().push_back(sum);
++
++    builder.StartBasicBlock(head);
++    if (has_exit_before_sum) {
++      builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, body, exit, kMachineRegFLAGS);
++    } else {
++      builder.Gen<Branch>(body);
++    }
++    head->live_in().push_back(sum);
++    head->live_out().push_back(sum);
++
++    builder.StartBasicBlock(body);
++    builder.Gen<AddsdXRegXReg, kNoSSA>(sum, sum);
++    builder.Gen<MovqXRegXReg>(sum, sum);
++    builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, head, after, kMachineRegFLAGS);
++    body->live_in().push_back(sum);
++    body->live_out().push_back(sum);
++
++    for (auto* bb : {exit, after}) {
++      if (bb == exit && !has_exit_before_sum) {
++        ir.bb_list().remove(exit);
++        continue;
++      }
++      builder.StartBasicBlock(bb);
++      builder.Gen<MovdqaOpXReg>({.base = kMachineRegRBP, .disp = kSlot}, sum);
++      builder.Gen<Jump>(kNullGuestAddr);
++      bb->live_in().push_back(sum);
++    }
++
++    ASSERT_EQ(CheckMachineIR(ir), kMachineIRCheckSuccess);
++    SimplifyScalarSimdMoves(&ir);
++    ASSERT_EQ(CheckMachineIR(ir), kMachineIRCheckSuccess);
++    EXPECT_EQ(before->insn_list().front()->opcode(),
++              has_exit_before_sum ? kMachineOpMovdqaXRegMemBaseDisp
++                                  : kMachineOpMovsdXRegMemBaseDisp);
++    EXPECT_EQ((*std::prev(body->insn_list().end(), 2))->opcode(),
++              has_exit_before_sum ? kMachineOpMovqXRegXReg : kMachineOpCopy);
++  }
++}
++
+ TEST_F(SimplifyScalarSimdMovesTest, ForwardReadOnlyCopies) {
+   auto* bb = ir_.NewBasicBlock();
+   Start(bb);
+-  auto x = LoadSlot(), y = LoadSlot();
++  auto x = LoadVector(), y = LoadVector();
+   auto read_only = NewReg(), written = NewReg(), outdated = NewReg(), live_out = NewReg();
+   auto read_by_writer = NewReg();
+   builder_.Gen<Copy>(read_only, x, kMeta<&kXmmReg>);
+@@ -403,7 +515,7 @@ TEST_F(SimplifyScalarSimdMovesTest, ForwardReadOnlyCopies) {
+ TEST_F(SimplifyScalarSimdMovesTest, KeepCopyToFixedRegister) {
+   auto* bb = ir_.NewBasicBlock();
+   Start(bb);
+-  auto x = LoadSlot(), y = LoadSlot(), z = LoadSlot(), fixed = NewReg();
++  auto x = LoadVector(), y = LoadVector(), z = LoadVector(), fixed = NewReg();
+   builder_.Gen<Copy>(fixed, x, kMeta<&kXmmReg>);
+   auto* rounds = builder_.Gen<Sha256rnds2XRegXRegReg, kNoSSA>(y, z, fixed);
+   builder_.Gen<Jump>(kNullGuestAddr);
+diff --git a/cpu_emulation/backend/x86_64/use_vex_three_operand_forms.cc b/cpu_emulation/backend/x86_64/use_vex_three_operand_forms.cc
+index 93bc207e98d1b3f8d99567cf6be2da7964327331..c535e3a2c2403d667af9b0b2eb9b70fc0d6d4f39 100644
+--- a/cpu_emulation/backend/x86_64/use_vex_three_operand_forms.cc
++++ b/cpu_emulation/backend/x86_64/use_vex_three_operand_forms.cc
+@@ -135,6 +135,34 @@ bool HasVexForm(MachineOpcode opcode) {
+   }
+ }
+ 
++// The operations that write all of their destination and only read another
++// register, for which the frontend often names the destination as well.
++bool IsUnary(MachineOpcode opcode) {
++  switch (opcode) {
++    case kMachineOpCvtdq2psXRegXReg:
++    case kMachineOpCvtpd2psXRegXReg:
++    case kMachineOpCvtps2pdXRegXReg:
++    case kMachineOpCvttps2dqXRegXReg:
++    case kMachineOpPabsdXRegXReg:
++    case kMachineOpPmovsxbwXRegXReg:
++    case kMachineOpPmovsxdqXRegXReg:
++    case kMachineOpPmovsxwdXRegXReg:
++    case kMachineOpPmovzxbwXRegXReg:
++    case kMachineOpPmovzxdqXRegXReg:
++    case kMachineOpPmovzxwdXRegXReg:
++    case kMachineOpPshufdXRegXRegImm:
++    case kMachineOpPshufhwXRegXRegImm:
++    case kMachineOpPshuflwXRegXRegImm:
++    case kMachineOpRoundpdXRegXRegImm:
++    case kMachineOpRoundpsXRegXRegImm:
++    case kMachineOpSqrtpdXRegXReg:
++    case kMachineOpSqrtpsXRegXReg:
++      return true;
++    default:
++      return false;
++  }
++}
++
+ bool References(const berberis::MachineInsn* insn, MachineReg reg) {
+   for (int i = 0; i < insn->NumRegOperands(); i++) {
+     if (insn->RegAt(i) == reg) {
+@@ -182,11 +210,12 @@ berberis::MachineInsn* NewVexForm(MachineIR* machine_ir,
+ // Merges the copy that starts op's destination into op. Returns true if it did.
+ bool TryMerge(MachineIR* machine_ir, MachineBasicBlock* bb, MachineInsnList::iterator op_it) {
+   berberis::MachineInsn* op = *op_it;
+-  if (!HasVexForm(op->opcode())) {
++  const bool is_unary = IsUnary(op->opcode());
++  if (!is_unary && !HasVexForm(op->opcode())) {
+     return false;
+   }
+   MachineReg dst = op->RegAt(0);
+-  if (!dst.IsVReg()) {
++  if (!dst.IsVReg() || (is_unary && op->RegAt(1) != dst)) {
+     return false;
+   }
+   // The latest earlier instruction that touches dst must be the copy into it,
+@@ -211,7 +240,11 @@ bool TryMerge(MachineIR* machine_ir, MachineBasicBlock* bb, MachineInsnList::ite
+       }
+     }
+     bb->insn_list().erase(it);
+-    *op_it = NewVexForm(machine_ir, op, src);
++    if (is_unary) {
++      op->SetRegAt(1, src);
++    } else {
++      *op_it = NewVexForm(machine_ir, op, src);
++    }
+     return true;
+   }
+   return false;
+diff --git a/cpu_emulation/backend/x86_64/use_vex_three_operand_forms_test.cc b/cpu_emulation/backend/x86_64/use_vex_three_operand_forms_test.cc
+index f68254cafc755234fa5315cbedc9acc3982d5101..8fc66adf9d781db9a333370d6a0a061b629b94ac 100644
+--- a/cpu_emulation/backend/x86_64/use_vex_three_operand_forms_test.cc
++++ b/cpu_emulation/backend/x86_64/use_vex_three_operand_forms_test.cc
+@@ -115,6 +115,32 @@ TEST_F(MachineIRUseVexThreeOperandFormsTest, ReadsCopiedRegisterForOwnDestinatio
+   EXPECT_EQ(op->RegAt(2), copied_);
+ }
+ 
++TEST_F(MachineIRUseVexThreeOperandFormsTest, UnaryOperationReadsCopiedRegister) {
++  builder_.Gen<Copy>(dst_, copied_, kMeta<&kXmmReg>);
++  builder_.Gen<PshufdXRegXRegImm>(dst_, dst_, int8_t{0x55});
++  Finish();
++
++  UseVexThreeOperandForms(&machine_ir_);
++
++  EXPECT_EQ(CheckMachineIR(machine_ir_), kMachineIRCheckSuccess);
++  ASSERT_EQ(bb_->insn_list().size(), 6u);
++  const berberis::MachineInsn* op = InsnAt(2);
++  ASSERT_EQ(op->opcode(), kMachineOpPshufdXRegXRegImm);
++  EXPECT_EQ(op->RegAt(0), dst_);
++  EXPECT_EQ(op->RegAt(1), copied_);
++}
++
++TEST_F(MachineIRUseVexThreeOperandFormsTest, KeepsCopyThatUnaryOperationDoesNotRead) {
++  builder_.Gen<Copy>(dst_, copied_, kMeta<&kXmmReg>);
++  builder_.Gen<PshufdXRegXRegImm>(dst_, other_, int8_t{0x55});
++  Finish();
++
++  UseVexThreeOperandForms(&machine_ir_);
++
++  ASSERT_EQ(InsnAt(2)->opcode(), kMachineOpCopy);
++  EXPECT_EQ(InsnAt(3)->RegAt(1), other_);
++}
++
+ TEST_F(MachineIRUseVexThreeOperandFormsTest, KeepsScalarOperationInSourceOrder) {
+   builder_.Gen<Copy>(dst_, copied_, kMeta<&kXmmReg>);
+   builder_.Gen<SubsdXRegXReg, kNoSSA>(dst_, other_);

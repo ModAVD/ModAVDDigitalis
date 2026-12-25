@@ -1,0 +1,1957 @@
+diff --git a/base/include/berberis/base/fd.h b/base/include/berberis/base/fd.h
+index 3dfac6443e3dfc391c9e7e982894bea5c6294dd9..0bab42a0ab3c636edeab932056f57964b6cdb88e 100644
+--- a/base/include/berberis/base/fd.h
++++ b/base/include/berberis/base/fd.h
+@@ -43,9 +43,14 @@
+ 
+ namespace berberis {
+ 
+-inline int CreateMemfdOrDie(const char* name) {
++// Returns -errno if there is no file descriptor left, for example.
++inline int CreateMemfd(const char* name) {
+   // Use MFD_CLOEXEC to avoid leaking the file descriptor to child processes.
+-  int fd = static_cast<int>(RawSyscall(__NR_memfd_create, std::bit_cast<long>(name), MFD_CLOEXEC));
++  return static_cast<int>(RawSyscall(__NR_memfd_create, std::bit_cast<long>(name), MFD_CLOEXEC));
++}
++
++inline int CreateMemfdOrDie(const char* name) {
++  int fd = CreateMemfd(name);
+   CHECK(fd >= 0);
+   return fd;
+ }
+diff --git a/runtime/arm64/execute_guest_test.cc b/runtime/arm64/execute_guest_test.cc
+index 7edf345b2ebf2517a313b598c1514f0abee91320..1d3d334ee4ab9d65046ee98a419db39635dbaec3 100644
+--- a/runtime/arm64/execute_guest_test.cc
++++ b/runtime/arm64/execute_guest_test.cc
+@@ -662,6 +662,79 @@ TEST(Arm64ExecuteGuest, ForkWhileOptimizing) {
+   shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
+ }
+ 
++// Threads replace their code and run it, all at the same time, while the process forks.
++TEST(Arm64ExecuteGuest, RunNewCodeOnManyThreadsAndFork) {
++  constexpr size_t kThreads = 6, kFunctions = 256, kRounds = 60;
++  constexpr size_t kInsns = kFunctions * 8, kSize = kInsns * 4;
++  // Function i: add x1, x1, #(value + i % 16); ret. Not in line with the blocks of the translation
++  // cache, so that some of the threads share one.
++  static auto write_and_call = [](uint32_t* code, uint32_t value) {
++    uint64_t expected = 0;
++    for (size_t i = 0; i < kFunctions; i++) {
++      const uint32_t imm = value + i % 16;
++      code[i * 8] = 0x91000021 | imm << 10;
++      code[i * 8 + 1] = 0xd65f03c0;
++      expected += imm;
++    }
++    InvalidateGuestRange(ToGuestAddr(code), ToGuestAddr(code) + kSize);
++    ThreadState* state = GetCurrentGuestThread()->state();
++    state->cpu.x[0] = 3;
++    state->cpu.x[1] = 0;
++    state->cpu.x[9] = ToGuestAddr(code);
++    state->cpu.x[10] = kFunctions;
++    state->cpu.insn_addr = ToGuestAddr(kCallFunctions);
++    ExecuteGuest(state);
++    return state->cpu.x[1] == 3 * expected;
++  };
++  InitBerberis();
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++  const GuestAddr stop_pc = ToGuestAddr(kCallFunctions) + sizeof(kCallFunctions) - 4;
++  TranslationCache::GetInstance()->SetStop(stop_pc);
++  void* ptr = mmap(
++      nullptr, (kThreads + 1) * kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  ASSERT_NE(ptr, MAP_FAILED);
++  auto* code = static_cast<uint32_t*>(ptr);
++  shadow->SetExecutable(ToGuestAddr(code), (kThreads + 1) * kSize);
++  ASSERT_TRUE(write_and_call(code, 1));
++
++  std::atomic<size_t> num_running = kThreads;
++  std::array<std::thread, kThreads> threads;
++  for (size_t i = 0; i < kThreads; i++) {
++    threads[i] = std::thread([&num_running, code = code + (i + 1) * kInsns] {
++      for (size_t round = 0; round < kRounds; round++) {
++        EXPECT_TRUE(write_and_call(code, round)) << round;
++      }
++      num_running--;
++    });
++  }
++  for (uint32_t round = 0; num_running != 0 && !HasFailure(); round++) {
++    EXPECT_TRUE(write_and_call(code, round % 1000));
++    pid_t pid = CloneGuestThread(GetCurrentGuestThread(), SIGCHLD, 0, 0, 0, 0);
++    ASSERT_NE(pid, -1);
++    if (pid == 0) {
++      signal(SIGALRM, SIG_DFL);
++      alarm(20);
++      // The code of the other threads may be half written, but nobody else changes it here.
++      bool ok = true;
++      for (size_t i = 0; i <= kThreads; i++) {
++        ok &= write_and_call(code + i * kInsns, 2000);
++      }
++      _exit(ok ? 0 : 1);
++    }
++    int status;
++    ASSERT_EQ(waitpid(pid, &status, 0), pid);
++    EXPECT_EQ(status, 0);
++  }
++  for (auto& thread : threads) {
++    thread.join();
++  }
++  TranslationCache::GetInstance()->TestingClearStop(stop_pc);
++  shadow->ClearExecutable(ToGuestAddr(code), (kThreads + 1) * kSize);
++  munmap(ptr, (kThreads + 1) * kSize);
++  shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index a88a076ab13950c69460552d70e5bacfaca193c3..6187bfd27386a5cba0fb642b3f41449419ae9fc1 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -165,11 +165,13 @@ cc_test_library {
+     host_supported: true,
+     srcs: [
+         "code_pool_test.cc",
++        "code_pool_threads_test.cc",
+         "exec_region_anonymous_test.cc",
+         "exec_region_anonymous_try_test.cc",
+         "guest_code_region_test.cc",
+         "recovery_points_test.cc",
+         "signal_queue_test.cc",
++        "spinning_mutex_test.cc",
+         "table_of_tables_test.cc",
+     ],
+     header_libs: [
+@@ -207,10 +209,13 @@ cc_test_library {
+     name: "libberberis_runtime_primitives_arm64_unit_tests",
+     defaults: ["berberis_test_library_defaults_64"],
+     srcs: [
++        "code_pool_threads_test.cc",
+         "exec_region_anonymous_test.cc",
++        "exec_region_anonymous_try_test.cc",
+         "optimizer_thread_test.cc",
+         "recovery_points_test.cc",
+         "signal_queue_test.cc",
++        "spinning_mutex_test.cc",
+         "table_of_tables_test.cc",
+         "translation_cache_test.cc",
+     ],
+diff --git a/runtime_primitives/code_pool_test.cc b/runtime_primitives/code_pool_test.cc
+index f9d1d181293a784c8a792595c1ad50867a7f60f3..43f5617c1bcd2144c967eb6880087e5242a29515 100644
+--- a/runtime_primitives/code_pool_test.cc
++++ b/runtime_primitives/code_pool_test.cc
+@@ -185,14 +185,15 @@ int CountingExecRegionFactory::create_count = 0;
+ // call ResetExecRegion() to obtain a fresh private region.
+ TEST(CodePool, ForkResetsExecRegion) {
+   CountingExecRegionFactory::create_count = 0;
+-  CodePool<CountingExecRegionFactory> code_pool;  // Create() #1 at construction.
+-  ASSERT_EQ(CountingExecRegionFactory::create_count, 1);
++  CodePool<CountingExecRegionFactory> code_pool;
++  ASSERT_EQ(CountingExecRegionFactory::create_count, 0);
+ 
+-  // Parent translates once; the region has space, so no reset.
++  // Parent translates twice; the region has space, so there is one Create().
+   MachineCode parent_code;
+   constexpr std::string_view kParent = "aaaa";
+   parent_code.AddSequence(kParent.data(), kParent.size());
+   (void)code_pool.Add(&parent_code);
++  (void)code_pool.Add(&parent_code);
+   ASSERT_EQ(CountingExecRegionFactory::create_count, 1);
+ 
+   int pipefd[2];
+diff --git a/runtime_primitives/code_pool_threads_test.cc b/runtime_primitives/code_pool_threads_test.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..10ac41f2b4094d19ff25ac0abbdd114be3204667
+--- /dev/null
++++ b/runtime_primitives/code_pool_threads_test.cc
+@@ -0,0 +1,221 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "gtest/gtest.h"
++
++#include <signal.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cstring>
++#include <random>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include "berberis/assembler/machine_code.h"
++#include "berberis/base/exec_region.h"
++#include "berberis/runtime_primitives/code_pool.h"
++#include "berberis/runtime_primitives/exec_region_anonymous.h"
++#include "berberis/runtime_primitives/host_code.h"
++
++namespace berberis {
++
++namespace {
++
++// Creates the first region only after another thread has got one.
++class SlowExecRegionFactory {
++ public:
++  static constexpr uint32_t kExecRegionSize = 64 * 1024;
++  static std::atomic<int> num_entered;
++
++  static ExecRegion TryCreate(size_t size) {
++    if (num_entered++ == 0) {
++      for (int ms = 0; num_entered < 2 && ms < 10'000; ms++) {
++        usleep(1000);
++      }
++      EXPECT_EQ(num_entered, 2);
++    }
++    return ExecRegionAnonymousFactory::TryCreate(size);
++  }
++  static ExecRegion Create(size_t size) { return TryCreate(size); }
++};
++
++std::atomic<int> SlowExecRegionFactory::num_entered{0};
++
++TEST(CodePoolThreads, ThreadsDoNotWaitForEachOther) {
++  static CodePool<SlowExecRegionFactory> code_pool;
++  std::thread threads[2];
++  for (auto& thread : threads) {
++    thread = std::thread([] {
++      MachineCode code;
++      code.AddU8(0);
++      EXPECT_NE(code_pool.Add(&code), kNullHostCodeAddr);
++    });
++  }
++  for (auto& thread : threads) {
++    thread.join();
++  }
++}
++
++// The host has room for one region only.
++class OneExecRegionFactory {
++ public:
++  static constexpr uint32_t kExecRegionSize = 1024 * 1024;
++  static std::atomic<int> num_attempts;
++
++  static ExecRegion TryCreate(size_t size) {
++    return num_attempts++ == 0 ? ExecRegionAnonymousFactory::TryCreate(size) : ExecRegion{};
++  }
++  static ExecRegion Create(size_t size) { return TryCreate(size); }
++};
++
++std::atomic<int> OneExecRegionFactory::num_attempts{0};
++
++TEST(CodePoolThreads, ThreadsShareTheOnlyRegion) {
++  static CodePool<OneExecRegionFactory> code_pool;
++  auto add = [] {
++    MachineCode code;
++    for (uint32_t i = 0; i < 64; i++) {
++      code.Add(i);
++    }
++    return code_pool.Add(&code) != kNullHostCodeAddr;
++  };
++  constexpr int kPieces = OneExecRegionFactory::kExecRegionSize / (64 * sizeof(uint32_t));
++  ASSERT_TRUE(add());
++  std::atomic<int> num_added = 1;
++  std::thread threads[4];
++  for (auto& thread : threads) {
++    thread = std::thread([&add, &num_added] {
++      for (int i = 0; i < kPieces / 4; i++) {
++        num_added += add();
++      }
++    });
++  }
++  for (auto& thread : threads) {
++    thread.join();
++  }
++  EXPECT_EQ(num_added, kPieces);
++}
++
++// Small, so that they are replaced often.
++class SmallExecRegionFactory {
++ public:
++  static constexpr uint32_t kExecRegionSize = 128 * 1024;
++  static ExecRegion TryCreate(size_t size) { return ExecRegionAnonymousFactory::TryCreate(size); }
++  static ExecRegion Create(size_t size) { return ExecRegionAnonymousFactory::Create(size); }
++};
++
++// Adds pieces of random code with recovery points, and checks what became of them.
++class CodeAdder {
++ public:
++  CodeAdder(CodePool<SmallExecRegionFactory>* pool, uint32_t seed) : pool_(pool), rng_(seed) {}
++
++  void Add() {
++    Piece piece{.bytes = std::string(1 + rng_() % 700, char(rng_()))};
++    MachineCode code;
++    code.AddSequence(piece.bytes.data(), piece.bytes.size());
++    for (uint32_t pc = rng_() % 100; pc < piece.bytes.size(); pc += 1 + rng_() % 100) {
++      piece.recovery_points.emplace_back(pc, rng_() % piece.bytes.size());
++      code.AddRelocation(
++          0, RelocationType::RelocRecoveryPoint, pc, piece.recovery_points.back().second);
++    }
++    piece.addr = pool_->Add(&code);
++    pieces_.push_back(std::move(piece));
++    Check(pieces_.back());
++  }
++
++  void CheckAll() const {
++    for (const Piece& piece : pieces_) {
++      Check(piece);
++    }
++  }
++
++  [[nodiscard]] uint32_t num_errors() const { return num_errors_; }
++
++ private:
++  struct Piece {
++    HostCodeAddr addr;
++    std::string bytes;
++    std::vector<std::pair<uint32_t, uint32_t>> recovery_points;
++  };
++
++  void Check(const Piece& piece) const {
++    if (piece.addr == kNullHostCodeAddr ||
++        memcmp(AsHostCode(piece.addr), piece.bytes.data(), piece.bytes.size()) != 0) {
++      num_errors_++;
++      return;
++    }
++    for (auto [fault, recovery] : piece.recovery_points) {
++      num_errors_ += pool_->FindRecoveryCode(piece.addr + fault) != piece.addr + recovery;
++    }
++  }
++
++  CodePool<SmallExecRegionFactory>* pool_;
++  std::mt19937 rng_;
++  std::vector<Piece> pieces_;
++  mutable uint32_t num_errors_ = 0;
++};
++
++TEST(CodePoolThreads, AddAndForkOnManyThreads) {
++  static CodePool<SmallExecRegionFactory> code_pool;
++  constexpr int kThreads = 10;  // More than shards.
++  std::atomic<int> num_running = kThreads;
++  std::thread threads[kThreads];
++  for (int i = 0; i < kThreads; i++) {
++    threads[i] = std::thread([i, &num_running] {
++      CodeAdder adder(&code_pool, i);
++      for (int k = 0; k < 2000; k++) {
++        adder.Add();
++      }
++      num_running--;
++      adder.CheckAll();
++      EXPECT_EQ(adder.num_errors(), 0u);
++    });
++  }
++  CodeAdder adder(&code_pool, kThreads);
++  do {
++    adder.Add();
++    code_pool.LockForFork();
++    pid_t pid = fork();
++    code_pool.UnlockAfterFork();
++    if (pid == 0) {
++      signal(SIGALRM, SIG_DFL);
++      alarm(10);
++      for (int k = 0; k < 500; k++) {
++        adder.Add();
++      }
++      // Also what is from before the fork.
++      adder.CheckAll();
++      _exit(adder.num_errors() == 0 ? 0 : 1);
++    }
++    ASSERT_NE(pid, -1);
++    int status;
++    ASSERT_EQ(waitpid(pid, &status, 0), pid);
++    EXPECT_EQ(status, 0);
++  } while (num_running != 0 && !HasFailure());
++  for (auto& thread : threads) {
++    thread.join();
++  }
++  adder.CheckAll();
++  EXPECT_EQ(adder.num_errors(), 0u);
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime_primitives/exec_region_anonymous.cc b/runtime_primitives/exec_region_anonymous.cc
+index 2db52b45d31d7365fbd54ca167d5883d8e6ffe38..5252d41ad767528ad49b92843e3b1b670370746f 100644
+--- a/runtime_primitives/exec_region_anonymous.cc
++++ b/runtime_primitives/exec_region_anonymous.cc
+@@ -21,6 +21,7 @@
+ // region digitalis
+ #include <cerrno>
+ #include <cstring>
++#include <mutex>
+ // endregion
+ 
+ #include "berberis/base/fd.h"
+@@ -53,24 +54,47 @@ namespace {
+ ExecRegion CreateImpl(size_t size, bool fatal) {
+   size = AlignUpPageSize(size);
+ 
++  // region digitalis
++#if defined(__x86_64__)
++  // The code window does not take a range back. If an attempt fails, the next one gets its range:
++  // as long as the host is short of something, each new piece of code may make an attempt.
++  // Nobody holds this mutex when the guest forks, see CodePool::LockForFork.
++  static std::mutex mutex;
++  static void* range = nullptr;
++  static size_t range_size = 0;
++  std::lock_guard<std::mutex> lock(mutex);
++#endif
++  // endregion
++
+   // region digitalis
+   // Reserve before creating a memfd, so an exhausted code window fails without
+   // file-descriptor or mapping syscalls on every subsequent translation.
+   void* reserved = nullptr;
+ #if defined(__x86_64__)
+   if (GetExecutableMmapFlags() == kMmapBerberisCode32Bit) {
+-    reserved =
+-        MmapImpl({.size = size, .prot = PROT_NONE, .berberis_flags = kMmapBerberisCode32Bit});
+-    if (reserved == MAP_FAILED) {
+-      if (fatal) {
+-        FATAL("Unable to reserve executable code region: %s", strerror(errno));
++    if (range_size != size) {
++      reserved =
++          MmapImpl({.size = size, .prot = PROT_NONE, .berberis_flags = kMmapBerberisCode32Bit});
++      if (reserved == MAP_FAILED) {
++        if (fatal) {
++          FATAL("Unable to reserve executable code region: %s", strerror(errno));
++        }
++        return ExecRegion{};
+       }
+-      return ExecRegion{};
++      range = reserved;
++      range_size = size;
+     }
++    reserved = range;
+   }
+ #endif
+   // endregion
+-  auto fd = CreateMemfdOrDie("exec");
++  // region digitalis
++  // auto fd = CreateMemfdOrDie("exec");
++  auto fd = fatal ? CreateMemfdOrDie("exec") : CreateMemfd("exec");
++  if (fd < 0) {
++    return ExecRegion{};
++  }
++  // endregion
+   // region digitalis - tag as host-owned so a concurrent guest fd sweep can't
+   // close the fd between here and the maps below; see fd.h.
+   TagHostOwnedFdUnsafe(fd);
+@@ -109,6 +133,9 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
+       return ExecRegion{};
+     }
+     CloseHostOwnedFdUnsafe(fd);
++#if defined(__x86_64__)
++    range_size = 0;
++#endif
+     return ExecRegion{static_cast<uint8_t*>(exec), static_cast<uint8_t*>(write), size};
+   }
+   // endregion
+@@ -124,6 +151,9 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
+   // region digitalis - close with the tag so the fdsan slot is left clean.
+   // CloseUnsafe(fd);
+   CloseHostOwnedFdUnsafe(fd);
++#if defined(__x86_64__)
++  range_size = 0;
++#endif
+   // endregion
+   return result;
+ }
+diff --git a/runtime_primitives/exec_region_anonymous_try_test.cc b/runtime_primitives/exec_region_anonymous_try_test.cc
+index ff87024c48c8b9631b77813cf79e9141189052d3..9c225593df0aa800323a0d81943c6040a611bb4e 100644
+--- a/runtime_primitives/exec_region_anonymous_try_test.cc
++++ b/runtime_primitives/exec_region_anonymous_try_test.cc
+@@ -73,6 +73,38 @@ TEST(ExecRegionAnonymousTryCreate, ExhaustionDoesNotCreateMemfd) {
+   ASSERT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+ }
+ #endif
++
++// A host that is short of file descriptors for a while must not lose the code window meanwhile.
++TEST(ExecRegionAnonymousTryCreate, SucceedsAfterManyFailures) {
++  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
++  auto run = [] {
++    constexpr size_t kSize = ExecRegionAnonymousFactory::kExecRegionSize;
++    EnableCodeWindow();
++    rlimit limit;
++    if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
++      _exit(1);
++    }
++    const rlimit no_files{.rlim_cur = 0, .rlim_max = limit.rlim_max};
++    if (setrlimit(RLIMIT_NOFILE, &no_files) != 0) {
++      _exit(2);
++    }
++    for (int i = 0; i < 1000; ++i) {
++      if (ExecRegionAnonymousFactory::TryCreate(kSize).begin() != nullptr) {
++        _exit(3);
++      }
++    }
++    if (setrlimit(RLIMIT_NOFILE, &limit) != 0) {
++      _exit(4);
++    }
++    ExecRegion first = ExecRegionAnonymousFactory::TryCreate(kSize);
++    ExecRegion second = ExecRegionAnonymousFactory::TryCreate(kSize);
++    _exit(first.begin() != nullptr && second.begin() != nullptr &&
++                  (first.end() <= second.begin() || second.end() <= first.begin())
++              ? 0
++              : 5);
++  };
++  ASSERT_EXIT(run(), ::testing::ExitedWithCode(0), "");
++}
+ // endregion
+ 
+ TEST(ExecRegionAnonymousTryCreate, SucceedsForNormalSize) {
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index 66f119d4bd651dec69aa5f5f3d7b4328d1dbb1d1..28a82b169ea93fb6e0c26a63c52cd647528ecc0e 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -44,18 +44,14 @@
+ namespace berberis {
+ 
+ // Code pool is an arena used to store fragments of generated code.
++// Thread-safe. Consists of several shards, so that threads which add code at the same time do not
++// wait for each other: each takes the first shard that is free. As long as one thread at a time
++// adds code, all of it goes to one place.
+ // TODO(b/232598137): Consider freeing allocated regions.
+ template <typename ExecRegionFactory>
+ class CodePool {
+  public:
+-  CodePool()
+-      : exec_(ExecRegionFactory::Create(ExecRegionFactory::kExecRegionSize)),
+-        current_address_{exec_.begin()},
+-        populated_end_{exec_.begin()},
+-        detached_size_{0},
+-        // region digitalis
+-        owner_pid_{getpid()} {};
+-        // endregion
++  CodePool() = default;
+ 
+   // Not copyable or movable
+   CodePool(const CodePool&) = delete;
+@@ -63,141 +59,198 @@ class CodePool {
+   CodePool(CodePool&&) = delete;
+   CodePool& operator=(CodePool&&) = delete;
+ 
++  // Once this returns, FindRecoveryCode knows the code.
+   [[nodiscard]] HostCodeAddr Add(MachineCode* code) {
+-    std::lock_guard<std::mutex> lock(mutex_);
++    {
++      Shard& shard = LockShard();
++      std::lock_guard<std::mutex> lock(shard.mutex, std::adopt_lock);
++      if (HostCodeAddr addr = shard.Add(code); addr != kNullHostCodeAddr) {
++        return addr;
++      }
++    }
++    // The host has no room for another region, but one of the others may have some left.
++    for (Shard& shard : shards_) {
++      std::lock_guard<std::mutex> lock(shard.mutex);
++      if (shard.HasRoom(code->install_size())) {
++        return shard.Add(code);
++      }
++    }
++    return kNullHostCodeAddr;
++  }
+ 
+-    // region digitalis
+-    // Fork safety. The executable region is a MAP_SHARED memfd, so it is shared
+-    // with every process forked from this one. The guest-clone path resets exec
+-    // regions in the child (ResetCurrentGuestThreadAfterFork -> ResetAllExecRegions),
+-    // but a host/framework-initiated fork -- in particular the Android zygote
+-    // (and Chromium's app-zygote) forking renderer processes -- does not go
+-    // through that path, so the child keeps sharing the parent's region. Multiple
+-    // renderer siblings then translate into the SAME shared offsets (each starts
+-    // from the parent's current_address_) and overwrite each other's code, so a
+-    // later dispatch jumps into corrupted/mid-instruction bytes and crashes
+-    // (observed as Chromium renderers dying with SIGSEGV/SIGILL "NO-RECOVERY").
+-    // Detect the fork lazily on the first install after the pid changes and give
+-    // this process a fresh private region. Parent translations stay valid: their
+-    // executable alias remains mapped read-only and their recovery points
+-    // (inherited copy-on-write) still resolve.
+-    pid_t cur_pid = getpid();
+-    if (cur_pid != owner_pid_) {
+-      ResetExecRegion();
+-      owner_pid_ = cur_pid;
++  [[nodiscard]] uintptr_t FindRecoveryCode(uintptr_t fault_addr) const {
++    for (const Shard& shard : shards_) {
++      std::lock_guard<std::mutex> lock(shard.mutex);
++      if (uintptr_t recovery_addr = shard.recovery_points.Find(fault_addr)) {
++        return recovery_addr;
++      }
+     }
+-    // endregion
++    return 0;
++  }
+ 
+-    uint32_t size = code->install_size();
++  // Makes the following code go to new regions. Only for a process without other threads.
++  void ResetExecRegion() {
++    for (Shard& shard : shards_) {
++      shard.ResetExecRegion();
++    }
++  }
+ 
+-    // Align region start on 64-byte cache line to facilite more stable instruction fetch
+-    // performance on benchmarks. Region start is always a branch target, so this also ensures
+-    // 16-bytes alignment for branch targets recommended by Intel.
+-    // TODO(b/200327919): Try only doing this for heavy-optimized code to avoid extra gaps between
+-    // lite-translated regions.
+-    current_address_ = AlignUp(current_address_, 64);
++  // See TranslationCache::LockForFork.
++  void LockForFork() {
++    for (Shard& shard : shards_) {
++      shard.mutex.lock();
++    }
++  }
++  void UnlockAfterFork() {
++    for (Shard& shard : shards_) {
++      shard.mutex.unlock();
++    }
++  }
+ 
+-    // Note that pointer arithmetic on nullptr is undefined behavior.
+-    CHECK_NE(current_address_, nullptr);
+-    if (exec_.end() < current_address_ + size) {
++ private:
++  struct alignas(64) Shard {
++    [[nodiscard]] HostCodeAddr Add(MachineCode* code) {
+       // region digitalis
+-      // A failed exec-region allocation must not kill the guest app: the
+-      // interpreter can always run the region. Return the null code address so
+-      // the caller installs an interpreted entry instead. Keep the old region
+-      // attached (current_address_ still points into it) so previously
+-      // installed code stays valid and a later Add can retry.
+-      if (!TryResetExecRegion(size)) {
+-        return kNullHostCodeAddr;
++      // Fork safety. The executable region is a MAP_SHARED memfd, so it is shared
++      // with every process forked from this one. The guest-clone path resets exec
++      // regions in the child (ResetCurrentGuestThreadAfterFork -> ResetAllExecRegions),
++      // but a host/framework-initiated fork -- in particular the Android zygote
++      // (and Chromium's app-zygote) forking renderer processes -- does not go
++      // through that path, so the child keeps sharing the parent's region. Multiple
++      // renderer siblings then translate into the SAME shared offsets (each starts
++      // from the parent's current_address) and overwrite each other's code, so a
++      // later dispatch jumps into corrupted/mid-instruction bytes and crashes
++      // (observed as Chromium renderers dying with SIGSEGV/SIGILL "NO-RECOVERY").
++      // Detect the fork lazily on the first install after the pid changes and give
++      // this process a fresh private region. Parent translations stay valid: their
++      // executable alias remains mapped read-only and their recovery points
++      // (inherited copy-on-write) still resolve.
++      pid_t cur_pid = getpid();
++      if (cur_pid != owner_pid) {
++        ResetExecRegion();
++        owner_pid = cur_pid;
+       }
+       // endregion
+-    }
+ 
+-    const uint8_t* result = current_address_;
+-    current_address_ += size;
++      uint32_t size = code->install_size();
+ 
+-    // Allocate memory in larger steps. On a page fault the kernel maps all pages around it that
+-    // are there, so executing new code does not fault for each page.
+-    constexpr size_t kPopulateStep = 32 * 1024;
+-    if (current_address_ > populated_end_) {
+-      const uint8_t* end = std::min(AlignUp(current_address_, kPopulateStep), exec_.end());
+-      exec_.Populate(populated_end_, end - populated_end_);
+-      populated_end_ = end;
+-    }
++      // Align region start on 64-byte cache line to facilite more stable instruction fetch
++      // performance on benchmarks. Region start is always a branch target, so this also ensures
++      // 16-bytes alignment for branch targets recommended by Intel.
++      // TODO(b/200327919): Try only doing this for heavy-optimized code to avoid extra gaps between
++      // lite-translated regions.
++      current_address = AlignUp(current_address, 64);
++
++      // Note that pointer arithmetic on nullptr is undefined behavior.
++      if (current_address == nullptr || exec.end() < current_address + size) {
++        // region digitalis
++        // A failed exec-region allocation must not kill the guest app: the
++        // interpreter can always run the region. Return the null code address so
++        // the caller installs an interpreted entry instead. Keep the old region
++        // attached (current_address still points into it) so previously
++        // installed code stays valid and a later Add can retry.
++        if (!TryReplaceExecRegion(size)) {
++          return kNullHostCodeAddr;
++        }
++        // endregion
++      }
++
++      const uint8_t* result = current_address;
++      current_address += size;
+ 
+-    code->Install(&exec_, result, [this](uintptr_t fault_addr, uintptr_t recovery_addr) {
+-      recovery_points_.Add(AsHostCodeAddr(AsHostCode(fault_addr)),
+-                           AsHostCodeAddr(AsHostCode(recovery_addr)));
+-    });
++      // Allocate memory in larger steps. On a page fault the kernel maps all pages around it that
++      // are there, so executing new code does not fault for each page.
++      constexpr size_t kPopulateStep = 32 * 1024;
++      if (current_address > populated_end) {
++        const uint8_t* end = std::min(AlignUp(current_address, kPopulateStep), exec.end());
++        exec.Populate(populated_end, end - populated_end);
++        populated_end = end;
++      }
++
++      code->Install(&exec, result, [this](uintptr_t fault_addr, uintptr_t recovery_addr) {
++        recovery_points.Add(AsHostCodeAddr(AsHostCode(fault_addr)),
++                            AsHostCodeAddr(AsHostCode(recovery_addr)));
++      });
++
++      if (IsConfigFlagSet(kPrintCodePoolSize)) {
++        TRACE("Code pool %p: new size %zu", this, detached_size + (current_address - exec.begin()));
++      }
+ 
+-    if (IsConfigFlagSet(kPrintCodePoolSize)) {
+-      TRACE("Code pool %p: new size %zu", this, GetTotalSize());
++      return AsHostCodeAddr(result);
+     }
+ 
+-    return AsHostCodeAddr(result);
+-  }
++    // Whether Add would do without a new region.
++    [[nodiscard]] bool HasRoom(uint32_t size) const {
++      return current_address != nullptr && owner_pid == getpid() &&
++             AlignUp(current_address, 64) + size <= exec.end();
++    }
+ 
+-  [[nodiscard]] uintptr_t FindRecoveryCode(uintptr_t fault_addr) const {
+-    std::lock_guard<std::mutex> lock(mutex_);
+-    return recovery_points_.Find(fault_addr);
+-  }
++    // The next Add gets a new region.
++    void ResetExecRegion() {
++      detached_size += exec.size();
++      exec.Detach();
++      exec = ExecRegion{};
++      current_address = nullptr;
++      populated_end = nullptr;
++    }
+ 
+-  void ResetExecRegion(uint32_t size = ExecRegionFactory::kExecRegionSize) {
+-    detached_size_ += exec_.size();
+-    exec_.Detach();
+-    exec_ = ExecRegionFactory::Create(std::max(size, ExecRegionFactory::kExecRegionSize));
+-    current_address_ = exec_.begin();
+-    populated_end_ = exec_.begin();
+-  }
++    // region digitalis
++    // Returns false and leaves the shard untouched when the host cannot provide a new executable
++    // region (memory pressure). See the call site in Add().
++    [[nodiscard]] bool TryReplaceExecRegion(uint32_t size) {
++      const uint32_t want = std::max(size, ExecRegionFactory::kExecRegionSize);
++      ExecRegion fresh;
++      if constexpr (HasTryCreate<ExecRegionFactory>::value) {
++        fresh = ExecRegionFactory::TryCreate(want);
++      } else {
++        fresh = ExecRegionFactory::Create(want);
++      }
++      if (fresh.begin() == nullptr) {
++        return false;
++      }
++      ResetExecRegion();
++      exec = std::move(fresh);
++      current_address = exec.begin();
++      populated_end = exec.begin();
++      return true;
++    }
++    // endregion
++
++    mutable std::mutex mutex;
++    ExecRegion exec;
++    const uint8_t* current_address = nullptr;
++    const uint8_t* populated_end = nullptr;
++    RecoveryPoints recovery_points;
++    size_t detached_size = 0;
++    // region digitalis
++    // The pid that owns the current exec region. A mismatch on Add() means this
++    // process forked since the region was created; see the fork-safety note there.
++    pid_t owner_pid = getpid();
++    // endregion
++  };
+ 
+   // region digitalis
+-  // Non-fatal variant: returns false and leaves the pool untouched when the
+-  // host cannot provide a new executable region (memory pressure). See the
+-  // call site in Add().
+   // Detects a factory that offers a non-fatal TryCreate. Factories without one
+   // (test mocks, the ELF-backed prebuilt region) keep using Create.
+   template <typename F, typename = void>
+   struct HasTryCreate : std::false_type {};
+   template <typename F>
+   struct HasTryCreate<F, std::void_t<decltype(F::TryCreate(std::size_t{}))>> : std::true_type {};
++  // endregion
+ 
+-  [[nodiscard]] bool TryResetExecRegion(uint32_t size = ExecRegionFactory::kExecRegionSize) {
+-    const uint32_t want = std::max(size, ExecRegionFactory::kExecRegionSize);
+-    ExecRegion fresh;
+-    if constexpr (HasTryCreate<ExecRegionFactory>::value) {
+-      fresh = ExecRegionFactory::TryCreate(want);
+-    } else {
+-      fresh = ExecRegionFactory::Create(want);
+-    }
+-    if (fresh.begin() == nullptr) {
+-      return false;
++  [[nodiscard]] Shard& LockShard() {
++    for (Shard& shard : shards_) {
++      if (shard.mutex.try_lock()) {
++        return shard;
++      }
+     }
+-    detached_size_ += exec_.size();
+-    exec_.Detach();
+-    exec_ = std::move(fresh);
+-    current_address_ = exec_.begin();
+-    populated_end_ = exec_.begin();
+-    return true;
++    shards_[0].mutex.lock();
++    return shards_[0];
+   }
+-  // endregion
+-
+-  // See TranslationCache::LockForFork.
+-  void LockForFork() { mutex_.lock(); }
+-  void UnlockAfterFork() { mutex_.unlock(); }
+ 
+-  size_t GetTotalSize() const { return detached_size_ + (current_address_ - exec_.begin()); }
++  static constexpr size_t kNumShards = 8;
+ 
+- private:
+-  ExecRegion exec_;
+-  const uint8_t* current_address_;
+-  const uint8_t* populated_end_;
+-  RecoveryPoints recovery_points_;
+-  mutable std::mutex mutex_;
+-  size_t detached_size_;
+-  // region digitalis
+-  // The pid that owns the current exec region. A mismatch on Add() means this
+-  // process forked since the region was created; see the fork-safety note there.
+-  pid_t owner_pid_;
+-  // endregion
++  Shard shards_[kNumShards];
+ };
+ 
+ // Stored data for generated code.
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h b/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h
+index a013a3c50e1bbcf9c37d3d2198899de80036ee15..2374757921fdfe5f34571c7b341298ef1057955e 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/optimizer_thread.h
+@@ -19,6 +19,7 @@
+ 
+ #include <sys/types.h>
+ 
++#include <atomic>
+ #include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
+@@ -99,10 +100,10 @@ class OptimizerThread {
+   size_t num_forks_ = 0;
+   void (*optimize_)(const Region& region) = nullptr;
+   // The first num_waiting_ elements of order_ are the indices of the regions that wait, the others
+-  // those of free ones.
++  // those of free ones. Only changes with mutex_ held.
+   Region* regions_ = nullptr;
+   uint16_t order_[kMaxRegions];
+-  size_t num_waiting_ = 0;
++  std::atomic<size_t> num_waiting_ = 0;
+ };
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/spinning_mutex.h b/runtime_primitives/include/berberis/runtime_primitives/spinning_mutex.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..36a9d29aec6ae57960685685d0c5338792e5b9d6
+--- /dev/null
++++ b/runtime_primitives/include/berberis/runtime_primitives/spinning_mutex.h
+@@ -0,0 +1,54 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef BERBERIS_RUNTIME_PRIMITIVES_SPINNING_MUTEX_H_
++#define BERBERIS_RUNTIME_PRIMITIVES_SPINNING_MUTEX_H_
++
++#include <mutex>
++
++namespace berberis {
++
++// A mutex for sections that are much shorter than the tens of microseconds it takes to sleep and
++// get woken up, most of all in a virtual machine: tries for a while before it sleeps.
++class SpinningMutex {
++ public:
++  SpinningMutex() = default;
++  SpinningMutex(const SpinningMutex&) = delete;
++  SpinningMutex& operator=(const SpinningMutex&) = delete;
++
++  void lock() {
++    for (int i = 0; i < kNumTries; i++) {
++      if (mutex_.try_lock()) {
++        return;
++      }
++#if defined(__i386__) || defined(__x86_64__)
++      __builtin_ia32_pause();
++#endif
++    }
++    mutex_.lock();
++  }
++
++  void unlock() { mutex_.unlock(); }
++
++ private:
++  static constexpr int kNumTries = 100;
++
++  std::mutex mutex_;
++};
++
++}  // namespace berberis
++
++#endif  // BERBERIS_RUNTIME_PRIMITIVES_SPINNING_MUTEX_H_
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index ed320d82b4814924f852a851dad7bbbdc8c682be..883d0b1426f446e1d64c232a952bc9f8460ed4c0 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -27,6 +27,7 @@
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/checks.h"
+ #include "berberis/runtime_primitives/host_code.h"
++#include "berberis/runtime_primitives/spinning_mutex.h"
+ #include "berberis/runtime_primitives/table_of_tables.h"
+ 
+ namespace berberis {
+@@ -39,7 +40,7 @@ inline const size_t kMaxGuestRegionSize = 2 * config::kGuestPageSize;
+ // ATTENTION: associated guest pc never changes!
+ // TODO(b/232598137): consider making TranslationCache-internal!
+ struct GuestCodeEntry {
+-  // Fields are protected by TranslationCache mutex.
++  // Fields are protected by the mutex of TranslationCache::Shard.
+ 
+   // The slot for guest pc in TranslationCache::address_map_, unless that slot
+   // is shared, see TranslationCache::GetHostCodePtrForEntryUnsafe.
+@@ -80,7 +81,8 @@ struct GuestCodeEntry {
+ // - Provides host code to execute for a given guest pc.
+ //   This is lock- and wait-free.
+ // - Tracks translated regions and invalidates them when corresponding guest code is updated.
+-//   This is protected by mutex.
++//   This is protected by mutexes. Each is for the entries of some blocks of guest code, so that
++//   threads that translate different code hardly ever wait for each other.
+ //
+ // Each guest code cache entry is not necessarily translated code. Each entry is a _state machine_,
+ // where only one state actually contains translated guest code. However, each entry always contains
+@@ -165,17 +167,20 @@ class TranslationCache {
+   // Which of num entries locked by LockForGearUpTranslation to translate next: returns the index of
+   // the one that ran most since then, and true. If one of them is not wanted anymore, returns that
+   // and false. Threads may be waiting until somebody calls AbandonGearUp.
++  // Needs no mutex: nobody erases locked entries, and the choice may be a little outdated.
+   template <typename GetEntry>
+-  [[nodiscard]] std::pair<size_t, bool> ChooseGearUp(size_t num, GetEntry&& get_entry) const {
+-    std::lock_guard<std::mutex> lock(mutex_);
++  [[nodiscard]] static std::pair<size_t, bool> ChooseGearUp(size_t num, GetEntry&& get_entry) {
+     size_t best = 0;
+     uint32_t best_count = 0;
+     for (size_t i = 0; i < num; i++) {
+-      const GuestCodeEntry* entry = get_entry(i);
+-      if (entry->kind == GuestCodeEntry::Kind::kGearUpCancelled) {
++      GuestCodeEntry* entry = get_entry(i);
++      if (std::atomic_ref(entry->kind).load(std::memory_order_relaxed) ==
++          GuestCodeEntry::Kind::kGearUpCancelled) {
+         return {i, false};
+       }
+-      const uint32_t count = entry->invocation_counter - kFarBelowThreshold;
++      const uint32_t count =
++          std::atomic_ref(entry->invocation_counter).load(std::memory_order_relaxed) -
++          kFarBelowThreshold;
+       if (count > best_count) {
+         best = i;
+         best_count = count;
+@@ -254,7 +259,9 @@ class TranslationCache {
+   // A forked process only has a copy of the forking thread. Keep the others out
+   // of the cache during the fork, so that the copy is consistent and unlocked.
+   void LockForFork() {
+-    mutex_.lock();
++    for (Shard& shard : shards_) {
++      shard.mutex.lock();
++    }
+     address_map_.LockForFork();
+   }
+   void UnlockAfterFork(bool in_child);
+@@ -265,7 +272,7 @@ class TranslationCache {
+   }
+ 
+   [[nodiscard]] GuestCodeEntry* LookupGuestCodeEntryUnsafeForTesting(GuestAddr pc) {
+-    return LookupGuestCodeEntryUnsafe(pc);
++    return GetShard(pc).LookupGuestCodeEntryUnsafe(pc);
+   }
+ 
+  private:
+@@ -274,57 +281,78 @@ class TranslationCache {
+   // thread may restore this value when the counter has just been reset.
+   static constexpr uint32_t kFarBelowThreshold = -(1U << 20);
+ 
+-  [[nodiscard]] GuestCodeEntry* LookupGuestCodeEntryUnsafe(GuestAddr pc);
+-  [[nodiscard]] const GuestCodeEntry* LookupGuestCodeEntryUnsafe(GuestAddr pc) const;
+-  [[nodiscard]] std::atomic<HostCodeAddr>* GetHostCodePtrWritable(GuestAddr pc) {
+-    return address_map_.GetPointer(pc);
+-  }
++  // The entries for guest code that starts in some of the blocks of kShardBlockSize, see GetShard.
++  // ATTENTION: all GuestCodeEntry state transitions must be protected by the mutex! Nobody needs to
++  // lock more than one, except for a fork.
++  struct alignas(64) Shard {
++    [[nodiscard]] GuestCodeEntry* LookupGuestCodeEntryUnsafe(GuestAddr pc);
++    [[nodiscard]] const GuestCodeEntry* LookupGuestCodeEntryUnsafe(GuestAddr pc) const;
+ 
+-  // Returns where the entry for pc, existing or about to be added, keeps its
+-  // host code.
+-  [[nodiscard]] std::atomic<HostCodeAddr>* GetHostCodePtrForEntryUnsafe(GuestAddr pc);
++    // Add call record for an address, reuse if already here.
++    [[nodiscard]] GuestCodeEntry* AddUnsafe(GuestAddr pc,
++                                            std::atomic<HostCodeAddr>* host_code_ptr,
++                                            HostCodePiece host_code_piece,
++                                            uint32_t guest_size,
++                                            GuestCodeEntry::Kind kind,
++                                            bool* added);
+ 
+-  // Add call record for an address, reuse if already here.
+-  [[nodiscard]] GuestCodeEntry* AddUnsafe(GuestAddr pc,
+-                                          std::atomic<HostCodeAddr>* host_code_ptr,
+-                                          HostCodePiece host_code_piece,
+-                                          uint32_t guest_size,
+-                                          GuestCodeEntry::Kind kind,
+-                                          bool* added);
++    void LockForTranslationUnsafe(GuestAddr pc, GuestCodeEntry* entry);
+ 
+-  void LockForTranslationUnsafe(GuestAddr pc, GuestCodeEntry* entry);
++    [[nodiscard]] bool UnlockIfCancelledUnsafe(GuestAddr pc, GuestCodeEntry* entry);
+ 
+-  void SetInvocationCounterUnsafe(GuestCodeEntry* entry, uint32_t value);
++    [[nodiscard]] bool InvalidateGuestRange(GuestAddr start, GuestAddr end);
+ 
+-  [[nodiscard]] bool UnlockIfCancelledUnsafe(GuestAddr pc, GuestCodeEntry* entry);
++    void InvalidateEntriesBeingTranslatedUnsafe(GuestAddr start, GuestAddr end);
+ 
+-  void InvalidateEntriesBeingTranslatedUnsafe(GuestAddr start, GuestAddr end);
++    // Call when an entry starts to cover these addresses.
++    void UpdateEmptyRangeUnsafe(GuestAddr pc, uint32_t guest_size);
+ 
+-  // Call when an entry starts to cover these addresses.
+-  void UpdateEmptyRangeUnsafe(GuestAddr pc, uint32_t guest_size);
++    mutable SpinningMutex mutex;
+ 
+-  // ATTENTION: all GuestCodeEntry state transitions must be protected by mutex!
+-  mutable std::mutex mutex_;
++    // Stores guest entries that are in Translating state. These will also be in guest_entries.
++    ForeverMap<GuestAddr, GuestCodeEntry*> translating;
+ 
+-  // Stores guest entries that are in Translating state. These will also be in guest_entries_.
+-  ForeverMap<GuestAddr, GuestCodeEntry*> translating_;
++    // Guest code entries for all guest PCs ever looked up.
++    ForeverMap<GuestAddr, GuestCodeEntry> guest_entries;
+ 
+-  // Guest code entries for all guest PCs ever looked up.
+-  ForeverMap<GuestAddr, GuestCodeEntry> guest_entries_;
++    // The size of the largest entry.
++    // Wrapped entries do not update it, so if we only have wrapped the size
++    // should be 1 at least. This is practically only important for tests.
++    size_t max_guest_size{1};
++
++    // No entry overlaps with this range. Guest code that clears the instruction cache for a large
++    // area, line by line, stays in it, and needs no lookup per line.
++    GuestAddr empty_start{0};
++    GuestAddr empty_end{0};
++  };
++
++  static constexpr size_t kNumShards = 16;
++  static constexpr size_t kShardBlockSize = 256 * 1024;
++
++  [[nodiscard]] Shard& GetShard(GuestAddr pc) {
++    const GuestAddr block = pc / kShardBlockSize;
++    // Threads may well be at the same offset in mappings of the same size.
++    return shards_[(block ^ block / kNumShards) % kNumShards];
++  }
++  [[nodiscard]] const Shard& GetShard(GuestAddr pc) const {
++    return const_cast<TranslationCache*>(this)->GetShard(pc);
++  }
++
++  static void SetInvocationCounterUnsafe(GuestCodeEntry* entry, uint32_t value);
++
++  [[nodiscard]] std::atomic<HostCodeAddr>* GetHostCodePtrWritable(GuestAddr pc) {
++    return address_map_.GetPointer(pc);
++  }
++
++  // Returns where the entry for pc, existing or about to be added, keeps its
++  // host code. The shard of pc must be locked.
++  [[nodiscard]] std::atomic<HostCodeAddr>* GetHostCodePtrForEntryUnsafe(GuestAddr pc);
++
++  Shard shards_[kNumShards];
+ 
+   // Maps guest code addresses to the host address of the translated code.
+   TableOfTables<GuestAddr, HostCodeAddr> address_map_{kEntryNotTranslated,
+                                                       GetNumUnusedProgramCounterBits()};
+-
+-  // The size of the largest entry.
+-  // Wrapped entries do not update it, so if we only have wrapped the size
+-  // should be 1 at least. This is practically only important for tests.
+-  size_t max_guest_size_{1};
+-
+-  // No entry overlaps with this range. Guest code that clears the instruction cache for a large
+-  // area, line by line, stays in it, and needs no lookup per line.
+-  GuestAddr empty_start_{0};
+-  GuestAddr empty_end_{0};
+ };
+ 
+ }  // namespace berberis
+diff --git a/runtime_primitives/optimizer_thread.cc b/runtime_primitives/optimizer_thread.cc
+index c4221ca6b0fd5ee0ad2a5fc40eb6860fc8066302..58ab6310a68259f55363219c3d7998f6d1ad3632 100644
+--- a/runtime_primitives/optimizer_thread.cc
++++ b/runtime_primitives/optimizer_thread.cc
+@@ -108,13 +108,18 @@ bool OptimizerThread::StartUnsafe() {
+ }
+ 
+ bool OptimizerThread::Add(GuestAddr pc, const Callbacks& callbacks) {
++  auto* cache = TranslationCache::GetInstance();
++  if (num_waiting_ == kMaxRegions) {
++    // It comes back if it stays hot. Do not take the mutex: when a lot of code gets hot at once,
++    // all threads come here all the time.
++    cache->PutOffGearUp(pc);
++    return true;
++  }
+   std::lock_guard<std::mutex> lock(mutex_);
+   if (!is_started_ && !StartUnsafe()) {
+     return false;
+   }
+-  auto* cache = TranslationCache::GetInstance();
+   if (num_waiting_ == kMaxRegions || num_forks_ != 0) {
+-    // It comes back if it stays hot.
+     cache->PutOffGearUp(pc);
+     return true;
+   }
+diff --git a/runtime_primitives/spinning_mutex_test.cc b/runtime_primitives/spinning_mutex_test.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..f17efd75304cece48cf29285d405e8a7f67129de
+--- /dev/null
++++ b/runtime_primitives/spinning_mutex_test.cc
+@@ -0,0 +1,64 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "gtest/gtest.h"
++
++#include <chrono>
++#include <mutex>
++#include <thread>
++
++#include "berberis/runtime_primitives/spinning_mutex.h"
++
++namespace berberis {
++
++namespace {
++
++TEST(SpinningMutex, Exclusive) {
++  SpinningMutex mutex;
++  int count = 0;
++  std::thread threads[8];
++  for (auto& thread : threads) {
++    thread = std::thread([&] {
++      for (int i = 0; i < 100'000; i++) {
++        std::lock_guard lock(mutex);
++        count++;
++      }
++    });
++  }
++  for (auto& thread : threads) {
++    thread.join();
++  }
++  EXPECT_EQ(count, 800'000);
++}
++
++// Longer than anybody spins.
++TEST(SpinningMutex, HeldForLong) {
++  SpinningMutex mutex;
++  bool is_done = false;
++  std::unique_lock lock(mutex);
++  std::thread thread([&] {
++    std::lock_guard lock(mutex);
++    EXPECT_TRUE(is_done);
++  });
++  std::this_thread::sleep_for(std::chrono::milliseconds(20));
++  is_done = true;
++  lock.unlock();
++  thread.join();
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 387f30065eddef4241857c22491e6d6896e15fdb..3a74fc466083f517727ffad016f39b5db4c3132f 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <bit>
+ #include <map>
+@@ -38,18 +39,24 @@ TranslationCache* TranslationCache::GetInstance() {
+ 
+ GuestCodeEntry* TranslationCache::AddAndLockForTranslation(GuestAddr pc,
+                                                            uint32_t counter_threshold) {
++  // The first write to a page of the table copies the page, and interrupts all CPUs that run a
++  // thread of this process. Get it done before others may have to wait for the mutex.
++  auto expected = kEntryNotTranslated;
++  GetHostCodePtrWritable(pc)->compare_exchange_strong(expected, kEntryNotTranslated);
++
+   // Make sure host code is updated under the mutex, so that it's in sync with
+   // the set of the translating regions (e.g as invalidation observes it).
+-  std::lock_guard<std::mutex> lock(mutex_);
++  Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
+ 
+   auto* host_code_ptr = GetHostCodePtrForEntryUnsafe(pc);
+   bool added;
+-  auto* entry = AddUnsafe(pc,
+-                          host_code_ptr,
+-                          {kEntryNotTranslated, 0},  // TODO(b/232598137): set true host_size?
+-                          1,                         // Non-zero size simplifies invalidation.
+-                          GuestCodeEntry::Kind::kInterpreted,
+-                          &added);
++  auto* entry = shard.AddUnsafe(pc,
++                                host_code_ptr,
++                                {kEntryNotTranslated, 0},  // TODO(b/232598137): set true host_size?
++                                1,                         // Non-zero size simplifies invalidation.
++                                GuestCodeEntry::Kind::kInterpreted,
++                                &added);
+   CHECK(entry);
+ 
+   // Must not be translated yet.
+@@ -63,14 +70,15 @@ GuestCodeEntry* TranslationCache::AddAndLockForTranslation(GuestAddr pc,
+     return nullptr;
+   }
+ 
+-  LockForTranslationUnsafe(pc, entry);
++  shard.LockForTranslationUnsafe(pc, entry);
+   return entry;
+ }
+ 
+ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
+ 
+-  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  auto* entry = shard.LookupGuestCodeEntryUnsafe(pc);
+   if (!entry) {
+     // Entry could have been invalidated and erased.
+     return nullptr;
+@@ -92,7 +100,7 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+ 
+   entry->kind = GuestCodeEntry::Kind::kGearingUp;
+   SetInvocationCounterUnsafe(entry, kFarBelowThreshold);
+-  bool inserted = translating_.emplace(pc, entry).second;
++  bool inserted = shard.translating.emplace(pc, entry).second;
+   CHECK(inserted);
+   return entry;
+ }
+@@ -103,20 +111,20 @@ void TranslationCache::SetInvocationCounterUnsafe(GuestCodeEntry* entry, uint32_
+   std::bit_cast<std::atomic<uint32_t>*>(&entry->invocation_counter)->store(value);
+ }
+ 
+-void TranslationCache::LockForTranslationUnsafe(GuestAddr pc, GuestCodeEntry* entry) {
++void TranslationCache::Shard::LockForTranslationUnsafe(GuestAddr pc, GuestCodeEntry* entry) {
+   entry->host_code->store(kEntryTranslating);
+   entry->kind = GuestCodeEntry::Kind::kUnderProcessing;
+ 
+-  bool inserted = translating_.emplace(pc, entry).second;
++  bool inserted = translating.emplace(pc, entry).second;
+   CHECK(inserted);
+ }
+ 
+ // Returns true if the translation, wanted when the entry was locked, is not wanted anymore.
+-bool TranslationCache::UnlockIfCancelledUnsafe(GuestAddr pc, GuestCodeEntry* entry) {
++bool TranslationCache::Shard::UnlockIfCancelledUnsafe(GuestAddr pc, GuestCodeEntry* entry) {
+   if (entry->host_code->load() == kEntryInvalidating) {
+     // ATTENTION: all transitions from kEntryInvalidating are protected by mutex!
+     entry->host_code->store(kEntryNotTranslated);
+-    guest_entries_.erase(pc);
++    guest_entries.erase(pc);
+     return true;
+   }
+   if (entry->kind == GuestCodeEntry::Kind::kGearUpCancelled) {
+@@ -130,25 +138,28 @@ bool TranslationCache::UnlockIfCancelledUnsafe(GuestAddr pc, GuestCodeEntry* ent
+ }
+ 
+ void TranslationCache::AbandonGearUp(GuestAddr pc, GuestCodeEntry* entry) {
+-  std::lock_guard<std::mutex> lock(mutex_);
+-  if (UnlockIfCancelledUnsafe(pc, entry)) {
++  Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
++  if (shard.UnlockIfCancelledUnsafe(pc, entry)) {
+     return;
+   }
+   CHECK(entry->kind == GuestCodeEntry::Kind::kGearingUp);
+-  size_t num_erased = translating_.erase(pc);
++  size_t num_erased = shard.translating.erase(pc);
+   CHECK_EQ(num_erased, 1);
+   entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
+   SetInvocationCounterUnsafe(entry, 0);
+ }
+ 
+ bool TranslationCache::AbandonGearUpIfInvalidated(GuestAddr pc, GuestCodeEntry* entry) {
+-  std::lock_guard<std::mutex> lock(mutex_);
+-  return entry->host_code->load() == kEntryInvalidating && UnlockIfCancelledUnsafe(pc, entry);
++  Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
++  return entry->host_code->load() == kEntryInvalidating && shard.UnlockIfCancelledUnsafe(pc, entry);
+ }
+ 
+ void TranslationCache::PutOffGearUp(GuestAddr pc) {
+-  std::lock_guard<std::mutex> lock(mutex_);
+-  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
++  auto* entry = shard.LookupGuestCodeEntryUnsafe(pc);
+   if (entry && entry->kind == GuestCodeEntry::Kind::kLiteTranslated) {
+     SetInvocationCounterUnsafe(entry, 0);
+   }
+@@ -166,10 +177,11 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   CHECK(kind != GuestCodeEntry::Kind::kGearUpCancelled);
+   // Make sure host code is updated under the mutex, so that it's in sync with
+   // the set of the translating regions (e.g as invalidation observes it).
+-  std::lock_guard<std::mutex> lock(mutex_);
++  Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
+ 
+   // Might have been invalidated while translating.
+-  if (UnlockIfCancelledUnsafe(pc, entry)) {
++  if (shard.UnlockIfCancelledUnsafe(pc, entry)) {
+     return;
+   }
+ 
+@@ -188,28 +200,29 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   entry->host_size = code.size;
+   entry->guest_size = guest_size;
+   entry->kind = kind;
+-  UpdateEmptyRangeUnsafe(pc, guest_size);
++  shard.UpdateEmptyRangeUnsafe(pc, guest_size);
+ 
+-  size_t num_erased = translating_.erase(pc);
++  size_t num_erased = shard.translating.erase(pc);
+   CHECK_EQ(num_erased, 1);
+ 
+-  if (max_guest_size_ < guest_size) {
+-    max_guest_size_ = guest_size;
++  if (shard.max_guest_size < guest_size) {
++    shard.max_guest_size = guest_size;
+   }
+ }
+ 
+ GuestCodeEntry* TranslationCache::AddAndLockForWrapping(GuestAddr pc) {
+   // This should be relatively rare, don't need a fast pass.
+-  std::lock_guard<std::mutex> lock(mutex_);
++  Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
+ 
+   // ATTENTION: kEntryWrapping is a locked state, can return the entry.
+   bool locked;
+-  auto* entry = AddUnsafe(pc,
+-                          GetHostCodePtrForEntryUnsafe(pc),
+-                          {kEntryWrapping, 0},  // TODO(b/232598137): set true host_size?
+-                          1,                    // Non-zero size simplifies invalidation.
+-                          GuestCodeEntry::Kind::kUnderProcessing,
+-                          &locked);
++  auto* entry = shard.AddUnsafe(pc,
++                                GetHostCodePtrForEntryUnsafe(pc),
++                                {kEntryWrapping, 0},  // TODO(b/232598137): set true host_size?
++                                1,                    // Non-zero size simplifies invalidation.
++                                GuestCodeEntry::Kind::kUnderProcessing,
++                                &locked);
+   return locked ? entry : nullptr;
+ }
+ 
+@@ -217,7 +230,8 @@ void TranslationCache::SetWrappedAndUnlock(GuestAddr pc,
+                                            GuestCodeEntry* entry,
+                                            bool is_host_func,
+                                            HostCodePiece code) {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
+ 
+   auto current = entry->host_code->load();
+ 
+@@ -225,7 +239,7 @@ void TranslationCache::SetWrappedAndUnlock(GuestAddr pc,
+   if (current == kEntryInvalidating) {
+     // ATTENTION: all transitions from kEntryInvalidating are protected by mutex!
+     entry->host_code->store(kEntryNotTranslated);
+-    guest_entries_.erase(pc);
++    shard.guest_entries.erase(pc);
+     return;
+   }
+ 
+@@ -244,8 +258,9 @@ void TranslationCache::SetWrappedAndUnlock(GuestAddr pc,
+ }
+ 
+ bool TranslationCache::IsHostFunctionWrapped(GuestAddr pc) const {
+-  std::lock_guard<std::mutex> lock(mutex_);
+-  if (auto* entry = LookupGuestCodeEntryUnsafe(pc)) {
++  const Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
++  if (auto* entry = shard.LookupGuestCodeEntryUnsafe(pc)) {
+     return entry->kind == GuestCodeEntry::Kind::kHostWrapped;
+   }
+   return false;
+@@ -257,19 +272,20 @@ bool TranslationCache::IsHostFunctionWrapped(GuestAddr pc) const {
+ // wrapped function. From then on the slot holds kEntryExitGeneratedCode, so that
+ // all threads go through ExecuteGuest, which looks up the exact address.
+ std::atomic<HostCodeAddr>* TranslationCache::GetHostCodePtrForEntryUnsafe(GuestAddr pc) {
++  Shard& shard = GetShard(pc);
+   auto* slot = GetHostCodePtrWritable(pc);
+   if (slot->load() != kEntryExitGeneratedCode) {
+     const GuestAddr aligned_pc = AlignDown(pc, size_t{1} << num_unused_pc_bits());
+     if (pc == aligned_pc) {
+       return slot;
+     }
+-    if (auto* entry = LookupGuestCodeEntryUnsafe(aligned_pc)) {
++    if (auto* entry = shard.LookupGuestCodeEntryUnsafe(aligned_pc)) {
+       entry->host_code = NewForever<std::atomic<HostCodeAddr>>();
+       entry->host_code->store(slot->load());
+     }
+     slot->store(kEntryExitGeneratedCode);
+   }
+-  if (auto* entry = LookupGuestCodeEntryUnsafe(pc)) {
++  if (auto* entry = shard.LookupGuestCodeEntryUnsafe(pc)) {
+     return entry->host_code;
+   }
+   // Initialized with the code of the new entry in AddUnsafe.
+@@ -277,21 +293,22 @@ std::atomic<HostCodeAddr>* TranslationCache::GetHostCodePtrForEntryUnsafe(GuestA
+ }
+ 
+ HostCodeAddr TranslationCache::GetHostCodeFromSharedSlot(GuestAddr pc) const {
+-  std::lock_guard<std::mutex> lock(mutex_);
+-  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  const Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
++  auto* entry = shard.LookupGuestCodeEntryUnsafe(pc);
+   if (!entry) {
+-    entry = LookupGuestCodeEntryUnsafe(AlignDown(pc, size_t{1} << num_unused_pc_bits()));
++    entry = shard.LookupGuestCodeEntryUnsafe(AlignDown(pc, size_t{1} << num_unused_pc_bits()));
+   }
+   return entry ? entry->host_code->load() : kEntryNotTranslated;
+ }
+ 
+-GuestCodeEntry* TranslationCache::AddUnsafe(GuestAddr pc,
+-                                            std::atomic<HostCodeAddr>* host_code_ptr,
+-                                            HostCodePiece host_code_piece,
+-                                            uint32_t guest_size,
+-                                            GuestCodeEntry::Kind kind,
+-                                            bool* added) {
+-  auto [it, inserted] = guest_entries_.emplace(
++GuestCodeEntry* TranslationCache::Shard::AddUnsafe(GuestAddr pc,
++                                                   std::atomic<HostCodeAddr>* host_code_ptr,
++                                                   HostCodePiece host_code_piece,
++                                                   uint32_t guest_size,
++                                                   GuestCodeEntry::Kind kind,
++                                                   bool* added) {
++  auto [it, inserted] = guest_entries.emplace(
+       std::pair{pc, GuestCodeEntry{host_code_ptr, host_code_piece.size, guest_size, kind, 0}});
+ 
+   if (inserted) {
+@@ -304,67 +321,74 @@ GuestCodeEntry* TranslationCache::AddUnsafe(GuestAddr pc,
+ }
+ 
+ GuestCodeEntry* TranslationCache::ProfilerLookupGuestCodeEntryByGuestPC(GuestAddr pc) {
+-  std::lock_guard<std::mutex> lock(mutex_);
+-  return LookupGuestCodeEntryUnsafe(pc);
++  Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
++  return shard.LookupGuestCodeEntryUnsafe(pc);
+ }
+ 
+ uint32_t TranslationCache::GetInvocationCounter(GuestAddr pc) const {
+-  std::lock_guard<std::mutex> lock(mutex_);
+-  auto* entry = LookupGuestCodeEntryUnsafe(pc);
++  const Shard& shard = GetShard(pc);
++  std::lock_guard lock(shard.mutex);
++  auto* entry = shard.LookupGuestCodeEntryUnsafe(pc);
+   if (entry == nullptr) {
+     return 0;
+   }
+   return entry->invocation_counter;
+ }
+ 
+-GuestCodeEntry* TranslationCache::LookupGuestCodeEntryUnsafe(GuestAddr pc) {
+-  auto it = guest_entries_.find(pc);
+-  if (it != std::end(guest_entries_)) {
++GuestCodeEntry* TranslationCache::Shard::LookupGuestCodeEntryUnsafe(GuestAddr pc) {
++  auto it = guest_entries.find(pc);
++  if (it != std::end(guest_entries)) {
+     return &it->second;
+   }
+ 
+   return nullptr;
+ }
+ 
+-const GuestCodeEntry* TranslationCache::LookupGuestCodeEntryUnsafe(GuestAddr pc) const {
+-  return const_cast<TranslationCache*>(this)->LookupGuestCodeEntryUnsafe(pc);
++const GuestCodeEntry* TranslationCache::Shard::LookupGuestCodeEntryUnsafe(GuestAddr pc) const {
++  return const_cast<Shard*>(this)->LookupGuestCodeEntryUnsafe(pc);
+ }
+ 
+ GuestAddr TranslationCache::SlowLookupGuestCodeEntryPCByHostPC(HostCode pc) {
+-  std::lock_guard<std::mutex> lock(mutex_);
+   const auto pc_addr = AsHostCodeAddr(pc);
+ 
+-  for (auto& it : guest_entries_) {
+-    auto* entry = &it.second;
+-    auto host_code = entry->host_code->load();
+-    // region digitalis
+-    // if (host_code <= pc_addr && pc_addr < host_code + entry->host_size) {
+-    const uint64_t end = static_cast<uint64_t>(host_code) + entry->host_size;
+-    if (host_code <= pc_addr && pc_addr < end) {
+-      // endregion
+-      return it.first;
++  for (Shard& shard : shards_) {
++    std::lock_guard lock(shard.mutex);
++    for (auto& it : shard.guest_entries) {
++      auto* entry = &it.second;
++      auto host_code = entry->host_code->load();
++      // region digitalis
++      // if (host_code <= pc_addr && pc_addr < host_code + entry->host_size) {
++      const uint64_t end = static_cast<uint64_t>(host_code) + entry->host_size;
++      if (host_code <= pc_addr && pc_addr < end) {
++        // endregion
++        return it.first;
++      }
+     }
+   }
+   return 0;
+ }
+ 
+-void TranslationCache::UpdateEmptyRangeUnsafe(GuestAddr pc, uint32_t guest_size) {
+-  if (pc < empty_end_ && pc + guest_size > empty_start_) {
+-    empty_end_ = empty_start_;
++void TranslationCache::Shard::UpdateEmptyRangeUnsafe(GuestAddr pc, uint32_t guest_size) {
++  if (pc < empty_end && pc + guest_size > empty_start) {
++    empty_end = empty_start;
+   }
+ }
+ 
+ // Invalidates the entries whose translation may turn out to overlap with the range.
+-void TranslationCache::InvalidateEntriesBeingTranslatedUnsafe(GuestAddr start, GuestAddr end) {
+-  auto it = start < kMaxGuestRegionSize ? translating_.begin()
+-                                        : translating_.upper_bound(start - kMaxGuestRegionSize);
+-  while (it != translating_.end() && it->first < end) {
++void TranslationCache::Shard::InvalidateEntriesBeingTranslatedUnsafe(GuestAddr start,
++                                                                     GuestAddr end) {
++  auto it = start < kMaxGuestRegionSize ? translating.begin()
++                                        : translating.upper_bound(start - kMaxGuestRegionSize);
++  while (it != translating.end() && it->first < end) {
+     GuestCodeEntry* entry = it->second;
+-    it = translating_.erase(it);
++    it = translating.erase(it);
+     if (entry->kind == GuestCodeEntry::Kind::kGearingUp) {
+       // Only the new translation may overlap with the update without anybody
+       // knowing. InvalidateGuestRange looks at the existing one.
+-      entry->kind = GuestCodeEntry::Kind::kGearUpCancelled;
++      // ChooseGearUp may be looking.
++      std::atomic_ref(entry->kind)
++          .store(GuestCodeEntry::Kind::kGearUpCancelled, std::memory_order_relaxed);
+       continue;
+     }
+     CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
+@@ -377,19 +401,36 @@ void TranslationCache::InvalidateEntriesBeingTranslatedUnsafe(GuestAddr start, G
+ }
+ 
+ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+-  std::lock_guard<std::mutex> lock(mutex_);
++  // Regions that start in the block before may extend into the range.
++  const GuestAddr first_block =
++      (start - std::min<GuestAddr>(start, kMaxGuestRegionSize)) / kShardBlockSize;
++  const GuestAddr num_blocks = std::max(start, end - 1) / kShardBlockSize - first_block + 1;
++  if (num_blocks == 1) {  // Guest code clears the instruction cache line by line.
++    return GetShard(start).InvalidateGuestRange(start, end);
++  }
++  bool invalidated_executable = false;
++  for (size_t i = 0; i < std::min<GuestAddr>(num_blocks, kNumShards); i++) {
++    Shard& shard =
++        num_blocks < kNumShards ? GetShard((first_block + i) * kShardBlockSize) : shards_[i];
++    invalidated_executable |= shard.InvalidateGuestRange(start, end);
++  }
++  return invalidated_executable;
++}
++
++bool TranslationCache::Shard::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
++  std::lock_guard lock(mutex);
+ 
+   InvalidateEntriesBeingTranslatedUnsafe(start, end);
+ 
+-  if (start >= empty_start_ && end <= empty_end_) {
++  if (start >= empty_start && end <= empty_end) {
+     return false;
+   }
+ 
+   std::map<GuestAddr, GuestCodeEntry>::iterator first;
+-  if (start <= max_guest_size_) {
+-    first = guest_entries_.begin();
++  if (start <= max_guest_size) {
++    first = guest_entries.begin();
+   } else {
+-    first = guest_entries_.upper_bound(start - max_guest_size_);
++    first = guest_entries.upper_bound(start - max_guest_size);
+   }
+ 
+   // Tracks whether we invalidated any entry that a running thread might still be
+@@ -398,7 +439,7 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+   // code not yet translated) lets the caller skip that very expensive step.
+   bool invalidated_executable = false;
+ 
+-  while (first != guest_entries_.end()) {
++  while (first != guest_entries.end()) {
+     auto curr = first++;
+     auto guest_pc = curr->first;
+     GuestCodeEntry* entry = &curr->second;
+@@ -417,7 +458,8 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+     if (current == kEntryInvalidating) {
+       // Translating but invalidated entry is handled in SetTranslatedAndUnlock.
+     } else if (current == kEntryWrapping) {
+-      // Wrapping entry range is known in advance, so we don't have it in translating_.
++      // Wrapping entry range is known in advance, so we don't have it in
++      // Shard::translating.
+       entry->host_code->store(kEntryInvalidating);
+       invalidated_executable = true;
+       // Wrapping but invalidated entry is handled in SetWrappedAndUnlock.
+@@ -428,52 +470,56 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+       invalidated_executable = true;
+     } else {
+       entry->host_code->store(kEntryNotTranslated);
+-      guest_entries_.erase(curr);
++      guest_entries.erase(curr);
+       invalidated_executable = true;
+     }
+   }
+   if (!invalidated_executable) {
+     // Entries that are being invalidated may be in there. Nobody has to invalidate them again.
+-    empty_start_ = start;
+-    empty_end_ = first == guest_entries_.end() ? ~GuestAddr{0} : first->first;
++    empty_start = start;
++    empty_end = first == guest_entries.end() ? ~GuestAddr{0} : first->first;
+   }
+   return invalidated_executable;
+ }
+ 
+ void TranslationCache::UnlockAfterFork(bool in_child) {
+   address_map_.UnlockAfterFork();
+-  if (in_child) {
+-    // The threads which locked these entries do not exist here.
+-    for (auto it = guest_entries_.begin(); it != guest_entries_.end();) {
+-      auto curr = it++;
+-      GuestCodeEntry* entry = &curr->second;
+-      const bool gearing_up = entry->kind == GuestCodeEntry::Kind::kGearingUp ||
+-                              entry->kind == GuestCodeEntry::Kind::kGearUpCancelled;
+-      if (gearing_up && entry->host_code->load() != kEntryInvalidating) {
+-        entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
+-        SetInvocationCounterUnsafe(entry, 0);
+-      } else if (gearing_up || entry->kind == GuestCodeEntry::Kind::kUnderProcessing) {
+-        entry->host_code->store(kEntryNotTranslated);
+-        guest_entries_.erase(curr);
++  for (Shard& shard : shards_) {
++    if (in_child) {
++      // The threads which locked these entries do not exist here.
++      for (auto it = shard.guest_entries.begin(); it != shard.guest_entries.end();) {
++        auto curr = it++;
++        GuestCodeEntry* entry = &curr->second;
++        const bool gearing_up = entry->kind == GuestCodeEntry::Kind::kGearingUp ||
++                                entry->kind == GuestCodeEntry::Kind::kGearUpCancelled;
++        if (gearing_up && entry->host_code->load() != kEntryInvalidating) {
++          entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
++          SetInvocationCounterUnsafe(entry, 0);
++        } else if (gearing_up || entry->kind == GuestCodeEntry::Kind::kUnderProcessing) {
++          entry->host_code->store(kEntryNotTranslated);
++          shard.guest_entries.erase(curr);
++        }
+       }
++      shard.translating.clear();
+     }
+-    translating_.clear();
++    shard.mutex.unlock();
+   }
+-  mutex_.unlock();
+ }
+ 
+ void TranslationCache::TriggerGearShift(GuestAddr target, size_t range) {
+-  std::lock_guard<std::mutex> lock(mutex_);
+   GuestAddr start = (target > range) ? target - range : kNullGuestAddr;
+ 
+-  for (auto it = guest_entries_.lower_bound(start); it != guest_entries_.end(); ++it) {
+-    auto& [guest_pc, entry] = *it;
+-    CHECK_GT(entry.guest_size, 0);
+-    if ((guest_pc > target) && ((guest_pc - target) > range)) {
+-      break;
+-    }
+-    if (entry.kind == GuestCodeEntry::Kind::kLiteTranslated) {
+-      SetInvocationCounterUnsafe(&entry, config::kGearSwitchThreshold);
++  for (Shard& shard : shards_) {
++    std::lock_guard lock(shard.mutex);
++    for (auto it = shard.guest_entries.lower_bound(start); it != shard.guest_entries.end(); ++it) {
++      auto& [guest_pc, entry] = *it;
++      CHECK_GT(entry.guest_size, 0);
++      if ((guest_pc > target) && ((guest_pc - target) > range)) {
++        break;
++      }
++      if (entry.kind == GuestCodeEntry::Kind::kLiteTranslated) {
++        SetInvocationCounterUnsafe(&entry, config::kGearSwitchThreshold);
++      }
+     }
+   }
+ }
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index 55a55743deb3a7b596edbc5a51cb738856213940..bd876b854f67fb1cef8c68e59cbb003abbdb49ea 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -16,12 +16,19 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <signal.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <algorithm>
+ #include <atomic>
+ #include <chrono>  // chrono_literals::operator""ms
+ #include <initializer_list>
++#include <memory>
+ #include <random>
+ #include <string>
+ #include <thread>  // this_thread::sleep_for
++#include <vector>
+ 
+ #include "berberis/base/config.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -555,7 +562,7 @@ TEST(TranslationCacheTest, InvalidateRangeAfterGearUp) {
+ }
+ 
+ // Random operations, compared with a plain list of what is translated.
+-TEST(TranslationCacheTest, InvalidateRandomRanges) {
++void TestInvalidateRandomRanges(GuestAddr start) {
+   constexpr uint32_t kSlots = 64;
+   constexpr uint32_t kMaxSlotsPerRegion = 9;
+   struct Region {
+@@ -567,7 +574,7 @@ TEST(TranslationCacheTest, InvalidateRandomRanges) {
+   };
+   TranslationCache tc;
+   Region regions[kSlots];
+-  auto pc = [](uint32_t slot) { return kGuestPC + slot * 4; };
++  auto pc = [start](uint32_t slot) { return start + slot * 4; };
+   std::mt19937 rng(7);
+   auto finish = [&](uint32_t slot, uint32_t size) {
+     Region& r = regions[slot];
+@@ -643,6 +650,170 @@ TEST(TranslationCacheTest, InvalidateRandomRanges) {
+   }
+ }
+ 
++// TranslationCache::kShardBlockSize.
++constexpr GuestAddr kBlockSize = 256 * 1024;
++
++TEST(TranslationCacheTest, InvalidateRandomRanges) {
++  TestInvalidateRandomRanges(kGuestPC);
++}
++
++TEST(TranslationCacheTest, InvalidateRandomRangesAcrossBlocks) {
++  TestInvalidateRandomRanges(5 * kBlockSize - 32 * 4);
++}
++
++TEST(TranslationCacheTest, InvalidateManyBlocks) {
++  constexpr size_t kNumBlocks = 40;
++  for (size_t num : {1, 2, 15, 16, 17, 33}) {
++    auto pc = [num](size_t i) { return (num * 13 + i) * kBlockSize + 128; };
++    TranslationCache tc;
++    for (size_t i = 0; i < kNumBlocks; i++) {
++      ASSERT_TRUE(Translate(&tc, pc(i), 8, kHostCodeStub));
++    }
++    // The first region just overlaps, the one behind the last just does not.
++    EXPECT_FALSE(tc.InvalidateGuestRange(pc(3) + 8, pc(4)));
++    EXPECT_TRUE(tc.InvalidateGuestRange(pc(3) + 7, pc(3 + num)));
++    EXPECT_FALSE(tc.InvalidateGuestRange(pc(3) + 7, pc(3 + num)));
++    for (size_t i = 0; i < kNumBlocks; i++) {
++      EXPECT_EQ(tc.GetHostCodePtr(pc(i))->load(),
++                i >= 3 && i < 3 + num ? kEntryNotTranslated : kHostCodeStub)
++          << num << " " << i;
++    }
++  }
++}
++
++// Threads translate regions that overlap and optimize them, while others change the guest code and
++// the process forks. No translation of old code may survive an invalidation.
++TEST(TranslationCacheTest, TranslateInvalidateAndForkOnManyThreads) {
++  // Two groups of regions, each on both sides of the border between two blocks.
++  static constexpr uint32_t kSlots = 32, kSlotsPerGroup = 16, kMaxSlotsPerRegion = 4;
++  static constexpr uint32_t kMaxTranslations = 1 << 20;
++  struct Translation {
++    uint32_t slot, size, versions[kMaxSlotsPerRegion];
++  };
++  struct Test {
++    TranslationCache tc;
++    std::atomic<uint32_t> guest_code[kSlots];
++    std::atomic<uint32_t> num_translations{0};
++    std::vector<Translation> translations{kMaxTranslations};
++    std::atomic<bool> stop{false};
++    std::atomic<uint32_t> num_tables{0};
++    std::atomic<uint32_t> num_errors{0};
++
++    static GuestAddr Pc(uint32_t slot) {
++      return (slot < kSlotsPerGroup ? 7 : 24) * kBlockSize + slot % kSlotsPerGroup * 4 - 32;
++    }
++
++    void Translate(std::mt19937* rng) {
++      const uint32_t slot = (*rng)() % kSlots;
++      const GuestAddr pc = Pc(slot);
++      GuestCodeEntry* entry =
++          (*rng)() % 2 ? tc.AddAndLockForTranslation(pc, 0) : tc.LockForGearUpTranslation(pc);
++      if (!entry) {
++        return;
++      }
++      const uint32_t index = num_translations++ % kMaxTranslations;
++      Translation& translation = translations[index];
++      translation.slot = slot;
++      translation.size =
++          1 + (*rng)() % std::min(kMaxSlotsPerRegion, kSlotsPerGroup - slot % kSlotsPerGroup);
++      for (uint32_t i = 0; i < translation.size; i++) {
++        translation.versions[i] = guest_code[slot + i];
++      }
++      // Regions can be optimized again and again here.
++      tc.SetTranslatedAndUnlock(
++          pc, entry, translation.size * 4, GuestCodeEntry::Kind::kLiteTranslated, {index + 1, 1});
++    }
++
++    // Looks at code far away from everything else, for which the cache needs another table.
++    void UseNewTable() {
++      static constexpr uint32_t kMaxTables = 2048;
++      const uint32_t table = num_tables++;
++      if (table < kMaxTables &&
++          tc.GetHostCodePtr((GuestAddr{table} << 24) + (GuestAddr{1} << 32))->load() !=
++              kEntryNotTranslated) {
++        num_errors++;
++      }
++    }
++
++    // Only one thread may update a slot.
++    void Update(uint32_t slot) {
++      const uint32_t version = ++guest_code[slot];
++      tc.InvalidateGuestRange(Pc(slot), Pc(slot) + 4);
++      for (uint32_t s = slot / kSlotsPerGroup * kSlotsPerGroup; s <= slot; s++) {
++        const HostCodeAddr code = tc.GetHostCodePtr(Pc(s))->load();
++        if (code == kNullHostCodeAddr || code > kMaxTranslations) {
++          continue;
++        }
++        const Translation& translation = translations[code - 1];
++        if (translation.slot != s ||
++            (s + translation.size > slot && translation.versions[slot - s] < version)) {
++          num_errors++;
++        }
++      }
++    }
++  };
++  auto test = std::make_unique<Test>();
++  std::vector<std::thread> threads;
++  for (uint32_t i = 0; i < 4; i++) {
++    threads.emplace_back([&test, i] {
++      for (std::mt19937 rng(i); !test->stop;) {
++        test->Translate(&rng);
++      }
++    });
++  }
++  for (uint32_t i = 0; i < 2; i++) {
++    threads.emplace_back([&test, i] {
++      for (std::mt19937 rng(i); !test->stop && test->num_translations < kMaxTranslations;) {
++        test->Update(rng() % kSlots / 2 * 2 + i);
++      }
++    });
++  }
++  threads.emplace_back([&test] {
++    while (!test->stop) {
++      test->UseNewTable();
++    }
++  });
++  for (int i = 0; i < 10 && !HasFailure(); i++) {
++    std::this_thread::sleep_for(10ms);
++    test->tc.LockForFork();
++    pid_t pid = fork();
++    test->tc.UnlockAfterFork(/* in_child= */ pid == 0);
++    if (pid == 0) {
++      signal(SIGALRM, SIG_DFL);
++      alarm(10);
++      test->num_tables = 0;
++      for (int k = 0; k < 2048; k++) {
++        test->UseNewTable();
++      }
++      // On its own now, so everything can be translated.
++      for (uint32_t slot = 0; slot < kSlots; slot++) {
++        test->Update(slot);
++      }
++      for (std::mt19937 rng(i); test->num_errors == 0 && rng() % 1000 != 0;) {
++        test->Translate(&rng);
++        test->Update(rng() % kSlots);
++      }
++      for (uint32_t slot = 0; slot < kSlots; slot++) {
++        test->Update(slot);
++        if (!test->tc.AddAndLockForTranslation(Test::Pc(slot), 0)) {
++          test->num_errors++;
++        }
++      }
++      _exit(test->num_errors == 0 ? 0 : 1);
++    }
++    ASSERT_NE(pid, -1);
++    int status;
++    ASSERT_EQ(waitpid(pid, &status, 0), pid);
++    EXPECT_EQ(status, 0);
++  }
++  test->stop = true;
++  for (auto& thread : threads) {
++    thread.join();
++  }
++  EXPECT_EQ(test->num_errors, 0u);
++  EXPECT_GT(test->num_translations, 1000u);
++}
++
+ bool Wrap(TranslationCache* tc, GuestAddr pc, HostCodeAddr host_code) {
+   GuestCodeEntry* entry = tc->AddAndLockForWrapping(pc);
+   if (!entry) {

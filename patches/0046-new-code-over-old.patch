@@ -1,0 +1,222 @@
+diff --git a/guest_os_primitives/arm64/guest_signal_lock_test.cc b/guest_os_primitives/arm64/guest_signal_lock_test.cc
+index 3eef922b4ceb96e97a9e43924303948849dc7a20..e7e6d7e55ff7962f0aefa752aa3d18a00a74d4d5 100644
+--- a/guest_os_primitives/arm64/guest_signal_lock_test.cc
++++ b/guest_os_primitives/arm64/guest_signal_lock_test.cc
+@@ -369,6 +369,36 @@ TEST(GuestSignalLock, NoHandlerWithinNoExecHook) {
+   EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+ }
+ 
++// The translation cache remembers that the code was not executable, but only until it is.
++TEST(GuestSignal, HandlerMakesCodeExecutable) {
++  auto run = [] {
++    InitBerberis();
++    alignas(8) static const uint32_t handler[] = {
++        0xf9400820,  // ldr x0, [x1, #16] (si_addr)
++        0x9274cc00,  // and x0, x0, #~0xfff
++        0xd2820001,  // mov x1, #4096
++        0xd28000a2,  // mov x2, #5 (PROT_READ | PROT_EXEC)
++        0xd2801c48,  // mov x8, #226 (mprotect)
++        0xd4000001,  // svc #0
++        0xd65f03c0,  // ret
++    };
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(handler), sizeof(handler));
++    Guest_sigaction action{}, old_action{};
++    action.guest_sa_sigaction = ToGuestAddr(handler);
++    action.sa_flags = SA_SIGINFO;
++    int error = 0;
++    bool ok = SetGuestSignalHandler(SIGSEGV, &action, &old_action, &error);
++    void* page =
++        mmap(nullptr, getpagesize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    *static_cast<uint32_t*>(page) = 0xd65f03c0;  // ret
++    signal(SIGALRM, SIG_DFL);
++    alarm(5);  // The signal must not come again and again.
++    GuestCall().RunVoid(ToGuestAddr(page));
++    _exit(ok ? 0 : 1);
++  };
++  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
++}
++
+ // Forks while another thread runs body. Then the child does, too: it has a copy of the locks, but
+ // not of the other thread.
+ [[noreturn]] void ForkWhileOtherThreadRuns(void (*body)()) {
+diff --git a/guest_os_primitives/guest_map_shadow.cc b/guest_os_primitives/guest_map_shadow.cc
+index 91397d5d7570a692903c712fb03b59490b74a75c..684ff400742a7a912ee8906c5bdacc459cb74477 100644
+--- a/guest_os_primitives/guest_map_shadow.cc
++++ b/guest_os_primitives/guest_map_shadow.cc
+@@ -144,7 +144,9 @@ void GuestMapShadow::CopyExecutable(GuestAddr from,
+   CHECK((from + from_size) <= to || (to + to_size) <= from);
+ 
+   if (IsExecutable(from, from_size)) {
+-    SetExecutable(to, to_size);
++    // region digitalis
++    SetExecutable(to, to_size, /*is_new_mapping=*/true);
++    // endregion
+   } else {
+     // Note, we also get here if old region is partially
+     // executable, to be on the safe side.
+@@ -187,7 +189,7 @@ bool GuestMapShadow::IsExecutable(GuestAddr start, size_t size) const {
+   return GetExecutable(start, size) == kBitSet;
+ }
+ 
+-void GuestMapShadow::SetExecutable(GuestAddr start, size_t size) {
++void GuestMapShadow::SetExecutable(GuestAddr start, size_t size, bool is_new_mapping) {
+   if (!IsConfigFlagSet(kDeterministicTracing)) {
+     TRACE("SetExecutable: %zx..%zx", start, start + size);
+   }
+@@ -202,6 +204,12 @@ void GuestMapShadow::SetExecutable(GuestAddr start, size_t size) {
+     SetExecAddr(pc, 1);
+     pc += kGuestPageSize;
+   }
++  // region digitalis
++  if (is_new_mapping) {
++    ScopedGuestSignalsDeferrer signals_deferrer;
++    InvalidateGuestRange(start, end);
++  }
++  // endregion
+ }
+ 
+ void GuestMapShadow::ClearExecutable(GuestAddr start, size_t size) {
+diff --git a/guest_os_primitives/include/berberis/guest_os_primitives/guest_map_shadow.h b/guest_os_primitives/include/berberis/guest_os_primitives/guest_map_shadow.h
+index 831c8c98926345f67d1cc0cb1cd87845b20679b8..480728cd58d199a5532f928fe9ba9f77a9f679ea 100644
+--- a/guest_os_primitives/include/berberis/guest_os_primitives/guest_map_shadow.h
++++ b/guest_os_primitives/include/berberis/guest_os_primitives/guest_map_shadow.h
+@@ -57,8 +57,9 @@ class GuestMapShadow {
+   // Check if region start..start+size is fully executable.
+   [[nodiscard]] bool IsExecutable(GuestAddr start, size_t size) const;
+ 
+-  // Mark region start..start+size as executable.
+-  void SetExecutable(GuestAddr start, size_t size);
++  // Mark region start..start+size as executable. A new mapping replaces the code that was there,
++  // other than a change of the protection.
++  void SetExecutable(GuestAddr start, size_t size, bool is_new_mapping = false);
+ 
+   // Mark region start..start+size as not executable.
+   void ClearExecutable(GuestAddr start, size_t size);
+diff --git a/kernel_api/sys_mman_emulation.cc b/kernel_api/sys_mman_emulation.cc
+index 1a19af70fdb27c97bb8238b8731e16732e9ed45a..d5f55d5ed5c1215eea288d33d5b5d42c580ed83a 100644
+--- a/kernel_api/sys_mman_emulation.cc
++++ b/kernel_api/sys_mman_emulation.cc
+@@ -48,11 +48,11 @@ int ToHostProt(int guest_prot) {
+ }
+ 
+ // Clobbers errno.
+-void UpdateGuestProt(int guest_prot, void* addr, size_t length) {
++void UpdateGuestProt(int guest_prot, void* addr, size_t length, bool is_new_mapping = false) {
+   GuestAddr guest_addr = ToGuestAddr(addr);
+   GuestMapShadow* shadow = GuestMapShadow::GetInstance();
+   if (guest_prot & PROT_EXEC) {
+-    shadow->SetExecutable(guest_addr, length);
++    shadow->SetExecutable(guest_addr, length, is_new_mapping);
+   } else {
+     shadow->ClearExecutable(guest_addr, length);
+   }
+@@ -78,7 +78,7 @@ void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64
+   // endregion
+   void* result = mmap64(addr, length, ToHostProt(prot), flags, fd, offset);
+   if (result != MAP_FAILED) {
+-    UpdateGuestProt(prot, result, length);
++    UpdateGuestProt(prot, result, length, /*is_new_mapping=*/true);
+   }
+   // region digitalis - zero .bss partial pages for ELF segment mappings
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+diff --git a/runtime/arm64/execute_guest_test.cc b/runtime/arm64/execute_guest_test.cc
+index 4a430ff4a08887d3651f8aa273b629a70f701226..49ec9df0ef8e6c5dad8025d92abf101256450996 100644
+--- a/runtime/arm64/execute_guest_test.cc
++++ b/runtime/arm64/execute_guest_test.cc
+@@ -41,6 +41,7 @@
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
++#include "berberis/kernel_api/sys_mman_emulation.h"
+ #include "berberis/runtime/berberis.h"
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -524,6 +525,61 @@ TEST(Arm64ExecuteGuest, OptimizedCodeKeepsOrder) {
+   shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
+ }
+ 
++// The kernel makes sure that a new mapping runs the new code, so a guest does not clear the
++// instruction cache.
++TEST(Arm64ExecuteGuest, MapNewCodeOverOldCode) {
++  const size_t page_size = config::kGuestPageSize;
++  InitBerberis();
++  auto* shadow = GuestMapShadow::GetInstance();
++  shadow->SetExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++  int fd = CreateMemfdOrDie("code");
++  for (uint32_t page = 0; page < 2; page++) {
++    const uint32_t function[] = {
++        0x91000421 + (page << 10),  // add x1, x1, #(page + 1)
++        0xd65f03c0,                 // ret
++    };
++    ASSERT_EQ(pwrite(fd, function, sizeof(function), page * page_size),
++              static_cast<ssize_t>(sizeof(function)));
++  }
++  ASSERT_EQ(ftruncate(fd, 2 * page_size), 0);
++  auto map = [&](void* addr, int flags, size_t page) {
++    return MmapForGuest(
++        addr, page_size, PROT_READ | PROT_EXEC, MAP_PRIVATE | flags, fd, page * page_size);
++  };
++  void* code = map(nullptr, 0, 0);
++  ASSERT_NE(code, MAP_FAILED);
++  auto& cpu_state = GetCurrentGuestThread()->state()->cpu;
++  // The old code is in the first tier, waits for the second one, or is there.
++  for (uint64_t loops : {uint64_t{10},
++                         uint64_t{config::kGearSwitchThreshold + 5},
++                         uint64_t{3 * config::kGearSwitchThreshold}}) {
++    for (size_t i = 0; i < 40 && !HasFailure(); i++) {
++      const size_t page = i % 2;
++      if (i % 4 < 2) {
++        ASSERT_EQ(map(code, MAP_FIXED, page), code);
++      } else {
++        void* new_code = map(nullptr, 0, page);
++        ASSERT_NE(new_code, MAP_FAILED);
++        ASSERT_EQ(MremapForGuest(
++                      new_code, page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, code),
++                  code);
++      }
++      cpu_state.x[0] = loops;
++      cpu_state.x[1] = 0;
++      cpu_state.x[9] = ToGuestAddr(code);
++      cpu_state.x[10] = 1;
++      RunToLastInsn(kCallFunctions, sizeof(kCallFunctions));
++      EXPECT_EQ(cpu_state.x[1], loops * (page + 1)) << i;
++      if (i % 8 < 4) {
++        OptimizerThread::GetInstance()->WaitUntilIdleForTesting();
++      }
++    }
++  }
++  close(fd);
++  EXPECT_EQ(MunmapForGuest(code, page_size), 0);
++  shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
++}
++
+ // Guest code may disappear while OptimizerThread still has to optimize it. Here it is also right
+ // before a page that is mapped, but behind the end of the file.
+ TEST(Arm64ExecuteGuest, UnmapCodeBeingOptimized) {
+diff --git a/runtime/runtime_library/runtime_library.cc b/runtime/runtime_library/runtime_library.cc
+index 35096e8db9dcb5ca1118ac3359e3898b96b37573..89ea244c795234d3150b9665e14ab1d6adb3aa47 100644
+--- a/runtime/runtime_library/runtime_library.cc
++++ b/runtime/runtime_library/runtime_library.cc
+@@ -20,6 +20,7 @@
+ 
+ #include "berberis/base/checks.h"
+ #include "berberis/base/tracing.h"
++#include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"
+ #include "berberis/guest_os_primitives/scoped_pending_signals.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -59,6 +60,14 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
+   if (g_handle_no_exec_hook != nullptr && g_handle_no_exec_hook(state)) {
+     return;
+   }
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++  // The guest may have made the code executable since then, maybe in its handler of this signal.
++  const GuestAddr pc = GetInsnAddr(cpu);
++  if (GuestMapShadow::GetInstance()->IsExecutable(pc, 1)) {
++    TranslationCache::GetInstance()->InvalidateGuestRange(pc, pc + 1);
++    return;
++  }
++#endif
+   // endregion
+   // We are about to raise SIGSEGV. Let guest handler (if any) run immediately.
+   // It's safe since guest state is synchronized here. More context at b/143786256.

@@ -1,0 +1,154 @@
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86.json b/cpu_emulation/assembler/instructions/insn_def_x86.json
+index 946e7824b71c4f20e84f370e9b4fc1b726e98f37..f03c24ab024f5ec91752d9add1ab3b29356cab5c 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86.json
+@@ -2617,8 +2617,8 @@
+     },
+     {
+       "encodings": {
+-        "Vaddpd": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "58" ], "type": "optimizable_using_commutation" },
+-        "Vaddps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "58" ], "type": "optimizable_using_commutation" },
++        "Vaddpd": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "58" ], "type": "vex_rm_to_reg" },
++        "Vaddps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "58" ], "type": "vex_rm_to_reg" },
+         "Vaesdec": { "feature": "AESAVX", "opcodes": [ "C4", "02", "01", "DE" ], "type": "vex_rm_to_reg" },
+         "Vaesdeclast": { "feature": "AESAVX", "opcodes": [ "C4", "02", "01", "DF" ], "type": "vex_rm_to_reg" },
+         "Vaesenc": { "feature": "AESAVX", "opcodes": [ "C4", "02", "01", "DC" ], "type": "vex_rm_to_reg" },
+@@ -2649,8 +2649,8 @@
+         "Vmaxps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "5F" ], "type": "vex_rm_to_reg" },
+         "Vminpd": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "5D" ], "type": "vex_rm_to_reg" },
+         "Vminps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "5D" ], "type": "vex_rm_to_reg" },
+-        "Vmulpd": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "59" ], "type": "optimizable_using_commutation" },
+-        "Vmulps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "59" ], "type": "optimizable_using_commutation" },
++        "Vmulpd": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "59" ], "type": "vex_rm_to_reg" },
++        "Vmulps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "59" ], "type": "vex_rm_to_reg" },
+         "Vorpd": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "56" ], "type": "optimizable_using_commutation" },
+         "Vorps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "56" ], "type": "optimizable_using_commutation" },
+         "Vpackssdw": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "6B" ], "type": "vex_rm_to_reg" },
+@@ -2803,8 +2803,8 @@
+     },
+     {
+       "encodings": {
+-        "Vaddpd": { "feature": "AVX", "opcodes": [ "C4", "01", "05", "58" ], "type": "optimizable_using_commutation" },
+-        "Vaddps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "58" ], "type": "optimizable_using_commutation" },
++        "Vaddpd": { "feature": "AVX", "opcodes": [ "C4", "01", "05", "58" ], "type": "vex_rm_to_reg" },
++        "Vaddps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "58" ], "type": "vex_rm_to_reg" },
+         "Vaesdec": { "feature": "VAES", "opcodes": [ "C4", "02", "05", "DE" ], "type": "vex_rm_to_reg" },
+         "Vaesdeclast": { "feature": "VAES", "opcodes": [ "C4", "02", "05", "DF" ], "type": "vex_rm_to_reg" },
+         "Vaesenc": { "feature": "VAES", "opcodes": [ "C4", "02", "05", "DC" ], "type": "vex_rm_to_reg" },
+@@ -2835,8 +2835,8 @@
+         "Vmaxps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "5F" ], "type": "vex_rm_to_reg" },
+         "Vminpd": { "feature": "AVX", "opcodes": [ "C4", "01", "05", "5D" ], "type": "vex_rm_to_reg" },
+         "Vminps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "5D" ], "type": "vex_rm_to_reg" },
+-        "Vmulpd": { "feature": "AVX", "opcodes": [ "C4", "01", "05", "59" ], "type": "optimizable_using_commutation" },
+-        "Vmulps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "59" ], "type": "optimizable_using_commutation" },
++        "Vmulpd": { "feature": "AVX", "opcodes": [ "C4", "01", "05", "59" ], "type": "vex_rm_to_reg" },
++        "Vmulps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "59" ], "type": "vex_rm_to_reg" },
+         "Vorpd": { "feature": "AVX", "opcodes": [ "C4", "01", "05", "56" ], "type": "optimizable_using_commutation" },
+         "Vorps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "56" ], "type": "optimizable_using_commutation" },
+         "Vpackssdw": { "feature": "AVX2", "opcodes": [ "C4", "01", "05", "6B" ], "type": "vex_rm_to_reg" },
+diff --git a/cpu_emulation/backend/x86_64/machine_ir_exec_test.cc b/cpu_emulation/backend/x86_64/machine_ir_exec_test.cc
+index 0b3ccfe4e64804db15ba53b5bda6d90caa53feaa..03a39bd02421030bcb9d0341a0e6cdc02b350b40 100644
+--- a/cpu_emulation/backend/x86_64/machine_ir_exec_test.cc
++++ b/cpu_emulation/backend/x86_64/machine_ir_exec_test.cc
+@@ -30,6 +30,7 @@
+ #include "berberis/backend/x86_64/machine_ir_check.h"
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"  // EmitFreeStackFrame
++#include "berberis/runtime_primitives/platform.h"
+ #include "berberis/test_utils/scoped_exec_region.h"
+ 
+ namespace berberis {
+@@ -1400,6 +1401,40 @@ TEST(MachineIR, EmitReturnsTrueWithCall) {
+   EXPECT_TRUE(machine_ir.Emit(&as));
+ }
+ 
++// With two NaN operands the result is the first one. So the assembler must not
++// swap the operands for the shorter encoding that XMM1 and XMM9 have the other way
++// around.
++TEST(ExecMachineIR, PackedArithmeticKeepsTheFirstNaN) {
++  if (!host_platform::kHasAVX) {
++    GTEST_SKIP() << "AVX is not available";
++  }
++  constexpr uint32_t kFirst = 0x7fc12345, kSecond = 0x7fffff80;
++  constexpr auto kXMM1 = x86_64::MachineRegs::kXMM1, kXMM9 = x86_64::MachineRegs::kXMM9;
++  for (bool is_product : {false, true}) {
++    Arena arena;
++    x86_64::MachineIR machine_ir(&arena);
++    x86_64::MachineIRBuilder builder(&machine_ir);
++    builder.StartBasicBlock(machine_ir.NewBasicBlock());
++    builder.Gen<x86_64::MovqRegImm>(kMachineRegRAX, int64_t{kFirst});
++    builder.Gen<x86_64::MovdXRegReg>(kXMM1, kMachineRegRAX);
++    builder.Gen<x86_64::MovqRegImm>(kMachineRegRAX, int64_t{kSecond});
++    builder.Gen<x86_64::MovdXRegReg>(kXMM9, kMachineRegRAX);
++    if (is_product) {
++      builder.Gen<x86_64::VmulpsXRegXRegXReg>(kMachineRegXMM0, kXMM1, kXMM9);
++    } else {
++      builder.Gen<x86_64::VaddpsXRegXRegXReg>(kMachineRegXMM0, kXMM1, kXMM9);
++    }
++    uint32_t result = 0;
++    builder.Gen<x86_64::MovqRegImm>(kMachineRegRBP, std::bit_cast<int64_t>(&result));
++    builder.Gen<x86_64::MovdOpXReg>({.base = kMachineRegRBP}, kMachineRegXMM0);
++
++    ExecTest test;
++    test.Init(machine_ir);
++    test.Exec();
++    EXPECT_EQ(result, kFirst);
++  }
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
+index 74fb3d3ac391ffdd0476e8e215692455aa3c7857..cb740442409f6ad0fce740a038b1067b5cd2daf1 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
+@@ -753,6 +753,31 @@ TEST_F(Arm64HeavyScalarFpLoopFuzz, LaneInsertedIntoItself) {
+   }
+ }
+ 
++// (1 + 2^-30)^2 - (1 + 2^-29) is 0 if the product is rounded.
++TEST_F(Arm64HeavyScalarFpLoopFuzz, FmlaOfADoubleByElementIsFused) {
++  if (!host_platform::kHasFMA) {
++    GTEST_SKIP() << "the heavy tier does not translate it";
++  }
++  const double kFactor = 1 + 0x1p-30, kSum = 1 + 0x1p-29;
++  for (bool is_fmls : {false, true}) {
++    Program p;
++    p.Add(is_fmls ? 0x5FC25820 : 0x5FC21820);  // fmls, fmla d0, d1, v2.d[1]
++    init_ = {};
++    init_.memory.assign(kPage, 0);
++    const double addend = is_fmls ? kSum : -kSum, expected = is_fmls ? -0x1p-60 : 0x1p-60;
++    const double element[2] = {0, kFactor};
++    memcpy(&init_.cpu.v[0], &addend, sizeof(addend));
++    memcpy(&init_.cpu.v[1], &kFactor, sizeof(kFactor));
++    memcpy(&init_.cpu.v[2], element, sizeof(element));
++    ASSERT_TRUE(Translate(p));
++    // Compares with the interpreter.
++    EXPECT_TRUE(RunCase(p, Exit::kEnd, Corpus::kArithmetic));
++    double result;
++    memcpy(&result, &state_.cpu.v[0], sizeof(result));
++    EXPECT_EQ(result, expected);
++  }
++}
++
+ // Operations with an out-of-line path for NaN, overflow or a large operand.
+ // The next instruction reads the result, the one after it an operand, and all
+ // bits above the result must be zero.
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 1d4a4eb99504be8efc93175874f2616d8c28171d..d23df0074995f19dae3432b830fe0691d06b9b5b 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -8820,10 +8820,9 @@ class Interpreter {
+           r = n_lane * m_lane;
+           break;
+         case Op::kFmla:
+-          r = d_lane + n_lane * m_lane;
+-          break;
+         case Op::kFmls:
+-          r = d_lane - n_lane * m_lane;
++          // Fused like FMADD/FMSUB.
++          r = FpMulAdd(d_lane, args.opcode == Op::kFmls ? -n_lane : n_lane, m_lane);
+           break;
+         default:
+           Undefined();

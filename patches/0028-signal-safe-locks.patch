@@ -1,0 +1,1160 @@
+diff --git a/guest_os_primitives/Android.bp b/guest_os_primitives/Android.bp
+index 4a2a95bd9d3f5822b780585e2b48320bc06d0432..f36b083f3964cd14d575110ea0a93ab067de7779 100644
+--- a/guest_os_primitives/Android.bp
++++ b/guest_os_primitives/Android.bp
+@@ -297,8 +297,10 @@ cc_test_library {
+         "arm64/guest_signal_action_dual_abi_test.cc",
+         "arm64/guest_signal_fp_env_test.cc",
+         "arm64/guest_signal_handling_glibc_test.cc",
++        "arm64/guest_signal_lock_test.cc",
+         "arm64/guest_thread_clone_glibc_test.cc",
+         "arm64/ucontext_layout_test.cc",
++        "guest_map_shadow_test.cc",
+         "guest_thread_manager_test.cc",
+     ],
+     local_include_dirs: [
+diff --git a/guest_os_primitives/arm64/guest_signal_lock_test.cc b/guest_os_primitives/arm64/guest_signal_lock_test.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..99c819e3a81276aabca647c42a3265a7240e525e
+--- /dev/null
++++ b/guest_os_primitives/arm64/guest_signal_lock_test.cc
+@@ -0,0 +1,502 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// Outside of generated code guest signal handlers run right away. They must not wait for a lock
++// that the interrupted code holds.
++
++#include "gtest/gtest.h"
++
++#include <pthread.h>
++#include <signal.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <cstdint>
++#include <cstring>
++#include <iterator>
++
++#include "berberis/base/mmap.h"
++#include "berberis/guest_abi/guest_call.h"
++#include "berberis/guest_os_primitives/guest_map_shadow.h"
++#include "berberis/guest_os_primitives/guest_signal.h"
++#include "berberis/guest_os_primitives/guest_signal_arch.h"
++#include "berberis/guest_os_primitives/guest_thread.h"
++#include "berberis/guest_os_primitives/guest_thread_manager.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/runtime/berberis.h"
++#include "berberis/runtime_library/runtime_library.h"
++#include "berberis/runtime_primitives/host_function_wrapper_impl.h"
++
++#include "guest_thread_manager_impl.h"
++
++namespace berberis {
++
++namespace {
++
++// A handler that has to be translated in part each time it runs.
++GuestAddr GetNewCodeHandler() {
++  static uint32_t rets[1 << 17];
++  std::fill(std::begin(rets), std::end(rets), 0xd65f03c0);
++  static uint32_t* next = rets;
++  alignas(8) static uint32_t handler[8] = {
++      0x580000c9,  // ldr x9, &handler[6]
++      0xf940012a,  // ldr x10, [x9]
++      0x9100114b,  // add x11, x10, #4
++      0xf900012b,  // str x11, [x9]
++      0xd61f0140,  // br x10  (to a ret that has not been translated)
++  };
++  const GuestAddr next_addr = ToGuestAddr(&next);
++  memcpy(&handler[6], &next_addr, sizeof(next_addr));
++  GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(rets), sizeof(rets));
++  GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(handler), sizeof(handler));
++  return ToGuestAddr(handler);
++}
++
++// Runs body, which returns whether all went well, while the thread gets a signal every period
++// microseconds. Exits with 0 then, and with 2 if the thread hangs.
++template <typename Body>
++[[noreturn]] void RunWhileSignalsArrive(GuestAddr (*get_handler)(),
++                                        const Body& body,
++                                        int period = 20) {
++  InitBerberis();
++  static GuestAddr handler;
++  handler = get_handler();
++  static std::atomic<bool> started = false;
++  static std::atomic<bool> stop = false;
++  static const pid_t tid = syscall(SYS_gettid);
++  pthread_t thread;
++  if (pthread_create(
++          &thread,
++          nullptr,
++          [](void* arg) -> void* {
++            // This makes the thread that calls it a guest thread. Leave that to body.
++            Guest_sigaction action{}, old_action{};
++            action.guest_sa_sigaction = handler;
++            action.sa_flags = SA_SIGINFO | SA_RESTART;
++            int error = 0;
++            if (!SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error)) {
++              _exit(3);
++            }
++            started = true;
++            const time_t begin = time(nullptr);
++            while (!stop) {
++              if (time(nullptr) > begin + 20) {
++                _exit(2);
++              }
++              syscall(SYS_tgkill, getpid(), tid, SIGUSR1);
++              usleep(*static_cast<int*>(arg));
++            }
++            return nullptr;
++          },
++          &period) != 0) {
++    _exit(3);
++  }
++  while (!started) {
++    usleep(20);
++  }
++  const bool ok = body();
++  stop = true;
++  pthread_join(thread, nullptr);
++  _exit(ok ? 0 : 1);
++}
++
++uint64_t CallGuestSyscall(uint64_t nr, uint64_t arg0, uint64_t arg1 = 0, uint64_t arg2 = 0) {
++  static const uint32_t code[] = {
++      0xaa0003e8,  // mov x8, x0
++      0xaa0103e0,  // mov x0, x1
++      0xaa0203e1,  // mov x1, x2
++      0xaa0303e2,  // mov x2, x3
++      0xd4000001,  // svc #0
++      0xd65f03c0,  // ret
++  };
++  GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
++  GuestCall call;
++  call.AddArgInt64(nr);
++  call.AddArgInt64(arg0);
++  call.AddArgInt64(arg1);
++  call.AddArgInt64(arg2);
++  return call.RunResInt64(ToGuestAddr(code));
++}
++
++constexpr uint64_t kGuestNrClose = 57;
++constexpr uint64_t kGuestNrClone = 220;
++constexpr uint64_t kGuestNrMprotect = 226;
++
++// Code that loses the right to execute loses its translations, too.
++bool RunAndDropCode(int times) {
++  const size_t size = getpagesize();
++  void* page = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  *static_cast<uint32_t*>(page) = 0xd65f03c0;  // ret
++  const GuestAddr addr = ToGuestAddr(page);
++  bool ok = true;
++  for (int i = 0; ok && i < times; i++) {
++    ok &= CallGuestSyscall(kGuestNrMprotect, addr, size, PROT_READ | PROT_EXEC) == 0;
++    GuestCall().RunVoid(addr);
++    ok &= CallGuestSyscall(kGuestNrMprotect, addr, size, PROT_READ) == 0;
++  }
++  return ok;
++}
++
++TEST(GuestSignalLock, MprotectWhileSignalsArrive) {
++  EXPECT_EXIT(RunWhileSignalsArrive(GetNewCodeHandler, [] { return RunAndDropCode(50000); }),
++              ::testing::ExitedWithCode(0),
++              "");
++}
++
++// Stops the other threads in a signal handler and runs new code meanwhile, like the garbage
++// collector of Unity. No thread may stop with a lock.
++TEST(GuestSignalLock, StopTheWorld) {
++  auto run = [] {
++    InitBerberis();
++    static struct {
++      std::atomic<uint32_t> num_stopped;
++      std::atomic<uint32_t> stop;
++    } world;
++    alignas(8) static uint32_t handler[18] = {
++        0x58000209,  // ldr x9, &handler[16]
++        0x885ffd2a,  // 1: ldaxr w10, [x9]
++        0x1100054a,  // add w10, w10, #1
++        0x880bfd2a,  // stlxr w11, w10, [x9]
++        0x35ffffab,  // cbnz w11, 1b
++        0xd2800f88,  // 2: mov x8, #124 (sched_yield)
++        0xd4000001,  // svc #0
++        0xb940052a,  // ldr w10, [x9, #4]
++        0x35ffffaa,  // cbnz w10, 2b
++        0x885ffd2a,  // 3: ldaxr w10, [x9]
++        0x5100054a,  // sub w10, w10, #1
++        0x880bfd2a,  // stlxr w11, w10, [x9]
++        0x35ffffab,  // cbnz w11, 3b
++        0xd65f03c0,  // ret
++    };
++    const GuestAddr world_addr = ToGuestAddr(&world);
++    memcpy(&handler[16], &world_addr, sizeof(world_addr));
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(handler), sizeof(handler));
++    Guest_sigaction action{}, old_action{};
++    action.guest_sa_sigaction = ToGuestAddr(handler);
++    action.sa_flags = SA_SIGINFO | SA_RESTART;
++    int error = 0;
++    if (!SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error)) {
++      _exit(3);
++    }
++    static std::atomic<pid_t> tids[3];
++    pthread_t thread;
++    for (auto& tid : tids) {
++      auto body = [](void* tid) -> void* {
++        *static_cast<std::atomic<pid_t>*>(tid) = syscall(SYS_gettid);
++        for (;;) {
++          RunAndDropCode(1000);
++        }
++      };
++      pthread_create(&thread, nullptr, body, &tid);
++      while (tid == 0) {
++        usleep(20);
++      }
++    }
++    auto watchdog = [](void*) -> void* {
++      sleep(20);
++      _exit(2);
++    };
++    pthread_create(&thread, nullptr, watchdog, nullptr);
++    static uint32_t rets[2000];
++    std::fill(std::begin(rets), std::end(rets), 0xd65f03c0);
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(rets), sizeof(rets));
++    for (auto& ret : rets) {
++      world.stop = 1;
++      for (auto& tid : tids) {
++        syscall(SYS_tgkill, getpid(), tid.load(), SIGUSR1);
++      }
++      while (world.num_stopped != std::size(tids)) {
++        usleep(20);
++      }
++      GuestCall().RunVoid(ToGuestAddr(&ret));
++      world.stop = 0;
++      while (world.num_stopped != 0) {
++        usleep(20);
++      }
++    }
++    _exit(0);
++  };
++  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
++}
++
++template <uint32_t kMovX8Nr>
++GuestAddr GetSyscallHandler() {
++  static const uint32_t handler[] = {
++      0x92800000,  // mov x0, #-1
++      0xd2800001,  // mov x1, #0
++      0xd2800002,  // mov x2, #0
++      kMovX8Nr,
++      0xd4000001,  // svc #0
++      0xd65f03c0,  // ret
++  };
++  GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(handler), sizeof(handler));
++  return ToGuestAddr(handler);
++}
++
++bool RepeatFailingSyscall(uint64_t nr, int error) {
++  for (int i = 0; i < 1000000; i++) {
++    if (CallGuestSyscall(nr, -1) != static_cast<uint64_t>(-error)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++TEST(GuestSignalLock, CloseWhileHandlersClose) {
++  EXPECT_EXIT(RunWhileSignalsArrive(GetSyscallHandler<0xd2800728>,  // mov x8, #57
++                                    [] { return RepeatFailingSyscall(kGuestNrClose, EBADF); }),
++              ::testing::ExitedWithCode(0),
++              "");
++}
++
++TEST(GuestSignalLock, MprotectWhileHandlersMprotect) {
++  EXPECT_EXIT(RunWhileSignalsArrive(GetSyscallHandler<0xd2801c48>,  // mov x8, #226
++                                    [] { return RepeatFailingSyscall(kGuestNrMprotect, EINVAL); }),
++              ::testing::ExitedWithCode(0),
++              "");
++}
++
++TEST(GuestSignalLock, ForkWhileSignalsArrive) {
++  EXPECT_EXIT(RunWhileSignalsArrive(GetNewCodeHandler,
++                                    [] {
++                                      bool ok = true;
++                                      for (int i = 0; ok && i < 200; i++) {
++                                        const pid_t pid = CallGuestSyscall(kGuestNrClone, SIGCHLD);
++                                        if (pid == 0) {
++                                          _exit(0);
++                                        }
++                                        int status = -1;
++                                        while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {
++                                        }
++                                        ok = status == 0;
++                                      }
++                                      return ok;
++                                    }),
++              ::testing::ExitedWithCode(0),
++              "");
++}
++
++void DoNothing(HostCode, ProcessState*) {}
++
++bool WrapManyFunctions() {
++  static uint32_t functions[1 << 17];
++  for (auto& function : functions) {
++    MakeTrampolineCallable(ToGuestAddr(&function), true, DoNothing, nullptr, "function");
++  }
++  return UnwrapHostFunction(ToGuestAddr(functions)) == functions;
++}
++
++TEST(GuestSignalLock, WrapHostFunctionsWhileSignalsArrive) {
++  EXPECT_EXIT(RunWhileSignalsArrive(GetNewCodeHandler,
++                                    [] { return GetCurrentGuestThread() && WrapManyFunctions(); }),
++              ::testing::ExitedWithCode(0),
++              "");
++}
++
++// The thread is only a guest thread while it handles a signal, which takes long.
++TEST(GuestSignalLock, WrapHostFunctionsInHostThreadWhileSignalsArrive) {
++  EXPECT_EXIT(RunWhileSignalsArrive(GetNewCodeHandler, WrapManyFunctions, 2000),
++              ::testing::ExitedWithCode(0),
++              "");
++}
++
++// With a raw clone on its host TLS a thread looks itself up in the table of threads.
++TEST(GuestSignalLock, FlushCodeWhileSignalsArrive) {
++  EXPECT_EXIT(RunWhileSignalsArrive(GetNewCodeHandler,
++                                    [] {
++                                      GetCurrentGuestThread();
++                                      BeginHostTlsSharing();
++                                      for (int i = 0; i < 300000; i++) {
++                                        FlushGuestCodeCache();
++                                      }
++                                      return true;
++                                    }),
++              ::testing::ExitedWithCode(0),
++              "");
++}
++
++// The hook runs before the thread gets a signal for calling something that is not guest code.
++TEST(GuestSignalLock, NoHandlerWithinNoExecHook) {
++  auto run = [] {
++    InitBerberis();
++    static uint32_t handled = 0;
++    alignas(8) static uint32_t handler[6] = {
++        0x58000089,  // ldr x9, &handler[4]
++        0x5280002a,  // mov w10, #1
++        0xb900012a,  // str w10, [x9]
++        0xd65f03c0,  // ret
++    };
++    const GuestAddr handled_addr = ToGuestAddr(&handled);
++    memcpy(&handler[4], &handled_addr, sizeof(handled_addr));
++    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(handler), sizeof(handler));
++    Guest_sigaction action{}, old_action{};
++    action.guest_sa_sigaction = ToGuestAddr(handler);
++    int error = 0;
++    bool ok = SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error);
++    static uint32_t handled_within_hook = 1;
++    SetHandleNoExecHook([](ThreadState* state) {
++      syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), SIGUSR1);
++      handled_within_hook = handled;
++      CPUState& cpu = GetCPUState(*state);
++      SetInsnAddr(cpu, GetLinkRegister(cpu));
++      return true;
++    });
++    // Other tests may have made static data executable.
++    void* page = mmap(nullptr, getpagesize(), PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    GuestCall().RunVoid(ToGuestAddr(page));
++    _exit(ok && handled_within_hook == 0 && handled == 1 ? 0 : 1);
++  };
++  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
++}
++
++// Forks while another thread runs body. Then the child does, too: it has a copy of the locks, but
++// not of the other thread.
++[[noreturn]] void ForkWhileOtherThreadRuns(void (*body)()) {
++  InitBerberis();
++  static void (*other_body)() = body;
++  static std::atomic<bool> started = false;
++  pthread_t thread;
++  if (pthread_create(
++          &thread,
++          nullptr,
++          [](void*) -> void* {
++            for (;;) {
++              other_body();
++              started = true;
++            }
++          },
++          nullptr) != 0) {
++    _exit(3);
++  }
++  while (!started) {
++    usleep(20);
++  }
++  for (int i = 0; i < 1000; i++) {
++    pid_t pid = CallGuestSyscall(kGuestNrClone, SIGCHLD);
++    if (pid == 0) {
++      body();
++      _exit(0);
++    }
++    const time_t begin = time(nullptr);
++    int status = -1;
++    while (waitpid(pid, &status, WNOHANG) == 0) {
++      if (time(nullptr) > begin + 10) {
++        kill(pid, SIGKILL);
++        _exit(2);
++      }
++      usleep(20);
++    }
++    if (status != 0) {
++      _exit(1);
++    }
++  }
++  _exit(0);
++}
++
++TEST(GuestFork, WhileOtherThreadFlushesCode) {
++  EXPECT_EXIT(ForkWhileOtherThreadRuns(FlushGuestCodeCache), ::testing::ExitedWithCode(0), "");
++}
++
++TEST(GuestFork, WhileOtherThreadSetsHandler) {
++  EXPECT_EXIT(ForkWhileOtherThreadRuns([] {
++                Guest_sigaction old_action{};
++                int error = 0;
++                SetGuestSignalHandler(SIGUSR1, nullptr, &old_action, &error);
++              }),
++              ::testing::ExitedWithCode(0),
++              "");
++}
++
++TEST(GuestFork, WhileOtherThreadCloses) {
++  EXPECT_EXIT(ForkWhileOtherThreadRuns([] { CallGuestSyscall(kGuestNrClose, -1); }),
++              ::testing::ExitedWithCode(0),
++              "");
++}
++
++// Runs a ret in a part of the address space (16 MB) in which nothing ran before.
++void RunInNewRegion() {
++  static std::atomic<uintptr_t> next = 0x100000000000;
++  const size_t size = getpagesize();
++  const uintptr_t addr = next.fetch_add(1 << 24);
++  void* page = mmap(reinterpret_cast<void*>(addr), size, PROT_READ | PROT_WRITE,
++                    MAP_PRIVATE | MAP_ANONYMOUS | kMmapFixedNoReplace, -1, 0);
++  if (page == MAP_FAILED) {
++    _exit(4);
++  }
++  *static_cast<uint32_t*>(page) = 0xd65f03c0;  // ret
++  GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(page), size);
++  GuestCall().RunVoid(ToGuestAddr(page));
++}
++
++TEST(GuestFork, WhileOtherThreadMprotects) {
++  EXPECT_EXIT(ForkWhileOtherThreadRuns([] { CallGuestSyscall(kGuestNrMprotect, -1); }),
++              ::testing::ExitedWithCode(0),
++              "");
++}
++
++TEST(GuestFork, WhileOtherThreadRunsInNewRegions) {
++  auto run = [] {
++    InitBerberis();
++    static std::atomic<bool> started = false;
++    pthread_t thread;
++    pthread_create(
++        &thread,
++        nullptr,
++        [](void*) -> void* {
++          for (int i = 0; i < 6000; i++) {
++            RunInNewRegion();
++            started = true;
++          }
++          return nullptr;
++        },
++        nullptr);
++    while (!started) {
++      usleep(20);
++    }
++    for (int i = 0; i < 300; i++) {
++      pid_t pid = CallGuestSyscall(kGuestNrClone, SIGCHLD);
++      if (pid == 0) {
++        RunInNewRegion();
++        _exit(0);
++      }
++      const time_t begin = time(nullptr);
++      int status = -1;
++      while (waitpid(pid, &status, WNOHANG) == 0) {
++        if (time(nullptr) > begin + 5) {
++          kill(pid, SIGKILL);
++          _exit(2);
++        }
++        usleep(20);
++      }
++      if (status != 0) {
++        _exit(1);
++      }
++    }
++    _exit(0);
++  };
++  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/guest_os_primitives/guest_map_shadow.cc b/guest_os_primitives/guest_map_shadow.cc
+index a2d241a4c2b015df6a2777bb33e2ba5ec4d7e2f2..91397d5d7570a692903c712fb03b59490b74a75c 100644
+--- a/guest_os_primitives/guest_map_shadow.cc
++++ b/guest_os_primitives/guest_map_shadow.cc
+@@ -17,6 +17,9 @@
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ 
+ #include <sys/mman.h>
++// region digitalis
++#include <atomic>
++// endregion
+ #include <climits>  // CHAR_BIT
+ #include <cmath>
+ #include <cstddef>
+@@ -30,6 +33,9 @@
+ #include "berberis/base/large_mmap.h"
+ #include "berberis/base/mmap.h"
+ #include "berberis/base/tracing.h"
++// region digitalis
++#include "berberis/guest_os_primitives/scoped_pending_signals.h"
++// endregion
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"  // InvalidateGuestRange
+ 
+@@ -116,14 +122,16 @@ bool GuestMapShadow::SetExecAddr(GuestAddr addr, int set) {
+   }
+   uintptr_t page = addr >> kGuestPageSizeLog2;
+   uint8_t mask = 1 << (page & 7);
+-  int old = shadow_[page >> 3] & mask;
+-  if (set) {
+-    shadow_[page >> 3] |= mask;
+-    return old == 0;
+-  } else {
+-    shadow_[page >> 3] &= ~mask;
+-    return old != 0;
++  // region digitalis
++  // Other threads may update the bits of neighboring pages.
++  std::atomic_ref<uint8_t> bits(shadow_[page >> 3]);
++  if (((bits.load(std::memory_order_relaxed) & mask) != 0) == (set != 0)) {
++    // Do not write: most pages are never executable, and their part of the shadow stays unused.
++    return false;
+   }
++  const uint8_t old = set ? bits.fetch_or(mask) : bits.fetch_and(~mask);
++  return ((old & mask) != 0) != (set != 0);
++  // endregion
+ }
+ 
+ void GuestMapShadow::CopyExecutable(GuestAddr from,
+@@ -213,6 +221,9 @@ void GuestMapShadow::ClearExecutable(GuestAddr start, size_t size) {
+     pc += kGuestPageSize;
+   }
+   if (changed) {
++    // region digitalis
++    ScopedGuestSignalsDeferrer signals_deferrer;
++    // endregion
+     InvalidateGuestRange(start, end);
+   }
+ }
+@@ -255,6 +266,9 @@ void GuestMapShadow::AddProtectedMapping(const void* start, const void* end) {
+ }
+ 
+ bool GuestMapShadow::IntersectsWithProtectedMapping(const void* start, const void* end) {
++  // region digitalis
++  ScopedGuestSignalsDeferrer signals_deferrer;
++  // endregion
+   std::lock_guard<std::mutex> lock(mutex_);
+   for (auto pair : protected_maps_) {
+     if (DoIntervalsIntersect(pair.first, pair.second, start, end)) {
+diff --git a/guest_os_primitives/guest_map_shadow_test.cc b/guest_os_primitives/guest_map_shadow_test.cc
+index 322fcf17e8c087deb7989a216212759c5b6fe5d2..52958216459ed69c919fd97899986381d1a75df2 100644
+--- a/guest_os_primitives/guest_map_shadow_test.cc
++++ b/guest_os_primitives/guest_map_shadow_test.cc
+@@ -17,7 +17,9 @@
+ #include "gtest/gtest.h"
+ 
+ #include <memory>
++#include <thread>
+ 
++#include "berberis/base/config.h"  // kGuestPageSize
+ #include "berberis/base/large_mmap.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -174,6 +176,24 @@ TEST_F(GuestMapShadowTest, GetExecutableRegionSize) {
+   ExpectExecRegionSize<true, kGuestRegionSize>(kGuestAddr, kGuestRegionSize * 2);
+ }
+ 
++TEST_F(GuestMapShadowTest, UpdateNeighboringPagesInTwoThreads) {
++  auto update = [this](GuestAddr page) {
++    int num_lost_updates = 0;
++    for (int i = 0; i < 100000; i++) {
++      shadow_.SetExecutable(page, 1);
++      num_lost_updates += !shadow_.IsExecutable(page, 1);
++      shadow_.ClearExecutable(page, 1);
++      num_lost_updates += shadow_.IsExecutable(page, 1);
++    }
++    return num_lost_updates;
++  };
++  int other_num_lost_updates = 0;
++  std::thread other([&] { other_num_lost_updates = update(kGuestAddr); });
++  EXPECT_EQ(update(kGuestAddr + config::kGuestPageSize), 0);
++  other.join();
++  EXPECT_EQ(other_num_lost_updates, 0);
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/guest_os_primitives/guest_signal_action.h b/guest_os_primitives/guest_signal_action.h
+index 5832beb87ffb122cdbcb9f8df41adc12b21d9e69..1b0dd846308a5cf25342c9a641c5a7bd4de858d6 100644
+--- a/guest_os_primitives/guest_signal_action.h
++++ b/guest_os_primitives/guest_signal_action.h
+@@ -80,6 +80,12 @@ class GuestSignalActionsTable : public std::array<GuestSignalAction, Guest__KERN
+   GuestSignalActionsTable& operator=(const GuestSignalActionsTable& other) = default;
+ };
+ 
++// region digitalis
++// See TranslationCache::LockForFork.
++void LockSignalActionsForFork();
++void UnlockSignalActionsAfterFork();
++// endregion
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_GUEST_OS_PRIMITIVES_GUEST_SIGNAL_ACTION_H_
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index 834f3898c65d30c191aa8da6f2efdb417619c6a1..58fd00a31555a754eb7fa89336f61339683edafa 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -709,6 +709,14 @@ bool SetGuestSignalHandler(int signal,
+ }
+ 
+ // region digitalis
++void LockSignalActionsForFork() {
++  GetSignalActionsGuardMutex()->lock();
++}
++
++void UnlockSignalActionsAfterFork() {
++  GetSignalActionsGuardMutex()->unlock();
++}
++
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+ namespace {
+ 
+diff --git a/guest_os_primitives/guest_thread_clone.cc b/guest_os_primitives/guest_thread_clone.cc
+index 4910c63f3928a610df5a87458ee36f15357476ca..f3b62774d1e2a972db5918f2d94687ffc65f288e 100644
+--- a/guest_os_primitives/guest_thread_clone.cc
++++ b/guest_os_primitives/guest_thread_clone.cc
+@@ -29,6 +29,7 @@
+ 
+ #include "berberis/base/checks.h"
+ #include "berberis/base/tracing.h"
++#include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/guest_os_primitives/guest_signal.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"  // ResetCurrentGuestThreadAfterFork
+@@ -42,6 +43,7 @@
+ 
+ #include "guest_signal_action.h"
+ #include "guest_thread_manager_impl.h"
++#include "guest_thread_map.h"
+ #include "scoped_signal_blocker.h"
+ 
+ namespace berberis {
+@@ -178,11 +180,15 @@ pid_t CloneGuestThread(GuestThread* thread,
+     // Guest signal handlers run right away here. They must not wait for the locks below, and not
+     // run in the child before it has its own thread table and code pools.
+     ScopedSignalBlocker signal_blocker;
+-    // Other threads may be translating. With CLONE_VFORK this thread only returns once the child
+-    // has exited or called exec: do not stop the others for so long.
++    // Other threads may be translating, starting, or handling signals. With CLONE_VFORK this thread
++    // only returns once the child has exited or called exec: do not stop the others for so long.
+     const bool lock = !(flags & CLONE_VFORK);
++    auto* thread_map = GuestThreadMap::GetInstance();
+     auto* cache = TranslationCache::GetInstance();
+     if (lock) {
++      GuestMapShadow::GetInstance()->LockForFork();
++      LockSignalActionsForFork();
++      thread_map->LockForFork();
+       cache->LockForFork();
+       LockAllCodePoolsForFork();
+     }
+@@ -190,6 +196,9 @@ pid_t CloneGuestThread(GuestThread* thread,
+     if (lock) {
+       UnlockAllCodePoolsAfterFork();
+       cache->UnlockAfterFork(/* in_child= */ pid == 0);
++      thread_map->UnlockAfterFork();
++      UnlockSignalActionsAfterFork();
++      GuestMapShadow::GetInstance()->UnlockAfterFork();
+     }
+     // endregion
+     if (pid == 0) {
+diff --git a/guest_os_primitives/guest_thread_manager.cc b/guest_os_primitives/guest_thread_manager.cc
+index c9ed477a5bd368fb7c134a28ed8ba2c263f1391b..ac3721f303a06600115b13b8a0930aa5f0682e20 100644
+--- a/guest_os_primitives/guest_thread_manager.cc
++++ b/guest_os_primitives/guest_thread_manager.cc
+@@ -28,6 +28,9 @@
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"
++// region digitalis
++#include "berberis/guest_os_primitives/scoped_pending_signals.h"
++// endregion
+ #include "berberis/instrument/guest_thread.h"
+ #include "berberis/runtime_primitives/code_pool.h"  // ResetAllExecRegions
+ #include "guest_thread_manager_impl.h"
+@@ -109,6 +112,22 @@ void BeginHostTlsSharing() {
+ void EndHostTlsSharing() {
+   g_host_tls_sharers.fetch_sub(1, std::memory_order_relaxed);
+ }
++
++ScopedGuestSignalsDeferrer::ScopedGuestSignalsDeferrer() {
++  if (g_current_thread) {
++    pending_signals_enabler_.emplace(g_current_thread);
++  } else {
++    HostSigset mask;
++    HostSigfillset(&mask);
++    RTSigprocmaskSyscallOrDie(SIG_BLOCK, &mask, &old_mask_);
++  }
++}
++
++ScopedGuestSignalsDeferrer::~ScopedGuestSignalsDeferrer() {
++  if (!pending_signals_enabler_) {
++    RTSigprocmaskSyscallOrDie(SIG_SETMASK, &old_mask_, nullptr);
++  }
++}
+ // endregion
+ 
+ GuestThread* GetCurrentGuestThread() {
+@@ -195,6 +214,10 @@ void FlushGuestCodeCache() {
+   // TODO(b/28081995): at the moment we don't wait for acknowledgment. This
+   // might cause subtle guest logic failures.
+   pid_t current_tid = GettidSyscall();
++  // region digitalis
++  // HandleHostSignal may need the thread table to find the current thread.
++  ScopedGuestSignalsDeferrer signals_deferrer;
++  // endregion
+   GuestThreadMap::GetInstance()->ForEachThread([current_tid](pid_t tid, GuestThread* thread) {
+     // ATTENTION: we probably don't want to force current thread to dispatcher
+     // and to wait for it to acknowledge :) Assume caller of this function
+diff --git a/guest_os_primitives/guest_thread_map.h b/guest_os_primitives/guest_thread_map.h
+index 60385fa79097f774d0accd62d17afebb04ac2a8a..f55e5fff67acb11474655618fe73047b5c8adbff 100644
+--- a/guest_os_primitives/guest_thread_map.h
++++ b/guest_os_primitives/guest_thread_map.h
+@@ -43,6 +43,12 @@ class GuestThreadMap {
+     }
+   }
+ 
++  // region digitalis
++  // See TranslationCache::LockForFork.
++  void LockForFork() { mutex_.lock(); }
++  void UnlockAfterFork() { mutex_.unlock(); }
++  // endregion
++
+  private:
+   GuestThreadMap() = default;
+   GuestThreadMap(const GuestThreadMap&) = delete;
+diff --git a/guest_os_primitives/include/berberis/guest_os_primitives/guest_map_shadow.h b/guest_os_primitives/include/berberis/guest_os_primitives/guest_map_shadow.h
+index 526c8f1e13f06f2e550d4fdee78f811fd4f5b3e3..831c8c98926345f67d1cc0cb1cd87845b20679b8 100644
+--- a/guest_os_primitives/include/berberis/guest_os_primitives/guest_map_shadow.h
++++ b/guest_os_primitives/include/berberis/guest_os_primitives/guest_map_shadow.h
+@@ -69,6 +69,10 @@ class GuestMapShadow {
+ 
+   [[nodiscard]] bool IntersectsWithProtectedMapping(const void* start, const void* end);
+ 
++  // See TranslationCache::LockForFork.
++  void LockForFork() { mutex_.lock(); }
++  void UnlockAfterFork() { mutex_.unlock(); }
++
+   static GuestMapShadow* GetInstance();
+ 
+  private:
+diff --git a/guest_os_primitives/include/berberis/guest_os_primitives/scoped_pending_signals.h b/guest_os_primitives/include/berberis/guest_os_primitives/scoped_pending_signals.h
+index d7d98a9297871b9b06a5d0489fe7b0122b45b710..5de2dceff27271683e6991a6d8c48ff3d1c5c43f 100644
+--- a/guest_os_primitives/include/berberis/guest_os_primitives/scoped_pending_signals.h
++++ b/guest_os_primitives/include/berberis/guest_os_primitives/scoped_pending_signals.h
+@@ -17,7 +17,14 @@
+ #ifndef BERBERIS_GUEST_OS_PRIMITIVES_SCOPED_PENDING_SIGNALS_H_
+ #define BERBERIS_GUEST_OS_PRIMITIVES_SCOPED_PENDING_SIGNALS_H_
+ 
++// region digitalis
++#include <optional>
++// endregion
++
+ #include "berberis/base/checks.h"
++// region digitalis
++#include "berberis/base/host_signal.h"
++// endregion
+ #include "berberis/base/macros.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ 
+@@ -63,6 +70,24 @@ class ScopedPendingSignalsDisabler {
+   DISALLOW_COPY_AND_ASSIGN(ScopedPendingSignalsDisabler);
+ };
+ 
++// region digitalis
++// Guest signal handlers run at the end of the scope instead of within it. Needed around locks of
++// the runtime wherever pending signals may be disabled: the handler may need the same lock, or
++// wait for another thread that does.
++// Can be used in any thread. Costs no syscall in guest threads.
++class ScopedGuestSignalsDeferrer {
++ public:
++  ScopedGuestSignalsDeferrer();
++  ~ScopedGuestSignalsDeferrer();
++
++ private:
++  std::optional<ScopedPendingSignalsEnabler> pending_signals_enabler_;
++  HostSigset old_mask_;  // Without pending_signals_enabler_.
++
++  DISALLOW_COPY_AND_ASSIGN(ScopedGuestSignalsDeferrer);
++};
++// endregion
++
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_GUEST_OS_PRIMITIVES_SCOPED_PENDING_SIGNALS_H_
+diff --git a/jni/jni_trampolines.cc b/jni/jni_trampolines.cc
+index 2c8d8100928b1f170f2e3b1f9f041582bbe07305..954ce91ad510707b809030e37a37b7bc53bf1063 100644
+--- a/jni/jni_trampolines.cc
++++ b/jni/jni_trampolines.cc
+@@ -40,6 +40,7 @@
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ // region digitalis
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"  // GetCurrentGuestThread
++#include "berberis/guest_os_primitives/scoped_pending_signals.h"
+ // endregion
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+@@ -599,6 +600,9 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
+     return &last->env;
+   }
+ 
++  // A guest signal handler may use JNI, too.
++  ScopedPendingSignalsEnabler scoped_pending_signals_enabler(thread);
++
+   // Wrap this host env's JNINativeInterface table the first time we see it, and
+   // take the guest-private copy of it to point the guest env at. Per-table (not
+   // a single process-global flag) so a second Java runtime's fresh table — e.g.
+diff --git a/kernel_api/include/berberis/kernel_api/open_emulation.h b/kernel_api/include/berberis/kernel_api/open_emulation.h
+index b2275b151b7a1f4d71ec01588ae474771f070899..fb8dc0ec19f845e1773716ad84ce8f081faea687 100644
+--- a/kernel_api/include/berberis/kernel_api/open_emulation.h
++++ b/kernel_api/include/berberis/kernel_api/open_emulation.h
+@@ -39,6 +39,11 @@ int OpenForGuest(const char* pathname, int flags, mode_t mode);
+ 
+ bool IsFileDescriptorEmulatedProcSelfMaps(int fd);
+ void CloseEmulatedProcSelfMapsFileDescriptor(int fd);
++// region digitalis
++// See TranslationCache::LockForFork.
++void LockEmulatedFileDescriptorsForFork();
++void UnlockEmulatedFileDescriptorsAfterFork();
++// endregion
+ 
+ extern const char* kGuestCpuinfoPath;
+ 
+diff --git a/kernel_api/open_emulation.cc b/kernel_api/open_emulation.cc
+index 633970cedc1344eb7d0ce95f2f1866f739a36ce4..c346dd5de03bcfb8631730777d47a75c18648c88 100644
+--- a/kernel_api/open_emulation.cc
++++ b/kernel_api/open_emulation.cc
+@@ -38,6 +38,9 @@
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
++// region digitalis
++#include "berberis/guest_os_primitives/scoped_pending_signals.h"
++// endregion
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/kernel_api/main_executable_real_path_emulation.h"
+ 
+@@ -80,6 +83,11 @@ class EmulatedFileDescriptors {
+     }
+   }
+ 
++  // region digitalis
++  void LockForFork() { mutex_.lock(); }
++  void UnlockAfterFork() { mutex_.unlock(); }
++  // endregion
++
+  private:
+   std::mutex mutex_;
+   Arena arena_;
+@@ -226,6 +234,9 @@ int OpenatProcSelfMapsForGuest(int dirfd, int flags, mode_t mode) {
+ 
+   lseek(mem_fd, 0, 0);
+ 
++  // region digitalis
++  ScopedGuestSignalsDeferrer signals_deferrer;
++  // endregion
+   EmulatedFileDescriptors::GetInstance()->Add(mem_fd);
+ 
+   return mem_fd;
+@@ -299,14 +310,28 @@ int OpenatProcCpuinfoForGuest(int dirfd, int flags, mode_t mode) {
+ }  // namespace
+ 
+ bool IsFileDescriptorEmulatedProcSelfMaps(int fd) {
++  // region digitalis
++  ScopedGuestSignalsDeferrer signals_deferrer;
++  // endregion
+   return EmulatedFileDescriptors::GetInstance()->Contains(fd);
+ }
+ 
+ void CloseEmulatedProcSelfMapsFileDescriptor(int fd) {
++  // region digitalis
++  ScopedGuestSignalsDeferrer signals_deferrer;
++  // endregion
+   EmulatedFileDescriptors::GetInstance()->Remove(fd);
+ }
+ 
+ // region digitalis
++void LockEmulatedFileDescriptorsForFork() {
++  EmulatedFileDescriptors::GetInstance()->LockForFork();
++}
++
++void UnlockEmulatedFileDescriptorsAfterFork() {
++  EmulatedFileDescriptors::GetInstance()->UnlockAfterFork();
++}
++
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+ inline constexpr char kSystemArm64LibcxxPath[] = "/system/lib64/arm64/libc++.so";
+ 
+diff --git a/kernel_api/runtime_bridge.cc b/kernel_api/runtime_bridge.cc
+index b814abeaf92ea4ad7a6bd5b9af1fe67015611641..12ef396e16daf5069e79492b365d5104dbe312a6 100644
+--- a/kernel_api/runtime_bridge.cc
++++ b/kernel_api/runtime_bridge.cc
+@@ -24,10 +24,16 @@
+ #include <linux/sched.h>
+ 
+ #include "berberis/base/config.h"
++// region digitalis
++#include "berberis/base/host_signal.h"
++// endregion
+ #include "berberis/base/tracing.h"
+ #include "berberis/guest_os_primitives/guest_signal.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"
++// region digitalis
++#include "berberis/kernel_api/open_emulation.h"
++// endregion
+ #include "berberis/kernel_api/sys_mman_emulation.h"
+ 
+ #include "sigevent_emulation.h"
+@@ -50,6 +56,29 @@ struct Guest_clone_args {
+   uint64_t cgroup;
+ };
+ 
++// region digitalis
++long CloneCurrentGuestThread(int flags,
++                             GuestAddr guest_stack_top,
++                             GuestAddr parent_tid,
++                             GuestAddr new_tls,
++                             GuestAddr child_tid) {
++  GuestThread* thread = GetCurrentGuestThread();
++  if (flags & (CLONE_VM | CLONE_VFORK)) {
++    return CloneGuestThread(thread, flags, guest_stack_top, parent_tid, new_tls, child_tid);
++  }
++  // Another thread may be closing a file. CloneGuestThread takes care of the other locks.
++  // Block signals: if they were pending the child would handle them, too.
++  HostSigset mask, old_mask;
++  HostSigfillset(&mask);
++  RTSigprocmaskSyscallOrDie(SIG_BLOCK, &mask, &old_mask);
++  LockEmulatedFileDescriptorsForFork();
++  long pid = CloneGuestThread(thread, flags, guest_stack_top, parent_tid, new_tls, child_tid);
++  UnlockEmulatedFileDescriptorsAfterFork();
++  RTSigprocmaskSyscallOrDie(SIG_SETMASK, &old_mask, nullptr);
++  return pid;
++}
++// endregion
++
+ }  // namespace
+ 
+ long RunGuestSyscall___NR_rt_sigaction(long sig_num_arg,
+@@ -101,7 +130,10 @@ long RunGuestSyscall___NR_exit(long code) {
+ long RunGuestSyscall___NR_clone(long arg_1, long arg_2, long arg_3, long arg_4, long arg_5) {
+   // NOTE: clone syscall argument ordering is architecture dependent.  This implementation assumes
+   // CLONE_BACKWARDS is enabled (tls before child_tid), which is true for both x86 and RISC-V.
+-  return CloneGuestThread(GetCurrentGuestThread(), arg_1, arg_2, arg_3, arg_4, arg_5);
++  // region digitalis
++  // return CloneGuestThread(GetCurrentGuestThread(), arg_1, arg_2, arg_3, arg_4, arg_5);
++  return CloneCurrentGuestThread(arg_1, arg_2, arg_3, arg_4, arg_5);
++  // endregion
+ }
+ 
+ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
+@@ -184,12 +216,16 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
+     tls_arg = local_args.tls;
+   }
+ 
+-  return CloneGuestThread(GetCurrentGuestThread(),
+-                          legacy_flags,
+-                          guest_stack_top,
+-                          parent_tid_arg,
+-                          tls_arg,
+-                          child_tid_arg);
++  // region digitalis
++  // return CloneGuestThread(GetCurrentGuestThread(),
++  //                         legacy_flags,
++  //                         guest_stack_top,
++  //                         parent_tid_arg,
++  //                         tls_arg,
++  //                         child_tid_arg);
++  return CloneCurrentGuestThread(
++      legacy_flags, guest_stack_top, parent_tid_arg, tls_arg, child_tid_arg);
++  // endregion
+ }
+ 
+ long RunGuestSyscall___NR_mmap(long arg_1,
+diff --git a/runtime/runtime_library/runtime_library.cc b/runtime/runtime_library/runtime_library.cc
+index 0ef1dc060f7ab2537e287d55288e8a6ceb334be4..35096e8db9dcb5ca1118ac3359e3898b96b37573 100644
+--- a/runtime/runtime_library/runtime_library.cc
++++ b/runtime/runtime_library/runtime_library.cc
+@@ -44,9 +44,6 @@ void SetHandleNoExecHook(HandleNoExecHook hook) {
+ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleNoExec(
+     ThreadState* state) {
+   CHECK(state);
+-  // We are about to raise SIGSEGV. Let guest handler (if any) run immediately.
+-  // It's safe since guest state is synchronized here. More context at b/143786256.
+-  ScopedPendingSignalsDisabler disable_pending_signals(GetGuestThread(*state));
+   // LR register is usually useful even if we came here via jump instead of
+   // call because compilers rarely use LR for general-purpose calculations.
+   CPUState& cpu = GetCPUState(*state);
+@@ -57,10 +54,15 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
+   // Give a registered handler a chance to service this fault (e.g. redirect a
+   // guest call that landed in a host system library to the guest's own
+   // translatable copy) and resume instead of crashing the guest.
++  // The hook holds a mutex, so guest signal handlers stay pending in it. They still run in guest
++  // code that the hook itself calls to resolve a symbol for the first time.
+   if (g_handle_no_exec_hook != nullptr && g_handle_no_exec_hook(state)) {
+     return;
+   }
+   // endregion
++  // We are about to raise SIGSEGV. Let guest handler (if any) run immediately.
++  // It's safe since guest state is synchronized here. More context at b/143786256.
++  ScopedPendingSignalsDisabler disable_pending_signals(GetGuestThread(*state));
+   siginfo_t info{};
+   info.si_signo = SIGSEGV;
+   info.si_code = SEGV_ACCERR;
+diff --git a/runtime_primitives/Android.bp b/runtime_primitives/Android.bp
+index efce2d47b6b67c2de9be604c7046c6f2063647ff..e5fd0146098b4ebfb5e79778079534532a25f6d9 100644
+--- a/runtime_primitives/Android.bp
++++ b/runtime_primitives/Android.bp
+@@ -64,6 +64,7 @@ cc_library_static {
+         "libberberis_base_headers",
+         "libberberis_code_gen_lib_headers",
+         "libberberis_guest_abi_headers",
++        "libberberis_guest_os_primitives_headers",
+         "libberberis_guest_state_headers",
+         "libberberis_instrument_headers",
+         "libberberis_runtime_primitives_headers",
+diff --git a/runtime_primitives/guest_function_wrapper_impl.cc b/runtime_primitives/guest_function_wrapper_impl.cc
+index 3d2430aad4b8bfdda9561d1e704459318394acb3..17c7b3fdc736b57b6a9b41719131a29c74afc227 100644
+--- a/runtime_primitives/guest_function_wrapper_impl.cc
++++ b/runtime_primitives/guest_function_wrapper_impl.cc
+@@ -26,6 +26,9 @@
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/base/forever_map.h"
+ #include "berberis/code_gen_lib/gen_wrapper.h"
++// region digitalis
++#include "berberis/guest_os_primitives/scoped_pending_signals.h"
++// endregion
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+ #include "berberis/runtime_primitives/host_code.h"
+@@ -120,6 +123,9 @@ HostCode WrapGuestFunctionImpl(GuestAddr pc,
+     return nullptr;
+   }
+ 
++  // region digitalis
++  ScopedGuestSignalsDeferrer signals_deferrer;
++  // endregion
+   HostCode guest_runner = AsHostCode(runner);
+   WrapperCache* wrapper_cache = WrapperCache::GetInstance();
+   HostCode wrapper = wrapper_cache->Find(pc, signature, guest_runner);
+diff --git a/runtime_primitives/host_function_wrapper_impl.cc b/runtime_primitives/host_function_wrapper_impl.cc
+index 8db4391901adee3d4c5d550d098ff6510bfd8eae..e147fba4c1b9fa373a24db1ff390b03daa1c707b 100644
+--- a/runtime_primitives/host_function_wrapper_impl.cc
++++ b/runtime_primitives/host_function_wrapper_impl.cc
+@@ -19,6 +19,9 @@
+ #include "berberis/assembler/machine_code.h"
+ #include "berberis/base/tracing.h"
+ #include "berberis/code_gen_lib/gen_adaptor.h"
++// region digitalis
++#include "berberis/guest_os_primitives/scoped_pending_signals.h"
++// endregion
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_primitives/checks.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+@@ -43,6 +46,9 @@ void MakeTrampolineCallable(GuestAddr pc,
+   if (!IsProgramCounterProperlyAlignedForArch(pc)) {
+     TRACE("address %p of wrapped host function '%s' is not aligned", ToHostAddr<void>(pc), name);
+   }
++  // region digitalis
++  ScopedGuestSignalsDeferrer signals_deferrer;
++  // endregion
+   TranslationCache* cache = TranslationCache::GetInstance();
+   GuestCodeEntry* entry = cache->AddAndLockForWrapping(pc);
+   if (entry) {
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h b/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
+index 39ddc0d41559b8959e8a30281ea1cd9b2763384f..9988ce129fb15290ac21e34616786b0e7d059e87 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
+@@ -111,6 +111,10 @@ class TableOfTables {
+ 
+   [[nodiscard]] size_t unused_key_bits() const { return unused_key_bits_; }
+ 
++  // See TranslationCache::LockForFork.
++  void LockForFork() { mutex_.lock(); }
++  void UnlockAfterFork() { mutex_.unlock(); }
++
+   void CloseDefaultMemfdUnsafe() {
+     if (default_memfd_ == -1) {
+       return;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 2de9e5593fa0dec6f8ebe1844d7d25b8b894ebc1..4826d35736f5cfbb0ece3fd12606750318aadde2 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -221,7 +221,10 @@ class TranslationCache {
+ 
+   // A forked process only has a copy of the forking thread. Keep the others out
+   // of the cache during the fork, so that the copy is consistent and unlocked.
+-  void LockForFork() { mutex_.lock(); }
++  void LockForFork() {
++    mutex_.lock();
++    address_map_.LockForFork();
++  }
+   void UnlockAfterFork(bool in_child);
+ 
+   void PreZygoteForkUnsafe() {
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 626dee57574607d4a4cb1f74e18af1872a3cc379..f0351b656c6adf47e94ae57b08b061fb3b03627d 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -415,6 +415,7 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+ }
+ 
+ void TranslationCache::UnlockAfterFork(bool in_child) {
++  address_map_.UnlockAfterFork();
+   if (in_child) {
+     // The threads which locked these entries do not exist here.
+     for (auto it = guest_entries_.begin(); it != guest_entries_.end();) {

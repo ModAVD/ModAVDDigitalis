@@ -1,0 +1,112 @@
+diff --git a/base/forever_alloc_test.cc b/base/forever_alloc_test.cc
+index a6e08e50365faf134329553f60d2ec6792ca942f..a8ee9e947dd010965ee49c088f7a642539cee802 100644
+--- a/base/forever_alloc_test.cc
++++ b/base/forever_alloc_test.cc
+@@ -18,8 +18,13 @@
+ 
+ #include <pthread.h>
+ 
++#include <atomic>
+ #include <bit>
+ #include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <thread>
++#include <vector>
+ 
+ #include "berberis/base/bit_util.h"
+ #include "berberis/base/forever_alloc.h"
+@@ -101,6 +106,56 @@ TEST(ForeverAllocTest, Stress) {
+   }
+ }
+ 
++size_t GetVirtualMemorySize() {
++  FILE* file = fopen("/proc/self/statm", "re");
++  size_t num_pages = 0;
++  EXPECT_EQ(fscanf(file, "%zu", &num_pages), 1);
++  fclose(file);
++  return num_pages * kPageSize;
++}
++
++// Several threads find at once that no page is left.
++TEST(ForeverAllocTest, ThreadsMapPagesAtOnce) {
++  constexpr size_t kNumAllocators = 200, kNumRacingThreads = 4;
++  ForeverAllocator allocators[kNumAllocators];
++  std::atomic<size_t> num_arrived = 0;
++  auto wait_for = [&num_arrived](size_t num) {
++    while (num_arrived < num) {
++      std::this_thread::yield();
++    }
++  };
++  std::vector<std::thread> threads;
++  for (size_t i = 0; i < kNumRacingThreads; i++) {
++    threads.emplace_back([&] {
++      size_t num = 0;
++      for (ForeverAllocator& allocator : allocators) {
++        num_arrived++;
++        wait_for(num += kNumRacingThreads + 1);
++        allocator.Allocate(16, 16);
++      }
++      num_arrived++;
++      wait_for(num + kNumRacingThreads + 1);
++    });
++  }
++  // The stacks of the threads are there now, and will be when this measures again.
++  wait_for(kNumRacingThreads);
++  const size_t size_before = GetVirtualMemorySize();
++  for (size_t i = 0; i < kNumAllocators; i++) {
++    wait_for(i * (kNumRacingThreads + 1) + kNumRacingThreads);
++    num_arrived++;
++  }
++  wait_for(kNumAllocators * (kNumRacingThreads + 1) + kNumRacingThreads);
++  const size_t size = GetVirtualMemorySize() - size_before;
++  num_arrived++;
++  for (auto& thread : threads) {
++    thread.join();
++  }
++  // An allocator keeps the pages that one thread has mapped, and one page of each other thread.
++  constexpr size_t kMappedSize = 1 << 20;
++  EXPECT_GE(size, kNumAllocators * kMappedSize);
++  EXPECT_LE(size, kNumAllocators * (kMappedSize + kNumRacingThreads * kPageSize));
++}
++
+ }  // namespace
+ 
+ }  // namespace berberis
+diff --git a/base/include/berberis/base/forever_alloc.h b/base/include/berberis/base/forever_alloc.h
+index d7819c330e0eada706f5546873a504687fda7ba1..9ab015b07845ad1fc0c93fc3d1d0a2bfe7e6d752 100644
+--- a/base/include/berberis/base/forever_alloc.h
++++ b/base/include/berberis/base/forever_alloc.h
+@@ -61,8 +61,12 @@ class ForeverAllocator {
+     }
+     uintptr_t page = std::bit_cast<uintptr_t>(MmapOrDie(kNumMappedPages * kPageSize));
+     CHECK(IsAlignedPageSize(page));
+-    // If another thread does the same, the pages of one of them stay unused.
+-    pages_.store(page + kPageSize + kNumMappedPages - 1, std::memory_order_release);
++    uintptr_t rest = page + kPageSize;
++    if (!pages_.compare_exchange_strong(
++            pages, rest + kNumMappedPages - 1, std::memory_order_acq_rel)) {
++      // Another thread did the same and was faster.
++      MunmapOrDie(std::bit_cast<void*>(rest), (kNumMappedPages - 1) * kPageSize);
++    }
+     return page;
+   }
+ 
+diff --git a/guest_os_primitives/guest_map_shadow.cc b/guest_os_primitives/guest_map_shadow.cc
+index 684ff400742a7a912ee8906c5bdacc459cb74477..343926b6668978dfda45e5de0a0f37c19e9a894b 100644
+--- a/guest_os_primitives/guest_map_shadow.cc
++++ b/guest_os_primitives/guest_map_shadow.cc
+@@ -111,7 +111,12 @@ bool GuestMapShadow::IsExecAddr(GuestAddr addr) const {
+     return false;
+   }
+   uintptr_t page = addr >> kGuestPageSizeLog2;
+-  return shadow_[page >> 3] & (1 << (page & 7));
++  // region digitalis
++  // Relaxed: a translation reads this with its cache entry locked, and ClearExecutable takes the
++  // mutex of the entry afterwards, to invalidate it. So it sees the change or is invalidated.
++  const uint8_t bits = std::atomic_ref<uint8_t>(shadow_[page >> 3]).load(std::memory_order_relaxed);
++  return bits & (1 << (page & 7));
++  // endregion
+ }
+ 
+ // Returns true if value changed.
