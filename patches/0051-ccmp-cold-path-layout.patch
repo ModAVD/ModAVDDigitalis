@@ -1,0 +1,226 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -68,8 +68,9 @@
+         params_(params),
+         is_region_end_reached_(false),
+         nan_sign_fixes_(machine_code->arena()),
+         fma_slow_paths_(machine_code->arena()),
++        ccmp_cold_paths_(machine_code->arena()),
+         recovery_exits_(machine_code->arena()) {
+     recovery_exits_.reserve(16);
+   }
+ 
+@@ -985,8 +986,15 @@
+   };
+   ArenaVector<FmaSlowPath> fma_slow_paths_;
+   void EmitFmaSuspect(const FmaSlowPath& path);
+ 
++  // Cold NZCV=0 result of 64-bit CCMP ..., #0, EQ with a backward B.EQ.
++  struct CcmpColdPath {
++    AssemblerBase::Label* entry;
++    AssemblerBase::Label* resume;
++  };
++  ArenaVector<CcmpColdPath> ccmp_cold_paths_;
++
+   ArenaVector<RecoveryExit> recovery_exits_;
+   // In-region loop state (see LoopEntryState).
+   Assembler::Label* loop_head_ = nullptr;
+   bool mapped_after_loop_head_ = false;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_nzcv.inc
+@@ -282,10 +282,16 @@
+   }
+ 
+   // EFLAGS = an immediate NZCV, in the convention of nzcv_.kind (not for FP).
+   void EmitSetHostNzcv(uint8_t nzcv) {
++    EmitSetHostNzcvImmediate(nzcv, nzcv_.kind == NzcvKind::kSub);
++  }
++
++  // Explicit convention is needed by out-of-line paths emitted after the
++  // region: nzcv_ then describes the region end, not the earlier CCMP.
++  void EmitSetHostNzcvImmediate(uint8_t nzcv, bool invert_carry) {
+     bool carry = nzcv & 0b0010;
+-    if (nzcv_.kind == NzcvKind::kSub) carry = !carry;
++    if (invert_carry) carry = !carry;
+     // SAHF loads SF, ZF and CF from AH. It leaves OF, which the ADD sets from AL.
+     const int32_t value = ((nzcv & 0b1000) ? 0x8000 : 0) | ((nzcv & 0b0100) ? 0x4000 : 0) |
+                           (carry ? 0x100 : 0) | ((nzcv & 0b0001) ? 1 : 0);
+     as_.Movl(Assembler::rax, value);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -508,8 +508,17 @@
+     if (path.reload != no_simd_register) LoadVReg(path.reload, path.args & 31);
+     as_.Jmp(*path.resume);
+   }
+   fma_slow_paths_.clear();
++
++  for (const auto& path : ccmp_cold_paths_) {
++    as_.Bind(path.entry);
++    // RAX is reserved (not a guest mapping or a temporary), exactly as in
++    // the inline immediate path. Always produce subtraction-style EFLAGS.
++    EmitSetHostNzcvImmediate(0, /*invert_carry=*/true);
++    as_.Jmp(*path.resume);
++  }
++  ccmp_cold_paths_.clear();
+ }
+ 
+ void LiteTranslator::FpNaNGuardSources(uint8_t rn, uint8_t rm, bool is_double, int lanes) {
+   SimdRegister any = AllocTempSimdReg();
+@@ -697,8 +706,32 @@
+ void LiteTranslator::ConditionalCompare(bool is_neg, bool is_64bit, Register rn, Register rm,
+                                          Decoder::Condition cond, uint8_t nzcv) {
+   // We need to evaluate the condition from the current flags, then either
+   // do a CMP/CMN (updating flags) or set flags to the nzcv immediate.
++  //
++  // A word-wise string comparison (also used in Android's libc) keeps
++  // comparing equal words until it finds a NUL. Its 64-bit CCMP ..., #0, EQ is
++  // followed by a backward B.EQ. Lay out the condition-met CMP inline
++  // without the extra unconditional jump over the immediate-flags case.
++  // The lookahead changes only layout, never the meaning of either path.
++  // Restrict it to the observed idiom; e.g. do not penalize conditional
++  // compares used for boolean OR chains.
++  bool loop_compare = false;
++  if (!is_neg && is_64bit && cond == Decoder::Condition::kEq && nzcv == 0 &&
++      params_.end_pc - GetInsnAddr() >= 2 * sizeof(uint32_t)) {
++    const uint32_t next = GuestInsnAt(GetInsnAddr() + sizeof(uint32_t));
++    loop_compare = (next & 0xFF80'001F) == 0x5480'0000;  // negative B.EQ
++  }
++  if (loop_compare) {
++    auto* cold = as_.MakeLabel();
++    auto* resume = as_.MakeLabel();
++    ccmp_cold_paths_.push_back({cold, resume});
++    EmitJumpIfCondNotMet(cond, *cold);
++    as_.Cmpq(rn, rm);
++    as_.Bind(*resume);
++    SetHostNzcv(NzcvKind::kSub);
++    return;
++  }
+ 
+   Assembler::Label* cond_false = as_.MakeLabel();
+   Assembler::Label* done = as_.MakeLabel();
+ 
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -4950,8 +4950,81 @@
+       CcmpRegX(0, 1, /*nzcv=*/0x0, kCondNE),  // NE not met -> flags = 0
+   };
+   EXPECT_TRUE(Run(imm, ToGuestAddr(imm) + sizeof(imm)));
+   EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagZero);
++}
++
++// Matches the control idiom in word-wise string comparisons, but uses
++// only the test's own registers and instructions. Check every NZCV bit on
++// both paths, including subtraction overflow/borrow, and the guest exit PC.
++TEST_F(Arm64LiteTranslateRegionTest, CcmpEqualBackedgeLayout) {
++  static const uint32_t code[] = {
++      kNop,
++      CmpImmX(0, 0),
++      CcmpRegX(1, 2, /*nzcv=*/0x0, kCondEQ),
++      Bcond(kCondEQ, -12),
++  };
++  struct Case {
++    uint64_t condition, lhs, rhs;
++    uint16_t flags;
++  };
++  const Case cases[] = {
++      {0, 0, 0, CPUState::kFlagZero | CPUState::kFlagCarry},
++      {0, 1, 2, CPUState::kFlagNegative},
++      {0, 2, 1, CPUState::kFlagCarry},
++      {0, 0x8000'0000'0000'0000, 1, CPUState::kFlagCarry | CPUState::kFlagOverflow},
++      {1, 1, 1, 0},  // immediate flags, not the CMP's flags
++      {1, 2, 1, 0},
++  };
++  MachineCode machine_code;
++  const GuestAddr start = ToGuestAddr(code);
++  const GuestAddr end = start + sizeof(code);
++  auto [success, stop] = TryLiteTranslateRegion(
++      start, &machine_code,
++      LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++  ASSERT_TRUE(success);
++  ASSERT_EQ(stop, end);
++  HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
++  for (const auto& c : cases) {
++    state_.cpu.insn_addr = start;
++    state_.cpu.x[0] = c.condition;
++    state_.cpu.x[1] = c.lhs;
++    state_.cpu.x[2] = c.rhs;
++    const GuestAddr expected = (c.flags & CPUState::kFlagZero) ? start : end;
++    TestingRunGeneratedCode(&state_, host, expected);
++    EXPECT_EQ(state_.cpu.insn_addr, expected);
++    EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, c.flags);
++    EXPECT_EQ(state_.cpu.x[0], c.condition);
++    EXPECT_EQ(state_.cpu.x[1], c.lhs);
++    EXPECT_EQ(state_.cpu.x[2], c.rhs);
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, CcmpImmediateEqualBackedgeLayout) {
++  static const uint32_t code[] = {
++      kNop,
++      CmpImmX(0, 0),
++      0xfa400820,  // ccmp x1, #0, #0, eq: strncmp's immediate form
++      Bcond(kCondEQ, -12),
++  };
++  struct Case {
++    uint64_t condition, lhs;
++    uint16_t flags;
++  };
++  const Case cases[] = {
++      {0, 0, CPUState::kFlagZero | CPUState::kFlagCarry},
++      {0, 1, CPUState::kFlagCarry},
++      {0, 0x8000'0000'0000'0000, CPUState::kFlagNegative | CPUState::kFlagCarry},
++      {1, 0, 0},
++  };
++  for (const auto& c : cases) {
++    state_.cpu.x[0] = c.condition;
++    state_.cpu.x[1] = c.lhs;
++    EXPECT_TRUE(Run(code, ToGuestAddr(code) + ((c.flags & CPUState::kFlagZero) ? 0 : sizeof(code))));
++    EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, c.flags);
++    EXPECT_EQ(state_.cpu.x[0], c.condition);
++    EXPECT_EQ(state_.cpu.x[1], c.lhs);
++  }
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, CbzTaken) {
+   // CBZ X0, +8 with X0=0 → taken.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_loop_tests.cc
+@@ -254,8 +254,33 @@
+   ASSERT_NE(g_recovery_rip, 0u);
+   EXPECT_EQ(state_.cpu.x[0], kFaultingAddr);
+   EXPECT_EQ(state_.cpu.x[1], 42u);
+   EXPECT_EQ(state_.cpu.x[2], cell);
++}
++
++TEST_F(Arm64LiteLoopTest, CcmpEqBackedgeKeepsGuestFaultRecovery) {
++  static const uint32_t code[] = {
++      0x9a820022,  // csel x2, x1, x2, eq: consume live flags before any load
++      0xf9400001,  // ldr x1, [x0]
++      0xaa0403e0,  // mov x0, x4 (next iteration faults)
++      0xf100007f,  // cmp x3, #0
++      0xfa410020,  // ccmp x1, x1, #0, eq
++      0x54ffff60,  // b.eq -20 (loop head)
++  };
++  HostCode host = Translate(code);
++  alignas(8) static const uint64_t cell = 0x1122'3344'5566'7788ULL;
++  state_.cpu.flags = 0;
++  state_.cpu.x[0] = ToGuestAddr(&cell);
++  state_.cpu.x[1] = 42;
++  state_.cpu.x[2] = 7;
++  state_.cpu.x[3] = 0;
++  state_.cpu.x[4] = kFaultingAddr;
++  RunOnce(host, ToGuestAddr(&code[1]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(state_.cpu.x[0], kFaultingAddr);
++  EXPECT_EQ(state_.cpu.x[1], cell);
++  EXPECT_EQ(state_.cpu.x[2], cell);
++  EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, CPUState::kFlagZero | CPUState::kFlagCarry);
+ }
+ 
+ TEST_F(Arm64LiteLoopTest, FpExceptionOfEarlierIterationReachesFpsrAtSideExit) {
+   // Iteration 1 divides by zero; iteration 2 leaves at the side exit, which

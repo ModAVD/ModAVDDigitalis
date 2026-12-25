@@ -1,0 +1,204 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -78,9 +78,14 @@
+   //
+ 
+   GuestAddr GetInsnAddr() const { return pc_; }
+ 
+-  void IncrementInsnAddr(uint8_t insn_size) { pc_ += insn_size; }
++  void IncrementInsnAddr(uint8_t insn_size) {
++    pc_ += insn_size;
++    if (last_qpair_.next_pc != pc_ || last_qpair_.end_offset != as_.pc()) {
++      last_qpair_ = {};
++    }
++  }
+ 
+   // Where to read the instruction at pc, which is before params_.end_pc.
+   const void* GetInsnPtr(GuestAddr pc) const {
+     return params_.code ? static_cast<const uint8_t*>(params_.code) + (pc - start_pc_)
+@@ -949,8 +954,19 @@
+     SimdRegister xmm;
+     size_t fma_path;  // One-based index, stable across vector reallocations.
+   };
+   LastFpResult last_fp_{0, 0, 32, 0, no_simd_register, 0};
++  // Two committed full-Q values immediately after a non-writeback pair
++  // load. Never retain a noncommitted guest vector value across a fault.
++  struct LastQPair {
++    GuestAddr next_pc = 0;
++    uint32_t end_offset = 0;
++    unsigned first = 32;
++    unsigned second = 32;
++    SimdRegister xmm1 = no_simd_register;
++    SimdRegister xmm2 = no_simd_register;
++  };
++  LastQPair last_qpair_;
+   const LiteTranslateParams params_;
+   bool is_region_end_reached_;
+   // Fault exits deferred by AddRecoveryExit, with the state captured at the
+   // faulting access, and the interpreter exits of the FP NaN guards.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_fp_misc.inc
+@@ -1380,18 +1380,34 @@
+       }
+     };
+     const Assembler::Operand mem1{.base = addr, .disp = offset};
+     const Assembler::Operand mem2{.base = addr, .disp = offset + element_size};
++    const bool plain_qpair = element_size == 16 && !args.is_preindex && !args.is_postindex &&
++                             args.rt1 != args.rt2;
+     if (args.is_store) {
+-      move(xmm1, Assembler::Operand{.base = Assembler::rbp, .disp = VRegOffset(args.rt1)});
+-      move(xmm2, Assembler::Operand{.base = Assembler::rbp, .disp = VRegOffset(args.rt2)});
++      // LDP Qn,Qm followed immediately by STP Qn,Qm occurs in SIMD memmove.
++      // IncrementInsnAddr checked the preceding emitted PC. Since then
++      // PrepareNzcv and pair address construction only use GP registers.
++      // Reuse only identical ordered physical XMM homes, never a stale or
++      // partially committed pair. The guest writes and both recovery
++      // points stay separate and in exactly the same order.
++      const bool forward = plain_qpair && last_qpair_.next_pc == pc_ &&
++                           last_qpair_.first == args.rt1 && last_qpair_.second == args.rt2 &&
++                           last_qpair_.xmm1 == xmm1 && last_qpair_.xmm2 == xmm2;
++      if (!forward) {
++        move(xmm1, Assembler::Operand{.base = Assembler::rbp, .disp = VRegOffset(args.rt1)});
++        move(xmm2, Assembler::Operand{.base = Assembler::rbp, .disp = VRegOffset(args.rt2)});
++      }
+       EmitGuestAccess([&] { move(mem1, xmm1); });
+       EmitGuestAccess([&] { move(mem2, xmm2); });
+     } else {
+       EmitGuestAccess([&] { move(xmm1, mem1); });
+       EmitGuestAccess([&] { move(xmm2, mem2); });
+       StoreVReg(args.rt1, xmm1);
+       StoreVReg(args.rt2, xmm2);
++      if (plain_qpair) {
++        last_qpair_ = {pc_ + 4, as_.pc(), args.rt1, args.rt2, xmm1, xmm2};
++      }
+     }
+   }
+ 
+   void SimdLoadStoreReg(const Decoder::SimdLoadStoreRegArgs& args,
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -6182,8 +6182,67 @@
+ static_assert(StpDSigned(0, 1, 2, 0) == 0x6d000440u);
+ static_assert(LdpDSigned(2, 3, 2, 0) == 0x6d400c42u);
+ static_assert(StpSSigned(0, 1, 2, 0) == 0x2d000440u);
+ static_assert(LdpSSigned(2, 3, 2, 0) == 0x2d400c42u);
++
++TEST_F(Arm64LiteTranslateRegionTest, AdjacentQPairForwardingPreservesOverlapAndBytes) {
++  // The whole source pair is read before either destination write, just
++  // as for a single matching pair in the guest's SIMD memmove.
++  static const uint32_t adjacent[] = {LdpQSigned(6, 7, 1, 0), StpQSigned(6, 7, 0, 0)};
++  static const uint32_t separated[] = {
++      LdpQSigned(6, 7, 1, 0), kNop, StpQSigned(6, 7, 0, 0)};
++  MachineCode optimized, baseline;
++  const GuestAddr start = ToGuestAddr(adjacent);
++  auto [ok, stop] = TryLiteTranslateRegion(
++      start, &optimized, {.end_pc = start + sizeof(adjacent), .allow_dispatch = false});
++  ASSERT_TRUE(ok);
++  ASSERT_EQ(stop, start + sizeof(adjacent));
++  auto [ok_base, stop_base] = TryLiteTranslateRegion(
++      start, &baseline,
++      {.end_pc = start + sizeof(separated), .code = separated, .allow_dispatch = false});
++  ASSERT_TRUE(ok_base);
++  ASSERT_EQ(stop_base, start + sizeof(separated));
++  // The intervening NOP emits no machine instruction but breaks guest-PC
++  // adjacency. Only the optimized region skips two ThreadState loads.
++  EXPECT_LT(optimized.install_size(), baseline.install_size());
++  const HostCode code = AsHostCode(GetDefaultCodePoolInstance()->Add(&optimized));
++  alignas(16) uint8_t buf[128], expected[128];
++  for (int shift = -31; shift <= 31; ++shift) {
++    for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = static_cast<uint8_t>(i * 17 + 5);
++    memcpy(expected, buf, sizeof(buf));
++    uint8_t payload[32];
++    memcpy(payload, buf + 48, sizeof(payload));
++    memmove(expected + 48 + shift, expected + 48, sizeof(payload));
++    state_.cpu.x[0] = ToGuestAddr(buf + 48 + shift);
++    state_.cpu.x[1] = ToGuestAddr(buf + 48);
++    state_.cpu.insn_addr = start;
++    TestingRunGeneratedCode(&state_, code, start + sizeof(adjacent));
++    EXPECT_EQ(state_.cpu.insn_addr, start + sizeof(adjacent));
++    EXPECT_EQ(memcmp(buf, expected, sizeof(buf)), 0) << shift;
++    EXPECT_EQ(memcmp(&state_.cpu.v[6], payload, 16), 0);
++    EXPECT_EQ(memcmp(&state_.cpu.v[7], payload + 16, 16), 0);
++  }
++  // A reversed STP is not the same ordered pair. Read the requested guest
++  // V slots normally, never forwarding the XMMs in the wrong order.
++  static const uint32_t reversed[] = {LdpQSigned(6, 7, 1, 0), StpQSigned(7, 6, 0, 0)};
++  for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = static_cast<uint8_t>(i);
++  state_.cpu.x[1] = ToGuestAddr(buf);
++  state_.cpu.x[0] = ToGuestAddr(buf + 64);
++  ASSERT_TRUE(Run(reversed, ToGuestAddr(reversed) + sizeof(reversed)));
++  EXPECT_EQ(memcmp(buf, buf + 80, 16), 0);
++  EXPECT_EQ(memcmp(buf + 16, buf + 64, 16), 0);
++  // An intervening guest SIMD instruction can replace a V register and
++  // its physical temporary. The previous pair must not be observed.
++  static const uint32_t clobber[] = {
++      LdpQSigned(6, 7, 1, 0), LdrQUnsigned(6, 2, 0), StpQSigned(6, 7, 0, 0)};
++  for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = static_cast<uint8_t>(i);
++  state_.cpu.x[0] = ToGuestAddr(buf + 64);
++  state_.cpu.x[1] = ToGuestAddr(buf);
++  state_.cpu.x[2] = ToGuestAddr(buf + 32);
++  ASSERT_TRUE(Run(clobber, ToGuestAddr(clobber) + sizeof(clobber)));
++  EXPECT_EQ(memcmp(buf + 32, buf + 64, 16), 0);
++  EXPECT_EQ(memcmp(buf + 16, buf + 80, 16), 0);
++}
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, SimdStoreLoadPairD64) {
+   // STP D0,D1,[X2] writes two 8-byte slots; LDP D2,D3,[X2] reads them back and
+   // must zero-extend each register's upper 64 bits (callee-saved d8-d15 spill).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_recovery_tests.cc
+@@ -197,8 +197,50 @@
+   ASSERT_NE(g_recovery_rip, 0u);
+   EXPECT_GT(g_recovery_rip, g_fault_rip);
+   EXPECT_EQ(state_.cpu.x[1], 42u);
+   EXPECT_EQ(state_.cpu.x[2], 2u);
++}
++
++TEST_F(Arm64LiteRecoveryTest, AdjacentQPairForwardingKeepsPartialStoreAndLoadFault) {
++  static const uint32_t code[] = {
++      0xad401c26,  // ldp q6,q7,[x1]
++      0xad001c06,  // stp q6,q7,[x0]
++  };
++  HostCode host = Translate(code);
++  alignas(16) static uint8_t source[32];
++  for (size_t i = 0; i < sizeof(source); ++i) source[i] = static_cast<uint8_t>(i * 17 + 5);
++  ScopedMmap pages(2 * kPageSize);
++  auto* guard = static_cast<uint8_t*>(pages.data()) + kPageSize;
++  MprotectOrDie(guard, kPageSize, PROT_NONE);
++  // The original LDP commits both V registers; the first STP element must
++  // become visible even when the second store faults at the guard page.
++  state_.cpu.x[0] = ToGuestAddr(guard - 16);
++  state_.cpu.x[1] = ToGuestAddr(source);
++  state_.cpu.flags = CPUState::kFlagCarry;
++  RunUntil(host, ToGuestAddr(&code[1]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_EQ(memcmp(guard - 16, source, 16), 0);
++  EXPECT_EQ(memcmp(&state_.cpu.v[6], source, 16), 0);
++  EXPECT_EQ(memcmp(&state_.cpu.v[7], source + 16, 16), 0);
++  EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, CPUState::kFlagCarry);
++  EXPECT_EQ(state_.cpu.x[0], ToGuestAddr(guard - 16));
++  EXPECT_EQ(state_.cpu.x[1], ToGuestAddr(source));
++
++  // Conversely, a fault during the second LDP element must not commit
++  // either V register or execute any store.
++  alignas(16) uint8_t target[32];
++  memset(target, 0xa5, sizeof(target));
++  state_.cpu.x[0] = ToGuestAddr(target);
++  state_.cpu.x[1] = ToGuestAddr(guard - 16);
++  state_.cpu.v[6] = 123;
++  state_.cpu.v[7] = 456;
++  RunUntil(host, ToGuestAddr(&code[0]));
++  ASSERT_NE(g_recovery_rip, 0u);
++  EXPECT_TRUE(state_.cpu.v[6] == 123);
++  EXPECT_TRUE(state_.cpu.v[7] == 456);
++  uint8_t untouched[32];
++  memset(untouched, 0xa5, sizeof(untouched));
++  EXPECT_EQ(memcmp(target, untouched, sizeof(target)), 0);
+ }
+ 
+ TEST_F(Arm64LiteRecoveryTest, TaggedPairFaultsAtEitherAccessBeforeWriteback) {
+   ScopedMmap pages(2 * kPageSize);
