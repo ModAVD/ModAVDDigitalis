@@ -94,7 +94,7 @@ diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/
 +    ccmp_cold_paths_.push_back({cold, resume});
 +    EmitJumpIfCondNotMet(cond, *cold);
 +    as_.Cmpq(rn, rm);
-+    as_.Bind(*resume);
++    as_.Bind(resume);
 +    SetHostNzcv(NzcvKind::kSub);
 +    return;
 +  }
