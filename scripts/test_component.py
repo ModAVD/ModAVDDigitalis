@@ -44,10 +44,15 @@ class BundleTest(unittest.TestCase):
 
     def test_same_input_gives_the_same_zip(self):
         names = component.check_bundle(self.bundle)
+        version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
         for target in ("1.zip", "2.zip"):
-            component.pack(self.bundle, names, self.dir / target)
+            component.pack(self.bundle, names, self.dir / target, version)
         self.assertEqual((self.dir / "1.zip").read_bytes(), (self.dir / "2.zip").read_bytes())
         with zipfile.ZipFile(self.dir / "1.zip") as archive:
+            manifest = archive.read("MANIFEST.txt").decode("ascii").splitlines()
+            self.assertEqual(manifest, ["x", f"modavd-version:         {version}",
+                                        f"modavd-patch-count:     {len(component.patches())}"])
+            self.assertEqual((self.bundle / "MANIFEST.txt").read_bytes(), b"x")
             self.assertEqual(archive.read("SHA256SUMS"), self.sums)
             self.assertEqual(sorted(archive.namelist()), sorted([*names, *component.EXTRA, "NOTICE", "SHA256SUMS"]))
 
@@ -57,6 +62,15 @@ class BundleTest(unittest.TestCase):
             component.compare(self.bundle, self.sums.replace(b"  system/lib64/a.so", b"  system/lib64/b.so"))
         with self.assertRaisesRegex(ValueError, "file order"):
             component.compare(self.bundle, b"".join(reversed(self.sums.splitlines(keepends=True))))
+
+    def test_repack_replaces_the_old_version_and_count(self):
+        old = b"branch: android17\r\nmodavd-version: 0.1.2\r\nmodavd-patch-count: 9\r\n"
+        (self.bundle / "MANIFEST.txt").write_bytes(old)
+        component.pack(self.bundle, component.check_bundle(self.bundle), self.dir / "new.zip", "1.2.3")
+        with zipfile.ZipFile(self.dir / "new.zip") as archive:
+            lines = archive.read("MANIFEST.txt").decode("ascii").splitlines()
+            self.assertEqual(lines, ["branch: android17", "modavd-version:         1.2.3",
+                                     f"modavd-patch-count:     {len(component.patches())}"])
 
     def test_packs_a_build_that_differs_from_the_pins_under_another_name(self):
         root, out, output = self.dir / "root", self.dir / "out", self.dir / "output"
@@ -72,6 +86,8 @@ class BundleTest(unittest.TestCase):
                 with mock.patch.object(sys, "argv", ["component.py", "pack", bundle, str(out), "--output", str(output)]):
                     component.main()
                 self.assertTrue((out / name).is_file())
+                with zipfile.ZipFile(out / name) as archive:
+                    self.assertIn(b"modavd-version:         1.2.3\n", archive.read("MANIFEST.txt"))
                 self.assertEqual(output.read_bytes(), f"pinned={flag}\n".encode())
                 with mock.patch.object(sys, "argv", ["component.py", "compare", bundle]):
                     if flag == "true":

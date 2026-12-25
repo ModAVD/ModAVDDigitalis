@@ -67,6 +67,8 @@ ModAVD 用的 [Digitalis](https://github.com/DigitalisX64) ARM64 转译层：让
 
 Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `engine-next/digitalis/` 的内容。管理器在开机前按 `SHA256SUMS` 核对每个文件。
 
+查看包里的 `MANIFEST.txt`，`modavd-version` 是仓库 `VERSION` 里的版本号，`modavd-patch-count` 是打包时的补丁数。测试包也有这两项，同版本的不同构建仍要比对 `SHA256SUMS`。
+
 ## 改补丁或换上游版本
 
 1. 改 `patches/` 或 `upstream.json`，开 PR。
