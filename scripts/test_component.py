@@ -44,10 +44,15 @@ class BundleTest(unittest.TestCase):
 
     def test_same_input_gives_the_same_zip(self):
         names = component.check_bundle(self.bundle)
+        version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
         for target in ("1.zip", "2.zip"):
-            component.pack(self.bundle, names, self.dir / target)
+            component.pack(self.bundle, names, self.dir / target, version)
         self.assertEqual((self.dir / "1.zip").read_bytes(), (self.dir / "2.zip").read_bytes())
         with zipfile.ZipFile(self.dir / "1.zip") as archive:
+            manifest = archive.read("MANIFEST.txt").decode("ascii").splitlines()
+            self.assertEqual(manifest, ["x", f"modavd-version:         {version}",
+                                        f"modavd-patch-count:     {len(component.patches())}"])
+            self.assertEqual((self.bundle / "MANIFEST.txt").read_bytes(), b"x")
             self.assertEqual(archive.read("SHA256SUMS"), self.sums)
             self.assertEqual(sorted(archive.namelist()), sorted([*names, *component.EXTRA, "NOTICE", "SHA256SUMS"]))
 
@@ -72,6 +77,8 @@ class BundleTest(unittest.TestCase):
                 with mock.patch.object(sys, "argv", ["component.py", "pack", bundle, str(out), "--output", str(output)]):
                     component.main()
                 self.assertTrue((out / name).is_file())
+                with zipfile.ZipFile(out / name) as archive:
+                    self.assertIn(b"modavd-version:         1.2.3\n", archive.read("MANIFEST.txt"))
                 self.assertEqual(output.read_bytes(), f"pinned={flag}\n".encode())
                 with mock.patch.object(sys, "argv", ["component.py", "compare", bundle]):
                     if flag == "true":

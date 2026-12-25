@@ -47,6 +47,8 @@ Current patches:
 
 `modavd-digitalis-<version>.zip` in a Release unpacks to the contents of `engine-next/digitalis/` in the ModAVD package. The manager checks every file against `SHA256SUMS` before a boot.
 
+In the ZIP's `MANIFEST.txt`, `modavd-version` comes from the repository's `VERSION` file and `modavd-patch-count` counts the patches at packaging time. Test builds include both fields. Compare `SHA256SUMS` to distinguish builds of the same version.
+
 ## Changing a patch or the upstream version
 
 1. Change `patches/` or `upstream.json` and open a PR.

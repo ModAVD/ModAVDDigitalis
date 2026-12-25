@@ -54,7 +54,7 @@ def compare(bundle, pinned):
         raise ValueError("The build differs from the pinned SHA256SUMS: " + (", ".join(changed) or "file order"))
 
 
-def pack(bundle, names, target):
+def pack(bundle, names, target, version):
     """The same input always gives the same ZIP."""
     entries = [("SHA256SUMS", bundle / "SHA256SUMS"), ("NOTICE", ROOT / "NOTICE")]
     entries += [(name, bundle / name) for name in EXTRA] + [(name, bundle / name) for name in names]
@@ -62,7 +62,13 @@ def pack(bundle, names, target):
         for name, path in sorted(entries):
             info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
             info.compress_type, info.create_system, info.external_attr = zipfile.ZIP_DEFLATED, 3, 0o100644 << 16
-            archive.writestr(info, path.read_bytes())
+            data = path.read_bytes()
+            if name == "MANIFEST.txt":
+                data = data.rstrip(b"\r\n") + (
+                    f"\nmodavd-version:         {version}\n"
+                    f"modavd-patch-count:     {len(patches())}\n"
+                ).encode("ascii")
+            archive.writestr(info, data)
 
 
 def read_upstream(path=ROOT / "upstream.json"):
@@ -112,7 +118,7 @@ def main():
         is_pinned = (args.bundle / "SHA256SUMS").read_bytes() == pinned
         args.out.mkdir(parents=True, exist_ok=True)
         target = args.out / f"modavd-digitalis-{version}{'' if is_pinned else '-unpinned'}.zip"
-        pack(args.bundle, names, target)
+        pack(args.bundle, names, target, version)
         if args.output:
             with args.output.open("a", encoding="ascii", newline="\n") as stream:
                 stream.write(f"pinned={'true' if is_pinned else 'false'}\n")
