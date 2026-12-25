@@ -1,2 +1,2 @@
-在 ARM64→x86-64 Vulkan 原生桥中，默认借用经完整布局、范围、类型及 pNext 检查的少量 Synchronization2 SubmitInfo2 和 Barrier2 数组；扩展、不兼容或超限时保留原有深层转换。独立修正 BIC/BICS 单元测试标志比较的符号类型。
-Borrow small, fully layout-, range-, type- and pNext-checked Synchronization2 SubmitInfo2 and Barrier2 arrays by default on the ARM64→x86-64 Vulkan native bridge. Preserve the original deep conversion for extensions, incompatible layouts, and larger inputs. Fix the BIC/BICS unit-test signedness comparison independently of runtime semantics.
+ARM64 游戏使用 Vulkan 新版同步接口（Synchronization2）时也少复制数据。
+ARM64 games using Vulkan Synchronization2 also copy less data.

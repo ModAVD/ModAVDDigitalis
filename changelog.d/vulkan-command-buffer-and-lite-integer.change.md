@@ -1,2 +1,2 @@
-ARM64→x86-64 Vulkan 原生桥仅在生成的转换确实不读取命令缓冲区继承状态时，省去无用的锁及映射表维护。Lite 在具备 BMI1 且适用时使用 ANDN 实现 BIC/BICS，并在适用的扩展加法中使用缩放 LEA；保留原有回退及标志语义。
-Remove unused command-buffer inheritance locking and map bookkeeping only when ARM64→x86-64 Vulkan generated converters do not consult that state. Improve eligible Lite BIC/BICS with BMI1 ANDN and eligible scaled extended addition with LEA, preserving existing fallback and flag semantics.
+ARM64 应用管理 Vulkan 命令缓冲区时不再多余地加锁，部分整数运算的指令更少。
+ARM64 apps skip needless locking around Vulkan command buffers, and some integer math takes fewer instructions.

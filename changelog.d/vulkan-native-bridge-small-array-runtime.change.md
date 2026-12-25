@@ -1,2 +1,2 @@
-优化经布局、范围及扩展检查的小型 Vulkan 提交、屏障和描述符数组借用、原生调用直接返回、ARM64 位运算及驻留字节写入正确性。局部真实生成描述符包装器的混合分布微基准中位耗时为 34.678→24.845 ns（下降 28.35%）；超阈值和扩展回退仍有检查开销（8 写描述符约 +11.75%，尾部 inline 扩展约 +22.74%）。这些是包装器微基准，不代表游戏帧率提升。
-Optimize checked small Vulkan submit, barrier and descriptor array borrowing, direct native returns, ARM64 bit operations, and byte-store correctness. Local generated descriptor-wrapper microbenchmark median for the mixed distribution is 34.678→24.845 ns (−28.35%); threshold/extension fallbacks retain check overhead (8 writes about +11.75%, trailing inline extension about +22.74%). These are wrapper timings, not game FPS gains.
+ARM64 游戏提交 Vulkan 命令时少复制一些数据，常用函数的调用开销更低。
+ARM64 games copy less data when submitting Vulkan work, and common function calls cost less.
