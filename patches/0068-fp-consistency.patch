@@ -1,0 +1,2287 @@
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86.json b/cpu_emulation/assembler/instructions/insn_def_x86.json
+--- a/cpu_emulation/assembler/instructions/insn_def_x86.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86.json
+@@ -2597,6 +2597,7 @@
+     },
+     {
+       "encodings": {
++        "Comisd": { "opcodes": [ "66", "0F", "2F" ] },
+         "Ucomisd": { "opcodes": [ "66", "0F", "2E" ] }
+       },
+       "args": [
+@@ -2607,6 +2608,7 @@
+     },
+     {
+       "encodings": {
++        "Comiss": { "opcodes": [ "0F", "2F" ] },
+         "Ucomiss": { "opcodes": [ "0F", "2E" ] }
+       },
+       "args": [
+diff --git a/cpu_emulation/backend/x86_64/lir_instructions.json b/cpu_emulation/backend/x86_64/lir_instructions.json
+--- a/cpu_emulation/backend/x86_64/lir_instructions.json
++++ b/cpu_emulation/backend/x86_64/lir_instructions.json
+@@ -62,6 +62,8 @@
+         "CmplRegReg",
+         "CmpqRegImm",
+         "CmpqRegReg",
++        "ComisdXRegXReg",
++        "ComissXRegXReg",
+         "Crc32cbRegReg",
+         "Crc32chRegReg",
+         "Crc32cwRegReg",
+diff --git a/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves.cc b/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves.cc
+--- a/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves.cc
++++ b/cpu_emulation/backend/x86_64/simplify_scalar_simd_moves.cc
+@@ -162,6 +162,7 @@
+     case kMachineOpVcmpordsdXRegXRegXReg:
+     case kMachineOpVcmpunordsdXRegXRegXReg:
+       return {Shape::kScalarVexOp, kDouble};
++    case kMachineOpComissXRegXReg:
+     case kMachineOpUcomissXRegXReg:
+     case kMachineOpSqrtssXRegXReg:
+     case kMachineOpCvtss2sdXRegXReg:
+@@ -171,6 +172,7 @@
+     BERBERIS_MEM_FORMS(Movss, XReg):
+     BERBERIS_MEM_FORMS(Movd, XReg):
+       return {Shape::kReadLow, kSingle};
++    case kMachineOpComisdXRegXReg:
+     case kMachineOpUcomisdXRegXReg:
+     case kMachineOpSqrtsdXRegXReg:
+     case kMachineOpRoundsdXRegXRegImm:
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -1197,7 +1197,7 @@
+   builder_.StartBasicBlock(merge_bb);
+ }
+
+-// The flags of UCOMIS{S,D} n, m for the four outcomes, and the Arm NZCV:
++// The flags of (U)COMIS{S,D} n, m for the four outcomes, and the Arm NZCV:
+ //   less        CF            N     (0x8000)
+ //   equal       ZF            Z,C   (0x4100)
+ //   greater     none          C     (0x0100)
+@@ -1208,6 +1208,10 @@
+   if (swap) {
+     std::swap(a, b);
+   }
++  if (compare.signal_nans) {
++    return compare.is_double ? std::get<0>(Gen<x86_64::ComisdXRegXReg>(a, b))
++                             : std::get<0>(Gen<x86_64::ComissXRegXReg>(a, b));
++  }
+   return compare.is_double ? std::get<0>(Gen<x86_64::UcomisdXRegXReg>(a, b))
+                            : std::get<0>(Gen<x86_64::UcomissXRegXReg>(a, b));
+ }
+@@ -1229,14 +1233,17 @@
+                             nzcv);
+ }
+
+-void HeavyOptimizerFrontend::EmitFpCompare(FpRegister n, FpRegister m, bool is_double) {
++void HeavyOptimizerFrontend::EmitFpCompare(FpRegister n,
++                                           FpRegister m,
++                                           bool is_double,
++                                           bool signal_nans) {
+   if (!success()) {
+     return;
+   }
+   // The block is not empty: it just read the operands.
+   auto& insns = builder_.bb()->insn_list();
+   auto operands = std::prev(insns.end());
+-  ScalarCompare compare{.n = n, .m = m, .is_double = is_double};
++  ScalarCompare compare{.n = n, .m = m, .is_double = is_double, .signal_nans = signal_nans};
+   EmitFpNZCV(compare);
+   compare.first = std::next(operands);
+   compare.store = std::prev(insns.end());
+@@ -1419,7 +1426,9 @@
+           }
+         } else if (auto it = readers.find(insn); it != readers.end() && state != kUnreached) {
+           *it->second = {state, bb};
+-          if (state != kOther) {
++          // Fused EQ/NE and SIMD selects use quiet comparisons. For FCMPE
++          // only count the COMIS emitted by a moved NZCV store as a repeat.
++          if (state != kOther && !compares[state].signal_nans) {
+             if (compare_bbs_[state] == bb) {
+               is_repeated_[state] = true;
+             } else {
+@@ -1711,7 +1720,9 @@
+     auto first = compare.first;
+     if (move.keep_compare) {
+       while ((*first)->opcode() != kMachineOpUcomissXRegXReg &&
+-             (*first)->opcode() != kMachineOpUcomisdXRegXReg) {
++             (*first)->opcode() != kMachineOpUcomisdXRegXReg &&
++             (*first)->opcode() != kMachineOpComissXRegXReg &&
++             (*first)->opcode() != kMachineOpComisdXRegXReg) {
+         ++first;
+       }
+       (*first++)->set_has_side_effects();
+@@ -1736,7 +1747,7 @@
+ };
+
+ // FCMP/FCMPE Sn/Dn, Sm/Dm (or #0.0). Mirrors lite_translator.h::FpCompare:
+-// load lane 0 of the operands, UCOMIS{S,D}, then store the NZCV. The reserved
++// load lane 0 of the operands, (U)COMIS{S,D}, then store the NZCV. The reserved
+ // ftype 0b10 bails to the lite tier, and so does FP16 without host F16C.
+ void HeavyOptimizerFrontend::FpCompare(const Decoder::FpCompareArgs& args) {
+   if (!success()) {
+@@ -1747,7 +1758,7 @@
+     return;
+   }
+   if (args.ftype == 0b11) {
+-    // FP16: widen both operands to FP32, then UCOMISS (mirrors lite FpCompare).
++    // FP16: widen both operands to FP32, then (U)COMISS (mirrors lite FpCompare).
+     // FCMP Hn,#0.0 compares against +0.0 (a zeroed XMM widens to +0.0f). Bails
+     // to lite/interp without host F16C.
+     if (!host_platform::kHasF16C) {
+@@ -1756,14 +1767,14 @@
+     }
+     FpRegister n = EmitWidenHalfToF32(args.rn);
+     FpRegister m = args.with_zero ? no_fp_register : EmitWidenHalfToF32(args.rm);
+-    EmitFpCompare(n, m, /*is_double=*/false);
++    EmitFpCompare(n, m, /*is_double=*/false, args.signal_nans);
+     return;
+   }
+   const bool is_double = (args.ftype == 0b01);
+
+   FpRegister n = GetVRegScalar(args.rn, is_double);
+   FpRegister m = args.with_zero ? no_fp_register : GetVRegScalar(args.rm, is_double);
+-  EmitFpCompare(n, m, is_double);
++  EmitFpCompare(n, m, is_double, args.signal_nans);
+ }
+
+ // FCCMP/FCCMPE: if `cond` holds do the FCMP compare + NZCV mapping, else write
+@@ -1805,7 +1816,7 @@
+   auto emit_compare_path = [&]() {
+     FpRegister xmm_n = is_half ? EmitWidenHalfToF32(args.rn) : GetVRegScalar(args.rn, is_double);
+     FpRegister xmm_m = is_half ? EmitWidenHalfToF32(args.rm) : GetVRegScalar(args.rm, is_double);
+-    EmitFpCompare(xmm_n, xmm_m, is_double);
++    EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
+   };
+
+   // AL/NV: always the compare path (no predicate branch).
+@@ -2028,8 +2039,7 @@
+   // would round the wrong way), then let the truncating cvtt + saturation ladder
+   // below finish. NaN/±Inf pass through: their |bits| exceed the threshold, so
+   // the addend is gated to 0 and the downstream NaN/overflow branches still fire.
+-  // Mirrors the FP32/FP64 FRINTA branchless recipe in FpDataProc1 and lite's
+-  // FCVTAS/AU path. Round into a private temp so the guest v[] slot is untouched.
++  // Mirrors lite's FCVTAS/AU path. Round into a private temp so the guest v[] slot is untouched.
+   // The magnitude compare is a signed PCMPGT on |bits(x)| (top bit cleared, so
+   // signed == unsigned).
+   if (ties_away) {
+@@ -5490,6 +5500,53 @@
+   UndefinedReturningVoid();
+ }
+
++// Like Lite's EmitFrinta. For r = nearest-even(x), change r only if
++// x - r == copysign(0.5, x). Subtract zero on equal lanes so infinities
++// do not raise invalid. The subtraction and both additions are exact.
++// Keep the ROUND even when the result is dead: it raises IOC for sNaN.
++// Other FRINTs also need the ROUND for IOC and, for FRINTX, IXC.
++void HeavyOptimizerFrontend::EmitFrinta(FpRegister input, bool is_double) {
++  MachineReg x = input.machine_reg();
++  MachineReg rounded = AllocTempSimdReg().machine_reg();
++  MachineReg sign = AllocOnesSimdReg().machine_reg();
++  MachineReg tmp = CopySimd(input).machine_reg();
++  MachineReg half;
++  if (is_double) {
++    half = AllocTempSimdReg().machine_reg();
++    GenRaw<x86_64::MovqXRegReg>(half, GetImm(uint64_t{0x3fe0000000000000}));
++    GenRaw<x86_64::PshufdXRegXRegImm>(half, half, int8_t{0x44});
++    GenRaw<x86_64::PsllqXRegImm>(sign, int8_t{63});
++    GenRaw<x86_64::RoundpdXRegXRegImm>(rounded, x, int8_t{0x08})->set_has_side_effects();
++    GenRaw<x86_64::PcmpeqqXRegXReg>(tmp, rounded);
++  } else {
++    half = EmitSplat32(0x3f000000).machine_reg();
++    GenRaw<x86_64::PslldXRegImm>(sign, int8_t{31});
++    GenRaw<x86_64::RoundpsXRegXRegImm>(rounded, x, int8_t{0x08})->set_has_side_effects();
++    GenRaw<x86_64::PcmpeqdXRegXReg>(tmp, rounded);
++  }
++  GenRaw<x86_64::PandXRegXReg>(sign, x);
++  GenRaw<x86_64::PandnXRegXReg>(tmp, rounded);
++  if (is_double) {
++    GenRaw<x86_64::SubpdXRegXReg>(x, tmp);
++    GenRaw<x86_64::PxorXRegXReg>(x, sign);
++    GenRaw<x86_64::PcmpeqqXRegXReg>(x, half);
++  } else {
++    GenRaw<x86_64::SubpsXRegXReg>(x, tmp);
++    GenRaw<x86_64::PxorXRegXReg>(x, sign);
++    GenRaw<x86_64::PcmpeqdXRegXReg>(x, half);
++  }
++  // Double the signed half or signed zero before adding it to r.
++  GenRaw<x86_64::PandXRegXReg>(x, half);
++  GenRaw<x86_64::PorXRegXReg>(x, sign);
++  if (is_double) {
++    GenRaw<x86_64::AddpdXRegXReg>(x, x);
++    GenRaw<x86_64::AddpdXRegXReg>(x, rounded);
++  } else {
++    GenRaw<x86_64::AddpsXRegXReg>(x, x);
++    GenRaw<x86_64::AddpsXRegXReg>(x, rounded);
++  }
++}
++
+ // FMOV(reg) / FABS / FNEG for FP32 (ftype=00) and FP64 (ftype=01). These are
+ // pure bit operations: copy (FMOV), sign-bit clear (FABS), sign-bit flip
+ // (FNEG). Everything stays in the XMM domain — read the scalar into an XMM,
+@@ -5546,34 +5603,16 @@
+       }
+       return;
+     }
+-    if (args.opcode == 0b001100) {
+-      // FRINTA Hd,Hn (ties-away). Every FP16 magnitude is < 2^23, so — unlike the
+-      // FP32/FP64 path — no magnitude gate is needed: add copysign(0.5f,x), then
+-      // truncate. NaN/Inf pass through (add-to-NaN=NaN, trunc(Inf)=Inf). Mirrors
+-      // the lite half FRINTA (no gate).
+-      FpRegister w = EmitWidenHalfToF32(args.rn);   // [f32,+0,+0,+0]
+-      FpRegister signbit = AllocTempSimdReg();
+-      GenRaw<x86_64::MovdXRegReg>(signbit.machine_reg(), GetImm(uint64_t{0x80000000u}));
+-      FpRegister addend = AllocTempSimdReg();
+-      GenRaw<x86_64::MovdqaXRegXReg>(addend.machine_reg(), w.machine_reg());
+-      GenRaw<x86_64::PandXRegXReg>(addend.machine_reg(), signbit.machine_reg());  // sign of x
+-      FpRegister halfc = AllocTempSimdReg();
+-      GenRaw<x86_64::MovdXRegReg>(halfc.machine_reg(), GetImm(uint64_t{0x3EFFFFFFu}));  // pred(0.5f): 0.5 rounds 0.4999.. up
+-      GenRaw<x86_64::PorXRegXReg>(addend.machine_reg(), halfc.machine_reg());  // copysign(0.5,x)
+-      GenRaw<x86_64::AddssXRegXReg>(w.machine_reg(), addend.machine_reg());
+-      GenRaw<x86_64::RoundpsXRegXRegImm>(w.machine_reg(), w.machine_reg(), int8_t{0x03});
+-      EmitNarrowF32ToHalfAndStore(args.rd, w);
+-      return;
+-    }
+-    // FSQRT / FRINT{N,P,M,Z,X,I} Hd,Hn.
++    // FSQRT / FRINT{N,P,M,Z,A,X,I} Hd,Hn.
+     int8_t round_imm = 0;
+     bool is_sqrt = false;
+     switch (args.opcode) {
+       case 0b000011: is_sqrt = true; break;         // FSQRT
+-      case 0b001000: round_imm = int8_t{0x00}; break;  // FRINTN
+-      case 0b001001: round_imm = int8_t{0x02}; break;  // FRINTP
+-      case 0b001010: round_imm = int8_t{0x01}; break;  // FRINTM
+-      case 0b001011: round_imm = int8_t{0x03}; break;  // FRINTZ
++      case 0b001100: break;                           // FRINTA
++      case 0b001000: round_imm = int8_t{0x08}; break;  // FRINTN
++      case 0b001001: round_imm = int8_t{0x0A}; break;  // FRINTP
++      case 0b001010: round_imm = int8_t{0x09}; break;  // FRINTM
++      case 0b001011: round_imm = int8_t{0x0B}; break;  // FRINTZ
+       case 0b001110: round_imm = int8_t{0x04}; break;  // FRINTX
+       case 0b001111: round_imm = int8_t{0x0C}; break;  // FRINTI
+       default:
+@@ -5583,8 +5622,11 @@
+     FpRegister w = EmitWidenHalfToF32(args.rn);  // [f32,+0,+0,+0]
+     if (is_sqrt) {
+       GenRaw<x86_64::SqrtssXRegXReg>(w.machine_reg(), w.machine_reg());  // scalar; upper +0.0
++    } else if (args.opcode == 0b001100) {
++      EmitFrinta(w, /*is_double=*/false);
+     } else {
+-      GenRaw<x86_64::RoundpsXRegXRegImm>(w.machine_reg(), w.machine_reg(), round_imm);
++      GenRaw<x86_64::RoundpsXRegXRegImm>(w.machine_reg(), w.machine_reg(), round_imm)
++          ->set_has_side_effects();
+     }
+     EmitNarrowF32ToHalfAndStore(args.rd, w);
+     return;
+@@ -5737,98 +5779,39 @@
+     return;
+   }
+
+-  // FRINT{N,M,P,Z,X,I} (round float to integral float): a single ROUNDSD (D)
+-  // / ROUNDPS-on-lane-0 (S — the backend has no scalar ROUNDSS, but SetVReg
+-  // Scalar commits only lane 0 so the packed round is safe) with the matching
+-  // rounding-mode immediate. FRINT keeps its result in the FP register, so —
+-  // unlike the FCVT* integer converts — there is no saturation fix-up; one
+-  // ROUND handles every finite/NaN/±Inf/signed-zero value. FRINTA (ties-to-
+-  // away, 0b001100) has no native ROUND* imm; it is handled just below via the
+-  // copysign(0.5)+truncate sequence with a magnitude gate. Mirrors
+-  // lite_translator.h::FpDataProc1's FP32/FP64 FRINT switch (FRINTN->0x00,
+-  // FRINTP->0x02, FRINTM->0x01, FRINTZ->0x03, FRINTX->0x04, FRINTI->0x0C).
++  // ROUND bit 3 suppresses inexact. Only FRINTX leaves it clear.
+   {
+     int8_t round_imm = 0;
+     bool is_frint = true;
+     switch (args.opcode) {
+-      case 0b001000: round_imm = int8_t{0x00}; break;  // FRINTN (nearest-even)
+-      case 0b001001: round_imm = int8_t{0x02}; break;  // FRINTP (toward +inf)
+-      case 0b001010: round_imm = int8_t{0x01}; break;  // FRINTM (toward -inf)
+-      case 0b001011: round_imm = int8_t{0x03}; break;  // FRINTZ (toward zero)
++      case 0b001100: break;                            // FRINTA
++      case 0b001000: round_imm = int8_t{0x08}; break;  // FRINTN (nearest-even)
++      case 0b001001: round_imm = int8_t{0x0A}; break;  // FRINTP (toward +inf)
++      case 0b001010: round_imm = int8_t{0x09}; break;  // FRINTM (toward -inf)
++      case 0b001011: round_imm = int8_t{0x0B}; break;  // FRINTZ (toward zero)
+       case 0b001110: round_imm = int8_t{0x04}; break;  // FRINTX (FPCR.RMode)
+       case 0b001111: round_imm = int8_t{0x0C}; break;  // FRINTI (SAE+FPCR.RMode)
+       default: is_frint = false; break;
+     }
+     if (is_frint) {
+       FpRegister val = GetVRegScalar(args.rn, is_double);
+-      if (is_double) {
+-        GenRaw<x86_64::RoundsdXRegXRegImm>(val.machine_reg(), val.machine_reg(), round_imm);
++      MachineReg x = val.machine_reg();
++      // GetVRegScalar reads 64 bits even for S. Do not round an unrelated
++      // lane (it may be a signaling NaN or raise inexact).
++      if (!is_double) GenRaw<x86_64::PshufdXRegXRegImm>(x, x, int8_t{0});
++      if (args.opcode == 0b001100) {
++        if (is_double) GenRaw<x86_64::PshufdXRegXRegImm>(x, x, int8_t{0x44});
++        EmitFrinta(val, is_double);
++      } else if (is_double) {
++        GenRaw<x86_64::RoundsdXRegXRegImm>(x, x, round_imm)->set_has_side_effects();
+       } else {
+-        GenRaw<x86_64::RoundpsXRegXRegImm>(val.machine_reg(), val.machine_reg(), round_imm);
++        GenRaw<x86_64::RoundpsXRegXRegImm>(x, x, round_imm)->set_has_side_effects();
+       }
+       SetVRegScalar(args.rd, val, is_double);
+       return;
+     }
+   }
+
+-  // FRINTA Sd/Dd, Sn/Dn (round to nearest, ties away from zero, opcode
+-  // 0b001100): x86 has no ROUND* immediate for ties-away, so mirror
+-  // lite_translator.h::FpDataProc1's copysign(0.5)+truncate trick, using the
+-  // branchless SIMD magnitude gate from the FCVTAS/FCVTAU ties-away path in
+-  // frontend.cc. Add copysign(0.5, x) then truncate toward zero (ROUND imm
+-  // 0x03), gating the addend to 0 where |x| >= 2^23 (FP32) / 2^52 (FP64): at
+-  // that magnitude x is already an integer and a 0.5 addend would round the
+-  // wrong way. NaN/±Inf bits also exceed the threshold, so the addend is gated
+-  // off and ROUND-toward-zero preserves them per the Intel SDM. The magnitude
+-  // compare is a signed PCMPGT on |bits(x)| (top bit cleared, so signed ==
+-  // unsigned). sign/absx use AllocZeroedSimdReg because they are self-PCMPEQ
+-  // targets (a fresh AllocTempSimdReg vreg would trip the lifetime use-before-
+-  // def CHECK).
+-  if (args.opcode == 0b001100) {
+-    FpRegister val = GetVRegScalar(args.rn, is_double);
+-    FpRegister sign = AllocZeroedSimdReg();
+-    FpRegister absx = AllocZeroedSimdReg();
+-    FpRegister half = AllocTempSimdReg();
+-    FpRegister thresh = AllocTempSimdReg();
+-    if (is_double) {
+-      // addend = copysign(0.5d, x) = (x & sign_bit) | bits(0.5d).
+-      GenRaw<x86_64::PcmpeqdXRegXReg>(sign.machine_reg(), sign.machine_reg());
+-      GenRaw<x86_64::PsllqXRegImm>(sign.machine_reg(), int8_t{63});  // 0x8000...0
+-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), val.machine_reg());
+-      GenRaw<x86_64::MovqXRegReg>(half.machine_reg(),
+-                                  GetImm(uint64_t{0x3FDFFFFFFFFFFFFF}));  // pred(0.5d): 0.5 rounds 0.4999.. up
+-      GenRaw<x86_64::PorXRegXReg>(sign.machine_reg(), half.machine_reg());
+-      // gate = (|x| < 2^52) ? all-ones : 0, via thresh > |x|.
+-      GenRaw<x86_64::PcmpeqdXRegXReg>(absx.machine_reg(), absx.machine_reg());
+-      GenRaw<x86_64::PsrlqXRegImm>(absx.machine_reg(), int8_t{1});  // 0x7FFF...F
+-      GenRaw<x86_64::PandXRegXReg>(absx.machine_reg(), val.machine_reg());
+-      GenRaw<x86_64::MovqXRegReg>(thresh.machine_reg(),
+-                                  GetImm(uint64_t{0x4330000000000000}));  // 2^52
+-      GenRaw<x86_64::PcmpgtqXRegXReg>(thresh.machine_reg(), absx.machine_reg());
+-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), thresh.machine_reg());
+-      GenRaw<x86_64::AddpdXRegXReg>(val.machine_reg(), sign.machine_reg());
+-      GenRaw<x86_64::RoundsdXRegXRegImm>(val.machine_reg(), val.machine_reg(), int8_t{0x03});
+-    } else {
+-      // addend = copysign(0.5f, x) = (x & sign_bit) | bits(0.5f).
+-      GenRaw<x86_64::PcmpeqdXRegXReg>(sign.machine_reg(), sign.machine_reg());
+-      GenRaw<x86_64::PslldXRegImm>(sign.machine_reg(), int8_t{31});  // 0x80000000
+-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), val.machine_reg());
+-      GenRaw<x86_64::MovdXRegReg>(half.machine_reg(), GetImm(uint64_t{0x3EFFFFFF}));  // pred(0.5f): 0.5 rounds 0.4999.. up
+-      GenRaw<x86_64::PorXRegXReg>(sign.machine_reg(), half.machine_reg());
+-      // gate = (|x| < 2^23) ? all-ones : 0, via thresh > |x|.
+-      GenRaw<x86_64::PcmpeqdXRegXReg>(absx.machine_reg(), absx.machine_reg());
+-      GenRaw<x86_64::PsrldXRegImm>(absx.machine_reg(), int8_t{1});  // 0x7FFFFFFF
+-      GenRaw<x86_64::PandXRegXReg>(absx.machine_reg(), val.machine_reg());
+-      GenRaw<x86_64::MovdXRegReg>(thresh.machine_reg(), GetImm(uint64_t{0x4B000000}));  // 2^23
+-      GenRaw<x86_64::PcmpgtdXRegXReg>(thresh.machine_reg(), absx.machine_reg());
+-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), thresh.machine_reg());
+-      GenRaw<x86_64::AddpsXRegXReg>(val.machine_reg(), sign.machine_reg());
+-      GenRaw<x86_64::RoundpsXRegXRegImm>(val.machine_reg(), val.machine_reg(), int8_t{0x03});
+-    }
+-    SetVRegScalar(args.rd, val, is_double);
+-    return;
+-  }
+-
+   // FMOV / FABS / FNEG only. Anything else bails.
+   if (args.opcode != 0b000000 && args.opcode != 0b000001 && args.opcode != 0b000010) {
+     UndefinedReturningVoid();
+@@ -12306,128 +12289,50 @@
+       return;
+     }
+
+-    // FRINTN / FRINTM / FRINTP / FRINTZ / FRINTX / FRINTI V Vd.<T>, Vn.<T>
+-    // (FP32 .2S/.4S) — round floating-point to integral floating-point with a
+-    // fixed rounding mode. The result stays in FP, so unlike the FCVT*
+-    // converts there is no int saturation fix-up: a single SSE4.1 ROUNDPS
+-    // with the matching imm handles every finite/NaN/Inf/signed-zero lane.
+-    // Branchless mirror of the validated lite lowering
+-    // (lite_translator.h::AdvSimdTwoRegMisc kFrintnV.. path):
+-    //   FRINTN -> imm=0x00 (nearest-even), FRINTM -> 0x01 (toward -inf),
+-    //   FRINTP -> 0x02 (toward +inf), FRINTZ -> 0x03 (toward zero),
+-    //   FRINTX/FRINTI -> 0x04 (use MXCSR; default RNE matches ARM's FPCR).
+-    // FP64 .2D is the same with ROUNDPD.
++    // Only FRINTX reports inexact. FRINTI also uses MXCSR.RC.
++    case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV:
+     case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
+     case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV:
+     case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV:
+     case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV:
+     case Decoder::AdvSimdTwoRegMiscOpcode::kFrintxV:
+     case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV: {
++      using Op = Decoder::AdvSimdTwoRegMiscOpcode;
+       int8_t round_imm;
+       switch (args.opcode) {
+-        case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV: round_imm = int8_t{0x00}; break;
+-        case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV: round_imm = int8_t{0x01}; break;
+-        case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV: round_imm = int8_t{0x02}; break;
+-        case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV: round_imm = int8_t{0x03}; break;
+-        // FRINTX / FRINTI follow the current FPCR rounding mode; treat MXCSR
+-        // (default RNE) as the canonical mode via the ROUND* "use MXCSR" bit.
+-        default: round_imm = int8_t{0x04}; break;
+-      }
++        case Op::kFrintnV: round_imm = 0x08; break;
++        case Op::kFrintmV: round_imm = 0x09; break;
++        case Op::kFrintpV: round_imm = 0x0A; break;
++        case Op::kFrintzV: round_imm = 0x0B; break;
++        case Op::kFrintxV: round_imm = 0x04; break;
++        default: round_imm = 0x0C; break;  // FRINTI (unused for FRINTA)
++      }
++      auto round = [&](FpRegister value, bool is_double) {
++        MachineReg x = value.machine_reg();
++        if (args.opcode == Op::kFrintaV) {
++          EmitFrinta(value, is_double);
++        } else if (is_double) {
++          GenRaw<x86_64::RoundpdXRegXRegImm>(x, x, round_imm)->set_has_side_effects();
++        } else {
++          GenRaw<x86_64::RoundpsXRegXRegImm>(x, x, round_imm)->set_has_side_effects();
++        }
++      };
+       if (args.is_fp16) {
+-        // FP16 .4H/.8H FRINT* via F16C round-trip + ROUNDPS imm. Exact for FP16: an
+-        // exact-FP16 input widened to FP32 is unchanged; ROUNDPS to integral gives an
+-        // integer that is representable back in FP16 (values >=2048 are already integral,
+-        // integers <2048 are representable), so the narrow is lossless. Mirrors lite.
+         if (!host_platform::kHasF16C) { UndefinedReturningVoid(); return; }
+         FpRegister lo = no_fp_register, hi = no_fp_register;
+         EmitWidenHalfVec(vn_off, args.q, &lo, &hi);
+-        GenRaw<x86_64::RoundpsXRegXRegImm>(lo.machine_reg(), lo.machine_reg(), round_imm);
+-        if (args.q)
+-          GenRaw<x86_64::RoundpsXRegXRegImm>(hi.machine_reg(), hi.machine_reg(), round_imm);
++        round(lo, false);
++        if (args.q) round(hi, false);
+         EmitNarrowHalfVecAndStore(args.rd, lo, hi, args.q);
+         return;
+       }
+       FpRegister xn = AllocTempSimdReg();
+       builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+-      if ((args.size & 1) == 1) {
+-        GenRaw<x86_64::RoundpdXRegXRegImm>(xn.machine_reg(), xn.machine_reg(), round_imm);
+-      } else {
+-        GenRaw<x86_64::RoundpsXRegXRegImm>(xn.machine_reg(), xn.machine_reg(), round_imm);
+-      }
+-      SetVRegFull(args.rd, xn, args.q);
+-      return;
+-    }
+-
+-    // FRINTA V Vd.<T>, Vn.<T> (FP32 .2S/.4S) — round float to integral float,
+-    // ties away from zero. x86 has no ROUNDPS immediate for ties-away, so
+-    // mirror the validated lite vector lowering
+-    // (lite_translator.h::AdvSimdTwoRegMisc kFrintaV FP32 path): per lane add
+-    // copysign(0.5, x) then ROUNDPS toward zero (imm 0x03), gating the addend
+-    // to 0 where |x| >= 2^23 (already an integer, where a 0.5 addend would
+-    // round the wrong way; NaN/±Inf bits also exceed the threshold, so their
+-    // addend is gated off and ROUND-toward-zero preserves them per the Intel
+-    // SDM). The magnitude compare is a signed PCMPGTD on |bits(x)| (top bit
+-    // cleared, so signed == unsigned). Unlike the scalar FRINTA the 0.5 and
+-    // threshold constants must be broadcast across all 4 lanes (PSHUFD imm
+-    // 0x00). sign/absx use AllocZeroedSimdReg (self-PCMPEQ targets). FP64 .2D
+-    // needs PCMPGTQ + ROUNDPD (ROUNDPD not allowlisted in the heavy backend)
+-    // and FP16 needs the F16C round-trip, so both bail to lite→interp,
+-    // matching the sibling FRINT V and FCVTA V handlers.
+-    case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV: {
+-      if (args.is_fp16) {
+-        // FP16 .4H/.8H FRINTA (ties away) via F16C round-trip: per lane add
+-        // copysign(0.5f, x) then ROUNDPS toward zero (imm 0x03). Unlike the FP32 path,
+-        // no |x|>=2^23 magnitude gate is needed: every FP16 magnitude is exactly
+-        // representable in FP32 and either <2^11 (0.5 nudge exact) or already integral
+-        // (nudge is a no-op, 0.5 < ulp). NaN/Inf survive add+trunc. Mirrors lite's FRINTA.
+-        if (!host_platform::kHasF16C) { UndefinedReturningVoid(); return; }
+-        FpRegister lo = no_fp_register, hi = no_fp_register;
+-        EmitWidenHalfVec(vn_off, args.q, &lo, &hi);
+-        FpRegister smask = AllocOnesSimdReg();
+-        GenRaw<x86_64::PslldXRegImm>(smask.machine_reg(), int8_t{31});  // 0x80000000/dword
+-        FpRegister half = AllocTempSimdReg();
+-        GenRaw<x86_64::MovdXRegReg>(half.machine_reg(), GetImm(uint64_t{0x3EFFFFFF}));  // pred(0.5f): 0.5 rounds 0.4999.. up
+-        GenRaw<x86_64::PshufdXRegXRegImm>(half.machine_reg(), half.machine_reg(), int8_t{0x00});
+-        auto rinta = [&](FpRegister x) {
+-          FpRegister t = AllocTempSimdReg();
+-          GenRaw<x86_64::MovdqaXRegXReg>(t.machine_reg(), x.machine_reg());
+-          GenRaw<x86_64::PandXRegXReg>(t.machine_reg(), smask.machine_reg());  // sign(x)
+-          GenRaw<x86_64::PorXRegXReg>(t.machine_reg(), half.machine_reg());    // copysign(0.5,x)
+-          GenRaw<x86_64::AddpsXRegXReg>(x.machine_reg(), t.machine_reg());
+-          GenRaw<x86_64::RoundpsXRegXRegImm>(x.machine_reg(), x.machine_reg(), int8_t{0x03});
+-        };
+-        rinta(lo);
+-        if (args.q) rinta(hi);
+-        EmitNarrowHalfVecAndStore(args.rd, lo, hi, args.q);
+-        return;
+-      }
+-      if ((args.size & 1) == 1) {  // .2D needs PCMPGTQ+ROUNDPD -> bail
+-        UndefinedReturningVoid();
+-        return;
++      if (!args.q) {
++        // Duplicate the active lanes before any floating-point operation.
++        GenRaw<x86_64::PshufdXRegXRegImm>(xn.machine_reg(), xn.machine_reg(), int8_t{0x44});
+       }
+-      FpRegister xn = AllocTempSimdReg();
+-      FpRegister sign = AllocZeroedSimdReg();
+-      FpRegister absx = AllocZeroedSimdReg();
+-      FpRegister half = AllocTempSimdReg();
+-      FpRegister thresh = AllocTempSimdReg();
+-      builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+-      // addend = copysign(0.5f, x) = (x & 0x80000000) | 0.5f, per lane.
+-      GenRaw<x86_64::PcmpeqdXRegXReg>(sign.machine_reg(), sign.machine_reg());
+-      GenRaw<x86_64::PslldXRegImm>(sign.machine_reg(), int8_t{31});  // 0x80000000
+-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), xn.machine_reg());
+-      GenRaw<x86_64::MovdXRegReg>(half.machine_reg(), GetImm(uint64_t{0x3EFFFFFF}));  // pred(0.5f): 0.5 rounds 0.4999.. up
+-      GenRaw<x86_64::PshufdXRegXRegImm>(half.machine_reg(), half.machine_reg(), int8_t{0x00});
+-      GenRaw<x86_64::PorXRegXReg>(sign.machine_reg(), half.machine_reg());
+-      // gate = (|x| < 2^23) ? all-ones : 0, via thresh > |x| (signed PCMPGTD).
+-      GenRaw<x86_64::PcmpeqdXRegXReg>(absx.machine_reg(), absx.machine_reg());
+-      GenRaw<x86_64::PsrldXRegImm>(absx.machine_reg(), int8_t{1});  // 0x7FFFFFFF
+-      GenRaw<x86_64::PandXRegXReg>(absx.machine_reg(), xn.machine_reg());
+-      GenRaw<x86_64::MovdXRegReg>(thresh.machine_reg(), GetImm(uint64_t{0x4B000000}));  // 2^23
+-      GenRaw<x86_64::PshufdXRegXRegImm>(thresh.machine_reg(), thresh.machine_reg(), int8_t{0x00});
+-      GenRaw<x86_64::PcmpgtdXRegXReg>(thresh.machine_reg(), absx.machine_reg());
+-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), thresh.machine_reg());
+-      GenRaw<x86_64::AddpsXRegXReg>(xn.machine_reg(), sign.machine_reg());
+-      GenRaw<x86_64::RoundpsXRegXRegImm>(xn.machine_reg(), xn.machine_reg(), int8_t{0x03});
++      round(xn, args.size & 1);
+       SetVRegFull(args.rd, xn, args.q);
+       return;
+     }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -497,20 +497,12 @@
+   void FpDataProc2(const Decoder::FpDataProc2Args& args);
+   void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args);
+
+-  // FCMP/FCMPE Sn/Dn, Sm/Dm (or #0.0): compare and set NZCV. Lowers to x86
+-  // UCOMIS{S,D} (now allowlisted as UcomiseXRegXReg) followed by the FP-specific
+-  // EFLAGS->ARM-NZCV mapping (EmitFpNZCV). Finalize lets the readers of the NZCV
+-  // compare the operands themselves (FpCompareFuser).
+-  // FP16 (ftype 0b11, would need F16C widening ops not in the backend gen
+-  // inputs) and the reserved ftype 0b10 bail to the lite tier.
++  // FCMP/FCMPE: compare and set NZCV. Only FCMPE signals on a quiet NaN.
++  // Finalize lets readers compare the operands themselves (FpCompareFuser).
+   void FpCompare(const Decoder::FpCompareArgs& args);
+
+   // FCCMP/FCCMPE: if `cond` holds, perform the FCMP compare + NZCV mapping;
+-  // otherwise write the 4-bit nzcv immediate straight to cpu.flags. Mirrors
+-  // lite_translator.h::FpConditionalCompare; defined in the .cc (then/else/merge
+-  // basic blocks, same shape as ConditionalCompare). The signal_nans (FCCMPE)
+-  // bit does not change the architectural NZCV output — UCOMIS already signals
+-  // on SNaN — so it is ignored, matching lite.
++  // otherwise write the 4-bit nzcv immediate without raising exceptions.
+   void FpConditionalCompare(const Decoder::FpConditionalCompareArgs& args);
+
+   // SCVTF/UCVTF Sd/Dd, Wn/Xn (unscaled, rmode == 00): convert a signed/unsigned
+@@ -1241,6 +1233,7 @@
+     FpRegister n;
+     FpRegister m;  // no_fp_register: compare with +0.0
+     bool is_double;
++    bool signal_nans;
+     // The instructions that compute NZCV and store it to cpu.flags.
+     MachineInsnList::iterator first;
+     MachineInsnList::iterator store;
+@@ -1249,11 +1242,11 @@
+     return compare.m.machine_reg() == no_fp_register.machine_reg() ? AllocZeroedSimdReg()
+                                                                    : compare.m;
+   }
+-  // Emits UCOMIS{S,D} of `compare` with its operands swapped or not.
++  // Emits (U)COMIS{S,D} of `compare` with its operands swapped or not.
+   Register EmitFpHostCompare(const ScalarCompare& compare, bool swap);
+   // Computes the NZCV of `compare` and stores it to cpu.flags, without branches.
+   void EmitFpNZCV(const ScalarCompare& compare);
+-  void EmitFpCompare(FpRegister n, FpRegister m, bool is_double);
++  void EmitFpCompare(FpRegister n, FpRegister m, bool is_double, bool signal_nans);
+   // Lets B.cond, CSEL and FCSEL compare FP operands themselves, and leaves the
+   // NZCV store to the places that read cpu.flags (defined in the .cc).
+   struct FpCompareFuser;
+@@ -1322,6 +1315,7 @@
+   // Conversions of four 32-bit lanes.
+   [[nodiscard]] FpRegister GetVRegVector(uint8_t reg, bool q);
+   [[nodiscard]] FpRegister EmitSplat32(uint32_t bits);
++  void EmitFrinta(FpRegister x, bool is_double);
+   [[nodiscard]] FpRegister EmitFcvtzsLanes(FpRegister x);
+   [[nodiscard]] FpRegister EmitFcvtzuLanes(FpRegister x);
+   [[nodiscard]] FpRegister EmitUcvtfLanes(FpRegister x);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
+--- a/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
+@@ -48,6 +48,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/lite_translator/lite_translate_region.h"
+ #include "berberis/runtime_primitives/platform.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/test_utils/scoped_exec_region.h"
+@@ -480,6 +481,24 @@
+     return true;
+   }
+
++  // Run a straight-line program with the same inputs and MXCSR mode as RunCase.
++  bool RunLite(const Program& p) {
++    const GuestAddr start = ToGuestAddr(p.code.data());
++    const GuestAddr end = start + p.code.size() * 4;
++    MachineCode machine_code;
++    auto [ok, stop] = TryLiteTranslateRegion(
++        start, &machine_code, LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
++    if (!ok || stop != end) return false;
++    ScopedExecRegion lite(&machine_code);
++    Start(start);
++    const uint32_t mxcsr = _mm_getcsr();
++    _mm_setcsr(mxcsr & ~kExceptionFlags);
++    TestingRunGeneratedCode(&state_, lite.get(), end);
++    lite_fpsr_ = GetFpsr();
++    _mm_setcsr(mxcsr);
++    return state_.cpu.insn_addr == end;
++  }
++
+   // Runs p, just translated, from init_ and compares. Returns false if there
+   // was nothing to compare.
+   bool RunCase(const Program& p, Exit exit, Corpus corpus) {
+@@ -551,6 +570,24 @@
+     return true;
+   }
+
++  // Compare all three tiers against an independent result, including the
++  // sticky flags. RunCase also checks the interpreter's full register file.
++  void CheckFpResult(const Program& p, __uint128_t expected, uint32_t flags, uint32_t mode) {
++    const uint32_t saved = _mm_getcsr();
++    _mm_setcsr(_MM_MASK_MASK | mode);
++    const bool heavy = RunCase(p, Exit::kEnd, Corpus::kSpecialValues);
++    const auto result = state_.cpu.v[0];
++    const bool lite = RunLite(p);
++    _mm_setcsr(saved);
++    ASSERT_TRUE(heavy);
++    ASSERT_TRUE(lite);
++    EXPECT_EQ(result, expected);
++    EXPECT_EQ(state_.cpu.v[0], expected);
++    EXPECT_EQ(interp_fpsr_, flags);
++    EXPECT_EQ(heavy_fpsr_, flags);
++    EXPECT_EQ(lite_fpsr_, flags);
++  }
++
+   // Interprets p from an exit to its end, with no more faults.
+   Snapshot Resume(const Program& p, const Snapshot& from) {
+     Start(from.cpu.insn_addr);
+@@ -589,6 +626,7 @@
+   uint32_t num_v_ = 0;
+   // Cumulative exception flags of the last case.
+   uint32_t interp_fpsr_ = 0;
++  uint32_t lite_fpsr_ = 0;
+   uint32_t heavy_fpsr_ = 0;
+   bool allow_interpret_exit_ = false;
+   int declined_ = 0;
+@@ -659,6 +697,68 @@
+   EXPECT_EQ(compared, 2 * 3 * 5 * 14 * 100);
+ }
+
++TEST_F(Arm64HeavyScalarFpLoopFuzz, NaNExceptionsOfScalarCompares) {
++  struct Format {
++    uint32_t type;
++    uint64_t quiet;
++    uint64_t signaling;
++  };
++  constexpr Format kFormats[] = {
++      {0, 0x7fc00000, 0x7f800001},
++      {1, 0x7ff8000000000000, 0x7ff0000000000001},
++      {3, 0x7e00, 0x7c01},
++  };
++  init_.memory.assign(kPage, 0);
++  for (auto [type, quiet, signaling] : kFormats) {
++    if (type == 3 && !host_platform::kHasF16C) continue;
++    auto check = [&](uint32_t insn, uint64_t n, uint64_t m, bool eq, uint16_t nzcv, uint32_t ioc) {
++      Program p;
++      p.Add(insn | type << 22);
++      SCOPED_TRACE(::testing::Message() << std::hex << p.code[0] << " " << n << " " << m);
++      init_.cpu = {};
++      init_.cpu.v[0] = n;
++      init_.cpu.v[1] = m;
++      init_.cpu.flags = eq ? CPUState::kFlagZero : 0;
++      init_.cpu.emulated_fpsr = 2;  // Keep a previous divide-by-zero flag.
++      ASSERT_TRUE(Translate(p));
++      ASSERT_TRUE(RunCase(p, Exit::kEnd, Corpus::kSpecialValues));
++      EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, nzcv);
++      EXPECT_EQ(interp_fpsr_, 2u | ioc);
++      EXPECT_EQ(heavy_fpsr_, 2u | ioc);
++      ASSERT_TRUE(RunLite(p));
++      EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, nzcv);
++      EXPECT_EQ(lite_fpsr_, 2u | ioc);
++    };
++    check(0x1E212000, quiet, 0, false, kFlagsFpUnordered, 0);           // fcmp
++    check(0x1E212000, quiet, signaling, false, kFlagsFpUnordered, 1);
++    check(0x1E212010, quiet, 0, false, kFlagsFpUnordered, 1);           // fcmpe
++    check(0x1E212010, 0, 0, false, kFlagsFpEqual, 0);
++    check(0x1E202018, quiet, 0, false, kFlagsFpUnordered, 1);           // fcmpe #0.0
++    check(0x1E210408, 0, quiet, true, kFlagsFpUnordered, 0);            // fccmp #8, eq
++    check(0x1E210418, 0, quiet, true, kFlagsFpUnordered, 1);            // fccmpe #8, eq
++    check(0x1E210418, quiet, signaling, false, CPUState::kFlagNegative, 0);
++  }
++}
++
++// An EQ branch or SIMD select may repeat the comparison with a quiet
++// instruction. The following CMP overwrites NZCV before the region exit.
++TEST_F(Arm64HeavyScalarFpLoopFuzz, FusedCompareStillSignalsOnQuietNaN) {
++  init_.memory.assign(kPage, 0);
++  init_.cpu = {};
++  init_.cpu.v[0] = 0x7fc00000;
++  init_.cpu.v[3] = 0x3f800000;
++  for (uint32_t reader : {0x54000040u, 0x9A830044u, 0x1E230C44u}) {  // b.eq .+8, csel, fcsel
++    Program p;
++    p.Add(0x1E202018);  // fcmpe s0, #0.0
++    p.Add(reader);
++    p.Add(0x910004A5);  // add x5, x5, #1
++    p.Add(0xEB02003F);  // cmp x1, x2
++    ASSERT_TRUE(Translate(p));
++    ASSERT_TRUE(RunCase(p, Exit::kEnd, Corpus::kSpecialValues));
++    EXPECT_EQ(heavy_fpsr_, kFpsrIoc);
++  }
++}
++
+ // A comparison raises Invalid Operation also on a path where nothing reads its result.
+ TEST_F(Arm64HeavyScalarFpLoopFuzz, InvalidOperationOfAnUnreadCompare) {
+   Program unread;
+@@ -680,6 +780,119 @@
+   }
+ }
+
++// Exact products just below 1 or 2 after addition. Android 17 libm can
++// return the power of two instead of its predecessor.
++TEST_F(Arm64HeavyScalarFpLoopFuzz, DoubleFmaAtBinadeBoundary) {
++  if (!host_platform::kHasFMA || !host_platform::kHasAVX) GTEST_SKIP();
++  constexpr struct {
++    uint64_t n, m, addend;
++  } cases[] = {
++      {0x40e4efa41f6e3378, 0xbb9c39f7288f311e, 0x3ff0000000000000},
++      {0x4196ea17b35accec, 0xbaf9f26197f8c275, 0x4000000000000000},
++      {0x3e2c5ded5b0adf66, 0xbe5ca4aebe57d358, 0x3ff0000000000000},
++  };
++  auto both = [](uint64_t x) { return (static_cast<__uint128_t>(x) << 64) | x; };
++  init_ = {};
++  init_.memory.assign(kPage, 0);
++  // FMADD D0,D1,D2,D0, FMLA D0,D1,V2.D[0], FMLA V0.2D,V1.2D,V2.D[0],
++  // FMLA V0.2D,V1.2D,V2.2D, FRECPS D0,D1,D2.
++  for (uint32_t op : {0x1f420020, 0x5fc21020, 0x4fc21020, 0x4e62cc20, 0x5e62fc20}) {
++    SCOPED_TRACE(op);
++    Program p;
++    p.Add(op);
++    ASSERT_TRUE(Translate(p));
++    const bool step = op == 0x5e62fc20;
++    const bool vector = op == 0x4fc21020 || op == 0x4e62cc20;
++    for (auto [n, m, a] : cases) {
++      if (step && a != 0x4000000000000000) continue;
++      init_.cpu.v[0] = both(a);
++      init_.cpu.v[1] = both(n);
++      init_.cpu.v[2] = both(step ? m ^ (uint64_t{1} << 63) : m);
++      CheckFpResult(p, vector ? both(a - 1) : a - 1, 1u << 4, _MM_ROUND_NEAREST);
++    }
++  }
++}
++
++TEST_F(Arm64HeavyScalarFpLoopFuzz, FrintResultsAndInexact) {
++  // 2.5 in S1 or both lanes of V1.2S, signaling NaNs in every unused lane.
++  constexpr struct {
++    uint32_t scalar, vector, expected;
++  } cases[] = {
++      {0x1e244020, 0x0e218820, 0x40000000},  // FRINTN
++      {0x1e24c020, 0x0ea18820, 0x40400000},  // FRINTP
++      {0x1e254020, 0x0e219820, 0x40000000},  // FRINTM
++      {0x1e25c020, 0x0ea19820, 0x40000000},  // FRINTZ
++      {0x1e264020, 0x2e218820, 0x40400000},  // FRINTA
++      {0x1e274020, 0x2e219820, 0x40400000},  // FRINTX with FPCR.RMode = RP
++      {0x1e27c020, 0x2ea19820, 0x40400000},  // FRINTI with FPCR.RMode = RP
++  };
++  init_ = {};
++  init_.memory.assign(kPage, 0);
++  init_.cpu.cached_fpcr = 1u << 22;
++  init_.cpu.emulated_fpsr = 2;
++  for (auto [scalar, vector, expected] : cases) {
++    for (uint32_t op : {scalar, vector}) {
++      SCOPED_TRACE(op);
++      Program p;
++      p.Add(op);
++      ASSERT_TRUE(Translate(p));
++      init_.cpu.v[1] = (static_cast<__uint128_t>(0x7f8000017f800001) << 64) |
++                       (op == scalar ? 0x7f80000140200000 : 0x4020000040200000);
++      const uint64_t result = op == scalar ? expected : uint64_t{expected} * 0x100000001;
++      CheckFpResult(p, result, scalar == 0x1e274020 ? 0x12 : 2, _MM_ROUND_UP);
++    }
++  }
++}
++
++// A dead destination does not make the cumulative exception flags dead.
++TEST_F(Arm64HeavyScalarFpLoopFuzz, FrintFlagsSurviveOverwrittenResult) {
++  init_ = {};
++  init_.memory.assign(kPage, 0);
++  init_.cpu.v[2] = 0x3f800000;
++  for (uint32_t op : {0x1e274020, 0x1e264020, 0x2e219820, 0x2e218820}) {
++    SCOPED_TRACE(op);
++    Program p;
++    p.Add(op);          // FRINTX or FRINTA, scalar S or vector .2S
++    p.Add(0x1e204040);  // fmov s0, s2
++    ASSERT_TRUE(Translate(p));
++    const bool exact = op == 0x1e274020 || op == 0x2e219820;
++    init_.cpu.v[1] = exact ? 0x40200000 : 0x7f800001;  // 2.5 or signaling NaN
++    CheckFpResult(p, 0x3f800000, exact ? 1u << 4 : kFpsrIoc, _MM_ROUND_NEAREST);
++  }
++}
++
++TEST_F(Arm64HeavyScalarFpLoopFuzz, FrintaExactTiesAndSpecialValues) {
++  constexpr struct {
++    uint32_t op;
++    uint64_t input, expected;
++  } cases[] = {
++      {0x1e264020, 0x40400000, 0x40400000},                  // 3
++      {0x1e264020, 0x7fc12345, 0x7fc12345},                  // quiet NaN
++      {0x1e264020, 0x3effffff, 0},                           // predecessor of 0.5
++      {0x1e664020, 0xc004000000000000, 0xc008000000000000},  // -2.5
++      {0x1e664020, 0xbfdfffffffffffff, 0x8000000000000000},  // above -0.5
++      {0x1e664020, 0x7ff0000000000000, 0x7ff0000000000000},  // infinity
++      {0x1e664020, 0xfff8000000001234, 0xfff8000000001234},  // quiet NaN
++      {0x1ee64020, 0xc100, 0xc200},                          // half -2.5
++      {0x6e798820, 0x4100c100b4004200, 0x4200c20080004200},  // .8H
++      {0x6e618820, 0x4004000000000000, 0x4008000000000000},  // .2D
++  };
++  init_ = {};
++  init_.memory.assign(kPage, 0);
++  for (auto [op, input, expected] : cases) {
++    if ((op == 0x1ee64020 || op == 0x6e798820) && !host_platform::kHasF16C) continue;
++    SCOPED_TRACE(op);
++    Program p;
++    p.Add(op);
++    ASSERT_TRUE(Translate(p));
++    const bool vector = op == 0x6e798820 || op == 0x6e618820;
++    init_.cpu.v[1] = input | (static_cast<__uint128_t>(vector ? input : 0) << 64);
++    for (uint32_t mode : {_MM_ROUND_NEAREST, _MM_ROUND_UP, _MM_ROUND_DOWN, _MM_ROUND_TOWARD_ZERO}) {
++      CheckFpResult(p, expected | (static_cast<__uint128_t>(vector ? expected : 0) << 64), 0, mode);
++    }
++  }
++}
++
+ // FRINTX and FRINTI round in the mode of FPCR, which MSR FPCR copies to MXCSR.
+ TEST_F(Arm64HeavyScalarFpLoopFuzz, RoundingModeOfFrint) {
+   const uint32_t kFrints[] = {
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -39,6 +39,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/kernel_api/run_guest_syscall.h"
+ #include "berberis/runtime_primitives/interpret_helpers.h"
++#include "berberis/runtime_primitives/platform.h"
+ #include "berberis/runtime_library/runtime_library.h"
+
+ namespace berberis {
+@@ -5225,15 +5226,15 @@
+             uint16_t rh;
+             switch (args.opcode) {
+               case Decoder::AdvSimdThreeSameOpcode::kFaddV:
+-                rh = FpSingleToHalf(a + b); break;
++                rh = FpSingleToHalf(FpNaNResult(a + b, {a, b})); break;
+               case Decoder::AdvSimdThreeSameOpcode::kFsubV:
+-                rh = FpSingleToHalf(a - b); break;
++                rh = FpSingleToHalf(FpNaNResult(a - b, {a, b})); break;
+               case Decoder::AdvSimdThreeSameOpcode::kFmulV:
+-                rh = FpSingleToHalf(a * b); break;
++                rh = FpSingleToHalf(FpNaNResult(a * b, {a, b})); break;
+               case Decoder::AdvSimdThreeSameOpcode::kFmulxV:
+                 rh = FpSingleToHalf(FmulxScalar<float>(a, b)); break;
+               case Decoder::AdvSimdThreeSameOpcode::kFdivV:
+-                rh = FpSingleToHalf(a / b); break;
++                rh = FpSingleToHalf(FpNaNResult(a / b, {a, b})); break;
+               case Decoder::AdvSimdThreeSameOpcode::kFmlaV: {
+                 // FMLA: Vd[i] = Vd[i] + Vn[i] * Vm[i].  Use binary64 fma() so
+                 // the multiply-add has no intermediate rounding before the
+@@ -5437,6 +5438,41 @@
+     return r;
+   }
+
++  // Only FRINTX signals inexact. Use explicit ROUND immediates so the
++  // compiler cannot substitute the default rounding mode for MXCSR.RC.
++  template <int mode, typename F>
++  static F Frint(F x) {
++#if defined(__x86_64__)
++    if (host_platform::kHasSSE4_1) {
++      F result;
++      if constexpr (std::is_same_v<F, float>) {
++        asm volatile("roundss %2, %1, %0" : "=x"(result) : "x"(x), "i"(mode));
++      } else {
++        asm volatile("roundsd %2, %1, %0" : "=x"(result) : "x"(x), "i"(mode));
++      }
++      return result;
++    }
++#endif
++    if constexpr (mode == 0x08) return FpRoundToIntegral(x, FpRound::kNearest);
++    if constexpr (mode == 0x09) return std::floor(x);
++    if constexpr (mode == 0x0a) return std::ceil(x);
++    if constexpr (mode == 0x0b) return std::trunc(x);
++    if constexpr (mode == 0x04) return std::rint(x);
++    return std::nearbyint(x);
++  }
++
++  template <typename F>
++  static F Frinta(F x) {
++    F rounded = Frint<0x08>(x);
++    // Use bit comparisons so even with -fno-trapping-math a quiet NaN
++    // cannot raise IOC through COMIS. Avoid inf - inf as in EmitFrinta.
++    using U = FpBitsOf<F>;
++    const bool same = std::bit_cast<U>(x) == std::bit_cast<U>(rounded);
++    const F delta = x - (same ? F{0} : rounded);
++    const bool tie = std::bit_cast<U>(delta) == std::bit_cast<U>(std::copysign(F{0.5}, x));
++    return rounded + std::copysign(tie ? F{1} : F{0}, x);
++  }
++
+   void FpDataProc1(const Decoder::FpDataProc1Args& args) {
+     CHECK(!exception_raised_);
+     uint8_t ftype = args.ftype;
+@@ -5476,27 +5512,13 @@
+           memcpy(&state_->cpu.v[args.rd], &half, 2);
+           return;
+         }
+-        case 0b001000:  // FRINTN (round to nearest, ties to even)
+-          result = std::nearbyint(src);
+-          break;
+-        case 0b001001:  // FRINTP (round toward +inf)
+-          result = std::ceil(src);
+-          break;
+-        case 0b001010:  // FRINTM (round toward -inf)
+-          result = std::floor(src);
+-          break;
+-        case 0b001011:  // FRINTZ (round toward zero)
+-          result = std::trunc(src);
+-          break;
+-        case 0b001100:  // FRINTA (round to nearest, ties away from zero)
+-          result = std::round(src);
+-          break;
+-        case 0b001110:  // FRINTX (round to nearest, exact, signal inexact)
+-          result = std::rint(src);
+-          break;
+-        case 0b001111:  // FRINTI (round using FPCR rounding mode)
+-          result = std::rint(src);
+-          break;
++        case 0b001000: result = Frint<0x08>(src); break;  // FRINTN
++        case 0b001001: result = Frint<0x0a>(src); break;  // FRINTP
++        case 0b001010: result = Frint<0x09>(src); break;  // FRINTM
++        case 0b001011: result = Frint<0x0b>(src); break;  // FRINTZ
++        case 0b001100: result = Frinta(src); break;  // FRINTA
++        case 0b001110: result = Frint<0x04>(src); break;  // FRINTX
++        case 0b001111: result = Frint<0x0c>(src); break;  // FRINTI
+         // FRINTTS scalar (FP32).
+         case 0b010000:  // FRINT32Z
+         case 0b010001:  // FRINT32X
+@@ -5557,27 +5579,13 @@
+           memcpy(&state_->cpu.v[args.rd], &bf, 2);
+           return;
+         }
+-        case 0b001000:  // FRINTN
+-          result = std::nearbyint(src);
+-          break;
+-        case 0b001001:  // FRINTP
+-          result = std::ceil(src);
+-          break;
+-        case 0b001010:  // FRINTM
+-          result = std::floor(src);
+-          break;
+-        case 0b001011:  // FRINTZ
+-          result = std::trunc(src);
+-          break;
+-        case 0b001100:  // FRINTA
+-          result = std::round(src);
+-          break;
+-        case 0b001110:  // FRINTX
+-          result = std::rint(src);
+-          break;
+-        case 0b001111:  // FRINTI
+-          result = std::rint(src);
+-          break;
++        case 0b001000: result = Frint<0x08>(src); break;  // FRINTN
++        case 0b001001: result = Frint<0x0a>(src); break;  // FRINTP
++        case 0b001010: result = Frint<0x09>(src); break;  // FRINTM
++        case 0b001011: result = Frint<0x0b>(src); break;  // FRINTZ
++        case 0b001100: result = Frinta(src); break;  // FRINTA
++        case 0b001110: result = Frint<0x04>(src); break;  // FRINTX
++        case 0b001111: result = Frint<0x0c>(src); break;  // FRINTI
+         // FRINTTS scalar (FP64).
+         case 0b010000:  // FRINT32Z
+         case 0b010001:  // FRINT32X
+@@ -5632,41 +5640,13 @@
+           result_bits = FpSingleToHalf(std::sqrt(f));
+           break;
+         }
+-        case 0b001000: {  // FRINTN
+-          float f = FpHalfToSingle(bits);
+-          result_bits = FpSingleToHalf(std::nearbyint(f));
+-          break;
+-        }
+-        case 0b001001: {  // FRINTP
+-          float f = FpHalfToSingle(bits);
+-          result_bits = FpSingleToHalf(std::ceil(f));
+-          break;
+-        }
+-        case 0b001010: {  // FRINTM
+-          float f = FpHalfToSingle(bits);
+-          result_bits = FpSingleToHalf(std::floor(f));
+-          break;
+-        }
+-        case 0b001011: {  // FRINTZ
+-          float f = FpHalfToSingle(bits);
+-          result_bits = FpSingleToHalf(std::trunc(f));
+-          break;
+-        }
+-        case 0b001100: {  // FRINTA
+-          float f = FpHalfToSingle(bits);
+-          result_bits = FpSingleToHalf(std::round(f));
+-          break;
+-        }
+-        case 0b001110: {  // FRINTX
+-          float f = FpHalfToSingle(bits);
+-          result_bits = FpSingleToHalf(std::rint(f));
+-          break;
+-        }
+-        case 0b001111: {  // FRINTI
+-          float f = FpHalfToSingle(bits);
+-          result_bits = FpSingleToHalf(std::rint(f));
+-          break;
+-        }
++        case 0b001000: result_bits = FpSingleToHalf(Frint<0x08>(FpHalfToSingle(bits))); break;  // FRINTN
++        case 0b001001: result_bits = FpSingleToHalf(Frint<0x0a>(FpHalfToSingle(bits))); break;  // FRINTP
++        case 0b001010: result_bits = FpSingleToHalf(Frint<0x09>(FpHalfToSingle(bits))); break;  // FRINTM
++        case 0b001011: result_bits = FpSingleToHalf(Frint<0x0b>(FpHalfToSingle(bits))); break;  // FRINTZ
++        case 0b001100: result_bits = FpSingleToHalf(Frinta(FpHalfToSingle(bits))); break;  // FRINTA
++        case 0b001110: result_bits = FpSingleToHalf(Frint<0x04>(FpHalfToSingle(bits))); break;  // FRINTX
++        case 0b001111: result_bits = FpSingleToHalf(Frint<0x0c>(FpHalfToSingle(bits))); break;  // FRINTI
+         default:
+           Undefined();
+           return;
+@@ -5706,7 +5686,7 @@
+         case 0b0101: result = FminScalar<float>(src_n, src_m); break;    // FMIN
+         case 0b0110: result = FmaxnmScalar<float>(src_n, src_m); break;  // FMAXNM
+         case 0b0111: result = FminnmScalar<float>(src_n, src_m); break;  // FMINNM
+-        case 0b1000: result = -(src_n * src_m); break;    // FNMUL
++        case 0b1000: result = -FpNaNResult(src_n * src_m, {src_n, src_m}); break;  // FNMUL
+         default: Undefined(); return;
+       }
+
+@@ -5730,7 +5710,7 @@
+         case 0b0101: result = FminScalar<double>(src_n, src_m); break;    // FMIN
+         case 0b0110: result = FmaxnmScalar<double>(src_n, src_m); break;  // FMAXNM
+         case 0b0111: result = FminnmScalar<double>(src_n, src_m); break;  // FMINNM
+-        case 0b1000: result = -(src_n * src_m); break;    // FNMUL
++        case 0b1000: result = -FpNaNResult(src_n * src_m, {src_n, src_m}); break;  // FNMUL
+         default: Undefined(); return;
+       }
+
+@@ -5749,16 +5729,16 @@
+       float result;
+
+       switch (opcode) {
+-        case 0b0000: result = src_n * src_m; break;       // FMUL
+-        case 0b0001: result = src_n / src_m; break;       // FDIV
+-        case 0b0010: result = src_n + src_m; break;       // FADD
+-        case 0b0011: result = src_n - src_m; break;       // FSUB
++        case 0b0000: result = FpNaNResult(src_n * src_m, {src_n, src_m}); break;  // FMUL
++        case 0b0001: result = FpNaNResult(src_n / src_m, {src_n, src_m}); break;  // FDIV
++        case 0b0010: result = FpNaNResult(src_n + src_m, {src_n, src_m}); break;  // FADD
++        case 0b0011: result = FpNaNResult(src_n - src_m, {src_n, src_m}); break;  // FSUB
+         // FP16 round-trip through float; helpers handle NaN + +0/-0 corner.
+         case 0b0100: result = FmaxScalar<float>(src_n, src_m); break;    // FMAX
+         case 0b0101: result = FminScalar<float>(src_n, src_m); break;    // FMIN
+         case 0b0110: result = FmaxnmScalar<float>(src_n, src_m); break;  // FMAXNM
+         case 0b0111: result = FminnmScalar<float>(src_n, src_m); break;  // FMINNM
+-        case 0b1000: result = -(src_n * src_m); break;    // FNMUL
++        case 0b1000: result = -FpNaNResult(src_n * src_m, {src_n, src_m}); break;  // FNMUL
+         default: Undefined(); return;
+       }
+
+@@ -5775,80 +5755,33 @@
+   //
+   void FpCompare(const Decoder::FpCompareArgs& args) {
+     CHECK(!exception_raised_);
+-    uint16_t flags = 0;
+-
+-    if (args.ftype == 0b00) {
+-      // Single-precision.
+-      float src_n;
+-      memcpy(&src_n, &state_->cpu.v[args.rn], 4);
+-      float src_m;
+-      if (args.with_zero) {
+-        src_m = 0.0f;
+-      } else {
+-        memcpy(&src_m, &state_->cpu.v[args.rm], 4);
++    auto compare = [&](auto n, auto m) {
++      if (std::isnan(n) || std::isnan(m)) {
++        if (args.signal_nans) {
++          state_->cpu.emulated_fpsr |= 1u;  // FCMPE: IOC even for a quiet NaN.
++        } else {
++          FpProcessNaNs({n, m});  // FCMP: IOC only for a signaling NaN.
++        }
++        return kFlagsFpUnordered;
+       }
++      if (n == m) return kFlagsFpEqual;
++      return n < m ? kFlagsFpLess : kFlagsFpGreater;
++    };
+
+-      if (std::isnan(src_n) || std::isnan(src_m)) {
+-        // Unordered: N=0, Z=0, C=1, V=1
+-        flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+-      } else if (src_n == src_m) {
+-        // Equal: N=0, Z=1, C=1, V=0
+-        flags = CPUState::kFlagZero | CPUState::kFlagCarry;
+-      } else if (src_n < src_m) {
+-        // Less than: N=1, Z=0, C=0, V=0
+-        flags = CPUState::kFlagNegative;
+-      } else {
+-        // Greater than: N=0, Z=0, C=1, V=0
+-        flags = CPUState::kFlagCarry;
+-      }
++    const auto n = state_->cpu.v[args.rn];
++    const auto m = args.with_zero ? 0 : state_->cpu.v[args.rm];
++    if (args.ftype == 0b00) {
++      state_->cpu.flags = compare(std::bit_cast<float>(static_cast<uint32_t>(n)),
++                                  std::bit_cast<float>(static_cast<uint32_t>(m)));
+     } else if (args.ftype == 0b01) {
+-      // Double-precision.
+-      double src_n;
+-      memcpy(&src_n, &state_->cpu.v[args.rn], 8);
+-      double src_m;
+-      if (args.with_zero) {
+-        src_m = 0.0;
+-      } else {
+-        memcpy(&src_m, &state_->cpu.v[args.rm], 8);
+-      }
+-
+-      if (std::isnan(src_n) || std::isnan(src_m)) {
+-        flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+-      } else if (src_n == src_m) {
+-        flags = CPUState::kFlagZero | CPUState::kFlagCarry;
+-      } else if (src_n < src_m) {
+-        flags = CPUState::kFlagNegative;
+-      } else {
+-        flags = CPUState::kFlagCarry;
+-      }
++      state_->cpu.flags = compare(std::bit_cast<double>(static_cast<uint64_t>(n)),
++                                  std::bit_cast<double>(static_cast<uint64_t>(m)));
+     } else if (args.ftype == 0b11) {
+-      // Half-precision compare.
+-      uint16_t bits_n;
+-      memcpy(&bits_n, &state_->cpu.v[args.rn], 2);
+-      float src_n = FpHalfToSingle(bits_n);
+-      float src_m;
+-      if (args.with_zero) {
+-        src_m = 0.0f;
+-      } else {
+-        uint16_t bits_m;
+-        memcpy(&bits_m, &state_->cpu.v[args.rm], 2);
+-        src_m = FpHalfToSingle(bits_m);
+-      }
+-      if (std::isnan(src_n) || std::isnan(src_m)) {
+-        flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+-      } else if (src_n == src_m) {
+-        flags = CPUState::kFlagZero | CPUState::kFlagCarry;
+-      } else if (src_n < src_m) {
+-        flags = CPUState::kFlagNegative;
+-      } else {
+-        flags = CPUState::kFlagCarry;
+-      }
++      state_->cpu.flags = compare(FpHalfToSingle(static_cast<uint16_t>(n)),
++                                  FpHalfToSingle(static_cast<uint16_t>(m)));
+     } else {
+       Undefined();
+-      return;
+     }
+-
+-    state_->cpu.flags = flags;
+   }
+
+   //
+@@ -5869,58 +5802,11 @@
+       return;
+     }
+
+-    uint16_t flags = 0;
+-    if (args.ftype == 0b00) {
+-      float src_n;
+-      float src_m;
+-      memcpy(&src_n, &state_->cpu.v[args.rn], 4);
+-      memcpy(&src_m, &state_->cpu.v[args.rm], 4);
+-      if (std::isnan(src_n) || std::isnan(src_m)) {
+-        flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+-      } else if (src_n == src_m) {
+-        flags = CPUState::kFlagZero | CPUState::kFlagCarry;
+-      } else if (src_n < src_m) {
+-        flags = CPUState::kFlagNegative;
+-      } else {
+-        flags = CPUState::kFlagCarry;
+-      }
+-    } else if (args.ftype == 0b01) {
+-      double src_n;
+-      double src_m;
+-      memcpy(&src_n, &state_->cpu.v[args.rn], 8);
+-      memcpy(&src_m, &state_->cpu.v[args.rm], 8);
+-      if (std::isnan(src_n) || std::isnan(src_m)) {
+-        flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+-      } else if (src_n == src_m) {
+-        flags = CPUState::kFlagZero | CPUState::kFlagCarry;
+-      } else if (src_n < src_m) {
+-        flags = CPUState::kFlagNegative;
+-      } else {
+-        flags = CPUState::kFlagCarry;
+-      }
+-    } else if (args.ftype == 0b11) {
+-      // Half-precision (Armv8.2-FP16): widen both operands to FP32 and compare.
+-      uint16_t bits_n;
+-      uint16_t bits_m;
+-      memcpy(&bits_n, &state_->cpu.v[args.rn], 2);
+-      memcpy(&bits_m, &state_->cpu.v[args.rm], 2);
+-      float src_n = FpHalfToSingle(bits_n);
+-      float src_m = FpHalfToSingle(bits_m);
+-      if (std::isnan(src_n) || std::isnan(src_m)) {
+-        flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+-      } else if (src_n == src_m) {
+-        flags = CPUState::kFlagZero | CPUState::kFlagCarry;
+-      } else if (src_n < src_m) {
+-        flags = CPUState::kFlagNegative;
+-      } else {
+-        flags = CPUState::kFlagCarry;
+-      }
+-    } else {
+-      Undefined();
+-      return;
+-    }
+-
+-    state_->cpu.flags = flags;
++    FpCompare({.rn = args.rn,
++               .rm = args.rm,
++               .ftype = args.ftype,
++               .with_zero = false,
++               .signal_nans = args.signal_nans});
+   }
+
+   //
+@@ -7617,11 +7503,7 @@
+
+       // a=0/a=1 columns: FP16 vector FRINT*.
+       // Per-lane round-to-integral-FP-value with mode selected by opcode.
+-      // FRINTN ties-to-even, FRINTA ties-away, FRINTM toward -inf,
+-      // FRINTP toward +inf, FRINTZ toward zero, FRINTX/FRINTI use the
+-      // current FPCR rounding mode (we treat both as nearbyint, which on
+-      // x86_64 with default FE_TONEAREST is round-half-to-even — matching
+-      // the ARM default).
++      // FRINTX and FRINTI use FPCR.RMode. The other modes are fixed.
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV:
+@@ -7629,24 +7511,16 @@
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintxV:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV: {
+-        auto apply_round_f32 = [&](float x) -> float {
+-          if (x != x) return x;  // NaN propagates
++        auto apply_round = [&](auto x) {
++          using Op = Decoder::AdvSimdTwoRegMiscOpcode;
+           switch (args.opcode) {
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
+-              return nearbyintf(x);    // ties-to-even (default FE_TONEAREST)
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV:
+-              return roundf(x);        // ties-away-from-zero
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV:
+-              return floorf(x);
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV:
+-              return ceilf(x);
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV:
+-              return truncf(x);
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintxV:
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV:
+-              return rintf(x);         // current FPCR rounding mode
+-            default:
+-              return 0.0f;
++            case Op::kFrintnV: return Frint<0x08>(x);
++            case Op::kFrintmV: return Frint<0x09>(x);
++            case Op::kFrintpV: return Frint<0x0a>(x);
++            case Op::kFrintzV: return Frint<0x0b>(x);
++            case Op::kFrintaV: return Frinta(x);
++            case Op::kFrintxV: return Frint<0x04>(x);
++            default: return Frint<0x0c>(x);  // FRINTI
+           }
+         };
+         // FP16 form (FRINT* v.4h / v.8h).
+@@ -7655,45 +7529,25 @@
+           for (uint8_t i = 0; i < fp_count; i++) {
+             uint16_t h;
+             memcpy(&h, reinterpret_cast<const uint8_t*>(&src) + i * 2, 2);
+-            uint16_t rh = FpSingleToHalf(apply_round_f32(FpHalfToSingle(h)));
++            uint16_t rh = FpSingleToHalf(apply_round(FpHalfToSingle(h)));
+             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 2, &rh, 2);
+           }
+           break;
+         }
+         // std FP32/FP64 FRINT*. `args.size`
+         // here is (bit23=a, bit22=sz); only bit22 selects FP32 (0) vs FP64 (1).
+-        auto apply_round_f64 = [&](double x) -> double {
+-          if (x != x) return x;
+-          switch (args.opcode) {
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
+-              return nearbyint(x);
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV:
+-              return round(x);
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV:
+-              return floor(x);
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV:
+-              return ceil(x);
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV:
+-              return trunc(x);
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintxV:
+-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV:
+-              return rint(x);
+-            default:
+-              return 0.0;
+-          }
+-        };
+         uint8_t fp_esize = (args.size & 1) ? 8 : 4;
+         uint8_t fp_count = vec_len / fp_esize;
+         for (uint8_t i = 0; i < fp_count; i++) {
+           if (fp_esize == 4) {
+             float f;
+             memcpy(&f, reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
+-            f = apply_round_f32(f);
++            f = apply_round(f);
+             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &f, 4);
+           } else {
+             double d;
+             memcpy(&d, reinterpret_cast<const uint8_t*>(&src) + i * 8, 8);
+-            d = apply_round_f64(d);
++            d = apply_round(d);
+             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 8, &d, 8);
+           }
+         }
+@@ -8499,7 +8353,7 @@
+             break;
+           }
+           case Decoder::AdvSimdVecXIdxOpcode::kFmul:
+-            r = n * m_indexed;
++            r = FpNaNResult(n * m_indexed, {n, m_indexed});
+             break;
+           case Decoder::AdvSimdVecXIdxOpcode::kFmulx:
+             r = FmulxScalar<float>(n, m_indexed);
+@@ -8539,7 +8393,7 @@
+             break;
+           }
+           case Decoder::AdvSimdVecXIdxOpcode::kFmul: {
+-            float r = src * indexed;
++            float r = FpNaNResult(src * indexed, {src, indexed});
+             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &r, 4);
+             break;
+           }
+@@ -8567,19 +8421,19 @@
+           case Decoder::AdvSimdVecXIdxOpcode::kFmla: {
+             double dst;
+             memcpy(&dst, reinterpret_cast<uint8_t*>(&result) + i * 8, 8);
+-            double r = std::fma(src, indexed, dst);  // FUSED (single rounding)
++            double r = FpMulAdd(dst, src, indexed);
+             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 8, &r, 8);
+             break;
+           }
+           case Decoder::AdvSimdVecXIdxOpcode::kFmls: {
+             double dst;
+             memcpy(&dst, reinterpret_cast<uint8_t*>(&result) + i * 8, 8);
+-            double r = std::fma(-src, indexed, dst);  // FUSED
++            double r = FpMulAdd(dst, -src, indexed);
+             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 8, &r, 8);
+             break;
+           }
+           case Decoder::AdvSimdVecXIdxOpcode::kFmul: {
+-            double r = src * indexed;
++            double r = FpNaNResult(src * indexed, {src, indexed});
+             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 8, &r, 8);
+             break;
+           }
+@@ -8779,7 +8633,7 @@
+           rh = FpSingleToHalf(FmulxScalar<float>(a, b));
+           break;
+         case Op::kFmul:
+-          rh = FpSingleToHalf(a * b);
++          rh = FpSingleToHalf(FpNaNResult(a * b, {a, b}));
+           break;
+         case Op::kFmla: {
+           double r64 = std::fma(static_cast<double>(a),
+@@ -8817,7 +8671,7 @@
+           r = FmulxScalar<double>(n_lane, m_lane);
+           break;
+         case Op::kFmul:
+-          r = n_lane * m_lane;
++          r = FpNaNResult(n_lane * m_lane, {n_lane, m_lane});
+           break;
+         case Op::kFmla:
+         case Op::kFmls:
+@@ -8842,7 +8696,7 @@
+           r = FmulxScalar<float>(n_lane, m_lane);
+           break;
+         case Op::kFmul:
+-          r = n_lane * m_lane;
++          r = FpNaNResult(n_lane * m_lane, {n_lane, m_lane});
+           break;
+         case Op::kFmla:
+         case Op::kFmls:
+@@ -9763,6 +9617,21 @@
+   float SpecialFmaSingle(float n, float m, float a);
+ #endif
+
++  // Android 17 libm can round binary64 fma one ulp away from the fused
++  // result. Use the same single rounding in MXCSR.RC as translated code.
++  template <typename F>
++  static F HostFma(F n, F m, F a) {
++#if defined(__x86_64__)
++    if constexpr (std::is_same_v<F, double>) {
++      if (host_platform::kHasFMA && host_platform::kHasAVX) {
++        asm volatile("vfmadd213sd %2, %1, %0" : "+x"(n) : "x"(m), "x"(a));
++        return n;
++      }
++    }
++#endif
++    return std::fma(n, m, a);
++  }
++
+   // Arm ARM FPMulAdd: addend + op1*op2 with one rounding. (Inf*0)+qNaN is the default NaN.
+   template <typename F>
+   F FpMulAdd(F addend, F op1, F op2) {
+@@ -9780,7 +9649,7 @@
+       return SpecialFmaSingle(op1, op2, addend);
+ #endif
+     }
+-    F r = std::fma(op1, op2, addend);
++    F r = HostFma(op1, op2, addend);
+     if (r == r) return r;
+     bool inf_times_zero = (std::isinf(op1) && op2 == F{0}) || (op1 == F{0} && std::isinf(op2));
+     if (FpIsQuietNaN(addend) && inf_times_zero && op1 == op1 && op2 == op2) {
+@@ -10265,8 +10134,9 @@
+     uint32_t frac = fbits & 0x7FFFFF;
+
+     if (exp == 128) {
+-      // Inf or NaN.
+-      return sign | 0x7C00 | (frac ? (frac >> 13) | 1 : 0);
++      // Preserve the payload. Only force a bit if truncation would turn a NaN into infinity.
++      const uint16_t payload = frac >> 13;
++      return sign | 0x7C00 | (frac && !payload ? 1 : payload);
+     }
+     if (exp > 15) {
+       // Overflow -> infinity.
+@@ -10357,7 +10227,7 @@
+         (std::isinf(a) && b == FpType{0})) {
+       return FpType{2};
+     }
+-    return std::fma(-a, b, FpType{2});
++    return HostFma(-a, b, FpType{2});
+   }
+
+   // FRSQRTS scalar semantics: (3.0 - a*b)/2, used as a Newton-Raphson
+@@ -10377,7 +10247,7 @@
+         (std::isinf(a) && b == FpType{0})) {
+       return FpType{1.5};
+     }
+-    return std::fma(-a, b, FpType{3}) / FpType{2};
++    return HostFma(-a, b, FpType{3}) / FpType{2};
+   }
+
+   // FMAX / FMIN / FMAXNM / FMINNM scalar semantics, parameterized by FP type.
+diff --git a/cpu_emulation/interpreter/arm64/interpreter_only_families_test.cc b/cpu_emulation/interpreter/arm64/interpreter_only_families_test.cc
+--- a/cpu_emulation/interpreter/arm64/interpreter_only_families_test.cc
++++ b/cpu_emulation/interpreter/arm64/interpreter_only_families_test.cc
+@@ -124,6 +124,52 @@
+ }
+
+ #if defined(__x86_64__)
++// A signaling second operand wins over a quiet first operand. Keep even payloads to catch
++// accidental changes to the least significant bit when narrowing the result to half.
++TEST_F(Arm64InterpreterOnlyTest, BinaryNaNSelectionAndNegation) {
++  auto check = [&](uint32_t insn, uint64_t lo, uint64_t hi = 0, uint32_t fpsr = 1) {
++    SCOPED_TRACE(insn);
++    const auto saved = _mm_getcsr();
++    Interpret(0xd51b443f);  // msr fpsr, xzr
++    Interpret(insn);
++    Interpret(0xd53b4420);  // mrs x0, fpsr
++    _mm_setcsr(saved);
++    EXPECT_VREG(0, lo, hi);
++    EXPECT_EQ(state_.cpu.x[0], fpsr);
++  };
++
++  SetVReg(1, 0x7e127e127e127e12ULL, 0);
++  SetVReg(2, 0xfc22fc22fc22fc22ULL, 0);
++  // FMUL, FDIV, FADD, FSUB and FMUL by element, scalar H and vector .4H.
++  for (auto insn : {0x1ee20820u, 0x1ee21820u, 0x1ee22820u, 0x1ee23820u, 0x5f029020u}) {
++    check(insn, 0xfe22u);
++  }
++  for (auto insn : {0x2e421c20u, 0x2e423c20u, 0x0e421420u, 0x0ec21420u, 0x0f029020u}) {
++    check(insn, 0xfe22fe22fe22fe22ULL);
++  }
++  check(0x1ee28820u, 0x7e22u);  // fnmul h0, h1, h2
++
++  SetVReg(1, 0x7fc000127fc00012ULL, 0);
++  SetVReg(2, 0xff800022u, 0);
++  check(0x5f829020u, 0xffc00022u);             // fmul s0, s1, v2.s[0]
++  check(0x0f829020u, 0xffc00022ffc00022ULL);  // fmul v0.2s, v1.2s, v2.s[0]
++  check(0x1e228820u, 0x7fc00022u);             // fnmul s0, s1, s2
++
++  constexpr uint64_t kQuiet = 0x7ff8000000000012ULL;
++  constexpr uint64_t kSignaling = 0xfff0000000000022ULL;
++  constexpr uint64_t kQuieted = 0xfff8000000000022ULL;
++  SetVReg(1, kQuiet, kQuiet);
++  SetVReg(2, kQuiet, kSignaling);
++  check(0x5fc29820u, kQuieted);            // fmul d0, d1, v2.d[1]
++  check(0x4fc29820u, kQuieted, kQuieted);  // fmul v0.2d, v1.2d, v2.d[1]
++  SetVReg(2, kSignaling, 0);
++  check(0x1e628820u, 0x7ff8000000000022ULL);  // fnmul d0, d1, d2
++  SetVReg(2, kQuieted, 0);
++  check(0x1e628820u, 0xfff8000000000012ULL, 0, 0);  // Two quiet NaNs: negate the first.
++  state_.cpu.cached_fpcr = 1u << 25;
++  check(0x1e628820u, 0xfff8000000000000ULL, 0, 0);  // DN: negate the default NaN.
++}
++
+ TEST_F(Arm64InterpreterOnlyTest, FpsrDenormalInputNeedsFlush) {
+   // MXCSR.DE can be raised by CVTSS2SD when FZ is clear. Arm IDC
+   // needs an actual input flush. An existing IDC is sticky.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -30980,7 +30980,6 @@
+ }
+
+ // FCMPE D — signalling-NaN variant on D form: NZCV unchanged from FCMP D.
+-// Confirms the FCMPE D dispatch routes through the same UCOMISD path.
+ TEST_F(Arm64LiteTranslateRegionTest, FcmpeDUnorderedMatchesFcmp) {
+   StoreFp64(state_.cpu, 1, std::nan(""));
+   StoreFp64(state_.cpu, 2, 2.0);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_dataproc.inc
+@@ -23,6 +23,63 @@
+ //   FpDataProc1, EmitArmFpMinMax, FpDataProc2, FpCompare, FpConditionalCompare,
+ //   BuildUnsignedEstimateTable, UnsignedEstimateTable
+
++  // Round to nearest even, then correct only ties rounded toward zero.
++  // The residual x - r is exact. Subtract zero instead for identical lanes
++  // (including infinities) to avoid inf - inf. An integer cannot equal 0.5.
++  // Add a signed zero on other lanes so a rounded -0 stays negative.
++  void EmitFrinta(SimdRegister x, bool is_double, SimdRegister hi = no_simd_register) {
++    SimdRegister rounded = AllocTempSimdReg();
++    SimdRegister sign = AllocTempSimdReg();
++    SimdRegister tmp = AllocTempSimdReg();
++    SimdRegister half = AllocTempSimdReg();
++    Register bits = AllocTempReg();
++    if (!success()) return;
++    if (is_double) {
++      as_.Movq(bits, int64_t{0x3fe0000000000000});
++      as_.Movq(half, bits);
++      as_.Pshufd(half, half, int8_t{0x44});
++    } else {
++      as_.Movl(bits, int32_t{0x3f000000});
++      as_.Movd(half, bits);
++      as_.Pshufd(half, half, int8_t{0});
++    }
++    auto round = [&](SimdRegister value) {
++      as_.Pcmpeqd(sign, sign);
++      as_.Movdqa(tmp, value);
++      if (is_double) {
++        as_.Psllq(sign, int8_t{63});
++        as_.Roundpd(rounded, value, int8_t{0x08});
++        as_.Pcmpeqq(tmp, rounded);
++      } else {
++        as_.Pslld(sign, int8_t{31});
++        as_.Roundps(rounded, value, int8_t{0x08});
++        as_.Pcmpeqd(tmp, rounded);
++      }
++      as_.Pand(sign, value);
++      as_.Pandn(tmp, rounded);
++      if (is_double) {
++        as_.Subpd(value, tmp);
++        as_.Pxor(value, sign);
++        as_.Pcmpeqq(value, half);
++      } else {
++        as_.Subps(value, tmp);
++        as_.Pxor(value, sign);
++        as_.Pcmpeqd(value, half);
++      }
++      as_.Pand(value, half);
++      as_.Por(value, sign);
++      if (is_double) {
++        as_.Addpd(value, value);
++        as_.Addpd(value, rounded);
++      } else {
++        as_.Addps(value, value);
++        as_.Addps(value, rounded);
++      }
++    };
++    round(x);
++    if (hi != no_simd_register) round(hi);
++  }
++
+   void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args) {
+     // JIT path for FP one-source ops across FP16/FP32/FP64.
+     //
+@@ -34,14 +91,11 @@
+     //                   round-trip with SQRTSS at FP16.
+     //   FRINTN/M/P/Z/X/I :  ROUNDSS / ROUNDSD natively at FP32/FP64;
+     //                   F16C round-trip with ROUNDSS at FP16.
+-    //   FRINTA        : ARM ties-to-away has no native x86 ROUND* imm.
+-    //                   Lowered as: dst = trunc(src + copysign(0.5, src)).
+-    //                   Half goes through F16C round-trip; FP32/FP64 use
+-    //                   ADDSS+ROUNDSS / ADDSD+ROUNDSD on a GP-built half.
++    //   FRINTA        : see EmitFrinta.
+     //   FCVT between precisions : interpreter (different dst layouts).
+     //
+     // ROUNDSS / ROUNDSD imm[3:0]:
+-    //   bit 3   : SAE (suppress all FP exceptions)
++    //   bit 3   : suppress the precision exception only
+     //   bit 2   : 1 -> route rounding through MXCSR.RC, which MSR FPCR sets
+     //             from FPCR.RMode
+     //   bits[1:0] : rounding mode when bit 2 == 0:
+@@ -51,8 +105,6 @@
+     //     11 = zero (FRINTZ)
+     //   FRINTX uses current FPCR and signals Inexact -> imm 0x04.
+     //   FRINTI uses current FPCR without raising Inexact -> imm 0x0C
+-    //     (SAE + MXCSR.RC).  Berberis doesn't track FPSR yet, so the SAE bit
+-    //     is documentary; setting it keeps the lowering spec-faithful.
+     //
+     // The F16C round-trip is exact for FP16 FSQRT / FRINT* because
+     // binary32's 24-bit mantissa fully covers a single-rounding narrowing
+@@ -126,42 +178,15 @@
+         return;
+       }
+
+-      // FRINTA Hd, Hn: ties-to-away in FP32 space via the canonical
+-      // add-copysign(0.5)-then-truncate trick.  Build the copysign value
+-      // in a GP register from the FP16 sign bit, widen src via F16C, do
+-      // the ADDSS + ROUNDSS imm=3 (truncate), and narrow back.
+-      if (args.opcode == 0b001100) {
+-        SimdRegister xmm_val = AllocTempSimdReg();
+-        SimdRegister xmm_half = AllocTempSimdReg();
+-        if (!success()) { return; }
+-        Register tmp = AllocTempReg();
+-        // bits-of-copysign(0.5_fp32, src_fp16): sign of FP16 src shifted to
+-        // FP32 sign-bit position, OR'd with the FP32 mantissa/exponent bits
+-        // of pred(0.5) (0x3EFFFFFF).
+-        as_.Movzxwl(tmp, {.base = Assembler::rbp, .disp = src_offset});
+-        as_.Andl(tmp, int32_t{0x00008000});
+-        as_.Shll(tmp, int8_t{16});
+-        as_.Orl(tmp, int32_t{0x3EFFFFFF});  // the float below 0.5 (see FRINTA FP32 below)
+-        as_.Movd(xmm_half, tmp);
+-        as_.Pxor(xmm_val, xmm_val);
+-        as_.Pinsrw(xmm_val, {.base = Assembler::rbp, .disp = src_offset},
+-                   int8_t{0});
+-        as_.Vcvtph2ps(xmm_val, xmm_val);
+-        as_.Addss(xmm_val, xmm_half);
+-        as_.Roundss(xmm_val, xmm_val, int8_t{0x03});  // truncate toward 0
+-        as_.Vcvtps2ph(xmm_val, xmm_val, int8_t{0});
+-        as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_val);
+-        return;
+-      }
+-
+       int8_t round_imm = 0;
+       bool is_sqrt = false;
+       switch (args.opcode) {
+         case 0b000011: is_sqrt = true; break;       // FSQRT
+-        case 0b001000: round_imm = 0x00; break;     // FRINTN
+-        case 0b001001: round_imm = 0x02; break;     // FRINTP
+-        case 0b001010: round_imm = 0x01; break;     // FRINTM
+-        case 0b001011: round_imm = 0x03; break;     // FRINTZ
++        case 0b001100: break;                       // FRINTA
++        case 0b001000: round_imm = 0x08; break;     // FRINTN
++        case 0b001001: round_imm = 0x0A; break;     // FRINTP
++        case 0b001010: round_imm = 0x09; break;     // FRINTM
++        case 0b001011: round_imm = 0x0B; break;     // FRINTZ
+         case 0b001110: round_imm = 0x04; break;     // FRINTX
+         case 0b001111: round_imm = 0x0C; break;     // FRINTI
+         default:
+@@ -177,6 +202,9 @@
+       as_.Vcvtph2ps(xmm, xmm);
+       if (is_sqrt) {
+         as_.Sqrtss(xmm, xmm);
++      } else if (args.opcode == 0b001100) {
++        EmitFrinta(xmm, /*is_double=*/false);
++        if (!success()) return;
+       } else {
+         as_.Roundss(xmm, xmm, round_imm);
+       }
+@@ -269,83 +297,16 @@
+       return;
+     }
+
+-    // FRINTA Sd/Dd, Sn/Dn: ties-to-away has no native ROUND* imm.
+-    // Lowered as: dst = trunc(src + copysign(0.5, src)), gated on
+-    // magnitude.  For |x| >= 2^23 (FP32) / 2^52 (FP64) x is already an
+-    // exact integer (FP step >= 1 at that magnitude), so adding 0.5
+-    // lands a tie below the LSB and RNE round-half-to-even would bump
+-    // odd values to the next even — skip the add in that range and
+-    // trunc directly (trunc on an exact integer is a no-op).  NaN /
+-    // +/-Inf bits also exceed the threshold and skip the add; ROUNDSS/SD
+-    // preserves NaN and Inf per Intel SDM.
+-    if (args.opcode == 0b001100) {
+-      SimdRegister xmm_val = AllocTempSimdReg();
+-      SimdRegister xmm_half = AllocTempSimdReg();
+-      SimdRegister xmm_zero = AllocTempSimdReg();
+-      if (!success()) { return; }
+-      Register tmp = AllocTempReg();
+-      Register sign_tmp = AllocTempReg();
+-      // Load src into xmm_val first so the magnitude gate can read its
+-      // bits without a second memory round-trip.
+-      if (is_double) {
+-        as_.Movsd(xmm_val, {.base = Assembler::rbp, .disp = src_offset});
+-      } else {
+-        as_.Movss(xmm_val, {.base = Assembler::rbp, .disp = src_offset});
+-      }
+-      // Magnitude gate via integer-domain compare on |bits(x)|.  IEEE-754
+-      // bits compare as unsigned int for non-negative values; clearing
+-      // the sign bit gives |bits(x)|.  Compare against the bit pattern
+-      // of 2^23 (FP32) / 2^52 (FP64).
+-      Assembler::Label* skip_add = as_.MakeLabel();
+-      if (is_double) {
+-        as_.Movq(sign_tmp, xmm_val);
+-        as_.Movq(tmp, static_cast<int64_t>(0x7FFFFFFFFFFFFFFFLL));
+-        as_.Andq(sign_tmp, tmp);
+-        as_.Movq(tmp, static_cast<int64_t>(0x4330000000000000LL));  // 2^52
+-        as_.Cmpq(sign_tmp, tmp);
+-        as_.Jcc(Assembler::Condition::kAboveEqual, *skip_add);
+-      } else {
+-        as_.Movd(sign_tmp, xmm_val);
+-        as_.Andl(sign_tmp, int32_t{0x7FFFFFFF});
+-        as_.Cmpl(sign_tmp, int32_t{0x4B000000});  // 2^23
+-        as_.Jcc(Assembler::Condition::kAboveEqual, *skip_add);
+-      }
+-      // |x| < threshold: build copysign(0.5, x) and add to xmm_val.
+-      if (is_double) {
+-        // FP64: high 32 bits hold sign+exp; low 32 of 0.5_fp64 are zero.
+-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = src_offset + 4});
+-        as_.Andl(tmp, static_cast<int32_t>(0x80000000));  // sign bit only
+-        as_.Orl(tmp, int32_t{0x3FDFFFFF});                 // |= high32(pred(0.5d))
+-        as_.Pcmpeqd(xmm_half, xmm_half);                   // low32(pred(0.5d)) = ~0
+-        as_.Pinsrd(xmm_half, tmp, int8_t{1});              // copysign(pred(0.5d), src)
+-        as_.Addsd(xmm_val, xmm_half);
+-      } else {
+-        // FP32: one word holds sign+exp+mantissa.
+-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = src_offset});
+-        as_.Andl(tmp, static_cast<int32_t>(0x80000000));  // sign bit only
+-        // Adding the float just below 0.5 (adding 0.5 itself would round 0.49999997 up to 1).
+-        as_.Orl(tmp, int32_t{0x3EFFFFFF});                 // |= bits of pred(0.5)
+-        as_.Movd(xmm_half, tmp);                           // copysign(pred(0.5), src)
+-        as_.Addss(xmm_val, xmm_half);
+-      }
+-      as_.Bind(skip_add);
+-      // Truncate toward zero (no-op for the skip-add path; rounds away
+-      // from zero for the add-half path because adding sign(x)*0.5
+-      // pushed |x| up by half).
+-      if (is_double) {
+-        as_.Roundsd(xmm_val, xmm_val, int8_t{0x03});
+-      } else {
+-        as_.Roundss(xmm_val, xmm_val, int8_t{0x03});
+-      }
+-      // Write back to v[d], zeroing the high 64 bits of the scalar
+-      // AArch64 layout.
+-      as_.Pxor(xmm_zero, xmm_zero);
+-      as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_zero);
++    if (args.opcode == 0b001100) {  // FRINTA
++      SimdRegister x = AllocTempSimdReg();
++      if (!success()) return;
+       if (is_double) {
+-        as_.Movsd({.base = Assembler::rbp, .disp = dst_offset}, xmm_val);
++        as_.Movsd(x, {.base = Assembler::rbp, .disp = src_offset});
+       } else {
+-        as_.Movss({.base = Assembler::rbp, .disp = dst_offset}, xmm_val);
++        as_.Movss(x, {.base = Assembler::rbp, .disp = src_offset});
+       }
++      EmitFrinta(x, is_double);
++      if (success()) StoreFpResult(args.rd, x, is_double ? 8 : 4);
+       return;
+     }
+
+@@ -419,10 +380,10 @@
+     bool is_sqrt = false;
+     switch (args.opcode) {
+       case 0b000011: is_sqrt = true; break;       // FSQRT
+-      case 0b001000: round_imm = 0x00; break;     // FRINTN
+-      case 0b001001: round_imm = 0x02; break;     // FRINTP
+-      case 0b001010: round_imm = 0x01; break;     // FRINTM
+-      case 0b001011: round_imm = 0x03; break;     // FRINTZ
++      case 0b001000: round_imm = 0x08; break;     // FRINTN
++      case 0b001001: round_imm = 0x0A; break;     // FRINTP
++      case 0b001010: round_imm = 0x09; break;     // FRINTM
++      case 0b001011: round_imm = 0x0B; break;     // FRINTZ
+       case 0b001110: round_imm = 0x04; break;     // FRINTX
+       case 0b001111: round_imm = 0x0C; break;     // FRINTI
+       default:
+@@ -680,6 +641,17 @@
+     StoreFpResult(args.rd, xmm_n, is_double ? 8 : 4);
+   }
+
++  // COMIS signals on any NaN, UCOMIS only on a signaling NaN. Both set the same flags.
++  void EmitFpCompare(SimdRegister n, SimdRegister m, bool is_double, bool signal_nans) {
++    if (signal_nans) {
++      if (is_double) as_.Comisd(n, m);
++      else as_.Comiss(n, m);
++    } else {
++      if (is_double) as_.Ucomisd(n, m);
++      else as_.Ucomiss(n, m);
++    }
++  }
++
+   void FpCompare(const Decoder::FpCompareArgs& args) {
+     // FCMP Sn, Sm / FCMP Dn, Dm / FCMP Hn, Hm: compare and set NZCV flags.
+     if (args.ftype == 0b10) { Undefined(); return; }
+@@ -699,7 +671,7 @@
+     const auto tested = NextTestedCondition(pc_ + 4);
+     const bool swapped = tested && PrefersSwappedCompare(*tested);
+     if (is_half) {
+-      // Widen both operands FP16->FP32 via F16C, then UCOMISS. FP16 zero
++      // Widen both operands FP16->FP32 via F16C. FP16 zero
+       // (0x0000) round-trips through Vcvtph2ps to FP32 +0.0, so the with_zero
+       // path simply leaves xmm_m as Pxor'd (FP32 zero in lane 0).
+       as_.Pxor(xmm_n, xmm_n);
+@@ -728,13 +700,9 @@
+       }
+     }
+     if (swapped) std::swap(xmm_n, xmm_m);
+-    if (is_double) {
+-      as_.Ucomisd(xmm_n, xmm_m);
+-    } else {
+-      as_.Ucomiss(xmm_n, xmm_m);
+-    }
++    EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
+
+-    // UCOMIS sets ZF, PF and CF and clears SF and OF, which is not the integer layout.
++    // Both set ZF, PF and CF and clear SF and OF, which is not the integer layout.
+     SetHostNzcv(swapped ? NzcvKind::kFpSwapped : NzcvKind::kFp);
+   }
+
+@@ -742,15 +710,8 @@
+   // immediate.
+   //
+   // ftype 00 (S), 01 (D) and 11 (H, Armv8.2-FP16) are all encoded; 10 is
+-  // reserved.  FP16 widens both operands to FP32 via F16C (UCOMISS), matching
++  // reserved.  FP16 widens both operands to FP32 via F16C, matching
+   // FpCompare; without host F16C the region bails to the interpreter.
+-  //
+-  // The 'signal_nans' (FCCMPE) bit only changes the FP-exception behaviour
+-  // (signal vs quiet) — the architectural NZCV output is identical for both
+-  // FCCMP and FCCMPE.  UCOMISS/UCOMISD on x86 already signal on SNaN by
+-  // setting #IA (matching FCCMPE), so we ignore the bit here; the host's
+-  // SIMD floating-point exception path follows the same trap behaviour as
+-  // a plain FpCompare.
+   void FpConditionalCompare(const Decoder::FpConditionalCompareArgs& args) {
+     if (args.ftype == 0b10) { Undefined(); return; }
+     if (args.ftype == 0b11 && !host_platform::kHasF16C) { success_ = false; return; }
+@@ -788,22 +749,19 @@
+     if (is_double) {
+       as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
+       as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
+-      as_.Ucomisd(xmm_n, xmm_m);
+     } else if (is_half) {
+-      // Widen both FP16 operands to FP32 via F16C, then UCOMISS (mirrors
+-      // FpCompare's half path).
++      // Widen both FP16 operands to FP32 as in FpCompare.
+       as_.Pxor(xmm_n, xmm_n);
+       as_.Pinsrw(xmm_n, {.base = Assembler::rbp, .disp = src_n_off}, int8_t{0});
+       as_.Vcvtph2ps(xmm_n, xmm_n);
+       as_.Pxor(xmm_m, xmm_m);
+       as_.Pinsrw(xmm_m, {.base = Assembler::rbp, .disp = src_m_off}, int8_t{0});
+       as_.Vcvtph2ps(xmm_m, xmm_m);
+-      as_.Ucomiss(xmm_n, xmm_m);
+     } else {
+       as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
+       as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
+-      as_.Ucomiss(xmm_n, xmm_m);
+     }
++    EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
+     SetHostNzcv(NzcvKind::kFp);
+     StoreHostNzcv();
+     nzcv_ = {};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+@@ -1323,259 +1323,75 @@
+         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+         return;
+       }
+-      // Vector FRINTN / FRINTM / FRINTP / FRINTZ / FRINTX / FRINTI
+-      // (FP32 .2S/.4S, FP64 .2D).
+-      //   FRINTN  -> ROUNDPS/PD imm=0 (round to nearest even).
+-      //   FRINTM  -> ROUNDPS/PD imm=1 (toward -inf, floor).
+-      //   FRINTP  -> ROUNDPS/PD imm=2 (toward +inf, ceil).
+-      //   FRINTZ  -> ROUNDPS/PD imm=3 (toward zero, trunc).
+-      //   FRINTX/FRINTI -> ROUNDPS/PD imm=4 (use MXCSR; default RNE matches ARM).
+-      // SSE4.1 ROUNDPS/PD natively accepts the imm; one instruction per vector.
+-      // The FP16 form (args.is_fp16) bails to the interpreter.
++      // Only FRINTX reports inexact. FRINTI also uses MXCSR.RC.
++      case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintxV:
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV: {
++        using Op = Decoder::AdvSimdTwoRegMiscOpcode;
++        const bool ties_away = args.opcode == Op::kFrintaV;
+         int8_t round_imm;
+         switch (args.opcode) {
+-          case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV: round_imm = 0x00; break;
+-          case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV: round_imm = 0x01; break;
+-          case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV: round_imm = 0x02; break;
+-          case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV: round_imm = 0x03; break;
+-          // FRINTX / FRINTI follow the current FPCR rounding mode; we treat
+-          // MXCSR (default RNE) as the canonical mode.  imm=0x04 sets the
+-          // ROUND* "use MXCSR" bit.
+-          default: round_imm = 0x04; break;
++          case Op::kFrintnV: round_imm = 0x08; break;
++          case Op::kFrintmV: round_imm = 0x09; break;
++          case Op::kFrintpV: round_imm = 0x0A; break;
++          case Op::kFrintzV: round_imm = 0x0B; break;
++          case Op::kFrintxV: round_imm = 0x04; break;
++          default: round_imm = 0x0C; break;  // FRINTI (unused for FRINTA)
+         }
+         if (args.is_fp16) {
+-          // .4H (Q=0) and .8H (Q=1) — F16C round-trip with ROUNDPS imm.
+-          // Per standing rule: F16C round-trip is exact for
+-          // FP16 unary FRINT*. Pattern identical to FSQRT FP16 but with
+-          // ROUNDPS instead of SQRTPS.
+           if (!host_platform::kHasF16C) { success_ = false; return; }
+-          SimdRegister xlo = AllocTempSimdReg();
+-          if (!success()) { return; }
+-          if (!args.q) {
+-            as_.Movq(xlo, {.base = Assembler::rbp, .disp = vn_off});
+-            as_.Vcvtph2ps(xlo, xlo);
+-            as_.Roundps(xlo, xlo, round_imm);
+-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
+-            // Vcvtps2ph already zeroes the upper 64 bits of xlo.
+-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
++          SimdRegister lo = AllocTempSimdReg();
++          SimdRegister hi = args.q ? AllocTempSimdReg() : no_simd_register;
++          if (!success()) return;
++          LoadVReg(lo, args.rn);
++          if (args.q) {
++            as_.Movdqa(hi, lo);
++            as_.Psrldq(hi, int8_t{8});
++            as_.Vcvtph2ps(hi, hi);
++          }
++          as_.Vcvtph2ps(lo, lo);
++          if (ties_away) {
++            EmitFrinta(lo, /*is_double=*/false, hi);
++            if (!success()) return;
+           } else {
+-            SimdRegister xhi = AllocTempSimdReg();
+-            if (!success()) { return; }
+-            as_.Movdqu(xhi, {.base = Assembler::rbp, .disp = vn_off});
+-            as_.Movdqa(xlo, xhi);
+-            as_.Vcvtph2ps(xlo, xlo);
+-            as_.Psrldq(xhi, int8_t{8});
+-            as_.Vcvtph2ps(xhi, xhi);
+-            as_.Roundps(xlo, xlo, round_imm);
+-            as_.Roundps(xhi, xhi, round_imm);
+-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
+-            as_.Vcvtps2ph(xhi, xhi, int8_t{0});
+-            as_.Pslldq(xhi, int8_t{8});
+-            as_.Por(xlo, xhi);
+-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
++            as_.Roundps(lo, lo, round_imm);
++            if (args.q) as_.Roundps(hi, hi, round_imm);
++          }
++          as_.Vcvtps2ph(lo, lo, int8_t{0});
++          if (args.q) {
++            as_.Vcvtps2ph(hi, hi, int8_t{0});
++            as_.Pslldq(hi, int8_t{8});
++            as_.Por(lo, hi);
+           }
++          StoreVReg(args.rd, lo);
+           return;
+         }
+-        // args.size for the FP variant of two-reg misc carries
+-        // (bit23=a, bit22=sz).  For the FRINTN/M/P/Z/X/I family the
+-        // decoder dispatches both bit23 values (decoder.h lines
+-        // 4397-4414): FRINTN/M/X come from bit23=0 (args.size 0b00/0b01),
+-        // FRINTP/Z/I from bit23=1 (args.size 0b10/0b11).  All four
+-        // values are valid here; only bit22 (the low bit) selects
+-        // FP32 vs FP64.  Mirrors the interpreter's `args.size & 1`
+-        // dispatch in interpreter.h.
+-        const bool is_double = (args.size & 1);
++        const bool is_double = args.size & 1;
+         if (is_double && !args.q) { Undefined(); return; }
+         SimdRegister xn = AllocTempSimdReg();
+-        if (!success()) { return; }
+-        as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
+-        if (is_double) {
++        if (!success()) return;
++        // Inactive lanes must not raise exceptions.
++        if (args.q) {
++          LoadVReg(xn, args.rn);
++        } else {
++          as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
++        }
++        if (ties_away) {
++          EmitFrinta(xn, is_double);
++          if (!success()) return;
++        } else if (is_double) {
+           as_.Roundpd(xn, xn, round_imm);
+         } else {
+           as_.Roundps(xn, xn, round_imm);
+         }
+-        if (!args.q) MaskLow64(xn);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+-        return;
+-      }
+-      // Vector FRINTA (FP32 .2S/.4S, FP64 .2D, FP16 .4H/.8H) -- "round to
+-      // nearest, ties away".
+-      // x86 ROUNDPS/PD has no ties-away mode, so use the identity
+-      //     FRINTA(x) = trunc(x + copysign(0.5, x))
+-      // already used by the scalar FRINTA JIT path.  Per-lane:
+-      // build (x AND sign_mask) OR half_pattern  ->  +/-0.5, add to x, ROUND
+-      // imm=3.  Bit-exact against ARM for all finite/NaN/Inf inputs (the
+-      // +0.5 nudge is a no-op when |x| >= 2^p; signed zeros preserved by
+-      // ROUNDPS imm=3; NaN/Inf propagate through ADDPS/ADDPD).
+-      // FP16 .4H/.8H runs the same trick in FP32 space via the F16C
+-      // round-trip (Vcvtph2ps -> ADDPS + ROUNDPS imm=3 -> Vcvtps2ph
+-      // imm=0).  Bit-exact for FP16 because: the widen-add-trunc-narrow
+-      // sequence preserves ARM's RNA result at every FP16 input (the
+-      // +0.5 nudge is exact in FP32; trunc gives an integer that, when
+-      // |x| <= 2^11, is representable in FP16 directly; when |x| > 2^11,
+-      // x itself is already integer in FP16 and trunc(x + sign*0.5) == x).
+-      case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV: {
+-        if (args.is_fp16) {
+-          if (!host_platform::kHasF16C) { success_ = false; return; }
+-          SimdRegister xlo = AllocTempSimdReg();
+-          SimdRegister smask = AllocTempSimdReg();
+-          SimdRegister half = AllocTempSimdReg();
+-          SimdRegister tmp = AllocTempSimdReg();
+-          if (!success()) { return; }
+-          Register gp_half = AllocTempReg();
+-          if (gp_half == no_register) { Undefined(); return; }
+-          // Build FP32 sign-bit broadcast mask.
+-          as_.Pcmpeqd(smask, smask);
+-          as_.Pslld(smask, int8_t{31});
+-          // Build pred(0.5) (FP32) broadcast across all 4 dwords (0.5 would round 0.4999.. up).
+-          as_.Movl(gp_half, int32_t{0x3EFFFFFF});
+-          as_.Movd(half, gp_half);
+-          as_.Pshufd(half, half, static_cast<int8_t>(0x00));
+-          if (!args.q) {
+-            // .4H: 4 FP16 lanes in low 64 bits of Vn.
+-            as_.Movq(xlo, {.base = Assembler::rbp, .disp = vn_off});
+-            as_.Vcvtph2ps(xlo, xlo);
+-            as_.Movdqa(tmp, xlo);
+-            as_.Pand(tmp, smask);   // tmp = sign(xlo) in FP32 sign-bit position
+-            as_.Por(tmp, half);     // tmp = copysign(0.5, xlo)
+-            as_.Addps(xlo, tmp);
+-            as_.Roundps(xlo, xlo, int8_t{0x03});
+-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
+-            // Vcvtps2ph zeroes the upper 64 bits of xlo.
+-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
+-          } else {
+-            SimdRegister xhi = AllocTempSimdReg();
+-            if (!success()) { return; }
+-            as_.Movdqu(xhi, {.base = Assembler::rbp, .disp = vn_off});
+-            // Low half: widen lanes 0-3 into xlo.
+-            as_.Vcvtph2ps(xlo, xhi);
+-            // High half: shift xhi right 8 bytes, then widen.
+-            as_.Psrldq(xhi, int8_t{8});
+-            as_.Vcvtph2ps(xhi, xhi);
+-            // FRINTA dance on low half; narrow immediately.
+-            as_.Movdqa(tmp, xlo);
+-            as_.Pand(tmp, smask);
+-            as_.Por(tmp, half);
+-            as_.Addps(xlo, tmp);
+-            as_.Roundps(xlo, xlo, int8_t{0x03});
+-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
+-            // FRINTA dance on high half; narrow.
+-            as_.Movdqa(tmp, xhi);
+-            as_.Pand(tmp, smask);
+-            as_.Por(tmp, half);
+-            as_.Addps(xhi, tmp);
+-            as_.Roundps(xhi, xhi, int8_t{0x03});
+-            as_.Vcvtps2ph(xhi, xhi, int8_t{0});
+-            // Recombine: xhi << 8 bytes; xlo |= xhi.
+-            as_.Pslldq(xhi, int8_t{8});
+-            as_.Por(xlo, xhi);
+-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
+-          }
+-          return;
+-        }
+-        // args.size for the FP variant of two-reg misc carries
+-        // (bit23=a, bit22=sz).  The decoder only dispatches kFrintaV when
+-        // bit23==0, so args.size is 0b00 (FP32 .2S/.4S) or 0b01 (FP64 .2D).
+-        // Reject any sneaky out-of-range size defensively; mirrors the
+-        // interpreter's `args.size & 1` FP32/FP64 dispatch (interpreter.h
+-        // around line 5850).
+-        if (args.size > 1) { Undefined(); return; }
+-        const bool is_double = (args.size & 1);
+-        if (is_double && !args.q) { Undefined(); return; }
+-        // FP64 magnitude gate uses PCMPGTQ (SSE4.2).  Bail to interpreter
+-        // on hosts that lack it (test only; Digitalis target CPUs have it).
+-        if (is_double && !host_platform::kHasSSE4_2) {
+-          success_ = false; return;
+-        }
+-        SimdRegister xn = AllocTempSimdReg();
+-        SimdRegister copysign = AllocTempSimdReg();
+-        SimdRegister half = AllocTempSimdReg();
+-        SimdRegister abs_bits = AllocTempSimdReg();
+-        if (!success()) { return; }
+-        as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
+-        // Per-lane |bits(xn)| -- IEEE-754 bits compare as unsigned int for
+-        // non-negative values; clearing the sign bit gives |bits(xn)|.
+-        as_.Pcmpeqd(abs_bits, abs_bits);              // all-ones
+-        if (is_double) {
+-          as_.Psrlq(abs_bits, int8_t{1});             // 0x7FFF.. per lane
+-        } else {
+-          as_.Psrld(abs_bits, int8_t{1});             // 0x7FFFFFFF per lane
+-        }
+-        as_.Pand(abs_bits, xn);                       // |bits(xn)|
+-        // Build the sign-bit mask in copysign, then AND with xn to extract
+-        // per-lane sign bits.
+-        as_.Pcmpeqd(copysign, copysign);
+-        if (is_double) {
+-          as_.Psllq(copysign, int8_t{63});
+-        } else {
+-          as_.Pslld(copysign, int8_t{31});
+-        }
+-        as_.Pand(copysign, xn);
+-        // Build per-lane pred(0.5) broadcast in half (FP32: 0x3EFFFFFF, FP64:
+-        // 0x3FDFFFFFFFFFFFFF).  Move via a GP scratch -> Movd/Movq -> Pshufd.
+-        Register gp_half = AllocTempReg();
+-        if (gp_half == no_register) { Undefined(); return; }
+-        if (is_double) {
+-          as_.Movq(gp_half, int64_t{0x3FDFFFFFFFFFFFFFLL});  // pred(0.5): 0.5 rounds 0.4999.. up
+-          as_.Movq(half, gp_half);
+-          // imm=0x44 = 01_00_01_00 -> broadcast low 64 bits across both
+-          // 64-bit lanes of the XMM.
+-          as_.Pshufd(half, half, static_cast<int8_t>(0x44));
+-        } else {
+-          as_.Movl(gp_half, int32_t{0x3EFFFFFF});  // pred(0.5)
+-          as_.Movd(half, gp_half);
+-          // imm=0x00 broadcast the low dword across all 4 dwords.
+-          as_.Pshufd(half, half, static_cast<int8_t>(0x00));
+-        }
+-        // copysign |= half  -> per-lane sign(xn) * 0.5.
+-        as_.Por(copysign, half);
+-        // Per-lane magnitude gate.  Broadcast the threshold bit pattern
+-        // (FP32 2^23 = 0x4B000000; FP64 2^52 = 0x4330000000000000) into
+-        // `half` (its 0.5 contents are no longer needed) and per-lane
+-        // signed-compare (threshold > abs_bits).  Both operands have
+-        // their sign bits clear (threshold is positive; abs_bits had its
+-        // sign bit masked), so signed and unsigned compare agree.
+-        //
+-        //   |x| <  threshold  ->  mask = all-ones  ->  addend preserved
+-        //                          (add-half-and-trunc rounds correctly)
+-        //   |x| >= threshold  ->  mask = 0         ->  addend zeroed
+-        //                          (xn+0 = xn; ROUNDPS/PD is no-op for
+-        //                          already-integer x, and propagates
+-        //                          NaN/Inf unchanged per Intel SDM).
+-        //
+-        // Without this gate, RNE round-half-to-even would bump
+-        // odd-mantissa integers >= 2^23 (FP32) / >= 2^52 (FP64) to the
+-        // next even because the 0.5 nudge lands a tie below the LSB.
+-        if (is_double) {
+-          as_.Movq(gp_half, int64_t{0x4330000000000000LL});  // 2^52
+-          as_.Movq(half, gp_half);
+-          as_.Pshufd(half, half, static_cast<int8_t>(0x44));
+-          as_.Pcmpgtq(half, abs_bits);
+-        } else {
+-          as_.Movl(gp_half, int32_t{0x4B000000});            // 2^23
+-          as_.Movd(half, gp_half);
+-          as_.Pshufd(half, half, static_cast<int8_t>(0x00));
+-          as_.Pcmpgtd(half, abs_bits);
+-        }
+-        as_.Pand(copysign, half);   // zero addend in already-integer lanes
+-        // xn += copysign(0.5, xn); truncate toward zero.
+-        if (is_double) {
+-          as_.Addpd(xn, copysign);
+-          as_.Roundpd(xn, xn, int8_t{0x03});
+-        } else {
+-          as_.Addps(xn, copysign);
+-          as_.Roundps(xn, xn, int8_t{0x03});
+-        }
+-        if (!args.q) MaskLow64(xn);
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
++        StoreVReg(args.rd, xn);
+         return;
+       }
++
+       // Vector FSQRT (FP32 .2S/.4S, FP64 .2D, FP16 .4H/.8H) -- per-lane
+       // square root.
+       //   FP32/FP64: SSE SQRTPS / SQRTPD; default MXCSR rounding (RNE)
+diff --git a/guest_os_primitives/arm64/guest_context_arch.h b/guest_os_primitives/arm64/guest_context_arch.h
+--- a/guest_os_primitives/arm64/guest_context_arch.h
++++ b/guest_os_primitives/arm64/guest_context_arch.h
+@@ -111,14 +111,15 @@
+     // The handler had its own FP environment. Go back to the interrupted one and apply what the
+     // handler changed in the context. MXCSR need not match FPCR: host code may have been
+     // interrupted, too. Only the rounding mode and FZ of FPCR have a counterpart in it.
+-    constexpr uint32_t kRmodeAndFz = 0b111u << 22;
+-    uint32_t mxcsr = mxcsr_;
+-    if ((cpu->cached_fpcr ^ cpu_.cached_fpcr) & kRmodeAndFz) {
+-      mxcsr = HostMxcsrWithGuestFpcr(mxcsr, cpu->cached_fpcr);
+-    }
+-    if (cpu->emulated_fpsr != cpu_.emulated_fpsr) {
+-      mxcsr &= ~_MM_EXCEPT_MASK;
+-    }
++    const uint32_t changed = cpu->cached_fpcr ^ cpu_.cached_fpcr;
++    constexpr uint32_t kFtzDaz = 1u << 15 | 1u << 6;
++    const uint32_t mask = ((changed & (3u << 22)) ? _MM_ROUND_MASK : 0) |
++                          ((changed & (1u << 24)) ? kFtzDaz : 0);
++    uint32_t mxcsr = (mxcsr_ & ~mask) | (HostMxcsrWithGuestFpcr(mxcsr_, cpu->cached_fpcr) & mask);
++    // Save merged pending host flags into FPSR. Only flags cleared by the handler must also
++    // disappear from MXCSR, or the next FPSR read would bring them back. DE has no guest bit.
++    const uint32_t cleared = cpu_.emulated_fpsr & ~cpu->emulated_fpsr;
++    mxcsr &= ~((cleared & 1u) | ((cleared & 0x1eu) << 1));
+     _mm_setcsr(mxcsr);
+ #endif
+   }
+diff --git a/guest_os_primitives/arm64/guest_signal_fp_env_test.cc b/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
+--- a/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
++++ b/guest_os_primitives/arm64/guest_signal_fp_env_test.cc
+@@ -234,7 +234,7 @@
+   ASSERT_EQ(0, pthread_create(&thread, nullptr, body, &mxcsr));
+   ASSERT_EQ(0, pthread_join(thread, nullptr));
+   EXPECT_EQ(mxcsr.unchanged, kMxcsr);
+-  EXPECT_EQ(mxcsr.changed, _MM_MASK_MASK | _MM_ROUND_UP | _MM_EXCEPT_DIV_ZERO);
++  EXPECT_EQ(mxcsr.changed, _MM_MASK_MASK | _MM_ROUND_UP | _MM_FLUSH_ZERO_ON | _MM_EXCEPT_DIV_ZERO);
+   EXPECT_EQ(mxcsr.default_nan, kMxcsr);
+ }
+
+diff --git a/guest_os_primitives/arm64/ucontext_layout_test.cc b/guest_os_primitives/arm64/ucontext_layout_test.cc
+--- a/guest_os_primitives/arm64/ucontext_layout_test.cc
++++ b/guest_os_primitives/arm64/ucontext_layout_test.cc
+@@ -219,7 +219,7 @@
+   ctx.Restore(&restored);
+   const uint32_t mxcsr = _mm_getcsr();
+   _mm_setcsr(test_mxcsr);
+-  EXPECT_EQ(mxcsr, _MM_MASK_MASK | 0x8040u) << "FZ is FTZ and DAZ, FPSR has all flags";
++  EXPECT_EQ(mxcsr, _MM_MASK_MASK) << "RMode and IXC changed, FZ did not";
+
+   for (size_t i = 0; i < 32; ++i) {
+     const __uint128_t expected =
+@@ -234,4 +234,33 @@
+       << "Restore must read fpcr from __reserved so handler writes propagate";
+ }
+
++TEST(UContextLayout, RestoreOnlyChangedFloatingPointFields) {
++  constexpr uint32_t kQc = 1u << 27;
++  constexpr uint32_t kFz = 1u << 24;
++  constexpr uint32_t kMxcsr = _MM_MASK_MASK | _MM_ROUND_DOWN | _MM_EXCEPT_DENORM |
++                              _MM_EXCEPT_INVALID | _MM_EXCEPT_DIV_ZERO | _MM_EXCEPT_INEXACT;
++  auto restore = [](uint32_t fpsr, uint32_t fpcr) {
++    GuestContext ctx;
++    CPUState cpu{};
++    const uint32_t saved = _mm_getcsr();
++    _mm_setcsr(kMxcsr);
++    ctx.Save(&cpu);
++    auto* reserved = static_cast<uint8_t*>(ctx.ptr()) + kUcMcontextOff + kReservedOff;
++    std::memcpy(reserved + kFpsimdFpsrOff, &fpsr, sizeof(fpsr));
++    std::memcpy(reserved + kFpsimdFpcrOff, &fpcr, sizeof(fpcr));
++    ctx.Restore(&cpu);
++    const uint32_t mxcsr = _mm_getcsr();
++    const uint32_t flags = cpu.emulated_fpsr | GetHostFpsrFlags();
++    _mm_setcsr(saved);
++    EXPECT_EQ(cpu.cached_fpcr, fpcr);
++    EXPECT_EQ(flags, fpsr);
++    return mxcsr;
++  };
++  constexpr uint32_t kFlags = 0x13u;  // IOC, DZC, IXC
++  EXPECT_EQ(restore(kFlags | kQc, 0), kMxcsr);
++  EXPECT_EQ(restore(kFlags, kFz), kMxcsr | 0x8040u);
++  EXPECT_EQ(restore(kFlags & ~2u, 0), kMxcsr & ~_MM_EXCEPT_DIV_ZERO);
++  EXPECT_EQ(restore(0, 0), _MM_MASK_MASK | _MM_ROUND_DOWN | _MM_EXCEPT_DENORM);
++}
++
+ }  // namespace berberis
