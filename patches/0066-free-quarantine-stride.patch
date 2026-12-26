@@ -1,0 +1,152 @@
+diff --git a/Android.bp b/Android.bp
+--- a/Android.bp
++++ b/Android.bp
+@@ -444,6 +444,7 @@ cc_test_host {
+                 "libberberis_kernel_api_arm64_unit_tests",
+                 "libberberis_guest_os_primitives_arm64_unit_tests",
+                 "libberberis_digitalis_extra_proxy_arm64_unit_tests",
++                "libberberis_proxy_libc_arm64_unit_tests",
+                 "libberberis_decoder_arm64_unit_tests",
+                 "libberberis_interpreter_arm64_unit_tests",
+                 "libberberis_runtime_arm64_unit_tests",
+diff --git a/android_api/libc/Android.bp b/android_api/libc/Android.bp
+--- a/android_api/libc/Android.bp
++++ b/android_api/libc/Android.bp
+@@ -51,4 +51,15 @@ cc_library_shared {
+         },
+     },
+ }
++
++cc_test_library {
++    name: "libberberis_proxy_libc_arm64_unit_tests",
++    defaults: ["berberis_arm64_defaults"],
++    host_supported: true,
++    srcs: [
++        "free_quarantine.cc",
++        "free_quarantine_test.cc",
++    ],
++    shared: { enabled: false },
++}
+ // endregion
+diff --git a/android_api/libc/free_quarantine.cc b/android_api/libc/free_quarantine.cc
+--- a/android_api/libc/free_quarantine.cc
++++ b/android_api/libc/free_quarantine.cc
+@@ -50,10 +50,15 @@
+
+ constexpr size_t kQuarantineSize = 1024;
+-std::atomic<void*> g_quarantine[kQuarantineSize];
+-std::atomic<uint64_t> g_quarantine_idx{0};
++// Nine pointer slots put consecutive reservations on different 64-byte
++// cache lines. An odd stride permutes the power-of-two ring, so a slot is
++// reused every 1024 calls, even across uint64_t wraparound.
++constexpr uint64_t kSlotStride = 9;
++static_assert((kQuarantineSize & (kQuarantineSize - 1)) == 0 && kSlotStride % 2 == 1);
++alignas(64) std::atomic<void*> g_quarantine[kQuarantineSize];
++alignas(64) std::atomic<uint64_t> g_quarantine_idx{0};
+
+ // Returns the evicted (oldest) pointer to actually free, or nullptr.
+ void* QuarantineSwap(void* ptr) {
+-  uint64_t i = g_quarantine_idx.fetch_add(1, std::memory_order_relaxed) % kQuarantineSize;
++  uint64_t i = g_quarantine_idx.fetch_add(kSlotStride, std::memory_order_relaxed) % kQuarantineSize;
+   return g_quarantine[i].exchange(ptr, std::memory_order_acq_rel);
+ }
+diff --git a/android_api/libc/free_quarantine_test.cc b/android_api/libc/free_quarantine_test.cc
+new file mode 100644
+--- /dev/null
++++ b/android_api/libc/free_quarantine_test.cc
+@@ -0,0 +1,95 @@
++// Copyright (C) 2026 jinghero
++// SPDX-License-Identifier: Apache-2.0
++
++#include <atomic>
++#include <cstddef>
++#include <thread>
++
++#include "gtest/gtest.h"
++
++extern "C" void __wrap_free(void* ptr);
++
++namespace {
++
++constexpr size_t kSlots = 1024;
++constexpr size_t kThreads = 8;
++constexpr size_t kCount = 32 * kSlots;
++
++// Stable addresses stand in for allocations. Flush with a different sentinel
++// so repeated or shuffled tests start with no tracked pointers in the ring.
++char tokens[kCount];
++char sentinel;
++std::atomic<unsigned> releases[kCount];
++std::atomic<unsigned> null_frees;
++
++void Flush() {
++  for (size_t i = 0; i < kSlots; ++i) {
++    __wrap_free(&sentinel);
++  }
++}
++
++class FreeQuarantine : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    Flush();
++    for (auto& count : releases) {
++      count = 0;
++    }
++    null_frees = 0;
++  }
++};
++
++TEST_F(FreeQuarantine, OneFullTurnBeforeEviction) {
++  for (size_t i = 0; i < kCount; ++i) {
++    __wrap_free(nullptr);
++    if (i >= kSlots) {
++      ASSERT_EQ(releases[i - kSlots].load(), 0u);
++    }
++    __wrap_free(&tokens[i]);
++    if (i >= kSlots) {
++      ASSERT_EQ(releases[i - kSlots].load(), 1u);
++    }
++  }
++  EXPECT_EQ(null_frees.load(), kCount);
++  for (size_t i = kCount - kSlots; i < kCount; ++i) {
++    EXPECT_EQ(releases[i].load(), 0u);
++  }
++}
++
++TEST_F(FreeQuarantine, ConcurrentEvictionReleasesEachOnce) {
++  std::atomic<size_t> ready{0};
++  std::thread workers[kThreads];
++  for (size_t t = 0; t < kThreads; ++t) {
++    workers[t] = std::thread([t, &ready] {
++      ++ready;
++      while (ready.load() != kThreads) {
++        std::this_thread::yield();
++      }
++      for (size_t i = t; i < kCount; i += kThreads) {
++        __wrap_free(&tokens[i]);
++      }
++    });
++  }
++  for (auto& worker : workers) {
++    worker.join();
++  }
++  size_t pending = 0;
++  for (auto& count : releases) {
++    pending += count.load() == 0;
++  }
++  EXPECT_EQ(pending, kSlots);
++  Flush();
++  for (auto& count : releases) {
++    ASSERT_EQ(count.load(), 1u);
++  }
++}
++
++}  // namespace
++
++extern "C" void __real_free(void* ptr) {
++  if (ptr == nullptr) {
++    ++null_frees;
++  } else if (ptr != &sentinel) {
++    ++releases[static_cast<char*>(ptr) - tokens];
++  }
++}
