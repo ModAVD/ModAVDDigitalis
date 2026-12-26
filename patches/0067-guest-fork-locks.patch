@@ -1,5 +1,5 @@
 diff --git a/guest_os_primitives/arm64/guest_signal_lock_test.cc b/guest_os_primitives/arm64/guest_signal_lock_test.cc
-index e7e6d7e55ff7962f0aefa752aa3d18a00a74d4d5..5c3bd83836d6b86570f7f8db850306599404b639 100644
+index e7e6d7e55ff7962f0aefa752aa3d18a00a74d4d5..9b33bd1b1e8de1014bae3565ae3fdb12d0229684 100644
 --- a/guest_os_primitives/arm64/guest_signal_lock_test.cc
 +++ b/guest_os_primitives/arm64/guest_signal_lock_test.cc
 @@ -19,7 +19,10 @@
@@ -38,7 +38,7 @@ index e7e6d7e55ff7962f0aefa752aa3d18a00a74d4d5..5c3bd83836d6b86570f7f8db85030659
 
  #include "guest_thread_manager_impl.h"
 
-@@ -399,6 +409,265 @@ TEST(GuestSignal, HandlerMakesCodeExecutable) {
+@@ -399,6 +409,296 @@ TEST(GuestSignal, HandlerMakesCodeExecutable) {
    EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
  }
 
@@ -150,6 +150,37 @@ index e7e6d7e55ff7962f0aefa752aa3d18a00a74d4d5..5c3bd83836d6b86570f7f8db85030659
 +    }
 +    cache->SetTranslatedAndUnlock(
 +        pc, entry, sizeof(code), GuestCodeEntry::Kind::kLiteTranslated, {kEntryInterpret, 0});
++  });
++}
++
++// While the clone caller is suspended, the child may depend on a sibling
++// acquiring a lock taken for the fork. Start the acquisition from the child
++// so that it cannot complete before the kernel has copied the address space.
++TEST(GuestFork, VforkWithoutVmLetsSiblingUseWrapperCache) {
++  CheckFork([] {
++    int request[2], reply[2];
++    if (pipe(request) != 0 || pipe(reply) != 0) {
++      _exit(2);
++    }
++    std::thread sibling([&] {
++      char token;
++      if (read(request[0], &token, 1) != 1) {
++        _exit(3);
++      }
++      std::lock_guard lock{GuestFunctionWrapperMutexForFork()};
++      if (write(reply[1], &token, 1) != 1) {
++        _exit(4);
++      }
++    });
++    pid_t pid = CallGuestSyscall(kGuestNrClone, CLONE_VFORK | SIGCHLD);
++    if (pid == 0) {
++      char token;
++      _exit(write(request[1], "x", 1) == 1 && read(reply[0], &token, 1) == 1 ? 0 : 5);
++    }
++    if (!ExitedCleanly(pid)) {
++      _exit(6);
++    }
++    sibling.join();
 +  });
 +}
 +
