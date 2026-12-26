@@ -21,6 +21,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0047-small-races`](0047-small-races.patch) | 修正两处多线程同时读写的小问题。 | Fixes two small issues when several threads read and write at the same time. |
 | [`0066-isb-refetch`](0066-isb-refetch.patch) | 两层翻译器都在 `ISB` 处结束当前翻译，重新查找下一条指令，避免继续执行其他线程已替换的旧代码。 | Both translators end the region at `ISB` and look up the next instruction again, so they see code replaced by another thread. |
 | [`0067-guest-fork-locks`](0067-guest-fork-locks.patch) | 派生子进程时保护回调包装表。不共享内存的 `CLONE_VFORK` 也保护各张表，并让父进程的其他线程继续运行。共享内存的独立进程可能比创建者活得更久，两边改用同步优化。 | Protects the callback cache across fork. A `CLONE_VFORK` that copies memory also protects the other tables while allowing other parent threads to continue. When a process shares memory and can outlive its creator, both use synchronous optimization. |
+| [`0069-libc-fork-locks`](0069-libc-fork-locks.patch) | 应用通过 libc 的 `fork()` 派生子进程时，也按相同顺序锁住转译层的各张表，子进程会清掉其他线程未完成的翻译。 | Host `fork()`, including calls from the guest libc proxy, locks the runtime tables in the same order as `clone`. The child discards unfinished translations from other threads. |
 
 ## 浮点 / Floating point
 
