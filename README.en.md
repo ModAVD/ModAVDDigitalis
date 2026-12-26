@@ -22,11 +22,17 @@ The ModAVD package for Windows includes this component, and Google Play instance
 2. The checks build the new component, run the tests and fail when comparing the result with `SHA256SUMS`. The `modavd-digitalis-unpinned` artifact already holds the component, so it can be tried on a device right away.
 3. Take the new list from the same run's `built-SHA256SUMS` artifact, replace the one in the repository and push again. The build must now match the new list. This run and the device test can go on at the same time: if the `SHA256SUMS` in the ZIP that was tried is the same as the new list in the repository, it is the same component. The ZIPs themselves may differ, because they contain the build date.
 
+When several PRs change `patches/` or `upstream.json`, the one merged later has to repeat this:
+
+1. Bring in the latest main. If `SHA256SUMS` conflicts, take main's copy as it is for now.
+2. If the numbers of your new patches clash with main, give yours the next numbers and update `patches/README.md`.
+3. Push, take `built-SHA256SUMS` from the new run, replace the file and push again. Two lists cannot be combined by hand.
+
 Please send general fixes upstream as well. Once upstream has a fix, it is removed here.
 
 ## Releasing
 
-Update `VERSION`, merge, then push a `vX.Y.Z` tag on that commit of main. CI builds again, runs the tests, checks the hashes and publishes.
+The maintainer releases. Update `VERSION`, merge, then push a `vX.Y.Z` tag on that commit of main. CI builds again, runs the tests, checks the hashes and publishes. Something added or removed raises the second number; fixes and changes alone raise the third. A pushed tag cannot be changed or deleted, so first make sure that every new file in `changelog.d/` has exactly two lines.
 
 ## The component
 
@@ -49,6 +55,10 @@ Append `runtime-diagnostics` to the existing comma-separated list and write the 
 Fully stop and restart the app, reproduce the problem and collect logcat. Look for `JIT break` (the first 20 and every 50,000th occurrence), `DlOpen ENTER` and `DlOpen EXIT` (the start and end of guest library loading), and `interp #` (samples from the first 25 interpreter entries).
 
 Afterwards, restore the original value of `berberis.flags` and restart the app. If the property was originally unset, cold boot the instance to clear the temporary setting.
+
+## Contributing
+
+Report problems in [ModAVD's Issues](https://github.com/ModAVD/ModAVD/issues). [Contributing](https://modavd.github.io/en/develop/) explains how to open a PR and how it is reviewed. The rules for AI tools are in [AGENTS.en.md](AGENTS.en.md).
 
 ## License
 

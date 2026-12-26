@@ -22,11 +22,17 @@ ModAVD 的 Windows 整包自带这个组件，新引擎的 Google Play 实例默
 2. 检查会编出新的组件、跑完测试，在和 `SHA256SUMS` 对比那一步失败。这时附件 `modavd-digitalis-unpinned` 里已经有组件，可以先拿去上机测试。
 3. 从同一次运行的 `built-SHA256SUMS` 附件取新清单，替换仓库里的那份，再推一次。构建结果要和新清单一致。测试和这一轮可以同时进行：测过的压缩包里的 `SHA256SUMS` 和仓库里的新清单相同，就是同一个组件。压缩包本身的哈希可能不同，因为里面写着编译日期。
 
+几个 PR 都改了 `patches/` 或 `upstream.json` 时，后合的那个要重做一遍：
+
+1. 并入最新的 main，`SHA256SUMS` 冲突时先整份用 main 的。
+2. 新加的补丁和 main 撞号，就改成下一个编号，并更新 `patches/README.md`。
+3. 推一次，从新的运行里取 `built-SHA256SUMS`，替换后再推。两份清单不能手工拼。
+
 通用的修复请同时提给上游，上游收了就从这里删掉。
 
 ## 发版
 
-更新 `VERSION`，合并后在 main 的提交上推 `vX.Y.Z` tag。CI 重新编译、跑测试、核对哈希，再发布。
+由维护者发版。更新 `VERSION`，合并后在 main 的提交上推 `vX.Y.Z` tag。CI 重新编译、跑测试、核对哈希，再发布。有新增或移除进第二位，只有修复或变更进第三位。tag 推上去就不能改也不能删，推之前确认 `changelog.d/` 里新加的文件都正好两行。
 
 ## 组件
 
@@ -49,6 +55,10 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 彻底退出并重新启动应用，复现问题后收集 logcat。查找 `JIT break`（前 20 次，之后每 5 万次记录一次）、`DlOpen ENTER` 和 `DlOpen EXIT`（客体库加载起止）、`interp #`（前 25 次进入解释器时采样）。
 
 排查完把 `berberis.flags` 恢复为原值，再重启应用。原来没有这个属性时，冷启动实例即可清除临时设置。
+
+## 参与
+
+问题开在 [ModAVD 的 Issues](https://github.com/ModAVD/ModAVD/issues)。PR 怎么提、怎么审见[参与开发](https://modavd.github.io/develop/)，给 AI 工具看的规矩在 [AGENTS.md](AGENTS.md)。
 
 ## 许可
 

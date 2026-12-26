@@ -16,7 +16,7 @@
 
 ## 编译安卓测试程序
 
-测试程序用 AOSP 源码树里的 Bionic 和 zlib，所以先编一遍组件。下面的步骤和 [CI 的构建](../.github/actions/build-component/action.yml)相同，版本取自 `upstream.json`。先装好 `binutils`、`e2fsprogs`、`erofs-utils` 和 `jq`。要下载数 GB，路径不能有空格。
+测试程序用 AOSP 源码树里的 Bionic 和 zlib，所以先编一遍组件。下面的步骤按 `upstream.json` 获取源码，和 [CI](../.github/actions/build-component/action.yml) 一样用 `scripts/component.py apply` 核对源码版本，分别给转译器和 `native_bridge_support` 打补丁。先装好 `binutils`、`e2fsprogs`、`erofs-utils` 和 `jq`。要下载数 GB，路径不能有空格。
 
 ```sh
 set -eu
@@ -28,9 +28,7 @@ git -C "$work/packaging" checkout --detach "$packaging"
 python3 "$tools/fetch_aosp_libs.py" --android "$android" --work-dir "$work" \
     --framework-out "$work/framework-libs" --guest-out "$work/guest-libs"
 python3 "$tools/fetch_source.py" --android "$android" --top "$work/aosp" --jobs 4 --bt-ref "$translator"
-for file in patches/*.patch; do
-    patch --batch --forward --fuzz=0 -p1 -d "$work/aosp/frameworks/libs/binary_translation" < "$file"
-done
+python3 -I -B scripts/component.py apply "$work/aosp"
 "$tools/build.sh" "$work/aosp" "$work/framework-libs"
 bash bench/workloads/build-android.sh "$work/aosp" "$work/cpu"
 ```
