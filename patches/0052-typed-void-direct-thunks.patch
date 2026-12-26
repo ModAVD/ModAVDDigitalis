@@ -1,3 +1,38 @@
+diff --git a/Android.bp b/Android.bp
+--- a/Android.bp
++++ b/Android.bp
+@@ -437,6 +437,7 @@ cc_test_host {
+             whole_static_libs: [
+                 "libberberis_tests_main",
+                 "libberberis_backend_arm64_to_x86_64_unit_tests",
++                "libberberis_code_gen_lib_arm64_unit_tests",
+                 "libberberis_heavy_optimizer_arm64_unit_tests",
+                 "libberberis_lite_translator_arm64_to_x86_64",
+                 "libberberis_lite_translator_arm64_to_x86_64_unit_tests",
+diff --git a/cpu_emulation/code_gen_lib/Android.bp b/cpu_emulation/code_gen_lib/Android.bp
+--- a/cpu_emulation/code_gen_lib/Android.bp
++++ b/cpu_emulation/code_gen_lib/Android.bp
+@@ -182,2 +182,20 @@ cc_library_static {
+ }
++
++cc_test_library {
++    name: "libberberis_code_gen_lib_arm64_unit_tests",
++    defaults: ["berberis_arm64_defaults"],
++    host_supported: true,
++    srcs: ["code_gen_lib_test.cc"],
++    header_libs: [
++        "berberis_test_utils_headers",
++        "libberberis_base_headers",
++        "libberberis_code_gen_lib_headers",
++        "libberberis_guest_abi_arm64_headers",
++        "libberberis_guest_state_arm64_headers",
++        "libberberis_runtime_primitives_headers",
++    ],
++    shared: {
++        enabled: false,
++    },
++}
+ // endregion
 diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
 index 682b259..d7b01b8 100644
 --- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc

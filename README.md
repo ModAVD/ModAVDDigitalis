@@ -11,7 +11,7 @@ ModAVD 的 Windows 整包自带这个组件，新引擎的 Google Play 实例默
 | 文件 | 作用 |
 |---|---|
 | `upstream.json` | 钉住的上游打包工具和转译器提交 |
-| [`patches/`](patches/README.md) | 我们的补丁，按编号顺序打在转译器仓库上，每个补丁做什么见其中的 README |
+| [`patches/`](patches/README.md) | 转译器和 `native_bridge_support` 的补丁，按目录分别编号，具体作用见补丁清单 |
 | `SHA256SUMS` | 组件 `system/` 目录下每个文件的哈希，构建结果必须和它一致 |
 | `VERSION`、`changelog.d/` | 组件版本和更新说明 |
 | [`bench/`](bench/README.md) | 测转译速度、核对浮点结果的工具，不进组件 |
@@ -39,6 +39,16 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 3. 冷启动。实例里已有旧版时，第一次冷启动沿用旧版，再冷启动一次换成新的。
 
 压缩包里 `MANIFEST.txt` 的 `modavd-version` 是仓库 `VERSION` 里的版本号，`modavd-patch-count` 是打包时的补丁数。同版本的不同构建用 `SHA256SUMS` 区分。
+
+## 排障日志
+
+排查应用启动卡住或指令翻译失败时，可以在使用 Digitalis 的实例里临时打开详细日志。在有权设置系统属性的 Android shell 里运行 `getprop | grep -F 'berberis.flags]'`，记下 `berberis.flags` 的原值。只有列表里没有这一项时，才沿用 `ro.berberis.flags` 的值。
+
+在原有的逗号分隔列表末尾加上 `runtime-diagnostics`，用 `setprop berberis.flags` 写回完整列表。例如，原来只有 `accurate-sigsegv` 时，运行 `setprop berberis.flags accurate-sigsegv,runtime-diagnostics`。原来没有开关时，运行 `setprop berberis.flags runtime-diagnostics`。
+
+彻底退出并重新启动应用，复现问题后收集 logcat。查找 `JIT break`（前 20 次，之后每 5 万次记录一次）、`DlOpen ENTER` 和 `DlOpen EXIT`（客体库加载起止）、`interp #`（前 25 次进入解释器时采样）。
+
+排查完把 `berberis.flags` 恢复为原值，再重启应用。原来没有这个属性时，冷启动实例即可清除临时设置。
 
 ## 许可
 
