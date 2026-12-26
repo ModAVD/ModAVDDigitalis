@@ -16,7 +16,7 @@ Building needs Linux x86-64. Run all commands from the repository root. These to
 
 ## Building the Android test programs
 
-The test programs use Bionic and zlib from the AOSP source tree, so build the component once first. The steps are those of the [CI build](../.github/actions/build-component/action.yml), with the versions from `upstream.json`. Install `binutils`, `e2fsprogs`, `erofs-utils` and `jq` first. This downloads several gigabytes, and paths must not contain spaces.
+The test programs use Bionic and zlib from the AOSP source tree, so build the component once first. The steps below fetch the sources using the pins in `upstream.json`. Like [CI](../.github/actions/build-component/action.yml), they use `scripts/component.py apply` to verify the source revisions and patch both the translator and `native_bridge_support`. Install `binutils`, `e2fsprogs`, `erofs-utils` and `jq` first. This downloads several gigabytes, and paths must not contain spaces.
 
 ```sh
 set -eu
@@ -28,9 +28,7 @@ git -C "$work/packaging" checkout --detach "$packaging"
 python3 "$tools/fetch_aosp_libs.py" --android "$android" --work-dir "$work" \
     --framework-out "$work/framework-libs" --guest-out "$work/guest-libs"
 python3 "$tools/fetch_source.py" --android "$android" --top "$work/aosp" --jobs 4 --bt-ref "$translator"
-for file in patches/*.patch; do
-    patch --batch --forward --fuzz=0 -p1 -d "$work/aosp/frameworks/libs/binary_translation" < "$file"
-done
+python3 -I -B scripts/component.py apply "$work/aosp"
 "$tools/build.sh" "$work/aosp" "$work/framework-libs"
 bash bench/workloads/build-android.sh "$work/aosp" "$work/cpu"
 ```

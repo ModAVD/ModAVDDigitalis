@@ -76,7 +76,19 @@ diff --git a/cpu_emulation/code_gen_lib/code_gen_lib_test.cc b/cpu_emulation/cod
    EXPECT_TRUE(g_called);
    EXPECT_EQ(ToGuestAddr(&g_ret_insn), g_state.cpu.insn_addr);
    EXPECT_EQ(ToGuestAddr(&g_arg), g_state.cpu.x[0]);
-@@ -129,7 +139,7 @@
+@@ -144,7 +154,11 @@ TEST(CodeGenLib, DirectVoidStackArgumentsSevenAndEight) {
+     g_state.cpu.x[6] = 0xa5a5'face'8000'0000ULL;
+     g_state.cpu.x[7] = 0x1234'5678'cafe'beefULL;
+     SetLinkRegister(g_state.cpu, ToGuestAddr(&g_ret_insn));
++    void* saved_data = g_state.instrument_data;
++    g_state.instrument_data = &g_instrumentation_dummy[1];
+     TestingRunGeneratedCode(&g_state, exec.get(), ToGuestAddr(&g_ret_insn));
++    EXPECT_EQ(g_state.instrument_data, &g_instrumentation_dummy[1]);
++    g_state.instrument_data = saved_data;
+     EXPECT_TRUE(g_called);
+     EXPECT_EQ(ToGuestAddr(&g_ret_insn), g_state.cpu.insn_addr);
+     EXPECT_EQ(0xa5a5'face'8000'0000ULL, g_state.cpu.x[6]);
+@@ -252,7 +266,7 @@
  void GenMoveResidenceToReg(MachineCode* machine_code) {
    x86_64::Assembler as(machine_code);
    // Perform x0 = ThreadState::residence.
@@ -85,7 +97,7 @@ diff --git a/cpu_emulation/code_gen_lib/code_gen_lib_test.cc b/cpu_emulation/cod
    as.Movq({.base = as.rbp, .disp = offsetof(ThreadState, cpu.x[0])}, as.rdx);
    as.Jmp(kEntryExitGeneratedCode);
  }
-@@ -142,6 +152,9 @@
+@@ -265,6 +279,9 @@
  
  void CheckResidenceTrampoline(void*, ThreadState* state) {
    EXPECT_EQ(state->residence, kOutsideGeneratedCode);
@@ -95,7 +107,7 @@ diff --git a/cpu_emulation/code_gen_lib/code_gen_lib_test.cc b/cpu_emulation/cod
  }
  
  void AddToTranslationCache(GuestAddr guest_addr, HostCodePiece host_code_piece) {
-@@ -172,8 +185,16 @@
+@@ -295,8 +312,16 @@
    g_state.cpu.insn_addr = 0;
    SetLinkRegister(g_state.cpu, ToGuestAddr(&g_ret_insn));
    EXPECT_EQ(g_state.residence, kOutsideGeneratedCode);
