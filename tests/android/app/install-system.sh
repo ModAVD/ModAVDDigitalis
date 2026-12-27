@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 # Only invoked by hosted CI on a newly created, writable Google APIs AVD.
-# No production device, verified-boot toggle, policy change or privilege plugin.
+# No production device, explicit verity command, policy change or privilege plugin.
 set -eu
 [ "$(id -u)" = 0 ]
 [ "$(getprop ro.build.version.sdk)" = 37 ]

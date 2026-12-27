@@ -45,12 +45,15 @@ printf '\ndisk.dataPartition.size=6G\n' >> "$ini"
 emulator -list-avds | grep -Fx digitalis-ci
 emulator -accel-check
 extra=()
+memory=2048
 if [[ "$ANDROID_SHARD" == app ]]; then
   cp "$RUNNER_TEMP/android-apk/"{probe.apk,app-elf.txt,apk-badging.txt} "$out/"
   extra=(-writable-system)
+  # Android system_server plus a distinct instrumentation JVM needs headroom.
+  memory=4096
 fi
 emulator @digitalis-ci "${extra[@]}" -port 5560 -wipe-data -no-metrics -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect \
-  -accel on -cores 2 -memory 2048 >"$out/emulator.log" 2>&1 &
+  -accel on -cores 2 -memory "$memory" >"$out/emulator.log" 2>&1 &
 emu=$!
 trap 'adb -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true; kill "$emu" 2>/dev/null || true' EXIT
 timeout 240 adb -s "$ANDROID_SERIAL" wait-for-device

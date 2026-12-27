@@ -130,7 +130,8 @@ def main():
 
     def install_default():
         # This is the documented writable SDK emulator path. Do not change
-        # verified-boot configuration, policy or any separate device.
+        # native SELinux policy or any separate device. Standard remount on this
+        # writable userdebug image may itself report verity disabled/overlayfs.
         root()
         remount = adb("remount", log="adb-remount.txt")
         if "disable-verity" in remount or "verity is enabled" in remount.lower():
@@ -192,6 +193,53 @@ def main():
             "labels": label_match,
         }
 
+    def diagnostics(name):
+        # Capture failures immediately; a crash/restart can overwrite the small
+        # default logcat ring long before the last independent case finishes.
+        for log, command in (
+                (f"{name}-crash.txt", ("logcat", "-b", "crash", "-d", "-t", "1500")),
+                (f"{name}-events.txt", ("logcat", "-b", "events", "-d", "-t", "1500")),
+                (f"{name}-logcat.txt", ("logcat", "-b", "all", "-d", "-t", "2500")),
+                (f"{name}-dmesg.txt", ("shell", "dmesg")),
+                (f"{name}-meminfo.txt", ("shell", "cat", "/proc/meminfo"))):
+            try:
+                adb(*command, log=log, timeout=30)
+            except (ValueError, OSError, sp.SubprocessError) as error:
+                if not (out / log).exists():
+                    (out / log).write_text(str(error))
+
+    def stable_service():
+        deadline = time.monotonic() + 100
+        stable_since = None
+        previous = None
+        while time.monotonic() < deadline:
+            try:
+                identity = (adb("shell", "pidof", "zygote64").strip(),
+                            adb("shell", "pidof", "system_server").strip())
+                ready = (all(re.fullmatch(r"\d+", pid) for pid in identity)
+                         and prop("sys.boot_completed") == "1"
+                         and adb("shell", "service", "check", "activity").strip().endswith(": found")
+                         and adb("shell", "service", "check", "package").strip().endswith(": found"))
+                if ready and identity == previous:
+                    if time.monotonic() - stable_since >= 3:
+                        break
+                elif ready:
+                    stable_since = time.monotonic()
+                    previous = identity
+                else:
+                    stable_since = previous = None
+            except (ValueError, OSError, sp.SubprocessError):
+                stable_since = previous = None
+            time.sleep(1)
+        else:
+            raise TimeoutError("system_server/activity/package services did not become stable")
+        maps = adb("shell", "cat", f"/proc/{identity[0]}/maps")
+        if prop("ro.dalvik.vm.native.bridge") != "libberberis_arm64.so" \
+                or "/libberberis_arm64.so" not in maps or "/libndk_translation.so" in maps:
+            raise ValueError("Current zygote no longer maps Digitalis")
+        return identity
+
+
     def measure(entry, call):
         row = results[entry]
         row.update(status="running")
@@ -203,6 +251,7 @@ def main():
         save()
         if row["actual"] != row["expected"] or row["status"] != "observed":
             print(f"{entry}: {row['status']}: {row.get('diagnostic', 'value mismatch')}", flush=True)
+            diagnostics(entry.replace(":", "-"))
             return False
         print(f"{entry}: matched", flush=True)
         return True
@@ -214,6 +263,7 @@ def main():
         return adb("shell", "dumpsys", "package", PACKAGE, log="app-package.txt")
 
     def start_app():
+        before = stable_service()
         info = install_app()
         abi = re.findall(r"^\s*primaryCpuAbi=(\S+)$", info, re.M)
         adb("shell", "am", "start", "-W", "-n", PACKAGE + "/.MainActivity", log="app-start.txt")
@@ -235,6 +285,9 @@ def main():
             time.sleep(1)
         if not re.fullmatch(r"\d+", pid):
             raise ValueError("No ARM64 app process")
+        after = stable_service()
+        if after != before:
+            raise ValueError(f"Android restarted services during Activity launch: {before} -> {after}")
         maps = adb("shell", "cat", f"/proc/{pid}/maps", log="app-maps.txt")
         return {"abi": abi[0] if len(set(abi)) == 1 else abi, "marker": marker,
                 "bridge_mapped": "/libberberis_arm64.so" in maps,
@@ -242,7 +295,11 @@ def main():
                 "native_mapped": "/libprobe.so" in maps}
 
     def jni_case(name):
+        before = stable_service()
         adb("shell", "am", "force-stop", PACKAGE)
+        after_stop = stable_service()
+        if after_stop != before:
+            raise ValueError(f"Android restarted services during force-stop: {before} -> {after_stop}")
         data = adb("shell", "am", "instrument", "-w", "-r", "-e", "case", name,
                    PACKAGE + "/.ProbeInstrumentation", timeout=90, log=f"jni-{name}.txt")
         cases = re.findall(r"^INSTRUMENTATION_RESULT: case=(.*)$", data, re.M)
@@ -250,9 +307,13 @@ def main():
         if cases != [name] or len(values) != 1 or not re.search(
                 r"^INSTRUMENTATION_CODE: -1$", data, re.M):
             raise ValueError(f"{name}: no successful typed receipt: {data[-2000:]}")
+        after = stable_service()
+        if after != before:
+            raise ValueError(f"Android restarted services during JNI test: {before} -> {after}")
         return base64.b64decode(values[0], validate=True).decode("utf-8")
 
     if measure("bridge:zygote-pr-hash", check_bridge):
+        diagnostics("before-app")
         # Even if activity launch fails, try every independent instrumentation
         # invocation. Each is a fresh app process, and records its own crash.
         measure("app:apk-arm64", start_app)
