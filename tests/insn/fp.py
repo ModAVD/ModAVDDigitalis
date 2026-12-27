@@ -157,7 +157,7 @@ def representatives():
                     (op in (12, 13, 14) and (sz < 2 or (u and op == 14))) or
                     (op == 22 and (not u or sz != 1))):
                     continue
-                yield b | 0x210800 | op << 12
+                yield b | 0x200800 | op << 12
             for op in (12, 13, 15):
                 if (not u and sz & 1) or (op == 13 and sz >= 2):
                     continue
@@ -200,9 +200,14 @@ def inventory(rows):
 def entries(selected, category):
     used = set()
     for word, f in sorted(selected.items()):
-        yield word, word, False
-        # The plain entry checks the untouched result; the adjacent consumer tests forwarding.
         n = int(word, 16)
+        # Production deliberately declines short regions doing FP32 FMA (20 guest
+        # instructions). Preserve all captured state while making the real production
+        # threshold achievable; do not lower or override the engine's threshold.
+        small_fma = n & 0xffc00000 == 0x1f000000 or n & 0xafc0b400 == 0x0f801000
+        pad = (".inst 0xaa1f03ff",) * 20 if small_fma else ()
+        yield word, word, pad
+        # Keep the actual data consumer adjacent; any neutral tail comes after it.
         tag = (f.name, n >> 22 & 3, f.result)
         if tag in used:
             continue
@@ -214,7 +219,7 @@ def entries(selected, category):
             chain = (f"eor x25,x26,{'xzr' if rd == 31 else f'x{rd}'}",)
         else:
             chain = (f"eor v24.16b,v{rd}.16b,v25.16b",)
-        yield word+"-consumer", word, chain
+        yield word+"-consumer", word, chain + pad
 
 
 def fp_edges(bits):

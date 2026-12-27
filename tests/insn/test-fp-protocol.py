@@ -19,6 +19,9 @@ entry = {"key":word, "word":word, "index":0, "pc":0x401000, "hot_pc":0x401000}
 def sample(word):
     return fp.seeds({"word":word}, 54017, 0x600000, False, {}, oracle.LAYOUT)
 
+generated, corpus = fp.inventory({})
+assert not corpus and {f.category for f in generated.values()} == set(fp.CATEGORIES)
+assert "5ea0e820" in generated  # scalar FCMLT #0.0: opcode bit 16 must remain clear
 blobs = sample(word)
 assert {val(b,"FPCR") for b in blobs} == {
     (r << 22) | (z << 24) | (d << 25) | (h << 19)

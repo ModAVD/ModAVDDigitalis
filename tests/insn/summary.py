@@ -93,6 +93,19 @@ def main():
               "|---|---|---:|---:|"]
     for (cat,mode),(count,elapsed) in sorted(mode_totals.items()):
         lines.append(f"| {cat} | {mode} | {count} | {elapsed:.2f} |")
+    observed = {}
+    for modes in by_key.values():
+        for mode, entry in modes.items():
+            if "executed_paths" in entry:
+                totals = observed.setdefault(mode, {k:0 for k in "HLIhl"})
+                for k in totals:
+                    totals[k] += entry["executed_paths"].count(k)
+    if observed:
+        lines += ["", "## Formal FP execution paths", "Observed paths, including inputs with numerical mismatches; these counts do not denote value passes.", "",
+                  "| Mode | Heavy | Lite | Interpreter | Heavy to interpreter | Lite to interpreter |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for mode, counts in sorted(observed.items()):
+            lines.append("| "+mode+" | "+" | ".join(str(counts[k]) for k in "HLIhl")+" |")
     lines += ["",f"Failures (including missing receipts): {len(errors)}."]
     lines.extend("- "+err for err in errors[:40])
     print("\n".join(lines))

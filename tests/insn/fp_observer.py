@@ -50,6 +50,9 @@ class Mailbox:
                 raise OSError("unexpected executed heavy region outside two-gear")
             if mode == "interpret-only" and (entered_heavy or entered_lite or interp != 1):
                 raise OSError("interpret-only did not interpret the exact tested instruction")
+            wants_lite = mode == "lite-translate-or-interpret" or (mode == "two-gear" and not heavy)
+            if wants_lite and defined and lite and not entered_lite:
+                raise OSError("installed lite entry not executed by this formal input")
             if mode == "two-gear" and defined and heavy and not entered_heavy:
                 raise OSError("installed heavy entry not executed by this formal input")
             if entered_heavy and entered_lite:
@@ -61,7 +64,20 @@ class Mailbox:
         # Force the central NaN-side-exit check to be an observed, oracle-compared
         # finite + exceptional pair, not just evidence that the region was compiled.
         if entry["key"] == "1e224820" and mode == "two-gear":
-            if paths[0] != "heavy" or "heavy->interpreter" not in paths:
+            # Bind the branch to the bits of the same formal input, not simply two
+            # path names seen somewhere in the category. This sentinel is FMAX S0,S1,S2.
+            from oracle import LAYOUT
+            def values(blob):
+                return [struct.unpack_from("<I",blob,LAYOUT[r])[0] for r in ("V1","V2")]
+            def nan(v):
+                return (v & 0x7f800000) == 0x7f800000 and v & 0x007fffff != 0
+            direct = any(path == "heavy" and all((v & 0x7f800000) != 0x7f800000 for v in values(b))
+                         for b,path in zip(blobs,paths))
+            quiet = any(path == "heavy->interpreter" and any(nan(v) and v & 0x00400000 for v in values(b))
+                        for b,path in zip(blobs,paths))
+            signaling = any(path == "heavy->interpreter" and any(nan(v) and not v & 0x00400000 for v in values(b))
+                            for b,path in zip(blobs,paths))
+            if not (direct and quiet and signaling):
                 raise OSError(f"FMAX witness missing a finite heavy result or a NaN side exit: {set(paths)}")
         codes = {"heavy":"H", "lite":"L", "interpreter":"I", "heavy->interpreter":"h", "lite->interpreter":"l"}
         return bytes(result), "".join(codes[path] for path in paths)

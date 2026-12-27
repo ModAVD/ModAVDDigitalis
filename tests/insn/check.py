@@ -259,7 +259,11 @@ def main():
                     # Run QEMU once for all three Digitalis modes.
                     nr=a.reference/"native"/(key+".z")
                     if nr.exists():
-                        if mismatch(zlib.decompress(nr.read_bytes()),raw,blobs,entry,"qemu",meta["seed"],{},chunk["stack"])[0]:
+                        reference_errors,_=mismatch(zlib.decompress(nr.read_bytes()),raw,blobs,entry,"qemu",
+                                meta["seed"],{},chunk["stack"],
+                                compact=getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False))
+                        if reference_errors:
+                            row["reference_mismatches"]=reference_errors
                             raise ProbeError("native/QEMU disagreement")
                         source="native+qemu"
                     else:
