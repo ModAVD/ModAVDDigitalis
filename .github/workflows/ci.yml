@@ -215,6 +215,7 @@ jobs:
           gcc -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector \
             -fno-pie -no-pie -static -nostdlib -Wl,-e,_start \
             tests/programs/syscalls.c -o reference/probe
+          readelf -lW reference/probe
           (cd reference && sha256sum probe work/fixture > SHA256SUMS)
           status=0
           (cd reference/work && timeout 90s ../probe > ../native.bin) || status=$?

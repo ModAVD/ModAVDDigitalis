@@ -23,6 +23,7 @@ litmus/SB/ldar-stlr
 litmus/SB/ldxr-stxr
 litmus/SB/lse
 litmus/SB/plain
+loader/zero-filesz-pt-load
 process/clone
 process/execve
 process/fork

@@ -33,6 +33,10 @@ struct result {
     int64_t value;
 };
 _Static_assert(sizeof(struct result) == 16, "binary result format");
+/* Give the guest a real file-backed RW PT_LOAD, and check its initialized value
+ * through the buffer canaries. A BSS-only LOAD emitted by GNU ld is legitimate
+ * on native Linux but is currently rejected before execution by the runner. */
+static volatile uint64_t guard_seed = MAGIC;
 static struct result results[96];
 static unsigned count;
 
@@ -93,7 +97,7 @@ void _start(void) {
     REC(fcntl, 4, flags < 0 ? flags : (flags & (O_ACCMODE | O_NONBLOCK)));
     REC(fcntl, 5, SYS(fcntl, -1, F_GETFD, 0, 0, 0, 0));
 
-    st.before = st.after = MAGIC;
+    st.before = st.after = guard_seed;
     REC(fstat, 1, SYS(fstat, fd, &st.value, 0, 0, 0, 0));
     REC(fstat, 2, st.value.st_mode);
     REC(fstat, 3, st.value.st_size);
@@ -101,7 +105,7 @@ void _start(void) {
     REC(fstat, 5, st.value.st_ino != 0);
     REC(fstat, 6, st.before == MAGIC && st.after == MAGIC);
 
-    pathst.before = pathst.after = MAGIC;
+    pathst.before = pathst.after = guard_seed;
     REC(newfstatat, 1, SYS(newfstatat, AT_FDCWD, path, &pathst.value, 0, 0, 0));
     REC(newfstatat, 2, pathst.value.st_mode);
     REC(newfstatat, 3, pathst.value.st_size);
@@ -148,7 +152,7 @@ void _start(void) {
     registration.data = UINT64_C(0x0123456789abcdef);
     REC(epoll_ctl, 1, SYS(epoll_ctl, ep, EPOLL_CTL_ADD, pipefds[0], &registration, 0, 0));
     REC(epoll_ctl, 2, SYS(epoll_ctl, ep, EPOLL_CTL_ADD, pipefds[0], &registration, 0, 0));
-    received.before = received.after = MAGIC;
+    received.before = received.after = guard_seed;
     REC(epoll_pwait, 1, SYS(epoll_pwait, ep, &received.value, 1, 0, 0, 8));
     REC(write, 1, SYS(write, pipefds[1], payload, sizeof(payload), 0, 0, 0));
     REC(write, 2, SYS(write, -1, payload, 1, 0, 0, 0));

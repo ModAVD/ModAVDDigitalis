@@ -59,3 +59,12 @@ from not-yet-tested.txt only when it has genuine value evidence.
 features.txt lists the other planned program suites and concrete
 subfeatures, not implemented in the first batch. Keep those entries pending
 until their own value gates run. No pending item is counted as a pass.
+
+The first hosted run found a separate loader discrepancy: GNU ld's original
+BSS-only writable PT_LOAD had filesz 0, offset 0xffe8 past the 0x14a0-byte
+ELF. Native Linux executed it, while all three runner modes rejected it
+before the first syscall. To keep this batch about real syscall results, the
+probe now uses a file-backed initialized guard seed and checks its value via
+canaries. CI logs program headers. The zero-filesz loader behavior remains a
+named pending program test, not an accepted syscall mismatch. Reproduce the
+original ELF from the first PR head with the same compile command.
