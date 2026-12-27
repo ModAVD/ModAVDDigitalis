@@ -165,7 +165,9 @@ def source(entries,heavy_only=frozenset()):
             # target such as CLS. The tested PC remains a separate symbol.
             out += [f".global {start_label}",f"{start_label}:",".inst 0xaa1f03ff"]
         out += [f".global probe_{ix}",f"probe_{ix}:",f".inst 0x{word}"]
-        if isinstance(chain,(list,tuple)):
+        if isinstance(chain,dict):
+            out.extend(chain.get("after",[]))
+        elif isinstance(chain,(list,tuple)):
             out.extend(chain)
         elif chain:
             rd=int(word,16)&31
@@ -186,7 +188,9 @@ def source(entries,heavy_only=frozenset()):
         for i in range(0,30,2): out.append(f"ldp x{i},x{i+1},[x30,#{LAYOUT[f'X{i}']}]")
         # Entry follows its measured site. The jump is always backward, so
         # forward-region fusion cannot consume the test point's hot counter.
-        out += [f"ldr x30,[x30,#{LAYOUT['X30']}]",f"b {start_label}"]
+        out.append(f"ldr x30,[x30,#{LAYOUT['X30']}]")
+        if isinstance(chain,dict): out.extend(chain.get("before",[]))
+        out.append(f"b {start_label}")
     sites=out[sites_at:]
     del out[sites_at:]
     # Put capture below every target so no last forward branch can merge
@@ -217,12 +221,19 @@ def source(entries,heavy_only=frozenset()):
             "mov x2,x13","mov x8,#64","svc #0","cmp x0,#0","b.le failed","add x12,x12,x0",
             "subs x13,x13,x0","b.ne write_loop","ret","failed:","mov x0,#1","b exit","eof:","mov x0,#0",
             "exit:","mov x8,#93","svc #0"]
+    # Relocations of literal instructions are part of the issued encoding. Keep
+    # the entire signed imm19:00 range inside our read-only executable segment,
+    # even for the first/last probe. No candidate word is rewritten.
+    literal=any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries)
+    if literal: out += [".balign 16",".space 1048576"]
     out += sites
+    if literal: out += [".balign 16",".space 1048592"]
     out += [".section .rodata",".balign 8","entry_table:"]
     out += [f".quad entry_{ix}" for ix in range(len(entries))]
     out += ['warm_byte: .ascii "W"',".data",".byte 0",".bss",".balign 16","header: .skip 24","meta: .skip 32",
             "original_tls: .skip 8",".balign 16",f"state: .skip {RECORD}",
-            f"data_arena: .skip {LAYOUT.size-start}",f"seed_buf: .skip {RECORD*MAX_CASES}",
+            ".balign 4096",".skip 3952",f"data_arena: .skip {LAYOUT.size-start}",
+            ".balign 4096",".skip 4096","exclusive_other: .skip 32",f"seed_buf: .skip {RECORD*MAX_CASES}",
             ".balign 4096",".skip 8192","safe_stack:",'.section .note.GNU-stack,"",%progbits']
     return "\n".join(out)+"\n"
 

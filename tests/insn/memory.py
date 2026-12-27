@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Bounded memory fixtures; only architectural state from the guest is an answer."""
+from dataclasses import dataclass
+import random
+import re
+
+CATEGORIES=("mem-offset", "mem-index", "mem-pair", "mem-structure",
+            "mem-exclusive", "mem-lse", "mem-order")
+@dataclass(frozen=True)
+class Form:
+    name: str
+    category: str
+
+
+SINGLE=re.compile(r"(?:ldr|str|ldur|stur|ldtr|sttr)(?:b|h|sb|sh|sw)?|prfm|prfum")
+STRUCT=re.compile(r"(?:ld|st)[1-4]r?")
+ORDER=re.compile(r"ldar[bh]?|stlr[bh]?|ldlar[bh]?|stllr[bh]?|ldapr[bh]?")
+EXCL=re.compile(r"(?:ld|st)(?:a|l)?x(?:r[bh]?|p)")
+LSE=re.compile(r"(?:(?:ld|st)(?:add|clr|eor|set|smax|smin|umax|umin)|swp)(?:a|l|al)?[bh]?")
+CAS=re.compile(r"cas(p?)(?:a|l|al)?[bh]?")
+BARRIERS={"dmb","dsb","isb","clrex"}
+PAIR={"ldp","ldpsw","ldnp","stp","stnp"}
+
+def sx(n,bits):
+    return (n^(1<<(bits-1)))-(1<<(bits-1))
+
+def form(n,mn):
+    if mn in BARRIERS: return Form(mn,"mem-order")
+    if ORDER.fullmatch(mn): return Form(mn,"mem-order")
+    if EXCL.fullmatch(mn): return Form(mn,"mem-exclusive")
+    if LSE.fullmatch(mn) or CAS.fullmatch(mn): return Form(mn,"mem-lse")
+    if STRUCT.fullmatch(mn): return Form(mn,"mem-structure")
+    if mn in PAIR: return Form(mn,"mem-pair")
+    if SINGLE.fullmatch(mn):
+        if n&0x3b000000==0x18000000: return Form(mn,"mem-pair")
+        if n&0x3b000000==0x39000000: return Form(mn,"mem-offset")
+        if n&0x3b000000==0x38000000:
+            return Form(mn,"mem-index" if (n>>21&1 or n>>10&1) else "mem-offset")
+
+
+def restricted(n,f):
+    # Arm ARM shared pseudocode: ConstrainUnpredictable(Unpredictable_*).
+    # Never assume a particular implementation's writeback choice. Other
+    # layouts of each instruction remain tested, including non-writeback aliases.
+    rn,rt,rt2,rs=(n>>5&31,n&31,n>>10&31,n>>16&31)
+    if f.name in PAIR:
+        wb=n>>23&3 in (1,3)
+        if f.name.startswith("ld") and rt==rt2: return "LDPOVERLAP"
+        if not n>>26&1 and wb and rn!=31 and rn in (rt,rt2): return "WBOVERLAP"
+    if f.category=="mem-index" and not n>>21&1 and not n>>26&1 and rn==rt!=31:
+        return "WBOVERLAP"
+    if f.category=="mem-exclusive":
+        if f.name.endswith("p") and f.name.startswith("ld") and rt==rt2: return "LDPOVERLAP"
+        if f.name.startswith("st") and (rs==rt or (f.name.endswith("p") and rs==rt2) or (rs==rn and rn!=31)):
+            return "DATAOVERLAP/BASEOVERLAP"
+    return None
+
+
+def synthetic():
+    # LSE operation x element width x acquire/release. Fixed distinct rs/rn/rt.
+    ops=("add","clr","eor","set","smax","smin","umax","umin","swp")
+    for sz in range(4):
+        for acq in range(2):
+            for rel in range(2):
+                suffix=("a" if acq else "")+("l" if rel else "")+("b","h","","")[sz]
+                for kind,op in enumerate(ops):
+                    w=(sz<<30)|0x38200000|(acq<<23)|(rel<<22)|(2<<16)|(kind<<12)|(1<<5)|3
+                    yield w,("swp" if op=="swp" else "ld"+op)+suffix
+                yield ((sz<<30)|0x08a07c00|(acq<<22)|(rel<<15)|(2<<16)|(1<<5)|3,
+                       "cas"+suffix)
+                if sz in (0,1):
+                    yield ((sz<<30)|0x08207c00|(acq<<22)|(rel<<15)|(2<<16)|(1<<5)|4,
+                           "casp"+("a" if acq else "")+("l" if rel else ""))
+    # Scaled/unscaled register offsets, including W/UXTW and SXTW with
+    # deliberately different high halves. Also RN=SP and destination/base aliases.
+    for opt in (2,3,6,7):
+        for sc in (0,1):
+            for br in (1,31):
+                for rt in (0,br):
+                    yield 0xf8600800|(2<<16)|(opt<<13)|(sc<<12)|(br<<5)|rt,"ldr"
+                    yield 0xf8200800|(2<<16)|(opt<<13)|(sc<<12)|(br<<5)|rt,"str"
+    for w,mn in ((0xb9400020,"ldr"),(0xf8408c20,"ldr"),(0xf8420420,"ldr"),
+                 (0xa9400820,"ldp"),(0x4c407020,"ld1"),(0xc85f7c20,"ldxr"),
+                 (0xc8007c22,"stxr"),(0xd5033bbf,"dmb"),(0xf8e20023,"ldaddal")):
+        yield w,mn
+
+
+def inventory(rows):
+    chosen={}
+    for word,mn in rows.items():
+        n=int(word,16); f=form(n,mn)
+        if f and not restricted(n,f): chosen[word]=f
+    for n,mn in synthetic():
+        w=f"{n:08x}"
+        f=form(n,rows.get(w,mn))
+        if not f or restricted(n,f): raise ValueError(f"invalid generated memory operand: {w}")
+        chosen[w]=f
+    return chosen,set(chosen)&rows.keys()
+
+
+def entries(selected,category):
+    # Put a supported test first to keep wrong-answer mutation reproducible.
+    anchor={"mem-offset":"b9400020","mem-index":"f8408c20","mem-pair":"a9400820",
+            "mem-structure":"4c407020","mem-exclusive":"c85f7c20","mem-lse":"f8e20023",
+            "mem-order":"d5033bbf"}[category]
+    for word in sorted(selected,key=lambda k:(k!=anchor,k)):
+        f=selected[word]; n=int(word,16)
+        # A standalone exclusive store is a *failure* case, deliberately
+        # clearing the monitor before each query (never inherit a warmup).
+        chain={"before":["clrex"]} if f.category=="mem-exclusive" else False
+        yield word,word,chain
+        if f.name.startswith("st") and f.category=="mem-exclusive":
+            rn=n>>5&31; b="sp" if rn==31 else f"x{rn}"
+            pair=f.name.endswith("p"); z=n>>30
+            zr="xzr" if z==3 else "wzr"
+            suff=("b","h","","")[z]
+            scratch=next(i for i in range(8,29) if i not in (rn,n&31,n>>10&31,n>>16&31))
+            monitor=(f"ldxp {zr},{'x' if z==3 else 'w'}{scratch},[{b}]" if pair else
+                     f"ldxr{suff} {zr},[{b}]")
+            yield word+"-matched",word,{"before":[monitor]}
+            yield word+"-cleared",word,{"before":[monitor,"clrex"]}
+            # Separate mapped allocation well outside a 2KiB monitor granule.
+            distinct=[f"adrp x{scratch},exclusive_other",
+                      f"add x{scratch},x{scratch},:lo12:exclusive_other"]
+            if pair:
+                other=next(i for i in range(8,29) if i not in (scratch,rn,n&31,n>>10&31,n>>16&31))
+                distinct+=[f"ldxp {zr},{'x' if z==3 else 'w'}{other},[x{scratch}]"]
+            else: distinct+=[f"ldxr{suff} {zr},[x{scratch}]"]
+            yield word+"-different",word,{"before":distinct}
+
+def seeds(entry,seed,stack,weekly,symbols,layout):
+    n=int(entry["word"],16); mn=entry["form"]
+    f=form(n,mn); rn=n>>5&31; rm=n>>16&31
+    arena=symbols["data_arena"]+16
+    if arena%4096!=3968: raise ValueError(f"unverified cross-page arena address: {arena:#x}")
+    memoff=layout["memory"]; out=[]
+    atomic=f.category in ("mem-exclusive","mem-lse","mem-order") and mn not in BARRIERS
+    simd=bool(n>>26&1)
+    sz=n>>30; width=1<<sz
+    pair=mn in PAIR
+    if mn in ("prfm","prfum"): width=8
+    elif pair: width=(4<<sz) if simd else (4 if sz<=1 else 8)
+    elif f.category=="mem-structure": width=16 if n>>30&1 else 8
+    elif simd and sz==0 and n>>23&1: width=16
+    if CAS.fullmatch(mn) and mn.startswith("casp"): width=4<<sz
+    span=2*width if pair or (atomic and (mn.endswith("xp") or mn.startswith("casp"))) else width
+    if f.category=="mem-structure": span=64  # maximum 4 x 16; the entire area is captured
+    literal=n&0x3b000000==0x18000000
+    rng=random.Random(seed^n)
+    for i,pos in enumerate([32,65,79,127,128,160]+([rng.randrange(16,177) for _ in range(8)] if weekly else [])):
+        blob=bytearray(layout.size)
+        def put(key,value):
+            off,size=layout.offset[key]
+            blob[off:off+size]=(value% (1<<(8*size))).to_bytes(size,"little")
+        def get(r):
+            if r==31: return 0
+            return int.from_bytes(blob[layout[f"X{r}"]:layout[f"X{r}"]+8],"little")
+        # Values at each byte and each register are distinct across fixed
+        # cases (byte order, sign extension, partial writes and blind stores).
+        fixed=random.Random(137+n+i)
+        edges=(0,(1<<64)-1,1<<63,(1<<63)-1,0x80000000,0x7fffffff)
+        for r in range(31): put(f"X{r}",edges[(r+i)%6] if i<2 else fixed.getrandbits(64))
+        for r in range(32): put(f"V{r}",fixed.getrandbits(128))
+        put("SP",stack);put("NZCV",(i%16)<<28);put("FPSR",((i%2)<<27)|(i%32))
+        put("FPCR",(i%4)<<22)
+        for k in range(288): blob[layout["pre_guard"]+k]=(k*71+17+13*i)%256
+        if not literal and mn not in BARRIERS:
+            basekey="SP" if rn==31 else f"X{rn}"
+            if atomic:
+                align=span
+                pos=pos//align*align
+            disp=0; shared=False
+            if pair:
+                disp=sx(n>>15&127,7)*width if n>>23&3!=1 else 0
+            elif f.category in ("mem-offset","mem-index"):
+                if n&0x3b000000==0x39000000:
+                    disp=(n>>10&4095)*width
+                elif n>>21&1:
+                    opt=n>>13&7;shift=(width.bit_length()-1) if n>>12&1 else 0
+                    if opt not in (2,3,6,7): raise ValueError(f"invalid extend {entry['word']}")
+                    if rm!=31:
+                        shared=rm==rn
+                        if not shared:
+                            minus=(i%2!=0 and opt in (6,7)); v=-3 if minus else 3
+                            # Unsigned X shift register can wrap from a negative bit pattern.
+                            if opt==3 and i%2: v=-3
+                            put(f"X{rm}",((0xace1babe<<32)|(v&0xffffffff)) if opt in (2,6) else v)
+                            disp=v<<shift
+                        else:
+                            divisor=1+(1<<shift)
+                            pos+=(-(arena+pos))%divisor
+                elif n>>10&3!=1: disp=sx(n>>12&511,9)
+            # Struct post-index uses Rm for writeback, never as the EA.
+            if f.category=="mem-structure" and n>>23&1 and rm!=31 and rm!=rn:
+                put(f"X{rm}",(1,16,31,64)[i%4])
+            if rn==31: pos+=(-(arena+pos-disp))%16
+            target=arena+pos
+            base=target//divisor if shared else target-disp
+            put(basekey,base)
+            if not (0<=pos and pos+span<=256):
+                raise ValueError(f"memory request outside measured bytes: {entry['word']} {pos}+{span}")
+            if CAS.fullmatch(mn):
+                # CAS checks both write and no-write, including zero-register
+                # compares and aliasing between the address and expected value.
+                paircas=mn.startswith("casp")
+                old=get(rm)&((1<<(8*width))-1)
+                if paircas: old|=(get((rm+1)&31)&((1<<(width*8))-1))<<(width*8)
+                if i%2: old^=1
+                blob[memoff+pos:memoff+pos+span]=old.to_bytes(span,"little")
+        out.append(bytes(blob))
+    return out
