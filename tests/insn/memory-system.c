@@ -198,7 +198,19 @@ static int tagmem(void) {
     __asm__ volatile("gmi %0,%1,%2":"=r"(mask):"r"(t1),"r"(0x100ULL));
     __asm__ volatile("irg %0,%1,%2":"=r"(tag):"r"(p),"r"(exclude));
     __asm__ volatile("subp %0,%1,%2":"=r"(dist):"r"(t2),"r"(t1));
-    if(a!=tagptr(p+48,4)||b!=t1||mask!=0x108||tag!=tagptr(p,3)||dist!=32) return 21;
+    /* SUBG subtracts the byte offset but, like ADDG, advances the tag.
+       With tags 1..15 enabled, 3 -> 4 -> 5. */
+    if(a!=tagptr(p+48,4)||b!=tagptr(p+16,5)||mask!=0x108||
+       tag!=tagptr(p,3)||dist!=32) {
+        fprintf(stderr,"pointer ops: ADDG offset/tag=%ld/%lu SUBG=%ld/%lu "
+                "GMI=%lx IRG tag=%lu SUBP=%ld\n",
+                (long)((a&UINT64_C(0x00ffffffffffffff))-(uintptr_t)p),
+                (unsigned long)((a>>56)&15),
+                (long)((b&UINT64_C(0x00ffffffffffffff))-(uintptr_t)p),
+                (unsigned long)((b>>56)&15),(unsigned long)mask,
+                (unsigned long)((tag>>56)&15),(long)dist);
+        return 21;
+    }
     puts("allocation_tags=3,5,5,7,7 bytes_and_canaries=1 pointer_ops=1");
     return 0;
 }
