@@ -366,10 +366,10 @@ index fe485bd57a579210c6112e12e0c55489e8a54004..fc5908a043f2642669754f096e176edd
    uint32_t entry_regs_ = 0;
    bool hold_ = true;
 diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc b/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
-index 880c1bfa632cafd56c28f5042daa5c65b4ce5e5a..748b26122dfe54dce9ea2538957c975955adaacb 100644
+index 880c1bfa632cafd56c28f5042daa5c65b4ce5e5a..d4b2f0e9e6ac10ca6786a828753f5bac088afc6c 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
-@@ -145,6 +145,51 @@ class Arm64AddressBoundsTest : public ::testing::Test {
+@@ -145,6 +145,52 @@ class Arm64AddressBoundsTest : public ::testing::Test {
    uint64_t seed_ = 0x5eed;
  };
  
@@ -385,15 +385,16 @@ index 880c1bfa632cafd56c28f5042daa5c65b4ce5e5a..748b26122dfe54dce9ea2538957c9759
 +      bounds.StartInsn(kStart + 4 * i, kLoad, true);
 +    }
 +    bounds.MaskBase();
++    ASSERT_EQ(bounds.registers()[0].bits, AddressBounds::kTagged);
 +    const GuestAddr first = kStart + 4 * index;
 +    bounds.Jump(first);
 +    bounds.Jump(first + 4);
-+    // Both targets originally had a checked X0. Replacing the earlier row
-+    // must not make the second jump see an already tagged X0.
++    // Join widens a tagged value to unknown. Both targets originally had
++    // a checked X0, so each back edge must create its own changed head.
 +    for (GuestAddr target : {first, first + 4}) {
 +      const auto it = heads.map.find(target);
 +      ASSERT_NE(it, heads.map.end());
-+      EXPECT_EQ(it->second.registers[0].bits, AddressBounds::kTagged);
++      EXPECT_EQ(it->second.registers[0].bits, AddressBounds::kUnknown);
 +    }
 +  }
 +}
