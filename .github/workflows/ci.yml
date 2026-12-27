@@ -201,9 +201,31 @@ jobs:
             results/*.json
           if-no-files-found: error
 
+  android-app-build:
+    name: Android / build ARM64 fixture APK
+    needs: scripts
+    if: needs.scripts.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          mkdir -p "$RUNNER_TEMP/android-apk"
+          bash tests/android/app/build.sh "$RUNNER_TEMP/android-apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-app-apk
+          path: ${{ runner.temp }}/android-apk/
+          if-no-files-found: error
+
+
   android-smoke:
-    name: ${{ matrix.image == 'fixed' && 'Android / API 37 boot and ARM64 value' || 'Android / API 37 boot and ARM64 value (latest)' }}
-    needs: component
+    name: Android / API 37 (${{ matrix.image }} / ${{ matrix.shard }})
+    needs: [component, android-app-build]
+    if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -213,9 +235,48 @@ jobs:
       max-parallel: 2
       matrix:
         image: ${{ fromJSON(github.event_name == 'schedule' && '["fixed","latest"]' || '["fixed"]') }}
+        shard: [boot, app]
     env:
       ANDROID_IMAGE_MODE: ${{ matrix.image }}
+      ANDROID_SHARD: ${{ matrix.shard }}
       ANDROID_SERIAL: emulator-5560
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: modavd-digitalis
+          path: ${{ runner.temp }}/component
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.shard == 'app'
+        with:
+          name: android-app-apk
+          path: ${{ runner.temp }}/android-apk
+      - name: Boot the official emulator and collect this shard's values
+        run: bash tests/android/ci.sh
+      - name: Archive the exact guest results and diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-${{ matrix.image }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/android-result/
+          if-no-files-found: warn
+
+  android-summary:
+    name: Android coverage (${{ matrix.image }})
+    needs: [component, android-smoke]
+    if: always() && needs.component.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        image: ${{ fromJSON(github.event_name == 'schedule' && '["fixed","latest"]' || '["fixed"]') }}
+    env:
+      ANDROID_IMAGE_MODE: ${{ matrix.image }}
       EVENT_BEFORE: ${{ github.event.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -224,40 +285,54 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: modavd-digitalis
-          path: ${{ runner.temp }}/component
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
           name: android-inventory
           path: ${{ runner.temp }}/inventory
-      - name: Boot the official emulator and check the guest output
-        run: bash tests/android/ci.sh
-      - name: Summarize every Android result, including missing and failed cases
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: android-${{ matrix.image }}-*
+          path: ${{ runner.temp }}/android-receipts
+      - name: Compare all shard values and retain failed or missing entries
         if: always()
         shell: bash
         run: |
-          out="$RUNNER_TEMP/android-result"
+          set -euo pipefail
+          out="$RUNNER_TEMP/android-summary"
           mkdir -p "$out"
-          # For PRs checkout is GitHub's tested merge commit. Its first parent
-          # is the base that was actually used to build this exact tree.
           base=""
           case "$GITHUB_EVENT_NAME" in
             pull_request) git rev-parse --verify HEAD^2 >/dev/null; base=$(git rev-parse HEAD^1) ;;
             push) base="$EVENT_BEFORE" ;;
           esac
-          # Boot/guest failure should leave a coverage table, not a skipped step.
+          printf '%s' "$base" >"$out/base.txt"
           set +e
           python3 -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" \
-            --receipt "$out/receipt.json" --base "$base" --table "$out/coverage.tsv" \
-            2>&1 | tee "$out/coverage.txt"
+            --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE" \
+            --base "$base" --table "$out/coverage.tsv" 2>&1 | tee "$out/coverage.txt"
           rc=${PIPESTATUS[0]}
           cat "$out/coverage.txt" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
-
-      - name: Archive the exact guest results and diagnostics
+      - name: Prove each measured result is rejected if corrupted
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/android-summary"
+          base=$(cat "$out/base.txt")
+          while read -r entry; do
+            log="$out/negative-${entry//:/_}.txt"
+            set +e
+            python3 -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" \
+              --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE" \
+              --base "$base" --corrupt-entry "$entry" >"$log" 2>&1
+            rc=$?
+            set -e
+            test "$rc" = 1
+            grep -Fx "Value mismatch: $entry" "$log"
+          done < tests/android/checked.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.image == 'fixed' && 'android-boot-value' || 'android-boot-latest' }}
-          path: ${{ runner.temp }}/android-result/
-          if-no-files-found: warn
+          name: android-coverage-${{ matrix.image }}
+          path: ${{ runner.temp }}/android-summary/
+          if-no-files-found: error
+

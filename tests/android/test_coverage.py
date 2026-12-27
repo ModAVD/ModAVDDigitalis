@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """CI-only checks of the Android coverage baseline policy."""
 import unittest
-from coverage import monotonic, rows, retirement_errors, retirement_rows
+import json
+from pathlib import Path
+import tempfile
+from coverage import monotonic, rows, retirement_errors, retirement_rows, same_value, collect_receipts
 
 
 class CoveragePolicy(unittest.TestCase):
@@ -37,6 +40,38 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(retirement_errors(required, {}, required, retired)[3], {"old"})
         with self.assertRaises(ValueError):
             retirement_rows("old\t\n", "fixture")
+
+    def test_value_comparison_does_not_conflate_bool_int_or_strings(self):
+        self.assertTrue(same_value({"value": 7, "abi": "arm64"}, {"abi": "arm64", "value": 7}))
+        self.assertFalse(same_value(True, 1))
+        self.assertFalse(same_value("7", 7))
+
+    def test_receipt_missing_shard_and_actual_mismatch(self):
+        declared = {"boot:android17-x86_64", "program:arm64-numeric", "jni:int"}
+        metadata = {"image": "system-images;android-37.0;google_apis;x86_64",
+                    "image_revision": "8", "emulator_revision": "37.3.10",
+                    "package_xml_verified_by_installed_list": True}
+        def row(entry, expected, actual):
+            return {"entry": entry, "expected": expected, "actual": actual, "status": "observed"}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            boot = path / "android-fixed-boot"
+            boot.mkdir()
+            (boot / "receipt.json").write_text(json.dumps({
+                "shard": "boot", "sdk": metadata, "vectors": [0]*5, "negative_control": "exit 1",
+                "results": [row("boot:android17-x86_64", 1, 1),
+                            row("program:arm64-numeric", 17, 17)]}))
+            done, errors = collect_receipts(path, "fixed", declared, None)
+            self.assertEqual(done, declared - {"jni:int"})
+            self.assertIn("Missing receipt shard: app", errors)
+            app = path / "android-fixed-app"
+            app.mkdir()
+            (app / "receipt.json").write_text(json.dumps({
+                "shard": "app", "sdk": metadata, "results": [row("jni:int", 91, 92)]}))
+            done, errors = collect_receipts(path, "fixed", declared, None)
+            self.assertNotIn("jni:int", done)
+            self.assertIn("Value mismatch: jni:int", errors)
+
 
     def test_row_parser_separates_named_entries(self):
         self.assertEqual(rows('{"first", DoBadTrampoline, nullptr},\n'

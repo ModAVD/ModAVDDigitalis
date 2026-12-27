@@ -45,8 +45,14 @@ def main():
         raise ValueError(f"Not a booted API 37 x86_64 AVD: {props}")
     print(f"serial={serial} props={props} seed={args.seed}", flush=True)
     receipts = []
-    report = {"seed": args.seed, "properties": props, "vectors": receipts,
-              "checked": ["boot:android17-x86_64"], "component": {},
+    report = {"shard": "boot", "seed": args.seed, "properties": props, "vectors": receipts,
+              "results": [
+                  {"entry": "boot:android17-x86_64",
+                   "expected": {"sys.boot_completed": "1", "ro.build.version.sdk": "37",
+                                "ro.product.cpu.abi": "x86_64"},
+                   "actual": {k: props[k] for k in ("sys.boot_completed", "ro.build.version.sdk", "ro.product.cpu.abi")},
+                   "status": "observed"}],
+              "component": {},
               "sdk": json.loads(os.environ["ANDROID_TEST_SDK_JSON"])}
 
     def save():
@@ -126,10 +132,13 @@ def main():
         finally:
             save()
             print(json.dumps(row, ensure_ascii=True), flush=True)
+    report["results"].append({"entry": "program:arm64-numeric",
+                              "expected": [f"{(3*a+b)^0x5a:02x}" for a,b in vectors],
+                              "actual": [r.get("actual") for r in receipts],
+                              "status": "observed" if not failures else "error"})
+    save()
     if failures:
         raise SystemExit(f"ARM64 vectors failed (all were attempted): {failures}")
-    report["checked"].append("program:arm64-numeric")
-    save()
 
 
 if __name__ == "__main__":

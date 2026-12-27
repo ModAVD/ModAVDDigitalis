@@ -238,13 +238,79 @@ def monotonic(pending, done, scenarios, before_pending, before_checked, before_s
             before_scenarios - scenarios)
 
 
+def same_value(left, right):
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def collect_receipts(directory, image, declared, corrupt):
+    results, errors, sdk = {}, [], {}
+    boot_keys = {"boot:android17-x86_64", "program:arm64-numeric"}
+    assignments = {"boot": boot_keys, "app": declared - boot_keys}
+    for shard, expected_keys in assignments.items():
+        path = directory / f"android-{image}-{shard}" / "receipt.json"
+        if not path.is_file():
+            errors.append(f"Missing receipt shard: {shard}")
+            continue
+        receipt = json.loads(path.read_text())
+        if receipt.get("shard") != shard:
+            errors.append(f"Wrong shard identity: {path}")
+            continue
+        metadata = receipt.get("sdk")
+        if not isinstance(metadata, dict) or not metadata.get("package_xml_verified_by_installed_list"):
+            errors.append(f"Missing SDK identity: {shard}")
+        else:
+            sdk[shard] = metadata
+            if image == "fixed" and metadata.get("image") != "system-images;android-37.0;google_apis;x86_64":
+                errors.append(f"Wrong fixed image: {metadata.get('image')}")
+        keys = set()
+        for row in receipt.get("results", []):
+            key = row.get("entry")
+            if not isinstance(key, str) or key in results or key not in expected_keys:
+                errors.append(f"Duplicate/unassigned result in {shard}: {key}")
+                continue
+            keys.add(key)
+            if set(("expected", "actual", "status")) - row.keys():
+                errors.append(f"Incomplete measurement: {key}")
+                continue
+            if key == corrupt:
+                row["actual"] = {"deliberately_corrupted": True}
+            results[key] = row
+        for missing in sorted(expected_keys - keys):
+            errors.append(f"Missing receipt entry: {missing}")
+        if shard == "boot":
+            if len(receipt.get("vectors", [])) != 5 or not receipt.get("negative_control"):
+                errors.append("Missing actual arithmetic vectors/negative control")
+    if len(sdk) == 2:
+        for field in ("image", "image_revision", "emulator_revision"):
+            if sdk["boot"].get(field) != sdk["app"].get(field):
+                errors.append(f"SDK revisions differ across shards: {field}")
+    if corrupt and corrupt not in results:
+        raise ValueError(f"Unknown negative-control entry: {corrupt}")
+    done = set()
+    for entry, row in sorted(results.items()):
+        status = row["status"]
+        if status != "observed":
+            errors.append(f"Unverified: {entry}: {status}: {row.get('diagnostic','')}")
+        elif same_value(row["actual"], row["expected"]):
+            done.add(entry)
+            print(f"Matched value: {entry}")
+        else:
+            errors.append(f"Value mismatch: {entry}")
+            print(f"Expected: {json.dumps(row['expected'], ensure_ascii=True)}", file=sys.stderr)
+            print(f"Actual:   {json.dumps(row['actual'], ensure_ascii=True)}", file=sys.stderr)
+    return done, errors
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api", type=Path, help="Patched native_bridge_support/android_api")
     parser.add_argument("--write-inventory", type=Path)
     parser.add_argument("--write-unregistered-extras", type=Path)
     parser.add_argument("--inventory", type=Path)
-    parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--receipts", type=Path)
+    parser.add_argument("--image-mode", choices=("fixed", "latest"))
+    parser.add_argument("--corrupt-entry")
     parser.add_argument("--table", type=Path)
     parser.add_argument("--base")
     args = parser.parse_args()
@@ -259,25 +325,11 @@ def main():
     if not args.inventory.is_file():
         print("Missing Android inventory from component job")
         raise SystemExit(1)
-    if args.receipt.is_file():
-        receipt = json.loads(args.receipt.read_text())
-    else:
-        print("No guest receipt: the emulator or shared setup did not complete.")
-        receipt = {}
     required = names(args.inventory.read_text(), "build inventory")
-    done = set(receipt.get("checked", []))
-    rows = receipt.get("vectors", [])
-    for i in range(5):
-        row = next((v for v in rows if v["case"] == i), None)
-        if not row:
-            print(f"- ARM64 vector {i}: not reached")
-        else:
-            print(f"- ARM64 vector {i} ({row['a']},{row['b']}): {row['status']}; "
-                  f"expected={row.get('expected', 'see diagnostic')}; "
-                  f"actual={row.get('actual', 'not recorded')} {row.get('diagnostic','')}")
-
     pending = names((HERE / "not-yet-tested.txt").read_text(), "pending")
     declared = names((HERE / "checked.txt").read_text(), "checked")
+    done, measurement_errors = collect_receipts(args.receipts, args.image_mode, declared, args.corrupt_entry)
+    for error in measurement_errors: print(error, file=sys.stderr)
     scenarios = names((HERE / "device-scenarios.txt").read_text(), "device scenarios")
     before_pending, before_checked, before_scenarios, before_retired = base_sets(args.base)
     retired = retirement_rows((HERE / "retired.tsv").read_text(), "retired")
@@ -309,7 +361,7 @@ def main():
     for title, diff in errors:
         for item in sorted(diff):
             print(f"{title}: {item}", file=sys.stderr)
-    if any(diff for _, diff in errors):
+    if measurement_errors or any(diff for _, diff in errors):
         raise SystemExit(1)
 
 

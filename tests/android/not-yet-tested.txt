@@ -1,6 +1,4 @@
-app:apk-arm64
 app:ndk-tests-apk
-bridge:zygote-pr-hash
 forward:libEGL:_Z13eglBeginFramePvS_
 forward:libEGL:_ZN7android11egl_cache_t10initializeEPNS_13egl_display_tE
 forward:libEGL:_ZN7android11egl_cache_t10updateModeEv
@@ -4152,20 +4150,6 @@ javavm:AttachCurrentThreadAsDaemon
 javavm:DestroyJavaVM
 javavm:DetachCurrentThread
 javavm:GetEnv
-jni:attach
-jni:boolean
-jni:byte
-jni:char
-jni:double
-jni:exception
-jni:float
-jni:int
-jni:long
-jni:object
-jni:register-natives
-jni:short
-jni:stack-args
-jni:void
 jnienv:AllocObject
 jnienv:CallBooleanMethod
 jnienv:CallBooleanMethodA
