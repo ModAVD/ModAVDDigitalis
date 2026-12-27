@@ -8,10 +8,14 @@ test -c /dev/kvm || { echo "GitHub runner has no /dev/kvm" >&2; exit 1; }
 sudo setfacl -m "u:$(id -un):rw" /dev/kvm
 # API 37 only. No fallback to a different Android version or a Play image.
 sdkmanager --list >"$out/sdk-list.txt"
-image=$(awk -F'|' '{gsub(/^[ ]+|[ ]+$/,"",$1);
-  if ($1 ~ /^system-images;android-37(\.[0-9]+)?;google_apis;x86_64$/) print $1
-}' "$out/sdk-list.txt" | sort -Vu | tail -1)
-if [[ -z "$image" ]]; then echo "No official Google APIs Android 17 x86_64 SDK image" >&2; exit 1; fi
+image=""
+for tag in google_apis default aosp_atd google_atd; do
+  image=$(awk -F'|' -v tag="$tag" '{gsub(/^[ ]+|[ ]+$/,"",$1);
+    if ($1 ~ ("^system-images;android-37([.][0-9]+)?;" tag ";x86_64$")) print $1
+  }' "$out/sdk-list.txt" | sort -Vu | tail -1)
+  [[ -z "$image" ]] || break
+done
+if [[ -z "$image" ]]; then echo "No official Android 17 x86_64 SDK image" >&2; exit 1; fi
 sdkmanager --install platform-tools emulator "$image"
 printf 'no\n' | avdmanager create avd --name digitalis-ci --package "$image"
 emulator -accel-check

@@ -9,17 +9,13 @@ from pathlib import Path
 import random
 import re
 import subprocess as sp
+import sys
 import tempfile
 import zipfile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 REMOTE = "/data/local/tmp/digitalis-ci"
-
-
-def checked_value(want, got):
-    if got != want:
-        raise ValueError(f"ARM result: expected {want!r}, got {got!r}")
 
 
 def main():
@@ -83,22 +79,26 @@ def main():
     receipts = []
     for i, (a, b) in enumerate(vectors):
         got = adb("shell", "-T", "sh", REMOTE + "/guest.sh", a, b, f"v{i}", output=True)
-        want = f"{(3 * a + b) ^ 0x5a:02x}\n".encode()
-        checked_value(want, got)
+        sample = args.report.parent / f"arm64-vector-{i}.txt"
+        sample.write_bytes(got)
+        command = [sys.executable, "-I", str(HERE / "oracle.py"), str(a), str(b)]
+        want = sp.check_output([*command, str(sample)])
         receipts.append({"a": a, "b": b, "expected": want.decode().strip(),
                          "actual": got.decode().strip()})
         print(receipts[-1], flush=True)
         if i == 0:
-            try:
-                checked_value(f"{((3 * a + b) ^ 0x5a) ^ 1:02x}\n".encode(), got)
-            except ValueError as exc:
-                print(f"Negative control rejected (one expected bit flipped): {exc}", flush=True)
-            else:
-                raise AssertionError("Wrong result was accepted")
+            # Exercise the identical executable gate with wrong *recorded* output.
+            # Only the disposable negative fixture changes; the real result remains.
+            wrong = sample.with_suffix(".mutant")
+            wrong.write_bytes(f"{int(got, 16) ^ 1:02x}\n".encode("ascii"))
+            rejected = sp.run([*command, str(wrong)], capture_output=True, text=True)
+            if rejected.returncode != 1 or "ARM result: expected" not in rejected.stderr:
+                raise AssertionError(f"Negative control did not reach value check: {rejected}")
+            print(f"Negative control: exit={rejected.returncode}: {rejected.stderr.strip()}", flush=True)
     args.report.write_text(json.dumps({"seed": args.seed, "properties": props,
         "component": {p: entries[p] for p in (runner, bridge)}, "vectors": receipts,
         "checked": ["boot:android17-x86_64", "program:arm64-numeric"],
-        "negative_control": "wrong low bit rejected"}, indent=2) + "\n")
+        "negative_control": "observed result low bit flipped; oracle exit 1"}, indent=2) + "\n")
 
 
 if __name__ == "__main__":

@@ -38,6 +38,27 @@ def inventory(root):
         if not symbols:
             raise ValueError(f"No ARM64 ABI entries for {lib}")
         result.update(f"resolve:{lib}:{s}" for s in symbols)
+    # Resolve still includes the advertised ABI symbols; these additional keys
+    # cover function-pointer dispatch (including entries never exported by a DSO).
+    egl = (root / "libEGL/proxy/opengl_trampolines-inl.h").read_text()
+    egl_rows = {sym for sym, thunk in re.findall(
+        r'^\s*\{\s*"([^"]+)"\s*,\s*([^,]+)', egl, re.MULTILINE) if thunk.strip() != "nullptr"}
+    if not egl_rows:
+        raise ValueError("No callable EGL dynamic entry points")
+    result.update(f"proc:egl:{s}" for s in egl_rows)
+    soong = root.parents[3] / "out/soong/.intermediates/frameworks/libs/binary_translation/android_api/libvulkan"
+    genrule = soong / "libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"
+    headers = sorted(genrule.rglob("vulkan_xml-inl.h"))
+    if not headers:
+        raise ValueError(f"No ARM64 Vulkan forwarding header under {genrule}")
+    per_header = []
+    for header in headers:
+        text = header.read_text()
+        body = text.split("GetMapForvkGetProcAddr() {", 1)[1].split("static_assert(IsSorted", 1)[0]
+        per_header.append(set(re.findall(r'\{\s*"(vk\w+)"\s*,', body)))
+    if not per_header[0] or any(s != per_header[0] for s in per_header):
+        raise ValueError("Empty or conflicting ARM64 Vulkan procedure maps")
+    result.update(f"proc:vulkan:{s}" for s in per_header[0])
     return result
 
 
