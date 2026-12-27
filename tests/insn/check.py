@@ -193,7 +193,7 @@ def main():
             if a.only and key!=a.only: continue
             if word not in receipts: raise ValueError(f"missing decode/tiers: {word}")
             defined,lite,heavy=receipts[word]
-            blobs=oracle.seeds(word,meta["seed"],chunk["stack"],meta["weekly"])
+            blobs=oracle.entry_seeds(entry,meta,chunk)
             timings={}
             status="failed"
             row={**entry,"case_count":len(blobs),"heavy_only":defined and heavy and not lite,"expected_tier":
@@ -269,6 +269,9 @@ def main():
                 row["signal"]=code
                 if not defined and digitalis and code==-signal.SIGILL:
                     row["status"]="undefined-confirmed"
+                    answer=json.loads((a.reference/"answers"/(key+".json")).read_text())
+                    row["source"]=answer["source"]
+                    row["reference_supported"]=answer["source"]=="native+qemu"
                 elif qemu and not defined and code==-signal.SIGILL and native_rows[key].get("signal")==-signal.SIGILL:
                     row["status"]="undefined-confirmed"
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":"native+qemu-undefined"}))
