@@ -69,7 +69,7 @@ def source(word, cases):
     out = [".global _start", ".global probe_site", ".text", "_start:",
            "ldr x2,[sp]", "adrp x0, frame", "add x0,x0,:lo12:frame", "mov sp,x0",
            "cmp x2,#1", "b.eq measured",
-           "mov x0,#8,lsl #16", "str x0,[sp,#832]", "adr x0,warm_return",
+           "movz x0,#8,lsl #16", "str x0,[sp,#832]", "adr x0,warm_return",
            "str x0,[sp,#816]", "warm:", "b probe_site", "warm_return:",
            "ldr x0,[sp,#832]", "sub x0,x0,#1", "str x0,[sp,#832]", "cbnz x0,warm",
            # A deliberate barrier: verifier checks that the installed heavy region
