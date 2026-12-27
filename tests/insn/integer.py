@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A64 scalar data-processing forms, with operand roles derived from encoding."""
 from dataclasses import dataclass
+import flagchains
 
 CATEGORIES=("add-sub","logical","shift-bitfield","multiply-divide","conditional","move-crc-reverse")
 
@@ -115,7 +116,7 @@ def representatives():
             for shift in range(4):
                 for half in (0,1,0x8000,0xffff):
                     yield sf_bit|0x12800000|kind<<29|shift<<21|half<<5
-        for shift in (0,1,31,32,63):
+        for shift in range(64 if sf_bit else 32):
             yield sf_bit|0x13800000|((1 if sf_bit else 0)<<22)|2<<16|shift<<10|1<<5
         for i in (2,3,8,9,10,11,16,17,18,19,20,21,22,23):
             yield sf_bit|0x1ac00000|i<<10|2<<16|1<<5
@@ -130,7 +131,7 @@ def representatives():
                 for op2 in (0,1):
                     yield sf_bit|0x1a800000|op1<<30|2<<16|cond<<12|op2<<10|1<<5
                     for immflag in (0,1):
-                        for flags in (0,5,10,15):
+                        for flags in range(16):
                             yield sf_bit|0x3a400000|op1<<30|2<<16|cond<<12|immflag<<11|1<<5|flags
 
 
@@ -152,6 +153,12 @@ def inventory(rows):
         f=form_for(n)
         if f:
             selected[f"{n:08x}"]=f
+    # Chain producers are also measured in isolation and inventoried.
+    for n in flagchains.producers():
+        f=form_for(n)
+        if f is None:
+            raise ValueError(f"unrecognized flag producer {n:08x}")
+        selected[f"{n:08x}"]=f
     # Preserve the entire merged batch-one test set.
     for word in original:
         n=int(word,16)

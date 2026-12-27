@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle,integer,check
+import oracle,integer,check,flagchains
 
 
 def main():
@@ -23,13 +23,24 @@ def main():
     pending=oracle.read_corpus(oracle.HERE/"not-yet-tested.txt",allow_empty=True)
     by_key={}
     mode_totals={}
+    heavy_only_full=sum(defined and heavy and not lite for defined,lite,heavy in support.values())
+    heavy_only_passed=[]
+    undefined_confirmations=[]
     for category in integer.CATEGORIES:
         manifest=json.loads((a.refs/category/"manifest.json").read_text())
         entries={e["key"]:e for c in manifest["chunks"] for e in c["entries"]}
         # Check planned inventory against an independent reconstruction.
         want={w for w,f in selected.items() if f.category==category}
-        if want!={w for w in entries if not w.endswith("-chain")}:
-            errors.append(category+": missing or extra encoding in manifest")
+        expected=set(want)
+        seen_forms=set()
+        for word in sorted(want):
+            form=selected[word].name
+            if form not in seen_forms:
+                seen_forms.add(form)
+                expected.add(word+"-chain")
+        expected.update(key for key,word,_ in flagchains.chains() if selected[word].category==category)
+        if expected!=set(entries):
+            errors.append(category+": missing or extra encoding/flag-chain in manifest")
         for mode in oracle.MODES:
             path=a.results/category/f"{mode}.json"
             if not path.exists():
@@ -41,6 +52,15 @@ def main():
             mode_totals[category,mode]=(len(got),report["elapsed"])
             for key,entry in got.items():
                 by_key.setdefault(key,{})[mode]=entry
+                if mode=="two-gear":
+                    defined,lite,heavy=support[entry["word"]]
+                    if defined and heavy and not lite:
+                        if entry["expected_tier"]!="heavy" or not entry.get("heavy_before") or not entry.get("tier_after"):
+                            errors.append(f"{key}: heavy-only test missing heavy evidence")
+                        elif entry["status"] in ("passed","known-failure"):
+                            heavy_only_passed.append(key)
+                if entry["status"]=="undefined-confirmed":
+                    undefined_confirmations.append((key,mode))
                 if entry["status"] not in ("passed","known-failure","undefined-confirmed"):
                     errors.append(f"{category}/{key}/{mode}: {entry['status']} {entry.get('error','')}")
     lines=["# ARM64 comparisons","## Known wrong results"]
@@ -53,7 +73,18 @@ def main():
         counts[state]+=1
         pending_rows.append(f"{word}\t{mn}\t{state}")
     Path("pending.tsv").write_text("encoding\tmnemonic\tstate\n"+"\n".join(pending_rows)+"\n")
-    lines += ["",f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "
+    deferred=[]
+    for line in (oracle.HERE/"deferred-encodings.txt").read_text().splitlines():
+        if line and not line.startswith("#"):
+            word,name,reason=line.split(maxsplit=2)
+            receipt=support.get(word)
+            deferred.append(f"{word}\t{name}\t{reason}\t{receipt if receipt is not None else 'unmeasured'}")
+    Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\n"+"\n".join(deferred)+"\n")
+    lines += ["",f"Heavy-only (lite=0,heavy=1) inventory: {heavy_only_full} words; "
+              f"selected and evidenced: {len(heavy_only_passed)} entries: {', '.join(heavy_only_passed)}.",
+              f"Undefined confirmations (separate from value passes): {len(undefined_confirmations)}.",
+              f"Additional deferred words with explicit names/reasons: {len(deferred)}.",
+              f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "
               f"{len(selected)} including field variants. Remaining: {counts}.",
               "Undefined receipts are not counted as guest SIGILL tests unless all three modes confirm them.",
               "", "## Timings", "| Category | Mode | Encodings (with chains) | Seconds |",

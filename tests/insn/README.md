@@ -17,11 +17,18 @@ add/subtract, carry, logical, shifts, bitfield, extract, multiplication/division
 conditional select/compare, move/extend, CRC, reverse/count. See integer.py
 for encoding masks, source operand roles, and generated field representatives.
 Each actual source register receives edge values by a 13×13 prime-field
-pairwise array, with independent random vectors too. A fixed per-input
+pairwise array, with independent random vectors too. Carry-only signed
+overflow, register shift amounts including 32, every EXTR width/shift and
+all 16 conditional-compare fallback NZCV values have explicit cases. A fixed per-input
 record contains X0–X30, SP, NZCV, FPSR, FPCR, all 32 vector registers and a
 guarded 256-byte data arena. The stack is independent of the capture frame.
-A target may modify SP without breaking result capture. Every form also has
-a producer-consumer chain that exercises flags and result dependencies.
+A target may modify SP without breaking result capture. Every form also retains
+a simple result-dependency chain. Separate explicit flag-producing forms
+(ADDS/SUBS for immediate, shifted and extended, ADCS/SBCS, ANDS/BICS,
+CCMP/CCMN) use both operand widths and place ADC, SBC, CSEL, CSINC or CCMP
+immediately after the producer or after either a flag-neutral MOV or a
+flag-reading MRS NZCV. All 16 conditions appear. Result-dependent operations
+follow the consumer, rather than forcing flag writeback before it.
 
 The independently generated expected bytes must agree with the actual bytes.
 An interrupted test is recorded once; later encoding entries restart a
@@ -32,8 +39,13 @@ from existing host compiler tests; the corpus-level tier table is still
 gated by the existing upstream suite. Runtime profiling checks the tested
 region's exact guest starting address and ELF name. Two-gear pauses before
 formal measurement for installed heavy evidence and an extra warm iteration
-batch, and validates the final mapped tier; a no-heavy-supported form cannot
-be claimed as heavy-covered.
+batch, and validates the final mapped tier. A heavy-only word (CLS is an
+example) uses a state-neutral lite-capable predecessor and requires a heavy
+region starting there and covering the actual tested instruction; it cannot
+be claimed as heavy-covered on the basis of interpreter execution. Probe
+entry follows the tested block, and jumps backward, to keep its own hot
+region boundary. The known-value input fingerprint normalizes the relocated
+harness stack address, not actual arithmetic operands.
 
 ## Run locally (on a suitable isolated Linux test machine) or reproduce a CI case
 
@@ -43,6 +55,7 @@ the arm64-host-runner and native and answers artifacts from the same commit.
 ```sh
 python3 -I -B tests/insn/oracle.py --category add-sub --output reference --seed 54017 \
   --base-list tests/insn/not-yet-tested.txt \
+  --inventory arm64-host-runner/inventory \
   --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt
 python3 -I -B tests/insn/check.py --reference reference \
   --inventory arm64-host-runner/inventory --mode native --results reference/native.json
@@ -66,5 +79,7 @@ receipts and an exact pending.tsv. not-yet-tested.txt is a monotonically
 shrinking inventory of corpus encodings left to measure. Decoder reports allow
 separating supported-pending from decoder-undefined-but-not-execution-tested.
 Only an observed undefined exception in every mode can count as a tested
-unsupported encoding. The remaining non-integer families need dedicated
+unsupported encoding. An additional deferred-encodings.txt inventories scalar decoder-accepted
+but unverified opcodes and PACGA/MTE operations not covered by this batch.
+The remaining non-integer families need dedicated
 bounded instruction/operand/control-flow templates in subsequent batches.

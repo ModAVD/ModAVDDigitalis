@@ -12,6 +12,7 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 
 from integer import CATEGORIES, inventory, form_for
+import flagchains
 
 HERE=Path(__file__).resolve().parent
 MODES=("interpret-only","lite-translate-or-interpret","two-gear")
@@ -83,10 +84,22 @@ def seeds(word,seed,stack,weekly=False):
     # for any subset of up to four distinct source operands.
     combos=[(a,b) for a in range(len(EDGE)) for b in range(len(EDGE))]
     if len(roles)<2: combos=[(i,0) for i in range(len(EDGE))]+[(i%13,1) for i in range(16)]
+    # Fixed targeted cases remain before seeded random cases, so weekly runs
+    # never change the indices or inputs of a known fixed-value error.
+    explicit=[]
+    rn=n>>5&31; rm=n>>16&31
+    if f.name=="carry" and rn!=rm and rn!=31 and rm!=31:
+        bits=64 if n>>31 else 32
+        sub=bool(n>>30&1)
+        value=1<<(bits-1) if sub else (1<<(bits-1))-1
+        explicit.append({f"X{rn}":value,f"X{rm}":0,"NZCV":0 if sub else 1<<29})
+    if f.name=="shift-reg" and rm!=31:
+        explicit.extend({f"X{rm}":shift} for shift in (0,1,31,32,63,64,127))
     rng=random.Random(seed)
     blobs=[]
-    for i,(a,b) in enumerate(combos+[(0,0)]*(32 if weekly else 1)):
-        fixed=i<len(combos)
+    fixed_count=len(combos)+len(explicit)
+    for i,(a,b) in enumerate(combos+[(0,0)]*len(explicit)+[(0,0)]*(32 if weekly else 1)):
+        fixed=i<fixed_count
         block=bytearray(RECORD)
         independent=random.Random(91052) if fixed else rng
         def put(name,value):
@@ -100,6 +113,9 @@ def seeds(word,seed,stack,weekly=False):
         put("NZCV",(i%16)<<28)
         put("FPSR",((i&1)<<27)|(i&0x1f))
         put("FPCR",(i%16)<<22)
+        if len(combos)<=i<fixed_count:
+            for name,value in explicit[i-len(combos)].items():
+                put(name,value)
         for r in range(32): put(f"V{r}",independent.getrandbits(128))
         put("pre_guard",0x1199aaee2244bbff1234567890abcde0)
         put("post_guard",0x089abcdfe74562300119357394681357)
@@ -114,7 +130,7 @@ def adr(reg,label):
     return [f"adrp {reg},{label}",f"add {reg},{reg},:lo12:{label}"]
 
 
-def source(entries):
+def source(entries,heavy_only=frozenset()):
     # All control metadata lives in ordinary fixed objects. No tested stack
     # address is dereferenced. TPIDR_EL0 is used solely as an X30 scratch slot
     # after leaving the instruction region, then restored before service I/O.
@@ -130,7 +146,23 @@ def source(entries):
          "dispatch:",*adr("x30","meta"),"ldr x30,[x30]","br x30"]
     sites_at=len(out)
     for ix,(key,word,chain) in enumerate(entries):
-        out += [f".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
+        out += [".balign 16"]
+        start_label=f"probe_{ix}"
+        if word in heavy_only:
+            start_label=f"hot_{ix}"
+            # ORR XZR,XZR,XZR changes no recorded architectural state and has
+            # a lite translation, letting a hot region grow over a heavy-only
+            # target such as CLS. The tested PC remains a separate symbol.
+            out += [f".global {start_label}",f"{start_label}:",".inst 0xaa1f03ff"]
+        out += [f".global probe_{ix}",f"probe_{ix}:",f".inst 0x{word}"]
+        if isinstance(chain,(list,tuple)):
+            out.extend(chain)
+        elif chain:
+            rd=int(word,16)&31
+            if rd!=31:
+                out.append(f"eor x25,x25,x{rd}")
+            out.append("adc x26,x26,x27")
+        out += ["b capture",".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
         # Initialize scratch memory and its two canaries before loading guest V registers.
         out += adr("x29","data_arena")
         start=LAYOUT["pre_guard"]
@@ -142,15 +174,9 @@ def source(entries):
         out += [f"ldr x0,[x30,#{LAYOUT['SP']}]","mov sp,x0"]
         for i in range(0,32,2): out.append(f"ldp q{i},q{i+1},[x30,#{LAYOUT[f'V{i}']}]")
         for i in range(0,30,2): out.append(f"ldp x{i},x{i+1},[x30,#{LAYOUT[f'X{i}']}]")
-        out += [f"ldr x30,[x30,#{LAYOUT['X30']}]",f"b probe_{ix}",".balign 16",
-                f".global probe_{ix}",f"probe_{ix}:",f".inst 0x{word}"]
-        if chain:
-            rd=int(word,16)&31
-            if rd!=31:
-                out.append(f"eor x25,x25,x{rd}")
-            # ADC consumes flags written by producer, also exposes carry state.
-            out.append("adc x26,x26,x27")
-        out.append("b capture")
+        # Entry follows its measured site. The jump is always backward, so
+        # forward-region fusion cannot consume the test point's hot counter.
+        out += [f"ldr x30,[x30,#{LAYOUT['X30']}]",f"b {start_label}"]
     sites=out[sites_at:]
     del out[sites_at:]
     # Put capture below every target so no last forward branch can merge
@@ -196,30 +222,42 @@ def build(args):
     selected,original,pending=inventory_check(rows,args.base_list)
     args.output.mkdir(parents=True,exist_ok=True)
     entries=[(word,word,False) for word,f in sorted(selected.items()) if f.category==args.category]
-    # One producer/consumer chain per form; the single-op entry is still measured.
+    # Keep ordinary dependencies for all forms and add explicit flag chains
+    # with both widths, consumer conditions and all three gap styles.
     used=set()
     for word,_,_ in list(entries):
         f=selected[word]
         if f.name not in used:
             used.add(f.name)
             entries.append((word+"-chain",word,True))
+    entries.extend((key,word,body) for key,word,body in flagchains.chains()
+                   if selected[word].category==args.category)
+    tiers={}
+    for line in (args.inventory/"tiers.txt").read_text().splitlines():
+        word,lite,heavy=line.split()
+        if word in tiers:
+            raise ValueError(f"duplicate tier: {word}")
+        tiers[word]=(lite=="1",heavy=="1")
+    if set(selected)-tiers.keys():
+        raise ValueError("missing tier receipts before generation")
+    heavy_only={word for word,(lite,heavy) in tiers.items() if not lite and heavy}
     manifest={"category":args.category,"seed":args.seed,"weekly":args.weekly,
               "corpus":len(rows),"pending":len(pending),"corpus_tested":len(original),
               "corpus_sha256":hashlib.sha256(args.corpus.read_bytes()).hexdigest(),"chunks":[]}
     for lo in range(0,len(entries),128):
         chunk=entries[lo:lo+128]; elf=args.output/f"probe-{lo//128:03d}"
         src=elf.with_suffix(".S"); obj=elf.with_suffix(".o")
-        src.write_text(source(chunk))
+        src.write_text(source(chunk,heavy_only))
         subprocess.run(["as","-o",obj,src],check=True)
         subprocess.run(["ld","-static","-o",elf,obj],check=True)
         syms=subprocess.check_output(["nm","-n",elf],text=True)
-        addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(safe_stack|probe_\d+)$",syms,re.M)}
+        addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(safe_stack|probe_\d+|hot_\d+)$",syms,re.M)}
         asm=subprocess.check_output(["objdump","-d",elf],text=True)
         dis={int(m[1]):m[2].strip() for m in re.finditer(
               r"^\s*[0-9a-f]+ <probe_(\d+)>:\n\s*[0-9a-f]+:\s+[0-9a-f]+\s+([^\n]+)",asm,re.M)}
         if len(dis)!=len(chunk): raise ValueError(f"probe site missing: {elf}")
         manifest["chunks"].append({"elf":elf.name,"stack":addresses["safe_stack"],"entries":[
-            {"key":k,"word":w,"chain":c,"pc":addresses[f"probe_{ix}"],"asm":dis[ix],
+            {"key":k,"word":w,"chain":c,"pc":addresses[f"probe_{ix}"],"hot_pc":addresses.get(f"hot_{ix}",addresses[f"probe_{ix}"]),"asm":dis[ix],
              "index":ix,"form":selected[w].name,"original":w in original}
             for ix,(k,w,c) in enumerate(chunk)]})
         src.unlink();obj.unlink()
@@ -230,6 +268,7 @@ def build(args):
 if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("--corpus",type=Path,required=True)
+    p.add_argument("--inventory",type=Path,required=True)
     p.add_argument("--base-list",type=Path,required=True)
     p.add_argument("--seed",type=int,default=54017)
     p.add_argument("--weekly",action="store_true")

@@ -62,19 +62,21 @@ class Worker:
         payload=struct.pack("<QQQ",index,len(blobs),warm)+b"".join(blobs)
         strict_write(self.proc.stdin.fileno(),payload)
         return strict_read(self.proc.stdout.fileno(),1 if warm else len(blobs)*oracle.RECORD)
-    def evidence(self,pc):
+    def evidence(self,pc,start=None):
+        start=pc if start is None else start
         if self.map is None or not self.map.exists(): return []
         self.map.chmod(0o600)
         entries=[]
         for line in self.map.read_text(errors="replace").splitlines():
             match=re.search(r"(?:^|\s)(\S+)_(heavy|lite|lite_range)_0x([0-9a-f]+)\+(\d+)$",line)
-            if match and match[1].endswith(self.elf) and int(match[3],16)==pc and int(match[4])>=4:
+            if (match and match[1].endswith(self.elf) and int(match[3],16)==start
+                    and start<=pc and pc+4<=start+int(match[4])):
                 entries.append((match[2],line))
         return entries
-    def require(self,pc,wanted,timeout=3):
+    def require(self,pc,wanted,timeout=3,start=None):
         deadline=time.monotonic()+timeout
         while True:
-            evidence=self.evidence(pc)
+            evidence=self.evidence(pc,start)
             if evidence and evidence[-1][0] in wanted: return evidence[-1][1]
             if time.monotonic()>=deadline:
                 raise ProbeError(f"missing expected tier evidence {wanted} at exact PC 0x{pc:x}: {evidence[-4:]}")
@@ -123,7 +125,7 @@ def load_known():
     return rows
 
 
-def mismatch(expected,actual,blobs,entry,mode,seed,known):
+def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None):
     if len(expected)!=len(actual): raise ProbeError("reference or result length changed")
     observations=[]; accepted=set()
     for i,blob in enumerate(blobs):
@@ -136,8 +138,14 @@ def mismatch(expected,actual,blobs,entry,mode,seed,known):
                 diffs.append({"field":name,"expected":e[offset:offset+size].hex(),
                               "actual":a[offset:offset+size].hex()})
         key=(entry["key"],mode,i)
+        normalized=bytearray(blob)
+        off=oracle.LAYOUT["SP"]
+        if stack is not None and int.from_bytes(blob[off:off+8],"little")==stack:
+            # The fixed harness SP is relocated when an ELF gains entries.
+            # Do not let that irrelevant layout address change a fixed input ID.
+            normalized[off:off+8]=b"\x00"*8
         observed={"key":key[0],"mode":mode,"case":i,
-                  "input":hashlib.sha256(blob).hexdigest(),"diffs":diffs}
+                  "input":hashlib.sha256(normalized).hexdigest(),"diffs":diffs}
         previous=known.get(key)
         if previous and all(previous.get(k)==v for k,v in observed.items()):
             accepted.add(key)
@@ -188,8 +196,8 @@ def main():
             blobs=oracle.seeds(word,meta["seed"],chunk["stack"],meta["weekly"])
             timings={}
             status="failed"
-            row={**entry,"case_count":len(blobs),"expected_tier":
-                 ("undefined" if not defined else "heavy" if a.mode=="two-gear" and heavy and lite else
+            row={**entry,"case_count":len(blobs),"heavy_only":defined and heavy and not lite,"expected_tier":
+                 ("undefined" if not defined else "heavy" if a.mode=="two-gear" and heavy else
                   "lite" if profile and lite else "interpreter"),"status":status,"timing":timings}
             rows[key]=row
             try:
@@ -198,13 +206,13 @@ def main():
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
                     worker=Worker(cmd,profile,extra)
                     timings["start"]=time.monotonic()-t
-                if a.mode=="two-gear" and heavy and lite and defined:
+                if a.mode=="two-gear" and heavy and defined:
                     t=time.monotonic()
                     if worker.ask(entry["index"],[blobs[0]],oracle.WARM_COUNT)!=b"W":
                         raise ProbeError("bad warm acknowledgement")
                     timings["warm"]=time.monotonic()-t
                     t=time.monotonic()
-                    row["heavy_before"]=worker.require(entry["pc"],("heavy",))
+                    row["heavy_before"]=worker.require(entry["pc"],("heavy",),start=entry["hot_pc"])
                     timings["evidence"]=time.monotonic()-t
                     if a.negative=="no-heavy": raise ProbeError("negative control unexpectedly reached heavy")
                     if worker.ask(entry["index"],[blobs[0]],1024)!=b"W":
@@ -214,22 +222,24 @@ def main():
                 timings["measure"]=time.monotonic()-t
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
-                if profile and lite:
-                    row["tier_after"]=worker.require(entry["pc"],("heavy",) if row["expected_tier"]=="heavy" else ("lite","lite_range"))
+                if profile and row["expected_tier"]=="heavy":
+                    row["tier_after"]=worker.require(entry["pc"],("heavy",),start=entry["hot_pc"])
+                elif profile and lite:
+                    row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"))
                 elif profile:
                     row["tier_after"]="no translated region; support receipt requires interpreter fallback"
-                    if worker.evidence(entry["pc"]): raise ProbeError("unexpected translation for fallback case")
+                    if worker.evidence(entry["pc"],entry["hot_pc"]): raise ProbeError("unexpected translation for fallback case")
                 if digitalis:
                     ref=(a.reference/"answers"/(key+".z")).read_bytes()
                     expected=zlib.decompress(ref)
                     if a.negative=="wrong-value":
                         if raw!=expected: raise ProbeError("negative control precondition failed")
                         flip=bytearray(expected);flip[0]^=1
-                        if mismatch(bytes(flip),raw,blobs,entry,a.mode,meta["seed"],{})[0]:
+                        if mismatch(bytes(flip),raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"])[0]:
                             print("negative control: wrong X0 rejected",file=sys.stderr)
                             raise SystemExit(1)
                         raise ProbeError("corrupted result unexpectedly passed")
-                    wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known)
+                    wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"])
                     seen.update(accepted)
                     row["status"]="failed" if wrong else "known-failure" if accepted else "passed"
                     row["source"]=json.loads((a.reference/"answers"/(key+".json")).read_text())["source"]
@@ -240,7 +250,7 @@ def main():
                     # Run QEMU once for all three Digitalis modes.
                     nr=a.reference/"native"/(key+".z")
                     if nr.exists():
-                        if mismatch(zlib.decompress(nr.read_bytes()),raw,blobs,entry,"qemu",meta["seed"],{})[0]:
+                        if mismatch(zlib.decompress(nr.read_bytes()),raw,blobs,entry,"qemu",meta["seed"],{},chunk["stack"])[0]:
                             raise ProbeError("native/QEMU disagreement")
                         source="native+qemu"
                     else:

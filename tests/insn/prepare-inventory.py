@@ -24,6 +24,8 @@ def main(top,report):
     rows=oracle.read_corpus(corpus)
     chosen,_=integer.inventory(rows)
     report.mkdir(parents=True,exist_ok=True)
+    # Deferred encodings deliberately remain unexecuted until their bounded
+    # templates are implemented. Their exact words are independently retained.
     (report/"extra-words.txt").write_text("".join(w+" "+f.name+"\n" for w,f in sorted(chosen.items()) if w not in rows))
     tier=bt/"cpu_emulation/heavy_optimizer/arm64/tier_coverage_test.cc"
     replace(tier,'''    if (LiteTranslates(enc)) c.lite++;
