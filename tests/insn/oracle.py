@@ -20,7 +20,11 @@ EDGE=(0,1,MASK,0x8000000000000000,0x7fffffffffffffff,0x80000000,
       0x7fffffff,0xffffffff,0x100000000,0xaaaaaaaaaaaaaaaa,
       0x5555555555555555,0x4000000000000000,0x7ffffffffffffffe)
 MAX_CASES=256
-WARM_COUNT=12288
+# The patched runtime checks at 1,024 calls and ordinarily gears up at 8,192;
+# its asynchronous optimizer can defer or reset a queued check. Always drive
+# a fixed eight threshold windows before looking for installation evidence.
+# This is not a per-failure retry and applies to every heavy-capable site.
+WARM_COUNT=65536
 
 
 class Layout:
