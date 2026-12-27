@@ -71,3 +71,5 @@ PR 的 Checks 在原有构建中一并编出 Linux 测试运行器；它不是�
 ## 安卓转译测试
 
 PR 的 Checks 在一次性 Android 17 x86_64 模拟器上，用同一轮组件的运行器执行静态 ARM64 程序。它核对返回的数值和实际装入的库，不代表系统默认转译、APK 或游戏已通过。运行方法和新增用例见 [Android tests](tests/android/README.md)。
+
+**标量浮点测试。** PR 的 ARM reference、QEMU reference 和三个 Digitalis 模式逐输入核值；执行路径以测试 runner 真实收据为准。类别、单条复跑、边界数据和新增用例的入口见[指令测试指南](tests/insn/README.md)及 `tests/insn/fp.py`。

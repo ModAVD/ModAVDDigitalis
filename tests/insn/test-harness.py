@@ -41,3 +41,6 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         worker.stop()
     print("Batched probe, SP-independent capture, warm and repeated measurement validated.")
+
+# The host tracer and ISA checks belong to the same cheap CI protocol gate.
+subprocess.run([sys.executable, "-I", "-B", str(oracle.HERE/"test-fp-protocol.py")], check=True)

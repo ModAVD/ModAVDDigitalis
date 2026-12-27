@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Independent CI sanity checks for FP role addressing, sticky state and real result capture."""
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import check, fp, fp_observer, oracle
+
+def val(blob, name, size=None, lane=0):
+    off, width = oracle.LAYOUT.offset[name]
+    size = size or width
+    off += lane * size
+    return int.from_bytes(blob[off:off+size], "little")
+
+word = "1e224820"  # fmax s0,s1,s2
+entry = {"key":word, "word":word, "index":0, "pc":0x401000, "hot_pc":0x401000}
+def sample(word):
+    return fp.seeds({"word":word}, 54017, 0x600000, False, {}, oracle.LAYOUT)
+
+blobs = sample(word)
+assert {val(b,"FPCR") for b in blobs} == {
+    (r << 22) | (z << 24) | (d << 25) | (h << 19)
+    for r in range(4) for z in range(2) for d in range(2) for h in range(2)}
+assert {1 << s for s in (0,1,2,3,4,7,27)} <= {val(b,"FPSR") for b in blobs}
+assert set((a,c) for a in fp.fp_edges(32) for c in fp.fp_edges(32)) <= {
+    (val(b,"V1",4), val(b,"V2",4)) for b in blobs}
+assert {val(b,"V1",8,1) for b in sample("9eae0020")} >= set(fp.fp_edges(64))
+assert {val(b,"V2",2,7) for b in sample("5f325820")} >= set(fp.fp_edges(16))
+# FMADD: the third actual source Ra is varied independently of Rn.
+assert {(a,c) for a in fp.fp_edges(32) for c in fp.fp_edges(32)} <= {
+    (val(b,"V1",4), val(b,"V3",4)) for b in sample("1f020c20")}
+
+# Disabled instrumentation / a generated-but-not-entered map must fail.
+class NoObservedEntry:
+    def ask(self, index, inputs):
+        return inputs[0]
+box = fp_observer.Mailbox({"entries":[entry]})
+try:
+    try:
+        box.measure(NoObservedEntry(), entry, blobs[:1], "two-gear", True, True, True)
+    except OSError as exc:
+        assert "missing FP path" in str(exc)
+    else:
+        raise AssertionError("an unobserved FP input was counted as an execution")
+finally:
+    box.close()
+
+# Capture actual register/flag results independently on QEMU before the slow build.
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)
+    (path/"p.S").write_text(oracle.source([(word,word,False),("cmp","1e222020",False)]))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"], check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"], check=True)
+    worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
+    try:
+        b=bytearray(blobs[0])
+        b[oracle.LAYOUT["V1"]:oracle.LAYOUT["V1"]+4]=struct.pack("<I",0x3f800000)
+        b[oracle.LAYOUT["V2"]:oracle.LAYOUT["V2"]+4]=struct.pack("<I",0x40000000)
+        answer=worker.ask(0,[b])
+        assert val(answer,"V0") == 0x40000000
+        assert val(worker.ask(1,[b]),"NZCV") == 0x80000000
+        b[oracle.LAYOUT["V1"]:oracle.LAYOUT["V1"]+4]=struct.pack("<I",0x7f800123)
+        answer=worker.ask(0,[b])
+        assert val(answer,"V0") == 0x7fc00123 and val(answer,"FPSR") & 1
+    finally:
+        worker.stop()
+print("Scalar FP capture, all FPCR modes, boundary pairs, indexed lanes, sticky IOC and absent-path negative control passed.")

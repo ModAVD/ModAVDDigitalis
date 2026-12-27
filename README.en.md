@@ -71,3 +71,5 @@ PR Checks also build a separate Linux guest-program runner. Batched integer prob
 ## Android translation checks
 
 Checks boots a disposable Android 17 x86_64 emulator and runs a static ARM64 program with the component built in the same workflow. It compares the computed value and checks the library mapped in the live process. This does not certify the system-wide bridge, APKs, or games. See the [Android tests](tests/android/README.md) to run or extend it.
+
+**Scalar floating-point tests.** On pull requests the ARM, QEMU and three Digitalis modes compare individual inputs; Linux host-runner receipts distinguish executed tiers. For single-case reproduction, category selection and adding cases, see the [instruction guide](tests/insn/README.md) and `tests/insn/fp.py`.
