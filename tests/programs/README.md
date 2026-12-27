@@ -87,8 +87,14 @@ syscall-subitems.json. A parent is not fully measured while any declared child
 remains pending. The table separately lists explicit ENOSYS stubs, supported
 not-run cases, exact known-wrong results, and correct observations. A known
 failure names the case/mode and exact expected and actual value (or exact
-exit status when that isolated pointer probe terminates before returning).
-An unexpected observed value or unexpected pass remains a failure.
+exit status when an isolated pointer probe terminates before returning).
+For an isolated invalid pointer that emits an unhandled guest signal and
+does not return, the first observed failure token also pins the signal,
+fault address and exact 30-second harness deadline. The observed PC must
+equal the ELF SVC symbol and X8 must equal the tested syscall; a generic
+timeout, missing evidence, changed signal/address or unexpected pass fails.
+CI corrupts a copy of the receipt to prove these gates, without changing
+the actual observations.
 
 Each invocation uses an independent temporary fixture. stat timestamps are
 set before execution and os.stat on the *same* runner provides all defined
@@ -98,6 +104,9 @@ F_GETFL bit is masked in the probe. For lock conflict checks the runner owns
 a real external byte-range lock and records its PID. Pipe sizing uses
 independent local fcntl results on each runner. The transcript keeps actual
 field values rather than comparing absolute identities between machines.
+The epoll unused slots are initialized byte-by-byte to distinct values
+and both raw 64-bit halves of each 16-byte slot are compared. A homogeneous
+sentinel would conceal an in-place packed-to-aligned copy between unused slots.
 
 Representative lseek (direct), fstat (structure), fcntl (flags), and close
 (error) groups warm the same SVC site later used for measurement. In two-gear

@@ -111,6 +111,7 @@ static void prepare_event(void) {
 #define LOCK_LEN 17L
 static struct flock lock_arg;
 static struct epoll_event array[4];
+_Static_assert(sizeof(struct epoll_event) == 16, "guest epoll event ABI");
 static int other_pipe[2];
 static volatile unsigned handled;
 static struct sigaction action;
@@ -147,14 +148,12 @@ static void set_lock(short type, long start, long len) {
 
 static void fill_events(void) {
     volatile unsigned char *p = (volatile unsigned char *)array;
-    for (unsigned i = 0; i < sizeof(array); ++i) p[i] = 0x5a;
+    /* Distinct bytes: an erroneous packed-host slot copy cannot preserve the sentinel. */
+    for (unsigned i = 0; i < sizeof(array); ++i) p[i] = (unsigned char)(0x40 + i);
 }
 
-static int sentinel(unsigned slot) {
-    const unsigned char *p = (const unsigned char *)&array[slot];
-    for (unsigned i = 0; i < sizeof(array[slot]); ++i)
-        if (p[i] != 0x5a) return 0;
-    return 1;
+static uint64_t event_word(unsigned slot, unsigned half) {
+    return little_value((const unsigned char *)&array[slot] + 8 * half, 8);
 }
 
 static void add_event(long ep, int fd, uint64_t value) {
@@ -517,9 +516,12 @@ void program_main(const char *arg, int warm) {
         REC(epoll_pwait, 20, SYS(epoll_pwait, ep, array, 4, 0, 0, 8));
         REC(epoll_pwait, 21, array[0].events);
         REC(epoll_pwait, 22, array[0].data);
-        REC(epoll_pwait, 23, sentinel(1));
-        REC(epoll_pwait, 24, sentinel(2));
-        REC(epoll_pwait, 25, sentinel(3));
+        REC(epoll_pwait, 23, event_word(1, 0));
+        REC(epoll_pwait, 50, event_word(1, 1));
+        REC(epoll_pwait, 24, event_word(2, 0));
+        REC(epoll_pwait, 51, event_word(2, 1));
+        REC(epoll_pwait, 25, event_word(3, 0));
+        REC(epoll_pwait, 52, event_word(3, 1));
         SYS(write, other_pipe[1], payload, sizeof(payload), 0, 0, 0);
         fill_events();
         REC(epoll_pwait, 26, SYS(epoll_pwait, ep, array, 4, 0, 0, 8));
@@ -528,8 +530,10 @@ void program_main(const char *arg, int warm) {
                              array[1].data == UINT64_C(0x5555666677778888)) ||
                             (array[1].data == UINT64_C(0x1111222233334444) &&
                              array[0].data == UINT64_C(0x5555666677778888)));
-        REC(epoll_pwait, 29, sentinel(2));
-        REC(epoll_pwait, 30, sentinel(3));
+        REC(epoll_pwait, 29, event_word(2, 0));
+        REC(epoll_pwait, 53, event_word(2, 1));
+        REC(epoll_pwait, 30, event_word(3, 0));
+        REC(epoll_pwait, 54, event_word(3, 1));
         close_fd(pipefds[0]); close_fd(pipefds[1]); close_fd(other_pipe[0]);
         close_fd(other_pipe[1]); close_fd(ep);
         break;

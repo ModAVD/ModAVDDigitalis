@@ -132,8 +132,8 @@ def known_failures(records):
         name, mode, wanted, actual, reason = line.split(maxsplit=4)
         if name not in valid or mode not in MODES or (name, mode) in known:
             raise ValueError(f"Invalid/duplicate known failure {name} {mode}")
-        if not re.fullmatch(r"-?\d+", wanted) or not re.fullmatch(r"(?:exit:)?-?\d+", actual):
-            raise ValueError(f"Known failure must pin an exact numeric value/exit: {line}")
+        if not re.fullmatch(r"-?\d+", wanted) or not re.fullmatch(r"(?:(?:exit:)?-?\d+|guest-signal:\d+@0x[0-9a-f]+/timeout:\d+s)", actual):
+            raise ValueError(f"Known failure must pin an exact numeric value, exit, or verified guest fault: {line}")
         known[name, mode] = (wanted, actual, reason)
     return known
 
@@ -266,7 +266,7 @@ def run_groups(args):
     kernel = subprocess.check_output(["uname", "-r"], text=True).strip()
     print(f"{args.mode} uname -r: {kernel}")
     index = {}
-    site = symbol_address(args.probe) if args.mode == "two-gear" else None
+    site = symbol_address(args.probe)
     if args.simulate_failure_group and args.simulate_failure_group not in groups:
         raise ValueError("Invalid negative-control group")
     for group, g in sorted(groups.items()):
@@ -274,7 +274,7 @@ def run_groups(args):
         argument = "not-a-number" if group == args.simulate_failure_group else str(selector)
         cmd = prefix + [str(args.probe.resolve()), argument]
         entry = {"selector": selector, "returncode": None, "execution_error": None,
-                 "oracle": None, "heavy": None, "kernel": kernel}
+                 "oracle": None, "heavy": None, "kernel": kernel, "svc_site": site}
         with tempfile.TemporaryDirectory(prefix="syscall-", dir=args.cwd.resolve()) as tmp:
             work = Path(tmp)
             lock = None
@@ -312,6 +312,32 @@ def transcript(path):
     return vals, errors
 
 
+def guest_fault(path, entry, group):
+    """Only a fully attested, single-observation SVC fault can identify a known hang.
+
+    A generic command timeout, missing stderr, fault at another instruction or
+    another syscall never qualifies. The first hosting run reports SIGSEGV at
+    the attempted SVC with X8 set to the expected guest syscall, then no return.
+    """
+    timeout = re.fullmatch(r"timeout after (\d+)s", str(entry.get("execution_error")))
+    if not timeout or entry.get("returncode") is not None or len(group["rows"]) != 1:
+        return None
+    try:
+        stderr = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    faults = re.findall(r"Guest signal (\d+) \(fault_addr=(0x[0-9a-f]+), pc=(0x[0-9a-f]+)\) has no guest handler", stderr)
+    syscall_regs = re.findall(r"\bx8 =([0-9a-f]+)\b", stderr)
+    if len(faults) != 1 or len(syscall_regs) != 1:
+        return None
+    signum, address, pc = faults[0]
+    nr = int(syscall_regs[0], 16)
+    if nr != group["rows"][0][0] or int(pc, 16) != entry.get("svc_site"):
+        return None
+    return {"observed": f"guest-signal:{signum}@{address}/timeout:{timeout[1]}s",
+            "guest_pc": pc, "svc_site": entry["svc_site"], "syscall_nr": nr}
+
+
 def collect(directory, groups):
     index = read_json(directory / "index.json") if (directory / "index.json").exists() else {}
     result = {}
@@ -326,7 +352,8 @@ def collect(directory, groups):
         except (OSError, ValueError) as e:
             vals = {}; errors.append(f"missing/invalid transcript: {e}")
         if vals.keys() - set(g["rows"]): errors.append(f"unexpected records {sorted(vals.keys()-set(g['rows']))}")
-        result[name] = {"entry": entry, "values": vals, "errors": errors}
+        result[name] = {"entry": entry, "values": vals, "errors": errors,
+                        "fault": guest_fault(directory / f"{name}.err", entry, g)}
     return result, sorted(set(index) - groups.keys())
 
 
@@ -371,17 +398,26 @@ def compare(args):
             if nstatus != "value checked":
                 errors.append(f"native {label}: expected {nw}, actual {nv}")
             exact = known.get((label, args.mode))
-            observed = str(av) if av is not None else (f"exit:{arc}" if arc is not None else None)
+            fault = a.get("fault")
+            observed = (str(av) if av is not None else fault["observed"] if fault else
+                        f"exit:{arc}" if arc is not None else None)
             if av is not None and aw == av and nstatus == "value checked":
                 status = "value checked"
                 if exact:
                     errors.append(f"{args.mode} {label}: known failure unexpectedly passed")
             elif nstatus == "value checked" and aw is not None and exact and (
                     exact[0] == str(aw) and exact[1] == observed and
-                    (av is not None or (len(g["rows"]) == 1 and not ae.get("execution_error") and arc != ex["expected"]))):
+                    (av is not None or (len(g["rows"]) == 1 and arc != ex["expected"] and
+                     ((arc is not None and not ae.get("execution_error")) or fault)))):
                 status = "known wrong"
                 matched.add((label, args.mode))
-                if av is None: known_exit = True
+                if av is None:
+                    known_exit = True
+                    if fault:
+                        # Exact guest signal, fault address, SVC PC, X8, and
+                        # deadline were independently observed; any unrelated
+                        # error or missing transcript still fails the group.
+                        aerrors.remove(ae["execution_error"])
             else:
                 status = "not run" if av is None else "failed"
                 errors.append(f"{args.mode} {label}: expected {aw}, actual {observed}")
@@ -396,7 +432,7 @@ def compare(args):
         errors.extend(f"{args.mode} {name}: {error}" for error in aerrors)
         group_reports[name] = {"native_exit": nrc, "actual_exit": arc,
                                "native_errors": nerrors, "actual_errors": aerrors,
-                               "heavy": ae.get("heavy"),
+                               "heavy": ae.get("heavy"), "guest_fault": a.get("fault"),
                                "native_kernel": ne.get("kernel"), "actual_kernel": ae.get("kernel")}
     stale = {key for key in known if key[1] == args.mode} - matched
     if stale: errors.append(f"known failure changed, passed, or not observed: {sorted(stale)}")
@@ -474,14 +510,16 @@ def summarize(args):
     statuses = {}
     measured, correct = set(), set()
     for item, keys in items.items():
-        native_states, modes = [], []
+        native_by_key = {key: [] for key in keys}
+        if item in ex["covers"]: native_by_key["exit"] = []
+        modes = []
         for mode in MODES:
             report, seen = reports.get(mode, {}), refs.get(mode, {})
             if item in ex["covers"]:
                 g = report.get("groups", {}).get(ex["group"], {})
-                native = "value checked" if g.get("native_exit") == ex["expected"] else "not run"
-                value = "value checked" if g.get("actual_exit") == ex["expected"] else "not run"
-                native_states.append(native)
+                native = "value checked" if g.get("native_exit") == ex["expected"] else "not run" if g.get("native_exit") is None else "failed"
+                value = "value checked" if g.get("actual_exit") == ex["expected"] else "not run" if g.get("actual_exit") is None else "failed"
+                if g: native_by_key["exit"].append(native)
                 modes.append(value)
                 continue
             states = []
@@ -489,9 +527,13 @@ def summarize(args):
                 row = seen.get(key, {})
                 g = report.get("groups", {}).get(records[key]["group"])
                 if not row or not g:
-                    native_states.append("not run"); states.append("not run"); continue
-                native_states.append(row.get("native_status", "not run"))
+                    states.append("not run"); continue
+                native_by_key[key].append(row.get("native_status", "not run"))
                 status = valid_observation(row, records[key], mode, known)
+                if status == "known wrong" and str(row.get("observed")).startswith("guest-signal:"):
+                    fault = g.get("guest_fault") or {}
+                    if fault.get("observed") != row.get("observed") or fault.get("syscall_nr") != key[0]:
+                        status = "failed"
                 if mode == "two-gear" and records[key]["group"] in heavy_groups and not g.get("heavy"):
                     status = "failed"
                 states.append(status)
@@ -500,10 +542,18 @@ def summarize(args):
             elif any(x == "known wrong" for x in states): modes.append("known wrong")
             elif all(x == "value checked" for x in states): modes.append("value checked")
             else: modes.append("not run")
-        # A missing downstream shard does not imply the native execution didn't happen.
-        available_native = [x for x in native_states if x != "not run"]
-        nstate = "failed" if "failed" in available_native else "value checked" if available_native \
-            and all(x == "value checked" for x in available_native) else "not run"
+        # Every constituent native observation needs evidence. A missing downstream
+        # mode report is not evidence that native itself failed to run, because all
+        # mode reports refer to the same native index. Never infer a missing native
+        # record from a different checked record of that subitem.
+        observed_native = [x for values in native_by_key.values() for x in values]
+        if "failed" in observed_native:
+            nstate = "failed"
+        elif native_by_key and all(values and all(x == "value checked" for x in values)
+                                   for values in native_by_key.values()):
+            nstate = "value checked"
+        else:
+            nstate = "not run"
         if nstate == "value checked" and all(x in ("value checked", "known wrong") for x in modes):
             measured.add(item)
             if all(x == "value checked" for x in modes): correct.add(item)

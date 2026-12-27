@@ -1,1 +1,29 @@
-# case mode expected actual reason (only exact, CI-observed mismatches; no exemptions yet)
+# case mode expected actual reason. Each entry observed in GitHub CI 52170118580.
+# A guest-fault token pins signal, address, deadline; additionally validate actual ELF SVC PC and X8.
+pipe2/10 interpret-only 0 -22 ARM64 O_DIRECT bit is passed as host O_DIRECTORY; pipe2 rejects it (EINVAL).
+pipe2/10 lite-translate-or-interpret 0 -22 ARM64 O_DIRECT bit is passed as host O_DIRECTORY; pipe2 rejects it (EINVAL).
+pipe2/10 two-gear 0 -22 ARM64 O_DIRECT bit is passed as host O_DIRECTORY; pipe2 rejects it (EINVAL).
+fcntl/60 interpret-only 0 -38 F_OFD_GETLK returns unimplemented ENOSYS in the translated fcntl path.
+fcntl/60 lite-translate-or-interpret 0 -38 F_OFD_GETLK returns unimplemented ENOSYS in the translated fcntl path.
+fcntl/60 two-gear 0 -38 F_OFD_GETLK returns unimplemented ENOSYS in the translated fcntl path.
+fcntl/61 interpret-only 0 -38 F_OFD_SETLK returns ENOSYS; native lock succeeds.
+fcntl/61 lite-translate-or-interpret 0 -38 F_OFD_SETLK returns ENOSYS; native lock succeeds.
+fcntl/61 two-gear 0 -38 F_OFD_SETLK returns ENOSYS; native lock succeeds.
+fcntl/62 interpret-only 0 -38 F_OFD_SETLKW returns ENOSYS on an uncontended range; native succeeds.
+fcntl/62 lite-translate-or-interpret 0 -38 F_OFD_SETLKW returns ENOSYS on an uncontended range; native succeeds.
+fcntl/62 two-gear 0 -38 F_OFD_SETLKW returns ENOSYS on an uncontended range; native succeeds.
+fcntl/63 interpret-only 0 -38 F_OFD_SETLK unlock returns ENOSYS instead of zero.
+fcntl/63 lite-translate-or-interpret 0 -38 F_OFD_SETLK unlock returns ENOSYS instead of zero.
+fcntl/63 two-gear 0 -38 F_OFD_SETLK unlock returns ENOSYS instead of zero.
+epoll_ctl/90 interpret-only -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
+epoll_ctl/90 lite-translate-or-interpret -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
+epoll_ctl/90 two-gear -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
+fstat/90 interpret-only -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
+fstat/90 lite-translate-or-interpret -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
+fstat/90 two-gear -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
+newfstatat/90 interpret-only -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
+newfstatat/90 lite-translate-or-interpret -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
+newfstatat/90 two-gear -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
+openat/90 interpret-only -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
+openat/90 lite-translate-or-interpret -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
+openat/90 two-gear -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
