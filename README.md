@@ -64,6 +64,10 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 
 构建文件和补丁按 [Apache License 2.0](LICENSE) 发布，`bench/` 按 [AGPL-3.0-or-later](bench/LICENSE) 发布。组件的来源见 [NOTICE](NOTICE)。
 
-## ARM64 程序对照测试
+### ARM64 指令对照
+
+PR 的 Checks 在原有构建中一并编出 Linux 测试运行器；它不是组件内容。第一批以同一个静态 ELF 在 ARM 主机和 QEMU 上取得独立答案，在三个 Digitalis 模式逐位核对普通整数寄存器 ADD（32/64 位，LSL #0）。完整状态、未测清单、热编译证明和复现命令见 [测试说明](tests/insn/README.md)。不要用测试产物替换发布组件。
+
+### ARM64 程序对照测试
 
 Checks 的 programs 作业将同一个 ARM64 静态 ELF 在 ARM 真机和 Digitalis 三种模式运行，逐项核对系统调用的返回值、errno 和结构数据。测试脚本和本地 Linux 复现步骤见 [tests/programs/README.md](tests/programs/README.md)。新增用例须增加观测值与独立期望，并只在三种模式均有值证据时缩减待测清单；未测不算通过。

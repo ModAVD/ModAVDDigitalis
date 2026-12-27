@@ -1,6 +1,9 @@
 name: Checks
 
 on:
+  schedule:
+    - cron: '41 3 * * 2'
+  workflow_dispatch:
   pull_request:
   push:
     branches: [main]
@@ -87,18 +90,28 @@ jobs:
   insn-reference:
     needs: component
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {persist-credentials: false}
-      - name: Execute the reference on real AArch64
+        with: {persist-credentials: false, fetch-depth: 0}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: arm64-host-runner, path: artifacts}
+      - name: Build and execute the integer probes on AArch64
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          EVENT: ${{ github.event_name }}
         run: |
-          mkdir -p reference
-          as -o "$RUNNER_TEMP/smoke.o" tests/insn/smoke.S
-          ld -static -o reference/probe "$RUNNER_TEMP/smoke.o"
-          ./reference/probe > reference/native.bin
-          printf '\x2a\x00\x00\x00\x00\x00\x00\x00' | cmp - reference/native.bin
+          tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
+          seed=54017
+          if [[ "$EVENT" = schedule ]]; then seed=$(date -u +%s); fi
+          echo "ARM64 instruction seed: $seed"
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] && git cat-file -e "$BASE:tests/insn/not-yet-tested.txt" 2>/dev/null; then
+            git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
+          fi
+          python3 -I -B tests/insn/oracle.py build --output reference --seed "$seed" --base-list "$RUNNER_TEMP/base.txt" \
+            --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt
+          python3 -I -B tests/insn/oracle.py reference --output reference
           tar -czf reference.tar.gz reference
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -107,9 +120,10 @@ jobs:
           if-no-files-found: error
 
   insn:
+    name: Integer ADD comparison (${{ matrix.mode }})
     needs: [component, insn-reference]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 60
     permissions: {contents: read}
     strategy:
       fail-fast: false
@@ -123,7 +137,7 @@ jobs:
         with: {name: arm64-host-runner, path: artifacts}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: insn-reference, path: artifacts}
-      - name: Compare one ELF on native ARM, QEMU and Digitalis
+      - name: Compare one ELF per word on native ARM, QEMU and Digitalis
         env:
           MODE: ${{ matrix.mode }}
         run: |
@@ -132,10 +146,55 @@ jobs:
           tar xzf artifacts/arm64-host-runner.tar.gz
           tar xzf artifacts/reference.tar.gz
           (cd arm64-host-runner && sha256sum --quiet -c SHA256SUMS)
-          qemu-aarch64 -cpu max ./reference/probe > qemu.bin
-          cmp reference/native.bin qemu.bin
-          bash tests/insn/run-guest.sh "$MODE" arm64-host-runner ./reference/probe > actual.bin
-          cmp reference/native.bin actual.bin
+          if [[ "$MODE" = two-gear ]]; then
+            # Runtime profiler's fixed path on this disposable hosted Linux VM.
+            sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0700 /data/local/tmp
+          fi
+          python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
+            --mode "$MODE" --results "$MODE.json"
+      - name: Demonstrate that one wrong integer result makes the checker exit nonzero
+        if: matrix.mode == 'interpret-only'
+        run: |
+          if python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
+              --mode interpret-only --results unused.json --corrupt-expected 2> negative-control.log; then
+            echo "Integer negative control did not fail"; exit 1
+          fi
+          grep -F 'deliberately flipped X0:' negative-control.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: insn-results-${{ matrix.mode }}
+          path: ${{ matrix.mode }}.json
+          if-no-files-found: error
+
+  insn-summary:
+    needs: [component, insn-reference, insn]
+    if: always() && needs.component.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: insn-reference}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: insn-results-*
+          path: results
+          merge-multiple: true
+      - run: |
+          tar xzf reference.tar.gz reference/manifest.json
+          python3 -I -B tests/insn/summary.py reference results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: insn-coverage
+          path: |
+            coverage.md
+            tests/insn/not-yet-tested.txt
+            results/*.json
+          if-no-files-found: error
 
   programs-reference:
     needs: component
@@ -171,6 +230,7 @@ jobs:
           if-no-files-found: error
 
   programs:
+    name: Syscalls value comparison (${{ matrix.mode }})
     needs: [component, programs-reference]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -201,7 +261,7 @@ jobs:
           root=$(pwd)
           status=0
           (cd reference/work && timeout 90s bash "$root/tests/insn/run-guest.sh" \
-            "$MODE" "$root/arm64-host-runner" ../probe > ../actual.bin) || status=$?
+            "$MODE" "$root/arm64-host-runner" "$root/reference/probe" > ../actual.bin) || status=$?
           echo "$status" > actual-exit.txt
           python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
             artifacts/programs-inventory.json reference/native.bin reference/actual.bin \
@@ -220,6 +280,17 @@ jobs:
           test "$failure" = 1
           grep -Fx 'MISMATCH native __NR_openat/1 descriptor allocated: expected 2, actual 1' mutation.log
           echo "Negative control: the same comparison gate exits 1 on an incorrect expectation."
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: programs-evidence-${{ matrix.mode }}
+          path: |
+            reference/native.bin
+            reference/actual.bin
+            reference/exit.txt
+            actual-exit.txt
+            mutation.log
+          if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: programs-report-${{ matrix.mode }}

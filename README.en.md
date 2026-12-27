@@ -64,6 +64,10 @@ Report problems in [ModAVD's Issues](https://github.com/ModAVD/ModAVD/issues). [
 
 The build files and patches are under the [Apache License 2.0](LICENSE), `bench/` is under [AGPL-3.0-or-later](bench/LICENSE). See [NOTICE](NOTICE) for where the component comes from.
 
-## ARM64 program comparisons
+### ARM64 instruction comparisons
+
+PR Checks also build a separate Linux guest-program runner. Batch one compares unshifted 32/64-bit register ADD against real ARM and QEMU, using the same static ELF under three Digitalis modes. See the [test instructions](tests/insn/README.md) for reproduction, remaining encodings, full-state checks and proof of heavy-tier installation. Test artifacts are not release components.
+
+### ARM64 program comparisons
 
 The programs jobs in Checks run the same static ARM64 ELF on native ARM and in all three Digitalis modes, comparing syscall return values, errno and structure data. See [tests/programs/README.md](tests/programs/README.md) for the harness, Linux reproduction and adding cases. Add actual observations and independent expectations, and shorten the pending list only when all three modes have value evidence; pending items are not passes.
