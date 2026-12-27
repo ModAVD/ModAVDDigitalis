@@ -63,3 +63,7 @@ Report problems in [ModAVD's Issues](https://github.com/ModAVD/ModAVD/issues). [
 ## License
 
 The build files and patches are under the [Apache License 2.0](LICENSE), `bench/` is under [AGPL-3.0-or-later](bench/LICENSE). See [NOTICE](NOTICE) for where the component comes from.
+
+## Android translation checks
+
+Checks boots a disposable Android 17 x86_64 emulator and runs a static ARM64 program with the component built in the same workflow. It compares the computed value and checks the library mapped in the live process. This does not certify the system-wide bridge, APKs, or games. See the [Android tests](tests/android/README.md) to run or extend it.

@@ -63,3 +63,7 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 ## 许可
 
 构建文件和补丁按 [Apache License 2.0](LICENSE) 发布，`bench/` 按 [AGPL-3.0-or-later](bench/LICENSE) 发布。组件的来源见 [NOTICE](NOTICE)。
+
+## 安卓转译测试
+
+PR 的 Checks 在一次性 Android 17 x86_64 模拟器上，用同一轮组件的运行器执行静态 ARM64 程序。它核对返回的数值和实际装入的库，不代表系统默认转译、APK 或游戏已通过。运行方法和新增用例见 [Android tests](tests/android/README.md)。

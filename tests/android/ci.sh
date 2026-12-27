@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+out="$RUNNER_TEMP/android-result"
+mkdir -p "$out"
+export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+test -c /dev/kvm || { echo "GitHub runner has no /dev/kvm" >&2; exit 1; }
+sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+# API 37 only. No fallback to a different Android version or a Play image.
+sdkmanager --list >"$out/sdk-list.txt"
+image=$(awk -F'|' '{gsub(/^[ ]+|[ ]+$/,"",$1);
+  if ($1 ~ /^system-images;android-37(\.[0-9]+)?;google_apis;x86_64$/) print $1
+}' "$out/sdk-list.txt" | sort -Vu | tail -1)
+if [[ -z "$image" ]]; then echo "No official Google APIs Android 17 x86_64 SDK image" >&2; exit 1; fi
+sdkmanager --install platform-tools emulator "$image"
+printf 'no\n' | avdmanager create avd --name digitalis-ci --package "$image"
+emulator -accel-check
+emulator @digitalis-ci -port 5560 -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect \
+  -accel on -cores 2 -memory 2048 >"$out/emulator.log" 2>&1 &
+emu=$!
+trap 'adb -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true; kill "$emu" 2>/dev/null || true' EXIT
+timeout 240 adb -s "$ANDROID_SERIAL" wait-for-device
+timeout 360 bash -c 'until [[ "$(adb -s "$ANDROID_SERIAL" shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 2; done'
+# The explicit program runner is x86_64 and loads the same-run component.
+# No change to a boot image, native bridge property or global app defaults.
+clang --target=aarch64-linux-android -fuse-ld=lld -nostdlib -static -Wl,-e,_start \
+  -Wl,--build-id=none tests/android/probe.S -o "$out/probe"
+readelf -h "$out/probe" | tee "$out/guest-elf.txt"
+grep -q 'Machine:.*AArch64' "$out/guest-elf.txt"
+readelf -l "$out/probe" >"$out/guest-phdrs.txt"
+if grep -q INTERP "$out/guest-phdrs.txt"; then echo 'Probe must be static' >&2; exit 1; fi
+zips=("$RUNNER_TEMP"/component/modavd-digitalis-*.zip)
+[[ ${#zips[@]} = 1 && -f "${zips[0]}" ]]
+seed="$GITHUB_RUN_ID"
+if [[ "${GITHUB_EVENT_NAME:-}" != schedule ]]; then seed=$((16#${GITHUB_SHA:0:8})); fi
+echo "image=$image seed=$seed"
+python3 -I tests/android/run.py --component "${zips[0]}" --probe "$out/probe" \
+  --seed "$seed" --report "$out/receipt.json"
+python3 -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" \
+  --receipt "$out/receipt.json" --base "${BASE:-}" | tee "$out/coverage.txt"
+cat "$out/coverage.txt" >> "$GITHUB_STEP_SUMMARY"
