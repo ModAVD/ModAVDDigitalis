@@ -417,6 +417,18 @@ jobs:
           tar xzf artifacts/programs-reference.tar.gz
           (cd arm64-host-runner && sha256sum --quiet -c SHA256SUMS)
           (cd reference && sha256sum --quiet -c SHA256SUMS)
+          # Disposable hosted runner only: establish original handler behavior,
+          # then use a non-piped kernel pattern and RLIMIT_CORE=0 for the gates.
+          cat /proc/sys/kernel/core_pattern | tee core-pattern-before.txt
+          if [[ "$MODE" == interpret-only ]]; then
+            python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/probe reference/work core-original \
+              --mode "$MODE" --runner tests/insn/run-guest.sh --root arm64-host-runner \
+              --diagnose-core
+          fi
+          sudo sysctl -w kernel.core_pattern=core
+          cat /proc/sys/kernel/core_pattern
+          ulimit -c 0
           if [[ "$MODE" == two-gear ]]; then
             sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0700 /data/local/tmp
           fi
@@ -479,8 +491,8 @@ jobs:
           test "$failure" = 1
           grep -Fx 'MISMATCH interpret-only pipe2/10: known failure unexpectedly passed' known-negative.log
           grep -Fx 'MISMATCH interpret-only fcntl/60: expected 0, actual -22' known-negative.log
-          grep -Fx 'MISMATCH interpret-only fstat/90: expected -14, actual guest-signal:11@0x2/timeout:30s' known-negative.log
-          grep -Fx 'MISMATCH interpret-only openat/90: expected -14, actual None' known-negative.log
+          grep -Ex 'MISMATCH interpret-only fstat/90: expected -14, actual guest-signal:11@0x2/(timeout:30s|exit:-11)' known-negative.log
+          grep -Ex 'MISMATCH interpret-only openat/90: expected -14, actual (None|exit:-11)' known-negative.log
       - name: Prove one failed guest process does not stop the remaining families
         if: ${{ always() && matrix.mode == 'interpret-only' && steps.compare_programs.outcome != 'skipped' }}
         run: |
@@ -497,6 +509,12 @@ jobs:
           test "$failure" = 1
           grep -Fx 'MISMATCH interpret-only fstat: exit expected 37 actual 116' isolated-negative.log
           python3 -I -B tests/programs/check.py isolation result.json isolated-negative.json fstat
+      - name: Restore the hosted runner core handler
+        if: always()
+        run: |
+          if [[ -f core-pattern-before.txt ]]; then
+            sudo sysctl -w "kernel.core_pattern=$(cat core-pattern-before.txt)"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -505,6 +523,8 @@ jobs:
             reference/native/
             actual/
             actual-negative/
+            core-original/
+            core-pattern-before.txt
             isolated-negative.json
             isolated-negative.log
             mutation.log
@@ -545,8 +565,10 @@ jobs:
           if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
              git cat-file -e "$BASE:tests/programs/not-yet-tested.txt" 2>/dev/null; then
             git show "$BASE:tests/programs/not-yet-tested.txt" > previous-pending.txt
-            previous=(--previous previous-pending.txt)
+          else
+            cp tests/programs/pending-b1-baseline.txt previous-pending.txt
           fi
+          previous=(--previous previous-pending.txt)
           if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
              git cat-file -e "$BASE:tests/programs/features.txt" 2>/dev/null; then
             git show "$BASE:tests/programs/features.txt" > previous-features.txt
@@ -559,8 +581,10 @@ jobs:
           if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
              git cat-file -e "$BASE:tests/programs/syscall-subitems.json" 2>/dev/null; then
             git show "$BASE:tests/programs/syscall-subitems.json" > previous-catalog.json
-            previous+=(--previous-catalog previous-catalog.json)
+          else
+            cp tests/programs/catalog-b1-baseline.json previous-catalog.json
           fi
+          previous+=(--previous-catalog previous-catalog.json)
           rc=0
           python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
             artifacts/programs-inventory.json tests/programs/features.txt \
@@ -580,6 +604,19 @@ jobs:
             --previous-features previous-features.txt > missing-feature.log 2>&1 || failure=$?
           test "$failure" = 1
           grep -F "features.txt removed entries: ['litmus/CoRR/dmb']" missing-feature-coverage.md
+      - name: Prove a previously measured subitem cannot return to pending
+        run: |
+          set -euo pipefail
+          cp tests/programs/not-yet-tested.txt retracted-pending.txt
+          echo syscall/fcntl/F_SETLK-disjoint-return >> retracted-pending.txt
+          failure=0
+          python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
+            artifacts/programs-inventory.json tests/programs/features.txt \
+            retracted-pending.txt reports retracted-coverage.md \
+            --previous previous-pending.txt --previous-catalog previous-catalog.json \
+            > retracted-coverage.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F "Previously measured subitems returned to pending: ['syscall/fcntl/F_SETLK-disjoint-return']" retracted-coverage.md
       - name: Prove a missing syscall family fails without discarding other results
         run: |
           set -euo pipefail
@@ -602,4 +639,6 @@ jobs:
             partial-coverage.log
             missing-feature-coverage.md
             missing-feature.log
+            retracted-coverage.md
+            retracted-coverage.log
           if-no-files-found: warn

@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
+import signal
 import select
 import shlex
 import struct
@@ -132,7 +134,7 @@ def known_failures(records):
         name, mode, wanted, actual, reason = line.split(maxsplit=4)
         if name not in valid or mode not in MODES or (name, mode) in known:
             raise ValueError(f"Invalid/duplicate known failure {name} {mode}")
-        if not re.fullmatch(r"-?\d+", wanted) or not re.fullmatch(r"(?:(?:exit:)?-?\d+|guest-signal:\d+@0x[0-9a-f]+/timeout:\d+s)", actual):
+        if not re.fullmatch(r"-?\d+", wanted) or not re.fullmatch(r"(?:(?:exit:)?-?\d+|guest-signal:\d+@0x[0-9a-f]+/(?:timeout:\d+s|exit:-\d+))", actual):
             raise ValueError(f"Known failure must pin an exact numeric value, exit, or verified guest fault: {line}")
         known[name, mode] = (wanted, actual, reason)
     return known
@@ -177,7 +179,14 @@ def flag_baselines(work, group):
 
 def prepare(work, group, mode):
     file = work / "fixture"
-    file.write_bytes(b"abcdefg!")
+    stat_fixture = group in ("fstat", "newfstatat")
+    file.write_bytes(b"0123456789abcdefghi" if stat_fixture else b"abcdefg!")
+    if stat_fixture:
+        # A regular 19-byte file is deliberately not its 512-byte block count.
+        # Owner may select a supplementary group without privilege; use distinct IDs.
+        gid = next((g for g in (*os.getgroups(), os.getgid()) if g != os.getuid()), None)
+        if gid is None: raise ValueError("stat fixture needs a group distinct from UID")
+        os.chown(file, -1, gid)
     file.chmod(0o640)
     os.utime(file, ns=(1600000000123456789, 1600000001987654321))
     (work / "link").symlink_to("fixture")
@@ -185,6 +194,12 @@ def prepare(work, group, mode):
     (work / "subdir" / "entry").write_bytes(b"subfile!")
     oracle = {"stat": {"fixture": stat_oracle(file), "devnull": stat_oracle("/dev/null")},
               "values": {}, "flags": {}}
+    if stat_fixture:
+        st = oracle["stat"]["fixture"]
+        if st["size"] == st["blocks"] or st["uid"] == st["gid"]:
+            raise ValueError("stat fixture does not distinguish size/blocks or UID/GID")
+        print(f"{mode} {group} discriminating stat oracle: "
+              f"size={st['size']}, blocks={st['blocks']}, uid={st['uid']}, gid={st['gid']}")
     lock = None
     if mode == "native":
         oracle["flags"] = flag_baselines(work, group)
@@ -209,14 +224,63 @@ def symbol_address(probe):
     raise ValueError("Missing svc_site symbol")
 
 
+def snapshot_timeout(proc, err):
+    """Record process state before killing this invocation's own group."""
+    receipt = {"pid": proc.pid}
+    for key in ("status", "wchan"):
+        try:
+            raw = Path(f"/proc/{proc.pid}/{key}").read_text(errors="replace")
+            if key == "status":
+                raw = "\n".join(line for line in raw.splitlines()
+                                if line.startswith(("Name:", "State:", "CoreDumping:", "Threads:")))
+            receipt[key] = raw.strip()
+        except OSError as error:
+            receipt[key] = str(error)
+    try:
+        info = subprocess.run(["ps", "-L", "-p", str(proc.pid), "-o", "pid,tid,stat,time,wchan"],
+                              capture_output=True, text=True, timeout=1, check=False)
+        receipt["ps"] = info.stdout + info.stderr
+    except (OSError, subprocess.TimeoutExpired) as error:
+        receipt["ps"] = str(error)
+    message = "Timeout pre-kill process state: " + json.dumps(receipt, sort_keys=True)
+    err.write((message + "\n").encode())
+    print(message, flush=True)
+    return receipt
+
+
+def kill_own_group(proc):
+    # Popen always creates a new session for these guest invocations.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def ordinary_run(cmd, cwd, out, err, timeout):
+    proc = subprocess.Popen(cmd, stdout=out, stderr=err, cwd=cwd, start_new_session=True)
+    try:
+        return proc.wait(timeout=timeout), None, None
+    except subprocess.TimeoutExpired:
+        state = snapshot_timeout(proc, err)
+        kill_own_group(proc)
+        proc.wait()
+        state["harness_kill_exit"] = proc.returncode
+        return None, f"timeout after {timeout}s", state
+    finally:
+        if proc.poll() is None:
+            kill_own_group(proc)
+            proc.wait()
+
+
 def heavy_run(cmd, cwd, out, err, site, timeout):
     env = dict(os.environ, BERBERIS_PROFILING="1")
     started = time.time_ns()
     proc = subprocess.Popen([*cmd, "warm"], cwd=cwd, stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=err, env=env)
+                            stdout=subprocess.PIPE, stderr=err, env=env, start_new_session=True)
     map_path = Path(f"/data/local/tmp/perf-{proc.pid}.map")
     proof = None
     execution_error = None
+    timeout_receipt = None
     try:
         if not select.select([proc.stdout], [], [], 90)[0] or proc.stdout.read(1) != b"W":
             raise RuntimeError("syscall warmup failed or timed out")
@@ -237,22 +301,25 @@ def heavy_run(cmd, cwd, out, err, site, timeout):
             stdout, _ = proc.communicate(input=b"K", timeout=timeout)
             out.write(stdout)
         except subprocess.TimeoutExpired as e:
-            proc.kill()
+            timeout_receipt = snapshot_timeout(proc, err)
+            kill_own_group(proc)
             stdout, _ = proc.communicate()
             out.write(stdout if stdout is not None else (e.output or b""))
             execution_error = f"timeout after {timeout}s following heavy proof"
     except (OSError, RuntimeError) as error:
         execution_error = str(error)
-        if proc.poll() is None: proc.kill()
+        if proc.poll() is None:
+            timeout_receipt = snapshot_timeout(proc, err)
+            kill_own_group(proc)
         stdout, _ = proc.communicate()
         out.write(stdout)
     finally:
         if proc.poll() is None:
-            proc.kill()
+            kill_own_group(proc)
             proc.wait()
         if map_path.is_file() and map_path.stat().st_mtime_ns >= started:
             map_path.unlink()
-    return proc.returncode, execution_error, proof
+    return proc.returncode, execution_error, proof, timeout_receipt
 
 
 def run_groups(args):
@@ -263,6 +330,27 @@ def run_groups(args):
         if not args.runner or not args.root:
             raise ValueError("Translated execution needs --runner and --root")
         prefix = ["bash", str(args.runner.resolve()), args.mode, str(args.root.resolve())]
+    core_pattern = Path("/proc/sys/kernel/core_pattern").read_text().strip()
+    if args.diagnose_core:
+        # One controlled baseline on the disposable hosted VM, never on a local
+        # computer and never write a large direct core file. The normal gated
+        # runs below will be repeated with a non-piped pattern and limit zero.
+        if os.environ.get("GITHUB_ACTIONS") != "true" or args.mode != "interpret-only":
+            raise ValueError("Core-handler diagnostic is hosted CI interpret-only")
+        if not core_pattern.startswith("|"):
+            print("Original core_pattern is not piped; skip original-handler run to avoid a direct core file")
+            write_json(args.output / "core-diagnostic-skipped.json", {"core_pattern": core_pattern})
+            return
+        names = {"epoll_ctl-2", "fstat-2", "newfstatat-2", "openat-2"}
+        if not names <= groups.keys(): raise ValueError("Missing diagnostic bad-pointer groups")
+        groups = {name: group for name, group in groups.items() if name in names}
+    else:
+        # Every child inherits the no-core limit; CI sets a non-piped pattern,
+        # because a piped kernel handler can ignore RLIMIT_CORE.
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        if args.mode != "native" and core_pattern.startswith("|"):
+            raise ValueError("A piped core handler can obscure bad-pointer process exit; disable it on the CI runner")
+    print(f"{args.mode} core_pattern={core_pattern!r}; RLIMIT_CORE={resource.getrlimit(resource.RLIMIT_CORE)}")
     kernel = subprocess.check_output(["uname", "-r"], text=True).strip()
     print(f"{args.mode} uname -r: {kernel}")
     index = {}
@@ -274,7 +362,8 @@ def run_groups(args):
         argument = "not-a-number" if group == args.simulate_failure_group else str(selector)
         cmd = prefix + [str(args.probe.resolve()), argument]
         entry = {"selector": selector, "returncode": None, "execution_error": None,
-                 "oracle": None, "heavy": None, "kernel": kernel, "svc_site": site}
+                 "oracle": None, "heavy": None, "kernel": kernel, "svc_site": site,
+                 "core_pattern": core_pattern, "timeout_state": None}
         with tempfile.TemporaryDirectory(prefix="syscall-", dir=args.cwd.resolve()) as tmp:
             work = Path(tmp)
             lock = None
@@ -283,15 +372,11 @@ def run_groups(args):
                 with (args.output / f"{group}.bin").open("wb") as out, \
                      (args.output / f"{group}.err").open("wb") as err:
                     if args.mode == "two-gear" and group in heavy_groups:
-                        rc, error, proof = heavy_run(cmd, work, out, err, site, args.timeout)
-                        entry.update(returncode=rc, execution_error=error, heavy=proof)
+                        rc, error, proof, state = heavy_run(cmd, work, out, err, site, args.timeout)
+                        entry.update(returncode=rc, execution_error=error, heavy=proof, timeout_state=state)
                     else:
-                        try:
-                            result = subprocess.run(cmd, stdout=out, stderr=err, cwd=work,
-                                                    timeout=args.timeout, check=False)
-                            entry["returncode"] = result.returncode
-                        except subprocess.TimeoutExpired:
-                            entry["execution_error"] = f"timeout after {args.timeout}s"
+                        rc, error, state = ordinary_run(cmd, work, out, err, args.timeout)
+                        entry.update(returncode=rc, execution_error=error, timeout_state=state)
             except (OSError, ValueError, RuntimeError) as error:
                 entry["execution_error"] = str(error)
             finally:
@@ -320,7 +405,12 @@ def guest_fault(path, entry, group):
     the attempted SVC with X8 set to the expected guest syscall, then no return.
     """
     timeout = re.fullmatch(r"timeout after (\d+)s", str(entry.get("execution_error")))
-    if not timeout or entry.get("returncode") is not None or len(group["rows"]) != 1:
+    rc = entry.get("returncode")
+    if len(group["rows"]) != 1 or (not timeout and (not isinstance(rc, int) or rc >= 0)):
+        return None
+    if timeout and (rc is not None or not entry.get("timeout_state")):
+        return None
+    if not timeout and entry.get("execution_error"):
         return None
     try:
         stderr = path.read_text(encoding="utf-8", errors="replace")
@@ -334,7 +424,10 @@ def guest_fault(path, entry, group):
     nr = int(syscall_regs[0], 16)
     if nr != group["rows"][0][0] or int(pc, 16) != entry.get("svc_site"):
         return None
-    return {"observed": f"guest-signal:{signum}@{address}/timeout:{timeout[1]}s",
+    if not timeout and rc != -int(signum):
+        return None
+    ending = f"timeout:{timeout[1]}s" if timeout else f"exit:{rc}"
+    return {"observed": f"guest-signal:{signum}@{address}/{ending}",
             "guest_pc": pc, "svc_site": entry["svc_site"], "syscall_nr": nr}
 
 
@@ -413,7 +506,7 @@ def compare(args):
                 matched.add((label, args.mode))
                 if av is None:
                     known_exit = True
-                    if fault:
+                    if fault and ae.get("execution_error"):
                         # Exact guest signal, fault address, SVC PC, X8, and
                         # deadline were independently observed; any unrelated
                         # error or missing transcript still fails the group.
@@ -433,6 +526,7 @@ def compare(args):
         group_reports[name] = {"native_exit": nrc, "actual_exit": arc,
                                "native_errors": nerrors, "actual_errors": aerrors,
                                "heavy": ae.get("heavy"), "guest_fault": a.get("fault"),
+                               "core_pattern": ae.get("core_pattern"), "timeout_state": ae.get("timeout_state"),
                                "native_kernel": ne.get("kernel"), "actual_kernel": ae.get("kernel")}
     stale = {key for key in known if key[1] == args.mode} - matched
     if stale: errors.append(f"known failure changed, passed, or not observed: {sorted(stale)}")
@@ -563,9 +657,19 @@ def summarize(args):
     if args.previous_features:
         removed = read_names(args.previous_features) - feature_names
         if removed: failures.append(f"features.txt removed entries: {sorted(removed)}")
+    # These three renames narrow the already-observed claims to return values;
+    # the actual lock effects are separate pending subitems. No other old name
+    # may disappear or regain a pending status.
+    renamed = {
+        "syscall/fcntl/F_SETLK-disjoint": "syscall/fcntl/F_SETLK-disjoint-return",
+        "syscall/fcntl/F_SETLK-unlock": "syscall/fcntl/F_SETLK-unlock-return",
+        "syscall/fcntl/F_GETLK-self-owned": "syscall/fcntl/F_GETLK-self-owned-return",
+    }
+    old_items = set()
     if args.previous_catalog:
         old_catalog = read_json(args.previous_catalog)
-        dropped = {v for values in old_catalog.values() for v in values} - set(items)
+        old_items = {renamed.get(v, v) for values in old_catalog.values() for v in values}
+        dropped = old_items - set(items)
         if dropped: failures.append(f"Subitem catalog removed entries: {sorted(dropped)}")
     supported = {name for name, row in syscalls.items() if row["status"] == "supported"}
     unseen_parents = {f"syscall/{name}" for name in supported - catalog.keys()}
@@ -574,9 +678,19 @@ def summarize(args):
     if remaining != pending:
         failures.append(f"unlisted not-run: {sorted(remaining-pending)}; measured but still pending: {sorted(pending-remaining)}")
     if args.previous:
-        previous = read_names(args.previous)
-        added = {x for x in pending - previous if "/".join(x.split("/")[:2]) not in previous}
-        if added: failures.append(f"new pending entries not a split of a previous parent: {sorted(added)}")
+        if not args.previous_catalog:
+            failures.append("Previous pending list requires its matching subitem catalog")
+        previous = {renamed.get(v, v) for v in read_names(args.previous)}
+        retracted = pending & (old_items - previous)
+        if retracted:
+            failures.append(f"Previously measured subitems returned to pending: {sorted(retracted)}")
+        # Allow newly registered children, even of a previously split parent;
+        # the same PR must actually add them to the source-reconciled catalog.
+        # Existing measured children and noncatalog arbitrary names never qualify.
+        allowed_new = set(items) - old_items
+        added = (pending - previous) - allowed_new
+        if added:
+            failures.append(f"New pending entries are not newly declared subitems: {sorted(added)}")
     complete = {name for name, sub in catalog.items() if set(sub) <= measured}
     complete_correct = {name for name, sub in catalog.items() if set(sub) <= correct}
     lines = ["# ARM64 program coverage", "", "## Exact known errors (measured, not correct)"]
@@ -614,7 +728,7 @@ def summarize(args):
                 lines.append("| " + child + " | " + " | ".join(states) + " |")
         else:
             status = "not run" if name in supported else syscalls[name]["status"]
-            lines.append("| " + item + " | " + " | ".join([status]*4) + " |")
+            lines.append("| " + item + " | " + " | ".join(["not run", status, status, status]) + " |")
     for item in sorted(feature_names):
         lines.append("| " + item + " | not run | not run | not run | not run |")
     output = "\n".join(lines)+"\n"
@@ -648,6 +762,7 @@ def main():
     p.add_argument("--runner", type=Path); p.add_argument("--root", type=Path)
     p.add_argument("--timeout", type=int, default=30)
     p.add_argument("--simulate-failure-group")
+    p.add_argument("--diagnose-core", action="store_true", help="Hosted original piped-core-handler probes only")
     p = commands.add_parser("compare")
     for name in ("spec", "inventory", "native", "actual"): p.add_argument(name, type=Path)
     p.add_argument("--mode", choices=("native", *MODES), required=True)

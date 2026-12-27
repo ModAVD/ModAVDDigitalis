@@ -88,18 +88,26 @@ remains pending. The table separately lists explicit ENOSYS stubs, supported
 not-run cases, exact known-wrong results, and correct observations. A known
 failure names the case/mode and exact expected and actual value (or exact
 exit status when an isolated pointer probe terminates before returning).
-For an isolated invalid pointer that emits an unhandled guest signal and
-does not return, the first observed failure token also pins the signal,
-fault address and exact 30-second harness deadline. The observed PC must
+For an isolated invalid pointer, the failure token pins the actual guest
+signal, address and the observed termination (exact negative process exit
+or the exact deadline if it genuinely still hangs). The observed PC must
 equal the ELF SVC symbol and X8 must equal the tested syscall; a generic
 timeout, missing evidence, changed signal/address or unexpected pass fails.
+The Linux hosted CI first records the original core_pattern and diagnoses
+the four bad pointers under a piped handler, capturing /proc process state
+and thread wait states before any timeout kill. For all gated runs it then
+sets the disposable runner's pattern to a non-piped filename and inherits
+RLIMIT_CORE=0. This distinguishes a real missing return from a core-handler
+delay; the original handler is restored in the final CI step.
 CI corrupts a copy of the receipt to prove these gates, without changing
 the actual observations.
 
 Each invocation uses an independent temporary fixture. stat timestamps are
 set before execution and os.stat on the *same* runner provides all defined
 fields, including seconds/nanoseconds, device/inode/UID/GID, blocks and
-/dev/null rdev. Native Python fcntl gives the exact ARM status flags; no
+/dev/null rdev. The regular stat-only fixture has 19 bytes and a distinct
+supplementary GID; fail the fixture if st_size equals st_blocks or the UID
+equals the GID, so swapping those fields cannot be hidden. Native Python fcntl gives the exact ARM status flags; no
 F_GETFL bit is masked in the probe. For lock conflict checks the runner owns
 a real external byte-range lock and records its PID. Pipe sizing uses
 independent local fcntl results on each runner. The transcript keeps actual
@@ -117,3 +125,29 @@ uname -r. The negative control flips only an interpret-only actual value
 and verifies the mode-specific mismatch. Failure isolation retains other
 groups, including exact known-wrong statuses, while rejecting the failed case.
 
+
+## Source-complete subitem registration
+
+When splitting a syscall parent, audit its actual generated dispatch and all
+translated wrappers/conditional branches, including platform-specific paths,
+not just the one branch being tested in this batch. List them all in
+syscall-subitems.json and leave genuine gaps in not-yet-tested.txt. A newly
+discovered child may be added to pending only if it is declared in this PR's
+catalog and absent from the previous catalog. A formerly measured child may
+never go back to pending. The initial reviewed B1 snapshot is the fallback
+baseline until the first squash merge; subsequent checks compare real main.
+
+The B1 review audit traced openat through `open_emulation.cc`, ARM64 flag
+conversion and main-executable path handling (proc maps/cpuinfo, paths and
+redirect/nonredirect branches). fstat and close include emulated maps fd
+state, signal/fork bookkeeping and Android-only fdsan branches; newfstatat
+includes executable-link routing. fcntl includes Linux UAPI commands in the
+default ENOSYS branch, flag conversion and host ABI conditional paths. The
+three existing POSIX lock names now explicitly say return, and the self-owned
+l_type result remains separately measured; another process verifying the
+actual byte-range lock held/released is still pending. epoll_ctl/pwait include
+null/non-null and successful/error buffer conversion paths. The generated
+read/write/lseek/pipe2/epoll_create1/exit_group routes are direct host syscalls;
+there are no additional translator-specific branch bodies for those six in
+this pinned source. Android-only branches remain named pending, not passed
+by the Linux host runner.
