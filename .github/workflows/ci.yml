@@ -9,6 +9,10 @@ on:
         description: Run the signal-lock suite 50 times with thread-stack diagnostics
         type: boolean
         default: false
+      programs_core_diagnostic:
+        description: Diagnose original piped core handler before the no-core syscall gate
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [main]
@@ -411,6 +415,7 @@ jobs:
         id: compare_programs
         env:
           MODE: ${{ matrix.mode }}
+          CORE_DIAGNOSTIC: ${{ inputs.programs_core_diagnostic || false }}
         run: |
           set -euo pipefail
           tar xzf artifacts/arm64-host-runner.tar.gz
@@ -420,7 +425,7 @@ jobs:
           # Disposable hosted runner only: establish original handler behavior,
           # then use a non-piped kernel pattern and RLIMIT_CORE=0 for the gates.
           cat /proc/sys/kernel/core_pattern | tee core-pattern-before.txt
-          if [[ "$MODE" == interpret-only ]]; then
+          if [[ "$MODE" == interpret-only && "$CORE_DIAGNOSTIC" == true ]]; then
             python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
               artifacts/programs-inventory.json reference/probe reference/work core-original \
               --mode "$MODE" --runner tests/insn/run-guest.sh --root arm64-host-runner \
@@ -491,8 +496,8 @@ jobs:
           test "$failure" = 1
           grep -Fx 'MISMATCH interpret-only pipe2/10: known failure unexpectedly passed' known-negative.log
           grep -Fx 'MISMATCH interpret-only fcntl/60: expected 0, actual -22' known-negative.log
-          grep -Ex 'MISMATCH interpret-only fstat/90: expected -14, actual guest-signal:11@0x2/(timeout:30s|exit:-11)' known-negative.log
-          grep -Ex 'MISMATCH interpret-only openat/90: expected -14, actual (None|exit:-11)' known-negative.log
+          grep -Fx 'MISMATCH interpret-only fstat/90: expected -14, actual guest-signal:11@0x2/exit:-11' known-negative.log
+          grep -Fx 'MISMATCH interpret-only openat/90: expected -14, actual exit:-11' known-negative.log
       - name: Prove one failed guest process does not stop the remaining families
         if: ${{ always() && matrix.mode == 'interpret-only' && steps.compare_programs.outcome != 'skipped' }}
         run: |

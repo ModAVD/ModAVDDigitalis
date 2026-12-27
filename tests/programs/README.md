@@ -93,9 +93,13 @@ signal, address and the observed termination (exact negative process exit
 or the exact deadline if it genuinely still hangs). The observed PC must
 equal the ELF SVC symbol and X8 must equal the tested syscall; a generic
 timeout, missing evidence, changed signal/address or unexpected pass fails.
-The Linux hosted CI first records the original core_pattern and diagnoses
-the four bad pointers under a piped handler, capturing /proc process state
-and thread wait states before any timeout kill. For all gated runs it then
+Linux hosted CI records the original core_pattern. The opt-in workflow_dispatch
+input programs_core_diagnostic diagnoses four bad pointers under a piped
+handler, capturing /proc process state and thread wait states before any
+timeout kill; normal PR runs do not generate those unnecessary core streams.
+The actual review diagnostic (run 52184528926) found CoreDumping:1 and
+anon_pipe_write in all four, then SIGSEGV exit -11 in all three modes.
+For all gated runs CI
 sets the disposable runner's pattern to a non-piped filename and inherits
 RLIMIT_CORE=0. This distinguishes a real missing return from a core-handler
 delay; the original handler is restored in the final CI step.

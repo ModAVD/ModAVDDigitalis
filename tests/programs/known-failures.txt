@@ -15,18 +15,18 @@ fcntl/62 two-gear 0 -38 F_OFD_SETLKW returns ENOSYS on an uncontended range; nat
 fcntl/63 interpret-only 0 -38 F_OFD_SETLK unlock returns ENOSYS instead of zero.
 fcntl/63 lite-translate-or-interpret 0 -38 F_OFD_SETLK unlock returns ENOSYS instead of zero.
 fcntl/63 two-gear 0 -38 F_OFD_SETLK unlock returns ENOSYS instead of zero.
-epoll_ctl/90 interpret-only -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
-epoll_ctl/90 lite-translate-or-interpret -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
-epoll_ctl/90 two-gear -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
-fstat/90 interpret-only -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
-fstat/90 lite-translate-or-interpret -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
-fstat/90 two-gear -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
-newfstatat/90 interpret-only -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
-newfstatat/90 lite-translate-or-interpret -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
-newfstatat/90 two-gear -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
-openat/90 interpret-only -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
-openat/90 lite-translate-or-interpret -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
-openat/90 two-gear -14 guest-signal:11@0x1/timeout:30s Invalid guest pointer faults at the exact SVC with matching X8; no EFAULT or exit, fixed 30s harness deadline.
+epoll_ctl/90 interpret-only -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+epoll_ctl/90 lite-translate-or-interpret -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+epoll_ctl/90 two-gear -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+fstat/90 interpret-only -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+fstat/90 lite-translate-or-interpret -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+fstat/90 two-gear -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+newfstatat/90 interpret-only -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+newfstatat/90 lite-translate-or-interpret -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+newfstatat/90 two-gear -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+openat/90 interpret-only -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+openat/90 lite-translate-or-interpret -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+openat/90 two-gear -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
 # Additional exact raw words observed on all three modes in GitHub CI 52174136139.
 epoll_pwait/23 interpret-only 6293311349960364368 6293311349892992332 one-ready slot 1 low 0x5756555453525150 -> 0x575655544f4e4d4c; packed host array converted for maxevents rather than returned count.
 epoll_pwait/23 lite-translate-or-interpret 6293311349960364368 6293311349892992332 one-ready slot 1 low 0x5756555453525150 -> 0x575655544f4e4d4c; packed host array converted for maxevents rather than returned count.
