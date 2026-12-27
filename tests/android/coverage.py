@@ -68,6 +68,7 @@ def main():
     parser.add_argument("--write-inventory", type=Path)
     parser.add_argument("--inventory", type=Path)
     parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--table", type=Path)
     parser.add_argument("--base")
     args = parser.parse_args()
     if args.api:
@@ -75,8 +76,26 @@ def main():
         args.write_inventory.write_text("\n".join(sorted(required)) + "\n")
         print(f"{len(required)} named Android checks from the build's source")
         return
+    if not args.inventory.is_file():
+        print("Missing Android inventory from component job")
+        raise SystemExit(1)
+    if args.receipt.is_file():
+        receipt = json.loads(args.receipt.read_text())
+    else:
+        print("No guest receipt: the emulator or shared setup did not complete.")
+        receipt = {}
     required = names(args.inventory.read_text(), "build inventory")
-    done = set(json.loads(args.receipt.read_text())["checked"])
+    done = set(receipt.get("checked", []))
+    rows = receipt.get("vectors", [])
+    for i in range(5):
+        row = next((v for v in rows if v["case"] == i), None)
+        if not row:
+            print(f"- ARM64 vector {i}: not reached")
+        else:
+            print(f"- ARM64 vector {i} ({row['a']},{row['b']}): {row['status']}; "
+                  f"expected={row.get('expected', 'see diagnostic')}; "
+                  f"actual={row.get('actual', 'not recorded')} {row.get('diagnostic','')}")
+
     pending_path = HERE / "not-yet-tested.txt"
     pending = names(pending_path.read_text(), "pending")
     omitted = required - pending - done
@@ -89,6 +108,11 @@ def main():
         if old.stdout.strip():
             data = subprocess.check_output(["git", "show", f"{args.base}:{path}"], cwd=REPO, text=True)
             growth = pending - names(data, "base pending")
+    if args.table:
+        args.table.write_text("item\tstatus\n" + "".join(
+            f"{item}\t{('value-checked' if item in done else 'pending' if item in pending else 'missing/failed')}\n"
+            for item in sorted(required)))
+
     print(f"required={len(required)} value-checked={len(done)} explicitly pending={len(pending)}")
     for title, diff in (("Unaccounted", omitted), ("Stale/unknown", stale), ("Grew", growth)):
         for item in sorted(diff):

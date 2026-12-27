@@ -31,7 +31,8 @@ def main():
 
     def adb(*cmd, output=False):
         result = sp.run(["adb", "-s", serial, *map(str, cmd)], check=True,
-                        stdout=sp.PIPE if output else None, timeout=120)
+                        stdout=sp.PIPE if output else None,
+                        stderr=sp.PIPE if output else None, timeout=120)
         return result.stdout if output else None
 
     def prop(name):
@@ -43,6 +44,17 @@ def main():
         props["ro.product.cpu.abi"]) != ("1", "37", "x86_64"):
         raise ValueError(f"Not a booted API 37 x86_64 AVD: {props}")
     print(f"serial={serial} props={props} seed={args.seed}", flush=True)
+    receipts = []
+    report = {"seed": args.seed, "properties": props, "vectors": receipts,
+              "checked": ["boot:android17-x86_64"], "component": {}}
+
+    def save():
+        temporary = args.report.with_suffix(".partial")
+        temporary.write_text(json.dumps(report, indent=2) + "\n")
+        temporary.replace(args.report)
+
+    save()
+
     hashes = (REPO / "SHA256SUMS").read_bytes()
     entries = dict(line.split("  ", 1)[::-1] for line in hashes.decode().splitlines())
     runner = "system/bin/berberis_program_runner_arm64"
@@ -74,31 +86,49 @@ def main():
         if got != entries[path]:
             raise ValueError(f"Guest file differs from the PR component: {path}")
 
+    report["component"] = {p: entries[p] for p in (runner, bridge)}
+    save()
+
     rng = random.Random(args.seed)
     vectors = [(0, 0), (9, 9), (0, 7), (7, 0), (rng.randrange(10), rng.randrange(10))]
-    receipts = []
+    failures = []
     for i, (a, b) in enumerate(vectors):
-        got = adb("shell", "-T", "sh", REMOTE + "/guest.sh", a, b, f"v{i}", output=True)
-        sample = args.report.parent / f"arm64-vector-{i}.txt"
-        sample.write_bytes(got)
-        command = [sys.executable, "-I", str(HERE / "oracle.py"), str(a), str(b)]
-        want = sp.check_output([*command, str(sample)])
-        receipts.append({"a": a, "b": b, "expected": want.decode().strip(),
-                         "actual": got.decode().strip()})
-        print(receipts[-1], flush=True)
-        if i == 0:
-            # Exercise the identical executable gate with wrong *recorded* output.
-            # Only the disposable negative fixture changes; the real result remains.
-            wrong = sample.with_suffix(".mutant")
-            wrong.write_bytes(f"{int(got, 16) ^ 1:02x}\n".encode("ascii"))
-            rejected = sp.run([*command, str(wrong)], capture_output=True, text=True)
-            if rejected.returncode != 1 or "ARM result: expected" not in rejected.stderr:
-                raise AssertionError(f"Negative control did not reach value check: {rejected}")
-            print(f"Negative control: exit={rejected.returncode}: {rejected.stderr.strip()}", flush=True)
-    args.report.write_text(json.dumps({"seed": args.seed, "properties": props,
-        "component": {p: entries[p] for p in (runner, bridge)}, "vectors": receipts,
-        "checked": ["boot:android17-x86_64", "program:arm64-numeric"],
-        "negative_control": "observed result low bit flipped; oracle exit 1"}, indent=2) + "\n")
+        row = {"case": i, "a": a, "b": b, "status": "running"}
+        receipts.append(row)
+        save()
+        try:
+            got = adb("shell", "-T", "sh", REMOTE + "/guest.sh", a, b, f"v{i}", output=True)
+            sample = args.report.parent / f"arm64-vector-{i}.txt"
+            sample.write_bytes(got)
+            row["actual"] = got.decode("ascii", "backslashreplace").strip()
+            command = [sys.executable, "-I", str(HERE / "oracle.py"), str(a), str(b)]
+            check = sp.run([*command, str(sample)], capture_output=True, timeout=30)
+            if check.returncode:
+                raise ValueError(check.stderr.decode(errors="replace").strip())
+            row["expected"] = check.stdout.decode().strip()
+            if i == 0:
+                wrong = sample.with_suffix(".mutant")
+                wrong.write_bytes(f"{int(got, 16) ^ 1:02x}\n".encode("ascii"))
+                rejected = sp.run([*command, str(wrong)], capture_output=True, text=True, timeout=30)
+                if rejected.returncode != 1 or "ARM result: expected" not in rejected.stderr:
+                    raise ValueError(f"Bad negative control: {rejected}")
+                report["negative_control"] = rejected.stderr.strip()
+                print(f"Negative control: exit={rejected.returncode}: {rejected.stderr.strip()}", flush=True)
+            row["status"] = "passed"
+        except (sp.SubprocessError, OSError, ValueError) as exc:
+            detail = str(exc)
+            stderr = getattr(exc, "stderr", None)
+            if stderr:
+                detail += ": " + stderr.decode(errors="replace")[-2000:]
+            row.update(status="failed", diagnostic=detail)
+            failures.append(i)
+        finally:
+            save()
+            print(json.dumps(row, ensure_ascii=True), flush=True)
+    if failures:
+        raise SystemExit(f"ARM64 vectors failed (all were attempted): {failures}")
+    report["checked"].append("program:arm64-numeric")
+    save()
 
 
 if __name__ == "__main__":

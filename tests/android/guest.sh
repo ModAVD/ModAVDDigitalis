@@ -15,7 +15,13 @@ trap 'kill "$pid" 2>/dev/null || true' EXIT
 # on failure. stdout is reserved for its result; maps and errors go to stderr.
 n=0
 while [ ! -s value ]; do
-    if ! kill -0 "$pid" 2>/dev/null || [ "$n" -ge 120 ]; then
+    if ! kill -0 "$pid" 2>/dev/null; then
+        rc=0; wait "$pid" || rc=$?
+        cat diagnostics >&2
+        echo "ARM64 runner exited before writing a value: status=$rc" >&2
+        exit 1
+    fi
+    if [ "$n" -ge 120 ]; then
         cat diagnostics >&2
         echo 'ARM64 probe did not produce its result' >&2
         exit 1

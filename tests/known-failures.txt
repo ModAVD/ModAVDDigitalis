@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+# Instruction encoding, BERBERIS_MODE, full wrong output SHA-256, explanation.
+# A changed wrong value or an unexpected pass is not an allowed failure.

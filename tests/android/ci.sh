@@ -28,14 +28,20 @@ avdmanager create avd --name digitalis-ci --package "$image" --device pixel_6 \
   --path "$ANDROID_AVD_HOME/digitalis-ci.avd" </dev/null
 test -s "$ANDROID_AVD_HOME/digitalis-ci.ini"
 test -s "$ANDROID_AVD_HOME/digitalis-ci.avd/config.ini"
+# The SDK device profile leaves too little /data for the installed image and
+# the uncompressed component. Size the new throwaway AVD before its first boot.
+ini="$ANDROID_AVD_HOME/digitalis-ci.avd/config.ini"
+sed -i '/^disk\.dataPartition\.size[[:space:]]*=/d' "$ini"
+printf '\ndisk.dataPartition.size=6G\n' >> "$ini"
 emulator -list-avds | grep -Fx digitalis-ci
 emulator -accel-check
-emulator @digitalis-ci -port 5560 -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect \
+emulator @digitalis-ci -port 5560 -wipe-data -no-metrics -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect \
   -accel on -cores 2 -memory 2048 >"$out/emulator.log" 2>&1 &
 emu=$!
 trap 'adb -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true; kill "$emu" 2>/dev/null || true' EXIT
 timeout 240 adb -s "$ANDROID_SERIAL" wait-for-device
 timeout 360 bash -c 'until [[ "$(adb -s "$ANDROID_SERIAL" shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 2; done'
+adb -s "$ANDROID_SERIAL" shell df -k /data | tee "$out/guest-disk.txt"
 # The explicit program runner is x86_64 and loads the same-run component.
 # No change to a boot image, native bridge property or global app defaults.
 clang --target=aarch64-linux-android -fuse-ld=lld -nostdlib -static -Wl,-e,_start \
@@ -51,6 +57,3 @@ if [[ "${GITHUB_EVENT_NAME:-}" != schedule ]]; then seed=$((16#${GITHUB_SHA:0:8}
 echo "image=$image seed=$seed"
 python3 -I tests/android/run.py --component "${zips[0]}" --probe "$out/probe" \
   --seed "$seed" --report "$out/receipt.json"
-python3 -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" \
-  --receipt "$out/receipt.json" --base "${BASE:-}" | tee "$out/coverage.txt"
-cat "$out/coverage.txt" >> "$GITHUB_STEP_SUMMARY"
