@@ -62,21 +62,22 @@ class Worker:
         payload=struct.pack("<QQQ",index,len(blobs),warm)+b"".join(blobs)
         strict_write(self.proc.stdin.fileno(),payload)
         return strict_read(self.proc.stdout.fileno(),1 if warm else len(blobs)*oracle.RECORD)
-    def evidence(self,pc,start=None):
+    def evidence(self,pc,start=None,end=None):
         start=pc if start is None else start
+        end=pc+4 if end is None else end
         if self.map is None or not self.map.exists(): return []
         self.map.chmod(0o600)
         entries=[]
         for line in self.map.read_text(errors="replace").splitlines():
             match=re.search(r"(?:^|\s)(\S+)_(heavy|lite|lite_range)_0x([0-9a-f]+)\+(\d+)$",line)
             if (match and match[1].endswith(self.elf) and int(match[3],16)==start
-                    and start<=pc and pc+4<=start+int(match[4])):
+                    and start<=pc and end<=start+int(match[4])):
                 entries.append((match[2],line))
         return entries
-    def require(self,pc,wanted,timeout=3,start=None):
+    def require(self,pc,wanted,timeout=3,start=None,end=None):
         deadline=time.monotonic()+timeout
         while True:
-            evidence=self.evidence(pc,start)
+            evidence=self.evidence(pc,start,end)
             if evidence and evidence[-1][0] in wanted: return evidence[-1][1]
             if time.monotonic()>=deadline:
                 raise ProbeError(f"missing expected tier evidence {wanted} at exact PC 0x{pc:x}: {evidence[-4:]}")
@@ -213,7 +214,7 @@ def main():
                         raise ProbeError("bad warm acknowledgement")
                     timings["warm"]=time.monotonic()-t
                     t=time.monotonic()
-                    row["heavy_before"]=worker.require(entry["pc"],("heavy",),start=entry["hot_pc"])
+                    row["heavy_before"]=worker.require(entry["pc"],("heavy",),start=entry["hot_pc"],end=entry["end_pc"])
                     timings["evidence"]=time.monotonic()-t
                     if a.negative=="no-heavy": raise ProbeError("negative control unexpectedly reached heavy")
                     if worker.ask(entry["index"],[blobs[0]],1024)!=b"W":
@@ -224,9 +225,9 @@ def main():
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
                 if profile and row["expected_tier"]=="heavy":
-                    row["tier_after"]=worker.require(entry["pc"],("heavy",),start=entry["hot_pc"])
+                    row["tier_after"]=worker.require(entry["pc"],("heavy",),start=entry["hot_pc"],end=entry["end_pc"])
                 elif profile and lite:
-                    row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"))
+                    row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"),end=entry["end_pc"])
                 elif profile:
                     row["tier_after"]="no translated region; support receipt requires interpreter fallback"
                     if worker.evidence(entry["pc"],entry["hot_pc"]): raise ProbeError("unexpected translation for fallback case")

@@ -21,11 +21,10 @@ EDGE=(0,1,MASK,0x8000000000000000,0x7fffffffffffffff,0x80000000,
       0x7fffffff,0xffffffff,0x100000000,0xaaaaaaaaaaaaaaaa,
       0x5555555555555555,0x4000000000000000,0x7ffffffffffffffe)
 MAX_CASES=256
-# The patched runtime checks at 1,024 calls and ordinarily gears up at 8,192;
-# its asynchronous optimizer can defer or reset a queued check. Always drive
-# a fixed eight threshold windows before looking for installation evidence.
-# This is not a per-failure retry and applies to every heavy-capable site.
-WARM_COUNT=65536
+# The entry now jumps backward to its own region; it cannot absorb the
+# measured site's counter by following an already visited forward target.
+# Drive the same fixed 12,288 calls at every site (not a per-case retry).
+WARM_COUNT=12288
 
 
 class Layout:
@@ -174,7 +173,7 @@ def source(entries,heavy_only=frozenset(),literal_pattern=None):
             if rd!=31:
                 out.append(f"eor x25,x25,x{rd}")
             out.append("adc x26,x26,x27")
-        out += ["b capture",".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
+        out += [f".global end_{ix}",f"end_{ix}:","b capture",".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
         # Initialize scratch memory and its two canaries before loading guest V registers.
         out += adr("x29","data_arena")
         start=LAYOUT["pre_guard"]
@@ -272,7 +271,7 @@ def build(args):
         subprocess.run(["as","-o",obj,src],check=True)
         subprocess.run(["ld","-static","-o",elf,obj],check=True)
         syms=subprocess.check_output(["nm","-n",elf],text=True)
-        addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(data_arena|safe_stack|probe_\d+|hot_\d+)$",syms,re.M)}
+        addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(data_arena|safe_stack|probe_\d+|hot_\d+|end_\d+)$",syms,re.M)}
         pcs=[addr for name,addr in addresses.items() if name.startswith("probe_")]
         asm=subprocess.check_output(["objdump","-d","--start-address="+str(min(pcs)-4),
                                      "--stop-address="+str(max(pcs)+8),elf],text=True)
@@ -281,7 +280,7 @@ def build(args):
         if len(dis)!=len(chunk): raise ValueError(f"probe site missing: {elf}")
         manifest["chunks"].append({"elf":elf.name,"stack":addresses["safe_stack"],
             "symbols":{"data_arena":addresses["data_arena"],"safe_stack":addresses["safe_stack"]},"entries":[
-            {"key":k,"word":w,"chain":c,"pc":addresses[f"probe_{ix}"],"hot_pc":addresses.get(f"hot_{ix}",addresses[f"probe_{ix}"]),"asm":dis[ix],
+            {"key":k,"word":w,"chain":c,"pc":addresses[f"probe_{ix}"],"hot_pc":addresses.get(f"hot_{ix}",addresses[f"probe_{ix}"]),"end_pc":addresses[f"end_{ix}"],"asm":dis[ix],
              "index":ix,"form":selected[w].name,"original":w in original}
             for ix,(k,w,c) in enumerate(chunk)]})
         src.unlink();obj.unlink()

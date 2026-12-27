@@ -42,7 +42,7 @@ def chains():
             ))
         for consumer,inst in entries:
             for gap,between in (("adjacent",()),("mov",("mov x22,x23",)),
-                                 ("nzcv",("mrs x22,nzcv",))):
+                                 ("writeback",("eor x22,x22,x23",))):
                 # Dependent arithmetic follows the consumer, never precedes it.
                 after=("adc x26,x26,x27",) if consumer.startswith("ccmp-") else ("eor x25,x25,x3",)
                 body=(*between,f".inst 0x{inst:08x}",*after)
