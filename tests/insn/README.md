@@ -27,7 +27,7 @@ a simple result-dependency chain. Separate explicit flag-producing forms
 (ADDS/SUBS for immediate, shifted and extended, ADCS/SBCS, ANDS/BICS,
 CCMP/CCMN) use both operand widths and place ADC, SBC, CSEL, CSINC or CCMP
 immediately after the producer or after either a flag-neutral MOV or a
-flag-reading MRS NZCV. All 16 conditions appear. Result-dependent operations
+flag-writeback EOR. All 16 conditions appear. Result-dependent operations
 follow the consumer, rather than forcing flag writeback before it.
 
 The independently generated expected bytes must agree with the actual bytes.
