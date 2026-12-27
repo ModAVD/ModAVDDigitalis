@@ -371,6 +371,25 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
             put(basekey,base)
             if not (0<=pos and pos+span<=256):
                 raise ValueError(f"memory request outside measured bytes: {entry['word']} {pos}+{span}")
+            if LSE.fullmatch(mn) or LSUI_RMW.fullmatch(mn) or mn in LSE128:
+                # The input pair is selected by *operand role*, not register
+                # number: signed/unsigned minimum and maximum select opposite
+                # winners at the sign boundary, addition wraps at all-ones,
+                # and the last two pairs exercise equal and alternating bits.
+                bits=8*width; mask=(1<<bits)-1; sign=1<<(bits-1)
+                pat=int.from_bytes(bytes([0x55])*width,"little")
+                old,value=((mask,1),(0,mask),(sign-1,sign),
+                           (sign,sign-1),(sign,sign),(pat,mask^pat))[i%6]
+                half=8 if mn in LSE128 else width
+                parts=(rm,n&31) if mn in LSE128 else (rm,)
+                # LSE128 transfers Xs: Xt as a pair, preserving source and
+                # address aliasing. Never replace a live base register.
+                for part,r in enumerate(parts):
+                    if r not in (31,rn):
+                        op=(value>>(8*half*part)) & ((1<<(8*half))-1)
+                        if half<8: op|=(0xace1babe12345678&~((1<<(8*half))-1))
+                        put(f"X{r}",op)
+                blob[memoff+pos:memoff+pos+width]=old.to_bytes(width,"little")
             if CAS.fullmatch(mn):
                 # CAS checks both write and no-write, including zero-register
                 # compares and aliasing between the address and expected value.

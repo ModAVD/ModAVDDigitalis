@@ -81,6 +81,42 @@ with tempfile.TemporaryDirectory() as tmp:
         finally: worker.stop()
     print("Validated scaled, register, pre-indexed, unaligned and cross-page values.")
 
+    # Cross-check native reference collection with an independently calculated
+    # state for signed/unsigned choices, overflow, and 8/16/32/64-bit stores.
+    # The bytes immediately outside the write and the unwritten upper return
+    # bits are part of the full-state comparison.
+    names={"ldaddal","ldsmaxalb","ldumaxalb","ldsminlh","lduminlh","swpa"}
+    rms=[(f"{n:08x}",mn) for n,mn in memory.synthetic() if mn in names]
+    (path/"p.S").write_text(oracle.source([(w,w,False) for w,_ in rms]))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
+    syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
+          subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True).splitlines()
+          if ln.split()[-1] in ("safe_stack","data_arena")}
+    worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
+    try:
+        for index,(w,mn) in enumerate(rms):
+            n=int(w,16); width=1<<(n>>30); bits=width*8; mask=(1<<bits)-1
+            samples=memory.seeds({"word":w,"form":mn},54017,syms["safe_stack"],False,syms,oracle.LAYOUT)
+            expected=[]
+            for sample in samples:
+                result=bytearray(sample)
+                get=lambda r: int.from_bytes(sample[oracle.LAYOUT[f"X{r}"]:oracle.LAYOUT[f"X{r}"]+8],"little")
+                off=oracle.LAYOUT["pre_guard"]+get(1)-syms["data_arena"]
+                old=int.from_bytes(result[off:off+width],"little"); value=get(2)&mask
+                if mn.startswith("ldadd"): new=old+value
+                elif mn.startswith("swp"): new=value
+                else:
+                    order=(lambda x: x-(1<<bits) if x>>(bits-1) else x) if mn.startswith("lds") else (lambda x:x)
+                    new=(min if "min" in mn else max)((old,value),key=order)
+                result[off:off+width]=(new&mask).to_bytes(width,"little")
+                off=oracle.LAYOUT["X3"];result[off:off+8]=old.to_bytes(8,"little")
+                expected.append(result)
+            if worker.ask(index,samples)!=b"".join(expected):
+                raise ValueError(f"{w} {mn}: wrong atomic old value, boundary, memory width or guard")
+    finally: worker.stop()
+    print("Atomic width, wraparound, signed/unsigned extrema, returned old data and guards validated.")
+
     # Each corpus phase executes inside the *adjacent* complete MOPS group.
     # A fresh ELF per target makes main/epilogue probes independent of each
     # other; the answer checks all bytes, end pointers and zero remaining count.
