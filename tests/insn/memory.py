@@ -187,7 +187,7 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
             # explicit nonzero tags with Linux's tag mask enabled.
             if rn!=31: put(f"X{rn}",(arena+64)|((i+1)<<56))
             if mn in ("subp","subps","gmi","irg") and rm!=31:
-                put(f"X{rm}",0xfffe if mn=="irg" else ((arena+96)|((i+2)<<56))
+                put(f"X{rm}",0xfffe if mn=="irg" else (arena+96)|((i+2)<<56))
         elif not literal and mn not in BARRIERS:
             basekey="SP" if rn==31 else f"X{rn}"
             if atomic:
