@@ -124,6 +124,7 @@ def source(entries):
          *adr("x3","seed_buf"),"str x3,[x4,#24]",
          f"mov x2,#{RECORD}","mul x2,x1,x2","mov x0,#0","mov x1,x3","bl read_exact",
          "dispatch:",*adr("x30","meta"),"ldr x30,[x30]","br x30"]
+    sites_at=len(out)
     for ix,(key,word,chain) in enumerate(entries):
         out += [f".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
         # Initialize scratch memory and its two canaries before loading guest V registers.
@@ -146,6 +147,10 @@ def source(entries):
             # ADC consumes flags written by producer, also exposes carry state.
             out.append("adc x26,x26,x27")
         out.append("b capture")
+    sites=out[sites_at:]
+    del out[sites_at:]
+    # Put capture below every target so no last forward branch can merge
+    # into the TPIDR/syscall capture helper and force a lite fallback.
     out += ["capture:","msr tpidr_el0,x30",*adr("x30","state")]
     for i in range(0,30,2): out.append(f"stp x{i},x{i+1},[x30,#{LAYOUT[f'X{i}']}]")
     out += ["mrs x0,tpidr_el0",f"str x0,[x30,#{LAYOUT['X30']}]","mov x0,sp",
@@ -171,9 +176,11 @@ def source(entries):
             "write_exact:","mov x12,x1","mov x13,x2","write_loop:","mov x0,#1","mov x1,x12",
             "mov x2,x13","mov x8,#64","svc #0","cmp x0,#0","b.le failed","add x12,x12,x0",
             "subs x13,x13,x0","b.ne write_loop","ret","failed:","mov x0,#1","b exit","eof:","mov x0,#0",
-            "exit:","mov x8,#93","svc #0",".section .rodata",".balign 8","entry_table:"]
+            "exit:","mov x8,#93","svc #0"]
+    out += sites
+    out += [".section .rodata",".balign 8","entry_table:"]
     out += [f".quad entry_{ix}" for ix in range(len(entries))]
-    out += ['warm_byte: .ascii "W"',".bss",".balign 16","header: .skip 24","meta: .skip 32",
+    out += ['warm_byte: .ascii "W"',".data",".byte 0",".bss",".balign 16","header: .skip 24","meta: .skip 32",
             "original_tls: .skip 8",".balign 16",f"state: .skip {RECORD}",
             f"data_arena: .skip {LAYOUT.size-start}",f"seed_buf: .skip {RECORD*MAX_CASES}",
             ".balign 4096",".skip 8192","safe_stack:",'.section .note.GNU-stack,"",%progbits']
