@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Derive the denominator from the patched sources used in this build."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+TABLE = "proxy/trampolines_arm64_to_x86_64-inl.h"
+
+
+def names(lines, source):
+    rows = [s for s in lines.splitlines() if s and not s.startswith("#")]
+    if len(set(rows)) != len(rows):
+        raise ValueError(f"{source}: duplicate item")
+    return set(rows)
+
+
+def cpp_text(path):
+    # These are generated scalar rows / registration macro calls, not arbitrary
+    # C++ expressions. Ignore commented-out registrations.
+    return re.sub(r"/\*.*?\*/|//[^\n]*", "", path.read_text(), flags=re.S)
+
+
+def array(text, typ, name):
+    bodies = re.findall(rf"\b{typ}\s+{name}\s*\[\]\s*=\s*\{{(.*?)^\s*\}};",
+                        text, re.M | re.S)
+    if len(bodies) != 1:
+        raise ValueError(f"Expected one {typ} {name}[]")
+    return bodies[0]
+
+
+def rows(body, source):
+    entries = re.findall(r'^\s*\{\s*"([^"]+)"\s*,\s*([^,\n}]+)', body, re.M)
+    if len(entries) != len({sym for sym, _ in entries}):
+        raise ValueError(f"Duplicate row in {source}")
+    return dict((sym, value.strip()) for sym, value in entries)
+
+
+def stub_registrations(root, lib):
+    paths = sorted((root / lib).glob("stubs_arm64.c*"))
+    if len(paths) != 1:
+        raise ValueError(f"Expected the ARM64 guest stub for {lib}")
+    # Only this INIT macro installs a guest interception through the vDSO.
+    # An exported symbol or an extra host table alone is not evidence that a
+    # guest libc/libm implementation is actually routed to the host.
+    return set(re.findall(
+        rf'\bINIT_INTERCEPTABLE_STUB_FUNCTION\(\s*"{re.escape(lib)}\.so"\s*,\s*(\w+)\s*\)',
+        cpp_text(paths[0])))
+
+
+def extra_tables(bt):
+    extra, overrides = {}, {}
+    directory = bt / "android_api/digitalis_extra_proxy"
+    for path in sorted(directory.glob("digitalis_extra_*_trampolines.cc")):
+        text = cpp_text(path)
+        matches = re.findall(
+            r'\bREGISTER_DIGITALIS_EXTRA_TRAMPOLINE(S|_OVERRIDES)\(\s*"([^"]+)\.so"\s*,\s*(\w+)\s*\)',
+            text)
+        if not matches:
+            raise ValueError(f"No registration in {path}")
+        for kind, lib, name in matches:
+            target = extra if kind == "S" else overrides
+            entries = rows(array(text, "KnownTrampoline", name), path)
+            if not entries or target.setdefault(lib, set()) & entries.keys():
+                raise ValueError(f"Empty or duplicate extra registration in {path}: {name}")
+            if any(value == "DoBadTrampoline" for value in entries.values()):
+                raise ValueError(f"Non-callable value in extra registration: {path} {name}")
+            target[lib].update(entries)
+    if not extra or not overrides:
+        raise ValueError("Missing Digitalis extra proxy registrations")
+    return extra, overrides
+
+
+def inventory(root):
+    result = names((HERE / "device-scenarios.txt").read_text(), "device scenarios")
+    libs = {line.split("libberberis_proxy_", 1)[1][:-3] for line in
+            (REPO / "SHA256SUMS").read_text().splitlines() if "lib64/libberberis_proxy_" in line}
+    if not libs:
+        raise ValueError("No proxy libraries in the component")
+    bt = root.parent.parent / "binary_translation"
+    extra, overrides = extra_tables(bt)
+    if (extra.keys() | overrides.keys()) - libs:
+        raise ValueError("Extra registrations for a library outside the component")
+    unreachable = []
+    for lib in sorted(libs):
+        table = cpp_text(root / lib / TABLE)
+        entries = rows(array(table, "KnownTrampoline", "kKnownTrampolines"), lib)
+        variables = rows(array(table, "KnownVariable", "kKnownVariables"), lib)
+        if not entries or entries.keys() & variables.keys():
+            raise ValueError(f"Empty trampoline table or function/variable overlap: {lib}")
+        forward = {sym for sym, thunk in entries.items() if thunk != "DoBadTrampoline"}
+        lib_extra = extra.get(lib, set())
+        if lib_extra or lib in overrides:
+            registered = stub_registrations(root, lib)
+            if not registered:
+                raise ValueError(f"No guest interceptions for {lib}")
+            for sym in sorted(lib_extra):
+                if sym in registered:
+                    # ProxyLibraryBuilder selects these for missing or bad primary
+                    # rows; a working primary is already covered by its name.
+                    forward.add(sym)
+                elif lib in {"libc", "libm"}:
+                    unreachable.append(f"{lib}:{sym}\tno INIT_INTERCEPTABLE_STUB_FUNCTION in ARM64 guest stub")
+                else:
+                    raise ValueError(f"Unregistered extra needs review: {lib}:{sym}")
+            # Chained overrides are reachable only through a working primary.
+            missing = overrides.get(lib, set()) - (forward & registered)
+            if missing:
+                raise ValueError(f"Overrides not reachable through guest primary: {lib}: {sorted(missing)}")
+        if not forward:
+            raise ValueError(f"No callable forwarding entries for {lib}")
+        symbols = json.loads((root / lib / "proxy/api_arm64.json").read_text())["symbols"]
+        if not symbols:
+            raise ValueError(f"No ARM64 ABI entries for {lib}")
+        result.update(f"resolve:{lib}:{s}" for s in symbols)
+        result.update(f"forward:{lib}:{s}" for s in forward)
+        result.update(f"var:{lib}:{s}" for s in variables)
+    for lib, file in (("libOpenSLES", "sles_trampolines.cc"),
+                      ("libOpenMAXAL", "maxal_translation.cc")):
+        text = cpp_text(root / lib / "proxy" / file)
+        methods = re.findall(r'\bREGISTER_(?:CUSTOM_)?TRAMPOLINE\(\s*((?:SL|XA)\w+)\s*,\s*(\w+)\s*\)', text)
+        if not methods or len(set(methods)) != len(methods):
+            raise ValueError(f"Missing or duplicate interface registrations: {lib}")
+        result.update(f"itf:{lib}:{itf}::{method}" for itf, method in methods)
+    jni = json.loads((bt / "jni/api.json").read_text())
+    functions = [f["name"] for f in jni["functions"]]
+    if jni["interface"] != "JNIEnv" or not functions or len(set(functions)) != len(functions):
+        raise ValueError("Invalid JNIEnv API inventory")
+    result.update(f"jnienv:{name}" for name in functions)
+
+    # Function-pointer dispatch (including entries never exported by a DSO).
+    egl = (root / "libEGL/proxy/opengl_trampolines-inl.h").read_text()
+    egl_rows = {sym for sym, thunk in re.findall(
+        r'^\s*\{\s*"([^"]+)"\s*,\s*([^,]+)', egl, re.MULTILINE) if thunk.strip() != "nullptr"}
+    if not egl_rows:
+        raise ValueError("No callable EGL dynamic entry points")
+    angle = cpp_text(bt / "android_api/digitalis_extra_proxy/digitalis_extra_libegl_trampolines.cc")
+    angle_names = rows(array(angle, "AngleProc", "kAngleProcs"), "kAngleProcs")
+    if not angle_names:
+        raise ValueError("No Digitalis ANGLE dynamic entries")
+    result.update(f"proc:egl:{s}" for s in egl_rows | angle_names.keys())
+
+    soong = root.parents[3] / "out/soong/.intermediates/frameworks/libs/binary_translation/android_api/libvulkan"
+    genrule = soong / "libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"
+    headers = sorted(genrule.rglob("vulkan_xml-inl.h"))
+    if not headers:
+        raise ValueError(f"No ARM64 Vulkan forwarding header under {genrule}")
+    per_header = []
+    for header in headers:
+        text = header.read_text()
+        body = text.split("GetMapForvkGetProcAddr() {", 1)[1].split("static_assert(IsSorted", 1)[0]
+        per_header.append(set(re.findall(r'\{\s*"(vk\w+)"\s*,', body)))
+    if not per_header[0] or any(s != per_header[0] for s in per_header):
+        raise ValueError("Empty or conflicting ARM64 Vulkan procedure maps")
+    result.update(f"proc:vulkan:{s}" for s in per_header[0])
+    return result, unreachable
+
+
+
+def base_sets(base):
+    paths = [HERE.relative_to(REPO).as_posix() + "/" + f for f in
+             ("not-yet-tested.txt", "checked.txt", "device-scenarios.txt")]
+    if not base or base == "0"*40:
+        # Weekly/menu runs have no PR base. Pull/push use explicit base SHA.
+        if os.environ.get("GITHUB_EVENT_NAME") in {"pull_request", "push"}:
+            raise ValueError("PR/push has no coverage baseline")
+        return set(), set(), set()
+    if not re.fullmatch(r"[a-f0-9]{40}", base):
+        raise ValueError("Invalid base SHA")
+    old = set(subprocess.check_output(
+        ["git", "ls-tree", "--name-only", base, "--", *paths],
+        cwd=REPO, text=True).splitlines())
+    if not old:
+        # First PR introducing this lane.
+        return set(), set(), set()
+    if old != set(paths):
+        raise ValueError("Incomplete Android coverage baseline")
+    return tuple(names(subprocess.check_output(
+        ["git", "show", f"{base}:{p}"], cwd=REPO, text=True), p) for p in paths)
+
+
+def monotonic(pending, done, scenarios, before_pending, before_checked, before_scenarios):
+    return (before_checked - done,
+            (pending - before_pending) & (before_pending | before_checked),
+            before_scenarios - scenarios)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--api", type=Path, help="Patched native_bridge_support/android_api")
+    parser.add_argument("--write-inventory", type=Path)
+    parser.add_argument("--write-unregistered-extras", type=Path)
+    parser.add_argument("--inventory", type=Path)
+    parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--table", type=Path)
+    parser.add_argument("--base")
+    args = parser.parse_args()
+    if args.api:
+        required, unreachable = inventory(args.api)
+        args.write_inventory.write_text("\n".join(sorted(required)) + "\n")
+        args.write_unregistered_extras.write_text(
+            "entry\treason\n" + "\n".join(sorted(unreachable)) + "\n")
+        print(f"{len(required)} named Android checks from the build's source")
+        print(f"{len(unreachable)} supplement entries with no guest interception (separate report)")
+        return
+    if not args.inventory.is_file():
+        print("Missing Android inventory from component job")
+        raise SystemExit(1)
+    if args.receipt.is_file():
+        receipt = json.loads(args.receipt.read_text())
+    else:
+        print("No guest receipt: the emulator or shared setup did not complete.")
+        receipt = {}
+    required = names(args.inventory.read_text(), "build inventory")
+    done = set(receipt.get("checked", []))
+    rows = receipt.get("vectors", [])
+    for i in range(5):
+        row = next((v for v in rows if v["case"] == i), None)
+        if not row:
+            print(f"- ARM64 vector {i}: not reached")
+        else:
+            print(f"- ARM64 vector {i} ({row['a']},{row['b']}): {row['status']}; "
+                  f"expected={row.get('expected', 'see diagnostic')}; "
+                  f"actual={row.get('actual', 'not recorded')} {row.get('diagnostic','')}")
+
+    pending = names((HERE / "not-yet-tested.txt").read_text(), "pending")
+    declared = names((HERE / "checked.txt").read_text(), "checked")
+    scenarios = names((HERE / "device-scenarios.txt").read_text(), "device scenarios")
+    before_pending, before_checked, before_scenarios = base_sets(args.base)
+    omitted = required - pending - done
+    stale = (pending & done) | ((done | pending) - required)
+    regression, reopened, missing_scenarios = monotonic(
+        pending, done, scenarios, before_pending, before_checked, before_scenarios)
+    undeclared = declared ^ done
+    if args.table:
+        args.table.write_text("item\tstatus\n" + "".join(
+            f"{item}\t{('value-checked' if item in done else 'pending' if item in pending else 'missing/failed')}\n"
+            for item in sorted(required)))
+
+    print(f"required={len(required)} value-checked={len(done)} explicitly pending={len(pending)}")
+    errors = (("Unaccounted", omitted), ("Stale/unknown", stale),
+              ("Previously checked but not checked now", regression),
+              ("Reopened checked item", reopened), ("Deleted device scenario", missing_scenarios),
+              ("Declared/receipt disagreement", undeclared))
+    for title, diff in errors:
+        for item in sorted(diff):
+            print(f"{title}: {item}", file=sys.stderr)
+    if any(diff for _, diff in errors):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
+
