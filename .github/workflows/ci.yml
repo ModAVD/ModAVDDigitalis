@@ -178,6 +178,9 @@ jobs:
             --inventory arm64-host-runner/inventory --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt "${flags[@]}"
           python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
             --mode native --results reference/native.json
+      - name: Run isolated memory scenarios on the ARM runner
+        if: ${{ !cancelled() && contains(fromJSON('["mem-pair","mem-lse","mem-order"]'), matrix.category) }}
+        run: python3 -I -B tests/insn/memory-aux.py reference native
       - run: tar -czf reference.tar.gz reference
         if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -216,6 +219,9 @@ jobs:
           tar xzf artifacts/reference.tar.gz
           python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
             --mode qemu --results reference/qemu.json
+      - name: Independently cross-check isolated memory scenarios on QEMU
+        if: ${{ !cancelled() && contains(fromJSON('["mem-pair","mem-lse","mem-order"]'), matrix.category) }}
+        run: python3 -I -B tests/insn/memory-aux.py reference qemu
       - run: tar -czf answers.tar.gz reference
         if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -259,6 +265,11 @@ jobs:
           fi
           python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
             --inventory arm64-host-runner/inventory --mode "$MODE" --results "$MODE.json"
+      - name: Measure fault addresses, contention or tagged memory
+        if: ${{ !cancelled() && contains(fromJSON('["mem-pair","mem-lse","mem-order"]'), matrix.category) }}
+        env:
+          MODE: ${{ matrix.mode }}
+        run: python3 -I -B tests/insn/memory-aux.py reference "$MODE" --root arm64-host-runner
       - name: Demonstrate wrong values are rejected
         if: matrix.mode == 'interpret-only'
         run: |
@@ -285,7 +296,9 @@ jobs:
         if: always()
         with:
           name: insn-results-${{ matrix.category }}-${{ matrix.mode }}
-          path: ${{ matrix.mode }}.json
+          path: |
+            ${{ matrix.mode }}.json
+            aux-${{ matrix.mode }}.json
           if-no-files-found: error
 
   insn-summary:
@@ -313,9 +326,15 @@ jobs:
           while IFS= read -r cat; do
             mkdir -p "refs/$cat" "results/$cat"
             tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/manifest.json
+            case "$cat" in
+              mem-pair|mem-lse|mem-order)
+                tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/aux-native.json reference/aux-qemu.json ;;
+            esac
             for mode in interpret-only lite-translate-or-interpret two-gear; do
               f="shards/insn-results-$cat-$mode/$mode.json"
               if [[ -f "$f" ]]; then cp "$f" "results/$cat/$mode.json"; fi
+              a="shards/insn-results-$cat-$mode/aux-$mode.json"
+              if [[ -f "$a" ]]; then cp "$a" "results/$cat/aux-$mode.json"; fi
             done
           done < <(python3 -I -B tests/insn/descriptors.py | jq -r '.[]')
           python3 -I -B tests/insn/summary.py refs results arm64-host-runner/inventory
@@ -329,6 +348,7 @@ jobs:
             deferred.tsv
             native-defined-guest-undefined.tsv
             errors.json
+            memory-scenarios.tsv
             tests/insn/not-yet-tested.txt
             results/
           if-no-files-found: error

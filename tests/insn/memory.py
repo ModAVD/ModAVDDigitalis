@@ -19,12 +19,17 @@ EXCL=re.compile(r"(?:ld|st)(?:a|l)?x(?:r[bh]?|p)")
 LSE=re.compile(r"(?:(?:ld|st)(?:add|clr|eor|set|smax|smin|umax|umin)|swp)(?:a|l|al)?[bh]?")
 CAS=re.compile(r"cas(p?)(?:a|l|al)?[bh]?")
 BARRIERS={"dmb","dsb","isb","clrex"}
+TAGMEM={"ldg","stg","st2g","stzg","stz2g","stgp"}
+TAGPTR={"addg","subg","subp","subps","gmi","irg"}
+RCPC_UNSCALED=re.compile(r"(?:ldapur|stlur)(?:b|h|sb|sh|sw)?")
 PAIR={"ldp","ldpsw","ldnp","stp","stnp"}
 
 def sx(n,bits):
     return (n^(1<<(bits-1)))-(1<<(bits-1))
 
 def form(n,mn):
+    if RCPC_UNSCALED.fullmatch(mn): return Form(mn,"mem-offset")
+    if mn in TAGMEM|TAGPTR: return Form(mn,"mem-order")
     if mn in BARRIERS: return Form(mn,"mem-order")
     if ORDER.fullmatch(mn): return Form(mn,"mem-order")
     if EXCL.fullmatch(mn): return Form(mn,"mem-exclusive")
@@ -43,6 +48,10 @@ def restricted(n,f):
     # Never assume a particular implementation's writeback choice. Other
     # layouts of each instruction remain tested, including non-writeback aliases.
     rn,rt,rt2,rs=(n>>5&31,n&31,n>>10&31,n>>16&31)
+    if RCPC_UNSCALED.fullmatch(f.name) and rn==31 and sx(n>>12&511,9)%access_width(n,f.name):
+        return "SP-aligned-base-with-misaligned-atomic-needs-isolated-fault-oracle"
+    if f.name=="stgp" and n>>23&3 in (1,3) and rn!=31 and rn in (rt,rt2): return "WBOVERLAP"
+    if f.name in TAGMEM-{"stgp","ldg"} and n>>10&3 in (1,3) and rn==rt!=31: return "WBOVERLAP"
     if f.name in PAIR:
         wb=n>>23&3 in (1,3)
         if f.name.startswith("ld") and rt==rt2: return "LDPOVERLAP"
@@ -82,6 +91,8 @@ def synthetic():
     for w,mn in ((0xb9400020,"ldr"),(0xf8408c20,"ldr"),(0xf8420420,"ldr"),
                  (0xa9400820,"ldp"),(0x4c407020,"ld1"),(0xc85f7c20,"ldxr"),
                  (0xc8007c22,"stxr"),(0xd5033bbf,"dmb"),(0xf8e20023,"ldaddal")):
+        yield w,mn
+    for w,mn in ((0x9ac20020,"subp"),(0xbac20020,"subps"),(0x9ac21020,"irg"),(0x9ac21420,"gmi")):
         yield w,mn
 
 
@@ -128,13 +139,18 @@ def entries(selected,category):
             else: distinct+=[f"ldxr{suff} {zr},[x{scratch}]"]
             yield word+"-different",word,{"before":distinct}
 
+def access_width(n,mn):
+    # Scalar B/H/W/X; SIMD/FP transfer Qt encodes size==0 and opc<1>==1.
+    if n>>26&1 and n>>30==0 and n>>23&1: return 16
+    return 1<<(n>>30)
+
 def seeds(entry,seed,stack,weekly,symbols,layout):
     n=int(entry["word"],16); mn=entry["form"]
     f=form(n,mn); rn=n>>5&31; rm=n>>16&31
     arena=symbols["data_arena"]+16
     if arena%4096!=3968: raise ValueError(f"unverified cross-page arena address: {arena:#x}")
     memoff=layout["memory"]; out=[]
-    atomic=f.category in ("mem-exclusive","mem-lse","mem-order") and mn not in BARRIERS
+    atomic=f.category in ("mem-exclusive","mem-lse","mem-order") and mn not in BARRIERS|TAGMEM|TAGPTR
     simd=bool(n>>26&1)
     sz=n>>30; width=1<<sz
     pair=mn in PAIR
@@ -164,13 +180,29 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
         put("SP",stack);put("NZCV",(i%16)<<28);put("FPSR",((i%2)<<27)|(i%32))
         put("FPCR",(i%4)<<22)
         for k in range(288): blob[layout["pre_guard"]+k]=(k*71+17+13*i)%256
-        if not literal and mn not in BARRIERS:
+        if mn in TAGPTR:
+            # Register-only pointer arithmetic: top-byte tags are operands,
+            # never memory addresses. Keep IRG's choice deterministic by
+            # excluding all tags but zero; the PROT_MTE auxiliary case checks
+            # explicit nonzero tags with Linux's tag mask enabled.
+            if rn!=31: put(f"X{rn}",(arena+64)|((i+1)<<56))
+            if mn in ("subp","subps","gmi","irg") and rm!=31:
+                put(f"X{rm}",0xfffe if mn=="irg" else ((arena+96)|((i+2)<<56))
+        elif not literal and mn not in BARRIERS:
             basekey="SP" if rn==31 else f"X{rn}"
             if atomic:
                 align=span
                 pos=pos//align*align
             disp=0; shared=False
-            if pair:
+            if RCPC_UNSCALED.fullmatch(mn):
+                width=access_width(n,mn);span=width;pos=pos//width*width
+                disp=sx(n>>12&511,9)
+            elif mn in TAGMEM:
+                pos=(pos//16)*16
+                span=32 if mn in ("st2g","stz2g") else 16
+                if mn=="stgp": disp=0 if n>>23&3==1 else sx(n>>15&127,7)*16
+                else: disp=0 if n>>10&3==1 else sx(n>>12&511,9)*16
+            elif pair:
                 disp=sx(n>>15&127,7)*width if n>>23&3!=1 else 0
             elif f.category in ("mem-offset","mem-index"):
                 if n&0x3b000000==0x39000000:

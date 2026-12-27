@@ -58,9 +58,33 @@ def main():
                         native_defined_guest_undefined.append((key,mode))
                 if entry["status"] not in ("passed","known-failure","undefined-confirmed"):
                     errors.append(f"{category}/{key}/{mode}: {entry['status']} {entry.get('error','')}")
+    # The process-level scenarios have their own denominator; never turn a
+    # missing HW capability or missing shard into an instruction value pass.
+    import importlib.util
+    spec=importlib.util.spec_from_file_location("memory_aux",oracle.HERE/"memory-aux.py")
+    aux=importlib.util.module_from_spec(spec);spec.loader.exec_module(aux)
+    aux_rows=["category\tmode\tcase\tstatus\tvalue\tnegative"]
+    no_mte=[]
+    for category,cases in aux.CASES.items():
+        for mode in ("native","qemu",*oracle.MODES):
+            path=(a.refs if mode in ("native","qemu") else a.results)/category/f"aux-{mode}.json"
+            if not path.is_file():
+                errors.append(f"{category}/{mode}: missing auxiliary memory record");continue
+            entries=json.loads(path.read_text())
+            if set(entries)!=set(cases): errors.append(f"{category}/{mode}: incomplete memory scenario list")
+            for case,row in entries.items():
+                status=row["status"];value=row.get("value","");negative=row.get("negative","")
+                aux_rows.append("\t".join((category,mode,case,status,value,negative)))
+                if status=="passed" and aux.validate(case,value) and negative=="wrong field rejected":continue
+                if case=="mte" and status=="unavailable-no-MTE-HWCAP" and mode!="qemu" and row.get("returncode")==77:
+                    no_mte.append(mode);continue
+                if case.startswith("threads-") and mode=="native" and status=="unavailable-native-LSE":continue
+                errors.append(f"{category}/{mode}/{case}: missing valid independent value ({status})")
+    Path("memory-scenarios.tsv").write_text("\n".join(aux_rows)+"\n")
     lines=["# ARM64 comparisons","## Known wrong results"]
     listed=[s for s in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines() if s and not s.startswith("#")]
     lines.extend(["- "+s for s in listed] or ["None."])
+    lines.append("Tagged anonymous memory (not a value pass if unavailable): "+(", ".join(no_mte) if no_mte else "all active")+". See memory-scenarios.tsv.")
     counts={"supported-pending":0,"decoder-undefined-unverified":0,"not-classified":0}
     pending_rows=[]
     for word,mn in pending.items():

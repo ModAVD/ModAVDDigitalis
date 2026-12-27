@@ -7,6 +7,7 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import check
 import oracle
+import memory
 
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
@@ -41,3 +42,40 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         worker.stop()
     print("Batched probe, SP-independent capture, warm and repeated measurement validated.")
+
+    # A store changing memory must have a positive, independent value check
+    # before the full matrices run. This catches addressing/canary fixture
+    # mistakes even when both higher-level comparators consume the same blob.
+    for word,mn in (("f9000020","str"),("f9400020","ldr"),("f8626820","ldr"),("f8408c20","ldr")):
+        entries=[(word,word,False)]
+        (path/"p.S").write_text(oracle.source(entries))
+        subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
+        subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
+        syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
+              subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True).splitlines()
+              if ln.split()[-1] in ("safe_stack","data_arena")}
+        worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
+        try:
+            e={"key":word,"word":word,"form":mn}
+            records=memory.seeds(e,54017,syms["safe_stack"],False,syms,oracle.LAYOUT)
+            observed=worker.ask(0,records)
+            want=[]; crossed=False
+            for sample in records:
+                row=bytearray(sample)
+                reg=lambda i: int.from_bytes(row[oracle.LAYOUT[f"X{i}"]:oracle.LAYOUT[f"X{i}"]+8],"little")
+                addr=reg(1)
+                if word=="f8626820": addr=(addr+reg(2))&oracle.MASK
+                if word=="f8408c20":
+                    addr+=8
+                    o=oracle.LAYOUT["X1"]; row[o:o+8]=addr.to_bytes(8,"little")
+                off=oracle.LAYOUT["pre_guard"]+addr-syms["data_arena"]; dest=oracle.LAYOUT["X0"]
+                if not oracle.LAYOUT["memory"]<=off<=oracle.LAYOUT["post_guard"]-8: raise ValueError(word)
+                if mn=="str": row[off:off+8]=row[dest:dest+8]
+                else: row[dest:dest+8]=row[off:off+8]
+                crossed |= (addr>>12)!=((addr+7)>>12)
+                want.append(row)
+            if not crossed or b"".join(want)!=observed:
+                raise ValueError(f"{word}: wrong memory value / guard / effective address / writeback")
+        finally: worker.stop()
+    print("Validated scaled, register, pre-indexed, unaligned and cross-page values.")
+

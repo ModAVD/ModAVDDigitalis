@@ -193,14 +193,15 @@ def main():
             if a.only and key!=a.only: continue
             if word not in receipts: raise ValueError(f"missing decode/tiers: {word}")
             defined,lite,heavy=receipts[word]
-            blobs=oracle.entry_seeds(entry,meta,chunk)
             timings={}
             status="failed"
-            row={**entry,"case_count":len(blobs),"heavy_only":defined and heavy and not lite,"expected_tier":
+            row={**entry,"case_count":0,"heavy_only":defined and heavy and not lite,"expected_tier":
                  ("undefined" if not defined else "heavy" if a.mode=="two-gear" and heavy else
                   "lite" if profile and lite else "interpreter"),"status":status,"timing":timings}
             rows[key]=row
             try:
+                blobs=oracle.entry_seeds(entry,meta,chunk)
+                row["case_count"]=len(blobs)
                 if worker is None:
                     t=time.monotonic()
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
@@ -261,7 +262,7 @@ def main():
                     (ref_dir/(key+".z")).write_bytes(zlib.compress(raw,1))
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":source}))
                     row["status"]="passed";row["source"]=source
-            except (ProbeError,OSError) as exc:
+            except (ProbeError,OSError,ValueError,KeyError,OverflowError) as exc:
                 code=None
                 if worker is not None:
                     code=worker.stop();worker=None
@@ -269,9 +270,13 @@ def main():
                 row["signal"]=code
                 if not defined and digitalis and code==-signal.SIGILL:
                     row["status"]="undefined-confirmed"
-                    answer=json.loads((a.reference/"answers"/(key+".json")).read_text())
-                    row["source"]=answer["source"]
-                    row["reference_supported"]=answer["source"]=="native+qemu"
+                    evidence_path=a.reference/"answers"/(key+".json")
+                    if evidence_path.is_file():
+                        answer=json.loads(evidence_path.read_text())
+                        row["source"]=answer["source"]
+                        row["reference_supported"]=answer["source"]=="native+qemu"
+                    else:
+                        row["status"]="failed"; row["error"]="undefined without a reference receipt"
                 elif qemu and not defined and code==-signal.SIGILL and native_rows[key].get("signal")==-signal.SIGILL:
                     row["status"]="undefined-confirmed"
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":"native+qemu-undefined"}))

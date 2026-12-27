@@ -80,6 +80,44 @@ shrinking inventory of corpus encodings left to measure. Decoder reports allow
 separating supported-pending from decoder-undefined-but-not-execution-tested.
 Only an observed undefined exception in every mode can count as a tested
 unsupported encoding. An additional deferred-encodings.txt inventories scalar decoder-accepted
-but unverified opcodes and PACGA/MTE operations not covered by this batch.
+but unverified opcodes and PACGA not covered by this batch.
 The remaining non-integer families need dedicated
 bounded instruction/operand/control-flow templates in subsequent batches.
+
+## Memory batches
+
+`memory.py` selects individual corpus encodings, not only mnemonics. The
+registry in `descriptors.py` owns the native, QEMU, and three-mode CI matrix.
+The guarded data area straddles a real 4 KiB boundary. Cases vary effective
+offsets across byte, 16-byte and page boundaries, preserve base/SP and
+writeback, and seed extended W/X indices (including conflicting high W/X halves).
+Literal PCs and signed offsets remain unchanged in a padded, readable ELF.
+All data bytes, guard bytes, registers and flags are compared to an independent
+execution; a memory access that did nothing is not by itself a success.
+Explicit exclusive-store pairs compare matched, cleared, and different-page
+reservations. LSE includes every operation, size and acquire/release variant.
+Instructions whose register overlap makes writeback architecturally
+CONSTRAINED UNPREDICTABLE stay listed at their exact encodings. Unscheduled
+address forms likewise remain in the monotonic inventory, not counted as passes.
+
+The PR's `mem-pair`, `mem-lse`, and `mem-order` shards also run
+`memory-aux.py` in separate Linux processes. Results are in
+`memory-scenarios.tsv`: SIGSEGV signal/code/address at a private guard page,
+a matched/cleared/different-address exclusive sequence, two four-thread LSE
+histories (including every individual returned value), and tagged anonymous
+memory with nonzero allocation tags and unchanged adjacent granules. Each
+successful scenario is checked against deliberately corrupted measured data.
+A missing MTE HWCAP is explicitly unavailable, **not** a successful tagged
+memory run. The ordinary MTE instruction probes on a normal mapping cover a
+different condition. The same static Linux executable is used everywhere.
+These process-level scenarios do not assert which execution tier was installed;
+per-word JIT installation evidence is captured by the instruction probes.
+
+On Linux, use the reference and host-runner artifacts described above.
+For example, from a native `mem-lse` artifact and its unpacked QEMU/host
+receipts: `python3 -I -B tests/insn/memory-aux.py reference two-gear --root arm64-host-runner`.
+To add an ISA case, add its encoding and operand role to `memory.py`,
+delete only its matching backlog row and run the complete CI matrix.
+To add a system scenario, declare the independent value predicate and negative
+mutation in `memory-aux.py` alongside its fixture in `memory-system.c`.
+
