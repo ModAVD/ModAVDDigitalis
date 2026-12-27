@@ -431,6 +431,20 @@
       "description": "no events after removal",
       "expected": 0,
       "nr": 22
+    },
+    {
+      "syscall": "write",
+      "case": 3,
+      "description": "readback byte count",
+      "expected": 8,
+      "nr": 64
+    },
+    {
+      "syscall": "write",
+      "case": 4,
+      "description": "readback byte content",
+      "expected": "0x2167666564636261",
+      "nr": 64
     }
   ]
 }
