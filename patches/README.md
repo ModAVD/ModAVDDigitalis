@@ -100,6 +100,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0078-shadow-span`](0078-shadow-span.patch) | 成组检查连续页的执行权限，减少首次重建映射表时的重复读取。 | Scan adjacent executable page bits together while rebuilding memory mappings. |
 | [`0079-compact-exits`](0079-compact-exits.patch) | 在可达范围内使用短跳转，缩小间接分派和故障恢复代码。 | Shorten bounded local branches in indirect dispatch and fault recovery code. |
 | [`0080-benchmark-stop`](0080-benchmark-stop.patch) | 修正调用基准的停止位置，在预热和正式循环后校验寄存器。 | Keep the call benchmark stop distinct from its leaf and verify the iteration counts. |
+| [`0081-reuse-translation-tracking`](0081-reuse-translation-tracking.patch) | 每个分区直接记录第一段翻译中的代码，其他并发任务仍用有序表。 | Each shard tracks its first in-flight translation inline and uses the ordered map for concurrent work. |
 
 ## 更换代码和系统接口 / Replaced code and system interfaces
 
