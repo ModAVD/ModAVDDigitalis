@@ -80,8 +80,10 @@ jobs:
         with: {persist-credentials: false}
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           python3 -I -B tests/insn/test-harness.py
+          aarch64-linux-gnu-gcc -O2 -static -pthread -march=armv8.5-a+memtag tests/insn/memory-system.c -o "$RUNNER_TEMP/arm-memory-system"
+          python3 -I -B tests/insn/test-memory-system.py "$RUNNER_TEMP/arm-memory-system"
 
   component:
     needs: [scripts, insn-protocol]
@@ -327,11 +329,17 @@ jobs:
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           while IFS= read -r cat; do
             mkdir -p "refs/$cat" "results/$cat"
-            tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/manifest.json
-            case "$cat" in
-              mem-pair|mem-lse|mem-order)
-                tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/aux-native.json reference/aux-qemu.json ;;
-            esac
+            archive="answers/insn-answers-$cat/answers.tar.gz"
+            if [[ -f "$archive" ]]; then
+              # Keep all surviving records even if a different category or
+              # one auxiliary child failed. summary.py fails on omissions.
+              members=$(tar tzf "$archive") || members=''
+              for name in manifest.json aux-native.json aux-qemu.json; do
+                if grep -Fxq "reference/$name" <<< "$members"; then
+                  tar xzf "$archive" -C "refs/$cat" --strip-components=1 "reference/$name"
+                fi
+              done
+            fi
             for mode in interpret-only lite-translate-or-interpret two-gear; do
               f="shards/insn-results-$cat-$mode/$mode.json"
               if [[ -f "$f" ]]; then cp "$f" "results/$cat/$mode.json"; fi
@@ -351,6 +359,7 @@ jobs:
             native-defined-guest-undefined.tsv
             errors.json
             memory-scenarios.tsv
+            memory-operand-constraints.tsv
             tests/insn/not-yet-tested.txt
             results/
           if-no-files-found: error

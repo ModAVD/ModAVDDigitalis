@@ -140,7 +140,7 @@ def adr(reg,label):
     return [f"adrp {reg},{label}",f"add {reg},{reg},:lo12:{label}"]
 
 
-def source(entries,heavy_only=frozenset()):
+def source(entries,heavy_only=frozenset(),literal_pattern=None):
     # All control metadata lives in ordinary fixed objects. No tested stack
     # address is dereferenced. TPIDR_EL0 is used solely as an X30 scratch slot
     # after leaving the instruction region, then restored before service I/O.
@@ -225,14 +225,17 @@ def source(entries,heavy_only=frozenset()):
     # the entire signed imm19:00 range inside our read-only executable segment,
     # even for the first/last probe. No candidate word is rewritten.
     literal=any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries)
-    if literal: out += [".balign 16",".space 1048576"]
+    if literal:
+        if literal_pattern is None: raise ValueError("missing address-specific literal payload")
+        lit=json.dumps(str(literal_pattern.resolve()))
+        out += [".balign 16",f".incbin {lit},0,1048576"]
     out += sites
-    if literal: out += [".balign 16",".space 1048592"]
+    if literal: out += [".balign 16",f".incbin {lit},1048576,1048592"]
     out += [".section .rodata",".balign 8","entry_table:"]
     out += [f".quad entry_{ix}" for ix in range(len(entries))]
     out += ['warm_byte: .ascii "W"',".data",".byte 0",".bss",".balign 16","header: .skip 24","meta: .skip 32",
             "original_tls: .skip 8",".balign 16",f"state: .skip {RECORD}",
-            ".balign 4096",".skip 3952",f"data_arena: .skip {LAYOUT.size-start}",
+            ".balign 65536",".skip 65392",f"data_arena: .skip {LAYOUT.size-start}",
             ".balign 4096",".skip 4096","exclusive_other: .skip 32",f"seed_buf: .skip {RECORD*MAX_CASES}",
             ".balign 4096",".skip 8192","safe_stack:",'.section .note.GNU-stack,"",%progbits']
     return "\n".join(out)+"\n"
@@ -255,15 +258,24 @@ def build(args):
     manifest={"category":args.category,"seed":args.seed,"weekly":args.weekly,
               "corpus":len(rows),"pending":len(pending),"corpus_tested":len(original),
               "corpus_sha256":hashlib.sha256(args.corpus.read_bytes()).hexdigest(),"chunks":[]}
+    literal_pattern=None
+    if any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries):
+        literal_pattern=args.output/"literal-payload.bin"
+        # Unique nonzero-ish dwords at every offset, so a nearby or wrongly
+        # sign-extended literal address does not silently load the same zeros.
+        literal_pattern.write_bytes(b"".join(struct.pack("<I",(i*65537+0x9e3779b9)&0xffffffff)
+                                             for i in range((2*1048576+16)//4)))
     for lo in range(0,len(entries),128):
         chunk=entries[lo:lo+128]; elf=args.output/f"probe-{lo//128:03d}"
         src=elf.with_suffix(".S"); obj=elf.with_suffix(".o")
-        src.write_text(source(chunk,heavy_only))
+        src.write_text(source(chunk,heavy_only,literal_pattern))
         subprocess.run(["as","-o",obj,src],check=True)
         subprocess.run(["ld","-static","-o",elf,obj],check=True)
         syms=subprocess.check_output(["nm","-n",elf],text=True)
         addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(data_arena|safe_stack|probe_\d+|hot_\d+)$",syms,re.M)}
-        asm=subprocess.check_output(["objdump","-d",elf],text=True)
+        pcs=[addr for name,addr in addresses.items() if name.startswith("probe_")]
+        asm=subprocess.check_output(["objdump","-d","--start-address="+str(min(pcs)-4),
+                                     "--stop-address="+str(max(pcs)+8),elf],text=True)
         dis={int(m[1]):m[2].strip() for m in re.finditer(
               r"^\s*[0-9a-f]+ <probe_(\d+)>:\n\s*[0-9a-f]+:\s+[0-9a-f]+\s+([^\n]+)",asm,re.M)}
         if len(dis)!=len(chunk): raise ValueError(f"probe site missing: {elf}")
@@ -273,6 +285,7 @@ def build(args):
              "index":ix,"form":selected[w].name,"original":w in original}
             for ix,(k,w,c) in enumerate(chunk)]})
         src.unlink();obj.unlink()
+    if literal_pattern is not None: literal_pattern.unlink()
     if not entries: raise ValueError("empty category")
     (args.output/"manifest.json").write_text(json.dumps(manifest,indent=2))
 

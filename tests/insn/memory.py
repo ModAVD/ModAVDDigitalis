@@ -29,6 +29,7 @@ def sx(n,bits):
 
 def form(n,mn):
     if RCPC_UNSCALED.fullmatch(mn): return Form(mn,"mem-offset")
+    if mn in ("ldraa","ldrab"): return Form(mn,"mem-index")
     if mn in TAGMEM|TAGPTR: return Form(mn,"mem-order")
     if mn in BARRIERS: return Form(mn,"mem-order")
     if ORDER.fullmatch(mn): return Form(mn,"mem-order")
@@ -50,6 +51,7 @@ def restricted(n,f):
     rn,rt,rt2,rs=(n>>5&31,n&31,n>>10&31,n>>16&31)
     if RCPC_UNSCALED.fullmatch(f.name) and rn==31 and sx(n>>12&511,9)%access_width(n,f.name):
         return "SP-aligned-base-with-misaligned-atomic-needs-isolated-fault-oracle"
+    if f.name in ("ldraa","ldrab") and n>>11&1 and rn==rt!=31: return "WBOVERLAP"
     if f.name=="stgp" and n>>23&3 in (1,3) and rn!=31 and rn in (rt,rt2): return "WBOVERLAP"
     if f.name in TAGMEM-{"stgp","ldg"} and n>>10&3 in (1,3) and rn==rt!=31: return "WBOVERLAP"
     if f.name in PAIR:
@@ -119,6 +121,22 @@ def entries(selected,category):
         # A standalone exclusive store is a *failure* case, deliberately
         # clearing the monitor before each query (never inherit a warmup).
         chain={"before":["clrex"]} if f.category=="mem-exclusive" else False
+        if f.name in ("ldraa","ldrab"):
+            # Use only valid addresses signed by this process through the ISA.
+            # When the original base is unchanged, verify it again with the
+            # matching AUT instruction so process-specific PAC bits are not
+            # compared across unrelated native, QEMU, and guest processes.
+            rn=n>>5&31; rt=n&31; suffix="a" if f.name=="ldraa" else "b"
+            r=rn if rn!=31 else next(i for i in range(8,29) if i!=rt)
+            pre=[".arch armv8.3-a"]+([f"mov x{r},sp"] if rn==31 else [])
+            pre+=[f"pacdz{suffix} x{r}"]
+            if rn==31: pre += [f"mov sp,x{r}",f"mov x{r},xzr"]
+            post=[]
+            if not (n>>11&1) and (rt!=rn or rn==31):
+                if rn==31: post += [f"mov x{r},sp"]
+                post += [f"autdz{suffix} x{r}"]
+                if rn==31: post += [f"mov sp,x{r}",f"mov x{r},xzr"]
+            chain={"before":pre,"after":[".arch armv8.3-a",*post],"setup_may_sigill":True}
         yield word,word,chain
         if f.name.startswith("st") and f.category=="mem-exclusive":
             rn=n>>5&31; b="sp" if rn==31 else f"x{rn}"
@@ -148,7 +166,7 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
     n=int(entry["word"],16); mn=entry["form"]
     f=form(n,mn); rn=n>>5&31; rm=n>>16&31
     arena=symbols["data_arena"]+16
-    if arena%4096!=3968: raise ValueError(f"unverified cross-page arena address: {arena:#x}")
+    if arena%65536!=65408: raise ValueError(f"unverified cross-page arena address: {arena:#x}")
     memoff=layout["memory"]; out=[]
     atomic=f.category in ("mem-exclusive","mem-lse","mem-order") and mn not in BARRIERS|TAGMEM|TAGPTR
     simd=bool(n>>26&1)
@@ -194,7 +212,9 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
                 align=span
                 pos=pos//align*align
             disp=0; shared=False
-            if RCPC_UNSCALED.fullmatch(mn):
+            if mn in ("ldraa","ldrab"):
+                disp=sx(((n>>22&1)<<9)|(n>>12&511),10)*8
+            elif RCPC_UNSCALED.fullmatch(mn):
                 width=access_width(n,mn);span=width;pos=pos//width*width
                 disp=sx(n>>12&511,9)
             elif mn in TAGMEM:

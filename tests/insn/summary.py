@@ -21,6 +21,14 @@ def main():
     if not set(corpus)<=support.keys() or not set(selected)<=support.keys():
         errors.append("missing per-word support inventory")
     pending=oracle.read_corpus(oracle.HERE/"not-yet-tested.txt",allow_empty=True)
+    memory_excluded=["encoding\tmnemonic\toperand_constraint\tstatus"]
+    mem=next((m for m in descriptors.MODULES if m.__name__=="memory"),None)
+    if mem:
+        for w,mn in pending.items():
+            n=int(w,16); f=mem.form(n,mn)
+            if f and (why:=mem.restricted(n,f)):
+                memory_excluded.append(f"{w}\t{mn}\t{why}\tuncertain-operand-only; not a value pass")
+    Path("memory-operand-constraints.tsv").write_text("\n".join(memory_excluded)+"\n")
     by_key={}
     mode_totals={}
     heavy_only_full=sum(defined and heavy and not lite for defined,lite,heavy in support.values())
@@ -28,7 +36,11 @@ def main():
     undefined_confirmations=[]
     native_defined_guest_undefined=[]
     for category in descriptors.CATEGORIES:
-        manifest=json.loads((a.refs/category/"manifest.json").read_text())
+        manifest_path=a.refs/category/"manifest.json"
+        if not manifest_path.is_file():
+            errors.append(category+": missing reference manifest; other categories still summarized")
+            continue
+        manifest=json.loads(manifest_path.read_text())
         entries={e["key"]:e for c in manifest["chunks"] for e in c["entries"]}
         # Check planned inventory against an independent reconstruction.
         expected={k for k,_,_ in descriptors.entries(selected,category)}
@@ -46,7 +58,7 @@ def main():
             for key,entry in got.items():
                 by_key.setdefault(key,{})[mode]=entry
                 if mode=="two-gear":
-                    defined,lite,heavy=support[entry["word"]]
+                    defined,lite,heavy=support.get(entry["word"],(False,False,False))
                     if defined and heavy and not lite:
                         if entry["expected_tier"]!="heavy" or not entry.get("heavy_before") or not entry.get("tier_after"):
                             errors.append(f"{key}: heavy-only test missing heavy evidence")

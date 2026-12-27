@@ -46,8 +46,10 @@ with tempfile.TemporaryDirectory() as tmp:
     # A store changing memory must have a positive, independent value check
     # before the full matrices run. This catches addressing/canary fixture
     # mistakes even when both higher-level comparators consume the same blob.
-    for word,mn in (("f9000020","str"),("f9400020","ldr"),("f8626820","ldr"),("f8408c20","ldr")):
-        entries=[(word,word,False)]
+    for word,mn in (("f9000020","str"),("f9400020","ldr"),("f8626820","ldr"),("f8408c20","ldr"),
+                    ("f8200420","ldraa"),("f8a08c20","ldrab")):
+        form=memory.form(int(word,16),mn)
+        entries=list(memory.entries({word:form},form.category))
         (path/"p.S").write_text(oracle.source(entries))
         subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
         subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
@@ -65,8 +67,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 reg=lambda i: int.from_bytes(row[oracle.LAYOUT[f"X{i}"]:oracle.LAYOUT[f"X{i}"]+8],"little")
                 addr=reg(1)
                 if word=="f8626820": addr=(addr+reg(2))&oracle.MASK
-                if word=="f8408c20":
-                    addr+=8
+                if word in ("f8408c20","f8a08c20"):
+                    addr+=8 if word=="f8408c20" else 64
                     o=oracle.LAYOUT["X1"]; row[o:o+8]=addr.to_bytes(8,"little")
                 off=oracle.LAYOUT["pre_guard"]+addr-syms["data_arena"]; dest=oracle.LAYOUT["X0"]
                 if not oracle.LAYOUT["memory"]<=off<=oracle.LAYOUT["post_guard"]-8: raise ValueError(word)
@@ -78,4 +80,33 @@ with tempfile.TemporaryDirectory() as tmp:
                 raise ValueError(f"{word}: wrong memory value / guard / effective address / writeback")
         finally: worker.stop()
     print("Validated scaled, register, pre-indexed, unaligned and cross-page values.")
+
+    # A zero-filled read-only pad would let an always-zero literal load pass.
+    # Check the value at the *exact* extreme signed location in the ELF image.
+    words=("58800000","587fffe0")
+    literal=path/"pattern.bin"
+    import struct
+    literal.write_bytes(b"".join(struct.pack("<I",(i*65537+0x9e3779b9)&0xffffffff)
+                                  for i in range((2*1048576+16)//4)))
+    (path/"p.S").write_text(oracle.source([(w,w,False) for w in words],literal_pattern=literal))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
+    subprocess.run(["aarch64-linux-gnu-objcopy","-O","binary","-j",".text",path/"probe",path/"text"],check=True)
+    syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
+          subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True).splitlines()
+          if ln.split()[-1] in ("safe_stack","data_arena","probe_0","probe_1","_start")}
+    code=(path/"text").read_bytes()
+    worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
+    try:
+        for i,w in enumerate(words):
+            sample=memory.seeds({"word":w,"form":"ldr"},54017,syms["safe_stack"],False,syms,oracle.LAYOUT)[0]
+            outside=syms[f"probe_{i}"]-syms["_start"]+(-1048576 if i==0 else 1048572)
+            result=bytearray(sample)
+            expected=code[outside:outside+8]
+            if len(expected)!=8 or expected==bytes(8): raise ValueError(f"{w}: vacuous literal check")
+            result[oracle.LAYOUT["X0"]:oracle.LAYOUT["X0"]+8]=expected
+            if worker.ask(i,[sample])!=bytes(result): raise ValueError(f"{w}: incorrect literal address/value")
+    finally: worker.stop()
+    print("Both signed literal endpoints returned their actual unique ELF payload.")
+
 

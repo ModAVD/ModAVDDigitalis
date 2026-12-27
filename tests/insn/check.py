@@ -268,7 +268,10 @@ def main():
                     code=worker.stop();worker=None
                 row["error"]=str(exc)
                 row["signal"]=code
-                if not defined and digitalis and code==-signal.SIGILL:
+                if (digitalis and code==-signal.SIGILL and isinstance(entry["chain"],dict)
+                        and entry["chain"].get("setup_may_sigill")):
+                    row["error"]="fixture setup or tested instruction raised SIGILL; no target attribution"
+                elif not defined and digitalis and code==-signal.SIGILL:
                     row["status"]="undefined-confirmed"
                     evidence_path=a.reference/"answers"/(key+".json")
                     if evidence_path.is_file():

@@ -88,10 +88,10 @@ bounded instruction/operand/control-flow templates in subsequent batches.
 
 `memory.py` selects individual corpus encodings, not only mnemonics. The
 registry in `descriptors.py` owns the native, QEMU, and three-mode CI matrix.
-The guarded data area straddles a real 4 KiB boundary. Cases vary effective
+The guarded data area straddles a 64 KiB boundary (also a boundary on 4 or 16 KiB Linux pages). Cases vary effective
 offsets across byte, 16-byte and page boundaries, preserve base/SP and
 writeback, and seed extended W/X indices (including conflicting high W/X halves).
-Literal PCs and signed offsets remain unchanged in a padded, readable ELF.
+Literal PCs and signed offsets remain unchanged in a padded ELF with address-specific data.
 All data bytes, guard bytes, registers and flags are compared to an independent
 execution; a memory access that did nothing is not by itself a success.
 Explicit exclusive-store pairs compare matched, cleared, and different-page
