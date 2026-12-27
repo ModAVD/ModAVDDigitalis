@@ -15,14 +15,17 @@ class Form:
 SINGLE=re.compile(r"(?:ldr|str|ldur|stur|ldtr|sttr)(?:b|h|sb|sh|sw)?|prfm|prfum")
 STRUCT=re.compile(r"(?:ld|st)[1-4]r?")
 ORDER=re.compile(r"ldar[bh]?|stlr[bh]?|ldlar[bh]?|stllr[bh]?|ldapr[bh]?")
-EXCL=re.compile(r"(?:ld|st)(?:a|l)?x(?:r[bh]?|p)")
+EXCL=re.compile(r"(?:ld|st)(?:a|l)?x(?:r[bh]?|p)|ld(?:a)?txr|st(?:l)?txr")
 LSE=re.compile(r"(?:(?:ld|st)(?:add|clr|eor|set|smax|smin|umax|umin)|swp)(?:a|l|al)?[bh]?")
-CAS=re.compile(r"cas(p?)(?:a|l|al)?[bh]?")
+CAS=re.compile(r"cas(p?)(?:a|l|al)?(?:[bht])?")
+LSE128={op+s for op in ("swpp","ldclrp","ldsetp") for s in ("","a","l","al")}
+LSUI_RMW=re.compile(r"ldt(?:add|clr)(?:a|l|al)?|swpt(?:a|l|al)?")
+LSUI_PAIR={"ldtp","ldtnp","sttp","sttnp"}
 BARRIERS={"dmb","dsb","isb","clrex"}
 TAGMEM={"ldg","stg","st2g","stzg","stz2g","stgp"}
 TAGPTR={"addg","subg","subp","subps","gmi","irg"}
 RCPC_UNSCALED=re.compile(r"(?:ldapur|stlur)(?:b|h|sb|sh|sw)?")
-PAIR={"ldp","ldpsw","ldnp","stp","stnp"}
+PAIR={"ldp","ldpsw","ldnp","stp","stnp"}|LSUI_PAIR
 
 def sx(n,bits):
     return (n^(1<<(bits-1)))-(1<<(bits-1))
@@ -30,11 +33,13 @@ def sx(n,bits):
 def form(n,mn):
     if RCPC_UNSCALED.fullmatch(mn): return Form(mn,"mem-offset")
     if mn in ("ldraa","ldrab"): return Form(mn,"mem-index")
+    if mn=="rprfm": return Form(mn,"mem-order")
     if mn in TAGMEM|TAGPTR: return Form(mn,"mem-order")
     if mn in BARRIERS: return Form(mn,"mem-order")
-    if ORDER.fullmatch(mn): return Form(mn,"mem-order")
+    if ORDER.fullmatch(mn) or mn=="stilp": return Form(mn,"mem-order")
     if EXCL.fullmatch(mn): return Form(mn,"mem-exclusive")
-    if LSE.fullmatch(mn) or CAS.fullmatch(mn): return Form(mn,"mem-lse")
+    if LSE.fullmatch(mn) or CAS.fullmatch(mn) or mn in LSE128 or LSUI_RMW.fullmatch(mn):
+        return Form(mn,"mem-lse")
     if STRUCT.fullmatch(mn): return Form(mn,"mem-structure")
     if mn in PAIR: return Form(mn,"mem-pair")
     if SINGLE.fullmatch(mn):
@@ -54,6 +59,8 @@ def restricted(n,f):
     if f.name in ("ldraa","ldrab") and n>>11&1 and rn==rt!=31: return "WBOVERLAP"
     if f.name=="stgp" and n>>23&3 in (1,3) and rn!=31 and rn in (rt,rt2): return "WBOVERLAP"
     if f.name in TAGMEM-{"stgp","ldg"} and n>>10&3 in (1,3) and rn==rt!=31: return "WBOVERLAP"
+    if f.name in LSE128 and rt==rs: return "LSE128OVERLAP"
+    if f.name=="stilp" and not n>>12&1 and rn!=31 and rn in (rt,rs): return "WBOVERLAP"
     if f.name in PAIR:
         wb=n>>23&3 in (1,3)
         if f.name.startswith("ld") and rt==rt2: return "LDPOVERLAP"
@@ -94,6 +101,18 @@ def synthetic():
                  (0xa9400820,"ldp"),(0x4c407020,"ld1"),(0xc85f7c20,"ldxr"),
                  (0xc8007c22,"stxr"),(0xd5033bbf,"dmb"),(0xf8e20023,"ldaddal")):
         yield w,mn
+    # The corpus happens to encode the same register twice for LDSETPAL
+    # (architecturally constrained). Exercise all twelve well-defined
+    # quadword operations/orderings with distinct Rt and Rt2 instead.
+    for opcode,mn in ((0x19208000,"swpp"),(0x19201000,"ldclrp"),(0x19203000,"ldsetp")):
+        for a in range(2):
+            for r in range(2):
+                yield opcode|(a<<23)|(r<<22)|(2<<16)|(1<<5)|3,mn+("a" if a else "")+("l" if r else "")
+    # All named shareability / access domains; reserved options are not
+    # silently substituted with SY. ISB uses its architecturally named SY.
+    for crm in (1,2,3,5,6,7,9,10,11,13,14,15):
+        for opcode,mn in ((0xd50330bf,"dmb"),(0xd503309f,"dsb")):
+            yield opcode|(crm<<8),mn
     for w,mn in ((0x9ac20020,"subp"),(0xbac20020,"subps"),(0x9ac21020,"irg"),(0x9ac21420,"gmi")):
         yield w,mn
 
@@ -137,7 +156,25 @@ def entries(selected,category):
                 post += [f"autdz{suffix} x{r}"]
                 if rn==31: post += [f"mov sp,x{r}",f"mov x{r},xzr"]
             chain={"before":pre,"after":[".arch armv8.3-a",*post],"setup_may_sigill":True}
+        if f.name=="rprfm":
+            b="sp" if (n>>5&31)==31 else f"x{n>>5&31}"
+            dest=next(k for k in range(24,30) if k not in (n>>5&31,n>>16&31))
+            chain={"after":[f"ldr x{dest},[{b}]"]}
         yield word,word,chain
+        # The dependent consuming instruction follows the probed word in the
+        # same basic block (not a second process/query). Verify every changed
+        # register, the arena and the canaries using the same fixed ELF.
+        consumers={
+            "b9400020":["eor x25,x25,x0"],                    # LDR W0
+            "f8408c20":["ldr x24,[x1]","eor x25,x24,x0"],    # writeback base
+            "a9400820":["add x25,x0,x2"],                     # LDP
+            "4c407020":["eor v25.16b,v25.16b,v0.16b"],        # structure result
+            "c85f7c20":["eor x25,x25,x0","clrex"],           # exclusive load
+            "f8e20023":["ldr x24,[x1]","eor x25,x24,x3"],    # LDADDAL old + new
+            "d5033bbf":["ldr x25,[x1]"],                     # after DMB ISH
+        }
+        if word in consumers:
+            yield word+"-consumer",word,{"after":consumers[word]}
         if f.name.startswith("st") and f.category=="mem-exclusive":
             rn=n>>5&31; b="sp" if rn==31 else f"x{rn}"
             pair=f.name.endswith("p"); z=n>>30
@@ -173,11 +210,14 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
     sz=n>>30; width=1<<sz
     pair=mn in PAIR
     if mn in ("prfm","prfum"): width=8
+    elif mn in LSUI_PAIR: width=16 if simd else 8
+    elif mn in LSE128: width=16
+    elif mn=="stilp" or LSUI_RMW.fullmatch(mn): width=4<<(n>>30&1)
     elif pair: width=(4<<sz) if simd else (4 if sz<=1 else 8)
     elif f.category=="mem-structure": width=16 if n>>30&1 else 8
     elif simd and sz==0 and n>>23&1: width=16
     if CAS.fullmatch(mn) and mn.startswith("casp"): width=4<<sz
-    span=2*width if pair or (atomic and (mn.endswith("xp") or mn.startswith("casp"))) else width
+    span=2*width if pair or mn=="stilp" or (atomic and (mn.endswith("xp") or mn.startswith("casp"))) else width
     if f.category=="mem-structure": span=64  # maximum 4 x 16; the entire area is captured
     literal=n&0x3b000000==0x18000000
     rng=random.Random(seed^n)
@@ -206,6 +246,12 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
             if rn!=31: put(f"X{rn}",(arena+64)|((i+1)<<56))
             if mn in ("subp","subps","gmi","irg") and rm!=31:
                 put(f"X{rm}",0xfffe if mn=="irg" else (arena+96)|((i+2)<<56))
+        elif mn=="rprfm":
+            if rn==rm and rn!=31: raise ValueError("range metadata aliases base; needs a separate fixture")
+            put("SP" if rn==31 else f"X{rn}",arena+64)
+            if rm!=31: put(f"X{rm}",8)  # one contiguous eight-byte range
+        elif entry.get("key")=="d5033bbf-consumer":
+            put("X1",arena+32)
         elif not literal and mn not in BARRIERS:
             basekey="SP" if rn==31 else f"X{rn}"
             if atomic:
@@ -214,6 +260,7 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
             disp=0; shared=False
             if mn in ("ldraa","ldrab"):
                 disp=sx(((n>>22&1)<<9)|(n>>12&511),10)*8
+            elif mn=="stilp": disp=0 if n>>12&1 else -2*width
             elif RCPC_UNSCALED.fullmatch(mn):
                 width=access_width(n,mn);span=width;pos=pos//width*width
                 disp=sx(n>>12&511,9)

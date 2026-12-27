@@ -9,12 +9,13 @@ import sys
 import time
 HERE=Path(__file__).resolve().parent
 CASES={"mem-pair":("fault-ld","fault-st","fault-cross"),
-       "mem-lse":("threads-add","threads-swap","exclusive"),"mem-order":("mte",)}
+       "mem-lse":("threads-add","threads-swap","exclusive"),"mem-order":("mte","ordering")}
 def validate(case,text):
     if case.startswith("fault-"):
         return text=="sig=11 code=2 boundary_offset=0 preceding=5c"
     if case.startswith("threads-"):
         return text=="threads=4 operations=16384 unique_chain=16385 final_invariant=1"
+    if case=="ordering": return text=="handoffs=4096 ordering_errors=0"
     if case=="exclusive":
         return text=="match=0 clear=1 other_page=1 first=77 second=23"
     if case=="mte":
@@ -50,7 +51,7 @@ def main():
                     raise ValueError(f"{case}: no independently computed reference")
                 # Mutate a field that each test actually measures. Never accept
                 # a negative based on exit status alone.
-                invalid=data.replace("offset=0","offset=1").replace("chain=16385","chain=16384").replace("other_page=1","other_page=0").replace("=3,5,5,7,7","=3,5,0,7,7")
+                invalid=data.replace("offset=0","offset=1").replace("chain=16385","chain=16384").replace("other_page=1","other_page=0").replace("ordering_errors=0","ordering_errors=1").replace("=3,5,5,7,7","=3,5,0,7,7")
                 if invalid==data or validate(case,invalid): raise ValueError("negative mutation not detected")
                 row["status"]="passed";row["negative"]="wrong field rejected"
             elif case=="mte" and r.returncode==77 and not qemu:

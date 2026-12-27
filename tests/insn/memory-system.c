@@ -9,6 +9,8 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdatomic.h>
+#include <sched.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -101,6 +103,38 @@ static int contention(int use_swap) {
     return 0;
 }
 
+enum { HANDOFFS=4096 };
+static _Atomic unsigned payload, published, acknowledged;
+static void wait_epoch(_Atomic unsigned *word, unsigned n) {
+    while(atomic_load_explicit(word,memory_order_relaxed)!=n) sched_yield();
+}
+static void *send_epochs(void *unused) {
+    (void)unused;
+    for(unsigned n=1;n<=HANDOFFS;n++){
+        wait_epoch(&acknowledged,n-1);
+        __asm__ volatile("dmb ish":::"memory");
+        atomic_store_explicit(&payload,n^0x5aa5U,memory_order_relaxed);
+        __asm__ volatile("dmb ishst":::"memory");
+        atomic_store_explicit(&published,n,memory_order_relaxed);
+    }
+    return NULL;
+}
+static int ordering(void) {
+    pthread_t writer;
+    if(pthread_create(&writer,NULL,send_epochs,NULL)) return 26;
+    unsigned wrong=0;
+    for(unsigned n=1;n<=HANDOFFS;n++){
+        wait_epoch(&published,n);
+        __asm__ volatile("dmb ishld":::"memory");
+        wrong+=atomic_load_explicit(&payload,memory_order_relaxed)!=(n^0x5aa5U);
+        __asm__ volatile("dmb ish":::"memory");
+        atomic_store_explicit(&acknowledged,n,memory_order_relaxed);
+    }
+    if(pthread_join(writer,NULL)) return 27;
+    printf("handoffs=%d ordering_errors=%u\n",HANDOFFS,wrong);
+    return wrong ? 28:0;
+}
+
 static int exclusive(void) {
     size_t ps=(size_t)sysconf(_SC_PAGESIZE);
     volatile uint64_t *a=mmap(NULL,2*ps,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -175,6 +209,7 @@ int main(int argc,char **argv){
     if(!strcmp(argv[1],"fault-cross")) return fault("load-cross");
     if(!strcmp(argv[1],"threads-add")) return contention(0);
     if(!strcmp(argv[1],"threads-swap")) return contention(1);
+    if(!strcmp(argv[1],"ordering")) return ordering();
     if(!strcmp(argv[1],"exclusive")) return exclusive();
     if(!strcmp(argv[1],"mte")) return tagmem();
     return 2;

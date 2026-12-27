@@ -231,6 +231,13 @@ def main():
                     row["tier_after"]="no translated region; support receipt requires interpreter fallback"
                     if worker.evidence(entry["pc"],entry["hot_pc"]): raise ProbeError("unexpected translation for fallback case")
                 if digitalis:
+                    answer_meta=a.reference/"answers"/(key+".json")
+                    if answer_meta.is_file():
+                        oracle_source=json.loads(answer_meta.read_text())["source"]
+                        if oracle_source=="native-and-pinned-qemu-sigill":
+                            row["status"]="reference-unavailable"; row["source"]=oracle_source
+                            row["error"]="guest ran; neither ARM nor pinned QEMU returned a value; not passed"
+                            continue
                     ref=(a.reference/"answers"/(key+".z")).read_bytes()
                     expected=zlib.decompress(ref)
                     if a.negative=="wrong-value":
@@ -277,12 +284,26 @@ def main():
                     if evidence_path.is_file():
                         answer=json.loads(evidence_path.read_text())
                         row["source"]=answer["source"]
-                        row["reference_supported"]=answer["source"]=="native+qemu"
+                        row["reference_supported"]=answer["source"] in ("native+qemu","native-only-qemu-sigill")
                     else:
                         row["status"]="failed"; row["error"]="undefined without a reference receipt"
+                elif qemu and code==-signal.SIGILL and native_rows[key].get("status")=="passed":
+                    # The real ARM host completed this exact word. A pinned
+                    # QEMU lacking an optional extension is not a value oracle
+                    # here. Never use this for disagreement, timeout or SEGV.
+                    nr=a.reference/"native"/(key+".z")
+                    payload=nr.read_bytes()
+                    if len(zlib.decompress(payload))!=len(blobs)*oracle.RECORD:
+                        raise ProbeError("truncated independent native reference")
+                    (ref_dir/(key+".z")).write_bytes(payload)
+                    (ref_dir/(key+".json")).write_text(json.dumps({"source":"native-only-qemu-sigill"}))
+                    row["status"]="reference-native-only";row["source"]="native-only-qemu-sigill"
                 elif qemu and not defined and code==-signal.SIGILL and native_rows[key].get("signal")==-signal.SIGILL:
                     row["status"]="undefined-confirmed"
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":"native+qemu-undefined"}))
+                elif qemu and defined and code==-signal.SIGILL and native_rows[key].get("signal")==-signal.SIGILL:
+                    row["status"]="reference-unavailable";row["source"]="native-and-pinned-qemu-sigill"
+                    (ref_dir/(key+".json")).write_text(json.dumps({"source":row["source"]}))
                 elif native and code==-signal.SIGILL:
                     row["status"]="native-unsupported"
                 print(f"{key} {entry['asm']} mode={a.mode} seed={meta['seed']} {row['status']}: {exc}; exit={code}\n"
@@ -303,7 +324,7 @@ def main():
     a.results.write_text(json.dumps({"mode":a.mode,"category":meta["category"],"seed":meta["seed"],
                         "elapsed":time.monotonic()-began,"rows":rows},indent=2))
     if a.negative: raise ValueError("negative control produced no expected rejection")
-    if any(v["status"]=="failed" or v["status"]=="unexpected-pass" for v in rows.values()):
+    if any(v["status"] in ("failed","unexpected-pass","reference-unavailable") for v in rows.values()):
         raise SystemExit(1)
 
 

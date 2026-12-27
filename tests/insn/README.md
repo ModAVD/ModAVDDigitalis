@@ -95,7 +95,7 @@ Literal PCs and signed offsets remain unchanged in a padded ELF with address-spe
 All data bytes, guard bytes, registers and flags are compared to an independent
 execution; a memory access that did nothing is not by itself a success.
 Explicit exclusive-store pairs compare matched, cleared, and different-page
-reservations. LSE includes every operation, size and acquire/release variant.
+reservations. Baseline LSE covers ADD/CLR/EOR/SET, signed/unsigned MIN/MAX, SWP and CAS for every width and acquire/release variant. Recent LSUI/LSE128 encodings run on the same owned user pages and on a pinned QEMU 11.1.4 Linux-user reference (the Debian amd64 package is checked by SHA-256; see `qemu-reference.sh`). Either native or QEMU must produce a value: a decoder-accepted word with two unsupported references fails explicitly rather than passing. Same-block consumers also use the loaded value, writeback base or result of an atomic operation.
 Instructions whose register overlap makes writeback architecturally
 CONSTRAINED UNPREDICTABLE stay listed at their exact encodings. Unscheduled
 address forms likewise remain in the monotonic inventory, not counted as passes.
