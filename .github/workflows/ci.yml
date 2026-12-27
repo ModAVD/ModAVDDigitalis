@@ -200,7 +200,7 @@ jobs:
   programs-reference:
     needs: component
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    timeout-minutes: 35
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -211,8 +211,6 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p reference/work
-          printf 'abcdefg!' > reference/work/fixture
-          chmod 0640 reference/work/fixture
           gcc -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector \
             -fno-pie -no-pie -static -nostdlib -Wl,-e,_start \
             tests/programs/syscalls.c tests/programs/start.S -o reference/probe
@@ -227,7 +225,7 @@ jobs:
           if [[ "$native_status" != 0 ]]; then
             echo "Native reference contains failures; downstream value and coverage gates will adjudicate them."
           fi
-          (cd reference && sha256sum probe work/fixture native/* native-report.json native-check-exit.txt > SHA256SUMS)
+          (cd reference && sha256sum probe native/* native-report.json native-check-exit.txt > SHA256SUMS)
           tar -czf programs-reference.tar.gz reference
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -239,7 +237,7 @@ jobs:
     name: Syscalls value comparison (${{ matrix.mode }})
     needs: [component, programs-reference]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions: {contents: read}
     strategy:
       fail-fast: false
@@ -264,13 +262,17 @@ jobs:
           tar xzf artifacts/programs-reference.tar.gz
           (cd arm64-host-runner && sha256sum --quiet -c SHA256SUMS)
           (cd reference && sha256sum --quiet -c SHA256SUMS)
+          if [[ "$MODE" == two-gear ]]; then
+            sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0700 /data/local/tmp
+          fi
           python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
             artifacts/programs-inventory.json reference/probe reference/work actual \
             --mode "$MODE" --runner tests/insn/run-guest.sh --root arm64-host-runner
           python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
             artifacts/programs-inventory.json reference/native actual \
             --mode "$MODE" --result result.json
-      - name: Negative control rejects an intentionally wrong expected value
+      - name: Negative control flips only the interpret-only result
+        if: matrix.mode == 'interpret-only'
         env:
           MODE: ${{ matrix.mode }}
         run: |
@@ -281,9 +283,9 @@ jobs:
             --mode "$MODE" --mutate > mutation.log 2>&1 || failure=$?
           cat mutation.log
           test "$failure" = 1
-          grep -Fx 'MISMATCH native __NR_openat/1 descriptor allocated: expected 2, actual 1' mutation.log
+          grep -Fx 'MISMATCH interpret-only openat/1: expected 1, actual 0' mutation.log
           echo "$failure" > mutation-status.txt
-          echo "Negative control: the same comparison gate exits 1 on an incorrect expectation."
+          echo "Negative control: the same comparison gate exits 1 for an incorrect interpret-only observed value."
       - name: Prove one failed guest process does not stop the remaining families
         if: matrix.mode == 'interpret-only'
         run: |
@@ -298,9 +300,8 @@ jobs:
             --mode interpret-only --result isolated-negative.json > isolated-negative.log 2>&1 || failure=$?
           cat isolated-negative.log
           test "$failure" = 1
-          grep -Fx 'MISMATCH interpret-only __NR_fstat: exit: expected 37, actual 116' isolated-negative.log
-          grep -F 'interpret-only: 12/13 syscall families value checked;' isolated-negative.log
-          echo "Negative control: fstat failed and all 12 other syscall families kept their value evidence."
+          grep -Fx 'MISMATCH interpret-only fstat: exit expected 37 actual 116' isolated-negative.log
+          python3 -I -B tests/programs/check.py isolation result.json isolated-negative.json fstat
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -350,6 +351,16 @@ jobs:
             git show "$BASE:tests/programs/not-yet-tested.txt" > previous-pending.txt
             previous=(--previous previous-pending.txt)
           fi
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
+             git cat-file -e "$BASE:tests/programs/features.txt" 2>/dev/null; then
+            git show "$BASE:tests/programs/features.txt" > previous-features.txt
+            previous+=(--previous-features previous-features.txt)
+          fi
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
+             git cat-file -e "$BASE:tests/programs/syscall-subitems.json" 2>/dev/null; then
+            git show "$BASE:tests/programs/syscall-subitems.json" > previous-catalog.json
+            previous+=(--previous-catalog previous-catalog.json)
+          fi
           rc=0
           python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
             artifacts/programs-inventory.json tests/programs/features.txt \
@@ -367,8 +378,8 @@ jobs:
             tests/programs/not-yet-tested.txt reports partial-coverage.md \
             --simulate-missing-group fstat > partial-coverage.log 2>&1 || failure=$?
           test "$failure" = 1
-          grep -Fx '| syscall/fstat | value checked | missing | value checked | value checked |' partial-coverage.md
-          grep -Fx '| syscall/openat | value checked | value checked | value checked | value checked |' partial-coverage.md
+          grep -F '| syscall/fstat/field-dev | value checked | not run |' partial-coverage.md
+          grep -Fx '| syscall/openat/descriptor-allocated | value checked | value checked | value checked | value checked |' partial-coverage.md
           echo "Negative control: missing fstat failed the gate and retained other observed results."
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

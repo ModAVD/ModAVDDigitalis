@@ -2,6 +2,7 @@
 /* A freestanding Linux/AArch64 ELF; no libc startup or host-native implementation. */
 #include <asm/unistd.h>
 #include <asm/stat.h>
+#include <asm/signal.h>
 #include <linux/eventpoll.h>
 #include <linux/fcntl.h>
 #include <stdint.h>
@@ -15,17 +16,18 @@
 #define MAGIC UINT64_C(0xbadc0ffee1eeab1e)
 #define EXIT_STATUS 37
 
-static long call(long nr, long a, long b, long c, long d, long e, long f) {
-    register long x0 __asm__("x0") = a;
-    register long x1 __asm__("x1") = b;
-    register long x2 __asm__("x2") = c;
-    register long x3 __asm__("x3") = d;
-    register long x4 __asm__("x4") = e;
-    register long x5 __asm__("x5") = f;
-    register long x8 __asm__("x8") = nr;
-    __asm__ volatile ("svc #0" : "+r"(x0) :
-                      "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory", "cc");
-    return x0;
+extern long call(long nr, long a, long b, long c, long d, long e, long f);
+
+static int warm_requested;
+static void warm_call(long nr, long a, long b, long c, long d, long e, long f) {
+    if (!warm_requested) return;
+    for (unsigned i = 0; i < 524288; ++i) call(nr, a, b, c, d, e, f);
+    char marker = 'W', reply = 0;
+    if (SYS(write, 1, &marker, 1, 0, 0, 0) != 1 ||
+        SYS(read, 0, &reply, 1, 0, 0, 0) != 1 || reply != 'K') {
+        SYS(exit_group, 119, 0, 0, 0, 0, 0);
+        __builtin_unreachable();
+    }
 }
 
 struct result {
@@ -94,8 +96,7 @@ static void close_fd(long fd) {
 }
 
 static long flags_of(long fd) {
-    long flags = SYS(fcntl, fd, F_GETFL, 0, 0, 0, 0);
-    return flags < 0 ? flags : (flags & (O_ACCMODE | O_NONBLOCK));
+    return SYS(fcntl, fd, F_GETFL, 0, 0, 0, 0);
 }
 
 static void prepare_event(void) {
@@ -103,14 +104,81 @@ static void prepare_event(void) {
     registration.data = UINT64_C(0x0123456789abcdef);
 }
 
+
+#define EXTRA(n, v) (1000 + __NR_##n * 10 + (v))
+#define BADPTR 1L
+#define LOCK_START INT64_C(0x100000005)
+#define LOCK_LEN 17L
+static struct flock lock_arg;
+static struct epoll_event array[4];
+static int other_pipe[2];
+static volatile unsigned handled;
+static struct sigaction action;
+static uint64_t blocked_mask, empty_mask, observed_mask;
+
+static void handler(int signum) {
+    if (signum == SIGUSR1) ++handled;
+}
+
+static void stat_fields(unsigned nr, const struct stat *p) {
+    record(nr, 20, p->st_dev); record(nr, 21, p->st_ino);
+    record(nr, 22, p->st_mode); record(nr, 23, p->st_nlink);
+    record(nr, 24, p->st_uid); record(nr, 25, p->st_gid);
+    record(nr, 26, p->st_rdev); record(nr, 27, p->st_size);
+    record(nr, 28, p->st_blksize); record(nr, 29, p->st_blocks);
+    record(nr, 30, p->st_atime); record(nr, 31, p->st_atime_nsec);
+    record(nr, 32, p->st_mtime); record(nr, 33, p->st_mtime_nsec);
+    record(nr, 34, p->st_ctime); record(nr, 35, p->st_ctime_nsec);
+}
+
+static long get_rw_file(void) {
+    long fd = SYS(openat, AT_FDCWD, "fixture", O_RDWR, 0, 0, 0);
+    if (fd < 0) finish(113);
+    return fd;
+}
+
+static void set_lock(short type, long start, long len) {
+    lock_arg.l_type = type;
+    lock_arg.l_whence = 0;
+    lock_arg.l_start = start;
+    lock_arg.l_len = len;
+    lock_arg.l_pid = 0;
+}
+
+static void fill_events(void) {
+    volatile unsigned char *p = (volatile unsigned char *)array;
+    for (unsigned i = 0; i < sizeof(array); ++i) p[i] = 0x5a;
+}
+
+static int sentinel(unsigned slot) {
+    const unsigned char *p = (const unsigned char *)&array[slot];
+    for (unsigned i = 0; i < sizeof(array[slot]); ++i)
+        if (p[i] != 0x5a) return 0;
+    return 1;
+}
+
+static void add_event(long ep, int fd, uint64_t value) {
+    registration.events = EPOLLIN;
+    registration.data = value;
+    if (SYS(epoll_ctl, ep, EPOLL_CTL_ADD, fd, &registration, 0, 0) != 0) finish(118);
+}
+
+static void flag_case(unsigned id, const char *path, long flags) {
+    long fd = SYS(openat, AT_FDCWD, path, flags, 0, 0, 0);
+    REC(fcntl, id, fd >= 0 ? 1 : fd);
+    REC(fcntl, id + 1, flags_of(fd));
+    if (fd >= 0) close_fd(fd);
+}
+
 /* One independent syscall family per invocation. Setup calls are not claimed
  * as additional coverage. The orchestrator preserves the other families if a
  * single one fails, including on signals, a timeout or a bad process exit. */
-void program_main(const char *arg) __attribute__((noreturn));
-void program_main(const char *arg) {
+void program_main(const char *arg, int warm) __attribute__((noreturn));
+void program_main(const char *arg, int warm) {
+    warm_requested = warm;
     unsigned nr = 0, digits = 0;
     for (; *arg; ++arg) {
-        if (*arg < '0' || *arg > '9' || ++digits > 3)
+        if (*arg < '0' || *arg > '9' || ++digits > 4)
             finish(116);
         nr = 10 * nr + (unsigned)(*arg - '0');
     }
@@ -130,6 +198,7 @@ void program_main(const char *arg) {
 
       case __NR_fcntl:
         fd = open_file();
+        warm_call(__NR_fcntl, fd, F_GETFL, 0, 0, 0, 0);
         REC(fcntl, 1, SYS(fcntl, fd, F_GETFD, 0, 0, 0, 0));
         REC(fcntl, 2, flags_of(fd));
         REC(fcntl, 3, SYS(fcntl, fd, F_SETFL, O_NONBLOCK, 0, 0, 0));
@@ -150,6 +219,7 @@ void program_main(const char *arg) {
 
       case __NR_fstat:
         fd = open_file();
+        warm_call(__NR_fstat, fd, (long)&st.value, 0, 0, 0, 0);
         st.before = st.after = guard_seed;
         REC(fstat, 1, SYS(fstat, fd, &st.value, 0, 0, 0, 0));
         REC(fstat, 2, st.value.st_mode);
@@ -157,6 +227,7 @@ void program_main(const char *arg) {
         REC(fstat, 4, st.value.st_nlink);
         REC(fstat, 5, st.value.st_ino != 0);
         REC(fstat, 6, st.before == MAGIC && st.after == MAGIC);
+        stat_fields(__NR_fstat, &st.value);
         REC(fstat, 7, SYS(fstat, -1, &st.value, 0, 0, 0, 0));
         close_fd(fd);
         break;
@@ -174,6 +245,7 @@ void program_main(const char *arg) {
             pathst.value.st_gid == st.value.st_gid && pathst.value.st_nlink == st.value.st_nlink);
         REC(newfstatat, 5, SYS(newfstatat, AT_FDCWD, "not-created", &pathst.value, 0, 0, 0));
         REC(newfstatat, 6, pathst.before == MAGIC && pathst.after == MAGIC);
+        stat_fields(__NR_newfstatat, &pathst.value);
         close_fd(fd);
         break;
 
@@ -198,12 +270,15 @@ void program_main(const char *arg) {
 
       case __NR_lseek:
         fd = open_file();
+        warm_call(__NR_lseek, fd, 0, 1, 0, 0, 0);
         REC(lseek, 1, SYS(lseek, fd, 3, 0, 0, 0, 0));
         REC(lseek, 2, SYS(lseek, fd, 0, 99, 0, 0, 0));
         close_fd(fd);
         break;
 
       case __NR_close:
+        warm_call(__NR_close, -1, 0, 0, 0, 0, 0);
+        REC(close, 6, SYS(close, -1, 0, 0, 0, 0, 0));
         fd = open_file();
         REC(close, 1, SYS(close, fd, 0, 0, 0, 0, 0));
         REC(close, 2, SYS(close, fd, 0, 0, 0, 0, 0));
@@ -276,6 +351,236 @@ void program_main(const char *arg) {
         REC(write, 4, little_value(data, sizeof(data)));
         close_fd(pipefds[0]);
         close_fd(pipefds[1]);
+        break;
+
+
+      case EXTRA(openat, 1):
+        rc = SYS(openat, AT_FDCWD, "link", O_RDONLY | O_NOFOLLOW, 0, 0, 0);
+        REC(openat, 10, rc >= 0 ? 1 : rc);
+        if (rc >= 0) close_fd(rc);
+        long oldmask = SYS(umask, 0, 0, 0, 0, 0, 0);
+        fd = SYS(openat, AT_FDCWD, "new-file", O_CREAT | O_EXCL | O_RDWR, 0642, 0, 0);
+        SYS(umask, oldmask, 0, 0, 0, 0, 0);
+        REC(openat, 11, fd >= 0 ? 1 : fd);
+        if (fd >= 0) {
+            SYS(fstat, fd, &st.value, 0, 0, 0, 0);
+            REC(openat, 12, st.value.st_mode);
+            REC(openat, 13, st.value.st_size);
+            close_fd(fd);
+        }
+        ep = SYS(openat, AT_FDCWD, "subdir", O_RDONLY | O_DIRECTORY, 0, 0, 0);
+        REC(openat, 14, ep >= 0 ? 1 : ep);
+        fd = SYS(openat, ep, "entry", O_RDONLY, 0, 0, 0);
+        REC(openat, 15, fd >= 0 ? 1 : fd);
+        REC(openat, 16, SYS(read, fd, data, sizeof(data), 0, 0, 0));
+        REC(openat, 17, little_value(data, sizeof(data)));
+        if (fd >= 0) close_fd(fd);
+        if (ep >= 0) close_fd(ep);
+        fd = SYS(openat, AT_FDCWD, "fixture", O_RDONLY | O_DIRECT, 0, 0, 0);
+        REC(openat, 18, fd >= 0 ? 1 : fd);
+        if (fd >= 0) close_fd(fd);
+        break;
+
+      case EXTRA(openat, 2):
+        REC(openat, 90, SYS(openat, AT_FDCWD, BADPTR, O_RDONLY, 0, 0, 0));
+        break;
+
+      case EXTRA(lseek, 1):
+        fd = open_file();
+        REC(lseek, 10, SYS(lseek, fd, LOCK_START, 0, 0, 0, 0));
+        REC(lseek, 11, SYS(lseek, fd, 7, 1, 0, 0, 0));
+        REC(lseek, 12, SYS(lseek, fd, -2, 2, 0, 0, 0));
+        REC(lseek, 13, SYS(lseek, fd, -1, 0, 0, 0, 0));
+        REC(lseek, 14, SYS(lseek, fd, 0, 2, 0, 0, 0));
+        close_fd(fd);
+        break;
+
+      case EXTRA(fstat, 1):
+        fd = SYS(openat, AT_FDCWD, "/dev/null", O_RDONLY, 0, 0, 0);
+        REC(fstat, 40, SYS(fstat, fd, &st.value, 0, 0, 0, 0));
+        REC(fstat, 41, st.value.st_rdev);
+        REC(fstat, 42, st.value.st_mode);
+        if (fd >= 0) close_fd(fd);
+        break;
+      case EXTRA(fstat, 2):
+        fd = open_file();
+        REC(fstat, 90, SYS(fstat, fd, BADPTR, 0, 0, 0, 0));
+        close_fd(fd);
+        break;
+
+      case EXTRA(newfstatat, 1):
+        REC(newfstatat, 40, SYS(newfstatat, AT_FDCWD, "/dev/null", &st.value, 0, 0, 0));
+        REC(newfstatat, 41, st.value.st_rdev);
+        REC(newfstatat, 42, st.value.st_mode);
+        break;
+      case EXTRA(newfstatat, 2):
+        REC(newfstatat, 90, SYS(newfstatat, AT_FDCWD, "fixture", BADPTR, 0, 0, 0));
+        break;
+      case EXTRA(newfstatat, 3):
+        REC(newfstatat, 91, SYS(newfstatat, AT_FDCWD, BADPTR, &st.value, 0, 0, 0));
+        break;
+
+      case EXTRA(pipe2, 1):
+        rc = SYS(pipe2, pipefds, O_DIRECT, 0, 0, 0, 0);
+        REC(pipe2, 10, rc);
+        if (rc == 0) { close_fd(pipefds[0]); close_fd(pipefds[1]); }
+        break;
+
+      case EXTRA(fcntl, 1):
+        flag_case(20, "fixture", O_RDONLY | O_DIRECT);
+        flag_case(22, "subdir", O_RDONLY | O_DIRECTORY);
+        flag_case(24, "fixture", O_RDONLY | O_NOFOLLOW);
+        flag_case(26, "fixture", O_RDONLY | O_LARGEFILE);
+        break;
+
+      case EXTRA(fcntl, 2):
+        fd = get_rw_file();
+        set_lock(F_WRLCK, LOCK_START, LOCK_LEN);
+        REC(fcntl, 40, SYS(fcntl, fd, F_GETLK, &lock_arg, 0, 0, 0));
+        REC(fcntl, 41, lock_arg.l_type); REC(fcntl, 42, lock_arg.l_whence);
+        REC(fcntl, 43, lock_arg.l_start); REC(fcntl, 44, lock_arg.l_len);
+        REC(fcntl, 45, lock_arg.l_pid);
+        set_lock(F_WRLCK, LOCK_START, LOCK_LEN);
+        REC(fcntl, 46, SYS(fcntl, fd, F_SETLK, &lock_arg, 0, 0, 0));
+        set_lock(F_WRLCK, LOCK_START + 64, LOCK_LEN);
+        REC(fcntl, 47, SYS(fcntl, fd, F_SETLK, &lock_arg, 0, 0, 0));
+        set_lock(F_WRLCK, LOCK_START + 64, LOCK_LEN);
+        REC(fcntl, 48, SYS(fcntl, fd, F_GETLK, &lock_arg, 0, 0, 0));
+        REC(fcntl, 49, lock_arg.l_type);
+        set_lock(F_UNLCK, LOCK_START + 64, LOCK_LEN);
+        REC(fcntl, 50, SYS(fcntl, fd, F_SETLK, &lock_arg, 0, 0, 0));
+        close_fd(fd);
+        break;
+
+      case EXTRA(fcntl, 3):
+        fd = get_rw_file();
+        set_lock(F_WRLCK, LOCK_START, LOCK_LEN);
+        REC(fcntl, 60, SYS(fcntl, fd, F_OFD_GETLK, &lock_arg, 0, 0, 0));
+        set_lock(F_WRLCK, LOCK_START + 64, LOCK_LEN);
+        REC(fcntl, 61, SYS(fcntl, fd, F_OFD_SETLK, &lock_arg, 0, 0, 0));
+        set_lock(F_WRLCK, LOCK_START + 128, LOCK_LEN);
+        REC(fcntl, 62, SYS(fcntl, fd, F_OFD_SETLKW, &lock_arg, 0, 0, 0));
+        set_lock(F_UNLCK, LOCK_START + 64, 128);
+        REC(fcntl, 63, SYS(fcntl, fd, F_OFD_SETLK, &lock_arg, 0, 0, 0));
+        close_fd(fd);
+        break;
+
+      case EXTRA(fcntl, 4):
+        fd = open_file();
+        ep = SYS(fcntl, fd, F_DUPFD_CLOEXEC, 50, 0, 0, 0);
+        REC(fcntl, 70, ep >= 50 ? 1 : ep);
+        REC(fcntl, 71, SYS(fcntl, ep, F_GETFD, 0, 0, 0, 0));
+        if (ep >= 0) close_fd(ep);
+        close_fd(fd);
+        open_pipe();
+        REC(fcntl, 72, SYS(fcntl, pipefds[0], F_GETPIPE_SZ, 0, 0, 0, 0));
+        REC(fcntl, 73, SYS(fcntl, pipefds[0], F_SETPIPE_SZ, 4096, 0, 0, 0));
+        REC(fcntl, 74, SYS(fcntl, pipefds[0], F_GETPIPE_SZ, 0, 0, 0, 0));
+        close_fd(pipefds[0]); close_fd(pipefds[1]);
+        break;
+      case EXTRA(fcntl, 5):
+        fd = open_file();
+        REC(fcntl, 90, SYS(fcntl, fd, F_GETLK, BADPTR, 0, 0, 0));
+        close_fd(fd);
+        break;
+      case EXTRA(fcntl, 6):
+        fd = get_rw_file();
+        REC(fcntl, 91, SYS(fcntl, fd, F_SETLK, BADPTR, 0, 0, 0));
+        close_fd(fd);
+        break;
+
+      case EXTRA(epoll_ctl, 1):
+        open_pipe(); ep = open_epoll();
+        add_event(ep, pipefds[0], UINT64_C(0x1111222233334444));
+        registration.events = EPOLLIN | EPOLLET;
+        registration.data = UINT64_C(0x5555666677778888);
+        REC(epoll_ctl, 10, SYS(epoll_ctl, ep, EPOLL_CTL_MOD, pipefds[0], &registration, 0, 0));
+        SYS(write, pipefds[1], payload, sizeof(payload), 0, 0, 0);
+        REC(epoll_ctl, 11, SYS(epoll_pwait, ep, &received.value, 1, 0, 0, 8));
+        REC(epoll_ctl, 12, received.value.events);
+        REC(epoll_ctl, 13, received.value.data);
+        close_fd(pipefds[0]); close_fd(pipefds[1]); close_fd(ep);
+        break;
+      case EXTRA(epoll_ctl, 2):
+        open_pipe(); ep = open_epoll();
+        REC(epoll_ctl, 90, SYS(epoll_ctl, ep, EPOLL_CTL_ADD, pipefds[0], BADPTR, 0, 0));
+        close_fd(pipefds[0]); close_fd(pipefds[1]); close_fd(ep);
+        break;
+
+      case EXTRA(epoll_pwait, 1):
+        open_pipe(); ep = open_epoll();
+        if (SYS(pipe2, other_pipe, O_NONBLOCK, 0, 0, 0, 0) != 0) finish(114);
+        add_event(ep, pipefds[0], UINT64_C(0x1111222233334444));
+        add_event(ep, other_pipe[0], UINT64_C(0x5555666677778888));
+        SYS(write, pipefds[1], payload, sizeof(payload), 0, 0, 0);
+        fill_events();
+        REC(epoll_pwait, 20, SYS(epoll_pwait, ep, array, 4, 0, 0, 8));
+        REC(epoll_pwait, 21, array[0].events);
+        REC(epoll_pwait, 22, array[0].data);
+        REC(epoll_pwait, 23, sentinel(1));
+        REC(epoll_pwait, 24, sentinel(2));
+        REC(epoll_pwait, 25, sentinel(3));
+        SYS(write, other_pipe[1], payload, sizeof(payload), 0, 0, 0);
+        fill_events();
+        REC(epoll_pwait, 26, SYS(epoll_pwait, ep, array, 4, 0, 0, 8));
+        REC(epoll_pwait, 27, array[0].events == EPOLLIN && array[1].events == EPOLLIN);
+        REC(epoll_pwait, 28, (array[0].data == UINT64_C(0x1111222233334444) &&
+                             array[1].data == UINT64_C(0x5555666677778888)) ||
+                            (array[1].data == UINT64_C(0x1111222233334444) &&
+                             array[0].data == UINT64_C(0x5555666677778888)));
+        REC(epoll_pwait, 29, sentinel(2));
+        REC(epoll_pwait, 30, sentinel(3));
+        close_fd(pipefds[0]); close_fd(pipefds[1]); close_fd(other_pipe[0]);
+        close_fd(other_pipe[1]); close_fd(ep);
+        break;
+
+      case EXTRA(epoll_pwait, 2):
+        ep = open_epoll();
+        action.sa_handler = handler;
+        if (SYS(rt_sigaction, SIGUSR1, &action, 0, 8, 0, 0) != 0) finish(120);
+        blocked_mask = UINT64_C(1) << (SIGUSR1 - 1);
+        if (SYS(rt_sigprocmask, SIG_BLOCK, &blocked_mask, 0, 8, 0, 0) != 0) finish(121);
+        if (SYS(kill, SYS(getpid, 0, 0, 0, 0, 0, 0), SIGUSR1, 0, 0, 0, 0) != 0) finish(122);
+        REC(epoll_pwait, 40, SYS(epoll_pwait, ep, array, 1, 0, &blocked_mask, 8));
+        REC(epoll_pwait, 41, handled);
+        SYS(rt_sigpending, &observed_mask, 8, 0, 0, 0, 0);
+        REC(epoll_pwait, 42, !!(observed_mask & blocked_mask));
+        REC(epoll_pwait, 43, SYS(epoll_pwait, ep, array, 1, 200, &empty_mask, 8));
+        REC(epoll_pwait, 44, handled);
+        SYS(rt_sigprocmask, SIG_BLOCK, 0, &observed_mask, 8, 0, 0);
+        REC(epoll_pwait, 45, !!(observed_mask & blocked_mask));
+        SYS(rt_sigpending, &observed_mask, 8, 0, 0, 0, 0);
+        REC(epoll_pwait, 46, !!(observed_mask & blocked_mask));
+        close_fd(ep);
+        break;
+
+      case EXTRA(epoll_pwait, 3):
+        open_pipe(); ep = open_epoll();
+        add_event(ep, pipefds[0], 1);
+        SYS(write, pipefds[1], payload, sizeof(payload), 0, 0, 0);
+        REC(epoll_pwait, 90, SYS(epoll_pwait, ep, BADPTR, 1, 0, 0, 8));
+        close_fd(pipefds[0]); close_fd(pipefds[1]); close_fd(ep);
+        break;
+      case EXTRA(epoll_pwait, 4):
+        ep = open_epoll();
+        REC(epoll_pwait, 91, SYS(epoll_pwait, ep, array, 1, 0, BADPTR, 8));
+        close_fd(ep);
+        break;
+      case EXTRA(epoll_pwait, 5):
+        ep = open_epoll();
+        REC(epoll_pwait, 92, SYS(epoll_pwait, ep, array, 1, 0, &empty_mask, 1));
+        close_fd(ep);
+        break;
+
+      case EXTRA(read, 1):
+        fd = open_file();
+        REC(read, 90, SYS(read, fd, BADPTR, 1, 0, 0, 0));
+        close_fd(fd);
+        break;
+      case EXTRA(write, 1):
+        open_pipe();
+        REC(write, 90, SYS(write, pipefds[1], BADPTR, 1, 0, 0, 0));
+        close_fd(pipefds[0]); close_fd(pipefds[1]);
         break;
 
       case __NR_exit_group:

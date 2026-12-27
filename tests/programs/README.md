@@ -80,3 +80,32 @@ canaries. CI logs program headers. The zero-filesz loader behavior remains a
 named pending program test, not an accepted syscall mismatch. Reproduce the
 original ELF from the first PR head with its original compile command.
 The interpret-only job also runs an isolated negative control with an invalid argument for fstat only; the exit checker must fail that family while preserving all 12 other families and their checked values.
+
+## First-batch revision
+
+Coverage is indexed by exact command, flag and structured output field in
+syscall-subitems.json. A parent is not fully measured while any declared child
+remains pending. The table separately lists explicit ENOSYS stubs, supported
+not-run cases, exact known-wrong results, and correct observations. A known
+failure names the case/mode and exact expected and actual value (or exact
+exit status when that isolated pointer probe terminates before returning).
+An unexpected observed value or unexpected pass remains a failure.
+
+Each invocation uses an independent temporary fixture. stat timestamps are
+set before execution and os.stat on the *same* runner provides all defined
+fields, including seconds/nanoseconds, device/inode/UID/GID, blocks and
+/dev/null rdev. Native Python fcntl gives the exact ARM status flags; no
+F_GETFL bit is masked in the probe. For lock conflict checks the runner owns
+a real external byte-range lock and records its PID. Pipe sizing uses
+independent local fcntl results on each runner. The transcript keeps actual
+field values rather than comparing absolute identities between machines.
+
+Representative lseek (direct), fstat (structure), fcntl (flags), and close
+(error) groups warm the same SVC site later used for measurement. In two-gear
+the guest waits at the barrier until the host profiling map proves an
+installed heavy region covers that site's address. A missing proof fails;
+other two-gear results are explicitly not heavy-verified. Both sides record
+uname -r. The negative control flips only an interpret-only actual value
+and verifies the mode-specific mismatch. Failure isolation retains other
+groups, including exact known-wrong statuses, while rejecting the failed case.
+

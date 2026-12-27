@@ -1,0 +1,1 @@
+# case mode expected actual reason (only exact, CI-observed mismatches; no exemptions yet)

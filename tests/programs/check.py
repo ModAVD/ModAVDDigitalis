@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Strict guest syscall transcript and coverage gate; no emulator result is an oracle."""
+"""Independent ARM64 syscall observations, subitem coverage, exact known failures."""
 import argparse
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import select
 import shlex
 import struct
 import subprocess
 import sys
+import tempfile
+import time
 
 MODES = ("interpret-only", "lite-translate-or-interpret", "two-gear")
-
-
-class Mismatch(Exception):
-    """The program ran, but a value or exit status does not match."""
+HERE = Path(__file__).resolve().parent
+LOCK_START = 0x100000005
 
 
 def digest(path):
@@ -35,349 +38,573 @@ def inventory(header, output):
     cases = list(re.finditer(r"(?m)^\s*case\s+(\d+):[ \t]*//[ \t]*__NR_(\w+)[ \t]*$", text))
     if not cases:
         raise ValueError(f"No syscall cases in {header}")
+    # These two custom wrappers currently return ENOSYS unconditionally. Verify
+    # their actual pinned+patched bodies, not just the wrapper's switch entry.
+    stubs = {"execveat": "syscall_emulation.cc", "epoll_pwait2": "epoll_emulation.cc"}
+    unimplemented = set()
+    for name, file in stubs.items():
+        src = header.with_name(file).read_text()
+        body = re.search(rf"RunGuestSyscall___NR_{name}\([^{{]*\)\s*\{{([^{{}}]*)\}}", src)
+        if body and "errno = ENOSYS;" in body[1] and "return -1;" in body[1] and not re.search(
+                r"\breturn (?:syscall|[A-Za-z_]\w*)\(", body[1]):
+            unimplemented.add(name)
     rows = []
     for pos, case in enumerate(cases):
         nr, name = int(case[1]), case[2]
         stop = cases[pos + 1].start() if pos + 1 < len(cases) else text.index("default:", case.end())
         block = text[case.end():stop]
         unsupported = f'TRACE("unsupported syscall __NR_{name}");' in block
-        if unsupported:
-            if "errno = ENOSYS;" not in block or "return -1;" not in block:
-                raise ValueError(f"Unrecognized unsupported branch: {name}")
-        elif not re.search(r"\breturn (?:syscall|RunGuestSyscall___NR_\w+)\(", block):
+        if unsupported and ("errno = ENOSYS;" not in block or "return -1;" not in block):
+            raise ValueError(f"Unrecognized unsupported branch: {name}")
+        if not unsupported and not re.search(r"\breturn (?:syscall|RunGuestSyscall___NR_\w+)\(", block):
             raise ValueError(f"Unrecognized forwarding branch: {name}")
-        rows.append({"nr": nr, "name": name, "supported": not unsupported})
+        status = "unimplemented" if name in unimplemented else "unsupported" if unsupported else "supported"
+        rows.append({"nr": nr, "name": name, "status": status})
     if len({r["nr"] for r in rows}) != len(rows) or len({r["name"] for r in rows}) != len(rows):
         raise ValueError("Duplicate syscall name or number")
     write_json(output, sorted(rows, key=lambda row: row["nr"]))
     print(f"Generated syscall inventory: {len(rows)} entries; "
-          f"{sum(row['supported'] for row in rows)} forwarded or custom, "
-          f"{sum(not row['supported'] for row in rows)} explicit ENOSYS branches")
-
-
-def expect_spec(spec_path, inventory_path):
-    spec = read_json(spec_path)
-    syscalls = {r["name"]: r for r in read_json(inventory_path)}
-    records = {}
-    for row in spec["records"]:
-        key = (row["nr"], row["case"])
-        name = row["syscall"]
-        entry = syscalls.get(name)
-        if key in records or not entry or not entry["supported"] or entry["nr"] != key[0]:
-            raise ValueError(f"Invalid or duplicate expected record: {row}")
-        value = row["expected"]
-        value = int(value, 0) if isinstance(value, str) else value
-        if type(value) is not int:
-            raise ValueError(f"Not an integer expectation: {row}")
-        records[key] = dict(row, expected=value)
-    ex = spec["exit"]
-    if syscalls.get(ex["syscall"]) != {
-        "name": ex["syscall"], "nr": ex["nr"], "supported": True
-    } or not 1 <= ex["expected"] <= 125:
-        raise ValueError(f"Invalid nonzero exit expectation: {ex}")
-    if not records:
-        raise ValueError("No value checks")
-    return records, ex, syscalls
-
-
-def groups_for(records, ex):
-    groups = {row["syscall"]: row["nr"] for row in records.values()}
-    groups[ex["syscall"]] = ex["nr"]
-    return dict(sorted(groups.items()))
-
-
-def run_groups(args):
-    records, ex, _ = expect_spec(args.spec, args.inventory)
-    groups = groups_for(records, ex)
-    args.output.mkdir(parents=True, exist_ok=False)
-    if args.mode == "native":
-        prefix = []
-    else:
-        if not args.runner or not args.root:
-            raise ValueError("Translated execution needs --runner and --root")
-        prefix = ["bash", str(args.runner.resolve()), args.mode, str(args.root.resolve())]
-    if args.simulate_failure_group and args.simulate_failure_group not in groups:
-        raise ValueError(f"unknown negative-control group {args.simulate_failure_group}")
-    index = {}
-    for name, nr in groups.items():
-        argument = "not-a-number" if name == args.simulate_failure_group else str(nr)
-        cmd = prefix + [str(args.probe.resolve()), argument]
-        row = {"nr": nr, "returncode": None, "execution_error": None}
-        with (args.output / f"{nr}.bin").open("wb") as out, (args.output / f"{nr}.err").open("wb") as err:
-            try:
-                completed = subprocess.run(cmd, stdout=out, stderr=err, cwd=args.cwd,
-                                           timeout=args.timeout, check=False)
-                row["returncode"] = completed.returncode
-            except subprocess.TimeoutExpired:
-                row["execution_error"] = f"timeout after {args.timeout}s"
-            except OSError as exc:
-                row["execution_error"] = str(exc)
-        index[name] = row
-        reproduce = f"cd {shlex.quote(str(args.cwd.resolve()))} && {shlex.join(cmd)}"
-        print(f"{args.mode} __NR_{name}: {row}; reproduce: {reproduce}", flush=True)
-    # Even failures retain stdout/stderr and the execution index. The subsequent
-    # compare step adjudicates all families, not the process launcher.
-    write_json(args.output / "index.json", index)
-
-
-def transcript(path):
-    data = path.read_bytes()
-    values, errors = {}, []
-    if len(data) % 16:
-        errors.append(f"trailing {len(data) % 16} bytes in transcript")
-    # Keep every well-formed preceding observation if a later record was cut off.
-    for nr, case, val in struct.iter_unpack("<IIq", data[:len(data) // 16 * 16]):
-        key = (nr, case)
-        if key in values:
-            errors.append(f"duplicate transcript record {key}")
-        else:
-            values[key] = val
-    return values, errors
-
-
-def collect(directory, groups, records, ex, label):
-    index_errors = []
-    try:
-        index = read_json(directory / "index.json")
-        if type(index) is not dict:
-            raise ValueError("index is not a dictionary")
-        if set(index) != set(groups):
-            index_errors.append(f"{label}: missing/unexpected group index entries: "
-                                f"{sorted(set(index) ^ set(groups))}")
-    except (OSError, ValueError, TypeError) as error:
-        index = {}
-        index_errors.append(f"{label}: cannot read execution index: {error}")
-    report = {}
-    for name, nr in groups.items():
-        expected = {key: row for key, row in records.items() if row["syscall"] == name}
-        result = index.get(name)
-        errors = []
-        rc = None
-        if not isinstance(result, dict) or result.get("nr") != nr:
-            errors.append("missing or invalid execution record")
-        else:
-            rc = result.get("returncode")
-            if result.get("execution_error"):
-                errors.append(str(result["execution_error"]))
-            if rc != ex["expected"]:
-                errors.append(f"exit: expected {ex['expected']}, actual {rc}")
-        try:
-            values, malformed = transcript(directory / f"{nr}.bin")
-            errors.extend(malformed)
-        except (OSError, ValueError) as error:
-            values = {}
-            errors.append(f"missing/invalid transcript: {error}")
-        if expected.keys() != values.keys():
-            errors.append(f"missing records {sorted(expected.keys() - values.keys())}; "
-                          f"unexpected records {sorted(values.keys() - expected.keys())}")
-        for key, row in expected.items():
-            value = values.get(key)
-            if value != row["expected"]:
-                errors.append(f"{row['case']} {row['description']}: expected {row['expected']}, actual {value}")
-        report[name] = {
-            "exit": rc, "errors": errors,
-            "values": [{"nr": key[0], "case": key[1], "value": values.get(key)}
-                       for key in sorted(expected)],
-        }
-    return report, index_errors
-
-
-def compare(args):
-    records, ex, _ = expect_spec(args.spec, args.inventory)
-    if args.mutate:
-        first = next(iter(records.values()))
-        first["expected"] += 1
-    groups = groups_for(records, ex)
-    native, nerrors = collect(args.native, groups, records, ex, "native")
-    actual, aerrors = collect(args.actual, groups, records, ex, args.mode)
-    errors = nerrors + aerrors
-    result = {}
-    for name, nr in groups.items():
-        n, a = native[name], actual[name]
-        for label, item in (("native", n), (args.mode, a)):
-            for error in item["errors"]:
-                # Preserve the individual numeric case label on a value disagreement.
-                separator = "/" if error.split(" ", 1)[0].isdigit() else ": "
-                errors.append(f"{label} __NR_{name}{separator}{error}")
-        result[name] = {"nr": nr, "native": n, "actual": a}
-    native_index = args.native / "index.json"
-    report = {
-        "mode": args.mode, "spec_sha256": digest(args.spec),
-        "inventory_sha256": digest(args.inventory),
-        "native_index_sha256": digest(native_index) if native_index.is_file() else None,
-        "groups": result, "errors": errors,
-    }
-    if args.result:
-        write_json(args.result, report)
-    for error in errors:
-        print(f"MISMATCH {error}", file=sys.stderr)
-    checked = sum(not row["native"]["errors"] and not row["actual"]["errors"]
-                  for row in result.values())
-    print(f"{args.mode}: {checked}/{len(groups)} syscall families value checked; "
-          f"{len(records)} scheduled observations plus explicit exit_group; "
-          f"{len(errors)} mismatches; all families attempted")
-    if errors:
-        return 1
-    print(f"{args.mode}: {len(records)} observed values + exact process exit {ex['expected']} match native ARM")
-    return 0
+          + ", ".join(f"{sum(r['status']==s for r in rows)} {s}"
+                      for s in ("supported", "unsupported", "unimplemented")))
 
 
 def read_names(path):
-    lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
-    names = [line for line in lines if line and not line.startswith("#")]
+    names = [line.strip() for line in path.read_text().splitlines()
+             if line.strip() and not line.startswith("#")]
     if len(names) != len(set(names)):
         raise ValueError(f"Duplicate items in {path}")
     return set(names)
 
 
-def assess_side(side, expected, ex):
-    if not isinstance(side, dict):
-        return "missing", False
-    values = {}
+def expected_spec(spec_path, inventory_path):
+    spec = read_json(spec_path)
+    syscalls = {r["name"]: r for r in read_json(inventory_path)}
+    records, groups = {}, {}
+    catalog = read_json(HERE / "syscall-subitems.json")
+    catalog_items = set()
+    for name, items in catalog.items():
+        if name not in syscalls or syscalls[name]["status"] != "supported":
+            raise ValueError(f"Unexpected subitem parent {name}")
+        if not items or len(set(items)) != len(items) or any(
+                not s.startswith(f"syscall/{name}/") for s in items):
+            raise ValueError(f"Invalid syscall subitems for {name}")
+        catalog_items.update(items)
+    def group_for(row):
+        group = row["group"]
+        selector = row["selector"]
+        if not re.fullmatch(r"[a-z0-9_]+(?:-\d+)?", group):
+            raise ValueError(f"Invalid group name {group}")
+        old = groups.setdefault(group, {"selector": selector, "syscall": row["syscall"], "rows": []})
+        if old["selector"] != selector or old["syscall"] != row["syscall"]:
+            raise ValueError(f"Inconsistent selector {group}")
+        if not row["covers"] or not set(row["covers"]) <= catalog_items:
+            raise ValueError(f"Unregistered subitem {row}")
+        return old
+    for row in spec["records"]:
+        key = (row["nr"], row["case"])
+        ent = syscalls.get(row["syscall"])
+        if key in records or not ent or ent["status"] != "supported" or ent["nr"] != key[0]:
+            raise ValueError(f"Invalid or duplicate expected record: {row}")
+        val = row["expected"]
+        if isinstance(val, str): val = int(val, 0)
+        if not isinstance(val, (dict, int)):
+            raise ValueError(f"Invalid expected value: {row}")
+        row = dict(row, expected=val)
+        records[key] = row
+        group_for(row)["rows"].append(key)
+    ex = spec["exit"]
+    if syscalls[ex["syscall"]]["nr"] != ex["nr"] or not 1 <= ex["expected"] <= 125:
+        raise ValueError("Invalid explicit exit expectation")
+    group_for(ex)
+    if len({g["selector"] for g in groups.values()}) != len(groups):
+        raise ValueError("Duplicate selector")
+    if set(spec["heavy_groups"]) - groups.keys():
+        raise ValueError("Missing selected heavy groups")
+    return records, ex, syscalls, groups, catalog, set(spec["heavy_groups"])
+
+
+def known_failures(records):
+    known = {}
+    valid = {f"{r['syscall']}/{r['case']}" for r in records.values()}
+    for line in (HERE / "known-failures.txt").read_text().splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        name, mode, wanted, actual, reason = line.split(maxsplit=4)
+        if name not in valid or mode not in MODES or (name, mode) in known:
+            raise ValueError(f"Invalid/duplicate known failure {name} {mode}")
+        if not re.fullmatch(r"-?\d+", wanted) or not re.fullmatch(r"(?:exit:)?-?\d+", actual):
+            raise ValueError(f"Known failure must pin an exact numeric value/exit: {line}")
+        known[name, mode] = (wanted, actual, reason)
+    return known
+
+
+def stat_oracle(path):
+    st = os.stat(path)
+    fields = {k: getattr(st, "st_" + k) for k in
+              ("dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "blksize", "blocks")}
+    for name in ("atime", "mtime", "ctime"):
+        sec, nsec = divmod(getattr(st, "st_" + name + "_ns"), 10**9)
+        fields[f"{name}_sec"] = sec
+        fields[f"{name}_nsec"] = nsec
+    return {k: v - (1 << 64) if v >= (1 << 63) else v for k, v in fields.items()}
+
+
+def flag_baselines(work, group):
+    flags = {}
+    def get(label, path, bits, set_nonblock=False):
+        fd = os.open(path, bits)
+        try:
+            if set_nonblock: fcntl.fcntl(fd, fcntl.F_SETFL, os.O_NONBLOCK)
+            flags[label] = fcntl.fcntl(fd, fcntl.F_GETFL)
+        finally:
+            os.close(fd)
+    if group == "fcntl":
+        get("file-rdonly", work / "fixture", os.O_RDONLY)
+        get("file-nonblock", work / "fixture", os.O_RDONLY, True)
+        read, write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        try:
+            flags["pipe-read"] = fcntl.fcntl(read, fcntl.F_GETFL)
+            flags["pipe-write"] = fcntl.fcntl(write, fcntl.F_GETFL)
+        finally:
+            os.close(read); os.close(write)
+    elif group == "fcntl-1":
+        get("file-direct", work / "fixture", os.O_RDONLY | os.O_DIRECT)
+        get("directory", work / "subdir", os.O_RDONLY | os.O_DIRECTORY)
+        get("file-nofollow", work / "fixture", os.O_RDONLY | os.O_NOFOLLOW)
+        get("file-largefile", work / "fixture", os.O_RDONLY | 0o400000)
+    return flags
+
+
+def prepare(work, group, mode):
+    file = work / "fixture"
+    file.write_bytes(b"abcdefg!")
+    file.chmod(0o640)
+    os.utime(file, ns=(1600000000123456789, 1600000001987654321))
+    (work / "link").symlink_to("fixture")
+    (work / "subdir").mkdir()
+    (work / "subdir" / "entry").write_bytes(b"subfile!")
+    oracle = {"stat": {"fixture": stat_oracle(file), "devnull": stat_oracle("/dev/null")},
+              "values": {}, "flags": {}}
+    lock = None
+    if mode == "native":
+        oracle["flags"] = flag_baselines(work, group)
+    if group in ("fcntl-2", "fcntl-3"):
+        lock = os.open(file, os.O_RDWR | os.O_CLOEXEC)
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB, 17, LOCK_START, os.SEEK_SET)
+        oracle["values"]["lock-owner"] = os.getpid()
+    if group == "fcntl-4":
+        read, write = os.pipe2(os.O_NONBLOCK)
+        try:
+            oracle["values"]["pipe-size"] = fcntl.fcntl(read, fcntl.F_GETPIPE_SZ)
+            oracle["values"]["pipe-resize"] = fcntl.fcntl(read, fcntl.F_SETPIPE_SZ, 4096)
+            oracle["values"]["pipe-after-resize"] = fcntl.fcntl(read, fcntl.F_GETPIPE_SZ)
+        finally:
+            os.close(read); os.close(write)
+    return oracle, lock
+
+def symbol_address(probe):
+    for line in subprocess.check_output(["readelf", "-sW", probe], text=True).splitlines():
+        if line.split()[-1:] == ["svc_site"]:
+            return int(line.split()[1], 16)
+    raise ValueError("Missing svc_site symbol")
+
+
+def heavy_run(cmd, cwd, out, err, site, timeout):
+    env = dict(os.environ, BERBERIS_PROFILING="1")
+    started = time.time_ns()
+    proc = subprocess.Popen([*cmd, "warm"], cwd=cwd, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=err, env=env)
+    map_path = Path(f"/data/local/tmp/perf-{proc.pid}.map")
+    proof = None
+    execution_error = None
     try:
-        for row in side["values"]:
-            key = row["nr"], row["case"]
-            if key in values:
-                return "duplicate evidence", False
-            values[key] = row["value"]
-        exact = values.keys() == expected.keys() and all(
-            values[key] == row["expected"] for key, row in expected.items())
-        correct = sum(values.get(key) == row["expected"] for key, row in expected.items())
-        ok = exact and side["exit"] == ex["expected"] and not side["errors"]
-    except (KeyError, TypeError):
-        return "invalid evidence", False
-    return ("value checked" if ok else f"failed ({correct}/{len(expected)} values)"), ok
+        if not select.select([proc.stdout], [], [], 90)[0] or proc.stdout.read(1) != b"W":
+            raise RuntimeError("syscall warmup failed or timed out")
+        until = time.monotonic() + 10
+        while time.monotonic() < until:
+            if map_path.is_file() and map_path.stat().st_mtime_ns >= started:
+                map_path.chmod(0o600)
+                for line in map_path.read_text(errors="replace").splitlines():
+                    m = re.search(r"heavy_0x([0-9a-f]+)\+(\d+)$", line)
+                    if m and int(m[1], 16) <= site < int(m[1], 16) + int(m[2]):
+                        proof = line
+                        break
+            if proof: break
+            time.sleep(0.1)
+        if not proof:
+            raise RuntimeError(f"No installed heavy region covering SVC 0x{site:x}")
+        try:
+            stdout, _ = proc.communicate(input=b"K", timeout=timeout)
+            out.write(stdout)
+        except subprocess.TimeoutExpired as e:
+            proc.kill()
+            stdout, _ = proc.communicate()
+            out.write(stdout if stdout is not None else (e.output or b""))
+            execution_error = f"timeout after {timeout}s following heavy proof"
+    except (OSError, RuntimeError) as error:
+        execution_error = str(error)
+        if proc.poll() is None: proc.kill()
+        stdout, _ = proc.communicate()
+        out.write(stdout)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if map_path.is_file() and map_path.stat().st_mtime_ns >= started:
+            map_path.unlink()
+    return proc.returncode, execution_error, proof
+
+
+def run_groups(args):
+    records, ex, _, groups, _, heavy_groups = expected_spec(args.spec, args.inventory)
+    args.output.mkdir(parents=True, exist_ok=False)
+    prefix = []
+    if args.mode != "native":
+        if not args.runner or not args.root:
+            raise ValueError("Translated execution needs --runner and --root")
+        prefix = ["bash", str(args.runner.resolve()), args.mode, str(args.root.resolve())]
+    kernel = subprocess.check_output(["uname", "-r"], text=True).strip()
+    print(f"{args.mode} uname -r: {kernel}")
+    index = {}
+    site = symbol_address(args.probe) if args.mode == "two-gear" else None
+    if args.simulate_failure_group and args.simulate_failure_group not in groups:
+        raise ValueError("Invalid negative-control group")
+    for group, g in sorted(groups.items()):
+        selector = g["selector"]
+        argument = "not-a-number" if group == args.simulate_failure_group else str(selector)
+        cmd = prefix + [str(args.probe.resolve()), argument]
+        entry = {"selector": selector, "returncode": None, "execution_error": None,
+                 "oracle": None, "heavy": None, "kernel": kernel}
+        with tempfile.TemporaryDirectory(prefix="syscall-", dir=args.cwd.resolve()) as tmp:
+            work = Path(tmp)
+            lock = None
+            try:
+                entry["oracle"], lock = prepare(work, group, args.mode)
+                with (args.output / f"{group}.bin").open("wb") as out, \
+                     (args.output / f"{group}.err").open("wb") as err:
+                    if args.mode == "two-gear" and group in heavy_groups:
+                        rc, error, proof = heavy_run(cmd, work, out, err, site, args.timeout)
+                        entry.update(returncode=rc, execution_error=error, heavy=proof)
+                    else:
+                        try:
+                            result = subprocess.run(cmd, stdout=out, stderr=err, cwd=work,
+                                                    timeout=args.timeout, check=False)
+                            entry["returncode"] = result.returncode
+                        except subprocess.TimeoutExpired:
+                            entry["execution_error"] = f"timeout after {args.timeout}s"
+            except (OSError, ValueError, RuntimeError) as error:
+                entry["execution_error"] = str(error)
+            finally:
+                if lock is not None: os.close(lock)
+        index[group] = entry
+        print(f"{args.mode} {group}: exit={entry['returncode']} error={entry['execution_error']} "
+              f"heavy={entry['heavy']}; selector={selector}; {shlex.join(cmd)}", flush=True)
+        write_json(args.output / "index.json", index)
+
+
+def transcript(path):
+    data = path.read_bytes()
+    vals, errors = {}, []
+    if len(data) % 16: errors.append("truncated record")
+    for nr, case, val in struct.iter_unpack("<IIq", data[:len(data)//16*16]):
+        if (nr, case) in vals: errors.append(f"duplicate record {(nr, case)}")
+        else: vals[nr, case] = val
+    return vals, errors
+
+
+def collect(directory, groups):
+    index = read_json(directory / "index.json") if (directory / "index.json").exists() else {}
+    result = {}
+    for name, g in groups.items():
+        entry = index.get(name, {})
+        errors = []
+        if entry.get("selector") != g["selector"]: errors.append("missing or invalid execution record")
+        if entry.get("execution_error"): errors.append(str(entry["execution_error"]))
+        try:
+            vals, bad = transcript(directory / f"{name}.bin")
+            errors += bad
+        except (OSError, ValueError) as e:
+            vals = {}; errors.append(f"missing/invalid transcript: {e}")
+        if vals.keys() - set(g["rows"]): errors.append(f"unexpected records {sorted(vals.keys()-set(g['rows']))}")
+        result[name] = {"entry": entry, "values": vals, "errors": errors}
+    return result, sorted(set(index) - groups.keys())
+
+
+def resolve_expected(value, native_oracle, actual_oracle, side):
+    if isinstance(value, int): return value
+    oracle = native_oracle if side == "native" else actual_oracle
+    if "native_flag" in value: return native_oracle["flags"][value["native_flag"]]
+    if "host_stat" in value: return oracle["stat"][value["host_stat"]][value["field"]]
+    if "host_value" in value: return oracle["values"][value["host_value"]]
+    raise ValueError(f"Unknown independent expected value {value}")
+
+
+def compare(args):
+    records, ex, _, groups, _, heavy_groups = expected_spec(args.spec, args.inventory)
+    known = known_failures(records) if args.mode != "native" else {}
+    native, nextra = collect(args.native, groups)
+    actual, aextra = collect(args.actual, groups)
+    errors = [f"unexpected native groups: {nextra}"] if nextra else []
+    if aextra: errors.append(f"unexpected {args.mode} groups: {aextra}")
+    matched = set()
+    rows, group_reports = [], {}
+    mutate_key = next(iter(records)) if args.mutate else None
+    for name, g in groups.items():
+        n, a = native[name], actual[name]
+        ne, ae = n["entry"], a["entry"]
+        nrc, arc = ne.get("returncode"), ae.get("returncode")
+        nerrors, aerrors = list(n["errors"]), list(a["errors"])
+        known_exit = False
+        for key in g["rows"]:
+            row = records[key]
+            label = f"{row['syscall']}/{row['case']}"
+            nv, av = n["values"].get(key), a["values"].get(key)
+            status = "not run"
+            nw = aw = None
+            try:
+                nw = resolve_expected(row["expected"], ne.get("oracle"), ae.get("oracle"), "native")
+                aw = resolve_expected(row["expected"], ne.get("oracle"), ae.get("oracle"), "actual")
+            except (TypeError, KeyError) as e:
+                errors.append(f"{label} missing independent oracle: {e}")
+            if mutate_key == key and av is not None: av ^= 1
+            nstatus = "value checked" if nv is not None and nw == nv else "not run" if nv is None else "failed"
+            if nstatus != "value checked":
+                errors.append(f"native {label}: expected {nw}, actual {nv}")
+            exact = known.get((label, args.mode))
+            observed = str(av) if av is not None else (f"exit:{arc}" if arc is not None else None)
+            if av is not None and aw == av and nstatus == "value checked":
+                status = "value checked"
+                if exact:
+                    errors.append(f"{args.mode} {label}: known failure unexpectedly passed")
+            elif nstatus == "value checked" and aw is not None and exact and (
+                    exact[0] == str(aw) and exact[1] == observed and
+                    (av is not None or (len(g["rows"]) == 1 and not ae.get("execution_error") and arc != ex["expected"]))):
+                status = "known wrong"
+                matched.add((label, args.mode))
+                if av is None: known_exit = True
+            else:
+                status = "not run" if av is None else "failed"
+                errors.append(f"{args.mode} {label}: expected {aw}, actual {observed}")
+            rows.append(dict(row, native_expected=nw, actual_expected=aw, native=nv, actual=av,
+                             native_status=nstatus, status=status, observed=observed))
+        if nrc != ex["expected"]: nerrors.append(f"exit expected {ex['expected']} actual {nrc}")
+        if arc != ex["expected"] and not known_exit:
+            aerrors.append(f"exit expected {ex['expected']} actual {arc}")
+        if args.mode == "two-gear" and name in heavy_groups and not ae.get("heavy"):
+            aerrors.append("no heavy SVC region evidence")
+        errors.extend(f"native {name}: {error}" for error in nerrors)
+        errors.extend(f"{args.mode} {name}: {error}" for error in aerrors)
+        group_reports[name] = {"native_exit": nrc, "actual_exit": arc,
+                               "native_errors": nerrors, "actual_errors": aerrors,
+                               "heavy": ae.get("heavy"),
+                               "native_kernel": ne.get("kernel"), "actual_kernel": ae.get("kernel")}
+    stale = {key for key in known if key[1] == args.mode} - matched
+    if stale: errors.append(f"known failure changed, passed, or not observed: {sorted(stale)}")
+    output = {"mode": args.mode, "spec_sha256": digest(args.spec),
+              "inventory_sha256": digest(args.inventory), "native_index_sha256": digest(args.native/"index.json")
+              if (args.native/"index.json").is_file() else None, "groups": group_reports,
+              "records": rows, "errors": errors}
+    if args.result: write_json(args.result, output)
+    for error in errors: print(f"MISMATCH {error}", file=sys.stderr)
+    print(f"{args.mode}: {sum(r['status']=='value checked' for r in rows)} values checked, "
+          f"{sum(r['status']=='known wrong' for r in rows)} exact known wrong, "
+          f"{len(errors)} unexpected errors; all {len(groups)} groups evaluated")
+    return 1 if errors else 0
+
+def valid_observation(row, reference, mode, known):
+    if row.get("native") != row.get("native_expected") or row.get("native") is None:
+        return "not run" if row.get("native") is None else "failed"
+    status = row.get("status")
+    if status == "value checked" and row.get("actual") is not None and row["actual"] == row["actual_expected"]:
+        return status
+    label = f"{reference['syscall']}/{reference['case']}"
+    entry = known.get((label, mode))
+    if status == "known wrong" and entry and entry[:2] == (
+            str(row.get("actual_expected")), row.get("observed")):
+        return status
+    return "not run" if row.get("actual") is None else "failed"
+
 
 def summarize(args):
-    records, ex, syscalls = expect_spec(args.spec, args.inventory)
-    groups = groups_for(records, ex)
+    records, ex, syscalls, groups, catalog, heavy_groups = expected_spec(args.spec, args.inventory)
+    known = known_failures(records)
     reports, failures = {}, []
     for path in sorted(args.reports.glob("programs-report-*/result.json")):
         try:
             report = read_json(path)
             mode = report["mode"]
-            if mode not in MODES or mode in reports:
-                raise ValueError(f"unexpected or duplicate report for {mode}")
-            if (report["spec_sha256"] != digest(args.spec) or
-                    report["inventory_sha256"] != digest(args.inventory)):
-                raise ValueError(f"{mode}: wrong expectation or inventory hash")
-            if set(report["groups"]) != set(groups):
-                failures.append(f"{mode}: incomplete group report")
+            if mode not in MODES or mode in reports or report["spec_sha256"] != digest(args.spec) \
+                    or report["inventory_sha256"] != digest(args.inventory):
+                raise ValueError(f"Bad report for {mode}")
             reports[mode] = report
-            failures.extend(report["errors"])
+            if set(report["groups"]) != set(groups): failures.append(f"{mode}: incomplete group report")
+            failures += report["errors"]
             mutation = path.parent / "mutation-status.txt"
-            if not mutation.is_file() or mutation.read_text().strip() != "1":
-                failures.append(f"{mode}: missing successful negative-control receipt")
+            if mode == "interpret-only" and (not mutation.is_file() or mutation.read_text().strip() != "1"):
+                failures.append(f"{mode}: no negative-control receipt")
         except (OSError, KeyError, ValueError, TypeError) as error:
             failures.append(f"invalid report {path.name}: {error}")
-    for missing in sorted(set(MODES) - reports.keys()):
-        failures.append(f"missing mode report: {missing}")
+    for mode in set(MODES) - reports.keys(): failures.append(f"missing mode report {mode}")
+    if len({r.get("native_index_sha256") for r in reports.values()}) != 1 or any(
+            not r.get("native_index_sha256") for r in reports.values()):
+        failures.append("Native reference indices missing or inconsistent")
     if args.simulate_missing_group:
-        name = args.simulate_missing_group
-        if name not in groups or MODES[0] not in reports:
-            raise ValueError(f"cannot simulate missing group {name}")
-        reports[MODES[0]]["groups"].pop(name, None)
-        failures.append(f"negative control: removed {name} from {MODES[0]} report")
-    reference_hashes = {r["native_index_sha256"] for r in reports.values()}
-    if len(reference_hashes) != 1 or None in reference_hashes:
-        failures.append("translated modes did not record the same ARM reference index")
+        report = reports.get(MODES[0])
+        if not report or args.simulate_missing_group not in groups: raise ValueError("Invalid negative control")
+        report["groups"].pop(args.simulate_missing_group, None)
+        report["records"] = [row for row in report["records"] if row["group"] != args.simulate_missing_group]
+        failures.append("negative control: removed one group report")
 
-    covered, statuses = set(), {}
-    for name, nr in groups.items():
-        want = {key: row for key, row in records.items() if row["syscall"] == name}
-        native_status = []
-        translated = []
-        for mode in MODES:
-            group = reports.get(mode, {}).get("groups", {}).get(name)
-            if not isinstance(group, dict) or group.get("nr") != nr:
-                translated.append(("missing", False))
+    refs = {}
+    for mode, report in reports.items():
+        seen = {}
+        for row in report["records"]:
+            key = row["nr"], row["case"]
+            reference = records.get(key)
+            if key in seen or not reference or row["group"] != reference["group"] \
+                    or row["covers"] != reference["covers"]:
+                failures.append(f"{mode}: invalid/duplicate value record {key}")
                 continue
-            native_status.append(assess_side(group.get("native"), want, ex))
-            translated.append(assess_side(group.get("actual"), want, ex))
-        native_ok = bool(native_status) and all(ok for _, ok in native_status)
-        native = "value checked" if native_ok else next(
-            (status for status, ok in native_status if not ok), "missing")
-        if native_ok and all(ok for _, ok in translated):
-            covered.add(f"syscall/{name}")
-        statuses[f"syscall/{name}"] = [native, *(status for status, _ in translated)]
-    supported = {f"syscall/{name}" for name, row in syscalls.items() if row["supported"]}
-    features = read_names(args.features)
-    if any(name.startswith("syscall/") for name in features):
-        raise ValueError("Program feature inventory must not duplicate syscall names")
-    remaining = (supported | features) - covered
+            seen[key] = row
+        refs[mode] = seen
+    items = {name: [] for names in catalog.values() for name in names}
+    for key, row in records.items():
+        for item in row["covers"]: items[item].append(key)
+
+    statuses = {}
+    measured, correct = set(), set()
+    for item, keys in items.items():
+        native_states, modes = [], []
+        for mode in MODES:
+            report, seen = reports.get(mode, {}), refs.get(mode, {})
+            if item in ex["covers"]:
+                g = report.get("groups", {}).get(ex["group"], {})
+                native = "value checked" if g.get("native_exit") == ex["expected"] else "not run"
+                value = "value checked" if g.get("actual_exit") == ex["expected"] else "not run"
+                native_states.append(native)
+                modes.append(value)
+                continue
+            states = []
+            for key in keys:
+                row = seen.get(key, {})
+                g = report.get("groups", {}).get(records[key]["group"])
+                if not row or not g:
+                    native_states.append("not run"); states.append("not run"); continue
+                native_states.append(row.get("native_status", "not run"))
+                status = valid_observation(row, records[key], mode, known)
+                if mode == "two-gear" and records[key]["group"] in heavy_groups and not g.get("heavy"):
+                    status = "failed"
+                states.append(status)
+            if not states or any(x == "not run" for x in states): modes.append("not run")
+            elif any(x == "failed" for x in states): modes.append("failed")
+            elif any(x == "known wrong" for x in states): modes.append("known wrong")
+            elif all(x == "value checked" for x in states): modes.append("value checked")
+            else: modes.append("not run")
+        # A missing downstream shard does not imply the native execution didn't happen.
+        available_native = [x for x in native_states if x != "not run"]
+        nstate = "failed" if "failed" in available_native else "value checked" if available_native \
+            and all(x == "value checked" for x in available_native) else "not run"
+        if nstate == "value checked" and all(x in ("value checked", "known wrong") for x in modes):
+            measured.add(item)
+            if all(x == "value checked" for x in modes): correct.add(item)
+        statuses[item] = [nstate, *modes]
+
+    feature_names = read_names(args.features)
+    if args.previous_features:
+        removed = read_names(args.previous_features) - feature_names
+        if removed: failures.append(f"features.txt removed entries: {sorted(removed)}")
+    if args.previous_catalog:
+        old_catalog = read_json(args.previous_catalog)
+        dropped = {v for values in old_catalog.values() for v in values} - set(items)
+        if dropped: failures.append(f"Subitem catalog removed entries: {sorted(dropped)}")
+    supported = {name for name, row in syscalls.items() if row["status"] == "supported"}
+    unseen_parents = {f"syscall/{name}" for name in supported - catalog.keys()}
+    remaining = (set(items) | unseen_parents | feature_names) - measured
     pending = read_names(args.pending)
     if remaining != pending:
-        failures.append(f"unlisted missing coverage: {sorted(remaining - pending)}; "
-                        f"already tested or unknown still listed: {sorted(pending - remaining)}")
+        failures.append(f"unlisted not-run: {sorted(remaining-pending)}; measured but still pending: {sorted(pending-remaining)}")
     if args.previous:
         previous = read_names(args.previous)
-        if not pending <= previous:
-            failures.append(f"new pending items: {sorted(pending - previous)}")
-
-    names = {f"syscall/{name}" for name in syscalls} | features
-    lines = ["# ARM64 program coverage", "", "## Failures"]
+        added = {x for x in pending - previous if "/".join(x.split("/")[:2]) not in previous}
+        if added: failures.append(f"new pending entries not a split of a previous parent: {sorted(added)}")
+    complete = {name for name, sub in catalog.items() if set(sub) <= measured}
+    lines = ["# ARM64 program coverage", "", "## Exact known errors (measured, not correct)"]
+    lines += [f"- {name}, {mode}: expected {expected}, actual {actual}; {reason}"
+              for (name, mode), (expected, actual, reason) in sorted(known.items())] or ["None."]
+    lines += ["", "## Unexpected failures"]
     lines += [f"- {error}" for error in dict.fromkeys(failures)] or ["None."]
-    lines += ["", f"Value-verified syscalls: **{len(covered)} / {len(supported)}**. "
-              f"Pending or failed supported items: **{len(remaining)}** "
-              f"({len(supported - covered)} syscalls, {len(features)} other program features).",
-              f"Each mode: {len(records)} scheduled value records; {len(groups)} independent processes.",
-              "", "Explicit ENOSYS cases are not supported in the generated syscall table. "
-              "Dynamic host-specific values (e.g. inode, fd) are checked through recorded "
-              "invariants rather than comparing arbitrary numeric identities across machines.",
-              "", "| Item | Native ARM | " + " | ".join(MODES) + " |", "|---|---|---|---|---|"]
-    for item in sorted(names):
-        if item in statuses:
-            status = statuses[item]
-        elif item in remaining:
-            status = ["pending"] * 4
+    lines += ["", f"Fully measured syscall parents: **{len(complete)} / {len(supported)}**; "
+              f"measured subitems **{len(measured)}**, correct in all modes **{len(correct)}**, "
+              f"pending or failed **{len(remaining)}**.",
+              "Representatives with required heavy SVC evidence: " + ", ".join(sorted(heavy_groups)) + ".",
+              "", "| Item | Native ARM | interpret-only | lite-translate-or-interpret | two-gear (heavy not verified except marked) |",
+              "|---|---|---|---|---|"]
+    for name in sorted(syscalls):
+        item = f"syscall/{name}"
+        if name in catalog:
+            sub = catalog[name]
+            count = len(set(sub) & measured)
+            parent = f"{count}/{len(sub)} measured" + ("; known wrong" if set(sub)&(measured-correct) else "")
+            lines.append(f"| **{item}** | {parent} | {parent} | {parent} | {parent} |")
+            for child in sub:
+                states = statuses[child]
+                if items[child] and all(records[key]["group"] in heavy_groups for key in items[child]) \
+                        and states[-1] in ("value checked", "known wrong"):
+                    states = [*states[:-1], states[-1]+" (heavy)"]
+                lines.append("| " + child + " | " + " | ".join(states) + " |")
         else:
-            status = ["unsupported (explicit ENOSYS)"] * 4
-        lines.append("| " + item + " | " + " | ".join(status) + " |")
-    output = "\n".join(lines) + "\n"
+            status = "not run" if name in supported else syscalls[name]["status"]
+            lines.append("| " + item + " | " + " | ".join([status]*4) + " |")
+    for item in sorted(feature_names):
+        lines.append("| " + item + " | not run | not run | not run | not run |")
+    output = "\n".join(lines)+"\n"
     args.output.write_text(output, encoding="utf-8")
     print(output, end="")
-    if failures:
-        print("Coverage gate failed; partial table retained", file=sys.stderr)
-        return 1
+    if failures: return 1
     print("Pending gate: exact match; no missing or stale listed coverage")
+    return 0
+
+
+def isolation(normal_path, negative_path, failed_group):
+    normal, negative = read_json(normal_path), read_json(negative_path)
+    if set(normal["groups"]) != set(negative["groups"]) or negative["groups"][failed_group]["actual_exit"] != 116:
+        raise ValueError("Isolated process failure did not preserve all other groups")
+    def other_rows(report):
+        return {(row["nr"], row["case"]): (row["native_status"], row["status"])
+                for row in report["records"] if row["group"] != failed_group}
+    if other_rows(normal) != other_rows(negative):
+        raise ValueError("Independent process failure changed another observation's status")
+    print(f"Negative control: {failed_group} failed; {len(normal['groups'])-1} other groups retained their evidence.")
     return 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    p = commands.add_parser("inventory")
-    p.add_argument("header", type=Path)
-    p.add_argument("output", type=Path)
+    p = commands.add_parser("inventory"); p.add_argument("header", type=Path); p.add_argument("output", type=Path)
     p = commands.add_parser("run")
-    for name in ("spec", "inventory", "probe", "cwd", "output"):
-        p.add_argument(name, type=Path)
+    for name in ("spec", "inventory", "probe", "cwd", "output"): p.add_argument(name, type=Path)
     p.add_argument("--mode", choices=("native", *MODES), required=True)
-    p.add_argument("--runner", type=Path)
-    p.add_argument("--root", type=Path)
+    p.add_argument("--runner", type=Path); p.add_argument("--root", type=Path)
     p.add_argument("--timeout", type=int, default=30)
-    p.add_argument("--simulate-failure-group", help="negative control; pass one invalid guest argument")
+    p.add_argument("--simulate-failure-group")
     p = commands.add_parser("compare")
-    for name in ("spec", "inventory", "native", "actual"):
-        p.add_argument(name, type=Path)
+    for name in ("spec", "inventory", "native", "actual"): p.add_argument(name, type=Path)
     p.add_argument("--mode", choices=("native", *MODES), required=True)
-    p.add_argument("--result", type=Path)
-    p.add_argument("--mutate", action="store_true")
+    p.add_argument("--result", type=Path); p.add_argument("--mutate", action="store_true")
     p = commands.add_parser("summarize")
-    for name in ("spec", "inventory", "features", "pending", "reports", "output"):
-        p.add_argument(name, type=Path)
-    p.add_argument("--previous", type=Path)
-    p.add_argument("--simulate-missing-group", help="negative control; drop one group from one mode")
+    for name in ("spec", "inventory", "features", "pending", "reports", "output"): p.add_argument(name, type=Path)
+    p.add_argument("--previous", type=Path); p.add_argument("--previous-features", type=Path)
+    p.add_argument("--previous-catalog", type=Path); p.add_argument("--simulate-missing-group")
+    p = commands.add_parser("isolation")
+    p.add_argument("normal", type=Path); p.add_argument("negative", type=Path); p.add_argument("group")
     args = parser.parse_args()
     try:
-        if args.command == "inventory":
-            inventory(args.header, args.output)
-        elif args.command == "run":
-            run_groups(args)
-        elif args.command == "compare":
-            return compare(args)
-        else:
-            return summarize(args)
+        if args.command == "isolation": return isolation(args.normal, args.negative, args.group)
+        if args.command == "inventory": inventory(args.header, args.output)
+        elif args.command == "run": run_groups(args)
+        elif args.command == "compare": return compare(args)
+        else: return summarize(args)
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"programs: {error}", file=sys.stderr)
         return 2
