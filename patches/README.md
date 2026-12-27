@@ -71,6 +71,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0056-lite-redundant-pcrel`](0056-lite-redundant-pcrel.patch) | `ADR` 或 `ADRP` 算出的地址已在目标寄存器里时，轻量翻译器省去重复写入。 | The lite translator skips redundant writes when the destination already holds the address computed by `ADR` or `ADRP`. |
 | [`0057-lite-adjacent-qpair-forward`](0057-lite-adjacent-qpair-forward.patch) | 成对加载两个 128 位向量后立即按原顺序存储时，轻量翻译器可直接复用宿主寄存器里的值。 | When a pair of 128-bit vectors is loaded and immediately stored in the same order, the lite translator can reuse the values in host registers. |
 | [`0060-residence-byte-store-correctness`](0060-residence-byte-store-correctness.patch) | 进出生成的代码时，只写一个字节的 `residence` 标志，避免覆盖相邻的线程状态。 | Writes just one byte for the `residence` flag when entering or leaving generated code, preserving adjacent thread state. |
+| [`0082-atomic-store-aliases`](0082-atomic-store-aliases.patch) | ARM64 原子加、清位、异或和置位在丢弃旧值时用一条带锁的内存操作，保留内存顺序和故障恢复。 | Use one locked memory operation for ARM64 STADD, STCLR, STEOR and STSET, preserving ordering and fault recovery. |
 
 ## 启动、翻译和优化 / Startup, translation and optimization
 
