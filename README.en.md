@@ -67,3 +67,7 @@ The build files and patches are under the [Apache License 2.0](LICENSE), `bench/
 ### ARM64 instruction comparisons
 
 PR Checks also build a separate Linux guest-program runner. Batch one compares unshifted 32/64-bit register ADD against real ARM and QEMU, using the same static ELF under three Digitalis modes. See the [test instructions](tests/insn/README.md) for reproduction, remaining encodings, full-state checks and proof of heavy-tier installation. Test artifacts are not release components.
+
+## Android translation checks
+
+Checks boots a disposable Android 17 x86_64 emulator and runs a static ARM64 program with the component built in the same workflow. It compares the computed value and checks the library mapped in the live process. This does not certify the system-wide bridge, APKs, or games. See the [Android tests](tests/android/README.md) to run or extend it.

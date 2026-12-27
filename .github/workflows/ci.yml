@@ -36,6 +36,8 @@ jobs:
           persist-credentials: false
       - name: Test the release scripts
         run: python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Check Android coverage baseline rules
+        run: python3 -I -B -m unittest discover -s tests/android -p 'test_coverage.py' -v
       - name: Build only when something that goes into the component changed
         id: changed
         shell: bash
@@ -90,6 +92,20 @@ jobs:
         with:
           name: arm64-host-runner
           path: ${{ runner.temp }}/arm64-host-runner.tar.gz
+          if-no-files-found: error
+      - name: Enumerate Android checks from the same patched sources
+        run: |
+          python3 -I tests/android/coverage.py \
+            --api "$DIGITALIS_WORK/aosp/frameworks/libs/native_bridge_support/android_api" \
+            --write-inventory "$RUNNER_TEMP/android-inventory.txt" \
+            --write-unregistered-extras "$RUNNER_TEMP/android-unregistered-extras.tsv"
+      - name: Save the Android coverage denominator separately from the shipping artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-inventory
+          path: |
+            ${{ runner.temp }}/android-inventory.txt
+            ${{ runner.temp }}/android-unregistered-extras.tsv
           if-no-files-found: error
       - name: Upload the component
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -206,6 +222,60 @@ jobs:
             tests/insn/not-yet-tested.txt
             results/*.json
           if-no-files-found: error
+
+  android-smoke:
+    name: ${{ matrix.image == 'fixed' && 'Android / API 37 boot and ARM64 value' || 'Android / API 37 boot and ARM64 value (latest)' }}
+    needs: component
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        image: ${{ fromJSON(github.event_name == 'schedule' && '["fixed","latest"]' || '["fixed"]') }}
+    env:
+      ANDROID_IMAGE_MODE: ${{ matrix.image }}
+      ANDROID_SERIAL: emulator-5560
+      BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: modavd-digitalis
+          path: ${{ runner.temp }}/component
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-inventory
+          path: ${{ runner.temp }}/inventory
+      - name: Boot the official emulator and check the guest output
+        run: bash tests/android/ci.sh
+      - name: Summarize every Android result, including missing and failed cases
+        if: always()
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/android-result"
+          mkdir -p "$out"
+          # Boot/guest failure should leave a coverage table, not a skipped step.
+          set +e
+          python3 -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" \
+            --receipt "$out/receipt.json" --base "${BASE:-}" --table "$out/coverage.tsv" \
+            2>&1 | tee "$out/coverage.txt"
+          rc=${PIPESTATUS[0]}
+          cat "$out/coverage.txt" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Archive the exact guest results and diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.image == 'fixed' && 'android-boot-value' || 'android-boot-latest' }}
+          path: ${{ runner.temp }}/android-result/
+          if-no-files-found: warn
 
   signal-stress:
     needs: [scripts, component]
