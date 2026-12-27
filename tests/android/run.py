@@ -47,9 +47,7 @@ def main():
     receipts = []
     report = {"seed": args.seed, "properties": props, "vectors": receipts,
               "checked": ["boot:android17-x86_64"], "component": {},
-              "sdk": {"image": os.environ["ANDROID_TEST_IMAGE"],
-                      "image_revision": os.environ["ANDROID_TEST_IMAGE_REVISION"],
-                      "emulator_revision": os.environ["ANDROID_TEST_EMULATOR_REVISION"]}}
+              "sdk": json.loads(os.environ["ANDROID_TEST_SDK_JSON"])}
 
     def save():
         temporary = args.report.with_suffix(".partial")

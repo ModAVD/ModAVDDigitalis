@@ -216,7 +216,7 @@ jobs:
     env:
       ANDROID_IMAGE_MODE: ${{ matrix.image }}
       ANDROID_SERIAL: emulator-5560
-      BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      EVENT_BEFORE: ${{ github.event.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -238,10 +238,17 @@ jobs:
         run: |
           out="$RUNNER_TEMP/android-result"
           mkdir -p "$out"
+          # For PRs checkout is GitHub's tested merge commit. Its first parent
+          # is the base that was actually used to build this exact tree.
+          base=""
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) git rev-parse --verify HEAD^2 >/dev/null; base=$(git rev-parse HEAD^1) ;;
+            push) base="$EVENT_BEFORE" ;;
+          esac
           # Boot/guest failure should leave a coverage table, not a skipped step.
           set +e
           python3 -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" \
-            --receipt "$out/receipt.json" --base "${BASE:-}" --table "$out/coverage.tsv" \
+            --receipt "$out/receipt.json" --base "$base" --table "$out/coverage.tsv" \
             2>&1 | tee "$out/coverage.txt"
           rc=${PIPESTATUS[0]}
           cat "$out/coverage.txt" >> "$GITHUB_STEP_SUMMARY"

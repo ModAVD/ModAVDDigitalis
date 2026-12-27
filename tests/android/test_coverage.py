@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CI-only checks of the Android coverage baseline policy."""
 import unittest
-from coverage import monotonic, rows
+from coverage import monotonic, rows, retirement_errors, retirement_rows
 
 
 class CoveragePolicy(unittest.TestCase):
@@ -24,6 +24,19 @@ class CoveragePolicy(unittest.TestCase):
     def test_device_scenario_cannot_disappear(self):
         self.assertEqual(monotonic(set(), set(), set(), set(), set(), {"jni:attach"})[2],
                          {"jni:attach"})
+
+    def test_retirement_requires_actual_removed_item_and_reason(self):
+        older = {"old", "remaining"}
+        required = {"remaining"}
+        self.assertEqual(retirement_errors(required, {}, older, {})[0], {"old"})
+        retired = retirement_rows("old\tupstream removed symbol\n", "fixture")
+        self.assertFalse(any(retirement_errors(required, retired, older, {})))
+        self.assertEqual(retirement_errors(older, retired, older, {})[2], {"old"})
+        self.assertEqual(retirement_errors(required, {"invented": "no"}, older, {})[1],
+                         {"invented"})
+        self.assertEqual(retirement_errors(required, {}, required, retired)[3], {"old"})
+        with self.assertRaises(ValueError):
+            retirement_rows("old\t\n", "fixture")
 
     def test_row_parser_separates_named_entries(self):
         self.assertEqual(rows('{"first", DoBadTrampoline, nullptr},\n'

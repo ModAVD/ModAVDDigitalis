@@ -128,11 +128,28 @@ def inventory(root):
         if not methods or len(set(methods)) != len(methods):
             raise ValueError(f"Missing or duplicate interface registrations: {lib}")
         result.update(f"itf:{lib}:{itf}::{method}" for itf, method in methods)
+    maxal = cpp_text(bt / "android_api/libOpenMAXAL/digitalis_maxal_getinterface_override.cc")
+    xa_extra = re.findall(r'\bREGISTER_(?:CUSTOM_)?TRAMPOLINE\(\s*(XA\w+)\s*,\s*(\w+)\s*\)', maxal)
+    if not xa_extra or len(set(xa_extra)) != len(xa_extra):
+        raise ValueError("Missing or duplicate Digitalis MAXAL registrations")
+    result.update(f"itf:libOpenMAXAL:{itf}::{method}" for itf, method in xa_extra)
+    sles = cpp_text(bt / "android_api/libOpenSLES/digitalis_sles_callback_overrides.cc")
+    overrides = rows(array(sles, "NamedTrampolineOverride", "kDigitalisSlesCallbackOverrides"),
+                     "SLES callback overrides")
+    missing = {f"itf:libOpenSLES:{name}" for name in overrides} - result
+    if not overrides or missing:
+        raise ValueError(f"SLES callback override without interface registration: {sorted(missing)}")
     jni = json.loads((bt / "jni/api.json").read_text())
     functions = [f["name"] for f in jni["functions"]]
     if jni["interface"] != "JNIEnv" or not functions or len(set(functions)) != len(functions):
         raise ValueError("Invalid JNIEnv API inventory")
     result.update(f"jnienv:{name}" for name in functions)
+
+    vm = cpp_text(bt / "jni/jni_trampolines.cc")
+    methods = re.findall(r'"JavaVM::(\w+)"', vm)
+    if not methods or len(set(methods)) != len(methods):
+        raise ValueError("Missing or duplicate JavaVM registrations")
+    result.update(f"javavm:{name}" for name in methods)
 
     # Function-pointer dispatch (including entries never exported by a DSO).
     egl = (root / "libEGL/proxy/opengl_trampolines-inl.h").read_text()
@@ -163,6 +180,29 @@ def inventory(root):
 
 
 
+def retirement_rows(lines, source):
+    rows = {}
+    for line in lines.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        key, sep, reason = line.partition("\t")
+        if not sep or not key or not reason.strip() or key in rows:
+            raise ValueError(f"{source}: invalid or duplicate retirement row")
+        rows[key] = reason
+    return rows
+
+
+def retirement_errors(required, retired, before_required, before_retired):
+    # A retirement must document an actual disappearance, and historical
+    # entries can't be silently edited or dropped. A still-exported item is
+    # never made optional by declaring it retired.
+    return (before_required - required - retired.keys(),
+            (retired.keys() - before_retired.keys()) - (before_required - required),
+            required & retired.keys(),
+            {key for key, reason in before_retired.items() if retired.get(key) != reason})
+
+
+
 def base_sets(base):
     paths = [HERE.relative_to(REPO).as_posix() + "/" + f for f in
              ("not-yet-tested.txt", "checked.txt", "device-scenarios.txt")]
@@ -170,7 +210,7 @@ def base_sets(base):
         # Weekly/menu runs have no PR base. Pull/push use explicit base SHA.
         if os.environ.get("GITHUB_EVENT_NAME") in {"pull_request", "push"}:
             raise ValueError("PR/push has no coverage baseline")
-        return set(), set(), set()
+        return set(), set(), set(), {}
     if not re.fullmatch(r"[a-f0-9]{40}", base):
         raise ValueError("Invalid base SHA")
     old = set(subprocess.check_output(
@@ -178,11 +218,18 @@ def base_sets(base):
         cwd=REPO, text=True).splitlines())
     if not old:
         # First PR introducing this lane.
-        return set(), set(), set()
+        return set(), set(), set(), {}
     if old != set(paths):
         raise ValueError("Incomplete Android coverage baseline")
-    return tuple(names(subprocess.check_output(
+    retire_path = HERE.relative_to(REPO).as_posix() + "/retired.tsv"
+    prior = subprocess.check_output(["git", "ls-tree", "--name-only", base, "--", retire_path],
+                                    cwd=REPO, text=True)
+    retired = retirement_rows(subprocess.check_output(
+        ["git", "show", f"{base}:{retire_path}"], cwd=REPO, text=True),
+        retire_path) if prior.strip() else {}
+    sets = tuple(names(subprocess.check_output(
         ["git", "show", f"{base}:{p}"], cwd=REPO, text=True), p) for p in paths)
+    return (*sets, retired)
 
 
 def monotonic(pending, done, scenarios, before_pending, before_checked, before_scenarios):
@@ -232,11 +279,18 @@ def main():
     pending = names((HERE / "not-yet-tested.txt").read_text(), "pending")
     declared = names((HERE / "checked.txt").read_text(), "checked")
     scenarios = names((HERE / "device-scenarios.txt").read_text(), "device scenarios")
-    before_pending, before_checked, before_scenarios = base_sets(args.base)
+    before_pending, before_checked, before_scenarios, before_retired = base_sets(args.base)
+    retired = retirement_rows((HERE / "retired.tsv").read_text(), "retired")
     omitted = required - pending - done
     stale = (pending & done) | ((done | pending) - required)
     regression, reopened, missing_scenarios = monotonic(
         pending, done, scenarios, before_pending, before_checked, before_scenarios)
+    if args.base and args.base != "0"*40:
+        retirement = retirement_errors(required, retired, before_pending | before_checked, before_retired)
+    else:
+        retirement = (set(), set(), required & retired.keys(), set())
+    regression -= retired.keys()
+    missing_scenarios -= retired.keys()
     undeclared = declared ^ done
     if args.table:
         args.table.write_text("item\tstatus\n" + "".join(
@@ -247,7 +301,11 @@ def main():
     errors = (("Unaccounted", omitted), ("Stale/unknown", stale),
               ("Previously checked but not checked now", regression),
               ("Reopened checked item", reopened), ("Deleted device scenario", missing_scenarios),
-              ("Declared/receipt disagreement", undeclared))
+              ("Declared/receipt disagreement", undeclared),
+              ("Removed without retirement", retirement[0]),
+              ("Retirement lacks removed baseline entry", retirement[1]),
+              ("Retired but still in denominator", retirement[2]),
+              ("Changed or deleted past retirement", retirement[3]))
     for title, diff in errors:
         for item in sorted(diff):
             print(f"{title}: {item}", file=sys.stderr)

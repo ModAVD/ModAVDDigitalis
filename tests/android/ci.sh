@@ -19,17 +19,13 @@ case "$ANDROID_IMAGE_MODE" in
 esac
 test -n "$image"
 sdkmanager --install platform-tools emulator "$image"
-image_path="${image//;/\/}"
-revision() {
-  sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' "$1/source.properties" | tr -d '\r'
-}
-export ANDROID_TEST_IMAGE="$image"
-export ANDROID_TEST_IMAGE_REVISION="$(revision "$ANDROID_HOME/$image_path")"
-export ANDROID_TEST_EMULATOR_REVISION="$(revision "$ANDROID_HOME/emulator")"
-test -n "$ANDROID_TEST_IMAGE_REVISION"
-test -n "$ANDROID_TEST_EMULATOR_REVISION"
-printf '%s\t%s\t%s\n' "$image" "$ANDROID_TEST_IMAGE_REVISION" \
-  "$ANDROID_TEST_EMULATOR_REVISION" | tee "$out/sdk-revisions.tsv"
+# The installed localPackage revision is the authority. Catalog and
+# source.properties are retained for diagnosing a stale SDK cache.
+sdkmanager --list_installed >"$out/sdk-installed.txt"
+python3 -I tests/android/sdk_receipt.py --sdk "$ANDROID_HOME" --image "$image" \
+  --installed "$out/sdk-installed.txt" --catalog "$out/sdk-list.txt" | tee "$out/sdk-metadata.json"
+export ANDROID_TEST_SDK_JSON="$(cat "$out/sdk-metadata.json")"
+
 # sdkmanager/avdmanager and the native emulator can pick different user-home
 # defaults on runner images. Use one explicit directory for both sides, and
 # verify the registered AVD is visible *before* waiting for ADB.
