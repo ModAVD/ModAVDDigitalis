@@ -578,16 +578,26 @@ def summarize(args):
         added = {x for x in pending - previous if "/".join(x.split("/")[:2]) not in previous}
         if added: failures.append(f"new pending entries not a split of a previous parent: {sorted(added)}")
     complete = {name for name, sub in catalog.items() if set(sub) <= measured}
+    complete_correct = {name for name, sub in catalog.items() if set(sub) <= correct}
     lines = ["# ARM64 program coverage", "", "## Exact known errors (measured, not correct)"]
     lines += [f"- {name}, {mode}: expected {expected}, actual {actual}; {reason}"
               for (name, mode), (expected, actual, reason) in sorted(known.items())] or ["None."]
     lines += ["", "## Unexpected failures"]
     lines += [f"- {error}" for error in dict.fromkeys(failures)] or ["None."]
     lines += ["", f"Fully measured syscall parents: **{len(complete)} / {len(supported)}**; "
+              f"fully correct syscall parents **{len(complete_correct)} / {len(supported)}**; "
               f"measured subitems **{len(measured)}**, correct in all modes **{len(correct)}**, "
               f"pending or failed **{len(remaining)}**.",
               "Representatives with required heavy SVC evidence: " + ", ".join(sorted(heavy_groups)) + ".",
-              "", "| Item | Native ARM | interpret-only | lite-translate-or-interpret | two-gear (heavy not verified except marked) |",
+              ""]
+    for mode in MODES:
+        seen = refs.get(mode, {})
+        states = [valid_observation(seen.get(key, {}), row, mode, known) for key, row in records.items()]
+        lines.append(f"- {mode}: {states.count('value checked')} correct returned values, "
+                     f"{states.count('known wrong')} exact known wrong (not passes), "
+                     f"{states.count('failed')} unexpected wrong, {states.count('not run')} missing values; "
+                     f"{len(records)} scheduled observations plus explicit process exits.")
+    lines += ["", "| Item | Native ARM | interpret-only | lite-translate-or-interpret | two-gear (heavy not verified except marked) |",
               "|---|---|---|---|---|"]
     for name in sorted(syscalls):
         item = f"syscall/{name}"
