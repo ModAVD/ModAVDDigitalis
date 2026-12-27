@@ -7,6 +7,8 @@ import re
 
 # Keep every shard below the Actions time budget without fragmenting instruction
 # forms into separate CI jobs. Each word has exactly one stable owner.
+# Record the tier actually executing each formal input (including NaN exits).
+observe_tiers = True
 SHARDS = 12
 CATEGORIES = tuple(f"vector-{i:02d}" for i in range(SHARDS))
 CRYPTO = {"aesd", "aese", "aesimc", "aesmc", "pmull", "pmull2"}
@@ -214,11 +216,29 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
     blobs = []
     base = blank(layout, stack)
     rng = random.Random(seed ^ n)
+    if floating:
+        # Worker warms a site with blobs[0]. A payload NaN in that first
+        # vector might exit translated code during every warm iteration; put
+        # an ordinary finite, exception-free control first, then retain all
+        # formal NaN/subnormal/FPCR combinations below.
+        finite = bytearray(base)
+        put(finite, layout, "NZCV", 0)
+        put(finite, layout, "FPSR", 0)
+        put(finite, layout, "FPCR", 0)
+        for r, ws in widths.items():
+            off, size = layout.offset[r]
+            k = min(ws[0], size*8)
+            frac = 7 if op.startswith("bf") and k == 16 else {16:10, 32:23, 64:52}.get(k)
+            value = ((((1 << (k-frac-1))-1)//2) << frac) if frac and fp_source else 1
+            finite[off:off+size] = value.to_bytes(k//8, "little")*(size*8//k)
+        blobs.append(bytes(finite))
     fixed = INT_P * INT_P if len(roles) >= 2 else INT_P * 2
     table = op in ("tbl", "tbx", "luti2", "luti4")
     saturating = op.startswith(("sq", "uq")) or op in ("suqadd", "usqadd")
     extra = 32 if floating else (16 if table or saturating else 4)
-    for i in range(fixed + extra + (24 if weekly else 1)):
+    walk_start = fixed + extra
+    random_start = walk_start + 32
+    for i in range(random_start + (16 if weekly else 1)):
         block = bytearray(base)
         a, b = divmod(i, INT_P)
         phase = i % 32
@@ -237,8 +257,22 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
                 p = (a+j*b+j*3) % INT_P if len(roles) >= 2 else i % INT_P
                 value = lane_table(w, size, fp_source and r.startswith("V"),
                                    op.startswith("bf"))[p]
-            elif i >= fixed+extra:
+            elif i >= random_start:
                 value = rng.randbytes(size)
+            elif i >= walk_start:
+                # The 13 boundary patterns above can repeat within a 16-byte
+                # vector. Change a single lane at a time against both a zero
+                # background and an all-ones background, so e.g. lanes 0
+                # and 13 are also distinguishable in deterministic cases.
+                t = i-walk_start
+                k = max(8, min(w, size*8))
+                lane_bytes, lanes = k//8, size*8//k
+                background = 0xff if t >= 16 else 0
+                walked = bytearray([background]*size)
+                lane = (t + 3*j) % lanes
+                walked[lane*lane_bytes:(lane+1)*lane_bytes] = bytes(
+                    [background ^ 0xff])*lane_bytes
+                value = bytes(walked)
             elif table:
                 t = i-fixed
                 if args and r == args[-1][0]:
