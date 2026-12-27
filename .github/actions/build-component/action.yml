@@ -1,5 +1,9 @@
 name: Build the Digitalis component
 description: Build the pinned Digitalis sources with the ModAVD patches, run the host tests and pack the component
+inputs:
+  host-runner:
+    description: Include the Linux ARM64 guest runner in this build for downstream CI checks
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -43,6 +47,13 @@ runs:
       run: |
         set -euo pipefail
         python3 -I -B scripts/component.py apply "$DIGITALIS_WORK/aosp"
+    - name: Add the Linux test-runner target to the same Soong invocation
+      if: inputs.host-runner == 'true'
+      shell: bash
+      run: |
+        file="$RUNNER_TEMP/packaging/scripts/build.sh"
+        test "$(grep -Fxc 'host_test_targets=(' "$file")" = 1
+        sed -i '/^host_test_targets=($/a\  out/host/linux-x86/bin/berberis_program_runner_arm64' "$file"
     - name: Build
       shell: bash
       run: |
