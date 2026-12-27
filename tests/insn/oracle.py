@@ -129,8 +129,9 @@ def source(entries):
         # Initialize scratch memory and its two canaries before loading guest V registers.
         out += adr("x29","data_arena")
         start=LAYOUT["pre_guard"]
+        out.append(f"add x28,x30,#{start}")
         for off in range(0,LAYOUT.size-start,32):
-            out += [f"ldp q0,q1,[x30,#{start+off}]",f"stp q0,q1,[x29,#{off}]"]
+            out += [f"ldp q0,q1,[x28,#{off}]",f"stp q0,q1,[x29,#{off}]"]
         for name in ("NZCV","FPSR","FPCR"):
             out += [f"ldr x0,[x30,#{LAYOUT[name]}]",f"msr {name.lower()},x0"]
         out += [f"ldr x0,[x30,#{LAYOUT['SP']}]","mov sp,x0"]
@@ -154,8 +155,9 @@ def source(entries):
     for i in range(0,32,2): out.append(f"stp q{i},q{i+1},[x30,#{LAYOUT[f'V{i}']}]")
     out+=adr("x29","data_arena")
     start=LAYOUT["pre_guard"]
+    out.append(f"add x28,x30,#{start}")
     for off in range(0,LAYOUT.size-start,32):
-        out += [f"ldp q0,q1,[x29,#{off}]",f"stp q0,q1,[x30,#{start+off}]"]
+        out += [f"ldp q0,q1,[x29,#{off}]",f"stp q0,q1,[x28,#{off}]"]
     out += [*adr("x0","original_tls"),"ldr x0,[x0]","msr tpidr_el0,x0",
             *adr("x0","safe_stack"),"mov sp,x0",*adr("x9","meta"),"ldr x0,[x9,#16]",
             "cbz x0,report","sub x0,x0,#1","str x0,[x9,#16]","cbnz x0,dispatch",
