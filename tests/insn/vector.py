@@ -95,7 +95,14 @@ def entries(selected, category):
         return (not (form.name == "sqadd" and not (n & (1 << 30))), word)
     for word, form in sorted(selected.items(), key=priority):
         n = int(word, 16)
-        yield word, word, False
+        # The production gear-up policy counts at least 20 guest instructions
+        # for FP32 FMLA/FMLS (including indexed elements). The target and
+        # consumer stay adjacent; neutral tail instructions do not modify any
+        # saved register, memory, or FP status.
+        padded = ((n & 0xbf60fc00) == 0x0e20cc00 or
+                  (n & 0xafc0b400) == 0x0f801000)
+        tail = (".inst 0xaa1f03ff",)*20 if padded else ()
+        yield word, word, tail or False
         key = (form.name, n >> 30, general_dest(n))
         d = n & 31
         if key in seen or (general_dest(n) and d == 31):
@@ -110,7 +117,7 @@ def entries(selected, category):
         else:
             chain = (f"eor v{other}.16b,v{other}.16b,v{d}.16b",
                      f"addp v{last}.4s,v{other}.4s,v{d}.4s")
-        yield word + "-chain", word, chain
+        yield word + "-chain", word, chain + tail
 
 
 REG = re.compile(r"(?<![a-z0-9_])(?:(v)([0-9]+)\.(?:[0-9]+)?([bhsdq])"
