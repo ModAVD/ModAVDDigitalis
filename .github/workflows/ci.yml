@@ -30,6 +30,7 @@ jobs:
       contents: read
     timeout-minutes: 10
     outputs:
+      insn_categories: ${{ steps.insn-categories.outputs.categories }}
       build: ${{ steps.changed.outputs.build }}
       signal_stress: ${{ steps.changed.outputs.signal_stress }}
     steps:
@@ -38,6 +39,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Read the instruction category registry
+        id: insn-categories
+        run: echo "categories=$(python3 -I -B tests/insn/descriptors.py)" >> "$GITHUB_OUTPUT"
       - name: Test the release scripts
         run: python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Check Android coverage baseline rules
@@ -134,7 +138,7 @@ jobs:
 
   insn-reference:
     name: ARM reference (${{ matrix.category }})
-    needs: component
+    needs: [scripts, component]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     permissions: {contents: read}
@@ -142,7 +146,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        category: [add-sub, logical, shift-bitfield, multiply-divide, conditional, move-crc-reverse]
+        category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false, fetch-depth: 0}
@@ -185,7 +189,7 @@ jobs:
 
   insn-qemu:
     name: QEMU reference (${{ matrix.category }})
-    needs: [component, insn-reference]
+    needs: [scripts, component, insn-reference]
     if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -194,7 +198,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        category: [add-sub, logical, shift-bitfield, multiply-divide, conditional, move-crc-reverse]
+        category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
@@ -222,8 +226,8 @@ jobs:
           if-no-files-found: error
 
   insn:
-    name: Integer (${{ matrix.category }}, ${{ matrix.mode }})
-    needs: [component, insn-reference, insn-qemu]
+    name: Instruction (${{ matrix.category }}, ${{ matrix.mode }})
+    needs: [scripts, component, insn-reference, insn-qemu]
     if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -232,7 +236,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        category: [add-sub, logical, shift-bitfield, multiply-divide, conditional, move-crc-reverse]
+        category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
         mode: [interpret-only, lite-translate-or-interpret, two-gear]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -285,7 +289,7 @@ jobs:
           if-no-files-found: error
 
   insn-summary:
-    needs: [component, insn-reference, insn-qemu, insn]
+    needs: [scripts, component, insn-reference, insn-qemu, insn]
     if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -306,14 +310,14 @@ jobs:
       - name: Summarize even if an individual mode failed
         run: |
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
-          for cat in add-sub logical shift-bitfield multiply-divide conditional move-crc-reverse; do
+          while IFS= read -r cat; do
             mkdir -p "refs/$cat" "results/$cat"
             tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/manifest.json
             for mode in interpret-only lite-translate-or-interpret two-gear; do
               f="shards/insn-results-$cat-$mode/$mode.json"
               if [[ -f "$f" ]]; then cp "$f" "results/$cat/$mode.json"; fi
             done
-          done
+          done < <(python3 -I -B tests/insn/descriptors.py | jq -r '.[]')
           python3 -I -B tests/insn/summary.py refs results arm64-host-runner/inventory
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -323,6 +327,7 @@ jobs:
             coverage.md
             pending.tsv
             deferred.tsv
+            native-defined-guest-undefined.tsv
             errors.json
             tests/insn/not-yet-tested.txt
             results/

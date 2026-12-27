@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle,integer,check,flagchains
+import oracle,descriptors,check
 
 
 def main():
@@ -15,7 +15,7 @@ def main():
     p.add_argument("inventory",type=Path)
     a=p.parse_args()
     corpus=oracle.read_corpus(a.inventory/"arm64_decoder_encodings.txt")
-    selected,original=integer.inventory(corpus)
+    selected,original=descriptors.inventory(corpus)
     support=check.load_receipts(a.inventory)
     errors=[]
     if not set(corpus)<=support.keys() or not set(selected)<=support.keys():
@@ -26,19 +26,12 @@ def main():
     heavy_only_full=sum(defined and heavy and not lite for defined,lite,heavy in support.values())
     heavy_only_passed=[]
     undefined_confirmations=[]
-    for category in integer.CATEGORIES:
+    native_defined_guest_undefined=[]
+    for category in descriptors.CATEGORIES:
         manifest=json.loads((a.refs/category/"manifest.json").read_text())
         entries={e["key"]:e for c in manifest["chunks"] for e in c["entries"]}
         # Check planned inventory against an independent reconstruction.
-        want={w for w,f in selected.items() if f.category==category}
-        expected=set(want)
-        seen_forms=set()
-        for word in sorted(want):
-            form=selected[word].name
-            if form not in seen_forms:
-                seen_forms.add(form)
-                expected.add(word+"-chain")
-        expected.update(key for key,word,_ in flagchains.chains() if selected[word].category==category)
+        expected={k for k,_,_ in descriptors.entries(selected,category)}
         if expected!=set(entries):
             errors.append(category+": missing or extra encoding/flag-chain in manifest")
         for mode in oracle.MODES:
@@ -61,6 +54,8 @@ def main():
                             heavy_only_passed.append(key)
                 if entry["status"]=="undefined-confirmed":
                     undefined_confirmations.append((key,mode))
+                    if entry.get("reference_supported"):
+                        native_defined_guest_undefined.append((key,mode))
                 if entry["status"] not in ("passed","known-failure","undefined-confirmed"):
                     errors.append(f"{category}/{key}/{mode}: {entry['status']} {entry.get('error','')}")
     for key,mode,case in check.load_known():
@@ -83,10 +78,13 @@ def main():
             word,name,reason=line.split(maxsplit=2)
             receipt=support.get(word)
             deferred.append(f"{word}\t{name}\t{reason}\t{receipt if receipt is not None else 'unmeasured'}")
+    Path("native-defined-guest-undefined.tsv").write_text("encoding\tmode\n"+"".join(
+        f"{key}\t{mode}\n" for key,mode in sorted(native_defined_guest_undefined)))
     Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\n"+"\n".join(deferred)+"\n")
     lines += ["",f"Heavy-only (lite=0,heavy=1) inventory: {heavy_only_full} words; "
               f"selected and evidenced: {len(heavy_only_passed)} entries: {', '.join(heavy_only_passed)}.",
               f"Undefined confirmations (separate from value passes): {len(undefined_confirmations)}.",
+              f"ARM-native values exist but Digitalis raises undefined: {len(native_defined_guest_undefined)} encoding/mode entries.",
               f"Additional deferred words with explicit names/reasons: {len(deferred)}.",
               f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "
               f"{len(selected)} including field variants. Remaining: {counts}.",
