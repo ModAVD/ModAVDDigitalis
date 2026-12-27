@@ -1,5 +1,5 @@
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc
-index 4b47829fb7b6ae51075ee105bd8d49aeabf2efd1..9280e1cc1673aac56ec5fd506b5c193a28f054ca 100644
+index 4b47829fb7b6ae51075ee105bd8d49aeabf2efd1..26d3af1461863dbbafc56e377d651c169f7b4db6 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc
 @@ -71,12 +71,12 @@ constexpr uint32_t kBranch[] = {
@@ -40,3 +40,12 @@ index 4b47829fb7b6ae51075ee105bd8d49aeabf2efd1..9280e1cc1673aac56ec5fd506b5c193a
    cache->TestingClearStop(stop);
    GuestMapShadow::GetInstance()->ClearExecutable(base, exec_size);
  
+@@ -198,8 +206,6 @@ void RunKernel(Kernel k) {
+   std::printf("BENCH %-8s: %10.0f ns / %9lu insns = %8.1f Mips (median of %d)\n",
+               k.name, median, static_cast<unsigned long>(insns), mips, kRuns);
+   std::fflush(stdout);
+-  // Always passes — this is a measurement, not an assertion.
+-  SUCCEED();
+ }
+
+ // Correctness guard for the fused compare-branch (B3.2): a taken conditional

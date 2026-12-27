@@ -1,2 +1,2 @@
-减少 ARM64 应用启动和代码转译时的临时内存分配，缩小部分生成代码。
-Reduce temporary allocations during ARM64 app startup and translation, and shrink some generated code.
+ARM64 应用在后台优化代码时，申请和释放临时内存的次数更少。
+ARM64 apps map and unmap temporary memory less often during background optimization.
