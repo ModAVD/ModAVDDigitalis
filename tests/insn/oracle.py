@@ -157,12 +157,15 @@ def source(entries,heavy_only=frozenset(),literal_pattern=None):
     for ix,(key,word,chain) in enumerate(entries):
         out += [".balign 16"]
         start_label=f"probe_{ix}"
-        if word in heavy_only:
+        leading=chain.get("leading",[]) if isinstance(chain,dict) else []
+        if word in heavy_only or leading:
             start_label=f"hot_{ix}"
             # ORR XZR,XZR,XZR changes no recorded architectural state and has
             # a lite translation, letting a hot region grow over a heavy-only
             # target such as CLS. The tested PC remains a separate symbol.
-            out += [f".global {start_label}",f"{start_label}:",".inst 0xaa1f03ff"]
+            out += [f".global {start_label}",f"{start_label}:"]
+            if word in heavy_only: out.append(".inst 0xaa1f03ff")
+            out.extend(leading)
         out += [f".global probe_{ix}",f"probe_{ix}:",f".inst 0x{word}"]
         if isinstance(chain,dict):
             out.extend(chain.get("after",[]))

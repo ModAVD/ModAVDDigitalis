@@ -24,6 +24,7 @@ LSUI_PAIR={"ldtp","ldtnp","sttp","sttnp"}
 BARRIERS={"dmb","dsb","isb","clrex"}
 TAGMEM={"ldg","stg","st2g","stzg","stz2g","stgp"}
 TAGPTR={"addg","subg","subp","subps","gmi","irg"}
+MOPS=re.compile(r"cpyf?[pme][trwn]*|setg?[pme][tn]*")
 RCPC_UNSCALED=re.compile(r"(?:ldapur|stlur)(?:b|h|sb|sh|sw)?")
 PAIR={"ldp","ldpsw","ldnp","stp","stnp"}|LSUI_PAIR
 
@@ -31,6 +32,7 @@ def sx(n,bits):
     return (n^(1<<(bits-1)))-(1<<(bits-1))
 
 def form(n,mn):
+    if MOPS.fullmatch(mn): return Form(mn,"mem-pair")
     if RCPC_UNSCALED.fullmatch(mn): return Form(mn,"mem-offset")
     if mn in ("ldraa","ldrab"): return Form(mn,"mem-index")
     if mn=="rprfm": return Form(mn,"mem-order")
@@ -54,6 +56,10 @@ def restricted(n,f):
     # Never assume a particular implementation's writeback choice. Other
     # layouts of each instruction remain tested, including non-writeback aliases.
     rn,rt,rt2,rs=(n>>5&31,n&31,n>>10&31,n>>16&31)
+    if MOPS.fullmatch(f.name):
+        if f.name.startswith("setg"):
+            return "SETG-requires-observed-allocation-tags-not-ordinary-BSS"
+        if 31 in (rn,rt,rs) or len({rn,rt,rs})!=3: return "MOPS-R31-or-register-overlap"
     if RCPC_UNSCALED.fullmatch(f.name) and rn==31 and sx(n>>12&511,9)%access_width(n,f.name):
         return "SP-aligned-base-with-misaligned-atomic-needs-isolated-fault-oracle"
     if f.name in ("ldraa","ldrab") and n>>11&1 and rn==rt!=31: return "WBOVERLAP"
@@ -156,6 +162,16 @@ def entries(selected,category):
                 post += [f"autdz{suffix} x{r}"]
                 if rn==31: post += [f"mov sp,x{r}",f"mov x{r},xzr"]
             chain={"before":pre,"after":[".arch armv8.3-a",*post],"setup_may_sigill":True}
+        if MOPS.fullmatch(f.name):
+            # One architecturally required adjacent P/M/E triple, with the
+            # original word (including options and registers) at its own PC.
+            # Do not attribute a companion's SIGILL to the selected word.
+            shift=22 if f.name.startswith("cpy") else 14
+            phase=(n>>shift)&3
+            if phase>2: raise ValueError("invalid MOPS phase: "+word)
+            triple=[f".inst 0x{((n&~(3<<shift))|(j<<shift)):08x}" for j in range(3)]
+            chain={"leading":triple[:phase],"after":triple[phase+1:],
+                   "mops":True,"setup_may_sigill":True}
         if f.name=="rprfm":
             b="sp" if (n>>5&31)==31 else f"x{n>>5&31}"
             dest=next(k for k in range(24,30) if k not in (n>>5&31,n>>16&31))
@@ -193,6 +209,56 @@ def entries(selected,category):
                 distinct+=[f"ldxp {zr},{'x' if z==3 else 'w'}{other},[x{scratch}]"]
             else: distinct+=[f"ldxr{suff} {zr},[x{scratch}]"]
             yield word+"-different",word,{"before":distinct}
+
+def mops_result(entry,inputs,raw,symbols,layout,reference):
+    """Check P/M/E independently; record the implementation's A/B choice."""
+    n=int(entry["word"],16); d,s,c=n&31,n>>16&31,n>>5&31
+    mem=layout["memory"]; arena=symbols["data_arena"]+16
+    out=bytearray(raw); options=[]
+    if len(raw)!=len(inputs)*layout.size: raise ValueError("short MOPS capture")
+    for j,input_record in enumerate(inputs):
+        at=j*layout.size; flags_off=at+layout["NZCV"]
+        flags=int.from_bytes(out[flags_off:flags_off+8],"little")
+        options.append("B" if flags&(1<<29) else "A")
+        # For a forced forward copy or set, C is the architecturally allowed
+        # implementation selector. Keep all other bits, addresses and bytes.
+        out[flags_off:flags_off+8]=(flags&~(1<<29)).to_bytes(8,"little")
+        if not reference: continue
+        def get(r):
+            off=layout[f"X{r}"];return int.from_bytes(input_record[off:off+8],"little")
+        def put(r,value):
+            off=layout[f"X{r}"];expected[off:off+8]=value.to_bytes(8,"little")
+        expected=bytearray(input_record); size=get(c); dest=get(d)-arena
+        if not 0<size<=96 or not 0<=dest<=256-size: raise ValueError("MOPS destination outside measured arena")
+        if entry["form"].startswith("cpy"):
+            src=get(s)-arena
+            if not dest<src<dest+size or src+size>256: raise ValueError("MOPS copy direction not constrained")
+            expected[mem+dest:mem+dest+size]=input_record[mem+src:mem+src+size]
+            put(s,get(s)+size)
+        else:
+            expected[mem+dest:mem+dest+size]=bytes([get(s)&255])*size
+        put(d,get(d)+size);put(c,0)
+        expected[layout["NZCV"]:layout["NZCV"]+8]=bytes(8)
+        got=out[at:at+layout.size]
+        if got!=expected:
+            offset=next(i for i,(a,b) in enumerate(zip(got,expected)) if a!=b)
+            raise ValueError(f"{entry['key']} input {j}: MOPS expected {layout.field(offset)} byte {offset}={expected[offset]:02x}, got {got[offset]:02x}")
+    return bytes(out),options
+
+
+def negative_offsets(entry,layout):
+    # First fixed input starts at byte 32. Isolate each mutation: the full
+    # state comparator must name exactly one affected field, not just fail.
+    yield "leading sentinel",layout["pre_guard"]+15,0x80,"pre_guard"
+    yield "arena byte",layout["memory"]+32,0x04,"memory"
+    yield "trailing sentinel",layout["post_guard"],0x40,"post_guard"
+    rn=(int(entry["word"],16)>>5)&31
+    base="SP" if rn==31 else f"X{rn}"
+    if base!="X0":
+        yield "base/writeback",layout[base],0x08,base
+    if entry["form"]=="ld1":
+        yield "structure high lane",layout["V0"]+15,0x80,"V0"
+
 
 def access_width(n,mn):
     # Scalar B/H/W/X; SIMD/FP transfer Qt encodes size==0 and opc<1>==1.
@@ -238,7 +304,14 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
         put("SP",stack);put("NZCV",(i%16)<<28);put("FPSR",((i%2)<<27)|(i%32))
         put("FPCR",(i%4)<<22)
         for k in range(288): blob[layout["pre_guard"]+k]=(k*71+17+13*i)%256
-        if mn in TAGPTR:
+        if MOPS.fullmatch(mn):
+            # dst < src and the regions overlap: Arm mandates the forward
+            # direction rather than an implementation-defined choice. The
+            # six lengths and destinations include the real page boundary.
+            dest=(112,80,96,64,32,48)[i%6]; length=16*(i%6+1)
+            put(f"X{n&31}",arena+dest);put(f"X{rn}",length)
+            put(f"X{rm}",arena+dest+8 if mn.startswith("cpy") else (0,0x55,0xfc,0xc3,0x80,0xff)[i%6])
+        elif mn in TAGPTR:
             # Register-only pointer arithmetic: top-byte tags are operands,
             # never memory addresses. Keep IRG's choice deterministic by
             # excluding all tags but zero; the PROT_MTE auxiliary case checks

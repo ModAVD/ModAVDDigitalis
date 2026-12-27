@@ -81,6 +81,31 @@ with tempfile.TemporaryDirectory() as tmp:
         finally: worker.stop()
     print("Validated scaled, register, pre-indexed, unaligned and cross-page values.")
 
+    # Each corpus phase executes inside the *adjacent* complete MOPS group.
+    # A fresh ELF per target makes main/epilogue probes independent of each
+    # other; the answer checks all bytes, end pointers and zero remaining count.
+    cases={"1d010443":"cpyp","1d410443":"cpym","1d810443":"cpye","19c6465a":"setm"}
+    for w,mn in cases.items():
+        selected={w:memory.form(int(w,16),mn)}
+        (path/"p.S").write_text(oracle.source(list(memory.entries(selected,"mem-pair"))))
+        subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
+        subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
+        syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
+              subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True).splitlines()
+              if ln.split()[-1] in ("safe_stack","data_arena")}
+        e={"key":w,"word":w,"form":mn}
+        records=memory.seeds(e,54017,syms["safe_stack"],False,syms,oracle.LAYOUT)
+        worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
+        try: actual=worker.ask(0,records)
+        finally: worker.stop()
+        memory.mops_result(e,records,actual,syms,oracle.LAYOUT,True)
+        damaged=bytearray(actual);damaged[oracle.LAYOUT["memory"]+112]^=1
+        try: memory.mops_result(e,records,damaged,syms,oracle.LAYOUT,True)
+        except ValueError as err:
+            if "memory byte" not in str(err): raise
+        else: raise ValueError(f"{w}: wrong copied/set byte passed")
+    print("MOPS copy prologue/main/epilogue and set: byte, counter, pointer and flag controls validated.")
+
     # A zero-filled read-only pad would let an always-zero literal load pass.
     # Check the value at the *exact* extreme signed location in the ELF image.
     words=("58800000","587fffe0")

@@ -222,12 +222,17 @@ def main():
                 t=time.monotonic()
                 raw=worker.ask(entry["index"],blobs)
                 timings["measure"]=time.monotonic()-t
+                if isinstance(entry["chain"],dict) and entry["chain"].get("mops"):
+                    descriptor=oracle.OWNERS[meta["category"]]
+                    raw,row["mops_implementation_options"]=descriptor.mops_result(
+                        entry,blobs,raw,chunk["symbols"],oracle.LAYOUT,native or qemu)
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
                 if profile and row["expected_tier"]=="heavy":
                     row["tier_after"]=worker.require(entry["pc"],("heavy",),start=entry["hot_pc"],end=entry["end_pc"])
                 elif profile and lite:
-                    row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"),end=entry["end_pc"])
+                    start=entry["hot_pc"] if isinstance(entry["chain"],dict) and entry["chain"].get("leading") else entry["pc"]
+                    row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"),start=start,end=entry["end_pc"])
                 elif profile:
                     row["tier_after"]="no translated region; support receipt requires interpreter fallback"
                     if worker.evidence(entry["pc"],entry["hot_pc"]): raise ProbeError("unexpected translation for fallback case")
@@ -243,11 +248,22 @@ def main():
                     expected=zlib.decompress(ref)
                     if a.negative=="wrong-value":
                         if raw!=expected: raise ProbeError("negative control precondition failed")
-                        flip=bytearray(expected);flip[0]^=1
-                        if mismatch(bytes(flip),raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"])[0]:
-                            print("negative control: wrong X0 rejected",file=sys.stderr)
-                            raise SystemExit(1)
-                        raise ProbeError("corrupted result unexpectedly passed")
+                        controls=[("X0",oracle.LAYOUT["X0"],1,"X0")]
+                        descriptor=oracle.OWNERS[meta["category"]]
+                        if hasattr(descriptor,"negative_offsets"):
+                            controls.extend(descriptor.negative_offsets(entry,oracle.LAYOUT))
+                        for label,offset,mask,field in controls:
+                            flip=bytearray(expected)
+                            flip[offset]^=mask
+                            observed,_=mismatch(bytes(flip),raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"])
+                            if (len(observed)!=1 or observed[0]["case"]!=0 or
+                                    [d["field"] for d in observed[0]["diffs"]]!=[field]):
+                                raise ProbeError("corrupted result did not fail on the intended field: "+label)
+                        # Print success diagnostics only after every check of
+                        # this category passed (CI greps the X0 control line).
+                        for label,_,_,_ in controls:
+                            print(f"negative control: wrong {label} rejected",file=sys.stderr)
+                        raise SystemExit(1)
                     wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"])
                     seen.update(accepted)
                     row["status"]="failed" if wrong else "known-failure" if accepted else "passed"

@@ -96,6 +96,19 @@ All data bytes, guard bytes, registers and flags are compared to an independent
 execution; a memory access that did nothing is not by itself a success.
 Explicit exclusive-store pairs compare matched, cleared, and different-page
 reservations. Baseline LSE covers ADD/CLR/EOR/SET, signed/unsigned MIN/MAX, SWP and CAS for every width and acquire/release variant. Recent LSUI/LSE128 encodings run on the same owned user pages and on a pinned QEMU 11.1.4 Linux-user reference (the Debian amd64 package is checked by SHA-256; see `qemu-reference.sh`). Either native or QEMU must produce a value: a decoder-accepted word with two unsupported references fails explicitly rather than passing. Same-block consumers also use the loaded value, writeback base or result of an atomic operation.
+For MOPS, each selected CPY/CPYF/SET word is measured at its exact PC inside
+its architecturally required adjacent prologue/main/epilogue group. The
+destination overlaps below the source to specify forward copying; a snapshot
+of the original source bytes supplies a separate value check. For every input,
+the harness checks all bytes, end pointers, zero remaining count, flags, and
+guards. Only the implementation's valid algorithm selector (PSTATE.C) is
+normalized for cross-CPU comparisons; its original A/B choice is recorded.
+The two SETG corpus words stay pending until allocation tags are compared on
+a tagged mapping, and the R31 copy is reported as an operand constraint.
+Negative controls for ordinary transfers flip one memory byte, each guard and
+the writeback base independently; SIMD structure loads additionally corrupt
+the high lane. An expected failure must name the exact field and input.
+
 Instructions whose register overlap makes writeback architecturally
 CONSTRAINED UNPREDICTABLE stay listed at their exact encodings. Unscheduled
 address forms likewise remain in the monotonic inventory, not counted as passes.
