@@ -1,0 +1,149 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc b/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
+index cb206f367a3702014d8ae238024dfb3489829a57..5b5b40d3619caaeb5d25a799986714fd42f75a15 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
+@@ -313,8 +313,26 @@ bool AddressBounds::IsBaseUntagged() {
+   return is_pc_relative || Use(GetBase());
+ }
+ 
+-bool AddressBounds::IsIndexedUntagged(bool is_index_32bit, uint8_t shift) {
+-  return Use(Add(GetBase(), is_index_32bit ? MakeBound(32 + shift, 0) : GetSource2(shift)));
++AddressBounds::IndexedAccess AddressBounds::PrepareIndexedAccess(bool is_index_32bit,
++                                                                 uint8_t shift) {
++  const Bound index = is_index_32bit ? MakeBound(32 + shift, 0) : GetSource2(shift);
++  if (Use(Add(GetBase(), index))) {
++    return IndexedAccess::kDirect;
++  }
++  // A pointer loaded inside the region may have no bound, even when its
++  // index is small. Check it once so later accesses can reuse the bound.
++  // Use also records any entry checks the index depends on.
++  if (GetBase().bits == kUnknown) {
++    if (!CanCheckBase()) {
++      // A previous check failed here. Do not make the next access to the
++      // same pointer leave the region too.
++      MaskBase();
++    } else if (Use(Add({kCheckedBits, 0}, index))) {
++      CheckBase();
++      return IndexedAccess::kCheckBase;
++    }
++  }
++  return IndexedAccess::kMaskSum;
+ }
+ 
+ Bound AddressBounds::GetBase() const {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds.h b/cpu_emulation/heavy_optimizer/arm64/address_bounds.h
+index fc5908a043f2642669754f096e176edd1bebc36b..728b2a5ad26258dd931712518d91b5b6dedcce84 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/address_bounds.h
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds.h
+@@ -92,10 +92,12 @@ class AddressBounds {
+   // The current instruction writes X0-X30 or kSp.
+   void SetReg(uint8_t reg);
+ 
+-  // Whether it can access memory at its base register, or at the sum of base
+-  // and index register, as they are.
++  // Whether the base can be used without masking its top byte.
+   [[nodiscard]] bool IsBaseUntagged();
+-  [[nodiscard]] bool IsIndexedUntagged(bool is_index_32bit, uint8_t shift);
++  // How to form a register-offset address. kCheckBase requires the caller
++  // to check the base before the memory access, not the sum.
++  enum class IndexedAccess { kDirect, kCheckBase, kMaskSum };
++  [[nodiscard]] IndexedAccess PrepareIndexedAccess(bool is_index_32bit, uint8_t shift);
+   // Whether it is worth to check the base register right before the access.
+   [[nodiscard]] bool CanCheckBase() const;
+   void CheckBase();
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc b/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
+index d4b2f0e9e6ac10ca6786a828753f5bac088afc6c..9091622043244c322fb4bf0cc6be6a0fffc1074c 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
+@@ -145,6 +145,43 @@ class Arm64AddressBoundsTest : public ::testing::Test {
+   uint64_t seed_ = 0x5eed;
+ };
+ 
++TEST_F(Arm64AddressBoundsTest, IndexedAccessReusesCheckedBase) {
++  using Access = AddressBounds::IndexedAccess;
++  constexpr GuestAddr kStart = 0x1000;
++  constexpr uint32_t kIndexed = 0xf8627823;  // ldr x3, [x1, x2, lsl #3]
++  Arena arena;
++  AddressBounds::LoopHeads heads;
++  AddressBounds bounds(&arena, kStart, NoFailedTagChecks, &heads);
++  bounds.StartInsn(kStart, 0xf9400001, true);  // ldr x1, [x0]
++  bounds.SetReg(1);
++  bounds.StartInsn(kStart + 4, kIndexed, true);
++  EXPECT_EQ(bounds.PrepareIndexedAccess(false, 3), Access::kCheckBase);
++  EXPECT_EQ(bounds.entry_regs(), 1u << 2);
++  bounds.SetReg(3);
++  bounds.StartInsn(kStart + 8, kIndexed, true);
++  EXPECT_EQ(bounds.PrepareIndexedAccess(false, 3), Access::kDirect);
++  bounds.SetReg(3);
++  bounds.StartInsn(kStart + 12, 0xf9400002, true);  // ldr x2, [x0]
++  bounds.SetReg(2);
++  bounds.StartInsn(kStart + 16, kIndexed, true);
++  EXPECT_EQ(bounds.PrepareIndexedAccess(false, 3), Access::kMaskSum);
++}
++
++TEST_F(Arm64AddressBoundsTest, IndexedAccessKeepsFailedCheckMasked) {
++  Arena arena;
++  AddressBounds::LoopHeads heads;
++  auto failed = [](GuestAddr pc) { return pc == 0x1004 ? 1u << 1 : 0u; };
++  AddressBounds bounds(&arena, 0x1000, failed, &heads);
++  bounds.StartInsn(0x1000, 0xf9400001, true);  // ldr x1, [x0]
++  bounds.SetReg(1);
++  bounds.StartInsn(0x1004, 0xf862d823, true);  // ldr x3, [x1, w2, sxtw #3]
++  EXPECT_EQ(bounds.PrepareIndexedAccess(true, 3), AddressBounds::IndexedAccess::kMaskSum);
++  bounds.SetReg(3);
++  bounds.StartInsn(0x1008, 0xf8627824, true);  // ldr x4, [x1, x2, lsl #3]
++  EXPECT_EQ(bounds.PrepareIndexedAccess(false, 3), AddressBounds::IndexedAccess::kMaskSum);
++  EXPECT_EQ(bounds.entry_regs(), 0u);
++}
++
+ TEST_F(Arm64AddressBoundsTest, UpdatingAnEarlierLoopHeadPreservesItsSuccessor) {
+   Arena arena;
+   constexpr GuestAddr kStart = 0x1000;
+@@ -457,6 +494,20 @@ class Arm64HeavyTagCheckFuzz : public Arm64AddressBoundsTest {
+   uint32_t num_tagged_ = 1;
+ };
+ 
++TEST_F(Arm64HeavyTagCheckFuzz, ReloadedIndexedBase) {
++  const std::vector<uint32_t> code = {
++      0xf9400001,  // ldr x1, [x0]
++      0xf8667822,  // ldr x2, [x1, x6, lsl #3]
++      0xf8265823,  // str x3, [x1, w6, uxtw #3]
++      0xf866d821,  // ldr x1, [x1, w6, sxtw #3]
++  };
++  for (int i = 0; i < 64; ++i) {
++    num_tagged_ = i % 2 ? 2 : 1 << 20;
++    RunOne(code, NoFailedTagChecks);
++    RunOne(code, [](GuestAddr) { return 1u << 1; });
++  }
++}
++
+ TEST_F(Arm64HeavyTagCheckFuzz, SameResultAsInterpreter) {
+   int num_failed = 0, num_passed = 0;
+   for (int i = 0; i < 6000 && !HasFailure(); i++) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 8cffb0ebe8b7b759737f6eb69da0377657347729..0dc8b9686aa1372088d53057397d6a7677187e66 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -17127,10 +17127,20 @@ x86_64::MemoryOperand HeavyOptimizerFrontend::RegOffsetAddress(Register base,
+         Copy(address.index), static_cast<int8_t>(shift_amount)));
+   }
+   const bool is_index_32bit = extend_type == 0b010 || extend_type == 0b110;
+-  if (assume_untagged_addresses_ ||
+-      (address_bounds_ && address_bounds_->IsIndexedUntagged(is_index_32bit, shift_amount))) {
++  if (assume_untagged_addresses_) {
+     return address;
+   }
++  if (address_bounds_) {
++    switch (address_bounds_->PrepareIndexedAccess(is_index_32bit, shift_amount)) {
++      case AddressBounds::IndexedAccess::kCheckBase:
++        CheckTag(base, GetInsnAddr());
++        return address;
++      case AddressBounds::IndexedAccess::kDirect:
++        return address;
++      case AddressBounds::IndexedAccess::kMaskSum:
++        break;
++    }
++  }
+   return {.base = ClearTopByte(std::get<0>(Gen<x86_64::LeaqRegOp>(address)))};
+ }
+ 
