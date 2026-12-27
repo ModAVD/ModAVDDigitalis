@@ -91,6 +91,15 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0048-adaptive-polymorphic-blr`](0048-adaptive-polymorphic-blr.patch) | `BLR` 反复调用两个不同目标时，优化翻译器为这两个目标生成快速跳转。 | When a `BLR` repeatedly calls two distinct targets, the optimizing translator emits fast branches for both. |
 | [`0049-runtime-diagnostics`](0049-runtime-diagnostics.patch) | 用 `runtime-diagnostics` 打开 `JIT break`、客体库加载和解释器采样日志。 | The `runtime-diagnostics` flag enables `JIT break`, guest library loading and interpreter sample logs. |
 | [`0066-longer-hot-regions`](0066-longer-hot-regions.patch) | 优化翻译器翻到一段代码的末尾时，接着翻译附近跑过的跳转目标，一次多跑几条指令再换下一段。 | At the end of a piece of code, the optimizing translator goes on at nearby jump targets that have run, so more instructions run before it hands over to the next piece. |
+| [`0072-compact-lifetime`](0072-compact-lifetime.patch) | 缩小寄存器生存期记录，按实际使用顺序构造，避免预先写入全部预留空间。 | Keep register lifetimes compact and construct them on first use. |
+| [`0073-address-history`](0073-address-history.patch) | 按段保存地址范围检查的历史，用快照与变更记录减少逐条复制。 | Record address bounds with segmented checkpoints and register changes. |
+| [`0074-compact-recovery`](0074-compact-recovery.patch) | 分段存放故障恢复地址，密集时使用相对偏移，稀疏时保留完整地址。 | Store recovery points in chunks using local offsets with a full-width fallback. |
+| [`0075-atomic-arena-slots`](0075-atomic-arena-slots.patch) | 用固定数量的原子槽交接空闲映射，消除并发复用链表节点时的竞争。 | Hand off free mappings in bounded atomic slots without racing on recycled links. |
+| [`0076-arena-container-pool`](0076-arena-container-pool.patch) | 为容器复用可容纳完整请求的现有内存块，减少临时映射和释放。 | Reuse the existing arena pool for contiguous container storage that fits a full block. |
+| [`0077-batch-code-fields`](0077-batch-code-fields.patch) | 合并机器码相邻字段写入，为重定位和本地跳转表预留起始空间。 | Emit adjacent instruction fields together and reserve initial relocation and jump storage. |
+| [`0078-shadow-span`](0078-shadow-span.patch) | 成组检查连续页的执行权限，减少首次重建映射表时的重复读取。 | Scan adjacent executable page bits together while rebuilding memory mappings. |
+| [`0079-compact-exits`](0079-compact-exits.patch) | 在可达范围内使用短跳转，缩小间接分派和故障恢复代码。 | Shorten bounded local branches in indirect dispatch and fault recovery code. |
+| [`0080-benchmark-stop`](0080-benchmark-stop.patch) | 修正调用基准的停止位置，在预热和正式循环后校验寄存器。 | Keep the call benchmark stop distinct from its leaf and verify the iteration counts. |
 
 ## 更换代码和系统接口 / Replaced code and system interfaces
 

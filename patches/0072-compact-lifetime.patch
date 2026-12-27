@@ -1,0 +1,164 @@
+diff --git a/cpu_emulation/backend/common/reg_alloc_no_spills.cc b/cpu_emulation/backend/common/reg_alloc_no_spills.cc
+index 0802d3d2480ac26045ff6b7081b66ac4bd07d8af..04f0bfe98984c1566e4222fa1d66675e37d58c82 100644
+--- a/cpu_emulation/backend/common/reg_alloc_no_spills.cc
++++ b/cpu_emulation/backend/common/reg_alloc_no_spills.cc
+@@ -31,6 +31,8 @@
+ #include <algorithm>  // std::fill, std::max
+ #include <cstddef>
+ #include <cstdint>
++#include <memory>  // std::construct_at
++#include <type_traits>
+ 
+ #include "berberis/backend/common/machine_ir.h"
+ #include "berberis/base/arena_alloc.h"
+@@ -66,10 +68,15 @@ struct Lifetime {
+   // Register class that fits all accesses.
+   const MachineRegClass* reg_class;
+   CoalescingLink* first_link;
+-  CoalescingLink* last_link;
++  // The list tail is only used by collection and coalescing. Assignment
++  // starts after the final merge and never reads it again.
++  union Assignment {
++    constexpr Assignment() : last_link(nullptr) {}
++    CoalescingLink* last_link;
++    MachineReg hard_reg;
++  } assignment;
+   // If set, this lifetime is not in use anymore.
+   Lifetime* merged_into;
+-  MachineReg hard_reg;
+ };
+ 
+ class TickSet {
+@@ -123,7 +130,7 @@ class NoSpillsAllocator {
+   explicit NoSpillsAllocator(MachineIR* machine_ir)
+       : machine_ir_(machine_ir),
+         arena_(machine_ir->arena()),
+-        lifetimes_(NewArrayInArena<Lifetime>(arena_, machine_ir->NumVReg())),
++        lifetimes_(ArenaAllocator<Lifetime>(arena_).allocate(machine_ir->NumVReg())),
+         vreg_lifetimes_(machine_ir->NumVReg(), &no_lifetime_, arena_),
+         unused_live_ins_(arena_) {}
+ 
+@@ -176,7 +183,9 @@ class NoSpillsAllocator {
+   int tick_ = 0;
+   // Begin of the current basic block.
+   int bb_tick_ = 0;
+-  // Sorted by begin. There is one for each virtual register in use.
++  // Only the first num_lifetimes_ slots have live objects. Construct them in
++  // begin order as registers are encountered, including on early fallback.
++  static_assert(std::is_trivially_destructible_v<Lifetime>);
+   Lifetime* lifetimes_;
+   int num_lifetimes_ = 0;
+   // Stands for the lifetime of a virtual register that was not seen yet. Never live.
+@@ -192,8 +201,7 @@ Lifetime* NoSpillsAllocator::StartLiveRange(MachineReg vreg, int begin) {
+   if (lifetime != &no_lifetime_) {
+     next = NewInArena<LiveRange>(arena_, lifetime->range);
+   } else {
+-    lifetime = &lifetimes_[num_lifetimes_++];
+-    *lifetime = {};
++    lifetime = std::construct_at(&lifetimes_[num_lifetimes_++]);
+   }
+   lifetime->range = {begin, begin, next};
+   return lifetime;
+@@ -235,12 +243,12 @@ bool NoSpillsAllocator::AddDef(MachineReg vreg, const MachineRegKind& reg_kind,
+ 
+ void NoSpillsAllocator::AddLink(Lifetime* lifetime, Lifetime* other) {
+   auto* link = NewInArena<CoalescingLink>(arena_, CoalescingLink{other, nullptr});
+-  if (lifetime->last_link) {
+-    lifetime->last_link->next = link;
++  if (lifetime->assignment.last_link) {
++    lifetime->assignment.last_link->next = link;
+   } else {
+     lifetime->first_link = link;
+   }
+-  lifetime->last_link = link;
++  lifetime->assignment.last_link = link;
+ }
+ 
+ bool NoSpillsAllocator::AddInsn(const MachineInsn* insn) {
+@@ -333,8 +341,8 @@ void NoSpillsAllocator::Merge(Lifetime* lifetime, Lifetime* other) {
+ 
+   // The lifetimes linked to 'other' do not get links to 'lifetime' instead. That makes no
+   // difference: if they do not merge into 'lifetime' now, they interfere with it from now on.
+-  lifetime->last_link->next = other->first_link;
+-  lifetime->last_link = other->last_link;
++  lifetime->assignment.last_link->next = other->first_link;
++  lifetime->assignment.last_link = other->assignment.last_link;
+ 
+   other->merged_into = lifetime;
+ }
+@@ -383,31 +391,37 @@ bool NoSpillsAllocator::AssignHardRegs() {
+       continue;
+     }
+     CHECK(lifetime->reg_class);
++    MachineReg assigned;
+     for (MachineReg hard_reg : *lifetime->reg_class) {
+       TickSet occupied(&words[num_words * hard_reg.reg()]);
+       if (!occupied.Intersects(*lifetime)) {
+         occupied.Add(*lifetime);
+-        lifetime->hard_reg = hard_reg;
++        assigned = hard_reg;
+         break;
+       }
+     }
+-    if (lifetime->hard_reg.IsInvalidReg()) {
++    if (assigned.IsInvalidReg()) {
+       return false;
+     }
++    std::construct_at(&lifetime->assignment.hard_reg, assigned);
+   }
+   return true;
+ }
+ 
+ void NoSpillsAllocator::Rewrite() {
+   for (int i = 0; i < num_lifetimes_; ++i) {
+-    lifetimes_[i].hard_reg = GetMerged(&lifetimes_[i])->hard_reg;
++    if (auto* parent = lifetimes_[i].merged_into) {
++      // AssignHardRegs constructed registers only for representatives.
++      std::construct_at(&lifetimes_[i].assignment.hard_reg,
++                        GetMerged(parent)->assignment.hard_reg);
++    }
+   }
+   for (auto* bb : machine_ir_->bb_list()) {
+     for (auto* insn : bb->insn_list()) {
+       MachineReg* regs = insn->reg_operands();
+       for (int i = 0; i < insn->NumRegOperands(); ++i) {
+         if (regs[i].IsVReg()) {
+-          regs[i] = vreg_lifetimes_[regs[i].GetVRegIndex()]->hard_reg;
++          regs[i] = vreg_lifetimes_[regs[i].GetVRegIndex()]->assignment.hard_reg;
+         }
+       }
+     }
+diff --git a/cpu_emulation/backend/common/reg_alloc_no_spills_test.cc b/cpu_emulation/backend/common/reg_alloc_no_spills_test.cc
+index 2bc660c5f6d05b25b9ba6309f5bb7cc8c8bea34c..fd76f3b22d1d38684ce062230a5a678b200b2ead 100644
+--- a/cpu_emulation/backend/common/reg_alloc_no_spills_test.cc
++++ b/cpu_emulation/backend/common/reg_alloc_no_spills_test.cc
+@@ -144,6 +144,29 @@ TEST_F(RegAllocNoSpillsTest, CoalescesAcrossBasicBlocks) {
+   }));
+ }
+ 
++TEST_F(RegAllocNoSpillsTest, SparseVRegsCanMergeIntoFirstLifetime) {
++  // Use a high virtual register first and leave holes. The first
++  // constructed lifetime can later merge with lower register numbers.
++  EXPECT_TRUE(CheckSameResult([](berberis::MachineIR* ir) {
++    auto* bb = AddBasicBlock(ir, {}, {{Def(kNumVReg - 1)}}, {});
++    AddCopy(ir, bb, Def(0), Use(kNumVReg - 1));
++    AddCopy(ir, bb, Def(31), Use(0));
++    AddInsn(ir, bb, {Use(31)}, kMachineInsnDefault);
++  }));
++}
++
++TEST_F(RegAllocNoSpillsTest, MergesThroughTheLastCopyLink) {
++  // Each new merge appends more links while processing the current tail.
++  // Keep another value live so register assignment order is observable.
++  EXPECT_TRUE(CheckSameResult([](berberis::MachineIR* ir) {
++    auto* bb = AddBasicBlock(ir, {}, {{Def(0)}, {Def(1)}}, {});
++    for (int i = 2; i < kNumVReg; ++i) {
++      AddCopy(ir, bb, Def(i), Use(i - 1));
++    }
++    AddInsn(ir, bb, {Use(0), Use(kNumVReg - 1)}, kMachineInsnDefault);
++  }));
++}
++
+ TEST_F(RegAllocNoSpillsTest, CopyToItself) {
+   EXPECT_TRUE(CheckSameResult([](berberis::MachineIR* ir) {
+     auto* bb = AddBasicBlock(ir, {}, {{Def(0)}}, {});
