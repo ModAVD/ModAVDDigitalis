@@ -17,7 +17,18 @@ for tag in google_apis default aosp_atd google_atd; do
 done
 if [[ -z "$image" ]]; then echo "No official Android 17 x86_64 SDK image" >&2; exit 1; fi
 sdkmanager --install platform-tools emulator "$image"
-printf 'no\n' | avdmanager create avd --name digitalis-ci --package "$image"
+# sdkmanager/avdmanager and the native emulator can pick different user-home
+# defaults on runner images. Use one explicit directory for both sides, and
+# verify the registered AVD is visible *before* waiting for ADB.
+export ANDROID_USER_HOME="$RUNNER_TEMP/digitalis-android"
+export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+mkdir -p "$ANDROID_AVD_HOME"
+avdmanager create avd --name digitalis-ci --package "$image" --device pixel_6 \
+  --path "$ANDROID_AVD_HOME/digitalis-ci.avd" </dev/null
+test -s "$ANDROID_AVD_HOME/digitalis-ci.ini"
+test -s "$ANDROID_AVD_HOME/digitalis-ci.avd/config.ini"
+emulator -list-avds | grep -Fx digitalis-ci
 emulator -accel-check
 emulator @digitalis-ci -port 5560 -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect \
   -accel on -cores 2 -memory 2048 >"$out/emulator.log" 2>&1 &
