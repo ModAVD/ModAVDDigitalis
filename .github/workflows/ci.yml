@@ -354,8 +354,12 @@ jobs:
           if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
              git cat-file -e "$BASE:tests/programs/features.txt" 2>/dev/null; then
             git show "$BASE:tests/programs/features.txt" > previous-features.txt
-            previous+=(--previous-features previous-features.txt)
+          else
+            # The first revision and its squash-merge build may have a base
+            # without B's catalog. Preserve the already-reviewed B1 features.
+            cp tests/programs/features-b1-baseline.txt previous-features.txt
           fi
+          previous+=(--previous-features previous-features.txt)
           if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
              git cat-file -e "$BASE:tests/programs/syscall-subitems.json" 2>/dev/null; then
             git show "$BASE:tests/programs/syscall-subitems.json" > previous-catalog.json

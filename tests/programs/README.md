@@ -10,17 +10,15 @@ a nonblocking pipe; it does not act on machine-wide resources.
 The independent expectations in expectations.json are compared with each
 native and translated observation: return values, signed negative Linux
 errno, actual file/pipe bytes, stat fields and guards, a full epoll event,
-and a nonzero process exit status. File descriptor and inode/device/user
-identities that differ across machines are checked via invariant relations,
-not compared as absolute identities. Field coverage is bounded to the listed
-cases: stat timestamps and additional fcntl commands are not exhaustive yet.
+and a nonzero process exit status. File descriptor allocation is checked by explicit value/invariant tests;
+inode/device/user identities and stat timestamps are compared with the
+independent metadata from the same runner. The declared command/flag/field
+subitem catalog and exact pending list bound the coverage claim.
 
 On a **native Linux AArch64** machine the reference build is:
 
 ```sh
 mkdir -p reference/work
-printf 'abcdefg!' > reference/work/fixture
-chmod 0640 reference/work/fixture
 gcc -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector \
     -fno-pie -no-pie -static -nostdlib -Wl,-e,_start \
     tests/programs/syscalls.c tests/programs/start.S -o reference/probe
@@ -58,15 +56,16 @@ Coverage reconciles the actual patched source syscall switch exported by the
 component job (explicit ENOSYS branches are unsupported). A missing or
 duplicate observation, malformed record, changed value, wrong exit status,
 missing mode report, stale pending entry or unlisted supported item fails.
-Each mode changes one expected operand as a negative control and checks that
-the real comparator returns its mismatch exit code. This is separate from the
-ordinary comparison; the branch contains no incorrect expectation.
+One negative control changes only the interpret-only actual observed value
+and verifies the exact mode-specific comparator failure. The branch does
+not contain an incorrect expected value.
 
 To add a case, record a new actual value in the guest source with a unique
 (syscall number, case number), specify the independent expected value and
 description, and confirm the same binary on native ARM and all three modes.
-If a supported syscall is covered for the first time, remove its exact name
-from not-yet-tested.txt only when it has genuine value evidence.
+Remove an exact subitem from not-yet-tested.txt only when the independent
+native and each translated mode have genuine comparison evidence. Exact
+known-wrong observations are separately identified as measured, not correct.
 features.txt lists the other planned program suites and concrete
 subfeatures, not implemented in the first batch. Keep those entries pending
 until their own value gates run. No pending item is counted as a pass.
@@ -79,7 +78,7 @@ now uses a file-backed initialized guard seed and checks its value via
 canaries. CI logs program headers. The zero-filesz loader behavior remains a
 named pending program test, not an accepted syscall mismatch. Reproduce the
 original ELF from the first PR head with its original compile command.
-The interpret-only job also runs an isolated negative control with an invalid argument for fstat only; the exit checker must fail that family while preserving all 12 other families and their checked values.
+The interpret-only job also runs an isolated negative control with an invalid argument for fstat only; the exit checker must fail that family while preserving the independently recorded statuses of all other groups.
 
 ## First-batch revision
 
