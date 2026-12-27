@@ -34,6 +34,9 @@ def main(top, dest):
                  "cpu_emulation/decoder/arm64_test/arm64_decoder_undefined_baseline.txt",
                  "cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt"):
         shutil.copyfile(bt / name, root / "inventory" / Path(name).name)
+    receipts = dest / "insn-inventory"
+    for name in ("tiers.txt","decode.txt","extra-words.txt"):
+        shutil.copyfile(receipts / name, root / "inventory" / name)
     with (root / "SHA256SUMS").open("w") as sums:
         for path in sorted(p for p in root.rglob("*") if p.is_file() and p.name != "SHA256SUMS"):
             print(hashlib.sha256(path.read_bytes()).hexdigest(), path.relative_to(root),
