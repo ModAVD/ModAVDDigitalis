@@ -14,7 +14,7 @@ import sys
 import time
 import zlib
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle
+import oracle, fp_observer
 
 
 class ProbeError(RuntimeError): pass
@@ -59,6 +59,8 @@ class Worker:
         self.map=map_path(self.proc.pid) if profile else None
         self.elf=Path(cmd[-1]).name
     def ask(self,index,blobs,warm=0):
+        if len(blobs) > oracle.MAX_CASES and not warm:
+            return b"".join(self.ask(index,blobs[i:i+oracle.MAX_CASES]) for i in range(0,len(blobs),oracle.MAX_CASES))
         payload=struct.pack("<QQQ",index,len(blobs),warm)+b"".join(blobs)
         strict_write(self.proc.stdin.fileno(),payload)
         return strict_read(self.proc.stdout.fileno(),1 if warm else len(blobs)*oracle.RECORD)
@@ -125,7 +127,7 @@ def load_known():
     return rows
 
 
-def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None):
+def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None,compact=False):
     if len(expected)!=len(actual): raise ProbeError("reference or result length changed")
     observations=[]; accepted=set()
     for i,blob in enumerate(blobs):
@@ -151,6 +153,7 @@ def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None):
             accepted.add(key)
         else:
             observations.append(observed)
+            if compact and len(observations) > 1: continue  # all records remain in the shard JSON
             print(json.dumps({**observed,"encoding":entry["word"],"asm":entry["asm"],"seed":seed,
                               "input_bytes":blob.hex()}),file=sys.stderr)
     return observations,accepted
@@ -185,6 +188,7 @@ def main():
         native=a.mode=="native"; qemu=a.mode=="qemu"; digitalis=a.mode in oracle.MODES
         cmd=[str(elf)] if native else ["qemu-aarch64","-cpu","max",str(elf)] if qemu else [
                 "bash",str(oracle.HERE/"run-guest.sh"),a.mode,str(a.root.resolve()),str(elf)]
+        observer = fp_observer.Mailbox(chunk) if digitalis and getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False) else None
         ref_dir=a.reference/("native" if native else "answers")
         ref_dir.mkdir(exist_ok=True)
         worker=None
@@ -204,6 +208,7 @@ def main():
                 if worker is None:
                     t=time.monotonic()
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
+                    if observer: extra = {**(extra or {}), **observer.env}
                     worker=Worker(cmd,profile,extra)
                     timings["start"]=time.monotonic()-t
                 if a.mode=="two-gear" and heavy and defined:
@@ -218,7 +223,10 @@ def main():
                     if worker.ask(entry["index"],[blobs[0]],1024)!=b"W":
                         raise ProbeError("bad post-install warm acknowledgement")
                 t=time.monotonic()
-                raw=worker.ask(entry["index"],blobs)
+                if observer:
+                    raw,row["executed_paths"]=observer.measure(worker,entry,blobs,a.mode,heavy,lite,defined)
+                else:
+                    raw=worker.ask(entry["index"],blobs)
                 timings["measure"]=time.monotonic()-t
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
@@ -250,7 +258,8 @@ def main():
                         for label,_,_,_ in controls:
                             print(f"negative control: wrong {label} rejected",file=sys.stderr)
                         raise SystemExit(1)
-                    wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"])
+                    wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"],compact=bool(observer))
+                    if observer and wrong: row["unregistered_mismatches"]=wrong
                     seen.update(accepted)
                     row["status"]="failed" if wrong else "known-failure" if accepted else "passed"
                     row["source"]=json.loads((a.reference/"answers"/(key+".json")).read_text())["source"]
@@ -298,6 +307,7 @@ def main():
                         raise SystemExit(1)
                     raise
         if worker: worker.stop()
+        if observer: observer.close()
     if not rows: raise ValueError("no selected probes")
     # XPASS always fails; compare the fixed case/diff tuple, not output hash.
     unexpected=set(k for k in known if k[1]==a.mode and k[0] in rows)-seen

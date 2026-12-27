@@ -131,7 +131,7 @@ def entry_seeds(entry,meta,chunk):
     if owner.__name__=="integer":
         return seeds(entry["word"],meta["seed"],chunk["stack"],meta["weekly"])
     result=owner.seeds(entry,meta["seed"],chunk["stack"],meta["weekly"],chunk["symbols"],LAYOUT)
-    if not 0<len(result)<=MAX_CASES or any(len(b)!=RECORD for b in result):
+    if not 0<len(result)<=getattr(owner,"MAX_INPUTS",MAX_CASES) or any(len(b)!=RECORD for b in result):
         raise ValueError(f"{entry['key']}: invalid input record count or size")
     return result
 

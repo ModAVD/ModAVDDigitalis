@@ -45,6 +45,10 @@ def main():
             mode_totals[category,mode]=(len(got),report["elapsed"])
             for key,entry in got.items():
                 by_key.setdefault(key,{})[mode]=entry
+                if getattr(descriptors.OWNERS[category],"observe_tiers",False) and entry["status"] in ("passed","known-failure"):
+                    paths=entry.get("executed_paths","")
+                    if len(paths)!=entry["case_count"] or set(paths)-set("HLIhl"):
+                        errors.append(f"{key}/{mode}: missing runtime tier witness for formal FP input")
                 if mode=="two-gear":
                     defined,lite,heavy=support[entry["word"]]
                     if defined and heavy and not lite:
