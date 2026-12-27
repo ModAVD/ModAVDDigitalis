@@ -53,6 +53,7 @@ def main():
                    "actual": {k: props[k] for k in ("sys.boot_completed", "ro.build.version.sdk", "ro.product.cpu.abi")},
                    "status": "observed"}],
               "component": {},
+              "gpu_requested": os.environ["ANDROID_TEST_GPU_MODE"],
               "sdk": json.loads(os.environ["ANDROID_TEST_SDK_JSON"])}
 
     def save():

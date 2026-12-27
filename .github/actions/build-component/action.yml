@@ -61,7 +61,35 @@ runs:
     - name: Run the host tests
       shell: bash
       run: |
-        "$RUNNER_TEMP/packaging/scripts/run-host-tests.sh" "$DIGITALIS_WORK/aosp" "$DIGITALIS_WORK/reports"
+        set -euo pipefail
+        reports="$DIGITALIS_WORK/reports"
+        file="$RUNNER_TEMP/packaging/scripts/run-host-tests.sh"
+        # Pinned packaging script writes full logs; record each suite exit without changing its tests.
+        test "$(grep -Fxc '  return "$status"' "$file")" = 1
+        sed -i '/^  return "\$status"$/i\  printf "%s\\n" "$status" > "${report_dir}/${name}.exit"' "$file"
+        mkdir -p "$reports"
+        status=0
+        "$file" "$DIGITALIS_WORK/aosp" "$reports" || status=$?
+        printf '%s\n' "$status" > "$reports/overall.exit"
+        if [[ "$status" != 0 ]]; then
+          echo "Host tests exit=$status"
+          for file in "$reports"/*.txt; do
+            [[ -f "$file" ]] || continue
+            exit_file="${file%.txt}.exit"
+            if [[ ! -f "$exit_file" || "$(cat "$exit_file")" != 0 ]]; then
+              echo "=== Full failure log: $(basename "$file") (exit=$(cat "$exit_file" 2>/dev/null || echo unknown)) ==="
+              cat "$file"
+            fi
+          done
+        fi
+        exit "$status"
+    - name: Keep full host test reports even if a test failed
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: host-test-reports-${{ github.job }}
+        path: ${{ env.DIGITALIS_WORK }}/reports/
+        if-no-files-found: warn
     - name: Bundle
       shell: bash
       env:

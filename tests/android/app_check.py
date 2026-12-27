@@ -85,7 +85,8 @@ def main():
     all_expected.update({f"jni:{key}": val for key, val in JNIVALS.items()})
     results = {key: {"entry": key, "expected": expected, "actual": None, "status": "not-reached"}
                for key, expected in all_expected.items()}
-    report = {"shard": "app", "sdk": json.loads(os.environ["ANDROID_TEST_SDK_JSON"]),
+    report = {"shard": "app", "gpu_requested": os.environ["ANDROID_TEST_GPU_MODE"],
+              "sdk": json.loads(os.environ["ANDROID_TEST_SDK_JSON"]),
               "results": list(results.values())}
 
     def save():

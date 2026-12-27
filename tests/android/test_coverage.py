@@ -58,7 +58,7 @@ class CoveragePolicy(unittest.TestCase):
             boot = path / "android-fixed-boot"
             boot.mkdir()
             (boot / "receipt.json").write_text(json.dumps({
-                "shard": "boot", "sdk": metadata, "vectors": [0]*5, "negative_control": "exit 1",
+                "shard": "boot", "gpu_requested": "swiftshader_indirect", "sdk": metadata, "vectors": [0]*5, "negative_control": "exit 1",
                 "results": [row("boot:android17-x86_64", 1, 1),
                             row("program:arm64-numeric", 17, 17)]}))
             done, errors = collect_receipts(path, "fixed", declared, None)
@@ -67,7 +67,7 @@ class CoveragePolicy(unittest.TestCase):
             app = path / "android-fixed-app"
             app.mkdir()
             (app / "receipt.json").write_text(json.dumps({
-                "shard": "app", "sdk": metadata, "results": [row("jni:int", 91, 92)]}))
+                "shard": "app", "gpu_requested": "software", "sdk": metadata, "results": [row("jni:int", 91, 92)]}))
             done, errors = collect_receipts(path, "fixed", declared, None)
             self.assertNotIn("jni:int", done)
             self.assertIn("Value mismatch: jni:int", errors)

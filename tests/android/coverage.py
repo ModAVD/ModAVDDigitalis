@@ -255,6 +255,10 @@ def collect_receipts(directory, image, declared, corrupt):
         if receipt.get("shard") != shard:
             errors.append(f"Wrong shard identity: {path}")
             continue
+        expected_gpu = "software" if shard == "app" else "swiftshader_indirect"
+        if receipt.get("gpu_requested") != expected_gpu:
+            errors.append(f"Unexpected requested graphics mode for {shard}: {receipt.get('gpu_requested')}")
+        print(f"{shard}: requested GPU mode {receipt.get('gpu_requested')}")
         metadata = receipt.get("sdk")
         if not isinstance(metadata, dict) or not metadata.get("package_xml_verified_by_installed_list"):
             errors.append(f"Missing SDK identity: {shard}")

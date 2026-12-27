@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '41 3 * * 2'
   workflow_dispatch:
+    inputs:
+      signal_stress:
+        description: Run the signal-lock suite 50 times with thread-stack diagnostics
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [main]
@@ -22,6 +27,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       build: ${{ steps.changed.outputs.build }}
+      signal_stress: ${{ steps.changed.outputs.signal_stress }}
     steps:
       - name: Checkout without persistent credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,15 +43,21 @@ jobs:
         shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          EVENT: ${{ github.event_name }}
+          REQUEST_STRESS: ${{ inputs.signal_stress }}
         run: |
           set -euo pipefail
           build=true
+          stress=false
+          if [[ "$EVENT" == schedule || ( "$EVENT" == workflow_dispatch && "$REQUEST_STRESS" == true ) ]]; then stress=true; fi
           if [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             files=$(git diff --name-only "$BASE...HEAD")
             echo "$files"
+            if [[ "$EVENT" == pull_request ]] && grep -qE '^tests/host/' <<< "$files"; then stress=true; fi
             grep -qE '^(tests/|patches/|upstream\.json$|SHA256SUMS$|scripts/component\.py$|\.github/)' <<< "$files" || build=false
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "signal_stress=$stress" >> "$GITHUB_OUTPUT"
 
   component:
     needs: scripts
@@ -63,6 +75,16 @@ jobs:
         uses: ./.github/actions/build-component
         with:
           host-runner: 'true'
+      - name: Pack signal-stress host test and private dependencies
+        if: always() && needs.scripts.outputs.signal_stress == 'true'
+        run: python3 -I -B tests/host/signal_diagnostics.py pack "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP"
+      - name: Upload the signal-stress fixture
+        if: always() && needs.scripts.outputs.signal_stress == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signal-host-tests
+          path: ${{ runner.temp }}/signal-host-tests.tar.gz
+          if-no-files-found: error
       - name: Collect the Linux runner for downstream tests
         run: python3 -I -B tests/insn/pack-runner.py "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP"
       - name: Upload the ARM64 host runner
@@ -336,3 +358,65 @@ jobs:
           path: ${{ runner.temp }}/android-summary/
           if-no-files-found: error
 
+  signal-stress:
+    needs: [scripts, component]
+    if: always() && needs.scripts.outputs.signal_stress == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        shard: [0, 1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: signal-host-tests}
+      - name: Install debugger on the hosted runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdb
+      - name: Run 10 of 50 signal-lock iterations
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          tar xzf signal-host-tests.tar.gz
+          (cd signal-host && sha256sum --quiet -c SHA256SUMS)
+          python3 -I -B tests/host/signal_diagnostics.py stress signal-host reports \
+            --repeat 50 --shards 5 --shard "$SHARD"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: signal-stress-${{ matrix.shard }}
+          path: reports/
+          if-no-files-found: warn
+
+  signal-stress-summary:
+    needs: [scripts, signal-stress]
+    if: always() && needs.scripts.outputs.signal_stress == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {pattern: 'signal-stress-*', path: reports}
+        continue-on-error: true
+      - name: Verify all 50 iterations per testcase and report failures
+        run: |
+          status=0
+          python3 -I -B tests/host/signal_diagnostics.py summarize reports signal-summary.json || status=$?
+          if [[ -f signal-summary.json ]]; then
+            echo '## Signal-lock stress results' >> "$GITHUB_STEP_SUMMARY"
+            cat signal-summary.json >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: signal-stress-results
+          path: signal-summary.json
+          if-no-files-found: warn
