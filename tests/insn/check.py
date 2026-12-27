@@ -234,11 +234,22 @@ def main():
                     expected=zlib.decompress(ref)
                     if a.negative=="wrong-value":
                         if raw!=expected: raise ProbeError("negative control precondition failed")
-                        flip=bytearray(expected);flip[0]^=1
-                        if mismatch(bytes(flip),raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"])[0]:
-                            print("negative control: wrong X0 rejected",file=sys.stderr)
-                            raise SystemExit(1)
-                        raise ProbeError("corrupted result unexpectedly passed")
+                        controls=[("X0",oracle.LAYOUT["X0"],1,"X0")]
+                        descriptor=oracle.OWNERS[meta["category"]]
+                        if hasattr(descriptor,"negative_offsets"):
+                            controls.extend(descriptor.negative_offsets(entry,oracle.LAYOUT))
+                        for label,offset,mask,field in controls:
+                            flip=bytearray(expected)
+                            flip[offset]^=mask
+                            observed,_=mismatch(bytes(flip),raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"])
+                            if (len(observed)!=1 or observed[0]["case"]!=0 or
+                                    [d["field"] for d in observed[0]["diffs"]]!=[field]):
+                                raise ProbeError("corrupted result did not fail on the intended field: "+label)
+                        # Print success diagnostics only after every check of
+                        # this category passed (CI greps the X0 control line).
+                        for label,_,_,_ in controls:
+                            print(f"negative control: wrong {label} rejected",file=sys.stderr)
+                        raise SystemExit(1)
                     wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"])
                     seen.update(accepted)
                     row["status"]="failed" if wrong else "known-failure" if accepted else "passed"

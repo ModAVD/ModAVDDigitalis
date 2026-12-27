@@ -1,0 +1,11 @@
+# Advanced SIMD oracle
+
+The `vector-00` … `vector-11` PR checks divide the 64-/128-bit AdvSIMD register-data encodings across fixed shards. The decoder inventory, ARM machine, QEMU, and three translator modes are the same as for the other [instruction probes](README.md). A decoder/tier receipt is not a correct-value result. Scalar FP and crypto have separate owners; this register-data matrix is not a claim about all of AArch64.
+
+For an individual failure download the corresponding `insn-answers-vector-NN` and host-runner artifacts, extract them as in the main instructions, and run the `check.py --only KEY` command printed by the failed check. Use the same seed. To extend this group update `vector.py`; keep the independent corpus and pending inventory consistent. The CPU/QEMU, not Python, compute the expected state.
+
+* Vector lane widths come from the assembled operand (including indexed lanes, reductions, widen/narrow operands, mixed-width aliases, table-register lists, and vector↔GPR copies).
+* Distinct sources use a pairwise covering array; different lanes cycle through different boundary patterns instead of all receiving the same splat. FP operands are seeded as raw bits (signed zeros, subnormals, infinities, finite extrema, quiet/signalling NaNs). Flag inputs include the four rounding modes, FZ, DN, FZ16, IDC and both initial QC values.
+* Destructive operations such as MLA, BSL, TBX, XTN2 and insert-element treat the old destination as input. For table lookups additional indices exercise end-of-table and out-of-range behavior. Narrow writes are compared as full 128-bit registers. Saturation is compared through FPSR, not inferred from the destination.
+* The shared wrong-value control corrupts an upper vector lane and FPSR.QC independently in addition to X0. Each mutation must produce exactly the intended field difference in case zero. Producer/consumer chains also check cross-instruction effects without discarding the producer.
+* For newer words not named by the installed objdump, the harness seeds candidate vector registers with mixed lane widths; this is not proof of typed operand coverage or of execution by a particular tier. Consult native/QEMU/mode receipts and failure rows. A hardware exception or missing translation is not a numeric pass.

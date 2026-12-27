@@ -67,6 +67,8 @@ The build files and patches are under the [Apache License 2.0](LICENSE), `bench/
 ### ARM64 instruction comparisons
 
 PR Checks also build a separate Linux guest-program runner. Batched integer probes compare independent real ARM and QEMU answers with three Digitalis modes for six categories. See the [test instructions](tests/insn/README.md) for reproduction, remaining encodings, full-state checks and proof of heavy-tier installation. Test artifacts are not release components.
+The [vector oracle](tests/insn/vector.md) checks independent lane boundaries, full-width V registers and FPSR.
+
 
 ## Android translation checks
 

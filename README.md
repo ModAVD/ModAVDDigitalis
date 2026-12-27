@@ -67,6 +67,8 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 ### ARM64 指令对照
 
 PR 的 Checks 在原有构建中一并编出 Linux 测试运行器；它不是组件内容。整数指令按六个类别生成批量静态 ELF，在 ARM 主机和 QEMU 上取得独立答案，在三个 Digitalis 模式逐位核对。完整状态、未测清单、热编译证明和复现命令见 [测试说明](tests/insn/README.md)。不要用测试产物替换发布组件。
+向量用例按通道放入不同边界值，核对完整 V 寄存器和 FPSR。见[向量对照说明](tests/insn/vector.md)。
+
 
 ## 安卓转译测试
 
