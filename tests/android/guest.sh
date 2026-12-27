@@ -5,12 +5,21 @@ cd /data/local/tmp/digitalis-ci
 root=$PWD/system
 mkdir "$3"
 cd "$3"
-mkfifo gate
-exec 3<>gate
-LD_LIBRARY_PATH="$root/lib64" "$root/bin/berberis_program_runner_arm64" \
-    /data/local/tmp/digitalis-ci/probe "$1" "$2" <gate >value 2>diagnostics &
+# The stock Google APIs shell may create ordinary files but not FIFO nodes.
+# Use an anonymous shell pipe. Its only writer releases the guest once the
+# parent has observed the exact executable/shared library of this sample.
+(
+    count=0
+    while [ ! -f checked ]; do
+        [ "$count" -lt 180 ] || exit 1
+        sleep 0.25
+        count=$((count+1))
+    done
+    printf x
+) | LD_LIBRARY_PATH="$root/lib64" "$root/bin/berberis_program_runner_arm64" \
+    /data/local/tmp/digitalis-ci/probe "$1" "$2" >value 2>diagnostics &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true' EXIT
+trap ': >checked; kill "$pid" 2>/dev/null || true' EXIT
 # Wait for the calculation, not an arbitrary sleep. Only the probe is killed
 # on failure. stdout is reserved for its result; maps and errors go to stderr.
 n=0
@@ -38,7 +47,7 @@ if grep -q 'libndk_translation\.so' "/proc/$pid/maps"; then
     echo 'Stock translator mapped in test process' >&2
     exit 1
 fi
-printf x >&3
+: >checked
 wait "$pid"
 trap - EXIT
 cat value
