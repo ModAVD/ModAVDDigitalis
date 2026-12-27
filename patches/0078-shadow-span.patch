@@ -1,0 +1,87 @@
+diff --git a/guest_os_primitives/guest_map_shadow.cc b/guest_os_primitives/guest_map_shadow.cc
+index bded97e4f9cc0cc3285bd5c052e4efe0e10cec99..ed3912c8579bb5ff38f94d34fd614eb4ab2c0256 100644
+--- a/guest_os_primitives/guest_map_shadow.cc
++++ b/guest_os_primitives/guest_map_shadow.cc
+@@ -18,7 +18,9 @@
+ 
+ #include <sys/mman.h>
+ // region digitalis
++#include <algorithm>
+ #include <atomic>
++#include <bit>
+ // endregion
+ #include <climits>  // CHAR_BIT
+ #include <cmath>
+@@ -173,8 +175,37 @@ std::tuple<bool, size_t> GuestMapShadow::GetExecutableRegionSize(GuestAddr start
+   GuestAddr pc = AlignDownGuestPageSize(start);
+   GuestAddr scan_end_pc = AlignUpGuestPageSize(start + scan_size);
+ 
+-  bool is_exec = IsExecAddr(pc);
+-  for (pc += kGuestPageSize; pc < scan_end_pc; pc += kGuestPageSize) {
++  const bool is_exec = IsExecAddr(pc);
++  pc += kGuestPageSize;
++  // region digitalis
++  // Keep short translation queries on the original page path. Reading maps
++  // can also request an entire VMA. Compare eight permission bits at a time
++  // without widening the atomic access used by concurrent SetExecAddr.
++  if (pc < scan_end_pc && scan_end_pc - pc >= 8 * kGuestPageSize) {
++    const size_t byte_shift = kGuestPageSizeLog2 + 3;
++    size_t index = pc >> byte_shift;
++    const size_t end = std::min<size_t>(scan_end_pc >> byte_shift, kShadowSize);
++    if (index < end) {
++      const unsigned expected = is_exec ? UCHAR_MAX : 0;
++      auto differing_bits = [&](size_t i) -> unsigned {
++        return std::atomic_ref<uint8_t>(shadow_[i]).load(std::memory_order_relaxed) ^ expected;
++      };
++      // Ignore the already checked prefix. Only read bytes whose last page
++      // is in the request. A nonzero bit marks the first permission change.
++      unsigned diff = differing_bits(index) & (~0u << ((pc >> kGuestPageSizeLog2) & 7));
++      while (diff == 0 && ++index < end) {
++        diff = differing_bits(index);
++      }
++      pc = index << byte_shift;
++      if (diff != 0) {
++        pc += std::countr_zero(diff) * kGuestPageSize;
++        return {is_exec, pc - start};
++      }
++    }
++  }
++  // Finish a partial byte and preserve treatment of out-of-range pages.
++  // endregion
++  for (; pc < scan_end_pc; pc += kGuestPageSize) {
+     if (is_exec != IsExecAddr(pc)) {
+       break;
+     }
+diff --git a/guest_os_primitives/guest_map_shadow_test.cc b/guest_os_primitives/guest_map_shadow_test.cc
+index 52958216459ed69c919fd97899986381d1a75df2..9e6a5fd81859d18452db124370d734b20dfd8dc5 100644
+--- a/guest_os_primitives/guest_map_shadow_test.cc
++++ b/guest_os_primitives/guest_map_shadow_test.cc
+@@ -176,6 +176,28 @@ TEST_F(GuestMapShadowTest, GetExecutableRegionSize) {
+   ExpectExecRegionSize<true, kGuestRegionSize>(kGuestAddr, kGuestRegionSize * 2);
+ }
+ 
++TEST_F(GuestMapShadowTest, UnalignedPrefixAndFinalPartialByte) {
++  const size_t page = config::kGuestPageSize;
++  for (size_t shift = 0; shift < 8; ++shift) {
++    const GuestAddr begin = (kGuestAddr / page + shift) * page;
++    for (size_t length = 1; length <= 25; ++length) {
++      shadow_.SetExecutable(begin, length * page);
++      auto [executable, count] = shadow_.GetExecutableRegionSize(begin + 7, 33 * page);
++      EXPECT_TRUE(executable);
++      EXPECT_EQ(count, length * page - 7);
++      auto [leading_exec, leading_count] =
++          shadow_.GetExecutableRegionSize(begin - 17 * page + 3, 20 * page);
++      EXPECT_FALSE(leading_exec);
++      EXPECT_EQ(leading_count, 17 * page - 3);
++      auto [within, bytes] =
++          shadow_.GetExecutableRegionSize(begin + 7, length * page - 9);
++      EXPECT_TRUE(within);
++      EXPECT_EQ(bytes, length * page - 7);
++      shadow_.ClearExecutable(begin, length * page);
++    }
++  }
++}
++
+ TEST_F(GuestMapShadowTest, UpdateNeighboringPagesInTwoThreads) {
+   auto update = [this](GuestAddr page) {
+     int num_lost_updates = 0;

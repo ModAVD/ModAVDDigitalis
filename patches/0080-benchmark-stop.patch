@@ -1,0 +1,51 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc
+index 4b47829fb7b6ae51075ee105bd8d49aeabf2efd1..26d3af1461863dbbafc56e377d651c169f7b4db6 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_bench.cc
+@@ -71,12 +71,12 @@ constexpr uint32_t kBranch[] = {
+ };  // 12 words; stop = 12*4. ~ up to 12 ops/iter (some branches skip).
+ 
+ // call/return: 4×(BL leaf; ...) leaf={add x9,#1; ret}. Exercises indirect
+-// dispatch (RET) heavily. Layout: [bl×4, subs, b.ne, <main-ret=stop>, leaf-add,
++// dispatch (RET) heavily. Layout: [bl×4, subs, b.ne, <UDF=stop>, leaf-add,
+ // leaf-ret]. BL at index0 targets index7 (leaf), +28 bytes.
+ constexpr uint32_t kCall[] = {
+     0x94000007, 0x94000006, 0x94000005, 0x94000004, 0xf1000400, 0x54ffff61,
+-    0xd65f03c0, 0x91000529, 0xd65f03c0,
+-};  // stop = 6*4 (the main ret landmark). guest insns/iter = 4 bl + 4*(add+ret)+subs+bne = 14.
++    0x00000000, 0x91000529, 0xd65f03c0,
++};  // stop = 6*4 (guard before the leaf). guest insns/iter = 4 bl + 4*(add+ret)+subs+bne = 14.
+ 
+ // NEON arithmetic: 8 vector ops + subs/b.ne.
+ constexpr uint32_t kNeon[] = {
+@@ -165,6 +165,10 @@ double TimeOnce(const Kernel& k) {
+   cpu.x[1] = ToGuestAddr(srcbuf);
+   cpu.x[2] = ToGuestAddr(dstbuf);
+ 
++  // A translated fall-through may include the stop word. The UDF before
++  // the call leaf keeps it a dispatch boundary, just like the tail guard.
++  if (k.code == kCall) cpu.x[9] = 0;
++
+   // Warm the translation cache once (untimed).
+   cpu.insn_addr = base;
+   cpu.x[0] = 1;
+@@ -180,6 +184,10 @@ double TimeOnce(const Kernel& k) {
+   clock_gettime(CLOCK_MONOTONIC, &t0);
+   ExecuteGuest(thread->state());
+   clock_gettime(CLOCK_MONOTONIC, &t1);
++  if (k.code == kCall) {
++    EXPECT_EQ(cpu.x[0], 0u);
++    EXPECT_EQ(cpu.x[9], 4ULL * (k.iters + 1));  // Includes the warmup.
++  }
+   cache->TestingClearStop(stop);
+   GuestMapShadow::GetInstance()->ClearExecutable(base, exec_size);
+ 
+@@ -198,8 +206,6 @@ void RunKernel(Kernel k) {
+   std::printf("BENCH %-8s: %10.0f ns / %9lu insns = %8.1f Mips (median of %d)\n",
+               k.name, median, static_cast<unsigned long>(insns), mips, kRuns);
+   std::fflush(stdout);
+-  // Always passes — this is a measurement, not an assertion.
+-  SUCCEED();
+ }
+
+ // Correctness guard for the fused compare-branch (B3.2): a taken conditional

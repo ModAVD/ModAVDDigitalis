@@ -55,13 +55,13 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0063-lite-ubfx-improve`](0063-lite-ubfx-improve.patch) | 宿主支持 BMI1 时，轻量翻译器可用 `BEXTR` 提取无符号位域。 | On hosts with BMI1, the lite translator can use `BEXTR` to extract unsigned bit fields. |
 | [`0064-lite-bmi1-bic`](0064-lite-bmi1-bic.patch) | 宿主支持 BMI1 时，轻量翻译器可用 `ANDN` 翻译 `BIC` 和 `BICS`。 | On hosts with BMI1, the lite translator can use `ANDN` for `BIC` and `BICS`. |
 | [`0065-lite-scaled-extended-add`](0065-lite-scaled-extended-add.patch) | 轻量翻译器用 `LEA` 把部分扩展寄存器 `ADD` 的移位和加法合成一条指令。 | The lite translator uses one `LEA` for the shift and addition in eligible extended-register `ADD` instructions. |
-| [`0072-lite-register-logical`](0072-lite-register-logical.patch) | 轻量翻译器用 `TEST` 翻译寄存器 `TST`，并让逻辑运算复用移位或取反的临时寄存器。 | The lite translator emits TEST for register TST and reuses shift or inversion scratch registers for logical operations. |
-| [`0078-vector-abs-and-products`](0078-vector-abs-and-products.patch) | 缩短向量整数绝对值与扩宽乘加的转译序列。 | Use shorter sequences for vector integer absolute value and widening multiply-accumulate. |
-| [`0079-fuse-byte-products`](0079-fuse-byte-products.patch) | 字节扩宽乘法后原地成对求和时，若中间乘积无人读取，可合并为一条乘加指令。 | Fuse byte widening multiplies and in-place pairwise sums when no intervening operation observes the products. |
-| [`0080-table-selectors`](0080-table-selectors.patch) | 用饱和加法和字节重排处理向量查表，减少越界判断。 | Use saturating addition and byte shuffles to reduce bounds checks in vector table lookups. |
-| [`0081-lite-fma-operands`](0081-lite-fma-operands.patch) | 轻量转译器直接读取单精度向量乘加的操作数，保留特殊值和舍入检查。 | Fold operand loads into single-precision vector FMAs and broadcasts while preserving exceptional-result checks. |
-| [`0082-share-byte-multipliers`](0082-share-byte-multipliers.patch) | 相邻字节乘法共用扩宽后的乘数，临时乘积被覆盖时可跨寄存器合并求和。 | Reuse widened byte multipliers and fuse pairwise sums into a different register when the product is overwritten. |
-| [`0083-single-target-blr`](0083-single-target-blr.patch) | 间接调用持续指向同一目标时，校验地址后可直接读取对应的转译缓存槽。 | Repeated single-target BLR calls can dispatch through a guarded translation cache slot. |
+| [`0081-lite-register-logical`](0081-lite-register-logical.patch) | 轻量翻译器用 `TEST` 翻译寄存器 `TST`，并让逻辑运算复用移位或取反的临时寄存器。 | The lite translator emits TEST for register TST and reuses shift or inversion scratch registers for logical operations. |
+| [`0087-vector-abs-and-products`](0087-vector-abs-and-products.patch) | 缩短向量整数绝对值与扩宽乘加的转译序列。 | Use shorter sequences for vector integer absolute value and widening multiply-accumulate. |
+| [`0088-fuse-byte-products`](0088-fuse-byte-products.patch) | 字节扩宽乘法后原地成对求和时，若中间乘积无人读取，可合并为一条乘加指令。 | Fuse byte widening multiplies and in-place pairwise sums when no intervening operation observes the products. |
+| [`0089-table-selectors`](0089-table-selectors.patch) | 用饱和加法和字节重排处理向量查表，减少越界判断。 | Use saturating addition and byte shuffles to reduce bounds checks in vector table lookups. |
+| [`0090-lite-fma-operands`](0090-lite-fma-operands.patch) | 轻量转译器直接读取单精度向量乘加的操作数，保留特殊值和舍入检查。 | Fold operand loads into single-precision vector FMAs and broadcasts while preserving exceptional-result checks. |
+| [`0091-share-byte-multipliers`](0091-share-byte-multipliers.patch) | 相邻字节乘法共用扩宽后的乘数，临时乘积被覆盖时可跨寄存器合并求和。 | Reuse widened byte multipliers and fuse pairwise sums into a different register when the product is overwritten. |
+| [`0092-single-target-blr`](0092-single-target-blr.patch) | 间接调用持续指向同一目标时，校验地址后可直接读取对应的转译缓存槽。 | Repeated single-target BLR calls can dispatch through a guarded translation cache slot. |
 
 ## 内存访问和屏障 / Memory access and barriers
 
@@ -98,9 +98,18 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0048-adaptive-polymorphic-blr`](0048-adaptive-polymorphic-blr.patch) | `BLR` 反复调用两个不同目标时，优化翻译器为这两个目标生成快速跳转。 | When a `BLR` repeatedly calls two distinct targets, the optimizing translator emits fast branches for both. |
 | [`0049-runtime-diagnostics`](0049-runtime-diagnostics.patch) | 用 `runtime-diagnostics` 打开 `JIT break`、客体库加载和解释器采样日志。 | The `runtime-diagnostics` flag enables `JIT break`, guest library loading and interpreter sample logs. |
 | [`0066-longer-hot-regions`](0066-longer-hot-regions.patch) | 优化翻译器翻到一段代码的末尾时，接着翻译附近跑过的跳转目标，一次多跑几条指令再换下一段。 | At the end of a piece of code, the optimizing translator goes on at nearby jump targets that have run, so more instructions run before it hands over to the next piece. |
-| [`0073-short-lifetimes-and-copy-exports`](0073-short-lifetimes-and-copy-exports.patch) | 单个字内的短生存期只计算一次占用掩码，出口和只通向汇合点的块跳过复制列表导出。 | Reuse a single occupancy mask for short live ranges and skip copy exports at exits and before joins. |
-| [`0076-guarded-return-dispatch`](0076-guarded-return-dispatch.patch) | 热点区域升级时采样链接寄存器，返回地址匹配时直接读取可更新的转译槽。 | Sample the link register at promotion and load the mutable dispatch slot directly on matching ARM64 returns. |
-| [`0077-inline-integer-loop-leaves`](0077-inline-integer-loop-leaves.patch) | 将热点循环调用的邻近短整数函数一起编译，保留链接寄存器和循环信号检查。 | Inline nearby short integer leaf functions in hot loops, retaining the link register and backedge signal checks. |
+| [`0072-compact-lifetime`](0072-compact-lifetime.patch) | 缩小寄存器生存期记录，按实际使用顺序构造，避免预先写入全部预留空间。 | Keep register lifetimes compact and construct them on first use. |
+| [`0073-address-history`](0073-address-history.patch) | 按段保存地址范围检查的历史，用快照与变更记录减少逐条复制。 | Record address bounds with segmented checkpoints and register changes. |
+| [`0074-compact-recovery`](0074-compact-recovery.patch) | 分段存放故障恢复地址，密集时使用相对偏移，稀疏时保留完整地址。 | Store recovery points in chunks using local offsets with a full-width fallback. |
+| [`0075-atomic-arena-slots`](0075-atomic-arena-slots.patch) | 用固定数量的原子槽交接空闲映射，消除并发复用链表节点时的竞争。 | Hand off free mappings in bounded atomic slots without racing on recycled links. |
+| [`0076-arena-container-pool`](0076-arena-container-pool.patch) | 为容器复用可容纳完整请求的现有内存块，减少临时映射和释放。 | Reuse the existing arena pool for contiguous container storage that fits a full block. |
+| [`0077-batch-code-fields`](0077-batch-code-fields.patch) | 合并机器码相邻字段写入，为重定位和本地跳转表预留起始空间。 | Emit adjacent instruction fields together and reserve initial relocation and jump storage. |
+| [`0078-shadow-span`](0078-shadow-span.patch) | 成组检查连续页的执行权限，减少首次重建映射表时的重复读取。 | Scan adjacent executable page bits together while rebuilding memory mappings. |
+| [`0079-compact-exits`](0079-compact-exits.patch) | 在可达范围内使用短跳转，缩小间接分派和故障恢复代码。 | Shorten bounded local branches in indirect dispatch and fault recovery code. |
+| [`0080-benchmark-stop`](0080-benchmark-stop.patch) | 修正调用基准的停止位置，在预热和正式循环后校验寄存器。 | Keep the call benchmark stop distinct from its leaf and verify the iteration counts. |
+| [`0082-short-lifetimes-and-copy-exports`](0082-short-lifetimes-and-copy-exports.patch) | 单个字内的短生存期只计算一次占用掩码，出口和只通向汇合点的块跳过复制列表导出。 | Reuse a single occupancy mask for short live ranges and skip copy exports at exits and before joins. |
+| [`0085-guarded-return-dispatch`](0085-guarded-return-dispatch.patch) | 热点区域升级时采样链接寄存器，返回地址匹配时直接读取可更新的转译槽。 | Sample the link register at promotion and load the mutable dispatch slot directly on matching ARM64 returns. |
+| [`0086-inline-integer-loop-leaves`](0086-inline-integer-loop-leaves.patch) | 将热点循环调用的邻近短整数函数一起编译，保留链接寄存器和循环信号检查。 | Inline nearby short integer leaf functions in hot loops, retaining the link register and backedge signal checks. |
 
 ## 更换代码和系统接口 / Replaced code and system interfaces
 
@@ -118,8 +127,8 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0059-direct-libc-return-thunks`](0059-direct-libc-return-thunks.patch) | 直接调用宿主的 `memcmp`、`memchr` 和 `strlen`，按各自的返回类型写回结果。 | Calls the host `memcmp`, `memchr` and `strlen` directly and writes back each result at the correct width. |
 | [`0061-vulkan-direct-return-thunks`](0061-vulkan-direct-return-thunks.patch) | 直接调用部分返回 32 位结果的 Vulkan 函数。 | Calls selected Vulkan functions that return a 32-bit result directly. |
 | [`0067-free-quarantine-stride`](0067-free-quarantine-stride.patch) | ARM64 应用释放内存时，按取号顺序相邻的槽位分布在不同缓存行，仍只保留 1024 块。 | Place slots for consecutive ARM64 free reservations on different cache lines while keeping the same 1024-slot quarantine. |
-| [`0074-vulkan-typed-direct-calls`](0074-vulkan-typed-direct-calls.patch) | 签名已验证的 Vulkan 空返回值调用不再要求共享包装函数，允许直接传入只读描述符集句柄数组。 | Allow typed Vulkan void calls without a shared wrapper and pass read-only descriptor set handle arrays to eligible result calls. |
-| [`0075-vulkan-short-command-dispatch`](0075-vulkan-short-command-dispatch.patch) | 已验证签名的短 Vulkan 命令通过设备或实例函数指针调用时也可直接转发。 | Forward short Vulkan commands with verified signatures directly through device and instance procedure addresses. |
+| [`0083-vulkan-typed-direct-calls`](0083-vulkan-typed-direct-calls.patch) | 签名已验证的 Vulkan 空返回值调用不再要求共享包装函数，允许直接传入只读描述符集句柄数组。 | Allow typed Vulkan void calls without a shared wrapper and pass read-only descriptor set handle arrays to eligible result calls. |
+| [`0084-vulkan-short-command-dispatch`](0084-vulkan-short-command-dispatch.patch) | 已验证签名的短 Vulkan 命令通过设备或实例函数指针调用时也可直接转发。 | Forward short Vulkan commands with verified signatures directly through device and instance procedure addresses. |
 
 ## Vulkan 代理 / Vulkan proxy (`native_bridge_support/`)
 

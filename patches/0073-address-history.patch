@@ -1,0 +1,424 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc b/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
+index 93855f3eb96018500d187050dc15a5b80f5e669c..cb206f367a3702014d8ae238024dfb3489829a57 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
+@@ -81,7 +81,6 @@ AddressBounds::AddressBounds(Arena* arena,
+       loop_heads_(loop_heads),
+       pc_(start_pc),
+       at_insn_(arena),
+-      checks_(arena),
+       forward_jumps_(arena) {
+   const uint32_t checkable_regs = GetCheckableRegs(start_pc);
+   for (size_t reg = 0; reg < registers_.size(); reg++) {
+@@ -92,6 +91,93 @@ AddressBounds::AddressBounds(Arena* arena,
+   loop_heads_->num_translations++;
+ }
+ 
++[[gnu::noinline]] void AddressBounds::History::Grow() {
++  chunks_.push_back(ArenaAllocator<Row>(arena_).allocate(kChunk));
++}
++
++[[gnu::noinline]] AddressBounds::History::Row AddressBounds::History::Save(
++    const Registers& source, uint8_t checked) {
++  return Row(new (arena_->Alloc(sizeof(Registers), alignof(Registers))) Registers(source), checked);
++}
++
++void AddressBounds::History::Append(const Registers& registers) {
++  const uint32_t mask = dirty_;
++  const uint32_t rest = mask & (mask - 1);
++  if (size_ % kChunk == 0 || (rest & (rest - 1))) [[unlikely]] {
++    Push(Save(registers, kSame));
++    active_ = registers;
++  } else {
++    auto record = [&](uint32_t bits) -> Edit {
++      if (!bits) {
++        return {0, 0, kSame};
++      }
++      const uint8_t reg = std::countr_zero(bits);
++      const Bound bound = registers[reg];
++      active_[reg] = bound;
++      return {bound.entry_regs, bound.bits, reg};
++    };
++    Push(Row{record(mask), record(rest)});
++  }
++  dirty_ = 0;
++  empty_row_ = false;
++}
++
++AddressBounds::Registers AddressBounds::History::Read(size_t index) const {
++  const Row* rows = chunks_[index / kChunk];
++  const size_t last = index % kChunk;
++  if (rows[last].first.reg == kZero) {
++    return {};
++  }
++  // Row zero is either a checkpoint or an empty row. The first nonempty
++  // row after an empty one is always a checkpoint in the same chunk.
++  size_t start = last;
++  while (rows[start].first.reg != kCheckpoint) {
++    --start;
++  }
++  Registers result = *rows[start].full;
++  auto apply = [&](const Edit& edit) {
++    if (edit.reg < kSame) {
++      result[edit.reg] = {edit.bits, edit.entry_regs};
++    }
++  };
++  for (size_t i = start + 1; i <= last; ++i) {
++    apply(rows[i].first);
++    apply(rows[i].second);
++  }
++  return result;
++}
++
++void AddressBounds::History::Replace(size_t index, const Registers& registers) {
++  // A changed predecessor must not modify an already recorded successor.
++  if (index + 1 == size_) {
++    active_ = registers;
++    empty_row_ = false;
++    Invalidate();
++  } else {
++    Row& next = At(index + 1);
++    if (next.first.reg <= kSame) {
++      next = Save(Read(index + 1), next.first.checked);
++    }
++  }
++  At(index) = Save(registers, At(index).first.checked);
++}
++
++
++uint32_t AddressBounds::History::ChecksSince(size_t index) const {
++  uint32_t mask = 0;
++  while (index < size_) {
++    const Row* rows = chunks_[index / kChunk];
++    const size_t first = index % kChunk;
++    const size_t count = std::min(kChunk - first, size_ - index);
++    for (size_t i = first; i < first + count; ++i) {
++      const uint8_t reg = rows[i].first.checked;
++      mask |= reg < kSame ? uint32_t{1} << reg : 0;
++    }
++    index += count;
++  }
++  return mask;
++}
++
+ uint32_t AddressBounds::GetCheckableRegs(GuestAddr pc) const {
+   return get_failed_checks_ ? ~get_failed_checks_(pc) : 0;
+ }
+@@ -108,10 +194,12 @@ uint32_t AddressBounds::GetChecksBefore(GuestAddr target) const {
+   return head->second.checked_regs & large_regs & GetCheckableRegs(target);
+ }
+ 
+-void AddressBounds::PassChecksBefore(GuestAddr target, Registers* registers) const {
+-  for (uint32_t checks = GetChecksBefore(target); checks != 0; checks &= checks - 1) {
++uint32_t AddressBounds::PassChecksBefore(GuestAddr target, Registers* registers) const {
++  const uint32_t mask = GetChecksBefore(target);
++  for (uint32_t checks = mask; checks != 0; checks &= checks - 1) {
+     (*registers)[std::countr_zero(checks)] = {kCheckedBits, 0};
+   }
++  return mask;
+ }
+ 
+ void AddressBounds::Jump(GuestAddr target) {
+@@ -129,20 +217,17 @@ void AddressBounds::Jump(GuestAddr target) {
+     return;
+   }
+   const size_t index = (target - start_pc_) / 4;
+-  if (target < start_pc_ || index >= at_insn_.size() || checks_[index] == kSkipped) {
++  if (target < start_pc_ || index >= at_insn_.size() || at_insn_.Checks(index) == kSkipped) {
+     return;
+   }
+ 
+   Registers registers = registers_;
+   PassChecksBefore(target, &registers);
+-  LoopHead head{.registers = at_insn_[index]};
++  LoopHead head{.registers = at_insn_.Read(index)};
+   if (auto it = loop_heads_->map.find(target); it != loop_heads_->map.end()) {
+     head.checked_regs = it->second.checked_regs;
+   }
+-  uint32_t checks_in_loop = 0;
+-  for (size_t i = index; i < checks_.size(); i++) {
+-    checks_in_loop |= checks_[i] == kSkipped ? 0 : checks_[i];
+-  }
++  const uint32_t checks_in_loop = at_insn_.ChecksSince(index);
+   bool is_changed = false;
+   for (size_t reg = 0; reg < registers.size(); reg++) {
+     const uint32_t bit = uint32_t{1} << reg;
+@@ -162,38 +247,46 @@ void AddressBounds::Jump(GuestAddr target) {
+     }
+   }
+   if (is_changed) {
+-    at_insn_[index] = head.registers;
++    at_insn_.Replace(index, head.registers);
+     loop_heads_->map[target] = head;
+     hold_ = false;
+   }
+ }
+ 
+ void AddressBounds::StartInsn(GuestAddr pc, uint32_t insn, bool follows_previous) {
++  bool zero = !follows_previous;
+   if (follows_previous) {
+-    PassChecksBefore(pc, &registers_);
++    at_insn_.Mark(PassChecksBefore(pc, &registers_));
+   } else {
+     registers_ = {};
++    at_insn_.Invalidate();
+   }
+   if (auto it = forward_jumps_.find(pc); it != forward_jumps_.end()) {
++    zero = false;
+     JoinAll(&registers_, it->second);
++    at_insn_.Invalidate();
+   }
+   if (auto it = loop_heads_->map.find(pc); it != loop_heads_->map.end()) {
++    zero = false;
+     JoinAll(&registers_, it->second.registers);
++    at_insn_.Invalidate();
+   }
+   pc_ = pc;
+   insn_ = insn;
+   is_base_checked_ = false;
+-  at_insn_.push_back(registers_);
+-  checks_.push_back(0);
++  if (zero) {
++    at_insn_.AppendZero(/*skipped=*/false);
++  } else {
++    at_insn_.Append(registers_);
++  }
+ }
+ 
+ void AddressBounds::SkipInsn() {
+-  at_insn_.push_back({});
+-  checks_.push_back(kSkipped);
++  at_insn_.AppendZero(/*skipped=*/true);
+ }
+ 
+ void AddressBounds::SetReg(uint8_t reg) {
+-  registers_[reg] = GetResult(reg);
++  WriteReg(reg, GetResult(reg));
+ }
+ 
+ bool AddressBounds::CanCheckBase() const {
+@@ -203,8 +296,8 @@ bool AddressBounds::CanCheckBase() const {
+ 
+ void AddressBounds::CheckBase() {
+   is_base_checked_ = true;
+-  registers_[base_reg()] = GetBase();
+-  checks_.back() |= uint32_t{1} << base_reg();
++  WriteReg(base_reg(), GetBase());
++  at_insn_.Check(base_reg());
+ }
+ 
+ bool AddressBounds::Use(Bound address) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds.h b/cpu_emulation/heavy_optimizer/arm64/address_bounds.h
+index fe485bd57a579210c6112e12e0c55489e8a54004..fc5908a043f2642669754f096e176edd1bebc36b 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/address_bounds.h
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds.h
+@@ -21,6 +21,8 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <map>
++#include <new>
++#include <type_traits>
+ 
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/base/arena_map.h"
+@@ -98,7 +100,7 @@ class AddressBounds {
+   [[nodiscard]] bool CanCheckBase() const;
+   void CheckBase();
+   // The access clears the top byte. Do not check the same value at the next one.
+-  void MaskBase() { registers_[base_reg()] = {kTagged, 0}; }
++  void MaskBase() { WriteReg(base_reg(), {kTagged, 0}); }
+ 
+   // What is known behind the current instruction.
+   [[nodiscard]] const Registers& registers() const { return registers_; }
+@@ -108,13 +110,13 @@ class AddressBounds {
+   [[nodiscard]] bool hold() const { return hold_; }
+ 
+  private:
+-  // In checks_, for an instruction that is not part of the region.
++  // An instruction that is not part of the region.
+   static constexpr uint32_t kSkipped = ~uint32_t{0};
+ 
+   [[nodiscard]] uint8_t base_reg() const { return (insn_ >> 5) & 31; }
+   [[nodiscard]] uint32_t GetCheckableRegs(GuestAddr pc) const;
+   // Notes the registers that these checks leave.
+-  void PassChecksBefore(GuestAddr target, Registers* registers) const;
++  uint32_t PassChecksBefore(GuestAddr target, Registers* registers) const;
+   [[nodiscard]] Bound GetResult(uint8_t reg) const;
+   [[nodiscard]] Bound GetLoadStoreResult(uint8_t reg) const;
+   [[nodiscard]] Bound GetImmResult() const;
+@@ -124,6 +126,10 @@ class AddressBounds {
+   [[nodiscard]] Bound GetSource1() const;
+   [[nodiscard]] Bound GetSource2(int shift) const;
+   [[nodiscard]] bool Use(Bound address);
++  void WriteReg(uint8_t reg, Bound value) {
++    registers_[reg] = value;
++    at_insn_.Mark(uint32_t{1} << reg);
++  }
+ 
+   const GuestAddr start_pc_;
+   const GetFailedChecks get_failed_checks_;
+@@ -132,10 +138,103 @@ class AddressBounds {
+   uint32_t insn_ = 0;
+   bool is_base_checked_ = false;
+   Registers registers_;
+-  // At the beginning of each instruction.
+-  ArenaVector<Registers> at_insn_;
+-  // The register that each instruction checks.
+-  ArenaVector<uint32_t> checks_;
++  // A complete row anchors each group. Other rows record up to two updates
++  // relative to their predecessor. The hot reads use a single mutable image.
++  class History {
++   public:
++    explicit History(Arena* arena) : arena_(arena), chunks_(arena) {}
++    // Keep independently mutable rows when an AddressBounds is copied.
++    // Checkpoint payloads are immutable and live in the shared Arena.
++    History(const History& other)
++        : arena_(other.arena_),
++          chunks_(arena_),
++          active_(other.active_),
++          dirty_(other.dirty_),
++          empty_row_(other.empty_row_) {
++      for (size_t i = 0; i < other.size_; ++i) {
++        Push(other.At(i));
++      }
++    }
++    [[nodiscard]] size_t size() const { return size_; }
++    [[nodiscard]] bool empty() const { return !size_; }
++    [[nodiscard]] const Registers& back() const {
++      static constexpr Registers kEmpty{};
++      return empty_row_ ? kEmpty : active_;
++    }
++    [[nodiscard]] Registers Read(size_t index) const;
++    [[nodiscard]] uint32_t ChecksSince(size_t index) const;
++    void Replace(size_t index, const Registers& registers);
++    void Append(const Registers& registers);
++    void AppendZero(bool skipped) {
++      Push(Row{Edit{0, 0, kZero}, Edit{0, 0, kSame}, skipped ? kSkip : kSame});
++      empty_row_ = true;
++      Invalidate();
++    }
++    void Mark(uint32_t mask) { dirty_ |= mask; }
++    void Invalidate() { dirty_ = kAll; }
++    // Each row belongs to a single instruction, hence a single base register.
++    // Rechecking its base is idempotent. A skipped row stays skipped.
++    void Check(uint8_t reg) {
++      uint8_t& checked = At(size_ - 1).first.checked;
++      if (checked != kSkip) {
++        checked = reg;
++      }
++    }
++    [[nodiscard]] uint32_t Checks(size_t i) const {
++      uint8_t reg = At(i).first.checked;
++      return reg < kSame ? uint32_t{1} << reg : reg == kSkip ? kSkipped : 0;
++    }
++
++   private:
++    static constexpr uint32_t kAll = ~uint32_t{0};
++    static constexpr size_t kChunk = 32;
++    static constexpr uint8_t kSame = 32;
++    static constexpr uint8_t kSkip = 33;
++    static constexpr uint8_t kZero = 33;
++    static constexpr uint8_t kCheckpoint = 34;
++    struct Edit {
++      uint32_t entry_regs;
++      uint8_t bits;
++      uint8_t reg;
++      uint8_t checked = kSame;
++    };
++    struct Row {
++      Row(Edit a, Edit b, uint8_t checked = kSame) : first(a), second(b) {
++        first.checked = checked;
++      }
++      Row(const Registers* image, uint8_t checked) : first{0, 0, kCheckpoint, checked}, full(image) {}
++      Edit first;
++      union {
++        Edit second;
++        const Registers* full;
++      };
++    };
++    static_assert(std::is_trivially_copyable_v<Row>);
++    static_assert(std::is_trivially_destructible_v<Registers>);
++
++    [[nodiscard]] Row& At(size_t index) { return chunks_[index / kChunk][index % kChunk]; }
++    [[nodiscard]] const Row& At(size_t index) const {
++      return chunks_[index / kChunk][index % kChunk];
++    }
++    [[nodiscard]] Row Save(const Registers& source, uint8_t checked);
++    void Grow();
++    void Push(Row row) {
++      const size_t offset = size_ % kChunk;
++      if (offset == 0) [[unlikely]] {
++        Grow();
++      }
++      new (chunks_.back() + offset) Row(row);
++      ++size_;
++    }
++
++    Arena* const arena_;
++    ArenaVector<Row*> chunks_;
++    Registers active_;
++    size_t size_ = 0;
++    uint32_t dirty_ = kAll;
++    bool empty_row_ = false;
++  };
++  History at_insn_;
+   ArenaMap<GuestAddr, Registers> forward_jumps_;
+   uint32_t entry_regs_ = 0;
+   bool hold_ = true;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc b/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
+index 880c1bfa632cafd56c28f5042daa5c65b4ce5e5a..d4b2f0e9e6ac10ca6786a828753f5bac088afc6c 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
+@@ -145,6 +145,52 @@ class Arm64AddressBoundsTest : public ::testing::Test {
+   uint64_t seed_ = 0x5eed;
+ };
+ 
++TEST_F(Arm64AddressBoundsTest, UpdatingAnEarlierLoopHeadPreservesItsSuccessor) {
++  Arena arena;
++  constexpr GuestAddr kStart = 0x1000;
++  constexpr uint32_t kLoad = 0xf9400001;  // ldr x1, [x0]
++  for (int index : {0, 1, 30, 31, 32, 33, 62, 63, 64}) {
++    SCOPED_TRACE(index);
++    AddressBounds::LoopHeads heads;
++    AddressBounds bounds(&arena, kStart, NoFailedTagChecks, &heads);
++    for (int i = 0; i <= index + 2; ++i) {
++      bounds.StartInsn(kStart + 4 * i, kLoad, true);
++    }
++    bounds.MaskBase();
++    ASSERT_EQ(bounds.registers()[0].bits, AddressBounds::kTagged);
++    const GuestAddr first = kStart + 4 * index;
++    bounds.Jump(first);
++    bounds.Jump(first + 4);
++    // Join widens a tagged value to unknown. Both targets originally had
++    // a checked X0, so each back edge must create its own changed head.
++    for (GuestAddr target : {first, first + 4}) {
++      const auto it = heads.map.find(target);
++      ASSERT_NE(it, heads.map.end());
++      EXPECT_EQ(it->second.registers[0].bits, AddressBounds::kUnknown);
++    }
++  }
++}
++
++TEST_F(Arm64AddressBoundsTest, SkippedAndUnreachableRowsHaveDistinctBackEdges) {
++  Arena arena;
++  constexpr GuestAddr kStart = 0x1000;
++  constexpr uint32_t kLoad = 0xf9400001;  // ldr x1, [x0]
++  AddressBounds::LoopHeads heads;
++  AddressBounds bounds(&arena, kStart, NoFailedTagChecks, &heads);
++  bounds.StartInsn(kStart, kLoad, true);
++  bounds.SkipInsn();
++  bounds.StartInsn(kStart + 8, kLoad, false);
++  bounds.StartInsn(kStart + 12, kLoad, true);
++  bounds.StartInsn(kStart + 16, kLoad, true);
++  bounds.MaskBase();
++  bounds.Jump(kStart + 4);
++  EXPECT_EQ(heads.map.count(kStart + 4), 0u);
++  bounds.Jump(kStart + 8);
++  bounds.Jump(kStart + 12);
++  EXPECT_EQ(heads.map.count(kStart + 8), 1u);
++  EXPECT_EQ(heads.map.count(kStart + 12), 1u);
++}
++
+ // Random integer instructions.
+ TEST_F(Arm64AddressBoundsTest, ResultsAreInBounds) {
+   int num_known = 0;

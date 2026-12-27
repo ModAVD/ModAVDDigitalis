@@ -1,0 +1,135 @@
+diff --git a/base/arena_test.cc b/base/arena_test.cc
+index cb4d1cd8f6d57bce82da94cca7a036d4ca144291..345e0aa23f4034e782b4fcb89dd8a70c165d5b89 100644
+--- a/base/arena_test.cc
++++ b/base/arena_test.cc
+@@ -14,6 +14,9 @@
+  * limitations under the License.
+  */
+ 
++#include <bit>
++#include <cstdint>
++
+ #include "gtest/gtest.h"
+ 
+ #include "berberis/base/arena_alloc.h"
+@@ -97,6 +100,45 @@ TEST_F(ArenaTest, Alloc) {
+   ASSERT_GE(ArenaMappedSize(), requested_size);
+ }
+ 
++TEST_F(ArenaTest, ContiguousContainerCanUseFullBlock) {
++  constexpr size_t count = (kBlockSize - sizeof(arena_internal::ArenaBlock)) / sizeof(uint64_t);
++  ArenaVector<uint64_t> values(count, 83, &arena_);
++  ASSERT_EQ(ArenaMappedSize(), kBlockSize);
++  EXPECT_EQ(values.front(), 83u);
++  EXPECT_EQ(values.back(), 83u);
++  values.push_back(92);
++  EXPECT_EQ(values.front(), 83u);
++  EXPECT_EQ(values[count - 1], 83u);
++  EXPECT_EQ(values.back(), 92u);
++  EXPECT_GT(ArenaMappedSize(), 2 * kBlockSize);
++}
++
++TEST_F(ArenaTest, ContainerAboveHalfABlock) {
++  ArenaVector<uint32_t> values(kBlockSize / (2 * sizeof(uint32_t)), 0xabcd, &arena_);
++  ASSERT_EQ(ArenaMappedSize(), kBlockSize);
++  EXPECT_EQ(values.front(), 0xabcdu);
++  EXPECT_EQ(values.back(), 0xabcdu);
++  ArenaVector<uint32_t> more(256, 0x1234, &arena_);
++  EXPECT_EQ(ArenaMappedSize(), kBlockSize);
++  EXPECT_EQ(values.back(), 0xabcdu);
++  EXPECT_EQ(more.front(), 0x1234u);
++}
++
++TEST_F(ArenaTest, ContainerLargerThanBlock) {
++  struct alignas(64) Line {
++    char bytes[64];
++  };
++  ArenaAllocator<Line> alloc(&arena_);
++  auto* p = alloc.allocate(kBlockSize / sizeof(Line));
++  EXPECT_EQ(std::bit_cast<uintptr_t>(p) % alignof(Line), 0u);
++  EXPECT_EQ(ArenaMappedSize(), BigMapSize(kBlockSize, alignof(Line)));
++}
++
++TEST_F(ArenaTest, RawAllocKeepsItsDedicatedMapping) {
++  arena_.Alloc(kBlockSize / 2, 8);
++  EXPECT_EQ(ArenaMappedSize(), BigMapSize(kBlockSize / 2, 8));
++}
++
+ TEST_F(ArenaTest, List) {
+   FastList list(&arena_);
+ 
+diff --git a/base/include/berberis/base/arena_alloc.h b/base/include/berberis/base/arena_alloc.h
+index 9c0b2216fe6f96a2d0619a0bd5933d91fc480fb3..ab4b5f98ec1e8246a236624c97d06b85b4391d9f 100644
+--- a/base/include/berberis/base/arena_alloc.h
++++ b/base/include/berberis/base/arena_alloc.h
+@@ -46,12 +46,11 @@ struct ArenaBlock {
+   uint8_t* data_end() { return std::bit_cast<uint8_t*>(this) + size; }
+ };
+ 
+-inline ArenaBlock* AllocArenaBlock(size_t size, size_t align, ArenaBlock* blocks) {
+-  // Add header size.
+-  size += AlignUp(sizeof(ArenaBlock), align);
+-
+-  // Pick between default and dedicated block sizes.
+-  if (size < kMaxAllocSizeInDefaultArenaBlock) {
++inline ArenaBlock* AllocArenaBlock(size_t size, size_t align, ArenaBlock* blocks,
++                                   size_t pool_limit) {
++  // Account for alignment and the block header before selecting storage.
++  CHECK(!__builtin_add_overflow(size, AlignUp(sizeof(ArenaBlock), align), &size));
++  if (size <= pool_limit) {
+     return new (MmapPoolForArena::Alloc()) ArenaBlock{kDefaultArenaBlockSize, blocks};
+   } else {
+     return new (MmapOrDie(size)) ArenaBlock{AlignUpPageSize(size), blocks};
+@@ -83,6 +82,14 @@ class Arena {
+   ~Arena() { arena_internal::FreeArenaBlocks(blocks_); }
+ 
+   void* Alloc(size_t size, size_t align) {
++    return Allocate(size, align, arena_internal::kMaxAllocSizeInDefaultArenaBlock - 1);
++  }
++
++ private:
++  template <class T>
++  friend class ArenaAllocator;
++
++  void* Allocate(size_t size, size_t align, size_t pool_limit) {
+     if (size == 0) {
+       // STL allocators shall return distinct non-NULL values for
+       // 0-sized allocations.
+@@ -91,18 +98,17 @@ class Arena {
+ 
+     // Allocate in current block.
+     auto res = AlignUp(current_, align);
+-    if (res + size > end_) [[unlikely]] {
+-      return AllocInNewBlock(size, align);
++    if (res > end_ || size > static_cast<size_t>(end_ - res)) [[unlikely]] {
++      return AllocInNewBlock(size, align, pool_limit);
+     }
+     current_ = res + size;
+     return res;
+   }
+ 
+- private:
+   // Kept out of line, so that Alloc is small enough to be inlined.
+-  [[gnu::noinline]] void* AllocInNewBlock(size_t size, size_t align) {
++  [[gnu::noinline]] void* AllocInNewBlock(size_t size, size_t align, size_t pool_limit) {
+     // Doesn't fit in the current block, allocate new block of sufficient size.
+-    blocks_ = arena_internal::AllocArenaBlock(size, align, blocks_);
++    blocks_ = arena_internal::AllocArenaBlock(size, align, blocks_, pool_limit);
+ 
+     // Allocate in the new block.
+     auto res = AlignUp(blocks_->data(), align);
+@@ -149,8 +155,12 @@ class ArenaAllocator {
+   ArenaAllocator(const ArenaAllocator<U>& other) : arena_(other.arena()) {}
+ 
+   T* allocate(size_t n) {
+-    size_t size = n * sizeof(T);
+-    return std::bit_cast<T*>(arena()->Alloc(size, alignof(T)));
++    // Allocators return uninitialized storage. Elements are constructed by
++    // the caller, even on a pool hit. Use the entire existing block before
++    // falling back to a separate mapping for a large contiguous allocation.
++    CHECK_LE(n, SIZE_MAX / sizeof(T));
++    return std::bit_cast<T*>(arena()->Allocate(
++        n * sizeof(T), alignof(T), arena_internal::kDefaultArenaBlockSize));
+   }
+ 
+   void deallocate(T*, size_t) {}

@@ -1,0 +1,215 @@
+diff --git a/base/include/berberis/base/mmap_pool.h b/base/include/berberis/base/mmap_pool.h
+index 5138bd6830c46b4cd130406ba6244846b49549bb..fd214ca744c3f618d73577fae23e750b730fe9b4 100644
+--- a/base/include/berberis/base/mmap_pool.h
++++ b/base/include/berberis/base/mmap_pool.h
+@@ -18,10 +18,10 @@
+ #define BERBERIS_BASE_MMAP_POOL_H_
+ 
+ #include <array>
++#include <atomic>
+ #include <cstddef>
+ 
+ #include "berberis/base/checks.h"
+-#include "berberis/base/lock_free_stack.h"
+ #include "berberis/base/mmap.h"
+ #include "berberis/base/page_size.h"
+ 
+@@ -35,72 +35,50 @@ class MmapPool {
+   static_assert(kBlockSize % kMaxPageSize == 0);
+   static_assert(kBlockSize <= kSizeLimit);
+ 
++  static_assert(kSizeLimit % kBlockSize == 0);
++  static_assert(std::atomic<void*>::is_always_lock_free);
++
+  public:
+   static void* Alloc() {
+-    Node* node = g_nodes_with_available_blocks_.Pop();
+-    if (!node) {
+-      return MmapOrDie(kBlockSize);
++    // Scan opposite to Free. With no contention this reuses recent blocks
++    // first, keeping the same scratch space hot across translations.
++    for (size_t remaining = slots_.size(); remaining != 0; --remaining) {
++      auto& slot = slots_[remaining - 1];
++      // A relaxed probe avoids writing empty slots. Only the exchange
++      // transfers ownership, including when a block was replaced meanwhile.
++      if (slot.load(std::memory_order_relaxed)) {
++        if (void* block = slot.exchange(nullptr, std::memory_order_acquire)) {
++          return block;
++        }
++      }
+     }
+-    // Memorize the block before releasing the node since it may be immediately overwritten.
+-    void* block = node->block;
+-    g_nodes_without_blocks_.Push(node);
+-    return block;
++    return MmapOrDie(kBlockSize);
+   }
+ 
+   static void Free(void* block) {
+-    Node* node = g_nodes_without_blocks_.Pop();
+-    if (!node) {
+-      return MunmapOrDie(block, kBlockSize);
++    for (auto& slot : slots_) {
++      if (!slot.load(std::memory_order_relaxed)) {
++        void* expected = nullptr;
++        if (slot.compare_exchange_strong(
++                expected, block, std::memory_order_release, std::memory_order_relaxed)) {
++          return;
++        }
++      }
+     }
+-    node->block = block;
+-    g_nodes_with_available_blocks_.Push(node);
++    MunmapOrDie(block, kBlockSize);
+   }
+ 
+  private:
+-  struct Node {
+-    Node* next;
+-    void* block;
+-  };
+-
+-  static_assert(kSizeLimit % kBlockSize == 0);
+-  using NodesArray = std::array<Node, kSizeLimit / kBlockSize>;
+-
+-  // Helper wrapper to add a constructor from std::array which can be used for
+-  // static member initialization.
+-  class FreeNodes : public LockFreeStack<Node> {
+-   public:
+-    explicit FreeNodes(NodesArray& nodes_arr) {
+-      for (auto& node : nodes_arr) {
+-        LockFreeStack<Node>::Push(&node);
+-      }
+-    }
+-  };
+-
+-  // Attention: we cannot use blocks as nodes since a thread may unmap block while another thread
+-  // still tries to dereference (node->next) it inside LockFreeStack. So instead we use permanent
+-  // array of nodes.
+-  static NodesArray g_nodes_;
+-  static LockFreeStack<Node> g_nodes_with_available_blocks_;
+-  static FreeNodes g_nodes_without_blocks_;
++  // A slot is empty or exclusively owns one block. No links inside a
++  // mapping or a recycled node are followed. A racing scan can miss a
++  // free slot or block, which simply takes the normal fallback path.
++  inline static constinit std::array<std::atomic<void*>, kSizeLimit / kBlockSize> slots_{};
+ 
+   MmapPool() = delete;
+ 
+   friend class MmapPoolTest;
+ };
+ 
+-template <size_t kBlockSize, size_t kSizeLimit>
+-std::array<typename MmapPool<kBlockSize, kSizeLimit>::Node, kSizeLimit / kBlockSize>
+-    MmapPool<kBlockSize, kSizeLimit>::g_nodes_;
+-
+-template <size_t kBlockSize, size_t kSizeLimit>
+-LockFreeStack<typename MmapPool<kBlockSize, kSizeLimit>::Node>
+-    MmapPool<kBlockSize, kSizeLimit>::g_nodes_with_available_blocks_;
+-
+-template <size_t kBlockSize, size_t kSizeLimit>
+-typename MmapPool<kBlockSize, kSizeLimit>::FreeNodes
+-    MmapPool<kBlockSize, kSizeLimit>::g_nodes_without_blocks_(
+-        MmapPool<kBlockSize, kSizeLimit>::g_nodes_);
+-
+ }  // namespace berberis
+ 
+ #endif  // BERBERIS_BASE_MMAP_POOL_H_
+diff --git a/base/mmap_pool_test.cc b/base/mmap_pool_test.cc
+index 95dc84b6e5462673ebc2cd06c43d910e378ca4cb..95fff7edec3cadb5f131739917359872ac71a87d 100644
+--- a/base/mmap_pool_test.cc
++++ b/base/mmap_pool_test.cc
+@@ -16,6 +16,12 @@
+ 
+ #include "gtest/gtest.h"
+ 
++#include <sys/mman.h>
++
++#include <array>
++#include <atomic>
++#include <barrier>
++#include <cerrno>
+ #include <cstddef>
+ #include <thread>
+ 
+@@ -35,10 +41,8 @@ class MmapPoolTest : public ::testing::Test {
+ 
+   size_t ListLength() {
+     size_t length = 0;
+-    Pool::Node* node = Pool::g_nodes_with_available_blocks_.TopForTesting();
+-    while (node) {
+-      length++;
+-      node = node->next;
++    for (auto& slot : Pool::slots_) {
++      length += slot.load(std::memory_order_relaxed) != nullptr;
+     }
+     return length;
+   }
+@@ -79,11 +83,54 @@ TEST_F(MmapPoolTest, Smoke) {
+   EXPECT_EQ(ListLength(), 2u);
+   p2[kBlockSize - 1] = 'B';
+ 
++  // Probe immediately. Creating a death-test subprocess can itself reuse
++  // the released address. First verify that this mapping can be queried.
++  unsigned char resident;
++  ASSERT_EQ(mincore(p3, 1, &resident), 0);
+   Pool::Free(p3);
+-  // Length doesn't change!
++  const int result = mincore(p3, 1, &resident);
++  const int error = errno;
++  EXPECT_EQ(result, -1);
++  EXPECT_EQ(error, ENOMEM);
+   EXPECT_EQ(ListLength(), 2u);
+-  // The block is unmapped.
+-  EXPECT_DEATH(p3[kBlockSize - 1] = 'C', "");
++}
++
++TEST_F(MmapPoolTest, ConcurrentOwnershipAndOverflow) {
++  // More simultaneous owners than slots. Observe only at quiescent points.
++  constexpr size_t kThreads = 4;
++  constexpr size_t kRounds = 32;
++  std::array<void*, kThreads> live{};
++  std::array<std::thread, kThreads> threads;
++  std::barrier<> phase(kThreads + 1);
++  for (size_t i = 0; i < kThreads; ++i) {
++    threads[i] = std::thread([&, i]() {
++      for (size_t n = 0; n < kRounds; ++n) {
++        live[i] = Pool::Alloc();
++        phase.arrive_and_wait();
++        phase.arrive_and_wait();
++        Pool::Free(live[i]);
++        phase.arrive_and_wait();
++        phase.arrive_and_wait();
++      }
++    });
++  }
++  for (size_t n = 0; n < kRounds; ++n) {
++    phase.arrive_and_wait();
++    EXPECT_EQ(ListLength(), 0u);
++    for (size_t i = 0; i < kThreads; ++i) {
++      EXPECT_NE(live[i], nullptr);
++      for (size_t j = 0; j < i; ++j) {
++        EXPECT_NE(live[i], live[j]);
++      }
++    }
++    phase.arrive_and_wait();
++    phase.arrive_and_wait();
++    EXPECT_EQ(ListLength(), kSizeLimit / kBlockSize);
++    phase.arrive_and_wait();
++  }
++  for (auto& thread : threads) {
++    thread.join();
++  }
+ }
+ 
+ TEST_F(MmapPoolTest, Stress) {
+@@ -96,8 +143,7 @@ TEST_F(MmapPoolTest, Stress) {
+         char* block = static_cast<char*>(Pool::Alloc());
+         block[kBlockSize - 1] = 'a';
+         Pool::Free(block);
+-        // ListLength isn't thread-safe, so we cannot use it here. So we just expect that
+-        // Alloc/Free cycles do not result in a crash.
++        // The number of occupied slots is only stable after all workers join.
+       }
+     });
+   }

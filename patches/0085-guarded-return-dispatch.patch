@@ -1,8 +1,8 @@
 diff --git a/cpu_emulation/backend/x86_64/code_emit.cc b/cpu_emulation/backend/x86_64/code_emit.cc
-index 7a7a7f6b..5e582904 100644
+index ef793b40..9378b4e6 100644
 --- a/cpu_emulation/backend/x86_64/code_emit.cc
 +++ b/cpu_emulation/backend/x86_64/code_emit.cc
-@@ -301,7 +301,7 @@ void IndirectJump::Emit(CodeEmitter* as) const {
+@@ -308,7 +308,7 @@ void IndirectJump::Emit(CodeEmitter* as) const {
      as->Jmp(*as->exit_label_for_testing());
      return;
    }
@@ -12,7 +12,7 @@ index 7a7a7f6b..5e582904 100644
                                    predicted_first_, predicted_second_);
    } else {
 diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
-index e560f4f4..d2e3fee7 100644
+index 07affa3c..5d7644a0 100644
 --- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
 +++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
 @@ -304,19 +304,8 @@ void EmitExitGeneratedCode(x86_64::Assembler* as, x86_64::Assembler::Register ta
@@ -37,7 +37,7 @@ index e560f4f4..d2e3fee7 100644
    auto* cache = TranslationCache::GetInstance();
    auto main_table_ptr = cache->main_table_ptr();
  
-@@ -351,6 +340,21 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
+@@ -354,6 +343,21 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
    as->Jmp(scratch2);
  }
  
@@ -59,7 +59,7 @@ index e560f4f4..d2e3fee7 100644
  IndirectCallProfile* AllocateIndirectCallProfile(GuestAddr branch_pc) {
  #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
    // 2 MiB maximum BSS (32 bytes/site), pages touched lazily. Never recycle slots because
-@@ -456,9 +460,11 @@ void EmitPredictedIndirectDispatch(x86_64::Assembler* as,
+@@ -466,9 +470,11 @@ void EmitPredictedIndirectDispatch(x86_64::Assembler* as,
                                     x86_64::Assembler::Register target,
                                     GuestAddr first,
                                     GuestAddr second) {
@@ -72,7 +72,7 @@ index e560f4f4..d2e3fee7 100644
        IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
      EmitIndirectDispatch(as, target);
      return;
-@@ -484,8 +490,10 @@ void EmitPredictedIndirectDispatch(x86_64::Assembler* as,
+@@ -495,8 +501,10 @@ void EmitPredictedIndirectDispatch(x86_64::Assembler* as,
      as->Bind(miss);
    };
    hit(first);

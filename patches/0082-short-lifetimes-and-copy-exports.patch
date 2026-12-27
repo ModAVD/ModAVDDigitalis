@@ -1,11 +1,11 @@
 diff --git a/cpu_emulation/backend/common/reg_alloc_no_spills.cc b/cpu_emulation/backend/common/reg_alloc_no_spills.cc
-index 0802d3d2..52c341ae 100644
+index 04f0bfe9..71e9cecc 100644
 --- a/cpu_emulation/backend/common/reg_alloc_no_spills.cc
 +++ b/cpu_emulation/backend/common/reg_alloc_no_spills.cc
-@@ -383,6 +383,29 @@ bool NoSpillsAllocator::AssignHardRegs() {
-       continue;
+@@ -392,6 +392,32 @@ bool NoSpillsAllocator::AssignHardRegs() {
      }
      CHECK(lifetime->reg_class);
+     MachineReg assigned;
 +    // For a single nonempty range within one word, all candidate registers
 +    // use the same mask. Compute it once and commit the first free register
 +    // in class order without walking the range again.
@@ -21,11 +21,14 @@ index 0802d3d2..52c341ae 100644
 +          auto& word = words[num_words * hard_reg.reg() + first / kBits];
 +          if ((word & mask) == 0) {
 +            word |= mask;
-+            lifetime->hard_reg = hard_reg;
++            assigned = hard_reg;
 +            break;
 +          }
 +        }
-+        if (lifetime->hard_reg.IsInvalidReg()) return false;
++        if (assigned.IsInvalidReg()) {
++          return false;
++        }
++        std::construct_at(&lifetime->assignment.hard_reg, assigned);
 +        continue;
 +      }
 +    }
@@ -33,7 +36,7 @@ index 0802d3d2..52c341ae 100644
        TickSet occupied(&words[num_words * hard_reg.reg()]);
        if (!occupied.Intersects(*lifetime)) {
 diff --git a/cpu_emulation/backend/common/reg_alloc_no_spills_test.cc b/cpu_emulation/backend/common/reg_alloc_no_spills_test.cc
-index 2bc660c5..bc1a6453 100644
+index fd76f3b2..9b427d7b 100644
 --- a/cpu_emulation/backend/common/reg_alloc_no_spills_test.cc
 +++ b/cpu_emulation/backend/common/reg_alloc_no_spills_test.cc
 @@ -131,6 +131,19 @@ class RegAllocNoSpillsTest : public ::testing::Test {
