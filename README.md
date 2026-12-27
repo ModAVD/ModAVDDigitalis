@@ -63,3 +63,7 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 ## 许可
 
 构建文件和补丁按 [Apache License 2.0](LICENSE) 发布，`bench/` 按 [AGPL-3.0-or-later](bench/LICENSE) 发布。组件的来源见 [NOTICE](NOTICE)。
+
+## ARM64 程序对照测试
+
+Checks 的 programs 作业将同一个 ARM64 静态 ELF 在 ARM 真机和 Digitalis 三种模式运行，逐项核对系统调用的返回值、errno 和结构数据。测试脚本和本地 Linux 复现步骤见 [tests/programs/README.md](tests/programs/README.md)。新增用例须增加观测值与独立期望，并只在三种模式均有值证据时缩减待测清单；未测不算通过。

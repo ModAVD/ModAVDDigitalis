@@ -66,6 +66,17 @@ jobs:
           name: arm64-host-runner
           path: ${{ runner.temp }}/arm64-host-runner.tar.gz
           if-no-files-found: error
+      - name: Inventory the patched ARM64 syscall table
+        run: |
+          python3 -I -B tests/programs/check.py inventory \
+            "$DIGITALIS_WORK/aosp/frameworks/libs/binary_translation/kernel_api/arm64/gen_syscall_emulation_arm64_to_x86_64-inl.h" \
+            "$RUNNER_TEMP/programs-inventory.json"
+      - name: Upload the syscall inventory
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-inventory
+          path: ${{ runner.temp }}/programs-inventory.json
+          if-no-files-found: error
       - name: Upload the component
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -125,3 +136,130 @@ jobs:
           cmp reference/native.bin qemu.bin
           bash tests/insn/run-guest.sh "$MODE" arm64-host-runner ./reference/probe > actual.bin
           cmp reference/native.bin actual.bin
+
+  programs-reference:
+    needs: component
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs-inventory, path: artifacts}
+      - name: Build once and record native syscall values
+        run: |
+          set -euo pipefail
+          mkdir -p reference/work
+          printf 'abcdefg!' > reference/work/fixture
+          chmod 0640 reference/work/fixture
+          gcc -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector \
+            -fno-pie -no-pie -static -nostdlib -Wl,-e,_start \
+            tests/programs/syscalls.c -o reference/probe
+          (cd reference && sha256sum probe work/fixture > SHA256SUMS)
+          status=0
+          (cd reference/work && timeout 90s ../probe > ../native.bin) || status=$?
+          echo "$status" > reference/exit.txt
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native.bin reference/native.bin \
+            "$status" "$status" --mode native
+          tar -czf programs-reference.tar.gz reference
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-reference
+          path: programs-reference.tar.gz
+          if-no-files-found: error
+
+  programs:
+    needs: [component, programs-reference]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        mode: [interpret-only, lite-translate-or-interpret, two-gear]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: arm64-host-runner, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs-inventory, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs-reference, path: artifacts}
+      - name: Compare syscall results and ABI data
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          tar xzf artifacts/arm64-host-runner.tar.gz
+          tar xzf artifacts/programs-reference.tar.gz
+          (cd arm64-host-runner && sha256sum --quiet -c SHA256SUMS)
+          (cd reference && sha256sum --quiet -c SHA256SUMS)
+          root=$(pwd)
+          status=0
+          (cd reference/work && timeout 90s bash "$root/tests/insn/run-guest.sh" \
+            "$MODE" "$root/arm64-host-runner" ../probe > ../actual.bin) || status=$?
+          echo "$status" > actual-exit.txt
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native.bin reference/actual.bin \
+            "$(cat reference/exit.txt)" "$status" --mode "$MODE" --result result.json
+      - name: Negative control rejects an intentionally wrong expected value
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          failure=0
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native.bin reference/actual.bin \
+            "$(cat reference/exit.txt)" "$(cat actual-exit.txt)" \
+            --mode "$MODE" --mutate > mutation.log 2>&1 || failure=$?
+          cat mutation.log
+          test "$failure" = 1
+          grep -Fx 'MISMATCH native __NR_openat/1 descriptor allocated: expected 2, actual 1' mutation.log
+          echo "Negative control: the same comparison gate exits 1 on an incorrect expectation."
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-report-${{ matrix.mode }}
+          path: |
+            result.json
+            mutation.log
+          if-no-files-found: error
+
+  programs-coverage:
+    needs: [component, programs-reference, programs]
+    if: ${{ always() && needs.component.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs-inventory, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {pattern: 'programs-report-*', path: reports}
+      - name: Check that every syscall and program feature is accounted for
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          previous=()
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
+             git cat-file -e "$BASE:tests/programs/not-yet-tested.txt" 2>/dev/null; then
+            git show "$BASE:tests/programs/not-yet-tested.txt" > previous-pending.txt
+            previous=(--previous previous-pending.txt)
+          fi
+          python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
+            artifacts/programs-inventory.json tests/programs/features.txt \
+            tests/programs/not-yet-tested.txt reports programs-coverage.md "${previous[@]}"
+          cat programs-coverage.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-coverage
+          path: programs-coverage.md
+          if-no-files-found: error

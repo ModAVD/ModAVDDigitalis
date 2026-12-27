@@ -1,0 +1,436 @@
+{
+  "exit": {
+    "syscall": "exit_group",
+    "nr": 94,
+    "expected": 37
+  },
+  "records": [
+    {
+      "syscall": "openat",
+      "case": 1,
+      "description": "descriptor allocated",
+      "expected": 1,
+      "nr": 56
+    },
+    {
+      "syscall": "openat",
+      "case": 2,
+      "description": "absent path errno",
+      "expected": -2,
+      "nr": 56
+    },
+    {
+      "syscall": "openat",
+      "case": 3,
+      "description": "O_DIRECTORY on regular fixture errno",
+      "expected": -20,
+      "nr": 56
+    },
+    {
+      "syscall": "fcntl",
+      "case": 1,
+      "description": "FD_CLOEXEC",
+      "expected": 1,
+      "nr": 25
+    },
+    {
+      "syscall": "fcntl",
+      "case": 2,
+      "description": "initial access/status flags",
+      "expected": 0,
+      "nr": 25
+    },
+    {
+      "syscall": "fcntl",
+      "case": 3,
+      "description": "F_SETFL O_NONBLOCK return",
+      "expected": 0,
+      "nr": 25
+    },
+    {
+      "syscall": "fcntl",
+      "case": 4,
+      "description": "O_NONBLOCK readback",
+      "expected": 2048,
+      "nr": 25
+    },
+    {
+      "syscall": "fcntl",
+      "case": 5,
+      "description": "invalid descriptor errno",
+      "expected": -9,
+      "nr": 25
+    },
+    {
+      "syscall": "fcntl",
+      "case": 6,
+      "description": "read pipe FD_CLOEXEC",
+      "expected": 1,
+      "nr": 25
+    },
+    {
+      "syscall": "fcntl",
+      "case": 7,
+      "description": "write pipe FD_CLOEXEC",
+      "expected": 1,
+      "nr": 25
+    },
+    {
+      "syscall": "fcntl",
+      "case": 8,
+      "description": "read pipe access/status flags",
+      "expected": 2048,
+      "nr": 25
+    },
+    {
+      "syscall": "fcntl",
+      "case": 9,
+      "description": "write pipe access/status flags",
+      "expected": 2049,
+      "nr": 25
+    },
+    {
+      "syscall": "fcntl",
+      "case": 10,
+      "description": "epoll FD_CLOEXEC",
+      "expected": 1,
+      "nr": 25
+    },
+    {
+      "syscall": "fstat",
+      "case": 1,
+      "description": "return",
+      "expected": 0,
+      "nr": 80
+    },
+    {
+      "syscall": "fstat",
+      "case": 2,
+      "description": "ARM64 mode regular 0640",
+      "expected": 33184,
+      "nr": 80
+    },
+    {
+      "syscall": "fstat",
+      "case": 3,
+      "description": "size",
+      "expected": 8,
+      "nr": 80
+    },
+    {
+      "syscall": "fstat",
+      "case": 4,
+      "description": "link count",
+      "expected": 1,
+      "nr": 80
+    },
+    {
+      "syscall": "fstat",
+      "case": 5,
+      "description": "positive inode identity",
+      "expected": 1,
+      "nr": 80
+    },
+    {
+      "syscall": "fstat",
+      "case": 6,
+      "description": "buffer canaries",
+      "expected": 1,
+      "nr": 80
+    },
+    {
+      "syscall": "fstat",
+      "case": 7,
+      "description": "invalid descriptor errno",
+      "expected": -9,
+      "nr": 80
+    },
+    {
+      "syscall": "newfstatat",
+      "case": 1,
+      "description": "return",
+      "expected": 0,
+      "nr": 79
+    },
+    {
+      "syscall": "newfstatat",
+      "case": 2,
+      "description": "mode",
+      "expected": 33184,
+      "nr": 79
+    },
+    {
+      "syscall": "newfstatat",
+      "case": 3,
+      "description": "size",
+      "expected": 8,
+      "nr": 79
+    },
+    {
+      "syscall": "newfstatat",
+      "case": 4,
+      "description": "device/inode/IDs/link equality with fstat",
+      "expected": 1,
+      "nr": 79
+    },
+    {
+      "syscall": "newfstatat",
+      "case": 5,
+      "description": "missing path errno",
+      "expected": -2,
+      "nr": 79
+    },
+    {
+      "syscall": "newfstatat",
+      "case": 6,
+      "description": "buffer canaries",
+      "expected": 1,
+      "nr": 79
+    },
+    {
+      "syscall": "read",
+      "case": 1,
+      "description": "file count",
+      "expected": 8,
+      "nr": 63
+    },
+    {
+      "syscall": "read",
+      "case": 2,
+      "description": "file bytes little endian",
+      "expected": "0x2167666564636261",
+      "nr": 63
+    },
+    {
+      "syscall": "read",
+      "case": 3,
+      "description": "EOF",
+      "expected": 0,
+      "nr": 63
+    },
+    {
+      "syscall": "read",
+      "case": 4,
+      "description": "read after seek",
+      "expected": 2,
+      "nr": 63
+    },
+    {
+      "syscall": "read",
+      "case": 5,
+      "description": "seeked bytes",
+      "expected": "0x6564",
+      "nr": 63
+    },
+    {
+      "syscall": "read",
+      "case": 6,
+      "description": "bad descriptor errno",
+      "expected": -9,
+      "nr": 63
+    },
+    {
+      "syscall": "read",
+      "case": 7,
+      "description": "empty nonblocking pipe errno",
+      "expected": -11,
+      "nr": 63
+    },
+    {
+      "syscall": "read",
+      "case": 8,
+      "description": "pipe count",
+      "expected": 8,
+      "nr": 63
+    },
+    {
+      "syscall": "read",
+      "case": 9,
+      "description": "pipe bytes little endian",
+      "expected": "0x2167666564636261",
+      "nr": 63
+    },
+    {
+      "syscall": "lseek",
+      "case": 1,
+      "description": "SEEK_SET position",
+      "expected": 3,
+      "nr": 62
+    },
+    {
+      "syscall": "lseek",
+      "case": 2,
+      "description": "invalid whence errno",
+      "expected": -22,
+      "nr": 62
+    },
+    {
+      "syscall": "close",
+      "case": 1,
+      "description": "close file return",
+      "expected": 0,
+      "nr": 57
+    },
+    {
+      "syscall": "close",
+      "case": 2,
+      "description": "double close errno",
+      "expected": -9,
+      "nr": 57
+    },
+    {
+      "syscall": "close",
+      "case": 3,
+      "description": "close read pipe",
+      "expected": 0,
+      "nr": 57
+    },
+    {
+      "syscall": "close",
+      "case": 4,
+      "description": "close write pipe",
+      "expected": 0,
+      "nr": 57
+    },
+    {
+      "syscall": "close",
+      "case": 5,
+      "description": "close epoll",
+      "expected": 0,
+      "nr": 57
+    },
+    {
+      "syscall": "pipe2",
+      "case": 1,
+      "description": "create return",
+      "expected": 0,
+      "nr": 59
+    },
+    {
+      "syscall": "pipe2",
+      "case": 2,
+      "description": "descriptors distinct",
+      "expected": 1,
+      "nr": 59
+    },
+    {
+      "syscall": "pipe2",
+      "case": 3,
+      "description": "descriptors allocated",
+      "expected": 1,
+      "nr": 59
+    },
+    {
+      "syscall": "pipe2",
+      "case": 4,
+      "description": "invalid flags errno",
+      "expected": -22,
+      "nr": 59
+    },
+    {
+      "syscall": "epoll_create1",
+      "case": 1,
+      "description": "descriptor allocated",
+      "expected": 1,
+      "nr": 20
+    },
+    {
+      "syscall": "epoll_create1",
+      "case": 2,
+      "description": "invalid flags errno",
+      "expected": -22,
+      "nr": 20
+    },
+    {
+      "syscall": "epoll_ctl",
+      "case": 1,
+      "description": "register return",
+      "expected": 0,
+      "nr": 21
+    },
+    {
+      "syscall": "epoll_ctl",
+      "case": 2,
+      "description": "duplicate errno",
+      "expected": -17,
+      "nr": 21
+    },
+    {
+      "syscall": "epoll_ctl",
+      "case": 3,
+      "description": "unregister return",
+      "expected": 0,
+      "nr": 21
+    },
+    {
+      "syscall": "epoll_ctl",
+      "case": 4,
+      "description": "missing registration errno",
+      "expected": -2,
+      "nr": 21
+    },
+    {
+      "syscall": "write",
+      "case": 1,
+      "description": "pipe byte count",
+      "expected": 8,
+      "nr": 64
+    },
+    {
+      "syscall": "write",
+      "case": 2,
+      "description": "bad descriptor errno",
+      "expected": -9,
+      "nr": 64
+    },
+    {
+      "syscall": "epoll_pwait",
+      "case": 1,
+      "description": "no events before write",
+      "expected": 0,
+      "nr": 22
+    },
+    {
+      "syscall": "epoll_pwait",
+      "case": 2,
+      "description": "one event after write",
+      "expected": 1,
+      "nr": 22
+    },
+    {
+      "syscall": "epoll_pwait",
+      "case": 3,
+      "description": "EPOLLIN mask",
+      "expected": 1,
+      "nr": 22
+    },
+    {
+      "syscall": "epoll_pwait",
+      "case": 4,
+      "description": "full 64-bit user data",
+      "expected": "0x0123456789abcdef",
+      "nr": 22
+    },
+    {
+      "syscall": "epoll_pwait",
+      "case": 5,
+      "description": "event buffer canaries",
+      "expected": 1,
+      "nr": 22
+    },
+    {
+      "syscall": "epoll_pwait",
+      "case": 6,
+      "description": "invalid maxevents errno",
+      "expected": -22,
+      "nr": 22
+    },
+    {
+      "syscall": "epoll_pwait",
+      "case": 7,
+      "description": "no events after removal",
+      "expected": 0,
+      "nr": 22
+    }
+  ]
+}
