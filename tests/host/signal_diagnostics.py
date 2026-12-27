@@ -19,6 +19,11 @@ SUITE = "GuestSignalLock"
 TEST_BIN = "berberis_arm64_host_tests"
 LIMIT = 20.0
 TRACE_AT = 15.0
+# Patch 0040 intentionally checks progress every 3 s for 10 rounds in this test.
+# Enforce its existing progress assertions, not a harness timeout before round 7.
+LONG_CHECK = "GuestSignalLock.TwoKindsOfThreads"
+LONG_LIMIT = 45.0
+LONG_TRACE_AT = 35.0
 
 
 def pack(top, destination):
@@ -63,7 +68,7 @@ def owned_pids(group):
     return sorted(found)
 
 
-def capture(pid, group, output):
+def capture(pid, group, output, budget):
     if pid not in owned_pids(group):
         return
     with output.open("wb") as stream:
@@ -79,19 +84,19 @@ def capture(pid, group, output):
                    "-ex", "thread apply all bt", "-ex", "detach", "-p", str(pid)]
         try:
             result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT,
-                                    timeout=3.0, check=False)
+                                    timeout=budget, check=False)
             stream.write(f"\ngdb exit={result.returncode}\n".encode())
         except (OSError, subprocess.TimeoutExpired) as error:
             stream.write(f"\ngdb failed or timed out: {error}\n".encode())
 
 
-def capture_group(group, prefix):
+def capture_group(group, prefix, budget):
     pids = owned_pids(group)
     if not pids:
         return []
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(pids)) as executor:
         list(executor.map(lambda pid: capture(pid, group, prefix.with_name(
-            prefix.name + f"-pid{pid}.stack.txt")), pids))
+            prefix.name + f"-pid{pid}.stack.txt"), budget), pids))
     return pids
 
 
@@ -119,6 +124,7 @@ def run_case(binary, env, name, prefix):
     output = prefix.with_name(prefix.name + ".txt")
     trace = []
     timed_out = False
+    limit, trace_at = (LONG_LIMIT, LONG_TRACE_AT) if name == LONG_CHECK else (LIMIT, TRACE_AT)
     with output.open("wb") as log:
         proc = subprocess.Popen([binary, "--gtest_color=no", f"--gtest_filter={name}",
                                  f"--gtest_output=xml:{prefix.resolve()}.xml"],
@@ -129,12 +135,12 @@ def run_case(binary, env, name, prefix):
         try:
             while proc.poll() is None:
                 elapsed = time.monotonic() - started
-                if elapsed >= LIMIT:
+                if elapsed >= limit:
                     timed_out = True
                     break
-                if elapsed >= TRACE_AT and not traced:
+                if elapsed >= trace_at and not traced:
                     traced = True
-                    trace = capture_group(proc.pid, prefix)
+                    trace = capture_group(proc.pid, prefix, limit - trace_at - 2)
                 time.sleep(0.05)
         finally:
             # Kill only the new group belonging to this specific test invocation.
@@ -150,7 +156,7 @@ def run_case(binary, env, name, prefix):
     passed = (not timed_out and rc == 0 and f"[ RUN      ] {name}" in text
               and "[  PASSED  ] 1 test." in text)
     row = {"test": name, "exit": rc, "elapsed_s": elapsed, "timed_out": timed_out,
-           "trace_pids": trace, "passed": passed}
+           "trace_pids": trace, "passed": passed, "deadline_s": limit}
     print(json.dumps(row), flush=True)
     if not passed or trace:
         print(f"--- {prefix.name}: exit={rc}, elapsed={elapsed}s ---\n{text}", flush=True)

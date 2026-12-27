@@ -22,7 +22,12 @@ still running at 15 seconds, it records thread CPU/wait states and attaches
 GDB only to processes in that testcase's newly created session. At 20 seconds
 the watchdog deadline is unchanged; the harness terminates its own still
 running process group, reports failure and continues the rest of the fifty
-samples. A debugger snapshot itself may perturb a slow case, so the trace
+samples. The sole longer-lived test is `GuestSignalLock.TwoKindsOfThreads`:
+patch 0040 deliberately sleeps for ten 3-second intervals and checks both
+threads advance at each interval. Its original 3-second progress assertions
+remain unchanged, with the outer diagnostic snapshot at 35 s and termination
+at 45 s. All other cases, including WrapHostFunctionsWhileSignalsArrive, keep
+the same 15/20-second bounds. A debugger snapshot itself may perturb a slow case, so the trace
 and elapsed duration are retained together. Repetitions are distinct evidence:
 no failed sample is ignored or automatically retried. The final job checks
 that all declared cases were observed in every round and fails on missing,
