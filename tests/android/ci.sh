@@ -6,17 +6,30 @@ mkdir -p "$out"
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
 test -c /dev/kvm || { echo "GitHub runner has no /dev/kvm" >&2; exit 1; }
 sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-# API 37 only. No fallback to a different Android version or a Play image.
+# PRs use the product's exact API-37.0 SDK image. Only the scheduled
+# matrix variant selects the newest API-37 Google APIs image.
 sdkmanager --list >"$out/sdk-list.txt"
-image=""
-for tag in google_apis default aosp_atd google_atd; do
-  image=$(awk -F'|' -v tag="$tag" '{gsub(/^[ ]+|[ ]+$/,"",$1);
-    if ($1 ~ ("^system-images;android-37([.][0-9]+)?;" tag ";x86_64$")) print $1
-  }' "$out/sdk-list.txt" | sort -Vu | tail -1)
-  [[ -z "$image" ]] || break
-done
-if [[ -z "$image" ]]; then echo "No official Android 17 x86_64 SDK image" >&2; exit 1; fi
+case "$ANDROID_IMAGE_MODE" in
+  fixed) image="system-images;android-37.0;google_apis;x86_64" ;;
+  latest)
+    image=$(awk -F'|' '{gsub(/^[ ]+|[ ]+$/,"",$1);
+      if ($1 ~ /^system-images;android-37(\.[0-9]+)?;google_apis;x86_64$/) print $1
+    }' "$out/sdk-list.txt" | sort -Vu | tail -1) ;;
+  *) echo 'Unknown Android image mode' >&2; exit 1 ;;
+esac
+test -n "$image"
 sdkmanager --install platform-tools emulator "$image"
+image_path="${image//;/\/}"
+revision() {
+  sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' "$1/source.properties" | tr -d '\r'
+}
+export ANDROID_TEST_IMAGE="$image"
+export ANDROID_TEST_IMAGE_REVISION="$(revision "$ANDROID_HOME/$image_path")"
+export ANDROID_TEST_EMULATOR_REVISION="$(revision "$ANDROID_HOME/emulator")"
+test -n "$ANDROID_TEST_IMAGE_REVISION"
+test -n "$ANDROID_TEST_EMULATOR_REVISION"
+printf '%s\t%s\t%s\n' "$image" "$ANDROID_TEST_IMAGE_REVISION" \
+  "$ANDROID_TEST_EMULATOR_REVISION" | tee "$out/sdk-revisions.tsv"
 # sdkmanager/avdmanager and the native emulator can pick different user-home
 # defaults on runner images. Use one explicit directory for both sides, and
 # verify the registered AVD is visible *before* waiting for ADB.
