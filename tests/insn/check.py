@@ -510,14 +510,18 @@ def fp_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row,o
             "source":source,"exact":verdict=="known-failure"}
     boundary=entry.get("narrow_fixed_start",entry.get("added_fixed_start",limit))
     row["added_fixed_start"]=boundary
-    if "added_fixed_start" in entry:
-        try:
+    try:
+        if "added_fixed_start" in entry:
             frozen.confirm_transition(key,wrong,entry["added_fixed_start"])
-        except ValueError as exc:
-            row["status"]="failed"; row["error"]=str(exc); row["source"]=source
-            if previous_cases: row["fp_registry_reference"]["exact"]=False
-            print(f"{key}: {exc}",file=sys.stderr)
-            return accepted  # preserve other independent results
+        if key in frozen.narrow_transition:
+            if "narrow_fixed_start" not in entry:
+                raise ValueError(f"{key}: narrowing fixed-input boundary missing")
+            frozen.confirm_transition(key,wrong,entry["narrow_fixed_start"],frozen.narrow_transition)
+    except ValueError as exc:
+        row["status"]="failed"; row["error"]=str(exc); row["source"]=source
+        if previous_cases: row["fp_registry_reference"]["exact"]=False
+        print(f"{key}: {exc}",file=sys.stderr)
+        return accepted  # preserve other independent results
     if verdict in ("failed","unexpected-pass"):
         row["baseline_changes"]=frozen.changes(key,wrong,paths,boundary)
     reviewed=frozen.reviewed_fields(key)

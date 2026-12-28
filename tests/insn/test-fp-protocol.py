@@ -306,3 +306,30 @@ with tempfile.TemporaryDirectory() as tmp:
     assert same_kind["severity"]["details"][-1]["fpcr"]==0
     assert same_kind["severity"]["details"][-1]["operands"][0]["value"]=="0x3c02"
 print("FCVT narrowing cases, recovered NaN features and production FP gate negative controls passed.")
+
+# The historical #41 and narrowing additions can share a key. Load both
+# archives independently and verify the immediate prior fingerprint of
+# the latest audited input append without weakening the exact registry.
+with tempfile.TemporaryDirectory() as tmp:
+    folder=Path(tmp); mode="two-gear"; key="1e23c020"
+    fixture={"key":key,"mode":mode,"case":0,"input":"00"*32,
+             "diffs":[{"field":"FPSR","expected":"10","actual":"00"}]}
+    samples=[dict(fixture,case=i,input=f"{i:02x}"*32) for i in range(3)]
+    registry=Registry("fp-convert",mode,folder)
+    hashes=[]
+    for count in (1,2,3):
+        registry.observe(key,samples[:count],"H"*count)
+        hashes.append(registry.rows[key][0])
+    registry.write(folder/registry.basename)
+    for name,i in (("transition-41.tsv",1),("transition-fp-narrowing.tsv",2)):
+        (folder/name).write_text(f"fp-convert\t{mode}\t{key}\t{i}\t1\t{hashes[i-1]}\t{hashes[i]}\n")
+    checked=Registry("fp-convert",mode,folder)
+    assert checked.transition[key]==({1},hashes[0],hashes[1])
+    assert checked.narrow_transition[key]==({2},hashes[1],hashes[2])
+    assert checked.observe(key,samples,"HHH")=="known-failure"
+    checked.confirm_transition(key,samples,2,checked.narrow_transition)
+    broken={key:({2},"f"*64,hashes[2])}
+    try: checked.confirm_transition(key,samples,2,broken)
+    except ValueError as exc: assert "fingerprint" in str(exc)
+    else: raise AssertionError("incorrect pre-narrowing fingerprint was accepted")
+print("Independent fixed-input narrowing transition audit passed.")
