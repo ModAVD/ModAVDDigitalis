@@ -30,7 +30,9 @@ python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
 
 Use the **same** ELF, fixture and native transcripts on Linux x86-64,
 downloading the component job's host runner and inventory artifacts as the
-workflow does. Verify the host runner hashes before running it:
+workflow does. The kernel's core_pattern must not be a pipe (check.py refuses
+to run otherwise, see below); use a disposable machine where you may change it.
+Verify the host runner hashes before running it:
 
 ```sh
 (cd arm64-host-runner && sha256sum --quiet -c SHA256SUMS)
@@ -138,8 +140,21 @@ not just the one branch being tested in this batch. List them all in
 syscall-subitems.json and leave genuine gaps in not-yet-tested.txt. A newly
 discovered child may be added to pending only if it is declared in this PR's
 catalog and absent from the previous catalog. A formerly measured child may
-never go back to pending. The initial reviewed B1 snapshot is the fallback
-baseline until the first squash merge; subsequent checks compare real main.
+never go back to pending.
+
+The coverage job reads the previous pending list, features.txt, catalog and
+expectations.json from the main commit a PR merges into (the previous main
+commit for a push, origin/main for scheduled and manual runs). There is no fallback copy; a base
+without these files fails. Names retired by the first batch are rejected.
+
+Observations are protected the same way: a reviewed record (case name, syscall
+number, observation number, thread, round), its expected value and its covers,
+and each case's argument, expected termination and covers_exit, may not be
+removed or changed. When a change is really needed, add an entry to
+`observation-changes.json` with `old` (the exact baseline snapshot),
+`replacements` (exact current snapshots, or an empty list for a removal) and a
+`reason`; `observation_snapshot` in check.py defines the snapshot fields. An
+entry that no longer matches the baseline authorizes nothing.
 
 The B1 review audit traced openat through `open_emulation.cc`, ARM64 flag
 conversion and main-executable path handling (proc maps/cpuinfo, paths and
@@ -155,6 +170,7 @@ read/write/lseek/pipe2/epoll_create1/exit_group routes are direct host syscalls;
 there are no additional translator-specific branch bodies for those six in
 this pinned source. Android-only branches remain named pending, not passed
 by the Linux host runner.
+
 ## Named cases, categories and real process/thread observations (batch 2)
 
 The specification now declares each case independently in `expectations.json`:
@@ -211,8 +227,7 @@ mangling and guest unmangling paths: only the host-script argv/exit and absent
 file case are scheduled here. The other fields, branches and programmer-level
 features remain pending; do not infer general clone/exec/signal support from
 these single cases. The new child catalog expands the source-derived
-pending denominator; the exact last-reviewed B1 snapshot is the fallback
-until B1 is merged.
+pending denominator.
 
 The category-specific negative controls change only translated observations
 or the observed exit: outside monotonic range, outside affinity set, wrong

@@ -66,14 +66,13 @@ The build files and patches are under the [Apache License 2.0](LICENSE), `bench/
 
 ### ARM64 instruction comparisons
 
-PR Checks also build a separate Linux guest-program runner. Batch one compares unshifted 32/64-bit register ADD against real ARM and QEMU, using the same static ELF under three Digitalis modes. See the [test instructions](tests/insn/README.md) for reproduction, remaining encodings, full-state checks and proof of heavy-tier installation. Test artifacts are not release components.
+PR Checks also build a separate Linux guest-program runner. Batched integer probes compare independent real ARM and QEMU answers with three Digitalis modes for six categories. See the [test instructions](tests/insn/README.md) for reproduction, remaining encodings, full-state checks and proof of heavy-tier installation. Test artifacts are not release components.
 
 ### ARM64 program comparisons
 
 The programs jobs in Checks run the same static ARM64 ELF on native ARM and in all three Digitalis modes, comparing syscall return values, errno and structure data. See [tests/programs/README.md](tests/programs/README.md) for the harness, Linux reproduction and adding cases. Add actual observations and independent expectations, and shorten the pending list only when all three modes have value evidence; pending items are not passes.
 
 Batch 2 uses named cases and category-by-mode shards (one native ARM reference, B max-parallel 3). Each case declares its coverage, expected exit/signal, and independent exact, range, relation or allowed-set criteria; raw thread/round IDs are recorded immediately. See [named cases and shards](tests/programs/README.md#named-cases-categories-and-real-processthread-observations-batch-2) for the Linux `--category` run and compare options; missing shards fail the coverage gate.
-
 
 ## Android translation checks
 

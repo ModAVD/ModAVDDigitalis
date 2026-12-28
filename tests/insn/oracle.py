@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build a finite integer probe for each encoding; compare whole architectural records."""
+"""Build a batched ELF containing independent instruction entries and a byte protocol."""
 import argparse
 import hashlib
 import json
@@ -9,191 +9,274 @@ import re
 import struct
 import subprocess
 import sys
+sys.path.insert(0,str(Path(__file__).resolve().parent))
 
-MASK = (1 << 64) - 1
-EDGE = (0, MASK, 1, (1 << 63)-1, 1 << 63, (1 << 31)-1, 1 << 31,
-        0x7ff0000000000000, 0x7ff0000000000001, 0x7ff8000000000001,
-        0x8000000000000000, 0xfff0000000000000)
-RECORD = 816
-MODES = ("interpret-only", "lite-translate-or-interpret", "two-gear")
-HERE = Path(__file__).resolve().parent
+from integer import CATEGORIES, inventory, form_for
+import flagchains
+
+HERE=Path(__file__).resolve().parent
+MODES=("interpret-only","lite-translate-or-interpret","two-gear")
+MASK=(1<<64)-1
+EDGE=(0,1,MASK,0x8000000000000000,0x7fffffffffffffff,0x80000000,
+      0x7fffffff,0xffffffff,0x100000000,0xaaaaaaaaaaaaaaaa,
+      0x5555555555555555,0x4000000000000000,0x7ffffffffffffffe)
+MAX_CASES=256
+# The entry now jumps backward to its own region; it cannot absorb the
+# measured site's counter by following an already visited forward target.
+# Drive the same fixed 12,288 calls at every site (not a per-case retry).
+WARM_COUNT=12288
 
 
-def read_corpus(path):
-    rows = {}
+class Layout:
+    def __init__(self):
+        self.offset={}
+        self.size=0
+    def add(self,name,size,align):
+        self.size=(self.size+align-1)//align*align
+        self.offset[name]=(self.size,size)
+        self.size+=size
+    def __getitem__(self,name):
+        return self.offset[name][0]
+    def field(self,byte):
+        return next((name for name,(offset,size) in self.offset.items() if offset<=byte<offset+size),"padding")
+
+LAYOUT=Layout()
+for i in range(31): LAYOUT.add(f"X{i}",8,8)
+for name in ("SP","NZCV","FPSR","FPCR"): LAYOUT.add(name,8,8)
+LAYOUT.add("padding",8,8)
+for i in range(32): LAYOUT.add(f"V{i}",16,16)
+LAYOUT.add("pre_guard",16,16)
+LAYOUT.add("memory",256,16)
+LAYOUT.add("post_guard",16,16)
+RECORD=LAYOUT.size
+
+
+def read_corpus(path,allow_empty=False):
+    rows={}
     for line in path.read_text().splitlines():
-        if not line or line.startswith("#"):
-            continue
-        key, value = line.split()
-        if not re.fullmatch("[0-9a-f]{8}", key) or key in rows:
+        if not line or line.startswith("#"): continue
+        key,value=line.split()
+        if not re.fullmatch("[0-9a-f]{8}",key) or key in rows:
             raise ValueError(f"invalid or duplicate corpus key {key}")
-        rows[key] = value
-    if not rows:
-        raise ValueError("empty corpus")
+        rows[key]=value
+    if not rows and not allow_empty: raise ValueError("empty corpus")
     return rows
 
 
-def in_batch(n):
-    # ADD Wd,Wn,Wm or ADD Xd,Xn,Xm, LSL #0 (no aliases involving SP).
-    return n & 0x7fe0fc00 == 0x0b000000
+def inventory_check(rows,base):
+    selected,original=inventory(rows)
+    pending=read_corpus(HERE/"not-yet-tested.txt",allow_empty=True)
+    missing={k:v for k,v in rows.items() if k not in original}
+    if missing!=pending:
+        raise ValueError(f"missing-not-listed={sorted(set(missing)-set(pending))[:20]} "
+                         f"tested-but-listed={sorted(set(pending)-set(missing))[:20]}")
+    if base is not None:
+        prev=read_corpus(base,allow_empty=True)
+        if set(pending.items())-set(prev.items()):
+            raise ValueError("pending list grew or changed")
+    return selected,original,pending
 
 
-def select(corpus):
-    base = {int(word, 16) for word in corpus if in_batch(int(word, 16))}
-    expanded = set(base)
-    for n in base:
-        rd, rn, rm = n & 31, n >> 5 & 31, n >> 16 & 31
-        for d, a, b in ((rn,rn,rm),(rm,rn,rm),(rd,rn,rn),(31,rn,rm),(rd,31,rm)):
-            expanded.add(n & ~0x1f03ff | d | a << 5 | b << 16)
-    return {f"{n:08x}" for n in expanded}
+def seeds(word,seed,stack,weekly=False):
+    n=int(word,16); f=form_for(n); roles=f.inputs(n)
+    # 13 is prime: (a, b, a+b, a+2*b) forms a pairwise covering array
+    # for any subset of up to four distinct source operands.
+    combos=[(a,b) for a in range(len(EDGE)) for b in range(len(EDGE))]
+    if len(roles)<2: combos=[(i,0) for i in range(len(EDGE))]+[(i%13,1) for i in range(16)]
+    # Fixed targeted cases remain before seeded random cases, so weekly runs
+    # never change the indices or inputs of a known fixed-value error.
+    explicit=[]
+    rn=n>>5&31; rm=n>>16&31
+    if f.name=="carry" and rn!=rm and rn!=31 and rm!=31:
+        bits=64 if n>>31 else 32
+        sub=bool(n>>30&1)
+        value=1<<(bits-1) if sub else (1<<(bits-1))-1
+        explicit.append({f"X{rn}":value,f"X{rm}":0,"NZCV":0 if sub else 1<<29})
+    if f.name=="shift-reg" and rm!=31:
+        # Both 32-bit halves differ and both sign bits are set in the first
+        # value, clear in the second: a wrong shift amount changes the result.
+        values=(0x8edcba9892345671,0x7123456735792468) if rn not in (rm,31) else (None,)
+        for value in values:
+            for shift in (0,1,31,32,33,63,64,127):
+                explicit.append({f"X{rm}":shift} if value is None else {f"X{rn}":value,f"X{rm}":shift})
+    rng=random.Random(seed)
+    blobs=[]
+    fixed_count=len(combos)+len(explicit)
+    for i,(a,b) in enumerate(combos+[(0,0)]*len(explicit)+[(0,0)]*(32 if weekly else 1)):
+        fixed=i<fixed_count
+        block=bytearray(RECORD)
+        independent=random.Random(91052) if fixed else rng
+        def put(name,value):
+            off,size=LAYOUT.offset[name]
+            block[off:off+size]=value.to_bytes(size,"little")
+        for r in range(31): put(f"X{r}",independent.getrandbits(64))
+        put("SP",stack)
+        for role,coeff in zip(roles,((1,0),(0,1),(1,1),(1,2))):
+            value=EDGE[(coeff[0]*a+coeff[1]*b)%13] if fixed else rng.getrandbits(64)
+            put("SP" if role==32 else f"X{role}",value)
+        put("NZCV",(i%16)<<28)
+        put("FPSR",((i&1)<<27)|(i&0x1f))
+        put("FPCR",(i%16)<<22)
+        if len(combos)<=i<fixed_count:
+            for name,value in explicit[i-len(combos)].items():
+                put(name,value)
+        for r in range(32): put(f"V{r}",independent.getrandbits(128))
+        put("pre_guard",0x1199aaee2244bbff1234567890abcde0)
+        put("post_guard",0x089abcdfe74562300119357394681357)
+        # Shared fixed memory pattern compresses references but detects any writes.
+        off,size=LAYOUT.offset["memory"]
+        block[off:off+size]=bytes((k*71+17)%256 for k in range(size))
+        blobs.append(bytes(block))
+    return blobs
 
 
-def inputs(seed):
-    # Per-register edge rotation plus one seeded independent bit-pattern vector.
-    rng = random.Random(seed)
-    cases = []
-    for index in range(len(EDGE)+1):
-        words = [EDGE[(index+i) % len(EDGE)] if index < len(EDGE) else rng.getrandbits(64)
-                 for i in range(31)]
-        nzcv = (index & 15) << 28
-        fpsr = (index & 1) << 27 | (index & 0x1f)
-        vec = [rng.getrandbits(64) for _ in range(64)]
-        mem = [rng.getrandbits(64) for _ in range(4)]
-        cases.append((words, nzcv, fpsr, vec, mem))
-    return cases
+def adr(reg,label):
+    return [f"adrp {reg},{label}",f"add {reg},{reg},:lo12:{label}"]
 
 
-def source(word, cases):
-    # SP points to a fixed .bss region in a non-PIE ET_EXEC. The original process
-    # stack (argv, auxv, ASLR) never enters a record. Scratch metadata is past it.
-    out = [".global _start", ".global probe_site", ".text", "_start:",
-           "ldr x2,[sp]", "adrp x0, frame", "add x0,x0,:lo12:frame", "mov sp,x0",
-           "cmp x2,#1", "b.eq measured",
-           "movz x0,#8,lsl #16", "str x0,[sp,#832]", "adr x0,warm_return",
-           "str x0,[sp,#816]", "warm:", "b probe_site", "warm_return:",
-           "ldr x0,[sp,#832]", "sub x0,x0,#1", "str x0,[sp,#832]", "cbnz x0,warm",
-           # A deliberate barrier: verifier checks that the installed heavy region
-           # covers probe_site BEFORE feeding K to start recording the comparisons.
-           "mov x0,#1", "adr x1,warm_byte", "mov x2,#1", "mov x8,#64", "svc #0",
-           "mov x0,#0", "add x1,sp,#840", "mov x2,#1", "mov x8,#63", "svc #0",
-           "cmp x0,#1", "b.ne failed", "ldrb w0,[sp,#840]", "cmp w0,#75", "b.ne failed",
-           "measured:", "adr x0,captured", "str x0,[sp,#816]", "adrp x0,seeds",
-           "add x0,x0,:lo12:seeds", "str x0,[sp,#824]", "next_seed:",
-           "ldr x30,[sp,#824]", "ldr x0,[x30,#248]", "msr nzcv,x0",
-           "ldr x0,[x30,#256]", "msr fpsr,x0", "ldr q0,[x30,#784]",
-           "ldr q1,[x30,#800]", "str q0,[sp,#784]", "str q1,[sp,#800]"]
-    for i in range(0,32,2):
-        out.append(f"ldp q{i},q{i+1},[x30,#{272+16*i}]")
-    for i in range(0,30,2):
-        out.append(f"ldp x{i},x{i+1},[x30,#{8*i}]")
-    out += ["ldr x30,[x30,#240]", "b probe_site", ".balign 64", "probe_site:",
-            f".inst 0x{word}", "str x30,[sp,#240]", "ldr x30,[sp,#816]", "ret",
-            "captured:"]
-    for i in range(0,30,2):
-        out.append(f"stp x{i},x{i+1},[sp,#{8*i}]")
-    out += ["mov x0,sp", "str x0,[sp,#248]", "mrs x0,nzcv", "str x0,[sp,#256]",
-            "mrs x0,fpsr", "str x0,[sp,#264]"]
-    for i in range(0,32,2):
-        out.append(f"stp q{i},q{i+1},[sp,#{272+16*i}]")
-    out += ["mov x0,#1", "mov x1,sp", "mov x2,#816", "mov x8,#64", "svc #0",
-            "cmp x0,#816", "b.ne failed", "ldr x0,[sp,#824]", "add x0,x0,#816",
-            "str x0,[sp,#824]", "adrp x1,seeds_end", "add x1,x1,:lo12:seeds_end",
-            "cmp x0,x1", "b.lo next_seed", "mov x0,#0", "b quit", "failed:", "mov x0,#1",
-            "quit:", "mov x8,#93", "svc #0", '.section .rodata', 'warm_byte: .ascii "W"',
-            ".balign 16", "seeds:"]
-    for regs, nzcv, fpsr, vec, mem in cases:
-        out.append(".quad " + ",".join(hex(x) for x in (*regs,nzcv,fpsr,0,*vec,*mem)))
-    out += ["seeds_end:", ".bss", ".balign 4096", "frame: .skip 4096",
-            '.section .note.GNU-stack,"",%progbits']
-    return "\n".join(out) + "\n"
+def source(entries,heavy_only=frozenset()):
+    # All control metadata lives in ordinary fixed objects. No tested stack
+    # address is dereferenced. TPIDR_EL0 is used solely as an X30 scratch slot
+    # after leaving the instruction region, then restored before service I/O.
+    out=[".global _start",".global safe_stack",".text","_start:",*adr("x0","safe_stack"),"mov sp,x0",
+         "mrs x0,tpidr_el0",*adr("x1","original_tls"),"str x0,[x1]",
+         "service:","mov x0,#0",*adr("x1","header"),"mov x2,#24","bl read_exact",
+         *adr("x9","header"),"ldr x0,[x9]","ldr x1,[x9,#8]","ldr x2,[x9,#16]",
+         f"mov x3,#{len(entries)}","cmp x0,x3","b.hs failed",f"cmp x1,#{MAX_CASES}",
+         "b.hi failed","cbz x1,failed",*adr("x3","entry_table"),"ldr x3,[x3,x0,lsl #3]",
+         *adr("x4","meta"),"str x3,[x4]","str x1,[x4,#8]","str x2,[x4,#16]",
+         *adr("x3","seed_buf"),"str x3,[x4,#24]",
+         f"mov x2,#{RECORD}","mul x2,x1,x2","mov x0,#0","mov x1,x3","bl read_exact",
+         "dispatch:",*adr("x30","meta"),"ldr x30,[x30]","br x30"]
+    sites_at=len(out)
+    for ix,(key,word,chain) in enumerate(entries):
+        out += [".balign 16"]
+        start_label=f"probe_{ix}"
+        if word in heavy_only:
+            start_label=f"hot_{ix}"
+            # ORR XZR,XZR,XZR changes no recorded architectural state and has
+            # a lite translation, letting a hot region grow over a heavy-only
+            # target such as CLS. The tested PC remains a separate symbol.
+            out += [f".global {start_label}",f"{start_label}:",".inst 0xaa1f03ff"]
+        out += [f".global probe_{ix}",f"probe_{ix}:",f".inst 0x{word}"]
+        if isinstance(chain,(list,tuple)):
+            out.extend(chain)
+        elif chain:
+            rd=int(word,16)&31
+            if rd!=31:
+                out.append(f"eor x25,x25,x{rd}")
+            out.append("adc x26,x26,x27")
+        out += [f".global end_{ix}",f"end_{ix}:","b capture",".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
+        # Initialize scratch memory and its two canaries before loading guest V registers.
+        out += adr("x29","data_arena")
+        start=LAYOUT["pre_guard"]
+        out.append(f"add x28,x30,#{start}")
+        for off in range(0,LAYOUT.size-start,32):
+            out += [f"ldp q0,q1,[x28,#{off}]",f"stp q0,q1,[x29,#{off}]"]
+        for name in ("NZCV","FPSR","FPCR"):
+            out += [f"ldr x0,[x30,#{LAYOUT[name]}]",f"msr {name.lower()},x0"]
+        out += [f"ldr x0,[x30,#{LAYOUT['SP']}]","mov sp,x0"]
+        for i in range(0,32,2): out.append(f"ldp q{i},q{i+1},[x30,#{LAYOUT[f'V{i}']}]")
+        for i in range(0,30,2): out.append(f"ldp x{i},x{i+1},[x30,#{LAYOUT[f'X{i}']}]")
+        # Entry follows its measured site. The jump is always backward, so
+        # forward-region fusion cannot consume the test point's hot counter.
+        out += [f"ldr x30,[x30,#{LAYOUT['X30']}]",f"b {start_label}"]
+    sites=out[sites_at:]
+    del out[sites_at:]
+    # Put capture below every target so no last forward branch can merge
+    # into the TPIDR/syscall capture helper and force a lite fallback.
+    out += ["capture:","msr tpidr_el0,x30",*adr("x30","state")]
+    for i in range(0,30,2): out.append(f"stp x{i},x{i+1},[x30,#{LAYOUT[f'X{i}']}]")
+    out += ["mrs x0,tpidr_el0",f"str x0,[x30,#{LAYOUT['X30']}]","mov x0,sp",
+            f"str x0,[x30,#{LAYOUT['SP']}]"]
+    for name in ("NZCV","FPSR","FPCR"):
+        out += [f"mrs x0,{name.lower()}",f"str x0,[x30,#{LAYOUT[name]}]"]
+    for i in range(0,32,2): out.append(f"stp q{i},q{i+1},[x30,#{LAYOUT[f'V{i}']}]")
+    out+=adr("x29","data_arena")
+    start=LAYOUT["pre_guard"]
+    out.append(f"add x28,x30,#{start}")
+    for off in range(0,LAYOUT.size-start,32):
+        out += [f"ldp q0,q1,[x29,#{off}]",f"stp q0,q1,[x28,#{off}]"]
+    out += [*adr("x0","original_tls"),"ldr x0,[x0]","msr tpidr_el0,x0",
+            *adr("x0","safe_stack"),"mov sp,x0",*adr("x9","meta"),"ldr x0,[x9,#16]",
+            "cbz x0,report","sub x0,x0,#1","str x0,[x9,#16]","cbnz x0,dispatch",
+            "mov x0,#1",*adr("x1","warm_byte"),"mov x2,#1","bl write_exact","b service",
+            "report:","mov x0,#1",*adr("x1","state"),f"mov x2,#{RECORD}","bl write_exact",
+            *adr("x9","meta"),"ldr x0,[x9,#8]","sub x0,x0,#1","str x0,[x9,#8]","cbz x0,service",
+            "ldr x0,[x9,#24]",f"add x0,x0,#{RECORD}","str x0,[x9,#24]","b dispatch",
+            "read_exact:","mov x12,x1","mov x13,x2","read_loop:","mov x0,#0","mov x1,x12",
+            "mov x2,x13","mov x8,#63","svc #0","cmp x0,#0","b.eq eof","b.lt failed","add x12,x12,x0",
+            "subs x13,x13,x0","b.ne read_loop","ret",
+            "write_exact:","mov x12,x1","mov x13,x2","write_loop:","mov x0,#1","mov x1,x12",
+            "mov x2,x13","mov x8,#64","svc #0","cmp x0,#0","b.le failed","add x12,x12,x0",
+            "subs x13,x13,x0","b.ne write_loop","ret","failed:","mov x0,#1","b exit","eof:","mov x0,#0",
+            "exit:","mov x8,#93","svc #0"]
+    out += sites
+    out += [".section .rodata",".balign 8","entry_table:"]
+    out += [f".quad entry_{ix}" for ix in range(len(entries))]
+    out += ['warm_byte: .ascii "W"',".data",".byte 0",".bss",".balign 16","header: .skip 24","meta: .skip 32",
+            "original_tls: .skip 8",".balign 16",f"state: .skip {RECORD}",
+            f"data_arena: .skip {LAYOUT.size-start}",f"seed_buf: .skip {RECORD*MAX_CASES}",
+            ".balign 4096",".skip 8192","safe_stack:",'.section .note.GNU-stack,"",%progbits']
+    return "\n".join(out)+"\n"
 
 
-def cmd_build(a):
-    rows = read_corpus(a.corpus)
-    words = sorted(select(rows))
-    pending = read_corpus(HERE/"not-yet-tested.txt")
-    missing = {k:v for k,v in rows.items() if k not in words}
-    if set(missing.items()) != set(pending.items()):
-        raise RuntimeError(f"missing-not-listed={sorted(set(missing)-set(pending))[:20]} "
-                           f"tested-but-listed={sorted(set(pending)-set(missing))[:20]}")
-    if a.base_list and a.base_list.exists():
-        prev = read_corpus(a.base_list)
-        if set(pending.items()) - set(prev.items()):
-            raise RuntimeError("not-yet-tested.txt grew or changed existing entries")
-    if a.only:
-        if a.only not in words:
-            raise ValueError(f"word outside batch: {a.only}")
-        words = [a.only]
-    if not words:
-        raise ValueError("empty integer batch")
-    a.output.mkdir(parents=True, exist_ok=True)
-    cases = inputs(a.seed)
-    for word in words:
-        elf = a.output/word
-        s = elf.with_suffix(".S")
-        s.write_text(source(word, cases))
-        obj = elf.with_suffix(".o")
-        subprocess.run([a.prefix+"as","-o",obj,s],check=True)
-        subprocess.run([a.prefix+"ld","-static","-o",elf,obj],check=True)
-        asm = subprocess.check_output([a.prefix+"objdump","-d",elf],text=True)
-        dis = re.search(r"^([0-9a-f]+) <probe_site>:\n\s*[0-9a-f]+:\s+[0-9a-f]+\s+([^\n]+)",asm,re.M)
-        if not dis:
-            raise ValueError(f"probe site missing: {elf}")
-        elf.with_suffix(".json").write_text(json.dumps({"pc":int(dis[1],16),"asm":dis[2].strip()}))
-        s.unlink()
-        obj.unlink()
-    (a.output/"manifest.json").write_text(json.dumps({"seed":a.seed,"words":words,"rows":len(cases),
-                  "corpus":len(rows),"pending":len(pending),"corpus_tested":len(set(words)&rows.keys()),
-                  "corpus_sha256":hashlib.sha256(a.corpus.read_bytes()).hexdigest()},indent=2))
+def build(args):
+    rows=read_corpus(args.corpus)
+    selected,original,pending=inventory_check(rows,args.base_list)
+    args.output.mkdir(parents=True,exist_ok=True)
+    entries=[(word,word,False) for word,f in sorted(selected.items()) if f.category==args.category]
+    # Keep ordinary dependencies for all forms and add explicit flag chains
+    # with both widths, consumer conditions and all three gap styles.
+    used=set()
+    for word,_,_ in list(entries):
+        f=selected[word]
+        if f.name not in used:
+            used.add(f.name)
+            entries.append((word+"-chain",word,True))
+    entries.extend((key,word,body) for key,word,body in flagchains.chains()
+                   if selected[word].category==args.category)
+    tiers={}
+    for line in (args.inventory/"tiers.txt").read_text().splitlines():
+        word,lite,heavy=line.split()
+        if word in tiers:
+            raise ValueError(f"duplicate tier: {word}")
+        tiers[word]=(lite=="1",heavy=="1")
+    if set(selected)-tiers.keys():
+        raise ValueError("missing tier receipts before generation")
+    heavy_only={word for word,(lite,heavy) in tiers.items() if not lite and heavy}
+    manifest={"category":args.category,"seed":args.seed,"weekly":args.weekly,
+              "corpus":len(rows),"pending":len(pending),"corpus_tested":len(original),
+              "corpus_sha256":hashlib.sha256(args.corpus.read_bytes()).hexdigest(),"chunks":[]}
+    for lo in range(0,len(entries),128):
+        chunk=entries[lo:lo+128]; elf=args.output/f"probe-{lo//128:03d}"
+        src=elf.with_suffix(".S"); obj=elf.with_suffix(".o")
+        src.write_text(source(chunk,heavy_only))
+        subprocess.run(["as","-o",obj,src],check=True)
+        subprocess.run(["ld","-static","-o",elf,obj],check=True)
+        syms=subprocess.check_output(["nm","-n",elf],text=True)
+        addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(safe_stack|probe_\d+|hot_\d+|end_\d+)$",syms,re.M)}
+        asm=subprocess.check_output(["objdump","-d",elf],text=True)
+        dis={int(m[1]):m[2].strip() for m in re.finditer(
+              r"^\s*[0-9a-f]+ <probe_(\d+)>:\n\s*[0-9a-f]+:\s+[0-9a-f]+\s+([^\n]+)",asm,re.M)}
+        if len(dis)!=len(chunk): raise ValueError(f"probe site missing: {elf}")
+        manifest["chunks"].append({"elf":elf.name,"stack":addresses["safe_stack"],"entries":[
+            {"key":k,"word":w,"chain":c,"pc":addresses[f"probe_{ix}"],"hot_pc":addresses.get(f"hot_{ix}",addresses[f"probe_{ix}"]),"end_pc":addresses[f"end_{ix}"],"asm":dis[ix],
+             "index":ix,"form":selected[w].name,"original":w in original}
+            for ix,(k,w,c) in enumerate(chunk)]})
+        src.unlink();obj.unlink()
+    if not entries: raise ValueError("empty category")
+    (args.output/"manifest.json").write_text(json.dumps(manifest,indent=2))
 
 
-def cmd_reference(a):
-    meta = json.loads((a.output/"manifest.json").read_text())
-    for word in meta["words"]:
-        elf = (a.output/word).resolve()
-        b = subprocess.check_output([elf],timeout=30)
-        if len(b) != meta["rows"] * RECORD:
-            raise ValueError(f"short reference {word}: {len(b)}")
-        elf.with_suffix(".ref").write_bytes(b)
-
-
-def field(i):
-    if i < 248: return f"X{i//8}"
-    if i < 256: return "SP"
-    if i < 264: return "NZCV"
-    if i < 272: return "FPSR"
-    if i < 784: return f"V{(i-272)//16}"
-    return "data memory"
-
-
-def compare(raw, expected, word, info, mode, seed):
-    if len(raw) != len(expected):
-        raise ValueError(f"{word} {mode}: actual bytes {len(raw)} != expected {len(expected)}")
-    if raw != expected:
-        at = next(i for i, pair in enumerate(zip(raw,expected)) if pair[0]!=pair[1])
-        edge, byte = divmod(at,RECORD)
-        i = at - byte%8
-        regs = inputs(seed)[edge][0]
-        raise ValueError(f"{word} {info['asm']} mode={mode} seed={seed} case={edge} "
-                         f"input X={[hex(x) for x in regs]} {field(byte)} "
-                         f"expected={expected[i:i+8].hex()} actual={raw[i:i+8].hex()}\n"
-                         f"Regenerate with: python3 tests/insn/oracle.py build --seed {seed} "
-                         f"--only {word} --corpus <inventory/arm64_decoder_encodings.txt> --output reference")
-
-
-if __name__ == "__main__":
+if __name__=="__main__":
     p=argparse.ArgumentParser()
-    sub=p.add_subparsers(required=True)
-    b=sub.add_parser("build")
-    b.add_argument("--corpus",type=Path,required=True)
-    b.add_argument("--base-list",type=Path)
-    b.add_argument("--seed",type=int,default=54017)
-    b.add_argument("--only")
-    b.add_argument("--prefix",default="")
-    b.add_argument("--output",type=Path,required=True)
-    b.set_defaults(func=cmd_build)
-    r=sub.add_parser("reference")
-    r.add_argument("--output",type=Path,required=True)
-    r.set_defaults(func=cmd_reference)
-    args=p.parse_args()
-    args.func(args)
+    p.add_argument("--corpus",type=Path,required=True)
+    p.add_argument("--inventory",type=Path,required=True)
+    p.add_argument("--base-list",type=Path,required=True)
+    p.add_argument("--seed",type=int,default=54017)
+    p.add_argument("--weekly",action="store_true")
+    p.add_argument("--category",choices=CATEGORIES,required=True)
+    p.add_argument("--output",type=Path,required=True)
+    a=p.parse_args()
+    build(a)

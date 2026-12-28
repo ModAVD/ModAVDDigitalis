@@ -414,6 +414,7 @@ syscall/open_tree
 syscall/openat/EACCES
 syscall/openat/ENAMETOOLONG
 syscall/openat/ENOENT-component
+syscall/openat/null-path-EFAULT
 syscall/openat/EROFS
 syscall/openat/O_APPEND
 syscall/openat/O_ASYNC
@@ -435,6 +436,8 @@ syscall/openat/libcxx-nonmatching-path
 syscall/openat/libcxx-real-elf-no-redirect
 syscall/openat/libcxx-system-path-no-redirect
 syscall/openat/libcxx-unreadable-no-redirect
+syscall/openat/libcxx-opened-magic-read-error
+syscall/openat/libcxx-opened-magic-short-read
 syscall/openat/linker64-canonical-redirect
 syscall/openat/linker64-nonmatching-path
 syscall/openat/main-executable-realpath-direct-runner-path
@@ -448,12 +451,15 @@ syscall/openat/proc-cpuinfo-android-direct-content
 syscall/openat/proc-cpuinfo-android-features-layout
 syscall/openat/proc-cpuinfo-android-nofollow
 syscall/openat/proc-cpuinfo-android-online-count
+syscall/openat/proc-cpuinfo-online-count-failure-default-one
 syscall/openat/proc-cpuinfo-android-static-fallback
 syscall/openat/proc-cpuinfo-non-android-passthrough
 syscall/openat/proc-self-maps-direct-content
 syscall/openat/proc-self-maps-exec-permissions
 syscall/openat/proc-self-maps-fork-signal-bookkeeping
 syscall/openat/proc-self-maps-linker-mapping-consistency
+syscall/openat/proc-self-maps-replace-guest-linker-path
+syscall/openat/proc-self-maps-hide-host-linker
 syscall/openat/proc-self-maps-nofollow
 syscall/openat/proc-self-maps-pid-alias
 syscall/openat/proc-self-maps-read-failure-fallback

@@ -5,6 +5,10 @@ on:
     - cron: '41 3 * * 2'
   workflow_dispatch:
     inputs:
+      insn_seed:
+        description: Optional numeric instruction seed
+        required: false
+        type: string
       signal_stress:
         description: Run the signal-lock suite 50 times with thread-stack diagnostics
         type: boolean
@@ -63,8 +67,22 @@ jobs:
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "signal_stress=$stress" >> "$GITHUB_OUTPUT"
 
-  component:
+  insn-protocol:
     needs: scripts
+    if: needs.scripts.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
+          python3 -I -B tests/insn/test-harness.py
+
+  component:
+    needs: [scripts, insn-protocol]
     if: needs.scripts.outputs.build == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -130,40 +148,60 @@ jobs:
           if-no-files-found: error
 
   insn-reference:
+    name: ARM reference (${{ matrix.category }})
     needs: component
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        category: [add-sub, logical, shift-bitfield, multiply-divide, conditional, move-crc-reverse]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false, fetch-depth: 0}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: arm64-host-runner, path: artifacts}
-      - name: Build and execute the integer probes on AArch64
+      - name: Make batched probes and obtain native records
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           EVENT: ${{ github.event_name }}
+          REQUESTED_SEED: ${{ inputs.insn_seed }}
+          CATEGORY: ${{ matrix.category }}
         run: |
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           seed=54017
-          if [[ "$EVENT" = schedule ]]; then seed=$(date -u +%s); fi
-          echo "ARM64 instruction seed: $seed"
-          if [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] && git cat-file -e "$BASE:tests/insn/not-yet-tested.txt" 2>/dev/null; then
-            git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
+          flags=()
+          if [[ "$EVENT" = schedule ]]; then seed=$(date -u +%s); flags+=(--weekly); fi
+          if [[ "$EVENT" = workflow_dispatch && -n "$REQUESTED_SEED" ]]; then
+            [[ "$REQUESTED_SEED" =~ ^[0-9]{1,16}$ ]] || exit 2
+            seed="$REQUESTED_SEED"
           fi
-          python3 -I -B tests/insn/oracle.py build --output reference --seed "$seed" --base-list "$RUNNER_TEMP/base.txt" \
-            --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt
-          python3 -I -B tests/insn/oracle.py reference --output reference
-          tar -czf reference.tar.gz reference
+          echo "ARM64 seed: $seed"
+          if [[ "$EVENT" = pull_request || "$EVENT" = push ]]; then
+            [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] || exit 2
+            git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
+          else
+            cp tests/insn/not-yet-tested.txt "$RUNNER_TEMP/base.txt"
+          fi
+          python3 -I -B tests/insn/oracle.py --category "$CATEGORY" --output reference --seed "$seed" --base-list "$RUNNER_TEMP/base.txt" \
+            --inventory arm64-host-runner/inventory --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt "${flags[@]}"
+          python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
+            --mode native --results reference/native.json
+      - run: tar -czf reference.tar.gz reference
+        if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
-          name: insn-reference
+          name: insn-native-${{ matrix.category }}
           path: reference.tar.gz
           if-no-files-found: error
 
-  insn:
-    name: Integer ADD comparison (${{ matrix.mode }})
+  insn-qemu:
+    name: QEMU reference (${{ matrix.category }})
     needs: [component, insn-reference]
+    if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: {contents: read}
@@ -171,6 +209,45 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
+        category: [add-sub, logical, shift-bitfield, multiply-divide, conditional, move-crc-reverse]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: arm64-host-runner, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: insn-native-${{ matrix.category }}
+          path: artifacts
+      - name: Cross-check once for all translation modes
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+          tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
+          tar xzf artifacts/reference.tar.gz
+          python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
+            --mode qemu --results reference/qemu.json
+      - run: tar -czf answers.tar.gz reference
+        if: always()
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: insn-answers-${{ matrix.category }}
+          path: answers.tar.gz
+          if-no-files-found: error
+
+  insn:
+    name: Integer (${{ matrix.category }}, ${{ matrix.mode }})
+    needs: [component, insn-reference, insn-qemu]
+    if: always() && needs.component.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        category: [add-sub, logical, shift-bitfield, multiply-divide, conditional, move-crc-reverse]
         mode: [interpret-only, lite-translate-or-interpret, two-gear]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -178,64 +255,92 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: arm64-host-runner, path: artifacts}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: {name: insn-reference, path: artifacts}
-      - name: Compare one ELF per word on native ARM, QEMU and Digitalis
+        with:
+          name: insn-answers-${{ matrix.category }}
+          path: artifacts
+      - name: Compare independent answers across one mode
         env:
           MODE: ${{ matrix.mode }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user
           tar xzf artifacts/arm64-host-runner.tar.gz
-          tar xzf artifacts/reference.tar.gz
+          tar xzf artifacts/answers.tar.gz
           (cd arm64-host-runner && sha256sum --quiet -c SHA256SUMS)
-          if [[ "$MODE" = two-gear ]]; then
-            # Runtime profiler's fixed path on this disposable hosted Linux VM.
+          if [[ "$MODE" != interpret-only ]]; then
             sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0700 /data/local/tmp
           fi
           python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
-            --mode "$MODE" --results "$MODE.json"
-      - name: Demonstrate that one wrong integer result makes the checker exit nonzero
+            --inventory arm64-host-runner/inventory --mode "$MODE" --results "$MODE.json"
+      - name: Demonstrate wrong values are rejected
         if: matrix.mode == 'interpret-only'
         run: |
+          key=$(python3 -c 'import json; d=json.load(open("reference/manifest.json")); print(d["chunks"][0]["entries"][0]["key"])')
           if python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
-              --mode interpret-only --results unused.json --corrupt-expected 2> negative-control.log; then
-            echo "Integer negative control did not fail"; exit 1
+              --inventory arm64-host-runner/inventory --mode interpret-only --results unused.json \
+              --only "$key" --negative wrong-value 2> negative.log; then
+            exit 1
           fi
-          grep -F 'deliberately flipped X0:' negative-control.log
+          grep -F 'negative control: wrong X0 rejected' negative.log
+      - name: Demonstrate missing heavy evidence is rejected
+        if: matrix.category == 'add-sub' && matrix.mode == 'two-gear'
+        run: |
+          if python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
+              --inventory arm64-host-runner/inventory --mode two-gear --results unused.json \
+              --only 0b000000 --negative no-heavy 2> negative.log; then
+            exit 1
+          fi
+          grep -F 'negative control: absent heavy rejected' negative.log
+      - name: Demonstrate a missing backlog entry fails
+        if: matrix.category == 'add-sub' && matrix.mode == 'interpret-only'
+        run: python3 -I -B tests/insn/negative-inventory.py arm64-host-runner/inventory/arm64_decoder_encodings.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: insn-results-${{ matrix.mode }}
+          name: insn-results-${{ matrix.category }}-${{ matrix.mode }}
           path: ${{ matrix.mode }}.json
           if-no-files-found: error
 
   insn-summary:
-    needs: [component, insn-reference, insn]
-    if: always() && needs.component.result != 'skipped'
+    needs: [component, insn-reference, insn-qemu, insn]
+    if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: {name: insn-reference}
+        with: {name: arm64-host-runner, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: insn-answers-*
+          path: answers
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: insn-results-*
-          path: results
-          merge-multiple: true
-      - run: |
-          tar xzf reference.tar.gz reference/manifest.json
-          python3 -I -B tests/insn/summary.py reference results
+          path: shards
+      - name: Summarize even if an individual mode failed
+        run: |
+          tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
+          for cat in add-sub logical shift-bitfield multiply-divide conditional move-crc-reverse; do
+            mkdir -p "refs/$cat" "results/$cat"
+            tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/manifest.json
+            for mode in interpret-only lite-translate-or-interpret two-gear; do
+              f="shards/insn-results-$cat-$mode/$mode.json"
+              if [[ -f "$f" ]]; then cp "$f" "results/$cat/$mode.json"; fi
+            done
+          done
+          python3 -I -B tests/insn/summary.py refs results arm64-host-runner/inventory
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: insn-coverage
           path: |
             coverage.md
+            pending.tsv
+            deferred.tsv
+            errors.json
             tests/insn/not-yet-tested.txt
-            results/*.json
+            results/
           if-no-files-found: error
 
   android-smoke:
@@ -565,6 +670,7 @@ jobs:
         run: |
           if [[ -f core-pattern-before.txt ]]; then
             sudo sysctl -w "kernel.core_pattern=$(cat core-pattern-before.txt)"
+            echo "core_pattern after restore: $(cat /proc/sys/kernel/core_pattern)"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -613,41 +719,74 @@ jobs:
         continue-on-error: true # The summary itself fails on missing reports, but must still write the table.
       - name: Check that every syscall and program feature is accounted for
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          previous=()
-          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
-             git cat-file -e "$BASE:tests/programs/not-yet-tested.txt" 2>/dev/null; then
-            git show "$BASE:tests/programs/not-yet-tested.txt" > previous-pending.txt
-          else
-            cp tests/programs/pending-b1-baseline.txt previous-pending.txt
-          fi
-          previous=(--previous previous-pending.txt)
-          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
-             git cat-file -e "$BASE:tests/programs/features.txt" 2>/dev/null; then
-            git show "$BASE:tests/programs/features.txt" > previous-features.txt
-          else
-            # The first revision and its squash-merge build may have a base
-            # without B's catalog. Preserve the already-reviewed B1 features.
-            cp tests/programs/features-b1-baseline.txt previous-features.txt
-          fi
-          previous+=(--previous-features previous-features.txt)
-          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
-             git cat-file -e "$BASE:tests/programs/syscall-subitems.json" 2>/dev/null; then
-            git show "$BASE:tests/programs/syscall-subitems.json" > previous-catalog.json
-          else
-            cp tests/programs/catalog-b1-baseline.json previous-catalog.json
-          fi
-          previous+=(--previous-catalog previous-catalog.json)
+          # A PR checkout is GitHub's merge commit: its first parent is the main
+          # it would really merge into, while the event's base.sha can be older.
+          # Scheduled and manual runs have no event base; compare them with main.
+          case "$EVENT" in
+            pull_request)
+              test "$(git rev-parse --verify 'HEAD^2')" = "$PR_HEAD"
+              BASE=$(git rev-parse --verify 'HEAD^1') ;;
+            push) BASE=$BEFORE ;;
+            *) BASE=$(git rev-parse --verify 'origin/main^{commit}') ;;
+          esac
+          echo "Baseline commit: $BASE"
+          # There is no fallback: a base without any of these lists fails here.
+          git show "$BASE:tests/programs/not-yet-tested.txt" > previous-pending.txt
+          git show "$BASE:tests/programs/features.txt" > previous-features.txt
+          git show "$BASE:tests/programs/syscall-subitems.json" > previous-catalog.json
+          git show "$BASE:tests/programs/expectations.json" > previous-expectations.json
           rc=0
           python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
             artifacts/programs-inventory.json tests/programs/features.txt \
-            tests/programs/not-yet-tested.txt reports programs-coverage.md "${previous[@]}" || rc=$?
+            tests/programs/not-yet-tested.txt reports programs-coverage.md \
+            --previous previous-pending.txt --previous-features previous-features.txt \
+            --previous-catalog previous-catalog.json \
+            --previous-expectations previous-expectations.json \
+            --observation-changes tests/programs/observation-changes.json || rc=$?
           if [[ -f programs-coverage.md ]]; then
             cat programs-coverage.md >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$rc"
+      - name: Prove a removed or changed reviewed observation fails
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import copy
+          import json
+          from pathlib import Path
+
+          spec = json.loads(Path('tests/programs/expectations.json').read_text())
+
+          def find(doc, case):
+              rows = [r for r in doc['records'] if r['group'] == 'read' and r['case'] == case]
+              assert len(rows) == 1, case
+              return rows[0]
+
+          # read/6 disappears, but read/5 claims its subitem: coverage alone still looks complete.
+          moved = copy.deepcopy(spec)
+          gone = find(moved, 6)
+          moved['records'].remove(gone)
+          find(moved, 5)['covers'] += gone['covers']
+          Path('moved-observation.json').write_text(json.dumps(moved))
+          renumbered = copy.deepcopy(spec)
+          find(renumbered, 6)['nr'] = 64
+          Path('renumbered-observation.json').write_text(json.dumps(renumbered))
+          PY
+          for kind in moved renumbered; do
+            failure=0
+            python3 -I -B tests/programs/check.py observations previous-expectations.json \
+              "$kind-observation.json" tests/programs/observation-changes.json \
+              > "$kind-observation.log" 2>&1 || failure=$?
+            cat "$kind-observation.log"
+            test "$failure" = 1
+            grep -Fx 'MISMATCH Baseline observation removed: read/read/6/t0/r0 (nr=63)' "$kind-observation.log"
+          done
+          grep -Fx 'MISMATCH Baseline observation changed: read/read/5/t0/r0 (nr=63)' moved-observation.log
       - name: Prove removal of a reviewed feature fails the coverage gate
         run: |
           set -euo pipefail
@@ -659,19 +798,23 @@ jobs:
             --previous-features previous-features.txt > missing-feature.log 2>&1 || failure=$?
           test "$failure" = 1
           grep -F "features.txt removed entries: ['litmus/CoRR/dmb']" missing-feature-coverage.md
-      - name: Prove a previously measured subitem cannot return to pending
+      - name: Prove a measured subitem cannot return to pending and a retired name cannot return
         run: |
           set -euo pipefail
           cp tests/programs/not-yet-tested.txt retracted-pending.txt
           echo syscall/fcntl/F_SETLK-disjoint-return >> retracted-pending.txt
+          echo syscall/fcntl/F_SETLK-disjoint >> retracted-pending.txt
           failure=0
           python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
             artifacts/programs-inventory.json tests/programs/features.txt \
             retracted-pending.txt reports retracted-coverage.md \
             --previous previous-pending.txt --previous-catalog previous-catalog.json \
+            --previous-expectations previous-expectations.json \
+            --observation-changes tests/programs/observation-changes.json \
             > retracted-coverage.log 2>&1 || failure=$?
           test "$failure" = 1
           grep -F "Previously measured subitems returned to pending: ['syscall/fcntl/F_SETLK-disjoint-return']" retracted-coverage.md
+          grep -F "Retired subitem names must not be used again: ['syscall/fcntl/F_SETLK-disjoint']" retracted-coverage.md
       - name: Prove a missing syscall family fails without discarding other results
         run: |
           set -euo pipefail
@@ -707,6 +850,8 @@ jobs:
             missing-feature.log
             retracted-coverage.md
             retracted-coverage.log
+            moved-observation.log
+            renumbered-observation.log
             missing-category-coverage.md
             missing-category.log
           if-no-files-found: warn

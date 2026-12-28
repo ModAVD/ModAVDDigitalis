@@ -727,12 +727,154 @@ def valid_observation(row, reference, mode, known, seen=None, group_report=None)
     return "not run" if row.get("actual") is None else "failed"
 
 
+def checked_covers(covers):
+    if (not isinstance(covers, list) or not all(isinstance(item, str) for item in covers)
+            or len(covers) != len(set(covers))):
+        raise ValueError("Invalid baseline observation covers")
+    return sorted(covers)
+
+
+def observation_snapshot(spec):
+    """Normalize the reviewed legacy flat B1 spec and named B2 cases.
+
+    Preserve group, syscall/number, observation ID, real thread/round,
+    exact expected criterion, covers and independent case exits. Formatting
+    and the one-time schema migration are not semantic changes.
+    """
+    snapshots = {}
+    def add(snapshot):
+        key = observation_key(snapshot)
+        if key in snapshots:
+            raise ValueError(f"Duplicate observation baseline key {key}")
+        snapshots[key] = snapshot
+
+    if "cases" in spec:
+        cases = spec["cases"]
+    else:
+        ex = spec["exit"]
+        cases = {}
+        for row in spec["records"]:
+            name = row["group"]
+            case = {"argument": str(row["selector"]), "exit": {"code": ex["expected"]},
+                    "covers_exit": []}
+            previous = cases.setdefault(name, case)
+            if previous != case:
+                raise ValueError(f"Inconsistent legacy case {name}")
+        cases[ex["group"]] = {"argument": str(ex["selector"]),
+                              "exit": {"code": ex["expected"]}, "covers_exit": ex["covers"]}
+    for name, case in cases.items():
+        add({"kind": "exit", "group": name, "argument": str(case["argument"]),
+             "expected": case["exit"], "covers": checked_covers(case["covers_exit"])})
+    for row in spec["records"]:
+        val = row["expected"]
+        if isinstance(val, str): val = int(val, 0)
+        add({"kind": "record", "group": row["group"], "syscall": row["syscall"],
+             "nr": row["nr"], "case": row["case"], "thread": row.get("thread", 0),
+             "round": row.get("round", 0), "label": row.get("label", f"{row['syscall']}/{row['case']}"),
+             "expected": val, "covers": checked_covers(row["covers"])})
+    return snapshots
+
+
+def observation_key(snapshot):
+    kind = snapshot["kind"]
+    if kind == "record":
+        required = {"kind", "group", "syscall", "nr", "case", "thread", "round",
+                    "label", "expected", "covers"}
+        key = (kind, snapshot["group"], snapshot["nr"], snapshot["case"],
+               snapshot["thread"], snapshot["round"])
+    elif kind == "exit":
+        required = {"kind", "group", "argument", "expected", "covers"}
+        key = kind, snapshot["group"]
+    else:
+        raise ValueError(f"Invalid observation kind {kind}")
+    if set(snapshot) != required or checked_covers(snapshot["covers"]) != snapshot["covers"]:
+        raise ValueError(f"Invalid or noncanonical observation snapshot {key}")
+    return key
+
+
+def observation_title(snapshot):
+    if snapshot["kind"] == "exit":
+        return "@exit/" + snapshot["group"]
+    return (f"{snapshot['group']}/{snapshot['syscall']}/{snapshot['case']}"
+            f"/t{snapshot['thread']}/r{snapshot['round']} (nr={snapshot['nr']})")
+
+
+def observation_regressions(previous_path, current_path, changes_path):
+    """A covered child cannot silently steal evidence from a removed record.
+
+    Exceptions are explicit, exact old/new snapshots with a reviewable reason.
+    An entry applies only while its old snapshot is what the baseline has, so
+    it needs no commit pin: it survives main moving, and after the merge it
+    remains only as an audit record that authorizes nothing.
+    """
+    previous = observation_snapshot(read_json(previous_path))
+    current = observation_snapshot(read_json(current_path))
+    doc = read_json(changes_path)
+    if set(doc) != {"changes"} or not isinstance(doc["changes"], list):
+        raise ValueError("Invalid observation change registry")
+    allowed = {}
+    for entry in doc["changes"]:
+        if (set(entry) != {"old", "replacements", "reason"}
+                or not isinstance(entry["reason"], str) or not entry["reason"].strip()
+                or not isinstance(entry["replacements"], list)):
+            raise ValueError("Observation changes require exact old snapshot, replacements and a reason")
+        key = observation_key(entry["old"])
+        replacement_keys = [observation_key(row) for row in entry["replacements"]]
+        if len(set(replacement_keys)) != len(replacement_keys):
+            raise ValueError(f"Duplicate observation replacement for {key}")
+        if previous.get(key) == entry["old"]:
+            if key in allowed:
+                raise ValueError(f"Duplicate observation change entry {key}")
+            allowed[key] = entry
+    failures = []
+    used = set()
+    for key, old in previous.items():
+        now = current.get(key)
+        if now == old:
+            continue
+        entry = allowed.get(key)
+        title = observation_title(old)
+        if entry is None:
+            action = "removed" if now is None else "changed"
+            failures.append(f"Baseline observation {action}: {title}")
+            continue
+        used.add(key)
+        replacements = {observation_key(row): row for row in entry["replacements"]}
+        if (any(current.get(k) != row for k, row in replacements.items()) or
+                (now is not None and replacements.get(key) != now)):
+            failures.append(f"Observation change allowance does not exactly match BASE/current: {title}")
+            continue
+        print(f"Explicit observation change for {title}: {entry['reason']}", flush=True)
+    for key in allowed.keys() - used:
+        failures.append(f"Unused observation change allowance: {observation_title(allowed[key]['old'])}")
+    if not failures:
+        print(f"BASE observation gate: {len(previous)} previous records/exits protected; "
+              f"{len(current)} current; {len(used)} exact reviewed change entries.")
+    return failures
+
+
+def observations(args):
+    failures = observation_regressions(args.previous_expectations, args.spec,
+                                      args.observation_changes)
+    for error in failures:
+        print(f"MISMATCH {error}", file=sys.stderr)
+    return 1 if failures else 0
+
+
 def summarize(args):
     records, _, syscalls, groups, catalog, heavy_groups = expected_spec(args.spec, args.inventory)
     known = known_failures(records, groups)
     categories = {g["category"] for g in groups.values()}
     shards = {(mode, cat) for mode in MODES for cat in categories}
     receipts, failures = {}, []
+    if args.previous_expectations:
+        if not args.observation_changes:
+            failures.append("Previous observation catalog requires the change registry")
+        else:
+            failures.extend(observation_regressions(args.previous_expectations, args.spec,
+                                                    args.observation_changes))
+    elif args.previous:
+        failures.append("Previous pending baseline requires its exact observations")
     reports = {mode: {"groups": {}, "records": []} for mode in MODES}
     for path in sorted(args.reports.glob("programs-report-*/result.json")):
         try:
@@ -867,18 +1009,17 @@ def summarize(args):
     if args.previous_features:
         removed = read_names(args.previous_features) - feature_names
         if removed: failures.append(f"features.txt removed entries: {sorted(removed)}")
-    # These three renames narrow the already-observed claims to return values;
-    # the actual lock effects are separate pending subitems. No other old name
-    # may disappear or regain a pending status.
-    renamed = {
-        "syscall/fcntl/F_SETLK-disjoint": "syscall/fcntl/F_SETLK-disjoint-return",
-        "syscall/fcntl/F_SETLK-unlock": "syscall/fcntl/F_SETLK-unlock-return",
-        "syscall/fcntl/F_GETLK-self-owned": "syscall/fcntl/F_GETLK-self-owned-return",
+    # The migration is complete in main. Reject the old names rather than
+    # translating them, which would let a later PR silently reuse them.
+    retired = {
+        "syscall/fcntl/F_SETLK-disjoint",
+        "syscall/fcntl/F_SETLK-unlock",
+        "syscall/fcntl/F_GETLK-self-owned",
     }
     old_items = set()
     if args.previous_catalog:
         old_catalog = read_json(args.previous_catalog)
-        old_items = {renamed.get(v, v) for values in old_catalog.values() for v in values}
+        old_items = {v for values in old_catalog.values() for v in values}
         dropped = old_items - set(items)
         if dropped: failures.append(f"Subitem catalog removed entries: {sorted(dropped)}")
     if args.previous_features:
@@ -887,12 +1028,15 @@ def summarize(args):
     unseen_parents = {f"syscall/{name}" for name in supported - catalog.keys()}
     remaining = (set(items) | unseen_parents | feature_names) - measured
     pending = read_names(args.pending)
+    reused = retired & (set(items) | pending)
+    if reused:
+        failures.append(f"Retired subitem names must not be used again: {sorted(reused)}")
     if remaining != pending:
         failures.append(f"unlisted not-run: {sorted(remaining-pending)}; measured but still pending: {sorted(pending-remaining)}")
     if args.previous:
         if not args.previous_catalog:
             failures.append("Previous pending list requires its matching subitem catalog")
-        previous = {renamed.get(v, v) for v in read_names(args.previous)}
+        previous = read_names(args.previous)
         retracted = pending & (old_items - previous)
         if retracted:
             failures.append(f"Previously measured subitems returned to pending: {sorted(retracted)}")
@@ -989,11 +1133,18 @@ def main():
     p.add_argument("--previous", type=Path); p.add_argument("--previous-features", type=Path)
     p.add_argument("--previous-catalog", type=Path); p.add_argument("--simulate-missing-group")
     p.add_argument("--simulate-missing-shard")
+    p.add_argument("--previous-expectations", type=Path)
+    p.add_argument("--observation-changes", type=Path)
+    p = commands.add_parser("observations")
+    p.add_argument("previous_expectations", type=Path)
+    p.add_argument("spec", type=Path)
+    p.add_argument("observation_changes", type=Path)
     p = commands.add_parser("isolation")
     p.add_argument("normal", type=Path); p.add_argument("negative", type=Path); p.add_argument("group")
     args = parser.parse_args()
     try:
         if args.command == "isolation": return isolation(args.normal, args.negative, args.group)
+        if args.command == "observations": return observations(args)
         if args.command == "inventory": inventory(args.header, args.output)
         elif args.command == "run": run_groups(args)
         elif args.command == "compare": return compare(args)
