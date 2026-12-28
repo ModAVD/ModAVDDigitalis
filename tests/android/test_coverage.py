@@ -140,12 +140,151 @@ class CoveragePolicy(unittest.TestCase):
             with self.assertRaises(ValueError):
                 returned_rows(malformed, "fixture")
 
+    def test_returned_forward_and_resolve_partitions(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import verify_inventory as verify_mock
+        from upstream.resolve import verify_inventory as verify_resolve
+        # These are artificial names and a fixture CI URL, not real deferrals.
+        url = "https://github.com/ModAVD/ModAVDDigitalis/actions/runs/123/job/456"
+        for prefix, directory, filename, verify in (
+                ("forward:libc:", "mock", "deferred.tsv", verify_mock),
+                ("resolve:libc:", "upstream", "resolve-deferred.tsv", verify_resolve)):
+            keep, returned = prefix + "keep", prefix + "returned"
+            event = f"{returned}\tprior fixture did not measure\t{url}\n"
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / directory).mkdir()
+                path = root / directory / filename
+                journal = root / "returned.tsv"
+                checked = root / "checked.txt"
+                pending = root / "not-yet-tested.txt"
+                inventory = root / "inventory.txt"
+                inventory.write_text(f"{keep}\n{returned}\n")
+                advertised = inventory if prefix.startswith("resolve:") else {keep, returned}
+                def run(active):
+                    return verify(advertised, active, path)
+                journal.write_text(event)
+                checked.write_text(f"{keep}\n")
+                pending.write_text(f"{returned}\n")
+                path.write_text(event)
+                self.assertEqual(run({keep}), {returned})
+                for contents, error in (
+                        ("", "source catalog changed"),
+                        (event.replace("prior fixture did not measure", ""), "invalid return-to-pending"),
+                        (event.replace("prior fixture did not measure", "different reason"), "missing exact"),
+                        (event + event, "repeated evidence"),
+                        (event + event.replace("/123/", "/124/"), "duplicate deferral")):
+                    path.write_text(contents)
+                    with self.assertRaisesRegex(ValueError, error):
+                        run({keep})
+                path.write_text(event)
+                journal.write_text("")
+                with self.assertRaisesRegex(ValueError, "missing exact"):
+                    run({keep})
+                journal.write_text(event)
+                with self.assertRaisesRegex(ValueError, "pending only"):
+                    run({keep, returned})
+                pending.write_text("")
+                with self.assertRaisesRegex(ValueError, "pending only"):
+                    run({keep})
+                pending.write_text(f"{returned}\n")
+                checked.write_text(f"{keep}\n{returned}\n")
+                with self.assertRaisesRegex(ValueError, "pending only"):
+                    run({keep})
+                # A rechecked item goes back into the active list, but the
+                # append-only history of the old deferral is not erased.
+                pending.write_text("")
+                path.write_text("")
+                self.assertEqual(run({keep, returned}), set())
+                self.assertEqual(journal.read_text(), event)
+
+    def test_direct_candidates_require_same_library_shared_void_integer_signature(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import direct_rows, source_for_direct, parse_case
+        stock = {}
+        def add(lib, name, args, result="void"):
+            key = f"forward:{lib}:{name}"
+            stock[key] = {"entry": key, "test": f"{lib}_{name}", "args": args,
+                          "result": result,
+                          "expression": f"GetTrampolineFunc<auto({', '.join(args)}) -> {result}>()"}
+        for name in ("One", "Two"):
+            add("libc", name, ["int32_t", "void*"])
+            add("libandroid", name, ["float"])
+            add("libandroid", name + "Return", ["int32_t"], "int32_t")
+            add("libandroid", name + "Wide", ["uint32_t"]*9)
+        add("libm", "Only", ["int32_t", "void*"])
+        direct = direct_rows(stock)
+        one, two = "mock:direct:libc:One", "mock:direct:libc:Two"
+        self.assertEqual(set(direct), {one, two})
+        self.assertEqual(direct[one]["peer"], "forward:libc:Two")
+        source = source_for_direct(direct[one])
+        self.assertIn("GenDirectVoidTrampolineAdaptor", source)
+        self.assertIn("TestingRunGeneratedCode", source)
+        self.assertIn("binding.direct.wide_mask", source)
+        self.assertIn("ASSERT_EQ(2, binding.direct.wide_mask)", source)
+        self.assertIn("observed = {Encode(a0), Encode(a1)}", source)
+        v0 = "2,2,1,1,1,1,0,0,"
+        v1 = "2,2,1,1,1,1,fffffff3,123,"
+        wrong = "2,2,1,1,1,1,fffffff3,124,"
+        raw = f"C_FORWARD\t{one}\t0\t{v0}\t{v0}\nC_FORWARD\t{one}\t1\t{v1}\t{wrong}\n"
+        exp, actual = parse_case(raw, direct[one])
+        self.assertNotEqual(exp, actual)
+        self.assertEqual(exp[-1][-1], 0x123)
+        with self.assertRaises(ValueError):
+            parse_case(raw.replace(v1, v1[:-4]), direct[one])
+
+    def test_activity_fixture_uses_selected_source_and_exact_public_signature(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import ACTIVITY_ARGS, ACTIVITY_TYPES, activity_rows, activity_source
+        with tempfile.TemporaryDirectory() as temp:
+            api = Path(temp)
+            proxy = api / "libandroid/proxy"
+            proxy.mkdir(parents=True)
+            rows = []
+            source = ["template <>\nstruct GuestAbi::GuestArgumentInfo<ANativeActivity*> : "
+                      "GuestAbi::GuestArgumentInfo<void*> {\n"
+                      "  using GuestType = berberis::Guest_ANativeActivity*;\n"
+                      "  using HostType = ANativeActivity*;\n};\n"]
+            metadata = {"symbols": {}, "types": {}}
+            reverse = {value: key for key, value in ACTIVITY_TYPES.items()}
+            for symbol, args in ACTIVITY_ARGS.items():
+                thunk = "DoCustomTrampoline_" + symbol
+                rows.append(f'{{"{symbol}", {thunk}, reinterpret_cast<void*>(DoBadThunk)}},')
+                source.append(f"void {thunk}(HostCode /* callee */, ProcessState* state) {{\n"
+                              "  // Exact fixture marker (actual hosted test uses the source tree).\n"
+                              "}\n")
+                typename = "func " + symbol
+                metadata["symbols"][symbol] = {"type": typename}
+                metadata["types"][typename] = {"kind": "function", "return_type": "void",
+                    "params": [reverse[arg] for arg in args], "has_variadic_args": False}
+            table = proxy / "trampolines_arm64_to_x86_64-inl.h"
+            table.write_text("KnownTrampoline kKnownTrampolines[] = {\n" + "\n".join(rows) + "\n};\n")
+            (proxy / "libandroid_trampolines.cc").write_text("\n".join(source))
+            api_json = proxy / "api_arm64.json"
+            api_json.write_text(json.dumps(metadata))
+            found = activity_rows(api, {})
+            self.assertEqual(len(found), 5)
+            compiled = activity_source(list(found.values()))
+            self.assertIn("Guest_ANativeActivity guest{}", compiled)
+            self.assertIn("guest.host_native_activity = host;", compiled)
+            for row in found.values():
+                self.assertIn(row["source"], compiled)
+                self.assertIn(row["thunk"] + "(nullptr, &state)", compiled)
+            self.assertIn("void ANativeActivity_setWindowFormat(ANativeActivity* a0, int32_t a1)", compiled)
+            with self.assertRaisesRegex(ValueError, "registration changed"):
+                activity_rows(api, {"libandroid": {"ANativeActivity_finish"}})
+            metadata["types"]["func ANativeActivity_setWindowFormat"]["params"][-1] = "unsigned int32"
+            api_json.write_text(json.dumps(metadata))
+            with self.assertRaisesRegex(ValueError, "signature changed"):
+                activity_rows(api, {})
+
     def test_method_counts_are_disjoint_and_actual_only(self):
         done = {"resolve:libc:memcpy", "forward:libc:memcpy", "app:upstream-jni-tests",
                 "upstream-case:ndk:Cpp.Exception", "jni:int", "bridge:zygote-pr-hash",
-                "boot:android17-x86_64", "program:arm64-numeric", "var:libc:environ"}
+                "boot:android17-x86_64", "program:arm64-numeric", "var:libc:environ",
+                "mock:direct:libc:freeaddrinfo", "forward:libandroid:ANativeActivity_finish"}
         counts = measured_counts(done)
-        self.assertEqual(counts, {"resolver-only": 1, "mock-abi": 1, "upstream": 2,
+        self.assertEqual(counts, {"resolver-only": 1, "mock-abi": 1, "direct-adaptor": 1, "custom-activity": 1, "upstream": 2,
                                   "app-scenarios": 2, "boot-program": 2, "other": 1})
         self.assertEqual(sum(counts.values()), len(done))
 

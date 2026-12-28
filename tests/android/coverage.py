@@ -271,6 +271,32 @@ def returned_rows(lines, source):
     return tuple(events)
 
 
+def verify_deferred_inventory(advertised, selected, path):
+    """Partition a live candidate catalog without silently shrinking it.
+
+    A deferred row must repeat an actual return-journal event, including its
+    reviewer-visible reason and CI evidence, and remain pending. The journal's
+    baseline transition check in main() still governs every new event.
+    """
+    android = path.parent.parent
+    journal = returned_rows((android / "returned.tsv").read_text(), "returned")
+    events = returned_rows(path.read_text(), str(path))
+    deferred = {key for key, _, _ in events}
+    pending = names((android / "not-yet-tested.txt").read_text(), "pending")
+    checked = names((android / "checked.txt").read_text(), "checked")
+    advertised, selected = set(advertised), set(selected)
+    if len(events) != len(deferred) or set(events) - set(journal):
+        raise ValueError(f"{path.name}: duplicate deferral or missing exact return-journal evidence")
+    if deferred - pending or deferred & checked or deferred & selected:
+        raise ValueError(f"{path.name}: deferred keys must be pending only")
+    if selected - checked or selected & pending:
+        raise ValueError(f"{path.name}: selected keys must be checked only")
+    accounted = selected | deferred
+    if advertised != accounted:
+        raise ValueError(f"{path.name}: source catalog changed; added={sorted(advertised-accounted)} missing={sorted(accounted-advertised)}")
+    return deferred
+
+
 def return_errors(required, pending, declared, done, journal, before_checked, before_journal):
     # Don't authorize a missing receipt by recording a reason alone: explicitly
     # move an actual formerly checked key into pending, and out of the
@@ -335,17 +361,20 @@ def measured_counts(done):
     # These buckets are disjoint, and the total is still the exact named-key
     # denominator. Resolution is not proof of calling the function.
     sys.path.insert(0, str(HERE / "mock"))
-    from forwarding import selected as mock_selected
+    from forwarding import selected as mock_selected, ACTIVITY_ARGS
     resolver = {k for k in done if k.startswith("resolve:")}
-    mocks = done & mock_selected()
+    direct = {k for k in done & mock_selected() if k.startswith("mock:direct:")}
+    activities = done & mock_selected() & {f"forward:libandroid:{sym}" for sym in ACTIVITY_ARGS}
+    mocks = (done & mock_selected()) - direct - activities
     upstream = {k for k in done if k.startswith("upstream-case:") or k in {
         "app:upstream-jni-tests", "app:ndk-tests-apk", "program:ndk-program-tests-dynamic"}}
     boot = done & {"boot:android17-x86_64", "program:arm64-numeric"}
     app = {k for k in done - upstream if k.startswith(("app:", "bridge:", "jni:", "gfx:"))}
     return {
-        "resolver-only": len(resolver), "mock-abi": len(mocks), "upstream": len(upstream),
+        "resolver-only": len(resolver), "mock-abi": len(mocks), "direct-adaptor": len(direct),
+        "custom-activity": len(activities), "upstream": len(upstream),
         "app-scenarios": len(app), "boot-program": len(boot),
-        "other": len(done - resolver - mocks - upstream - app - boot),
+        "other": len(done - resolver - mocks - direct - activities - upstream - app - boot),
     }
 
 

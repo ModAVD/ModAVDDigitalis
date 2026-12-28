@@ -4,8 +4,11 @@
 import argparse
 from pathlib import Path
 import re
+import sys
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from coverage import verify_deferred_inventory
 PREFIX = re.compile(r"^resolve:(libc|libm|libandroid):([^:\s]+)$")
 
 
@@ -34,13 +37,17 @@ def parse(raw):
     return results
 
 
-def verify_inventory(inventory):
+def verify_inventory(inventory, declared=None, deferred_path=None):
     advertised = {line for line in inventory.read_text().splitlines() if PREFIX.fullmatch(line)}
-    if advertised != selected():
-        raise ValueError(f"Selected resolution list differs from actual source; added={sorted(advertised-selected())} missing={sorted(selected()-advertised)}")
+    if declared is None:
+        declared = selected()
+    if deferred_path is None:
+        deferred_path = HERE / "resolve-deferred.tsv"
+    return verify_deferred_inventory(advertised, declared, deferred_path)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
-    verify_inventory(parser.parse_args().inventory)
+    deferred = verify_inventory(parser.parse_args().inventory)
+    print(f"Resolver catalog: {len(selected())} selected, {len(deferred)} deferred")

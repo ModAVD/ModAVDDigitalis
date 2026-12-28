@@ -84,3 +84,56 @@ Every measured key has an individual deliberate wrong-value check using the exac
 The pinned stock libc, libm and libandroid selected tables contain no normal scalar signatures with double or more than eight integer or floating arguments. Four explicitly synthetic `mock:abi:` scenarios therefore use the real GetTrampolineFunc template with fake host targets: mixed double/float/register input and a double result; >8 integer/pointer arguments; >8 float/double arguments; and both exhausted banks followed by interleaved byte, short, boolean, int, float, double and pointer stack arguments. AAPCS64 slot placement is computed independently (x0–x7 and v0–v7; successive eight-byte stack slots for these scalar types, SP aligned to 16). The inputs include negative and nonzero distinct values, zero/null values, and poisoned unused high bits. Each original argument, host call count and raw return are compared, independently, for both vectors. The four generic cases do not credit any new library function or actual side effect. They are named device-independent scenarios in the source-derived denominator; all measured keys still require raw receipts and negative controls.
 
 第 4 批：`adb root` 和 `adb unroot` 都只在正常重启导致的短暂断连时有界重试，核对最终 UID 0/2000，保留每次回执。之前已测但确实不稳或发现夹具空过时，把该项从 checked 移回待测并追加 `returned.tsv`（条目、原因、对应 CI 链接）；历史不可删改，新增记录必须与 main 的真实变化一致。此记录不免除仍在执行的测试、不降低健康门或覆盖分母。汇总区分仅符号解析、假宿主 ABI、上游测试、应用场景和开机/程序；另列退回数。新增四个合成 ABI 场景，双精度、整数寄存器耗尽、浮点寄存器耗尽、两者耗尽后混合窄参数走栈，实际记录并核对完整传参和返回值。只验证公开的普通标量 ABI，不声称新增库函数已通过。
+
+## Source-backed mock extensions and explicit deferrals (batch 5)
+
+The live mock and first-three-library resolver catalogs are each partitioned
+into an active selected list and a reasoned deferral list
+(`mock/deferred.tsv`, `upstream/resolve-deferred.tsv`). To return a formerly
+checked forward or resolver key, remove it from its selected list, move it
+from checked to pending, and copy the exact key, reason and failing CI URL
+from the new append-only `returned.tsv` event into that class's deferral
+file. Keep its source-derived denominator entry (including any explicitly
+named scenario). CI checks the disjoint union against the actual source and
+the checked/pending registries; missing, invented, duplicate, still-selected,
+or unreasoned deferrals fail. For rechecking, remove the deferral only once
+the original values are again required and checked; retain journal history.
+Neither deferral list has an active entry in this batch.
+
+The `mock-abi` count proves the ordinary C++ marshalling function, **not**
+the generated direct call. Patches 0052 and 0058 add a separate generated
+void-return path for suitable 4/8-byte integer-class signatures with at most
+eight guest arguments. For the existing normal scalar mock stock catalog,
+the exact same-signature, same-library source groups contain **118** names:
+libc 6, libm 0, libandroid 112. Each receives its own
+`mock:direct:<library>:<name>` case. CI uses the real typed binding,
+checks its argument width mask and shared same-signature marshaller, and
+executes the real `GenDirectVoidTrampolineAdaptor` with that case's
+in-process fake scalar target. Both vectors compare every host argument,
+call count, unchanged guest argument registers and return PC. These are
+independently reported as `direct-adaptor`, separate from 481 C++
+`mock-abi` cases. No actual platform/library operation is performed.
+The source groups are candidates, not an assertion that the runtime
+ProxyLibraryBuilder selected a particular real dlsym target, nor a check of
+dynamic proc-address routes, Vulkan-specific handle arrays, or other
+libraries. Those distinct cases are not credited here.
+
+The five registered libandroid `ANativeActivity_*` wrappers use the real
+`Guest_ANativeActivity` type and exact original `GuestArgumentInfo`
+specialization and wrapper bodies selected from the patched source tree.
+The test-only fake named targets use the verified public API types,
+including signed format versus unsigned flags. Two valid guest structure
+fixtures have different synthetic host handles and an independent instance
+field; the recorder checks actual host pointer selection, call count and
+each scalar argument. `custom-activity` counts these separately. They do
+not exercise a real activity lifecycle or service; other handwritten,
+callback and structure cases remain pending.
+
+第 5 批：mock/resolve 暂缓名单必须与 returned.tsv 的真实退回记录逐项一致，
+源目录的分母不缩减；未填理由、仍在选中名单、编造或重复记录均失败。
+原普通 mock 中满足同库同签名的 direct-adaptor 候选是 libc 6、libm 0、
+libandroid 112，共 118 个；按实际绑定和生成适配器分别测两个输入的实参、
+次数、原寄存器及返回 PC，与 C++ 封送计数分开。不是实际库函数的业务验收。
+五条 ANativeActivity 包装用源码原函数和真实 guest 结构，核映射后的 host
+指针与各个参数；callback 等尚未覆盖，不把未测当通过。
+
