@@ -155,6 +155,12 @@ def expected_spec(spec_path, inventory_path):
             target = (key[0], *value["relation"]["record"])
             if target == key or target not in records:
                 raise ValueError(f"Unresolved or self-referential observation {key}")
+        if set(value) == {"iriw_ordered_second_pair"}:
+            target = (key[0], *value["iriw_ordered_second_pair"])
+            if (key[0] not in ("litmus-iriw-dmb", "litmus-iriw-ldar-stlr") or
+                    key[1:4] != (220, 201, 0) or
+                    target != (key[0], 220, 200, 0, key[4]) or target not in records):
+                raise ValueError(f"Invalid IRIW opposite reader reference {key}")
         if set(value) == {"all_of"}:
             for criterion in value["all_of"]: check_references(criterion, key)
     for key, row in records.items():
@@ -797,6 +803,20 @@ def resolve_expected(value, native_oracle, actual_oracle, side, observations, gr
             choices = oracle["sets"][choices["host_values"]]
         if choices and all(type(x) is int for x in choices):
             return {"one_of": sorted(set(choices))}
+    if set(value) == {"iriw_ordered_second_pair"}:
+        # The two readers observe x,y and y,x respectively. With explicit
+        # DMB or acquire ordering, both observing (1,0) in the same round is
+        # forbidden. Keep the two full raw pairs and derive the independent
+        # same-round allowed set separately for native and translated runs.
+        if group not in ("litmus-iriw-dmb", "litmus-iriw-ldar-stlr"):
+            raise ValueError("IRIW ordered-pair criterion outside its named cases")
+        first = observations[(group, *value["iriw_ordered_second_pair"])]
+        pairs = [0, 1, 1 << 32, (1 << 32) | 1]
+        if type(first) is not int or first not in pairs:
+            raise ValueError(f"Invalid first IRIW reader value {first}")
+        if first == 1 << 32:
+            pairs.remove(1 << 32)
+        return {"one_of": pairs}
     if set(value) == {"relation"}:
         rel = value["relation"]
         if (rel["op"] in ("eq", "ne", "gt", "ge", "lt", "le")
@@ -1280,9 +1300,9 @@ def summarize(args):
     if len(proof_controls) != 2:
         failures.append("Missing one or more successful proof negative controls")
 
-    refs = {}
+    refs, refs_by_group = {}, {}
     for mode, report in reports.items():
-        seen = {}
+        seen, by_group = {}, {}
         for row in report["records"]:
             key = record_key(row)
             reference = records.get(key)
@@ -1291,7 +1311,8 @@ def summarize(args):
                 failures.append(f"{mode}: invalid/duplicate value record {key}")
                 continue
             seen[key] = row
-        refs[mode] = seen
+            by_group.setdefault(key[0], {})[key] = row
+        refs[mode], refs_by_group[mode] = seen, by_group
     feature_names = read_names(args.features)
     items = {name: [] for names in catalog.values() for name in names}
     items.update({name: [] for name in feature_names})
@@ -1337,7 +1358,11 @@ def summarize(args):
                 if not row or not g:
                     states.append("not run"); continue
                 native_by_key[key].append(row.get("native_status", "not run"))
-                status = valid_observation(row, records[key], mode, known, seen, g)
+                # Resolution only ever uses records from the same named
+                # case. Preserve that exact set without rebuilding it by
+                # scanning all thousands of other litmus rounds each time.
+                status = valid_observation(row, records[key], mode, known,
+                                           refs_by_group.get(mode, {}).get(key[0], {}), g)
                 if status == "known wrong" and str(row.get("observed")).startswith("guest-signal:"):
                     fault = g.get("guest_fault") or {}
                     if fault.get("observed") != row.get("observed") or fault.get("syscall_nr") != key[1]:
@@ -1407,6 +1432,24 @@ def summarize(args):
         added = (pending - previous) - allowed_new
         if added:
             failures.append(f"New pending entries are not newly declared subitems: {sorted(added)}")
+    # Use a copy of an actual round's observations to prove the new
+    # ordered-IRIW same-round predicate rejects opposed read pairs, not
+    # merely illegal individual values. Do not change any original receipt.
+    litmus_negative = False
+    ordered_group = "litmus-iriw-dmb"
+    first_key = (ordered_group, 220, 200, 0, 1)
+    second_key = (ordered_group, 220, 201, 0, 1)
+    sample = refs_by_group.get("interpret-only", {}).get(ordered_group, {})
+    if (sample.get(first_key, {}).get("status") == "value checked" and
+            sample.get(second_key, {}).get("status") == "value checked"):
+        corrupt = {key: row.get("actual") for key, row in sample.items()}
+        corrupt[first_key] = corrupt[second_key] = 1 << 32
+        criterion = resolve_expected(records[second_key]["expected"], None, None,
+                                     "actual", corrupt, ordered_group)
+        litmus_negative = not matches(corrupt[second_key], criterion)
+    if not litmus_negative:
+        failures.append("Negative control: ordered IRIW opposed reader pairs not rejected")
+
     complete = {name for name, sub in catalog.items() if set(sub) <= measured}
     complete_correct = {name for name, sub in catalog.items() if set(sub) <= correct}
     lines = ["# ARM64 program coverage", "", "## Exact known errors (measured, not correct)"]
@@ -1422,7 +1465,8 @@ def summarize(args):
               ""]
     for mode in MODES:
         seen = refs.get(mode, {})
-        states = [valid_observation(seen.get(key, {}), row, mode, known, seen,
+        states = [valid_observation(seen.get(key, {}), row, mode, known,
+                                   refs_by_group.get(mode, {}).get(key[0], {}),
                                    reports[mode]["groups"].get(row["group"]))
                   for key, row in records.items()]
         lines.append(f"- {mode}: {states.count('value checked')} correct returned values, "
@@ -1432,6 +1476,30 @@ def summarize(args):
     lines += ["", "## Independently pinned getcpu observations"] + cpu_lines
     lines += ["", "## Saved x0 in ordinary self-signal receipts"] + saved_x0_lines
     lines += ["", "## Proof negative controls"] + ["- " + proof for proof in proof_controls]
+    if litmus_negative:
+        lines.append("- interpret-only: corrupted ordered IRIW opposite reader pairs rejected")
+    lines += ["", "## Finite classical litmus outcomes",
+              "Pairs contain the complete two observed 32-bit words. IRIW shows both reader pairs.",
+              "Distribution counts are observations, not equality criteria across machines or proofs of ordering.",
+              "| Case | Side | Observed outcome counts |", "|---|---|---|"]
+    def pair_text(value):
+        if type(value) is not int:
+            return "missing"
+        return f"{(value >> 32) & 0xffffffff},{value & 0xffffffff}"
+    for group in sorted(name for name in groups if name.startswith("litmus-")):
+        rounds = sorted(key[4] for key in groups[group]["rows"] if key[1:4] == (220, 200, 0))
+        native_mode = next((m for m in MODES if group in refs_by_group.get(m, {})), MODES[0])
+        for mode, side in ((native_mode, "native"), *((m, "actual") for m in MODES)):
+            seen = refs_by_group.get(mode, {}).get(group, {})
+            counts = {}
+            for rnd in rounds:
+                outcome = pair_text(seen.get((group, 220, 200, 0, rnd), {}).get(side))
+                if group.startswith("litmus-iriw-"):
+                    outcome += " / " + pair_text(seen.get((group, 220, 201, 0, rnd), {}).get(side))
+                counts[outcome] = counts.get(outcome, 0) + 1
+            label = "native ARM" if side == "native" else mode
+            distribution = "; ".join(f"{key}: {value}" for key, value in sorted(counts.items()))
+            lines.append(f"| {group} | {label} | {distribution} |")
     lines += ["", "| Item | Native ARM | interpret-only | lite-translate-or-interpret | two-gear (heavy not verified except marked) |",
               "|---|---|---|---|---|"]
     for name in sorted(syscalls):

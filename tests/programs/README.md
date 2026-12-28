@@ -412,8 +412,70 @@ was [0,2] with primary 3 on the reference and all three modes. The owned hot
 loop resumed correctly; the two-gear mode had an independently observed
 installed heavy translation covering its ELF loop symbol, not inferred
 from its returned value. [Two-gear signal evidence](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52352604690/artifacts/18077271269).
-The review revision restores the previously omitted saved-x0 measurement,
-strengthens the waiter and thread readiness checks, and adds receipt
-negative controls. The exact current CI coverage artifact is authoritative
-for its final counts; no historical passed count is treated as evidence for
-a changed head.
+The final reviewed B4 head 64b00a4 succeeded in exact hosted
+[run 52366489370](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52366489370):
+72 case exits and 725 observations per mode = 703 correct, 22 exact known
+wrong, zero unexpected and zero missing. In the [coverage receipt](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52366489370/artifacts/18081996801),
+420 subitems were measured, 400 correct in every mode, 20 measured wrong,
+731 pending. The restored saved-x0 measurement produced native 0 (getpid
+2244), and translated raw x0 equal to the respective own getpid
+2518/2322/2232 (class 1); post-return x0 was zero on all sides. Both new
+receipt negative controls rejected their corrupted copies. The bitset
+waiter and raw add readiness gates passed. No historical count substitutes
+for evidence from a changed head.
+
+## Batch 5: finite classical memory-order litmus observations
+
+This next batch schedules the 22 remaining declared classical litmus
+variants, not the entire program-test backlog. Two workers, or four for
+independent reads of independent writes (IRIW), run 128 rounds on private
+ordinary aligned words. All workers announce readiness before the parent
+releases the first epoch. Each round resets both words and the per-worker
+result slots, releases one epoch, and waits for each real worker's completion
+before recording its returned values and the actual final words. Worker
+TIDs, distinctness, the parent/clear-TID words, readiness, and final epochs
+have independent criteria. The raw pair is encoded as two complete 32-bit
+words in a 64-bit observation; no value is masked into the legal {0,1}
+domain. For IRIW both pairs are independently retained. The final words must
+be (1,0) for CoRR and (1,1) for the other patterns, in every round.
+
+The five primitive choices are plain LDR/STR; those same accesses with DMB
+ISH between the two relevant operations; LDAR/STLR; relaxed identity RMW
+reads and desired-value writes with actual LDXR/STXR retry loops; and relaxed
+identity LDADD (zero increment) reads and SWP writes. The latter two are
+RMW variants, not equivalent to a pure load. All access pairs in a worker
+are sequenced without intervening harness synchronization. In particular,
+unordered and ordered LB/IRIW variants have the same topology, different
+primitive/order choices. The previously measured MP/DMB, MP/LDAR-STLR and
+SB/DMB cases keep their original code, criteria and coverage.
+
+The raw reader pair ordering is: CoRR reads x twice after an independent
+writer; LB reads x and y before respectively writing y and x; IRIW readers
+read x then y and y then x, with independent x/y writers; MP reads the
+publication flag y and payload x after the writer stores x then y; SB
+writes x/y then reads the other word y/x. This describes the two words in
+each reported pair, not a forced ordering of independent workers.
+Each CoRR pair must be coherent (not 1,0). For ordered LB, both 1 is forbidden.
+For ordered IRIW, two opposite reader pairs both (1,0) in the same round are
+forbidden; the second-pair criterion derives from the first raw pair on the
+same side and round. The aggregate independently recomputes that criterion
+and rejects a corrupt copy of one actual receipt with opposed pairs.
+For the release/acquire (RCsc) SB variant, both 0 is forbidden. For the
+relaxed LB, IRIW, MP and SB variants, the gate checks every actual read is
+0 or 1 and every final value/worker lifecycle as specified; differing legal
+outcome frequencies are not errors. The report retains round-level raw
+values and an outcome distribution for the independent native ARM runner
+and each translated mode separately. It never substitutes the native
+sample's distribution for an architectural criterion.
+
+A finite 128-round sample can show observed wrong values or a forbidden
+outcome, and validates actual worker completion and data. A lack of a
+forbidden outcome cannot prove the architecture's synchronization behavior,
+barrier correctness or statistical equivalence across modes. In particular,
+the unfenced controls need not produce a weak outcome in these finite runs.
+The two-gear mode has no independent installed-heavy proof for these
+litmus cases; the standard mode is measured, not a prescribed tier. The
+remaining ordinary mapping, installed-translation rewrite, nested signal,
+and file-syscall program tests are left in the existing pending list for
+later batches. No product implementation or patch is changed.
+
