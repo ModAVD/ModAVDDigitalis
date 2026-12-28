@@ -19,7 +19,7 @@ extern void (*const starts[])(void);
 extern const void *const sites[];
 extern const unsigned case_count, operations[];
 uintptr_t initial_sp;
-uint64_t operand;
+uint64_t operand,operand2;
 unsigned have_sme,mem_sme2,mem_sve21;
 unsigned char arena[65536] __attribute__((aligned(4096)));
 extern const unsigned char base_regs[],index_regs[],address_shifts[];
@@ -110,6 +110,40 @@ static int cssc_frame(unsigned long idx, char *line,size_t cap) {
     if(pos<0 || (size_t)pos>=cap) return -1;
     return pos+snprintf(line+pos,cap-pos," runs=%d\n",support);
 }
+/* Register-only operands: never dereference a tagged address and never
+ * modify memory tags, tag-check mode, or process security settings. */
+static int mte_frame(unsigned long idx,char *line,size_t cap) {
+    unsigned op=operations[idx]-0x300; if(op>3) return -1;
+    const uint64_t base[]={0x4200,0x4204,0x41fc,0x4210};
+    unsigned hw=(getauxval(26)>>18)&1;
+    int pos=snprintf(line,cap,"hwcap=%u cpuinfo=%d",hw,arm_feature("mte")),supported=-1;
+    for(unsigned i=0;i<4;i++){
+        unsigned tag=1+3*i;
+        operand=((uint64_t)tag<<56)|base[i];
+        operand2=op<=1?(0x0900000000004200ULL):op==2?0xffff:0x42;
+        if(!once(idx)) return -1;
+        uintptr_t pc=(uintptr_t)sites[idx];
+        int runs=got.sig==SIGTRAP && got.pc==pc+4,ill=got.sig==SIGILL && got.pc==pc;
+        if(runs==ill || (supported!=-1 && supported!=runs)) return -1;
+        supported=runs;
+        uint64_t val=!runs?0x3100:op<=1?base[i]-0x4200:op==2?base[i]:(operand2|(1ULL<<tag));
+        unsigned flags=0xa0000000;
+        if(runs && op==1) flags=((val>>63)<<31)|((unsigned)(val==0)<<30)|((unsigned)(base[i]>=0x4200)<<29);
+        int ok=got.code==1 && got.addr==got.pc && got.sp==initial_sp && got.flags==flags &&
+               got.fpsimd && got.fp.fpcr==(1u<<22) && got.fp.fpsr==(1u<<27);
+        for(unsigned j=0;j<31;j++){
+            uint64_t want=j==0?val:j==1?operand:j==2?operand2:0x3100+j;
+            ok &= (got.regs[j]==want);
+        }
+        for(unsigned j=0;j<32;j++){
+            unsigned char want[16];memset(want,j+1,16);ok &= !memcmp(&got.fp.vregs[j],want,16);
+        }
+        if(pos<0 || (size_t)pos>=cap) return -1;
+        pos+=snprintf(line+pos,cap-pos," %016" PRIx64 ":%08" PRIx64 ":%d",got.regs[0],got.flags,ok);
+    }
+    if(pos<0 || (size_t)pos>=cap) return -1;
+    return pos+snprintf(line+pos,cap-pos," runs=%d\n",supported);
+}
 static int sme_frame(unsigned long idx,char *line,size_t cap) {
     static const char *names[]={"sme_i16i64","sme_f64f64","sme_i8i32","sme_f16f32","sme_b16f32","sme_f32f32"};
     unsigned bit=operations[idx]-0x400;
@@ -192,7 +226,7 @@ int main(int argc,char **argv) {
     if(write(1,"W",1)!=1 || read(0,&go,1)!=1 || go!='g') return 3;
     char line[2048];
     if(operations[idx]) {
-        int n=operations[idx]>=0x400?sme_frame(idx,line,sizeof(line)):cssc_frame(idx,line,sizeof(line));
+        int n=operations[idx]>=0x400?sme_frame(idx,line,sizeof(line)):operations[idx]>=0x300?mte_frame(idx,line,sizeof(line)):cssc_frame(idx,line,sizeof(line));
         if(n<=0 || (size_t)n>=sizeof(line)) return 4;
         uint32_t len=(uint32_t)n;
         if(write(1,&len,sizeof(len))!=sizeof(len) || write(1,line,len)!=n) return 3;

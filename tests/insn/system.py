@@ -17,6 +17,7 @@ HINTS = {"nop", "yield", "bti", "sev", "sevl", "wfe"}
 PAC_PAIRS = {0xd503211f:0xd503219f, 0xd503215f:0xd50321df,
              0xd503231f:0xd503239f, 0xd503233f:0xd50323bf,
              0xd503235f:0xd50323df, 0xd503237f:0xd50323ff}
+MTE = {0x9ac20020:"subp",0xbac20020:"subps",0x9ac21020:"irg",0x9ac21420:"gmi"}
 AUT_PAIRS = {auth:sign for sign,auth in PAC_PAIRS.items()}
 # Fixed, valid architectural sign/authenticate register pairs (no key access).
 # No malformed tags: compare a complete valid round trip to its input.
@@ -108,6 +109,8 @@ def inventory(rows):
         for op in range(6,64):
             w=f"{0x5ac00020 | width<<31 | op<<10:08x}"
             out[w]=Form(("cssc-ctz","cssc-cnt","cssc-abs")[op-6] if op<9 else "dp1-unallocated",CAT_TRAP)
+    out["9ac23020"]=Form("pacga-property",CAT_SYS)
+    for n,op in MTE.items(): out[f"{n:08x}"]=Form("mte-"+op,CAT_TRAP)
     for n in SYS:
         for rt in (0, 30, 31):
             word = f"{n | rt:08x}"
@@ -130,6 +133,10 @@ def entries(subset, cat):
         f = subset[word]
         n=int(word,16)
         chain=[f".inst 0x{PAC_PAIRS[n]:08x}"] if n in PAC_PAIRS else False
+        if f.name=="pacga-property":
+            # Never log a private authentication code. Retain only the zero
+            # architectural bits and an equality check within the same process.
+            chain=["mov x25,x0",f".inst 0x{n:08x}","eor x0,x0,x25","and x25,x25,#0xffffffff"]
         if n in REG_PAIR: chain=[f".inst 0x{REG_PAIR[n]:08x}"]
         if f.name=="model-mrs":
             rd=n&31; r,s=[q for q in (25,26,27) if q!=rd][:2]
@@ -225,6 +232,12 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
     return result
 
 def known_answer(entry, raw, layout):
+    if entry["form"]=="pacga-property":
+        for reg in ("X0","X25"):
+            off=layout.offset[reg][0]
+            if any(raw[i+off:i+off+8]!=bytes(8) for i in range(0,len(raw),layout.size)):
+                return "PACGA same-process repeat or architecturally zero low bits disagreed"
+        return None
     if entry["form"]=="model-mrs":
         n=int(entry["word"],16)
         # Verify the invariant separately on every reference and guest rather
@@ -259,6 +272,7 @@ def input_answer(entry,raw,blobs,layout):
     return None
 
 def negative_field(entry):
+    if entry["form"]=="pacga-property": return "X0"
     if entry["form"] in ("pac-valid-pair","model-mrs"): return f"X{int(entry['word'],16)&31}"
     if entry["form"] in AES | HASH:
         return f"V{int(entry['word'],16)&31}"

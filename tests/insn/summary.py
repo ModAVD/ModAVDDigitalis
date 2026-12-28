@@ -107,7 +107,7 @@ def main():
             receipt=support.get(word)
             modes=by_key.get(word,{})
             checks=",".join(f"{m}:{modes[m]['status']}" for m in oracle.MODES if m in modes)
-            if set(modes)!=set(oracle.MODES) or any(row["status"] not in ("passed","undefined-confirmed") for row in modes.values()):
+            if reason.startswith("property-only:") or set(modes)!=set(oracle.MODES) or any(row["status"] not in ("passed","undefined-confirmed") for row in modes.values()):
                 open_deferred.append(word)
             deferred.append(f"{word}\t{name}\t{reason}\t{receipt if receipt is not None else 'unmeasured'}\t{checks or 'no runtime receipts'}")
     Path("native-defined-guest-undefined.tsv").write_text("encoding\tmode\n"+"".join(

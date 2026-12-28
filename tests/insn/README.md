@@ -159,3 +159,10 @@ For final cross-batch reconciliation, run the summary with --require-closed
 on CI only, after both final PRs are integrated. It rejects remaining original
 words, deferred words without complete runtime receipts, or partial three-mode
 undefined receipts. A decoder report is never a substitute for a guest frame.
+
+Deferred MTE SUBP, SUBPS, GMI and IRG are register-only tests, including
+an all-tags-excluded deterministic IRG input. They do not dereference a tagged
+pointer or change any tag protection. PACGA checks the architecturally zero
+lower half and deterministic output within one process without exporting its
+code or key. This is explicitly property-only; a full independent numerical
+PACGA expected value remains an open item rather than a false value pass.

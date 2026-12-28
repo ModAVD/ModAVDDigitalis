@@ -28,8 +28,9 @@ def build(args,entries,meta):
     for i,(_,word,_) in enumerate(entries):
         cssc=meta["trap_forms"][word].startswith("cssc-")
         sme=meta["trap_forms"][word].startswith("sme-ref-")
+        mte=meta["trap_forms"][word].startswith("mte-")
         asm+=[".balign 16",f".global site_{i}",f"site_{i}:",f".inst 0x{word}"]
-        if cssc or sme: asm.append("brk #0")  # success witness one instruction later
+        if cssc or sme or mte: asm.append("brk #0")  # success witness one instruction later
         asm += [
               # Falling through a supposed trap is itself a failure. Never RET
               # through the deliberately seeded X30 or dispatch another opcode.
@@ -51,8 +52,9 @@ def build(args,entries,meta):
         asm += [f"movi v{r}.16b,#{r+1}" for r in range(32)]
         if sme: asm.append(f"regs_{i}:")
         asm += [f"mov x{r},#{0x3100+r}" for r in range(31)]
-        if cssc:
+        if cssc or mte:
             asm += ["adrp x1,operand","ldr x1,[x1,:lo12:operand]"]
+        if mte: asm += ["adrp x2,operand2","ldr x2,[x2,:lo12:operand2]"]
         if word in memory:
             rn,rm,_=memory[word]
             if rm>=0 and rm!=rn: asm.append(f"mov x{rm},#0")
@@ -68,6 +70,7 @@ def build(args,entries,meta):
         n=int(word,16); f=meta["trap_forms"][word]
         code=(((n>>10)&63) | (((n>>31)&1)<<8)) if f.startswith("cssc-") else (
             0x400+sme_bits[f.removeprefix("sme-ref-")] if f.startswith("sme-ref-") else 0)
+        if f.startswith("mte-"): code=0x300+("mte-subp","mte-subps","mte-irg","mte-gmi").index(f)
         asm.append(f".word {code}")
     for label,field in (("base_regs",0),("index_regs",1)):
         asm+=[".balign 1",f".global {label}",label+":"]
@@ -89,6 +92,37 @@ def build(args,entries,meta):
         for i,(k,w,_) in enumerate(entries)]}]
     del meta["trap_forms"],meta["trap_original"]
     (out/"manifest.json").write_text(json.dumps(meta,indent=2))
+
+def mte_result(row,line,mode,folder,key,native,digitalis):
+    parts=line.split()
+    if len(parts)!=7 or parts[0] not in ("hwcap=0","hwcap=1") or parts[1] not in ("cpuinfo=-1","cpuinfo=0","cpuinfo=1") or parts[-1] not in ("runs=0","runs=1"):
+        raise ValueError("invalid MTE frame: "+line)
+    runs=parts[-1]=="runs=1"
+    if not runs and (parts[0]=="hwcap=1" or parts[1]=="cpuinfo=1"):raise ValueError("advertised MTE operation faulted: "+line)
+    vals=[]
+    op=row["form"][4:]
+    for i,base in enumerate((0x4200,0x4204,0x41fc,0x4210)):
+        v=(base-0x4200)&((1<<64)-1) if op in ("subp","subps") else base if op=="irg" else 0x42|(1<<(1+3*i))
+        flags=0xa0000000
+        if runs and op=="subps":flags=((v>>63)<<31)|(int(v==0)<<30)|(int(base>=0x4200)<<29)
+        if not runs:v=0x3100
+        want=f"{v:016x}:{flags:08x}:1"
+        if parts[2+i]!=want:raise ValueError(f"{op} case {i}: expected {want}, got {parts[2+i]}")
+        vals.append(want)
+    p=folder/(key+".json"); source="native"
+    if mode=="qemu":
+        prior=native.get(key,{})
+        if not runs or prior.get("status") not in ("passed","native-unsupported"):
+            raise ValueError("no independent MTE reference")
+        if prior["status"]=="passed" and vals!=prior.get("mte_values"): raise ValueError("native/QEMU disagreement")
+        source="qemu" if prior["status"]=="native-unsupported" else "native+qemu"
+        p.write_text(json.dumps({"values":vals,"source":source}))
+    elif digitalis:
+        rr=json.loads(p.read_text());source=rr["source"]
+        if runs and vals!=rr["values"]:raise ValueError("guest MTE values differ")
+    row.update(status="passed" if runs else "undefined-confirmed" if digitalis else "native-unsupported",
+               source=source,reference_supported=digitalis and not runs,mte_values=vals,
+               hwcap_mte=parts[0],cpuinfo_mte=parts[1],case_count=4)
 
 def sme_result(row,line,mode,folder,key,native,digitalis):
     # This tests the absence of the exact feature, not the numerical ZA result
@@ -191,6 +225,9 @@ def run(args,meta,receipts):
                 line=check.strict_read(worker.proc.stdout.fileno(),size,10).decode("ascii").strip()
                 row["frame"]=line
                 if profile: row["tier_after"]=worker.require(entry["pc"],wanted)
+                if entry["form"].startswith("mte-"):
+                    mte_result(row,line,mode,answer_dir,k,native,digitalis)
+                    continue
                 if entry["form"].startswith("sme-ref-"):
                     sme_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue
