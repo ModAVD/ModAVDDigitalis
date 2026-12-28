@@ -10,6 +10,8 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from platform_health import health_errors
 REPO = HERE.parents[1]
 TABLE = "proxy/trampolines_arm64_to_x86_64-inl.h"
 
@@ -243,7 +245,7 @@ def same_value(left, right):
 
 
 def collect_receipts(directory, image, declared, corrupt):
-    results, errors, sdk = {}, [], {}
+    results, errors, sdk, failed_platform = {}, [], {}, set()
     boot_keys = {"boot:android17-x86_64", "program:arm64-numeric"}
     assignments = {"boot": boot_keys, "app": declared - boot_keys}
     for shard, expected_keys in assignments.items():
@@ -255,6 +257,13 @@ def collect_receipts(directory, image, declared, corrupt):
         if receipt.get("shard") != shard:
             errors.append(f"Wrong shard identity: {path}")
             continue
+        environment = health_errors(receipt.get("platform_health"), path.parent)
+        if environment:
+            failed_platform.update(expected_keys)
+            errors.extend(f"{shard}: environment failure: {error}" for error in environment)
+        else:
+            print(f"{shard}: stable platform: {receipt['platform_health']['start']}")
+            print(f"{shard}: {receipt['platform_health']['feature_line']}")
         expected_gpu = "software" if shard == "app" else "swiftshader_indirect"
         if receipt.get("gpu_requested") != expected_gpu:
             errors.append(f"Unexpected requested graphics mode for {shard}: {receipt.get('gpu_requested')}")
@@ -293,8 +302,10 @@ def collect_receipts(directory, image, declared, corrupt):
     done = set()
     for entry, row in sorted(results.items()):
         status = row["status"]
-        if status != "observed":
-            errors.append(f"Unverified: {entry}: {status}: {row.get('diagnostic','')}")
+        if entry in failed_platform:
+            errors.append(f"Unverified: {entry}: environment failure; {status}: {row.get('diagnostic', '')}")
+        elif status != "observed":
+            errors.append(f"Unverified: {entry}: test target/fixture failure (platform stable): {status}: {row.get('diagnostic','')}")
         elif same_value(row["actual"], row["expected"]):
             done.add(entry)
             print(f"Matched value: {entry}")

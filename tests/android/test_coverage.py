@@ -6,6 +6,18 @@ import json
 from pathlib import Path
 import tempfile
 from coverage import monotonic, rows, retirement_errors, retirement_rows, same_value, collect_receipts
+from platform_health import FEATURE, health_errors
+
+
+def good_health(path):
+    line = "INFO | Feature '" + FEATURE + "' (121) is overridden to 'disabled'"
+    (path / "emulator.log").write_text(line + "\n")
+    for phase in ("start", "end"):
+        (path / f"platform-crash-{phase}.txt").write_text("")
+    identity = {"boot_id": "11111111-2222-3333-4444-555555555555",
+                "pids": {"surfaceflinger": "1", "system_server": "2", "zygote64": "3"}}
+    return {"requested": "-" + FEATURE, "feature_line": line, "start": identity,
+            "end": json.loads(json.dumps(identity)), "errors": [], "status": "passed"}
 
 
 class CoveragePolicy(unittest.TestCase):
@@ -58,7 +70,7 @@ class CoveragePolicy(unittest.TestCase):
             boot = path / "android-fixed-boot"
             boot.mkdir()
             (boot / "receipt.json").write_text(json.dumps({
-                "shard": "boot", "gpu_requested": "swiftshader_indirect", "sdk": metadata, "vectors": [0]*5, "negative_control": "exit 1",
+                "shard": "boot", "platform_health": good_health(boot), "gpu_requested": "swiftshader_indirect", "sdk": metadata, "vectors": [0]*5, "negative_control": "exit 1",
                 "results": [row("boot:android17-x86_64", 1, 1),
                             row("program:arm64-numeric", 17, 17)]}))
             done, errors = collect_receipts(path, "fixed", declared, None)
@@ -67,11 +79,28 @@ class CoveragePolicy(unittest.TestCase):
             app = path / "android-fixed-app"
             app.mkdir()
             (app / "receipt.json").write_text(json.dumps({
-                "shard": "app", "gpu_requested": "software", "sdk": metadata, "results": [row("jni:int", 91, 92)]}))
+                "shard": "app", "platform_health": good_health(app), "gpu_requested": "software", "sdk": metadata, "results": [row("jni:int", 91, 92)]}))
             done, errors = collect_receipts(path, "fixed", declared, None)
             self.assertNotIn("jni:int", done)
             self.assertIn("Value mismatch: jni:int", errors)
 
+
+    def test_platform_requires_raw_feature_and_unchanged_pids(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            health = good_health(path)
+            self.assertFalse(health_errors(health, path))
+            health["end"]["pids"]["zygote64"] = "33"
+            self.assertTrue(any("changed" in e for e in health_errors(health, path)))
+            health = good_health(path)
+            (path / "emulator.log").write_text("no feature override")
+            self.assertTrue(any("override" in e for e in health_errors(health, path)))
+            health = good_health(path)
+            crash = path / "platform-crash-end.txt"
+            crash.write_text("123 F libc: Fatal signal 6 in tid 7, pid 1 (surfaceflinger)\n")
+            self.assertTrue(any("Platform crash" in e for e in health_errors(health, path)))
+            crash.write_text("123 F libc: Fatal signal 6 in tid 7, pid 8 (testapp)\n")
+            self.assertFalse(health_errors(health, path))
 
     def test_row_parser_separates_named_entries(self):
         self.assertEqual(rows('{"first", DoBadTrampoline, nullptr},\n'

@@ -9,11 +9,14 @@ import os
 from pathlib import Path
 import re
 import subprocess as sp
+import sys
 import tempfile
 import time
 import zipfile
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from platform_health import PlatformGuard
 REPO = HERE.parents[1]
 PACKAGE = "org.modavd.digitalis.testapp"
 REMOTE = "/data/local/tmp/digitalis-system-ci"
@@ -89,6 +92,9 @@ def main():
               "sdk": json.loads(os.environ["ANDROID_TEST_SDK_JSON"]),
               "results": list(results.values())}
 
+    guard = PlatformGuard(serial, out)
+    report["platform_health"] = guard.report
+
     def save():
         tmp = args.report.with_suffix(".partial")
         tmp.write_text(json.dumps(report, indent=2, ensure_ascii=True) + "\n")
@@ -154,10 +160,12 @@ def main():
         return entries
 
     def check_bridge():
+        guard.check_feature()
         entries = install_default()
-        pid = adb("shell", "pidof", "zygote64").strip()
-        if not re.fullmatch(r"\d+", pid):
-            raise ValueError(f"Expected one zygote64 PID: {pid}")
+        # Establish the three-process baseline only after the bridge reboot.
+        guard.begin()
+        save()
+        pid = guard.report["start"]["pids"]["zygote64"]
         maps = adb("shell", "cat", f"/proc/{pid}/maps", log="zygote-maps.txt")
         namespace = f"/proc/{pid}/root/"
         sha_output = adb("shell", "sha256sum", *(namespace + p for p in entries),
@@ -313,23 +321,29 @@ def main():
             raise ValueError(f"Android restarted services during JNI test: {before} -> {after}")
         return base64.b64decode(values[0], validate=True).decode("utf-8")
 
-    if measure("bridge:zygote-pr-hash", check_bridge):
-        diagnostics("before-app")
-        # Even if activity launch fails, try every independent instrumentation
-        # invocation. Each is a fresh app process, and records its own crash.
-        measure("app:apk-arm64", start_app)
-        for name in JNIVALS:
-            measure(f"jni:{name}", lambda name=name: jni_case(name))
-    else:
-        # Never treat values produced via the stock bridge as Digitalis results.
-        for key, row in results.items():
-            if row["status"] == "not-reached":
-                row.update(status="blocked", diagnostic="default bridge identity did not verify")
-        save()
     try:
-        adb("logcat", "-d", "-t", 500, log="app-final-logcat.txt")
-    except (ValueError, OSError, sp.SubprocessError):
-        pass
+        if measure("bridge:zygote-pr-hash", check_bridge):
+            diagnostics("before-app")
+            # Even if activity launch fails, try every independent instrumentation
+            # invocation. Each is a fresh app process, and records its own crash.
+            measure("app:apk-arm64", start_app)
+            for name in JNIVALS:
+                measure(f"jni:{name}", lambda name=name: jni_case(name))
+        else:
+            # Never treat values produced via the stock bridge as Digitalis results.
+            for key, row in results.items():
+                if row["status"] == "not-reached":
+                    row.update(status="blocked", diagnostic="default bridge identity did not verify")
+            save()
+        try:
+            adb("logcat", "-d", "-t", 500, log="app-final-logcat.txt")
+        except (ValueError, OSError, sp.SubprocessError):
+            pass
+    finally:
+        guard.finish()
+        save()
+    if guard.report["status"] != "passed":
+        raise SystemExit(f"Platform environment failed: {guard.report['errors']}")
     if any(row["status"] != "observed" or row["actual"] != row["expected"] for row in results.values()):
         raise SystemExit("One or more Android app receipts failed; all available cases were recorded")
 

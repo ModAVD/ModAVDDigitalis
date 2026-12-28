@@ -53,13 +53,13 @@ if [[ "$ANDROID_SHARD" == app ]]; then
   # Android system_server plus a distinct instrumentation JVM needs headroom.
   memory=4096
   # Android SDK documents software as the current supported rendering mode.
-  # The old indirect mode repeatedly aborted x86_64 surfaceflinger.
+  # The shared-slot DMA feature conflict is independent of GPU mode.
   gpu=software
 fi
 export ANDROID_TEST_GPU_MODE="$gpu"
 printf "%s\n" "$gpu" >"$out/gpu-mode.txt"
 emulator @digitalis-ci "${extra[@]}" -port 5560 -wipe-data -no-metrics -no-window -no-snapshot -no-boot-anim -no-audio -gpu "$gpu" \
-  -accel on -cores 2 -memory "$memory" >"$out/emulator.log" 2>&1 &
+  -feature -HasSharedSlotsHostMemoryAllocator -accel on -cores 2 -memory "$memory" >"$out/emulator.log" 2>&1 &
 emu=$!
 trap 'adb -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true; kill "$emu" 2>/dev/null || true' EXIT
 timeout 240 adb -s "$ANDROID_SERIAL" wait-for-device
