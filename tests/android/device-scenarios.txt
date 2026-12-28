@@ -20,3 +20,7 @@ jni:stack-args
 jni:void
 program:arm64-numeric
 program:ndk-program-tests-dynamic
+mock:abi:double-scalar
+mock:abi:stack-floats
+mock:abi:stack-integers
+mock:abi:stack-mixed-narrow
