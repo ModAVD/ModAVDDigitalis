@@ -1,0 +1,378 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index fc806c1..aac808b 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -485,6 +485,112 @@ static x86_64::Assembler::Condition EmitHostCondition(
+   return HostCond::kZero;
+ }
+ 
++// The condition on the fallback edge is known, even after FCCMPE. Use the
++// four Arm immediate bits directly, before they are packed into cpu.flags.
++static bool HoldsOnImmediate(HeavyOptimizerFrontend::Decoder::Condition cond, uint8_t nzcv) {
++  using Cond = HeavyOptimizerFrontend::Decoder::Condition;
++  const bool n = nzcv & 8, z = nzcv & 4, c = nzcv & 2, v = nzcv & 1;
++  switch (cond) {
++    case Cond::kEq:
++      return z;
++    case Cond::kNe:
++      return !z;
++    case Cond::kCs:
++      return c;
++    case Cond::kCc:
++      return !c;
++    case Cond::kMi:
++      return n;
++    case Cond::kPl:
++      return !n;
++    case Cond::kVs:
++      return v;
++    case Cond::kVc:
++      return !v;
++    case Cond::kHi:
++      return c && !z;
++    case Cond::kLs:
++      return !c || z;
++    case Cond::kGe:
++      return n == v;
++    case Cond::kLt:
++      return n != v;
++    case Cond::kGt:
++      return !z && n == v;
++    case Cond::kLe:
++      return z || n != v;
++    case Cond::kAl:
++    case Cond::kNv:
++      return true;
++  }
++}
++
++// Redirect only the immediate arm, keeping its store for any live-out NZCV.
++// The original test remains the target of direct entries. After ResolveJumps
++// the existing FpCompareFuser can fold the test on a single incoming compare.
++bool HeavyOptimizerFrontend::ThreadFccmpFallback(Decoder::Condition cond,
++                                                 MachineBasicBlock* then_bb,
++                                                 MachineBasicBlock* else_bb) {
++  auto* edge = fccmp_fallback_;
++  if (!edge || edge->dst() != builder_.bb()) {
++    return false;
++  }
++  // The new destination can itself be a fallthrough. Consume this edge
++  // once so a series of B.cond instructions cannot accumulate copies.
++  fccmp_fallback_ = nullptr;
++  auto& incoming = builder_.bb()->in_edges();
++  auto& gap = builder_.bb()->insn_list();
++  // Bound code growth to the size of a typical scalar operation, including
++  // its context transfers, lane clearing and an optional SSE register copy.
++  // Preserve it exactly once on each path. No guest memory, calls, branches,
++  // flag accesses or recovery sites may be copied.
++  constexpr size_t kMaxCopies = 9;
++  auto can_copy = [&](const MachineInsn* op) {
++    if (!IsNZCVGapInsn(op)) return false;
++    // Two-address scalar SSE instructions may already be in SSA form.
++    switch (op->opcode() & ~(1 << kSSAOpcodeBit)) {
++      case kMachineOpMovsdXRegMemBaseDisp:
++        return builder_.ir()->IsCPUStateGet(op);
++      case kMachineOpMovdqaMemBaseDispXReg:
++        return builder_.ir()->IsCPUStatePut(op);
++      case kMachineOpVaddssXRegXRegXReg:
++      case kMachineOpVaddsdXRegXRegXReg:
++      case kMachineOpVsubssXRegXRegXReg:
++      case kMachineOpVsubsdXRegXRegXReg:
++      case kMachineOpVmulssXRegXRegXReg:
++      case kMachineOpVmulsdXRegXRegXReg:
++      case kMachineOpCopy:
++      case kMachineOpPseudoDefReg:
++      case kMachineOpPxorXRegXReg:
++      case kMachineOpMovssXRegXReg:
++      case kMachineOpMovqXRegXReg:
++      case kMachineOpAddssXRegXReg:
++      case kMachineOpAddsdXRegXReg:
++      case kMachineOpSubssXRegXReg:
++      case kMachineOpSubsdXRegXReg:
++      case kMachineOpMulssXRegXReg:
++      case kMachineOpMulsdXRegXReg:
++        return true;
++      default:
++        return false;
++    }
++  };
++  if (incoming.size() != 2 || incoming.back() != edge || gap.size() > kMaxCopies ||
++      !std::all_of(gap.begin(), gap.end(), can_copy)) {
++    return false;
++  }
++  auto& body = edge->src()->insn_list();
++  auto* target = HoldsOnImmediate(cond, fccmp_nzcv_) ? then_bb : else_bb;
++  for (auto* op : gap) {
++    body.insert(std::prev(body.end()), builder_.ir()->CloneInsn(op));
++  }
++  static_cast<berberis::Branch*>(body.back())->set_then_bb(target);
++  edge->set_dst(target);
++  target->in_edges().push_back(edge);
++  incoming.pop_back();
++  return true;
++}
++
+ void HeavyOptimizerFrontend::EmitCondBranch(Decoder::Condition cond,
+                                             MachineBasicBlock* then_bb,
+                                             MachineBasicBlock* else_bb) {
+@@ -529,6 +635,11 @@ void HeavyOptimizerFrontend::BranchCond(Decoder::Condition cond, int32_t offset)
+     fused_cond_branches_.push_back({GetInsnAddr(), cond, *tail, then_bb, else_bb});
+     builder_.Gen<CondBranch>(tail->host_cond, then_bb, else_bb, tail->host_flags);
+   } else {
++    // A lone FCCMP followed by B.cond is faster with the original shared
++    // test. Only redirect the final branch of an already threaded chain.
++    if (fccmp_in_chain_) {
++      ThreadFccmpFallback(cond, then_bb, else_bb);
++    }
+     EmitCondBranch(cond, then_bb, else_bb);
+   }
+ 
+@@ -1841,6 +1952,7 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
+ 
+   // Condition is read from the pre-compare cpu.flags (EmitCondBranch loads them
+   // in cur_bb, before the compare path overwrites them).
++  fccmp_in_chain_ = ThreadFccmpFallback(args.cond, cmp_bb, imm_bb);
+   EmitCondBranch(args.cond, cmp_bb, imm_bb);
+ 
+   builder_.StartBasicBlock(cmp_bb);
+@@ -1851,6 +1963,8 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
+   builder_.StartBasicBlock(imm_bb);
+   emit_immediate_path();
+   ir->AddEdge(imm_bb, merge_bb);
++  fccmp_fallback_ = imm_bb->out_edges().front();
++  fccmp_nzcv_ = args.nzcv;
+   builder_.Gen<berberis::Branch>(merge_bb);
+ 
+   builder_.StartBasicBlock(merge_bb);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index e29bee6..1df3eef 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -1184,6 +1184,10 @@ class HeavyOptimizerFrontend {
+                       MachineBasicBlock* then_bb,
+                       MachineBasicBlock* else_bb);
+ 
++  bool ThreadFccmpFallback(Decoder::Condition cond,
++                           MachineBasicBlock* then_bb,
++                           MachineBasicBlock* else_bb);
++
+   // The AND, optional XOR and store of an EmitMaterializeNZCV sequence that
+   // ends the current block, or is followed only by gap instructions, taken out
+   // so that a B.cond can test the host flags its ReadFlags still sees.
+@@ -1422,6 +1426,11 @@ class HeavyOptimizerFrontend {
+   ArenaVector<CondBranchTest> cond_branch_tests_;
+   ArenaVector<ScalarCompare> fp_compares_;
+ 
++  // A candidate for jump threading only while still in its merge block.
++  MachineEdge* fccmp_fallback_ = nullptr;
++  uint8_t fccmp_nzcv_ = 0;
++  bool fccmp_in_chain_ = false;
++
+   template <typename... T>
+   static constexpr void UNUSED_ARGS(const T&...) {}
+ };
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index fd244cc..491e94a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -9156,6 +9156,72 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FccmpSNeCondFalseWritesImm) {
+   ExpectNZCV(state_, /*n=*/false, /*z=*/true, /*c=*/true, /*v=*/false);
+ }
+ 
++// Only the first FCCMP in a threaded chain should still read cpu.flags.
++// A guest load is a potential recovery site, so it must break the chain.
++TEST_F(Arm64HeavyOptimizerFrontendTest, FccmpFallbackForwardsKnownFlags) {
++  auto check = [](std::initializer_list<uint32_t> code,
++                  size_t expected_reads,
++                  bool check_single_use = false) {
++    Arena arena;
++    x86_64::MachineIR ir(&arena);
++    HeavyOptimizerFrontend frontend(&ir, ToGuestAddr(code.begin()));
++    SemanticsPlayer player(&frontend);
++    Decoder decoder(&player);
++    while (frontend.GetInsnAddr() < ToGuestAddr(code.end())) {
++      frontend.StartInsn();
++      auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
++      ASSERT_TRUE(frontend.success());
++      frontend.IncrementInsnAddr(size);
++    }
++    frontend.Finalize(frontend.GetInsnAddr());
++    size_t reads = 0;
++    size_t v2_stores = 0, v4_stores = 0;
++    for (auto* bb : ir.bb_list()) {
++      for (auto* insn : bb->insn_list()) {
++        if (insn->opcode() == kMachineOpMovwRegMemBaseDisp &&
++            insn->RegAt(1) == x86_64::kMachineRegRBP &&
++            x86_64::AsMachineInsnX86_64(insn)->disp() == offsetof(ThreadState, cpu.flags)) {
++          ++reads;
++        }
++        // SetVRegScalar emits the same context store with SSE and AVX.
++        if (insn->opcode() == kMachineOpMovdqaMemBaseDispXReg &&
++            insn->RegAt(0) == x86_64::kMachineRegRBP) {
++          const auto disp = x86_64::AsMachineInsnX86_64(insn)->disp();
++          v2_stores += disp == offsetof(ThreadState, cpu.v[2]);
++          v4_stores += disp == offsetof(ThreadState, cpu.v[4]);
++        }
++      }
++    }
++    EXPECT_EQ(reads, expected_reads);
++    if (check_single_use) {
++      EXPECT_EQ(v2_stores, 2u);
++      EXPECT_EQ(v4_stores, 1u);
++    }
++  };
++  const uint32_t first = FccmpS(0, 1, 8, kCondEQ), second = FccmpS(2, 4, 2, kCondMI);
++  // Keep the shared flag test for a single compare, even across a scalar
++  // operation or after an earlier candidate was rejected.
++  check({first, Bcond(kCondHI, 8), AddImmX(5, 5, 1)}, 2);
++  check({first, FmulS(2, 2, 3), Bcond(kCondHI, 8), AddImmX(5, 5, 1)}, 2);
++  check({first, LdrXuoff(7, 1, 0), second, Bcond(kCondHI, 8), AddImmX(5, 5, 1)}, 3);
++  check({first, second, Bcond(kCondHI, 8), AddImmX(5, 5, 1)}, 1);
++  check({first, FmulS(2, 2, 3), second}, 1);
++  check({first, FmulD(2, 2, 3), second}, 1);
++  check({first, LdrXuoff(7, 1, 0), second}, 2);
++
++  // NZCV=0 falls through both branches. Only the first gap should be
++  // duplicated into the FCCMP fallback. The second test has two writers.
++  check({first,
++         FccmpS(0, 1, 0, kCondMI),
++         FmulS(2, 2, 3),
++         Bcond(kCondEQ, 16),
++         FmulS(4, 4, 5),
++         Bcond(kCondMI, 8),
++         AddImmX(6, 6, 1)},
++        2,
++        /*check_single_use=*/true);
++}
++
+ // --- FpDataProc2 FP16 (F16C round-trip) ---
+ TEST_F(Arm64HeavyOptimizerFrontendTest, FaddH) {
+   if (!host_platform::kHasF16C) GTEST_SKIP() << "no F16C";
+diff --git a/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
+index 2fc4a87..7bccbc6 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
+@@ -542,6 +542,7 @@ class Arm64HeavyScalarFpLoopFuzz : public ::testing::Test {
+     _mm_setcsr(mxcsr & ~kExceptionFlags);
+     TestingRunGeneratedCode(&state_, exec_->get(), end);
+     heavy_fpsr_ = GetFpsr();
++    exit_nzcv_ = state_.cpu.flags & kFlagsNZCVMask;
+     _mm_setcsr(mxcsr);
+     // An exit through the interpreter leaves an entry for the code behind it.
+     TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+@@ -628,6 +629,7 @@ class Arm64HeavyScalarFpLoopFuzz : public ::testing::Test {
+   uint32_t interp_fpsr_ = 0;
+   uint32_t lite_fpsr_ = 0;
+   uint32_t heavy_fpsr_ = 0;
++  uint16_t exit_nzcv_ = 0;  // Raw flags before any interpreter resume.
+   bool allow_interpret_exit_ = false;
+   int declined_ = 0;
+   int nan_ = 0;
+@@ -697,6 +699,107 @@ TEST_F(Arm64HeavyScalarFpLoopFuzz, EveryConditionAfterACompare) {
+   EXPECT_EQ(compared, 2 * 3 * 5 * 14 * 100);
+ }
+ 
++// A taken and a skipped FCCMP can feed the same predicate with entirely
++// different NZCV. Exercise both paths and compare the live-out flags, the
++// following branch, and the sticky Invalid Operation bit to the interpreter.
++TEST_F(Arm64HeavyScalarFpLoopFuzz, FccmpFallbackEveryImmediateAndCondition) {
++  struct Format {
++    uint32_t type;
++    uint64_t neg_zero, infinity, quiet, signaling;
++  };
++  constexpr Format kFormats[] = {
++      {0, 0x80000000, 0x7f800000, 0x7fc00000, 0x7f800001},
++      {1, 0x8000000000000000, 0x7ff0000000000000, 0x7ff8000000000000, 0x7ff0000000000001},
++      {3, 0x8000, 0x7c00, 0x7e00, 0x7c01},
++  };
++  init_.memory.assign(kPage, 0);
++  for (auto [type, neg_zero, infinity, quiet, signaling] : kFormats) {
++    if (type == 3 && !host_platform::kHasF16C) continue;
++    for (uint32_t cond = 0; cond < 16; ++cond) {
++      for (uint32_t nzcv = 0; nzcv < 16; ++nzcv) {
++        Program p;
++        p.Add(0x1E210400 | type << 22 | nzcv);        // fccmp v0, v1, #nzcv, eq
++        p.Add(0x1E230450 | type << 22 | cond << 12);  // fccmpe v2, v3, #0, cond
++        p.Add(0x54000040 | ((cond + 5) % 14));        // b.cond .+8
++        p.Add(0x910004A5);                            // add x5, x5, #1
++        ASSERT_TRUE(Translate(p));
++        for (auto value : {neg_zero, infinity, quiet, signaling, uint64_t{1}}) {
++          for (bool take : {false, true}) {
++            init_.cpu = {};
++            init_.cpu.flags = take ? CPUState::kFlagZero : 0;
++            init_.cpu.emulated_fpsr = 2;
++            init_.cpu.v[0] = value;
++            init_.cpu.v[2] = value;
++            ASSERT_TRUE(RunCase(p, Exit::kEnd, Corpus::kSpecialValues));
++            ASSERT_EQ(heavy_fpsr_, interp_fpsr_) << type << " " << cond << " " << nzcv;
++          }
++        }
++      }
++    }
++  }
++}
++
++TEST_F(Arm64HeavyScalarFpLoopFuzz, FccmpFallbackAcrossScalarArithmetic) {
++  init_.memory.assign(kPage, 0);
++  for (bool direct : {false, true}) {
++    Program p;
++    if (direct) p.Add(0xB4000066);  // cbz x6, .+12: jump straight to second FCCMP
++    p.Add(0x1E210408);              // fccmp s0, s1, #8, eq
++    p.Add(0x1E230842);              // fmul s2, s2, s3
++    p.Add(0x1E244452);              // fccmpe s2, s4, #2, mi
++    p.Add(0x54000048);              // b.hi .+8
++    p.Add(0x910004A5);              // add x5, x5, #1
++    ASSERT_TRUE(Translate(p));
++    for (uint32_t mode : {_MM_ROUND_NEAREST, _MM_ROUND_DOWN, _MM_ROUND_UP, _MM_ROUND_TOWARD_ZERO}) {
++      for (unsigned i = 0; i < 4; ++i) {
++        init_.cpu = {};
++        init_.cpu.flags = (i & 1) ? CPUState::kFlagZero : 0;
++        init_.cpu.x[6] = i >> 1;
++        init_.cpu.v[2] = 0x3f800001;
++        init_.cpu.v[3] = 0x3f800001;
++        init_.cpu.v[4] = 0x3f800002;
++        const uint32_t saved = _mm_getcsr();
++        _mm_setcsr(_MM_MASK_MASK | mode);
++        const bool compared = RunCase(p, Exit::kEnd, Corpus::kArithmetic);
++        _mm_setcsr(saved);
++        ASSERT_TRUE(compared);
++        EXPECT_EQ(heavy_fpsr_, interp_fpsr_);
++      }
++    }
++  }
++}
++
++TEST_F(Arm64HeavyScalarFpLoopFuzz, FccmpFallbackAtSignalAndFaultExits) {
++  init_.memory.assign(kPage, 0);
++  for (bool fault : {false, true}) {
++    Program p;
++    p.Add(0x1E210408);                   // fccmp s0, s1, #8, eq
++    if (fault) p.Add(0xF9400027, 1, 0);  // ldr x7, [x1]: must not bypass
++    p.Add(0x1E234452);                   // fccmpe s2, s3, #2, mi
++    p.Add(0x54000048);                   // b.hi .+8
++    p.Add(0x910004A5);                   // add x5, x5, #1
++    p.Add(0xD1000529);                   // sub x9, x9, #1
++    p.Add(0xB5000009 | ((-static_cast<uint32_t>(p.code.size()) & 0x7ffff) << 5));  // cbnz x9, loop
++    ASSERT_TRUE(Translate(p));
++    for (bool take : {false, true}) {
++      init_.cpu = {};
++      init_.cpu.flags = take ? CPUState::kFlagZero : 0;
++      init_.cpu.x[1] = ToGuestAddr(memory_ + kPage);
++      init_.cpu.x[9] = 3;
++      init_.cpu.v[2] = 0x7fc00000;
++      ASSERT_TRUE(RunCase(p, fault ? Exit::kFault : Exit::kPendingSignal, Corpus::kSpecialValues));
++      EXPECT_EQ(heavy_fpsr_, interp_fpsr_);
++      EXPECT_EQ(state_.cpu.x[9], fault ? 3u : 2u);
++      const uint16_t expected = fault
++                                    ? (take ? CPUState::kFlagZero | CPUState::kFlagCarry
++                                            : CPUState::kFlagNegative)
++                                    : (take ? CPUState::kFlagCarry
++                                            : CPUState::kFlagCarry | CPUState::kFlagOverflow);
++      EXPECT_EQ(exit_nzcv_, expected);
++    }
++  }
++}
++
+ TEST_F(Arm64HeavyScalarFpLoopFuzz, NaNExceptionsOfScalarCompares) {
+   struct Format {
+     uint32_t type;

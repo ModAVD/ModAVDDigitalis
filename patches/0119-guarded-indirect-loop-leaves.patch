@@ -1,0 +1,356 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 1e8bc56..7910515 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -389,6 +389,28 @@ void HeavyOptimizerFrontend::Branch(int32_t offset) {
+   GenJump(GetInsnAddr() + offset);
+ }
+ 
++void HeavyOptimizerFrontend::GuardLoopCall(uint8_t rn, GuestAddr expected, bool guard_at_entry) {
++  // BLR X30 has to read the old link before replacing it.
++  Register target = GetReg(rn);
++  SetReg(30, GetImm(GetInsnAddr() + 4));
++  auto* ir = builder_.ir();
++  auto* miss = ir->NewBasicBlock();
++  auto* hit = ir->NewBasicBlock();
++  miss->MarkAsCold();
++  ir->AddEdge(builder_.bb(), miss);
++  ir->AddEdge(builder_.bb(), hit);
++  Register flags = std::get<0>(Gen<x86_64::CmpqRegReg>(target, GetImm(expected)));
++  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotEqual, miss, hit, flags);
++  builder_.StartBasicBlock(miss);
++  ExitRegionIndirect(target);
++  builder_.StartBasicBlock(hit);
++  if (guard_at_entry) {
++    // Only this region's backedge can skip a proven invariant check. A
++    // fresh entry, including one after a signal, always checks again.
++    insn_positions_.back() = builder_.GetMachineInsnPosition();
++  }
++}
++
+ // BR / RET / BLR (indirect). SemanticsPlayer has already written X30 for BLR.
+ // Mirrors lite_translator.h::BranchRegister, which does NOT mask the top byte
+ // (no TBI): it simply exits indirect to `target`.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 2ea8abd..b5b1e6a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -322,6 +322,9 @@ class HeavyOptimizerFrontend {
+   // byte (it just exits indirect to `target`).
+   void BranchRegister(Register target, bool is_link);
+ 
++  // Set the link and exit indirect unless BLR actually calls this leaf.
++  void GuardLoopCall(uint8_t rn, GuestAddr expected, bool guard_at_entry);
++
+   // CBZ (is_nonzero=false) / CBNZ (is_nonzero=true).
+   void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset);
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index edb1363..ed317ca 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -718,6 +718,193 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, InlineLoopLeafRejectsUnsafeForms) {
+   }
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, InlineLoopLeafGuardsBlrEveryIteration) {
++  if (IsConfigFlagSet(kDisableLinkJumpsWithinRegion) ||
++      IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
++    GTEST_SKIP();
++  }
++  static const uint32_t code[] = {
++      0xd63f0220, 0x71000421, 0x54ffffc1, 0,  // BLR X17, SUBS W1, B.NE, stop
++      0x0b020000,  // ADD W0, W0, W2
++      0xaa1203f1,  // MOV X17, X18
++      0xd65f03c0,  // RET
++      0,           // other address
++  };
++  const GuestAddr pc = ToGuestAddr(code);
++  IndirectCallProfile profile;
++  profile.branch_pc = pc;
++  profile.first.store(pc + 16);
++  profile.first_confirmed.store(1);
++  HeavyOptimizeParams params{.end_pc = pc + 12,
++                             .code = code,
++                             .indirect_call_profile = &profile,
++                             .has_run = [](GuestAddr) { return true; },
++                             .snapshot_size = sizeof(code)};
++  MachineCode mc;
++  bool loop = false;
++  auto [end, ok, count] = HeavyOptimizeRegion(pc, &mc, params, &loop);
++  ASSERT_TRUE(ok && loop);
++  EXPECT_EQ(end, pc + 28);
++  EXPECT_EQ(count, 6u);
++  ScopedExecRegion exec(&mc);
++  for (bool change : {false, true}) {
++    state_.cpu.insn_addr = pc;
++    state_.cpu.x[0] = 9;
++    state_.cpu.x[1] = 4;
++    state_.cpu.x[2] = 7;
++    state_.cpu.x[17] = pc + 16;
++    state_.cpu.x[18] = change ? pc + 28 : pc + 16;
++    const auto stop = change ? pc + 28 : pc + 12;
++    TestingRunGeneratedCode(&state_, exec.get(), stop);
++    EXPECT_EQ(state_.cpu.insn_addr, stop);
++    EXPECT_EQ(state_.cpu.x[0], change ? 16u : 37u);
++    EXPECT_EQ(state_.cpu.x[1], change ? 3u : 0u);
++    EXPECT_EQ(state_.cpu.x[17], state_.cpu.x[18]);
++    EXPECT_EQ(state_.cpu.x[30], pc + 4);
++  }
++  state_.cpu.insn_addr = pc;
++  state_.cpu.x[0] = 0;
++  state_.cpu.x[1] = 4;
++  state_.cpu.x[17] = state_.cpu.x[18] = pc + 16;
++  state_.pending_signals_status.store(kPendingSignalsPresent);
++  TestingRunGeneratedCode(&state_, exec.get(), pc + 12);
++  EXPECT_EQ(state_.cpu.insn_addr, pc);
++  EXPECT_EQ(state_.cpu.x[1], 3u);
++  EXPECT_EQ(state_.cpu.x[30], pc + 4);
++  state_.pending_signals_status.store(kPendingSignalsEnabled);
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, InlineLoopLeafBlrReadsOriginalLink) {
++  if (IsConfigFlagSet(kDisableLinkJumpsWithinRegion) ||
++      IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
++    GTEST_SKIP();
++  }
++  static const uint32_t code[] = {
++      0xd63f03c0, 0x71000421, 0x54ffffc1, 0,  // BLR X30, SUBS W1, B.NE, stop
++      0x0b020000, 0xd65f03c0, 0,
++  };
++  const GuestAddr pc = ToGuestAddr(code);
++  IndirectCallProfile profile;
++  profile.branch_pc = pc;
++  profile.first.store(pc + 16);
++  profile.first_confirmed.store(1);
++  HeavyOptimizeParams params{.end_pc = pc + 12,
++                             .code = code,
++                             .indirect_call_profile = &profile,
++                             .has_run = [](GuestAddr) { return true; },
++                             .snapshot_size = sizeof(code)};
++  MachineCode mc;
++  bool loop = false;
++  auto [end, ok, count] = HeavyOptimizeRegion(pc, &mc, params, &loop);
++  ASSERT_TRUE(ok && loop);
++  EXPECT_EQ(count, 5u);
++  EXPECT_EQ(end, pc + 24);
++  ScopedExecRegion exec(&mc);
++  for (bool hit : {false, true}) {
++    state_.cpu.insn_addr = pc;
++    state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++    state_.cpu.x[0] = 1;
++    state_.cpu.x[1] = 1;
++    state_.cpu.x[2] = 3;
++    state_.cpu.x[30] = hit ? pc + 16 : pc + 24;
++    const auto stop = hit ? pc + 12 : pc + 24;
++    TestingRunGeneratedCode(&state_, exec.get(), stop);
++    EXPECT_EQ(state_.cpu.insn_addr, stop);
++    EXPECT_EQ(state_.cpu.x[0], hit ? 4u : 1u);
++    EXPECT_EQ(state_.cpu.x[1], hit ? 0u : 1u);
++    EXPECT_EQ(state_.cpu.x[30], pc + 4);
++    if (!hit) EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++  }
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, InlineLoopLeafRefusesUnstableBlr) {
++  uint32_t code[] = {0xd63f0220, 0x71000421, 0x54ffffc1, 0, 0x0b020000, 0xd65f03c0};
++  const GuestAddr pc = ToGuestAddr(code);
++  IndirectCallProfile profile;
++  profile.branch_pc = pc;
++  profile.first.store(pc + 16);
++  HeavyOptimizeParams params{.end_pc = pc + 12,
++                             .code = code,
++                             .indirect_call_profile = &profile,
++                             .has_run = [](GuestAddr) { return true; },
++                             .snapshot_size = sizeof(code)};
++  auto check = [&] {
++    MachineCode mc;
++    auto [end, ok, count] = HeavyOptimizeRegion(pc, &mc, params);
++    EXPECT_TRUE(ok);
++    EXPECT_EQ(end, pc + 4);
++    EXPECT_EQ(count, 1u);
++  };
++  check();  // no repeat
++  profile.first_confirmed.store(1);
++  profile.second.store(pc + 12);
++  profile.second_confirmed.store(1);
++  check();  // multiple targets
++  profile.second.store(0);
++  profile.overflow.store(1);
++  check();
++  profile.overflow.store(0);
++  params.snapshot_size -= 4;
++  check();  // RET outside snapshot
++  params.snapshot_size += 4;
++  profile.first.store(pc + sizeof(code));
++  check();  // target outside snapshot
++  profile.first.store(pc + 17);
++  check();  // unaligned target
++  profile.first.store(pc + 16);
++  profile.branch_pc = pc + 4;
++  check();
++  profile.branch_pc = pc;
++  code[4] = 0xb9400040;  // LDR, may fault
++  check();
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, InlineLoopLeafBlrEntryAndContinuation) {
++  if (IsConfigFlagSet(kDisableLinkJumpsWithinRegion) ||
++      IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
++    GTEST_SKIP();
++  }
++  uint32_t code[] = {
++      0xd63f0220, 0, 0x71000421, 0x54ffffa1, 0,  // BLR X17, op, SUBS W1, B.NE
++      0x0b020000, 0xd65f03c0, 0,  // ADD W0, W0, W2; RET
++  };
++  const GuestAddr pc = ToGuestAddr(code);
++  IndirectCallProfile profile;
++  profile.branch_pc = pc;
++  profile.first.store(pc + 20);
++  profile.first_confirmed.store(1);
++  HeavyOptimizeParams params{.end_pc = pc + 16,
++                             .code = code,
++                             .indirect_call_profile = &profile,
++                             .has_run = [](GuestAddr) { return true; },
++                             .snapshot_size = sizeof(code)};
++  for (bool writes_target : {false, true}) {
++    code[1] = writes_target ? 0xaa1203f1 : 0xaa1203f3;  // MOV X17 or X19, X18
++    MachineCode mc;
++    bool loop = false;
++    auto [end, ok, count] = HeavyOptimizeRegion(pc, &mc, params, &loop);
++    ASSERT_TRUE(ok && loop);
++    EXPECT_EQ(end, pc + 28);
++    EXPECT_EQ(count, 6u);
++    ScopedExecRegion exec(&mc);
++    for (bool second_entry : {false, true}) {
++      state_.cpu.insn_addr = pc;
++      state_.cpu.x[0] = 1;
++      state_.cpu.x[1] = 4;
++      state_.cpu.x[2] = 7;
++      state_.cpu.x[17] = second_entry ? pc + 28 : pc + 20;
++      state_.cpu.x[18] = pc + 28;
++      state_.cpu.x[30] = 0;
++      const auto stop = writes_target || second_entry ? pc + 28 : pc + 16;
++      TestingRunGeneratedCode(&state_, exec.get(), stop);
++      EXPECT_EQ(state_.cpu.insn_addr, stop);
++      EXPECT_EQ(state_.cpu.x[0], second_entry ? 1u : (writes_target ? 8u : 29u));
++      EXPECT_EQ(state_.cpu.x[1], second_entry ? 4u : (writes_target ? 3u : 0u));
++      EXPECT_EQ(state_.cpu.x[30], pc + 4);
++    }
++  }
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, MovzX0Basic) {
+   static const uint32_t code[] = {MovzX(0, 0x1234)};
+   state_.cpu.insn_addr = ToGuestAddr(code);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index a57a0d6..066eb39 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -32,6 +32,7 @@
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/semantics_player.h"
+ #include "berberis/guest_state/guest_addr.h"
++#include "berberis/runtime_primitives/indirect_call_profile.h"
+ 
+ #include "address_bounds.h"
+ #include "frontend.h"
+@@ -51,7 +52,7 @@ bool IsFmaSingle(uint32_t insn) {
+ constexpr GuestAddr kMaxSizeWithSkippedInsns = 800;
+ 
+ // Non-faulting integer operations only. No flags, SP, PC-relative values,
+-// calls or writes to LR. A BL has unknown result bounds for every SetReg
++// calls or writes to LR. A call has unknown result bounds for every SetReg
+ // (AddressBounds::GetResult), so no tag assumption survives a clobber.
+ bool IsLeafOp(uint32_t op) {
+   if ((op & 31) >= 30) {
+@@ -86,22 +87,38 @@ struct LoopLeaf {
+   GuestAddr begin;
+   GuestAddr ret;
+   GuestAddr loop_end;
++  uint8_t target_reg;  // 31 for BL, never inline BLR XZR.
++  bool guard_at_entry;
+ };
+ 
+-// Only fold a forward BL with a short arithmetic continuation that branches
++// Only fold a forward call with a short arithmetic continuation that branches
+ // back over this call. The backedge retains the normal pending-signal poll.
+ std::optional<LoopLeaf> FindLoopLeaf(const HeavyOptimizerFrontend& frontend,
+                                      const HeavyOptimizeParams& params,
+                                      GuestAddr start,
+                                      uint32_t bl,
+                                      size_t budget) {
+-  if ((bl >> 25) != 0x4a || !params.code || !params.snapshot_size ||
+-      IsConfigFlagSet(kDisableLinkJumpsWithinRegion) ||
++  const GuestAddr call = frontend.GetInsnAddr();
++  GuestAddr begin;
++  uint8_t target_reg = 31;
++  if ((bl >> 25) == 0x4a) {
++    begin = call + ((bl & 0x01ff'ffff) << 2);
++  } else if ((bl & 0xffff'fc1f) == 0xd63f'0000 && params.indirect_call_profile) {
++    auto [first, second] = params.indirect_call_profile->PredictionsAt(call);
++    target_reg = (bl >> 5) & 31;
++    if (!first || second || target_reg == 31) {
++      return std::nullopt;
++    }
++    begin = first;
++  } else {
++    return std::nullopt;
++  }
++  if (!params.code || !params.snapshot_size || IsConfigFlagSet(kDisableLinkJumpsWithinRegion) ||
+       IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
+     return std::nullopt;
+   }
+-  const GuestAddr call = frontend.GetInsnAddr();
+-  const GuestAddr begin = call + ((bl & 0x01ff'ffff) << 2);
++  // Predictions are only hints. Read the bounded instruction snapshot and
++  // cover the entire inlined range on invalidation, exactly as for BL.
+   const GuestAddr limit = start + params.snapshot_size;
+   if (begin <= call || begin >= limit) {
+     return std::nullopt;
+@@ -109,6 +126,10 @@ std::optional<LoopLeaf> FindLoopLeaf(const HeavyOptimizerFrontend& frontend,
+   auto read = [&](GuestAddr addr) {
+     return *static_cast<const uint32_t*>(frontend.GetInsnPtr(addr));
+   };
++  // For a BLR at the region entry there can be only one backedge.
++  // All accepted arithmetic has a single destination in bits [4:0].
++  // A branch to the entry that keeps both Rn and LR can reuse the guard.
++  bool invariant = call == start && target_reg < 30;
+   for (GuestAddr pc = call + 4; pc <= call + 40 && pc < begin && pc < params.end_pc; pc += 4) {
+     uint32_t op = read(pc);
+     if ((op & 0xff80'0010) == 0x5480'0000 && (op & 15) < 14) {  // backward B.cond
+@@ -121,14 +142,16 @@ std::optional<LoopLeaf> FindLoopLeaf(const HeavyOptimizerFrontend& frontend,
+         if (insn == 0xd65f03c0 && ret != begin &&
+             (pc - call + ret - begin) / 4 + 2 <= budget &&
+             params.has_run(begin) && params.has_run(call + 4)) {
+-          return LoopLeaf{begin, ret, pc + 4};
++          return LoopLeaf{begin, ret, pc + 4, target_reg, invariant};
+         }
++        invariant &= (insn & 31) != target_reg;
+         if (!IsLeafOp(insn)) {
+           break;
+         }
+       }
+       break;
+     }
++    invariant &= (op & 31) != target_reg && (op & 31) != 30;
+     // Straight-line arithmetic only up to the conditional branch.
+     if (!IsLeafOp(op) && (op & 0x1f80'0000) != 0x1100'0000 &&  // ADD/SUB immediate
+         (op & 0x1f20'0000) != 0x0b00'0000 &&                  // CMP etc.
+@@ -169,9 +192,13 @@ std::optional<std::tuple<GuestAddr, bool, size_t>> OptimizeRegion(
+       auto leaf = FindLoopLeaf(frontend, params, pc, *static_cast<const uint32_t*>(insn),
+                                params.max_number_of_instructions - number_of_instructions);
+       if (leaf) {
+-        // The whole leaf is one non-faulting sequence at the BL position.
+-        // Keep the architectural link even when the return is implicit.
+-        frontend.SetReg(30, frontend.GetImm(frontend.GetInsnAddr() + 4));
++        // The non-faulting leaf executes at the call position. Keep the
++        // architectural link even when the return is implicit.
++        if (leaf->target_reg == 31) {
++          frontend.SetReg(30, frontend.GetImm(frontend.GetInsnAddr() + 4));
++        } else {
++          frontend.GuardLoopCall(leaf->target_reg, leaf->begin, leaf->guard_at_entry);
++        }
+         for (GuestAddr addr = leaf->begin; addr < leaf->ret; addr += 4) {
+           auto length = decoder.Decode(static_cast<const uint16_t*>(frontend.GetInsnPtr(addr)));
+           if (length != 4 || !frontend.success() || frontend.IsRegionEndReached()) {

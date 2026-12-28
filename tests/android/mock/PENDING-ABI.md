@@ -1,0 +1,61 @@
+# Remaining ABI fixture inventory (libc, libm, libandroid)
+
+Source-only inventory for the first three proxy libraries. Pins: native_bridge_support 3d6ed1bcc2f0be54f92cf40458253647e8891176, translator 293807044be2ea9d714d6dd3a14dde50cddaf584; checked against the real registration tables and the current named forward inventory. This is planning, not measured coverage. The remaining shipped libraries still need their own inventories and fixtures. Do not treat an exported symbol, an opaque-pointer test, or a call to a substitute as proof of the handwritten wrapper itself.
+
+## Handwritten wrappers
+
+All 24 primary custom-trampoline rows in these three libraries use more than the ordinary direct scalar template. An actual source check (libc proxy files and libandroid_trampolines.cc) found that they ignore the incoming HostCode rather than calling a substitutable fake callee. Do not route them through a generic GetTrampolineFunc and claim the custom wrapper passed. The fixture must include the actual wrapper (or a hosted test-only link substitution of its underlying library target), with the original declarations and independent expected observations.
+
+- libc thread/destructor or callback lifecycle: __pthread_cleanup_push, __system_property_foreach, __system_property_read_callback, native_bridge___cxa_thread_atexit_impl, native_bridge_malloc_iterate, pthread_create, pthread_key_create. Require a real synthetic guest callback/context with exact argument/return, null callback where permitted, lifetime and invocation count; use only disposable test state.
+- libc mapped guest-thread/structure state: __get_thread_stack_top, pthread_getattr_np, pthread_join. A valid test thread and guest/host mapping, controlled resource lifecycle and typed output buffers are needed. The 12 chained pthread override names are pthread_detach, pthread_getattr_np, pthread_getcpuclockid, pthread_getname_np, pthread_getschedparam, pthread_gettid_np, pthread_join, pthread_kill, pthread_setname_np, pthread_setschedparam, pthread_setschedprio, pthread_sigqueue. Test mapping and actual original marshal-and-call/return semantics on synthetic valid objects, not arbitrary integer-as-pointer inputs.
+- libc native_bridge_mallinfo returns a structure; independent complete field/layout comparison is necessary. native_bridge_malloc_info_helper takes ordinary scalar options and FD but directly performs host FILE/resource operations; it needs the actual wrapper with a test-only target and controlled disposable file stream, not a generic fake trampoline.
+- libandroid callback wrappers: AChoreographer_postFrameCallback, AChoreographer_postFrameCallbackDelayed, AInputQueue_attachLooper, ALooper_addFd, ASensorManager_createEventQueue, AStorageManager_mountObb, AStorageManager_unmountObb. Use fake service/handles and original wrapper with a recorded guest callback, not a real service or mount.
+- libandroid ANativeActivity_finish, ANativeActivity_hideSoftInput, ANativeActivity_setWindowFlags, ANativeActivity_setWindowFormat, ANativeActivity_showSoftInput translate the guest activity structure's host_native_activity field before forwarding. Use the actual Guest_ANativeActivity type and its special GuestArgumentInfo mapping, a valid host activity stand-in, and compare the selected host pointer plus flags/format. Generic opaque-pointer ABI checking cannot cover this.
+- libm has no primary custom trampoline. The extra math rows (including double) are not reachable guest interceptions in the prior inventory's libc/libm unregistered supplement report; do not make those names checked just because an extra table exists.
+
+Explicit target registrations are separate from handwritten wrappers: libc has the six setjmp/longjmp shapes (_longjmp, _setjmp, longjmp, setjmp, siglongjmp, sigsetjmp), __clone_for_fork and thirteen native_bridge target registrations (aligned_alloc, calloc, exit, free, malloc, malloc_disable, malloc_enable, malloc_usable_size, mallopt, memalign, posix_memalign, realloc, reallocarray). The stock generic marshalling is not the whole operation; valid disposable allocator/process-context fixtures and value/resource observations are needed for actual semantics. Do not invoke real nonreturning or process-state operations in the mock runner. No new custom-wrapper measurements in this prefix batch.
+
+## Callback signatures in the ordinary primary table
+
+The following additional libandroid GetTrampolineFunc rows carry function-pointer parameters; they are not in the simple mock catalog. Test callback registration and a controlled invocation through the actual bridge, exact guest and host argument/return values, cookie, applicable null callback, unregister/lifetime behavior (not merely the presence of a pointer).
+
+- AActivityManager_ProcessObserver_setOnForegroundActivitiesChanged
+- AActivityManager_ProcessObserver_setOnForegroundServicesChanged
+- AActivityManager_ProcessObserver_setOnProcessDied
+- AActivityManager_ProcessObserver_setOnProcessStarted
+- AActivityManager_addUidImportanceListener
+- AChoreographer_postFrameCallback64
+- AChoreographer_postFrameCallbackDelayed64
+- AChoreographer_postVsyncCallback
+- AChoreographer_registerRefreshRateCallback
+- AChoreographer_unregisterRefreshRateCallback
+- AInputReceiverCallbacks_setKeyEventCallback
+- AInputReceiverCallbacks_setMotionEventCallback
+- ANativeService_setOnBindCallback
+- ANativeService_setOnDestroyCallback
+- ANativeService_setOnRebindCallback
+- ANativeService_setOnTrimMemoryCallback
+- ANativeService_setOnUnbindCallback
+- ANpuBuffer_loadAsync
+- ANpuManager_AllocRequest_setCookie
+- ANpuManager_AllocRequest_setOnAlloc
+- ANpuManager_AllocRequest_setOnPreempt
+- ASurfaceControl_registerSurfaceStatsListener
+- ASurfaceControl_unregisterSurfaceStatsListener
+- ASurfaceTransaction_setBufferWithRelease
+- ASurfaceTransaction_setOnCommit
+- ASurfaceTransaction_setOnComplete
+- AThermal_registerThermalHeadroomListener
+- AThermal_registerThermalStatusListener
+- AThermal_unregisterThermalHeadroomListener
+- AThermal_unregisterThermalStatusListener
+
+JNIEnv-taking libandroid rows (also pending; use a real disposable JNI environment and typed references instead of an opaque pointer): AAssetManager_fromJava, AHardwareBuffer_fromHardwareBuffer, AHardwareBuffer_toHardwareBuffer, AInputEvent_toJava, AInputQueue_fromJava, AInputTransferToken_fromJava, AInputTransferToken_toJava, AKeyEvent_fromJava, AMotionEvent_fromJava, ANativeWindow_fromSurface, ANativeWindow_toSurface, APerformanceHint_borrowSessionFromJava, ASharedMemory_dupFromJava, ASurfaceControl_fromJava, ASurfaceTexture_fromSurfaceTexture, ASurfaceTransaction_fromJava.
+
+## Aggregate and variadic boundaries
+
+Within the first three libraries, explicitly distinguish the native_bridge_mallinfo structure return, pthread_sigqueue's union sigval by-value argument and thread mapping, and the five mapped native-activity pointer wrappers above from ordinary pointer marshalling. Validate guest/host type size, alignment, all initialized fields and output/copy-back using real ABI definitions and independent sentinels. An opaque handle is not an aggregate passed by value. Several other already-selected normal pointer signatures refer to structs (e.g. addrinfo, timespec and pthread attributes): their *pointer bit transport* was measured, not their pointee contents or library effects.
+
+No variadic signature is a callable primary row in the selected three-library stock tables. For example printf/open may be advertised libc symbols and resolve, but their variadic call ABI is not verified by symbol resolution nor by these mock tests. Future actual variadic trampoline entries need separate promoted-type and va_list/register-save-area fixtures; inventory those actual registrations before adding tests. Do not count ordinary guest-only exports as host forwards.
+
+中文：以上是本批先行的三库源码盘点，不是新增实测。第 5 条手写 wrapper 尚需独立可替身的真实源文件夹具（不少 wrapper 忽略传入 callee、调用具体宿主；不要拿通用模板顶替）。回调、结构/联合体、JNIEnv、变参各类照上面分开，后续其它库也要逐份盘点，这批不写这些功能用例。

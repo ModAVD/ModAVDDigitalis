@@ -2704,3 +2704,7 @@ upstream-case:ndk:WChar.Wcscoll
 upstream-case:ndk:WChar.Wcsftime
 upstream-case:ndk:WChar.Wcsxfrm
 upstream-case:ndk:ZLib.Deflate
+mock:abi:double-scalar
+mock:abi:stack-floats
+mock:abi:stack-integers
+mock:abi:stack-mixed-narrow

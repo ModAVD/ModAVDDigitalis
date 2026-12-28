@@ -1,0 +1,275 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 5d1e8eb..d820410 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -10068,21 +10068,72 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+   SetVRegFull(args.rd, vn, args.q);
+ }
+ 
++// Widen the selected 64-bit half in place. The callers have already rejected
++// reserved sizes. The source registers are private copies of the guest inputs.
++void HeavyOptimizerFrontend::WidenIntegerLanes(std::initializer_list<FpRegister> regs,
++                                               uint8_t size,
++                                               bool high,
++                                               bool is_signed) {
++  if (high && !is_signed) {
++    // Interleave each high element with zero. This selects the upper half and
++    // zero-extends in one instruction, sharing the zero across both operands.
++    const auto zero = AllocZeroedSimdReg().machine_reg();
++    for (auto reg : regs) {
++      switch (size) {
++        case 0:
++          GenRaw<x86_64::PunpckhbwXRegXReg>(reg.machine_reg(), zero);
++          break;
++        case 1:
++          GenRaw<x86_64::PunpckhwdXRegXReg>(reg.machine_reg(), zero);
++          break;
++        case 2:
++          GenRaw<x86_64::PunpckhdqXRegXReg>(reg.machine_reg(), zero);
++          break;
++      }
++    }
++    return;
++  }
++  for (auto reg : regs) {
++    const auto x = reg.machine_reg();
++    if (high) {
++      GenRaw<x86_64::PsrldqXRegImm>(x, int8_t{8});
++    }
++    switch (size) {
++      case 0:
++        if (is_signed) {
++          GenRaw<x86_64::PmovsxbwXRegXReg>(x, x);
++        } else {
++          GenRaw<x86_64::PmovzxbwXRegXReg>(x, x);
++        }
++        break;
++      case 1:
++        if (is_signed) {
++          GenRaw<x86_64::PmovsxwdXRegXReg>(x, x);
++        } else {
++          GenRaw<x86_64::PmovzxwdXRegXReg>(x, x);
++        }
++        break;
++      case 2:
++        if (is_signed) {
++          GenRaw<x86_64::PmovsxdqXRegXReg>(x, x);
++        } else {
++          GenRaw<x86_64::PmovzxdqXRegXReg>(x, x);
++        }
++        break;
++    }
++  }
++}
++
+ // Heavy-tier mirror of the register-domain-pure subset of
+ // lite_translator.h::AdvSimdThreeDiff:
+ //   {S,U}MULL{,2}, {S,U}MLAL{,2}, {S,U}MLSL{,2}   (widening multiply-accumulate)
+ //   {S,U}ADDL{,2}, {S,U}SUBL{,2}                  (widening add/sub, both narrow)
+ //   {S,U}ADDW{,2}, {S,U}SUBW{,2}                  (widening add/sub, Vn wide)
+-// at input sizes 8/16/32 (size 00/01/10) and both Q halves. The widening
+-// recipe matches lite exactly: widen the narrow sources (PMOVSX/PMOVZX per
+-// sign), then for the multiply subset lane-wise multiply
+-// (PMULLW / PMULLD / PMULDQ|PMULUDQ) — MLAL/MLSL load Vd and PADD/PSUB the
+-// product — and for the add/sub subset PADD/PSUB the widened operands
+-// directly at the wide lane width. The result always fills 128 bits
+-// (8H/4S/2D), so SetVRegFull q=true regardless of Q. Q=1 ("2") forms take
+-// the upper 64 of the narrow sources — bring bytes 8..15 down with PSRLDQ
+-// before widening (the W-forms' Vn is already a 128-bit wide vector and is
+-// loaded full, never shifted).
++// at input sizes 8/16/32 (size 00/01/10) and both Q halves. Widening
++// add/sub uses WidenIntegerLanes on each narrow operand. The W forms
++// already have a wide first operand. The multiply subset handles its own
++// widening. Q selects the low or high half of each narrow input, and the
++// result always fills 128 bits (8H/4S/2D).
+ //
+ // Also mirrors the narrowing-high subset:
+ //   ADDHN/SUBHN/RADDHN/RSUBHN — add/sub the two wide-lane sources, then take
+@@ -10195,57 +10246,11 @@ void HeavyOptimizerFrontend::AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArg
+     FpRegister xm = AllocTempSimdReg();
+     builder_.GenGetSimd<16>(xn.machine_reg(), vn_off_as);
+     builder_.GenGetSimd<16>(xm.machine_reg(), vm_off_as);
+-    // Q=1 selects the upper 64 of the *narrow* sources; the W-forms' Vn is
+-    // already wide, so only shift it for the L-forms.
+-    if (args.q) {
+-      if (!n_is_wide) {
+-        GenRaw<x86_64::PsrldqXRegImm>(xn.machine_reg(), int8_t{8});
+-      }
+-      GenRaw<x86_64::PsrldqXRegImm>(xm.machine_reg(), int8_t{8});
+-    }
+-    // Widen Vn (skip for W-forms — Vn is already a wide-lane vector).
+-    if (!n_is_wide) {
+-      switch (args.size) {
+-        case 0b00:
+-          if (addsub_signed)
+-            GenRaw<x86_64::PmovsxbwXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-          else
+-            GenRaw<x86_64::PmovzxbwXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-          break;
+-        case 0b01:
+-          if (addsub_signed)
+-            GenRaw<x86_64::PmovsxwdXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-          else
+-            GenRaw<x86_64::PmovzxwdXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-          break;
+-        case 0b10:
+-          if (addsub_signed)
+-            GenRaw<x86_64::PmovsxdqXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-          else
+-            GenRaw<x86_64::PmovzxdqXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-          break;
+-      }
+-    }
+-    // Widen Vm (always narrow).
+-    switch (args.size) {
+-      case 0b00:
+-        if (addsub_signed)
+-          GenRaw<x86_64::PmovsxbwXRegXReg>(xm.machine_reg(), xm.machine_reg());
+-        else
+-          GenRaw<x86_64::PmovzxbwXRegXReg>(xm.machine_reg(), xm.machine_reg());
+-        break;
+-      case 0b01:
+-        if (addsub_signed)
+-          GenRaw<x86_64::PmovsxwdXRegXReg>(xm.machine_reg(), xm.machine_reg());
+-        else
+-          GenRaw<x86_64::PmovzxwdXRegXReg>(xm.machine_reg(), xm.machine_reg());
+-        break;
+-      case 0b10:
+-        if (addsub_signed)
+-          GenRaw<x86_64::PmovsxdqXRegXReg>(xm.machine_reg(), xm.machine_reg());
+-        else
+-          GenRaw<x86_64::PmovzxdqXRegXReg>(xm.machine_reg(), xm.machine_reg());
+-        break;
++    // The W forms already hold a full-width first operand.
++    if (n_is_wide) {
++      WidenIntegerLanes({xm}, args.size, args.q, addsub_signed);
++    } else {
++      WidenIntegerLanes({xn, xm}, args.size, args.q, addsub_signed);
+     }
+     // xn = Vn +/- Vm at the wide lane width.
+     switch (args.size) {
+@@ -14437,40 +14442,20 @@ void HeavyOptimizerFrontend::AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArg
+           (args.opcode == Decoder::AdvSimdShiftImmOpcode::kSshll);
+       FpRegister xn = AllocTempSimdReg();
+       builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+-      if (args.q) {
+-        // Bring Vn[127:64] into the low 64 so PMOVSX/PMOVZX widens it.
+-        GenRaw<x86_64::PsrldqXRegImm>(xn.machine_reg(), int8_t{8});
+-      }
+-      uint8_t shift_imm;
+-      if (immh & 0b0100) {  // 2S -> 2D
+-        shift_imm = static_cast<uint8_t>(immh_immb - 32);
+-        if (is_signed) {
+-          GenRaw<x86_64::PmovsxdqXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-        } else {
+-          GenRaw<x86_64::PmovzxdqXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-        }
+-        if (shift_imm != 0) {
+-          GenRaw<x86_64::PsllqXRegImm>(xn.machine_reg(), static_cast<int8_t>(shift_imm));
+-        }
+-      } else if (immh & 0b0010) {  // 4H -> 4S
+-        shift_imm = static_cast<uint8_t>(immh_immb - 16);
+-        if (is_signed) {
+-          GenRaw<x86_64::PmovsxwdXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-        } else {
+-          GenRaw<x86_64::PmovzxwdXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-        }
+-        if (shift_imm != 0) {
+-          GenRaw<x86_64::PslldXRegImm>(xn.machine_reg(), static_cast<int8_t>(shift_imm));
+-        }
+-      } else {  // immh & 0b0001: 8B -> 8H
+-        shift_imm = static_cast<uint8_t>(immh_immb - 8);
+-        if (is_signed) {
+-          GenRaw<x86_64::PmovsxbwXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-        } else {
+-          GenRaw<x86_64::PmovzxbwXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-        }
+-        if (shift_imm != 0) {
+-          GenRaw<x86_64::PsllwXRegImm>(xn.machine_reg(), static_cast<int8_t>(shift_imm));
++      const uint8_t size = (immh & 4) ? 2 : (immh & 2) ? 1 : 0;
++      WidenIntegerLanes({xn}, size, args.q, is_signed);
++      const int8_t shift = static_cast<int8_t>(immh_immb - (8 << size));
++      if (shift != 0) {
++        switch (size) {
++          case 0:
++            GenRaw<x86_64::PsllwXRegImm>(xn.machine_reg(), shift);
++            break;
++          case 1:
++            GenRaw<x86_64::PslldXRegImm>(xn.machine_reg(), shift);
++            break;
++          case 2:
++            GenRaw<x86_64::PsllqXRegImm>(xn.machine_reg(), shift);
++            break;
+         }
+       }
+       SetVRegFull(args.rd, xn, /*q=*/true);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index 1df3eef..2ea8abd 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -1067,6 +1067,11 @@ class HeavyOptimizerFrontend {
+     SetVRegFull(rd, lo, q);
+   }
+ 
++  void WidenIntegerLanes(std::initializer_list<FpRegister> regs,
++                         uint8_t size,
++                         bool high,
++                         bool is_signed);
++
+   // Allocate a freshly-zeroed XMM. PXOR is dependency-breaking (zeroes
+   // regardless of prior contents), but its operand is use_def, so a PseudoDefReg
+   // first gives the vreg a lifetime for the data-flow analysis (mirrors the
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 57b6406..7b0d25a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -18522,6 +18522,29 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SsubwVec4S) {
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0x7FFF800100008000ULL);
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, UnsignedHighHalfAliases) {
++  // Test Rd == Rm, Rd == Rn and an in-place shift. Poison the unused low halves.
++  static const uint32_t code[] = {
++      UaddlVec(0, true, 2, 1, 2),
++      UsubwVec(1, true, 3, 3, 4),
++      UshllVec(true, 4, 7, 5, 5),
++  };
++  SetV128(&state_, 1, ~uint64_t{0}, 0x007f80ff007f80ffULL);
++  SetV128(&state_, 2, 0, 0xff808001ff808001ULL);
++  SetV128(&state_, 3, 0x0000000100000000ULL, 0x00020000ffffffffULL);
++  SetV128(&state_, 4, ~uint64_t{0}, 0xffff000180000001ULL);
++  SetV128(&state_, 5, ~uint64_t{0}, 0xffffffff80000000ULL);
++  bool ok = false;
++  RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(VLo64(&state_, 2), 0x00ff00ff01000100ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 2), 0x00ff00ff01000100ULL);
++  EXPECT_EQ(VLo64(&state_, 3), 0xffff8001ffffffffULL);
++  EXPECT_EQ(VUpperHi64(&state_, 3), 0x00010001fffffffeULL);
++  EXPECT_EQ(VLo64(&state_, 5), uint64_t{0x80000000} << 7);
++  EXPECT_EQ(VUpperHi64(&state_, 5), uint64_t{0xffffffff} << 7);
++}
++
+ // UADDW2 .4S: Vn full .4S + ZeroExtend(upper Vm.8H) (Q=1).
+ TEST_F(Arm64HeavyOptimizerFrontendTest, Uaddw2Vec4S) {
+   static const uint32_t code[] = {UaddwVec(0b01, /*q=*/true, 0, 1, 2)};
+@@ -19621,6 +19644,19 @@ std::array<int, kOpcodes> CountHostInsns(std::initializer_list<uint32_t> code,
+   return counts;
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, UnsignedHighHalfUsesOneUnpackPerSource) {
++  constexpr MachineOpcode kOps[] = {kMachineOpPunpckhbwXRegXReg,
++                                    kMachineOpPunpckhwdXRegXReg,
++                                    kMachineOpPunpckhdqXRegXReg,
++                                    kMachineOpPsrldqXRegImm};
++  using Counts = std::array<int, 4>;
++  EXPECT_EQ(CountHostInsns({UaddlVec(0, true, 2, 1, 2)}, kOps), (Counts{2, 0, 0, 0}));
++  EXPECT_EQ(CountHostInsns({UsubwVec(1, true, 3, 3, 4)}, kOps), (Counts{0, 1, 0, 0}));
++  EXPECT_EQ(CountHostInsns({UshllVec(true, 4, 7, 5, 5)}, kOps), (Counts{0, 0, 1, 0}));
++  EXPECT_EQ(CountHostInsns({SaddlVec(0, true, 0, 1, 2)}, kOps), (Counts{0, 0, 0, 2}));
++  EXPECT_EQ(CountHostInsns({UaddlVec(0, false, 0, 1, 2)}, kOps), (Counts{}));
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, AesRoundIsOneHostInsn) {
+   if (!host_platform::kHasAES) GTEST_SKIP() << "Host has no AES-NI";
+   constexpr uint32_t aese = 0x4E284820, aesmc = 0x4E286800;  // v0, v1; v0, v0
