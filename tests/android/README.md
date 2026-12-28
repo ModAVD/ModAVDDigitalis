@@ -153,7 +153,7 @@ host mock loop just 13s. Expanding all 2,920 remaining scalar and 1,493
 direct source candidates in a single large C++ unit is not a reasonable
 compile-time plan. This PR selects the following 13 smaller library tables
 (including two verified zero-normal-candidate tables); large EGL/GLES/Vulkan
-tables remain explicitly pending for subsequent groups. The CI generator
+tables were held for the subsequent graphics group below. The CI generator
 reads the actual already-prepared source tree, checks *every* selected
 candidate against that tree and splits ordinary/direct sources in sorted
 chunks of at most 64 cases per translation unit. No test-generated target
@@ -229,7 +229,7 @@ chunk completeness and separate raw receipt/negative control.
 和安装后的测试包装，借无真实业务作用的本地测试 DSO 的可观测封送函数
 和目标回执区别直接/普通路，包括不同签名、显式目标、浮点、覆盖、
 独立单表和目标缺失；不读私有状态、不重算规则冒充结果。
-各测试均为 CI 夹具，大图形库仍明确待测；两个 ANativeWindow_lock 链式和七个回调的独立夹具见下节。上次 604 项 component 32m36s，本组已按
+各测试均为 CI 夹具；大图形库和两个 ANativeWindow_lock 链式、七个回调的独立夹具见以下各节，均须完整 CI 值回执。上次 604 项 component 32m36s，本组已按
 64例拆编译单元，估33–39分钟，最终用真实CI时间核对。
 
 ### Batch 7: independent custom callback and window-chain host receipts
@@ -270,3 +270,59 @@ remain pending until dedicated value fixtures actually pass.
 
 
 The integrated plan combines the library group and the separate nine custom keys: required=16223, declared checked=3653, pending=12570. These are exact set-union/partition counts, not measured success until the corresponding full CI has passed.
+
+## Remaining ordinary graphics forwarding tables (stacked batch 7)
+
+This draft is stacked on the exact combined #68 head 079b157d (which also
+contains #65); both prerequisite PRs must enter main before this draft's
+complete hosted CI is approved.
+
+| Library | Ordinary scalar/pointer | Same-signature generated direct |
+|---|---:|---:|
+| libEGL | 108 | 11 |
+| libvulkan | 135 | 61 |
+| libGLESv1_CM | 277 | 203 |
+| libGLESv2 | 842 | 566 |
+| libGLESv3 | 842 | 566 |
+| Total | 2,204 | 1,407 |
+
+These are all the previously inventoried ordinary normal candidates in the
+five remaining libraries, from the exact per-name registered scalar
+expressions in their prepared source tables. Chained overrides, explicit
+targets, handwritten wrappers, dynamic proc-address routes, JNI, callback
+pointers and aggregates do not become measured with this change.
+
+The prior #65 component actually completed in 25m02s (Soong build 7m09s,
+1,415 selected tests, scalar loop 44s). To bound compile growth without
+duplicating giant test bodies, graphics cases are sorted/grouped by the
+exact library, typed parameters/return, kind, registered expression and
+direct peer expression. Within each bounded 64-case translation unit,
+identical signatures share the same ordinary typed fake-target/test body.
+The noinline body uses exactly the previous two-vector argument/return,
+register/stack placement and direct-adaptor oracle; there is still a
+distinct named GTest invocation and distinct expected/actual raw pair per
+symbol in its own host process. The expected count of generated normal
+graphics TUs is 35 and direct TUs 22; the source dry inventory has 614
+ordinary typed/library signature groups and 171 direct groups (some cross
+a chunk boundary, so about 644 and 191 compiled helper bodies). This is
+much smaller than emitting 3,611 independent full bodies and preserves
+the existing bounded legacy sources, real Builder cases and custom mocks.
+With the observed 25-minute parent component and roughly 835 additional heavy bodies, estimate 32–39 minutes (not measured). Actual full hosted CI will report generated helper counts, component build
+duration and per-name values; if a job exceeds 40 minutes, partition its
+build as prescribed rather than silently dropping keys.
+
+Registry transition from the exact stacked parents: 2,204 known pending
+ordinary keys moved to the selected plan, 1,407 separately named direct
+scenarios added. Exact named counts are selected scalar/direct/activity/
+builder 5,026, combined declared checked 7,264, pending 10,366, denominator
+17,630, scenario keys 1,646. Nine separate window/callback keys remain
+included. No function is measured merely because it shares another
+function's signature, or because it resolves; the raw receipt parser and
+summary still require both actual vectors for every name (5,026 scalar
+runner cases), every negative control and all earlier gates.
+
+Only the actual prepared source registration supplies each selected
+expression. No product, device library, graphics service or real external
+application is modified or called by these ordinary ABI fake-target tests.
+The remaining non-scalar/custom/dynamic and actual graphics operation
+semantics are still unmeasured.

@@ -290,6 +290,62 @@ class CoveragePolicy(unittest.TestCase):
         with self.assertRaises(ValueError):
             fixture_chunks(rows, limit=0)
 
+    def test_graphics_source_shares_only_exact_library_signatures_and_keeps_each_key(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import (GRAPHICS_LIBS, graphics_fixture_chunks, shared_graphics_source,
+                                signature_group, graphics_library)
+        self.assertEqual(set(GRAPHICS_LIBS), {"libEGL", "libvulkan", "libGLESv1_CM", "libGLESv2", "libGLESv3"})
+
+        def row(lib, name, args, result="void", kind=None):
+            expr = f"GetTrampolineFunc<auto({', '.join(args)}) -> {result}>()"
+            prefix = "mock:direct:" if kind == "direct" else "forward:"
+            item = {"entry": prefix + lib + ":" + name, "test": lib + "_" + name,
+                    "args": args, "result": result, "expression": expr}
+            if kind:
+                item.update(kind=kind, peer_expression=expr)
+            return item
+
+        # Artificial named examples exercising the grouping policy and generated
+        # test registrations only; the actual CI catalog derives real names.
+        first = row("libGLESv2", "First", ["uint32_t", "void*"])
+        second = row("libGLESv2", "Second", ["uint32_t", "void*"])
+        other_type = row("libGLESv2", "Signed", ["int32_t", "void*"])
+        other_lib = row("libGLESv3", "First", ["uint32_t", "void*"])
+        prior = row("libandroid", "Previous", ["uint32_t", "void*"])
+        direct_a = row("libEGL", "DirectA", ["uint32_t"], kind="direct")
+        direct_b = row("libEGL", "DirectB", ["uint32_t"], kind="direct")
+        direct_other_peer = dict(row("libEGL", "DifferentPeer", ["uint32_t"], kind="direct"),
+                                 peer_expression="GetTrampolineFunc<auto(int32_t) -> void>()")
+        self.assertIsNone(graphics_library(prior))
+        self.assertEqual(signature_group(first), signature_group(second))
+        self.assertNotEqual(signature_group(first), signature_group(other_type))
+        self.assertNotEqual(signature_group(first), signature_group(other_lib))
+        self.assertNotEqual(signature_group(direct_a), signature_group(direct_other_peer))
+        items = [other_lib, second, prior, other_type, first, direct_b, direct_a, direct_other_peer]
+        chunks = graphics_fixture_chunks(items, limit=2)
+        self.assertTrue(all(0 < len(c) <= 2 for c in chunks))
+        self.assertEqual({r["entry"] for c in chunks for r in c},
+                         {r["entry"] for r in (first, second, other_type, other_lib)})
+        self.assertEqual(sum(map(len, chunks)), 4)
+        src = shared_graphics_source([first, second, other_type, other_lib])
+        self.assertEqual(src.count("[[gnu::noinline]] void Run_"), 3)
+        self.assertEqual(src.count("TEST(DISABLED_DigitalisForwardMock, "), 4)
+        self.assertIn('Run_libGLESv2_First("forward:libGLESv2:First");', src)
+        self.assertIn('Run_libGLESv2_First("forward:libGLESv2:Second");', src)
+        self.assertIn("GetTrampolineFunc<auto(int32_t, void*) -> void>()", src)
+        self.assertEqual(src.count(r"C_FORWARD\t%s\t"), 6)  # two vectors per actual body
+        direct_chunks = graphics_fixture_chunks(items, "direct", limit=2)
+        self.assertEqual(sum(map(len, direct_chunks)), 3)
+        src = shared_graphics_source([direct_a, direct_b, direct_other_peer])
+        self.assertEqual(src.count("[[gnu::noinline]] void Run_"), 2)
+        self.assertEqual(src.count("TEST(DISABLED_DigitalisForwardMock, "), 3)
+        self.assertEqual(src.count("GenDirectVoidTrampolineAdaptor("), 4)
+        self.assertIn('Run_libEGL_DirectA("mock:direct:libEGL:DirectB");', src)
+        with self.assertRaisesRegex(ValueError, "Duplicate graphics fixture"):
+            shared_graphics_source([first, first])
+        with self.assertRaisesRegex(ValueError, "Not an ordinary graphics fixture"):
+            shared_graphics_source([prior])
+
     def test_builder_host_link_and_route_receipt_are_separate(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from forwarding import add_builder_host_link, builder_rows, parse_case
