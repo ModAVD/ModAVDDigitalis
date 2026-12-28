@@ -9,6 +9,30 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 import oracle,descriptors,check
 
 
+def system_registers(corpus,tier,by_key):
+    # Inventory only: an unidentified / privileged operand is NOT exercised
+    # merely to fill the table. Preserve each exact original encoding, guest
+    # access and actual three-mode receipt instead of implying a value pass.
+    import system
+    system_names={**{k:v.upper() for k,v in system.SYS.items()},**system.READ_MODEL,
+                  0xd53b2400:"RNDR (status only)",0xd53b2420:"RNDRRS (status only)"}
+    labels=["encoding","mnemonic","architectural_operand","Rt","decoder_lite_heavy",
+            "interpret-only","lite-translate-or-interpret","two-gear"]
+    result=["\t".join(labels)]
+    for key,mn in sorted(corpus.items()):
+        if mn not in ("mrs","msr","mrrs","msrr","sys","sysl","sysp","smstart","smstop"):continue
+        n=int(key,16);op0=(n>>19)&3;op1=(n>>16)&7;crn=(n>>12)&15;crm=(n>>8)&15;op2=(n>>5)&7
+        if mn in ("smstart","smstop"):operand=f"SVCR mask={(n>>9)&3} value={(n>>8)&1}";rt="-"
+        elif mn=="msr" and not op0 and crn==4 and (n&31)==31:
+            operand=f"PSTATE immediate op1={op1},op2={op2},imm4={crm}";rt="-"
+        else:
+            operand=system_names.get(n&~31,f"S{op0}_{op1}_C{crn}_C{crm}_{op2}")
+            rt=str(n&31)
+        rows=by_key.get(key,{})
+        result.append("\t".join((key,mn,operand,rt,"/".join("1" if flag else "0" for flag in tier.get(key,())),
+                                 *(rows.get(mode,{}).get("status","not measured") for mode in oracle.MODES))))
+    return "\n".join(result)+"\n"
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("refs",type=Path);p.add_argument("results",type=Path)
@@ -137,6 +161,7 @@ def main():
         table.append("\t".join(map(str,(key,mode,rec.get("source",rec.get("observed_positive_reference","see independent receipt")),rec.get("feature_name","unknown"),
                      rec.get("hwcap_claim","unknown"),rec.get("cpuinfo_claim","unknown"),rec["status"],rec.get("last_signal",{}).get("si_code","not reported")))))
     Path("native-defined-guest-undefined.tsv").write_text("\n".join(table)+"\n")
+    Path("system-registers.tsv").write_text(system_registers(corpus,support,by_key))
     Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\truntime receipts\n"+"\n".join(deferred)+"\n")
     if a.require_closed:
         if pending: errors.append(f"final closure: {len(pending)} original words still pending")

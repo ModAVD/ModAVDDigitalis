@@ -374,6 +374,7 @@ jobs:
             pending.tsv
             deferred.tsv
             native-defined-guest-undefined.tsv
+            system-registers.tsv
             errors.json
             tests/insn/not-yet-tested.txt
             results/

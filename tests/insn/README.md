@@ -114,6 +114,14 @@ instruction, check virtual-clock progress/frequency, and verify DC ZVA's
 advertised block including both canaries; machine-specific raw values are not
 compared across hosts. Reports are named native-, qemu-, or MODE-supplement.json.
 
+The coverage artifact includes `system-registers.tsv`, a row per original
+MRS/MSR/SYS operand (including unmeasured, immediate and double-register
+forms), with the per-word decoder/lite/heavy classification separated from
+all three actual result statuses. The table itself does not execute registers.
+Raw random bits, private authentication keys and host addresses are not
+included in that inventory. Optional matrices report bad signal metadata
+separately instead of hiding a feature-advertisement mismatch.
+
 The cache fixture rewrites one constant-return leaf on one page, across two
 pages, and from a second thread. Each mapping follows write then execute;
 no mapping is writable and executable at once. The two-gear run must show
