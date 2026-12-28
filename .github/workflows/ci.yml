@@ -345,8 +345,16 @@ jobs:
         run: python3 -I -B tests/insn/supplement.py --mode "$MODE" --category "$CATEGORY" --reference reference --root arm64-host-runner --output "$MODE-supplement.json"
       - name: Demonstrate wrong values are rejected
         if: matrix.mode == 'interpret-only'
+        env: {CATEGORY: '${{ matrix.category }}'}
         run: |
-          key=$(python3 -c 'import json; rows=json.load(open("interpret-only.json"))["rows"]; print(next(k for k in sorted(rows) if rows[k]["status"] == "passed"))')
+          if [[ "$CATEGORY" == sys-traps ]]; then
+            # This category has exception observations, not numerical passes.
+            # Deliberately corrupt only PC in the same fixed BRK as the native
+            # control. Its recorded signal-code difference must NOT hide this.
+            key=d4200000
+          else
+            key=$(python3 -c 'import json; rows=json.load(open("interpret-only.json"))["rows"]; print(next(k for k in sorted(rows) if rows[k]["status"] == "passed"))')
+          fi
           if python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
               --inventory arm64-host-runner/inventory --mode interpret-only --results unused.json \
               --only "$key" --negative wrong-value 2> negative.log; then
