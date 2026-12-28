@@ -1,1 +1,1 @@
-# key<TAB>reason; retirement requires an actual removal from previous denominator.
+# Append-only: key<TAB>retired|restored<TAB>reason; legacy key<TAB>reason means retired.

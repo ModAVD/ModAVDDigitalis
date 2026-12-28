@@ -10,14 +10,43 @@ FEATURES = {"GLDirectMem": "GlDirectMem", "HasSharedSlotsHostMemoryAllocator": "
 REQUESTED = ",".join(FEATURES)
 EXTENSIONS = {"ANDROID_EMU_read_color_buffer_dma", "ANDROID_EMU_direct_mem",
               "ANDROID_EMU_has_shared_slots_host_memory_allocator"}
+SYSTEM_SERVER_COUNT = "sys.system_server.start_count"
 PROCESSES = ("surfaceflinger", "system_server", "zygote64")
 PROC_PATTERN = r"(?:surfaceflinger|system_server|zygote64)"
 CRASH_PATTERNS = [
+    re.compile(r"\*\*\* FATAL EXCEPTION IN SYSTEM PROCESS"),
+    re.compile(r"\*\*\* WATCHDOG KILLING SYSTEM PROCESS"),
     re.compile(r"Fatal signal .*\bpid\s+\d+\s+\((?:/system/bin/)?" + PROC_PATTERN + r"\)"),
     re.compile(r"\b(?:Executable|Cmdline):\s*(?:/system/bin/)?" + PROC_PATTERN + r"\s*$"),
     re.compile(r"\bProcess:\s*" + PROC_PATTERN + r",\s*PID:"),
     re.compile(r">>>\s*(?:/system/bin/)?" + PROC_PATTERN + r"\s*<<<"),
 ]
+
+
+def restart_adbd(adb, command, record, attempts=5, pause=time.sleep):
+    """Restart adbd with "root" or "unroot". The restart it asks for, or the one
+    just after boot, can cut the connection before the answer arrives. Repeating
+    the request has no other effect, so a dropped connection is retried a few
+    times; a refusal or any other error is not."""
+    wanted = {"root": "0", "unroot": "2000"}[command]
+    for attempt in range(1, attempts + 1):
+        dropped = False
+        try:
+            reply = adb(command).strip()
+            adb("wait-for-device", timeout=240)
+            uid = adb("shell", "id", "-u").strip()
+            outcome = f"{reply}; uid {uid}"
+        except ValueError as error:
+            uid, outcome = None, str(error).strip()
+            dropped = re.search(r": closed$|device offline$|device '[^']*' not found$", outcome) is not None
+        record(f"attempt {attempt}: {outcome}\n")
+        if uid == wanted:
+            return
+        if "cannot run as root" in outcome or (uid is None and not dropped):
+            raise ValueError(f"adb {command} failed: {outcome}")
+        if attempt < attempts:
+            pause(2)
+    raise ValueError(f"adb {command} did not succeed in {attempts} attempts: {outcome}")
 
 
 def feature_lines(text):
@@ -149,6 +178,17 @@ def health_errors(health, directory, require_prior=False):
             crashes = crash_lines(path.read_text(errors="replace"))
             if crashes:
                 errors.extend(f"Platform crash ({prefix}/{phase}): {line}" for line in crashes)
+            system_path = directory / f"{prefix}-system-{phase}.txt"
+            count_path = directory / f"{prefix}-system-server-count-{phase}.txt"
+            if not system_path.is_file():
+                errors.append(f"{prefix}/{phase}: missing raw system log")
+            else:
+                errors.extend(f"Platform crash ({prefix}/{phase} system): {line}"
+                              for line in crash_lines(system_path.read_text(errors="replace")))
+            counts = segment.get("system_server_counts")
+            actual_count = count_path.read_text().strip() if count_path.is_file() else None
+            if (actual_count != "1" or not isinstance(counts, dict) or counts.get(phase) != actual_count):
+                errors.append(f"{prefix}/{phase}: system_server start count must be exactly 1; observed {actual_count!r}")
             process_path = directory / f"{prefix}-processes-{phase}.txt"
             zygote_path = directory / f"{prefix}-zygote-log-{phase}.txt"
             clock_path = directory / f"{prefix}-clock-{phase}.txt"
@@ -188,7 +228,7 @@ class PlatformGuard:
         self.directory = Path(directory)
         self.report = {"requested": REQUESTED, "feature_lines": {}, "guest_extensions": {},
                        "start": None, "end": None, "errors": [], "status": "not-reached",
-                       "process_evidence": {},
+                       "process_evidence": {}, "system_server_counts": {},
                        "prior_boots": []}
 
     def adb(self, *args):
@@ -230,6 +270,14 @@ class PlatformGuard:
         index = len(self.report["prior_boots"])
         (self.directory / f"platform-boot-{index}-crash-{phase}.txt").write_text(text, encoding="utf-8")
         errors = [f"Platform process crashed: {line}" for line in crash_lines(text)]
+        system = self.adb("logcat", "-b", "system", "-d")
+        (self.directory / f"platform-boot-{index}-system-{phase}.txt").write_text(system, encoding="utf-8")
+        errors.extend(f"Platform process crashed: {line}" for line in crash_lines(system))
+        count = self.adb("shell", "getprop", SYSTEM_SERVER_COUNT)
+        (self.directory / f"platform-boot-{index}-system-server-count-{phase}.txt").write_text(count, encoding="utf-8")
+        self.report["system_server_counts"][phase] = count.strip()
+        if count.strip() != "1":
+            errors.append(f"system_server start count must be exactly 1; observed {count.strip()!r}")
         sf = self.adb("shell", "dumpsys", "SurfaceFlinger")
         (self.directory / f"platform-boot-{index}-surfaceflinger-{phase}.txt").write_text(sf, encoding="utf-8")
         observed = guest_extensions(sf)
@@ -304,5 +352,5 @@ class PlatformGuard:
         if self.report["status"] != "passed":
             raise ValueError(f"Platform failed before planned reboot: {self.report['errors']}")
         self.report["prior_boots"].append(
-            {key: self.report[key] for key in ("start", "end", "errors", "status", "guest_extensions", "process_evidence")})
-        self.report.update(start=None, end=None, errors=[], guest_extensions={}, process_evidence={}, status="not-reached")
+            {key: self.report[key] for key in ("start", "end", "errors", "status", "guest_extensions", "process_evidence", "system_server_counts")})
+        self.report.update(start=None, end=None, errors=[], guest_extensions={}, process_evidence={}, system_server_counts={}, status="not-reached")

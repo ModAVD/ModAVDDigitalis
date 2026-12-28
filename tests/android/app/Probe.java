@@ -69,6 +69,21 @@ final class Probe {
         return sum;
     }
 
+    private static native long nativeMixedStack(int i0, float f0, short s1, double d1, byte b2, float f2, boolean z3, double d3, long l4, float f4, int i5, double d5, short s6, float f6, byte b7, double d7, boolean z8, float f8, int i9, double d9);
+    public static long cbMixedStack(int i0, float f0, short s1, double d1, byte b2, float f2, boolean z3, double d3, long l4, float f4, int i5, double d5, short s6, float f6, byte b7, double d7, boolean z8, float f8, int i9, double d9) {
+        long sum = i0 + 17L*(long)(f0*4) +
+                   2L*s1 + 18L*(long)(d1*4) +
+                   3L*b2 + 19L*(long)(f2*4) +
+                   4L*(z3 ? 1 : 0) + 20L*(long)(d3*4) +
+                   5L*l4 + 21L*(long)(f4*4) +
+                   6L*i5 + 22L*(long)(d5*4) +
+                   7L*s6 + 23L*(long)(f6*4) +
+                   8L*b7 + 24L*(long)(d7*4) +
+                   9L*(z8 ? 1 : 0) + 25L*(long)(f8*4) +
+                   10L*i9 + 26L*(long)(d9*4);
+        record(Long.toString(sum));
+        return sum;
+    }
     private static native long registeredCalc(long x);
     private static native String nativeAttach();
     public static int cbAttach(int x) { record(Integer.toString(x)); return x + 7; }
@@ -85,7 +100,9 @@ final class Probe {
         hits = 0;
         seen = "";
         switch (name) {
-            case "boolean": return result(Boolean.toString(nativeBoolean(true)));
+            case "boolean":
+                String first = result(Boolean.toString(nativeBoolean(true)));
+                return first + ";" + result(Boolean.toString(nativeBoolean(false)));
             case "byte": return result(Byte.toString(nativeByte((byte)-101)));
             case "char": return result(Integer.toHexString(nativeChar((char)0x9abc)));
             case "short": return result(Short.toString(nativeShort((short)-30000)));
@@ -100,7 +117,11 @@ final class Probe {
                 nativeVoid(0x12345678);
                 return result("void");
             case "stack-args":
-                return result(Long.toString(nativeStack(101L, 1.25, 201L, 2.50, 301L, 3.75, 401L, 5.00, 501L, 6.25, 601L, 7.50, 701L, 8.75, 801L, 10.00, 901L, 11.25, 1001L, 12.50)));
+                String wide = result(Long.toString(nativeStack(101L, 1.25, 201L, 2.50, 301L, 3.75, 401L, 5.00, 501L, 6.25, 601L, 7.50, 701L, 8.75, 801L, 10.00, 901L, 11.25, 1001L, 12.50)));
+                hits = 0;
+                seen = "";
+                String mixed = result(Long.toString(nativeMixedStack(101, 1.25f, (short)-202, -2.50, (byte)103, 3.75f, true, -5.00, 105L, 6.25f, -106, -7.50, (short)107, 8.75f, (byte)-108, -10.00, false, 11.25f, -110, -12.50)));
+                return wide + ";" + mixed;
             case "register-natives":
                 return Long.toHexString(registeredCalc(0x1020304050607080L));
             case "attach":
