@@ -63,6 +63,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0090-lite-fma-operands`](0090-lite-fma-operands.patch) | 轻量转译器直接读取单精度向量乘加的操作数，保留特殊值和舍入检查。 | Fold operand loads into single-precision vector FMAs and broadcasts while preserving exceptional-result checks. |
 | [`0091-share-byte-multipliers`](0091-share-byte-multipliers.patch) | 相邻字节乘法共用扩宽后的乘数，临时乘积被覆盖时可跨寄存器合并求和。 | Reuse widened byte multipliers and fuse pairwise sums into a different register when the product is overwritten. |
 | [`0108-unsigned-high-lanes`](0108-unsigned-high-lanes.patch) | 加快 ARM64 无符号向量高半区的扩宽加减和左移。 | Unpack the high lanes directly for unsigned ARM64 widening adds, subtracts and shifts. |
+| [`0109-packed-rounded-averages`](0109-packed-rounded-averages.patch) | 用单条打包平均指令计算 ARM64 无符号字节和半字的向上舍入平均值。 | Use packed averages for ARM64 unsigned rounding halving adds on byte and halfword lanes. |
 
 ## 内存访问和屏障 / Memory access and barriers
 
