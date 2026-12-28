@@ -4,7 +4,8 @@
 
 The fake targets are compiled into the host test library, never the component.
 They record arguments, count invocations and return exact independent values.
-This covers only stock GetTrampolineFunc rows with normal host-symbol lookup;
+This covers stock GetTrampolineFunc rows with normal host-symbol lookup and
+four independently named synthetic scalar ABI signatures;
 custom thunks, chained overrides, callbacks, JNIEnv and returned structs stay
 in the real pending inventory until dedicated cases measure them.
 """
@@ -25,12 +26,57 @@ LIBS = ("libc", "libm", "libandroid")
 WIDTH = {"int8_t": 8, "uint8_t": 8, "uint16_t": 16, "int32_t": 32,
          "uint32_t": 32, "int64_t": 64, "uint64_t": 64, "size_t": 64}
 SIMPLE = set(WIDTH) | {"void*", "float", "double"}
+# Synthetic ABI cases add types without silently widening the pinned symbol catalog.
+WIDTH.update({"int16_t": 16, "bool": 8})
 SUITE = "DISABLED_DigitalisForwardMock"
 PATTERN = re.compile(r'^\s*\{"([A-Za-z0-9_]+)",\s*(GetTrampolineFunc<auto\(([^()]*)\)\s*->\s*([^<>]+)>\(\)),\s*reinterpret_cast<void\*>\(NULL\)\s*\},', re.M)
 
 
 def selected():
     return names((HERE / "selected.txt").read_text(), "mock-selected")
+
+
+def abi_rows():
+    # The pinned three-library stock catalog has no double or spilled scalar
+    # signatures. These synthetic calls exercise the same actual trampoline
+    # template without claiming any additional exported function coverage.
+    mixed = [t for _ in range(8) for t in ("int64_t", "double")]
+    mixed += ["int8_t", "float", "uint8_t", "double", "int16_t", "uint16_t",
+              "bool", "int32_t", "float", "void*"]
+    specs = (
+        ("double-scalar", ("double", "float", "uint32_t", "double", "void*"), "double"),
+        ("stack-integers", ("int64_t",)*8 + ("uint64_t", "void*", "int32_t"), "uint64_t"),
+        ("stack-floats", ("double", "float")*4 + ("double", "float", "double"), "double"),
+        ("stack-mixed-narrow", mixed, "int16_t"),
+    )
+    result = {}
+    for case, args, ret in specs:
+        key = f"mock:abi:{case}"
+        result[key] = {"entry": key, "test": "abi_" + case.replace("-", "_"),
+                       "expression": f"GetTrampolineFunc<auto({', '.join(args)}) -> {ret}>()",
+                       "args": list(args), "result": ret}
+    return result
+
+
+def argument_locations(args):
+    # Independent AAPCS64 oracle for scalar/pointer arguments no larger than
+    # eight bytes: there are separate x0-x7 and v0-v7 pools. On exhaustion use
+    # successive 8-byte stack slots, in the original parameter order. Do not
+    # consult the implementation's CallingConventions or GuestParamsValues.
+    gp = fp = stack = 0
+    for typ in args:
+        if typ in {"float", "double"}:
+            if fp < 8:
+                yield "v", fp
+                fp += 1
+                continue
+        else:
+            if gp < 8:
+                yield "x", gp
+                gp += 1
+                continue
+        yield "stack", stack
+        stack += 1
 
 
 def catalog(api):
@@ -47,18 +93,21 @@ def catalog(api):
             result = result.strip()
             if set(params) - SIMPLE or result not in (SIMPLE | {"void"}):
                 continue
-            if len([p for p in params if p in {"float", "double"}]) > 8 or len([p for p in params if p not in {"float", "double"}]) > 8:
-                continue  # explicit stack ABI cases are a distinct generator
+            if len(params) > 32:
+                continue  # larger signatures require a separately sized fixture
             key = f"forward:{lib}:{sym}"
             if key in found:
                 raise ValueError(f"duplicate mock key {key}")
             found[key] = {"entry": key, "test": f"{lib}_{sym}", "expression": expression,
                           "args": params, "result": result}
+    found.update(abi_rows())
     return found
 
 
 def value(typ, index, vector, result=False):
     """Return typed host literal and independent architectural bit pattern."""
+    if typ == "bool":
+        return ("true", "1ULL") if vector else ("false", "0ULL")
     if typ == "void*":
         literal = "static_cast<void*>(nullptr)" if not vector else f"static_cast<void*>(&slots[{index}])"
         return literal, f"ToGuestAddr({literal})" if result else f"Encode({literal})"
@@ -93,12 +142,13 @@ HEADER = r'''
 #include "berberis/guest_state/guest_state.h"
 namespace berberis {
 namespace {
-uint64_t slots[16]{};
+uint64_t slots[64]{};
 std::vector<uint64_t> observed;
 uint64_t calls;
 int vector_id;
 template <typename T> uint64_t Encode(T v) {
   if constexpr (std::is_pointer_v<T>) return reinterpret_cast<uintptr_t>(v);
+  else if constexpr (std::is_same_v<T, bool>) return v ? 1 : 0;
   else if constexpr (std::is_same_v<T, float>) return std::bit_cast<uint32_t>(v);
   else if constexpr (std::is_same_v<T, double>) return std::bit_cast<uint64_t>(v);
   else return static_cast<std::make_unsigned_t<T>>(v);
@@ -115,42 +165,47 @@ def source_for(row):
     args, ret = row["args"], row["result"]
     name = row["test"]
     params = ", ".join(f"{typ} a{i}" for i, typ in enumerate(args))
+    return_index = 40 if len(args) > 12 else 12
     body = [f"{ret} Fake_{name}({params}) {{",
             "  ++calls;",
             "  observed = {" + ", ".join(f"Encode(a{i})" for i in range(len(args))) + "};"]
     if ret != "void":
-        r0, _ = value(ret, 12, 0, True)
-        r1, _ = value(ret, 12, 1, True)
+        r0, _ = value(ret, return_index, 0, True)
+        r1, _ = value(ret, return_index, 1, True)
         body.append(f"  return vector_id ? {r1} : {r0};")
     body += ["}", f"TEST({SUITE}, {name}) {{"]
     for vector in (0, 1):
         body += ["  {", "    ProcessState state{};",
+                 "    alignas(16) uint64_t stack[32]{};",
+                 "    for (auto& slot : stack) slot = 0x1122334455667788ULL;",
+                 "    state.cpu.sp = ToGuestAddr(stack);",
                  "    for (unsigned r = 0; r < 8; ++r) {",
                  "      state.cpu.x[r] = 0xddaabbcc98765432ULL;",
                  "      state.cpu.v[r] = static_cast<__uint128_t>(0xabcdef0123456789ULL);",
                  "    }",
                  f"    vector_id = {vector}; calls = 0; observed.clear();"]
         expected = ["1ULL"]
-        gp = fp = 0
-        for i, typ in enumerate(args):
+        for i, (typ, (location, offset)) in enumerate(zip(args, argument_locations(args))):
             literal, bits = value(typ, i, vector)
             expected.append(bits)
-            if typ in {"float", "double"}:
-                body.append(f"    state.cpu.v[{fp}] = static_cast<__uint128_t>({bits});")
-                fp += 1
+            raw = f"ToGuestAddr({literal})" if typ == "void*" else bits
+            # Poison unused high bits of narrow register and stack arguments.
+            width = 32 if typ == "float" else WIDTH.get(typ, 64)
+            if width < 64:
+                raw = f"({raw} | (0xddaabbcc98765432ULL & ~0x{(1 << width)-1:x}ULL))"
+            if location == "v":
+                body.append(f"    state.cpu.v[{offset}] = static_cast<__uint128_t>({raw})"
+                            " | (static_cast<__uint128_t>(0xabcdef0123456789ULL) << 64);")
+            elif location == "x":
+                body.append(f"    state.cpu.x[{offset}] = {raw};")
             else:
-                raw = f"ToGuestAddr({literal})" if typ == "void*" else bits
-                # Preserve poison in unused high bits for narrow arguments.
-                if typ in WIDTH and WIDTH[typ] < 64:
-                    raw = f"({bits} | (0xddaabbcc98765432ULL & ~0x{(1 << WIDTH[typ])-1:x}ULL))"
-                body.append(f"    state.cpu.x[{gp}] = {raw};")
-                gp += 1
+                body.append(f"    stack[{offset}] = {raw};")
         body += [f"    const auto trampoline = {row['expression']};",
                  f"    trampoline(std::bit_cast<void*>(&Fake_{name}), &state);",
                  "    std::vector<uint64_t> actual{calls};",
                  "    actual.insert(actual.end(), observed.begin(), observed.end());"]
         if ret != "void":
-            _, bits = value(ret, 12, vector, True)
+            _, bits = value(ret, return_index, vector, True)
             expected.append(bits)
             if ret == "float":
                 body.append("    actual.push_back(static_cast<uint32_t>(state.cpu.v[0]));")

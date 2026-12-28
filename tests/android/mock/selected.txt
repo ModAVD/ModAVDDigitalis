@@ -475,3 +475,7 @@ forward:libc:strlen
 forward:libc:time
 forward:libm:expf
 forward:libm:powf
+mock:abi:double-scalar
+mock:abi:stack-floats
+mock:abi:stack-integers
+mock:abi:stack-mixed-narrow

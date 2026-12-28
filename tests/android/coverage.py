@@ -248,6 +248,47 @@ def retirement_errors(required, journal, before_required, before_journal):
             required & active,
             history_errors)
 
+# Returning a still-supported checked key to pending is not retirement.
+# Each separate regression needs its own real hosted CI evidence and reason.
+CI_RUN = re.compile(r"https://github\.com/[A-Za-z0-9-]+/ModAVDDigitalis/actions/runs/[1-9][0-9]*(?:/job/[1-9][0-9]*)?")
+
+
+def returned_rows(lines, source):
+    events, seen = [], set()
+    for line in lines.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) != 3:
+            raise ValueError(f"{source}: expected key, reason and GitHub CI run URL")
+        key, reason, url = cols
+        if not re.fullmatch(r"[^\s]+", key) or not reason.strip() or not CI_RUN.fullmatch(url):
+            raise ValueError(f"{source}: invalid return-to-pending event")
+        if (key, url) in seen:
+            raise ValueError(f"{source}: repeated evidence for {key}")
+        seen.add((key, url))
+        events.append((key, reason, url))
+    return tuple(events)
+
+
+def return_errors(required, pending, declared, done, journal, before_checked, before_journal):
+    # Don't authorize a missing receipt by recording a reason alone: explicitly
+    # move an actual formerly checked key into pending, and out of the
+    # measurement plan. Declared or still measured keys cannot be waived.
+    expected = (before_checked & pending & required) - declared - done
+    history = set()
+    if journal[:len(before_journal)] != before_journal:
+        history.update(key for key, _, _ in before_journal)
+    new = journal[len(before_journal):]
+    actual = {key for key, _, _ in new}
+    invented = actual - expected
+    if len(actual) != len(new):
+        invented.update(actual)
+    missing = expected - actual
+    approved = (expected & actual) - invented if not history else set()
+    return approved, missing, invented, history
+
+
 def base_sets(base):
     paths = [HERE.relative_to(REPO).as_posix() + "/" + f for f in
              ("not-yet-tested.txt", "checked.txt", "device-scenarios.txt")]
@@ -255,7 +296,7 @@ def base_sets(base):
         # Weekly/menu runs have no PR base. Pull/queue/push use explicit base SHA.
         if os.environ.get("GITHUB_EVENT_NAME") in {"pull_request", "merge_group", "push"}:
             raise ValueError("PR/queue/push has no coverage baseline")
-        return set(), set(), set(), ()
+        return set(), set(), set(), (), ()
     if not re.fullmatch(r"[a-f0-9]{40}", base):
         raise ValueError("Invalid base SHA")
     old = set(subprocess.check_output(
@@ -263,7 +304,7 @@ def base_sets(base):
         cwd=REPO, text=True).splitlines())
     if not old:
         # First PR introducing this lane.
-        return set(), set(), set(), ()
+        return set(), set(), set(), (), ()
     if old != set(paths):
         raise ValueError("Incomplete Android coverage baseline")
     retire_path = HERE.relative_to(REPO).as_posix() + "/retired.tsv"
@@ -274,13 +315,38 @@ def base_sets(base):
         retire_path) if prior.strip() else ()
     sets = tuple(names(subprocess.check_output(
         ["git", "show", f"{base}:{p}"], cwd=REPO, text=True), p) for p in paths)
-    return (*sets, retired)
+    return_path = HERE.relative_to(REPO).as_posix() + "/returned.tsv"
+    prior = subprocess.check_output(["git", "ls-tree", "--name-only", base, "--", return_path],
+                                    cwd=REPO, text=True)
+    returned = returned_rows(subprocess.check_output(
+        ["git", "show", f"{base}:{return_path}"], cwd=REPO, text=True),
+        return_path) if prior.strip() else ()
+    return (*sets, retired, returned)
 
 
-def monotonic(pending, done, scenarios, before_pending, before_checked, before_scenarios):
-    return (before_checked - done,
-            (pending - before_pending) & (before_pending | before_checked),
+def monotonic(pending, done, scenarios, before_pending, before_checked, before_scenarios,
+              authorized_returns=frozenset()):
+    return (before_checked - done - authorized_returns,
+            ((pending - before_pending) & (before_pending | before_checked)) - authorized_returns,
             before_scenarios - scenarios)
+
+
+def measured_counts(done):
+    # These buckets are disjoint, and the total is still the exact named-key
+    # denominator. Resolution is not proof of calling the function.
+    sys.path.insert(0, str(HERE / "mock"))
+    from forwarding import selected as mock_selected
+    resolver = {k for k in done if k.startswith("resolve:")}
+    mocks = done & mock_selected()
+    upstream = {k for k in done if k.startswith("upstream-case:") or k in {
+        "app:upstream-jni-tests", "app:ndk-tests-apk", "program:ndk-program-tests-dynamic"}}
+    boot = done & {"boot:android17-x86_64", "program:arm64-numeric"}
+    app = {k for k in done - upstream if k.startswith(("app:", "bridge:", "jni:", "gfx:"))}
+    return {
+        "resolver-only": len(resolver), "mock-abi": len(mocks), "upstream": len(upstream),
+        "app-scenarios": len(app), "boot-program": len(boot),
+        "other": len(done - resolver - mocks - upstream - app - boot),
+    }
 
 
 def same_value(left, right):
@@ -476,12 +542,19 @@ def main():
     done, measurement_errors, results = collect_receipts(args.receipts, args.image_mode, declared, args.corrupt_entry)
     for error in measurement_errors: print(error, file=sys.stderr)
     scenarios = names((HERE / "device-scenarios.txt").read_text(), "device scenarios")
-    before_pending, before_checked, before_scenarios, before_retired = base_sets(args.base)
+    before_pending, before_checked, before_scenarios, before_retired, before_returned = base_sets(args.base)
     retired = retirement_rows((HERE / "retired.tsv").read_text(), "retired")
+    returned = returned_rows((HERE / "returned.tsv").read_text(), "returned")
+    if args.base and args.base != "0"*40:
+        returns = return_errors(required, pending, declared, done, returned, before_checked, before_returned)
+    else:
+        # Weekly/menu runs have no transition to compare; the append-only
+        # records were checked when entering main. All normal gates still run.
+        returns = (set(), set(), set(), set())
     omitted = required - pending - done
     stale = (pending & done) | ((done | pending) - required)
     regression, reopened, missing_scenarios = monotonic(
-        pending, done, scenarios, before_pending, before_checked, before_scenarios)
+        pending, done, scenarios, before_pending, before_checked, before_scenarios, returns[0])
     if args.base and args.base != "0"*40:
         retirement = retirement_errors(required, retired, before_pending | before_checked, before_retired)
     else:
@@ -496,6 +569,10 @@ def main():
             for item in sorted(required)))
 
     print(f"required={len(required)} value-checked={len(done)} explicitly pending={len(pending)}")
+    counts = measured_counts(done)
+    print("checked by method: " + " ".join(f"{key}={value}" for key, value in counts.items()))
+    print(f"returned-to-pending={len(returns[0])} historical-return-events={len(returned)} "
+          f"previously-returned-still-pending={len(pending & {key for key, _, _ in returned})}")
     errors = (("Unaccounted", omitted), ("Stale/unknown", stale),
               ("Previously checked but not checked now", regression),
               ("Reopened checked item", reopened), ("Deleted device scenario", missing_scenarios),
@@ -504,7 +581,10 @@ def main():
               ("Restored without restoration event", retirement[1]),
               ("Lifecycle event lacks actual baseline transition", retirement[2]),
               ("Retired but still in denominator", retirement[3]),
-              ("Changed or deleted past lifecycle event", retirement[4]))
+              ("Changed or deleted past lifecycle event", retirement[4]),
+              ("Returned without new CI evidence", returns[1]),
+              ("Return event lacks actual checked-to-pending transition", returns[2]),
+              ("Changed or deleted past return event", returns[3]))
     for title, diff in errors:
         for item in sorted(diff):
             print(f"{title}: {item}", file=sys.stderr)

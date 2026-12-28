@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import tempfile
 from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts, measurement_error, verify_negative_controls
+from coverage import returned_rows, return_errors, measured_counts
 from platform_health import (FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors,
                              process_identity, PlatformGuard, ProcessIdentityError, restart_adbd, SYSTEM_SERVER_COUNT)
 
@@ -98,6 +99,55 @@ class CoveragePolicy(unittest.TestCase):
         errs = monotonic(older_pending | checked, set(), set(),
                          older_pending, checked, set())
         self.assertEqual(errs[:2], (checked, checked))
+
+    def test_explicit_return_with_evidence_only_for_actual_transition(self):
+        key = "forward:libc:memcpy"
+        url = "https://github.com/ModAVD/ModAVDDigitalis/actions/runs/123/job/456"
+        row = f"{key}\tunstable value result\t{url}\n"
+        events = returned_rows(row, "fixture")
+        self.assertEqual(return_errors({key}, {key}, set(), set(), events, {key}, ()),
+                         ({key}, set(), set(), set()))
+        approved = return_errors({key}, {key}, set(), set(), events, {key}, ())[0]
+        self.assertEqual(monotonic({key}, set(), set(), set(), {key}, set(), approved),
+                         (set(), set(), set()))
+        self.assertEqual(return_errors({key}, {key}, set(), set(), (), {key}, ())[1], {key})
+        # A returned record does not make an active or still-passing test optional.
+        for required, pending, declared, done, prior in (
+                ({key}, {key}, {key}, set(), {key}),
+                ({key}, {key}, set(), {key}, {key}),
+                ({key}, set(), set(), set(), {key}),
+                (set(), {key}, set(), set(), {key}),
+                ({key}, {key}, set(), set(), set())):
+            with self.subTest(required=required, declared=declared, done=done):
+                self.assertEqual(return_errors(required, pending, declared, done,
+                                               events, prior, ())[2], {key})
+
+    def test_return_journal_is_append_only_and_repeat_requires_new_evidence(self):
+        key = "jni:int"
+        row = f"{key}\tfirst CI problem\thttps://github.com/ModAVD/ModAVDDigitalis/actions/runs/123\n"
+        prior = returned_rows(row, "fixture")
+        next_row = f"{key}\tnew problem after recheck\thttps://github.com/ModAVD/ModAVDDigitalis/actions/runs/124\n"
+        events = returned_rows(row + next_row, "fixture")
+        self.assertFalse(any(return_errors({key}, {key}, set(), set(), prior, set(), prior)[1:]))
+        self.assertEqual(return_errors({key}, {key}, set(), set(), events, {key}, prior)[0], {key})
+        self.assertEqual(return_errors({key}, {key}, set(), set(), prior, {key}, prior)[1], {key})
+        deleted = return_errors({key}, {key}, set(), set(), (), set(), prior)
+        self.assertEqual(deleted[3], {key})
+        edited = returned_rows(row.replace("first CI problem", "changed"), "fixture")
+        self.assertEqual(return_errors({key}, {key}, set(), set(), edited, set(), prior)[3], {key})
+        for malformed in (row.replace("first CI problem", ""), row.replace("https://", "http://"),
+                          row.replace("/actions/runs/123", "/issues/123"), row + row):
+            with self.assertRaises(ValueError):
+                returned_rows(malformed, "fixture")
+
+    def test_method_counts_are_disjoint_and_actual_only(self):
+        done = {"resolve:libc:memcpy", "forward:libc:memcpy", "app:upstream-jni-tests",
+                "upstream-case:ndk:Cpp.Exception", "jni:int", "bridge:zygote-pr-hash",
+                "boot:android17-x86_64", "program:arm64-numeric", "var:libc:environ"}
+        counts = measured_counts(done)
+        self.assertEqual(counts, {"resolver-only": 1, "mock-abi": 1, "upstream": 2,
+                                  "app-scenarios": 2, "boot-program": 2, "other": 1})
+        self.assertEqual(sum(counts.values()), len(done))
 
     def test_device_scenario_cannot_disappear(self):
         self.assertEqual(monotonic(set(), set(), set(), set(), set(), {"jni:attach"})[2],
@@ -316,6 +366,25 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(actual[-1][-1], 0xc1820001)
         with self.assertRaises(ValueError):
             parse_case(log.splitlines()[0], row)
+
+    def test_scalar_stack_layout_is_independent_between_register_banks(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import argument_locations, abi_rows, source_for
+        self.assertEqual(list(argument_locations(["int64_t"]*9 + ["double", "int8_t"])),
+                         [("x", i) for i in range(8)] + [("stack", 0), ("v", 0), ("stack", 1)])
+        self.assertEqual(list(argument_locations(["double"]*9 + ["bool", "float"])),
+                         [("v", i) for i in range(8)] + [("stack", 0), ("x", 0), ("stack", 1)])
+        cases = abi_rows()
+        mixed = cases["mock:abi:stack-mixed-narrow"]
+        self.assertEqual(list(argument_locations(mixed["args"]))[16:],
+                         [("stack", i) for i in range(10)])
+        self.assertEqual(mixed["args"][16:],
+                         ["int8_t", "float", "uint8_t", "double", "int16_t", "uint16_t",
+                          "bool", "int32_t", "float", "void*"])
+        source = source_for(mixed)
+        self.assertIn("state.cpu.sp = ToGuestAddr(stack);", source)
+        self.assertIn("stack[9] = ToGuestAddr(", source)
+        self.assertIn("Fake_abi_stack_mixed_narrow", source)
 
     def test_resolve_checks_nonzero_and_actual_module(self):
         from upstream import resolve
