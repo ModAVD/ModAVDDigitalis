@@ -160,7 +160,7 @@ claim=guest_caps.claim(caps,{"word":"9ef5002d","asm":".inst 0x9ef5002d"})
 assert claim["auxv"]=="no" and claim["cpuinfo"]=="unknown"
 for enc,vname,vbits,x in (("1e624020","V1",64,0x47f0000000000000),
                           ("1e27c020","V1",32,0xbfc00000)):
-    data=sample(enc)
+    data=fp.seeds({"word":enc},54017,0x600000,False,{},oracle.LAYOUT)
     modes={val(b,"FPCR") for b in data if val(b,vname,vbits//8)==x}
     if enc=="1e624020": assert 0 in modes
     else: assert {r<<22 for r in range(4)}<=modes
