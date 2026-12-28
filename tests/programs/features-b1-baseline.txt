@@ -1,4 +1,4 @@
-# Reviewed B1 features at fc91e3ee184d168f1906824028f12c31fc4397d8; immutable initial baseline.
+# Exact reviewed B1 features at ca389ce26d22b53de58b685bfc8e59f08514eb3e.
 litmus/CoRR/dmb
 litmus/CoRR/ldar-stlr
 litmus/CoRR/ldxr-stxr
