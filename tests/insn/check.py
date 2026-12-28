@@ -222,6 +222,9 @@ def main():
                 t=time.monotonic()
                 raw=worker.ask(entry["index"],blobs)
                 timings["measure"]=time.monotonic()-t
+                if isinstance(entry["chain"],dict) and entry["chain"].get("matched_store"):
+                    oracle.OWNERS[meta["category"]].check_matched_store(
+                        entry,blobs,raw,chunk["symbols"],oracle.LAYOUT)
                 if isinstance(entry["chain"],dict) and entry["chain"].get("mops"):
                     descriptor=oracle.OWNERS[meta["category"]]
                     raw,row["mops_implementation_options"]=descriptor.mops_result(

@@ -199,7 +199,39 @@ def entries(selected,category):
             scratch=next(i for i in range(8,29) if i not in (rn,n&31,n>>10&31,n>>16&31))
             monitor=(f"ldxp {zr},{'x' if z==3 else 'w'}{scratch},[{b}]" if pair else
                      f"ldxr{suff} {zr},[{b}]")
-            yield word+"-matched",word,{"before":[monitor]}
+            # A matching monitor is allowed to be lost on preemption. This is
+            # one bounded architectural LL/SC operation, not a harness retry:
+            # do not rerun cases, never retry clear/other-page, and leave the
+            # final result visible if 128 reservations all fail.
+            used={scratch,rn,n&31,n>>10&31,n>>16&31}
+            counter,tmp,tmp2=[i for i in range(8,29) if i not in used][:3]
+            rs=n>>16&31; rt=n&31; rt2=n>>10&31
+            code=[f"mov w{counter},#128",f"reserve_{word}:",monitor]
+            label=f"out_{word}"; outside=[]
+            if rs!=31:
+                outside.append(f"cbz w{rs},{label}")
+            else:
+                # The status is discarded. The setup seeds each target byte
+                # with the complement of the source; success can only be
+                # observed through the resulting bytes. These comparisons
+                # leave NZCV unchanged, including on the failed attempt.
+                width=1<<z
+                prefix="x" if width==8 else "w"
+                def reg(num): return prefix+("zr" if num==31 else str(num))
+                if pair:
+                    outside.append(f"ldp {reg(tmp)},{reg(tmp2)},[{b}]")
+                else:
+                    outside.append(f"ldr{suff} {reg(tmp)},[{b}]")
+                outside.append(f"eor {reg(tmp)},{reg(tmp)},{reg(rt)}")
+                if width<4: outside.append(f"and w{tmp},w{tmp},#{(1<<(8*width))-1}")
+                if pair:
+                    outside.extend([f"eor {reg(tmp2)},{reg(tmp2)},{reg(rt2)}",
+                                    f"orr {reg(tmp)},{reg(tmp)},{reg(tmp2)}"])
+                outside.append(f"cbz {reg(tmp)},{label}")
+            outside.extend([f"sub w{counter},w{counter},#1",f"cbnz w{counter},reserve_{word}",
+                            label+":",f"mov w{counter},wzr"])
+            if rs==31: outside.extend([f"mov w{tmp},wzr",f"mov w{tmp2},wzr"])
+            yield word+"-matched",word,{"before":code,"outside":outside,"matched_store":True}
             yield word+"-cleared",word,{"before":[monitor,"clrex"]}
             # Separate mapped allocation well outside a 2KiB monitor granule.
             distinct=[f"adrp x{scratch},exclusive_other",
@@ -209,6 +241,29 @@ def entries(selected,category):
                 distinct+=[f"ldxp {zr},{'x' if z==3 else 'w'}{other},[x{scratch}]"]
             else: distinct+=[f"ldxr{suff} {zr},[x{scratch}]"]
             yield word+"-different",word,{"before":distinct}
+
+def check_matched_store(entry,inputs,raw,symbols,layout):
+    n=int(entry["word"],16); width=1<<(n>>30); rn=n>>5&31; rs=n>>16&31
+    regs=(n&31,n>>10&31) if entry["form"].endswith("p") else (n&31,)
+    for i,rec in enumerate(inputs):
+        result=raw[i*layout.size:(i+1)*layout.size]
+        def xreg(r):
+            if r==31: return bytes(8)
+            off=layout[f"X{r}"];return rec[off:off+8]
+        base=layout["SP" if rn==31 else f"X{rn}"]
+        addr=int.from_bytes(rec[base:base+8],"little")
+        off=layout["pre_guard"]+addr-symbols["data_arena"]
+        data=b"".join(xreg(r)[:width] for r in regs)
+        if rs!=31 and result[layout[f"X{rs}"]:layout[f"X{rs}"]+8]!=bytes(8):
+            raise ValueError(f"{entry['key']} input {i}: matched store never obtained success after 128 reservations")
+        if not layout["memory"]<=off<=layout["post_guard"]-len(data):
+            raise ValueError(f"{entry['key']} input {i}: matched store not inside arena")
+        if result[off:off+len(data)]!=data:
+            raise ValueError(f"{entry['key']} input {i}: matched store expected {data.hex()}, observed {result[off:off+len(data)].hex()}")
+        before=layout["pre_guard"]; end=layout.size
+        if result[before:off]!=rec[before:off] or result[off+len(data):end]!=rec[off+len(data):end]:
+            raise ValueError(f"{entry['key']} input {i}: matched store changed another byte")
+
 
 def mops_result(entry,inputs,raw,symbols,layout,reference):
     """Check P/M/E independently; record the implementation's A/B choice."""
@@ -371,6 +426,13 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
             put(basekey,base)
             if not (0<=pos and pos+span<=256):
                 raise ValueError(f"memory request outside measured bytes: {entry['word']} {pos}+{span}")
+            if entry.get("key","").endswith("-matched") and f.category=="mem-exclusive":
+                # Never confuse a failing STXR WZR with an already equal
+                # memory word. Read the actual aliased source register values.
+                for part,r in enumerate((n&31,n>>10&31) if mn.endswith("p") else (n&31,)):
+                    mask=(1<<(8*width))-1
+                    start=memoff+pos+part*width
+                    blob[start:start+width]=((~get(r))&mask).to_bytes(width,"little")
             if LSE.fullmatch(mn) or LSUI_RMW.fullmatch(mn) or mn in LSE128:
                 # The input pair is selected by *operand role*, not register
                 # number: signed/unsigned minimum and maximum select opposite

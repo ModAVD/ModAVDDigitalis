@@ -176,7 +176,11 @@ def source(entries,heavy_only=frozenset(),literal_pattern=None):
             if rd!=31:
                 out.append(f"eor x25,x25,x{rd}")
             out.append("adc x26,x26,x27")
-        out += [f".global end_{ix}",f"end_{ix}:","b capture",".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
+        out += [f".global end_{ix}",f"end_{ix}:"]
+        # Test-only bookkeeping after the measured block (e.g. the bounded
+        # retry branch of a legal LL/SC operation), before capturing state.
+        if isinstance(chain,dict): out.extend(chain.get("outside",[]))
+        out += ["b capture",".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
         # Initialize scratch memory and its two canaries before loading guest V registers.
         out += adr("x29","data_arena")
         start=LAYOUT["pre_guard"]

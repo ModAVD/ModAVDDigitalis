@@ -81,6 +81,31 @@ with tempfile.TemporaryDirectory() as tmp:
         finally: worker.stop()
     print("Validated scaled, register, pre-indexed, unaligned and cross-page values.")
 
+    # The original corpus word occasionally lost its reservation on real
+    # ARM. Exercise it and store-status-discarded single/pair layouts under
+    # the same bounded guest LL/SC protocol and independently verify bytes.
+    excases={"c81d0ab3":"stxr","c81f7c22":"stxr","883f06d3":"stxp"}
+    ee=[q for w,mn in excases.items() for q in
+        memory.entries({w:memory.form(int(w,16),mn)},"mem-exclusive") if q[0].endswith("-matched")]
+    (path/"p.S").write_text(oracle.source(ee))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
+    syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
+          subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True).splitlines()
+          if ln.split()[-1] in ("safe_stack","data_arena")}
+    worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
+    try:
+        for i,(key,w,_) in enumerate(ee):
+            e={"key":key,"word":w,"form":excases[w]}
+            records=memory.seeds(e,54017,syms["safe_stack"],False,syms,oracle.LAYOUT)
+            actual=worker.ask(i,records)
+            memory.check_matched_store(e,records,actual,syms,oracle.LAYOUT)
+            try: memory.check_matched_store(e,records,b"".join(records),syms,oracle.LAYOUT)
+            except ValueError: pass
+            else: raise ValueError(f"{w}: a store that never wrote was accepted")
+    finally: worker.stop()
+    print("Validated bounded matched store success, including discarded status and paired values.")
+
     # Cross-check native reference collection with an independently calculated
     # state for signed/unsigned choices, overflow, and 8/16/32/64-bit stores.
     # The bytes immediately outside the write and the unwritten upper return
