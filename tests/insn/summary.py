@@ -137,6 +137,17 @@ def main():
         lines.append(f"| `{r['key']}` | {r['asm']} | {r['mode']} | {r['defined']} | {r['reference']} | "+
                      f"{','.join(r['required'] or ['unknown'])} | {r['auxv']} | {r['cpuinfo']} | {r['class']} ({r['status']}) |")
     severity_index_at=len(severity_lines)+1
+    unlisted={}
+    for line in (oracle.HERE/"known-wrong-unlisted.tsv").read_text().splitlines():
+        if line and not line.startswith("#"):
+            word,name,kind=line.split("\t")
+            if word in unlisted: errors.append(f"{word}: duplicate unlisted translation error")
+            unlisted[word]=kind
+    for word in sorted(set(unlisted)-set(pending)):
+        errors.append(f"{word}: listed as an unscheduled translation error but no longer pending")
+    lines.extend(["", "## Instructions measured wrong that are not scheduled yet",
+                  f"{len(unlisted)} encodings ("+", ".join(f"{kind} {sum(k==kind for k in unlisted.values())}" for kind in sorted(set(unlisted.values())))+
+                  "). These are translation errors without an exact entry, not passes and not missing evidence: see tests/insn/known-wrong-unlisted.tsv."])
     lines.extend(["", "## Known wrong results"])
     lines.append(f"Scalar FP and Advanced SIMD: {known_fp_inputs} confirmed wrong input observations in {known_fp_rows} variant/mode rows (not passing results). See tests/insn/known-fp/README.md and the exact per-input manifests.")
     # The GitHub step summary has a 1 MiB ceiling. Enumerate *every* wrong

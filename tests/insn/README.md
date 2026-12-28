@@ -146,20 +146,27 @@ nested calls, a 64 KiB page crossing, and two mutually branching blocks. All
 compare the full state. The promotion case additionally compares the long call
 immediately after the measured lite-to-heavy transition.
 
-### Still pending (not passes or accepted wrong values)
+### Not scheduled (not passes or accepted wrong values)
 
 The prior complete/partial evidence is retained in [CI run 52250794665, attempt
 2](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52250794665/attempts/2)
 and earlier run 52204264998. Do not count these as tested:
 
-- 238 CMPBR corpus encodings: the hosted ARM reference cannot supply numeric
-  results and the three nonzero-distance Digitalis shards were cancelled
-  before publishing complete receipts; the zero-distance CMPBR variants also
-  have unresolved signal/semantic evidence. Return the entire corpus family to
-  the pending inventory rather than freezing unsupported reference comparisons.
-- d63f03e0 / BLR XZR: the reference-side null-target exception is not sufficient.
-  The three guest modes exited the signal fixture with 89 rather than an
-  attested result. Keep the raw word pending.
+- **Measured wrong, not yet listed exactly** (`known-wrong-unlisted.tsv`,
+  also counted in the coverage report):
+  - 238 CMPBR corpus encodings (compare and branch on a register or immediate,
+    FEAT_CMPBR). Pinned QEMU executes them and gives a checked landing for
+    every case; the hosted Arm lacks the extension and raises SIGILL. Digitalis
+    does neither. It executes the word as CBZ/CBNZ: it falls through where it
+    must branch, or jumps to an unrelated address and crashes or hangs. In the
+    zero-distance shard 150 of 156 cases were wrong in each mode. At least 27
+    of the 238 words have an explicit wrong result in the logs; the rest take
+    the same decoder path.
+  - d63f03e0 / BLR XZR. Arm and QEMU agree on SIGSEGV with PC 0, `si_addr` 0 and
+    `SEGV_MAPERR`; all three guest modes deliver a signal that differs.
+
+  They are not scheduled only because an exact entry must also bind crashes and
+  hangs, and needs one complete run. That is the next batch, not a pass.
 - 550b097f and 551ee37f / RETAASPPC: hosted ARM and pinned QEMU raised SIGILL
   during signing setup, before the actual return instruction was reached.
   Neither word has a measured target result.
