@@ -45,6 +45,61 @@ def crash_lines(text):
     return [line for line in text.splitlines() if any(pattern.search(line) for pattern in CRASH_PATTERNS)]
 
 
+class ProcessIdentityError(ValueError):
+    pass
+
+
+def process_identity(raw_ps, zygote_log):
+    """Distinguish init's primary zygote from a proven, still-forking child.
+
+    pidof can report a child before it sets its final app name. Never choose
+    one arbitrary PID: require exactly one init-owned primary, the system_server
+    child's parent, a unique init-owned SurfaceFlinger, and explicit proof of
+    every other zygote-named candidate from both its PPID and the primary's
+    native fork record.
+    """
+    lines = raw_ps.splitlines()
+    if not lines or lines[0].split() != ["PID", "PPID", "NAME", "ARGS"]:
+        raise ProcessIdentityError("Missing complete PID/PPID/NAME/ARGS process snapshot")
+    candidates = {name: [] for name in PROCESSES}
+    seen = set()
+    for line in lines[1:]:
+        cols = line.split(maxsplit=3)
+        if len(cols) < 3 or not all(re.fullmatch(r"\d+", col) for col in cols[:2]):
+            raise ProcessIdentityError(f"Malformed process row: {line}")
+        pid, parent, name = cols[:3]
+        if pid in seen:
+            raise ProcessIdentityError(f"Duplicate PID in process snapshot: {pid}")
+        seen.add(pid)
+        first_arg = cols[3].split(maxsplit=1)[0] if len(cols) == 4 and cols[3] else ""
+        names = {name.rsplit("/", 1)[-1], first_arg.rsplit("/", 1)[-1]}
+        for candidate in names.intersection(PROCESSES):
+            candidates[candidate].append({"pid": pid, "ppid": parent, "row": line})
+    primary = [row for row in candidates["zygote64"] if row["ppid"] == "1"]
+    surface = candidates["surfaceflinger"]
+    system = candidates["system_server"]
+    if len(primary) != 1 or len(surface) != 1 or len(system) != 1:
+        raise ProcessIdentityError(f"Missing/ambiguous main platform process: {candidates}")
+    zygote = primary[0]["pid"]
+    if surface[0]["ppid"] != "1" or system[0]["ppid"] != zygote:
+        raise ProcessIdentityError(f"Unexpected platform parent identity: {candidates}")
+    children = []
+    for row in candidates["zygote64"]:
+        pid = row["pid"]
+        if pid == zygote:
+            continue
+        # A normal fork is supported by its live parent link AND the log line
+        # from that same primary zygote; a PID from another parent or without
+        # the corresponding fork record must fail rather than be ignored.
+        pattern = re.compile(rf"^\d\d-\d\d\s+\S+\s+{zygote}\s+\d+\s+\w\s+Zygote\s*:\s*Forked child process {pid}\s*$")
+        evidence = [line for line in zygote_log.splitlines() if pattern.search(line)]
+        if row["ppid"] != zygote or not evidence:
+            raise ProcessIdentityError(f"Unknown extra zygote candidate: {row}; primary={zygote}")
+        children.append({**row, "fork_log": evidence[-1]})
+    pids = {"surfaceflinger": surface[0]["pid"], "system_server": system[0]["pid"], "zygote64": zygote}
+    return pids, sorted(children, key=lambda row: int(row["pid"]))
+
+
 def valid_identity(snapshot):
     return (isinstance(snapshot, dict) and isinstance(snapshot.get("pids"), dict)
             and set(snapshot["pids"]) == set(PROCESSES)
@@ -94,6 +149,27 @@ def health_errors(health, directory, require_prior=False):
             crashes = crash_lines(path.read_text(errors="replace"))
             if crashes:
                 errors.extend(f"Platform crash ({prefix}/{phase}): {line}" for line in crashes)
+            process_path = directory / f"{prefix}-processes-{phase}.txt"
+            zygote_path = directory / f"{prefix}-zygote-log-{phase}.txt"
+            clock_path = directory / f"{prefix}-clock-{phase}.txt"
+            if not all(p.is_file() for p in (process_path, zygote_path, clock_path)):
+                errors.append(f"{prefix}/{phase}: missing raw process/zygote/clock evidence")
+            else:
+                try:
+                    pids, children = process_identity(process_path.read_text(errors="replace"),
+                                                      zygote_path.read_text(errors="replace"))
+                    clock = clock_path.read_text().splitlines()
+                    evidence = {"children": children, "clock": clock}
+                    recorded_processes = segment.get("process_evidence")
+                    identity = segment.get(phase)
+                    if (not valid_identity(identity) or identity["pids"] != pids
+                            or len(clock) != 2 or not clock[0]
+                            or clock[1] != identity["boot_id"]
+                            or not isinstance(recorded_processes, dict)
+                            or recorded_processes.get(phase) != evidence):
+                        errors.append(f"{prefix}/{phase}: raw process evidence differs from receipt")
+                except ValueError as exc:
+                    errors.append(f"{prefix}/{phase}: {exc}")
             extension_path = directory / f"{prefix}-surfaceflinger-{phase}.txt"
             receipt_extensions = segment.get("guest_extensions")
             observed = guest_extensions(extension_path.read_text(errors="replace")) if extension_path.is_file() else []
@@ -112,15 +188,35 @@ class PlatformGuard:
         self.directory = Path(directory)
         self.report = {"requested": REQUESTED, "feature_lines": {}, "guest_extensions": {},
                        "start": None, "end": None, "errors": [], "status": "not-reached",
+                       "process_evidence": {},
                        "prior_boots": []}
 
     def adb(self, *args):
         return sp.check_output(["adb", "-s", self.serial, *args], timeout=30,
                                stderr=sp.STDOUT, text=True, encoding="utf-8", errors="replace")
 
-    def snapshot(self):
-        return {"boot_id": self.adb("shell", "cat", "/proc/sys/kernel/random/boot_id").strip(),
-                "pids": {name: self.adb("shell", "pidof", name).strip() for name in PROCESSES}}
+    def snapshot(self, phase=None):
+        boot_id = self.adb("shell", "cat", "/proc/sys/kernel/random/boot_id").strip()
+        clock = self.adb("shell", "date", "-u", "+%Y-%m-%dT%H:%M:%SZ").strip()
+        raw_ps = self.adb("shell", "ps", "-A", "-o", "PID,PPID,NAME,ARGS")
+        zygote_log = self.adb("logcat", "-b", "all", "-d", "-v", "threadtime", "-s", "Zygote:D", "*:S")
+        if phase is not None:
+            prefix = f"platform-boot-{len(self.report['prior_boots'])}"
+            (self.directory / f"{prefix}-processes-{phase}.txt").write_text(raw_ps, encoding="utf-8")
+            (self.directory / f"{prefix}-zygote-log-{phase}.txt").write_text(zygote_log, encoding="utf-8")
+            (self.directory / f"{prefix}-clock-{phase}.txt").write_text(clock + "\n" + boot_id + "\n")
+        try:
+            pids, children = process_identity(raw_ps, zygote_log)
+        except ProcessIdentityError:
+            if phase is None:
+                prefix = f"platform-boot-{len(self.report['prior_boots'])}-failed-{time.time_ns()}"
+                (self.directory / f"{prefix}-processes.txt").write_text(raw_ps, encoding="utf-8")
+                (self.directory / f"{prefix}-zygote-log.txt").write_text(zygote_log, encoding="utf-8")
+                (self.directory / f"{prefix}-clock.txt").write_text(clock + "\n" + boot_id + "\n")
+            raise
+        if phase is not None:
+            self.report["process_evidence"][phase] = {"children": children, "clock": [clock, boot_id]}
+        return {"boot_id": boot_id, "pids": pids}
 
     def check_feature(self):
         log = self.directory / "emulator.log"
@@ -159,7 +255,9 @@ class PlatformGuard:
                     ready = False
                 if ready and current == previous:
                     if time.monotonic() - same_since >= 3:
-                        self.report["start"] = current
+                        self.report["start"] = self.snapshot("start")
+                        if self.report["start"] != current:
+                            raise ValueError("Platform identity changed while recording start evidence")
                         break
                 elif ready:
                     previous, same_since = current, time.monotonic()
@@ -181,7 +279,7 @@ class PlatformGuard:
         # No waiting/retry after the last result: observe the current platform,
         # even if a test or the initial setup failed.
         try:
-            self.report["end"] = self.snapshot()
+            self.report["end"] = self.snapshot("end")
         except (OSError, ValueError, sp.SubprocessError) as exc:
             self.report["errors"].append(f"End snapshot: {exc}")
         try:
@@ -206,5 +304,5 @@ class PlatformGuard:
         if self.report["status"] != "passed":
             raise ValueError(f"Platform failed before planned reboot: {self.report['errors']}")
         self.report["prior_boots"].append(
-            {key: self.report[key] for key in ("start", "end", "errors", "status", "guest_extensions")})
-        self.report.update(start=None, end=None, errors=[], guest_extensions={}, status="not-reached")
+            {key: self.report[key] for key in ("start", "end", "errors", "status", "guest_extensions", "process_evidence")})
+        self.report.update(start=None, end=None, errors=[], guest_extensions={}, process_evidence={}, status="not-reached")

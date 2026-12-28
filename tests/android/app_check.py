@@ -16,7 +16,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from platform_health import PlatformGuard
+from platform_health import PlatformGuard, ProcessIdentityError
 REPO = HERE.parents[1]
 PACKAGE = "org.modavd.digitalis.testapp"
 REMOTE = "/data/local/tmp/digitalis-system-ci"
@@ -228,8 +228,8 @@ def main():
         previous = None
         while time.monotonic() < deadline:
             try:
-                identity = (adb("shell", "pidof", "zygote64").strip(),
-                            adb("shell", "pidof", "system_server").strip())
+                platform = guard.snapshot()
+                identity = (platform["pids"]["zygote64"], platform["pids"]["system_server"])
                 ready = (all(re.fullmatch(r"\d+", pid) for pid in identity)
                          and prop("sys.boot_completed") == "1"
                          and adb("shell", "service", "check", "activity").strip().endswith(": found")
@@ -242,6 +242,8 @@ def main():
                     previous = identity
                 else:
                     stable_since = previous = None
+            except ProcessIdentityError:
+                raise  # an unknown platform candidate is not a readiness delay
             except (ValueError, OSError, sp.SubprocessError):
                 stable_since = previous = None
             time.sleep(1)

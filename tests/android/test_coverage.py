@@ -6,7 +6,42 @@ import json
 from pathlib import Path
 import tempfile
 from coverage import monotonic, rows, retirement_errors, retirement_rows, same_value, collect_receipts
-from platform_health import FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors
+from platform_health import (FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors,
+                             process_identity, PlatformGuard, ProcessIdentityError)
+
+# Fork line and PIDs as recorded on API 37 when `pidof zygote64` gave "432 2513".
+# The ps table around those PIDs is written by hand; CI saves the real one.
+MAIN_PIDS = {"surfaceflinger": "493", "system_server": "651", "zygote64": "432"}
+PROCESS_TABLE = ("  PID  PPID NAME                        ARGS\n"
+                 "    1     0 init                        init second_stage\n"
+                 "  432     1 zygote64                    zygote64\n"
+                 "  493     1 surfaceflinger              surfaceflinger\n"
+                 "  651   432 system_server               system_server\n"
+                 " 1166   432 webview_zygote              webview_zygote\n")
+FORK_ROW = " 2513   432 zygote64                    zygote64\n"
+FORK_LOG = "12-28 01:32:00.237   432   432 D Zygote  : Forked child process 2513\n"
+
+
+class FakeGuard(PlatformGuard):
+    """Answer the guard's read-only adb queries from fixed text."""
+    def __init__(self, directory):
+        super().__init__("emulator-5560", directory)
+        self.table, self.zygote_log = PROCESS_TABLE, ""
+
+    def adb(self, *args):
+        if args[:2] == ("shell", "cat"):
+            return "11111111-2222-3333-4444-555555555550\n"
+        if args[:2] == ("shell", "date"):
+            return "2026-01-01T00:00:00Z\n"
+        if args[:2] == ("shell", "ps"):
+            return self.table
+        if args[:3] == ("logcat", "-b", "all"):
+            return self.zygote_log
+        if args[:3] == ("logcat", "-b", "crash"):
+            return ""
+        if args[:2] == ("shell", "dumpsys"):
+            return "GL_EXT_foo " + " ".join(sorted(EXTENSIONS)) + "\n"
+        raise AssertionError(f"Unexpected adb query: {args}")
 
 
 def good_health(path, prior=False):
@@ -17,15 +52,24 @@ def good_health(path, prior=False):
     original = "\n".join(lines) + "\n"
     (path / "emulator.log").write_text(original)
     def segment(index):
+        identity = {"boot_id": f"11111111-2222-3333-4444-55555555555{index}",
+                    "pids": {"surfaceflinger": "494", "system_server": "645", "zygote64": "430"}}
+        clock = ["2026-01-01T00:00:00Z", identity["boot_id"]]
         for phase in ("start", "end"):
             (path / f"platform-boot-{index}-crash-{phase}.txt").write_text("")
             (path / f"platform-boot-{index}-surfaceflinger-{phase}.txt").write_text(
                 "GL_EXT_foo " + " ".join(sorted(EXTENSIONS)) + "\n")
-        identity = {"boot_id": f"11111111-2222-3333-4444-55555555555{index}",
-                    "pids": {"surfaceflinger": "1", "system_server": "2", "zygote64": "3"}}
+            (path / f"platform-boot-{index}-processes-{phase}.txt").write_text(
+                "PID PPID NAME ARGS\n430 1 zygote64 zygote64\n"
+                "494 1 surfaceflinger /system/bin/surfaceflinger\n"
+                "645 430 system_server system_server\n")
+            (path / f"platform-boot-{index}-zygote-log-{phase}.txt").write_text("")
+            (path / f"platform-boot-{index}-clock-{phase}.txt").write_text("\n".join(clock) + "\n")
         return {"start": identity, "end": json.loads(json.dumps(identity)),
                 "errors": [], "status": "passed",
-                "guest_extensions": {"start": sorted(EXTENSIONS), "end": sorted(EXTENSIONS)}}
+                "guest_extensions": {"start": sorted(EXTENSIONS), "end": sorted(EXTENSIONS)},
+                "process_evidence": {phase: {"children": [], "clock": clock}
+                                     for phase in ("start", "end")}}
     prior_boots = [segment(0)] if prior else []
     return {"requested": REQUESTED, "feature_lines": feature_lines(original),
             "prior_boots": prior_boots, **segment(len(prior_boots))}
@@ -125,6 +169,72 @@ class CoveragePolicy(unittest.TestCase):
             sf.write_text(sf.read_text().replace("ANDROID_EMU_read_color_buffer_dma",
                                                  "ANDROID_EMU_read_color_buffer_dma_v2"))
             self.assertTrue(any("guest DMA" in e for e in health_errors(health, path)))
+
+    def test_only_the_expected_main_processes(self):
+        self.assertEqual(process_identity(PROCESS_TABLE, ""), (MAIN_PIDS, []))
+
+    def test_forked_child_with_parent_and_log_record_is_accepted(self):
+        pids, children = process_identity(PROCESS_TABLE + FORK_ROW, FORK_LOG)
+        self.assertEqual(pids, MAIN_PIDS)
+        self.assertEqual([(row["pid"], row["ppid"]) for row in children], [("2513", "432")])
+        self.assertEqual(children[0]["fork_log"] + "\n", FORK_LOG)
+
+    def test_unknown_zygote_candidate_is_rejected(self):
+        for name, row, log in (
+                ("no fork record", FORK_ROW, ""),
+                ("other PID was forked", FORK_ROW, FORK_LOG.replace("2513", "25130")),
+                ("logged by another process", FORK_ROW, FORK_LOG.replace("  432   432 ", " 1680  1680 ")),
+                ("only the child's own claim", FORK_ROW,
+                 "12-28 01:32:00.630  2513  2513 I Zygote  : Process 2513 created for app\n"),
+                ("other parent", FORK_ROW.replace("  432 ", "  900 "), FORK_LOG)):
+            with self.subTest(name), self.assertRaisesRegex(ProcessIdentityError, "Unknown extra"):
+                process_identity(PROCESS_TABLE + row, log)
+
+    def test_second_or_missing_primary_is_rejected(self):
+        # Even a fork record cannot turn a second init-owned zygote into a child.
+        second = FORK_ROW.replace("  432 ", "    1 ")
+        for table in (PROCESS_TABLE + second,
+                      PROCESS_TABLE.replace("  432     1 zygote64", "  432   900 zygote64"),
+                      PROCESS_TABLE.replace("  651   432 system_server", "  651   900 system_server"),
+                      PROCESS_TABLE.replace("  493     1 surfaceflinger", "  493   432 surfaceflinger")):
+            with self.subTest(table), self.assertRaises(ProcessIdentityError):
+                process_identity(table, FORK_LOG)
+
+    def test_guard_end_snapshot(self):
+        restarted = (PROCESS_TABLE.replace("  432     1 ", " 1680     1 ")
+                     .replace("  651   432 ", " 1776  1680 "))
+        for name, table, log, failure in (
+                ("same processes", PROCESS_TABLE, "", None),
+                ("proven child", PROCESS_TABLE + FORK_ROW, FORK_LOG, None),
+                ("unknown child", PROCESS_TABLE + FORK_ROW, "", "Unknown extra"),
+                ("second primary", PROCESS_TABLE + FORK_ROW.replace("  432 ", "    1 "), FORK_LOG,
+                 "Missing/ambiguous main"),
+                ("main PID changed", restarted, "", "PID/boot changed")):
+            with self.subTest(name), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp)
+                good_health(path)  # supplies the host emulator log
+                guard = FakeGuard(path)
+                guard.report["start"] = guard.snapshot("start")
+                self.assertEqual(guard.capture("start"), [])
+                guard.table, guard.zygote_log = table, log
+                guard.finish()
+                errors = health_errors(guard.report, path)
+                if failure is None:
+                    self.assertEqual((guard.report["status"], errors), ("passed", []))
+                else:
+                    self.assertEqual(guard.report["status"], "environment-failed")
+                    self.assertTrue(any(failure in e for e in guard.report["errors"]))
+                    self.assertTrue(errors)
+
+    def test_receipt_must_match_raw_process_evidence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            health = good_health(path)
+            raw = path / "platform-boot-0-processes-end.txt"
+            raw.write_text(raw.read_text().replace("430", "431"))
+            self.assertTrue(any("differs from receipt" in e for e in health_errors(health, path)))
+            raw.unlink()
+            self.assertTrue(any("missing raw process" in e for e in health_errors(health, path)))
     def test_prior_platform_crash_cannot_be_hidden_by_new_boot(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
