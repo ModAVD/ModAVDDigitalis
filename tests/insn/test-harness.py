@@ -365,5 +365,283 @@ with tempfile.TemporaryDirectory() as tmp:
     assert check.memory_reference_kind("native+qemu-undefined",target,native,None) is None
     assert check.memory_reference_kind("native+qemu",target,native,qemu) is None
     print("Independent QEMU SIGILL uses a separate signal stack; wrong word/PC/stage/exit rejected.")
+# Exact known failures must not become a whole-word or whole-mode waiver.
+# This check uses ordinary synthetic integer bytes only.
+import hashlib
+blob=bytes(oracle.RECORD); expected=bytes(oracle.RECORD); actual=bytearray(expected);actual[0]=1
+row={"key":"01020304","mode":oracle.MODES[0],"case":0,"input":hashlib.sha256(blob).hexdigest(),
+     "diffs":[{"field":"X0","actual":"0100000000000000","expected":"0000000000000000"}]}
+entry={"key":row["key"],"word":row["key"],"asm":"synthetic"}
+assert oracle.LAYOUT["X0"]==0
+packed={**row,"modes":list(oracle.MODES)};del packed["mode"]
+records=check.expand_modes(packed);known={(r["key"],r["mode"],r["case"]):r for r in records}
+for mode in oracle.MODES:
+    assert check.mismatch(expected,bytes(actual),[blob],entry,mode,0,known)==([],{(row["key"],mode,0)})
+    changed=bytearray(actual);changed[0]=2
+    assert check.mismatch(expected,bytes(changed),[blob],entry,mode,0,known)[0]
+    assert check.mismatch(expected,bytes(actual),[b"\x01"+blob[1:]],entry,mode,0,known)[0]
+    assert check.mismatch(expected,expected,[blob],entry,mode,0,known)==([],set())  # XPASS gate consumes unseen keys
+for bad in ([],["all"],[oracle.MODES[0],oracle.MODES[0]]):
+    try: check.expand_modes({**packed,"modes":bad})
+    except ValueError: pass
+    else: raise AssertionError("a wildcard or ambiguous known mode was accepted")
+
+# Crypto and EL0 value rows with random inputs, on synthetic bytes: two fixed
+# inputs (the first one listed as wrong in X0) followed by one random input.
+system_blobs=[bytes([i])*oracle.RECORD for i in range(3)]
+system_expected=bytes(3*oracle.RECORD)
+def system_actual(*changes):
+    out=bytearray(system_expected)
+    for case,field,value in changes: out[case*oracle.RECORD+oracle.LAYOUT[field]]=value
+    return bytes(out)
+system_entry={"key":"05060708","word":"05060708","asm":"synthetic"}
+listed,_=check.mismatch(system_expected,system_actual((0,"X0",1)),system_blobs,system_entry,
+                        oracle.MODES[0],54017,{},random_from=0)
+system_known={(r["key"],r["mode"],r["case"]):r for r in listed}
+def system_verdict(changes,entry=system_entry,tail=1,blobs=system_blobs):
+    row={"expected_tier":"interpreter"}; size=len(blobs)*oracle.RECORD
+    check.system_value_result(system_expected[:size],system_actual(*changes)[:size],blobs,entry,
+                              oracle.MODES[0],54017,system_known,None,tail,row)
+    return row
+row=system_verdict([(0,"X0",1)])
+assert row["status"]=="known-failure" and row["random_wrong_inputs"]==0
+row=system_verdict([(0,"X0",1),(2,"X0",9)])  # other bytes, listed register: recorded only
+assert row["status"]=="known-failure" and row["random_wrong_inputs"]==1 and row["random_novel_inputs"]==0
+receipt=row["random_mismatches"][0]
+assert receipt["case"]==2 and receipt["input_bytes"]==system_blobs[2].hex() and receipt["tier"]=="I"
+assert receipt["diffs"][0]["expected"]!=receipt["diffs"][0]["actual"]
+row=system_verdict([(0,"X0",1),(2,"X0",9),(2,"X1",1)])
+assert row["status"]=="failed" and row["random_mismatches"][0]["unreviewed_fields"]==["X1"]
+row=system_verdict([(2,"X0",1)],entry={**system_entry,"key":"0a0b0c0d"})
+assert row["status"]=="failed" and row["random_novel_inputs"]==1
+for changed in ([(0,"X0",2)],[(0,"X0",1),(0,"X1",1)],[(0,"X0",1),(1,"X0",1)]):
+    assert system_verdict(changed)["status"]=="failed"  # fixed inputs stay exact
+row=system_verdict([(2,"X0",1)])
+assert row["status"]=="failed" and row["missing_reviewed_cases"]==[0]
+row=system_verdict([(0,"X0",1)],tail=16,blobs=system_blobs[:1])  # single-sample probe
+assert row["status"]=="known-failure" and row["random_input_count"]==0
+
+# A listed MTE error accepts one complete frame while both references agree.
+import json
+import traps
+reference_values=[f"{i:016x}:a0000000:1" for i in range(4)]
+def mte_line(values): return "hwcap=0 cpuinfo=-1 "+" ".join(values)+" runs=1"
+wrong_line=mte_line([f"{i+16:016x}:a0000000:0" for i in range(4)])
+mte_record={"reference_values":reference_values,"actual_frame":wrong_line+" | synthetic"}
+with tempfile.TemporaryDirectory() as tmp:
+    answer=Path(tmp)/"01020304.json"
+    def mte_verdict(line,values=reference_values):
+        answer.write_text(json.dumps({"values":values,"source":"native+qemu"}))
+        row={"status":"failed","frame":line+" | synthetic"}
+        try: traps.known_mte_result(row,line,answer.parent,"01020304",mte_record)
+        except ValueError: pass
+        return row["status"]
+    assert mte_verdict(wrong_line)=="known-failure"
+    assert mte_verdict(mte_line(reference_values))=="unexpected-pass"
+    assert mte_verdict(wrong_line.replace("0000000000000010","0000000000000020"))=="failed"
+    assert mte_verdict(wrong_line,values=list(reversed(reference_values)))=="failed"
+
+
+# A recorded signal-class/si_code divergence accepts only the entire exact
+# observed frame. A restored native outcome is XPASS, not silent success.
+e=check.fixed_frame(4,1);a=check.fixed_frame(4,-6);rec={"expected_frame":e,"actual_frame":a}
+assert check.judge_frame(a,e,rec)=="known-failure"
+assert check.judge_frame(e,e,rec)=="unexpected-pass"
+assert check.judge_frame(a.replace("pc=1","pc=0"),e,rec)=="failed"
+assert check.judge_frame(a,check.fixed_frame(5,1),rec)=="failed"
+assert check.judge_frame(a,e,None)=="failed"
+
+# feature advertisement diagnosis is independent of whether the rest of the
+# signal ABI is correct. Neither a wrong site nor SIGTRAP means unsupported.
+import traps
+for signo,offset,hw,expected in ((4,0,1,True),(4,4,1,False),(5,0,1,False),(4,0,0,False)):
+    probe={"form":"sme-ref-sme2","status":"failed","last_signal":{"signo":signo,"pc_offset":offset,"si_code":-6}}
+    traps.observed_optional(probe,f"hwcap={hw} cpuinfo=-1 runs=0 illegal=1 code=-6")
+    assert bool(probe.get("advertised_missing"))==expected and probe["status"]=="failed"
+
+
+# A failed or malformed mapping must not erase the next mapping's receipt.
+# Synthetic line transport only; the true publication check stays in the ELF.
+import supplement
+fake_cache = """
+import sys
+case=int(sys.argv[1])
+if case==0:
+    print('invalid HOT receipt',flush=True)
+else:
+    print(f'HOT {case} 1000 1000 {2 if case==1 else 1} 1',flush=True)
+    if sys.stdin.buffer.read(1)!=b'g': sys.exit(3)
+    want='44222703' if case==1 else '00002703'
+    got='33441122' if case==1 else want
+    print(f'RESULT {case} {want} {got} 00007365',flush=True)
+"""
+rc, detail=supplement.cache_run([sys.executable,"-c",fake_cache],"native")
+samples=json.loads(detail)
+assert rc==1 and samples["0"]["ok"] is False and "bad cache warm event" in samples["0"]["error"]
+assert samples["1"]["ok"] is False and samples["1"]["actual"]!=samples["1"]["expected"]
+assert samples["2"]["ok"] is True and samples["2"]["neighbor"]=="00007365"
+
+# Heavy evidence may reach the profile map late, but its absence stays red.
+with tempfile.TemporaryDirectory() as tmp:
+    class fake_worker: map=Path(tmp)/"perf.map"
+    assert supplement.heavy_evidence(fake_worker,16,16,1,timeout=0)["0x10"]["ok"] is False
+    fake_worker.map.write_text("abc 0x4 probe_heavy_0x10+4\n")
+    assert supplement.heavy_evidence(fake_worker,16,16,1,timeout=0)["0x10"]["ok"] is True
+    assert supplement.heavy_evidence(fake_worker,16,20,1,timeout=0)["0x14"]["ok"] is False
+
+# Two valid adjacent blocks cover a returning SVC chain; a hole, stale
+# covering record or uninstalled second translation cannot satisfy it.
+w=check.Worker.__new__(check.Worker)
+spans={16:[("lite","first",20,True)],20:[("lite_range","second",32,True)]}
+w.regions=lambda pc:spans.get(pc,[])
+assert w.require_span(16,32,("lite","lite_range"),timeout=0)=="first | second"
+for end in ([],[("lite","uninstalled",32,False)],[("lite","complete-before",32,True),("lite","short-now",24,True)]):
+    spans[20]=end
+    try: w.require_span(16,32,("lite","lite_range"),timeout=0)
+    except check.ProbeError:pass
+    else: raise AssertionError("an unsupported tier span was accepted")
+
 # The host tracer and ISA checks belong to the same cheap CI protocol gate.
 subprocess.run([sys.executable, "-I", "-B", str(oracle.HERE/"test-fp-protocol.py")], check=True)
+
+# The vector severity descriptor is intentionally not an oracle. These tests
+# concern accurate output semantics only, and the raw mismatch remains red.
+from vector import severity_lanes, severity_consumers
+for inst,op,expected in (
+        ("fadd v3.4s, v4.4s, v5.4s","fadd",{"V3":[(0,4),(4,4),(8,4),(12,4)]}),
+        ("fmax v3.2s, v4.2s, v5.2s","fmax",{"V3":[(0,4),(4,4)]}),
+        ("fcvtn2 v3.8h, v4.4s","fcvtn2",{"V3":[(8,2),(10,2),(12,2),(14,2)]}),
+        ("bfcvtn v3.4h, v4.4s","bfcvtn",{"V3":[(0,2,"bf16"),(2,2,"bf16"),(4,2,"bf16"),(6,2,"bf16")]}),
+        ("fmaxv h3, v4.8h","fmaxv",{"V3":[(0,2)]}),
+        ("fcmeq v3.4s, v4.4s, v5.4s","fcmeq",{}),
+        ("fcvtzs v3.4s, v4.4s","fcvtzs",{}),
+        ("sqdmull s3, h4, h5","sqdmull",{}),
+        ("fmov v3.4s, #1.0","fmov",{}),
+        (".inst 0x4ea0f400","fmax",{})):
+    if severity_lanes({"asm":inst,"form":op})!=expected:
+        raise ValueError(f"incorrect output lane semantics {inst}")
+
+probe={"key":"4e20f400-chain","form":"fmax","asm":"fmax v0.4s, v2.4s, v3.4s",
+       "chain":["eor v1.16b,v1.16b,v0.16b","addp v2.4s,v1.4s,v0.4s"]}
+seed=bytes(oracle.RECORD)
+reference=bytearray(seed); result=bytearray(seed)
+for record,nan in ((reference,0x7fc00001),(result,0x7fc00002)):
+    # Zero original V1, so EOR copies V0 and ADDP produces pairwise integer sums.
+    v=nan.to_bytes(4,"little")*4
+    pair=((2*nan)&0xffffffff).to_bytes(4,"little")*4
+    for name,value in (("V0",v),("V1",v),("V2",pair)):
+        offset=oracle.LAYOUT[name]
+        record[offset:offset+16]=value
+if severity_consumers(probe,seed,reference,result,oracle.LAYOUT)!={"V1","V2"}:
+    raise ValueError("exact consumer propagation was not identified")
+result[oracle.LAYOUT["V2"]]^=1
+if severity_consumers(probe,seed,reference,result,oracle.LAYOUT)!={"V1"}:
+    raise ValueError("arbitrary consumer corruption incorrectly downgraded")
+result[oracle.LAYOUT["V1"]]^=1
+if severity_consumers(probe,seed,reference,result,oracle.LAYOUT):
+    raise ValueError("incorrect EOR result incorrectly downgraded")
+print("Vector severity follows actual output lanes and exact consumer propagation.")
+
+# CI-only checks: severity metadata never changes the raw comparison. Prove a
+# real high-half error, an integer NaN-looking mask, QC loss and FZ-only grouping.
+import vector, severity, guest_caps
+seed=bytearray(oracle.RECORD)
+reference=bytearray(seed); result=bytearray(seed)
+probe={"key":"0e20f400","word":"0e20f400","form":"fmax","asm":"fmax v0.2s, v1.2s, v2.2s"}
+off=oracle.LAYOUT["V0"]
+reference[off:off+4]=(0x7fc00001).to_bytes(4,"little")
+result[off:off+4]=(0x7fc00002).to_bytes(4,"little")
+if severity.classify(vector,probe,seed,reference,result,oracle.LAYOUT)["kind"]!="nan":
+    raise ValueError("NaN lane representation misclassified")
+result[off+12]=1
+if severity.classify(vector,probe,seed,reference,result,oracle.LAYOUT)["kind"]!="value":
+    raise ValueError("non-result high-half corruption classified as NaN")
+result[off+12]=0
+if severity.classify(vector,{**probe,"form":"fcmeq","asm":"fcmeq v0.2s,v1.2s,v2.2s"},seed,reference,result,oracle.LAYOUT)["kind"]!="value":
+    raise ValueError("NaN-looking integer mask classified as floating result")
+result[:]=reference
+reference[oracle.LAYOUT["FPSR"]+3]=8
+seed[oracle.LAYOUT["FPCR"]+3]=1
+row=severity.classify(vector,probe,seed,reference,result,oracle.LAYOUT)
+if row["kind"]!="flags" or not row["qc_lost"] or severity.fpcr_group(row["fpcr"])!="FZ":
+    raise ValueError("QC/FZ classification incorrect")
+fixed=vector.seeds(probe,54017,0x600000,False,{},oracle.LAYOUT)
+other=vector.seeds(probe,12345,0x600000,False,{},oracle.LAYOUT)
+weekly=vector.seeds(probe,12345,0x600000,True,{},oracle.LAYOUT)
+if (other[:len(fixed)]!=fixed or weekly[:len(fixed)]!=fixed or
+        len(other)-len(fixed)!=vector.tail_inputs(12345,False) or
+        len(weekly)-len(fixed)!=vector.tail_inputs(12345,True)):
+    raise ValueError("reviewed fixed vector inputs change when seed/weekly changes")
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"caps.o",Path(__file__).with_name("guest-caps.S")],check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"caps",path/"caps.o"],check=True)
+    receipt=guest_caps.parse(subprocess.check_output(["qemu-aarch64","-cpu","max",path/"caps"]))
+    if guest_caps.claim(receipt,probe)["auxv"]!="yes":
+        raise ValueError("guest capability probe missed QEMU's ARM64 ASIMD")
+print("Strict vector severity, fixed seed retention and guest capability wire validated.")
+
+# Exercise sparse section layout, real destinations and unchanged state before
+# the costly build. Same bytes, same guest PCs, same invariants as the matrix.
+import branch
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)
+    words=("10000001","9000001e","14000001","16000000","95ffffff","54000040",
+           "b5ffffe3","b707ffe3","17ffffff","d61f0000","d63f03c0","d65f0020","d63f093f","d73f092a","d65f0bff","d63f0fdf")
+    entries=[(w,w,False) for w in words]
+    entries += [(f"{w:08x}-{name}",f"{w:08x}",{"flow":name}) for name,w in branch.branchflows.WORDS.items() if name not in branch.branchflows.PENDING_FLOWS]
+    entries.append(("54000100-flags","54000100",{"producer":0xab020020}))
+    heavy_only={"17ffffff"}
+    fixture=branch.Fixture(entries,heavy_only)
+    (path/"b.S").write_text(oracle.source(entries,heavy_only,fixture=fixture))
+    (path/"b.ld").write_text(fixture.linker())
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"b.o",path/"b.S"],check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-z","max-page-size=65536","-T",path/"b.ld",
+                    "-o",path/"branch",path/"b.o"],check=True)
+    symbols={}
+    for line in subprocess.check_output(["aarch64-linux-gnu-nm",path/"branch"],text=True).splitlines():
+        bits=line.split()
+        if len(bits)==3: symbols[bits[2]]=int(bits[0],16)
+    worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"branch")])
+    worker.auth_indices={i for i,(_,w,_) in enumerate(entries) if branch.branch_auth.kind(int(w,16))}
+    try:
+        for i,(key,w,chain) in enumerate(entries):
+            e={"key":key,"word":w,"chain":chain,"index":i,"pc":symbols[f"probe_{i}"]}
+            inputs=branch.seeds(e,54017,symbols["safe_stack"],False,symbols,oracle.LAYOUT)
+            values=worker.ask(i,inputs)
+            branch.check_reference(e,inputs,values,oracle.LAYOUT,symbols)
+            # A corrupted sentinel must fail even when the remaining bytes,
+            # including the architectural result, exactly match.
+            changed=bytearray(values);changed[oracle.LAYOUT["padding"]]^=1
+            try: branch.check_reference(e,inputs,changed,oracle.LAYOUT,symbols)
+            except ValueError as exc:
+                if "padding" not in str(exc):raise
+            else: raise ValueError(f"{w}: corrupt landing marker was accepted")
+    finally: worker.stop()
+    print("Sparse branch layout, maximum displacements, BLR X30 and sentinel negative control validated.")
+
+# The only way a taken raw zero displacement reaches a result is the fixture's
+# POSIX timer observing that exact PC. A fall-through has another marker.
+import branch_zero
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)
+    words=("14000000","94000000","54000000","34000000","35000000","37000010")
+    entries=[(w,w,False) for w in words]
+    fixture=branch.Fixture(entries,set())
+    (path/"z.S").write_text(oracle.source(entries,fixture=fixture))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"z.o",path/"z.S"],check=True)
+    subprocess.run(branch_zero.link("aarch64-linux-gnu-gcc",path/"z.o",path/"zero",entries,
+                                    oracle.LAYOUT,oracle.HERE/"branch-zero.c"),check=True)
+    syms={f[2]:int(f[0],16) for line in subprocess.check_output(
+        ["aarch64-linux-gnu-nm",path/"zero"],text=True).splitlines()
+        if len(f:=line.split())==3}
+    worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"zero")])
+    try:
+        for index,w in enumerate(words):
+            e={"key":w,"word":w,"chain":False,"index":index,"pc":syms[f"probe_{index}"]}
+            inputs=branch.seeds(e,54017,syms["safe_stack"],False,syms,oracle.LAYOUT)
+            values=worker.ask(index,inputs)
+            branch.check_reference(e,inputs,values,oracle.LAYOUT,syms)
+            if worker.ask(index,[inputs[0]],16)!=b"W":raise ValueError("self-loop warm failed")
+    finally: worker.stop()
+    print("Bounded exact-PC self-loops and independent fall-through capture validated.")

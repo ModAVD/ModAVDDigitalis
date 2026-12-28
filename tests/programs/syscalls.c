@@ -239,9 +239,11 @@ static void check_thread_lifecycle(void) {
 }
 
 #include "b3_signal_cases.h"
+#include "b4_cases.h"
 
 static void named_case(const char *arg) {
     b3_named_case(arg);
+    b4_named_case(arg);
     if (same_string(arg, "identity-main")) {
         REC(getpid, 1, SYS(getpid, 0, 0, 0, 0, 0, 0));
         REC(gettid, 1, SYS(gettid, 0, 0, 0, 0, 0, 0));

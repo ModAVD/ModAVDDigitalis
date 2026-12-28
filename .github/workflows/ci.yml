@@ -109,7 +109,7 @@ jobs:
       - name: Install only the baseline Linux user emulator and cross-binutils
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       - name: Check protocol, literal values and page edges
         run: python3 -I -B tests/insn/test-harness.py
       - name: Check native-built Linux fixtures on baseline QEMU
@@ -133,8 +133,25 @@ jobs:
           path: ${{ runner.temp }}/vector-oracle.tar.gz
           if-no-files-found: error
 
-  component:
+  # The whole run takes about an hour. On a pull request it starts only after a
+  # member approves the full-ci environment. Everywhere else this job uses an
+  # environment without reviewers instead of being skipped: a skipped job would
+  # also skip every later job that has no condition of its own, and all-checks
+  # counts skipped as passed.
+  approve-full:
     needs: [scripts, insn-protocol]
+    if: needs.scripts.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 5
+    environment:
+      name: ${{ github.event_name == 'pull_request' && 'full-ci' || 'full-ci-auto' }}
+      deployment: false
+    steps:
+      - run: echo "The full run may start."
+
+  component:
+    needs: [scripts, insn-protocol, approve-full]
     if: needs.scripts.outputs.build == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -301,6 +318,21 @@ jobs:
       - name: Run isolated memory scenarios on the ARM runner
         if: ${{ !cancelled() && contains(fromJSON('["mem-pair","mem-lse","mem-order"]'), matrix.category) }}
         run: python3 -I -B tests/insn/memory-aux.py reference native
+      - name: Calibrate the precise trap comparator against a real native frame
+        if: matrix.category == 'sys-traps'
+        run: |
+          if python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
+            --mode native --results unused-native.json --only d4200000 --negative wrong-value 2> native-negative.log; then
+            echo "::error::unexpected acceptance of changed native BRK PC"; exit 1
+          fi
+          grep -F 'negative control: wrong trap PC rejected' native-negative.log
+      - name: Native whole-algorithm KATs or host-relative EL0 promises
+        if: always() && (matrix.category == 'crypto-aes-poly' || matrix.category == 'sys-state-hints')
+        env: {CATEGORY: '${{ matrix.category }}'}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libssl-dev
+          python3 -I -B tests/insn/supplement.py --mode native --category "$CATEGORY" --reference reference --output reference/native-supplement.json
       - run: tar -czf reference.tar.gz reference
         if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -313,7 +345,7 @@ jobs:
   insn-qemu:
     name: QEMU reference (${{ matrix.category }})
     needs: [scripts, component, insn-reference]
-    if: always() && !cancelled() && needs.component.result == 'success'
+    if: ${{ !cancelled() && needs.component.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: {contents: read}
@@ -331,14 +363,19 @@ jobs:
         with:
           name: insn-native-${{ matrix.category }}
           path: artifacts
+      - name: Authenticate QEMU 11.1.4 for system feature and reserved-word references
+        if: startsWith(matrix.category, 'sys-')
+        run: |
+          bash tests/insn/qemu-reference.sh "$RUNNER_TEMP/arm-oracle"
+          echo "$RUNNER_TEMP/arm-oracle" >> "$GITHUB_PATH"
       - name: Download the pinned memory/vector reference
-        if: startsWith(matrix.category, 'mem-') || startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
+        if: startsWith(matrix.category, 'mem-') || startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-') || startsWith(matrix.category, 'branch-')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vector-qemu-reference
           path: ${{ runner.temp }}
       - name: Verify the exact QEMU used for this extended ISA shard
-        if: startsWith(matrix.category, 'mem-') || startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
+        if: startsWith(matrix.category, 'mem-') || startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-') || startsWith(matrix.category, 'branch-')
         run: |
           tar -xzf "$RUNNER_TEMP/vector-oracle.tar.gz" -C "$RUNNER_TEMP"
           (cd "$RUNNER_TEMP/arm-oracle" && sha256sum --strict -c SHA256SUMS)
@@ -356,6 +393,10 @@ jobs:
       - name: Independently cross-check isolated memory scenarios on QEMU
         if: ${{ !cancelled() && contains(fromJSON('["mem-pair","mem-lse","mem-order"]'), matrix.category) }}
         run: python3 -I -B tests/insn/memory-aux.py reference qemu
+      - name: Independent QEMU whole-algorithm KATs or host-relative EL0 promises
+        if: always() && (matrix.category == 'crypto-aes-poly' || matrix.category == 'sys-state-hints')
+        env: {CATEGORY: '${{ matrix.category }}'}
+        run: python3 -I -B tests/insn/supplement.py --mode qemu --category "$CATEGORY" --reference reference --output reference/qemu-supplement.json
       - run: tar -czf answers.tar.gz reference
         if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -368,7 +409,7 @@ jobs:
   insn:
     name: Instruction (${{ matrix.category }}, ${{ matrix.mode }})
     needs: [scripts, component, insn-reference, insn-qemu]
-    if: always() && !cancelled() && needs.component.result == 'success'
+    if: ${{ !cancelled() && needs.component.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: {contents: read}
@@ -405,16 +446,30 @@ jobs:
         env:
           MODE: ${{ matrix.mode }}
         run: python3 -I -B tests/insn/memory-aux.py reference "$MODE" --root arm64-host-runner
+      - name: Compare whole-algorithm KATs or host-relative EL0 promises
+        if: always() && (matrix.category == 'crypto-aes-poly' || matrix.category == 'sys-state-hints')
+        env:
+          MODE: ${{ matrix.mode }}
+          CATEGORY: ${{ matrix.category }}
+        run: python3 -I -B tests/insn/supplement.py --mode "$MODE" --category "$CATEGORY" --reference reference --root arm64-host-runner --output "$MODE-supplement.json"
       - name: Demonstrate wrong values are rejected
-        if: matrix.mode == 'interpret-only'
+        if: ${{ !cancelled() && matrix.mode == 'interpret-only' }}
+        env: {CATEGORY: '${{ matrix.category }}'}
         run: |
-          key=$(python3 -c 'import json; rows=json.load(open("interpret-only.json"))["rows"]; print(next(k for k in sorted(rows) if rows[k]["status"] == "passed"))')
+          if [[ "$CATEGORY" == sys-traps ]]; then
+            # This category has exception observations, not numerical passes.
+            # Deliberately corrupt only PC in the same fixed BRK as the native
+            # control. Its recorded signal-code difference must NOT hide this.
+            key=d4200000
+          else
+            key=$(python3 -c 'import json; rows=json.load(open("interpret-only.json"))["rows"]; print(next(k for k in sorted(rows) if rows[k]["status"] == "passed"))')
+          fi
           if python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
               --inventory arm64-host-runner/inventory --mode interpret-only --results unused.json \
               --only "$key" --negative wrong-value 2> negative.log; then
             exit 1
           fi
-          grep -F 'negative control: wrong X0 rejected' negative.log
+          grep -E 'negative control: wrong (X[0-9]+|V[0-9]+|NZCV|trap PC) rejected' negative.log
       - name: Demonstrate missing heavy evidence is rejected
         if: matrix.category == 'add-sub' && matrix.mode == 'two-gear'
         run: |
@@ -435,12 +490,13 @@ jobs:
             ${{ matrix.mode }}.json
             ${{ matrix.mode }}.progress.jsonl
             aux-${{ matrix.mode }}.json
+            ${{ matrix.mode }}-supplement.json
             ${{ matrix.category }}--${{ matrix.mode }}.json
           if-no-files-found: error
 
   insn-summary:
     needs: [scripts, component, insn-reference, insn-qemu, insn]
-    if: always() && !cancelled() && needs.component.result == 'success'
+    if: ${{ !cancelled() && needs.component.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions: {contents: read}
@@ -467,13 +523,15 @@ jobs:
               # Keep all surviving records even if a different category or
               # one auxiliary child failed. summary.py fails on omissions.
               members=$(tar tzf "$archive") || members=''
-              for name in manifest.json native.json qemu.json aux-native.json aux-qemu.json; do
+              for name in manifest.json native.json qemu.json aux-native.json aux-qemu.json native-supplement.json qemu-supplement.json; do
                 if grep -Fxq "reference/$name" <<< "$members"; then
                   tar xzf "$archive" -C "refs/$cat" --strip-components=1 "reference/$name"
                 fi
               done
             fi
             for mode in interpret-only lite-translate-or-interpret two-gear; do
+              extra="shards/insn-results-$cat-$mode/$mode-supplement.json"
+              if [[ -f "$extra" ]]; then cp "$extra" "results/$cat/$mode-supplement.json"; fi
               f="shards/insn-results-$cat-$mode/$mode.json"
               if [[ -f "$f" ]]; then cp "$f" "results/$cat/$mode.json"; fi
               a="shards/insn-results-$cat-$mode/aux-$mode.json"
@@ -492,9 +550,12 @@ jobs:
             fp-baseline-transition.jsonl
             pending.tsv
             deferred.tsv
+            pending-signal-abi.tsv
+            tests/insn/a7-pending.tsv
             native-defined-guest-undefined.tsv
             both-references-guest-undefined.tsv
             decoder-unsupported.tsv
+            system-registers.tsv
             decoder-defined-guest-undefined.tsv
             errors.json
             memory-scenarios.tsv
@@ -1259,7 +1320,7 @@ jobs:
   # The only check the merge queue requires. Matrix job names change with the
   # test lists, and most jobs are skipped when nothing in the component changed.
   all-checks:
-    needs: [scripts, insn-memory-fixture, insn-protocol, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
+    needs: [scripts, insn-memory-fixture, insn-protocol, approve-full, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

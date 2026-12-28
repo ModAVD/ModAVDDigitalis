@@ -39,10 +39,12 @@ signal/nested
 signal/register-restoration
 signal/segv-address-registers
 signal/synchronous
+smc/adjacent-data-repeated-execution
 smc/concurrent-patch-execute
 smc/ic-ivau-isb
 smc/mprotect
 smc/munmap-remap
+smc/rewrite-after-installed-translation
 target/inline_asm_tests
 target/ndk_program_tests_static
 upstream/tests/inline_asm_tests/get_fp64_literal.S

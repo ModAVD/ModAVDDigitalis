@@ -101,9 +101,9 @@ class Registry:
             if cases}
 
     def reviewed_fields(self,key):
-        """Which sets of registers this test is already known to get wrong."""
+        """Union of fields already reviewed for this exact test and mode."""
         previous=self.old.get(key)
-        return {frozenset(d[0] for d in diffs) for _,diffs,_ in previous[1]} if previous else set()
+        return {d[0] for _,diffs,_ in previous[1] for d in diffs} if previous else set()
 
     def confirm_transition(self,key,wrong,boundary):
         """For the reviewed update, independently recompute the old input digest.

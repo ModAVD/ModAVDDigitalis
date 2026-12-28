@@ -11,7 +11,7 @@ import subprocess
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 
-from descriptors import CATEGORIES, inventory, entries as plan_entries, OWNERS
+from descriptors import CATEGORIES, inventory, entries as plan_entries, OWNERS, category_form, IRG_WORD, IRG_FRAME_KEY
 from integer import form_for
 
 HERE=Path(__file__).resolve().parent
@@ -149,10 +149,13 @@ def adr(reg,label):
     return [f"adrp {reg},{label}",f"add {reg},{reg},:lo12:{label}"]
 
 
-def source(entries,heavy_only=frozenset(),literal_pattern=None,signal_receipt=False,memory_layout=False):
+def source(entries,heavy_only=frozenset(),literal_pattern=None,signal_receipt=False,memory_layout=False,fixture=None):
     # All control metadata lives in ordinary fixed objects. No tested stack
     # address is dereferenced. TPIDR_EL0 is used solely as an X30 scratch slot
     # after leaving the instruction region, then restored before service I/O.
+    if getattr(fixture,"zero",False):
+        import branch_zero
+        return branch_zero.assembly(entries,heavy_only,LAYOUT)
     out=[".global _start",".global safe_stack",".text","_start:",*adr("x0","safe_stack"),"mov sp,x0",
          "mrs x0,tpidr_el0",*adr("x1","original_tls"),"str x0,[x1]",
          "service:","mov x0,#0",*adr("x1","header"),"mov x2,#24","bl read_exact",
@@ -163,40 +166,50 @@ def source(entries,heavy_only=frozenset(),literal_pattern=None,signal_receipt=Fa
          *adr("x3","seed_buf"),"str x3,[x4,#24]",
          f"mov x2,#{RECORD}","mul x2,x1,x2","mov x0,#0","mov x1,x3","bl read_exact",
          "dispatch:",*adr("x30","meta"),"ldr x30,[x30]","br x30"]
+    if getattr(fixture,"auth",False):
+        pos=out.index("service:")+1
+        out[pos:pos]=[*adr("x8","auth_seen"),"str xzr,[x8]"]
     sites_at=len(out)
     for ix,(key,word,chain) in enumerate(entries):
         out += [".balign 16"]
         start_label=f"probe_{ix}"
-        leading=chain.get("leading",[]) if isinstance(chain,dict) else []
-        if word in heavy_only or leading:
-            start_label=f"hot_{ix}"
-            # ORR XZR,XZR,XZR changes no recorded architectural state and has
-            # a lite translation, letting a hot region grow over a heavy-only
-            # target such as CLS. The tested PC remains a separate symbol.
-            out += [f".global {start_label}",f"{start_label}:"]
-            if word in heavy_only: out.append(".inst 0xaa1f03ff")
-            out.extend(leading)
-        out += [f".global probe_{ix}",f"probe_{ix}:",f".inst 0x{word}"]
-        if isinstance(chain,dict):
-            out.extend(chain.get("after",[]))
-        elif isinstance(chain,(list,tuple)):
-            out.extend(chain)
-        elif chain:
-            rd=int(word,16)&31
-            if rd!=31:
-                out.append(f"eor x25,x25,x{rd}")
-            out.append("adc x26,x26,x27")
-        out += [f".global end_{ix}",f"end_{ix}:"]
-        # Test-only bookkeeping after the measured block (e.g. the bounded
-        # retry branch of a legal LL/SC operation), before capturing state.
-        if isinstance(chain,dict): out.extend(chain.get("outside",[]))
-        out += ["b capture",".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
+        if fixture is not None:
+            start_label=fixture.start(ix,word,heavy_only)
+        else:
+            leading=chain.get("leading",[]) if isinstance(chain,dict) else []
+            if word in heavy_only or leading:
+                start_label=f"hot_{ix}"
+                # ORR XZR,XZR,XZR changes no recorded architectural state and has
+                # a lite translation, letting a hot region grow over a heavy-only
+                # target such as CLS. The tested PC remains a separate symbol.
+                out += [f".global {start_label}",f"{start_label}:"]
+                if word in heavy_only: out.append(".inst 0xaa1f03ff")
+                out.extend(leading)
+            out += [f".global probe_{ix}",f"probe_{ix}:",f".inst 0x{word}"]
+            if isinstance(chain,dict):
+                out.extend(chain.get("after",[]))
+            elif isinstance(chain,(list,tuple)):
+                out.extend(chain)
+            elif chain:
+                rd=int(word,16)&31
+                if rd!=31:
+                    out.append(f"eor x25,x25,x{rd}")
+                out.append("adc x26,x26,x27")
+            out += [f".global end_{ix}",f"end_{ix}:"]
+            # Test-only bookkeeping after the measured block (e.g. the bounded
+            # retry branch of a legal LL/SC operation), before capturing state.
+            if isinstance(chain,dict): out.extend(chain.get("outside",[]))
+            out += ["b capture"]
+        out += [".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
+        if fixture is not None and hasattr(fixture,"prepare"):out.extend(fixture.prepare(ix,word,LAYOUT))
         # Initialize scratch memory and its two canaries before loading guest V registers.
         out += adr("x29","data_arena")
         start=LAYOUT["pre_guard"]
         out.append(f"add x28,x30,#{start}")
         for off in range(0,LAYOUT.size-start,32):
             out += [f"ldp q0,q1,[x28,#{off}]",f"stp q0,q1,[x29,#{off}]"]
+        for owner in set(OWNERS.values()):
+            if hasattr(owner, "setup"): out.extend(owner.setup(word))
         for name in ("NZCV","FPSR","FPCR"):
             out += [f"ldr x0,[x30,#{LAYOUT[name]}]",f"msr {name.lower()},x0"]
         out += [f"ldr x0,[x30,#{LAYOUT['SP']}]","mov sp,x0"]
@@ -206,6 +219,8 @@ def source(entries,heavy_only=frozenset(),literal_pattern=None,signal_receipt=Fa
         # forward-region fusion cannot consume the test point's hot counter.
         out.append(f"ldr x30,[x30,#{LAYOUT['X30']}]")
         if isinstance(chain,dict): out.extend(chain.get("before",[]))
+        for owner in set(OWNERS.values()):
+            if hasattr(owner,"before_target"): out.extend(owner.before_target(word))
         out.append(f"b {start_label}")
     sites=out[sites_at:]
     del out[sites_at:]
@@ -223,6 +238,7 @@ def source(entries,heavy_only=frozenset(),literal_pattern=None,signal_receipt=Fa
     out.append(f"add x28,x30,#{start}")
     for off in range(0,LAYOUT.size-start,32):
         out += [f"ldp q0,q1,[x29,#{off}]",f"stp q0,q1,[x28,#{off}]"]
+    if fixture is not None and hasattr(fixture,"capture"):out.extend(fixture.capture(LAYOUT))
     out += [*adr("x0","original_tls"),"ldr x0,[x0]","msr tpidr_el0,x0",
             *adr("x0","safe_stack"),"mov sp,x0",*adr("x9","meta"),"ldr x0,[x9,#16]",
             "cbz x0,report","sub x0,x0,#1","str x0,[x9,#16]","cbnz x0,dispatch",
@@ -261,10 +277,10 @@ def source(entries,heavy_only=frozenset(),literal_pattern=None,signal_receipt=Fa
         out.append(f"data_arena: .skip {LAYOUT.size-start}")
     out += [f"seed_buf: .skip {RECORD*MAX_CASES}",
             ".balign 4096",".skip 8192","safe_stack:",'.section .note.GNU-stack,"",%progbits']
-    if signal_receipt:
+    if signal_receipt or fixture is not None:
         import sigill_protocol
         sigill_protocol.install(out,alternate_stack=memory_layout)
-    return "\n".join(out)+"\n"
+    return "\n".join(out)+"\n"+(fixture.assembly(LAYOUT) if fixture is not None else "")
 
 
 def mops_prerequisites(entry,asm):
@@ -315,6 +331,11 @@ def build(args):
     subprocess.run(["ld","-static","-o",caps,cap_obj],check=True)
     cap_obj.unlink()
     manifest["caps_elf"]=caps.name
+    if args.category=="sys-traps":
+        import traps
+        manifest["trap_forms"]={w:category_form(selected,args.category,w).name for _,w,_ in entries}
+        manifest["trap_original"]=sorted(original & {w for _,w,_ in entries})
+        return traps.build(args,entries,manifest)
     literal_pattern=None
     if memory_layout and any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries):
         literal_pattern=args.output/"literal-payload.bin"
@@ -325,21 +346,40 @@ def build(args):
     for lo in range(0,len(entries),128):
         chunk=entries[lo:lo+128]; elf=args.output/f"probe-{lo//128:03d}"
         src=elf.with_suffix(".S"); obj=elf.with_suffix(".o")
-        src.write_text(source(chunk,heavy_only,literal_pattern,
-                              signal_receipt=memory_layout or getattr(OWNERS[args.category],"observe_tiers",False),
-                              memory_layout=memory_layout))
+        owner=OWNERS[args.category]
+        fixture=owner.Fixture(chunk,heavy_only) if hasattr(owner,"Fixture") else None
+        src.write_text(source(chunk,heavy_only,literal_pattern=literal_pattern,signal_receipt=memory_layout or getattr(owner,"observe_tiers",False) or owner.__name__=="system" or getattr(owner,"signal_receipt",False),memory_layout=memory_layout,fixture=fixture))
+        linker=elf.with_suffix(".ld")
+        link_args=[]
+        if fixture is not None and not getattr(fixture,"zero",False):
+            linker.write_text(fixture.linker())
+            link_args=["-z","max-page-size=65536","-T",str(linker)]
         subprocess.run(["as","-o",obj,src],check=True)
-        subprocess.run(["ld","-static","-o",elf,obj],check=True)
+        if getattr(fixture,"zero",False):
+            import branch_zero
+            subprocess.run(branch_zero.link("gcc",obj,elf,chunk,LAYOUT,HERE/"branch-zero.c"),check=True)
+        else:subprocess.run(["ld","-static",*link_args,"-o",elf,obj],check=True)
         syms=subprocess.check_output(["nm","-n",elf],text=True)
-        addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(data_arena|safe_stack|probe_\d+|hot_\d+|end_\d+)$",syms,re.M)}
-        pcs=[addr for name,addr in addresses.items() if name.startswith("probe_")]
-        asm=subprocess.check_output(["objdump","-d","--start-address="+str(min(pcs)-16),
-                                     "--stop-address="+str(max(pcs)+8),elf],text=True)
-        decoded={int(m[1]):(m[2],m[3].strip()) for m in re.finditer(
-              r"^\s*[0-9a-f]+ <probe_(\d+)>:\n\s*[0-9a-f]+:\s+([0-9a-f]{8})\s+([^\n]+)",asm,re.M)}
-        if len(decoded)!=len(chunk) or any(decoded[ix][0]!=w for ix,(_,w,_) in enumerate(chunk)):
-            raise ValueError(f"probe site missing or raw word changed: {elf}")
-        dis={ix:value[1] for ix,value in decoded.items()}
+        addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(flow_\w+|branch_land[0-2]|data_arena|safe_stack|probe_\d+|hot_\d+|end_\d+)$",syms,re.M)}
+        if fixture is not None:
+            asm=subprocess.check_output(["objdump","-d",elf],text=True)
+            decoded={int(m[1],16):(m[2].lower(),m[3].strip()) for m in re.finditer(
+                r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+([^\n]+)",asm,re.M)}
+            dis={}
+            for ix,(_,word,_) in enumerate(chunk):
+                pc=addresses[f"probe_{ix}"]; emitted=decoded.get(pc)
+                if not emitted or emitted[0]!=word:
+                    raise ValueError(f"{elf}: probe {ix} at {pc:x} does not contain {word}: {emitted}")
+                dis[ix]=emitted[1]
+        else:
+            pcs=[addr for name,addr in addresses.items() if name.startswith("probe_")]
+            asm=subprocess.check_output(["objdump","-d","--start-address="+str(min(pcs)-16),
+                                         "--stop-address="+str(max(pcs)+8),elf],text=True)
+            decoded={int(m[1]):(m[2],m[3].strip()) for m in re.finditer(
+                  r"^\s*[0-9a-f]+ <probe_(\d+)>:\n\s*[0-9a-f]+:\s+([0-9a-f]{8})\s+([^\n]+)",asm,re.M)}
+            if len(decoded)!=len(chunk) or any(decoded[ix][0]!=w for ix,(_,w,_) in enumerate(chunk)):
+                raise ValueError(f"probe site missing or raw word changed: {elf}")
+            dis={ix:value[1] for ix,value in decoded.items()}
         entry_records=[
             {"key":k,"word":w,"chain":c,"pc":addresses[f"probe_{ix}"],"hot_pc":addresses.get(f"hot_{ix}",addresses[f"probe_{ix}"]),"end_pc":addresses[f"end_{ix}"],"asm":dis[ix],
              "index":ix,"form":layout_selected[w].name,"original":w in original}
@@ -348,12 +388,12 @@ def build(args):
             if isinstance(entry["chain"],dict) and entry["chain"].get("mops"):
                 entry["mops_prerequisites"]=mops_prerequisites(entry,asm)
         chunk_record={"elf":elf.name,"stack":addresses["safe_stack"],
-            "symbols":{"data_arena":addresses["data_arena"],"safe_stack":addresses["safe_stack"]},
+            "symbols":{k:v for k,v in addresses.items() if k in ("data_arena","safe_stack") or k.startswith(("flow_","branch_land"))},
             "entries":[e for e in entry_records if e["key"] in active_keys]}
         if memory_layout:
             chunk_record["pending_layout_slots"]=[e for e in entry_records if e["key"] not in active_keys]
         manifest["chunks"].append(chunk_record)
-        src.unlink();obj.unlink()
+        src.unlink();obj.unlink();linker.unlink(missing_ok=True)
     if literal_pattern is not None: literal_pattern.unlink()
     if not active_entries: raise ValueError("empty active category")
     (args.output/"manifest.json").write_text(json.dumps(manifest,indent=2))

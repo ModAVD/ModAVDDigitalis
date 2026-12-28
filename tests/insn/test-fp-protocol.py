@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert reviewed.observe(sample["key"],[dict(sample,input="aa"*32)],"Hh")=="failed"
     assert reviewed.observe(sample["key"],[dict(sample,diffs=[dict(sample["diffs"][0],actual="01")])],"Hh")=="failed"
     assert reviewed.observe(sample["key"],[],"Hh")=="unexpected-pass"
-    assert reviewed.reviewed_fields(sample["key"])=={frozenset(["FPSR"])}
+    assert reviewed.reviewed_fields(sample["key"])=={"FPSR"}
     assert reviewed.reviewed_fields("1e222820")==set()
     fresh=dict(sample,case=0)
     assert reviewed.first_new(sample["key"],[sample],"Hh") is None
@@ -175,33 +175,47 @@ for buf,nan in ((e,0x7f800001),(a,0xffc00001)):
     write(buf,"V0",nan); write(buf,"V24",nan)
 assert cl()["kind"]=="nan" and cl()["nan_quiet"] and cl()["nan_sign"]
 # A registered kind of default-FPCR error stays known on random inputs; any other does not.
-def detail(case,want,got,name="V0",group="default",nan=()):
-    return {"case":case,"group":group,"nan_lanes":list(nan),
-            "diffs":[{"field":name,"expected":want,"actual":got}]}
-def fresh_errors(*rows): return [d["case"] for d in severity.new_default_errors(rows,20)]
-stale=detail(3,"017e0000","017e55aa")  # FMOV H,W with the upper bytes left over
-assert fresh_errors(stale,detail(20,"34120000","34120077"))==[]
-assert fresh_errors(stale,detail(20,"34120000","35120077"))==[20]  # a moved byte is wrong
-assert fresh_errors(detail(20,"34120000","34120077"))==[20]
-assert fresh_errors(stale,detail(20,"34120000","34120077","V1"))==[20]
-assert fresh_errors(dict(stale,group="FZ"),detail(20,"34120000","34120077"))==[20]
-assert fresh_errors(detail(20,"34120000","34120077",group="FZ"))==[]
-lost=detail(3,"017e","ff7b",nan=[["V0",0,True,False]])  # FMAXNM drops a signalling NaN
-assert fresh_errors(lost,detail(20,"027e","003c",nan=[["V0",0,True,False]]))==[]
-assert fresh_errors(lost,detail(20,"0040","003c",nan=[["V0",0,False,False]]))==[20]  # wrong maximum
-# The same through real records, including which exchange of NaN and number is recorded.
-probe={"key":"probe","word":"1ee16800","asm":"fmaxnm h0, h0, h1"}
-def record(value):
-    r=bytearray(oracle.RECORD); write(r,"V0",value); return r
-def observe(*pairs):
-    report=severity.Report(fp,probe,"two-gear","H"*len(pairs),54017,oracle.LAYOUT)
-    for i,(want,got) in enumerate(pairs):
-        want,got=record(want),record(got)
-        report.add(i,bytes(oracle.RECORD),want,got,{"case":i,"diffs":[{"field":"V0",
-            "expected":severity.field(want,oracle.LAYOUT,"V0").hex(),"actual":severity.field(got,oracle.LAYOUT,"V0").hex()}]})
-    return report.details
-assert severity.new_default_errors(observe((0x7e01,0x7bff),(0x7e02,0x3c00)),1)==[]
-assert [d["case"] for d in severity.new_default_errors(observe((0x7e01,0x7bff),(0x4000,0x3c00)),1)]==[1]
+def record(name,value):
+    r=bytearray(oracle.RECORD); write(r,name,value); return r
+def observe(owner,probe,*pairs):
+    """pairs: expected and actual value of register D, optionally the FPCR."""
+    report=severity.Report(owner,probe,"two-gear","H"*len(pairs),54017,oracle.LAYOUT)
+    name="V"+str(int(probe["word"],16)&31)
+    for i,(want,got,*fpcr) in enumerate(pairs):
+        blob=record("FPCR",fpcr[0] if fpcr else 0); want,got=record(name,want),record(name,got)
+        report.add(i,bytes(blob),want,got,{"case":i,"diffs":[{"field":name,
+            "expected":severity.field(want,oracle.LAYOUT,name).hex(),"actual":severity.field(got,oracle.LAYOUT,name).hex()}]})
+    return report
+def verdict(owner,probe,*pairs):
+    """Every pair but the last is a fixed input: is the last red, and is it counted?"""
+    red,counted=observe(owner,probe,*pairs).new_default_errors(len(pairs)-1)
+    return len(red),len(counted)
+fmov={"key":"probe","word":"1ee70020","asm":"fmov h0, w1"}  # upper bytes left over
+assert verdict(fp,fmov,(0x7e01,0xaa557e01),(0x1234,0x77001234))==(0,0)
+assert verdict(fp,fmov,(0x7e01,0xaa557e01),(0x1234,0x77001235))==(1,0)  # a moved byte is wrong
+assert verdict(fp,fmov,(0x1234,0x77001234))==(1,0)
+assert verdict(fp,fmov,(0x7e01,0xaa557e01,1<<24),(0x1234,0x77001234))==(1,0)  # only known with FZ
+assert verdict(fp,fmov,(0x1234,0x77001234,1<<24))==(0,0)
+fmaxnm={"key":"probe","word":"1ee16800","asm":"fmaxnm h0, h0, h1"}  # drops a signalling NaN
+assert verdict(fp,fmaxnm,(0x7e01,0x7bff),(0x7e02,0x3c00))==(0,0)
+assert verdict(fp,fmaxnm,(0x7e01,0x7bff),(0x4000,0x3c00))==(1,0)  # wrong maximum
+fadd={"key":"probe","word":"1e222820","asm":"fadd s0, s1, s2"}
+assert verdict(fp,fadd,(0x3f800000,0x3f800001),(0x40000000,0x40000003))==(0,0)
+assert verdict(fp,fadd,(0x3f800000,0x3f800001),(0x40000000,0xc0000000))==(1,0)  # wrong sign
+# Vector: the same error in another lane is known, another kind or register byte is not.
+import vector
+frecpe={"key":"probe","word":"0ef9d839","asm":"frecpe v25.4h, v1.4h","form":"frecpe"}
+lane=lambda i,v:v<<(16*i)
+assert verdict(vector,frecpe,(lane(0,0x3bfc),lane(0,0x3c00)),(lane(3,0x37fc),lane(3,0x3800)))==(0,0)
+assert verdict(vector,frecpe,(lane(0,0x3bfc),lane(0,0x3c00)),(lane(3,0x7e00),lane(3,0x3800)))==(1,0)
+assert verdict(vector,frecpe,(lane(0,0x3bfc),lane(0,0x3c00)),(lane(1,0x37fc),lane(1,0xb7fc)))==(1,0)
+assert verdict(vector,frecpe,(lane(0,0x3bfc),lane(0,0x3c00)),(0,1<<64))==(1,0)  # cleared half
+# Another NaN payload beside a known error is not a new numerical error.
+assert verdict(vector,frecpe,(lane(0,0x3bfc),lane(0,0x3c00)),
+               (lane(1,0x7e00)|lane(2,0x37fc),lane(1,0x7e01)|lane(2,0x3800)))==(0,0)
+# Few default fixed inputs: a kind known under another FPCR is counted, a new one is red.
+assert verdict(vector,frecpe,(lane(0,0x3bfc),lane(0,0x3c00),1<<22),(lane(3,0x37fc),lane(3,0x3800)))==(0,1)
+assert verdict(vector,frecpe,(lane(0,0x3bfc),lane(0,0x3c00),1<<22),(lane(3,0x7e00),lane(3,0x3800)))==(1,0)
 # FP16 storage conversion does not imply support for FP16 arithmetic.
 assert guest_caps.required({"word":"1e23c020","asm":"fcvt h0, s1"})==["fp"]
 # The old hash is independently reconstructed from unchanged historical case IDs.
