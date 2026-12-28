@@ -1,0 +1,201 @@
+diff --git a/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir.h b/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir.h
+index 7fbdd929576d90ba9b93e6da4efb309b238ebd7d..e833c9b4ff9529dfdd4054b86f898273a9903d8c 100644
+--- a/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir.h
++++ b/cpu_emulation/backend/include/berberis/backend/x86_64/machine_ir.h
+@@ -968,6 +968,7 @@ class MachineIR : public berberis::MachineIR {
+     if (insn->opcode() != kMachineOpMovqMemBaseDispReg &&
+         insn->opcode() != kMachineOpMovdqaMemBaseDispXReg &&
+         insn->opcode() != kMachineOpMovwMemBaseDispReg &&
++        insn->opcode() != kMachineOpMovwMemBaseDispImm &&
+         insn->opcode() != kMachineOpMovsdMemBaseDispXReg &&
+         insn->opcode() != kMachineOpMovqMemBaseDispImm) {
+       return false;
+diff --git a/cpu_emulation/backend/x86_64/insn_folding.cc b/cpu_emulation/backend/x86_64/insn_folding.cc
+index 8a3f6e7a8c790aa15670318a19ed26be378d3be5..484be9f449b3288e397243fd7a6748b3fc2b88c1 100644
+--- a/cpu_emulation/backend/x86_64/insn_folding.cc
++++ b/cpu_emulation/backend/x86_64/insn_folding.cc
+@@ -234,6 +234,11 @@ berberis::MachineInsn* InsnFolding::NewImmInsnFromRegInsn(const berberis::Machin
+       folded_insn = machine_ir_->NewInsn<ImullRegRegImm>(
+           insn->RegAt(0), insn->RegAt(0), imm32, insn->RegAt(2));
+       break;
++    case kMachineOpMovwMemBaseDispReg:
++      folded_insn = machine_ir_->NewInsn<MovwOpImm>(
++          {.base = insn->RegAt(0), .disp = static_cast<int32_t>(AsMachineInsnX86_64(insn)->disp())},
++          static_cast<int16_t>(imm32));
++      break;
+     case kMachineOpMovlMemBaseDispReg:
+       folded_insn = machine_ir_->NewInsn<MovlOpImm>(
+           {.base = insn->RegAt(0), .disp = static_cast<int32_t>(AsMachineInsnX86_64(insn)->disp())},
+@@ -1002,6 +1007,7 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldInsn(
+       }
+       return TryFoldRedundantMovl(insn_it);
+     }
++    case kMachineOpMovwMemBaseDispReg:
+     case kMachineOpMovlMemBaseDispReg:
+     case kMachineOpShllRegReg:
+     case kMachineOpShrlRegReg:
+diff --git a/cpu_emulation/backend/x86_64/insn_folding_test.cc b/cpu_emulation/backend/x86_64/insn_folding_test.cc
+index 38e751f28894a5cfb12616a393477e47fb0d7d02..c6000c9add0dfde0d251c11b2e09ca7b28081924 100644
+--- a/cpu_emulation/backend/x86_64/insn_folding_test.cc
++++ b/cpu_emulation/backend/x86_64/insn_folding_test.cc
+@@ -860,6 +860,88 @@ TEST(InsnFoldingTest, SingleMovqMemBaseDispImm32Folding) {
+   EXPECT_EQ(folded_insn->recovery_bb(), recovery_bb);
+ }
+ 
++TEST(InsnFoldingTest, FoldLowWordStorePreservesRecovery) {
++  Arena arena;
++  MachineIR machine_ir(&arena);
++  MachineIRBuilder builder(&machine_ir);
++  auto* bb = machine_ir.NewBasicBlock();
++  auto* done = machine_ir.NewBasicBlock();
++  auto* recovery_bb = machine_ir.NewBasicBlock();
++  machine_ir.AddEdge(bb, done);
++  machine_ir.AddEdge(bb, recovery_bb);
++  MachineReg value = machine_ir.AllocVReg();
++
++  builder.StartBasicBlock(bb);
++  // MOVW stores just the low word, even if the whole constant does not fit
++  // into a sign-extended 32-bit immediate.
++  builder.Gen<MovqRegImm>(value, 0x3'1234'8100);
++  builder.Gen<MovwOpReg>({.base = kMachineRegRAX, .disp = 6}, value);
++  builder.SetRecoveryPointAtLastInsn(recovery_bb);
++  builder.SetRecoveryWithGuestPCAtLastInsn(42);
++
++  builder.Gen<Branch>(done);
++  builder.StartBasicBlock(done);
++  builder.Gen<Jump>(kNullGuestAddr);
++  builder.StartBasicBlock(recovery_bb);
++  builder.Gen<MovqOpReg>({.base = kCPUStatePointer, .disp = 8}, value);
++  builder.Gen<Jump>(42);
++
++  RenameVRegs(&machine_ir);
++  FoldInsns(&machine_ir);
++  ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
++  // Only the recovery edge needs the full value after folding the store.
++  ASSERT_EQ(bb->live_out().size(), 1u);
++  EXPECT_EQ(bb->live_out().front(), bb->insn_list().front()->RegAt(0));
++  auto* folded = *std::next(bb->insn_list().begin());
++  ASSERT_EQ(kMachineOpMovwMemBaseDispImm, folded->opcode());
++  EXPECT_EQ(kMachineRegRAX, folded->RegAt(0));
++  EXPECT_EQ(0x8100u, static_cast<uint16_t>(AsMachineInsnX86_64(folded)->imm()));
++  EXPECT_EQ(6u, AsMachineInsnX86_64(folded)->disp());
++  EXPECT_EQ(42u, folded->recovery_pc());
++  EXPECT_EQ(recovery_bb, folded->recovery_bb());
++}
++
++TEST(InsnFoldingTest, FoldedWordStoreInvalidatesBothOverlappingContextReads) {
++  for (bool writes_context : {false, true}) {
++    Arena arena;
++    MachineIR machine_ir(&arena);
++    MachineIRBuilder builder(&machine_ir);
++    auto* bb = machine_ir.NewBasicBlock();
++    auto first = machine_ir.AllocVReg();
++    auto second = machine_ir.AllocVReg();
++    auto value = machine_ir.AllocVReg();
++    auto flags = machine_ir.AllocVReg();
++    const auto base = writes_context ? kCPUStatePointer : kMachineRegRDI;
++    builder.StartBasicBlock(bb);
++    builder.Gen<MovqRegOp>(first, {.base = kCPUStatePointer, .disp = 8});
++    builder.Gen<MovqRegOp>(second, {.base = kCPUStatePointer, .disp = 16});
++    builder.Gen<MovlRegImm>(value, 0x12348100);
++    // The last byte of the first load and the first byte of the second
++    // both change. DefMap must see the replacement as a context write.
++    builder.Gen<MovwOpReg>({.base = base, .disp = 15}, value);
++    builder.Gen<CmpqRegImm>(first, 14, flags);
++    builder.Gen<CmpqRegImm>(second, 15, flags);
++
++    const auto last = FoldInsnsAndGetLastInsnIt(&machine_ir, bb);
++    ASSERT_EQ((*std::prev(last, 2))->opcode(), kMachineOpMovwMemBaseDispImm);
++    const auto expected = writes_context ? kMachineOpCmpqRegImm : kMachineOpCmpqMemBaseDispImm;
++    EXPECT_EQ((*std::prev(last))->opcode(), expected);
++    EXPECT_EQ((*last)->opcode(), expected);
++  }
++}
++
++TEST(InsnFoldingTest, UnknownWordStoreKeepsRegister) {
++  Arena arena;
++  MachineIR machine_ir(&arena);
++  MachineIRBuilder builder(&machine_ir);
++  auto* bb = machine_ir.NewBasicBlock();
++  builder.StartBasicBlock(bb);
++  builder.Gen<MovwOpReg>({.base = kMachineRegRAX, .disp = 4}, kMachineRegRDI);
++  auto* insn = *FoldInsnsAndGetLastInsnIt(&machine_ir, bb);
++  ASSERT_EQ(kMachineOpMovwMemBaseDispReg, insn->opcode());
++  EXPECT_EQ(kMachineRegRDI, insn->RegAt(1));
++}
++
+ TEST(InsnFoldingTest, SingleMovlMemBaseDispImm32Folding) {
+   Arena arena;
+   MachineIR machine_ir(&arena);
+diff --git a/cpu_emulation/backend/x86_64/lir_instructions.json b/cpu_emulation/backend/x86_64/lir_instructions.json
+index 1225274410a2c3d96688e25396ee179621932b56..cbe4e42215a4df6c29e6fe0549dbaeb4e3c4389f 100644
+--- a/cpu_emulation/backend/x86_64/lir_instructions.json
++++ b/cpu_emulation/backend/x86_64/lir_instructions.json
+@@ -207,6 +207,7 @@
+         "MovsxwlRegReg",
+         "MovsxwqRegMemInsns",
+         "MovsxwqRegReg",
++        "MovwMemImmInsns",
+         "MovwMemRegInsns",
+         "MovwRegMemInsns",
+         "MovzxblRegMemInsns",
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+index 56e4e3ec542a4f02e36d8a6c07972246ed0ef5a0..840e0d1653e9feda2fabae3d719221b34a37c8a6 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+@@ -499,6 +499,55 @@ TEST_F(Arm64HeavyFaultDifferentialFuzz, SharedPairTbiPreciseFaults) {
+   }
+ }
+ 
++TEST_F(Arm64HeavyFaultDifferentialFuzz, HalfwordStoreFaultPreservesFullSource) {
++  const uint32_t code[] = {
++      0x928fdfe3u,  // MOVN X3, #0x7eff
++      0x79000d43u,  // STRH W3, [X10, #6]
++      0xd2800083u,  // MOVZ X3, #4
++  };
++  const GuestAddr start = ToGuestAddr(code);
++  const GuestAddr end = start + sizeof(code);
++  MachineCode mc;
++  auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, {.end_pc = end});
++  ASSERT_TRUE(ok);
++  ASSERT_EQ(stop, end);
++  ASSERT_EQ(num, std::size(code));
++  TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++  ScopedExecRegion exec(&mc);
++  ASSERT_EQ(exec.recovery_map().size(), 1u);
++
++  // The next MOVZ kills X3 on success. Recovery still needs all 64 bits.
++  std::memset(guard_ - 1, 0x5a, 4);
++  const GuestAddr base = ToGuestAddr(guard_ - 6);
++  state_.cpu.x[3] = 0xdead;
++  state_.cpu.x[10] = base;
++  state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++  state_.cpu.insn_addr = start;
++  g_recovery_map = &exec.recovery_map();
++  g_num_faults = 0;
++  MprotectOrDie(guard_, kPageSize, PROT_NONE);
++  TestingRunGeneratedCode(&state_, exec.get(), start + 4);
++  MprotectOrDie(guard_, kPageSize, PROT_READ | PROT_WRITE);
++  g_recovery_map = nullptr;
++  ASSERT_EQ(g_num_faults, 1);
++  EXPECT_EQ(state_.cpu.insn_addr, start + 4);
++  EXPECT_EQ(state_.cpu.x[3], 0xffff'ffff'ffff'8100ULL);
++  EXPECT_EQ(state_.cpu.x[10], base);
++  EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++  EXPECT_EQ(guard_[0], 0x5a);
++  EXPECT_EQ(guard_[1], 0x5a);
++
++  // Reuse the same generated store on a writable page.
++  state_.cpu.insn_addr = start;
++  TestingRunGeneratedCode(&state_, exec.get(), end);
++  EXPECT_EQ(state_.cpu.insn_addr, end);
++  EXPECT_EQ(state_.cpu.x[3], 4u);
++  EXPECT_EQ(guard_[-1], 0x5a);
++  EXPECT_EQ(guard_[0], 0x00);
++  EXPECT_EQ(guard_[1], 0x81);
++  EXPECT_EQ(guard_[2], 0x5a);
++}
++
+ // NZCV must be exact at every fault, also behind the paths a CCMP joins.
+ TEST_F(Arm64HeavyFaultDifferentialFuzz, StraightLine) {
+   seed_ = 0x5EED'0001;

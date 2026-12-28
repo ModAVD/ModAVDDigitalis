@@ -1,0 +1,271 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc b/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
+index cb206f367a3702014d8ae238024dfb3489829a57..d5a162451fe6d3d96c91a81427f4148d5799c1f4 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds.cc
+@@ -81,7 +81,8 @@ AddressBounds::AddressBounds(Arena* arena,
+       loop_heads_(loop_heads),
+       pc_(start_pc),
+       at_insn_(arena),
+-      forward_jumps_(arena) {
++      forward_jumps_(arena),
++      copy_checks_(arena) {
+   const uint32_t checkable_regs = GetCheckableRegs(start_pc);
+   for (size_t reg = 0; reg < registers_.size(); reg++) {
+     const uint32_t bit = uint32_t{1} << reg;
+@@ -228,7 +229,10 @@ void AddressBounds::Jump(GuestAddr target) {
+     head.checked_regs = it->second.checked_regs;
+   }
+   const uint32_t checks_in_loop = at_insn_.ChecksSince(index);
+-  bool is_changed = false;
++  // Even identical bounds on the back edge do not imply equal values.
++  // Record this entry for the next pass if the jump can skip an assumed MOV.
++  bool is_changed =
++      std::find(copy_checks_.begin(), copy_checks_.end(), target) != copy_checks_.end();
+   for (size_t reg = 0; reg < registers.size(); reg++) {
+     const uint32_t bit = uint32_t{1} << reg;
+     Bound& bound = head.registers[reg];
+@@ -271,6 +275,7 @@ void AddressBounds::StartInsn(GuestAddr pc, uint32_t insn, bool follows_previous
+     JoinAll(&registers_, it->second.registers);
+     at_insn_.Invalidate();
+   }
++  previous_insn_ = follows_previous && pc == pc_ + 4 ? insn_ : 0;
+   pc_ = pc;
+   insn_ = insn;
+   is_base_checked_ = false;
+@@ -298,6 +303,17 @@ void AddressBounds::CheckBase() {
+   is_base_checked_ = true;
+   WriteReg(base_reg(), GetBase());
+   at_insn_.Check(base_reg());
++
++  // MOV Xd, Xn followed by LDR Xt, [Xn, #offset] checks the exact value
++  // copied to Xd. The check still precedes the load, even if Xt is Xn.
++  const uint8_t saved = previous_insn_ & 31;
++  if ((insn_ & 0xffc0'0000) == 0xf940'0000 && base_reg() != kSp &&
++      (previous_insn_ & 0xffff'ffe0) == (0xaa00'03e0 | (uint32_t{base_reg()} << 16)) &&
++      saved != kSp && saved != base_reg() && saved != (insn_ & 31) &&
++      !forward_jumps_.contains(pc_) && !loop_heads_->map.contains(pc_)) {
++    WriteReg(saved, GetBase());
++    copy_checks_.push_back(pc_);
++  }
+ }
+ 
+ bool AddressBounds::Use(Bound address) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds.h b/cpu_emulation/heavy_optimizer/arm64/address_bounds.h
+index fc5908a043f2642669754f096e176edd1bebc36b..714ffd7a545158f4b96675c95efac4f3e615da3c 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/address_bounds.h
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds.h
+@@ -136,6 +136,7 @@ class AddressBounds {
+   LoopHeads* const loop_heads_;
+   GuestAddr pc_;
+   uint32_t insn_ = 0;
++  uint32_t previous_insn_ = 0;
+   bool is_base_checked_ = false;
+   Registers registers_;
+   // A complete row anchors each group. Other rows record up to two updates
+@@ -236,6 +237,8 @@ class AddressBounds {
+   };
+   History at_insn_;
+   ArenaMap<GuestAddr, Registers> forward_jumps_;
++  // Checks shared with the preceding MOV rely on a single fall-through entry.
++  ArenaVector<GuestAddr> copy_checks_;
+   uint32_t entry_regs_ = 0;
+   bool hold_ = true;
+ };
+diff --git a/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc b/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
+index d4b2f0e9e6ac10ca6786a828753f5bac088afc6c..e50b32f93eaff694b564d734dc34aa22b0f2d78d 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/address_bounds_tests.cc
+@@ -145,6 +145,109 @@ class Arm64AddressBoundsTest : public ::testing::Test {
+   uint64_t seed_ = 0x5eed;
+ };
+ 
++TEST_F(Arm64AddressBoundsTest, CheckCopiedBaseOnlyOnTheFallThroughPath) {
++  constexpr GuestAddr kStart = 0x1000;
++  constexpr GuestAddr kLoad = kStart + 12;
++  enum class Path { kLoop, kForward, kStoreEntry, kBack, kFailed, kShifted, kOverwrite };
++  auto check = [&](Path path) {
++    AddressBounds::LoopHeads heads;
++    auto failed = [](GuestAddr pc) { return pc == kLoad ? 2u : 0u; };
++    for (int pass = 0; pass < 2; ++pass) {
++      Arena arena;
++      AddressBounds bounds(&arena, kStart,
++                           path == Path::kFailed ? +failed : NoFailedTagChecks, &heads);
++      // Both registers are unknown, so a back edge can preserve their
++      // individual bounds without preserving the equality of their values.
++      bounds.StartInsn(kStart, 0xa9400801, true);  // ldp x1, x2, [x0]
++      bounds.SetReg(1);
++      bounds.SetReg(2);
++      if (path == Path::kForward) {
++        bounds.StartInsn(kStart + 4, 0x35000043, true);  // cbnz w3, kLoad
++        bounds.Jump(kLoad);
++      } else if (path == Path::kStoreEntry) {
++        bounds.StartInsn(kStart + 4, 0x35000063, true);  // cbnz w3, kLoad + 4
++        bounds.Jump(kLoad + 4);
++      } else {
++        bounds.StartInsn(kStart + 4, 0xd503201f, true);
++      }
++      // mov x2, x1 or orr x2, xzr, x1, lsl #1
++      bounds.StartInsn(kStart + 8, path == Path::kShifted ? 0xaa0107e2 : 0xaa0103e2, true);
++      bounds.SetReg(2);
++      // ldr x1, [x1] or ldr x2, [x1]
++      bounds.StartInsn(kLoad, path == Path::kOverwrite ? 0xf9400022 : 0xf9400021, true);
++      ASSERT_FALSE(bounds.IsBaseUntagged());
++      if (bounds.CanCheckBase()) {
++        bounds.CheckBase();
++      } else {
++        bounds.MaskBase();
++      }
++      bounds.SetReg(path == Path::kOverwrite ? 2 : 1);
++      bounds.StartInsn(kLoad + 4, 0xf9000043, true);  // str x3, [x2]
++      const bool direct = bounds.IsBaseUntagged();
++      EXPECT_EQ(direct, path == Path::kLoop || (path == Path::kBack && pass == 0));
++      if (path == Path::kLoop) {
++        bounds.StartInsn(kLoad + 8, 0x35ffffa3, true);  // cbnz w3, kLoad - 4
++        bounds.Jump(kLoad - 4);
++      }
++      if (path != Path::kBack) {
++        EXPECT_TRUE(bounds.hold());
++        return;
++      }
++      if (!direct) {
++        bounds.CheckBase();
++      }
++      bounds.StartInsn(kLoad + 8, 0xf9400402, true);  // ldr x2, [x0, #8]
++      bounds.SetReg(2);
++      bounds.StartInsn(kLoad + 12, 0x35ffffa3, true);  // cbnz w3, kLoad
++      bounds.Jump(kLoad);
++      EXPECT_EQ(bounds.hold(), pass == 1);
++    }
++  };
++  for (auto path : {Path::kLoop, Path::kForward, Path::kStoreEntry, Path::kBack, Path::kFailed,
++                    Path::kShifted, Path::kOverwrite}) {
++    check(path);
++  }
++}
++
++// Checking the old X8 protects its copy, never the newly loaded X8.
++// Masking X8 cannot protect its copy, and a high MOVK kills a valid bound.
++TEST_F(Arm64AddressBoundsTest, CopiedBaseDoesNotSurviveMaskOrHighRewrite) {
++  constexpr GuestAddr kStart = 0x1000;
++  constexpr GuestAddr kLoad = kStart + 8;
++  auto failed = [](GuestAddr pc) { return pc == kLoad ? 1u << 8 : 0u; };
++  for (bool masked : {false, true}) {
++    Arena arena;
++    AddressBounds::LoopHeads heads;
++    AddressBounds bounds(&arena, kStart, masked ? +failed : NoFailedTagChecks, &heads);
++    bounds.StartInsn(kStart, 0xf9400008, true);  // ldr x8, [x0]
++    ASSERT_TRUE(bounds.IsBaseUntagged());
++    bounds.SetReg(8);
++    bounds.StartInsn(kStart + 4, 0xaa0803e2, true);  // mov x2, x8
++    bounds.SetReg(2);
++    bounds.StartInsn(kLoad, 0xf9400508, true);  // ldr x8, [x8, #8]
++    ASSERT_FALSE(bounds.IsBaseUntagged());
++    ASSERT_EQ(bounds.CanCheckBase(), !masked);
++    if (masked) {
++      bounds.MaskBase();
++    } else {
++      bounds.CheckBase();
++    }
++    bounds.SetReg(8);
++    EXPECT_EQ(bounds.registers()[8].bits, AddressBounds::kUnknown);
++    bounds.StartInsn(kLoad + 4, 0xf9000043, true);  // str x3, [x2]
++    EXPECT_EQ(bounds.IsBaseUntagged(), !masked);
++    if (masked) {
++      ASSERT_TRUE(bounds.CanCheckBase());
++      bounds.CheckBase();
++    }
++    bounds.StartInsn(kLoad + 8, 0xf2e00022, true);  // movk x2, #1, lsl #48
++    bounds.SetReg(2);
++    bounds.StartInsn(kLoad + 12, 0xf9400044, true);  // ldr x4, [x2]
++    EXPECT_FALSE(bounds.IsBaseUntagged());
++    EXPECT_EQ(bounds.entry_regs(), 1u);
++  }
++}
++
+ TEST_F(Arm64AddressBoundsTest, UpdatingAnEarlierLoopHeadPreservesItsSuccessor) {
+   Arena arena;
+   constexpr GuestAddr kStart = 0x1000;
+@@ -457,6 +560,20 @@ class Arm64HeavyTagCheckFuzz : public Arm64AddressBoundsTest {
+   uint32_t num_tagged_ = 1;
+ };
+ 
++TEST_F(Arm64HeavyTagCheckFuzz, LoadThroughSavedBase) {
++  const std::vector<uint32_t> code = {
++      0xf9400001,  // ldr x1, [x0]
++      0xaa0103e2,  // mov x2, x1
++      0xf9400421,  // ldr x1, [x1, #8]
++      0xf9000043,  // str x3, [x2]
++  };
++  for (int i = 0; i < 16; ++i) {
++    num_tagged_ = i % 2 ? 2 : 1 << 20;
++    RunOne(code, NoFailedTagChecks);
++    RunOne(code, SomeFailedTagChecks);
++  }
++}
++
+ TEST_F(Arm64HeavyTagCheckFuzz, SameResultAsInterpreter) {
+   int num_failed = 0, num_passed = 0;
+   for (int i = 0; i < 6000 && !HasFailure(); i++) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+index 840e0d1653e9feda2fabae3d719221b34a37c8a6..4f28e45eaccaca6339901e7c6a697ee59e1306c5 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+@@ -434,6 +434,58 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+   uint32_t num_data_regs_;
+ };
+ 
++// The LDR checks the pointer it overwrites. A fault at the STR must see
++// the loaded X1 and the old pointer in X2. A fault at the LDR sees both old values.
++TEST_F(Arm64HeavyFaultDifferentialFuzz, CopiedBaseFaultsAtLoadAndStore) {
++  const uint32_t code[] = {
++      0xf9400001,  // ldr x1, [x0]
++      0xaa0103e2,  // mov x2, x1
++      0xf9400021,  // ldr x1, [x1]
++      0xf9000043,  // str x3, [x2]
++      0xd2800088,  // mov x8, #4 (must not execute)
++  };
++  const GuestAddr start = ToGuestAddr(code);
++  const GuestAddr end = start + sizeof(code);
++  MachineCode mc;
++  auto [stop, ok, num] = HeavyOptimizeRegion(
++      start, &mc, {.end_pc = end, .get_failed_tag_checks = [](GuestAddr) { return 0u; }});
++  ASSERT_TRUE(ok);
++  ASSERT_EQ(stop, end);
++  ASSERT_EQ(num, 5u);
++  TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++  ScopedExecRegion exec(&mc);
++  ASSERT_EQ(exec.recovery_map().size(), 3u);
++
++  constexpr uint64_t kValue = 0x1122334455667788ULL;
++  const uint64_t pointer = ToGuestAddr(guard_);
++  std::memcpy(data_, &pointer, sizeof(pointer));
++  std::memcpy(guard_, &kValue, sizeof(kValue));
++  for (bool store_fault : {false, true}) {
++    SCOPED_TRACE(store_fault);
++    const GuestAddr fault_pc = start + (store_fault ? 12 : 8);
++    state_.cpu.insn_addr = start;
++    state_.cpu.x[0] = ToGuestAddr(data_);
++    state_.cpu.x[1] = 0;
++    state_.cpu.x[2] = 0;
++    state_.cpu.x[3] = ~kValue;
++    state_.cpu.x[8] = 0xdead;
++    state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++    g_recovery_map = &exec.recovery_map();
++    g_num_faults = 0;
++    MprotectOrDie(guard_, kPageSize, store_fault ? PROT_READ : PROT_NONE);
++    TestingRunGeneratedCode(&state_, exec.get(), fault_pc);
++    MprotectOrDie(guard_, kPageSize, PROT_READ | PROT_WRITE);
++    g_recovery_map = nullptr;
++    ASSERT_EQ(g_num_faults, 1);
++    EXPECT_EQ(state_.cpu.insn_addr, fault_pc);
++    EXPECT_EQ(state_.cpu.x[1], store_fault ? kValue : pointer);
++    EXPECT_EQ(state_.cpu.x[2], pointer);
++    EXPECT_EQ(state_.cpu.x[8], 0xdeadu);
++    EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++    EXPECT_EQ(std::memcmp(guard_, &kValue, sizeof(kValue)), 0);
++  }
++}
++
+ // Test both halves independently. A second-half load fault must expose
+ // neither loaded register; a second-half store fault keeps the first store.
+ // Pre/post-index base cannot be committed before a fault.
