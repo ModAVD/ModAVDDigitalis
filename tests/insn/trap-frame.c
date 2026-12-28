@@ -21,9 +21,7 @@ extern const unsigned case_count, operations[];
 uintptr_t initial_sp;
 uint64_t operand,operand2;
 unsigned have_sme,mem_sme2,mem_sve21;
-/* Max reported ZVA block is 4 << 15. Align and leave two full guard
- * segments specifically for that case; other matrix/atomic tests remain
- * centred at byte 32768 with their original tighter bounds. */
+/* Matrix and atomic tests are centred at byte 32768 with tight bounds. */
 unsigned char arena[393216] __attribute__((aligned(131072)));
 extern const unsigned char base_regs[],index_regs[],address_shifts[];
 uintptr_t base_value;
@@ -149,29 +147,6 @@ static int mte_frame(unsigned long idx,char *line,size_t cap) {
 }
 /* FEAT_LSFE atomics: exact values from a private scalar and unchanged
  * boundaries, entirely within this process. No MMIO or shared mappings. */
-/* DC ZVA operates only on the emulator's own private arena here. The
- * block size is architectural state, not a byte count copied from ARM CI. */
-static int zva_frame(unsigned long idx,char *line,size_t cap) {
-    uint64_t reg; asm volatile("mrs %0,dczid_el0":"=r"(reg));
-    unsigned bs=reg&15,dzp=(reg>>4)&1; size_t len=4u<<bs;
-    uintptr_t begin=(uintptr_t)arena,end=begin+sizeof(arena);
-    if(base_value<begin+16 || base_value>end-16 || len>end-16-base_value || (base_value&(len-1)))return -1;
-    memset(arena,0xa5,sizeof(arena));
-    if(!once(idx)) return -1;
-    uintptr_t pc=(uintptr_t)sites[idx];
-    int runs=got.sig==SIGTRAP && got.pc==pc+4,ill=got.sig==SIGILL && got.pc==pc;
-    if(runs==ill)return -1;
-    int intact=got.sp==initial_sp && got.fpsimd && got.flags==0xa0000000 &&
-               got.fp.fpcr==(1u<<22) && got.fp.fpsr==(1u<<27);
-    for(unsigned j=0;j<31;j++) intact &= got.regs[j]==(j?0x3100+j:base_value);
-    for(unsigned j=0;j<32;j++){unsigned char v[16];memset(v,j+1,16);intact &= !memcmp(&got.fp.vregs[j],v,16);}
-    unsigned zeros=0;
-    for(size_t j=0;j<sizeof(arena);j++){uintptr_t p=begin+j;int inside=runs && p>=base_value && p<base_value+len;
-        intact &= arena[j]==(inside?0:0xa5); zeros+=arena[j]==0;}
-    return snprintf(line,cap,"dcz-bs=%u dzp=%u runs=%d signo=%d code=%d pc=1 addr=%d preserved=%d exact-bytes=%u\n",
-                    bs,dzp,runs,got.sig,got.code,got.addr==got.pc,intact,zeros);
-}
-
 /* Feature SME only changes this private process's streaming/ZA register state.
  * Use all four SM/ZA starting values; sample the raw 2-bit result via MRS
  * before the deliberate BRK. Linux enters handlers with both bits clear. */
@@ -314,7 +289,7 @@ int main(int argc,char **argv) {
     mem_sve21=mem_sme2 ? 1: ((getauxval(16)&(1UL<<22)) && (getauxval(26)&(1UL<<36))) ? 2:0;
     char *end; unsigned long idx=strtoul(argv[1],&end,10);
     if(*end || idx>=case_count) return 2;
-    base_value=(uintptr_t)(arena+(operations[idx]==0x500?131072:32768));
+    base_value=(uintptr_t)(arena+32768);
     if(base_regs[idx]<31 && base_regs[idx]==index_regs[idx]) {
         unsigned shift=address_shifts[idx]; if(shift>4) return 2;
         uintptr_t mult=1+(1u<<shift), align=16*mult;
@@ -344,7 +319,7 @@ int main(int argc,char **argv) {
     if(write(1,"W",1)!=1 || read(0,&go,1)!=1 || go!='g') return 3;
     char line[2048];
     if(operations[idx]) {
-        int n=operations[idx]>=0x600 && operations[idx]<0x608?svcr_frame(idx,line,sizeof(line)):operations[idx]==0x500?zva_frame(idx,line,sizeof(line)):operations[idx]&(1u<<31)?lsfe_frame(idx,line,sizeof(line)):operations[idx]>=0x400?sme_frame(idx,line,sizeof(line)):operations[idx]>=0x300?mte_frame(idx,line,sizeof(line)):cssc_frame(idx,line,sizeof(line));
+        int n=operations[idx]>=0x600 && operations[idx]<0x608?svcr_frame(idx,line,sizeof(line)):operations[idx]&(1u<<31)?lsfe_frame(idx,line,sizeof(line)):operations[idx]>=0x400?sme_frame(idx,line,sizeof(line)):operations[idx]>=0x300?mte_frame(idx,line,sizeof(line)):cssc_frame(idx,line,sizeof(line));
         /* Add the terminal signal metadata separately from the numerical and
          * full-register predicates. Only disclose relative site tags, never
          * host pointers. Earlier cases have their own strict per-sample checks. */

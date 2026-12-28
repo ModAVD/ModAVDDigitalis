@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# Reviewed wrong register values with one or more changed fields (RMIF, UMAX and UMIN immediate). Not passes. Tab separated:
+# key, mode (all, or a comma list), input number, input SHA-256, FIELD=expected>actual;... , CI run it was measured in.
+# Active only through its line in ../known-failures.txt, which also gives the number of rows.

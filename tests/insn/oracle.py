@@ -63,7 +63,26 @@ def read_corpus(path,allow_empty=False):
     return rows
 
 
-def inventory_check(rows,base,base_memory_pending=None,base_aux_pending=None):
+def read_unlisted(path):
+    rows={}
+    for line in path.read_text().splitlines():
+        if not line or line.startswith("#"):continue
+        word,name,kind=line.split("\t")
+        if not re.fullmatch("[0-9a-f]{8}",word) or word in rows:
+            raise ValueError(f"invalid or duplicate unlisted wrong result {word}")
+        rows[word]=(name,kind)
+    return rows
+
+
+def compare_unlisted(base,current,formal):
+    removed=set(base)-set(current)
+    unsupported=removed-formal
+    if unsupported:
+        raise ValueError("unlisted wrong-result rows removed without formal tests: "+", ".join(sorted(unsupported)))
+    return removed
+
+
+def inventory_check(rows,base,base_memory_pending=None,base_aux_pending=None,base_unlisted=None):
     selected,original=inventory(rows)
     pending=read_corpus(HERE/"not-yet-tested.txt",allow_empty=True)
     missing={k:v for k,v in rows.items() if k not in original}
@@ -79,6 +98,16 @@ def inventory_check(rows,base,base_memory_pending=None,base_aux_pending=None):
         if mem is None:
             raise ValueError("memory descriptor missing despite baseline pending inventories")
         mem.compare_pending_baselines(base_memory_pending,base_aux_pending)
+    if base_unlisted is not None:
+        previous=read_unlisted(base_unlisted)
+        current=read_unlisted(HERE/"known-wrong-unlisted.tsv")
+        # A generated variant or a reserved layout slot cannot retire a raw
+        # corpus error. Require the exact primary word in a formal plan.
+        removed=set(previous)-set(current)
+        categories={selected[word].category for word in removed if word in selected}
+        formal={key for category in categories for key,word,_ in plan_entries(selected,category)
+                if key==word and word in original and word in removed}
+        compare_unlisted(previous,current,formal)
     return selected,original,pending
 
 
@@ -301,7 +330,7 @@ def mops_prerequisites(entry,asm):
 
 def build(args):
     rows=read_corpus(args.corpus)
-    selected,original,pending=inventory_check(rows,args.base_list,args.base_memory_pending,args.base_aux_pending)
+    selected,original,pending=inventory_check(rows,args.base_list,args.base_memory_pending,args.base_aux_pending,args.base_unlisted)
     args.output.mkdir(parents=True,exist_ok=True)
     active_entries=plan_entries(selected,args.category)
     active_keys={k for k,_,_ in active_entries}
@@ -336,6 +365,9 @@ def build(args):
         manifest["trap_forms"]={w:category_form(selected,args.category,w).name for _,w,_ in entries}
         manifest["trap_original"]=sorted(original & {w for _,w,_ in entries})
         return traps.build(args,entries,manifest)
+    if args.category=="sys-isolated":
+        import isolated
+        return isolated.build(args.output,entries,manifest,original)
     literal_pattern=None
     if memory_layout and any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries):
         literal_pattern=args.output/"literal-payload.bin"
@@ -406,6 +438,7 @@ if __name__=="__main__":
     p.add_argument("--base-list",type=Path,required=True)
     p.add_argument("--base-memory-pending",type=Path)
     p.add_argument("--base-aux-pending",type=Path)
+    p.add_argument("--base-unlisted",type=Path)
     p.add_argument("--seed",type=int,default=54017)
     p.add_argument("--weekly",action="store_true")
     p.add_argument("--category",choices=CATEGORIES,required=True)

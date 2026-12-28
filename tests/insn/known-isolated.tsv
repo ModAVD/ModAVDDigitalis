@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# Reviewed wrong outcomes of the sys-isolated words (isolated_run.py). Not passes. Tab separated:
+# word, mode (all, or a comma list), input number, input digest, expected line, actual line, CI run it was measured in.
+# The whole line must match. A new, missing or different one fails.
