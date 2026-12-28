@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Exact word, name, reason. A line alone is not a value check: "scheduled-" words run in sys-traps
-# (read the run's receipts), "pending-a7" words are unscheduled (see a7-pending.tsv), and
-# "property-only" compares no exact value.
+# (read the run's receipts), "pending-a7" words have no scheduled signal-frame check (see a7-pending.tsv; mem-order compares
+# only their ordinary register values), and "property-only" compares no exact value.
 5ac01820 dp1-opcode-6-w scheduled-sys-traps-see-runtime-receipts
 5ac01c20 dp1-opcode-7-w scheduled-sys-traps-see-runtime-receipts
 5ac02020 dp1-opcode-8-w scheduled-sys-traps-see-runtime-receipts

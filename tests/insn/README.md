@@ -84,10 +84,10 @@ receipts and an exact pending.tsv. not-yet-tested.txt is a monotonically
 shrinking inventory of corpus encodings left to measure. Decoder reports allow
 separating supported-pending from decoder-undefined-but-not-execution-tested.
 An encoding counts as tested when every mode either returned compared values or
-raised a confirmed undefined exception; missing support is listed, never a pass. An additional deferred-encodings.txt inventories scalar decoder-accepted
-but unverified opcodes and PACGA/MTE operations not covered by this batch.
-The remaining non-integer families need dedicated
-bounded instruction/operand/control-flow templates in subsequent batches.
+raised a confirmed undefined exception; missing support is listed, never a pass. deferred-encodings.txt
+lists the words outside that inventory with the reason for each: scheduled
+trap checks, PACGA (property only), MTE signal frames and memory or vector
+forms that still lack a complete result.
 
 ## Crypto and EL0 state
 
