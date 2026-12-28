@@ -174,6 +174,15 @@ def main():
     seen=set()
     rows={}
     began=time.monotonic()
+    # Append-only, flushed milestones survive an interrupted cloud shard. Do
+    # not reconstruct a successful result file from them; the aggregate gate
+    # still requires complete JSON for every planned entry and mode.
+    progress=a.results.with_suffix(".progress.jsonl")
+    progress.write_text("")
+    def journal(key,event,**details):
+        msg={"key":key,"event":event,"elapsed":round(time.monotonic()-began,3),**details}
+        with progress.open("a",encoding="utf-8") as file:
+            file.write(json.dumps(msg,separators=(",",":"))+"\n")
     if a.mode=="native":
         print(Path("/proc/cpuinfo").read_text().split("\n\n")[0])
         import ctypes
@@ -200,6 +209,7 @@ def main():
                  ("undefined" if not defined else "heavy" if a.mode=="two-gear" and heavy else
                   "lite" if profile and lite else "interpreter"),"status":status,"timing":timings}
             rows[key]=row
+            journal(key,"started",word=word,mode=a.mode)
             try:
                 blobs=oracle.entry_seeds(entry,meta,chunk)
                 row["case_count"]=len(blobs)
@@ -335,6 +345,9 @@ def main():
                         print("negative control: absent heavy rejected",file=sys.stderr)
                         raise SystemExit(1)
                     raise
+            finally:
+                journal(key,"finished",status=row["status"],cases=row["case_count"],
+                        signal=row.get("signal"),error=row.get("error","")[:240])
         if worker: worker.stop()
     if not rows: raise ValueError("no selected probes")
     # XPASS always fails; compare the fixed case/diff tuple, not output hash.

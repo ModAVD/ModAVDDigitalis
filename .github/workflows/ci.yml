@@ -200,6 +200,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: arm64-host-runner, path: artifacts}
       - name: Make batched probes and obtain native records
+        timeout-minutes: 52
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           EVENT: ${{ github.event_name }}
@@ -272,6 +273,7 @@ jobs:
           "$RUNNER_TEMP/arm-oracle/qemu-aarch64" --version
           echo "$RUNNER_TEMP/arm-oracle" >> "$GITHUB_PATH"
       - name: Cross-check once for all translation modes
+        timeout-minutes: 52
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-user
@@ -314,6 +316,7 @@ jobs:
           name: insn-answers-${{ matrix.category }}
           path: artifacts
       - name: Compare independent answers across one mode
+        timeout-minutes: 51
         env:
           MODE: ${{ matrix.mode }}
         run: |
@@ -358,6 +361,7 @@ jobs:
           name: insn-results-${{ matrix.category }}-${{ matrix.mode }}
           path: |
             ${{ matrix.mode }}.json
+            ${{ matrix.mode }}.progress.jsonl
             aux-${{ matrix.mode }}.json
           if-no-files-found: error
 
