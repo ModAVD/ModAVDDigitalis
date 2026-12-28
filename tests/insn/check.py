@@ -258,7 +258,7 @@ def main():
                     if a.negative=="wrong-value":
                         if raw!=expected: raise ProbeError("negative control precondition failed")
                         target=owner.negative_field(entry) if hasattr(owner,"negative_field") else "X0"
-                        flip=bytearray(expected);flip[oracle.LAYOUT[target]]^=1
+                        flip=bytearray(expected);flip[oracle.LAYOUT[target]+(3 if target=="NZCV" else 0)]^=(16 if target=="NZCV" else 1)
                         if mismatch(bytes(flip),raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"])[0]:
                             print(f"negative control: wrong {target} rejected",file=sys.stderr)
                             raise SystemExit(1)
@@ -292,10 +292,14 @@ def main():
                 row["error"]=str(exc)
                 row["signal"]=code
                 if not defined and digitalis and code==-signal.SIGILL:
-                    row["status"]="undefined-confirmed"
-                    answer=json.loads((a.reference/"answers"/(key+".json")).read_text())
-                    row["source"]=answer["source"]
-                    row["reference_supported"]=answer["source"]=="native+qemu"
+                    try:
+                        source=json.loads((a.reference/"answers"/(key+".json")).read_text())["source"]
+                        if source not in ("native+qemu","qemu","native+qemu-undefined"):
+                            raise ValueError(f"unrecognized reference source {source}")
+                        row.update(status="undefined-confirmed",source=source,
+                                   reference_supported=source in ("native+qemu","qemu"))
+                    except (OSError,ValueError,KeyError) as missing:
+                        row.update(status="failed",error=f"{exc}; missing trustworthy reference: {missing}")
                 elif qemu and not defined and code==-signal.SIGILL and native_rows[key].get("signal")==-signal.SIGILL:
                     row["status"]="undefined-confirmed"
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":"native+qemu-undefined"}))

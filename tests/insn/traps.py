@@ -15,7 +15,10 @@ def build(args,entries,meta):
     elf=out/"trap-probe"
     asm=[".text"]
     for i,(_,word,_) in enumerate(entries):
-        asm+=[".balign 16",f".global site_{i}",f"site_{i}:",f".inst 0x{word}",
+        cssc=meta["trap_forms"][word].startswith("cssc-")
+        asm+=[".balign 16",f".global site_{i}",f"site_{i}:",f".inst 0x{word}"]
+        if cssc: asm.append("brk #0")  # success witness one instruction later
+        asm += [
               # Falling through a supposed trap is itself a failure. Never RET
               # through the deliberately seeded X30 or dispatch another opcode.
               "mov x0,#4","mov x8,#93","svc #0",f"start_{i}:",
@@ -24,10 +27,16 @@ def build(args,entries,meta):
               "mov x0,#0x8000000","msr fpsr,x0"]
         asm += [f"movi v{r}.16b,#{r+1}" for r in range(32)]
         asm += [f"mov x{r},#{0x3100+r}" for r in range(31)]
+        if cssc:
+            asm += ["adrp x1,operand","ldr x1,[x1,:lo12:operand]"]
         asm += [f"b site_{i}"]
     for name,prefix in (("starts","start"),("sites","site")):
         asm+=[".section .rodata",".balign 8",f".global {name}",name+":"]
         asm += [f".quad {prefix}_{i}" for i in range(len(entries))]
+    asm+=[".balign 4",".global operations","operations:"]
+    for _,word,_ in entries:
+        n=int(word,16); f=meta["trap_forms"][word]
+        asm.append(f".word {((n>>10)&63) | (((n>>31)&1)<<8) if f.startswith('cssc-') else 0}")
     asm+=[".global case_count","case_count:",f".word {len(entries)}",'.section .note.GNU-stack,"",%progbits']
     source=out/"traps.S"; source.write_text("\n".join(asm)+"\n")
     subprocess.run(["cc","-O2","-static","-no-pie","-o",str(elf),str(HERE/"trap-frame.c"),str(source)],check=True)
@@ -36,10 +45,47 @@ def build(args,entries,meta):
     if len(sites)!=len(entries): raise ValueError("missing trap sites")
     meta["chunks"]=[{"elf":elf.name,"stack":0,"entries":[
         {"key":k,"word":w,"index":i,"pc":sites[i],"hot_pc":sites[i],"end_pc":sites[i]+4,
-         "asm":f".inst 0x{w}","form":meta["trap_forms"][w],"original":True}
+         "asm":f".inst 0x{w}","form":meta["trap_forms"][w],"original":w in meta["trap_original"]}
         for i,(k,w,_) in enumerate(entries)]}]
-    del meta["trap_forms"]
+    del meta["trap_forms"],meta["trap_original"]
     (out/"manifest.json").write_text(json.dumps(meta,indent=2))
+
+def cssc_result(row,line,mode,folder,key,native,digitalis):
+    # A Digitalis process may expose host-x86 /proc/cpuinfo. Absent ARM
+    # Features is unknown (-1), never fabricate a feature bit from host flags.
+    parts=line.split()
+    if len(parts)!=12 or not re.fullmatch(r"hwcap=[01]",parts[0]) or not re.fullmatch(r"cpuinfo=(-1|0|1)",parts[1]) or parts[-1] not in ("runs=0","runs=1"):
+        raise ValueError(f"invalid CSSC frame: {line}")
+    hw=int(parts[0][6:]); cpu=int(parts[1][8:]); runs=parts[-1]=="runs=1"
+    if not runs and (hw==1 or cpu==1): raise ValueError(f"process advertises CSSC but {key} raised SIGILL at its own PC")
+    n=int(row["word"],16); width=64 if n>>31 else 32; mask=(1<<width)-1
+    inputs=(0,1,16,2**64-1,2**31,2**63,2**64-4,0xaaaaaaaa55555555,0x0123456789abcdef)
+    results=[]
+    for field,src in zip(parts[2:-1],inputs,strict=True):
+        m=re.fullmatch(r"([0-9a-f]{16}):([0-9a-f]{16}):([0-9a-f]{16}):1",field)
+        if not m or int(m[1],16)!=src: raise ValueError(f"incorrect input, signal PC, fault metadata or saved registers: {field}")
+        op=row["form"]; v=src&mask
+        want=((v&-v).bit_length()-1 if v else width) if op=="cssc-ctz" else v.bit_count() if op=="cssc-cnt" else (-v)&mask if v>>(width-1) else v
+        if not runs: want=0x3100
+        if int(m[2],16)!=want or int(m[3],16)!=want: raise ValueError(f"expected {want:016x}, observed {field}")
+        results.append(m[3])
+    ref=folder/(key+".json")
+    source="native"
+    if mode=="qemu":
+        if not runs: raise ValueError("the pinned max-CPU reference did not execute a CSSC operation")
+        nr=native.get(key,{})
+        if nr.get("status")=="passed":
+            if nr.get("cssc_values")!=results: raise ValueError("native/QEMU CSSC value difference")
+            source="native+qemu"
+        elif nr.get("status")=="native-unsupported": source="qemu"
+        else: raise ValueError("missing trustworthy native result")
+        ref.write_text(json.dumps({"values":results,"source":source}))
+    elif digitalis:
+        rr=json.loads(ref.read_text()); source=rr["source"]
+        if runs and rr["values"]!=results: raise ValueError("CSSC result differs from the independent reference")
+    row.update(status="passed" if runs else "undefined-confirmed" if digitalis else "native-unsupported",
+               source=source,reference_supported=digitalis and not runs,cssc_values=results,
+               case_count=len(inputs),hwcap_cssc=hw,cpuinfo_cssc=cpu)
 
 def run(args,meta,receipts):
     import check, oracle
@@ -81,6 +127,9 @@ def run(args,meta,receipts):
                 line=check.strict_read(worker.proc.stdout.fileno(),size,10).decode("ascii").strip()
                 row["frame"]=line
                 if profile: row["tier_after"]=worker.require(entry["pc"],wanted)
+                if entry["form"].startswith("cssc-"):
+                    cssc_result(row,line,mode,answer_dir,k,native,digitalis)
+                    continue
                 sig=signal.SIGTRAP if entry["form"]=="brk" else signal.SIGILL
                 expected=f"signo={int(sig)} code=1 pc=1 address=1 sp=1 nzcv=a0000000 fpsimd=1 fpcr=400000 fpsr=8000000 registers=exact"
                 if args.negative=="wrong-value":
@@ -98,7 +147,7 @@ def run(args,meta,receipts):
                 if digitalis and json.loads(ref.read_text())["frame"]!=line:
                     raise check.ProbeError("guest signal frame differs from reference")
                 row["source"]="native+qemu" if mode!="native" else "native"
-                row["status"]="undefined-confirmed" if not defined and sig==signal.SIGILL else "passed"
+                row["status"]="undefined-confirmed" if sig==signal.SIGILL else "passed"
                 row["reference_supported"]=False  # independent references faulted, too
             except (check.ProbeError,OSError,ValueError) as err:
                 row["error"]=str(err);print(k,row["error"],flush=True)

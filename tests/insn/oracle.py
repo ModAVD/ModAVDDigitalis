@@ -192,7 +192,10 @@ def source(entries,heavy_only=frozenset()):
         for i in range(0,30,2): out.append(f"ldp x{i},x{i+1},[x30,#{LAYOUT[f'X{i}']}]")
         # Entry follows its measured site. The jump is always backward, so
         # forward-region fusion cannot consume the test point's hot counter.
-        out += [f"ldr x30,[x30,#{LAYOUT['X30']}]",f"b {start_label}"]
+        out += [f"ldr x30,[x30,#{LAYOUT['X30']}]"]
+        for owner in set(OWNERS.values()):
+            if hasattr(owner,"before_target"): out.extend(owner.before_target(word))
+        out += [f"b {start_label}"]
     sites=out[sites_at:]
     del out[sites_at:]
     # Put capture below every target so no last forward branch can merge
@@ -253,6 +256,7 @@ def build(args):
     if args.category=="sys-traps":
         import traps
         manifest["trap_forms"]={w:selected[w].name for _,w,_ in entries}
+        manifest["trap_original"]=sorted(original & {w for _,w,_ in entries})
         return traps.build(args,entries,manifest)
     for lo in range(0,len(entries),128):
         chunk=entries[lo:lo+128]; elf=args.output/f"probe-{lo//128:03d}"

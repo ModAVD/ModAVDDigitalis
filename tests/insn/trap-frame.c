@@ -13,11 +13,13 @@
 #include <string.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <sys/auxv.h>
 
 extern void (*const starts[])(void);
 extern const void *const sites[];
-extern const unsigned case_count;
+extern const unsigned case_count, operations[];
 uintptr_t initial_sp;
+uint64_t operand;
 static sigjmp_buf out;
 static struct {
     int sig, code, fpsimd;
@@ -48,6 +50,62 @@ static int once(unsigned long idx) {
     if(!sigsetjmp(out,1)) { starts[idx](); return 0; }
     return 1;
 }
+/* Valid CSSC instruction executes then traps at a deliberate BRK witness;
+ * absent CSSC traps on the original word. Preserve all unaffected state. */
+static const uint64_t cases[]={0,1,16,~0ULL,0x80000000u,0x8000000000000000ULL,
+    0xffffffffffffffffULL-3,0xaaaaaaaa55555555ULL,0x0123456789abcdefULL};
+static uint64_t cssc_expected(unsigned op,uint64_t v) {
+    unsigned width=(op&256)?64:32;
+    uint64_t mask=width==64 ? UINT64_MAX:UINT32_MAX;
+    v &= mask;
+    switch(op&63) {
+        case 6:{ unsigned z=0;uint64_t u=v;while(z<width && !(u&1)) {++z;u>>=1;} return z;}
+        case 7:{ unsigned count=0;while(v){count+=v&1;v>>=1;}return count;}
+        default:return (v>>(width-1)) ? ((-v)&mask) : v;
+    }
+}
+static int cssc_features(void) {
+    FILE *f=fopen("/proc/cpuinfo","r"); if(!f) return -1;
+    char *buf=NULL; size_t cap=0; int found=-1;
+    while(getline(&buf,&cap,f)>0) {
+        if(strncmp(buf,"Features",8)) continue;
+        char *p=strchr(buf,':'); if(!p) continue;
+        found=0; char *save=NULL;
+        char *t=strtok_r(p+1," \t\r\n",&save);
+        while(t){if(!strcmp(t,"cssc")) found=1;t=strtok_r(NULL," \t\r\n",&save);}
+        break;
+    }
+    free(buf);fclose(f);return found;
+}
+static int cssc_frame(unsigned long idx, char *line,size_t cap) {
+    unsigned op=operations[idx];
+    int support=-1;
+    int pos=snprintf(line,cap,"hwcap=%d cpuinfo=%d",(int)((getauxval(26)>>34)&1),cssc_features());
+    for(unsigned i=0;i<sizeof(cases)/sizeof(cases[0]);i++) {
+        operand=cases[i]; if(!once(idx)) return -1;
+        uintptr_t pc=(uintptr_t)sites[idx];
+        int runs=(got.sig==SIGTRAP && got.pc==pc+4);
+        if(!runs && !(got.sig==SIGILL && got.pc==pc)) return -1;
+        if(support!=-1 && runs!=support) return -1;
+        support=runs;
+        uint64_t val=runs?cssc_expected(op,operand):0x3100;
+        int ok=(got.code==1 && got.addr==got.pc && got.sp==initial_sp && got.flags==0xa0000000 &&
+            got.fpsimd && got.fp.fpcr==(1u<<22) && got.fp.fpsr==(1u<<27));
+        for(unsigned j=0;j<31;j++) {
+            uint64_t want=j==0?val:j==1?operand:0x3100+j;
+            ok &= (got.regs[j]==want);
+        }
+        for(unsigned j=0;j<32;j++) {
+            unsigned char want[16];memset(want,j+1,16);
+            ok &= !memcmp(&got.fp.vregs[j],want,16);
+        }
+        if(pos<0 || (size_t)pos>=cap) return -1;
+        pos+=snprintf(line+pos,cap-pos," %016" PRIx64 ":%016" PRIx64 ":%016" PRIx64 ":%d",
+                      operand,val,got.regs[0],ok);
+    }
+    if(pos<0 || (size_t)pos>=cap) return -1;
+    return pos+snprintf(line+pos,cap-pos," runs=%d\n",support);
+}
 int main(int argc,char **argv) {
     if(argc!=3) return 2;
     char *end; unsigned long idx=strtoul(argv[1],&end,10);
@@ -58,11 +116,20 @@ int main(int argc,char **argv) {
     if(sigaction(SIGILL,&sa,NULL) || sigaction(SIGTRAP,&sa,NULL)) return 3;
     unsigned long warm=strtoul(argv[2],&end,10);
     if(*end || warm>65536) return 2;
-    for(unsigned long i=0;i<warm;i++) if(!once(idx) || got.pc!=(uintptr_t)sites[idx]) return 4;
+    for(unsigned long i=0;i<warm;i++) {
+        if(!once(idx)) return 4;
+        if(got.pc!=(uintptr_t)sites[idx] && !(operations[idx] && got.sig==SIGTRAP && got.pc==(uintptr_t)sites[idx]+4)) return 4;
+    }
     char go;
     if(write(1,"W",1)!=1 || read(0,&go,1)!=1 || go!='g') return 3;
-    if(!once(idx)) return 4;
     char line[2048];
+    if(operations[idx]) {
+        int n=cssc_frame(idx,line,sizeof(line)); if(n<=0 || (size_t)n>=sizeof(line)) return 4;
+        uint32_t len=(uint32_t)n;
+        if(write(1,&len,sizeof(len))!=sizeof(len) || write(1,line,len)!=n) return 3;
+        (void)read(0,&go,1); return 0;
+    }
+    if(!once(idx)) return 4;
     int used=snprintf(line,sizeof(line),"signo=%d code=%d pc=%d address=%d sp=%d nzcv=%" PRIx64,
            got.sig,got.code,got.pc==(uintptr_t)sites[idx],
            got.addr==(uintptr_t)sites[idx],got.sp==initial_sp,got.flags);

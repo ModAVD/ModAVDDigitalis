@@ -4,11 +4,52 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
-import sys
+import sys, re
 import time
 
 HERE = Path(__file__).resolve().parent
-PROGRAMS = {"crypto-aes-poly":("algorithm-kat",), "sys-state-hints":("el0-properties",)}
+PROGRAMS = {"crypto-aes-poly":("algorithm-kat",), "sys-state-hints":("el0-properties","cache-rewrite")}
+
+def cache_run(cmd, mode):
+    sys.path.insert(0,str(HERE))
+    import check
+    profile=mode=="two-gear"
+    worker=check.Worker(cmd,profile)
+    out={}
+    def line():
+        buf=bytearray()
+        while len(buf)<256:
+            c=check.strict_read(worker.proc.stdout.fileno(),1,15)
+            if c==b"\n": return buf.decode("ascii")
+            buf.extend(c)
+        raise ValueError("oversized cache receipt")
+    try:
+        for i in range(3):
+            event=line().split()
+            if len(event)!=4 or event[:2]!=["HOT",str(i)]: raise ValueError("bad cache warm event")
+            pc=int(event[2],16)
+            item=out[str(i)]={"warm-correct":event[3]=="1","pc":hex(pc)}
+            if profile:
+                if worker.map.exists(): worker.map.chmod(0o600)
+                lines=worker.map.read_text().splitlines() if worker.map.exists() else []
+                hits=[]
+                for l in lines:
+                    m=re.search(r"(?:^|[\s_])(heavy|lite|lite_range)_0x([0-9a-f]+)\+(\d+)$",l)
+                    if m and int(m[2],16)==pc:
+                        hits.append((m[1],int(m[3]),l))
+                item["heavy-before"]=bool(hits and hits[-1][0]=="heavy" and hits[-1][1]>=8
+                                          and int(hits[-1][2].split()[0],16)!=0)
+                item["map"]=hits[-1][2] if hits else None
+            check.strict_write(worker.proc.stdin.fileno(),b"g")
+            result=line().split()
+            if len(result)!=5 or result[:2]!=["RESULT",str(i)]: raise ValueError("bad cache result")
+            item.update(expected=result[2],actual=result[3],neighbor=result[4])
+        rc=worker.proc.wait(timeout=10)
+        ok=rc==0 and all(x["warm-correct"] and x.get("heavy-before",True) and x["expected"]==x["actual"]==("44222703" if x is out["1"] else "00002703")
+                         and x["neighbor"]=="00007365" for x in out.values())
+        return int(not ok),json.dumps(out,sort_keys=True)
+    finally:
+        worker.stop()
 
 def main():
     p=argparse.ArgumentParser()
@@ -27,15 +68,23 @@ def main():
             if a.mode=="native":
                 cmd=["cc","-O2","-std=gnu11","-static","-Werror=implicit-function-declaration",
                      "-o",str(exe),str(HERE/(name+".c"))]
-                if name=="algorithm-kat": cmd+=["-lcrypto","-ldl","-pthread"]
+                if name=="algorithm-kat":
+                    import shlex
+                    cmd+=shlex.split(subprocess.check_output(["pkg-config","--static","--libs","libcrypto"],text=True))
+                if name=="cache-rewrite": cmd+=["-pthread"]
                 subprocess.run(cmd,check=True)
             prefix=[] if a.mode=="native" else ["qemu-aarch64","-cpu","max"] if a.mode=="qemu" else [
                    "bash",str(HERE/"run-guest.sh"),a.mode,str(a.root.resolve())]
             t=time.monotonic()
+            if name=="cache-rewrite":
+                rc,detail=cache_run(prefix+[str(exe)],a.mode)
+                out[name]={"mode":a.mode,"exit":rc,"seconds":time.monotonic()-t,"output":detail}
+                print(detail,flush=True)
+                continue
             run=subprocess.run(prefix+[str(exe)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
             out[name]={"mode":a.mode,"exit":run.returncode,"seconds":time.monotonic()-t,"output":run.stdout}
             print(run.stdout,flush=True)
-        except (OSError,subprocess.SubprocessError) as exc:
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
             out[name]={"mode":a.mode,"error":str(exc)}
     a.output.write_text(json.dumps(out,indent=2)+"\n")
     return int(any(x.get("exit")!=0 for x in out.values()))

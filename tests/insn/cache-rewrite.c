@@ -1,0 +1,71 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Rewrite an owned leaf returning a constant. Mappings are never RWX.
+ * Exercise the full publication sequence (it does not isolate cache flushing
+ * from the kernel's own mprotect invalidation).
+ */
+#define _GNU_SOURCE
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+struct buf {unsigned char *base; size_t len; uint32_t *target; uint32_t *neighbor;};
+typedef uint32_t (*leaf)(void);
+static void flush(const void *start,const void *end) {
+    uint64_t ctr; asm volatile("mrs %0,ctr_el0":"=r"(ctr));
+    uintptr_t d=4ul<<(ctr>>16&15),i=4ul<<(ctr&15);
+    for(uintptr_t p=(uintptr_t)start&~(d-1);p<(uintptr_t)end;p+=d)
+        asm volatile("dc cvau,%0"::"r"(p):"memory");
+    asm volatile("dsb ish":::"memory");
+    for(uintptr_t p=(uintptr_t)start&~(i-1);p<(uintptr_t)end;p+=i)
+        asm volatile("ic ivau,%0"::"r"(p):"memory");
+    asm volatile("dsb ish; isb":::"memory");
+}
+static uint32_t lo(unsigned n){return 0x52800000 | ((n&65535)<<5);}
+static uint32_t hi(unsigned n){return 0x72a00000 | ((n&65535)<<5);}
+static void *rewrite(void *arg) {
+    struct buf *b=arg;
+    if(mprotect(b->base,b->len,PROT_READ|PROT_WRITE)) return (void*)1;
+    b->target[0]=lo(0x2703);
+    if(b->target[1]!=0xd503201f) b->target[1]=hi(0x4422);
+    flush(b->target,b->target+3);
+    return (void*)(intptr_t)(mprotect(b->base,b->len,PROT_READ|PROT_EXEC)!=0);
+}
+int main(void) {
+    long page=sysconf(_SC_PAGESIZE); if(page<=0) return 2;
+    int all=1; struct buf held[3];
+    for(int idx=0;idx<3;idx++) {
+        struct buf *b=&held[idx]; b->len=2*(size_t)page;
+        b->base=mmap(NULL,b->len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        if(b->base==MAP_FAILED) return 3;
+        b->target=(uint32_t*)(b->base+(idx==1 ? page-4:64));
+        b->neighbor=(uint32_t*)(b->base+256);
+        b->target[0]=lo(0x1122); b->target[1]=idx==1 ? hi(0x3344):0xd503201f;
+        b->target[2]=0xd65f03c0;
+        b->neighbor[0]=lo(0x7365); b->neighbor[1]=0xd65f03c0;
+        flush(b->base,b->base+b->len);
+        if(mprotect(b->base,b->len,PROT_READ|PROT_EXEC)) return 4;
+        leaf f=(leaf)(void*)b->target,neighbor=(leaf)(void*)b->neighbor;
+        unsigned expected=idx==1 ? 0x33441122:0x1122, after=idx==1 ? 0x44222703:0x2703;
+        int before_ok=1;
+        for(unsigned j=0;j<12288;j++) before_ok &= f()==expected;
+        printf("HOT %d %" PRIxPTR " %d\n",idx,(uintptr_t)b->target,before_ok);
+        fflush(stdout);
+        char go; if(read(0,&go,1)!=1 || go!='g')return 5;
+        void *err=NULL;
+        if(idx==2) {
+            pthread_t t;
+            if(pthread_create(&t,NULL,rewrite,b) || pthread_join(t,&err)) return 6;
+            asm volatile("isb":::"memory");
+        } else err=rewrite(b);
+        if(err) return 7;
+        unsigned got=f(), guard=neighbor();
+        printf("RESULT %d %08x %08x %08x\n",idx,after,got,guard);fflush(stdout);
+        all &= before_ok && got==after && guard==0x7365;
+    }
+    for(int i=0;i<3;i++) munmap(held[i].base,held[i].len);
+    return !all;
+}

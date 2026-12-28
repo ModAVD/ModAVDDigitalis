@@ -113,3 +113,25 @@ compare each process's own advertised AES/PMULL/SHA/SM capability with a real
 instruction, check virtual-clock progress/frequency, and verify DC ZVA's
 advertised block including both canaries; machine-specific raw values are not
 compared across hosts. Reports are named native-, qemu-, or MODE-supplement.json.
+
+The cache fixture rewrites one constant-return leaf on one page, across two
+pages, and from a second thread. Each mapping follows write then execute;
+no mapping is writable and executable at once. The two-gear run must show
+a covering installed heavy region before it changes the code. Since mprotect
+also participates, a pass demonstrates the complete publication sequence, not
+that an individual cache instruction alone invalidates a translation. PAC
+HINTs operate only on valid test pointers: sign/authenticate in one process,
+compare the recovered value and preserved registers. They never compare raw
+signature bits from different keys. WFE consumes a pre-set local event.
+
+The reserved DP1 samples are an explicit finite family (opcodes 9–63, W and
+X, Rd=0, Rn=1), not arbitrary instruction streams. They require a signal
+frame with exact PC and unchanged state just like the architected UDF cases.
+The six CSSC CTZ/CNT/ABS forms are allocated, not reserved. For nine inputs
+per W/X form, either a BRK following the successful instruction preserves the
+exact computed outcome, or SIGILL is at the original PC with the operand and
+other state intact. The max-QEMU reference must execute the word. In a guest,
+an advertised CSSC ISA feature that faults fails even if the decoder disagrees;
+when the ARM kernel does not expose a Features line, record that as unknown.
+System reference jobs use the pinned QEMU 11.1.4 reference, whose A64 decode
+table distinguishes those allocated forms.

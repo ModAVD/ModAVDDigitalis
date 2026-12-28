@@ -9,7 +9,15 @@ HASH = set("""sha1c sha1m sha1p sha1h sha1su0 sha1su1
     sha256h sha256h2 sha256su0 sha256su1 sha512h sha512h2 sha512su0 sha512su1
     eor3 bcax rax1 xar sm3ss1 sm3tt1a sm3tt1b sm3tt2a sm3tt2b sm3partw1 sm3partw2
     sm4e sm4ekey""".split())
-HINTS = {"nop", "yield", "bti", "sev", "sevl"}
+HINTS = {"nop", "yield", "bti", "sev", "sevl", "wfe"}
+# Match only the architectural HINT encodings, not PAuth branches or key registers.
+# The same process signs and authenticates a valid pointer. Signatures from
+# different processes are not portable known answers; no fabricated signatures.
+PAC_PAIRS = {0xd503211f:0xd503219f, 0xd503215f:0xd50321df,
+             0xd503231f:0xd503239f, 0xd503233f:0xd50323bf,
+             0xd503235f:0xd50323df, 0xd503237f:0xd50323ff}
+AUT_PAIRS = {auth:sign for sign,auth in PAC_PAIRS.items()}
+STRIP_LR = 0xd50320ff
 SYS = {0xd51b4200:"nzcv", 0xd51b4400:"fpcr", 0xd51b4420:"fpsr", 0xd51bd040:"tpidr_el0"}
 SYS.update({w | (1 << 21): name for w, name in list(SYS.items())})
 EDGE = (0, (1 << 128)-1, 1, 1 << 127, 0x80000000000000000000000000000001,
@@ -52,15 +60,27 @@ def inventory(rows):
         elif (mnemonic=="udf" and n<65536) or (mnemonic=="brk" and n & ~0x1fffe0==0xd4200000) or (
             mnemonic=="hlt" and n & ~0x1fffe0==0xd4400000 and ((n>>5)&0xffff)!=0xf000):
             out[word] = Form(mnemonic, CAT_TRAP)
+        elif n in PAC_PAIRS or n in AUT_PAIRS or n==STRIP_LR:
+            out[word] = Form("pac-hint",CAT_SYS)
         elif mnemonic in HINTS or (mnemonic in ("mrs", "msr") and n & ~31 in SYS):
             out[word] = Form(mnemonic, CAT_SYS)
     original = set(out)
+    # Pinned QEMU 11.1.4 target/arm/tcg/a64.decode:
+    # sf:10:11010110:00000:opcode:00001:00000. Only 6/7/8 of
+    # these outstanding DP1 opcodes have CSSC operations (CTZ/CNT/ABS).
+    # Run 9..63 as individual architecture traps, not decoder-only receipts.
+    for width in (0,1):
+        for op in range(6,64):
+            w=f"{0x5ac00020 | width<<31 | op<<10:08x}"
+            out[w]=Form(("cssc-ctz","cssc-cnt","cssc-abs")[op-6] if op<9 else "dp1-unallocated",CAT_TRAP)
     for n in SYS:
         for rt in (0, 30, 31):
             word = f"{n | rt:08x}"
             out[word] = Form("mrs" if n & (1 << 21) else "msr", CAT_SYS)
+    for n in PAC_PAIRS.keys() | AUT_PAIRS.keys() | {STRIP_LR}:
+        out.setdefault(f"{n:08x}",Form("pac-hint",CAT_SYS))
     out.setdefault(KAT_WORD, Form("aese", CAT_AES))
-    return out, original
+    return out, set(out) & rows.keys()
 
 def kat_chain(bits):
     # First AESE emitted by harness; use raw opcodes regardless of assembler defaults.
@@ -73,7 +93,9 @@ def kat_chain(bits):
 def entries(subset, cat):
     for word in sorted(subset, key=lambda x:(x not in ("d503201f", KAT_WORD, "5e024020"),x)):
         f = subset[word]
-        yield word, word, False
+        n=int(word,16)
+        chain=[f".inst 0x{PAC_PAIRS[n]:08x}"] if n in PAC_PAIRS else False
+        yield word, word, chain
         n = int(word, 16)
         if f.name == "msr":
             reg = SYS[n & ~31]
@@ -85,9 +107,16 @@ def entries(subset, cat):
         for bits in KEYS:
             yield f"{KAT_WORD}-kat-{bits}", KAT_WORD, kat_chain(bits)
 
+def before_target(word):
+    n=int(word,16)
+    if n in AUT_PAIRS: return [f".inst 0x{AUT_PAIRS[n]:08x}"]
+    if n==STRIP_LR: return [".inst 0xd503233f"]  # sign valid LR before stripping
+    return []
+
 def setup(word):
     # Seed process-specific TLS before the harness reloads the full input state.
     n=int(word,16)
+    if n==0xd503205f: return ["sevl"]  # one local event, never wait on an idle VM
     return ["mov x0,#0x519", "msr tpidr_el0,x0"] if SYS.get(n & ~31)=="tpidr_el0" else []
 
 def operand_regs(n,name):
@@ -127,6 +156,9 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
             for ix,r in enumerate(operand_regs(n,name)):
                 idx=(a,b,a+b,a+2*b)[ix] % len(EDGE)
                 put(buf,f"V{r}",EDGE[idx])
+        if name=="pac-hint":
+            for reg in (17,30):
+                put(buf,f"X{reg}",(0x0000000000410000 + (rng.getrandbits(15)<<2)))
         if name=="msr" and n & 31 != 31:
             reg=SYS[n & ~31]
             masks={"nzcv":0xf0000000,"fpcr":0x03c00000,"fpsr":0x0800009f,"tpidr_el0":(1<<64)-1}

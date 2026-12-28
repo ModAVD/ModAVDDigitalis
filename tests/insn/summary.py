@@ -28,7 +28,11 @@ def main():
     undefined_confirmations=[]
     native_defined_guest_undefined=[]
     for category in descriptors.CATEGORIES:
-        manifest=json.loads((a.refs/category/"manifest.json").read_text())
+        manifest_path=a.refs/category/"manifest.json"
+        if not manifest_path.is_file():
+            errors.append(f"{category}: missing reference manifest")
+            continue
+        manifest=json.loads(manifest_path.read_text())
         entries={e["key"]:e for c in manifest["chunks"] for e in c["entries"]}
         # Check planned inventory against an independent reconstruction.
         expected={k for k,_,_ in descriptors.entries(selected,category)}
@@ -58,6 +62,22 @@ def main():
                         native_defined_guest_undefined.append((key,mode))
                 if entry["status"] not in ("passed","known-failure","undefined-confirmed"):
                     errors.append(f"{category}/{key}/{mode}: {entry['status']} {entry.get('error','')}")
+    import supplement
+    supplement_status=[]
+    for category, expected_programs in supplement.PROGRAMS.items():
+        for mode in ("native","qemu",*oracle.MODES):
+            parent=a.refs if mode in ("native","qemu") else a.results
+            path=parent/category/f"{mode}-supplement.json"
+            if not path.is_file():
+                errors.append(f"{category}/{mode}: missing supplemental receipts")
+                continue
+            result=json.loads(path.read_text())
+            if set(result)!=set(expected_programs):
+                errors.append(f"{category}/{mode}: partial or unplanned supplementary program set")
+            for program,record in result.items():
+                ok=record.get("mode")==mode and record.get("exit")==0 and bool(record.get("output"))
+                supplement_status.append(f"{category}: {program}, {mode}: {'passed' if ok else 'FAILED'}")
+                if not ok: errors.append(f"{category}/{mode}/{program}: {record}")
     for key,mode,case in check.load_known():
         entry=by_key.get(key,{}).get(mode)
         if entry is None or not 0<=case<entry["case_count"]:
@@ -77,14 +97,16 @@ def main():
         if line and not line.startswith("#"):
             word,name,reason=line.split(maxsplit=2)
             receipt=support.get(word)
-            deferred.append(f"{word}\t{name}\t{reason}\t{receipt if receipt is not None else 'unmeasured'}")
+            modes=by_key.get(word,{})
+            checks=",".join(f"{m}:{modes[m]['status']}" for m in oracle.MODES if m in modes)
+            deferred.append(f"{word}\t{name}\t{reason}\t{receipt if receipt is not None else 'unmeasured'}\t{checks or 'no runtime receipts'}")
     Path("native-defined-guest-undefined.tsv").write_text("encoding\tmode\n"+"".join(
         f"{key}\t{mode}\n" for key,mode in sorted(native_defined_guest_undefined)))
-    Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\n"+"\n".join(deferred)+"\n")
+    Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\truntime receipts\n"+"\n".join(deferred)+"\n")
     lines += ["",f"Heavy-only (lite=0,heavy=1) inventory: {heavy_only_full} words; "
               f"selected and evidenced: {len(heavy_only_passed)} entries: {', '.join(heavy_only_passed)}.",
               f"Undefined confirmations (separate from value passes): {len(undefined_confirmations)}.",
-              f"ARM-native values exist but Digitalis raises undefined: {len(native_defined_guest_undefined)} encoding/mode entries.",
+              f"Independent ARM/QEMU values exist but Digitalis raises undefined: {len(native_defined_guest_undefined)} encoding/mode entries.",
               f"Additional deferred words with explicit names/reasons: {len(deferred)}.",
               f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "
               f"{len(selected)} including field variants. Remaining: {counts}.",
@@ -93,6 +115,8 @@ def main():
               "|---|---|---:|---:|"]
     for (cat,mode),(count,elapsed) in sorted(mode_totals.items()):
         lines.append(f"| {cat} | {mode} | {count} | {elapsed:.2f} |")
+    lines += ["","## Independent whole-program and EL0 property receipts",
+              *("- "+s for s in supplement_status)]
     lines += ["",f"Failures (including missing receipts): {len(errors)}."]
     lines.extend("- "+err for err in errors[:40])
     print("\n".join(lines))

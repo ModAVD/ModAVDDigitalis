@@ -217,6 +217,11 @@ jobs:
         with:
           name: insn-native-${{ matrix.category }}
           path: artifacts
+      - name: Authenticate QEMU 11.1.4 for system feature and reserved-word references
+        if: startsWith(matrix.category, 'sys-')
+        run: |
+          bash tests/insn/qemu-reference.sh "$RUNNER_TEMP/arm-oracle"
+          echo "$RUNNER_TEMP/arm-oracle" >> "$GITHUB_PATH"
       - name: Cross-check once for all translation modes
         run: |
           sudo apt-get update -qq
@@ -333,8 +338,20 @@ jobs:
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           while IFS= read -r cat; do
             mkdir -p "refs/$cat" "results/$cat"
-            tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/manifest.json
+            if [[ -f "answers/insn-answers-$cat/answers.tar.gz" ]]; then
+              tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/manifest.json || echo "::error::Invalid reference manifest: $cat"
+            fi
+            if [[ "$cat" = crypto-aes-poly || "$cat" = sys-state-hints ]]; then
+              for name in native qemu; do
+                path="reference/$name-supplement.json"
+                if tar -tzf "answers/insn-answers-$cat/answers.tar.gz" "$path" >/dev/null 2>&1; then
+                  tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 "$path"
+                fi
+              done
+            fi
             for mode in interpret-only lite-translate-or-interpret two-gear; do
+              extra="shards/insn-results-$cat-$mode/$mode-supplement.json"
+              if [[ -f "$extra" ]]; then cp "$extra" "results/$cat/$mode-supplement.json"; fi
               f="shards/insn-results-$cat-$mode/$mode.json"
               if [[ -f "$f" ]]; then cp "$f" "results/$cat/$mode.json"; fi
             done
