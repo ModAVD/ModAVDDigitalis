@@ -393,7 +393,9 @@ def main():
         cmd=[str(elf)] if native else ["qemu-aarch64","-cpu","max",str(elf)] if qemu else [
                 "bash",str(oracle.HERE/"run-guest.sh"),a.mode,str(a.root.resolve()),str(elf)]
         index_witness=digitalis and meta["category"]=="mem-index"
-        observer = (MemoryIndexWitness(chunk) if index_witness else
+        # Observer table uses original sparse indices, including layout slots
+        # that are deliberately not executed or included in results.
+        observer = (MemoryIndexWitness({"entries":chunk["entries"]+chunk.get("pending_layout_slots",[])}) if index_witness else
                     fp_observer.Mailbox(chunk) if digitalis and getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False) else None)
         ref_dir=a.reference/("native" if native else "answers")
         ref_dir.mkdir(exist_ok=True)
@@ -484,9 +486,10 @@ def main():
                         else:
                             raise ProbeError("unexpected translation for fallback case")
                 if digitalis:
-                    if memory and memory_reference_kind(source,entry,ref_receipts.get("native",{}).get(key),
-                                                        ref_receipts.get("qemu",{}).get(key))!="value":
-                        raise ProbeError("independent numeric reference receipts missing or inconsistent")
+                    if memory and (source!="native+qemu" or
+                            memory_reference_kind(source,entry,ref_receipts.get("native",{}).get(key),
+                                                  ref_receipts.get("qemu",{}).get(key))!="value"):
+                        raise ProbeError("both independent matching numeric reference receipts required")
                     ref=(a.reference/"answers"/(key+".z")).read_bytes()
                     expected=zlib.decompress(ref)
                     if memory:
@@ -641,6 +644,8 @@ def main():
                         if memory:
                             kind=memory_reference_kind(answer,entry,ref_receipts.get("native",{}).get(key),
                                                         ref_receipts.get("qemu",{}).get(key))
+                            if kind=="value" and answer!="native+qemu":
+                                kind=None
                             if kind=="value":
                                 try:
                                     reference=zlib.decompress((a.reference/"answers"/(key+".z")).read_bytes())

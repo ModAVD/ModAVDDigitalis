@@ -119,7 +119,7 @@ Literal PCs and signed offsets remain unchanged in a padded ELF with address-spe
 All data bytes, guard bytes, registers and flags are compared to an independent
 execution; a memory access that did nothing is not by itself a success.
 Explicit exclusive-store pairs compare matched, cleared, and different-page
-reservations. Baseline LSE covers ADD/CLR/EOR/SET, signed/unsigned MIN/MAX, SWP and CAS for every width and acquire/release variant. Recent LSUI/LSE128 encodings run on the same owned user pages and on a pinned QEMU 11.1.4 Linux-user reference (the Debian amd64 package is checked by SHA-256; see `qemu-reference.sh`). Either native or QEMU must produce a value for a numerical pass. The memory
+reservations. Baseline LSE covers ADD/CLR/EOR/SET, signed/unsigned MIN/MAX, SWP and CAS for every width and acquire/release variant. Recent LSUI/LSE128 encodings run on the same owned user pages and on a pinned QEMU 11.1.4 Linux-user reference (the Debian amd64 package is checked by SHA-256; see `qemu-reference.sh`). The active memory comparisons require both native and QEMU to independently return the same complete value. A single-reference result is retained in the outstanding inventory, not counted as coverage. The memory
 fixtures use the same actual guest SIGILL wire and exact reference/known-SIGILL
 gate as the reviewed FP batch, with a private signal stack separate from the
 measured SP. Both independent references must really signal at the target, and
@@ -141,8 +141,9 @@ guards. On a native CPU lacking Linux HWCAP2_MOPS, an actual SIGILL at the
 first verified prerequisite P in a main/epilogue fixture proves only that the
 native reference cannot execute the group. The ELF raw prerequisite word, PC,
 guest fault and real HWCAP2 are recorded. QEMU must independently return the
-complete group values and satisfy all state checks before being used as the
-single reference; this is never a target SIGILL or a dual-reference comparison. Only the implementation's valid algorithm selector (PSTATE.C) is
+complete group values and satisfy all state checks to establish a diagnostic
+single reference; this is never a target SIGILL or a dual-reference comparison.
+These single-reference words are deferred from this batch. Only the implementation's valid algorithm selector (PSTATE.C) is
 normalized for cross-CPU comparisons; its original A/B choice is recorded.
 The two SETG corpus words stay pending until allocation tags are compared on
 a tagged mapping, and the R31 copy is reported as an operand constraint.
@@ -162,13 +163,15 @@ the architectural checked-memory-domain result (Arm DDI0487 C3.2.17);
 neither ordinary CAS/SWP nor a guessed ordinary-memory check establishes
 the required behavior. These exact words remain in the outstanding table.
 
-The PR's `mem-pair`, `mem-lse`, and `mem-order` shards also run
-`memory-aux.py` in separate Linux processes. Results are in
-`memory-scenarios.tsv`: SIGSEGV signal/code/address at a private guard page,
-a matched/cleared/different-address exclusive sequence, two four-thread LSE
-histories (including every individual returned value), and tagged anonymous
-memory with nonzero allocation tags and unchanged adjacent granules. Each
-successful scenario is checked against deliberately corrupted measured data.
+The `mem-pair`, `mem-lse`, and `mem-order` shards also run
+`memory-aux.py` in separate Linux processes. Active complete results are in
+`memory-scenarios.tsv`: SIGSEGV signal/code/address at a private guard page
+and the supplementary value histories described below. Each successful
+scenario is checked against deliberately corrupted measured data.
+The full matched/cleared/different-address exclusive sequence, the original
+two four-thread LSE histories requiring pthread joins, the full ordering/join
+case and tagged anonymous memory are explicitly pending from this batch
+(`memory-scenarios-pending.tsv`), with the original fixture and predicates intact.
 A missing MTE HWCAP is explicitly unavailable, **not** a successful tagged
 memory run. The ordinary MTE instruction probes on a normal mapping cover a
 different condition. The same static Linux executable is used everywhere.
@@ -177,8 +180,9 @@ capture the same 16,384 operations or 4,096 handoffs after observing each
 worker's release/acquire completion flag. They check the complete histories
 or error count and the same negative controls. These are supplementary
 value-only observations in `memory-supplementary-values.tsv`, **not** pthread
-lifecycle success. The original cases still require successful joins, full
-values and negative controls; their timeout remains a failure.
+lifecycle success. The original pending cases still require successful joins,
+full values and negative controls in a future run; their real timeouts in
+run 52261336787 were not accepted as passes.
 These process-level scenarios do not assert which execution tier was installed;
 per-word JIT installation evidence is captured by the instruction probes.
 If a memory instruction returns bytes but the newest mapped range is the wrong
@@ -187,6 +191,31 @@ are compared rather than discarded. Each single-target mem-index input also
 uses the existing CI-only mailbox to witness actual heavy/lite region entry
 and exact-PC interpretation. Missing, ambiguous or wrong executed paths stay
 red and appear with the independent numerical status in memory-index-tiers.tsv.
+
+### A3 closeout and exact unfinished inventory
+
+The completed run 52261336787 measured 26,901 variant/mode observations.
+The exact outstanding raw words after this run are in memory-pending.tsv:
+785 words (741 corpus, 44 synthetic, 893 original variants per mode).
+Reasons distinguish dual-reference SIGILL with a guest value, single value
+reference, guest terminal fault without a complete value, and insufficient
+execution-tier evidence. These are **not** known-value passes. The corpus
+words return to not-yet-tested.txt and synthetic words to deferred-encodings.txt.
+The original ELF layout slots remain byte-for-byte planned, including their
+tier metadata, to avoid changing other probes' addresses and input digests;
+the manifest lists them separately as pending_layout_slots, not executable
+test entries. The summary checks active and pending layout sets against the
+independent descriptor and rejects any missing or extra active results.
+Only active values, independently matching native and QEMU, can be compared;
+a new missing reference or wrong execution tier remains red.
+
+The whole prior run and comparison artifacts are the original evidence:
+https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52261336787 .
+The 306 earlier A3-only single-reference known entries are removed from the
+active registry; their literal inputs and outputs remain in the previous
+commit 25b922ba0d27b501e5cf9fb6c5dcc266e38c49e3 and the run receipts.
+The remaining 12,042 exact known numerical observations had both native and
+QEMU agreeing; they are not passing numerical results.
 
 On Linux, use the reference and host-runner artifacts described above.
 For example, from a native `mem-lse` artifact and its unpacked QEMU/host

@@ -40,6 +40,8 @@ def main():
     dual_sigill=[]
     memory_decoder_unsupported=[]
     native_feature_gaps=[]
+    pending_layout={}
+    pending_words=mem.pending_words() if mem else {}
     index_tiers=["key\tword\tmode\tcase\tactual_path\tlite_entered\theavy_entered\tinterpreted\tnumeric_status\twitness_error"]
     for category in descriptors.CATEGORIES:
         manifest_path=a.refs/category/"manifest.json"
@@ -53,6 +55,21 @@ def main():
         if expected!=set(entries):
             errors.append(category+": missing or extra encoding/flag-chain in manifest")
         memory=category.startswith("mem-")
+        if memory:
+            layout_selected=mem.layout_inventory(corpus)[0]
+            full_entries={k:w for k,w,_ in descriptors.entries(layout_selected,category)}
+            slots=[e for c in manifest["chunks"] for e in c.get("pending_layout_slots",[])]
+            slot_keys={e["key"] for e in slots}
+            if (len(slot_keys)!=len(slots) or slot_keys&set(entries) or
+                    (slot_keys|set(entries))!=set(full_entries) or
+                    any(full_entries.get(e["key"])!=e["word"] or e["word"] not in pending_words for e in slots)):
+                errors.append(f"{category}: incomplete or incorrect reserved pending layout")
+            for c in manifest["chunks"]:
+                indices=[e["index"] for e in c["entries"]+c.get("pending_layout_slots",[])]
+                if sorted(indices)!=list(range(len(indices))):
+                    errors.append(f"{category}/{c['elf']}: pending layout changed dispatch indices")
+            for e in slots:
+                pending_layout.setdefault(e["word"],set()).add(e["key"])
         references={}
         if memory:
             for ref in ("native","qemu"):
@@ -80,7 +97,7 @@ def main():
                     target=entries.get(key)
                     kind=check.memory_reference_kind(entry.get("source"),target,references.get("native",{}).get(key),
                                                      references.get("qemu",{}).get(key)) if target else None
-                    if kind!="value" or not all(re.fullmatch(r"[a-f0-9]{64}",entry.get(field,""))
+                    if entry.get("source")!="native+qemu" or kind!="value" or not all(re.fullmatch(r"[a-f0-9]{64}",entry.get(field,""))
                             for field in ("reference_value_sha256","actual_value_sha256")):
                         errors.append(f"{key}/{mode}: numeric comparison without matching independent reference/value receipts")
                 if category=="mem-index":
@@ -120,6 +137,9 @@ def main():
                             errors.append(f"{category}/{key}/{mode}: no exact guest wire and independent reference receipts")
                             continue
                         if kind=="value":
+                            if entry.get("source")!="native+qemu":
+                                errors.append(f"{category}/{key}/{mode}: single-reference SIGILL cannot count as completed")
+                                continue
                             if not re.fullmatch(r"[a-f0-9]{64}",entry.get("reference_value_sha256","")):
                                 errors.append(f"{category}/{key}/{mode}: missing independently observed value digest")
                                 continue
@@ -156,6 +176,11 @@ def main():
                     errors.append(f"{category}/{key}: dual reference SIGILL without all three actual guest rejections")
                 else:
                     dual_sigill.append((category,key,entry["word"],str(int(support[entry["word"]][0]))))
+    for word,r in pending_words.items():
+        if len(pending_layout.get(word,set()))!=int(r["layout_variants"]):
+            errors.append(f"{word}: pending layout does not retain every original variant")
+        if word in selected or (r["scope"]=="corpus" and word not in pending):
+            errors.append(f"{word}: pending word still scheduled or omitted from corpus backlog")
     Path("memory-index-tiers.tsv").write_text("\n".join(index_tiers)+"\n")
     Path("memory-native-feature-gaps.tsv").write_text("category\tkey\ttarget word\tprerequisite word\tprerequisite PC\tnative HWCAP2\treference source\n"+
         "".join("\t".join(row)+"\n" for row in native_feature_gaps))
@@ -169,8 +194,16 @@ def main():
     spec=importlib.util.spec_from_file_location("memory_aux",oracle.HERE/"memory-aux.py")
     aux=importlib.util.module_from_spec(spec);spec.loader.exec_module(aux)
     aux_rows=["category\tmode\tcase\tstatus\tvalue\tnegative"]
-    no_mte=[]
+
     supplementary=["category\tmode\tcase\tstatus\tvalue\tcompletion\tnegative"]
+    auxiliary_pending=["category\tcase\treason\trun"]
+    for category,cases in aux.ALL_CASES.items():
+        for case in cases:
+            if case in aux.PENDING_CASES:
+                if case in aux.CASES[category]:
+                    errors.append(f"{category}/{case}: pending scenario accidentally active")
+                auxiliary_pending.append(f"{category}\t{case}\t{aux.PENDING_CASES[case]}\t52261336787")
+    Path("memory-scenarios-pending.tsv").write_text("\n".join(auxiliary_pending)+"\n")
     for category,cases in aux.CASES.items():
         for mode in ("native","qemu",*oracle.MODES):
             path=(a.refs if mode in ("native","qemu") else a.results)/category/f"aux-{mode}.json"
@@ -188,9 +221,9 @@ def main():
                         errors.append(f"{category}/{mode}/{case}: missing supplementary completion receipt")
                         continue
                 if status=="passed" and aux.validate(case,value) and negative=="wrong field rejected":continue
-                if case=="mte" and status=="unavailable-no-MTE-HWCAP" and mode!="qemu" and row.get("returncode")==77:
-                    no_mte.append(mode);continue
-                if case.startswith("threads-") and mode=="native" and status=="unavailable-native-LSE":continue
+                # An active case requires an actual complete value in all
+                # five lanes. Feature gaps remain red until explicitly moved
+                # to the pending inventory, not accepted dynamically.
                 errors.append(f"{category}/{mode}/{case}: missing valid independent value ({status})")
     Path("memory-scenarios.tsv").write_text("\n".join(aux_rows)+"\n")
     Path("memory-supplementary-values.tsv").write_text("\n".join(supplementary)+"\n")
@@ -266,8 +299,12 @@ def main():
                       "|---|"+"---:|"*len(oracle.MODES)])
         for k,modes in sorted(memory_known.items()):
             lines.append("| "+k+" | "+" | ".join(str(modes.get(mode,"-")) for mode in oracle.MODES)+" |")
-    lines.append("Tagged anonymous memory (not a value pass if unavailable): "+
-                 (", ".join(no_mte) if no_mte else "all active")+". See memory-scenarios.tsv.")
+    lines.append(f"Memory auxiliary scenarios deferred, not passed: {len(auxiliary_pending)-1}. See memory-scenarios-pending.tsv.")
+    lines.append(f"Exact memory words deferred after completed matrix, not counted as coverage: {len(pending_words)} "
+                 f"({sum(r['scope']=='corpus' for r in pending_words.values())} corpus, "
+                 f"{sum(r['scope']=='synthetic' for r in pending_words.values())} synthetic; "
+                 f"{sum(int(r['layout_variants']) for r in pending_words.values())} retained layout-only variants). "
+                 "See tests/insn/memory-pending.tsv and run 52261336787.")
     counts={"supported-pending":0,"decoder-undefined-unverified":0,"not-classified":0}
     pending_rows=[]
     for word,mn in pending.items():

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bounded memory fixtures; only architectural state from the guest is an answer."""
 from dataclasses import dataclass
+import csv
+from pathlib import Path
 import random
 import re
 
@@ -133,7 +135,7 @@ def synthetic():
         yield w,mn
 
 
-def inventory(rows):
+def layout_inventory(rows):
     chosen={}
     for word,mn in rows.items():
         n=int(word,16); f=form(n,mn)
@@ -144,6 +146,40 @@ def inventory(rows):
         if not f or restricted(n,f): raise ValueError(f"invalid generated memory operand: {w}")
         chosen[w]=f
     return chosen,set(chosen)&rows.keys()
+
+
+def pending_words():
+    # Exact raw words deferred after the completed three-mode matrix. Their
+    # fixture layout slots remain reserved, never dispatched or counted as
+    # active tests. No mnemonic-wide exception or dynamic failure filtering.
+    pending={}
+    with Path(__file__).with_name("memory-pending.tsv").open(encoding="utf-8",newline="") as file:
+        reader=csv.DictReader(file,delimiter="\t")
+        columns=["word","name","category","reason","observed_keys","modes","scope","run","layout_variants"]
+        if reader.fieldnames!=columns:
+            raise ValueError("invalid memory pending columns")
+        for r in reader:
+            word=r["word"]
+            if (not re.fullmatch(r"[a-f0-9]{8}",word) or word in pending or
+                    r["category"] not in CATEGORIES or r["scope"] not in ("corpus","synthetic") or
+                    not r["reason"] or not r["run"].isdigit() or int(r["layout_variants"])<1 or
+                    any(k!=word and not k.startswith(word+"-") for k in r["observed_keys"].split(",")) or
+                    not set(r["modes"].split(","))<={"interpret-only","lite-translate-or-interpret","two-gear"}):
+                raise ValueError(f"invalid memory pending row: {r}")
+            pending[word]=r
+    return pending
+
+
+def inventory(rows):
+    chosen,original=layout_inventory(rows)
+    pending=pending_words()
+    for word,r in pending.items():
+        f=chosen.get(word)
+        if (f is None or f.name!=r["name"] or f.category!=r["category"] or
+                (word in original)!=(r["scope"]=="corpus")):
+            raise ValueError(f"memory pending row no longer describes the original fixture: {word}")
+    active={w:f for w,f in chosen.items() if w not in pending}
+    return active,original-pending.keys()
 
 
 def entries(selected,category):

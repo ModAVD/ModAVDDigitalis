@@ -450,6 +450,8 @@ jobs:
             errors.json
             memory-scenarios.tsv
             memory-supplementary-values.tsv
+            memory-scenarios-pending.tsv
+            tests/insn/memory-pending.tsv
             memory-operand-constraints.tsv
             memory-native-feature-gaps.tsv
             memory-index-tiers.tsv
@@ -1054,7 +1056,7 @@ jobs:
   # The only check the merge queue requires. Matrix job names change with the
   # test lists, and most jobs are skipped when nothing in the component changed.
   all-checks:
-    needs: [scripts, insn-protocol, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-smoke, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
+    needs: [scripts, insn-memory-fixture, insn-protocol, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-smoke, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -282,20 +282,26 @@ def build(args):
     rows=read_corpus(args.corpus)
     selected,original,pending=inventory_check(rows,args.base_list)
     args.output.mkdir(parents=True,exist_ok=True)
-    entries=plan_entries(selected,args.category)
+    active_entries=plan_entries(selected,args.category)
+    active_keys={k for k,_,_ in active_entries}
+    memory_layout=args.category.startswith("mem-")
+    # Keep the exact old ELF entry-table and address layout when a memory word
+    # returns to the pending list. Only active_keys appear in the executable
+    # test manifest; reserved slots are metadata and are never requested.
+    layout_selected=OWNERS[args.category].layout_inventory(rows)[0] if memory_layout else selected
+    entries=plan_entries(layout_selected,args.category) if memory_layout else active_entries
     tiers={}
     for line in (args.inventory/"tiers.txt").read_text().splitlines():
         word,lite,heavy=line.split()
         if word in tiers:
             raise ValueError(f"duplicate tier: {word}")
         tiers[word]=(lite=="1",heavy=="1")
-    if set(selected)-tiers.keys():
+    if (set(selected)|set(layout_selected))-tiers.keys():
         raise ValueError("missing tier receipts before generation")
     heavy_only={word for word,(lite,heavy) in tiers.items() if not lite and heavy}
     manifest={"category":args.category,"seed":args.seed,"weekly":args.weekly,
               "corpus":len(rows),"pending":len(pending),"corpus_tested":len(original),
               "corpus_sha256":hashlib.sha256(args.corpus.read_bytes()).hexdigest(),"chunks":[]}
-    memory_layout=args.category.startswith("mem-")
     literal_pattern=None
     if memory_layout and any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries):
         literal_pattern=args.output/"literal-payload.bin"
@@ -323,16 +329,20 @@ def build(args):
         dis={ix:value[1] for ix,value in decoded.items()}
         entry_records=[
             {"key":k,"word":w,"chain":c,"pc":addresses[f"probe_{ix}"],"hot_pc":addresses.get(f"hot_{ix}",addresses[f"probe_{ix}"]),"end_pc":addresses[f"end_{ix}"],"asm":dis[ix],
-             "index":ix,"form":selected[w].name,"original":w in original}
+             "index":ix,"form":layout_selected[w].name,"original":w in original}
             for ix,(k,w,c) in enumerate(chunk)]
         for entry in entry_records:
             if isinstance(entry["chain"],dict) and entry["chain"].get("mops"):
                 entry["mops_prerequisites"]=mops_prerequisites(entry,asm)
-        manifest["chunks"].append({"elf":elf.name,"stack":addresses["safe_stack"],
-            "symbols":{"data_arena":addresses["data_arena"],"safe_stack":addresses["safe_stack"]},"entries":entry_records})
+        chunk_record={"elf":elf.name,"stack":addresses["safe_stack"],
+            "symbols":{"data_arena":addresses["data_arena"],"safe_stack":addresses["safe_stack"]},
+            "entries":[e for e in entry_records if e["key"] in active_keys]}
+        if memory_layout:
+            chunk_record["pending_layout_slots"]=[e for e in entry_records if e["key"] not in active_keys]
+        manifest["chunks"].append(chunk_record)
         src.unlink();obj.unlink()
     if literal_pattern is not None: literal_pattern.unlink()
-    if not entries: raise ValueError("empty category")
+    if not active_entries: raise ValueError("empty active category")
     (args.output/"manifest.json").write_text(json.dumps(manifest,indent=2))
 
 
