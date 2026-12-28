@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 
-COUNTS=("value","nan","flags","fpsr","nzcv","qc","qc_lost","derived")
+COUNTS=("value","nan","nan_flags","flags","fpsr","nzcv","qc","qc_lost","derived","nan_sign","nan_quiet")
 
 
 def field(record,layout,name):
@@ -54,8 +54,7 @@ def classify(owner,entry,blob,expected,actual,layout):
     # The vector descriptor exposes typed result lanes; its same assembly-based
     # description is also valid for scalar FP output arrangements. Raw FMOV,
     # conversions to integer and condition masks are deliberately not typed.
-    from vector import severity_lanes
-    typed=owner.severity_lanes(entry) if hasattr(owner,"severity_lanes") else severity_lanes({**entry,"form":entry["asm"].split()[0]})
+    typed=owner.severity_lanes(entry)  # Only explicitly typed output lanes may be softened.
     diff={name for name in layout.offset if field(expected,layout,name)!=field(actual,layout,name)}
     derived=set()
     recovered=None
@@ -78,13 +77,25 @@ def classify(owner,entry,blob,expected,actual,layout):
                         field(actual,layout,"V24")==xor(field(actual,layout,reg),abase)):
                     derived.add("V24")
     flags=diff&{"FPSR","NZCV"}
-    primary=diff-flags-derived
+    flag_chain=(owner.severity_flag_consumers(entry,blob,expected,actual,layout)\
+                if "NZCV" in flags and hasattr(owner,"severity_flag_consumers") else set())
+    primary=diff-flags-derived-flag_chain
     kinds=[]
+    sign_changed=quiet_changed=False
     for name in primary:
         a,b=field(expected,layout,name),field(actual,layout,name)
         if name in typed:
             if recovered is not None: a,b=recovered
-            kinds.append(lane_kind(a,b,typed[name]))
+            k=lane_kind(a,b,typed[name])
+            kinds.append(k)
+            if k=="nan":
+                for lane in typed[name]:
+                    off,width=lane[:2]
+                    left=int.from_bytes(a[off:off+width],"little")
+                    right=int.from_bytes(b[off:off+width],"little")
+                    fraction=7 if len(lane)>2 and lane[2]=="bf16" else {2:10,4:23,8:52}[width]
+                    sign_changed |= bool((left^right)&(1<<(width*8-1)))
+                    quiet_changed |= bool((left^right)&(1<<(fraction-1)))
         else: kinds.append("value")
     numeric="value" in kinds or (bool(diff&derived) and "nan" not in kinds)
     kind="value" if numeric else "nan" if "nan" in kinds else "flags"
@@ -94,8 +105,48 @@ def classify(owner,entry,blob,expected,actual,layout):
     return {"kind":kind,"fpcr":int.from_bytes(field(blob,layout,"FPCR"),"little"),
             "fpsr":"FPSR" in flags,"nzcv":"NZCV" in flags,"qc":bool((e^a)&qc_mask),
             "qc_lost":bool(e&qc_mask and not a&qc_mask),
+            "nan_sign":kind=="nan" and sign_changed,"nan_quiet":kind=="nan" and quiet_changed,
             "derived":sorted(diff&derived) if kind=="nan" else [],
             "derived_overwrite":bool(recovered is not None and kind=="nan")}
+
+
+def nan_lanes(owner,entry,expected,actual,layout):
+    """For each wrong typed lane: is the expected value a NaN, is the actual one."""
+    out=[]
+    for name,lanes in sorted(owner.severity_lanes(entry).items()):
+        a,b=field(expected,layout,name),field(actual,layout,name)
+        for lane in lanes:
+            off,width=lane[:2]; kind=lane[2] if len(lane)>2 else None
+            x,y=a[off:off+width],b[off:off+width]
+            if x!=y: out.append([name,off,is_nan(x,kind),is_nan(y,kind)])
+    return out
+
+
+def bucket(c):
+    """The report column: a NaN difference with wrong flags is not a NaN-only one."""
+    return "nan_flags" if c["kind"]=="nan" and (c["fpsr"] or c["nzcv"]) else c["kind"]
+
+
+def new_default_errors(details, limit):
+    """Random inputs with a default-FPCR numerical error unlike those this test shows
+    on its fixed inputs, which the reviewed list matches exactly. Alike means: the same
+    registers, no wrong byte outside those known to go wrong, and the same exchange of
+    NaN and number in every typed lane. FMOV leaving the upper bytes stale stays known;
+    FMOV getting the moved bytes wrong, or a wrong maximum of two numbers, does not."""
+    def wrong_bytes(x):
+        a,b=bytes.fromhex(x["expected"]),bytes.fromhex(x["actual"])
+        return {i for i in range(len(a)) if a[i]!=b[i]}
+    def shape(d): return frozenset(x["field"] for x in d["diffs"]),str(d["nan_lanes"])
+    default=[d for d in details if d["group"]=="default"]
+    known={}
+    for d in default:
+        if d["case"]>=limit: continue
+        seen=known.setdefault(shape(d),{})
+        for x in d["diffs"]: seen.setdefault(x["field"],set()).update(wrong_bytes(x))
+    def alike(d):
+        seen=known.get(shape(d))
+        return seen is not None and all(wrong_bytes(x)<=seen[x["field"]] for x in d["diffs"])
+    return [d for d in default if d["case"]>=limit and not alike(d)]
 
 
 class Report:
@@ -108,14 +159,15 @@ class Report:
         tier=self.paths[i]
         group=fpcr_group(c["fpcr"])
         row=self.counts[tier+"|"+group]
-        row[c["kind"]]+=1
-        for k in ("fpsr","nzcv","qc","qc_lost"):
+        row[bucket(c)]+=1
+        for k in ("fpsr","nzcv","qc","qc_lost","nan_sign","nan_quiet"):
             row[k]+=int(c[k])
         row["derived"]+=int(bool(c["derived"]) or c["derived_overwrite"])
         if c["kind"]=="value" and group in ("default","FZ"):
             self.details.append({**observed,"encoding":self.entry["word"],"asm":self.entry["asm"],
                                  "seed":self.seed,"tier":tier,"fpcr":c["fpcr"],"group":group,
-                                 "input_bytes":blob.hex(),"derived":c["derived"]})
+                                 "input_bytes":blob.hex(),"derived":c["derived"],
+                                 "nan_lanes":nan_lanes(self.owner,self.entry,expected,actual,self.layout)})
     def as_dict(self): return {"counts":dict(self.counts),"details":self.details}
 
 
@@ -132,8 +184,16 @@ def summarize(by_key):
             details.extend(report.get("details",[]))
     lines=["## Wrong-result severity (each input once; flag columns may overlap)",
            "No mismatch is waived by this classification. NaN-to-NaN representation differences and exact consumer propagation are kept as raw wrong results.","",
-           "| Mode | Actual tier | FPCR | Different value | NaN representation only | Flags only | FPSR | NZCV | QC differs | QC lost | Derived NaN |",
-           "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+           "| Mode | Actual tier | FPCR | Different value | NaN representation only | NaN representation and flags | Flags only | FPSR | NZCV | QC differs | QC lost | Derived NaN | NaN sign | NaN quiet bit |",
+           "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    # Lead with the denominator that is actionable: default vs. every other
+    # FPCR combined; follow it with the disjoint exact control combinations.
+    coarse=defaultdict(lambda:{k:0 for k in COUNTS})
+    for (mode,tier,group),counts in totals.items():
+        dest=coarse[mode,"default" if group=="default" else "nondefault"]
+        for k in COUNTS: dest[k]+=counts[k]
+    for (mode,group),counts in sorted(coarse.items()):
+        lines.append(f"| **{mode}** | all | **{group}** | "+" | ".join(str(counts[k]) for k in COUNTS)+" |")
     for (mode,tier,group),counts in sorted(totals.items()):
         lines.append(f"| {mode} | {tier} | {group} | "+" | ".join(str(counts[k]) for k in COUNTS)+" |")
     details.sort(key=lambda d:(d["group"]!="default",d["asm"].split()[0],d["mode"],d["key"],d["case"]))

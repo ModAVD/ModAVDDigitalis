@@ -2,6 +2,7 @@
 """A64 scalar FP operand descriptions. Expected bytes only come from native ARM / QEMU."""
 from dataclasses import dataclass
 import random
+import re
 
 CATEGORIES = ("fp-arithmetic", "fp-fused", "fp-convert", "fp-compare", "fp-scalar-simd")
 ARITH, FUSED, CONVERT, COMPARE, SIMD = CATEGORIES
@@ -328,9 +329,68 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
                         cases[-1] = bytes(b)
     # The reviewed PR examples remain present in weekly/replay runs. A separate
     # tail explores the requested seed; check.py judges it apart from the fixed inputs.
-    for s, count in ((54017,2),(seed,tail_inputs(seed, weekly))):
+    for s, count in ((54017,2),):
         rng = random.Random((s << 32) ^ n)
         for _ in range(count):
             add(rng.randrange(32), rng.randrange(16), rng.getrandbits(32)&all_sticky, (), rng)
+    # Append fixed evidence *after* every historical fixed case. Earlier IDs
+    # and fingerprints stay stable; the replay-only seed tail remains last.
+    entry["added_fixed_start"]=len(cases)
+    if len(roles)==1:
+        r=roles[0]
+        def exact(value, rounding):
+            add(rounding,0,0,(0,))
+            b=bytearray(cases[-1]); off=layout[r.bank+str(r.reg)]+r.lane*(r.width//8)
+            b[off:off+r.width//8]=(value% (1<<r.width)).to_bytes(r.width//8,"little")
+            cases[-1]=bytes(b)
+        for rounding in range(4):
+            if r.integral:
+                # Odd integer just beyond the destination significand; conversion
+                # of a negative value distinguishes RM from RZ (including SCVTF).
+                for precision in (11,24,53):
+                    if precision+1<r.width:
+                        for sign in (-1,1):
+                            exact(sign*((1<<precision)+1),rounding)
+                exact(0,rounding)
+            else:
+                edges=fp_edges(r.width)
+                for i in (2,3,11,12,15,16,19): # +0,-0,+inf,-inf,+sNaN,-sNaN,-1.5
+                    exact(edges[i],rounding)
+        if form.category==CONVERT and r.width==64 and not r.integral:
+            for value in (0x47f0000000000000,0xc7f0000000000000):
+                exact(value,0)  # +/-2^128: FCVT S,D overflows in round-to-nearest
+    rng=random.Random((seed<<32)^n)
+    for _ in range(tail_inputs(seed,weekly)):
+        add(rng.randrange(32),rng.randrange(16),rng.getrandbits(32)&all_sticky,(),rng)
     return cases
 
+
+def severity_lanes(entry):
+    # The scalar result type comes from the independently disassembled
+    # destination, not from a guessed input format or NaN-looking masks.
+    match=re.match(r"^\s*(\w+)\s+([hsd])(\d+)\b",entry["asm"].lower())
+    if not match: return {}
+    op,size,reg=match.groups()
+    if (op=="fmov" or op.startswith(("fcmp","fccmp","fcme","fcmg","fcml","facg","fjcvt")) or
+            re.fullmatch(r"fcvt[amnpsz][su]",op)):
+        return {}
+    if not (op.startswith(("f","scvtf","ucvtf")) or op=="bfcvt"): return {}
+    return {"V"+reg:[(0,2,"bf16") if op=="bfcvt" else (0,{"h":2,"s":4,"d":8}[size])]}
+
+
+def severity_flag_consumers(entry,blob,e,a,layout):
+    chain=entry.get("chain",())
+    if tuple(chain[:3])!=("cset x24,vs","cset x25,mi","adc x26,x26,x27"): return set()
+    def read(record,field):
+        off,size=layout.offset[field]
+        return int.from_bytes(record[off:off+size],"little")
+    if read(e,"NZCV")==read(a,"NZCV"): return set()
+    ok=set()
+    for field in ("X24","X25","X26"):
+        def proves(record):
+            f=read(record,"NZCV")
+            want={"X24":(f>>28)&1,"X25":(f>>31)&1,
+                  "X26":(read(blob,"X26")+read(blob,"X27")+((f>>29)&1))&((1<<64)-1)}
+            return read(record,field)==want[field]
+        if proves(e) and proves(a): ok.add(field)
+    return ok

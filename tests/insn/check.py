@@ -313,15 +313,44 @@ def main():
                         extra=[w for w in wrong if w["case"]>=limit]
                         wrong=[w for w in wrong if w["case"]<limit]
                         verdict=frozen.observe(key,wrong,paths)
+                        if "added_fixed_start" in entry:
+                            try:
+                                frozen.confirm_transition(key,wrong,entry["added_fixed_start"])
+                            except ValueError as exc:
+                                row["status"]="failed"; row["error"]=str(exc); row["source"]=source
+                                print(f"{key}: {exc}",file=sys.stderr)
+                                continue  # preserve the other independent encodings' results
+                        if verdict in ("failed","unexpected-pass"):
+                            row["baseline_changes"]=frozen.changes(key,wrong,paths,entry.get("added_fixed_start",limit))
                         reviewed=frozen.reviewed_fields(key)
-                        novel=[w for w in extra if frozenset(d["field"] for d in w["diffs"]) not in reviewed]
-                        if extra: row["random_wrong_inputs"]=len(extra)
+                        novel=[w for w in extra if not {d["field"] for d in w["diffs"]} <= reviewed]
+                        if extra:
+                            row["random_wrong_inputs"]=len(extra)
+                            row["random_mismatches"]=[{**w,"input_bytes":blobs[w["case"]].hex(),
+                                "tier":paths[w["case"]]} for w in extra]
+                        new_default=severity.new_default_errors(severity_report.details,limit)
+                        if new_default: verdict="failed"
                         if novel: verdict="failed"
                         if wrong: row["wrong_value_inputs"]=len(wrong)
+                        if verdict in ("failed","unexpected-pass"):
+                            missing=sorted(frozen.reviewed_cases(key).keys()-{w["case"] for w in wrong})
+                            if missing:
+                                row["missing_reviewed_cases"]=missing
+                                row["error"]="listed errors did not appear at cases: "+",".join(map(str,missing))
+                                if verdict=="unexpected-pass": print(key+": "+row["error"],file=sys.stderr)
                         if verdict=="failed":
                             serious=next((d for d in severity_report.details if d["group"]=="default" and
-                                          frozen.first_new(key,[d],paths)),None)
-                            first=serious or frozen.first_new(key,wrong,paths) or (novel or wrong or extra)[0]
+                                          d["case"]<limit and frozen.first_new(key,[d],paths)),
+                                         new_default[0] if new_default else None)
+                            first=serious or frozen.first_new(key,wrong,paths) or (novel[0] if novel else None)
+                            if first is None:
+                                if row.get("missing_reviewed_cases"):
+                                    print(key+": "+row["error"],file=sys.stderr)
+                                else:
+                                    row["error"]="fixed input fingerprint or measured execution receipt changed"
+                                row["status"]="failed"
+                                row["source"]=source
+                                continue
                             row["first_unregistered_mismatch"]=first
                             if serious:
                                 print("DEFAULT FPCR: genuine new numerical discrepancy",file=sys.stderr)
