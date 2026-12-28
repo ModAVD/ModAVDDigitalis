@@ -153,8 +153,8 @@ and each case's argument, expected termination and covers_exit, may not be
 removed or changed. When a change is really needed, add an entry to
 `observation-changes.json` with `old` (the exact baseline snapshot),
 `replacements` (exact current snapshots, or an empty list for a removal) and a
-`reason`; `observation_snapshot` in check.py defines the snapshot fields. An entry already present in BASE is never active again; the next PR must
-remove it from the registry. Git history preserves its review reason.
+`reason`; `observation_snapshot` in check.py defines the snapshot fields. An entry already present in BASE is never active again; it may remain or be removed,
+and Git history preserves its review reason. Neither choice re-authorizes it.
 
 The B1 review audit traced openat through `open_emulation.cc`, ARM64 flag
 conversion and main-executable path handling (proc maps/cpuinfo, paths and
@@ -294,3 +294,68 @@ verified hot translated code remain named pending, not passed by the new
 representative cases. There is no product code change in this batch.
 
 Observed in hosted [CI 52271526703 attempt 2](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52271526703/attempts/2): the separate ARM64 native reference agreed with the two exact ABI criteria, and each translated mode completed all 53 named cases with 337 observations (316 correct, the previous 19 exact known wrong, and two new wrong values; no missing observations). The two observed differences were saved PC delta 0 -> -4 after self tgkill and synchronous UDF SIGILL si_code 1 -> -6. They are separately checked, exact known failures for each mode, not successes or relaxed expectations. The raw reference, three reports, and coverage receipt are retained by that run. Other new observations, including the actual futex wait/wake and the independent nonzero pinned CPU, passed in the same attempt. No product investigation or change is included here.
+
+## Batch 4: owned mappings, raw workers and ordinary signal frames
+
+The first getcpu invocation and its previous exact predicates are unchanged.
+If the independent runner affinity includes more than two CPUs and at least
+two are nonzero, a separate invocation of the very same probe is pinned to
+the second-highest nonzero CPU. The second raw return/value must be exactly
+0 and that CPU, respectively; the compare and aggregate jobs recompute the
+expected pin, ensure it differs from the primary, and retain the extra raw
+transcript and per-side pin receipt. With only one distinct permitted nonzero
+sample, the report explicitly records the unavailable second pin; it is not
+a second measured value. The optional repeat does not inflate distinct
+subitem coverage.
+
+The five memory syscall parents are split according to the public
+arm64-to-x86-64 dispatch, `kernel_api/runtime_bridge.cc` wrappers and ordinary
+`kernel_api/sys_mman_emulation.cc` mapping operations; madvise is direct.
+The source catalog explicitly retains unused ordinary flags, alternative
+remapping paths, file/ELF and platform-specific mapping cases, protected
+mapping restrictions and untested advice/error paths. Tests only allocate
+and operate on the probe's own disposable memory or file. They check actual
+zero/data bytes, private versus shared file effects, anonymous DONTNEED,
+mapping alignment, remap retention/extension, ordinary return codes and
+unmap. Two code-related cases contain only a fixed arithmetic return on
+owned pages: change RW to RX, call, change RX back to RW, alter the constant,
+perform ordinary instruction-cache maintenance, restore RX and call again;
+and repeatedly call the unchanged return while updating the adjacent private
+data page, checking the exact result sum, wrong-value count and last data
+word. No RWX, arbitrary mappings, concurrent executable-page modification,
+internal protected address probes, or product defect reproduction are
+included. Repeated neighbor calls don't by themselves prove the heavy tier,
+nor isolate cache-maintenance effects from mprotect, so those stronger
+features stay pending.
+
+The raw thread cases use only Linux clone, per-worker independent stacks
+and actual clear-child-tid waits — no pthread_join dependency. Both real
+worker TIDs must match the clone returns and the actual parent-TID pointers,
+and their clear-TID words must become zero. The add case executes real
+exclusive-load/store increments and checks both iteration counts and final
+sum; the swap case performs real exchange and release/acquire handoff,
+checking both per-worker prior-value sums, wrong counts and final token.
+The classic MP protocol is measured using explicit DMB and LDAR/STLR,
+and SB with DMB rejects the forbidden double zero. Each has actual finite
+round and result checks; other litmus variants remain explicitly pending.
+Ordinary futex probes measure mismatch/timeout/private, realtime flag,
+bitset match/nonmatch, actual queued requeue and compare-requeue, WAKE_OP
+including a genuinely queued waiter and its side-effect word, uncontended
+PI/trylock/PI2/unlock ownership words, and legitimate obsolete/invalid command
+and unaligned own-word returns. PI requeue/handoff variants and futex-EINTR
+remain pending, as do out-of-scope unsafe pointer/protection scenarios.
+
+A separate self-directed ordinary SIGUSR1 probe seeds and reads every GPR
+and every vector register, the saved/current SP and FPSR/FPCR. It captures
+the actual restored values without modifying the signal frame. The controlled
+SIGSEGV case allocates its own page, removes access by ordinary mprotect,
+then checks the denial signal and its real address/register/PC context; its
+handler immediately exits, never bypasses the denial, changes protections,
+or resumes the faulted load. The hot signal case only targets the harness's
+own disposable child; the actual handler must report a PC within the known
+loop, ordinary signal values and real resumption. A two-gear receipt
+additionally requires a separate installed-heavy-region proof covering the
+loop. It cannot infer hot translated execution from a successful exit.
+All new counts are planned until real CI results arrive; any fixture which
+cannot yield reliable reference/actual evidence will remain pending.
+

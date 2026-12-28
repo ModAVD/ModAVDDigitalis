@@ -287,10 +287,16 @@ def prepare(work, group, mode):
         if not candidates:
             raise ValueError("getcpu fixture requires an allowed nonzero CPU")
         oracle["values"]["pinned-cpu"] = candidates[-1]
-    if group in ("signal-context", "signal-nested", "signal-actions"):
+    if group.startswith("memory-") or group == "signal-segv-owned":
+        page_size = os.sysconf("SC_PAGESIZE")
+        (work / "host-pagesize").write_bytes(struct.pack("<Q", page_size))
+        oracle["values"]["page-size"] = page_size
+    if group in ("signal-context", "signal-nested", "signal-actions", "signal-registers-all", "futex-pi"):
         oracle["host-pid-fixture"] = True
     if group == "signal-interrupt":
         oracle["blocked-read-interrupt"] = True
+    if group == "signal-hot":
+        oracle["hot-signal-mode"] = mode
     if group == "exec-host-fixture":
         target = work / "exec-target"
         # Replacement shell receives the actual guest argv and environment.
@@ -306,9 +312,47 @@ def prepare(work, group, mode):
         target.chmod(0o700)
     return oracle, lock
 
+def second_cpu(oracle):
+    """The second pin is a different nonzero member of the actual affinity."""
+    allowed = oracle["sets"]["allowed-cpus"]
+    candidates = [cpu for cpu in allowed if cpu != 0]
+    return candidates[-2] if len(allowed) > 2 and len(candidates) >= 2 else None
+
+
+def secondary_cpu_receipt(entry, directory):
+    receipt = dict(entry.get("secondary_cpu") or {})
+    pin = second_cpu(entry["oracle"])
+    if pin is not None:
+        try:
+            raw, errors = transcript(directory / "allowed-cpu-secondary.bin")
+            receipt["records"] = [raw.get((168, number, 0, 0)) for number in (1, 2)]
+            if set(raw) != {(168, 1, 0, 0), (168, 2, 0, 0)}:
+                errors.append("secondary getcpu transcript has unexpected or missing records")
+            receipt["transcript_errors"] = errors
+        except (OSError, ValueError) as error:
+            receipt["transcript_errors"] = [str(error)]
+    return receipt
+
+
+def secondary_cpu_errors(oracle, receipt):
+    try:
+        pin = second_cpu(oracle)
+        if pin is None:
+            return [] if receipt == {"status": "unavailable"} else ["missing explicit secondary affinity skip"]
+        if (receipt.get("status") != "run" or receipt.get("pinned") != pin or
+                pin == oracle["values"]["pinned-cpu"] or pin == 0 or
+                receipt.get("returncode") != 37 or receipt.get("execution_error") is not None or
+                receipt.get("transcript_errors") != [] or receipt.get("records") != [0, pin]):
+            return [f"second independently pinned getcpu expected [0, {pin}], observed {receipt}"]
+        return []
+    except (KeyError, TypeError, ValueError, IndexError) as error:
+        return [f"invalid secondary affinity proof: {error}"]
+
+
 def probe_symbols(probe):
     wanted = {"svc_site", "b3_context_after", "b3_ill_site", "b3_ill_after",
-              "b3_alt_stack", "b3_context_handler", "b3_legacy_handler"}
+              "b3_alt_stack", "b3_context_handler", "b3_legacy_handler",
+              "b4_fault_site", "b4_hot_begin", "b4_hot_end"}
     symbols = {}
     for line in subprocess.check_output(["readelf", "-sW", probe], text=True).splitlines():
         parts = line.split()
@@ -318,6 +362,7 @@ def probe_symbols(probe):
         raise ValueError(f"Missing probe ELF symbols: {sorted(wanted-symbols.keys())}")
     values = {"symbol:" + name: address for name, address in symbols.items()}
     values["altstack-last"] = symbols["b3_alt_stack"] + 65535
+    values["hot-last-delta"] = symbols["b4_hot_end"] - symbols["b4_hot_begin"] - 4
     return symbols["svc_site"], values
 
 
@@ -403,8 +448,62 @@ def kill_own_group(proc):
         pass
 
 
+def deliver_hot_signal(proc, work, oracle, profile_started):
+    """Ordinary asynchronous SIGUSR1 to our own hot-loop Popen only."""
+    mode = oracle["hot-signal-mode"]
+    until = time.monotonic() + 10
+    ready = work / "hot-ready"
+    while not ready.is_file():
+        if proc.poll() is not None or time.monotonic() >= until:
+            raise RuntimeError("own hot-loop marker missing")
+        time.sleep(0.01)
+    # The marker is immediately followed by entering a local computation loop.
+    # The handler also returns the exact saved PC delta against its symbols.
+    time.sleep(0.05)
+    proof = None
+    if mode == "two-gear":
+        path = Path(f"/data/local/tmp/perf-{proc.pid}.map")
+        site = oracle["values"]["symbol:b4_hot_begin"]
+        while time.monotonic() < until and proc.poll() is None:
+            if path.is_file() and path.stat().st_mtime_ns >= profile_started:
+                for line in path.read_text(errors="replace").splitlines():
+                    m = re.search(r"heavy_0x([0-9a-f]+)\+(\d+)$", line)
+                    if m and int(m[1], 16) <= site < int(m[1], 16)+int(m[2]):
+                        proof = line
+                        break
+            if proof:
+                break
+            time.sleep(0.05)
+        if not proof:
+            raise RuntimeError("No installed heavy region covering owned hot loop")
+    if proc.poll() is not None:
+        raise RuntimeError("own hot-loop child exited before delivery")
+    os.kill(proc.pid, signal.SIGUSR1)
+    oracle["hot-signal-proof"] = {"pid": proc.pid, "marker": True, "heavy": proof}
+
+
+def has_hot_signal_proof(oracle, mode):
+    if not oracle:
+        return False
+    try:
+        proof = oracle["hot-signal-proof"]
+        if (oracle["hot-signal-mode"] != mode or not proof["marker"] or
+                proof["pid"] != oracle["values"]["pid"]):
+            return False
+        if mode != "two-gear":
+            return proof["heavy"] is None
+        m = re.search(r"heavy_0x([0-9a-f]+)\+(\d+)$", proof["heavy"] or "")
+        site = oracle["values"]["symbol:b4_hot_begin"]
+        return bool(m and int(m[1], 16) <= site < int(m[1], 16)+int(m[2]))
+    except (TypeError, KeyError, ValueError):
+        return False
+
+
 def ordinary_run(cmd, cwd, out, err, timeout, oracle):
     before = time.monotonic_ns()
+    hot_profile = oracle.get("hot-signal-mode") == "two-gear"
+    profile_started = time.time_ns()
+    env = dict(os.environ, BERBERIS_PROFILING="1") if hot_profile else None
     pinned = oracle["values"].get("pinned-cpu")
     original_affinity = os.sched_getaffinity(0) if pinned is not None else None
     try:
@@ -412,7 +511,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
             os.sched_setaffinity(0, {pinned})
             if os.sched_getaffinity(0) != {pinned}:
                 raise RuntimeError("getcpu fixture failed to bind to one nonzero CPU")
-        proc = subprocess.Popen(cmd, stdout=out, stderr=err, cwd=cwd, start_new_session=True)
+        proc = subprocess.Popen(cmd, stdout=out, stderr=err, cwd=cwd,
+                                start_new_session=True, env=env)
     finally:
         if original_affinity is not None:
             os.sched_setaffinity(0, original_affinity)
@@ -425,6 +525,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
             temporary.replace(cwd / "host-pid")
         if oracle.get("blocked-read-interrupt"):
             deliver_blocked_read_signal(proc, cwd, oracle)
+        if oracle.get("hot-signal-mode"):
+            deliver_hot_signal(proc, cwd, oracle, profile_started)
         return proc.wait(timeout=timeout), None, None
     except subprocess.TimeoutExpired:
         state = snapshot_timeout(proc, err)
@@ -437,6 +539,10 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
         # named case even if its parent exits without reaping them.
         kill_own_group(proc)
         proc.wait()
+        if hot_profile:
+            path = Path(f"/data/local/tmp/perf-{proc.pid}.map")
+            if path.is_file() and path.stat().st_mtime_ns >= profile_started:
+                path.unlink()
         after = time.monotonic_ns()
         oracle["values"].update({"monotonic-after-ns": after,
                                  "monotonic-after-sec": after // 10**9})
@@ -547,6 +653,21 @@ def run_groups(args):
                     else:
                         rc, error, state = ordinary_run(cmd, work, out, err, args.timeout, entry["oracle"])
                         entry.update(returncode=rc, execution_error=error, timeout_state=state)
+                if group == "allowed-cpu":
+                    pin = second_cpu(entry["oracle"])
+                    if pin is None:
+                        entry["secondary_cpu"] = {"status": "unavailable"}
+                        print(f"{args.mode} allowed-cpu: one distinct nonzero CPU sample only; "
+                              f"affinity={entry['oracle']['sets']['allowed-cpus']}", flush=True)
+                    else:
+                        oracle = {"values": dict(entry["oracle"]["values"])}
+                        oracle["values"]["pinned-cpu"] = pin
+                        with (args.output / "allowed-cpu-secondary.bin").open("wb") as out, \
+                             (args.output / "allowed-cpu-secondary.err").open("wb") as err:
+                            rc, error, state = ordinary_run(cmd, work, out, err, args.timeout, oracle)
+                        entry["secondary_cpu"] = {"status": "run", "pinned": pin,
+                            "returncode": rc, "execution_error": error, "timeout_state": state}
+                        print(f"{args.mode} allowed-cpu secondary pin={pin}, exit={rc}, error={error}")
             except (OSError, ValueError, RuntimeError) as error:
                 entry["execution_error"] = str(error)
             finally:
@@ -694,11 +815,22 @@ def compare(args):
         nrc, arc = ne.get("returncode"), ae.get("returncode")
         if args.mutate_exit == name: arc = (exit_value(g) + 1) & 255
         nerrors, aerrors = list(n["errors"]), list(a["errors"])
+        nsecondary = asecondary = None
+        if name == "allowed-cpu":
+            nsecondary = secondary_cpu_receipt(ne, args.native) if ne.get("oracle") else {}
+            asecondary = secondary_cpu_receipt(ae, args.actual) if ae.get("oracle") else {}
+            nerrors.extend(secondary_cpu_errors(ne.get("oracle"), nsecondary))
+            aerrors.extend(secondary_cpu_errors(ae.get("oracle"), asecondary))
         if name == "signal-interrupt":
             if not has_blocked_read_proof(ne.get("oracle")):
                 nerrors.append("no independent native blocked-read signal proof")
             if not has_blocked_read_proof(ae.get("oracle")):
                 aerrors.append("no independent translated blocked-read signal proof")
+        if name == "signal-hot":
+            if not has_hot_signal_proof(ne.get("oracle"), "native"):
+                nerrors.append("no independent native own-hot-loop signal proof")
+            if not has_hot_signal_proof(ae.get("oracle"), args.mode):
+                aerrors.append("no independent translated own-hot-loop signal proof")
         known_exit = False
         for key in g["rows"]:
             if records[key]["label"] == mutate_label and key in a["values"]:
@@ -772,6 +904,8 @@ def compare(args):
                                "core_pattern": ae.get("core_pattern"), "timeout_state": ae.get("timeout_state"),
                                "native_kernel": ne.get("kernel"), "actual_kernel": ae.get("kernel"),
                                "native_oracle": ne.get("oracle"), "actual_oracle": ae.get("oracle")}
+        if name == "allowed-cpu":
+            group_reports[name].update(native_secondary_cpu=nsecondary, actual_secondary_cpu=asecondary)
     stale = {key for key in known if key[1] == args.mode} - matched
     if stale: errors.append(f"known failure changed, passed, or not observed: {sorted(stale)}")
     output = {"mode": args.mode, "category": args.category or "all",
@@ -1047,6 +1181,23 @@ def summarize(args):
         report["records"] = [row for row in report["records"] if row["group"] != args.simulate_missing_group]
         failures.append("negative control: removed one group report")
 
+    cpu_lines = []
+    for mode, report in reports.items():
+        hot = report["groups"].get("signal-hot")
+        if hot is not None:
+            if not has_hot_signal_proof(hot.get("native_oracle"), "native"):
+                failures.append(f"{mode}: no native own-hot-loop proof")
+            if not has_hot_signal_proof(hot.get("actual_oracle"), mode):
+                failures.append(f"{mode}: no translated own-hot-loop proof")
+        group = report["groups"].get("allowed-cpu")
+        if group is not None:
+            for side in ("native", "actual"):
+                oracle = group.get(side + "_oracle")
+                receipt = group.get(side + "_secondary_cpu") or {}
+                failures.extend(f"{mode}/{side}: {error}" for error in secondary_cpu_errors(oracle, receipt))
+                cpu_lines.append(f"- {mode}/{side}: primary CPU "
+                                 f"{(oracle or {}).get('values', {}).get('pinned-cpu')}; "
+                                 f"secondary {json.dumps(receipt, sort_keys=True)}")
     refs = {}
     for mode, report in reports.items():
         seen = {}
@@ -1196,6 +1347,7 @@ def summarize(args):
                      f"{states.count('known wrong')} exact known wrong (not passes), "
                      f"{states.count('failed')} unexpected wrong, {states.count('not run')} missing values; "
                      f"{len(records)} scheduled observations plus {len(groups)} independent named-case exits.")
+    lines += ["", "## Independently pinned getcpu observations"] + cpu_lines
     lines += ["", "| Item | Native ARM | interpret-only | lite-translate-or-interpret | two-gear (heavy not verified except marked) |",
               "|---|---|---|---|---|"]
     for name in sorted(syscalls):
