@@ -180,6 +180,14 @@ jobs:
             --inventory arm64-host-runner/inventory --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt "${flags[@]}"
           python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
             --mode native --results reference/native.json
+      - name: Calibrate the precise trap comparator against a real native frame
+        if: matrix.category == 'sys-traps'
+        run: |
+          if python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
+            --mode native --results unused-native.json --only d4200000 --negative wrong-value 2> native-negative.log; then
+            echo "::error::unexpected acceptance of changed native BRK PC"; exit 1
+          fi
+          grep -F 'negative control: wrong trap PC rejected' native-negative.log
       - name: Native whole-algorithm KATs or host-relative EL0 promises
         if: always() && (matrix.category == 'crypto-aes-poly' || matrix.category == 'sys-state-hints')
         env: {CATEGORY: '${{ matrix.category }}'}

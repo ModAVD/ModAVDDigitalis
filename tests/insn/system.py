@@ -201,12 +201,18 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
         buf[off:off+size]=value.to_bytes(size,"little")
     kat="-kat-" in tag
     vectors = name in AES | HASH
-    rounds=(len(EDGE)**2 if vectors else 16) + (16 if weekly else 2)
+    fixed_count=len(EDGE)**2 if vectors else 16
+    # Always replay the two original PR-seed samples before supplementing a
+    # weekly/custom seed. Fixed XFAILs must not disappear as an artificial
+    # XPASS merely because the weekly job asked for additional random values.
+    extra=16 if weekly else 2 if seed!=54017 else 0
+    rounds=fixed_count+2+extra
     if kat: rounds=1
     result=[]
     for i in range(rounds):
-        fixed = i < (len(EDGE)**2 if vectors else 16)
-        rng=random.Random((0xb10c if fixed else seed) ^ n ^ (i << 35))
+        fixed = i < fixed_count
+        sample_seed=0xb10c if fixed else 54017 if i<fixed_count+2 else seed
+        rng=random.Random(sample_seed ^ n ^ (i << 35))
         buf=bytearray(rng.randbytes(layout.size))
         put(buf,"padding",0)
         put(buf,"SP",stack)
