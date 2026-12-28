@@ -425,6 +425,8 @@ jobs:
             coverage.md
             pending.tsv
             deferred.tsv
+            pending-signal-abi.tsv
+            tests/insn/a7-pending.tsv
             native-defined-guest-undefined.tsv
             system-registers.tsv
             decoder-defined-guest-undefined.tsv

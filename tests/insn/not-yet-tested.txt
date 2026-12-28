@@ -4325,6 +4325,8 @@
 10ffcfc8 adr
 10ffeb43 adr
 10fffc24 adr
+11c49525 umax
+11ce0923 umin
 14000000 b
 140008cc b
 140011a4 b
@@ -31928,6 +31930,7 @@ d534ed0d mrs
 d539e87a mrs
 d53b2537 mrs
 d53b2538 mrs
+d53be028 mrs
 d53c25c6 mrs
 d53c5c9f mrs
 d53e63b3 mrs

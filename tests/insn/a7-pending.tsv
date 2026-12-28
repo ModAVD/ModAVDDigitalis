@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Exact unscheduled encoding and reason; not value passes and not known translation defects.
+11c49525	Physical Arm does not implement this optional immediate form; max-QEMU is the sole positive reference for the guest discrepancy.
+11ce0923	Physical Arm does not implement this optional immediate form; max-QEMU is the sole positive reference for the guest discrepancy.
+d53be028	EL0 counter access is host-controlled. Neither current reference permits this read; no common numerical result for the guest.

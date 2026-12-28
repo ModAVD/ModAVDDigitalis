@@ -149,6 +149,14 @@ def inventory(rows):
     for n in PAC_PAIRS.keys() | AUT_PAIRS.keys() | {STRIP_LR}:
         out.setdefault(f"{n:08x}",Form("pac-hint",CAT_SYS))
     out.setdefault(KAT_WORD, Form("aese", CAT_AES))
+    # Do not silently drop an encoding because one reference is unavailable.
+    # An explicit pending row must be ours, unique, and state what remains.
+    for line in Path(__file__).with_name("a7-pending.tsv").read_text().splitlines():
+        if not line or line.startswith("#"): continue
+        word,reason=line.split("\t",1)
+        if word not in out or not reason.strip():
+            raise ValueError(f"unowned/duplicate or unexplained batch-7 pending encoding: {word}")
+        del out[word]
     return out, set(out) & rows.keys()
 
 def kat_chain(bits):

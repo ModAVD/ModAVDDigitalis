@@ -327,6 +327,12 @@ def run(args,meta,receipts):
     native_file=args.reference/"native.json"
     native=json.loads(native_file.read_text())["rows"] if mode=="qemu" else {}
     known=check.load_known() if digitalis else {}
+    # A QEMU-only positive reference proves missing guest support, not a
+    # two-reference implementation defect. Keep its exact frame as independent
+    # reproducibility evidence, outside the two-reference discrepancy list.
+    provisional={(r["key"],r["mode"]):r for r in check.table_records({
+        "table":"a7-known-sme-frames.tsv","count":1164,"modes":list(oracle.MODES),
+        "reason":"QEMU-only support; conditional guest signal ABI still pending"})} if digitalis else {}
     import sigill_protocol
     reviewed=sigill_protocol.read_known(HERE/"known-sigill.txt") if digitalis else {}
     rows={}; started=time.monotonic()
@@ -396,18 +402,18 @@ def run(args,meta,receipts):
                     mte_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue
                 if entry["form"].startswith("sme-ref-"):
-                    record=known.get((k,mode,0))
-                    if digitalis and record and record.get("kind")=="sme-absence-frame":
+                    record=provisional.get((k,mode))
+                    if digitalis and record:
                         # Independent proof of reference execution and an actual
                         # guest signal at this precise instruction remain mandatory.
                         if (row.get("observed_positive_reference")!=record["reference_source"]
                                 or row.get("guest_fault_pc")!=entry["pc"]):
                             raise ValueError("SME frame lost its positive reference or exact guest fault site")
                         verdict=check.judge_frame(row["frame"],record["expected_frame"],record)
-                        row.update(status=verdict,expected_frame=record["expected_frame"],
-                                   source=record["reference_source"],reference_supported=True)
                         if verdict!="known-failure":
                             raise ValueError(f"{verdict}: the recorded SME absence frame changed")
+                        row.update(status="undefined-confirmed",expected_frame=record["expected_frame"],
+                                   frame_review_pending=True,source=record["reference_source"],reference_supported=True)
                         continue
                     sme_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue

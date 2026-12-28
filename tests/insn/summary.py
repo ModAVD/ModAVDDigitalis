@@ -55,6 +55,7 @@ def main():
     decoder_defined_guest_undefined=[]
     faults_with_suspect_frame=[]
     advertised_missing=[]
+    pending_signal_abi=[]
     for category in descriptors.CATEGORIES:
         manifest_path=a.refs/category/"manifest.json"
         if not manifest_path.is_file():
@@ -89,6 +90,8 @@ def main():
                         elif entry["status"] in ("passed","known-failure"):
                             heavy_only_passed.append(key)
                 if entry.get("advertised_missing"): advertised_missing.append((key, mode))
+                if entry.get("frame_review_pending"):
+                    pending_signal_abi.append((key,mode,entry["source"],entry["frame"]))
                 if entry.get("observed_positive_reference") and entry["status"]!="undefined-confirmed":
                     faults_with_suspect_frame.append((key,mode))
                 if entry["status"]=="undefined-confirmed":
@@ -223,7 +226,10 @@ def main():
         f"{key}\t{mode}\t{source}\t{pc}\n" for key,mode,source,pc in sorted(decoder_defined_guest_undefined)))
     Path("system-registers.tsv").write_text(system_registers(corpus,support,by_key))
     Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\truntime receipts\n"+"\n".join(deferred)+"\n")
+    Path("pending-signal-abi.tsv").write_text("encoding\tmode\tpositive_reference\tguest_frame\n"+"".join(
+        "\t".join(row)+"\n" for row in sorted(pending_signal_abi)))
     if a.require_closed:
+        if pending_signal_abi: errors.append(f"final closure: {len(pending_signal_abi)} single-reference ABI observations still pending")
         if pending: errors.append(f"final closure: {len(pending)} original words still pending")
         if open_deferred: errors.append("final closure: deferred words with missing runtime evidence "+", ".join(open_deferred))
         if partial_undefined: errors.append("final closure: incomplete three-mode undefined receipts "+", ".join(sorted(partial_undefined)))
@@ -233,6 +239,7 @@ def main():
               f"partial: {len(partial_undefined)}, per-mode receipts: {len(undefined_confirmations)}.",
               f"Independent ARM/QEMU values exist but Digitalis raises undefined: {len(native_defined_guest_undefined)} encoding/mode entries.",
               f"Decoder marked defined, but actual guest execution signaled SIGILL: {len(decoder_defined_guest_undefined)} encoding/mode entries.",
+              f"Pending signal ABI: {len(pending_signal_abi)} exact word/mode observations (QEMU executes, physical Arm lacks the option). Guest SIGILL is measured; full ABI is neither a numerical pass nor a confirmed two-reference mismatch. See pending-signal-abi.tsv.",
               f"Deferred word inventory: {len(deferred)}; lacking complete three-mode evidence: {len(open_deferred)}.",
               f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "
               f"{len(selected)} including field variants. Remaining: {counts}.",
