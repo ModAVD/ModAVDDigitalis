@@ -86,3 +86,41 @@ try:
 finally:
     worker.stop()
 print("Explicit guest fault is distinct from a silent timeout and the host return code.")
+
+# The vector severity descriptor is intentionally not an oracle. These tests
+# concern accurate output semantics only, and the raw mismatch remains red.
+from vector import severity_lanes, severity_consumers
+for inst,op,expected in (
+        ("fadd v3.4s, v4.4s, v5.4s","fadd",{"V3":[(0,4),(4,4),(8,4),(12,4)]}),
+        ("fmax v3.2s, v4.2s, v5.2s","fmax",{"V3":[(0,4),(4,4)]}),
+        ("fcvtn2 v3.8h, v4.4s","fcvtn2",{"V3":[(8,2),(10,2),(12,2),(14,2)]}),
+        ("bfcvtn v3.4h, v4.4s","bfcvtn",{"V3":[(0,2,"bf16"),(2,2,"bf16"),(4,2,"bf16"),(6,2,"bf16")]}),
+        ("fmaxv h3, v4.8h","fmaxv",{"V3":[(0,2)]}),
+        ("fcmeq v3.4s, v4.4s, v5.4s","fcmeq",{}),
+        ("fcvtzs v3.4s, v4.4s","fcvtzs",{}),
+        ("sqdmull s3, h4, h5","sqdmull",{}),
+        ("fmov v3.4s, #1.0","fmov",{}),
+        (".inst 0x4ea0f400","fmax",{})):
+    if severity_lanes({"asm":inst,"form":op})!=expected:
+        raise ValueError(f"incorrect output lane semantics {inst}")
+
+probe={"key":"4e20f400-chain","form":"fmax","asm":"fmax v0.4s, v2.4s, v3.4s",
+       "chain":["eor v1.16b,v1.16b,v0.16b","addp v2.4s,v1.4s,v0.4s"]}
+seed=bytes(oracle.RECORD)
+reference=bytearray(seed); result=bytearray(seed)
+for record,nan in ((reference,0x7fc00001),(result,0x7fc00002)):
+    # Zero original V1, so EOR copies V0 and ADDP produces pairwise integer sums.
+    v=nan.to_bytes(4,"little")*4
+    pair=((2*nan)&0xffffffff).to_bytes(4,"little")*4
+    for name,value in (("V0",v),("V1",v),("V2",pair)):
+        offset=oracle.LAYOUT[name]
+        record[offset:offset+16]=value
+if severity_consumers(probe,seed,reference,result,oracle.LAYOUT)!={"V1","V2"}:
+    raise ValueError("exact consumer propagation was not identified")
+result[oracle.LAYOUT["V2"]]^=1
+if severity_consumers(probe,seed,reference,result,oracle.LAYOUT)!={"V1"}:
+    raise ValueError("arbitrary consumer corruption incorrectly downgraded")
+result[oracle.LAYOUT["V1"]]^=1
+if severity_consumers(probe,seed,reference,result,oracle.LAYOUT):
+    raise ValueError("incorrect EOR result incorrectly downgraded")
+print("Vector severity follows actual output lanes and exact consumer propagation.")

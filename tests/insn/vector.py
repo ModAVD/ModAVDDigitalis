@@ -332,3 +332,85 @@ def negative_offsets(entry, layout):
     # that each field is actually checked. QC is bit 27 in little endian.
     return ((f"V{d} upper lane", layout[f"V{d}"] + 12, 0x80, f"V{d}"),
             ("FPSR.QC", layout["FPSR"] + 3, 0x08, "FPSR"))
+
+# A mismatch is counted as a NaN representation difference only for bytes
+# written with actual floating-point result semantics. Integer results/masks,
+# bitwise moves, preserved/cleared high lanes and unknown encodings are data,
+# even when their bits happen to be a valid NaN.
+FLOAT_RESULTS = set("""
+    bfcvtn bfcvtn2 bfdot bfmlalb bfmlalt bfmmla fabd fabs fadd faddp famax famin
+    fcadd fcmla fcvt fcvtl fcvtl2 fcvtn fcvtn2 fcvtxn fcvtxn2 fdiv fdot fmax
+    fmaxnm fmaxnmp fmaxnmv fmaxp fmaxv fmin fminnm fminnmp fminnmv fminp fminv
+    fmla fmlal fmlal2 fmlalb fmlalltb fmlalltt fmlalt fmls fmlsl fmlsl2 fmul
+    fmulx fneg frecpe frecps frint32x frint32z frint64x frint64z frinta frinti
+    frintm frintn frintp frintx frintz frsqrte frsqrts fscale fsqrt fsub scvtf ucvtf
+""".split())
+RESULT_ARRANGEMENT = re.compile(r"^[a-z0-9]+\s+(?:v(\d+)\.(\d+)([hsd])|([hsd])(\d+))\s*(?:,|$)")
+
+
+def severity_lanes(entry):
+    op=entry["form"]
+    if op not in FLOAT_RESULTS:
+        return {}
+    result=RESULT_ARRANGEMENT.match(entry["asm"].lower())
+    if result is None:
+        return {}  # No guessed FP8/undefined arrangement.
+    if result[1] is not None:
+        reg,count,kind=int(result[1]),int(result[2]),result[3]
+    else:
+        reg,count,kind=int(result[5]),1,result[4]
+    size=BITS[kind]//8
+    if count*size>16 or not 0<=reg<32:
+        return {}
+    # The *2 forms below preserve the previously stored low half; changes
+    # there cannot be explained by this operation's produced NaN payload.
+    narrow_high=op in ("fcvtn2","fcvtxn2","bfcvtn2")
+    if narrow_high and count*size!=16:
+        return {}
+    first=8 if narrow_high else 0
+    widths=[(off,size,"bf16") if op in ("bfcvtn","bfcvtn2") else (off,size)
+            for off in range(first,count*size,size)]
+    return {f"V{reg}":widths}
+
+
+def severity_consumers(entry,blob,expected,actual,layout):
+    """Return only explicitly proven bit/arithmetic propagation in our chain.
+
+    This is informational classification, not a change to the bit comparator.
+    For each side, EOR and integer ADDP must exactly equal the captured result
+    of the primary operation with the original independent source bytes.
+    """
+    lanes=severity_lanes(entry)
+    if len(lanes)!=1 or not entry["key"].endswith("-chain"):
+        return set()
+    name=next(iter(lanes))
+    d=int(name[1:]); other=(d+1)&31; last=(d+2)&31
+    chain=entry.get("chain")
+    if not isinstance(chain,(tuple,list)) or tuple(chain[:2])!=(
+            f"eor v{other}.16b,v{other}.16b,v{d}.16b",
+            f"addp v{last}.4s,v{other}.4s,v{d}.4s"):
+        return set()
+    a,b=f"V{other}",f"V{last}"
+
+    def value(record,reg):
+        off,size=layout.offset[reg]
+        return record[off:off+size]
+
+    def xor(x,y):
+        return bytes(i^j for i,j in zip(x,y))
+
+    def pairwise(a,b):
+        return b"".join(((int.from_bytes(v[i:i+4],"little")+
+                          int.from_bytes(v[i+4:i+8],"little"))&0xffffffff).to_bytes(4,"little")
+                         for v in (a,b) for i in (0,8))
+
+    base=value(blob,a)
+    ex_d,ac_d=value(expected,name),value(actual,name)
+    ex_a,ac_a=xor(base,ex_d),xor(base,ac_d)
+    if value(expected,a)!=ex_a or value(actual,a)!=ac_a:
+        return set()
+    derived={a}
+    if (value(expected,b)==pairwise(ex_a,ex_d) and
+            value(actual,b)==pairwise(ac_a,ac_d)):
+        derived.add(b)
+    return derived
