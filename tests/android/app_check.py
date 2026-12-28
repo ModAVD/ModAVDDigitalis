@@ -116,6 +116,8 @@ def main():
 
     def reboot_and_wait():
         old = adb("shell", "cat", "/proc/sys/kernel/random/boot_id").strip()
+        guard.before_planned_reboot()
+        save()
         adb("reboot")
         adb("wait-for-device", timeout=240)
         deadline = time.monotonic() + 360
@@ -123,11 +125,14 @@ def main():
             try:
                 new = adb("shell", "cat", "/proc/sys/kernel/random/boot_id").strip()
                 if new and new != old and prop("sys.boot_completed") == "1":
-                    return
+                    break
             except (OSError, ValueError, sp.SubprocessError):
                 pass
             time.sleep(2)
-        raise TimeoutError("Android did not return after a new boot")
+        else:
+            raise TimeoutError("Android did not return after a new boot")
+        guard.begin()
+        save()
 
     def root():
         adb("root", log="adb-root.txt")
@@ -160,11 +165,11 @@ def main():
         return entries
 
     def check_bridge():
-        guard.check_feature()
-        entries = install_default()
-        # Establish the three-process baseline only after the bridge reboot.
+        # Check stock-platform health from the first boot, then seal its
+        # receipt before any intentional reboot. No crash history is discarded.
         guard.begin()
         save()
+        entries = install_default()
         pid = guard.report["start"]["pids"]["zygote64"]
         maps = adb("shell", "cat", f"/proc/{pid}/maps", log="zygote-maps.txt")
         namespace = f"/proc/{pid}/root/"

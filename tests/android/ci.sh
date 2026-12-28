@@ -19,6 +19,8 @@ case "$ANDROID_IMAGE_MODE" in
 esac
 test -n "$image"
 sdkmanager --install platform-tools emulator "$image"
+sudo apt-get update -qq
+sudo apt-get install -y --no-install-recommends libpulse0
 # The installed localPackage revision is the authority. Catalog and
 # source.properties are retained for diagnosing a stale SDK cache.
 sdkmanager --list_installed >"$out/sdk-installed.txt"
@@ -45,21 +47,19 @@ printf '\ndisk.dataPartition.size=6G\n' >> "$ini"
 emulator -list-avds | grep -Fx digitalis-ci
 emulator -accel-check
 extra=()
-memory=2048
-gpu=swiftshader_indirect
+# REVISE-c3: stock API 37 needs the DMA extension. In the exact SDK probe,
+# both flags enabled produced a stable platform in both rendering modes.
+# Use the supported software renderer and tested 4 GiB on both shards.
+memory=4096
+gpu=software
 if [[ "$ANDROID_SHARD" == app ]]; then
   cp "$RUNNER_TEMP/android-apk/"{probe.apk,app-elf.txt,apk-badging.txt} "$out/"
   extra=(-writable-system)
-  # Android system_server plus a distinct instrumentation JVM needs headroom.
-  memory=4096
-  # Android SDK documents software as the current supported rendering mode.
-  # The shared-slot DMA feature conflict is independent of GPU mode.
-  gpu=software
 fi
 export ANDROID_TEST_GPU_MODE="$gpu"
 printf "%s\n" "$gpu" >"$out/gpu-mode.txt"
 emulator @digitalis-ci "${extra[@]}" -port 5560 -wipe-data -no-metrics -no-window -no-snapshot -no-boot-anim -no-audio -gpu "$gpu" \
-  -feature -HasSharedSlotsHostMemoryAllocator -accel on -cores 2 -memory "$memory" >"$out/emulator.log" 2>&1 &
+  -feature GLDirectMem,HasSharedSlotsHostMemoryAllocator -verbose -accel on -cores 2 -memory "$memory" >"$out/emulator.log" 2>&1 &
 emu=$!
 trap 'adb -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true; kill "$emu" 2>/dev/null || true' EXIT
 timeout 240 adb -s "$ANDROID_SERIAL" wait-for-device

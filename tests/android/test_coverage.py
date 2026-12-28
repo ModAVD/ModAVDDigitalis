@@ -6,18 +6,29 @@ import json
 from pathlib import Path
 import tempfile
 from coverage import monotonic, rows, retirement_errors, retirement_rows, same_value, collect_receipts
-from platform_health import FEATURE, health_errors
+from platform_health import FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors
 
 
-def good_health(path):
-    line = "INFO | Feature '" + FEATURE + "' (121) is overridden to 'disabled'"
-    (path / "emulator.log").write_text(line + "\n")
-    for phase in ("start", "end"):
-        (path / f"platform-crash-{phase}.txt").write_text("")
-    identity = {"boot_id": "11111111-2222-3333-4444-555555555555",
-                "pids": {"surfaceflinger": "1", "system_server": "2", "zygote64": "3"}}
-    return {"requested": "-" + FEATURE, "feature_line": line, "start": identity,
-            "end": json.loads(json.dumps(identity)), "errors": [], "status": "passed"}
+def good_health(path, prior=False):
+    lines = []
+    for feature, gfx_name in FEATURES.items():
+        lines.append(f"INFO | Feature '{feature}' (121) is overridden to 'enabled'")
+        lines.append(f"DEBUG | gfxstreamFeature:{gfx_name} = 1")
+    original = "\n".join(lines) + "\n"
+    (path / "emulator.log").write_text(original)
+    def segment(index):
+        for phase in ("start", "end"):
+            (path / f"platform-boot-{index}-crash-{phase}.txt").write_text("")
+            (path / f"platform-boot-{index}-surfaceflinger-{phase}.txt").write_text(
+                "GL_EXT_foo " + " ".join(sorted(EXTENSIONS)) + "\n")
+        identity = {"boot_id": f"11111111-2222-3333-4444-55555555555{index}",
+                    "pids": {"surfaceflinger": "1", "system_server": "2", "zygote64": "3"}}
+        return {"start": identity, "end": json.loads(json.dumps(identity)),
+                "errors": [], "status": "passed",
+                "guest_extensions": {"start": sorted(EXTENSIONS), "end": sorted(EXTENSIONS)}}
+    prior_boots = [segment(0)] if prior else []
+    return {"requested": REQUESTED, "feature_lines": feature_lines(original),
+            "prior_boots": prior_boots, **segment(len(prior_boots))}
 
 
 class CoveragePolicy(unittest.TestCase):
@@ -70,7 +81,7 @@ class CoveragePolicy(unittest.TestCase):
             boot = path / "android-fixed-boot"
             boot.mkdir()
             (boot / "receipt.json").write_text(json.dumps({
-                "shard": "boot", "platform_health": good_health(boot), "gpu_requested": "swiftshader_indirect", "sdk": metadata, "vectors": [0]*5, "negative_control": "exit 1",
+                "shard": "boot", "platform_health": good_health(boot), "gpu_requested": "software", "sdk": metadata, "vectors": [0]*5, "negative_control": "exit 1",
                 "results": [row("boot:android17-x86_64", 1, 1),
                             row("program:arm64-numeric", 17, 17)]}))
             done, errors = collect_receipts(path, "fixed", declared, None)
@@ -79,7 +90,7 @@ class CoveragePolicy(unittest.TestCase):
             app = path / "android-fixed-app"
             app.mkdir()
             (app / "receipt.json").write_text(json.dumps({
-                "shard": "app", "platform_health": good_health(app), "gpu_requested": "software", "sdk": metadata, "results": [row("jni:int", 91, 92)]}))
+                "shard": "app", "platform_health": good_health(app, prior=True), "gpu_requested": "software", "sdk": metadata, "results": [row("jni:int", 91, 92)]}))
             done, errors = collect_receipts(path, "fixed", declared, None)
             self.assertNotIn("jni:int", done)
             self.assertIn("Value mismatch: jni:int", errors)
@@ -96,11 +107,41 @@ class CoveragePolicy(unittest.TestCase):
             (path / "emulator.log").write_text("no feature override")
             self.assertTrue(any("override" in e for e in health_errors(health, path)))
             health = good_health(path)
-            crash = path / "platform-crash-end.txt"
+            crash = path / "platform-boot-0-crash-end.txt"
             crash.write_text("123 F libc: Fatal signal 6 in tid 7, pid 1 (surfaceflinger)\n")
             self.assertTrue(any("Platform crash" in e for e in health_errors(health, path)))
             crash.write_text("123 F libc: Fatal signal 6 in tid 7, pid 8 (testapp)\n")
             self.assertFalse(health_errors(health, path))
+
+    def test_override_alone_is_not_effective_and_guest_extension_required(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            health = good_health(path)
+            log = path / "emulator.log"
+            log.write_text(log.read_text() + "DEBUG | gfxstreamFeature:GlDirectMem = 0\n")
+            self.assertTrue(any("gfxstream values" in e for e in health_errors(health, path)))
+            health = good_health(path)
+            sf = path / "platform-boot-0-surfaceflinger-end.txt"
+            sf.write_text(sf.read_text().replace("ANDROID_EMU_read_color_buffer_dma",
+                                                 "ANDROID_EMU_read_color_buffer_dma_v2"))
+            self.assertTrue(any("guest DMA" in e for e in health_errors(health, path)))
+    def test_prior_platform_crash_cannot_be_hidden_by_new_boot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            health = good_health(path, prior=True)
+            self.assertFalse(health_errors(health, path, require_prior=True))
+            (path / "platform-boot-0-crash-end.txt").write_text(
+                "Cmdline: /system/bin/surfaceflinger\n")
+            self.assertTrue(any("Platform crash" in e for e in
+                                health_errors(health, path, require_prior=True)))
+            health = good_health(path)
+            self.assertTrue(any("pre-reboot" in e for e in
+                                health_errors(health, path, require_prior=True)))
+            health = good_health(path, prior=True)
+            health["prior_boots"][0]["start"]["boot_id"] = health["start"]["boot_id"]
+            health["prior_boots"][0]["end"]["boot_id"] = health["end"]["boot_id"]
+            self.assertTrue(any("boot ID" in e for e in
+                                health_errors(health, path, require_prior=True)))
 
     def test_row_parser_separates_named_entries(self):
         self.assertEqual(rows('{"first", DoBadTrampoline, nullptr},\n'

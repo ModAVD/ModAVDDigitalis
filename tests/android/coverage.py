@@ -257,14 +257,14 @@ def collect_receipts(directory, image, declared, corrupt):
         if receipt.get("shard") != shard:
             errors.append(f"Wrong shard identity: {path}")
             continue
-        environment = health_errors(receipt.get("platform_health"), path.parent)
+        environment = health_errors(receipt.get("platform_health"), path.parent, require_prior=shard == "app")
         if environment:
             failed_platform.update(expected_keys)
             errors.extend(f"{shard}: environment failure: {error}" for error in environment)
         else:
             print(f"{shard}: stable platform: {receipt['platform_health']['start']}")
-            print(f"{shard}: {receipt['platform_health']['feature_line']}")
-        expected_gpu = "software" if shard == "app" else "swiftshader_indirect"
+            print(f"{shard}: {receipt['platform_health']['feature_lines']}")
+        expected_gpu = "software"
         if receipt.get("gpu_requested") != expected_gpu:
             errors.append(f"Unexpected requested graphics mode for {shard}: {receipt.get('gpu_requested')}")
         print(f"{shard}: requested GPU mode {receipt.get('gpu_requested')}")

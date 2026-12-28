@@ -6,10 +6,12 @@ import re
 import subprocess as sp
 import time
 
-FEATURE = "HasSharedSlotsHostMemoryAllocator"
+FEATURES = {"GLDirectMem": "GlDirectMem", "HasSharedSlotsHostMemoryAllocator": "HasSharedSlotsHostMemoryAllocator"}
+REQUESTED = ",".join(FEATURES)
+EXTENSIONS = {"ANDROID_EMU_read_color_buffer_dma", "ANDROID_EMU_direct_mem",
+              "ANDROID_EMU_has_shared_slots_host_memory_allocator"}
 PROCESSES = ("surfaceflinger", "system_server", "zygote64")
 PROC_PATTERN = r"(?:surfaceflinger|system_server|zygote64)"
-FEATURE_PATTERN = re.compile(r"Feature '" + FEATURE + r"'.*\bis overridden to 'disabled'")
 CRASH_PATTERNS = [
     re.compile(r"Fatal signal .*\bpid\s+\d+\s+\((?:/system/bin/)?" + PROC_PATTERN + r"\)"),
     re.compile(r"\b(?:Executable|Cmdline):\s*(?:/system/bin/)?" + PROC_PATTERN + r"\s*$"),
@@ -19,8 +21,25 @@ CRASH_PATTERNS = [
 
 
 def feature_lines(text):
-    return [line for line in text.splitlines() if FEATURE_PATTERN.search(line)]
+    """Use final gfxstream values, not the initial INI or CLI override alone."""
+    lines = text.splitlines()
+    result = {}
+    for feature, gfx_name in FEATURES.items():
+        overrides = [line for line in lines if re.search(
+            rf"Feature '{feature}'.*\bis overridden to '(?:enabled|disabled)'", line)]
+        effective = [line for line in lines if re.search(
+            rf"\bgfxstreamFeature:{gfx_name}\s*=\s*[01]\s*$", line)]
+        if (overrides and effective and overrides[-1].endswith("'enabled'")
+                and re.search(r"=\s*1\s*$", effective[-1])):
+            result[feature] = {"override": overrides[-1], "effective": effective[-1]}
+    return result
 
+
+def guest_extensions(text):
+    # dumpsys SurfaceFlinger reports GLES extensions as token lists.
+    # Require exact tokens in that list, never a generic success string.
+    return sorted(EXTENSIONS.intersection(
+        token for line in text.splitlines() if "GL_EXT_" in line for token in line.split()))
 
 def crash_lines(text):
     return [line for line in text.splitlines() if any(pattern.search(line) for pattern in CRASH_PATTERNS)]
@@ -35,32 +54,55 @@ def valid_identity(snapshot):
             and re.fullmatch(r"[0-9a-f-]{36}", snapshot["boot_id"]))
 
 
-def health_errors(health, directory):
-    """Recheck the raw receipt artifacts, not just a self-reported pass bit."""
+def health_errors(health, directory, require_prior=False):
+    """Recheck raw receipts for every boot, including before bridge install."""
     errors = []
     if not isinstance(health, dict):
         return ["Missing platform health receipt"]
     log = directory / "emulator.log"
-    line = health.get("feature_line")
-    if (health.get("requested") != "-" + FEATURE or not isinstance(line, str)
-            or not log.is_file() or line not in feature_lines(log.read_text(errors="replace"))):
-        errors.append(f"Missing original {FEATURE} disabled override line")
-    if not valid_identity(health.get("start")) or not valid_identity(health.get("end")):
-        errors.append("Missing/ambiguous platform PID or boot identity")
-    elif health["start"] != health["end"]:
-        errors.append(f"Platform PID/boot changed: {health['start']} -> {health['end']}")
-    for phase in ("start", "end"):
-        path = directory / f"platform-crash-{phase}.txt"
-        if not path.is_file():
-            errors.append(f"Missing platform crash buffer: {phase}")
+    recorded = health.get("feature_lines")
+    actual = feature_lines(log.read_text(errors="replace")) if log.is_file() else {}
+    if (health.get("requested") != REQUESTED or set(actual) != set(FEATURES)
+            or recorded != actual):
+        errors.append("Missing actual enabled GLDirectMem/shared-slot override and gfxstream values")
+    prior = health.get("prior_boots")
+    if not isinstance(prior, list) or (require_prior and not prior):
+        errors.append("Missing pre-reboot platform health evidence")
+        prior = []
+    if prior and not require_prior:
+        errors.append("Unexpected planned reboot in boot shard")
+    boot_ids = set()
+    for index, segment in enumerate([*prior, health]):
+        prefix = f"platform-boot-{index}"
+        if not isinstance(segment, dict):
+            errors.append(f"{prefix}: invalid boot segment")
             continue
-        crashes = crash_lines(path.read_text(errors="replace"))
-        if crashes:
-            errors.extend(f"Platform crash ({phase}): {line}" for line in crashes)
-    if health.get("status") != "passed" or health.get("errors") != []:
-        errors.append(f"Platform guard: {health.get('status')}: {health.get('errors')}")
+        if not valid_identity(segment.get("start")) or not valid_identity(segment.get("end")):
+            errors.append(f"{prefix}: missing/ambiguous platform PID or boot identity")
+        elif segment["start"] != segment["end"]:
+            errors.append(f"{prefix}: platform PID/boot changed: {segment['start']} -> {segment['end']}")
+        else:
+            boot_id = segment["start"]["boot_id"]
+            if boot_id in boot_ids:
+                errors.append(f"{prefix}: expected planned reboot did not change boot ID")
+            boot_ids.add(boot_id)
+        for phase in ("start", "end"):
+            path = directory / f"{prefix}-crash-{phase}.txt"
+            if not path.is_file():
+                errors.append(f"{prefix}: missing platform crash buffer: {phase}")
+                continue
+            crashes = crash_lines(path.read_text(errors="replace"))
+            if crashes:
+                errors.extend(f"Platform crash ({prefix}/{phase}): {line}" for line in crashes)
+            extension_path = directory / f"{prefix}-surfaceflinger-{phase}.txt"
+            receipt_extensions = segment.get("guest_extensions")
+            observed = guest_extensions(extension_path.read_text(errors="replace")) if extension_path.is_file() else []
+            if (set(observed) != EXTENSIONS or not isinstance(receipt_extensions, dict)
+                    or receipt_extensions.get(phase) != observed):
+                errors.append(f"{prefix}/{phase}: missing verified guest DMA/direct-memory/shared-slot extensions")
+        if segment.get("status") != "passed" or segment.get("errors") != []:
+            errors.append(f"{prefix}: platform guard: {segment.get('status')}: {segment.get('errors')}")
     return errors
-
 
 class PlatformGuard:
     def __init__(self, serial, directory):
@@ -68,8 +110,9 @@ class PlatformGuard:
             raise ValueError("Platform guard requires a dedicated SDK emulator serial")
         self.serial = serial
         self.directory = Path(directory)
-        self.report = {"requested": "-" + FEATURE, "feature_line": None,
-                       "start": None, "end": None, "errors": [], "status": "not-reached"}
+        self.report = {"requested": REQUESTED, "feature_lines": {}, "guest_extensions": {},
+                       "start": None, "end": None, "errors": [], "status": "not-reached",
+                       "prior_boots": []}
 
     def adb(self, *args):
         return sp.check_output(["adb", "-s", self.serial, *args], timeout=30,
@@ -82,14 +125,22 @@ class PlatformGuard:
     def check_feature(self):
         log = self.directory / "emulator.log"
         matches = feature_lines(log.read_text(errors="replace"))
-        if not matches:
-            raise ValueError(f"No original emulator log line overriding {FEATURE} to disabled")
-        self.report["feature_line"] = matches[-1]
+        self.report["feature_lines"] = matches
+        if set(matches) != set(FEATURES):
+            raise ValueError(f"Gfxstream did not actually enable both requested features: {matches}")
 
     def capture(self, phase):
         text = self.adb("logcat", "-b", "crash", "-d")
-        (self.directory / f"platform-crash-{phase}.txt").write_text(text, encoding="utf-8")
-        return crash_lines(text)
+        index = len(self.report["prior_boots"])
+        (self.directory / f"platform-boot-{index}-crash-{phase}.txt").write_text(text, encoding="utf-8")
+        errors = [f"Platform process crashed: {line}" for line in crash_lines(text)]
+        sf = self.adb("shell", "dumpsys", "SurfaceFlinger")
+        (self.directory / f"platform-boot-{index}-surfaceflinger-{phase}.txt").write_text(sf, encoding="utf-8")
+        observed = guest_extensions(sf)
+        self.report["guest_extensions"][phase] = observed
+        if set(observed) != EXTENSIONS:
+            errors.append(f"Missing guest DMA/direct-memory/shared-slot extensions: {sorted(EXTENSIONS - set(observed))}")
+        return errors
 
     def begin(self):
         try:
@@ -117,9 +168,9 @@ class PlatformGuard:
                 time.sleep(1)
             else:
                 raise TimeoutError("Platform services did not become ready with one stable PID each")
-            crashes = self.capture("start")
-            if crashes:
-                raise ValueError("Platform process crashed before acceptance start: " + "\n".join(crashes))
+            failures = self.capture("start")
+            if failures:
+                raise ValueError("Platform failed before acceptance start: " + "\n".join(failures))
             self.report["status"] = "running"
         except (OSError, ValueError, sp.SubprocessError) as exc:
             self.report["errors"].append(str(exc))
@@ -134,15 +185,26 @@ class PlatformGuard:
         except (OSError, ValueError, sp.SubprocessError) as exc:
             self.report["errors"].append(f"End snapshot: {exc}")
         try:
-            crashes = self.capture("end")
-            self.report["errors"].extend(f"Platform process crashed: {line}" for line in crashes)
+            self.report["errors"].extend(self.capture("end"))
         except (OSError, ValueError, sp.SubprocessError) as exc:
             self.report["errors"].append(f"End crash log: {exc}")
         if not valid_identity(self.report["start"]) or not valid_identity(self.report["end"]):
             self.report["errors"].append("Missing/ambiguous platform PID or boot identity")
         elif self.report["start"] != self.report["end"]:
             self.report["errors"].append(f"Platform PID/boot changed: {self.report['start']} -> {self.report['end']}")
-        if not self.report["feature_line"]:
-            self.report["errors"].append("Feature override was not verified")
+        try:
+            self.check_feature()
+        except (OSError, ValueError) as exc:
+            self.report["errors"].append(f"Final host features: {exc}")
         self.report["status"] = "environment-failed" if self.report["errors"] else "passed"
 
+
+    def before_planned_reboot(self):
+        # Seal every earlier boot before adb reboot clears its crash history.
+        # A platform failure here must block the reboot/bridge test, not vanish.
+        self.finish()
+        if self.report["status"] != "passed":
+            raise ValueError(f"Platform failed before planned reboot: {self.report['errors']}")
+        self.report["prior_boots"].append(
+            {key: self.report[key] for key in ("start", "end", "errors", "status", "guest_extensions")})
+        self.report.update(start=None, end=None, errors=[], guest_extensions={}, status="not-reached")
