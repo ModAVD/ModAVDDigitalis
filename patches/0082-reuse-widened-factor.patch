@@ -1,5 +1,5 @@
 diff --git a/cpu_emulation/backend/x86_64/machine_ir_exec_test.cc b/cpu_emulation/backend/x86_64/machine_ir_exec_test.cc
-index 15dc8402de00655a59c8df4c712ebcd7c8e44d2e..78ff00ecdaf02e4b4cfc22aabab130e4b466ba0f 100644
+index 15dc8402de00655a59c8df4c712ebcd7c8e44d2e..dcb5f11c169f7667b4ded1299d3e24d65e160cdb 100644
 --- a/cpu_emulation/backend/x86_64/machine_ir_exec_test.cc
 +++ b/cpu_emulation/backend/x86_64/machine_ir_exec_test.cc
 @@ -28,6 +28,7 @@
@@ -10,7 +10,7 @@ index 15dc8402de00655a59c8df4c712ebcd7c8e44d2e..78ff00ecdaf02e4b4cfc22aabab130e4
  #include "berberis/base/arena_alloc.h"
  #include "berberis/code_gen_lib/code_gen_lib.h"  // EmitFreeStackFrame
  #include "berberis/runtime_primitives/platform.h"
-@@ -1438,6 +1439,50 @@ TEST(MachineIR, EmitReturnsTrueWithCall) {
+@@ -1438,6 +1439,60 @@ TEST(MachineIR, EmitReturnsTrueWithCall) {
    EXPECT_TRUE(machine_ir.Emit(&as));
  }
  
@@ -27,33 +27,43 @@ index 15dc8402de00655a59c8df4c712ebcd7c8e44d2e..78ff00ecdaf02e4b4cfc22aabab130e4
 +  const auto b = x86_64::MachineRegs::kXMM2;
 +  const auto c = x86_64::MachineRegs::kXMM3;
 +  const auto factor = x86_64::MachineRegs::kXMM4;
-+  Arena arena;
-+  x86_64::MachineIR ir(&arena);
-+  x86_64::MachineIRBuilder builder(&ir);
-+  auto* bb = ir.NewBasicBlock();
-+  builder.StartBasicBlock(bb);
-+  builder.Gen<x86_64::MovqRegImm>(kMachineRegRBP, std::bit_cast<int64_t>(&data));
-+  builder.Gen<x86_64::MovdquXRegOp>(a, {.base = kMachineRegRBP, .disp = offsetof(Data, a)});
-+  builder.Gen<x86_64::MovdquXRegOp>(b, {.base = kMachineRegRBP, .disp = offsetof(Data, b)});
-+  builder.Gen<x86_64::MovdquXRegOp>(c, {.base = kMachineRegRBP, .disp = offsetof(Data, c)});
-+  for (auto input : {a, b}) {
-+    builder.Gen<x86_64::PmovzxwdXRegXReg>(input, input);
-+    builder.Gen<x86_64::PmovzxwdXRegXReg>(factor, c);
-+    builder.Gen<x86_64::PmulldXRegXReg, x86_64::kNoSSA>(input, factor);
-+  }
-+  builder.Gen<x86_64::MovdquOpXReg>(
-+      {.base = kMachineRegRBP, .disp = offsetof(Data, result[0])}, a);
-+  builder.Gen<x86_64::MovdquOpXReg>(
-+      {.base = kMachineRegRBP, .disp = offsetof(Data, result[1])}, b);
-+  const auto count = bb->insn_list().size();
-+  x86_64::RemoveNopRegMoves(&ir);
-+  ASSERT_EQ(bb->insn_list().size(), count - 1);
-+  ExecTest test;
-+  test.Init(ir);
-+  test.Exec();
-+  for (int i = 0; i < 4; ++i) {
-+    EXPECT_EQ(data.result[0][i], uint32_t{data.a[i]} * data.c[i]);
-+    EXPECT_EQ(data.result[1][i], uint32_t{data.b[i]} * data.c[i]);
++  for (bool sign_extend : {false, true}) {
++    Arena arena;
++    x86_64::MachineIR ir(&arena);
++    x86_64::MachineIRBuilder builder(&ir);
++    auto* bb = ir.NewBasicBlock();
++    builder.StartBasicBlock(bb);
++    builder.Gen<x86_64::MovqRegImm>(kMachineRegRBP, std::bit_cast<int64_t>(&data));
++    builder.Gen<x86_64::MovdquXRegOp>(a, {.base = kMachineRegRBP, .disp = offsetof(Data, a)});
++    builder.Gen<x86_64::MovdquXRegOp>(b, {.base = kMachineRegRBP, .disp = offsetof(Data, b)});
++    builder.Gen<x86_64::MovdquXRegOp>(c, {.base = kMachineRegRBP, .disp = offsetof(Data, c)});
++    for (auto input : {a, b}) {
++      if (sign_extend) {
++        builder.Gen<x86_64::PmovsxwdXRegXReg>(input, input);
++        builder.Gen<x86_64::PmovsxwdXRegXReg>(factor, c);
++      } else {
++        builder.Gen<x86_64::PmovzxwdXRegXReg>(input, input);
++        builder.Gen<x86_64::PmovzxwdXRegXReg>(factor, c);
++      }
++      builder.Gen<x86_64::PmulldXRegXReg, x86_64::kNoSSA>(input, factor);
++    }
++    builder.Gen<x86_64::MovdquOpXReg>(
++        {.base = kMachineRegRBP, .disp = offsetof(Data, result[0])}, a);
++    builder.Gen<x86_64::MovdquOpXReg>(
++        {.base = kMachineRegRBP, .disp = offsetof(Data, result[1])}, b);
++    const auto count = bb->insn_list().size();
++    x86_64::RemoveNopRegMoves(&ir);
++    ASSERT_EQ(bb->insn_list().size(), count - 1);
++    ExecTest test;
++    test.Init(ir);
++    test.Exec();
++    auto extend = [sign_extend](uint16_t value) -> uint32_t {
++      return sign_extend ? static_cast<uint32_t>(static_cast<int16_t>(value)) : value;
++    };
++    for (int i = 0; i < 4; ++i) {
++      EXPECT_EQ(data.result[0][i], extend(data.a[i]) * extend(data.c[i]));
++      EXPECT_EQ(data.result[1][i], extend(data.b[i]) * extend(data.c[i]));
++    }
 +  }
 +}
 +#endif
@@ -62,7 +72,7 @@ index 15dc8402de00655a59c8df4c712ebcd7c8e44d2e..78ff00ecdaf02e4b4cfc22aabab130e4
  // swap the operands for the shorter encoding that XMM1 and XMM9 have the other way
  // around.
 diff --git a/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc b/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc
-index dd185e4c404c1213307bd8be04ec4132f9622dee..2da56390e0081d23c3b2c4899c2743792981c28e 100644
+index dd185e4c404c1213307bd8be04ec4132f9622dee..e2910d378d5226510a738623121f750ca853e257 100644
 --- a/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc
 +++ b/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc
 @@ -23,6 +23,49 @@ bool IsNopRegMove(const berberis::MachineInsn* insn) {
@@ -115,18 +125,24 @@ index dd185e4c404c1213307bd8be04ec4132f9622dee..2da56390e0081d23c3b2c4899c274379
  // At the end of a block EOR/AND/ORR followed by CBZ/CBNZ can use the
  // logic instruction's ZF directly. After allocation the copies between
  // them are gone. Keep the test for mismatched widths or non-register inputs.
-@@ -69,10 +112,15 @@ void RemoveRedundantZeroTest(MachineInsnList& insns) {
+@@ -69,10 +112,20 @@ void RemoveRedundantZeroTest(MachineInsnList& insns) {
  
  void RemoveNopRegMoves(MachineIR* machine_ir) {
    for (auto* machine_bb : machine_ir->bb_list()) {
 -    machine_bb->insn_list().remove_if(IsNopRegMove);
      // region digitalis
  #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-    RemoveRedundantZeroTest(machine_bb->insn_list());
 +    const berberis::MachineInsn* previous = nullptr;
-+    machine_bb->insn_list().remove_if([&](const berberis::MachineInsn* insn) {
-+      return IsNopRegMove(insn) || RepeatsWidening(insn, previous);
-+    });
-     RemoveRedundantZeroTest(machine_bb->insn_list());
++    auto& insns = machine_bb->insn_list();
++    for (auto it = insns.begin(); it != insns.end();) {
++      if (IsNopRegMove(*it) || RepeatsWidening(*it, previous)) {
++        it = insns.erase(it);
++      } else {
++        ++it;
++      }
++    }
++    RemoveRedundantZeroTest(insns);
 +#else
 +    machine_bb->insn_list().remove_if(IsNopRegMove);
  #endif
