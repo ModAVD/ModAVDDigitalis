@@ -172,7 +172,7 @@ jobs:
           if-no-files-found: error
       - name: Enumerate Android checks from the same patched sources
         run: |
-          python3 -I tests/android/coverage.py \
+          python3 -u -I tests/android/coverage.py \
             --api "$DIGITALIS_WORK/aosp/frameworks/libs/native_bridge_support/android_api" \
             --write-inventory "$RUNNER_TEMP/android-inventory.txt" \
             --write-unregistered-extras "$RUNNER_TEMP/android-unregistered-extras.tsv"
@@ -592,7 +592,7 @@ jobs:
           esac
           printf '%s' "$base" >"$out/base.txt"
           set +e
-          python3 -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" \
+          python3 -u -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" \
             --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE" \
             --base "$base" --table "$out/coverage.tsv" 2>&1 | tee "$out/coverage.txt"
           rc=${PIPESTATUS[0]}
@@ -606,7 +606,7 @@ jobs:
           base=$(cat "$out/base.txt")
           # All keys use the same comparator as the actual summary, without
           # reparsing the large raw receipt set thousands of times.
-          python3 -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt"             --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE"             --base "$base" --all-negative-controls >"$out/negative-all.txt" 2>&1
+          python3 -u -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt"             --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE"             --base "$base" --all-negative-controls >"$out/negative-all.txt" 2>&1
           test "$(grep -c '^Value mismatch: ' "$out/negative-all.txt")" = "$(grep -cv '^#\|^$' tests/android/checked.txt)"
           # Also drive the complete executable to its genuine failure exit for
           # a representative from every newly measured category.
@@ -614,7 +614,7 @@ jobs:
             entry=$(awk -v prefix="$category:" 'index($0,prefix)==1 {print; exit}' tests/android/checked.txt)
             log="$out/negative-cli-$category.txt"
             set +e
-            python3 -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt"               --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE"               --base "$base" --corrupt-entry "$entry" >"$log" 2>&1
+            python3 -u -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt"               --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE"               --base "$base" --corrupt-entry "$entry" >"$log" 2>&1
             rc=$?
             set -e
             test "$rc" = 1
