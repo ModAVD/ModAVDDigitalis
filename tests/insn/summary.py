@@ -13,6 +13,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("refs",type=Path);p.add_argument("results",type=Path)
     p.add_argument("inventory",type=Path)
+    p.add_argument("--require-closed",action="store_true",help="final cross-batch gate after both A6 and A7 are merged")
     a=p.parse_args()
     corpus=oracle.read_corpus(a.inventory/"arm64_decoder_encodings.txt")
     selected,original=descriptors.inventory(corpus)
@@ -78,6 +79,13 @@ def main():
                 ok=record.get("mode")==mode and record.get("exit")==0 and bool(record.get("output"))
                 supplement_status.append(f"{category}: {program}, {mode}: {'passed' if ok else 'FAILED'}")
                 if not ok: errors.append(f"{category}/{mode}/{program}: {record}")
+    # A mode count can hide two missing modes for a given word. Only a
+    # complete three-mode set is an undefined instruction confirmation.
+    undefined_modes={}
+    for key,mode in undefined_confirmations:
+        undefined_modes.setdefault(key,set()).add(mode)
+    full_undefined={k for k,modes in undefined_modes.items() if modes==set(oracle.MODES)}
+    partial_undefined=set(undefined_modes)-full_undefined
     for key,mode,case in check.load_known():
         entry=by_key.get(key,{}).get(mode)
         if entry is None or not 0<=case<entry["case_count"]:
@@ -92,22 +100,29 @@ def main():
         counts[state]+=1
         pending_rows.append(f"{word}\t{mn}\t{state}")
     Path("pending.tsv").write_text("encoding\tmnemonic\tstate\n"+"\n".join(pending_rows)+"\n")
-    deferred=[]
+    deferred=[];open_deferred=[]
     for line in (oracle.HERE/"deferred-encodings.txt").read_text().splitlines():
         if line and not line.startswith("#"):
             word,name,reason=line.split(maxsplit=2)
             receipt=support.get(word)
             modes=by_key.get(word,{})
             checks=",".join(f"{m}:{modes[m]['status']}" for m in oracle.MODES if m in modes)
+            if set(modes)!=set(oracle.MODES) or any(row["status"] not in ("passed","undefined-confirmed") for row in modes.values()):
+                open_deferred.append(word)
             deferred.append(f"{word}\t{name}\t{reason}\t{receipt if receipt is not None else 'unmeasured'}\t{checks or 'no runtime receipts'}")
     Path("native-defined-guest-undefined.tsv").write_text("encoding\tmode\n"+"".join(
         f"{key}\t{mode}\n" for key,mode in sorted(native_defined_guest_undefined)))
     Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\truntime receipts\n"+"\n".join(deferred)+"\n")
+    if a.require_closed:
+        if pending: errors.append(f"final closure: {len(pending)} original words still pending")
+        if open_deferred: errors.append("final closure: deferred words with missing runtime evidence "+", ".join(open_deferred))
+        if partial_undefined: errors.append("final closure: incomplete three-mode undefined receipts "+", ".join(sorted(partial_undefined)))
     lines += ["",f"Heavy-only (lite=0,heavy=1) inventory: {heavy_only_full} words; "
               f"selected and evidenced: {len(heavy_only_passed)} entries: {', '.join(heavy_only_passed)}.",
-              f"Undefined confirmations (separate from value passes): {len(undefined_confirmations)}.",
+              f"Verified as undefined in all three modes (not value passes): {len(full_undefined)} word/chain entries; "
+              f"partial: {len(partial_undefined)}, per-mode receipts: {len(undefined_confirmations)}.",
               f"Independent ARM/QEMU values exist but Digitalis raises undefined: {len(native_defined_guest_undefined)} encoding/mode entries.",
-              f"Additional deferred words with explicit names/reasons: {len(deferred)}.",
+              f"Deferred word inventory: {len(deferred)}; lacking complete three-mode evidence: {len(open_deferred)}.",
               f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "
               f"{len(selected)} including field variants. Remaining: {counts}.",
               "Undefined receipts are not counted as guest SIGILL tests unless all three modes confirm them.",

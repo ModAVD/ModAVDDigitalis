@@ -149,7 +149,13 @@ The additional fixed SME register words are classified by their individual
 SME/SME2/FP8/SMOP4 or combined ISA promises, not merely by the broad SME bit.
 Only pre-reviewed forms are emitted. For the memory forms each base register
 is set to a private 64-KiB arena centre; its scalar index is zero or an
-instruction-defined, bounded immediate. SP and base/index aliases are left
-pending. A trap must leave the entire arena unchanged; a reference operation
+instruction-defined, bounded immediate. SP bases use a separate signal stack;
+base/index aliases solve the documented scale expression for an aligned address
+strictly within the same private arena. A trap must leave the entire arena unchanged; a reference operation
 must preserve both outer guards. These coverage entries are absence/evidence
 checks, not a numerical pass for vector data on an executing guest.
+
+For final cross-batch reconciliation, run the summary with --require-closed
+on CI only, after both final PRs are integrated. It rejects remaining original
+words, deferred words without complete runtime receipts, or partial three-mode
+undefined receipts. A decoder report is never a substitute for a guest frame.

@@ -22,7 +22,8 @@ uintptr_t initial_sp;
 uint64_t operand;
 unsigned have_sme,mem_sme2,mem_sve21;
 unsigned char arena[65536] __attribute__((aligned(4096)));
-extern const unsigned char base_regs[],index_regs[];
+extern const unsigned char base_regs[],index_regs[],address_shifts[];
+uintptr_t base_value;
 static sigjmp_buf out;
 static struct {
     int sig, code, fpsimd;
@@ -141,13 +142,14 @@ static int sme_frame(unsigned long idx,char *line,size_t cap) {
     int runs=got.sig==SIGTRAP && got.pc==pc+4;
     int illegal=got.sig==SIGILL && got.pc==pc;
     int gpr=1,vec=1; for(unsigned j=0;j<31;j++) {
-        uint64_t expect=(j==base_regs[idx])?(uintptr_t)(arena+32768):j==index_regs[idx]?0:0x3100+j;
+        uint64_t expect=j==base_regs[idx]?base_value:j==index_regs[idx]?0:0x3100+j;
         gpr &= (got.regs[j]==expect);
     }
     for(unsigned j=0;j<32;j++) {
         unsigned char want[16];memset(want,j+1,16);vec &= !memcmp(&got.fp.vregs[j],want,16);
     }
-    int intact=gpr && got.sp==initial_sp && got.flags==0xa0000000;
+    uintptr_t expect_sp=base_regs[idx]==31 ? base_value:initial_sp;
+    int intact=gpr && got.sp==expect_sp && got.flags==0xa0000000;
     if(illegal) intact &= got.fpsimd && got.fp.fpcr==(1u<<22) && got.fp.fpsr==(1u<<27) && vec;
     for(unsigned j=0;j<sizeof(arena);j++)
         if(illegal || j<16384 || j>=49152) intact &= arena[j]==0xa5;
@@ -161,9 +163,24 @@ int main(int argc,char **argv) {
     mem_sve21=mem_sme2 ? 1: ((getauxval(16)&(1UL<<22)) && (getauxval(26)&(1UL<<36))) ? 2:0;
     char *end; unsigned long idx=strtoul(argv[1],&end,10);
     if(*end || idx>=case_count) return 2;
+    base_value=(uintptr_t)(arena+32768);
+    if(base_regs[idx]<31 && base_regs[idx]==index_regs[idx]) {
+        unsigned shift=address_shifts[idx]; if(shift>4) return 2;
+        uintptr_t mult=1+(1u<<shift), align=16*mult;
+        /* If Rn==Rm, a single register times (1+2^shift) is the address.
+         * Solve only for an aligned address strictly *inside our own arena*. */
+        uintptr_t ea=(base_value+align-1)/align*align;
+        base_value=ea/mult;
+        if(base_value+(base_value<<shift)!=ea || ea<(uintptr_t)(arena+32768) ||
+           ea>(uintptr_t)(arena+33792) || (base_value&15)) return 2;
+    }
+    long min=sysconf(_SC_MINSIGSTKSZ);
+    stack_t alt={.ss_size=262144+(size_t)(min>0?min:16384)};
+    alt.ss_sp=malloc(alt.ss_size);
+    if(!alt.ss_sp || sigaltstack(&alt,NULL)) return 2;
     struct sigaction sa={0}; sigemptyset(&sa.sa_mask);
     sa.sa_sigaction=capture;
-    sa.sa_flags=SA_SIGINFO;
+    sa.sa_flags=SA_SIGINFO|SA_ONSTACK;
     if(sigaction(SIGILL,&sa,NULL) || sigaction(SIGTRAP,&sa,NULL)) return 3;
     unsigned long warm=strtoul(argv[2],&end,10);
     if(*end || warm>65536) return 2;

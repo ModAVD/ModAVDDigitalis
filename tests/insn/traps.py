@@ -55,8 +55,10 @@ def build(args,entries,meta):
             asm += ["adrp x1,operand","ldr x1,[x1,:lo12:operand]"]
         if word in memory:
             rn,rm,_=memory[word]
-            if rm>=0: asm.append(f"mov x{rm},#0")
-            asm += [f"adrp x{rn},arena",f"add x{rn},x{rn},:lo12:arena",f"add x{rn},x{rn},#8,lsl #12"]
+            if rm>=0 and rm!=rn: asm.append(f"mov x{rm},#0")
+            carrier=rn if rn!=31 else 30
+            asm += [f"adrp x{carrier},base_value",f"ldr x{carrier},[x{carrier},:lo12:base_value]"]
+            if rn==31: asm += [f"mov sp,x{carrier}",f"mov x{carrier},#{0 if rm==carrier else 0x3100+carrier}"]
         asm += [f"b site_{i}"]
     for name,prefix in (("starts","start"),("sites","site")):
         asm+=[".section .rodata",".balign 8",f".global {name}",name+":"]
@@ -70,6 +72,11 @@ def build(args,entries,meta):
     for label,field in (("base_regs",0),("index_regs",1)):
         asm+=[".balign 1",f".global {label}",label+":"]
         for _,w,_ in entries: asm.append(f".byte {memory.get(w,(-1,-1,None))[field]&255}")
+    asm+=[".global address_shifts","address_shifts:"]
+    for _,w,_ in entries:
+        n=int(w,16);hi=n>>24
+        shift=((((n>>22)&3)+int(hi==0xe1)) if hi>=0xe0 else ((n>>13)&3)) if w in memory else 0
+        asm.append(f".byte {shift}")
     asm+=[".balign 4",".global case_count","case_count:",f".word {len(entries)}",'.section .note.GNU-stack,"",%progbits']
     source=out/"traps.S"; source.write_text("\n".join(asm)+"\n")
     subprocess.run(["cc","-O2","-static","-no-pie","-o",str(elf),str(HERE/"trap-frame.c"),str(source)],check=True)

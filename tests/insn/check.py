@@ -242,6 +242,8 @@ def main():
                 owner=oracle.OWNERS[meta["category"]]
                 if hasattr(owner,"known_answer"):
                     problem=owner.known_answer(entry, raw, oracle.LAYOUT)
+                    if not problem and hasattr(owner,"input_answer"):
+                        problem=owner.input_answer(entry,raw,blobs,oracle.LAYOUT)
                     if problem: raise ProbeError(problem)
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
@@ -296,8 +298,11 @@ def main():
                         source=json.loads((a.reference/"answers"/(key+".json")).read_text())["source"]
                         if source not in ("native+qemu","qemu","native+qemu-undefined"):
                             raise ValueError(f"unrecognized reference source {source}")
-                        row.update(status="undefined-confirmed",source=source,
-                                   reference_supported=source in ("native+qemu","qemu"))
+                        if meta["category"] in ("crypto-aes-poly","crypto-sha-sm","sys-state-hints"):
+                            row.update(status="failed",source=source,error="SIGILL without an exact saved PC/frame cannot count as an A7 undefined confirmation")
+                        else:
+                            row.update(status="undefined-confirmed",source=source,
+                                       reference_supported=source in ("native+qemu","qemu"))
                     except (OSError,ValueError,KeyError) as missing:
                         row.update(status="failed",error=f"{exc}; missing trustworthy reference: {missing}")
                 elif qemu and not defined and code==-signal.SIGILL and native_rows[key].get("signal")==-signal.SIGILL:

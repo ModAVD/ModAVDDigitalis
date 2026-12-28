@@ -1,4 +1,5 @@
-# word mnemonic required-feature Rn index-or--1; bounded register addressing only
+# word mnemonic required-feature Rn index-or--1; bounded effective addresses only
+a0000000 ld1b sve2p1-or-sme2 0 0
 a000cab0 ld1w sve2p1-or-sme2 21 0
 a0014b70 ld1w sve2p1-or-sme2 27 1
 a00230c2 ld1h sve2p1-or-sme2 6 2
@@ -18,6 +19,7 @@ a02b6b7d stnt1d sve2p1-or-sme2 27 11
 a02ed550 st1w sve2p1-or-sme2 10 14
 a0347123 stnt1d sve2p1-or-sme2 9 20
 a0362288 st1h sve2p1-or-sme2 20 22
+a0368be8 st1b sve2p1-or-sme2 31 22
 a036d36c st1w sve2p1-or-sme2 27 22
 a0400121 ldnt1b sve2p1-or-sme2 9 -1
 a0400125 ldnt1b sve2p1-or-sme2 9 -1
@@ -340,6 +342,7 @@ a0429710 ld1b sve2p1-or-sme2 24 -1
 a042c568 ld1w sve2p1-or-sme2 11 -1
 a042c78c ld1w sve2p1-or-sme2 28 -1
 a0439b14 ld1b sve2p1-or-sme2 24 -1
+a044d7f4 ld1w sve2p1-or-sme2 31 -1
 a0451a56 ld1b sve2p1-or-sme2 18 -1
 a04c7d0b ldnt1d sve2p1-or-sme2 8 -1
 a06021a4 st1h sve2p1-or-sme2 13 -1
@@ -375,11 +378,13 @@ a06344eb stnt1w sve2p1-or-sme2 7 -1
 a063c1a4 st1w sve2p1-or-sme2 13 -1
 a063c1b0 st1w sve2p1-or-sme2 13 -1
 a0658f25 stnt1b sve2p1-or-sme2 25 -1
+a067f3fc st1d sve2p1-or-sme2 31 -1
 a06844db stnt1w sve2p1-or-sme2 6 -1
 a06af9c1 stnt1d sve2p1-or-sme2 14 -1
 a1033683 ld1h sme2 20 3
 a1035828 ldnt1w sme2 1 3
 a107e4c9 ldnt1d sme2 6 7
+a10c0d88 ldnt1b sme2 12 12
 a10c6e80 ld1d sme2 20 12
 a10d4a07 ld1w sme2 16 13
 a10e6068 ldnt1d sme2 3 14
@@ -401,7 +406,9 @@ a12655fc stnt1w sme2 15 6
 a127bf7a stnt1h sme2 27 7
 a1282c92 st1h sme2 4 8
 a128b7aa stnt1h sme2 29 8
+a1290134 st1b sme2 9 9
 a12923bb stnt1h sme2 29 9
+a12a5140 st1w sme2 10 10
 a12c0d08 stnt1b sme2 8 12
 a12e1c5b stnt1b sme2 2 14
 a12f7262 st1d sme2 19 15
@@ -409,6 +416,7 @@ a1309fd3 st1b sme2 30 16
 a130e810 st1d sme2 0 16
 a135d96a stnt1w sme2 11 21
 a13763da stnt1d sme2 30 23
+a1392fe6 st1h sme2 31 25
 a13a26bc stnt1h sme2 21 26
 a13bde69 stnt1w sme2 19 27
 a13ca463 st1h sme2 3 28
@@ -457,11 +465,13 @@ a16a20f8 stnt1h sme2 7 -1
 a16b7fc3 st1d sme2 30 -1
 a16bf94b stnt1d sme2 10 -1
 a16dcbcb stnt1w sme2 30 -1
+e0000000 ld1b sme 0 0
 e0019307 ld1b sme 24 1
 e003826f ld1b sme 19 3
 e00463cc ld1b sme 30 4
 e009a10d ld1b sme 8 9
 e00a7462 ld1b sme 3 10
+e00ac148 ld1b sme 10 10
 e00b264d ld1b sme 18 11
 e00b6acb ld1b sme 22 11
 e00bb9ab ld1b sme 13 11
@@ -490,6 +500,7 @@ e0166f62 ld1b sme 27 22
 e0217985 st1b sme 12 1
 e02226cf st1b sme 22 2
 e022a0af st1b sme 5 2
+e0234867 st1b sme 3 3
 e025decc st1b sme 22 5
 e025f841 st1b sme 2 5
 e02869c5 st1b sme 14 8
@@ -534,6 +545,7 @@ e0828c26 ld1w sme 1 2
 e086ef63 ld1w sme 27 6
 e087e9ec ld1w sme 15 7
 e08ef863 ld1w sme 3 14
+e094cfee ld1w sme 31 20
 e096028c ld1w sme 20 22
 e09602a5 ld1w sme 21 22
 e0960340 ld1w sme 26 22
@@ -653,6 +665,7 @@ e0da056d ld1d sme 11 26
 e0dbf80c ld1d sme 0 27
 e0dc9d48 ld1d sme 10 28
 e0defec6 ld1d sme 22 30
+e0e0c402 st1d sme 0 0
 e0e1e2ac st1d sme 21 1
 e0e34f46 st1d sme 26 3
 e0e73b6f st1d sme 27 7
@@ -669,6 +682,7 @@ e1d65c6a ld1q sme 3 22
 e1d7a8e3 ld1q sme 7 23
 e1de6245 ld1q sme 18 30
 e1e1d36b st1q sme 27 1
+e1e6b8c6 st1q sme 6 6
 e1e928e0 st1q sme 7 9
 e1eac8a9 st1q sme 5 10
 e1f16522 st1q sme 9 17

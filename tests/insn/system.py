@@ -18,6 +18,13 @@ PAC_PAIRS = {0xd503211f:0xd503219f, 0xd503215f:0xd50321df,
              0xd503231f:0xd503239f, 0xd503233f:0xd50323bf,
              0xd503235f:0xd50323df, 0xd503237f:0xd50323ff}
 AUT_PAIRS = {auth:sign for sign,auth in PAC_PAIRS.items()}
+# Fixed, valid architectural sign/authenticate register pairs (no key access).
+# No malformed tags: compare a complete valid round trip to its input.
+REG_PAIR={0xdac10128:0xdac11128,0xdac10528:0xdac11528,
+          0xdac10928:0xdac11928,0xdac10d28:0xdac11d28,
+          0xdac123e8:0xdac133e8,0xdac127e8:0xdac137e8,
+          0xdac12be8:0xdac13be8,0xdac12fe8:0xdac13fe8}
+REG_AUTH={auth:sign for sign,auth in REG_PAIR.items()}
 STRIP_LR = 0xd50320ff
 SYS = {0xd51b4200:"nzcv", 0xd51b4400:"fpcr", 0xd51b4420:"fpsr", 0xd51bd040:"tpidr_el0"}
 SYS.update({w | (1 << 21): name for w, name in list(SYS.items())})
@@ -73,6 +80,8 @@ def inventory(rows):
             out[word] = Form(mnemonic, CAT_TRAP)
         elif mnemonic=="mrs" and (n&~31) in READ_MODEL and n&31!=31:
             out[word]=Form("model-mrs",CAT_SYS)
+        elif n in REG_PAIR or n in REG_AUTH:
+            out[word]=Form("pac-valid-pair",CAT_SYS)
         elif n in PAC_PAIRS or n in AUT_PAIRS or n==STRIP_LR:
             out[word] = Form("pac-hint",CAT_SYS)
         elif mnemonic in HINTS or (mnemonic in ("mrs", "msr") and n & ~31 in SYS):
@@ -85,9 +94,9 @@ def inventory(rows):
     for line in Path(__file__).with_name("sme-memory.tsv").read_text().splitlines():
         if not line or line.startswith("#"): continue
         w,m,cap,rn,rm=line.split(); n=int(w,16)
-        # Exclude SP bases and self-indexing address aliases. An effective
-        # address is arena-centre plus zero or a small architectural immediate.
-        if rows.get(w)!=m or int(rn)!=((n>>5)&31) or int(rn)==31 or rn==rm:
+        # Each effective address is bounded within this process's private arena,
+        # including SP bases and register offset aliases (see trap-frame.c).
+        if rows.get(w)!=m or int(rn)!=((n>>5)&31) or int(rm)>=31:
             raise ValueError(f"unreviewed SME memory word {w} {m}")
         out[w]=Form("sme-ref-"+cap,CAT_TRAP)
     original = set(out)
@@ -121,6 +130,7 @@ def entries(subset, cat):
         f = subset[word]
         n=int(word,16)
         chain=[f".inst 0x{PAC_PAIRS[n]:08x}"] if n in PAC_PAIRS else False
+        if n in REG_PAIR: chain=[f".inst 0x{REG_PAIR[n]:08x}"]
         if f.name=="model-mrs":
             rd=n&31; r,s=[q for q in (25,26,27) if q!=rd][:2]
             # Raw model IDs, counters and cache sizes are intentionally not
@@ -146,6 +156,7 @@ def entries(subset, cat):
 
 def before_target(word):
     n=int(word,16)
+    if n in REG_AUTH: return [f".inst 0x{REG_AUTH[n]:08x}"]
     if n in AUT_PAIRS: return [f".inst 0x{AUT_PAIRS[n]:08x}"]
     if n==STRIP_LR: return [".inst 0xd503233f"]  # sign valid LR before stripping
     return []
@@ -193,6 +204,8 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
             for ix,r in enumerate(operand_regs(n,name)):
                 idx=(a,b,a+b,a+2*b)[ix] % len(EDGE)
                 put(buf,f"V{r}",EDGE[idx])
+        if name=="pac-valid-pair":
+            put(buf,f"X{n & 31}",0x0000000000410000 + (rng.getrandbits(15)<<2))
         if name=="pac-hint":
             for reg in (17,30):
                 put(buf,f"X{reg}",(0x0000000000410000 + (rng.getrandbits(15)<<2)))
@@ -231,8 +244,22 @@ def known_answer(entry, raw, layout):
     return None
 
 
+def input_answer(entry,raw,blobs,layout):
+    n=int(entry["word"],16)
+    if entry["form"]=="pac-valid-pair":
+        reg=n&31
+    elif entry["form"]=="pac-hint":
+        reg=17 if n in (0xd503211f,0xd503219f,0xd503215f,0xd50321df) else 30
+    else:
+        return None
+    off,size=layout.offset[f"X{reg}"]
+    for ix,b in enumerate(blobs):
+        if raw[ix*layout.size+off:ix*layout.size+off+size]!=b[off:off+size]:
+            return f"valid pointer failed its architectural round trip at sample {ix}"
+    return None
+
 def negative_field(entry):
-    if entry["form"]=="model-mrs": return f"X{int(entry['word'],16)&31}"
+    if entry["form"] in ("pac-valid-pair","model-mrs"): return f"X{int(entry['word'],16)&31}"
     if entry["form"] in AES | HASH:
         return f"V{int(entry['word'],16)&31}"
     return "NZCV"
