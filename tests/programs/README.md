@@ -239,16 +239,16 @@ and baseline-removal controls remain. No incorrect expectation is committed.
 
 The coverage job protects every prior heavy-evidence group from BASE, in
 addition to the original observation and subitem lists. The active observation
-change registry is only for the current PR: the next PR must remove entries
-already in BASE. An inherited old/replacement pair never authorizes a change
+change registry is only for the current PR. Entries already in BASE are
+inactive: they may stay or be removed, and later PRs do not fail because of
+them. An inherited old/replacement pair never authorizes a change
 again, even if its reason is reworded, the replacements reordered, or an older
-observation reappears. Git history retains the reviewed reasons. A scheduled
-or manual run against main may see just-merged entries, but they are inactive.
+observation reappears. Git history retains the reviewed reasons.
 The actual BASE registry is fetched just like the other lists. Hosted negative
 controls remove a heavy group, try resurrection and rewording, and keep the
 previous deleted/renumbered observation and retired-name controls.
 
-The getcpu case selects an allowed **nonzero** CPU independently in the Linux
+The getcpu case selects the highest-numbered allowed **nonzero** CPU independently in the Linux
 host launcher. Temporarily bind the launching thread to that single CPU
 before Popen, verify the binding, restore the original launcher affinity as
 soon as the child has been spawned, and compare the raw guest CPU to that

@@ -898,8 +898,6 @@ jobs:
           git show "$BASE:tests/programs/syscall-subitems.json" > previous-catalog.json
           git show "$BASE:tests/programs/expectations.json" > previous-expectations.json
           git show "$BASE:tests/programs/observation-changes.json" > previous-changes.json
-          retire=()
-          if [[ "$EVENT" == pull_request || "$EVENT" == merge_group ]]; then retire+=(--retire-merged-changes); fi
           rc=0
           python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
             artifacts/programs-inventory.json tests/programs/features.txt \
@@ -908,7 +906,7 @@ jobs:
             --previous-catalog previous-catalog.json \
             --previous-expectations previous-expectations.json \
             --observation-changes tests/programs/observation-changes.json \
-            --previous-changes previous-changes.json "${retire[@]}" || rc=$?
+            --previous-changes previous-changes.json || rc=$?
           if [[ -f programs-coverage.md ]]; then
             cat programs-coverage.md >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -983,20 +981,24 @@ jobs:
           # Newly reviewed correction works. The same old/new snapshots
           # already present in BASE must never authorize the change again.
           python3 -I -B tests/programs/check.py observations allow-old.json allow-new.json \
-            allow-merged.json --previous-changes allow-empty.json --retire-merged-changes > allowance-positive.log
+            allow-merged.json --previous-changes allow-empty.json > allowance-positive.log
           grep -F '1 exact reviewed change entries' allowance-positive.log
           failure=0
           python3 -I -B tests/programs/check.py observations allow-old.json allow-new.json \
-            allow-reworded.json --previous-changes allow-merged.json --retire-merged-changes \
+            allow-reworded.json --previous-changes allow-merged.json \
             > allowance-resurrection.log 2>&1 || failure=$?
           test "$failure" = 1
-          grep -F 'MISMATCH Retire merged observation allowance:' allowance-resurrection.log
+          grep -F 'Inactive observation allowance, already merged:' allowance-resurrection.log
           grep -F 'MISMATCH Baseline observation changed:' allowance-resurrection.log
           failure=0
           python3 -I -B tests/programs/check.py observations allow-old.json allow-new.json \
             allow-merged.json --previous-changes allow-merged.json > allowance-inactive.log 2>&1 || failure=$?
           test "$failure" = 1
           grep -F 'MISMATCH Baseline observation changed:' allowance-inactive.log
+          # A later PR that does not touch the observation passes with the merged entry still listed.
+          python3 -I -B tests/programs/check.py observations allow-new.json allow-new.json \
+            allow-merged.json --previous-changes allow-merged.json > allowance-leftover.log
+          grep -F 'Inactive observation allowance, already merged:' allowance-leftover.log
       - name: Prove removal of a reviewed feature fails the coverage gate
         run: |
           set -euo pipefail

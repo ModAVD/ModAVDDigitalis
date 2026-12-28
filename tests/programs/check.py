@@ -286,7 +286,7 @@ def prepare(work, group, mode):
         candidates = [cpu for cpu in oracle["sets"]["allowed-cpus"] if cpu != 0]
         if not candidates:
             raise ValueError("getcpu fixture requires an allowed nonzero CPU")
-        oracle["values"]["pinned-cpu"] = candidates[0]
+        oracle["values"]["pinned-cpu"] = candidates[-1]
     if group in ("signal-context", "signal-nested", "signal-actions"):
         oracle["host-pid-fixture"] = True
     if group == "signal-interrupt":
@@ -920,13 +920,13 @@ def change_entries(path):
 
 
 def observation_regressions(previous_path, current_path, changes_path,
-                            previous_changes_path, require_retirement=False):
+                            previous_changes_path):
     """Protect reviewed observations and heavy-evidence cases.
 
     Each allowance is new in this PR, exact, and reasoned. An allowance
-    already in BASE is never active again; the next PR must retire it from
-    the registry. Scheduled/main comparisons may see just-merged entries,
-    but they cannot authorize a regression.
+    already in BASE never authorizes anything again. Leaving it in the
+    registry is harmless and does not fail, so that one merged change does
+    not turn every later, unrelated PR red until somebody deletes it.
     """
     previous_spec = read_json(previous_path)
     current_spec = read_json(current_path)
@@ -944,8 +944,7 @@ def observation_regressions(previous_path, current_path, changes_path,
     for identity, entry in active.items():
         key = observation_key(entry["old"])
         if identity in inherited:
-            if require_retirement:
-                failures.append(f"Retire merged observation allowance: {observation_title(entry['old'])}")
+            print(f"Inactive observation allowance, already merged: {observation_title(entry['old'])}")
             continue
         if previous.get(key) != entry["old"]:
             failures.append(f"Observation allowance is not for a current BASE observation: "
@@ -983,8 +982,7 @@ def observation_regressions(previous_path, current_path, changes_path,
 
 def observations(args):
     failures = observation_regressions(args.previous_expectations, args.spec,
-                                      args.observation_changes, args.previous_changes,
-                                      args.retire_merged_changes)
+                                      args.observation_changes, args.previous_changes)
     for error in failures:
         print(f"MISMATCH {error}", file=sys.stderr)
     return 1 if failures else 0
@@ -1001,8 +999,7 @@ def summarize(args):
             failures.append("Previous observation catalog requires both real BASE and current change registries")
         else:
             failures.extend(observation_regressions(args.previous_expectations, args.spec,
-                                                    args.observation_changes, args.previous_changes,
-                                                    args.retire_merged_changes))
+                                                    args.observation_changes, args.previous_changes))
     elif args.previous:
         failures.append("Previous pending baseline requires its exact observations")
     reports = {mode: {"groups": {}, "records": []} for mode in MODES}
@@ -1266,13 +1263,11 @@ def main():
     p.add_argument("--previous-expectations", type=Path)
     p.add_argument("--observation-changes", type=Path)
     p.add_argument("--previous-changes", type=Path)
-    p.add_argument("--retire-merged-changes", action="store_true")
     p = commands.add_parser("observations")
     p.add_argument("previous_expectations", type=Path)
     p.add_argument("spec", type=Path)
     p.add_argument("observation_changes", type=Path)
     p.add_argument("--previous-changes", type=Path, required=True)
-    p.add_argument("--retire-merged-changes", action="store_true")
     p = commands.add_parser("isolation")
     p.add_argument("normal", type=Path); p.add_argument("negative", type=Path); p.add_argument("group")
     args = parser.parse_args()
