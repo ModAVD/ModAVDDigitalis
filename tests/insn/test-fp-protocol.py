@@ -174,14 +174,34 @@ for enc,vname,vbits,x in (("1e624020","V1",64,0x47f0000000000000),
 for buf,nan in ((e,0x7f800001),(a,0xffc00001)):
     write(buf,"V0",nan); write(buf,"V24",nan)
 assert cl()["kind"]=="nan" and cl()["nan_quiet"] and cl()["nan_sign"]
-# A registered default-FPCR error stays known on random inputs; a new one does not.
-def detail(case,field,group="default"): return {"case":case,"group":group,"diffs":[{"field":field}]}
-listed=[detail(3,"V0"),detail(20,"V0")]
-assert severity.new_default_errors(listed,20)==[]
-assert severity.new_default_errors([detail(20,"V0")],20)==[detail(20,"V0")]
-assert severity.new_default_errors(listed+[detail(21,"V1")],20)==[detail(21,"V1")]
-assert severity.new_default_errors([detail(3,"V0","FZ"),detail(20,"V0")],20)==[detail(20,"V0")]
-assert severity.new_default_errors([detail(20,"V0","FZ")],20)==[]
+# A registered kind of default-FPCR error stays known on random inputs; any other does not.
+def detail(case,want,got,name="V0",group="default",nan=()):
+    return {"case":case,"group":group,"nan_lanes":list(nan),
+            "diffs":[{"field":name,"expected":want,"actual":got}]}
+def fresh_errors(*rows): return [d["case"] for d in severity.new_default_errors(rows,20)]
+stale=detail(3,"017e0000","017e55aa")  # FMOV H,W with the upper bytes left over
+assert fresh_errors(stale,detail(20,"34120000","34120077"))==[]
+assert fresh_errors(stale,detail(20,"34120000","35120077"))==[20]  # a moved byte is wrong
+assert fresh_errors(detail(20,"34120000","34120077"))==[20]
+assert fresh_errors(stale,detail(20,"34120000","34120077","V1"))==[20]
+assert fresh_errors(dict(stale,group="FZ"),detail(20,"34120000","34120077"))==[20]
+assert fresh_errors(detail(20,"34120000","34120077",group="FZ"))==[]
+lost=detail(3,"017e","ff7b",nan=[["V0",0,True,False]])  # FMAXNM drops a signalling NaN
+assert fresh_errors(lost,detail(20,"027e","003c",nan=[["V0",0,True,False]]))==[]
+assert fresh_errors(lost,detail(20,"0040","003c",nan=[["V0",0,False,False]]))==[20]  # wrong maximum
+# The same through real records, including which exchange of NaN and number is recorded.
+probe={"key":"probe","word":"1ee16800","asm":"fmaxnm h0, h0, h1"}
+def record(value):
+    r=bytearray(oracle.RECORD); write(r,"V0",value); return r
+def observe(*pairs):
+    report=severity.Report(fp,probe,"two-gear","H"*len(pairs),54017,oracle.LAYOUT)
+    for i,(want,got) in enumerate(pairs):
+        want,got=record(want),record(got)
+        report.add(i,bytes(oracle.RECORD),want,got,{"case":i,"diffs":[{"field":"V0",
+            "expected":severity.field(want,oracle.LAYOUT,"V0").hex(),"actual":severity.field(got,oracle.LAYOUT,"V0").hex()}]})
+    return report.details
+assert severity.new_default_errors(observe((0x7e01,0x7bff),(0x7e02,0x3c00)),1)==[]
+assert [d["case"] for d in severity.new_default_errors(observe((0x7e01,0x7bff),(0x4000,0x3c00)),1)]==[1]
 # FP16 storage conversion does not imply support for FP16 arithmetic.
 assert guest_caps.required({"word":"1e23c020","asm":"fcvt h0, s1"})==["fp"]
 # The old hash is independently reconstructed from unchanged historical case IDs.

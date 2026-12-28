@@ -110,19 +110,43 @@ def classify(owner,entry,blob,expected,actual,layout):
             "derived_overwrite":bool(recovered is not None and kind=="nan")}
 
 
+def nan_lanes(owner,entry,expected,actual,layout):
+    """For each wrong typed lane: is the expected value a NaN, is the actual one."""
+    out=[]
+    for name,lanes in sorted(owner.severity_lanes(entry).items()):
+        a,b=field(expected,layout,name),field(actual,layout,name)
+        for lane in lanes:
+            off,width=lane[:2]; kind=lane[2] if len(lane)>2 else None
+            x,y=a[off:off+width],b[off:off+width]
+            if x!=y: out.append([name,off,is_nan(x,kind),is_nan(y,kind)])
+    return out
+
+
 def bucket(c):
     """The report column: a NaN difference with wrong flags is not a NaN-only one."""
     return "nan_flags" if c["kind"]=="nan" and (c["fpsr"] or c["nzcv"]) else c["kind"]
 
 
 def new_default_errors(details, limit):
-    """Random inputs with a default-FPCR numerical error this test does not already
-    show on its fixed inputs. Those are matched exactly by the reviewed list, so an
-    error listed there does not turn every weekly run red."""
-    fields=lambda d:frozenset(x["field"] for x in d["diffs"])
+    """Random inputs with a default-FPCR numerical error unlike those this test shows
+    on its fixed inputs, which the reviewed list matches exactly. Alike means: the same
+    registers, no wrong byte outside those known to go wrong, and the same exchange of
+    NaN and number in every typed lane. FMOV leaving the upper bytes stale stays known;
+    FMOV getting the moved bytes wrong, or a wrong maximum of two numbers, does not."""
+    def wrong_bytes(x):
+        a,b=bytes.fromhex(x["expected"]),bytes.fromhex(x["actual"])
+        return {i for i in range(len(a)) if a[i]!=b[i]}
+    def shape(d): return frozenset(x["field"] for x in d["diffs"]),str(d["nan_lanes"])
     default=[d for d in details if d["group"]=="default"]
-    fixed={fields(d) for d in default if d["case"]<limit}
-    return [d for d in default if d["case"]>=limit and fields(d) not in fixed]
+    known={}
+    for d in default:
+        if d["case"]>=limit: continue
+        seen=known.setdefault(shape(d),{})
+        for x in d["diffs"]: seen.setdefault(x["field"],set()).update(wrong_bytes(x))
+    def alike(d):
+        seen=known.get(shape(d))
+        return seen is not None and all(wrong_bytes(x)<=seen[x["field"]] for x in d["diffs"])
+    return [d for d in default if d["case"]>=limit and not alike(d)]
 
 
 class Report:
@@ -142,7 +166,8 @@ class Report:
         if c["kind"]=="value" and group in ("default","FZ"):
             self.details.append({**observed,"encoding":self.entry["word"],"asm":self.entry["asm"],
                                  "seed":self.seed,"tier":tier,"fpcr":c["fpcr"],"group":group,
-                                 "input_bytes":blob.hex(),"derived":c["derived"]})
+                                 "input_bytes":blob.hex(),"derived":c["derived"],
+                                 "nan_lanes":nan_lanes(self.owner,self.entry,expected,actual,self.layout)})
     def as_dict(self): return {"counts":dict(self.counts),"details":self.details}
 
 

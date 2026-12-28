@@ -195,7 +195,7 @@ def main():
         lines.extend(["", f"Numerically wrong formal FP inputs: {fp_wrong}; of these, exactly matched known wrong results: {fp_known}. These are not value passes."])
     fp_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values())
     if fp_random:
-        lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. New register combinations, or a default-FPCR numerical error that the test does not already show on its fixed inputs, fail the gate."])
+        lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. New register combinations, or a default-FPCR numerical error unlike those on the fixed inputs of the same test, fail the gate."])
     observed = {}
     for modes in by_key.values():
         for mode, entry in modes.items():
