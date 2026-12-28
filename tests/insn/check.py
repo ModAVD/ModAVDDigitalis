@@ -53,7 +53,12 @@ def clear_own_map():
 class Worker:
     def __init__(self,cmd,profile=False,extra=None):
         env=dict(os.environ,**(extra or {}))
-        if profile: env["BERBERIS_PROFILING"]="1"
+        if profile:
+            env["BERBERIS_PROFILING"]="1"
+            # The profile map is written before the translation is published.
+            # Optimize on the guest thread, so that an acknowledged warm batch
+            # means the mapped region is already the one that runs.
+            env["BERBERIS_OPTIMIZER_THREAD"]="0"
         self.proc=subprocess.Popen(cmd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                                    preexec_fn=clear_own_map if profile else None,bufsize=0)
         self.map=map_path(self.proc.pid) if profile else None
@@ -64,23 +69,33 @@ class Worker:
         payload=struct.pack("<QQQ",index,len(blobs),warm)+b"".join(blobs)
         strict_write(self.proc.stdin.fileno(),payload)
         return strict_read(self.proc.stdout.fileno(),1 if warm else len(blobs)*oracle.RECORD)
-    def evidence(self,pc,start=None,end=None):
-        start=pc if start is None else start
-        end=pc+4 if end is None else end
+    def regions(self,start):
+        """Every mapped translation starting at this guest PC, oldest first."""
         if self.map is None or not self.map.exists(): return []
         self.map.chmod(0o600)
-        entries=[]
+        found=[]
         for line in self.map.read_text(errors="replace").splitlines():
             match=re.search(r"(?:^|\s)(\S+)_(heavy|lite|lite_range)_0x([0-9a-f]+)\+(\d+)$",line)
-            if (match and match[1].endswith(self.elf) and int(match[3],16)==start
-                    and start<=pc and end<=start+int(match[4])):
-                entries.append((match[2],line))
-        return entries
+            if match and match[1].endswith(self.elf) and int(match[3],16)==start:
+                host=re.match(r"(?:0x)?([0-9a-f]+)\s",line)
+                # A failed code allocation is logged too, with a null address.
+                installed=host is not None and int(host[1],16)!=0
+                found.append((match[2],line,start+int(match[4]),installed))
+        return found
+    def evidence(self,pc,start=None):
+        start=pc if start is None else start
+        return [(tier,line) for tier,line,stop,_ in self.regions(start) if start<=pc and pc+4<=stop]
     def require(self,pc,wanted,timeout=3,start=None,end=None):
+        first=pc if start is None else start
+        last=pc+4 if end is None else end
         deadline=time.monotonic()+timeout
         while True:
-            evidence=self.evidence(pc,start,end)
-            if evidence and evidence[-1][0] in wanted: return evidence[-1][1]
+            # Judge only the newest translation at this start: a later fallback
+            # that covers less must not leave an older heavy record standing.
+            evidence=self.regions(first)
+            if evidence:
+                tier,line,stop,installed=evidence[-1]
+                if tier in wanted and installed and first<=pc and last<=stop: return line
             if time.monotonic()>=deadline:
                 raise ProbeError(f"missing expected tier evidence {wanted} at exact PC 0x{pc:x}: {evidence[-4:]}")
             time.sleep(.025)

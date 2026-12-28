@@ -18,17 +18,19 @@ conditional select/compare, move/extend, CRC, reverse/count. See integer.py
 for encoding masks, source operand roles, and generated field representatives.
 Each actual source register receives edge values by a 13×13 prime-field
 pairwise array, with independent random vectors too. Carry-only signed
-overflow, register shift amounts including 32, every EXTR width/shift and
+overflow, register shift amounts including 32 on non-zero operands, every EXTR width/shift and
 all 16 conditional-compare fallback NZCV values have explicit cases. A fixed per-input
 record contains X0–X30, SP, NZCV, FPSR, FPCR, all 32 vector registers and a
 guarded 256-byte data arena. The stack is independent of the capture frame.
 A target may modify SP without breaking result capture. Every form also retains
 a simple result-dependency chain. Separate explicit flag-producing forms
 (ADDS/SUBS for immediate, shifted and extended, ADCS/SBCS, ANDS/BICS,
-CCMP/CCMN) use both operand widths and place ADC, SBC, CSEL, CSINC or CCMP
+CCMP/CCMN) use both operand widths and place ADC, SBC, ADCS, SBCS, CSEL, CSINC or CCMP
 immediately after the producer or after either a flag-neutral MOV or a
 flag-writeback EOR. All 16 conditions appear. Result-dependent operations
-follow the consumer, rather than forcing flag writeback before it.
+follow the consumer, rather than forcing flag writeback before it. ADC and SBC
+also run with NZCV overwritten afterwards: only then, or when the consumer sets
+flags itself, does the lite translator use the host carry without storing it.
 
 The independently generated expected bytes must agree with the actual bytes.
 An interrupted test is recorded once; later encoding entries restart a
@@ -37,9 +39,12 @@ Each ELF contains many target entry addresses and communicates input batches
 over its stdin/stdout protocol. We use a per-word decoder and tier receipt
 from existing host compiler tests; the corpus-level tier table is still
 gated by the existing upstream suite. Runtime profiling checks the tested
-region's exact guest starting address and ELF name. Two-gear pauses before
+region's exact guest starting address and ELF name. These runs set
+BERBERIS_OPTIMIZER_THREAD=0, so a region is published before the warm batch that
+triggered it returns; the background optimizer thread itself is not under test here.
+Two-gear pauses before
 formal measurement for installed heavy evidence and an extra warm iteration
-batch, and validates the final mapped tier. A heavy-only word (CLS is an
+batch, and validates the newest mapped tier. A heavy-only word (CLS is an
 example) uses a state-neutral lite-capable predecessor and requires a heavy
 region starting there and covering the actual tested instruction; it cannot
 be claimed as heavy-covered on the basis of interpreter execution. Probe

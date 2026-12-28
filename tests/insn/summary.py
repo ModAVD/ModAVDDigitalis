@@ -62,6 +62,10 @@ def main():
                         native_defined_guest_undefined.append((key,mode))
                 if entry["status"] not in ("passed","known-failure","undefined-confirmed"):
                     errors.append(f"{category}/{key}/{mode}: {entry['status']} {entry.get('error','')}")
+    for key,mode,case in check.load_known():
+        entry=by_key.get(key,{}).get(mode)
+        if entry is None or not 0<=case<entry["case_count"]:
+            errors.append(f"known failure is no longer tested: {key}/{mode}/{case}")
     lines=["# ARM64 comparisons","## Known wrong results"]
     listed=[s for s in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines() if s and not s.startswith("#")]
     lines.extend(["- "+s for s in listed] or ["None."])
