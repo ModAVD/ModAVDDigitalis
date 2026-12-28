@@ -298,6 +298,11 @@ def run(args,meta,receipts):
                 if not 0<size<=2048: raise check.ProbeError("invalid signal record length")
                 line=check.strict_read(worker.proc.stdout.fileno(),size,10).decode("ascii").strip()
                 row["frame"]=line
+                if " | " in line:
+                    line,diag=line.split(" | ",1)
+                    m=re.fullmatch(r"observed-signo=(\d+) observed-code=(-?\d+) pc-offset=(-?\d+) addr-matches-pc=([01])",diag)
+                    if not m: raise ValueError("malformed normalized signal diagnosis")
+                    row["last_signal"]=dict(zip(("signo","si_code","pc_offset","address_matches_pc"),map(int,m.groups()),strict=True))
                 if profile: row["tier_after"]=worker.require(entry["pc"],wanted)
                 if entry["form"]=="cache-zva":
                     zva_result(row,line,mode,answer_dir,k,native,digitalis)

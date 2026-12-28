@@ -300,7 +300,17 @@ int main(int argc,char **argv) {
     char line[2048];
     if(operations[idx]) {
         int n=operations[idx]==0x500?zva_frame(idx,line,sizeof(line)):operations[idx]&(1u<<31)?lsfe_frame(idx,line,sizeof(line)):operations[idx]>=0x400?sme_frame(idx,line,sizeof(line)):operations[idx]>=0x300?mte_frame(idx,line,sizeof(line)):cssc_frame(idx,line,sizeof(line));
-        if(n<=0 || (size_t)n>=sizeof(line)) return 4;
+        /* Add the terminal signal metadata separately from the numerical and
+         * full-register predicates. Only disclose relative site tags, never
+         * host pointers. Earlier cases have their own strict per-sample checks. */
+        if(n<=0 || (size_t)n>=sizeof(line) || line[n-1]!='\n') return 4;
+        const uintptr_t site=(uintptr_t)sites[idx];
+        int tag=got.pc==site?0:got.pc==site+4?4:-1;
+        int tail=snprintf(line+n-1,sizeof(line)-(size_t)n+1,
+            " | observed-signo=%d observed-code=%d pc-offset=%d addr-matches-pc=%d\n",
+            got.sig,got.code,tag,got.addr==got.pc);
+        if(tail<=0 || (size_t)tail>=sizeof(line)-(size_t)n+1) return 4;
+        n+=tail-1;
         uint32_t len=(uint32_t)n;
         if(write(1,&len,sizeof(len))!=sizeof(len) || write(1,line,len)!=n) return 3;
         (void)read(0,&go,1); return 0;
