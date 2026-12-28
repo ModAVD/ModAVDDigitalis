@@ -4474,7 +4474,6 @@
 0fd2f020 bfmlalb
 11c49525 umax
 11ce0923 umin
-14000000 b
 180002a0 ldr
 1902b615 cpyfptrn
 1908e27b stlurb
@@ -10604,9 +10603,6 @@
 2fb9e85a udot
 2fbbc09e fmlsl2
 2fbd8aab fmlal2
-34000000 cbz
-35000000 cbnz
-37000010 tbnz
 38000000 sturb
 38001401 strb
 380016fa strb

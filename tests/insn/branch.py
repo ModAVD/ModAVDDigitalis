@@ -6,8 +6,9 @@ import random
 import flagchains
 import branchflows
 import branch_auth
+import branch_zero
 
-CATEGORIES=("branch-address", "branch-register", "branch-direct", "branch-cond", "branch-test", "branch-compare", "branch-auth")
+CATEGORIES=("branch-address", "branch-register", "branch-direct", "branch-cond", "branch-test", "branch-compare", "branch-auth", "branch-zero")
 MASK=(1<<64)-1
 PAGE=0x10000
 CENTER=0x54000000
@@ -63,8 +64,9 @@ def inventory(rows):
     selected={}
     def add(n):
         form=decode(n)
-        if form and (not imm(n,form) or distance(n,form)!=0):
-            selected[f"{n:08x}"]=form
+        if form:
+            zero=imm(n,form) and distance(n,form)==0
+            selected[f"{n:08x}"]=Form(form.name,"branch-zero") if zero else form
     for word in rows: add(int(word,16))
     for op in (0x10000000,0x90000000):
         for d in (0,1,-1,-(1<<20),(1<<20)-1):
@@ -84,6 +86,11 @@ def inventory(rows):
         for sf in (0,1<<31):
             for value in (0,1,31,32,63):
                 choices.append(sf|0x75000002|cc<<21|value<<15)
+    # Zero in each opcode family, including every condition. Other signed
+    # displacements and all field/operand combinations are tested below.
+    for op in choices:
+        f=decode(op)
+        if f.name not in ("tbz","tbnz") or ((op>>19)&31) in (0,31):add(op)
     for n in branch_auth.samples():add(n)
     for n in branchflows.WORDS.values():add(n)
     for op in choices:
@@ -160,6 +167,11 @@ class Fixture:
     def __init__(self,items,heavy_only):
         self.items=items; self.pages=defaultdict(dict); self.used=set(); self.sites=[]
         self.auth=any(branch_auth.kind(int(w,16)) for _,w,_ in items)
+        def zero(w):
+            n=int(w,16);f=decode(n)
+            return bool(imm(n,f) and distance(n,f)==0)
+        self.zero=all(zero(w) for _,w,_ in items)
+        if self.zero:return
         for ix,(key,word,chain) in enumerate(items):
             if isinstance(chain,dict) and "flow" in chain:
                 self.sites.append(None);continue

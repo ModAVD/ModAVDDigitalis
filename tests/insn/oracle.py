@@ -148,6 +148,9 @@ def source(entries,heavy_only=frozenset(),fixture=None):
     # All control metadata lives in ordinary fixed objects. No tested stack
     # address is dereferenced. TPIDR_EL0 is used solely as an X30 scratch slot
     # after leaving the instruction region, then restored before service I/O.
+    if getattr(fixture,"zero",False):
+        import branch_zero
+        return branch_zero.assembly(entries,heavy_only,LAYOUT)
     out=[".global _start",".global safe_stack",".text","_start:",*adr("x0","safe_stack"),"mov sp,x0",
          "mrs x0,tpidr_el0",*adr("x1","original_tls"),"str x0,[x1]",
          "service:","mov x0,#0",*adr("x1","header"),"mov x2,#24","bl read_exact",
@@ -262,11 +265,14 @@ def build(args):
         src.write_text(source(chunk,heavy_only,fixture))
         linker=elf.with_suffix(".ld")
         link_args=[]
-        if fixture is not None:
+        if fixture is not None and not getattr(fixture,"zero",False):
             linker.write_text(fixture.linker())
             link_args=["-z","max-page-size=65536","-T",str(linker)]
         subprocess.run(["as","-o",obj,src],check=True)
-        subprocess.run(["ld","-static",*link_args,"-o",elf,obj],check=True)
+        if getattr(fixture,"zero",False):
+            import branch_zero
+            subprocess.run(branch_zero.link("gcc",obj,elf,chunk,LAYOUT,HERE/"branch-zero.c"),check=True)
+        else:subprocess.run(["ld","-static",*link_args,"-o",elf,obj],check=True)
         syms=subprocess.check_output(["nm","-n",elf],text=True)
         addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(flow_\w+|branch_land[0-2]|data_arena|safe_stack|probe_\d+|hot_\d+|end_\d+)$",syms,re.M)}
         asm=subprocess.check_output(["objdump","-d",elf],text=True)

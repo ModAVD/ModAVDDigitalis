@@ -78,7 +78,7 @@ jobs:
         with: {persist-credentials: false}
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           python3 -I -B tests/insn/test-harness.py
 
   component:
@@ -209,7 +209,7 @@ jobs:
           name: insn-native-${{ matrix.category }}
           path: artifacts
       - name: Select pinned CMPBR and HBC reference
-        if: matrix.category == 'branch-compare' || matrix.category == 'branch-cond'
+        if: matrix.category == 'branch-compare' || matrix.category == 'branch-cond' || matrix.category == 'branch-zero'
         run: |
           bash tests/insn/qemu-reference.sh "$RUNNER_TEMP/arm-oracle"
           echo "$RUNNER_TEMP/arm-oracle" >> "$GITHUB_PATH"
