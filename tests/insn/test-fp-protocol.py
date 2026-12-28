@@ -131,3 +131,93 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             assert w.stop()==sigill_protocol.EXIT
 
+
+# Exercise output type, lane provenance and independent guest HWCAP parsing.
+import severity, guest_caps
+w=bytes.fromhex
+assert severity.lane_kind(w("017e"),w("027e"),[(0,2)])=="nan"
+assert severity.lane_kind(w("017e"),w("027e"),[])=="value"
+assert severity.lane_kind(w("017e0000"),w("027e0080"),[(0,2)])=="value"
+assert severity.lane_kind(w("c17f"),w("c27f"),[(0,2,"bf16")])=="nan"
+def scalar(asm): return fp.severity_lanes({"asm":asm})
+assert scalar("fmov h0, w1")==scalar("fcmeq s3, s0, s2")==scalar("fcvtzs s0, s1")=={}
+assert scalar("fcmp s1, s2")==scalar("fcmpe d1, d2")==scalar("fccmp h1, h2, #0, eq")=={}
+assert scalar("fmaxnm h0, h1, h2")=={"V0":[(0,2)]}
+assert scalar("bfcvt h0, s1")=={"V0":[(0,2,"bf16")]}
+chain={"key":"probe-consumer","asm":"fmax s0,s1,s2","chain":["eor v24.16b,v0.16b,v25.16b"]}
+def write(block,name,x):
+    off,n=oracle.LAYOUT.offset[name]
+    block[off:off+n]=x.to_bytes(n,"little")
+b=bytearray(oracle.RECORD); e=b.copy(); a=b.copy()
+for r,raw in ((e,0x7fc00001),(a,0x7fc00002)):
+    write(r,"V0",raw); write(r,"V24",raw)
+cl=lambda:severity.classify(fp,chain,b,e,a,oracle.LAYOUT)
+assert cl()["kind"]=="nan" and cl()["derived"]==["V24"]
+assert severity.bucket(cl())=="nan"
+write(e,"FPSR",1)
+assert cl()["kind"]=="nan" and severity.bucket(cl())=="nan_flags"
+write(e,"FPSR",0)
+write(a,"V24",7)
+assert cl()["kind"]=="value"
+caps=guest_caps.parse(guest_caps.HEAD.pack(b"INSNCAP1",3,1|(1<<9),0,0,0)+b"flags: sse2\n")
+assert caps["features"] is None
+claim=guest_caps.claim(caps,{"word":"9ef5002d","asm":".inst 0x9ef5002d"})
+assert claim["auxv"]=="no" and claim["cpuinfo"]=="unknown"
+for enc,vname,vbits,x in (("1e624020","V1",64,0x47f0000000000000),
+                          ("1e27c020","V1",32,0xbfc00000)):
+    data=fp.seeds({"word":enc},54017,0x600000,False,{},oracle.LAYOUT)
+    modes={val(b,"FPCR") for b in data if val(b,vname,vbits//8)==x}
+    if enc=="1e624020": assert 0 in modes
+    else: assert {r<<22 for r in range(4)}<=modes
+
+# A mixed sign/quiet-bit NaN discrepancy is not advertised as payload-only.
+for buf,nan in ((e,0x7f800001),(a,0xffc00001)):
+    write(buf,"V0",nan); write(buf,"V24",nan)
+assert cl()["kind"]=="nan" and cl()["nan_quiet"] and cl()["nan_sign"]
+# A registered kind of default-FPCR error stays known on random inputs; any other does not.
+def detail(case,want,got,name="V0",group="default",nan=()):
+    return {"case":case,"group":group,"nan_lanes":list(nan),
+            "diffs":[{"field":name,"expected":want,"actual":got}]}
+def fresh_errors(*rows): return [d["case"] for d in severity.new_default_errors(rows,20)]
+stale=detail(3,"017e0000","017e55aa")  # FMOV H,W with the upper bytes left over
+assert fresh_errors(stale,detail(20,"34120000","34120077"))==[]
+assert fresh_errors(stale,detail(20,"34120000","35120077"))==[20]  # a moved byte is wrong
+assert fresh_errors(detail(20,"34120000","34120077"))==[20]
+assert fresh_errors(stale,detail(20,"34120000","34120077","V1"))==[20]
+assert fresh_errors(dict(stale,group="FZ"),detail(20,"34120000","34120077"))==[20]
+assert fresh_errors(detail(20,"34120000","34120077",group="FZ"))==[]
+lost=detail(3,"017e","ff7b",nan=[["V0",0,True,False]])  # FMAXNM drops a signalling NaN
+assert fresh_errors(lost,detail(20,"027e","003c",nan=[["V0",0,True,False]]))==[]
+assert fresh_errors(lost,detail(20,"0040","003c",nan=[["V0",0,False,False]]))==[20]  # wrong maximum
+# The same through real records, including which exchange of NaN and number is recorded.
+probe={"key":"probe","word":"1ee16800","asm":"fmaxnm h0, h0, h1"}
+def record(value):
+    r=bytearray(oracle.RECORD); write(r,"V0",value); return r
+def observe(*pairs):
+    report=severity.Report(fp,probe,"two-gear","H"*len(pairs),54017,oracle.LAYOUT)
+    for i,(want,got) in enumerate(pairs):
+        want,got=record(want),record(got)
+        report.add(i,bytes(oracle.RECORD),want,got,{"case":i,"diffs":[{"field":"V0",
+            "expected":severity.field(want,oracle.LAYOUT,"V0").hex(),"actual":severity.field(got,oracle.LAYOUT,"V0").hex()}]})
+    return report.details
+assert severity.new_default_errors(observe((0x7e01,0x7bff),(0x7e02,0x3c00)),1)==[]
+assert [d["case"] for d in severity.new_default_errors(observe((0x7e01,0x7bff),(0x4000,0x3c00)),1)]==[1]
+# FP16 storage conversion does not imply support for FP16 arithmetic.
+assert guest_caps.required({"word":"1e23c020","asm":"fcvt h0, s1"})==["fp"]
+# The old hash is independently reconstructed from unchanged historical case IDs.
+with tempfile.TemporaryDirectory() as tmp:
+    folder=Path(tmp)
+    base={"key":"fp","mode":"two-gear","case":0,"input":"00"*32,
+          "diffs":[{"field":"FPSR","expected":"01","actual":"00"}]}
+    fresh=dict(base,case=1,input="11"*32)
+    reg=Registry("fp-arithmetic","two-gear",folder)
+    reg.observe("fp",[base],"H")
+    prev=reg.rows["fp"][0]
+    reg.observe("fp",[base,fresh],"Hh")
+    curr=reg.rows["fp"][0]
+    reg.transition["fp"]=({1},prev,curr)
+    reg.confirm_transition("fp",[base,fresh],1)
+    reg.transition["fp"]=({1},"f"*64,curr)
+    try: reg.confirm_transition("fp",[base,fresh],1)
+    except ValueError as exc: assert "fingerprint" in str(exc)
+    else: raise AssertionError("archived pre-existing inputs changed undetected")
