@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import subprocess
+import shutil
 import sys
 import zipfile
 
@@ -18,8 +18,7 @@ NATIVE_BRIDGE_PIN = {
     "url": "https://android.googlesource.com/platform/frameworks/libs/native_bridge_support",
     "commit": "3d6ed1bcc2f0be54f92cf40458253647e8891176",
 }
-PATCH_GROUPS = (("", "frameworks/libs/binary_translation"),
-                ("native_bridge_support", NATIVE_BRIDGE_SUPPORT))
+TRANSLATOR = "frameworks/libs/binary_translation"
 
 
 def read_sums(data):
@@ -74,10 +73,7 @@ def pack(bundle, names, target, version):
             if name == "MANIFEST.txt":
                 # A repacked component can already carry these fields.
                 data = re.sub(rb"(?m)^modavd-(?:version|patch-count):[^\n]*(?:\n|$)", b"", data)
-                data = data.rstrip(b"\r\n") + (
-                    f"\nmodavd-version:         {version}\n"
-                    f"modavd-patch-count:     {len(patches())}\n"
-                ).encode("ascii")
+                data = data.rstrip(b"\r\n") + f"\nmodavd-version:         {version}\n".encode("ascii")
             archive.writestr(info, data)
 
 
@@ -93,64 +89,37 @@ def read_upstream(path=ROOT / "upstream.json"):
     return data
 
 
-def patches():
-    """Validate independent contiguous numbering and return every patch in apply order."""
-    directory = ROOT / "patches"
-    names = []
-    for group, _ in PATCH_GROUPS:
-        source = directory / group
-        if source.is_symlink():
-            raise ValueError(f"Patch group must not be a symlink: {source}")
-        for i, file in enumerate(sorted(source.glob("*.patch")), 1):
-            if (not file.is_file() or file.is_symlink()
-                    or not re.fullmatch(rf"{i:04d}-[a-z0-9-]+\.patch", file.name)):
-                raise ValueError(f"patches/{group}: expected {i:04d}-<name>.patch, got {file.name}")
-            names.append(file.relative_to(directory).as_posix())
-    discovered = {p.relative_to(directory).as_posix() for p in directory.rglob("*.patch")}
-    if discovered != set(names):
-        raise ValueError(f"Patch outside a supported source group: {sorted(discovered - set(names))}")
-    return names
-
-
-def apply_patches(top):
-    """Apply only the source groups verified by the pinned AOSP fetch receipt."""
+def install_sources(top):
+    """Replace both pinned AOSP projects with the complete repository trees."""
     top = top.resolve(strict=True)
-    sources = json.loads((top / ".digitalis-sources.json").read_text())
+    sources = json.loads((top / ".digitalis-sources.json").read_text(encoding="utf-8"))
     upstream = read_upstream(ROOT / "upstream.json")
     if sources.get("android") != upstream["android"]:
-        raise ValueError("AOSP patch target Android version does not match the pin")
-    expected = {"frameworks/libs/binary_translation": upstream["translator"],
-                NATIVE_BRIDGE_SUPPORT: NATIVE_BRIDGE_PIN}
-    groups = dict(PATCH_GROUPS)
-    targets = {}
+        raise ValueError("AOSP source Android version does not match the pin")
     plan = []
-    # Resolve and verify every target before applying any patch.
-    for name in patches():
-        group = name.rpartition("/")[0]
-        target = groups[group]
-        if target not in targets:
-            actual = sources["projects"].get(target, {})
-            if any(actual.get(key) != value for key, value in expected[target].items()):
-                raise ValueError(f"Source pin mismatch for {target}")
-            destination = (top / target).resolve(strict=True)
-            if destination != top / target or not destination.is_dir():
-                raise ValueError(f"Unexpected patch target path: {destination}")
-            targets[target] = destination
-        plan.append((ROOT / "patches" / name, targets[target]))
-    if not plan:
-        raise ValueError("No ModAVD patches")
-    for file, destination in plan:
-        print(f"== {file.relative_to(ROOT)} -> {destination.relative_to(top)}", flush=True)
-        with file.open("rb") as source:
-            subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1",
-                            "-d", str(destination)], stdin=source, check=True)
+    for project, pin in ((TRANSLATOR, upstream["translator"]), (NATIVE_BRIDGE_SUPPORT, NATIVE_BRIDGE_PIN)):
+        actual = sources["projects"].get(project, {})
+        if any(actual.get(key) != value for key, value in pin.items()):
+            raise ValueError(f"Source pin mismatch for {project}")
+        destination = top / project
+        source = ROOT / "src" / destination.name
+        # Reject redirected project roots before changing either destination.
+        if (destination.resolve(strict=True) != destination or not destination.is_dir()
+                or source.resolve(strict=True) != source or not source.is_dir()
+                or destination == source or destination in source.parents or source in destination.parents):
+            raise ValueError(f"Unexpected source or destination for {project}")
+        plan.append((source, destination))
+    for source, destination in plan:
+        print(f"== {source.relative_to(ROOT)} -> {destination.relative_to(top)}", flush=True)
+        shutil.rmtree(destination)
+        shutil.copytree(source, destination, symlinks=True, copy_function=shutil.copy2)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("env", help="print the pins for GITHUB_OUTPUT")
-    apply = sub.add_parser("apply", help="apply both verified source patch series")
+    apply = sub.add_parser("apply", help="install both source trees at their verified AOSP locations")
     apply.add_argument("top", type=Path)
     packing = sub.add_parser("pack", help="also packs a build that differs from the pinned hashes, as -unpinned")
     packing.add_argument("bundle", type=Path)
@@ -167,7 +136,7 @@ def main():
             print(f"android={data['android']}")
             return
         if args.command == "apply":
-            apply_patches(args.top)
+            install_sources(args.top)
             return
         pinned = (ROOT / "SHA256SUMS").read_bytes()
         if args.command == "compare":
@@ -183,7 +152,7 @@ def main():
             with args.output.open("a", encoding="ascii", newline="\n") as stream:
                 stream.write(f"pinned={'true' if is_pinned else 'false'}\n")
         print(f"{target.name}: {len(names)} files, {sha256(target)}")
-    except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, KeyError, TypeError) as error:
         sys.exit(f"component: {error}")
 
 

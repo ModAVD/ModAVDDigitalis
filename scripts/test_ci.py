@@ -17,6 +17,14 @@ class MergeQueueTest(unittest.TestCase):
         self.assertEqual(sorted(needs), sorted(set(jobs) - {"all-checks"}))
         self.assertRegex(text.split("\njobs:\n", 1)[0], r"(?m)^  merge_group:$")
 
+    def test_component_builds_for_source_changes(self):
+        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        pattern = re.search(r"""grep -qE '([^']+)' <<< "\$files" \|\| build=false""", text)
+        self.assertIsNotNone(pattern)
+        for path in ("src/binary_translation/Android.bp", "src/native_bridge_support/file.cc"):
+            self.assertRegex(path, pattern[1])
+        self.assertNotRegex("docs/changes.md", pattern[1])
+
     def test_full_run_waits_for_approval_on_pull_requests(self):
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         job = re.search(r"^  approve-full:\n(.*?)(?=^  [\w-]+:\n)", text, re.M | re.S)

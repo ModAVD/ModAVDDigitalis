@@ -1,6 +1,6 @@
 ModAVDDigitalis: Digitalis ARM64 translator builds for ModAVD
 
-The build files and patches in this repository are licensed under the Apache
+The build files in this repository are licensed under the Apache
 License, Version 2.0. See LICENSE.
 
 The released component is built from:
@@ -13,4 +13,8 @@ The released component is built from:
 
 upstream.json pins the Digitalis commits. SOURCES.json inside the component
 lists every source project with its commit and the images that were used.
-patches/ holds every change ModAVD makes.
+src/binary_translation and src/native_bridge_support contain modified copies
+of their upstream projects. Original copyright and license notices are retained.
+The translator base is recorded in upstream.json; the native bridge support
+base is NATIVE_BRIDGE_PIN in scripts/component.py. Its Android.bp declares
+Android-Apache-2.0; the root LICENSE reproduces the Apache License 2.0.

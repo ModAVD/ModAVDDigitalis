@@ -69,7 +69,7 @@ jobs:
             files=$(git diff --name-only "$BASE...HEAD")
             echo "$files"
             if [[ "$EVENT" == pull_request ]] && grep -qE '^tests/host/' <<< "$files"; then stress=true; fi
-            grep -qE '^(tests/|patches/|upstream\.json$|SHA256SUMS$|scripts/component\.py$|\.github/)' <<< "$files" || build=false
+            grep -qE '^(tests/|src/|upstream\.json$|SHA256SUMS$|scripts/component\.py$|\.github/)' <<< "$files" || build=false
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "signal_stress=$stress" >> "$GITHUB_OUTPUT"
