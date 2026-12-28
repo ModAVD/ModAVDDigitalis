@@ -1,3 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Instruction encoding, BERBERIS_MODE, full wrong output SHA-256, explanation.
-# A changed wrong value or an unexpected pass is not an allowed failure.
+# insn {"key":"<encoding[-chain]>","mode":"<mode>","case":0,
+#       "input":"<fixed-input SHA256>","diffs":[{"field":"X0","expected":"...","actual":"..."}],
+#       "reason":"independently reproduced wrong field"}
+# A different mismatch or an unexpected pass is never accepted.
