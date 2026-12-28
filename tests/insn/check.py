@@ -266,6 +266,11 @@ def main():
                             raise SystemExit(1)
                         raise ProbeError("corrupted result unexpectedly passed")
                     wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"])
+                    if wrong and meta["category"] in ("crypto-aes-poly","crypto-sha-sm","sys-state-hints"):
+                        # Logs may be truncated: retain exact, normalized fixed-input
+                        # identity plus register-by-register expected/actual bytes.
+                        row["mismatches"]=wrong
+                        row["error"]=f"{len(wrong)} sample(s) disagreed with the independent reference"
                     seen.update(accepted)
                     row["status"]="failed" if wrong else "known-failure" if accepted else "passed"
                     row["source"]=json.loads((a.reference/"answers"/(key+".json")).read_text())["source"]

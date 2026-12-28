@@ -296,7 +296,7 @@ def run(args,meta,receipts):
                         print("negative control: wrong trap PC rejected",file=__import__("sys").stderr)
                         raise SystemExit(1)
                     raise check.ProbeError("corrupted trap PC was accepted")
-                if line!=expected: raise check.ProbeError("wrong signal frame: expected "+expected)
+                if line!=expected: raise check.ProbeError(f"wrong signal frame: expected {expected}; actual {line}")
                 ref=answer_dir/(k+".json")
                 if mode=="qemu":
                     if native.get(k,{}).get("frame")!=line: raise check.ProbeError("native/QEMU signal frame differs")
