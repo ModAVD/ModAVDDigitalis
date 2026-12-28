@@ -41,3 +41,25 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         worker.stop()
     print("Batched probe, SP-independent capture, warm and repeated measurement validated.")
+
+# Exact known failures must not become a whole-word or whole-mode waiver.
+# This check uses ordinary synthetic integer bytes only.
+import hashlib
+blob=bytes(oracle.RECORD); expected=bytes(oracle.RECORD); actual=bytearray(expected);actual[0]=1
+row={"key":"01020304","mode":oracle.MODES[0],"case":0,"input":hashlib.sha256(blob).hexdigest(),
+     "diffs":[{"field":"X0","actual":"0100000000000000","expected":"0000000000000000"}]}
+entry={"key":row["key"],"word":row["key"],"asm":"synthetic"}
+assert oracle.LAYOUT["X0"]==0
+packed={**row,"modes":list(oracle.MODES)};del packed["mode"]
+records=check.expand_modes(packed);known={(r["key"],r["mode"],r["case"]):r for r in records}
+for mode in oracle.MODES:
+    assert check.mismatch(expected,bytes(actual),[blob],entry,mode,0,known)==([],{(row["key"],mode,0)})
+    changed=bytearray(actual);changed[0]=2
+    assert check.mismatch(expected,bytes(changed),[blob],entry,mode,0,known)[0]
+    assert check.mismatch(expected,bytes(actual),[b"\x01"+blob[1:]],entry,mode,0,known)[0]
+    assert check.mismatch(expected,expected,[blob],entry,mode,0,known)==([],set())  # XPASS gate consumes unseen keys
+for bad in ([],["all"],[oracle.MODES[0],oracle.MODES[0]]):
+    try: check.expand_modes({**packed,"modes":bad})
+    except ValueError: pass
+    else: raise AssertionError("a wildcard or ambiguous known mode was accepted")
+

@@ -126,6 +126,40 @@ def load_receipts(path):
     return {word:(decode[word][0],*tiers[word]) for word in decode}
 
 
+def expand_modes(item):
+    """Share storage only; each comparison still binds the exact individual mode."""
+    if "modes" not in item:
+        if item.get("mode") not in oracle.MODES: raise ValueError("invalid known mismatch mode")
+        return [item]
+    modes=item["modes"]
+    if ("mode" in item or not isinstance(modes,list) or not modes or
+        any(not isinstance(m,str) or m not in oracle.MODES for m in modes) or len(set(modes))!=len(modes)):
+        raise ValueError("known mismatch needs distinct explicit guest modes")
+    common={k:v for k,v in item.items() if k!="modes"}
+    if not re.fullmatch(r"[0-9a-f]{64}",common.get("input","")) or not common.get("diffs"):
+        raise ValueError("known mismatch needs an exact input and field differences")
+    return [dict(common,mode=m) for m in modes]
+
+def table_records(item):
+    # Fixed allowlisted path: never load arbitrary paths from the manifest.
+    if "table" not in item: return expand_modes(item)
+    if item["table"]!="a7-known-values.tsv" or not item.get("reason") or not item.get("modes"):
+        raise ValueError("unrecognized known value table")
+    rows=[]
+    for line in (oracle.HERE/item["table"]).read_text().splitlines():
+        if line.startswith("#") or not line: continue
+        key,case,input_id,field,expected,actual=line.split("\t")
+        if (not re.fullmatch(r"[a-f0-9]{8}",key) or not re.fullmatch(r"[0-9]+",case)
+            or field not in oracle.LAYOUT.offset or not re.fullmatch(r"[0-9a-f]+",expected)
+            or not re.fullmatch(r"[0-9a-f]+",actual) or expected==actual
+            or len(expected)!=2*oracle.LAYOUT.offset[field][1] or len(actual)!=len(expected)):
+            raise ValueError("malformed exact known observation")
+        rows.extend(expand_modes(dict(key=key,case=int(case),input=input_id,modes=item["modes"],
+            diffs=[dict(field=field,expected=expected,actual=actual)],reason=item["reason"])))
+    if not rows or len(rows)!=len(item["modes"])*item["count"]:
+        raise ValueError("incomplete exact known observation table")
+    return rows
+
 def load_known():
     rows={}
     for line in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines():
@@ -135,9 +169,10 @@ def load_known():
             if line.startswith(("program ","android ")): continue
             raise ValueError("unrecognized failure record")
         item=json.loads(line[5:])
-        key=(item["key"],item["mode"],item["case"])
-        if key in rows: raise ValueError(f"duplicate known mismatch {key}")
-        rows[key]=item
+        for record in table_records(item):
+            key=(record["key"],record["mode"],record["case"])
+            if key in rows: raise ValueError(f"duplicate known mismatch {key}")
+            rows[key]=record
     return rows
 
 

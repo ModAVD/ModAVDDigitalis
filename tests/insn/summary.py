@@ -98,7 +98,18 @@ def main():
         lines.append(f"- {key} ({r.get('feature_name','?')}), {mode}: HWCAP={r.get('hwcap_claim','?')}, cpuinfo={r.get('cpuinfo_claim','?')} — {r.get('error','missing')}")
     if not advertised_missing: lines.append("None observed in the available receipts; see missing-shard failures below.")
     lines.append("## Known wrong results")
-    listed=[s for s in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines() if s and not s.startswith("#")]
+    listed=[]; grouped={}
+    for s in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines():
+        if not s or s.startswith("#"): continue
+        if s.startswith("insn "):
+            item=json.loads(s[5:])
+            if "modes" in item or "table" in item:
+                for r in check.table_records(item):
+                    grouped.setdefault((r["key"],r["mode"],r.get("reason","")),[]).append(r["case"])
+                continue
+        listed.append(s)
+    for (key,mode,reason),cases in sorted(grouped.items()):
+        listed.append(f"{key} / {mode}: {len(cases)} exact fixed-input discrepancy records; {reason}")
     lines.extend(["- "+s for s in listed] or ["None."])
     counts={"supported-pending":0,"decoder-undefined-unverified":0,"not-classified":0}
     pending_rows=[]
