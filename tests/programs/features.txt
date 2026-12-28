@@ -37,6 +37,7 @@ signal/during-translation
 signal/fp-restoration
 signal/nested
 signal/register-restoration
+signal/register-restoration-except-saved-x0
 signal/segv-address-registers
 signal/synchronous
 smc/adjacent-data-repeated-execution

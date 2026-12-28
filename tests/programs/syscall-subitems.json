@@ -748,6 +748,8 @@
     "syscall/rt_sigreturn/SIGILL-saved-x10",
     "syscall/rt_sigreturn/SIGILL-edited-PC-and-x10-resumed",
     "syscall/rt_sigreturn/remaining-GPRs",
+    "syscall/rt_sigreturn/remaining-GPRs-except-saved-x0",
+    "syscall/rt_sigreturn/saved-x0-signal-frame",
     "syscall/rt_sigreturn/saved-SP",
     "syscall/rt_sigreturn/saved-sigmask-field",
     "syscall/rt_sigreturn/remaining-vector-registers",

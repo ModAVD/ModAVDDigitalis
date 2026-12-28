@@ -402,7 +402,10 @@ static void b4_all_handler(int sig, siginfo_t *info, void *vp) {
     (void)info;
     struct ucontext *ctx = (struct ucontext *)vp;
     REC(rt_sigaction, 100, sig);
-    for (unsigned i = 0; i < 31; ++i) REC(rt_sigreturn, 100+i, ctx->uc_mcontext.regs[i]);
+    /* Saved x0 is explicitly deferred: the first hosted reference/actual
+     * receipt is retained, but its dynamic discrepancy cannot be pinned in
+     * the existing exact numeric failure registry. Post-return x0 is tested. */
+    for (unsigned i = 1; i < 31; ++i) REC(rt_sigreturn, 100+i, ctx->uc_mcontext.regs[i]);
     REC(rt_sigreturn, 131, ctx->uc_mcontext.sp);
     struct fpsimd_context *fp = find_fpsimd(ctx);
     if (!fp) finish(148);

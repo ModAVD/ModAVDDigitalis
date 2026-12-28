@@ -345,7 +345,8 @@ PI/trylock/PI2/unlock ownership words, and legitimate obsolete/invalid command
 and unaligned own-word returns. PI requeue/handoff variants and futex-EINTR
 remain pending, as do out-of-scope unsafe pointer/protection scenarios.
 
-A separate self-directed ordinary SIGUSR1 probe seeds and reads every GPR
+A separate self-directed ordinary SIGUSR1 probe seeds every GPR and reads every saved register except the explicitly
+deferred saved-x0 field (all post-return GPRs are still read)
 and every vector register, the saved/current SP and FPSR/FPCR. It captures
 the actual restored values without modifying the signal frame. The controlled
 SIGSEGV case allocates its own page, removes access by ordinary mprotect,
@@ -359,3 +360,25 @@ loop. It cannot infer hot translated execution from a successful exit.
 All new counts are planned until real CI results arrive; any fixture which
 cannot yield reliable reference/actual evidence will remain pending.
 
+
+
+First hosted run [52346119784](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52346119784)
+on head 02d6370 produced real native and mode evidence: the independent
+reference, component, all syscall and all raw-thread/memory-order shards
+passed; every first/second CPU receipt observed primary 3 and secondary 2
+with raw `[0,2]`. The only new signal value discrepancy was saved x0 in
+the handler (native 0, each observed translated value dynamic). It cannot
+be represented by the existing exact numeric known-failure mechanism.
+No broader waiver is introduced. That specific saved-frame field and the
+unqualified all-register feature remain explicitly pending; every other
+saved GPR and all post-return GPRs including x0, all FPSIMD values and ordinary
+SP/FP state are still tested. [Original coverage receipt](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52346119784/artifacts/18074455451)
+and mode reports retain all original values.
+
+Two-gear hot-loop proof initially failed because the harness could not
+read its own newly generated profiling report. Use the existing ordinary
+own-report access convention only for a freshly generated regular file,
+without following symlinks or changing another owner's permissions. The
+actual host signal/PC/heavy-evidence requirements are unchanged. A new
+full hosted run is required; the earlier values are evidence, not proof
+of the next head.

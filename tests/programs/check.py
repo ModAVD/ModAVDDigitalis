@@ -11,6 +11,7 @@ import re
 import resource
 import signal
 import select
+import stat
 import shlex
 import struct
 import subprocess
@@ -465,7 +466,15 @@ def deliver_hot_signal(proc, work, oracle, profile_started):
         path = Path(f"/data/local/tmp/perf-{proc.pid}.map")
         site = oracle["values"]["symbol:b4_hot_begin"]
         while time.monotonic() < until and proc.poll() is None:
-            if path.is_file() and path.stat().st_mtime_ns >= profile_started:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                info = None
+            if (info is not None and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_mtime_ns >= profile_started):
+                # Same private, freshly generated own-PID profiling receipt as
+                # heavy_run. Never follow a symlink or change another owner's file.
+                path.chmod(0o600)
                 for line in path.read_text(errors="replace").splitlines():
                     m = re.search(r"heavy_0x([0-9a-f]+)\+(\d+)$", line)
                     if m and int(m[1], 16) <= site < int(m[1], 16)+int(m[2]):
@@ -541,7 +550,12 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
         proc.wait()
         if hot_profile:
             path = Path(f"/data/local/tmp/perf-{proc.pid}.map")
-            if path.is_file() and path.stat().st_mtime_ns >= profile_started:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                info = None
+            if (info is not None and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_mtime_ns >= profile_started):
                 path.unlink()
         after = time.monotonic_ns()
         oracle["values"].update({"monotonic-after-ns": after,
