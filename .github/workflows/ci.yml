@@ -133,8 +133,25 @@ jobs:
           path: ${{ runner.temp }}/vector-oracle.tar.gz
           if-no-files-found: error
 
-  component:
+  # The whole run takes about an hour. On a pull request it starts only after a
+  # member approves the full-ci environment. Everywhere else this job uses an
+  # environment without reviewers instead of being skipped: a skipped job would
+  # also skip every later job that has no condition of its own, and all-checks
+  # counts skipped as passed.
+  approve-full:
     needs: [scripts, insn-protocol]
+    if: needs.scripts.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 5
+    environment:
+      name: ${{ github.event_name == 'pull_request' && 'full-ci' || 'full-ci-auto' }}
+      deployment: false
+    steps:
+      - run: echo "The full run may start."
+
+  component:
+    needs: [scripts, insn-protocol, approve-full]
     if: needs.scripts.outputs.build == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -1301,7 +1318,7 @@ jobs:
   # The only check the merge queue requires. Matrix job names change with the
   # test lists, and most jobs are skipped when nothing in the component changed.
   all-checks:
-    needs: [scripts, insn-memory-fixture, insn-protocol, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
+    needs: [scripts, insn-memory-fixture, insn-protocol, approve-full, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

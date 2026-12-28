@@ -131,4 +131,324 @@ b3_ill_after:
     mov x0, x10
     ret
     .size b3_trigger_ill, .-b3_trigger_ill
+
+
+
+/* Two independent clone child entry points, each with a private stack. */
+    .balign 16
+    .global spawn_b4_worker0
+    .type spawn_b4_worker0, %function
+spawn_b4_worker0:
+    mov x8, #220
+    svc #0
+    cbnz x0, 7f
+    mov x0, #0
+    bl b4_worker
+    mov x0, #0
+    mov x8, #93
+    svc #0
+    brk #0
+7:
+    ret
+    .size spawn_b4_worker0, .-spawn_b4_worker0
+
+    .balign 16
+    .global spawn_b4_worker1
+    .type spawn_b4_worker1, %function
+spawn_b4_worker1:
+    mov x8, #220
+    svc #0
+    cbnz x0, 8f
+    mov x0, #1
+    bl b4_worker
+    mov x0, #0
+    mov x8, #93
+    svc #0
+    brk #0
+8:
+    ret
+    .size spawn_b4_worker1, .-spawn_b4_worker1
+
+/* Save caller state, set unique ordinary register data and deliver our own
+ * thread SIGUSR1; then capture actual architectural restoration. */
+    .balign 16
+    .global b4_register_probe
+    .type b4_register_probe, %function
+b4_register_probe:
+    sub sp, sp, #272
+    stp x19, x20, [sp, #0]
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp x25, x26, [sp, #48]
+    stp x27, x28, [sp, #64]
+    stp x29, x30, [sp, #80]
+    stp q8, q9, [sp, #96]
+    stp q10, q11, [sp, #128]
+    stp q12, q13, [sp, #160]
+    stp q14, q15, [sp, #192]
+    str x18, [sp, #256]
+    mrs x12, fpcr
+    str x12, [sp, #224]
+    mrs x12, fpsr
+    str x12, [sp, #232]
+    movz x12, #0x40, lsl #16
+    msr fpcr, x12
+    mov x12, #0x10
+    msr fpsr, x12
+    movz x12, #4096
+    fmov d0, x12
+    movz x12, #8192
+    ins v0.d[1], x12
+    movz x12, #4097
+    fmov d1, x12
+    movz x12, #8193
+    ins v1.d[1], x12
+    movz x12, #4098
+    fmov d2, x12
+    movz x12, #8194
+    ins v2.d[1], x12
+    movz x12, #4099
+    fmov d3, x12
+    movz x12, #8195
+    ins v3.d[1], x12
+    movz x12, #4100
+    fmov d4, x12
+    movz x12, #8196
+    ins v4.d[1], x12
+    movz x12, #4101
+    fmov d5, x12
+    movz x12, #8197
+    ins v5.d[1], x12
+    movz x12, #4102
+    fmov d6, x12
+    movz x12, #8198
+    ins v6.d[1], x12
+    movz x12, #4103
+    fmov d7, x12
+    movz x12, #8199
+    ins v7.d[1], x12
+    movz x12, #4104
+    fmov d8, x12
+    movz x12, #8200
+    ins v8.d[1], x12
+    movz x12, #4105
+    fmov d9, x12
+    movz x12, #8201
+    ins v9.d[1], x12
+    movz x12, #4106
+    fmov d10, x12
+    movz x12, #8202
+    ins v10.d[1], x12
+    movz x12, #4107
+    fmov d11, x12
+    movz x12, #8203
+    ins v11.d[1], x12
+    movz x12, #4108
+    fmov d12, x12
+    movz x12, #8204
+    ins v12.d[1], x12
+    movz x12, #4109
+    fmov d13, x12
+    movz x12, #8205
+    ins v13.d[1], x12
+    movz x12, #4110
+    fmov d14, x12
+    movz x12, #8206
+    ins v14.d[1], x12
+    movz x12, #4111
+    fmov d15, x12
+    movz x12, #8207
+    ins v15.d[1], x12
+    movz x12, #4112
+    fmov d16, x12
+    movz x12, #8208
+    ins v16.d[1], x12
+    movz x12, #4113
+    fmov d17, x12
+    movz x12, #8209
+    ins v17.d[1], x12
+    movz x12, #4114
+    fmov d18, x12
+    movz x12, #8210
+    ins v18.d[1], x12
+    movz x12, #4115
+    fmov d19, x12
+    movz x12, #8211
+    ins v19.d[1], x12
+    movz x12, #4116
+    fmov d20, x12
+    movz x12, #8212
+    ins v20.d[1], x12
+    movz x12, #4117
+    fmov d21, x12
+    movz x12, #8213
+    ins v21.d[1], x12
+    movz x12, #4118
+    fmov d22, x12
+    movz x12, #8214
+    ins v22.d[1], x12
+    movz x12, #4119
+    fmov d23, x12
+    movz x12, #8215
+    ins v23.d[1], x12
+    movz x12, #4120
+    fmov d24, x12
+    movz x12, #8216
+    ins v24.d[1], x12
+    movz x12, #4121
+    fmov d25, x12
+    movz x12, #8217
+    ins v25.d[1], x12
+    movz x12, #4122
+    fmov d26, x12
+    movz x12, #8218
+    ins v26.d[1], x12
+    movz x12, #4123
+    fmov d27, x12
+    movz x12, #8219
+    ins v27.d[1], x12
+    movz x12, #4124
+    fmov d28, x12
+    movz x12, #8220
+    ins v28.d[1], x12
+    movz x12, #4125
+    fmov d29, x12
+    movz x12, #8221
+    ins v29.d[1], x12
+    movz x12, #4126
+    fmov d30, x12
+    movz x12, #8222
+    ins v30.d[1], x12
+    movz x12, #4127
+    fmov d31, x12
+    movz x12, #8223
+    ins v31.d[1], x12
+    movz x3, #12291
+    movz x4, #12292
+    movz x5, #12293
+    movz x6, #12294
+    movz x7, #12295
+    movz x9, #12297
+    movz x10, #12298
+    movz x11, #12299
+    movz x12, #12300
+    movz x13, #12301
+    movz x14, #12302
+    movz x15, #12303
+    movz x16, #12304
+    movz x17, #12305
+    movz x18, #12306
+    movz x19, #12307
+    movz x20, #12308
+    movz x21, #12309
+    movz x22, #12310
+    movz x23, #12311
+    movz x24, #12312
+    movz x25, #12313
+    movz x26, #12314
+    movz x27, #12315
+    movz x28, #12316
+    movz x29, #12317
+    movz x30, #12318
+    mov x8, #131
+    svc #0
+    stp x16, x17, [sp, #240]
+    adrp x16, b4_post_gpr
+    add x16, x16, :lo12:b4_post_gpr
+    stp x0, x1, [x16, #0]
+    stp x2, x3, [x16, #16]
+    stp x4, x5, [x16, #32]
+    stp x6, x7, [x16, #48]
+    stp x8, x9, [x16, #64]
+    stp x10, x11, [x16, #80]
+    stp x12, x13, [x16, #96]
+    stp x14, x15, [x16, #112]
+    stp x18, x19, [x16, #144]
+    stp x20, x21, [x16, #160]
+    stp x22, x23, [x16, #176]
+    stp x24, x25, [x16, #192]
+    stp x26, x27, [x16, #208]
+    stp x28, x29, [x16, #224]
+    str x30, [x16, #240]
+    ldp x17, x18, [sp, #240]
+    stp x17, x18, [x16, #128]
+    adrp x16, b4_post_sp
+    add x16, x16, :lo12:b4_post_sp
+    mov x17, sp
+    str x17, [x16]
+    adrp x16, b4_post_vector
+    add x16, x16, :lo12:b4_post_vector
+    stp q0, q1, [x16, #0]
+    stp q2, q3, [x16, #32]
+    stp q4, q5, [x16, #64]
+    stp q6, q7, [x16, #96]
+    stp q8, q9, [x16, #128]
+    stp q10, q11, [x16, #160]
+    stp q12, q13, [x16, #192]
+    stp q14, q15, [x16, #224]
+    stp q16, q17, [x16, #256]
+    stp q18, q19, [x16, #288]
+    stp q20, q21, [x16, #320]
+    stp q22, q23, [x16, #352]
+    stp q24, q25, [x16, #384]
+    stp q26, q27, [x16, #416]
+    stp q28, q29, [x16, #448]
+    stp q30, q31, [x16, #480]
+    adrp x16, b4_post_fpsr
+    add x16, x16, :lo12:b4_post_fpsr
+    mrs x17, fpsr
+    str x17, [x16]
+    adrp x16, b4_post_fpcr
+    add x16, x16, :lo12:b4_post_fpcr
+    mrs x17, fpcr
+    str x17, [x16]
+    ldr x12, [sp, #224]
+    msr fpcr, x12
+    ldr x12, [sp, #232]
+    msr fpsr, x12
+    ldr x18, [sp, #256]
+    ldp q8, q9, [sp, #96]
+    ldp q10, q11, [sp, #128]
+    ldp q12, q13, [sp, #160]
+    ldp q14, q15, [sp, #192]
+    ldp x19, x20, [sp, #0]
+    ldp x21, x22, [sp, #16]
+    ldp x23, x24, [sp, #32]
+    ldp x25, x26, [sp, #48]
+    ldp x27, x28, [sp, #64]
+    ldp x29, x30, [sp, #80]
+    add sp, sp, #272
+    ret
+    .size b4_register_probe, .-b4_register_probe
+
+/* A conventional permission-denial check on the probe's own PROT_NONE page. */
+    .balign 16
+    .global b4_fault_read
+    .type b4_fault_read, %function
+b4_fault_read:
+    movz x10, #0x5432
+    .global b4_fault_site
+b4_fault_site:
+    ldr x0, [x0]
+    ret
+    .size b4_fault_read, .-b4_fault_read
+
+/* A bounded-by-harness ordinary loop; its own signal handler publishes stop.
+ * Only actual PC within this routine and separate profiling evidence are used. */
+    .balign 16
+    .global b4_hot_spin
+    .type b4_hot_spin, %function
+b4_hot_spin:
+    mov x10, #0
+    movz x11, #0x6262
+    .global b4_hot_begin
+b4_hot_begin:
+    add x10, x10, #1
+    ldar w9, [x0]
+    cbz w9, b4_hot_begin
+    .global b4_hot_end
+b4_hot_end:
+    mov x0, x10
+    ret
+    .size b4_hot_spin, .-b4_hot_spin
     .section .note.GNU-stack,"",%progbits
