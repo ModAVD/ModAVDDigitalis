@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """CI-only checks of the Android coverage baseline policy."""
 import unittest
+import base64
+import contextlib
+import io
+import sys
 import json
 from pathlib import Path
 import tempfile
-from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts
+from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts, measurement_error, verify_negative_controls
 from platform_health import (FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors,
                              process_identity, PlatformGuard, ProcessIdentityError, SYSTEM_SERVER_COUNT)
 
@@ -146,14 +150,14 @@ class CoveragePolicy(unittest.TestCase):
                 "shard": "boot", "platform_health": good_health(boot), "gpu_requested": "software", "sdk": metadata, "vectors": [0]*5, "negative_control": "exit 1",
                 "results": [row("boot:android17-x86_64", 1, 1),
                             row("program:arm64-numeric", 17, 17)]}))
-            done, errors = collect_receipts(path, "fixed", declared, None)
+            done, errors, _ = collect_receipts(path, "fixed", declared, None)
             self.assertEqual(done, declared - {"jni:int"})
             self.assertIn("Missing receipt shard: app", errors)
             app = path / "android-fixed-app"
             app.mkdir()
             (app / "receipt.json").write_text(json.dumps({
                 "shard": "app", "platform_health": good_health(app, prior=True), "gpu_requested": "software", "sdk": metadata, "results": [row("jni:int", 91, 92)]}))
-            done, errors = collect_receipts(path, "fixed", declared, None)
+            done, errors, _ = collect_receipts(path, "fixed", declared, None)
             self.assertNotIn("jni:int", done)
             self.assertIn("Value mismatch: jni:int", errors)
 
@@ -288,6 +292,59 @@ class CoveragePolicy(unittest.TestCase):
             self.assertTrue(any("boot ID" in e for e in
                                 health_errors(health, path, require_prior=True)))
 
+    def test_all_key_controls_use_the_real_comparator(self):
+        rows = {"one": {"status": "observed", "expected": 7, "actual": 7},
+                "two": {"status": "observed", "expected": [False, 1], "actual": [False, 1]}}
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            verify_negative_controls(rows, set(rows))
+        self.assertEqual(log.getvalue().splitlines(), ["Value mismatch: one", "Value mismatch: two"])
+        self.assertEqual(measurement_error("one", dict(rows["one"], actual=8), set()), "Value mismatch: one")
+        with self.assertRaises(ValueError):
+            verify_negative_controls(rows, {"one"})
+        with self.assertRaises(ValueError):
+            verify_negative_controls(dict(rows, one=dict(rows["one"], actual=8)), set(rows))
+
+    def test_mock_parser_checks_both_actual_vectors(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import parse_case
+        row = {"entry": "forward:libm:expf", "args": ["float"], "result": "float"}
+        log = ("C_FORWARD\tforward:libm:expf\t0\t1,0,0,\t1,0,0,\n"
+               "C_FORWARD\tforward:libm:expf\t1\t1,bfa00000,c1820000,\t1,bfa00000,c1820001,\n")
+        expected, actual = parse_case(log, row)
+        self.assertNotEqual(expected, actual)
+        self.assertEqual(actual[-1][-1], 0xc1820001)
+        with self.assertRaises(ValueError):
+            parse_case(log.splitlines()[0], row)
+
+    def test_resolve_checks_nonzero_and_actual_module(self):
+        from upstream import resolve
+        key = "resolve:libm:powf"
+        raw = f"C_RESOLVE\t{key}\t1234\tlibm.so\n"
+        self.assertEqual(resolve.parse(raw)[key], resolve.expected(key))
+        self.assertNotEqual(resolve.parse(raw.replace("1234", "0"))[key], resolve.expected(key))
+        self.assertNotEqual(resolve.parse(raw.replace("libm.so", "libc.so"))[key], resolve.expected(key))
+        with self.assertRaises(ValueError):
+            resolve.parse(raw + raw)
+
+    def test_upstream_requires_actual_case_and_value(self):
+        from upstream import check
+        complete = b'<testsuites><testsuite><testcase name="F" classname="S" status="run" result="completed"/></testsuite></testsuites>'
+        self.assertEqual(check.parse_xml(complete, "S.F"), {"case": "S.F", "gtest": "passed"})
+        for bad in (complete.replace(b'result="completed"', b'result="skipped"'),
+                    complete.replace(b'name="F"', b'name="Other"'),
+                    complete.replace(b'/>', b'><failure/></testcase>')):
+            with self.assertRaises(ValueError):
+                check.parse_xml(bad, "S.F")
+        def encode(data):
+            return base64.b64encode(data.encode()).decode()
+        raw = ("INSTRUMENTATION_RESULT: case=testReturnInt\n"
+               f"INSTRUMENTATION_RESULT: cases64={encode(json.dumps(['testReturnInt']))}\n"
+               f"INSTRUMENTATION_RESULT: assertions64={encode(json.dumps([{'expected': 42, 'actual': 41}]))}\n"
+               f"INSTRUMENTATION_RESULT: maps64={encode('/libberberis_arm64.so /libberberis_jni_tests.so')}\n"
+               "INSTRUMENTATION_CODE: -1\n")
+        self.assertEqual(check.parse_jni(raw, "testReturnInt", ["testReturnInt"])["values"], [41])
+        self.assertNotEqual(check.parse_jni(raw, "testReturnInt", ["testReturnInt"])["values"], check.JNI_VALUES["testReturnInt"])
     def test_row_parser_separates_named_entries(self):
         self.assertEqual(rows('{"first", DoBadTrampoline, nullptr},\n'
                               '{"second",\n WrapAs<void (*)(int, float)>},', "fixture"),

@@ -284,7 +284,17 @@ def same_value(left, right):
 def collect_receipts(directory, image, declared, corrupt):
     results, errors, sdk, failed_platform = {}, [], {}, set()
     boot_keys = {"boot:android17-x86_64", "program:arm64-numeric"}
-    assignments = {"boot": boot_keys, "app": declared - boot_keys}
+    sys.path.insert(0, str(HERE / "mock"))
+    from forwarding import receipts as mock_receipts, selected as mock_selected
+    mock_keys = mock_selected() & declared
+    from upstream import check as upstream_check, resolve as resolve_check
+    upstream_keys = set(upstream_check.ENTRIES.values()) & declared
+    resolve_keys = resolve_check.selected() & declared
+    assignments = {"boot": boot_keys, "app": declared - boot_keys - mock_keys - upstream_keys - resolve_keys}
+    if resolve_keys:
+        assignments["upstream-resolve"] = resolve_keys
+    assignments.update({f"upstream-{suite}": {key} for suite, key in upstream_check.ENTRIES.items()
+                        if key in upstream_keys})
     for shard, expected_keys in assignments.items():
         path = directory / f"android-{image}-{shard}" / "receipt.json"
         if not path.is_file():
@@ -294,13 +304,40 @@ def collect_receipts(directory, image, declared, corrupt):
         if receipt.get("shard") != shard:
             errors.append(f"Wrong shard identity: {path}")
             continue
-        environment = health_errors(receipt.get("platform_health"), path.parent, require_prior=shard == "app")
+        environment = health_errors(receipt.get("platform_health"), path.parent, require_prior=shard != "boot")
         if environment:
             failed_platform.update(expected_keys)
             errors.extend(f"{shard}: environment failure: {error}" for error in environment)
         else:
             print(f"{shard}: stable platform: {receipt['platform_health']['start']}")
             print(f"{shard}: {receipt['platform_health']['feature_lines']}")
+        if shard.startswith("upstream-"):
+            setup = receipt.get("bridge_setup", {})
+            if setup.get("status") != "observed" or not same_value(setup.get("expected"), setup.get("actual")):
+                failed_platform.update(expected_keys)
+                errors.append(f"{shard}: actual default bridge setup did not verify")
+            suite = shard.removeprefix("upstream-")
+            try:
+                stored = receipt.get("results", [])
+                if suite == "resolve":
+                    actual = resolve_check.parse((path.parent / "resolve-values.txt").read_text())
+                    if len(stored) != len(resolve_keys):
+                        raise ValueError("Incomplete symbol resolution receipt")
+                    for row in stored:
+                        key = row["entry"]
+                        if (key not in resolve_keys or not same_value(row.get("expected"), resolve_check.expected(key))
+                                or not same_value(row.get("actual"), actual.get(key))):
+                            raise ValueError(f"Raw symbol resolution differs from receipt: {key}")
+                else:
+                    manifest = json.loads((path.parent / "upstream-manifest.json").read_text())
+                    actual = upstream_check.read_rows(path.parent, manifest, suite)
+                    expected = upstream_check.expected_rows(manifest, suite)
+                    if (len(stored) != 1 or not same_value(stored[0].get("expected"), expected)
+                            or not same_value(stored[0].get("actual"), actual)):
+                        raise ValueError("Actual raw per-case receipts differ from summary")
+            except (ValueError, KeyError, OSError) as exc:
+                failed_platform.update(expected_keys)
+                errors.append(f"{shard}: missing/invalid upstream raw results: {exc}")
         expected_gpu = "software"
         if receipt.get("gpu_requested") != expected_gpu:
             errors.append(f"Unexpected requested graphics mode for {shard}: {receipt.get('gpu_requested')}")
@@ -330,27 +367,67 @@ def collect_receipts(directory, image, declared, corrupt):
         if shard == "boot":
             if len(receipt.get("vectors", [])) != 5 or not receipt.get("negative_control"):
                 errors.append("Missing actual arithmetic vectors/negative control")
-    if len(sdk) == 2:
-        for field in ("image", "image_revision", "emulator_revision"):
-            if sdk["boot"].get(field) != sdk["app"].get(field):
-                errors.append(f"SDK revisions differ across shards: {field}")
+    if mock_keys:
+        try:
+            rows = mock_receipts(directory / "android-mock-forwarding")
+            for row in rows:
+                key = row["entry"]
+                if key not in mock_keys or key in results:
+                    errors.append(f"Duplicate/unassigned mock result: {key}")
+                    continue
+                if key == corrupt:
+                    row["actual"] = {"deliberately_corrupted": True}
+                results[key] = row
+            for key in sorted(mock_keys - results.keys()):
+                errors.append(f"Missing mock receipt: {key}")
+        except (ValueError, KeyError, OSError) as exc:
+            errors.append(f"Missing/invalid Android forwarding results: {exc}")
+    if "boot" in sdk:
+        for shard, identity in sdk.items():
+            for field in ("image", "image_revision", "emulator_revision"):
+                if sdk["boot"].get(field) != identity.get(field):
+                    errors.append(f"SDK revisions differ across shards: {shard}/{field}")
     if corrupt and corrupt not in results:
         raise ValueError(f"Unknown negative-control entry: {corrupt}")
     done = set()
     for entry, row in sorted(results.items()):
-        status = row["status"]
-        if entry in failed_platform:
-            errors.append(f"Unverified: {entry}: environment failure; {status}: {row.get('diagnostic', '')}")
-        elif status != "observed":
-            errors.append(f"Unverified: {entry}: test target/fixture failure (platform stable): {status}: {row.get('diagnostic','')}")
-        elif same_value(row["actual"], row["expected"]):
+        error = measurement_error(entry, row, failed_platform)
+        if error is None:
             done.add(entry)
             print(f"Matched value: {entry}")
         else:
-            errors.append(f"Value mismatch: {entry}")
-            print(f"Expected: {json.dumps(row['expected'], ensure_ascii=True)}", file=sys.stderr)
-            print(f"Actual:   {json.dumps(row['actual'], ensure_ascii=True)}", file=sys.stderr)
-    return done, errors
+            errors.append(error)
+            if error == f"Value mismatch: {entry}":
+                print(f"Expected: {json.dumps(row['expected'], ensure_ascii=True)}", file=sys.stderr)
+                print(f"Actual:   {json.dumps(row['actual'], ensure_ascii=True)}", file=sys.stderr)
+    return done, errors, results
+
+
+def measurement_error(entry, row, failed_platform):
+    status = row["status"]
+    if entry in failed_platform:
+        return f"Unverified: {entry}: environment failure; {status}: {row.get('diagnostic', '')}"
+    if status != "observed":
+        return f"Unverified: {entry}: test target/fixture failure (platform stable): {status}: {row.get('diagnostic','')}"
+    if not same_value(row["actual"], row["expected"]):
+        return f"Value mismatch: {entry}"
+    return None
+
+
+def verify_negative_controls(results, declared):
+    # Reuse the identical production comparator, one deliberate wrong value
+    # per measured key. Parsing multi-thousand raw receipts once is essential
+    # to keep the independent all-key controls within the hosted time budget.
+    if results.keys() != declared:
+        raise ValueError("Missing or undeclared result in negative-control set")
+    for entry, row in sorted(results.items()):
+        if measurement_error(entry, row, set()) is not None:
+            raise ValueError(f"Unverified real result cannot be a negative control: {entry}")
+        corrupt = dict(row, actual={"deliberately_corrupted": True})
+        expected = f"Value mismatch: {entry}"
+        if measurement_error(entry, corrupt, set()) != expected:
+            raise ValueError(f"Corrupted result escaped the value comparator: {entry}")
+        print(expected)
 
 
 
@@ -363,6 +440,7 @@ def main():
     parser.add_argument("--receipts", type=Path)
     parser.add_argument("--image-mode", choices=("fixed", "latest"))
     parser.add_argument("--corrupt-entry")
+    parser.add_argument("--all-negative-controls", action="store_true")
     parser.add_argument("--table", type=Path)
     parser.add_argument("--base")
     args = parser.parse_args()
@@ -380,7 +458,7 @@ def main():
     required = names(args.inventory.read_text(), "build inventory")
     pending = names((HERE / "not-yet-tested.txt").read_text(), "pending")
     declared = names((HERE / "checked.txt").read_text(), "checked")
-    done, measurement_errors = collect_receipts(args.receipts, args.image_mode, declared, args.corrupt_entry)
+    done, measurement_errors, results = collect_receipts(args.receipts, args.image_mode, declared, args.corrupt_entry)
     for error in measurement_errors: print(error, file=sys.stderr)
     scenarios = names((HERE / "device-scenarios.txt").read_text(), "device scenarios")
     before_pending, before_checked, before_scenarios, before_retired = base_sets(args.base)
@@ -417,6 +495,8 @@ def main():
             print(f"{title}: {item}", file=sys.stderr)
     if measurement_errors or any(diff for _, diff in errors):
         raise SystemExit(1)
+    if args.all_negative_controls:
+        verify_negative_controls(results, declared)
 
 
 if __name__ == "__main__":

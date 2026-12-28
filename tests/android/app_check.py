@@ -17,6 +17,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from platform_health import PlatformGuard, ProcessIdentityError
+from upstream import check as upstream_check, resolve as resolve_check
 REPO = HERE.parents[1]
 PACKAGE = "org.modavd.digitalis.testapp"
 REMOTE = "/data/local/tmp/digitalis-system-ci"
@@ -65,7 +66,9 @@ def extract(component, dest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--component", type=Path, required=True)
-    parser.add_argument("--apk", type=Path, required=True)
+    parser.add_argument("--apk", type=Path)
+    parser.add_argument("--upstream-suite", choices=(*upstream_check.ENTRIES, "resolve"))
+    parser.add_argument("--upstream-artifacts", type=Path)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     serial = os.environ["ANDROID_SERIAL"]
@@ -84,14 +87,30 @@ def main():
     }
     app_expected = {"abi": "arm64-v8a", "marker": "ready:108",
                     "bridge_mapped": True, "stock_mapped": False, "native_mapped": True}
-    all_expected = {"bridge:zygote-pr-hash": bridge_expected, "app:apk-arm64": app_expected}
-    all_expected.update({f"jni:{key}": val for key, val in JNIVALS.items()})
+    if args.upstream_suite:
+        if not args.upstream_artifacts:
+            raise ValueError("Upstream shard requires verified test artifacts")
+        manifest, _ = upstream_check.checked_artifacts(args.upstream_artifacts, args.upstream_suite)
+        if args.upstream_suite == "resolve":
+            all_expected = {key: resolve_check.expected(key) for key in sorted(resolve_check.selected())}
+        else:
+            key = upstream_check.ENTRIES[args.upstream_suite]
+            all_expected = {key: upstream_check.expected_rows(manifest, args.upstream_suite)}
+        shard = f"upstream-{args.upstream_suite}"
+    else:
+        if not args.apk:
+            raise ValueError("App shard requires the ARM64 APK fixture")
+        all_expected = {"bridge:zygote-pr-hash": bridge_expected, "app:apk-arm64": app_expected}
+        all_expected.update({f"jni:{key}": val for key, val in JNIVALS.items()})
+        shard = "app"
     results = {key: {"entry": key, "expected": expected, "actual": None, "status": "not-reached"}
                for key, expected in all_expected.items()}
-    report = {"shard": "app", "gpu_requested": os.environ["ANDROID_TEST_GPU_MODE"],
+    report = {"shard": shard, "gpu_requested": os.environ["ANDROID_TEST_GPU_MODE"],
               "sdk": json.loads(os.environ["ANDROID_TEST_SDK_JSON"]),
               "results": list(results.values())}
-
+    if args.upstream_suite:
+        report["bridge_setup"] = {"entry": "bridge:zygote-pr-hash", "expected": bridge_expected,
+                                  "actual": None, "status": "not-reached"}
     guard = PlatformGuard(serial, out)
     report["platform_health"] = guard.report
 
@@ -275,7 +294,7 @@ def main():
 
 
     def measure(entry, call):
-        row = results[entry]
+        row = report["bridge_setup"] if args.upstream_suite and entry == "bridge:zygote-pr-hash" else results[entry]
         row.update(status="running")
         save()
         try:
@@ -346,14 +365,40 @@ def main():
             raise ValueError(f"Android restarted services during JNI test: {before} -> {after}")
         return base64.b64decode(values[0], validate=True).decode("utf-8")
 
+    def stable_program_platform():
+        # After adb unroot, the ordinary shell can still verify the main
+        # process tree and property; the root-only bridge maps were checked
+        # before switching to shell and the per-boot guard cannot reset.
+        identity = guard.snapshot()
+        if (prop("ro.dalvik.vm.native.bridge") != "libberberis_arm64.so"
+                or identity != guard.report["start"]):
+            raise ValueError("Platform/installed bridge changed during NDK program tests")
+        return identity
+
     try:
         if measure("bridge:zygote-pr-hash", check_bridge):
             diagnostics("before-app")
-            # Even if activity launch fails, try every independent instrumentation
-            # invocation. Each is a fresh app process, and records its own crash.
-            measure("app:apk-arm64", start_app)
-            for name in JNIVALS:
-                measure(f"jni:{name}", lambda name=name: jni_case(name))
+            if args.upstream_suite == "resolve":
+                try:
+                    actual = upstream_check.run_resolve(args.upstream_artifacts, out, adb, stable_program_platform)
+                    for key, row in results.items():
+                        row.update(actual=actual.get(key), status="observed" if key in actual else "error")
+                except (ValueError, OSError, sp.SubprocessError) as error:
+                    for row in results.values():
+                        row.update(status="error", diagnostic=str(error))
+                    diagnostics("resolve-failed")
+                save()
+            elif args.upstream_suite:
+                measure(upstream_check.ENTRIES[args.upstream_suite], lambda: upstream_check.run(
+                    args.upstream_artifacts, out, args.upstream_suite, adb,
+                    stable_program_platform if args.upstream_suite == "ndk" else stable_service,
+                    diagnostics))
+            else:
+                # Even if activity launch fails, try every independent instrumentation
+                # invocation. Each is a fresh app process, and records its own crash.
+                measure("app:apk-arm64", start_app)
+                for name in JNIVALS:
+                    measure(f"jni:{name}", lambda name=name: jni_case(name))
         else:
             # Never treat values produced via the stock bridge as Digitalis results.
             for key, row in results.items():

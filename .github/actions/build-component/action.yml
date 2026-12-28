@@ -47,6 +47,10 @@ runs:
       run: |
         set -euo pipefail
         python3 -I -B scripts/component.py apply "$DIGITALIS_WORK/aosp"
+    - name: Generate the Android scalar forwarding host mocks in the test-only tree
+      if: inputs.host-runner == 'true'
+      shell: bash
+      run: python3 -I -B tests/android/mock/forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-forward-manifest.json"
     - name: Add the Linux test-runner target to the same Soong invocation
       if: inputs.host-runner == 'true'
       shell: bash

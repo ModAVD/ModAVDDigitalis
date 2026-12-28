@@ -55,6 +55,8 @@ gpu=software
 if [[ "$ANDROID_SHARD" == app ]]; then
   cp "$RUNNER_TEMP/android-apk/"{probe.apk,app-elf.txt,apk-badging.txt} "$out/"
   extra=(-writable-system)
+elif [[ "$ANDROID_SHARD" == upstream-* ]]; then
+  extra=(-writable-system)
 fi
 export ANDROID_TEST_GPU_MODE="$gpu"
 printf "%s\n" "$gpu" >"$out/gpu-mode.txt"
@@ -70,6 +72,10 @@ zips=("$RUNNER_TEMP"/component/modavd-digitalis-*.zip)
 if [[ "$ANDROID_SHARD" == app ]]; then
   python3 -I tests/android/app_check.py --component "${zips[0]}" --apk "$out/probe.apk" \
     --report "$out/receipt.json"
+  exit
+elif [[ "$ANDROID_SHARD" == upstream-* ]]; then
+  python3 -I tests/android/app_check.py --component "${zips[0]}" --upstream-suite "${ANDROID_SHARD#upstream-}" \
+    --upstream-artifacts "$RUNNER_TEMP/android-upstream" --report "$out/receipt.json"
   exit
 fi
 [[ "$ANDROID_SHARD" == boot ]]

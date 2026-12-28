@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+package org.junit;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+@Retention(RetentionPolicy.RUNTIME)
+public @interface Test {}
