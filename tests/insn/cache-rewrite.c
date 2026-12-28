@@ -28,11 +28,14 @@ static uint32_t lo(unsigned n){return 0x52800000 | ((n&65535)<<5);}
 static uint32_t hi(unsigned n){return 0x72a00000 | ((n&65535)<<5);}
 static void *rewrite(void *arg) {
     struct buf *b=arg;
+    fputs("cache-rewrite worker: enter\n",stderr);fflush(stderr);
     if(mprotect(b->base,b->len,PROT_READ|PROT_WRITE)) return (void*)1;
     b->target[0]=lo(0x2703);
     if(b->target[1]!=0xd503201f) b->target[1]=hi(0x4422);
     flush(b->target,b->target+3);
-    return (void*)(intptr_t)(mprotect(b->base,b->len,PROT_READ|PROT_EXEC)!=0);
+    int failed=mprotect(b->base,b->len,PROT_READ|PROT_EXEC)!=0;
+    fputs("cache-rewrite worker: return\n",stderr);fflush(stderr);
+    return (void*)(intptr_t)failed;
 }
 int main(int argc,char **argv) {
     int first=0,last=3;
@@ -73,7 +76,10 @@ int main(int argc,char **argv) {
         void *err=NULL;
         if(idx==2) {
             pthread_t t;
-            if(pthread_create(&t,NULL,rewrite,b) || pthread_join(t,&err)) return 6;
+            if(pthread_create(&t,NULL,rewrite,b)) return 6;
+            fputs("cache-rewrite parent: created\n",stderr);fflush(stderr);
+            if(pthread_join(t,&err)) return 6;
+            fputs("cache-rewrite parent: joined\n",stderr);fflush(stderr);
             asm volatile("isb":::"memory");
         } else err=rewrite(b);
         if(err) return 7;

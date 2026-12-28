@@ -376,6 +376,17 @@ def main():
                     problem=owner.known_answer(entry, raw, oracle.LAYOUT)
                     if not problem and hasattr(owner,"input_answer"):
                         problem=owner.input_answer(entry,raw,blobs,oracle.LAYOUT)
+                    if problem and digitalis and entry.get("form") in ("umax-imm","umin-imm","rmif"):
+                        # Both physical/reference and Digitalis samples remain
+                        # independently checked. Retain the full synthetic
+                        # scalar observations instead of just 'first case 0'.
+                        ref=a.reference/"answers"/(key+".z")
+                        expected=zlib.decompress(ref.read_bytes())
+                        if owner.input_answer(entry,expected,blobs,oracle.LAYOUT):
+                            raise ProbeError("independent scalar result disagrees with the model")
+                        details,_=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"],compact=True)
+                        row["scalar_differences"]=details
+                        row["source"]=json.loads((a.reference/"answers"/(key+".json")).read_text())["source"]
                     if problem: raise ProbeError(problem)
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
