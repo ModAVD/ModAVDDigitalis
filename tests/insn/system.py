@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: Apache-2.0
+"""EL0 SIMD crypto, writable system state and hint descriptors."""
+from dataclasses import dataclass
+import random
+
+CATEGORIES = ("crypto-aes-poly", "crypto-sha-sm", "sys-state-hints")
+AES = set("aese aesd aesmc aesimc pmull pmull2".split())
+HASH = set("""sha1c sha1m sha1p sha1h sha1su0 sha1su1
+    sha256h sha256h2 sha256su0 sha256su1 sha512h sha512h2 sha512su0 sha512su1
+    eor3 bcax rax1 xar sm3ss1 sm3tt1a sm3tt1b sm3tt2a sm3tt2b sm3partw1 sm3partw2
+    sm4e sm4ekey""".split())
+HINTS = {"nop", "yield", "bti", "sev", "sevl"}
+SYS = {0xd51b4200:"nzcv", 0xd51b4400:"fpcr", 0xd51b4420:"fpsr", 0xd51bd040:"tpidr_el0"}
+SYS.update({w | (1 << 21): name for w, name in list(SYS.items())})
+EDGE = (0, (1 << 128)-1, 1, 1 << 127, 0x80000000000000000000000000000001,
+        int.from_bytes(bytes(range(16)), "little"), 0xaaaaaaaa55555555aaaaaaaa55555555)
+CAT_AES, CAT_HASH, CAT_SYS = CATEGORIES
+KAT_WORD = "4e284820"  # AESE V0.16B,V1.16B.
+# FIPS 197, example sequential keys, plaintext 001122..eeff.
+KEYS = {128: """
+000102030405060708090a0b0c0d0e0f d6aa74fdd2af72fadaa678f1d6ab76fe
+b692cf0b643dbdf1be9bc5006830b3fe b6ff744ed2c2c9bf6c590cbf0469bf41
+47f7f7bc95353e03f96c32bcfd058dfd 3caaa3e8a99f9deb50f3af57adf622aa
+5e390f7df7a69296a7553dc10aa31f6b 14f9701ae35fe28c440adf4d4ea9c026
+47438735a41c65b9e016baf4aebf7ad2 549932d1f08557681093ed9cbe2c974e
+13111d7fe3944a17f307a78b4d2b30c5""",
+256: """
+000102030405060708090a0b0c0d0e0f 101112131415161718191a1b1c1d1e1f
+a573c29fa176c498a97fce93a572c09c 1651a8cd0244beda1a5da4c10640bade
+ae87dff00ff11b68a68ed5fb03fc1567 6de1f1486fa54f9275f8eb5373b8518d
+c656827fc9a799176f294cec6cd5598b 3de23a75524775e727bf9eb45407cf39
+0bdc905fc27b0948ad5245a4c1871c2f 45f5a66017b2d387300d4d33640a820a
+7ccff71cbeb4fe5413e6bbf0d261a7df f01afafee7a82979d7a5644ab3afe640
+2541fe719bf500258813bbd55a721c0a 4e5a6699a9f24fe07e572baacdf8cdea
+24fc79ccbf0979e9371ac23c6d68de36"""}
+EXPECTED = {128:"69c4e0d86a7b0430d8cdb78070b4c55a",256:"8ea2b7ca516745bfeafc49904b496089"}
+
+@dataclass(frozen=True)
+class Form:
+    name: str
+    category: str
+
+def inventory(rows):
+    out = {}
+    for word, mnemonic in rows.items():
+        n = int(word, 16)
+        # Only the Advanced SIMD encodings. SVE has different operands/state.
+        if mnemonic in AES and n >> 24 in (0x0e, 0x4e):
+            out[word] = Form(mnemonic, CAT_AES)
+        elif mnemonic in HASH and n >> 24 in (0x5e, 0xce):
+            out[word] = Form(mnemonic, CAT_HASH)
+        elif mnemonic in HINTS or (mnemonic in ("mrs", "msr") and n & ~31 in SYS):
+            out[word] = Form(mnemonic, CAT_SYS)
+    original = set(out)
+    for n in SYS:
+        for rt in (0, 30, 31):
+            word = f"{n | rt:08x}"
+            out[word] = Form("mrs" if n & (1 << 21) else "msr", CAT_SYS)
+    out.setdefault(KAT_WORD, Form("aese", CAT_AES))
+    return out, original
+
+def kat_chain(bits):
+    # First AESE emitted by harness; use raw opcodes regardless of assembler defaults.
+    rounds = len(KEYS[bits].split()) - 1
+    lines = []
+    for r in range(1, rounds):
+        lines += [".inst 0x4e286800", f".inst 0x{0x4e284800 | ((r+1) << 5):08x}"]
+    return lines + [f"eor v0.16b,v0.16b,v{rounds+1}.16b"]
+
+def entries(subset, cat):
+    for word in sorted(subset, key=lambda x:(x not in ("d503201f", KAT_WORD, "5e024020"),x)):
+        f = subset[word]
+        yield word, word, False
+        n = int(word, 16)
+        if f.name == "msr":
+            reg = SYS[n & ~31]
+            if reg == "fpcr":
+                yield word+"-round-now",word,["frinti d30,d31", "mrs x26,fpcr"]
+            else:
+                yield word+"-readback",word,[f"mrs x26,{reg}"]
+    if cat == CAT_AES:
+        for bits in KEYS:
+            yield f"{KAT_WORD}-kat-{bits}", KAT_WORD, kat_chain(bits)
+
+def setup(word):
+    # Seed process-specific TLS before the harness reloads the full input state.
+    n=int(word,16)
+    return ["mov x0,#0x519", "msr tpidr_el0,x0"] if SYS.get(n & ~31)=="tpidr_el0" else []
+
+def operand_regs(n,name):
+    if name in AES:
+        shifts = (0,5) if name.startswith("aes") else (5,16)
+    elif name in ("eor3","bcax","sm3ss1"):
+        shifts = (5,16,10)
+    elif name in ("sha1h","sha1su1","sha256su0","sha512su0","sm4e"):
+        shifts = (0,5)
+    else:
+        shifts = (0,5,16)
+    return tuple(dict.fromkeys((n >> s)&31 for s in shifts))
+
+def seeds(entry, seed, stack, weekly, symbols, layout):
+    n=int(entry["word"],16)
+    name=entry["form"]
+    tag=entry["key"]
+    def put(buf,name,value):
+        off,size=layout.offset[name]
+        buf[off:off+size]=value.to_bytes(size,"little")
+    kat="-kat-" in tag
+    vectors = name in AES | HASH
+    rounds=(len(EDGE)**2 if vectors else 16) + (16 if weekly else 2)
+    if kat: rounds=1
+    result=[]
+    for i in range(rounds):
+        fixed = i < (len(EDGE)**2 if vectors else 16)
+        rng=random.Random((0xb10c if fixed else seed) ^ n ^ (i << 35))
+        buf=bytearray(rng.randbytes(layout.size))
+        put(buf,"padding",0)
+        put(buf,"SP",stack)
+        put(buf,"NZCV",(i%16)<<28)
+        put(buf,"FPCR",(i%4)<<22)
+        put(buf,"FPSR",(i & 31) | ((i & 1)<<27))
+        if fixed and vectors:
+            a,b=divmod(i,len(EDGE))
+            for ix,r in enumerate(operand_regs(n,name)):
+                idx=(a,b,a+b,a+2*b)[ix] % len(EDGE)
+                put(buf,f"V{r}",EDGE[idx])
+        if name=="msr" and n & 31 != 31:
+            reg=SYS[n & ~31]
+            masks={"nzcv":0xf0000000,"fpcr":0x03c00000,"fpsr":0x0800009f,"tpidr_el0":(1<<64)-1}
+            src = ((15-i%16)<<28 if reg=="nzcv" else ((i+1)%16)<<22 if reg=="fpcr" else rng.getrandbits(64))
+            put(buf,f"X{n&31}",src & masks[reg])
+        if "-round-now" in tag:
+            put(buf,"V31", 0x3ff8000000000000 if (i//4)%2==0 else 0xbff8000000000000)
+        if kat:
+            bits=int(tag.rsplit("-",1)[1])
+            put(buf,"V0",int.from_bytes(bytes.fromhex("00112233445566778899aabbccddeeff"),"little"))
+            for j,key in enumerate(KEYS[bits].split(),1):
+                put(buf,f"V{j}",int.from_bytes(bytes.fromhex(key),"little"))
+        result.append(bytes(buf))
+    return result
+
+def known_answer(entry, raw, layout):
+    if "-kat-" not in entry["key"]:
+        return None
+    bits=int(entry["key"].rsplit("-",1)[1])
+    pos,size=layout.offset["V0"]
+    actual=raw[pos:pos+size].hex()
+    if actual != EXPECTED[bits]:
+        return f"AES-{bits} FIPS 197: expected {EXPECTED[bits]}, got {actual}"
+    return None
+
+
+def negative_field(entry):
+    if entry["form"] in AES | HASH:
+        return f"V{int(entry['word'],16)&31}"
+    return "NZCV"

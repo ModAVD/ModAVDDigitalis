@@ -236,6 +236,10 @@ def main():
                 t=time.monotonic()
                 raw=worker.ask(entry["index"],blobs)
                 timings["measure"]=time.monotonic()-t
+                owner=oracle.OWNERS[meta["category"]]
+                if hasattr(owner,"known_answer"):
+                    problem=owner.known_answer(entry, raw, oracle.LAYOUT)
+                    if problem: raise ProbeError(problem)
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
                 if profile and row["expected_tier"]=="heavy":
@@ -250,9 +254,10 @@ def main():
                     expected=zlib.decompress(ref)
                     if a.negative=="wrong-value":
                         if raw!=expected: raise ProbeError("negative control precondition failed")
-                        flip=bytearray(expected);flip[0]^=1
+                        target=owner.negative_field(entry) if hasattr(owner,"negative_field") else "X0"
+                        flip=bytearray(expected);flip[oracle.LAYOUT[target]]^=1
                         if mismatch(bytes(flip),raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"])[0]:
-                            print("negative control: wrong X0 rejected",file=sys.stderr)
+                            print(f"negative control: wrong {target} rejected",file=sys.stderr)
                             raise SystemExit(1)
                         raise ProbeError("corrupted result unexpectedly passed")
                     wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"])

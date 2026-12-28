@@ -71,3 +71,5 @@ PR Checks also build a separate Linux guest-program runner. Batched integer prob
 ## Android translation checks
 
 Checks boots a disposable Android 17 x86_64 emulator and runs a static ARM64 program with the component built in the same workflow. It compares the computed value and checks the library mapped in the live process. This does not certify the system-wide bridge, APKs, or games. See the [Android tests](tests/android/README.md) to run or extend it.
+
+PRs also compare SIMD crypto and EL0 system-register values; see the [shard names and reproduction instructions](tests/insn/README.md#crypto-and-el0-state).

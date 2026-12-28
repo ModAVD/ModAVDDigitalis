@@ -41,7 +41,9 @@ jobs:
           persist-credentials: false
       - name: Read the instruction category registry
         id: insn-categories
-        run: echo "categories=$(python3 -I -B tests/insn/descriptors.py)" >> "$GITHUB_OUTPUT"
+        run: |
+          categories=$(python3 -I -B tests/insn/descriptors.py)
+          echo "categories=$categories" >> "$GITHUB_OUTPUT"
       - name: Test the release scripts
         run: python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Check Android coverage baseline rules
@@ -268,7 +270,7 @@ jobs:
               --only "$key" --negative wrong-value 2> negative.log; then
             exit 1
           fi
-          grep -F 'negative control: wrong X0 rejected' negative.log
+          grep -E 'negative control: wrong (X[0-9]+|V[0-9]+|NZCV) rejected' negative.log
       - name: Demonstrate missing heavy evidence is rejected
         if: matrix.category == 'add-sub' && matrix.mode == 'two-gear'
         run: |

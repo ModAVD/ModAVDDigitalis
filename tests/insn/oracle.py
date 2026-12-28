@@ -183,6 +183,8 @@ def source(entries,heavy_only=frozenset()):
         out.append(f"add x28,x30,#{start}")
         for off in range(0,LAYOUT.size-start,32):
             out += [f"ldp q0,q1,[x28,#{off}]",f"stp q0,q1,[x29,#{off}]"]
+        for owner in set(OWNERS.values()):
+            if hasattr(owner, "setup"): out.extend(owner.setup(word))
         for name in ("NZCV","FPSR","FPCR"):
             out += [f"ldr x0,[x30,#{LAYOUT[name]}]",f"msr {name.lower()},x0"]
         out += [f"ldr x0,[x30,#{LAYOUT['SP']}]","mov sp,x0"]
