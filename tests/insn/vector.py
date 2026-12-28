@@ -13,6 +13,13 @@ SHARDS = 12
 CATEGORIES = tuple(f"vector-{i:02d}" for i in range(SHARDS))
 CRYPTO = {"aesd", "aese", "aesimc", "aesmc", "pmull", "pmull2"}
 VEC_BYTES = {0x0e, 0x2e, 0x4e, 0x6e, 0x0f, 0x2f, 0x4f, 0x6f}
+# Advanced SIMD scalar *integer* instructions also read/write V registers.
+# The FP lane owns scalar floating point/conversions; crypto is a later batch.
+SCALAR_BYTES = {0x5e, 0x7e, 0x5f, 0x7f}
+SCALAR_INT = set("""
+    abs addp mov shl sqabs sqdmlal sqdmlsl sqdmulh sqdmull sqrdmlah sqrdmlsh
+    sqshrn sqshrun sshl sshr uqrshl uqrshrn uqshl ushl
+""".split())
 WORD_MASK = (1 << 32) - 1
 BITS = {"b": 8, "h": 16, "s": 32, "d": 64, "q": 128}
 # These accumulator, merging and partial-write forms have three input values,
@@ -43,7 +50,8 @@ def shard(n):
 
 
 def in_scope(n, mnemonic):
-    return n >> 24 in VEC_BYTES and mnemonic not in CRYPTO
+    return ((n >> 24 in VEC_BYTES and mnemonic not in CRYPTO) or
+            (n >> 24 in SCALAR_BYTES and mnemonic in SCALAR_INT))
 
 
 def inventory(rows):
