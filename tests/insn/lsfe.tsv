@@ -1,0 +1,24 @@
+# LLVM BaseAtomicFPLoad: exact encoding mnemonic (private scalar operand)
+3c200365 ldbfadd
+3c2543ec ldbfmax
+3c706229 ldbfmaxnml
+3ca242ba ldbfmaxa
+3cb90083 ldbfadda
+3cbd4247 ldbfmaxa
+3cf901d9 ldbfaddal
+7c3062c2 ldfmaxnm
+7c3251ed ldfmin
+7c3e6369 ldfmaxnm
+7c794005 ldfmaxl
+7c7a61b2 ldfmaxnml
+7c7b6302 ldfmaxnml
+bc24531f ldfmin
+bc250397 ldfadd
+bc627176 ldfminnml
+bc64622a ldfmaxnml
+bcf242c6 ldfmaxal
+bcf742f8 ldfmaxal
+fc317371 ldfminnm
+fc3a62e7 ldfmaxnm
+fc7c73b1 ldfminnml
+fcae0229 ldfadda

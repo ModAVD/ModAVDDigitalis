@@ -144,6 +144,44 @@ static int mte_frame(unsigned long idx,char *line,size_t cap) {
     if(pos<0 || (size_t)pos>=cap) return -1;
     return pos+snprintf(line+pos,cap-pos," runs=%d\n",supported);
 }
+/* FEAT_LSFE atomics: exact values from a private scalar and unchanged
+ * boundaries, entirely within this process. No MMIO or shared mappings. */
+static int lsfe_frame(unsigned long idx,char *line,size_t cap) {
+    unsigned code=operations[idx], width=(code>>15)&3, func=(code>>12)&7;
+    unsigned src=(code>>5)&31,dst=code&31,bytes=width<2?2:width==2?4:8;
+    static const uint64_t bits[4][3]={{0x3f80,0x4000,0x4040},{0x3c00,0x4000,0x4200},
+        {0x3f800000,0x40000000,0x40400000},{0x3ff0000000000000ULL,0x4000000000000000ULL,0x4008000000000000ULL}};
+    unsigned hw=(getauxval(29)>>2)&1; int support=-1;
+    int pos=snprintf(line,cap,"hwcap=%u cpuinfo=%d",hw,arm_feature("lsfe"));
+    for(unsigned i=0;i<2;i++) {
+        uint64_t initial=bits[width][i], target=bits[width][1-i];
+        operand=target;
+        memset(arena,0xa5,sizeof(arena)); memcpy((void*)base_value,&initial,bytes);
+        if(!once(idx)) return -1;
+        uintptr_t pc=(uintptr_t)sites[idx];
+        int runs=got.sig==SIGTRAP && got.pc==pc+4,ill=got.sig==SIGILL && got.pc==pc;
+        if(runs==ill || (support!=-1 && runs!=support)) return -1;
+        support=runs;
+        uint64_t expect=!runs?initial:func==0?bits[width][2]:(func&1)?bits[width][0]:bits[width][1];
+        uint64_t actual=0,dest=0; memcpy(&actual,(void*)base_value,bytes);
+        memcpy(&dest,&got.fp.vregs[dst],bytes);
+        int ok=got.code==1 && got.addr==got.pc && got.sp==(base_regs[idx]==31?base_value:initial_sp) &&
+               got.flags==0xa0000000 && got.fpsimd && got.fp.fpcr==(1u<<22) && got.fp.fpsr==(1u<<27);
+        for(unsigned j=0;j<31;j++) ok &= got.regs[j]==(j==base_regs[idx]?base_value:0x3100+j);
+        for(unsigned j=0;j<32;j++) {
+            unsigned char v[16];memset(v,j+1,16);
+            if(j==src){memset(v,0,16);memcpy(v,&target,bytes);}
+            if(runs && j==dst){memset(v,0,16);memcpy(v,&initial,bytes);}
+            ok &= !memcmp(&got.fp.vregs[j],v,16);
+        }
+        for(unsigned j=0;j<sizeof(arena);j++) if(j<32768 || j>=32768+bytes) ok &= arena[j]==0xa5;
+        ok &= actual==expect;
+        if(pos<0 || (size_t)pos>=cap) return -1;
+        pos+=snprintf(line+pos,cap-pos," %016" PRIx64 ":%016" PRIx64 ":%d",actual,dest,ok);
+    }
+    if(pos<0 || (size_t)pos>=cap) return -1;
+    return pos+snprintf(line+pos,cap-pos," runs=%d\n",support);
+}
 static int sme_frame(unsigned long idx,char *line,size_t cap) {
     static const char *names[]={"sme_i16i64","sme_f64f64","sme_i8i32","sme_f16f32","sme_b16f32","sme_f32f32"};
     unsigned bit=operations[idx]-0x400;
@@ -235,7 +273,7 @@ int main(int argc,char **argv) {
     if(write(1,"W",1)!=1 || read(0,&go,1)!=1 || go!='g') return 3;
     char line[2048];
     if(operations[idx]) {
-        int n=operations[idx]>=0x400?sme_frame(idx,line,sizeof(line)):operations[idx]>=0x300?mte_frame(idx,line,sizeof(line)):cssc_frame(idx,line,sizeof(line));
+        int n=operations[idx]&(1u<<31)?lsfe_frame(idx,line,sizeof(line)):operations[idx]>=0x400?sme_frame(idx,line,sizeof(line)):operations[idx]>=0x300?mte_frame(idx,line,sizeof(line)):cssc_frame(idx,line,sizeof(line));
         if(n<=0 || (size_t)n>=sizeof(line)) return 4;
         uint32_t len=(uint32_t)n;
         if(write(1,&len,sizeof(len))!=sizeof(len) || write(1,line,len)!=n) return 3;

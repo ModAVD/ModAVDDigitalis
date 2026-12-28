@@ -173,3 +173,9 @@ does not implement that optional family; two independent precise
 unadvertised SIGILLs are labelled reference-unsupported, never as native
 support or a value pass. The coverage table names each reference source
 and the actual guest HWCAP and ARM cpuinfo claims where observed.
+
+The scalar FEAT_LSFE rows use only an aligned scalar in a private arena.
+Both operand orders must return the old scalar bits and leave the exact
+new add/min/max value in memory; both outer guards and the rest of the
+signal frame are checked. Finite, exactly representable inputs distinguish
+the operation families without assuming unimplemented NaN payload rules.

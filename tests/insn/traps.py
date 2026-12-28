@@ -31,7 +31,9 @@ def build(args,entries,meta):
         sme=meta["trap_forms"][word].startswith("sme-ref-")
         mte=meta["trap_forms"][word].startswith("mte-")
         asm+=[".balign 16",f".global site_{i}",f"site_{i}:",f".inst 0x{word}"]
-        if cssc or sme or mte: asm.append("brk #0")  # success witness one instruction later
+        lsfe=meta["trap_forms"][word].startswith("lsfe-")
+        if lsfe: memory[word]=((int(word,16)>>5)&31,-1,"lsfe")
+        if cssc or sme or mte or lsfe: asm.append("brk #0")  # success witness one instruction later
         asm += [
               # Falling through a supposed trap is itself a failure. Never RET
               # through the deliberately seeded X30 or dispatch another opcode.
@@ -52,6 +54,9 @@ def build(args,entries,meta):
             asm += [f"b regs_{i}",f"nonstr_{i}:"]
         asm += [f"movi v{r}.16b,#{r+1}" for r in range(32)]
         if sme: asm.append(f"regs_{i}:")
+        if lsfe:
+            n=int(word,16); fpr=("h","h","s","d")[n>>30]+str((n>>16)&31)
+            asm += ["adrp x0,operand",f"ldr {fpr},[x0,:lo12:operand]"]
         asm += [f"mov x{r},#{0x3100+r}" for r in range(31)]
         if cssc or mte:
             asm += ["adrp x1,operand","ldr x1,[x1,:lo12:operand]"]
@@ -71,6 +76,7 @@ def build(args,entries,meta):
         n=int(word,16); f=meta["trap_forms"][word]
         code=(((n>>10)&63) | (((n>>31)&1)<<8)) if f.startswith("cssc-") else (
             0x400+sme_bits[f.removeprefix("sme-ref-")] if f.startswith("sme-ref-") else 0)
+        if f.startswith("lsfe-"): code = 0x80000000 | ((n>>30)<<15) | (((n>>12)&7)<<12) | (((n>>16)&31)<<5) | (n&31)
         if f.startswith("mte-"): code=0x300+("mte-subp","mte-subps","mte-irg","mte-gmi").index(f)
         asm.append(f".word {code}")
     for label,field in (("base_regs",0),("index_regs",1)):
@@ -127,6 +133,36 @@ def mte_result(row,line,mode,folder,key,native,digitalis):
     row.update(status="passed" if runs else "undefined-confirmed" if digitalis else "native-unsupported",
                source=source,reference_supported=digitalis and not runs,mte_values=vals,
                hwcap_mte=parts[0],cpuinfo_mte=parts[1],case_count=4)
+
+def lsfe_result(row,line,mode,folder,key,native,digitalis):
+    import struct
+    m=re.fullmatch(r"hwcap=([01]) cpuinfo=(-1|0|1) ([0-9a-f]{16}):([0-9a-f]{16}):1 ([0-9a-f]{16}):([0-9a-f]{16}):1 runs=([01])",line)
+    if not m: raise ValueError("invalid scalar atomic result, precise frame or memory guard: "+line)
+    hw,cpu=int(m[1]),int(m[2]); runs=m[7]=="1"
+    row.update(hwcap_claim=hw,cpuinfo_claim=cpu,feature_name="lsfe")
+    if not runs and (hw or cpu==1):
+        row["advertised_missing"]=True; raise ValueError("advertised LSFE operation faulted")
+    n=int(row["word"],16); width=n>>30; src=(n>>16)&31; dst=n&31; sz=(2,2,4,8)[width]
+    def fp(v):
+        data=struct.pack(("<f","<e","<f","<d")[width],float(v))
+        return int.from_bytes(data[2:] if width==0 else data,"little")
+    mnemonic=row["form"]
+    for ix,(old,operand) in enumerate(((1,2),(2,1))):
+        result=old+operand if "add" in mnemonic else max(old,operand) if "max" in mnemonic else min(old,operand)
+        dest=fp(old) if runs else fp(operand) if dst==src else int.from_bytes(bytes([dst+1])*sz,"little")
+        if (int(m[3+2*ix],16),int(m[4+2*ix],16))!=(fp(result) if runs else fp(old),dest):
+            raise ValueError(f"{mnemonic}: memory or old scalar differs at pair {ix}: {line}")
+    src="native"; p=folder/(key+".json"); ref_supported=False
+    if mode=="qemu":
+        prior=native.get(key,{})
+        if prior.get("status") not in ("passed","native-unsupported"): raise ValueError("missing native LSFE result")
+        prior_runs=prior["status"]=="passed"
+        src="native+qemu" if prior_runs and runs else "native" if prior_runs else "qemu" if runs else "native+qemu-undefined"
+        p.write_text(json.dumps({"source":src,"executes":bool(prior_runs or runs)}))
+    if digitalis:
+        rr=json.loads(p.read_text());src=rr["source"];ref_supported=rr["executes"] and not runs
+    row.update(status="passed" if runs else "undefined-confirmed" if digitalis else "native-unsupported" if mode=="native" else "reference-unsupported",
+               source=src,reference_supported=ref_supported,case_count=2)
 
 def sme_result(row,line,mode,folder,key,native,digitalis):
     # This tests the absence of the exact feature, not the numerical ZA result
@@ -239,6 +275,9 @@ def run(args,meta,receipts):
                 line=check.strict_read(worker.proc.stdout.fileno(),size,10).decode("ascii").strip()
                 row["frame"]=line
                 if profile: row["tier_after"]=worker.require(entry["pc"],wanted)
+                if entry["form"].startswith("lsfe-"):
+                    lsfe_result(row,line,mode,answer_dir,k,native,digitalis)
+                    continue
                 if entry["form"].startswith("mte-"):
                     mte_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue

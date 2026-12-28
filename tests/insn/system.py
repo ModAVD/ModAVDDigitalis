@@ -100,6 +100,13 @@ def inventory(rows):
         if rows.get(w)!=m or int(rn)!=((n>>5)&31) or int(rm)>=31:
             raise ValueError(f"unreviewed SME memory word {w} {m}")
         out[w]=Form("sme-ref-"+cap,CAT_TRAP)
+    for line in Path(__file__).with_name("lsfe.tsv").read_text().splitlines():
+        if not line or line.startswith("#"): continue
+        w,m=line.split(); n=int(w,16)
+        # LLVM BaseAtomicFPLoad, explicit subset from the accepted corpus.
+        if rows.get(w)!=m or n&0x3f208c00!=0x3c200000 or (n>>12)&7 not in (0,4,5,6,7):
+            raise ValueError(f"unreviewed scalar atomic word: {w} {m}")
+        out[w]=Form("lsfe-"+m,CAT_TRAP)
     original = set(out)
     # Pinned QEMU 11.1.4 target/arm/tcg/a64.decode:
     # sf:10:11010110:00000:opcode:00001:00000. Only 6/7/8 of
