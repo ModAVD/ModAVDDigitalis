@@ -247,6 +247,11 @@ def edges_for(role):
     return integer_edges(role.width) if role.integral else fp_edges(role.width)
 
 
+def tail_inputs(seed, weekly):
+    """How many trailing inputs depend on the requested seed. The others never change."""
+    return 10 if weekly else 2 if seed != 54017 else 0
+
+
 def seeds(entry, seed, stack, weekly, symbols, layout):
     n = int(entry["word"], 16)
     form = form_for(n)
@@ -322,8 +327,8 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
                         b = bytearray(cases[-1]); b[off:off+r.width//8] = val.to_bytes(r.width//8, "little")
                         cases[-1] = bytes(b)
     # The reviewed PR examples remain present in weekly/replay runs. A separate
-    # tail explores the requested seed; a new numerical discrepancy is still red.
-    for s, count in ((54017,2),(seed,10 if weekly else 2 if seed != 54017 else 0)):
+    # tail explores the requested seed; check.py judges it apart from the fixed inputs.
+    for s, count in ((54017,2),(seed,tail_inputs(seed, weekly))):
         rng = random.Random((s << 32) ^ n)
         for _ in range(count):
             add(rng.randrange(32), rng.randrange(16), rng.getrandbits(32)&all_sticky, (), rng)

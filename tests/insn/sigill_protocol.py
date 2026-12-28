@@ -10,6 +10,7 @@ EXIT=128+signal.SIGILL
 class GuestFault(OSError):
     def __init__(self, number, address):
         self.number,self.address=number,address
+        self.sample=0  # which formal input raised it; earlier ones returned values
         super().__init__(f"guest signal={number}, fault PC=0x{address:x}")
 
 

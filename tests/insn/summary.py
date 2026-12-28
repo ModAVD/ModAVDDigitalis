@@ -151,6 +151,9 @@ def main():
                  if e["status"]=="known-failure")
     if fp_wrong:
         lines.extend(["", f"Numerically wrong formal FP inputs: {fp_wrong}; of these, exactly matched known wrong results: {fp_known}. These are not value passes."])
+    fp_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values())
+    if fp_random:
+        lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. A test fails on them only when it gets registers wrong that the list never shows for it."])
     observed = {}
     for modes in by_key.values():
         for mode, entry in modes.items():

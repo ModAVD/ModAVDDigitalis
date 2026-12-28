@@ -4,6 +4,7 @@ import mmap
 from pathlib import Path
 import struct
 import tempfile
+from sigill_protocol import GuestFault
 
 MAGIC = 0x4650545241434531
 MAX_SLOTS = 128
@@ -38,7 +39,11 @@ class Mailbox:
             struct.pack_into("<5Q", self.mem, offset+16, 1, 0, 1, 0, 0)
             struct.pack_into("<Q", self.mem, 16, index)
             try:
-                result.extend(worker.ask(index, [blob]))
+                try:
+                    result.extend(worker.ask(index, [blob]))
+                except GuestFault as fault:
+                    fault.sample = len(paths)
+                    raise
                 _, _, la, lb, ha, hb, interp = SLOT.unpack_from(self.mem, offset)
             finally:
                 struct.pack_into("<Q", self.mem, 16, DISARM)

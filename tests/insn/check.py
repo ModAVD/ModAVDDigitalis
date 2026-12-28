@@ -291,10 +291,23 @@ def main():
                     wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"],compact=bool(observer))
                     seen.update(accepted)
                     if frozen:
-                        verdict=frozen.observe(key,wrong,row["executed_paths"])
-                        if wrong:
-                            row["wrong_value_inputs"]=len(wrong)
-                            if verdict!="known-failure": row["first_unregistered_mismatch"]=wrong[0]
+                        # Fixed inputs are compared exactly with the reviewed list. Inputs from
+                        # another seed cannot be listed in advance: they are counted apart, and
+                        # are red only when this test gets registers wrong that it never did.
+                        paths=row["executed_paths"]
+                        limit=len(blobs)-oracle.OWNERS[meta["category"]].tail_inputs(meta["seed"],meta["weekly"])
+                        extra=[w for w in wrong if w["case"]>=limit]
+                        wrong=[w for w in wrong if w["case"]<limit]
+                        verdict=frozen.observe(key,wrong,paths)
+                        reviewed=frozen.reviewed_fields(key)
+                        novel=[w for w in extra if frozenset(d["field"] for d in w["diffs"]) not in reviewed]
+                        if extra: row["random_wrong_inputs"]=len(extra)
+                        if novel: verdict="failed"
+                        if wrong: row["wrong_value_inputs"]=len(wrong)
+                        if verdict=="failed":
+                            first=frozen.first_new(key,wrong,paths) or (novel or wrong)[0]
+                            row["first_unregistered_mismatch"]=first
+                            print("first unregistered mismatch: "+json.dumps(first),file=sys.stderr)
                         row["status"]="known-failure" if verdict=="passed" and accepted else verdict
                     else:
                         row["status"]="failed" if wrong else "known-failure" if accepted else "passed"
@@ -356,7 +369,10 @@ def main():
                     row["guest_fault_stage"]=stage
                 genuine=precise or (not needs_witness and code==-signal.SIGILL)
                 row["signal"]=-signal.SIGILL if genuine else None if code==-signal.SIGILL else code
-                if digitalis and genuine and stage=="formal":
+                if digitalis and genuine and stage=="formal" and getattr(exc,"sample",0):
+                    row["guest_fault_input"]=exc.sample
+                    row["error"]=f"guest SIGILL only at input {exc.sample}; earlier inputs returned values"
+                elif digitalis and genuine and stage=="formal":
                     answer=observed_failures.reference_source(a.reference/"answers",key)
                     if answer is not None:
                         row["status"]=sigill_protocol.verdict(known_sigill,key,a.mode,answer)

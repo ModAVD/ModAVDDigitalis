@@ -73,6 +73,23 @@ class Registry:
         self.rows[key]=(digest,self.intern("patterns",compact))
         return "known-failure" if previous==(digest,groups) else "failed"
 
+    def reviewed_fields(self,key):
+        """Which sets of registers this test is already known to get wrong."""
+        previous=self.old.get(key)
+        return {frozenset(d[0] for d in diffs) for _,diffs,_ in previous[1]} if previous else set()
+
+    def first_new(self,key,wrong,paths):
+        """The first discrepancy that is not a reviewed one, for the error report."""
+        reviewed={}
+        for tier,diffs,cases in (self.old.get(key) or (None,()))[1]:
+            for part in cases.split(","):
+                first,_,last=part.partition("-")
+                for case in range(int(first),int(last or first)+1): reviewed[case]=(tier,diffs)
+        for sample in wrong:
+            diffs=tuple(sorted((d["field"],d["expected"],d["actual"]) for d in sample["diffs"]))
+            if reviewed.get(sample["case"])!=(paths[sample["case"]],diffs): return sample
+        return None
+
     def write(self,path):
         # One dictionary or entry per line: compact on disk but reviewable as text.
         spec={"schema":1,"category":self.category,"mode":self.mode}

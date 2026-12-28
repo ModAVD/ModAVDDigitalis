@@ -87,6 +87,18 @@ with tempfile.TemporaryDirectory() as tmp:
     assert reviewed.observe(sample["key"],[dict(sample,input="aa"*32)],"Hh")=="failed"
     assert reviewed.observe(sample["key"],[dict(sample,diffs=[dict(sample["diffs"][0],actual="01")])],"Hh")=="failed"
     assert reviewed.observe(sample["key"],[],"Hh")=="unexpected-pass"
+    assert reviewed.reviewed_fields(sample["key"])=={frozenset(["FPSR"])}
+    assert reviewed.reviewed_fields("1e222820")==set()
+    fresh=dict(sample,case=0)
+    assert reviewed.first_new(sample["key"],[sample],"Hh") is None
+    assert reviewed.first_new(sample["key"],[sample,fresh],"Hh") is fresh  # not the reviewed neighbor
+
+# Only the seed-dependent tail may differ between a PR run and a weekly run.
+sweep={"key":"1e224820","word":"1e224820","chain":False}
+fixed=fp.seeds(sweep,54017,0x500000,False,{},oracle.LAYOUT)
+for weekly,seed in ((False,54017),(False,7),(True,7)):
+    one=fp.seeds(sweep,seed,0x500000,weekly,{},oracle.LAYOUT)
+    assert len(one)-fp.tail_inputs(seed,weekly)==len(fixed) and one[:len(fixed)]==fixed
 
 
 # Both cold value reads and warm-byte reads must recognize the guest's own SIGILL
