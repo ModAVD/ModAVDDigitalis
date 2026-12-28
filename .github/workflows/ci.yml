@@ -184,7 +184,8 @@ jobs:
         with: {name: arm64-host-runner, path: artifacts}
       - name: Make batched probes and obtain native records
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BEFORE: ${{ github.event.before }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
           EVENT: ${{ github.event_name }}
           REQUESTED_SEED: ${{ inputs.insn_seed }}
           CATEGORY: ${{ matrix.category }}
@@ -198,8 +199,17 @@ jobs:
             seed="$REQUESTED_SEED"
           fi
           echo "ARM64 seed: $seed"
+          # A PR checkout is GitHub's merge commit: its first parent is the main it
+          # would really merge into. The event's base.sha stays at the main the PR
+          # was opened on, which may not have this list yet.
+          BASE="$BEFORE"
+          if [[ "$EVENT" = pull_request ]]; then
+            test "$(git rev-parse --verify 'HEAD^2')" = "$PR_HEAD"
+            BASE=$(git rev-parse --verify 'HEAD^1')
+          fi
           if [[ "$EVENT" = pull_request || "$EVENT" = push ]]; then
             [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] || exit 2
+            echo "Baseline commit: $BASE"
             git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
           else
             cp tests/insn/not-yet-tested.txt "$RUNNER_TEMP/base.txt"
