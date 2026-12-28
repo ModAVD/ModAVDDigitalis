@@ -78,7 +78,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0056-lite-redundant-pcrel`](0056-lite-redundant-pcrel.patch) | `ADR` 或 `ADRP` 算出的地址已在目标寄存器里时，轻量翻译器省去重复写入。 | The lite translator skips redundant writes when the destination already holds the address computed by `ADR` or `ADRP`. |
 | [`0057-lite-adjacent-qpair-forward`](0057-lite-adjacent-qpair-forward.patch) | 成对加载两个 128 位向量后立即按原顺序存储时，轻量翻译器可直接复用宿主寄存器里的值。 | When a pair of 128-bit vectors is loaded and immediately stored in the same order, the lite translator can reuse the values in host registers. |
 | [`0060-residence-byte-store-correctness`](0060-residence-byte-store-correctness.patch) | 进出生成的代码时，只写一个字节的 `residence` 标志，避免覆盖相邻的线程状态。 | Writes just one byte for the `residence` flag when entering or leaving generated code, preserving adjacent thread state. |
-| [`0103-indexed-base`](0103-indexed-base.patch) | 基址加索引访问内存时，优化翻译器可检查一次基址，后续访问复用检查结果。检查失败后仍清除地址标签。 | For indexed memory accesses, the optimizing translator can check the base once and reuse the bound. Mask the address if the check has failed. |
+| [`0103-indexed-base`](0103-indexed-base.patch) | 优化翻译器可在多次索引访问间复用基址检查。检查失败或短循环末尾的基址下一轮就要重载时，仍清除完整地址的标签。 | Reuse a base check across indexed accesses. Mask the effective address after a failed check or at the tail of a short loop that reloads the pointer. |
 
 ## 启动、翻译和优化 / Startup, translation and optimization
 
