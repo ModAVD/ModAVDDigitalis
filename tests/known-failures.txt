@@ -8,4 +8,4 @@
 # case numbers, actual execution tiers, field names, expected bytes and actual bytes.
 # A changed/fixed/missing mismatch is red; candidate artifacts are not approvals.
 insn-registry insn/known-fp/
-insn {"table":"a7-known-traps.tsv","count":261,"modes":["interpret-only","lite-translate-or-interpret","two-gear"],"reason":"Guest signal class/code diverges; complete fixed PC, SP, address, GPR, V, NZCV and FP frame retained. Repeated in CI 52199288442 and 52203824447, independently referenced on ARM and QEMU 11.1.4."}
+insn {"table":"a7-known-traps.tsv","count":371,"modes":["interpret-only","lite-translate-or-interpret","two-gear"],"reason":"Guest signal class/code diverges; complete fixed PC, SP, address, GPR, V, NZCV and FP frame retained. Canonical traps reproduced in CI 52199288442/52203824447; 110 reserved one-source forms reproduced in 52203824447/52250665066. Both independent ARM and QEMU 11.1.4 reference frames must match."}
