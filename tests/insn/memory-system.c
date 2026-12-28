@@ -60,7 +60,14 @@ enum { NTHREAD=4, NITER=4096, NOPS=NTHREAD*NITER };
 static _Alignas(64) uint64_t shared;
 static uint64_t seen[NTHREAD][NITER], ids[NTHREAD];
 static pthread_barrier_t launch;
-static int swap;
+static int swap, values_only;
+/* Supplementary value capture only: release publishes all finished writes
+   before main reads them with acquire. It is not a pthread_join result.
+   Separate named cases keep the original join/lifecycle assertions intact. */
+static _Atomic unsigned worker_finished[NTHREAD], writer_finished;
+static void wait_finished(_Atomic unsigned *done) {
+    while(!atomic_load_explicit(done,memory_order_acquire)) sched_yield();
+}
 
 static void *worker(void *data) {
     uint64_t id=*(const uint64_t*)data;
@@ -77,10 +84,12 @@ static void *worker(void *data) {
         seen[id][i]=old;
     }
     fprintf(stderr,"contention worker %llu finished\n",(unsigned long long)id);
+    if(values_only) atomic_store_explicit(&worker_finished[id],1,memory_order_release);
     return NULL;
 }
-static int contention(int use_swap) {
+static int contention(int use_swap,int independently_capture) {
     swap=use_swap;
+    values_only=independently_capture;
     pthread_t ts[NTHREAD];
     if(pthread_barrier_init(&launch,NULL,NTHREAD)) return 7;
     for(unsigned i=0;i<NTHREAD;i++){
@@ -88,7 +97,12 @@ static int contention(int use_swap) {
         if(pthread_create(&ts[i],NULL,worker,&ids[i])) return 8;
         fprintf(stderr,"contention thread %u created\n",i);
     }
-    for(unsigned i=0;i<NTHREAD;i++){void *v; if(pthread_join(ts[i],&v)||v) return 9;}
+    if(values_only) {
+        for(unsigned i=0;i<NTHREAD;i++) wait_finished(&worker_finished[i]);
+        fputs("supplementary value capture: all four release/acquire completion flags observed\n",stderr);
+    } else {
+        for(unsigned i=0;i<NTHREAD;i++){void *v; if(pthread_join(ts[i],&v)||v) return 9;}
+    }
     /* Every value occurs once in an admissible linearization. Merely seeing
        the right sum/XOR is not sufficient to catch a duplicated old value. */
     unsigned char used[NOPS+1]={0};
@@ -122,9 +136,11 @@ static void *send_epochs(void *unused) {
         __asm__ volatile("dmb ishst":::"memory");
         atomic_store_explicit(&published,n,memory_order_relaxed);
     }
+    if(values_only) atomic_store_explicit(&writer_finished,1,memory_order_release);
     return NULL;
 }
-static int ordering(void) {
+static int ordering(int independently_capture) {
+    values_only=independently_capture;
     pthread_t writer;
     if(pthread_create(&writer,NULL,send_epochs,NULL)) return 26;
     fprintf(stderr,"ordering writer created\n");
@@ -137,7 +153,10 @@ static int ordering(void) {
         atomic_store_explicit(&acknowledged,n,memory_order_relaxed);
         if(n==1 || n==HANDOFFS) fprintf(stderr,"ordering acknowledged %u\n",n);
     }
-    if(pthread_join(writer,NULL)) return 27;
+    if(values_only) {
+        wait_finished(&writer_finished);
+        fputs("supplementary ordering capture: writer completion flag observed\n",stderr);
+    } else if(pthread_join(writer,NULL)) return 27;
     printf("handoffs=%d ordering_errors=%u\n",HANDOFFS,wrong);
     return wrong ? 28:0;
 }
@@ -238,9 +257,12 @@ int main(int argc,char **argv){
     if(!strcmp(argv[1],"fault-ld")) return fault("load");
     if(!strcmp(argv[1],"fault-st")) return fault("store");
     if(!strcmp(argv[1],"fault-cross")) return fault("load-cross");
-    if(!strcmp(argv[1],"threads-add")) return contention(0);
-    if(!strcmp(argv[1],"threads-swap")) return contention(1);
-    if(!strcmp(argv[1],"ordering")) return ordering();
+    if(!strcmp(argv[1],"threads-add")) return contention(0,0);
+    if(!strcmp(argv[1],"threads-swap")) return contention(1,0);
+    if(!strcmp(argv[1],"ordering")) return ordering(0);
+    if(!strcmp(argv[1],"threads-add-values")) return contention(0,1);
+    if(!strcmp(argv[1],"threads-swap-values")) return contention(1,1);
+    if(!strcmp(argv[1],"ordering-values")) return ordering(1);
     if(!strcmp(argv[1],"exclusive")) return exclusive();
     if(!strcmp(argv[1],"mte")) return tagmem();
     return 2;

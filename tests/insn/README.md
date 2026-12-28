@@ -137,7 +137,12 @@ its architecturally required adjacent prologue/main/epilogue group. The
 destination overlaps below the source to specify forward copying; a snapshot
 of the original source bytes supplies a separate value check. For every input,
 the harness checks all bytes, end pointers, zero remaining count, flags, and
-guards. Only the implementation's valid algorithm selector (PSTATE.C) is
+guards. On a native CPU lacking Linux HWCAP2_MOPS, an actual SIGILL at the
+first verified prerequisite P in a main/epilogue fixture proves only that the
+native reference cannot execute the group. The ELF raw prerequisite word, PC,
+guest fault and real HWCAP2 are recorded. QEMU must independently return the
+complete group values and satisfy all state checks before being used as the
+single reference; this is never a target SIGILL or a dual-reference comparison. Only the implementation's valid algorithm selector (PSTATE.C) is
 normalized for cross-CPU comparisons; its original A/B choice is recorded.
 The two SETG corpus words stay pending until allocation tags are compared on
 a tagged mapping, and the R31 copy is reported as an operand constraint.
@@ -167,8 +172,21 @@ successful scenario is checked against deliberately corrupted measured data.
 A missing MTE HWCAP is explicitly unavailable, **not** a successful tagged
 memory run. The ordinary MTE instruction probes on a normal mapping cover a
 different condition. The same static Linux executable is used everywhere.
+`threads-add-values`, `threads-swap-values` and `ordering-values` independently
+capture the same 16,384 operations or 4,096 handoffs after observing each
+worker's release/acquire completion flag. They check the complete histories
+or error count and the same negative controls. These are supplementary
+value-only observations in `memory-supplementary-values.tsv`, **not** pthread
+lifecycle success. The original cases still require successful joins, full
+values and negative controls; their timeout remains a failure.
 These process-level scenarios do not assert which execution tier was installed;
 per-word JIT installation evidence is captured by the instruction probes.
+If a memory instruction returns bytes but the newest mapped range is the wrong
+tier, both gates are recorded separately and the row still fails; the bytes
+are compared rather than discarded. Each single-target mem-index input also
+uses the existing CI-only mailbox to witness actual heavy/lite region entry
+and exact-PC interpretation. Missing, ambiguous or wrong executed paths stay
+red and appear with the independent numerical status in memory-index-tiers.tsv.
 
 On Linux, use the reference and host-runner artifacts described above.
 For example, from a native `mem-lse` artifact and its unpacked QEMU/host

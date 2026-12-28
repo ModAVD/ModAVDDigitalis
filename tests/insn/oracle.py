@@ -262,6 +262,22 @@ def source(entries,heavy_only=frozenset(),literal_pattern=None,signal_receipt=Fa
     return "\n".join(out)+"\n"
 
 
+def mops_prerequisites(entry,asm):
+    chain=entry["chain"]
+    if not isinstance(chain,dict) or not chain.get("mops"):
+        return []
+    leading=chain.get("leading",[])
+    words={int(m[1],16):m[2] for m in re.finditer(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+",asm,re.M)}
+    sites=[]
+    for i,op in enumerate(leading):
+        match=re.fullmatch(r"\.inst 0x([0-9a-f]{8})",op)
+        pc=entry["pc"]-4*(len(leading)-i)
+        if not match or words.get(pc)!=match[1]:
+            raise ValueError(f"{entry['key']}: prerequisite raw word/PC absent from actual ELF")
+        sites.append({"pc":pc,"word":match[1]})
+    return sites
+
+
 def build(args):
     rows=read_corpus(args.corpus)
     selected,original,pending=inventory_check(rows,args.base_list)
@@ -298,18 +314,22 @@ def build(args):
         syms=subprocess.check_output(["nm","-n",elf],text=True)
         addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(data_arena|safe_stack|probe_\d+|hot_\d+|end_\d+)$",syms,re.M)}
         pcs=[addr for name,addr in addresses.items() if name.startswith("probe_")]
-        asm=subprocess.check_output(["objdump","-d","--start-address="+str(min(pcs)-4),
+        asm=subprocess.check_output(["objdump","-d","--start-address="+str(min(pcs)-16),
                                      "--stop-address="+str(max(pcs)+8),elf],text=True)
         decoded={int(m[1]):(m[2],m[3].strip()) for m in re.finditer(
               r"^\s*[0-9a-f]+ <probe_(\d+)>:\n\s*[0-9a-f]+:\s+([0-9a-f]{8})\s+([^\n]+)",asm,re.M)}
         if len(decoded)!=len(chunk) or any(decoded[ix][0]!=w for ix,(_,w,_) in enumerate(chunk)):
             raise ValueError(f"probe site missing or raw word changed: {elf}")
         dis={ix:value[1] for ix,value in decoded.items()}
-        manifest["chunks"].append({"elf":elf.name,"stack":addresses["safe_stack"],
-            "symbols":{"data_arena":addresses["data_arena"],"safe_stack":addresses["safe_stack"]},"entries":[
+        entry_records=[
             {"key":k,"word":w,"chain":c,"pc":addresses[f"probe_{ix}"],"hot_pc":addresses.get(f"hot_{ix}",addresses[f"probe_{ix}"]),"end_pc":addresses[f"end_{ix}"],"asm":dis[ix],
              "index":ix,"form":selected[w].name,"original":w in original}
-            for ix,(k,w,c) in enumerate(chunk)]})
+            for ix,(k,w,c) in enumerate(chunk)]
+        for entry in entry_records:
+            if isinstance(entry["chain"],dict) and entry["chain"].get("mops"):
+                entry["mops_prerequisites"]=mops_prerequisites(entry,asm)
+        manifest["chunks"].append({"elf":elf.name,"stack":addresses["safe_stack"],
+            "symbols":{"data_arena":addresses["data_arena"],"safe_stack":addresses["safe_stack"]},"entries":entry_records})
         src.unlink();obj.unlink()
     if literal_pattern is not None: literal_pattern.unlink()
     if not entries: raise ValueError("empty category")

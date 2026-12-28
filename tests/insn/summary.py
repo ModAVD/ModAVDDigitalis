@@ -39,6 +39,8 @@ def main():
     decoder_defined_guest_undefined=[]
     dual_sigill=[]
     memory_decoder_unsupported=[]
+    native_feature_gaps=[]
+    index_tiers=["key\tword\tmode\tcase\tactual_path\tlite_entered\theavy_entered\tinterpreted\tnumeric_status\twitness_error"]
     for category in descriptors.CATEGORIES:
         manifest_path=a.refs/category/"manifest.json"
         if not manifest_path.is_file():
@@ -74,6 +76,30 @@ def main():
             mode_totals[category,mode]=(len(got),report["elapsed"])
             for key,entry in got.items():
                 by_key.setdefault(key,{})[mode]=entry
+                if memory and entry.get("numeric_compared"):
+                    target=entries.get(key)
+                    kind=check.memory_reference_kind(entry.get("source"),target,references.get("native",{}).get(key),
+                                                     references.get("qemu",{}).get(key)) if target else None
+                    if kind!="value" or not all(re.fullmatch(r"[a-f0-9]{64}",entry.get(field,""))
+                            for field in ("reference_value_sha256","actual_value_sha256")):
+                        errors.append(f"{key}/{mode}: numeric comparison without matching independent reference/value receipts")
+                if category=="mem-index":
+                    witnesses=entry.get("memory_index_witness",[])
+                    if entry.get("numeric_compared"):
+                        defined,lite,heavy=support[entry["word"]]
+                        if len(witnesses)!=entry["case_count"]:
+                            errors.append(f"{key}/{mode}: numeric comparison without complete memory-index witness")
+                        for i,w in enumerate(witnesses):
+                            path,error=check.memory_index_path(mode,defined,lite,heavy,w)
+                            if path!=w.get("path") or error!=w.get("error"):
+                                errors.append(f"{key}/{mode}/{i}: inconsistent memory-index witness")
+                            if error and entry["status"]!="failed":
+                                errors.append(f"{key}/{mode}/{i}: wrong executed tier treated as success")
+                            index_tiers.append("\t".join((key,entry["word"],mode,str(i),path,
+                                str(w["lite"]),str(w["heavy"]),str(w["interpreted"]),
+                                entry.get("numeric_status",entry["status"]),error or "")))
+                    elif entry["status"] in ("passed","known-failure"):
+                        errors.append(f"{key}/{mode}: no independent formal value comparison")
                 if getattr(descriptors.OWNERS[category],"observe_tiers",False) and entry["status"] in ("passed","known-failure"):
                     paths=entry.get("executed_paths","")
                     if len(paths)!=entry["case_count"] or set(paths)-set("HLIhl"):
@@ -103,13 +129,24 @@ def main():
                     undefined_confirmations.append((key,mode))
                     if support[entry["word"]][0]:
                         decoder_defined_guest_undefined.append((key,mode,entry.get("source","-"),entry.get("guest_fault_pc")))
-                    if entry.get("reference_supported"):
+                    if entry.get("reference_supported") and (not memory or
+                            references.get("native",{}).get(key,{}).get("status")=="passed"):
                         native_defined_guest_undefined.append((key,mode))
                 if entry["status"] not in ("passed","known-failure","undefined-confirmed"):
                     errors.append(f"{category}/{key}/{mode}: {entry['status']} {entry.get('error','')}")
         if memory and set(references)=={"native","qemu"}:
             for key,entry in entries.items():
                 n=references["native"].get(key,{}); q=references["qemu"].get(key,{})
+                if n.get("status")=="native-mops-feature-unavailable":
+                    source="qemu-mops-native-feature-unavailable"
+                    if check.memory_reference_kind(source,entry,n,q)!="value":
+                        errors.append(f"{category}/{key}: missing exact native prerequisite feature gap or complete QEMU oracle")
+                    else:
+                        native_feature_gaps.append((category,key,entry["word"],n["guest_fault_word"],
+                            hex(n["guest_fault_pc"]),hex(n["native_hwcap2"]),source))
+                        for mode,row in by_key.get(key,{}).items():
+                            if row["status"] in ("passed","known-failure","undefined-confirmed") and row.get("source")!=source:
+                                errors.append(f"{category}/{key}/{mode}: lost single-reference provenance")
                 if check.memory_reference_kind("native+qemu-undefined",entry,n,q)!="dual-sigill":
                     continue
                 modes=by_key.get(key,{})
@@ -119,6 +156,9 @@ def main():
                     errors.append(f"{category}/{key}: dual reference SIGILL without all three actual guest rejections")
                 else:
                     dual_sigill.append((category,key,entry["word"],str(int(support[entry["word"]][0]))))
+    Path("memory-index-tiers.tsv").write_text("\n".join(index_tiers)+"\n")
+    Path("memory-native-feature-gaps.tsv").write_text("category\tkey\ttarget word\tprerequisite word\tprerequisite PC\tnative HWCAP2\treference source\n"+
+        "".join("\t".join(row)+"\n" for row in native_feature_gaps))
     Path("both-references-guest-undefined.tsv").write_text("category\tkey\tword\tdecoder_defined\n"+
         "".join("\t".join(row)+"\n" for row in dual_sigill))
     Path("decoder-unsupported.tsv").write_text("category\tkey\tmode\tword\treference source\treference value SHA256\n"+
@@ -130,6 +170,7 @@ def main():
     aux=importlib.util.module_from_spec(spec);spec.loader.exec_module(aux)
     aux_rows=["category\tmode\tcase\tstatus\tvalue\tnegative"]
     no_mte=[]
+    supplementary=["category\tmode\tcase\tstatus\tvalue\tcompletion\tnegative"]
     for category,cases in aux.CASES.items():
         for mode in ("native","qemu",*oracle.MODES):
             path=(a.refs if mode in ("native","qemu") else a.results)/category/f"aux-{mode}.json"
@@ -140,12 +181,19 @@ def main():
             for case,row in entries.items():
                 status=row["status"];value=row.get("value","");negative=row.get("negative","")
                 aux_rows.append("\t".join((category,mode,case,status,value,negative)))
+                if case.endswith("-values"):
+                    completion=row.get("completion","")
+                    supplementary.append("\t".join((category,mode,case,status,value,completion,negative)))
+                    if status=="passed" and completion!="release/acquire flags":
+                        errors.append(f"{category}/{mode}/{case}: missing supplementary completion receipt")
+                        continue
                 if status=="passed" and aux.validate(case,value) and negative=="wrong field rejected":continue
                 if case=="mte" and status=="unavailable-no-MTE-HWCAP" and mode!="qemu" and row.get("returncode")==77:
                     no_mte.append(mode);continue
                 if case.startswith("threads-") and mode=="native" and status=="unavailable-native-LSE":continue
                 errors.append(f"{category}/{mode}/{case}: missing valid independent value ({status})")
     Path("memory-scenarios.tsv").write_text("\n".join(aux_rows)+"\n")
+    Path("memory-supplementary-values.tsv").write_text("\n".join(supplementary)+"\n")
     for key,mode,case in check.load_known():
         entry=by_key.get(key,{}).get(mode)
         if entry is None or not 0<=case<entry["case_count"]:
@@ -242,6 +290,7 @@ def main():
               f"selected and evidenced: {len(heavy_only_passed)} entries: {', '.join(heavy_only_passed)}.",
               f"Undefined confirmations (separate from value passes): {len(undefined_confirmations)}.",
               f"Memory words with dual independent SIGILL and all three precise guest SIGILL: {len(dual_sigill)}.",
+              f"MOPS prerequisite unavailable on native CPU, fully verified on QEMU only: {len(native_feature_gaps)} variants (not dual reference or undefined confirmations).",
               f"Memory decoder-negative rejections with architectural oracle values: {len(memory_decoder_unsupported)} mode observations (not value passes).",
               f"ARM-native values exist but Digitalis raises undefined: {len(native_defined_guest_undefined)} encoding/mode entries.",
               f"Decoder marked defined, but actual guest execution signaled SIGILL: {len(decoder_defined_guest_undefined)} encoding/mode entries.",

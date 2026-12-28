@@ -25,6 +25,32 @@ try:
 finally:
     worker.stop()
 assert not check.exact_memory_sigill({"process_exit":132},{"word":"00000000","pc":0x400000})
+
+# A value that is returned from the wrong tier must remain failed, not
+# disappear from the numerical receipt. The actual CI mem-index matrix
+# independently supplies one mailbox record for every formal input.
+def tier_fixture(mode,lite,heavy,observed):
+    return check.memory_index_path(mode,True,lite,heavy,observed)
+lite_only={"lite":True,"heavy":False,"interpreted":0}
+heavy_only={"lite":False,"heavy":True,"interpreted":0}
+interp_only={"lite":False,"heavy":False,"interpreted":1}
+assert tier_fixture("two-gear",True,True,lite_only)==("L","executed path does not satisfy requested tier")
+assert tier_fixture("two-gear",True,True,heavy_only)==("H",None)
+assert tier_fixture("two-gear",False,True,{**heavy_only,"interpreted":1})==("h",None)
+assert tier_fixture("interpret-only",True,True,interp_only)==("I",None)
+assert tier_fixture("lite-translate-or-interpret",True,True,lite_only)==("L",None)
+assert tier_fixture("two-gear",True,True,{**heavy_only,"lite":True})[0]=="?"
+assert tier_fixture("two-gear",True,True,{**heavy_only,"interpreted":2})[0]=="?"
+class MissingLatestTier:
+    def require(self,*a,**kw):
+        raise check.ProbeError("latest region is lite")
+snapshot={}
+check.tier_evidence(MissingLatestTier(),snapshot,{"pc":8,"end_pc":12},("heavy",),8,"tier_after",True)
+assert snapshot=={"tier_evidence_errors":["tier_after: latest region is lite"]}
+try: check.tier_evidence(MissingLatestTier(),{},{"pc":8,"end_pc":12},("heavy",),8,"tier_after",False)
+except check.ProbeError: pass
+else: raise ValueError("missing heavy negative was accepted")
+
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
     entries=[("0b020020","0b020020",False),("910043ff","910043ff",False)]
@@ -164,14 +190,46 @@ with tempfile.TemporaryDirectory() as tmp:
     cases={"1d010443":"cpyp","1d410443":"cpym","1d810443":"cpye","19c6465a":"setm"}
     for w,mn in cases.items():
         selected={w:memory.form(int(w,16),mn)}
-        (path/"p.S").write_text(oracle.source(list(memory.entries(selected,"mem-pair")),memory_layout=True))
+        mops_entries=list(memory.entries(selected,"mem-pair"))
+        (path/"p.S").write_text(oracle.source(mops_entries,memory_layout=True,signal_receipt=True))
         subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
         subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
         syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
               subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True).splitlines()
               if ln.split()[-1] in ("safe_stack","data_arena")}
-        e={"key":w,"word":w,"form":mn}
+        e={"key":w,"word":w,"form":mn,"chain":mops_entries[0][2]}
         records=memory.seeds(e,54017,syms["safe_stack"],False,syms,oracle.LAYOUT)
+        if mn=="cpym":
+            nm=subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True)
+            pc=int(next(ln.split()[0] for ln in nm.splitlines() if ln.endswith(" probe_0")),16)
+            e["pc"]=pc
+            dump=subprocess.check_output(["aarch64-linux-gnu-objdump","-d",path/"probe"],text=True)
+            e["mops_prerequisites"]=oracle.mops_prerequisites(e,dump)
+            first=e["mops_prerequisites"][0]
+            # Cortex-A72 lacks MOPS. The same real QEMU guest must first
+            # fault on the P word; this synthetic capability receipt only
+            # exercises the classifier, not the formal native reference.
+            absent=check.Worker(["qemu-aarch64","-cpu","cortex-a72",str(path/"probe")])
+            caught=None
+            try: absent.ask(0,records)
+            except check.sigill_protocol.GuestFault as exc: caught=exc
+            finally: exit_code=absent.stop()
+            if caught is None: raise ValueError("MOPS prerequisite fault not observed")
+            fact={**e,"status":"native-mops-feature-unavailable","native_hwcap2":0,
+                  "guest_fault_pc":caught.address,"guest_fault_word":first["word"],
+                  "guest_fault_number":caught.number,"guest_fault_stage":"formal",
+                  "guest_fault_input":caught.sample,"signal":-4,"process_exit":exit_code}
+            assert check.native_mops_feature_unavailable(fact,e)
+            assert not check.exact_memory_sigill(fact,e)
+            for mutation in ({"native_hwcap2":None},{"native_hwcap2":check.HWCAP2_MOPS},
+                             {"guest_fault_pc":e["pc"]},{"guest_fault_word":w},
+                             {"process_exit":-9},{"guest_fault_input":1}):
+                assert not check.native_mops_feature_unavailable({**fact,**mutation},e)
+            positive={**e,"status":"passed","source":"qemu-mops-native-feature-unavailable","mops_value_verified":True}
+            assert check.memory_reference_kind(positive["source"],e,fact,positive)=="value"
+            assert check.memory_reference_kind(positive["source"],e,fact,{**positive,"mops_value_verified":False}) is None
+            assert check.memory_reference_kind("native+qemu-undefined",e,fact,positive) is None
+            print("Independent no-MOPS CPU faults at prerequisite P; verified QEMU-only oracle, missing capability/value rejected.")
         worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
         try: actual=worker.ask(0,records)
         finally: worker.stop()

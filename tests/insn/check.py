@@ -80,6 +80,33 @@ def exact_memory_sigill(row,target):
                 and row.get("signal")==-signal.SIGILL and not row.get("guest_fault_input",0))
 
 
+# Linux arm64 UAPI asm/hwcap.h: HWCAP2_MOPS is bit 43.
+HWCAP2_MOPS=1<<43
+
+
+def native_mops_feature_unavailable(row,target):
+    # A missing prerequisite proves only that the reference CPU cannot
+    # run the group, *not* that the selected M/E word was executed or SIGILL.
+    if not row or not target or not isinstance(target.get("chain"),dict) or not target["chain"].get("mops"):
+        return False
+    sites=target.get("mops_prerequisites",[])
+    if not sites or len(sites)!=len(target["chain"].get("leading",[])):
+        return False
+    if any(site["pc"]!=target["pc"]-4*(len(sites)-i) or
+           target["chain"]["leading"][i]!=".inst 0x"+site["word"] for i,site in enumerate(sites)):
+        return False
+    # Require the *first* preceding P. Anything later is not explained by
+    # this feature absence. Missing capability data is not a negative bit.
+    first=sites[0]
+    hwcap=row.get("native_hwcap2")
+    return bool(isinstance(hwcap,int) and hwcap>=0 and not hwcap&HWCAP2_MOPS
+                and row.get("word")==target["word"] and row.get("pc")==target["pc"]
+                and row.get("guest_fault_pc")==first["pc"] and row.get("guest_fault_word")==first["word"]
+                and row.get("guest_fault_number")==4 and row.get("guest_fault_stage")=="formal"
+                and row.get("process_exit")==sigill_protocol.EXIT and row.get("signal")==-signal.SIGILL
+                and not row.get("guest_fault_input",0))
+
+
 def memory_reference_kind(source,target,native,qemu):
     """Verify the exact independent receipt pair, without guessing a value."""
     if not all(row and row.get("word")==target["word"] and row.get("pc")==target["pc"]
@@ -97,7 +124,68 @@ def memory_reference_kind(source,target,native,qemu):
         return "value"
     if source=="qemu" and ns and qv and qemu.get("source")==source:
         return "value"
+    if (source=="qemu-mops-native-feature-unavailable" and
+            native.get("status")=="native-mops-feature-unavailable" and native_mops_feature_unavailable(native,target)
+            and qv and qemu.get("source")==source and qemu.get("mops_value_verified") is True):
+        return "value"
     return None
+
+
+def memory_index_path(mode,defined,lite,heavy,receipt):
+    # A single target instruction in each formal mem-index dispatch. Region
+    # entry and exact-PC interpreter observations are distinct from perf-map
+    # installation. Reject ambiguity rather than infer a tier from the map.
+    le,he,interp=(receipt[name] for name in ("lite","heavy","interpreted"))
+    if type(le) is not bool or type(he) is not bool or type(interp) is not int or interp not in (0,1):
+        return "?", "invalid single-target witness"
+    if (le and he) or (not le and not he and not interp):
+        return "?", "ambiguous or missing executed path"
+    path=("h" if interp else "H") if he else ("l" if interp else "L") if le else "I"
+    if mode=="interpret-only" or (defined and not lite and not (mode=="two-gear" and heavy)):
+        valid=path=="I"
+    elif mode=="two-gear" and defined and heavy:
+        valid=path in ("H","h")
+    elif defined and lite:
+        valid=path in ("L","l")
+    else:
+        valid=False
+    return path, None if valid else "executed path does not satisfy requested tier"
+
+
+class MemoryIndexWitness(fp_observer.Mailbox):
+    """Reuse the existing private CI-only witness, but preserve wrong-tier bytes."""
+    def measure_memory(self,worker,entry,blobs,mode,heavy,lite,defined):
+        index=entry["index"]
+        offset=fp_observer.HEADER.size+fp_observer.SLOT.size*index
+        result,records=bytearray(),[]
+        for blob in blobs:
+            struct.pack_into("<5Q",self.mem,offset+16,1,0,1,0,0)
+            struct.pack_into("<Q",self.mem,16,index)
+            try:
+                try:
+                    result.extend(worker.ask(index,[blob]))
+                except sigill_protocol.GuestFault as fault:
+                    fault.sample=len(records)
+                    raise
+                _,_,la,lb,ha,hb,interp=fp_observer.SLOT.unpack_from(self.mem,offset)
+            finally:
+                struct.pack_into("<Q",self.mem,16,fp_observer.DISARM)
+            witness={"lite":la==lb,"heavy":ha==hb,"interpreted":interp}
+            path,error=memory_index_path(mode,defined,lite,heavy,witness)
+            records.append({**witness,"path":path,"error":error})
+        return bytes(result),records
+
+
+def tier_evidence(worker,row,entry,wanted,start,label,allow_values):
+    try:
+        row[label]=worker.require(entry["pc"],wanted,start=start,end=entry["end_pc"])
+    except ProbeError as exc:
+        if not allow_values:
+            raise
+        # The value and tier gates are independent. If the formal dispatch has
+        # observable bytes, compare them even when the requested tier failed.
+        # This row remains failed; such bytes never become a tier/value pass.
+        row.setdefault("tier_evidence_errors",[]).append(f"{label}: {exc}")
 
 
 def strict_write(fd,data):
@@ -287,11 +375,16 @@ def main():
         msg={"key":key,"event":event,"elapsed":round(time.monotonic()-began,3),**details}
         with progress.open("a",encoding="utf-8") as file:
             file.write(json.dumps(msg,separators=(",",":"))+"\n")
+    native_hwcap2=None
     if a.mode=="native":
         print(Path("/proc/cpuinfo").read_text().split("\n\n")[0])
         import ctypes
-        libc=ctypes.CDLL(None); libc.getauxval.restype=ctypes.c_ulong
-        print("HWCAP",hex(libc.getauxval(16)),"HWCAP2",hex(libc.getauxval(26)))
+        libc=ctypes.CDLL(None,use_errno=True); libc.getauxval.restype=ctypes.c_ulong
+        ctypes.set_errno(0)
+        hwcap2=int(libc.getauxval(26))
+        if not ctypes.get_errno():
+            native_hwcap2=hwcap2
+        print("HWCAP",hex(libc.getauxval(16)),"HWCAP2",hex(hwcap2))
     if a.mode=="qemu":
         print(subprocess.check_output(["qemu-aarch64","--version"],text=True).splitlines()[0])
     for chunk in meta["chunks"]:
@@ -299,7 +392,9 @@ def main():
         native=a.mode=="native"; qemu=a.mode=="qemu"; digitalis=a.mode in oracle.MODES
         cmd=[str(elf)] if native else ["qemu-aarch64","-cpu","max",str(elf)] if qemu else [
                 "bash",str(oracle.HERE/"run-guest.sh"),a.mode,str(a.root.resolve()),str(elf)]
-        observer = fp_observer.Mailbox(chunk) if digitalis and getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False) else None
+        index_witness=digitalis and meta["category"]=="mem-index"
+        observer = (MemoryIndexWitness(chunk) if index_witness else
+                    fp_observer.Mailbox(chunk) if digitalis and getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False) else None)
         ref_dir=a.reference/("native" if native else "answers")
         ref_dir.mkdir(exist_ok=True)
         worker=None
@@ -342,14 +437,19 @@ def main():
                         raise ProbeError("bad warm acknowledgement")
                     timings["warm"]=time.monotonic()-t
                     t=time.monotonic()
-                    row["heavy_before"]=worker.require(entry["pc"],("heavy",),start=entry["hot_pc"],end=entry["end_pc"])
+                    tier_evidence(worker,row,entry,("heavy",),entry["hot_pc"],"heavy_before",memory and not a.negative)
                     timings["evidence"]=time.monotonic()-t
                     if a.negative=="no-heavy": raise ProbeError("negative control unexpectedly reached heavy")
                     if worker.ask(entry["index"],[blobs[0]],1024)!=b"W":
                         raise ProbeError("bad post-install warm acknowledgement")
                 t=time.monotonic()
                 stage="formal"
-                if observer:
+                if index_witness:
+                    raw,row["memory_index_witness"]=observer.measure_memory(worker,entry,blobs,a.mode,heavy,lite,defined)
+                    for i,w in enumerate(row["memory_index_witness"]):
+                        if w["error"]:
+                            row.setdefault("tier_evidence_errors",[]).append(f"formal input {i}: {w['path']} {w['error']}")
+                elif observer:
                     raw,row["executed_paths"]=observer.measure(worker,entry,blobs,a.mode,heavy,lite,defined)
                 else:
                     raw=worker.ask(entry["index"],blobs)
@@ -367,20 +467,36 @@ def main():
                     if entry["chain"].get("mops"):
                         raw,row["mops_implementation_options"]=descriptor.mops_result(
                             entry,blobs,raw,chunk["symbols"],oracle.LAYOUT,native or qemu)
+                        if native or qemu:
+                            row["mops_value_verified"]=True
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
                 if profile and row["expected_tier"]=="heavy":
-                    row["tier_after"]=worker.require(entry["pc"],("heavy",),start=entry["hot_pc"],end=entry["end_pc"])
+                    tier_evidence(worker,row,entry,("heavy",),entry["hot_pc"],"tier_after",memory and not a.negative)
                 elif profile and lite:
                     start=entry["hot_pc"] if memory and isinstance(entry["chain"],dict) and entry["chain"].get("leading") else entry["pc"]
-                    row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"),start=start,end=entry["end_pc"])
+                    tier_evidence(worker,row,entry,("lite","lite_range"),start,"tier_after",memory and not a.negative)
                 elif profile:
                     row["tier_after"]="no translated region; support receipt requires interpreter fallback"
-                    if worker.evidence(entry["pc"],entry["hot_pc"]): raise ProbeError("unexpected translation for fallback case")
+                    if worker.evidence(entry["pc"],entry["hot_pc"]):
+                        if memory and not a.negative:
+                            row.setdefault("tier_evidence_errors",[]).append("unexpected translation for fallback case")
+                        else:
+                            raise ProbeError("unexpected translation for fallback case")
                 if digitalis:
+                    if memory and memory_reference_kind(source,entry,ref_receipts.get("native",{}).get(key),
+                                                        ref_receipts.get("qemu",{}).get(key))!="value":
+                        raise ProbeError("independent numeric reference receipts missing or inconsistent")
                     ref=(a.reference/"answers"/(key+".z")).read_bytes()
                     expected=zlib.decompress(ref)
+                    if memory:
+                        if len(expected)!=len(blobs)*oracle.RECORD or len(raw)!=len(expected):
+                            raise ProbeError("memory value record length mismatch")
+                        row["reference_value_sha256"]=hashlib.sha256(expected).hexdigest()
+                        row["actual_value_sha256"]=hashlib.sha256(raw).hexdigest()
                     if a.negative=="wrong-value":
+                        if row.get("tier_evidence_errors"):
+                            raise ProbeError("negative value control lacks requested tier evidence")
                         if raw!=expected: raise ProbeError("negative control precondition failed")
                         controls=[("X0",oracle.LAYOUT["X0"],1,"X0")]
                         descriptor=oracle.OWNERS[meta["category"]]
@@ -396,7 +512,7 @@ def main():
                         for label,_,_,_ in controls:
                             print(f"negative control: wrong {label} rejected",file=sys.stderr)
                         raise SystemExit(1)
-                    wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"],compact=bool(observer))
+                    wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"],compact=bool(observer) and not memory)
                     seen.update(accepted)
                     if frozen:
                         # Fixed inputs are compared exactly with the reviewed list. Inputs from
@@ -428,6 +544,10 @@ def main():
                             if row.get("architectural_check_error") and row["status"]=="passed":
                                 raise ProbeError("direct memory invariant failed despite equal reference bytes")
                     row["source"]=json.loads((a.reference/"answers"/(key+".json")).read_text())["source"]
+                    if memory and row.get("tier_evidence_errors"):
+                        row["numeric_status"]=row["status"]
+                        row["status"]="failed"
+                        row["error"]="; ".join(row["tier_evidence_errors"])
                 elif native:
                     (ref_dir/(key+".z")).write_bytes(zlib.compress(raw,1))
                     row["status"]="passed";row["source"]="native"
@@ -444,11 +564,19 @@ def main():
                         source="native+qemu"
                     else:
                         native_row=native_rows[key]
-                        if (native_row.get("signal")!=-signal.SIGILL or
-                                (memory and (native_row.get("status")!="native-unsupported" or
-                                             not exact_memory_sigill(native_row,entry)))):
-                            raise ProbeError("native reference failed for a non-ISA reason")
-                        source="qemu"
+                        if (memory and native_row.get("status")=="native-mops-feature-unavailable"
+                                and native_mops_feature_unavailable(native_row,entry)
+                                and row.get("mops_value_verified") is True):
+                            # Exact independent full triple passed, including
+                            # the selected phase. Keep the single-oracle
+                            # provenance and native feature gap explicit.
+                            source="qemu-mops-native-feature-unavailable"
+                        else:
+                            if (native_row.get("signal")!=-signal.SIGILL or
+                                    (memory and (native_row.get("status")!="native-unsupported" or
+                                                 not exact_memory_sigill(native_row,entry)))):
+                                raise ProbeError("native reference failed for a non-ISA reason")
+                            source="qemu"
                     (ref_dir/(key+".z")).write_bytes(zlib.compress(raw,1))
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":source}))
                     row["status"]="passed";row["source"]=source
@@ -490,9 +618,20 @@ def main():
                     row["guest_fault_number"]=4
                     if getattr(exc,"sample",0):
                         row["guest_fault_input"]=exc.sample
+                native_feature_gap=False
+                prerequisites=entry.get("mops_prerequisites",[])
+                if (memory and native and not precise and prerequisites and isinstance(exc,sigill_protocol.GuestFault)
+                        and exc.number==signal.SIGILL and exc.address==prerequisites[0]["pc"]):
+                    row.update(native_hwcap2=native_hwcap2,guest_fault_pc=exc.address,
+                               guest_fault_word=prerequisites[0]["word"],guest_fault_number=exc.number,
+                               guest_fault_stage=stage,guest_fault_input=exc.sample,signal=-signal.SIGILL)
+                    native_feature_gap=native_mops_feature_unavailable(row,entry)
                 genuine=precise or (not memory and not needs_witness and code==-signal.SIGILL)
-                row["signal"]=-signal.SIGILL if genuine else None if code==-signal.SIGILL else code
-                if genuine and stage=="formal" and getattr(exc,"sample",0):
+                row["signal"]=-signal.SIGILL if genuine or native_feature_gap else None if code==-signal.SIGILL else code
+                if native_feature_gap:
+                    row["status"]="native-mops-feature-unavailable"
+                    row["error"]="native HWCAP2 lacks MOPS; first prerequisite P raised exact SIGILL, selected phase not reached"
+                elif genuine and stage=="formal" and getattr(exc,"sample",0):
                     row["guest_fault_input"]=exc.sample
                     row["error"]=f"guest SIGILL only at input {exc.sample}; earlier inputs returned values"
                 elif digitalis and genuine and stage=="formal":

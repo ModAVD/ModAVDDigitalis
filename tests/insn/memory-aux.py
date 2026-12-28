@@ -9,13 +9,14 @@ import sys
 import time
 HERE=Path(__file__).resolve().parent
 CASES={"mem-pair":("fault-ld","fault-st","fault-cross"),
-       "mem-lse":("threads-add","threads-swap","exclusive"),"mem-order":("mte","ordering")}
+       "mem-lse":("threads-add","threads-swap","exclusive","threads-add-values","threads-swap-values"),
+       "mem-order":("mte","ordering","ordering-values")}
 def validate(case,text):
     if case.startswith("fault-"):
         return text=="sig=11 code=2 boundary_offset=0 preceding=5c"
     if case.startswith("threads-"):
         return text=="threads=4 operations=16384 unique_chain=16385 final_invariant=1"
-    if case=="ordering": return text=="handoffs=4096 ordering_errors=0"
+    if case in ("ordering","ordering-values"): return text=="handoffs=4096 ordering_errors=0"
     if case=="exclusive":
         return text=="match=0 clear=1 other_page=1 first=77 second=23"
     if case=="mte":
@@ -45,6 +46,12 @@ def main():
             data=r.stdout.strip()
             row={"returncode":r.returncode,"value":data,"status":"failed","stderr":r.stderr[-1600:]}
             if r.returncode==0 and validate(case,data):
+                if case.endswith("-values"):
+                    marker=("supplementary ordering capture: writer completion flag observed" if case.startswith("ordering")
+                            else "supplementary value capture: all four release/acquire completion flags observed")
+                    if marker not in r.stderr.splitlines():
+                        raise ValueError(f"{case}: missing independent completion marker")
+                    row["completion"]="release/acquire flags"
                 if not native and ref[case]["status"]=="passed" and ref[case]["value"]!=data:
                     raise ValueError(f"{case}: independent reference disagreed: {ref[case]['value']!r} vs {data!r}")
                 if not native and not qemu and ref[case]["status"]!="passed":

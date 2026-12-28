@@ -438,7 +438,10 @@ jobs:
             decoder-defined-guest-undefined.tsv
             errors.json
             memory-scenarios.tsv
+            memory-supplementary-values.tsv
             memory-operand-constraints.tsv
+            memory-native-feature-gaps.tsv
+            memory-index-tiers.tsv
             tests/insn/not-yet-tested.txt
             results/
           if-no-files-found: error
