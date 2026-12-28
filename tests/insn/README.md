@@ -113,9 +113,15 @@ three guest modes (`interpret-only`, `lite-translate-or-interpret`,
   unchanged instead of with tag 0. `a7-known-mte-frames.tsv` holds the
   complete frame.
 
-Wrong guest results were also seen for RMIF, the UMAX/UMIN immediate forms and
-DC ZVA. They lack a second executing reference or the per-field differences,
-so they are not listed as known errors yet: see `a7-pending.tsv`.
+RMIF (`ba058749`) and the UMAX/UMIN immediate forms (`11c49525`, `11ce0923`)
+also give wrong guest results, on all 18 fixed inputs and in all three modes.
+RMIF runs as `ADCS X9,X26,X5`: it overwrites X9 and sets NZCV from the addition.
+UMAX and UMIN run as ADDG: the destination is the 64-bit source plus 64 or 224,
+with 5 or 2 added to its tag bits. `known-state-values.tsv` has the exact
+differences. It allows several changed fields per input and is switched on by
+its line in `tests/known-failures.txt`. The hosted Arm lacks the UMAX/UMIN
+forms: QEMU 11.1.4 is their only executing reference, and its result must also
+equal the architectural answer computed in `system.py`.
 
 A new, changed or vanished error turns the job red. The whole-block AES
 examples pass; SHA and SM3 are compared per instruction here, which says
@@ -141,8 +147,9 @@ compare each process's own advertised AES/PMULL/SHA/SM capability with a real
 instruction, check virtual-clock progress/frequency, and verify DC ZVA's
 advertised block including both canaries; machine-specific raw values are not
 compared across hosts. The guest modes that completed report DCZID_EL0 as
-prohibiting DC ZVA, so that probe skips it there: DC ZVA is **not tested** on
-the translator side. Reports are named native-, qemu-, or MODE-supplement.json.
+prohibiting DC ZVA, so that probe skips it there. The word itself is measured in
+the `sys-isolated` category below. Reports are named native-, qemu-, or
+MODE-supplement.json.
 
 The coverage artifact includes `system-registers.tsv`, a row per original
 MRS/MSR/SYS operand (including unmeasured, immediate and double-register
@@ -406,6 +413,72 @@ delete only its matching backlog row and run the complete CI matrix.
 To add a system scenario, declare the independent value predicate and negative
 mutation in `memory-aux.py` alongside its fixture in `memory-system.c`.
 
+## Words that run alone: CMPBR, BLR XZR, DC ZVA
+
+`sys-isolated` holds the words whose wrong translation can be a wrong jump, a
+signal or a hang: the 238 CMPBR words of the corpus (FEAT_CMPBR, compare and
+branch), BLR XZR (`d63f03e0`) and DC ZVA (`d50b7420`). The translator decodes
+CMPBR as CBZ/CBNZ, so it falls through where it must branch, or jumps to an
+unrelated address. `isolated.py` has the words, inputs, model and ELF layout,
+`isolated.c` the program, `isolated_run.py` the clock, the comparison and the list.
+
+- **Layout.** Every word has a page of its own, filled with BRK. The next segment
+  is more than 1 MiB away, the reach of CBZ/CBNZ. A wrong jump therefore ends at
+  one exact PC and cannot wander into other code. QEMU and the translator reserve
+  these gaps with PROT_NONE when they load the program, so the si_code of a wrong
+  jump is the measured one, not a statement about what Linux would report.
+- **Inputs.** Eight fixed inputs per CMPBR word (equal, one above, one below,
+  sign bit, zero, unrelated bits above the compared width), two for the others.
+  Every seed runs the same ones; there is no random tail.
+- **Result.** One line per input: `fall`, `taken`, `sig=` with si_code, PC and
+  si_addr, `loop` with its PC, `exit=` or `timeout=`, followed by every changed
+  X0-X30, SP, NZCV, FPSR, FPCR, V0-V31 and arena byte range, or `state=same`.
+  Addresses are relative to the word. The process continues after a signal and is
+  replaced after an exit or a hang.
+- **Hangs.** The clock of an input starts when the program says it is about to
+  run the word. A program that stays at one PC for five timer samples reports
+  `loop` itself. Otherwise `timeout=spinning` needs 2 seconds **and** 1.5 seconds
+  of the process's own CPU time, so a slow machine only makes the test wait (up
+  to 30 seconds, then `timeout=blocked`). The process is killed and reaped, and a
+  hang counts only if a new process repeats it. A listed hang accepts neither
+  the other kind, nor a loop, nor a signal, nor an exit.
+- **References.** The hosted Arm lacks FEAT_CMPBR and raises SIGILL at the word.
+  CMPBR thus has **one** executing reference, the pinned QEMU 11.1.4. Its
+  result must equal the answer computed from the architecture's definition of
+  each condition. BLR XZR has both references. DC ZVA is judged by the
+  DCZID_EL0 that the same process reads: a permitted DC ZVA clears exactly that
+  block, a prohibited one raises SIGILL.
+- **Tiers.** Lite and two-gear need a receipt that the measured word is in the
+  requested tier. The warm-up uses an input that returns. BLR XZR and the
+  CBZ-like CMPBR words on XZR (`7401fa5f`, `7419f7ff`, `74f0269f`, `f449325f`)
+  have none, so two-gear runs them in lite; the report says heavy is not measured.
+- **List.** `known-isolated.tsv` has one row per wrong input: word, mode, input
+  number and digest, expected line, actual line and the CI run that measured it.
+  A row matches only as a whole. A new wrong line, a changed one and one that has
+  gone are all red, and `summary.py` checks the list against the shards again.
+
+The values come from [CI run 52372231883](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52372231883)
+and are the same in all three modes:
+
+- **CMPBR**: 1,486 of 1,904 inputs are wrong, in 236 of the 238 words. 485 fall
+  through where they must branch, 425 branch to the CBZ/CBNZ target instead of
+  their own, and 576 jump there where they must fall through. The last two end in
+  SIGSEGV at that address. Every wrong input is what CBZ/CBNZ decoding of the same
+  bits gives. No hang was seen. f51238bf and f5c8babf pass: their register is XZR
+  and neither reading ever branches.
+- **BLR XZR**: SIGSEGV with PC 0, si_addr 0 and the right X30, but si_code is
+  SEGV_ACCERR (2) instead of SEGV_MAPERR (1).
+- **DC ZVA**: the guest reads DCZID_EL0 = 0x10, which prohibits the instruction.
+  It must raise SIGILL, but it does nothing and execution continues.
+
+`test-isolated.py` checks all of this before the component is built: the list
+rules, the clock on processes that spin, sleep, answer late or exit, and the real
+program on QEMU, including 144 synthetic CMPBR words.
+
+A row may leave `known-wrong-unlisted.tsv` (confirmed errors that are not
+scheduled) only if its exact encoding is in the formal comparison plan. The
+reference jobs compare that file with the Git baseline.
+
 ## Control flow: exact guest addresses
 
 The branch shards execute the *original word*. Fixed-address static ELFs use
@@ -442,22 +515,6 @@ The prior complete/partial evidence is retained in [CI run 52250794665, attempt
 2](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52250794665/attempts/2)
 and earlier run 52204264998. Do not count these as tested:
 
-- **Affected by confirmed translation errors, not yet listed exactly**
-  (`known-wrong-unlisted.tsv`, also counted in the coverage report):
-  - 238 CMPBR corpus encodings (compare and branch on a register or immediate,
-    FEAT_CMPBR). Pinned QEMU executes them and gives a checked landing for
-    every case; the hosted Arm lacks the extension and raises SIGILL. Digitalis
-    does neither. It executes the word as CBZ/CBNZ: it falls through where it
-    must branch, or jumps to an unrelated address and crashes or hangs. In the
-    zero-distance shard 150 of 156 cases were wrong in each mode. At least 27
-    of the 238 words have an explicit wrong result in the logs; the rest take
-    the same decoder path, on which all but two (f51238bf, f5c8babf) go wrong
-    for at least one input.
-  - d63f03e0 / BLR XZR. Arm and QEMU agree on SIGSEGV with PC 0, `si_addr` 0 and
-    `SEGV_MAPERR`; all three guest modes deliver a signal that differs.
-
-  They are not scheduled because most entries must also bind crashes and hangs,
-  which the current lists cannot, and all need one complete run. That is the next batch, not a pass.
 - 550b097f and 551ee37f / RETAASPPC: hosted ARM and pinned QEMU raised SIGILL
   during signing setup, before the actual return instruction was reached.
   Neither word has a measured target result.
