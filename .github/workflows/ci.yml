@@ -209,7 +209,7 @@ jobs:
           name: insn-native-${{ matrix.category }}
           path: artifacts
       - name: Select pinned CMPBR and HBC reference
-        if: matrix.category == 'branch-compare' || matrix.category == 'branch-cond' || matrix.category == 'branch-zero'
+        if: matrix.category == 'branch-compare' || matrix.category == 'branch-cond' || matrix.category == 'branch-zero' || matrix.category == 'branch-auth-pc'
         run: |
           bash tests/insn/qemu-reference.sh "$RUNNER_TEMP/arm-oracle"
           echo "$RUNNER_TEMP/arm-oracle" >> "$GITHUB_PATH"

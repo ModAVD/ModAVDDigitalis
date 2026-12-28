@@ -161,6 +161,9 @@ def source(entries,heavy_only=frozenset(),fixture=None):
          *adr("x3","seed_buf"),"str x3,[x4,#24]",
          f"mov x2,#{RECORD}","mul x2,x1,x2","mov x0,#0","mov x1,x3","bl read_exact",
          "dispatch:",*adr("x30","meta"),"ldr x30,[x30]","br x30"]
+    if getattr(fixture,"auth",False):
+        pos=out.index("service:")+1
+        out[pos:pos]=[*adr("x8","auth_seen"),"str xzr,[x8]"]
     sites_at=len(out)
     for ix,(key,word,chain) in enumerate(entries):
         out += [".balign 16"]

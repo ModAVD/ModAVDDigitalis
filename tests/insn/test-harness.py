@@ -63,6 +63,7 @@ with tempfile.TemporaryDirectory() as tmp:
         bits=line.split()
         if len(bits)==3: symbols[bits[2]]=int(bits[0],16)
     worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"branch")])
+    worker.auth_indices={i for i,(_,w,_) in enumerate(entries) if branch.branch_auth.kind(int(w,16))}
     try:
         for i,(key,w,chain) in enumerate(entries):
             e={"key":key,"word":w,"chain":chain,"index":i,"pc":symbols[f"probe_{i}"]}

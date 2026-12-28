@@ -63,9 +63,14 @@ class Worker:
                                    preexec_fn=clear_own_map if profile else None,bufsize=0)
         self.map=map_path(self.proc.pid) if profile else None
         self.elf=Path(cmd[-1]).name
+        self.auth_indices=set();self.auth_reached=False
     def ask(self,index,blobs,warm=0):
         payload=struct.pack("<QQQ",index,len(blobs),warm)+b"".join(blobs)
+        self.auth_reached=False
         strict_write(self.proc.stdin.fileno(),payload)
+        if index in self.auth_indices:
+            if strict_read(self.proc.stdout.fileno(),1)!=b"A":raise ProbeError("signed-setup witness missing")
+            self.auth_reached=True
         return strict_read(self.proc.stdout.fileno(),1 if warm else len(blobs)*oracle.RECORD)
     def regions(self,start):
         """Every mapped translation starting at this guest PC, oldest first."""
@@ -221,6 +226,8 @@ def main():
                     t=time.monotonic()
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
                     worker=Worker(cmd,profile,extra)
+                    if meta["category"].startswith("branch-auth"):
+                        worker.auth_indices={e["index"] for e in chunk["entries"]}
                     timings["start"]=time.monotonic()-t
                 flow=entry["chain"].get("flow") if isinstance(entry.get("chain"),dict) else None
                 warm_blob=blobs[0]
@@ -312,11 +319,15 @@ def main():
                     row["status"]="passed";row["source"]=source
             except (ProbeError,OSError) as exc:
                 code=None
+                before_target=(worker is not None and entry["index"] in worker.auth_indices and not worker.auth_reached)
                 if worker is not None:
                     code=worker.stop();worker=None
                 row["error"]=str(exc)
                 row["signal"]=code
-                if not defined and digitalis and code==-signal.SIGILL:
+                if before_target and code==-signal.SIGILL:
+                    row["error"]="PAuth function setup raised SIGILL before the tested branch; no target evidence"
+                    if native:row["status"]="native-unsupported"
+                elif not defined and digitalis and code==-signal.SIGILL:
                     row["status"]="undefined-confirmed"
                     answer=json.loads((a.reference/"answers"/(key+".json")).read_text())
                     row["source"]=answer["source"]

@@ -111,7 +111,10 @@ cross-process comparison. Link values are never normalized. Zero-distance branch
 observed only when a POSIX timer interrupts that fixture at its measured PC.
 The handler reads its own registers from the signal frame, never edits it,
 and returns to its own checkpoint. Fall-through uses ordinary independent
-assembly capture. FEAT_PAuth_LR PC-diversified returns are still pending. Additional fixed-label
+assembly capture. For FEAT_PAuth_LR the test makes a normal direct call, signs its own return
+address at function entry and returns to the caller with the unchanged raw
+corpus instruction. Both key variants are included. Process-local signatures
+are checked privately before the successful return record is normalized. Additional fixed-label
 programs exercise loop promotion, an inner conditional, a second entry inside
 the same guest block, multiple predecessors, a nine-way indirect branch
 (the polymorphic call specialization stores two targets per site), a modified
