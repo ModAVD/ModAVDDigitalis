@@ -81,4 +81,6 @@ Checks 的 programs 作业将同一个 ARM64 静态 ELF 在 ARM 真机和 Digita
 
 PR 的 Checks 在一次性 Android 17 x86_64 模拟器上，用同一轮组件核对静态 ARM64 程序的数值、系统默认转译的实际映射和文件哈希、ARM64 APK 启动及 JNI 参数和返回值。六个分片都做健康核对，包含系统重启历史、宿主特性和客体扩展；仅测试中的场景通过，不代表游戏兼容性或全部库转发已验收。运行方法和新增用例见 [Android tests](tests/android/README.md)。
 
+指令对照现有加密指令与用户态系统寄存器分片，PR 自动比较 ARM、QEMU 和 Digitalis 的实际结果。类别和重跑方法见[指令测试说明](tests/insn/README.md#crypto-and-el0-state)。
+
 **标量浮点测试。** PR 的 ARM reference、QEMU reference 和三个 Digitalis 模式逐输入核值；执行路径以测试 runner 真实收据为准。类别、单条复跑、边界数据和新增用例的入口见[指令测试指南](tests/insn/README.md)及 `tests/insn/fp.py`。

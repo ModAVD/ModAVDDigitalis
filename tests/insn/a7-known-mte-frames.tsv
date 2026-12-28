@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# IRG with every tag excluded. Physical Arm and QEMU agree on tag 0; all three guest modes return the
+# source register unchanged. CI runs 52250665066 and 52259342933.
+# word, both references (X0:NZCV:intact per input), complete guest frame (tab separated)
+9ac21020	0000000000004200:a0000000:1 0000000000004204:a0000000:1 00000000000041fc:a0000000:1 0000000000004210:a0000000:1	hwcap=0 cpuinfo=-1 0100000000004200:a0000000:0 0400000000004204:a0000000:0 07000000000041fc:a0000000:0 0a00000000004210:a0000000:0 runs=1 | observed-signo=5 observed-code=-6 pc-offset=4 addr-matches-pc=1

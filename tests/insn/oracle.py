@@ -11,7 +11,7 @@ import subprocess
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 
-from descriptors import CATEGORIES, inventory, entries as plan_entries, OWNERS
+from descriptors import CATEGORIES, inventory, entries as plan_entries, OWNERS, category_form, IRG_WORD, IRG_FRAME_KEY
 from integer import form_for
 
 HERE=Path(__file__).resolve().parent
@@ -197,6 +197,8 @@ def source(entries,heavy_only=frozenset(),literal_pattern=None,signal_receipt=Fa
         out.append(f"add x28,x30,#{start}")
         for off in range(0,LAYOUT.size-start,32):
             out += [f"ldp q0,q1,[x28,#{off}]",f"stp q0,q1,[x29,#{off}]"]
+        for owner in set(OWNERS.values()):
+            if hasattr(owner, "setup"): out.extend(owner.setup(word))
         for name in ("NZCV","FPSR","FPCR"):
             out += [f"ldr x0,[x30,#{LAYOUT[name]}]",f"msr {name.lower()},x0"]
         out += [f"ldr x0,[x30,#{LAYOUT['SP']}]","mov sp,x0"]
@@ -206,6 +208,8 @@ def source(entries,heavy_only=frozenset(),literal_pattern=None,signal_receipt=Fa
         # forward-region fusion cannot consume the test point's hot counter.
         out.append(f"ldr x30,[x30,#{LAYOUT['X30']}]")
         if isinstance(chain,dict): out.extend(chain.get("before",[]))
+        for owner in set(OWNERS.values()):
+            if hasattr(owner,"before_target"): out.extend(owner.before_target(word))
         out.append(f"b {start_label}")
     sites=out[sites_at:]
     del out[sites_at:]
@@ -315,6 +319,11 @@ def build(args):
     subprocess.run(["ld","-static","-o",caps,cap_obj],check=True)
     cap_obj.unlink()
     manifest["caps_elf"]=caps.name
+    if args.category=="sys-traps":
+        import traps
+        manifest["trap_forms"]={w:category_form(selected,args.category,w).name for _,w,_ in entries}
+        manifest["trap_original"]=sorted(original & {w for _,w,_ in entries})
+        return traps.build(args,entries,manifest)
     literal_pattern=None
     if memory_layout and any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries):
         literal_pattern=args.output/"literal-payload.bin"
@@ -326,7 +335,7 @@ def build(args):
         chunk=entries[lo:lo+128]; elf=args.output/f"probe-{lo//128:03d}"
         src=elf.with_suffix(".S"); obj=elf.with_suffix(".o")
         src.write_text(source(chunk,heavy_only,literal_pattern,
-                              signal_receipt=memory_layout or getattr(OWNERS[args.category],"observe_tiers",False),
+                              signal_receipt=memory_layout or getattr(OWNERS[args.category],"observe_tiers",False) or OWNERS[args.category].__name__=="system",
                               memory_layout=memory_layout))
         subprocess.run(["as","-o",obj,src],check=True)
         subprocess.run(["ld","-static","-o",elf,obj],check=True)

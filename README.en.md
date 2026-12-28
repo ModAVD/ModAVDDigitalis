@@ -81,4 +81,6 @@ Batch 3 protects prior heavy evidence and keeps merged observation exceptions fr
 
 Checks boots disposable Android 17 x86_64 emulators using the component built in the same workflow. It verifies static ARM64 arithmetic, the actual system-wide bridge mapping and file hashes, ARM64 APK launch, and JNI arguments and returns. All six shards check platform health, including boot history, effective host features and guest extensions. Only the measured scenarios are certified; game compatibility and all library forwarding are not yet covered. See the [Android tests](tests/android/README.md) to run or extend it.
 
+PRs also compare SIMD crypto and EL0 system-register values; see the [shard names and reproduction instructions](tests/insn/README.md#crypto-and-el0-state).
+
 **Scalar floating-point tests.** On pull requests the ARM, QEMU and three Digitalis modes compare individual inputs; Linux host-runner receipts distinguish executed tiers. For single-case reproduction, category selection and adding cases, see the [instruction guide](tests/insn/README.md) and `tests/insn/fp.py`.

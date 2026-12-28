@@ -89,6 +89,138 @@ but unverified opcodes and PACGA/MTE operations not covered by this batch.
 The remaining non-integer families need dedicated
 bounded instruction/operand/control-flow templates in subsequent batches.
 
+## Crypto and EL0 state
+
+`system.py` registers three category shards. AES/PMULL and SHA/SM compare full
+registers and memory against native ARM and QEMU using pairwise fixed-edge
+and seeded random SIMD values. AES-128 and AES-256 additionally run a whole
+block and compare V0 to the published [FIPS 197 examples](https://csrc.nist.gov/pubs/fips/197/final).
+The EL0 NZCV/FPCR/FPSR/TPIDR_EL0 probes compare exact register values;
+an FPCR write is followed immediately by FRINTI on a signed halfway operand.
+Use the same reference/check commands above, replacing the category with
+`crypto-aes-poly`, `crypto-sha-sm` or `sys-state-hints`. A probe being listed
+is not evidence that it passed; read its per-mode result and tier receipt.
+
+**Known translation errors (not passes).** Physical Arm and QEMU agree, the
+three guest modes (`interpret-only`, `lite-translate-or-interpret`,
+`two-gear`) all give the same other result, and the error is listed in
+`tests/known-failures.txt`, run every time and compared exactly:
+
+- SHA512H, SHA512H2, SM3PARTW2, SM3TT1A and SM3TT1B: 66 encodings, 2,980
+  fixed inputs per mode return a wrong Vd. `a7-known-values.tsv` binds each
+  input by SHA-256 and gives the expected and actual bytes.
+- IRG with every tag excluded (`9ac21020`): the source register comes back
+  unchanged instead of with tag 0. `a7-known-mte-frames.tsv` holds the
+  complete frame.
+
+Wrong guest results were also seen for RMIF, the UMAX/UMIN immediate forms and
+DC ZVA. They lack a second executing reference or the per-field differences,
+so they are not listed as known errors yet: see `a7-pending.tsv`.
+
+A new, changed or vanished error turns the job red. The whole-block AES
+examples pass; SHA and SM3 are compared per instruction here, which says
+nothing about how any application is affected.
+
+**Random inputs of these value probes.** A weekly run appends 16 inputs, a
+custom seed 2, after the fixed ones, which stay exact. A wrong random input
+fails when that test has no listed error in that mode, or when it gets a
+register wrong that the listed records never show. Other wrong bytes in a
+listed register are recorded only: `random_mismatches` in the shard JSON
+(case, full input, expected and actual bytes, tier) and a count of their own
+in the summary.
+
+`sys-traps` runs each fixed UDF, BRK and ordinary HLT word in its own process.
+The signal frame must contain the instruction PC, appropriate si_addr/code,
+fixed X0–X30/SP/NZCV and all 32 vector registers plus FPSR/FPCR. The
+pinned receipts decide where translated-tier installation needs proving.
+The negative control corrupts the expected faulting PC. Application-level
+KATs use the same static OpenSSL executable on all five targets; those KATs
+do not by themselves prove which CPU backend OpenSSL selected. Individual SIMD
+tests independently check exact instruction encodings. EL0 feature probes
+compare each process's own advertised AES/PMULL/SHA/SM capability with a real
+instruction, check virtual-clock progress/frequency, and verify DC ZVA's
+advertised block including both canaries; machine-specific raw values are not
+compared across hosts. The guest modes that completed report DCZID_EL0 as
+prohibiting DC ZVA, so that probe skips it there: DC ZVA is **not tested** on
+the translator side. Reports are named native-, qemu-, or MODE-supplement.json.
+
+The coverage artifact includes `system-registers.tsv`, a row per original
+MRS/MSR/SYS operand (including unmeasured, immediate and double-register
+forms), with the per-word decoder/lite/heavy classification separated from
+all three actual result statuses. The table itself does not execute registers.
+Raw random bits, private authentication keys and host addresses are not
+included in that inventory. Optional matrices report bad signal metadata
+separately instead of hiding a feature-advertisement mismatch.
+
+The scheduled cache cases rewrite one constant-return leaf on one page and across two
+pages. The worker-thread case remains in the fixture but is explicitly pending:
+physical Arm and QEMU complete it, while all three guest modes hit its 120 s
+deadline after the rewrite in runs 52250665066 and 52259342933. Each mapping follows write then execute;
+no mapping is writable and executable at once. The two-gear run must show
+a covering installed heavy region before it changes the code. Since mprotect
+also participates, a pass demonstrates the complete publication sequence, not
+that an individual cache instruction alone invalidates a translation. PAC
+HINTs operate only on valid test pointers: sign/authenticate in one process,
+compare the recovered value and preserved registers. They never compare raw
+signature bits from different keys. WFE consumes a pre-set local event.
+
+The reserved DP1 samples are an explicit finite family (opcodes 9–63, W and
+X, Rd=0, Rn=1), not arbitrary instruction streams. They require a signal
+frame with exact PC and unchanged state just like the architected UDF cases.
+The six CSSC CTZ/CNT/ABS forms are allocated, not reserved. For nine inputs
+per W/X form, either a BRK following the successful instruction preserves the
+exact computed outcome, or SIGILL is at the original PC with the operand and
+other state intact. The max-QEMU reference must execute the word. In a guest,
+an advertised CSSC ISA feature that faults fails even if the decoder disagrees;
+when the ARM kernel does not expose a Features line, record that as unknown.
+System reference jobs use the pinned QEMU 11.1.4 reference, whose A64 decode
+table distinguishes those allocated forms.
+
+For register-only SME outer-product encodings that the accepted inventory
+marks undefined, the max-QEMU reference must actually execute each word in
+streaming mode with ZA enabled. A following deliberate BRK proves retirement;
+it is not a numerical ZA result. An unsupported Digitalis word must give
+SIGILL at the word with precise address, flags and register frame and must not
+be advertised by either HWCAP2 or the guest's ARM Features list. A newly
+executing word is red until it has a numerical descriptor. Independent ID
+register, cache and clock checks use each target's own reported capabilities.
+
+The additional fixed SME register words are classified by their individual
+SME/SME2/FP8/SMOP4 or combined ISA promises, not merely by the broad SME bit.
+Only pre-reviewed forms are emitted. For the memory forms each base register
+is set to a private 64-KiB arena centre; its scalar index is zero or an
+instruction-defined, bounded immediate. SP bases use a separate signal stack;
+base/index aliases solve the documented scale expression for an aligned address
+strictly within the same private arena. A trap must leave the entire arena unchanged; a reference operation
+must preserve both outer guards. These coverage entries are absence/evidence
+checks, not a numerical pass for vector data on an executing guest.
+
+For final cross-batch reconciliation, run the summary with --require-closed
+on CI only, after both final PRs are integrated. It rejects remaining original
+words, deferred words without complete runtime receipts, or partial three-mode
+undefined receipts. A decoder report is never a substitute for a guest frame.
+
+The MTE probes are register-only; they do not dereference a tagged pointer or
+change any tag protection. Only IRG (with all tags excluded, a deterministic
+input) is run, and its error is listed. SUBP, SUBPS and GMI are **not run**:
+`a7-pending.tsv` records what was seen and what is missing for each. This paragraph describes the A7 signal-frame fixtures; the reviewed A3 mem-order register-value fixtures are independent and cannot fill the pending signal-frame cases. In the combined inventory IRG retains the ordinary "9ac21020" key and the existing, separately measured frame uses "9ac21020-mte-frame" (same raw word; the frame table is unchanged). The word contributes to decoder/corpus coverage only once. PACGA checks the architecturally zero
+lower half and deterministic output within one process without exporting its
+code or key. This is explicitly property-only; a full independent numerical
+PACGA expected value remains an open item rather than a false value pass.
+
+Eight register-only FEAT_SME_TMOP cases use the separate SME_STMOP
+advertisement and their encoded arithmetic type. Pinned QEMU 11.1.4
+does not implement that optional family; two independent precise
+unadvertised SIGILLs are labelled reference-unsupported, never as native
+support or a value pass. The coverage table names each reference source
+and the actual guest HWCAP and ARM cpuinfo claims where observed.
+
+The scalar FEAT_LSFE rows use only an aligned scalar in a private arena.
+Both operand orders must return the old scalar bits and leave the exact
+new add/min/max value in memory; both outer guards and the rest of the
+signal frame are checked. Finite, exactly representable inputs distinguish
+the operation families without assuming unimplemented NaN payload rules.
+
 ### Scalar floating point / 标量浮点
 
 The scalar descriptors cover binary16/32/64 arithmetic, fused operations, conditional comparison/selection, FP/integer and fixed-point conversions, and the FP forms in the scalar AdvSIMD encodings. Sources are the actual register fields, including FMA's accumulator, the selected indexed lane, both lanes of pairwise reductions, FMOV's upper D lane and the old destination of indexed FMLA/FMLS. The native ARM64 and independent QEMU runs generate complete state snapshots. Random guest register contents and fixed guest canaries are synthetic; no game or third-party dump is used.
@@ -107,6 +239,18 @@ FP comparisons use the same SHA-pinned QEMU 11.1.4 binary as the vector jobs. Bo
 A failing remote shard emits a **candidate** `<category>--<mode>.json` next to its result. Only a reviewed file committed under `tests/insn/known-fp/` can register a known result. Its row names the exact instruction/chain, a SHA-256 over ordered (little-endian case number, SHA-256 of normalized input bytes) pairs, and a pattern. Patterns join actual tier (H/L/I/h/l), full observed register differences (field, expected little-endian bytes, actual bytes), and exact inclusive case-number ranges. Dictionary entries are shared for size, not generalized across instructions. The fixed seed and input generator reproduce each full input. Changed input, new/different wrong bytes or tier, a missing probe, or an unexpected pass turn the job red. Weekly and replay runs append inputs from their own seed: those are reported apart for each test and mode. An unreviewed field fails the gate; a new combination of previously reviewed fields alone does not. A default-FPCR numerical error of a kind its fixed inputs do not show still fails: another register, a wrong byte outside a floating lane at a new position, a number where a NaN is due or the reverse, or a wrong sign. The lane does not matter. Vector tests have only 2 to 9 default-FPCR fixed inputs, so there a kind reviewed for the same test under another FPCR is counted in the summary instead of failing. Known wrong inputs and ordinary passes are counted separately.
 
 原生和 QEMU 的结论不一致不能算作 Digitalis 出错。候选表只是当次记录，不会自动变成基准；必须核对后提交审核。表中逐条列出算错的输入编号、执行档位和寄存器期望/实际值，并绑定输入指纹。漏测、意外修复、出现新或不同的偏差都会报红。
+
+### Interpreting pending and known results
+
+The per-word reasons in `a7-pending.tsv` are unresolved work, not passes.
+The original corpus entries also stay in `not-yet-tested.txt`; synthetic
+deferred words stay in `deferred-encodings.txt`. A timeout, missing tier
+receipt or lack of a common reference is not a confirmed implementation bug.
+A known discrepancy is keyed by a full observed frame and exact mode. A
+changed result or unexpected recovery still fails for review. In particular,
+an implementing QEMU paired with a physical Arm that lacks the optional
+instruction can establish missing guest support, not a dual-reference fault
+ABI discrepancy. See `pending-signal-abi.tsv` for that distinction.
 
 
 ### 浮点错值、随机输入与 SIGILL
