@@ -72,6 +72,7 @@ def main():
     # The per-mode checker binds every wrong value; the aggregate independently
     # catches retired categories or keys for which the checker never ran.
     known_fp_inputs=known_fp_rows=0
+    fp_index={}
     for path in sorted((oracle.HERE/"known-fp").glob("*.json")):
         spec=json.loads(path.read_text())
         category,mode=spec["category"],spec["mode"]
@@ -85,8 +86,25 @@ def main():
             else:
                 known_fp_inputs+=entry["wrong_value_inputs"]
                 known_fp_rows+=1
+                fp_index.setdefault(category,{}).setdefault(key,{})[mode]=entry["wrong_value_inputs"]
     lines=["# ARM64 comparisons","## Known wrong results"]
     lines.append(f"Scalar FP: {known_fp_inputs} confirmed wrong input observations in {known_fp_rows} variant/mode rows (not passing results). See tests/insn/known-fp/README.md and the exact per-input manifests.")
+    # The GitHub step summary has a 1 MiB ceiling. Enumerate *every* wrong
+    # variant/mode here; link its full input/expected/actual/tier tables rather
+    # than printing hundreds of thousands of duplicate register snapshots.
+    repo=os.getenv("GITHUB_REPOSITORY","")
+    sha=os.getenv("GITHUB_SHA","")
+    version=f"{os.getenv('GITHUB_SERVER_URL','https://github.com')}/{repo}/blob/{sha}/tests/insn/known-fp/" if repo and sha else "tests/insn/known-fp/"
+    for category,items in sorted(fp_index.items()):
+        lines += ["",f"<details><summary>{category}: {len(items)} affected test variants, all listed</summary>","",
+                  "Per-input expected/actual bytes and measured tiers: "+", ".join(
+                      f"[{mode}]({version}{category}--{mode}.json)" for mode in oracle.MODES),"",
+                  "| Encoding / variant | Instruction | "+" | ".join(oracle.MODES)+" |",
+                  "|---|---|"+"---:|"*len(oracle.MODES)]
+        for key,modes in sorted(items.items()):
+            asm=next(iter(by_key[key].values()))["asm"].split()[0]
+            lines.append(f"| `{key}` | {asm} | "+" | ".join(str(modes.get(mode,"-")) for mode in oracle.MODES)+" |")
+        lines += ["","</details>",""]
     listed=[s for s in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines() if s and not s.startswith("#")]
     lines.extend(["- "+s for s in listed] or ["None."])
     counts={"supported-pending":0,"decoder-undefined-unverified":0,"not-classified":0}
