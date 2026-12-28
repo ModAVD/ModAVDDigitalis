@@ -18,15 +18,15 @@ def body(kind,ix):
     if kind=="promote-loop":
         return start+["add x0,x0,#1","sub x1,x1,#1"]+word+[ok]
     if kind=="nested":
-        return start+word+["add x0,x0,#3","add x0,x0,#1","sub x1,x1,#1",f"cbnz x1,{h}",ok]
+        return start+[".inst 0xaa1f03ff"]*16+word+["add x0,x0,#3","add x0,x0,#1","sub x1,x1,#1",f"cbnz x1,{h}",ok]
     if kind=="interior-entry":
         return [f".global {h}",f"{h}:"]+word+[bad,f"{sym('full')}:","add x0,x0,#7",
                 f"{sym('mid')}:","add x0,x0,#3",ok,f"{st}:",f"cbnz x2,{p}",f"b {sym('full')}"]
     if kind=="fan-in":
-        return start+word+["add x0,x0,#3",f"b {sym('join')}","add x0,x0,#8",
+        return start+[".inst 0xaa1f03ff"]*16+word+["add x0,x0,#3",f"b {sym('join')}","add x0,x0,#8",
                 f"b {sym('join')}",f"{sym('join')}:","add x0,x0,#11",ok]
     if kind=="indirect-fanout":
-        out=start+word+[bad]
+        out=start+[".inst 0xaa1f03ff"]*16+word+[bad]
         for j in range(TARGETS):out += [f"{sym('dest'+str(j))}:",f"add x0,x0,#{j+1}",ok]
         return out
     if kind=="alternate-return":

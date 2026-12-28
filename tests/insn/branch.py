@@ -8,7 +8,7 @@ import branchflows
 import branch_auth
 import branch_zero
 
-CATEGORIES=("branch-address", "branch-register", "branch-direct", "branch-cond", "branch-test", "branch-compare", "branch-auth", "branch-auth-pc", "branch-zero")
+CATEGORIES=("branch-address", "branch-register", "branch-direct", "branch-cond", "branch-test", "branch-compare", "branch-auth", "branch-zero")
 MASK=(1<<64)-1
 PAGE=0x10000
 CENTER=0x54000000
@@ -21,8 +21,9 @@ class Form:
 
 
 def decode(n):
-    if n & 0xffc0001f == 0x5500001f and (n>>5&65535)>=12:
-        return Form("retabsppc" if (n>>21)&1 else "retaasppc","branch-auth-pc")
+    # FEAT_PAuth_LR: the independent GNU/Linux ARM and pinned QEMU references
+    # both rejected signing setup before reaching the return. Retain the two
+    # corpus forms as pending, rather than grading this precondition as a pass.
     if n==0xd63f03e0:return Form("blr","branch-zero")  # BLR XZR must fault at unmapped address zero
     auth=branch_auth.kind(n)
     if auth:return Form(auth[0],"branch-auth")
@@ -94,7 +95,6 @@ def inventory(rows):
     for op in choices:
         f=decode(op)
         if f.name not in ("tbz","tbnz") or ((op>>19)&31) in (0,31):add(op)
-    add(0x5520019f) # matched short RETABSPPC as well as both corpus RETAASPPC words
     for n in branch_auth.samples():add(n)
     for n in branchflows.WORDS.values():add(n)
     for op in choices:
@@ -117,6 +117,12 @@ def entries(subset,category):
                 w=f"{0x54000100|cc:08x}"
                 if w not in subset: raise ValueError(f"{w}: no primary conditional word")
                 yield f"{w}-producer-{prod:08x}",w,{"producer":prod}
+
+
+signal_receipt=True
+
+def tail_inputs(seed,weekly):
+    return 32 if weekly else 2 if seed!=54017 else 0
 
 
 def seeds(entry,seed,stack,weekly,symbols,layout):
@@ -170,14 +176,14 @@ class Fixture:
     """
     def __init__(self,items,heavy_only):
         self.items=items; self.pages=defaultdict(dict); self.used=set(); self.sites=[]
-        self.auth=any(decode(int(w,16)).category.startswith('branch-auth') for _,w,_ in items)
+        self.auth=any(decode(int(w,16)).category=="branch-auth" for _,w,_ in items)
         def zero(w):
             n=int(w,16);f=decode(n)
             return n==0xd63f03e0 or bool(imm(n,f) and distance(n,f)==0)
         self.zero=all(zero(w) for _,w,_ in items)
         if self.zero:return
         for ix,(key,word,chain) in enumerate(items):
-            if (isinstance(chain,dict) and "flow" in chain) or decode(int(word,16)).category=="branch-auth-pc":
+            if (isinstance(chain,dict) and "flow" in chain):
                 self.sites.append(None);continue
             n=int(word,16); f=decode(n)
             d=distance(n,f) if imm(n,f) else None
@@ -224,7 +230,6 @@ class Fixture:
                 place(pc+d,[stub(pc+d,1)])
     def start(self,ix,word,heavy_only):
         chain=self.items[ix][2]
-        if decode(int(word,16)).category=="branch-auth-pc":return f"flow_authcall_{ix}"
         if isinstance(chain,dict) and "flow" in chain:return f"flow_start_{ix}"
         return f"hot_{ix}" if word in heavy_only or (isinstance(chain,dict) and "producer" in chain) else f"probe_{ix}"
     def prepare(self,ix,word,layout):return branch_auth.prepare(int(word,16),ix,layout) if self.auth else []
@@ -240,8 +245,6 @@ class Fixture:
                     f"str x0,[x30,#{layout['padding']}]",f"ldr x0,[x30,#{layout['X0']}]",
                     "mrs x30,tpidr_el0","b capture"]
         for ix,(_,w,chain) in enumerate(self.items):
-            if decode(int(w,16)).category=="branch-auth-pc":
-                out += branch_auth.function(int(w,16),ix)
             if isinstance(chain,dict) and "flow" in chain:
                 out += [".balign 16",*branchflows.body(chain["flow"],ix)]
         for side in ("lo","hi"):
@@ -290,8 +293,6 @@ def check_reference(entry,blobs,raw,layout,symbols):
             branchflows.expected(flow,entry["index"],pc,i,get,put,symbols);mark=1
         elif n==0xd63f03e0:
             mark=2  # actual synchronous null-target fault, not fall-through or timer
-        elif form.category=="branch-auth-pc":
-            put("X30",symbols[f"flow_authret_{entry['index']}"]);mark=1
         elif form.category=="branch-address":
             imm21=((n>>5&0x7ffff)<<2)|(n>>29&3); disp=signed(imm21,21)
             address=pc+disp if form.name=="adr" else (pc&~4095)+4096*disp

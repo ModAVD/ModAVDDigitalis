@@ -34,6 +34,14 @@ static void sample(int sig,siginfo_t *info,void *frame) {
     const mcontext_t *mc=&((ucontext_t *)frame)->uc_mcontext;
     /* Interrupts between samples, inside the libc scheduler or in a non-taken
      * path prove nothing. Let those handlers return normally, unchanged. */
+    if(sig==SIGILL){
+        /* Match the common hosted protocol, but only with a real guest PC and
+         * real siginfo for this program. Never synthesize an illegal result. */
+        if(mc->pc!=(uintptr_t)info->si_addr)_exit(90);
+        struct {char magic[8]; uint64_t sig,address;} fault={{'I','N','S','N','I','L','L','!'},(uint64_t)sig,mc->pc};
+        if(write(1,&fault,sizeof(fault))!=(ssize_t)sizeof(fault))_exit(91);
+        _exit(128+SIGILL);
+    }
     unsigned marker;
     if(sig==SIGALRM){
         if(expect_null || mc->pc!=expected_pc)return;
@@ -82,7 +90,7 @@ int main(void) {
     stack_t stack={.ss_sp=alternate,.ss_size=sizeof(alternate)};
     struct sigaction action={0};
     action.sa_flags=SA_SIGINFO|SA_ONSTACK;action.sa_sigaction=sample;sigemptyset(&action.sa_mask);
-    if(sigaltstack(&stack,0)||sigaction(SIGALRM,&action,0)||sigaction(SIGSEGV,&action,0)||setitimer(ITIMER_REAL,&timer,0)) return 84;
+    if(sigaltstack(&stack,0)||sigaction(SIGALRM,&action,0)||sigaction(SIGSEGV,&action,0)||sigaction(SIGILL,&action,0)||setitimer(ITIMER_REAL,&timer,0)) return 84;
     for(;;) {
         uint64_t h[3];int r=transfer(0,h,sizeof(h),0);
         if(r==0)return 0;

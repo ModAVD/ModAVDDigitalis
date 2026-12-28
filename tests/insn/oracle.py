@@ -135,7 +135,7 @@ def entry_seeds(entry,meta,chunk):
     if owner.__name__=="integer":
         return seeds(entry["word"],meta["seed"],chunk["stack"],meta["weekly"])
     result=owner.seeds(entry,meta["seed"],chunk["stack"],meta["weekly"],chunk["symbols"],LAYOUT)
-    if not 0<len(result)<=MAX_CASES or any(len(b)!=RECORD for b in result):
+    if not 0<len(result)<=getattr(owner,"MAX_INPUTS",MAX_CASES) or any(len(b)!=RECORD for b in result):
         raise ValueError(f"{entry['key']}: invalid input record count or size")
     return result
 
@@ -144,7 +144,7 @@ def adr(reg,label):
     return [f"adrp {reg},{label}",f"add {reg},{reg},:lo12:{label}"]
 
 
-def source(entries,heavy_only=frozenset(),fixture=None):
+def source(entries,heavy_only=frozenset(),fixture=None,signal_receipt=False):
     # All control metadata lives in ordinary fixed objects. No tested stack
     # address is dereferenced. TPIDR_EL0 is used solely as an X30 scratch slot
     # after leaving the instruction region, then restored before service I/O.
@@ -240,6 +240,9 @@ def source(entries,heavy_only=frozenset(),fixture=None):
             "original_tls: .skip 8",".balign 16",f"state: .skip {RECORD}",
             f"data_arena: .skip {LAYOUT.size-start}",f"seed_buf: .skip {RECORD*MAX_CASES}",
             ".balign 4096",".skip 8192","safe_stack:",'.section .note.GNU-stack,"",%progbits']
+    if signal_receipt or fixture is not None:
+        import sigill_protocol
+        sigill_protocol.install(out)
     return "\n".join(out)+"\n"+(fixture.assembly(LAYOUT) if fixture is not None else "")
 
 
@@ -265,7 +268,7 @@ def build(args):
         src=elf.with_suffix(".S"); obj=elf.with_suffix(".o")
         owner=OWNERS[args.category]
         fixture=owner.Fixture(chunk,heavy_only) if hasattr(owner,"Fixture") else None
-        src.write_text(source(chunk,heavy_only,fixture))
+        src.write_text(source(chunk,heavy_only,fixture,signal_receipt=getattr(owner,"observe_tiers",False) or getattr(owner,"signal_receipt",False)))
         linker=elf.with_suffix(".ld")
         link_args=[]
         if fixture is not None and not getattr(fixture,"zero",False):
