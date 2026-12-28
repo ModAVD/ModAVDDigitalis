@@ -1,5 +1,6 @@
 app:apk-arm64
 app:ndk-tests-apk
+app:upstream-jni-tests
 boot:android17-x86_64
 bridge:zygote-pr-hash
 gfx:gles-readback

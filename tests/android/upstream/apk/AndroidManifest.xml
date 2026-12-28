@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.ndk_tests">
+  <!-- Use an ordinary supported SDK target. Do not bypass low-target install restrictions. -->
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+  <application android:label="Digitalis upstream NDK APK CI" android:debuggable="true" android:extractNativeLibs="true">
+    <uses-library android:name="android.test.runner"/>
+    <uses-library android:name="android.test.base"/>
+  </application>
+  <instrumentation android:name=".CiRunner" android:targetPackage="com.example.ndk_tests" android:label="NDK APK CI"/>
+</manifest>

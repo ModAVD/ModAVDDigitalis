@@ -135,6 +135,26 @@ extern "C" JNIEXPORT jlong JNICALL Java_org_modavd_digitalis_testapp_Probe_nativ
   return sum + returned + 37;
 }
 
+extern "C" JNIEXPORT jlong JNICALL Java_org_modavd_digitalis_testapp_Probe_nativeMixedStack(
+    JNIEnv* env, jclass cls, jint i0, jfloat f0, jshort s1, jdouble d1,
+    jbyte b2, jfloat f2, jboolean z3, jdouble d3, jlong l4, jfloat f4,
+    jint i5, jdouble d5, jshort s6, jfloat f6, jbyte b7, jdouble d7,
+    jboolean z8, jfloat f8, jint i9, jdouble d9) {
+  jlong sum = i0 + 17LL*static_cast<jlong>(f0*4) +
+      2LL*s1 + 18LL*static_cast<jlong>(d1*4) +
+      3LL*b2 + 19LL*static_cast<jlong>(f2*4) +
+      4LL*z3 + 20LL*static_cast<jlong>(d3*4) +
+      5LL*l4 + 21LL*static_cast<jlong>(f4*4) +
+      6LL*i5 + 22LL*static_cast<jlong>(d5*4) +
+      7LL*s6 + 23LL*static_cast<jlong>(f6*4) +
+      8LL*b7 + 24LL*static_cast<jlong>(d7*4) +
+      9LL*z8 + 25LL*static_cast<jlong>(f8*4) +
+      10LL*i9 + 26LL*static_cast<jlong>(d9*4);
+  jmethodID method = Method(env, cls, "cbMixedStack", "(IFSDBFZDJFIDSFBDZFID)J");
+  if (!method) return 0;
+  jlong returned = env->CallStaticLongMethod(cls, method, i0, f0, s1, d1, b2, f2, z3, d3, l4, f4, i5, d5, s6, f6, b7, d7, z8, f8, i9, d9);
+  return sum + returned + 37;
+}
 extern "C" JNIEXPORT jstring JNICALL Java_org_modavd_digitalis_testapp_Probe_nativeAttach(
     JNIEnv* env, jclass cls) {
   jclass global = static_cast<jclass>(env->NewGlobalRef(cls));

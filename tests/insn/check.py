@@ -14,7 +14,7 @@ import sys
 import time
 import zlib
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle, fp_observer, observed_failures, sigill_protocol
+import oracle, fp_observer, observed_failures, sigill_protocol, severity, guest_caps
 
 
 class ProbeError(RuntimeError): pass
@@ -150,7 +150,7 @@ def load_known():
     return rows
 
 
-def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None,compact=False):
+def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None,compact=False,severity_report=None):
     if len(expected)!=len(actual): raise ProbeError("reference or result length changed")
     observations=[]; accepted=set()
     for i,blob in enumerate(blobs):
@@ -171,12 +171,13 @@ def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None,compact=Fals
             normalized[off:off+8]=b"\x00"*8
         observed={"key":key[0],"mode":mode,"case":i,
                   "input":hashlib.sha256(normalized).hexdigest(),"diffs":diffs}
+        if severity_report is not None: severity_report.add(i,blob,e,a,observed)
         previous=known.get(key)
         if previous and all(previous.get(k)==v for k,v in observed.items()):
             accepted.add(key)
         else:
             observations.append(observed)
-            if compact and len(observations) > 1: continue  # keep the console small; the job artifacts retain the exact differences
+            if severity_report is not None or (compact and len(observations) > 1): continue  # keep the console small; the job artifacts retain the exact differences
             print(json.dumps({**observed,"encoding":entry["word"],"asm":entry["asm"],"seed":seed,
                               "input_bytes":blob.hex()}),file=sys.stderr)
     return observations,accepted
@@ -205,6 +206,7 @@ def main():
     seen=set()
     rows={}
     began=time.monotonic()
+    caps=guest_caps.observe(a.mode,a.root,a.reference/meta["caps_elf"]) if a.mode in oracle.MODES else None
     if a.mode=="native":
         print(Path("/proc/cpuinfo").read_text().split("\n\n")[0])
         import ctypes
@@ -283,12 +285,24 @@ def main():
                     expected=zlib.decompress(ref)
                     if a.negative=="wrong-value":
                         if raw!=expected: raise ProbeError("negative control precondition failed")
-                        flip=bytearray(expected);flip[0]^=1
-                        if mismatch(bytes(flip),raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"])[0]:
-                            print("negative control: wrong X0 rejected",file=sys.stderr)
-                            raise SystemExit(1)
-                        raise ProbeError("corrupted result unexpectedly passed")
-                    wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"],compact=bool(observer))
+                        controls=[("X0",oracle.LAYOUT["X0"],1,"X0")]
+                        descriptor=oracle.OWNERS[meta["category"]]
+                        if hasattr(descriptor,"negative_offsets"):
+                            controls.extend(descriptor.negative_offsets(entry,oracle.LAYOUT))
+                        for label,offset,mask,field in controls:
+                            flip=bytearray(expected); flip[offset]^=mask
+                            observed,_=mismatch(bytes(flip),raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"])
+                            if (len(observed)!=1 or observed[0]["case"]!=0 or
+                                    [d["field"] for d in observed[0]["diffs"]]!=[field]):
+                                raise ProbeError("corruption not caught on intended field: "+label)
+                        for label,_,_,_ in controls:
+                            print(f"negative control: wrong {label} rejected",file=sys.stderr)
+                        raise SystemExit(1)
+                    severity_report=severity.Report(oracle.OWNERS[meta["category"]],entry,a.mode,
+                        row["executed_paths"],meta["seed"],oracle.LAYOUT) if frozen else None
+                    wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"],
+                                            compact=bool(observer),severity_report=severity_report)
+                    if severity_report is not None: row["severity"]=severity_report.as_dict()
                     seen.update(accepted)
                     if frozen:
                         # Fixed inputs are compared exactly with the reviewed list. Inputs from
@@ -299,15 +313,49 @@ def main():
                         extra=[w for w in wrong if w["case"]>=limit]
                         wrong=[w for w in wrong if w["case"]<limit]
                         verdict=frozen.observe(key,wrong,paths)
+                        if "added_fixed_start" in entry:
+                            try:
+                                frozen.confirm_transition(key,wrong,entry["added_fixed_start"])
+                            except ValueError as exc:
+                                row["status"]="failed"; row["error"]=str(exc); row["source"]=source
+                                print(f"{key}: {exc}",file=sys.stderr)
+                                continue  # preserve the other independent encodings' results
+                        if verdict in ("failed","unexpected-pass"):
+                            row["baseline_changes"]=frozen.changes(key,wrong,paths,entry.get("added_fixed_start",limit))
                         reviewed=frozen.reviewed_fields(key)
                         novel=[w for w in extra if frozenset(d["field"] for d in w["diffs"]) not in reviewed]
-                        if extra: row["random_wrong_inputs"]=len(extra)
+                        if extra:
+                            row["random_wrong_inputs"]=len(extra)
+                            row["random_mismatches"]=[{**w,"input_bytes":blobs[w["case"]].hex(),
+                                "tier":paths[w["case"]]} for w in extra]
+                        new_default=severity.new_default_errors(severity_report.details,limit)
+                        if new_default: verdict="failed"
                         if novel: verdict="failed"
                         if wrong: row["wrong_value_inputs"]=len(wrong)
+                        if verdict in ("failed","unexpected-pass"):
+                            missing=sorted(frozen.reviewed_cases(key).keys()-{w["case"] for w in wrong})
+                            if missing:
+                                row["missing_reviewed_cases"]=missing
+                                row["error"]="listed errors did not appear at cases: "+",".join(map(str,missing))
+                                if verdict=="unexpected-pass": print(key+": "+row["error"],file=sys.stderr)
                         if verdict=="failed":
-                            first=frozen.first_new(key,wrong,paths) or (novel or wrong)[0]
+                            serious=next((d for d in severity_report.details if d["group"]=="default" and
+                                          d["case"]<limit and frozen.first_new(key,[d],paths)),
+                                         new_default[0] if new_default else None)
+                            first=serious or frozen.first_new(key,wrong,paths) or (novel[0] if novel else None)
+                            if first is None:
+                                if row.get("missing_reviewed_cases"):
+                                    print(key+": "+row["error"],file=sys.stderr)
+                                else:
+                                    row["error"]="fixed input fingerprint or measured execution receipt changed"
+                                row["status"]="failed"
+                                row["source"]=source
+                                continue
                             row["first_unregistered_mismatch"]=first
-                            print("first unregistered mismatch: "+json.dumps(first),file=sys.stderr)
+                            if serious:
+                                print("DEFAULT FPCR: genuine new numerical discrepancy",file=sys.stderr)
+                            print("first unregistered mismatch: "+json.dumps({**first,"encoding":entry["word"],
+                                  "asm":entry["asm"],"seed":meta["seed"],"input_bytes":blobs[first["case"]].hex()}),file=sys.stderr)
                         row["status"]="known-failure" if verdict=="passed" and accepted else verdict
                     else:
                         row["status"]="failed" if wrong else "known-failure" if accepted else "passed"
@@ -418,7 +466,7 @@ def main():
     for key in unexpected:
         rows[key[0]]["status"]="unexpected-pass"
     a.results.write_text(json.dumps({"mode":a.mode,"category":meta["category"],"seed":meta["seed"],
-                        "elapsed":time.monotonic()-began,"rows":rows},indent=2))
+                        "elapsed":time.monotonic()-began,"guest_caps":caps,"rows":rows},indent=2))
     if a.negative: raise ValueError("negative control produced no expected rejection")
     if any(v["status"]=="failed" or v["status"]=="unexpected-pass" for v in rows.values()):
         raise SystemExit(1)
