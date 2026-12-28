@@ -26,7 +26,7 @@
 - 不用编译就能跑：`python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v`，它会查补丁的编号和分组，要有 `patch` 命令。Windows 上把 `python3` 换成 `python`，`patch` 用 Git for Windows 的 `usr\bin\patch.exe`。改了 `bench/workloads/android.py` 再跑 `python3 -B -I bench/workloads/test_android.py`。
 - 改了补丁或上游版本，用 CI 编出的组件在实例上测，步骤见 [bench/README.md](bench/README.md)。它只测 CPU 转译速度，游戏要另外实跑。测了什么、结果怎样写进 PR。
 - CI 没有隐私扫描，推之前用 ModAVD 的脚本扫一遍：`python <ModAVD 仓库>/scripts/privacy.py .`。
-- `SHA256SUMS` 换好以后，`component` 检查要通过才能合。GitHub 不会拦检查没过的 PR，合并前自己看。
+- `SHA256SUMS` 换好以后，`component` 检查要通过才能合。合并走合并队列，队列只认汇总检查 `all-checks`；在 `ci.yml` 里加任务时，把它也写进 `all-checks` 的 `needs`。
 
 ## issue 和发版
 
