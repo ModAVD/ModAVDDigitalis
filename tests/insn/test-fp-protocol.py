@@ -235,3 +235,28 @@ with tempfile.TemporaryDirectory() as tmp:
     try: reg.confirm_transition("fp",[base,fresh],1)
     except ValueError as exc: assert "fingerprint" in str(exc)
     else: raise AssertionError("archived pre-existing inputs changed undetected")
+
+# Exact source bit boundaries for scalar FP conversions. The old fixed prefix
+# (including previous unary/default constraints) and replay/weekly tail remain
+# unchanged. This test is performed by CI, not a local guest process.
+for word,asm,width,centers in (
+        ("1e264020","frinta s0, s1",32,(0x3f000000,0x3fc00000,0x40200000)),
+        ("1e244020","frintn s0, s1",32,(0x3f000000,0x3fc00000,0x40200000)),
+        ("1e240020","fcvtas w0, s1",32,(0x3f000000,0x3fc00000,0x40200000)),
+        ("1e23c020","fcvt h0, s1",32,(0x3f801000,0x3f803000)),
+        ("1e624020","fcvt s0, d1",64,(0x3ff0000010000000,0x3ff0000030000000)),
+        ("1e634020","bfcvt h0, s1",32,(0x3f808000,0x3f818000))):
+    entry={"word":word,"key":word,"asm":asm}
+    expected={s | (c+d) for c in centers for s in (0,1<<(width-1)) for d in (-1,0,1)}
+    fixed=fp.prior_seeds(entry,54017,0x600000,False,{},oracle.LAYOUT)
+    for seed,weekly in ((54017,False),(19,False),(19,True)):
+        raw=fp.prior_seeds(entry,seed,0x600000,weekly,{},oracle.LAYOUT)
+        got=fp.seeds(entry,seed,0x600000,weekly,{},oracle.LAYOUT)
+        end=len(got)-fp.tail_inputs(seed,weekly)
+        added=got[len(fixed):end]
+        assert entry["rounding_fixed_start"]==len(fixed) and got[:len(fixed)]==fixed
+        assert len(added)==len(expected) and len(got)<=fp.MAX_INPUTS
+        assert all(val(b,"FPCR")==0 and val(b,"FPSR")==0 for b in added)
+        assert {val(b,"V1",width//8) for b in added}==expected
+        assert got[end:]==raw[len(fixed):]
+print("Scalar finite FPCR=0 rounding boundaries and unchanged historical inputs validated.")

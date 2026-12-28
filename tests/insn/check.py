@@ -687,8 +687,9 @@ def main():
             try:
                 blobs=oracle.entry_seeds(entry,meta,chunk)
                 row["case_count"]=len(blobs)
-                if "added_fixed_start" in entry:
-                    row["added_fixed_start"]=entry["added_fixed_start"]
+                for boundary in ("added_fixed_start", "rounding_fixed_start"):
+                    if boundary in entry:
+                        row[boundary]=entry[boundary]
                 if worker is None:
                     t=time.monotonic()
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
@@ -880,7 +881,7 @@ def main():
                                 print(f"{key}: {exc}",file=sys.stderr)
                                 continue  # preserve the other independent encodings' results
                         if verdict in ("failed","unexpected-pass"):
-                            row["baseline_changes"]=frozen.changes(key,wrong,paths,entry.get("added_fixed_start",limit))
+                            row["baseline_changes"]=frozen.changes(key,wrong,paths,entry.get("rounding_fixed_start",entry.get("added_fixed_start",limit)))
                         reviewed=frozen.reviewed_fields(key)
                         novel=[w for w in extra if not {d["field"] for d in w["diffs"]} <= reviewed]
                         if extra:
