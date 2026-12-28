@@ -104,8 +104,11 @@ protocol job intentionally corrupts a landing marker and requires rejection.
 This draft covers nonzero immediate B/BL, B.cond/BC.cond, CBZ/CBNZ,
 TBZ/TBNZ, register BR/BLR/RET, and ADR/ADRP. The CMPBR shards additionally compare signed/unsigned register, byte, halfword
 and immediate operands. Conditional branches also consume adjacent flag producers
-in both widths, with all sixteen condition fields. Zero-distance self-loops,
-and authenticated branches/returns are still pending. Additional fixed-label
+in both widths, with all sixteen condition fields. Authenticated branches and returns use genuine PACIA/PACIB on one of two
+hard-coded local destinations; keys are never read. Any unchanged source is
+checked bit-for-bit inside that worker before the input address is restored for
+cross-process comparison. Link values are never normalized. Zero-distance
+self-loops and FEAT_PAuth_LR PC-diversified returns are still pending. Additional fixed-label
 programs exercise loop promotion, an inner conditional, a second entry inside
 the same guest block, multiple predecessors, a nine-way indirect branch
 (the polymorphic call specialization stores two targets per site), a modified

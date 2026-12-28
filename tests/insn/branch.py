@@ -5,8 +5,9 @@ from dataclasses import dataclass
 import random
 import flagchains
 import branchflows
+import branch_auth
 
-CATEGORIES=("branch-address", "branch-register", "branch-direct", "branch-cond", "branch-test", "branch-compare")
+CATEGORIES=("branch-address", "branch-register", "branch-direct", "branch-cond", "branch-test", "branch-compare", "branch-auth")
 MASK=(1<<64)-1
 PAGE=0x10000
 CENTER=0x54000000
@@ -19,6 +20,8 @@ class Form:
 
 
 def decode(n):
+    auth=branch_auth.kind(n)
+    if auth:return Form(auth[0],"branch-auth")
     if n & 0x1f000000 == 0x10000000:
         return Form("adrp" if n>>31 else "adr","branch-address")
     for op, name in ((0xd61f0000,"br"),(0xd63f0000,"blr"),(0xd65f0000,"ret")):
@@ -81,6 +84,7 @@ def inventory(rows):
         for sf in (0,1<<31):
             for value in (0,1,31,32,63):
                 choices.append(sf|0x75000002|cc<<21|value<<15)
+    for n in branch_auth.samples():add(n)
     for n in branchflows.WORDS.values():add(n)
     for op in choices:
         pos,width=imm(op,decode(op))
@@ -114,6 +118,8 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
         def put(name,v):
             at,size=layout.offset[name]; buf[at:at+size]=v.to_bytes(size,"little")
         put("SP",stack);put("NZCV",(i%16)<<28);put("FPCR",(i%4)<<22);put("FPSR",i&31);put("padding",0)
+        if form.category=="branch-auth":
+            _,reg,_=branch_auth.kind(n);put(f"X{reg}",symbols["branch_land"+str(1+i%2)])
         if form.category=="branch-register":
             put(f"X{n>>5&31}",symbols["branch_land"+str(1+i%2)])
         if form.category=="branch-test" and (n&31)!=31:
@@ -153,7 +159,7 @@ class Fixture:
     """
     def __init__(self,items,heavy_only):
         self.items=items; self.pages=defaultdict(dict); self.used=set(); self.sites=[]
-        self.code={}
+        self.auth=any(branch_auth.kind(int(w,16)) for _,w,_ in items)
         for ix,(key,word,chain) in enumerate(items):
             if isinstance(chain,dict) and "flow" in chain:
                 self.sites.append(None);continue
@@ -199,6 +205,8 @@ class Fixture:
         chain=self.items[ix][2]
         if isinstance(chain,dict) and "flow" in chain:return f"flow_start_{ix}"
         return f"hot_{ix}" if word in heavy_only or (isinstance(chain,dict) and "producer" in chain) else f"probe_{ix}"
+    def prepare(self,ix,word,layout):return branch_auth.prepare(int(word,16),ix,layout) if self.auth else []
+    def capture(self,layout):return branch_auth.capture(layout) if self.auth else []
     def assembly(self,layout):
         out=[".text"]
         # Keep true landing choice separate from architectural state. Preserve
@@ -222,7 +230,7 @@ class Fixture:
             out.append(f'.section .br{page:x},"ax",@progbits')
             for at,lines in sorted(records.items()):
                 out += [f".org {at-first}",*lines]
-        return "\n".join(out)+"\n"
+        return "\n".join(out)+"\n"+(branch_auth.storage() if self.auth else "")
     def linker(self):
         # The two bridge VMAs are close enough for a single branch both from
         # the outermost landing and to the shared capture routine in .text.
@@ -261,8 +269,9 @@ def check_reference(entry,blobs,raw,layout,symbols):
             address=pc+disp if form.name=="adr" else (pc&~4095)+4096*disp
             if (n&31)!=31: put(f"X{n&31}",address)
             mark=0
-        elif form.category=="branch-register":
-            target=get(f"X{n>>5&31}")
+        elif form.category in ("branch-auth","branch-register"):
+            reg=branch_auth.kind(n)[1] if form.category=="branch-auth" else (n>>5&31)
+            target=get(f"X{reg}")
             destinations={symbols["branch_land"+str(j)]:j for j in (1,2)}
             mark=destinations[target]
         elif form.category=="branch-direct":
@@ -299,7 +308,7 @@ def check_reference(entry,blobs,raw,layout,symbols):
                 bit=((n>>31)<<5)|(n>>19&31)
                 taken=bool(val&(1<<bit))==(form.name=="tbnz")
             mark=int(taken or distance(n,form)==4)
-        if not flow and form.name in ("bl","blr"): put("X30",pc+4)
+        if not flow and (form.name=="bl" or form.name.startswith("blr")): put("X30",pc+4)
         put("padding",mark)
         actual=raw[i*layout.size:(i+1)*layout.size]
         if bytes(out)!=actual:

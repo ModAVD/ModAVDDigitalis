@@ -48,7 +48,7 @@ import branch
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
     words=("10000001","9000001e","14000001","16000000","95ffffff","54000040",
-           "b5ffffe3","b707ffe3","d61f0000","d63f03c0","d65f0020")
+           "b5ffffe3","b707ffe3","d61f0000","d63f03c0","d65f0020","d63f093f","d73f092a","d65f0bff","d63f0fdf")
     entries=[(w,w,False) for w in words]
     entries += [(f"{w:08x}-{name}",f"{w:08x}",{"flow":name}) for name,w in branch.branchflows.WORDS.items()]
     entries.append(("54000100-flags","54000100",{"producer":0xab020020}))

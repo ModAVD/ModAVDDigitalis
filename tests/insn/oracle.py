@@ -181,6 +181,7 @@ def source(entries,heavy_only=frozenset(),fixture=None):
                 out.append("adc x26,x26,x27")
             out += [f".global end_{ix}",f"end_{ix}:","b capture"]
         out += [".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
+        if fixture is not None and hasattr(fixture,"prepare"):out.extend(fixture.prepare(ix,word,LAYOUT))
         # Initialize scratch memory and its two canaries before loading guest V registers.
         out += adr("x29","data_arena")
         start=LAYOUT["pre_guard"]
@@ -211,6 +212,7 @@ def source(entries,heavy_only=frozenset(),fixture=None):
     out.append(f"add x28,x30,#{start}")
     for off in range(0,LAYOUT.size-start,32):
         out += [f"ldp q0,q1,[x29,#{off}]",f"stp q0,q1,[x28,#{off}]"]
+    if fixture is not None and hasattr(fixture,"capture"):out.extend(fixture.capture(LAYOUT))
     out += [*adr("x0","original_tls"),"ldr x0,[x0]","msr tpidr_el0,x0",
             *adr("x0","safe_stack"),"mov sp,x0",*adr("x9","meta"),"ldr x0,[x9,#16]",
             "cbz x0,report","sub x0,x0,#1","str x0,[x9,#16]","cbnz x0,dispatch",
