@@ -16,16 +16,20 @@ def cache_run(cmd, mode):
     profile=mode=="two-gear"
     worker=check.Worker(cmd,profile)
     out={}
-    def line():
-        buf=bytearray()
+    def line(phase):
+        # The first warm loop can be expensive in interpret-only mode. Use
+        # a bounded phase deadline, not 15 seconds per byte. A timeout is
+        # still an incomplete test, never a successful cache publication.
+        buf=bytearray();deadline=time.monotonic()+120
         while len(buf)<256:
-            c=check.strict_read(worker.proc.stdout.fileno(),1,15)
+            try: c=check.strict_read(worker.proc.stdout.fileno(),1,max(0,deadline-time.monotonic()))
+            except check.ProbeError as exc:raise ValueError(f"{phase}, pid_alive={worker.proc.poll() is None}: {exc}") from exc
             if c==b"\n": return buf.decode("ascii")
             buf.extend(c)
         raise ValueError("oversized cache receipt")
     try:
         for i in range(3):
-            event=line().split()
+            event=line(f"case {i}: waiting for warm acknowledgement").split()
             if len(event)!=6 or event[:2]!=["HOT",str(i)]: raise ValueError("bad cache warm event")
             pc,changed=int(event[2],16),int(event[3],16)
             count=int(event[4])
@@ -50,7 +54,7 @@ def cache_run(cmd, mode):
                     item["maps"][hex(address)]={"ok":valid,"map":hit[2] if hit else None}
                 item["heavy-before"]=all(h["ok"] for h in item["maps"].values())
             check.strict_write(worker.proc.stdin.fileno(),b"g")
-            result=line().split()
+            result=line(f"case {i}: after rewrite").split()
             if len(result)!=5 or result[:2]!=["RESULT",str(i)]: raise ValueError("bad cache result")
             item.update(expected=result[2],actual=result[3],neighbor=result[4])
         rc=worker.proc.wait(timeout=10)

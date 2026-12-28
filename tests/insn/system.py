@@ -237,6 +237,11 @@ def operand_regs(n,name):
         shifts = (0,5,16)
     return tuple(dict.fromkeys((n >> s)&31 for s in shifts))
 
+def tail_inputs(seed,weekly):
+    # These are additional samples after the PR's frozen 54017 pair, not
+    # a replacement for it. KATs and single-value properties have no tail.
+    return 16 if weekly else 2 if seed!=54017 else 0
+
 def seeds(entry, seed, stack, weekly, symbols, layout):
     n=int(entry["word"],16)
     name=entry["form"]
@@ -250,7 +255,7 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
     # Always replay the two original PR-seed samples before supplementing a
     # weekly/custom seed. Fixed XFAILs must not disappear as an artificial
     # XPASS merely because the weekly job asked for additional random values.
-    extra=16 if weekly else 2 if seed!=54017 else 0
+    extra=tail_inputs(seed,weekly)
     rounds=fixed_count+2+extra
     if kat or name=="rnd-status": rounds=1
     result=[]

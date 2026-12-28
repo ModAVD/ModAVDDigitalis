@@ -285,6 +285,8 @@ static int sme_frame(unsigned long idx,char *line,size_t cap) {
     if(illegal) intact &= got.fpsimd && got.fp.fpcr==(1u<<22) && got.fp.fpsr==(1u<<27) && vec;
     for(unsigned j=0;j<sizeof(arena);j++)
         if(illegal || j<16384 || j>=49152) intact &= arena[j]==0xa5;
+    if(!intact)fprintf(stderr,"sme frame idx=%lu gpr=%d sp=%d nzcv=%d fpsimd=%d fpcr=%x fpsr=%x vlow=%d\n",
+                       idx,gpr,got.sp==expect_sp,got.flags==0xa0000000,got.fpsimd,got.fp.fpcr,got.fp.fpsr,vec);
     return snprintf(line,cap,"hwcap=%d cpuinfo=%d runs=%d illegal=%d code=%d addr=%d state=%d base=%u\n",
                     feat,cpu,runs,illegal,got.code,got.addr==got.pc,intact,!!prepared);
 }

@@ -1,0 +1,166 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 633f96e8..d9f3a067 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -405,7 +405,7 @@ void HeavyOptimizerFrontend::BranchRegister(Register target, bool is_link) {
+   }
+   if (is_link && indirect_call_profile_) {
+     auto [first, second] = indirect_call_profile_->PredictionsAt(GetInsnAddr());
+-    if (first && second) {
++    if (first) {
+       builder_.Gen<IndirectJump>(target, first, second);
+       return;
+     }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 1d594bed..82b793a4 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -3049,8 +3049,14 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ProfiledBlrHasMutableSlotFastPaths) {
+   IndirectCallProfile profile;
+   profile.branch_pc = pc;
+   profile.first.store(ToGuestAddr(targets[0]));
+-  profile.second.store(ToGuestAddr(targets[1]));
+   profile.first_confirmed.store(1);
++  MachineCode mono;
++  auto [mono_stop, mono_ok, mono_count] = HeavyOptimizeRegion(
++      pc, &mono, {.end_pc = pc + 4, .indirect_call_profile = &profile});
++  ASSERT_TRUE(mono_ok);
++  EXPECT_EQ(mono_stop, pc + 4);
++  EXPECT_EQ(mono_count, 1u);
++  profile.second.store(ToGuestAddr(targets[1]));
+   profile.second_confirmed.store(1);
+   MachineCode mc, control;
+   auto [stop, ok, count] = HeavyOptimizeRegion(
+@@ -3061,18 +3067,21 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ProfiledBlrHasMutableSlotFastPaths) {
+   EXPECT_EQ(stop, pc + 4);
+   EXPECT_EQ(stop, control_stop);
+   EXPECT_EQ(count, control_count);
+-  EXPECT_GT(mc.code_offset(), control.code_offset());
+-  ScopedExecRegion exec(&mc);
+-  for (unsigned i : {0u,1u,2u,1u,0u}) {
+-    for (bool pending : {false,true}) {
+-      state_.cpu.insn_addr = pc;
+-      state_.cpu.x[17] = ToGuestAddr(targets[i]);
+-      state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+-      state_.pending_signals_status.store(pending ? kPendingSignalsPresent : kPendingSignalsEnabled);
+-      berberis_RunGeneratedCode(&state_, exec.get());
+-      EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(targets[i]));
+-      EXPECT_EQ(state_.cpu.x[30], pc + 4);
+-      EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++  EXPECT_GT(mono.code_offset(), control.code_offset());
++  EXPECT_GT(mc.code_offset(), mono.code_offset());
++  for (auto* body : {&mono, &mc}) {
++    ScopedExecRegion exec(body);
++    for (unsigned i : {0u, 1u, 2u, 1u, 0u}) {
++      for (bool pending : {false, true}) {
++        state_.cpu.insn_addr = pc;
++        state_.cpu.x[17] = ToGuestAddr(targets[i]);
++        state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++        state_.pending_signals_status.store(pending ? kPendingSignalsPresent : kPendingSignalsEnabled);
++        berberis_RunGeneratedCode(&state_, exec.get());
++        EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(targets[i]));
++        EXPECT_EQ(state_.cpu.x[30], pc + 4);
++        EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++      }
+     }
+   }
+   for (auto& target : targets) cache->TestingClearStop(ToGuestAddr(target));
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index fc386f3d..9d81936a 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -651,7 +651,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FoldedConstantsEndBeforeReservedEncoding) {
+   EXPECT_EQ(stop_pc, start + 8);
+ }
+ 
+-TEST_F(Arm64LiteTranslateRegionTest, IndirectCallProfilesOnlyObservedPolymorphicBlr) {
++TEST_F(Arm64LiteTranslateRegionTest, IndirectCallProfilesConfirmedBlrTargets) {
+   if (IsConfigFlagSet(kOptimizedInterRegionABI) ||
+       IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
+     GTEST_SKIP();
+@@ -690,8 +690,11 @@ TEST_F(Arm64LiteTranslateRegionTest, IndirectCallProfilesOnlyObservedPolymorphic
+   run(warm_code, 3, true);
+   EXPECT_EQ(profile->first.load(), 0u);
+   run(warm_code, 0);
++  EXPECT_EQ(profile->PredictionsAt(pc).first, 0u);
+   run(warm_code, 0);
+-  EXPECT_EQ(profile->PredictionsAt(pc).first, 0u);  // mono: no specialization
++  EXPECT_EQ(profile->PredictionsAt(pc).first, ToGuestAddr(target_code[0]));
++  EXPECT_EQ(profile->PredictionsAt(pc).second, 0u);
++  EXPECT_EQ(profile->PredictionsAt(pc + 4).first, 0u);
+   MachineCode baseline_mono, comparison_generic;
+   auto [mono_ok, mono_end] = TryLiteTranslateRegion(pc, &baseline_mono,
+       {.end_pc = pc + sizeof(branch), .indirect_call_profile = profile});
+@@ -699,10 +702,12 @@ TEST_F(Arm64LiteTranslateRegionTest, IndirectCallProfilesOnlyObservedPolymorphic
+       {.end_pc = pc + sizeof(branch)});
+   ASSERT_TRUE(mono_ok && generic_ok);
+   ASSERT_EQ(mono_end, generic_end);
+-  ASSERT_EQ(baseline_mono.code_offset(), comparison_generic.code_offset());
+-  EXPECT_EQ(memcmp(baseline_mono.AddrAs<uint8_t>(0),
+-                   comparison_generic.AddrAs<uint8_t>(0),
+-                   baseline_mono.code_offset()), 0);  // mono byte-identical
++  ASSERT_GT(baseline_mono.code_offset(), comparison_generic.code_offset());
++  HostCode mono = AsHostCode(GetDefaultCodePoolInstance()->Add(&baseline_mono));
++  for (unsigned i : {0u, 1u, 3u, 0u}) {
++    run(mono, i);
++    run(mono, i, true);
++  }
+ 
+   run(warm_code, 1);
+   EXPECT_EQ(profile->PredictionsAt(pc).first, 0u); // one-off target is not enough
+@@ -754,11 +759,16 @@ TEST_F(Arm64LiteTranslateRegionTest, IndirectCallProfilesOnlyObservedPolymorphic
+   state_.cpu.x[17] = target_pc;
+   state_.cpu.x[0] = 0;
+   state_.pending_signals_status.store(kPendingSignalsEnabled);
++  berberis_RunGeneratedCode(&state_, mono);
++  EXPECT_EQ(state_.cpu.x[0], 42u);
++  state_.cpu.x[0] = 0;
++  state_.cpu.insn_addr = pc;
+   berberis_RunGeneratedCode(&state_, settled_code);
+   EXPECT_EQ(state_.cpu.x[0], 42u);
+   EXPECT_EQ(state_.cpu.insn_addr, body_end);
+   cache->InvalidateGuestRange(target_pc, target_pc + 4);
+   ASSERT_TRUE(cache->SetStop(target_pc));
++  run(mono, 0);
+   run(settled_code, 0);  // invalidated target uses the new stop entry
+ 
+   // RET does not allocate a warmup profile even when profiling is enabled.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 4ac1e403..bcfa9580 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -679,7 +679,7 @@ void LiteTranslator::ExitRegionIndirect(Register target, bool is_link) {
+       }
+     } else if (params_.indirect_call_profile) {
+       auto [first, second] = params_.indirect_call_profile->PredictionsAt(GetInsnAddr());
+-      if (first && second) {
++      if (first) {
+         EmitPredictedIndirectDispatch(&as_, target, first, second);
+         return;
+       }
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/indirect_call_profile.h b/runtime_primitives/include/berberis/runtime_primitives/indirect_call_profile.h
+index 382791d5..704ed584 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/indirect_call_profile.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/indirect_call_profile.h
+@@ -25,16 +25,17 @@ struct IndirectCallProfile {
+   std::atomic<uint8_t> overflow{0};  // three or more distinct targets observed
+ 
+   [[nodiscard]] std::pair<GuestAddr, GuestAddr> PredictionsAt(GuestAddr pc) const {
+-    // Both targets must be seen at least twice, not merely two one-off calls.
+-    if (pc != branch_pc || !first_confirmed.load(std::memory_order_acquire) ||
+-        !second_confirmed.load(std::memory_order_acquire)) {
++    // A single repeated target can use the same guarded slot lookup as RET.
++    // Once a second target appears, wait for both to be confirmed.
++    if (pc != branch_pc || !first_confirmed.load(std::memory_order_acquire)) {
+       return {};
+     }
+     uint64_t a = first.load(std::memory_order_acquire);
+     uint64_t b = second.load(std::memory_order_acquire);
+     // Do not canonicalize a guest target. Specialize only already-canonical,
+     // nonzero A64 PCs; malformed/tagged targets retain their generic path.
+-    if (!a || !b || a == b || (a >> 48) || (b >> 48) || (a & 3) || (b & 3) ||
++    if (!a || a == b || (a >> 48) || (b >> 48) || (a & 3) || (b & 3) ||
++        (b && !second_confirmed.load(std::memory_order_acquire)) ||
+         overflow.load(std::memory_order_acquire)) {
+       return {};
+     }

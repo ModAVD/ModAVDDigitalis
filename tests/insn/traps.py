@@ -368,6 +368,8 @@ def run(args,meta,receipts):
                             ran=r.get("executes",r.get("reference_runs",bool(r.get("values"))))
                             if ran:row["observed_positive_reference"]=r.get("source","independent")
                 if profile: row["tier_after"]=worker.require(entry["pc"],wanted)
+                if digitalis and row.get("last_signal",{}).get("signo")==signal.SIGILL and row["last_signal"]["pc_offset"]==0:
+                    row.update(guest_fault_pc=entry["pc"],guest_fault_stage="formal")
                 if entry["form"].startswith("svcr-"):
                     svcr_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue
@@ -407,7 +409,7 @@ def run(args,meta,receipts):
                         print("negative control: wrong trap PC rejected",file=__import__("sys").stderr)
                         raise SystemExit(1)
                     raise check.ProbeError("corrupted trap PC was accepted")
-                row["source"]="native+qemu" if mode!="native" else "native"
+                row["source"]=("native+qemu-undefined" if sig==signal.SIGILL else "native+qemu") if mode!="native" else "native"
                 row["status"]=verdict if verdict=="known-failure" else "undefined-confirmed" if sig==signal.SIGILL else "passed"
                 if verdict=="known-failure": row["expected_frame"]=expected
                 row["reference_supported"]=False  # independent references faulted, too

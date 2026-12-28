@@ -1,0 +1,307 @@
+diff --git a/cpu_emulation/backend/x86_64/code_emit.cc b/cpu_emulation/backend/x86_64/code_emit.cc
+index 7a7a7f6b..5e582904 100644
+--- a/cpu_emulation/backend/x86_64/code_emit.cc
++++ b/cpu_emulation/backend/x86_64/code_emit.cc
+@@ -301,7 +301,7 @@ void IndirectJump::Emit(CodeEmitter* as) const {
+     as->Jmp(*as->exit_label_for_testing());
+     return;
+   }
+-  if (predicted_first_ && predicted_second_) {
++  if (predicted_first_) {
+     EmitPredictedIndirectDispatch(as, x86_64::GetGReg(RegAt(0)),
+                                   predicted_first_, predicted_second_);
+   } else {
+diff --git a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index e560f4f4..d2e3fee7 100644
+--- a/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -304,19 +304,8 @@ void EmitExitGeneratedCode(x86_64::Assembler* as, x86_64::Assembler::Register ta
+   as->Jmp32(kEntryExitGeneratedCode);
+ }
+ 
+-void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target) {
+-  // insn_addr is passed between regions in rax.
+-  if (target != as->rax) {
+-    as->Movq(as->rax, target);
+-  }
+-
+-  if (IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
+-    as->Jmp32(kEntryExitGeneratedCode);
+-    return;
+-  }
+-
+-  EmitCheckSignalsAndMaybeReturn(as);
+-
++// RAX holds the checked guest PC. Reuse this tail on prediction misses.
++static void EmitIndirectLookup(x86_64::Assembler* as, x86_64::Assembler::Register target) {
+   auto* cache = TranslationCache::GetInstance();
+   auto main_table_ptr = cache->main_table_ptr();
+ 
+@@ -351,6 +340,21 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
+   as->Jmp(scratch2);
+ }
+ 
++void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target) {
++  // insn_addr is passed between regions in rax.
++  if (target != as->rax) {
++    as->Movq(as->rax, target);
++  }
++
++  if (IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
++    as->Jmp32(kEntryExitGeneratedCode);
++    return;
++  }
++
++  EmitCheckSignalsAndMaybeReturn(as);
++  EmitIndirectLookup(as, target);
++}
++
+ IndirectCallProfile* AllocateIndirectCallProfile(GuestAddr branch_pc) {
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+   // 2 MiB maximum BSS (32 bytes/site), pages touched lazily. Never recycle slots because
+@@ -456,9 +460,11 @@ void EmitPredictedIndirectDispatch(x86_64::Assembler* as,
+                                    x86_64::Assembler::Register target,
+                                    GuestAddr first,
+                                    GuestAddr second) {
+-  if (!first || !second || first == second ||
++  if (!first || first == second ||
+       (static_cast<uint64_t>(first) >> 48) || (static_cast<uint64_t>(second) >> 48) ||
+       (first & 3) || (second & 3) || IsConfigFlagSet(kOptimizedInterRegionABI) ||
++      // A sampled LR may be arbitrary. Never allocate a child table for it.
++      (!second && !TranslationCache::GetInstance()->GetHostCodePtrIfAllocated(first)) ||
+       IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
+     EmitIndirectDispatch(as, target);
+     return;
+@@ -484,8 +490,10 @@ void EmitPredictedIndirectDispatch(x86_64::Assembler* as,
+     as->Bind(miss);
+   };
+   hit(first);
+-  hit(second);
+-  EmitIndirectDispatch(as, as->rax);
++  if (second) {
++    hit(second);
++  }
++  EmitIndirectLookup(as, as->rax);
+ }
+ 
+ void EmitAllocStackFrame(x86_64::Assembler* as, uint32_t frame_size) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 97595fbb..9fb4da72 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -397,6 +397,12 @@ void HeavyOptimizerFrontend::BranchRegister(Register target, bool is_link) {
+     return;
+   }
+   is_uncond_branch_ = true;
++  // Only RET X30. The link register may have changed since region entry.
++  if (!is_link && return_hint_ &&
++      *static_cast<const uint32_t*>(GetInsnPtr(GetInsnAddr())) == 0xd65f03c0) {
++    builder_.Gen<IndirectJump>(target, return_hint_, GuestAddr{0});
++    return;
++  }
+   if (is_link && indirect_call_profile_) {
+     auto [first, second] = indirect_call_profile_->PredictionsAt(GetInsnAddr());
+     if (first && second) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index af5b21aa..d1d3e2a8 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -115,6 +115,7 @@ class HeavyOptimizerFrontend {
+         code_(static_cast<const uint8_t*>(params.code ? params.code : ToHostAddr<const void>(pc))),
+         pc_(pc),
+         indirect_call_profile_(params.indirect_call_profile),
++        return_hint_(params.return_hint),
+         success_(true),
+         builder_(machine_ir),
+         flag_register_(machine_ir->AllocVReg()),
+@@ -1371,6 +1372,7 @@ class HeavyOptimizerFrontend {
+   const uint8_t* const code_;
+   GuestAddr pc_;
+   const IndirectCallProfile* indirect_call_profile_;
++  GuestAddr return_hint_;
+   bool success_;
+   x86_64::MachineIRBuilder builder_;
+   MachineReg flag_register_;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index b1a5adb8..a3415c06 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -3027,6 +3027,44 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ProfiledBlrHasMutableSlotFastPaths) {
+   for (auto& target : targets) cache->TestingClearStop(ToGuestAddr(target));
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, RetHintChecksActualLinkAndSignals) {
++  if (IsConfigFlagSet(kOptimizedInterRegionABI) ||
++      IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
++    GTEST_SKIP();
++  }
++  static const uint32_t code[] = {0xd65f03c0};  // RET X30
++  static uint32_t targets[2];
++  auto pc = ToGuestAddr(code);
++  auto* cache = TranslationCache::GetInstance();
++  for (auto& target : targets) {
++    ASSERT_TRUE(cache->SetStop(ToGuestAddr(&target)));
++  }
++  MachineCode mc, control;
++  auto [stop, ok, count] = HeavyOptimizeRegion(
++      pc, &mc, {.end_pc = pc + 4, .return_hint = ToGuestAddr(targets)});
++  auto [end, plain, n] = HeavyOptimizeRegion(pc, &control, {.end_pc = pc + 4});
++  ASSERT_TRUE(ok && plain);
++  EXPECT_EQ(stop, end);
++  EXPECT_EQ(count, n);
++  EXPECT_GT(mc.code_offset(), control.code_offset());
++  ScopedExecRegion exec(&mc);
++  for (auto& target : targets) {
++    for (bool pending : {false, true}) {
++      state_.cpu.insn_addr = pc;
++      state_.cpu.x[30] = ToGuestAddr(&target);
++      state_.cpu.flags = CPUState::kFlagCarry;
++      state_.pending_signals_status.store(pending ? kPendingSignalsPresent : kPendingSignalsEnabled);
++      berberis_RunGeneratedCode(&state_, exec.get());
++      EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(&target));
++      EXPECT_EQ(state_.cpu.x[30], ToGuestAddr(&target));
++      EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry);
++    }
++  }
++  for (auto& target : targets) {
++    cache->TestingClearStop(ToGuestAddr(&target));
++  }
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, BranchRegisterBr) {
+   static const uint32_t code[] = {
+       MovzHwX(5, 0xBEEF, 0),  // [0] X5 = 0xBEEF (a sentinel target address)
+diff --git a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+index 38152996..2cdc3cfc 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
++++ b/cpu_emulation/heavy_optimizer/arm64/include/berberis/heavy_optimizer/arm64/heavy_optimize_region.h
+@@ -51,6 +51,7 @@ struct HeavyOptimizeParams {
+   // code for one that did not.
+   bool skip_bailed_without_backedge = false;
+   const IndirectCallProfile* indirect_call_profile = nullptr;
++  GuestAddr return_hint = 0;
+   // If set, a region does not end at an unconditional branch: it goes on at the
+   // next instruction that it jumps to and that has run before, says this
+   // function, and leaves out the ones in between.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index db3f24df..2c3c87ed 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -651,6 +651,11 @@ void LiteTranslator::ExitRegionIndirect(Register target, bool is_link) {
+     EmitExitGeneratedCode(&as_, target);
+     return;
+   }
++  if (!is_link && params_.return_hint &&
++      *static_cast<const uint32_t*>(GetInsnPtr(GetInsnAddr())) == 0xd65f03c0) {
++    EmitPredictedIndirectDispatch(&as_, target, params_.return_hint, 0);
++    return;
++  }
+   if (is_link && !IsConfigFlagSet(kOptimizedInterRegionABI) &&
+       !IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
+     if (params_.enable_self_profiling && params_.indirect_call_profile_out) {
+diff --git a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+index 08e61701..6367aade 100644
+--- a/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
++++ b/cpu_emulation/lite_translator/include/berberis/lite_translator/lite_translate_region.h
+@@ -54,6 +54,7 @@ struct LiteTranslateParams {
+   // immutable profile identity and a snapshot of its atomic observations.
+   IndirectCallProfile** indirect_call_profile_out = nullptr;
+   const IndirectCallProfile* indirect_call_profile = nullptr;
++  GuestAddr return_hint = 0;
+ };
+ 
+ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index bc52fd2a..4bdec8be 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -263,7 +263,8 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+     GuestAddr pc,
+     const void* code,
+     size_t code_size,
+-    const IndirectCallProfile* indirect_call_profile) {
++    const IndirectCallProfile* indirect_call_profile,
++    GuestAddr return_hint = 0) {
+   MachineCode machine_code;
+   bool has_in_region_backedge = false;
+   auto [stop_pc, success, number_of_instructions] =
+@@ -276,6 +277,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
+                            .min_number_of_instructions_with_fma_single = kGearUpMinInsnsWithFmaSingle,
+                            .skip_bailed_without_backedge = true,
+                            .indirect_call_profile = indirect_call_profile,
++                           .return_hint = return_hint,
+                            .has_run = HasRun},
+                           &has_in_region_backedge);
+   // When the heavy frontend bails partway through, the prefix it did translate is
+@@ -358,13 +360,15 @@ void TranslateLockedRegion(GuestAddr pc,
+     // bails on an instruction it does not yet handle, re-lite so the hot region
+     // stays JIT-compiled; only then interpret.
+     std::tie(success, host_code_piece, size, kind) =
+-        HeavyOptimizeAndInstallRegionWithProfile(pc, code, code_size, entry->indirect_call_profile);
++        HeavyOptimizeAndInstallRegionWithProfile(
++            pc, code, code_size, entry->indirect_call_profile, entry->return_hint);
+     if (!success) {
+       // The region is hot and settles on the lite tier for good (no
+       // self-profiling), so let a loop back to its start run in-region.
+       LiteTranslateParams params;
+       params.allow_in_region_loops = true;
+       params.indirect_call_profile = entry->indirect_call_profile;
++      params.return_hint = entry->return_hint;
+       if (code) {
+         params.code = code;
+         params.end_pc = pc + code_size;
+@@ -518,7 +522,7 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+   // self-profiling is enabled, which the default (single-gear) mode never does.
+   CHECK(g_translation_mode == TranslationMode::kTwoGear);
+   const GuestAddr pc = GetInsnPc(state->cpu.insn_addr);
+-  if (!TranslationCache::GetInstance()->IsGearUpDue(pc)) {
++  if (!TranslationCache::GetInstance()->IsGearUpDue(pc, state->cpu.x[30])) {
+     return;
+   }
+   if (!IsOptimizerThreadEnabled() ||
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index c01bc179..5e4d6d4e 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -87,6 +87,9 @@ struct GuestCodeEntry {
+   // Written by the translation owner before publishing first-tier code;
+   // read by the promotion owner after acquiring the entry lock.
+   IndirectCallProfile* indirect_call_profile = nullptr;
++
++  // Sampled under the shard mutex before promotion. A hint, never a saved PC.
++  GuestAddr return_hint = 0;
+ };
+ 
+ // Cache of translated code regions:
+@@ -180,7 +183,7 @@ class TranslationCache {
+ 
+   // Call when the lite translation of pc has counted to config::kGearCheckPeriod. Returns whether to
+   // optimize it now. If not, it counts again.
+-  [[nodiscard]] bool IsGearUpDue(GuestAddr pc);
++  [[nodiscard]] bool IsGearUpDue(GuestAddr pc, GuestAddr return_hint = 0);
+ 
+   // The clock starts again every 18 hours. The worst that can happen is that a region has to run
+   // more often to gear up.
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 6536489d..bcbaa9e9 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -176,7 +176,7 @@ void TranslationCache::PutOffGearUp(GuestAddr pc) {
+   }
+ }
+ 
+-bool TranslationCache::IsGearUpDue(GuestAddr pc) {
++bool TranslationCache::IsGearUpDue(GuestAddr pc, GuestAddr return_hint) {
+   Shard& shard = GetShard(pc);
+   std::lock_guard lock(shard.mutex);
+   auto* entry = shard.LookupGuestCodeEntryUnsafe(pc);
+@@ -184,6 +184,9 @@ bool TranslationCache::IsGearUpDue(GuestAddr pc) {
+     // LockForGearUpTranslation deals with it.
+     return true;
+   }
++  // Only the lite state is writable here. LockForGearUpTranslation changes
++  // the kind under this same mutex before the optimizer reads the sample.
++  entry->return_hint = return_hint;
+   const uint16_t age = GetSeconds() - entry->translation_time;
+   if (age >= config::kSteadyRegionSeconds || entry->num_gear_checks + 1 >= kMaxGearChecks) {
+     return true;

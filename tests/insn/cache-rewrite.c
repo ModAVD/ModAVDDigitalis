@@ -59,11 +59,13 @@ int main(void) {
         if(mprotect(b->base,b->len,PROT_READ|PROT_EXEC)) return 4;
         leaf f=(leaf)(void*)b->entry,neighbor=(leaf)(void*)b->neighbor;
         unsigned expected=idx==1 ? 0x33441122:0x1122, after=idx==1 ? 0x44222703:0x2703;
+        fprintf(stderr,"cache-rewrite case=%d phase=warm\n",idx);fflush(stderr);
         int before_ok=1;
         for(unsigned j=0;j<12288;j++) before_ok &= f()==expected && neighbor()==0x7365;
         printf("HOT %d %" PRIxPTR " %" PRIxPTR " %u %d\n",idx,(uintptr_t)b->entry,(uintptr_t)b->target,idx==1?2:1,before_ok);
         fflush(stdout);
         char go; if(read(0,&go,1)!=1 || go!='g')return 5;
+        fprintf(stderr,"cache-rewrite case=%d phase=write\n",idx);fflush(stderr);
         void *err=NULL;
         if(idx==2) {
             pthread_t t;
@@ -71,6 +73,7 @@ int main(void) {
             asm volatile("isb":::"memory");
         } else err=rewrite(b);
         if(err) return 7;
+        fprintf(stderr,"cache-rewrite case=%d phase=execute-updated\n",idx);fflush(stderr);
         unsigned got=f(), guard=neighbor();
         printf("RESULT %d %08x %08x %08x\n",idx,after,got,guard);fflush(stdout);
         all &= before_ok && got==after && guard==0x7365;

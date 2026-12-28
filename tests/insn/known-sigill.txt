@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+# Encodings that raise SIGILL in Digitalis although an independent reference executes them.
+# These are missing support, not passes.
+# <test key> <mode> <reference source>. Reviewed against CI run 52207195469.
+# check.py fails on any SIGILL of this kind that is not listed, and on a listed one that stops.
+1ee60020 interpret-only native+qemu
+1ee70020 interpret-only native+qemu
+5f10e420 interpret-only native+qemu
+5f10e420 lite-translate-or-interpret native+qemu
+5f10e420 two-gear native+qemu
+5f10e420-consumer interpret-only native+qemu
+5f10e420-consumer lite-translate-or-interpret native+qemu
+5f10e420-consumer two-gear native+qemu
+5f10fc20 interpret-only native+qemu
+5f10fc20 lite-translate-or-interpret native+qemu
+5f10fc20 two-gear native+qemu
+5f1fe420 interpret-only native+qemu
+5f1fe420 lite-translate-or-interpret native+qemu
+5f1fe420 two-gear native+qemu
+5f1ffc20 interpret-only native+qemu
+5f1ffc20 lite-translate-or-interpret native+qemu
+5f1ffc20 two-gear native+qemu
+7f10e420 interpret-only native+qemu
+7f10e420 lite-translate-or-interpret native+qemu
+7f10e420 two-gear native+qemu
+7f10fc20 interpret-only native+qemu
+7f10fc20 lite-translate-or-interpret native+qemu
+7f10fc20 two-gear native+qemu
+7f1fe420 interpret-only native+qemu
+7f1fe420 lite-translate-or-interpret native+qemu
+7f1fe420 two-gear native+qemu
+7f1ffc20 interpret-only native+qemu
+7f1ffc20 lite-translate-or-interpret native+qemu
+7f1ffc20 two-gear native+qemu
+9ee60020 interpret-only native+qemu
+9ee70020 interpret-only native+qemu
+9ef5002d interpret-only qemu
+9ef5002d lite-translate-or-interpret qemu
+9ef5002d two-gear qemu

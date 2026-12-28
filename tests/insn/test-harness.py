@@ -81,3 +81,6 @@ for signo,offset,hw,expected in ((4,0,1,True),(4,4,1,False),(5,0,1,False),(4,0,0
     traps.observed_optional(probe,f"hwcap={hw} cpuinfo=-1 runs=0 illegal=1 code=-6")
     assert bool(probe.get("advertised_missing"))==expected and probe["status"]=="failed"
 
+
+# The host tracer and ISA checks belong to the same cheap CI protocol gate.
+subprocess.run([sys.executable, "-I", "-B", str(oracle.HERE/"test-fp-protocol.py")], check=True)

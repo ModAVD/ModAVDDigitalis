@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle,descriptors,check
+import oracle,descriptors,check,sigill_protocol
 
 
 def system_registers(corpus,tier,by_key):
@@ -52,6 +52,7 @@ def main():
     heavy_only_passed=[]
     undefined_confirmations=[]
     native_defined_guest_undefined=[]
+    decoder_defined_guest_undefined=[]
     faults_with_suspect_frame=[]
     advertised_missing=[]
     for category in descriptors.CATEGORIES:
@@ -76,9 +77,13 @@ def main():
             mode_totals[category,mode]=(len(got),report["elapsed"])
             for key,entry in got.items():
                 by_key.setdefault(key,{})[mode]=entry
+                if getattr(descriptors.OWNERS[category],"observe_tiers",False) and entry["status"] in ("passed","known-failure"):
+                    paths=entry.get("executed_paths","")
+                    if len(paths)!=entry["case_count"] or set(paths)-set("HLIhl"):
+                        errors.append(f"{key}/{mode}: missing runtime tier witness for formal FP input")
                 if mode=="two-gear":
                     defined,lite,heavy=support[entry["word"]]
-                    if defined and heavy and not lite:
+                    if defined and heavy and not lite and entry["status"]!="undefined-confirmed":
                         if entry["expected_tier"]!="heavy" or not entry.get("heavy_before") or not entry.get("tier_after"):
                             errors.append(f"{key}: heavy-only test missing heavy evidence")
                         elif entry["status"] in ("passed","known-failure"):
@@ -88,6 +93,8 @@ def main():
                     faults_with_suspect_frame.append((key,mode))
                 if entry["status"]=="undefined-confirmed":
                     undefined_confirmations.append((key,mode))
+                    if support[entry["word"]][0]:
+                        decoder_defined_guest_undefined.append((key,mode,entry.get("source","-"),entry.get("guest_fault_pc")))
                     if entry.get("reference_supported"):
                         native_defined_guest_undefined.append((key,mode))
                 if entry["status"] not in ("passed","known-failure","undefined-confirmed"):
@@ -119,12 +126,55 @@ def main():
         entry=by_key.get(key,{}).get(mode)
         if entry is None or not 0<=case<entry["case_count"]:
             errors.append(f"known failure is no longer tested: {key}/{mode}/{case}")
+    # The same gate as the per-mode checker, recomputed from the receipts.
+    known_sigill=sigill_protocol.read_known(oracle.HERE/"known-sigill.txt")
+    seen_sigill={(key,mode):by_key[key][mode].get("source") for key,mode in undefined_confirmations
+                 if sigill_protocol.needs_review(by_key[key][mode].get("source"))}
+    for item in sorted(known_sigill.keys()|seen_sigill.keys()):
+        if known_sigill.get(item)!=seen_sigill.get(item):
+            errors.append(f"SIGILL list and results differ: {item[0]}/{item[1]}: "
+                          f"listed {known_sigill.get(item)}, observed {seen_sigill.get(item)}")
+    # The per-mode checker binds every wrong value; the aggregate independently
+    # catches retired categories or keys for which the checker never ran.
+    known_fp_inputs=known_fp_rows=0
+    fp_index={}
+    for path in sorted((oracle.HERE/"known-fp").glob("*.json")):
+        spec=json.loads(path.read_text())
+        category,mode=spec["category"],spec["mode"]
+        if category not in descriptors.CATEGORIES or mode not in oracle.MODES or path.name!=f"{category}--{mode}.json":
+            errors.append(f"unexpected or unscheduled FP error manifest: {path.name}")
+            continue
+        for key in spec["rows"]:
+            entry=by_key.get(key,{}).get(mode,{})
+            if entry.get("status")!="known-failure" or not entry.get("wrong_value_inputs"):
+                errors.append(f"reviewed numerical discrepancy no longer has a matching result: {category}/{key}/{mode}")
+            else:
+                known_fp_inputs+=entry["wrong_value_inputs"]
+                known_fp_rows+=1
+                fp_index.setdefault(category,{}).setdefault(key,{})[mode]=entry["wrong_value_inputs"]
     lines=["# ARM64 comparisons","## Advertised features that faulted"]
     for key,mode in sorted(advertised_missing):
         r=by_key[key][mode]
         lines.append(f"- {key} ({r.get('feature_name','?')}), {mode}: HWCAP={r.get('hwcap_claim','?')}, cpuinfo={r.get('cpuinfo_claim','?')} — {r.get('error','missing')}")
     if not advertised_missing: lines.append("None observed in the available receipts; see missing-shard failures below.")
     lines.append("## Known wrong results")
+    lines.append(f"Scalar FP: {known_fp_inputs} confirmed wrong input observations in {known_fp_rows} variant/mode rows (not passing results). See tests/insn/known-fp/README.md and the exact per-input manifests.")
+    # The GitHub step summary has a 1 MiB ceiling. Enumerate *every* wrong
+    # variant/mode here; link its full input/expected/actual/tier tables rather
+    # than printing hundreds of thousands of duplicate register snapshots.
+    repo=os.getenv("GITHUB_REPOSITORY","")
+    sha=os.getenv("GITHUB_SHA","")
+    version=f"{os.getenv('GITHUB_SERVER_URL','https://github.com')}/{repo}/blob/{sha}/tests/insn/known-fp/" if repo and sha else "tests/insn/known-fp/"
+    for category,items in sorted(fp_index.items()):
+        lines += ["",f"<details><summary>{category}: {len(items)} affected test variants, all listed</summary>","",
+                  "Per-input expected/actual bytes and measured tiers: "+", ".join(
+                      f"[{mode}]({version}{category}--{mode}.json)" for mode in oracle.MODES),"",
+                  "| Encoding / variant | Instruction | "+" | ".join(oracle.MODES)+" |",
+                  "|---|---|"+"---:|"*len(oracle.MODES)]
+        for key,modes in sorted(items.items()):
+            asm=next(iter(by_key[key].values()))["asm"].split()[0]
+            lines.append(f"| `{key}` | {asm} | "+" | ".join(str(modes.get(mode,"-")) for mode in oracle.MODES)+" |")
+        lines += ["","</details>",""]
     listed=[]; grouped={}
     for s in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines():
         if not s or s.startswith("#"): continue
@@ -161,6 +211,8 @@ def main():
         table.append("\t".join(map(str,(key,mode,rec.get("source",rec.get("observed_positive_reference","see independent receipt")),rec.get("feature_name","unknown"),
                      rec.get("hwcap_claim","unknown"),rec.get("cpuinfo_claim","unknown"),rec["status"],rec.get("last_signal",{}).get("si_code","not reported")))))
     Path("native-defined-guest-undefined.tsv").write_text("\n".join(table)+"\n")
+    Path("decoder-defined-guest-undefined.tsv").write_text("encoding\tmode\treference\tguest_fault_pc\n"+"".join(
+        f"{key}\t{mode}\t{source}\t{pc}\n" for key,mode,source,pc in sorted(decoder_defined_guest_undefined)))
     Path("system-registers.tsv").write_text(system_registers(corpus,support,by_key))
     Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\truntime receipts\n"+"\n".join(deferred)+"\n")
     if a.require_closed:
@@ -172,6 +224,7 @@ def main():
               f"Verified as undefined in all three modes (not value passes): {len(full_undefined)} word/chain entries; "
               f"partial: {len(partial_undefined)}, per-mode receipts: {len(undefined_confirmations)}.",
               f"Independent ARM/QEMU values exist but Digitalis raises undefined: {len(native_defined_guest_undefined)} encoding/mode entries.",
+              f"Decoder marked defined, but actual guest execution signaled SIGILL: {len(decoder_defined_guest_undefined)} encoding/mode entries.",
               f"Deferred word inventory: {len(deferred)}; lacking complete three-mode evidence: {len(open_deferred)}.",
               f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "
               f"{len(selected)} including field variants. Remaining: {counts}.",
@@ -182,6 +235,27 @@ def main():
         lines.append(f"| {cat} | {mode} | {count} | {elapsed:.2f} |")
     lines += ["","## Independent whole-program and EL0 property receipts",
               *("- "+s for s in supplement_status)]
+    fp_wrong=sum(e.get("wrong_value_inputs",0) for modes in by_key.values() for e in modes.values())
+    fp_known=sum(e.get("wrong_value_inputs",0) for modes in by_key.values() for e in modes.values()
+                 if e["status"]=="known-failure")
+    if fp_wrong:
+        lines.extend(["", f"Numerically wrong formal FP inputs: {fp_wrong}; of these, exactly matched known wrong results: {fp_known}. These are not value passes."])
+    fp_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values())
+    if fp_random:
+        lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. A test fails on them only when it gets registers wrong that the list never shows for it."])
+    observed = {}
+    for modes in by_key.values():
+        for mode, entry in modes.items():
+            if "executed_paths" in entry:
+                totals = observed.setdefault(mode, {k:0 for k in "HLIhl"})
+                for k in totals:
+                    totals[k] += entry["executed_paths"].count(k)
+    if observed:
+        lines += ["", "## Formal FP execution paths", "Observed paths, including inputs with numerical mismatches; these counts do not denote value passes.", "",
+                  "| Mode | Heavy | Lite | Interpreter | Heavy to interpreter | Lite to interpreter |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for mode, counts in sorted(observed.items()):
+            lines.append("| "+mode+" | "+" | ".join(str(counts[k]) for k in "HLIhl")+" |")
     lines += ["",f"Failures (including missing receipts): {len(errors)}."]
     lines.extend("- "+err for err in errors[:40])
     print("\n".join(lines))
