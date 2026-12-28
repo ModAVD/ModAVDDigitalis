@@ -132,6 +132,12 @@ jobs:
           name: vector-qemu-reference
           path: ${{ runner.temp }}/vector-oracle.tar.gz
           if-no-files-found: error
+      - name: Check the one-process-per-word fixture, its clock and its lists
+        env: {FETCHED: '${{ steps.vector-qemu.outcome }}'}
+        run: |
+          oracle=()
+          if [[ "$FETCHED" == success ]]; then oracle=("$RUNNER_TEMP/arm-oracle/qemu-aarch64"); fi
+          python3 -I -B tests/insn/test-isolated.py "${oracle[@]}"
 
   # The whole run takes about an hour. On a pull request it starts only after a
   # member approves the full-ci environment. Everywhere else this job uses an
@@ -298,6 +304,10 @@ jobs:
             [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] || exit 2
             echo "Baseline commit: $BASE"
             git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
+            if git cat-file -e "$BASE:tests/insn/known-wrong-unlisted.tsv" 2>/dev/null; then
+              git show "$BASE:tests/insn/known-wrong-unlisted.tsv" > "$RUNNER_TEMP/base-unlisted.tsv"
+              flags+=(--base-unlisted "$RUNNER_TEMP/base-unlisted.tsv")
+            fi
             if git cat-file -e "$BASE:tests/insn/memory-pending.tsv" 2>/dev/null; then
               git show "$BASE:tests/insn/memory-pending.tsv" > "$RUNNER_TEMP/base-memory-pending.tsv"
               flags+=(--base-memory-pending "$RUNNER_TEMP/base-memory-pending.tsv")
@@ -461,6 +471,9 @@ jobs:
             # Deliberately corrupt only PC in the same fixed BRK as the native
             # control. Its recorded signal-code difference must NOT hide this.
             key=d4200000
+          elif [[ "$CATEGORY" == sys-isolated ]]; then
+            # Most words here have a listed error. This one never branches.
+            key=f51238bf
           else
             key=$(python3 -c 'import json; rows=json.load(open("interpret-only.json"))["rows"]; print(next(k for k in sorted(rows) if rows[k]["status"] == "passed"))')
           fi
@@ -552,6 +565,8 @@ jobs:
             deferred.tsv
             pending-signal-abi.tsv
             tests/insn/a7-pending.tsv
+            tests/insn/known-isolated.tsv
+            tests/insn/known-state-values.tsv
             native-defined-guest-undefined.tsv
             both-references-guest-undefined.tsv
             decoder-unsupported.tsv
