@@ -62,6 +62,30 @@ def extract(component, dest):
     return entries
 
 
+def restart_as_root(adb, record, attempts=5, pause=time.sleep):
+    """Restart adbd as root. adbd reconnects once more just after boot, which can
+    cut this request off. Repeating it has no other effect, so a dropped
+    connection is retried a few times; a refusal or any other error is not."""
+    for attempt in range(1, attempts + 1):
+        dropped = False
+        try:
+            reply = adb("root").strip()
+            adb("wait-for-device", timeout=240)
+            uid = adb("shell", "id", "-u").strip()
+            outcome = f"{reply}; uid {uid}"
+        except ValueError as error:
+            uid, outcome = None, str(error).strip()
+            dropped = re.search(r": closed$|device offline$|device '[^']*' not found$", outcome) is not None
+        record(f"attempt {attempt}: {outcome}\n")
+        if uid == "0":
+            return
+        if "cannot run as root" in outcome or (uid is None and not dropped):
+            raise ValueError(f"adb root failed: {outcome}")
+        if attempt < attempts:
+            pause(2)
+    raise ValueError(f"adb root did not succeed in {attempts} attempts: {outcome}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--component", type=Path, required=True)
@@ -135,10 +159,8 @@ def main():
         save()
 
     def root():
-        adb("root", log="adb-root.txt")
-        adb("wait-for-device", timeout=240)
-        if adb("shell", "id", "-u").strip() != "0":
-            raise ValueError("Google APIs developer AVD did not support adb root")
+        with (out / "adb-root.txt").open("a", encoding="utf-8") as log:
+            restart_as_root(adb, log.write)
 
     def install_default():
         # This is the documented writable SDK emulator path. Do not change
