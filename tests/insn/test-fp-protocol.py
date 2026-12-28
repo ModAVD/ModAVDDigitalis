@@ -164,3 +164,27 @@ for enc,vname,vbits,x in (("1e624020","V1",64,0x47f0000000000000),
     modes={val(b,"FPCR") for b in data if val(b,vname,vbits//8)==x}
     if enc=="1e624020": assert 0 in modes
     else: assert {r<<22 for r in range(4)}<=modes
+
+# A mixed sign/quiet-bit NaN discrepancy is not advertised as payload-only.
+for buf,nan in ((e,0x7f800001),(a,0xffc00001)):
+    write(buf,"V0",nan); write(buf,"V24",nan)
+assert cl()["kind"]=="nan" and cl()["nan_quiet"] and cl()["nan_sign"]
+# FP16 storage conversion does not imply support for FP16 arithmetic.
+assert guest_caps.required({"word":"1e23c020","asm":"fcvt h0, s1"})==["fp"]
+# The old hash is independently reconstructed from unchanged historical case IDs.
+with tempfile.TemporaryDirectory() as tmp:
+    folder=Path(tmp)
+    base={"key":"fp","mode":"two-gear","case":0,"input":"00"*32,
+          "diffs":[{"field":"FPSR","expected":"01","actual":"00"}]}
+    fresh=dict(base,case=1,input="11"*32)
+    reg=Registry("fp-arithmetic","two-gear",folder)
+    reg.observe("fp",[base],"H")
+    prev=reg.rows["fp"][0]
+    reg.observe("fp",[base,fresh],"Hh")
+    curr=reg.rows["fp"][0]
+    reg.transition["fp"]=({1},prev,curr)
+    reg.confirm_transition("fp",[base,fresh],1)
+    reg.transition["fp"]=({1},"f"*64,curr)
+    try: reg.confirm_transition("fp",[base,fresh],1)
+    except ValueError as exc: assert "fingerprint" in str(exc)
+    else: raise AssertionError("archived pre-existing inputs changed undetected")

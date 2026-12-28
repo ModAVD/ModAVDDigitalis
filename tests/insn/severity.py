@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 
-COUNTS=("value","nan","flags","fpsr","nzcv","qc","qc_lost","derived")
+COUNTS=("value","nan","flags","fpsr","nzcv","qc","qc_lost","derived","nan_sign","nan_quiet")
 
 
 def field(record,layout,name):
@@ -81,11 +81,21 @@ def classify(owner,entry,blob,expected,actual,layout):
                 if "NZCV" in flags and hasattr(owner,"severity_flag_consumers") else set())
     primary=diff-flags-derived-flag_chain
     kinds=[]
+    sign_changed=quiet_changed=False
     for name in primary:
         a,b=field(expected,layout,name),field(actual,layout,name)
         if name in typed:
             if recovered is not None: a,b=recovered
-            kinds.append(lane_kind(a,b,typed[name]))
+            k=lane_kind(a,b,typed[name])
+            kinds.append(k)
+            if k=="nan":
+                for lane in typed[name]:
+                    off,width=lane[:2]
+                    left=int.from_bytes(a[off:off+width],"little")
+                    right=int.from_bytes(b[off:off+width],"little")
+                    fraction=7 if len(lane)>2 and lane[2]=="bf16" else {2:10,4:23,8:52}[width]
+                    sign_changed |= bool((left^right)&(1<<(width*8-1)))
+                    quiet_changed |= bool((left^right)&(1<<(fraction-1)))
         else: kinds.append("value")
     numeric="value" in kinds or (bool(diff&derived) and "nan" not in kinds)
     kind="value" if numeric else "nan" if "nan" in kinds else "flags"
@@ -95,6 +105,7 @@ def classify(owner,entry,blob,expected,actual,layout):
     return {"kind":kind,"fpcr":int.from_bytes(field(blob,layout,"FPCR"),"little"),
             "fpsr":"FPSR" in flags,"nzcv":"NZCV" in flags,"qc":bool((e^a)&qc_mask),
             "qc_lost":bool(e&qc_mask and not a&qc_mask),
+            "nan_sign":kind=="nan" and sign_changed,"nan_quiet":kind=="nan" and quiet_changed,
             "derived":sorted(diff&derived) if kind=="nan" else [],
             "derived_overwrite":bool(recovered is not None and kind=="nan")}
 
@@ -110,7 +121,7 @@ class Report:
         group=fpcr_group(c["fpcr"])
         row=self.counts[tier+"|"+group]
         row[c["kind"]]+=1
-        for k in ("fpsr","nzcv","qc","qc_lost"):
+        for k in ("fpsr","nzcv","qc","qc_lost","nan_sign","nan_quiet"):
             row[k]+=int(c[k])
         row["derived"]+=int(bool(c["derived"]) or c["derived_overwrite"])
         if c["kind"]=="value" and group in ("default","FZ"):
@@ -133,8 +144,8 @@ def summarize(by_key):
             details.extend(report.get("details",[]))
     lines=["## Wrong-result severity (each input once; flag columns may overlap)",
            "No mismatch is waived by this classification. NaN-to-NaN representation differences and exact consumer propagation are kept as raw wrong results.","",
-           "| Mode | Actual tier | FPCR | Different value | NaN representation only | Flags only | FPSR | NZCV | QC differs | QC lost | Derived NaN |",
-           "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+           "| Mode | Actual tier | FPCR | Different value | NaN representation only | Flags only | FPSR | NZCV | QC differs | QC lost | Derived NaN | NaN sign | NaN quiet bit |",
+           "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     # Lead with the denominator that is actionable: default vs. every other
     # FPCR combined; follow it with the disjoint exact control combinations.
     coarse=defaultdict(lambda:{k:0 for k in COUNTS})

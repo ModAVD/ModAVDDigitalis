@@ -313,6 +313,13 @@ def main():
                         extra=[w for w in wrong if w["case"]>=limit]
                         wrong=[w for w in wrong if w["case"]<limit]
                         verdict=frozen.observe(key,wrong,paths)
+                        if "added_fixed_start" in entry:
+                            try:
+                                frozen.confirm_transition(key,wrong,entry["added_fixed_start"])
+                            except ValueError as exc:
+                                row["status"]="failed"; row["error"]=str(exc); row["source"]=source
+                                print(f"{key}: {exc}",file=sys.stderr)
+                                continue  # preserve the other independent encodings' results
                         if verdict in ("failed","unexpected-pass"):
                             row["baseline_changes"]=frozen.changes(key,wrong,paths,entry.get("added_fixed_start",limit))
                         reviewed=frozen.reviewed_fields(key)

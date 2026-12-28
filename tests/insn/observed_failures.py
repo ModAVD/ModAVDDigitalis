@@ -34,6 +34,20 @@ class Registry:
         self.dicts={k:{} for k in ("diffs","indices","patterns")}
         self.rows={}
         self.old={}
+        self.transition={}
+        transition=known_dir/"transition-41.tsv"
+        if transition.is_file():
+            for record in transition.read_text().splitlines():
+                if not record or record.startswith(("#","category\t")): continue
+                cat,m,key,intervals,count,old_digest,new_digest=record.split("\t")
+                if (cat,m)!=(category,mode): continue
+                added=set()
+                for part in intervals.split(","):
+                    first,_,last=part.partition("-")
+                    added.update(range(int(first),int(last or first)+1))
+                if key in self.transition or len(added)!=int(count):
+                    raise ValueError(f"{key}: ambiguous input transition")
+                self.transition[key]=(added,old_digest,new_digest)
         path=known_dir/self.basename
         if path.is_file():
             spec=json.loads(path.read_text())
@@ -90,6 +104,22 @@ class Registry:
         """Which sets of registers this test is already known to get wrong."""
         previous=self.old.get(key)
         return {frozenset(d[0] for d in diffs) for _,diffs,_ in previous[1]} if previous else set()
+
+    def confirm_transition(self,key,wrong,boundary):
+        """For the reviewed update, independently recompute the old input digest.
+        This audit is additive and never accepts a wrong value or opens a future allowance.
+        """
+        if key not in self.transition: return
+        added,old_digest,new_digest=self.transition[key]
+        active=self.rows.get(key)
+        if not active or active[0]!=new_digest: return  # ordinary exact matcher handles drift
+        if {s["case"] for s in wrong if s["case"]>=boundary}!=added:
+            raise ValueError(f"{key}: archived additions not exclusively on the new inputs")
+        previous=sorted((s for s in wrong if s["case"] not in added),key=lambda s:s["case"])
+        h=hashlib.sha256()
+        for s in previous: h.update(struct.pack("<I",s["case"])+bytes.fromhex(s["input"]))
+        if (h.hexdigest() if previous else "-")!=old_digest:
+            raise ValueError(f"{key}: fingerprints of pre-existing failing inputs changed")
 
     def reviewed_cases(self,key):
         reviewed={}

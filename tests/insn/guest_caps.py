@@ -39,7 +39,7 @@ def observe(mode,root,elf):
 def required(entry):
     op=entry["asm"].split()[0].lower()
     n=int(entry["word"],16)
-    # Advanced FP conversions from FEAT_FPRCVT: FCVTMU Xd,Hn (this corpus encoding).
+    # Advanced FP conversions from FEAT_FPRCVT: FCVTMU Dd,Hn (this corpus encoding).
     if n & ~0x3ff == 0x9ef50000: return ["fp","fphp","fprcvt"]
     vector=n>>24 in (0x0e,0x2e,0x4e,0x6e,0x0f,0x2f,0x4f,0x6f,0x5e,0x7e,0x5f,0x7f)
     flags={"asimd" if vector else "fp"}
@@ -57,7 +57,10 @@ def required(entry):
     elif op=="fjcvtzs": flags.add("jscvt")
     elif op.startswith(("frint32","frint64")): flags.add("frint")
     elif op.startswith("luti"): flags.add("lut")
-    if op.startswith(("f","scvtf","ucvtf")) and re.search(r"\b(?:v\d+\.\d*h|h\d+)\b",entry["asm"]):
+    # Baseline FCVT H<->S/D converts storage formats without FP16
+    # arithmetic. QEMU trans_FCVT_s_{hs,sh,hd,dh} checks FP access, not FPHP.
+    base_half_conversion=op=="fcvt" and not vector
+    if not base_half_conversion and op.startswith(("f","scvtf","ucvtf")) and re.search(r"\b(?:v\d+\.\d*h|h\d+)\b",entry["asm"]):
         flags.add("asimdhp" if vector else "fphp")
     return sorted(flags)
 
