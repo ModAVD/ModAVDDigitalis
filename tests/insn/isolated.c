@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Hosted CI only. One process measures one instruction word (isolated.py).
  * Freestanding: the linker script fixes every address, so a wrong jump lands
- * on unmapped memory or on a breakpoint, never in code that happens to be near.
+ * where nothing is executable or on a breakpoint, never in code that happens to be near.
  * The signal handler only reads its frame. It leaves through this program's own
  * checkpoint and never edits the interrupted context. */
 #define _GNU_SOURCE

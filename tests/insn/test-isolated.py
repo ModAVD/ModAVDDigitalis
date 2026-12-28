@@ -93,9 +93,13 @@ rejects(lambda:stand_in("w.write(b'r');w.flush();time.sleep(60)"),"partial")
 print("Exact lists, CPU-bound hang clock and process cleanup validated.")
 
 
-# The real fixture. Words outside the model have a hand-written line.
+# The real fixture. Words outside the model have a hand-written line. QEMU first
+# reserves the whole image range of a static program with PROT_NONE (load_elf_image),
+# so a jump into a gap between two sites is SEGV_ACCERR there, at any gap width.
+# Beyond the end of the image nothing is mapped and it is SEGV_MAPERR.
 fixed={"14000000":"loop pc=pc+0x0 state=same",                                   # B to itself
-       "14040000":"sig=11 code=1 pc=pc+0x100000 addr=pc+0x100000 state=same",    # B to an unmapped page
+       "14040000":"sig=11 code=2 pc=pc+0x100000 addr=pc+0x100000 state=same",    # B into the gap
+       "15c00000":"sig=11 code=1 pc=0x57420800 addr=0x57420800 state=same",      # B beyond the image
        "14000010":"sig=5 code=1 pc=pc+0x40 addr=pc+0x40 state=same",             # B to the BRK filler
        "92800005":"fall X5=0xffffffffffffffff"}                                  # MOV X5,#-1
 words=[*fixed,"d63f03e0","d50b7420"]

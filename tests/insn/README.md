@@ -421,9 +421,11 @@ CMPBR as CBZ/CBNZ, so it falls through where it must branch, or jumps to an
 unrelated address. `isolated.py` has the words, inputs, model and ELF layout,
 `isolated.c` the program, `isolated_run.py` the clock, the comparison and the list.
 
-- **Layout.** Every word has a page of its own, filled with BRK. The next mapping
+- **Layout.** Every word has a page of its own, filled with BRK. The next segment
   is more than 1 MiB away, the reach of CBZ/CBNZ. A wrong jump therefore ends at
-  one exact PC and cannot wander into other code.
+  one exact PC and cannot wander into other code. QEMU and the translator reserve
+  these gaps with PROT_NONE when they load the program, so the si_code of a wrong
+  jump is the measured one, not a statement about what Linux would report.
 - **Inputs.** Eight fixed inputs per CMPBR word (equal, one above, one below,
   sign bit, zero, unrelated bits above the compared width), two for the others.
   Every seed runs the same ones; there is no random tail.

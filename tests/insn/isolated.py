@@ -3,9 +3,10 @@
 
 Each word has a page of its own in a sparse static ELF, and each word runs in a
 process of its own (isolated_run.py). Everything else in that page is a BRK and
-the nearest other mapping is more than 1 MiB away, the reach of CBZ/CBNZ. A word
+the nearest other segment is more than 1 MiB away, the reach of CBZ/CBNZ. A word
 executed as another branch therefore stops at one exact PC instead of running
-whatever code happens to be there.
+whatever code happens to be there. Loaders may reserve the gaps with PROT_NONE,
+so a wrong jump can report SEGV_ACCERR where the gap is empty in the file.
 """
 import hashlib
 import json
