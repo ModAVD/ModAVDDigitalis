@@ -19,7 +19,7 @@ ModAVD 的 Windows 整包自带这个组件，新引擎的 Google Play 实例默
 ## 改补丁或换上游版本
 
 1. 改 `patches/` 或 `upstream.json`，开 PR。增删补丁时一起改 [`patches/README.md`](patches/README.md)。
-2. 检查会编出新的组件、跑完测试，在和 `SHA256SUMS` 对比那一步失败。这时附件 `modavd-digitalis-unpinned` 里已经有组件，可以先拿去上机测试。
+2. 快检查自动跑；编组件和整套测试要等组织成员在运行页批准 `full-ci`，每推一次批一次。批准后，检查会编出新的组件、跑完测试，在和 `SHA256SUMS` 对比那一步失败。这时附件 `modavd-digitalis-unpinned` 里已经有组件，可以先拿去上机测试。
 3. 从同一次运行的 `built-SHA256SUMS` 附件取新清单，替换仓库里的那份，再推一次。构建结果要和新清单一致。测试和这一轮可以同时进行：测过的压缩包里的 `SHA256SUMS` 和仓库里的新清单相同，就是同一个组件。压缩包本身的哈希可能不同，因为里面写着编译日期。
 
 几个 PR 都改了 `patches/` 或 `upstream.json` 时，后合的那个要重做一遍：
