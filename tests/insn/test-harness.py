@@ -724,3 +724,13 @@ with tempfile.TemporaryDirectory() as tmp:
             if worker.ask(index,[inputs[0]],16)!=b"W":raise ValueError("self-loop warm failed")
     finally: worker.stop()
     print("Bounded exact-PC self-loops and independent fall-through capture validated.")
+
+# The baseline audit uses synthetic table entries only. Retiring a row without
+# scheduling its raw primary instruction must fail even if another variant exists.
+before={"11111111":("example","synthetic")}
+if oracle.compare_unlisted(before,{},{"11111111"})!={"11111111"}:
+    raise ValueError("scheduled primary row could not retire its unlisted marker")
+try: oracle.compare_unlisted(before,{},{"11111111-extra"})
+except ValueError as exc:
+    if "without formal tests" not in str(exc):raise
+else:raise ValueError("deleted unlisted row accepted without a primary formal test")

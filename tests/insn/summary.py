@@ -469,7 +469,9 @@ def main():
         errors.append(f"{word}: listed as an unscheduled translation error but no longer pending")
     lines.extend(["", "## Affected by confirmed translation errors, not scheduled yet",
                   f"{len(unlisted)} encodings ("+", ".join(f"{kind} {sum(k==kind for k in unlisted.values())}" for kind in sorted(set(unlisted.values())))+
-                  "). At least 28 were measured wrong, the others take the same decoder path. Not passes: see tests/insn/known-wrong-unlisted.tsv."])
+                  "). Not passes: see tests/insn/known-wrong-unlisted.tsv." if unlisted else "None."])
+    import isolated_run
+    lines.extend(isolated_run.report(by_key,errors))
     lines.extend(["", "## Known wrong results"])
     lines.append(f"Scalar FP and Advanced SIMD: {known_fp_inputs} confirmed wrong input observations in {known_fp_rows} variant/mode rows (not passing results). See tests/insn/known-fp/README.md and the exact per-input manifests.")
     # The GitHub step summary has a 1 MiB ceiling. Enumerate *every* wrong
