@@ -13,6 +13,17 @@ The vector shards use the pinned Debian QEMU 11.1.4 Linux-user executable, authe
 
 
 The accepted guest SIGILL wire receipt (INSNILL!, signal, actual guest fault PC, exit 132) distinguishes real unsupported targets from host timeouts or killed processes. Known SIGILL on an independently executable encoding is listed exactly by key/mode/reference and is never a numeric pass. Fixed inputs include the reviewed 54017 random witness, and extra seed/weekly inputs are separately reported. Every wrong value is classified by actual execution tier, FPCR, explicit output lane semantics, and separate FPSR/NZCV/QC markers; this changes reporting, not the byte comparator. The capability probe runs inside each guest runner to report its own HWCAP and /proc/cpuinfo Features, with actual SIGILL receipts sorted by advertised support. Complete high-priority cases, guest HWCAP words and guest-visible Features (not host capabilities) are archived separately. Weekly input differences are separate from fixed comparisons: a new field in this exact key and mode fails, combinations of previously reviewed fields alone do not. A new kind of default-FPCR numerical error remains a hard failure, except when the same test already shows that kind under another FPCR: each test has only 2 to 9 default-FPCR fixed inputs, so those are counted in the summary until more are added.
+### Vector FADDP .2S after #30
+
+[Run 52341307367](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52341307367) at `5e7069b4` is the first vector matrix with the FADDP change of #30. It changed 30 `FADDP .2S` variants in lite and in two-gear: in each mode 170 fixed inputs now match both references, and another 150 lost only extra FPSR bits (IOC, OFC or IXC) and are still wrong. No input became wrong, and no other register, tier or variant changed. [The audit by variant](known-fp/transition-30-vector.tsv) lists every changed input. The same 30 variants still have an error, so the row counts below stay as they are.
+
+| Mode | Wrong fixed inputs before | Wrong fixed inputs now |
+|---|---:|---:|
+| Interpreter | 400,932 | 400,932 |
+| Lite or interpreter | 536,814 | 536,644 |
+| Two-gear | 580,492 | 580,322 |
+
+The total is now 1,517,898. The section below records the earlier run.
 ## First complete fixed-seed matrix, 2026-12-28
 
 [Run 52261284106](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52261284106) at `d14eab39` has all 12 native ARM and all 12 QEMU reference shards passing. The 36 Digitalis vector shards produced full result artifacts. Exactly 20,702 variant/mode rows with 1,518,238 wrong fixed inputs are registered from that run, only when both reference machines agree. The reference source, input fingerprints, actual execution tiers, expected and actual bytes and case numbers remain in the exact registries. The affected rows are **not value passes**. Each mode also has 230 independently supported variants with precise guest SIGILL at the target, exit 132; these are decoder-rejected instructions, recorded in `known-sigill.txt`, not numerical results.
