@@ -82,5 +82,27 @@ for signo,offset,hw,expected in ((4,0,1,True),(4,4,1,False),(5,0,1,False),(4,0,0
     assert bool(probe.get("advertised_missing"))==expected and probe["status"]=="failed"
 
 
+# A failed or malformed mapping must not erase the next mapping's receipt.
+# Synthetic line transport only; the true publication check stays in the ELF.
+import json
+import supplement
+fake_cache = """
+import sys
+case=int(sys.argv[1])
+if case==0:
+    print('invalid HOT receipt',flush=True)
+else:
+    print(f'HOT {case} 1000 1000 {2 if case==1 else 1} 1',flush=True)
+    if sys.stdin.buffer.read(1)!=b'g': sys.exit(3)
+    want='44222703' if case==1 else '00002703'
+    got='33441122' if case==1 else want
+    print(f'RESULT {case} {want} {got} 00007365',flush=True)
+"""
+rc, detail=supplement.cache_run([sys.executable,"-c",fake_cache],"native")
+samples=json.loads(detail)
+assert rc==1 and samples["0"]["ok"] is False and "bad cache warm event" in samples["0"]["error"]
+assert samples["1"]["ok"] is False and samples["1"]["actual"]!=samples["1"]["expected"]
+assert samples["2"]["ok"] is True and samples["2"]["neighbor"]=="00007365"
+
 # The host tracer and ISA checks belong to the same cheap CI protocol gate.
 subprocess.run([sys.executable, "-I", "-B", str(oracle.HERE/"test-fp-protocol.py")], check=True)
