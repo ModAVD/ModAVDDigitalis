@@ -183,27 +183,64 @@ def inventory(root):
 
 
 def retirement_rows(lines, source):
-    rows = {}
+    """Append-only lifecycle journal. Two legacy columns mean retired."""
+    events = []
+    active = set()
     for line in lines.splitlines():
         if not line or line.startswith("#"):
             continue
-        key, sep, reason = line.partition("\t")
-        if not sep or not key or not reason.strip() or key in rows:
-            raise ValueError(f"{source}: invalid or duplicate retirement row")
-        rows[key] = reason
-    return rows
+        cols = line.split("\t")
+        if len(cols) == 2:
+            key, reason = cols
+            state = "retired"
+        elif len(cols) == 3:
+            key, state, reason = cols
+        else:
+            raise ValueError(f"{source}: invalid retirement event")
+        if not key or not reason.strip() or state not in {"retired", "restored"}:
+            raise ValueError(f"{source}: invalid retirement event")
+        if state == "retired" and key not in active:
+            active.add(key)
+        elif state == "restored" and key in active:
+            active.remove(key)
+        else:
+            raise ValueError(f"{source}: invalid lifecycle transition for {key}")
+        events.append((key, state, reason))
+    return tuple(events)
 
 
-def retirement_errors(required, retired, before_required, before_retired):
-    # A retirement must document an actual disappearance, and historical
-    # entries can't be silently edited or dropped. A still-exported item is
-    # never made optional by declaring it retired.
-    return (before_required - required - retired.keys(),
-            (retired.keys() - before_retired.keys()) - (before_required - required),
-            required & retired.keys(),
-            {key for key, reason in before_retired.items() if retired.get(key) != reason})
+def active_retirements(events):
+    active = set()
+    for key, state, _ in events:
+        if state == "retired":
+            active.add(key)
+        else:
+            active.remove(key)
+    return active
 
 
+def retirement_errors(required, journal, before_required, before_journal):
+    # Historical records are immutable. Each new event must correspond to
+    # the exact observed denominator transition; restoration is not a waiver.
+    active = active_retirements(journal)
+    before_active = active_retirements(before_journal)
+    history_errors = set()
+    if journal[:len(before_journal)] != before_journal:
+        history_errors.update(key for key, _, _ in before_journal)
+    new = journal[len(before_journal):]
+    actual = {(key, state) for key, state, _ in new}
+    expected = ({(key, "retired") for key in before_required - required}
+                | {(key, "restored") for key in required & before_active})
+    missing = expected - actual
+    invented = actual - expected
+    # Retire+restore cycles cannot be asserted within one unchanged baseline.
+    if len(actual) != len(new):
+        invented.update(actual)
+    return ({key for key, state in missing if state == "retired"},
+            {key for key, state in missing if state == "restored"},
+            {f"{key} ({state})" for key, state in invented},
+            required & active,
+            history_errors)
 
 def base_sets(base):
     paths = [HERE.relative_to(REPO).as_posix() + "/" + f for f in
@@ -212,7 +249,7 @@ def base_sets(base):
         # Weekly/menu runs have no PR base. Pull/push use explicit base SHA.
         if os.environ.get("GITHUB_EVENT_NAME") in {"pull_request", "push"}:
             raise ValueError("PR/push has no coverage baseline")
-        return set(), set(), set(), {}
+        return set(), set(), set(), ()
     if not re.fullmatch(r"[a-f0-9]{40}", base):
         raise ValueError("Invalid base SHA")
     old = set(subprocess.check_output(
@@ -220,7 +257,7 @@ def base_sets(base):
         cwd=REPO, text=True).splitlines())
     if not old:
         # First PR introducing this lane.
-        return set(), set(), set(), {}
+        return set(), set(), set(), ()
     if old != set(paths):
         raise ValueError("Incomplete Android coverage baseline")
     retire_path = HERE.relative_to(REPO).as_posix() + "/retired.tsv"
@@ -228,7 +265,7 @@ def base_sets(base):
                                     cwd=REPO, text=True)
     retired = retirement_rows(subprocess.check_output(
         ["git", "show", f"{base}:{retire_path}"], cwd=REPO, text=True),
-        retire_path) if prior.strip() else {}
+        retire_path) if prior.strip() else ()
     sets = tuple(names(subprocess.check_output(
         ["git", "show", f"{base}:{p}"], cwd=REPO, text=True), p) for p in paths)
     return (*sets, retired)
@@ -355,9 +392,10 @@ def main():
     if args.base and args.base != "0"*40:
         retirement = retirement_errors(required, retired, before_pending | before_checked, before_retired)
     else:
-        retirement = (set(), set(), required & retired.keys(), set())
-    regression -= retired.keys()
-    missing_scenarios -= retired.keys()
+        retirement = (set(), set(), set(), required & active_retirements(retired), set())
+    active = active_retirements(retired)
+    regression -= active
+    missing_scenarios -= active
     undeclared = declared ^ done
     if args.table:
         args.table.write_text("item\tstatus\n" + "".join(
@@ -370,9 +408,10 @@ def main():
               ("Reopened checked item", reopened), ("Deleted device scenario", missing_scenarios),
               ("Declared/receipt disagreement", undeclared),
               ("Removed without retirement", retirement[0]),
-              ("Retirement lacks removed baseline entry", retirement[1]),
-              ("Retired but still in denominator", retirement[2]),
-              ("Changed or deleted past retirement", retirement[3]))
+              ("Restored without restoration event", retirement[1]),
+              ("Lifecycle event lacks actual baseline transition", retirement[2]),
+              ("Retired but still in denominator", retirement[3]),
+              ("Changed or deleted past lifecycle event", retirement[4]))
     for title, diff in errors:
         for item in sorted(diff):
             print(f"{title}: {item}", file=sys.stderr)

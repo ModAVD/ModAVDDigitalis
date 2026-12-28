@@ -47,7 +47,7 @@ printf '\ndisk.dataPartition.size=6G\n' >> "$ini"
 emulator -list-avds | grep -Fx digitalis-ci
 emulator -accel-check
 extra=()
-# REVISE-c3: stock API 37 needs the DMA extension. In the exact SDK probe,
+# Stock API 37 needs the DMA extension. In the exact SDK probe,
 # both flags enabled produced a stable platform in both rendering modes.
 # Use the supported software renderer and tested 4 GiB on both shards.
 memory=4096

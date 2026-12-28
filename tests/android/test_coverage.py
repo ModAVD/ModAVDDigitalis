@@ -5,9 +5,9 @@ import unittest
 import json
 from pathlib import Path
 import tempfile
-from coverage import monotonic, rows, retirement_errors, retirement_rows, same_value, collect_receipts
+from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts
 from platform_health import (FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors,
-                             process_identity, PlatformGuard, ProcessIdentityError)
+                             process_identity, PlatformGuard, ProcessIdentityError, SYSTEM_SERVER_COUNT)
 
 # Fork line and PIDs as recorded on API 37 when `pidof zygote64` gave "432 2513".
 # The ps table around those PIDs is written by hand; CI saves the real one.
@@ -37,8 +37,10 @@ class FakeGuard(PlatformGuard):
             return self.table
         if args[:3] == ("logcat", "-b", "all"):
             return self.zygote_log
-        if args[:3] == ("logcat", "-b", "crash"):
+        if args[:3] in (("logcat", "-b", "crash"), ("logcat", "-b", "system")):
             return ""
+        if args == ("shell", "getprop", SYSTEM_SERVER_COUNT):
+            return "1\n"
         if args[:2] == ("shell", "dumpsys"):
             return "GL_EXT_foo " + " ".join(sorted(EXTENSIONS)) + "\n"
         raise AssertionError(f"Unexpected adb query: {args}")
@@ -57,6 +59,8 @@ def good_health(path, prior=False):
         clock = ["2026-01-01T00:00:00Z", identity["boot_id"]]
         for phase in ("start", "end"):
             (path / f"platform-boot-{index}-crash-{phase}.txt").write_text("")
+            (path / f"platform-boot-{index}-system-{phase}.txt").write_text("")
+            (path / f"platform-boot-{index}-system-server-count-{phase}.txt").write_text("1\n")
             (path / f"platform-boot-{index}-surfaceflinger-{phase}.txt").write_text(
                 "GL_EXT_foo " + " ".join(sorted(EXTENSIONS)) + "\n")
             (path / f"platform-boot-{index}-processes-{phase}.txt").write_text(
@@ -66,7 +70,7 @@ def good_health(path, prior=False):
             (path / f"platform-boot-{index}-zygote-log-{phase}.txt").write_text("")
             (path / f"platform-boot-{index}-clock-{phase}.txt").write_text("\n".join(clock) + "\n")
         return {"start": identity, "end": json.loads(json.dumps(identity)),
-                "errors": [], "status": "passed",
+                "errors": [], "status": "passed", "system_server_counts": {"start": "1", "end": "1"},
                 "guest_extensions": {"start": sorted(EXTENSIONS), "end": sorted(EXTENSIONS)},
                 "process_evidence": {phase: {"children": [], "clock": clock}
                                      for phase in ("start", "end")}}
@@ -98,16 +102,30 @@ class CoveragePolicy(unittest.TestCase):
     def test_retirement_requires_actual_removed_item_and_reason(self):
         older = {"old", "remaining"}
         required = {"remaining"}
-        self.assertEqual(retirement_errors(required, {}, older, {})[0], {"old"})
+        self.assertEqual(retirement_errors(required, (), older, ())[0], {"old"})
         retired = retirement_rows("old\tupstream removed symbol\n", "fixture")
-        self.assertFalse(any(retirement_errors(required, retired, older, {})))
-        self.assertEqual(retirement_errors(older, retired, older, {})[2], {"old"})
-        self.assertEqual(retirement_errors(required, {"invented": "no"}, older, {})[1],
-                         {"invented"})
-        self.assertEqual(retirement_errors(required, {}, required, retired)[3], {"old"})
+        self.assertFalse(any(retirement_errors(required, retired, older, ())))
+        self.assertIn("old (retired)", retirement_errors(older, retired, older, ())[2])
+        invented = retirement_rows("invented\tno\n", "fixture")
+        self.assertEqual(retirement_errors(required, invented, older, ())[2], {"invented (retired)"})
+        self.assertEqual(retirement_errors(required, (), required, retired)[4], {"old"})
         with self.assertRaises(ValueError):
             retirement_rows("old\t\n", "fixture")
 
+    def test_restoration_is_an_append_only_real_transition(self):
+        prior = retirement_rows("old\tremoved\n", "fixture")
+        restored = retirement_rows("old\tremoved\nold\trestored\tupstream restored symbol\n", "fixture")
+        self.assertEqual(active_retirements(restored), set())
+        self.assertFalse(any(retirement_errors({"old", "remaining"}, restored, {"remaining"}, prior)))
+        self.assertEqual(retirement_errors({"old", "remaining"}, prior, {"remaining"}, prior)[1], {"old"})
+        self.assertIn("old (restored)", retirement_errors({"remaining"}, restored, {"remaining"}, prior)[2])
+        mutated = retirement_rows("old\tchanged\nold\trestored\tupstream restored symbol\n", "fixture")
+        self.assertEqual(retirement_errors({"old"}, mutated, set(), prior)[4], {"old"})
+        again = retirement_rows(
+            "old\tremoved\nold\trestored\treturned\nold\tretired\tremoved again\n", "fixture")
+        self.assertFalse(any(retirement_errors(set(), again, {"old"}, again[:2])))
+        with self.assertRaises(ValueError):
+            retirement_rows("old\trestored\torphan\n", "fixture")
     def test_value_comparison_does_not_conflate_bool_int_or_strings(self):
         self.assertTrue(same_value({"value": 7, "abi": "arm64"}, {"abi": "arm64", "value": 7}))
         self.assertFalse(same_value(True, 1))
@@ -157,6 +175,23 @@ class CoveragePolicy(unittest.TestCase):
             crash.write_text("123 F libc: Fatal signal 6 in tid 7, pid 8 (testapp)\n")
             self.assertFalse(health_errors(health, path))
 
+    def test_pre_snapshot_system_server_failure_is_not_healthy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            health = good_health(path)
+            (path / "platform-boot-0-system-start.txt").write_text(
+                "F AndroidRuntime: *** FATAL EXCEPTION IN SYSTEM PROCESS: main\n")
+            self.assertTrue(any("Platform crash" in e for e in health_errors(health, path)))
+            health = good_health(path)
+            (path / "platform-boot-0-system-start.txt").write_text(
+                "W Watchdog: *** WATCHDOG KILLING SYSTEM PROCESS\n")
+            self.assertTrue(any("Platform crash" in e for e in health_errors(health, path)))
+            health = good_health(path)
+            (path / "platform-boot-0-system-server-count-start.txt").write_text("2\n")
+            self.assertTrue(any("start count" in e for e in health_errors(health, path)))
+            health = good_health(path)
+            (path / "platform-boot-0-system-server-count-end.txt").unlink()
+            self.assertTrue(any("start count" in e for e in health_errors(health, path)))
     def test_override_alone_is_not_effective_and_guest_extension_required(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)

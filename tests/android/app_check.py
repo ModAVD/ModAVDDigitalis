@@ -24,7 +24,7 @@ LIBRARY = "system/lib64/libberberis_arm64.so"
 RUNNER = "system/bin/berberis_program_runner_binfmt_misc_arm64"
 STOCK_RUNNER = "system/bin/ndk_translation_program_runner_binfmt_misc_arm64"
 JNIVALS = {
-    "boolean": "false|1|true",
+    "boolean": "false|1|true;true|2|false",
     "byte": "-87|1|-101",
     "char": "8877|1|9abc",
     "short": "-28783|1|-30000",
@@ -34,7 +34,7 @@ JNIVALS = {
     "double": "c020800000000000|1|3ff2000000000000",
     "object": "arm64-\u4e2d|java|native|1|true:arm64-\u4e2d",
     "void": "void|1|1d3b5977",
-    "stack-args": "89797|1|44880",
+    "stack-args": "89797|1|44880;-3945|1|-1991",
     "register-natives": "1122334455667788",
     "attach": "-2,0,0,4667,0,-2|1|4660",
     "exception": "java.lang.RuntimeException:probe-from-native|1|java-threw"
@@ -134,11 +134,29 @@ def main():
         guard.begin()
         save()
 
+    root_calls = 0
+
     def root():
-        adb("root", log="adb-root.txt")
-        adb("wait-for-device", timeout=240)
-        if adb("shell", "id", "-u").strip() != "0":
-            raise ValueError("Google APIs developer AVD did not support adb root")
+        # Retry only the SDK adb-root transport disconnect observed in CI,
+        # not permission denial or a guest test. Keep every attempt's output.
+        nonlocal root_calls
+        root_calls += 1
+        for attempt in range(1, 4):
+            log = f"adb-root-{root_calls}-attempt-{attempt}.txt"
+            print(f"adb root call {root_calls}, attempt {attempt}/3", flush=True)
+            try:
+                output = adb("root", log=log)
+            except ValueError as error:
+                print(str(error), flush=True)
+                if attempt == 3 or "unable to connect for root: closed" not in str(error):
+                    raise
+                adb("wait-for-device", timeout=240, log=f"adb-root-{root_calls}-reconnect-{attempt}.txt")
+                continue
+            print(output.strip(), flush=True)
+            adb("wait-for-device", timeout=240, log=f"adb-root-{root_calls}-ready-{attempt}.txt")
+            if adb("shell", "id", "-u").strip() != "0":
+                raise ValueError("Google APIs developer AVD did not support adb root")
+            return
 
     def install_default():
         # This is the documented writable SDK emulator path. Do not change
