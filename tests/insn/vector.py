@@ -10,6 +10,8 @@ import re
 # forms into separate CI jobs. Each word has exactly one stable owner.
 # Record the tier actually executing each formal input (including NaN exits).
 observe_tiers = True
+# Only 2 to 9 fixed inputs of a test use the default FPCR, see severity.Report.
+sparse_default_fixed = True
 SHARDS = 12
 CATEGORIES = tuple(f"vector-{i:02d}" for i in range(SHARDS))
 CRYPTO = {"aesd", "aese", "aesimc", "aesmc", "pmull", "pmull2"}
