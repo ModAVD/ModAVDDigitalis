@@ -157,6 +157,56 @@ TEST(MachineRenameVRegsTest, DataFlowAcrossBasicBlocks) {
   EXPECT_EQ((*it)->RegAt(1), vreg1_in_bb3);
 }
 
+TEST(MachineRenameVRegsTest, UseInSameInstructionAsDefIsLiveIn) {
+  Arena arena;
+  x86_64::MachineIR machine_ir(&arena);
+
+  x86_64::MachineIRBuilder builder(&machine_ir);
+  MachineReg vreg1 = machine_ir.AllocVReg();
+  MachineReg vreg2 = machine_ir.AllocVReg();
+
+  auto* bb1 = machine_ir.NewBasicBlock();
+  auto* bb2 = machine_ir.NewBasicBlock();
+
+  machine_ir.AddEdge(bb1, bb2);
+
+  builder.StartBasicBlock(bb1);
+  builder.Gen<x86_64::MovqRegImm>(vreg1, 0);
+  builder.Gen<x86_64::MovqRegImm>(vreg2, 0);
+  builder.Gen<Branch>(bb2);
+
+  // vreg1 is read by the instruction that writes it, vreg2 only after that.
+  builder.StartBasicBlock(bb2);
+  builder.Gen<x86_64::MovqRegReg>(vreg1, vreg1);
+  builder.Gen<x86_64::MovqRegReg>(vreg2, vreg1);
+  builder.Gen<x86_64::MovqRegReg>(kMachineRegRAX, vreg2);
+  builder.Gen<Jump>(kNullGuestAddr);
+
+  x86_64::RenameVRegs(&machine_ir);
+
+  MachineReg vreg1_in_bb1 = bb1->insn_list().front()->RegAt(0);
+  ASSERT_EQ(bb1->live_out().size(), 1U);
+  EXPECT_EQ(bb1->live_out()[0], vreg1_in_bb1);
+  ASSERT_EQ(bb2->live_in().size(), 1U);
+  EXPECT_EQ(bb2->live_in()[0], vreg1_in_bb1);
+
+  // BB2:
+  // COPY bb2_v1, bb1_v1
+  // MOVQ bb2_v1, bb2_v1
+  // MOVQ bb2_v2, bb2_v1
+  // MOVQ RAX, bb2_v2
+  // JUMP
+  ASSERT_EQ(bb2->insn_list().size(), 5U);
+  auto it = bb2->insn_list().begin();
+  EXPECT_EQ((*it)->opcode(), kMachineOpCopy);
+  MachineReg vreg1_in_bb2 = (*it)->RegAt(0);
+  EXPECT_NE(vreg1_in_bb2, vreg1_in_bb1);
+  EXPECT_EQ((*it)->RegAt(1), vreg1_in_bb1);
+  it++;
+  EXPECT_EQ((*it)->RegAt(0), vreg1_in_bb2);
+  EXPECT_EQ((*it)->RegAt(1), vreg1_in_bb2);
+}
+
 TEST(MachineRenameVRegsTest, DataFlowFromTwoPreds) {
   Arena arena;
   x86_64::MachineIR machine_ir(&arena);

@@ -18,10 +18,10 @@
 #define BERBERIS_BASE_MMAP_POOL_H_
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 
 #include "berberis/base/checks.h"
-#include "berberis/base/lock_free_stack.h"
 #include "berberis/base/mmap.h"
 #include "berberis/base/page_size.h"
 
@@ -35,71 +35,49 @@ class MmapPool {
   static_assert(kBlockSize % kMaxPageSize == 0);
   static_assert(kBlockSize <= kSizeLimit);
 
+  static_assert(kSizeLimit % kBlockSize == 0);
+  static_assert(std::atomic<void*>::is_always_lock_free);
+
  public:
   static void* Alloc() {
-    Node* node = g_nodes_with_available_blocks_.Pop();
-    if (!node) {
-      return MmapOrDie(kBlockSize);
+    // Scan opposite to Free. With no contention this reuses recent blocks
+    // first, keeping the same scratch space hot across translations.
+    for (size_t remaining = slots_.size(); remaining != 0; --remaining) {
+      auto& slot = slots_[remaining - 1];
+      // A relaxed probe avoids writing empty slots. Only the exchange
+      // transfers ownership, including when a block was replaced meanwhile.
+      if (slot.load(std::memory_order_relaxed)) {
+        if (void* block = slot.exchange(nullptr, std::memory_order_acquire)) {
+          return block;
+        }
+      }
     }
-    // Memorize the block before releasing the node since it may be immediately overwritten.
-    void* block = node->block;
-    g_nodes_without_blocks_.Push(node);
-    return block;
+    return MmapOrDie(kBlockSize);
   }
 
   static void Free(void* block) {
-    Node* node = g_nodes_without_blocks_.Pop();
-    if (!node) {
-      return MunmapOrDie(block, kBlockSize);
+    for (auto& slot : slots_) {
+      if (!slot.load(std::memory_order_relaxed)) {
+        void* expected = nullptr;
+        if (slot.compare_exchange_strong(
+                expected, block, std::memory_order_release, std::memory_order_relaxed)) {
+          return;
+        }
+      }
     }
-    node->block = block;
-    g_nodes_with_available_blocks_.Push(node);
+    MunmapOrDie(block, kBlockSize);
   }
 
  private:
-  struct Node {
-    Node* next;
-    void* block;
-  };
-
-  static_assert(kSizeLimit % kBlockSize == 0);
-  using NodesArray = std::array<Node, kSizeLimit / kBlockSize>;
-
-  // Helper wrapper to add a constructor from std::array which can be used for
-  // static member initialization.
-  class FreeNodes : public LockFreeStack<Node> {
-   public:
-    explicit FreeNodes(NodesArray& nodes_arr) {
-      for (auto& node : nodes_arr) {
-        LockFreeStack<Node>::Push(&node);
-      }
-    }
-  };
-
-  // Attention: we cannot use blocks as nodes since a thread may unmap block while another thread
-  // still tries to dereference (node->next) it inside LockFreeStack. So instead we use permanent
-  // array of nodes.
-  static NodesArray g_nodes_;
-  static LockFreeStack<Node> g_nodes_with_available_blocks_;
-  static FreeNodes g_nodes_without_blocks_;
+  // A slot is empty or exclusively owns one block. No links inside a
+  // mapping or a recycled node are followed. A racing scan can miss a
+  // free slot or block, which simply takes the normal fallback path.
+  inline static constinit std::array<std::atomic<void*>, kSizeLimit / kBlockSize> slots_{};
 
   MmapPool() = delete;
 
   friend class MmapPoolTest;
 };
-
-template <size_t kBlockSize, size_t kSizeLimit>
-std::array<typename MmapPool<kBlockSize, kSizeLimit>::Node, kSizeLimit / kBlockSize>
-    MmapPool<kBlockSize, kSizeLimit>::g_nodes_;
-
-template <size_t kBlockSize, size_t kSizeLimit>
-LockFreeStack<typename MmapPool<kBlockSize, kSizeLimit>::Node>
-    MmapPool<kBlockSize, kSizeLimit>::g_nodes_with_available_blocks_;
-
-template <size_t kBlockSize, size_t kSizeLimit>
-typename MmapPool<kBlockSize, kSizeLimit>::FreeNodes
-    MmapPool<kBlockSize, kSizeLimit>::g_nodes_without_blocks_(
-        MmapPool<kBlockSize, kSizeLimit>::g_nodes_);
 
 }  // namespace berberis
 

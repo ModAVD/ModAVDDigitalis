@@ -23,6 +23,9 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
 #include "berberis/runtime_library/runtime_library.h"
+// region digitalis
+#include "berberis/runtime_primitives/optimizer_thread.h"
+// endregion
 #include "berberis/runtime_primitives/translation_cache.h"
 
 namespace berberis {
@@ -49,7 +52,17 @@ void ExecuteGuest(ThreadState* state) {
       }
     }
 
-    auto code = cache->GetHostCodePtr(pc)->load();
+    auto code = cache->PeekHostCode(pc);
+    if (code == kEntryExitGeneratedCode) {
+      // Set by the cache for slots which depend on more than the slot's address.
+      code = cache->GetHostCodeFromSharedSlot(pc);
+    }
+    // region digitalis
+    if (code == kEntryInvalidating) {
+      OptimizerThread::GetInstance()->AbandonInvalidated(pc);
+      continue;
+    }
+    // endregion
     if (code == kEntryStop) {
       break;
     }

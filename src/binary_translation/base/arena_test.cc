@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+#include <bit>
+#include <cstdint>
+
 #include "gtest/gtest.h"
 
 #include "berberis/base/arena_alloc.h"
@@ -95,6 +98,45 @@ TEST_F(ArenaTest, Alloc) {
     }
   }
   ASSERT_GE(ArenaMappedSize(), requested_size);
+}
+
+TEST_F(ArenaTest, ContiguousContainerCanUseFullBlock) {
+  constexpr size_t count = (kBlockSize - sizeof(arena_internal::ArenaBlock)) / sizeof(uint64_t);
+  ArenaVector<uint64_t> values(count, 83, &arena_);
+  ASSERT_EQ(ArenaMappedSize(), kBlockSize);
+  EXPECT_EQ(values.front(), 83u);
+  EXPECT_EQ(values.back(), 83u);
+  values.push_back(92);
+  EXPECT_EQ(values.front(), 83u);
+  EXPECT_EQ(values[count - 1], 83u);
+  EXPECT_EQ(values.back(), 92u);
+  EXPECT_GT(ArenaMappedSize(), 2 * kBlockSize);
+}
+
+TEST_F(ArenaTest, ContainerAboveHalfABlock) {
+  ArenaVector<uint32_t> values(kBlockSize / (2 * sizeof(uint32_t)), 0xabcd, &arena_);
+  ASSERT_EQ(ArenaMappedSize(), kBlockSize);
+  EXPECT_EQ(values.front(), 0xabcdu);
+  EXPECT_EQ(values.back(), 0xabcdu);
+  ArenaVector<uint32_t> more(256, 0x1234, &arena_);
+  EXPECT_EQ(ArenaMappedSize(), kBlockSize);
+  EXPECT_EQ(values.back(), 0xabcdu);
+  EXPECT_EQ(more.front(), 0x1234u);
+}
+
+TEST_F(ArenaTest, ContainerLargerThanBlock) {
+  struct alignas(64) Line {
+    char bytes[64];
+  };
+  ArenaAllocator<Line> alloc(&arena_);
+  auto* p = alloc.allocate(kBlockSize / sizeof(Line));
+  EXPECT_EQ(std::bit_cast<uintptr_t>(p) % alignof(Line), 0u);
+  EXPECT_EQ(ArenaMappedSize(), BigMapSize(kBlockSize, alignof(Line)));
+}
+
+TEST_F(ArenaTest, RawAllocKeepsItsDedicatedMapping) {
+  arena_.Alloc(kBlockSize / 2, 8);
+  EXPECT_EQ(ArenaMappedSize(), BigMapSize(kBlockSize / 2, 8));
 }
 
 TEST_F(ArenaTest, List) {

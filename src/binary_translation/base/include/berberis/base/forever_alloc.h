@@ -34,7 +34,7 @@ namespace berberis {
 // Should only be used for object smaller than memory page.
 class ForeverAllocator {
  public:
-  constexpr ForeverAllocator() : curr_(0) {}
+  constexpr ForeverAllocator() : curr_(0), pages_(0) {}
 
   template <typename T>
   T* Allocate() {
@@ -50,14 +50,32 @@ class ForeverAllocator {
   }
 
  private:
-  uintptr_t AllocatePage() {
-    void* ptr = MmapOrDie(kPageSize);
-    uintptr_t page = std::bit_cast<uintptr_t>(ptr);
+  // Mapping each page on its own would take as long as using it.
+  uintptr_t MapPage() {
+    constexpr size_t kNumMappedPages = 256;
+    uintptr_t pages = pages_.load(std::memory_order_acquire);
+    while (!IsAlignedPageSize(pages)) {
+      if (pages_.compare_exchange_weak(pages, pages + kPageSize - 1, std::memory_order_acq_rel)) {
+        return AlignDownPageSize(pages);
+      }
+    }
+    uintptr_t page = std::bit_cast<uintptr_t>(MmapOrDie(kNumMappedPages * kPageSize));
     CHECK(IsAlignedPageSize(page));
+    uintptr_t rest = page + kPageSize;
+    if (!pages_.compare_exchange_strong(
+            pages, rest + kNumMappedPages - 1, std::memory_order_acq_rel)) {
+      // Another thread did the same and was faster.
+      MunmapOrDie(std::bit_cast<void*>(rest), (kNumMappedPages - 1) * kPageSize);
+    }
+    return page;
+  }
 
+  uintptr_t AllocatePage() {
+    uintptr_t page = MapPage();
     uintptr_t curr = 0;
     if (!curr_.compare_exchange_strong(curr, page, std::memory_order_acq_rel)) {
-      MunmapOrDie(ptr, kPageSize);
+      // Another thread was faster. The page stays unused, which takes no memory. Unmapping it would
+      // make all threads wait that map or unmap something.
       return curr;
     }
     return page;
@@ -88,6 +106,8 @@ class ForeverAllocator {
   }
 
   std::atomic_uintptr_t curr_;
+  // The next page that is mapped but not in use, plus the number of such pages.
+  std::atomic_uintptr_t pages_;
 
   DISALLOW_COPY_AND_ASSIGN(ForeverAllocator);
 };

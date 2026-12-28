@@ -86,6 +86,33 @@ TEST(TableOfTables, GetPointer) {
   ASSERT_EQ(42U, tot.Get(255));
 }
 
+TEST(TableOfTables, UnusedKeyBits) {
+  berberis::TableOfTables<berberis::GuestAddr, uint32_t> tot(42, 2);
+  ASSERT_EQ(tot.unused_key_bits(), 2u);
+  tot.Put(0x1000, 1);
+  tot.Put(0x1004, 2);
+  EXPECT_EQ(tot.Get(0x1000), 1u);
+  EXPECT_EQ(tot.Get(0x1003), 1u);
+  EXPECT_EQ(tot.Get(0x1004), 2u);
+  EXPECT_EQ(tot.Get(0x1008), 42u);
+  EXPECT_EQ(tot.Get(0xffc), 42u);
+  EXPECT_EQ(tot.GetPointer(0x1004), tot.GetPointer(0x1000) + 1);
+
+  // Both ends of a child table and the start of the next one.
+#ifdef BERBERIS_GUEST_LP64
+  constexpr berberis::GuestAddr kTable = berberis::GuestAddr{0x7f12} << 24, kSize = 1 << 24;
+#else
+  constexpr berberis::GuestAddr kTable = berberis::GuestAddr{0x7f12} << 16, kSize = 1 << 16;
+#endif
+  tot.Put(kTable, 3);
+  tot.Put(kTable + kSize - 4, 4);
+  EXPECT_EQ(tot.Get(kTable), 3u);
+  EXPECT_EQ(tot.Get(kTable + kSize - 1), 4u);
+  EXPECT_EQ(tot.Get(kTable + kSize - 8), 42u);
+  EXPECT_EQ(tot.Get(kTable + kSize), 42u);
+  EXPECT_EQ(tot.Get(kTable - 4), 42u);
+}
+
 TEST(TableOfTables, Stress) {
   berberis::TableOfTables<berberis::GuestAddr, uintptr_t> tot(42);
 

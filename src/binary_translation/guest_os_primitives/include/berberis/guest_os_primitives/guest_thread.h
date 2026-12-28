@@ -42,12 +42,20 @@ int CreateNewGuestThread(pthread_t* thread_id,
                          GuestAddr func,
                          GuestAddr arg);
 
+// The kernel API owns the emulated file descriptor table. Protect it for the
+// same interval as the guest runtime locks, including in a non-sharing vfork.
+struct ForkFileLocks {
+  void (*lock)() = [] {};
+  void (*unlock)() = [] {};
+};
+
 pid_t CloneGuestThread(GuestThread* thread,
                        int flags,
                        GuestAddr guest_stack_top,
                        GuestAddr parent_tid,
                        GuestAddr new_tls,
-                       GuestAddr child_tid);
+                       GuestAddr child_tid,
+                       ForkFileLocks files = {});
 
 struct GuestArgumentBuffer;
 void RunGuestPthreadKeyDtor(GuestAddr pc, GuestArgumentBuffer* buf);
@@ -87,6 +95,9 @@ class GuestThread {
   void SetJoinableGuestPthread() { joinable_guest_pthread_ = true; }
   // Counts the calls of the guest thread key destructor (GuestThreadDtor) and returns the count.
   uint8_t CountPthreadKeyDtorRound() { return ++pthread_key_dtor_rounds_; }
+  // For the JNI layer: its record of the JNIEnv this thread used last.
+  void* last_jni_env() const { return last_jni_env_; }
+  void set_last_jni_env(void* jni_env) { last_jni_env_ = jni_env; }
   // endregion
 
   void ProcessPendingSignals();
@@ -174,6 +185,11 @@ class GuestThread {
 
   void* sig_alt_stack_ = nullptr;
   size_t sig_alt_stack_size_ = 0;
+
+  // region digitalis
+  // At the end: the proxy libraries read the members above.
+  void* last_jni_env_ = nullptr;
+  // endregion
 };
 
 using GuestThreadExitListenerFn = void (*)(pid_t);

@@ -17,25 +17,29 @@
 #include "berberis/backend/x86_64/context_liveness_analyzer.h"
 
 #include "berberis/backend/x86_64/machine_ir.h"
-#include "berberis/base/algorithm.h"
-#include "berberis/base/arena_alloc.h"
+#include "berberis/base/arena_vector.h"
 
 namespace berberis::x86_64 {
 
 void ContextLivenessAnalyzer::Init() {
+  // Take the blocks from the end of the list, to foster faster liveness
+  // propagation from successors to predecessors.
   // TODO(b/179708579): For better post order approximation need to implement an
   // analog of BackwardDataFlowWorkList from High-level IR.
-  MachineBasicBlockList worklist(machine_ir_->bb_list().rbegin(),
-                                 machine_ir_->bb_list().rend(),
-                                 ArenaAllocator<MachineBasicBlock*>(machine_ir_->arena()));
+  ArenaVector<MachineBasicBlock*> worklist(machine_ir_->bb_list().begin(),
+                                           machine_ir_->bb_list().end(),
+                                           machine_ir_->arena());
+  ArenaVector<bool> in_worklist(machine_ir_->NumBasicBlocks(), true, machine_ir_->arena());
   while (!worklist.empty()) {
     auto* bb = worklist.back();
     worklist.pop_back();
+    in_worklist[bb->id()] = false;
     if (VisitBasicBlock(bb)) {
       // Since there is a change we need to process preds again.
       for (auto edge : bb->in_edges()) {
         auto* pred_bb = edge->src();
-        if (!Contains(worklist, pred_bb)) {
+        if (!in_worklist[pred_bb->id()]) {
+          in_worklist[pred_bb->id()] = true;
           worklist.push_back(pred_bb);
         }
       }

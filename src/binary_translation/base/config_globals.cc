@@ -175,11 +175,13 @@ std::string ToString(ConfigFlag flag) {
     case kGlobalContextOptimization:
       return "global-context-optimization";
     // region digitalis
-    case kDisableIrCheck:
-      return "disable-ir-check";
+    case kEnableIrCheck:
+      return "enable-ir-check";
     case kGlibcHostThreadIdHandoff:
       return "glibc-host-thread-id-handoff";
     // endregion
+    case kRuntimeDiagnostics:
+      return "runtime-diagnostics";
     case kNumConfigFlags:
       break;
   }
@@ -242,6 +244,20 @@ const char* GetTranslationModeConfig() {
 const char* GetProfilingConfig() {
   static ConfigStr var("BERBERIS_PROFILING", "berberis.profiling");
   return var.get();
+}
+
+bool AreMfenceBarriersForced() {
+  static ConfigStr var("BERBERIS_MFENCE_BARRIERS", "berberis.mfence_barriers");
+  return var.get() != nullptr && var.get()[0] == '1';
+}
+
+bool IsOptimizerThreadEnabled() {
+  static const bool enabled = [] {
+    static ConfigStr var("BERBERIS_OPTIMIZER_THREAD", "berberis.optimizer_thread");
+    const char* str = var.get();
+    return str == nullptr || strcmp(str, "0") != 0;
+  }();
+  return enabled;
 }
 
 uintptr_t GetEntryPointOverride() {

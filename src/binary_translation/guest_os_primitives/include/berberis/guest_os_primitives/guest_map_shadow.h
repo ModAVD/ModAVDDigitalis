@@ -57,8 +57,9 @@ class GuestMapShadow {
   // Check if region start..start+size is fully executable.
   [[nodiscard]] bool IsExecutable(GuestAddr start, size_t size) const;
 
-  // Mark region start..start+size as executable.
-  void SetExecutable(GuestAddr start, size_t size);
+  // Mark region start..start+size as executable. A new mapping replaces the code that was there,
+  // other than a change of the protection.
+  void SetExecutable(GuestAddr start, size_t size, bool is_new_mapping = false);
 
   // Mark region start..start+size as not executable.
   void ClearExecutable(GuestAddr start, size_t size);
@@ -68,6 +69,10 @@ class GuestMapShadow {
   void AddProtectedMapping(const void* start, const void* end);
 
   [[nodiscard]] bool IntersectsWithProtectedMapping(const void* start, const void* end);
+
+  // See TranslationCache::LockForFork.
+  void LockForFork() { mutex_.lock(); }
+  void UnlockAfterFork() { mutex_.unlock(); }
 
   static GuestMapShadow* GetInstance();
 

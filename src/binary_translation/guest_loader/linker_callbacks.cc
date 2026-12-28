@@ -25,6 +25,7 @@
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 #include <chrono>
 
+#include "berberis/base/config_globals.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #endif
 // endregion
@@ -123,28 +124,34 @@ void* GuestLoader::DlOpenExt(const char* libpath, int flags, const android_dlext
   // The Set/Clear counts isolate "linker mprotect churn" as a fraction of the
   // total wall-clock — Qt6Widgets vs Qt6Network etc. arm64-guest only.
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  TRACE_AND_ALOGD(
-      "berberis: DlOpen ENTER libpath=\"%s\" flags=0x%x",
-      libpath ? libpath : "(null)",
-      flags);
-  GuestMapShadowResetExecutableCounts();
-  auto t0 = std::chrono::steady_clock::now();
+  const bool diagnostics = RuntimeDiagnosticsEnabled();
+  std::chrono::steady_clock::time_point t0;
+  if (diagnostics) {
+    TRACE_AND_ALOGD(
+        "berberis: DlOpen ENTER libpath=\"%s\" flags=0x%x",
+        libpath ? libpath : "(null)",
+        flags);
+    GuestMapShadowResetExecutableCounts();
+    t0 = std::chrono::steady_clock::now();
+  }
 #endif
   // endregion
   auto handle = linker_callbacks_.dlopen_ext_fn_(libpath, flags, extinfo, caller_addr_);
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  auto t1 = std::chrono::steady_clock::now();
-  auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-  auto set_count = GuestMapShadowGetSetExecutableCount();
-  auto clear_count = GuestMapShadowGetClearExecutableCount();
-  TRACE_AND_ALOGD(
-      "berberis: DlOpen EXIT  %lldms set=%llu clear=%llu libpath=\"%s\" handle=%p",
-      (long long)ms,
-      (unsigned long long)set_count,
-      (unsigned long long)clear_count,
-      libpath ? libpath : "(null)",
-      handle);
+  if (diagnostics) {
+    auto t1 = std::chrono::steady_clock::now();
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    auto set_count = GuestMapShadowGetSetExecutableCount();
+    auto clear_count = GuestMapShadowGetClearExecutableCount();
+    TRACE_AND_ALOGD(
+        "berberis: DlOpen EXIT  %lldms set=%llu clear=%llu libpath=\"%s\" handle=%p",
+        (long long)ms,
+        (unsigned long long)set_count,
+        (unsigned long long)clear_count,
+        libpath ? libpath : "(null)",
+        handle);
+  }
 #endif
   // endregion
   TRACE("GuestLoader::DlOpen(...) = %p", handle);

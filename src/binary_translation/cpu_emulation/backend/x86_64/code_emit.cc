@@ -17,6 +17,7 @@
 #include "berberis/backend/x86_64/code_emit.h"
 
 #include <iterator>  // std::next
+#include <limits>
 #include <utility>
 
 #include "berberis/assembler/x86_64.h"
@@ -138,14 +139,20 @@ void EmitRecoveryLabels(CodeEmitter* as, const RecoveryLabels& labels) {
 
   auto* exit_label = as->MakeLabel();
 
-  for (auto pair : labels) {
+  size_t remaining = labels.size();
+  for (const auto& pair : labels) {
     as->Bind(pair.first);
     // EmitExitGeneratedCode is more efficient if receives target in rax.
     as->Movq(as->rax, pair.second);
-    // Exit uses Jmp to full 64-bit address and is 14 bytes long, which is expensive.
-    // Thus we generate local relative jump to the common exit label here.
-    // It's up to 5 bytes, but likely 2-bytes since distance is expected to be short.
-    as->Jmp(*exit_label);
+    // The last row falls into the shared unwind. Working backwards, each
+    // following row in rel8 range has at most one MOVABS and a short JMP.
+    constexpr size_t kMaxShortRow = 10 + 2;
+    --remaining;
+    if (remaining > std::numeric_limits<int8_t>::max() / kMaxShortRow) {
+      as->Jmp(*exit_label);
+    } else if (remaining != 0) {
+      as->JmpShort(*exit_label);
+    }
   }
 
   as->Bind(exit_label);
@@ -301,7 +308,12 @@ void IndirectJump::Emit(CodeEmitter* as) const {
     as->Jmp(*as->exit_label_for_testing());
     return;
   }
-  EmitIndirectDispatch(as, x86_64::GetGReg(RegAt(0)));
+  if (predicted_first_) {
+    EmitPredictedIndirectDispatch(as, x86_64::GetGReg(RegAt(0)),
+                                  predicted_first_, predicted_second_);
+  } else {
+    EmitIndirectDispatch(as, x86_64::GetGReg(RegAt(0)));
+  }
 }
 
 void Copy::Emit(CodeEmitter* as) const {

@@ -17,7 +17,9 @@
 #include "gtest/gtest.h"
 
 #include <memory>
+#include <thread>
 
+#include "berberis/base/config.h"  // kGuestPageSize
 #include "berberis/base/large_mmap.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_state/guest_addr.h"
@@ -172,6 +174,46 @@ TEST_F(GuestMapShadowTest, GetExecutableRegionSize) {
   ExpectExecRegionSize<true, kGuestRegionSize / 2>(kGuestAddr + kGuestRegionSize / 2,
                                                    kGuestRegionSize);
   ExpectExecRegionSize<true, kGuestRegionSize>(kGuestAddr, kGuestRegionSize * 2);
+}
+
+TEST_F(GuestMapShadowTest, UnalignedPrefixAndFinalPartialByte) {
+  const size_t page = config::kGuestPageSize;
+  for (size_t shift = 0; shift < 8; ++shift) {
+    const GuestAddr begin = (kGuestAddr / page + shift) * page;
+    for (size_t length = 1; length <= 25; ++length) {
+      shadow_.SetExecutable(begin, length * page);
+      auto [executable, count] = shadow_.GetExecutableRegionSize(begin + 7, 33 * page);
+      EXPECT_TRUE(executable);
+      EXPECT_EQ(count, length * page - 7);
+      auto [leading_exec, leading_count] =
+          shadow_.GetExecutableRegionSize(begin - 17 * page + 3, 20 * page);
+      EXPECT_FALSE(leading_exec);
+      EXPECT_EQ(leading_count, 17 * page - 3);
+      auto [within, bytes] =
+          shadow_.GetExecutableRegionSize(begin + 7, length * page - 9);
+      EXPECT_TRUE(within);
+      EXPECT_EQ(bytes, length * page - 7);
+      shadow_.ClearExecutable(begin, length * page);
+    }
+  }
+}
+
+TEST_F(GuestMapShadowTest, UpdateNeighboringPagesInTwoThreads) {
+  auto update = [this](GuestAddr page) {
+    int num_lost_updates = 0;
+    for (int i = 0; i < 100000; i++) {
+      shadow_.SetExecutable(page, 1);
+      num_lost_updates += !shadow_.IsExecutable(page, 1);
+      shadow_.ClearExecutable(page, 1);
+      num_lost_updates += shadow_.IsExecutable(page, 1);
+    }
+    return num_lost_updates;
+  };
+  int other_num_lost_updates = 0;
+  std::thread other([&] { other_num_lost_updates = update(kGuestAddr); });
+  EXPECT_EQ(update(kGuestAddr + config::kGuestPageSize), 0);
+  other.join();
+  EXPECT_EQ(other_num_lost_updates, 0);
 }
 
 }  // namespace

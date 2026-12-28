@@ -25,6 +25,17 @@ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached);
 void DetachCurrentThread();
 void InsertCurrentThread(GuestThread* thread, bool register_dtor);
 
+// region digitalis
+// Call before a raw CLONE_VM clone: the child runs on the caller's host TLS, so from then on
+// neither of them may be found by a thread-local. End it if the child is known to be gone.
+void BeginHostTlsSharing();
+void EndHostTlsSharing();
+
+// Call with host signals blocked, for both host fork and the guest clone syscall.
+void LockGuestRuntimeForFork(ForkFileLocks files);
+void UnlockGuestRuntimeAfterFork(ForkFileLocks files, bool in_child);
+// endregion
+
 }  // namespace berberis
 
 #endif  // BERBERIS_GUEST_OS_PRIMITIVES_GUEST_THREAD_MANAGER_IMPL_H_

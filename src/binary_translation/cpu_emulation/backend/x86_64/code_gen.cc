@@ -30,8 +30,11 @@
 #include "berberis/backend/x86_64/merge_basic_blocks.h"
 #include "berberis/backend/x86_64/read_flags_optimizer.h"
 // region digitalis
+#include "berberis/backend/x86_64/cross_block_guest_context_optimizer.h"
+#include "berberis/backend/x86_64/guest_flags_optimizer.h"
 #include "berberis/backend/x86_64/place_blocks_before_branch_targets.h"
 #include "berberis/backend/x86_64/remove_nop_reg_moves.h"
+#include "berberis/backend/x86_64/simplify_scalar_simd_moves.h"
 #include "berberis/backend/x86_64/use_lea_for_copied_adds.h"
 #include "berberis/backend/x86_64/use_vex_three_operand_forms.h"
 // endregion
@@ -49,10 +52,9 @@ namespace berberis::x86_64 {
 void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodeParams& params) {
   LowerSSAInstructions(machine_ir);
   // region digitalis
-  // MachineIR validation costs a full IR walk per translation; production
-  // images opt out via ro.berberis.flags=disable-ir-check, while host tests
-  // (no flags configured) always validate.
-  if (!IsConfigFlagSet(kDisableIrCheck)) {
+  // MachineIR validation costs a full IR walk per translation: only the tests
+  // (see tests_main.cc) and debugging ask for it.
+  if (IsConfigFlagSet(kEnableIrCheck)) {
     // endregion
     CHECK_EQ(CheckMachineIR(*machine_ir), kMachineIRCheckSuccess);
     // region digitalis
@@ -67,6 +69,11 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
   if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {
     // Must be called before any IR passes which introduce bb live_in's and live_out's
     MergeBasicBlocks(machine_ir);
+    // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    ThreadGuestFlagBranches(machine_ir);
+#endif
+    // endregion
   }
 
   // Required unconditionally by RenameVRegs.
@@ -74,10 +81,17 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
 
   if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {
     MoveColdBlocksToEnd(machine_ir);
+    // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    OptimizeGuestFlags(machine_ir);
+#endif
+    // endregion
     RemoveLoopGuestContextAccesses(machine_ir);
     // region digitalis
-    // Values the local pass cannot carry past the end of a recovery split.
-    ForwardGuestContextGetsAcrossRecoverySplits(machine_ir);
+    OptimizeGuestContextAcrossBlocks(machine_ir);
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    ForwardCopiesAcrossBlocks(machine_ir);
+#endif
     // endregion digitalis
   }
 
@@ -85,8 +99,18 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
   RenameVRegs(machine_ir);
 
   if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {
+    // region digitalis
+    // The passes before RenameVRegs also work within a block and see through
+    // resume exits, so there is nothing left for these two.
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    ReorderBasicBlocksInReversePostOrder(machine_ir);
+#else
+    // endregion
     RemoveLocalGuestContextAccesses(machine_ir);
     RemoveRedundantPut(machine_ir);
+    // region digitalis
+#endif
+    // endregion
     FoldInsns(machine_ir);
     // Call this after all phases that create copy instructions.
     // region digitalis
@@ -110,6 +134,9 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
     RenameCopyUses(machine_ir);
     // region digitalis
 #endif
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    SimplifyScalarSimdMoves(machine_ir);
+#endif
     // endregion
     RemoveDeadCode(machine_ir);
     OptimizeReadFlags(machine_ir);
@@ -119,7 +146,8 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
     }
     UseLeaForCopiedAdds(machine_ir);
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-    ForwardSingleUseCopies(machine_ir);
+    ForwardReadOnlySimdCopies(machine_ir);
+    ForwardLocalCopies(machine_ir);
 #endif
     // endregion
   }
@@ -144,7 +172,7 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
   }
 
   // region digitalis
-  if (!IsConfigFlagSet(kDisableIrCheck)) {
+  if (IsConfigFlagSet(kEnableIrCheck)) {
     // endregion
     CHECK_EQ(CheckMachineIR(*machine_ir), kMachineIRCheckSuccess);
     // region digitalis

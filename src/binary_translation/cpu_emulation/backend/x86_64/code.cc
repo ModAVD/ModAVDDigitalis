@@ -153,6 +153,12 @@ IndirectJump::IndirectJump(MachineReg target)
   regs_[0] = target;
 }
 
+IndirectJump::IndirectJump(MachineReg target, GuestAddr first, GuestAddr second)
+    : IndirectJump(target) {
+  predicted_first_ = first;
+  predicted_second_ = second;
+}
+
 IndirectJump::IndirectJump(MachineReg target, WithOptimizedABI)
     : MachineInsn(kMachineOpIndirectJump,
                   1 + 6,
@@ -162,7 +168,10 @@ IndirectJump::IndirectJump(MachineReg target, WithOptimizedABI)
   regs_[0] = target;
 }
 
-IndirectJump::IndirectJump(const IndirectJump& insn) : MachineInsn(insn, regs_) {
+IndirectJump::IndirectJump(const IndirectJump& insn)
+    : MachineInsn(insn, regs_),
+      predicted_first_(insn.predicted_first_),
+      predicted_second_(insn.predicted_second_) {
   for (size_t i = 0; i < arraysize(regs_); i++) {
     regs_[i] = insn.regs_[i];
   }

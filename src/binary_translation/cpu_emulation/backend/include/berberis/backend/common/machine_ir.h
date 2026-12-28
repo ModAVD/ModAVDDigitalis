@@ -244,12 +244,20 @@ class MachineInsn {
     regs_[i] = reg;
   }
 
+  // Array of NumRegOperands() registers, for passes that visit all of them.
+  [[nodiscard]] const MachineReg* reg_operands() const { return regs_; }
+  [[nodiscard]] MachineReg* reg_operands() { return regs_; }
+
   [[nodiscard]] bool has_side_effects() const {
     return (kind_ == kMachineInsnSideEffects) || recovery_info_.bb ||
            (recovery_info_.pc != kNullGuestAddr) ||
            // Instructions not touching registers are always only used for their other side effects.
            NumRegOperands() == 0;
   }
+
+  // region digitalis
+  void set_has_side_effects() { kind_ = kMachineInsnSideEffects; }
+  // endregion
 
   [[nodiscard]] bool is_copy() const { return kind_ == kMachineInsnCopy; }
 
@@ -589,6 +597,7 @@ class IndirectJump final : public MachineInsn {
   struct WithOptimizedABI {};
 
   explicit IndirectJump(MachineReg src);
+  IndirectJump(MachineReg src, GuestAddr first, GuestAddr second);
   IndirectJump(MachineReg src, WithOptimizedABI tag);
 
   [[nodiscard]] std::string GetDebugString() const override;
@@ -603,6 +612,8 @@ class IndirectJump final : public MachineInsn {
   MachineInsnList Lower(Arena* arena) const override;
   // Target and ABI outputs.
   MachineReg regs_[1 + 6];
+  GuestAddr predicted_first_ = 0;
+  GuestAddr predicted_second_ = 0;
 };
 
 // Copy the value of given size between registers/memory.

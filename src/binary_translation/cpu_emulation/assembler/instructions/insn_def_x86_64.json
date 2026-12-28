@@ -521,13 +521,26 @@
     },
     {
       "encodings": {
+        "Lock Addq": { "opcodes": [ "F0", "01" ], "type": "reg_to_rm" },
+        "Lock Andq": { "opcodes": [ "F0", "21" ], "type": "reg_to_rm" },
+        "Lock Orq": { "opcodes": [ "F0", "09" ], "type": "reg_to_rm" },
+        "Lock Xorq": { "opcodes": [ "F0", "31" ], "type": "reg_to_rm" }
+      },
+      "args": [
+        { "class": "Mem64", "usage": "use_def" },
+        { "class": "GeneralReg64", "usage": "use" },
+        { "class": "FLAGS", "usage": "def" }
+      ]
+    },
+    {
+      "encodings": {
         "Lock Xaddq": { "opcodes": [ "F0", "0F", "C1" ], "type": "reg_to_rm" },
         "Xaddq": { "opcodes": [ "0F", "C1" ], "type": "reg_to_rm" }
       },
       "args": [
         { "class": "Mem64", "usage": "use_def" },
         { "class": "GeneralReg64", "usage": "use_def" },
-        { "class": "FLAGS", "usage": "use_def" }
+        { "class": "FLAGS", "usage": "def" }
       ]
     },
     {
@@ -757,6 +770,26 @@
         { "class": "XmmReg", "usage": "def" },
         { "class": "XmmReg", "usage": "use" },
         { "class": "XmmReg", "usage": "use" }
+      ]
+    },
+    {
+      "encodings": {
+        "Vcvtsi2sdq": { "feature": "AVX", "opcodes": [ "C4", "01", "83", "2A" ], "type": "vex_rm_to_reg" }
+      },
+      "args": [
+        { "class": "FpReg64", "usage": "def" },
+        { "class": "XmmReg", "usage": "use" },
+        { "class": "GeneralReg64/Mem64", "usage": "use" }
+      ]
+    },
+    {
+      "encodings": {
+        "Vcvtsi2ssq": { "feature": "AVX", "opcodes": [ "C4", "01", "82", "2A" ], "type": "vex_rm_to_reg" }
+      },
+      "args": [
+        { "class": "FpReg32", "usage": "def" },
+        { "class": "XmmReg", "usage": "use" },
+        { "class": "GeneralReg64/Mem64", "usage": "use" }
       ]
     },
     {

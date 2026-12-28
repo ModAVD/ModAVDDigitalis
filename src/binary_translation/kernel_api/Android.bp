@@ -311,6 +311,7 @@ cc_test_library {
     name: "libberberis_kernel_api_arm64_unit_tests",
     defaults: ["berberis_test_library_defaults_64"],
     srcs: [
+        "arm64/file_lookup_test.cc",
         "arm64/futex_eintr_test.cc",
         "arm64/mmap_bss_zero_test.cc",
         "arm64/seccomp_neuter_test.cc",

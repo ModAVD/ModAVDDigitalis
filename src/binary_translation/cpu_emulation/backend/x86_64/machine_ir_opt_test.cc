@@ -287,6 +287,44 @@ TEST(MachineIRRemoveDeadCodeTest, MultipleBasicBlocksAnalyzedIndependently) {
   ASSERT_EQ(bb2->insn_list().size(), 1UL);
 }
 
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// The reader of the flags is laid out in front of the block that captures them.
+TEST(MachineIRRemoveDeadCodeTest, FlagCaptureNeedsAReaderAnywhere) {
+  for (bool has_reader : {false, true}) {
+    Arena arena;
+    x86_64::MachineIR machine_ir(&arena);
+    auto* entry = machine_ir.NewBasicBlock();
+    auto* reader = machine_ir.NewBasicBlock();
+    auto* capture = machine_ir.NewBasicBlock();
+    machine_ir.AddEdge(entry, capture);
+    machine_ir.AddEdge(capture, reader);
+    MachineReg raw = machine_ir.AllocVReg();
+
+    x86_64::MachineIRBuilder builder(&machine_ir);
+    builder.StartBasicBlock(entry);
+    builder.Gen<Branch>(capture);
+    builder.StartBasicBlock(reader);
+    if (has_reader) {
+      builder.Gen<x86_64::MovwOpReg>({.base = x86_64::kMachineRegRBP}, raw);
+    }
+    builder.Gen<Jump>(kNullGuestAddr);
+    builder.StartBasicBlock(capture);
+    builder.Gen<x86_64::ReadFlagsWithOverflow>(raw, x86_64::kMachineRegFLAGS);
+    builder.Gen<Branch>(reader);
+    capture->live_out().push_back(raw);
+    reader->live_in().push_back(raw);
+
+    x86_64::RemoveDeadCode(&machine_ir);
+
+    EXPECT_EQ(capture->insn_list().size(), has_reader ? 2UL : 1UL);
+    EXPECT_EQ(capture->live_out().size(), has_reader ? 1UL : 0UL);
+    EXPECT_EQ(reader->live_in().size(), has_reader ? 1UL : 0UL);
+  }
+}
+#endif
+// endregion
+
 int GetInEdgeIndex(MachineBasicBlock* dst_bb, MachineBasicBlock* src_bb) {
   for (size_t i = 0; i < dst_bb->in_edges().size(); i++) {
     if (dst_bb->in_edges()[i]->src() == src_bb) {

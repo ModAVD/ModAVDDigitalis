@@ -39,6 +39,11 @@ int OpenForGuest(const char* pathname, int flags, mode_t mode);
 
 bool IsFileDescriptorEmulatedProcSelfMaps(int fd);
 void CloseEmulatedProcSelfMapsFileDescriptor(int fd);
+// region digitalis
+// See TranslationCache::LockForFork.
+void LockEmulatedFileDescriptorsForFork();
+void UnlockEmulatedFileDescriptorsAfterFork();
+// endregion
 
 extern const char* kGuestCpuinfoPath;
 

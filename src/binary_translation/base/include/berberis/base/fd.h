@@ -43,9 +43,14 @@
 
 namespace berberis {
 
-inline int CreateMemfdOrDie(const char* name) {
+// Returns -errno if there is no file descriptor left, for example.
+inline int CreateMemfd(const char* name) {
   // Use MFD_CLOEXEC to avoid leaking the file descriptor to child processes.
-  int fd = static_cast<int>(RawSyscall(__NR_memfd_create, std::bit_cast<long>(name), MFD_CLOEXEC));
+  return static_cast<int>(RawSyscall(__NR_memfd_create, std::bit_cast<long>(name), MFD_CLOEXEC));
+}
+
+inline int CreateMemfdOrDie(const char* name) {
+  int fd = CreateMemfd(name);
   CHECK(fd >= 0);
   return fd;
 }

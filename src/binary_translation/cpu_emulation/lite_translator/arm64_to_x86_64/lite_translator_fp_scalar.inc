@@ -35,10 +35,6 @@
   // V[rd], matching the interpreter's `state_->cpu.v[rd] = 0` followed
   // by a sized partial copy.
   //
-  // The condition switch mirrors ConditionalSelect() exactly (bit 14=Z,
-  // 15=N, 8=C, 0=V in ThreadState::cpu.flags) -- the convention is "jump
-  // to `done` if the condition is FALSE" so the fall-through path loads
-  // V[rn] (the true case).
   void FpCondSelect(uint8_t rd, uint8_t rn, uint8_t rm,
                     uint8_t ftype, Decoder::Condition cond) {
     if (ftype != 0b00 && ftype != 0b01 && ftype != 0b11) {
@@ -48,13 +44,10 @@
 
     SimdRegister xmm = AllocTempSimdReg();
     if (!success()) { return; }
-    Register flags_reg = AllocTempReg();
-    if (flags_reg == no_register) { success_ = false; return; }
 
     const int32_t v_rn_off = VRegOffset(rn);
     const int32_t v_rm_off = VRegOffset(rm);
     const int32_t v_rd_off = VRegOffset(rd);
-    const int32_t flags_off = offsetof(ThreadState, cpu.flags);
 
     auto load_fp = [&](int32_t off) {
       switch (ftype) {
@@ -71,120 +64,12 @@
       }
     };
 
-    // Default: load V[rm] (the condition-FALSE result).
+    // Default: V[rm], replaced by V[rn] if the condition holds.
     load_fp(v_rm_off);
-
-    // Read NZCV (low 16 bits of ThreadState::cpu.flags).
-    as_.Movzxwl(flags_reg, {.base = Assembler::rbp, .disp = flags_off});
-
     Assembler::Label* done = as_.MakeLabel();
-
-    switch (cond) {
-      case Decoder::Condition::kEq:
-        as_.Btl(flags_reg, kFlagZeroBit);
-        as_.Jcc(Condition::kNotCarry, *done);
-        break;
-      case Decoder::Condition::kNe:
-        as_.Btl(flags_reg, kFlagZeroBit);
-        as_.Jcc(Condition::kCarry, *done);
-        break;
-      case Decoder::Condition::kCs:
-        as_.Btl(flags_reg, kFlagCarryBit);
-        as_.Jcc(Condition::kNotCarry, *done);
-        break;
-      case Decoder::Condition::kCc:
-        as_.Btl(flags_reg, kFlagCarryBit);
-        as_.Jcc(Condition::kCarry, *done);
-        break;
-      case Decoder::Condition::kMi:
-        as_.Btl(flags_reg, kFlagNegativeBit);
-        as_.Jcc(Condition::kNotCarry, *done);
-        break;
-      case Decoder::Condition::kPl:
-        as_.Btl(flags_reg, kFlagNegativeBit);
-        as_.Jcc(Condition::kCarry, *done);
-        break;
-      case Decoder::Condition::kVs:
-        as_.Btl(flags_reg, kFlagOverflowBit);
-        as_.Jcc(Condition::kNotCarry, *done);
-        break;
-      case Decoder::Condition::kVc:
-        as_.Btl(flags_reg, kFlagOverflowBit);
-        as_.Jcc(Condition::kCarry, *done);
-        break;
-      case Decoder::Condition::kHi:
-        as_.Btl(flags_reg, kFlagCarryBit);
-        as_.Jcc(Condition::kNotCarry, *done);
-        as_.Btl(flags_reg, kFlagZeroBit);
-        as_.Jcc(Condition::kCarry, *done);
-        break;
-      case Decoder::Condition::kLs: {
-        Assembler::Label* true_path = as_.MakeLabel();
-        as_.Btl(flags_reg, kFlagCarryBit);
-        as_.Jcc(Condition::kNotCarry, *true_path);
-        as_.Btl(flags_reg, kFlagZeroBit);
-        as_.Jcc(Condition::kNotCarry, *done);
-        as_.Bind(true_path);
-        break;
-      }
-      case Decoder::Condition::kGe: {
-        Register tmp = AllocTempReg();
-        if (tmp == no_register) { success_ = false; return; }
-        as_.Movl(tmp, flags_reg);
-        as_.Shrl(tmp, kFlagNegativeBit);
-        as_.Xorl(tmp, flags_reg);
-        as_.Btl(tmp, kFlagOverflowBit);
-        as_.Jcc(Condition::kCarry, *done);
-        break;
-      }
-      case Decoder::Condition::kLt: {
-        Register tmp = AllocTempReg();
-        if (tmp == no_register) { success_ = false; return; }
-        as_.Movl(tmp, flags_reg);
-        as_.Shrl(tmp, kFlagNegativeBit);
-        as_.Xorl(tmp, flags_reg);
-        as_.Btl(tmp, kFlagOverflowBit);
-        as_.Jcc(Condition::kNotCarry, *done);
-        break;
-      }
-      case Decoder::Condition::kGt: {
-        as_.Btl(flags_reg, kFlagZeroBit);
-        as_.Jcc(Condition::kCarry, *done);
-        Register tmp = AllocTempReg();
-        if (tmp == no_register) { success_ = false; return; }
-        as_.Movl(tmp, flags_reg);
-        as_.Shrl(tmp, kFlagNegativeBit);
-        as_.Xorl(tmp, flags_reg);
-        as_.Btl(tmp, kFlagOverflowBit);
-        as_.Jcc(Condition::kCarry, *done);
-        break;
-      }
-      case Decoder::Condition::kLe: {
-        Assembler::Label* true_path = as_.MakeLabel();
-        as_.Btl(flags_reg, kFlagZeroBit);
-        as_.Jcc(Condition::kCarry, *true_path);
-        Register tmp = AllocTempReg();
-        if (tmp == no_register) { success_ = false; return; }
-        as_.Movl(tmp, flags_reg);
-        as_.Shrl(tmp, kFlagNegativeBit);
-        as_.Xorl(tmp, flags_reg);
-        as_.Btl(tmp, kFlagOverflowBit);
-        as_.Jcc(Condition::kNotCarry, *done);
-        as_.Bind(true_path);
-        break;
-      }
-      case Decoder::Condition::kAl:
-      case Decoder::Condition::kNv:
-        // Reserved encodings on FCSEL; ConditionalSelect treats them
-        // as always-true (fall through to the V[rn] override).
-        break;
-    }
-
-    // Condition TRUE: overwrite with V[rn].
+    EmitJumpIfCondNotMet(cond, *done);
     load_fp(v_rn_off);
-
     as_.Bind(done);
-
     as_.Movdqu({.base = Assembler::rbp, .disp = v_rd_off}, xmm);
   }
 
@@ -491,7 +376,7 @@
       success_ = false;
       return;
     }
-    if (!host_platform::kHasFMA) {
+    if (ftype == 0b00 || !host_platform::kHasFMA) {
       if (ftype == 0b00) {
         EmitFmaSingle(PackFmaSingleArgs(rd, rn, rm, ra, o0 != o1, o1));
         return;
@@ -519,9 +404,26 @@
     if (!success()) { return; }
 
     if (is_double) {
-      as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
-      as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
-      as_.Movsd(xmm_a, {.base = Assembler::rbp, .disp = src_a_off});
+      // One source may still be in the register of the previous result.
+      SimdRegister* forwarded = CanForwardFp(ra, 8)    ? &xmm_a
+                                : CanForwardFp(rn, 16) ? &xmm_n
+                                : CanForwardFp(rm, 16) ? &xmm_m
+                                                       : nullptr;
+      if (forwarded != nullptr) {
+        const SimdRegister value = ForwardedFp();
+        SimdRegister* holder = value == xmm_a   ? &xmm_a
+                               : value == xmm_n ? &xmm_n
+                               : value == xmm_m ? &xmm_m
+                                                : nullptr;
+        if (holder != nullptr) {
+          std::swap(*holder, *forwarded);
+        } else {
+          as_.Movaps(*forwarded, value);
+        }
+      }
+      if (forwarded != &xmm_n) as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
+      if (forwarded != &xmm_m) as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
+      if (forwarded != &xmm_a) as_.Movsd(xmm_a, {.base = Assembler::rbp, .disp = src_a_off});
     } else if (is_half) {
       // FP16 -> FP32 -> FP64 lift.  Pxor + Pinsrw isolates the 16-bit
       // input in lane 0 with FP16 +0.0 in lanes 1..3; Vcvtph2ps then
@@ -579,30 +481,16 @@
       return;
     }
 
-    // ARM zero-extends Vd above the result lane.  Zero the full 128 bits
-    // (reusing xmm_n as a scratch — n is no longer needed), then write the
-    // scalar lane on top.
-    as_.Pxor(xmm_n, xmm_n);
-    as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_n);
-    if (is_double) {
-      as_.Movsd({.base = Assembler::rbp, .disp = dst_off}, xmm_a);
-    } else {
-      as_.Movss({.base = Assembler::rbp, .disp = dst_off}, xmm_a);
-    }
+    // ARM zero-extends Vd above the result lane. The scalar load of Ra
+    // cleared the upper lanes of xmm_a and the FMA left them alone.
+    StoreFpResult(rd, xmm_a, is_double ? 8 : 4);
   }
 
   // FMOV (scalar, immediate): JIT - load a FP constant into SIMD register
   void FpMovImmediate(uint8_t rd, uint8_t imm8, uint8_t ftype) {
-    NonRaisingSimdScope non_raising(this);
-    int32_t vreg_offset = VRegOffset(rd);
     SimdRegister xmm = AllocTempSimdReg();
-    if (xmm == no_simd_register) {
-      success_ = false;  // fallback to interpreter
-      return;
-    }
-    // Zero the full 128-bit register
-    as_.Pxor(xmm, xmm);
-    as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+    Register tmp = AllocTempReg();
+    if (!success()) { return; }
 
     if (ftype == 0b00) {
       // Single-precision: expand imm8 to 32-bit float
@@ -614,9 +502,9 @@
       uint32_t exp = (exp_top << 7) | (exp_rep << 2) | exp_low;
       uint32_t frac = (imm8 & 0xF) << 19;
       uint32_t imm32 = (sign << 31) | (exp << 23) | frac;
-      Register tmp = AllocTempReg();
       as_.Movl(tmp, imm32);
-      as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
+      as_.Movd(xmm, tmp);
+      StoreFpResult(rd, xmm, 4);
     } else if (ftype == 0b01) {
       // Double-precision: expand imm8 to 64-bit double
       uint64_t sign = (imm8 >> 7) & 1;
@@ -627,9 +515,9 @@
       uint64_t exp = (exp_top << 10) | (exp_rep << 2) | exp_low;
       uint64_t frac = static_cast<uint64_t>(imm8 & 0xF) << 48;
       uint64_t imm64 = (sign << 63) | (exp << 52) | frac;
-      Register tmp = AllocTempReg();
       as_.Movq(tmp, imm64);
-      as_.Movq({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
+      as_.Movq(xmm, tmp);
+      StoreFpResult(rd, xmm, 8);
     } else {
       success_ = false;  // fallback for half-precision
     }
@@ -639,30 +527,21 @@
     // JIT support for FMOV GP↔FP conversions
     uint8_t rmode = args.rmode;
     uint8_t opcode = args.op;
-    // The FMOV forms only move bits; conversions can raise.
-    NonRaisingSimdScope non_raising(
-        this, (rmode == 0b00 || rmode == 0b01) && (opcode == 0b110 || opcode == 0b111));
 
     // FMOV GP → FP: opcode=0b111, rmode=0b00
     if (rmode == 0b00 && opcode == 0b111) {
       SimdRegister xmm = AllocTempSimdReg();
       if (!success()) { return; }
-      int32_t vreg_offset = VRegOffset(args.rd);
-      // Zero the full 128-bit SIMD register first
-      as_.Pxor(xmm, xmm);
-      as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
-      if (args.rn < 31) {
-        // Use GetReg to read the latest GP value (may be in a mapped register)
-        Register gp_val = GetReg(args.rn);
-        if (args.ftype == 0b00) {
-          // FMOV Sd, Wn: 32-bit
-          as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, gp_val);
-        } else {
-          // FMOV Dd, Xn: 64-bit
-          as_.Movq({.base = Assembler::rbp, .disp = vreg_offset}, gp_val);
-        }
+      // One full-width store: a wider read cannot be forwarded from two.
+      if (args.rn == 31) {
+        as_.Pxor(xmm, xmm);
+      } else if (args.ftype == 0b00) {
+        as_.Movd(xmm, GetReg(args.rn));
+      } else {
+        as_.Movq(xmm, GetReg(args.rn));
       }
-      // else: rn=31 (XZR), register is already zeroed
+      if (!success()) { return; }
+      StoreFpResult(args.rd, xmm, args.ftype == 0b00 ? 4 : 8);
       return;
     }
 

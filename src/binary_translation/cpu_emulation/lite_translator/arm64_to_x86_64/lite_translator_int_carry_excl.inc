@@ -32,7 +32,7 @@
   //   SBC — x86 SBB computes src1 - src2 - CF = src1 + ~src2 + (1 - CF), while
   //         ARM SBC wants src1 + ~src2 + C, so SBB needs CF = !C: complement
   //         the loaded CF with CMC. On output x86 SBB's CF is the borrow, and
-  //         EmitStoreArmNZCV(is_sub=true) already inverts it back to ARM's
+  //         StoreHostNzcv() already inverts it back to ARM's
   //         "carry = no borrow" convention.
   // res is a fresh temp (never aliases the mapped rn/rm), and MOV does not
   // touch FLAGS, so the carry loaded by Btw survives up to the ADC/SBB.
@@ -46,10 +46,18 @@
     } else {
       as_.Movl(res, src1);
     }
-    const int32_t flags_offset = offsetof(ThreadState, cpu.flags);
-    as_.Btw({.base = Assembler::rbp, .disp = flags_offset}, static_cast<int8_t>(8));
-    if (is_sub) {
-      as_.Cmc();  // SBB wants CF = !(ARM carry).
+    if (HasHostNzcv()) {
+      // CF is the guest carry after an addition and its complement after a subtraction.
+      if (is_sub != (nzcv_.kind == NzcvKind::kSub)) {
+        as_.Cmc();
+      }
+      nzcv_ = {};
+    } else {
+      const int32_t flags_offset = offsetof(ThreadState, cpu.flags);
+      as_.Btw({.base = Assembler::rbp, .disp = flags_offset}, static_cast<int8_t>(8));
+      if (is_sub) {
+        as_.Cmc();  // SBB wants CF = !(ARM carry).
+      }
     }
     if (is_64bit) {
       if (is_sub) {
@@ -65,7 +73,7 @@
       }
     }
     if (set_flags) {
-      EmitStoreArmNZCV(is_sub);
+      SetHostNzcv(is_sub ? NzcvKind::kSub : NzcvKind::kAdd);
     }
     return res;
   }
@@ -138,6 +146,16 @@
         }
         return res;
       case 0b000100: {  // CLZ (count leading zeros) — maps to x86 LZCNT or BSR
+        // On CPUs without LZCNT its encoding executes BSR, including the
+        // wrong behavior for zero. Keep the baseline sequence on those hosts.
+        if (host_platform::kHasLZCNT) {
+          if (is_64bit) {
+            as_.Lzcntq(res, src);
+          } else {
+            as_.Lzcntl(res, src);
+          }
+          return res;
+        }
         // Use BSR (bit scan reverse) to find highest set bit.
         // CLZ = (regsize - 1) - BSR, or regsize if input is 0.
         Assembler::Label* nonzero = as_.MakeLabel();
@@ -382,16 +400,93 @@
     }
   }
 
+  static constexpr Assembler::Operand kStlrFencePending{
+      .base = Assembler::rbp,
+      .disp = offsetof(ThreadState, is_stlr_fence_pending)};
+
+  // Orders everything before it ahead of every later load, as MFENCE does for write-back memory,
+  // at a fraction of its cost: XCHG with memory is implicitly LOCKed. That settles the fence of
+  // an earlier STLR, too. RAX is never allocated to a guest register.
+  void StoreLoadFence() {
+    if (AreMfenceBarriersForced()) {
+      as_.Mfence();
+      return;
+    }
+    as_.Xorl(Assembler::rax, Assembler::rax);
+    as_.Xchgb(Assembler::rax, kStlrFencePending);
+  }
+
+  // The fence an earlier STLR left to the loads it has to stay ahead of. Clobbers RAX.
+  void PendingStlrFence();  // implemented in .cc
+
+  // STADD/STCLR/STEOR/STSET need one locked memory operation. Never
+  // overwrite a mapped guest source when complementing the STCLR operand.
+  void EmitAtomicStore(const Decoder::LoadStoreExclusiveArgs& args, Assembler::Operand mem) {
+    using Op = Decoder::AtomicOp;
+    Register value = args.rs == 31 ? AllocTempReg() : GetReg(args.rs);
+    if (!success()) return;
+    if (args.rs == 31) {
+      as_.Xorl(value, value);
+    }
+    if (args.op == Op::kLdclr) {
+      Register inverted = AllocTempReg();
+      if (!success()) return;
+      as_.Movq(inverted, value);
+      as_.Notq(inverted);
+      value = inverted;
+    }
+    auto* recovery = as_.MakeLabel();
+    as_.SetRecoveryPoint(recovery);
+    switch (args.op) {
+      case Op::kLdadd:
+        switch (args.size) {
+          case 0: as_.LockAddb(mem, value); break;
+          case 1: as_.LockAddw(mem, value); break;
+          case 2: as_.LockAddl(mem, value); break;
+          case 3: as_.LockAddq(mem, value); break;
+        }
+        break;
+      case Op::kLdclr:
+        switch (args.size) {
+          case 0: as_.LockAndb(mem, value); break;
+          case 1: as_.LockAndw(mem, value); break;
+          case 2: as_.LockAndl(mem, value); break;
+          case 3: as_.LockAndq(mem, value); break;
+        }
+        break;
+      case Op::kLdset:
+        switch (args.size) {
+          case 0: as_.LockOrb(mem, value); break;
+          case 1: as_.LockOrw(mem, value); break;
+          case 2: as_.LockOrl(mem, value); break;
+          case 3: as_.LockOrq(mem, value); break;
+        }
+        break;
+      case Op::kLdeor:
+        switch (args.size) {
+          case 0: as_.LockXorb(mem, value); break;
+          case 1: as_.LockXorw(mem, value); break;
+          case 2: as_.LockXorl(mem, value); break;
+          case 3: as_.LockXorq(mem, value); break;
+        }
+        break;
+      default:
+        CHECK(false);
+    }
+    AddRecoveryExit(recovery);
+  }
+
   // Atomics JIT
   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
-    // apply TBI mask before using base as memory operand.
-    base = ApplyTbi(base);
+    // The address is also the key of the exclusive monitor, so it never keeps a tag.
+    base = ClearTopByte(base);
     auto lss = static_cast<Decoder::LoadStoreSize>(args.size);
     Assembler::Operand mem{.base = base, .disp = 0};
 
     switch (args.op) {
       case Decoder::AtomicOp::kLdar: {
         // Load-acquire: x86 TSO provides acquire semantics for all loads.
+        PendingStlrFence();
         Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
         if (!success()) return;
         if (args.rt < 31) {
@@ -403,14 +498,22 @@
       case Decoder::AtomicOp::kStlr: {
         // Store-release: x86 TSO gives release ordering for free, but ARM STLR is
         // sequentially consistent (RCsc) — it also orders the store before any
-        // later load. x86 permits StoreLoad reordering, so emit MFENCE after the
-        // store to recover that ordering (matches the standard seq-cst-store
-        // lowering). Without it, seq_cst guest code races flakily.
+        // later LDAR. x86 permits StoreLoad reordering, so a fence has to come
+        // between them, or seq_cst guest code races flakily. It costs many times
+        // the store: only note that it is due (see is_stlr_fence_pending). The
+        // store itself stays a plain MOV: an XCHG there would lock guest memory
+        // that may be write-combining or cross a cache line. That leaves earlier
+        // stores to write-combining memory unordered: SFENCE.
         Register data = (args.rt < 31) ? GetReg(args.rt) : AllocTempReg();
         if (!success()) return;
         if (args.rt >= 31) as_.Xorl(data, data);
+        StoreStoreBarrier();
         Store(lss, base, 0, data);
-        as_.Mfence();
+        if (AreMfenceBarriersForced()) {
+          as_.Mfence();
+        } else {
+          as_.Movb(kStlrFencePending, int8_t{1});
+        }
         break;
       }
 
@@ -510,6 +613,11 @@
       }
 
       case Decoder::AtomicOp::kLdadd: {
+        if (args.rt == 31 && args.size <= 3) {
+          EmitAtomicStore(args, mem);
+          if (!success()) return;
+          break;
+        }
         // LDADD Xs, Xt, [Xn]: atomically add Xs to [Xn], old value to Xt.
         // x86 LOCK XADD: adds src to [mem], old value goes to src register.
         Register addend = AllocTempReg();
@@ -549,6 +657,7 @@
 
       case Decoder::AtomicOp::kLdxr: {
         // Load-exclusive: load value and set reservation in ThreadState.
+        if (args.acquire) PendingStlrFence();
         Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
         if (!success()) return;
 
@@ -642,11 +751,16 @@
       }
 
       // LSE bitwise atomics (LDCLR/LDSET/LDEOR).
-      // x86 has no single-instruction equivalent; emit a CMPXCHG retry loop.
+      // Use a CMPXCHG retry loop when the old value is needed.
       // ARM: tmp = [Xn]; [Xn] = tmp <op> Xs; Xt = tmp (zero-extended for W form).
       case Decoder::AtomicOp::kLdclr:
       case Decoder::AtomicOp::kLdset:
       case Decoder::AtomicOp::kLdeor: {
+        if (args.rt == 31 && args.size <= 3) {
+          EmitAtomicStore(args, mem);
+          if (!success()) return;
+          break;
+        }
         Register mask = (args.rs < 31) ? GetReg(args.rs) : AllocTempReg();
         if (!success()) return;
         if (args.rs >= 31) as_.Xorl(mask, mask);
@@ -932,12 +1046,13 @@
       // exclusive monitor (reservation_address = base, reservation_value = the
       // full pair). size=2 -> 32-bit pair (8 bytes), size=3 -> 64-bit pair
       // (16 bytes). Mirrors interpreter.h's kLdxp. x86 TSO gives acquire order
-      // for free, so LDAXP needs no extra fence.
+      // for free, so LDAXP needs no fence after it.
       case Decoder::AtomicOp::kLdxp: {
         const int32_t resv_addr_off = offsetof(ThreadState, cpu.reservation_address);
         const int32_t resv_val_off = offsetof(ThreadState, cpu.reservation_value);
         if (args.size == 2) {
           // 32-bit pair: a single aligned 64-bit load is atomic on x86.
+          if (args.acquire) PendingStlrFence();
           Register pair = AllocTempReg();
           if (!success()) return;
           AssemblerBase::Label* recovery_label = as_.MakeLabel();
@@ -1051,5 +1166,7 @@
         Undefined();
         break;
     }
+    // LOCKed instructions are full fences.
+    if (Decoder::IsReadModifyWrite(args.op)) as_.Movb(kStlrFencePending, int8_t{0});
   }
 

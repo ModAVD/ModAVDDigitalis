@@ -62,7 +62,20 @@ struct ThreadState {
 
   // Is Optimized ABI currently enabled.
   bool is_optimized_inter_region_abi_enabled = false;
+
+  // An STLR has run since the last full host fence. Arm orders it before every later LDAR and
+  // LDAXR, x86 does not. The fence costs many times the store, so it is left to those who need
+  // the order: these loads, and host code, which relies on fences next to stores.
+  // Not in CPUState, where a guest signal handler's return would take it back.
+  bool is_stlr_fence_pending = false;
 };
+
+// The fence translated code left out, for host code.
+inline void FencePendingStlr(ThreadState* state) {
+  if (state->is_stlr_fence_pending) {
+    __atomic_exchange_n(&state->is_stlr_fence_pending, false, __ATOMIC_SEQ_CST);
+  }
+}
 
 inline constexpr unsigned kNumGuestRegs = std::size(CPUState{}.x);
 inline constexpr unsigned kNumGuestSimdRegs = std::size(CPUState{}.v);
@@ -117,6 +130,47 @@ static_assert(kFlagsFpLess == 0x8000);
 static_assert(kFlagsFpEqual == 0x4100);
 static_assert(kFlagsFpUnordered == 0x0101);
 #endif
+
+// The cumulative exception flags guest FP instructions have left in MXCSR, at
+// their FPSR positions:
+//
+//   MXCSR[0] IE (invalid)   -> FPSR[0] IOC
+//   MXCSR[2] ZE (div-zero)  -> FPSR[1] DZC
+//   MXCSR[3] OE (overflow)  -> FPSR[2] OFC
+//   MXCSR[4] UE (underflow) -> FPSR[3] UFC
+//   MXCSR[5] PE (inexact)   -> FPSR[4] IXC
+//
+// MXCSR[1] DE has no counterpart. It is raised when DAZ is off, whereas Arm's
+// IDC needs FPCR.FZ and an input actually flushed.
+//
+// Translated code does not copy the flags to CPUState::emulated_fpsr, which
+// costs about 20 cycles: both registers are sticky, and nothing but the guest's
+// own writes to FPSR clears MXCSR. So whoever shows FPSR to the guest has to
+// merge them. (Arm ARM C5.2.8, Intel SDM 11.6.6.)
+inline uint32_t GetHostFpsrFlags() {
+#if defined(__x86_64__)
+  uint32_t mxcsr;
+  asm volatile("stmxcsr %0" : "=m"(mxcsr));
+  return (mxcsr & 1u) | ((mxcsr >> 1) & 0x1eu);
+#else
+  return 0;
+#endif
+}
+
+// mxcsr with the rounding mode and flushing of an FPCR value.
+//
+//   FPCR[23:22] RMode: 00=RNE, 01=RP(+inf), 10=RM(-inf), 11=RZ
+//   MXCSR[14:13] RC:   00=RNE, 01=RD(-inf), 10=RU(+inf), 11=RZ
+//
+// FZ flushes both inputs and outputs: DAZ and FTZ. The other fields (DN, AHP,
+// the trap enables, FZ16) have no counterpart. All host exceptions stay masked,
+// so that FP instructions never raise SIGFPE.
+inline constexpr uint32_t HostMxcsrWithGuestFpcr(uint32_t mxcsr, uint32_t fpcr) {
+  constexpr uint32_t kMasks = 0b111111u << 7, kFtzDaz = 1u << 15 | 1u << 6;
+  mxcsr = (mxcsr & ~(0b11u << 13 | kFtzDaz)) | kMasks;
+  mxcsr |= (fpcr >> 22 & 1) << 14 | (fpcr >> 23 & 1) << 13;
+  return fpcr >> 24 & 1 ? mxcsr | kFtzDaz : mxcsr;
+}
 
 }  // namespace berberis
 

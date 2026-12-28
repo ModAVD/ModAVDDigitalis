@@ -16,12 +16,18 @@
 
 #include "lite_translator.h"
 
+#include <bit>
 #include <cstddef>
+#include <cstdint>
+#include <utility>
 
 #include "berberis/base/checks.h"
 #include "berberis/base/macros.h"
+#include "berberis/base/config_globals.h"
 #include "berberis/code_gen_lib/code_gen_lib.h"
+#include "berberis/runtime_primitives/indirect_call_profile.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/runtime_primitives/platform.h"
 
 namespace berberis {
 
@@ -31,60 +37,6 @@ using Condition = LiteTranslator::Condition;
 //
 // Region exit methods.
 //
-
-// Capture host MXCSR cumulative exception bits and OR-mirror them into
-// emulated_fpsr at ARM FPSR bit positions, before exiting the JIT region.
-//
-// Why at region exit, not per FP op: the System V x86_64 ABI treats MXCSR
-// exception bits 0-5 as caller-saved status flags, so the C++ runtime in the
-// dispatch path (berberis_HandleInterpret, InterpretBatch, ...) is permitted
-// to clobber them. A lazy mirror in the interpreter MRS-FPSR handler reads
-// MXCSR after that C++ has already run and may have wiped the bits set by
-// JIT-emitted DIVSS/MULSS/SQRTSS/etc. Capturing here, while still in JIT
-// context, preserves the cumulative state for the interpreter to read out
-// of emulated_fpsr.
-//
-//   MXCSR[0] IE (invalid)   -> FPSR[0] IOC
-//   MXCSR[1] DE is raised for an input processed without DAZ, the
-//   opposite of Arm IDC (an input flushed under FPCR.FZ). Do not
-//   report it. The software FMA path records IDC before the operation.
-//   MXCSR[2] ZE (div-zero)  -> FPSR[1] DZC
-//   MXCSR[3] OE (overflow)  -> FPSR[2] OFC
-//   MXCSR[4] UE (underflow) -> FPSR[3] UFC
-//   MXCSR[5] PE (inexact)   -> FPSR[4] IXC
-//
-// (ARM ARM C5.2.8 / Intel SDM 11.6.6.)
-//
-// The translated code below uses rax/rdx as scratches (caller-saved at the
-// region boundary) and a 4-byte slot at [rsp] inside the JIT region's
-// kFrameSizeAtTranslatedCode-byte frame (already reserved by
-// berberis_RunGeneratedCode).
-void LiteTranslator::EmitMxcsrToFpsrMirror() {
-  // skip mirror entirely if no SIMD/FP op was emitted in
-  // the region: MXCSR cannot have been dirtied by this region, so the mirror
-  // would only OR in already-stale bits (which are no-ops) at significant
-  // host cost. Integer-only hot loops like CdEntryMapZip32::AddToMap probe
-  // hit 9+ region exits per iteration; this elides the ~12-insn mirror per
-  // exit. Correctness: any earlier region's MXCSR bits were already mirrored
-  // into emulated_fpsr at *its* exit, and the dispatch-loop C++ between
-  // regions can only clear MXCSR exception bits (caller-saved per SysV
-  // x86_64 ABI 3.2.1), not set them.
-  if (!fp_dirty_) {
-    return;
-  }
-  // stmxcsr [rsp]
-  as_.Stmxcsr({.base = as_.rsp, .disp = 0});
-  // Keep IE in bit 0 and shift ZE, OE, UE and PE down by one.
-  as_.Movzxbl(as_.rax, {.base = as_.rsp, .disp = 0});
-  as_.Movl(as_.rdx, as_.rax);
-  as_.Andl(as_.rdx, int32_t{1});
-  as_.Shrl(as_.rax, int8_t{1});
-  as_.Andl(as_.rax, int32_t{0x1e});
-  as_.Orl(as_.rdx, as_.rax);
-  // or [rbp + offsetof(cpu.emulated_fpsr)], edx
-  int32_t fpsr_off = offsetof(ThreadState, cpu.emulated_fpsr);
-  as_.Orl({.base = as_.rbp, .disp = fpsr_off}, as_.rdx);
-}
 
 // Process two S lanes at a time as exact binary64 products. Both pairs
 // are checked before narrowing: a single exceptional lane takes the slow
@@ -183,6 +135,10 @@ void LiteTranslator::EmitFmaVectorSingle(uint32_t args) {
 // implementation before modifying any input. Zero from exact cancellation
 // needs no adjustment (including the sign under directed rounding).
 void LiteTranslator::EmitFmaSingle(uint32_t args) {
+  if (host_platform::kHasFMA) {
+    EmitFmaSingleHost(args);
+    return;
+  }
   const unsigned size = (args >> 24) & 3;
   const bool negate_addend = args & (1u << 21);
   if (size != 0) {
@@ -266,14 +222,177 @@ void LiteTranslator::EmitFmaSingle(uint32_t args) {
   as_.Bind(resume);
 }
 
+namespace {
+
+// 2 * bits - 1 - 2 * FLT_MIN is at most kFmaPlainMax for a normal result above FLT_MIN or an
+// infinity, and kFmaZero for a zero. The vector test has only a signed compare: flip the top bit.
+constexpr uint32_t kFmaBias = 2 * 0x0080'0000u + 1;
+constexpr uint32_t kFmaPlainMax = 2 * 0x7f80'0000u - kFmaBias;
+constexpr uint32_t kFmaZero = 0u - kFmaBias;
+constexpr uint32_t kFmaVectorBias = 0x8000'0000u - kFmaBias;
+constexpr uint32_t kFmaVectorMax = kFmaPlainMax ^ 0x8000'0000u;
+alignas(16) constexpr uint32_t kFmaVectorTest[] = {
+    kFmaVectorBias, kFmaVectorBias, kFmaVectorBias, kFmaVectorBias,
+    kFmaVectorMax,  kFmaVectorMax,  kFmaVectorMax,  kFmaVectorMax};
+
+}  // namespace
+
+// FMA3 rounds once, in the mode MXCSR takes from FPCR.RMode, so its result and flags are Arm's
+// except when the result is
+// - a NaN: Arm chooses and signs NaNs differently, and signals Inf * 0 + QNaN;
+// - nonzero and at most the smallest normal: Arm detects tininess before rounding, x86 after it.
+// Those leave for the helper, before anything the instruction reads has changed. The trial has
+// raised only flags that Arm raises as well. FPCR.FZ is the helper's too: it records IDC and
+// flushes before rounding. One comparison finds the special results; it also finds zeros, which
+// are right as they are, so the out-of-line code sends those back.
+void LiteTranslator::EmitFmaSingleHost(uint32_t args) {
+  const unsigned rd = args & 31;
+  const unsigned rn = (args >> 5) & 31;
+  const unsigned rm = (args >> 10) & 31;
+  const unsigned ra = (args >> 15) & 31;
+  const bool subtract = args & (1u << 20);
+  const bool negate_addend = args & (1u << 21);
+  const unsigned lane = (args >> 22) & 3;
+  const unsigned size = (args >> 24) & 3;
+  const bool indexed = args & (1u << 26);
+  const bool scalar = size == 0;
+  const unsigned bytes = scalar ? 4 : size * 8;
+
+  auto a = AllocTempSimdReg();
+  auto n = AllocTempSimdReg();
+  auto m = AllocTempSimdReg();
+  auto t = scalar ? no_simd_register : AllocTempSimdReg();
+  if (!success()) return;
+
+  // At most one source can still be in the register the previous instruction left it in. The
+  // addend keeps its upper lanes, so there they have to be zero. A wider Vn or Vm would only
+  // matter for .2S, whose unused lanes must not raise flags.
+  const unsigned source_bytes = scalar ? 16 : bytes;
+  auto* forwarded = CanForwardFp(ra, bytes)                              ? &a
+                    : CanForwardFp(rn, source_bytes)                     ? &n
+                    : !indexed && lane == 0 && CanForwardFp(rm, source_bytes) ? &m
+                                                                         : nullptr;
+  if (forwarded != nullptr) {
+    const auto value = ForwardedFp();
+    // Rename the temporaries instead of copying when one of them has it.
+    auto* holder = value == a ? &a : value == n ? &n : value == m ? &m : value == t ? &t : nullptr;
+    if (holder != nullptr) {
+      std::swap(*holder, *forwarded);
+    } else {
+      as_.Movaps(*forwarded, value);
+    }
+  }
+
+  auto* suspect = as_.MakeLabel();
+  auto* helper = as_.MakeLabel();
+  auto* store = as_.MakeLabel();
+  auto* resume = as_.MakeLabel();
+  const int32_t fz_byte = offsetof(ThreadState, cpu.cached_fpcr) + 3;
+  as_.Testb({.base = as_.rbp, .disp = fz_byte}, int8_t{1});
+  as_.Jcc(Condition::kNotZero, *helper);
+
+  auto load = [&](SimdRegister dst, unsigned v, unsigned offset, unsigned width) {
+    const Assembler::Operand from{.base = as_.rbp,
+                                  .disp = VRegOffset(v) + static_cast<int32_t>(offset)};
+    if (width == 4) {
+      as_.Movss(dst, from);
+    } else if (width == 8) {
+      as_.Movsd(dst, from);
+    } else {
+      as_.Movdqu(dst, from);
+    }
+  };
+  if (forwarded != &a) load(a, ra, 0, bytes);
+  if (forwarded != &n) load(n, rn, 0, bytes);
+  // Only full vectors can consume all four lanes from the context. Keep
+  // narrow loads zero-extending so unused lanes cannot raise FP exceptions.
+  const bool memory_m = !indexed && bytes == 16 && forwarded != &m;
+  const Assembler::Operand vm{.base = as_.rbp,
+                              .disp = VRegOffset(rm) + static_cast<int32_t>(lane * 4)};
+  if (indexed && bytes == 16) {
+    as_.Vbroadcastss(m, vm);
+  } else if (indexed) {
+    load(m, rm, lane * 4, 4);
+    as_.Pshufd(m, m, int8_t{0b01'01'00'00});
+  } else if (!memory_m && forwarded != &m) {
+    load(m, rm, lane * 4, bytes);
+  }
+  if (scalar) {
+    if (!subtract && !negate_addend) {
+      as_.Vfmadd231ss(a, n, m);
+    } else if (!negate_addend) {
+      as_.Vfnmadd231ss(a, n, m);
+    } else if (subtract) {
+      as_.Vfnmsub231ss(a, n, m);
+    } else {
+      as_.Vfmsub231ss(a, n, m);
+    }
+    as_.Movd(as_.rax, a);
+    as_.Leal(as_.rax,
+             {.base = as_.rax,
+              .index = as_.rax,
+              .scale = Assembler::kTimesOne,
+              .disp = static_cast<int32_t>(0u - kFmaBias)});
+    as_.Cmpl(as_.rax, static_cast<int32_t>(kFmaPlainMax));
+    as_.Jcc(Condition::kAbove, *suspect);
+  } else {
+    if (memory_m) {
+      if (subtract) {
+        as_.Vfnmadd231ps(a, n, vm);
+      } else {
+        as_.Vfmadd231ps(a, n, vm);
+      }
+    } else if (subtract) {
+      as_.Vfnmadd231ps(a, n, m);
+      // 0 - 0 * 0 is -0 when rounding down.
+      if (bytes == 8) MaskLow64(a);
+    } else {
+      as_.Vfmadd231ps(a, n, m);
+    }
+    as_.Vpaddd(t, a, a);
+    as_.Movq(as_.rax, reinterpret_cast<int64_t>(kFmaVectorTest));
+    as_.Paddd(t, {.base = as_.rax});
+    as_.Pcmpgtd(t, {.base = as_.rax, .disp = 16});
+    as_.Movmskps(as_.rax, t);
+    as_.Testl(as_.rax, bytes == 16 ? int32_t{0b1111} : int32_t{0b0011});
+    as_.Jcc(Condition::kNotZero, *suspect);
+  }
+  as_.Bind(store);
+  fma_slow_paths_.push_back({helper, resume, args, CaptureCallerSavedRegs()});
+  auto& path = fma_slow_paths_.back();
+  path.suspect = suspect;
+  path.store = store;
+  path.result = a;
+  path.scratch = n;
+  path.zero = m;
+  path.special = t;
+  StoreFpResult(rd, a, bytes, fma_slow_paths_.size());
+  as_.Bind(resume);
+}
+
+// Out-of-line part of EmitFmaSingleHost: go back if the special results were only zeros.
+void LiteTranslator::EmitFmaSuspect(const FmaSlowPath& path) {
+  as_.Bind(path.suspect);
+  if (path.special == no_simd_register) {
+    as_.Cmpl(as_.rax, static_cast<int32_t>(kFmaZero));
+  } else {
+    as_.Vpaddd(path.scratch, path.result, path.result);
+    as_.Pxor(path.zero, path.zero);
+    as_.Pcmpeqd(path.scratch, path.zero);
+    as_.Pandn(path.scratch, path.special);
+    as_.Movmskps(as_.rax, path.scratch);
+    as_.Testl(as_.rax, ((path.args >> 24) & 3) == 2 ? int32_t{0b1111} : int32_t{0b0011});
+  }
+  as_.Jcc(Condition::kEqual, *path.store);
+}
+
 // A later instruction may promote a different temporary to the same guest
 // register. Record the physical caller-saved registers at the FMA, including
 // read-only inputs, before deferring the helper call to the end of the region.
 LiteTranslator::CallerSavedRegs LiteTranslator::CaptureCallerSavedRegs() {
   CallerSavedRegs saved;
-  for (unsigned i = 0; i < kNumGuestRegs; ++i) {
-    if (!gp_maintainer_.IsMapped(i)) continue;
-    Register reg = gp_maintainer_.GetMapped(i);
+  for (uint32_t left = gp_maintainer_.mapped(); left != 0; left &= left - 1) {
+    Register reg = gp_maintainer_.GetMapped(std::countr_zero(left));
     if (reg != as_.rbx && reg != as_.r12 && reg != as_.r13 && reg != as_.r14 && reg != as_.r15) {
       saved.set(reg.GetPhysicalIndex());
     }
@@ -282,28 +401,34 @@ LiteTranslator::CallerSavedRegs LiteTranslator::CaptureCallerSavedRegs() {
 }
 
 void LiteTranslator::CallFmaSingle(uint32_t args, CallerSavedRegs saved) {
+  CallFpHelper(RunFmaSingle, args, saved);
+}
+
+void LiteTranslator::EmitFpEstimate(uint32_t args) {
+  CallFpHelper(RunFpEstimate, args, CaptureCallerSavedRegs());
+}
+
+void LiteTranslator::CallFpHelper(void (*helper)(ThreadState*, uint32_t),
+                                  uint32_t args,
+                                  CallerSavedRegs saved) {
   for (auto reg : kAllocatableRegisters<Register>) {
     if (saved.test(reg.GetPhysicalIndex())) as_.Push(reg);
   }
-  // RSP is aligned for a SysV call at JIT entry. The mirror writes to
-  // [rsp], so keep a scratch slot below all spills, even with an even count.
-  const int32_t scratch = (saved.count() & 1) ? 8 : (fp_dirty_ && saved.any() ? 16 : 0);
-  if (scratch != 0) as_.Subq(as_.rsp, scratch);
-  EmitMxcsrToFpsrMirror();
+  // RSP is aligned for a SysV call at JIT entry.
+  const int32_t padding = (saved.count() & 1) ? 8 : 0;
+  if (padding != 0) as_.Subq(as_.rsp, padding);
   as_.Movq(as_.rdi, as_.rbp);
   as_.Movl(as_.rsi, static_cast<int32_t>(args));
-  as_.Call(reinterpret_cast<const void*>(RunFmaSingle));
-  if (scratch != 0) as_.Addq(as_.rsp, scratch);
+  as_.Call(reinterpret_cast<const void*>(helper));
+  if (padding != 0) as_.Addq(as_.rsp, padding);
   for (unsigned i = GpRegAllocator::kNumRegister; i-- > 0;) {
     const auto reg = kAllocatableRegisters<Register>[i];
     if (saved.test(reg.GetPhysicalIndex())) as_.Pop(reg);
   }
-  MarkFpDirty();
 }
 
 void LiteTranslator::ExitGeneratedCode(GuestAddr target) {
   StoreMappedRegs();
-  EmitMxcsrToFpsrMirror();
   as_.Movq(as_.rax, target);
   EmitExitGeneratedCode(&as_, as_.rax);
 }
@@ -318,34 +443,54 @@ void LiteTranslator::Svc(uint16_t imm) {
   //
   // RunGuestSyscall reads and writes the guest register file in ThreadState
   // directly (x8 = number, x0-x5 = args, x0 = result) and may run a guest
-  // signal handler, so flush the mapped guest registers and mirror the FP
-  // status first, exactly as a region exit does. EmitSyscall then stamps
+  // signal handler, so flush the mapped guest registers first, exactly as a
+  // region exit does. EmitSyscall then stamps
   // insn_addr, calls RunGuestSyscall, and direct-dispatches to pc+4, so this
   // ends the region (like Branch). It does NOT exit to the SVC's own PC, which
   // is what made an earlier attempt loop forever.
   StoreMappedRegs();
-  EmitMxcsrToFpsrMirror();
   is_region_end_reached_ = true;
   EmitSyscall(&as_, GetInsnAddr());
 }
 
+void LiteTranslator::PendingStlrFence() {
+  EmitPendingFenceIfNeeded(&as_);
+}
+
+// IC IVAU, Xt: invalidate the translation cache for self-modified code. Code that
+// has just been unpacked is cleared line by line, so avoid the way through the
+// interpreter. But end the region: the code behind may be what has changed, or
+// what another thread has changed and told this one about.
+void LiteTranslator::IcIvau(uint8_t rt) {
+  if (rt == 31) return;
+  Register addr = GetReg(rt);
+  if (!success()) return;
+  StoreMappedRegs();
+  is_region_end_reached_ = true;
+  // RSP is aligned for a SysV call at JIT entry.
+  as_.Movq(as_.rdi, addr);
+  // It takes locks. HandleHostSignal must not look for recovery code meanwhile, which takes others.
+  constexpr Assembler::Operand kResidence{.base = Assembler::rbp,
+                                          .disp = offsetof(ThreadState, residence)};
+  as_.Movb(kResidence, int8_t{kOutsideGeneratedCode});
+  as_.Call(reinterpret_cast<const void*>(RunIcIvau));
+  as_.Movb(kResidence, int8_t{kInsideGeneratedCode});
+  ExitRegionWithStoredRegs(GetInsnAddr() + 4);
+}
+
 void LiteTranslator::EmitRecoveryExits() {
-  // Later instructions can rename guest registers or change the FP state.
-  // Emit each exit using the mappings and FP state captured at that instruction.
-  bool fp_dirty = fp_dirty_;
+  // Later instructions can rename guest registers.
+  // Emit each exit using the mappings captured at that instruction.
   for (const auto& exit : recovery_exits_) {
     as_.Bind(exit.label);
     StoreMappedRegs(exit.modified);
-    fp_dirty_ = exit.fp_dirty;
-    EmitMxcsrToFpsrMirror();
-    if (exit.interpret) {
+      if (exit.interpret) {
       EmitInterpretInsn(&as_, exit.pc);
     } else {
       as_.Movq(as_.rax, exit.pc);
       EmitExitGeneratedCode(&as_, as_.rax);
     }
   }
-  fp_dirty_ = fp_dirty;
   recovery_exits_.clear();
   for (const auto& fix : nan_sign_fixes_) {
     as_.Bind(fix.label);
@@ -369,32 +514,36 @@ void LiteTranslator::EmitRecoveryExits() {
   }
   nan_sign_fixes_.clear();
   for (const auto& path : fma_slow_paths_) {
+    if (path.suspect != nullptr) EmitFmaSuspect(path);
     as_.Bind(path.entry);
     CallFmaSingle(path.args, path.saved);
     if (path.reload != no_simd_register) LoadVReg(path.reload, path.args & 31);
     as_.Jmp(*path.resume);
   }
   fma_slow_paths_.clear();
+
+  for (const auto& path : ccmp_cold_paths_) {
+    as_.Bind(path.entry);
+    // RAX is reserved (not a guest mapping or a temporary), exactly as in
+    // the inline immediate path. Always produce subtraction-style EFLAGS.
+    EmitSetHostNzcvImmediate(0, /*invert_carry=*/true);
+    as_.Jmp(*path.resume);
+  }
+  ccmp_cold_paths_.clear();
 }
 
-void LiteTranslator::FpNaNGuardSources(std::initializer_list<uint8_t> srcs,
-                                       bool is_double,
-                                       int lanes) {
+void LiteTranslator::FpNaNGuardSources(uint8_t rn, uint8_t rm, bool is_double, int lanes) {
   SimdRegister any = AllocTempSimdReg();
   SimdRegister x = AllocTempSimdReg();
   Register mask = AllocTempReg();
   if (!success()) return;
-  bool first = true;
-  for (uint8_t src : srcs) {
-    SimdRegister dst = first ? any : x;
-    LoadVReg(dst, src);
-    if (is_double) {
-      as_.Cmpunordpd(dst, dst);
-    } else {
-      as_.Cmpunordps(dst, dst);
-    }
-    if (!first) as_.Por(any, x);
-    first = false;
+  // One comparison finds the NaNs of both sources. An inactive lane must not
+  // raise the invalid flag for a signalling NaN.
+  LoadFpBinary(any, x, rn, rm, lanes * (is_double ? 8 : 4));
+  if (is_double) {
+    as_.Cmpunordpd(any, x);
+  } else {
+    as_.Cmpunordps(any, x);
   }
   if (is_double) {
     as_.Movmskpd(mask, any);
@@ -404,8 +553,7 @@ void LiteTranslator::FpNaNGuardSources(std::initializer_list<uint8_t> srcs,
   as_.Testl(mask, (1 << lanes) - 1);
   Assembler::Label* exit = as_.MakeLabel();
   as_.Jcc(Assembler::Condition::kNotZero, *exit);
-  recovery_exits_.push_back(
-      {exit, GetInsnAddr(), CaptureModifiedRegs(), fp_dirty_, /*interpret=*/true});
+  AddRecoveryExit(exit, /*interpret=*/true);
   FreeTempRegs();
 }
 
@@ -459,9 +607,13 @@ void LiteTranslator::FpNaNGuardResult(uint8_t rd, bool is_double) {
 
 void LiteTranslator::ExitRegion(GuestAddr target) {
   StoreMappedRegs();
-  EmitMxcsrToFpsrMirror();
+  ExitRegionWithStoredRegs(target);
+}
+
+void LiteTranslator::ExitRegionWithStoredRegs(GuestAddr target) {
   if (params_.allow_dispatch) {
-    EmitDirectDispatch(&as_, target, /* check_pending_signals */ true);
+    // Every loop has a backward or an indirect transfer, so checking those is enough.
+    EmitDirectDispatch(&as_, target, /* check_pending_signals */ target <= GetInsnAddr());
   } else {
     as_.Movq(as_.rax, target);
     EmitExitGeneratedCode(&as_, as_.rax);
@@ -470,10 +622,8 @@ void LiteTranslator::ExitRegion(GuestAddr target) {
 
 void LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
   CHECK(loop_head_ == nullptr);
-  for (unsigned i = 0; i < kNumGuestRegs; i++) {
-    if (!state.mapped[i]) {
-      continue;
-    }
+  for (uint32_t left = state.mapped; left != 0; left &= left - 1) {
+    const int i = std::countr_zero(left);
     // The first pass held all these mappings at once, at its end, with no
     // temps live, so the pool fits them here too.
     auto [mapped_reg, is_new_mapping] = GetMappedRegisterOrMap(i);
@@ -481,11 +631,10 @@ void LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
     CHECK(is_new_mapping);
     int32_t offset = offsetof(ThreadState, cpu.x[0]) + i * 8;
     as_.Movq(mapped_reg, {.base = Assembler::rbp, .disp = offset});
-    if (state.modified[i]) {
+    if ((state.modified >> i) & 1) {
       gp_maintainer_.NoticeModified(i);
     }
   }
-  fp_dirty_ = state.fp_dirty;
   loop_head_ = as_.MakeLabel();
   as_.Bind(loop_head_);
 }
@@ -505,21 +654,38 @@ void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
   ExitRegion(target);
 }
 
-void LiteTranslator::ExitRegionIndirect(Register target) {
+void LiteTranslator::ExitRegionIndirect(Register target, bool is_link) {
   StoreMappedRegs();
-  // Only the branch target is live after writeback. Keep it in a register
-  // across the mirror, which uses RAX, RCX, RDX and the existing [rsp] slot.
-  if (fp_dirty_ && (target == as_.rax || target == as_.rcx || target == as_.rdx)) {
-    as_.Movq(as_.rsi, target);
-    target = as_.rsi;
-  }
-  EmitMxcsrToFpsrMirror();
   // Dispatch copies the guest PC to RAX and can reuse target for the lookup.
-  if (params_.allow_dispatch) {
-    EmitIndirectDispatch(&as_, target);
-  } else {
+  if (!params_.allow_dispatch) {
     EmitExitGeneratedCode(&as_, target);
+    return;
   }
+  if (!is_link && params_.return_hint &&
+      *static_cast<const uint32_t*>(GetInsnPtr(GetInsnAddr())) == 0xd65f03c0) {
+    EmitPredictedIndirectDispatch(&as_, target, params_.return_hint, 0);
+    return;
+  }
+  if (is_link && !IsConfigFlagSet(kOptimizedInterRegionABI) &&
+      !IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
+    if (params_.enable_self_profiling && params_.indirect_call_profile_out) {
+      auto*& profile = *params_.indirect_call_profile_out;
+      if (!profile) {
+        profile = AllocateIndirectCallProfile(GetInsnAddr());
+      }
+      if (profile && profile->branch_pc == GetInsnAddr()) {
+        EmitProfiledIndirectDispatch(&as_, target, profile);
+        return;
+      }
+    } else if (params_.indirect_call_profile) {
+      auto [first, second] = params_.indirect_call_profile->PredictionsAt(GetInsnAddr());
+      if (first) {
+        EmitPredictedIndirectDispatch(&as_, target, first, second);
+        return;
+      }
+    }
+  }
+  EmitIndirectDispatch(&as_, target);
 }
 
 //
@@ -539,8 +705,19 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
   // satisfied. EmitJumpIfCondNotMet tests cpu.flags in memory directly.
   EmitJumpIfCondNotMet(cond, *cont);
 
+  // Both paths leave with the flags in EFLAGS, if that is where they are.
+  Nzcv fall_through = nzcv_;
+  if (IsFpNzcv()) {
+    nzcv_.outcomes &= FpOutcomes(cond);
+    fall_through.outcomes &= static_cast<uint8_t>(~FpOutcomes(cond));
+  }
+
   // forward branch extension with back-edge detection
   GuestAddr target = GetInsnAddr() + offset;
+  if (HasHostNzcv() && !(target == start_pc_ && IsNzcvDeadAt(target))) {
+    StoreHostNzcv();
+  }
+  nzcv_ = {};
   if (offset <= 0) {
     // Backward branch (or self-loop): end region to prevent infinite loops.
     is_region_end_reached_ = true;
@@ -549,7 +726,10 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
   ExitRegionOrLoop(target);
   // Fall-through: continue translating if forward branch (is_region_end_reached_ not set).
   as_.Bind(cont);
+  nzcv_ = fall_through;
   if (is_region_end_reached_) {
+    if (HasHostNzcv()) StoreHostNzcv();
+    nzcv_ = {};
     ExitRegion(GetInsnAddr() + 4);
   }
 }
@@ -563,15 +743,36 @@ void LiteTranslator::ConditionalCompare(bool is_neg, bool is_64bit, Register rn,
                                          Decoder::Condition cond, uint8_t nzcv) {
   // We need to evaluate the condition from the current flags, then either
   // do a CMP/CMN (updating flags) or set flags to the nzcv immediate.
-
-  int32_t flags_offset = offsetof(ThreadState, cpu.flags);
+  //
+  // A word-wise string comparison (also used in Android's libc) keeps
+  // comparing equal words until it finds a NUL. Its 64-bit CCMP ..., #0, EQ is
+  // followed by a backward B.EQ. Lay out the condition-met CMP inline
+  // without the extra unconditional jump over the immediate-flags case.
+  // The lookahead changes only layout, never the meaning of either path.
+  // Restrict it to the observed idiom; e.g. do not penalize conditional
+  // compares used for boolean OR chains.
+  bool loop_compare = false;
+  if (!is_neg && is_64bit && cond == Decoder::Condition::kEq && nzcv == 0 &&
+      params_.end_pc - GetInsnAddr() >= 2 * sizeof(uint32_t)) {
+    const uint32_t next = GuestInsnAt(GetInsnAddr() + sizeof(uint32_t));
+    loop_compare = (next & 0xFF80'001F) == 0x5480'0000;  // negative B.EQ
+  }
+  if (loop_compare) {
+    auto* cold = as_.MakeLabel();
+    auto* resume = as_.MakeLabel();
+    ccmp_cold_paths_.push_back({cold, resume});
+    EmitJumpIfCondNotMet(cond, *cold);
+    as_.Cmpq(rn, rm);
+    as_.Bind(resume);
+    SetHostNzcv(NzcvKind::kSub);
+    return;
+  }
 
   Assembler::Label* cond_false = as_.MakeLabel();
   Assembler::Label* done = as_.MakeLabel();
 
-  // Evaluate condition — jump to cond_false if NOT met. Tests cpu.flags in
-  // memory directly (shared with BranchCond / CSEL); flags_offset is still
-  // used below to write the immediate-nzcv result on the false path.
+  // Evaluate condition — jump to cond_false if NOT met (shared with
+  // BranchCond / CSEL).
   EmitJumpIfCondNotMet(cond, *cond_false);
 
   // Condition is true: perform CMP (is_neg=false) or CMN (is_neg=true).
@@ -600,24 +801,13 @@ void LiteTranslator::ConditionalCompare(bool is_neg, bool is_64bit, Register rn,
       as_.Cmpl(rn, rm);
     }
   }
-  // Store the resulting x86 flags as ARM64 NZCV.
-  EmitStoreArmNZCV(/*is_sub=*/!is_neg);
   as_.Jmp(*done);
 
-  // Condition is false: set NZCV to the immediate value.
+  // Condition is false: set NZCV to the immediate value. Either way the
+  // result is in EFLAGS.
   as_.Bind(cond_false);
-  {
-    // ARM64 nzcv immediate: bit3=N, bit2=Z, bit1=C, bit0=V
-    // Map to x86_64 flag positions: N=bit15, Z=bit14, C=bit8, V=bit0
-    uint16_t flags_val = 0;
-    if (nzcv & 0x8) flags_val |= CPUState::kFlagNegative;
-    if (nzcv & 0x4) flags_val |= CPUState::kFlagZero;
-    if (nzcv & 0x2) flags_val |= CPUState::kFlagCarry;
-    if (nzcv & 0x1) flags_val |= CPUState::kFlagOverflow;
-    Register imm_reg = AllocTempReg();
-    as_.Movl(imm_reg, static_cast<int32_t>(flags_val));
-    as_.Movw({.base = Assembler::rbp, .disp = flags_offset}, imm_reg);
-  }
+  SetHostNzcv(is_neg ? NzcvKind::kAdd : NzcvKind::kSub);
+  EmitSetHostNzcv(nzcv);
   as_.Bind(done);
 }
 

@@ -18,6 +18,8 @@
 #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
 
 #include <array>
+#include <bit>
+#include <cstring>
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
@@ -25,11 +27,12 @@
 #include <tuple>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 #include "berberis/assembler/common.h"
 #include "berberis/assembler/x86_64.h"
+#include "berberis/base/arena_vector.h"
 #include "berberis/base/checks.h"
+#include "berberis/base/config_globals.h"
 #include "berberis/base/macros.h"
 #include "berberis/decoder/arm64/decoder.h"
 #include "berberis/decoder/arm64/semantics_player.h"
@@ -64,16 +67,12 @@ class LiteTranslator {
         start_pc_(pc),
         params_(params),
         is_region_end_reached_(false),
-        // track whether any SIMD/FP register was allocated.
-        // If not, this region can't have dirtied MXCSR exception bits, so the
-        // MXCSR -> FPSR mirror at region exit can be elided. Integer-only hot
-        // loops (e.g. bionic linker CdEntryMapZip32::AddToMap hash probe) hit
-        // 9+ region exits per iteration; eliding the 12-x86-insn mirror saves
-        // ~100 host insns per iteration there. Instructions that only move
-        // SIMD/FP data (NonRaisingSimdScope) don't count, so a region of
-        // integer work plus vector loads, stores and permutes elides it too.
-        fp_dirty_(false)
-        {}
+        nan_sign_fixes_(machine_code->arena()),
+        fma_slow_paths_(machine_code->arena()),
+        ccmp_cold_paths_(machine_code->arena()),
+        recovery_exits_(machine_code->arena()) {
+    recovery_exits_.reserve(16);
+  }
 
   //
   // Guest state getters/setters.
@@ -81,30 +80,27 @@ class LiteTranslator {
 
   GuestAddr GetInsnAddr() const { return pc_; }
 
-  void IncrementInsnAddr(uint8_t insn_size) { pc_ += insn_size; }
+  void IncrementInsnAddr(uint8_t insn_size) {
+    pc_ += insn_size;
+    if (last_qpair_.next_pc != pc_ || last_qpair_.end_offset != as_.pc()) {
+      last_qpair_ = {};
+    }
+  }
 
-  Register GetReg(uint8_t reg) {
+  // Where to read the instruction at pc, which is before params_.end_pc.
+  const void* GetInsnPtr(GuestAddr pc) const {
+    return params_.code ? static_cast<const uint8_t*>(params_.code) + (pc - start_pc_)
+                        : ToHostAddr<const void>(pc);
+  }
+
+  [[gnu::always_inline]] Register GetReg(uint8_t reg) {
     CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
     // bail early if already in error state (e.g. from Undefined())
     if (!success()) return no_register;
-    if (IsRegMappingEnabled()) {
-      auto [mapped_reg, is_new_mapping] = GetMappedRegisterOrMap(reg);
-      // spill to temp when permanent pool is full
-      if (!success()) {
-        // Pool full: clear failure and fall through to temp-based load.
-        success_ = true;
-      } else {
-        if (is_new_mapping) {
-          int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
-          as_.Movq(mapped_reg, {.base = Assembler::rbp, .disp = offset});
-        }
-        return mapped_reg;
-      }
+    if (IsRegMappingEnabled() && gp_maintainer_.IsMapped(reg)) {
+      return gp_maintainer_.GetMapped(reg);
     }
-    Register result = AllocTempReg();
-    int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
-    as_.Movq(result, {.base = Assembler::rbp, .disp = offset});
-    return result;
+    return LoadUnmappedReg(reg);
   }
 
   // A final result can take over its guest register's mapping. Keep the
@@ -118,9 +114,10 @@ class LiteTranslator {
     if (loop_head_ == nullptr && IsRegMappingEnabled() && gp_allocator_.IsTemp(value) &&
         (gp_maintainer_.IsMapped(reg) || gp_allocator_.CanAddPermanent())) {
       if (gp_maintainer_.IsMapped(reg)) {
-        gp_allocator_.Release(gp_maintainer_.GetMapped(reg));
+        gp_allocator_.Replace(gp_maintainer_.GetMapped(reg), value);
+      } else {
+        gp_allocator_.PromoteTemp(value);
       }
-      gp_allocator_.PromoteTemp(value);
       gp_maintainer_.Map(reg, value);
       gp_maintainer_.NoticeModified(reg);
       return;
@@ -136,14 +133,12 @@ class LiteTranslator {
     if (!success()) return;
     if (IsRegMappingEnabled()) {
       auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
-      if (success()) {
+      if (mapped_reg != no_register) {
         as_.Movq(mapped_reg, value);
         known_addresses_[mapped_reg.GetPhysicalIndex()].reset();
         gp_maintainer_.NoticeModified(reg);
         return;
       }
-      // spill: pool full, write through to ThreadState
-      success_ = true;
     }
     int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
     as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
@@ -196,7 +191,31 @@ class LiteTranslator {
     return result;
   }
 
-  void StoreMappedRegs() { StoreMappedRegs(ModifiedMappedRegs()); }
+  // The value of a register, if translated code before has set it to a constant.
+  [[nodiscard]] std::optional<uint64_t> GetKnownConstant(uint8_t reg) const {
+    if (loop_head_ != nullptr || !gp_maintainer_.IsMapped(reg)) {
+      return std::nullopt;
+    }
+    return known_addresses_[gp_maintainer_.GetMapped(reg).GetPhysicalIndex()];
+  }
+
+  void SetConstant(uint8_t reg, uint64_t value) {
+    Register res = GetImm(value);
+    if (!success()) {
+      return;
+    }
+    known_addresses_[res.GetPhysicalIndex()] = value;
+    SetReg(reg, res);
+    FreeTempRegs();
+  }
+
+  void StoreMappedRegs() {
+    for (uint32_t left = gp_maintainer_.modified(); left != 0; left &= left - 1) {
+      const int i = std::countr_zero(left);
+      int32_t offset = offsetof(ThreadState, cpu.x[0]) + i * 8;
+      as_.Movq({.base = Assembler::rbp, .disp = offset}, gp_maintainer_.GetMapped(i));
+    }
+  }
 
   //
   // Region exit methods.
@@ -204,17 +223,20 @@ class LiteTranslator {
 
   void ExitGeneratedCode(GuestAddr target);
   void ExitRegion(GuestAddr target);
-  void ExitRegionIndirect(Register target);
+  // The same after StoreMappedRegs. Host registers may have changed since.
+  void ExitRegionWithStoredRegs(GuestAddr target);
+  void ExitRegionIndirect(Register target, bool is_link);
 
   // Binds recovery_label (the fault handler of the memory access just emitted)
   // to an exit to the current guest instruction. The exit stub goes out of
   // line, after the region's last exit (EmitRecoveryExits), so the fault-free
   // path falls through the access instead of jumping over an inline stub after
   // every load and store. The stub flushes the mapped registers modified so
-  // far and mirrors MXCSR if FP work happened so far: exactly what an inline
-  // ExitGeneratedCode(GetInsnAddr()) at this point would emit.
-  void AddRecoveryExit(AssemblerBase::Label* recovery_label) {
-    recovery_exits_.push_back({recovery_label, GetInsnAddr(), CaptureModifiedRegs(), fp_dirty_});
+  // far: exactly what an inline ExitGeneratedCode(GetInsnAddr()) at this point
+  // would emit.
+  void AddRecoveryExit(AssemblerBase::Label* recovery_label, bool interpret = false) {
+    auto& exit = recovery_exits_.emplace_back(recovery_label, GetInsnAddr(), interpret);
+    CaptureModifiedRegs(&exit.modified);
   }
 
   // Emits the stubs AddRecoveryExit deferred. Call once, after the region's
@@ -231,14 +253,11 @@ class LiteTranslator {
   // Not covered (the interpreter is exact; a check after every FADD/FMUL/FMADD cost matmul 25%
   // in two-gear): the sign of NaNs FADD/FSUB/FMUL/FMA make (Inf-Inf, 0*Inf), FPCR.DN and the
   // signalling-before-quiet order of two NaN sources in arithmetic. FP16 is not guarded.
-  void FpNaNGuardSources(std::initializer_list<uint8_t> srcs, bool is_double, int lanes);
+  void FpNaNGuardSources(uint8_t rn, uint8_t rm, bool is_double, int lanes);
   void FpNaNGuardResult(uint8_t rd, bool is_double);
 
-  // Mirror host MXCSR cumulative exception bits into emulated_fpsr at ARM FPSR
-  // positions. Called from every region-exit path: System V x86_64 ABI lets
-  // C++ runtime callees clobber MXCSR exception bits, so the capture must
-  // happen here in JIT context, not in the interpreter MRS-FPSR handler.
-  void EmitMxcsrToFpsrMirror();
+  // FP exception flags stay in MXCSR, whose flags are as sticky as those of
+  // FPSR. Whoever reads FPSR merges them (GetHostFpsrFlags).
 
   //
   // Instruction implementations.
@@ -256,7 +275,7 @@ class LiteTranslator {
   void FpDataProc2(const Decoder::FpDataProc2Args& args) {
     if (args.ftype > 0b01) return FpDataProc2Lowering(args);
     if (args.opcode >= 0b0100 && args.opcode <= 0b0111) {  // FMAX, FMIN, FMAXNM, FMINNM
-      FpNaNGuardSources({args.rn, args.rm}, args.ftype == 0b01, 1);
+      FpNaNGuardSources(args.rn, args.rm, args.ftype == 0b01, 1);
     }
     FpDataProc2Lowering(args);
     if (args.opcode == 0b0001) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FDIV
@@ -269,7 +288,7 @@ class LiteTranslator {
                          op == O::kFmaxnmpV || op == O::kFminnmpV;
     if (args.is_fp16 || (!min_max && op != O::kFdivV)) return AdvSimdThreeSameLowering(args);
     const bool is_double = args.size & 1;
-    if (min_max) FpNaNGuardSources({args.rn, args.rm}, is_double, FpLanes(args.q, is_double));
+    if (min_max) FpNaNGuardSources(args.rn, args.rm, is_double, FpLanes(args.q, is_double));
     AdvSimdThreeSameLowering(args);
     if (op == O::kFdivV) FpNaNGuardResult(args.rd, is_double);
   }
@@ -277,7 +296,7 @@ class LiteTranslator {
     using O = Decoder::AdvSimdTwoRegMiscOpcode;
     const bool across_min_max = args.opcode == O::kFmaxv || args.opcode == O::kFminv ||
                                args.opcode == O::kFmaxnmv || args.opcode == O::kFminnmv;
-    if (across_min_max && !args.is_fp16) FpNaNGuardSources({args.rn}, /*is_double=*/false, 4);  // .4S
+    if (across_min_max && !args.is_fp16) FpNaNGuardSources(args.rn, args.rn, /*is_double=*/false, 4);  // .4S
     AdvSimdTwoRegMiscLowering(args);
     if (args.opcode == O::kFsqrtV && !args.is_fp16) FpNaNGuardResult(args.rd, args.size & 1);
   }
@@ -286,10 +305,12 @@ class LiteTranslator {
     if (args.opcode == O::kAddp || args.opcode == O::kFaddpScalar || args.is_fp16) {
       return AdvSimdScalarPairwiseLowering(args);
     }
-    FpNaNGuardSources({args.rn}, args.size & 1, 2);
+    FpNaNGuardSources(args.rn, args.rn, args.size & 1, 2);
     AdvSimdScalarPairwiseLowering(args);
   }
 
+  // guest flags kept in EFLAGS between instructions (see lite_translator_nzcv.inc).
+#include "lite_translator_nzcv.inc"
   // integer data-processing, branches, scalar load/store, system handlers (see lite_translator_integer_ctrl.inc).
 #include "lite_translator_integer_ctrl.inc"
   // SIMD complex-FP / dot-product / modified-immediate / SIMD load-store handlers (see lite_translator_simd_fp_misc.inc).
@@ -341,28 +362,22 @@ class LiteTranslator {
   //  - every iteration checks pending signals and exits through dispatch when
   //    one is pending, as every region exit does;
   //  - the loop head sees the register state the back-edge leaves. A first
-  //    pass records the region's final guest-register mappings, modified set
-  //    and fp_dirty_; the looping pass maps and loads all those registers
+  //    pass records the region's final guest-register mappings and modified
+  //    set; the looping pass maps and loads all those registers
   //    before the head and marks the modified ones, so no lazy first-use load
   //    re-reads stale ThreadState in a later iteration, and every exit and
   //    recovery stub stores what any iteration may have changed. A back-edge
   //    reached after a new mapping (state differing from the head's) exits.
   struct LoopEntryState {
-    std::bitset<kNumGuestRegs> mapped;
-    std::bitset<kNumGuestRegs> modified;
-    bool fp_dirty = false;
+    // One bit per guest register.
+    uint32_t mapped;
+    uint32_t modified;
   };
 
   [[nodiscard]] bool saw_self_back_edge() const { return saw_self_back_edge_; }
 
   [[nodiscard]] LoopEntryState CaptureLoopEntryState() {
-    LoopEntryState state;
-    for (unsigned i = 0; i < kNumGuestRegs; i++) {
-      state.mapped[i] = gp_maintainer_.IsMapped(i);
-    }
-    state.modified = ModifiedMappedRegs();
-    state.fp_dirty = fp_dirty_;
-    return state;
+    return {gp_maintainer_.mapped(), gp_maintainer_.modified()};
   }
 
   // Emits the preload for state and binds the loop head after it. Call
@@ -375,26 +390,6 @@ class LiteTranslator {
 
   bool IsRegMappingEnabled() { return params_.enable_reg_mapping; }
 
-  std::bitset<kNumGuestRegs> ModifiedMappedRegs() {
-    std::bitset<kNumGuestRegs> modified;
-    if (IsRegMappingEnabled()) {
-      for (unsigned i = 0; i < kNumGuestRegs; i++) {
-        modified[i] = gp_maintainer_.IsModified(i);
-      }
-    }
-    return modified;
-  }
-
-  void StoreMappedRegs(const std::bitset<kNumGuestRegs>& modified) {
-    for (unsigned i = 0; i < kNumGuestRegs; i++) {
-      if (modified[i]) {
-        auto mapped_reg = gp_maintainer_.GetMapped(i);
-        int32_t offset = offsetof(ThreadState, cpu.x[0]) + i * 8;
-        as_.Movq({.base = Assembler::rbp, .disp = offset}, mapped_reg);
-      }
-    }
-  }
-
   struct RegisterSnapshot {
     struct Mapping {
       uint8_t guest;
@@ -404,16 +399,13 @@ class LiteTranslator {
     unsigned count = 0;
   };
 
-  RegisterSnapshot CaptureModifiedRegs() {
-    RegisterSnapshot snapshot;
-    if (IsRegMappingEnabled()) {
-      for (unsigned i = 0; i < kNumGuestRegs; ++i) {
-        if (gp_maintainer_.IsModified(i)) {
-          snapshot.regs[snapshot.count++] = {static_cast<uint8_t>(i), gp_maintainer_.GetMapped(i)};
-        }
-      }
+  void CaptureModifiedRegs(RegisterSnapshot* snapshot) {
+    unsigned count = 0;
+    for (uint32_t left = gp_maintainer_.modified(); left != 0; left &= left - 1) {
+      const int i = std::countr_zero(left);
+      snapshot->regs[count++] = {static_cast<uint8_t>(i), gp_maintainer_.GetMapped(i)};
     }
-    return snapshot;
+    snapshot->count = count;
   }
 
   void StoreMappedRegs(const RegisterSnapshot& snapshot) {
@@ -428,16 +420,33 @@ class LiteTranslator {
     if (gp_maintainer_.IsMapped(reg)) {
       return {gp_maintainer_.GetMapped(reg), false};
     }
+    const auto mapped = TryMapUnmappedReg(reg);
+    return {mapped, mapped != no_register};
+  }
+
+  // A mapping hit needs no assembler state. Keep emission on the miss path.
+  [[gnu::noinline]] Register LoadUnmappedReg(uint8_t reg) {
+    Register result = IsRegMappingEnabled() ? TryMapUnmappedReg(reg) : no_register;
+    if (result == no_register) {
+      result = AllocTempReg();
+    }
+    const int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
+    as_.Movq(result, {.base = Assembler::rbp, .disp = offset});
+    return result;
+  }
+
+  Register TryMapUnmappedReg(int reg) {
     if (auto alloc_result = gp_allocator_.Alloc()) {
       known_addresses_[alloc_result->GetPhysicalIndex()].reset();
       gp_maintainer_.Map(reg, alloc_result.value());
       if (loop_head_ != nullptr) {
         mapped_after_loop_head_ = true;
       }
-      return {alloc_result.value(), true};
+      return alloc_result.value();
     }
-    success_ = false;
-    return {Assembler::no_register, false};
+    // An exhausted mapping pool is normal. Keep translating using
+    // the reserved temporaries and explicit ThreadState loads/stores.
+    return no_register;
   }
 
   // Track exact PC-relative values so a carry or borrow into the top byte
@@ -460,12 +469,6 @@ class LiteTranslator {
   }
 
   SimdRegister AllocTempSimdReg() {
-    // any SIMD/FP work in the region marks MXCSR as
-    // possibly-dirty so the mirror at region exit isn't elided, except in an
-    // instruction that only moves data (see NonRaisingSimdScope).
-    if (!in_non_raising_simd_insn_) {
-      fp_dirty_ = true;
-    }
     if (auto reg_option = simd_allocator_.AllocTemp()) {
       return reg_option.value();
     }
@@ -509,14 +512,21 @@ class LiteTranslator {
   // host destinations, never the guest operands (in particular for FSUB).
   void LoadFpBinary(SimdRegister& n, SimdRegister& m, unsigned rn, unsigned rm, unsigned bytes) {
     SimdRegister reused = no_simd_register;
+    auto adopt = [&](SimdRegister& role, SimdRegister& other) {
+      reused = ForwardedFp();
+      if (reused == other) {
+        std::swap(role, other);
+      } else if (reused != role) {
+        // The previous instruction had more temporaries than this one.
+        as_.Movaps(role, reused);
+        reused = role;
+      }
+    };
     if (CanForwardFp(rn, bytes)) {
-      reused = ForwardedFp();
-      if (reused == m) std::swap(n, m);
+      adopt(n, m);
     } else if (CanForwardFp(rm, bytes)) {
-      reused = ForwardedFp();
-      if (reused == n) std::swap(n, m);
+      adopt(m, n);
     }
-    if (reused != no_simd_register) CHECK(reused == n || reused == m);
     auto load = [&](SimdRegister dst, unsigned v) {
       if (dst == reused) return;
       if (bytes == 4)
@@ -532,6 +542,94 @@ class LiteTranslator {
 
   // Zero the upper 64 bits (Q=0 / D-register semantics).
   void MaskLow64(SimdRegister xmm) { as_.Movq(xmm, xmm); }
+
+  // Set the sticky saturation bit without disturbing other FPSR bits.
+  void SetFpsrQc() {
+    as_.Orl({.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)},
+            int32_t{1 << 27});
+  }
+
+  // The same if one of the qwords is negative.
+  void SetFpsrQcIfNegative(SimdRegister qwords) {
+    Register mask = AllocTempReg();
+    if (!success()) return;
+    as_.Movmskpd(mask, qwords);
+    as_.Testl(mask, mask);
+    auto* exact = as_.MakeLabel();
+    as_.Jcc(Assembler::Condition::kZero, *exact);
+    SetFpsrQc();
+    as_.Bind(exact);
+  }
+
+  // Saturating xn + xm or xn - xm of qwords into xn, with FPSR.QC. Clobbers xm.
+  // The unsigned forms need SSE4.2.
+  void EmitSaturatingAddSub64(SimdRegister xn, SimdRegister xm, bool is_add, bool is_signed) {
+    SimdRegister res = AllocTempSimdReg();
+    SimdRegister t = AllocTempSimdReg();
+    if (!success()) return;
+    as_.Movdqa(res, xn);
+    if (is_add) {
+      as_.Paddq(res, xm);
+    } else {
+      as_.Psubq(res, xm);
+    }
+    if (is_signed) {
+      // Overflow: the result has not the sign of xn, though xm has the same
+      // sign as xn (add) or the other one (sub).
+      as_.Movdqa(t, xn);
+      as_.Pxor(t, res);
+      as_.Pxor(xm, xn);
+      if (is_add) {
+        as_.Pandn(xm, t);
+      } else {
+        as_.Pand(xm, t);
+      }
+      SetFpsrQcIfNegative(xm);
+      // There is no PSRAQ below AVX-512. Spread the sign of the upper dwords.
+      auto spread_sign = [&](SimdRegister x) {
+        as_.Psrad(x, int8_t{31});
+        as_.Pshufd(x, x, static_cast<int8_t>(0xF5));
+      };
+      spread_sign(xm);
+      spread_sign(xn);
+      as_.Pcmpeqd(t, t);
+      as_.Psrlq(t, int8_t{1});
+      as_.Pxor(xn, t);  // INT64_MAX, or INT64_MIN for a negative xn.
+      as_.Pxor(xn, res);
+      as_.Pand(xn, xm);
+      as_.Pxor(xn, res);
+    } else {
+      // Overflow: the sum is below xn, the difference above. PCMPGTQ compares
+      // signed numbers, so flip the signs.
+      as_.Pcmpeqd(t, t);
+      as_.Psllq(t, int8_t{63});
+      as_.Pxor(xn, t);
+      as_.Pxor(t, res);
+      if (is_add) {
+        as_.Pcmpgtq(xn, t);
+        SetFpsrQcIfNegative(xn);
+        as_.Por(xn, res);
+      } else {
+        as_.Pcmpgtq(t, xn);
+        SetFpsrQcIfNegative(t);
+        as_.Pandn(t, res);
+        as_.Movdqa(xn, t);
+      }
+    }
+  }
+
+  // SQADD/UQADD/SQSUB/UQSUB .2D.
+  void SaturatingAddSub2D(const Decoder::AdvSimdThreeSameArgs& args, bool is_add, bool is_signed) {
+    if (!is_signed && !host_platform::kHasSSE4_2) return Undefined();
+    SimdRegister xn = AllocTempSimdReg();
+    SimdRegister xm = AllocTempSimdReg();
+    if (!success()) return;
+    LoadVReg(xn, args.rn);
+    LoadVReg(xm, args.rm);
+    EmitSaturatingAddSub64(xn, xm, is_add, is_signed);
+    if (!success()) return;
+    StoreVReg(args.rd, xn);
+  }
 
   // Shared RDX/RCX spill scaffolding for UDIV/SDIV. Both hand-place the
   // dividend in RDX:RAX and must preserve RDX — and RCX when the guest divisor
@@ -661,40 +759,13 @@ class LiteTranslator {
   }
 
   void EmitFmaSingle(uint32_t args);
+  void EmitFmaSingleHost(uint32_t args);
   void EmitFmaVectorSingle(uint32_t args);
   using CallerSavedRegs = std::bitset<16>;
   CallerSavedRegs CaptureCallerSavedRegs();
   void CallFmaSingle(uint32_t args, CallerSavedRegs saved);
-
-  // A host helper may perform FP arithmetic without allocating an XMM register.
-  void MarkFpDirty() { fp_dirty_ = true; }
-
-  // Wraps the translation of an instruction whose host lowering only moves
-  // data: SIMD/FP loads and stores, lane and register moves, immediates,
-  // permutes, EXT and TBL. None of the x86 instructions these emit (moves,
-  // inserts and extracts, shuffles, integer packs/compares/logic) can set an
-  // MXCSR exception flag, so their temp SIMD registers leave the region's
-  // FP-dirty bit alone. A region that does nothing else keeps the
-  // MXCSR -> FPSR mirror elided, like an integer-only region. Instructions
-  // that can raise (FP arithmetic, compares, conversions, rounding) must not
-  // use this scope.
-  class NonRaisingSimdScope {
-   public:
-    // `active` false makes the scope a no-op, for handlers where only some
-    // encodings just move data.
-    explicit NonRaisingSimdScope(LiteTranslator* translator, bool active = true)
-        : translator_(translator), saved_(translator->in_non_raising_simd_insn_) {
-      translator_->in_non_raising_simd_insn_ = saved_ || active;
-    }
-    ~NonRaisingSimdScope() { translator_->in_non_raising_simd_insn_ = saved_; }
-    NonRaisingSimdScope(const NonRaisingSimdScope&) = delete;
-    NonRaisingSimdScope& operator=(const NonRaisingSimdScope&) = delete;
-
-   private:
-    LiteTranslator* translator_;
-    bool saved_;
-  };
-  bool fp_dirty() const { return fp_dirty_; }
+  void EmitFpEstimate(uint32_t args);
+  void CallFpHelper(void (*helper)(ThreadState*, uint32_t), uint32_t args, CallerSavedRegs saved);
 
  private:
   // Helper: extract ARM64 NZCV flags from x86_64 EFLAGS after ADD/SUB.
@@ -733,6 +804,10 @@ class LiteTranslator {
   // the tested bit, so the Jcc polarity mirrors the previous Btl-on-register
   // form exactly.
   void EmitJumpIfCondNotMet(Decoder::Condition cond, const Assembler::Label& not_met) {
+    if (HasHostNzcv()) {
+      EmitJumpIfHostCondNotMet(cond, not_met);
+      return;
+    }
     const int32_t f = offsetof(ThreadState, cpu.flags);
     // (N xor V) in CF, then jump to not_met with the given polarity. Used by
     // the signed comparisons; needs flags in a scratch for the XOR.
@@ -820,45 +895,8 @@ class LiteTranslator {
     }
   }
 
-  // emit ARM FP-compare NZCV from x86 UCOMIS flags.
-  //
-  // UCOMISS/UCOMISD set ZF/PF/CF and leave SF/OF untouched, so the integer
-  // EmitStoreArmNZCV path (which copies SF into ARM N and OF into ARM V)
-  // produced random N and V.  Map the four ordered outcomes by jump-table:
-  //   x86 ZF PF CF   ARM NZCV (bit15 N, bit14 Z, bit8 C, bit0 V)   value
-  //   gt:  0 0 0  -> 0 0 1 0                                       0x0100
-  //   lt:  0 0 1  -> 1 0 0 0                                       0x8000
-  //   eq:  1 0 0  -> 0 1 1 0                                       0x4100
-  //   uo:  1 1 1  -> 0 0 1 1                                       0x0101
-  // The Movl-imm sequence below preserves EFLAGS (MOV doesn't touch them),
-  // so the Jcc reads UCOMISS's flags directly.
-  void EmitStoreArmFpNZCV() {
-    Assembler::Label* uo_label = as_.MakeLabel();
-    Assembler::Label* eq_label = as_.MakeLabel();
-    Assembler::Label* lt_label = as_.MakeLabel();
-    Assembler::Label* done = as_.MakeLabel();
-
-    as_.Movl(Assembler::rax, static_cast<int32_t>(kFlagsFpGreater));  // gt (default)
-    as_.Jcc(Condition::kParityEven, *uo_label);  // PF=1 -> unordered (NaN)
-    as_.Jcc(Condition::kEqual, *eq_label);       // ZF=1 (PF=0) -> equal
-    as_.Jcc(Condition::kBelow, *lt_label);       // CF=1 -> less
-    as_.Jmp(*done);                              // else gt
-
-    as_.Bind(lt_label);
-    as_.Movl(Assembler::rax, static_cast<int32_t>(kFlagsFpLess));
-    as_.Jmp(*done);
-
-    as_.Bind(eq_label);
-    as_.Movl(Assembler::rax, static_cast<int32_t>(kFlagsFpEqual));
-    as_.Jmp(*done);
-
-    as_.Bind(uo_label);
-    as_.Movl(Assembler::rax, static_cast<int32_t>(kFlagsFpUnordered));
-
-    as_.Bind(done);
-    int32_t flags_offset = offsetof(ThreadState, cpu.flags);
-    as_.Movw({.base = Assembler::rbp, .disp = flags_offset}, Assembler::rax);
-  }
+  // Where the guest flags are (see lite_translator_nzcv.inc).
+  Nzcv nzcv_;
 
   // Helper: emit shift of src into dst by a compile-time constant amount.
   void EmitShift(Register dst, Register src, Decoder::ShiftType shift_type,
@@ -906,7 +944,7 @@ class LiteTranslator {
   const GuestAddr start_pc_;
   GpRegAllocator gp_allocator_;
   // Indexed by x86-64 GPR number. Unknown on allocation and on copied writes.
-  std::array<std::optional<GuestAddr>, 16> known_addresses_{};
+  std::array<std::optional<GuestAddr>, 16> known_addresses_;
   RegisterFileMaintainer<Register, kNumGuestRegs> gp_maintainer_;
   Allocator<SimdRegister> simd_allocator_;
   struct LastFpResult {
@@ -918,20 +956,26 @@ class LiteTranslator {
     size_t fma_path;  // One-based index, stable across vector reallocations.
   };
   LastFpResult last_fp_{0, 0, 32, 0, no_simd_register, 0};
+  // Two committed full-Q values immediately after a non-writeback pair
+  // load. Never retain a noncommitted guest vector value across a fault.
+  struct LastQPair {
+    GuestAddr next_pc = 0;
+    uint32_t end_offset = 0;
+    unsigned first = 32;
+    unsigned second = 32;
+    SimdRegister xmm1 = no_simd_register;
+    SimdRegister xmm2 = no_simd_register;
+  };
+  LastQPair last_qpair_;
   const LiteTranslateParams params_;
   bool is_region_end_reached_;
-  // see constructor comment.
-  bool fp_dirty_;
-  // Set while a NonRaisingSimdScope is open.
-  bool in_non_raising_simd_insn_ = false;
   // Fault exits deferred by AddRecoveryExit, with the state captured at the
   // faulting access, and the interpreter exits of the FP NaN guards.
   struct RecoveryExit {
     AssemblerBase::Label* label;
     GuestAddr pc;
+    bool interpret;
     RegisterSnapshot modified;
-    bool fp_dirty;
-    bool interpret = false;
   };
   // Out-of-line stubs of FpNaNGuardResult, with two free temporaries.
   struct NaNSignFix {
@@ -941,17 +985,32 @@ class LiteTranslator {
     uint8_t v;
     bool is_double;
   };
-  std::vector<NaNSignFix> nan_sign_fixes_;
+  ArenaVector<NaNSignFix> nan_sign_fixes_;
   struct FmaSlowPath {
     AssemblerBase::Label* entry;
     AssemblerBase::Label* resume;
     uint32_t args;
     CallerSavedRegs saved;
     SimdRegister reload = no_simd_register;
+    // EmitFmaSingleHost: where its result test goes, where a zero returns to, and its registers.
+    AssemblerBase::Label* suspect = nullptr;
+    AssemblerBase::Label* store = nullptr;
+    SimdRegister result = no_simd_register;
+    SimdRegister scratch = no_simd_register;
+    SimdRegister zero = no_simd_register;
+    SimdRegister special = no_simd_register;
   };
-  std::vector<FmaSlowPath> fma_slow_paths_;
+  ArenaVector<FmaSlowPath> fma_slow_paths_;
+  void EmitFmaSuspect(const FmaSlowPath& path);
 
-  std::vector<RecoveryExit> recovery_exits_;
+  // Cold NZCV=0 result of 64-bit CCMP ..., #0, EQ with a backward B.EQ.
+  struct CcmpColdPath {
+    AssemblerBase::Label* entry;
+    AssemblerBase::Label* resume;
+  };
+  ArenaVector<CcmpColdPath> ccmp_cold_paths_;
+
+  ArenaVector<RecoveryExit> recovery_exits_;
   // In-region loop state (see LoopEntryState).
   Assembler::Label* loop_head_ = nullptr;
   bool mapped_after_loop_head_ = false;

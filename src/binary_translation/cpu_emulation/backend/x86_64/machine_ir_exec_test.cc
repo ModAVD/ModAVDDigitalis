@@ -30,6 +30,7 @@
 #include "berberis/backend/x86_64/machine_ir_check.h"
 #include "berberis/base/arena_alloc.h"
 #include "berberis/code_gen_lib/code_gen_lib.h"  // EmitFreeStackFrame
+#include "berberis/runtime_primitives/platform.h"
 #include "berberis/test_utils/scoped_exec_region.h"
 
 namespace berberis {
@@ -1189,6 +1190,43 @@ TEST(ExecMachineIR, RecoveryWithGuestPC) {
   EXPECT_EQ(test.returned_rax(), 42ULL);
 }
 
+TEST(ExecMachineIR, RecoveryGuestPcBranchBoundary) {
+  ScopedSignalHandler handler(SIGSEGV, SigsegvHandler);
+  // Full-width MOVs put the first short jump of an 11-row table 118
+  // bytes from the shared exit. With 12 rows the first jump must be near.
+  constexpr GuestAddr kBase = 0x1234'5678'0000ULL;
+  for (int count : {10, 11, 12}) {
+    SCOPED_TRACE(count);
+    Arena arena;
+    x86_64::MachineIR machine_ir(&arena);
+    x86_64::MachineIRBuilder builder(&machine_ir);
+    builder.StartBasicBlock(machine_ir.NewBasicBlock());
+    uint64_t data = 0;
+    uintptr_t targets[12];
+    for (int i = 0; i < count; ++i) {
+      targets[i] = std::bit_cast<uintptr_t>(&data);
+      builder.Gen<x86_64::MovqRegImm>(kMachineRegRBP, std::bit_cast<uintptr_t>(&targets[i]));
+      builder.Gen<x86_64::MovqRegOp>(kMachineRegRBP, {.base = kMachineRegRBP});
+      builder.Gen<x86_64::MovqRegOp>(kMachineRegRAX, {.base = kMachineRegRBP});
+      builder.SetRecoveryWithGuestPCAtLastInsn(kBase + 4 * i);
+    }
+
+    ExecTest test;
+    test.Init(machine_ir);
+    ASSERT_EQ(test.recovery_map().size(), static_cast<size_t>(count));
+    g_recovery_map = &test.recovery_map();
+    // Fault once at every row of the same code block, including the
+    // fall-through row. Each path must return its own full guest PC.
+    for (int i = 0; i < count; ++i) {
+      targets[i] = 0;
+      test.Exec();
+      EXPECT_EQ(test.returned_rax(), kBase + 4 * i) << i;
+      targets[i] = std::bit_cast<uintptr_t>(&data);
+    }
+    g_recovery_map = nullptr;
+  }
+}
+
 TEST(ExecMachineIR, RecoveryWithGuestPCAndSpills) {
   ScopedSignalHandler handler(SIGSEGV, SigsegvHandler);
 
@@ -1398,6 +1436,40 @@ TEST(MachineIR, EmitReturnsTrueWithCall) {
 
   // Emit the machine IR and verify that it contains calls.
   EXPECT_TRUE(machine_ir.Emit(&as));
+}
+
+// With two NaN operands the result is the first one. So the assembler must not
+// swap the operands for the shorter encoding that XMM1 and XMM9 have the other way
+// around.
+TEST(ExecMachineIR, PackedArithmeticKeepsTheFirstNaN) {
+  if (!host_platform::kHasAVX) {
+    GTEST_SKIP() << "AVX is not available";
+  }
+  constexpr uint32_t kFirst = 0x7fc12345, kSecond = 0x7fffff80;
+  constexpr auto kXMM1 = x86_64::MachineRegs::kXMM1, kXMM9 = x86_64::MachineRegs::kXMM9;
+  for (bool is_product : {false, true}) {
+    Arena arena;
+    x86_64::MachineIR machine_ir(&arena);
+    x86_64::MachineIRBuilder builder(&machine_ir);
+    builder.StartBasicBlock(machine_ir.NewBasicBlock());
+    builder.Gen<x86_64::MovqRegImm>(kMachineRegRAX, int64_t{kFirst});
+    builder.Gen<x86_64::MovdXRegReg>(kXMM1, kMachineRegRAX);
+    builder.Gen<x86_64::MovqRegImm>(kMachineRegRAX, int64_t{kSecond});
+    builder.Gen<x86_64::MovdXRegReg>(kXMM9, kMachineRegRAX);
+    if (is_product) {
+      builder.Gen<x86_64::VmulpsXRegXRegXReg>(kMachineRegXMM0, kXMM1, kXMM9);
+    } else {
+      builder.Gen<x86_64::VaddpsXRegXRegXReg>(kMachineRegXMM0, kXMM1, kXMM9);
+    }
+    uint32_t result = 0;
+    builder.Gen<x86_64::MovqRegImm>(kMachineRegRBP, std::bit_cast<int64_t>(&result));
+    builder.Gen<x86_64::MovdOpXReg>({.base = kMachineRegRBP}, kMachineRegXMM0);
+
+    ExecTest test;
+    test.Init(machine_ir);
+    test.Exec();
+    EXPECT_EQ(result, kFirst);
+  }
 }
 
 }  // namespace

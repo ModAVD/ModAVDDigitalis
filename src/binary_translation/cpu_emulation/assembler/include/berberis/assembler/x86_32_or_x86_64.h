@@ -205,7 +205,9 @@ class Assembler : public AssemblerBase {
   static constexpr ScaleFactor kTimesFour = ScaleFactor::kTimesFour;
   static constexpr ScaleFactor kTimesEight = ScaleFactor::kTimesEight;
 
-  struct Operand {
+  // Aligned, so that a tuple of a register and an operand is passed with the operand in a register
+  // of its own. Splitting it over two of them costs a failed store forwarding per instruction.
+  struct alignas(8) Operand {
     constexpr bool operator==(const Operand&) const = default;
     constexpr uint8_t rex() const {
       return DerivedAssemblerType::kIsX86_64

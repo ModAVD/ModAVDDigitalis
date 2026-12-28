@@ -17,9 +17,13 @@
 #ifndef BERBERIS_BACKEND_X86_64_INSN_FOLDING_H_
 #define BERBERIS_BACKEND_X86_64_INSN_FOLDING_H_
 
+#include <cstdint>
+#include <optional>
 #include <tuple>
+#include <utility>
 
 #include "berberis/backend/x86_64/machine_ir.h"
+#include "berberis/base/algorithm.h"
 #include "berberis/base/arena_vector.h"
 #include "berberis/base/page_size.h"
 #include "berberis/guest_state/guest_state.h"
@@ -51,8 +55,6 @@ struct DefMapEntry {
   int def_insn_index;
   // The position of the register in the instruction that defines it
   int def_insn_reg_pos;
-  // Whether the register holds a live_in value
-  bool value_is_live_in;
 };
 
 // The DefMap class stores a map between registers and their latest definitions and positions.
@@ -60,13 +62,15 @@ struct DefMapEntry {
 class DefMap {
  public:
   DefMap(MachineIR* machine_ir)
-      : def_map_(machine_ir->NumVReg(), std::nullopt, machine_ir->arena()),
+      : def_map_(machine_ir->NumVReg(), DefMapEntry{.def_insn_index = kNoDef}, machine_ir->arena()),
+        live_in_bb_(nullptr),
         machine_ir_(machine_ir),
         flags_reg_(kInvalidMachineReg),
         index_(0),
+        first_index_(0),
         last_context_write_insn_(0) {}
   [[nodiscard]] bool IsContextReadActive(int context_read_pos) {
-    if (last_context_write_insn_ == 0) {
+    if (last_context_write_insn_ == first_index_) {
       return true;
     }
     CHECK_NE(last_context_write_insn_, context_read_pos);
@@ -74,48 +78,50 @@ class DefMap {
   }
   [[nodiscard]] bool IsRegisterValueStillLive(MachineReg reg, int use_index) {
     CHECK(reg.IsVReg());
-    return Get(reg, use_index).has_value();
+    if (const auto* def = Find(reg)) {
+      return def->def_insn_index < use_index;
+    }
+    return live_in_bb_ && Contains(live_in_bb_->live_in(), reg);
   }
   void ProcessLiveIns(MachineBasicBlock* bb);
-  void ProcessInsn(MachineInsnList::iterator insn_it);
+  void ProcessInsn(MachineInsnList::iterator insn_it) {
+    MapDefRegs(insn_it);
+    ++index_;
+  }
+  // Forgets everything, before another basic block.
   void Initialize();
-  std::optional<DefMapEntry> FindNonCopyDef(MachineReg src_reg) const;
+  // Returns null if there is no such definition in the basic block. The result is valid until the
+  // next change of the map.
+  const DefMapEntry* FindNonCopyDef(MachineReg src_reg) const;
 
-  [[nodiscard]] std::optional<DefMapEntry> GetForTesting(MachineReg reg) const { return Get(reg); }
+  [[nodiscard]] std::optional<DefMapEntry> GetForTesting(MachineReg reg) const {
+    const auto* def = Find(reg);
+    return def ? std::optional(*def) : std::nullopt;
+  }
   [[nodiscard]] std::optional<DefMapEntry> GetForTesting(MachineReg reg, int use_index) const {
-    return Get(reg, use_index);
+    const auto* def = Find(reg);
+    return def && def->def_insn_index < use_index ? std::optional(*def) : std::nullopt;
   }
   [[nodiscard]] std::optional<DefMapEntry> SafeGetForTesting(MachineReg reg) const {
     if (!reg.IsVReg() || reg.GetVRegIndex() >= def_map_.size()) {
       return {std::nullopt};
     }
-    return Get(reg);
+    return GetForTesting(reg);
   }
   void SetForTesting(MachineReg reg, MachineInsnList::iterator insn_it, int reg_pos) {
     Set(reg, insn_it, reg_pos);
   }
 
  private:
-  [[nodiscard]] std::optional<DefMapEntry> Get(MachineReg reg) const {
+  static constexpr int kNoDef = -1;
+
+  // The latest definition in the basic block, or null.
+  [[nodiscard]] const DefMapEntry* Find(MachineReg reg) const {
     if (!reg.IsVReg()) {
-      return std::nullopt;
+      return nullptr;
     }
-    uint32_t reg_index = reg.GetVRegIndex();
-    return def_map_.at(reg_index);
-  }
-  [[nodiscard]] std::optional<DefMapEntry> Get(MachineReg reg, int use_index) const {
-    if (!reg.IsVReg()) {
-      return std::nullopt;
-    }
-    uint32_t reg_index = reg.GetVRegIndex();
-    auto def_map_entry = def_map_.at(reg_index);
-    if (!def_map_entry.has_value()) {
-      return std::nullopt;
-    }
-    if (def_map_entry.value().def_insn_index >= use_index) {
-      return std::nullopt;
-    }
-    return def_map_entry.value();
+    const auto& entry = def_map_.at(reg.GetVRegIndex());
+    return entry.def_insn_index >= first_index_ ? &entry : nullptr;
   }
   void Set(MachineReg reg, const MachineInsnList::iterator insn_it, int reg_pos) {
     if (!reg.IsVReg()) {
@@ -124,27 +130,21 @@ class DefMap {
     uint32_t reg_index = reg.GetVRegIndex();
     if (reg_index >= def_map_.size()) {
       // Resize with a buffer to avoid frequent resizes.
-      def_map_.resize(reg_index + 256, std::nullopt);
+      def_map_.resize(reg_index + 256, DefMapEntry{.def_insn_index = kNoDef});
     }
-    def_map_.at(reg_index) = {insn_it, index_, reg_pos, false};
-  }
-  void SetLiveIn(MachineReg reg, const MachineInsnList::iterator insn_it, int reg_pos) {
-    if (!reg.IsVReg()) {
-      return;
-    }
-    uint32_t reg_index = reg.GetVRegIndex();
-    if (reg_index >= def_map_.size()) {
-      // Resize with a buffer to avoid frequent resizes.
-      def_map_.resize(reg_index + 256, std::nullopt);
-    }
-    def_map_.at(reg_index) = {insn_it, index_, reg_pos, true};
+    def_map_[reg_index] = {insn_it, index_, reg_pos};
   }
   void MapDefRegs(MachineInsnList::iterator insn_it);
 
-  ArenaVector<std::optional<DefMapEntry>> def_map_;
+  // Entries with an index below first_index_ are not valid.
+  ArenaVector<DefMapEntry> def_map_;
+  // Its live-in registers are not in def_map_, because hardly any of them is looked up.
+  MachineBasicBlock* live_in_bb_;
   MachineIR* machine_ir_;
   MachineReg flags_reg_;
+  // Grows across basic blocks, which start at first_index_.
   int index_;
+  int first_index_;
   int last_context_write_insn_;
 };
 
@@ -155,53 +155,45 @@ class ContextAccessInfo {
  public:
   ContextAccessInfo(MachineIR* machine_ir)
       : machine_ir_(machine_ir),
-        reg_to_offset_map_(machine_ir->NumVReg(), std::nullopt, machine_ir->arena()),
-        context_read_usage_map_(sizeof(CPUState), {0}, machine_ir->arena()) {}
+        reg_to_offset_map_(machine_ir->NumVReg(), kNoOffset, machine_ir->arena()),
+        mapped_vregs_(machine_ir->arena()),
+        context_read_usage_map_(sizeof(CPUState), {0}, machine_ir->arena()),
+        context_read_offsets_(machine_ir->arena()) {}
 
   [[nodiscard]] uint32_t GetContextReadUsageCount(uint32_t disp) const {
     return context_read_usage_map_.at(disp);
   }
 
-  void ProcessInsn(const berberis::MachineInsn* insn);
-  void Initialize(const MachineInsnList& insn_list);
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  void CountLiveOutUses(const MachineBasicBlock& bb);
+#endif
+  // endregion
+
+  // Counts the uses in the rest of a basic block from its first context read.
+  void Initialize(MachineInsnList::const_iterator first_read_it,
+                  MachineInsnList::const_iterator end_it);
 
  private:
-  [[nodiscard]] std::optional<uint32_t> GetOffset(MachineReg reg) const {
-    if (!reg.IsVReg()) {
-      return {std::nullopt};
-    }
-    return reg_to_offset_map_.at(reg.GetVRegIndex());
-  }
+  static constexpr int32_t kNoOffset = -1;
 
-  void MapRegToOffset(MachineReg reg, uint32_t offset) {
-    if (!reg.IsVReg()) {
-      return;
-    }
-    reg_to_offset_map_.at(reg.GetVRegIndex()) = offset;
-  }
-
-  void UnmapReg(MachineReg reg) {
-    if (!reg.IsVReg()) {
-      return;
-    }
-    reg_to_offset_map_.at(reg.GetVRegIndex()) = std::nullopt;
-  }
-
-  void IncrementContextReadUsageCount(uint32_t disp) { context_read_usage_map_.at(disp)++; }
-
-  void HandleRegisterUse(const berberis::MachineInsn* insn, MachineReg reg);
-
-  void HandleRegisterDef(const berberis::MachineInsn* insn, MachineReg reg);
+  void ProcessInsn(const berberis::MachineInsn* insn);
+  void HandleRegisterDef(const berberis::MachineInsn* insn, uint32_t reg_index);
 
   MachineIR* machine_ir_;
   // reg_to_offset_map_[i] contains the offset of the context read stored in register i, or
-  // nullopt if the register is unwritten or contains a value that isn't the result of a context
+  // kNoOffset if the register is unwritten or contains a value that isn't the result of a context
   // read.
-  ArenaVector<std::optional<uint32_t>> reg_to_offset_map_;
+  ArenaVector<int32_t> reg_to_offset_map_;
+  // Indices of all vregs that may have a value in reg_to_offset_map_, for
+  // Initialize.
+  ArenaVector<uint32_t> mapped_vregs_;
 
   // context_read_usage_map_[i] stores the number of times the value loaded from
   // kCPUStatePointer + (8 * i) was used in an instruction.
   ArenaVector<uint32_t> context_read_usage_map_;
+  // The offsets of all context reads, which may have a count, for Initialize.
+  ArenaVector<uint32_t> context_read_offsets_;
 };
 
 class InsnFolding {
@@ -220,10 +212,13 @@ class InsnFolding {
     return TryFoldContextRead(insn, mem_reg_pos);
   }
 
-  MachineInsnList::iterator ExecuteInsnFold(MachineInsnList& insn_list,
-                                            MachineInsnList::iterator folded_insn_it,
-                                            berberis::MachineInsn* new_insn,
-                                            FoldingType folding_type);
+  // Returns the range of insns in the place of the folded one, which DefMap has to process. The
+  // end of the range is the next insn to fold.
+  std::pair<MachineInsnList::iterator, MachineInsnList::iterator> ExecuteInsnFold(
+      MachineInsnList& insn_list,
+      MachineInsnList::iterator folded_insn_it,
+      berberis::MachineInsn* new_insn,
+      FoldingType folding_type);
 
  private:
   DefMap& def_map_;

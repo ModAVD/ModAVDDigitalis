@@ -17,7 +17,12 @@
 #ifndef BERBERIS_KERNEL_API_MAIN_EXECUTABLE_REAL_PATH_EMULATION_H_
 #define BERBERIS_KERNEL_API_MAIN_EXECUTABLE_REAL_PATH_EMULATION_H_
 
+#include <sys/types.h>
+
 namespace berberis {
+
+// A caller with the link's metadata need not walk its pathname again.
+const char* TryMatchMainExecutableLink(dev_t device, ino_t inode);
 
 const char* TryReadLinkToMainExecutableRealPath(const char* pathname);
 

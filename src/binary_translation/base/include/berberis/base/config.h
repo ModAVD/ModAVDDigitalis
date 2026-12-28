@@ -55,8 +55,14 @@ inline constexpr uint32_t kFrameSizeAtTranslatedCode = sizeof(size_t) == 4 ? 12u
 inline constexpr bool kTraceGeneratedCode = false;
 // Number of hard registers assumed by the register allocator.
 inline constexpr uint32_t kMaxHardRegs = 64u;
-// Threshold for switching between gears
-inline constexpr uint32_t kGearSwitchThreshold = 1000;
+// Threshold for switching between gears. It takes about 100 us to optimize a region, and saves a
+// few ns each time it runs.
+inline constexpr uint32_t kGearSwitchThreshold = 8192;
+// But a region that still runs this long after it was translated probably goes on, e.g. once in
+// every frame of a game, which adds up to few times in a minute. That one switches as soon as it has
+// run kGearCheckPeriod times.
+inline constexpr uint32_t kSteadyRegionSeconds = 10;
+inline constexpr uint32_t kGearCheckPeriod = 1024;
 // Scratch area size for use in intrinsics with instructions which may only work with memory.
 inline constexpr uint32_t kScratchAreaSize = 32;
 // Scratch area alignment (important if we would use Movaps/Movapd).

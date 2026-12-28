@@ -71,6 +71,10 @@ class ExecRegion {
 
   void Write(const uint8_t* dst, const void* src, size_t size);
 
+  // Allocates the memory behind a page-aligned part of the region now, instead of in a page fault
+  // per page on the first write. Only a hint.
+  void Populate(const uint8_t* dst, size_t size);
+
   void Detach();
   void Free();
 

@@ -23,10 +23,9 @@
 // address-reuse dependent, which makes it very hard to find from the symptom --
 // it presented as a wedged Qt fill loop.
 //
-// Both JIT tiers deliberately decline this instruction (lite sets success_ =
-// false, the heavy frontend bails), so the invalidation is performed by the
-// interpreter and the contract lives there. These tests drive it through
-// InterpretInsn exactly as a region would on-device.
+// The interpreter and the lite tier share RunIcIvau (the heavy frontend bails),
+// so the contract lives there. These tests drive it through InterpretInsn; see
+// execute_guest_test.cc for the lite tier.
 //
 // The negative case matters as much as the positive one: invalidating the whole
 // cache would satisfy the positive test while destroying performance, so an
@@ -143,6 +142,19 @@ TEST_F(Arm64IcIvauInvalidation, InvalidatesFromAnyAddressInTheSameCacheLine) {
   RunIcIvau(pc + 4);
 
   EXPECT_FALSE(IsTranslated(pc)) << "IC IVAU only honoured the exact region start address";
+}
+
+// Code on the heap may be named by the tagged pointer the allocator returned.
+TEST_F(Arm64IcIvauInvalidation, IgnoresTheTopByte) {
+  GuestAddr pc = ToGuestAddr(kRegionA);
+  ScopedGuestExecRegion exec_region(pc, sizeof(kRegionA));
+
+  ASSERT_TRUE(InstallRegion(pc));
+  ASSERT_TRUE(IsTranslated(pc));
+
+  RunIcIvau(pc | GuestAddr{0xb4} << 56);
+
+  EXPECT_FALSE(IsTranslated(pc)) << "IC IVAU did not ignore the tag";
 }
 
 // Negative control. Invalidating everything would pass the tests above while

@@ -150,6 +150,22 @@ class GenericInsn : public MachineInsn {
 
 const MachineOpcode GenericInsn::kOpcode = MachineOpcode(0);
 
+TEST_F(VRegLifetimeAnalysisTest, CopyToItselfIsNoCoalescingCandidate) {
+  MachineIR machine_ir(&arena_, 0, 0);
+  const MachineReg vreg0 = MachineReg::CreateVRegFromIndex(0);
+  const MachineReg vreg1 = MachineReg::CreateVRegFromIndex(1);
+  MachineInsnList insn_list(&arena_);
+  insn_list.push_back(machine_ir.NewInsn<PseudoDefReg>(vreg0, kMeta<&kRegClass>));
+  insn_list.push_back(machine_ir.NewInsn<Copy>(vreg0, vreg0, kMeta<&kRegClass>));
+  insn_list.push_back(machine_ir.NewInsn<Copy>(vreg1, vreg0, kMeta<&kRegClass>));
+  for (auto it = insn_list.begin(); it != insn_list.end(); ++it) {
+    analysis_.AddInsn(MachineInsnListPosition(&insn_list, it));
+  }
+  ASSERT_EQ(lifetimes_.size(), 2u);
+  EXPECT_EQ(lifetimes_.front().coalescing_candidates().size(), 1u);
+  EXPECT_EQ(lifetimes_.back().coalescing_candidates().size(), 1u);
+}
+
 class UseDefInsn : public MachineInsn {
  public:
   static constexpr int kNumRegs = 2;

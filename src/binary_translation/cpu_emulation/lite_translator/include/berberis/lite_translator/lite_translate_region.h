@@ -27,8 +27,12 @@
 
 namespace berberis {
 
+struct IndirectCallProfile;
+
 struct LiteTranslateParams {
   GuestAddr end_pc = GetGuestAddrRangeEnd();
+  // The instructions from the start to end_pc, if not to be read from guest memory.
+  const void* code = nullptr;
   bool allow_dispatch = true;
   bool enable_reg_mapping = true;
   bool enable_self_profiling = false;
@@ -38,10 +42,19 @@ struct LiteTranslateParams {
   // staying in the lite tier set it. Ignored with enable_self_profiling: the
   // hotness counter at the region start must count every iteration.
   bool allow_in_region_loops = false;
+  // Use guest addresses as they are instead of clearing their top byte. An
+  // access through a tagged pointer then faults, and the caller must see to it
+  // that it is repeated with the tag ignored.
+  bool assume_untagged_addresses = false;
   uint32_t* counter_location = nullptr;
   uint32_t counter_threshold = config::kGearSwitchThreshold;
   HostCode counter_threshold_callback =
       AsHostCode(berberis::berberis_entry_HandleLiteCounterThresholdReached);
+  // Only the first tier receives an output slot; promotion receives the
+  // immutable profile identity and a snapshot of its atomic observations.
+  IndirectCallProfile** indirect_call_profile_out = nullptr;
+  const IndirectCallProfile* indirect_call_profile = nullptr;
+  GuestAddr return_hint = 0;
 };
 
 std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,

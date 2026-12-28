@@ -527,30 +527,31 @@
     SimdRegister xm = AllocTempSimdReg();
     if (!success()) { return; }
 
-    as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off + src_disp_extra});
-    as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off + src_disp_extra});
+    // Each widening load reads exactly the selected eight bytes.
+    const Assembler::Operand n{.base = Assembler::rbp, .disp = vn_off + src_disp_extra};
+    const Assembler::Operand m{.base = Assembler::rbp, .disp = vm_off + src_disp_extra};
 
     // Widen + multiply. After this block xn holds the 128-bit lane-wise
     // product (eight 16-bit / four 32-bit / two 64-bit lanes).
     switch (args.size) {
       case 0b00:
-        if (is_signed) { as_.Pmovsxbw(xn, xn); as_.Pmovsxbw(xm, xm); }
-        else           { as_.Pmovzxbw(xn, xn); as_.Pmovzxbw(xm, xm); }
+        if (is_signed) { as_.Pmovsxbw(xn, n); as_.Pmovsxbw(xm, m); }
+        else           { as_.Pmovzxbw(xn, n); as_.Pmovzxbw(xm, m); }
         as_.Pmullw(xn, xm);
         break;
       case 0b01:
-        if (is_signed) { as_.Pmovsxwd(xn, xn); as_.Pmovsxwd(xm, xm); }
-        else           { as_.Pmovzxwd(xn, xn); as_.Pmovzxwd(xm, xm); }
+        if (is_signed) { as_.Pmovsxwd(xn, n); as_.Pmovsxwd(xm, m); }
+        else           { as_.Pmovzxwd(xn, n); as_.Pmovzxwd(xm, m); }
         as_.Pmulld(xn, xm);  // SSE4.1
         break;
       case 0b10:
         if (is_signed) {
-          as_.Pmovsxdq(xn, xn);
-          as_.Pmovsxdq(xm, xm);
+          as_.Pmovsxdq(xn, n);
+          as_.Pmovsxdq(xm, m);
           as_.Pmuldq(xn, xm);  // SSE4.1 — signed 32×32 → 64
         } else {
-          as_.Pmovzxdq(xn, xn);
-          as_.Pmovzxdq(xm, xm);
+          as_.Pmovzxdq(xn, n);
+          as_.Pmovzxdq(xm, m);
           as_.Pmuludq(xn, xm);  // unsigned 32×32 → 64
         }
         break;
@@ -585,7 +586,6 @@
   }
 
   void AdvSimdExtract(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t index, bool q) {
-    NonRaisingSimdScope non_raising(this);
     // JIT for EXT Vd.<T>, Vn.<T>, Vm.<T>, #imm.
     // Concatenates Vn:Vm and extracts a vector starting at byte `index`
     // from Vn. Equivalent to:
@@ -655,7 +655,6 @@
 
   void AdvSimdPermute(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t size,
                       uint8_t opcode, bool q) {
-    NonRaisingSimdScope non_raising(this);
     // ZIP / UZP / TRN vector permute JIT
     //
     // opcode encoding (3 bits, from Decoder::DecodeAdvSimd at decoder.h:2808):
@@ -981,102 +980,63 @@
   //   if mask[i][7] = 1: dst[i] = 0
   //   else              : dst[i] = src.byte[mask[i] & 0x0F]
   //
-  // Approach: for each table register r in [0, table_regs):
-  //   shifted_idx_r = (Vm.byte[i] - r*16) bytewise wrap
-  //   in_range_r    = 0xFF if shifted_idx_r ∈ [0,15] else 0x00
-  //                  = PCMPEQB(PSUBUSB(shifted_idx_r, 15), 0)
-  //   looked_up_r   = PSHUFB(V[(rn+r) % 32], shifted_idx_r)
-  //   looked_up_r &= in_range_r   (zero wrong-register lookups, including
-  //                                 the [16..127] band that PSHUFB doesn't
-  //                                 mask)
-  //   acc          |= looked_up_r
-  //   in_range_all |= in_range_r
-  // For TBX, blend Vd back over bytes not in any register's range:
-  //   result = acc | (Vd & ~in_range_all)
-  // For TBL, result = acc.
-  // For q=0, zero upper 64 bits via the standard PSLLDQ/PSRLDQ pair.
-  //
-  // All table loads happen before any store to Vd, so in-place encodings
-  // (Vd == Vn, Vd == Vm, Vd == V(n+1)..) read the original source bytes.
+  // Bias selectors with unsigned saturation so PSHUFB zeroes misses.
+  // As in the heavy tier, delay the only write until all sources are read.
   void AdvSimdTableLookup(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t len,
                           uint8_t op, bool q) {
-    NonRaisingSimdScope non_raising(this);
-    const uint8_t table_regs = static_cast<uint8_t>(len + 1);  // 1..4
-    const int32_t vm_off = VRegOffset(rm);
-    const int32_t vd_off = VRegOffset(rd);
-
-    SimdRegister xmm_idx        = AllocTempSimdReg();
-    SimdRegister xmm_acc        = AllocTempSimdReg();
-    SimdRegister xmm_in_range   = AllocTempSimdReg();
-    SimdRegister xmm_const15    = AllocTempSimdReg();
-    SimdRegister xmm_zero       = AllocTempSimdReg();
-    SimdRegister xmm_tmp_idx    = AllocTempSimdReg();
-    SimdRegister xmm_tmp_lookup = AllocTempSimdReg();
-    SimdRegister xmm_tmp_mask   = AllocTempSimdReg();
-    if (xmm_idx == no_simd_register || xmm_acc == no_simd_register ||
-        xmm_in_range == no_simd_register || xmm_const15 == no_simd_register ||
-        xmm_zero == no_simd_register || xmm_tmp_idx == no_simd_register ||
-        xmm_tmp_lookup == no_simd_register || xmm_tmp_mask == no_simd_register) {
-      success_ = false; return;
+    const auto idx = AllocTempSimdReg();
+    const auto bias = AllocTempSimdReg();
+    const auto step = AllocTempSimdReg();
+    const auto mask = AllocTempSimdReg();
+    const auto part = AllocTempSimdReg();
+    const auto acc = AllocTempSimdReg();
+    const auto tmp = AllocTempReg();
+    if (idx == no_simd_register || bias == no_simd_register || step == no_simd_register ||
+        mask == no_simd_register || part == no_simd_register || acc == no_simd_register ||
+        tmp == no_register) {
+      success_ = false;
+      return;
     }
-
-    Register r_const = AllocTempReg();
-    if (r_const == no_register) { success_ = false; return; }
-
-    // Load the index vector once.  Vm is the per-byte selector.
-    as_.Movdqu(xmm_idx, {.base = Assembler::rbp, .disp = vm_off});
-    // acc = 0, in_range = 0, zero = 0.
-    as_.Pxor(xmm_acc, xmm_acc);
-    as_.Pxor(xmm_in_range, xmm_in_range);
-    as_.Pxor(xmm_zero, xmm_zero);
-    // const15 = byte-broadcast(0x0F).
-    as_.Movq(r_const, static_cast<int64_t>(0x0F0F0F0F0F0F0F0FLL));
-    as_.Movq(xmm_const15, r_const);
-    as_.Punpcklqdq(xmm_const15, xmm_const15);
-
-    for (uint8_t r = 0; r < table_regs; ++r) {
-      const int32_t vn_off_r =
-          VRegOffset(((rn + r) & 31));
-
-      // shifted_idx_r = Vm - r*16 (bytewise wrap).  For r=0 this is just Vm.
-      as_.Movdqa(xmm_tmp_idx, xmm_idx);
-      if (r != 0) {
-        const uint64_t broadcast =
-            uint64_t{0x0101010101010101ULL} * static_cast<uint64_t>(r * 16);
-        as_.Movq(r_const, static_cast<int64_t>(broadcast));
-        as_.Movq(xmm_tmp_mask, r_const);
-        as_.Punpcklqdq(xmm_tmp_mask, xmm_tmp_mask);
-        as_.Psubb(xmm_tmp_idx, xmm_tmp_mask);
+    auto broadcast = [&](SimdRegister dst, uint8_t byte) {
+      as_.Movq(tmp, int64_t{0x0101010101010101LL} * byte);
+      as_.Movq(dst, tmp);
+      as_.Punpcklqdq(dst, dst);
+    };
+    as_.Movdqu(idx, {.base = Assembler::rbp, .disp = VRegOffset(rm)});
+    if (op) {
+      // TBX preserves Vd only where the original index exceeds the last byte.
+      broadcast(mask, 16 * (len + 1) - 1);
+      as_.Pminub(mask, idx);
+      as_.Pcmpeqb(mask, idx);
+      as_.Movdqu(part, {.base = Assembler::rbp, .disp = VRegOffset(rd)});
+      as_.Pandn(mask, part);
+      as_.Movdqa(acc, mask);
+    }
+    broadcast(bias, 0x70);
+    if (len) {
+      broadcast(step, 16);
+    }
+    for (uint8_t r = 0; r <= len; ++r) {
+      if (r) {
+        as_.Psubb(idx, step);
       }
-
-      // in_range_r = PCMPEQB(PSUBUSB(shifted_idx_r, 15), 0).
-      as_.Movdqa(xmm_tmp_mask, xmm_tmp_idx);
-      as_.Psubusb(xmm_tmp_mask, xmm_const15);
-      as_.Pcmpeqb(xmm_tmp_mask, xmm_zero);
-
-      // looked_up_r = PSHUFB(V[(rn+r)%32], shifted_idx_r), masked by in_range.
-      as_.Movdqu(xmm_tmp_lookup, {.base = Assembler::rbp, .disp = vn_off_r});
-      as_.Pshufb(xmm_tmp_lookup, xmm_tmp_idx);
-      as_.Pand(xmm_tmp_lookup, xmm_tmp_mask);
-
-      as_.Por(xmm_acc, xmm_tmp_lookup);
-      as_.Por(xmm_in_range, xmm_tmp_mask);
+      const auto selector = r == len ? idx : mask;
+      if (r != len) {
+        as_.Movdqa(mask, idx);
+      }
+      as_.Paddusb(selector, bias);
+      const auto dst = (op || r) ? part : acc;
+      as_.Movdqu(dst, {.base = Assembler::rbp, .disp = VRegOffset((rn + r) & 31)});
+      as_.Pshufb(dst, selector);
+      if (op || r) {
+        as_.Por(acc, part);
+      }
     }
-
-    if (op /* TBX */) {
-      // result = acc | (Vd & ~in_range_all).
-      as_.Movdqu(xmm_tmp_lookup, {.base = Assembler::rbp, .disp = vd_off});
-      // xmm_tmp_mask := ~in_range_all & xmm_tmp_lookup
-      as_.Movdqa(xmm_tmp_mask, xmm_in_range);
-      as_.Pandn(xmm_tmp_mask, xmm_tmp_lookup);
-      as_.Por(xmm_acc, xmm_tmp_mask);
-    }
-
     if (!q) {
       // Q=0: zero the upper 64 bits per D-register semantics.
-      as_.Pslldq(xmm_acc, int8_t{8});
-      as_.Psrldq(xmm_acc, int8_t{8});
+      as_.Pslldq(acc, int8_t{8});
+      as_.Psrldq(acc, int8_t{8});
     }
-    as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_acc);
+    as_.Movdqu({.base = Assembler::rbp, .disp = VRegOffset(rd)}, acc);
   }
 

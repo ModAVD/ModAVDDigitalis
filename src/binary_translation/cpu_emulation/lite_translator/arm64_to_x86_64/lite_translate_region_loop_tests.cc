@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 #include "berberis/assembler/machine_code.h"
 #include "berberis/base/bit_util.h"
@@ -176,6 +177,34 @@ TEST_F(Arm64LiteLoopTest, StackPointerAndCounterKeepTheirLoopHomes) {
   EXPECT_EQ(state_.cpu.x[0], 0u);
 }
 
+TEST_F(Arm64LiteLoopTest, ParamChangesNothingWithoutBackEdge) {
+  // The probing pass is then the final one, so its code must be that of a
+  // plain translation, including the recovery point of the load.
+  static const uint32_t code[] = {
+      0xf9400020,      // ldr x0, [x1]
+      kAddX1X1Imm1,
+      0x14000001,      // b .+4
+  };
+  MachineCode plain;
+  MachineCode allowed;
+  TranslateInto(code, &plain, false);
+  TranslateInto(code, &allowed, true);
+  std::string plain_bytes;
+  std::string allowed_bytes;
+  plain.AsString(&plain_bytes, InstructionSize::OneByte);
+  allowed.AsString(&allowed_bytes, InstructionSize::OneByte);
+  EXPECT_EQ(plain_bytes, allowed_bytes);
+
+  uint64_t value = 42;
+  state_.cpu.x[1] = reinterpret_cast<uint64_t>(&value);
+  auto host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&allowed));
+  RunOnce(host_code, ToGuestAddr(code) + sizeof(code));
+  EXPECT_EQ(state_.cpu.x[0], 42u);
+  state_.cpu.x[1] = kFaultingAddr;
+  RunOnce(host_code, ToGuestAddr(code));
+  EXPECT_NE(g_recovery_rip, 0u);
+}
+
 TEST_F(Arm64LiteLoopTest, WithoutParamBackEdgeExitsRegion) {
   static const uint32_t code[] = {kAddX1X1X2, kSubsX0X0Imm1, kBack2Cond};
   HostCode host_code = Translate(code, /*allow_loops=*/false);
@@ -228,6 +257,31 @@ TEST_F(Arm64LiteLoopTest, FaultInLaterIterationStoresModifiedRegisters) {
   EXPECT_EQ(state_.cpu.x[2], cell);
 }
 
+TEST_F(Arm64LiteLoopTest, CcmpEqBackedgeKeepsGuestFaultRecovery) {
+  static const uint32_t code[] = {
+      0x9a820022,  // csel x2, x1, x2, eq: consume live flags before any load
+      0xf9400001,  // ldr x1, [x0]
+      0xaa0403e0,  // mov x0, x4 (next iteration faults)
+      0xf100007f,  // cmp x3, #0
+      0xfa410020,  // ccmp x1, x1, #0, eq
+      0x54ffff60,  // b.eq -20 (loop head)
+  };
+  HostCode host = Translate(code);
+  alignas(8) static const uint64_t cell = 0x1122'3344'5566'7788ULL;
+  state_.cpu.flags = 0;
+  state_.cpu.x[0] = ToGuestAddr(&cell);
+  state_.cpu.x[1] = 42;
+  state_.cpu.x[2] = 7;
+  state_.cpu.x[3] = 0;
+  state_.cpu.x[4] = kFaultingAddr;
+  RunOnce(host, ToGuestAddr(&code[1]));
+  ASSERT_NE(g_recovery_rip, 0u);
+  EXPECT_EQ(state_.cpu.x[0], kFaultingAddr);
+  EXPECT_EQ(state_.cpu.x[1], cell);
+  EXPECT_EQ(state_.cpu.x[2], cell);
+  EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, CPUState::kFlagZero | CPUState::kFlagCarry);
+}
+
 TEST_F(Arm64LiteLoopTest, FpExceptionOfEarlierIterationReachesFpsrAtSideExit) {
   // Iteration 1 divides by zero; iteration 2 leaves at the side exit, which
   // comes before the division in the body.
@@ -242,9 +296,10 @@ TEST_F(Arm64LiteLoopTest, FpExceptionOfEarlierIterationReachesFpsrAtSideExit) {
   state_.cpu.emulated_fpsr = 0;
   _mm_setcsr(_mm_getcsr() & ~kMxcsrFlags);
   RunOnce(host_code, ToGuestAddr(code) + sizeof(code));
+  const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
   _mm_setcsr(_mm_getcsr() & ~kMxcsrFlags);
   EXPECT_EQ(state_.cpu.x[4], 0u);
-  EXPECT_NE(state_.cpu.emulated_fpsr & kFpsrDzc, 0u);
+  EXPECT_NE(fpsr & kFpsrDzc, 0u);
 }
 
 TEST_F(Arm64LiteLoopTest, LoopUnderRegisterPressureSpillsCorrectly) {

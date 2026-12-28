@@ -21,6 +21,7 @@
 
 #include "berberis/backend/x86_64/loop_guest_context_optimizer.h"
 #include "berberis/backend/x86_64/machine_ir.h"
+#include "berberis/base/arena_vector.h"
 #include "berberis/base/checks.h"
 
 namespace berberis::x86_64 {
@@ -55,6 +56,17 @@ inline void CheckMemRegMap(MemRegMap mem_reg_map,
   EXPECT_EQ(mem_reg_map[offset].value().reg, mapped_reg);
   EXPECT_EQ(mem_reg_map[offset].value().mov_type, mov_type);
   EXPECT_EQ(mem_reg_map[offset].value().is_modified, is_modified);
+}
+
+inline ArenaVector<size_t> GetMappedOffsets(const MachineIR* machine_ir,
+                                            const MemRegMap& mem_reg_map) {
+  ArenaVector<size_t> mapped_offsets(machine_ir->arena());
+  for (size_t offset = 0; offset < mem_reg_map.size(); offset++) {
+    if (mem_reg_map[offset].has_value()) {
+      mapped_offsets.push_back(offset);
+    }
+  }
+  return mapped_offsets;
 }
 
 inline void CheckGetInsn(const MachineIR* machine_ir,

@@ -75,7 +75,7 @@ TEST(MachineIRForwardCopiesTest, VexInputsUseOriginalValues) {
   builder.Gen<Copy>(b, rhs, kMeta<&kXmmReg>);
   auto* mul = builder.Gen<VmulpsXRegXRegXReg>(ir.AllocVReg(), a, b);
   builder.Gen<Jump>(kNullGuestAddr);
-  ForwardSingleUseCopies(&ir);
+  ForwardLocalCopies(&ir);
   EXPECT_EQ(CountCopies(bb), 0);
   EXPECT_EQ(mul->RegAt(1), lhs);
   EXPECT_EQ(mul->RegAt(2), rhs);
@@ -94,7 +94,7 @@ TEST(MachineIRForwardCopiesTest, KeepZeroExtensionOnlyWhenUpperBitsAreUsed) {
   auto* extend = builder.Gen<MovlRegReg>(wide, src);
   auto* wide_cmp = builder.Gen<CmpqRegImm>(wide, 42, kMachineRegFLAGS);
   builder.Gen<Jump>(kNullGuestAddr);
-  ForwardSingleUseCopies(&ir);
+  ForwardLocalCopies(&ir);
   EXPECT_EQ(narrow_cmp->RegAt(0), src);
   EXPECT_EQ(wide_cmp->RegAt(0), wide);
   EXPECT_EQ(extend->RegAt(1), src);
@@ -116,7 +116,7 @@ TEST(MachineIRForwardCopiesTest, ForwardBothZeroTestInputsTogether) {
   auto* keep = builder.Gen<TestqRegReg>(live, live, kMachineRegFLAGS);
   bb->live_out().push_back(live);
   builder.Gen<Jump>(kNullGuestAddr);
-  ForwardSingleUseCopies(&ir);
+  ForwardLocalCopies(&ir);
   EXPECT_EQ(CountCopies(bb), 1);
   for (int i = 0; i < 2; ++i) {
     EXPECT_EQ(test->RegAt(i), src);
@@ -136,7 +136,7 @@ TEST(MachineIRForwardCopiesTest, KeepZeroExtensionBeforeGeneralReg32Copy) {
   auto* narrow = builder.Gen<Copy>(other, low, kMeta<&kGeneralReg32>);
   builder.Gen<CmpqRegImm>(other, 0, kMachineRegFLAGS);
   builder.Gen<Jump>(kNullGuestAddr);
-  ForwardSingleUseCopies(&ir);
+  ForwardLocalCopies(&ir);
   ASSERT_EQ(bb->insn_list().size(), 4u);
   EXPECT_EQ(extend->RegAt(0), low);
   EXPECT_EQ(narrow->RegAt(1), low);
@@ -153,7 +153,7 @@ TEST(MachineIRForwardCopiesTest, PreserveCopyWhenSourceChanges) {
   builder.Gen<Copy>(src, ir.AllocVReg(), kMeta<&kGeneralReg64>);
   auto* mov = builder.Gen<MovqRegReg>(ir.AllocVReg(), tmp);
   builder.Gen<Jump>(kNullGuestAddr);
-  ForwardSingleUseCopies(&ir);
+  ForwardLocalCopies(&ir);
   EXPECT_EQ(mov->RegAt(1), tmp);
 }
 
@@ -170,10 +170,138 @@ TEST(MachineIRForwardCopiesTest, PreserveEarlyClobberAndLiveOut) {
   auto* mov = builder.Gen<MovqRegReg>(ir.AllocVReg(), live);
   builder.Gen<Jump>(kNullGuestAddr);
   bb->live_out().push_back(live);
-  ForwardSingleUseCopies(&ir);
+  ForwardLocalCopies(&ir);
   EXPECT_EQ(CountCopies(bb), 2);
   EXPECT_EQ(early->RegAt(0), tmp);
   EXPECT_EQ(mov->RegAt(1), live);
+}
+
+// A guest store reads its base for the address mask and its data for the store,
+// with the mask's constant between the copies and their uses.
+TEST(MachineIRForwardCopiesTest, ForwardAllUsesPastOtherInstructions) {
+  Arena arena;
+  MachineIR ir(&arena);
+  MachineIRBuilder builder(&ir);
+  auto* bb = ir.NewBasicBlock();
+  builder.StartBasicBlock(bb);
+  auto base = ir.AllocVReg(), data = ir.AllocVReg();
+  auto base_copy = ir.AllocVReg(), data_copy = ir.AllocVReg();
+  auto bits = ir.AllocVReg(), masked = ir.AllocVReg();
+  builder.Gen<Copy>(base_copy, base, kMeta<&kGeneralReg64>);
+  builder.Gen<Copy>(data_copy, data, kMeta<&kGeneralReg64>);
+  builder.Gen<MovqRegImm>(bits, 56);
+  auto* mask = builder.Gen<BzhiqRegRegReg>(masked, base_copy, bits, kMachineRegFLAGS);
+  auto* store = builder.Gen<MovwOpReg>({.base = masked}, data_copy);
+  auto* next = builder.Gen<LeaqRegOp>(ir.AllocVReg(), {.base = base_copy, .disp = 8});
+  builder.Gen<Jump>(kNullGuestAddr);
+  ForwardLocalCopies(&ir);
+  EXPECT_EQ(CountCopies(bb), 0);
+  EXPECT_EQ(mask->RegAt(1), base);
+  EXPECT_EQ(store->RegAt(1), data);
+  EXPECT_EQ(next->RegAt(1), base);
+}
+
+TEST(MachineIRForwardCopiesTest, KeepCopyIfOneUseIsBehindTheRedefinition) {
+  Arena arena;
+  MachineIR ir(&arena);
+  MachineIRBuilder builder(&ir);
+  auto* bb = ir.NewBasicBlock();
+  builder.StartBasicBlock(bb);
+  auto src = ir.AllocVReg(), tmp = ir.AllocVReg();
+  builder.Gen<Copy>(tmp, src, kMeta<&kGeneralReg64>);
+  auto* first = builder.Gen<CmpqRegImm>(tmp, 0, kMachineRegFLAGS);
+  builder.Gen<MovqRegImm>(src, 1);
+  auto* second = builder.Gen<CmpqRegImm>(tmp, 1, kMachineRegFLAGS);
+  builder.Gen<Jump>(kNullGuestAddr);
+  ForwardLocalCopies(&ir);
+  EXPECT_EQ(CountCopies(bb), 1);
+  EXPECT_EQ(first->RegAt(0), tmp);
+  EXPECT_EQ(second->RegAt(0), tmp);
+}
+
+TEST(MachineIRForwardCopiesTest, RemoveRoundTripCopies) {
+  Arena arena;
+  MachineIR ir(&arena);
+  MachineIRBuilder builder(&ir);
+  auto* bb = ir.NewBasicBlock();
+  builder.StartBasicBlock(bb);
+  auto src = ir.AllocVReg(), tmp = ir.AllocVReg();
+  builder.Gen<Copy>(tmp, src, kMeta<&kGeneralReg64>);
+  builder.Gen<Copy>(src, tmp, kMeta<&kGeneralReg64>);
+  auto* use = builder.Gen<CmpqRegImm>(src, 0, kMachineRegFLAGS);
+  builder.Gen<Jump>(kNullGuestAddr);
+  ForwardLocalCopies(&ir);
+  EXPECT_EQ(CountCopies(bb), 0);
+  EXPECT_EQ(use->RegAt(0), src);
+}
+
+// A post-index access: the copy of the mapped base is read again behind the
+// recovery split, until the write back changes the mapped register.
+TEST(MachineIRForwardCopiesTest, ForwardAcrossBlocksUntilSourceChanges) {
+  Arena arena;
+  MachineIR ir(&arena);
+  MachineIRBuilder builder(&ir);
+  auto* bb = ir.NewBasicBlock();
+  auto* next = ir.NewBasicBlock();
+  auto* recovery = ir.NewBasicBlock();
+  ir.AddEdge(bb, next);
+  ir.AddEdge(bb, recovery);
+  auto mapped = ir.AllocVReg(), tmp = ir.AllocVReg(), sum = ir.AllocVReg();
+  builder.StartBasicBlock(bb);
+  builder.GenGet(mapped, 0);
+  builder.Gen<Copy>(tmp, mapped, kMeta<&kGeneralReg64>);
+  auto* load = builder.Gen<MovqRegOp>(ir.AllocVReg(), {.base = tmp});
+  builder.SetRecoveryPointAtLastInsn(recovery);
+  builder.Gen<Branch>(next);
+  builder.StartBasicBlock(recovery);
+  auto* exit_use = builder.Gen<MovqOpReg>({.base = kMachineRegRBP, .disp = 8}, tmp);
+  builder.Gen<Jump>(kNullGuestAddr);
+  builder.StartBasicBlock(next);
+  auto* add = builder.Gen<LeaqRegOp>(sum, {.base = tmp, .disp = 8});
+  builder.Gen<Copy>(mapped, sum, kMeta<&kGeneralReg64>);
+  auto* late = builder.Gen<MovqOpReg>({.base = kMachineRegRBP, .disp = 8}, tmp);
+  auto* current = builder.Gen<MovqOpReg>({.base = kMachineRegRBP, .disp = 0}, mapped);
+  builder.Gen<Jump>(kNullGuestAddr);
+  ASSERT_EQ(CheckMachineIR(ir), kMachineIRCheckSuccess);
+  ForwardCopiesAcrossBlocks(&ir);
+  EXPECT_EQ(load->RegAt(1), mapped);
+  EXPECT_EQ(exit_use->RegAt(1), mapped);
+  EXPECT_EQ(add->RegAt(1), mapped);
+  EXPECT_EQ(late->RegAt(1), tmp);
+  EXPECT_EQ(current->RegAt(1), mapped);
+}
+
+TEST(MachineIRForwardCopiesTest, DoNotImportFromOneSideOfJoin) {
+  Arena arena;
+  MachineIR ir(&arena);
+  MachineIRBuilder builder(&ir);
+  auto* entry = ir.NewBasicBlock();
+  auto* left = ir.NewBasicBlock();
+  auto* right = ir.NewBasicBlock();
+  auto* join = ir.NewBasicBlock();
+  ir.AddEdge(entry, left);
+  ir.AddEdge(entry, right);
+  ir.AddEdge(left, join);
+  ir.AddEdge(right, join);
+  auto src = ir.AllocVReg(), tmp = ir.AllocVReg(), flags = ir.AllocVReg();
+  builder.StartBasicBlock(entry);
+  builder.GenGet(src, 0);
+  builder.Gen<Copy>(tmp, src, kMeta<&kGeneralReg64>);
+  builder.Gen<CmpqRegImm>(src, 0, flags);
+  builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, left, right, flags);
+  builder.StartBasicBlock(left);
+  builder.Gen<MovqRegImm>(src, 42);
+  builder.Gen<Branch>(join);
+  builder.StartBasicBlock(right);
+  auto* use = builder.Gen<LeaqRegOp>(ir.AllocVReg(), {.base = tmp, .disp = 8});
+  builder.Gen<Branch>(join);
+  builder.StartBasicBlock(join);
+  auto* store = builder.Gen<MovqOpReg>({.base = kMachineRegRBP, .disp = 8}, tmp);
+  builder.Gen<Jump>(kNullGuestAddr);
+  ForwardCopiesAcrossBlocks(&ir);
+  EXPECT_EQ(use->RegAt(1), src);
+  EXPECT_EQ(store->RegAt(1), tmp);
+  EXPECT_EQ(CountCopies(entry), 1);
 }
 
 // Model the copies RenameVRegs inserts for the two paths of a fused B.cond.

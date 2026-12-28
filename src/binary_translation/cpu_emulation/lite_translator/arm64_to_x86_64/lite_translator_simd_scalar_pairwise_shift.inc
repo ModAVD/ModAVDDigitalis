@@ -30,36 +30,17 @@
   // Currently implemented:
   //   kAddp           — ADDP scalar D-form (Vd.D = Vn.D[0] + Vn.D[1]) via Paddq.
   //   kFaddpScalar    — FADDP scalar S/D via Addss / Addsd.
-  //   kFmaxpScalar    — FMAXP scalar S/D via NaN-propagating max idiom
-  //                     (Maxss/Maxsd × 2 + Por) + ±0 sign disambiguation.
-  //   kFminpScalar    — FMINP scalar S/D via NaN-propagating min idiom.
-  //   kFmaxnmpScalar  — FMAXNMP scalar S/D via NaN-suppressing substitution.
-  //   kFminnmpScalar  — FMINNMP scalar S/D via NaN-suppressing substitution.
+  //   kFmaxpScalar, kFminpScalar, kFmaxnmpScalar, kFminnmpScalar —
+  //     EmitNaNFreeFpMinMax behind the NaN guard, or EmitArmFpMinMax for FP16.
   //
   // FP16 path (Armv8.2-FP16 forms at U=0 + size[0]=0): F16C round-trip.
   // The two FP16 source lanes are lifted to FP32 via Pinsrw + Vcvtph2ps,
-  // the existing FP32 reduction core runs on them unchanged, then the
-  // FP32 result is narrowed back to FP16 via Vcvtps2ph.  Vcvtph2ps
-  // preserves NaN-ness and ±0 sign, and the upper FP32 lanes stay 0
+  // reduced there, and the result is narrowed back to FP16 via Vcvtps2ph.
+  // Vcvtph2ps preserves NaN-ness and ±0 sign, and the upper FP32 lanes stay 0
   // throughout the reduction (the inputs were 16-bit zero-extended and
   // x86 MAX/MIN/AND/OR on (0,0) returns 0), so Vcvtps2ph's narrowed
   // upper FP16 lanes are also 0; Movdqu then writes Vd[15:0]=result with
   // Vd[127:16]=0.  Falls back to interpreter when F16C is absent.
-  //
-  // FMAX/FMIN-vs-FMAXNM/FMINNM NaN policy (matches the vector lowering at
-  // AdvSimdThreeSame{kFmaxV,kFminV,kFmaxnmV,kFminnmV}):
-  //   - FMAX/FMIN: any NaN input -> NaN result (NaN propagation).
-  //   - FMAXNM/FMINNM: single NaN -> the other operand; both NaN -> NaN.
-  //
-  // ±0 sign disambiguation (ARM ARM C7.2):
-  //   - FMAX(+0,-0)=FMAX(-0,+0)=+0 regardless of operand order;
-  //   - FMIN(+0,-0)=FMIN(-0,+0)=-0 regardless of operand order.
-  // x86 MAXSS/MAXSD/MINSS/MINSD on (0,0) return the source operand bits,
-  // which is order-sensitive, so we apply a corrective blend:
-  // when both inputs are zero we replace the result with AND(a,b) for
-  // FMAX-family (gives +0 if either is +0) or OR(a,b) for FMIN-family
-  // (gives -0 if either is -0).  In the (-0,-0) case AND/OR both produce
-  // -0, which matches ARM's "sign of -0 is preserved" for both families.
   void AdvSimdScalarPairwiseLowering(const Decoder::AdvSimdScalarPairwiseArgs& args) {
     using Op = Decoder::AdvSimdScalarPairwiseOpcode;
     if (args.is_fp16 && !host_platform::kHasF16C) { success_ = false; return; }
@@ -118,116 +99,12 @@
     } else if (is_faddp) {
       if (is_double) as_.Addsd(xmm_a, xmm_b);
       else            as_.Addss(xmm_a, xmm_b);
+    } else if (args.is_fp16) {
+      if (!EmitArmFpMinMax(xmm_a, xmm_b, is_fmax_family, is_nm)) { return; }
     } else {
-      // FMAXP / FMINP / FMAXNMP / FMINNMP scalar.
-      //
-      // Compute the ±0 corrective value and the "both zero" mask from the
-      // original loads BEFORE the min/max op clobbers xmm_a.  After the
-      // min/max we blend the corrective value over the result where the
-      // mask says both inputs were zero.
-      SimdRegister xmm_corr = AllocTempSimdReg();
-      SimdRegister xmm_eq_a = AllocTempSimdReg();
-      SimdRegister xmm_eq_b = AllocTempSimdReg();
-      SimdRegister xmm_zero = AllocTempSimdReg();
+      SimdRegister t = AllocTempSimdReg();
       if (!success()) { return; }
-
-      // Corrective value: AND(a,b) for FMAX family, OR(a,b) for FMIN family.
-      as_.Movdqa(xmm_corr, xmm_a);
-      if (is_fmax_family) as_.Pand(xmm_corr, xmm_b);
-      else                as_.Por(xmm_corr, xmm_b);
-
-      // "Both zero" mask in xmm_eq_a (low lane all-ones iff both ==0; IEEE
-      // -0 compares equal to +0, so this catches both sign forms).
-      as_.Pxor(xmm_zero, xmm_zero);
-      as_.Movdqa(xmm_eq_a, xmm_a);
-      if (is_double) as_.Cmpeqsd(xmm_eq_a, xmm_zero);
-      else            as_.Cmpeqss(xmm_eq_a, xmm_zero);
-      as_.Movdqa(xmm_eq_b, xmm_b);
-      if (is_double) as_.Cmpeqsd(xmm_eq_b, xmm_zero);
-      else            as_.Cmpeqss(xmm_eq_b, xmm_zero);
-      as_.Pand(xmm_eq_a, xmm_eq_b);
-
-      if (!is_nm) {
-        // FMAX/FMIN: NaN-propagating idiom (mirrors the vector lowering at
-        // AdvSimdThreeSame kFmaxV/kFminV).
-        //   tmp = b; (Min|Max)ps tmp, a  -> tmp = a if any NaN, else min/max
-        //   (Min|Max)ps a, b              -> a   = b if any NaN, else min/max
-        //   POR a, tmp                    -> bitwise OR keeps all-1 exponent
-        //                                    (NaN) if either was NaN; equals
-        //                                    min/max otherwise.
-        // We use the packed (PS/PD) variants because the assembler does not
-        // expose scalar Maxss/Minss/Maxsd/Minsd; upper lanes hold zero (from
-        // the Movsd/Movss zero-extending memory load) and stay zero through
-        // the packed op since x86 MAX/MIN on (0,0) returns src2 = 0.
-        SimdRegister xmm_tmp = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Movdqa(xmm_tmp, xmm_b);
-        if (is_fmax_family) {
-          if (is_double) {
-            as_.Maxpd(xmm_tmp, xmm_a);
-            as_.Maxpd(xmm_a, xmm_b);
-          } else {
-            as_.Maxps(xmm_tmp, xmm_a);
-            as_.Maxps(xmm_a, xmm_b);
-          }
-        } else {
-          if (is_double) {
-            as_.Minpd(xmm_tmp, xmm_a);
-            as_.Minpd(xmm_a, xmm_b);
-          } else {
-            as_.Minps(xmm_tmp, xmm_a);
-            as_.Minps(xmm_a, xmm_b);
-          }
-        }
-        as_.Por(xmm_a, xmm_tmp);
-      } else {
-        // FMAXNM/FMINNM: substitute NaN lanes with the other operand, then
-        // take min/max.  After substitution:
-        //   - a NaN, b non-NaN -> a' = b, b' = b -> MAXSS/MINSS = b. ✓
-        //   - b NaN, a non-NaN -> a' = a, b' = a -> MAXSS/MINSS = a. ✓
-        //   - both NaN         -> a' = b (NaN), b' = a (NaN); the result
-        //                          must be NaN per ARM ARM.  MAXSS/MINSS on
-        //                          (NaN, NaN) returns the SRC2 operand bits,
-        //                          which is still a NaN, satisfying ARM.
-        //   - neither NaN      -> a' = a, b' = b -> normal MAXSS/MINSS.
-        SimdRegister xmm_mask_a = AllocTempSimdReg();
-        SimdRegister xmm_mask_b = AllocTempSimdReg();
-        SimdRegister xmm_sub_a  = AllocTempSimdReg();
-        SimdRegister xmm_sub_b  = AllocTempSimdReg();
-        if (xmm_mask_a == no_simd_register || xmm_mask_b == no_simd_register ||
-            xmm_sub_a == no_simd_register || xmm_sub_b == no_simd_register) {
-          success_ = false; return;
-        }
-        as_.Movdqa(xmm_mask_a, xmm_a);
-        if (is_double) as_.Cmpunordsd(xmm_mask_a, xmm_mask_a);
-        else            as_.Cmpunordss(xmm_mask_a, xmm_mask_a);
-        as_.Movdqa(xmm_mask_b, xmm_b);
-        if (is_double) as_.Cmpunordsd(xmm_mask_b, xmm_mask_b);
-        else            as_.Cmpunordss(xmm_mask_b, xmm_mask_b);
-        as_.Movdqa(xmm_sub_a, xmm_mask_a);
-        as_.Pand(xmm_sub_a, xmm_b);
-        as_.Movdqa(xmm_sub_b, xmm_mask_b);
-        as_.Pand(xmm_sub_b, xmm_a);
-        as_.Pandn(xmm_mask_a, xmm_a);
-        as_.Pandn(xmm_mask_b, xmm_b);
-        as_.Por(xmm_mask_a, xmm_sub_a);
-        as_.Por(xmm_mask_b, xmm_sub_b);
-        if (is_fmax_family) {
-          if (is_double) as_.Maxpd(xmm_mask_a, xmm_mask_b);
-          else            as_.Maxps(xmm_mask_a, xmm_mask_b);
-        } else {
-          if (is_double) as_.Minpd(xmm_mask_a, xmm_mask_b);
-          else            as_.Minps(xmm_mask_a, xmm_mask_b);
-        }
-        as_.Movdqa(xmm_a, xmm_mask_a);
-      }
-
-      // ±0 disambiguation: blend xmm_corr over xmm_a where both inputs were
-      // zero.  Result: xmm_a := (mask & corr) | (~mask & xmm_a).
-      as_.Pand(xmm_corr, xmm_eq_a);
-      as_.Pandn(xmm_eq_a, xmm_a);
-      as_.Por(xmm_corr, xmm_eq_a);
-      as_.Movdqa(xmm_a, xmm_corr);
+      EmitNaNFreeFpMinMax(xmm_a, xmm_b, t, is_fmax_family, is_double);
     }
 
     // Zero Vd above the result lane, then write the scalar at lane 0.
@@ -2473,8 +2350,15 @@
           success_ = false; return;
         }
         as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
-        // SQRSHRUN computes its rounding carry pre-shift into xcarry and adds
-        // it after the arithmetic shift (see below); other forms leave it unused.
+        const bool pack_vector = !args.scalar && src_bits <= 32 &&
+                                 (is_saturating_unsigned || uses_signed_shift);
+        if (pack_vector && !host_platform::kHasSSE4_1) {
+          success_ = false;
+          return;
+        }
+        // Keep a carry out of the source lane observable for FPSR.QC.
+        const bool use_carry = is_saturating_signed_to_unsigned ||
+                               (pack_vector && narrow_rshift == src_bits / 2);
         SimdRegister xcarry = no_simd_register;
         if (is_rounding) {
           // Broadcast the per-lane rounding constant (1 << (rshift - 1))
@@ -2501,14 +2385,14 @@
           // SQRSHRUN does not use a broadcast rounding addend (it uses the
           // carry-bit identity below), so skip building xround for it.
           SimdRegister xround = no_simd_register;
-          if (!is_saturating_signed_to_unsigned) {
+          if (!use_carry) {
             xround = AllocTempSimdReg();
             if (xround == no_simd_register) { success_ = false; return; }
             as_.Movq(r1, static_cast<int64_t>(round_pattern));
             as_.Movq(xround, r1);
             as_.Pinsrq(xround, r1, int8_t{1});
           }
-          if (is_saturating_unsigned) {
+          if (is_saturating_unsigned && !use_carry) {
             switch (src_bits) {
               case 16:
                 as_.Paddusw(xn, xround);
@@ -2529,7 +2413,7 @@
               }
               // src_bits == 64 already bailed above.
             }
-          } else if (is_saturating_signed_to_unsigned) {
+          } else if (use_carry) {
             // SQRSHRUN: the rounding-add must NOT saturate at INT_MAX before
             // the shift.  When shift == dst_bits, a source within round_const
             // of INT_MAX rounds up to a MID-RANGE unsigned output (not the
@@ -2610,7 +2494,7 @@
             case 64: as_.Psrlq(xn, cnt); break;
           }
         }
-        if (is_rounding && is_saturating_signed_to_unsigned) {
+        if (is_rounding && use_carry) {
           // SQRSHRUN: add the rounding carry (0/1 per lane) computed pre-shift.
           // Post-shift values are small (|x>>cnt| ≤ INT*_MAX>>1), so a plain
           // PADDW/PADDD cannot overflow before the unsigned clamp below.
@@ -2618,6 +2502,54 @@
             case 16: as_.Paddw(xn, xcarry); break;
             case 32: as_.Paddd(xn, xcarry); break;
           }
+        }
+        if (pack_vector) {
+          // PACKUS takes signed input. A logical right shift by at least
+          // one clears the sign bit, including after a full-width carry.
+          as_.Movdqa(xmask, xn);
+          if (src_bits == 16) {
+            if (is_saturating_signed) {
+              as_.Packsswb(xmask, xmask);
+            } else {
+              as_.Packuswb(xmask, xmask);
+            }
+          } else if (is_saturating_signed) {
+            as_.Packssdw(xmask, xmask);
+          } else {
+            as_.Packusdw(xmask, xmask);
+          }
+          if (is_rounding || is_saturating_signed_to_unsigned || narrow_rshift < src_bits / 2) {
+            SimdRegister exact = AllocTempSimdReg();
+            if (!success()) return;
+            if (src_bits == 16) {
+              if (is_saturating_signed) {
+                as_.Pmovsxbw(exact, xmask);
+              } else {
+                as_.Pmovzxbw(exact, xmask);
+              }
+            } else if (is_saturating_signed) {
+              as_.Pmovsxwd(exact, xmask);
+            } else {
+              as_.Pmovzxwd(exact, xmask);
+            }
+            as_.Pcmpeqd(exact, xn);
+            SpillNzcv();
+            as_.Movmskps(r1, exact);
+            as_.Cmpl(r1, int32_t{15});
+            auto* fits = as_.MakeLabel();
+            as_.Jcc(Assembler::Condition::kEqual, *fits);
+            SetFpsrQc();
+            as_.Bind(fits);
+          }
+          if (args.q) {
+            as_.Movq(xn, {.base = Assembler::rbp, .disp = vd_off});
+            as_.Punpcklqdq(xn, xmask);
+            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+          } else {
+            MaskLow64(xmask);
+            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmask);
+          }
+          return;
         }
         if (is_saturating_signed) {
           // Clamp each src-element-wide lane to the signed dst range:

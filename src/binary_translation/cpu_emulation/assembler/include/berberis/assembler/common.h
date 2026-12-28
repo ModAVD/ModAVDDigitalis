@@ -32,7 +32,9 @@ namespace berberis {
 
 class AssemblerBase {
  public:
-  explicit AssemblerBase(MachineCode* code) : jumps_(code->arena()), code_(code) {}
+  explicit AssemblerBase(MachineCode* code) : jumps_(code->arena()), code_(code) {
+    jumps_.reserve(8);
+  }
 
   ~AssemblerBase() {}
 
@@ -109,6 +111,11 @@ class AssemblerBase {
   }
 
  protected:
+  template <typename First, typename Second>
+  void EmitPair(First prefix, Second suffix) {
+    code_->AddPair(prefix, suffix);
+  }
+
   template <typename T>
   T* AddrAs(uint32_t offset) {
     return code_->AddrAs<T>(offset);

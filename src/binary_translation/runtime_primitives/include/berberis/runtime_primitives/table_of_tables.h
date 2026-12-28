@@ -19,7 +19,9 @@
 
 #include <sys/mman.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 
@@ -37,15 +39,19 @@ namespace berberis {
 template <typename Key, typename T>
 class TableOfTables {
  public:
-  explicit TableOfTables(T default_value) : default_value_(default_value) {
+  // The table ignores the lowest unused_key_bits bits of its keys: keys that
+  // only differ there share a value.
+  explicit TableOfTables(T default_value, size_t unused_key_bits = 0)
+      : unused_key_bits_(unused_key_bits),
+        child_table_bytes_((kTableSize >> unused_key_bits) * sizeof(T)),
+        default_value_(default_value) {
     static_assert(sizeof(T) == sizeof(uintptr_t) || sizeof(T) == sizeof(uint32_t));
     CHECK_NE(default_value, T{0});
-    default_table_ = static_cast<decltype(default_table_)>(CreateMemfdBackedMapOrDie(
-        GetOrAllocDefaultMemfdUnsafe(), kChildTableBytes, kMemfdRegionSize));
+    default_table_ = MapDefaultMemfdUnsafe();
 
-    int main_memfd = CreateAndFillMemfd("main", kMemfdRegionSize, default_table_);
+    int main_memfd = CreateAndFillMemfd("main", kMainMemfdRegionSize, default_table_);
     main_table_ = static_cast<decltype(main_table_)>(
-        CreateMemfdBackedMapOrDie(main_memfd, kTableSize * sizeof(T*), kMemfdRegionSize));
+        CreateMemfdBackedMapOrDie(main_memfd, kTableSize * sizeof(T*), kMainMemfdRegionSize));
     // region digitalis - CreateAndFillMemfd tags its memfds as host-owned;
     // close with the tag so the fdsan slot is left clean for reuse.
     // close(main_memfd);
@@ -53,23 +59,23 @@ class TableOfTables {
     // endregion
 
     // The default table is read-only.
-    MprotectOrDie(default_table_, kChildTableBytes, PROT_READ);
+    MprotectOrDie(default_table_, child_table_bytes_, PROT_READ);
   }
 
   ~TableOfTables() {
     for (size_t i = 0; i < kTableSize; ++i) {
       if (main_table_[i] != default_table_) {
-        MunmapOrDie(main_table_[i], kChildTableBytes);
+        MunmapOrDie(main_table_[i], child_table_bytes_);
       }
     }
 
     MunmapOrDie(main_table_, kTableSize * sizeof(T*));
-    MunmapOrDie(default_table_, kChildTableBytes);
+    MunmapOrDie(default_table_, child_table_bytes_);
     CloseDefaultMemfdUnsafe();
   }
 
   /*may_discard*/ std::atomic<T>* Put(Key key, T value) {
-    SplitKey split_key(key);
+    SplitKey split_key(key, unused_key_bits_);
 
     AllocateIfNecessary(split_key.high);
 
@@ -78,7 +84,7 @@ class TableOfTables {
   }
 
   [[nodiscard]] T Get(Key key) const {
-    SplitKey split_key(key);
+    SplitKey split_key(key, unused_key_bits_);
     return main_table_[split_key.high][split_key.low];
   }
 
@@ -87,14 +93,27 @@ class TableOfTables {
   // Note that since this function has additional checks and may
   // result in memory allocation, it is considerably slower than Get().
   [[nodiscard]] std::atomic<T>* GetPointer(Key key) {
-    SplitKey split_key(key);
+    SplitKey split_key(key, unused_key_bits_);
 
     AllocateIfNecessary(split_key.high);
 
     return &main_table_[split_key.high][split_key.low];
   }
 
+  // Child tables remain stable until the table is destroyed.
+  [[nodiscard]] const std::atomic<T>* GetPointerIfAllocated(Key key) const {
+    SplitKey split_key(key, unused_key_bits_);
+    auto* child = main_table_[split_key.high].load(std::memory_order_acquire);
+    return child == default_table_ ? nullptr : &child[split_key.low];
+  }
+
   [[nodiscard]] const std::atomic<std::atomic<T>*>* main_table() const { return main_table_; }
+
+  [[nodiscard]] size_t unused_key_bits() const { return unused_key_bits_; }
+
+  // See TranslationCache::LockForFork.
+  void LockForFork() { mutex_.lock(); }
+  void UnlockAfterFork() { mutex_.unlock(); }
 
   void CloseDefaultMemfdUnsafe() {
     if (default_memfd_ == -1) {
@@ -117,8 +136,8 @@ class TableOfTables {
     // the two-level table; the masked bits are guaranteed to fit. On
     // 32-bit Key types and on RISC-V (which doesn't use pointer tagging)
     // the mask is a no-op.
-    explicit SplitKey(Key key)
-        : low(key & (kTableSize - 1)),
+    SplitKey(Key key, size_t unused_key_bits)
+        : low((key & (kTableSize - 1)) >> unused_key_bits),
           high((key >> kTableBits) & (kTableSize - 1)) {
       // (No CHECK needed — the mask on 'high' makes the range invariant
       // hold trivially. Without the mask, ARM64 PAC-signed PCs would
@@ -155,13 +174,23 @@ class TableOfTables {
     }
     // endregion
     if (default_memfd_ == -1) {
-      default_memfd_ = CreateAndFillMemfd("child", kMemfdRegionSize, default_value_);
+      default_memfd_ = CreateAndFillMemfd("child", ChildMemfdRegionSize(), default_value_);
       // region digitalis - stamp the memfd identity so a later dup replacement
       // is detectable above.
       default_memfd_id_ = GetFdIdentityUnsafe(default_memfd_);
       // endregion
     }
     return default_memfd_;
+  }
+
+  // No more than one child table is backed by the same part of the file.
+  [[nodiscard]] size_t ChildMemfdRegionSize() const {
+    return std::min(child_table_bytes_, kMemfdRegionSize);
+  }
+
+  std::atomic<T>* MapDefaultMemfdUnsafe() {
+    return static_cast<std::atomic<T>*>(CreateMemfdBackedMapOrDie(
+        GetOrAllocDefaultMemfdUnsafe(), child_table_bytes_, ChildMemfdRegionSize()));
   }
 
   // TODO(b/191390557): Inlining this function breaks app execution. Need to figure out
@@ -175,8 +204,7 @@ class TableOfTables {
     std::lock_guard<std::mutex> lock(mutex_);
     // Check again since the value could have been modified by other threads.
     if (main_table_[high_word] == default_table_) {
-      auto tmp = static_cast<std::atomic<T>*>(CreateMemfdBackedMapOrDie(
-          GetOrAllocDefaultMemfdUnsafe(), kChildTableBytes, kMemfdRegionSize));
+      auto tmp = MapDefaultMemfdUnsafe();
       // Use fence to make sure the allocated table has been fully initialized
       // before main_table_ is updated to point to it.
       std::atomic_thread_fence(std::memory_order_release);
@@ -191,19 +219,16 @@ class TableOfTables {
   // Use a 16Mb memfd region to fill the main/default table.
   // Linux has a limited number of maps (sysctl vm.max_map_count).
   // A larger region size allows us to stay within the limit.
-  // region digitalis - use a 64Mb region rather than the upstream 16Mb (kept
-  // commented below). Each memfd chunk is mapped at file offset 0, so chunks
-  // never coalesce -- every chunk is its own VMA. With sizeof(T)==4 a child
-  // table is 64Mb, so a 64Mb region makes each child table a single VMA (was
-  // four) and the 128Mb main table two (was eight): ~4x fewer maps for this
-  // structure, which matters inside a VMA-heavy translated host near
-  // vm.max_map_count (e.g. a Chromium GPU/renderer process). Cost: the shared
-  // default memfd commits one region of tmpfs, ~48Mb more RAM per translation
-  // cache; use 1 << 25 (32Mb, two VMAs/child) if RAM is tighter than map
-  // headroom. Reserved address space is unchanged, so this does not help
-  // against an RLIMIT_AS ceiling.
+  // region digitalis - the memfds were 16Mb, commented below. Every process that
+  // runs guest code fills both of them, at half a millisecond per Mb, and they
+  // stay in memory: keep them small. Each chunk is mapped at file offset 0, so
+  // chunks never coalesce -- every chunk is its own VMA, which matters inside a
+  // VMA-heavy translated host near vm.max_map_count (e.g. a Chromium
+  // GPU/renderer process): the 16Mb child table of an arm64 guest takes four, the
+  // only main table 128.
   // static constexpr size_t kMemfdRegionSize = 1 << 24;
-  static constexpr size_t kMemfdRegionSize = 1 << 26;
+  static constexpr size_t kMemfdRegionSize = 1 << 22;
+  static constexpr size_t kMainMemfdRegionSize = 1 << 20;
   // endregion
   static_assert(sizeof(Key) == 8);
 #elif !defined(BERBERIS_GUEST_LP64)
@@ -212,12 +237,14 @@ class TableOfTables {
   // Linux has a limited number of maps (sysctl vm.max_map_count).
   // A larger region size allows us to stay within the limit.
   static constexpr size_t kMemfdRegionSize = 1 << 16;
+  static constexpr size_t kMainMemfdRegionSize = kMemfdRegionSize;
   static_assert(sizeof(Key) == 4);
 #else
 #error "Unsupported combination of a 32-bit host with a 64-bit guest"
 #endif
   static constexpr size_t kTableSize = 1 << kTableBits;
-  static constexpr size_t kChildTableBytes = kTableSize * sizeof(T);
+  const size_t unused_key_bits_;
+  const size_t child_table_bytes_;
   std::mutex mutex_;
   std::atomic<std::atomic<T>*>* main_table_;
   std::atomic<T>* default_table_;

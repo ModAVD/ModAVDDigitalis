@@ -1195,7 +1195,6 @@
   }
 
   void SimdModifiedImm(const Decoder::SimdModifiedImmArgs& args) {
-    NonRaisingSimdScope non_raising(this);
     const uint8_t cmode = args.cmode;
     // ORR/BIC (vector, immediate) — cmode<0>==1 and cmode<3:2>!=11 — are
     // read-modify-write, unlike the MOVI/MVNI/FMOV replace forms. The immediate
@@ -1263,7 +1262,6 @@
   // passed as the base). The integer LDR (literal) JIT follows the same
   // pattern.
   void SimdLoadLiteral(const Decoder::SimdLoadLiteralArgs& args) {
-    NonRaisingSimdScope non_raising(this);
     GuestAddr target = GetInsnAddr() + args.offset;
     Register addr = AllocTempReg();
     if (addr == no_register) { Undefined(); return; }
@@ -1274,249 +1272,149 @@
   }
 
   void SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArgs& args, Register base) {
-    NonRaisingSimdScope non_raising(this);
     // apply TBI mask before using base as memory operand.
     base = ApplyTbi(base);
-    // Handle 128-bit SIMD load/store with immediate offset (STR/LDR Q-register).
-    if (args.size == Decoder::SimdLoadStoreSize::k128bit) {
-      SimdRegister xmm = AllocTempSimdReg();
-      if (!success()) { return; }
-
-      int32_t offset = args.offset;
-      if (args.is_store) {
-        // Load from ThreadState SIMD register, then store to memory.
-        int32_t vreg_offset = VRegOffset(args.rt);
-        as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
-        as_.Movdqu({.base = base, .disp = offset}, xmm);
-      } else {
-        // Load from memory, store to ThreadState SIMD register.
-        as_.Movdqu(xmm, {.base = base, .disp = offset});
-        StoreFpResult(args.rt, xmm, 16);
-      }
-      return;
-    }
-    // 64-bit (D-register) load/store.
-    if (args.size == Decoder::SimdLoadStoreSize::k64bit) {
-      SimdRegister xmm = AllocTempSimdReg();
-      if (!success()) { return; }
-
-      int32_t offset = args.offset;
-      if (args.is_store) {
-        int32_t vreg_offset = VRegOffset(args.rt);
-        as_.Movq(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
-        as_.Movq({.base = base, .disp = offset}, xmm);
-      } else {
-        as_.Movq(xmm, {.base = base, .disp = offset});
-        StoreFpResult(args.rt, xmm, 8);
-      }
-      return;
-    }
-    // 32-bit (S-register) load/store.
-    if (args.size == Decoder::SimdLoadStoreSize::k32bit) {
-      const int32_t offset = static_cast<int32_t>(args.offset);
-      if (args.is_store) {
-        Register tmp = AllocTempReg();
-        if (tmp == no_register) {
-          Undefined();
-          return;
-        }
-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = VRegOffset(args.rt)});
-        as_.Movl({.base = base, .disp = offset}, tmp);
-      } else {
-        // Load before committing Vt. A fault must leave its old value intact.
-        SimdRegister xmm = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Movss(xmm, {.base = base, .disp = offset});
-        StoreFpResult(args.rt, xmm, 4);
-      }
-      return;
-    }
-    // 16-bit (H-register) load/store.
-    if (args.size == Decoder::SimdLoadStoreSize::k16bit) {
-      Register tmp = AllocTempReg();
-      if (tmp == no_register) { Undefined(); return; }
-
-      int32_t offset = args.offset;
-      int32_t vreg_offset = VRegOffset(args.rt);
-      if (args.is_store) {
-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
-        as_.Movw({.base = base, .disp = offset}, tmp);
-      } else {
-        SimdRegister xmm = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Pxor(xmm, xmm);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
-        as_.Movzxwl(tmp, {.base = base, .disp = offset});
-        as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
-      }
-      return;
-    }
-    // 8-bit (B-register) load/store.
-    if (args.size == Decoder::SimdLoadStoreSize::k8bit) {
-      Register tmp = AllocTempReg();
-      if (tmp == no_register) { Undefined(); return; }
-
-      int32_t offset = args.offset;
-      int32_t vreg_offset = VRegOffset(args.rt);
-      if (args.is_store) {
-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
-        as_.Movb({.base = base, .disp = offset}, tmp);
-      } else {
-        SimdRegister xmm = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Pxor(xmm, xmm);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
-        as_.Movzxbl(tmp, {.base = base, .disp = offset});
-        as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
-      }
-      return;
-    }
-    Undefined();
+    if (!success()) { return; }
+    SimdLoadStore(args.is_store,
+                  args.size,
+                  args.rt,
+                  {.base = base, .disp = static_cast<int32_t>(args.offset)});
   }
 
-  void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args, Register addr) {
-    NonRaisingSimdScope non_raising(this);
+  // Moves V[rt] to or from guest memory. A load commits V[rt] after the access,
+  // so a fault leaves its old value intact, and clears its unused upper bytes.
+  void SimdLoadStore(bool is_store,
+                     Decoder::SimdLoadStoreSize size,
+                     uint8_t rt,
+                     const Assembler::Operand& mem) {
+    const Assembler::Operand vreg{.base = Assembler::rbp, .disp = VRegOffset(rt)};
+    const bool is_byte = size == Decoder::SimdLoadStoreSize::k8bit;
+    if (is_byte || size == Decoder::SimdLoadStoreSize::k16bit ||
+        (is_store && size == Decoder::SimdLoadStoreSize::k32bit)) {
+      Register tmp = AllocTempReg();
+      if (!success()) { return; }
+      if (is_store) {
+        as_.Movl(tmp, vreg);
+        EmitGuestAccess([&] {
+          if (is_byte) {
+            as_.Movb(mem, tmp);
+          } else if (size == Decoder::SimdLoadStoreSize::k16bit) {
+            as_.Movw(mem, tmp);
+          } else {
+            as_.Movl(mem, tmp);
+          }
+        });
+        return;
+      }
+      SimdRegister xmm = AllocTempSimdReg();
+      if (!success()) { return; }
+      EmitGuestAccess([&] {
+        if (is_byte) {
+          as_.Movzxbl(tmp, mem);
+        } else {
+          as_.Movzxwl(tmp, mem);
+        }
+      });
+      as_.Movd(xmm, tmp);
+      StoreVReg(rt, xmm);
+      return;
+    }
+
+    SimdRegister xmm = AllocTempSimdReg();
+    if (!success()) { return; }
+    switch (size) {
+      case Decoder::SimdLoadStoreSize::k128bit:
+        if (is_store) {
+          as_.Movdqu(xmm, vreg);
+          EmitGuestAccess([&] { as_.Movdqu(mem, xmm); });
+        } else {
+          EmitGuestAccess([&] { as_.Movdqu(xmm, mem); });
+          StoreFpResult(rt, xmm, 16);
+        }
+        return;
+      case Decoder::SimdLoadStoreSize::k64bit:
+        if (is_store) {
+          as_.Movq(xmm, vreg);
+          EmitGuestAccess([&] { as_.Movq(mem, xmm); });
+        } else {
+          EmitGuestAccess([&] { as_.Movq(xmm, mem); });
+          StoreFpResult(rt, xmm, 8);
+        }
+        return;
+      case Decoder::SimdLoadStoreSize::k32bit:
+        EmitGuestAccess([&] { as_.Movss(xmm, mem); });
+        StoreFpResult(rt, xmm, 4);
+        return;
+      default:
+        Undefined();
+    }
+  }
+
+  // LDP/STP of Q, D or S registers. The two elements sit at [addr + offset] and
+  // [addr + offset + element_size]. A load of a D or S element zero-extends (MOVSD,
+  // MOVSS), and the full 16-byte v[] slot is committed so the guest register's
+  // upper bits read as zero.
+  void SimdLoadStorePair(const Decoder::SimdLoadStorePairArgs& args,
+                         Register addr,
+                         int32_t offset) {
+    int32_t element_size;
+    switch (args.size) {
+      case Decoder::SimdLoadStoreSize::k128bit: element_size = 16; break;
+      case Decoder::SimdLoadStoreSize::k64bit: element_size = 8; break;
+      case Decoder::SimdLoadStoreSize::k32bit: element_size = 4; break;
+      default: Undefined(); return;
+    }
     // apply TBI mask before using addr as memory operand.
     addr = ApplyTbi(addr);
-    // Handle 128-bit pair store/load (STP/LDP q-register).
-    if (args.size == Decoder::SimdLoadStoreSize::k128bit) {
-      SimdRegister xmm1 = AllocTempSimdReg();
-      SimdRegister xmm2 = AllocTempSimdReg();
-      if (!success()) { return; }
+    SimdRegister xmm1 = AllocTempSimdReg();
+    SimdRegister xmm2 = AllocTempSimdReg();
+    if (!success()) { return; }
 
-      if (args.is_store) {
-        int32_t vreg1_off = VRegOffset(args.rt1);
-        int32_t vreg2_off = VRegOffset(args.rt2);
-        as_.Movdqu(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
-        as_.Movdqu(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
-        as_.Movdqu({.base = addr, .disp = 0}, xmm1);
-        as_.Movdqu({.base = addr, .disp = 16}, xmm2);
+    auto move = [&](const auto& dst, const auto& src) {
+      if (element_size == 16) {
+        as_.Movdqu(dst, src);
+      } else if (element_size == 8) {
+        as_.Movsd(dst, src);
       } else {
-        as_.Movdqu(xmm1, {.base = addr, .disp = 0});
-        as_.Movdqu(xmm2, {.base = addr, .disp = 16});
-        int32_t vreg1_off = VRegOffset(args.rt1);
-        int32_t vreg2_off = VRegOffset(args.rt2);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
+        as_.Movss(dst, src);
       }
-      return;
-    }
-    // Handle 64-bit (D) and 32-bit (S) pairs (LDP/STP d/s registers). The two
-    // elements sit at [addr] and [addr + element_size]. A load zero-extends the
-    // unused upper lanes (MOVSD zeroes bits 127:64, MOVSS zeroes bits 127:32),
-    // then the full 16-byte v[] slot is committed via MOVDQU so the guest
-    // register's upper bits read as zero.
-    if (args.size == Decoder::SimdLoadStoreSize::k64bit ||
-        args.size == Decoder::SimdLoadStoreSize::k32bit) {
-      SimdRegister xmm1 = AllocTempSimdReg();
-      SimdRegister xmm2 = AllocTempSimdReg();
-      if (!success()) { return; }
-      int32_t vreg1_off = VRegOffset(args.rt1);
-      int32_t vreg2_off = VRegOffset(args.rt2);
-      const int32_t element_size =
-          (args.size == Decoder::SimdLoadStoreSize::k64bit) ? 8 : 4;
-      if (args.size == Decoder::SimdLoadStoreSize::k64bit) {
-        if (args.is_store) {
-          as_.Movsd(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
-          as_.Movsd(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
-          as_.Movsd({.base = addr, .disp = 0}, xmm1);
-          as_.Movsd({.base = addr, .disp = element_size}, xmm2);
-        } else {
-          as_.Movsd(xmm1, {.base = addr, .disp = 0});  // zero-extends upper 64
-          as_.Movsd(xmm2, {.base = addr, .disp = element_size});
-          as_.Movdqu({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
-          as_.Movdqu({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
-        }
-      } else {  // k32bit
-        if (args.is_store) {
-          as_.Movss(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
-          as_.Movss(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
-          as_.Movss({.base = addr, .disp = 0}, xmm1);
-          as_.Movss({.base = addr, .disp = element_size}, xmm2);
-        } else {
-          as_.Movss(xmm1, {.base = addr, .disp = 0});  // zero-extends upper 96
-          as_.Movss(xmm2, {.base = addr, .disp = element_size});
-          as_.Movdqu({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
-          as_.Movdqu({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
-        }
+    };
+    const Assembler::Operand mem1{.base = addr, .disp = offset};
+    const Assembler::Operand mem2{.base = addr, .disp = offset + element_size};
+    const bool plain_qpair = element_size == 16 && !args.is_preindex && !args.is_postindex &&
+                             args.rt1 != args.rt2;
+    if (args.is_store) {
+      // LDP Qn,Qm followed immediately by STP Qn,Qm occurs in SIMD memmove.
+      // IncrementInsnAddr checked the preceding emitted PC. Since then
+      // PrepareNzcv and pair address construction only use GP registers.
+      // Reuse only identical ordered physical XMM homes, never a stale or
+      // partially committed pair. The guest writes and both recovery
+      // points stay separate and in exactly the same order.
+      const bool forward = plain_qpair && last_qpair_.next_pc == pc_ &&
+                           last_qpair_.first == args.rt1 && last_qpair_.second == args.rt2 &&
+                           last_qpair_.xmm1 == xmm1 && last_qpair_.xmm2 == xmm2;
+      if (!forward) {
+        move(xmm1, Assembler::Operand{.base = Assembler::rbp, .disp = VRegOffset(args.rt1)});
+        move(xmm2, Assembler::Operand{.base = Assembler::rbp, .disp = VRegOffset(args.rt2)});
       }
-      return;
+      EmitGuestAccess([&] { move(mem1, xmm1); });
+      EmitGuestAccess([&] { move(mem2, xmm2); });
+    } else {
+      EmitGuestAccess([&] { move(xmm1, mem1); });
+      EmitGuestAccess([&] { move(xmm2, mem2); });
+      StoreVReg(args.rt1, xmm1);
+      StoreVReg(args.rt2, xmm2);
+      if (plain_qpair) {
+        last_qpair_ = {pc_ + 4, as_.pc(), args.rt1, args.rt2, xmm1, xmm2};
+      }
     }
-    Undefined();
   }
 
   void SimdLoadStoreReg(const Decoder::SimdLoadStoreRegArgs& args,
                         Register base, Register offset_reg) {
-    NonRaisingSimdScope non_raising(this);
-    // Handle SIMD load/store with register offset:
-    //   LDR/STR Vt, [Xn, (X|W)m{, extend{ #shift}}]
-    // The offset register may need UXTW / SXTW / UXTX / SXTX extension
-    // before shift+add, exactly like the GP load/store path.
-    Register addr = AllocTempReg();
-    if (addr == no_register) { Undefined(); return; }
-
-    ApplyOffsetExtend(addr, offset_reg, args.extend_type);
-    if (args.shift_amount > 0) {
-      as_.Shlq(addr, static_cast<int8_t>(args.shift_amount));
-    }
-    as_.Addq(addr, base);
-    // apply TBI mask (top byte ignored on ARM64).
-    as_.Shlq(addr, static_cast<int8_t>(8));
-    as_.Shrq(addr, static_cast<int8_t>(8));
-
-    int32_t vreg_offset = VRegOffset(args.rt);
-
-    if (args.size == Decoder::SimdLoadStoreSize::k128bit) {
-      SimdRegister xmm = AllocTempSimdReg();
-      if (!success()) { return; }
-      if (args.is_store) {
-        as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
-        as_.Movdqu({.base = addr, .disp = 0}, xmm);
-      } else {
-        as_.Movdqu(xmm, {.base = addr, .disp = 0});
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
-      }
-    } else if (args.size == Decoder::SimdLoadStoreSize::k64bit) {
-      SimdRegister xmm = AllocTempSimdReg();
-      if (!success()) { return; }
-      if (args.is_store) {
-        as_.Movq(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
-        as_.Movq({.base = addr, .disp = 0}, xmm);
-      } else {
-        as_.Pxor(xmm, xmm);
-        as_.Movq(xmm, {.base = addr, .disp = 0});
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
-      }
-    } else {
-      // 8-bit, 16-bit, 32-bit: use GP register for transfer
-      Register tmp = AllocTempReg();
-      if (tmp == no_register) { Undefined(); return; }
-      if (args.is_store) {
-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
-        if (args.size == Decoder::SimdLoadStoreSize::k8bit) {
-          as_.Movb({.base = addr, .disp = 0}, tmp);
-        } else if (args.size == Decoder::SimdLoadStoreSize::k16bit) {
-          as_.Movw({.base = addr, .disp = 0}, tmp);
-        } else {  // k32bit
-          as_.Movl({.base = addr, .disp = 0}, tmp);
-        }
-      } else {
-        // Zero the full 128-bit SIMD register first
-        SimdRegister xmm = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Pxor(xmm, xmm);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
-        // Load only the relevant bytes
-        if (args.size == Decoder::SimdLoadStoreSize::k8bit) {
-          as_.Movzxbl(tmp, {.base = addr, .disp = 0});
-        } else if (args.size == Decoder::SimdLoadStoreSize::k16bit) {
-          as_.Movzxwl(tmp, {.base = addr, .disp = 0});
-        } else {  // k32bit
-          as_.Movl(tmp, {.base = addr, .disp = 0});
-        }
-        as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
-      }
-    }
-    return;
+    const auto address =
+        RegOffsetAddress(base, offset_reg, args.extend_type, args.shift_amount);
+    if (!success()) { return; }
+    SimdLoadStore(args.is_store, args.size, args.rt, address);
   }
 

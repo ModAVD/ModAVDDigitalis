@@ -200,6 +200,7 @@ class VerifierAssembler {
   bool need_fma4 = false;
   bool need_lzcnt = false;
   bool need_popcnt = false;
+  bool need_sha = false;
   bool need_sse_or_sse2 = false;
   bool need_sse3 = false;
   bool need_ssse3 = false;
@@ -733,14 +734,15 @@ class VerifierAssembler {
         std::is_same_v<CPUIDRestriction, device_arch_info::HasCLMULAVX> || expect_vpclmulqd;
     constexpr bool expect_clmul = std::is_same_v<CPUIDRestriction, device_arch_info::HasCLMUL>;
     constexpr bool expect_popcnt = std::is_same_v<CPUIDRestriction, device_arch_info::HasPOPCNT>;
+    constexpr bool expect_sha = std::is_same_v<CPUIDRestriction, device_arch_info::HasSHA>;
     constexpr bool expect_avx2 = std::is_same_v<CPUIDRestriction, device_arch_info::HasAVX2>;
     constexpr bool expect_avx = std::is_same_v<CPUIDRestriction, device_arch_info::HasAVX> ||
                                 expect_avx2 || expect_aesavx || expect_clmulavx || expect_f16c ||
                                 expect_fma || expect_fma4;
     constexpr bool expect_sse4_2 =
         std::is_same_v<CPUIDRestriction, device_arch_info::HasSSE4_2> || expect_aes || expect_clmul;
-    constexpr bool expect_sse4_1 =
-        std::is_same_v<CPUIDRestriction, device_arch_info::HasSSE4_1> || expect_sse4_2;
+    constexpr bool expect_sse4_1 = std::is_same_v<CPUIDRestriction, device_arch_info::HasSSE4_1> ||
+                                   expect_sse4_2 || expect_sha;
     constexpr bool expect_ssse3 =
         std::is_same_v<CPUIDRestriction, device_arch_info::HasSSSE3> || expect_sse4_1;
     constexpr bool expect_sse3 =
@@ -783,6 +785,9 @@ class VerifierAssembler {
     }
     if (expect_popcnt != need_popcnt) {
       FATAL("error: expect_popcnt != need_popcnt");
+    }
+    if (expect_sha != need_sha) {
+      FATAL("error: expect_sha != need_sha");
     }
     if (expect_sse3 != need_sse3) {
       FATAL("error: expect_sse3 != need_sse3");
@@ -899,6 +904,11 @@ class VerifierAssembler {
   constexpr void SetRequiredFeatureLZCNT() { need_lzcnt = true; }
 
   constexpr void SetRequiredFeaturePOPCNT() { need_popcnt = true; }
+
+  constexpr void SetRequiredFeatureSHA() {
+    need_sha = true;
+    SetRequiredFeatureSSE4_1();
+  }
 
   constexpr void SetRequiredFeatureSSEOrSSE2() { need_sse_or_sse2 = true; }
 

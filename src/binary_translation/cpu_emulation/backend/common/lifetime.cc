@@ -23,12 +23,35 @@
 #include <tuple>
 
 #include "berberis/backend/common/machine_ir.h"
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+#include "berberis/backend/x86_64/machine_ir.h"
+#endif
+// endregion
 #include "berberis/base/arena_alloc.h"
 #include "berberis/base/arena_list.h"
 #include "berberis/base/checks.h"
 #include "berberis/base/stringprintf.h"
 
 namespace berberis {
+
+// region digitalis
+namespace {
+
+// The register class to spill or reload an access with. A scalar SIMD access
+// names only the part of the register it computes with, but it keeps the rest,
+// which another access of the same virtual register may read.
+const MachineRegClass* GetSpillClass(const MachineRegClass* reg_class) {
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  if (x86_64::IsXReg(reg_class)) {
+    return &x86_64::kXmmReg;
+  }
+#endif
+  return reg_class;
+}
+
+}  // namespace
+// endregion
 
 void VRegAccess::Spill(MachineIR* machine_ir,
                        MachineReg hard_reg,
@@ -42,7 +65,7 @@ void VRegAccess::Spill(MachineIR* machine_ir,
     CHECK_EQ(0, index_);
     pos_.insn()->SetRegAt(0, spill);
   } else {
-    pos_.InsertAfter(machine_ir->NewInsn<Copy>(spill, hard_reg, GetRegClass()));
+    pos_.InsertAfter(machine_ir->NewInsn<Copy>(spill, hard_reg, GetSpillClass(GetRegClass())));
   }
 }
 
@@ -58,7 +81,7 @@ void VRegAccess::Reload(MachineIR* machine_ir,
     CHECK_EQ(1, index_);
     pos_.insn()->SetRegAt(1, spill);
   } else {
-    pos_.InsertBefore(machine_ir->NewInsn<Copy>(hard_reg, spill, GetRegClass()));
+    pos_.InsertBefore(machine_ir->NewInsn<Copy>(hard_reg, spill, GetSpillClass(GetRegClass())));
   }
 }
 
@@ -119,6 +142,7 @@ void VRegLifetime::AppendAccess(const VRegAccess& access) {
     }
   }
   range_list_.back().AppendAccess(access);
+  weight_ = -1;
   // We assume reg classes are either nested or unrelated (so have no
   // common registers).
   if (reg_class_) {
@@ -130,6 +154,9 @@ void VRegLifetime::AppendAccess(const VRegAccess& access) {
 }
 
 int VRegLifetime::ComputeWeight() const {
+  if (weight_ != -1) {
+    return weight_;
+  }
   int weight = 0;
   for (const auto& range : range_list_) {
     const auto& accesses = range.access_list();
@@ -143,6 +170,7 @@ int VRegLifetime::ComputeWeight() const {
       ++weight;
     }
   }
+  weight_ = weight;
   return weight;
 }
 
@@ -155,9 +183,15 @@ std::string VRegLifetime::GetDebugString() const {
   return out;
 }
 
-bool VRegLifetime::TestInterference(const VRegLifetime& other) const {
+bool VRegLifetime::TestInterference(const VRegLifetime& other,
+                                    VRegLiveRangeList::const_iterator first) const {
+  // Most pairs do not overlap at all.
+  if (range_list_.empty() || other.range_list_.empty() || end() <= other.begin() ||
+      other.end() <= begin()) {
+    return false;
+  }
   VRegLiveRangeList::const_iterator j = other.range_list_.begin();
-  for (VRegLiveRangeList::const_iterator i = range_list_.begin();
+  for (VRegLiveRangeList::const_iterator i = first;
        i != range_list_.end() && j != other.range_list_.end();) {
     if (i->end() <= j->begin()) {
       ++i;
@@ -170,8 +204,8 @@ bool VRegLifetime::TestInterference(const VRegLifetime& other) const {
   return false;
 }
 
-SplitKind VRegLifetime::FindSplitPos(int begin, SplitPos* pos) {
-  for (auto range_it = range_list_.begin(); range_it != range_list_.end(); ++range_it) {
+SplitKind VRegLifetime::FindSplitPos(int begin, VRegLiveRangeList::iterator first, SplitPos* pos) {
+  for (auto range_it = first; range_it != range_list_.end(); ++range_it) {
     if (range_it->end() <= begin) {
       continue;
     }
@@ -202,8 +236,10 @@ void VRegLifetime::Merge(VRegLifetime* other) {
   CHECK(!IsEmpty() && !other->IsEmpty());
   // Merges must be done before hard-reg allocations which may trigger spilling.
   CHECK(spill_slot_ == -1 && other->spill_slot_ == -1);
+  weight_ = -1;
 
-  auto it = range_list_.begin();
+  // Most often everything goes to the end.
+  auto it = LastLiveRangeBegin() < other->begin() ? range_list_.end() : range_list_.begin();
   auto other_it = other->range_list_.begin();
 
   while (other_it != other->range_list_.end()) {
@@ -235,6 +271,7 @@ void VRegLifetime::Split(const SplitPos& split_pos,
   if (split_pos.range_it == range_list_.end()) {
     return;
   }
+  weight_ = -1;
   auto first_range_to_split = split_pos.range_it;
   auto first_access_to_split = split_pos.access_it;
   auto& access_list = split_pos.range_it->access_list();
@@ -250,9 +287,8 @@ void VRegLifetime::Split(const SplitPos& split_pos,
     first_access_to_split = next_access_it;
   }
   // If we split the list of accesses in the first range, create a separate lifetime for them.
-  if (first_access_to_split != access_list.begin() &&
-      // May happen if first access is separated above.
-      first_access_to_split != access_list.end()) {
+  // The list is empty if its only access is separated above.
+  if (!access_list.empty() && first_access_to_split != access_list.begin()) {
     AddLifetimeFromAccessList(
         new_lifetimes, first_access_to_split, access_list.end(), GetSpill(), arena_);
 

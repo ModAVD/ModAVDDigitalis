@@ -327,6 +327,20 @@ TEST_F(VRegLifetimeTest, ComputeWeight) {
   // Weight contribution: 1.
   // Lifetime total: 4 + 1 = 5.
   EXPECT_EQ(lifetime_.ComputeWeight(), 5);
+
+  // Merge changes the weight.
+  VRegLifetime other(&arena_);
+  other.StartLiveRange(100);
+  other.AppendAccess(CreateAccess<true>(100, 110));  // Use
+  lifetime_.Merge(&other);
+  EXPECT_EQ(lifetime_.ComputeWeight(), 6);
+
+  // So does Split, which leaves only Range 1.
+  SplitPos split_pos;
+  SplitKind kind = lifetime_.FindSplitPos(15, &split_pos);
+  VRegLifetime::List new_lifetimes(&arena_);
+  lifetime_.Split(split_pos, kind, &new_lifetimes);
+  EXPECT_EQ(lifetime_.ComputeWeight(), 1);
 }
 
 } // namespace

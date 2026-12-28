@@ -29,6 +29,8 @@
 
 namespace berberis {
 
+struct IndirectCallProfile;
+
 #if defined(__i386__)
 
 namespace x86_32 {
@@ -45,13 +47,28 @@ void EmitIndirectJump(Assembler* as, Assembler::Register target);
 
 void EmitStoreMappedRegsIfNeeded(x86_64::Assembler* as);
 void EmitLoadMappedRegsIfNeeded(x86_64::Assembler* as);
+// The full fence that earlier guest stores still lack, if any. Clobbers rax and flags.
+void EmitPendingFenceIfNeeded(x86_64::Assembler* as);
 
 void EmitSyscall(x86_64::Assembler* as, GuestAddr pc);
 // region digitalis
 void EmitInterpretInsn(x86_64::Assembler* as, GuestAddr pc);
 // endregion
+// Whether EmitDirectDispatch can go to a computed address, which need not be code, without
+// allocating a part of the translation cache's table for it.
+bool CanEmitDirectDispatchWithoutAllocation(GuestAddr pc);
 void EmitDirectDispatch(x86_64::Assembler* as, GuestAddr pc, bool check_pending_signals);
 void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target);
+// ARM64 profiling and two-target specialization only; generic dispatch is
+// retained for missing, noncanonical, or unsupported predictions.
+IndirectCallProfile* AllocateIndirectCallProfile(GuestAddr branch_pc);
+void EmitProfiledIndirectDispatch(x86_64::Assembler* as,
+                                  x86_64::Assembler::Register target,
+                                  IndirectCallProfile* profile);
+void EmitPredictedIndirectDispatch(x86_64::Assembler* as,
+                                   x86_64::Assembler::Register target,
+                                   GuestAddr first,
+                                   GuestAddr second);
 void EmitExitGeneratedCode(x86_64::Assembler* as, x86_64::Assembler::Register target);
 void EmitAllocStackFrame(x86_64::Assembler* as, uint32_t frame_size);
 void EmitFreeStackFrame(x86_64::Assembler* as, uint32_t frame_size);

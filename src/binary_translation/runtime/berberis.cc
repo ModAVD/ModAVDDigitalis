@@ -21,9 +21,13 @@
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
 #include "berberis/guest_state/guest_addr.h"
+#include "berberis/kernel_api/open_emulation.h"
 #include "berberis/runtime/init_guest_arch.h"
 #include "berberis/translator/translator.h"
 #include "berberis/runtime_primitives/guest_function_wrapper_impl.h"
+// region digitalis
+#include "berberis/runtime_primitives/optimizer_thread.h"
+// endregion
 #include "berberis/runtime_primitives/translation_cache.h"
 
 namespace berberis {
@@ -43,7 +47,8 @@ bool InitBerberisUnsafe() {
   InitLargeMmap();
   InitHostEntries();
   Tracing::Init();
-  InitGuestThreadManager();
+  InitGuestThreadManager(
+      {LockEmulatedFileDescriptorsForFork, UnlockEmulatedFileDescriptorsAfterFork});
   InitGuestFunctionWrapper(&IsAddressGuestExecutable);
   InitTranslator();
   InitGuestSignalHandling();
@@ -66,6 +71,9 @@ void InitBerberis() {
 }
 
 void PreZygoteForkUnsafe() {
+  // region digitalis
+  OptimizerThread::GetInstance()->Stop();
+  // endregion
   TranslationCache::GetInstance()->PreZygoteForkUnsafe();
 }
 

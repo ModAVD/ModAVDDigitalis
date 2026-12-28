@@ -16,8 +16,9 @@
 
 #include "berberis/jni/jni_trampolines.h"
 
-#include <bit>
 #include <sys/mman.h>
+#include <atomic>
+#include <bit>
 
 #include <cstdint>
 #include <cstring>
@@ -37,6 +38,10 @@
 #include "berberis/guest_abi/guest_params.h"
 #include "berberis/guest_abi/guest_type.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
+// region digitalis
+#include "berberis/guest_os_primitives/guest_thread_manager.h"  // GetCurrentGuestThread
+#include "berberis/guest_os_primitives/scoped_pending_signals.h"
+// endregion
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/native_bridge/jmethod_shorty.h"
@@ -310,6 +315,19 @@ void WrapJvmtiExtensionFunctionInfosIfNeeded(int extension_count,
 #include "jvmti_ext_trampolines-inl.h"     // NOLINT(build/include)
 #include "jvmti_trampolines-inl.h"         // NOLINT(build/include)
 
+// region digitalis
+// The JNIEnv a guest thread gets, together with what it was made from. The thread's GuestThread
+// points at the one used last, which answers nearly every conversion without the global map below.
+// It cannot dangle: a mapping is only removed when its thread exits.
+struct GuestJNIEnv {
+  JNIEnv env;
+  JNIEnv* host_env;
+  // The table host_env had when env was given guest_table, the guest's copy of it.
+  const JNINativeInterface* host_table;
+  const JNINativeInterface* guest_table;
+};
+// endregion
+
 // According to our observations there is only one instance of JavaVM
 // and there are 1 or sometimes more instances of JNIEnv per thread created
 // by Java Runtime (JNIEnv instances are not shared between different threads).
@@ -321,15 +339,20 @@ void WrapJvmtiExtensionFunctionInfosIfNeeded(int extension_count,
 // It is likely that the new JNIEnv instance for the thread supersedes the
 // previous one but the code below does not make this assumption.
 struct JNIEnvMapping {
-  std::deque<JNIEnv> guest_jni_envs;
-  std::map<GuestType<JNIEnv*>, JNIEnv*> guest_to_host_jni_env;
-  std::map<JNIEnv*, GuestType<JNIEnv*>> host_to_guest_jni_env;
+  // region digitalis
+  std::deque<GuestJNIEnv> guest_jni_envs;
+  std::map<GuestType<JNIEnv*>, GuestJNIEnv*> guest_to_host_jni_env;
+  std::map<JNIEnv*, GuestJNIEnv*> host_to_guest_jni_env;
+  // endregion
 };
 
 std::mutex g_jni_guard_mutex;
 
 JavaVM g_guest_java_vm;
-JavaVM* g_host_java_vm;
+// region digitalis
+// Set once, under g_jni_guard_mutex, before the guest gets to see g_guest_java_vm.
+std::atomic<JavaVM*> g_host_java_vm;
+// endregion
 
 // TODO(b/399909631): Add a callback from GuestThread::Destroy to remove entries
 // from this map.
@@ -568,10 +591,23 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
     return 0;
   }
   // region digitalis
+  GuestThread* thread = GetCurrentGuestThread();
+  auto* last = static_cast<GuestJNIEnv*>(thread->last_jni_env());
+  // ART swaps a thread's table in place to turn CheckJNI on or off and on runtime shutdown, and
+  // the guest may have replaced env.functions: the code below re-points the guest env then.
+  if (last && last->host_env == host_jni_env && last->host_table == host_jni_env->functions &&
+      last->env.functions == last->guest_table) {
+    return &last->env;
+  }
+
+  // A guest signal handler may use JNI, too.
+  ScopedPendingSignalsEnabler scoped_pending_signals_enabler(thread);
+
   // Wrap this host env's JNINativeInterface table the first time we see it, and
   // take the guest-private copy of it to point the guest env at. Per-table (not
   // a single process-global flag) so a second Java runtime's fresh table — e.g.
   // Chromium's forked sandboxed renderer — is wrapped too.
+  const JNINativeInterface* host_table = host_jni_env->functions;
   const JNINativeInterface* guest_table = WrapJNIEnvTableOnce(host_jni_env);
   // endregion
 
@@ -579,37 +615,40 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
   pid_t thread_id = GettidSyscall();
   JNIEnvMapping& mapping = g_jni_env_mappings[thread_id];
 
+  // region digitalis
+  GuestJNIEnv* guest_jni_env;
   auto it = mapping.host_to_guest_jni_env.find(host_jni_env);
   if (it != mapping.host_to_guest_jni_env.end()) {
-    // region digitalis
-    // ART swaps a thread's table in place to turn CheckJNI on or off and on
-    // runtime shutdown, so a cached guest env can be pointing at the copy of a
-    // table the host no longer uses. Re-point it at the current table's copy.
-    JNIEnv* cached_guest_jni_env = ToHostAddr(it->second);
-    if (cached_guest_jni_env->functions != guest_table) {
-      cached_guest_jni_env->functions = guest_table;
-    }
-    // endregion
-    return it->second;
+    guest_jni_env = it->second;
+  } else {
+    guest_jni_env = &mapping.guest_jni_envs.emplace_back();
+    guest_jni_env->env = *host_jni_env;
+    guest_jni_env->host_env = host_jni_env;
+    auto [unused_it1, host_to_guest_inserted] =
+        mapping.host_to_guest_jni_env.try_emplace(host_jni_env, guest_jni_env);
+    CHECK(host_to_guest_inserted);
+
+    auto [unused_it2, guest_to_host_inserted] =
+        mapping.guest_to_host_jni_env.try_emplace(&guest_jni_env->env, guest_jni_env);
+    CHECK(guest_to_host_inserted);
   }
-
-  mapping.guest_jni_envs.emplace_back(*host_jni_env);
-  JNIEnv* guest_jni_env = &mapping.guest_jni_envs.back();
-  // region digitalis
-  guest_jni_env->functions = guest_table;
+  guest_jni_env->env.functions = guest_table;
+  guest_jni_env->host_table = host_table;
+  guest_jni_env->guest_table = guest_table;
+  thread->set_last_jni_env(guest_jni_env);
+  return &guest_jni_env->env;
   // endregion
-  auto [unused_it1, host_to_guest_inserted] =
-      mapping.host_to_guest_jni_env.try_emplace(host_jni_env, guest_jni_env);
-  CHECK(host_to_guest_inserted);
-
-  auto [unused_it2, guest_to_host_inserted] =
-      mapping.guest_to_host_jni_env.try_emplace(guest_jni_env, host_jni_env);
-  CHECK(guest_to_host_inserted);
-
-  return guest_jni_env;
 }
 
 JNIEnv* ToHostJNIEnv(GuestType<JNIEnv*> guest_jni_env) {
+  // region digitalis
+  GuestThread* thread = GetCurrentGuestThread();
+  auto* last = static_cast<GuestJNIEnv*>(thread->last_jni_env());
+  if (last && &last->env == ToHostAddr(guest_jni_env)) {
+    return last->host_env;
+  }
+  // endregion
+
   std::lock_guard<std::mutex> lock(g_jni_guard_mutex);
   pid_t thread_id = GettidSyscall();
   JNIEnvMapping& mapping = g_jni_env_mappings[thread_id];
@@ -623,7 +662,10 @@ JNIEnv* ToHostJNIEnv(GuestType<JNIEnv*> guest_jni_env) {
     return ToHostAddr(guest_jni_env);
   }
 
-  return it->second;
+  // region digitalis
+  thread->set_last_jni_env(it->second);
+  return it->second->host_env;
+  // endregion
 }
 
 // region digitalis
@@ -719,7 +761,7 @@ GuestType<JavaVM*> ToGuestJavaVM(JavaVM* host_java_vm) {
   if (g_host_java_vm != host_java_vm) {
     TRACE("Warning: Unexpected host JavaVM: %p (expecting %p), passing as is",
           host_java_vm,
-          g_host_java_vm);
+          g_host_java_vm.load());
     return host_java_vm;
   }
 
@@ -727,7 +769,6 @@ GuestType<JavaVM*> ToGuestJavaVM(JavaVM* host_java_vm) {
 }
 
 JavaVM* ToHostJavaVM(GuestType<JavaVM*> guest_java_vm) {
-  std::lock_guard<std::mutex> lock(g_jni_guard_mutex);
   if (ToHostAddr(guest_java_vm) == &g_guest_java_vm) {
     return g_host_java_vm;
   }

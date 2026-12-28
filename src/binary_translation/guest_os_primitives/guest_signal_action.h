@@ -80,6 +80,12 @@ class GuestSignalActionsTable : public std::array<GuestSignalAction, Guest__KERN
   GuestSignalActionsTable& operator=(const GuestSignalActionsTable& other) = default;
 };
 
+// region digitalis
+// See TranslationCache::LockForFork.
+void LockSignalActionsForFork();
+void UnlockSignalActionsAfterFork();
+// endregion
+
 }  // namespace berberis
 
 #endif  // BERBERIS_GUEST_OS_PRIMITIVES_GUEST_SIGNAL_ACTION_H_

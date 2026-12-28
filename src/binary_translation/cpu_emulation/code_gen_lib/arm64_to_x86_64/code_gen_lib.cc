@@ -60,4 +60,16 @@ void EmitLoadMappedRegsIfNeeded(x86_64::Assembler* as) {
   as->Bind(end_label);
 }
 
+void EmitPendingFenceIfNeeded(x86_64::Assembler* as) {
+  const x86_64::Assembler::Operand pending{.base = as->rbp,
+                                           .disp = offsetof(ThreadState, is_stlr_fence_pending)};
+  x86_64::Assembler::Label* end_label = as->MakeLabel();
+  as->Cmpb(pending, int8_t{0});
+  as->Jcc(x86_64::Assembler::Condition::kEqual, *end_label);
+  // XCHG with memory is implicitly LOCKed: a full fence, which also clears the note.
+  as->Xorl(as->rax, as->rax);
+  as->Xchgb(as->rax, pending);
+  as->Bind(end_label);
+}
+
 }  // namespace berberis

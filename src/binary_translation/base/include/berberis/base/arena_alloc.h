@@ -46,12 +46,11 @@ struct ArenaBlock {
   uint8_t* data_end() { return std::bit_cast<uint8_t*>(this) + size; }
 };
 
-inline ArenaBlock* AllocArenaBlock(size_t size, size_t align, ArenaBlock* blocks) {
-  // Add header size.
-  size += AlignUp(sizeof(ArenaBlock), align);
-
-  // Pick between default and dedicated block sizes.
-  if (size < kMaxAllocSizeInDefaultArenaBlock) {
+inline ArenaBlock* AllocArenaBlock(size_t size, size_t align, ArenaBlock* blocks,
+                                   size_t pool_limit) {
+  // Account for alignment and the block header before selecting storage.
+  CHECK(!__builtin_add_overflow(size, AlignUp(sizeof(ArenaBlock), align), &size));
+  if (size <= pool_limit) {
     return new (MmapPoolForArena::Alloc()) ArenaBlock{kDefaultArenaBlockSize, blocks};
   } else {
     return new (MmapOrDie(size)) ArenaBlock{AlignUpPageSize(size), blocks};
@@ -83,6 +82,14 @@ class Arena {
   ~Arena() { arena_internal::FreeArenaBlocks(blocks_); }
 
   void* Alloc(size_t size, size_t align) {
+    return Allocate(size, align, arena_internal::kMaxAllocSizeInDefaultArenaBlock - 1);
+  }
+
+ private:
+  template <class T>
+  friend class ArenaAllocator;
+
+  void* Allocate(size_t size, size_t align, size_t pool_limit) {
     if (size == 0) {
       // STL allocators shall return distinct non-NULL values for
       // 0-sized allocations.
@@ -91,28 +98,31 @@ class Arena {
 
     // Allocate in current block.
     auto res = AlignUp(current_, align);
-    if (res + size <= end_) {
-      // Fits in the current block.
-      current_ = res + size;
-    } else {
-      // Doesn't fit in the current block, allocate new block of sufficient size.
-      blocks_ = arena_internal::AllocArenaBlock(size, align, blocks_);
+    if (res > end_ || size > static_cast<size_t>(end_ - res)) [[unlikely]] {
+      return AllocInNewBlock(size, align, pool_limit);
+    }
+    current_ = res + size;
+    return res;
+  }
 
-      // Allocate in the new block.
-      res = AlignUp(blocks_->data(), align);
-      auto new_current = res + size;
+  // Kept out of line, so that Alloc is small enough to be inlined.
+  [[gnu::noinline]] void* AllocInNewBlock(size_t size, size_t align, size_t pool_limit) {
+    // Doesn't fit in the current block, allocate new block of sufficient size.
+    blocks_ = arena_internal::AllocArenaBlock(size, align, blocks_, pool_limit);
 
-      if (end_ - current_ < blocks_->data_end() - new_current) {
-        // Current block has less space left than the new one.
-        current_ = new_current;
-        end_ = blocks_->data_end();
-      }
+    // Allocate in the new block.
+    auto res = AlignUp(blocks_->data(), align);
+    auto new_current = res + size;
+
+    if (end_ - current_ < blocks_->data_end() - new_current) {
+      // Current block has less space left than the new one.
+      current_ = new_current;
+      end_ = blocks_->data_end();
     }
 
     return res;
   }
 
- private:
   arena_internal::ArenaBlock* blocks_ = nullptr;
   uint8_t* current_ = nullptr;
   uint8_t* end_ = nullptr;
@@ -145,8 +155,12 @@ class ArenaAllocator {
   ArenaAllocator(const ArenaAllocator<U>& other) : arena_(other.arena()) {}
 
   T* allocate(size_t n) {
-    size_t size = n * sizeof(T);
-    return std::bit_cast<T*>(arena()->Alloc(size, alignof(T)));
+    // Allocators return uninitialized storage. Elements are constructed by
+    // the caller, even on a pool hit. Use the entire existing block before
+    // falling back to a separate mapping for a large contiguous allocation.
+    CHECK_LE(n, SIZE_MAX / sizeof(T));
+    return std::bit_cast<T*>(arena()->Allocate(
+        n * sizeof(T), alignof(T), arena_internal::kDefaultArenaBlockSize));
   }
 
   void deallocate(T*, size_t) {}

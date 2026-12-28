@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <type_traits>
 
@@ -38,13 +39,14 @@ int CreateAndFillMemfd(const char* name, size_t memfd_file_size, T value) {
   CHECK_EQ(memfd_file_size % sizeof(value), 0);
   CHECK_EQ(memfd_file_size % kPageSize, 0);
 
-  // Use intermediate map to fully initialize file content. It lets compiler
-  // optimize the loop below and limits WriteFully to fd to one call. Running
-  // the Memfd.uintptr_t test on this showed 4x performance improvement.
-  T* memfd_file_content = static_cast<T*>(MmapOrDie(memfd_file_size));
+  // Write a buffer that fits into the cache repeatedly. This is faster than
+  // initializing the full content in memory, and takes no memory besides the file.
+  const size_t buffer_size = std::min(memfd_file_size, size_t{256} * 1024);
+  CHECK_EQ(memfd_file_size % buffer_size, 0);
+  T* buffer = static_cast<T*>(MmapOrDie(buffer_size));
 
-  for (size_t i = 0; i < memfd_file_size / sizeof(value); ++i) {
-    memfd_file_content[i] = value;
+  for (size_t i = 0; i < buffer_size / sizeof(value); ++i) {
+    buffer[i] = value;
   }
 
   int memfd = CreateMemfdOrDie(name);
@@ -57,9 +59,11 @@ int CreateAndFillMemfd(const char* name, size_t memfd_file_size, T value) {
   TagHostOwnedFdUnsafe(memfd);
   // endregion
 
-  WriteFullyOrDie(memfd, memfd_file_content, memfd_file_size);
+  for (size_t written = 0; written < memfd_file_size; written += buffer_size) {
+    WriteFullyOrDie(memfd, buffer, buffer_size);
+  }
 
-  MunmapOrDie(memfd_file_content, memfd_file_size);
+  MunmapOrDie(buffer, buffer_size);
 
   return memfd;
 }

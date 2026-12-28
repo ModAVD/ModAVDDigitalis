@@ -17,11 +17,18 @@
 #ifndef BERBERIS_RUNTIME_PRIMITIVES_CHECKS_H_
 #define BERBERIS_RUNTIME_PRIMITIVES_CHECKS_H_
 
+#include <cstddef>
+
 #include "berberis/guest_state/guest_addr.h"
 
 namespace berberis {
 
 bool IsProgramCounterProperlyAlignedForArch(GuestAddr pc);
+
+// Number of low bits of a program counter that carry no information: they are
+// zero in the address of any guest instruction. The translation cache ignores
+// them to keep its tables small. 0 is always correct.
+size_t GetNumUnusedProgramCounterBits();
 
 }  // namespace berberis
 

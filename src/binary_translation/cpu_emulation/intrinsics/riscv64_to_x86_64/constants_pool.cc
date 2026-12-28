@@ -91,6 +91,7 @@ struct MacroAssemblerConstants {
   // 64 bit constants for use with arithmetic operations.
   // Used because only 32 bit immediates are supported on x86-64.
   int64_t k0x8000_0000_0000_00ff = 0x8000'0000'0000'00ff;
+  int64_t k0x0001_0000_0000_0000 = 0x0001'0000'0000'0000;
   alignas(16) const int8_t kPMovmskwToPMovmskb[16] =
       {0, 2, 4, 6, 8, 10, 12, 14, -63, -24, -19, -27, -28, -128, -128, -128};
   alignas(16) const int8_t kPMovmskdToPMovmskb[16] =
@@ -264,7 +265,7 @@ struct MacroAssemblerConstants {
 };
 
 // Make sure Layout is the same in 32-bit mode and 64-bit mode.
-CHECK_STRUCT_LAYOUT(MacroAssemblerConstants, 27520, 128);
+CHECK_STRUCT_LAYOUT(MacroAssemblerConstants, 27648, 128);
 CHECK_FIELD_LAYOUT(MacroAssemblerConstants, kNanBoxFloat32, 0, 128);
 CHECK_FIELD_LAYOUT_RELATIVE(MacroAssemblerConstants,
                             kNanBoxedNansFloat32,
@@ -305,9 +306,14 @@ CHECK_FIELD_LAYOUT_RELATIVE(MacroAssemblerConstants,
                             32,
                             64);
 CHECK_FIELD_LAYOUT_RELATIVE(MacroAssemblerConstants,
-                            kPMovmskwToPMovmskb,
+                            k0x0001_0000_0000_0000,
                             k0x8000_0000_0000_00ff,
                             64,
+                            64);
+CHECK_FIELD_LAYOUT_RELATIVE(MacroAssemblerConstants,
+                            kPMovmskwToPMovmskb,
+                            k0x0001_0000_0000_0000,
+                            128,
                             128);
 CHECK_FIELD_LAYOUT_RELATIVE(MacroAssemblerConstants,
                             kPMovmskdToPMovmskb,
@@ -420,6 +426,7 @@ CONST_EXTERN(uint64_t{64}, kWidthInBits64, 0);
 CONST_EXTERN(uint32_t{63}, kBsrToClzInt32, 0);
 CONST_EXTERN(uint32_t{32}, kWidthInBits32, 0);
 CONST_EXTERN(uint64_t{0x8000'0000'0000'00ff}, k0x8000_0000_0000_00ff, 0);
+CONST_EXTERN(uint64_t{0x0001'0000'0000'0000}, k0x0001_0000_0000_0000, 0);
 
 #pragma pop_macro("CONST_EXTERN")
 

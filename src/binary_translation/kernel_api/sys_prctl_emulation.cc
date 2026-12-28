@@ -27,6 +27,9 @@
 
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/syscall_numbers.h"
+// region digitalis
+#include "berberis/runtime_primitives/optimizer_thread.h"
+// endregion
 
 namespace berberis {
 
@@ -52,6 +55,9 @@ int PrctlForGuest(int option,
       }
       filter.k = host_nr;
     }
+    // region digitalis
+    OptimizerThread::GetInstance()->Disable();
+    // endregion
   }
 
   return prctl(option, arg2, arg3, arg4, arg5);

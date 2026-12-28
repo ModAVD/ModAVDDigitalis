@@ -53,6 +53,8 @@
 
 #include "gtest/gtest.h"
 
+#include <sys/mman.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -98,6 +100,8 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
  protected:
   ThreadState state_{};
   uint64_t seed_ = 0;
+  // Whether PinBase gave an address of this state a tag.
+  bool tagged_ = false;
 
   void Seed(uint64_t s) { seed_ = s; }
   uint64_t Rnd() {
@@ -138,6 +142,7 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
   }
 
   InitState RandomInit() {
+    tagged_ = false;
     InitState in;
     for (int i = 0; i < 31; i++) in.x[i] = Rnd64();
     in.sp = Rnd64() & ~0xFULL;
@@ -173,9 +178,35 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
 
   enum Result { kDeclined, kMatch, kDiverge };
 
-  // Runs the region through the lite JIT and the interpreter from identical
-  // register state AND identical scratch contents, then compares both.
+  // Runs the region through the heavy tier and the interpreter from identical
+  // register state AND identical scratch contents, then compares both. Also
+  // translates it with tag checks and, without tagged addresses in play, on the
+  // assumption that there are none.
   Result RunDifferential(const uint32_t* code, int n, const InitState& in, std::string* desc) {
+    Result result = RunDifferential(code, n, in, desc, HeavyOptimizeParams{});
+    if (result == kMatch) {
+      result = RunDifferential(code, n, in, desc, {.get_failed_tag_checks = [](GuestAddr) {
+                                 return uint32_t{0};
+                               }});
+    }
+    if (result == kMatch && !tagged_) {
+      result = RunDifferential(code, n, in, desc, {.assume_untagged_addresses = true});
+    }
+    return result;
+  }
+
+  void InterpretUntil(GuestAddr start, GuestAddr stop) {
+    int guard = 0;
+    while (state_.cpu.insn_addr >= start && state_.cpu.insn_addr < stop && guard++ < 512) {
+      InterpretInsn(&state_);
+    }
+  }
+
+  Result RunDifferential(const uint32_t* code,
+                         int n,
+                         const InitState& in,
+                         std::string* desc,
+                         HeavyOptimizeParams params) {
     GuestAddr start = ToGuestAddr(code);
     GuestAddr code_end = start + static_cast<GuestAddr>(n) * 4;
 
@@ -186,12 +217,19 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
     ApplyInit(in);
     state_.cpu.insn_addr = start;
     MachineCode mc;
-    auto [stop, ok, num] =
-        HeavyOptimizeRegion(start, &mc, HeavyOptimizeParams{.end_pc = code_end});
+    params.end_pc = code_end;
+    auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, params);
     if (!ok || stop != code_end || num != static_cast<size_t>(n)) return kDeclined;
     TranslationCache::GetInstance()->InvalidateGuestRange(start, code_end + 4);
     ScopedExecRegion exec(&mc);
     TestingRunGeneratedCode(&state_, exec.get(), stop);
+    // A failed tag check leaves the region early. Negative indices fail, too.
+    if (params.get_failed_tag_checks) {
+      const bool has_index = (code[0] & 0x3b200c00) == 0x38200800;
+      EXPECT_TRUE(tagged_ || has_index || n > 1 || state_.cpu.insn_addr == stop)
+          << RegionStr(code, n);
+      InterpretUntil(start, stop);
+    }
     FullState jit = Capture();
     memcpy(g_jit_mem_heavy, g_scratch_heavy, kScratchBytes);
 
@@ -199,10 +237,7 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
     memcpy(g_scratch_heavy, g_seed_mem_heavy, kScratchBytes);
     ApplyInit(in);
     state_.cpu.insn_addr = start;
-    int guard = 0;
-    while (state_.cpu.insn_addr >= start && state_.cpu.insn_addr < stop && guard++ < 512) {
-      InterpretInsn(&state_);
-    }
+    InterpretUntil(start, stop);
     FullState itp = Capture();
 
     return Compare(jit, itp, code, n, desc) ? kMatch : kDiverge;
@@ -269,6 +304,7 @@ class Arm64HeavyMemoryDifferentialFuzz : public ::testing::Test {
       // Any non-zero top byte. ARM64 ignores it on access; x86_64 does not even
       // consider such an address canonical, so both tiers must strip it.
       addr |= (0x11ULL + (Rnd() & 0x7f)) << 56;
+      tagged_ = true;
     }
     in->x[rn] = addr;
   }
@@ -460,6 +496,52 @@ TEST_F(Arm64HeavyMemoryDifferentialFuzz, LoadStorePair) {
   }
   fprintf(stderr, "heavy LoadStorePair: compared=%d/%d\n", compared, iters);
   EXPECT_GT(compared, 0);
+}
+
+// Pair addressing with actual aliases, both writeback forms, negative/positive
+// offsets, SP/ZR and tagged bases. Writeback overlapping a GPR operand is
+// deliberately excluded: architectural CONSTRAINED UNPREDICTABLE.
+TEST_F(Arm64HeavyMemoryDifferentialFuzz, PairSharedTbiAliasesAndWriteback) {
+  Seed(0xBA12A5F1ULL);
+  for (int opc : {0, 1, 2}) {
+    const int scale = opc == 2 ? 8 : 4;
+    for (int load : {0, 1}) {
+      if (opc == 1 && !load) continue;
+      for (int mode : {1, 2, 3}) {
+        for (int imm7 : {-8, 0, 7}) {
+          for (uint64_t tag : {0ULL, 0xAB00000000000000ULL, 0xFF00000000000000ULL}) {
+            for (int rn : {10, 31}) {
+              // Normal, ZR, and same-base aliases for non-writeback. Same
+              // source on a store is valid; equal load destinations are not.
+              const int regs[][2] = {{0, 1}, {31, 1}, {0, 31},
+                                    {rn, 1}, {0, rn}, {0, 0}};
+              for (const auto& pair : regs) {
+                const int rt = pair[0], rt2 = pair[1];
+                if (load && rt == rt2) continue;
+                if (mode != 2 && rn != 31 && (rt == rn || rt2 == rn)) continue;
+                SeedScratch();
+                InitState in = RandomInit();
+                const uint64_t addr = ScratchBase() + kWindowBase + tag;
+                if (rn == 31) {
+                  in.sp = addr;
+                } else {
+                  in.x[rn] = addr;
+                }
+                tagged_ = tag != 0;
+                uint32_t code[] = {
+                    (EncLoadStorePair(opc, load, imm7, rt2, rn, rt) & ~(3u << 23)) |
+                        (static_cast<uint32_t>(mode) << 23)};
+                std::string desc;
+                ASSERT_EQ(RunDifferential(code, 1, in, &desc), kMatch)
+                    << desc << " mode=" << mode << " scale=" << scale
+                    << " rn=" << rn << " rt=" << rt << " rt2=" << rt2;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 // Register-offset addressing, sweeping the extend option and the scale bit.
@@ -785,6 +867,151 @@ TEST_F(Arm64HeavyMemoryDifferentialFuzz, MixedMemoryRegions) {
   }
   fprintf(stderr, "heavy MixedMemoryRegions: compared=%d/%d\n", compared, iters);
   EXPECT_GT(compared, 0);
+}
+
+// Few bases and indices, some with a tag, that move between the accesses, in
+// branches and loops: a masked address may only be used again while its base and
+// index are the same.
+TEST_F(Arm64HeavyMemoryDifferentialFuzz, AddressesInBranchesAndLoops) {
+  Seed(0x7A65ED01ULL);
+  constexpr int kFirstBase = 20, kFirstIndex = 24, kCounter = 27;
+  const int iters = 4000 * FuzzScale();
+  int compared = 0;
+  for (int i = 0; i < iters; i++) {
+    uint32_t code[32];
+    const int n = 6 + Rnd() % 24;
+    const bool in_loop = Rnd() % 4 != 0;
+    const int body = in_loop ? n - 2 : n;
+    const int num_bases = 1 + Rnd() % 4;
+    const int num_indices = 1 + Rnd() % 3;
+    for (int j = 0; j < body; j++) {
+      const uint32_t rn = kFirstBase + Rnd() % num_bases;
+      const uint32_t rm = kFirstIndex + Rnd() % num_indices;
+      const uint32_t rt = Rnd() % 8;
+      const int size = Rnd() % 4;
+      const int opc = Rnd() % 2;
+      switch (Rnd() % 12) {
+        case 0:
+        case 1:
+          code[j] = EncLoadStoreImm(size, opc, Rnd() % 8, rn, rt);
+          break;
+        case 2:
+          code[j] = EncLoadStorePair(0b10, opc, static_cast<int>(Rnd() % 8) - 4, 8, rn, rt);
+          break;
+        case 3:
+          code[j] = EncSimdLoadStoreImm(0b00, 0b10 | opc, Rnd() % 4, rn, rt);
+          break;
+        case 4:  // Post-index or pre-index.
+          code[j] = EncLoadStoreIdx(
+              size, opc, static_cast<int>(Rnd() % 16) - 8, 0b01 | ((Rnd() % 2) << 1), rn, rt);
+          break;
+        case 5:
+        case 6:
+        case 7: {
+          static const int kOptions[] = {0b010, 0b011, 0b110, 0b111};
+          code[j] = EncLoadStoreReg(size, opc, rm, kOptions[Rnd() % 4], Rnd() % 2, rn, rt);
+          break;
+        }
+        case 8:  // ADD/SUB Xn, Xn, #0-7
+          code[j] = 0x91000000 | ((Rnd() % 2) << 30) | ((Rnd() % 8) << 10) | (rn << 5) | rn;
+          break;
+        case 9:  // MOV Xn, Xbase
+          code[j] = 0xaa0003e0 | ((kFirstBase + Rnd() % num_bases) << 16) | rn;
+          break;
+        case 10:  // AND Xm, Xt, #15
+          code[j] = 0x92400c00 | (rt << 5) | rm;
+          break;
+        default:  // CBZ/CBNZ/TBZ/TBNZ Xt, somewhere behind
+          code[j] = (Rnd() % 2 ? 0xb4000000 : 0x36000000) | ((Rnd() % 2) << 24) |
+                    ((1 + Rnd() % (body - j)) << 5) | rt;
+          break;
+      }
+    }
+    if (in_loop) {
+      const int head = Rnd() % body;
+      code[body] = 0xd1000400 | (kCounter << 5) | kCounter;  // SUB X27, X27, #1
+      code[body + 1] = 0xb5000000 | (((head - (body + 1)) & 0x7ffff) << 5) | kCounter;  // CBNZ
+    }
+
+    SeedScratch();
+    InitState in = RandomInit();
+    for (int reg = kFirstBase; reg < kFirstBase + num_bases; reg++) {
+      PinBase(&in, reg, 16, /*tagged=*/(Rnd() % 2) == 0);
+    }
+    for (int reg = kFirstIndex; reg < kFirstIndex + num_indices; reg++) {
+      in.x[reg] = Rnd() % 16;
+    }
+    in.x[kCounter] = 1 + Rnd() % 4;
+    std::string desc;
+    Result r = RunDifferential(code, n, in, &desc);
+    if (r == kDiverge) {
+      ADD_FAILURE() << "iter " << i << ": " << desc;
+      return;
+    }
+    if (r == kMatch) compared++;
+  }
+  EXPECT_GT(compared, iters / 2);
+}
+
+// Without BMI2 the mask of an address is the same AND, but this one sets NZCV.
+TEST_F(Arm64HeavyMemoryDifferentialFuzz, AndsWithMaskOfAddress) {
+  Seed(0xA2D5ULL);
+  const uint32_t code[] = {EncLoadStoreImm(0b11, 0b01, 0, 1, 2),   // LDR X2, [X1]
+                           0xf240dc20,                             // ANDS X0, X1, #0xffffffffffffff
+                           0x9a9f17e3,                             // CSET X3, EQ
+                           EncLoadStoreImm(0b11, 0b01, 1, 1, 4)};  // LDR X4, [X1, #8]
+  SeedScratch();
+  InitState in = RandomInit();
+  PinBase(&in, 1, 16, /*tagged=*/true);
+  std::string desc;
+  EXPECT_EQ(RunDifferential(code, 4, in, &desc), kMatch) << desc;
+}
+
+// Base and index can lie on different sides of address 0, or of the tag: the
+// sum wraps around at bit 56.
+TEST_F(Arm64HeavyMemoryDifferentialFuzz, IndexedAddressWrapsAround) {
+  // Below 2^31, so that a 32-bit index gets there from a negative base.
+  void* page =
+      mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+  ASSERT_NE(page, MAP_FAILED);
+  const uint64_t addr = ToGuestAddr(page) + 128;
+  auto* data = static_cast<uint64_t*>(page) + 16;
+  *data = 0x1122'3344'5566'7788ULL;
+  constexpr uint32_t kUxtw = 0b010, kLsl = 0b011, kSxtw = 0b110;
+  struct Case {
+    uint32_t option;
+    uint64_t index;
+  };
+  const Case cases[] = {{kUxtw, 0xffff'ffffULL},
+                        {kUxtw, 0xabcd'0123'ffff'fff0ULL},
+                        {kUxtw, 0x8000'0000ULL},
+                        {kSxtw, 0x7fff'ffffULL},
+                        {kSxtw, 0x8000'0000ULL},
+                        {kSxtw, 0xabcd'0123'ffff'fff0ULL},
+                        {kLsl, 0x00ff'ffff'ffff'fff0ULL},
+                        {kLsl, 0x1234'5678'9abc'def0ULL}};
+  for (const auto& c : cases) {
+    for (int shift : {0, 3}) {
+      for (uint64_t tag : {uint64_t{0}, uint64_t{0xab} << 56, uint64_t{0xff} << 56}) {
+        const uint64_t index = c.option == kUxtw   ? static_cast<uint32_t>(c.index)
+                               : c.option == kSxtw ? static_cast<int64_t>(static_cast<int32_t>(c.index))
+                                                   : c.index;
+        // LDR X0, [X1, X2, option #shift]; STR X3, [X1, X2, option #shift]
+        const uint32_t code[] = {EncLoadStoreReg(0b11, 0b01, 2, c.option, shift != 0, 1, 0),
+                                 EncLoadStoreReg(0b11, 0b00, 2, c.option, shift != 0, 1, 3)};
+        SeedScratch();
+        InitState in = RandomInit();
+        tagged_ = true;
+        in.x[1] = (addr - (index << shift)) ^ tag;
+        in.x[2] = c.index;
+        in.x[3] = *data;
+        std::string desc;
+        EXPECT_EQ(RunDifferential(code, 2, in, &desc), kMatch) << desc;
+        EXPECT_EQ(state_.cpu.x[0], in.x[3]);
+      }
+    }
+  }
+  munmap(page, 4096);
 }
 
 }  // namespace

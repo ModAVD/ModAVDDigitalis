@@ -62,6 +62,7 @@ class RegLifetimeCounter {
   RegLifetimeCounter(MachineIR* machine_ir)
       : machine_ir_(machine_ir),
         lifetime_map_(machine_ir->NumVReg(), machine_ir->arena()),
+        mapped_vregs_(machine_ir->arena()),
         lifetime_counts_(machine_ir->arena()) {}
 
   void AddLiveInLifetime(const MachineReg& reg, RegType reg_type);
@@ -82,11 +83,15 @@ class RegLifetimeCounter {
   const RegLifetimeCounts& GetCounts() const { return lifetime_counts_; }
 
  private:
+  void AddLifetime(MachineReg reg, const RegLifetime& lifetime);
   void CountRegLifetimeMap(MachineBasicBlock* bb);
   void CountRegLifetimes(MachineBasicBlock* bb);
 
   MachineIR* machine_ir_;
   RegLifetimeMap lifetime_map_;
+  // Indices of all vregs with a value in lifetime_map_. A basic block uses few
+  // of the region's vregs: only look at and reset these.
+  ArenaVector<uint32_t> mapped_vregs_;
   RegLifetimeCounts lifetime_counts_;
 };
 

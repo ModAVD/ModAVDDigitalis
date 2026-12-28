@@ -185,13 +185,14 @@ int CountingExecRegionFactory::create_count = 0;
 // call ResetExecRegion() to obtain a fresh private region.
 TEST(CodePool, ForkResetsExecRegion) {
   CountingExecRegionFactory::create_count = 0;
-  CodePool<CountingExecRegionFactory> code_pool;  // Create() #1 at construction.
-  ASSERT_EQ(CountingExecRegionFactory::create_count, 1);
+  CodePool<CountingExecRegionFactory> code_pool;
+  ASSERT_EQ(CountingExecRegionFactory::create_count, 0);
 
-  // Parent translates once; the region has space, so no reset.
+  // Parent translates twice; the region has space, so there is one Create().
   MachineCode parent_code;
   constexpr std::string_view kParent = "aaaa";
   parent_code.AddSequence(kParent.data(), kParent.size());
+  (void)code_pool.Add(&parent_code);
   (void)code_pool.Add(&parent_code);
   ASSERT_EQ(CountingExecRegionFactory::create_count, 1);
 

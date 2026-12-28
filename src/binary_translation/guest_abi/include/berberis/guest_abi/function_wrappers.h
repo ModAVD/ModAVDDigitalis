@@ -32,6 +32,15 @@
 #include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+// Vulkan's public VK_DEFINE_NON_DISPATCHABLE_HANDLE uses these exact
+// opaque struct tags on LP64. Forward declarations avoid a Vulkan header
+// dependency for the generic ABI layer.
+struct VkDescriptorSet_T;
+struct VkBuffer_T;
+struct VkFence_T;
+#endif
+
 namespace berberis {
 
 extern JNIEnv* ToHostJNIEnv(GuestType<JNIEnv*> guest_jni_env);
@@ -97,11 +106,119 @@ template <typename Arg,
           GuestAbi::CallingConventionsVariant kCallingConventionsVariant = GuestAbi::kDefaultAbi>
 inline constexpr auto GetGuestResult = GetGuestResultClass<Arg, kCallingConventionsVariant>{};
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+namespace detail {
+
+// The typed ordinary marshaller forwards const VkDescriptorSet* and
+// const VkBuffer* as the outer pointer without a conversion. Both ARM64
+// and x86-64 are LP64, where their immutable handle-array elements are
+// eight-byte opaque handles. Admit only these exact two types for the
+// measured seven/eight-argument path, not arbitrary nested pointers.
+template <typename T>
+constexpr bool IsImmutableVulkanHandleArray() {
+  if constexpr (std::is_pointer_v<T>) {
+    using Element = std::remove_pointer_t<T>;
+    if constexpr (std::is_const_v<Element> && std::is_pointer_v<std::remove_cv_t<Element>>) {
+      using Handle = std::remove_cv_t<Element>;
+      using Tag = std::remove_pointer_t<Handle>;
+      return std::is_same_v<Tag, ::VkDescriptorSet_T> || std::is_same_v<Tag, ::VkBuffer_T>;
+    }
+  }
+  return false;
+}
+
+template <typename T, bool kAllowVulkanHandleArray = false>
+constexpr unsigned DirectVoidArgumentWidth() {
+  if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) {
+    return sizeof(T) == 4 || sizeof(T) == 8 ? sizeof(T) : 0;
+  } else if constexpr (std::is_pointer_v<T>) {
+    using Pointee = std::remove_cv_t<std::remove_pointer_t<T>>;
+    // Callback/JNI pointers use distinct marshalling and must not reach the fast
+    // path. Arbitrary nested pointers retain the ordinary typed marshaller.
+    if constexpr (sizeof(T) == 8 &&
+                  ((!std::is_function_v<Pointee> && !std::is_pointer_v<Pointee> &&
+                    !std::is_same_v<Pointee, JNIEnv>) ||
+                   (kAllowVulkanHandleArray && IsImmutableVulkanHandleArray<T>()))) {
+      return 8;
+    }
+  }
+  return 0;
+}
+
+template <typename Res, typename... Args>
+constexpr DirectVoidCallSpec GetDirectVoidCallSpec() {
+#if defined(__clang__)
+#if __has_feature(cfi_icall) || __has_feature(kcfi) || __has_feature(undefined_behavior_sanitizer)
+  // The direct machine-code call cannot reproduce compiler CFI checks.
+  return {};
+#endif
+#endif
+  constexpr bool kStackArgs = sizeof...(Args) > 6;
+  if constexpr (std::is_same_v<Res, void> && sizeof...(Args) <= 8 &&
+                ((DirectVoidArgumentWidth<Args, kStackArgs>() != 0) && ...)) {
+    unsigned mask = 0;
+    [[maybe_unused]] unsigned index = 0;
+    ((mask |= unsigned(DirectVoidArgumentWidth<Args, kStackArgs>() == 8) << index++), ...);
+    return {static_cast<uint8_t>(sizeof...(Args)), static_cast<uint8_t>(mask)};
+  }
+  return {};
+}
+
+// VkFence and VkDescriptorSet are eight-byte opaque handles on both LP64
+// ABIs. Only read-only arrays (fence operations and FreeDescriptorSets)
+// qualify here;
+// arbitrary nested pointers, mutable handle arrays and callbacks stay with
+// the normal typed marshaller.
+template <typename T>
+constexpr unsigned DirectReturn32ArgumentWidth() {
+  if constexpr (std::is_same_v<T, ::VkFence_T* const*> ||
+                std::is_same_v<T, ::VkDescriptorSet_T* const*>) {
+    return 8;
+  }
+  return DirectVoidArgumentWidth<T>();
+}
+
+template <typename Res, typename... Args>
+constexpr DirectReturn32CallSpec GetDirectReturn32CallSpec() {
+#if defined(__clang__)
+#if __has_feature(cfi_icall) || __has_feature(kcfi) || __has_feature(undefined_behavior_sanitizer)
+  return {};
+#endif
+#endif
+  if constexpr (std::is_integral_v<Res> || std::is_enum_v<Res>) {
+    if constexpr (sizeof(Res) == 4 && sizeof...(Args) > 0 && sizeof...(Args) <= 8 &&
+                  ((DirectReturn32ArgumentWidth<Args>() != 0) && ...)) {
+      unsigned mask = 0;
+      [[maybe_unused]] unsigned index = 0;
+      ((mask |= unsigned(DirectReturn32ArgumentWidth<Args>() == 8) << index++), ...);
+      return {static_cast<uint8_t>(sizeof...(Args)), static_cast<uint8_t>(mask)};
+    }
+  }
+  return {};
+}
+
+}  // namespace detail
+#endif
+
 template <typename Res,
           typename... Args,
           GuestAbi::CallingConventionsVariant kCallingConventionsVariant>
 class TrampolineFuncGenerator<Res(Args...), kCallingConventionsVariant> {
  public:
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  static constexpr DirectVoidCallSpec GetDirectSpec() {
+    if constexpr (kCallingConventionsVariant == GuestAbi::kAapcs64) {
+      return detail::GetDirectVoidCallSpec<Res, Args...>();
+    }
+    return {};
+  }
+  static constexpr DirectReturn32CallSpec GetDirectReturn32Spec() {
+    if constexpr (kCallingConventionsVariant == GuestAbi::kAapcs64) {
+      return detail::GetDirectReturn32CallSpec<Res, Args...>();
+    }
+    return {};
+  }
+#endif
   static void Func(HostCode callee, ThreadState* state) {
     using Func = Res (*)(Args...);
     auto func = reinterpret_cast<Func>(const_cast<void*>(callee));
@@ -134,8 +251,14 @@ class TrampolineFuncGenerator<Res (*)(Args...), kCallingConventionsVariant>
 // Syntax sugar.
 template <typename Func,
           GuestAbi::CallingConventionsVariant kCallingConventionsVariant = GuestAbi::kDefaultAbi>
-constexpr TrampolineFunc GetTrampolineFunc() {
+constexpr auto GetTrampolineFunc() {
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  using Generator = TrampolineFuncGenerator<Func, kCallingConventionsVariant>;
+  return TypedTrampolineBinding{
+      Generator::Func, Generator::GetDirectSpec(), Generator::GetDirectReturn32Spec()};
+#else
   return TrampolineFuncGenerator<Func, kCallingConventionsVariant>::Func;
+#endif
 }
 
 template <GuestAbi::CallingConventionsVariant kCallingConventionsVariant = GuestAbi::kDefaultAbi,

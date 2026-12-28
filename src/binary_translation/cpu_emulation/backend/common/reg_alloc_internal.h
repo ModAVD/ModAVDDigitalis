@@ -30,11 +30,16 @@ namespace berberis {
 // Lifetimes themselves are owned by lifetime list populated by lifetime
 // analysis. Use list of pointers to track lifetimes currently allocated
 // to particular hard register.
-using VRegLifetimePtrList = ArenaList<VRegLifetime*>;
+struct ActiveVRegLifetime {
+  VRegLifetime* lifetime;
+  // Ranges before this one ended before all lifetimes still to allocate begin.
+  VRegLiveRangeList::iterator first_active_range;
+};
+using ActiveVRegLifetimeList = ArenaList<ActiveVRegLifetime>;
 
 // How to spill one virtual register.
 struct VRegLifetimeSpill {
-  VRegLifetimePtrList::iterator lifetime;
+  ActiveVRegLifetimeList::iterator lifetime;
   SplitPos realloc_pos;
   SplitKind split_kind;
 };
@@ -74,7 +79,7 @@ class HardRegAllocation {
   // Arena for allocations.
   Arena* arena_;
   // Lifetimes currently allocated to this hard register.
-  VRegLifetimePtrList lifetimes_;
+  ActiveVRegLifetimeList lifetimes_;
 
   // Lifetimes ending before this point are erased from the list.
   int active_lifetimes_begin_;
@@ -118,6 +123,13 @@ class VRegLifetimeAllocator {
 
   ArenaVector<HardRegAllocation> allocations_;
 };
+
+// If there are enough registers, allocates them just as VRegLifetimeAllocator does, only faster.
+// Otherwise returns false and leaves machine IR as is.
+bool AllocRegsWithoutSpills(MachineIR* machine_ir);
+
+// The general case.
+void AllocRegsWithSpills(MachineIR* machine_ir);
 
 }  // namespace berberis
 

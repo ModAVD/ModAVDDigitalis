@@ -53,6 +53,7 @@ void RunGuestCall(GuestAddr pc, GuestArgumentBuffer* buf) {
   }
 
   ExecuteGuestCall(state);
+  FencePendingStlr(state);
 
   if (kInstrumentWrappers) {
     OnWrappedGuestReturn(state, pc);

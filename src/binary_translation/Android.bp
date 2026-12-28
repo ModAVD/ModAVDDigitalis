@@ -437,15 +437,18 @@ cc_test_host {
             whole_static_libs: [
                 "libberberis_tests_main",
                 "libberberis_backend_arm64_to_x86_64_unit_tests",
+                "libberberis_code_gen_lib_arm64_unit_tests",
                 "libberberis_heavy_optimizer_arm64_unit_tests",
                 "libberberis_lite_translator_arm64_to_x86_64",
                 "libberberis_lite_translator_arm64_to_x86_64_unit_tests",
                 "libberberis_kernel_api_arm64_unit_tests",
                 "libberberis_guest_os_primitives_arm64_unit_tests",
                 "libberberis_digitalis_extra_proxy_arm64_unit_tests",
+                "libberberis_proxy_libc_arm64_unit_tests",
                 "libberberis_decoder_arm64_unit_tests",
                 "libberberis_interpreter_arm64_unit_tests",
                 "libberberis_runtime_arm64_unit_tests",
+                "libberberis_runtime_primitives_arm64_unit_tests",
                 // Guest-ABI argument marshalling and trampoline generation:
                 // the riscv64 twin has always been in its host suite, the
                 // arm64 one was defined but linked into nothing, so these

@@ -23,6 +23,8 @@ namespace berberis::x86_64 {
 
 void RemoveNopCopyAndMovq(MachineIR* machine_ir);
 void RemoveDeadCode(MachineIR* machine_ir);
+// Puts a new block with only a branch on `edge`, in_edges()[in_edge_index] of its destination.
+void InsertNodeOnEdge(MachineIR* ir, MachineEdge* edge, int in_edge_index);
 void RemoveCriticalEdges(MachineIR* machine_ir);
 void RemoveRedundantPut(MachineIR* ir);
 void RemoveForwarderBlocks(MachineIR* machine_ir);

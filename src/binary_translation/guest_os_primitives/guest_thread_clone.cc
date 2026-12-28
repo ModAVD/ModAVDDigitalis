@@ -14,21 +14,26 @@
  * limitations under the License.
  */
 
+#include <linux/futex.h>
 #include <linux/unistd.h>
 #include <sched.h>
 #include <semaphore.h>
+#include <sys/mman.h>
 // region digitalis
 #if defined(__GLIBC__)
 #include <pthread.h>
+#endif
 #include <sys/syscall.h>
 #include <unistd.h>
-#endif
 // endregion
 
+#include <atomic>
 #include <cstring>  // strerror
 
 #include "berberis/base/checks.h"
+#include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
+#include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"  // ResetCurrentGuestThreadAfterFork
@@ -37,9 +42,16 @@
 #include "berberis/guest_state/guest_state_opaque.h"
 #include "berberis/runtime/execute_guest.h"
 #include "berberis/runtime_library/runtime_library.h"
+#include "berberis/runtime_primitives/code_pool.h"
+// region digitalis
+#include "berberis/runtime_primitives/guest_function_wrapper_impl.h"
+#include "berberis/runtime_primitives/optimizer_thread.h"
+// endregion
+#include "berberis/runtime_primitives/translation_cache.h"
 
 #include "guest_signal_action.h"
 #include "guest_thread_manager_impl.h"
+#include "guest_thread_map.h"
 #include "scoped_signal_blocker.h"
 
 namespace berberis {
@@ -98,6 +110,109 @@ void SemPostOrDie(sem_t* sem) {
   // Bionic ignores the error code returned from FUTEX_WAKE. So, it never returns EINVAL.
   LOG_ALWAYS_FATAL_IF(error != 0, "sem_post returned error=%s", strerror(errno));
 #endif  // defined(__GLIBC__)
+}
+
+}  // namespace
+
+void LockGuestRuntimeForFork(ForkFileLocks files) {
+  files.lock();
+  OptimizerThread::GetInstance()->PauseForFork();
+  GuestMapShadow::GetInstance()->LockForFork();
+  LockSignalActionsForFork();
+  TranslationCache::GetInstance()->LockForFork();
+  // Insert installs code while holding the wrapper cache lock.
+  GuestFunctionWrapperMutexForFork().lock();
+  LockAllCodePoolsForFork();
+  // A signal can look up its thread while any of the other locks is held.
+  GuestThreadMap::GetInstance()->LockForFork();
+}
+
+void UnlockGuestRuntimeAfterFork(ForkFileLocks files, bool in_child) {
+  GuestThreadMap::GetInstance()->UnlockAfterFork();
+  UnlockAllCodePoolsAfterFork();
+  GuestFunctionWrapperMutexForFork().unlock();
+  TranslationCache::GetInstance()->UnlockAfterFork(in_child);
+  UnlockSignalActionsAfterFork();
+  GuestMapShadow::GetInstance()->UnlockAfterFork();
+  if (!in_child) {
+    OptimizerThread::GetInstance()->ResumeAfterFork();
+  }
+  files.unlock();
+}
+
+namespace {
+
+// CLONE_VFORK suspends the caller until exec or exit, but the child can depend
+// on other threads of the parent making progress. Have a helper hold the locks
+// just until the kernel has copied the address space. Keep the actual clone on
+// the calling thread, with all the guest's flags and tid pointers intact.
+long CloneWithVfork(int flags, GuestAddr parent_tid, GuestAddr child_tid, ForkFileLocks files) {
+  // This can itself be a raw fork child. pthread_create may wait forever
+  // for a libc lock inherited from a thread that no longer exists. The helper
+  // inherits our blocked signals and never runs guest code on the shared TLS.
+  constexpr size_t kStackSize = 64 * 1024;
+  size_t size = 2 * getpagesize() + kStackSize;
+  auto* base = static_cast<char*>(
+      mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+  if (base == MAP_FAILED) {
+    return -1;
+  }
+  if (mprotect(base + getpagesize(), getpagesize(), PROT_NONE) != 0) {
+    ScopedErrno scoped_errno;
+    munmap(base, size);
+    return -1;
+  }
+  auto* copied = reinterpret_cast<sem_t*>(base);
+  struct Handshake {
+    ForkFileLocks files;
+    sem_t* copied;
+    sem_t locked;
+  } sync{files, copied, {}};
+  CHECK_EQ(0, sem_init(copied, /* pshared= */ 1, 0));
+  CHECK_EQ(0, sem_init(&sync.locked, 0, 0));
+  int tid = 0;
+  BeginHostTlsSharing();
+  int helper = clone(
+      [](void* arg) {
+        auto& sync = *static_cast<Handshake*>(arg);
+        LockGuestRuntimeForFork(sync.files);
+        SemPostOrDie(&sync.locked);
+        CHECK_EQ(0, sem_wait(sync.copied));
+        UnlockGuestRuntimeAfterFork(sync.files, /* in_child= */ false);
+        return 0;
+      },
+      base + size,
+      CLONE_VM | CLONE_THREAD | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_SYSVSEM |
+          CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID,
+      &sync,
+      &tid,
+      nullptr,
+      &tid);
+  int error = errno;
+  long pid = -1;
+  if (helper != -1) {
+    CHECK_EQ(0, sem_wait(&sync.locked));
+    pid = CloneSyscall(flags, 0, parent_tid, 0, child_tid);
+    error = errno;
+    // The parent also posts on failure or if the child died before it could post.
+    SemPostOrDie(copied);
+    if (pid == 0) {
+      UnlockGuestRuntimeAfterFork(files, /* in_child= */ true);
+    } else {
+      // Only the kernel's exit notification makes it safe to unmap the stack.
+      while (int value = std::atomic_ref(tid).load()) {
+        syscall(SYS_futex, &tid, FUTEX_WAIT, value, nullptr, nullptr, 0);
+      }
+    }
+  }
+  EndHostTlsSharing();
+  if (pid != 0) {
+    sem_destroy(copied);
+    sem_destroy(&sync.locked);
+  }
+  munmap(base, size);
+  errno = error;
+  return pid;
 }
 
 int RunClonedGuestThread(void* arg) {
@@ -164,7 +279,8 @@ pid_t CloneGuestThread(GuestThread* thread,
                        GuestAddr guest_stack_top,
                        GuestAddr parent_tid,
                        GuestAddr new_tls,
-                       GuestAddr child_tid) {
+                       GuestAddr child_tid,
+                       ForkFileLocks files) {
   ThreadState& thread_state = *thread->state();
   if (!(flags & CLONE_VM)) {
     // Memory is *not* shared with the child.
@@ -172,7 +288,20 @@ pid_t CloneGuestThread(GuestThread* thread,
     // The child gets a copy of guest thread object.
     // ATTENTION: Do not set new tls for the host - tls might be incompatible.
     // TODO(b/280551726): Consider forcing new host tls to 0.
-    long pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
+    // region digitalis
+    // Guest signal handlers run right away here. They must not wait for the locks below, and not
+    // run in the child before it has its own thread table and code pools.
+    ScopedSignalBlocker signal_blocker;
+    long pid;
+    if (flags & CLONE_VFORK) {
+      pid = CloneWithVfork(flags & ~CLONE_SETTLS, parent_tid, child_tid, files);
+    } else {
+      LockGuestRuntimeForFork(files);
+      pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
+      ScopedErrno scoped_errno;
+      UnlockGuestRuntimeAfterFork(files, /* in_child= */ pid == 0);
+    }
+    // endregion
     if (pid == 0) {
       // Child, reset thread table.
       ResetCurrentGuestThreadAfterFork(thread);
@@ -259,14 +388,32 @@ pid_t CloneGuestThread(GuestThread* thread,
       pid = error == 0 ? 0 : -1;
     } else
 #endif
+    {
+      // A separate process sharing this address space can outlive the owner
+      // of the optimizer. Even with vfork, another thread can exit_group.
+      const bool separate_process = !(flags & CLONE_THREAD);
+      auto* optimizer = OptimizerThread::GetInstance();
+      if (separate_process) {
+        optimizer->BeginSharedClone();
+      }
+      BeginHostTlsSharing();
+      pid = clone(RunClonedGuestThread,
+                  info.thread->GetHostStackTop(),
+                  flags & ~CLONE_SETTLS,
+                  &info,
+                  parent_tid,
+                  nullptr,
+                  child_tid);
+      // With CLONE_VFORK the kernel resumes the parent once the child has exited or called exec.
+      if (pid == -1 || (flags & CLONE_VFORK)) {
+        EndHostTlsSharing();
+      }
+      if (separate_process) {
+        ScopedErrno scoped_errno;
+        optimizer->EndSharedClone(/* still_shared= */ pid != -1 && !(flags & CLONE_VFORK));
+      }
+    }
     // endregion
-    pid = clone(RunClonedGuestThread,
-                info.thread->GetHostStackTop(),
-                flags & ~CLONE_SETTLS,
-                &info,
-                parent_tid,
-                nullptr,
-                child_tid);
     if (pid != -1) {
       CHECK_EQ(0, sem_wait(&info.sem));  // Wait with blocked signals to avoid EINTR.
     }

@@ -16,7 +16,22 @@
 
 #include "gtest/gtest.h"
 
+#include <cstdlib>
+#include <string>
+
+#include "berberis/base/config_globals.h"
 #include "berberis/runtime/berberis.h"
+
+// Validate all MachineIR, on top of the flags configured for this run. Static
+// initializers read the flags already, so this has to run before them.
+__attribute__((constructor(101))) static void EnableIrCheck() {
+  berberis::ConfigStr configured("BERBERIS_FLAGS", "ro.berberis.flags");
+  std::string flags = "enable-ir-check";
+  if (configured.get()) {
+    flags = std::string(configured.get()) + "," + flags;
+  }
+  setenv("BERBERIS_FLAGS", flags.c_str(), 1);
+}
 
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);

@@ -31,19 +31,19 @@ GuestThreadMap* GuestThreadMap::GetInstance() {
 }
 
 void GuestThreadMap::ResetThreadTable(pid_t tid, GuestThread* thread) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<SignalSafeMutex> lock(mutex_);
   map_.clear();
   map_[tid] = thread;
 }
 
 void GuestThreadMap::InsertThread(pid_t tid, GuestThread* thread) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<SignalSafeMutex> lock(mutex_);
   auto result = map_.insert({tid, thread});
   CHECK(result.second);
 }
 
 GuestThread* GuestThreadMap::RemoveThread(pid_t tid) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<SignalSafeMutex> lock(mutex_);
   auto it = map_.find(tid);
   CHECK(it != map_.end());
   GuestThread* thread = it->second;
@@ -52,7 +52,7 @@ GuestThread* GuestThreadMap::RemoveThread(pid_t tid) {
 }
 
 GuestThread* GuestThreadMap::FindThread(pid_t tid) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<SignalSafeMutex> lock(mutex_);
   auto it = map_.find(tid);
   if (it == map_.end()) {
     return nullptr;

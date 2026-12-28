@@ -56,11 +56,14 @@
 
 #include "gtest/gtest.h"
 
+#include <xmmintrin.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -69,7 +72,10 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
 #include "berberis/interpreter/arm64/interpreter.h"
+#include "berberis/runtime_primitives/platform.h"
 #include "berberis/runtime_primitives/translation_cache.h"
+#include "berberis/test_utils/arm64_random_insns.h"
+#include "berberis/test_utils/arm64_wide_constants.h"
 #include "berberis/test_utils/scoped_exec_region.h"
 #include "berberis/test_utils/testing_run_generated_code.h"
 
@@ -1024,6 +1030,45 @@ TEST_F(Arm64HeavyDifferentialFuzz, W32AluDirtyUpperHalves) {
     }
   }
   EXPECT_GT(compared, kIters / 2) << "heavy accepted too few W-form ALU regions";
+}
+
+// 32-bit right shifts of a constant known at translation time (MOVZ/MOVK/MOVN, ADR) with a
+// nonzero upper half: folding them must not shift that half into the W result.
+TEST_F(Arm64HeavyDifferentialFuzz, W32ShiftOfKnown64BitConstant) {
+  const std::vector<uint32_t> kRegions[] = {
+      // movz x0, #0x1234, lsl #32; movk x0, #0x6789, lsl #16; then
+      {0xd2c24680U, 0xf2acf120U, 0x53047c01U},               // lsr w1, w0, #4
+      {0xd2c24680U, 0xf2acf120U, 0x0b401082U},               // add w2, w4, w0, lsr #4
+      {0xd2c24680U, 0xf2acf120U, 0x2b403483U},               // adds w3, w4, w0, lsr #13
+      {0xd2c24680U, 0xf2acf120U, 0x5280008aU, 0x1aca240bU},  // mov w10, #4; lsr w11, w0, w10
+      {0x92800006U, 0x53017cc7U},                            // movn x6, #0; lsr w7, w6, #1
+      // adrp x8, .; add x8, x8, #0x123; lsr w9, w8, #4; eor w9, w9, w8, lsr #9
+      {0x90000008U, 0x91048d08U, 0x53047d09U, 0x4a482529U},
+  };
+  Seed(0x5EEDC057ULL);
+  for (const auto& region : kRegions) {
+    InitState in = RandomInit();
+    std::string desc;
+    EXPECT_EQ(RunDifferential(region.data(), region.size(), in, /*compare_fpsr=*/false, &desc),
+              kMatch)
+        << desc;
+  }
+}
+
+// Every kind of 32-bit operation on such constants.
+TEST_F(Arm64HeavyDifferentialFuzz, W32OpsOnKnown64BitConstants) {
+  Seed(0xC0457A47ULL);
+  const int kIters = 10000 * FuzzScale();
+  int compared = 0;
+  for (int iter = 0; iter < kIters; iter++) {
+    const std::vector<uint32_t> code = GenWideConstantRegion([this] { return Rnd(); });
+    std::string desc;
+    const Result result =
+        RunDifferential(code.data(), code.size(), RandomInit(), /*compare_fpsr=*/false, &desc);
+    ASSERT_NE(result, kDiverge) << desc;
+    compared += result == kMatch;
+  }
+  EXPECT_GT(compared, kIters * 9 / 10);
 }
 
 // Single-instruction AdvSIMD three-same integer, rd aliasing rn/rm sampled.
@@ -2191,33 +2236,33 @@ TEST_F(Arm64HeavyDifferentialFuzz, VectorRegReadAtTwoWidths) {
 
 }  // namespace
 
-// FRECPS / FRSQRTS (vector) against the interpreter.
+// FRECPS / FRSQRTS (vector and scalar) against the interpreter.
 //
 // These two carry architectural special cases that the generic corpora cannot
 // reach, because they only appear for particular VALUES rather than particular
 // encodings: a lane whose product is 0*inf must saturate to 2.0 (FRECPS) or 1.5
 // (FRSQRTS) instead of propagating the NaN the multiply produces, while a lane
-// with a NaN INPUT must become the default qNaN. Distinguishing the two is the
-// whole reason the lowering carries two cmpunord masks, so the corpus seeds
+// with a NaN INPUT must become the default qNaN. The lowering tells the two
+// apart out of line, so the corpus seeds
 // lanes from a pool of specials (zeros, infinities, NaNs, denormals) often
 // enough that both paths are hit, and mixes in random bits for the normal path.
 //
 // FP three-same is excluded from the generic NeonThreeSame generators, so
 // without this the heavy lowering would have no differential coverage at all.
-TEST_F(Arm64HeavyDifferentialFuzz, FrecpsFrsqrtsVector) {
+TEST_F(Arm64HeavyDifferentialFuzz, FrecpsFrsqrts) {
   Seed(0xF2EC95A5ULL);
   const int kIters = 4000 * FuzzScale();
 
-  // (bit23:22, is_double) for FRECPS.4S/.2D and FRSQRTS.4S/.2D.
+  // (bit23:22, is_double) for FRECPS S/D and FRSQRTS S/D.
   struct Form {
     uint32_t szbits;
     bool is_double;
   };
   static const Form kForms[] = {
-      {0b00, false},  // FRECPS  .2S/.4S
-      {0b01, true},   // FRECPS  .2D
-      {0b10, false},  // FRSQRTS .2S/.4S
-      {0b11, true},   // FRSQRTS .2D
+      {0b00, false},  // FRECPS  S/.2S/.4S
+      {0b01, true},   // FRECPS  D/.2D
+      {0b10, false},  // FRSQRTS S/.2S/.4S
+      {0b11, true},   // FRSQRTS D/.2D
   };
   static const uint64_t kSpecialD[] = {
       0x0000000000000000ULL,  // +0.0
@@ -2241,11 +2286,12 @@ TEST_F(Arm64HeavyDifferentialFuzz, FrecpsFrsqrtsVector) {
     const Form& f = kForms[Rnd() % 4];
     // .1D (size=1, Q=0) is ARM-reserved.
     const bool q = f.is_double ? true : ((Rnd() & 1) != 0);
+    const bool scalar = (Rnd() % 3) == 0;
     const int rd = Rnd() % 32;
     const int rn = Rnd() % 32;
     const int rm = Rnd() % 32;
     uint32_t code[1] = {static_cast<uint32_t>(
-        0x0E20FC00u | (q ? (1u << 30) : 0u) | (f.szbits << 22) |
+        (scalar ? 0x5E20FC00u : 0x0E20FC00u | (q ? (1u << 30) : 0u)) | (f.szbits << 22) |
         (static_cast<uint32_t>(rm) << 16) | (static_cast<uint32_t>(rn) << 5) |
         static_cast<uint32_t>(rd))};
 
@@ -2280,7 +2326,7 @@ TEST_F(Arm64HeavyDifferentialFuzz, FrecpsFrsqrtsVector) {
       break;
     }
   }
-  fprintf(stderr, "FrecpsFrsqrtsVector: compared=%d/%d\n", compared, kIters);
+  fprintf(stderr, "FrecpsFrsqrts: compared=%d/%d\n", compared, kIters);
   EXPECT_GT(compared, 300) << "heavy accepted too few FRECPS/FRSQRTS encodings";
 }
 
@@ -2348,74 +2394,142 @@ TEST_F(Arm64HeavyDifferentialFuzz, BfcvtnVector) {
 }
 
 
-// SRSHL / SQRSHL (vector, .2S/.4S) against the interpreter.
-//
-// The shift operand is the SIGNED LOW BYTE of each Vm lane -- the upper 24 bits
-// are ignored -- so the corpus deliberately seeds shift lanes whose upper bits
-// are garbage. The boundary shifts are where the arms of the lowering meet:
-// +31/+32 (left shift into and past the sign bit; VPSLLVD zeroing must match
-// ARM), -31/-32/-33 (rounding right shift at and past the element width, where
-// the result collapses to 0) and -128 (the most negative byte). Saturation
-// lanes (INT32_MIN/INT32_MAX inputs with small left shifts) drive SQRSHL's
-// back-shift overflow detector.
-TEST_F(Arm64HeavyDifferentialFuzz, SrshlSqrshlVector32) {
+// Rounding, saturation and FPSR.QC of the vector shifts by register, every lane size. Only the
+// saturating shifts of 64-bit lanes and of scalars are left to the lite tier.
+TEST_F(Arm64HeavyDifferentialFuzz, ShiftByRegister) {
   Seed(0x5259A57BULL);
-  const int kIters = 4000 * FuzzScale();
-  static const int8_t kShifts[] = {0,  1,  2,  30,  31,  32,  33,  63, 127,
-                                   -1, -2, -30, -31, -32, -33, -64, -127, -128};
-  constexpr int kNumShifts = sizeof(kShifts) / sizeof(kShifts[0]);
-  static const uint32_t kValues[] = {
-      0x00000000u, 0x00000001u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu,
-      0x40000000u, 0xC0000000u, 0x00008000u, 0xAAAAAAAAu, 0x55555555u,
-  };
-  constexpr int kNumValues = sizeof(kValues) / sizeof(kValues[0]);
-
+  const int kIters = 6000 * FuzzScale();
   int compared = 0;
   for (int iter = 0; iter < kIters; iter++) {
-    const bool sat = (Rnd() & 1) != 0;  // SQRSHL vs SRSHL
-    const bool q = (Rnd() & 1) != 0;
-    const int rd = Rnd() % 32;
-    int rn = Rnd() % 32;
-    int rm = Rnd() % 32;
-    if (rm == rn) rm = (rm + 1) % 32;
-    // U=0, size=10; opcode 0b01010 (SRSHL) / 0b01011 (SQRSHL) at bits[15:11],
-    // bit10 set (three-same). Corpus ground truth: 0x4e6054c6 == srshl.
-    uint32_t code[1] = {static_cast<uint32_t>(
-        0x0EA05400u | (q ? (1u << 30) : 0u) | (sat ? (1u << 11) : 0u) |
-        (static_cast<uint32_t>(rm) << 16) | (static_cast<uint32_t>(rn) << 5) |
-        static_cast<uint32_t>(rd))};
-
+    uint32_t code[3];
+    for (uint32_t& insn : code) insn = GenShiftByRegister([this] { return Rnd(); });
     InitState in = RandomInit();
-    auto data_word = [&]() -> uint64_t {
-      return (Rnd() % 3) ? kValues[Rnd() % kNumValues] : (Rnd() & 0xffffffffULL);
-    };
-    auto shift_word = [&]() -> uint64_t {
-      // Boundary shift in the low byte; garbage in the upper 24 bits half the
-      // time, to prove only the low byte is honoured.
-      uint32_t sh = static_cast<uint8_t>(kShifts[Rnd() % kNumShifts]);
-      if (Rnd() & 1) sh |= (Rnd() & 0xffffff00u);
-      return sh;
-    };
-    in.v[rn] = (static_cast<unsigned __int128>(data_word() | (data_word() << 32)) << 64) |
-               (data_word() | (data_word() << 32));
-    in.v[rm] = (static_cast<unsigned __int128>(shift_word() | (shift_word() << 32)) << 64) |
-               (shift_word() | (shift_word() << 32));
-
+    FillShiftOperands([this] { return Rnd(); }, in.v);
     std::string desc;
-    // FPSR not compared: SQRSHL sets QC on saturation through a path whose
-    // emulation the tiers are allowed to differ on, as with the other classes.
-    Result r = RunDifferential(code, 1, in, /*compare_fpsr=*/false, &desc);
-    if (r == kDeclined) continue;
-    compared++;
-    if (r == kDiverge) {
-      ADD_FAILURE() << "iter " << iter << " " << desc;
-      break;
-    }
+    Result r = RunDifferential(code, 1 + Rnd() % 3, in, /*compare_fpsr=*/true, &desc);
+    ASSERT_NE(r, kDiverge) << "iter " << iter << " " << desc;
+    if (r == kMatch) compared++;
   }
-  fprintf(stderr, "SrshlSqrshlVector32: compared=%d/%d\n", compared, kIters);
-  EXPECT_GT(compared, 300) << "heavy accepted too few SRSHL/SQRSHL encodings";
+  if (host_platform::kHasAVX2) EXPECT_GT(compared, kIters / 2);
 }
 
+// Translated code sets FPSR.QC for 64-bit lanes only.
+TEST_F(Arm64HeavyDifferentialFuzz, SaturatingAddSub) {
+  Seed(0x5ADD5BULL);
+  const int kIters = 6000 * FuzzScale();
+  int compared = 0;
+  for (int iter = 0; iter < kIters; iter++) {
+    uint32_t code[3];
+    const bool only_64bit = iter % 2 == 0;
+    for (uint32_t& insn : code) {
+      insn = GenSaturatingAddSub([this] { return Rnd(); }, only_64bit);
+    }
+    InitState in = RandomInit();
+    FillShiftOperands([this] { return Rnd(); }, in.v);
+    std::string desc;
+    Result r = RunDifferential(code, 1 + Rnd() % 3, in, /*compare_fpsr=*/only_64bit, &desc);
+    ASSERT_NE(r, kDiverge) << "iter " << iter << " " << desc;
+    if (r == kMatch) compared++;
+  }
+  if (host_platform::kHasSSE4_2) EXPECT_EQ(compared, kIters);
+}
+
+// Minimum and maximum of all shapes, also under FPCR.FZ. The lanes that do not count hold
+// signalling NaNs, which must not raise the invalid flag. In half of the runs the operands are
+// already in host registers.
+TEST_F(Arm64HeavyDifferentialFuzz, FpMinMax) {
+  struct Form {
+    uint32_t insn;  // FMAX, FMAXP or FMAXV of V1 and V2
+    int lanes;
+    bool is_double;
+  };
+  static constexpr Form kForms[] = {
+      {0x1E224820, 1, false}, {0x1E624820, 1, true},                           // S, D
+      {0x0E22F420, 2, false}, {0x4E22F420, 4, false}, {0x4E62F420, 2, true},   // .2S, .4S, .2D
+      {0x2E22F420, 2, false}, {0x6E22F420, 4, false}, {0x6E62F420, 2, true},   // pairwise
+      {0x7E30F820, 2, false}, {0x7E70F820, 2, true},  {0x6E30F820, 4, false},  // to S, D, S
+  };
+  static constexpr uint32_t kSingles[] = {0, 1u << 31, 1, 0x80000001, 0x007fffff, 0x807fffff,
+                                          0x00800000, 0x3f800000, 0xc0200000, 0x7f800000,
+                                          0xff800000};
+  static constexpr uint64_t kDoubles[] = {0, 1ULL << 63, 1, 0x8000000000000001,
+                                          0x000fffffffffffff, 0x800fffffffffffff,
+                                          0x0010000000000000, 0x3ff0000000000000,
+                                          0xc004000000000000, 0x7ff0000000000000,
+                                          0xfff0000000000000};
+  Seed(0x3142A5ULL);
+  const int kIters = 20000 * FuzzScale();
+  for (int iter = 0; iter < kIters; iter++) {
+    const Form& form = kForms[Rnd() % std::size(kForms)];
+    uint32_t insn = form.insn | Rnd() % 3;  // Vd is V0, V1 or V2.
+    const bool is_min = Rnd() % 2, is_nm = Rnd() % 2;
+    if (form.lanes == 1) {
+      insn |= is_min << 12 | is_nm << 13;
+    } else {
+      insn = (insn | is_min << 23) ^ (is_nm ? 0x3000 : 0);
+    }
+    const uint32_t code[] = {0x4EA31C61, 0x4EA41C82, insn};  // V1 = V3, V2 = V4
+    const int first = Rnd() % 2 * 2;
+
+    InitState in = RandomInit();
+    for (int reg = 0; reg < 2; reg++) {
+      unsigned __int128 v = 0;
+      for (int lane = form.is_double ? 1 : 3; lane >= 0; lane--) {
+        const bool counts = lane < form.lanes;
+        if (form.is_double) {
+          v = v << 64 | (counts ? kDoubles[Rnd() % std::size(kDoubles)] : 0x7ff0000000000001);
+        } else {
+          v = v << 32 | (counts ? kSingles[Rnd() % std::size(kSingles)] : 0x7f800001);
+        }
+      }
+      in.v[1 + reg] = in.v[3 + reg] = v;
+    }
+    const uint32_t fpcr = Rnd() % 2 << 24;  // FZ
+    const unsigned saved = _mm_getcsr();
+    state_.cpu.cached_fpcr = fpcr;
+    _mm_setcsr(HostMxcsrWithGuestFpcr(_MM_MASK_MASK, fpcr));
+    std::string desc;
+    Result r = RunDifferential(code + first, 3 - first, in, /*compare_fpsr=*/false, &desc);
+    const unsigned invalid = _mm_getcsr() & _MM_EXCEPT_INVALID;
+    _mm_setcsr(saved);
+    ASSERT_EQ(r, kMatch) << "iter " << iter << " fpcr " << fpcr << " " << desc;
+    ASSERT_EQ(invalid, 0u) << RegionStr(code + first, 3 - first);
+  }
+}
+
+// SHA3 and the SHA-512 schedule, sources overwritten by results.
+TEST_F(Arm64HeavyDifferentialFuzz, Sha3AndSha512) {
+  Seed(0x5AA3512ULL);
+  const int kIters = 6000 * FuzzScale();
+  int compared = 0;
+  for (int iter = 0; iter < kIters; iter++) {
+    uint32_t code[3];
+    for (uint32_t& insn : code) insn = GenSha3OrSha512([this] { return Rnd(); });
+    InitState in = RandomInit();
+    std::string desc;
+    Result r = RunDifferential(code, 1 + Rnd() % 3, in, /*compare_fpsr=*/true, &desc);
+    ASSERT_NE(r, kDiverge) << "iter " << iter << " " << desc;
+    if (r == kMatch) compared++;
+  }
+  EXPECT_EQ(compared, kIters);
+}
+
+// Multiplies with and without an accumulator, and SUBP with SP and flags.
+TEST_F(Arm64HeavyDifferentialFuzz, MultiplyAndSubp) {
+  Seed(0x3AD5B9ULL);
+  const int kIters = 6000 * FuzzScale();
+  int compared = 0;
+  for (int iter = 0; iter < kIters; iter++) {
+    uint32_t code[3];
+    for (uint32_t& insn : code) insn = GenMultiplyOrSubp([this] { return Rnd(); });
+    InitState in = RandomInit();
+    std::string desc;
+    Result r = RunDifferential(code, 1 + Rnd() % 3, in, /*compare_fpsr=*/false, &desc);
+    ASSERT_NE(r, kDiverge) << "iter " << iter << " " << desc;
+    if (r == kMatch) compared++;
+  }
+  EXPECT_EQ(compared, kIters);
+}
 
 // SSHL / USHL (vector, .2S/.4S/.2D) against the interpreter.
 //
@@ -2576,6 +2690,39 @@ TEST_F(Arm64HeavyDifferentialFuzz, DupScalarExhaustive) {
   }
   fprintf(stderr, "DupScalarExhaustive: compared=%d\n", compared);
   EXPECT_GT(compared, 1000) << "heavy accepted too few DUP-scalar encodings";
+}
+
+// EXT (vector): every index, with two source registers and with one.
+TEST_F(Arm64HeavyDifferentialFuzz, ExtExhaustive) {
+  Seed(0xE87ULL);
+  for (const bool q : {false, true}) {
+    for (uint32_t index = 0; index < (q ? 16 : 8); index++) {
+      for (uint32_t rm = 1; rm <= 2; rm++) {
+        uint32_t code[1] = {0x2E000000u | (q ? (1u << 30) : 0u) | rm << 16 | index << 11 | 1u << 5};
+        std::string desc;
+        EXPECT_EQ(RunDifferential(code, 1, RandomInit(), /*compare_fpsr=*/true, &desc), kMatch)
+            << desc;
+      }
+    }
+  }
+}
+
+// MOVI, MVNI, FMOV, ORR and BIC (vector, immediate): every cmode, with the
+// immediates that expand to zeros, ones and neither.
+TEST_F(Arm64HeavyDifferentialFuzz, ModifiedImmediates) {
+  Seed(0x30711ULL);
+  int compared = 0;
+  for (uint32_t q_op_cmode = 0; q_op_cmode < 64; q_op_cmode++) {
+    for (uint32_t imm8 : {0x00u, 0xffu, 0x01u, 0x80u, 0x5au}) {
+      uint32_t code[1] = {0x0F000400u | (q_op_cmode >> 4) << 29 | (q_op_cmode & 15) << 12 |
+                          (imm8 >> 5) << 16 | (imm8 & 31) << 5 | 3u};
+      std::string desc;
+      Result r = RunDifferential(code, 1, RandomInit(), /*compare_fpsr=*/true, &desc);
+      EXPECT_NE(r, kDiverge) << desc;
+      compared += r == kMatch;
+    }
+  }
+  EXPECT_GT(compared, 250);
 }
 
 
@@ -2913,7 +3060,8 @@ TEST_F(Arm64HeavyDifferentialFuzz, FlagSettersAndConsumersRegion) {
       case 10: return sf31 | 0x1A800400U | (rm << 16) | (cond << 12) | (rn << 5) | rd;  // csinc
       case 11: return sf31 | 0x7A400000U | (rm << 16) | (cond << 12) | (rn << 5) | (Rnd() % 16);  // ccmp
       case 12: return sf31 | 0x1A000000U | (rm << 16) | (rn << 5) | rd;               // adc
-      case 13: return sf31 | 0x1AC02000U | (rm << 16) | (rn << 5) | rd;               // lslv (clobbers EFLAGS)
+      case 13:
+        return sf31 | 0x1AC02000U | (rm << 16) | (rn << 5) | rd;  // lslv
       default: {
         // B.cond forward, at most to the loop's decrement or the region end.
         int limit = in_loop ? n - 2 : n;
@@ -2941,7 +3089,9 @@ TEST_F(Arm64HeavyDifferentialFuzz, FlagSettersAndConsumersRegion) {
     InitState in = RandomInit();
     in.x[9] = 1 + Rnd() % 4;
     std::string desc;
-    Result r = RunDifferential(code, n, in, /*compare_fpsr=*/false, &desc);
+    // A branch to between a setter and its fused B.cond leaves the region.
+    Result r =
+        RunDifferential(code, n, in, /*compare_fpsr=*/false, &desc, /*interpret_after_exit=*/true);
     if (r == kDeclined) continue;
     compared++;
     if (r == kDiverge) {
@@ -2950,6 +3100,141 @@ TEST_F(Arm64HeavyDifferentialFuzz, FlagSettersAndConsumersRegion) {
     }
   }
   EXPECT_GT(compared, 1000) << "heavy accepted too few flag regions";
+}
+
+// Shifted and extended operands, bitfield moves with every field position and
+// width, and branches on every bit. Registers alias and have dirty upper halves.
+TEST_F(Arm64HeavyDifferentialFuzz, ShiftedOperandsAndBitfieldsRegion) {
+  Seed(0xB17F1E1D5C0FFEE1ULL);
+  const int kIters = 6000 * FuzzScale();
+  int compared = 0;
+  for (int iter = 0; iter < kIters; iter++) {
+    uint32_t code[8];
+    const int n = 2 + static_cast<int>(Rnd() % 7);
+    for (int i = 0; i < n; i++) {
+      const uint32_t rd = Rnd() % 6, rn = (Rnd() % 6) << 5, rm = (Rnd() % 6) << 16;
+      const uint32_t sf = Rnd() & 1, sf31 = sf << 31;
+      const uint32_t bits = sf ? 64 : 32;
+      const uint32_t amount = (Rnd() % 3 ? Rnd() % 5 : Rnd() % bits) << 10;
+      switch (Rnd() % 8) {
+        case 0:  // and, orr, eor, ands and their inverted forms
+        case 1:
+          code[i] = sf31 | 0x0A000000U | ((Rnd() % 4) << 29) | ((Rnd() % 4) << 22) |
+                    ((Rnd() & 1) << 21) | rm | amount | rn | rd;
+          break;
+        case 2:  // add, sub, adds, subs (shifted)
+        case 3:
+          code[i] = sf31 | 0x0B000000U | ((Rnd() % 4) << 29) | ((Rnd() % 3) << 22) | rm | amount |
+                    rn | rd;
+          break;
+        case 4:  // add, sub, adds, subs (extended)
+          code[i] = sf31 | 0x0B200000U | ((Rnd() % 4) << 29) | rm | ((Rnd() % 8) << 13) |
+                    ((Rnd() % 5) << 10) | rn | rd;
+          break;
+        case 5:
+        case 6: {  // sbfm, bfm, ubfm
+          // Fields of 32 bits have a lowering of their own.
+          const uint32_t immr = Rnd() % bits;
+          const uint32_t imms = sf && Rnd() % 4 == 0 ? (immr + 31) % 64 : Rnd() % bits;
+          code[i] = sf31 | 0x13000000U | ((Rnd() % 3) << 29) | (sf << 22) | (immr << 16) |
+                    (imms << 10) | rn | rd;
+          break;
+        }
+        default: {  // tbz, tbnz over the next instruction
+          const uint32_t bit = Rnd() % 64;
+          code[i] = i + 1 == n ? 0x0B000000U | rm | rn | rd
+                               : ((bit >> 5) << 31) | 0x36000000U | ((Rnd() & 1) << 24) |
+                                     ((bit & 31) << 19) | (2 << 5) | rd;
+          break;
+        }
+      }
+    }
+    InitState in = RandomInit();
+    std::string desc;
+    Result r =
+        RunDifferential(code, n, in, /*compare_fpsr=*/false, &desc, /*interpret_after_exit=*/true);
+    if (r == kDeclined) continue;
+    compared++;
+    if (r == kDiverge) {
+      ADD_FAILURE() << "iter " << iter << " " << desc;
+      break;
+    }
+  }
+  EXPECT_GT(compared, 3000);
+}
+
+// Variable shifts, bit and byte reversals and counts, with the RBIT, CLZ pair
+// that becomes one TZCNT. Zeros, small counts and dirty upper halves are common,
+// and the result often overwrites an input.
+TEST_F(Arm64HeavyDifferentialFuzz, ShiftsReversalsAndCountsRegion) {
+  Seed(0x5B17F11D0C0FFEE5ULL);
+  const int kIters = 4000 * FuzzScale();
+  int compared = 0;
+  for (int iter = 0; iter < kIters; iter++) {
+    uint32_t code[8];
+    int n = 0;
+    while (n < 7) {
+      const uint32_t rd = Rnd() % 6, rn = Rnd() % 6, rm = Rnd() % 6;
+      const uint32_t sf = (Rnd() & 1) << 31;
+      const uint32_t one_source = sf | 0x5AC00000U | (rn << 5) | rd;
+      uint32_t kind = Rnd() % 9;
+      if (kind >= 4 && kind <= 6 && !host_platform::kHasLZCNT) {
+        kind = 7;  // Heavy declines CLZ and CLS.
+      }
+      switch (kind) {
+        case 0:
+          code[n++] = one_source;
+          break;  // rbit
+        case 1:
+          code[n++] = one_source | (1 << 10);
+          break;  // rev16
+        case 2:
+          code[n++] = one_source | (2 << 10);
+          break;  // rev w, rev32 x
+        case 3:
+          code[n++] = one_source | (sf ? 3 << 10 : 2 << 10);
+          break;  // rev
+        case 4:
+          code[n++] = one_source | (4 << 10);
+          break;  // clz
+        case 5:
+          code[n++] = one_source | (5 << 10);
+          break;  // cls
+        case 6:
+          code[n++] = one_source;                                            // rbit
+          code[n++] = sf | 0x5AC01000U | (rd << 5) | (Rnd() % 2 ? rd : rm);  // clz
+          break;
+        default:  // lslv, lsrv, asrv, rorv
+          code[n++] = sf | 0x1AC02000U | ((Rnd() % 4) << 10) | (rm << 16) | (rn << 5) | rd;
+          break;
+      }
+    }
+    InitState in = RandomInit();
+    for (int i = 0; i < 6; i++) {
+      switch (Rnd() % 4) {
+        case 0:
+          in.x[i] = Rnd() % 130;
+          break;
+        case 1:
+          in.x[i] <<= 32;
+          break;
+        case 2:
+          in.x[i] = Rnd() % 2 ? 0 : ~uint64_t{0};
+          break;
+        default:
+          break;
+      }
+    }
+    std::string desc;
+    Result r = RunDifferential(code, n, in, /*compare_fpsr=*/false, &desc);
+    if (r == kDeclined) continue;
+    compared++;
+    if (r == kDiverge) {
+      ADD_FAILURE() << "iter " << iter << " " << desc;
+      break;
+    }
+  }
+  EXPECT_GT(compared, 1000);
 }
 
 // A setter, then a gap of instructions that leave the flags alone (SIMD, MOVZ,
@@ -3067,6 +3352,154 @@ TEST_F(Arm64HeavyDifferentialFuzz, JumpIntoFusedCondBranchGap) {
     if (r == kDiverge) ADD_FAILURE() << "iter " << iter << " " << desc;
   }
   EXPECT_GT(compared, 300) << "heavy declined the jump-into-gap regions";
+}
+
+// AESE+AESMC and AESD+AESIMC pairs become one AESENC or AESDEC. Every output byte is a sum of
+// terms that each depend on one input byte, so all values of every single byte cover the function.
+TEST_F(Arm64HeavyDifferentialFuzz, AesRoundEveryByte) {
+  if (!host_platform::kHasAES) GTEST_SKIP() << "Host has no AES-NI";
+  static const uint32_t kEncrypt[] = {0x4E284820u, 0x4E286800u};  // aese v0, v1; aesmc v0, v0
+  static const uint32_t kDecrypt[] = {0x4E285820u, 0x4E287800u};  // aesd v0, v1; aesimc v0, v0
+  Seed(0xAE5E4C0DEULL);
+  InitState in = RandomInit();
+  in.v[1] = 0;
+  for (int byte = 0; byte < 16; byte++) {
+    for (int value = 0; value < 256; value++) {
+      in.v[0] = static_cast<unsigned __int128>(value) << (byte * 8);
+      for (const uint32_t* code : {kEncrypt, kDecrypt}) {
+        std::string desc;
+        ASSERT_EQ(RunDifferential(code, 2, in, /*compare_fpsr=*/false, &desc), kMatch) << desc;
+      }
+    }
+  }
+}
+
+// Regions of AES, SHA-256 and SHA-1 rounds as compilers emit them, which the heavy tier translates
+// in groups, with other instructions between and sometimes inside the groups that may write the
+// registers of the state, and with jumps from the start and from a loop to anywhere in the region.
+TEST_F(Arm64HeavyDifferentialFuzz, CryptoRoundsRegion) {
+  Seed(0xC4170905E9ULL);
+  alignas(16) static uint8_t data[64];
+  for (auto& byte : data) byte = static_cast<uint8_t>(Rnd());
+  const int kIters = 6000 * FuzzScale();
+  int compared = 0;
+  for (int iter = 0; iter < kIters; iter++) {
+    uint32_t code[128];
+    int n = 0;
+    // Mostly the register a compiler would use, else any of a few so that they alias.
+    auto reg = [&](uint32_t usual, uint32_t one_in = 6) -> uint32_t {
+      return Rnd() % one_in == 0 ? static_cast<uint32_t>(Rnd() % 6) : usual;
+    };
+    // Now and then keep all host registers busy.
+    const uint32_t others = Rnd() % 4 == 0 ? 28 : 3;
+    auto other = [&]() {
+      uint32_t vd = reg(4 + Rnd() % others), vn = reg(4 + Rnd() % others);
+      uint32_t vm = reg(4 + Rnd() % others), index = Rnd() % 4;
+      switch (Rnd() % 11) {
+        case 0: return 0x4EA08400u | vm << 16 | vn << 5 | vd;     // add v.4s
+        case 1: return 0x5E282800u | vn << 5 | vd;                // sha256su0
+        case 2: return 0x5E006000u | vm << 16 | vn << 5 | vd;     // sha256su1
+        case 3: return 0x5E003000u | vm << 16 | vn << 5 | vd;     // sha1su0
+        case 4: return 0x5E281800u | vn << 5 | vd;                // sha1su1
+        case 5: return 0x4E041C00u | index << 19 | 3u << 5 | vd;  // mov v.s[index], w3
+        case 6: return 0xBD400280u | vd;                          // ldr s, [x20]
+        case 7: return 0x91000463u;                               // add x3, x3, #1
+        case 8: return 0xAD400280u | (vd ^ 1) << 10 | vd;         // ldp q, q, [x20]
+        default: return 0x3DC00280u | index << 10 | vd;           // ldr q, [x20, #index * 16]
+      }
+    };
+    auto maybe_inside = [&]() {
+      while (Rnd() % 5 == 0) code[n++] = other();
+    };
+    const bool enter_anywhere = Rnd() % 2 == 0;
+    if (enter_anywhere) n++;
+    const int kind = host_platform::kHasAES ? Rnd() % 3 : 1 + Rnd() % 2;
+    const int groups = 1 + static_cast<int>(Rnd() % 4);
+    uint32_t abcd = 0;  // the register with this part of the SHA state
+    for (int group = 0; group < groups; group++) {
+      if (kind == 0) {
+        const uint32_t vd = reg(0), decrypt = Rnd() % 2;
+        code[n++] = 0x4E284800u | decrypt << 12 | reg(4) << 5 | vd;  // aese/aesd
+        maybe_inside();
+        const uint32_t inverse = Rnd() % 10 == 0 ? decrypt ^ 1 : decrypt;
+        code[n++] = 0x4E286800u | inverse << 12 | reg(vd) << 5 | reg(vd);  // aesmc/aesimc
+      } else if (kind == 1) {
+        const uint32_t efgh = reg(1, 12), wk = reg(3, 12);
+        const uint32_t src = reg(abcd, 12), dst = reg(abcd == 0 ? 2 : 0, 12);
+        if (Rnd() % 10) code[n++] = 0x4EA01C00u | src << 16 | src << 5 | dst;  // mov v.16b
+        maybe_inside();
+        // SHA256H overwrites either the original or the copy.
+        const bool original = Rnd() % 2 == 0;
+        abcd = original ? src : dst;
+        // sha256h
+        code[n++] = 0x5E004000u | reg(wk, 20) << 16 | reg(efgh, 20) << 5 | reg(abcd, 20);
+        if (Rnd() % 20 == 0) code[n++] = other();
+        code[n++] = 0x5E005000u | wk << 16 | (original ? dst : src) << 5 | efgh;  // sha256h2
+      } else {
+        abcd = reg(0, 12);
+        code[n++] = 0x5E280800u | abcd << 5 | reg(1 + group % 2);  // sha1h
+        code[n++] = 0x5E000000u | static_cast<uint32_t>(Rnd() % 3) << 12 | reg(3) << 16 |
+                    reg(2 - group % 2) << 5 | abcd;  // sha1c/sha1p/sha1m
+      }
+      for (uint32_t i = Rnd() % (others / 2 + 2); i > 0; i--) code[n++] = other();
+    }
+    // cbz x2
+    if (enter_anywhere) code[0] = 0xB4000002u | static_cast<uint32_t>(1 + Rnd() % n) << 5;
+    if (Rnd() % 2) {
+      code[n++] = 0xF1000529u;  // subs x9, x9, #1
+      const int back = 1 + static_cast<int>(Rnd() % n);
+      code[n++] = 0x54000001u | (static_cast<uint32_t>(-back) & 0x7FFFF) << 5;  // b.ne
+    }
+    InitState in = RandomInit();
+    if (Rnd() % 2) in.x[2] = 0;
+    in.x[9] = 1 + Rnd() % 2;
+    in.x[20] = ToGuestAddr(data);
+    std::string desc;
+    Result r = RunDifferential(
+        code, n, in, /*compare_fpsr=*/false, &desc, /*interpret_after_exit=*/true);
+    if (r == kDeclined) continue;
+    compared++;
+    if (r == kDiverge) {
+      ADD_FAILURE() << "iter " << iter << " " << desc;
+      break;
+    }
+  }
+  EXPECT_GT(compared, kIters * 9 / 10) << "heavy declined too many crypto regions";
+}
+
+// SHA-256 rounds take W+K in XMM0. V registers that live across a loop must not be bound to it.
+TEST_F(Arm64HeavyDifferentialFuzz, Sha256RoundsOfLoopRegisters) {
+  Seed(0x5AA256ULL);
+  alignas(16) static uint8_t data[16];
+  static const uint32_t code[] = {
+      0x540000A6,  // b.vs +20
+      0x4E284860,  // aese v0.16b, v3.16b
+      0x5E035041,  // sha256h2 q1, q2, v3.4s
+      0x5E004022,  // sha256h q2, q1, v0.4s
+      0x3D800280,  // str q0, [x20]
+      0x54FFFF61,  // b.ne -20
+  };
+  InitState in = RandomInit();
+  in.x[20] = ToGuestAddr(data);
+  in.flags = CPUState::kFlagZero;
+  std::string desc;
+  EXPECT_EQ(RunDifferential(code, std::size(code), in, /*compare_fpsr=*/false, &desc), kMatch)
+      << desc;
+}
+
+// The state that SHA-1 rounds leave is of no use for SHA-256 rounds on the same register.
+TEST_F(Arm64HeavyDifferentialFuzz, Sha256RoundsAfterSha1Rounds) {
+  Seed(0x5AA1256ULL);
+  static const uint32_t code[] = {
+      0x5E010020,  // sha1c q0, s1, v1.4s
+      0x4EA01C02,  // mov v2.16b, v0.16b
+      0x5E034002,  // sha256h q2, q0, v3.4s
+      0x5E035000,  // sha256h2 q0, q0, v3.4s
+  };
+  std::string desc;
+  EXPECT_EQ(RunDifferential(code, std::size(code), RandomInit(), /*compare_fpsr=*/false, &desc),
+            kMatch)
+      << desc;
 }
 
 }  // namespace berberis

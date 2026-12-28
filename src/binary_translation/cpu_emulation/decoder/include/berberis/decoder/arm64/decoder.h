@@ -852,6 +852,11 @@ class Decoder {
     kLdumin,   // Atomic unsigned min
   };
 
+  // The atomics that load and store in one instruction. On x86 all of them take a LOCKed one.
+  static constexpr bool IsReadModifyWrite(AtomicOp op) {
+    return op >= AtomicOp::kCas && op != AtomicOp::kLdxp && op != AtomicOp::kStxp;
+  }
+
   struct LoadStoreExclusiveArgs {
     AtomicOp op;
     uint8_t rt;        // Data register
@@ -2421,21 +2426,31 @@ class Decoder {
         // x86_64 TSO provides StoreStore, LoadLoad and LoadStore ordering for
         // free, but NOT StoreLoad. A full DMB/DSB (CRm option type 0b11=full or
         // 0b00=reserved-treated-as-full: SY/ISH/NSH/OSH) is a FULL barrier that
-        // DOES order a prior store before a later load, so it must lower to an
-        // MFENCE — NOP-ing it drops StoreLoad ordering and breaks sequentially
-        // consistent guest code (flaky lock-free / seqlock corruption). The
-        // store-only (CRm type 0b10, *ST) and load-only (0b01, *LD) variants
-        // need only orderings x86 already gives, so they stay NOPs.
+        // DOES order a prior store before a later load, so it must lower to a
+        // fence — NOP-ing it drops StoreLoad ordering and breaks sequentially
+        // consistent guest code (flaky lock-free / seqlock corruption). x86
+        // orders stores among themselves too, except to write-combining memory,
+        // which the graphics driver maps for the guest: the store-only variants
+        // (CRm type 0b10, *ST) need SFENCE. The load-only ones (0b01, *LD) stay NOPs.
         //
-        // ISB needs no DATA fence (guest code patching is handled via IC IVAU /
-        // the translator's own cache invalidation, not guest ISB). CLREX clears
-        // the LL/SC monitor, which we model as cmpxchg, and SB/TSB are
-        // speculation/trace barriers — all remain NOPs.
+        // DMB ISH/NSH order accesses as seen by coherent CPUs, for which a LOCKed
+        // instruction is enough. DSB and DMB SY/OSH also address other observers
+        // (a GPU reading a write-combining mapping), where Intel does not promise
+        // that a LOCKed instruction waits for earlier loads; those keep MFENCE.
+        //
+        // IC IVAU drops stale translations, but another thread may still be
+        // running one. ISB must fetch the next instruction again on that thread.
+        // CLREX (we model LL/SC as cmpxchg), SB and TSB remain NOPs.
         const bool is_dmb = (op2 == 0b101);
         const bool is_dsb = (op2 == 0b100);
         const uint8_t barrier_type = crm & 0b11;  // 11=full, 00=reserved(full), 10=ST, 01=LD
         if ((is_dmb || is_dsb) && (barrier_type == 0b11 || barrier_type == 0b00)) {
-          insn_consumer_->DataMemoryBarrier();
+          const bool cpus_only = is_dmb && (crm == 0b1011 || crm == 0b0111);
+          insn_consumer_->DataMemoryBarrier(cpus_only);
+        } else if ((is_dmb || is_dsb) && barrier_type == 0b10) {
+          insn_consumer_->StoreStoreBarrier();
+        } else if (op1 == 0b011 && op2 == 0b110 && rt == 31) {
+          insn_consumer_->Isb();
         } else {
           insn_consumer_->Nop();
         }

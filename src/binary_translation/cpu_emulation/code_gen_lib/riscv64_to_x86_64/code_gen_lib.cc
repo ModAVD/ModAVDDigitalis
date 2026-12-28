@@ -28,4 +28,8 @@ void EmitLoadMappedRegsIfNeeded(x86_64::Assembler* /*as*/) {
   // This feature is not currently enabled for riscv64.
 }
 
+void EmitPendingFenceIfNeeded(x86_64::Assembler* /*as*/) {
+  // The riscv64 translators emit every fence where it belongs.
+}
+
 }  // namespace berberis

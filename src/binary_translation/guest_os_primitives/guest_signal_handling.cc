@@ -24,6 +24,9 @@
 #include <mutex>
 // region digitalis
 #include <android/log.h>
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
 // endregion
 
 #if defined(__BIONIC__)
@@ -33,6 +36,7 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/config_globals.h"
 #include "berberis/base/forever_alloc.h"
+#include "berberis/base/host_signal.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
@@ -176,7 +180,24 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
   thread->EnqueueSignalFromHost(*info, ucontext);
   if (!prev_pending_signals_enabled) {
     CHECK_EQ(GetResidence(*thread->state()), kOutsideGeneratedCode);
+    // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+    // The kernel starts a host handler with a default MXCSR, but an Arm one with the FPCR and FPSR
+    // of the interrupted code.
+    _mm_setcsr(ucontext->uc_mcontext.fpregs->mxcsr);
+#endif
+    // endregion
     thread->ProcessAndDisablePendingSignals();
+    // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+    // sigreturn sets MXCSR and the signal mask. The handler may have changed FPCR or FPSR, see
+    // GuestContext::Restore. So may the handler of another signal, until they are blocked.
+    HostSigset mask;
+    HostSigfillset(&mask);
+    RTSigprocmaskSyscallOrDie(SIG_BLOCK, &mask, nullptr);
+    ucontext->uc_mcontext.fpregs->mxcsr = _mm_getcsr();
+#endif
+    // endregion
     if (attached) {
       DetachCurrentThread();
     }
@@ -186,7 +207,15 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
 
     // Run recovery code to restore precise context and exit generated code.
     uintptr_t addr = GetHostRegIP(ucontext);
-    uintptr_t recovery_addr = FindRecoveryCode(addr, thread->state());
+    // region digitalis
+    // uintptr_t recovery_addr = FindRecoveryCode(addr, thread->state());
+    // Another signal would lock the mutex of the code pool again.
+    uintptr_t recovery_addr;
+    {
+      ScopedSignalBlocker signal_blocker;
+      recovery_addr = FindRecoveryCode(addr, thread->state());
+    }
+    // endregion
 
     if (recovery_addr) {
       if (!IsConfigFlagSet(kAccurateSigsegv)) {
@@ -434,6 +463,10 @@ void GuestThread::SetDefaultSignalActionsTable() {
 }
 
 void GuestThread::CloneSignalActionsTableFrom(GuestSignalActionsTable* from_table) {
+  // region digitalis
+  // A signal that is handled right here would lock the mutex again.
+  ScopedSignalBlocker signal_blocker;
+  // endregion
   // Need lock to make sure from_table isn't changed concurrently.
   std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
   signal_actions_ = std::make_shared<GuestSignalActionsTable>(*from_table);
@@ -666,12 +699,24 @@ bool SetGuestSignalHandler(int signal,
     act = nullptr;
   }
 
+  // region digitalis
+  // A signal that is handled right here would lock the mutex again.
+  ScopedSignalBlocker signal_blocker;
+  // endregion
   std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
   GuestSignalAction& action = GetCurrentGuestThread()->GetSignalActionsTable()->at(signal - 1);
   return action.Change(signal, act, HandleHostSignal, old_act, error);
 }
 
 // region digitalis
+void LockSignalActionsForFork() {
+  GetSignalActionsGuardMutex()->lock();
+}
+
+void UnlockSignalActionsAfterFork() {
+  GetSignalActionsGuardMutex()->unlock();
+}
+
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 namespace {
 

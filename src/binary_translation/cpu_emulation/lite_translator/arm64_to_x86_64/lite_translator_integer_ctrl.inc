@@ -26,7 +26,7 @@
 //   StorePair, ApplyOffsetExtend, LoadReg, StoreReg, Svc(decl), Brk, Mrs,
 //   Msr, LogicalShiftedReg, AddSubShiftedReg, AddSubExtendedReg,
 //   ConditionalSelect, DataProc2Src, DataProc3Src, Nop, DataMemoryBarrier,
-//   IcIvau, Undefined, MteDataProc, MteLoadStore
+//   StoreStoreBarrier, Isb, IcIvau, Undefined, MteDataProc, MteLoadStore
 
   Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit,
                      Register src, uint32_t imm) {
@@ -68,9 +68,46 @@
       }
     }
     if (set_flags) {
-      EmitStoreArmNZCV(is_sub);
+      SetHostNzcv(is_sub ? NzcvKind::kSub : NzcvKind::kAdd);
     }
     return res;
+  }
+
+  // CMP/CMN and TST: only the flags are wanted.
+  void CompareImm(bool is_64bit, Register src, uint32_t imm) {
+    if (!success()) return;
+    const auto value = static_cast<int32_t>(imm);
+    if (is_64bit) {
+      as_.Cmpq(src, value);
+    } else {
+      as_.Cmpl(src, value);
+    }
+    SetHostNzcv(NzcvKind::kSub);
+  }
+
+  void CompareReg(bool is_64bit, Register src1, Register src2) {
+    if (!success()) return;
+    if (is_64bit) {
+      as_.Cmpq(src1, src2);
+    } else {
+      as_.Cmpl(src1, src2);
+    }
+    SetHostNzcv(NzcvKind::kSub);
+  }
+
+  void TestBits(bool is_64bit, Register src, uint64_t imm) {
+    if (!success()) return;
+    if (!is_64bit) {
+      as_.Testl(src, static_cast<int32_t>(imm));
+    } else if (static_cast<int64_t>(imm) == static_cast<int32_t>(imm)) {
+      as_.Testq(src, static_cast<int32_t>(imm));
+    } else {
+      Register mask = AllocTempReg();
+      if (!success()) return;
+      as_.Movq(mask, static_cast<int64_t>(imm));
+      as_.Testq(src, mask);
+    }
+    SetHostNzcv(NzcvKind::kAdd);
   }
 
   // ADDG/SUBG (MTE tag arithmetic). Rare; handled by the
@@ -87,46 +124,38 @@
   Register LogicalImm(Decoder::LogicalImmOpcode opcode, bool is_64bit,
                       Register src, uint64_t imm) {
     Register res = AllocTempReg();
-    Register imm_reg = AllocTempReg();
-    as_.Movq(imm_reg, static_cast<int64_t>(imm));
-    if (is_64bit) {
-      as_.Movq(res, src);
+    if (!success()) return res;
+    auto apply = [&](auto operand) {
       switch (opcode) {
         case Decoder::LogicalImmOpcode::kAnd:
         case Decoder::LogicalImmOpcode::kAnds:
-          as_.Andq(res, imm_reg);
+          is_64bit ? as_.Andq(res, operand) : as_.Andl(res, operand);
           break;
         case Decoder::LogicalImmOpcode::kOrr:
-          as_.Orq(res, imm_reg);
+          is_64bit ? as_.Orq(res, operand) : as_.Orl(res, operand);
           break;
         case Decoder::LogicalImmOpcode::kEor:
-          as_.Xorq(res, imm_reg);
+          is_64bit ? as_.Xorq(res, operand) : as_.Xorl(res, operand);
           break;
         default:
           Undefined();
-          return no_register;
       }
+    };
+    const auto imm32 = static_cast<int32_t>(imm);
+    if (!is_64bit || static_cast<int64_t>(imm) == imm32) {
+      is_64bit ? as_.Movq(res, src) : as_.Movl(res, src);
+      apply(imm32);
     } else {
-      as_.Movl(res, src);
-      switch (opcode) {
-        case Decoder::LogicalImmOpcode::kAnd:
-        case Decoder::LogicalImmOpcode::kAnds:
-          as_.Andl(res, imm_reg);
-          break;
-        case Decoder::LogicalImmOpcode::kOrr:
-          as_.Orl(res, imm_reg);
-          break;
-        case Decoder::LogicalImmOpcode::kEor:
-          as_.Xorl(res, imm_reg);
-          break;
-        default:
-          Undefined();
-          return no_register;
-      }
+      Register imm_reg = AllocTempReg();
+      if (!success()) return res;
+      as_.Movq(imm_reg, static_cast<int64_t>(imm));
+      as_.Movq(res, src);
+      apply(imm_reg);
     }
+    if (!success()) return no_register;
     if (opcode == Decoder::LogicalImmOpcode::kAnds) {
       // ANDS/TST: x86 AND clears CF and OF, so ARM64 C=0 and V=0 naturally.
-      EmitStoreArmNZCV(/*is_sub=*/false);
+      SetHostNzcv(NzcvKind::kAdd);
     }
     return res;
   }
@@ -142,6 +171,9 @@
       value &= 0xFFFFFFFFULL;
     }
     as_.Movq(res, static_cast<int64_t>(value));
+    if (success()) {
+      known_addresses_[res.GetPhysicalIndex()] = value;
+    }
     return res;
   }
 
@@ -149,6 +181,17 @@
     Register res = AllocTempReg();
     uint64_t mask = static_cast<uint64_t>(0xFFFF) << shift;
     uint64_t value = static_cast<uint64_t>(imm16) << shift;
+    if (!success()) return res;
+    if (const auto known = known_addresses_[current.GetPhysicalIndex()];
+        known && loop_head_ == nullptr) {
+      uint64_t constant = (*known & ~mask) | value;
+      if (!is_64bit) {
+        constant &= 0xFFFFFFFFULL;
+      }
+      as_.Movq(res, static_cast<int64_t>(constant));
+      known_addresses_[res.GetPhysicalIndex()] = constant;
+      return res;
+    }
     // Clear the 16-bit window, then OR in the new value.
     Register mask_reg = AllocTempReg();
     as_.Movq(res, current);
@@ -243,6 +286,22 @@
       if (imms >= immr) {
         // UBFX-like: extract bits.
         unsigned width = imms - immr + 1;
+        // BMI1 BEXTR takes a start/width control value and zeroes all other
+        // bits. For these non-wrapping fields it is exactly UBFM, with fewer
+        // instructions and no extra mask register. The new path changes
+        // EFLAGS like the original shift/AND path; PrepareNzcv still spills
+        // live guest NZCV before this instruction. Reuse the result register
+        // for the control value; BEXTR reads it before writing its output.
+        if (host_platform::kHasBMI && immr != 0 && width <= 32) {
+          if (!success()) return no_register;
+          as_.Movl(res, static_cast<int32_t>(immr | (width << 8)));
+          if (is_64bit) {
+            as_.Bextrq(res, src, res);
+          } else {
+            as_.Bextrl(res, src, res);
+          }
+          return res;
+        }
         uint64_t mask = (width >= 64) ? ~uint64_t{0} : ((uint64_t{1} << width) - 1);
         if (is_64bit) {
           as_.Movq(res, src);
@@ -449,9 +508,9 @@
 
   void BranchCond(Decoder::Condition cond, int32_t offset);  // implemented in .cc
 
-  void BranchRegister(Register target) {
+  void BranchRegister(Register target, bool is_link) {
     is_region_end_reached_ = true;
-    ExitRegionIndirect(target);
+    ExitRegionIndirect(target, is_link);
   }
 
   void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset) {
@@ -512,9 +571,16 @@
     }
   }
 
-  // Clear the top byte for ARM64 Top Byte Ignore before a host memory access.
+  // The address of a guest memory access that has a recovery point: base, with
+  // its top byte cleared unless the runtime handles tagged pointers.
   // The result can alias the input register, so callers must treat it as read-only.
   Register ApplyTbi(Register base) {
+    return params_.assume_untagged_addresses ? base : ClearTopByte(base);
+  }
+
+  // Clear the top byte for ARM64 Top Byte Ignore before a host memory access.
+  // The result can alias the input register, too.
+  Register ClearTopByte(Register base) {
     if (success() && loop_head_ == nullptr) {
       auto address = known_addresses_[base.GetPhysicalIndex()];
       if (address && (*address >> 56) == 0) {
@@ -536,21 +602,30 @@
     return tbi;
   }
 
-  Register Load(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
-                Register base, int32_t offset) {
-    return LoadWithUntaggedBase(size, is_signed, is_64bit_target, ApplyTbi(base), offset);
+  // emit() generates one host instruction that accesses guest memory. A fault
+  // there exits the region at the current guest instruction.
+  template <typename EmitInsn>
+  void EmitGuestAccess(EmitInsn emit) {
+    AssemblerBase::Label* recovery_label = as_.MakeLabel();
+    as_.SetRecoveryPoint(recovery_label);
+    emit();
+    AddRecoveryExit(recovery_label);
   }
 
-  Register LoadWithUntaggedBase(Decoder::LoadStoreSize size,
-                                bool is_signed,
-                                bool is_64bit_target,
-                                Register base,
-                                int32_t offset) {
+  Register Load(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
+                Register base, int32_t offset) {
+    return LoadFrom(
+        size, is_signed, is_64bit_target, {.base = ApplyTbi(base), .disp = offset});
+  }
+
+  Register LoadFrom(Decoder::LoadStoreSize size,
+                    bool is_signed,
+                    bool is_64bit_target,
+                    const Assembler::Operand& mem) {
     AssemblerBase::Label* recovery_label = as_.MakeLabel();
     as_.SetRecoveryPoint(recovery_label);
 
     Register res = AllocTempReg();
-    Assembler::Operand mem{.base = base, .disp = offset};
     switch (size) {
       case Decoder::LoadStoreSize::k64bit:
         as_.Movq(res, mem);
@@ -593,17 +668,13 @@
   }
 
   void Store(Decoder::LoadStoreSize size, Register base, int32_t offset, Register data) {
-    StoreWithUntaggedBase(size, ApplyTbi(base), offset, data);
+    StoreTo(size, {.base = ApplyTbi(base), .disp = offset}, data);
   }
 
-  void StoreWithUntaggedBase(Decoder::LoadStoreSize size,
-                             Register base,
-                             int32_t offset,
-                             Register data) {
+  void StoreTo(Decoder::LoadStoreSize size, const Assembler::Operand& mem, Register data) {
     AssemblerBase::Label* recovery_label = as_.MakeLabel();
     as_.SetRecoveryPoint(recovery_label);
 
-    Assembler::Operand mem{.base = base, .disp = offset};
     switch (size) {
       case Decoder::LoadStoreSize::k64bit:
         as_.Movq(mem, data);
@@ -633,7 +704,6 @@
 
   void LoadPair(Decoder::LoadStoreSize size, Register base, int32_t offset,
                 uint8_t rt1, uint8_t rt2, uint8_t scale, bool is_signed) {
-    UNUSED(offset);  // Already applied by caller in semantics_player.
     // LDP Xt1, Xt2, [Xn]: when Xt1 (or Xt2) aliases Xn, the
     // ARM64 architecture loads BOTH pair elements using the *original* base
     // (post-index/writeback are decoded separately into base updates). The
@@ -649,9 +719,11 @@
     // intact for writeback and use a separate recovery point for each load.
     Register addr = ApplyTbi(base);
     if (!success()) return;
-    Register val1 = LoadWithUntaggedBase(size, is_signed, is_64bit_target, addr, 0);
+    Register val1 =
+        LoadFrom(size, is_signed, is_64bit_target, {.base = addr, .disp = offset});
     if (!success()) return;
-    Register val2 = LoadWithUntaggedBase(size, is_signed, is_64bit_target, addr, scale);
+    Register val2 =
+        LoadFrom(size, is_signed, is_64bit_target, {.base = addr, .disp = offset + scale});
     if (!success()) return;
     if (rt1 != 31) SetReg(rt1, val1);
     if (rt2 != 31) SetReg(rt2, val2);
@@ -659,13 +731,12 @@
 
   void StorePair(Decoder::LoadStoreSize size, Register base, int32_t offset,
                  Register data1, Register data2, uint8_t scale) {
-    UNUSED(offset);  // Already applied by caller in semantics_player.
     // The tagged base can also be either of the values being stored.
     Register addr = ApplyTbi(base);
     if (!success()) return;
-    StoreWithUntaggedBase(size, addr, 0, data1);
+    StoreTo(size, {.base = addr, .disp = offset}, data1);
     if (!success()) return;
-    StoreWithUntaggedBase(size, addr, scale, data2);
+    StoreTo(size, {.base = addr, .disp = offset + scale}, data2);
   }
 
   // Apply the correct 32->64 extension to the offset
@@ -692,31 +763,43 @@
     }
   }
 
+  // The guest address base + extend(offset_reg) << shift_amount.
+  Assembler::Operand RegOffsetAddress(Register base, Register offset_reg, uint8_t extend_type,
+                                      uint8_t shift_amount) {
+    Assembler::Operand address{.base = base, .index = offset_reg};
+    if (shift_amount <= 3) {
+      address.scale = static_cast<Assembler::ScaleFactor>(shift_amount);
+      shift_amount = 0;
+    }
+    if (extend_type == 0b010 || extend_type == 0b110 || shift_amount != 0) {  // UXTW, SXTW, Q
+      address.index = AllocTempReg();
+      if (!success()) return {};
+      ApplyOffsetExtend(address.index, offset_reg, extend_type);
+      if (shift_amount != 0) {
+        as_.Shlq(address.index, static_cast<int8_t>(shift_amount));
+      }
+    }
+    if (params_.assume_untagged_addresses) return address;
+    // Clear the top byte of the sum.
+    Register sum = address.index == offset_reg ? AllocTempReg() : address.index;
+    if (!success()) return {};
+    as_.Leaq(sum, address);
+    return {.base = ApplyTbi(sum)};
+  }
+
   Register LoadReg(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
                    Register base, Register offset_reg, uint8_t extend_type,
                    uint8_t shift_amount) {
-    // Compute address: base + extend(offset_reg) << shift_amount
-    Register addr = AllocTempReg();
+    const auto address = RegOffsetAddress(base, offset_reg, extend_type, shift_amount);
     if (!success()) return no_register;
-    ApplyOffsetExtend(addr, offset_reg, extend_type);
-    if (shift_amount != 0) {
-      as_.Shlq(addr, static_cast<int8_t>(shift_amount));
-    }
-    as_.Addq(addr, base);
-    return Load(size, is_signed, is_64bit_target, addr, 0);
+    return LoadFrom(size, is_signed, is_64bit_target, address);
   }
 
   void StoreReg(Decoder::LoadStoreSize size, Register base, Register offset_reg,
                 uint8_t extend_type, uint8_t shift_amount, Register data) {
-    // Compute address: base + extend(offset_reg) << shift_amount
-    Register addr = AllocTempReg();
+    const auto address = RegOffsetAddress(base, offset_reg, extend_type, shift_amount);
     if (!success()) return;
-    ApplyOffsetExtend(addr, offset_reg, extend_type);
-    if (shift_amount != 0) {
-      as_.Shlq(addr, static_cast<int8_t>(shift_amount));
-    }
-    as_.Addq(addr, base);
-    Store(size, addr, 0, data);
+    StoreTo(size, address, data);
   }
 
   // Emits the syscall inline and chains to the next instruction's region
@@ -847,21 +930,60 @@
     Undefined();
   }
 
+  void TestShiftedReg(bool is_64bit, Register lhs, Register rhs,
+                      Decoder::ShiftType shift_type, uint8_t shift_amount) {
+    if (!success()) return;
+    if (shift_amount != 0) {
+      Register shifted = AllocTempReg();
+      if (!success()) return;
+      EmitShift(shifted, rhs, shift_type, shift_amount, is_64bit);
+      rhs = shifted;
+    }
+    // TEST sets N/Z and clears C/V like ANDS with a discarded result.
+    is_64bit ? as_.Testq(lhs, rhs) : as_.Testl(lhs, rhs);
+    SetHostNzcv(NzcvKind::kAdd);
+  }
+
   Register LogicalShiftedReg(Decoder::LogicalShiftedRegOpcode opcode, bool is_64bit,
                               bool invert, Register src1, Register src2,
                               Decoder::ShiftType shift_type, uint8_t shift_amount) {
-    Register op2 = AllocTempReg();
-    EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
-    if (invert) {
-      if (is_64bit) {
-        as_.Notq(op2);
-      } else {
-        as_.Notl(op2);
+    // BIC/BICS = src1 & ~Shift(src2). BMI1 ANDN also gives ARM NZ for
+    // the result and clears CF/OF; for BICS this is exactly guest NZCV.
+    // No extra copy/inversion register for an unshifted second operand.
+    const bool set_flags = opcode == Decoder::LogicalShiftedRegOpcode::kAnds;
+    if (host_platform::kHasBMI && invert &&
+        (opcode == Decoder::LogicalShiftedRegOpcode::kAnd || set_flags)) {
+      Register op2 = src2;
+      if (shift_amount != 0) {
+        op2 = AllocTempReg();
+        if (!success()) return no_register;
+        EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
       }
+      Register res = AllocTempReg();
+      if (!success()) return no_register;
+      if (is_64bit) {
+        as_.Andnq(res, op2, src1);
+      } else {
+        as_.Andnl(res, op2, src1);
+      }
+      if (set_flags) SetHostNzcv(NzcvKind::kAdd);
+      return res;
     }
     Register res = AllocTempReg();
+    if (!success()) return no_register;
+    Register op2 = src2;
+    if (shift_amount != 0 || invert) {
+      // All four operations commute after shifting and inverting the RHS.
+      // Use the private scratch as the destination, never a mapped input.
+      EmitShift(res, src2, shift_type, shift_amount, is_64bit);
+      if (invert) {
+        is_64bit ? as_.Notq(res) : as_.Notl(res);
+      }
+      op2 = src1;
+    } else {
+      is_64bit ? as_.Movq(res, src1) : as_.Movl(res, src1);
+    }
     if (is_64bit) {
-      as_.Movq(res, src1);
       switch (opcode) {
         case Decoder::LogicalShiftedRegOpcode::kAnd:
         case Decoder::LogicalShiftedRegOpcode::kAnds:
@@ -878,7 +1000,6 @@
           return no_register;
       }
     } else {
-      as_.Movl(res, src1);
       switch (opcode) {
         case Decoder::LogicalShiftedRegOpcode::kAnd:
         case Decoder::LogicalShiftedRegOpcode::kAnds:
@@ -896,7 +1017,7 @@
       }
     }
     if (opcode == Decoder::LogicalShiftedRegOpcode::kAnds) {
-      EmitStoreArmNZCV(/*is_sub=*/false);
+      SetHostNzcv(NzcvKind::kAdd);
     }
     return res;
   }
@@ -904,8 +1025,24 @@
   Register AddSubShiftedReg(bool is_sub, bool set_flags, bool is_64bit,
                              Register src1, Register src2,
                              Decoder::ShiftType shift_type, uint8_t shift_amount) {
-    Register op2 = AllocTempReg();
-    EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
+    if (!is_sub && !set_flags && shift_type == Decoder::ShiftType::kLsl && shift_amount <= 3) {
+      Register res = AllocTempReg();
+      if (!success()) return res;
+      const Assembler::Operand sum{.base = src1,
+                                   .index = src2,
+                                   .scale = static_cast<Assembler::ScaleFactor>(shift_amount)};
+      if (is_64bit) {
+        as_.Leaq(res, sum);
+      } else {
+        as_.Leal(res, sum);
+      }
+      return res;
+    }
+    Register op2 = src2;
+    if (shift_amount != 0) {
+      op2 = AllocTempReg();
+      EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
+    }
     Register res = AllocTempReg();
     if (is_64bit) {
       as_.Movq(res, src1);
@@ -923,7 +1060,7 @@
       }
     }
     if (set_flags) {
-      EmitStoreArmNZCV(is_sub);
+      SetHostNzcv(is_sub ? NzcvKind::kSub : NzcvKind::kAdd);
     }
     return res;
   }
@@ -933,6 +1070,29 @@
                               Register src1, Register src2,
                               uint8_t extend_type, uint8_t shift_amount) {
     if (shift_amount > 4) { Undefined(); return no_register; }
+
+    // Fold a scaled, extended index into x86 LEA for ordinary ADD. No
+    // change to ADDS, SUB, SUBS, shift 4, or the unscaled path.
+    const bool use_lea = !is_sub && !set_flags && shift_amount > 0 && shift_amount <= 3;
+    auto add_scaled = [&](Register ext) {
+      Register res = AllocTempReg();
+      if (!success()) return no_register;
+      const Assembler::Operand sum{.base = src1,
+                                   .index = ext,
+                                   .scale = static_cast<Assembler::ScaleFactor>(shift_amount)};
+      if (is_64bit) {
+        as_.Leaq(res, sum);
+      } else {
+        as_.Leal(res, sum);
+      }
+      return res;
+    };
+    // UXTX/SXTX are identities for 64-bit results; the 32-bit form needs
+    // only the low word, so UXTW/SXTW also need no temporary extension.
+    if (use_lea && (extend_type == 0b011 || extend_type == 0b111 ||
+        (!is_64bit && (extend_type == 0b010 || extend_type == 0b110)))) {
+      return add_scaled(src2);
+    }
 
     // Apply extension to src2 into a temp register.
     Register ext = AllocTempReg();
@@ -982,6 +1142,8 @@
         return no_register;
     }
 
+    if (use_lea) return add_scaled(ext);
+
     // Apply shift.
     if (shift_amount > 0) {
       if (is_64bit) {
@@ -1012,7 +1174,7 @@
     }
 
     if (set_flags) {
-      EmitStoreArmNZCV(is_sub);
+      SetHostNzcv(is_sub ? NzcvKind::kSub : NzcvKind::kAdd);
     }
     return res;
   }
@@ -1033,10 +1195,11 @@
         // No transformation on src2.
         break;
       case Decoder::ConditionalSelectOpcode::kCsinc:
+        // LEA and NOT leave the flags in EFLAGS alone.
         if (is_64bit) {
-          as_.Addq(result, static_cast<int32_t>(1));
+          as_.Leaq(result, {.base = result, .disp = 1});
         } else {
-          as_.Addl(result, static_cast<int32_t>(1));
+          as_.Leal(result, {.base = result, .disp = 1});
         }
         break;
       case Decoder::ConditionalSelectOpcode::kCsinv:
@@ -1048,17 +1211,28 @@
         break;
       case Decoder::ConditionalSelectOpcode::kCsneg:
         if (is_64bit) {
-          as_.Negq(result);
+          as_.Notq(result);
+          as_.Leaq(result, {.base = result, .disp = 1});
         } else {
-          as_.Negl(result);
+          as_.Notl(result);
+          as_.Leal(result, {.base = result, .disp = 1});
         }
         break;
+    }
+
+    if (auto cc = HasHostNzcv() ? HostCondition(cond) : std::nullopt) {
+      if (is_64bit) {
+        as_.Cmovq(*cc, result, src1);
+      } else {
+        as_.Cmovl(*cc, result, src1);
+      }
+      return result;
     }
 
     // EQ/NE, CS/CC, MI/PL and VS/VC test one saved NZCV bit. The low
     // condition bit inverts the test. Emit TEST after the false-case
     // arithmetic so that CMOV reads its flags, even for CSINC and CSNEG.
-    if (cond <= Decoder::Condition::kVc) {
+    if (!HasHostNzcv() && cond <= Decoder::Condition::kVc) {
       constexpr uint16_t kMasks[] = {CPUState::kFlagZero,
                                      CPUState::kFlagCarry,
                                      CPUState::kFlagNegative,
@@ -1100,6 +1274,37 @@
       case Decoder::DataProc2SrcOpcode::kAsrv:
       case Decoder::DataProc2SrcOpcode::kRorv: {
         if (!success()) return res;
+        // A64 shifts mask the count to the operand width, as do x86 BMI2
+        // shifts. The three-register forms avoid copying the value and saving
+        // or restoring a mapped RCX. RORV has no variable BMI2 equivalent.
+        // As with the heavy tier, keep the original CL path on older hosts.
+        if (host_platform::kHasBMI2) {
+          switch (opcode) {
+            case Decoder::DataProc2SrcOpcode::kLslv:
+              if (is_64bit) {
+                as_.Shlxq(res, src1, src2);
+              } else {
+                as_.Shlxl(res, src1, src2);
+              }
+              return res;
+            case Decoder::DataProc2SrcOpcode::kLsrv:
+              if (is_64bit) {
+                as_.Shrxq(res, src1, src2);
+              } else {
+                as_.Shrxl(res, src1, src2);
+              }
+              return res;
+            case Decoder::DataProc2SrcOpcode::kAsrv:
+              if (is_64bit) {
+                as_.Sarxq(res, src1, src2);
+              } else {
+                as_.Sarxl(res, src1, src2);
+              }
+              return res;
+            default:
+              break;
+          }
+        }
         // The shift count goes in CL. RAX is outside the allocator pool,
         // so it can preserve a mapped RCX without a store/load pair. Copy
         // the value first in case it is itself mapped to RCX.
@@ -1261,76 +1466,65 @@
     return res;
   }
 
+  // The product of the multiply-accumulates below, which is all of MUL, SMULL and
+  // UMULL. The widening forms extend both 32-bit sources, then multiply 64 bits.
+  Register MultiplyNoAccumulator(Decoder::DataProc3SrcOpcode opcode, bool is_64bit,
+                                 Register src1, Register src2) {
+    using Op = Decoder::DataProc3SrcOpcode;
+    Register res = AllocTempReg();
+    if (!success()) return no_register;
+    if (opcode == Op::kMadd || opcode == Op::kMsub) {
+      if (is_64bit) {
+        as_.Movq(res, src1);
+        as_.Imulq(res, src2);
+      } else {
+        as_.Movl(res, src1);
+        as_.Imull(res, src2);
+      }
+      return res;
+    }
+    Register rhs = AllocTempReg();
+    if (!success()) return no_register;
+    if (opcode == Op::kSmaddl || opcode == Op::kSmsubl) {
+      as_.Movsxlq(res, src1);
+      as_.Movsxlq(rhs, src2);
+    } else {
+      as_.Movl(res, src1);  // 32-bit mov zero-extends
+      as_.Movl(rhs, src2);
+    }
+    as_.Imulq(res, rhs);
+    return res;
+  }
+
   Register DataProc3Src(Decoder::DataProc3SrcOpcode opcode, bool is_64bit,
                          Register src1, Register src2, Register src3) {
+    if (opcode == Decoder::DataProc3SrcOpcode::kMadd ||
+        opcode == Decoder::DataProc3SrcOpcode::kSmaddl ||
+        opcode == Decoder::DataProc3SrcOpcode::kUmaddl) {
+      // Rd = Ra + Rn * Rm
+      Register prod = MultiplyNoAccumulator(opcode, is_64bit, src1, src2);
+      if (!success()) return no_register;
+      if (is_64bit) {
+        as_.Addq(prod, src3);
+      } else {
+        as_.Addl(prod, src3);
+      }
+      return prod;
+    }
     Register res = AllocTempReg();
     switch (opcode) {
-      case Decoder::DataProc3SrcOpcode::kMadd:
-        // MADD: Rd = Ra + Rn * Rm  (MUL is MADD with Ra=XZR, so src3=0)
-        if (is_64bit) {
-          as_.Movq(res, src1);
-          as_.Imulq(res, src2);
-          as_.Addq(res, src3);
-        } else {
-          as_.Movl(res, src1);
-          as_.Imull(res, src2);
-          as_.Addl(res, src3);
-        }
-        break;
       case Decoder::DataProc3SrcOpcode::kMsub:
-        // MSUB: Rd = Ra - Rn * Rm  (MNEG is MSUB with Ra=XZR)
-        if (is_64bit) {
-          Register tmp = AllocTempReg();
-          as_.Movq(tmp, src1);
-          as_.Imulq(tmp, src2);
-          as_.Movq(res, src3);
-          as_.Subq(res, tmp);
-        } else {
-          Register tmp = AllocTempReg();
-          as_.Movl(tmp, src1);
-          as_.Imull(tmp, src2);
-          as_.Movl(res, src3);
-          as_.Subl(res, tmp);
-        }
-        break;
-      // wider multiply JIT
-      case Decoder::DataProc3SrcOpcode::kSmaddl:
-      case Decoder::DataProc3SrcOpcode::kSmsubl: {
-        // SMADDL/SMSUBL: Xd = Xa ± (Wn * Wm) [signed 32×32→64]
-        // Sign-extend both 32-bit sources to 64-bit, then 64-bit multiply.
-        Register ext1 = AllocTempReg();
-        if (!success()) return no_register;
-        as_.Movsxlq(ext1, src1);
-        Register ext2 = AllocTempReg();
-        if (!success()) return no_register;
-        as_.Movsxlq(ext2, src2);
-        as_.Imulq(ext1, ext2);
-        if (opcode == Decoder::DataProc3SrcOpcode::kSmaddl) {
-          as_.Movq(res, src3);
-          as_.Addq(res, ext1);
-        } else {
-          as_.Movq(res, src3);
-          as_.Subq(res, ext1);
-        }
-        break;
-      }
-      case Decoder::DataProc3SrcOpcode::kUmaddl:
+      case Decoder::DataProc3SrcOpcode::kSmsubl:
       case Decoder::DataProc3SrcOpcode::kUmsubl: {
-        // UMADDL/UMSUBL: Xd = Xa ± (Wn * Wm) [unsigned 32×32→64]
-        // Zero-extend both 32-bit sources to 64-bit, then 64-bit multiply.
-        Register ext1 = AllocTempReg();
+        // Rd = Ra - Rn * Rm  (MNEG is MSUB with Ra=XZR)
+        Register prod = MultiplyNoAccumulator(opcode, is_64bit, src1, src2);
         if (!success()) return no_register;
-        as_.Movl(ext1, src1);  // 32-bit mov zero-extends
-        Register ext2 = AllocTempReg();
-        if (!success()) return no_register;
-        as_.Movl(ext2, src2);
-        as_.Imulq(ext1, ext2);
-        if (opcode == Decoder::DataProc3SrcOpcode::kUmaddl) {
+        if (is_64bit) {
           as_.Movq(res, src3);
-          as_.Addq(res, ext1);
+          as_.Subq(res, prod);
         } else {
-          as_.Movq(res, src3);
-          as_.Subq(res, ext1);
+          as_.Movl(res, src3);
+          as_.Subl(res, prod);
         }
         break;
       }
@@ -1380,26 +1574,51 @@
   void Nop() {}
 
   // DMB/DSB full barrier: x86 TSO lacks StoreLoad ordering, so a full guest
-  // barrier must lower to MFENCE (the store-only/load-only variants are NOPed
-  // upstream in the decoder).
-  void DataMemoryBarrier() { as_.Mfence(); }
-
-  // IC IVAU, Xt — invalidate the translation cache for self-modified code. The
-  // address is only known at run time, so end the region here and let the
-  // interpreter perform the invalidation (see Interpreter::IcIvau).
-  void IcIvau(uint8_t rt) {
-    UNUSED(rt);
-    success_ = false;
+  // barrier must lower to a fence (the load-only variants are NOPed upstream in
+  // the decoder).
+  void DataMemoryBarrier(bool cpus_only) {
+    if (cpus_only) {
+      StoreLoadFence();
+    } else {
+      as_.Mfence();
+    }
   }
+
+  // Only stores to write-combining memory need it on x86.
+  void StoreStoreBarrier() { as_.Sfence(); }
+
+  // Dispatch through the translation cache even on straight-line fall-through.
+  void Isb() { Branch(4); }
+
+  void IcIvau(uint8_t rt);
 
   void Undefined() { success_ = false; }
 
-  // MTE DP-2src (IRG/GMI/SUBP/SUBPS): bail to the interpreter. These
-  // are rare in real workloads (MTE-built libraries only) and SUBPS
-  // sets NZCV based on a 56-bit subtraction, which is awkward to emit
-  // inline; the interpreter implementation is straightforward and the
-  // cost is paid once per region containing one of these.
-  void MteDataProc(const Decoder::MteDataProcArgs&) { success_ = false; }
+  // SUBP/SUBPS: both operands are SP-capable 56-bit signed addresses,
+  // sign-extended before the 64-bit subtract. No tag state is consulted.
+  // IRG/GMI bail to the interpreter: only MTE-built libraries have them.
+  void MteDataProc(const Decoder::MteDataProcArgs& args) {
+    const bool set_flags = args.opcode == Decoder::MteDataProcOpcode::kSubps;
+    if (!set_flags && args.opcode != Decoder::MteDataProcOpcode::kSubp) {
+      success_ = false;
+      return;
+    }
+    auto address = [&](uint8_t reg) {
+      Register src = reg == 31 ? GetSp() : GetReg(reg);
+      Register res = AllocTempReg();
+      if (!success()) return no_register;
+      as_.Movq(res, src);
+      as_.Shlq(res, int8_t{8});
+      as_.Sarq(res, int8_t{8});
+      return res;
+    };
+    Register lhs = address(args.src1);
+    Register rhs = address(args.src2);
+    if (!success()) return;
+    as_.Subq(lhs, rhs);
+    if (set_flags) EmitStoreArmNZCV(/*is_sub=*/true);
+    if (args.dst != 31) SetReg(args.dst, lhs);
+  }
 
   // MTE load/store memory tags (LDG/STG/ST2G/STZG/STZ2G): bail to the
   // interpreter. These are rare in shipping APKs (only emitted when a

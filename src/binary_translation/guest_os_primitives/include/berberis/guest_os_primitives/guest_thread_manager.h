@@ -25,7 +25,7 @@
 
 namespace berberis {
 
-void InitGuestThreadManager();
+void InitGuestThreadManager(ForkFileLocks files);
 
 GuestThread* GetCurrentGuestThread();
 

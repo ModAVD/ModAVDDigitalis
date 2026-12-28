@@ -33,7 +33,6 @@
   void AdvSimdMultiStruct(uint8_t rt, uint8_t rn, uint8_t num_regs, uint8_t size,
                           bool q, bool is_store, bool postindex, uint8_t rm,
                           bool is_interleaved) {
-    NonRaisingSimdScope non_raising(this);
     UNUSED(size);  // For LD1/ST1 contiguous, the element size only matters
                    // for post-index immediate math, and that is encoded by Q
                    // (16- or 8-byte stride per register) — the transfer is
@@ -64,6 +63,8 @@
       SimdRegister xmm = AllocTempSimdReg();
       if (!success()) { return; }
 
+      // All elements leave through one exit: no guest register changes in between.
+      AssemblerBase::Label* recovery_label = as_.MakeLabel();
       for (uint8_t r = 0; r < num_regs; r++) {
         const uint8_t vreg = (rt + r) & 31;
         const int32_t vt_off = VRegOffset(vreg);
@@ -76,6 +77,7 @@
           const int32_t mem_off = (l * num_regs + r) * esize;
           Assembler::Operand mem{.base = ibase, .disp = mem_off};
           const int8_t lane = static_cast<int8_t>(l);
+          as_.SetRecoveryPoint(recovery_label);
           if (is_store) {
             switch (esize) {
               case 1: as_.Pextrb(mem, xmm, lane); break;
@@ -96,6 +98,7 @@
           as_.Movdqu({.base = Assembler::rbp, .disp = vt_off}, xmm);
         }
       }
+      AddRecoveryExit(recovery_label);
 
       if (postindex) {
         Register new_base = AllocTempReg();
@@ -137,20 +140,20 @@
       if (is_store) {
         if (q) {
           as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = vt_off});
-          as_.Movdqu(mem, xmm);
+          EmitGuestAccess([&] { as_.Movdqu(mem, xmm); });
         } else {
           // Q=0: store low 64 bits of v[vreg].
           as_.Movq(xmm, {.base = Assembler::rbp, .disp = vt_off});
-          as_.Movq(mem, xmm);
+          EmitGuestAccess([&] { as_.Movq(mem, xmm); });
         }
       } else {
         if (q) {
-          as_.Movdqu(xmm, mem);
+          EmitGuestAccess([&] { as_.Movdqu(xmm, mem); });
           as_.Movdqu({.base = Assembler::rbp, .disp = vt_off}, xmm);
         } else {
           // Q=0: load 8 bytes and zero-extend the upper 64 of v[vreg].
           as_.Pxor(xmm, xmm);
-          as_.Movq(xmm, mem);
+          EmitGuestAccess([&] { as_.Movq(xmm, mem); });
           as_.Movdqu({.base = Assembler::rbp, .disp = vt_off}, xmm);
         }
       }
@@ -178,7 +181,6 @@
   }
 
   void AdvSimdSingleStruct(const Decoder::AdvSimdSingleStructArgs& args) {
-    NonRaisingSimdScope non_raising(this);
     // JIT for LD1R / LD1 / ST1 single-element variants
     // with num_regs == 1.  Critical for `calculate_gnu_hash_neon`'s tail
     // (`ld1r v3.4s, [x10], #4`) in the dynamic linker — without this the

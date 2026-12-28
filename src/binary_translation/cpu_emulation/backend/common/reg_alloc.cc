@@ -227,11 +227,15 @@ bool HardRegAllocation::TryAssign(VRegLifetime* new_lifetime) {
   active_lifetimes_begin_ = new_lifetime->begin() - 1;
 
   for (auto curr = lifetimes_.begin(); curr != lifetimes_.end();) {
-    VRegLifetime* curr_lifetime = *curr;
+    VRegLifetime* curr_lifetime = curr->lifetime;
 
     if (curr_lifetime->end() <= active_lifetimes_begin_) {
       curr = lifetimes_.erase(curr);
-    } else if (curr_lifetime->TestInterference(*new_lifetime)) {
+      continue;
+    }
+    curr->first_active_range =
+        curr_lifetime->SkipRangesUntil(curr->first_active_range, active_lifetimes_begin_);
+    if (curr_lifetime->TestInterference(*new_lifetime, curr->first_active_range)) {
       // Lifetimes interfere, can't assign.
       return false;
     } else {
@@ -240,7 +244,7 @@ bool HardRegAllocation::TryAssign(VRegLifetime* new_lifetime) {
   }
 
   // No lifetimes interfere with new, can assign.
-  lifetimes_.push_back(new_lifetime);
+  lifetimes_.push_back({new_lifetime, new_lifetime->FirstRange()});
   return true;
 }
 
@@ -253,15 +257,16 @@ std::tuple<int, SplitKind> HardRegAllocation::ConsiderSpill(VRegLifetime* new_li
   const int kNewRegClassNumRegs = new_lifetime->GetRegClass()->NumRegs();
 
   for (auto curr = lifetimes_.begin(); curr != lifetimes_.end(); ++curr) {
-    VRegLifetime* curr_lifetime = *curr;
+    VRegLifetime* curr_lifetime = curr->lifetime;
 
-    if (!curr_lifetime->TestInterference(*new_lifetime)) {
+    if (!curr_lifetime->TestInterference(*new_lifetime, curr->first_active_range)) {
       // No interference, no need to spill.
       continue;
     }
 
     SplitPos split_pos;
-    SplitKind split_kind = curr_lifetime->FindSplitPos(new_lifetime->begin(), &split_pos);
+    SplitKind split_kind =
+        curr_lifetime->FindSplitPos(new_lifetime->begin(), curr->first_active_range, &split_pos);
     if (split_kind == SPLIT_CONFLICT) {
       // Only one lifetime assigned to this hard register can conflict with the beginning of
       // new_lifetime.
@@ -304,8 +309,13 @@ void HardRegAllocation::SpillAndAssign(VRegLifetime* new_lifetime,
   CHECK_EQ(new_lifetime_, new_lifetime);
   CHECK(!spills_.empty());
 
+  // Merge what all spills split off before inserting it: with an insertion per
+  // spill, a lifetime that belongs in front of one inserted earlier at 'pos'
+  // would end up behind it, but allocation relies on the order.
+  VRegLifetimeList new_lifetimes(arena_);
+
   for (const auto& spill : spills_) {
-    VRegLifetime* spill_lifetime = *spill.lifetime;
+    VRegLifetime* spill_lifetime = spill.lifetime->lifetime;
 
     // Assign spill slot.
     // Lifetimes being spilled do not interfere, can share spill slot!
@@ -319,14 +329,15 @@ void HardRegAllocation::SpillAndAssign(VRegLifetime* new_lifetime,
     // Split spilled lifetime into tiny lifetimes, enqueue them for allocation.
     VRegLifetimeList split(arena_);
     spill_lifetime->Split(spill.realloc_pos, spill.split_kind, &split);
-    MergeVRegLifetimeList(lifetimes, pos, &split);
+    MergeVRegLifetimeList(&new_lifetimes, new_lifetimes.begin(), &split);
 
     // Expire spilled lifetime.
     lifetimes_.erase(spill.lifetime);
   }
+  MergeVRegLifetimeList(lifetimes, pos, &new_lifetimes);
 
   // Spilled all interfering lifetimes, can assign.
-  lifetimes_.push_back(new_lifetime);
+  lifetimes_.push_back({new_lifetime, new_lifetime->FirstRange()});
 }
 
 VRegLifetimeAllocator::VRegLifetimeAllocator(MachineIR* machine_ir, VRegLifetimeList* lifetimes)
@@ -450,14 +461,21 @@ void CollectLifetimes(const MachineIR* machine_ir, VRegLifetimeList* lifetimes) 
   }
 }
 
+void AllocRegsWithSpills(MachineIR* machine_ir) {
+  // Lifetimes only use memory from the arena, so save the time to destroy them.
+  auto* lifetimes = NewInArena<VRegLifetimeList>(machine_ir->arena(), machine_ir->arena());
+  CollectLifetimes(machine_ir, lifetimes);
+  CoalesceLifetimes(lifetimes);
+
+  VRegLifetimeAllocator allocator(machine_ir, lifetimes);
+  allocator.Allocate();
+}
+
 void AllocRegs(MachineIR* machine_ir) {
   LOG_REG_ALLOC("Machine IR before reg alloc:\n%s\n", machine_ir->GetDebugString().c_str());
-  VRegLifetimeList lifetimes(machine_ir->arena());
-  CollectLifetimes(machine_ir, &lifetimes);
-  CoalesceLifetimes(&lifetimes);
-
-  VRegLifetimeAllocator allocator(machine_ir, &lifetimes);
-  allocator.Allocate();
+  if (!AllocRegsWithoutSpills(machine_ir)) {
+    AllocRegsWithSpills(machine_ir);
+  }
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
   if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {

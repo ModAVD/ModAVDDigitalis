@@ -29,6 +29,8 @@
 
 #include "gtest/gtest.h"
 
+#include <xmmintrin.h>
+
 #include <cstdint>
 #include <cstring>
 
@@ -77,7 +79,7 @@ void FillCpuState(CPUState* cpu) {
   }
   cpu->sp = 0xBB00BB00BB00BB00ULL;
   cpu->insn_addr = 0xCC00CC00CC00CC00ULL;
-  cpu->flags = 0xABCDU;
+  cpu->flags = CPUState::kFlagNegative | CPUState::kFlagCarry;
   // FPSR bit 27 (QC, saturation) + bit 7 (IDC) — distinct, non-zero pattern
   // that maps onto bits we actually emulate.
   cpu->emulated_fpsr = (1U << 27) | (1U << 7);
@@ -111,8 +113,7 @@ TEST(UContextLayout, SigcontextOffsetsMatchBionic) {
   }
   EXPECT_EQ(ReadAt<uint64_t>(mctx, kSpOff), 0xBB00BB00BB00BB00ULL);
   EXPECT_EQ(ReadAt<uint64_t>(mctx, kPcOff), 0xCC00CC00CC00CC00ULL);
-  // pstate is uint64; CPUState::flags is uint16, zero-extended at the boundary.
-  EXPECT_EQ(ReadAt<uint64_t>(mctx, kPstateOff), 0xABCDULL);
+  EXPECT_EQ(ReadAt<uint64_t>(mctx, kPstateOff), 1u << 31 | 1u << 29) << "PSTATE.N and PSTATE.C";
 }
 
 TEST(UContextLayout, FpsimdEmbeddedInReservedWithBionicMagic) {
@@ -135,7 +136,7 @@ TEST(UContextLayout, FpsimdEmbeddedInReservedWithBionicMagic) {
   // FPSR/FPCR must be populated from the matching CPUState fields. Bionic
   // signal handlers reading uc_mcontext to inspect saturation (QC) or the
   // rounding mode expect these at offsets 8/12 inside the FPSIMD block.
-  EXPECT_EQ(ReadAt<uint32_t>(reserved, kFpsimdFpsrOff), cpu.emulated_fpsr);
+  EXPECT_EQ(ReadAt<uint32_t>(reserved, kFpsimdFpsrOff), cpu.emulated_fpsr | GetHostFpsrFlags());
   EXPECT_EQ(ReadAt<uint32_t>(reserved, kFpsimdFpcrOff), cpu.cached_fpcr);
 
   for (size_t i = 0; i < 32; ++i) {
@@ -157,12 +158,20 @@ TEST(UContextLayout, RestoreRoundTrip) {
   CPUState orig{};
   FillCpuState(&orig);
 
+  // Host code may have been interrupted in a mode that is not the one of FPCR.
+  const uint32_t test_mxcsr = _mm_getcsr();
+  constexpr uint32_t kMxcsr = _MM_MASK_MASK | _MM_ROUND_UP | _MM_EXCEPT_INEXACT;
+  _mm_setcsr(kMxcsr);
   ctx.Save(&orig);
 
   CPUState restored{};
   // Pre-poison to ensure Restore writes everything we care about.
   std::memset(&restored, 0x5A, sizeof(restored));
+  _mm_setcsr(_MM_MASK_MASK | _MM_ROUND_DOWN | _MM_EXCEPT_DIV_ZERO);
   ctx.Restore(&restored);
+  const uint32_t mxcsr = _mm_getcsr();
+  _mm_setcsr(test_mxcsr);
+  EXPECT_EQ(mxcsr, kMxcsr);
 
   for (size_t i = 0; i < 31; ++i) {
     EXPECT_EQ(restored.x[i], orig.x[i]) << "x[" << i << "] round-trip";
@@ -170,7 +179,8 @@ TEST(UContextLayout, RestoreRoundTrip) {
   EXPECT_EQ(restored.sp, orig.sp);
   EXPECT_EQ(restored.insn_addr, orig.insn_addr);
   EXPECT_EQ(restored.flags, orig.flags);
-  EXPECT_EQ(restored.emulated_fpsr, orig.emulated_fpsr) << "fpsr round-trip";
+  // Save adds the exception flags that are still in the host's status register.
+  EXPECT_EQ(restored.emulated_fpsr, orig.emulated_fpsr | 1u << 4) << "fpsr round-trip";
   EXPECT_EQ(restored.cached_fpcr, orig.cached_fpcr) << "fpcr round-trip";
   for (size_t i = 0; i < 32; ++i) {
     EXPECT_EQ(restored.v[i], orig.v[i]) << "v[" << i << "] round-trip";
@@ -185,6 +195,8 @@ TEST(UContextLayout, RestoreHonorsHandlerWritesToReserved) {
   GuestContext ctx;
   CPUState orig{};
   FillCpuState(&orig);
+  const uint32_t test_mxcsr = _mm_getcsr();
+  _mm_setcsr(_MM_MASK_MASK | _MM_ROUND_UP | _MM_EXCEPT_INEXACT);
   ctx.Save(&orig);
 
   uint8_t* base = static_cast<uint8_t*>(ctx.ptr());
@@ -205,6 +217,9 @@ TEST(UContextLayout, RestoreHonorsHandlerWritesToReserved) {
 
   CPUState restored{};
   ctx.Restore(&restored);
+  const uint32_t mxcsr = _mm_getcsr();
+  _mm_setcsr(test_mxcsr);
+  EXPECT_EQ(mxcsr, _MM_MASK_MASK) << "RMode and IXC changed, FZ did not";
 
   for (size_t i = 0; i < 32; ++i) {
     const __uint128_t expected =
@@ -217,6 +232,35 @@ TEST(UContextLayout, RestoreHonorsHandlerWritesToReserved) {
       << "Restore must read fpsr from __reserved so handler writes propagate";
   EXPECT_EQ(restored.cached_fpcr, handler_fpcr)
       << "Restore must read fpcr from __reserved so handler writes propagate";
+}
+
+TEST(UContextLayout, RestoreOnlyChangedFloatingPointFields) {
+  constexpr uint32_t kQc = 1u << 27;
+  constexpr uint32_t kFz = 1u << 24;
+  constexpr uint32_t kMxcsr = _MM_MASK_MASK | _MM_ROUND_DOWN | _MM_EXCEPT_DENORM |
+                              _MM_EXCEPT_INVALID | _MM_EXCEPT_DIV_ZERO | _MM_EXCEPT_INEXACT;
+  auto restore = [](uint32_t fpsr, uint32_t fpcr) {
+    GuestContext ctx;
+    CPUState cpu{};
+    const uint32_t saved = _mm_getcsr();
+    _mm_setcsr(kMxcsr);
+    ctx.Save(&cpu);
+    auto* reserved = static_cast<uint8_t*>(ctx.ptr()) + kUcMcontextOff + kReservedOff;
+    std::memcpy(reserved + kFpsimdFpsrOff, &fpsr, sizeof(fpsr));
+    std::memcpy(reserved + kFpsimdFpcrOff, &fpcr, sizeof(fpcr));
+    ctx.Restore(&cpu);
+    const uint32_t mxcsr = _mm_getcsr();
+    const uint32_t flags = cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    EXPECT_EQ(cpu.cached_fpcr, fpcr);
+    EXPECT_EQ(flags, fpsr);
+    return mxcsr;
+  };
+  constexpr uint32_t kFlags = 0x13u;  // IOC, DZC, IXC
+  EXPECT_EQ(restore(kFlags | kQc, 0), kMxcsr);
+  EXPECT_EQ(restore(kFlags, kFz), kMxcsr | 0x8040u);
+  EXPECT_EQ(restore(kFlags & ~2u, 0), kMxcsr & ~_MM_EXCEPT_DIV_ZERO);
+  EXPECT_EQ(restore(0, 0), _MM_MASK_MASK | _MM_ROUND_DOWN | _MM_EXCEPT_DENORM);
 }
 
 }  // namespace berberis

@@ -18,12 +18,31 @@
 #define BERBERIS_GUEST_OS_PRIMITIVES_GUEST_THREAD_MAP_H_
 
 #include <sys/types.h>  // pid_t
+#include <time.h>       // nanosleep
 #include <mutex>
 
 #include "berberis/base/forever_map.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 
 namespace berberis {
+
+// HandleHostSignal looks its thread up, whatever that was doing. When bionic waits for a mutex it
+// takes a lock of its own, for tracing. A signal that arrives meanwhile must not wait for it, too.
+class SignalSafeMutex {
+ public:
+  void lock() {
+    for (int i = 1; !mutex_.try_lock(); i++) {
+      if (i % 100 == 0) {
+        timespec time{.tv_nsec = 20'000};
+        nanosleep(&time, nullptr);
+      }
+    }
+  }
+  void unlock() { mutex_.unlock(); }
+
+ private:
+  std::mutex mutex_;
+};
 
 class GuestThreadMap {
  public:
@@ -37,11 +56,17 @@ class GuestThreadMap {
   // TODO(b/280551726): Replace template with function that accepts a function arg.
   template <typename F>
   void ForEachThread(const F& f) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<SignalSafeMutex> lock(mutex_);
     for (const auto& v : map_) {
       f(v.first, v.second);
     }
   }
+
+  // region digitalis
+  // See TranslationCache::LockForFork.
+  void LockForFork() { mutex_.lock(); }
+  void UnlockAfterFork() { mutex_.unlock(); }
+  // endregion
 
  private:
   GuestThreadMap() = default;
@@ -51,7 +76,7 @@ class GuestThreadMap {
   friend GuestThreadMap* NewForever<GuestThreadMap>();
 
   ForeverMap<pid_t, GuestThread*> map_;
-  std::mutex mutex_;
+  SignalSafeMutex mutex_;
 };
 
 }  // namespace berberis

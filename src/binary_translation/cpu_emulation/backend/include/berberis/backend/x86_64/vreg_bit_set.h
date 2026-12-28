@@ -17,38 +17,97 @@
 #ifndef BERBERIS_BACKEND_X86_64_VREG_BIT_SET_H_
 #define BERBERIS_BACKEND_X86_64_VREG_BIT_SET_H_
 
+#include <bit>
 #include <cstddef>
+#include <cstdint>
 
 #include "berberis/backend/x86_64/machine_ir.h"
-#include "berberis/base/arena_vector.h"
+#include "berberis/base/arena_alloc.h"
+#include "berberis/base/checks.h"
 
 namespace berberis::x86_64 {
 
-// TODO(b/179708579): Use something with fast bitwise operators like std::bitset,
-// but with the dynamic size.
+// Bit set of virtual registers, with a size known at run time.
 class VRegBitSet {
  public:
-  VRegBitSet(size_t size, Arena* arena) : bit_set_(size, false, arena) {}
+  VRegBitSet(size_t size, Arena* arena)
+      : size_(size),
+        num_words_((size + kWordBits - 1) / kWordBits),
+        words_(NewArrayInArena<uint64_t>(arena, num_words_)) {
+    ResetAll();
+  }
 
-  void Set(MachineReg reg) { bit_set_[reg.GetVRegIndex()] = true; }
-  void Reset(MachineReg reg) { bit_set_[reg.GetVRegIndex()] = false; }
-  void ResetAll() { bit_set_.assign(bit_set_.size(), false); }
-  size_t Size() const { return bit_set_.size(); }
+  VRegBitSet(VRegBitSet&&) = default;
 
-  bool operator[](MachineReg reg) const { return bit_set_[reg.GetVRegIndex()]; }
+  void Set(MachineReg reg) { words_[reg.GetVRegIndex() / kWordBits] |= Mask(reg); }
+  void Reset(MachineReg reg) { words_[reg.GetVRegIndex() / kWordBits] &= ~Mask(reg); }
+  void ResetAll() {
+    for (size_t i = 0; i < num_words_; i++) {
+      words_[i] = 0;
+    }
+  }
+  size_t Size() const { return size_; }
+
+  bool operator[](MachineReg reg) const {
+    return words_[reg.GetVRegIndex() / kWordBits] & Mask(reg);
+  }
+
+  size_t Count() const {
+    size_t count = 0;
+    for (size_t i = 0; i < num_words_; i++) {
+      count += std::popcount(words_[i]);
+    }
+    return count;
+  }
+
+  // Index of the first register in the set with an index of at least 'index',
+  // or Size() if there is none.
+  size_t FindFrom(size_t index) const {
+    if (index >= size_) {
+      return size_;
+    }
+    size_t i = index / kWordBits;
+    uint64_t word = words_[i] & (~uint64_t{0} << (index % kWordBits));
+    while (word == 0) {
+      if (++i == num_words_) {
+        return size_;
+      }
+      word = words_[i];
+    }
+    return i * kWordBits + std::countr_zero(word);
+  }
 
   VRegBitSet& operator|=(const VRegBitSet& other) {
-    CHECK_EQ(this->bit_set_.size(), other.bit_set_.size());
-    for (size_t i = 0; i < this->bit_set_.size(); i++) {
-      this->bit_set_[i] = this->bit_set_[i] || other.bit_set_[i];
+    CHECK_EQ(size_, other.size_);
+    for (size_t i = 0; i < num_words_; i++) {
+      words_[i] |= other.words_[i];
     }
     return *this;
   }
 
-  bool operator!=(const VRegBitSet& other) const { return this->bit_set_ != other.bit_set_; }
+  // Adds the registers that are in 'other', but not in 'except'. Returns whether any is new.
+  bool AddAllExcept(const VRegBitSet& other, const VRegBitSet& except) {
+    CHECK_EQ(size_, other.size_);
+    CHECK_EQ(size_, except.size_);
+    uint64_t added = 0;
+    for (size_t i = 0; i < num_words_; i++) {
+      uint64_t word = other.words_[i] & ~except.words_[i];
+      added |= word & ~words_[i];
+      words_[i] |= word;
+    }
+    return added != 0;
+  }
 
  private:
-  ArenaVector<bool> bit_set_;
+  static constexpr size_t kWordBits = 64;
+
+  static uint64_t Mask(MachineReg reg) {
+    return uint64_t{1} << (reg.GetVRegIndex() % kWordBits);
+  }
+
+  size_t size_;
+  size_t num_words_;
+  uint64_t* words_;
 };
 
 }  // namespace berberis::x86_64

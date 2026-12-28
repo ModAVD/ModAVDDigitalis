@@ -38,6 +38,9 @@
 #include "berberis/base/forever_alloc.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
+// region digitalis
+#include "berberis/guest_os_primitives/scoped_pending_signals.h"
+// endregion
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/kernel_api/main_executable_real_path_emulation.h"
 
@@ -79,6 +82,11 @@ class EmulatedFileDescriptors {
       fds_.erase(it);
     }
   }
+
+  // region digitalis
+  void LockForFork() { mutex_.lock(); }
+  void UnlockAfterFork() { mutex_.unlock(); }
+  // endregion
 
  private:
   std::mutex mutex_;
@@ -226,17 +234,19 @@ int OpenatProcSelfMapsForGuest(int dirfd, int flags, mode_t mode) {
 
   lseek(mem_fd, 0, 0);
 
+  // region digitalis
+  ScopedGuestSignalsDeferrer signals_deferrer;
+  // endregion
   EmulatedFileDescriptors::GetInstance()->Add(mem_fd);
 
   return mem_fd;
 }
 
-bool IsProcSelfMaps(const char* path, int flags) {
-  struct stat cur_stat;
+bool IsProcSelfMaps(const struct stat& cur_stat, int flags) {
   struct stat proc_stat;
   // This check works for /proc/self/maps itself as well as symlinks (unless AT_SYMLINK_NOFOLLOW is
-  // requested). As an added benefit it gracefully handles invalid pointers in path.
-  return stat(path, &cur_stat) == 0 && stat(PROC_SELF_MAPS, &proc_stat) == 0 &&
+  // requested). The caller has already resolved the target for this lookup.
+  return stat(PROC_SELF_MAPS, &proc_stat) == 0 &&
          !(S_ISLNK(cur_stat.st_mode) && (flags & AT_SYMLINK_NOFOLLOW)) &&
          cur_stat.st_ino == proc_stat.st_ino && cur_stat.st_dev == proc_stat.st_dev;
 }
@@ -248,12 +258,11 @@ bool IsProcSelfMaps(const char* path, int flags) {
 // Note that current selinux policies prevent us from mounting /proc/cpuinfo
 // (replicating what zygote process does) for executables hence we need to
 // emulate it here.
-const char* TryTranslateProcCpuinfoPath(const char* path, int flags) {
+const char* TryTranslateProcCpuinfoPath(const char* path, int flags, const struct stat& cur_stat) {
 #if defined(__ANDROID__)
-  struct stat cur_stat;
   struct stat cpuinfo_stat;
 
-  if (stat(path, &cur_stat) == -1 || stat("/proc/cpuinfo", &cpuinfo_stat) == -1) {
+  if (stat("/proc/cpuinfo", &cpuinfo_stat) == -1) {
     return nullptr;
   }
 
@@ -266,7 +275,7 @@ const char* TryTranslateProcCpuinfoPath(const char* path, int flags) {
     return kGuestCpuinfoPath;
   }
 #else
-  UNUSED(path, flags);
+  UNUSED(path, flags, cur_stat);
 #endif
   return nullptr;
 }
@@ -299,14 +308,28 @@ int OpenatProcCpuinfoForGuest(int dirfd, int flags, mode_t mode) {
 }  // namespace
 
 bool IsFileDescriptorEmulatedProcSelfMaps(int fd) {
+  // region digitalis
+  ScopedGuestSignalsDeferrer signals_deferrer;
+  // endregion
   return EmulatedFileDescriptors::GetInstance()->Contains(fd);
 }
 
 void CloseEmulatedProcSelfMapsFileDescriptor(int fd) {
+  // region digitalis
+  ScopedGuestSignalsDeferrer signals_deferrer;
+  // endregion
   EmulatedFileDescriptors::GetInstance()->Remove(fd);
 }
 
 // region digitalis
+void LockEmulatedFileDescriptorsForFork() {
+  EmulatedFileDescriptors::GetInstance()->LockForFork();
+}
+
+void UnlockEmulatedFileDescriptorsAfterFork() {
+  EmulatedFileDescriptors::GetInstance()->UnlockAfterFork();
+}
+
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 inline constexpr char kSystemArm64LibcxxPath[] = "/system/lib64/arm64/libc++.so";
 
@@ -380,17 +403,28 @@ const char* TryRedirectGuestLinker64(const char* path) {
 int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
   int host_flags = ToHostOpenFlags(guest_flags);
 
-  if (IsProcSelfMaps(path, host_flags)) {
+  // The three procfs checks used to walk the same guest path independently.
+  // Follow only a final link for the maps/cpuinfo identity checks. Keep the
+  // link's own identity for /proc/self/exe and always perform the real open.
+  struct stat link_stat;
+  struct stat target_stat;
+  const bool found = lstat(path, &link_stat) == 0;
+  const bool link = found && S_ISLNK(link_stat.st_mode);
+  const struct stat* target = found ? &link_stat : nullptr;
+  if (link) {
+    target = stat(path, &target_stat) == 0 ? &target_stat : nullptr;
+  }
+  if (target && IsProcSelfMaps(*target, host_flags)) {
     return OpenatProcSelfMapsForGuest(dirfd, host_flags, mode);
   }
 
   const char* real_path = nullptr;
-  if ((host_flags & AT_SYMLINK_NOFOLLOW) == 0) {
-    real_path = TryReadLinkToMainExecutableRealPath(path);
+  if (link && (host_flags & AT_SYMLINK_NOFOLLOW) == 0) {
+    real_path = TryMatchMainExecutableLink(link_stat.st_dev, link_stat.st_ino);
   }
 
-  if (real_path == nullptr) {
-    real_path = TryTranslateProcCpuinfoPath(path, host_flags);
+  if (target && real_path == nullptr) {
+    real_path = TryTranslateProcCpuinfoPath(path, host_flags, *target);
   }
 
   // region digitalis

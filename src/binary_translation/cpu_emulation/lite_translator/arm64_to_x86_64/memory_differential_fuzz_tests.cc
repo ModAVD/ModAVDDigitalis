@@ -96,6 +96,8 @@ class Arm64MemoryDifferentialFuzz : public ::testing::Test {
  protected:
   ThreadState state_{};
   uint64_t seed_ = 0;
+  // Whether PinBase gave an address of this state a tag.
+  bool tagged_ = false;
 
   void Seed(uint64_t s) { seed_ = s; }
   uint64_t Rnd() {
@@ -136,6 +138,7 @@ class Arm64MemoryDifferentialFuzz : public ::testing::Test {
   }
 
   InitState RandomInit() {
+    tagged_ = false;
     InitState in;
     for (int i = 0; i < 31; i++) in.x[i] = Rnd64();
     in.sp = Rnd64() & ~0xFULL;
@@ -172,8 +175,21 @@ class Arm64MemoryDifferentialFuzz : public ::testing::Test {
   enum Result { kDeclined, kMatch, kDiverge };
 
   // Runs the region through the lite JIT and the interpreter from identical
-  // register state AND identical scratch contents, then compares both.
+  // register state AND identical scratch contents, then compares both. Without
+  // tagged addresses in play, also translates it on that assumption.
   Result RunDifferential(const uint32_t* code, int n, const InitState& in, std::string* desc) {
+    Result result = RunDifferential(code, n, in, desc, /*assume_untagged_addresses=*/false);
+    if (result == kMatch && !tagged_) {
+      result = RunDifferential(code, n, in, desc, /*assume_untagged_addresses=*/true);
+    }
+    return result;
+  }
+
+  Result RunDifferential(const uint32_t* code,
+                         int n,
+                         const InitState& in,
+                         std::string* desc,
+                         bool assume_untagged_addresses) {
     GuestAddr start = ToGuestAddr(code);
     GuestAddr code_end = start + static_cast<GuestAddr>(n) * 4;
 
@@ -183,7 +199,11 @@ class Arm64MemoryDifferentialFuzz : public ::testing::Test {
     state_.cpu.insn_addr = start;
     MachineCode mc;
     auto [ok, stop] = TryLiteTranslateRegion(
-        start, &mc, LiteTranslateParams{.end_pc = code_end, .allow_dispatch = false});
+        start,
+        &mc,
+        LiteTranslateParams{.end_pc = code_end,
+                            .allow_dispatch = false,
+                            .assume_untagged_addresses = assume_untagged_addresses});
     if (!ok || stop > code_end || stop == start) return kDeclined;
     HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
     TestingRunGeneratedCode(&state_, AsHostCode(hc), stop);
@@ -264,6 +284,7 @@ class Arm64MemoryDifferentialFuzz : public ::testing::Test {
       // Any non-zero top byte. ARM64 ignores it on access; x86_64 does not even
       // consider such an address canonical, so both tiers must strip it.
       addr |= (0x11ULL + (Rnd() & 0x7f)) << 56;
+      tagged_ = true;
     }
     in->x[rn] = addr;
   }

@@ -382,7 +382,7 @@ class Assembler : public x86_32_or_x86_64::Assembler<Assembler> {
     }
   } kIsLabelOperand;
 
-  void EmitRex(auto extended_operands) {
+  [[gnu::always_inline]] void EmitRex(auto extended_operands) {
     static_assert(std::tuple_size_v<decltype(extended_operands)> == 2);
     uint8_t rex = Rex<0b0100>(std::get<0>(extended_operands)) | Rex(std::get<1>(extended_operands));
     if (rex) {
@@ -590,13 +590,12 @@ constexpr inline void Assembler::EmitBaseIndexDispOperand(ArgType base_modrm_and
     // We can omit zero displacement only if base isn't %rbp/%r13
     (this->*EmitBase)(base_modrm_and_sib);
   } else if (IsInRange<int8_t>(memory_operand.disp)) {
-    // If disp could it in byte then use byte-disp.
-    (this->*EmitBase)(base_modrm_and_sib | 0x40);
-    Emit8(memory_operand.disp);
+    EmitPair(static_cast<ArgType>(base_modrm_and_sib | 0x40),
+             static_cast<int8_t>(memory_operand.disp));
   } else {
     // Otherwise use full-disp.
-    (this->*EmitBase)(base_modrm_and_sib | 0x80);
-    Emit32(memory_operand.disp);
+    EmitPair(static_cast<ArgType>(base_modrm_and_sib | 0x80),
+             static_cast<int32_t>(memory_operand.disp));
   }
 }
 

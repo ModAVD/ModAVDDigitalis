@@ -21,29 +21,103 @@
 // Family: cryptographic extension (SHA/SM3/SM4/AES).
 // Methods:
 //   Sha512, Eor3, Bcax, Rax1, Xar, Sm4e, Sm4ekey, Sm3ss1, Sm3tt, Sm3partw1,
-//   Sm3partw2, CryptoAes, CryptoSha3Reg, CryptoSha2Reg
+//   Sm3partw2, CryptoAes, Sha3RegNi, CryptoSha3Reg, CryptoSha2Reg
 
+  // SHA512SU0/SU1: a sigma of FIPS 180-4 per qword. SHA512H/H2 bail.
   void Sha512(Decoder::Sha512Op op, uint8_t rd, uint8_t rn, uint8_t rm) {
-    UNUSED(op, rd, rn, rm);
-    Undefined();
+    const bool su0 = op == Decoder::Sha512Op::kSha512su0;
+    if (!su0 && op != Decoder::Sha512Op::kSha512su1) {
+      Undefined();
+      return;
+    }
+    SimdRegister d = AllocTempSimdReg();
+    SimdRegister x = AllocTempSimdReg();
+    SimdRegister acc = AllocTempSimdReg();
+    SimdRegister tmp = AllocTempSimdReg();
+    SimdRegister wrap = AllocTempSimdReg();
+    if (!success()) return;
+    LoadVReg(d, rd);
+    if (su0) {
+      // {Vd[1], Vn[0]}
+      as_.Movdqa(x, d);
+      LoadVReg(acc, rn);
+      as_.Shufpd(x, acc, int8_t{1});
+    } else {
+      LoadVReg(x, rn);
+    }
+    auto ror = [&](SimdRegister dst, int8_t count) {
+      as_.Movdqa(dst, x);
+      as_.Movdqa(wrap, x);
+      as_.Psrlq(dst, count);
+      as_.Psllq(wrap, static_cast<int8_t>(64 - count));
+      as_.Por(dst, wrap);
+    };
+    ror(acc, su0 ? 1 : 19);
+    ror(tmp, su0 ? 8 : 61);
+    as_.Pxor(acc, tmp);
+    as_.Psrlq(x, su0 ? int8_t{7} : int8_t{6});
+    as_.Pxor(acc, x);
+    as_.Paddq(d, acc);
+    if (!su0) {
+      LoadVReg(x, rm);
+      as_.Paddq(d, x);
+    }
+    StoreVReg(rd, d);
   }
 
-  // SHA3 (FEAT_SHA3): interpreter-only — bail.
+  // SHA3: EOR3, BCAX, RAX1, XAR.
   void Eor3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
-    UNUSED(rd, rn, rm, ra);
-    Undefined();
+    SimdRegister n = AllocTempSimdReg();
+    SimdRegister m = AllocTempSimdReg();
+    SimdRegister a = AllocTempSimdReg();
+    if (!success()) return;
+    LoadVReg(n, rn);
+    LoadVReg(m, rm);
+    LoadVReg(a, ra);
+    as_.Pxor(n, m);
+    as_.Pxor(n, a);
+    StoreVReg(rd, n);
   }
   void Bcax(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
-    UNUSED(rd, rn, rm, ra);
-    Undefined();
+    SimdRegister n = AllocTempSimdReg();
+    SimdRegister m = AllocTempSimdReg();
+    SimdRegister a = AllocTempSimdReg();
+    if (!success()) return;
+    LoadVReg(n, rn);
+    LoadVReg(m, rm);
+    LoadVReg(a, ra);
+    as_.Pandn(a, m);  // ~Va & Vm (x86 operand order).
+    as_.Pxor(n, a);
+    StoreVReg(rd, n);
   }
   void Rax1(uint8_t rd, uint8_t rn, uint8_t rm) {
-    UNUSED(rd, rn, rm);
-    Undefined();
+    SimdRegister n = AllocTempSimdReg();
+    SimdRegister m = AllocTempSimdReg();
+    SimdRegister wrap = AllocTempSimdReg();
+    if (!success()) return;
+    LoadVReg(n, rn);
+    LoadVReg(m, rm);
+    as_.Movdqa(wrap, m);
+    as_.Psllq(m, int8_t{1});
+    as_.Psrlq(wrap, int8_t{63});
+    as_.Por(m, wrap);
+    as_.Pxor(n, m);
+    StoreVReg(rd, n);
   }
   void Xar(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t imm6) {
-    UNUSED(rd, rn, rm, imm6);
-    Undefined();
+    SimdRegister n = AllocTempSimdReg();
+    SimdRegister m = AllocTempSimdReg();
+    if (!success()) return;
+    LoadVReg(n, rn);
+    LoadVReg(m, rm);
+    as_.Pxor(n, m);
+    if (imm6 != 0) {
+      as_.Movdqa(m, n);
+      as_.Psrlq(n, static_cast<int8_t>(imm6));
+      as_.Psllq(m, static_cast<int8_t>(64 - imm6));
+      as_.Por(n, m);
+    }
+    StoreVReg(rd, n);
   }
 
   // SM3/SM4 (interpreter only).
@@ -78,6 +152,8 @@
   //   AESMC Vd = MixColumns(Vn)                   = AESENC(AESDECLAST(Vn, 0), 0)
   //        (SubBytes/InvSubBytes and ShiftRows/InvShiftRows cancel, leaving Mix.)
   //   AESIMC Vd = InvMixColumns(Vn)               = AESIMC(Vn)
+  // Compilers emit AESE Vd,Vn + AESMC Vd,Vd and AESD Vd,Vn + AESIMC Vd,Vd back to back, which
+  // together are AESENC(Vd^Vn, 0) and AESDEC(Vd^Vn, 0).
   // opcode: 00=AESE, 01=AESD, 10=AESMC, 11=AESIMC. Bail to the interpreter if the
   // host lacks AES-NI.
   void CryptoAes(uint8_t rd, uint8_t rn, uint8_t opcode) {
@@ -96,7 +172,16 @@
         as_.Movdqu(xd, {.base = Assembler::rbp, .disp = vd_off});
         as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
         as_.Pxor(xd, xn);
-        if (opcode == 0b00) {
+        const uint32_t mix_columns = 0x4E286800u | opcode << 12 | rd << 5 | rd;
+        if (GetInsnAddr() + 8 <= params_.end_pc &&
+            GuestInsnAt(GetInsnAddr() + 4) == mix_columns) {
+          if (opcode == 0b00) {
+            as_.Aesenc(xd, xzero);
+          } else {
+            as_.Aesdec(xd, xzero);
+          }
+          IncrementInsnAddr(4);  // The caller only steps over the first instruction.
+        } else if (opcode == 0b00) {
           as_.Aesenclast(xd, xzero);
         } else {
           as_.Aesdeclast(xd, xzero);
@@ -156,11 +241,71 @@
     as_.Xorl(acc, t);
   }
 
+  // SHA1C/P/M (opcode 000/001/010), SHA256H/H2 (100/101) and SHA256SU1 (110) for hosts with
+  // SHA-NI. HeavyOptimizerFrontend::CryptoSha3Reg uses the same instructions and says more about
+  // the lane orders.
+  void Sha3RegNi(int32_t vd_off, int32_t vn_off, int32_t vm_off, uint8_t opcode) {
+    auto m = [](int32_t off) { return Assembler::Operand{.base = Assembler::rbp, .disp = off}; };
+    SimdRegister xd = AllocTempSimdReg();
+    SimdRegister xn = AllocTempSimdReg();
+    SimdRegister xm = AllocTempSimdReg();
+    if (!success()) { return; }
+    if (opcode <= 0b010) {
+      // The host adds the round constant K that Vm already contains.
+      static constexpr uint32_t kRoundConstants[] = {0x5A827999, 0x6ED9EBA1, 0x8F1BBCDC};
+      SimdRegister minus_k = AllocTempSimdReg();
+      Register k = AllocTempReg();
+      if (!success()) { return; }
+      as_.Movl(k, static_cast<int32_t>(-kRoundConstants[opcode]));
+      as_.Movd(minus_k, k);
+      as_.Pshufd(minus_k, minus_k, int8_t{0});
+      as_.Movdqu(xm, m(vm_off));
+      as_.Pshufd(xm, xm, int8_t{0b00'01'10'11});
+      as_.Paddd(xm, minus_k);
+      as_.Movd(xn, m(vn_off));  // e, added to the word of the first round
+      as_.Pslldq(xn, int8_t{12});
+      as_.Paddd(xm, xn);
+      as_.Movdqu(xd, m(vd_off));
+      as_.Pshufd(xd, xd, int8_t{0b00'01'10'11});
+      as_.Sha1rnds4(xd, xm, static_cast<int8_t>(opcode));
+      as_.Pshufd(xd, xd, int8_t{0b00'01'10'11});
+    } else if (opcode == 0b110) {
+      as_.Movdqu(xm, m(vm_off));
+      as_.Movdqa(xd, xm);
+      as_.Movdqu(xn, m(vn_off));
+      as_.Palignr(xd, xn, int8_t{4});
+      as_.Movdqu(xn, m(vd_off));
+      as_.Paddd(xd, xn);  // Vd + {n1,n2,n3,m0}
+      as_.Sha256msg2(xd, xm);
+    } else {
+      SimdRegister feba = xd, hgdc = xn, abcd = xm;
+      as_.Movdqu(feba, m(opcode == 0b100 ? vn_off : vd_off));  // {e,f,g,h}
+      as_.Movdqu(abcd, m(opcode == 0b100 ? vd_off : vn_off));
+      as_.Movdqa(hgdc, feba);
+      as_.Shufps(feba, abcd, int8_t{0b00'01'00'01});
+      as_.Shufps(hgdc, abcd, static_cast<int8_t>(0b10'11'10'11));
+      // SHA256RNDS2 reads W+K for its two rounds from xmm0, which is the last register to be
+      // handed out as a temp.
+      static_assert(kAllocatableRegisters<SimdRegister>[0] == Assembler::xmm0);
+      as_.Movdqu(Assembler::xmm0, m(vm_off));
+      as_.Sha256rnds2(hgdc, feba);  // the next {f,e,b,a}; its {h,g,d,c} is the old feba
+      as_.Pshufd(Assembler::xmm0, Assembler::xmm0, int8_t{0b01'00'11'10});
+      as_.Sha256rnds2(feba, hgdc);
+      as_.Shufps(
+          feba, hgdc, opcode == 0b100 ? static_cast<int8_t>(0b10'11'10'11) : int8_t{0b00'01'00'01});
+    }
+    as_.Movdqu(m(vd_off), xd);
+  }
+
   void CryptoSha3Reg(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t opcode) {
     if (opcode > 0b110) { Undefined(); return; }
     const int32_t vd_off = VRegOffset(rd);
     const int32_t vn_off = VRegOffset(rn);
     const int32_t vm_off = VRegOffset(rm);
+    if (host_platform::kHasSHA && opcode != 0b011) {
+      Sha3RegNi(vd_off, vn_off, vm_off, opcode);
+      return;
+    }
     SimdRegister xtmp = AllocTempSimdReg();
     Register r0 = AllocTempReg(), r1 = AllocTempReg(), r2 = AllocTempReg(),
              r3 = AllocTempReg(), r4 = AllocTempReg();
@@ -343,6 +488,23 @@
     }
     auto m = [](int32_t off) { return Assembler::Operand{.base = Assembler::rbp, .disp = off}; };
 
+    if (opcode != 0b00 && host_platform::kHasSHA) {
+      SimdRegister xn = AllocTempSimdReg();
+      if (!success()) { return; }
+      as_.Movdqu(xtmp, m(vd_off));
+      as_.Movdqu(xn, m(vn_off));
+      if (opcode == 0b01) {
+        // SHA1SU1: the host has the lanes in reverse.
+        as_.Pshufd(xtmp, xtmp, int8_t{0b00'01'10'11});
+        as_.Pshufd(xn, xn, int8_t{0b00'01'10'11});
+        as_.Sha1msg2(xtmp, xn);
+        as_.Pshufd(xtmp, xtmp, int8_t{0b00'01'10'11});
+      } else {
+        as_.Sha256msg1(xtmp, xn);  // SHA256SU0
+      }
+      as_.Movdqu(m(vd_off), xtmp);
+      return;
+    }
     if (opcode == 0b00) {
       // SHA1H: Sd = ROL(Sn, 30), upper 96 bits of Vd zeroed.
       as_.Movl(r0, m(vn_off + 0));

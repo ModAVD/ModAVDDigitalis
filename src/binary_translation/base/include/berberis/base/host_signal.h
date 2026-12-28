@@ -30,6 +30,7 @@ using HostSigset = sigset64_t;
 using HostStructSigaction = struct sigaction64;
 
 #define HostSigaddset sigaddset64
+#define HostSigdelset sigdelset64
 #define HostSigfillset sigfillset64
 #define HostSigaction sigaction64
 
@@ -39,6 +40,7 @@ using HostSigset = sigset_t;
 using HostStructSigaction = struct sigaction;
 
 #define HostSigaddset sigaddset
+#define HostSigdelset sigdelset
 #define HostSigfillset sigfillset
 #define HostSigaction sigaction
 

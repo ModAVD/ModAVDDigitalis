@@ -110,6 +110,7 @@ BERBERIS_CONST_ALIAS(uint64_t{0x0000'0000'0000'0000},
                      kVectorConst<uint64_t{0x0000'0000'0000'0000}>);
 
 BERBERIS_CONST_EXTERN(uint64_t{0x8000'0000'0000'00ff});
+BERBERIS_CONST_EXTERN(uint64_t{0x0001'0000'0000'0000});
 
 BERBERIS_CONST_ALIAS(int8_t{-1}, kVectorConst<uint64_t{0xffff'ffff'ffff'ffff}>);
 BERBERIS_CONST_ALIAS(uint8_t{0xff}, kVectorConst<uint64_t{0xffff'ffff'ffff'ffff}>);

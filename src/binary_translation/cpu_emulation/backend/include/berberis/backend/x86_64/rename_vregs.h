@@ -17,6 +17,7 @@
 #ifndef BERBERIS_BACKEND_X86_64_RENAME_VREGS_H_
 #define BERBERIS_BACKEND_X86_64_RENAME_VREGS_H_
 
+#include "berberis/backend/x86_64/liveness_analyzer.h"
 #include "berberis/backend/x86_64/machine_ir.h"
 #include "berberis/base/arena_vector.h"
 #include "berberis/base/logging.h"
@@ -28,25 +29,47 @@ class VRegMap {
  public:
   explicit VRegMap(MachineIR* machine_ir)
       : machine_ir_(machine_ir),
-        map_(
-            machine_ir->NumBasicBlocks(),
-            ArenaVector<MachineReg>(machine_ir->NumVReg(), kInvalidMachineReg, machine_ir->arena()),
-            machine_ir->arena()),
-        max_width_reg_class_(machine_ir->NumVReg(), nullptr, machine_ir->arena()) {}
+        liveness_(machine_ir),
+        vregs_(machine_ir->NumVReg(), VReg{}, machine_ir->arena()),
+        map_(machine_ir->arena()) {}
 
   // Rename vregs so that they have different numbers in different basic blocks.
-  // Remember the mapping, so that it can be retrieved by Get().
+  // Remember the mapping of those that are live-in somewhere, so that it can be retrieved by Get().
   void AssignNewVRegs();
 
-  MachineReg Get(MachineReg reg, const MachineBasicBlock* bb);
+  // Liveness of the vregs before renaming.
+  [[nodiscard]] const LivenessAnalyzer& liveness() const { return liveness_; }
+
+  MachineReg Get(MachineReg reg, const MachineBasicBlock* bb) {
+    const int live_in = vregs_[reg.GetVRegIndex()].live_in;
+    CHECK_NE(live_in, -1);
+    MachineReg& mapped_reg = map_[bb->id() * num_live_in_ + live_in];
+    if (mapped_reg == kInvalidMachineReg) {
+      mapped_reg = machine_ir_->AllocVReg();
+    }
+    return mapped_reg;
+  }
+
   [[nodiscard]] const MachineRegClass* GetMaxRegClass(MachineReg reg) const {
-    return max_width_reg_class_.at(reg.GetVRegIndex());
+    return vregs_[reg.GetVRegIndex()].max_width_reg_class;
   }
 
  private:
+  struct VReg {
+    const MachineRegClass* max_width_reg_class = nullptr;
+    // Basic block where the vreg was seen last, and its number there.
+    const MachineBasicBlock* bb = nullptr;
+    MachineReg mapped_reg;
+    // Column in the map, if the vreg is live-in somewhere.
+    int live_in = -1;
+  };
+
   MachineIR* machine_ir_;
-  ArenaVector<ArenaVector<MachineReg>> map_;
-  ArenaVector<const MachineRegClass*> max_width_reg_class_;
+  LivenessAnalyzer liveness_;
+  ArenaVector<VReg> vregs_;
+  size_t num_live_in_ = 0;
+  // A row for each basic block. Most vregs are local to a basic block and have no column.
+  ArenaVector<MachineReg> map_;
 };
 
 void RenameVRegs(MachineIR* machine_ir);

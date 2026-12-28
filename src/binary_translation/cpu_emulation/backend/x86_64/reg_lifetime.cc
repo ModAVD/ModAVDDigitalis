@@ -27,9 +27,16 @@
 
 namespace berberis::x86_64 {
 
+void RegLifetimeCounter::AddLifetime(MachineReg reg, const RegLifetime& lifetime) {
+  auto& entry = lifetime_map_.at(reg.GetVRegIndex());
+  if (!entry.has_value()) {
+    mapped_vregs_.push_back(reg.GetVRegIndex());
+  }
+  entry = lifetime;
+}
+
 void RegLifetimeCounter::AddLiveInLifetime(const MachineReg& reg, RegType reg_type) {
-  lifetime_map_.at(reg.GetVRegIndex()) =
-      RegLifetime{.start_pos = 0, .end_pos = 0, .reg_type = reg_type};
+  AddLifetime(reg, {.start_pos = 0, .end_pos = 0, .reg_type = reg_type});
 }
 
 void RegLifetimeCounter::Count(MachineBasicBlock* bb) {
@@ -71,15 +78,14 @@ std::optional<size_t> RegLifetimeCounter::UpdateLastUse(MachineReg reg,
 
 void RegLifetimeCounter::CountRegLifetimeMap(MachineBasicBlock* bb) {
   CHECK(!bb->insn_list().empty());
-  std::fill(lifetime_map_.begin(), lifetime_map_.end(), std::nullopt);
+  for (uint32_t vreg_index : mapped_vregs_) {
+    lifetime_map_[vreg_index] = std::nullopt;
+  }
+  mapped_vregs_.clear();
   // First get all live_ins.
   for (auto reg : bb->live_in()) {
     if (reg.IsVReg()) {
-      lifetime_map_[reg.GetVRegIndex()] = RegLifetime{
-          .start_pos = 0,
-          .end_pos = 0,
-          .reg_type = RegType::kUnknown,
-      };
+      AddLifetime(reg, {.start_pos = 0, .end_pos = 0, .reg_type = RegType::kUnknown});
     }
   }
 
@@ -105,10 +111,7 @@ void RegLifetimeCounter::CountRegLifetimeMap(MachineBasicBlock* bb) {
         continue;
       }
       if (!LifetimeAt(reg).has_value()) {
-        lifetime_map_[reg.GetVRegIndex()] = RegLifetime{
-            .start_pos = pos,
-            .reg_type = RegType::kUnknown,
-        };
+        AddLifetime(reg, {.start_pos = pos, .reg_type = RegType::kUnknown});
       }
       auto& lifetime = lifetime_map_.at(reg.GetVRegIndex()).value();
       lifetime.end_pos = pos + 1;
@@ -181,12 +184,10 @@ void RegLifetimeCounter::CountRegLifetimes(MachineBasicBlock* bb) {
   // This is more complicated than just going through insn_list and checking for
   // start/ends but that would require O(insns * regs) time to loop over regs while
   // this is O(insns) + O(regs) at the expense of using more memory.
-  for (const auto& lifetime_opt : lifetime_map_) {
-    if (lifetime_opt.has_value()) {
-      auto lifetime = lifetime_opt.value();
-      increment_map[lifetime.start_pos].Increment(lifetime.reg_type);
-      increment_map[lifetime.end_pos].Decrement(lifetime.reg_type);
-    }
+  for (uint32_t vreg_index : mapped_vregs_) {
+    const auto& lifetime = lifetime_map_[vreg_index].value();
+    increment_map[lifetime.start_pos].Increment(lifetime.reg_type);
+    increment_map[lifetime.end_pos].Decrement(lifetime.reg_type);
   }
 
   RegLifetimeCount current_count = {

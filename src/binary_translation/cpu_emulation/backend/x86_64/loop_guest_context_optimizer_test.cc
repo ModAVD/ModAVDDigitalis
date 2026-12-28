@@ -362,7 +362,7 @@ TEST(MachineIRLoopGuestContextOptimizer, GenerateGetInsns) {
     mem_reg_map[GetThreadStateFlagOffset()] = mapped_reg4;
   }
 
-  GenerateGetInsns(&machine_ir, bb, mem_reg_map);
+  GenerateGetInsns(&machine_ir, bb, mem_reg_map, GetMappedOffsets(&machine_ir, mem_reg_map));
 
   EXPECT_EQ(
       bb->insn_list().size(),
@@ -426,7 +426,7 @@ TEST(MachineIRLoopGuestContextOptimizer, GeneratePutInsns) {
     mem_reg_map[GetThreadStateFlagOffset()] = mapped_reg4;
   }
 
-  GeneratePutInsns(&machine_ir, bb, mem_reg_map);
+  GeneratePutInsns(&machine_ir, bb, mem_reg_map, GetMappedOffsets(&machine_ir, mem_reg_map));
 
   EXPECT_EQ(
       bb->insn_list().size(),
@@ -507,7 +507,8 @@ TEST(MachineIRLoopGuestContextOptimizer, GeneratePreloop) {
     mem_reg_map[GetThreadStateFlagOffset()] = mapped_reg4;
   }
 
-  GenerateGetsInPreloop(&machine_ir, &loop, mem_reg_map);
+  GenerateGetsInPreloop(
+      &machine_ir, &loop, mem_reg_map, GetMappedOffsets(&machine_ir, mem_reg_map));
   ASSERT_EQ(CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
 
   EXPECT_EQ(
@@ -589,7 +590,8 @@ TEST(MachineIRLoopGuestContextOptimizer, GenerateAfterloop) {
     mem_reg_map[GetThreadStateFlagOffset()] = mapped_reg4;
   }
 
-  GeneratePutsInPostloop(&machine_ir, &loop, mem_reg_map);
+  GeneratePutsInPostloop(
+      &machine_ir, &loop, mem_reg_map, GetMappedOffsets(&machine_ir, mem_reg_map));
   ASSERT_EQ(CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
 
   EXPECT_EQ(
@@ -658,7 +660,8 @@ TEST(MachineIRLoopGuestContextOptimizer, GenerateMultiplePreloops) {
   MappedRegInfo mapped_reg1 = {reg1, MovType::kMovq, true};
   mem_reg_map[GetThreadStateRegOffset(0)] = mapped_reg1;
 
-  GenerateGetsInPreloop(&machine_ir, &loop, mem_reg_map);
+  GenerateGetsInPreloop(
+      &machine_ir, &loop, mem_reg_map, GetMappedOffsets(&machine_ir, mem_reg_map));
   ASSERT_EQ(CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
 
   EXPECT_EQ(preloop1->insn_list().size(), 2UL);
@@ -711,7 +714,8 @@ TEST(MachineIRLoopGuestContextOptimizer, GenerateMultiplePostloops) {
   MappedRegInfo mapped_reg1 = {reg1, MovType::kMovq, true};
   mem_reg_map[GetThreadStateRegOffset(0)] = mapped_reg1;
 
-  GeneratePutsInPostloop(&machine_ir, &loop, mem_reg_map);
+  GeneratePutsInPostloop(
+      &machine_ir, &loop, mem_reg_map, GetMappedOffsets(&machine_ir, mem_reg_map));
   ASSERT_EQ(CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
 
   EXPECT_EQ(postloop1->insn_list().size(), 2UL);
@@ -970,7 +974,7 @@ TEST(MachineIRLoopGuestContextOptimizer, RemovePutInLoopWithMultipleExits) {
       &machine_ir, put_insn, kMachineOpMovqMemBaseDispReg, mapped_reg, GetThreadStateRegOffset(0));
 }
 
-TEST(MachineIRLoopGuestContextOptimizer, CountGuestRegAccesses) {
+TEST(MachineIRLoopGuestContextOptimizer, CollectLoopAccesses) {
   Arena arena;
   MachineIR machine_ir(&arena);
 
@@ -1013,13 +1017,15 @@ TEST(MachineIRLoopGuestContextOptimizer, CountGuestRegAccesses) {
   loop.AddToBody(body2);
   loop.AddEntryBlock(body1);
 
-  auto guest_access_count = CountGuestRegAccesses(&machine_ir, &loop);
-  EXPECT_EQ(guest_access_count[GetThreadStateRegOffset(0)], 1);
-  EXPECT_EQ(guest_access_count[GetThreadStateRegOffset(1)], 2);
+  auto accesses = CollectLoopAccesses(&machine_ir, &loop);
+  EXPECT_EQ(accesses.insns.size(),
+            DoesCpuStateHaveDedicatedSimdRegs() || DoesCpuStateHaveDedicatedVecRegs() ? 5UL : 3UL);
+  EXPECT_EQ(accesses.At(GetThreadStateRegOffset(0)).count, 1);
+  EXPECT_EQ(accesses.At(GetThreadStateRegOffset(1)).count, 2);
   if (DoesCpuStateHaveDedicatedSimdRegs()) {
-    EXPECT_EQ(guest_access_count[GetThreadStateSimdRegOffset(0)], 2);
+    EXPECT_EQ(accesses.At(GetThreadStateSimdRegOffset(0)).count, 2);
   } else if (DoesCpuStateHaveDedicatedVecRegs()) {
-    EXPECT_EQ(guest_access_count[GetThreadStateVRegOffset(0)], 2);
+    EXPECT_EQ(accesses.At(GetThreadStateVRegOffset(0)).count, 2);
   }
 }
 
@@ -1058,7 +1064,7 @@ TEST(MachineIRLoopGuestContextOptimizer, GetOffsetCounters) {
   loop.AddToBody(body2);
   loop.AddEntryBlock(body1);
 
-  auto counters = GetSortedOffsetCounters(&machine_ir, &loop);
+  auto counters = GetSortedOffsetCounters(&machine_ir, CollectLoopAccesses(&machine_ir, &loop));
   EXPECT_EQ(counters.size(), 3UL);
   EXPECT_EQ(std::get<0>(counters[0]), GetThreadStateRegOffset(0));
   EXPECT_EQ(std::get<1>(counters[0]), 3);

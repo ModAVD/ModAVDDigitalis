@@ -199,6 +199,34 @@ void RunFmaSingle(ThreadState* state, uint32_t args) {
   std::memcpy(&state->cpu.v[rd], result, sizeof(result));
 }
 
+void RunFpEstimate(ThreadState* state, uint32_t args) {
+  Interpreter interpreter(state);
+  const unsigned rd = args & 31;
+  const unsigned rn = (args >> 5) & 31;
+  const bool rsqrt = args & (1u << 10);
+  const unsigned esize = args & (1u << 11) ? 8 : 4;
+  const unsigned size = (args >> 12) & 3;
+  const unsigned bytes = size == 0 ? esize : size * 8;
+
+  // Read all of Vn before replacing Vd, and clear Vd above the result.
+  const __uint128_t src = state->cpu.v[rn];
+  __uint128_t result = 0;
+  for (unsigned offset = 0; offset < bytes; offset += esize) {
+    uint64_t lane = 0;
+    std::memcpy(&lane, reinterpret_cast<const uint8_t*>(&src) + offset, esize);
+    lane = interpreter.FpEstimate(lane, esize * 8, rsqrt);
+    std::memcpy(reinterpret_cast<uint8_t*>(&result) + offset, &lane, esize);
+  }
+  state->cpu.v[rd] = result;
+}
+
+void RunIcIvau(GuestAddr addr) {
+  constexpr GuestAddr kCacheLine = 64;  // As CTR_EL0 says.
+  // Pointers to the heap are tagged. Code runs at the address without the tag.
+  const GuestAddr line = Interpreter::ApplyTbi(addr) & ~(kCacheLine - 1);
+  InvalidateGuestRange(line, line + kCacheLine);
+}
+
 void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache) {
   // Create interpreter/decoder ONCE and reuse across instructions.
   // This eliminates per-instruction construction overhead (~60% of cost).
@@ -220,15 +248,14 @@ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache) 
       break;
     }
 
-    // always check cache after each instruction
-    // Previously only checked on non-sequential PCs (branches). This caused
-    // the interpreter to run over JIT'd code at consecutive PCs, executing
-    // up to 500 instructions at interpreter speed when JIT'd code was available.
+    // Only stay for code that is known to need the interpreter, or that another
+    // thread is translating right now. A PC nobody has translated yet must leave
+    // too: only the dispatcher translates it, so running on here would keep the
+    // rest of a hot loop in the interpreter for good.
     GuestAddr new_pc = state->cpu.insn_addr;
     if (new_pc == 0) break;
-    auto code = cache->GetHostCodePtr(new_pc)->load();
-    if (code != kEntryInterpret && code != kEntryNotTranslated &&
-        code != kEntryTranslating) {
+    auto code = cache->PeekHostCode(new_pc);
+    if (code != kEntryInterpret && code != kEntryTranslating) {
       break;
     }
   }

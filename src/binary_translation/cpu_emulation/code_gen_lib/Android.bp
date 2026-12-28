@@ -180,6 +180,24 @@ cc_library_static {
         "libberberis_runtime_primitives_headers",
     ],
 }
+
+cc_test_library {
+    name: "libberberis_code_gen_lib_arm64_unit_tests",
+    defaults: ["berberis_arm64_defaults"],
+    host_supported: true,
+    srcs: ["code_gen_lib_test.cc"],
+    header_libs: [
+        "berberis_test_utils_headers",
+        "libberberis_base_headers",
+        "libberberis_code_gen_lib_headers",
+        "libberberis_guest_abi_arm64_headers",
+        "libberberis_guest_state_arm64_headers",
+        "libberberis_runtime_primitives_headers",
+    ],
+    shared: {
+        enabled: false,
+    },
+}
 // endregion
 
 cc_test_library {

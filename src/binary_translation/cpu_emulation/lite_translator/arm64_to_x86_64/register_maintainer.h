@@ -17,58 +17,48 @@
 #ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REGISTER_MAINTAINER_H_
 #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REGISTER_MAINTAINER_H_
 
+#include <cstdint>
 #include <optional>
 
 #include "berberis/base/checks.h"
 
 namespace berberis {
 
-template <typename RegType>
-class RegMaintainer {
- public:
-  RegMaintainer() : reg_(std::nullopt), modified_(false) {}
-
-  RegType GetMapped() const { return reg_.value(); }
-  void Map(RegType reg) { reg_ = std::optional<RegType>(reg); }
-  bool IsMapped() const { return reg_.has_value(); }
-  void NoticeModified() { modified_ = true; }
-  bool IsModified() const { return modified_; }
-
- private:
-  std::optional<RegType> reg_;
-  bool modified_;
-};
-
+// Which host register holds each guest register, and which of them have to be stored.
 template <typename RegType, unsigned size>
 class RegisterFileMaintainer {
  public:
   RegType GetMapped(unsigned i) const {
-    CHECK_LT(i, size);
-    return arr_[i].GetMapped();
+    CHECK(IsMapped(i));
+    return *arr_[i];
   }
 
   void Map(unsigned i, RegType reg) {
     CHECK_LT(i, size);
-    arr_[i].Map(reg);
+    arr_[i] = reg;
+    mapped_ |= uint32_t{1} << i;
   }
 
   bool IsMapped(unsigned i) const {
     CHECK_LT(i, size);
-    return arr_[i].IsMapped();
+    return (mapped_ >> i) & 1;
   }
 
   void NoticeModified(unsigned i) {
     CHECK_LT(i, size);
-    arr_[i].NoticeModified();
+    modified_ |= uint32_t{1} << i;
   }
 
-  bool IsModified(unsigned i) const {
-    CHECK_LT(i, size);
-    return arr_[i].IsModified();
-  }
+  // One bit per guest register.
+  uint32_t mapped() const { return mapped_; }
+  uint32_t modified() const { return modified_; }
 
  private:
-  RegMaintainer<RegType> arr_[size];
+  static_assert(size <= 32);
+
+  std::optional<RegType> arr_[size];
+  uint32_t mapped_ = 0;
+  uint32_t modified_ = 0;
 };
 
 }  // namespace berberis

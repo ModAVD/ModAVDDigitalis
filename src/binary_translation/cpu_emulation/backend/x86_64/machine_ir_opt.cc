@@ -18,6 +18,7 @@
 #include <algorithm>
 // endregion
 #include <bitset>
+#include <cstdint>
 #include <iterator>
 // region digitalis
 #include <utility>
@@ -27,7 +28,6 @@
 #include "berberis/backend/x86_64/machine_ir.h"
 #include "berberis/backend/x86_64/machine_ir_analysis.h"
 #include "berberis/backend/x86_64/machine_ir_opt.h"
-#include "berberis/backend/x86_64/vreg_bit_set.h"
 #include "berberis/base/arena_vector.h"
 
 namespace berberis::x86_64 {
@@ -35,71 +35,76 @@ namespace berberis::x86_64 {
 // TODO(b/232598137): Move more code in this file into the anonymous namespace.
 namespace {
 
-// Wrapper function for VRegBitSet, to ensure safe behavior of hardware registers - in particular,
-// all hardware registers are considered to be used (and thus not dead). Hardware registers are not
-// optimized, for efficiency's sake.
-class RegUsageBitSet {
+// region digitalis
+// Which virtual registers are used behind the current instruction of a block. Ensures safe behavior
+// of hardware registers - in particular, all hardware registers are considered to be used (and thus
+// not dead). Hardware registers are not optimized, for efficiency's sake.
+class RegUsage {
  public:
-  RegUsageBitSet(const MachineIR* machine_ir)
-      : reg_set_(machine_ir->NumVReg(), machine_ir->arena()) {}
+  RegUsage(const MachineIR* machine_ir)
+      : used_in_block_(machine_ir->NumVReg(), 0, machine_ir->arena()) {}
 
-  void Set(MachineReg reg) {
+  // Nothing is used at the end of the next block until SetLiveOut().
+  void StartBlock() { block_ += 2; }
+
+  void SetLiveOut(MachineReg reg) {
     if (reg.IsVReg()) {
-      reg_set_.Set(reg);
+      auto& used = used_in_block_[reg.GetVRegIndex()];
+      used = block_ | (used & kIsInput);
+    }
+  }
+
+  void SetInput(MachineReg reg) {
+    if (reg.IsVReg()) {
+      used_in_block_[reg.GetVRegIndex()] = block_ | kIsInput;
     }
   }
 
   void Reset(MachineReg reg) {
     if (reg.IsVReg()) {
-      reg_set_.Reset(reg);
+      used_in_block_[reg.GetVRegIndex()] &= kIsInput;
     }
   }
 
   bool operator[](MachineReg reg) const {
     if (reg.IsVReg()) {
-      return reg_set_[reg];
+      return (used_in_block_[reg.GetVRegIndex()] & ~kIsInput) == block_;
     } else {
       return true;
     }
   }
 
-  void ResetAll() { reg_set_.ResetAll(); }
+  // Whether SetInput() was called in any block.
+  bool IsInputAnywhere(MachineReg reg) const {
+    return !reg.IsVReg() || (used_in_block_[reg.GetVRegIndex()] & kIsInput);
+  }
 
  private:
-  VRegBitSet reg_set_;
+  static constexpr uint32_t kIsInput = 1;
+
+  // The last block that used the register, with kIsInput as a flag. There is
+  // no need to clear this between blocks.
+  ArenaVector<uint32_t> used_in_block_;
+  uint32_t block_ = 0;
 };
 
-bool AreResultsUsed(const berberis::MachineInsn* insn, const RegUsageBitSet& is_reg_used) {
-  for (int i = 0; i < insn->NumRegOperands(); ++i) {
-    if (insn->RegKindAt(i).IsDef() && is_reg_used[insn->RegAt(i)]) {
-      return true;
-    }
-  }
-  return false;
-}
-
-void SetInsnResultsUnused(const berberis::MachineInsn* insn, RegUsageBitSet& is_reg_used) {
+// Returns whether the instruction had a result in use.
+bool SetInsnResultsUnused(const berberis::MachineInsn* insn, RegUsage& is_reg_used) {
+  bool was_used = false;
   for (int i = 0; i < insn->NumRegOperands(); ++i) {
     if (insn->RegKindAt(i).IsDef()) {
+      was_used |= is_reg_used[insn->RegAt(i)];
       is_reg_used.Reset(insn->RegAt(i));
     }
   }
+  return was_used;
 }
-
-// region digitalis
-// void SetInsnArgumentsUsed(const berberis::MachineInsn* insn, RegUsageBitSet& is_reg_used) {
-void SetInsnArgumentsUsed(const berberis::MachineInsn* insn,
-                          RegUsageBitSet& is_reg_used,
-                          RegUsageBitSet* inputs = nullptr) {
 // endregion
+
+void SetInsnArgumentsUsed(const berberis::MachineInsn* insn, RegUsage& is_reg_used) {
   for (int i = 0; i < insn->NumRegOperands(); ++i) {
     if (insn->RegKindAt(i).IsInput()) {
-      is_reg_used.Set(insn->RegAt(i));
-      // region digitalis
-      if (inputs) {
-        inputs->Set(insn->RegAt(i));
-      }
-      // endregion
+      is_reg_used.SetInput(insn->RegAt(i));
     }
   }
 }
@@ -199,30 +204,34 @@ void RemoveNopCopyAndMovq(MachineIR* machine_ir) {
 }
 
 void RemoveDeadCode(MachineIR* machine_ir) {
-  RegUsageBitSet is_reg_used(machine_ir);
+  RegUsage is_reg_used(machine_ir);
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  RegUsageBitSet inputs(machine_ir);
   ArenaVector<std::pair<MachineBasicBlock*, MachineInsnList::iterator>> flag_reads(
       machine_ir->arena());
 #endif
 // endregion
 
   for (auto* bb : machine_ir->bb_list()) {
-    is_reg_used.ResetAll();
+    is_reg_used.StartBlock();
 
     for (auto vreg : bb->live_out()) {
-      is_reg_used.Set(vreg);
+      is_reg_used.SetLiveOut(vreg);
     }
 
     // Go from end to begin removing all unused instructions.
     for (auto insn_it = bb->insn_list().rbegin(); insn_it != bb->insn_list().rend();) {
       berberis::MachineInsn* insn = *insn_it++;
 
-      if (!insn->has_side_effects() && !AreResultsUsed(insn, is_reg_used)) {
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+      const bool are_xor_flags_dead =
+          insn->opcode() == kMachineOpXorlRegImm && !is_reg_used[insn->RegAt(1)];
+#endif
+// endregion
+      if (!SetInsnResultsUnused(insn, is_reg_used) && !insn->has_side_effects()) {
         // Note non trivial way in which reverse_iterator is erased.
         insn_it = MachineInsnList::reverse_iterator(bb->insn_list().erase(insn_it.base()));
-        SetInsnResultsUnused(insn, is_reg_used);
         continue;
       }
 
@@ -230,9 +239,8 @@ void RemoveDeadCode(MachineIR* machine_ir) {
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
       // Replace only the final XOR when its own host flags are dead. The
       // ordinary reverse walk retains any independently used AND or COPY.
-      if (insn->opcode() == kMachineOpXorlRegImm && !insn->has_side_effects() &&
-          AsMachineInsnX86_64(insn)->imm() == CPUState::kFlagCarry &&
-          !is_reg_used[insn->RegAt(1)] && insn->RegAt(0).IsVReg() &&
+      if (are_xor_flags_dead && !insn->has_side_effects() &&
+          AsMachineInsnX86_64(insn)->imm() == CPUState::kFlagCarry && insn->RegAt(0).IsVReg() &&
           bb != machine_ir->bb_list().front() && IsEqualSubtractionNZCV(bb, insn_it.base())) {
         insn = machine_ir->NewInsn<MovlRegImm>(insn->RegAt(0),
                                                CPUState::kFlagZero | CPUState::kFlagCarry);
@@ -240,17 +248,12 @@ void RemoveDeadCode(MachineIR* machine_ir) {
       }
 #endif
 // endregion
-      SetInsnResultsUnused(insn, is_reg_used);
+      SetInsnArgumentsUsed(insn, is_reg_used);
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-      SetInsnArgumentsUsed(insn, is_reg_used, &inputs);
       if (insn->opcode() == kMachineOpReadFlagsWithOverflow && !insn->has_side_effects()) {
         flag_reads.emplace_back(bb, insn_it.base());
       }
-#else
-// endregion
-      SetInsnArgumentsUsed(insn, is_reg_used);
-// region digitalis
 #endif
 // endregion
     }  // For insn in bb
@@ -265,12 +268,12 @@ void RemoveDeadCode(MachineIR* machine_ir) {
     return;
   }
   auto& dead_flags = is_reg_used;
-  dead_flags.ResetAll();
+  dead_flags.StartBlock();
   bool removed = false;
   for (auto [bb, it] : flag_reads) {
     MachineReg raw = (*it)->RegAt(0);
-    if (!inputs[raw]) {
-      dead_flags.Set(raw);
+    if (!is_reg_used.IsInputAnywhere(raw)) {
+      dead_flags.SetLiveOut(raw);
       bb->insn_list().erase(it);
       removed = true;
     }

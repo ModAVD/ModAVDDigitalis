@@ -26,4 +26,8 @@ bool IsProgramCounterProperlyAlignedForArch(GuestAddr pc) {
   return (pc & 0b11) == 0b00;
 }
 
+size_t GetNumUnusedProgramCounterBits() {
+  return 0;
+}
+
 }  // namespace berberis

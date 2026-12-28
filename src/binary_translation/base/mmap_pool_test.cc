@@ -16,6 +16,12 @@
 
 #include "gtest/gtest.h"
 
+#include <sys/mman.h>
+
+#include <array>
+#include <atomic>
+#include <barrier>
+#include <cerrno>
 #include <cstddef>
 #include <thread>
 
@@ -35,10 +41,8 @@ class MmapPoolTest : public ::testing::Test {
 
   size_t ListLength() {
     size_t length = 0;
-    Pool::Node* node = Pool::g_nodes_with_available_blocks_.TopForTesting();
-    while (node) {
-      length++;
-      node = node->next;
+    for (auto& slot : Pool::slots_) {
+      length += slot.load(std::memory_order_relaxed) != nullptr;
     }
     return length;
   }
@@ -79,11 +83,54 @@ TEST_F(MmapPoolTest, Smoke) {
   EXPECT_EQ(ListLength(), 2u);
   p2[kBlockSize - 1] = 'B';
 
+  // Probe immediately. Creating a death-test subprocess can itself reuse
+  // the released address. First verify that this mapping can be queried.
+  unsigned char resident;
+  ASSERT_EQ(mincore(p3, 1, &resident), 0);
   Pool::Free(p3);
-  // Length doesn't change!
+  const int result = mincore(p3, 1, &resident);
+  const int error = errno;
+  EXPECT_EQ(result, -1);
+  EXPECT_EQ(error, ENOMEM);
   EXPECT_EQ(ListLength(), 2u);
-  // The block is unmapped.
-  EXPECT_DEATH(p3[kBlockSize - 1] = 'C', "");
+}
+
+TEST_F(MmapPoolTest, ConcurrentOwnershipAndOverflow) {
+  // More simultaneous owners than slots. Observe only at quiescent points.
+  constexpr size_t kThreads = 4;
+  constexpr size_t kRounds = 32;
+  std::array<void*, kThreads> live{};
+  std::array<std::thread, kThreads> threads;
+  std::barrier<> phase(kThreads + 1);
+  for (size_t i = 0; i < kThreads; ++i) {
+    threads[i] = std::thread([&, i]() {
+      for (size_t n = 0; n < kRounds; ++n) {
+        live[i] = Pool::Alloc();
+        phase.arrive_and_wait();
+        phase.arrive_and_wait();
+        Pool::Free(live[i]);
+        phase.arrive_and_wait();
+        phase.arrive_and_wait();
+      }
+    });
+  }
+  for (size_t n = 0; n < kRounds; ++n) {
+    phase.arrive_and_wait();
+    EXPECT_EQ(ListLength(), 0u);
+    for (size_t i = 0; i < kThreads; ++i) {
+      EXPECT_NE(live[i], nullptr);
+      for (size_t j = 0; j < i; ++j) {
+        EXPECT_NE(live[i], live[j]);
+      }
+    }
+    phase.arrive_and_wait();
+    phase.arrive_and_wait();
+    EXPECT_EQ(ListLength(), kSizeLimit / kBlockSize);
+    phase.arrive_and_wait();
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
 }
 
 TEST_F(MmapPoolTest, Stress) {
@@ -96,8 +143,7 @@ TEST_F(MmapPoolTest, Stress) {
         char* block = static_cast<char*>(Pool::Alloc());
         block[kBlockSize - 1] = 'a';
         Pool::Free(block);
-        // ListLength isn't thread-safe, so we cannot use it here. So we just expect that
-        // Alloc/Free cycles do not result in a crash.
+        // The number of occupied slots is only stable after all workers join.
       }
     });
   }

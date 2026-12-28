@@ -37,6 +37,10 @@
 #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
 
 #include "binary_search.h"
+#include "vulkan_borrow_submit_array.h"
+#include "vulkan_borrow_barrier_array.h"
+#include "vulkan_borrow_descriptor_array.h"
+#include "vulkan_borrow_submit2_array.h"
 #endif
 
 // Note: we only need these defines at the end of xvulkan_xml-inl.h and would like to not include it

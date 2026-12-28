@@ -111,9 +111,8 @@ class SemanticsPlayer {
 
   void Bitfield(const typename Decoder::BitfieldArgs& args) {
     Register src = GetRegOrZero(args.src);
-    Register dst_val = (args.opcode == Decoder::BitfieldOpcode::kBfm)
-                           ? GetRegOrZero(args.dst)
-                           : listener_->GetImm(0);
+    // Only BFM merges with the old destination; the others ignore dst_val.
+    Register dst_val = (args.opcode == Decoder::BitfieldOpcode::kBfm) ? GetRegOrZero(args.dst) : src;
     Register result = listener_->Bitfield(args.opcode, args.is_64bit, dst_val, src,
                                           args.immr, args.imms);
     SetRegOrIgnore(args.dst, result);
@@ -147,7 +146,7 @@ class SemanticsPlayer {
       Register ret_addr = listener_->GetImm(listener_->GetInsnAddr() + 4);
       listener_->SetReg(30, ret_addr);
     }
-    listener_->BranchRegister(target);
+    listener_->BranchRegister(target, args.is_link);
   }
 
   void CompareAndBranch(const typename Decoder::CompareAndBranchArgs& args) {
@@ -206,18 +205,14 @@ class SemanticsPlayer {
   void LoadStorePair(const typename Decoder::LoadStorePairArgs& args) {
     Register base = GetRegOrSp(args.rn);
 
-    // For pre-index and signed-offset, compute address with offset.
-    // // For pre-index, compute address first and write back.
-    // Register addr = base;
-    // if (args.is_preindex) {
-    //   addr = listener_->AddImm(base, args.offset);
-    // }
+    // The pre-index form writes the sum back, so compute it. The listener adds
+    // the offset of the signed-offset form to both addresses.
     Register addr = base;
+    int32_t offset = 0;
     if (args.is_preindex) {
       addr = listener_->AddImm(base, args.offset);
-    } else if (!args.is_postindex && args.offset != 0) {
-      // Signed-offset: apply offset without writeback.
-      addr = listener_->AddImm(base, args.offset);
+    } else if (!args.is_postindex) {
+      offset = args.offset;
     }
 
     uint8_t scale = (args.size == Decoder::LoadStoreSize::k64bit) ? 8 : 4;
@@ -225,9 +220,9 @@ class SemanticsPlayer {
     if (args.is_store) {
       Register data1 = GetRegOrZero(args.rt1);
       Register data2 = GetRegOrZero(args.rt2);
-      listener_->StorePair(args.size, addr, 0, data1, data2, scale);
+      listener_->StorePair(args.size, addr, offset, data1, data2, scale);
     } else {
-      listener_->LoadPair(args.size, addr, 0, args.rt1, args.rt2, scale, args.is_signed);
+      listener_->LoadPair(args.size, addr, offset, args.rt1, args.rt2, scale, args.is_signed);
     }
 
     // Write back for pre-index and post-index.
@@ -291,6 +286,16 @@ class SemanticsPlayer {
     }
     Register src1 = GetRegOrZero(args.src1);
     Register src2 = GetRegOrZero(args.src2);
+    if constexpr (requires {
+                    listener_->TestShiftedReg(args.is_64bit, src1, src2, args.shift_type,
+                                              args.shift_amount);
+                  }) {
+      if (args.opcode == Decoder::LogicalShiftedRegOpcode::kAnds && args.dst == 31 &&
+          !args.invert) {
+        listener_->TestShiftedReg(args.is_64bit, src1, src2, args.shift_type, args.shift_amount);
+        return;
+      }
+    }
     Register result = listener_->LogicalShiftedReg(args.opcode, args.is_64bit, args.invert,
                                                    src1, src2, args.shift_type,
                                                    args.shift_amount);
@@ -346,6 +351,18 @@ class SemanticsPlayer {
   void DataProc3Src(const typename Decoder::DataProc3SrcArgs& args) {
     Register src1 = GetRegOrZero(args.src1);
     Register src2 = GetRegOrZero(args.src2);
+    // MUL/SMULL/UMULL are the respective add forms with Ra == ZR.
+    if constexpr (requires { listener_->MultiplyNoAccumulator(args.opcode, args.is_64bit,
+                                                               src1, src2); }) {
+      using Op = typename Decoder::DataProc3SrcOpcode;
+      if (args.src3 == 31 &&
+          (args.opcode == Op::kMadd ||
+           (args.is_64bit && (args.opcode == Op::kSmaddl || args.opcode == Op::kUmaddl)))) {
+        Register product = listener_->MultiplyNoAccumulator(args.opcode, args.is_64bit, src1, src2);
+        SetRegOrIgnore(args.dst, product);
+        return;
+      }
+    }
     Register src3 = GetRegOrZero(args.src3);
     Register result = listener_->DataProc3Src(args.opcode, args.is_64bit, src1, src2, src3);
     SetRegOrIgnore(args.dst, result);
@@ -354,7 +371,12 @@ class SemanticsPlayer {
   void Nop() { listener_->Nop(); }
 
   // DMB/DSB full barrier (SY/ISH/...): a StoreLoad fence the host must honor.
-  void DataMemoryBarrier() { listener_->DataMemoryBarrier(); }
+  void DataMemoryBarrier(bool cpus_only) { listener_->DataMemoryBarrier(cpus_only); }
+
+  // DMB/DSB of stores only (ST/ISHST/...).
+  void StoreStoreBarrier() { listener_->StoreStoreBarrier(); }
+
+  void Isb() { listener_->Isb(); }
 
   // IC IVAU, Xt — invalidate the translation cache for the modified code line.
   void IcIvau(uint8_t rt) { listener_->IcIvau(rt); }
@@ -456,13 +478,16 @@ class SemanticsPlayer {
   void SimdLoadStorePair(const typename Decoder::SimdLoadStorePairArgs& args) {
     Register base = GetRegOrSp(args.rn);
 
+    // As in LoadStorePair.
     Register addr = base;
-    if (args.is_preindex || !args.is_postindex) {
-      // Pre-index or signed-offset: apply offset before access.
+    int32_t offset = 0;
+    if (args.is_preindex) {
       addr = listener_->AddImm(base, args.offset);
+    } else if (!args.is_postindex) {
+      offset = args.offset;
     }
 
-    listener_->SimdLoadStorePair(args, addr);
+    listener_->SimdLoadStorePair(args, addr, offset);
 
     if (args.is_preindex) {
       SetRegOrSp(args.rn, addr);

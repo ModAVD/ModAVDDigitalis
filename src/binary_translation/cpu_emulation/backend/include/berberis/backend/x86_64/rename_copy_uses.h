@@ -127,7 +127,10 @@ void RenameCopyUsesInBasicBlock(MachineBasicBlock* bb,
 void RenameCopyUses(MachineIR* machine_ir);
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-void ForwardSingleUseCopies(MachineIR* ir);
+// Before RenameVRegs: reads the source of a copy in the blocks behind it.
+void ForwardCopiesAcrossBlocks(MachineIR* ir);
+// Before register allocation: removes copies whose uses can all read the source.
+void ForwardLocalCopies(MachineIR* ir);
 #endif
 // endregion
 

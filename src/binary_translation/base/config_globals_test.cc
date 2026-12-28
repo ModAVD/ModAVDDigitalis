@@ -58,7 +58,7 @@ TEST(ConfigGlobalsGlibcTest, GlibcHostThreadIdHandoffFlagFromEnv) {
     if (!IsConfigFlagSet(kGlibcHostThreadIdHandoff)) {
       _exit(2);
     }
-    if (IsConfigFlagSet(kDisableIrCheck)) {
+    if (IsConfigFlagSet(kEnableIrCheck)) {
       _exit(3);
     }
     _exit(0);
@@ -68,9 +68,9 @@ TEST(ConfigGlobalsGlibcTest, GlibcHostThreadIdHandoffFlagFromEnv) {
 
 TEST(ConfigGlobalsGlibcTest, MultipleCommaSeparatedFlagsAndUnknownIgnored) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-  ScopedEnv env("BERBERIS_FLAGS", "unknown-flag,disable-ir-check,glibc-host-thread-id-handoff");
+  ScopedEnv env("BERBERIS_FLAGS", "unknown-flag,enable-ir-check,glibc-host-thread-id-handoff");
   auto run = [] {
-    if (!IsConfigFlagSet(kDisableIrCheck)) {
+    if (!IsConfigFlagSet(kEnableIrCheck)) {
       _exit(2);
     }
     if (!IsConfigFlagSet(kGlibcHostThreadIdHandoff)) {
@@ -82,6 +82,22 @@ TEST(ConfigGlobalsGlibcTest, MultipleCommaSeparatedFlagsAndUnknownIgnored) {
     _exit(0);
   };
   ASSERT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(ConfigGlobalsGlibcTest, RuntimeDiagnosticsDefaultOff) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ScopedEnv env("BERBERIS_FLAGS", "accurate-sigsegv");
+  ASSERT_EXIT([] {
+    _exit(RuntimeDiagnosticsEnabled() || !IsConfigFlagSet(kAccurateSigsegv) ? 1 : 0);
+  }(), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(ConfigGlobalsGlibcTest, RuntimeDiagnosticsExplicitOptIn) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ScopedEnv env("BERBERIS_FLAGS", "accurate-sigsegv,runtime-diagnostics");
+  ASSERT_EXIT([] {
+    _exit(RuntimeDiagnosticsEnabled() && IsConfigFlagSet(kAccurateSigsegv) ? 0 : 1);
+  }(), ::testing::ExitedWithCode(0), "");
 }
 
 TEST(ConfigGlobalsGlibcTest, ConfigStrReadsEnvOnNonBionic) {

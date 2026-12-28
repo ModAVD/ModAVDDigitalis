@@ -43,6 +43,39 @@ bool BranchesTo(const MachineBasicBlock* from, const MachineBasicBlock* to) {
   return false;
 }
 
+// Moves blocks that lie between the blocks of a loop without belonging to it,
+// such as its exits, to right behind the loop. Reverse postorder often leaves
+// the exit of the bottom test in front of the block that checks for pending
+// signals and branches back: every iteration then takes a jump over the exit.
+void MoveOtherBlocksBehindLoops(MachineIR* machine_ir, LoopVector* loops) {
+  // Inner loops first. Blocks moved for an outer loop are in none of its inner
+  // loops, so these stay in one piece.
+  std::sort(loops->begin(), loops->end(), [](const Loop* a, const Loop* b) {
+    return a->size() < b->size();
+  });
+  auto& bb_list = machine_ir->bb_list();
+  ArenaVector<const Loop*> in_loop(machine_ir->NumBasicBlocks(), nullptr, machine_ir->arena());
+  for (const auto* loop : *loops) {
+    for (const auto* bb : *loop) {
+      in_loop[bb->id()] = loop;
+    }
+    auto first = std::find_if(bb_list.begin(), bb_list.end(), [&](const auto* bb) {
+      return in_loop[bb->id()] == loop;
+    });
+    auto end = bb_list.end();
+    while (end != first && in_loop[(*std::prev(end))->id()] != loop) {
+      --end;
+    }
+    size_t num_left = std::distance(first, end);
+    for (auto it = first; num_left != 0; num_left--) {
+      auto bb_it = it++;
+      if (in_loop[(*bb_it)->id()] != loop) {
+        bb_list.splice(end, bb_list, bb_it);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir) {
@@ -51,8 +84,24 @@ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir) {
     return;
   }
 
+  // Moving a block leaves its position valid.
+  ArenaVector<MachineBasicBlockList::iterator> position(
+      machine_ir->NumBasicBlocks(), bb_list.end(), machine_ir->arena());
+  bool may_have_loop = false;
+  for (auto it = bb_list.begin(); it != bb_list.end(); ++it) {
+    position[(*it)->id()] = it;
+    for (const auto* edge : (*it)->out_edges()) {
+      may_have_loop |= position[edge->dst()->id()] != bb_list.end();
+    }
+  }
+  LoopVector loops(machine_ir->arena());
+  if (may_have_loop) {
+    loops = FindLoops(machine_ir);
+    MoveOtherBlocksBehindLoops(machine_ir, &loops);
+  }
+
   ArenaVector<uint32_t> depth(machine_ir->NumBasicBlocks(), 0, machine_ir->arena());
-  for (const auto* loop : FindLoops(machine_ir)) {
+  for (const auto* loop : loops) {
     for (const auto* bb : *loop) {
       depth[bb->id()]++;
     }
@@ -65,16 +114,16 @@ void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir) {
   };
 
   const MachineBasicBlock* entry = bb_list.front();
-  MachineBasicBlockList candidates(bb_list);
+  ArenaVector<MachineBasicBlock*> candidates(bb_list.begin(), bb_list.end(), machine_ir->arena());
   for (auto* bb : candidates) {
     const MachineBasicBlock* target = UncondBranchTarget(bb);
     if (bb == entry || bb->is_recovery() || target == nullptr || target == bb ||
         target == entry || target->is_recovery()) {
       continue;
     }
-    auto bb_it = std::find(bb_list.begin(), bb_list.end(), bb);
-    auto target_it = std::find(bb_list.begin(), bb_list.end(), target);
-    if (bb_it == bb_list.end() || target_it == bb_list.end()) {
+    auto bb_it = position[bb->id()];
+    auto target_it = position[target->id()];
+    if (target_it == bb_list.end()) {
       continue;
     }
     const MachineBasicBlock* target_prev = *std::prev(target_it);

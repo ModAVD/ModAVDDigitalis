@@ -107,10 +107,12 @@ cc_test_library {
         "berberis_test_utils_headers",
     ],
     srcs: [
+        "arm64_libc_bytes_test.cc",
         "camera2ndk_shared_capture_callbacks_test.cc",
         "digitalis_extra_proxy_no_crash_test.cc",
         "named_trampoline_override.cc",
         "named_trampoline_override_test.cc",
+        "proxy_symbol_search_test.cc",
         "vulkan_android_external_memory_test.cc",
     ],
     shared: {

@@ -68,7 +68,8 @@ void EmitIndirectDispatch(rv64i::Assembler* as, rv64i::Assembler::Register targe
 
   // TODO(b/352784623): Add check for signals.
 
-  auto main_table_ptr = TranslationCache::GetInstance()->main_table_ptr();
+  auto* cache = TranslationCache::GetInstance();
+  auto main_table_ptr = cache->main_table_ptr();
 
   as->Lui(as->t1, 0x100'0000);
   as->Addi(as->t1, as->t1, -1);
@@ -79,6 +80,10 @@ void EmitIndirectDispatch(rv64i::Assembler* as, rv64i::Assembler::Register targe
   as->Ld(as->t2, {.base = rv64i::Assembler::t2, .disp = 0});
 
   as->And(as->t1, as->t1, as->s11);
+  // The child table has no slots for the unused low bits of the address.
+  if (cache->num_unused_pc_bits() != 0) {
+    as->Srli(as->t1, as->t1, cache->num_unused_pc_bits());
+  }
   as->Sh3add(as->t1, as->t1, as->t2);
   as->Ld(as->t1, {.base = rv64i::Assembler::t1, .disp = 0});
 

@@ -73,6 +73,38 @@ TEST(ExecRegionAnonymousTryCreate, ExhaustionDoesNotCreateMemfd) {
   ASSERT_EXIT(run(), ::testing::ExitedWithCode(0), "");
 }
 #endif
+
+// A host that is short of file descriptors for a while must not lose the code window meanwhile.
+TEST(ExecRegionAnonymousTryCreate, SucceedsAfterManyFailures) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto run = [] {
+    constexpr size_t kSize = ExecRegionAnonymousFactory::kExecRegionSize;
+    EnableCodeWindow();
+    rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+      _exit(1);
+    }
+    const rlimit no_files{.rlim_cur = 0, .rlim_max = limit.rlim_max};
+    if (setrlimit(RLIMIT_NOFILE, &no_files) != 0) {
+      _exit(2);
+    }
+    for (int i = 0; i < 1000; ++i) {
+      if (ExecRegionAnonymousFactory::TryCreate(kSize).begin() != nullptr) {
+        _exit(3);
+      }
+    }
+    if (setrlimit(RLIMIT_NOFILE, &limit) != 0) {
+      _exit(4);
+    }
+    ExecRegion first = ExecRegionAnonymousFactory::TryCreate(kSize);
+    ExecRegion second = ExecRegionAnonymousFactory::TryCreate(kSize);
+    _exit(first.begin() != nullptr && second.begin() != nullptr &&
+                  (first.end() <= second.begin() || second.end() <= first.begin())
+              ? 0
+              : 5);
+  };
+  ASSERT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+}
 // endregion
 
 TEST(ExecRegionAnonymousTryCreate, SucceedsForNormalSize) {

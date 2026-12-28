@@ -18,6 +18,8 @@ namespace berberis::x86_64 {
 // The AVX form reads a and writes d, so d no longer has to start as a copy of
 // a: the allocator drops the move whenever a stays live past the operation.
 // The caller runs this pass only on hosts with AVX.
+//
+// Operations with one source, like "PSHUFD d, d, imm", simply read a.
 void UseVexThreeOperandForms(MachineIR* machine_ir);
 
 }  // namespace berberis::x86_64

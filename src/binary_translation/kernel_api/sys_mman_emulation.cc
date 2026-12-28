@@ -48,11 +48,11 @@ int ToHostProt(int guest_prot) {
 }
 
 // Clobbers errno.
-void UpdateGuestProt(int guest_prot, void* addr, size_t length) {
+void UpdateGuestProt(int guest_prot, void* addr, size_t length, bool is_new_mapping = false) {
   GuestAddr guest_addr = ToGuestAddr(addr);
   GuestMapShadow* shadow = GuestMapShadow::GetInstance();
   if (guest_prot & PROT_EXEC) {
-    shadow->SetExecutable(guest_addr, length);
+    shadow->SetExecutable(guest_addr, length, is_new_mapping);
   } else {
     shadow->ClearExecutable(guest_addr, length);
   }
@@ -78,7 +78,7 @@ void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64
   // endregion
   void* result = mmap64(addr, length, ToHostProt(prot), flags, fd, offset);
   if (result != MAP_FAILED) {
-    UpdateGuestProt(prot, result, length);
+    UpdateGuestProt(prot, result, length, /*is_new_mapping=*/true);
   }
   // region digitalis - zero .bss partial pages for ELF segment mappings
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)

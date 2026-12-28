@@ -99,6 +99,140 @@ TEST_F(HostFunctionWrapperTest, WrapTwoInt) {
   EXPECT_EQ(-2, CallWrappedHostFunctionFromWrappedGuestFunction<int>(pc, sub));
 }
 
+#if defined(__x86_64__)
+int g_direct_args_calls = 0;
+int g_direct_arg_a = 0;
+int g_direct_arg_e = 0;
+
+void CheckDirectVoidSixArguments(void* a,
+                                 int32_t b,
+                                 uint64_t c,
+                                 uint32_t d,
+                                 const void* e,
+                                 int32_t f) {
+  EXPECT_EQ(&g_direct_arg_a, a);
+  EXPECT_EQ(-17, b);
+  EXPECT_EQ(0x1234'5678'9abc'def0ULL, c);
+  EXPECT_EQ(0xffff'ff11u, d);
+  EXPECT_EQ(&g_direct_arg_e, e);
+  EXPECT_EQ(-257, f);
+  ++g_direct_args_calls;
+}
+
+enum TestVkResult : int32_t { kTestVkError = -7 };
+TestVkResult TestVkEndCommandBuffer(void* a) {
+  EXPECT_EQ(&g_direct_arg_a, a);
+  ++g_direct_args_calls;
+  return kTestVkError;
+}
+
+TEST_F(HostFunctionWrapperTest, WrapNamedDirectReturn32) {
+  using Fn = decltype(&TestVkEndCommandBuffer);
+  const NamedTrampolineFunc named{"vkTestEndCommandBuffer", GetTrampolineFunc<Fn>()};
+  if (!named.trampoline.direct_return32.enabled()) {
+    GTEST_SKIP() << "direct machine-code calls disabled by compiler instrumentation";
+  }
+  EXPECT_EQ((DirectReturn32CallSpec{1, 1}), named.trampoline.direct_return32);
+  WrapHostFunctionImpl(AsHostCode(TestVkEndCommandBuffer), named.trampoline, named.name);
+  // Caller tests the full guest X0, not just its signed low W0.
+  GuestAddr pc = MakeGuestExecRegion<uint32_t>({
+      0xaa00'03e2,  // mov x2, x0
+      0xaa01'03e0,  // mov x0, x1
+      0xd61f'0040   // br x2
+  });
+  using Caller = uint64_t (*)(Fn, void*);
+  auto caller = WrapGuestFunction(std::bit_cast<GuestType<Caller>>(pc),
+                                  "DirectReturn32Caller");
+  g_direct_args_calls = 0;
+  EXPECT_EQ(0xfffffff9ULL, caller(TestVkEndCommandBuffer, &g_direct_arg_a));
+  EXPECT_EQ(1, g_direct_args_calls);
+  EXPECT_EQ(AsHostCode(TestVkEndCommandBuffer),
+            UnwrapHostFunction(ToGuestAddr(TestVkEndCommandBuffer)));
+}
+
+TEST_F(HostFunctionWrapperTest, ShortVulkanCommandEligibility) {
+  constexpr DirectVoidCallSpec viewport{4, 0b1001};
+  EXPECT_TRUE(IsShortVulkanCommand("vkCmdSetViewport", viewport));
+  EXPECT_TRUE(IsShortVulkanCommand("vkCmdEndRenderPass", {1, 1}));
+  EXPECT_FALSE(IsShortVulkanCommand("vkCmdSetViewport", {}));
+  EXPECT_FALSE(IsShortVulkanCommand("vkCmdSetViewport", {4, 8}));
+  EXPECT_FALSE(IsShortVulkanCommand("vkCmdSetViewport", {4, 17}));
+  EXPECT_FALSE(IsShortVulkanCommand("vkCmdDraw", {5, 1}));
+  EXPECT_FALSE(IsShortVulkanCommand("vkCmd", viewport));
+  EXPECT_FALSE(IsShortVulkanCommand("vk", viewport));
+  EXPECT_FALSE(IsShortVulkanCommand("vkDestroyDevice", viewport));
+  EXPECT_FALSE(IsShortVulkanCommand(nullptr, viewport));
+}
+
+void CheckShortViewport(void* cmd, uint32_t first, uint32_t count, const void* data) {
+  EXPECT_EQ(cmd, &g_direct_arg_a);
+  EXPECT_EQ(first, 3u);
+  EXPECT_EQ(count, 1u);
+  EXPECT_EQ(data, &g_direct_arg_e);
+  ++g_direct_args_calls;
+}
+
+TEST_F(HostFunctionWrapperTest, WrapShortVulkanDeviceCommand) {
+  using Fn = decltype(&CheckShortViewport);
+  const NamedTrampolineFunc named{"vkCmdSetViewport", GetTrampolineFunc<Fn>()};
+  if (!named.trampoline.direct.enabled()) {
+    GTEST_SKIP() << "direct machine-code calls disabled by compiler instrumentation";
+  }
+  ASSERT_TRUE(IsShortVulkanCommand(named.name, named.trampoline.direct));
+  WrapHostFunctionImpl(AsHostCode(CheckShortViewport), named.trampoline, named.name);
+  GuestAddr pc = MakeGuestExecRegion<uint32_t>({
+      0xaa00'03e7,  // mov x7, x0
+      0xaa01'03e0,  // mov x0, x1
+      0xaa02'03e1,  // mov x1, x2
+      0xaa03'03e2,  // mov x2, x3
+      0xaa04'03e3,  // mov x3, x4
+      0xd61f'00e0,  // br x7
+  });
+  using Caller = void (*)(Fn, void*, uint64_t, uint64_t, const void*);
+  auto caller = WrapGuestFunction(std::bit_cast<GuestType<Caller>>(pc), "ShortViewportCaller");
+  g_direct_args_calls = 0;
+  caller(CheckShortViewport, &g_direct_arg_a, 0xdead'beef'0000'0003ULL,
+         0xcafe'babe'0000'0001ULL, &g_direct_arg_e);
+  EXPECT_EQ(g_direct_args_calls, 1);
+  EXPECT_EQ(UnwrapHostFunction(ToGuestAddr(CheckShortViewport)), AsHostCode(CheckShortViewport));
+}
+
+TEST_F(HostFunctionWrapperTest, WrapNamedDirectVoidSixArguments) {
+  using Fn = decltype(&CheckDirectVoidSixArguments);
+  const NamedTrampolineFunc named{"CheckDirectVoidSixArguments", GetTrampolineFunc<Fn>()};
+  if (!named.trampoline.direct.enabled()) {
+    // Compiler CFI/sanitizer builds intentionally retain the typed marshaller.
+    GTEST_SKIP() << "direct machine-code calls disabled by compiler instrumentation";
+  }
+  EXPECT_EQ((DirectVoidCallSpec{6, 0b010101}), named.trampoline.direct);
+  WrapHostFunctionImpl(AsHostCode(CheckDirectVoidSixArguments), named.trampoline, named.name);
+  // The guest caller receives the host function address in x0 and six values
+  // in x1..x6. Preserve deliberately nonzero upper bits of 32-bit arguments.
+  GuestAddr pc = MakeGuestExecRegion<uint32_t>({
+      0xaa00'03e7,  // mov x7, x0
+      0xaa01'03e0,  // mov x0, x1
+      0xaa02'03e1,  // mov x1, x2
+      0xaa03'03e2,  // mov x2, x3
+      0xaa04'03e3,  // mov x3, x4
+      0xaa05'03e4,  // mov x4, x5
+      0xaa06'03e5,  // mov x5, x6
+      0xd61f'00e0,  // br x7
+  });
+  using Caller = void (*)(Fn, void*, uint64_t, uint64_t, uint64_t, const void*, uint64_t);
+  auto caller = WrapGuestFunction(std::bit_cast<GuestType<Caller>>(pc), "DirectVoidCaller");
+  g_direct_args_calls = 0;
+  caller(CheckDirectVoidSixArguments,
+         &g_direct_arg_a,
+         0xdead'beef'ffff'ffefULL,
+         0x1234'5678'9abc'def0ULL,
+         0xcafe'cafe'ffff'ff11ULL,
+         &g_direct_arg_e,
+         0xfeed'face'ffff'feffULL);
+  EXPECT_EQ(1, g_direct_args_calls);
+  EXPECT_EQ(AsHostCode(CheckDirectVoidSixArguments), UnwrapHostFunction(ToGuestAddr(CheckDirectVoidSixArguments)));
+}
+#endif
+
 float fsub(float x, float y) {
   return x - y;
 }

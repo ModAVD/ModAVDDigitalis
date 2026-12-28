@@ -20,6 +20,8 @@
 #include "berberis/backend/x86_64/liveness_analyzer.h"
 #include "berberis/backend/x86_64/machine_ir.h"
 #include "berberis/backend/x86_64/machine_ir_builder.h"
+#include "berberis/backend/x86_64/rename_vregs.h"
+#include "berberis/backend/x86_64/vreg_bit_set.h"
 #include "berberis/backend/x86_64/machine_ir_test_corpus.h"
 #include "berberis/base/arena_alloc.h"
 #include "berberis/guest_state/guest_addr.h"
@@ -64,6 +66,51 @@ void ExpectTwoLiveIns(const x86_64::LivenessAnalyzer* liveness,
   EXPECT_EQ(liveness->GetNextLiveIn(bb, live_in2), kInvalidMachineReg);
 }
 
+TEST(VRegBitSetTest, FindsRegistersAcrossWords) {
+  Arena arena;
+  constexpr size_t kSize = 200;
+  x86_64::VRegBitSet set(kSize, &arena);
+  EXPECT_EQ(set.FindFrom(0), kSize);
+  EXPECT_EQ(set.FindFrom(kSize), kSize);
+  for (uint32_t index : {0, 63, 64, 199}) {
+    set.Set(MachineReg::CreateVRegFromIndex(index));
+    EXPECT_TRUE(set[MachineReg::CreateVRegFromIndex(index)]);
+  }
+  EXPECT_EQ(set.FindFrom(0), 0u);
+  EXPECT_EQ(set.FindFrom(1), 63u);
+  EXPECT_EQ(set.FindFrom(64), 64u);
+  EXPECT_EQ(set.FindFrom(65), 199u);
+
+  x86_64::VRegBitSet other(kSize, &arena);
+  other.Set(MachineReg::CreateVRegFromIndex(130));
+  set |= other;
+  EXPECT_EQ(set.FindFrom(65), 130u);
+  EXPECT_EQ(set.Count(), 5u);
+  set.Reset(MachineReg::CreateVRegFromIndex(130));
+  EXPECT_EQ(set.FindFrom(65), 199u);
+  set.ResetAll();
+  EXPECT_EQ(set.FindFrom(0), kSize);
+  EXPECT_EQ(set.Count(), 0u);
+}
+
+TEST(VRegBitSetTest, AddsAllExcept) {
+  Arena arena;
+  constexpr size_t kSize = 200;
+  x86_64::VRegBitSet set(kSize, &arena);
+  x86_64::VRegBitSet other(kSize, &arena);
+  x86_64::VRegBitSet except(kSize, &arena);
+  other.Set(MachineReg::CreateVRegFromIndex(3));
+  other.Set(MachineReg::CreateVRegFromIndex(130));
+  except.Set(MachineReg::CreateVRegFromIndex(130));
+  EXPECT_TRUE(set.AddAllExcept(other, except));
+  EXPECT_EQ(set.FindFrom(0), 3u);
+  EXPECT_EQ(set.Count(), 1u);
+  EXPECT_FALSE(set.AddAllExcept(other, except));
+  except.ResetAll();
+  EXPECT_TRUE(set.AddAllExcept(other, except));
+  EXPECT_EQ(set.FindFrom(4), 130u);
+}
+
 TEST(MachineLivenessAnalyzerTest, UseProducesLiveIn) {
   Arena arena;
   x86_64::MachineIR machine_ir(&arena);
@@ -77,8 +124,9 @@ TEST(MachineLivenessAnalyzerTest, UseProducesLiveIn) {
   builder.Gen<x86_64::MovqRegReg>(kMachineRegRAX, vreg);
   builder.Gen<Jump>(kNullGuestAddr);
 
-  x86_64::LivenessAnalyzer liveness(&machine_ir);
-  liveness.Run();
+  x86_64::VRegMap vreg_map(&machine_ir);
+  vreg_map.AssignNewVRegs();
+  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
 
   ExpectSingleLiveIn(&liveness, bb, vreg);
 }
@@ -99,11 +147,11 @@ class FakeInsnWithDefEarlyClobber : public MachineInsn {
       const FakeInsnWithDefEarlyClobber&);
   FakeInsnWithDefEarlyClobber(const FakeInsnWithDefEarlyClobber& insn)
       : MachineInsn(insn), reg_{insn.reg_} {}
-  MachineInsn* Clone(Arena* arena) const {
+  MachineInsn* Clone(Arena* arena) const override {
     return NewInArena<FakeInsnWithDefEarlyClobber, const FakeInsnWithDefEarlyClobber&>(arena,
                                                                                        *this);
   }
-  MachineInsnList Lower(Arena* arena) const {
+  MachineInsnList Lower(Arena* arena) const override {
     return {
         1,
         NewInArena<FakeInsnWithDefEarlyClobber, const FakeInsnWithDefEarlyClobber&>(arena, *this),
@@ -129,8 +177,9 @@ TEST(MachineLivenessAnalyzerTest, DefEarlyClobberDoesNotProduceLiveIn) {
   builder.Gen<FakeInsnWithDefEarlyClobber>(vreg);
   builder.Gen<Jump>(kNullGuestAddr);
 
-  x86_64::LivenessAnalyzer liveness(&machine_ir);
-  liveness.Run();
+  x86_64::VRegMap vreg_map(&machine_ir);
+  vreg_map.AssignNewVRegs();
+  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
 
   ExpectNoLiveIns(&liveness, bb, vreg);
 }
@@ -149,8 +198,9 @@ TEST(MachineLivenessAnalyzerTest, DefKillsUse) {
   builder.Gen<x86_64::MovqRegReg>(kMachineRegRAX, vreg);
   builder.Gen<Jump>(kNullGuestAddr);
 
-  x86_64::LivenessAnalyzer liveness(&machine_ir);
-  liveness.Run();
+  x86_64::VRegMap vreg_map(&machine_ir);
+  vreg_map.AssignNewVRegs();
+  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
 
   ExpectNoLiveIns(&liveness, bb, vreg);
 }
@@ -168,8 +218,9 @@ TEST(MachineLivenessAnalyzerTest, DefDoesNotKillUseInSameInstruction) {
   builder.Gen<x86_64::MovqRegReg>(vreg, vreg);
   builder.Gen<Jump>(kNullGuestAddr);
 
-  x86_64::LivenessAnalyzer liveness(&machine_ir);
-  liveness.Run();
+  x86_64::VRegMap vreg_map(&machine_ir);
+  vreg_map.AssignNewVRegs();
+  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
 
   ExpectSingleLiveIn(&liveness, bb, vreg);
 }
@@ -189,8 +240,9 @@ TEST(MachineLivenessAnalyzerTest, DefDoesNotKillAnotherVReg) {
   builder.Gen<x86_64::MovqRegReg>(kMachineRegRAX, vreg2);
   builder.Gen<Jump>(kNullGuestAddr);
 
-  x86_64::LivenessAnalyzer liveness(&machine_ir);
-  liveness.Run();
+  x86_64::VRegMap vreg_map(&machine_ir);
+  vreg_map.AssignNewVRegs();
+  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
 
   ExpectSingleLiveIn(&liveness, bb, vreg2, vreg1);
 }
@@ -201,8 +253,9 @@ TEST(MachineLivenessAnalyzerTest, DataFlowAcrossBasicBlocks) {
 
   auto [bb1, bb2, bb3, vreg1, vreg2] = BuildDataFlowAcrossBasicBlocks(&machine_ir);
 
-  x86_64::LivenessAnalyzer liveness(&machine_ir);
-  liveness.Run();
+  x86_64::VRegMap vreg_map(&machine_ir);
+  vreg_map.AssignNewVRegs();
+  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
 
   ExpectNoLiveIns(&liveness, bb1, vreg1, vreg2);
   ExpectTwoLiveIns(&liveness, bb2, vreg1, vreg2);
@@ -215,8 +268,9 @@ TEST(MachineLivenessAnalyzerTest, DataFlowFromTwoPreds) {
 
   auto [bb1, bb2, bb3, vreg] = BuildDataFlowFromTwoPreds(&machine_ir);
 
-  x86_64::LivenessAnalyzer liveness(&machine_ir);
-  liveness.Run();
+  x86_64::VRegMap vreg_map(&machine_ir);
+  vreg_map.AssignNewVRegs();
+  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
 
   ExpectNoLiveIns(&liveness, bb1, vreg);
   ExpectNoLiveIns(&liveness, bb2, vreg);
@@ -229,8 +283,9 @@ TEST(MachineLivenessAnalyzerTest, DataFlowToTwoSuccs) {
 
   auto [bb1, bb2, bb3, vreg] = BuildDataFlowToTwoSuccs(&machine_ir);
 
-  x86_64::LivenessAnalyzer liveness(&machine_ir);
-  liveness.Run();
+  x86_64::VRegMap vreg_map(&machine_ir);
+  vreg_map.AssignNewVRegs();
+  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
 
   ExpectNoLiveIns(&liveness, bb1, vreg);
   ExpectSingleLiveIn(&liveness, bb2, vreg);
@@ -243,8 +298,9 @@ TEST(MachineLivenessAnalyzerTest, DataFlowAcrossEmptyLoop) {
 
   auto [bb1, bb2, bb3, bb4, vreg] = BuildDataFlowAcrossEmptyLoop(&machine_ir);
 
-  x86_64::LivenessAnalyzer liveness(&machine_ir);
-  liveness.Run();
+  x86_64::VRegMap vreg_map(&machine_ir);
+  vreg_map.AssignNewVRegs();
+  const x86_64::LivenessAnalyzer& liveness = vreg_map.liveness();
 
   ExpectNoLiveIns(&liveness, bb1, vreg);
   ExpectSingleLiveIn(&liveness, bb2, vreg);

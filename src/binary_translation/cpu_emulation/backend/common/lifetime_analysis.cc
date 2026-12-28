@@ -67,7 +67,8 @@ void VRegLifetimeAnalysis::TryLinkCoalescingCandidate(const MachineInsn* insn) {
   CHECK_EQ(insn->NumRegOperands(), 2);
   MachineReg dst = insn->RegAt(0);
   MachineReg src = insn->RegAt(1);
-  if (!src.IsVReg() || !dst.IsVReg()) {
+  // A copy of a register to itself is left for RemoveNopCopyAndMovq.
+  if (!src.IsVReg() || !dst.IsVReg() || src == dst) {
     return;
   }
 

@@ -17,6 +17,11 @@
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 
 #include <sys/mman.h>
+// region digitalis
+#include <algorithm>
+#include <atomic>
+#include <bit>
+// endregion
 #include <climits>  // CHAR_BIT
 #include <cmath>
 #include <cstddef>
@@ -30,6 +35,9 @@
 #include "berberis/base/large_mmap.h"
 #include "berberis/base/mmap.h"
 #include "berberis/base/tracing.h"
+// region digitalis
+#include "berberis/guest_os_primitives/scoped_pending_signals.h"
+// endregion
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/runtime_library/runtime_library.h"  // InvalidateGuestRange
 
@@ -105,7 +113,12 @@ bool GuestMapShadow::IsExecAddr(GuestAddr addr) const {
     return false;
   }
   uintptr_t page = addr >> kGuestPageSizeLog2;
-  return shadow_[page >> 3] & (1 << (page & 7));
+  // region digitalis
+  // Relaxed: a translation reads this with its cache entry locked, and ClearExecutable takes the
+  // mutex of the entry afterwards, to invalidate it. So it sees the change or is invalidated.
+  const uint8_t bits = std::atomic_ref<uint8_t>(shadow_[page >> 3]).load(std::memory_order_relaxed);
+  return bits & (1 << (page & 7));
+  // endregion
 }
 
 // Returns true if value changed.
@@ -116,14 +129,16 @@ bool GuestMapShadow::SetExecAddr(GuestAddr addr, int set) {
   }
   uintptr_t page = addr >> kGuestPageSizeLog2;
   uint8_t mask = 1 << (page & 7);
-  int old = shadow_[page >> 3] & mask;
-  if (set) {
-    shadow_[page >> 3] |= mask;
-    return old == 0;
-  } else {
-    shadow_[page >> 3] &= ~mask;
-    return old != 0;
+  // region digitalis
+  // Other threads may update the bits of neighboring pages.
+  std::atomic_ref<uint8_t> bits(shadow_[page >> 3]);
+  if (((bits.load(std::memory_order_relaxed) & mask) != 0) == (set != 0)) {
+    // Do not write: most pages are never executable, and their part of the shadow stays unused.
+    return false;
   }
+  const uint8_t old = set ? bits.fetch_or(mask) : bits.fetch_and(~mask);
+  return ((old & mask) != 0) != (set != 0);
+  // endregion
 }
 
 void GuestMapShadow::CopyExecutable(GuestAddr from,
@@ -136,7 +151,9 @@ void GuestMapShadow::CopyExecutable(GuestAddr from,
   CHECK((from + from_size) <= to || (to + to_size) <= from);
 
   if (IsExecutable(from, from_size)) {
-    SetExecutable(to, to_size);
+    // region digitalis
+    SetExecutable(to, to_size, /*is_new_mapping=*/true);
+    // endregion
   } else {
     // Note, we also get here if old region is partially
     // executable, to be on the safe side.
@@ -158,8 +175,37 @@ std::tuple<bool, size_t> GuestMapShadow::GetExecutableRegionSize(GuestAddr start
   GuestAddr pc = AlignDownGuestPageSize(start);
   GuestAddr scan_end_pc = AlignUpGuestPageSize(start + scan_size);
 
-  bool is_exec = IsExecAddr(pc);
-  for (pc += kGuestPageSize; pc < scan_end_pc; pc += kGuestPageSize) {
+  const bool is_exec = IsExecAddr(pc);
+  pc += kGuestPageSize;
+  // region digitalis
+  // Keep short translation queries on the original page path. Reading maps
+  // can also request an entire VMA. Compare eight permission bits at a time
+  // without widening the atomic access used by concurrent SetExecAddr.
+  if (pc < scan_end_pc && scan_end_pc - pc >= 8 * kGuestPageSize) {
+    const size_t byte_shift = kGuestPageSizeLog2 + 3;
+    size_t index = pc >> byte_shift;
+    const size_t end = std::min<size_t>(scan_end_pc >> byte_shift, kShadowSize);
+    if (index < end) {
+      const unsigned expected = is_exec ? UCHAR_MAX : 0;
+      auto differing_bits = [&](size_t i) -> unsigned {
+        return std::atomic_ref<uint8_t>(shadow_[i]).load(std::memory_order_relaxed) ^ expected;
+      };
+      // Ignore the already checked prefix. Only read bytes whose last page
+      // is in the request. A nonzero bit marks the first permission change.
+      unsigned diff = differing_bits(index) & (~0u << ((pc >> kGuestPageSizeLog2) & 7));
+      while (diff == 0 && ++index < end) {
+        diff = differing_bits(index);
+      }
+      pc = index << byte_shift;
+      if (diff != 0) {
+        pc += std::countr_zero(diff) * kGuestPageSize;
+        return {is_exec, pc - start};
+      }
+    }
+  }
+  // Finish a partial byte and preserve treatment of out-of-range pages.
+  // endregion
+  for (; pc < scan_end_pc; pc += kGuestPageSize) {
     if (is_exec != IsExecAddr(pc)) {
       break;
     }
@@ -179,13 +225,15 @@ bool GuestMapShadow::IsExecutable(GuestAddr start, size_t size) const {
   return GetExecutable(start, size) == kBitSet;
 }
 
-void GuestMapShadow::SetExecutable(GuestAddr start, size_t size) {
+void GuestMapShadow::SetExecutable(GuestAddr start, size_t size, bool is_new_mapping) {
   if (!IsConfigFlagSet(kDeterministicTracing)) {
     TRACE("SetExecutable: %zx..%zx", start, start + size);
   }
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  ++g_set_executable_count;
+  if (RuntimeDiagnosticsEnabled()) {
+    ++g_set_executable_count;
+  }
 #endif
   // endregion
   GuestAddr end = AlignUpGuestPageSize(start + size);
@@ -194,6 +242,12 @@ void GuestMapShadow::SetExecutable(GuestAddr start, size_t size) {
     SetExecAddr(pc, 1);
     pc += kGuestPageSize;
   }
+  // region digitalis
+  if (is_new_mapping) {
+    ScopedGuestSignalsDeferrer signals_deferrer;
+    InvalidateGuestRange(start, end);
+  }
+  // endregion
 }
 
 void GuestMapShadow::ClearExecutable(GuestAddr start, size_t size) {
@@ -202,7 +256,9 @@ void GuestMapShadow::ClearExecutable(GuestAddr start, size_t size) {
   }
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  ++g_clear_executable_count;
+  if (RuntimeDiagnosticsEnabled()) {
+    ++g_clear_executable_count;
+  }
 #endif
   // endregion
   GuestAddr end = AlignUpGuestPageSize(start + size);
@@ -213,6 +269,9 @@ void GuestMapShadow::ClearExecutable(GuestAddr start, size_t size) {
     pc += kGuestPageSize;
   }
   if (changed) {
+    // region digitalis
+    ScopedGuestSignalsDeferrer signals_deferrer;
+    // endregion
     InvalidateGuestRange(start, end);
   }
 }
@@ -255,6 +314,9 @@ void GuestMapShadow::AddProtectedMapping(const void* start, const void* end) {
 }
 
 bool GuestMapShadow::IntersectsWithProtectedMapping(const void* start, const void* end) {
+  // region digitalis
+  ScopedGuestSignalsDeferrer signals_deferrer;
+  // endregion
   std::lock_guard<std::mutex> lock(mutex_);
   for (auto pair : protected_maps_) {
     if (DoIntervalsIntersect(pair.first, pair.second, start, end)) {

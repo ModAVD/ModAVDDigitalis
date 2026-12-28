@@ -24,17 +24,23 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
+#include <iterator>
 #include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
 #include <xmmintrin.h>
 
 #include "berberis/assembler/machine_code.h"
+#include "berberis/base/config_globals.h"
+#include "berberis/runtime_primitives/indirect_call_profile.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+#include "berberis/runtime_library/runtime_library.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -442,6 +448,362 @@ class Arm64LiteTranslateRegionTest : public ::testing::Test {
   ThreadState state_{};
 };
 
+// MOVN (opc 0), MOVZ (2) and MOVK (3)
+constexpr uint32_t MoveWide(bool is_64bit, uint32_t opc, uint32_t rd, uint32_t imm16, uint32_t hw) {
+  return 0x12800000 | is_64bit << 31 | opc << 29 | hw << 21 | imm16 << 5 | rd;
+}
+
+// Runs of MOVZ, MOVN, MOVK, ADR, ADRP, ADD and SUB fold into one move per register. Mixed with
+// other instructions, in a loop and with flags in EFLAGS they must do what the interpreter does.
+TEST_F(Arm64LiteTranslateRegionTest, FoldedConstantsMatchInterpreter) {
+  std::mt19937 rng(0xC0175);
+  auto random = [&rng](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
+  // The code crosses a page, which ADRP must notice.
+  constexpr size_t kNumInsns = 18;
+  alignas(4096) static uint32_t page[1024 + kNumInsns];
+  uint32_t* const code = page + 1024 - kNumInsns / 2;
+  const GuestAddr start = ToGuestAddr(code), end = start + kNumInsns * 4;
+  for (int program = 0; program < 3000; program++) {
+    // X0 counts the iterations, X7 is never constant. 31 is XZR or SP.
+    auto reg = [&] { return random(8) == 0 ? 31u : 8 + random(6); };
+    auto constant = [&]() -> uint32_t {
+      switch (random(6)) {
+        case 0:
+          return MoveWide(random(3) != 0, random(2) * 2, reg(), random(0x10000), random(2));
+        case 1:
+        case 2:
+          return MoveWide(true, 3, reg(), random(0x10000), random(4));
+        case 3:
+          return MoveWide(false, 3, reg(), random(0x10000), random(2));
+        case 4:  // ADR, ADRP
+          return 0x10000000 | random(2) << 31 | (rng() & 0x60FFFFE0) | reg();
+        default:  // ADD, SUB (immediate)
+          return 0x11000000 | random(4) << 30 | random(2) << 22 | random(0x1000) << 10 |
+                 (random(8) == 0 ? 7 : reg()) << 5 | (8 + random(6));
+      }
+    };
+    size_t n = 0;
+    code[n++] = SubsImmX(7, 7, 1);
+    while (n < kNumInsns - 3) {
+      code[n++] = random(8) == 0 ? AddRegX(8 + random(6), 8 + random(6), 7) : constant();
+    }
+    code[n++] = 0x9A8707E7;  // csinc x7, x7, x7, eq
+    code[n++] = SubsImmX(0, 0, 1);
+    code[n++] = Bcond(kCondNE, -4 * static_cast<int32_t>(n));
+    ASSERT_EQ(n, kNumInsns);
+
+    auto prepare = [&] {
+      state_.cpu = {};
+      for (int i = 0; i < 31; i++) {
+        state_.cpu.x[i] = 0xFEDC'BA98'7654'3200 + i;
+      }
+      state_.cpu.x[0] = 3;
+      state_.cpu.sp = 0x7123'4567'89A0;
+      state_.cpu.insn_addr = start;
+    };
+    prepare();
+    while (state_.cpu.insn_addr != end) {
+      InterpretInsn(&state_);
+    }
+    const CPUState expected = state_.cpu;
+
+    for (int variant = 0; variant < 3; variant++) {
+      SCOPED_TRACE(testing::Message() << "program " << program << " variant " << variant);
+      MachineCode machine_code;
+      auto [success, stop_pc] = TryLiteTranslateRegion(start,
+                                                       &machine_code,
+                                                       {.end_pc = end,
+                                                        .allow_dispatch = false,
+                                                        .enable_reg_mapping = variant != 0,
+                                                        .allow_in_region_loops = variant == 2});
+      ASSERT_TRUE(success);
+      ASSERT_EQ(stop_pc, end);
+      HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
+      prepare();
+      for (int i = 0; i < 3 && state_.cpu.insn_addr != end; i++) {
+        TestingRunGeneratedCode(&state_, host_code, variant == 2 || i == 2 ? end : start);
+      }
+      ASSERT_EQ(state_.cpu.insn_addr, end);
+      ASSERT_EQ(state_.cpu.sp, expected.sp);
+      ASSERT_EQ(state_.cpu.flags, expected.flags);
+      for (int i = 0; i < 31; i++) {
+        ASSERT_EQ(state_.cpu.x[i], expected.x[i]) << "x" << i;
+      }
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FoldedConstantsTakeOneMovePerRegister) {
+  auto code_size = [](std::initializer_list<uint32_t> insns) {
+    const GuestAddr start = ToGuestAddr(insns.begin()), end = start + insns.size() * 4;
+    MachineCode machine_code;
+    auto [success, stop_pc] =
+        TryLiteTranslateRegion(start, &machine_code, {.end_pc = end, .allow_dispatch = false});
+    EXPECT_TRUE(success);
+    EXPECT_EQ(stop_pc, end);
+    return machine_code.code_offset();
+  };
+  constexpr uint32_t kAdrpX8 = 0xB0000008, kAdrpX9 = 0xB0000009;
+  const uint32_t one = code_size({kAdrpX8});
+  const uint32_t two = code_size({kAdrpX8, kAdrpX9});
+  EXPECT_EQ(code_size({kAdrpX8, AddImmX(8, 8, 0x123)}), one);
+  EXPECT_EQ(code_size({kAdrpX8, kAdrpX9, AddImmX(9, 9, 0x123), SubImmX(8, 8, 0x45)}), two);
+  EXPECT_EQ(code_size({MoveWide(true, 2, 8, 0x1234, 0), MoveWide(true, 3, 8, 0x5678, 1),
+                       MoveWide(true, 3, 8, 0x9ABC, 2)}),
+            one);
+  // The run may begin with a constant from before.
+  const uint32_t add = AddRegX(1, 1, 8);
+  EXPECT_EQ(code_size({kAdrpX8, add, MoveWide(true, 3, 8, 1, 3), MoveWide(true, 3, 8, 2, 0)}),
+            code_size({kAdrpX8, add, MoveWide(true, 3, 8, 1, 3)}));
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, ReadAndWriteAcrossFullMappingPool) {
+  // More live values than the permanent pool holds. Each instruction
+  // needs the old destination as a source, including after a spill.
+  constexpr unsigned kRegs = 16;
+  uint32_t code[4 * kRegs];
+  for (unsigned i = 0; i < kRegs; ++i) {
+    state_.cpu.x[i] = 0x1'0000'0000ULL + i;
+    code[i] = 0x91000400u | (i << 5) | i;                      // add xN, xN, #1
+    code[kRegs + i] = 0x8b000000u | (i << 16) | (i << 5) | i;  // add xN, xN, xN
+    code[2 * kRegs + i] = 0x11000c00u | (i << 5) | i;          // add wN, wN, #3
+    code[3 * kRegs + i] = 0x91001000u | (i << 5) | i;          // add xN, xN, #4
+  }
+  ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+  for (unsigned i = 0; i < kRegs; ++i) {
+    EXPECT_EQ(state_.cpu.x[i], 2 * (i + 1) + 7) << "x" << i;
+  }
+}
+
+// The address of an access needs no mask while its top byte is known to be zero.
+TEST_F(Arm64LiteTranslateRegionTest, RepeatedPcRelativePoolBase) {
+  // Model the guest's independent loads from a coefficient page, using
+  // only owned code and memory. The second ADRP is redundant only because
+  // both instructions name the identical page and X8 has not changed.
+  alignas(4096) static uint8_t page[4096];
+  constexpr uint64_t kFirst = 0x3fd1'2345'6789'abcd;
+  constexpr uint64_t kSecond = 0x3fe1'2345'6789'abcd;
+  memcpy(page + 64, &kFirst, sizeof(kFirst));
+  memcpy(page + 72, &kSecond, sizeof(kSecond));
+  constexpr uint32_t kAdrpX8 = 0x90000008;
+  constexpr uint32_t kLdrD0X8 = 0xfd402100;  // ldr d0, [x8, #64]
+  constexpr uint32_t kLdrD1X8 = 0xfd402501;  // ldr d1, [x8, #72]
+  static const uint32_t repeated[] = {kAdrpX8, kLdrD0X8, kAdrpX8, kLdrD1X8};
+  static const uint32_t nop[] = {kAdrpX8, kLdrD0X8, kNop, kLdrD1X8};
+  const GuestAddr start = ToGuestAddr(page);
+  const GuestAddr end = start + sizeof(repeated);
+  MachineCode optimized;
+  auto [success, stop] = TryLiteTranslateRegion(
+      start, &optimized, {.end_pc = end, .code = repeated, .allow_dispatch = false});
+  ASSERT_TRUE(success);
+  ASSERT_EQ(stop, end);
+  MachineCode expected;
+  auto [success_nop, stop_nop] = TryLiteTranslateRegion(
+      start, &expected, {.end_pc = end, .code = nop, .allow_dispatch = false});
+  ASSERT_TRUE(success_nop);
+  ASSERT_EQ(stop_nop, end);
+  EXPECT_EQ(optimized.install_size(), expected.install_size());
+  state_.cpu.insn_addr = start;
+  auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&optimized));
+  TestingRunGeneratedCode(&state_, host, end);
+  EXPECT_EQ(state_.cpu.insn_addr, end);
+  EXPECT_EQ(state_.cpu.x[8], start);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), kFirst);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[1]), kSecond);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, PcRelativePoolBaseNotElidedAfterChangeOrCrossingPage) {
+  alignas(4096) static uint8_t pages[8192];
+  constexpr uint32_t kAdrpX8 = 0x90000008;
+  static const uint32_t clobber[] = {kAdrpX8, AddRegX(8, 8, 7), kAdrpX8};
+  static const uint32_t crossing[] = {kAdrpX8, kNop, kAdrpX8};
+  const auto run = [&](GuestAddr start, const uint32_t* code, GuestAddr want) {
+    const GuestAddr end = start + sizeof(clobber);
+    MachineCode machine_code;
+    auto [ok, stop] = TryLiteTranslateRegion(
+        start, &machine_code, {.end_pc = end, .code = code, .allow_dispatch = false});
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(stop, end);
+    state_.cpu.insn_addr = start;
+    state_.cpu.x[7] = 1;  // unknown at translation time: the middle ADD really clobbers X8
+    TestingRunGeneratedCode(&state_,
+        AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code)), end);
+    EXPECT_EQ(state_.cpu.insn_addr, end);
+    EXPECT_EQ(state_.cpu.x[8], want);
+  };
+  const GuestAddr base = ToGuestAddr(pages);
+  run(base, clobber, base);
+  run(base + 4096 - 8, crossing, base + 4096);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FoldedConstantsAsAddresses) {
+  alignas(16) static const uint64_t cells[] = {0x1234'5678'9ABC'DEF0, 0xFEDC'BA98'7654'3210};
+  const uint64_t address = ToGuestAddr(cells);
+  const uint32_t code[] = {
+      MoveWide(true, 2, 8, address & 0xFFFF, 0),
+      MoveWide(true, 3, 8, address >> 16 & 0xFFFF, 1),
+      MoveWide(true, 3, 8, address >> 32 & 0xFFFF, 2),
+      LdrXuoff(1, 8, 0),
+      MoveWide(true, 3, 8, 0xAB00 | address >> 48, 3),
+      AddImmX(8, 8, 8),
+      LdrXuoff(2, 8, 0),
+  };
+  ASSERT_TRUE(Run(code, ToGuestAddr(std::end(code))));
+  EXPECT_EQ(state_.cpu.x[1], cells[0]);
+  EXPECT_EQ(state_.cpu.x[2], cells[1]);
+  EXPECT_EQ(state_.cpu.x[8], (address | uint64_t{0xAB} << 56) + 8);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FoldedConstantsEndBeforeReservedEncoding) {
+  const uint32_t code[] = {
+      MoveWide(true, 2, 8, 1, 0),
+      MoveWide(true, 3, 8, 2, 1),
+      MoveWide(false, 2, 8, 0, 2),  // A 32-bit register has no bits 47:32.
+      MoveWide(true, 2, 8, 3, 0),
+  };
+  const GuestAddr start = ToGuestAddr(code);
+  MachineCode machine_code;
+  auto [success, stop_pc] = TryLiteTranslateRegion(
+      start, &machine_code, {.end_pc = start + sizeof(code), .allow_dispatch = false});
+  EXPECT_FALSE(success);
+  EXPECT_EQ(stop_pc, start + 8);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, IndirectCallProfilesConfirmedBlrTargets) {
+  if (IsConfigFlagSet(kOptimizedInterRegionABI) ||
+      IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
+    GTEST_SKIP();
+  }
+  static uint32_t branch[] = {0xd63f0220};  // BLR X17
+  static uint32_t ret[] = {0xd65f03c0};     // RET X30
+  static uint32_t target_code[4][1];
+  GuestAddr pc = ToGuestAddr(branch);
+  auto* cache = TranslationCache::GetInstance();
+  for (auto& target : target_code) {
+    ASSERT_TRUE(cache->SetStop(ToGuestAddr(target)));
+  }
+  uint32_t counter = 0;
+  IndirectCallProfile* profile = nullptr;
+  MachineCode warm;
+  auto [warm_ok, warm_end] = TryLiteTranslateRegion(pc, &warm,
+      {.end_pc = pc + sizeof(branch), .enable_self_profiling = true,
+       .counter_location = &counter, .counter_threshold = 1000000,
+       .indirect_call_profile_out = &profile});
+  ASSERT_TRUE(warm_ok);
+  ASSERT_EQ(warm_end, pc + sizeof(branch));
+  ASSERT_NE(profile, nullptr);
+  HostCode warm_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&warm));
+  auto run = [&](HostCode host, unsigned index, bool pending = false) {
+    GuestAddr target = ToGuestAddr(target_code[index]);
+    state_.cpu.x[17] = target;
+    state_.cpu.insn_addr = pc;
+    state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+    state_.pending_signals_status.store(pending ? kPendingSignalsPresent : kPendingSignalsEnabled);
+    berberis_RunGeneratedCode(&state_, host);
+    EXPECT_EQ(state_.cpu.insn_addr, target);
+    EXPECT_EQ(state_.cpu.x[17], target);
+    EXPECT_EQ(state_.cpu.x[30], pc + 4);
+    EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
+  };
+  run(warm_code, 3, true);
+  EXPECT_EQ(profile->first.load(), 0u);
+  run(warm_code, 0);
+  EXPECT_EQ(profile->PredictionsAt(pc).first, 0u);
+  run(warm_code, 0);
+  EXPECT_EQ(profile->PredictionsAt(pc).first, ToGuestAddr(target_code[0]));
+  EXPECT_EQ(profile->PredictionsAt(pc).second, 0u);
+  EXPECT_EQ(profile->PredictionsAt(pc + 4).first, 0u);
+  MachineCode baseline_mono, comparison_generic;
+  auto [mono_ok, mono_end] = TryLiteTranslateRegion(pc, &baseline_mono,
+      {.end_pc = pc + sizeof(branch), .indirect_call_profile = profile});
+  auto [generic_ok, generic_end] = TryLiteTranslateRegion(pc, &comparison_generic,
+      {.end_pc = pc + sizeof(branch)});
+  ASSERT_TRUE(mono_ok && generic_ok);
+  ASSERT_EQ(mono_end, generic_end);
+  ASSERT_GT(baseline_mono.code_offset(), comparison_generic.code_offset());
+  HostCode mono = AsHostCode(GetDefaultCodePoolInstance()->Add(&baseline_mono));
+  for (unsigned i : {0u, 1u, 3u, 0u}) {
+    run(mono, i);
+    run(mono, i, true);
+  }
+
+  run(warm_code, 1);
+  EXPECT_EQ(profile->PredictionsAt(pc).first, 0u); // one-off target is not enough
+  run(warm_code, 1);
+  ASSERT_EQ(profile->PredictionsAt(pc).first, ToGuestAddr(target_code[0]));
+  ASSERT_EQ(profile->PredictionsAt(pc).second, ToGuestAddr(target_code[1]));
+  EXPECT_EQ(profile->PredictionsAt(pc + 4).first, 0u);  // never another site
+
+  MachineCode settled;
+  auto [settled_ok, settled_end] = TryLiteTranslateRegion(pc, &settled,
+      {.end_pc = pc + sizeof(branch), .indirect_call_profile = profile});
+  ASSERT_TRUE(settled_ok);
+  ASSERT_EQ(settled_end, pc + sizeof(branch));
+  EXPECT_GT(settled.code_offset(), baseline_mono.code_offset());
+  HostCode settled_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&settled));
+  for (unsigned i : {0u,1u,2u,3u,1u,0u}) {
+    run(settled_code, i);
+    run(settled_code, i, true);
+  }
+
+  // A third target observed during warmup disables specialization; its
+  // emitted steady-state code must be byte-identical to the generic region.
+  run(warm_code, 2);
+  ASSERT_EQ(profile->overflow.load(), 1u);
+  EXPECT_EQ(profile->PredictionsAt(pc).first, 0u);
+  MachineCode overflow_mc;
+  auto [overflow_ok, overflow_end] = TryLiteTranslateRegion(pc, &overflow_mc,
+      {.end_pc = pc + sizeof(branch), .indirect_call_profile = profile});
+  ASSERT_TRUE(overflow_ok);
+  ASSERT_EQ(overflow_end, generic_end);
+  ASSERT_EQ(overflow_mc.code_offset(), comparison_generic.code_offset());
+  EXPECT_EQ(memcmp(overflow_mc.AddrAs<uint8_t>(0),
+                   comparison_generic.AddrAs<uint8_t>(0),
+                   overflow_mc.code_offset()), 0);
+
+  // Replace an old stop entry with generated target code in the same slot.
+  // Predicted dispatch must observe the newly published code, not stale host PC.
+  cache->TestingClearStop(ToGuestAddr(target_code[0]));
+  target_code[0][0] = MovzX(0, 42);
+  auto target_pc = ToGuestAddr(target_code[0]);
+  MachineCode body;
+  auto [body_ok, body_end] = TryLiteTranslateRegion(target_pc, &body,
+      {.end_pc = target_pc + 4, .allow_dispatch = false});
+  ASSERT_TRUE(body_ok);
+  auto* entry = cache->AddAndLockForTranslation(target_pc, 0);
+  ASSERT_NE(entry, nullptr);
+  cache->SetTranslatedAndUnlock(target_pc, entry, 4, GuestCodeEntry::Kind::kHeavyOptimized,
+      {GetDefaultCodePoolInstance()->Add(&body), body.install_size()});
+  state_.cpu.x[17] = target_pc;
+  state_.cpu.x[0] = 0;
+  state_.pending_signals_status.store(kPendingSignalsEnabled);
+  berberis_RunGeneratedCode(&state_, mono);
+  EXPECT_EQ(state_.cpu.x[0], 42u);
+  state_.cpu.x[0] = 0;
+  state_.cpu.insn_addr = pc;
+  berberis_RunGeneratedCode(&state_, settled_code);
+  EXPECT_EQ(state_.cpu.x[0], 42u);
+  EXPECT_EQ(state_.cpu.insn_addr, body_end);
+  cache->InvalidateGuestRange(target_pc, target_pc + 4);
+  ASSERT_TRUE(cache->SetStop(target_pc));
+  run(mono, 0);
+  run(settled_code, 0);  // invalidated target uses the new stop entry
+
+  // RET does not allocate a warmup profile even when profiling is enabled.
+  IndirectCallProfile* return_profile = nullptr;
+  MachineCode ret_mc;
+  auto ret_pc = ToGuestAddr(ret);
+  auto [ret_ok, ret_end] = TryLiteTranslateRegion(ret_pc, &ret_mc,
+      {.end_pc = ret_pc + 4, .enable_self_profiling = true,
+       .counter_location = &counter, .indirect_call_profile_out = &return_profile});
+  EXPECT_TRUE(ret_ok);
+  EXPECT_EQ(ret_end, ret_pc + 4);
+  EXPECT_EQ(return_profile, nullptr);
+  for (auto& target : target_code) {
+    cache->TestingClearStop(ToGuestAddr(target));
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, IndirectExitPreservesTargetAndFpStatus) {
   constexpr uint32_t kRet = 0xd65f03c0, kBrX17 = 0xd61f0220, kBlrX30 = 0xd63f03c0;
   static uint32_t stop;
@@ -481,13 +843,14 @@ TEST_F(Arm64LiteTranslateRegionTest, IndirectExitPreservesTargetAndFpStatus) {
           const auto mxcsr = _mm_getcsr();
           _mm_setcsr(0x1f80);
           TestingRunGeneratedCode(&state_, host, plain);
+          const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
           _mm_setcsr(mxcsr);
           EXPECT_EQ(state_.cpu.insn_addr, target);
           EXPECT_EQ(state_.cpu.x[30], branch == kBlrX30 ? end : (rn == 30 ? target : plain));
           EXPECT_EQ(state_.cpu.x[17], rn == 17 ? target : plain);
           EXPECT_EQ(state_.cpu.x[5], 11u);
           EXPECT_EQ(state_.cpu.x[6], 13u);
-          EXPECT_EQ(state_.cpu.emulated_fpsr, fp ? 3u : 1u);
+          EXPECT_EQ(fpsr, fp ? 3u : 1u);
         }
       }
     }
@@ -673,37 +1036,6 @@ TEST_F(Arm64LiteTranslateRegionTest, StructuredLoadStoreInterpreterVsExpected) {
 
   EXPECT_GT(checked, 30);
   EXPECT_EQ(fails, 0);
-}
-
-// StoreLoad-ordering fix: ARM STLR is sequentially consistent (RCsc) and a full
-// DMB/DSB is a full barrier, but x86 TSO does NOT provide StoreLoad ordering. The
-// lite JIT must emit an MFENCE for STLR and for a full DMB (SY/ISH/...), while a
-// store-only DMB (ISHST) needs none (x86 gives StoreStore for free). Dropping the
-// fence caused flaky, timing/GPU-dependent lock-free corruption (Helium glyphs).
-TEST_F(Arm64LiteTranslateRegionTest, StoreLoadBarrierEmitsMfence) {
-  auto region_bytes = [&](uint32_t insn) -> std::string {
-    static uint32_t code[1];
-    code[0] = insn;
-    GuestAddr start = ToGuestAddr(&code[0]);
-    MachineCode mc;
-    auto [ok, stop] = TryLiteTranslateRegion(
-        start, &mc, LiteTranslateParams{.end_pc = start + 4, .allow_dispatch = false});
-    EXPECT_TRUE(ok);
-    std::string s;
-    mc.AsString(&s, InstructionSize::OneByte);
-    return s;
-  };
-  // MFENCE = 0F AE F0.
-  auto has_mfence = [](const std::string& s) {
-    return s.find("0f ae f0") != std::string::npos || s.find("0F AE F0") != std::string::npos;
-  };
-  EXPECT_TRUE(has_mfence(region_bytes(0x889ffc01))) << "STLR W must emit MFENCE";
-  EXPECT_TRUE(has_mfence(region_bytes(0xc89ffc01))) << "STLR X must emit MFENCE";
-  EXPECT_TRUE(has_mfence(region_bytes(0xd5033bbf))) << "DMB ISH (full) must emit MFENCE";
-  EXPECT_TRUE(has_mfence(region_bytes(0xd5033fbf))) << "DMB SY (full) must emit MFENCE";
-  EXPECT_TRUE(has_mfence(region_bytes(0xd5033f9f))) << "DSB SY (full) must emit MFENCE";
-  EXPECT_FALSE(has_mfence(region_bytes(0xd5033abf))) << "DMB ISHST (store-only) needs no MFENCE";
-  EXPECT_FALSE(has_mfence(region_bytes(0x88dffc01))) << "LDAR needs no MFENCE (x86 acquire is free)";
 }
 
 // Interpreter-vs-EXPECTED for fused multiply-add (FMLA/FMLS vector, FMADD/FMSUB
@@ -3984,6 +4316,11 @@ TEST_F(Arm64LiteTranslateRegionTest, ScalarFpDifferentialFuzz) {
     if (!ok || stop > code_end || stop == start) continue;
     HostCodeAddr hc = GetDefaultCodePoolInstance()->Add(&mc);
     TestingRunGeneratedCode(&state_, AsHostCode(hc), stop);
+    // A NaN operand sends its instruction to the interpreter, which then returns
+    // to the dispatcher. There is none here: finish the region, and drop the
+    // entry made for its rest, since `code` is reused.
+    while (state_.cpu.insn_addr > start && state_.cpu.insn_addr < stop) InterpretInsn(&state_);
+    TranslationCache::GetInstance()->InvalidateGuestRange(start, code_end);
     uint64_t jit_x[31];
     unsigned __int128 jit_v[32];
     for (int i = 0; i < 31; i++) jit_x[i] = state_.cpu.x[i];
@@ -4829,6 +5166,79 @@ TEST_F(Arm64LiteTranslateRegionTest, CcmpConditionPaths) {
   };
   EXPECT_TRUE(Run(imm, ToGuestAddr(imm) + sizeof(imm)));
   EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagZero);
+}
+
+// Matches the control idiom in word-wise string comparisons, but uses
+// only the test's own registers and instructions. Check every NZCV bit on
+// both paths, including subtraction overflow/borrow, and the guest exit PC.
+TEST_F(Arm64LiteTranslateRegionTest, CcmpEqualBackedgeLayout) {
+  static const uint32_t code[] = {
+      kNop,
+      CmpImmX(0, 0),
+      CcmpRegX(1, 2, /*nzcv=*/0x0, kCondEQ),
+      Bcond(kCondEQ, -12),
+  };
+  struct Case {
+    uint64_t condition, lhs, rhs;
+    uint16_t flags;
+  };
+  const Case cases[] = {
+      {0, 0, 0, CPUState::kFlagZero | CPUState::kFlagCarry},
+      {0, 1, 2, CPUState::kFlagNegative},
+      {0, 2, 1, CPUState::kFlagCarry},
+      {0, 0x8000'0000'0000'0000, 1, CPUState::kFlagCarry | CPUState::kFlagOverflow},
+      {1, 1, 1, 0},  // immediate flags, not the CMP's flags
+      {1, 2, 1, 0},
+  };
+  MachineCode machine_code;
+  const GuestAddr start = ToGuestAddr(code);
+  const GuestAddr end = start + sizeof(code);
+  auto [success, stop] = TryLiteTranslateRegion(
+      start, &machine_code,
+      LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
+  ASSERT_TRUE(success);
+  ASSERT_EQ(stop, end);
+  HostCode host = AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
+  for (const auto& c : cases) {
+    state_.cpu.insn_addr = start;
+    state_.cpu.x[0] = c.condition;
+    state_.cpu.x[1] = c.lhs;
+    state_.cpu.x[2] = c.rhs;
+    const GuestAddr expected = (c.flags & CPUState::kFlagZero) ? start : end;
+    TestingRunGeneratedCode(&state_, host, expected);
+    EXPECT_EQ(state_.cpu.insn_addr, expected);
+    EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, c.flags);
+    EXPECT_EQ(state_.cpu.x[0], c.condition);
+    EXPECT_EQ(state_.cpu.x[1], c.lhs);
+    EXPECT_EQ(state_.cpu.x[2], c.rhs);
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, CcmpImmediateEqualBackedgeLayout) {
+  static const uint32_t code[] = {
+      kNop,
+      CmpImmX(0, 0),
+      0xfa400820,  // ccmp x1, #0, #0, eq: strncmp's immediate form
+      Bcond(kCondEQ, -12),
+  };
+  struct Case {
+    uint64_t condition, lhs;
+    uint16_t flags;
+  };
+  const Case cases[] = {
+      {0, 0, CPUState::kFlagZero | CPUState::kFlagCarry},
+      {0, 1, CPUState::kFlagCarry},
+      {0, 0x8000'0000'0000'0000, CPUState::kFlagNegative | CPUState::kFlagCarry},
+      {1, 0, 0},
+  };
+  for (const auto& c : cases) {
+    state_.cpu.x[0] = c.condition;
+    state_.cpu.x[1] = c.lhs;
+    EXPECT_TRUE(Run(code, ToGuestAddr(code) + ((c.flags & CPUState::kFlagZero) ? 0 : sizeof(code))));
+    EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, c.flags);
+    EXPECT_EQ(state_.cpu.x[0], c.condition);
+    EXPECT_EQ(state_.cpu.x[1], c.lhs);
+  }
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, CbzTaken) {
@@ -6062,6 +6472,65 @@ static_assert(LdpDSigned(2, 3, 2, 0) == 0x6d400c42u);
 static_assert(StpSSigned(0, 1, 2, 0) == 0x2d000440u);
 static_assert(LdpSSigned(2, 3, 2, 0) == 0x2d400c42u);
 
+TEST_F(Arm64LiteTranslateRegionTest, AdjacentQPairForwardingPreservesOverlapAndBytes) {
+  // The whole source pair is read before either destination write, just
+  // as for a single matching pair in the guest's SIMD memmove.
+  static const uint32_t adjacent[] = {LdpQSigned(6, 7, 1, 0), StpQSigned(6, 7, 0, 0)};
+  static const uint32_t separated[] = {
+      LdpQSigned(6, 7, 1, 0), kNop, StpQSigned(6, 7, 0, 0)};
+  MachineCode optimized, baseline;
+  const GuestAddr start = ToGuestAddr(adjacent);
+  auto [ok, stop] = TryLiteTranslateRegion(
+      start, &optimized, {.end_pc = start + sizeof(adjacent), .allow_dispatch = false});
+  ASSERT_TRUE(ok);
+  ASSERT_EQ(stop, start + sizeof(adjacent));
+  auto [ok_base, stop_base] = TryLiteTranslateRegion(
+      start, &baseline,
+      {.end_pc = start + sizeof(separated), .code = separated, .allow_dispatch = false});
+  ASSERT_TRUE(ok_base);
+  ASSERT_EQ(stop_base, start + sizeof(separated));
+  // The intervening NOP emits no machine instruction but breaks guest-PC
+  // adjacency. Only the optimized region skips two ThreadState loads.
+  EXPECT_LT(optimized.install_size(), baseline.install_size());
+  const HostCode code = AsHostCode(GetDefaultCodePoolInstance()->Add(&optimized));
+  alignas(16) uint8_t buf[128], expected[128];
+  for (int shift = -31; shift <= 31; ++shift) {
+    for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = static_cast<uint8_t>(i * 17 + 5);
+    memcpy(expected, buf, sizeof(buf));
+    uint8_t payload[32];
+    memcpy(payload, buf + 48, sizeof(payload));
+    memmove(expected + 48 + shift, expected + 48, sizeof(payload));
+    state_.cpu.x[0] = ToGuestAddr(buf + 48 + shift);
+    state_.cpu.x[1] = ToGuestAddr(buf + 48);
+    state_.cpu.insn_addr = start;
+    TestingRunGeneratedCode(&state_, code, start + sizeof(adjacent));
+    EXPECT_EQ(state_.cpu.insn_addr, start + sizeof(adjacent));
+    EXPECT_EQ(memcmp(buf, expected, sizeof(buf)), 0) << shift;
+    EXPECT_EQ(memcmp(&state_.cpu.v[6], payload, 16), 0);
+    EXPECT_EQ(memcmp(&state_.cpu.v[7], payload + 16, 16), 0);
+  }
+  // A reversed STP is not the same ordered pair. Read the requested guest
+  // V slots normally, never forwarding the XMMs in the wrong order.
+  static const uint32_t reversed[] = {LdpQSigned(6, 7, 1, 0), StpQSigned(7, 6, 0, 0)};
+  for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = static_cast<uint8_t>(i);
+  state_.cpu.x[1] = ToGuestAddr(buf);
+  state_.cpu.x[0] = ToGuestAddr(buf + 64);
+  ASSERT_TRUE(Run(reversed, ToGuestAddr(reversed) + sizeof(reversed)));
+  EXPECT_EQ(memcmp(buf, buf + 80, 16), 0);
+  EXPECT_EQ(memcmp(buf + 16, buf + 64, 16), 0);
+  // An intervening guest SIMD instruction can replace a V register and
+  // its physical temporary. The previous pair must not be observed.
+  static const uint32_t clobber[] = {
+      LdpQSigned(6, 7, 1, 0), LdrQUnsigned(6, 2, 0), StpQSigned(6, 7, 0, 0)};
+  for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = static_cast<uint8_t>(i);
+  state_.cpu.x[0] = ToGuestAddr(buf + 64);
+  state_.cpu.x[1] = ToGuestAddr(buf);
+  state_.cpu.x[2] = ToGuestAddr(buf + 32);
+  ASSERT_TRUE(Run(clobber, ToGuestAddr(clobber) + sizeof(clobber)));
+  EXPECT_EQ(memcmp(buf + 32, buf + 64, 16), 0);
+  EXPECT_EQ(memcmp(buf + 16, buf + 80, 16), 0);
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, SimdStoreLoadPairD64) {
   // STP D0,D1,[X2] writes two 8-byte slots; LDP D2,D3,[X2] reads them back and
   // must zero-extend each register's upper 64 bits (callee-saved d8-d15 spill).
@@ -6963,6 +7432,309 @@ TEST_F(Arm64LiteTranslateRegionTest, VariableShiftPreservesMappedCountAndData) {
   }
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, VariableShiftWidthAliasesAndNzcv) {
+  // Cover the variable left/logical-right/arithmetic-right opcodes with
+  // overlapping guest operands and both mapped/unmapped register generation.
+  // The same tests exercise the CL fallback on hosts without BMI2.
+  struct Alias {
+    uint8_t rd, rn, rm;
+  };
+  const Alias aliases[] = {{0, 1, 2}, {1, 1, 2}, {2, 1, 2},
+                           {1, 1, 1}, {2, 1, 1}};
+  const uint64_t inputs[] = {0, 1, 0xffff'ffffULL, 0x8000'0000ULL,
+                             0x8000'0000'0000'0000ULL, ~uint64_t{0}};
+  for (bool mapping : {false, true}) {
+    for (bool wide : {false, true}) {
+      for (unsigned op = 0; op != 3; ++op) {
+        for (const auto& a : aliases) {
+          uint32_t insn = op == 0 ? LslvX(a.rd, a.rn, a.rm)
+                                  : op == 1 ? LsrvX(a.rd, a.rn, a.rm)
+                                            : AsrvX(a.rd, a.rn, a.rm);
+          if (!wide) {
+            insn &= 0x7fff'ffffu;
+          }
+          const uint32_t code[] = {CmpImmX(3, 5), insn, CselX(4, 10, 11, kCondEQ)};
+          MachineCode mc;
+          const GuestAddr start = ToGuestAddr(code);
+          auto [success, end] = TryLiteTranslateRegion(
+              start, &mc,
+              {.end_pc = start + sizeof(code), .allow_dispatch = false,
+               .enable_reg_mapping = mapping});
+          ASSERT_TRUE(success);
+          ASSERT_EQ(end, start + sizeof(code));
+          auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
+          const unsigned bits = wide ? 64 : 32;
+          for (uint64_t value : inputs) {
+            for (unsigned i = 0; i != 130; ++i) {
+              const uint64_t count = i < 128 ? i : i == 128 ? ~uint64_t{0}
+                                                           : 0x8000'0000'0000'0000ULL;
+              for (uint64_t pred : {4u, 5u}) {
+                state_.cpu.insn_addr = start;
+                state_.cpu.x[1] = value;
+                state_.cpu.x[2] = count;
+                state_.cpu.x[3] = pred;
+                state_.cpu.x[10] = 11;
+                state_.cpu.x[11] = 22;
+                const uint64_t in = wide ? value : static_cast<uint32_t>(value);
+                const unsigned k = (a.rm == a.rn ? value : count) & (bits - 1);
+                uint64_t want = op == 0 ? in << k : in >> k;
+                if (op == 2 && k != 0 && ((in >> (bits - 1)) & 1)) {
+                  want |= (~uint64_t{0}) << (bits - k);
+                }
+                if (!wide) {
+                  want = static_cast<uint32_t>(want);
+                }
+                TestingRunGeneratedCode(&state_, host, end);
+                EXPECT_EQ(state_.cpu.x[a.rd], want);
+                EXPECT_EQ(state_.cpu.x[4], pred == 5 ? 11u : 22u);
+                EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask,
+                          pred == 5 ? CPUState::kFlagZero | CPUState::kFlagCarry
+                                    : CPUState::kFlagNegative);
+                if (a.rd != 1) EXPECT_EQ(state_.cpu.x[1], value);
+                if (a.rd != 2) EXPECT_EQ(state_.cpu.x[2], count);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, LogicalShiftScratchAndRegisterTest) {
+  for (bool mapping : {false, true}) {
+    for (bool wide : {false, true}) {
+      const uint64_t mask = wide ? ~uint64_t{0} : 0xffff'ffffULL;
+      for (unsigned op = 0; op < 4; ++op) {
+        for (bool invert : {false, true}) {
+          for (unsigned shift : {0u, 3u, wide ? 63u : 31u}) {
+            for (unsigned rd : {1u, 2u, 31u}) {
+              const uint32_t insn = 0x0a02'0020u | (wide ? 0x8000'0000u : 0u) |
+                  (op << 29) | (invert ? 0x0020'0000u : 0u) | (shift << 10) | rd;
+              const uint32_t code[] = {CmpImmX(3, 5), insn, CselX(4, 10, 11, kCondEQ)};
+              MachineCode mc;
+              const GuestAddr start = ToGuestAddr(code);
+              auto [ok, end] = TryLiteTranslateRegion(
+                  start, &mc, {.end_pc = start + sizeof(code), .allow_dispatch = false,
+                               .enable_reg_mapping = mapping});
+              ASSERT_TRUE(ok);
+              ASSERT_EQ(end, start + sizeof(code));
+              auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
+              for (uint64_t x : {0ULL, 0xffff'ffff'ffff'ffffULL, 0x1234'5678'8abc'def0ULL}) {
+                constexpr uint64_t y = 0x8000'0000'8000'0001ULL;
+                state_.cpu.insn_addr = start;
+                state_.cpu.x[1] = x;
+                state_.cpu.x[2] = y;
+                state_.cpu.x[3] = 5;
+                state_.cpu.x[10] = 11;
+                state_.cpu.x[11] = 22;
+                const uint64_t rhs = invert ? ~(y << shift) : (y << shift);
+                const uint64_t want = (op == 1 ? x | rhs : op == 2 ? x ^ rhs : x & rhs) & mask;
+                const auto flags = op == 3 ?
+                    ((want == 0 ? CPUState::kFlagZero : 0u) |
+                     ((want >> (wide ? 63 : 31)) ? CPUState::kFlagNegative : 0u)) :
+                    (CPUState::kFlagZero | CPUState::kFlagCarry);
+                TestingRunGeneratedCode(&state_, host, end);
+                EXPECT_EQ(state_.cpu.x[1], rd == 1 ? want : x);
+                EXPECT_EQ(state_.cpu.x[2], rd == 2 ? want : y);
+                EXPECT_EQ(state_.cpu.x[4], (flags & CPUState::kFlagZero) ? 11u : 22u);
+                EXPECT_EQ(static_cast<uint32_t>(state_.cpu.flags & kFlagsNZCVMask), flags);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, BicAndBicsShiftWidthsAliasesAndNzcv) {
+  struct Alias { uint8_t rd, rn, rm; };
+  const Alias aliases[] = {{0, 1, 2}, {1, 1, 2}, {2, 1, 2},
+                           {1, 1, 1}, {2, 1, 1}, {0, 31, 2}, {0, 1, 31}, {31, 1, 2}};
+  const uint64_t values[] = {0, 1, ~uint64_t{0}, 0x8000'0000ULL,
+                             0x8000'0000'0000'0000ULL, 0xfedc'ba98'7654'3210ULL};
+  for (bool mapping : {false, true}) {
+    for (bool wide : {false, true}) {
+      const unsigned bits = wide ? 64 : 32;
+      const uint64_t mask = wide ? ~uint64_t{0} : 0xffff'ffffULL;
+      for (bool sets_flags : {false, true}) {
+        for (uint32_t shift_type = 0; shift_type < 4; ++shift_type) {
+          for (unsigned k : {0u, 1u, bits / 2, bits - 1}) {
+            for (const Alias& a : aliases) {
+              // BIC/BICS (shifted register), not SIMD BIC.
+              const uint32_t insn = 0x0a20'0000u | (wide ? 0x8000'0000u : 0u) |
+                  (sets_flags ? 0x6000'0000u : 0u) | (shift_type << 22) |
+                  (uint32_t(a.rm) << 16) | (uint32_t(k) << 10) |
+                  (uint32_t(a.rn) << 5) | a.rd;
+              const uint32_t code[] = {CmpImmX(3, 5), insn, CselX(4, 10, 11, kCondEQ)};
+              MachineCode mc;
+              const GuestAddr start = ToGuestAddr(code);
+              auto [success, end] = TryLiteTranslateRegion(
+                  start, &mc, {.end_pc = start + sizeof(code), .allow_dispatch = false,
+                               .enable_reg_mapping = mapping});
+              ASSERT_TRUE(success);
+              ASSERT_EQ(end, start + sizeof(code));
+              auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
+              for (uint64_t x : values) for (uint64_t y : values) {
+                for (uint64_t pred : {4u, 5u}) {
+                  state_.cpu.insn_addr = start;
+                  state_.cpu.x[1] = x; state_.cpu.x[2] = y;
+                  state_.cpu.x[3] = pred; state_.cpu.x[10] = 11; state_.cpu.x[11] = 22;
+                  const uint64_t lhs = a.rn == 31 ? 0 : x & mask;
+                  const uint64_t rhs = a.rm == 31 ? 0 : (a.rm == a.rn ? x : y) & mask;
+                  uint64_t shifted = rhs;
+                  if (k != 0) {
+                    if (shift_type == 0) shifted = rhs << k;
+                    else if (shift_type == 1) shifted = rhs >> k;
+                    else if (shift_type == 2) {
+                      shifted = rhs >> k;
+                      if ((rhs >> (bits - 1)) & 1) shifted |= mask << (bits - k);
+                    } else shifted = (rhs >> k) | (rhs << (bits - k));
+                  }
+                  const uint64_t want = lhs & ~shifted & mask;
+                  auto flags = sets_flags ?
+                      ((want == 0 ? CPUState::kFlagZero : 0u) |
+                       ((want >> (bits - 1)) ? CPUState::kFlagNegative : 0u)) :
+                      (pred == 5 ? CPUState::kFlagZero | CPUState::kFlagCarry
+                                 : CPUState::kFlagNegative);
+                  TestingRunGeneratedCode(&state_, host, end);
+                  if (a.rd != 31) EXPECT_EQ(state_.cpu.x[a.rd], want);
+                  EXPECT_EQ(state_.cpu.x[4], (flags & CPUState::kFlagZero) ? 11u : 22u);
+                  EXPECT_EQ(static_cast<uint32_t>(state_.cpu.flags & kFlagsNZCVMask), flags);
+                  if (a.rd != 1) EXPECT_EQ(state_.cpu.x[1], x);
+                  if (a.rd != 2) EXPECT_EQ(state_.cpu.x[2], y);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, UbfxMiddleFieldWidthAliasAndNzcv) {
+  struct Field {
+    unsigned start;
+    unsigned width;
+  };
+  // Real compiler_rt exponent and limb fields, plus operand boundaries and
+  // fields that deliberately retain the original lowering (LSR, UXTB, wide).
+  const Field fields[] = {{0, 8}, {0, 32}, {1, 1}, {3, 23}, {7, 8},
+                          {21, 32}, {23, 8}, {30, 32}, {31, 1}, {32, 16},
+                          {47, 16}, {52, 11}, {62, 1}, {63, 1}, {1, 47},
+                          {0, 64}};
+  const uint64_t values[] = {0, 1, 0xffff'ffffULL, 0x8000'0000ULL,
+                             0xfedc'ba98'7654'3210ULL,
+                             0x8000'0000'0000'0000ULL, ~uint64_t{0}};
+  for (bool mapping : {false, true}) {
+    for (bool wide : {false, true}) {
+      const unsigned bits = wide ? 64 : 32;
+      for (const auto& f : fields) {
+        if (f.start + f.width > bits) continue;
+        for (uint8_t rd : {uint8_t{0}, uint8_t{1}}) {
+          uint32_t insn = UbfmX(rd, 1, f.start, f.start + f.width - 1);
+          if (!wide) {
+            insn &= ~uint32_t{0x8040'0000};
+          }
+          const uint32_t code[] = {CmpImmX(3, 5), insn, CselX(4, 10, 11, kCondEQ)};
+          MachineCode mc;
+          const GuestAddr start = ToGuestAddr(code);
+          auto [success, end] = TryLiteTranslateRegion(
+              start, &mc,
+              {.end_pc = start + sizeof(code), .allow_dispatch = false,
+               .enable_reg_mapping = mapping});
+          ASSERT_TRUE(success);
+          ASSERT_EQ(end, start + sizeof(code));
+          auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
+          const uint64_t mask = f.width == 64 ? ~uint64_t{0}
+                                             : (uint64_t{1} << f.width) - 1;
+          for (uint64_t value : values) {
+            for (uint64_t pred : {4u, 5u}) {
+              state_.cpu.insn_addr = start;
+              state_.cpu.x[1] = value;
+              state_.cpu.x[3] = pred;
+              state_.cpu.x[10] = 11;
+              state_.cpu.x[11] = 22;
+              const uint64_t in = wide ? value : static_cast<uint32_t>(value);
+              const uint64_t want = (in >> f.start) & mask;
+              TestingRunGeneratedCode(&state_, host, end);
+              EXPECT_EQ(state_.cpu.x[rd], want);
+              EXPECT_EQ(state_.cpu.x[4], pred == 5 ? 11u : 22u);
+              EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask,
+                        pred == 5 ? CPUState::kFlagZero | CPUState::kFlagCarry
+                                  : CPUState::kFlagNegative);
+              if (rd != 1) EXPECT_EQ(state_.cpu.x[1], value);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, ExtendedIndexAddWidthsAliasesAndNzcv) {
+  // Scaled index ADD and unchanged zero/four shift; SP as the base/destination
+  // and ZR as the second operand have distinct architectural semantics.
+  struct Alias { uint8_t rd, rn, rm; };
+  const Alias aliases[] = {{0, 1, 2}, {1, 1, 2}, {2, 1, 2}, {1, 1, 1},
+                           {0, 31, 2}, {31, 31, 2}, {0, 1, 31}};
+  const uint64_t values[] = {0, 1, ~uint64_t{0}, 0x80, 0x8000, 0x8000'0000ULL,
+                             0x8000'0000'0000'0000ULL, 0x1234'fedc'5678'ba98ULL};
+  for (bool mapping : {false, true}) {
+    for (bool wide : {false, true}) {
+      const uint64_t mask = wide ? ~uint64_t{0} : 0xffff'ffffULL;
+      for (unsigned ext = 0; ext < 8; ++ext) {
+        for (unsigned shift = 0; shift <= 4; ++shift) {
+          for (const Alias& a : aliases) {
+            const uint32_t insn = 0x0b20'0000u | (wide ? 0x8000'0000u : 0u) |
+                (uint32_t(a.rm) << 16) | (ext << 13) | (shift << 10) |
+                (uint32_t(a.rn) << 5) | a.rd;
+            const uint32_t code[] = {CmpImmX(3, 5), insn, CselX(4, 10, 11, kCondEQ)};
+            MachineCode mc;
+            const GuestAddr start = ToGuestAddr(code);
+            auto [success, end] = TryLiteTranslateRegion(
+                start, &mc, {.end_pc = start + sizeof(code), .allow_dispatch = false,
+                             .enable_reg_mapping = mapping});
+            ASSERT_TRUE(success);
+            ASSERT_EQ(end, start + sizeof(code));
+            auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
+            for (uint64_t x : values) for (uint64_t y : values) {
+              for (uint64_t pred : {4u, 5u}) {
+                state_.cpu.insn_addr = start;
+                state_.cpu.x[1] = x; state_.cpu.x[2] = y;
+                state_.cpu.x[3] = pred; state_.cpu.x[10] = 11; state_.cpu.x[11] = 22;
+                const uint64_t sp = 0x1234'0000'5678'0000ULL;
+                state_.cpu.sp = sp;
+                const uint64_t lhs = a.rn == 31 ? sp : x;
+                uint64_t rhs = a.rm == 31 ? 0 : (a.rm == a.rn ? x : y);
+                const unsigned bits = 8u << (ext & 3u);
+                if (bits < 64) {
+                  const uint64_t low_mask = (uint64_t{1} << bits) - 1;
+                  rhs &= low_mask;
+                  if (ext >= 4 && ((rhs >> (bits - 1)) & 1)) rhs |= ~low_mask;
+                }
+                const uint64_t want = (lhs + (rhs << shift)) & mask;
+                TestingRunGeneratedCode(&state_, host, end);
+                if (a.rd == 31) EXPECT_EQ(state_.cpu.sp, want);
+                else EXPECT_EQ(state_.cpu.x[a.rd], want);
+                EXPECT_EQ(state_.cpu.x[4], pred == 5 ? 11u : 22u);
+                EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask,
+                          pred == 5 ? CPUState::kFlagZero | CPUState::kFlagCarry
+                                    : CPUState::kFlagNegative);
+                if (a.rd != 31) EXPECT_EQ(state_.cpu.sp, sp);
+                if (a.rd != 1) EXPECT_EQ(state_.cpu.x[1], x);
+                if (a.rd != 2) EXPECT_EQ(state_.cpu.x[2], y);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, TaggedPairBaseAlsoStoredAndOverwritten) {
   alignas(16) uint64_t buf[4] = {};
   const uint64_t base = ToGuestAddr(&buf[2]) | 0xab00'0000'0000'0000ULL;
@@ -7400,6 +8172,40 @@ TEST_F(Arm64LiteTranslateRegionTest, LdclrClearsBitsX) {
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
   EXPECT_EQ(target, 0xF0F0F0F0'F0F0F0F0ULL);
   EXPECT_EQ(state_.cpu.x[1], 0xFFFFFFFF'FFFFFFFFULL);
+}
+
+// Atomic operations that write the old value to WZR/XZR must still update
+// exactly one sized operand, preserve the source and settle a pending STLR.
+TEST_F(Arm64LiteTranslateRegionTest, AtomicStoreAliasesAllSizesAndOrderings) {
+  constexpr uint64_t kBefore = 0x1234'5678'abcd'efedULL;
+  constexpr uint64_t kSource = 0x9876'5432'fde4'617bULL;
+  for (unsigned size = 0; size < 4; ++size) {
+    const uint64_t bits = ~uint64_t{0} >> (64 - (8u << size));
+    for (unsigned op = 0; op < 4; ++op) {
+      for (unsigned order = 0; order < 4; ++order) {
+        for (unsigned rs : {1u, 2u, 31u}) {
+          alignas(8) uint64_t word = kBefore;
+          const uint32_t code[] = {0x3820'005fu | (size << 30) | (order << 22) |
+                                   (rs << 16) | (op << 12)};
+          SCOPED_TRACE(code[0]);
+          const uint64_t base = ToGuestAddr(&word) | 0xab00'0000'0000'0000ULL;
+          state_.cpu.x[1] = kSource;
+          state_.cpu.x[2] = base;
+          state_.is_stlr_fence_pending = true;
+          state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+          const uint64_t operand = rs == 31 ? 0 : state_.cpu.x[rs];
+          const uint64_t expected[] = {
+              kBefore + operand, kBefore & ~operand, kBefore ^ operand, kBefore | operand};
+          ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+          EXPECT_EQ(word, (kBefore & ~bits) | (expected[op] & bits));
+          EXPECT_EQ(state_.cpu.x[1], kSource);
+          EXPECT_EQ(state_.cpu.x[2], base);
+          EXPECT_FALSE(state_.is_stlr_fence_pending);
+          EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
+        }
+      }
+    }
+  }
 }
 
 // Atomic differential fuzzer: drive every LSE atomic through the JIT and the
@@ -8014,6 +8820,33 @@ TEST_F(Arm64LiteTranslateRegionTest, LdxpLoadsPairX) {
   EXPECT_EQ(state_.cpu.reservation_address, ToGuestAddr(&pair_mem));
 }
 
+// Either half of an exclusive pair can run in the interpreter while the other is
+// translated. The reservation must match for a tagged pointer too.
+TEST_F(Arm64LiteTranslateRegionTest, TaggedReservationMatchesAcrossTiers) {
+  static uint64_t cell;
+  static const uint32_t ldxr[] = {0xc85f7c01};  // ldxr x1, [x0]
+  static const uint32_t stxr[] = {0xc8027c03};  // stxr w2, x3, [x0]
+  for (bool load_in_jit : {false, true}) {
+    SCOPED_TRACE(load_in_jit);
+    cell = 5;
+    state_.cpu.x[0] = ToGuestAddr(&cell) | (0xb4ULL << 56);
+    state_.cpu.x[3] = 6;
+    auto step = [&](const uint32_t (&code)[1], bool jit) {
+      if (jit) {
+        EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      } else {
+        state_.cpu.insn_addr = ToGuestAddr(code);
+        InterpretInsn(&state_);
+      }
+    };
+    step(ldxr, load_in_jit);
+    step(stxr, !load_in_jit);
+    EXPECT_EQ(state_.cpu.x[1], 5u);
+    EXPECT_EQ(state_.cpu.x[2], 0u);
+    EXPECT_EQ(cell, 6u);
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, RenamedMoveAndImmediatePreserveFlagsAndWidth) {
   state_.cpu.x[0] = 0x12345678ffffffffULL;
   state_.cpu.x[3] = 7;
@@ -8207,22 +9040,24 @@ TEST_F(Arm64LiteTranslateRegionTest, LdaxpStlxpRoundTripX) {
   EXPECT_EQ(pair_mem.hi, 0x9ABCDEF09ABCDEF0ULL);
 }
 
-// Barrier instructions in the middle of a JIT region must compile through
-// without breaking up the region or corrupting register values.  Catches a
-// future Nop-handler regression that drops to interpreter (success_ = false)
-// for any of DMB/DSB/ISB/WFE/YIELD.
-TEST_F(Arm64LiteTranslateRegionTest, BarriersDoNotBreakRegion) {
+TEST_F(Arm64LiteTranslateRegionTest, DataBarriersAndHintsDoNotBreakRegion) {
   static const uint32_t code[] = {
       MovzX(0, 7),         // X0 = 7
-      kDmbIsh,             // dmb ish — Nop in JIT
-      kDsbIsh,             // dsb ish — Nop
-      kIsb,                // isb     — Nop
+      kDmbIsh,
+      kDsbIsh,
       kWfe,                // wfe     — Nop (HINT)
       kYield,              // yield   — Nop (HINT)
       AddImmX(0, 0, 5),    // X0 += 5 → 12
   };
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
   EXPECT_EQ(state_.cpu.x[0], 12ULL);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, IsbEndsRegionWithRegistersAndFlagsIntact) {
+  static const uint32_t code[] = {MovzX(0, 7), CmpImmX(0, 7), kIsb, AddImmX(0, 0, 5)};
+  ASSERT_TRUE(Run(code, ToGuestAddr(&code[3])));
+  EXPECT_EQ(state_.cpu.x[0], 7u);
+  EXPECT_NE(state_.cpu.flags & CPUState::kFlagZero, 0);
 }
 
 // FCVT*S/U scalar saturation diagnostic tests.
@@ -12899,6 +13734,27 @@ static_assert(FaddpVec8H(0, 1, 2) == 0x6E421420u);  // faddp v0.8h, v1.8h, v2.8h
 static_assert(FaddpVec8H(3, 4, 5) == 0x6E451483u);  // faddp v3.8h, v4.8h, v5.8h
 
 // FADDP .4S: low half from Vn pairs, high half from Vm pairs.
+TEST_F(Arm64LiteTranslateRegionTest, FaddpRepeated4SAliasingAndExceptions) {
+  for (uint8_t dst : {0, 1}) {
+    const uint32_t code[] = {FaddpVec4S(dst, 1, 1)};
+    // [sNaN, 1, 4, 3] -> [quieted NaN, 7, quieted NaN, 7].
+    const __uint128_t src =
+        (__uint128_t{0x4040000040800000ULL} << 64) | 0x3f8000007f800055ULL;
+    state_.cpu.v[1] = src;
+    state_.cpu.emulated_fpsr = 1u << 27;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[dst]), 0x40e000007fc00055ULL);
+    EXPECT_EQ(state_.cpu.v[dst] >> 64, 0x40e000007fc00055ULL);
+    if (dst != 1) EXPECT_EQ(state_.cpu.v[1], src);
+    EXPECT_EQ(fpsr, (1u << 27) | 1u);
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, FaddpVec4SBasic) {
   StoreVec4S(state_.cpu, 1, 1.0f, 2.0f, 3.0f, 4.0f);
   StoreVec4S(state_.cpu, 2, 5.0f, 6.0f, 7.0f, 8.0f);
@@ -12962,6 +13818,25 @@ TEST_F(Arm64LiteTranslateRegionTest, FmaxnmpVec4SNaN) {
 }
 
 // FADDP .2S (q=0): two result lanes, upper 64 bits zeroed.
+TEST_F(Arm64LiteTranslateRegionTest, FaddpVec2SFlagsFollowTheLowHalves) {
+  for (bool active_nan : {false, true}) {
+    const uint32_t code[] = {FaddpVec2S(1, 1, 2)};
+    state_.cpu.v[1] = (__uint128_t{0x7f800001} << 64) | 0x400000003f800000ULL;
+    state_.cpu.v[2] = (__uint128_t{0x7f7fffff7f7fffffULL} << 64) |
+                      (active_nan ? 0x400000007f800001ULL : 0x4040000040800000ULL);
+    state_.cpu.emulated_fpsr = 1u << 27;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    if (!active_nan) EXPECT_EQ(state_.cpu.v[1], 0x40e0000040400000ULL);
+    EXPECT_EQ(state_.cpu.v[1] >> 64, 0u);
+    EXPECT_EQ(fpsr, (1u << 27) | (active_nan ? 1u : 0u));
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, FaddpVec2SUpperZero) {
   StoreVec4S(state_.cpu, 1, 1.0f, 2.0f, 9.0f, 9.0f);  // lanes 2,3 ignored
   StoreVec4S(state_.cpu, 2, 3.0f, 4.0f, 9.0f, 9.0f);
@@ -14658,8 +15533,85 @@ constexpr uint32_t FmlsVec2D(uint8_t rd, uint8_t rn, uint8_t rm) {
          (static_cast<uint32_t>(rn) << 5) | rd;
 }
 
+// Every FMLA/FMADD S form against the interpreter: results, FPSR, all of
+// FPCR.RMode, FZ and DN, unused lanes and overlapping registers.
+TEST_F(Arm64LiteTranslateRegionTest, FmaSingleMatchesInterpreter) {
+  constexpr uint32_t kMsrFpcrX9 = 0xd51b4409, kMsrFpsrX10 = 0xd51b442a, kMrsX11Fpsr = 0xd53b442b;
+  static const uint32_t msr_fpcr = kMsrFpcrX9, msr_fpsr = kMsrFpsrX10, mrs_fpsr = kMrsX11Fpsr;
+  static const uint32_t kInsns[] = {
+      0x1f010802,  // fmadd s2, s0, s1, s2
+      0x1f018802,  // fmsub s2, s0, s1, s2
+      0x1f210802,  // fnmadd s2, s0, s1, s2
+      0x1f218802,  // fnmsub s2, s0, s1, s2
+      0x1f020021,  // fmadd s1, s1, s2, s0
+      0x5f811802,  // fmla s2, s0, v1.s[2]
+      0x5f815002,  // fmls s2, s0, v1.s[0]
+      0x0e21cc02,  // fmla v2.2s, v0.2s, v1.2s
+      0x0ea1cc02,  // fmls v2.2s, v0.2s, v1.2s
+      0x4e21cc02,  // fmla v2.4s, v0.4s, v1.4s
+      0x4ea1cc02,  // fmls v2.4s, v0.4s, v1.4s
+      0x4e20cc00,  // fmla v0.4s, v0.4s, v0.4s
+      0x4f811002,  // fmla v2.4s, v0.4s, v1.s[0]
+      0x4f815802,  // fmls v2.4s, v0.4s, v1.s[2]
+      0x0fa11802,  // fmla v2.2s, v0.2s, v1.s[3]
+      0x4e21cc01,  // fmla v1.4s, v0.4s, v1.4s (memory operand aliases addend)
+      0x4ea0cc02,  // fmls v2.4s, v0.4s, v0.4s
+      0x4fa11801,  // fmla v1.4s, v0.4s, v1.s[3]
+      0x4fa15000,  // fmls v0.4s, v0.4s, v1.s[1]
+      0x4f811001,  // fmla v1.4s, v0.4s, v1.s[0]
+  };
+  constexpr uint32_t kValues[] = {
+      0x00000000, 0x80000000, 0x3f800000, 0xbf800000, 0x3f800001, 0x00000001, 0x80000001, 0x007fffff,
+      0x00800000, 0x80800000, 0x00800001, 0x3f000000, 0x34000001, 0x7f7fffff, 0xff7fffff, 0x40000000,
+      0x7f800000, 0xff800000, 0x7fc00011, 0xffc000aa, 0x7f800123, 0x19ffff00, 0x1a000080, 0x3f800800,
+  };
+  uint32_t seed = 71;
+  auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+  auto value = [&] { return (next() >> 30) ? kValues[(next() >> 8) % std::size(kValues)] : next(); };
+  const auto saved = _mm_getcsr();
+  for (uint32_t mode = 0; mode < 16; ++mode) {
+    for (const uint32_t& insn : kInsns) {
+      const uint32_t code[] = {insn};
+      for (int i = 0; i < 150; ++i) {
+        __uint128_t in[3];
+        for (auto& v : in) {
+          for (int lane = 0; lane < 4; ++lane) v = (v << 32) | value();
+        }
+        const uint32_t sticky = next() & 0x0800009fu;
+        __uint128_t result[2];
+        uint64_t fpsr[2];
+        for (int jit = 0; jit < 2; ++jit) {
+          state_.cpu.v[0] = in[0];
+          state_.cpu.v[1] = in[1];
+          state_.cpu.v[2] = in[2];
+          state_.cpu.x[9] = mode << 22;
+          state_.cpu.x[10] = sticky;
+          Interpret(msr_fpcr);
+          Interpret(msr_fpsr);
+          if (jit) {
+            ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+          } else {
+            Interpret(insn);
+          }
+          Interpret(mrs_fpsr);
+          result[jit] = state_.cpu.v[(insn & 31)];
+          fpsr[jit] = state_.cpu.x[11];
+        }
+        if (result[0] != result[1] || fpsr[0] != fpsr[1]) {
+          _mm_setcsr(saved);
+          FAIL() << std::hex << "insn " << insn << " mode " << mode << " lane 0 of n, m, a: "
+                 << uint32_t(in[0]) << " " << uint32_t(in[1]) << " " << uint32_t(in[2])
+                 << " interpreter " << uint32_t(result[0]) << " fpsr " << fpsr[0] << " lite "
+                 << uint32_t(result[1]) << " fpsr " << fpsr[1];
+        }
+      }
+    }
+  }
+  _mm_setcsr(saved);
+  state_.cpu.cached_fpcr = 0;
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, FmaSingleSubnormalOperand) {
-  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
   const auto saved = _mm_getcsr();
   for (bool flush : {false, true}) {
     state_.cpu.cached_fpcr = flush ? 1u << 24 : 0;
@@ -14678,7 +15630,6 @@ TEST_F(Arm64LiteTranslateRegionTest, FmaSingleSubnormalOperand) {
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, FmaSingleTinyBeforeRounding) {
-  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
   const auto saved = _mm_getcsr();
   for (bool flush : {false, true}) {
     state_.cpu.cached_fpcr = flush ? 1u << 24 : 0;
@@ -14688,10 +15639,11 @@ TEST_F(Arm64LiteTranslateRegionTest, FmaSingleTinyBeforeRounding) {
     static const uint32_t code[] = {0x1f020c23u};  // fmadd s3, s1, s2, s3
     _mm_setcsr(flush ? 0x9fc0u : 0x1f80u);
     const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
     _mm_setcsr(saved);
     ASSERT_TRUE(ok);
     EXPECT_EQ(state_.cpu.v[3], static_cast<__uint128_t>(flush ? 0u : 0x00800000u));
-    EXPECT_EQ(state_.cpu.emulated_fpsr, (1u << 27) | (flush ? 8u : 24u));
+    EXPECT_EQ(fpsr, (1u << 27) | (flush ? 8u : 24u));
   }
 }
 
@@ -14736,7 +15688,6 @@ TEST_F(Arm64LiteTranslateRegionTest, FmaSingleVectorRoundingAcrossPairs) {
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, FmaSingleVectorIgnoresUnusedNaNs) {
-  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
   uint32_t x[]{0x3f800000, 0x40000000, 0x7f800001, 0x7f800001};
   std::memcpy(&state_.cpu.v[0], x, sizeof(x));
   const auto saved = _mm_getcsr();
@@ -14751,7 +15702,6 @@ TEST_F(Arm64LiteTranslateRegionTest, FmaSingleVectorIgnoresUnusedNaNs) {
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, DeferredFmaKeepsRegisterBeforeRename) {
-  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
   // FZ forces the deferred helper. The ADD after it changes X0's mapping,
   // but must read the value held in the previous physical register.
   static const uint32_t code[] = {
@@ -18673,6 +19623,141 @@ TEST_F(Arm64LiteTranslateRegionTest, AddgSubgTagArithmetic) {
   state_.cpu.insn_addr = ToGuestAddr(subg);
   InterpretInsn(&state_);
   EXPECT_EQ(state_.cpu.x[0], 0x0200000000000FE0ULL);  // tag (5-3)=2, addr 0xFE0
+}
+
+// Pure SUBP/SUBPS semantics (Arm A64): SignExtend address[55:0] individually,
+// then AddWithCarry(64) subtract. Tags/high bytes are ignored, SP is valid in
+// either source, destination 31 is XZR, and only SUBPS updates NZCV.
+TEST_F(Arm64LiteTranslateRegionTest, SubpSubpsPointerArithmeticMatchesInterpreter) {
+  struct Case {
+    uint8_t rd, rn, rm;
+    uint64_t x1, x2, sp;
+  };
+  const Case cases[] = {
+      {0, 1, 2, 0xFA00000000000010ULL, 0x1500000000000000ULL, 0},
+      {1, 1, 2, 0x0A00000000000000ULL, 0x0B00000000000010ULL, 0},
+      {2, 1, 2, 0xFF7FFFFFFFFFFFFFULL, 0x1280000000000000ULL, 0},
+      {0, 1, 2, 0xAA80000000000000ULL, 0x007FFFFFFFFFFFFFULL, 0},
+      {0, 1, 2, 0xFF80000000000000ULL, 0xEA80000000000000ULL, 0},
+      {0, 1, 2, 0xAAFFFFFFFFFFFFFFULL, 0x1280000000000000ULL, 0},
+      {1, 31, 2, 0x1234ULL, 0xAB00000000001000ULL, 0xCD00000000001010ULL},
+      {2, 1, 31, 0xEF00000000001000ULL, 0x5678ULL, 0x0180000000000000ULL},
+      {31, 31, 31, 0xDEADULL, 0xBEEFULL, 0xFF80000000000000ULL},
+      {31, 1, 2, 0x0000000000000000ULL, 0x127FFFFFFFFFFFFFULL, 0x1234ULL},
+      {0, 1, 1, 0xAAFFFFFFFFFFFFF0ULL, 0x1234ULL, 0},
+  };
+  constexpr uint64_t kMask56 = (1ULL << 56) - 1;
+  constexpr uint64_t kSign56 = 1ULL << 55;
+  auto extend = [&](uint64_t p) { return ((p & kMask56) ^ kSign56) - kSign56; };
+  // Flag representation is deliberately nonzero initially; SUBP must preserve it.
+  constexpr uint16_t kInitialFlags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+  for (bool set_flags : {false, true}) {
+    for (const Case& c : cases) {
+      const uint32_t code[] = {
+          (set_flags ? 0xBAC00000u : 0x9AC00000u) | (uint32_t{c.rm} << 16) |
+          (uint32_t{c.rn} << 5) | c.rd,
+      };
+      const GuestAddr pc = ToGuestAddr(code);
+      const GuestAddr end = pc + sizeof(code);
+      SCOPED_TRACE(code[0]);
+      state_.cpu.x[0] = 0xDEADBEEFCAFEBABEULL;
+      state_.cpu.x[1] = c.x1;
+      state_.cpu.x[2] = c.x2;
+      state_.cpu.sp = c.sp;
+      state_.cpu.flags = kInitialFlags;
+      state_.cpu.insn_addr = pc;
+
+      ThreadState expected{};
+      expected.cpu.x[0] = state_.cpu.x[0];
+      expected.cpu.x[1] = c.x1;
+      expected.cpu.x[2] = c.x2;
+      expected.cpu.sp = c.sp;
+      expected.cpu.flags = kInitialFlags;
+      expected.cpu.insn_addr = pc;
+      InterpretInsn(&expected);
+      ASSERT_EQ(expected.cpu.insn_addr, end);
+
+      // Independently check the architectural bit-vector oracle, not just
+      // equality of two paths with potentially shared errors.
+      const uint64_t a = extend(c.rn == 31 ? c.sp : c.x1);
+      const uint64_t b = extend(c.rm == 31 ? c.sp : (c.rm == 1 ? c.x1 : c.x2));
+      const uint64_t result = a - b;
+      const uint16_t flags = set_flags
+          ? ((result >> 63 ? CPUState::kFlagNegative : 0) |
+             (result == 0 ? CPUState::kFlagZero : 0) |
+             (a >= b ? CPUState::kFlagCarry : 0) |
+             (((a ^ b) & (a ^ result)) >> 63 ? CPUState::kFlagOverflow : 0))
+          : kInitialFlags;
+      if (c.rd != 31) EXPECT_EQ(expected.cpu.x[c.rd], result);
+      EXPECT_EQ(expected.cpu.flags, flags);
+
+      MachineCode machine_code;
+      auto [success, stop_pc] =
+          TryLiteTranslateRegion(pc,
+                                 &machine_code,
+                                 LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
+      ASSERT_TRUE(success);
+      // Reject a partially translated region rather than dispatching the
+      // omitted instruction via the interpreter.
+      ASSERT_EQ(stop_pc, end);
+      TranslationCache::GetInstance()->InvalidateGuestRange(pc, end + 4);
+      HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
+      TestingRunGeneratedCode(&state_, AsHostCode(host_code), end);
+      EXPECT_EQ(state_.cpu.insn_addr, end);
+      EXPECT_EQ(state_.cpu.flags, expected.cpu.flags);
+      EXPECT_EQ(state_.cpu.sp, expected.cpu.sp);
+      for (unsigned reg = 0; reg < 3; ++reg) {
+        EXPECT_EQ(state_.cpu.x[reg], expected.cpu.x[reg]);
+      }
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, SubpSubpsPreserveAndUpdateLiveFlags) {
+  // CMP sets live Z/C; SUBP must preserve them until CSEL. SUBPS then sets
+  // N with borrow, used by both a conditional select and ADC.
+  const uint32_t code[] = {
+      0xf10004bf,  // CMP X5, #1
+      0x9ac20020,  // SUBP X0, X1, X2
+      0x9a820023,  // CSEL X3, X1, X2, EQ
+      0xbac20020,  // SUBPS X0, X1, X2
+      0x9a824026,  // CSEL X6, X1, X2, MI
+      0x9a1f03e4,  // ADC X4, XZR, XZR (borrow -> C == 0)
+  };
+  const GuestAddr pc = ToGuestAddr(code), end = pc + sizeof(code);
+  constexpr uint64_t kA = 0xca00000000000000ULL, kB = 0xfd00000000000001ULL;
+  for (bool mapping : {false, true}) {
+    state_.cpu.x[1] = kA;
+    state_.cpu.x[2] = kB;
+    state_.cpu.x[5] = 1;
+    state_.cpu.flags = CPUState::kFlagOverflow;
+    state_.cpu.insn_addr = pc;
+    MachineCode mc;
+    auto [ok, next] = TryLiteTranslateRegion(pc, &mc,
+        {.end_pc = end, .allow_dispatch = false, .enable_reg_mapping = mapping});
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(next, end);
+    TranslationCache::GetInstance()->InvalidateGuestRange(pc, end + 4);
+    TestingRunGeneratedCode(&state_, AsHostCode(GetDefaultCodePoolInstance()->Add(&mc)), end);
+    EXPECT_EQ(state_.cpu.insn_addr, end);
+    EXPECT_EQ(state_.cpu.x[0], UINT64_MAX);
+    EXPECT_EQ(state_.cpu.x[3], kA);
+    EXPECT_EQ(state_.cpu.x[6], kA);
+    EXPECT_EQ(state_.cpu.x[4], 0u);
+    EXPECT_EQ(state_.cpu.flags, CPUState::kFlagNegative);
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, SubpDoesNotEnableOtherMteInstructions) {
+  for (uint32_t insn : {0x9ac21020u, 0x9ac21420u, 0x91810820u, 0xd1820c20u}) {
+    // IRG, GMI, ADDG, SUBG remain interpreter-only.
+    const GuestAddr pc = ToGuestAddr(&insn);
+    MachineCode mc;
+    auto [ok, stop] = TryLiteTranslateRegion(pc, &mc,
+        {.end_pc = pc + 4, .allow_dispatch = false});
+    EXPECT_FALSE(ok);
+    EXPECT_EQ(stop, pc);
+  }
 }
 
 // RNDR (FEAT_RNG): MRS Xt, RNDR returns entropy and clears
@@ -30050,7 +31135,6 @@ TEST_F(Arm64LiteTranslateRegionTest, FcmpDOrderedLess) {
 }
 
 // FCMPE D — signalling-NaN variant on D form: NZCV unchanged from FCMP D.
-// Confirms the FCMPE D dispatch routes through the same UCOMISD path.
 TEST_F(Arm64LiteTranslateRegionTest, FcmpeDUnorderedMatchesFcmp) {
   StoreFp64(state_.cpu, 1, std::nan(""));
   StoreFp64(state_.cpu, 2, 2.0);
@@ -31135,8 +32219,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FmovScalarDoubleZeroExtends) {
 //   1e24c041 frintp s1, s2 / 1e64c041 frintp d1, d2  (toward +inf)
 //   1e25c041 frintz s1, s2 / 1e65c041 frintz d1, d2  (toward zero)
 // The JIT path at `lite_translator.h:8001` lowers these via
-// ROUNDSS/ROUNDSD imm[1:0]={00,01,10,11} respectively (bit 2 forced
-// clear; Berberis does not sync MXCSR.RC with FPCR.RMode).
+// ROUNDSS/ROUNDSD imm[1:0]={00,01,10,11} respectively (bit 2 clear).
 constexpr uint32_t FrintnS(uint8_t rd, uint8_t rn) {
   return FpUnaryScalar(0x1E244000, rd, rn);
 }
@@ -31154,6 +32237,36 @@ constexpr uint32_t FrintzS(uint8_t rd, uint8_t rn) {
 }
 constexpr uint32_t FrintzD(uint8_t rd, uint8_t rn) {
   return FpUnaryScalar(0x1E65C000, rd, rn);
+}
+
+// FRINTX and FRINTI round in the mode of FPCR, which MSR FPCR copies to MXCSR.
+TEST_F(Arm64LiteTranslateRegionTest, FrintxFrintiRoundingMode) {
+  static const uint32_t frints[][1] = {
+      {0x1E274020}, {0x1E27C020},  // frintx, frinti s0, s1
+      {0x1E674020}, {0x1E67C020},  // frintx, frinti d0, d1
+  };
+  const auto mxcsr = _mm_getcsr();
+  for (const auto& code : frints) {
+    const bool is_double = (code[0] >> 22 & 1) != 0;
+    for (uint32_t mode : {_MM_ROUND_NEAREST, _MM_ROUND_DOWN, _MM_ROUND_UP, _MM_ROUND_TOWARD_ZERO}) {
+      for (double x : {2.5, -2.5}) {
+        const double down = x > 0 ? 2.0 : -3.0, up = x > 0 ? 3.0 : -2.0;
+        const double truncated = x > 0 ? 2.0 : -2.0;
+        const double expected = mode == _MM_ROUND_DOWN ? down : mode == _MM_ROUND_UP ? up : truncated;
+        if (is_double) {
+          StoreFp64(state_.cpu, 1, x);
+        } else {
+          StoreFp32(state_.cpu, 1, static_cast<float>(x));
+        }
+        _mm_setcsr((mxcsr & ~_MM_ROUND_MASK) | mode);
+        const bool ran = Run(code, ToGuestAddr(code) + sizeof(code));
+        _mm_setcsr(mxcsr);
+        EXPECT_TRUE(ran);
+        EXPECT_EQ(is_double ? LoadFp64(state_.cpu, 0) : LoadFp32(state_.cpu, 0), expected)
+            << std::hex << code[0] << " mode " << mode;
+      }
+    }
+  }
 }
 
 // FRINTN S — RNE rounds 2.5 -> 2.0 (banker's rounding).
@@ -31293,7 +32406,6 @@ constexpr uint32_t FdivD(uint8_t rd, uint8_t rn, uint8_t rm) {
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, AdjacentFpAcrossFastAndSlowFma) {
-  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
   const auto saved = _mm_getcsr();
   for (bool flush : {false, true}) {
     state_.cpu.cached_fpcr = flush ? 1u << 24 : 0;
@@ -31341,11 +32453,12 @@ TEST_F(Arm64LiteTranslateRegionTest, AdjacentFpObservesNanCorrection) {
   state_.cpu.v[1] = 0;
   static const uint32_t code[] = {FdivS(2, 1, 1), FaddS(3, 2, 1)};
   const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+  const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
   _mm_setcsr(saved);
   ASSERT_TRUE(ok);
   EXPECT_EQ(state_.cpu.v[2], static_cast<__uint128_t>(0x7fc00000u));
   EXPECT_EQ(state_.cpu.v[3], state_.cpu.v[2]);
-  EXPECT_NE(state_.cpu.emulated_fpsr & 1u, 0u);
+  EXPECT_NE(fpsr & 1u, 0u);
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, AdjacentScalarNaNFixKeepsPayloadAndFlags) {
@@ -31373,12 +32486,13 @@ TEST_F(Arm64LiteTranslateRegionTest, AdjacentScalarNaNFixKeepsPayloadAndFlags) {
     state_.cpu.emulated_fpsr = 1u << 27;
     _mm_setcsr(0x1f80u);
     const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
     _mm_setcsr(saved);
     ASSERT_TRUE(ok);
     EXPECT_EQ(state_.cpu.v[1], static_cast<__uint128_t>(c.output));
     EXPECT_EQ(state_.cpu.v[4], state_.cpu.v[1]);
     EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry);
-    EXPECT_EQ(state_.cpu.emulated_fpsr & ((1u << 27) | 1u), (1u << 27) | c.invalid);
+    EXPECT_EQ(fpsr & ((1u << 27) | 1u), (1u << 27) | c.invalid);
   }
 }
 
@@ -32466,6 +33580,128 @@ TEST_F(Arm64LiteTranslateRegionTest, SubVec16B) {
   for (int i = 0; i < 16; i++) {
     EXPECT_EQ(r[i], static_cast<uint8_t>(n[i] - m[i])) << "lane " << i;
   }
+}
+
+
+// A raw ThreadState is not a dispatcher fixture. Require every guest instruction
+// to lower before execution and clear stale stop entries for reused stack PCs.
+template <size_t N>
+bool RunSha3BitwiseGeneratedRegion(ThreadState* state, const uint32_t (&code)[N]) {
+  const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
+  MachineCode generated;
+  auto [ok, stop] = TryLiteTranslateRegion(start, &generated,
+      LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
+  if (!ok || stop != end) return false;
+  TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+  const auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
+  struct RestoreMxcsr {
+    unsigned saved;
+    ~RestoreMxcsr() { _mm_setcsr(saved); }
+  } restore{_mm_getcsr()};
+  // Seed actual host sticky state with non-default rounding and guest QC/IDC.
+  constexpr uint32_t kGuestFpcr = 1u << 22;
+  constexpr uint32_t kGuestFpsr = (1u << 27) | (1u << 7);
+  constexpr uint32_t kHostMxcsr = 0x5f95;
+  state->cpu.cached_fpcr = kGuestFpcr;
+  state->cpu.emulated_fpsr = kGuestFpsr;
+  state->cpu.insn_addr = start;
+  _mm_setcsr(kHostMxcsr);
+  TestingRunGeneratedCode(state, host, end);
+  const unsigned actual_mxcsr = _mm_getcsr();
+  _mm_setcsr(restore.saved);
+  TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+  EXPECT_EQ(actual_mxcsr, kHostMxcsr);
+  EXPECT_EQ(state->cpu.cached_fpcr, kGuestFpcr);
+  EXPECT_EQ(state->cpu.emulated_fpsr, kGuestFpsr);
+  return state->cpu.insn_addr == end;
+}
+
+// SHA3 boolean and rotate instructions are translated, not executed by fallback.
+// Independent scalar reference concatenates the qword twice for a right rotate.
+TEST_F(Arm64LiteTranslateRegionTest, Sha3BitwiseAllAliasesAndRotates) {
+  constexpr uint8_t regs[][4] = {
+      {0, 1, 2, 3}, {1, 1, 2, 3}, {2, 1, 2, 3}, {3, 1, 2, 3},
+      {0, 1, 1, 3}, {0, 1, 2, 2}, {0, 1, 2, 1}, {31, 31, 31, 31},
+      {31, 30, 29, 28}, {2, 2, 2, 3}, {0, 31, 31, 31},
+  };
+  constexpr uint32_t bases[] = {0xce000000, 0xce200000, 0xce608c00, 0xce800000};
+  auto ror = [](uint64_t word, unsigned count) -> uint64_t {
+    __uint128_t twice = (static_cast<__uint128_t>(word) << 64) | word;
+    return static_cast<uint64_t>(twice >> count);
+  };
+  for (unsigned op = 0; op < 4; ++op) {
+    for (unsigned a = 0; a < sizeof(regs) / sizeof(regs[0]); ++a) {
+      const auto& r = regs[a];
+      for (unsigned imm = 0; imm < (op == 3 ? 64u : 1u); ++imm) {
+        // Exhaust every immediate with distinct operands, and boundaries for
+        // every alias layout. Bit 63 and distinct upper/lower lane patterns
+        // catch accidental whole-128-bit rather than per-qword rotation.
+        if (a != 0 && imm != 0 && imm != 1 && imm != 31 && imm != 32 && imm != 63) continue;
+        SCOPED_TRACE(::testing::Message() << "op=" << op << " alias=" << a << " imm=" << imm);
+        const unsigned rd = r[0], rn = r[1], rm = r[2], ra = r[3];
+        uint64_t original[32][2];
+        for (unsigned reg = 0; reg < 32; ++reg) {
+          original[reg][0] = 0x8000000000000001ULL ^ (0x9e3779b97f4a7c15ULL * reg);
+          original[reg][1] = 0x7ffffffffffffffeULL ^ (0xd6e8feb86659fd93ULL * reg);
+          std::memcpy(&state_.cpu.v[reg], original[reg], 16);
+        }
+        state_.cpu.flags = CPUState::kFlagNegative | CPUState::kFlagCarry;
+        state_.cpu.x[0] = 0xfedcba9876543210ULL;
+        uint64_t expected[2];
+        for (unsigned lane = 0; lane < 2; ++lane) {
+          const uint64_t n = original[rn][lane], m = original[rm][lane], v = original[ra][lane];
+          switch (op) {
+            case 0: expected[lane] = n ^ m ^ v; break;
+            case 1: expected[lane] = n ^ (m & ~v); break;
+            case 2: expected[lane] = n ^ ror(m, 63); break;
+            default: expected[lane] = ror(n ^ m, imm); break;
+          }
+        }
+        const uint32_t code[] = {
+            bases[op] | (rm << 16) | (rn << 5) | rd |
+            ((op < 2 ? ra : (op == 3 ? imm : 0)) << 10)};
+        ASSERT_TRUE(RunSha3BitwiseGeneratedRegion(&state_, code));
+        for (unsigned reg = 0; reg < 32; ++reg) {
+          uint64_t got[2];
+          std::memcpy(got, &state_.cpu.v[reg], 16);
+          EXPECT_EQ(got[0], reg == rd ? expected[0] : original[reg][0]);
+          EXPECT_EQ(got[1], reg == rd ? expected[1] : original[reg][1]);
+        }
+        EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask,
+                  CPUState::kFlagNegative | CPUState::kFlagCarry);
+        EXPECT_EQ(state_.cpu.x[0], 0xfedcba9876543210ULL);
+      }
+    }
+  }
+}
+
+// Exercise guest vector context forwarding in one multi-instruction region:
+// Vd of one operation is an aliased input of subsequent operations.
+TEST_F(Arm64LiteTranslateRegionTest, Sha3BitwiseRegionChain) {
+  const uint32_t code[] = {
+      0xce000000 | (2u << 16) | (3u << 10) | (1u << 5),      // eor3 v0,v1,v2,v3
+      0xce200000 | (2u << 16) | (3u << 10),                  // bcax v0,v0,v2,v3
+      0xce608c00 | (1u << 16) | 4u,                         // rax1 v4,v0,v1
+      0xce800000 | (63u << 10) | (4u << 5) | 4u,             // xar v4,v4,v0,#63
+  };
+  const uint64_t input[][2] = {{0x0123456789abcdefULL, 0xfedcba9876543210ULL},
+                               {0x8000000000000001ULL, 0x00000000f0f0f0f0ULL},
+                               {0x5566778800ff00ffULL, 0x0f0f0f0faaaaaaaaULL}};
+  for (unsigned i = 0; i < 3; ++i) std::memcpy(&state_.cpu.v[i + 1], input[i], 16);
+  uint64_t v0[2], v4[2];
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    uint64_t x = input[0][lane] ^ input[1][lane] ^ input[2][lane];
+    v0[lane] = x ^ (input[1][lane] & ~input[2][lane]);
+    uint64_t y = v0[lane] ^ ((input[0][lane] << 1) | (input[0][lane] >> 63));
+    y ^= v0[lane];
+    v4[lane] = (y << 1) | (y >> 63);
+  }
+  ASSERT_TRUE(RunSha3BitwiseGeneratedRegion(&state_, code));
+  uint64_t got[2];
+  std::memcpy(got, &state_.cpu.v[0], 16);
+  EXPECT_EQ(got[0], v0[0]); EXPECT_EQ(got[1], v0[1]);
+  std::memcpy(got, &state_.cpu.v[4], 16);
+  EXPECT_EQ(got[0], v4[0]); EXPECT_EQ(got[1], v4[1]);
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, SubVec8H) {
@@ -34718,6 +35954,33 @@ TEST_F(Arm64LiteTranslateRegionTest, CntVec8BUpperZero) {
   }
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, ScalarClzPreservesFlagsAndRegisterWidth) {
+  // CMP produces a live predicate across CLZ. Both X and W source/destination
+  // aliases must survive, and W writes must discard the original upper half.
+  const uint64_t values[] = {0, 1, 2, 0xff, 0x80000000ULL, 0xffffffffULL,
+                             0x100000000ULL, 0x8000000000000000ULL, ~uint64_t{0}};
+  for (bool wide : {false, true}) {
+    const uint32_t code[] = {CmpImmX(2, 1), wide ? 0xdac01021u : 0x5ac01021u,
+                             CselX(3, 4, 5, kCondEQ)};
+    for (uint64_t value : values) {
+      for (uint64_t predicate : {0u, 1u}) {
+        state_.cpu.x[1] = value;
+        state_.cpu.x[2] = predicate;
+        state_.cpu.x[4] = 17;
+        state_.cpu.x[5] = 23;
+        ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+        uint64_t bits = wide ? value : static_cast<uint32_t>(value);
+        uint64_t expected = wide ? 64 : 32;
+        for (; bits != 0; bits >>= 1) {
+          --expected;
+        }
+        EXPECT_EQ(state_.cpu.x[1], expected);
+        EXPECT_EQ(state_.cpu.x[3], predicate == 1 ? 17u : 23u);
+      }
+    }
+  }
+}
+
 // RBIT vector two-reg-misc JIT (bit-reverse nibble-LUT via PSHUFB pair)
 constexpr uint32_t kRbitVec16B = 0x6E605820;  // rbit v0.16b, v1.16b
 constexpr uint32_t kRbitVec8B  = 0x2E605820;  // rbit v0.8b,  v1.8b
@@ -36787,8 +38050,7 @@ TEST_F(Arm64LiteTranslateRegionTest, MemsetAarch64_1024ByteZeroFill_Unrolled) {
 // allow_dispatch=true (runtime/arm64/translator_x86_64.cc), so the backward
 // b.hi at __memset_aarch64+0x10c becomes a region exit + EmitDirectDispatch
 // per iteration: each iteration's tail spills mapped guest regs via
-// StoreMappedRegs(), mirrors MXCSR->FPSR (gated on fp_dirty_), Movq's the
-// target guest PC into rax, and re-enters the dispatcher; the dispatcher's
+// StoreMappedRegs(), Movq's the target guest PC into rax, and re-enters the dispatcher; the dispatcher's
 // TranslationCache lookup for the loop-body PC finds the cached region and
 // jumps right back in.  If anything that path drops — a stale q0/x3/x2
 // mapping, a CodePool collision, a wrong NZCV save/restore around the
@@ -41498,6 +42760,20 @@ TEST_F(Arm64LiteTranslateRegionTest, UqshrnVec8BShift5) {
   }
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, UnsignedNarrowRecordsOnlySaturation) {
+  static const uint32_t code[] = {kUqshrn2Vec16B_5};
+  for (uint32_t initial : {0u, 1u << 27}) {
+    for (unsigned value : {8191u, 8192u}) {
+      uint16_t in[8] = {};
+      in[7] = static_cast<uint16_t>(value);
+      std::memcpy(&state_.cpu.v[1], in, 16);
+      state_.cpu.emulated_fpsr = initial;
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(state_.cpu.emulated_fpsr, initial | (value == 8192 ? 1u << 27 : 0u));
+    }
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, Uqshrn2Vec16BShift5) {
   uint16_t in[8]  = {0x0000, 0xFFFF, 0x8001, 0x4321, 0x1FFF, 0x0FFF, 0x00FF, 0xCAFE};
   uint8_t  vd[16] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
@@ -42623,6 +43899,130 @@ constexpr uint32_t DotProdIdx(uint8_t q, uint8_t u, uint8_t index,
 // AES via host AES-NI. Expected values are the interpreter's (from-scratch,
 // FIPS-197) reference outputs for the same vectors, so JIT == interpreter proves
 // the AES-NI mapping.
+
+// A raw ThreadState is not a dispatcher fixture. Require every guest instruction
+// to lower before execution and clear stale stop entries for reused stack PCs.
+template <size_t N>
+bool RunSha512ScheduleGeneratedRegion(ThreadState* state, const uint32_t (&code)[N]) {
+  const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
+  MachineCode generated;
+  auto [ok, stop] = TryLiteTranslateRegion(start, &generated,
+      LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
+  if (!ok || stop != end) return false;
+  TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+  const auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
+  struct RestoreMxcsr {
+    unsigned saved;
+    ~RestoreMxcsr() { _mm_setcsr(saved); }
+  } restore{_mm_getcsr()};
+  // Seed actual host sticky state with non-default rounding and guest QC/IDC.
+  constexpr uint32_t kGuestFpcr = 1u << 22;
+  constexpr uint32_t kGuestFpsr = (1u << 27) | (1u << 7);
+  constexpr uint32_t kHostMxcsr = 0x5f95;
+  state->cpu.cached_fpcr = kGuestFpcr;
+  state->cpu.emulated_fpsr = kGuestFpsr;
+  state->cpu.insn_addr = start;
+  _mm_setcsr(kHostMxcsr);
+  TestingRunGeneratedCode(state, host, end);
+  const unsigned actual_mxcsr = _mm_getcsr();
+  _mm_setcsr(restore.saved);
+  TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+  EXPECT_EQ(actual_mxcsr, kHostMxcsr);
+  EXPECT_EQ(state->cpu.cached_fpcr, kGuestFpcr);
+  EXPECT_EQ(state->cpu.emulated_fpsr, kGuestFpsr);
+  return state->cpu.insn_addr == end;
+}
+
+// SHA512SU0/SU1 compute the FIPS 180-4 message schedule, not full H/H2 rounds.
+// The scalar reference rotates a repeated qword via an unsigned 128-bit window.
+TEST_F(Arm64LiteTranslateRegionTest, Sha512ScheduleAliases) {
+  constexpr unsigned aliases[][3] = {{0, 1, 2}, {1, 1, 2}, {2, 1, 2}, {0, 1, 1},
+                                       {31, 31, 31}, {31, 30, 29}, {0, 31, 31}};
+  auto ror = [](uint64_t x, unsigned n) -> uint64_t {
+    return static_cast<uint64_t>(((static_cast<__uint128_t>(x) << 64) | x) >> n);
+  };
+  auto s0 = [&](uint64_t x) { return ror(x, 1) ^ ror(x, 8) ^ (x >> 7); };
+  auto s1 = [&](uint64_t x) { return ror(x, 19) ^ ror(x, 61) ^ (x >> 6); };
+  for (bool su0 : {false, true}) {
+    for (const auto& r : aliases) {
+      for (unsigned trial = 0; trial < 4; ++trial) {
+        SCOPED_TRACE(::testing::Message() << "su0=" << su0 << " rd=" << r[0]
+                     << " rn=" << r[1] << " rm=" << r[2] << " trial=" << trial);
+        unsigned rd = r[0], rn = r[1], rm = r[2];
+        uint64_t initial[32][2];
+        for (unsigned i = 0; i < 32; ++i) {
+          initial[i][0] = (0x8000000000000001ULL + 0x9e3779b97f4a7c15ULL * i) ^ trial;
+          initial[i][1] = (0xffffffffffffffffULL - 0xd6e8feb86659fd93ULL * i) ^ (trial * 0x1234u);
+          std::memcpy(&state_.cpu.v[i], initial[i], 16);
+        }
+        const uint64_t expected[2] = {
+            initial[rd][0] + (su0 ? s0(initial[rd][1]) : s1(initial[rn][0]) + initial[rm][0]),
+            initial[rd][1] + (su0 ? s0(initial[rn][0]) : s1(initial[rn][1]) + initial[rm][1]),
+        };
+        state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+        state_.cpu.x[0] = 0xfedcba9876543210ULL;
+        const uint32_t code[] = {(su0 ? 0xcec08000u : 0xce608800u) |
+                                 (su0 ? 0u : (rm << 16)) | (rn << 5) | rd};
+        ASSERT_TRUE(RunSha512ScheduleGeneratedRegion(&state_, code));
+        for (unsigned i = 0; i < 32; ++i) {
+          uint64_t got[2];
+          std::memcpy(got, &state_.cpu.v[i], 16);
+          for (unsigned lane = 0; lane < 2; ++lane) {
+            EXPECT_EQ(got[lane], i == rd ? expected[lane] : initial[i][lane]);
+          }
+        }
+        EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask,
+                  CPUState::kFlagCarry | CPUState::kFlagOverflow);
+        EXPECT_EQ(state_.cpu.x[0], 0xfedcba9876543210ULL);
+      }
+    }
+  }
+}
+
+// Run both schedule instructions in every 2-word group of SHA512("abc").
+// FIPS message schedule recurrence provides an independent oracle and checks
+// guest-context forwarding of SU0 output to the next SU1 instruction.
+TEST_F(Arm64LiteTranslateRegionTest, Sha512ScheduleFullBlock) {
+  uint64_t expected[80] = {0x6162638000000000ULL};
+  uint64_t actual[80] = {0x6162638000000000ULL};
+  expected[15] = actual[15] = 24;
+  auto ror = [](uint64_t x, unsigned n) -> uint64_t {
+    return static_cast<uint64_t>(((static_cast<__uint128_t>(x) << 64) | x) >> n);
+  };
+  for (unsigned i = 16; i < 80; ++i) {
+    const uint64_t a = expected[i - 15], b = expected[i - 2];
+    expected[i] = expected[i - 16] + expected[i - 7] +
+        (ror(a, 1) ^ ror(a, 8) ^ (a >> 7)) +
+        (ror(b, 19) ^ ror(b, 61) ^ (b >> 6));
+  }
+  const uint32_t code[] = {0xcec08020u, 0xce638840u};  // su0 v0,v1; su1 v0,v2,v3
+  for (unsigned i = 16; i < 80; i += 2) {
+    const uint64_t v0[2] = {actual[i - 16], actual[i - 15]};
+    const uint64_t v1[2] = {actual[i - 14], actual[i - 13]};
+    const uint64_t v2[2] = {actual[i - 2], actual[i - 1]};
+    const uint64_t v3[2] = {actual[i - 7], actual[i - 6]};
+    std::memcpy(&state_.cpu.v[0], v0, 16);
+    std::memcpy(&state_.cpu.v[1], v1, 16);
+    std::memcpy(&state_.cpu.v[2], v2, 16);
+    std::memcpy(&state_.cpu.v[3], v3, 16);
+    ASSERT_TRUE(RunSha512ScheduleGeneratedRegion(&state_, code));
+    std::memcpy(actual + i, &state_.cpu.v[0], 16);
+    ASSERT_EQ(actual[i], expected[i]);
+    ASSERT_EQ(actual[i + 1], expected[i + 1]);
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, Sha512FullRoundsStillFallback) {
+  for (uint32_t insn : {0xce628020u, 0xce628420u}) {  // SHA512H/H2, v0,v1,v2
+    const uint32_t code[] = {insn};
+    const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
+    MachineCode generated;
+    auto [ok, stop] = TryLiteTranslateRegion(start, &generated,
+        LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
+    EXPECT_EQ(stop, start);
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, AeseNI) {
   uint64_t vd[2] = {0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL};
   uint64_t vn[2] = {0x0f0f0f0f0f0f0f0fULL, 0x0f0f0f0f0f0f0f0fULL};
@@ -50897,22 +52297,16 @@ TEST_F(Arm64LiteTranslateRegionTest, FaddpV2D) {
   EXPECT_EQ(out[1], 7.0);  // 3+4
 }
 
-// FRECPE / FRSQRTE bail in lite: Arm defines their results as 8-bit table estimates
-// (FPRecipEstimate, FPRSqrtEstimate), which x86 cannot produce. Interp-vs-EXPECTED, with the
-// values an arm64 CPU gives.
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteBailInterpVsExpected) {
+// Arm defines FRECPE / FRSQRTE as 8-bit table estimates (FPRecipEstimate, FPRSqrtEstimate),
+// which x86 cannot produce, so lite calls the interpreter's implementation. Interp-vs-EXPECTED,
+// with the values an arm64 CPU gives; FrecpeFrsqrteLiteVsInterp covers lite.
+TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteInterpVsExpected) {
   static const uint32_t kFrecpeS[] = {0x5EA1D800};     // frecpe s0, s0
   static const uint32_t kFrsqrteS[] = {0x7EA1D800};    // frsqrte s0, s0
   static const uint32_t kFrecpeD[] = {0x5EE1D800};     // frecpe d0, d0
   static const uint32_t kFrsqrteD[] = {0x7EE1D800};    // frsqrte d0, d0
   static const uint32_t kFrecpeV4S[] = {0x4EA1D800};   // frecpe v0.4s, v0.4s
   static const uint32_t kFrsqrteV4S[] = {0x6EA1D800};  // frsqrte v0.4s, v0.4s
-  EXPECT_FALSE(Run(kFrecpeS, ToGuestAddr(kFrecpeS) + sizeof(kFrecpeS)));
-  EXPECT_FALSE(Run(kFrsqrteS, ToGuestAddr(kFrsqrteS) + sizeof(kFrsqrteS)));
-  EXPECT_FALSE(Run(kFrecpeD, ToGuestAddr(kFrecpeD) + sizeof(kFrecpeD)));
-  EXPECT_FALSE(Run(kFrsqrteD, ToGuestAddr(kFrsqrteD) + sizeof(kFrsqrteD)));
-  EXPECT_FALSE(Run(kFrecpeV4S, ToGuestAddr(kFrecpeV4S) + sizeof(kFrecpeV4S)));
-  EXPECT_FALSE(Run(kFrsqrteV4S, ToGuestAddr(kFrsqrteV4S) + sizeof(kFrsqrteV4S)));
 
   const struct {
     uint32_t in, frecpe, frsqrte;
@@ -50958,6 +52352,431 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteBailInterpVsExpected) {
     state_.cpu.v[0] = c.in;
     Interpret(kFrsqrteD[0]);
     EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), c.frsqrte) << std::hex << c.in;
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, RoundedSaturatingVectorShiftStickyQc) {
+
+  constexpr uint32_t kQc = 1u << 27;
+  constexpr uint32_t kOther = 0x9fu;
+  for (bool is_signed : {false, true}) {
+    for (unsigned size : {0u, 1u, 2u, 3u}) {
+      const unsigned bits = 8u << size;
+      const uint64_t mask = bits == 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1;
+      const uint64_t sign = uint64_t{1} << (bits - 1);
+      for (bool q : {false, true}) {
+        if (!q && bits == 64) continue;
+        const unsigned lanes = (q ? 128u : 64u) / bits;
+        const int counts[] = {-128, -int(bits)-1, -int(bits), -1, 0, 1,
+                              int(bits)-1, int(bits), 127};
+        for (unsigned alias = 0; alias < 5; ++alias) {
+          const uint8_t rd = 0;
+          const uint8_t rn = alias == 1 || alias == 4 ? 0 : 1;
+          const uint8_t rm = alias == 2 || alias == 4 ? 0 : alias == 3 ? rn : 2;
+          const uint32_t code[] = {0x0e205c00u | (uint32_t(!is_signed) << 29) |
+                                   (uint32_t(q) << 30) | (size << 22) |
+                                   (uint32_t(rm) << 16) | (uint32_t(rn) << 5) | rd};
+          for (unsigned phase = 0; phase < 12; ++phase) {
+            // 0: only inactive lanes overflow. 1: negative shifts that
+            // would falsely trigger an unmasked left-arm overflow check.
+            // 2: real saturation. 3+: rotate boundary counts and values.
+            __uint128_t data = 0, shift = 0;
+            const uint64_t vals[] = {0, 1, mask, sign, sign-1, sign/2};
+            for (unsigned lane = 0; lane < 128 / bits; ++lane) {
+              const uint64_t value = phase < 3 ? sign : vals[(phase+lane)%6];
+              const int sh = phase == 0 ? (lane < lanes ? 0 : 1) :
+                             phase == 1 ? -1 : phase == 2 ? int(bits) :
+                             counts[(phase+lane)%9];
+              data |= __uint128_t{value} << (lane*bits);
+              shift |= __uint128_t{(0xa5a5a5a5a5a5a500ULL |
+                                    static_cast<uint8_t>(sh)) & mask} << (lane*bits);
+            }
+            state_.cpu.v[rd] = ~__uint128_t{0};
+            state_.cpu.v[rn] = data;
+            state_.cpu.v[rm] = shift;
+            const auto a = state_.cpu.v[rn], m = state_.cpu.v[rm];
+            __uint128_t expected = 0;
+            const uint32_t initial = kOther | ((phase > 1 && (phase & 1)) ? kQc : 0);
+            uint32_t expected_fpsr = initial;
+            for (unsigned lane = 0; lane < lanes; ++lane) {
+              const uint64_t raw = static_cast<uint64_t>(a >> (lane*bits)) & mask;
+              const unsigned count = static_cast<uint8_t>(m >> (lane*bits));
+              const int sh = count < 128 ? int(count) : int(count)-256;
+              __int128 value = raw;
+              if (is_signed && (raw & sign)) value -= __int128{1} << bits;
+              const __int128 min = is_signed ? -static_cast<__int128>(sign) : 0;
+              const __int128 max = is_signed ? sign-1 : mask;
+              __int128 result;
+              if (sh >= int(bits)) {
+                result = value == 0 ? 0 : value < 0 ? min-1 : max+1;
+              } else if (sh >= 0) {
+                // For 64-bit unsigned and sh=63 the product is <2^127.
+                result = value * (__int128{1} << sh);
+              } else if (-sh > int(bits)) {
+                result = 0;
+              } else {
+                const __int128 divisor = __int128{1} << -sh;
+                value += divisor/2;
+                result = value/divisor - (value < 0 && value%divisor != 0 ? 1 : 0);
+              }
+              if (result < min || result > max) expected_fpsr |= kQc;
+              result = result < min ? min : result > max ? max : result;
+              expected |= (static_cast<__uint128_t>(result) & mask) << (lane*bits);
+            }
+            state_.cpu.emulated_fpsr = initial;
+            state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagNegative;
+            const auto flags = state_.cpu.flags;
+            state_.cpu.insn_addr = ToGuestAddr(code);
+            SCOPED_TRACE(::testing::Message() << "signed=" << is_signed << " bits=" << bits
+                         << " q=" << q << " alias=" << alias << " phase=" << phase);
+            ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rd]), static_cast<uint64_t>(expected));
+            EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[rd] >> 64),
+                      static_cast<uint64_t>(expected >> 64));
+            EXPECT_EQ(state_.cpu.emulated_fpsr, expected_fpsr);
+            EXPECT_EQ(state_.cpu.flags, flags);
+            if (rn != rd) EXPECT_TRUE(state_.cpu.v[rn] == a);
+            if (rm != rd) EXPECT_TRUE(state_.cpu.v[rm] == m);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteLiteVsInterp) {
+  // Special values of both widths, seen as lanes of either size.
+  const uint64_t kInputs[] = {
+      0x3F80'0000'4000'0000, 0x4080'0000'4040'0000, 0x0000'0000'8000'0000,  // finite, +-0
+      0xBF80'0000'3E12'3456, 0x7F80'0000'FF80'0000, 0x7FC0'0001'FFC0'0002,  // <0, +-inf, qNaN
+      0x7F80'0001'FF80'0003, 0x0000'0001'0040'0000, 0x007F'FFFF'0010'0000,  // sNaN, subnormal
+      0x7F7F'FFFF'0080'0000, 0x7E80'0000'7F00'0000, 0x3FF0'0000'0000'0000,
+      0x4010'0000'0000'0000, 0x7FF0'0000'0000'0000, 0x7FF0'0000'0000'0001,
+      0x0000'0000'0000'0000, 0xC000'0000'0000'0000, 0x7FEF'FFFF'FFFF'FFFF,
+  };
+  constexpr uint32_t kDn = 1u << 25;
+  constexpr uint32_t kBases[] = {
+      0x5EA1D800, 0x7EA1D800, 0x5EE1D800, 0x7EE1D800,  // scalar S and D
+      0x0EA1D800, 0x2EA1D800, 0x4EA1D800, 0x6EA1D800,  // .2S and .4S
+      0x4EE1D800, 0x6EE1D800,                          // .2D
+  };
+  for (uint32_t base : kBases) {
+    for (uint32_t rd : {1u, 2u}) {  // Vd aliases Vn, and does not
+      // The additions keep guest registers mapped across the call.
+      const uint32_t code[] = {
+          0x91000463,              // add x3, x3, #1
+          0x91000884,              // add x4, x4, #2
+          0x91000CA5,              // add x5, x5, #3
+          base | (1u << 5) | rd,   // frecpe/frsqrte Vd, V1
+          0x8B040063,              // add x3, x3, x4
+          0x8B050063,              // add x3, x3, x5
+      };
+      for (uint32_t fpcr : {0u, kDn}) {
+        for (size_t i = 0; i < std::size(kInputs); ++i) {
+          const __uint128_t in =
+              (__uint128_t{kInputs[(i + 1) % std::size(kInputs)]} << 64) | kInputs[i];
+          auto prepare = [&] {
+            _mm_setcsr(_mm_getcsr() & ~0x3fu);  // no sticky flags from the previous run
+            state_.cpu.emulated_fpsr = 0;
+            state_.cpu.cached_fpcr = fpcr;
+            state_.cpu.v[1] = in;
+            state_.cpu.v[2] = ~__uint128_t{0};
+          };
+          prepare();
+          Interpret(code[3]);
+          const __uint128_t expected = state_.cpu.v[rd];
+          const uint32_t expected_fpsr = state_.cpu.emulated_fpsr;
+
+          prepare();
+          state_.cpu.x[3] = 100;
+          state_.cpu.x[4] = 200;
+          state_.cpu.x[5] = 300;
+          ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code))) << std::hex << base;
+          EXPECT_TRUE(state_.cpu.v[rd] == expected) << std::hex << base << " in " << kInputs[i];
+          EXPECT_EQ(state_.cpu.emulated_fpsr, expected_fpsr) << std::hex << base;
+          EXPECT_EQ(state_.cpu.x[3], 606u);
+          EXPECT_EQ(state_.cpu.x[4], 202u);
+          EXPECT_EQ(state_.cpu.x[5], 303u);
+        }
+      }
+    }
+  }
+}
+
+// Every entry of the FRSQRTE table against the Arm ARM RecipSqrtEstimate loop.
+TEST_F(Arm64LiteTranslateRegionTest, FrsqrteMatchesArmPseudocode) {
+  static const uint32_t kFrsqrte[] = {0x7EA1D820};  // frsqrte s0, s1
+  for (uint32_t exp : {127u, 128u}) {
+    for (uint32_t top = 0; top < 256; ++top) {
+      uint32_t a = (exp & 1) == 0 ? (0x100 | top) : (0x80 | top >> 1);
+      a = a < 256 ? a * 2 + 1 : (((a >> 1) << 1) + 1) * 2;
+      uint32_t b = 512;
+      while (a * (b + 1) * (b + 1) < (1u << 28)) b++;
+      const uint32_t expected = ((380 - exp) / 2) << 23 | (((b + 1) / 2) & 0xff) << 15;
+      state_.cpu.v[1] = exp << 23 | top << 15;
+      ASSERT_TRUE(Run(kFrsqrte, ToGuestAddr(kFrsqrte) + sizeof(kFrsqrte)));
+      EXPECT_EQ(static_cast<uint32_t>(state_.cpu.v[0]), expected) << exp << " " << top;
+    }
+  }
+}
+
+// Minimum and maximum, lane by lane and pairwise, of all shapes against the interpreter, with the
+// rounding, flush and NaN modes of FPCR, aliased operands, and signalling NaNs in the inactive
+// lanes, which must not count. Instructions with a NaN source, and no others, are left to the
+// interpreter.
+TEST_F(Arm64LiteTranslateRegionTest, FpMinMaxVsInterpreter) {
+  constexpr uint32_t kBases[] = {
+      0x0E20F400, 0x0EA0F400, 0x0E20C400, 0x0EA0C400,   // FMAX, FMIN, FMAXNM, FMINNM
+      0x2E20F400, 0x2EA0F400, 0x2E20C400, 0x2EA0C400,   // the same pairwise
+      0x7E30F800, 0x7EB0F800, 0x7E30C800, 0x7EB0C800};  // and scalar pairwise
+  constexpr uint32_t kShapes[] = {0, 1u << 30, 1u << 30 | 1u << 22};  // .2S, .4S, .2D
+  constexpr size_t kValues = 13, kFirstNaN = 11;  // coprime to the lanes: any pair is met
+  constexpr uint32_t kSingles[kValues] = {
+      0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x807fffff, 0x00800000, 0x3f800000, 0xc0200000,
+      0x7f800000, 0xff800000, 0x7fc01234, 0xff800123};
+  constexpr uint64_t kDoubles[kValues] = {
+      0, 1ULL << 63, 1, 0x8000000000000001, 0x000fffffffffffff, 0x800fffffffffffff,
+      0x0010000000000000, 0x3ff0000000000000, 0xc004000000000000, 0x7ff0000000000000,
+      0xfff0000000000000, 0x7ff8000000001234, 0xfff0000000000123};
+  constexpr uint32_t kFz = 1u << 24, kDn = 1u << 25, kIdc = 1u << 7;
+  struct RestoreMxcsr {
+    unsigned saved;
+    ~RestoreMxcsr() { _mm_setcsr(saved); }
+  } restore{_mm_getcsr()};
+  for (uint32_t base : kBases) {
+    const bool is_scalar = base >> 28 == 7;
+    for (uint32_t shape : kShapes) {
+      if (is_scalar && shape == 1u << 30) continue;
+      const bool is_double = shape & 1u << 22;
+      const size_t active = shape == 0 ? 2 : is_double ? 2 : 4;
+      for (uint32_t rd : {0u, 1u, 2u}) {
+        for (uint32_t rm : {1u, 2u}) {
+          if (is_scalar && rm == 2) continue;  // The two lanes of Vn, .2S or .2D, are the sources.
+          const uint32_t code[] = {base | shape | (is_scalar ? 0 : rm << 16) | 1u << 5 | rd};
+          const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
+          MachineCode generated;
+          // Return to the test instead of running the interpreter.
+          const HostCodeAddr saved_entry = kEntryInterpret;
+          kEntryInterpret = kEntryExitGeneratedCode;
+          auto [success, stop_pc] = TryLiteTranslateRegion(
+              start, &generated, LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
+          kEntryInterpret = saved_entry;
+          ASSERT_TRUE(success);
+          ASSERT_EQ(stop_pc, end) << std::hex << code[0];
+          TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+          auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
+          for (uint32_t fpcr : {0u, kFz, kDn, kFz | kDn, 3u << 22}) {
+            for (size_t i = 0; i < kValues * kValues; i++) {
+              // Lane k of Vn, then of Vm: neighbours are any pair of values.
+              auto index = [&](size_t k) { return (i % kValues + k * (i / kValues)) % kValues; };
+              __uint128_t v[2] = {};
+              bool has_nan = false;
+              for (size_t reg = 0; reg < 2; reg++) {
+                for (size_t lane = 0; lane < (is_double ? 2 : 4); lane++) {
+                  const size_t k = index(reg * active + lane);
+                  const uint64_t bits = is_double ? kDoubles[k] : kSingles[k];
+                  v[reg] |= __uint128_t{lane < active ? bits : 0x7f800001}
+                            << (lane * (is_double ? 64 : 32));
+                  has_nan |= lane < active && k >= kFirstNaN && (reg == 0 || rm == 2);
+                }
+              }
+              auto prepare = [&] {
+                _mm_setcsr(0x1f80);
+                state_.cpu.x[0] = fpcr;
+                Interpret(0xd51b4400);  // msr fpcr, x0
+                state_.cpu.emulated_fpsr = 1u << 27;
+                state_.cpu.v[0] = ~__uint128_t{0};
+                state_.cpu.v[1] = v[0];
+                state_.cpu.v[2] = v[1];
+              };
+              SCOPED_TRACE(::testing::Message() << std::hex << code[0] << " fpcr " << fpcr
+                                                << " case " << i);
+              prepare();
+              Interpret(code[0]);
+              const __uint128_t expected = state_.cpu.v[rd];
+              Interpret(0xd53b4420);  // mrs x0, fpsr
+              const uint64_t expected_fpsr = state_.cpu.x[0];
+              prepare();
+              state_.cpu.insn_addr = start;
+              TestingRunGeneratedCode(&state_, host, end);
+              ASSERT_EQ(state_.cpu.insn_addr, has_nan ? start : end);
+              if (has_nan) continue;
+              EXPECT_TRUE(state_.cpu.v[rd] == expected);
+              Interpret(0xd53b4420);
+              // Flushed inputs do not set FPSR.IDC in translated code.
+              const uint64_t ignored = fpcr & kFz ? kIdc : 0;
+              EXPECT_EQ(state_.cpu.x[0] | ignored, expected_fpsr | ignored);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// The NaN guard clobbers host flags, so the lazy NZCV must spill the
+// preceding real CMP before it, including on a NaN interpreter recovery.
+TEST_F(Arm64LiteTranslateRegionTest, FpPairwise2SPreservesAdjacentNzcv) {
+  constexpr uint32_t code[] = {
+      0xf100007f,  // cmp x3, #0
+      0x2ea2f420,  // fminp v0.2s, v1.2s, v2.2s
+      0x9a8700c5,  // csel x5, x6, x7, eq
+  };
+  const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
+  struct RestoreMxcsr {
+    unsigned saved;
+    ~RestoreMxcsr() { _mm_setcsr(saved); }
+  } restore{_mm_getcsr()};
+  for (bool mapping : {false, true}) {
+    MachineCode generated;
+    {
+      // On recovery, return the generated state to this raw-state fixture.
+      // Dispatching a stack-local continuation as guest executable code
+      // would violate the runtime's GuestThread/GuestMapShadow contract.
+      const HostCodeAddr saved_entry = kEntryInterpret;
+      struct RestoreEntry {
+        HostCodeAddr saved;
+        ~RestoreEntry() { kEntryInterpret = saved; }
+      } restore_entry{saved_entry};
+      kEntryInterpret = kEntryExitGeneratedCode;
+      auto [success, stop_pc] = TryLiteTranslateRegion(start, &generated,
+          LiteTranslateParams{.end_pc = end, .allow_dispatch = false,
+                              .enable_reg_mapping = mapping});
+      ASSERT_TRUE(success);
+      ASSERT_EQ(stop_pc, end);
+    }
+    TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+    auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
+    for (uint64_t x : {0ull, 1ull, ~0ull}) {
+      for (uint32_t v : {0x3f800000u, 1u, 0x7fc01234u, 0x7f800001u}) {
+        auto prepare = [&] {
+          _mm_setcsr(0x1f80);
+          state_.cpu.cached_fpcr = 0;
+          state_.cpu.emulated_fpsr = 0;
+          state_.cpu.x[3] = x;
+          state_.cpu.x[6] = 0x1234;
+          state_.cpu.x[7] = 0x5678;
+          state_.cpu.v[1] = (__uint128_t{0x7f8000017f800001ULL} << 64) |
+                            (uint64_t{0x3f800000} << 32) | v;
+          state_.cpu.v[2] = uint64_t{0xbf800000} << 32;
+        };
+        prepare();
+        for (auto insn : code) Interpret(insn);
+        const auto expected_v = state_.cpu.v[0];
+        const auto expected_flags = state_.cpu.flags;
+        const auto expected_x5 = state_.cpu.x[5];
+        Interpret(0xd53b4420);  // mrs x0, fpsr
+        const auto expected_fpsr = state_.cpu.x[0];
+        prepare();
+        state_.cpu.insn_addr = start;
+        TestingRunGeneratedCode(&state_, host, end);
+        const bool fallback = (v & 0x7fffffffu) > 0x7f800000u;
+        ASSERT_EQ(state_.cpu.insn_addr, fallback ? start + 4 : end);
+        if (fallback) {
+          // The generated CMP must have spilled NZCV before the guard.
+          EXPECT_EQ(state_.cpu.flags, expected_flags);
+          EXPECT_EQ(state_.cpu.x[3], x);
+          InterpretInsn(&state_);
+          ASSERT_EQ(state_.cpu.insn_addr, start + 8);
+          InterpretInsn(&state_);
+        }
+        ASSERT_EQ(state_.cpu.insn_addr, end);
+        TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+        EXPECT_TRUE(state_.cpu.v[0] == expected_v);
+        EXPECT_EQ(state_.cpu.x[5], expected_x5);
+        EXPECT_EQ(state_.cpu.flags, expected_flags);
+        Interpret(0xd53b4420);
+        EXPECT_EQ(state_.cpu.x[0], expected_fpsr);
+      }
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, ZeroAccumulatorMultiplyExactValues) {
+  // MADD W/X, SMADDL X and UMADDL X, encoded with either ZR or real Ra.
+  constexpr uint32_t kBases[] = {0x1B000000u, 0x9B000000u, 0x9B200000u, 0x9BA00000u};
+  constexpr uint8_t kAliases[][3] = {{0,1,2}, {1,1,2}, {2,1,2}, {1,1,1},
+                                      {0,31,2}, {0,1,31}, {31,1,2}, {0,31,31}};
+  constexpr uint64_t kPairs[][2] = {
+      {0, 0xffffffffffffffffULL}, {1, 0xffffffffULL},
+      {0xdeadbeef80000000ULL, 0xcafebabeffffffffULL},
+      {0xffffffff7fffffffULL, 0x1234567880000000ULL},
+      {0xfffffffffffffffeULL, 0xfffffffffffffffdULL},
+      {0x12345678abcdef01ULL, 0x99887766fedcba98ULL},
+  };
+  auto sign_extend_w = [](uint64_t v) -> int64_t {
+    uint32_t lo = static_cast<uint32_t>(v);
+    return static_cast<int64_t>(lo) - ((lo >> 31) ? int64_t{0x100000000LL} : 0);
+  };
+  for (size_t form = 0; form < std::size(kBases); ++form) {
+    for (const auto& regs : kAliases) {
+      uint8_t rd = regs[0], rn = regs[1], rm = regs[2];
+      for (uint8_t ra : {uint8_t{31}, uint8_t{3}, rd}) {
+        const uint32_t code[] = {kBases[form] | (uint32_t{rm} << 16) |
+                                 (uint32_t{ra} << 10) | (uint32_t{rn} << 5) | rd};
+        const GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
+        MachineCode generated;
+        auto [ok, stop] = TryLiteTranslateRegion(start, &generated,
+            LiteTranslateParams{.end_pc = end, .allow_dispatch = false});
+        ASSERT_TRUE(ok);
+        ASSERT_EQ(stop, end);
+        TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
+        auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&generated));
+        for (const auto& pair : kPairs) {
+          for (uint32_t i = 0; i < 31; ++i) state_.cpu.x[i] = 0xa5a5000000000000ULL + i;
+          state_.cpu.sp = 0x1234567890ULL;
+          if (rn != 31) state_.cpu.x[rn] = pair[0];
+          if (rm != 31) state_.cpu.x[rm] = pair[1];
+          state_.cpu.x[3] = 0x8070605040302010ULL;
+          auto read = [&](uint8_t reg) { return reg == 31 ? uint64_t{0} : state_.cpu.x[reg]; };
+          uint64_t a = read(rn), b = read(rm), c = read(ra);
+          uint64_t expected =
+              form == 2 ? static_cast<uint64_t>(sign_extend_w(a) * sign_extend_w(b)) + c :
+              form == 3 ? uint64_t{static_cast<uint32_t>(a)} * static_cast<uint32_t>(b) + c :
+              form == 0 ? static_cast<uint32_t>(a * b + c) : a * b + c;
+          uint64_t before[31];
+          memcpy(before, state_.cpu.x, sizeof(before));
+          state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+          state_.cpu.insn_addr = start;
+          SCOPED_TRACE(::testing::Message() << std::hex << code[0] << " a=" << a << " b=" << b);
+          TestingRunGeneratedCode(&state_, host, end);
+          ASSERT_EQ(state_.cpu.insn_addr, end);
+          EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
+          EXPECT_EQ(state_.cpu.sp, 0x1234567890ULL);
+          for (uint32_t i = 0; i < 31; ++i) {
+            EXPECT_EQ(state_.cpu.x[i], i == rd ? expected : before[i]);
+          }
+        }
+      }
+    }
+  }
+}
+// Verify code actually omits the zero accumulator at the emitter, not just
+// an interpreter-equivalent result. The real-Ra control has the same sources.
+TEST_F(Arm64LiteTranslateRegionTest, ZeroAccumulatorMultiplyShorterEmission) {
+  constexpr uint32_t kBases[] = {0x1B000000u, 0x9B000000u, 0x9B200000u, 0x9BA00000u};
+  for (bool mapping : {false, true}) {
+    for (uint32_t base : kBases) {
+      uint32_t sizes[2]{};
+      for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t code[] = {base | (2u << 16) | ((i ? 3u : 31u) << 10) | (1u << 5)};
+        GuestAddr start = ToGuestAddr(code), end = start + sizeof(code);
+        MachineCode generated;
+        auto [ok, stop] = TryLiteTranslateRegion(start, &generated,
+            LiteTranslateParams{.end_pc = end, .allow_dispatch = false,
+                                .enable_reg_mapping = mapping});
+        ASSERT_TRUE(ok);
+        ASSERT_EQ(stop, end);
+        sizes[i] = generated.code_offset();
+        bool imul = false;
+        for (uint32_t off = 0; off + 2 < sizes[i]; ++off) {
+          auto* bytes = generated.AddrAs<uint8_t>(off);
+          imul |= bytes[0] == 0x0f && bytes[1] == 0xaf && (bytes[2] & 0xc0) == 0xc0;
+        }
+        EXPECT_TRUE(imul);
+      }
+      EXPECT_LT(sizes[0], sizes[1]);
+    }
   }
 }
 

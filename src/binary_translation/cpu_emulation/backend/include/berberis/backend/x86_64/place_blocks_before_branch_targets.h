@@ -5,12 +5,12 @@
 
 namespace berberis::x86_64 {
 
-// Moves a basic block that ends in an unconditional Branch to just
-// before the block it branches to, so the emitter can drop that JMP, when
-// fewer jumps run after the move. Each jump is weighted by the loop nesting
-// depth of the block that runs it. Only the layout changes: every block keeps
-// its explicit terminator, the entry block stays first and recovery blocks
-// stay where they are.
+// Moves the blocks that interrupt a loop behind it. Then moves a basic block
+// that ends in an unconditional Branch to just before the block it branches
+// to, so the emitter can drop that JMP, when fewer jumps run after the move.
+// Each jump is weighted by the loop nesting depth of the block that runs it.
+// Only the layout changes: every block keeps its explicit terminator, the entry
+// block stays first and recovery blocks do not move in front of anything.
 void PlaceBlocksBeforeBranchTargets(MachineIR* machine_ir);
 
 }  // namespace berberis::x86_64

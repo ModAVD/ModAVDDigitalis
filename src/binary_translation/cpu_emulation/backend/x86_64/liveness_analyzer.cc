@@ -18,71 +18,41 @@
 
 #include "berberis/backend/x86_64/machine_ir.h"
 #include "berberis/backend/x86_64/vreg_bit_set.h"
-#include "berberis/base/algorithm.h"
+#include "berberis/base/arena_vector.h"
 
 namespace berberis {
 
 namespace x86_64 {
 
-void LivenessAnalyzer::Run() {
-  // IR must not change between analyzer construction and run.
-  CHECK_EQ(machine_ir_->NumBasicBlocks(), live_in_.size());
-  CHECK_EQ(machine_ir_->NumVReg(), NumVReg());
-  // Copy the original list in reverse order to foster faster liveness
+void LivenessAnalyzer::PropagateLiveIns() {
+  // Take the blocks from the end of the list, to foster faster liveness
   // propagation from successors to predecessors.
   // TODO(b/179708579): For better post order approximation need to implement an
   // analog of BackwardDataFlowWorkList from High-level IR.
-  MachineBasicBlockList worklist(machine_ir_->bb_list().rbegin(),
-                                 machine_ir_->bb_list().rend(),
-                                 ArenaAllocator<MachineBasicBlock*>(machine_ir_->arena()));
+  ArenaVector<MachineBasicBlock*> worklist(machine_ir_->bb_list().begin(),
+                                           machine_ir_->bb_list().end(),
+                                           machine_ir_->arena());
+  ArenaVector<bool> in_worklist(live_in_.size(), true, machine_ir_->arena());
   while (!worklist.empty()) {
     auto* bb = worklist.back();
     worklist.pop_back();
-    if (VisitBasicBlock(bb)) {
+    in_worklist[bb->id()] = false;
+    // Exit blocks have all regs dead at the end.
+    bool changed = false;
+    for (auto edge : bb->out_edges()) {
+      changed |= live_in_[bb->id()].AddAllExcept(live_in_[edge->dst()->id()], defs_[bb->id()]);
+    }
+    if (changed) {
       // Since there is a change we need to process preds again.
       for (auto edge : bb->in_edges()) {
         auto* pred_bb = edge->src();
-        if (!Contains(worklist, pred_bb)) {
+        if (!in_worklist[pred_bb->id()]) {
+          in_worklist[pred_bb->id()] = true;
           worklist.push_back(pred_bb);
         }
       }
     }
   }
-}
-
-// Updates live-ins for the basic block. Returns whether there was any change.
-bool LivenessAnalyzer::VisitBasicBlock(const MachineBasicBlock* bb) {
-  bool changed = false;
-
-  // Compute liveness at the end of basic block.
-  // Exit blocks have all regs dead - the default value for Liveness.
-  VRegBitSet running_liveness(NumVReg(), machine_ir_->arena());
-  for (auto edge : bb->out_edges()) {
-    running_liveness |= live_in_.at(edge->dst()->id());
-  }
-
-  // Traverse instructions backward, updating liveness.
-  for (auto insn_it = bb->insn_list().rbegin(); insn_it != bb->insn_list().rend(); ++insn_it) {
-    const berberis::MachineInsn* insn = *insn_it;
-    // Same reg can be def and use, so process all defs first.
-    for (int i = 0; i < insn->NumRegOperands(); ++i) {
-      if (insn->RegAt(i).IsVReg() && insn->RegKindAt(i).IsDef()) {
-        running_liveness.Reset(insn->RegAt(i));
-      }
-    }
-    for (int i = 0; i < insn->NumRegOperands(); ++i) {
-      if (insn->RegAt(i).IsVReg() && insn->RegKindAt(i).IsInput()) {
-        running_liveness.Set(insn->RegAt(i));
-      }
-    }
-  }
-
-  if (live_in_[bb->id()] != running_liveness) {
-    live_in_[bb->id()] = running_liveness;
-    changed = true;
-  }
-
-  return changed;
 }
 
 }  // namespace x86_64

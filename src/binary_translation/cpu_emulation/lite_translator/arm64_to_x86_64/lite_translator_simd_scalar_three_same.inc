@@ -663,108 +663,11 @@
         // the end zeroes Vd[127:64] naturally.
         as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
         as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
-        if (is_sqadd_scalar) {
-          // 64-bit signed SQADD: wrap-add + sign-bit XOR-blend.
-          // ovf = ~(a^b) & (a^sum) has MSB (bit 63) set iff signed overflow.
-          // sat = (a < 0) ? INT64_MIN : INT64_MAX = sign_bcast(a) ^ INT64_MAX.
-          // Broadcast bit 63 across the qword via PSRAD 31 + PSHUFD 0xF5
-          // (PSRAQ is AVX-512F-VL only; this two-instruction sequence is
-          // the SSE2-baseline equivalent — PSRAD 31 sign-extends each dword,
-          // then PSHUFD 0xF5 fans dword 1's sign across qword 0 and dword
-          // 3's sign across qword 1).
-          SimdRegister t_sum = AllocTempSimdReg();
-          SimdRegister t_ovf = AllocTempSimdReg();
-          SimdRegister t_sat = AllocTempSimdReg();
-          if (!success()) { return; }
-          as_.Movdqa(t_sum, xn);
-          as_.Paddq(t_sum, xm);                        // t_sum = a + b (mod 2^64).
-          as_.Movdqa(t_ovf, xn);
-          as_.Pxor(t_ovf, xm);                         // t_ovf = a ^ b.
-          as_.Movdqa(t_sat, xn);
-          as_.Pxor(t_sat, t_sum);                      // t_sat = a ^ sum.
-          as_.Pcmpeqd(xm, xm);                         // xm = -1 (reuse: b done).
-          as_.Pxor(t_ovf, xm);                         // t_ovf = ~(a ^ b).
-          as_.Pand(t_ovf, t_sat);                      // t_ovf = ~(a^b)&(a^sum).
-          as_.Psrad(t_ovf, int8_t{31});                // sign-extend each dword.
-          as_.Pshufd(t_ovf, t_ovf, static_cast<int8_t>(0xF5));
-                                                       // overflow mask broadcast
-                                                       // (qword-wide).
-          as_.Psrad(xn, int8_t{31});                   // sign-extend each dword.
-          as_.Pshufd(xn, xn, static_cast<int8_t>(0xF5));
-                                                       // xn qword = -1 if a<0,
-                                                       // 0 else.
-          as_.Psrlq(xm, int8_t{1});                    // xm = 0x7FFFFFFFFFFFFFFF.
-          as_.Pxor(xn, xm);                            // xn = sat.
-          as_.Pxor(xn, t_sum);                         // xn = sat ^ sum.
-          as_.Pand(xn, t_ovf);                         // xn = (sat^sum)&ovf.
-          as_.Pxor(xn, t_sum);                         // xn = sum ^ above.
-        } else if (is_uqadd_scalar) {
-          // 64-bit unsigned UQADD: wrap-add + PCMPGTQ overflow detect.
-          // Overflow iff sum < a (unsigned) ↔ a > sum (unsigned).
-          // Sign-flip both operands; signed PCMPGTQ on flipped pair implements
-          // unsigned > comparison.  PMAXUQ is AVX-512F-VL only; PCMPGTQ is
-          // SSE4.2 baseline (and gated above).
-          SimdRegister t_save_a = AllocTempSimdReg();
-          if (!success()) { return; }
-          as_.Movdqa(t_save_a, xn);                    // preserve a.
-          as_.Paddq(xn, xm);                           // xn = sum.
-          as_.Pcmpeqd(xm, xm);                         // xm = -1 (reuse).
-          as_.Psllq(xm, int8_t{63});                   // xm = 0x80...0 sign mask.
-          as_.Pxor(t_save_a, xm);                      // t_save_a = a ^ sign.
-          as_.Pxor(xm, xn);                            // xm = sum ^ sign
-                                                       // (sign mask consumed).
-          as_.Pcmpgtq(t_save_a, xm);                   // -1 where a > sum unsigned
-                                                       // (== overflow).
-          as_.Por(xn, t_save_a);                       // saturate to UINT64_MAX.
-        } else if (is_sqsub_scalar) {
-          // 64-bit signed SQSUB: wrap-sub + sign-bit XOR-blend.
-          // ovf = (a^b) & (a^diff) has bit 63 set iff signed overflow.
-          SimdRegister t_diff = AllocTempSimdReg();
-          SimdRegister t_ovf = AllocTempSimdReg();
-          SimdRegister t_sat = AllocTempSimdReg();
-          if (!success()) { return; }
-          as_.Movdqa(t_diff, xn);
-          as_.Psubq(t_diff, xm);                       // t_diff = a - b (mod 2^64).
-          as_.Movdqa(t_ovf, xn);
-          as_.Pxor(t_ovf, xm);                         // t_ovf = a ^ b.
-          as_.Movdqa(t_sat, xn);
-          as_.Pxor(t_sat, t_diff);                     // t_sat = a ^ diff.
-          as_.Pand(t_ovf, t_sat);                      // t_ovf = (a^b)&(a^diff).
-          as_.Psrad(t_ovf, int8_t{31});
-          as_.Pshufd(t_ovf, t_ovf, static_cast<int8_t>(0xF5));
-                                                       // overflow mask broadcast.
-          as_.Psrad(xn, int8_t{31});
-          as_.Pshufd(xn, xn, static_cast<int8_t>(0xF5));
-                                                       // xn = -1 if a<0, 0 else.
-          as_.Pcmpeqd(xm, xm);                         // xm = -1.
-          as_.Psrlq(xm, int8_t{1});                    // xm = 0x7FFFFFFFFFFFFFFF.
-          as_.Pxor(xn, xm);                            // xn = sat.
-          as_.Pxor(xn, t_diff);                        // xn = sat ^ diff.
-          as_.Pand(xn, t_ovf);                         // xn = (sat^diff)&ovf.
-          as_.Pxor(xn, t_diff);                        // xn = diff ^ above.
-        } else {
-          // 64-bit unsigned UQSUB: result = (a >= b) ? a - b : 0.
-          // PMINUQ is AVX-512F-VL only.  Use sign-flip + PCMPGTQ to compare
-          // unsigned 64-bit values.
-          SimdRegister t_diff = AllocTempSimdReg();
-          SimdRegister t_mask = AllocTempSimdReg();
-          if (!success()) { return; }
-          as_.Movdqa(t_diff, xn);
-          as_.Psubq(t_diff, xm);                       // t_diff = a - b (mod 2^64).
-          as_.Pcmpeqd(t_mask, t_mask);                 // t_mask = -1.
-          as_.Psllq(t_mask, int8_t{63});               // t_mask = 0x80...0 sign mask.
-          as_.Pxor(xn, t_mask);                        // xn = a ^ sign.
-          as_.Pxor(t_mask, xm);                        // t_mask = b ^ sign
-                                                       // (sign mask consumed).
-          as_.Pcmpgtq(t_mask, xn);                     // -1 where (b^sign) >
-                                                       // (a^sign) signed = b > a
-                                                       // unsigned (underflow).
-          as_.Pcmpeqd(xn, xn);                         // xn = -1 (reuse).
-          as_.Pxor(t_mask, xn);                        // t_mask = -1 where a >= b
-                                                       // (no underflow).
-          as_.Pand(t_diff, t_mask);                    // zero underflow lane.
-          as_.Movdqa(xn, t_diff);                      // xn = result.
-        }
+        EmitSaturatingAddSub64(xn,
+                               xm,
+                               /*is_add=*/is_sqadd_scalar || is_uqadd_scalar,
+                               /*is_signed=*/is_sqadd_scalar || is_sqsub_scalar);
+        if (!success()) { return; }
       }
       as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
       return;
@@ -957,6 +860,7 @@
       as_.Cmpq(back, sh);              // back == original a ?
       as_.Jcc(Assembler::Condition::kEqual, *L_done);
       // Overflow: bits were lost above bit (bits_local-1); saturate to umax_N.
+      SetFpsrQc();
       LoadUmax(a);
       as_.Jmp(*L_done);
 
@@ -964,6 +868,7 @@
       // sh >= bits_local: if a == 0 result is 0, else umax_N.
       as_.Testq(a, a);
       as_.Jcc(Assembler::Condition::kZero, *L_zero);
+      SetFpsrQc();
       LoadUmax(a);
       as_.Jmp(*L_done);
 
@@ -1119,6 +1024,7 @@
       // `sh` still holds the saved original a (sign-extended to int64), so
       // Sarq by 63 produces the width-independent sign broadcast.
       as_.Sarq(sh, int8_t{63});        // sh = sign broadcast (0 or -1).
+      SetFpsrQc();
       LoadIntMaxN(a);                  // a = INT_MAX_N.
       as_.Xorq(a, sh);                 // pos: INT_MAX_N; neg: INT_MIN_N sign-ext.
       as_.Jmp(*L_done);
@@ -1130,6 +1036,7 @@
       as_.Jcc(Assembler::Condition::kZero, *L_zero);
       as_.Movq(back, a);
       as_.Sarq(back, int8_t{63});       // back = sign broadcast (0 or -1).
+      SetFpsrQc();
       LoadIntMaxN(a);
       as_.Xorq(a, back);
       as_.Jmp(*L_done);
@@ -1436,6 +1343,7 @@
       as_.Cmpq(scratch, sh);           // scratch == original a ?
       as_.Jcc(Assembler::Condition::kEqual, *L_done);
       // Overflow: bits were lost above bit (bits_local-1); saturate to umax_N.
+      SetFpsrQc();
       LoadUmax(a);
       as_.Jmp(*L_done);
 
@@ -1443,6 +1351,7 @@
       // sh >= bits_local: if a == 0 result is 0, else umax_N.
       as_.Testq(a, a);
       as_.Jcc(Assembler::Condition::kZero, *L_zero);
+      SetFpsrQc();
       LoadUmax(a);
       as_.Jmp(*L_done);
 
@@ -1616,6 +1525,7 @@
       // `sh` still holds the saved original a (sign-extended to int64), so
       // Sarq by 63 produces the width-independent sign broadcast.
       as_.Sarq(sh, int8_t{63});        // sh = sign broadcast (0 or -1).
+      SetFpsrQc();
       LoadIntMaxN(a);                  // a = INT_MAX_N.
       as_.Xorq(a, sh);                 // pos: INT_MAX_N; neg: INT_MIN_N sign-ext.
       as_.Jmp(*L_done);
@@ -1627,6 +1537,7 @@
       as_.Jcc(Assembler::Condition::kZero, *L_zero);
       as_.Movq(scratch, a);
       as_.Sarq(scratch, int8_t{63});   // scratch = sign broadcast (0 or -1).
+      SetFpsrQc();
       LoadIntMaxN(a);
       as_.Xorq(a, scratch);
       as_.Jmp(*L_done);

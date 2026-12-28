@@ -16,9 +16,14 @@
 
 #include "translator.h"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <tuple>
 
 #include "berberis/assembler/machine_code.h"
@@ -35,6 +40,7 @@
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_library/runtime_library.h"
+#include "berberis/runtime_primitives/optimizer_thread.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
 namespace berberis {
@@ -102,6 +108,38 @@ size_t GetExecutableRegionSize(GuestAddr pc) {
   return exec_size;
 }
 
+// The registers that failed a tag check at an instruction, see
+// HeavyOptimizeParams::get_failed_tag_checks. Instructions that share a slot by
+// chance only miss an optimization.
+std::array<std::atomic<uint32_t>, 1 << 14> g_failed_tag_checks;
+
+std::atomic<uint32_t>* GetFailedTagChecksSlot(GuestAddr pc) {
+  return &g_failed_tag_checks[(pc >> 2) % g_failed_tag_checks.size()];
+}
+
+uint32_t GetFailedTagChecks(GuestAddr pc) {
+  return GetFailedTagChecksSlot(pc)->load(std::memory_order_relaxed);
+}
+
+bool HasRun(GuestAddr pc) {
+  return TranslationCache::GetInstance()->IsTranslated(pc);
+}
+
+// Has the regions with this check translated again, without it.
+void HandleFailedTagCheck(const ThreadState& state) {
+  auto is_tagged = [](uint64_t value) { return value >> kTagCheckShift != 0; };
+  uint32_t regs = is_tagged(state.cpu.sp) ? uint32_t{1} << 31 : 0;
+  for (size_t reg = 0; reg < std::size(state.cpu.x); reg++) {
+    regs |= is_tagged(state.cpu.x[reg]) ? uint32_t{1} << reg : 0;
+  }
+  if (regs == 0) {
+    regs = ~regs;  // A pre-index offset made the address negative.
+  }
+  const GuestAddr pc = state.cpu.insn_addr;
+  GetFailedTagChecksSlot(pc)->fetch_or(regs, std::memory_order_relaxed);
+  TranslationCache::GetInstance()->InvalidateGuestRange(pc, pc + 4);
+}
+
 }  // namespace
 
 void InitTranslatorArch() {
@@ -121,7 +159,9 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
     LiteTranslateParams params = LiteTranslateParams()) {
   MachineCode machine_code;
 
-  params.end_pc = pc + GetExecutableRegionSize(pc);
+  if (!params.code) {
+    params.end_pc = pc + GetExecutableRegionSize(pc);
+  }
   // enable direct dispatch
   // JIT is stable (16 breaks total, all register pressure). Enable direct
   // dispatch so regions chain directly through the translation cache instead
@@ -174,24 +214,29 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
   return {true, range_piece, size, kLiteTranslated};
 }
 
-// translation profiling counters
-static struct TranslationStats {
-  uint64_t total_translations = 0;
-  uint64_t jit_successes = 0;
-  uint64_t jit_failures = 0;  // fell back to interpreter
-  uint64_t total_jit_insns = 0;  // sum of region sizes (in ARM64 instructions)
-  uint64_t interpret_invocations = 0;
-} g_translation_stats;
+// Diagnostic-only global counters. The sampling ordinal is process-wide; unrelated
+// totals read for the same log line may be at slightly different points in time.
+// None of these atomics participate in region installation or tiering.
+struct TranslationStats {
+  std::atomic<uint64_t> total_translations{0};
+  std::atomic<uint64_t> jit_successes{0};
+  std::atomic<uint64_t> jit_failures{0};
+  std::atomic<uint64_t> total_jit_insns{0};
+  std::atomic<uint64_t> interpret_invocations{0};
+};
+static TranslationStats g_translation_stats;
 
-// Minimum guest-instruction count for a region to be worth gearing up to the
-// heavy optimizer. Below this, the optimizing tier's global passes (register
-// allocation, loop-invariant hoisting, flag folding) have too little scope to
-// recoup their higher per-instruction codegen overhead, so the heavy region
-// runs no faster — and on tiny flag-heavy regions, slower — than the lite tier's
-// tight single-pass output. Declining gear-up keeps the lite region, which is
-// always correct and never slower than lite. Tunable via BERBERIS_GEARUP_MIN_INSNS
-// for measurement sweeps.
-constexpr size_t kDefaultGearUpMinInsns = 20;
+// Regions with fewer guest instructions stay in the lite tier. There is no
+// such region by default: measured shape by shape (calls, getters, selects,
+// compare chains, loops, FP helpers), regions of a few instructions gain from
+// the heavy tier or run as fast, except for loops around one scalar FP
+// accumulator. BERBERIS_GEARUP_MIN_INSNS overrides it for measurement sweeps.
+constexpr size_t kDefaultGearUpMinInsns = 1;
+
+// Except with a single-precision fused multiply-add, which only the lite tier
+// computes exactly: do not take small helpers away from it. In a larger region
+// the heavy tier's speed has always been preferred.
+constexpr size_t kGearUpMinInsnsWithFmaSingle = 20;
 
 size_t GetGearUpMinInsns() {
   static const size_t value = []() -> size_t {
@@ -210,15 +255,34 @@ size_t GetGearUpMinInsns() {
 }
 
 // Optimizing (second-gear) translation install. The heavy optimizer translates
-// the region; if it bails on an instruction it does not yet handle, this returns
-// {false, ...} and the caller re-lite-translates the whole region.
-std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndInstallRegion(
-    GuestAddr pc) {
+// the region; if it bails on an instruction it does not yet handle, or declines
+// a region under the gear-up minimum, this returns {false, ...} and the caller
+// re-lite-translates the whole region without self-profiling, so the region
+// settles on the lite tier instead of re-attempting gear-up every threshold.
+// The region is read from the code_size bytes at code, if given.
+std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndInstallRegionWithProfile(
+    GuestAddr pc,
+    const void* code,
+    size_t code_size,
+    const IndirectCallProfile* indirect_call_profile,
+    GuestAddr return_hint = 0) {
   MachineCode machine_code;
   bool has_in_region_backedge = false;
-  auto [stop_pc, success, number_of_instructions] = HeavyOptimizeRegion(
-      pc, &machine_code, {.end_pc = pc + GetExecutableRegionSize(pc)}, &has_in_region_backedge);
-  size_t size = stop_pc - pc;
+  auto [stop_pc, success, number_of_instructions] =
+      HeavyOptimizeRegion(pc,
+                          &machine_code,
+                          {.end_pc = pc + (code ? std::min(code_size, OptimizerThread::kMaxCodeSize)
+                                                : GetExecutableRegionSize(pc)),
+                           .code = code,
+                           .get_failed_tag_checks = GetFailedTagChecks,
+                           .min_number_of_instructions = GetGearUpMinInsns(),
+                           .min_number_of_instructions_with_fma_single = kGearUpMinInsnsWithFmaSingle,
+                           .skip_bailed_without_backedge = true,
+                           .indirect_call_profile = indirect_call_profile,
+                           .return_hint = return_hint,
+                           .has_run = HasRun,
+                           .snapshot_size = code ? code_size : 0},
+                          &has_in_region_backedge);
   // When the heavy frontend bails partway through, the prefix it did translate is
   // still a valid region ending in an exit to the bailing PC. Install that prefix
   // ONLY when it captured an in-region loop back-edge — i.e. the hot loop is
@@ -228,38 +292,29 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
   // it is the heavy tier's biggest win. Without a captured back-edge, a partial
   // prefix would just fragment a still-incomplete loop into extra region
   // boundaries (slower than the single lite region) — so discard and re-lite.
-  if (!success) {
-    if (has_in_region_backedge && size > 0) {
-      // region digitalis
-      HostCodePiece heavy_piece = InstallTranslated(&machine_code, pc, size, "heavy");
-      if (heavy_piece.code == kNullHostCodeAddr) {
-        return {false, {}, 0, {}};
-      }
-      return {true, heavy_piece, size, kHeavyOptimized};
-      // endregion
-    }
+  if (!success && !has_in_region_backedge) {
     return {false, {}, 0, {}};
   }
-  // Decline gear-up for fully-translated regions too small for the heavy
-  // optimizer to help. The size threshold (not the back-edge signal) governs the
-  // full-success path on purpose: a small loop the heavy tier translates in full
-  // is not automatically a win — e.g. a tight data-dependent CSEL loop is *slower*
-  // heavy than lite, so keep it lite. The back-edge signal only rescues a region
-  // that BAILED (above): there the alternative is re-liting and losing an
-  // already-captured in-region loop. The caller re-lite-translates a declined
-  // gear-up without self-profiling, so the region settles on the lite tier
-  // permanently instead of re-attempting gear-up every threshold.
-  if (number_of_instructions < GetGearUpMinInsns()) {
-    return {false, {}, 0, {}};
-  }
+  size_t size = stop_pc - pc;
   // region digitalis
-  HostCodePiece heavy_piece2 = InstallTranslated(&machine_code, pc, size, "heavy");
-  if (heavy_piece2.code == kNullHostCodeAddr) {
+  HostCodePiece heavy_piece = InstallTranslated(&machine_code, pc, size, "heavy");
+  if (heavy_piece.code == kNullHostCodeAddr) {
     return {false, {}, 0, {}};
   }
-  return {true, heavy_piece2, size, kHeavyOptimized};
+  return {true, heavy_piece, size, kHeavyOptimized};
   // endregion
 }
+
+std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndInstallRegion(
+    GuestAddr pc, const void* code = nullptr, size_t code_size = 0) {
+  return HeavyOptimizeAndInstallRegionWithProfile(pc, code, code_size, nullptr);
+}
+
+template <TranslationGear kGear>
+void TranslateLockedRegion(GuestAddr pc,
+                           GuestCodeEntry* entry,
+                           const void* code = nullptr,
+                           size_t code_size = 0);
 
 template <TranslationGear kGear = TranslationGear::kFirst>
 void TranslateRegion(GuestAddr pc) {
@@ -282,10 +337,19 @@ void TranslateRegion(GuestAddr pc) {
     cache->SetTranslatedAndUnlock(pc, entry, first_insn_size, kSpecialHandler, {kEntryNoExec, 0});
     return;
   }
+  TranslateLockedRegion<kGear>(pc, entry);
+}
 
+template <TranslationGear kGear>
+void TranslateLockedRegion(GuestAddr pc,
+                           GuestCodeEntry* entry,
+                           const void* code,
+                           size_t code_size) {
+  TranslationCache* cache = TranslationCache::GetInstance();
+  constexpr size_t kInsnSize = 4;
   bool success = false;
   HostCodePiece host_code_piece{kEntryInterpret, 0};
-  size_t size = first_insn_size;
+  size_t size = kInsnSize;
   GuestCodeEntry::Kind kind = kInterpreted;
 
   if (g_translation_mode == TranslationMode::kInterpretOnly) {
@@ -298,12 +362,20 @@ void TranslateRegion(GuestAddr pc) {
     // Hot region gearing up: try the optimizing tier; if the heavy frontend
     // bails on an instruction it does not yet handle, re-lite so the hot region
     // stays JIT-compiled; only then interpret.
-    std::tie(success, host_code_piece, size, kind) = HeavyOptimizeAndInstallRegion(pc);
+    std::tie(success, host_code_piece, size, kind) =
+        HeavyOptimizeAndInstallRegionWithProfile(
+            pc, code, code_size, entry->indirect_call_profile, entry->return_hint);
     if (!success) {
       // The region is hot and settles on the lite tier for good (no
       // self-profiling), so let a loop back to its start run in-region.
       LiteTranslateParams params;
       params.allow_in_region_loops = true;
+      params.indirect_call_profile = entry->indirect_call_profile;
+      params.return_hint = entry->return_hint;
+      if (code) {
+        params.code = code;
+        params.end_pc = pc + std::min(code_size, OptimizerThread::kMaxCodeSize);
+      }
       std::tie(success, host_code_piece, size, kind) =
           TryLiteTranslateAndInstallRegion(pc, params);
     }
@@ -316,57 +388,98 @@ void TranslateRegion(GuestAddr pc) {
     if (g_translation_mode == TranslationMode::kTwoGear) {
       params.enable_self_profiling = true;
       params.counter_location = &entry->invocation_counter;
+      params.indirect_call_profile_out = &entry->indirect_call_profile;
+      params.counter_threshold = config::kGearCheckPeriod;
     }
     std::tie(success, host_code_piece, size, kind) = TryLiteTranslateAndInstallRegion(pc, params);
   }
 
   if (!success) {
     host_code_piece = {kEntryInterpret, 0};
-    size = first_insn_size;
+    size = kInsnSize;
     kind = kInterpreted;
   }
   cache->SetTranslatedAndUnlock(pc, entry, size, kind, host_code_piece);
 
-  // profiling
-  if (success) {
-    g_translation_stats.jit_successes++;
-    g_translation_stats.total_jit_insns += size / 4;
-  } else {
-    g_translation_stats.jit_failures++;
-  }
-  g_translation_stats.total_translations++;
-  // Log first 20, then every 100th translation
-  if (g_translation_stats.total_translations <= 20 || g_translation_stats.total_translations % 100 == 0) {
-    TRACE_AND_ALOGD("berberis: trans#%lu pc=0x%lx size=%lu %s jit=%lu interp=%lu avg=%lu",
-                    (unsigned long)g_translation_stats.total_translations,
-                    (unsigned long)pc,
-                    (unsigned long)(success ? size / 4 : 0),
-                    kind == kHeavyOptimized ? "HEAVY" : (success ? "JIT" : "INTERP"),
-                    (unsigned long)g_translation_stats.jit_successes,
-                    (unsigned long)g_translation_stats.jit_failures,
-                    g_translation_stats.jit_successes > 0
-                        ? (unsigned long)(g_translation_stats.total_jit_insns / g_translation_stats.jit_successes)
-                        : 0UL);
+  if (RuntimeDiagnosticsEnabled()) {
+    if (success) {
+      g_translation_stats.jit_successes.fetch_add(1, std::memory_order_relaxed);
+      g_translation_stats.total_jit_insns.fetch_add(size / 4, std::memory_order_relaxed);
+    } else {
+      g_translation_stats.jit_failures.fetch_add(1, std::memory_order_relaxed);
+    }
+    const uint64_t n =
+        g_translation_stats.total_translations.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (std::has_single_bit(n)) {
+      const auto jit = g_translation_stats.jit_successes.load(std::memory_order_relaxed);
+      const auto interp = g_translation_stats.jit_failures.load(std::memory_order_relaxed);
+      const auto insns = g_translation_stats.total_jit_insns.load(std::memory_order_relaxed);
+      TRACE_AND_ALOGD("berberis: trans#%lu pc=0x%lx size=%lu %s jit=%lu interp=%lu avg=%lu",
+                      (unsigned long)n,
+                      (unsigned long)pc,
+                      (unsigned long)(success ? size / 4 : 0),
+                      kind == kHeavyOptimized ? "HEAVY" : (success ? "JIT" : "INTERP"),
+                      (unsigned long)jit,
+                      (unsigned long)interp,
+                      (unsigned long)(jit ? insns / jit : 0));
+    }
   }
 }
+
+// Arm raises an alignment fault for a branch to an address that is not a
+// multiple of 4. The dispatch between regions does not look at these bits (see
+// TranslationCache::GetHostCodePtr) and goes to the instruction the address
+// points into. Do the same wherever such an address may arrive here.
+GuestAddr GetInsnPc(GuestAddr pc) {
+  return pc & ~GuestAddr{3};
+}
+
+constexpr OptimizerThread::Callbacks kOptimizerCallbacks{
+    .get_code_size = [](GuestAddr pc) -> size_t {
+      auto [is_exec, size] = GuestMapShadow::GetInstance()->GetExecutableRegionSize(
+          pc, OptimizerThread::kMaxSnapshotSize);
+      return is_exec ? size : 0;
+    },
+    .optimize =
+        [](const OptimizerThread::Region& region) {
+          TranslateLockedRegion<TranslationGear::kSecond>(
+              region.pc, region.entry, region.code, region.code_size);
+        },
+};
 
 // ATTENTION: This symbol gets called directly, without PLT. To keep text
 // sharable we should prevent preemption of this symbol, so do not export it!
 extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleNotTranslated(
     ThreadState* state) {
-  TranslateRegion(state->cpu.insn_addr);
+  TranslateRegion(GetInsnPc(state->cpu.insn_addr));
 }
 
 extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleInterpret(
     ThreadState* state) {
-  // interpreter invocation counter with syscall diagnostics
-  g_translation_stats.interpret_invocations++;
-  bool should_log = g_translation_stats.interpret_invocations <= 25 ||
-                    g_translation_stats.interpret_invocations % 5000000 == 0;
-  uint64_t pre_x0 = state->cpu.x[0];
-  if (should_log) {
+  // Only the first 25 interpreter entries are sampled (including failed-tag
+  // entries). The counter saturates: after warmup, even opt-in runs only load it.
+  uint64_t sample = 0;
+  if (RuntimeDiagnosticsEnabled()) {
+    auto& count = g_translation_stats.interpret_invocations;
+    auto n = count.load(std::memory_order_relaxed);
+    while (n < 25) {
+      if (count.compare_exchange_weak(n, n + 1, std::memory_order_relaxed)) {
+        sample = n + 1;
+        break;
+      }
+    }
+  }
+  const bool is_failed_tag_check = state->cpu.insn_addr & kTagCheckFailed;
+  state->cpu.insn_addr = GetInsnPc(state->cpu.insn_addr);
+  if (is_failed_tag_check) {
+    HandleFailedTagCheck(*state);
+    return;
+  }
+  uint64_t pre_x0 = 0;
+  if (sample) {
+    pre_x0 = state->cpu.x[0];
     TRACE_AND_ALOGD("berberis: interp #%lu pc=0x%lx x8=%lu x0=0x%lx x1=0x%lx x2=0x%lx",
-                    (unsigned long)g_translation_stats.interpret_invocations,
+                    (unsigned long)sample,
                     (unsigned long)state->cpu.insn_addr,
                     (unsigned long)state->cpu.x[8],
                     (unsigned long)state->cpu.x[0],
@@ -375,7 +488,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleI
   }
   InterpretBatch(state, 500, TranslationCache::GetInstance());
   // post-SVC diagnostics
-  if (should_log && state->cpu.x[0] != pre_x0) {
+  if (sample && state->cpu.x[0] != pre_x0) {
     TRACE_AND_ALOGD("berberis: post-interp x0=0x%lx (was 0x%lx) pc=0x%lx",
                     (unsigned long)state->cpu.x[0],
                     (unsigned long)pre_x0,
@@ -387,21 +500,23 @@ extern "C" __attribute__((used, __visibility__("hidden"))) const void* berberis_
     ThreadState* state) {
   CHECK(state);
   // dispatch watchdog for hang diagnosis
-  static thread_local uint64_t dispatch_count = 0;
-  dispatch_count++;
-  if (dispatch_count % 10000 == 0) {
-    TRACE_AND_ALOGD("berberis: dispatch#%lu pc=0x%lx x0=0x%lx x29=0x%lx x30=0x%lx sp=0x%lx",
-                    (unsigned long)dispatch_count,
-                    (unsigned long)state->cpu.insn_addr,
-                    (unsigned long)state->cpu.x[0],
-                    (unsigned long)state->cpu.x[29],
-                    (unsigned long)state->cpu.x[30],
-                    (unsigned long)state->cpu.x[1]);  // x1 for context
+  if (RuntimeDiagnosticsEnabled()) {
+    static thread_local uint64_t dispatch_count = 0;
+    dispatch_count++;
+    if (dispatch_count % 10000 == 0) {
+      TRACE_AND_ALOGD("berberis: dispatch#%lu pc=0x%lx x0=0x%lx x29=0x%lx x30=0x%lx x1=0x%lx",
+                      (unsigned long)dispatch_count,
+                      (unsigned long)state->cpu.insn_addr,
+                      (unsigned long)state->cpu.x[0],
+                      (unsigned long)state->cpu.x[29],
+                      (unsigned long)state->cpu.x[30],
+                      (unsigned long)state->cpu.x[1]);  // x1 for context
+    }
   }
   if (ArePendingSignalsPresent(*state)) {
     return AsHostCode(kEntryExitGeneratedCode);
   }
-  return AsHostCode(TranslationCache::GetInstance()->GetHostCodePtr(state->cpu.insn_addr)->load());
+  return AsHostCode(TranslationCache::GetInstance()->PeekHostCode(state->cpu.insn_addr));
 }
 
 extern "C" __attribute__((used, __visibility__("hidden"))) void
@@ -409,7 +524,14 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
   // Only reachable in two-gear mode: the hotness counter is only emitted when
   // self-profiling is enabled, which the default (single-gear) mode never does.
   CHECK(g_translation_mode == TranslationMode::kTwoGear);
-  TranslateRegion<TranslationGear::kSecond>(state->cpu.insn_addr);
+  const GuestAddr pc = GetInsnPc(state->cpu.insn_addr);
+  if (!TranslationCache::GetInstance()->IsGearUpDue(pc, state->cpu.x[30])) {
+    return;
+  }
+  if (!IsOptimizerThreadEnabled() ||
+      !OptimizerThread::GetInstance()->Add(pc, kOptimizerCallbacks)) {
+    TranslateRegion<TranslationGear::kSecond>(pc);
+  }
 }
 
 }  // namespace berberis

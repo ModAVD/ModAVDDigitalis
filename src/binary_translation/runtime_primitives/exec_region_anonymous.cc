@@ -21,6 +21,7 @@
 // region digitalis
 #include <cerrno>
 #include <cstring>
+#include <mutex>
 // endregion
 
 #include "berberis/base/fd.h"
@@ -54,23 +55,46 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
   size = AlignUpPageSize(size);
 
   // region digitalis
+#if defined(__x86_64__)
+  // The code window does not take a range back. If an attempt fails, the next one gets its range:
+  // as long as the host is short of something, each new piece of code may make an attempt.
+  // Nobody holds this mutex when the guest forks, see CodePool::LockForFork.
+  static std::mutex mutex;
+  static void* range = nullptr;
+  static size_t range_size = 0;
+  std::lock_guard<std::mutex> lock(mutex);
+#endif
+  // endregion
+
+  // region digitalis
   // Reserve before creating a memfd, so an exhausted code window fails without
   // file-descriptor or mapping syscalls on every subsequent translation.
   void* reserved = nullptr;
 #if defined(__x86_64__)
   if (GetExecutableMmapFlags() == kMmapBerberisCode32Bit) {
-    reserved =
-        MmapImpl({.size = size, .prot = PROT_NONE, .berberis_flags = kMmapBerberisCode32Bit});
-    if (reserved == MAP_FAILED) {
-      if (fatal) {
-        FATAL("Unable to reserve executable code region: %s", strerror(errno));
+    if (range_size != size) {
+      reserved =
+          MmapImpl({.size = size, .prot = PROT_NONE, .berberis_flags = kMmapBerberisCode32Bit});
+      if (reserved == MAP_FAILED) {
+        if (fatal) {
+          FATAL("Unable to reserve executable code region: %s", strerror(errno));
+        }
+        return ExecRegion{};
       }
-      return ExecRegion{};
+      range = reserved;
+      range_size = size;
     }
+    reserved = range;
   }
 #endif
   // endregion
-  auto fd = CreateMemfdOrDie("exec");
+  // region digitalis
+  // auto fd = CreateMemfdOrDie("exec");
+  auto fd = fatal ? CreateMemfdOrDie("exec") : CreateMemfd("exec");
+  if (fd < 0) {
+    return ExecRegion{};
+  }
+  // endregion
   // region digitalis - tag as host-owned so a concurrent guest fd sweep can't
   // close the fd between here and the maps below; see fd.h.
   TagHostOwnedFdUnsafe(fd);
@@ -109,6 +133,9 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
       return ExecRegion{};
     }
     CloseHostOwnedFdUnsafe(fd);
+#if defined(__x86_64__)
+    range_size = 0;
+#endif
     return ExecRegion{static_cast<uint8_t*>(exec), static_cast<uint8_t*>(write), size};
   }
   // endregion
@@ -124,6 +151,9 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
   // region digitalis - close with the tag so the fdsan slot is left clean.
   // CloseUnsafe(fd);
   CloseHostOwnedFdUnsafe(fd);
+#if defined(__x86_64__)
+  range_size = 0;
+#endif
   // endregion
   return result;
 }

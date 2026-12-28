@@ -334,6 +334,8 @@ class TextAssembler {
       return "host_platform::kHasLZCNT";
     } else if constexpr (std::is_same_v<CPUIDRestriction, device_arch_info::HasPOPCNT>) {
       return "host_platform::kHasPOPCNT";
+    } else if constexpr (std::is_same_v<CPUIDRestriction, device_arch_info::HasSHA>) {
+      return "host_platform::kHasSHA";
     } else if constexpr (std::is_same_v<CPUIDRestriction, device_arch_info::HasSSE3>) {
       return "host_platform::kHasSSE3";
     } else if constexpr (std::is_same_v<CPUIDRestriction, device_arch_info::HasSSSE3>) {
@@ -414,6 +416,8 @@ class TextAssembler {
   void SetRequiredFeatureLZCNT() {}
 
   void SetRequiredFeaturePOPCNT() {}
+
+  void SetRequiredFeatureSHA() {}
 
   void SetRequiredFeatureSSE3() {}
 

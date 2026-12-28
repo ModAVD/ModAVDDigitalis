@@ -17,6 +17,7 @@
 #include "gtest/gtest.h"
 
 #include <bit>
+#include <cerrno>
 #include <cstdint>
 
 #if defined(__i386__)
@@ -45,6 +46,11 @@ uint32_t g_arg;
 ThreadState g_state{};
 uint32_t g_insn;
 uint32_t g_ret_insn;
+#if defined(__x86_64__)
+// Ensure instrument_data has a nonzero low byte, making an over-wide
+// residence store visible. The pointer is opaque and never dereferenced.
+alignas(256) uint8_t g_instrumentation_dummy[2];
+#endif
 
 void TestTrampoline(void* arg, ThreadState* state) {
   g_called = true;
@@ -72,6 +78,250 @@ TEST(CodeGenLib, GenTrampolineAdaptor) {
   ASSERT_EQ(g_state.cpu.insn_addr, ToGuestAddr(&g_ret_insn));
 }
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+void CheckDirectVoidArgs(void* a, int32_t b, uint64_t c, uint32_t d, void* e, int32_t f) {
+  EXPECT_EQ(&g_arg, a);
+  EXPECT_EQ(-17, b);
+  EXPECT_EQ(0x1234'5678'9abc'def0ULL, c);
+  EXPECT_EQ(0xffff'ff11u, d);
+  EXPECT_EQ(&g_insn, e);
+  EXPECT_EQ(-257, f);
+  EXPECT_EQ(ToGuestAddr(&g_insn), g_state.cpu.insn_addr);
+  EXPECT_EQ(kOutsideGeneratedCode, g_state.residence);
+  EXPECT_EQ(g_state.instrument_data, &g_instrumentation_dummy[1]);
+  g_called = true;
+}
+
+TEST(CodeGenLib, GenDirectVoidTrampolineAdaptor) {
+  MachineCode machine_code;
+  GenDirectVoidTrampolineAdaptor(&machine_code,
+                                  ToGuestAddr(&g_insn),
+                                  AsHostCode(CheckDirectVoidArgs),
+                                  "CheckDirectVoidArgs",
+                                  DirectVoidCallSpec{6, 0b010101});
+  ScopedExecRegion exec(&machine_code);
+  g_called = false;
+  g_state.cpu.insn_addr = 0;
+  g_state.cpu.x[0] = ToGuestAddr(&g_arg);
+  g_state.cpu.x[1] = 0xdead'beef'ffff'ffefULL;
+  g_state.cpu.x[2] = 0x1234'5678'9abc'def0ULL;
+  g_state.cpu.x[3] = 0xcafe'cafe'ffff'ff11ULL;
+  g_state.cpu.x[4] = ToGuestAddr(&g_insn);
+  g_state.cpu.x[5] = 0xfeed'face'ffff'feffULL;
+  SetLinkRegister(g_state.cpu, ToGuestAddr(&g_ret_insn));
+  void* saved_data = g_state.instrument_data;
+  g_state.instrument_data = &g_instrumentation_dummy[1];
+  TestingRunGeneratedCode(&g_state, exec.get(), ToGuestAddr(&g_ret_insn));
+  EXPECT_EQ(g_state.instrument_data, &g_instrumentation_dummy[1]);
+  g_state.instrument_data = saved_data;
+  EXPECT_TRUE(g_called);
+  EXPECT_EQ(ToGuestAddr(&g_ret_insn), g_state.cpu.insn_addr);
+  EXPECT_EQ(ToGuestAddr(&g_arg), g_state.cpu.x[0]);
+  EXPECT_EQ(0xdead'beef'ffff'ffefULL, g_state.cpu.x[1]);
+}
+
+void CheckDirectVoidStack7(void* a, int32_t b, uint64_t c, uint32_t d, void* e, uint32_t f,
+                           int32_t g) {
+  CheckDirectVoidArgs(a, b, c, d, e, static_cast<int32_t>(f));
+  EXPECT_EQ(INT32_MIN, g);
+  EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) & 15u);
+}
+
+void CheckDirectVoidStack8(void* a, int32_t b, uint64_t c, uint32_t d, void* e, int32_t f,
+                           uint32_t g, uint64_t h) {
+  CheckDirectVoidArgs(a, b, c, d, e, f);
+  EXPECT_EQ(0x8000'0000u, g);
+  EXPECT_EQ(0x1234'5678'cafe'beefULL, h);
+  EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) & 15u);
+}
+
+TEST(CodeGenLib, DirectVoidStackArgumentsSevenAndEight) {
+  const HostCode targets[] = {AsHostCode(CheckDirectVoidStack7), AsHostCode(CheckDirectVoidStack8)};
+  const DirectVoidCallSpec specs[] = {{7, 0b00010101}, {8, 0b10010101}};
+  for (unsigned i = 0; i < 2; ++i) {
+    MachineCode machine_code;
+    GenDirectVoidTrampolineAdaptor(&machine_code, ToGuestAddr(&g_insn), targets[i],
+                                    "CheckDirectVoidStack", specs[i]);
+    ScopedExecRegion exec(&machine_code);
+    g_called = false;
+    g_state.cpu.insn_addr = 0;
+    g_state.cpu.x[0] = ToGuestAddr(&g_arg);
+    g_state.cpu.x[1] = 0xdead'beef'ffff'ffefULL;
+    g_state.cpu.x[2] = 0x1234'5678'9abc'def0ULL;
+    g_state.cpu.x[3] = 0xcafe'cafe'ffff'ff11ULL;
+    g_state.cpu.x[4] = ToGuestAddr(&g_insn);
+    g_state.cpu.x[5] = 0xfeed'face'ffff'feffULL;
+    g_state.cpu.x[6] = 0xa5a5'face'8000'0000ULL;
+    g_state.cpu.x[7] = 0x1234'5678'cafe'beefULL;
+    SetLinkRegister(g_state.cpu, ToGuestAddr(&g_ret_insn));
+    void* saved_data = g_state.instrument_data;
+    g_state.instrument_data = &g_instrumentation_dummy[1];
+    TestingRunGeneratedCode(&g_state, exec.get(), ToGuestAddr(&g_ret_insn));
+    EXPECT_EQ(g_state.instrument_data, &g_instrumentation_dummy[1]);
+    g_state.instrument_data = saved_data;
+    EXPECT_TRUE(g_called);
+    EXPECT_EQ(ToGuestAddr(&g_ret_insn), g_state.cpu.insn_addr);
+    EXPECT_EQ(0xa5a5'face'8000'0000ULL, g_state.cpu.x[6]);
+    EXPECT_EQ(0x1234'5678'cafe'beefULL, g_state.cpu.x[7]);
+  }
+}
+
+// Two ordinary Vulkan-shaped result calls, including the last two SysV
+// stack slots. Raw 64-bit witnesses deliberately dirty the high return bits.
+uint64_t DirectReturn32FenceWitness(void* a, uint32_t n, const void* p,
+                                   uint32_t wait_all, uint64_t timeout) {
+  EXPECT_EQ(&g_arg, a);
+  EXPECT_EQ(0xfffffff1U, n);
+  EXPECT_EQ(&g_insn, p);
+  EXPECT_EQ(1U, wait_all);
+  EXPECT_EQ(0x1234'5678'9abc'def0ULL, timeout);
+  EXPECT_EQ(kOutsideGeneratedCode, g_state.residence);
+  EXPECT_EQ(ToGuestAddr(&g_insn), g_state.cpu.insn_addr);
+  errno = EDOM;
+  g_called = true;
+  return 0xdecafbad'fffffff9ULL;
+}
+
+uint64_t DirectReturn32QueryWitness(void* a, void* p, uint32_t first, uint32_t count,
+                                   uint64_t size, void* data, uint64_t stride, int32_t flags) {
+  EXPECT_EQ(&g_arg, a);
+  EXPECT_EQ(&g_insn, p);
+  EXPECT_EQ(0xfffffff1U, first);
+  EXPECT_EQ(1U, count);
+  EXPECT_EQ(0x1234'5678'9abc'def0ULL, size);
+  EXPECT_EQ(&g_ret_insn, data);
+  EXPECT_EQ(0x1'0000'0057ULL, stride);
+  EXPECT_EQ(-7, flags);
+  EXPECT_EQ(kOutsideGeneratedCode, g_state.residence);
+  EXPECT_EQ(ToGuestAddr(&g_insn), g_state.cpu.insn_addr);
+  errno = EDOM;
+  g_called = true;
+  return 0xdeadbeef'80000000ULL;
+}
+
+TEST(CodeGenLib, GenDirectReturn32VulkanShapes) {
+  struct Case {
+    HostCode callee;
+    DirectReturn32CallSpec spec;
+    uint64_t args[8];
+    uint64_t expected;
+  };
+  const Case cases[] = {
+      {AsHostCode(DirectReturn32FenceWitness), {5, 0x15},
+       {ToGuestAddr(&g_arg), 0xdeadbeef'fffffff1ULL, ToGuestAddr(&g_insn),
+        0xbeefbeef'00000001ULL, 0x12345678'9abcdef0ULL, 0x55, 0x66, 0x77},
+       0xfffffff9ULL},
+      {AsHostCode(DirectReturn32QueryWitness), {8, 0x73},
+       {ToGuestAddr(&g_arg), ToGuestAddr(&g_insn), 0xdeadbeef'fffffff1ULL,
+        0xbeefbeef'00000001ULL, 0x12345678'9abcdef0ULL, ToGuestAddr(&g_ret_insn),
+        0x1'0000'0057ULL, 0xfeedface'fffffff9ULL}, 0x80000000ULL},
+  };
+  for (const auto& c : cases) {
+    MachineCode mc;
+    GenDirectReturn32TrampolineAdaptor(
+        &mc, ToGuestAddr(&g_insn), c.callee, "direct_return32_witness", c.spec);
+    ScopedExecRegion exec(&mc);
+    g_called = false;
+    g_state.cpu.insn_addr = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+      g_state.cpu.x[i] = c.args[i];
+    }
+    SetLinkRegister(g_state.cpu, ToGuestAddr(&g_ret_insn));
+    errno = ECHILD;
+    TestingRunGeneratedCode(&g_state, exec.get(), ToGuestAddr(&g_ret_insn));
+    int observed_errno = errno;
+    EXPECT_TRUE(g_called);
+    EXPECT_EQ(EDOM, observed_errno);
+    EXPECT_EQ(c.expected, g_state.cpu.x[0]);
+    for (unsigned i = 1; i < 8; ++i) {
+      EXPECT_EQ(c.args[i], g_state.cpu.x[i]);
+    }
+    EXPECT_EQ(ToGuestAddr(&g_ret_insn), g_state.cpu.insn_addr);
+    EXPECT_EQ(ToGuestAddr(&g_ret_insn), GetLinkRegister(g_state.cpu));
+  }
+}
+
+// Raw ABI witness intentionally puts unrelated bits above the int result.
+// The direct memcmp adaptor must materialize only its low 32 bits in x0.
+uint64_t DirectMemcmpWitness(const void* a, const void* b, size_t n) {
+  EXPECT_EQ(&g_arg, a);
+  EXPECT_EQ(&g_insn, b);
+  EXPECT_EQ(0x100000057ULL, n);
+  EXPECT_EQ(kOutsideGeneratedCode, g_state.residence);
+  EXPECT_EQ(ToGuestAddr(&g_insn), g_state.cpu.insn_addr);
+  g_called = true;
+  errno = EDOM;
+  return 0xdecafbad'fffffff9ULL;
+}
+
+void* DirectMemchrWitness(const void* a, int value, size_t n) {
+  EXPECT_EQ(&g_arg, a);
+  EXPECT_EQ(-17, value);
+  EXPECT_EQ(0x100000057ULL, n);
+  EXPECT_EQ(kOutsideGeneratedCode, g_state.residence);
+  EXPECT_EQ(ToGuestAddr(&g_insn), g_state.cpu.insn_addr);
+  g_called = true;
+  errno = EDOM;
+  return &g_ret_insn;
+}
+
+size_t DirectStrlenWitness(const char* a) {
+  EXPECT_EQ(ToGuestAddr(&g_arg), ToGuestAddr(a));
+  EXPECT_EQ(kOutsideGeneratedCode, g_state.residence);
+  EXPECT_EQ(ToGuestAddr(&g_insn), g_state.cpu.insn_addr);
+  g_called = true;
+  errno = EDOM;
+  return 0x100000057ULL;
+}
+
+TEST(CodeGenLib, GenDirectLibcTrampolineAdaptorExactWidthAndReturn) {
+  struct Case {
+    DirectLibcCallKind kind;
+    HostCode callee;
+    uint64_t arg1;
+    uint64_t expected;
+  };
+  const Case cases[] = {
+      {DirectLibcCallKind::kMemcmp,
+       AsHostCode(DirectMemcmpWitness),
+       ToGuestAddr(&g_insn),
+       0xfffffff9ULL},
+      {DirectLibcCallKind::kMemchr,
+       AsHostCode(DirectMemchrWitness),
+       0xdeadbeef'ffffffefULL,
+       ToGuestAddr(&g_ret_insn)},
+      {DirectLibcCallKind::kStrlen,
+       AsHostCode(DirectStrlenWitness),
+       0x12345678'9abcdef0ULL,
+       0x100000057ULL},
+  };
+  for (const auto& c : cases) {
+    MachineCode mc;
+    GenDirectLibcTrampolineAdaptor(
+        &mc, ToGuestAddr(&g_insn), c.callee, "direct_libc_witness", c.kind);
+    ScopedExecRegion exec(&mc);
+    g_called = false;
+    g_state.cpu.insn_addr = 0;
+    g_state.cpu.x[0] = ToGuestAddr(&g_arg);
+    g_state.cpu.x[1] = c.arg1;
+    g_state.cpu.x[2] = 0x100000057ULL;
+    g_state.cpu.x[3] = 0xfeedface'abcdef12ULL;
+    SetLinkRegister(g_state.cpu, ToGuestAddr(&g_ret_insn));
+    errno = ECHILD;
+    TestingRunGeneratedCode(&g_state, exec.get(), ToGuestAddr(&g_ret_insn));
+    int observed_errno = errno;
+    EXPECT_TRUE(g_called);
+    EXPECT_EQ(EDOM, observed_errno);
+    EXPECT_EQ(c.expected, g_state.cpu.x[0]);
+    EXPECT_EQ(c.arg1, g_state.cpu.x[1]);
+    EXPECT_EQ(0x100000057ULL, g_state.cpu.x[2]);
+    EXPECT_EQ(0xfeedface'abcdef12ULL, g_state.cpu.x[3]);
+    EXPECT_EQ(ToGuestAddr(&g_ret_insn), g_state.cpu.insn_addr);
+    EXPECT_EQ(ToGuestAddr(&g_ret_insn), GetLinkRegister(g_state.cpu));
+  }
+}
+#endif
+
 #if defined(__i386__)
 
 void GenMoveResidenceToReg(MachineCode* machine_code) {
@@ -91,7 +341,7 @@ uint32_t GetResidenceReg(const ThreadState& state) {
 void GenMoveResidenceToReg(MachineCode* machine_code) {
   x86_64::Assembler as(machine_code);
   // Perform x0 = ThreadState::residence.
-  as.Movq(as.rdx, {.base = as.rbp, .disp = offsetof(ThreadState, residence)});
+  as.Movzxbq(as.rdx, {.base = as.rbp, .disp = offsetof(ThreadState, residence)});
   as.Movq({.base = as.rbp, .disp = offsetof(ThreadState, cpu.x[0])}, as.rdx);
   as.Jmp(kEntryExitGeneratedCode);
 }
@@ -104,6 +354,9 @@ uint64_t GetResidenceReg(const ThreadState& state) {
 
 void CheckResidenceTrampoline(void*, ThreadState* state) {
   EXPECT_EQ(state->residence, kOutsideGeneratedCode);
+#if defined(__x86_64__)
+  EXPECT_EQ(state->instrument_data, &g_instrumentation_dummy[1]);
+#endif
 }
 
 void AddToTranslationCache(GuestAddr guest_addr, HostCodePiece host_code_piece) {
@@ -134,8 +387,16 @@ TEST(CodeGenLib, GenTrampolineAdaptorResidence) {
   g_state.cpu.insn_addr = 0;
   SetLinkRegister(g_state.cpu, ToGuestAddr(&g_ret_insn));
   EXPECT_EQ(g_state.residence, kOutsideGeneratedCode);
+#if defined(__x86_64__)
+  void* saved_data = g_state.instrument_data;
+  g_state.instrument_data = &g_instrumentation_dummy[1];
+#endif
 
   berberis_RunGeneratedCode(&g_state, trampoline_exec.get());
+#if defined(__x86_64__)
+  EXPECT_EQ(g_state.instrument_data, &g_instrumentation_dummy[1]);
+  g_state.instrument_data = saved_data;
+#endif
 
   EXPECT_EQ(g_state.residence, kOutsideGeneratedCode);
   EXPECT_EQ(g_state.cpu.insn_addr, ToGuestAddr(&g_ret_insn));

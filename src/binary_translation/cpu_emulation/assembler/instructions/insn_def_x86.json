@@ -401,6 +401,7 @@
         "Pminuw": { "feature": "SSE4_1", "opcodes": [ "66", "0F", "38", "3A" ] },
         "Pmuldq": { "feature": "SSE4_1", "opcodes": [ "66", "0F", "38", "28" ] },
         "Pmulhrsw": { "feature": "SSSE3", "opcodes": [ "66", "0F", "38", "0B" ] },
+        "Pmulhuw": { "opcodes": [ "66", "0F", "E4" ] },
         "Pmulhw": { "opcodes": [ "66", "0F", "E5" ] },
         "Pmulld": { "feature": "SSE4_1", "opcodes": [ "66", "0F", "38", "40" ] },
         "Pmullw": { "opcodes": [ "66", "0F", "D5" ] },
@@ -433,6 +434,9 @@
         "Punpcklqdq": { "opcodes": [ "66", "0F", "6C" ] },
         "Punpcklwd": { "opcodes": [ "66", "0F", "61" ] },
         "Pxor": { "dependency_breaking": "true", "opcodes": [ "66", "0F", "EF" ] },
+        "Sha1msg2": { "feature": "SHA", "opcodes": [ "0F", "38", "CA" ] },
+        "Sha256msg1": { "feature": "SHA", "opcodes": [ "0F", "38", "CC" ] },
+        "Sha256msg2": { "feature": "SHA", "opcodes": [ "0F", "38", "CD" ] },
         "Subpd": { "opcodes": [ "66", "0F", "5C" ] },
         "Subps": { "opcodes": [ "0F", "5C" ] },
         "Unpckhpd": { "opcodes": [ "66", "0F", "15" ] },
@@ -449,6 +453,9 @@
     },
     {
       "encodings": {
+        "Pabsb": { "feature": "SSSE3", "opcodes": [ "66", "0F", "38", "1C" ] },
+        "Pabsw": { "feature": "SSSE3", "opcodes": [ "66", "0F", "38", "1D" ] },
+        "Pabsd": { "feature": "SSSE3", "opcodes": [ "66", "0F", "38", "1E" ] },
         "Rsqrtps": { "opcodes": [ "0F", "52" ] },
         "Sqrtpd": { "opcodes": [ "66", "0F", "51" ] },
         "Sqrtps": { "opcodes": [ "0F", "51" ] },
@@ -473,6 +480,8 @@
         "Cmpordsd": { "opcodes": [ "F2", "0F", "C2", "07" ] },
         "Cmpunordsd": { "opcodes": [ "F2", "0F", "C2", "03" ] },
         "Divsd": { "opcodes": [ "F2", "0F", "5E" ] },
+        "Maxsd": { "opcodes": [ "F2", "0F", "5F" ] },
+        "Minsd": { "opcodes": [ "F2", "0F", "5D" ] },
         "Mulsd": { "opcodes": [ "F2", "0F", "59" ] },
         "Subsd": { "opcodes": [ "F2", "0F", "5C" ] }
       },
@@ -493,6 +502,8 @@
         "Cmpordss": { "opcodes": [ "F3", "0F", "C2", "07" ] },
         "Cmpunordss": { "opcodes": [ "F3", "0F", "C2", "03" ] },
         "Divss": { "opcodes": [ "F3", "0F", "5E" ] },
+        "Maxss": { "opcodes": [ "F3", "0F", "5F" ] },
+        "Minss": { "opcodes": [ "F3", "0F", "5D" ] },
         "Mulss": { "opcodes": [ "F3", "0F", "59" ] },
         "Subss": { "opcodes": [ "F3", "0F", "5C" ] }
       },
@@ -1786,13 +1797,52 @@
     },
     {
       "encodings": {
+        "Lock Addb": { "opcodes": [ "F0", "00" ], "type": "reg_to_rm" },
+        "Lock Andb": { "opcodes": [ "F0", "20" ], "type": "reg_to_rm" },
+        "Lock Orb": { "opcodes": [ "F0", "08" ], "type": "reg_to_rm" },
+        "Lock Xorb": { "opcodes": [ "F0", "30" ], "type": "reg_to_rm" }
+      },
+      "args": [
+        { "class": "Mem8", "usage": "use_def" },
+        { "class": "GeneralReg8", "usage": "use" },
+        { "class": "FLAGS", "usage": "def" }
+      ]
+    },
+    {
+      "encodings": {
+        "Lock Addl": { "opcodes": [ "F0", "01" ], "type": "reg_to_rm" },
+        "Lock Andl": { "opcodes": [ "F0", "21" ], "type": "reg_to_rm" },
+        "Lock Orl": { "opcodes": [ "F0", "09" ], "type": "reg_to_rm" },
+        "Lock Xorl": { "opcodes": [ "F0", "31" ], "type": "reg_to_rm" }
+      },
+      "args": [
+        { "class": "Mem32", "usage": "use_def" },
+        { "class": "GeneralReg32", "usage": "use" },
+        { "class": "FLAGS", "usage": "def" }
+      ]
+    },
+    {
+      "encodings": {
+        "Lock Addw": { "opcodes": [ "F0", "66", "01" ], "type": "reg_to_rm" },
+        "Lock Andw": { "opcodes": [ "F0", "66", "21" ], "type": "reg_to_rm" },
+        "Lock Orw": { "opcodes": [ "F0", "66", "09" ], "type": "reg_to_rm" },
+        "Lock Xorw": { "opcodes": [ "F0", "66", "31" ], "type": "reg_to_rm" }
+      },
+      "args": [
+        { "class": "Mem16", "usage": "use_def" },
+        { "class": "GeneralReg16", "usage": "use" },
+        { "class": "FLAGS", "usage": "def" }
+      ]
+    },
+    {
+      "encodings": {
         "Lock Xaddb": { "opcodes": [ "F0", "0F", "C0" ], "type": "reg_to_rm" },
         "Xaddb": { "opcodes": [ "0F", "C0" ], "type": "reg_to_rm" }
       },
       "args": [
         { "class": "Mem8", "usage": "use_def" },
         { "class": "GeneralReg8", "usage": "use_def" },
-        { "class": "FLAGS", "usage": "use_def" }
+        { "class": "FLAGS", "usage": "def" }
       ]
     },
     {
@@ -1803,7 +1853,7 @@
       "args": [
         { "class": "Mem32", "usage": "use_def" },
         { "class": "GeneralReg32", "usage": "use_def" },
-        { "class": "FLAGS", "usage": "use_def" }
+        { "class": "FLAGS", "usage": "def" }
       ]
     },
     {
@@ -1814,7 +1864,7 @@
       "args": [
         { "class": "Mem16", "usage": "use_def" },
         { "class": "GeneralReg16", "usage": "use_def" },
-        { "class": "FLAGS", "usage": "use_def" }
+        { "class": "FLAGS", "usage": "def" }
       ]
     },
     {
@@ -2173,7 +2223,19 @@
     },
     {
       "encodings": {
+        "Insertps": { "feature": "SSE4_1", "opcodes": [ "66", "0F", "3A", "21" ] }
+      },
+      "args": [
+        { "class": "VecReg128", "usage": "use_def" },
+        { "class": "VecReg128/VecMem32", "usage": "use" },
+        { "class": "Imm8" }
+      ]
+    },
+    {
+      "encodings": {
+        "Palignr": { "feature": "SSSE3", "opcodes": [ "66", "0F", "3A", "0F" ] },
         "Pclmulqdq": { "feature": "CLMUL", "opcodes": [ "66", "0F", "3A", "44" ] },
+        "Sha1rnds4": { "feature": "SHA", "opcodes": [ "0F", "3A", "CC" ] },
         "Shufpd": { "opcodes": [ "66", "0F", "C6" ] },
         "Shufps": { "opcodes": [ "0F", "C6" ] }
       },
@@ -2516,6 +2578,16 @@
     },
     {
       "encodings": {
+        "Sha256rnds2": { "feature": "SHA", "opcodes": [ "0F", "38", "CB" ] }
+      },
+      "args": [
+        { "class": "XmmReg", "usage": "use_def" },
+        { "class": "XmmReg/VecMem128", "usage": "use" },
+        { "class": "XMM0", "usage": "use" }
+      ]
+    },
+    {
+      "encodings": {
         "Shldl": { "opcodes": [ "0F", "A4" ], "type": "reg_to_rm" },
         "Shrdl": { "opcodes": [ "0F", "AC" ], "type": "reg_to_rm" }
       },
@@ -2567,6 +2639,7 @@
     },
     {
       "encodings": {
+        "Comisd": { "opcodes": [ "66", "0F", "2F" ] },
         "Ucomisd": { "opcodes": [ "66", "0F", "2E" ] }
       },
       "args": [
@@ -2577,6 +2650,7 @@
     },
     {
       "encodings": {
+        "Comiss": { "opcodes": [ "0F", "2F" ] },
         "Ucomiss": { "opcodes": [ "0F", "2E" ] }
       },
       "args": [
@@ -2587,8 +2661,8 @@
     },
     {
       "encodings": {
-        "Vaddpd": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "58" ], "type": "optimizable_using_commutation" },
-        "Vaddps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "58" ], "type": "optimizable_using_commutation" },
+        "Vaddpd": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "58" ], "type": "vex_rm_to_reg" },
+        "Vaddps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "58" ], "type": "vex_rm_to_reg" },
         "Vaesdec": { "feature": "AESAVX", "opcodes": [ "C4", "02", "01", "DE" ], "type": "vex_rm_to_reg" },
         "Vaesdeclast": { "feature": "AESAVX", "opcodes": [ "C4", "02", "01", "DF" ], "type": "vex_rm_to_reg" },
         "Vaesenc": { "feature": "AESAVX", "opcodes": [ "C4", "02", "01", "DC" ], "type": "vex_rm_to_reg" },
@@ -2619,8 +2693,8 @@
         "Vmaxps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "5F" ], "type": "vex_rm_to_reg" },
         "Vminpd": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "5D" ], "type": "vex_rm_to_reg" },
         "Vminps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "5D" ], "type": "vex_rm_to_reg" },
-        "Vmulpd": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "59" ], "type": "optimizable_using_commutation" },
-        "Vmulps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "59" ], "type": "optimizable_using_commutation" },
+        "Vmulpd": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "59" ], "type": "vex_rm_to_reg" },
+        "Vmulps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "59" ], "type": "vex_rm_to_reg" },
         "Vorpd": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "56" ], "type": "optimizable_using_commutation" },
         "Vorps": { "feature": "AVX", "opcodes": [ "C4", "01", "00", "56" ], "type": "optimizable_using_commutation" },
         "Vpackssdw": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "6B" ], "type": "vex_rm_to_reg" },
@@ -2698,6 +2772,7 @@
         "Vpminuw": { "feature": "AVX", "opcodes": [ "C4", "02", "01", "3A" ], "type": "vex_rm_to_reg" },
         "Vpmuldq": { "feature": "AVX", "opcodes": [ "C4", "02", "01", "28" ], "type": "vex_rm_to_reg" },
         "Vpmulhrsw": { "feature": "AVX", "opcodes": [ "C4", "02", "01", "0B" ], "type": "vex_rm_to_reg" },
+        "Vpmulhuw": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "E4" ], "type": "optimizable_using_commutation" },
         "Vpmulhw": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "E5" ], "type": "optimizable_using_commutation" },
         "Vpmulld": { "feature": "AVX", "opcodes": [ "C4", "02", "01", "40" ], "type": "vex_rm_to_reg" },
         "Vpmullw": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "D5" ], "type": "optimizable_using_commutation" },
@@ -2773,8 +2848,8 @@
     },
     {
       "encodings": {
-        "Vaddpd": { "feature": "AVX", "opcodes": [ "C4", "01", "05", "58" ], "type": "optimizable_using_commutation" },
-        "Vaddps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "58" ], "type": "optimizable_using_commutation" },
+        "Vaddpd": { "feature": "AVX", "opcodes": [ "C4", "01", "05", "58" ], "type": "vex_rm_to_reg" },
+        "Vaddps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "58" ], "type": "vex_rm_to_reg" },
         "Vaesdec": { "feature": "VAES", "opcodes": [ "C4", "02", "05", "DE" ], "type": "vex_rm_to_reg" },
         "Vaesdeclast": { "feature": "VAES", "opcodes": [ "C4", "02", "05", "DF" ], "type": "vex_rm_to_reg" },
         "Vaesenc": { "feature": "VAES", "opcodes": [ "C4", "02", "05", "DC" ], "type": "vex_rm_to_reg" },
@@ -2805,8 +2880,8 @@
         "Vmaxps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "5F" ], "type": "vex_rm_to_reg" },
         "Vminpd": { "feature": "AVX", "opcodes": [ "C4", "01", "05", "5D" ], "type": "vex_rm_to_reg" },
         "Vminps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "5D" ], "type": "vex_rm_to_reg" },
-        "Vmulpd": { "feature": "AVX", "opcodes": [ "C4", "01", "05", "59" ], "type": "optimizable_using_commutation" },
-        "Vmulps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "59" ], "type": "optimizable_using_commutation" },
+        "Vmulpd": { "feature": "AVX", "opcodes": [ "C4", "01", "05", "59" ], "type": "vex_rm_to_reg" },
+        "Vmulps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "59" ], "type": "vex_rm_to_reg" },
         "Vorpd": { "feature": "AVX", "opcodes": [ "C4", "01", "05", "56" ], "type": "optimizable_using_commutation" },
         "Vorps": { "feature": "AVX", "opcodes": [ "C4", "01", "04", "56" ], "type": "optimizable_using_commutation" },
         "Vpackssdw": { "feature": "AVX2", "opcodes": [ "C4", "01", "05", "6B" ], "type": "vex_rm_to_reg" },
@@ -2891,17 +2966,24 @@
     },
     {
       "encodings": {
-        "Vaddsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "58" ], "type": "optimizable_using_commutation" },
-        "Vcmpeqsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "00" ], "type": "optimizable_using_commutation" },
+        "Vaddsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "58" ], "type": "vex_rm_to_reg" },
+        "Vcmpeqsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "00" ], "type": "vex_rm_to_reg" },
+        "Vcmple_oqsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "12" ], "type": "vex_rm_to_reg" },
         "Vcmplesd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "02" ], "type": "vex_rm_to_reg" },
+        "Vcmplt_oqsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "11" ], "type": "vex_rm_to_reg" },
         "Vcmpltsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "01" ], "type": "vex_rm_to_reg" },
-        "Vcmpneqsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "04" ], "type": "optimizable_using_commutation" },
+        "Vcmpneqsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "04" ], "type": "vex_rm_to_reg" },
+        "Vcmpnle_uqsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "16" ], "type": "vex_rm_to_reg" },
         "Vcmpnlesd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "06" ], "type": "vex_rm_to_reg" },
+        "Vcmpnlt_uqsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "15" ], "type": "vex_rm_to_reg" },
         "Vcmpnltsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "05" ], "type": "vex_rm_to_reg" },
-        "Vcmpordsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "07" ], "type": "optimizable_using_commutation" },
-        "Vcmpunordsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "03" ], "type": "optimizable_using_commutation" },
+        "Vcmpordsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "07" ], "type": "vex_rm_to_reg" },
+        "Vcmpunordsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "C2", "03" ], "type": "vex_rm_to_reg" },
         "Vdivsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "5E" ], "type": "vex_rm_to_reg" },
-        "Vmulsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "59" ], "type": "optimizable_using_commutation" },
+        "Vmaxsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "5F" ], "type": "vex_rm_to_reg" },
+        "Vminsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "5D" ], "type": "vex_rm_to_reg" },
+        "Vmulsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "59" ], "type": "vex_rm_to_reg" },
+        "Vsqrtsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "51" ], "type": "vex_rm_to_reg" },
         "Vsubsd": { "feature": "AVX", "opcodes": [ "C4", "01", "03", "5C" ], "type": "vex_rm_to_reg" }
       },
       "args": [
@@ -2912,17 +2994,24 @@
     },
     {
       "encodings": {
-        "Vaddss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "58" ], "type": "optimizable_using_commutation" },
-        "Vcmpeqss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "00" ], "type": "optimizable_using_commutation" },
+        "Vaddss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "58" ], "type": "vex_rm_to_reg" },
+        "Vcmpeqss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "00" ], "type": "vex_rm_to_reg" },
+        "Vcmple_oqss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "12" ], "type": "vex_rm_to_reg" },
         "Vcmpless": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "02" ], "type": "vex_rm_to_reg" },
+        "Vcmplt_oqss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "11" ], "type": "vex_rm_to_reg" },
         "Vcmpltss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "01" ], "type": "vex_rm_to_reg" },
-        "Vcmpneqss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "04" ], "type": "optimizable_using_commutation" },
+        "Vcmpneqss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "04" ], "type": "vex_rm_to_reg" },
+        "Vcmpnle_uqss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "16" ], "type": "vex_rm_to_reg" },
         "Vcmpnless": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "06" ], "type": "vex_rm_to_reg" },
+        "Vcmpnlt_uqss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "15" ], "type": "vex_rm_to_reg" },
         "Vcmpnltss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "05" ], "type": "vex_rm_to_reg" },
-        "Vcmpordss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "07" ], "type": "optimizable_using_commutation" },
-        "Vcmpunordss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "03" ], "type": "optimizable_using_commutation" },
+        "Vcmpordss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "07" ], "type": "vex_rm_to_reg" },
+        "Vcmpunordss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "C2", "03" ], "type": "vex_rm_to_reg" },
         "Vdivss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "5E" ], "type": "vex_rm_to_reg" },
-        "Vmulss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "59" ], "type": "optimizable_using_commutation" },
+        "Vmaxss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "5F" ], "type": "vex_rm_to_reg" },
+        "Vminss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "5D" ], "type": "vex_rm_to_reg" },
+        "Vmulss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "59" ], "type": "vex_rm_to_reg" },
+        "Vsqrtss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "51" ], "type": "vex_rm_to_reg" },
         "Vsubss": { "feature": "AVX", "opcodes": [ "C4", "01", "02", "5C" ], "type": "vex_rm_to_reg" }
       },
       "args": [
@@ -2937,7 +3026,7 @@
         "Vblendvps": { "feature": "AVX", "opcodes": [ "C4", "03", "01", "4A" ], "type": "vex_rm_imm_to_reg" }
       },
       "args": [
-        { "class": "XmmReg", "usage": "use_def" },
+        { "class": "XmmReg", "usage": "def" },
         { "class": "XmmReg", "usage": "use" },
         { "class": "XmmReg/VecMem128", "usage": "use" },
         { "class": "XmmReg", "usage": "use" }
@@ -2949,7 +3038,7 @@
         "Vblendvps": { "feature": "AVX", "opcodes": [ "C4", "03", "05", "4A" ], "type": "vex_rm_imm_to_reg" }
       },
       "args": [
-        { "class": "YmmReg", "usage": "use_def" },
+        { "class": "YmmReg", "usage": "def" },
         { "class": "YmmReg", "usage": "use" },
         { "class": "YmmReg/VecMem256", "usage": "use" },
         { "class": "YmmReg", "usage": "use" }
@@ -2957,6 +3046,7 @@
     },
     {
       "encodings": {
+        "Vpalignr": { "feature": "AVX", "opcodes": [ "C4", "03", "01", "0F" ], "type": "vex_rm_imm_to_reg" },
         "Vpblendw": { "feature": "AVX", "opcodes": [ "C4", "03", "01", "0E" ], "type": "vex_rm_imm_to_reg" }
       },
       "args": [

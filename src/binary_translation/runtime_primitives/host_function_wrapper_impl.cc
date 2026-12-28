@@ -16,9 +16,14 @@
 
 #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
 
+#include "host_function_wrapper_install.h"
+
 #include "berberis/assembler/machine_code.h"
 #include "berberis/base/tracing.h"
 #include "berberis/code_gen_lib/gen_adaptor.h"
+// region digitalis
+#include "berberis/guest_os_primitives/scoped_pending_signals.h"
+// endregion
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/runtime_primitives/checks.h"
 #include "berberis/runtime_primitives/code_pool.h"
@@ -27,11 +32,13 @@
 
 namespace berberis {
 
-void MakeTrampolineCallable(GuestAddr pc,
-                            bool is_host_func,
-                            TrampolineFunc func,
-                            HostCode arg,
-                            const char* name) {
+namespace {
+
+template <typename Generate>
+void MakeTrampolineCallableImpl(GuestAddr pc,
+                                bool is_host_func,
+                                const char* name,
+                                Generate generate) {
   if (!pc) {
     return;
   }
@@ -43,17 +50,46 @@ void MakeTrampolineCallable(GuestAddr pc,
   if (!IsProgramCounterProperlyAlignedForArch(pc)) {
     TRACE("address %p of wrapped host function '%s' is not aligned", ToHostAddr<void>(pc), name);
   }
+  // region digitalis
+  ScopedGuestSignalsDeferrer signals_deferrer;
+  // endregion
   TranslationCache* cache = TranslationCache::GetInstance();
   GuestCodeEntry* entry = cache->AddAndLockForWrapping(pc);
   if (entry) {
     MachineCode mc;
-    GenTrampolineAdaptor(&mc, pc, AsHostCode(func), arg, name);
-    cache->SetWrappedAndUnlock(pc,
-                               entry,
-                               is_host_func,
-                               // TODO(b/232598137): Maybe use ColdCodePool?
-                               {GetDefaultCodePoolInstance()->Add(&mc), mc.install_size()});
+    generate(&mc);
+    // TODO(b/232598137): Maybe use ColdCodePool?
+    HostCodeAddr code = GetDefaultCodePoolInstance()->Add(&mc);
+    // region digitalis
+    // Unlike guest code, this cannot be interpreted instead.
+    if (code == kNullHostCodeAddr) {
+      FATAL("No code memory left to wrap host function '%s'", name ? name : "");
+    }
+    // endregion
+    cache->SetWrappedAndUnlock(pc, entry, is_host_func, {code, mc.install_size()});
   }
+}
+
+}  // namespace
+
+void MakeTrampolineCallable(GuestAddr pc,
+                            bool is_host_func,
+                            TrampolineFunc func,
+                            HostCode arg,
+                            const char* name) {
+  MakeTrampolineCallableImpl(pc, is_host_func, name, [&](MachineCode* mc) {
+    GenTrampolineAdaptor(mc, pc, AsHostCode(func), arg, name);
+  });
+}
+
+void InstallTrampolineWithGenerator(GuestAddr pc,
+                                    bool is_host_func,
+                                    const char* name,
+                                    void (*generate)(MachineCode*, const void*),
+                                    const void* context) {
+  MakeTrampolineCallableImpl(pc, is_host_func, name, [&](MachineCode* mc) {
+    generate(mc, context);
+  });
 }
 
 void* UnwrapHostFunction(GuestAddr pc) {

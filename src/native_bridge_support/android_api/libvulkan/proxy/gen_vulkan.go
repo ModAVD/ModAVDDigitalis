@@ -202,6 +202,27 @@ func generateVulkanXML(sorted_type_names []string, types map[string]cpp_types.Ty
 		return err
 	}
 
+	// Only skip side-channel command-buffer tracking if the exact generated
+	// host converter cannot consult it. doesNeedHolder is the same predicate
+	// makeInitializerList uses to emit the conditional inheritance conversion.
+	// Preserve tracking on every other architecture and when the field changes.
+	trackCommandBufferInheritance := true
+	if host_arch == cpp_types.X86_64 && guest_arch == cpp_types.Arm64 {
+		if t, ok := types["VkCommandBufferBeginInfo"]; ok {
+			for i := uint(0); i < t.NumField(cpp_types.FirstArch); i++ {
+				f := t.Field(i, cpp_types.FirstArch)
+				if f.Name() == "pInheritanceInfo" {
+					trackCommandBufferInheritance = doesNeedHolder(cpp_types.ConstType(f.Type()), host_arch, guest_arch)
+					break
+				}
+			}
+		}
+	}
+	_, err = fmt.Fprintf(out_file, "\ninline constexpr bool kTrackCommandBufferInheritance = %t;\n", trackCommandBufferInheritance)
+	if err != nil {
+		return err
+	}
+
 	_, err = fmt.Fprint(out_file,
 		`
 
@@ -2758,6 +2779,41 @@ inline GuestType<const %[1]s*>::GuestType(const %[1]s* const new_value, GuestTyp
 				holder = "std::unique_ptr<HostHolderBase> extensions_;\n  "
 			}
 			holder += name + "* data_ = nullptr;"
+			data_borrow := ""
+			if name == "VkSubmitInfo" && host_arch == cpp_types.X86_64 && guest_arch == cpp_types.Arm64 {
+				data_borrow = "  if (size <= 4) {\n    if (auto* borrowed = TryBorrowVulkanSubmitArray<VkSubmitInfo, GuestType<VkSubmitInfo>, GuestType<VkSemaphore>, GuestType<VkPipelineStageFlags>, GuestType<VkCommandBuffer>>(ToGuestAddr(new_value), size, GetGuestAddrRangeEnd(), BERBERIS_VK_STRUCTURE_TYPE_SUBMIT_INFO)) {\n      return borrowed;\n    }\n  }\n"
+			}
+			if name == "VkSubmitInfo2" && host_arch == cpp_types.X86_64 && guest_arch == cpp_types.Arm64 {
+				data_borrow = "  if (size <= 4) {\n    if (auto* borrowed = TryBorrowVulkanSubmit2Array<VkSubmitInfo2, GuestType<VkSubmitInfo2>, VkSemaphoreSubmitInfo, GuestType<VkSemaphoreSubmitInfo>, VkCommandBufferSubmitInfo, GuestType<VkCommandBufferSubmitInfo>>(ToGuestAddr(new_value), size, GetGuestAddrRangeEnd(), BERBERIS_VK_STRUCTURE_TYPE_SUBMIT_INFO_2, BERBERIS_VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, BERBERIS_VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO)) {\n      return borrowed;\n    }\n  }\n"
+			}
+			if host_arch == cpp_types.X86_64 && guest_arch == cpp_types.Arm64 {
+				var barrierKind, expectedType string
+				switch name {
+				case "VkMemoryBarrier":
+					barrierKind, expectedType = "Memory", "MEMORY_BARRIER"
+				case "VkBufferMemoryBarrier":
+					barrierKind, expectedType = "Buffer", "BUFFER_MEMORY_BARRIER"
+				case "VkImageMemoryBarrier":
+					barrierKind, expectedType = "Image", "IMAGE_MEMORY_BARRIER"
+				case "VkMemoryBarrier2":
+					barrierKind, expectedType = "Memory2", "MEMORY_BARRIER_2"
+				case "VkBufferMemoryBarrier2":
+					barrierKind, expectedType = "Buffer2", "BUFFER_MEMORY_BARRIER_2"
+				case "VkImageMemoryBarrier2":
+					barrierKind, expectedType = "Image2", "IMAGE_MEMORY_BARRIER_2"
+				}
+				if barrierKind != "" {
+					data_borrow = fmt.Sprintf("  if (size <= 4) {\n    if (auto* borrowed = TryBorrowVulkanBarrierArray<BarrierArrayKind::%s, %s, GuestType<%s>>(ToGuestAddr(new_value), size, GetGuestAddrRangeEnd(), BERBERIS_VK_STRUCTURE_TYPE_%s)) {\n      return borrowed;\n    }\n  }\n", barrierKind, name, name, expectedType)
+				}
+			}
+			if host_arch == cpp_types.X86_64 && guest_arch == cpp_types.Arm64 {
+				switch name {
+				case "VkWriteDescriptorSet":
+					data_borrow = "  if (size <= 4) {\n    if (auto* borrowed = TryBorrowVulkanWriteDescriptorArray<VkWriteDescriptorSet, GuestType<VkWriteDescriptorSet>, GuestType<VkDescriptorImageInfo>, GuestType<VkDescriptorBufferInfo>, GuestType<VkBufferView>>(\n        ToGuestAddr(new_value), size, GetGuestAddrRangeEnd(), BERBERIS_VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,\n        [](VkDescriptorType type) {\n          switch (type) {\n            case BERBERIS_VK_DESCRIPTOR_TYPE_SAMPLER:\n            case BERBERIS_VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:\n            case BERBERIS_VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:\n            case BERBERIS_VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:\n            case BERBERIS_VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:\n              return DescriptorPayloadKind::Image;\n            case BERBERIS_VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:\n            case BERBERIS_VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:\n            case BERBERIS_VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:\n            case BERBERIS_VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:\n              return DescriptorPayloadKind::Buffer;\n            case BERBERIS_VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:\n            case BERBERIS_VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:\n              return DescriptorPayloadKind::Texel;\n            default:\n              return DescriptorPayloadKind::Unsupported;\n          }\n        })) {\n      return borrowed;\n    }\n  }\n"
+				case "VkCopyDescriptorSet":
+					data_borrow = "  if (size <= 4) {\n    if (auto* borrowed = TryBorrowVulkanCopyDescriptorArray<VkCopyDescriptorSet, GuestType<VkCopyDescriptorSet>>(ToGuestAddr(new_value), size, GetGuestAddrRangeEnd(), BERBERIS_VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET)) {\n      return borrowed;\n    }\n  }\n"
+				}
+			}
 			if isInputCompatible(typе, host_arch, guest_arch) {
 				_, err = fmt.Fprintf(w, `class GuestType<const %[1]s*>::HostArrayHolder {
  public:
@@ -2808,7 +2864,7 @@ inline const %[1]s* ToHostType(const GuestType<const %[1]s*>& new_value, GuestTy
 						makeHolderList("GuestType<%s>::Host%sHolder* %s_holder_ = nullptr;", true, typе, host_arch, guest_arch)...), "\n  "),
 					strings.Join(append([]string{"delete[] data_;"},
 						makeHolderList("delete[] %[3]s_holder_;", true, typе, host_arch, guest_arch)...), "\n  "),
-					strings.Join(append([]string{"if (size == 0 || ToGuestAddr(new_value) == kNullGuestAddr) {\n    return nullptr;\n  }\n  holder.size_ = size;\n  if ((holder.data_ = new (std::nothrow) " + name + "[size]) == nullptr) {\n    out_of_memory = true;\n    return nullptr;\n  }"},
+					strings.Join(append([]string{"if (size == 0 || ToGuestAddr(new_value) == kNullGuestAddr) {\n    return nullptr;\n  }\n" + data_borrow + "  holder.size_ = size;\n  if ((holder.data_ = new (std::nothrow) " + name + "[size]) == nullptr) {\n    out_of_memory = true;\n    return nullptr;\n  }"},
 						makeHolderList("if ((holder.%[3]s_holder_ = new (std::nothrow) GuestType<%[1]s>::Host%[2]sHolder[size]) == nullptr) {\n    out_of_memory = true;\n    return nullptr;\n  };", true, typе, host_arch, guest_arch)...), "\n  "),
 					strings.Join(makeHostInitializerListForArray(initializeConstStruct, name, typе, host_arch, guest_arch), "\n      "))
 			}

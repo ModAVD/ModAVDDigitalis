@@ -18,6 +18,9 @@
 #define BERBERIS_GUEST_OS_PRIMITIVES_ARM64_GUEST_CONTEXT_ARCH_H_
 
 #include <signal.h>  // stack_t
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
 
 #include <cstdint>
 #include <cstring>  // memcpy
@@ -38,6 +41,11 @@ class GuestContext {
   void Save(const CPUState* cpu) {
     // Save everything.
     cpu_ = *cpu;
+    // The arithmetic exception flags are still in MXCSR.
+    cpu_.emulated_fpsr |= GetHostFpsrFlags();
+#if defined(__x86_64__)
+    mxcsr_ = _mm_getcsr();
+#endif
 
     // Save context.
     memset(&ctx_, 0, sizeof(ctx_));
@@ -46,7 +54,11 @@ class GuestContext {
     memcpy(ctx_.uc_mcontext.regs, cpu->x, sizeof(ctx_.uc_mcontext.regs));
     ctx_.uc_mcontext.sp = cpu->sp;
     ctx_.uc_mcontext.pc = cpu->insn_addr;
-    ctx_.uc_mcontext.pstate = cpu->flags;
+    // PSTATE has N, Z, C and V in bits 31-28.
+    ctx_.uc_mcontext.pstate = (cpu->flags & CPUState::kFlagNegative ? 1u << 31 : 0) |
+                              (cpu->flags & CPUState::kFlagZero ? 1u << 30 : 0) |
+                              (cpu->flags & CPUState::kFlagCarry ? 1u << 29 : 0) |
+                              (cpu->flags & CPUState::kFlagOverflow ? 1u << 28 : 0);
 
     // Per the Linux arm64 ABI, FPSIMD state is delivered to the guest signal
     // handler as a chained _aarch64_ctx block at the start of
@@ -63,10 +75,8 @@ class GuestContext {
     // FPSR bit layout (ARM ARM C5.2.8): bits[31:27]=N,Z,C,V,QC; bit[7]=IDC;
     // bit[4]=IXC; etc. Bionic-built handlers reading uc_mcontext FPSIMD see
     // QC (saturation) — populated when SIMD ops saturate — as well as IDC
-    // for the emulated input-denormal flag. We don't currently emulate the
-    // arithmetic exception bits beyond IDC, so this is the full set of FPSR
-    // bits we can faithfully report.
-    fpsimd->fpsr = cpu->emulated_fpsr;
+    // for the emulated input-denormal flag.
+    fpsimd->fpsr = cpu_.emulated_fpsr;
     fpsimd->fpcr = cpu->cached_fpcr;
     static_assert(sizeof(cpu->v) == sizeof(fpsimd->vregs));
     memcpy(fpsimd->vregs, cpu->v, sizeof(fpsimd->vregs));
@@ -80,7 +90,11 @@ class GuestContext {
     memcpy(cpu->x, ctx_.uc_mcontext.regs, sizeof(ctx_.uc_mcontext.regs));
     cpu->sp = ctx_.uc_mcontext.sp;
     cpu->insn_addr = ctx_.uc_mcontext.pc;
-    cpu->flags = static_cast<uint16_t>(ctx_.uc_mcontext.pstate);
+    const uint64_t pstate = ctx_.uc_mcontext.pstate;
+    cpu->flags = (pstate & 1u << 31 ? CPUState::kFlagNegative : 0) |
+                 (pstate & 1u << 30 ? CPUState::kFlagZero : 0) |
+                 (pstate & 1u << 29 ? CPUState::kFlagCarry : 0) |
+                 (pstate & 1u << 28 ? CPUState::kFlagOverflow : 0);
 
     // Restore FPSIMD from the chained block at the start of __reserved.
     // If the guest handler clobbered or unchained the FPSIMD context, the
@@ -93,6 +107,21 @@ class GuestContext {
       cpu->emulated_fpsr = fpsimd->fpsr;
       cpu->cached_fpcr = fpsimd->fpcr;
     }
+#if defined(__x86_64__)
+    // The handler had its own FP environment. Go back to the interrupted one and apply what the
+    // handler changed in the context. MXCSR need not match FPCR: host code may have been
+    // interrupted, too. Only the rounding mode and FZ of FPCR have a counterpart in it.
+    const uint32_t changed = cpu->cached_fpcr ^ cpu_.cached_fpcr;
+    constexpr uint32_t kFtzDaz = 1u << 15 | 1u << 6;
+    const uint32_t mask = ((changed & (3u << 22)) ? _MM_ROUND_MASK : 0) |
+                          ((changed & (1u << 24)) ? kFtzDaz : 0);
+    uint32_t mxcsr = (mxcsr_ & ~mask) | (HostMxcsrWithGuestFpcr(mxcsr_, cpu->cached_fpcr) & mask);
+    // Save merged pending host flags into FPSR. Only flags cleared by the handler must also
+    // disappear from MXCSR, or the next FPSR read would bring them back. DE has no guest bit.
+    const uint32_t cleared = cpu_.emulated_fpsr & ~cpu->emulated_fpsr;
+    mxcsr &= ~((cleared & 1u) | ((cleared & 0x1eu) << 1));
+    _mm_setcsr(mxcsr);
+#endif
   }
 
   void* ptr() { return &ctx_; }
@@ -173,6 +202,9 @@ class GuestContext {
 
   Guest_ucontext ctx_;
   CPUState cpu_;
+#if defined(__x86_64__)
+  uint32_t mxcsr_;
+#endif
 };
 
 }  // namespace berberis

@@ -292,11 +292,15 @@ cc_test_library {
     name: "libberberis_guest_os_primitives_arm64_unit_tests",
     defaults: ["berberis_test_library_defaults_64"],
     srcs: [
+        "arm64/current_guest_thread_test.cc",
         "arm64/guest_setjmp_test.cc",
         "arm64/guest_signal_action_dual_abi_test.cc",
+        "arm64/guest_signal_fp_env_test.cc",
         "arm64/guest_signal_handling_glibc_test.cc",
+        "arm64/guest_signal_lock_test.cc",
         "arm64/guest_thread_clone_glibc_test.cc",
         "arm64/ucontext_layout_test.cc",
+        "guest_map_shadow_test.cc",
         "guest_thread_manager_test.cc",
     ],
     local_include_dirs: [

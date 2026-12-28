@@ -19,14 +19,26 @@
 // endregion
 #include <pthread.h>
 #include <sys/types.h>  // pid_t
-#include <cstddef>      // size_t
+// region digitalis
+#include <atomic>
+// endregion
+#include <cstddef>  // size_t
 
 #include "berberis/base/checks.h"
+#include "berberis/base/host_signal.h"
+#include "berberis/base/macros.h"  // UNUSED
+#include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
+// region digitalis
+#include "berberis/guest_os_primitives/scoped_pending_signals.h"
+// endregion
 #include "berberis/instrument/guest_thread.h"
 #include "berberis/runtime_primitives/code_pool.h"  // ResetAllExecRegions
+// region digitalis
+#include "berberis/runtime_primitives/optimizer_thread.h"
+// endregion
 #include "guest_thread_manager_impl.h"
 #include "guest_thread_map.h"
 #include "scoped_signal_blocker.h"
@@ -41,6 +53,50 @@ namespace {
 GuestThreadExitListenerFn g_guest_thread_exit_listener = nullptr;
 
 // region digitalis
+// The current thread's entry of the thread table, so that calls into guest code need neither a
+// syscall nor the table's lock to find it. nullptr: look in the table.
+thread_local GuestThread* g_current_thread = nullptr;
+
+// How many raw CLONE_VM clones may be running on this host TLS block besides its owner (see
+// BeginHostTlsSharing). While there are any, thread-locals do not tell which thread is running.
+thread_local std::atomic<int> g_host_tls_sharers = 0;
+
+void SetCurrentThread(GuestThread* thread) {
+  g_current_thread = g_host_tls_sharers.load(std::memory_order_relaxed) == 0 ? thread : nullptr;
+}
+
+// A host fork() copies the parent's thread-locals, but the child has a new tid and so attaches
+// anew. (Forks by the guest go through ResetCurrentGuestThreadAfterFork.)
+void ForgetCurrentThread() {
+  g_host_tls_sharers.store(0, std::memory_order_relaxed);
+  g_current_thread = nullptr;
+  OptimizerThread::GetInstance()->ResetAfterFork();
+}
+
+// The guest libc proxy calls host fork() instead of the guest clone syscall.
+// Serialize the saved mask with the fork locks: raw clones can share host TLS.
+ForkFileLocks g_fork_files;
+HostSigset g_fork_mask;
+
+void BeforeHostFork() {
+  ScopedErrno scoped_errno;
+  HostSigset mask, old_mask{};
+  HostSigfillset(&mask);
+  RTSigprocmaskSyscallOrDie(SIG_BLOCK, &mask, &old_mask);
+  LockGuestRuntimeForFork(g_fork_files);
+  g_fork_mask = old_mask;
+}
+
+void AfterHostFork(bool in_child) {
+  ScopedErrno scoped_errno;
+  HostSigset old_mask = g_fork_mask;
+  UnlockGuestRuntimeAfterFork(g_fork_files, in_child);
+  if (in_child) {
+    ForgetCurrentThread();
+  }
+  RTSigprocmaskSyscallOrDie(SIG_SETMASK, &old_mask, nullptr);
+}
+
 void GuestThreadDtor(void* arg) {
 // endregion
   // TLS cache was cleared by pthread_exit.
@@ -70,18 +126,68 @@ GuestThreadExitListenerFn RegisterGuestThreadExitListener(GuestThreadExitListene
 }
 
 // Not thread safe, not async signals safe!
-void InitGuestThreadManager() {
+void InitGuestThreadManager(ForkFileLocks files) {
   // Here we don't need pthread_once, which is not reentrant due to spinlocks.
   CHECK_EQ(0, pthread_key_create(&g_guest_thread_key, GuestThreadDtor));
+  // region digitalis
+  // Creates the instance: the child of a vfork must not do it.
+  UNUSED(OptimizerThread::GetInstance());
+  g_fork_files = files;
+  CHECK_EQ(0,
+           pthread_atfork(
+               BeforeHostFork,
+               [] { AfterHostFork(/* in_child= */ false); },
+               [] { AfterHostFork(/* in_child= */ true); }));
+  // endregion
 }
 
+// region digitalis
+void BeginHostTlsSharing() {
+  g_host_tls_sharers.fetch_add(1, std::memory_order_relaxed);
+  g_current_thread = nullptr;
+}
+
+void EndHostTlsSharing() {
+  g_host_tls_sharers.fetch_sub(1, std::memory_order_relaxed);
+}
+
+ScopedGuestSignalsDeferrer::ScopedGuestSignalsDeferrer() {
+  if (g_current_thread) {
+    pending_signals_enabler_.emplace(g_current_thread);
+  } else {
+    HostSigset mask;
+    HostSigfillset(&mask);
+    RTSigprocmaskSyscallOrDie(SIG_BLOCK, &mask, &old_mask_);
+  }
+}
+
+ScopedGuestSignalsDeferrer::~ScopedGuestSignalsDeferrer() {
+  if (!pending_signals_enabler_) {
+    RTSigprocmaskSyscallOrDie(SIG_SETMASK, &old_mask_, nullptr);
+  }
+}
+// endregion
+
 GuestThread* GetCurrentGuestThread() {
+  // region digitalis
+  if (GuestThread* thread = g_current_thread) {
+    return thread;
+  }
+  // endregion
   bool attached;
   return AttachCurrentThread(true, &attached);
 }
 
 void ResetCurrentGuestThreadAfterFork(GuestThread* thread) {
+  // The libc proxy gets here after the host atfork handlers have returned.
+  // A signal would look up the current thread in the table we are resetting.
+  ScopedSignalBlocker signal_blocker;
   GuestThreadMap::GetInstance()->ResetThreadTable(GettidSyscall(), thread);
+  // region digitalis
+  // The child has its own copy of the host TLS.
+  g_host_tls_sharers.store(0, std::memory_order_relaxed);
+  g_current_thread = thread;
+  // endregion
 #if defined(__BIONIC__)
   // Force (host) bionic to update cached tid if necessary
   // 1. Bionic `clone` implementation resets cached `tid` before syscall
@@ -98,6 +204,12 @@ void ResetCurrentGuestThreadAfterFork(GuestThread* thread) {
   CHECK_NE(gettid(), -1);
 #endif
   ResetAllExecRegions();
+  // region digitalis
+  // Another thread of the parent may have held a lock of the C library, for example the one bionic
+  // takes for tracing when a thread waits for a mutex. pthread_create would wait for it forever.
+  OptimizerThread::GetInstance()->ResetAfterFork();
+  OptimizerThread::GetInstance()->Disable();
+  // endregion
 }
 
 bool GetGuestThreadAttr(pid_t tid,
@@ -122,6 +234,9 @@ void ExitCurrentThread(int status) {
 
   // Remove thread from global table.
   GuestThread* thread = GuestThreadMap::GetInstance()->RemoveThread(tid);
+  // region digitalis
+  SetCurrentThread(nullptr);
+  // endregion
   if (kInstrumentGuestThread) {
     OnRemoveGuestThread(tid, thread);
   }
@@ -146,6 +261,10 @@ void FlushGuestCodeCache() {
   // TODO(b/28081995): at the moment we don't wait for acknowledgment. This
   // might cause subtle guest logic failures.
   pid_t current_tid = GettidSyscall();
+  // region digitalis
+  // HandleHostSignal may need the thread table to find the current thread.
+  ScopedGuestSignalsDeferrer signals_deferrer;
+  // endregion
   GuestThreadMap::GetInstance()->ForEachThread([current_tid](pid_t tid, GuestThread* thread) {
     // ATTENTION: we probably don't want to force current thread to dispatcher
     // and to wait for it to acknowledge :) Assume caller of this function
@@ -177,6 +296,12 @@ void FlushGuestCodeCache() {
 //
 // ATTENTION: Can be interrupted!
 GuestThread* AttachCurrentThread(bool register_dtor, bool* attached) {
+  // region digitalis
+  if (GuestThread* thread = g_current_thread) {
+    *attached = false;
+    return thread;
+  }
+  // endregion
   // The following code is not reentrant!
   ScopedSignalBlocker signal_blocker;
 
@@ -184,6 +309,9 @@ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached) {
   GuestThread* thread = GuestThreadMap::GetInstance()->FindThread(tid);
   if (thread) {
     // Thread was already attached.
+    // region digitalis
+    SetCurrentThread(thread);
+    // endregion
     *attached = false;
     return thread;
   }
@@ -226,6 +354,9 @@ void InsertCurrentThread(GuestThread* thread, bool register_dtor) {
   // If signal came after we checked tls cache or table but before we blocked signals, it should
   // have attached AND detached the thread!
   GuestThreadMap::GetInstance()->InsertThread(tid, thread);
+  // region digitalis
+  SetCurrentThread(thread);
+  // endregion
   if (register_dtor) {
     CHECK_EQ(0, pthread_setspecific(g_guest_thread_key, thread));
   }
@@ -248,6 +379,9 @@ void DetachCurrentThread() {
 
   // Remove thread from global table.
   GuestThread* thread = GuestThreadMap::GetInstance()->RemoveThread(tid);
+  // region digitalis
+  SetCurrentThread(nullptr);
+  // endregion
   if (kInstrumentGuestThread) {
     OnRemoveGuestThread(tid, thread);
   }

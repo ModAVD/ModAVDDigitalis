@@ -17,7 +17,10 @@
 #include "berberis/backend/x86_64/loop_guest_context_optimizer.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <functional>
+#include <iterator>
+#include <optional>
 #include <tuple>
 
 #include "berberis/backend/x86_64/machine_ir.h"
@@ -58,6 +61,13 @@ void ReplaceGetAndUpdateMap(MachineIR* ir,
   }
 
   auto dst = insn->RegAt(0);
+  // region digitalis
+  if (regtype == MovType::kMovsd && mem_reg_map[disp].value().mov_type == MovType::kMovdqa) {
+    // The register holds the whole slot. MOVSD from memory clears the upper half.
+    *insn_it = ir->NewInsn<MovqXRegXReg>(dst, mem_reg_map[disp].value().reg);
+    return;
+  }
+  // endregion digitalis
   auto* new_insn =
       regtype == MovType::kMovdqa
           ? ir->NewInsn<Copy>(dst, mem_reg_map[disp].value().reg, kMeta<&kXmmReg>)
@@ -104,6 +114,12 @@ void ReplacePutAndUpdateMap(MachineIR* ir,
     auto* new_insn = static_cast<berberis::MachineInsn*>(
         ir->NewInsn<MovqRegImm>(mem_reg_map[disp].value().reg, imm));
     *insn_it = new_insn;
+  // region digitalis
+  } else if (regtype == MovType::kMovsd &&
+             mem_reg_map[disp].value().mov_type == MovType::kMovdqa) {
+    // Like the store, replace the low half of the whole slot and keep the upper one.
+    *insn_it = ir->NewInsn<MovsdXRegXReg, kNoSSA>(mem_reg_map[disp].value().reg, insn->RegAt(1));
+  // endregion digitalis
   } else {
     MachineReg src = insn->RegAt(1);
     auto* new_insn =
@@ -116,17 +132,16 @@ void ReplacePutAndUpdateMap(MachineIR* ir,
   }
 }
 
-void GenerateGetInsns(MachineIR* ir, MachineBasicBlock* bb, const MemRegMap& mem_reg_map) {
+void GenerateGetInsns(MachineIR* ir,
+                      MachineBasicBlock* bb,
+                      const MemRegMap& mem_reg_map,
+                      const ArenaVector<size_t>& mapped_offsets) {
   // Check that there is no critical edge.
   CHECK_EQ(bb->out_edges().size(), 1);
 
   auto insert_it = std::prev(bb->insn_list().end());
   CHECK_LE(mem_reg_map.size(), size_t{std::numeric_limits<int32_t>::max()});
-  for (int32_t disp = 0; disp < static_cast<int32_t>(mem_reg_map.size()); disp++) {
-    if (!mem_reg_map[disp].has_value()) {
-      continue;
-    }
-
+  for (int32_t disp : mapped_offsets) {
     // It's tempting to generate Get only if there is a Get insn for the guest register in the loop,
     // but it would be incorrect because the loop can exit without updating
     // the mapped register, making the afterloop loading from the uninitialized
@@ -154,17 +169,16 @@ void GenerateGetInsns(MachineIR* ir, MachineBasicBlock* bb, const MemRegMap& mem
   }
 }
 
-void GeneratePutInsns(MachineIR* ir, MachineBasicBlock* bb, const MemRegMap& mem_reg_map) {
+void GeneratePutInsns(MachineIR* ir,
+                      MachineBasicBlock* bb,
+                      const MemRegMap& mem_reg_map,
+                      const ArenaVector<size_t>& mapped_offsets) {
   // Check that there is no critical edge.
   CHECK_EQ(bb->in_edges().size(), 1);
 
   auto insert_it = bb->insn_list().begin();
   CHECK(static_cast<size_t>(static_cast<int32_t>(mem_reg_map.size())) == mem_reg_map.size());
-  for (int32_t disp = 0; disp < static_cast<int32_t>(mem_reg_map.size()); disp++) {
-    if (!mem_reg_map[disp].has_value()) {
-      continue;
-    }
-
+  for (int32_t disp : mapped_offsets) {
     auto reg_info = mem_reg_map[disp].value();
     if (!reg_info.is_modified) {
       continue;
@@ -190,7 +204,10 @@ void GeneratePutInsns(MachineIR* ir, MachineBasicBlock* bb, const MemRegMap& mem
   }
 }
 
-void GenerateGetsInPreloop(MachineIR* ir, const Loop* loop, const MemRegMap& mem_reg_map) {
+void GenerateGetsInPreloop(MachineIR* ir,
+                           const Loop* loop,
+                           const MemRegMap& mem_reg_map,
+                           const ArenaVector<size_t>& mapped_offsets) {
   for (auto* entry_block : loop->entry_blocks()) {
     CHECK_GE(entry_block->in_edges().size(), 2);
     for (auto in_edge : entry_block->in_edges()) {
@@ -199,45 +216,93 @@ void GenerateGetsInPreloop(MachineIR* ir, const Loop* loop, const MemRegMap& mem
         continue;
       }
 
-      GenerateGetInsns(ir, in_edge->src(), mem_reg_map);
+      GenerateGetInsns(ir, in_edge->src(), mem_reg_map, mapped_offsets);
     }
   }
 }
 
-void GeneratePutsInPostloop(MachineIR* ir, const Loop* loop, const MemRegMap& mem_reg_map) {
+void GeneratePutsInPostloop(MachineIR* ir,
+                            const Loop* loop,
+                            const MemRegMap& mem_reg_map,
+                            const ArenaVector<size_t>& mapped_offsets) {
   for (auto bb : *loop) {
     for (auto* out_edge : bb->out_edges()) {
       if (Contains(*loop, out_edge->dst())) {
         continue;
       }
 
-      GeneratePutInsns(ir, out_edge->dst(), mem_reg_map);
+      GeneratePutInsns(ir, out_edge->dst(), mem_reg_map, mapped_offsets);
     }
   }
 }
 
-ArenaVector<int> CountGuestRegAccesses(const MachineIR* ir, const Loop* loop) {
-  ArenaVector<int> guest_access_count(sizeof(CPUState), 0, ir->arena());
+// region digitalis
+// A SIMD slot accessed as 64-bit MOVSD and 128-bit MOVDQA (every ARM64 scalar
+// FP register: reads are narrow, writes clear the rest of the register) is
+// mapped at its full width, see OptimizeLoop. Any other mix of widths or
+// register classes stays in memory: one mapped register has one class, and the
+// pre-loop load and post-loop store move one width.
+//
+// The same holds for a slot whose bytes another offset's access also covers
+// (PMULL2 reads the upper half of a vector register at its own offset): a
+// register mapped for either offset would hide the other access's write, or
+// miss it. Leave both slots in memory.
+LoopAccesses CollectLoopAccesses(const MachineIR* ir, const Loop* loop) {
+  LoopAccesses accesses(ir->arena());
+  auto& offsets = accesses.offsets;
+  ArenaVector<int16_t> index_by_offset(sizeof(CPUState), -1, ir->arena());
   for (auto* bb : *loop) {
-    for (auto* base_insn : bb->insn_list()) {
-      if (ir->IsCPUStateGet(base_insn) || ir->IsCPUStatePut(base_insn)) {
-        auto insn = AsMachineInsnX86_64(base_insn);
-        guest_access_count.at(insn->disp())++;
+    for (auto insn_it = bb->insn_list().begin(); insn_it != bb->insn_list().end(); ++insn_it) {
+      if (!ir->IsCPUStateGet(*insn_it) && !ir->IsCPUStatePut(*insn_it)) {
+        continue;
       }
+      accesses.insns.push_back(insn_it);
+      const size_t disp = AsMachineInsnX86_64(*insn_it)->disp();
+      const auto access = GetContextAccess(*insn_it);
+      auto& index = index_by_offset.at(disp);
+      if (index < 0) {
+        index = offsets.size();
+        offsets.push_back({disp, 1, access, false});
+        continue;
+      }
+      auto& seen = offsets[index];
+      seen.count++;
+      if (seen.access.is_simd != access.is_simd ||
+          (seen.access.size != access.size && !access.is_simd)) {
+        seen.is_unmappable = true;
+      }
+      seen.access.size = std::max(seen.access.size, access.size);
     }
   }
-  return guest_access_count;
+
+  std::sort(offsets.begin(), offsets.end(), [](const auto& left, const auto& right) {
+    return left.offset < right.offset;
+  });
+  size_t end = 0;
+  for (size_t i = 0; i < offsets.size(); i++) {
+    // `end` is behind all bytes of the offsets before this one.
+    offsets[i].is_unmappable |= offsets[i].offset < end;
+    end = std::max(end, offsets[i].offset + offsets[i].access.size);
+    offsets[i].is_unmappable |= i + 1 < offsets.size() &&
+                                offsets[i + 1].offset < offsets[i].offset + offsets[i].access.size;
+  }
+  return accesses;
 }
 
-OffsetCounterMap GetSortedOffsetCounters(MachineIR* ir, Loop* loop) {
-  auto guest_access_count = CountGuestRegAccesses(ir, loop);
+const AccessedOffset& LoopAccesses::At(size_t offset) const {
+  auto it = std::lower_bound(
+      offsets.begin(), offsets.end(), offset, [](const auto& accessed, size_t offset) {
+        return accessed.offset < offset;
+      });
+  CHECK(it != offsets.end() && it->offset == offset);
+  return *it;
+}
+// endregion digitalis
 
+OffsetCounterMap GetSortedOffsetCounters(const MachineIR* ir, const LoopAccesses& accesses) {
   OffsetCounterMap offset_counter_map(ir->arena());
-  for (size_t offset = 0; offset < sizeof(CPUState); offset++) {
-    int cnt = guest_access_count.at(offset);
-    if (cnt > 0) {
-      offset_counter_map.push_back({offset, cnt});
-    }
+  for (const auto& accessed : accesses.offsets) {
+    offset_counter_map.push_back({accessed.offset, accessed.count});
   }
 
   std::sort(offset_counter_map.begin(), offset_counter_map.end(), [](auto pair1, auto pair2) {
@@ -247,77 +312,16 @@ OffsetCounterMap GetSortedOffsetCounters(MachineIR* ir, Loop* loop) {
   return offset_counter_map;
 }
 
-// region digitalis
-// A CPU-state slot accessed at more than one width cannot be hoisted into a
-// single mapped register: the pre-loop load and post-loop store are emitted at
-// the width of the FIRST access seen, so a slot read once as 64-bit MOVSD and
-// once as 128-bit MOVDQA would either load only half the register or write back
-// a half-stale one. Leave such slots in memory.
-//
-// The same holds for a slot whose bytes another offset's access also covers
-// (PMULL2 reads the upper half of a vector register at its own offset): a
-// register mapped for either offset would hide the other access's write, or
-// miss it. Leave both slots in memory.
-ArenaVector<bool> FindUnmappableOffsets(const MachineIR* ir, const Loop* loop) {
-  ArenaVector<bool> unmappable(sizeof(CPUState), false, ir->arena());
-  ArenaVector<int> seen_width(sizeof(CPUState), 0, ir->arena());
-  ArenaVector<int> byte_owner(sizeof(CPUState), -1, ir->arena());
-  for (auto* bb : *loop) {
-    for (auto* base_insn : bb->insn_list()) {
-      if (!ir->IsCPUStateGet(base_insn) && !ir->IsCPUStatePut(base_insn)) {
-        continue;
-      }
-      auto* insn = AsMachineInsnX86_64(base_insn);
-      // A get and the put of the same register are different opcodes, so
-      // compare the width each one moves rather than the opcode itself.
-      int width;
-      switch (insn->opcode()) {
-        case kMachineOpMovwRegMemBaseDisp:
-        case kMachineOpMovwMemBaseDispReg:
-          width = 2;
-          break;
-        case kMachineOpMovdqaXRegMemBaseDisp:
-        case kMachineOpMovdqaMemBaseDispXReg:
-          width = 16;
-          break;
-        default:
-          width = 8;
-          break;
-      }
-      auto& seen = seen_width.at(insn->disp());
-      if (seen == 0) {
-        seen = width;
-      } else if (seen != width) {
-        unmappable.at(insn->disp()) = true;
-      }
-      int disp = static_cast<int>(insn->disp());
-      for (int byte = disp; byte < disp + width && byte < static_cast<int>(sizeof(CPUState));
-           byte++) {
-        int owner = byte_owner.at(byte);
-        if (owner >= 0 && owner != disp) {
-          unmappable.at(owner) = true;
-          unmappable.at(disp) = true;
-        }
-        byte_owner.at(byte) = disp;
-      }
-    }
-  }
-  return unmappable;
-}
-// endregion digitalis
-
 void OptimizeLoop(MachineIR* machine_ir, Loop* loop, const OptimizeLoopParams& params) {
-  OffsetCounterMap sorted_offsets = GetSortedOffsetCounters(machine_ir, loop);
+  const auto accesses = CollectLoopAccesses(machine_ir, loop);
+  OffsetCounterMap sorted_offsets = GetSortedOffsetCounters(machine_ir, accesses);
   ArenaVector<bool> optimized_offsets(sizeof(CPUState), false, machine_ir->arena());
-  // region digitalis
-  auto unmappable_offsets = FindUnmappableOffsets(machine_ir, loop);
-  // endregion digitalis
 
   size_t general_reg_count = 0;
   size_t simd_reg_count = 0;
   for (auto [offset, unused_counter] : sorted_offsets) {
     // region digitalis
-    if (unmappable_offsets.at(offset)) {
+    if (accesses.At(offset).is_unmappable) {
       continue;
     }
     // Never hoist the guest flags slot into a register around a loop. Upstream's
@@ -349,27 +353,40 @@ void OptimizeLoop(MachineIR* machine_ir, Loop* loop, const OptimizeLoopParams& p
   }
 
   MemRegMap mem_reg_map(sizeof(CPUState), std::nullopt, machine_ir->arena());
-  // Replace gets and puts with copy and update mem_reg_map.
-  for (auto* bb : *loop) {
-    for (auto insn_it = bb->insn_list().begin(); insn_it != bb->insn_list().end(); insn_it++) {
-      // Skip insn if it accesses regs with low priority
-      if (machine_ir->IsCPUStateGet(*insn_it) || machine_ir->IsCPUStatePut(*insn_it)) {
-        auto insn = AsMachineInsnX86_64(*insn_it);
-        if (!optimized_offsets.at(insn->disp())) {
-          continue;
-        }
-
-        if (machine_ir->IsCPUStateGet(insn)) {
-          ReplaceGetAndUpdateMap(machine_ir, insn_it, mem_reg_map);
-        } else if (machine_ir->IsCPUStatePut(insn)) {
-          ReplacePutAndUpdateMap(machine_ir, insn_it, mem_reg_map);
-        }
+  // region digitalis
+  // One 128-bit access makes the mapped register hold the whole slot, also
+  // when a 64-bit access comes first.
+  for (auto insn_it : accesses.insns) {
+    if (GetContextAccess(*insn_it).size == 16) {
+      auto disp = AsMachineInsnX86_64(*insn_it)->disp();
+      if (optimized_offsets.at(disp) && !mem_reg_map[disp].has_value()) {
+        mem_reg_map[disp] = {machine_ir->AllocVReg(), MovType::kMovdqa, false};
       }
     }
   }
+  // endregion digitalis
+  // Replace gets and puts with copy and update mem_reg_map.
+  for (auto insn_it : accesses.insns) {
+    // Skip insn if it accesses regs with low priority
+    if (!optimized_offsets.at(AsMachineInsnX86_64(*insn_it)->disp())) {
+      continue;
+    }
 
-  GenerateGetsInPreloop(machine_ir, loop, mem_reg_map);
-  GeneratePutsInPostloop(machine_ir, loop, mem_reg_map);
+    if (machine_ir->IsCPUStateGet(*insn_it)) {
+      ReplaceGetAndUpdateMap(machine_ir, insn_it, mem_reg_map);
+    } else {
+      ReplacePutAndUpdateMap(machine_ir, insn_it, mem_reg_map);
+    }
+  }
+
+  ArenaVector<size_t> mapped_offsets(machine_ir->arena());
+  for (const auto& accessed : accesses.offsets) {
+    if (optimized_offsets[accessed.offset]) {
+      mapped_offsets.push_back(accessed.offset);
+    }
+  }
+  GenerateGetsInPreloop(machine_ir, loop, mem_reg_map, mapped_offsets);
+  GeneratePutsInPostloop(machine_ir, loop, mem_reg_map, mapped_offsets);
 }
 
 bool ContainsCall(Loop* loop) {
@@ -410,7 +427,29 @@ void OptimizeLoopTree(MachineIR* machine_ir, LoopTreeNode* node, PredicateFuncti
   }
 }
 
+// region digitalis
+// Every loop, whatever the order of the blocks, has an edge that doesn't lead
+// to a later block. Most regions have no such edge.
+bool MayHaveLoops(const MachineIR* machine_ir) {
+  ArenaVector<bool> is_behind(machine_ir->NumBasicBlocks(), false, machine_ir->arena());
+  for (auto* bb : machine_ir->bb_list()) {
+    is_behind[bb->id()] = true;
+    for (auto* edge : bb->out_edges()) {
+      if (is_behind[edge->dst()->id()]) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+// endregion digitalis
+
 void RemoveLoopGuestContextAccesses(MachineIR* machine_ir) {
+  // region digitalis
+  if (!MayHaveLoops(machine_ir)) {
+    return;
+  }
+  // endregion digitalis
   // TODO(b/203826752): Provide a better heuristic for deciding which loop to optimize.
   auto loop_tree = BuildLoopTree(machine_ir);
   if (IsConfigFlagSet(kVerboseTranslation) && machine_ir->contains_irreducible_loops()) {

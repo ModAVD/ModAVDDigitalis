@@ -21,8 +21,12 @@
 #include <optional>
 #include <utility>
 
+// region digitalis
+#include "berberis/backend/x86_64/local_guest_context_optimizer.h"
+// endregion digitalis
 #include "berberis/backend/x86_64/machine_ir.h"
 #include "berberis/backend/x86_64/machine_ir_analysis.h"
+#include "berberis/base/arena_alloc.h"
 #include "berberis/base/arena_vector.h"
 
 namespace berberis::x86_64 {
@@ -45,20 +49,53 @@ void ReplaceGetAndUpdateMap(MachineIR* ir,
 void ReplacePutAndUpdateMap(MachineIR* ir,
                             const MachineInsnList::iterator insn_it,
                             MemRegMap& mem_reg_map);
-void GenerateGetInsns(MachineIR* ir, MachineBasicBlock* bb, const MemRegMap& mem_reg_map);
-void GeneratePutInsns(MachineIR* ir, MachineBasicBlock* bb, const MemRegMap& mem_reg_map);
-void GenerateGetsInPreloop(MachineIR* ir, const Loop* loop, const MemRegMap& mem_reg_map);
-void GeneratePutsInPostloop(MachineIR* ir, const Loop* loop, const MemRegMap& mem_reg_map);
-ArenaVector<int> CountGuestRegAccesses(const MachineIR* ir, const Loop* loop);
+// region digitalis
+// mapped_offsets lists the offsets that have a value in mem_reg_map, in ascending order.
+void GenerateGetInsns(MachineIR* ir,
+                      MachineBasicBlock* bb,
+                      const MemRegMap& mem_reg_map,
+                      const ArenaVector<size_t>& mapped_offsets);
+void GeneratePutInsns(MachineIR* ir,
+                      MachineBasicBlock* bb,
+                      const MemRegMap& mem_reg_map,
+                      const ArenaVector<size_t>& mapped_offsets);
+void GenerateGetsInPreloop(MachineIR* ir,
+                           const Loop* loop,
+                           const MemRegMap& mem_reg_map,
+                           const ArenaVector<size_t>& mapped_offsets);
+void GeneratePutsInPostloop(MachineIR* ir,
+                            const Loop* loop,
+                            const MemRegMap& mem_reg_map,
+                            const ArenaVector<size_t>& mapped_offsets);
+
+struct AccessedOffset {
+  size_t offset;
+  int count;
+  // The class and the size of the first access, or 16 if any access has that size.
+  ContextAccess access;
+  // The loop must keep the offset in memory: accessed at more than one width
+  // (other than 64 and 128 bits of a SIMD slot), or overlapping another accessed
+  // offset's bytes.
+  bool is_unmappable;
+};
+
+// The loads and stores of the guest context in a loop.
+struct LoopAccesses {
+  explicit LoopAccesses(Arena* arena) : insns(arena), offsets(arena) {}
+
+  // The loop must access the offset.
+  const AccessedOffset& At(size_t offset) const;
+
+  // In the order of the loop's blocks.
+  ArenaVector<MachineInsnList::iterator> insns;
+  // In ascending order.
+  ArenaVector<AccessedOffset> offsets;
+};
+LoopAccesses CollectLoopAccesses(const MachineIR* ir, const Loop* loop);
+// endregion digitalis
 
 using OffsetCounterMap = ArenaVector<std::pair<size_t, int>>;
-OffsetCounterMap GetSortedOffsetCounters(MachineIR* ir, Loop* loop);
-
-// region digitalis
-// Offsets the loop must keep in memory: accessed at more than one width, or
-// overlapping another accessed offset's bytes.
-ArenaVector<bool> FindUnmappableOffsets(const MachineIR* ir, const Loop* loop);
-// endregion digitalis
+OffsetCounterMap GetSortedOffsetCounters(const MachineIR* ir, const LoopAccesses& accesses);
 
 struct OptimizeLoopParams {
   size_t general_reg_limit = 12;

@@ -26,6 +26,9 @@
 #include "berberis/base/forever_alloc.h"
 #include "berberis/base/forever_map.h"
 #include "berberis/code_gen_lib/gen_wrapper.h"
+// region digitalis
+#include "berberis/guest_os_primitives/scoped_pending_signals.h"
+// endregion
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/host_code.h"
@@ -60,6 +63,8 @@ class WrapperCache {
     return g_wrapper_cache;
   }
 
+  std::mutex& MutexForFork() { return mutex_; }
+
   HostCode Find(GuestAddr pc, const char* signature, HostCode guest_runner) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = map_.find(std::make_tuple(pc, signature, guest_runner));
@@ -76,7 +81,13 @@ class WrapperCache {
     std::pair<WrapperMap::iterator, bool> res = map_.insert(
         std::make_pair(std::make_tuple(pc, std::string(signature), guest_runner), nullptr));
     if (res.second) {
-      res.first->second = AsHostCode(GetFunctionWrapperCodePoolInstance()->Add(mc));
+      // region digitalis
+      HostCodeAddr code = GetFunctionWrapperCodePoolInstance()->Add(mc);
+      if (code == kNullHostCodeAddr) {
+        FATAL("No code memory left to wrap guest function 0x%zx", static_cast<size_t>(pc));
+      }
+      res.first->second = AsHostCode(code);
+      // endregion
     }
     return res.first->second;
   }
@@ -108,6 +119,10 @@ IsAddressGuestExecutableFunc g_is_address_guest_executable_func = nullptr;
 
 }  // namespace
 
+std::mutex& GuestFunctionWrapperMutexForFork() {
+  return WrapperCache::GetInstance()->MutexForFork();
+}
+
 void InitGuestFunctionWrapper(IsAddressGuestExecutableFunc func) {
   g_is_address_guest_executable_func = func;
 }
@@ -120,6 +135,9 @@ HostCode WrapGuestFunctionImpl(GuestAddr pc,
     return nullptr;
   }
 
+  // region digitalis
+  ScopedGuestSignalsDeferrer signals_deferrer;
+  // endregion
   HostCode guest_runner = AsHostCode(runner);
   WrapperCache* wrapper_cache = WrapperCache::GetInstance();
   HostCode wrapper = wrapper_cache->Find(pc, signature, guest_runner);
@@ -141,6 +159,7 @@ HostCode WrapGuestFunctionImpl(GuestAddr pc,
 }
 
 GuestAddr SlowFindGuestAddrByWrapperAddr(void* wrapper_addr) {
+  ScopedGuestSignalsDeferrer signals_deferrer;
   return WrapperCache::GetInstance()->SlowFindGuestAddrByWrapperAddr(wrapper_addr);
 }
 

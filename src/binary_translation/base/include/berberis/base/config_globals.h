@@ -46,6 +46,13 @@ const char* GetTracingConfig();
 const char* GetTranslationModeConfig();
 
 const char* GetProfilingConfig();
+// Lower every guest barrier that needs a host fence to MFENCE (see StoreLoadFence of the
+// translators). For diagnosis.
+bool AreMfenceBarriersForced();
+
+// Optimize hot regions on a thread of their own instead of the one that runs them. On by default;
+// berberis.optimizer_thread=0 turns it off.
+[[nodiscard]] bool IsOptimizerThreadEnabled();
 
 uintptr_t GetEntryPointOverride();
 
@@ -81,11 +88,9 @@ enum ConfigFlag {
   kDisableLinkJumpsWithinRegion,
   kGlobalContextOptimization,
   // region digitalis
-  // Skip the MachineIR validation passes in GenCode. The checks stay on by
-  // default (host tests and any product that does not opt out); a product can
-  // ship ro.berberis.flags=disable-ir-check to drop the per-translation
-  // validation cost in production.
-  kDisableIrCheck,
+  // Validate the MachineIR of every optimized region in GenCode. The tests turn
+  // it on; on a device it costs compile time and is off by default.
+  kEnableIrCheck,
   // Read the host bionic pthread_internal_t* for a new guest thread from
   // TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE instead of TLS_SLOT_THREAD_ID. Set this
   // when the translator runs on a glibc host under a bionic compatibility
@@ -97,10 +102,19 @@ enum ConfigFlag {
   // real bionic host.
   kGlibcHostThreadIdHandoff,
   // endregion
+  // Opt-in sampled ARM64 runtime statistics (not the gear-up counter).
+  kRuntimeDiagnostics,
   kNumConfigFlags
 };
 
 [[nodiscard]] bool IsConfigFlagSet(ConfigFlag flag);
+
+// Cache the diagnostic opt-in (like other process configuration) so the
+// default execution path does not access counters or format log arguments.
+inline bool RuntimeDiagnosticsEnabled() {
+  static const bool enabled = IsConfigFlagSet(kRuntimeDiagnostics);
+  return enabled;
+}
 
 }  // namespace berberis
 

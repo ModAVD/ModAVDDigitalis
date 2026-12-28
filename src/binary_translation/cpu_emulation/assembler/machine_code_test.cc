@@ -18,6 +18,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <cstring>
 
 #include "berberis/assembler/machine_code.h"
 
@@ -46,6 +47,56 @@ TEST(MachineCodeTest, Add) {
   EXPECT_EQ(0x05, out[5]);
   EXPECT_EQ(0x06, out[6]);
   EXPECT_EQ(0x07, out[7]);
+}
+
+TEST(MachineCodeTest, AdjacentFieldsAtCapacityBoundary) {
+  MachineCode paired;
+  MachineCode singles;
+  for (int i = 0; i < 1023; ++i) {
+    paired.AddU8(0x75);
+    singles.AddU8(0x75);
+  }
+  for (int i = 0; i < 1024; ++i) {
+    const int16_t sib = static_cast<int16_t>(0xa480 + i);
+    const int32_t disp = -5000 - i;
+    paired.AddPair(sib, disp);
+    paired.AddPair(uint8_t{0x45}, int8_t{-128});
+    singles.Add(sib);
+    singles.Add(disp);
+    singles.AddU8(0x45);
+    singles.Add<int8_t>(-128);
+  }
+  ASSERT_EQ(paired.install_size(), singles.install_size());
+  EXPECT_EQ(memcmp(paired.AddrAs<uint8_t>(0), singles.AddrAs<uint8_t>(0), paired.install_size()), 0);
+  paired.Reset();
+  paired.AddPair(uint8_t{0x80}, int32_t{127});
+  EXPECT_EQ(paired.install_size(), 5u);
+  EXPECT_EQ(*paired.AddrAs<uint8_t>(0), 0x80);
+}
+
+TEST(MachineCodeTest, KeepsCodeWhenItGrows) {
+  constexpr uint32_t kNumWords = 10000;
+  const uint8_t sequence[5000] = {1, 2, 3};
+  MachineCode mc;
+
+  // The code generated after Reset() takes the place of the old one.
+  for (int i = 0; i < 2; ++i) {
+    mc.Reset();
+    EXPECT_EQ(mc.code_offset(), 0u);
+    for (uint32_t word = 0; word < kNumWords; ++word) {
+      mc.Add(word + i);
+    }
+    mc.AddSequence(sequence, sizeof(sequence));
+    mc.AddU8(0xff);
+    ASSERT_EQ(mc.install_size(), kNumWords * sizeof(uint32_t) + sizeof(sequence) + 1);
+
+    for (uint32_t word = 0; word < kNumWords; ++word) {
+      ASSERT_EQ(*mc.AddrAs<uint32_t>(word * sizeof(uint32_t)), word + i);
+    }
+    const uint32_t offset = kNumWords * sizeof(uint32_t);
+    EXPECT_EQ(memcmp(mc.AddrAs<uint8_t>(offset), sequence, sizeof(sequence)), 0);
+    EXPECT_EQ(*mc.AddrAs<uint8_t>(offset + sizeof(sequence)), 0xff);
+  }
 }
 
 TEST(MachineCodeTest, RelocRecoveryPoint) {

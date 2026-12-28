@@ -16,6 +16,7 @@
 
 #include "gtest/gtest.h"
 
+#include <cstddef>
 #include <tuple>
 
 #include "berberis/backend/x86_64/insn_folding.h"
@@ -23,10 +24,14 @@
 #include "berberis/backend/code_emitter.h"  // for CodeEmitter::Condition
 #include "berberis/backend/x86_64/machine_ir.h"
 #include "berberis/backend/x86_64/machine_ir_builder.h"
+#include "berberis/backend/x86_64/machine_ir_check.h"
 #include "berberis/base/algorithm.h"
 #include "berberis/base/arena_alloc.h"
 #include "berberis/device_arch_info/x86_64/device_arch_info.h"
 #include "berberis/guest_state/guest_addr.h"
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/runtime_primitives/translation_cache.h"
+#endif
 
 #include "x86_64/read_flags_variants_test_helper.h"
 
@@ -177,7 +182,7 @@ void TryTwoImmediatesRegImmInsnFolding(uint64_t imm1, int32_t imm2, uint64_t exp
   MachineReg flags = machine_ir.AllocVReg();
 
   builder.StartBasicBlock(bb);
-  if (kInsnIs64Bit) {
+  if (kInsnIs64Bit || imm1 != static_cast<uint32_t>(imm1)) {
     builder.Gen<MovqRegImm>(vreg1, imm1);
   } else {
     builder.Gen<MovlRegImm>(vreg1, static_cast<uint32_t>(imm1));
@@ -214,7 +219,7 @@ void TryTwoImmediatesRegRegInsnFolding(uint64_t imm1, uint64_t imm2, uint64_t ex
   MachineReg flags = machine_ir.AllocVReg();
 
   builder.StartBasicBlock(bb);
-  if (kInsnIs64Bit) {
+  if (kInsnIs64Bit || imm1 != static_cast<uint32_t>(imm1)) {
     builder.Gen<MovqRegImm>(vreg1, imm1);
     builder.Gen<MovqRegImm>(vreg2, imm2);
   } else {
@@ -539,6 +544,62 @@ void TryReplaceWriteFlagsAfterSubWithCmpRegImmInsn() {
   EXPECT_EQ(bb->insn_list().size(), 5UL);
 }
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+TEST(InsnFoldingTest, ConstantIndirectTargetsUseAllocatedSlotsOnly) {
+  auto* cache = TranslationCache::GetInstance();
+  constexpr GuestAddr kTarget = 0x8000'1000;
+  (void)cache->GetHostCodePtr(kTarget);
+  GuestAddr unused = 0x1234'0000'0000ULL;
+  for (; unused < 0x1235'0000'0000ULL; unused += 1u << 24) {
+    if (!cache->GetHostCodePtrIfAllocated(unused)) break;
+  }
+  ASSERT_LT(unused, 0x1235'0000'0000ULL);
+  ASSERT_EQ(cache->GetHostCodePtrIfAllocated(unused), nullptr);
+  enum class Input { kMovq, kMovl, kCopy, kOverwritten, kDynamic };
+  const auto check = [&](Input input, uint64_t value, bool folded) {
+    Arena arena;
+    MachineIR ir(&arena);
+    auto* bb = ir.NewBasicBlock();
+    MachineIRBuilder builder(&ir);
+    builder.StartBasicBlock(bb);
+    MachineReg reg = ir.AllocVReg();
+    if (input == Input::kDynamic) {
+      builder.GenGet(reg, offsetof(ThreadState, cpu.x[0]));
+    } else if (input == Input::kMovl) {
+      builder.Gen<MovlRegImm>(reg, static_cast<uint32_t>(value));
+    } else {
+      builder.Gen<MovqRegImm>(reg, value);
+      if (input == Input::kCopy || input == Input::kOverwritten) {
+        auto copy = ir.AllocVReg();
+        builder.Gen<Copy>(copy, reg, kMeta<&kGeneralReg64>);
+        if (input == Input::kOverwritten) {
+          builder.Gen<MovqRegImm>(reg, uint64_t{0});
+        }
+        reg = copy;
+      }
+    }
+    builder.Gen<IndirectJump>(reg);
+    const auto* last = *FoldInsnsAndGetLastInsnIt(&ir, bb);
+    if (folded) {
+      ASSERT_EQ(last->opcode(), kMachineOpJump);
+      const auto* jump = static_cast<const Jump*>(last);
+      EXPECT_EQ(jump->target(), static_cast<GuestAddr>(value));
+      EXPECT_EQ(jump->kind(), Jump::Kind::kJumpWithPendingSignalsCheck);
+    } else {
+      EXPECT_EQ(last->opcode(), kMachineOpIndirectJump);
+    }
+  };
+  check(Input::kMovq, kTarget, true);
+  check(Input::kMovl, kTarget, true);
+  check(Input::kCopy, kTarget, true);
+  check(Input::kOverwritten, kTarget, false);
+  check(Input::kDynamic, 0, false);
+  check(Input::kMovq, unused, false);
+  check(Input::kMovq, kTarget | uint64_t{0xab00'0000'0000'0000ULL}, false);
+  EXPECT_EQ(cache->GetHostCodePtrIfAllocated(unused), nullptr);
+}
+#endif
+
 TEST(InsnFoldingTest, DefMapGetsLatestDef) {
   Arena arena;
   MachineIR machine_ir(&arena);
@@ -667,7 +728,6 @@ TEST(InsnFoldingTest, DefMapHandlesNewlyAllocatedVreg) {
   EXPECT_EQ(kMachineOpSubqRegReg, vreg2_def_insn->opcode());
   EXPECT_EQ(0, vreg2_get_result.def_insn_index);
   EXPECT_EQ(0, vreg2_get_result.def_insn_reg_pos);
-  EXPECT_FALSE(vreg2_get_result.value_is_live_in);
 }
 
 TEST(InsnFoldingTest, DefMapHandlesLiveIns) {
@@ -678,6 +738,7 @@ TEST(InsnFoldingTest, DefMapHandlesLiveIns) {
   MachineIRBuilder builder(&machine_ir);
 
   MachineReg live_in_vreg = machine_ir.AllocVReg();
+  MachineReg other_vreg = machine_ir.AllocVReg();
 
   builder.StartBasicBlock(bb);
   bb->live_in().push_back(live_in_vreg);
@@ -687,23 +748,76 @@ TEST(InsnFoldingTest, DefMapHandlesLiveIns) {
   DefMap def_map(&machine_ir);
   def_map.ProcessLiveIns(bb);
 
-  auto get_result_opt = def_map.GetForTesting(live_in_vreg);
-  ASSERT_TRUE(get_result_opt.has_value());
-
-  auto get_result = get_result_opt.value();
-  EXPECT_EQ(get_result.def_insn_it, bb->insn_list().end());
-  EXPECT_EQ(get_result.def_insn_index, 0);
-  EXPECT_EQ(get_result.def_insn_reg_pos, 0);
-  EXPECT_TRUE(get_result.value_is_live_in);
+  // The value is live, but no insn defines it.
+  EXPECT_TRUE(def_map.IsRegisterValueStillLive(live_in_vreg, 1));
+  EXPECT_FALSE(def_map.IsRegisterValueStillLive(other_vreg, 1));
+  EXPECT_EQ(def_map.FindNonCopyDef(live_in_vreg), nullptr);
 
   def_map.ProcessInsn(bb->insn_list().begin());
-  get_result_opt = def_map.GetForTesting(live_in_vreg);
-  ASSERT_TRUE(get_result_opt.has_value());
-  get_result = get_result_opt.value();
-  EXPECT_EQ(get_result.def_insn_it, bb->insn_list().begin());
-  EXPECT_EQ(get_result.def_insn_index, 1);
-  EXPECT_EQ(get_result.def_insn_reg_pos, 0);
-  EXPECT_FALSE(get_result.value_is_live_in);
+  EXPECT_FALSE(def_map.IsRegisterValueStillLive(live_in_vreg, 1));
+  EXPECT_TRUE(def_map.IsRegisterValueStillLive(live_in_vreg, 2));
+  const auto* def = def_map.FindNonCopyDef(live_in_vreg);
+  ASSERT_NE(def, nullptr);
+  EXPECT_EQ(def->def_insn_it, bb->insn_list().begin());
+  EXPECT_EQ(def->def_insn_index, 1);
+  EXPECT_EQ(def->def_insn_reg_pos, 0);
+}
+
+TEST(InsnFoldingTest, DefMapHandlesSourceOverwrittenAfterCopy) {
+  Arena arena;
+  MachineIR machine_ir(&arena);
+
+  auto* bb = machine_ir.NewBasicBlock();
+  MachineIRBuilder builder(&machine_ir);
+
+  MachineReg vreg1 = machine_ir.AllocVReg();
+  MachineReg vreg2 = machine_ir.AllocVReg();
+
+  builder.StartBasicBlock(bb);
+  builder.Gen<Copy>(vreg2, vreg1, kMeta<&kGeneralReg64>);
+  builder.Gen<MovqRegImm>(vreg1, 1);
+
+  DefMap def_map(&machine_ir);
+  def_map.ProcessLiveIns(bb);
+  def_map.ProcessInsn(bb->insn_list().begin());
+  def_map.ProcessInsn(std::next(bb->insn_list().begin()));
+
+  EXPECT_NE(def_map.FindNonCopyDef(vreg1), nullptr);
+  EXPECT_EQ(def_map.FindNonCopyDef(vreg2), nullptr);
+}
+
+TEST(InsnFoldingTest, DefMapForgetsPreviousBasicBlock) {
+  Arena arena;
+  MachineIR machine_ir(&arena);
+
+  auto* bb1 = machine_ir.NewBasicBlock();
+  auto* bb2 = machine_ir.NewBasicBlock();
+  MachineIRBuilder builder(&machine_ir);
+
+  MachineReg vreg1 = machine_ir.AllocVReg();
+  MachineReg vreg2 = machine_ir.AllocVReg();
+  bb1->live_in().push_back(vreg2);
+
+  builder.StartBasicBlock(bb1);
+  builder.Gen<MovqOpReg>({.base = kCPUStatePointer, .disp = 0}, vreg2);
+  builder.Gen<MovqRegImm>(vreg1, 1);
+  builder.StartBasicBlock(bb2);
+  builder.Gen<Copy>(vreg2, vreg1, kMeta<&kGeneralReg64>);
+
+  DefMap def_map(&machine_ir);
+  def_map.ProcessLiveIns(bb1);
+  def_map.ProcessInsn(bb1->insn_list().begin());
+  def_map.ProcessInsn(std::next(bb1->insn_list().begin()));
+  EXPECT_FALSE(def_map.IsContextReadActive(0));
+
+  def_map.Initialize();
+  def_map.ProcessLiveIns(bb2);
+  EXPECT_FALSE(def_map.GetForTesting(vreg1).has_value());
+  EXPECT_FALSE(def_map.IsRegisterValueStillLive(vreg2, 100));
+  EXPECT_TRUE(def_map.IsContextReadActive(0));
+  def_map.ProcessInsn(bb2->insn_list().begin());
+  EXPECT_TRUE(def_map.GetForTesting(vreg2).has_value());
+  EXPECT_EQ(def_map.FindNonCopyDef(vreg2), nullptr);
 }
 
 TEST(InsnFoldingTest, MovFolding) {
@@ -1354,6 +1468,9 @@ TEST(InsnFoldingTest, FoldTwoImmediatesRegImmInsn32) {
       imm, static_cast<int32_t>(0xf0f0'f0f0), imm - uint32_t{0xf0f0'f0f0});
   TryTwoImmediatesRegImmInsnFolding<ShllRegImm, false>(imm, 10, imm << 10);
   TryTwoImmediatesRegImmInsnFolding<ShrlRegImm, false>(imm, 11, imm >> 11);
+  // A 32-bit shift sees only the low half of a wider constant.
+  TryTwoImmediatesRegImmInsnFolding<ShrlRegImm, false>(
+      uint64_t{0x9abc'def0'0000'0000} | imm, 11, imm >> 11);
 }
 
 TEST(InsnFoldingTest, FoldTwoImmediatesRegImmInsn64) {
@@ -1382,6 +1499,8 @@ TEST(InsnFoldingTest, FoldTwoImmediatesRegRegInsn32) {
   TryTwoImmediatesRegRegInsnFolding<SublRegReg, false>(imm1, imm2, imm1 - imm2);
   TryTwoImmediatesRegRegInsnFolding<ShllRegReg, false>(imm1, 10, imm1 << 10);
   TryTwoImmediatesRegRegInsnFolding<ShrlRegReg, false>(imm1, 11, imm1 >> 11);
+  TryTwoImmediatesRegRegInsnFolding<ShrlRegReg, false>(
+      uint64_t{0x9abc'def0'0000'0000} | imm1, 11, imm1 >> 11);
 }
 
 TEST(InsnFoldingTest, FoldTwoImmediatesRegRegInsn64) {
@@ -1426,7 +1545,7 @@ TEST(InsnFoldingTest, ContextAccessInfoGetsCorrectContextReadUsageValue) {
   builder.Gen<AddqRegReg, kNoSSA>(vreg6, vreg5, flags);
 
   ContextAccessInfo context_access_info(&machine_ir);
-  context_access_info.Initialize(bb->insn_list());
+  context_access_info.Initialize(bb->insn_list().begin(), bb->insn_list().end());
   // Two insns use a register which contains value stored in kCPUStatePointer + 4, so
   // GetContextReadUsageCount(4) should return 2.
   EXPECT_EQ(context_access_info.GetContextReadUsageCount(4), uint32_t{2});  //
@@ -1504,7 +1623,7 @@ TEST(InsnFoldingTest, ReadContextFoldingCancelledIfIncreasesMemoryAccesses) {
   ContextAccessInfo context_access_info(&machine_ir);
   DefMap def_map(&machine_ir);
   InsnFolding insn_folder(def_map, context_access_info, &machine_ir);
-  context_access_info.Initialize(bb->insn_list());
+  context_access_info.Initialize(bb->insn_list().begin(), bb->insn_list().end());
   def_map.Initialize();
   def_map.ProcessInsn(bb->insn_list().begin());
   auto insn_to_fold_it = std::prev(bb->insn_list().end());
@@ -1515,11 +1634,93 @@ TEST(InsnFoldingTest, ReadContextFoldingCancelledIfIncreasesMemoryAccesses) {
   builder.Gen<Copy>(vreg3, vreg1, kMeta<&kGeneralReg64>);
   builder.Gen<AddqRegReg, kNoSSA>(vreg4, vreg3, flags);
 
-  context_access_info.Initialize(bb->insn_list());
+  context_access_info.Initialize(bb->insn_list().begin(), bb->insn_list().end());
   std::tie(folding_type, insn) = insn_folder.TryFoldContextReadForTesting(*insn_to_fold_it, 1);
   // Basic block has two usages of context read value, so we do not expect the optimization to
   // occur.
   ASSERT_EQ(folding_type, FoldingType::kImpossible);
+}
+
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+TEST(InsnFoldingTest, ContextReadLiveThroughCopyUnlessOverwritten) {
+  for (bool overwrite : {false, true}) {
+    Arena arena;
+    MachineIR ir(&arena);
+    MachineIRBuilder builder(&ir);
+    auto* bb = ir.NewBasicBlock();
+    auto* next = ir.NewBasicBlock();
+    ir.AddEdge(bb, next);
+    auto read = ir.AllocVReg();
+    auto copy = ir.AllocVReg();
+    auto flags = ir.AllocVReg();
+    builder.StartBasicBlock(bb);
+    builder.Gen<MovqRegOp>(read, {.base = kCPUStatePointer, .disp = 8});
+    builder.Gen<CmplRegImm>(read, 6, flags);
+    builder.Gen<Copy>(copy, read, kMeta<&kGeneralReg64>);
+    if (overwrite) builder.Gen<MovqRegImm>(copy, 42);
+    builder.Gen<Branch>(next);
+    bb->live_out() = {copy};
+    builder.StartBasicBlock(next);
+    next->live_in() = {copy};
+    builder.Gen<MovqOpReg>({.base = kCPUStatePointer, .disp = 16}, copy);
+    builder.Gen<Jump>(kNullGuestAddr);
+
+    FoldInsns(&ir);
+    ASSERT_EQ(CheckMachineIR(ir), kMachineIRCheckSuccess);
+    EXPECT_EQ((*std::next(bb->insn_list().begin()))->opcode(),
+              overwrite ? kMachineOpCmplMemBaseDispImm : kMachineOpCmplRegImm);
+  }
+}
+#endif
+// endregion
+
+// Both blocks read the same slot. What the first one does with the value must neither add to the
+// uses in the second one nor stand for them.
+TEST(InsnFoldingTest, ContextReadUsesAreCountedPerBasicBlock) {
+  for (int num_uses : {1, 2}) {
+    Arena arena;
+    MachineIR machine_ir(&arena);
+    MachineIRBuilder builder(&machine_ir);
+    auto* bb1 = machine_ir.NewBasicBlock();
+    auto* bb2 = machine_ir.NewBasicBlock();
+    machine_ir.AddEdge(bb1, bb2);
+    MachineReg other_read = machine_ir.AllocVReg();
+    MachineReg read = machine_ir.AllocVReg();
+    MachineReg sum = machine_ir.AllocVReg();
+    MachineReg flags = machine_ir.AllocVReg();
+
+    builder.StartBasicBlock(bb1);
+    builder.Gen<MovqRegImm>(sum, 0);
+    builder.Gen<MovqRegOp>(other_read, {.base = kCPUStatePointer, .disp = 8});
+    builder.Gen<AddqRegReg, kNoSSA>(sum, other_read, flags);
+    builder.Gen<Branch>(bb2);
+    bb1->live_out() = {other_read, sum};
+
+    builder.StartBasicBlock(bb2);
+    bb2->live_in() = {other_read, sum};
+    builder.Gen<MovqRegOp>(read, {.base = kCPUStatePointer, .disp = 8});
+    builder.Gen<AddqRegReg, kNoSSA>(sum, other_read, flags);
+    for (int i = 0; i < num_uses; i++) {
+      builder.Gen<AddqRegReg, kNoSSA>(sum, read, flags);
+    }
+    builder.Gen<Jump>(kNullGuestAddr);
+
+    FoldInsns(&machine_ir);
+    ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
+
+    auto it = std::next(bb1->insn_list().begin(), 2);
+    // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    // other_read is also consumed by bb2, so its load must survive.
+    EXPECT_EQ((*it)->opcode(), kMachineOpAddqRegReg);
+#else
+    EXPECT_EQ((*it)->opcode(), kMachineOpAddqRegMemBaseDisp);
+#endif
+    // endregion
+    it = std::next(bb2->insn_list().begin(), 2);
+    EXPECT_EQ((*it)->opcode(), num_uses == 1 ? kMachineOpAddqRegMemBaseDisp : kMachineOpAddqRegReg);
+  }
 }
 
 TEST(InsnFoldingTest, ReadContextFoldingWorksWithNonContextWriteInsnBetweenContextReadAndValueUse) {

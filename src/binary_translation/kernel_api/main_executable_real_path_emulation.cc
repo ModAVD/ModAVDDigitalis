@@ -23,22 +23,30 @@
 
 namespace berberis {
 
-const char* TryReadLinkToMainExecutableRealPath(const char* pathname) {
+const char* TryMatchMainExecutableLink(dev_t device, ino_t inode) {
   ScopedErrno scoped_errno;
 
   // /proc/self/exe and /proc/<pid>/exe are the same file, as /proc/self is a link to /proc/<pid>!
   // So we only need to check if /proc/self/exe and 'pathname' refer to the same (link) file.
-  // lstat doesn't follow symlinks (we still want program_runner to be accessible by direct path)!
   // The st_ino and st_dev fields taken together uniquely identify the file within the system.
   // Do not cache /proc/self/exe lstat to handle situations after fork/clone!
-  struct stat cur_stat;
   struct stat exe_stat;
-  if (lstat(pathname, &cur_stat) == 0 && lstat("/proc/self/exe", &exe_stat) == 0 &&
-      cur_stat.st_ino == exe_stat.st_ino && cur_stat.st_dev == exe_stat.st_dev) {
-    return berberis::GetMainExecutableRealPath();
+  const char* executable = GetMainExecutableRealPath();
+  if (executable && lstat("/proc/self/exe", &exe_stat) == 0 && inode == exe_stat.st_ino &&
+      device == exe_stat.st_dev) {
+    return executable;
   }
-
   return nullptr;
+}
+
+const char* TryReadLinkToMainExecutableRealPath(const char* pathname) {
+  ScopedErrno scoped_errno;
+  struct stat cur_stat;
+  if (!GetMainExecutableRealPath() || lstat(pathname, &cur_stat) != 0 ||
+      !S_ISLNK(cur_stat.st_mode)) {
+    return nullptr;
+  }
+  return TryMatchMainExecutableLink(cur_stat.st_dev, cur_stat.st_ino);
 }
 
 }  // namespace berberis

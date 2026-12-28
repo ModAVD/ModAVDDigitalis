@@ -1173,7 +1173,7 @@
 
     const bool needs_fma =
         (args.opcode == Op::kFmla || args.opcode == Op::kFmls);
-    if (needs_fma && !host_platform::kHasFMA) {
+    if (needs_fma && (args.size == 0b10 || !host_platform::kHasFMA)) {
       if (args.size == 0b10) {
         EmitFmaSingle(PackFmaSingleArgs(args.rd,
                                         args.rn,
@@ -1435,7 +1435,7 @@
       return;
     }
     const bool needs_fma = (args.opcode == Op::kFmla || args.opcode == Op::kFmls);
-    if (needs_fma && !host_platform::kHasFMA) {
+    if (needs_fma && (args.size == 0b10 || !host_platform::kHasFMA)) {
       if (args.size == 0b10) {
         EmitFmaSingle(PackFmaSingleArgs(args.rd,
                                         args.rn,

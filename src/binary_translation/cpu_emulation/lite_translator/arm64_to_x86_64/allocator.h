@@ -18,6 +18,10 @@
 #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_ALLOCATOR_H_
 
 #include <algorithm>  // std::max
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 
 #include "berberis/assembler/x86_64.h"
@@ -157,17 +161,12 @@ class GpRegAllocator {
   static constexpr uint32_t kMaxPermanent = kNumRegister - kReservedTempRegs;
 
   std::optional<Register> Alloc() {
-    if (!CanAddPermanent()) {
+    if (!CanAddPermanent() || free_ == 0) {
       return std::nullopt;
     }
-    for (uint32_t i = 0; i < kNumRegister; i++) {
-      if (state_[i] == kFree) {
-        state_[i] = kPermanent;
-        permanent_count_++;
-        return kAllocatableRegisters<Register>[i];
-      }
-    }
-    return std::nullopt;
+    const int pos = std::countr_zero(free_);
+    Move(pos, free_, permanent_);
+    return kAllocatableRegisters<Register>[pos];
   }
 
   std::optional<Register> AllocTemp() {
@@ -176,39 +175,49 @@ class GpRegAllocator {
 
   template <typename Predicate>
   std::optional<Register> AllocTempIf(Predicate allowed) {
-    for (uint32_t i = kNumRegister; i-- > 0;) {
-      const auto reg = kAllocatableRegisters<Register>[i];
-      if (state_[i] == kFree && allowed(reg)) {
-        state_[i] = kTemp;
+    for (uint32_t left = free_; left != 0;) {
+      const int pos = std::bit_width(left) - 1;
+      const auto reg = kAllocatableRegisters<Register>[pos];
+      if (allowed(reg)) {
+        Move(pos, free_, temps_);
         return reg;
       }
+      left ^= uint32_t{1} << pos;
     }
     return std::nullopt;
   }
 
   void FreeTemps() {
-    for (auto& state : state_) {
-      if (state == kTemp || state == kReleased) {
-        state = kFree;
-      }
-    }
+    // Only permanent mappings survive an instruction. This returns
+    // both temporary and released registers to the pool in one step.
+    free_ = kPoolMask & ~permanent_;
+    temps_ = 0;
   }
 
-  [[nodiscard]] bool CanAddPermanent() const { return permanent_count_ < kMaxPermanent; }
+  [[nodiscard]] bool CanAddPermanent() const {
+    return static_cast<uint32_t>(std::popcount(permanent_)) < kMaxPermanent;
+  }
 
   [[nodiscard]] bool IsTemp(Register reg) const {
     int pos = PoolPosition(reg);
-    return pos >= 0 && state_[pos] == kTemp;
+    return pos >= 0 && ((temps_ >> pos) & 1);
+  }
+
+  // Replace a live mapping with a temporary. The number of permanent
+  // registers does not change, even with the mapping pool at capacity.
+  void Replace(Register old_reg, Register new_reg) {
+    Release(old_reg);
+    const int pos = PoolPosition(new_reg);
+    CHECK_GE(pos, 0);
+    Move(pos, temps_, permanent_);
   }
 
   // Temp -> permanent. The caller maps it to a guest register.
   void PromoteTemp(Register reg) {
     int pos = PoolPosition(reg);
     CHECK_GE(pos, 0);
-    CHECK_EQ(state_[pos], kTemp);
     CHECK(CanAddPermanent());
-    state_[pos] = kPermanent;
-    permanent_count_++;
+    Move(pos, temps_, permanent_);
   }
 
   // Permanent -> released: no longer a guest register's home, but not
@@ -216,25 +225,41 @@ class GpRegAllocator {
   void Release(Register reg) {
     int pos = PoolPosition(reg);
     CHECK_GE(pos, 0);
-    CHECK_EQ(state_[pos], kPermanent);
-    state_[pos] = kReleased;
-    permanent_count_--;
+    const uint32_t bit = uint32_t{1} << pos;
+    CHECK((permanent_ & bit) != 0);
+    permanent_ ^= bit;
+    // Keep the old mapping out of free_ until FreeTemps().
   }
 
  private:
-  enum State : uint8_t { kFree, kTemp, kPermanent, kReleased };
+  // Position by x86-64 GPR number, -1 outside the pool.
+  static constexpr auto kPoolPositions = [] {
+    std::array<int8_t, 16> positions;
+    positions.fill(-1);
+    for (uint32_t i = 0; i < kNumRegister; i++) {
+      positions[kAllocatableRegisters<Register>[i].GetPhysicalIndex()] = static_cast<int8_t>(i);
+    }
+    return positions;
+  }();
 
   static int PoolPosition(Register reg) {
-    for (uint32_t i = 0; i < kNumRegister; i++) {
-      if (kAllocatableRegisters<Register>[i] == reg) {
-        return static_cast<int>(i);
-      }
-    }
-    return -1;
+    const size_t num = reg.GetPhysicalIndex();
+    return num < kPoolPositions.size() ? kPoolPositions[num] : -1;
   }
 
-  State state_[kNumRegister]{};
-  uint32_t permanent_count_ = 0;
+  static void Move(int pos, uint32_t& from, uint32_t& to) {
+    const uint32_t bit = uint32_t{1} << pos;
+    CHECK((from & bit) != 0);
+    from ^= bit;
+    to |= bit;
+  }
+
+  // One bit per register. Released registers belong to none of these
+  // disjoint sets until the current instruction finishes.
+  static constexpr uint32_t kPoolMask = (uint32_t{1} << kNumRegister) - 1;
+  uint32_t free_ = kPoolMask;
+  uint32_t temps_ = 0;
+  uint32_t permanent_ = 0;
 };
 
 }  // namespace berberis

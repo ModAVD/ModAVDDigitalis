@@ -37,8 +37,12 @@ namespace {
   REG_FORM(Subss, Vsubss) \
   REG_FORM(Maxpd, Vmaxpd) \
   REG_FORM(Maxps, Vmaxps) \
+  REG_FORM(Maxsd, Vmaxsd) \
+  REG_FORM(Maxss, Vmaxss) \
   REG_FORM(Minpd, Vminpd) \
   REG_FORM(Minps, Vminps) \
+  REG_FORM(Minsd, Vminsd) \
+  REG_FORM(Minss, Vminss) \
   REG_FORM(Mulpd, Vmulpd) \
   REG_FORM(Mulps, Vmulps) \
   REG_FORM(Mulsd, Vmulsd) \
@@ -57,6 +61,8 @@ namespace {
   REG_FORM(Paddw, Vpaddw) \
   REG_FORM(Pand, Vpand) \
   REG_FORM(Pandn, Vpandn) \
+  REG_FORM(Pavgb, Vpavgb) \
+  REG_FORM(Pavgw, Vpavgw) \
   REG_FORM(Pcmpeqb, Vpcmpeqb) \
   REG_FORM(Pcmpeqd, Vpcmpeqd) \
   REG_FORM(Pcmpeqq, Vpcmpeqq) \
@@ -82,6 +88,7 @@ namespace {
   REG_FORM(Pminuw, Vpminuw) \
   REG_FORM(Pmuldq, Vpmuldq) \
   REG_FORM(Pmulhrsw, Vpmulhrsw) \
+  REG_FORM(Pmulhuw, Vpmulhuw) \
   REG_FORM(Pmulhw, Vpmulhw) \
   REG_FORM(Pmulld, Vpmulld) \
   REG_FORM(Pmullw, Vpmullw) \
@@ -126,6 +133,34 @@ bool HasVexForm(MachineOpcode opcode) {
 #undef DRION_VEX_REG_CASE
 #undef DRION_VEX_IMM_CASE
     return true;
+    default:
+      return false;
+  }
+}
+
+// The operations that write all of their destination and only read another
+// register, for which the frontend often names the destination as well.
+bool IsUnary(MachineOpcode opcode) {
+  switch (opcode) {
+    case kMachineOpCvtdq2psXRegXReg:
+    case kMachineOpCvtpd2psXRegXReg:
+    case kMachineOpCvtps2pdXRegXReg:
+    case kMachineOpCvttps2dqXRegXReg:
+    case kMachineOpPabsdXRegXReg:
+    case kMachineOpPmovsxbwXRegXReg:
+    case kMachineOpPmovsxdqXRegXReg:
+    case kMachineOpPmovsxwdXRegXReg:
+    case kMachineOpPmovzxbwXRegXReg:
+    case kMachineOpPmovzxdqXRegXReg:
+    case kMachineOpPmovzxwdXRegXReg:
+    case kMachineOpPshufdXRegXRegImm:
+    case kMachineOpPshufhwXRegXRegImm:
+    case kMachineOpPshuflwXRegXRegImm:
+    case kMachineOpRoundpdXRegXRegImm:
+    case kMachineOpRoundpsXRegXRegImm:
+    case kMachineOpSqrtpdXRegXReg:
+    case kMachineOpSqrtpsXRegXReg:
+      return true;
     default:
       return false;
   }
@@ -178,11 +213,12 @@ berberis::MachineInsn* NewVexForm(MachineIR* machine_ir,
 // Merges the copy that starts op's destination into op. Returns true if it did.
 bool TryMerge(MachineIR* machine_ir, MachineBasicBlock* bb, MachineInsnList::iterator op_it) {
   berberis::MachineInsn* op = *op_it;
-  if (!HasVexForm(op->opcode())) {
+  const bool is_unary = IsUnary(op->opcode());
+  if (!is_unary && !HasVexForm(op->opcode())) {
     return false;
   }
   MachineReg dst = op->RegAt(0);
-  if (!dst.IsVReg()) {
+  if (!dst.IsVReg() || (is_unary && op->RegAt(1) != dst)) {
     return false;
   }
   // The latest earlier instruction that touches dst must be the copy into it,
@@ -194,7 +230,19 @@ bool TryMerge(MachineIR* machine_ir, MachineBasicBlock* bb, MachineInsnList::ite
       continue;
     }
     berberis::MachineInsn* copy = *it;
-    if (copy->opcode() != kMachineOpCopy || copy->RegAt(0) != dst) {
+    // region digitalis
+    // ARM64 GenRaw also starts two-address operations with an explicit
+    // full-width register MOVDQA. Unlike MOVQ or MOVSS it defines all lanes.
+    bool is_copy = copy->opcode() == kMachineOpCopy;
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    if (copy->opcode() == kMachineOpMovdqaXRegXReg && std::next(it) == op_it &&
+        !copy->has_side_effects() && !copy->recovery_bb() && copy->recovery_pc() == kNullGuestAddr &&
+        !op->recovery_bb() && op->recovery_pc() == kNullGuestAddr) {
+      is_copy = true;
+    }
+#endif
+    // endregion
+    if (!is_copy || copy->RegAt(0) != dst) {
       return false;
     }
     MachineReg src = copy->RegAt(1);
@@ -207,7 +255,11 @@ bool TryMerge(MachineIR* machine_ir, MachineBasicBlock* bb, MachineInsnList::ite
       }
     }
     bb->insn_list().erase(it);
-    *op_it = NewVexForm(machine_ir, op, src);
+    if (is_unary) {
+      op->SetRegAt(1, src);
+    } else {
+      *op_it = NewVexForm(machine_ir, op, src);
+    }
     return true;
   }
   return false;

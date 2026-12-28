@@ -16,6 +16,8 @@
 
 #include "berberis/proxy_loader/proxy_library_builder.h"
 
+#include "berberis/proxy_loader/symbol_search.h"
+
 #include <dlfcn.h>
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
@@ -29,6 +31,11 @@
 // endregion
 
 #include <cstring>
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+#include <algorithm>
+#include <functional>
+#include <vector>
+#endif
 
 #include "berberis/base/checks.h"
 #include "berberis/base/logging.h"
@@ -42,6 +49,9 @@
 // register (x0) directly. arm64-guarded so the guest-agnostic proxy loader
 // (riscv64/arm) keeps only the opaque forward declaration.
 #include "berberis/guest_state/guest_state.h"
+#if defined(__x86_64__)
+#include "berberis/proxy_loader/arm64_libc_bytes.h"
+#endif
 #endif  // NATIVE_BRIDGE_GUEST_ARCH_ARM64
 // endregion
 
@@ -260,8 +270,8 @@ void ProxyLibraryBuilder::RegisterExtraTrampolineOverrides(const char* library_n
 void ProxyLibraryBuilder::InterceptSymbol(GuestAddr guest_addr, const char* name) {
   CHECK(guest_addr);
 
-  // TODO(b/287342829): functions_ are sorted, use binary search!
-  for (size_t i = 0; i < num_functions_; ++i) {
+  const auto fn = proxy_lookup::Candidates(functions_, num_functions_, functions_sorted_, name);
+  for (size_t i = fn.begin; i < fn.end; ++i) {
     const auto& function = functions_[i];
     if (strcmp(name, function.name) == 0) {
       void* thunk = function.thunk;
@@ -327,8 +337,83 @@ void ProxyLibraryBuilder::InterceptSymbol(GuestAddr guest_addr, const char* name
             return;
           }
         }
+#if defined(__x86_64__)
+        // Only repair the existing, healthy system libc primary with a real
+        // dlsym target. Leave custom thunks, registered overrides, missing
+        // symbols and guest/local implementations on their original paths.
+        if (function.thunk == nullptr && thunk != reinterpret_cast<void*>(DoBadThunk) &&
+            strcmp(library_name_, "libc.so") == 0) {
+          // Preserve compiler checks in instrumented builds, just like the
+          // typed-void direct path. No call-target-name lookup on a hot call.
+#if !defined(__clang__)
+          constexpr bool kDirectLibcAllowed = true;
+#elif __has_feature(cfi_icall) || __has_feature(kcfi) || \
+    __has_feature(undefined_behavior_sanitizer)
+          constexpr bool kDirectLibcAllowed = false;
+#else
+          constexpr bool kDirectLibcAllowed = true;
+#endif
+          if (kDirectLibcAllowed) {
+            if (strcmp(name, "memcmp") == 0 && thunk == AsHostCode(&std::memcmp)) {
+              MakeDirectLibcTrampolineCallable(
+                  guest_addr, false, thunk, name, DirectLibcCallKind::kMemcmp);
+              return;
+            }
+            if (strcmp(name, "strlen") == 0 && thunk == AsHostCode(&std::strlen)) {
+              MakeDirectLibcTrampolineCallable(
+                  guest_addr, false, thunk, name, DirectLibcCallKind::kStrlen);
+              return;
+            }
+#if defined(__BIONIC__)
+            using MemchrFn = void* (*)(const void*, int, size_t);
+#else
+            using MemchrFn = const void* (*)(const void*, int, size_t);
+#endif
+            if (strcmp(name, "memchr") == 0 &&
+                thunk == AsHostCode(static_cast<MemchrFn>(&std::memchr))) {
+              MakeDirectLibcTrampolineCallable(
+                  guest_addr, false, thunk, name, DirectLibcCallKind::kMemchr);
+              return;
+            }
+          }
+          if (strcmp(name, "memcmp") == 0) {
+            MakeTrampolineCallable(guest_addr, false, Arm64LibcMemcmp, thunk, name);
+            return;
+          }
+          // Only inline a standard libc target. If dlsym supplied a different
+          // implementation, keep calling it normally even at the eligible size.
+          if (strcmp(name, "memcpy") == 0 && thunk == AsHostCode(&std::memcpy)) {
+            MakeTrampolineCallable(guest_addr, false, Arm64LibcMemcpy, thunk, name);
+            return;
+          }
+          if (strcmp(name, "memset") == 0 && thunk == AsHostCode(&std::memset)) {
+            MakeTrampolineCallable(guest_addr, false, Arm64LibcMemset, thunk, name);
+            return;
+          }
+        }
+#endif
 #endif  // NATIVE_BRIDGE_GUEST_ARCH_ARM64
         // endregion
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+        // Only real dlsym targets with compile-time ABI proof. Extra and
+        // chained overrides already returned via the ordinary path.
+        // Ordinary Vulkan standard-return trampolines (never custom thunks,
+        // overrides, missing symbols or non-Vulkan libraries) have a proven
+        // 32-bit scalar ABI and gain even when the old wrapper is not shared.
+        if (function.thunk == nullptr && thunk != reinterpret_cast<void*>(DoBadThunk) &&
+            function.marshal_and_call.direct_return32.enabled() &&
+            strcmp(library_name_, "libvulkan.so") == 0) {
+          MakeDirectReturn32TrampolineCallable(
+              guest_addr, false, thunk, name, function.marshal_and_call.direct_return32);
+          return;
+        }
+        if (function.thunk == nullptr && thunk != reinterpret_cast<void*>(DoBadThunk) &&
+            direct_void_calls_[i]) {
+          MakeDirectVoidTrampolineCallable(
+              guest_addr, false, thunk, name, function.marshal_and_call.direct);
+          return;
+        }
+#endif
         MakeTrampolineCallable(guest_addr, false, function.marshal_and_call, thunk, name);
       }
       return;
@@ -361,8 +446,8 @@ void ProxyLibraryBuilder::InterceptSymbol(GuestAddr guest_addr, const char* name
 #endif  // NATIVE_BRIDGE_GUEST_ARCH_ARM64
   // endregion
 
-  // TODO(b/287342829): variables_ are sorted, use binary search!
-  for (size_t i = 0; i < num_variables_; ++i) {
+  const auto var = proxy_lookup::Candidates(variables_, num_variables_, variables_sorted_, name);
+  for (size_t i = var.begin; i < var.end; ++i) {
     const auto& variable = variables_[i];
     if (strcmp(name, variable.name) == 0) {
       if (variable.size != sizeof(GuestAddr)) {
@@ -407,8 +492,51 @@ void ProxyLibraryBuilder::Build(const char* library_name,
   library_name_ = library_name;
   num_functions_ = size_translation;
   functions_ = translations;
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  direct_void_calls_.assign(size_translation, false);
+  const bool vulkan = strcmp(library_name_, "libvulkan.so") == 0;
+  std::vector<size_t> candidates;
+  for (size_t i = 0; i < size_translation; ++i) {
+    const auto& entry = translations[i];
+    if (entry.thunk == nullptr && entry.marshal_and_call.direct.enabled()) {
+      // Standard Vulkan commands can use the same typed adaptor even when
+      // their signature occurs only once. Keep custom marshalling intact.
+      if (vulkan) {
+        direct_void_calls_[i] = true;
+      } else {
+        candidates.push_back(i);
+      }
+    }
+  }
+  // Sort only the temporary index, not the proxy's symbol table. Identical
+  // marshal pointers and exact argument widths identify a shared tail jump.
+  auto compare = [&](size_t left, size_t right) {
+    const auto& a = translations[left].marshal_and_call;
+    const auto& b = translations[right].marshal_and_call;
+    if (a.func != b.func) {
+      return std::less<TrampolineFunc>{}(a.func, b.func);
+    }
+    if (a.direct.argc != b.direct.argc) {
+      return a.direct.argc < b.direct.argc;
+    }
+    return a.direct.wide_mask < b.direct.wide_mask;
+  };
+  std::sort(candidates.begin(), candidates.end(), compare);
+  for (size_t i = 1; i < candidates.size(); ++i) {
+    size_t left = candidates[i - 1];
+    size_t right = candidates[i];
+    const auto& a = translations[left].marshal_and_call;
+    const auto& b = translations[right].marshal_and_call;
+    if (a.func == b.func && a.direct == b.direct) {
+      direct_void_calls_[left] = true;
+      direct_void_calls_[right] = true;
+    }
+  }
+#endif
   num_variables_ = size_data_symbols;
   variables_ = variables;
+  functions_sorted_ = proxy_lookup::CanNarrowSearch(translations, size_translation);
+  variables_sorted_ = proxy_lookup::CanNarrowSearch(variables, size_data_symbols);
 }
 
 }  // namespace berberis

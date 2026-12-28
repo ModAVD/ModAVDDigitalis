@@ -1,6 +1,5 @@
-// The MXCSR -> FPSR mirror at a lite region's exits: regions whose SIMD/FP
-// instructions only move data cannot raise an FP exception and skip it; a
-// region with FP arithmetic keeps it and reports the exception in FPSR.
+// FP exception flags of lite regions: they stay in MXCSR until the guest reads
+// FPSR.
 
 #include "gtest/gtest.h"
 
@@ -11,6 +10,7 @@
 #include "berberis/assembler/machine_code.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/host_code.h"
@@ -109,34 +109,35 @@ TEST_F(Arm64LiteFpsrMirrorTest, DataMoveOnlyRegionSkipsMirror) {
   EXPECT_EQ(state_.cpu.emulated_fpsr, 0u);
 }
 
-TEST_F(Arm64LiteFpsrMirrorTest, ArithmeticRegionMirrorsExceptionIntoFpsr) {
+// Reading MXCSR costs more than the arithmetic of a short region, so regions
+// leave the exception flags there. The guest must not notice.
+TEST_F(Arm64LiteFpsrMirrorTest, ExceptionReachesMrsFpsr) {
+  constexpr uint32_t kMrsX5Fpsr = 0xd53b4425;
+  constexpr uint32_t kMsrFpsrXzr = 0xd51b443f;
   static const uint32_t code[] = {kLdrQ0X0, kFdivS0S0S1, kAddX4X4Imm1};
-  bool has_mirror = false;
+  static const uint32_t mrs = kMrsX5Fpsr, msr = kMsrFpsrXzr;
+  bool has_mirror = true;
   HostCode host_code = Translate(code, &has_mirror);
-  EXPECT_TRUE(has_mirror);
+  EXPECT_FALSE(has_mirror);
 
   alignas(16) static float src[4] = {1.0f, 0.0f, 0.0f, 0.0f};
   state_.cpu.x[0] = ToGuestAddr(src);
   memset(&state_.cpu.v[1], 0, sizeof(state_.cpu.v[1]));  // s1 = +0.0
   state_.cpu.emulated_fpsr = 0;
-  Run(host_code, ToGuestAddr(&code[3]), 0);
+  _mm_setcsr(_mm_getcsr() & ~kMxcsrFlags);
+  TestingRunGeneratedCode(&state_, host_code, ToGuestAddr(&code[3]));
 
-  EXPECT_EQ(state_.cpu.emulated_fpsr & kFpsrDzc, kFpsrDzc);
-}
-
-TEST_F(Arm64LiteFpsrMirrorTest, DataMoveBeforeArithmeticKeepsMirror) {
-  static const uint32_t code[] = {kLdrQ0X0, kStrQ0X1, kFdivS0S0S1};
-  bool has_mirror = false;
-  Translate(code, &has_mirror);
-  EXPECT_TRUE(has_mirror);
-}
-
-TEST_F(Arm64LiteFpsrMirrorTest, ConversionIsNotTreatedAsDataMove) {
-  constexpr uint32_t kScvtfD1X2 = 0x9e620041;  // scvtf d1, x2
-  static const uint32_t code[] = {kFmovD1X2, kScvtfD1X2};
-  bool has_mirror = false;
-  Translate(code, &has_mirror);
-  EXPECT_TRUE(has_mirror);
+  auto interpret = [&](const uint32_t& insn) {
+    state_.cpu.insn_addr = ToGuestAddr(&insn);
+    InterpretInsn(&state_);
+  };
+  interpret(mrs);
+  EXPECT_EQ(state_.cpu.x[5], kFpsrDzc);
+  interpret(mrs);  // Sticky.
+  EXPECT_EQ(state_.cpu.x[5], kFpsrDzc);
+  interpret(msr);
+  interpret(mrs);
+  EXPECT_EQ(state_.cpu.x[5], 0u);
 }
 
 }  // namespace

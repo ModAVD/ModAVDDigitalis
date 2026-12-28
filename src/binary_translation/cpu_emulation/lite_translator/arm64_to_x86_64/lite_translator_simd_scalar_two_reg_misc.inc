@@ -55,8 +55,8 @@
   // INT_MAX_dst, CMOVL to INT_MIN_dst) before storing the dst-width
   // result at lane 0.
   //
-  // Other constituents of this dispatch class (SQXTUN/UQXTN/FRECPE/
-  // FRSQRTE scalar) bail to the interpreter via success_=false — they are
+  // Other constituents of this dispatch class (SQXTUN/UQXTN
+  // scalar) bail to the interpreter via success_=false — they are
   // JIT follow-ups; the interpreter handles them correctly today.
   void AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScalarTwoRegMiscArgs& args) {
     using Opcode = Decoder::AdvSimdScalarTwoRegMiscOpcode;
@@ -867,7 +867,13 @@
         return;
       }
 
-      // FRECPE/FRSQRTE: x86's estimates are not Arm's; they run in the interpreter.
+      // FRECPE/FRSQRTE: x86's estimates are not Arm's; call the interpreter's implementation.
+      case Opcode::kFrecpe:
+      case Opcode::kFrsqrte:
+        EmitFpEstimate(PackFpEstimateArgs(
+            args.rd, args.rn, args.opcode == Opcode::kFrsqrte, args.size & 1, /*size=*/0));
+        return;
+
       default:
         // All AdvSimdScalarTwoRegMisc constituents are JIT-emitted.  Any
         // remaining unhandled opcode bails to the interpreter for safety.

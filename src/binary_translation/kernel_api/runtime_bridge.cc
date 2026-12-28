@@ -28,6 +28,9 @@
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
+// region digitalis
+#include "berberis/kernel_api/open_emulation.h"
+// endregion
 #include "berberis/kernel_api/sys_mman_emulation.h"
 
 #include "sigevent_emulation.h"
@@ -49,6 +52,23 @@ struct Guest_clone_args {
   uint64_t set_tid_size;
   uint64_t cgroup;
 };
+
+// region digitalis
+long CloneCurrentGuestThread(int flags,
+                             GuestAddr guest_stack_top,
+                             GuestAddr parent_tid,
+                             GuestAddr new_tls,
+                             GuestAddr child_tid) {
+  return CloneGuestThread(
+      GetCurrentGuestThread(),
+      flags,
+      guest_stack_top,
+      parent_tid,
+      new_tls,
+      child_tid,
+      {LockEmulatedFileDescriptorsForFork, UnlockEmulatedFileDescriptorsAfterFork});
+}
+// endregion
 
 }  // namespace
 
@@ -101,7 +121,10 @@ long RunGuestSyscall___NR_exit(long code) {
 long RunGuestSyscall___NR_clone(long arg_1, long arg_2, long arg_3, long arg_4, long arg_5) {
   // NOTE: clone syscall argument ordering is architecture dependent.  This implementation assumes
   // CLONE_BACKWARDS is enabled (tls before child_tid), which is true for both x86 and RISC-V.
-  return CloneGuestThread(GetCurrentGuestThread(), arg_1, arg_2, arg_3, arg_4, arg_5);
+  // region digitalis
+  // return CloneGuestThread(GetCurrentGuestThread(), arg_1, arg_2, arg_3, arg_4, arg_5);
+  return CloneCurrentGuestThread(arg_1, arg_2, arg_3, arg_4, arg_5);
+  // endregion
 }
 
 long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
@@ -184,12 +207,16 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
     tls_arg = local_args.tls;
   }
 
-  return CloneGuestThread(GetCurrentGuestThread(),
-                          legacy_flags,
-                          guest_stack_top,
-                          parent_tid_arg,
-                          tls_arg,
-                          child_tid_arg);
+  // region digitalis
+  // return CloneGuestThread(GetCurrentGuestThread(),
+  //                         legacy_flags,
+  //                         guest_stack_top,
+  //                         parent_tid_arg,
+  //                         tls_arg,
+  //                         child_tid_arg);
+  return CloneCurrentGuestThread(
+      legacy_flags, guest_stack_top, parent_tid_arg, tls_arg, child_tid_arg);
+  // endregion
 }
 
 long RunGuestSyscall___NR_mmap(long arg_1,

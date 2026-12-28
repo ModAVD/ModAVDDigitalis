@@ -293,11 +293,28 @@ class VRegLifetime {
   }
 
   // Return true if lifetimes interfere.
-  bool TestInterference(const VRegLifetime& other) const;
+  bool TestInterference(const VRegLifetime& other) const {
+    return TestInterference(other, range_list_.begin());
+  }
+  // The same, if the caller knows that all ranges before 'first' end before 'other' begins.
+  bool TestInterference(const VRegLifetime& other, VRegLiveRangeList::const_iterator first) const;
+
+  VRegLiveRangeList::iterator FirstRange() { return range_list_.begin(); }
+  // Return the first live range from 'it' on that ends after 'pos'.
+  VRegLiveRangeList::iterator SkipRangesUntil(VRegLiveRangeList::iterator it, int pos) {
+    while (it != range_list_.end() && it->end() <= pos) {
+      ++it;
+    }
+    return it;
+  }
 
   // Consider splitting into tiny lifetimes after 'begin'.
   // Non-const, as we return non-const iterator?!
-  SplitKind FindSplitPos(int begin, SplitPos* pos);
+  SplitKind FindSplitPos(int begin, SplitPos* pos) {
+    return FindSplitPos(begin, FirstRange(), pos);
+  }
+  // The same, if the caller knows that all ranges before 'first' end at 'begin' or before.
+  SplitKind FindSplitPos(int begin, VRegLiveRangeList::iterator first, SplitPos* pos);
 
   bool IsEmpty() const { return range_list_.empty(); }
 
@@ -330,6 +347,8 @@ class VRegLifetime {
   MachineReg hard_reg_;
   // Where to spill previous value of assigned hard register.
   int spill_slot_;
+  // Result of ComputeWeight(), or -1 if accesses changed since.
+  mutable int weight_ = -1;
   ArenaVector<VRegLifetime*> coalescing_candidates_;
 };
 

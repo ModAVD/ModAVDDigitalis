@@ -99,11 +99,8 @@ class MachineIRBuilder : public MachineIRBuilderBase<MachineIR> {
             if constexpr (std::tuple_size_v<typename Operand::Class::RegistersList> == 1 &&
                           !device_arch_info::kIsFLAGS<Operand>) {
               auto dst = ir()->AllocVReg();
-              if constexpr (Operand::Class::kSizeInBits > 32) {
-                Gen<Copy>(dst, src, kMeta<&kGeneralReg64>);
-              } else {
-                Gen<Copy>(dst, src, kMeta<&kGeneralReg32>);
-              }
+              Gen<Copy>(
+                  dst, src, kMeta<GetRegClassForCopy(&kRegisterClass<typename Operand::Class>)>);
               src = dst;
             }
             if constexpr (HaveOutput(Binding::kArgInfo)) {

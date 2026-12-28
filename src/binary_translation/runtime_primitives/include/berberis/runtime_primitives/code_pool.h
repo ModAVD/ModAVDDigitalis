@@ -17,6 +17,7 @@
 #ifndef BERBERIS_RUNTIME_PRIMITIVES_CODE_POOL_H_
 #define BERBERIS_RUNTIME_PRIMITIVES_CODE_POOL_H_
 
+#include <algorithm>
 #include <bit>
 // region digitalis
 #include <unistd.h>
@@ -34,6 +35,7 @@
 #include "berberis/base/tracing.h"
 #include "berberis/runtime_primitives/exec_region_anonymous.h"
 #include "berberis/runtime_primitives/host_code.h"
+#include "berberis/runtime_primitives/recovery_points.h"
 
 #if defined(__BIONIC__)
 #include "berberis/runtime_primitives/exec_region_elf_backed.h"
@@ -42,17 +44,14 @@
 namespace berberis {
 
 // Code pool is an arena used to store fragments of generated code.
+// Thread-safe. Consists of several shards, so that threads which add code at the same time do not
+// wait for each other: each takes the first shard that is free. As long as one thread at a time
+// adds code, all of it goes to one place.
 // TODO(b/232598137): Consider freeing allocated regions.
 template <typename ExecRegionFactory>
 class CodePool {
  public:
-  CodePool()
-      : exec_(ExecRegionFactory::Create(ExecRegionFactory::kExecRegionSize)),
-        current_address_{exec_.begin()},
-        detached_size_{0},
-        // region digitalis
-        owner_pid_{getpid()} {};
-        // endregion
+  CodePool() = default;
 
   // Not copyable or movable
   CodePool(const CodePool&) = delete;
@@ -60,127 +59,198 @@ class CodePool {
   CodePool(CodePool&&) = delete;
   CodePool& operator=(CodePool&&) = delete;
 
+  // Once this returns, FindRecoveryCode knows the code.
   [[nodiscard]] HostCodeAddr Add(MachineCode* code) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    // region digitalis
-    // Fork safety. The executable region is a MAP_SHARED memfd, so it is shared
-    // with every process forked from this one. The guest-clone path resets exec
-    // regions in the child (ResetCurrentGuestThreadAfterFork -> ResetAllExecRegions),
-    // but a host/framework-initiated fork -- in particular the Android zygote
-    // (and Chromium's app-zygote) forking renderer processes -- does not go
-    // through that path, so the child keeps sharing the parent's region. Multiple
-    // renderer siblings then translate into the SAME shared offsets (each starts
-    // from the parent's current_address_) and overwrite each other's code, so a
-    // later dispatch jumps into corrupted/mid-instruction bytes and crashes
-    // (observed as Chromium renderers dying with SIGSEGV/SIGILL "NO-RECOVERY").
-    // Detect the fork lazily on the first install after the pid changes and give
-    // this process a fresh private region. Parent translations stay valid: their
-    // executable alias remains mapped read-only and their recovery_map_ entries
-    // (inherited copy-on-write) still resolve.
-    pid_t cur_pid = getpid();
-    if (cur_pid != owner_pid_) {
-      ResetExecRegion();
-      owner_pid_ = cur_pid;
-    }
-    // endregion
-
-    uint32_t size = code->install_size();
-
-    // Align region start on 64-byte cache line to facilite more stable instruction fetch
-    // performance on benchmarks. Region start is always a branch target, so this also ensures
-    // 16-bytes alignment for branch targets recommended by Intel.
-    // TODO(b/200327919): Try only doing this for heavy-optimized code to avoid extra gaps between
-    // lite-translated regions.
-    current_address_ = AlignUp(current_address_, 64);
-
-    // Note that pointer arithmetic on nullptr is undefined behavior.
-    CHECK_NE(current_address_, nullptr);
-    if (exec_.end() < current_address_ + size) {
-      // region digitalis
-      // A failed exec-region allocation must not kill the guest app: the
-      // interpreter can always run the region. Return the null code address so
-      // the caller installs an interpreted entry instead. Keep the old region
-      // attached (current_address_ still points into it) so previously
-      // installed code stays valid and a later Add can retry.
-      if (!TryResetExecRegion(size)) {
-        return kNullHostCodeAddr;
+    {
+      Shard& shard = LockShard();
+      std::lock_guard<std::mutex> lock(shard.mutex, std::adopt_lock);
+      if (HostCodeAddr addr = shard.Add(code); addr != kNullHostCodeAddr) {
+        return addr;
       }
-      // endregion
     }
-
-    const uint8_t* result = current_address_;
-    current_address_ += size;
-
-    code->Install(&exec_, result, &recovery_map_);
-
-    if (IsConfigFlagSet(kPrintCodePoolSize)) {
-      TRACE("Code pool %p: new size %zu", this, GetTotalSize());
+    // The host has no room for another region, but one of the others may have some left.
+    for (Shard& shard : shards_) {
+      std::lock_guard<std::mutex> lock(shard.mutex);
+      if (shard.HasRoom(code->install_size())) {
+        return shard.Add(code);
+      }
     }
-
-    return AsHostCodeAddr(result);
+    return kNullHostCodeAddr;
   }
 
   [[nodiscard]] uintptr_t FindRecoveryCode(uintptr_t fault_addr) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = recovery_map_.find(fault_addr);
-    if (it != recovery_map_.end()) {
-      return it->second;
+    for (const Shard& shard : shards_) {
+      std::lock_guard<std::mutex> lock(shard.mutex);
+      if (uintptr_t recovery_addr = shard.recovery_points.Find(fault_addr)) {
+        return recovery_addr;
+      }
     }
     return 0;
   }
 
-  void ResetExecRegion(uint32_t size = ExecRegionFactory::kExecRegionSize) {
-    detached_size_ += exec_.size();
-    exec_.Detach();
-    exec_ = ExecRegionFactory::Create(std::max(size, ExecRegionFactory::kExecRegionSize));
-    current_address_ = exec_.begin();
+  // Makes the following code go to new regions. Only for a process without other threads.
+  void ResetExecRegion() {
+    for (Shard& shard : shards_) {
+      shard.ResetExecRegion();
+    }
   }
 
+  // See TranslationCache::LockForFork.
+  void LockForFork() {
+    for (Shard& shard : shards_) {
+      shard.mutex.lock();
+    }
+  }
+  void UnlockAfterFork() {
+    for (Shard& shard : shards_) {
+      shard.mutex.unlock();
+    }
+  }
+
+ private:
+  struct alignas(64) Shard {
+    [[nodiscard]] HostCodeAddr Add(MachineCode* code) {
+      // region digitalis
+      // Fork safety. The executable region is a MAP_SHARED memfd, so it is shared
+      // with every process forked from this one. The guest-clone path resets exec
+      // regions in the child (ResetCurrentGuestThreadAfterFork -> ResetAllExecRegions),
+      // but a host/framework-initiated fork -- in particular the Android zygote
+      // (and Chromium's app-zygote) forking renderer processes -- does not go
+      // through that path, so the child keeps sharing the parent's region. Multiple
+      // renderer siblings then translate into the SAME shared offsets (each starts
+      // from the parent's current_address) and overwrite each other's code, so a
+      // later dispatch jumps into corrupted/mid-instruction bytes and crashes
+      // (observed as Chromium renderers dying with SIGSEGV/SIGILL "NO-RECOVERY").
+      // Detect the fork lazily on the first install after the pid changes and give
+      // this process a fresh private region. Parent translations stay valid: their
+      // executable alias remains mapped read-only and their recovery points
+      // (inherited copy-on-write) still resolve.
+      pid_t cur_pid = getpid();
+      if (cur_pid != owner_pid) {
+        ResetExecRegion();
+        owner_pid = cur_pid;
+      }
+      // endregion
+
+      uint32_t size = code->install_size();
+
+      // Align region start on 64-byte cache line to facilite more stable instruction fetch
+      // performance on benchmarks. Region start is always a branch target, so this also ensures
+      // 16-bytes alignment for branch targets recommended by Intel.
+      // TODO(b/200327919): Try only doing this for heavy-optimized code to avoid extra gaps between
+      // lite-translated regions.
+      current_address = AlignUp(current_address, 64);
+
+      // Note that pointer arithmetic on nullptr is undefined behavior.
+      if (current_address == nullptr || exec.end() < current_address + size) {
+        // region digitalis
+        // A failed exec-region allocation must not kill the guest app: the
+        // interpreter can always run the region. Return the null code address so
+        // the caller installs an interpreted entry instead. Keep the old region
+        // attached (current_address still points into it) so previously
+        // installed code stays valid and a later Add can retry.
+        if (!TryReplaceExecRegion(size)) {
+          return kNullHostCodeAddr;
+        }
+        // endregion
+      }
+
+      const uint8_t* result = current_address;
+      current_address += size;
+
+      // Allocate memory in larger steps. On a page fault the kernel maps all pages around it that
+      // are there, so executing new code does not fault for each page.
+      constexpr size_t kPopulateStep = 32 * 1024;
+      if (current_address > populated_end) {
+        const uint8_t* end = std::min(AlignUp(current_address, kPopulateStep), exec.end());
+        exec.Populate(populated_end, end - populated_end);
+        populated_end = end;
+      }
+
+      code->Install(&exec, result, [this](uintptr_t fault_addr, uintptr_t recovery_addr) {
+        recovery_points.Add(AsHostCodeAddr(AsHostCode(fault_addr)),
+                            AsHostCodeAddr(AsHostCode(recovery_addr)));
+      });
+
+      if (IsConfigFlagSet(kPrintCodePoolSize)) {
+        TRACE("Code pool %p: new size %zu", this, detached_size + (current_address - exec.begin()));
+      }
+
+      return AsHostCodeAddr(result);
+    }
+
+    // Whether Add would do without a new region.
+    [[nodiscard]] bool HasRoom(uint32_t size) const {
+      return current_address != nullptr && owner_pid == getpid() &&
+             AlignUp(current_address, 64) + size <= exec.end();
+    }
+
+    // The next Add gets a new region.
+    void ResetExecRegion() {
+      detached_size += exec.size();
+      exec.Detach();
+      exec = ExecRegion{};
+      current_address = nullptr;
+      populated_end = nullptr;
+    }
+
+    // region digitalis
+    // Returns false and leaves the shard untouched when the host cannot provide a new executable
+    // region (memory pressure). See the call site in Add().
+    [[nodiscard]] bool TryReplaceExecRegion(uint32_t size) {
+      const uint32_t want = std::max(size, ExecRegionFactory::kExecRegionSize);
+      ExecRegion fresh;
+      if constexpr (HasTryCreate<ExecRegionFactory>::value) {
+        fresh = ExecRegionFactory::TryCreate(want);
+      } else {
+        fresh = ExecRegionFactory::Create(want);
+      }
+      if (fresh.begin() == nullptr) {
+        return false;
+      }
+      ResetExecRegion();
+      exec = std::move(fresh);
+      current_address = exec.begin();
+      populated_end = exec.begin();
+      return true;
+    }
+    // endregion
+
+    mutable std::mutex mutex;
+    ExecRegion exec;
+    const uint8_t* current_address = nullptr;
+    const uint8_t* populated_end = nullptr;
+    RecoveryPoints recovery_points;
+    size_t detached_size = 0;
+    // region digitalis
+    // The pid that owns the current exec region. A mismatch on Add() means this
+    // process forked since the region was created; see the fork-safety note there.
+    pid_t owner_pid = getpid();
+    // endregion
+  };
+
   // region digitalis
-  // Non-fatal variant: returns false and leaves the pool untouched when the
-  // host cannot provide a new executable region (memory pressure). See the
-  // call site in Add().
   // Detects a factory that offers a non-fatal TryCreate. Factories without one
   // (test mocks, the ELF-backed prebuilt region) keep using Create.
   template <typename F, typename = void>
   struct HasTryCreate : std::false_type {};
   template <typename F>
   struct HasTryCreate<F, std::void_t<decltype(F::TryCreate(std::size_t{}))>> : std::true_type {};
+  // endregion
 
-  [[nodiscard]] bool TryResetExecRegion(uint32_t size = ExecRegionFactory::kExecRegionSize) {
-    const uint32_t want = std::max(size, ExecRegionFactory::kExecRegionSize);
-    ExecRegion fresh;
-    if constexpr (HasTryCreate<ExecRegionFactory>::value) {
-      fresh = ExecRegionFactory::TryCreate(want);
-    } else {
-      fresh = ExecRegionFactory::Create(want);
+  [[nodiscard]] Shard& LockShard() {
+    for (Shard& shard : shards_) {
+      if (shard.mutex.try_lock()) {
+        return shard;
+      }
     }
-    if (fresh.begin() == nullptr) {
-      return false;
-    }
-    detached_size_ += exec_.size();
-    exec_.Detach();
-    exec_ = std::move(fresh);
-    current_address_ = exec_.begin();
-    return true;
+    shards_[0].mutex.lock();
+    return shards_[0];
   }
-  // endregion
 
-  size_t GetTotalSize() const { return detached_size_ + (current_address_ - exec_.begin()); }
+  static constexpr size_t kNumShards = 8;
 
- private:
-  ExecRegion exec_;
-  const uint8_t* current_address_;
-  // TODO(b/232598137): have recovery map for each region instead!
-  RecoveryMap recovery_map_;
-  mutable std::mutex mutex_;
-  size_t detached_size_;
-  // region digitalis
-  // The pid that owns the current exec region. A mismatch on Add() means this
-  // process forked since the region was created; see the fork-safety note there.
-  pid_t owner_pid_;
-  // endregion
+  Shard shards_[kNumShards];
 };
 
 // Stored data for generated code.
@@ -205,6 +275,10 @@ class DataPool {
 
 // Resets exec regions for all CodePools
 void ResetAllExecRegions();
+
+// The same as CodePool::LockForFork and UnlockAfterFork, for all CodePools.
+void LockAllCodePoolsForFork();
+void UnlockAllCodePoolsAfterFork();
 
 // Returns default code pool.
 [[nodiscard]] CodePool<ExecRegionAnonymousFactory>* GetDefaultCodePoolInstance();

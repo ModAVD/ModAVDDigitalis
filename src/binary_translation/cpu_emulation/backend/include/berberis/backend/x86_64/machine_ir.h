@@ -750,6 +750,9 @@ class MachineInsn final : public MachineInsnX86_64 {
                       static_assert(kDependentTypeFalse<Operand>);
                     }
                   })));
+      // A fault of the lowered access must still find its way out of the region.
+      result.back()->set_recovery_bb(recovery_bb());
+      result.back()->set_recovery_pc(recovery_pc());
       return result;
     } else {
       return {1, NewInArena<MachineInsn, const MachineInsn&>(arena, *this), arena};

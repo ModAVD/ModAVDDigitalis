@@ -17,7 +17,14 @@
 #ifndef BERBERIS_GUEST_OS_PRIMITIVES_SCOPED_PENDING_SIGNALS_H_
 #define BERBERIS_GUEST_OS_PRIMITIVES_SCOPED_PENDING_SIGNALS_H_
 
+// region digitalis
+#include <optional>
+// endregion
+
 #include "berberis/base/checks.h"
+// region digitalis
+#include "berberis/base/host_signal.h"
+// endregion
 #include "berberis/base/macros.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 
@@ -62,6 +69,24 @@ class ScopedPendingSignalsDisabler {
 
   DISALLOW_COPY_AND_ASSIGN(ScopedPendingSignalsDisabler);
 };
+
+// region digitalis
+// Guest signal handlers run at the end of the scope instead of within it. Needed around locks of
+// the runtime wherever pending signals may be disabled: the handler may need the same lock, or
+// wait for another thread that does.
+// Can be used in any thread. Costs no syscall in guest threads.
+class ScopedGuestSignalsDeferrer {
+ public:
+  ScopedGuestSignalsDeferrer();
+  ~ScopedGuestSignalsDeferrer();
+
+ private:
+  std::optional<ScopedPendingSignalsEnabler> pending_signals_enabler_;
+  HostSigset old_mask_;  // Without pending_signals_enabler_.
+
+  DISALLOW_COPY_AND_ASSIGN(ScopedGuestSignalsDeferrer);
+};
+// endregion
 
 }  // namespace berberis
 

@@ -49,6 +49,51 @@ class MachineIRUseVexThreeOperandFormsTest : public ::testing::Test {
   MachineReg other_;
 };
 
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+TEST_F(MachineIRUseVexThreeOperandFormsTest, MergesExplicitFullMoveInSourceOrder) {
+  builder_.Gen<MovdqaXRegXReg>(dst_, copied_);
+  builder_.Gen<SubpsXRegXReg, kNoSSA>(dst_, other_);
+  Finish();
+
+  UseVexThreeOperandForms(&machine_ir_);
+
+  ASSERT_EQ(CheckMachineIR(machine_ir_), kMachineIRCheckSuccess);
+  ASSERT_EQ(bb_->insn_list().size(), 6u);
+  const auto* op = InsnAt(2);
+  ASSERT_EQ(op->opcode(), kMachineOpVsubpsXRegXRegXReg);
+  EXPECT_EQ(op->RegAt(0), dst_);
+  EXPECT_EQ(op->RegAt(1), copied_);
+  EXPECT_EQ(op->RegAt(2), other_);
+}
+
+TEST_F(MachineIRUseVexThreeOperandFormsTest, ExplicitMoveFeedsBothSources) {
+  builder_.Gen<MovdqaXRegXReg>(dst_, copied_);
+  builder_.Gen<AddpsXRegXReg, kNoSSA>(dst_, dst_);
+  Finish();
+
+  UseVexThreeOperandForms(&machine_ir_);
+
+  ASSERT_EQ(CheckMachineIR(machine_ir_), kMachineIRCheckSuccess);
+  ASSERT_EQ(InsnAt(2)->opcode(), kMachineOpVaddpsXRegXRegXReg);
+  EXPECT_EQ(InsnAt(2)->RegAt(1), copied_);
+  EXPECT_EQ(InsnAt(2)->RegAt(2), copied_);
+}
+
+TEST_F(MachineIRUseVexThreeOperandFormsTest, PreservesZeroedHighLanes) {
+  builder_.Gen<MovqXRegXReg>(dst_, copied_);
+  builder_.Gen<MulpsXRegXReg, kNoSSA>(dst_, other_);
+  Finish();
+
+  UseVexThreeOperandForms(&machine_ir_);
+
+  ASSERT_EQ(CheckMachineIR(machine_ir_), kMachineIRCheckSuccess);
+  EXPECT_EQ(InsnAt(2)->opcode(), kMachineOpMovqXRegXReg);
+  EXPECT_EQ(InsnAt(3)->opcode(), kMachineOpMulpsXRegXReg);
+}
+#endif
+// endregion
+
 TEST_F(MachineIRUseVexThreeOperandFormsTest, MergesCopyIntoRegisterForm) {
   builder_.Gen<Copy>(dst_, copied_, kMeta<&kXmmReg>);
   builder_.Gen<PsubdXRegXReg, kNoSSA>(dst_, other_);
@@ -113,6 +158,32 @@ TEST_F(MachineIRUseVexThreeOperandFormsTest, ReadsCopiedRegisterForOwnDestinatio
   EXPECT_EQ(op->RegAt(0), dst_);
   EXPECT_EQ(op->RegAt(1), copied_);
   EXPECT_EQ(op->RegAt(2), copied_);
+}
+
+TEST_F(MachineIRUseVexThreeOperandFormsTest, UnaryOperationReadsCopiedRegister) {
+  builder_.Gen<Copy>(dst_, copied_, kMeta<&kXmmReg>);
+  builder_.Gen<PshufdXRegXRegImm>(dst_, dst_, int8_t{0x55});
+  Finish();
+
+  UseVexThreeOperandForms(&machine_ir_);
+
+  EXPECT_EQ(CheckMachineIR(machine_ir_), kMachineIRCheckSuccess);
+  ASSERT_EQ(bb_->insn_list().size(), 6u);
+  const berberis::MachineInsn* op = InsnAt(2);
+  ASSERT_EQ(op->opcode(), kMachineOpPshufdXRegXRegImm);
+  EXPECT_EQ(op->RegAt(0), dst_);
+  EXPECT_EQ(op->RegAt(1), copied_);
+}
+
+TEST_F(MachineIRUseVexThreeOperandFormsTest, KeepsCopyThatUnaryOperationDoesNotRead) {
+  builder_.Gen<Copy>(dst_, copied_, kMeta<&kXmmReg>);
+  builder_.Gen<PshufdXRegXRegImm>(dst_, other_, int8_t{0x55});
+  Finish();
+
+  UseVexThreeOperandForms(&machine_ir_);
+
+  ASSERT_EQ(InsnAt(2)->opcode(), kMachineOpCopy);
+  EXPECT_EQ(InsnAt(3)->RegAt(1), other_);
 }
 
 TEST_F(MachineIRUseVexThreeOperandFormsTest, KeepsScalarOperationInSourceOrder) {

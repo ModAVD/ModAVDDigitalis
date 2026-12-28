@@ -30,6 +30,7 @@
 #include <cerrno>
 #include <cstring>
 
+#include "berberis/base/config_globals.h"
 #include "berberis/base/macros.h"
 #include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
@@ -63,7 +64,21 @@ constexpr long kGuestNrSeccomp = 277;        // asm-generic __NR_seccomp
 
 int FstatatForGuest(int dirfd, const char* path, struct stat* buf, int flags) {
   const char* real_path = nullptr;
-  if ((flags & AT_SYMLINK_NOFOLLOW) == 0) {
+  // For the usual stat(path), a non-link's lstat already contains the complete
+  // result. Keep the path in the kernel, including on a guest EFAULT. Never
+  // reuse metadata across requests or across directory descriptors.
+  if (dirfd == AT_FDCWD && flags == 0 && GetMainExecutableRealPath()) {
+    int result = syscall(__NR_newfstatat, dirfd, path, buf, AT_SYMLINK_NOFOLLOW);
+    if (result == 0) {
+      if (!S_ISLNK(buf->st_mode)) {
+        return 0;
+      }
+      real_path = TryMatchMainExecutableLink(buf->st_dev, buf->st_ino);
+    } else if (errno == ENOENT || errno == ENOTDIR) {
+      return -1;
+    }
+    // For other failures, retry with exactly the original guest flags.
+  } else if ((flags & AT_SYMLINK_NOFOLLOW) == 0) {
     real_path = TryReadLinkToMainExecutableRealPath(path);
   }
   return syscall(__NR_newfstatat, dirfd, real_path ? real_path : path, buf, flags);
@@ -180,6 +195,7 @@ void RunGuestSyscall(ThreadState* state) {
   // In this case, pending signals will never run...
   ScopedPendingSignalsDisabler scoped_pending_signals_disabler(state->thread);
   ScopedErrno scoped_errno;
+  FencePendingStlr(state);
 
   // ARM64 Linux takes arguments in x0-x5 and syscall number in x8.
   long guest_nr = state->cpu.x[8];

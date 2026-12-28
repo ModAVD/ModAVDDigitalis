@@ -20,7 +20,12 @@
 
 #include <cstring>
 
+#include "berberis/base/macros.h"
 #include "berberis/base/mmap.h"
+
+#ifndef MADV_POPULATE_WRITE  // Linux 5.14, missing in the headers of older C libraries.
+#define MADV_POPULATE_WRITE 23
+#endif
 
 namespace berberis {
 
@@ -30,6 +35,13 @@ void ExecRegion::Write(const uint8_t* dst, const void* src, size_t size) {
   CHECK_NE(write_, nullptr);
   size_t offset = dst - begin();
   memcpy(write_ + offset, src, size);
+}
+
+void ExecRegion::Populate(const uint8_t* dst, size_t size) {
+  CHECK_LE(begin(), dst);
+  CHECK_GE(end(), dst + size);
+  // An older kernel rejects it.
+  UNUSED(madvise(write_ + (dst - begin()), size, MADV_POPULATE_WRITE));
 }
 
 void ExecRegion::Detach() {

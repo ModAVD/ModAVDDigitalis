@@ -3,9 +3,10 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
-#include <vector>
+#include <optional>
 
 #include "berberis/backend/x86_64/machine_ir.h"
+#include "berberis/base/arena_vector.h"
 #include "berberis/base/checks.h"
 
 namespace berberis::x86_64 {
@@ -68,14 +69,14 @@ bool AreFlagsDeadAfter(const MachineBasicBlock* bb,
   return true;
 }
 
-// Whether each virtual register is known to live in a general register: some
-// instruction other than a copy gives it a general register class, and none
-// gives it a class without general registers. LEA reads its sources from
-// general registers, so a source with any other class would leave the
-// allocator no register for it.
-std::vector<bool> FindGeneralRegs(const MachineIR* machine_ir) {
-  std::vector<bool> general(machine_ir->NumVReg(), false);
-  std::vector<bool> other(machine_ir->NumVReg(), false);
+// The classes instructions other than copies give a virtual register.
+enum RegClasses : uint8_t { kNoClass = 0, kGeneralClass = 1, kOtherClass = 2 };
+
+// LEA reads its sources from general registers, so a source with any other
+// class would leave the allocator no register for it. A source must have
+// kGeneralClass and nothing else.
+ArenaVector<uint8_t> FindRegClasses(const MachineIR* machine_ir) {
+  ArenaVector<uint8_t> classes(machine_ir->NumVReg(), kNoClass, machine_ir->arena());
   for (const auto* bb : machine_ir->bb_list()) {
     for (const auto* insn : bb->insn_list()) {
       if (insn->opcode() == kMachineOpCopy) {
@@ -83,21 +84,15 @@ std::vector<bool> FindGeneralRegs(const MachineIR* machine_ir) {
       }
       for (int i = 0; i < insn->NumRegOperands(); i++) {
         MachineReg reg = insn->RegAt(i);
-        if (!reg.IsVReg()) {
-          continue;
-        }
-        if (insn->RegKindAt(i).RegClass()->IsSubsetOf(&kGeneralReg64)) {
-          general[reg.GetVRegIndex()] = true;
-        } else {
-          other[reg.GetVRegIndex()] = true;
+        if (reg.IsVReg()) {
+          classes[reg.GetVRegIndex()] |= insn->RegKindAt(i).RegClass()->IsSubsetOf(&kGeneralReg64)
+                                             ? kGeneralClass
+                                             : kOtherClass;
         }
       }
     }
   }
-  for (size_t i = 0; i < general.size(); i++) {
-    general[i] = general[i] && !other[i];
-  }
-  return general;
+  return classes;
 }
 
 // The LEA computing op with a in place of op's destination, or nullptr if op is
@@ -144,8 +139,10 @@ int FlagsOperand(MachineOpcode opcode) {
 }
 
 // Merges the copy that starts op's destination into op. Returns true if it did.
+// Finds the register classes when the first candidate needs them: a merge does
+// not change which registers can be a source.
 bool TryMerge(MachineIR* machine_ir,
-              const std::vector<bool>& general,
+              std::optional<ArenaVector<uint8_t>>& classes,
               MachineBasicBlock* bb,
               MachineInsnList::iterator op_it) {
   berberis::MachineInsn* op = *op_it;
@@ -154,7 +151,7 @@ bool TryMerge(MachineIR* machine_ir,
     return false;
   }
   MachineReg dst = op->RegAt(0);
-  if (!dst.IsVReg() || !AreFlagsDeadAfter(bb, op_it, op->RegAt(flags_operand))) {
+  if (!dst.IsVReg()) {
     return false;
   }
   // The latest earlier instruction that touches dst must be the copy into it,
@@ -170,13 +167,22 @@ bool TryMerge(MachineIR* machine_ir,
       return false;
     }
     MachineReg src = copy->RegAt(1);
-    if (!src.IsVReg() || src == dst || !general[src.GetVRegIndex()]) {
+    if (!src.IsVReg() || src == dst) {
       return false;
     }
     for (auto between = std::next(it); between != op_it; ++between) {
       if (Defines(*between, src)) {
         return false;
       }
+    }
+    if (!AreFlagsDeadAfter(bb, op_it, op->RegAt(flags_operand))) {
+      return false;
+    }
+    if (!classes) {
+      classes = FindRegClasses(machine_ir);
+    }
+    if ((*classes)[src.GetVRegIndex()] != kGeneralClass) {
+      return false;
     }
     berberis::MachineInsn* lea = NewLea(machine_ir, op, src);
     if (!lea) {
@@ -192,10 +198,10 @@ bool TryMerge(MachineIR* machine_ir,
 }  // namespace
 
 void UseLeaForCopiedAdds(MachineIR* machine_ir) {
-  std::vector<bool> general = FindGeneralRegs(machine_ir);
+  std::optional<ArenaVector<uint8_t>> classes;
   for (auto* bb : machine_ir->bb_list()) {
     for (auto op_it = bb->insn_list().begin(); op_it != bb->insn_list().end(); ++op_it) {
-      TryMerge(machine_ir, general, bb, op_it);
+      TryMerge(machine_ir, classes, bb, op_it);
     }
   }
 }

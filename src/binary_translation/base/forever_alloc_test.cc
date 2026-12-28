@@ -18,8 +18,13 @@
 
 #include <pthread.h>
 
+#include <atomic>
 #include <bit>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <thread>
+#include <vector>
 
 #include "berberis/base/bit_util.h"
 #include "berberis/base/forever_alloc.h"
@@ -99,6 +104,56 @@ TEST(ForeverAllocTest, Stress) {
     int res = pthread_join(threads[i], nullptr);
     ASSERT_EQ(res, 0);
   }
+}
+
+size_t GetVirtualMemorySize() {
+  FILE* file = fopen("/proc/self/statm", "re");
+  size_t num_pages = 0;
+  EXPECT_EQ(fscanf(file, "%zu", &num_pages), 1);
+  fclose(file);
+  return num_pages * kPageSize;
+}
+
+// Several threads find at once that no page is left.
+TEST(ForeverAllocTest, ThreadsMapPagesAtOnce) {
+  constexpr size_t kNumAllocators = 200, kNumRacingThreads = 4;
+  ForeverAllocator allocators[kNumAllocators];
+  std::atomic<size_t> num_arrived = 0;
+  auto wait_for = [&num_arrived](size_t num) {
+    while (num_arrived < num) {
+      std::this_thread::yield();
+    }
+  };
+  std::vector<std::thread> threads;
+  for (size_t i = 0; i < kNumRacingThreads; i++) {
+    threads.emplace_back([&] {
+      size_t num = 0;
+      for (ForeverAllocator& allocator : allocators) {
+        num_arrived++;
+        wait_for(num += kNumRacingThreads + 1);
+        allocator.Allocate(16, 16);
+      }
+      num_arrived++;
+      wait_for(num + kNumRacingThreads + 1);
+    });
+  }
+  // The stacks of the threads are there now, and will be when this measures again.
+  wait_for(kNumRacingThreads);
+  const size_t size_before = GetVirtualMemorySize();
+  for (size_t i = 0; i < kNumAllocators; i++) {
+    wait_for(i * (kNumRacingThreads + 1) + kNumRacingThreads);
+    num_arrived++;
+  }
+  wait_for(kNumAllocators * (kNumRacingThreads + 1) + kNumRacingThreads);
+  const size_t size = GetVirtualMemorySize() - size_before;
+  num_arrived++;
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  // An allocator keeps the pages that one thread has mapped, and one page of each other thread.
+  constexpr size_t kMappedSize = 1 << 20;
+  EXPECT_GE(size, kNumAllocators * kMappedSize);
+  EXPECT_LE(size, kNumAllocators * (kMappedSize + kNumRacingThreads * kPageSize));
 }
 
 }  // namespace

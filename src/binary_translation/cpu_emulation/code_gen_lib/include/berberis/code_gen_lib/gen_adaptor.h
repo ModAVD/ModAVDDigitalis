@@ -20,6 +20,9 @@
 #include "berberis/assembler/machine_code.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/runtime_primitives/host_code.h"
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+#include "berberis/runtime_primitives/host_function_wrapper_impl.h"
+#endif
 
 namespace berberis {
 
@@ -28,6 +31,26 @@ void GenTrampolineAdaptor(MachineCode* mc,
                           HostCode marshall,
                           const void* arg,
                           const char* name);
+
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+void GenDirectVoidTrampolineAdaptor(MachineCode* mc,
+                                    GuestAddr pc,
+                                    HostCode callee,
+                                    const char* name,
+                                    DirectVoidCallSpec spec);
+
+void GenDirectReturn32TrampolineAdaptor(MachineCode* mc,
+                                        GuestAddr pc,
+                                        HostCode callee,
+                                        const char* name,
+                                        DirectReturn32CallSpec spec);
+
+void GenDirectLibcTrampolineAdaptor(MachineCode* mc,
+                                    GuestAddr pc,
+                                    HostCode callee,
+                                    const char* name,
+                                    DirectLibcCallKind kind);
+#endif
 
 }  // namespace berberis
 

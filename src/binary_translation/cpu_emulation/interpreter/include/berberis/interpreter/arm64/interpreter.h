@@ -47,6 +47,23 @@ constexpr uint32_t PackFmaSingleArgs(uint8_t rd,
 // an inline arithmetic operation and mirrors MXCSR on region exit.
 void RunFmaSingle(ThreadState* state, uint32_t args);
 
+// A decoded FRECPE/FRSQRTE for JITs: x86's estimates are not Arm's. Size 0, 1, and 2 mean
+// scalar, 64-bit vector, and 128-bit vector. The half-precision forms are not covered.
+constexpr uint32_t PackFpEstimateArgs(uint8_t rd,
+                                      uint8_t rn,
+                                      bool rsqrt,
+                                      bool is_double,
+                                      uint8_t size) {
+  return rd | (rn << 5) | (rsqrt << 10) | (is_double << 11) | (size << 12);
+}
+
+// Only touches V registers and FP state, like RunFmaSingle.
+void RunFpEstimate(ThreadState* state, uint32_t args);
+
+// IC IVAU for JITs: drops the translations of a cache line. The caller must look up the code that
+// follows in the translation cache.
+void RunIcIvau(GuestAddr addr);
+
 // Batch interpreter — reuses Interpreter/Decoder objects across instructions
 // to eliminate per-instruction construction overhead (~3x faster).
 void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache);

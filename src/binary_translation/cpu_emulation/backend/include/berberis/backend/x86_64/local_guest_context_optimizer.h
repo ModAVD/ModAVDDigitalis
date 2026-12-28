@@ -47,6 +47,8 @@ struct ContextAccess {
   size_t size;
   bool is_simd;
 };
+// The access of an instruction IsCPUStateGet or IsCPUStatePut recognizes.
+[[nodiscard]] ContextAccess GetContextAccess(const berberis::MachineInsn* insn);
 // endregion
 struct MappedRegUsage {
   MappedValue value;
@@ -111,14 +113,15 @@ class LocalGuestContextOptimizer {
   void RemoveMappingsIf(Predicate should_remove);
   // endregion
 
-  bool EligibleForGlobalOpt(const MachineBasicBlockList& nonloop_nodes, MachineBasicBlock* bb);
+  // is_nonloop is indexed by basic block id.
+  bool EligibleForGlobalOpt(const ArenaVector<bool>& is_nonloop, MachineBasicBlock* bb);
   void InitMemRegMapFromPreds(MachineBasicBlock* bb);
   void PopulateOffsetsUsed(MachineBasicBlock* bb, ArenaVector<uint32_t>& offsets);
   std::optional<MachineReg> ReplaceGetAndUpdateMap(MachineBasicBlock* bb,
                                                    const MachineInsnList::iterator insn_it);
   void ReplacePutAndUpdateMap(MachineBasicBlock* bb, const MachineInsnList::iterator insn_it);
   void PrepareGlobalMappingsForSuccessors(MachineBasicBlock* bb,
-                                          const MachineBasicBlockList& nonloop_nodes);
+                                          const ArenaVector<bool>& is_nonloop);
   // Updates register lifetimes and mem_reg_map when a register's lifetime is extended.
   void UpdateRegLastUse(MachineReg reg, size_t new_pos, uint32_t offset);
   // region digitalis
@@ -145,18 +148,6 @@ class LocalGuestContextOptimizer {
 
 void RemoveLocalGuestContextAccesses(x86_64::MachineIR* machine_ir,
                                      const OptimizeLocalParams& params = OptimizeLocalParams());
-
-// region digitalis
-// Forwards guest-context reads along chains of basic blocks that a faulting
-// guest memory access split (the access's block ends in a Branch to a
-// continuation with no other predecessor, and its other successor is the
-// recovery block). Stores are kept: the recovery block exits the region and
-// reads the whole guest state. Runs before RenameVRegs, which connects the
-// forwarded values across the splits.
-void ForwardGuestContextGetsAcrossRecoverySplits(
-    x86_64::MachineIR* machine_ir,
-    const OptimizeLocalParams& params = OptimizeLocalParams());
-// endregion digitalis
 
 }  // namespace berberis::x86_64
 

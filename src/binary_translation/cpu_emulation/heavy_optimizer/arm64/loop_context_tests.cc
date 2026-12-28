@@ -1,7 +1,7 @@
-// In-region loops through the whole heavy pipeline, for guest registers the
-// loop guest context optimizer must leave in memory across a loop: vector
-// registers accessed at 64 and 128 bits, and the upper half of a vector
-// register accessed at its own offset.
+// In-region loops through the whole heavy pipeline, for guest registers that
+// need care in the loop guest context optimizer: vector registers accessed at
+// 64 and 128 bits are mapped at their full width, and a register whose upper
+// half is accessed at its own offset stays in memory.
 
 #include "gtest/gtest.h"
 
@@ -280,8 +280,7 @@ TEST_F(Arm64HeavyLoopContextTest, WideningMultiplyLeavesSourcesIntact) {
 // Guest loads and stores end their host basic block (the fault recovery
 // split), and guest-register reads are forwarded across those splits: the
 // scalar accumulator s3 is written, stored to memory and read again between
-// guest loads. v3 is accessed at 64 and 128 bits, so the loop pass leaves it
-// in memory and only the forwarding carries it.
+// guest loads. v3 is accessed at 64 and 128 bits.
 TEST_F(Arm64HeavyLoopContextTest, ScalarChainAcrossGuestMemoryAccesses) {
   static const uint32_t code[] = {
       kLdrS1X0,       // [0] loop top
@@ -385,6 +384,24 @@ TEST_F(Arm64HeavyLoopContextTest, VectorWriteThenScalarReadAcrossSplit) {
   EXPECT_TRUE(state_.cpu.v[1] == v1);
   EXPECT_TRUE(state_.cpu.v[3] == d3_bits);
   EXPECT_EQ(state_.cpu.x[6], 35u);
+}
+
+// The host takes W+K of the SHA-256 rounds from XMM0. Two guest registers with
+// W+K that another instruction reads together must not both be tied to it.
+TEST_F(Arm64HeavyLoopContextTest, TwoSha256SchedulesReadTogether) {
+  static const uint32_t code[] = {
+      0x4ea21c40,  // mov v0.16b, v2.16b
+      0x4e284840,  // aese v0.16b, v2.16b
+      0x5e004000,  // sha256h q0, q0, v0.4s
+      0x5e025041,  // sha256h2 q1, q2, v2.4s
+      0xf1000529,  // subs x9, x9, #1
+      0x54ffff61,  // b.ne .-20
+  };
+  MachineCode machine_code;
+  auto [stop_pc, success, num_insns] = HeavyOptimizeRegion(
+      ToGuestAddr(code), &machine_code, HeavyOptimizeParams{.end_pc = ToGuestAddr(code + 6)});
+  EXPECT_TRUE(success);
+  EXPECT_EQ(num_insns, 6u);
 }
 
 }  // namespace

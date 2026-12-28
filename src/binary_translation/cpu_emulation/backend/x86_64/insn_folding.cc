@@ -19,13 +19,19 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <iterator>
 #include <tuple>
+#include <utility>
 
 #include "berberis/backend/x86_64/machine_ir.h"
 
 #include "berberis/backend/code_emitter.h"  // for CodeEmitter::Condition
 #include "berberis/base/algorithm.h"
 #include "berberis/base/logging.h"
+#include "berberis/code_gen_lib/code_gen_lib.h"
+// region digitalis
+#include "berberis/runtime_primitives/platform.h"
+// endregion
 
 namespace berberis::x86_64 {
 
@@ -50,68 +56,48 @@ void DefMap::MapDefRegs(MachineInsnList::iterator insn_it) {
 }
 
 void DefMap::ProcessLiveIns(MachineBasicBlock* bb) {
-  for (auto live_in : bb->live_in()) {
-    SetLiveIn(live_in, bb->insn_list().end(), 0);
-  }
+  live_in_bb_ = bb;
   index_++;
 }
 
-void DefMap::ProcessInsn(MachineInsnList::iterator insn_it) {
-  MapDefRegs(insn_it);
-  ++index_;
-}
-
 void DefMap::Initialize() {
-  std::fill(def_map_.begin(), def_map_.end(), std::nullopt);
+  live_in_bb_ = nullptr;
   flags_reg_ = kInvalidMachineReg;
-  index_ = 0;
-  last_context_write_insn_ = 0;
+  first_index_ = index_;
+  last_context_write_insn_ = index_;
 }
 
-std::optional<DefMapEntry> DefMap::FindNonCopyDef(MachineReg src_reg) const {
-  auto non_copy_def_opt = Get(src_reg);
-  while (non_copy_def_opt.has_value()) {
-    auto non_copy_def = non_copy_def_opt.value();
-    if (non_copy_def.value_is_live_in) {
-      return std::nullopt;
-    }
-    const berberis::MachineInsn* def_insn = *non_copy_def.def_insn_it;
+const DefMapEntry* DefMap::FindNonCopyDef(MachineReg src_reg) const {
+  const DefMapEntry* def = Find(src_reg);
+  while (def) {
+    const berberis::MachineInsn* def_insn = *def->def_insn_it;
     if (def_insn->opcode() != kMachineOpCopy) {
-      return non_copy_def;
+      return def;
     }
-    non_copy_def_opt = Get(def_insn->RegAt(1), non_copy_def.def_insn_index);
+    const DefMapEntry* src_def = Find(def_insn->RegAt(1));
+    // The source may have changed since.
+    def = src_def && src_def->def_insn_index < def->def_insn_index ? src_def : nullptr;
   }
-  return std::nullopt;
+  return nullptr;
 }
 
-void ContextAccessInfo::HandleRegisterUse(const berberis::MachineInsn* insn, MachineReg reg) {
-  auto offset = GetOffset(reg);
-  // The Copy insn simply propagates a value between virtual registers, and can be removed.
-  // It doesn't count as a substantive use of a value loaded from CPU context, and so we skip
-  // them when counting context read usages.
-  if (offset.has_value() && insn->opcode() != kMachineOpCopy) {
-    IncrementContextReadUsageCount(offset.value());
-  }
-}
-
-void ContextAccessInfo::HandleRegisterDef(const berberis::MachineInsn* insn, MachineReg reg) {
+void ContextAccessInfo::HandleRegisterDef(const berberis::MachineInsn* insn, uint32_t reg_index) {
+  int32_t offset = kNoOffset;
   if (machine_ir_->IsCPUStateGet(insn)) {
-    MapRegToOffset(reg, AsMachineInsnX86_64(insn)->disp());
-    return;
+    offset = AsMachineInsnX86_64(insn)->disp();
+    context_read_offsets_.push_back(offset);
+  } else if (insn->opcode() == kMachineOpCopy && insn->RegAt(1).IsVReg()) {
+    offset = reg_to_offset_map_.at(insn->RegAt(1).GetVRegIndex());
   }
-  if (insn->opcode() == kMachineOpCopy) {
-    auto offset = GetOffset(insn->RegAt(1));
-    if (offset.has_value()) {
-      MapRegToOffset(reg, offset.value());
-      return;
-    }
+  if (offset != kNoOffset) {
+    mapped_vregs_.push_back(reg_index);
   }
-  UnmapReg(reg);
+  reg_to_offset_map_.at(reg_index) = offset;
 }
 
 void ContextAccessInfo::ProcessInsn(const berberis::MachineInsn* insn) {
   for (int op = 0; op < insn->NumRegOperands(); ++op) {
-    const auto reg_kind = insn->RegKindAt(op);
+    const auto& reg_kind = insn->RegKindAt(op);
     const auto reg = insn->RegAt(op);
     if (!reg.IsVReg()) {
       continue;
@@ -124,35 +110,61 @@ void ContextAccessInfo::ProcessInsn(const berberis::MachineInsn* insn) {
     // it now holds a new, computed value. If the order were reversed, we would incorrectly miss
     // counting the context read value usage.
     if (reg_kind.IsInput()) {
-      HandleRegisterUse(insn, reg);
+      auto offset = reg_to_offset_map_.at(reg.GetVRegIndex());
+      // The Copy insn simply propagates a value between virtual registers, and can be removed.
+      // It doesn't count as a substantive use of a value loaded from CPU context, and so we skip
+      // them when counting context read usages.
+      if (offset != kNoOffset && insn->opcode() != kMachineOpCopy) {
+        context_read_usage_map_.at(offset)++;
+      }
     }
     if (reg_kind.IsDef()) {
-      HandleRegisterDef(insn, reg);
+      HandleRegisterDef(insn, reg.GetVRegIndex());
     }
   }
 }
 
-void ContextAccessInfo::Initialize(const MachineInsnList& insn_list) {
-  std::fill(context_read_usage_map_.begin(), context_read_usage_map_.end(), 0);
-  std::fill(reg_to_offset_map_.begin(), reg_to_offset_map_.end(), std::nullopt);
-  for (const auto* insn : insn_list) {
-    ProcessInsn(insn);
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// A value carried into a successor needs its register load even if the
+// only local consumer folds. Count the final mapping, including copies,
+// so folding does not add a second load from the same context slot.
+void ContextAccessInfo::CountLiveOutUses(const MachineBasicBlock& bb) {
+  for (auto reg : bb.live_out()) {
+    if (!reg.IsVReg()) continue;
+    const auto offset = reg_to_offset_map_.at(reg.GetVRegIndex());
+    if (offset != kNoOffset) ++context_read_usage_map_.at(offset);
+  }
+}
+#endif
+// endregion
+
+void ContextAccessInfo::Initialize(MachineInsnList::const_iterator first_read_it,
+                                   MachineInsnList::const_iterator end_it) {
+  for (uint32_t offset : context_read_offsets_) {
+    context_read_usage_map_[offset] = 0;
+  }
+  context_read_offsets_.clear();
+  for (uint32_t reg_index : mapped_vregs_) {
+    reg_to_offset_map_[reg_index] = kNoOffset;
+  }
+  mapped_vregs_.clear();
+  for (auto it = first_read_it; it != end_it; ++it) {
+    ProcessInsn(*it);
   }
 }
 
 std::optional<uint64_t> InsnFolding::GetImmValueIfPossible(MachineReg reg) const {
-  auto non_copy_def_opt = def_map_.FindNonCopyDef(reg);
-  if (!non_copy_def_opt.has_value()) {
+  const auto* non_copy_def = def_map_.FindNonCopyDef(reg);
+  if (!non_copy_def) {
     return std::nullopt;
   }
-  auto non_copy_def = non_copy_def_opt.value();
-  const berberis::MachineInsn* general_insn = *non_copy_def.def_insn_it;
-  const auto* insn = AsMachineInsnX86_64(general_insn);
-  if (insn->opcode() == kMachineOpMovqRegImm) {
-    return insn->imm();
-  } else if (insn->opcode() == kMachineOpMovlRegImm) {
+  const berberis::MachineInsn* general_insn = *non_copy_def->def_insn_it;
+  if (general_insn->opcode() == kMachineOpMovqRegImm) {
+    return AsMachineInsnX86_64(general_insn)->imm();
+  } else if (general_insn->opcode() == kMachineOpMovlRegImm) {
     // Take into account zero-extension by MOVL.
-    return static_cast<uint64_t>(static_cast<uint32_t>(insn->imm()));
+    return static_cast<uint64_t>(static_cast<uint32_t>(AsMachineInsnX86_64(general_insn)->imm()));
   }
   return std::nullopt;
 }
@@ -249,12 +261,11 @@ bool InsnFolding::IsWritingSameFlagsValue(MachineInsnList::iterator write_flags_
   const berberis::MachineInsn* write_flags_insn = *write_flags_insn_it;
   CHECK(write_flags_insn && write_flags_insn->opcode() == kMachineOpWriteFlags);
   MachineReg src_reg = write_flags_insn->RegAt(0);
-  auto non_copy_def_opt = def_map_.FindNonCopyDef(src_reg);
-  if (!non_copy_def_opt.has_value()) {
+  const auto* non_copy_def = def_map_.FindNonCopyDef(src_reg);
+  if (!non_copy_def) {
     return false;
   }
-  auto non_copy_def = non_copy_def_opt.value();
-  const berberis::MachineInsn* def_insn = *non_copy_def.def_insn_it;
+  const berberis::MachineInsn* def_insn = *non_copy_def->def_insn_it;
   if (def_insn->opcode() != kMachineOpReadFlagsWithOverflow &&
       def_insn->opcode() != kMachineOpReadFlagsWithoutOverflow) {
     return false;
@@ -263,7 +274,8 @@ bool InsnFolding::IsWritingSameFlagsValue(MachineInsnList::iterator write_flags_
   if (write_flags_insn->RegAt(1) != def_insn->RegAt(1)) {
     return false;
   }
-  return def_map_.IsRegisterValueStillLive(write_flags_insn->RegAt(1), non_copy_def.def_insn_index);
+  return def_map_.IsRegisterValueStillLive(write_flags_insn->RegAt(1),
+                                           non_copy_def->def_insn_index);
 }
 
 template <bool kIsInput64Bit>
@@ -333,7 +345,7 @@ berberis::MachineInsn* InsnFolding::NewInsnFromTwoImmediatesOperation(
     case kMachineOpShrlRegReg:
       // In 32 bit shift operations, count operand is masked to size 5 bits.
       return machine_ir_->NewInsn<MovlRegImm>(insn->RegAt(0),
-                                              static_cast<uint32_t>(imm1 >> (imm2 % 32)));
+                                              static_cast<uint32_t>(imm1) >> (imm2 % 32));
     case kMachineOpShrqRegImm:
     case kMachineOpShrqRegReg:
       // In 64 bit shift operations, count operand is masked to size 6 bits.
@@ -397,13 +409,12 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldRedundantMov
   const berberis::MachineInsn* insn = *insn_it;
   CHECK_EQ(insn->opcode(), kMachineOpMovlRegReg);
   auto src = insn->RegAt(1);
-  auto non_copy_def_opt = def_map_.FindNonCopyDef(src);
-  if (!non_copy_def_opt.has_value()) {
+  const auto* non_copy_def = def_map_.FindNonCopyDef(src);
+  if (!non_copy_def) {
     return {FoldingType::kImpossible, nullptr};
   }
-  auto non_copy_def = non_copy_def_opt.value();
-  const berberis::MachineInsn* def_insn = *non_copy_def.def_insn_it;
-  int def_reg_size = def_insn->RegKindAt(non_copy_def.def_insn_reg_pos).RegClass()->RegSize();
+  const berberis::MachineInsn* def_insn = *non_copy_def->def_insn_it;
+  int def_reg_size = def_insn->RegKindAt(non_copy_def->def_insn_reg_pos).RegClass()->RegSize();
   if (def_reg_size == 4) {
     // Size of output is 32 bits, meaning upper 32 bits are cleared (zero extension).
     // If the definition of src is zero extended, then we can replace MOVL with Copy.
@@ -432,22 +443,21 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldCountLeading
                       : kMachineOpCountLeadingZerosU32;
   CHECK_EQ(insn->opcode(), clz_insn_opcode);
   MachineReg clz_src_reg = insn->RegAt(1);
-  auto non_copy_def_opt = def_map_.FindNonCopyDef(clz_src_reg);
-  if (!non_copy_def_opt.has_value()) {
+  const auto* non_copy_def = def_map_.FindNonCopyDef(clz_src_reg);
+  if (!non_copy_def) {
     return {FoldingType::kImpossible, nullptr};
   }
-  auto non_copy_def = non_copy_def_opt.value();
-  if (non_copy_def.def_insn_it == bb->insn_list().begin()) {
+  if (non_copy_def->def_insn_it == bb->insn_list().begin()) {
     return {FoldingType::kImpossible, nullptr};
   }
-  const berberis::MachineInsn* def_insn = *non_copy_def.def_insn_it;
+  const berberis::MachineInsn* def_insn = *non_copy_def->def_insn_it;
   const MachineOpcode reverse_bits_insn_opcode =
       kIsInput64Bit ? kMachineOpReverseBitsU64 : kMachineOpReverseBitsU32;
   if (def_insn->opcode() != reverse_bits_insn_opcode) {
     return {FoldingType::kImpossible, nullptr};
   }
   const berberis::MachineInsn* reverse_bits_insn = def_insn;
-  MachineInsnList::iterator insn_before_reverse_bits_it = std::prev(non_copy_def.def_insn_it);
+  MachineInsnList::iterator insn_before_reverse_bits_it = std::prev(non_copy_def->def_insn_it);
   const berberis::MachineInsn* insn_before_reverse_bits = *insn_before_reverse_bits_it;
   if (insn_before_reverse_bits->opcode() != kMachineOpCopy) {
     return {FoldingType::kImpossible, nullptr};
@@ -458,7 +468,7 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldCountLeading
   }
   // If ReverseBits insn or any insn after overwrites copy->RegAt(1), this will return
   // std::nullopt.
-  if (!def_map_.IsRegisterValueStillLive(copy->RegAt(1), non_copy_def.def_insn_index)) {
+  if (!def_map_.IsRegisterValueStillLive(copy->RegAt(1), non_copy_def->def_insn_index)) {
     return {FoldingType::kImpossible, nullptr};
   }
   berberis::MachineInsn* new_insn;
@@ -596,16 +606,15 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldContextRead(
     const berberis::MachineInsn* insn,
     int32_t mem_reg_pos) {
   const MachineReg arith_src_reg = insn->RegAt(mem_reg_pos);
-  auto non_copy_def_opt = def_map_.FindNonCopyDef(arith_src_reg);
-  if (!non_copy_def_opt.has_value()) {
+  const auto* non_copy_def = def_map_.FindNonCopyDef(arith_src_reg);
+  if (!non_copy_def) {
     return {FoldingType::kImpossible, nullptr};
   }
-  auto non_copy_def = non_copy_def_opt.value();
-  const berberis::MachineInsn* def_insn = *non_copy_def.def_insn_it;
+  const berberis::MachineInsn* def_insn = *non_copy_def->def_insn_it;
   if (!machine_ir_->IsCPUStateGet(def_insn)) {
     return {FoldingType::kImpossible, nullptr};
   }
-  if (!def_map_.IsContextReadActive(non_copy_def.def_insn_index)) {
+  if (!def_map_.IsContextReadActive(non_copy_def->def_insn_index)) {
     return {FoldingType::kImpossible, nullptr};
   }
   int32_t def_insn_disp = AsMachineInsnX86_64(def_insn)->disp();
@@ -673,16 +682,15 @@ berberis::MachineInsn* InsnFolding::NewArithmeticInsnWithSwappedOperands(
 std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldContextReadAndSwapOperands(
     const berberis::MachineInsn* insn) {
   const MachineReg arith_dst_reg = insn->RegAt(0);
-  auto non_copy_def_opt = def_map_.FindNonCopyDef(arith_dst_reg);
-  if (!non_copy_def_opt.has_value()) {
+  const auto* non_copy_def = def_map_.FindNonCopyDef(arith_dst_reg);
+  if (!non_copy_def) {
     return {FoldingType::kImpossible, nullptr};
   }
-  auto non_copy_def = non_copy_def_opt.value();
-  const berberis::MachineInsn* def_insn = *non_copy_def.def_insn_it;
+  const berberis::MachineInsn* def_insn = *non_copy_def->def_insn_it;
   if (!machine_ir_->IsCPUStateGet(def_insn)) {
     return {FoldingType::kImpossible, nullptr};
   }
-  if (!def_map_.IsContextReadActive(non_copy_def.def_insn_index)) {
+  if (!def_map_.IsContextReadActive(non_copy_def->def_insn_index)) {
     return {FoldingType::kImpossible, nullptr};
   }
   int32_t context_read_disp = AsMachineInsnX86_64(def_insn)->disp();
@@ -717,16 +725,15 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldScaleIntoMem
 #endif
   // endregion
   MachineReg index_reg = insn->RegAt(kIsMemWrite ? 1 : 2);
-  auto non_copy_def_opt = def_map_.FindNonCopyDef(index_reg);
-  if (!non_copy_def_opt.has_value()) {
+  const auto* non_copy_def = def_map_.FindNonCopyDef(index_reg);
+  if (!non_copy_def) {
     return {FoldingType::kImpossible, nullptr};
   }
-  auto non_copy_def = non_copy_def_opt.value();
-  berberis::MachineInsn* shift_insn = *non_copy_def.def_insn_it;
+  berberis::MachineInsn* shift_insn = *non_copy_def->def_insn_it;
   if (shift_insn->opcode() != kMachineOpShlqRegImm) {
     return {FoldingType::kImpossible, nullptr};
   }
-  auto copy_insn_it = std::prev(non_copy_def.def_insn_it);
+  auto copy_insn_it = std::prev(non_copy_def->def_insn_it);
   berberis::MachineInsn* copy_insn = *copy_insn_it;
   if (copy_insn->opcode() != kMachineOpCopy) {
     return {FoldingType::kImpossible, nullptr};
@@ -739,7 +746,7 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldScaleIntoMem
   if (copy_dst_reg == copy_src_reg) {
     return {FoldingType::kImpossible, nullptr};
   }
-  if (!def_map_.IsRegisterValueStillLive(copy_src_reg, non_copy_def.def_insn_index)) {
+  if (!def_map_.IsRegisterValueStillLive(copy_src_reg, non_copy_def->def_insn_index)) {
     return {FoldingType::kImpossible, nullptr};
   }
 
@@ -766,19 +773,18 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryReplaceWriteFlag
     const MachineBasicBlock* bb) {
   CHECK_EQ(insn->opcode(), kMachineOpWriteFlags);
   auto flags_value_reg = insn->RegAt(0);
-  auto non_copy_def_opt = def_map_.FindNonCopyDef(flags_value_reg);
-  if (!non_copy_def_opt.has_value()) {
+  const auto* non_copy_def = def_map_.FindNonCopyDef(flags_value_reg);
+  if (!non_copy_def) {
     return {FoldingType::kImpossible, nullptr};
   }
-  auto non_copy_def = non_copy_def_opt.value();
-  berberis::MachineInsn* read_flags_insn = *non_copy_def.def_insn_it;
+  berberis::MachineInsn* read_flags_insn = *non_copy_def->def_insn_it;
   if (read_flags_insn->opcode() != kMachineOpReadFlagsWithOverflow) {
     return {FoldingType::kImpossible, nullptr};
   }
-  if (non_copy_def.def_insn_it == bb->insn_list().begin()) {
+  if (non_copy_def->def_insn_it == bb->insn_list().begin()) {
     return {FoldingType::kImpossible, nullptr};
   }
-  auto flags_producing_insn_it = std::prev(non_copy_def.def_insn_it);
+  auto flags_producing_insn_it = std::prev(non_copy_def->def_insn_it);
   berberis::MachineInsn* flags_producing_insn = *flags_producing_insn_it;
 
   switch (flags_producing_insn->opcode()) {
@@ -790,7 +796,7 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryReplaceWriteFlag
       // flags_producing_insn cannot be modified between them. Therefore, it is sufficient to
       // check that the registers have not been modified since read_flags_insn_pos.
       if (!def_map_.IsRegisterValueStillLive(flags_producing_insn->RegAt(0),
-                                             non_copy_def.def_insn_index)) {
+                                             non_copy_def->def_insn_index)) {
         return {FoldingType::kImpossible, nullptr};
       }
       break;
@@ -814,7 +820,7 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryReplaceWriteFlag
         return {FoldingType::kImpossible, nullptr};
       }
       if (!def_map_.IsRegisterValueStillLive(copy_before_flags_producing_insn->RegAt(1),
-                                             non_copy_def.def_insn_index)) {
+                                             non_copy_def->def_insn_index)) {
         return {FoldingType::kImpossible, nullptr};
       }
       break;
@@ -824,7 +830,7 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryReplaceWriteFlag
   }
   if (flags_producing_insn->NumRegOperands() == 3) {
     if (!def_map_.IsRegisterValueStillLive(flags_producing_insn->RegAt(1),
-                                           non_copy_def.def_insn_index)) {
+                                           non_copy_def->def_insn_index)) {
       return {FoldingType::kImpossible, nullptr};
     }
   }
@@ -939,6 +945,21 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldInsn(
     const MachineBasicBlock* bb) {
   const berberis::MachineInsn* insn = *insn_it;
   switch (insn->opcode()) {
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    case kMachineOpIndirectJump: {
+      if (machine_ir_->abi() != MachineIR::ABI::kRegular || insn->NumRegOperands() != 1) {
+        break;
+      }
+      auto target = GetImmValueIfPossible(insn->RegAt(0));
+      if (target && CanEmitDirectDispatchWithoutAllocation(static_cast<GuestAddr>(*target))) {
+        // Indirect exits always check pending signals, including forward targets.
+        return {FoldingType::kReplaceInsn,
+                machine_ir_->NewInsn<Jump>(static_cast<GuestAddr>(*target),
+                                           Jump::Kind::kJumpWithPendingSignalsCheck)};
+      }
+      break;
+    }
+#endif
     case kMachineOpMovqMemBaseDispReg:
     case kMachineOpMovqRegReg:
     case kMachineOpShlqRegReg:
@@ -1039,9 +1060,16 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldInsn(
     case kMachineOpAddlRegImm:
     case kMachineOpSublRegImm:
       return TryFoldTwoImmediates(insn_it);
+    // region digitalis
+    // TZCNT without BMI runs as BSF, which leaves its output alone for zero.
     case kMachineOpLzcntlRegReg:
+      if (!host_platform::kHasBMI) break;
+      // endregion
       return TryFoldCountLeadingZeros<true, false>(insn_it, bb);
     case kMachineOpLzcntqRegReg:
+      // region digitalis
+      if (!host_platform::kHasBMI) break;
+      // endregion
       return TryFoldCountLeadingZeros<true, true>(insn_it, bb);
     case kMachineOpCountLeadingZerosU32:
       return TryFoldCountLeadingZeros<false, false>(insn_it, bb);
@@ -1068,28 +1096,23 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldInsn(
   return {FoldingType::kImpossible, nullptr};
 }
 
-MachineInsnList::iterator InsnFolding::ExecuteInsnFold(MachineInsnList& insn_list,
-                                                       MachineInsnList::iterator folded_insn_it,
-                                                       berberis::MachineInsn* new_insn,
-                                                       FoldingType folding_type) {
-  if (folding_type == FoldingType::kImpossible) {
-    def_map_.ProcessInsn(folded_insn_it);
-    return std::next(folded_insn_it);
-  } else if (folding_type == FoldingType::kRemoveInsn) {
-    folded_insn_it = insn_list.erase(folded_insn_it);
-    return folded_insn_it;
-  } else if (folding_type == FoldingType::kReplaceInsn) {
-    CHECK(new_insn);
+std::pair<MachineInsnList::iterator, MachineInsnList::iterator> InsnFolding::ExecuteInsnFold(
+    MachineInsnList& insn_list,
+    MachineInsnList::iterator folded_insn_it,
+    berberis::MachineInsn* new_insn,
+    FoldingType folding_type) {
+  if (folding_type == FoldingType::kRemoveInsn) {
+    auto next_it = insn_list.erase(folded_insn_it);
+    return {next_it, next_it};
+  }
+  CHECK(new_insn);
+  auto next_it = std::next(folded_insn_it);
+  if (folding_type == FoldingType::kReplaceInsn) {
     *folded_insn_it = new_insn;
-    def_map_.ProcessInsn(folded_insn_it);
-    return std::next(folded_insn_it);
+    return {folded_insn_it, next_it};
   } else if (folding_type == FoldingType::kInsertInsn) {
-    CHECK(new_insn);
-    insn_list.insert(std::next(folded_insn_it), new_insn);
-    def_map_.ProcessInsn(folded_insn_it);
-    return std::next(folded_insn_it);
+    return {folded_insn_it, insn_list.insert(next_it, new_insn)};
   } else if (folding_type == FoldingType::kReplaceInsnAndSwapOperands) {
-    CHECK(new_insn);
     berberis::MachineInsn* curr_op_insn = *folded_insn_it;
     CHECK_LE(curr_op_insn->RegKindAt(0).RegClass()->RegSize(), 8);
     MachineReg op_reg_0 = curr_op_insn->RegAt(0);
@@ -1099,21 +1122,13 @@ MachineInsnList::iterator InsnFolding::ExecuteInsnFold(MachineInsnList& insn_lis
         machine_ir_->NewInsn<Copy>(new_reg, op_reg_1, kMeta<&kGeneralReg64>);
     berberis::MachineInsn* new_copy_2 =
         machine_ir_->NewInsn<Copy>(op_reg_0, new_reg, kMeta<&kGeneralReg64>);
-    insn_list.insert(folded_insn_it, new_copy_1);
     *folded_insn_it = new_insn;
-    insn_list.insert(std::next(folded_insn_it), new_copy_2);
-
-    def_map_.ProcessInsn(std::prev(folded_insn_it));
-    def_map_.ProcessInsn(folded_insn_it);
-    def_map_.ProcessInsn(std::next(folded_insn_it));
-    return std::next(folded_insn_it, 2);
+    insn_list.insert(next_it, new_copy_2);
+    return {insn_list.insert(folded_insn_it, new_copy_1), next_it};
   } else if (folding_type == FoldingType::kReplaceInsnAndSetBranchConditionToZero ||
              folding_type == FoldingType::kReplaceInsnAndSetBranchConditionToNotZero) {
-    CHECK(new_insn);
     *folded_insn_it = new_insn;
-    def_map_.ProcessInsn(folded_insn_it);
-    auto branch_insn_it = std::next(folded_insn_it);
-    auto branch_insn = *branch_insn_it;
+    auto branch_insn = *next_it;
     CHECK_EQ(branch_insn->opcode(), kMachineOpCondBranch);
     auto* branch = static_cast<CondBranch*>(branch_insn);
     if (folding_type == FoldingType::kReplaceInsnAndSetBranchConditionToZero) {
@@ -1121,7 +1136,7 @@ MachineInsnList::iterator InsnFolding::ExecuteInsnFold(MachineInsnList& insn_lis
     } else {
       branch->set_cond(CodeEmitter::Condition::kNotZero);
     }
-    return branch_insn_it;
+    return {folded_insn_it, next_it};
   }
   FATAL("Unsupported folding type %d", folding_type);
 }
@@ -1132,12 +1147,35 @@ void FoldInsns(MachineIR* machine_ir) {
   InsnFolding insn_folding(def_map, context_access_info, machine_ir);
   for (auto* bb : machine_ir->bb_list()) {
     MachineInsnList& insn_list = bb->insn_list();
-    context_access_info.Initialize(insn_list);
+    bool has_context_read = false;
     def_map.Initialize();
     def_map.ProcessLiveIns(bb);
     for (auto insn_it = insn_list.begin(); insn_it != insn_list.end();) {
+      // Many insns are copies, which neither read the context nor can be folded.
+      if ((*insn_it)->opcode() == kMachineOpCopy) {
+        def_map.ProcessInsn(insn_it);
+        ++insn_it;
+        continue;
+      }
+      // Nothing behind this insn has been folded yet, and insns before it don't matter.
+      if (!has_context_read && machine_ir->IsCPUStateGet(*insn_it)) {
+        context_access_info.Initialize(insn_it, insn_list.end());
+        // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+        context_access_info.CountLiveOutUses(*bb);
+#endif
+        // endregion
+        has_context_read = true;
+      }
       auto [folding_type, new_insn] = insn_folding.TryFoldInsn(insn_it, bb);
-      insn_it = insn_folding.ExecuteInsnFold(insn_list, insn_it, new_insn, folding_type);
+      auto next_it = std::next(insn_it);
+      if (folding_type != FoldingType::kImpossible) {
+        std::tie(insn_it, next_it) =
+            insn_folding.ExecuteInsnFold(insn_list, insn_it, new_insn, folding_type);
+      }
+      for (; insn_it != next_it; ++insn_it) {
+        def_map.ProcessInsn(insn_it);
+      }
     }
   }
   machine_ir->set_insn_folding_executed();
