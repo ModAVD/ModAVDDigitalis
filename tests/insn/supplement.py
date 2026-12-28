@@ -26,20 +26,29 @@ def cache_run(cmd, mode):
     try:
         for i in range(3):
             event=line().split()
-            if len(event)!=4 or event[:2]!=["HOT",str(i)]: raise ValueError("bad cache warm event")
-            pc=int(event[2],16)
-            item=out[str(i)]={"warm-correct":event[3]=="1","pc":hex(pc)}
+            if len(event)!=6 or event[:2]!=["HOT",str(i)]: raise ValueError("bad cache warm event")
+            pc,changed=int(event[2],16),int(event[3],16)
+            count=int(event[4])
+            if count!=(2 if i==1 else 1): raise ValueError("incorrect changed-instruction count")
+            item=out[str(i)]={"warm-correct":event[5]=="1","entry":hex(pc),"changed":hex(changed)}
             if profile:
                 if worker.map.exists(): worker.map.chmod(0o600)
                 lines=worker.map.read_text().splitlines() if worker.map.exists() else []
-                hits=[]
+                current={}
                 for l in lines:
                     m=re.search(r"(?:^|[\s_])(heavy|lite|lite_range)_0x([0-9a-f]+)\+(\d+)$",l)
-                    if m and int(m[2],16)==pc:
-                        hits.append((m[1],int(m[3]),l))
-                item["heavy-before"]=bool(hits and hits[-1][0]=="heavy" and hits[-1][1]>=8
-                                          and int(hits[-1][2].split()[0],16)!=0)
-                item["map"]=hits[-1][2] if hits else None
+                    if m: current[int(m[2],16)]=(m[1],int(m[3]),l)
+                item["maps"]={}
+                # A region may split at the page boundary. Demand installed
+                # heavy evidence for the entry and *both* altered PCs, not
+                # one coincidental map entry or one impossible cross-page map.
+                for address in sorted({pc,*[changed+4*k for k in range(count)]}):
+                    start=max((s for s in current if pc<=s<=address),default=-1)
+                    hit=current.get(start)
+                    valid=bool(hit and address+4<=start+hit[1] and hit[0]=="heavy" and
+                               int(hit[2].split()[0],16)!=0)
+                    item["maps"][hex(address)]={"ok":valid,"map":hit[2] if hit else None}
+                item["heavy-before"]=all(h["ok"] for h in item["maps"].values())
             check.strict_write(worker.proc.stdin.fileno(),b"g")
             result=line().split()
             if len(result)!=5 or result[:2]!=["RESULT",str(i)]: raise ValueError("bad cache result")

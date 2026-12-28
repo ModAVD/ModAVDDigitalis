@@ -12,7 +12,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-struct buf {unsigned char *base; size_t len; uint32_t *target; uint32_t *neighbor;};
+struct buf {unsigned char *base; size_t len; uint32_t *target; uint32_t *entry; uint32_t *neighbor;};
 typedef uint32_t (*leaf)(void);
 static void flush(const void *start,const void *end) {
     uint64_t ctr; asm volatile("mrs %0,ctr_el0":"=r"(ctr));
@@ -43,16 +43,25 @@ int main(void) {
         if(b->base==MAP_FAILED) return 3;
         b->target=(uint32_t*)(b->base+(idx==1 ? page-4:64));
         b->neighbor=(uint32_t*)(b->base+256);
+        b->entry=b->target-(idx==1 ? 12:0);
+        for(uint32_t *p=b->entry;p<b->target;++p) *p=0x11000529; /* add w9,w9,#1 */
         b->target[0]=lo(0x1122); b->target[1]=idx==1 ? hi(0x3344):0xd503201f;
-        b->target[2]=0xd65f03c0;
+        /* A three-word leaf can stay below the optimizer's normal minimum
+         * length forever. Exercise a real value-carrying region; no changed
+         * optimizer thresholds and no fabricated perf-map evidence. */
+        for(unsigned j=0;j<8;j++) {
+            b->target[2+2*j]=0x11000400;  /* add w0,w0,#1 */
+            b->target[3+2*j]=0x51000400;  /* sub w0,w0,#1 */
+        }
+        b->target[18]=0xd65f03c0;
         b->neighbor[0]=lo(0x7365); b->neighbor[1]=0xd65f03c0;
         flush(b->base,b->base+b->len);
         if(mprotect(b->base,b->len,PROT_READ|PROT_EXEC)) return 4;
-        leaf f=(leaf)(void*)b->target,neighbor=(leaf)(void*)b->neighbor;
+        leaf f=(leaf)(void*)b->entry,neighbor=(leaf)(void*)b->neighbor;
         unsigned expected=idx==1 ? 0x33441122:0x1122, after=idx==1 ? 0x44222703:0x2703;
         int before_ok=1;
-        for(unsigned j=0;j<12288;j++) before_ok &= f()==expected;
-        printf("HOT %d %" PRIxPTR " %d\n",idx,(uintptr_t)b->target,before_ok);
+        for(unsigned j=0;j<12288;j++) before_ok &= f()==expected && neighbor()==0x7365;
+        printf("HOT %d %" PRIxPTR " %" PRIxPTR " %u %d\n",idx,(uintptr_t)b->entry,(uintptr_t)b->target,idx==1?2:1,before_ok);
         fflush(stdout);
         char go; if(read(0,&go,1)!=1 || go!='g')return 5;
         void *err=NULL;

@@ -13,11 +13,16 @@ CATEGORY="sys-traps"
 def build(args,entries,meta):
     out=args.output
     elf=out/"trap-probe"
-    asm=[".text"]
+    # Only the owned, fixed matrix-register words use streaming setup. Keep
+    # the C compiler at its default baseline; advanced assembly is conditional.
+    asm=[".arch armv9-a+sme",".text"]
+    sme_bits={"sme_i16i64":24,"sme_f64f64":25,"sme_i8i32":26,"sme_f16f32":27,
+              "sme_b16f32":28,"sme_f32f32":29}
     for i,(_,word,_) in enumerate(entries):
         cssc=meta["trap_forms"][word].startswith("cssc-")
+        sme=meta["trap_forms"][word].startswith("sme-ref-")
         asm+=[".balign 16",f".global site_{i}",f"site_{i}:",f".inst 0x{word}"]
-        if cssc: asm.append("brk #0")  # success witness one instruction later
+        if cssc or sme: asm.append("brk #0")  # success witness one instruction later
         asm += [
               # Falling through a supposed trap is itself a failure. Never RET
               # through the deliberately seeded X30 or dispatch another opcode.
@@ -25,7 +30,14 @@ def build(args,entries,meta):
               "mov x2,sp","adrp x1,initial_sp","str x2,[x1,:lo12:initial_sp]",
               "mov x0,#0xa0000000","msr nzcv,x0","mov x0,#0x400000","msr fpcr,x0",
               "mov x0,#0x8000000","msr fpsr,x0"]
+        if sme:
+            asm += ["adrp x0,have_sme","ldr w0,[x0,:lo12:have_sme]",f"cbz w0,nonstr_{i}",
+                    "smstart","zero {za}"]
+            asm += [f"ptrue p{p}.b" for p in range(8)]
+            asm += [f"dup z{r}.b,#{r+1}" for r in range(32)]
+            asm += [f"b regs_{i}",f"nonstr_{i}:"]
         asm += [f"movi v{r}.16b,#{r+1}" for r in range(32)]
+        if sme: asm.append(f"regs_{i}:")
         asm += [f"mov x{r},#{0x3100+r}" for r in range(31)]
         if cssc:
             asm += ["adrp x1,operand","ldr x1,[x1,:lo12:operand]"]
@@ -36,7 +48,9 @@ def build(args,entries,meta):
     asm+=[".balign 4",".global operations","operations:"]
     for _,word,_ in entries:
         n=int(word,16); f=meta["trap_forms"][word]
-        asm.append(f".word {((n>>10)&63) | (((n>>31)&1)<<8) if f.startswith('cssc-') else 0}")
+        code=(((n>>10)&63) | (((n>>31)&1)<<8)) if f.startswith("cssc-") else (
+            0x400+sme_bits[f.removeprefix("sme-ref-")] if f.startswith("sme-ref-") else 0)
+        asm.append(f".word {code}")
     asm+=[".global case_count","case_count:",f".word {len(entries)}",'.section .note.GNU-stack,"",%progbits']
     source=out/"traps.S"; source.write_text("\n".join(asm)+"\n")
     subprocess.run(["cc","-O2","-static","-no-pie","-o",str(elf),str(HERE/"trap-frame.c"),str(source)],check=True)
@@ -49,6 +63,30 @@ def build(args,entries,meta):
         for i,(k,w,_) in enumerate(entries)]}]
     del meta["trap_forms"],meta["trap_original"]
     (out/"manifest.json").write_text(json.dumps(meta,indent=2))
+
+def sme_result(row,line,mode,folder,key,native,digitalis):
+    # This tests the absence of the exact feature, not the numerical ZA result
+    # of a supported implementation. A newly executing Digitalis word is red
+    # until its owning lane supplies a full numerical test.
+    m=re.fullmatch(r"hwcap=([01]) cpuinfo=(-1|0|1) runs=([01]) illegal=([01]) code=1 addr=1 state=1 base=([01])",line)
+    if not m: raise ValueError("unexpected SME trap site, code, ucontext or address: "+line)
+    hw,cpu,runs,ill,base=map(int,m.groups())
+    if runs==ill or ((hw or cpu==1) and not runs): raise ValueError("advertised SME operation did not execute: "+line)
+    if runs and not base: raise ValueError("operation ran without streaming state preparation: "+line)
+    p=folder/(key+".json")
+    source="native"
+    if mode=="qemu":
+        if not runs: raise ValueError("pinned max-QEMU failed to execute the allocated SME operation")
+        prior=native.get(key,{})
+        if prior.get("status") not in ("passed","native-unsupported"):
+            raise ValueError("no independent native receipt")
+        source="native+qemu" if prior["status"]=="passed" else "qemu"
+        p.write_text(json.dumps({"source":source,"executes":True}))
+    if digitalis:
+        source=json.loads(p.read_text())["source"]
+        if runs: raise ValueError("guest executes a formerly undefined word; dedicated ZA numerical/tier oracle required")
+    row.update(status="undefined-confirmed" if digitalis else "passed" if runs else "native-unsupported",
+               source=source,reference_supported=digitalis,hwcap_feature=hw,cpuinfo_feature=cpu)
 
 def cssc_result(row,line,mode,folder,key,native,digitalis):
     # A Digitalis process may expose host-x86 /proc/cpuinfo. Absent ARM
@@ -127,6 +165,9 @@ def run(args,meta,receipts):
                 line=check.strict_read(worker.proc.stdout.fileno(),size,10).decode("ascii").strip()
                 row["frame"]=line
                 if profile: row["tier_after"]=worker.require(entry["pc"],wanted)
+                if entry["form"].startswith("sme-ref-"):
+                    sme_result(row,line,mode,answer_dir,k,native,digitalis)
+                    continue
                 if entry["form"].startswith("cssc-"):
                     cssc_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue

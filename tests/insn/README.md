@@ -135,3 +135,12 @@ an advertised CSSC ISA feature that faults fails even if the decoder disagrees;
 when the ARM kernel does not expose a Features line, record that as unknown.
 System reference jobs use the pinned QEMU 11.1.4 reference, whose A64 decode
 table distinguishes those allocated forms.
+
+For register-only SME outer-product encodings that the accepted inventory
+marks undefined, the max-QEMU reference must actually execute each word in
+streaming mode with ZA enabled. A following deliberate BRK proves retirement;
+it is not a numerical ZA result. An unsupported Digitalis word must give
+SIGILL at the word with precise address, flags and register frame and must not
+be advertised by either HWCAP2 or the guest's ARM Features list. A newly
+executing word is red until it has a numerical descriptor. Independent ID
+register, cache and clock checks use each target's own reported capabilities.

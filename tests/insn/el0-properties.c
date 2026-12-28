@@ -31,9 +31,11 @@ FN(sha512,0xce628020)
 FN(sha3,0xce006900)
 FN(sm3,0xce60c041)
 FN(sm4,0xcec08400)
-static uint64_t id0,vct,frq,ctr,dcz;
+static uint64_t id0,pfr0,pfr1,vct,frq,ctr,dcz;
 #define READ(name,str) static void read_##name(void) { asm volatile("isb; mrs %0," str:"=r"(name)::"memory"); }
 READ(id0,"id_aa64isar0_el1")
+READ(pfr0,"id_aa64pfr0_el1")
+READ(pfr1,"id_aa64pfr1_el1")
 READ(vct,"cntvct_el0")
 READ(frq,"cntfrq_el0")
 READ(ctr,"ctr_el0")
@@ -54,7 +56,17 @@ int main(void) {
     printf("AT_HWCAP=0x%lx AT_HWCAP2=0x%lx\n",hw,hw2);
     int ok=1, has_id=available(read_id0);
     printf("ID_AA64ISAR0_EL1 readable=%d raw=0x%llx\n",has_id,(unsigned long long)id0);
-    if ((hw&HWCAP_CPUID) && !has_id) ok=0;
+    int rp0=available(read_pfr0),rp1=available(read_pfr1);
+    printf("ID_AA64PFR0 readable=%d raw=0x%llx ID_AA64PFR1 readable=%d raw=0x%llx\n",
+           rp0,(unsigned long long)pfr0,rp1,(unsigned long long)pfr1);
+    if ((hw&HWCAP_CPUID) && (!has_id || !rp0 || !rp1)) ok=0;
+    /* When userspace is promised FP/ASIMD, the architectural field must not
+     * say 0xf (absent); optional SVE, BTI and MTE must not read as absent. */
+    if(rp0 && (((hw&HWCAP_FP) && ((pfr0>>16)&15)==15) ||
+               ((hw&HWCAP_ASIMD) && ((pfr0>>20)&15)==15) ||
+               ((hw&HWCAP_SVE) && ((pfr0>>32)&15)==0))) ok=0;
+    if(rp1 && (((hw2&HWCAP2_BTI) && (pfr1&15)==0) ||
+               ((hw2&HWCAP2_MTE) && ((pfr1>>8)&15)==0))) ok=0;
     for (size_t i=0;i<sizeof(table)/sizeof(table[0]);i++) {
         const struct Feature *r=&table[i]; int executes=available(r->test);
         int claims=(id0>>r->shift&15)>=r->level && has_id;

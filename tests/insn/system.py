@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """EL0 SIMD crypto, writable system state and hint descriptors."""
 from dataclasses import dataclass
+from pathlib import Path
 import random
 
 CATEGORIES = ("crypto-aes-poly", "crypto-sha-sm", "sys-state-hints", "sys-traps")
@@ -20,6 +21,16 @@ AUT_PAIRS = {auth:sign for sign,auth in PAC_PAIRS.items()}
 STRIP_LR = 0xd50320ff
 SYS = {0xd51b4200:"nzcv", 0xd51b4400:"fpcr", 0xd51b4420:"fpsr", 0xd51bd040:"tpidr_el0"}
 SYS.update({w | (1 << 21): name for w, name in list(SYS.items())})
+READ_MODEL={0xd5380000:"MIDR_EL1",
+            0xd5380400:"ID_AA64PFR0_EL1",
+            0xd5380420:"ID_AA64PFR1_EL1",
+            0xd5380480:"ID_AA64ZFR0_EL1",
+            0xd5380600:"ID_AA64ISAR0_EL1",
+            0xd5380620:"ID_AA64ISAR1_EL1",
+            0xd53b0020:"CTR_EL0",
+            0xd53b00e0:"DCZID_EL0",
+            0xd53be000:"CNTFRQ_EL0",
+            0xd53be040:"CNTVCT_EL0"}
 EDGE = (0, (1 << 128)-1, 1, 1 << 127, 0x80000000000000000000000000000001,
         int.from_bytes(bytes(range(16)), "little"), 0xaaaaaaaa55555555aaaaaaaa55555555)
 CAT_AES, CAT_HASH, CAT_SYS, CAT_TRAP = CATEGORIES
@@ -60,10 +71,17 @@ def inventory(rows):
         elif (mnemonic=="udf" and n<65536) or (mnemonic=="brk" and n & ~0x1fffe0==0xd4200000) or (
             mnemonic=="hlt" and n & ~0x1fffe0==0xd4400000 and ((n>>5)&0xffff)!=0xf000):
             out[word] = Form(mnemonic, CAT_TRAP)
+        elif mnemonic=="mrs" and (n&~31) in READ_MODEL and n&31!=31:
+            out[word]=Form("model-mrs",CAT_SYS)
         elif n in PAC_PAIRS or n in AUT_PAIRS or n==STRIP_LR:
             out[word] = Form("pac-hint",CAT_SYS)
         elif mnemonic in HINTS or (mnemonic in ("mrs", "msr") and n & ~31 in SYS):
             out[word] = Form(mnemonic, CAT_SYS)
+    for line in Path(__file__).with_name("sme-undefined.tsv").read_text().splitlines():
+        if not line or line.startswith("#"): continue
+        w,m,cap=line.split()
+        if rows.get(w)!=m: raise ValueError(f"unreviewed SME word {w} {m}")
+        out[w]=Form("sme-ref-"+cap,CAT_TRAP)
     original = set(out)
     # Pinned QEMU 11.1.4 target/arm/tcg/a64.decode:
     # sf:10:11010110:00000:opcode:00001:00000. Only 6/7/8 of
@@ -95,6 +113,17 @@ def entries(subset, cat):
         f = subset[word]
         n=int(word,16)
         chain=[f".inst 0x{PAC_PAIRS[n]:08x}"] if n in PAC_PAIRS else False
+        if f.name=="model-mrs":
+            rd=n&31; r,s=[q for q in (25,26,27) if q!=rd][:2]
+            # Raw model IDs, counters and cache sizes are intentionally not
+            # compared between different hosts: compare two actual reads on
+            # the same CPU. Preserve target flags and normalize scratch state.
+            second=f".inst 0x{(n&~31)|r:08x}"
+            if READ_MODEL[n&~31]=="CNTVCT_EL0":
+                chain=[f"mrs x{s},nzcv","isb",second,f"cmp x{r},x{rd}",f"cset x{rd},hs",
+                       f"msr nzcv,x{s}",f"mov x{s},#0",f"mov x{r},#0"]
+            else:
+                chain=[second,f"eor x{rd},x{rd},x{r}",f"mov x{r},#0"]
         yield word, word, chain
         n = int(word, 16)
         if f.name == "msr":
@@ -175,6 +204,15 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
     return result
 
 def known_answer(entry, raw, layout):
+    if entry["form"]=="model-mrs":
+        n=int(entry["word"],16)
+        # Verify the invariant separately on every reference and guest rather
+        # than accepting an identical wrong boolean from two implementations.
+        expected=int(READ_MODEL[n&~31]=="CNTVCT_EL0")
+        off=layout.offset[f"X{n&31}"][0]
+        if any(int.from_bytes(raw[i+off:i+off+8],"little")!=expected for i in range(0,len(raw),layout.size)):
+            return f"{READ_MODEL[n&~31]} same-host read invariant failed"
+        return None
     if "-kat-" not in entry["key"]:
         return None
     bits=int(entry["key"].rsplit("-",1)[1])
@@ -186,6 +224,7 @@ def known_answer(entry, raw, layout):
 
 
 def negative_field(entry):
+    if entry["form"]=="model-mrs": return f"X{int(entry['word'],16)&31}"
     if entry["form"] in AES | HASH:
         return f"V{int(entry['word'],16)&31}"
     return "NZCV"
