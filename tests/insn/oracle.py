@@ -250,6 +250,10 @@ def build(args):
     manifest={"category":args.category,"seed":args.seed,"weekly":args.weekly,
               "corpus":len(rows),"pending":len(pending),"corpus_tested":len(original),
               "corpus_sha256":hashlib.sha256(args.corpus.read_bytes()).hexdigest(),"chunks":[]}
+    if args.category=="sys-traps":
+        import traps
+        manifest["trap_forms"]={w:selected[w].name for _,w,_ in entries}
+        return traps.build(args,entries,manifest)
     for lo in range(0,len(entries),128):
         chunk=entries[lo:lo+128]; elf=args.output/f"probe-{lo//128:03d}"
         src=elf.with_suffix(".S"); obj=elf.with_suffix(".o")

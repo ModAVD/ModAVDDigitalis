@@ -100,3 +100,16 @@ an FPCR write is followed immediately by FRINTI on a signed halfway operand.
 Use the same reference/check commands above, replacing the category with
 `crypto-aes-poly`, `crypto-sha-sm` or `sys-state-hints`. A probe being listed
 is not evidence that it passed; read its per-mode result and tier receipt.
+
+`sys-traps` runs each fixed UDF, BRK and ordinary HLT word in its own process.
+The signal frame must contain the instruction PC, appropriate si_addr/code,
+fixed X0–X30/SP/NZCV and all 32 vector registers plus FPSR/FPCR. The
+pinned receipts decide where translated-tier installation needs proving.
+The negative control corrupts the expected faulting PC. Application-level
+KATs use the same static OpenSSL executable on all five targets; those KATs
+do not by themselves prove which CPU backend OpenSSL selected. Individual SIMD
+tests independently check exact instruction encodings. EL0 feature probes
+compare each process's own advertised AES/PMULL/SHA/SM capability with a real
+instruction, check virtual-clock progress/frequency, and verify DC ZVA's
+advertised block including both canaries; machine-specific raw values are not
+compared across hosts. Reports are named native-, qemu-, or MODE-supplement.json.

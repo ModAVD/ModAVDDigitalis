@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import random
 
-CATEGORIES = ("crypto-aes-poly", "crypto-sha-sm", "sys-state-hints")
+CATEGORIES = ("crypto-aes-poly", "crypto-sha-sm", "sys-state-hints", "sys-traps")
 AES = set("aese aesd aesmc aesimc pmull pmull2".split())
 HASH = set("""sha1c sha1m sha1p sha1h sha1su0 sha1su1
     sha256h sha256h2 sha256su0 sha256su1 sha512h sha512h2 sha512su0 sha512su1
@@ -14,7 +14,7 @@ SYS = {0xd51b4200:"nzcv", 0xd51b4400:"fpcr", 0xd51b4420:"fpsr", 0xd51bd040:"tpid
 SYS.update({w | (1 << 21): name for w, name in list(SYS.items())})
 EDGE = (0, (1 << 128)-1, 1, 1 << 127, 0x80000000000000000000000000000001,
         int.from_bytes(bytes(range(16)), "little"), 0xaaaaaaaa55555555aaaaaaaa55555555)
-CAT_AES, CAT_HASH, CAT_SYS = CATEGORIES
+CAT_AES, CAT_HASH, CAT_SYS, CAT_TRAP = CATEGORIES
 KAT_WORD = "4e284820"  # AESE V0.16B,V1.16B.
 # FIPS 197, example sequential keys, plaintext 001122..eeff.
 KEYS = {128: """
@@ -49,6 +49,9 @@ def inventory(rows):
             out[word] = Form(mnemonic, CAT_AES)
         elif mnemonic in HASH and n >> 24 in (0x5e, 0xce):
             out[word] = Form(mnemonic, CAT_HASH)
+        elif (mnemonic=="udf" and n<65536) or (mnemonic=="brk" and n & ~0x1fffe0==0xd4200000) or (
+            mnemonic=="hlt" and n & ~0x1fffe0==0xd4400000 and ((n>>5)&0xffff)!=0xf000):
+            out[word] = Form(mnemonic, CAT_TRAP)
         elif mnemonic in HINTS or (mnemonic in ("mrs", "msr") and n & ~31 in SYS):
             out[word] = Form(mnemonic, CAT_SYS)
     original = set(out)

@@ -180,6 +180,13 @@ jobs:
             --inventory arm64-host-runner/inventory --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt "${flags[@]}"
           python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
             --mode native --results reference/native.json
+      - name: Native whole-algorithm KATs or host-relative EL0 promises
+        if: always() && (matrix.category == 'crypto-aes-poly' || matrix.category == 'sys-state-hints')
+        env: {CATEGORY: '${{ matrix.category }}'}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libssl-dev
+          python3 -I -B tests/insn/supplement.py --mode native --category "$CATEGORY" --reference reference --output reference/native-supplement.json
       - run: tar -czf reference.tar.gz reference
         if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -218,6 +225,10 @@ jobs:
           tar xzf artifacts/reference.tar.gz
           python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
             --mode qemu --results reference/qemu.json
+      - name: Independent QEMU whole-algorithm KATs or host-relative EL0 promises
+        if: always() && (matrix.category == 'crypto-aes-poly' || matrix.category == 'sys-state-hints')
+        env: {CATEGORY: '${{ matrix.category }}'}
+        run: python3 -I -B tests/insn/supplement.py --mode qemu --category "$CATEGORY" --reference reference --output reference/qemu-supplement.json
       - run: tar -czf answers.tar.gz reference
         if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -261,6 +272,12 @@ jobs:
           fi
           python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
             --inventory arm64-host-runner/inventory --mode "$MODE" --results "$MODE.json"
+      - name: Compare whole-algorithm KATs or host-relative EL0 promises
+        if: always() && (matrix.category == 'crypto-aes-poly' || matrix.category == 'sys-state-hints')
+        env:
+          MODE: ${{ matrix.mode }}
+          CATEGORY: ${{ matrix.category }}
+        run: python3 -I -B tests/insn/supplement.py --mode "$MODE" --category "$CATEGORY" --reference reference --root arm64-host-runner --output "$MODE-supplement.json"
       - name: Demonstrate wrong values are rejected
         if: matrix.mode == 'interpret-only'
         run: |
@@ -270,7 +287,7 @@ jobs:
               --only "$key" --negative wrong-value 2> negative.log; then
             exit 1
           fi
-          grep -E 'negative control: wrong (X[0-9]+|V[0-9]+|NZCV) rejected' negative.log
+          grep -E 'negative control: wrong (X[0-9]+|V[0-9]+|NZCV|trap PC) rejected' negative.log
       - name: Demonstrate missing heavy evidence is rejected
         if: matrix.category == 'add-sub' && matrix.mode == 'two-gear'
         run: |
@@ -287,7 +304,9 @@ jobs:
         if: always()
         with:
           name: insn-results-${{ matrix.category }}-${{ matrix.mode }}
-          path: ${{ matrix.mode }}.json
+          path: |
+            ${{ matrix.mode }}.json
+            ${{ matrix.mode }}-supplement.json
           if-no-files-found: error
 
   insn-summary:

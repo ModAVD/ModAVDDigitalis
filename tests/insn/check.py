@@ -184,6 +184,9 @@ def main():
     a=p.parse_args()
     meta=json.loads((a.reference/"manifest.json").read_text())
     receipts=load_receipts(a.inventory)
+    if meta["category"]=="sys-traps":
+        import traps
+        return traps.run(a,meta,receipts)
     profile=a.mode in ("lite-translate-or-interpret","two-gear")
     known=load_known()
     seen=set()
