@@ -743,6 +743,122 @@ class CoveragePolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "adb unroot failed"):
             self.adb_root(("unroot", ValueError("adb unroot returned 1: error: unknown failure")), command="unroot")
 
+    def test_custom_source_exact_callbacks_and_module_partition(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from custom_forwarding import CALLBACKS, callback_source, verify_callback, add_test_sources
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            proxy = root / "libandroid/proxy"
+            proxy.mkdir(parents=True)
+            api = {"symbols": {}, "types": {}}
+            wrappers = ('typedef int (*ALooper_callbackFunc)(int fd, int events, void* data);\n'
+                        'template <typename ResultType, typename... ArgumentType>\n'
+                        'ALooper_callbackFunc WrapLooperCallback(GuestType<ResultType (*)(ArgumentType...)> callback) {\n'
+                        '  return nullptr;\n}\n')
+            table = "const KnownTrampoline kKnownTrampolines[] = {\n"
+            for index, (name, spec) in enumerate(CALLBACKS.items()):
+                params, result, callback_params, callback_result, _ = spec
+                actual = [f"callback{index}*" if p == "callback" else p for p in params]
+                api["symbols"][name] = {"type": f"outer{index}"}
+                api["types"][f"outer{index}"] = {"kind": "function", "has_variadic_args": False,
+                    "params": actual, "return_type": result}
+                api["types"][f"callback{index}*"] = {"kind": "pointer", "size": 64,
+                    "pointee_type": f"callback{index}"}
+                api["types"][f"callback{index}"] = {"kind": "function", "has_variadic_args": False,
+                    "params": callback_params, "return_type": callback_result}
+                wrappers += (f"void DoCustomTrampoline_{name}(HostCode callee, ProcessState* state) {{\n"
+                             f"  FixtureOriginalMarker{index}();\n}}\n")
+                table += f'{{"{name}", DoCustomTrampoline_{name}, reinterpret_cast<void*>(DoBadThunk)}},\n'
+            (proxy / "libandroid_trampolines.cc").write_text(wrappers)
+            (proxy / "trampolines_arm64_to_x86_64-inl.h").write_text(table + "};\n")
+            (proxy / "api_arm64.json").write_text(json.dumps(api))
+            prepared = callback_source(root, {})
+            for index in range(len(CALLBACKS)):
+                self.assertIn(f"FixtureOriginalMarker{index}();", prepared)
+            self.assertNotIn("// @CALLBACK_WRAPPERS@", prepared)
+            api["types"]["callback0"]["params"] = ["int32", "void*"]
+            with self.assertRaisesRegex(ValueError, "pointee signature"):
+                verify_callback(api, next(iter(CALLBACKS)))
+            with self.assertRaisesRegex(ValueError, "Unexpected override"):
+                callback_source(root, {"libandroid": {next(iter(CALLBACKS))}})
+
+        shipping = ('cc_library_static {\n    name: "libberberis_digitalis_extra_proxy_arm64",\n'
+                    '        "camera2ndk_shared_capture_callbacks_test.cc",\n}\n')
+        host = ('cc_test_library {\n    name: "libberberis_digitalis_extra_proxy_arm64_unit_tests",\n'
+                '        "berberis_test_utils_headers",\n'
+                '        "camera2ndk_shared_capture_callbacks_test.cc",\n}\n')
+        prepared = add_test_sources(shipping + host)
+        self.assertTrue(prepared.startswith(shipping))
+        self.assertEqual(prepared.count("digitalis_ci_custom_window_test.cc"), 1)
+        self.assertEqual(prepared.count("digitalis_ci_custom_callback_test.cc"), 1)
+        self.assertEqual(prepared.count('"jni_headers"'), 1)
+        with self.assertRaisesRegex(ValueError, "library changed"):
+            add_test_sources(shipping)
+
+    def test_window_fixture_reuses_both_original_chain_entries(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from custom_forwarding import WINDOWS, window_source
+        with tempfile.TemporaryDirectory() as temp:
+            top = Path(temp)
+            bt, api = top / "translator", top / "native"
+            directory = bt / "android_api/digitalis_extra_proxy"
+            directory.mkdir(parents=True)
+            source = ("struct ANativeWindowBuffer {\n  int32_t stride;\n};\n"
+                      "void DoDigitalisANativeWindowLock(HostCode callee, ThreadState* state) {\n"
+                      "  FixtureOriginalWindow();\n}\n")
+            registrations = ""
+            for lib, table in WINDOWS.items():
+                source += f'const KnownTrampoline {table}[] = {{\n'
+                source += '{"ANativeWindow_lock", DoDigitalisANativeWindowLock, nullptr},\n};\n'
+                registrations += (f'REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("{lib}.so", {table})\n')
+                proxy = api / lib / "proxy"
+                proxy.mkdir(parents=True)
+                (proxy / "trampolines_arm64_to_x86_64-inl.h").write_text(
+                    'const KnownTrampoline kKnownTrampolines[] = {\n'
+                    '{"ANativeWindow_lock", GetTrampolineFunc<auto(void*, void*, void*) -> int32_t>(), reinterpret_cast<void*>(NULL)},\n};\n')
+                abi = {"symbols": {"ANativeWindow_lock": {"type": "lock"}},
+                       "types": {"lock": {"kind": "function", "has_variadic_args": False,
+                         "params": ["struct ANativeWindow*", "struct ANativeWindow_Buffer*", "struct ARect*"],
+                         "return_type": "int32"}}}
+                (proxy / "api_arm64.json").write_text(json.dumps(abi))
+            path = directory / "digitalis_extra_libnativewindow_trampolines.cc"
+            path.write_text(source + "const KnownTrampoline kDigitalisExtraLibnativewindowTrampolines[] = {};\n" + registrations)
+            overrides = {lib: {"ANativeWindow_lock"} for lib in WINDOWS}
+            prepared = window_source(api, bt, overrides)
+            self.assertIn("FixtureOriginalWindow();", prepared)
+            self.assertEqual(prepared.count("GetTrampolineFunc<auto(void*, void*, void*) -> int32_t>()"), 2)
+            self.assertNotIn("// @WINDOW_SOURCE@", prepared)
+            with self.assertRaisesRegex(ValueError, "Missing reachable window override"):
+                window_source(api, bt, {"libandroid": {"ANativeWindow_lock"}})
+
+    def test_custom_receipts_exact_vector_count_and_separate_methods(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from custom_forwarding import cases, parse_case, callback_keys, window_keys
+        plan = cases()
+        self.assertEqual(len(plan), 9)
+        self.assertEqual(sum(spec["vectors"] for spec in plan.values()), 35)
+        self.assertFalse(callback_keys() & window_keys())
+        counted = measured_counts(set(plan))
+        self.assertEqual(counted["custom-callback"], 7)
+        self.assertEqual(counted["custom-window-lock"], 2)
+        self.assertEqual(counted["other"], 0)
+        self.assertEqual(sum(counted.values()), 9)
+        for key, spec in plan.items():
+            with self.subTest(key=key):
+                words = "1," * spec["words"]
+                rows = [f"C_CUSTOM\t{key}\t{i}\t{words}\t{words}\n"
+                        for i in range(spec["vectors"])]
+                end = f"[       OK ] {spec['suite']}.{spec['test']} (0 ms)\n"
+                expected, actual = parse_case("".join(rows) + end, key)
+                self.assertEqual(expected, actual)
+                bad = rows[0].replace("\t" + words + "\n", "\t" + "2," * spec["words"] + "\n")
+                expected, actual = parse_case(bad + "".join(rows[1:]) + end, key)
+                self.assertNotEqual(expected, actual)
+                for malformed in ("".join(rows[:-1]) + end, rows[0] + "".join(rows) + end,
+                                  "".join(rows), "".join(rows).replace(words, "1,") + end):
+                    with self.assertRaises(ValueError):
+                        parse_case(malformed, key)
+
     def test_row_parser_separates_named_entries(self):
         self.assertEqual(rows('{"first", DoBadTrampoline, nullptr},\n'
                               '{"second",\n WrapAs<void (*)(int, float)>},', "fixture"),

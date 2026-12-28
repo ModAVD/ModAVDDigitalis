@@ -145,3 +145,40 @@ The unique main system_server must have the current primary zygote as parent. Ca
 
 第5批修订：2026-12-28 的 upstream-jni 第1次重启末端出现额外同名 system_server，旧附件仅有这一次记录，未证明派生者或之后消失，旧轮仍失败。严格认当前 zygote64 下唯一主 system_server，PID、实际内核启动时刻（stat 第22字段）、其他主进程/boot ID 前后不变。只对非主同名项隔约一秒复拍最多三次，必须完全不再出现才过；主进程改变、额外仍在、两个主候选或证据缺失一律红。原始首次和复拍记录、案例之间观察都留存并独立回放，不重试测试，不降低原健康门或数值判据。
 
+
+### Batch 7: independent custom callback and window-chain host receipts
+
+The custom-forwarding fixture runs separately from the scalar-forwarding
+fixture within the same hosted job; a scalar failure does not hide the custom
+results. It copies the seven named libandroid handwritten callback wrappers
+and their original looper helper from that CI build's prepared source. The
+registered outer signatures and callback pointee signatures must match the
+public ARM64 API declarations. Fake in-process host targets record exact
+outer arguments, the real guest function wrapper invokes an ordinary guest
+recorder on its own cookie, and the fixture compares every argument, callback
+count and applicable callback/outer return. Frame and storage callbacks use
+two independent valid input/cookie tuples; looper/input/sensor also test the
+permitted absent callback. There are no system-service, file-mount, real
+graphics or third-party calls in these mocks.
+
+The two `ANativeWindow_lock` keys use their actual independent override-table
+entries and primary registered marshals, copying the original chain and
+stride helper bodies from the prepared source. Valid synthetic typed buffers
+and rectangle/window objects, the fake primary return and fields, and a
+test-local lookup of typed allocator functions exercise nine scenarios per
+library: packed RGB, existing nonzero stride, actual YV12 row stride, Y16
+byte/pixel conversion, Y8 describe fallback, allocation rejection, semiplanar
+fallback, primary failure and matching-window cache reuse. Each compares
+the original host lock arguments, return, every buffer field, allocation
+description, allocator call counts and the resulting stride. This is not a
+real gralloc/window service measurement.
+
+The nine existing keys move from pending to selected only with complete
+exact-value receipts, 35 vectors across the two fixture families. The
+independent artifact manifest, raw logs, statuses and full summary
+classify `custom-callback` and `custom-window-lock` separately. Every
+measured key receives the existing all-key negative control, plus each custom
+family's full CLI negative control. No new source dependence on patch
+filenames or the patches directory. Other custom/aggregate/dynamic paths
+remain pending until dedicated value fixtures actually pass.
+
