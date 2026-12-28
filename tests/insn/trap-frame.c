@@ -183,7 +183,13 @@ static int svcr_frame(unsigned long idx,char *line,size_t cap) {
         operand=i;
         if(!once(idx)) return -1;
         int runs=got.sig==SIGTRAP && got.pc==site+8,ill=got.sig==SIGILL && got.pc==site;
-        if(runs==ill || (supported!=-1 && supported!=runs))return -1;
+        if(runs==ill || (supported!=-1 && supported!=runs)) {
+            /* The observation MRS is NOT the instruction under test. If it
+             * faults, preserve the original input and exact site offset in
+             * the normal frame; never count a helper's signal as tested. */
+            return snprintf(line,cap,"hwcap=%u cpuinfo=%d input=%u inconsistent-transition-or-observer\n",
+                            have_sme,arm_feature("sme"),i);
+        }
         supported=runs;
         uint64_t value=runs ? ((i&~mask)|(setting?mask:0)):0x310f;
         /* Arm DDI0601 SVCR.SM: entering or exiting streaming mode sets all
