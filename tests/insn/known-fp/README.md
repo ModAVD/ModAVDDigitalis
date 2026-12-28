@@ -4,7 +4,7 @@
 
 These are **wrong bitwise observations**, not independent product bugs or passing tests. [Run 52252739184](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52252739184) at `9a049eb9`, based on `00371f26` following #26, measured 5,412,231 comparable fixed observations: 939,317 mismatched and 4,472,914 matched. All 919,285 prior mismatches retained their case, tier and register deltas; the 20,032 additions belong exclusively to appended single-source inputs in 2,116 key/mode rows. Nine of fifteen manifests changed. [The per-key audit](transition-41.tsv) lists every added case range and each before/after fingerprint. Applying the new baseline does not change the result of any historical input. The table directly below is current; the original category table is retained under the historical heading.
 
-| Mode | Default different value | Default NaN representation | Default flags only | FZ-only different value |
+| Mode | Default different value | Default NaN representation (with or without wrong flags) | Default flags only | FZ-only different value |
 |---|---:|---:|---:|---:|
 | Interpreter | 80 | 485 | 31,498 | 87 |
 | Lite or interpreter | 123 | 4,181 | 12,019 | 45 |

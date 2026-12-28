@@ -141,6 +141,7 @@ assert severity.lane_kind(w("017e0000"),w("027e0080"),[(0,2)])=="value"
 assert severity.lane_kind(w("c17f"),w("c27f"),[(0,2,"bf16")])=="nan"
 def scalar(asm): return fp.severity_lanes({"asm":asm})
 assert scalar("fmov h0, w1")==scalar("fcmeq s3, s0, s2")==scalar("fcvtzs s0, s1")=={}
+assert scalar("fcmp s1, s2")==scalar("fcmpe d1, d2")==scalar("fccmp h1, h2, #0, eq")=={}
 assert scalar("fmaxnm h0, h1, h2")=={"V0":[(0,2)]}
 assert scalar("bfcvt h0, s1")=={"V0":[(0,2,"bf16")]}
 chain={"key":"probe-consumer","asm":"fmax s0,s1,s2","chain":["eor v24.16b,v0.16b,v25.16b"]}
@@ -152,6 +153,10 @@ for r,raw in ((e,0x7fc00001),(a,0x7fc00002)):
     write(r,"V0",raw); write(r,"V24",raw)
 cl=lambda:severity.classify(fp,chain,b,e,a,oracle.LAYOUT)
 assert cl()["kind"]=="nan" and cl()["derived"]==["V24"]
+assert severity.bucket(cl())=="nan"
+write(e,"FPSR",1)
+assert cl()["kind"]=="nan" and severity.bucket(cl())=="nan_flags"
+write(e,"FPSR",0)
 write(a,"V24",7)
 assert cl()["kind"]=="value"
 caps=guest_caps.parse(guest_caps.HEAD.pack(b"INSNCAP1",3,1|(1<<9),0,0,0)+b"flags: sse2\n")
@@ -169,6 +174,14 @@ for enc,vname,vbits,x in (("1e624020","V1",64,0x47f0000000000000),
 for buf,nan in ((e,0x7f800001),(a,0xffc00001)):
     write(buf,"V0",nan); write(buf,"V24",nan)
 assert cl()["kind"]=="nan" and cl()["nan_quiet"] and cl()["nan_sign"]
+# A registered default-FPCR error stays known on random inputs; a new one does not.
+def detail(case,field,group="default"): return {"case":case,"group":group,"diffs":[{"field":field}]}
+listed=[detail(3,"V0"),detail(20,"V0")]
+assert severity.new_default_errors(listed,20)==[]
+assert severity.new_default_errors([detail(20,"V0")],20)==[detail(20,"V0")]
+assert severity.new_default_errors(listed+[detail(21,"V1")],20)==[detail(21,"V1")]
+assert severity.new_default_errors([detail(3,"V0","FZ"),detail(20,"V0")],20)==[detail(20,"V0")]
+assert severity.new_default_errors([detail(20,"V0","FZ")],20)==[]
 # FP16 storage conversion does not imply support for FP16 arithmetic.
 assert guest_caps.required({"word":"1e23c020","asm":"fcvt h0, s1"})==["fp"]
 # The old hash is independently reconstructed from unchanged historical case IDs.

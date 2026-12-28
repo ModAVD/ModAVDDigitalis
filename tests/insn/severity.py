@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 
-COUNTS=("value","nan","flags","fpsr","nzcv","qc","qc_lost","derived","nan_sign","nan_quiet")
+COUNTS=("value","nan","nan_flags","flags","fpsr","nzcv","qc","qc_lost","derived","nan_sign","nan_quiet")
 
 
 def field(record,layout,name):
@@ -110,6 +110,21 @@ def classify(owner,entry,blob,expected,actual,layout):
             "derived_overwrite":bool(recovered is not None and kind=="nan")}
 
 
+def bucket(c):
+    """The report column: a NaN difference with wrong flags is not a NaN-only one."""
+    return "nan_flags" if c["kind"]=="nan" and (c["fpsr"] or c["nzcv"]) else c["kind"]
+
+
+def new_default_errors(details, limit):
+    """Random inputs with a default-FPCR numerical error this test does not already
+    show on its fixed inputs. Those are matched exactly by the reviewed list, so an
+    error listed there does not turn every weekly run red."""
+    fields=lambda d:frozenset(x["field"] for x in d["diffs"])
+    default=[d for d in details if d["group"]=="default"]
+    fixed={fields(d) for d in default if d["case"]<limit}
+    return [d for d in default if d["case"]>=limit and fields(d) not in fixed]
+
+
 class Report:
     def __init__(self,owner,entry,mode,paths,seed,layout):
         self.owner,self.entry,self.mode,self.paths,self.seed,self.layout=owner,entry,mode,paths,seed,layout
@@ -120,7 +135,7 @@ class Report:
         tier=self.paths[i]
         group=fpcr_group(c["fpcr"])
         row=self.counts[tier+"|"+group]
-        row[c["kind"]]+=1
+        row[bucket(c)]+=1
         for k in ("fpsr","nzcv","qc","qc_lost","nan_sign","nan_quiet"):
             row[k]+=int(c[k])
         row["derived"]+=int(bool(c["derived"]) or c["derived_overwrite"])
@@ -144,8 +159,8 @@ def summarize(by_key):
             details.extend(report.get("details",[]))
     lines=["## Wrong-result severity (each input once; flag columns may overlap)",
            "No mismatch is waived by this classification. NaN-to-NaN representation differences and exact consumer propagation are kept as raw wrong results.","",
-           "| Mode | Actual tier | FPCR | Different value | NaN representation only | Flags only | FPSR | NZCV | QC differs | QC lost | Derived NaN | NaN sign | NaN quiet bit |",
-           "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+           "| Mode | Actual tier | FPCR | Different value | NaN representation only | NaN representation and flags | Flags only | FPSR | NZCV | QC differs | QC lost | Derived NaN | NaN sign | NaN quiet bit |",
+           "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     # Lead with the denominator that is actionable: default vs. every other
     # FPCR combined; follow it with the disjoint exact control combinations.
     coarse=defaultdict(lambda:{k:0 for k in COUNTS})

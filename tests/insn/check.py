@@ -328,8 +328,8 @@ def main():
                             row["random_wrong_inputs"]=len(extra)
                             row["random_mismatches"]=[{**w,"input_bytes":blobs[w["case"]].hex(),
                                 "tier":paths[w["case"]]} for w in extra]
-                        if any(d["group"]=="default" and d["case"]>=limit for d in severity_report.details):
-                            verdict="failed"
+                        new_default=severity.new_default_errors(severity_report.details,limit)
+                        if new_default: verdict="failed"
                         if novel: verdict="failed"
                         if wrong: row["wrong_value_inputs"]=len(wrong)
                         if verdict in ("failed","unexpected-pass"):
@@ -340,7 +340,8 @@ def main():
                                 if verdict=="unexpected-pass": print(key+": "+row["error"],file=sys.stderr)
                         if verdict=="failed":
                             serious=next((d for d in severity_report.details if d["group"]=="default" and
-                                          frozen.first_new(key,[d],paths)),None)
+                                          d["case"]<limit and frozen.first_new(key,[d],paths)),
+                                         new_default[0] if new_default else None)
                             first=serious or frozen.first_new(key,wrong,paths) or (novel[0] if novel else None)
                             if first is None:
                                 if row.get("missing_reviewed_cases"):

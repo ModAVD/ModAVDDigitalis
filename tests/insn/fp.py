@@ -371,7 +371,7 @@ def severity_lanes(entry):
     match=re.match(r"^\s*(\w+)\s+([hsd])(\d+)\b",entry["asm"].lower())
     if not match: return {}
     op,size,reg=match.groups()
-    if (op=="fmov" or op.startswith(("fcme","fcmg","fcml","facg","fjcvt")) or
+    if (op=="fmov" or op.startswith(("fcmp","fccmp","fcme","fcmg","fcml","facg","fjcvt")) or
             re.fullmatch(r"fcvt[amnpsz][su]",op)):
         return {}
     if not (op.startswith(("f","scvtf","ucvtf")) or op=="bfcvt"): return {}
