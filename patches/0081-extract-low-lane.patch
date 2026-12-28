@@ -1,0 +1,103 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 97595fbb27b46a2ecfb6c86b6033df1d0af9a730..8c339e713a694588c233bd289bd51298fcaddc27 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -6922,6 +6922,17 @@ void HeavyOptimizerFrontend::AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args) {
+     const int32_t vn_off =
+         GetVRegOffset(args.rn);
+ 
++    // Extract the low word or doubleword with a scalar move. Like PEXTRD,
++    // MOVD to a 32-bit register clears the high half. Keep a full-width
++    // vector read so store forwarding still sees the entire guest register.
++    auto extract_word = [&](FpRegister xn) {
++      if (index == 0) {
++        return std::get<0>(Gen<x86_64::MovdRegXReg>(xn.machine_reg()));
++      }
++      return std::get<0>(
++          Gen<x86_64::PextrdRegXRegImm>(xn.machine_reg(), static_cast<int8_t>(index)));
++    };
++
+     // UMOV Vn.<T>[index] -> Rd (unsigned). Canonical (esize, Q) pairs: B/H/S
+     // with Q=0 (Wd), D with Q=1 (Xd). PEXTR zero-extends the extracted
+     // element into the GP register (upper bits cleared) — exactly UMOV's
+@@ -6947,12 +6958,14 @@ void HeavyOptimizerFrontend::AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args) {
+                 Gen<x86_64::PextrwRegXRegImm>(xn.machine_reg(), static_cast<int8_t>(index)));
+             break;
+           case 4:
+-            res = std::get<0>(
+-                Gen<x86_64::PextrdRegXRegImm>(xn.machine_reg(), static_cast<int8_t>(index)));
++            res = extract_word(xn);
+             break;
+           default:
+-            res = std::get<0>(
+-                Gen<x86_64::PextrqRegXRegImm>(xn.machine_reg(), static_cast<int8_t>(index)));
++            if (index == 0) {
++              res = std::get<0>(Gen<x86_64::MovqRegXReg>(xn.machine_reg()));
++            } else {
++              res = std::get<0>(Gen<x86_64::PextrqRegXRegImm>(xn.machine_reg(), int8_t{1}));
++            }
+             break;
+         }
+         SetReg(args.rd, res);
+@@ -6965,7 +6978,7 @@ void HeavyOptimizerFrontend::AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args) {
+     // the low esize bits to the destination width; the 32-bit Movsx*l forms
+     // clear the upper 32 (Wd), the 64-bit Movsx*q forms fill it (Xd). No
+     // 32-bit sign-extend-from-memory LIR op exists, so this two-step is why
+-    // SMOV routes through PEXTR + a RegReg sign-extend.
++    // SMOV uses extraction followed by a RegReg sign-extend.
+     if (args.opcode == Decoder::AdvSimdCopyOpcode::kSmov) {
+       const bool canonical = (esize == 1) || (esize == 2) || (esize == 4 && args.q);
+       if (!canonical) {
+@@ -6977,8 +6990,7 @@ void HeavyOptimizerFrontend::AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args) {
+         builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+         Register raw;
+         if (esize == 4) {
+-          raw = std::get<0>(
+-              Gen<x86_64::PextrdRegXRegImm>(xn.machine_reg(), static_cast<int8_t>(index)));
++          raw = extract_word(xn);
+         } else if (esize == 2) {
+           raw = std::get<0>(
+               Gen<x86_64::PextrwRegXRegImm>(xn.machine_reg(), static_cast<int8_t>(index)));
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index b1a5adb82ce7bde348b8613a4bccaa3666bba29c..69d1bc2a086a8a9c12d462ce8a4ad003116537f0 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -15237,6 +15237,38 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UmovWH1) {
+   EXPECT_EQ(state_.cpu.x[0], 0x000000000000B4A5ULL);
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, CopyFromLowWordAndDoubleword) {
++  static const uint32_t code[] = {
++      0x0e043c20u,  // umov w0, v1.s[0]
++      0x4e083c22u,  // umov x2, v1.d[0]
++      0x4e042c23u,  // smov x3, v1.s[0]
++  };
++  SetV128(&state_, 1, kCopyVnLo, kCopyVnHi);
++  state_.cpu.x[0] = ~uint64_t{0};
++  bool ok = false;
++  RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(state_.cpu.x[0], 0x00000000B4A59687ULL);
++  EXPECT_EQ(state_.cpu.x[2], kCopyVnLo);
++  EXPECT_EQ(state_.cpu.x[3], 0xFFFFFFFFB4A59687ULL);
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, CopyBothHalvesAfterVectorWrite) {
++  static const uint32_t code[] = {
++      ExtVec(/*q=*/true, 1, 1, 1, /*imm4=*/8),  // swap the two halves
++      0x4e042c20u,  // smov x0, v1.s[0]
++      0x4e183c22u,  // umov x2, v1.d[1]
++      0x4e083c23u,  // umov x3, v1.d[0]
++  };
++  SetV128(&state_, 1, kCopyVnLo, kCopyVnHi);
++  bool ok = false;
++  RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(state_.cpu.x[0], 0x000000004B5A6978ULL);
++  EXPECT_EQ(state_.cpu.x[2], kCopyVnLo);
++  EXPECT_EQ(state_.cpu.x[3], kCopyVnHi);
++}
++
+ // UMOV Wd, Vn.S[2]: word 2 (0x4B5A6978) zero-extended.
+ TEST_F(Arm64HeavyOptimizerFrontendTest, UmovWS2) {
+   static const uint32_t code[] = {0x0e143c20u};  // umov w0, v1.s[2]

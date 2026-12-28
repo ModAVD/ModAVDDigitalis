@@ -55,6 +55,9 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0063-lite-ubfx-improve`](0063-lite-ubfx-improve.patch) | 宿主支持 BMI1 时，轻量翻译器可用 `BEXTR` 提取无符号位域。 | On hosts with BMI1, the lite translator can use `BEXTR` to extract unsigned bit fields. |
 | [`0064-lite-bmi1-bic`](0064-lite-bmi1-bic.patch) | 宿主支持 BMI1 时，轻量翻译器可用 `ANDN` 翻译 `BIC` 和 `BICS`。 | On hosts with BMI1, the lite translator can use `ANDN` for `BIC` and `BICS`. |
 | [`0065-lite-scaled-extended-add`](0065-lite-scaled-extended-add.patch) | 轻量翻译器用 `LEA` 把部分扩展寄存器 `ADD` 的移位和加法合成一条指令。 | The lite translator uses one `LEA` for the shift and addition in eligible extended-register `ADD` instructions. |
+| [`0081-extract-low-lane`](0081-extract-low-lane.patch) | 提取 NEON 最低的 32 或 64 位元素时，直接将它移入通用寄存器。 | Move the low 32- or 64-bit NEON element directly into a general-purpose register. |
+| [`0082-bitfield-copies`](0082-bitfield-copies.patch) | 翻译 32 位位域插入和提取时，利用掩码操作清零高位，省去单独的零扩展。 | Let the masks in 32-bit BFM clear the upper bits without separate zero extensions. |
+| [`0083-short-branch-tests`](0083-short-branch-tests.patch) | 只需判断零或非零且标志位不会传到下一块时，缩短低字节和第 31 位的测试。 | Shorten low-byte and bit-31 tests before zero branches when the flags are dead on exit. |
 
 ## 内存访问和屏障 / Memory access and barriers
 

@@ -1,0 +1,151 @@
+diff --git a/cpu_emulation/backend/x86_64/insn_folding.cc b/cpu_emulation/backend/x86_64/insn_folding.cc
+index bb36937c91bb2945b779b278b55f7fa6aa579c90..0d36cadd1d46c5fdff3785fa206c5348b61effe7 100644
+--- a/cpu_emulation/backend/x86_64/insn_folding.cc
++++ b/cpu_emulation/backend/x86_64/insn_folding.cc
+@@ -1126,6 +1126,38 @@ std::pair<MachineInsnList::iterator, MachineInsnList::iterator> InsnFolding::Exe
+   FATAL("Unsupported folding type %d", folding_type);
+ }
+ 
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++// Keep folded context reads intact. For register tests immediately before
++// JZ/JNZ, only ZF matters unless another block reads the flags too.
++static void ShortenBranchTest(MachineIR* ir, MachineBasicBlock* bb) {
++  auto& insns = bb->insn_list();
++  if (insns.size() < 2 || insns.back()->opcode() != kMachineOpCondBranch) {
++    return;
++  }
++  auto& test = *std::prev(insns.end(), 2);
++  if (test->opcode() != kMachineOpTestlRegImm || test->has_side_effects()) {
++    return;
++  }
++  using Cond = CodeEmitter::Condition;
++  auto* branch = static_cast<CondBranch*>(insns.back());
++  const auto cond = branch->cond();
++  const auto src = test->RegAt(0);
++  const auto flags = test->RegAt(1);
++  if ((cond != Cond::kZero && cond != Cond::kNotZero) || !src.IsVReg() || !flags.IsVReg() ||
++      branch->RegAt(0) != flags || Contains(bb->live_out(), flags)) {
++    return;
++  }
++  const auto mask = static_cast<uint32_t>(AsMachineInsnX86_64(test)->imm());
++  if (mask <= 0xff) {
++    test = ir->NewInsn<TestbRegImm>(src, static_cast<int8_t>(mask), flags);
++  } else if (mask == 0x8000'0000u) {
++    // SF of TEST r32,r32 is exactly bit 31, regardless of the high half.
++    test = ir->NewInsn<TestlRegReg>(src, src, flags);
++    branch->set_cond(cond == Cond::kZero ? Cond::kNotSign : Cond::kSign);
++  }
++}
++#endif
++
+ void FoldInsns(MachineIR* machine_ir) {
+   ContextAccessInfo context_access_info(machine_ir);
+   DefMap def_map(machine_ir);
+@@ -1157,6 +1189,9 @@ void FoldInsns(MachineIR* machine_ir) {
+         def_map.ProcessInsn(insn_it);
+       }
+     }
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++    ShortenBranchTest(machine_ir, bb);
++#endif
+   }
+   machine_ir->set_insn_folding_executed();
+ }
+diff --git a/cpu_emulation/backend/x86_64/insn_folding_test.cc b/cpu_emulation/backend/x86_64/insn_folding_test.cc
+index 3cf2dca77ff00139e8fecf62a966453c41e983d1..58c376285922432c77412b79c3c365eadbcb22cb 100644
+--- a/cpu_emulation/backend/x86_64/insn_folding_test.cc
++++ b/cpu_emulation/backend/x86_64/insn_folding_test.cc
+@@ -1195,6 +1195,55 @@ TEST(InsnFoldingTest, FoldInsnsSmoke) {
+ 
+ using Cond = CodeEmitter::Condition;
+ 
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++TEST(InsnFoldingTest, ShortenOnlyRegisterTestsWithLocalZeroBranches) {
++  auto check = [](uint32_t mask,
++                  Cond cond,
++                  MachineOpcode expected_test,
++                  Cond expected_cond,
++                  bool live_out = false,
++                  bool context = false) {
++    Arena arena;
++    MachineIR ir(&arena);
++    MachineIRBuilder builder(&ir);
++    auto* bb = ir.NewBasicBlock();
++    builder.StartBasicBlock(bb);
++    auto src = ir.AllocVReg();
++    auto flags = ir.AllocVReg();
++    if (context) {
++      builder.GenGet(src, offsetof(ThreadState, cpu.x[0]));
++    } else {
++      bb->live_in().push_back(src);
++    }
++    builder.Gen<TestlRegImm>(src, static_cast<int32_t>(mask), flags);
++    builder.Gen<CondBranch>(cond, nullptr, nullptr, flags);
++    if (live_out) bb->live_out().push_back(flags);
++
++    FoldInsns(&ir);
++
++    const auto* test = *std::prev(bb->insn_list().end(), 2);
++    ASSERT_EQ(test->opcode(), expected_test);
++    EXPECT_EQ(test->RegAt(test->NumRegOperands() - 1), flags);
++    if (expected_test == kMachineOpTestlRegReg) {
++      EXPECT_EQ(test->RegAt(0), src);
++      EXPECT_EQ(test->RegAt(1), src);
++    } else if (expected_test == kMachineOpTestbRegImm) {
++      EXPECT_EQ(test->RegAt(0), src);
++      EXPECT_EQ(static_cast<uint8_t>(AsMachineInsnX86_64(test)->imm()), mask);
++    }
++    EXPECT_EQ(static_cast<const CondBranch*>(bb->insn_list().back())->cond(), expected_cond);
++  };
++  check(0x80, Cond::kZero, kMachineOpTestbRegImm, Cond::kZero);
++  check(0x41, Cond::kNotZero, kMachineOpTestbRegImm, Cond::kNotZero);
++  check(0x8000'0000u, Cond::kZero, kMachineOpTestlRegReg, Cond::kNotSign);
++  check(0x8000'0000u, Cond::kNotZero, kMachineOpTestlRegReg, Cond::kSign);
++  check(0x100, Cond::kNotZero, kMachineOpTestlRegImm, Cond::kNotZero);
++  check(0x80, Cond::kSign, kMachineOpTestlRegImm, Cond::kSign);
++  check(0x80, Cond::kZero, kMachineOpTestlRegImm, Cond::kZero, /*live_out=*/true);
++  check(0x80, Cond::kZero, kMachineOpTestlMemBaseDispImm, Cond::kZero, false, true);
++}
++#endif
++
+ void TestFoldCond(Cond input_cond, Cond expected_new_cond, LahfFlags expected_flags_mask) {
+   Arena arena;
+   MachineIR machine_ir(&arena);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 954a96c1b0722f43ad4899ddbc414ce88626d485..51094379cdc3ac5246a56dd123674b70cb2896d5 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -2891,6 +2891,33 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CompareAndBranchCbzWUsesLow32) {
+   EXPECT_EQ(state_.cpu.x[10], 2u);
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, TestAndBranchWordAndByteBoundaries) {
++  for (uint8_t bit : {0, 7, 8, 30, 31, 32, 63}) {
++    for (bool nonzero : {false, true}) {
++      const uint32_t code[] = {AddImmX(5, 4, 1),
++                               nonzero ? TbnzX(5, bit, 8) : TbzX(5, bit, 8),
++                               MovzX(9, 1),
++                               MovzX(10, 2)};
++      const GuestAddr end = ToGuestAddr(code) + sizeof(code);
++      const uint64_t mask = uint64_t{1} << bit;
++      for (uint64_t value : {mask, ~mask}) {
++        state_.cpu.x[4] = value - 1;
++        state_.cpu.x[9] = 0;
++        state_.cpu.x[10] = 0;
++        state_.cpu.flags = kFlagsNZCVMask;
++        bool ok = false;
++        ASSERT_EQ(RunRegion(&state_, code, end, &ok), end);
++        ASSERT_TRUE(ok);
++        const bool taken = ((value & mask) != 0) == nonzero;
++        EXPECT_EQ(state_.cpu.x[5], value);
++        EXPECT_EQ(state_.cpu.x[9], taken ? 0u : 1u) << "bit " << unsigned(bit);
++        EXPECT_EQ(state_.cpu.x[10], 2u);
++        EXPECT_EQ(state_.cpu.flags & kFlagsNZCVMask, kFlagsNZCVMask);
++      }
++    }
++  }
++}
++
+ // TBZ taken: bit clear -> branch. X0 = 0b100, test bit 0 (clear) -> taken.
+ TEST_F(Arm64HeavyOptimizerFrontendTest, TestAndBranchTbzTaken) {
+   static const uint32_t code[] = {

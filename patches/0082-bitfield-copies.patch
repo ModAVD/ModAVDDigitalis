@@ -1,0 +1,81 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 8c339e713a694588c233bd289bd51298fcaddc27..68a42a309ac04e52d813acd0e1b71f85be6df18b 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -4192,7 +4192,8 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+     return res;
+   }
+ 
+-  // General BFM (BFI / BFXIL / BFC).
++  // General BFM (BFI / BFXIL / BFC). In the 32-bit forms both inputs
++  // pass through an ANDL, which already clears the upper 32 bits.
+   //   result = (dst_val & ~mask) | (shifted_src & mask)
+   if (opcode == Decoder::BitfieldOpcode::kBfm) {
+     uint64_t mask;
+@@ -4209,7 +4210,7 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+         Register mask_reg = GetImm(mask);
+         res = std::get<0>(GenInPlace<x86_64::AndqRegReg>(res, mask_reg));
+       } else {
+-        res = std::get<0>(Gen<x86_64::MovlRegReg>(src));
++        res = CopyForWrite32(src);
+         if (immr != 0) {
+           res = std::get<0>(GenInPlace<x86_64::ShrlRegImm>(res, static_cast<int8_t>(immr)));
+         }
+@@ -4230,7 +4231,7 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+           res = std::get<0>(GenInPlace<x86_64::ShlqRegImm>(res, static_cast<int8_t>(pos)));
+         }
+       } else {
+-        res = std::get<0>(Gen<x86_64::MovlRegReg>(src));
++        res = CopyForWrite32(src);
+         res = std::get<0>(
+             GenInPlace<x86_64::AndlRegImm>(res, static_cast<int32_t>(field_mask & 0xFFFFFFFFULL)));
+         if (pos != 0) {
+@@ -4245,7 +4246,7 @@ Register HeavyOptimizerFrontend::Bitfield(Decoder::BitfieldOpcode opcode,
+       keep = std::get<0>(GenInPlace<x86_64::AndqRegReg>(keep, notmask_reg));
+       return std::get<0>(GenInPlace<x86_64::OrqRegReg>(res, keep));
+     }
+-    Register keep = std::get<0>(Gen<x86_64::MovlRegReg>(dst_val));
++    Register keep = CopyForWrite32(dst_val);
+     keep = std::get<0>(
+         GenInPlace<x86_64::AndlRegImm>(keep, static_cast<int32_t>((~mask) & 0xFFFFFFFFULL)));
+     return std::get<0>(GenInPlace<x86_64::OrlRegReg>(res, keep));
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 69d1bc2a086a8a9c12d462ce8a4ad003116537f0..954a96c1b0722f43ad4899ddbc414ce88626d485 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -1802,6 +1802,35 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, MrsTpidrEl0) {
+   EXPECT_EQ(state_.cpu.x[0], uint64_t{0x1234567890ABCDEFULL});
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, BitfieldWordWritesClearHighBits) {
++  // Include a full-width move and fields touching either end of the word.
++  // Rd == Rn must use the old low word for both operands.
++  auto check = [&](uint8_t r, uint8_t s) {
++    const unsigned pos = r <= s ? 0 : 32 - r;
++    const unsigned width = r <= s ? s - r + 1 : s + 1;
++    const uint64_t mask = (uint64_t{1} << width) - 1;
++    for (uint8_t rn : {0, 1}) {
++      const uint32_t code = 0x33000000u | (r << 16) | (s << 10) | (rn << 5);
++      state_.cpu.x[0] = 0xabcdef12'91a5e38dULL;
++      state_.cpu.x[1] = 0xfedcba98'62c01072ULL;
++      const uint32_t src = static_cast<uint32_t>(state_.cpu.x[rn]);
++      const uint64_t field = (src >> (r <= s ? r : 0)) & mask;
++      const uint64_t value = (field << pos) | (state_.cpu.x[0] & ~(mask << pos));
++      state_.cpu.insn_addr = ToGuestAddr(&code);
++      ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(&code) + sizeof(code)));
++      EXPECT_EQ(state_.cpu.x[0], static_cast<uint32_t>(value));
++      EXPECT_EQ(state_.cpu.x[1], 0xfedcba98'62c01072ULL);
++    }
++  };
++  check(0, 31);
++  check(0, 19);
++  check(7, 19);
++  check(31, 31);
++  check(31, 0);
++  check(1, 0);
++  check(25, 6);
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, BfmBfi64) {
+   // BFI X0, X1, #8, #8: insert low 8 bits of X1 at bit 8, keep other X0 bits.
+   // == BFM X0, X1, #(64-8)=#56, #(8-1)=#7.
