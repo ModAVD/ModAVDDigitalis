@@ -137,3 +137,11 @@ libandroid 112，共 118 个；按实际绑定和生成适配器分别测两个�
 五条 ANativeActivity 包装用源码原函数和真实 guest 结构，核映射后的 host
 指针与各个参数；callback 等尚未覆盖，不把未测当通过。
 
+### Bounded extra system_server name observation (batch 5 revision)
+
+[Checks 52360131239, upstream-jni](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52360131239/job/161967055047) failed during the SDK remount boot's terminal snapshot, before the final planned bridge reboot. The earlier and primary system_server identities were still present with start count 1. One extra PPID-1 same-name process appeared only in that terminal process listing. The raw log buffers did not establish its fork origin or subsequent disappearance; that failed run remains failed.
+
+The unique main system_server must have the current primary zygote as parent. Capture its actual kernel process starttime (the clock-tick field 22 of its ordinary /proc stat) as well as PID, parent, boot ID and the existing zygote64 and SurfaceFlinger identities. A PID reuse with a changed starttime, missing main, two zygote-owned candidates, unknown zygote child or changed primary is an immediate failure. For extra same-name rows outside the one zygote-owned system_server only, retain their full PID/PPID/name/args and take up to three further snapshots at one-second intervals. All primary identities and the starttime must agree across the observations and with the accepted boot; all extra same-name candidates must be absent in the final snapshot. Persistence, changed identity, unreadable starttime or missing/tampered evidence is red. Do not retry a case, wait for a replacement main process, or loosen any crash-buffer, start-count, feature, extension, bridge or value check. Raw process, zygote log, clock/boot ID and system_server stat fields through starttime are retained for each observation, including between endpoint captures, and replayed independently in the summary. A failed terminal snapshot is never replaced by a later clean one.
+
+第5批修订：2026-12-28 的 upstream-jni 第1次重启末端出现额外同名 system_server，旧附件仅有这一次记录，未证明派生者或之后消失，旧轮仍失败。严格认当前 zygote64 下唯一主 system_server，PID、实际内核启动时刻（stat 第22字段）、其他主进程/boot ID 前后不变。只对非主同名项隔约一秒复拍最多三次，必须完全不再出现才过；主进程改变、额外仍在、两个主候选或证据缺失一律红。原始首次和复拍记录、案例之间观察都留存并独立回放，不重试测试，不降低原健康门或数值判据。
+

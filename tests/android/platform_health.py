@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Evidence gate for the disposable SDK emulator, independent of ARM results."""
+from datetime import datetime
 from pathlib import Path
 import re
 import subprocess as sp
@@ -11,6 +12,7 @@ REQUESTED = ",".join(FEATURES)
 EXTENSIONS = {"ANDROID_EMU_read_color_buffer_dma", "ANDROID_EMU_direct_mem",
               "ANDROID_EMU_has_shared_slots_host_memory_allocator"}
 SYSTEM_SERVER_COUNT = "sys.system_server.start_count"
+MAX_SYSTEM_SERVER_RECHECKS = 3
 PROCESSES = ("surfaceflinger", "system_server", "zygote64")
 PROC_PATTERN = r"(?:surfaceflinger|system_server|zygote64)"
 CRASH_PATTERNS = [
@@ -107,11 +109,17 @@ def process_identity(raw_ps, zygote_log):
     primary = [row for row in candidates["zygote64"] if row["ppid"] == "1"]
     surface = candidates["surfaceflinger"]
     system = candidates["system_server"]
-    if len(primary) != 1 or len(surface) != 1 or len(system) != 1:
+    if len(primary) != 1 or len(surface) != 1:
         raise ProcessIdentityError(f"Missing/ambiguous main platform process: {candidates}")
     zygote = primary[0]["pid"]
-    if surface[0]["ppid"] != "1" or system[0]["ppid"] != zygote:
+    main_system = [row for row in system if row["ppid"] == zygote]
+    if len(main_system) != 1:
+        raise ProcessIdentityError(f"Missing/ambiguous zygote-owned system_server: {candidates}")
+    if surface[0]["ppid"] != "1":
         raise ProcessIdentityError(f"Unexpected platform parent identity: {candidates}")
+    # Non-main same-name rows are not proof of normal forks. They are only
+    # candidates for a bounded, independently replayable disappearance check.
+    extra_system = [row for row in system if row["pid"] != main_system[0]["pid"]]
     children = []
     for row in candidates["zygote64"]:
         pid = row["pid"]
@@ -125,8 +133,95 @@ def process_identity(raw_ps, zygote_log):
         if row["ppid"] != zygote or not evidence:
             raise ProcessIdentityError(f"Unknown extra zygote candidate: {row}; primary={zygote}")
         children.append({**row, "fork_log": evidence[-1]})
-    pids = {"surfaceflinger": surface[0]["pid"], "system_server": system[0]["pid"], "zygote64": zygote}
-    return pids, sorted(children, key=lambda row: int(row["pid"]))
+    pids = {"surfaceflinger": surface[0]["pid"], "system_server": main_system[0]["pid"], "zygote64": zygote}
+    return (pids, sorted(children, key=lambda row: int(row["pid"])),
+            sorted(extra_system, key=lambda row: int(row["pid"])))
+
+
+def system_server_stat(raw, pid, parent):
+    """Use kernel starttime (field 22, clock ticks) rather than a rounded ps time.
+
+    The receipt retains only the original fields through starttime, not the
+    unrelated process-address fields after it.
+    """
+    match = re.fullmatch(r"(\d+) \(system_server\) (.+)", raw.strip())
+    if not match or match[1] != pid:
+        raise ProcessIdentityError("Missing or mismatched system_server /proc stat PID/comm")
+    fields = match[2].split()  # field 3 (state) through the end
+    if (len(fields) < 20 or not re.fullmatch(r"[RSDTtPIWK]", fields[0])
+            or any(not re.fullmatch(r"-?\d+", field) for field in fields[1:20])
+            or fields[1] != parent
+            or not re.fullmatch(r"[1-9]\d*", fields[19])):
+        raise ProcessIdentityError("Missing or mismatched system_server parent/starttime")
+    return fields[19], f"{pid} (system_server) " + " ".join(fields[:20]) + "\n"
+
+
+def sample_evidence(raw_ps, zygote_log, clock, stat):
+    pids, children, extra = process_identity(raw_ps, zygote_log)
+    if len(clock) != 2:
+        raise ProcessIdentityError("Missing process snapshot clock/boot ID")
+    # Validate that the evidence's one-second intervals can be replayed.
+    datetime.strptime(clock[0], "%Y-%m-%dT%H:%M:%SZ")
+    ticks, trimmed = system_server_stat(stat, pids["system_server"], pids["zygote64"])
+    identity = {"boot_id": clock[1], "pids": pids, "system_server_start_ticks": ticks}
+    if not valid_identity(identity):
+        raise ProcessIdentityError("Missing primary process identity")
+    return {"identity": identity, "children": children, "extra_system_servers": extra,
+            "clock": clock}, trimmed
+
+
+def sample_suffix(tag, index):
+    return tag if index == 0 else f"{tag}-recheck-{index}"
+
+
+def sample_files(directory, prefix, tag, index):
+    suffix = sample_suffix(tag, index)
+    return {kind: directory / f"{prefix}-{kind}-{suffix}.txt"
+            for kind in ("processes", "zygote-log", "clock", "system-server-stat")}
+
+
+def check_sample_sequence(samples):
+    if not 1 <= len(samples) <= 1 + MAX_SYSTEM_SERVER_RECHECKS:
+        raise ProcessIdentityError("Missing or too many system_server snapshots")
+    first = samples[0]["identity"]
+    for i, sample in enumerate(samples):
+        if sample["identity"] != first:
+            raise ProcessIdentityError("Platform PID/boot changed or system_server starttime changed during recheck")
+        if i:
+            if not samples[i - 1]["extra_system_servers"]:
+                raise ProcessIdentityError("Unnecessary recheck after an unambiguous platform snapshot")
+            prior = datetime.strptime(samples[i - 1]["clock"][0], "%Y-%m-%dT%H:%M:%SZ")
+            current = datetime.strptime(sample["clock"][0], "%Y-%m-%dT%H:%M:%SZ")
+            if (current - prior).total_seconds() < 1:
+                raise ProcessIdentityError("System_server rechecks must be at least one second apart")
+    if samples[-1]["extra_system_servers"]:
+        raise ProcessIdentityError("Extra system_server candidates did not disappear")
+    return first
+
+
+def replay_sequence(directory, prefix, tag, declared, identity):
+    if not isinstance(declared, list) or not 1 <= len(declared) <= 1 + MAX_SYSTEM_SERVER_RECHECKS:
+        raise ProcessIdentityError("Missing or too many recorded platform snapshots")
+    samples = []
+    for index, record in enumerate(declared):
+        paths = sample_files(directory, prefix, tag, index)
+        if not all(path.is_file() for path in paths.values()):
+            raise ProcessIdentityError("Missing raw process/zygote/clock/starttime evidence")
+        sample, _ = sample_evidence(paths["processes"].read_text(errors="replace"),
+                                    paths["zygote-log"].read_text(errors="replace"),
+                                    paths["clock"].read_text().splitlines(),
+                                    paths["system-server-stat"].read_text(errors="replace"))
+        if record != sample:
+            raise ProcessIdentityError("Raw process evidence differs from receipt")
+        samples.append(sample)
+    actual = {p.name for p in directory.glob(f"{prefix}-processes-{tag}-recheck-*.txt")}
+    expected = {sample_files(directory, prefix, tag, i)["processes"].name
+                for i in range(1, len(samples))}
+    if actual != expected:
+        raise ProcessIdentityError("Recheck process snapshots differ from receipt")
+    if check_sample_sequence(samples) != identity:
+        raise ProcessIdentityError("Raw process evidence differs from receipt")
+    return samples
 
 
 def valid_identity(snapshot):
@@ -134,6 +229,8 @@ def valid_identity(snapshot):
             and set(snapshot["pids"]) == set(PROCESSES)
             and all(isinstance(pid, str) and re.fullmatch(r"[1-9]\d*", pid)
                     for pid in snapshot["pids"].values())
+            and isinstance(snapshot.get("system_server_start_ticks"), str)
+            and re.fullmatch(r"[1-9]\d*", snapshot["system_server_start_ticks"])
             and isinstance(snapshot.get("boot_id"), str)
             and re.fullmatch(r"[0-9a-f-]{36}", snapshot["boot_id"]))
 
@@ -189,74 +286,125 @@ def health_errors(health, directory, require_prior=False):
             actual_count = count_path.read_text().strip() if count_path.is_file() else None
             if (actual_count != "1" or not isinstance(counts, dict) or counts.get(phase) != actual_count):
                 errors.append(f"{prefix}/{phase}: system_server start count must be exactly 1; observed {actual_count!r}")
-            process_path = directory / f"{prefix}-processes-{phase}.txt"
-            zygote_path = directory / f"{prefix}-zygote-log-{phase}.txt"
-            clock_path = directory / f"{prefix}-clock-{phase}.txt"
-            if not all(p.is_file() for p in (process_path, zygote_path, clock_path)):
-                errors.append(f"{prefix}/{phase}: missing raw process/zygote/clock evidence")
-            else:
-                try:
-                    pids, children = process_identity(process_path.read_text(errors="replace"),
-                                                      zygote_path.read_text(errors="replace"))
-                    clock = clock_path.read_text().splitlines()
-                    evidence = {"children": children, "clock": clock}
-                    recorded_processes = segment.get("process_evidence")
-                    identity = segment.get(phase)
-                    if (not valid_identity(identity) or identity["pids"] != pids
-                            or len(clock) != 2 or not clock[0]
-                            or clock[1] != identity["boot_id"]
-                            or not isinstance(recorded_processes, dict)
-                            or recorded_processes.get(phase) != evidence):
-                        errors.append(f"{prefix}/{phase}: raw process evidence differs from receipt")
-                except ValueError as exc:
-                    errors.append(f"{prefix}/{phase}: {exc}")
+            try:
+                recorded = segment.get("process_evidence", {}).get(phase, {})
+                replay_sequence(directory, prefix, phase, recorded.get("samples"), segment.get(phase))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                errors.append(f"{prefix}/{phase}: {exc}")
+
             extension_path = directory / f"{prefix}-surfaceflinger-{phase}.txt"
             receipt_extensions = segment.get("guest_extensions")
             observed = guest_extensions(extension_path.read_text(errors="replace")) if extension_path.is_file() else []
             if (set(observed) != EXTENSIONS or not isinstance(receipt_extensions, dict)
                     or receipt_extensions.get(phase) != observed):
                 errors.append(f"{prefix}/{phase}: missing verified guest DMA/direct-memory/shared-slot extensions")
+        # Recheck bounded transient-name observations even between endpoints,
+        # not just the final clean snapshot. An omitted or unproven sequence
+        # cannot disappear into the next planned reboot.
+        observations = segment.get("transient_system_servers")
+        if not isinstance(observations, list):
+            errors.append(f"{prefix}: missing transient system_server observation journal")
+        else:
+            tags = set()
+            for index, obs in enumerate(observations):
+                tag = f"observation-{index}"
+                try:
+                    if obs["tag"] != tag:
+                        raise ProcessIdentityError("Unexpected transient observation sequence tag")
+                    tags.add(tag)
+                    samples = replay_sequence(directory, prefix, tag, obs.get("samples"), segment.get("start"))
+                    if len(samples) < 2:
+                        raise ProcessIdentityError("Transient observation lacks an actual recheck")
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                    errors.append(f"{prefix}/{tag}: {exc}")
+            files = {path.name for path in directory.glob(f"{prefix}-processes-observation-*.txt")
+                     if "-recheck-" not in path.name}
+            wanted = {sample_files(directory, prefix, tag, 0)["processes"].name for tag in tags}
+            if files != wanted:
+                errors.append(f"{prefix}: transient observation files differ from receipt")
         if segment.get("status") != "passed" or segment.get("errors") != []:
             errors.append(f"{prefix}: platform guard: {segment.get('status')}: {segment.get('errors')}")
     return errors
 
 class PlatformGuard:
-    def __init__(self, serial, directory):
+    def __init__(self, serial, directory, pause=time.sleep):
         if not re.fullmatch(r"emulator-\d+", serial):
             raise ValueError("Platform guard requires a dedicated SDK emulator serial")
         self.serial = serial
         self.directory = Path(directory)
+        self.pause = pause
+        self.finished = False
         self.report = {"requested": REQUESTED, "feature_lines": {}, "guest_extensions": {},
                        "start": None, "end": None, "errors": [], "status": "not-reached",
                        "process_evidence": {}, "system_server_counts": {},
-                       "prior_boots": []}
+                       "prior_boots": [], "transient_system_servers": []}
 
     def adb(self, *args):
         return sp.check_output(["adb", "-s", self.serial, *args], timeout=30,
                                stderr=sp.STDOUT, text=True, encoding="utf-8", errors="replace")
 
     def snapshot(self, phase=None):
-        boot_id = self.adb("shell", "cat", "/proc/sys/kernel/random/boot_id").strip()
-        clock = self.adb("shell", "date", "-u", "+%Y-%m-%dT%H:%M:%SZ").strip()
-        raw_ps = self.adb("shell", "ps", "-A", "-o", "PID,PPID,NAME,ARGS")
-        zygote_log = self.adb("logcat", "-b", "all", "-d", "-v", "threadtime", "-s", "Zygote:D", "*:S")
-        if phase is not None:
-            prefix = f"platform-boot-{len(self.report['prior_boots'])}"
-            (self.directory / f"{prefix}-processes-{phase}.txt").write_text(raw_ps, encoding="utf-8")
-            (self.directory / f"{prefix}-zygote-log-{phase}.txt").write_text(zygote_log, encoding="utf-8")
-            (self.directory / f"{prefix}-clock-{phase}.txt").write_text(clock + "\n" + boot_id + "\n")
-        try:
-            pids, children = process_identity(raw_ps, zygote_log)
-        except ProcessIdentityError:
-            if phase is None:
-                prefix = f"platform-boot-{len(self.report['prior_boots'])}-failed-{time.time_ns()}"
-                (self.directory / f"{prefix}-processes.txt").write_text(raw_ps, encoding="utf-8")
-                (self.directory / f"{prefix}-zygote-log.txt").write_text(zygote_log, encoding="utf-8")
-                (self.directory / f"{prefix}-clock.txt").write_text(clock + "\n" + boot_id + "\n")
-            raise
-        if phase is not None:
-            self.report["process_evidence"][phase] = {"children": children, "clock": [clock, boot_id]}
-        return {"boot_id": boot_id, "pids": pids}
+        prefix = f"platform-boot-{len(self.report['prior_boots'])}"
+        tag = phase
+        samples = []
+        observation = None
+        for index in range(1 + MAX_SYSTEM_SERVER_RECHECKS):
+            clock = [self.adb("shell", "date", "-u", "+%Y-%m-%dT%H:%M:%SZ").strip(),
+                     self.adb("shell", "cat", "/proc/sys/kernel/random/boot_id").strip()]
+            raw_ps = self.adb("shell", "ps", "-A", "-o", "PID,PPID,NAME,ARGS")
+            zygote_log = self.adb("logcat", "-b", "all", "-d", "-v", "threadtime", "-s", "Zygote:D", "*:S")
+            stat = ""
+
+            def save_sample(label):
+                paths = sample_files(self.directory, prefix, label, index)
+                paths["processes"].write_text(raw_ps, encoding="utf-8")
+                paths["zygote-log"].write_text(zygote_log, encoding="utf-8")
+                paths["clock"].write_text("\n".join(clock) + "\n", encoding="utf-8")
+                paths["system-server-stat"].write_text(stat, encoding="utf-8")
+
+            try:
+                pids, _, extra = process_identity(raw_ps, zygote_log)
+                if tag is None and extra:
+                    tag = f"observation-{len(self.report['transient_system_servers'])}"
+                    observation = {"tag": tag, "samples": samples}
+                    self.report["transient_system_servers"].append(observation)
+                raw_stat = self.adb("shell", "cat", f"/proc/{pids['system_server']}/stat")
+                # Retain exactly the observed prefix even on a mismatch. Do not
+                # save the unrelated process-address fields after starttime.
+                head, sep, tail = raw_stat.strip().rpartition(") ")
+                stat = (head + sep + " ".join(tail.split()[:20]) + "\n") if sep else ""
+                _, stat = system_server_stat(stat, pids["system_server"], pids["zygote64"])
+                sample, _ = sample_evidence(raw_ps, zygote_log, clock, stat)
+                samples.append(sample)
+                identity = sample["identity"]
+                if self.report["start"] is not None and identity != self.report["start"]:
+                    raise ProcessIdentityError("Platform PID/boot changed or system_server starttime changed")
+                if identity != samples[0]["identity"]:
+                    raise ProcessIdentityError("Platform PID/boot changed or system_server starttime changed during recheck")
+                if not extra:
+                    identity = check_sample_sequence(samples)
+                elif index == MAX_SYSTEM_SERVER_RECHECKS:
+                    raise ProcessIdentityError("Extra system_server candidates did not disappear")
+            except (OSError, ValueError, sp.SubprocessError) as exc:
+                save_sample(tag if tag is not None else f"failed-{time.time_ns()}")
+                if phase is not None:
+                    self.report["process_evidence"][phase] = {"samples": samples}
+                elif isinstance(exc, ProcessIdentityError) or observation is not None:
+                    # An ambiguous identity during a case cannot disappear into
+                    # the next clean endpoint, even if a caller catches it.
+                    self.report["errors"].append(f"Platform observation failed: {exc}")
+                raise
+            if tag is not None:
+                save_sample(tag)
+            if phase is not None:
+                self.report["process_evidence"][phase] = {"samples": samples}
+            if not extra:
+                return identity
+            # Re-observe just the extra same-name candidate, not any failed
+            # case, service restart or unknown zygote/SurfaceFlinger identity.
+            self.pause(1)
+        raise AssertionError("bounded system_server recheck fell through")
+
 
     def check_feature(self):
         log = self.directory / "emulator.log"
@@ -324,8 +472,12 @@ class PlatformGuard:
             raise
 
     def finish(self):
-        # No waiting/retry after the last result: observe the current platform,
-        # even if a test or the initial setup failed.
+        # No test retry or waiting for a replacement main process. A bounded
+        # same-name observation is the one exception. Keep the first terminal
+        # evidence if finally runs after a failed before_planned_reboot.
+        if self.finished:
+            return
+        self.finished = True
         try:
             self.report["end"] = self.snapshot("end")
         except (OSError, ValueError, sp.SubprocessError) as exc:
@@ -352,5 +504,8 @@ class PlatformGuard:
         if self.report["status"] != "passed":
             raise ValueError(f"Platform failed before planned reboot: {self.report['errors']}")
         self.report["prior_boots"].append(
-            {key: self.report[key] for key in ("start", "end", "errors", "status", "guest_extensions", "process_evidence", "system_server_counts")})
-        self.report.update(start=None, end=None, errors=[], guest_extensions={}, process_evidence={}, system_server_counts={}, status="not-reached")
+            {key: self.report[key] for key in ("start", "end", "errors", "status", "guest_extensions",
+                                              "process_evidence", "system_server_counts", "transient_system_servers")})
+        self.report.update(start=None, end=None, errors=[], guest_extensions={}, process_evidence={},
+                           system_server_counts={}, transient_system_servers=[], status="not-reached")
+        self.finished = False

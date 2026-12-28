@@ -27,17 +27,40 @@ FORK_ROW = " 2513   432 zygote64                    zygote64\n"
 FORK_LOG = "12-28 01:32:00.237   432   432 D Zygote  : Forked child process 2513\n"
 
 
+EXTRA_SYSTEM_ROW = " 3034     1 system_server               system_server\n"
+SECOND_MAIN_SYSTEM_ROW = " 3034   432 system_server               system_server\n"
+
+
+def fake_stat(pid, parent, ticks="12345"):
+    # proc/stat fields 3 (state), 4 (PPID), 5..21, 22 (starttime).
+    return f"{pid} (system_server) " + " ".join(["S", parent] + ["0"]*17 + [ticks]) + "\n"
+
+
 class FakeGuard(PlatformGuard):
     """Answer the guard's read-only adb queries from fixed text."""
     def __init__(self, directory):
-        super().__init__("emulator-5560", directory)
+        super().__init__("emulator-5560", directory, pause=self.advance)
         self.table, self.zygote_log = PROCESS_TABLE, ""
+        self.ticks, self.elapsed = "12345", 0
+        self.recheck_actions = []
+
+    def advance(self, seconds):
+        if seconds != 1:
+            raise AssertionError(f"Unexpected recheck delay {seconds}")
+        self.elapsed += seconds
+        if self.recheck_actions:
+            self.table, self.ticks = self.recheck_actions.pop(0)
 
     def adb(self, *args):
-        if args[:2] == ("shell", "cat"):
+        if args == ("shell", "cat", "/proc/sys/kernel/random/boot_id"):
             return "11111111-2222-3333-4444-555555555550\n"
+        if args[:2] == ("shell", "cat") and args[2].startswith("/proc/") and args[2].endswith("/stat"):
+            pid = args[2].split("/")[2]
+            row = next(line.split() for line in self.table.splitlines()[1:] if line.split()[0] == pid)
+            return fake_stat(pid, row[1], self.ticks)
         if args[:2] == ("shell", "date"):
-            return "2026-01-01T00:00:00Z\n"
+            return f"2026-01-01T00:00:{self.elapsed:02d}Z\n"
+
         if args[:2] == ("shell", "ps"):
             return self.table
         if args[:3] == ("logcat", "-b", "all"):
@@ -60,7 +83,8 @@ def good_health(path, prior=False):
     (path / "emulator.log").write_text(original)
     def segment(index):
         identity = {"boot_id": f"11111111-2222-3333-4444-55555555555{index}",
-                    "pids": {"surfaceflinger": "494", "system_server": "645", "zygote64": "430"}}
+                    "pids": {"surfaceflinger": "494", "system_server": "645", "zygote64": "430"},
+                    "system_server_start_ticks": "12345"}
         clock = ["2026-01-01T00:00:00Z", identity["boot_id"]]
         for phase in ("start", "end"):
             (path / f"platform-boot-{index}-crash-{phase}.txt").write_text("")
@@ -74,11 +98,14 @@ def good_health(path, prior=False):
                 "645 430 system_server system_server\n")
             (path / f"platform-boot-{index}-zygote-log-{phase}.txt").write_text("")
             (path / f"platform-boot-{index}-clock-{phase}.txt").write_text("\n".join(clock) + "\n")
+            (path / f"platform-boot-{index}-system-server-stat-{phase}.txt").write_text(fake_stat("645", "430"))
         return {"start": identity, "end": json.loads(json.dumps(identity)),
                 "errors": [], "status": "passed", "system_server_counts": {"start": "1", "end": "1"},
                 "guest_extensions": {"start": sorted(EXTENSIONS), "end": sorted(EXTENSIONS)},
-                "process_evidence": {phase: {"children": [], "clock": clock}
-                                     for phase in ("start", "end")}}
+                "process_evidence": {phase: {"samples": [{"identity": json.loads(json.dumps(identity)),
+                                    "children": [], "extra_system_servers": [], "clock": clock}]}
+                                    for phase in ("start", "end")},
+                "transient_system_servers": []}
     prior_boots = [segment(0)] if prior else []
     return {"requested": REQUESTED, "feature_lines": feature_lines(original),
             "prior_boots": prior_boots, **segment(len(prior_boots))}
@@ -413,10 +440,11 @@ class CoveragePolicy(unittest.TestCase):
             self.assertTrue(any("guest DMA" in e for e in health_errors(health, path)))
 
     def test_only_the_expected_main_processes(self):
-        self.assertEqual(process_identity(PROCESS_TABLE, ""), (MAIN_PIDS, []))
+        self.assertEqual(process_identity(PROCESS_TABLE, ""), (MAIN_PIDS, [], []))
 
     def test_forked_child_with_parent_and_log_record_is_accepted(self):
-        pids, children = process_identity(PROCESS_TABLE + FORK_ROW, FORK_LOG)
+        pids, children, extra = process_identity(PROCESS_TABLE + FORK_ROW, FORK_LOG)
+        self.assertEqual(extra, [])
         self.assertEqual(pids, MAIN_PIDS)
         self.assertEqual([(row["pid"], row["ppid"]) for row in children], [("2513", "432")])
         self.assertEqual(children[0]["fork_log"] + "\n", FORK_LOG)
@@ -468,15 +496,115 @@ class CoveragePolicy(unittest.TestCase):
                     self.assertTrue(any(failure in e for e in guard.report["errors"]))
                     self.assertTrue(errors)
 
+    def test_transient_system_server_must_disappear_with_same_primary_starttime(self):
+        changed_pid = PROCESS_TABLE.replace("  651   432 system_server", "  652   432 system_server")
+        for name, first, ticks, rechecks, wanted, pauses in (
+                ("one transient extra", PROCESS_TABLE + EXTRA_SYSTEM_ROW, "12345",
+                 [(PROCESS_TABLE, "12345")], None, 1),
+                ("persistent extra", PROCESS_TABLE + EXTRA_SYSTEM_ROW, "12345",
+                 [], "did not disappear", 3),
+                ("two zygote-owned mains", PROCESS_TABLE + SECOND_MAIN_SYSTEM_ROW, "12345",
+                 [(PROCESS_TABLE, "12345")], "ambiguous zygote-owned", 0),
+                ("main replaced before end", changed_pid, "12345",
+                 [], "PID/boot changed", 0),
+                ("main replaced during recheck", PROCESS_TABLE + EXTRA_SYSTEM_ROW, "12345",
+                 [(changed_pid, "12345")], "PID/boot changed", 1),
+                ("same PID reused before end", PROCESS_TABLE, "54321",
+                 [], "starttime changed", 0),
+                ("same PID reused during recheck", PROCESS_TABLE + EXTRA_SYSTEM_ROW, "12345",
+                 [(PROCESS_TABLE, "54321")], "starttime changed", 1),
+                ("unknown zygote even with extra system_server", PROCESS_TABLE + EXTRA_SYSTEM_ROW
+                 + FORK_ROW, "12345", [(PROCESS_TABLE, "12345")], "Unknown extra zygote", 0)):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp)
+                good_health(path)
+                guard = FakeGuard(path)
+                guard.report["start"] = guard.snapshot("start")
+                self.assertEqual(guard.capture("start"), [])
+                guard.table, guard.ticks = first, ticks
+                guard.recheck_actions = list(rechecks)
+                guard.finish()
+                errors = health_errors(guard.report, path)
+                self.assertEqual(guard.elapsed, pauses)
+                self.assertIn(first.strip(), (path / "platform-boot-0-processes-end.txt").read_text())
+                if wanted is None:
+                    self.assertEqual((guard.report["status"], errors), ("passed", []))
+                    samples = guard.report["process_evidence"]["end"]["samples"]
+                    self.assertEqual(len(samples), 2)
+                    self.assertEqual(samples[0]["extra_system_servers"][0]["pid"], "3034")
+                    self.assertEqual(samples[-1]["extra_system_servers"], [])
+                    self.assertEqual(samples[0]["identity"], samples[-1]["identity"])
+                    # Replaying the actual first and last raw snapshots, rather
+                    # than trusting a clean last claimed value, is mandatory.
+                    raw = path / "platform-boot-0-processes-end-recheck-1.txt"
+                    raw.write_text(raw.read_text() + EXTRA_SYSTEM_ROW)
+                    self.assertTrue(health_errors(guard.report, path))
+                    raw.write_text(PROCESS_TABLE)
+                    stat = path / "platform-boot-0-system-server-stat-end-recheck-1.txt"
+                    stat.write_text(fake_stat("651", "432", "54321"))
+                    self.assertTrue(health_errors(guard.report, path))
+                    stat.write_text(fake_stat("651", "432"))
+                    clock = path / "platform-boot-0-clock-end-recheck-1.txt"
+                    clock.write_text((path / "platform-boot-0-clock-end.txt").read_text())
+                    samples[1]["clock"] = list(samples[0]["clock"])
+                    self.assertTrue(any("at least one second apart" in e for e in
+                                        health_errors(guard.report, path)))
+                else:
+                    self.assertEqual(guard.report["status"], "environment-failed")
+                    self.assertTrue(any(wanted in e for e in guard.report["errors"]))
+                    self.assertTrue(errors)
+                    # A second finally/finish must not turn a red snapshot
+                    # into success or overwrite its original raw evidence.
+                    before = (path / "platform-boot-0-processes-end.txt").read_text()
+                    guard.table, guard.ticks = PROCESS_TABLE, "12345"
+                    guard.finish()
+                    self.assertEqual((path / "platform-boot-0-processes-end.txt").read_text(), before)
+                    self.assertEqual(guard.report["status"], "environment-failed")
+
+    def test_transient_system_server_between_endpoints_has_raw_journal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            good_health(path)
+            guard = FakeGuard(path)
+            guard.report["start"] = guard.snapshot("start")
+            self.assertEqual(guard.capture("start"), [])
+            guard.table = PROCESS_TABLE + EXTRA_SYSTEM_ROW
+            guard.recheck_actions = [(PROCESS_TABLE, "12345")]
+            self.assertEqual(guard.snapshot(), guard.report["start"])
+            guard.finish()
+            self.assertEqual((guard.report["status"], health_errors(guard.report, path)), ("passed", []))
+            self.assertEqual(len(guard.report["transient_system_servers"]), 1)
+            raw = path / "platform-boot-0-processes-observation-0.txt"
+            self.assertIn(EXTRA_SYSTEM_ROW, raw.read_text())
+            self.assertIn("3034", raw.read_text())
+            guard.report["transient_system_servers"] = []
+            self.assertTrue(any("observation files differ" in e for e in health_errors(guard.report, path)))
+
+    def test_persistent_extra_during_case_cannot_be_hidden_by_clean_endpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            good_health(path)
+            guard = FakeGuard(path)
+            guard.report["start"] = guard.snapshot("start")
+            self.assertEqual(guard.capture("start"), [])
+            guard.table = PROCESS_TABLE + EXTRA_SYSTEM_ROW
+            with self.assertRaisesRegex(ProcessIdentityError, "did not disappear"):
+                guard.snapshot()
+            self.assertEqual(guard.elapsed, 3)
+            guard.table = PROCESS_TABLE
+            guard.finish()
+            self.assertEqual(guard.report["status"], "environment-failed")
+            self.assertTrue(health_errors(guard.report, path))
+
     def test_receipt_must_match_raw_process_evidence(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
             health = good_health(path)
             raw = path / "platform-boot-0-processes-end.txt"
             raw.write_text(raw.read_text().replace("430", "431"))
-            self.assertTrue(any("differs from receipt" in e for e in health_errors(health, path)))
+            self.assertTrue(any("parent/starttime" in e for e in health_errors(health, path)))
             raw.unlink()
-            self.assertTrue(any("missing raw process" in e for e in health_errors(health, path)))
+            self.assertTrue(any("Missing raw process" in e for e in health_errors(health, path)))
     def test_prior_platform_crash_cannot_be_hidden_by_new_boot(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
