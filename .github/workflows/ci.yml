@@ -13,6 +13,10 @@ on:
         description: Run the signal-lock suite 50 times with thread-stack diagnostics
         type: boolean
         default: false
+      programs_core_diagnostic:
+        description: Diagnose original piped core handler before the no-core syscall gate
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [main]
@@ -124,6 +128,17 @@ jobs:
           path: |
             ${{ runner.temp }}/android-inventory.txt
             ${{ runner.temp }}/android-unregistered-extras.tsv
+          if-no-files-found: error
+      - name: Inventory the patched ARM64 syscall table
+        run: |
+          python3 -I -B tests/programs/check.py inventory \
+            "$DIGITALIS_WORK/aosp/frameworks/libs/binary_translation/kernel_api/arm64/gen_syscall_emulation_arm64_to_x86_64-inl.h" \
+            "$RUNNER_TEMP/programs-inventory.json"
+      - name: Upload the syscall inventory
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-inventory
+          path: ${{ runner.temp }}/programs-inventory.json
           if-no-files-found: error
       - name: Upload the component
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -524,4 +539,321 @@ jobs:
         with:
           name: signal-stress-results
           path: signal-summary.json
+          if-no-files-found: warn
+
+  programs-reference:
+    needs: component
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs-inventory, path: artifacts}
+      - name: Build once and collect all native syscall family results
+        run: |
+          set -euo pipefail
+          mkdir -p reference/work
+          gcc -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector \
+            -fno-pie -no-pie -static -nostdlib -Wl,-e,_start \
+            tests/programs/syscalls.c tests/programs/start.S -o reference/probe
+          readelf -lW reference/probe
+          python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/probe reference/work reference/native --mode native
+          native_status=0
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native reference/native --mode native \
+            --result reference/native-report.json || native_status=$?
+          echo "$native_status" > reference/native-check-exit.txt
+          if [[ "$native_status" != 0 ]]; then
+            echo "Native reference contains failures; downstream value and coverage gates will adjudicate them."
+          fi
+          (cd reference && sha256sum probe native/* native-report.json native-check-exit.txt > SHA256SUMS)
+          tar -czf programs-reference.tar.gz reference
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-reference
+          path: programs-reference.tar.gz
+          if-no-files-found: error
+
+  programs:
+    name: Syscalls value comparison (${{ matrix.mode }})
+    needs: [component, programs-reference]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        mode: [interpret-only, lite-translate-or-interpret, two-gear]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: arm64-host-runner, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs-inventory, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs-reference, path: artifacts}
+      - name: Compare all independent syscall families and ABI values
+        id: compare_programs
+        env:
+          MODE: ${{ matrix.mode }}
+          CORE_DIAGNOSTIC: ${{ inputs.programs_core_diagnostic || false }}
+        run: |
+          set -euo pipefail
+          tar xzf artifacts/arm64-host-runner.tar.gz
+          tar xzf artifacts/programs-reference.tar.gz
+          (cd arm64-host-runner && sha256sum --quiet -c SHA256SUMS)
+          (cd reference && sha256sum --quiet -c SHA256SUMS)
+          # Disposable hosted runner only: establish original handler behavior,
+          # then use a non-piped kernel pattern and RLIMIT_CORE=0 for the gates.
+          cat /proc/sys/kernel/core_pattern | tee core-pattern-before.txt
+          if [[ "$MODE" == interpret-only && "$CORE_DIAGNOSTIC" == true ]]; then
+            python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/probe reference/work core-original \
+              --mode "$MODE" --runner tests/insn/run-guest.sh --root arm64-host-runner \
+              --diagnose-core
+          fi
+          sudo sysctl -w kernel.core_pattern=core
+          cat /proc/sys/kernel/core_pattern
+          ulimit -c 0
+          if [[ "$MODE" == two-gear ]]; then
+            sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0700 /data/local/tmp
+          fi
+          python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/probe reference/work actual \
+            --mode "$MODE" --runner tests/insn/run-guest.sh --root arm64-host-runner
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native actual \
+            --mode "$MODE" --result result.json
+      - name: Negative control flips only the interpret-only result
+        if: ${{ always() && matrix.mode == 'interpret-only' && steps.compare_programs.outcome != 'skipped' }}
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          failure=0
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native actual \
+            --mode "$MODE" --mutate > mutation.log 2>&1 || failure=$?
+          cat mutation.log
+          test "$failure" = 1
+          grep -Fx 'MISMATCH interpret-only openat/1: expected 1, actual 0' mutation.log
+          echo "$failure" > mutation-status.txt
+          echo "Negative control: the same comparison gate exits 1 for an incorrect interpret-only observed value."
+      - name: Reject changed known values, an unexpected pass and an unattested hang
+        if: ${{ always() && matrix.mode == 'interpret-only' && steps.compare_programs.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          cp -a actual actual-known-negative
+          python3 -I -B - <<'PY'
+          from pathlib import Path
+          import struct
+
+          root = Path('actual-known-negative')
+          def change_record(file, nr, case, actual, replacement):
+              path = root / file
+              raw = bytearray(path.read_bytes())
+              matches = [i for i, row in enumerate(struct.iter_unpack('<IIq', raw))
+                         if row == (nr, case, actual)]
+              assert len(matches) == 1, (file, nr, case)
+              struct.pack_into('<q', raw, 16 * matches[0] + 8, replacement)
+              path.write_bytes(raw)
+
+          change_record('pipe2-1.bin', 59, 10, -22, 0)    # unexpected pass
+          change_record('fcntl-3.bin', 25, 60, -38, -22) # different wrong errno
+          for file, before, after in (
+              ('fstat-2.err', 'fault_addr=0x1,', 'fault_addr=0x2,'),
+              ('openat-2.err', 'Guest signal 11', 'Missing guest signal evidence 11'),
+          ):
+              path = root / file
+              raw = path.read_text()
+              assert raw.count(before) == 1, file
+              path.write_text(raw.replace(before, after))
+          PY
+          failure=0
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native actual-known-negative \
+            --mode interpret-only > known-negative.log 2>&1 || failure=$?
+          cat known-negative.log
+          test "$failure" = 1
+          grep -Fx 'MISMATCH interpret-only pipe2/10: known failure unexpectedly passed' known-negative.log
+          grep -Fx 'MISMATCH interpret-only fcntl/60: expected 0, actual -22' known-negative.log
+          grep -Fx 'MISMATCH interpret-only fstat/90: expected -14, actual guest-signal:11@0x2/exit:-11' known-negative.log
+          grep -Fx 'MISMATCH interpret-only openat/90: expected -14, actual exit:-11' known-negative.log
+      - name: Prove one failed guest process does not stop the remaining families
+        if: ${{ always() && matrix.mode == 'interpret-only' && steps.compare_programs.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/probe reference/work actual-negative \
+            --mode interpret-only --runner tests/insn/run-guest.sh --root arm64-host-runner \
+            --simulate-failure-group fstat
+          failure=0
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native actual-negative \
+            --mode interpret-only --result isolated-negative.json > isolated-negative.log 2>&1 || failure=$?
+          cat isolated-negative.log
+          test "$failure" = 1
+          grep -Fx 'MISMATCH interpret-only fstat: exit expected 37 actual 116' isolated-negative.log
+          python3 -I -B tests/programs/check.py isolation result.json isolated-negative.json fstat
+      - name: Restore the hosted runner core handler
+        if: always()
+        run: |
+          if [[ -f core-pattern-before.txt ]]; then
+            sudo sysctl -w "kernel.core_pattern=$(cat core-pattern-before.txt)"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: programs-evidence-${{ matrix.mode }}
+          path: |
+            reference/native/
+            actual/
+            actual-negative/
+            core-original/
+            core-pattern-before.txt
+            isolated-negative.json
+            isolated-negative.log
+            mutation.log
+            known-negative.log
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: programs-report-${{ matrix.mode }}
+          path: |
+            result.json
+            mutation.log
+            mutation-status.txt
+          if-no-files-found: warn
+
+  programs-coverage:
+    needs: [component, programs-reference, programs]
+    if: ${{ always() && needs.component.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs-inventory, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {pattern: 'programs-report-*', path: reports}
+        continue-on-error: true # The summary itself fails on missing reports, but must still write the table.
+      - name: Verify the pinned fallback lists and prove an edited one is rejected
+        env:
+          # The lists a reviewer approved in the first batch. They stand in for the
+          # base only while it has none, so the PR they protect must not rewrite them.
+          PINS: |
+            7e751ed41edb71c16858ede64fcda62be323b8bb70c6bde4ba0e869bf1018c97  tests/programs/catalog-b1-baseline.json
+            707e8db182781f403381647c7fd36d0a385da5d12376bfc1202d414f5d5ff5d1  tests/programs/features-b1-baseline.txt
+            f51fe236c59683854e7e6a5886a4046dd2d000137b673491ee28789c8a3811e0  tests/programs/pending-b1-baseline.txt
+        run: |
+          set -euo pipefail
+          printf '%s' "$PINS" > pins.sha256
+          sha256sum --strict -c pins.sha256
+          mkdir -p edited/tests/programs
+          cp tests/programs/*-b1-baseline.* edited/tests/programs/
+          grep -q 'syscall/openat/EACCES' edited/tests/programs/catalog-b1-baseline.json
+          sed -i '/syscall\/openat\/EACCES/d' edited/tests/programs/catalog-b1-baseline.json
+          echo syscall/read/bad-descriptor-errno >> edited/tests/programs/pending-b1-baseline.txt
+          failure=0
+          (cd edited && sha256sum --strict -c ../pins.sha256) > edited.log 2>&1 || failure=$?
+          cat edited.log
+          test "$failure" = 1
+          grep -Fx 'tests/programs/catalog-b1-baseline.json: FAILED' edited.log
+          grep -Fx 'tests/programs/features-b1-baseline.txt: OK' edited.log
+          grep -Fx 'tests/programs/pending-b1-baseline.txt: FAILED' edited.log
+      - name: Check that every syscall and program feature is accounted for
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          previous=()
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
+             git cat-file -e "$BASE:tests/programs/not-yet-tested.txt" 2>/dev/null; then
+            git show "$BASE:tests/programs/not-yet-tested.txt" > previous-pending.txt
+          else
+            cp tests/programs/pending-b1-baseline.txt previous-pending.txt
+          fi
+          previous=(--previous previous-pending.txt)
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
+             git cat-file -e "$BASE:tests/programs/features.txt" 2>/dev/null; then
+            git show "$BASE:tests/programs/features.txt" > previous-features.txt
+          else
+            # The first revision and its squash-merge build may have a base
+            # without B's catalog. Preserve the already-reviewed B1 features.
+            cp tests/programs/features-b1-baseline.txt previous-features.txt
+          fi
+          previous+=(--previous-features previous-features.txt)
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
+             git cat-file -e "$BASE:tests/programs/syscall-subitems.json" 2>/dev/null; then
+            git show "$BASE:tests/programs/syscall-subitems.json" > previous-catalog.json
+          else
+            cp tests/programs/catalog-b1-baseline.json previous-catalog.json
+          fi
+          previous+=(--previous-catalog previous-catalog.json)
+          rc=0
+          python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
+            artifacts/programs-inventory.json tests/programs/features.txt \
+            tests/programs/not-yet-tested.txt reports programs-coverage.md "${previous[@]}" || rc=$?
+          if [[ -f programs-coverage.md ]]; then
+            cat programs-coverage.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+      - name: Prove removal of a reviewed feature fails the coverage gate
+        run: |
+          set -euo pipefail
+          grep -v '^litmus/CoRR/dmb$' tests/programs/features.txt > missing-feature.txt
+          failure=0
+          python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
+            artifacts/programs-inventory.json missing-feature.txt \
+            tests/programs/not-yet-tested.txt reports missing-feature-coverage.md \
+            --previous-features previous-features.txt > missing-feature.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F "features.txt removed entries: ['litmus/CoRR/dmb']" missing-feature-coverage.md
+      - name: Prove a previously measured subitem cannot return to pending
+        run: |
+          set -euo pipefail
+          cp tests/programs/not-yet-tested.txt retracted-pending.txt
+          echo syscall/fcntl/F_SETLK-disjoint-return >> retracted-pending.txt
+          failure=0
+          python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
+            artifacts/programs-inventory.json tests/programs/features.txt \
+            retracted-pending.txt reports retracted-coverage.md \
+            --previous previous-pending.txt --previous-catalog previous-catalog.json \
+            > retracted-coverage.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F "Previously measured subitems returned to pending: ['syscall/fcntl/F_SETLK-disjoint-return']" retracted-coverage.md
+      - name: Prove a missing syscall family fails without discarding other results
+        run: |
+          set -euo pipefail
+          failure=0
+          python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
+            artifacts/programs-inventory.json tests/programs/features.txt \
+            tests/programs/not-yet-tested.txt reports partial-coverage.md \
+            --simulate-missing-group fstat > partial-coverage.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F '| syscall/fstat/field-dev | value checked | not run |' partial-coverage.md
+          grep -Fx '| syscall/openat/descriptor-allocated | value checked | value checked | value checked | value checked |' partial-coverage.md
+          echo "Negative control: missing fstat failed the gate and retained other observed results."
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: programs-coverage
+          path: |
+            programs-coverage.md
+            partial-coverage.md
+            partial-coverage.log
+            missing-feature-coverage.md
+            missing-feature.log
+            retracted-coverage.md
+            retracted-coverage.log
           if-no-files-found: warn
