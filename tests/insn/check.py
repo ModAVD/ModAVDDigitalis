@@ -218,14 +218,20 @@ class Worker:
                                    preexec_fn=clear_own_map if profile else None,bufsize=0)
         self.map=map_path(self.proc.pid) if profile else None
         self.elf=Path(cmd[-1]).name
+        self.auth_indices=set()
     def ask(self,index,blobs,warm=0):
         if len(blobs) > oracle.MAX_CASES and not warm:
             return b"".join(self.ask(index,blobs[i:i+oracle.MAX_CASES]) for i in range(0,len(blobs),oracle.MAX_CASES))
         payload=struct.pack("<QQQ",index,len(blobs),warm)+b"".join(blobs)
         strict_write(self.proc.stdin.fileno(),payload)
         kwargs={"stderr_fd":self.proc.stderr.fileno(),"diagnostics":GuestDiagnostic()} if self.proc.stderr else {}
-        value=strict_read(self.proc.stdout.fileno(),1 if warm else len(blobs)*oracle.RECORD,**kwargs)
-        if warm and value==sigill_protocol.MAGIC[:1]:
+        if index in self.auth_indices:
+            if self.marker(**kwargs)!=b"A":raise ProbeError("signed-setup witness missing")
+        if warm:return self.marker(**kwargs)
+        return strict_read(self.proc.stdout.fileno(),len(blobs)*oracle.RECORD,**kwargs)
+    def marker(self,**kwargs):
+        value=strict_read(self.proc.stdout.fileno(),1,**kwargs)
+        if value==sigill_protocol.MAGIC[:1]:
             wire=value+strict_read(self.proc.stdout.fileno(),sigill_protocol.WIRE.size-1,**kwargs)
             fault=sigill_protocol.decode_tail(wire,oracle.RECORD)
             if fault: raise fault
@@ -677,6 +683,7 @@ def main():
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
                     if observer: extra = {**(extra or {}), **observer.env}
                     worker=Worker(cmd,profile,extra,guest_diagnostics=digitalis and memory)
+                    if meta["category"]=="branch-auth":worker.auth_indices={e["index"] for e in chunk["entries"]}
                     timings["start"]=time.monotonic()-t
                 source=observed_failures.reference_source(a.reference/"answers",key) if digitalis else None
                 if digitalis and source=="native+qemu-undefined" and defined:
@@ -686,17 +693,44 @@ def main():
                     row["source"]=source
                     row["actual_result"]=value.hex()
                     raise ProbeError("native and QEMU received SIGILL; Digitalis returned a value")
+                flow=entry["chain"].get("flow") if isinstance(entry.get("chain"),dict) else None
+                warm_blob=blobs[0]
+                if profile and flow=="interior-entry":
+                    # Warm the full block *before* ever jumping to its
+                    # interior instruction. Preserve an actual range receipt.
+                    if worker.ask(entry["index"],[warm_blob],oracle.WARM_COUNT)!=b"W":
+                        raise ProbeError("bad full-entry warm acknowledgement")
+                    j=entry["index"];syms=chunk["symbols"]
+                    allowed=("heavy",) if a.mode=="two-gear" else ("lite","lite_range")
+                    row["prior_full_block"]=worker.require(syms[f"flow_mid_{j}"],allowed,
+                        start=syms[f"flow_full_{j}"],end=syms[f"flow_mid_{j}"]+4)
+                    warm_blob=blobs[1]
+                if a.mode=="two-gear" and flow=="promote-loop" and not a.negative:
+                    # Exactly one long call between the before/after reads.
+                    # Its loop counter is never reset during promotion.
+                    expected_loop=zlib.decompress((a.reference/"answers"/(key+".z")).read_bytes())
+                    if worker.ask(entry["index"],[blobs[0]])!=expected_loop[:oracle.RECORD]:
+                        raise ProbeError("short pre-promotion loop result differs")
+                    row["loop_before"]=worker.require(entry["pc"],("lite","lite_range"),
+                        start=entry["hot_pc"],end=entry["end_pc"])
+                    if any(t=="heavy" and installed for t,_,_,installed in worker.regions(entry["hot_pc"])):
+                        raise ProbeError("loop was already heavy before the long call")
+                    actual_long=worker.ask(entry["index"],[blobs[7]])
+                    row["loop_after"]=worker.require(entry["pc"],("heavy",),
+                        start=entry["hot_pc"],end=entry["end_pc"])
+                    if actual_long!=expected_loop[7*oracle.RECORD:8*oracle.RECORD]:
+                        raise ProbeError("loop lost architectural state during promotion")
                 if a.mode=="two-gear" and heavy and defined:
                     stage="warm"
                     t=time.monotonic()
-                    if worker.ask(entry["index"],[blobs[0]],oracle.WARM_COUNT)!=b"W":
+                    if worker.ask(entry["index"],[warm_blob],oracle.WARM_COUNT)!=b"W":
                         raise ProbeError("bad warm acknowledgement")
                     timings["warm"]=time.monotonic()-t
                     t=time.monotonic()
                     tier_evidence(worker,row,entry,("heavy",),entry["hot_pc"],"heavy_before",memory and not a.negative)
                     timings["evidence"]=time.monotonic()-t
                     if a.negative=="no-heavy": raise ProbeError("negative control unexpectedly reached heavy")
-                    if worker.ask(entry["index"],[blobs[0]],1024)!=b"W":
+                    if worker.ask(entry["index"],[warm_blob],1024)!=b"W":
                         raise ProbeError("bad post-install warm acknowledgement")
                 t=time.monotonic()
                 stage="formal"
@@ -742,6 +776,9 @@ def main():
                         row["scalar_differences"]=details
                         row["source"]=json.loads((a.reference/"answers"/(key+".json")).read_text())["source"]
                     if problem: raise ProbeError(problem)
+                if not digitalis and hasattr(owner,"check_reference"):
+                    try:owner.check_reference(entry,blobs,raw,oracle.LAYOUT,chunk["symbols"])
+                    except ValueError as exc:raise ProbeError(str(exc)) from exc
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
                 if profile and row["expected_tier"]=="heavy":
@@ -749,6 +786,8 @@ def main():
                 elif profile and lite:
                     if entry.get("form")=="getpid-pair":
                         row["tier_after"]=worker.require_span(entry["pc"],entry["end_pc"],("lite","lite_range"))
+                    elif hasattr(owner,"Fixture"):
+                        row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"),start=entry["hot_pc"],end=entry["end_pc"])
                     else:
                         start=entry["hot_pc"] if memory and isinstance(entry["chain"],dict) and entry["chain"].get("leading") else entry["pc"]
                         tier_evidence(worker,row,entry,("lite","lite_range"),start,"tier_after",memory and not a.negative)
@@ -917,7 +956,7 @@ def main():
                 row["process_exit"]=code
                 precise=(isinstance(exc,sigill_protocol.GuestFault) and exc.address==entry["pc"] and
                          code==sigill_protocol.EXIT)
-                needs_witness=getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False)
+                needs_witness=(getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False) or getattr(oracle.OWNERS[meta["category"]],"signal_receipt",False))
                 if precise and digitalis and stage=="warm":
                     # A warm-up fault is not a formal result. Use one fresh, unwarmed
                     # worker and the fixed ordinary input, never retry a wrong value.
@@ -926,6 +965,7 @@ def main():
                     observed=None
                     try:
                         verifier=Worker(cmd,profile,observer.env if observer else None,guest_diagnostics=memory)
+                        if meta["category"]=="branch-auth":verifier.auth_indices={e["index"] for e in chunk["entries"]}
                         returned=verifier.ask(entry["index"],[blobs[0]])
                         row["formal_after_warm_result"]=returned.hex()
                     except (ProbeError,OSError) as exc2:

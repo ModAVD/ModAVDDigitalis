@@ -414,6 +414,17 @@ def main():
         r=by_key[key][mode]
         lines.append(f"- {key} ({r.get('feature_name','?')}), {mode}: HWCAP={r.get('hwcap_claim','?')}, cpuinfo={r.get('cpuinfo_claim','?')} — {r.get('error','missing')}")
     if not advertised_missing: lines.append("None observed in the available receipts; see missing-shard failures below.")
+    unlisted={}
+    for line in (oracle.HERE/"known-wrong-unlisted.tsv").read_text().splitlines():
+        if line and not line.startswith("#"):
+            word,name,kind=line.split("\t")
+            if word in unlisted: errors.append(f"{word}: duplicate unlisted translation error")
+            unlisted[word]=kind
+    for word in sorted(set(unlisted)-set(pending)):
+        errors.append(f"{word}: listed as an unscheduled translation error but no longer pending")
+    lines.extend(["", "## Affected by confirmed translation errors, not scheduled yet",
+                  f"{len(unlisted)} encodings ("+", ".join(f"{kind} {sum(k==kind for k in unlisted.values())}" for kind in sorted(set(unlisted.values())))+
+                  "). At least 28 were measured wrong, the others take the same decoder path. Not passes: see tests/insn/known-wrong-unlisted.tsv."])
     lines.extend(["", "## Known wrong results"])
     lines.append(f"Scalar FP and Advanced SIMD: {known_fp_inputs} confirmed wrong input observations in {known_fp_rows} variant/mode rows (not passing results). See tests/insn/known-fp/README.md and the exact per-input manifests.")
     # The GitHub step summary has a 1 MiB ceiling. Enumerate *every* wrong

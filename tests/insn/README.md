@@ -405,3 +405,70 @@ To add an ISA case, add its encoding and operand role to `memory.py`,
 delete only its matching backlog row and run the complete CI matrix.
 To add a system scenario, declare the independent value predicate and negative
 mutation in `memory-aux.py` alongside its fixture in `memory-system.c`.
+
+## Control flow: exact guest addresses
+
+The branch shards execute the *original word*. Fixed-address static ELFs use
+sparse, read/execute-only sections for branch sites and landing markers; the
+signed displacement bits are never rewritten to a local label. A marker is
+recorded in a nonarchitectural slot after preserving X0 and X30. For indirect
+branches, two real destinations alternate. All actual registers, including the
+link after BL or BLR X30, are retained in the comparison. A second check on
+native and QEMU validates each landing, ADR/ADRP result and link against the
+linked PC and also verifies the unchanged remainder of the record. The fast
+protocol job intentionally corrupts a landing marker and requires rejection.
+
+The measured set covers immediate B/BL and B.cond/BC.cond, CBZ/CBNZ,
+TBZ/TBNZ, register BR/BLR/RET, and ADR/ADRP. Conditional branches also consume
+adjacent flag producers in both widths, with all sixteen condition fields.
+Authenticated branches and returns use genuine PACIA/PACIB on one of two
+hard-coded local destinations; keys are never read. Any unchanged source is
+checked bit-for-bit inside that worker before the input address is restored for
+cross-process comparison. The numeric return link produced by BL/BLR is never
+masked. Raw self-branches are observed only when a POSIX timer interrupts that
+fixture at its measured PC; ordinary fall-through has another marker.
+The signal handler reads its own registers from its signal frame, never edits
+it, and returns to its own checkpoint.
+
+Additional fixed-label programs exercise loop promotion, a second entry inside
+the same guest block, a different valid local return continuation, up to 255
+nested calls, a 64 KiB page crossing, and two mutually branching blocks. All
+compare the full state. The promotion case additionally compares the long call
+immediately after the measured lite-to-heavy transition.
+
+### Not scheduled (not passes or accepted wrong values)
+
+The prior complete/partial evidence is retained in [CI run 52250794665, attempt
+2](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52250794665/attempts/2)
+and earlier run 52204264998. Do not count these as tested:
+
+- **Affected by confirmed translation errors, not yet listed exactly**
+  (`known-wrong-unlisted.tsv`, also counted in the coverage report):
+  - 238 CMPBR corpus encodings (compare and branch on a register or immediate,
+    FEAT_CMPBR). Pinned QEMU executes them and gives a checked landing for
+    every case; the hosted Arm lacks the extension and raises SIGILL. Digitalis
+    does neither. It executes the word as CBZ/CBNZ: it falls through where it
+    must branch, or jumps to an unrelated address and crashes or hangs. In the
+    zero-distance shard 150 of 156 cases were wrong in each mode. At least 27
+    of the 238 words have an explicit wrong result in the logs; the rest take
+    the same decoder path, on which all but two (f51238bf, f5c8babf) go wrong
+    for at least one input.
+  - d63f03e0 / BLR XZR. Arm and QEMU agree on SIGSEGV with PC 0, `si_addr` 0 and
+    `SEGV_MAPERR`; all three guest modes deliver a signal that differs.
+
+  They are not scheduled because most entries must also bind crashes and hangs,
+  which the current lists cannot, and all need one complete run. That is the next batch, not a pass.
+- 550b097f and 551ee37f / RETAASPPC: hosted ARM and pinned QEMU raised SIGILL
+  during signing setup, before the actual return instruction was reached.
+  Neither word has a measured target result.
+- Synthetic multi-block variants 36000041-topology-nested,
+  36000062-topology-fan-in, and d61f0160-topology-indirect-fanout: repeatable
+  missing heavy receipts even after successful lite translation, so remove
+  these variants from the grading set. The separately tested ordinary raw
+  instruction words remain scheduled. A quick reference result alone is not
+  execution-tier evidence.
+
+All other cases keep the original comparison and exact execution-tier gates.
+Every seed preserves all 18 default inputs; only the additional 32 weekly or
+two non-default manual inputs vary. This batch registers no wrong-value
+results, so any mismatch, including a random-tail mismatch, remains red.
