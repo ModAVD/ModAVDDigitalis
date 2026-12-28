@@ -140,8 +140,34 @@ def expand_modes(item):
         raise ValueError("known mismatch needs an exact input and field differences")
     return [dict(common,mode=m) for m in modes]
 
+def fixed_frame(signo,code):
+    return (f"signo={signo} code={code} pc=1 address=1 sp=1 nzcv=a0000000 "
+            "fpsimd=1 fpcr=400000 fpsr=8000000 registers=exact")
+
+def judge_frame(actual,expected,record):
+    if actual==expected: return "unexpected-pass" if record else "passed"
+    if record and record.get("expected_frame")==expected and record.get("actual_frame")==actual:
+        return "known-failure"
+    return "failed"
+
 def table_records(item):
-    # Fixed allowlisted path: never load arbitrary paths from the manifest.
+    # Fixed allowlisted paths: never load arbitrary paths from the manifest.
+    if item.get("table")=="a7-known-traps.tsv":
+        modes=item.get("modes")
+        if not isinstance(modes,list) or not modes or set(modes)-set(oracle.MODES) or len(modes)!=len(set(modes)) or not item.get("reason"):
+            raise ValueError("unqualified known signal-frame modes")
+        rows=[]
+        for line in (oracle.HERE/item["table"]).read_text().splitlines():
+            if line.startswith("#") or not line: continue
+            word,es,ec,actual_s,actual_c=line.split("\t")
+            if not re.fullmatch(r"[a-f0-9]{8}",word) or es not in ("4","5") or ec!="1" or actual_s not in ("4","5") or not re.fullmatch(r"-?\d+",actual_c):
+                raise ValueError("malformed known signal-frame observation")
+            e=fixed_frame(es,ec);a=fixed_frame(actual_s,actual_c)
+            if e==a: raise ValueError("known signal frames must differ")
+            rows.extend(dict(key=word,case=0,mode=m,expected_frame=e,actual_frame=a,reason=item["reason"]) for m in modes)
+        if not rows or len(rows)!=len(modes)*item["count"]:
+            raise ValueError("incomplete exact signal-frame observation table")
+        return rows
     if "table" not in item: return expand_modes(item)
     if item["table"]!="a7-known-values.tsv" or not item.get("reason") or not item.get("modes"):
         raise ValueError("unrecognized known value table")

@@ -241,6 +241,7 @@ def run(args,meta,receipts):
     answer_dir=args.reference/"answers"; answer_dir.mkdir(exist_ok=True)
     native_file=args.reference/"native.json"
     native=json.loads(native_file.read_text())["rows"] if mode=="qemu" else {}
+    known=check.load_known() if digitalis else {}
     rows={}; started=time.monotonic()
     for chunk in meta["chunks"]:
         exe=(args.reference/chunk["elf"]).resolve()
@@ -288,23 +289,29 @@ def run(args,meta,receipts):
                     cssc_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue
                 sig=signal.SIGTRAP if entry["form"]=="brk" else signal.SIGILL
-                expected=f"signo={int(sig)} code=1 pc=1 address=1 sp=1 nzcv=a0000000 fpsimd=1 fpcr=400000 fpsr=8000000 registers=exact"
-                if args.negative=="wrong-value":
-                    if line!=expected: raise check.ProbeError("negative precondition failed")
-                    mutated=expected.replace("pc=1","pc=0")
-                    if line!=mutated:
-                        print("negative control: wrong trap PC rejected",file=__import__("sys").stderr)
-                        raise SystemExit(1)
-                    raise check.ProbeError("corrupted trap PC was accepted")
-                if line!=expected: raise check.ProbeError(f"wrong signal frame: expected {expected}; actual {line}")
+                expected=check.fixed_frame(int(sig),1)
+                record=known.get((k,mode,0))
+                verdict=check.judge_frame(line,expected,record)
+                if verdict in ("failed","unexpected-pass"):
+                    row["status"]=verdict
+                    raise check.ProbeError(f"{verdict}: expected {expected}; actual {line}")
                 ref=answer_dir/(k+".json")
                 if mode=="qemu":
                     if native.get(k,{}).get("frame")!=line: raise check.ProbeError("native/QEMU signal frame differs")
                     ref.write_text(json.dumps({"frame":line,"source":"native+qemu"}))
-                if digitalis and json.loads(ref.read_text())["frame"]!=line:
-                    raise check.ProbeError("guest signal frame differs from reference")
+                if digitalis and json.loads(ref.read_text())["frame"]!=expected:
+                    raise check.ProbeError("missing exact independently verified expected signal frame")
+                if args.negative=="wrong-value":
+                    # Corrupt PC alone even when this particular site has an
+                    # independently reproduced, narrowly recorded si_code error.
+                    mutated=line.replace("pc=1","pc=0")
+                    if check.judge_frame(mutated,expected,record)=="failed":
+                        print("negative control: wrong trap PC rejected",file=__import__("sys").stderr)
+                        raise SystemExit(1)
+                    raise check.ProbeError("corrupted trap PC was accepted")
                 row["source"]="native+qemu" if mode!="native" else "native"
-                row["status"]="undefined-confirmed" if sig==signal.SIGILL else "passed"
+                row["status"]=verdict if verdict=="known-failure" else "undefined-confirmed" if sig==signal.SIGILL else "passed"
+                if verdict=="known-failure": row["expected_frame"]=expected
                 row["reference_supported"]=False  # independent references faulted, too
             except (check.ProbeError,OSError,ValueError) as err:
                 row["error"]=str(err);print(k,row["error"],flush=True)
@@ -312,4 +319,4 @@ def run(args,meta,receipts):
                 if worker: worker.stop()
     if not rows: raise ValueError("no trap results")
     args.results.write_text(json.dumps({"mode":mode,"category":CATEGORY,"seed":meta["seed"],"elapsed":time.monotonic()-started,"rows":rows},indent=2))
-    if args.negative or any(r["status"]=="failed" for r in rows.values()): raise SystemExit(1)
+    if args.negative or any(r["status"] in ("failed","unexpected-pass") for r in rows.values()): raise SystemExit(1)

@@ -63,3 +63,13 @@ for bad in ([],["all"],[oracle.MODES[0],oracle.MODES[0]]):
     except ValueError: pass
     else: raise AssertionError("a wildcard or ambiguous known mode was accepted")
 
+
+# A recorded signal-class/si_code divergence accepts only the entire exact
+# observed frame. A restored native outcome is XPASS, not silent success.
+e=check.fixed_frame(4,1);a=check.fixed_frame(4,-6);rec={"expected_frame":e,"actual_frame":a}
+assert check.judge_frame(a,e,rec)=="known-failure"
+assert check.judge_frame(e,e,rec)=="unexpected-pass"
+assert check.judge_frame(a.replace("pc=1","pc=0"),e,rec)=="failed"
+assert check.judge_frame(a,check.fixed_frame(5,1),rec)=="failed"
+assert check.judge_frame(a,e,None)=="failed"
+
