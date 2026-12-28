@@ -104,5 +104,17 @@ assert rc==1 and samples["0"]["ok"] is False and "bad cache warm event" in sampl
 assert samples["1"]["ok"] is False and samples["1"]["actual"]!=samples["1"]["expected"]
 assert samples["2"]["ok"] is True and samples["2"]["neighbor"]=="00007365"
 
+# Two valid adjacent blocks cover a returning SVC chain; a hole, stale
+# covering record or uninstalled second translation cannot satisfy it.
+w=check.Worker.__new__(check.Worker)
+spans={16:[("lite","first",20,True)],20:[("lite_range","second",32,True)]}
+w.regions=lambda pc:spans.get(pc,[])
+assert w.require_span(16,32,("lite","lite_range"),timeout=0)=="first | second"
+for end in ([],[("lite","uninstalled",32,False)],[("lite","complete-before",32,True),("lite","short-now",24,True)]):
+    spans[20]=end
+    try: w.require_span(16,32,("lite","lite_range"),timeout=0)
+    except check.ProbeError:pass
+    else: raise AssertionError("an unsupported tier span was accepted")
+
 # The host tracer and ISA checks belong to the same cheap CI protocol gate.
 subprocess.run([sys.executable, "-I", "-B", str(oracle.HERE/"test-fp-protocol.py")], check=True)

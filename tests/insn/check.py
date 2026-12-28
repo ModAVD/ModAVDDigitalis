@@ -106,6 +106,24 @@ class Worker:
             if time.monotonic()>=deadline:
                 raise ProbeError(f"missing expected tier evidence {wanted} at exact PC 0x{pc:x}: {evidence[-4:]}")
             time.sleep(.025)
+    def require_span(self,start,end,wanted,timeout=3):
+        """Join real adjacent translations for a straight-line chain containing SVC.
+        An SVC terminates a block even though normal execution returns to the
+        next instruction. Do not waive evidence for the rest of the chain.
+        """
+        deadline=time.monotonic()+timeout
+        while True:
+            cursor=start;parts=[]
+            while cursor<end:
+                choices=self.regions(cursor)
+                if not choices: break
+                tier,line,stop,installed=choices[-1]
+                if not installed or tier not in wanted or stop<=cursor or stop%4: break
+                parts.append(line);cursor=stop
+            if cursor>=end: return " | ".join(parts)
+            if time.monotonic()>=deadline:
+                raise ProbeError(f"incomplete {wanted} span: missing installed block at {cursor:#x} through {end:#x}")
+            time.sleep(.025)
     def stop(self):
         # A failed sample is recorded before this worker is replaced; no retry
         # of that sample. Only the later samples use a fresh process.
@@ -364,7 +382,10 @@ def main():
                 if profile and row["expected_tier"]=="heavy":
                     row["tier_after"]=worker.require(entry["pc"],("heavy",),start=entry["hot_pc"],end=entry["end_pc"])
                 elif profile and lite:
-                    row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"),end=entry["end_pc"])
+                    if entry.get("form")=="getpid-pair":
+                        row["tier_after"]=worker.require_span(entry["pc"],entry["end_pc"],("lite","lite_range"))
+                    else:
+                        row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"),end=entry["end_pc"])
                 elif profile:
                     row["tier_after"]="no translated region; support receipt requires interpreter fallback"
                     if worker.evidence(entry["pc"],entry["hot_pc"]): raise ProbeError("unexpected translation for fallback case")
