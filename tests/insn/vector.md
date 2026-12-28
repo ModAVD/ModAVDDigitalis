@@ -13,3 +13,16 @@ The vector shards use the pinned Debian QEMU 11.1.4 Linux-user executable, authe
 
 
 The accepted guest SIGILL wire receipt (INSNILL!, signal, actual guest fault PC, exit 132) distinguishes real unsupported targets from host timeouts or killed processes. Known SIGILL on an independently executable encoding is listed exactly by key/mode/reference and is never a numeric pass. Fixed inputs include the reviewed 54017 random witness, and extra seed/weekly inputs are separately reported. Every wrong value is classified by actual execution tier, FPCR, explicit output lane semantics, and separate FPSR/NZCV/QC markers; this changes reporting, not the byte comparator. The capability probe runs inside each guest runner to report its own HWCAP and /proc/cpuinfo Features, with actual SIGILL receipts sorted by advertised support. Complete high-priority cases and raw guest capability receipts are archived separately.
+## First complete fixed-seed matrix, 2026-12-28
+
+[Run 52261284106](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52261284106) at `d14eab39` has all 12 native ARM and all 12 QEMU reference shards passing. The 36 Digitalis vector shards produced full result artifacts. Exactly 20,702 variant/mode rows with 1,518,238 wrong fixed inputs are registered from that run, only when both reference machines agree. The reference source, input fingerprints, actual execution tiers, expected and actual bytes and case numbers remain in the exact registries. The affected rows are **not value passes**. Each mode also has 230 independently supported variants with precise guest SIGILL at the target, exit 132; these are decoder-rejected instructions, recorded in `known-sigill.txt`, not numerical results.
+
+| Mode | Matching variant rows | Known wrong variant rows | Wrong fixed inputs | Independent guest SIGILL rows |
+|---|---:|---:|---:|---:|
+| Interpreter | 24,415 | 5,238 | 400,932 | 230 |
+| Lite or interpreter | 22,003 | 7,650 | 536,814 | 230 |
+| Two-gear | 21,839 | 7,814 | 580,492 | 230 |
+
+There were another 42 wrong variant/mode rows (9,843 input differences) and 522 precise SIGILL rows for which only QEMU 11.1.4 could execute the word; the real ARM runner rejected it. They are **not** registered as dual-reference errors. Their 114 exact encoding words (31 corpus words and 83 generated aliases) are deferred in `deferred-encodings.txt`, including the reason; the corpus words remain in `not-yet-tested.txt`. The original result artifacts retain all of those failures. Removing these exact words is not permission to discard other encodings or to promote a different chain to replace a deferred one. No newly created vector cases are needed to finish this batch.
+
+At that exact historical head, the registered vector errors include 1,148 default-FPCR and 1,573 FZ-only actual value differences, apart from NaN representations and flag-only differences; the complete per-input evidence, separately grouped by mode and actual tier, is in the run's `insn-coverage` artifact. The same report lists QC differences/loss and guest HWCAP/feature receipts. A later run or advertised-feature correction must be reported at its own exact head; the earlier artifact is not silently rewritten.

@@ -939,6 +939,8 @@
 0dffc170 ld2r
 0dffe0f0 ld4r
 0dffe170 ld4r
+0e00fdd0 fdot
+0e0cfea7 fdot
 0e20e0a0 pmull
 0e21e000 pmull
 0e21e0e1 pmull
@@ -952,6 +954,10 @@
 0e24e252 pmull
 0e33e0b3 pmull
 0e33e0f3 pmull
+0e4ef709 fcvtn
+0ea8df2a famax
+0ece1e84 famax
+0ed4ff59 fmlalb
 0ee0e000 pmull
 0ee0e020 pmull
 0ee1e000 pmull
@@ -1067,6 +1073,12 @@
 0ef9e11a pmull
 0ef9e29d pmull
 0efae2c0 pmull
+0f1800c1 fdot
+0f240109 fdot
+0f3c0292 fdot
+0f600126 fdot
+0fce0b2b fmlalb
+0fcf00e4 fmlalb
 10000000 adr
 10000741 adr
 10001001 adr
@@ -1538,6 +1550,7 @@
 2d5db00d ldp
 2d7c45b8 ldp
 2d7f9684 ldp
+2eafdfc2 famin
 308ea081 adr
 30ad3f80 adr
 30d00d81 adr
@@ -3885,6 +3898,9 @@
 4dffe898 ld4r
 4dffe8a5 ld4r
 4dffe8aa ld4r
+4e02f545 fcvtn2
+4e17c6c1 fmlalltb
+4e1cfff3 fdot
 4e22e020 pmull2
 4e284800 aese
 4e284802 aese
@@ -4173,6 +4189,9 @@
 4e287b18 aesimc
 4e287b39 aesimc
 4e287b5a aesimc
+4e533174 luti4
+4e54c5d6 fmlalltt
+4eda735a luti2
 4ee0e024 pmull2
 4ee0e040 pmull2
 4ee0e044 pmull2
@@ -4294,6 +4313,13 @@
 4ef9e29f pmull2
 4efae2c2 pmull2
 4efce2c7 pmull2
+4f000000 fdot
+4f07021f fdot
+4f0c0820 fdot
+4f7c0a28 fdot
+4fd90a74 fmlalt
+4fe503d1 fmlalt
+4fef0ab9 fmlalt
 50975a21 adr
 50b02080 adr
 50c48221 adr
@@ -6630,6 +6656,11 @@
 6d565e9c ldp
 6d5f8bff ldp
 6d7f0680 ldp
+6ebdfe1d fscale
+6ec61d72 famin
+6eda1eea famin
+6ef6df39 famin
+6f67825a fmlalltt
 70909cc1 adr
 70b93081 adr
 70db6661 adr

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from functools import lru_cache
 import random
+from pathlib import Path
 import re
 
 # Keep every shard below the Actions time budget without fragmenting instruction
@@ -41,6 +42,7 @@ ACCUM = set("""
 class Form:
     name: str
     category: str
+    chain: bool = True
 
 
 def shard(n):
@@ -84,6 +86,23 @@ def inventory(rows):
                 n = base | q | b << 16 | a << 5 | d
                 w = f"{n:08x}"
                 selected.setdefault(w, Form(rows.get(w, op), shard(n)))
+    # The reviewed one-reference-only failures stay pending, rather than being
+    # accepted as numerical comparisons. Keep synthesis and chain selection on
+    # the original complete set so a deferred head cannot create a new chain.
+    deferred = set()
+    for line in Path(__file__).with_name("deferred-encodings.txt").read_text().splitlines():
+        if line and not line.startswith("#"):
+            word, _, reason = line.split(maxsplit=2)
+            if reason.startswith("vector-single-reference-"):
+                deferred.add(word)
+    if selected.keys() & deferred:
+        heads = {w for cat in CATEGORIES
+                 for key, w, _ in entries({w: f for w, f in selected.items()
+                                           if f.category == cat}, cat)
+                 if key.endswith("-chain")}
+        selected = {w: Form(f.name, f.category, w in heads)
+                    for w, f in selected.items() if w not in deferred}
+        originals -= deferred
     return selected, originals
 
 
@@ -113,7 +132,7 @@ def entries(selected, category):
         yield word, word, tail or False
         key = (form.name, n >> 30, general_dest(n))
         d = n & 31
-        if key in seen or (general_dest(n) and d == 31):
+        if not form.chain or key in seen or (general_dest(n) and d == 31):
             continue
         seen.add(key)
         # Read the producer's actual result in the very next instruction.
