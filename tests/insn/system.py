@@ -38,7 +38,8 @@ READ_MODEL={0xd5380000:"MIDR_EL1",
             0xd53b0020:"CTR_EL0",
             0xd53b00e0:"DCZID_EL0",
             0xd53be000:"CNTFRQ_EL0",
-            0xd53be040:"CNTVCT_EL0"}
+            0xd53be040:"CNTVCT_EL0",0xd53be020:"CNTPCT_EL0",
+            0xd53bd0a0:"TPIDR2_EL0",0xd53b42a0:"DIT",0xd53b42e0:"TCO"}
 EDGE = (0, (1 << 128)-1, 1, 1 << 127, 0x80000000000000000000000000000001,
         int.from_bytes(bytes(range(16)), "little"), 0xaaaaaaaa55555555aaaaaaaa55555555)
 CAT_AES, CAT_HASH, CAT_SYS, CAT_TRAP = CATEGORIES
@@ -79,6 +80,8 @@ def inventory(rows):
         elif (mnemonic=="udf" and n<65536) or (mnemonic=="brk" and n & ~0x1fffe0==0xd4200000) or (
             mnemonic=="hlt" and n & ~0x1fffe0==0xd4400000 and ((n>>5)&0xffff)!=0xf000):
             out[word] = Form(mnemonic, CAT_TRAP)
+        elif mnemonic=="mrs" and (n&~31) in (0xd53b2400,0xd53b2420) and n&31!=31:
+            out[word]=Form("rnd-status",CAT_SYS)
         elif mnemonic=="mrs" and (n&~31) in READ_MODEL and n&31!=31:
             out[word]=Form("model-mrs",CAT_SYS)
         elif n in REG_PAIR or n in REG_AUTH:
@@ -175,11 +178,23 @@ def entries(subset, cat):
             # compared between different hosts: compare two actual reads on
             # the same CPU. Preserve target flags and normalize scratch state.
             second=f".inst 0x{(n&~31)|r:08x}"
-            if READ_MODEL[n&~31]=="CNTVCT_EL0":
+            if READ_MODEL[n&~31] in ("CNTVCT_EL0","CNTPCT_EL0"):
                 chain=[f"mrs x{s},nzcv","isb",second,f"cmp x{r},x{rd}",f"cset x{rd},hs",
                        f"msr nzcv,x{s}",f"mov x{s},#0",f"mov x{r},#0"]
+            elif READ_MODEL[n&~31] in ("DIT","TCO"):
+                mask=1<<(24 if READ_MODEL[n&~31]=="DIT" else 25)
+                chain=[f"bic x{s},x{rd},#{mask}",second,f"eor x{rd},x{rd},x{r}",
+                       f"orr x{rd},x{rd},x{s}",f"mov x{r},#0",f"mov x{s},#0"]
             else:
                 chain=[second,f"eor x{rd},x{rd},x{r}",f"mov x{r},#0"]
+        if f.name=="rnd-status":
+            # Ordinary retrieval-status conformance only. Do not retain, log,
+            # compare, statistically inspect or otherwise use the generated bits.
+            rd=n&31; s,t,u=[q for q in (25,26,27,28) if q!=rd][:3]
+            chain=[f"mrs x{s},nzcv",f"cmp x{s},#0",f"cset x{t},eq",f"cmp x{rd},#0",
+                   f"cset x{rd},eq",f"mov x{u},#0x40000000",f"cmp x{s},x{u}",f"cset x{s},eq",
+                   f"and x{rd},x{rd},x{s}",f"orr x{rd},x{rd},x{t}","msr nzcv,xzr",
+                   f"mov x{s},#0",f"mov x{t},#0",f"mov x{u},#0"]
         yield word, word, chain
         n = int(word, 16)
         if f.name == "msr":
@@ -235,7 +250,7 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
     # XPASS merely because the weekly job asked for additional random values.
     extra=16 if weekly else 2 if seed!=54017 else 0
     rounds=fixed_count+2+extra
-    if kat: rounds=1
+    if kat or name=="rnd-status": rounds=1
     result=[]
     for i in range(rounds):
         fixed = i < fixed_count
@@ -281,6 +296,11 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
     return result
 
 def known_answer(entry, raw, layout):
+    if entry["form"]=="rnd-status":
+        off=layout[f"X{int(entry['word'],16)&31}"]
+        if any(int.from_bytes(raw[i+off:i+off+8],"little")!=1 for i in range(0,len(raw),layout.size)):
+            return "invalid architectural random-read status/zero-on-failure"
+        return None
     if entry["form"]=="getpid-pair":
         for reg,expect in (("X0",0),("X25",1)):
             off,size=layout.offset[reg]
@@ -297,7 +317,7 @@ def known_answer(entry, raw, layout):
         n=int(entry["word"],16)
         # Verify the invariant separately on every reference and guest rather
         # than accepting an identical wrong boolean from two implementations.
-        expected=int(READ_MODEL[n&~31]=="CNTVCT_EL0")
+        expected=int(READ_MODEL[n&~31] in ("CNTVCT_EL0","CNTPCT_EL0"))
         off=layout.offset[f"X{n&31}"][0]
         if any(int.from_bytes(raw[i+off:i+off+8],"little")!=expected for i in range(0,len(raw),layout.size)):
             return f"{READ_MODEL[n&~31]} same-host read invariant failed"
