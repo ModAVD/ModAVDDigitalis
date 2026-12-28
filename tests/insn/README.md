@@ -107,7 +107,7 @@ and immediate operands. Conditional branches also consume adjacent flag producer
 in both widths, with all sixteen condition fields. Authenticated branches and returns use genuine PACIA/PACIB on one of two
 hard-coded local destinations; keys are never read. Any unchanged source is
 checked bit-for-bit inside that worker before the input address is restored for
-cross-process comparison. Link values are never normalized. Zero-distance branches execute their raw instruction: a taken self-loop is
+cross-process comparison. The numeric return link produced by BL/BLR is never masked. Zero-distance branches execute their raw instruction: a taken self-loop is
 observed only when a POSIX timer interrupts that fixture at its measured PC.
 The handler reads its own registers from the signal frame, never edits it,
 and returns to its own checkpoint. Fall-through uses ordinary independent

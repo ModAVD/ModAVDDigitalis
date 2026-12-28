@@ -48,12 +48,13 @@ import branch
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
     words=("10000001","9000001e","14000001","16000000","95ffffff","54000040",
-           "b5ffffe3","b707ffe3","d61f0000","d63f03c0","d65f0020","d63f093f","d73f092a","d65f0bff","d63f0fdf")
+           "b5ffffe3","b707ffe3","17ffffff","d61f0000","d63f03c0","d65f0020","d63f093f","d73f092a","d65f0bff","d63f0fdf")
     entries=[(w,w,False) for w in words]
     entries += [(f"{w:08x}-{name}",f"{w:08x}",{"flow":name}) for name,w in branch.branchflows.WORDS.items()]
     entries.append(("54000100-flags","54000100",{"producer":0xab020020}))
-    fixture=branch.Fixture(entries,set())
-    (path/"b.S").write_text(oracle.source(entries,fixture=fixture))
+    heavy_only={"17ffffff"}
+    fixture=branch.Fixture(entries,heavy_only)
+    (path/"b.S").write_text(oracle.source(entries,heavy_only,fixture=fixture))
     (path/"b.ld").write_text(fixture.linker())
     subprocess.run(["aarch64-linux-gnu-as","-o",path/"b.o",path/"b.S"],check=True)
     subprocess.run(["aarch64-linux-gnu-ld","-static","-z","max-page-size=65536","-T",path/"b.ld",

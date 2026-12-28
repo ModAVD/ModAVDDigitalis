@@ -186,6 +186,7 @@ class Fixture:
             while True:
                 addresses={pc-4,pc,pc+4}
                 if d is not None: addresses.add(pc+d)
+                if d==-4 and word in heavy_only:addresses.update((pc-12,pc-8))
                 reserved=(0x4f000000,0x59000000)
                 if (not addresses & self.used and
                         not any((at//PAGE*PAGE in reserved or 0x55000000<=at<0x55200000)
@@ -200,6 +201,13 @@ class Fixture:
             producer=chain.get("producer") if isinstance(chain,dict) else None
             if producer is not None:
                 place(pc-4,[f".global hot_{ix}",f"hot_{ix}:",f".inst 0x{producer:08x}"])
+            elif hot and d==-4:
+                # Forward entry skips the real backwards landing stub. Require
+                # the installed optimization to reach the original word, as
+                # usual; if it cannot, report only this case instead of
+                # aborting generation for the entire reference shard.
+                place(pc-12,[f".global hot_{ix}",f"hot_{ix}:",".inst 0xaa1f03ff"])
+                place(pc-8,[f"b probe_{ix}"])
             elif hot: place(pc-4,[f".global hot_{ix}",f"hot_{ix}:",".inst 0xaa1f03ff"])
             place(pc,[f".global probe_{ix}",f"probe_{ix}:",f".inst 0x{word}"])
             # end_N is inclusive-start/exclusive-end of the one measured word,
@@ -212,9 +220,6 @@ class Fixture:
             mark=1 if d==4 else 0
             place(pc+4,[f".global end_{ix}",f"end_{ix}:",stub(pc+4,mark)])
             if d not in (None,4):
-                if d==-4 and hot:
-                    # PC-4 may not be both a landing and a tier prefix.
-                    raise ValueError(f"{word}: preceding target collides with heavy prelude")
                 place(pc+d,[stub(pc+d,1)])
     def start(self,ix,word,heavy_only):
         chain=self.items[ix][2]
