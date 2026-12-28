@@ -186,12 +186,16 @@ static int svcr_frame(unsigned long idx,char *line,size_t cap) {
         if(runs==ill || (supported!=-1 && supported!=runs))return -1;
         supported=runs;
         uint64_t value=runs ? ((i&~mask)|(setting?mask:0)):0x310f;
+        /* Arm DDI0601 SVCR.SM: entering or exiting streaming mode sets all
+         * cumulative FPSR bits. Changing ZA alone does not. Re-seed FPSR
+         * after fixture setup so this checks only the tested instruction. */
+        const unsigned fpsr=runs && ((value^i)&1) ? 0x0800009f:1u<<27;
         int ok=got.code==1 && got.addr==got.pc && got.sp==initial_sp && got.flags==0xa0000000 &&
-               got.fpsimd && got.fp.fpcr==(1u<<22) && got.fp.fpsr==(1u<<27);
+               got.fpsimd && got.fp.fpcr==(1u<<22) && got.fp.fpsr==fpsr;
         for(unsigned j=0;j<31;j++)ok &= got.regs[j]==(j==15?value:0x3100+j);
         for(unsigned j=0;j<32;j++){uint8_t z[16]={0};ok &= memcmp(z,&got.fp.vregs[j],sizeof(z))==0;}
         if(pos<0 || (size_t)pos>=cap)return -1;
-        pos+=snprintf(line+pos,cap-pos," %u:%016" PRIx64 ":%d",i,got.regs[15],ok);
+        pos+=snprintf(line+pos,cap-pos," %u:%016" PRIx64 ":%08" PRIx32 ":%d",i,got.regs[15],got.fp.fpsr,ok);
     }
     if(pos<0 || (size_t)pos>=cap)return -1;
     return pos+snprintf(line+pos,cap-pos," runs=%d\n",supported);

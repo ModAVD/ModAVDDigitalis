@@ -80,8 +80,9 @@ def build(args,entries,meta):
             asm += ["adrp x0,have_sme","ldr w0,[x0,:lo12:have_sme]",f"cbz w0,svcr_ready_{i}",
                     "smstop","adrp x0,operand","ldr x0,[x0,:lo12:operand]",f"tbz x0,#0,svcr_za_{i}",
                     "smstart sm",f"svcr_za_{i}:",f"tbz x0,#1,svcr_ready_{i}","smstart za",f"svcr_ready_{i}:"]
-        if sme:
-            asm += [f"regs_{i}:","mov x0,#0xa0000000","msr nzcv,x0",
+        if sme: asm.append(f"regs_{i}:")
+        if sme or svcr:
+            asm += ["mov x0,#0xa0000000","msr nzcv,x0",
                     "mov x0,#0x400000","msr fpcr,x0","mov x0,#0x8000000","msr fpsr,x0"]
             # The state contract applies at the test site, after streaming
             # setup. Do not rely on the SM/ZA transition to preserve synthetic
@@ -181,8 +182,10 @@ def svcr_result(row,line,mode,folder,key,native,digitalis):
     mask=2 if key=="d503447f" else 3; setting=key=="d503477f"
     for i,field in enumerate(fields[2:-1]):
         expected=((i&~mask)|(mask if setting else 0)) if runs else 0x310f
-        if field!=f"{i}:{expected:016x}:1":
-            raise ValueError(f"SVCR state or frame mismatch: {field}, expected {i}:{expected:016x}:1")
+        fpsr=0x0800009f if runs and ((expected^i)&1) else 0x08000000
+        expected_field=f"{i}:{expected:016x}:{fpsr:08x}:1"
+        if field!=expected_field:
+            raise ValueError(f"SVCR state or frame mismatch: {field}, expected {expected_field}")
     p=folder/(key+".json"); source="native"
     if mode=="qemu":
         prior=native.get(key,{})
