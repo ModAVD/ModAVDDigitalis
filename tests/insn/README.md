@@ -113,6 +113,10 @@ three guest modes (`interpret-only`, `lite-translate-or-interpret`,
   unchanged instead of with tag 0. `a7-known-mte-frames.tsv` holds the
   complete frame.
 
+Wrong guest results were also seen for RMIF, the UMAX/UMIN immediate forms and
+DC ZVA. They lack a second executing reference or the per-field differences,
+so they are not listed as known errors yet: see `a7-pending.tsv`.
+
 A new, changed or vanished error turns the job red. The whole-block AES
 examples pass; SHA and SM3 are compared per instruction here, which says
 nothing about how any application is affected.
