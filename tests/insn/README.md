@@ -1,67 +1,110 @@
 # ARM64 instruction comparisons (Apache-2.0)
 
-The independent oracle is a real ubuntu-24.04-arm runner. The same static Linux
-ELFs and the native records are kept in the insn-reference artifact. Each x86-64
-job runs QEMU with its max CPU to cross-check the native answers, then executes
-the ELF using the patched Digitalis runner and libraries from the component job.
-No interpreter output from Digitalis is used as the expected answer.
+CI builds the Linux program runner once with the official component. It also
+copies exact decoder and two-tier code-generation receipts out of the existing
+upstream test binary (test-only instrumentation); the published Android
+component and its hashes must remain identical. Code generation is not execution
+coverage. The native ARM job runs the same static ELFs that the QEMU job and
+the Digitalis jobs consume. Native and QEMU compare bit-for-bit when both
+succeed. A native SIGILL is eligible for QEMU fallback; other native failures
+are not silently accepted.
 
-## Batch one
+## Integer batches
 
-The case family is ADD Wd,Wn,Wm / ADD Xd,Xn,Xm without a shift. Match the fixed
-encoding fields, not just the objdump spelling. For each matching corpus word,
-generate destination/source and source/source overlaps plus zero-register cases.
-There are twelve edge-pattern rotations and one PR-seeded random input vector.
-The deterministic integer corpus includes 0, all 1s, signed integer boundaries,
-and bit patterns for ±0, ±infinity and signaling/quiet NaN. These are bit
-patterns in integer operands here; **this batch does not test FP semantics**.
+The first batch covered unshifted register ADD. The second introduces a
+data-driven layout, persistent multi-entry ELFs and explicit operand families:
+add/subtract, carry, logical, shifts, bitfield, extract, multiplication/division,
+conditional select/compare, move/extend, CRC, reverse/count. See integer.py
+for encoding masks, source operand roles, and generated field representatives.
+Each actual source register receives edge values by a 13×13 prime-field
+pairwise array, with independent random vectors too. Carry-only signed
+overflow, register shift amounts including 32 on non-zero operands, every EXTR width/shift and
+all 16 conditional-compare fallback NZCV values have explicit cases. A fixed per-input
+record contains X0–X30, SP, NZCV, FPSR, FPCR, all 32 vector registers and a
+guarded 256-byte data arena. The stack is independent of the capture frame.
+A target may modify SP without breaking result capture. Every form also retains
+a simple result-dependency chain. Separate explicit flag-producing forms
+(ADDS/SUBS for immediate, shifted and extended, ADCS/SBCS, ANDS/BICS,
+CCMP/CCMN) use both operand widths and place ADC, SBC, ADCS, SBCS, CSEL, CSINC or CCMP
+immediately after the producer or after either a flag-neutral MOV or a
+flag-writeback EOR. All 16 conditions appear. Result-dependent operations
+follow the consumer, rather than forcing flag writeback before it. ADC and SBC
+also run with NZCV overwritten afterwards: only then, or when the consumer sets
+flags itself, does the lite translator use the host carry without storing it.
 
-Each ELF writes 816 bytes per input: 31 × X, SP, NZCV, FPSR, 32 × 128-bit V and
-32 guarded memory bytes. The fixed, aligned scratch frame in a non-PIE ET_EXEC
-keeps SP comparable; host argv, environment and ASLR addresses never enter the
-record. No untrusted addresses or computed control targets are executed. This
-batch has no architecture-undefined masks, hardware exclusions or valid reason
-to ignore a byte. A truncated record, timeout, or missing artifact is a failure.
+The independently generated expected bytes must agree with the actual bytes.
+An interrupted test is recorded once; later encoding entries restart a
+worker if necessary, never retrying the failed sample to make it pass.
+Each ELF contains many target entry addresses and communicates input batches
+over its stdin/stdout protocol. We use a per-word decoder and tier receipt
+from existing host compiler tests; the corpus-level tier table is still
+gated by the existing upstream suite. Runtime profiling checks the tested
+region's exact guest starting address and ELF name. These runs set
+BERBERIS_OPTIMIZER_THREAD=0, so a region is published before the warm batch that
+triggered it returns; the background optimizer thread itself is not under test here.
+Two-gear pauses before
+formal measurement for installed heavy evidence and an extra warm iteration
+batch, and validates the newest mapped tier. A heavy-only word (CLS is an
+example) uses a state-neutral lite-capable predecessor and requires a heavy
+region starting there and covering the actual tested instruction; it cannot
+be claimed as heavy-covered on the basis of interpreter execution. Probe
+entry follows the tested block, and jumps backward, to keep its own hot
+region boundary. The known-value input fingerprint normalizes the relocated
+harness stack address, not actual arithmetic operands.
 
-In two-gear, the ELF first loops at the **same test site**. Before admitting the
-fresh seed vectors, the host waits for a Digitalis perf map entry explicitly
-marked heavy whose guest address range covers that site; absent evidence fails
-the shard. The kernel perf_event API is not needed. The monitor records the
-range alongside each comparison. Lite and interpreter do not pay for warmup.
+## Run locally (on a suitable isolated Linux test machine) or reproduce a CI case
 
-The committed not-yet-tested.txt lists individual corpus words not scheduled by
-this batch, conservatively including entries with unresolved support (the
-upstream undefined baseline is per mnemonic, not per encoding). This backlog
-is intentionally not reported as successfully tested or as known unsupported.
-CI checks it against the **post-patch** corpus shipped with the runner. A word
-absent from both the test and the list, a now-tested entry still listed, or
-growth relative to the PR base fails CI. The coverage artifact includes the
-per-word × mode record, outstanding list and heavy proof. The first batch is
-not full ISA coverage.
+Install GNU binutils for AArch64, Python 3 and QEMU where appropriate. Fetch
+the arm64-host-runner and native and answers artifacts from the same commit.
 
-## Running / adding cases
+```sh
+python3 -I -B tests/insn/oracle.py --category add-sub --output reference --seed 54017 \
+  --base-list tests/insn/not-yet-tested.txt \
+  --inventory arm64-host-runner/inventory \
+  --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt
+python3 -I -B tests/insn/check.py --reference reference \
+  --inventory arm64-host-runner/inventory --mode native --results reference/native.json
+python3 -I -B tests/insn/check.py --reference reference \
+  --inventory arm64-host-runner/inventory --mode qemu --results reference/qemu.json
+python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
+  --inventory arm64-host-runner/inventory --mode two-gear --only 0b000000 --results repro.json
+```
 
-On AArch64 Linux with GNU as, ld, objdump and Python 3, unpack
-arm64-host-runner.tar.gz from the same commit, then run:
+The first two commands run on an AArch64 machine; QEMU and Digitalis comparisons
+run on x86-64. The runtime profiler needs a private writable /data/local/tmp on
+that disposable Linux test environment. Never change a real device's directory
+for this check. Manual dispatch accepts a numeric seed. Scheduled runs log a
+fresh seed and use extra random inputs. Build/test failure, omitted encoding,
+missing reference, timeout, absent required proof and unexpected pass of a
+known error all fail the corresponding shard. Negative controls exercise actual
+wrong values, missing heavy evidence and a missing backlog entry.
 
-    python3 -I -B tests/insn/oracle.py build --output reference --seed 54017 --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt
-    python3 -I -B tests/insn/oracle.py reference --output reference
+The coverage artifact includes a per-mode table, source, tier and timing
+receipts and an exact pending.tsv. not-yet-tested.txt is a monotonically
+shrinking inventory of corpus encodings left to measure. Decoder reports allow
+separating supported-pending from decoder-undefined-but-not-execution-tested.
+An encoding counts as tested when every mode either returned compared values or
+raised a confirmed undefined exception; missing support is listed, never a pass. An additional deferred-encodings.txt inventories scalar decoder-accepted
+but unverified opcodes and PACGA/MTE operations not covered by this batch.
+The remaining non-integer families need dedicated
+bounded instruction/operand/control-flow templates in subsequent batches.
 
-Add --only <hex8> to reconstruct a failing word. The seed and full input are in
-the mismatch. The same generator supports --prefix aarch64-linux-gnu- for
-cross-assembling; only the real AArch64 machine should record native answers.
+### Scalar floating point / 标量浮点
 
-On an isolated Ubuntu x86-64 environment, install qemu-user, copy the reference
-directory unchanged, extract the runner artifact and verify its SHA256SUMS.
-For two-gear create an empty /data/local/tmp writable by your unprivileged test
-user (disposable runner only). Example for one mode:
+The scalar descriptors cover binary16/32/64 arithmetic, fused operations, conditional comparison/selection, FP/integer and fixed-point conversions, and the FP forms in the scalar AdvSIMD encodings. Sources are the actual register fields, including FMA's accumulator, the selected indexed lane, both lanes of pairwise reductions, FMOV's upper D lane and the old destination of indexed FMLA/FMLS. The native ARM64 and independent QEMU runs generate complete state snapshots. Random guest register contents and fixed guest canaries are synthetic; no game or third-party dump is used.
 
-    python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner --mode two-gear --results two-gear.json
+Each real source receives signed zeros, subnormals, minimum normals and maximum finite magnitudes, infinities and two payloads each of quiet and signaling NaNs. Pairwise input combinations are generated on distinct source lanes, with separate precision/rounding and integer-conversion boundaries. FPCR covers all combinations of RMode/FZ/DN/FZ16; the full FPSR includes QC, IDC and the five cumulative IEEE exceptions. Plain entries and adjacent dependent instructions are reported separately.
 
-run-guest.sh accepts MODE RUNNER_ROOT STATIC_ARM64_ELF [args...] for other
-program tests. smoke.S is a tiny standalone sanity workload that emits the
-little-endian integer 42. Add a new deterministic generator and an independent
-expected result, narrow the outstanding list by the encodings you measure and
-supply its negative control. The integer negative control first verifies an
-unmodified word, then flips the expected X0 low bit and requires the ordinary
-checker to reject it with a named mismatch. Weekly runs vary and log the seed.
+For FP descriptors only, the independently built **Linux test runner** records executed regions, not merely installed mappings. The native/Android product still compiles the original files: only the linux_glibc source selection uses the three observed copies. During an observed input, an executed lite/heavy entry makes two equal stores to its own host-side mailbox; no guest register, flags, stack slot, or guest address is used as a destination. The interpreter counts the actual target PC immediately before it is decoded, including the batch loop. Warm-up writes are erased before each formal input. Each position of `executed_paths` in the shard JSON corresponds to the same input/result position: **H/L** direct heavy/lite, **I** interpreted, **h/l** actual heavy/lite entry followed by an interpreter side exit at the tested instruction. Missing/ambiguous receipts fail. FMAX with ordinary inputs and distinct NaN payloads must show both paths and their values must match the independent oracle. These instrumented Linux measurements are for semantics, not performance or Android device acceptance.
+
+标量浮点按实际操作数和每种舍入、冲零、默认 NaN 配置核对完整状态。每个正式输入有一条实际执行路径收据；生成了机器码、走过预热或只看到 perf 映射，都不算该输入已在 heavy 执行。结果不符单列，解释回退不冒充优化层直接执行。所有运行在 GitHub CI。
+
+
+### Reviewed numerical discrepancies / 已知数值错误
+
+FP comparisons use the same SHA-pinned QEMU 11.1.4 binary as the vector jobs. Both independent references must agree before a value can be attributed to Digitalis. A reference disagreement or an absent execution witness is never a known value error. When both reference CPUs signal SIGILL, the runner records that separate outcome instead of inventing register values. A guest SIGILL on an encoding that a reference executes is missing support: it fails unless `tests/insn/known-sigill.txt` lists that exact test, mode and reference, and a listed one that stops failing is red too.
+
+A failing remote shard emits a **candidate** `<category>--<mode>.json` next to its result. Only a reviewed file committed under `tests/insn/known-fp/` can register a known result. Its row names the exact instruction/chain, a SHA-256 over ordered (little-endian case number, SHA-256 of normalized input bytes) pairs, and a pattern. Patterns join actual tier (H/L/I/h/l), full observed register differences (field, expected little-endian bytes, actual bytes), and exact inclusive case-number ranges. Dictionary entries are shared for size, not generalized across instructions. The fixed seed and input generator reproduce each full input. Changed input, new/different wrong bytes or tier, a missing probe, or an unexpected pass turn the job red. Weekly and replay runs append inputs from their own seed: those are reported apart, and are red only when a test gets registers wrong that its reviewed row never shows; known wrong inputs and ordinary passes are counted separately.
+
+原生和 QEMU 的结论不一致不能算作 Digitalis 出错。候选表只是当次记录，不会自动变成基准；必须核对后提交审核。表中逐条列出算错的输入编号、执行档位和寄存器期望/实际值，并绑定输入指纹。漏测、意外修复、出现新或不同的偏差都会报红。
+

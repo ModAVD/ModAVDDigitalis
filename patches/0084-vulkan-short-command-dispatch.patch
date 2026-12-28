@@ -1,0 +1,100 @@
+diff --git a/guest_abi/arm64/host_function_wrapper_test.cc b/guest_abi/arm64/host_function_wrapper_test.cc
+index 332afa3a..0c85de30 100644
+--- a/guest_abi/arm64/host_function_wrapper_test.cc
++++ b/guest_abi/arm64/host_function_wrapper_test.cc
+@@ -150,6 +150,53 @@ TEST_F(HostFunctionWrapperTest, WrapNamedDirectReturn32) {
+             UnwrapHostFunction(ToGuestAddr(TestVkEndCommandBuffer)));
+ }
+ 
++TEST_F(HostFunctionWrapperTest, ShortVulkanCommandEligibility) {
++  constexpr DirectVoidCallSpec viewport{4, 0b1001};
++  EXPECT_TRUE(IsShortVulkanCommand("vkCmdSetViewport", viewport));
++  EXPECT_TRUE(IsShortVulkanCommand("vkCmdEndRenderPass", {1, 1}));
++  EXPECT_FALSE(IsShortVulkanCommand("vkCmdSetViewport", {}));
++  EXPECT_FALSE(IsShortVulkanCommand("vkCmdSetViewport", {4, 8}));
++  EXPECT_FALSE(IsShortVulkanCommand("vkCmdSetViewport", {4, 17}));
++  EXPECT_FALSE(IsShortVulkanCommand("vkCmdDraw", {5, 1}));
++  EXPECT_FALSE(IsShortVulkanCommand("vkCmd", viewport));
++  EXPECT_FALSE(IsShortVulkanCommand("vk", viewport));
++  EXPECT_FALSE(IsShortVulkanCommand("vkDestroyDevice", viewport));
++  EXPECT_FALSE(IsShortVulkanCommand(nullptr, viewport));
++}
++
++void CheckShortViewport(void* cmd, uint32_t first, uint32_t count, const void* data) {
++  EXPECT_EQ(cmd, &g_direct_arg_a);
++  EXPECT_EQ(first, 3u);
++  EXPECT_EQ(count, 1u);
++  EXPECT_EQ(data, &g_direct_arg_e);
++  ++g_direct_args_calls;
++}
++
++TEST_F(HostFunctionWrapperTest, WrapShortVulkanDeviceCommand) {
++  using Fn = decltype(&CheckShortViewport);
++  const NamedTrampolineFunc named{"vkCmdSetViewport", GetTrampolineFunc<Fn>()};
++  if (!named.trampoline.direct.enabled()) {
++    GTEST_SKIP() << "direct machine-code calls disabled by compiler instrumentation";
++  }
++  ASSERT_TRUE(IsShortVulkanCommand(named.name, named.trampoline.direct));
++  WrapHostFunctionImpl(AsHostCode(CheckShortViewport), named.trampoline, named.name);
++  GuestAddr pc = MakeGuestExecRegion<uint32_t>({
++      0xaa00'03e7,  // mov x7, x0
++      0xaa01'03e0,  // mov x0, x1
++      0xaa02'03e1,  // mov x1, x2
++      0xaa03'03e2,  // mov x2, x3
++      0xaa04'03e3,  // mov x3, x4
++      0xd61f'00e0,  // br x7
++  });
++  using Caller = void (*)(Fn, void*, uint64_t, uint64_t, const void*);
++  auto caller = WrapGuestFunction(std::bit_cast<GuestType<Caller>>(pc), "ShortViewportCaller");
++  g_direct_args_calls = 0;
++  caller(CheckShortViewport, &g_direct_arg_a, 0xdead'beef'0000'0003ULL,
++         0xcafe'babe'0000'0001ULL, &g_direct_arg_e);
++  EXPECT_EQ(g_direct_args_calls, 1);
++  EXPECT_EQ(UnwrapHostFunction(ToGuestAddr(CheckShortViewport)), AsHostCode(CheckShortViewport));
++}
++
+ TEST_F(HostFunctionWrapperTest, WrapNamedDirectVoidSixArguments) {
+   using Fn = decltype(&CheckDirectVoidSixArguments);
+   const NamedTrampolineFunc named{"CheckDirectVoidSixArguments", GetTrampolineFunc<Fn>()};
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h b/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h
+index 0e00d1d2..5ef0d4c6 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/host_function_wrapper_impl.h
+@@ -71,6 +71,15 @@ struct TypedTrampolineBinding {
+   constexpr operator TrampolineFunc() const { return func; }
+ };
+ 
++// Both the symbol table and vkGet*ProcAddr must retain a compile-time
++// ABI proof. A short command starts with a full-width VkCommandBuffer.
++// In particular, a custom trampoline with the same name cannot opt in.
++constexpr bool IsShortVulkanCommand(const char* name, DirectVoidCallSpec spec) {
++  return spec.enabled() && spec.argc >= 1 && spec.argc <= 4 && (spec.wide_mask & 1) &&
++         name && name[0] == 'v' && name[1] == 'k' && name[2] == 'C' && name[3] == 'm' &&
++         name[4] == 'd' && name[5] != '\0';
++}
++
+ // Only the generated named procedure map (e.g. vkGet*ProcAddr) carries this
+ // distinct binding. A direct call cannot be selected by an untyped name.
+ struct DynamicTypedTrampolineBinding : TypedTrampolineBinding {
+@@ -155,17 +164,16 @@ inline void WrapHostFunctionImpl(HostCode func, TypedTrampolineBinding binding,
+ inline void WrapHostFunctionImpl(HostCode func,
+                                  DynamicTypedTrampolineBinding binding,
+                                  const char* name) {
+-  // Named proc-address bindings need their own route: they are not present in
+-  // the primary dlsym table. Use five/six register arguments as before, or
+-  // seven/eight guest register arguments with SysV stack slots. Smaller
+-  // shapes are accelerated only when the primary table proved marshal sharing.
++  // A procedure address may point at a device-specific entry rather than
++  // the load-time symbol. Install the adaptor for the actual returned target.
+   // The return-valued route is deliberately limited to the generated Vulkan
+   // procedure table. It carries a compile-time ABI proof, never a name-only
+   // signature guess. Unlike void tail calls, even one-argument scalar result
+   // marshallers pay an extra call/return and save a ThreadState register.
+   const bool direct_return32 = binding.direct_return32.enabled() &&
+                                name && name[0] == 'v' && name[1] == 'k';
+-  const bool direct_void = binding.direct.enabled() && binding.direct.argc >= 5;
++  const bool direct_void = (binding.direct.enabled() && binding.direct.argc >= 5) ||
++                           IsShortVulkanCommand(name, binding.direct);
+   if (!func || (!direct_return32 && !direct_void)) {
+     WrapHostFunctionImpl(func, binding.func, name);
+     return;

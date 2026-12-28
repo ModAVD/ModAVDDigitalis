@@ -1,3 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-# Instruction encoding, BERBERIS_MODE, full wrong output SHA-256, explanation.
-# A changed wrong value or an unexpected pass is not an allowed failure.
+# insn {"key":"<encoding[-chain]>","mode":"<mode>","case":0,
+#       "input":"<fixed-input SHA256>","diffs":[{"field":"X0","expected":"...","actual":"..."}],
+#       "reason":"independently reproduced wrong field"}
+# A different mismatch or an unexpected pass is never accepted.
+# Compact FP tables: tests/insn/known-fp/<category>--<mode>.json.
+# Rows contain an exact digest of normalized failing inputs and indexed, literal
+# case numbers, actual execution tiers, field names, expected bytes and actual bytes.
+# A changed/fixed/missing mismatch is red; candidate artifacts are not approvals.
+insn-registry insn/known-fp/

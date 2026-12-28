@@ -66,8 +66,16 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 
 ### ARM64 指令对照
 
-PR 的 Checks 在原有构建中一并编出 Linux 测试运行器；它不是组件内容。第一批以同一个静态 ELF 在 ARM 主机和 QEMU 上取得独立答案，在三个 Digitalis 模式逐位核对普通整数寄存器 ADD（32/64 位，LSL #0）。完整状态、未测清单、热编译证明和复现命令见 [测试说明](tests/insn/README.md)。不要用测试产物替换发布组件。
+PR 的 Checks 在原有构建中一并编出 Linux 测试运行器；它不是组件内容。整数指令按六个类别生成批量静态 ELF，在 ARM 主机和 QEMU 上取得独立答案，在三个 Digitalis 模式逐位核对。完整状态、未测清单、热编译证明和复现命令见 [测试说明](tests/insn/README.md)。不要用测试产物替换发布组件。
+
+### ARM64 程序对照测试
+
+Checks 的 programs 作业将同一个 ARM64 静态 ELF 在 ARM 真机和 Digitalis 三种模式运行，逐项核对系统调用的返回值、errno 和结构数据。测试脚本和本地 Linux 复现步骤见 [tests/programs/README.md](tests/programs/README.md)。新增用例须增加观测值与独立期望，并只在三种模式均有值证据时缩减待测清单；未测不算通过。
+
+第 2 批采用命名用例与类别×模式分片（同一套 ARM 原生参考，最多并行 3 个 B 作业）。新增用例在 `expectations.json` 声明覆盖子项、独立退出状态/信号、范围/关系/允许值集合；线程号与轮次随每条原始观测即时写出。详见 [命名用例与分片说明](tests/programs/README.md#named-cases-categories-and-real-processthread-observations-batch-2)。在 Linux 上可按文档给运行和比较命令加 `--category`，缺片会被覆盖守卫拒绝。
 
 ## 安卓转译测试
 
 PR 的 Checks 在一次性 Android 17 x86_64 模拟器上，用同一轮组件的运行器执行静态 ARM64 程序。它核对返回的数值和实际装入的库，不代表系统默认转译、APK 或游戏已通过。运行方法和新增用例见 [Android tests](tests/android/README.md)。
+
+**标量浮点测试。** PR 的 ARM reference、QEMU reference 和三个 Digitalis 模式逐输入核值；执行路径以测试 runner 真实收据为准。类别、单条复跑、边界数据和新增用例的入口见[指令测试指南](tests/insn/README.md)及 `tests/insn/fp.py`。

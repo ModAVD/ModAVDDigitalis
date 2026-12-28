@@ -121,10 +121,10 @@ index d4b2f0e9e6ac10ca6786a828753f5bac088afc6c..9091622043244c322fb4bf0cc6be6a0f
    int num_failed = 0, num_passed = 0;
    for (int i = 0; i < 6000 && !HasFailure(); i++) {
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 8cffb0ebe8b7b759737f6eb69da0377657347729..0dc8b9686aa1372088d53057397d6a7677187e66 100644
+index 7dba377a0caae6110f6f58a21ba58ea7fc99c831..fc806c1ce73371d85067c464090309c36b764949 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-@@ -17127,10 +17127,20 @@ x86_64::MemoryOperand HeavyOptimizerFrontend::RegOffsetAddress(Register base,
+@@ -17168,10 +17168,20 @@ x86_64::MemoryOperand HeavyOptimizerFrontend::RegOffsetAddress(Register base,
          Copy(address.index), static_cast<int8_t>(shift_amount)));
    }
    const bool is_index_32bit = extend_type == 0b010 || extend_type == 0b110;

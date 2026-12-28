@@ -1,8 +1,8 @@
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 97595fbb27b46a2ecfb6c86b6033df1d0af9a730..715cec6a33f94e4e211801ca7dd59e343c4fcbba 100644
+index 616892450e6e81ffa1565a680c5f3bddcd30521f..f45a73b1778dbf7ab31239d94d3b4d6279670ec9 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-@@ -9290,15 +9290,56 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+@@ -9432,15 +9432,56 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
      return;
    }
  
@@ -67,7 +67,7 @@ index 97595fbb27b46a2ecfb6c86b6033df1d0af9a730..715cec6a33f94e4e211801ca7dd59e34
      // Halfword/word forms need PHADDW/PHADDD (SSSE3); byte and .2D are SSE2.
      if ((args.size == 0b01 || args.size == 0b10) && !host_platform::kHasSSSE3) {
        UndefinedReturningVoid();
-@@ -9313,28 +9354,6 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+@@ -9455,28 +9496,6 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
      builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
      builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
      switch (args.size) {
@@ -96,7 +96,7 @@ index 97595fbb27b46a2ecfb6c86b6033df1d0af9a730..715cec6a33f94e4e211801ca7dd59e34
        case 0b01:
          GenRaw<x86_64::PhaddwXRegXReg>(xn.machine_reg(), xm.machine_reg());
          if (!args.q) {
-@@ -9363,12 +9382,8 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+@@ -9505,12 +9524,8 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
      return;
    }
  
@@ -111,7 +111,7 @@ index 97595fbb27b46a2ecfb6c86b6033df1d0af9a730..715cec6a33f94e4e211801ca7dd59e34
    if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSmaxp ||
        args.opcode == Decoder::AdvSimdThreeSameOpcode::kSminp ||
        args.opcode == Decoder::AdvSimdThreeSameOpcode::kUmaxp ||
-@@ -9384,8 +9399,7 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+@@ -9526,8 +9541,7 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
          (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSmaxp ||
           args.opcode == Decoder::AdvSimdThreeSameOpcode::kSminp);
      // Feature gate mirrors lite: PMAXSB/PMINSB/PMAXSD/PMINSD/PMAXUW/PMINUW/
@@ -121,7 +121,7 @@ index 97595fbb27b46a2ecfb6c86b6033df1d0af9a730..715cec6a33f94e4e211801ca7dd59e34
      const bool needs_sse4_1 =
          (is_signed && args.size == 0b00) ||
          (is_signed && args.size == 0b10) ||
-@@ -9395,15 +9409,6 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+@@ -9537,15 +9551,6 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
        UndefinedReturningVoid();
        return;
      }
@@ -137,7 +137,7 @@ index 97595fbb27b46a2ecfb6c86b6033df1d0af9a730..715cec6a33f94e4e211801ca7dd59e34
      auto pmax_pmin = [&](FpRegister dst, FpRegister src) {
        switch (args.size) {
          case 0b00:
-@@ -9447,58 +9452,14 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+@@ -9589,58 +9594,14 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
            break;
        }
      };
@@ -203,10 +203,10 @@ index 97595fbb27b46a2ecfb6c86b6033df1d0af9a730..715cec6a33f94e4e211801ca7dd59e34
      // 0x88 => {d0,d2,d0,d2}; 0xDD => {d1,d3,d1,d3}; PMAX/PMIN yields pair(X)
      // replicated in both halves. Q=1 concatenates the low qwords; Q=0 packs
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index b1a5adb82ce7bde348b8613a4bccaa3666bba29c..f6577a1f98d33a03a6057b1de884e701a42ed03d 100644
+index f4a3a901236e943f7b67d7f9a26cf71c6572557f..97a86196d4d9132ae43e3368760ad24a6459795a 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-@@ -5123,6 +5123,81 @@ constexpr uint32_t AdvSimdThreeSame(
+@@ -5221,6 +5221,81 @@ constexpr uint32_t AdvSimdThreeSame(
           (static_cast<uint32_t>(size) << 22) | (static_cast<uint32_t>(rm) << 16) |
           (static_cast<uint32_t>(opcode) << 11) | (static_cast<uint32_t>(rn) << 5) | rd;
  }

@@ -4,6 +4,19 @@ on:
   schedule:
     - cron: '41 3 * * 2'
   workflow_dispatch:
+    inputs:
+      insn_seed:
+        description: Optional numeric instruction seed
+        required: false
+        type: string
+      signal_stress:
+        description: Run the signal-lock suite 50 times with thread-stack diagnostics
+        type: boolean
+        default: false
+      programs_core_diagnostic:
+        description: Diagnose original piped core handler before the no-core syscall gate
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [main]
@@ -21,13 +34,18 @@ jobs:
       contents: read
     timeout-minutes: 10
     outputs:
+      insn_categories: ${{ steps.insn-categories.outputs.categories }}
       build: ${{ steps.changed.outputs.build }}
+      signal_stress: ${{ steps.changed.outputs.signal_stress }}
     steps:
       - name: Checkout without persistent credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Read the instruction category registry
+        id: insn-categories
+        run: echo "categories=$(python3 -I -B tests/insn/descriptors.py)" >> "$GITHUB_OUTPUT"
       - name: Test the release scripts
         run: python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Check Android coverage baseline rules
@@ -37,18 +55,53 @@ jobs:
         shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          EVENT: ${{ github.event_name }}
+          REQUEST_STRESS: ${{ inputs.signal_stress }}
         run: |
           set -euo pipefail
           build=true
+          stress=false
+          if [[ "$EVENT" == schedule || ( "$EVENT" == workflow_dispatch && "$REQUEST_STRESS" == true ) ]]; then stress=true; fi
           if [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             files=$(git diff --name-only "$BASE...HEAD")
             echo "$files"
+            if [[ "$EVENT" == pull_request ]] && grep -qE '^tests/host/' <<< "$files"; then stress=true; fi
             grep -qE '^(tests/|patches/|upstream\.json$|SHA256SUMS$|scripts/component\.py$|\.github/)' <<< "$files" || build=false
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "signal_stress=$stress" >> "$GITHUB_OUTPUT"
+
+  insn-protocol:
+    needs: scripts
+    if: needs.scripts.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
+          python3 -I -B tests/insn/test-harness.py
+      # Failure here is hard for every vector reference consumer (missing
+      # artifact), but must not prevent unrelated ARM and integer results.
+      - name: Fetch and authenticate the vector reference once (QEMU 11.1.4)
+        id: vector-qemu
+        continue-on-error: true
+        run: |
+          bash tests/insn/qemu-reference.sh "$RUNNER_TEMP/arm-oracle"
+          tar -czf "$RUNNER_TEMP/vector-oracle.tar.gz" -C "$RUNNER_TEMP" arm-oracle
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.vector-qemu.outcome == 'success'
+        continue-on-error: true
+        with:
+          name: vector-qemu-reference
+          path: ${{ runner.temp }}/vector-oracle.tar.gz
+          if-no-files-found: error
 
   component:
-    needs: scripts
+    needs: [scripts, insn-protocol]
     if: needs.scripts.outputs.build == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -63,6 +116,16 @@ jobs:
         uses: ./.github/actions/build-component
         with:
           host-runner: 'true'
+      - name: Pack signal-stress host test and private dependencies
+        if: always() && needs.scripts.outputs.signal_stress == 'true'
+        run: python3 -I -B tests/host/signal_diagnostics.py pack "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP"
+      - name: Upload the signal-stress fixture
+        if: always() && needs.scripts.outputs.signal_stress == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signal-host-tests
+          path: ${{ runner.temp }}/signal-host-tests.tar.gz
+          if-no-files-found: error
       - name: Collect the Linux runner for downstream tests
         run: python3 -I -B tests/insn/pack-runner.py "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP"
       - name: Upload the ARM64 host runner
@@ -85,6 +148,17 @@ jobs:
             ${{ runner.temp }}/android-inventory.txt
             ${{ runner.temp }}/android-unregistered-extras.tsv
           if-no-files-found: error
+      - name: Inventory the patched ARM64 syscall table
+        run: |
+          python3 -I -B tests/programs/check.py inventory \
+            "$DIGITALIS_WORK/aosp/frameworks/libs/binary_translation/kernel_api/arm64/gen_syscall_emulation_arm64_to_x86_64-inl.h" \
+            "$RUNNER_TEMP/programs-inventory.json"
+      - name: Upload the syscall inventory
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-inventory
+          path: ${{ runner.temp }}/programs-inventory.json
+          if-no-files-found: error
       - name: Upload the component
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -93,40 +167,70 @@ jobs:
           if-no-files-found: error
 
   insn-reference:
-    needs: component
+    name: ARM reference (${{ matrix.category }})
+    needs: [scripts, component]
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false, fetch-depth: 0}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: arm64-host-runner, path: artifacts}
-      - name: Build and execute the integer probes on AArch64
+      - name: Make batched probes and obtain native records
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BEFORE: ${{ github.event.before }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
           EVENT: ${{ github.event_name }}
+          REQUESTED_SEED: ${{ inputs.insn_seed }}
+          CATEGORY: ${{ matrix.category }}
         run: |
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           seed=54017
-          if [[ "$EVENT" = schedule ]]; then seed=$(date -u +%s); fi
-          echo "ARM64 instruction seed: $seed"
-          if [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] && git cat-file -e "$BASE:tests/insn/not-yet-tested.txt" 2>/dev/null; then
-            git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
+          flags=()
+          if [[ "$EVENT" = schedule ]]; then seed=$(date -u +%s); flags+=(--weekly); fi
+          if [[ "$EVENT" = workflow_dispatch && -n "$REQUESTED_SEED" ]]; then
+            [[ "$REQUESTED_SEED" =~ ^[0-9]{1,16}$ ]] || exit 2
+            seed="$REQUESTED_SEED"
           fi
-          python3 -I -B tests/insn/oracle.py build --output reference --seed "$seed" --base-list "$RUNNER_TEMP/base.txt" \
-            --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt
-          python3 -I -B tests/insn/oracle.py reference --output reference
-          tar -czf reference.tar.gz reference
+          echo "ARM64 seed: $seed"
+          # A PR checkout is GitHub's merge commit: its first parent is the main it
+          # would really merge into. The event's base.sha stays at the main the PR
+          # was opened on, which may not have this list yet.
+          BASE="$BEFORE"
+          if [[ "$EVENT" = pull_request ]]; then
+            test "$(git rev-parse --verify 'HEAD^2')" = "$PR_HEAD"
+            BASE=$(git rev-parse --verify 'HEAD^1')
+          fi
+          if [[ "$EVENT" = pull_request || "$EVENT" = push ]]; then
+            [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] || exit 2
+            echo "Baseline commit: $BASE"
+            git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
+          else
+            cp tests/insn/not-yet-tested.txt "$RUNNER_TEMP/base.txt"
+          fi
+          python3 -I -B tests/insn/oracle.py --category "$CATEGORY" --output reference --seed "$seed" --base-list "$RUNNER_TEMP/base.txt" \
+            --inventory arm64-host-runner/inventory --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt "${flags[@]}"
+          python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
+            --mode native --results reference/native.json
+      - run: tar -czf reference.tar.gz reference
+        if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
-          name: insn-reference
+          name: insn-native-${{ matrix.category }}
           path: reference.tar.gz
           if-no-files-found: error
 
-  insn:
-    name: Integer ADD comparison (${{ matrix.mode }})
-    needs: [component, insn-reference]
+  insn-qemu:
+    name: QEMU reference (${{ matrix.category }})
+    needs: [scripts, component, insn-reference]
+    if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: {contents: read}
@@ -134,6 +238,58 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
+        category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: arm64-host-runner, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: insn-native-${{ matrix.category }}
+          path: artifacts
+      - name: Download the pinned vector reference
+        if: startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vector-qemu-reference
+          path: ${{ runner.temp }}
+      - name: Verify the exact QEMU used for this vector shard
+        if: startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
+        run: |
+          tar -xzf "$RUNNER_TEMP/vector-oracle.tar.gz" -C "$RUNNER_TEMP"
+          (cd "$RUNNER_TEMP/arm-oracle" && sha256sum --strict -c SHA256SUMS)
+          "$RUNNER_TEMP/arm-oracle/qemu-aarch64" --version
+          echo "$RUNNER_TEMP/arm-oracle" >> "$GITHUB_PATH"
+      - name: Cross-check once for all translation modes
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+          tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
+          tar xzf artifacts/reference.tar.gz
+          python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
+            --mode qemu --results reference/qemu.json
+      - run: tar -czf answers.tar.gz reference
+        if: always()
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: insn-answers-${{ matrix.category }}
+          path: answers.tar.gz
+          if-no-files-found: error
+
+  insn:
+    name: Instruction (${{ matrix.category }}, ${{ matrix.mode }})
+    needs: [scripts, component, insn-reference, insn-qemu]
+    if: always() && needs.component.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
         mode: [interpret-only, lite-translate-or-interpret, two-gear]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,69 +297,123 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: arm64-host-runner, path: artifacts}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: {name: insn-reference, path: artifacts}
-      - name: Compare one ELF per word on native ARM, QEMU and Digitalis
+        with:
+          name: insn-answers-${{ matrix.category }}
+          path: artifacts
+      - name: Compare independent answers across one mode
         env:
           MODE: ${{ matrix.mode }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user
           tar xzf artifacts/arm64-host-runner.tar.gz
-          tar xzf artifacts/reference.tar.gz
+          tar xzf artifacts/answers.tar.gz
           (cd arm64-host-runner && sha256sum --quiet -c SHA256SUMS)
-          if [[ "$MODE" = two-gear ]]; then
-            # Runtime profiler's fixed path on this disposable hosted Linux VM.
+          if [[ "$MODE" != interpret-only ]]; then
             sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0700 /data/local/tmp
           fi
           python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
-            --mode "$MODE" --results "$MODE.json"
-      - name: Demonstrate that one wrong integer result makes the checker exit nonzero
+            --inventory arm64-host-runner/inventory --mode "$MODE" --results "$MODE.json"
+      - name: Demonstrate wrong values are rejected
         if: matrix.mode == 'interpret-only'
         run: |
+          key=$(python3 -c 'import json; rows=json.load(open("interpret-only.json"))["rows"]; print(next(k for k in sorted(rows) if rows[k]["status"] == "passed"))')
           if python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
-              --mode interpret-only --results unused.json --corrupt-expected 2> negative-control.log; then
-            echo "Integer negative control did not fail"; exit 1
+              --inventory arm64-host-runner/inventory --mode interpret-only --results unused.json \
+              --only "$key" --negative wrong-value 2> negative.log; then
+            exit 1
           fi
-          grep -F 'deliberately flipped X0:' negative-control.log
+          grep -F 'negative control: wrong X0 rejected' negative.log
+      - name: Demonstrate missing heavy evidence is rejected
+        if: matrix.category == 'add-sub' && matrix.mode == 'two-gear'
+        run: |
+          if python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
+              --inventory arm64-host-runner/inventory --mode two-gear --results unused.json \
+              --only 0b000000 --negative no-heavy 2> negative.log; then
+            exit 1
+          fi
+          grep -F 'negative control: absent heavy rejected' negative.log
+      - name: Demonstrate a missing backlog entry fails
+        if: matrix.category == 'add-sub' && matrix.mode == 'interpret-only'
+        run: python3 -I -B tests/insn/negative-inventory.py arm64-host-runner/inventory/arm64_decoder_encodings.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: insn-results-${{ matrix.mode }}
-          path: ${{ matrix.mode }}.json
+          name: insn-results-${{ matrix.category }}-${{ matrix.mode }}
+          path: |
+            ${{ matrix.mode }}.json
+            ${{ matrix.category }}--${{ matrix.mode }}.json
           if-no-files-found: error
 
   insn-summary:
-    needs: [component, insn-reference, insn]
-    if: always() && needs.component.result != 'skipped'
+    needs: [scripts, component, insn-reference, insn-qemu, insn]
+    if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: {name: insn-reference}
+        with: {name: arm64-host-runner, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: insn-answers-*
+          path: answers
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: insn-results-*
-          path: results
-          merge-multiple: true
-      - run: |
-          tar xzf reference.tar.gz reference/manifest.json
-          python3 -I -B tests/insn/summary.py reference results
+          path: shards
+      - name: Summarize even if an individual mode failed
+        run: |
+          tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
+          while IFS= read -r cat; do
+            mkdir -p "refs/$cat" "results/$cat"
+            tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/manifest.json
+            for mode in interpret-only lite-translate-or-interpret two-gear; do
+              f="shards/insn-results-$cat-$mode/$mode.json"
+              if [[ -f "$f" ]]; then cp "$f" "results/$cat/$mode.json"; fi
+            done
+          done < <(python3 -I -B tests/insn/descriptors.py | jq -r '.[]')
+          python3 -I -B tests/insn/summary.py refs results arm64-host-runner/inventory
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: insn-coverage
           path: |
             coverage.md
+            pending.tsv
+            deferred.tsv
+            native-defined-guest-undefined.tsv
+            decoder-defined-guest-undefined.tsv
+            errors.json
             tests/insn/not-yet-tested.txt
-            results/*.json
+            results/
           if-no-files-found: error
 
+  android-app-build:
+    name: Android / build ARM64 fixture APK
+    needs: scripts
+    if: needs.scripts.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          mkdir -p "$RUNNER_TEMP/android-apk"
+          bash tests/android/app/build.sh "$RUNNER_TEMP/android-apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-app-apk
+          path: ${{ runner.temp }}/android-apk/
+          if-no-files-found: error
+
+
   android-smoke:
-    name: ${{ matrix.image == 'fixed' && 'Android / API 37 boot and ARM64 value' || 'Android / API 37 boot and ARM64 value (latest)' }}
-    needs: component
+    name: Android / API 37 (${{ matrix.image }} / ${{ matrix.shard }})
+    needs: [component, android-app-build]
+    if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -213,10 +423,49 @@ jobs:
       max-parallel: 2
       matrix:
         image: ${{ fromJSON(github.event_name == 'schedule' && '["fixed","latest"]' || '["fixed"]') }}
+        shard: [boot, app]
     env:
       ANDROID_IMAGE_MODE: ${{ matrix.image }}
+      ANDROID_SHARD: ${{ matrix.shard }}
       ANDROID_SERIAL: emulator-5560
-      BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: modavd-digitalis
+          path: ${{ runner.temp }}/component
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.shard == 'app'
+        with:
+          name: android-app-apk
+          path: ${{ runner.temp }}/android-apk
+      - name: Boot the official emulator and collect this shard's values
+        run: bash tests/android/ci.sh
+      - name: Archive the exact guest results and diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-${{ matrix.image }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/android-result/
+          if-no-files-found: warn
+
+  android-summary:
+    name: Android coverage (${{ matrix.image }})
+    needs: [component, android-smoke]
+    if: always() && needs.component.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        image: ${{ fromJSON(github.event_name == 'schedule' && '["fixed","latest"]' || '["fixed"]') }}
+    env:
+      ANDROID_IMAGE_MODE: ${{ matrix.image }}
+      EVENT_BEFORE: ${{ github.event.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -224,33 +473,512 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: modavd-digitalis
-          path: ${{ runner.temp }}/component
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
           name: android-inventory
           path: ${{ runner.temp }}/inventory
-      - name: Boot the official emulator and check the guest output
-        run: bash tests/android/ci.sh
-      - name: Summarize every Android result, including missing and failed cases
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: android-${{ matrix.image }}-*
+          path: ${{ runner.temp }}/android-receipts
+      - name: Compare all shard values and retain failed or missing entries
         if: always()
         shell: bash
         run: |
-          out="$RUNNER_TEMP/android-result"
+          set -euo pipefail
+          out="$RUNNER_TEMP/android-summary"
           mkdir -p "$out"
-          # Boot/guest failure should leave a coverage table, not a skipped step.
+          base=""
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) git rev-parse --verify HEAD^2 >/dev/null; base=$(git rev-parse HEAD^1) ;;
+            push) base="$EVENT_BEFORE" ;;
+          esac
+          printf '%s' "$base" >"$out/base.txt"
           set +e
           python3 -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" \
-            --receipt "$out/receipt.json" --base "${BASE:-}" --table "$out/coverage.tsv" \
-            2>&1 | tee "$out/coverage.txt"
+            --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE" \
+            --base "$base" --table "$out/coverage.tsv" 2>&1 | tee "$out/coverage.txt"
           rc=${PIPESTATUS[0]}
           cat "$out/coverage.txt" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
-
-      - name: Archive the exact guest results and diagnostics
+      - name: Prove each measured result is rejected if corrupted
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/android-summary"
+          base=$(cat "$out/base.txt")
+          while read -r entry; do
+            log="$out/negative-${entry//:/_}.txt"
+            set +e
+            python3 -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" \
+              --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE" \
+              --base "$base" --corrupt-entry "$entry" >"$log" 2>&1
+            rc=$?
+            set -e
+            test "$rc" = 1
+            grep -Fx "Value mismatch: $entry" "$log"
+          done < tests/android/checked.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.image == 'fixed' && 'android-boot-value' || 'android-boot-latest' }}
-          path: ${{ runner.temp }}/android-result/
+          name: android-coverage-${{ matrix.image }}
+          path: ${{ runner.temp }}/android-summary/
+          if-no-files-found: error
+
+  signal-stress:
+    needs: [scripts, component]
+    if: always() && needs.scripts.outputs.signal_stress == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        shard: [0, 1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: signal-host-tests}
+      - name: Install debugger on the hosted runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdb
+      - name: Run 10 of 50 signal-lock iterations
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          tar xzf signal-host-tests.tar.gz
+          (cd signal-host && sha256sum --quiet -c SHA256SUMS)
+          python3 -I -B tests/host/signal_diagnostics.py stress signal-host reports \
+            --repeat 50 --shards 5 --shard "$SHARD"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: signal-stress-${{ matrix.shard }}
+          path: reports/
+          if-no-files-found: warn
+
+  signal-stress-summary:
+    needs: [scripts, signal-stress]
+    if: always() && needs.scripts.outputs.signal_stress == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {pattern: 'signal-stress-*', path: reports}
+        continue-on-error: true
+      - name: Verify all 50 iterations per testcase and report failures
+        run: |
+          status=0
+          python3 -I -B tests/host/signal_diagnostics.py summarize reports signal-summary.json || status=$?
+          if [[ -f signal-summary.json ]]; then
+            echo '## Signal-lock stress results' >> "$GITHUB_STEP_SUMMARY"
+            cat signal-summary.json >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: signal-stress-results
+          path: signal-summary.json
+          if-no-files-found: warn
+
+  programs-reference:
+    needs: component
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs-inventory, path: artifacts}
+      - name: Build once and collect all native syscall family results
+        run: |
+          set -euo pipefail
+          mkdir -p reference/work
+          gcc -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector \
+            -fno-pie -no-pie -static -nostdlib -Wl,-e,_start \
+            tests/programs/syscalls.c tests/programs/start.S -o reference/probe
+          readelf -lW reference/probe
+          python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/probe reference/work reference/native --mode native
+          native_status=0
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native reference/native --mode native \
+            --result reference/native-report.json || native_status=$?
+          echo "$native_status" > reference/native-check-exit.txt
+          if [[ "$native_status" != 0 ]]; then
+            echo "Native reference contains failures; downstream value and coverage gates will adjudicate them."
+          fi
+          (cd reference && sha256sum probe native/* native-report.json native-check-exit.txt > SHA256SUMS)
+          tar -czf programs-reference.tar.gz reference
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-reference
+          path: programs-reference.tar.gz
+          if-no-files-found: error
+
+  programs:
+    name: ARM64 ${{ matrix.category }} value comparison (${{ matrix.mode }})
+    needs: [component, programs-reference]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        mode: [interpret-only, lite-translate-or-interpret, two-gear]
+        category: [syscalls, signals, threads-process-memory-order]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: arm64-host-runner, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs-inventory, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs-reference, path: artifacts}
+      - name: Compare all independent named cases in this category
+        id: compare_programs
+        env:
+          MODE: ${{ matrix.mode }}
+          CATEGORY: ${{ matrix.category }}
+          CORE_DIAGNOSTIC: ${{ inputs.programs_core_diagnostic || false }}
+        run: |
+          set -euo pipefail
+          tar xzf artifacts/arm64-host-runner.tar.gz
+          tar xzf artifacts/programs-reference.tar.gz
+          (cd arm64-host-runner && sha256sum --quiet -c SHA256SUMS)
+          (cd reference && sha256sum --quiet -c SHA256SUMS)
+          # Disposable hosted runner only: establish original handler behavior,
+          # then use a non-piped kernel pattern and RLIMIT_CORE=0 for the gates.
+          cat /proc/sys/kernel/core_pattern | tee core-pattern-before.txt
+          if [[ "$MODE" == interpret-only && "$CATEGORY" == syscalls && "$CORE_DIAGNOSTIC" == true ]]; then
+            python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/probe reference/work core-original \
+              --mode "$MODE" --runner tests/insn/run-guest.sh --root arm64-host-runner \
+              --category "$CATEGORY" --diagnose-core
+          fi
+          sudo sysctl -w kernel.core_pattern=core
+          cat /proc/sys/kernel/core_pattern
+          ulimit -c 0
+          if [[ "$MODE" == two-gear ]]; then
+            sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0700 /data/local/tmp
+          fi
+          python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/probe reference/work actual \
+            --mode "$MODE" --runner tests/insn/run-guest.sh --root arm64-host-runner --category "$CATEGORY"
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native actual \
+            --mode "$MODE" --category "$CATEGORY" --result result.json
+      - name: Negative control flips only the interpret-only result
+        if: ${{ always() && matrix.mode == 'interpret-only' && matrix.category == 'syscalls' && steps.compare_programs.outcome != 'skipped' }}
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          failure=0
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native actual \
+            --mode "$MODE" --category syscalls --mutate > mutation.log 2>&1 || failure=$?
+          cat mutation.log
+          test "$failure" = 1
+          grep -Fx 'MISMATCH interpret-only openat/1: expected 1, actual 0' mutation.log
+          for label in monotonic-clock/clock_gettime/4/t0/r0 allowed-cpu/getcpu/2/t0/r0; do
+            log="predicate-negative-${label%%/*}.log"
+            failure=0
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category syscalls --mutate-label "$label" --mutate-value=-1 \
+              > "$log" 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -F "MISMATCH interpret-only $label:" "$log" | grep -F 'actual -1'
+          done
+          echo 1 > mutation-status.txt
+          echo "Negative control: the same comparison gate exits 1 for an incorrect interpret-only observed value."
+      - name: Reject changed known values, an unexpected pass and an unattested hang
+        if: ${{ always() && matrix.mode == 'interpret-only' && matrix.category == 'syscalls' && steps.compare_programs.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          cp -a actual actual-known-negative
+          python3 -I -B - <<'PY'
+          from pathlib import Path
+          import struct
+
+          root = Path('actual-known-negative')
+          def change_record(file, nr, case, actual, replacement):
+              path = root / file
+              raw = bytearray(path.read_bytes())
+              matches = [i for i, row in enumerate(struct.iter_unpack('<IIqII', raw))
+                         if row == (nr, case, actual, 0, 0)]
+              assert len(matches) == 1, (file, nr, case)
+              struct.pack_into('<q', raw, 24 * matches[0] + 8, replacement)
+              path.write_bytes(raw)
+
+          change_record('pipe2-1.bin', 59, 10, -22, 0)    # unexpected pass
+          change_record('fcntl-3.bin', 25, 60, -38, -22) # different wrong errno
+          for file, before, after in (
+              ('fstat-2.err', 'fault_addr=0x1,', 'fault_addr=0x2,'),
+              ('openat-2.err', 'Guest signal 11', 'Missing guest signal evidence 11'),
+          ):
+              path = root / file
+              raw = path.read_text()
+              assert raw.count(before) == 1, file
+              path.write_text(raw.replace(before, after))
+          PY
+          failure=0
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native actual-known-negative \
+            --mode interpret-only --category syscalls > known-negative.log 2>&1 || failure=$?
+          cat known-negative.log
+          test "$failure" = 1
+          grep -Fx 'MISMATCH interpret-only pipe2/10: known failure unexpectedly passed' known-negative.log
+          grep -Fx 'MISMATCH interpret-only fcntl/60: expected 0, actual -22' known-negative.log
+          grep -Fx 'MISMATCH interpret-only fstat/90: expected -14, actual guest-signal:11@0x2/exit:-11' known-negative.log
+          grep -Fx 'MISMATCH interpret-only openat/90: expected -14, actual exit:-11' known-negative.log
+      - name: Prove one failed guest process does not stop the remaining families
+        if: ${{ always() && matrix.mode == 'interpret-only' && matrix.category == 'syscalls' && steps.compare_programs.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/probe reference/work actual-negative \
+            --mode interpret-only --runner tests/insn/run-guest.sh --root arm64-host-runner \
+            --category syscalls --simulate-failure-group fstat
+          failure=0
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native actual-negative \
+            --mode interpret-only --category syscalls --result isolated-negative.json > isolated-negative.log 2>&1 || failure=$?
+          cat isolated-negative.log
+          test "$failure" = 1
+          grep -Fx 'MISMATCH interpret-only fstat: exit expected 37 actual 116' isolated-negative.log
+          python3 -I -B tests/programs/check.py isolation result.json isolated-negative.json fstat
+      - name: Negative control for the signal and thread/process case categories
+        if: ${{ always() && matrix.mode == 'interpret-only' && matrix.category != 'syscalls' && steps.compare_programs.outcome != 'skipped' }}
+        env:
+          CATEGORY: ${{ matrix.category }}
+        run: |
+          set -euo pipefail
+          failure=0
+          if [[ "$CATEGORY" == signals ]]; then
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category "$CATEGORY" --mutate-exit self-signal \
+              > predicate-negative.log 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -F 'MISMATCH interpret-only self-signal: exit expected -15 actual ' predicate-negative.log
+          elif [[ "$CATEGORY" == threads-process-memory-order ]]; then
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category "$CATEGORY" \
+              --mutate-label clone-tid-lifecycle/clone/2/t0/r0 --mutate-value=-1 \
+              > predicate-negative.log 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -F 'MISMATCH interpret-only clone-tid-lifecycle/clone/2/t0/r0:' predicate-negative.log | grep -F 'actual -1'
+            failure=0
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category "$CATEGORY" --mutate-exit exec-host-fixture \
+              > exit-negative.log 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -Fx 'MISMATCH interpret-only exec-host-fixture: exit expected 52 actual 53' exit-negative.log
+          else
+            echo "Missing category-specific negative control: $CATEGORY" >&2
+            exit 1
+          fi
+          echo 1 > mutation-status.txt
+      - name: Restore the hosted runner core handler
+        if: always()
+        run: |
+          if [[ -f core-pattern-before.txt ]]; then
+            sudo sysctl -w "kernel.core_pattern=$(cat core-pattern-before.txt)"
+            echo "core_pattern after restore: $(cat /proc/sys/kernel/core_pattern)"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: programs-evidence-${{ matrix.mode }}-${{ matrix.category }}
+          path: |
+            reference/native/
+            actual/
+            actual-negative/
+            core-original/
+            core-pattern-before.txt
+            isolated-negative.json
+            isolated-negative.log
+            mutation.log
+            known-negative.log
+            predicate-negative*.log
+            exit-negative.log
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: programs-report-${{ matrix.mode }}-${{ matrix.category }}
+          path: |
+            result.json
+            mutation.log
+            mutation-status.txt
+            predicate-negative*.log
+            exit-negative.log
+          if-no-files-found: warn
+
+  programs-coverage:
+    needs: [component, programs-reference, programs]
+    if: ${{ always() && needs.component.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: programs-inventory, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {pattern: 'programs-report-*', path: reports}
+        continue-on-error: true # The summary itself fails on missing reports, but must still write the table.
+      - name: Check that every syscall and program feature is accounted for
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # A PR checkout is GitHub's merge commit: its first parent is the main
+          # it would really merge into, while the event's base.sha can be older.
+          # Scheduled and manual runs have no event base; compare them with main.
+          case "$EVENT" in
+            pull_request)
+              test "$(git rev-parse --verify 'HEAD^2')" = "$PR_HEAD"
+              BASE=$(git rev-parse --verify 'HEAD^1') ;;
+            push) BASE=$BEFORE ;;
+            *) BASE=$(git rev-parse --verify 'origin/main^{commit}') ;;
+          esac
+          echo "Baseline commit: $BASE"
+          # There is no fallback: a base without any of these lists fails here.
+          git show "$BASE:tests/programs/not-yet-tested.txt" > previous-pending.txt
+          git show "$BASE:tests/programs/features.txt" > previous-features.txt
+          git show "$BASE:tests/programs/syscall-subitems.json" > previous-catalog.json
+          git show "$BASE:tests/programs/expectations.json" > previous-expectations.json
+          rc=0
+          python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
+            artifacts/programs-inventory.json tests/programs/features.txt \
+            tests/programs/not-yet-tested.txt reports programs-coverage.md \
+            --previous previous-pending.txt --previous-features previous-features.txt \
+            --previous-catalog previous-catalog.json \
+            --previous-expectations previous-expectations.json \
+            --observation-changes tests/programs/observation-changes.json || rc=$?
+          if [[ -f programs-coverage.md ]]; then
+            cat programs-coverage.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+      - name: Prove a removed or changed reviewed observation fails
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import copy
+          import json
+          from pathlib import Path
+
+          spec = json.loads(Path('tests/programs/expectations.json').read_text())
+
+          def find(doc, case):
+              rows = [r for r in doc['records'] if r['group'] == 'read' and r['case'] == case]
+              assert len(rows) == 1, case
+              return rows[0]
+
+          # read/6 disappears, but read/5 claims its subitem: coverage alone still looks complete.
+          moved = copy.deepcopy(spec)
+          gone = find(moved, 6)
+          moved['records'].remove(gone)
+          find(moved, 5)['covers'] += gone['covers']
+          Path('moved-observation.json').write_text(json.dumps(moved))
+          renumbered = copy.deepcopy(spec)
+          find(renumbered, 6)['nr'] = 64
+          Path('renumbered-observation.json').write_text(json.dumps(renumbered))
+          PY
+          for kind in moved renumbered; do
+            failure=0
+            python3 -I -B tests/programs/check.py observations previous-expectations.json \
+              "$kind-observation.json" tests/programs/observation-changes.json \
+              > "$kind-observation.log" 2>&1 || failure=$?
+            cat "$kind-observation.log"
+            test "$failure" = 1
+            grep -Fx 'MISMATCH Baseline observation removed: read/read/6/t0/r0 (nr=63)' "$kind-observation.log"
+          done
+          grep -Fx 'MISMATCH Baseline observation changed: read/read/5/t0/r0 (nr=63)' moved-observation.log
+      - name: Prove removal of a reviewed feature fails the coverage gate
+        run: |
+          set -euo pipefail
+          grep -v '^litmus/CoRR/dmb$' tests/programs/features.txt > missing-feature.txt
+          failure=0
+          python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
+            artifacts/programs-inventory.json missing-feature.txt \
+            tests/programs/not-yet-tested.txt reports missing-feature-coverage.md \
+            --previous-features previous-features.txt > missing-feature.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F "features.txt removed entries: ['litmus/CoRR/dmb']" missing-feature-coverage.md
+      - name: Prove a measured subitem cannot return to pending and a retired name cannot return
+        run: |
+          set -euo pipefail
+          cp tests/programs/not-yet-tested.txt retracted-pending.txt
+          echo syscall/fcntl/F_SETLK-disjoint-return >> retracted-pending.txt
+          echo syscall/fcntl/F_SETLK-disjoint >> retracted-pending.txt
+          failure=0
+          python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
+            artifacts/programs-inventory.json tests/programs/features.txt \
+            retracted-pending.txt reports retracted-coverage.md \
+            --previous previous-pending.txt --previous-catalog previous-catalog.json \
+            --previous-expectations previous-expectations.json \
+            --observation-changes tests/programs/observation-changes.json \
+            > retracted-coverage.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F "Previously measured subitems returned to pending: ['syscall/fcntl/F_SETLK-disjoint-return']" retracted-coverage.md
+          grep -F "Retired subitem names must not be used again: ['syscall/fcntl/F_SETLK-disjoint']" retracted-coverage.md
+      - name: Prove a missing syscall family fails without discarding other results
+        run: |
+          set -euo pipefail
+          failure=0
+          python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
+            artifacts/programs-inventory.json tests/programs/features.txt \
+            tests/programs/not-yet-tested.txt reports partial-coverage.md \
+            --simulate-missing-group fstat > partial-coverage.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F '| syscall/fstat/field-dev | value checked | not run |' partial-coverage.md
+          grep -Fx '| syscall/openat/descriptor-allocated | value checked | value checked | value checked | value checked |' partial-coverage.md
+          echo "Negative control: missing fstat failed the gate and retained other observed results."
+      - name: Prove a missing category shard fails while retaining other categories
+        run: |
+          set -euo pipefail
+          failure=0
+          python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
+            artifacts/programs-inventory.json tests/programs/features.txt \
+            tests/programs/not-yet-tested.txt reports missing-category-coverage.md \
+            --simulate-missing-shard signals > missing-category.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F 'missing category report interpret-only/signals' missing-category-coverage.md
+          grep -Fx '| syscall/openat/descriptor-allocated | value checked | value checked | value checked | value checked |' missing-category-coverage.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: programs-coverage
+          path: |
+            programs-coverage.md
+            partial-coverage.md
+            partial-coverage.log
+            missing-feature-coverage.md
+            missing-feature.log
+            retracted-coverage.md
+            retracted-coverage.log
+            moved-observation.log
+            renumbered-observation.log
+            missing-category-coverage.md
+            missing-category.log
           if-no-files-found: warn

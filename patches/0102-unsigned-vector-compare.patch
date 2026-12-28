@@ -1,8 +1,8 @@
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 715cec6a33f94e4e211801ca7dd59e343c4fcbba..8cffb0ebe8b7b759737f6eb69da0377657347729 100644
+index f45a73b1778dbf7ab31239d94d3b4d6279670ec9..7dba377a0caae6110f6f58a21ba58ea7fc99c831 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-@@ -7651,14 +7651,7 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+@@ -7793,14 +7793,7 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
      return;
    }
  
@@ -18,7 +18,7 @@ index 715cec6a33f94e4e211801ca7dd59e343c4fcbba..8cffb0ebe8b7b759737f6eb69da03776
    if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmge ||
        args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmhi ||
        args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmhs) {
-@@ -7669,27 +7662,44 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+@@ -7811,27 +7804,44 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
      const bool is_unsigned =
          (args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmhi) ||
          (args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmhs);
@@ -78,10 +78,10 @@ index 715cec6a33f94e4e211801ca7dd59e343c4fcbba..8cffb0ebe8b7b759737f6eb69da03776
            GenRaw<x86_64::PcmpeqdXRegXReg>(sign.machine_reg(), sign.machine_reg());
            GenRaw<x86_64::PsllwXRegImm>(sign.machine_reg(), int8_t{15});
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index f6577a1f98d33a03a6057b1de884e701a42ed03d..4ebd1590f6eb97478f7fb379241fd473e51bb733 100644
+index 97a86196d4d9132ae43e3368760ad24a6459795a..fd244cc8c6c037f58f116fd99f27fe39cd68bda0 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-@@ -17662,7 +17662,42 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CmgeVec4S) {
+@@ -17948,7 +17948,42 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CmgeVec4S) {
    EXPECT_EQ(VUpperHi64(&state_, 0), 0xFFFFFFFFFFFFFFFFULL);  // 2>=2 T, 7>=-1 T
  }
  
@@ -125,7 +125,7 @@ index f6577a1f98d33a03a6057b1de884e701a42ed03d..4ebd1590f6eb97478f7fb379241fd473
  TEST_F(Arm64HeavyOptimizerFrontendTest, CmhiVec16B) {
    static const uint32_t code[] = {CmhiVec(0b00, /*q=*/true, 0, 1, 2)};
    SetV128(&state_, 1, 0x55AA000110FF8000ULL, 0x0000000000000000ULL);
-@@ -17676,8 +17711,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CmhiVec16B) {
+@@ -17962,8 +17997,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CmhiVec16B) {
    EXPECT_EQ(VUpperHi64(&state_, 0), 0x0000000000000000ULL);  // 0 >u 0 all false
  }
  
@@ -135,7 +135,7 @@ index f6577a1f98d33a03a6057b1de884e701a42ed03d..4ebd1590f6eb97478f7fb379241fd473
  TEST_F(Arm64HeavyOptimizerFrontendTest, CmhiVec4S) {
    static const uint32_t code[] = {CmhiVec(0b10, /*q=*/true, 0, 1, 2)};
    SetV128(&state_, 1, 0x8000000000000005ULL, 0x00000000FFFFFFFFULL);  // [5,2^31,-1,0]
-@@ -17691,7 +17725,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CmhiVec4S) {
+@@ -17977,7 +18011,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CmhiVec4S) {
    EXPECT_EQ(VUpperHi64(&state_, 0), 0x0000000000000000ULL);  // 0xFFFFFFFF>0xFFFFFFFF F, 0>1 F
  }
  
