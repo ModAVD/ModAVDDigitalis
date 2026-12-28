@@ -251,6 +251,14 @@ def build(args):
     manifest={"category":args.category,"seed":args.seed,"weekly":args.weekly,
               "corpus":len(rows),"pending":len(pending),"corpus_tested":len(original),
               "corpus_sha256":hashlib.sha256(args.corpus.read_bytes()).hexdigest(),"chunks":[]}
+    # Independent static guest capability probe. It is built in the existing
+    # ARM reference job, never on a developer workstation.
+    caps=args.output/"guest-caps"
+    cap_obj=args.output/"guest-caps.o"
+    subprocess.run(["as","-o",cap_obj,HERE/"guest-caps.S"],check=True)
+    subprocess.run(["ld","-static","-o",caps,cap_obj],check=True)
+    cap_obj.unlink()
+    manifest["caps_elf"]=caps.name
     for lo in range(0,len(entries),128):
         chunk=entries[lo:lo+128]; elf=args.output/f"probe-{lo//128:03d}"
         src=elf.with_suffix(".S"); obj=elf.with_suffix(".o")

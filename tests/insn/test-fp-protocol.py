@@ -131,3 +131,36 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             assert w.stop()==sigill_protocol.EXIT
 
+
+# Exercise output type, lane provenance and independent guest HWCAP parsing.
+import severity, guest_caps
+w=bytes.fromhex
+assert severity.lane_kind(w("017e"),w("027e"),[(0,2)])=="nan"
+assert severity.lane_kind(w("017e"),w("027e"),[])=="value"
+assert severity.lane_kind(w("017e0000"),w("027e0080"),[(0,2)])=="value"
+assert severity.lane_kind(w("c17f"),w("c27f"),[(0,2,"bf16")])=="nan"
+def scalar(asm): return fp.severity_lanes({"asm":asm})
+assert scalar("fmov h0, w1")==scalar("fcmeq s3, s0, s2")==scalar("fcvtzs s0, s1")=={}
+assert scalar("fmaxnm h0, h1, h2")=={"V0":[(0,2)]}
+assert scalar("bfcvt h0, s1")=={"V0":[(0,2,"bf16")]}
+chain={"key":"probe-consumer","asm":"fmax s0,s1,s2","chain":["eor v24.16b,v0.16b,v25.16b"]}
+def write(block,name,x):
+    off,n=oracle.LAYOUT.offset[name]
+    block[off:off+n]=x.to_bytes(n,"little")
+b=bytearray(oracle.RECORD); e=b.copy(); a=b.copy()
+for r,raw in ((e,0x7fc00001),(a,0x7fc00002)):
+    write(r,"V0",raw); write(r,"V24",raw)
+cl=lambda:severity.classify(fp,chain,b,e,a,oracle.LAYOUT)
+assert cl()["kind"]=="nan" and cl()["derived"]==["V24"]
+write(a,"V24",7)
+assert cl()["kind"]=="value"
+caps=guest_caps.parse(guest_caps.HEAD.pack(b"INSNCAP1",3,1|(1<<9),0,0,0)+b"flags: sse2\n")
+assert caps["features"] is None
+claim=guest_caps.claim(caps,{"word":"9ef5002d","asm":".inst 0x9ef5002d"})
+assert claim["auxv"]=="no" and claim["cpuinfo"]=="unknown"
+for enc,vname,vbits,x in (("1e624020","V1",64,0x47f0000000000000),
+                          ("1e27c020","V1",32,0xbfc00000)):
+    data=sample(enc)
+    modes={val(b,"FPCR") for b in data if val(b,vname,vbits//8)==x}
+    if enc=="1e624020": assert 0 in modes
+    else: assert {r<<22 for r in range(4)}<=modes

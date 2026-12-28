@@ -73,18 +73,35 @@ class Registry:
         self.rows[key]=(digest,self.intern("patterns",compact))
         return "known-failure" if previous==(digest,groups) else "failed"
 
+    def changes(self,key,wrong,paths,boundary):
+        """Audit rather than bless regenerated manifests. Preserve exact per-case classes."""
+        old=self.reviewed_cases(key)
+        new={w["case"]:(paths[w["case"]],tuple(sorted((d["field"],d["expected"],d["actual"])
+                                         for d in w["diffs"]))) for w in wrong}
+        added=new.keys()-old.keys()
+        return {name:runs(sorted(cases)) for name,cases in (
+            ("new-input errors",[i for i in added if i>=boundary]),
+            ("new errors on old inputs",[i for i in added if i<boundary]),
+            ("old errors gone",old.keys()-new.keys()),
+            ("changed tier or bytes",[i for i in new.keys() & old.keys() if new[i]!=old[i]]))
+            if cases}
+
     def reviewed_fields(self,key):
         """Which sets of registers this test is already known to get wrong."""
         previous=self.old.get(key)
         return {frozenset(d[0] for d in diffs) for _,diffs,_ in previous[1]} if previous else set()
 
-    def first_new(self,key,wrong,paths):
-        """The first discrepancy that is not a reviewed one, for the error report."""
+    def reviewed_cases(self,key):
         reviewed={}
         for tier,diffs,cases in (self.old.get(key) or (None,()))[1]:
             for part in cases.split(","):
                 first,_,last=part.partition("-")
                 for case in range(int(first),int(last or first)+1): reviewed[case]=(tier,diffs)
+        return reviewed
+
+    def first_new(self,key,wrong,paths):
+        """The first discrepancy that is not a reviewed one, for the error report."""
+        reviewed=self.reviewed_cases(key)
         for sample in wrong:
             diffs=tuple(sorted((d["field"],d["expected"],d["actual"]) for d in sample["diffs"]))
             if reviewed.get(sample["case"])!=(paths[sample["case"]],diffs): return sample
