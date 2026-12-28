@@ -9,6 +9,7 @@ import re
 import subprocess as sp
 import xml.etree.ElementTree as ET
 from . import resolve
+from .inventory import case_key
 
 # Independent values from the upstream Java case's original assertions.
 JNI_VALUES = {
@@ -37,10 +38,37 @@ def checked_artifacts(root, suite):
     return manifest, hashes
 
 
+def deferred_cases(cases):
+    known = {case_key(suite, name) for suite in ("apk", "ndk") for name in cases[suite]}
+    deferred = {}
+    for line in Path(__file__).with_name("deferred.tsv").read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        key, reason = line.split("\t", 1)
+        if key not in known or key in deferred or not reason.strip():
+            raise ValueError(f"Unknown, duplicate or unreasoned deferred upstream case: {key}")
+        deferred[key] = reason
+    return deferred
+
+
+def active_names(manifest, suite):
+    deferred = deferred_cases(manifest["cases"])
+    return [name for name in manifest["cases"][suite] if case_key(suite, name) not in deferred]
+
+
 def expected_rows(manifest, suite):
     if suite == "jni":
-        return [{"case": name, "values": JNI_VALUES[name]} for name in manifest["cases"][suite]]
-    return [{"case": name, "gtest": "passed"} for name in manifest["cases"][suite]]
+        return [{"case": name, "values": JNI_VALUES[name]} for name in active_names(manifest, suite)]
+    return [{"case": name, "gtest": "passed"} for name in active_names(manifest, suite)]
+
+
+def measurements(suite, rows):
+    # The already complete upstream Java suite retains its aggregate result.
+    # Partial GTest suites use separate original case identifiers, never
+    # a blanket success. The two suite aggregate IDs stay explicitly pending.
+    if suite == "jni":
+        return {ENTRIES[suite]: rows}
+    return {case_key(suite, row["case"]): row for row in rows}
 
 
 def decode_field(text, name):
@@ -105,8 +133,11 @@ def read_rows(directory, manifest, suite):
     names = manifest["cases"][suite]
     if states.keys() != set(names):
         raise ValueError("Missing or duplicate upstream case inventory")
+    active = active_names(manifest, suite)
+    if any(states[case] != "deferred" for case in set(names) - set(active)):
+        raise ValueError("Deferred case status changed; review its real result and pending registry")
     rows = []
-    for case in names:
+    for case in active:
         try:
             if states[case] != "observed":
                 raise ValueError(f"case result status: {states[case]}")
@@ -157,10 +188,15 @@ def run(root, out, suite, adb, stable_service, diagnostics):
                           timeout=60, log="upstream-actual-list.txt")
         if parse_list(actual_list) != names:
             raise ValueError("Actual dynamic NDK test inventory differs from pinned ARM64 sources")
-    states = {name: "not-reached" for name in names}
+    active = active_names(manifest, suite)
+    reasons = deferred_cases(manifest["cases"])
+    states = {name: "not-reached" if name in active else "deferred" for name in names}
     statuses = out / "upstream-statuses.json"
     statuses.write_text(json.dumps(states, indent=2) + "\n")
     for name in names:
+        if name not in active:
+            print(f"Pending upstream case {case_key(suite, name)}: {reasons[case_key(suite, name)]}", flush=True)
+            continue
         log = f"upstream-{name}.txt"
         try:
             before = stable_service()

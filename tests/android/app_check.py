@@ -63,6 +63,30 @@ def extract(component, dest):
     return entries
 
 
+def restart_as_root(adb, record, attempts=5, pause=time.sleep):
+    """Restart adbd as root. adbd reconnects once more just after boot, which can
+    cut this request off. Repeating it has no other effect, so a dropped
+    connection is retried a few times; a refusal or any other error is not."""
+    for attempt in range(1, attempts + 1):
+        dropped = False
+        try:
+            reply = adb("root").strip()
+            adb("wait-for-device", timeout=240)
+            uid = adb("shell", "id", "-u").strip()
+            outcome = f"{reply}; uid {uid}"
+        except ValueError as error:
+            uid, outcome = None, str(error).strip()
+            dropped = re.search(r": closed$|device offline$|device '[^']*' not found$", outcome) is not None
+        record(f"attempt {attempt}: {outcome}\n")
+        if uid == "0":
+            return
+        if "cannot run as root" in outcome or (uid is None and not dropped):
+            raise ValueError(f"adb root failed: {outcome}")
+        if attempt < attempts:
+            pause(2)
+    raise ValueError(f"adb root did not succeed in {attempts} attempts: {outcome}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--component", type=Path, required=True)
@@ -94,8 +118,8 @@ def main():
         if args.upstream_suite == "resolve":
             all_expected = {key: resolve_check.expected(key) for key in sorted(resolve_check.selected())}
         else:
-            key = upstream_check.ENTRIES[args.upstream_suite]
-            all_expected = {key: upstream_check.expected_rows(manifest, args.upstream_suite)}
+            all_expected = upstream_check.measurements(
+                args.upstream_suite, upstream_check.expected_rows(manifest, args.upstream_suite))
         shard = f"upstream-{args.upstream_suite}"
     else:
         if not args.apk:
@@ -156,26 +180,12 @@ def main():
     root_calls = 0
 
     def root():
-        # Retry only the SDK adb-root transport disconnect observed in CI,
-        # not permission denial or a guest test. Keep every attempt's output.
+        # Keep the merged, bounded transport recovery; retain each call's
+        # actual attempt evidence independently across planned reboots.
         nonlocal root_calls
         root_calls += 1
-        for attempt in range(1, 4):
-            log = f"adb-root-{root_calls}-attempt-{attempt}.txt"
-            print(f"adb root call {root_calls}, attempt {attempt}/3", flush=True)
-            try:
-                output = adb("root", log=log)
-            except ValueError as error:
-                print(str(error), flush=True)
-                if attempt == 3 or "unable to connect for root: closed" not in str(error):
-                    raise
-                adb("wait-for-device", timeout=240, log=f"adb-root-{root_calls}-reconnect-{attempt}.txt")
-                continue
-            print(output.strip(), flush=True)
-            adb("wait-for-device", timeout=240, log=f"adb-root-{root_calls}-ready-{attempt}.txt")
-            if adb("shell", "id", "-u").strip() != "0":
-                raise ValueError("Google APIs developer AVD did not support adb root")
-            return
+        with (out / f"adb-root-{root_calls}.txt").open("a", encoding="utf-8") as log:
+            restart_as_root(adb, log.write)
 
     def install_default():
         # This is the documented writable SDK emulator path. Do not change
@@ -389,10 +399,21 @@ def main():
                     diagnostics("resolve-failed")
                 save()
             elif args.upstream_suite:
-                measure(upstream_check.ENTRIES[args.upstream_suite], lambda: upstream_check.run(
-                    args.upstream_artifacts, out, args.upstream_suite, adb,
-                    stable_program_platform if args.upstream_suite == "ndk" else stable_service,
-                    diagnostics))
+                try:
+                    rows = upstream_check.run(
+                        args.upstream_artifacts, out, args.upstream_suite, adb,
+                        stable_program_platform if args.upstream_suite == "ndk" else stable_service,
+                        diagnostics)
+                    actual = upstream_check.measurements(args.upstream_suite, rows)
+                    if actual.keys() != results.keys():
+                        raise ValueError("Incomplete upstream result set")
+                    for key, row in results.items():
+                        row.update(actual=actual[key], status="observed")
+                except (ValueError, KeyError, OSError, sp.SubprocessError) as error:
+                    for row in results.values():
+                        row.update(status="error", diagnostic=str(error))
+                    diagnostics("upstream-failed")
+                save()
             else:
                 # Even if activity launch fails, try every independent instrumentation
                 # invocation. Each is a fresh app process, and records its own crash.

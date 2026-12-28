@@ -86,6 +86,12 @@ def inventory(root):
     if not libs:
         raise ValueError("No proxy libraries in the component")
     bt = root.parent.parent / "binary_translation"
+    from upstream.inventory import case_inventory, case_key
+    from upstream.check import deferred_cases
+    upstream_cases = case_inventory(bt / "tests")
+    deferred_cases(upstream_cases)  # all deferred IDs must still exist in the source
+    result.update(case_key(suite, case) for suite in ("apk", "ndk")
+                  for case in upstream_cases[suite])
     extra, overrides = extra_tables(bt)
     if (extra.keys() | overrides.keys()) - libs:
         raise ValueError("Extra registrations for a library outside the component")
@@ -288,13 +294,15 @@ def collect_receipts(directory, image, declared, corrupt):
     from forwarding import receipts as mock_receipts, selected as mock_selected
     mock_keys = mock_selected() & declared
     from upstream import check as upstream_check, resolve as resolve_check
-    upstream_keys = set(upstream_check.ENTRIES.values()) & declared
+    upstream_groups = {suite: {key for key in declared
+                               if key == aggregate or key.startswith(f"upstream-case:{suite}:")}
+                       for suite, aggregate in upstream_check.ENTRIES.items()}
+    upstream_keys = set().union(*upstream_groups.values())
     resolve_keys = resolve_check.selected() & declared
     assignments = {"boot": boot_keys, "app": declared - boot_keys - mock_keys - upstream_keys - resolve_keys}
     if resolve_keys:
         assignments["upstream-resolve"] = resolve_keys
-    assignments.update({f"upstream-{suite}": {key} for suite, key in upstream_check.ENTRIES.items()
-                        if key in upstream_keys})
+    assignments.update({f"upstream-{suite}": keys for suite, keys in upstream_groups.items() if keys})
     for shard, expected_keys in assignments.items():
         path = directory / f"android-{image}-{shard}" / "receipt.json"
         if not path.is_file():
@@ -330,11 +338,18 @@ def collect_receipts(directory, image, declared, corrupt):
                             raise ValueError(f"Raw symbol resolution differs from receipt: {key}")
                 else:
                     manifest = json.loads((path.parent / "upstream-manifest.json").read_text())
-                    actual = upstream_check.read_rows(path.parent, manifest, suite)
-                    expected = upstream_check.expected_rows(manifest, suite)
-                    if (len(stored) != 1 or not same_value(stored[0].get("expected"), expected)
-                            or not same_value(stored[0].get("actual"), actual)):
-                        raise ValueError("Actual raw per-case receipts differ from summary")
+                    actual = upstream_check.measurements(
+                        suite, upstream_check.read_rows(path.parent, manifest, suite))
+                    expected = upstream_check.measurements(
+                        suite, upstream_check.expected_rows(manifest, suite))
+                    if (actual.keys() != expected_keys or expected.keys() != expected_keys
+                            or len(stored) != len(expected_keys)):
+                        raise ValueError("Missing or unexpected raw upstream case results")
+                    for row in stored:
+                        key = row["entry"]
+                        if (key not in expected_keys or not same_value(row.get("expected"), expected[key])
+                                or not same_value(row.get("actual"), actual[key])):
+                            raise ValueError(f"Actual raw per-case receipt differs from summary: {key}")
             except (ValueError, KeyError, OSError) as exc:
                 failed_platform.update(expected_keys)
                 errors.append(f"{shard}: missing/invalid upstream raw results: {exc}")

@@ -46,14 +46,24 @@ def gtest_cases(root, sources):
     return sorted(items)
 
 
-def manifest(root, out):
+def case_inventory(root):
     ndk = ndk_sources(root)
     java = root / "jni_tests/src/com/berberis/jnitests/JniTests.java"
     jni = sorted(re.findall(r'@Test\s+public\s+void\s+(\w+)\s*\(', comments(java.read_text())))
     if not jni or len(set(jni)) != len(jni):
         raise ValueError("Invalid upstream JNI case inventory")
-    items = {"jni": jni, "apk": gtest_cases(root / "tests_apk", APK_CC),
-             "ndk": gtest_cases(root / "ndk_program_tests", ndk)}
+    return {"jni": jni, "apk": gtest_cases(root / "tests_apk", APK_CC),
+            "ndk": gtest_cases(root / "ndk_program_tests", ndk)}
+
+
+def case_key(suite, case):
+    return f"upstream-case:{suite}:{case}"
+
+
+def manifest(root, out):
+    ndk = ndk_sources(root)
+    java = root / "jni_tests/src/com/berberis/jnitests/JniTests.java"
+    items = case_inventory(root)
     source_files = [root / "ndk_program_tests" / p for p in ndk]
     source_files += [root / "tests_apk" / p for p in APK_CC]
     source_files += [java, root / "jni_tests/jni/jni_tests.cc",

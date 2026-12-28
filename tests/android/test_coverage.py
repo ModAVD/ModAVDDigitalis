@@ -9,6 +9,7 @@ import sys
 import json
 from pathlib import Path
 import tempfile
+from app_check import restart_as_root
 from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts, measurement_error, verify_negative_controls
 from platform_health import (FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors,
                              process_identity, PlatformGuard, ProcessIdentityError, SYSTEM_SERVER_COUNT)
@@ -345,6 +346,42 @@ class CoveragePolicy(unittest.TestCase):
                "INSTRUMENTATION_CODE: -1\n")
         self.assertEqual(check.parse_jni(raw, "testReturnInt", ["testReturnInt"])["values"], [41])
         self.assertNotEqual(check.parse_jni(raw, "testReturnInt", ["testReturnInt"])["values"], check.JNI_VALUES["testReturnInt"])
+
+    def adb_root(self, *replies):
+        """Run restart_as_root against scripted adb answers; return its log."""
+        queue, log = list(replies), []
+
+        def adb(*args, timeout=120):
+            if args == ("wait-for-device",):
+                return ""
+            wanted, answer = queue.pop(0)
+            self.assertEqual(args[0], wanted)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        try:
+            restart_as_root(adb, log.append, pause=lambda seconds: None)
+        finally:
+            self.assertEqual(queue, [])
+            self.log = log
+
+    def test_adb_root_retries_only_a_dropped_connection(self):
+        # The exact text of main run 52248019812.
+        closed = ValueError("adb root returned 1: adb: unable to connect for root: closed\n")
+        restarted = ("root", "restarting adbd as root\n")
+        self.adb_root(("root", closed), restarted, ("shell", "0\n"))
+        self.assertEqual(len(self.log), 2)
+        self.assertIn("unable to connect for root: closed", self.log[0])
+        # The old non-root adbd can still answer once before it restarts.
+        self.adb_root(restarted, ("shell", "2000\n"), restarted, ("shell", "0\n"))
+        with self.assertRaisesRegex(ValueError, "did not succeed in 5 attempts"):
+            self.adb_root(*[("root", closed)] * 5)
+        with self.assertRaisesRegex(ValueError, "cannot run as root"):
+            self.adb_root(("root", "adbd cannot run as root in production builds\n"), ("shell", "2000\n"))
+        with self.assertRaisesRegex(ValueError, "adb root failed"):
+            self.adb_root(("root", ValueError("adb root returned 1: error: unknown failure")))
+
     def test_row_parser_separates_named_entries(self):
         self.assertEqual(rows('{"first", DoBadTrampoline, nullptr},\n'
                               '{"second",\n WrapAs<void (*)(int, float)>},', "fixture"),

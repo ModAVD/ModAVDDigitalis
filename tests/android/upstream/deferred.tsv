@@ -1,0 +1,4 @@
+# entry<TAB>reason; raw evidence: Checks 52256504143, head 8c22df1
+upstream-case:apk:Shared.DlOpenGreylistedLibrariesAndroidM	Upstream targets Android M greylist; API 37 target-35 fixture actually fails dlopen libandroid_runtime.so and libstagefright.so (job 161614886384); no policy bypass, not value-checked.
+upstream-case:apk:Shared.DlOpenSystemLibraries	Symbol existence assertion in original shared_library_test.cc:47 is false; exact output job 161614886384, no independent Android reference for this mismatch; not value-checked.
+upstream-case:ndk:Signal.DISABLED_SignalKillAndSemWaitTest	Upstream disabled by name; isolated invocation returned adb shell exit 158 after RUN and has no completed GTest XML (job 161614886390); not value-checked.

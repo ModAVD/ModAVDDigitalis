@@ -1,3 +1,4 @@
+app:ndk-tests-apk
 forward:libEGL:_Z13eglBeginFramePvS_
 forward:libEGL:_ZN7android11egl_cache_t10initializeEPNS_13egl_display_tE
 forward:libEGL:_ZN7android11egl_cache_t10updateModeEv
@@ -8121,6 +8122,7 @@ proc:vulkan:vkWaitSemaphores
 proc:vulkan:vkWaitSemaphoresKHR
 proc:vulkan:vkWriteAccelerationStructuresPropertiesKHR
 proc:vulkan:vkWriteMicromapsPropertiesEXT
+program:ndk-program-tests-dynamic
 resolve:libEGL:_Z13eglBeginFramePvS_
 resolve:libEGL:_ZN7android11egl_cache_t10initializeEPNS_13egl_display_tE
 resolve:libEGL:_ZN7android11egl_cache_t10updateModeEv
@@ -13034,6 +13036,9 @@ resolve:libwebviewchromium_plat_support:_ZN7android21RegisterGraphicsUtilsEP7_JN
 resolve:libwebviewchromium_plat_support:_ZNK7android17GraphicBufferImpl15GetNativeBufferEv
 resolve:libwebviewchromium_plat_support:_ZNK7android17GraphicBufferImpl9GetStrideEv
 resolve:libwebviewchromium_plat_support:_ZNK7android17GraphicBufferImpl9InitCheckEv
+upstream-case:apk:Shared.DlOpenGreylistedLibrariesAndroidM
+upstream-case:apk:Shared.DlOpenSystemLibraries
+upstream-case:ndk:Signal.DISABLED_SignalKillAndSemWaitTest
 var:libOpenMAXAL:XA_IID_ANDROIDBUFFERQUEUESOURCE
 var:libOpenMAXAL:XA_IID_AUDIODECODERCAPABILITIES
 var:libOpenMAXAL:XA_IID_AUDIOENCODER
