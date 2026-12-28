@@ -16,7 +16,7 @@
 
 _Alignas(16) unsigned char zero_input[RECORD], zero_out[RECORD];
 static _Alignas(16) unsigned char alternate[128 * 1024];
-static _Alignas(16) unsigned char arena[RECORD-O_pre_guard];
+static _Alignas(16) unsigned char arena[RECORD-O_pre_guard], incoming[256][RECORD];
 extern const uintptr_t zero_pcs[NENT];
 extern void zero_dispatch(unsigned);
 static sigjmp_buf checkpoint;
@@ -79,8 +79,11 @@ int main(void) {
         uint64_t h[3];int r=transfer(0,h,sizeof(h),0);
         if(r==0)return 0;
         if(r<0||h[0]>=NENT||!h[1]||h[1]>256||h[2]>100000||(h[2]&&h[1]!=1))return 85;
+        /* Consume the entire request before any result is written, even
+         * when both pipe capacities are less than one batch. */
+        if(transfer(0,incoming,h[1]*sizeof(zero_input),0)!=1)return 86;
         for(uint64_t j=0;j<h[1];++j){
-            if(transfer(0,zero_input,sizeof(zero_input),0)!=1)return 86;
+            memcpy(zero_input,incoming[j],sizeof(zero_input));
             if(h[2]) {
                 for(uint64_t k=0;k<h[2];++k) {
                     /* A taken branch has already spent a full timer quantum
