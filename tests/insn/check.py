@@ -328,7 +328,8 @@ def main():
                             row["random_wrong_inputs"]=len(extra)
                             row["random_mismatches"]=[{**w,"input_bytes":blobs[w["case"]].hex(),
                                 "tier":paths[w["case"]]} for w in extra]
-                        new_default=severity.new_default_errors(severity_report.details,limit)
+                        new_default,uncovered=severity_report.new_default_errors(limit)
+                        if uncovered: row["random_default_uncovered"]=[d["case"] for d in uncovered]
                         if new_default: verdict="failed"
                         if novel: verdict="failed"
                         if wrong: row["wrong_value_inputs"]=len(wrong)

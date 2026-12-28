@@ -50,6 +50,24 @@ def lane_kind(old,new,lanes):
     return "nan" if nan else "same"
 
 
+def error_marks(name,old,new,lanes):
+    """The kinds of error in one wrong register, without their concrete values.
+    In a floating output lane: which side is a NaN, or for two numbers whether the
+    sign is wrong. The lane itself is left out, since random inputs put the same error
+    in any lane. Any other byte is not a floating result and counts by position."""
+    marks=set(); covered=set()
+    for lane in lanes:
+        off,width=lane[:2]; kind=lane[2] if len(lane)>2 else None
+        covered.update(range(off,off+width))
+        a,b=old[off:off+width],new[off:off+width]
+        if a==b: continue
+        nans=is_nan(a,kind),is_nan(b,kind)
+        if all(nans): continue  # another NaN representation, not a numerical error
+        marks.add((name,"lane",*nans,not any(nans) and bool((a[-1]^b[-1])&0x80)))
+    marks.update((name,"byte",i) for i in range(len(old)) if i not in covered and old[i]!=new[i])
+    return marks
+
+
 def classify(owner,entry,blob,expected,actual,layout):
     # The vector descriptor exposes typed result lanes; its same assembly-based
     # description is also valid for scalar FP output arrangements. Raw FMOV,
@@ -81,11 +99,13 @@ def classify(owner,entry,blob,expected,actual,layout):
                 if "NZCV" in flags and hasattr(owner,"severity_flag_consumers") else set())
     primary=diff-flags-derived-flag_chain
     kinds=[]
+    marks=set()
     sign_changed=quiet_changed=False
     for name in primary:
         a,b=field(expected,layout,name),field(actual,layout,name)
         if name in typed:
             if recovered is not None: a,b=recovered
+            marks|=error_marks(name,a,b,typed[name])
             k=lane_kind(a,b,typed[name])
             kinds.append(k)
             if k=="nan":
@@ -96,7 +116,11 @@ def classify(owner,entry,blob,expected,actual,layout):
                     fraction=7 if len(lane)>2 and lane[2]=="bf16" else {2:10,4:23,8:52}[width]
                     sign_changed |= bool((left^right)&(1<<(width*8-1)))
                     quiet_changed |= bool((left^right)&(1<<(fraction-1)))
-        else: kinds.append("value")
+        else:
+            marks|=error_marks(name,a,b,())
+            kinds.append("value")
+    # A wrong consumer without a wrong producer has no reviewed kind to match.
+    if not marks: marks={("unexplained",)}
     numeric="value" in kinds or (bool(diff&derived) and "nan" not in kinds)
     kind="value" if numeric else "nan" if "nan" in kinds else "flags"
     qc_mask=1<<27
@@ -107,19 +131,8 @@ def classify(owner,entry,blob,expected,actual,layout):
             "qc_lost":bool(e&qc_mask and not a&qc_mask),
             "nan_sign":kind=="nan" and sign_changed,"nan_quiet":kind=="nan" and quiet_changed,
             "derived":sorted(diff&derived) if kind=="nan" else [],
-            "derived_overwrite":bool(recovered is not None and kind=="nan")}
-
-
-def nan_lanes(owner,entry,expected,actual,layout):
-    """For each wrong typed lane: is the expected value a NaN, is the actual one."""
-    out=[]
-    for name,lanes in sorted(owner.severity_lanes(entry).items()):
-        a,b=field(expected,layout,name),field(actual,layout,name)
-        for lane in lanes:
-            off,width=lane[:2]; kind=lane[2] if len(lane)>2 else None
-            x,y=a[off:off+width],b[off:off+width]
-            if x!=y: out.append([name,off,is_nan(x,kind),is_nan(y,kind)])
-    return out
+            "derived_overwrite":bool(recovered is not None and kind=="nan"),
+            "marks":sorted(map(list,marks),key=str)}
 
 
 def bucket(c):
@@ -127,26 +140,17 @@ def bucket(c):
     return "nan_flags" if c["kind"]=="nan" and (c["fpsr"] or c["nzcv"]) else c["kind"]
 
 
+def kinds(marks): return {tuple(m) for group in marks for m in group}
+
+
 def new_default_errors(details, limit):
-    """Random inputs with a default-FPCR numerical error unlike those this test shows
-    on its fixed inputs, which the reviewed list matches exactly. Alike means: the same
-    registers, no wrong byte outside those known to go wrong, and the same exchange of
-    NaN and number in every typed lane. FMOV leaving the upper bytes stale stays known;
-    FMOV getting the moved bytes wrong, or a wrong maximum of two numbers, does not."""
-    def wrong_bytes(x):
-        a,b=bytes.fromhex(x["expected"]),bytes.fromhex(x["actual"])
-        return {i for i in range(len(a)) if a[i]!=b[i]}
-    def shape(d): return frozenset(x["field"] for x in d["diffs"]),str(d["nan_lanes"])
+    """Random inputs with a default-FPCR numerical error of a kind this test does not
+    show on its fixed inputs, which the reviewed list matches exactly. The kinds are
+    those of error_marks. FMOV leaving the upper bytes stale stays known; FMOV getting
+    the moved bytes wrong, or a wrong maximum of two numbers, does not."""
     default=[d for d in details if d["group"]=="default"]
-    known={}
-    for d in default:
-        if d["case"]>=limit: continue
-        seen=known.setdefault(shape(d),{})
-        for x in d["diffs"]: seen.setdefault(x["field"],set()).update(wrong_bytes(x))
-    def alike(d):
-        seen=known.get(shape(d))
-        return seen is not None and all(wrong_bytes(x)<=seen[x["field"]] for x in d["diffs"])
-    return [d for d in default if d["case"]>=limit and not alike(d)]
+    known=kinds(d["marks"] for d in default if d["case"]<limit)
+    return [d for d in default if d["case"]>=limit and not kinds([d["marks"]])<=known]
 
 
 class Report:
@@ -154,6 +158,17 @@ class Report:
         self.owner,self.entry,self.mode,self.paths,self.seed,self.layout=owner,entry,mode,paths,seed,layout
         self.counts=defaultdict(lambda:{k:0 for k in COUNTS})
         self.details=[]
+        self.value_marks=[]
+    def new_default_errors(self,limit):
+        """Split them into errors to fail on and errors only to count. A descriptor with
+        few default-FPCR fixed inputs per test says so; there, a kind of error reviewed
+        for the same test under another FPCR is counted, since its absence at default
+        only shows that those few inputs missed it."""
+        new=new_default_errors(self.details,limit)
+        if not getattr(self.owner,"sparse_default_fixed",False): return new,[]
+        known=kinds(m for i,m in self.value_marks if i<limit)
+        counted=[d for d in new if kinds([d["marks"]])<=known]
+        return [d for d in new if d not in counted],counted
     def add(self,i,blob,expected,actual,observed):
         c=classify(self.owner,self.entry,blob,expected,actual,self.layout)
         tier=self.paths[i]
@@ -163,11 +178,12 @@ class Report:
         for k in ("fpsr","nzcv","qc","qc_lost","nan_sign","nan_quiet"):
             row[k]+=int(c[k])
         row["derived"]+=int(bool(c["derived"]) or c["derived_overwrite"])
+        if c["kind"]=="value": self.value_marks.append((i,c["marks"]))
         if c["kind"]=="value" and group in ("default","FZ"):
             self.details.append({**observed,"encoding":self.entry["word"],"asm":self.entry["asm"],
                                  "seed":self.seed,"tier":tier,"fpcr":c["fpcr"],"group":group,
                                  "input_bytes":blob.hex(),"derived":c["derived"],
-                                 "nan_lanes":nan_lanes(self.owner,self.entry,expected,actual,self.layout)})
+                                 "marks":c["marks"]})
     def as_dict(self): return {"counts":dict(self.counts),"details":self.details}
 
 

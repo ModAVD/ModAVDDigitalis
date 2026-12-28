@@ -196,6 +196,13 @@ def main():
     fp_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values())
     if fp_random:
         lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. An unreviewed field in the same test and mode, or a default-FPCR numerical error unlike those on the fixed inputs, fails the gate; a different combination of previously reviewed fields alone does not."])
+    uncovered=[(key,mode) for key,modes in sorted(by_key.items()) for mode,e in sorted(modes.items())
+               if e.get("random_default_uncovered")]
+    if uncovered:
+        lines.extend(["", f"Default-FPCR numerical errors that only the random inputs show: {len(uncovered)} vector variant/mode rows. "
+                      "Their fixed inputs show the same kind of error under another FPCR but have too few default ones, so these are "
+                      "counted here and do not fail: "+", ".join(f"`{k}` {m}" for k,m in uncovered[:40])+
+                      (" and more, see random_default_uncovered in the shard JSON" if len(uncovered)>40 else "")+"."])
     observed = {}
     for modes in by_key.values():
         for mode, entry in modes.items():
