@@ -70,6 +70,10 @@ PR Checks also build a separate Linux guest-program runner. Batched integer prob
 The [vector oracle](tests/insn/vector.md) checks independent lane boundaries, full-width V registers and FPSR.
 
 
+### ARM64 program comparisons
+
+The programs jobs in Checks run the same static ARM64 ELF on native ARM and in all three Digitalis modes, comparing syscall return values, errno and structure data. See [tests/programs/README.md](tests/programs/README.md) for the harness, Linux reproduction and adding cases. Add actual observations and independent expectations, and shorten the pending list only when all three modes have value evidence; pending items are not passes.
+
 ## Android translation checks
 
 Checks boots a disposable Android 17 x86_64 emulator and runs a static ARM64 program with the component built in the same workflow. It compares the computed value and checks the library mapped in the live process. This does not certify the system-wide bridge, APKs, or games. See the [Android tests](tests/android/README.md) to run or extend it.

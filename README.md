@@ -70,6 +70,10 @@ PR 的 Checks 在原有构建中一并编出 Linux 测试运行器；它不是�
 向量用例按通道放入不同边界值，核对完整 V 寄存器和 FPSR。见[向量对照说明](tests/insn/vector.md)。
 
 
+### ARM64 程序对照测试
+
+Checks 的 programs 作业将同一个 ARM64 静态 ELF 在 ARM 真机和 Digitalis 三种模式运行，逐项核对系统调用的返回值、errno 和结构数据。测试脚本和本地 Linux 复现步骤见 [tests/programs/README.md](tests/programs/README.md)。新增用例须增加观测值与独立期望，并只在三种模式均有值证据时缩减待测清单；未测不算通过。
+
 ## 安卓转译测试
 
 PR 的 Checks 在一次性 Android 17 x86_64 模拟器上，用同一轮组件的运行器执行静态 ARM64 程序。它核对返回的数值和实际装入的库，不代表系统默认转译、APK 或游戏已通过。运行方法和新增用例见 [Android tests](tests/android/README.md)。
