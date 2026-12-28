@@ -9,56 +9,22 @@ import check
 import oracle
 import memory
 
-# Exercise only the diagnostic reader here, using synthetic lines explicitly
-# labelled as fixtures. A live program runner is tested by the actual matrix.
-# A hanging process with an already observed terminal guest fault should
-# immediately yield the exact target evidence, not wait a full read timeout.
+# A terminal host diagnostic is a failure even if its text names the tested
+# instruction. Only a guest wire receipt with exact target and exit is accepted.
 import time
-terminal=("fixture Undefined arm64 instruction 0xdd56fb5f at 0x403650\n"
-          "fixture Guest signal 4 (fault_addr=0x403650, pc=0x403650) has no guest handler\n")
-entry={"word":"dd56fb5f","pc":0x403650}
-for text,expected in ((terminal,True),
-                      (terminal.replace("0xdd56fb5f","0xdd56fb5e"),False),
-                      (terminal.replace("pc=0x403650","pc=0x403654"),False)):
-    worker=check.Worker([sys.executable,"-c",
-                         "import sys,time;sys.stderr.write(sys.argv[1]);sys.stderr.flush();time.sleep(10)",text],
-                        guest_diagnostics=True)
-    t=time.monotonic()
-    try:
-        try: worker.ask(0,[bytes(oracle.RECORD)])
-        except check.GuestUndefined as exc:
-            if check.exact_guest_undefined(exc.evidence,entry)!=expected:
-                raise ValueError("wrong target guest diagnostic accepted")
-        except check.ProbeError as exc:
-            if expected or "unhandled guest SIGILL" not in str(exc):
-                raise
-        else: raise ValueError("terminal diagnostic did not reject request")
-        if time.monotonic()-t>=5:
-            raise ValueError("terminal guest diagnostic waited for host shutdown")
-    finally: worker.stop()
-assert not check.exact_guest_undefined({"signal":4,"word":"dd56fb5f","pc":0x403650},entry)
-print("Terminal guest fault evidence requires the same raw word, PC and signal; no bare SIGKILL or timeout.")
-u,s=terminal.splitlines()
-evidence=check.GuestUndefined(entry["word"],entry["pc"],u,s).evidence
-nr={**entry,"status":"native-unsupported","signal":-4}
-qr={**entry,"status":"undefined-confirmed","signal":-4}
-nv={**entry,"status":"passed"}
-qv={**entry,"status":"passed","source":"native+qemu"}
-assert check.guest_rejection_status(False,evidence,entry,"native+qemu-undefined",nr,qr)=="undefined-confirmed"
-assert check.guest_rejection_status(False,evidence,entry,"native+qemu",nv,qv)=="decoder-unsupported-confirmed"
-for n,q,source in ((nr,qr,"native+qemu-undefined"),(nv,qv,"native+qemu")):
-    # A supported decoded instruction's actual SIGILL must remain a failure,
-    # even with a perfectly formed guest diagnostic and reference receipts.
-    assert check.guest_rejection_status(True,evidence,entry,source,n,q) is None
-    assert check.guest_rejection_status(False,None,entry,source,n,q) is None
-    assert check.guest_rejection_status(False,{**evidence,"word":"dd56fb5e"},entry,source,n,q) is None
-    assert check.guest_rejection_status(False,evidence,entry,source,None,q) is None
-    assert check.guest_rejection_status(False,evidence,entry,source,n,{**q,"pc":entry["pc"]+4}) is None
-assert check.guest_rejection_status(False,evidence,entry,"native+qemu-undefined",{**nr,"signal":-9},qr) is None
-assert check.guest_rejection_status(False,evidence,entry,"native+qemu-undefined",nv,qv) is None
-assert check.guest_rejection_status(False,evidence,entry,"native+qemu",nr,qr) is None
-print("Supported decoder SIGILL remains a failure; two independent SIGILL and architecture-value rejection are separate.")
-
+terminal="fixture Guest signal 4 (fault_addr=0x403650, pc=0x403650) has no guest handler\n"
+worker=check.Worker([sys.executable,"-c",
+                     "import sys,time;sys.stderr.write(sys.argv[1]);sys.stderr.flush();time.sleep(10)",terminal],
+                    guest_diagnostics=True)
+try:
+    began=time.monotonic()
+    try: worker.ask(0,[bytes(oracle.RECORD)])
+    except check.TerminalGuestFault:
+        if time.monotonic()-began>=5: raise ValueError("terminal failure waited for host shutdown")
+    else: raise ValueError("terminal diagnostic produced a result")
+finally:
+    worker.stop()
+assert not check.exact_memory_sigill({"process_exit":132},{"word":"00000000","pc":0x400000})
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
     entries=[("0b020020","0b020020",False),("910043ff","910043ff",False)]
@@ -100,7 +66,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     ("f8200420","ldraa"),("f8a08c20","ldrab")):
         form=memory.form(int(word,16),mn)
         entries=list(memory.entries({word:form},form.category))
-        (path/"p.S").write_text(oracle.source(entries))
+        (path/"p.S").write_text(oracle.source(entries,memory_layout=True))
         subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
         subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
         syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
@@ -137,7 +103,7 @@ with tempfile.TemporaryDirectory() as tmp:
     excases={"c81d0ab3":"stxr","c81f7c22":"stxr","883f06d3":"stxp"}
     ee=[q for w,mn in excases.items() for q in
         memory.entries({w:memory.form(int(w,16),mn)},"mem-exclusive") if q[0].endswith("-matched")]
-    (path/"p.S").write_text(oracle.source(ee))
+    (path/"p.S").write_text(oracle.source(ee,memory_layout=True))
     subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
     subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
     syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
@@ -162,7 +128,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # bits are part of the full-state comparison.
     names={"ldaddal","ldsmaxalb","ldumaxalb","ldsminlh","lduminlh","swpa"}
     rms=[(f"{n:08x}",mn) for n,mn in memory.synthetic() if mn in names]
-    (path/"p.S").write_text(oracle.source([(w,w,False) for w,_ in rms]))
+    (path/"p.S").write_text(oracle.source([(w,w,False) for w,_ in rms],memory_layout=True))
     subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
     subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
     syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
@@ -198,7 +164,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cases={"1d010443":"cpyp","1d410443":"cpym","1d810443":"cpye","19c6465a":"setm"}
     for w,mn in cases.items():
         selected={w:memory.form(int(w,16),mn)}
-        (path/"p.S").write_text(oracle.source(list(memory.entries(selected,"mem-pair"))))
+        (path/"p.S").write_text(oracle.source(list(memory.entries(selected,"mem-pair")),memory_layout=True))
         subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
         subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
         syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
@@ -224,7 +190,7 @@ with tempfile.TemporaryDirectory() as tmp:
     import struct
     literal.write_bytes(b"".join(struct.pack("<I",(i*65537+0x9e3779b9)&0xffffffff)
                                   for i in range((2*1048576+16)//4)))
-    (path/"p.S").write_text(oracle.source([(w,w,False) for w in words],literal_pattern=literal))
+    (path/"p.S").write_text(oracle.source([(w,w,False) for w in words],literal_pattern=literal,memory_layout=True))
     subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
     subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
     subprocess.run(["aarch64-linux-gnu-objcopy","-O","binary","-j",".text",path/"probe",path/"text"],check=True)
@@ -245,4 +211,41 @@ with tempfile.TemporaryDirectory() as tmp:
     finally: worker.stop()
     print("Both signed literal endpoints returned their actual unique ELF payload.")
 
-
+# Use a real QEMU guest SIGILL with SP inside our own measured data arena.
+# The separate signal stack proves this receipt does not rely on the operand SP.
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)
+    (path/"p.S").write_text(oracle.source([("00000000","00000000",False)],
+                                       signal_receipt=True,memory_layout=True))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
+    sym={ln.split()[-1]:int(ln.split()[0],16) for ln in
+         subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True).splitlines()
+         if ln.split()[-1] in ("safe_stack","data_arena","probe_0")}
+    target={"word":"00000000","pc":sym["probe_0"]}
+    arg=bytearray(oracle.seeds("0b020020",54017,sym["safe_stack"])[0])
+    offset=oracle.LAYOUT["SP"]
+    arg[offset:offset+8]=(sym["data_arena"]+16).to_bytes(8,"little")
+    worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
+    caught=None
+    try: worker.ask(0,[bytes(arg)])
+    except check.sigill_protocol.GuestFault as exc: caught=exc
+    finally: code=worker.stop()
+    if caught is None: raise ValueError("private-SP SIGILL probe returned no guest wire fault")
+    row={**target,"guest_fault_pc":caught.address,"guest_fault_word":target["word"],
+         "guest_fault_number":caught.number,"guest_fault_input":caught.sample,
+         "guest_fault_stage":"formal","process_exit":code,"signal":-4}
+    assert check.exact_memory_sigill(row,target)
+    for mutation in ({"process_exit":-9},{"guest_fault_word":"00000001"},
+                     {"guest_fault_pc":target["pc"]+4},{"guest_fault_stage":"warm"},
+                     {"guest_fault_input":1},{"guest_fault_number":11}):
+        assert not check.exact_memory_sigill({**row,**mutation},target)
+    native={**row,"status":"native-unsupported"}
+    qemu={**row,"status":"undefined-confirmed"}
+    assert check.memory_reference_kind("native+qemu-undefined",target,native,qemu)=="dual-sigill"
+    assert check.memory_reference_kind("native+qemu-undefined",target,{**native,"process_exit":-9},qemu) is None
+    assert check.memory_reference_kind("native+qemu-undefined",target,native,None) is None
+    assert check.memory_reference_kind("native+qemu",target,native,qemu) is None
+    print("Independent QEMU SIGILL uses a separate signal stack; wrong word/PC/stage/exit rejected.")
+# The host tracer and ISA checks belong to the same cheap CI protocol gate.
+subprocess.run([sys.executable, "-I", "-B", str(oracle.HERE/"test-fp-protocol.py")], check=True)

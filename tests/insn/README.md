@@ -16,11 +16,11 @@ data-driven layout, persistent multi-entry ELFs and explicit operand families:
 add/subtract, carry, logical, shifts, bitfield, extract, multiplication/division,
 conditional select/compare, move/extend, CRC, reverse/count. See integer.py
 for encoding masks, source operand roles, and generated field representatives.
-Each actual source register receives edge values by a 13×13 prime-field
+Each actual source register receives edge values by a 13├ù13 prime-field
 pairwise array, with independent random vectors too. Carry-only signed
 overflow, register shift amounts including 32 on non-zero operands, every EXTR width/shift and
 all 16 conditional-compare fallback NZCV values have explicit cases. A fixed per-input
-record contains X0–X30, SP, NZCV, FPSR, FPCR, all 32 vector registers and a
+record contains X0ÔÇôX30, SP, NZCV, FPSR, FPCR, all 32 vector registers and a
 guarded 256-byte data arena. The stack is independent of the capture frame.
 A target may modify SP without breaking result capture. Every form also retains
 a simple result-dependency chain. Separate explicit flag-producing forms
@@ -83,11 +83,30 @@ The coverage artifact includes a per-mode table, source, tier and timing
 receipts and an exact pending.tsv. not-yet-tested.txt is a monotonically
 shrinking inventory of corpus encodings left to measure. Decoder reports allow
 separating supported-pending from decoder-undefined-but-not-execution-tested.
-Only an observed undefined exception in every mode can count as a tested
-unsupported encoding. An additional deferred-encodings.txt inventories scalar decoder-accepted
-but unverified opcodes and PACGA not covered by this batch.
+An encoding counts as tested when every mode either returned compared values or
+raised a confirmed undefined exception; missing support is listed, never a pass. An additional deferred-encodings.txt inventories scalar decoder-accepted
+but unverified opcodes and PACGA/MTE operations not covered by this batch.
 The remaining non-integer families need dedicated
 bounded instruction/operand/control-flow templates in subsequent batches.
+
+### Scalar floating point / µáçÚçÅµÁ«þé╣
+
+The scalar descriptors cover binary16/32/64 arithmetic, fused operations, conditional comparison/selection, FP/integer and fixed-point conversions, and the FP forms in the scalar AdvSIMD encodings. Sources are the actual register fields, including FMA's accumulator, the selected indexed lane, both lanes of pairwise reductions, FMOV's upper D lane and the old destination of indexed FMLA/FMLS. The native ARM64 and independent QEMU runs generate complete state snapshots. Random guest register contents and fixed guest canaries are synthetic; no game or third-party dump is used.
+
+Each real source receives signed zeros, subnormals, minimum normals and maximum finite magnitudes, infinities and two payloads each of quiet and signaling NaNs. Pairwise input combinations are generated on distinct source lanes, with separate precision/rounding and integer-conversion boundaries. FPCR covers all combinations of RMode/FZ/DN/FZ16; the full FPSR includes QC, IDC and the five cumulative IEEE exceptions. Plain entries and adjacent dependent instructions are reported separately.
+
+For FP descriptors only, the independently built **Linux test runner** records executed regions, not merely installed mappings. The native/Android product still compiles the original files: only the linux_glibc source selection uses the three observed copies. During an observed input, an executed lite/heavy entry makes two equal stores to its own host-side mailbox; no guest register, flags, stack slot, or guest address is used as a destination. The interpreter counts the actual target PC immediately before it is decoded, including the batch loop. Warm-up writes are erased before each formal input. Each position of `executed_paths` in the shard JSON corresponds to the same input/result position: **H/L** direct heavy/lite, **I** interpreted, **h/l** actual heavy/lite entry followed by an interpreter side exit at the tested instruction. Missing/ambiguous receipts fail. FMAX with ordinary inputs and distinct NaN payloads must show both paths and their values must match the independent oracle. These instrumented Linux measurements are for semantics, not performance or Android device acceptance.
+
+µáçÚçÅµÁ«þé╣µîëÕ«×ÚÖàµôìõ¢£µò░ÕÆîµ»ÅþºìÞêìÕàÑÒÇüÕå▓ÚøÂÒÇüÚ╗ÿÞ«ñ NaN Úàìþ¢«µá©Õ»╣Õ«îµò┤þèÂµÇüÒÇéµ»Åõ©¬µ¡úÕ╝ÅÞ¥ôÕàÑµ£ëõ©ÇµØíÕ«×ÚÖàµëºÞíîÞÀ»Õ¥äµöÂµì«´╝øþöƒµêÉõ║åµ£║ÕÖ¿þáüÒÇüÞÁ░Þ┐çÚóäþâ¡µêûÕÅ¬þ£ïÕê░ perf µÿáÕ░ä´╝îÚâ¢õ©ìþ«ùÞ»ÑÞ¥ôÕàÑÕÀ▓Õ£¿ heavy µëºÞíîÒÇéþ╗ôµ×£õ©ìþ¼ªÕìòÕêù´╝îÞºúÚçèÕø×ÚÇÇõ©ìÕåÆÕààõ╝ÿÕîûÕ▒éþø┤µÄÑµëºÞíîÒÇéµëÇµ£ëÞ┐ÉÞíîÕ£¿ GitHub CIÒÇé
+
+
+### Reviewed numerical discrepancies / ÕÀ▓þƒÑµò░ÕÇ╝ÚöÖÞ»»
+
+FP comparisons use the same SHA-pinned QEMU 11.1.4 binary as the vector jobs. Both independent references must agree before a value can be attributed to Digitalis. A reference disagreement or an absent execution witness is never a known value error. When both reference CPUs signal SIGILL, the runner records that separate outcome instead of inventing register values. A guest SIGILL on an encoding that a reference executes is missing support: it fails unless `tests/insn/known-sigill.txt` lists that exact test, mode and reference, and a listed one that stops failing is red too.
+
+A failing remote shard emits a **candidate** `<category>--<mode>.json` next to its result. Only a reviewed file committed under `tests/insn/known-fp/` can register a known result. Its row names the exact instruction/chain, a SHA-256 over ordered (little-endian case number, SHA-256 of normalized input bytes) pairs, and a pattern. Patterns join actual tier (H/L/I/h/l), full observed register differences (field, expected little-endian bytes, actual bytes), and exact inclusive case-number ranges. Dictionary entries are shared for size, not generalized across instructions. The fixed seed and input generator reproduce each full input. Changed input, new/different wrong bytes or tier, a missing probe, or an unexpected pass turn the job red. Weekly and replay runs append inputs from their own seed: those are reported apart, and are red only when a test gets registers wrong that its reviewed row never shows; known wrong inputs and ordinary passes are counted separately.
+
+ÕÄƒþöƒÕÆî QEMU þÜäþ╗ôÞ«║õ©ìõ©ÇÞç┤õ©ìÞâ¢þ«ùõ¢£ Digitalis Õç║ÚöÖÒÇéÕÇÖÚÇëÞí¿ÕÅ¬µÿ»Õ¢ôµ¼íÞ«░Õ¢ò´╝îõ©ìõ╝ÜÞç¬Õè¿ÕÅÿµêÉÕƒ║Õçå´╝øÕ┐àÚí╗µá©Õ»╣ÕÉÄµÅÉõ║ñÕ«íµá©ÒÇéÞí¿õ©¡ÚÇÉµØíÕêùÕç║þ«ùÚöÖþÜäÞ¥ôÕàÑþ╝ûÕÅÀÒÇüµëºÞíîµíúõ¢ìÕÆîÕ»äÕ¡ÿÕÖ¿µ£ƒµ£ø/Õ«×ÚÖàÕÇ╝´╝îÕ╣Âþ╗æÕ«ÜÞ¥ôÕàÑµîçþ║╣ÒÇéµ╝ÅµÁïÒÇüµäÅÕñûõ┐«ÕñìÒÇüÕç║þÄ░µû░µêûõ©ìÕÉîþÜäÕüÅÕÀ«Úâ¢õ╝ÜµèÑþ║óÒÇé
 
 ## Memory batches
 
@@ -100,7 +119,19 @@ Literal PCs and signed offsets remain unchanged in a padded ELF with address-spe
 All data bytes, guard bytes, registers and flags are compared to an independent
 execution; a memory access that did nothing is not by itself a success.
 Explicit exclusive-store pairs compare matched, cleared, and different-page
-reservations. Baseline LSE covers ADD/CLR/EOR/SET, signed/unsigned MIN/MAX, SWP and CAS for every width and acquire/release variant. Recent LSUI/LSE128 encodings run on the same owned user pages and on a pinned QEMU 11.1.4 Linux-user reference (the Debian amd64 package is checked by SHA-256; see `qemu-reference.sh`). Either native or QEMU must produce a value for a numerical pass. For a decoder-negative word, dual independent reference SIGILL plus exact terminal guest SIGILL for the tested word, PC and fault address in **all three** modes confirms lack of support (a separate count, not a value pass). A decoder-negative word with a valid independent architectural value can separately complete all three exact guest rejections as product-decoder unsupported; the original oracle value is retained and its digest recorded. An actual SIGILL for a decoder-positive word is a failure, even with perfectly matching terminal diagnostics. A decoder-positive word with two unsupported references remains an incomplete numerical test. A companion instruction causing SIGILL, host SIGKILL without the guest evidence, a timeout and a missing record never count. When the program runner logs a terminal guest SIGILL and fails to exit, the reader saves the raw guest diagnostic promptly and terminates only its own failed worker; the host exit status is recorded separately. Same-block consumers also use the loaded value, writeback base or result of an atomic operation.
+reservations. Baseline LSE covers ADD/CLR/EOR/SET, signed/unsigned MIN/MAX, SWP and CAS for every width and acquire/release variant. Recent LSUI/LSE128 encodings run on the same owned user pages and on a pinned QEMU 11.1.4 Linux-user reference (the Debian amd64 package is checked by SHA-256; see `qemu-reference.sh`). Either native or QEMU must produce a value for a numerical pass. The memory
+fixtures use the same actual guest SIGILL wire and exact reference/known-SIGILL
+gate as the reviewed FP batch, with a private signal stack separate from the
+measured SP. Both independent references must really signal at the target, and
+all three guest modes must independently prove matching SIGILL, before the
+dual-reference rejection table can count that word (never a value pass). A
+decoder-positive rejection is separately reported as a decoder/runtime
+discrepancy. If a valid independent oracle value exists, a guest SIGILL is a
+real product difference and must match its exact reviewed known-sigill entry;
+the original reference value digest is retained. A different fault PC, later
+input fault after earlier values, a companion fault, host exit code alone,
+terminal no-handler text, a timeout and missing receipts remain failures.
+Same-block consumers also use the loaded value, writeback base or result of an atomic operation.
 For MOPS, each selected CPY/CPYF/SET word is measured at its exact PC inside
 its architecturally required adjacent prologue/main/epilogue group. The
 destination overlaps below the source to specify forward copying; a snapshot
@@ -146,4 +177,3 @@ To add an ISA case, add its encoding and operand role to `memory.py`,
 delete only its matching backlog row and run the complete CI matrix.
 To add a system scenario, declare the independent value predicate and negative
 mutation in `memory-aux.py` alongside its fixture in `memory-system.c`.
-

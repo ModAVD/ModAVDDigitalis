@@ -6,6 +6,10 @@ import re
 
 CATEGORIES=("mem-offset", "mem-index", "mem-pair", "mem-structure",
             "mem-exclusive", "mem-lse", "mem-order")
+
+def tail_inputs(seed,weekly):
+    # Per-word six fixed and eight distinct weekly generated inputs.
+    return 8 if weekly else 0
 @dataclass(frozen=True)
 class Form:
     name: str

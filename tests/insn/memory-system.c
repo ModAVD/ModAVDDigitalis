@@ -64,8 +64,10 @@ static int swap;
 
 static void *worker(void *data) {
     uint64_t id=*(const uint64_t*)data;
+    fprintf(stderr,"contention worker %llu entered\n",(unsigned long long)id);
     int b=pthread_barrier_wait(&launch);
     if(b!=0 && b!=PTHREAD_BARRIER_SERIAL_THREAD) return (void*)1;
+    fprintf(stderr,"contention worker %llu released\n",(unsigned long long)id);
     for(unsigned i=0;i<NITER;i++){
         uint64_t arg=swap? id*NITER+i+1:1, old;
         if(swap) __asm__ volatile("swpal %x[in],%x[out],[%[p]]"
@@ -74,6 +76,7 @@ static void *worker(void *data) {
             :[out]"=&r"(old):[in]"r"(arg),[p]"r"(&shared):"memory");
         seen[id][i]=old;
     }
+    fprintf(stderr,"contention worker %llu finished\n",(unsigned long long)id);
     return NULL;
 }
 static int contention(int use_swap) {
@@ -83,6 +86,7 @@ static int contention(int use_swap) {
     for(unsigned i=0;i<NTHREAD;i++){
         ids[i]=i;
         if(pthread_create(&ts[i],NULL,worker,&ids[i])) return 8;
+        fprintf(stderr,"contention thread %u created\n",i);
     }
     for(unsigned i=0;i<NTHREAD;i++){void *v; if(pthread_join(ts[i],&v)||v) return 9;}
     /* Every value occurs once in an admissible linearization. Merely seeing
@@ -110,6 +114,7 @@ static void wait_epoch(_Atomic unsigned *word, unsigned n) {
 }
 static void *send_epochs(void *unused) {
     (void)unused;
+    fprintf(stderr,"ordering writer entered\n");
     for(unsigned n=1;n<=HANDOFFS;n++){
         wait_epoch(&acknowledged,n-1);
         __asm__ volatile("dmb ish":::"memory");
@@ -122,6 +127,7 @@ static void *send_epochs(void *unused) {
 static int ordering(void) {
     pthread_t writer;
     if(pthread_create(&writer,NULL,send_epochs,NULL)) return 26;
+    fprintf(stderr,"ordering writer created\n");
     unsigned wrong=0;
     for(unsigned n=1;n<=HANDOFFS;n++){
         wait_epoch(&published,n);
@@ -129,6 +135,7 @@ static int ordering(void) {
         wrong+=atomic_load_explicit(&payload,memory_order_relaxed)!=(n^0x5aa5U);
         __asm__ volatile("dmb ish":::"memory");
         atomic_store_explicit(&acknowledged,n,memory_order_relaxed);
+        if(n==1 || n==HANDOFFS) fprintf(stderr,"ordering acknowledged %u\n",n);
     }
     if(pthread_join(writer,NULL)) return 27;
     printf("handoffs=%d ordering_errors=%u\n",HANDOFFS,wrong);
@@ -147,14 +154,26 @@ static int exclusive(void) {
     for(unsigned i=0;i<128 && status;i++)
         __asm__ volatile("ldxr %x[t],[%[a]]; stxr %w[s],%x[v],[%[a]]"
            :[t]"=&r"(tmp),[s]"=&r"(status):[a]"r"(a),[v]"r"(value):"memory");
-    if(status||*a!=77||*b!=23||tmp!=11) return 23;
+    if(status||*a!=77||*b!=23||tmp!=11) {
+        fprintf(stderr,"exclusive matched status=%u first=%llu second=%llu loaded=%llu\n",
+            status,(unsigned long long)*a,(unsigned long long)*b,(unsigned long long)tmp);
+        return 23;
+    }
     value=88;
     __asm__ volatile("ldxr %x[t],[%[a]]; clrex; stxr %w[s],%x[v],[%[a]]"
         :[t]"=&r"(tmp),[s]"=&r"(status):[a]"r"(a),[v]"r"(value):"memory");
-    if(status!=1||*a!=77||*b!=23||tmp!=77) return 24;
+    if(status!=1||*a!=77||*b!=23||tmp!=77) {
+        fprintf(stderr,"exclusive cleared status=%u first=%llu second=%llu loaded=%llu\n",
+            status,(unsigned long long)*a,(unsigned long long)*b,(unsigned long long)tmp);
+        return 24;
+    }
     __asm__ volatile("ldxr %x[t],[%[a]]; stxr %w[s],%x[v],[%[b]]"
         :[t]"=&r"(tmp),[s]"=&r"(status):[a]"r"(a),[b]"r"(b),[v]"r"(value):"memory");
-    if(status!=1||*a!=77||*b!=23||tmp!=77) return 25;
+    if(status!=1||*a!=77||*b!=23||tmp!=77) {
+        fprintf(stderr,"exclusive different status=%u first=%llu second=%llu loaded=%llu\n",
+            status,(unsigned long long)*a,(unsigned long long)*b,(unsigned long long)tmp);
+        return 25;
+    }
     puts("match=0 clear=1 other_page=1 first=77 second=23"); return 0;
 }
 

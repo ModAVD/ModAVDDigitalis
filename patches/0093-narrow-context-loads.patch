@@ -1,0 +1,111 @@
+diff --git a/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc b/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc
+index dd185e4c..6dfa6bd5 100644
+--- a/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc
++++ b/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc
+@@ -23,6 +23,43 @@ bool IsNopRegMove(const berberis::MachineInsn* insn) {
+ 
+ // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++// W-register arguments frequently start as a 64-bit context load followed
++// by a self MOVL. After allocation the same physical register proves that
++// the wide value dies here. Narrow only ordinary X0..X30 slots, never a
++// faulting guest load, a spill, a reservation or a thread control field.
++bool FoldContextExtension(MachineIR* ir, MachineInsnList::iterator load,
++                          const berberis::MachineInsn* ext) {
++  auto* read = *load;
++  if (read->opcode() != kMachineOpMovqRegMemBaseDisp || read->RegAt(1) != kMachineRegRBP ||
++      read->has_side_effects() || read->recovery_bb() || read->recovery_pc() != kNullGuestAddr ||
++      ext->NumRegOperands() != 2 || ext->has_side_effects() || ext->recovery_bb() ||
++      ext->recovery_pc() != kNullGuestAddr) {
++    return false;
++  }
++  const auto dst = read->RegAt(0);
++  if (!dst.IsHardReg() || dst == kMachineRegRBP ||
++      ext->RegAt(0) != dst || ext->RegAt(1) != dst) {
++    return false;
++  }
++  const uint32_t disp = AsMachineInsnX86_64(read)->disp();
++  constexpr uint32_t first = offsetof(ThreadState, cpu.x[0]);
++  constexpr uint32_t last = offsetof(ThreadState, cpu.x[30]);
++  if (disp - first > last - first || (disp - first) % sizeof(uint64_t) != 0) return false;
++  const MemoryOperand mem{.base = kMachineRegRBP, .disp = static_cast<int32_t>(disp)};
++  switch (ext->opcode()) {
++    case kMachineOpMovlRegReg: *load = ir->NewInsn<MovlRegOp>(dst, mem); break;
++    case kMachineOpMovsxlqRegReg: *load = ir->NewInsn<MovsxlqRegOp>(dst, mem); break;
++    case kMachineOpMovzxblRegReg: *load = ir->NewInsn<MovzxblRegOp>(dst, mem); break;
++    case kMachineOpMovzxwlRegReg: *load = ir->NewInsn<MovzxwlRegOp>(dst, mem); break;
++    case kMachineOpMovsxblRegReg: *load = ir->NewInsn<MovsxblRegOp>(dst, mem); break;
++    case kMachineOpMovsxwlRegReg: *load = ir->NewInsn<MovsxwlRegOp>(dst, mem); break;
++    case kMachineOpMovsxbqRegReg: *load = ir->NewInsn<MovsxbqRegOp>(dst, mem); break;
++    case kMachineOpMovsxwqRegReg: *load = ir->NewInsn<MovsxwqRegOp>(dst, mem); break;
++    default: return false;
++  }
++  return true;
++}
++
+ // At the end of a block EOR/AND/ORR followed by CBZ/CBNZ can use the
+ // logic instruction's ZF directly. After allocation the copies between
+ // them are gone. Keep the test for mismatched widths or non-register inputs.
+@@ -69,10 +106,20 @@ void RemoveRedundantZeroTest(MachineInsnList& insns) {
+ 
+ void RemoveNopRegMoves(MachineIR* machine_ir) {
+   for (auto* machine_bb : machine_ir->bb_list()) {
+-    machine_bb->insn_list().remove_if(IsNopRegMove);
+     // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+-    RemoveRedundantZeroTest(machine_bb->insn_list());
++    auto& ops = machine_bb->insn_list();
++    for (auto it = ops.begin(); it != ops.end();) {
++      if (IsNopRegMove(*it) ||
++          (it != ops.begin() && FoldContextExtension(machine_ir, std::prev(it), *it))) {
++        it = ops.erase(it);
++      } else {
++        ++it;
++      }
++    }
++    RemoveRedundantZeroTest(ops);
++#else
++    machine_bb->insn_list().remove_if(IsNopRegMove);
+ #endif
+     // endregion
+   }
+diff --git a/cpu_emulation/backend/x86_64/remove_nop_reg_moves_test.cc b/cpu_emulation/backend/x86_64/remove_nop_reg_moves_test.cc
+index 47089779..5a8feaac 100644
+--- a/cpu_emulation/backend/x86_64/remove_nop_reg_moves_test.cc
++++ b/cpu_emulation/backend/x86_64/remove_nop_reg_moves_test.cc
+@@ -20,6 +20,35 @@ constexpr auto kMachineRegXMM5 = MachineRegs::kXMM5;
+ 
+ // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++TEST(MachineIRRemoveNopRegMovesTest, FoldOnlyInPlaceContextExtensions) {
++  for (int mode = 0; mode < 6; ++mode) {
++    Arena arena;
++    MachineIR ir(&arena);
++    auto* bb = ir.NewBasicBlock();
++    MachineIRBuilder builder(&ir);
++    builder.StartBasicBlock(bb);
++    const int32_t disp = mode == 3 ? offsetof(ThreadState, cpu.flags)
++                                  : offsetof(ThreadState, cpu.x[7]);
++    builder.Gen<MovqRegOp>(kMachineRegRBX,
++                           {.base = mode == 2 ? kMachineRegRCX : kMachineRegRBP, .disp = disp});
++    if (mode == 4) builder.Gen<MovlRegImm>(kMachineRegRCX, 1);
++    if (mode == 5) {
++      builder.Gen<MovsxlqRegReg>(kMachineRegRBX, kMachineRegRBX);
++    } else {
++      builder.Gen<MovlRegReg>(mode == 1 ? kMachineRegRCX : kMachineRegRBX, kMachineRegRBX);
++    }
++    builder.Gen<Jump>(kNullGuestAddr);
++    const auto size = bb->insn_list().size();
++    RemoveNopRegMoves(&ir);
++    EXPECT_EQ(bb->insn_list().size(), size - (mode == 0 || mode == 5));
++    const auto* first = bb->insn_list().front();
++    EXPECT_EQ(first->opcode(), mode == 0 ? kMachineOpMovlRegMemBaseDisp
++                               : mode == 5 ? kMachineOpMovsxlqRegMemBaseDisp
++                                           : kMachineOpMovqRegMemBaseDisp);
++    EXPECT_EQ(AsMachineInsnX86_64(first)->disp(), static_cast<uint32_t>(disp));
++  }
++}
++
+ TEST(MachineIRRemoveNopRegMovesTest, LogicMayFeedMatchingRegisterZeroBranch) {
+   for (int mode = 0; mode < 5; ++mode) {
+     Arena arena;

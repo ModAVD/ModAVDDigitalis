@@ -58,7 +58,13 @@ def main():
                 row["status"]="unavailable-no-MTE-HWCAP"
             elif case.startswith("threads-") and native and r.returncode==-signal.SIGILL:
                 row["status"]="unavailable-native-LSE"
-        except (OSError,ValueError,subprocess.TimeoutExpired) as e:
+        except subprocess.TimeoutExpired as e:
+            def captured(data):
+                if isinstance(data,bytes): return data.decode("utf-8","replace")
+                return data or ""
+            row={"status":"failed","error":str(e),"value":captured(e.stdout)[-1600:],
+                 "stderr":captured(e.stderr)[-4096:],"returncode":None}
+        except (OSError,ValueError) as e:
             row={"status":"failed","error":str(e)}
         row["seconds"]=round(time.monotonic()-start,3)
         rows[case]=row

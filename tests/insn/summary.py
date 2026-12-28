@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle,descriptors,check
+import oracle,descriptors,check,sigill_protocol
 
 
 def main():
@@ -36,8 +36,9 @@ def main():
     heavy_only_passed=[]
     undefined_confirmations=[]
     native_defined_guest_undefined=[]
-    both_references_undefined=[]
-    decoder_unsupported=[]
+    decoder_defined_guest_undefined=[]
+    dual_sigill=[]
+    memory_decoder_unsupported=[]
     for category in descriptors.CATEGORIES:
         manifest_path=a.refs/category/"manifest.json"
         if not manifest_path.is_file():
@@ -73,63 +74,55 @@ def main():
             mode_totals[category,mode]=(len(got),report["elapsed"])
             for key,entry in got.items():
                 by_key.setdefault(key,{})[mode]=entry
+                if getattr(descriptors.OWNERS[category],"observe_tiers",False) and entry["status"] in ("passed","known-failure"):
+                    paths=entry.get("executed_paths","")
+                    if len(paths)!=entry["case_count"] or set(paths)-set("HLIhl"):
+                        errors.append(f"{key}/{mode}: missing runtime tier witness for formal FP input")
                 if mode=="two-gear":
-                    defined,lite,heavy=support.get(entry["word"],(False,False,False))
-                    if defined and heavy and not lite:
+                    defined,lite,heavy=support[entry["word"]]
+                    if defined and heavy and not lite and entry["status"]!="undefined-confirmed":
                         if entry["expected_tier"]!="heavy" or not entry.get("heavy_before") or not entry.get("tier_after"):
                             errors.append(f"{key}: heavy-only test missing heavy evidence")
                         elif entry["status"] in ("passed","known-failure"):
                             heavy_only_passed.append(key)
-                if entry["status"] in ("undefined-confirmed","decoder-unsupported-confirmed"):
+                if entry["status"]=="undefined-confirmed":
                     if memory:
-                        target=entries.get(key,{})
-                        receipt=support.get(target.get("word"),(None,None,None))
-                        observed=check.guest_rejection_status(receipt[0],entry.get("guest_undefined"),
-                            target,entry.get("source"),references.get("native",{}).get(key),
-                            references.get("qemu",{}).get(key))
-                        if observed!=entry["status"]:
-                            errors.append(f"{category}/{key}/{mode}: unsupported classification does not agree with decoder and real reference receipts")
-                        elif observed=="decoder-unsupported-confirmed" and not re.fullmatch(r"[a-f0-9]{64}",entry.get("reference_value_sha256","")):
-                            errors.append(f"{category}/{key}/{mode}: missing complete reference value digest")
-                    elif entry["status"]=="undefined-confirmed":
-                        undefined_confirmations.append((key,mode))
-                        if entry.get("source") in ("native+qemu","native-only-qemu-sigill"):
-                            native_defined_guest_undefined.append((key,mode))
-                elif entry["status"] not in ("passed","known-failure"):
+                        target=entries.get(key)
+                        kind=check.memory_reference_kind(entry.get("source"),target,
+                                    references.get("native",{}).get(key),references.get("qemu",{}).get(key)) if target else None
+                        if not check.exact_memory_sigill(entry,target) or kind is None:
+                            errors.append(f"{category}/{key}/{mode}: no exact guest wire and independent reference receipts")
+                            continue
+                        if kind=="value":
+                            if not re.fullmatch(r"[a-f0-9]{64}",entry.get("reference_value_sha256","")):
+                                errors.append(f"{category}/{key}/{mode}: missing independently observed value digest")
+                                continue
+                            if not support[entry["word"]][0]:
+                                memory_decoder_unsupported.append((category,key,mode,entry["word"],entry.get("source","-"),
+                                     entry["reference_value_sha256"]))
+                    undefined_confirmations.append((key,mode))
+                    if support[entry["word"]][0]:
+                        decoder_defined_guest_undefined.append((key,mode,entry.get("source","-"),entry.get("guest_fault_pc")))
+                    if entry.get("reference_supported"):
+                        native_defined_guest_undefined.append((key,mode))
+                if entry["status"] not in ("passed","known-failure","undefined-confirmed"):
                     errors.append(f"{category}/{key}/{mode}: {entry['status']} {entry.get('error','')}")
         if memory and set(references)=={"native","qemu"}:
-            # A decoder-negative rejection is complete only with exact
-            # evidence in all three modes. A decoder-positive SIGILL or lack
-            # of independent value remains a real failure/pending oracle.
             for key,entry in entries.items():
                 n=references["native"].get(key,{}); q=references["qemu"].get(key,{})
+                if check.memory_reference_kind("native+qemu-undefined",entry,n,q)!="dual-sigill":
+                    continue
                 modes=by_key.get(key,{})
-                defined=support.get(entry["word"],(None,None,None))[0]
-                if not any(row["status"] in ("undefined-confirmed","decoder-unsupported-confirmed") for row in modes.values()) and q.get("status") not in ("reference-unavailable","undefined-confirmed"):
-                    continue
-                status_set={row["status"] for row in modes.values()}
-                sources={row.get("source") for row in modes.values()}
-                if set(modes)!=set(oracle.MODES) or len(status_set)!=1 or len(sources)!=1 or any(
-                        check.guest_rejection_status(defined,row.get("guest_undefined"),entry,row.get("source"),n,q)!=row["status"]
+                if set(modes)!=set(oracle.MODES) or any(row["status"]!="undefined-confirmed" or
+                        row.get("source")!="native+qemu-undefined" or not check.exact_memory_sigill(row,entry)
                         for row in modes.values()):
-                    errors.append(f"{category}/{key}: no complete exact decoder-negative rejection across all modes")
-                    continue
-                status=next(iter(status_set)); source=next(iter(sources))
-                if status=="undefined-confirmed":
-                    both_references_undefined.append((category,key,entry["word"],entry["asm"]))
-                    undefined_confirmations.extend((key,mode) for mode in oracle.MODES)
-                elif status=="decoder-unsupported-confirmed":
-                    digests={row.get("reference_value_sha256","") for row in modes.values()}
-                    if len(digests)!=1 or not re.fullmatch(r"[a-f0-9]{64}",next(iter(digests))):
-                        errors.append(f"{category}/{key}: invalid or different independent value digests")
-                        continue
-                    decoder_unsupported.append((category,key,entry["word"],entry["asm"],source,next(iter(digests))))
+                    errors.append(f"{category}/{key}: dual reference SIGILL without all three actual guest rejections")
                 else:
-                    errors.append(f"{category}/{key}: both references unavailable; numeric result not established")
-    Path("both-references-guest-undefined.tsv").write_text("category\tkey\tword\tassembly\n"+"\n".join(
-        "\t".join(row) for row in both_references_undefined)+"\n")
-    Path("decoder-unsupported.tsv").write_text("category\tkey\tword\tassembly\treference source\treference value SHA256\n"+"\n".join(
-        "\t".join(row) for row in decoder_unsupported)+"\n")
+                    dual_sigill.append((category,key,entry["word"],str(int(support[entry["word"]][0]))))
+    Path("both-references-guest-undefined.tsv").write_text("category\tkey\tword\tdecoder_defined\n"+
+        "".join("\t".join(row)+"\n" for row in dual_sigill))
+    Path("decoder-unsupported.tsv").write_text("category\tkey\tmode\tword\treference source\treference value SHA256\n"+
+        "".join("\t".join(row)+"\n" for row in memory_decoder_unsupported))
     # The process-level scenarios have their own denominator; never turn a
     # missing HW capability or missing shard into an instruction value pass.
     import importlib.util
@@ -157,10 +150,76 @@ def main():
         entry=by_key.get(key,{}).get(mode)
         if entry is None or not 0<=case<entry["case_count"]:
             errors.append(f"known failure is no longer tested: {key}/{mode}/{case}")
+    # The same gate as the per-mode checker, recomputed from the receipts.
+    known_sigill=sigill_protocol.read_known(oracle.HERE/"known-sigill.txt")
+    seen_sigill={(key,mode):by_key[key][mode].get("source") for key,mode in undefined_confirmations
+                 if sigill_protocol.needs_review(by_key[key][mode].get("source"))}
+    for item in sorted(known_sigill.keys()|seen_sigill.keys()):
+        if known_sigill.get(item)!=seen_sigill.get(item):
+            errors.append(f"SIGILL list and results differ: {item[0]}/{item[1]}: "
+                          f"listed {known_sigill.get(item)}, observed {seen_sigill.get(item)}")
+    # The per-mode checker binds every wrong value; the aggregate independently
+    # catches retired categories or keys for which the checker never ran.
+    known_fp_inputs=known_fp_rows=0
+    fp_index={}
+    for path in sorted((oracle.HERE/"known-fp").glob("*.json")):
+        spec=json.loads(path.read_text())
+        category,mode=spec["category"],spec["mode"]
+        if category not in descriptors.CATEGORIES or mode not in oracle.MODES or path.name!=f"{category}--{mode}.json":
+            errors.append(f"unexpected or unscheduled FP error manifest: {path.name}")
+            continue
+        for key in spec["rows"]:
+            entry=by_key.get(key,{}).get(mode,{})
+            if entry.get("status")!="known-failure" or not entry.get("wrong_value_inputs"):
+                errors.append(f"reviewed numerical discrepancy no longer has a matching result: {category}/{key}/{mode}")
+            else:
+                known_fp_inputs+=entry["wrong_value_inputs"]
+                known_fp_rows+=1
+                fp_index.setdefault(category,{}).setdefault(key,{})[mode]=entry["wrong_value_inputs"]
     lines=["# ARM64 comparisons","## Known wrong results"]
+    lines.append(f"Scalar FP: {known_fp_inputs} confirmed wrong input observations in {known_fp_rows} variant/mode rows (not passing results). See tests/insn/known-fp/README.md and the exact per-input manifests.")
+    # The GitHub step summary has a 1 MiB ceiling. Enumerate *every* wrong
+    # variant/mode here; link its full input/expected/actual/tier tables rather
+    # than printing hundreds of thousands of duplicate register snapshots.
+    repo=os.getenv("GITHUB_REPOSITORY","")
+    sha=os.getenv("GITHUB_SHA","")
+    version=f"{os.getenv('GITHUB_SERVER_URL','https://github.com')}/{repo}/blob/{sha}/tests/insn/known-fp/" if repo and sha else "tests/insn/known-fp/"
+    for category,items in sorted(fp_index.items()):
+        lines += ["",f"<details><summary>{category}: {len(items)} affected test variants, all listed</summary>","",
+                  "Per-input expected/actual bytes and measured tiers: "+", ".join(
+                      f"[{mode}]({version}{category}--{mode}.json)" for mode in oracle.MODES),"",
+                  "| Encoding / variant | Instruction | "+" | ".join(oracle.MODES)+" |",
+                  "|---|---|"+"---:|"*len(oracle.MODES)]
+        for key,modes in sorted(items.items()):
+            asm=next(iter(by_key[key].values()))["asm"].split()[0]
+            lines.append(f"| `{key}` | {asm} | "+" | ".join(str(modes.get(mode,"-")) for mode in oracle.MODES)+" |")
+        lines += ["","</details>",""]
     listed=[s for s in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines() if s and not s.startswith("#")]
-    lines.extend(["- "+s for s in listed] or ["None."])
-    lines.append("Tagged anonymous memory (not a value pass if unavailable): "+(", ".join(no_mte) if no_mte else "all active")+". See memory-scenarios.tsv.")
+    memory_known={}
+    other=[]
+    for line in listed:
+        if line.startswith("insn "):
+            item=json.loads(line[5:])
+            row=by_key.get(item["key"],{}).get(item["mode"],{})
+            if oracle.OWNERS.get(row.get("category",""))==mem or (
+                    row and mem and mem.form(int(row["word"],16),row["form"])):
+                modes=memory_known.setdefault(item["key"],{})
+                modes[item["mode"]]=modes.get(item["mode"],0)+1
+                continue
+        other.append(line)
+    lines.extend(["- "+s for s in other] or ["None."])
+    if memory_known:
+        # Keep every affected variant/mode visible without overflowing the
+        # step-summary limit; the reviewed exact per-input field bytes are
+        # all in known-failures.txt.
+        lines.extend(["","Memory numeric errors (not passes): "+str(sum(sum(m.values()) for m in memory_known.values()))+
+                      " fixed input/mode observations. Full records: tests/known-failures.txt.",
+                      "| Encoding / variant | "+" | ".join(oracle.MODES)+" |",
+                      "|---|"+"---:|"*len(oracle.MODES)])
+        for k,modes in sorted(memory_known.items()):
+            lines.append("| "+k+" | "+" | ".join(str(modes.get(mode,"-")) for mode in oracle.MODES)+" |")
+    lines.append("Tagged anonymous memory (not a value pass if unavailable): "+
+                 (", ".join(no_mte) if no_mte else "all active")+". See memory-scenarios.tsv.")
     counts={"supported-pending":0,"decoder-undefined-unverified":0,"not-classified":0}
     pending_rows=[]
     for word,mn in pending.items():
@@ -176,13 +235,16 @@ def main():
             deferred.append(f"{word}\t{name}\t{reason}\t{receipt if receipt is not None else 'unmeasured'}")
     Path("native-defined-guest-undefined.tsv").write_text("encoding\tmode\n"+"".join(
         f"{key}\t{mode}\n" for key,mode in sorted(native_defined_guest_undefined)))
+    Path("decoder-defined-guest-undefined.tsv").write_text("encoding\tmode\treference\tguest_fault_pc\n"+"".join(
+        f"{key}\t{mode}\t{source}\t{pc}\n" for key,mode,source,pc in sorted(decoder_defined_guest_undefined)))
     Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\n"+"\n".join(deferred)+"\n")
     lines += ["",f"Heavy-only (lite=0,heavy=1) inventory: {heavy_only_full} words; "
               f"selected and evidenced: {len(heavy_only_passed)} entries: {', '.join(heavy_only_passed)}.",
               f"Undefined confirmations (separate from value passes): {len(undefined_confirmations)}.",
-              f"Decoder-negative, dual-reference SIGILL and all three exact guest SIGILL confirmations: {len(both_references_undefined)} entries.",
-              f"Architecture value available, decoder-negative exact guest rejection (all three modes, not a value pass): {len(decoder_unsupported)} entries.",
+              f"Memory words with dual independent SIGILL and all three precise guest SIGILL: {len(dual_sigill)}.",
+              f"Memory decoder-negative rejections with architectural oracle values: {len(memory_decoder_unsupported)} mode observations (not value passes).",
               f"ARM-native values exist but Digitalis raises undefined: {len(native_defined_guest_undefined)} encoding/mode entries.",
+              f"Decoder marked defined, but actual guest execution signaled SIGILL: {len(decoder_defined_guest_undefined)} encoding/mode entries.",
               f"Additional deferred words with explicit names/reasons: {len(deferred)}.",
               f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "
               f"{len(selected)} including field variants. Remaining: {counts}.",
@@ -191,6 +253,27 @@ def main():
               "|---|---|---:|---:|"]
     for (cat,mode),(count,elapsed) in sorted(mode_totals.items()):
         lines.append(f"| {cat} | {mode} | {count} | {elapsed:.2f} |")
+    fp_wrong=sum(e.get("wrong_value_inputs",0) for modes in by_key.values() for e in modes.values())
+    fp_known=sum(e.get("wrong_value_inputs",0) for modes in by_key.values() for e in modes.values()
+                 if e["status"]=="known-failure")
+    if fp_wrong:
+        lines.extend(["", f"Numerically wrong formal FP inputs: {fp_wrong}; of these, exactly matched known wrong results: {fp_known}. These are not value passes."])
+    fp_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values())
+    if fp_random:
+        lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. A test fails on them only when it gets registers wrong that the list never shows for it."])
+    observed = {}
+    for modes in by_key.values():
+        for mode, entry in modes.items():
+            if "executed_paths" in entry:
+                totals = observed.setdefault(mode, {k:0 for k in "HLIhl"})
+                for k in totals:
+                    totals[k] += entry["executed_paths"].count(k)
+    if observed:
+        lines += ["", "## Formal FP execution paths", "Observed paths, including inputs with numerical mismatches; these counts do not denote value passes.", "",
+                  "| Mode | Heavy | Lite | Interpreter | Heavy to interpreter | Lite to interpreter |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for mode, counts in sorted(observed.items()):
+            lines.append("| "+mode+" | "+" | ".join(str(counts[k]) for k in "HLIhl")+" |")
     lines += ["",f"Failures (including missing receipts): {len(errors)}."]
     lines.extend("- "+err for err in errors[:40])
     print("\n".join(lines))

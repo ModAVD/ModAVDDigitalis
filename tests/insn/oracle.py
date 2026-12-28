@@ -135,7 +135,7 @@ def entry_seeds(entry,meta,chunk):
     if owner.__name__=="integer":
         return seeds(entry["word"],meta["seed"],chunk["stack"],meta["weekly"])
     result=owner.seeds(entry,meta["seed"],chunk["stack"],meta["weekly"],chunk["symbols"],LAYOUT)
-    if not 0<len(result)<=MAX_CASES or any(len(b)!=RECORD for b in result):
+    if not 0<len(result)<=getattr(owner,"MAX_INPUTS",MAX_CASES) or any(len(b)!=RECORD for b in result):
         raise ValueError(f"{entry['key']}: invalid input record count or size")
     return result
 
@@ -144,7 +144,7 @@ def adr(reg,label):
     return [f"adrp {reg},{label}",f"add {reg},{reg},:lo12:{label}"]
 
 
-def source(entries,heavy_only=frozenset(),literal_pattern=None):
+def source(entries,heavy_only=frozenset(),literal_pattern=None,signal_receipt=False,memory_layout=False):
     # All control metadata lives in ordinary fixed objects. No tested stack
     # address is dereferenced. TPIDR_EL0 is used solely as an X30 scratch slot
     # after leaving the instruction region, then restored before service I/O.
@@ -235,7 +235,7 @@ def source(entries,heavy_only=frozenset(),literal_pattern=None):
     # Relocations of literal instructions are part of the issued encoding. Keep
     # the entire signed imm19:00 range inside our read-only executable segment,
     # even for the first/last probe. No candidate word is rewritten.
-    literal=any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries)
+    literal=memory_layout and any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries)
     if literal:
         if literal_pattern is None: raise ValueError("missing address-specific literal payload")
         lit=json.dumps(str(literal_pattern.resolve()))
@@ -246,9 +246,19 @@ def source(entries,heavy_only=frozenset(),literal_pattern=None):
     out += [f".quad entry_{ix}" for ix in range(len(entries))]
     out += ['warm_byte: .ascii "W"',".data",".byte 0",".bss",".balign 16","header: .skip 24","meta: .skip 32",
             "original_tls: .skip 8",".balign 16",f"state: .skip {RECORD}",
-            ".balign 65536",".skip 65392",f"data_arena: .skip {LAYOUT.size-start}",
-            ".balign 4096",".skip 4096","exclusive_other: .skip 32",f"seed_buf: .skip {RECORD*MAX_CASES}",
+            ]
+    if memory_layout:
+        # Only the memory batches use this larger/aligned mapping. Do not
+        # relocate the already reviewed integer and FP fixtures.
+        out += [".balign 65536",".skip 65392",f"data_arena: .skip {LAYOUT.size-start}",
+                ".balign 4096",".skip 4096","exclusive_other: .skip 32"]
+    else:
+        out.append(f"data_arena: .skip {LAYOUT.size-start}")
+    out += [f"seed_buf: .skip {RECORD*MAX_CASES}",
             ".balign 4096",".skip 8192","safe_stack:",'.section .note.GNU-stack,"",%progbits']
+    if signal_receipt:
+        import sigill_protocol
+        sigill_protocol.install(out,alternate_stack=memory_layout)
     return "\n".join(out)+"\n"
 
 
@@ -269,8 +279,9 @@ def build(args):
     manifest={"category":args.category,"seed":args.seed,"weekly":args.weekly,
               "corpus":len(rows),"pending":len(pending),"corpus_tested":len(original),
               "corpus_sha256":hashlib.sha256(args.corpus.read_bytes()).hexdigest(),"chunks":[]}
+    memory_layout=args.category.startswith("mem-")
     literal_pattern=None
-    if any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries):
+    if memory_layout and any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries):
         literal_pattern=args.output/"literal-payload.bin"
         # Unique nonzero-ish dwords at every offset, so a nearby or wrongly
         # sign-extended literal address does not silently load the same zeros.
@@ -279,7 +290,9 @@ def build(args):
     for lo in range(0,len(entries),128):
         chunk=entries[lo:lo+128]; elf=args.output/f"probe-{lo//128:03d}"
         src=elf.with_suffix(".S"); obj=elf.with_suffix(".o")
-        src.write_text(source(chunk,heavy_only,literal_pattern))
+        src.write_text(source(chunk,heavy_only,literal_pattern,
+                              signal_receipt=memory_layout or getattr(OWNERS[args.category],"observe_tiers",False),
+                              memory_layout=memory_layout))
         subprocess.run(["as","-o",obj,src],check=True)
         subprocess.run(["ld","-static","-o",elf,obj],check=True)
         syms=subprocess.check_output(["nm","-n",elf],text=True)
@@ -287,9 +300,11 @@ def build(args):
         pcs=[addr for name,addr in addresses.items() if name.startswith("probe_")]
         asm=subprocess.check_output(["objdump","-d","--start-address="+str(min(pcs)-4),
                                      "--stop-address="+str(max(pcs)+8),elf],text=True)
-        dis={int(m[1]):m[2].strip() for m in re.finditer(
-              r"^\s*[0-9a-f]+ <probe_(\d+)>:\n\s*[0-9a-f]+:\s+[0-9a-f]+\s+([^\n]+)",asm,re.M)}
-        if len(dis)!=len(chunk): raise ValueError(f"probe site missing: {elf}")
+        decoded={int(m[1]):(m[2],m[3].strip()) for m in re.finditer(
+              r"^\s*[0-9a-f]+ <probe_(\d+)>:\n\s*[0-9a-f]+:\s+([0-9a-f]{8})\s+([^\n]+)",asm,re.M)}
+        if len(decoded)!=len(chunk) or any(decoded[ix][0]!=w for ix,(_,w,_) in enumerate(chunk)):
+            raise ValueError(f"probe site missing or raw word changed: {elf}")
+        dis={ix:value[1] for ix,value in decoded.items()}
         manifest["chunks"].append({"elf":elf.name,"stack":addresses["safe_stack"],
             "symbols":{"data_arena":addresses["data_arena"],"safe_stack":addresses["safe_stack"]},"entries":[
             {"key":k,"word":w,"chain":c,"pc":addresses[f"probe_{ix}"],"hot_pc":addresses.get(f"hot_{ix}",addresses[f"probe_{ix}"]),"end_pc":addresses[f"end_{ix}"],"asm":dis[ix],
