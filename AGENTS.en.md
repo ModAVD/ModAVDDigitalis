@@ -26,7 +26,7 @@ The general rules (which language to write in, what goes in a PR description, ca
 - This needs no build: `python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v`. It checks the numbering and the groups of the patches, and needs the `patch` command. On Windows, use `python` instead of `python3`, and the `usr\bin\patch.exe` of Git for Windows. If you changed `bench/workloads/android.py`, also run `python3 -B -I bench/workloads/test_android.py`.
 - If you changed a patch or the upstream version, test the component built by CI on an instance, as described in [bench/README.en.md](bench/README.en.md). That only measures CPU translation speed, so run games as well. Say in the PR what you tested and how it went.
 - CI has no privacy scan. Before you push, scan with the script from ModAVD: `python <ModAVD repository>/scripts/privacy.py .`.
-- Once `SHA256SUMS` is replaced, the `component` check must pass before the PR is merged. GitHub does not block a PR whose checks failed, so look before you merge.
+- Once `SHA256SUMS` is replaced, the `component` check must pass before the PR is merged. PRs are merged through the merge queue, which requires only the summary check `all-checks`; when you add a job to `ci.yml`, add it to the `needs` of `all-checks` too.
 
 ## Issues and releases
 
