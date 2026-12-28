@@ -120,6 +120,10 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0082-short-lifetimes-and-copy-exports`](0082-short-lifetimes-and-copy-exports.patch) | 单个字内的短生存期只计算一次占用掩码，出口和只通向汇合点的块跳过复制列表导出。 | Reuse a single occupancy mask for short live ranges and skip copy exports at exits and before joins. |
 | [`0085-guarded-return-dispatch`](0085-guarded-return-dispatch.patch) | 热点区域升级时采样链接寄存器，返回地址匹配时直接读取可更新的转译槽。 | Sample the link register at promotion and load the mutable dispatch slot directly on matching ARM64 returns. |
 | [`0086-inline-integer-loop-leaves`](0086-inline-integer-loop-leaves.patch) | 将热点循环调用的邻近短整数函数一起编译，保留链接寄存器和循环信号检查。 | Inline nearby short integer leaf functions in hot loops, retaining the link register and backedge signal checks. |
+| [`0104-reuse-translation-tracking`](0104-reuse-translation-tracking.patch) | 每个分区直接记录第一段翻译中的代码，其他并发任务仍用有序表。 | Each shard tracks its first in-flight translation inline and uses the ordered map for concurrent work. |
+| [`0105-lite-register-promotion`](0105-lite-register-promotion.patch) | 轻量翻译器在替换已有的寄存器映射时省去容量检查，指令结束时统一回收临时寄存器。 | The lite translator skips the capacity check when replacing an existing register mapping and reclaims temporaries at the end of each instruction. |
+| [`0106-lite-mapped-read`](0106-lite-mapped-read.patch) | 轻量翻译器读取已有映射的通用寄存器时直接返回。只有缺少映射时才生成加载代码。 | Return mapped general registers immediately in the lite translator and emit loads only on a miss. |
+| [`0107-lite-constant-prefix`](0107-lite-constant-prefix.patch) | 轻量翻译器只对立即数数据处理类指令尝试常量折叠，其他指令直接解码。 | Only try constant folding on data-processing immediate prefixes in the lite translator. |
 
 ## 更换代码和系统接口 / Replaced code and system interfaces
 
