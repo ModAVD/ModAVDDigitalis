@@ -28,8 +28,12 @@ def main():
     undefined_confirmations=[]
     native_defined_guest_undefined=[]
     for category in descriptors.CATEGORIES:
-        manifest=json.loads((a.refs/category/"manifest.json").read_text())
-        entries={e["key"]:e for c in manifest["chunks"] for e in c["entries"]}
+        try:
+            manifest=json.loads((a.refs/category/"manifest.json").read_text())
+            entries={e["key"]:e for c in manifest["chunks"] for e in c["entries"]}
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            errors.append(f"{category}: missing or invalid oracle manifest: {exc}")
+            continue
         # Check planned inventory against an independent reconstruction.
         expected={k for k,_,_ in descriptors.entries(selected,category)}
         if expected!=set(entries):
