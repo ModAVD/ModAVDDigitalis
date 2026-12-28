@@ -62,6 +62,8 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0089-table-selectors`](0089-table-selectors.patch) | 用饱和加法和字节重排处理向量查表，减少越界判断。 | Use saturating addition and byte shuffles to reduce bounds checks in vector table lookups. |
 | [`0090-lite-fma-operands`](0090-lite-fma-operands.patch) | 轻量转译器直接读取单精度向量乘加的操作数，保留特殊值和舍入检查。 | Fold operand loads into single-precision vector FMAs and broadcasts while preserving exceptional-result checks. |
 | [`0091-share-byte-multipliers`](0091-share-byte-multipliers.patch) | 相邻字节乘法共用扩宽后的乘数，临时乘积被覆盖时可跨寄存器合并求和。 | Reuse widened byte multipliers and fuse pairwise sums into a different register when the product is overwritten. |
+| [`0101-narrow-pairwise`](0101-narrow-pairwise.patch) | 用移位和打包计算相邻字节之和，以及相邻字节或半字的最大、最小值。两个来源相同时只计算一次。 | Use shifts and packing for pairwise byte sums and byte or halfword minima and maxima. Fold identical inputs only once. |
+| [`0102-unsigned-vector-compare`](0102-unsigned-vector-compare.patch) | 用无符号最小值和相等比较翻译向量 `CMHS` 和 `CMHI`。宿主没有对应位宽的无符号最小值指令时保留原路径。 | Lower vector `CMHS` and `CMHI` with unsigned minimum and equality. Keep the previous path if the host has no unsigned minimum instruction for that lane width. |
 
 ## 内存访问和屏障 / Memory access and barriers
 
@@ -77,6 +79,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0056-lite-redundant-pcrel`](0056-lite-redundant-pcrel.patch) | `ADR` 或 `ADRP` 算出的地址已在目标寄存器里时，轻量翻译器省去重复写入。 | The lite translator skips redundant writes when the destination already holds the address computed by `ADR` or `ADRP`. |
 | [`0057-lite-adjacent-qpair-forward`](0057-lite-adjacent-qpair-forward.patch) | 成对加载两个 128 位向量后立即按原顺序存储时，轻量翻译器可直接复用宿主寄存器里的值。 | When a pair of 128-bit vectors is loaded and immediately stored in the same order, the lite translator can reuse the values in host registers. |
 | [`0060-residence-byte-store-correctness`](0060-residence-byte-store-correctness.patch) | 进出生成的代码时，只写一个字节的 `residence` 标志，避免覆盖相邻的线程状态。 | Writes just one byte for the `residence` flag when entering or leaving generated code, preserving adjacent thread state. |
+| [`0103-indexed-base`](0103-indexed-base.patch) | 优化翻译器可在多次索引访问间复用基址检查。检查失败或短循环末尾的基址下一轮就要重载时，仍清除完整地址的标签。 | Reuse a base check across indexed accesses. Mask the effective address after a failed check or at the tail of a short loop that reloads the pointer. |
 
 ## 启动、翻译和优化 / Startup, translation and optimization
 
