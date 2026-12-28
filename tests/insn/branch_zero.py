@@ -30,6 +30,7 @@ def assembly(entries,heavy_only,layout):
     out+=["b zero_fell",".section .rodata",".balign 8","zero_table:"]
     out += [f".quad entry_{i}" for i in range(len(entries))]
     out+=[".global zero_pcs","zero_pcs:"]+[f".quad probe_{i}" for i in range(len(entries))]
+    out+=[".global zero_words","zero_words:"]+[f".word 0x{w}" for _,w,_ in entries]
     out+=[".bss",".balign 4096",".skip 8192",".global safe_stack","safe_stack:",
           '.section .note.GNU-stack,"",%progbits']
     return "\n".join(out)+"\n"

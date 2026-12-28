@@ -111,7 +111,9 @@ cross-process comparison. The numeric return link produced by BL/BLR is never ma
 observed only when a POSIX timer interrupts that fixture at its measured PC.
 The handler reads its own registers from the signal frame, never edits it,
 and returns to its own checkpoint. Fall-through uses ordinary independent
-assembly capture. For FEAT_PAuth_LR the test makes a normal direct call, signs its own return
+assembly capture. BLR XZR is not redirected to a mapped test label: the same
+signal fixture requires SEGV_MAPERR, si_addr=0, PC=0 and the unmasked PC+4
+link from the actual instruction. For FEAT_PAuth_LR the test makes a normal direct call, signs its own return
 address at function entry and returns to the caller with the unchanged raw
 corpus instruction. Both key variants are included. Process-local signatures
 are checked privately before the successful return record is normalized. Additional fixed-label

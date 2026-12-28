@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory() as tmp:
 import branch_zero
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
-    words=("14000000","94000000","54000000","34000000","35000000","37000010")
+    words=("14000000","94000000","54000000","34000000","35000000","37000010","d63f03e0")
     entries=[(w,w,False) for w in words]
     fixture=branch.Fixture(entries,set())
     (path/"z.S").write_text(oracle.source(entries,fixture=fixture))
@@ -105,4 +105,4 @@ with tempfile.TemporaryDirectory() as tmp:
             branch.check_reference(e,inputs,values,oracle.LAYOUT,syms)
             if worker.ask(index,[inputs[0]],16)!=b"W":raise ValueError("self-loop warm failed")
     finally: worker.stop()
-    print("Bounded exact-PC self-loops and independent fall-through capture validated.")
+    print("Bounded exact-PC self-loops, fall-through and actual BLR XZR null-target fault validated.")

@@ -23,6 +23,7 @@ class Form:
 def decode(n):
     if n & 0xffc0001f == 0x5500001f and (n>>5&65535)>=12:
         return Form("retabsppc" if (n>>21)&1 else "retaasppc","branch-auth-pc")
+    if n==0xd63f03e0:return Form("blr","branch-zero")  # BLR XZR must fault at unmapped address zero
     auth=branch_auth.kind(n)
     if auth:return Form(auth[0],"branch-auth")
     if n & 0x1f000000 == 0x10000000:
@@ -172,7 +173,7 @@ class Fixture:
         self.auth=any(decode(int(w,16)).category.startswith('branch-auth') for _,w,_ in items)
         def zero(w):
             n=int(w,16);f=decode(n)
-            return bool(imm(n,f) and distance(n,f)==0)
+            return n==0xd63f03e0 or bool(imm(n,f) and distance(n,f)==0)
         self.zero=all(zero(w) for _,w,_ in items)
         if self.zero:return
         for ix,(key,word,chain) in enumerate(items):
@@ -287,6 +288,8 @@ def check_reference(entry,blobs,raw,layout,symbols):
         flow=entry["chain"].get("flow") if isinstance(entry.get("chain"),dict) else None
         if flow:
             branchflows.expected(flow,entry["index"],pc,i,get,put,symbols);mark=1
+        elif n==0xd63f03e0:
+            mark=2  # actual synchronous null-target fault, not fall-through or timer
         elif form.category=="branch-auth-pc":
             put("X30",symbols[f"flow_authret_{entry['index']}"]);mark=1
         elif form.category=="branch-address":
