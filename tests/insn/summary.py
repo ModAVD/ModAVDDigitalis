@@ -118,6 +118,8 @@ def main():
     advertised_missing=[]
     pending_signal_abi=[]
     sigill_rows=[]
+    branch_pending_modes=[]
+    branch_edges=[]
     for category in descriptors.CATEGORIES:
         try:
             manifest=json.loads((a.refs/category/"manifest.json").read_text())
@@ -168,7 +170,7 @@ def main():
             if caps is None or "error" in caps: errors.append(f"{category}/{mode}: missing guest HWCAP receipt: {caps}")
             if report["mode"]!=mode or report["category"]!=category or report["seed"]!=manifest["seed"] or set(got)!=set(entries):
                 errors.append(f"{category}/{mode}: incomplete or mismatched shard")
-            mode_totals[category,mode]=(len(got),report["elapsed"])
+            mode_totals[category,mode]=(sum(row["status"]!="not-measured" for row in got.values()),report["elapsed"])
             for key,entry in got.items():
                 by_key.setdefault(key,{})[mode]=entry
                 if fp_registry and (receipt:=entry.get("fp_registry_reference")):
@@ -181,6 +183,24 @@ def main():
                             (source=="qemu" and n.get("signal")!=-signal.SIGILL) or
                             source not in ("native+qemu","qemu")):
                         errors.append(f"{key}/{mode}: registry reference provenance mismatch")
+                owner=descriptors.OWNERS[category]
+                target=entries.get(key)
+                reason=(owner.pending_mode(target,mode) if target and hasattr(owner,"pending_mode") else None)
+                if reason:
+                    if (entry["status"]!="not-measured" or entry.get("pending_mode_reason")!=reason
+                            or entry["case_count"]!=0 or entry.get("tier_after") or entry.get("heavy_before")):
+                        errors.append(f"{category}/{key}/{mode}: pending mode has a false execution receipt")
+                    branch_pending_modes.append((key,mode,reason))
+                    continue
+                if category=="branch-cond" and target and isinstance(target.get("chain"),dict) and "producer" in target["chain"]:
+                    edges=entry.get("branch_condition_edges")
+                    if (not edges or edges.get("expected")!=edges.get("observed") or
+                            not edges.get("observed") or set(edges["observed"])|set(edges.get("missing",[]))!={0,1} or
+                            set(edges["observed"])&set(edges.get("missing",[])) or
+                            bool(edges.get("missing"))!=bool(edges.get("reason"))):
+                        errors.append(f"{key}/{mode}: missing or inconsistent actual branch-edge receipt")
+                    else:
+                        branch_edges.append((key,mode,edges))
                 if memory and entry.get("numeric_compared"):
                     target=entries.get(key)
                     kind=check.memory_reference_kind(entry.get("source"),target,references.get("native",{}).get(key),
@@ -661,6 +681,10 @@ def main():
             lines.append(f"| {key} | {entry['asm']} | {mode} | {entry['expected_tier']} | "
                          f"{entry.get('source','-')} | {entry['status']} |")
     Path("coverage.md").write_text("\n".join(lines)+"\n")
+    Path("branch-condition-edges.tsv").write_text("key\tmode\tproducer\tcondition\tobserved\tmissing\treason\n"+"".join(
+        f"{key}\t{mode}\t{edge['producer']}\t{edge['condition']}\t{edge['observed']}\t{edge['missing']}\t{edge['reason']}\n"
+        for key,mode,edge in branch_edges))
+    Path("branch-pending-modes.tsv").write_text("key\tmode\treason\n"+"".join("\t".join(row)+"\n" for row in branch_pending_modes))
     Path("errors.json").write_text(json.dumps(errors,indent=2))
     if errors: raise SystemExit(1)
 

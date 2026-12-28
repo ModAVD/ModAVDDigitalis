@@ -668,8 +668,11 @@ with tempfile.TemporaryDirectory() as tmp:
     words=("10000001","9000001e","14000001","16000000","95ffffff","54000040",
            "b5ffffe3","b707ffe3","17ffffff","d61f0000","d63f03c0","d65f0020","d63f093f","d73f092a","d65f0bff","d63f0fdf")
     entries=[(w,w,False) for w in words]
-    entries += [(f"{w:08x}-{name}",f"{w:08x}",{"flow":name}) for name,w in branch.branchflows.WORDS.items() if name not in branch.branchflows.PENDING_FLOWS]
-    entries.append(("54000100-flags","54000100",{"producer":0xab020020}))
+    entries += [(f"{w:08x}-{name}",f"{w:08x}",{"flow":name}) for name,w in branch.branchflows.WORDS.items()]
+    # Exercise all producer forms and the four individual flags in the quick
+    # reference job before the full matrix compares all sixteen conditions.
+    entries += [(f"{0x54000100|cc:08x}-flags-{prod:08x}",f"{0x54000100|cc:08x}",{"producer":prod})
+                for prod in branch.flagchains.producers() for cc in (0,2,4,6)]
     heavy_only={"17ffffff"}
     fixture=branch.Fixture(entries,heavy_only)
     (path/"b.S").write_text(oracle.source(entries,heavy_only,fixture=fixture))
@@ -689,6 +692,7 @@ with tempfile.TemporaryDirectory() as tmp:
             inputs=branch.seeds(e,54017,symbols["safe_stack"],False,symbols,oracle.LAYOUT)
             values=worker.ask(i,inputs)
             branch.check_reference(e,inputs,values,oracle.LAYOUT,symbols)
+            branch.condition_edges(e,inputs,values,oracle.LAYOUT)
             # A corrupted sentinel must fail even when the remaining bytes,
             # including the architectural result, exactly match.
             changed=bytearray(values);changed[oracle.LAYOUT["padding"]]^=1
@@ -724,6 +728,32 @@ with tempfile.TemporaryDirectory() as tmp:
             if worker.ask(index,[inputs[0]],16)!=b"W":raise ValueError("self-loop warm failed")
     finally: worker.stop()
     print("Bounded exact-PC self-loops and independent fall-through capture validated.")
+
+    # UDF #0 is an ordinary guaranteed illegal instruction in this separate
+    # fixture-only control; it is not an entry in the branch coverage matrix.
+    # Preparation must not exit early or publish a wire receipt. The formal
+    # request still reports the actual target fault, as does a warm request.
+    illegal_entries=[("fixture-udf","00000000",False)]
+    (path/"ill.S").write_text(branch_zero.assembly(illegal_entries,set(),oracle.LAYOUT))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"ill.o",path/"ill.S"],check=True)
+    subprocess.run(branch_zero.link("aarch64-linux-gnu-gcc",path/"ill.o",path/"zero-ill",illegal_entries,
+                                    oracle.LAYOUT,oracle.HERE/"branch-zero.c"),check=True)
+    ill_syms={f[2]:int(f[0],16) for line in subprocess.check_output(
+        ["aarch64-linux-gnu-nm",path/"zero-ill"],text=True).splitlines()
+        if len(f:=line.split())==3}
+    arg=bytearray(oracle.RECORD)
+    offset=oracle.LAYOUT["SP"]
+    arg[offset:offset+8]=ill_syms["safe_stack"].to_bytes(8,"little")
+    for warm in (0,16):
+        illegal=check.Worker(["qemu-aarch64","-cpu","max",str(path/"zero-ill")])
+        caught=None
+        try: illegal.ask(0,[bytes(arg)],warm)
+        except check.sigill_protocol.GuestFault as exc: caught=exc
+        finally: code=illegal.stop()
+        if (caught is None or caught.number!=4 or caught.address!=ill_syms["probe_0"]
+                or caught.sample!=0 or code!=check.sigill_protocol.EXIT):
+            raise ValueError(f"self-loop fixture lost real target SIGILL (warm={warm}, fault={caught}, exit={code})")
+    print("Illegal self-loop fixture target reports its actual SIGILL after preparation and during warm-up.")
 
 # The baseline audit uses synthetic table entries only. Retiring a row without
 # scheduling its raw primary instruction must fail even if another variant exists.

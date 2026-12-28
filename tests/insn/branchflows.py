@@ -4,7 +4,7 @@
 WORDS={"promote-loop":0xb5ffffc1,"nested":0x36000041,"interior-entry":0x14000003,
        "fan-in":0x36000062,"indirect-fanout":0xd61f0160,"alternate-return":0xd65f03c0,
        "deep-calls":0x94000004,"cross-page":0x14000002,"mutual":0x14000002}
-PENDING_FLOWS=frozenset(("nested","fan-in","indirect-fanout"))
+PENDING_HEAVY_FLOWS=frozenset(("nested","fan-in","indirect-fanout"))
 N=(1,2,7,31,128,255,36,64)
 TARGETS=9   # 0048's per-call-site specialization stores two distinct targets.
 
