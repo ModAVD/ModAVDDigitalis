@@ -1,0 +1,60 @@
+# case mode expected actual reason. Each entry observed in GitHub CI 52170118580.
+# A guest-fault token pins signal, address, deadline; additionally validate actual ELF SVC PC and X8.
+pipe2/10 interpret-only 0 -22 ARM64 O_DIRECT bit is passed as host O_DIRECTORY; pipe2 rejects it (EINVAL).
+pipe2/10 lite-translate-or-interpret 0 -22 ARM64 O_DIRECT bit is passed as host O_DIRECTORY; pipe2 rejects it (EINVAL).
+pipe2/10 two-gear 0 -22 ARM64 O_DIRECT bit is passed as host O_DIRECTORY; pipe2 rejects it (EINVAL).
+fcntl/60 interpret-only 0 -38 F_OFD_GETLK returns unimplemented ENOSYS in the translated fcntl path.
+fcntl/60 lite-translate-or-interpret 0 -38 F_OFD_GETLK returns unimplemented ENOSYS in the translated fcntl path.
+fcntl/60 two-gear 0 -38 F_OFD_GETLK returns unimplemented ENOSYS in the translated fcntl path.
+fcntl/61 interpret-only 0 -38 F_OFD_SETLK returns ENOSYS; native lock succeeds.
+fcntl/61 lite-translate-or-interpret 0 -38 F_OFD_SETLK returns ENOSYS; native lock succeeds.
+fcntl/61 two-gear 0 -38 F_OFD_SETLK returns ENOSYS; native lock succeeds.
+fcntl/62 interpret-only 0 -38 F_OFD_SETLKW returns ENOSYS on an uncontended range; native succeeds.
+fcntl/62 lite-translate-or-interpret 0 -38 F_OFD_SETLKW returns ENOSYS on an uncontended range; native succeeds.
+fcntl/62 two-gear 0 -38 F_OFD_SETLKW returns ENOSYS on an uncontended range; native succeeds.
+fcntl/63 interpret-only 0 -38 F_OFD_SETLK unlock returns ENOSYS instead of zero.
+fcntl/63 lite-translate-or-interpret 0 -38 F_OFD_SETLK unlock returns ENOSYS instead of zero.
+fcntl/63 two-gear 0 -38 F_OFD_SETLK unlock returns ENOSYS instead of zero.
+epoll_ctl/90 interpret-only -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+epoll_ctl/90 lite-translate-or-interpret -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+epoll_ctl/90 two-gear -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+fstat/90 interpret-only -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+fstat/90 lite-translate-or-interpret -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+fstat/90 two-gear -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+newfstatat/90 interpret-only -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+newfstatat/90 lite-translate-or-interpret -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+newfstatat/90 two-gear -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+openat/90 interpret-only -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+openat/90 lite-translate-or-interpret -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+openat/90 two-gear -14 guest-signal:11@0x1/exit:-11 Invalid guest pointer faults at exact SVC with matching X8 and terminates SIGSEGV instead of EFAULT; original pipe-handler 30s was CoreDumping (CI 52184528926).
+# Additional exact raw words observed on all three modes in GitHub CI 52174136139.
+epoll_pwait/23 interpret-only 6293311349960364368 6293311349892992332 one-ready slot 1 low 0x5756555453525150 -> 0x575655544f4e4d4c; packed host array converted for maxevents rather than returned count.
+epoll_pwait/23 lite-translate-or-interpret 6293311349960364368 6293311349892992332 one-ready slot 1 low 0x5756555453525150 -> 0x575655544f4e4d4c; packed host array converted for maxevents rather than returned count.
+epoll_pwait/23 two-gear 6293311349960364368 6293311349892992332 one-ready slot 1 low 0x5756555453525150 -> 0x575655544f4e4d4c; packed host array converted for maxevents rather than returned count.
+epoll_pwait/50 interpret-only 6872032732664977752 6293311349960364368 one-ready slot 1 high 0x5f5e5d5c5b5a5958 -> 0x5756555453525150; packed host array converted for maxevents rather than returned count.
+epoll_pwait/50 lite-translate-or-interpret 6872032732664977752 6293311349960364368 one-ready slot 1 high 0x5f5e5d5c5b5a5958 -> 0x5756555453525150; packed host array converted for maxevents rather than returned count.
+epoll_pwait/50 two-gear 6872032732664977752 6293311349960364368 one-ready slot 1 high 0x5f5e5d5c5b5a5958 -> 0x5756555453525150; packed host array converted for maxevents rather than returned count.
+epoll_pwait/24 interpret-only 7450754115369591136 7450754115234847064 one-ready slot 2 low 0x6766656463626160 -> 0x676665645b5a5958; packed host array converted for maxevents rather than returned count.
+epoll_pwait/24 lite-translate-or-interpret 7450754115369591136 7450754115234847064 one-ready slot 2 low 0x6766656463626160 -> 0x676665645b5a5958; packed host array converted for maxevents rather than returned count.
+epoll_pwait/24 two-gear 7450754115369591136 7450754115234847064 one-ready slot 2 low 0x6766656463626160 -> 0x676665645b5a5958; packed host array converted for maxevents rather than returned count.
+epoll_pwait/51 interpret-only 8029475498074204520 7161393424017284444 one-ready slot 2 high 0x6f6e6d6c6b6a6968 -> 0x636261605f5e5d5c; packed host array converted for maxevents rather than returned count.
+epoll_pwait/51 lite-translate-or-interpret 8029475498074204520 7161393424017284444 one-ready slot 2 high 0x6f6e6d6c6b6a6968 -> 0x636261605f5e5d5c; packed host array converted for maxevents rather than returned count.
+epoll_pwait/51 two-gear 8029475498074204520 7161393424017284444 one-ready slot 2 high 0x6f6e6d6c6b6a6968 -> 0x636261605f5e5d5c; packed host array converted for maxevents rather than returned count.
+epoll_pwait/25 interpret-only 8608196880778817904 8608196880576701796 one-ready slot 3 low 0x7776757473727170 -> 0x7776757467666564; packed host array converted for maxevents rather than returned count.
+epoll_pwait/25 lite-translate-or-interpret 8608196880778817904 8608196880576701796 one-ready slot 3 low 0x7776757473727170 -> 0x7776757467666564; packed host array converted for maxevents rather than returned count.
+epoll_pwait/25 two-gear 8608196880778817904 8608196880576701796 one-ready slot 3 low 0x7776757473727170 -> 0x7776757467666564; packed host array converted for maxevents rather than returned count.
+epoll_pwait/52 interpret-only 9186918263483431288 8029475498074204520 one-ready slot 3 high 0x7f7e7d7c7b7a7978 -> 0x6f6e6d6c6b6a6968; packed host array converted for maxevents rather than returned count.
+epoll_pwait/52 lite-translate-or-interpret 9186918263483431288 8029475498074204520 one-ready slot 3 high 0x7f7e7d7c7b7a7978 -> 0x6f6e6d6c6b6a6968; packed host array converted for maxevents rather than returned count.
+epoll_pwait/52 two-gear 9186918263483431288 8029475498074204520 one-ready slot 3 high 0x7f7e7d7c7b7a7978 -> 0x6f6e6d6c6b6a6968; packed host array converted for maxevents rather than returned count.
+epoll_pwait/29 interpret-only 7450754115369591136 7450754115234847064 two-ready slot 2 low 0x6766656463626160 -> 0x676665645b5a5958; packed host array converted for maxevents rather than returned count.
+epoll_pwait/29 lite-translate-or-interpret 7450754115369591136 7450754115234847064 two-ready slot 2 low 0x6766656463626160 -> 0x676665645b5a5958; packed host array converted for maxevents rather than returned count.
+epoll_pwait/29 two-gear 7450754115369591136 7450754115234847064 two-ready slot 2 low 0x6766656463626160 -> 0x676665645b5a5958; packed host array converted for maxevents rather than returned count.
+epoll_pwait/53 interpret-only 8029475498074204520 7161393424017284444 two-ready slot 2 high 0x6f6e6d6c6b6a6968 -> 0x636261605f5e5d5c; packed host array converted for maxevents rather than returned count.
+epoll_pwait/53 lite-translate-or-interpret 8029475498074204520 7161393424017284444 two-ready slot 2 high 0x6f6e6d6c6b6a6968 -> 0x636261605f5e5d5c; packed host array converted for maxevents rather than returned count.
+epoll_pwait/53 two-gear 8029475498074204520 7161393424017284444 two-ready slot 2 high 0x6f6e6d6c6b6a6968 -> 0x636261605f5e5d5c; packed host array converted for maxevents rather than returned count.
+epoll_pwait/30 interpret-only 8608196880778817904 8608196880576701796 two-ready slot 3 low 0x7776757473727170 -> 0x7776757467666564; packed host array converted for maxevents rather than returned count.
+epoll_pwait/30 lite-translate-or-interpret 8608196880778817904 8608196880576701796 two-ready slot 3 low 0x7776757473727170 -> 0x7776757467666564; packed host array converted for maxevents rather than returned count.
+epoll_pwait/30 two-gear 8608196880778817904 8608196880576701796 two-ready slot 3 low 0x7776757473727170 -> 0x7776757467666564; packed host array converted for maxevents rather than returned count.
+epoll_pwait/54 interpret-only 9186918263483431288 8029475498074204520 two-ready slot 3 high 0x7f7e7d7c7b7a7978 -> 0x6f6e6d6c6b6a6968; packed host array converted for maxevents rather than returned count.
+epoll_pwait/54 lite-translate-or-interpret 9186918263483431288 8029475498074204520 two-ready slot 3 high 0x7f7e7d7c7b7a7978 -> 0x6f6e6d6c6b6a6968; packed host array converted for maxevents rather than returned count.
+epoll_pwait/54 two-gear 9186918263483431288 8029475498074204520 two-ready slot 3 high 0x7f7e7d7c7b7a7978 -> 0x6f6e6d6c6b6a6968; packed host array converted for maxevents rather than returned count.

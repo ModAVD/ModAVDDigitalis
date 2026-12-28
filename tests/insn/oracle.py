@@ -1,0 +1,286 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Build a batched ELF containing independent instruction entries and a byte protocol."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import random
+import re
+import struct
+import subprocess
+import sys
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+
+from descriptors import CATEGORIES, inventory, entries as plan_entries, OWNERS
+from integer import form_for
+
+HERE=Path(__file__).resolve().parent
+MODES=("interpret-only","lite-translate-or-interpret","two-gear")
+MASK=(1<<64)-1
+EDGE=(0,1,MASK,0x8000000000000000,0x7fffffffffffffff,0x80000000,
+      0x7fffffff,0xffffffff,0x100000000,0xaaaaaaaaaaaaaaaa,
+      0x5555555555555555,0x4000000000000000,0x7ffffffffffffffe)
+MAX_CASES=256
+# The entry now jumps backward to its own region; it cannot absorb the
+# measured site's counter by following an already visited forward target.
+# Drive the same fixed 12,288 calls at every site (not a per-case retry).
+WARM_COUNT=12288
+
+
+class Layout:
+    def __init__(self):
+        self.offset={}
+        self.size=0
+    def add(self,name,size,align):
+        self.size=(self.size+align-1)//align*align
+        self.offset[name]=(self.size,size)
+        self.size+=size
+    def __getitem__(self,name):
+        return self.offset[name][0]
+    def field(self,byte):
+        return next((name for name,(offset,size) in self.offset.items() if offset<=byte<offset+size),"padding")
+
+LAYOUT=Layout()
+for i in range(31): LAYOUT.add(f"X{i}",8,8)
+for name in ("SP","NZCV","FPSR","FPCR"): LAYOUT.add(name,8,8)
+LAYOUT.add("padding",8,8)
+for i in range(32): LAYOUT.add(f"V{i}",16,16)
+LAYOUT.add("pre_guard",16,16)
+LAYOUT.add("memory",256,16)
+LAYOUT.add("post_guard",16,16)
+RECORD=LAYOUT.size
+
+
+def read_corpus(path,allow_empty=False):
+    rows={}
+    for line in path.read_text().splitlines():
+        if not line or line.startswith("#"): continue
+        key,value=line.split()
+        if not re.fullmatch("[0-9a-f]{8}",key) or key in rows:
+            raise ValueError(f"invalid or duplicate corpus key {key}")
+        rows[key]=value
+    if not rows and not allow_empty: raise ValueError("empty corpus")
+    return rows
+
+
+def inventory_check(rows,base):
+    selected,original=inventory(rows)
+    pending=read_corpus(HERE/"not-yet-tested.txt",allow_empty=True)
+    missing={k:v for k,v in rows.items() if k not in original}
+    if missing!=pending:
+        raise ValueError(f"missing-not-listed={sorted(set(missing)-set(pending))[:20]} "
+                         f"tested-but-listed={sorted(set(pending)-set(missing))[:20]}")
+    if base is not None:
+        prev=read_corpus(base,allow_empty=True)
+        if set(pending.items())-set(prev.items()):
+            raise ValueError("pending list grew or changed")
+    return selected,original,pending
+
+
+def seeds(word,seed,stack,weekly=False):
+    n=int(word,16); f=form_for(n); roles=f.inputs(n)
+    # 13 is prime: (a, b, a+b, a+2*b) forms a pairwise covering array
+    # for any subset of up to four distinct source operands.
+    combos=[(a,b) for a in range(len(EDGE)) for b in range(len(EDGE))]
+    if len(roles)<2: combos=[(i,0) for i in range(len(EDGE))]+[(i%13,1) for i in range(16)]
+    # Fixed targeted cases remain before seeded random cases, so weekly runs
+    # never change the indices or inputs of a known fixed-value error.
+    explicit=[]
+    rn=n>>5&31; rm=n>>16&31
+    if f.name=="carry" and rn!=rm and rn!=31 and rm!=31:
+        bits=64 if n>>31 else 32
+        sub=bool(n>>30&1)
+        value=1<<(bits-1) if sub else (1<<(bits-1))-1
+        explicit.append({f"X{rn}":value,f"X{rm}":0,"NZCV":0 if sub else 1<<29})
+    if f.name=="shift-reg" and rm!=31:
+        # Both 32-bit halves differ and both sign bits are set in the first
+        # value, clear in the second: a wrong shift amount changes the result.
+        values=(0x8edcba9892345671,0x7123456735792468) if rn not in (rm,31) else (None,)
+        for value in values:
+            for shift in (0,1,31,32,33,63,64,127):
+                explicit.append({f"X{rm}":shift} if value is None else {f"X{rn}":value,f"X{rm}":shift})
+    rng=random.Random(seed)
+    blobs=[]
+    fixed_count=len(combos)+len(explicit)
+    for i,(a,b) in enumerate(combos+[(0,0)]*len(explicit)+[(0,0)]*(32 if weekly else 1)):
+        fixed=i<fixed_count
+        block=bytearray(RECORD)
+        independent=random.Random(91052) if fixed else rng
+        def put(name,value):
+            off,size=LAYOUT.offset[name]
+            block[off:off+size]=value.to_bytes(size,"little")
+        for r in range(31): put(f"X{r}",independent.getrandbits(64))
+        put("SP",stack)
+        for role,coeff in zip(roles,((1,0),(0,1),(1,1),(1,2))):
+            value=EDGE[(coeff[0]*a+coeff[1]*b)%13] if fixed else rng.getrandbits(64)
+            put("SP" if role==32 else f"X{role}",value)
+        put("NZCV",(i%16)<<28)
+        put("FPSR",((i&1)<<27)|(i&0x1f))
+        put("FPCR",(i%16)<<22)
+        if len(combos)<=i<fixed_count:
+            for name,value in explicit[i-len(combos)].items():
+                put(name,value)
+        for r in range(32): put(f"V{r}",independent.getrandbits(128))
+        put("pre_guard",0x1199aaee2244bbff1234567890abcde0)
+        put("post_guard",0x089abcdfe74562300119357394681357)
+        # Shared fixed memory pattern compresses references but detects any writes.
+        off,size=LAYOUT.offset["memory"]
+        block[off:off+size]=bytes((k*71+17)%256 for k in range(size))
+        blobs.append(bytes(block))
+    return blobs
+
+
+def entry_seeds(entry,meta,chunk):
+    owner=OWNERS[meta["category"]]
+    if owner.__name__=="integer":
+        return seeds(entry["word"],meta["seed"],chunk["stack"],meta["weekly"])
+    result=owner.seeds(entry,meta["seed"],chunk["stack"],meta["weekly"],chunk["symbols"],LAYOUT)
+    if not 0<len(result)<=getattr(owner,"MAX_INPUTS",MAX_CASES) or any(len(b)!=RECORD for b in result):
+        raise ValueError(f"{entry['key']}: invalid input record count or size")
+    return result
+
+
+def adr(reg,label):
+    return [f"adrp {reg},{label}",f"add {reg},{reg},:lo12:{label}"]
+
+
+def source(entries,heavy_only=frozenset(),signal_receipt=False):
+    # All control metadata lives in ordinary fixed objects. No tested stack
+    # address is dereferenced. TPIDR_EL0 is used solely as an X30 scratch slot
+    # after leaving the instruction region, then restored before service I/O.
+    out=[".global _start",".global safe_stack",".text","_start:",*adr("x0","safe_stack"),"mov sp,x0",
+         "mrs x0,tpidr_el0",*adr("x1","original_tls"),"str x0,[x1]",
+         "service:","mov x0,#0",*adr("x1","header"),"mov x2,#24","bl read_exact",
+         *adr("x9","header"),"ldr x0,[x9]","ldr x1,[x9,#8]","ldr x2,[x9,#16]",
+         f"mov x3,#{len(entries)}","cmp x0,x3","b.hs failed",f"cmp x1,#{MAX_CASES}",
+         "b.hi failed","cbz x1,failed",*adr("x3","entry_table"),"ldr x3,[x3,x0,lsl #3]",
+         *adr("x4","meta"),"str x3,[x4]","str x1,[x4,#8]","str x2,[x4,#16]",
+         *adr("x3","seed_buf"),"str x3,[x4,#24]",
+         f"mov x2,#{RECORD}","mul x2,x1,x2","mov x0,#0","mov x1,x3","bl read_exact",
+         "dispatch:",*adr("x30","meta"),"ldr x30,[x30]","br x30"]
+    sites_at=len(out)
+    for ix,(key,word,chain) in enumerate(entries):
+        out += [".balign 16"]
+        start_label=f"probe_{ix}"
+        if word in heavy_only:
+            start_label=f"hot_{ix}"
+            # ORR XZR,XZR,XZR changes no recorded architectural state and has
+            # a lite translation, letting a hot region grow over a heavy-only
+            # target such as CLS. The tested PC remains a separate symbol.
+            out += [f".global {start_label}",f"{start_label}:",".inst 0xaa1f03ff"]
+        out += [f".global probe_{ix}",f"probe_{ix}:",f".inst 0x{word}"]
+        if isinstance(chain,(list,tuple)):
+            out.extend(chain)
+        elif chain:
+            rd=int(word,16)&31
+            if rd!=31:
+                out.append(f"eor x25,x25,x{rd}")
+            out.append("adc x26,x26,x27")
+        out += [f".global end_{ix}",f"end_{ix}:","b capture",".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
+        # Initialize scratch memory and its two canaries before loading guest V registers.
+        out += adr("x29","data_arena")
+        start=LAYOUT["pre_guard"]
+        out.append(f"add x28,x30,#{start}")
+        for off in range(0,LAYOUT.size-start,32):
+            out += [f"ldp q0,q1,[x28,#{off}]",f"stp q0,q1,[x29,#{off}]"]
+        for name in ("NZCV","FPSR","FPCR"):
+            out += [f"ldr x0,[x30,#{LAYOUT[name]}]",f"msr {name.lower()},x0"]
+        out += [f"ldr x0,[x30,#{LAYOUT['SP']}]","mov sp,x0"]
+        for i in range(0,32,2): out.append(f"ldp q{i},q{i+1},[x30,#{LAYOUT[f'V{i}']}]")
+        for i in range(0,30,2): out.append(f"ldp x{i},x{i+1},[x30,#{LAYOUT[f'X{i}']}]")
+        # Entry follows its measured site. The jump is always backward, so
+        # forward-region fusion cannot consume the test point's hot counter.
+        out += [f"ldr x30,[x30,#{LAYOUT['X30']}]",f"b {start_label}"]
+    sites=out[sites_at:]
+    del out[sites_at:]
+    # Put capture below every target so no last forward branch can merge
+    # into the TPIDR/syscall capture helper and force a lite fallback.
+    out += ["capture:","msr tpidr_el0,x30",*adr("x30","state")]
+    for i in range(0,30,2): out.append(f"stp x{i},x{i+1},[x30,#{LAYOUT[f'X{i}']}]")
+    out += ["mrs x0,tpidr_el0",f"str x0,[x30,#{LAYOUT['X30']}]","mov x0,sp",
+            f"str x0,[x30,#{LAYOUT['SP']}]"]
+    for name in ("NZCV","FPSR","FPCR"):
+        out += [f"mrs x0,{name.lower()}",f"str x0,[x30,#{LAYOUT[name]}]"]
+    for i in range(0,32,2): out.append(f"stp q{i},q{i+1},[x30,#{LAYOUT[f'V{i}']}]")
+    out+=adr("x29","data_arena")
+    start=LAYOUT["pre_guard"]
+    out.append(f"add x28,x30,#{start}")
+    for off in range(0,LAYOUT.size-start,32):
+        out += [f"ldp q0,q1,[x29,#{off}]",f"stp q0,q1,[x28,#{off}]"]
+    out += [*adr("x0","original_tls"),"ldr x0,[x0]","msr tpidr_el0,x0",
+            *adr("x0","safe_stack"),"mov sp,x0",*adr("x9","meta"),"ldr x0,[x9,#16]",
+            "cbz x0,report","sub x0,x0,#1","str x0,[x9,#16]","cbnz x0,dispatch",
+            "mov x0,#1",*adr("x1","warm_byte"),"mov x2,#1","bl write_exact","b service",
+            "report:","mov x0,#1",*adr("x1","state"),f"mov x2,#{RECORD}","bl write_exact",
+            *adr("x9","meta"),"ldr x0,[x9,#8]","sub x0,x0,#1","str x0,[x9,#8]","cbz x0,service",
+            "ldr x0,[x9,#24]",f"add x0,x0,#{RECORD}","str x0,[x9,#24]","b dispatch",
+            "read_exact:","mov x12,x1","mov x13,x2","read_loop:","mov x0,#0","mov x1,x12",
+            "mov x2,x13","mov x8,#63","svc #0","cmp x0,#0","b.eq eof","b.lt failed","add x12,x12,x0",
+            "subs x13,x13,x0","b.ne read_loop","ret",
+            "write_exact:","mov x12,x1","mov x13,x2","write_loop:","mov x0,#1","mov x1,x12",
+            "mov x2,x13","mov x8,#64","svc #0","cmp x0,#0","b.le failed","add x12,x12,x0",
+            "subs x13,x13,x0","b.ne write_loop","ret","failed:","mov x0,#1","b exit","eof:","mov x0,#0",
+            "exit:","mov x8,#93","svc #0"]
+    out += sites
+    out += [".section .rodata",".balign 8","entry_table:"]
+    out += [f".quad entry_{ix}" for ix in range(len(entries))]
+    out += ['warm_byte: .ascii "W"',".data",".byte 0",".bss",".balign 16","header: .skip 24","meta: .skip 32",
+            "original_tls: .skip 8",".balign 16",f"state: .skip {RECORD}",
+            f"data_arena: .skip {LAYOUT.size-start}",f"seed_buf: .skip {RECORD*MAX_CASES}",
+            ".balign 4096",".skip 8192","safe_stack:",'.section .note.GNU-stack,"",%progbits']
+    if signal_receipt:
+        import sigill_protocol
+        sigill_protocol.install(out)
+    return "\n".join(out)+"\n"
+
+
+def build(args):
+    rows=read_corpus(args.corpus)
+    selected,original,pending=inventory_check(rows,args.base_list)
+    args.output.mkdir(parents=True,exist_ok=True)
+    entries=plan_entries(selected,args.category)
+    tiers={}
+    for line in (args.inventory/"tiers.txt").read_text().splitlines():
+        word,lite,heavy=line.split()
+        if word in tiers:
+            raise ValueError(f"duplicate tier: {word}")
+        tiers[word]=(lite=="1",heavy=="1")
+    if set(selected)-tiers.keys():
+        raise ValueError("missing tier receipts before generation")
+    heavy_only={word for word,(lite,heavy) in tiers.items() if not lite and heavy}
+    manifest={"category":args.category,"seed":args.seed,"weekly":args.weekly,
+              "corpus":len(rows),"pending":len(pending),"corpus_tested":len(original),
+              "corpus_sha256":hashlib.sha256(args.corpus.read_bytes()).hexdigest(),"chunks":[]}
+    for lo in range(0,len(entries),128):
+        chunk=entries[lo:lo+128]; elf=args.output/f"probe-{lo//128:03d}"
+        src=elf.with_suffix(".S"); obj=elf.with_suffix(".o")
+        src.write_text(source(chunk,heavy_only,signal_receipt=getattr(OWNERS[args.category],"observe_tiers",False)))
+        subprocess.run(["as","-o",obj,src],check=True)
+        subprocess.run(["ld","-static","-o",elf,obj],check=True)
+        syms=subprocess.check_output(["nm","-n",elf],text=True)
+        addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(data_arena|safe_stack|probe_\d+|hot_\d+|end_\d+)$",syms,re.M)}
+        asm=subprocess.check_output(["objdump","-d",elf],text=True)
+        dis={int(m[1]):m[2].strip() for m in re.finditer(
+              r"^\s*[0-9a-f]+ <probe_(\d+)>:\n\s*[0-9a-f]+:\s+[0-9a-f]+\s+([^\n]+)",asm,re.M)}
+        if len(dis)!=len(chunk): raise ValueError(f"probe site missing: {elf}")
+        manifest["chunks"].append({"elf":elf.name,"stack":addresses["safe_stack"],
+            "symbols":{"data_arena":addresses["data_arena"],"safe_stack":addresses["safe_stack"]},"entries":[
+            {"key":k,"word":w,"chain":c,"pc":addresses[f"probe_{ix}"],"hot_pc":addresses.get(f"hot_{ix}",addresses[f"probe_{ix}"]),"end_pc":addresses[f"end_{ix}"],"asm":dis[ix],
+             "index":ix,"form":selected[w].name,"original":w in original}
+            for ix,(k,w,c) in enumerate(chunk)]})
+        src.unlink();obj.unlink()
+    if not entries: raise ValueError("empty category")
+    (args.output/"manifest.json").write_text(json.dumps(manifest,indent=2))
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("--corpus",type=Path,required=True)
+    p.add_argument("--inventory",type=Path,required=True)
+    p.add_argument("--base-list",type=Path,required=True)
+    p.add_argument("--seed",type=int,default=54017)
+    p.add_argument("--weekly",action="store_true")
+    p.add_argument("--category",choices=CATEGORIES,required=True)
+    p.add_argument("--output",type=Path,required=True)
+    a=p.parse_args()
+    build(a)

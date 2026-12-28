@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Lossless, reviewed manifests of known value errors, never of missing evidence.
+
+A failing variant retains its instruction, mode, exact failing case numbers and
+tier, all register fields and expected/observed bytes. A fingerprint additionally
+binds the regenerated input bytes of every one of those cases. Identical sets of
+case numbers, field differences and entire patterns share dictionary entries.
+A freshly generated candidate lives in the job artifact, never in the lookup path.
+"""
+from collections import defaultdict
+import hashlib
+import json
+from pathlib import Path
+import re
+import struct
+
+
+def runs(numbers):
+    answer = []
+    for value in numbers:
+        if answer and value == answer[-1][1]+1:
+            answer[-1][1] = value
+        else:
+            answer.append([value,value])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a,b in answer)
+
+
+class Registry:
+    def __init__(self,category,mode,known_dir):
+        if not re.fullmatch(r"[a-z0-9-]+",category) or not re.fullmatch(r"[a-z0-9-]+",mode):
+            raise ValueError("invalid registry name")
+        self.basename=f"{category}--{mode}.json"
+        self.category,self.mode=category,mode
+        self.dicts={k:{} for k in ("diffs","indices","patterns")}
+        self.rows={}
+        self.old={}
+        path=known_dir/self.basename
+        if path.is_file():
+            spec=json.loads(path.read_text())
+            if (spec.get("schema"),spec.get("category"),spec.get("mode")) != (1,category,mode):
+                raise ValueError(f"{path.name}: wrong failure index")
+            for key, (digest, pattern) in spec["rows"].items():
+                groups=[]
+                for tier, d, i in spec["patterns"][pattern]:
+                    groups.append((tier,tuple(tuple(f) for f in spec["diffs"][d]),spec["indices"][i]))
+                self.old[key]=(digest, tuple(sorted(groups)))
+
+    def intern(self,table,item):
+        index=self.dicts[table]
+        if item not in index:
+            index[item]=len(index)
+        return index[item]
+
+    def observe(self,key,wrong,paths):
+        collected=defaultdict(list)
+        fingerprint=hashlib.sha256()
+        for sample in sorted(wrong,key=lambda s:s["case"]):
+            case=sample["case"]
+            if sample["key"]!=key or sample["mode"]!=self.mode or len(paths)<=case or paths[case] not in "HLIhl":
+                raise ValueError("value error missing its actual execution receipt")
+            fingerprint.update(struct.pack("<I",case)+bytes.fromhex(sample["input"]))
+            diffs=tuple(sorted((d["field"],d["expected"],d["actual"]) for d in sample["diffs"]))
+            if not diffs:
+                raise ValueError("empty register discrepancy")
+            collected[paths[case],diffs].append(case)
+        previous=self.old.get(key)
+        if not collected:
+            return "unexpected-pass" if previous else "passed"
+        groups=tuple(sorted((tier,diffs,runs(cases)) for (tier,diffs),cases in collected.items()))
+        digest=fingerprint.hexdigest()
+        compact=tuple((tier,self.intern("diffs",diffs),self.intern("indices",indices))
+                      for tier,diffs,indices in groups)
+        self.rows[key]=(digest,self.intern("patterns",compact))
+        return "known-failure" if previous==(digest,groups) else "failed"
+
+    def reviewed_fields(self,key):
+        """Which sets of registers this test is already known to get wrong."""
+        previous=self.old.get(key)
+        return {frozenset(d[0] for d in diffs) for _,diffs,_ in previous[1]} if previous else set()
+
+    def first_new(self,key,wrong,paths):
+        """The first discrepancy that is not a reviewed one, for the error report."""
+        reviewed={}
+        for tier,diffs,cases in (self.old.get(key) or (None,()))[1]:
+            for part in cases.split(","):
+                first,_,last=part.partition("-")
+                for case in range(int(first),int(last or first)+1): reviewed[case]=(tier,diffs)
+        for sample in wrong:
+            diffs=tuple(sorted((d["field"],d["expected"],d["actual"]) for d in sample["diffs"]))
+            if reviewed.get(sample["case"])!=(paths[sample["case"]],diffs): return sample
+        return None
+
+    def write(self,path):
+        # One dictionary or entry per line: compact on disk but reviewable as text.
+        spec={"schema":1,"category":self.category,"mode":self.mode}
+        fields=[]
+        for k,v in spec.items():
+            fields.append(json.dumps(k)+": "+json.dumps(v))
+        for k,d in self.dicts.items():
+            values=[json.dumps(v,separators=(",",":")) for v in d]
+            fields.append(json.dumps(k)+": [\n"+",\n".join(values)+"\n]")
+        entries=[json.dumps(key)+":"+json.dumps(value,separators=(",",":")) for key,value in self.rows.items()]
+        fields.append('"rows": {\n'+",\n".join(entries)+"\n}")
+        path.write_text("{\n"+",\n".join(fields)+"\n}\n")
+
+    def unexpected_absences(self,executed):
+        return self.old.keys()-executed
+
+
+def reference_source(folder,key):
+    path=folder/(key+".json")
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text()).get("source")
