@@ -1,0 +1,249 @@
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 5e4d6d4..5ba651c 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -334,6 +334,8 @@ class TranslationCache {
+                                             GuestCodeEntry::Kind kind,
+                                             bool* added);
+ 
++    [[gnu::visibility("hidden")]] void TrackTranslationUnsafe(GuestAddr pc, GuestCodeEntry* entry);
++    [[gnu::visibility("hidden")]] void UntrackTranslationUnsafe(GuestAddr pc);
+     void LockForTranslationUnsafe(GuestAddr pc, GuestCodeEntry* entry);
+ 
+     [[nodiscard]] bool UnlockIfCancelledUnsafe(GuestAddr pc, GuestCodeEntry* entry);
+@@ -347,7 +349,12 @@ class TranslationCache {
+ 
+     mutable SpinningMutex mutex;
+ 
+-    // Stores guest entries that are in Translating state. These will also be in guest_entries.
++    // Most shards have at most one translation in flight. Track that one
++    // here without allocating a temporary map node. The map holds any
++    // concurrent translations. Both are protected by mutex, and neither
++    // owns the entries, which continue to live in guest_entries.
++    GuestAddr translating_pc = 0;
++    GuestCodeEntry* translating_entry = nullptr;
+     ForeverMap<GuestAddr, GuestCodeEntry*> translating;
+ 
+     // Guest code entries for all guest PCs ever looked up.
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index bcbaa9e..e005ed0 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -44,14 +44,22 @@ GuestCodeEntry* TranslationCache::AddAndLockForTranslation(GuestAddr pc,
+   // The first write to a page of the table copies the page, and interrupts all CPUs that run a
+   // thread of this process. Get it done before others may have to wait for the mutex.
+   auto expected = kEntryNotTranslated;
+-  GetHostCodePtrWritable(pc)->compare_exchange_strong(expected, kEntryNotTranslated);
++  auto* slot = GetHostCodePtrWritable(pc);
++  slot->compare_exchange_strong(expected, kEntryNotTranslated);
+ 
+   // Make sure host code is updated under the mutex, so that it's in sync with
+   // the set of the translating regions (e.g as invalidation observes it).
+   Shard& shard = GetShard(pc);
+   std::lock_guard lock(shard.mutex);
+ 
+-  auto* host_code_ptr = GetHostCodePtrForEntryUnsafe(pc);
++  // The child table stays allocated for the lifetime of the cache. Reuse
++  // its slot only after checking under the lock that a wrapper has not
++  // turned this address into a shared slot. The shared/unaligned path
++  // still resolves the exact PC and may allocate its own code pointer.
++  auto* host_code_ptr =
++      IsAligned(pc, size_t{1} << num_unused_pc_bits()) && slot->load() != kEntryExitGeneratedCode
++          ? slot
++          : GetHostCodePtrForEntryUnsafe(pc);
+   bool added;
+   auto* entry = shard.AddUnsafe(pc,
+                                 host_code_ptr,
+@@ -102,8 +110,7 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+ 
+   entry->kind = GuestCodeEntry::Kind::kGearingUp;
+   SetInvocationCounterUnsafe(entry, kFarBelowThreshold);
+-  bool inserted = shard.translating.emplace(pc, entry).second;
+-  CHECK(inserted);
++  shard.TrackTranslationUnsafe(pc, entry);
+   return entry;
+ }
+ 
+@@ -113,12 +120,31 @@ void TranslationCache::SetInvocationCounterUnsafe(GuestCodeEntry* entry, uint32_
+   std::bit_cast<std::atomic<uint32_t>*>(&entry->invocation_counter)->store(value);
+ }
+ 
++void TranslationCache::Shard::TrackTranslationUnsafe(GuestAddr pc, GuestCodeEntry* entry) {
++  if (!translating_entry && translating.empty()) {
++    translating_pc = pc;
++    translating_entry = entry;
++    return;
++  }
++  CHECK(!translating_entry || translating_pc != pc);
++  const bool inserted = translating.emplace(pc, entry).second;
++  CHECK(inserted);
++}
++
++void TranslationCache::Shard::UntrackTranslationUnsafe(GuestAddr pc) {
++  if (translating_entry && translating_pc == pc) {
++    translating_entry = nullptr;
++    return;
++  }
++  const size_t erased = translating.erase(pc);
++  CHECK_EQ(erased, 1);
++}
++
+ void TranslationCache::Shard::LockForTranslationUnsafe(GuestAddr pc, GuestCodeEntry* entry) {
+   entry->host_code->store(kEntryTranslating);
+   entry->kind = GuestCodeEntry::Kind::kUnderProcessing;
+ 
+-  bool inserted = translating.emplace(pc, entry).second;
+-  CHECK(inserted);
++  TrackTranslationUnsafe(pc, entry);
+ }
+ 
+ // Returns true if the translation, wanted when the entry was locked, is not wanted anymore.
+@@ -146,8 +172,7 @@ void TranslationCache::AbandonGearUp(GuestAddr pc, GuestCodeEntry* entry) {
+     return;
+   }
+   CHECK(entry->kind == GuestCodeEntry::Kind::kGearingUp);
+-  size_t num_erased = shard.translating.erase(pc);
+-  CHECK_EQ(num_erased, 1);
++  shard.UntrackTranslationUnsafe(pc);
+   entry->kind = GuestCodeEntry::Kind::kLiteTranslated;
+   SetInvocationCounterUnsafe(entry, 0);
+ }
+@@ -241,8 +266,7 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   entry->translation_time = GetSeconds();
+   shard.UpdateEmptyRangeUnsafe(pc, guest_size);
+ 
+-  size_t num_erased = shard.translating.erase(pc);
+-  CHECK_EQ(num_erased, 1);
++  shard.UntrackTranslationUnsafe(pc);
+ 
+   if (shard.max_guest_size < guest_size) {
+     shard.max_guest_size = guest_size;
+@@ -430,18 +454,14 @@ void TranslationCache::Shard::UpdateEmptyRangeUnsafe(GuestAddr pc, uint32_t gues
+ // Invalidates the entries whose translation may turn out to overlap with the range.
+ void TranslationCache::Shard::InvalidateEntriesBeingTranslatedUnsafe(GuestAddr start,
+                                                                      GuestAddr end) {
+-  auto it = start < kMaxGuestRegionSize ? translating.begin()
+-                                        : translating.upper_bound(start - kMaxGuestRegionSize);
+-  while (it != translating.end() && it->first < end) {
+-    GuestCodeEntry* entry = it->second;
+-    it = translating.erase(it);
++  auto invalidate = [](GuestCodeEntry* entry) {
+     if (entry->kind == GuestCodeEntry::Kind::kGearingUp) {
+       // Only the new translation may overlap with the update without anybody
+       // knowing. InvalidateGuestRange looks at the existing one.
+       // ChooseGearUp may be looking.
+       std::atomic_ref(entry->kind)
+           .store(GuestCodeEntry::Kind::kGearUpCancelled, std::memory_order_relaxed);
+-      continue;
++      return;
+     }
+     CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
+     CHECK_EQ(entry->host_code->load(), kEntryTranslating);
+@@ -449,6 +469,19 @@ void TranslationCache::Shard::InvalidateEntriesBeingTranslatedUnsafe(GuestAddr s
+     entry->host_size = 0;  // TODO(b/232598137): set true host_size?
+     // entry->guest_size and entry->kind remain from 'translating'.
+     // The entry will be erased on SetTranslatedAndUnlock.
++  };
++  // Same half-open range as the map below, including addresses near zero.
++  if (translating_entry && translating_pc < end &&
++      (start < kMaxGuestRegionSize || translating_pc > start - kMaxGuestRegionSize)) {
++    invalidate(translating_entry);
++    translating_entry = nullptr;
++  }
++  auto it = start < kMaxGuestRegionSize ? translating.begin()
++                                        : translating.upper_bound(start - kMaxGuestRegionSize);
++  while (it != translating.end() && it->first < end) {
++    GuestCodeEntry* entry = it->second;
++    it = translating.erase(it);
++    invalidate(entry);
+   }
+ }
+ 
+@@ -510,8 +543,8 @@ bool TranslationCache::Shard::InvalidateGuestRange(GuestAddr start, GuestAddr en
+     if (current == kEntryInvalidating) {
+       // Translating but invalidated entry is handled in SetTranslatedAndUnlock.
+     } else if (current == kEntryWrapping) {
+-      // Wrapping entry range is known in advance, so we don't have it in
+-      // Shard::translating.
++      // The wrapping range is known in advance, so the in-flight
++      // translation trackers do not include this entry.
+       entry->host_code->store(kEntryInvalidating);
+       invalidated_executable = true;
+       // Wrapping but invalidated entry is handled in SetWrappedAndUnlock.
+@@ -552,6 +585,7 @@ void TranslationCache::UnlockAfterFork(bool in_child) {
+           shard.guest_entries.erase(curr);
+         }
+       }
++      shard.translating_entry = nullptr;
+       shard.translating.clear();
+     }
+     shard.mutex.unlock();
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index f51274a..cc401eb 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -431,6 +431,64 @@ TEST(TranslationCacheTest, PeekConcurrentPublication) {
+   EXPECT_FALSE(bad.load());
+ }
+ 
++TEST(TranslationCacheTest, InvalidateInFlightAtRangeBoundaries) {
++  // Exercise both the inline slot and the ordered fallback at each boundary.
++  for (bool reverse : {false, true}) {
++    for (bool near_zero : {false, true}) {
++      TranslationCache tc;
++      GuestCodeEntry* entries[2];
++      for (int i = 0; i < 2; ++i) {
++        const int idx = reverse ? 1 - i : i;
++        entries[idx] = tc.AddAndLockForTranslation(idx * 4, 0);
++        ASSERT_NE(entries[idx], nullptr);
++      }
++      // A PC at the exclusive end cannot overlap. Neither can a PC
++      // exactly kMaxGuestRegionSize bytes below the invalidated range.
++      if (near_zero) {
++        tc.InvalidateGuestRange(1, 4);
++      } else {
++        tc.InvalidateGuestRange(kMaxGuestRegionSize, kMaxGuestRegionSize + 1);
++      }
++      for (int i = 0; i < 2; ++i) {
++        const bool canceled = (i == 0) == near_zero;
++        const GuestAddr pc = i * 4;
++        EXPECT_EQ(tc.PeekHostCode(pc), canceled ? kEntryInvalidating : kEntryTranslating);
++        tc.SetTranslatedAndUnlock(
++            pc, entries[i], 4, GuestCodeEntry::Kind::kLiteTranslated, {kHostCodeStub, 4});
++        EXPECT_EQ(tc.PeekHostCode(pc), canceled ? kEntryNotTranslated : kHostCodeStub);
++      }
++    }
++  }
++}
++
++TEST(TranslationCacheTest, ReuseTrackingSlotAcrossInvalidationAndGearUp) {
++  TranslationCache tc;
++  constexpr GuestAddr kOther = kGuestPC + 64;
++  using Kind = GuestCodeEntry::Kind;
++  for (int i = 0; i < 4; ++i) {
++    // Two overlapping lifetimes in one shard. Cancel only the lower PC.
++    auto* a = tc.AddAndLockForTranslation(kGuestPC, 0);
++    auto* b = tc.AddAndLockForTranslation(kOther, 0);
++    ASSERT_NE(a, nullptr);
++    ASSERT_NE(b, nullptr);
++    tc.InvalidateGuestRange(kGuestPC, kGuestPC + 4);
++    tc.SetTranslatedAndUnlock(kGuestPC, a, 4, Kind::kLiteTranslated, {kHostCodeStub, 4});
++    tc.SetTranslatedAndUnlock(kOther, b, 4, Kind::kLiteTranslated, {kHostCodeStub, 4});
++    EXPECT_EQ(tc.PeekHostCode(kGuestPC), kEntryNotTranslated);
++    EXPECT_EQ(tc.PeekHostCode(kOther), kHostCodeStub);
++
++    auto* hot = tc.LockForGearUpTranslation(kOther);
++    ASSERT_NE(hot, nullptr);
++    tc.AbandonGearUp(kOther, hot);
++    EXPECT_EQ(tc.PeekHostCode(kOther), kHostCodeStub);
++    // Reuse the slot for a different PC before replacing the old entry.
++    ASSERT_TRUE(Translate(&tc, kGuestPC, 4, kHostCodeStub));
++    tc.InvalidateGuestRange(kGuestPC, kOther + 4);
++    EXPECT_EQ(tc.PeekHostCode(kGuestPC), kEntryNotTranslated);
++    EXPECT_EQ(tc.PeekHostCode(kOther), kEntryNotTranslated);
++  }
++}
++
+ TEST(TranslationCacheTest, LockForGearUpTranslation) {
+   TranslationCache tc;
+ 
