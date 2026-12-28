@@ -130,6 +130,14 @@ def main():
     known_sigill=sigill_protocol.read_known(oracle.HERE/"known-sigill.txt")
     seen_sigill={(key,mode):by_key[key][mode].get("source") for key,mode in undefined_confirmations
                  if sigill_protocol.needs_review(by_key[key][mode].get("source"))}
+    # The signal can be genuine even if the kernel metadata is wrong. Track
+    # a verified positive reference and exact fault PC independently, but
+    # never change failed/known-frame status into a passing value result.
+    for key,modes in by_key.items():
+        for mode,entry in modes.items():
+            src=entry.get("observed_positive_reference")
+            if src and entry.get("observed_undefined_at_site") and entry.get("guest_fault_pc")==entry.get("pc"):
+                seen_sigill[key,mode]=src
     for item in sorted(known_sigill.keys()|seen_sigill.keys()):
         if known_sigill.get(item)!=seen_sigill.get(item):
             errors.append(f"SIGILL list and results differ: {item[0]}/{item[1]}: "

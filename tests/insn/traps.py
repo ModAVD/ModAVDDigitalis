@@ -319,6 +319,8 @@ def run(args,meta,receipts):
     native_file=args.reference/"native.json"
     native=json.loads(native_file.read_text())["rows"] if mode=="qemu" else {}
     known=check.load_known() if digitalis else {}
+    import sigill_protocol
+    reviewed=sigill_protocol.read_known(HERE/"known-sigill.txt") if digitalis else {}
     rows={}; started=time.monotonic()
     for chunk in meta["chunks"]:
         exe=(args.reference/chunk["elf"]).resolve()
@@ -366,7 +368,10 @@ def run(args,meta,receipts):
                             # positive QEMU result; SME/LSFE explicitly say whether
                             # an independent target executed or both also faulted.
                             ran=r.get("executes",r.get("reference_runs",bool(r.get("values"))))
-                            if ran:row["observed_positive_reference"]=r.get("source","independent")
+                            if ran:
+                                row["observed_positive_reference"]=r.get("source","independent")
+                                if sigill_protocol.verdict(reviewed,k,mode,row["observed_positive_reference"])=="failed":
+                                    raise ValueError("unregistered actual SIGILL at the target after a positive independent reference")
                 if profile: row["tier_after"]=worker.require(entry["pc"],wanted)
                 if digitalis and row.get("last_signal",{}).get("signo")==signal.SIGILL and row["last_signal"]["pc_offset"]==0:
                     row.update(guest_fault_pc=entry["pc"],guest_fault_stage="formal")
