@@ -277,4 +277,3 @@ TEST_F(DISABLED_DigitalisCallbackForward, AStorageManager_unmountObb) {
 }
 }  // namespace
 }  // namespace berberis
-

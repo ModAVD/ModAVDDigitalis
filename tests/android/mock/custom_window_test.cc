@@ -205,4 +205,3 @@ TEST(DISABLED_DigitalisWindowForward, libnativewindow) {
 }
 }  // namespace
 }  // namespace berberis
-

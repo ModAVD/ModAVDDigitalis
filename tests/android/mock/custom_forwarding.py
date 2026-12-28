@@ -306,4 +306,3 @@ if __name__ == "__main__":
         prepare(args.top, args.manifest)
     else:
         raise SystemExit(run(args.root.resolve(), args.manifest, args.out))
-
