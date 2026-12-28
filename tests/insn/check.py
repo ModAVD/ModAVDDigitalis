@@ -314,6 +314,27 @@ def main():
                 precise=(isinstance(exc,sigill_protocol.GuestFault) and exc.address==entry["pc"] and
                          code==sigill_protocol.EXIT)
                 needs_witness=getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False)
+                if precise and digitalis and stage=="warm":
+                    # A warm-up fault is not a formal result. Use one fresh, unwarmed
+                    # worker and the fixed ordinary input, never retry a wrong value.
+                    row["warm_fault_pc"]=exc.address
+                    verifier=None
+                    observed=None
+                    try:
+                        verifier=Worker(cmd,profile,observer.env if observer else None)
+                        returned=verifier.ask(entry["index"],[blobs[0]])
+                        row["formal_after_warm_result"]=returned.hex()
+                    except (ProbeError,OSError) as exc2:
+                        observed=exc2
+                    finally:
+                        verification_exit=verifier.stop() if verifier else None
+                    precise=(isinstance(observed,sigill_protocol.GuestFault) and observed.address==entry["pc"] and
+                             verification_exit==sigill_protocol.EXIT)
+                    if precise:
+                        stage="formal"
+                        row["fresh_formal_after_warm"]=True
+                    else:
+                        row["error"]="warm guest SIGILL was not confirmed on an independent ordinary input"
                 if precise:
                     row["guest_fault_pc"]=exc.address
                     row["guest_fault_stage"]=stage
