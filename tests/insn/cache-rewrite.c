@@ -34,10 +34,14 @@ static void *rewrite(void *arg) {
     flush(b->target,b->target+3);
     return (void*)(intptr_t)(mprotect(b->base,b->len,PROT_READ|PROT_EXEC)!=0);
 }
-int main(void) {
+int main(int argc,char **argv) {
+    int first=0,last=3;
+    if(argc==2 && argv[1][0]>='0' && argv[1][0]<='2' && !argv[1][1]) {
+        first=argv[1][0]-'0';last=first+1;
+    } else if(argc!=1) return 2;
     long page=sysconf(_SC_PAGESIZE); if(page<=0) return 2;
     int all=1; struct buf held[3];
-    for(int idx=0;idx<3;idx++) {
+    for(int idx=first;idx<last;idx++) {
         struct buf *b=&held[idx]; b->len=2*(size_t)page;
         b->base=mmap(NULL,b->len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
         if(b->base==MAP_FAILED) return 3;
@@ -78,6 +82,6 @@ int main(void) {
         printf("RESULT %d %08x %08x %08x\n",idx,after,got,guard);fflush(stdout);
         all &= before_ok && got==after && guard==0x7365;
     }
-    for(int i=0;i<3;i++) munmap(held[i].base,held[i].len);
+    for(int i=first;i<last;i++) munmap(held[i].base,held[i].len);
     return !all;
 }

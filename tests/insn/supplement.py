@@ -14,9 +14,8 @@ def cache_run(cmd, mode):
     sys.path.insert(0,str(HERE))
     import check
     profile=mode=="two-gear"
-    worker=check.Worker(cmd,profile)
     out={}
-    def line(phase):
+    def line(worker,phase):
         # The first warm loop can be expensive in interpret-only mode. Use
         # a bounded phase deadline, not 15 seconds per byte. A timeout is
         # still an incomplete test, never a successful cache publication.
@@ -27,14 +26,20 @@ def cache_run(cmd, mode):
             if c==b"\n": return buf.decode("ascii")
             buf.extend(c)
         raise ValueError("oversized cache receipt")
-    try:
-        for i in range(3):
-            event=line(f"case {i}: waiting for warm acknowledgement").split()
+    # Each rewrite is a separate result. A stuck publication in the first
+    # mapping must not erase the other two observations. Each worker still
+    # warms, rewrites and calls the same live owned mapping.
+    for i in range(3):
+        worker=None
+        item=out[str(i)]={}
+        try:
+            worker=check.Worker(cmd+[str(i)],profile)
+            event=line(worker,f"case {i}: waiting for warm acknowledgement").split()
             if len(event)!=6 or event[:2]!=["HOT",str(i)]: raise ValueError("bad cache warm event")
             pc,changed=int(event[2],16),int(event[3],16)
             count=int(event[4])
             if count!=(2 if i==1 else 1): raise ValueError("incorrect changed-instruction count")
-            item=out[str(i)]={"warm-correct":event[5]=="1","entry":hex(pc),"changed":hex(changed)}
+            item.update({"warm-correct":event[5]=="1","entry":hex(pc),"changed":hex(changed)})
             if profile:
                 if worker.map.exists(): worker.map.chmod(0o600)
                 lines=worker.map.read_text().splitlines() if worker.map.exists() else []
@@ -54,15 +59,19 @@ def cache_run(cmd, mode):
                     item["maps"][hex(address)]={"ok":valid,"map":hit[2] if hit else None}
                 item["heavy-before"]=all(h["ok"] for h in item["maps"].values())
             check.strict_write(worker.proc.stdin.fileno(),b"g")
-            result=line(f"case {i}: after rewrite").split()
+            result=line(worker,f"case {i}: after rewrite").split()
             if len(result)!=5 or result[:2]!=["RESULT",str(i)]: raise ValueError("bad cache result")
             item.update(expected=result[2],actual=result[3],neighbor=result[4])
-        rc=worker.proc.wait(timeout=10)
-        ok=rc==0 and all(x["warm-correct"] and x.get("heavy-before",True) and x["expected"]==x["actual"]==("44222703" if x is out["1"] else "00002703")
-                         and x["neighbor"]=="00007365" for x in out.values())
-        return int(not ok),json.dumps(out,sort_keys=True)
-    finally:
-        worker.stop()
+            rc=worker.proc.wait(timeout=10)
+            item["exit"]=rc
+            item["ok"]=bool(rc==0 and item["warm-correct"] and item.get("heavy-before",True)
+                            and item["expected"]==item["actual"]==("44222703" if i==1 else "00002703")
+                            and item["neighbor"]=="00007365")
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
+            item.update(ok=False,error=str(exc))
+        finally:
+            if worker: worker.stop()
+    return int(not all(item.get("ok") is True for item in out.values())),json.dumps(out,sort_keys=True)
 
 def main():
     p=argparse.ArgumentParser()
