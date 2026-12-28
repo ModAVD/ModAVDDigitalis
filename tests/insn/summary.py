@@ -57,6 +57,7 @@ def main():
     advertised_missing=[]
     pending_signal_abi=[]
     sigill_rows=[]
+    known_values=check.load_known()
     for category in descriptors.CATEGORIES:
         try:
             manifest=json.loads((a.refs/category/"manifest.json").read_text())
@@ -97,6 +98,23 @@ def main():
                     paths=entry.get("executed_paths","")
                     if len(paths)!=entry["case_count"] or set(paths)-set("HLIhl"):
                         errors.append(f"{key}/{mode}: missing runtime tier witness for formal FP input")
+                if entry.get("system_compared"):
+                    tail=descriptors.OWNERS[category].tail_inputs(manifest["seed"],manifest["weekly"])
+                    if tail>=entry["case_count"]: tail=0
+                    limit=entry["case_count"]-tail
+                    random=entry.get("random_mismatches",[])
+                    reviewed={d["field"] for i in range(limit)
+                              for d in known_values.get((key,mode,i),{}).get("diffs",[])}
+                    unlisted=[check.system_random_novel_fields(r["diffs"],reviewed) for r in random]
+                    if (entry.get("fixed_input_count")!=limit or entry.get("random_input_count")!=tail
+                            or entry.get("random_wrong_inputs")!=len(random)
+                            or entry.get("random_novel_inputs")!=sum(map(bool,unlisted))
+                            or len({r["case"] for r in random})!=len(random)
+                            or any(not limit<=r["case"]<entry["case_count"] or not r["diffs"]
+                                   or r.get("unreviewed_fields")!=novel for r,novel in zip(random,unlisted))):
+                        errors.append(f"{key}/{mode}: incomplete random-input value receipt")
+                    if any(unlisted) and entry["status"] not in ("failed","unexpected-pass"):
+                        errors.append(f"{key}/{mode}: unlisted random wrong register not failed")
                 if mode=="two-gear":
                     defined,lite,heavy=support[entry["word"]]
                     if defined and heavy and not lite and entry["status"]!="undefined-confirmed":
@@ -301,9 +319,15 @@ def main():
                  if e["status"]=="known-failure")
     if fp_wrong:
         lines.extend(["", f"Numerically wrong formal FP inputs: {fp_wrong}; of these, exactly matched known wrong results: {fp_known}. These are not value passes."])
-    fp_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values())
+    fp_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values()
+                  if "executed_paths" in e)
     if fp_random:
         lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. New register combinations, or a default-FPCR numerical error unlike those on the fixed inputs of the same test, fail the gate."])
+    system_rows=[e for modes in by_key.values() for e in modes.values() if e.get("system_compared")]
+    if system_rows:
+        lines.extend(["", f"Crypto and EL0 random wrong inputs: {sum(e['random_wrong_inputs'] for e in system_rows)}; "
+                      f"{sum(e['random_novel_inputs'] for e in system_rows)} contain a register not listed for that test and mode, "
+                      "which fails the gate. The others are recorded only (not passing values): see random_mismatches in the shard JSON."])
     observed = {}
     for modes in by_key.values():
         for mode, entry in modes.items():

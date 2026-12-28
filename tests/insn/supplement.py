@@ -10,6 +10,30 @@ import time
 HERE = Path(__file__).resolve().parent
 PROGRAMS = {"crypto-aes-poly":("algorithm-kat",), "sys-state-hints":("el0-properties","cache-rewrite")}
 
+def heavy_evidence(worker,pc,changed,count,timeout=3):
+    """Like Worker.require: the map may trail the warm loop, so wait a bounded time."""
+    deadline=time.monotonic()+timeout
+    while True:
+        if worker.map.exists(): worker.map.chmod(0o600)
+        lines=worker.map.read_text(errors="replace").splitlines() if worker.map.exists() else []
+        current={}
+        for l in lines:
+            m=re.search(r"(?:^|[\s_])(heavy|lite|lite_range)_0x([0-9a-f]+)\+(\d+)$",l)
+            if m: current[int(m[2],16)]=(m[1],int(m[3]),l)
+        maps={}
+        # A region may split at the page boundary. Demand installed
+        # heavy evidence for the entry and *both* altered PCs, not
+        # one coincidental map entry or one impossible cross-page map.
+        for address in sorted({pc,*[changed+4*k for k in range(count)]}):
+            start=max((s for s in current if pc<=s<=address),default=-1)
+            hit=current.get(start)
+            host=re.match(r"(?:0x)?([0-9a-f]+)\s",hit[2]) if hit else None
+            valid=bool(hit and address+4<=start+hit[1] and hit[0]=="heavy" and
+                       host and int(host[1],16)!=0)
+            maps[hex(address)]={"ok":valid,"map":hit[2] if hit else None}
+        if all(h["ok"] for h in maps.values()) or time.monotonic()>=deadline: return maps
+        time.sleep(.025)
+
 def cache_run(cmd, mode, cases=(0,1,2)):
     sys.path.insert(0,str(HERE))
     import check
@@ -41,22 +65,7 @@ def cache_run(cmd, mode, cases=(0,1,2)):
             if count!=(2 if i==1 else 1): raise ValueError("incorrect changed-instruction count")
             item.update({"warm-correct":event[5]=="1","entry":hex(pc),"changed":hex(changed)})
             if profile:
-                if worker.map.exists(): worker.map.chmod(0o600)
-                lines=worker.map.read_text().splitlines() if worker.map.exists() else []
-                current={}
-                for l in lines:
-                    m=re.search(r"(?:^|[\s_])(heavy|lite|lite_range)_0x([0-9a-f]+)\+(\d+)$",l)
-                    if m: current[int(m[2],16)]=(m[1],int(m[3]),l)
-                item["maps"]={}
-                # A region may split at the page boundary. Demand installed
-                # heavy evidence for the entry and *both* altered PCs, not
-                # one coincidental map entry or one impossible cross-page map.
-                for address in sorted({pc,*[changed+4*k for k in range(count)]}):
-                    start=max((s for s in current if pc<=s<=address),default=-1)
-                    hit=current.get(start)
-                    valid=bool(hit and address+4<=start+hit[1] and hit[0]=="heavy" and
-                               int(hit[2].split()[0],16)!=0)
-                    item["maps"][hex(address)]={"ok":valid,"map":hit[2] if hit else None}
+                item["maps"]=heavy_evidence(worker,pc,changed,count)
                 item["heavy-before"]=all(h["ok"] for h in item["maps"].values())
             check.strict_write(worker.proc.stdin.fileno(),b"g")
             result=line(worker,f"case {i}: after rewrite").split()
@@ -101,7 +110,7 @@ def main():
             if name=="cache-rewrite":
                 rc,detail=cache_run(prefix+[str(exe)],a.mode,cases=(0,1))
                 out[name]={"mode":a.mode,"exit":rc,"seconds":time.monotonic()-t,"output":detail,
-                           "pending_cases":{"2":"worker-thread publication: no completed post-rewrite guest receipt in run 52259342933"}}
+                           "pending_cases":{"2":"worker-thread publication: native and QEMU complete; all three guest modes hit the 120 s deadline (runs 52250665066, 52259342933)"}}
                 print(detail,flush=True)
                 continue
             run=subprocess.run(prefix+[str(exe)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)

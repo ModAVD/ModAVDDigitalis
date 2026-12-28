@@ -63,6 +63,61 @@ for bad in ([],["all"],[oracle.MODES[0],oracle.MODES[0]]):
     except ValueError: pass
     else: raise AssertionError("a wildcard or ambiguous known mode was accepted")
 
+# Crypto and EL0 value rows with random inputs, on synthetic bytes: two fixed
+# inputs (the first one listed as wrong in X0) followed by one random input.
+system_blobs=[bytes([i])*oracle.RECORD for i in range(3)]
+system_expected=bytes(3*oracle.RECORD)
+def system_actual(*changes):
+    out=bytearray(system_expected)
+    for case,field,value in changes: out[case*oracle.RECORD+oracle.LAYOUT[field]]=value
+    return bytes(out)
+system_entry={"key":"05060708","word":"05060708","asm":"synthetic"}
+listed,_=check.mismatch(system_expected,system_actual((0,"X0",1)),system_blobs,system_entry,
+                        oracle.MODES[0],54017,{},random_from=0)
+system_known={(r["key"],r["mode"],r["case"]):r for r in listed}
+def system_verdict(changes,entry=system_entry,tail=1,blobs=system_blobs):
+    row={"expected_tier":"interpreter"}; size=len(blobs)*oracle.RECORD
+    check.system_value_result(system_expected[:size],system_actual(*changes)[:size],blobs,entry,
+                              oracle.MODES[0],54017,system_known,None,tail,row)
+    return row
+row=system_verdict([(0,"X0",1)])
+assert row["status"]=="known-failure" and row["random_wrong_inputs"]==0
+row=system_verdict([(0,"X0",1),(2,"X0",9)])  # other bytes, listed register: recorded only
+assert row["status"]=="known-failure" and row["random_wrong_inputs"]==1 and row["random_novel_inputs"]==0
+receipt=row["random_mismatches"][0]
+assert receipt["case"]==2 and receipt["input_bytes"]==system_blobs[2].hex() and receipt["tier"]=="I"
+assert receipt["diffs"][0]["expected"]!=receipt["diffs"][0]["actual"]
+row=system_verdict([(0,"X0",1),(2,"X0",9),(2,"X1",1)])
+assert row["status"]=="failed" and row["random_mismatches"][0]["unreviewed_fields"]==["X1"]
+row=system_verdict([(2,"X0",1)],entry={**system_entry,"key":"0a0b0c0d"})
+assert row["status"]=="failed" and row["random_novel_inputs"]==1
+for changed in ([(0,"X0",2)],[(0,"X0",1),(0,"X1",1)],[(0,"X0",1),(1,"X0",1)]):
+    assert system_verdict(changed)["status"]=="failed"  # fixed inputs stay exact
+row=system_verdict([(2,"X0",1)])
+assert row["status"]=="failed" and row["missing_reviewed_cases"]==[0]
+row=system_verdict([(0,"X0",1)],tail=16,blobs=system_blobs[:1])  # single-sample probe
+assert row["status"]=="known-failure" and row["random_input_count"]==0
+
+# A listed MTE error accepts one complete frame while both references agree.
+import json
+import traps
+reference_values=[f"{i:016x}:a0000000:1" for i in range(4)]
+def mte_line(values): return "hwcap=0 cpuinfo=-1 "+" ".join(values)+" runs=1"
+wrong_line=mte_line([f"{i+16:016x}:a0000000:0" for i in range(4)])
+mte_record={"reference_values":reference_values,"actual_frame":wrong_line+" | synthetic"}
+with tempfile.TemporaryDirectory() as tmp:
+    answer=Path(tmp)/"01020304.json"
+    def mte_verdict(line,values=reference_values):
+        answer.write_text(json.dumps({"values":values,"source":"native+qemu"}))
+        row={"status":"failed","frame":line+" | synthetic"}
+        try: traps.known_mte_result(row,line,answer.parent,"01020304",mte_record)
+        except ValueError: pass
+        return row["status"]
+    assert mte_verdict(wrong_line)=="known-failure"
+    assert mte_verdict(mte_line(reference_values))=="unexpected-pass"
+    assert mte_verdict(wrong_line.replace("0000000000000010","0000000000000020"))=="failed"
+    assert mte_verdict(wrong_line,values=list(reversed(reference_values)))=="failed"
+
 
 # A recorded signal-class/si_code divergence accepts only the entire exact
 # observed frame. A restored native outcome is XPASS, not silent success.
@@ -84,7 +139,6 @@ for signo,offset,hw,expected in ((4,0,1,True),(4,4,1,False),(5,0,1,False),(4,0,0
 
 # A failed or malformed mapping must not erase the next mapping's receipt.
 # Synthetic line transport only; the true publication check stays in the ELF.
-import json
 import supplement
 fake_cache = """
 import sys
@@ -103,6 +157,14 @@ samples=json.loads(detail)
 assert rc==1 and samples["0"]["ok"] is False and "bad cache warm event" in samples["0"]["error"]
 assert samples["1"]["ok"] is False and samples["1"]["actual"]!=samples["1"]["expected"]
 assert samples["2"]["ok"] is True and samples["2"]["neighbor"]=="00007365"
+
+# Heavy evidence may reach the profile map late, but its absence stays red.
+with tempfile.TemporaryDirectory() as tmp:
+    class fake_worker: map=Path(tmp)/"perf.map"
+    assert supplement.heavy_evidence(fake_worker,16,16,1,timeout=0)["0x10"]["ok"] is False
+    fake_worker.map.write_text("abc 0x4 probe_heavy_0x10+4\n")
+    assert supplement.heavy_evidence(fake_worker,16,16,1,timeout=0)["0x10"]["ok"] is True
+    assert supplement.heavy_evidence(fake_worker,16,20,1,timeout=0)["0x14"]["ok"] is False
 
 # Two valid adjacent blocks cover a returning SVC chain; a hole, stale
 # covering record or uninstalled second translation cannot satisfy it.

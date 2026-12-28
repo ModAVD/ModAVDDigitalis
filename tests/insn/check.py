@@ -238,6 +238,26 @@ def table_records(item):
         if not rows or len(rows)!=len(modes)*item["count"]:
             raise ValueError("incomplete exact signal-frame observation table")
         return rows
+    if item.get("table")=="a7-known-mte-frames.tsv":
+        modes=item.get("modes")
+        if not isinstance(modes,list) or sorted(modes)!=sorted(oracle.MODES) or not item.get("reason"):
+            raise ValueError("unqualified MTE frame modes")
+        rows=[]
+        value=r"[0-9a-f]{16}:[0-9a-f]{8}:1"
+        for line in (oracle.HERE/item["table"]).read_text().splitlines():
+            if line.startswith("#") or not line: continue
+            word,reference,actual=line.split("\t")
+            frame=re.fullmatch(r"hwcap=[01] cpuinfo=(?:-1|0|1)((?: [0-9a-f]{16}:[0-9a-f]{8}:[01]){4}) runs=1"
+                r" \| observed-signo=\d+ observed-code=-?\d+ pc-offset=-?\d+ addr-matches-pc=[01]",actual)
+            if (not re.fullmatch(r"[a-f0-9]{8}",word) or not frame or
+                    not re.fullmatch(f"{value}(?: {value}){{3}}",reference) or
+                    [v.rsplit(":",1)[0] for v in frame[1].split()]==[v.rsplit(":",1)[0] for v in reference.split()]):
+                raise ValueError("malformed known MTE frame")
+            rows.extend(dict(key=word,case=0,mode=m,kind="mte-frame",reference_values=reference.split(),
+                             actual_frame=actual,reason=item["reason"]) for m in modes)
+        if not rows or len(rows)!=len(modes)*item["count"]:
+            raise ValueError("incomplete known MTE frame table")
+        return rows
     if "table" not in item: return expand_modes(item)
     if item["table"]!="a7-known-values.tsv" or not item.get("reason") or not item.get("modes"):
         raise ValueError("unrecognized known value table")
@@ -272,7 +292,7 @@ def load_known():
     return rows
 
 
-def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None,compact=False,severity_report=None):
+def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None,compact=False,severity_report=None,random_from=None):
     if len(expected)!=len(actual): raise ProbeError("reference or result length changed")
     observations=[]; accepted=set()
     for i,blob in enumerate(blobs):
@@ -299,10 +319,50 @@ def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None,compact=Fals
             accepted.add(key)
         else:
             observations.append(observed)
-            if severity_report is not None or (compact and len(observations) > 1): continue  # keep the console small; the job artifacts retain the exact differences
+            if (severity_report is not None or (random_from is not None and i>=random_from) or
+                    (compact and len(observations)>1)):
+                continue  # keep the console small; the job artifacts retain the exact differences
             print(json.dumps({**observed,"encoding":entry["word"],"asm":entry["asm"],"seed":seed,
                               "input_bytes":blob.hex()}),file=sys.stderr)
     return observations,accepted
+
+
+def system_random_novel_fields(diffs,reviewed):
+    return sorted({d["field"] for d in diffs}-set(reviewed))
+
+
+def system_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row):
+    """Exact gate on the fixed inputs; this run's own random inputs are judged apart.
+
+    Single-sample probes (whole-block KATs, status reads) have no random inputs.
+    """
+    if tail>=len(blobs): tail=0
+    limit=len(blobs)-tail
+    # No random input may consume a fixed receipt.
+    reviewed={(entry["key"],mode,i):known[entry["key"],mode,i] for i in range(limit)
+              if (entry["key"],mode,i) in known}
+    wrong,accepted=mismatch(expected,actual,blobs,entry,mode,seed,reviewed,stack,random_from=limit)
+    fixed=[w for w in wrong if w["case"]<limit]
+    missing=sorted(i for k,m,i in reviewed.keys()-accepted)
+    fields={d["field"] for record in reviewed.values() for d in record["diffs"]}
+    # The caller has already required the receipt of this tier.
+    tier={"heavy":"H","lite":"L","interpreter":"I"}[row["expected_tier"]]
+    basis=("configured-interpret-only" if mode=="interpret-only" else
+           "latest-installed-region" if tier in "HL" else "support-receipt-no-region")
+    random=[{**w,"input_bytes":blobs[w["case"]].hex(),"tier":tier,"tier_basis":basis,
+             "unreviewed_fields":system_random_novel_fields(w["diffs"],fields)}
+            for w in wrong if w["case"]>=limit]
+    novel=[r["case"] for r in random if r["unreviewed_fields"]]
+    row.update(system_compared=True,fixed_input_count=limit,random_input_count=tail,
+               new_mismatches=fixed,random_wrong_inputs=len(random),random_mismatches=random,
+               random_novel_inputs=len(novel))
+    if missing:
+        row["missing_reviewed_cases"]=missing
+    if fixed or missing or novel:
+        row["error"]=(f"{len(fixed)} fixed sample(s) disagreed with the independent reference; "
+                      f"listed cases absent: {missing}; random inputs with unlisted wrong registers: {novel}")
+    row["status"]="failed" if fixed or missing or novel else "known-failure" if accepted else "passed"
+    return accepted
 
 
 def main():
@@ -449,16 +509,21 @@ def main():
                         for label,_,_,_ in controls:
                             print(f"negative control: wrong {label} rejected",file=sys.stderr)
                         raise SystemExit(1)
+                    system_values=oracle.OWNERS[meta["category"]].__name__=="system"
                     severity_report=severity.Report(oracle.OWNERS[meta["category"]],entry,a.mode,
                         row["executed_paths"],meta["seed"],oracle.LAYOUT) if frozen else None
-                    wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"],
-                                            compact=bool(observer),severity_report=severity_report)
+                    if system_values:
+                        tail=oracle.OWNERS[meta["category"]].tail_inputs(meta["seed"],meta["weekly"])
+                        accepted=system_value_result(expected,raw,blobs,entry,a.mode,meta["seed"],
+                                                     known,chunk["stack"],tail,row)
+                    else:
+                        wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"],
+                                                compact=bool(observer),severity_report=severity_report)
                     if severity_report is not None: row["severity"]=severity_report.as_dict()
-                    if wrong and meta["category"]=="sys-state-hints":
+                    if system_values and row["new_mismatches"] and meta["category"]=="sys-state-hints":
                         # Logs may be truncated: retain exact, normalized fixed-input
                         # identity plus register-by-register expected/actual bytes.
-                        row["mismatches"]=wrong
-                        row["error"]=f"{len(wrong)} sample(s) disagreed with the independent reference"
+                        row["mismatches"]=row["new_mismatches"]
                     seen.update(accepted)
                     if frozen:
                         # Fixed inputs are compared exactly with the reviewed list. Inputs from
@@ -513,7 +578,7 @@ def main():
                             print("first unregistered mismatch: "+json.dumps({**first,"encoding":entry["word"],
                                   "asm":entry["asm"],"seed":meta["seed"],"input_bytes":blobs[first["case"]].hex()}),file=sys.stderr)
                         row["status"]="known-failure" if verdict=="passed" and accepted else verdict
-                    else:
+                    elif not system_values:
                         row["status"]="failed" if wrong else "known-failure" if accepted else "passed"
                     row["source"]=json.loads((a.reference/"answers"/(key+".json")).read_text())["source"]
                 elif native:

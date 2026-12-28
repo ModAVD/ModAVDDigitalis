@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Encodings that raise SIGILL in Digitalis although an independent reference executes them.
 # These are missing support, not passes.
-# <test key> <mode> <reference source>. Reviewed against CI run 52207195469.
+# <test key> <mode> <reference source>. Entries above the first section comment were reviewed against
+# CI run 52207195469; each later section names its own run (52203824447, 52250665066).
 # check.py fails on any SIGILL of this kind that is not listed, and on a listed one that stops.
 1ee60020 interpret-only native+qemu
 1ee70020 interpret-only native+qemu

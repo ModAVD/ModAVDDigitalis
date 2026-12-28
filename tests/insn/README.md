@@ -101,6 +101,30 @@ Use the same reference/check commands above, replacing the category with
 `crypto-aes-poly`, `crypto-sha-sm` or `sys-state-hints`. A probe being listed
 is not evidence that it passed; read its per-mode result and tier receipt.
 
+**Known translation errors (not passes).** Physical Arm and QEMU agree, the
+three guest modes (`interpret-only`, `lite-translate-or-interpret`,
+`two-gear`) all give the same other result, and the error is listed in
+`tests/known-failures.txt`, run every time and compared exactly:
+
+- SHA512H, SHA512H2, SM3PARTW2, SM3TT1A and SM3TT1B: 66 encodings, 2,980
+  fixed inputs per mode return a wrong Vd. `a7-known-values.tsv` binds each
+  input by SHA-256 and gives the expected and actual bytes.
+- IRG with every tag excluded (`9ac21020`): the source register comes back
+  unchanged instead of with tag 0. `a7-known-mte-frames.tsv` holds the
+  complete frame.
+
+A new, changed or vanished error turns the job red. The whole-block AES
+examples pass; SHA and SM3 are compared per instruction here, which says
+nothing about how any application is affected.
+
+**Random inputs of these value probes.** A weekly run appends 16 inputs, a
+custom seed 2, after the fixed ones, which stay exact. A wrong random input
+fails when that test has no listed error in that mode, or when it gets a
+register wrong that the listed records never show. Other wrong bytes in a
+listed register are recorded only: `random_mismatches` in the shard JSON
+(case, full input, expected and actual bytes, tier) and a count of their own
+in the summary.
+
 `sys-traps` runs each fixed UDF, BRK and ordinary HLT word in its own process.
 The signal frame must contain the instruction PC, appropriate si_addr/code,
 fixed X0–X30/SP/NZCV and all 32 vector registers plus FPSR/FPCR. The
@@ -112,7 +136,9 @@ tests independently check exact instruction encodings. EL0 feature probes
 compare each process's own advertised AES/PMULL/SHA/SM capability with a real
 instruction, check virtual-clock progress/frequency, and verify DC ZVA's
 advertised block including both canaries; machine-specific raw values are not
-compared across hosts. Reports are named native-, qemu-, or MODE-supplement.json.
+compared across hosts. The guest modes that completed report DCZID_EL0 as
+prohibiting DC ZVA, so that probe skips it there: DC ZVA is **not tested** on
+the translator side. Reports are named native-, qemu-, or MODE-supplement.json.
 
 The coverage artifact includes `system-registers.tsv`, a row per original
 MRS/MSR/SYS operand (including unmeasured, immediate and double-register
@@ -124,7 +150,8 @@ separately instead of hiding a feature-advertisement mismatch.
 
 The scheduled cache cases rewrite one constant-return leaf on one page and across two
 pages. The worker-thread case remains in the fixture but is explicitly pending:
-run 52259342933 had no completed guest result in any mode. Each mapping follows write then execute;
+physical Arm and QEMU complete it, while all three guest modes hit its 120 s
+deadline after the rewrite in runs 52250665066 and 52259342933. Each mapping follows write then execute;
 no mapping is writable and executable at once. The two-gear run must show
 a covering installed heavy region before it changes the code. Since mprotect
 also participates, a pass demonstrates the complete publication sequence, not
@@ -169,9 +196,10 @@ on CI only, after both final PRs are integrated. It rejects remaining original
 words, deferred words without complete runtime receipts, or partial three-mode
 undefined receipts. A decoder report is never a substitute for a guest frame.
 
-Deferred MTE SUBP, SUBPS, GMI and IRG are register-only tests, including
-an all-tags-excluded deterministic IRG input. They do not dereference a tagged
-pointer or change any tag protection. PACGA checks the architecturally zero
+The MTE probes are register-only; they do not dereference a tagged pointer or
+change any tag protection. Only IRG (with all tags excluded, a deterministic
+input) is run, and its error is listed. SUBP, SUBPS and GMI are **not run**:
+`a7-pending.tsv` records what was seen and what is missing for each. PACGA checks the architecturally zero
 lower half and deterministic output within one process without exporting its
 code or key. This is explicitly property-only; a full independent numerical
 PACGA expected value remains an open item rather than a false value pass.

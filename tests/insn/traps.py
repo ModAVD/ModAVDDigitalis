@@ -169,6 +169,21 @@ def mte_result(row,line,mode,folder,key,native,digitalis):
                source=source,reference_supported=digitalis and not runs,mte_values=vals,
                hwcap_mte=parts[0],cpuinfo_mte=parts[1],case_count=4)
 
+def known_mte_result(row,line,folder,key,record):
+    # A listed translation error: both references must still give the listed
+    # values, and only the complete listed guest frame is accepted. A corrected,
+    # partly corrected or differently wrong result is red.
+    reference=json.loads((folder/(key+".json")).read_text())
+    if reference.get("source")!="native+qemu" or reference.get("values")!=record["reference_values"]:
+        raise ValueError("listed MTE error lost its two agreeing references")
+    row.update(source=reference["source"],case_count=4)
+    if row["frame"]==record["actual_frame"]:
+        row["status"]="known-failure"
+        return
+    if line.split()[2:-1]==record["reference_values"]:
+        row["status"]="unexpected-pass"
+    raise ValueError(f"{row['status']}: listed MTE error frame changed: {row['frame']}")
+
 def svcr_result(row,line,mode,folder,key,native,digitalis):
     # QEMU trans_MSR_i_SVCR, LLVM MC AArch64/SME/{smstart,smstop}.s:
     # 447f stops ZA only, 467f stops both, 477f starts both.
@@ -438,7 +453,11 @@ def run(args,meta,receipts,caps=None):
                     lsfe_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue
                 if entry["form"].startswith("mte-"):
-                    mte_result(row,line,mode,answer_dir,k,native,digitalis)
+                    record=known.get((k,mode,0))
+                    if record and record.get("kind")=="mte-frame":
+                        known_mte_result(row,line,answer_dir,k,record)
+                    else:
+                        mte_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue
                 if entry["form"].startswith("sme-ref-"):
                     record=provisional.get((k,mode))
