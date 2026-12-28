@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle,descriptors,check
+import oracle,descriptors,check,sigill_protocol
 
 
 def main():
@@ -69,6 +69,14 @@ def main():
         entry=by_key.get(key,{}).get(mode)
         if entry is None or not 0<=case<entry["case_count"]:
             errors.append(f"known failure is no longer tested: {key}/{mode}/{case}")
+    # The same gate as the per-mode checker, recomputed from the receipts.
+    known_sigill=sigill_protocol.read_known(oracle.HERE/"known-sigill.txt")
+    seen_sigill={(key,mode):by_key[key][mode].get("source") for key,mode in undefined_confirmations
+                 if sigill_protocol.needs_review(by_key[key][mode].get("source"))}
+    for item in sorted(known_sigill.keys()|seen_sigill.keys()):
+        if known_sigill.get(item)!=seen_sigill.get(item):
+            errors.append(f"SIGILL list and results differ: {item[0]}/{item[1]}: "
+                          f"listed {known_sigill.get(item)}, observed {seen_sigill.get(item)}")
     # The per-mode checker binds every wrong value; the aggregate independently
     # catches retired categories or keys for which the checker never ran.
     known_fp_inputs=known_fp_rows=0

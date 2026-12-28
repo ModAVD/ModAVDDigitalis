@@ -20,6 +20,27 @@ def decode_tail(data,record):
     return GuestFault(number,address) if magic==MAGIC and number==signal.SIGILL else None
 
 
+def read_known(path):
+    """Reviewed (key, mode) -> reference source of SIGILLs that are missing support."""
+    known={}
+    for line in path.read_text().splitlines():
+        if not line or line.startswith("#"): continue
+        key,mode,source=line.split()
+        if (key,mode) in known: raise ValueError(f"duplicate known SIGILL {key} {mode}")
+        known[key,mode]=source
+    return known
+
+
+def needs_review(source):
+    """A SIGILL matches the references only when both of them raised it too."""
+    return source!="native+qemu-undefined"
+
+
+def verdict(known,key,mode,source):
+    if not needs_review(source): return "undefined-confirmed"
+    return "undefined-confirmed" if known.get((key,mode))==source else "failed"
+
+
 def install(assembly):
     where=assembly.index("service:")
     assembly[where:where]=[

@@ -92,6 +92,14 @@ with tempfile.TemporaryDirectory() as tmp:
 # Both cold value reads and warm-byte reads must recognize the guest's own SIGILL
 # (not a parent timeout or a host log). Validate exact fault PC independently on QEMU.
 import sigill_protocol
+listed={("1ee60020","interpret-only"):"native+qemu"}
+judge=lambda key,mode,source: sigill_protocol.verdict(listed,key,mode,source)
+assert judge("1ee60020","interpret-only","native+qemu")=="undefined-confirmed"
+assert judge("1ee60020","two-gear","native+qemu")=="failed"  # another mode is another result
+assert judge("1ee60020","interpret-only","qemu")=="failed"  # not the reviewed reference
+assert judge("1e222820","two-gear","native+qemu")=="failed"  # a supported FADD must not turn into SIGILL
+assert judge("00000000","two-gear","native+qemu-undefined")=="undefined-confirmed"  # all three agree
+assert len(sigill_protocol.read_known(oracle.HERE/"known-sigill.txt"))>0
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
     (path/"ill.S").write_text(oracle.source([("ill","00000000",False)],signal_receipt=True))

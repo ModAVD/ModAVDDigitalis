@@ -196,6 +196,7 @@ def main():
     receipts=load_receipts(a.inventory)
     profile=a.mode in ("lite-translate-or-interpret","two-gear")
     known=load_known()
+    known_sigill=sigill_protocol.read_known(oracle.HERE/"known-sigill.txt")
     tracked=bool(a.mode in oracle.MODES and getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False))
     reviewed_dir=oracle.HERE/"known-fp"
     if tracked and reviewed_dir.is_dir() and "insn-registry insn/known-fp/" not in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines():
@@ -358,9 +359,11 @@ def main():
                 if digitalis and genuine and stage=="formal":
                     answer=observed_failures.reference_source(a.reference/"answers",key)
                     if answer is not None:
-                        row["status"]="undefined-confirmed"
+                        row["status"]=sigill_protocol.verdict(known_sigill,key,a.mode,answer)
                         row["source"]=answer
                         row["reference_supported"]=answer=="native+qemu"
+                        if row["status"]=="failed":
+                            row["error"]="unregistered guest SIGILL on an encoding that a reference executes"
                     else:
                         row["error"]="guest SIGILL, but independent reference failed/missing (not confirmed)"
                 elif qemu and genuine and native_rows[key].get("signal")==-signal.SIGILL:
@@ -390,6 +393,10 @@ def main():
             rows[key]["error"]="reviewed value error not measured: "+rows[key].get("error","missing formal comparison")
         missing-=rows.keys()
         if missing: raise ValueError(f"reviewed FP errors became unscheduled: {sorted(missing)}")
+    for key,row in rows.items():
+        if (key,a.mode) in known_sigill and row["status"]!="undefined-confirmed":
+            row["error"]="reviewed SIGILL did not occur: "+row.get("error",row["status"])
+            row["status"]="failed"
     # XPASS always fails; compare the fixed case/diff tuple, not output hash.
     unexpected=set(k for k in known if k[1]==a.mode and k[0] in rows)-seen
     for key in unexpected:
