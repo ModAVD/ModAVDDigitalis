@@ -1,0 +1,111 @@
+diff --git a/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc b/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc
+index d4659337..96244509 100644
+--- a/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc
++++ b/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc
+@@ -26,6 +26,26 @@ bool IsNopRegMove(const berberis::MachineInsn* insn) {
+ 
+ // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++// Adjacent full-width moves which repeat or undo the same copy leave both
++// registers equal. MOVL and scalar SIMD moves do not have this property.
++bool IsFullMove(const berberis::MachineInsn* op) {
++  if (op->opcode() != kMachineOpMovqRegReg && op->opcode() != kMachineOpMovdqaXRegXReg &&
++      op->opcode() != kMachineOpCopy) return false;
++  const auto a = op->RegAt(0);
++  const auto b = op->RegAt(1);
++  if (op->has_side_effects()) return false;
++  const auto size = op->RegKindAt(0).RegClass()->RegSize();
++  return (IsGReg(a) && IsGReg(b) && size == 8) || (IsXReg(a) && IsXReg(b) && size == 16);
++}
++
++bool RepeatsMove(const berberis::MachineInsn* prior, const berberis::MachineInsn* op) {
++  if (!IsFullMove(op) || !IsFullMove(prior)) return false;
++  const auto a = prior->RegAt(0);
++  const auto b = prior->RegAt(1);
++  return (op->RegAt(0) == a && op->RegAt(1) == b) ||
++         (op->RegAt(0) == b && op->RegAt(1) == a);
++}
++
+ // Faulting loads end a block. Their normal continuation often starts with
+ // a copy to a loop-carried register. Allocation cannot normally coalesce
+ // those registers because the recovery edge still needs the old value.
+@@ -58,8 +78,11 @@ bool ScratchDiesAfterCopy(const MachineBasicBlock* start, MachineReg scratch) {
+         if (op->RegAt(r) != scratch) continue;
+         const auto kind = op->RegKindAt(r);
+         if (kind.IsInput() || !kind.IsDef() || op->opcode() == kMachineOpPseudoDefReg) return false;
+-        // Never infer a full kill from partial writes.
+-        if (kind.RegClass()->RegSize() < (IsXReg(scratch) ? 16 : 8)) return false;
++        // MOVL also overwrites the high half of a general register.
++        if (kind.RegClass()->RegSize() < (IsXReg(scratch) ? 16 : 8) &&
++            op->opcode() != kMachineOpMovlRegImm && op->opcode() != kMachineOpMovlRegReg &&
++            op->opcode() != kMachineOpMovlRegMemBaseDisp &&
++            op->opcode() != kMachineOpMovlRegMemBaseIndexDisp) return false;
+         killed = true;
+       }
+       if (killed) break;
+@@ -198,7 +221,8 @@ void RemoveNopRegMoves(MachineIR* machine_ir) {
+     auto& ops = machine_bb->insn_list();
+     for (auto it = ops.begin(); it != ops.end();) {
+       if (IsNopRegMove(*it) ||
+-          (it != ops.begin() && FoldContextExtension(machine_ir, std::prev(it), *it))) {
++          (it != ops.begin() && (RepeatsMove(*std::prev(it), *it) ||
++                                 FoldContextExtension(machine_ir, std::prev(it), *it)))) {
+         it = ops.erase(it);
+       } else {
+         ++it;
+diff --git a/cpu_emulation/backend/x86_64/remove_nop_reg_moves_test.cc b/cpu_emulation/backend/x86_64/remove_nop_reg_moves_test.cc
+index 6263d57f..08e3175d 100644
+--- a/cpu_emulation/backend/x86_64/remove_nop_reg_moves_test.cc
++++ b/cpu_emulation/backend/x86_64/remove_nop_reg_moves_test.cc
+@@ -20,8 +20,26 @@ constexpr auto kMachineRegXMM5 = MachineRegs::kXMM5;
+ 
+ // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++TEST(MachineIRRemoveNopRegMovesTest, AdjacentCopiesKeepTruncation) {
++  Arena arena;
++  MachineIR ir(&arena);
++  auto* bb = ir.NewBasicBlock();
++  MachineIRBuilder builder(&ir);
++  builder.StartBasicBlock(bb);
++  builder.Gen<Copy>(kMachineRegRBX, kMachineRegRCX, kMeta<&kGeneralReg64>);
++  builder.Gen<MovqRegReg>(kMachineRegRCX, kMachineRegRBX);
++  builder.Gen<MovqRegReg>(kMachineRegRBX, kMachineRegRCX);
++  builder.Gen<MovlRegReg>(kMachineRegRCX, kMachineRegRBX);
++  builder.Gen<MovdqaXRegXReg>(kMachineRegXMM0, kMachineRegXMM3);
++  builder.Gen<Copy>(kMachineRegXMM3, kMachineRegXMM0, kMeta<&kXmmReg>);
++  builder.Gen<Jump>(kNullGuestAddr);
++  RemoveNopRegMoves(&ir);
++  ASSERT_EQ(bb->insn_list().size(), 4u);
++  EXPECT_EQ((*std::next(bb->insn_list().begin()))->opcode(), kMachineOpMovlRegReg);
++}
++
+ TEST(MachineIRRemoveNopRegMovesTest, RecoveryLoadCopiesOnlyWhenScratchDies) {
+-  for (int mode = 0; mode < 6; ++mode) {
++  for (int mode = 0; mode < 7; ++mode) {
+     Arena arena;
+     MachineIR ir(&arena);
+     MachineIRBuilder builder(&ir);
+@@ -42,6 +60,7 @@ TEST(MachineIRRemoveNopRegMovesTest, RecoveryLoadCopiesOnlyWhenScratchDies) {
+     builder.Gen<Copy>(kMachineRegRCX, kMachineRegRBX, kMeta<&kGeneralReg64>);
+     if (mode == 1) builder.Gen<MovqOpReg>({.base = kMachineRegRBP}, kMachineRegRBX);
+     if (mode == 2 || mode == 3) builder.Gen<MovqRegImm>(kMachineRegRBX, int64_t{1});
++    if (mode == 6) builder.Gen<MovlRegImm>(kMachineRegRBX, 1);
+     if (mode == 4) {
+       builder.Gen<MovqRegOp>(kMachineRegRBX, {.base = kMachineRegRCX});
+       builder.SetRecoveryPointAtLastInsn(fault);
+@@ -51,13 +70,13 @@ TEST(MachineIRRemoveNopRegMovesTest, RecoveryLoadCopiesOnlyWhenScratchDies) {
+     builder.Gen<berberis::Branch>(exit);
+     ir.AddEdge(next, exit);
+     builder.StartBasicBlock(exit);
+-    if (mode == 2 || mode == 5) {
++    if (mode == 2 || mode == 5 || mode == 6) {
+       builder.Gen<MovqOpReg>({.base = kMachineRegRBP}, kMachineRegRBX);
+     }
+     builder.Gen<Jump>(kNullGuestAddr);
+     const auto size = next->insn_list().size();
+     RemoveNopRegMoves(&ir);
+-    const bool fold = mode == 0 || mode == 2 || mode == 3;
++    const bool fold = mode == 0 || mode == 2 || mode == 3 || mode == 6;
+     EXPECT_EQ(next->insn_list().size(), size - fold);
+     EXPECT_EQ(first->insn_list().front()->RegAt(0), fold ? kMachineRegRCX : kMachineRegRBX);
+     EXPECT_EQ(first->insn_list().front()->recovery_bb(), fault);

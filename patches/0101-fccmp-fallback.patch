@@ -1,11 +1,11 @@
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 97595fbb..22416b64 100644
+index 6168924..f959f55 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-@@ -479,6 +479,112 @@ static x86_64::Assembler::Condition EmitHostCondition(
+@@ -485,6 +485,112 @@ static x86_64::Assembler::Condition EmitHostCondition(
    return HostCond::kZero;
  }
-
+ 
 +// The condition on the fallback edge is known, even after FCCMPE. Use the
 +// four Arm immediate bits directly, before they are packed into cpu.flags.
 +static bool HoldsOnImmediate(HeavyOptimizerFrontend::Decoder::Condition cond, uint8_t nzcv) {
@@ -115,7 +115,7 @@ index 97595fbb..22416b64 100644
  void HeavyOptimizerFrontend::EmitCondBranch(Decoder::Condition cond,
                                              MachineBasicBlock* then_bb,
                                              MachineBasicBlock* else_bb) {
-@@ -523,6 +629,11 @@ void HeavyOptimizerFrontend::BranchCond(Decoder::Condition cond, int32_t offset)
+@@ -529,6 +635,11 @@ void HeavyOptimizerFrontend::BranchCond(Decoder::Condition cond, int32_t offset)
      fused_cond_branches_.push_back({GetInsnAddr(), cond, *tail, then_bb, else_bb});
      builder_.Gen<CondBranch>(tail->host_cond, then_bb, else_bb, tail->host_flags);
    } else {
@@ -126,32 +126,32 @@ index 97595fbb..22416b64 100644
 +    }
      EmitCondBranch(cond, then_bb, else_bb);
    }
-
-@@ -1835,6 +1946,7 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
-
+ 
+@@ -1841,6 +1952,7 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
+ 
    // Condition is read from the pre-compare cpu.flags (EmitCondBranch loads them
    // in cur_bb, before the compare path overwrites them).
 +  fccmp_in_chain_ = ThreadFccmpFallback(args.cond, cmp_bb, imm_bb);
    EmitCondBranch(args.cond, cmp_bb, imm_bb);
-
+ 
    builder_.StartBasicBlock(cmp_bb);
-@@ -1845,6 +1957,8 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
+@@ -1851,6 +1963,8 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
    builder_.StartBasicBlock(imm_bb);
    emit_immediate_path();
    ir->AddEdge(imm_bb, merge_bb);
 +  fccmp_fallback_ = imm_bb->out_edges().front();
 +  fccmp_nzcv_ = args.nzcv;
    builder_.Gen<berberis::Branch>(merge_bb);
-
+ 
    builder_.StartBasicBlock(merge_bb);
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
-index af5b21aa..a1b70b15 100644
+index e634dbe..24eb6c6 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
-@@ -1174,6 +1174,10 @@ class HeavyOptimizerFrontend {
+@@ -1178,6 +1178,10 @@ class HeavyOptimizerFrontend {
                        MachineBasicBlock* then_bb,
                        MachineBasicBlock* else_bb);
-
+ 
 +  bool ThreadFccmpFallback(Decoder::Condition cond,
 +                           MachineBasicBlock* then_bb,
 +                           MachineBasicBlock* else_bb);
@@ -159,10 +159,10 @@ index af5b21aa..a1b70b15 100644
    // The AND, optional XOR and store of an EmitMaterializeNZCV sequence that
    // ends the current block, or is followed only by gap instructions, taken out
    // so that a B.cond can test the host flags its ReadFlags still sees.
-@@ -1401,6 +1405,11 @@ class HeavyOptimizerFrontend {
+@@ -1416,6 +1420,11 @@ class HeavyOptimizerFrontend {
    ArenaVector<CondBranchTest> cond_branch_tests_;
    ArenaVector<ScalarCompare> fp_compares_;
-
+ 
 +  // A candidate for jump threading only while still in its merge block.
 +  MachineEdge* fccmp_fallback_ = nullptr;
 +  uint8_t fccmp_nzcv_ = 0;
@@ -172,13 +172,13 @@ index af5b21aa..a1b70b15 100644
    static constexpr void UNUSED_ARGS(const T&...) {}
  };
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index b1a5adb8..c86938d3 100644
+index f4a3a90..04e7dda 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-@@ -8983,6 +8983,72 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FccmpSNeCondFalseWritesImm) {
+@@ -9081,6 +9081,72 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FccmpSNeCondFalseWritesImm) {
    ExpectNZCV(state_, /*n=*/false, /*z=*/true, /*c=*/true, /*v=*/false);
  }
-
+ 
 +// Only the first FCCMP in a threaded chain should still read cpu.flags.
 +// A guest load is a potential recovery site, so it must break the chain.
 +TEST_F(Arm64HeavyOptimizerFrontendTest, FccmpFallbackForwardsKnownFlags) {
@@ -249,7 +249,7 @@ index b1a5adb8..c86938d3 100644
  TEST_F(Arm64HeavyOptimizerFrontendTest, FaddH) {
    if (!host_platform::kHasF16C) GTEST_SKIP() << "no F16C";
 diff --git a/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
-index 2fc4a87a..7bccbc6b 100644
+index 2fc4a87..7bccbc6 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/scalar_fp_loop_fuzz_tests.cc
 @@ -542,6 +542,7 @@ class Arm64HeavyScalarFpLoopFuzz : public ::testing::Test {
@@ -271,7 +271,7 @@ index 2fc4a87a..7bccbc6b 100644
 @@ -697,6 +699,107 @@ TEST_F(Arm64HeavyScalarFpLoopFuzz, EveryConditionAfterACompare) {
    EXPECT_EQ(compared, 2 * 3 * 5 * 14 * 100);
  }
-
+ 
 +// A taken and a skipped FCCMP can feed the same predicate with entirely
 +// different NZCV. Exercise both paths and compare the live-out flags, the
 +// following branch, and the sticky Invalid Operation bit to the interpreter.
