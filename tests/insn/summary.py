@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle,descriptors,check,sigill_protocol
+import oracle,descriptors,check,sigill_protocol,severity,guest_caps
 
 
 def main():
@@ -44,13 +44,14 @@ def main():
     pending_layout={}
     pending_words=mem.pending_words() if mem else {}
     index_tiers=["key\tword\tmode\tcase\tactual_path\tlite_entered\theavy_entered\tinterpreted\tnumeric_status\twitness_error"]
+    sigill_rows=[]
     for category in descriptors.CATEGORIES:
-        manifest_path=a.refs/category/"manifest.json"
-        if not manifest_path.is_file():
-            errors.append(category+": missing reference manifest; other categories still summarized")
+        try:
+            manifest=json.loads((a.refs/category/"manifest.json").read_text())
+            entries={e["key"]:e for c in manifest["chunks"] for e in c["entries"]}
+        except (OSError,ValueError,TypeError,KeyError) as exc:
+            errors.append(f"{category}: missing or invalid oracle manifest: {exc}")
             continue
-        manifest=json.loads(manifest_path.read_text())
-        entries={e["key"]:e for c in manifest["chunks"] for e in c["entries"]}
         # Check planned inventory against an independent reconstruction.
         expected={k for k,_,_ in descriptors.entries(selected,category)}
         if expected!=set(entries):
@@ -89,6 +90,8 @@ def main():
                 errors.append(f"{category}/{mode}: missing shard");continue
             report=json.loads(path.read_text())
             got=report["rows"]
+            caps=report.get("guest_caps")
+            if caps is None or "error" in caps: errors.append(f"{category}/{mode}: missing guest HWCAP receipt: {caps}")
             if report["mode"]!=mode or report["category"]!=category or report["seed"]!=manifest["seed"] or set(got)!=set(entries):
                 errors.append(f"{category}/{mode}: incomplete or mismatched shard")
             mode_totals[category,mode]=(len(got),report["elapsed"])
@@ -140,6 +143,19 @@ def main():
                                 entry.get("numeric_status",entry["status"]),error or "")))
                     elif entry["status"] in ("passed","known-failure"):
                         errors.append(f"{key}/{mode}: no independent formal value comparison")
+                if entry.get("guest_fault_pc") is not None:
+                    claim=({"required":None,"auxv":"unknown","cpuinfo":"unknown","claimed":False} if memory
+                           else guest_caps.claim(caps,entry))
+                    source=entry.get("source","-")
+                    defined=support[entry["word"]][0]
+                    classification=("missing independent evidence" if source not in ("native+qemu","qemu","native+qemu-undefined")
+                        else "all three saw SIGILL" if source=="native+qemu-undefined"
+                        else "error: decoder claims support, reference has value" if defined
+                        else "decoder unsupported; architectural reference has value")
+                    sigill_rows.append({"class":classification,"key":key,"asm":entry["asm"],"mode":mode,
+                        "defined":support[entry["word"]][0],"reference":entry.get("source","-"),
+                        "pc":entry.get("guest_fault_pc"),"stage":entry.get("guest_fault_stage"),
+                        "status":entry["status"],**claim,"caps":caps})
                 if getattr(descriptors.OWNERS[category],"observe_tiers",False) and entry["status"] in ("passed","known-failure"):
                     paths=entry.get("executed_paths","")
                     if len(paths)!=entry["case_count"] or set(paths)-set("HLIhl"):
@@ -281,8 +297,31 @@ def main():
                 known_fp_inputs+=entry["wrong_value_inputs"]
                 known_fp_rows+=1
                 fp_index.setdefault(category,{}).setdefault(key,{})[mode]=entry["wrong_value_inputs"]
-    lines=["# ARM64 comparisons","## Known wrong results"]
-    lines.append(f"Scalar FP: {known_fp_inputs} confirmed wrong input observations in {known_fp_rows} variant/mode rows (not passing results). See tests/insn/known-fp/README.md and the exact per-input manifests.")
+    # Keep candidate changes apart from reviewed expectations. Cases in these
+    # receipts refer to their mode shard; old and proposed tuples include tier
+    # plus exact expected/actual bytes. No result file is an acceptance list.
+    with Path("fp-baseline-transition.jsonl").open("w") as audit:
+        for key,modes in sorted(by_key.items()):
+            for mode,e in sorted(modes.items()):
+                if transition:=e.get("baseline_changes"):
+                    audit.write(json.dumps({"key":key,"word":e["word"],"mode":mode,
+                        "asm":e["asm"],"first_new_input":e.get("added_fixed_start"),
+                        "cases":transition},separators=(",",":"))+"\n")
+    severity_lines,severe_index=severity.summarize(by_key)
+    sigill_rows.sort(key=lambda r:(not r["claimed"],not r["defined"],r["key"],r["mode"]))
+    with Path("guest-sigill-claims.jsonl").open("w") as f:
+        for r in sigill_rows: f.write(json.dumps(r,separators=(",",":"))+"\n")
+    lines=["# ARM64 comparisons",*severity_lines,"", "## Actual guest SIGILL and advertised support",
+           "An independent numeric oracle, decoder-defined status and advertised feature claims are distinct. These are never value passes.","",
+           "Guest HWCAP words and guest-visible Features (not host capabilities): `guest-sigill-claims.jsonl`.","",
+           "| Encoding | Instruction | Mode | Decoder defined | Independent source | Required feature | Guest HWCAP | Guest Features | Result class |",
+           "|---|---|---|---|---|---|---|---|---|"]
+    for r in sigill_rows:
+        lines.append(f"| `{r['key']}` | {r['asm']} | {r['mode']} | {r['defined']} | {r['reference']} | "+
+                     f"{','.join(r['required'] or ['unknown'])} | {r['auxv']} | {r['cpuinfo']} | {r['class']} ({r['status']}) |")
+    severity_index_at=len(severity_lines)+1
+    lines.extend(["", "## Known wrong results"])
+    lines.append(f"Scalar FP and Advanced SIMD: {known_fp_inputs} confirmed wrong input observations in {known_fp_rows} variant/mode rows (not passing results). See tests/insn/known-fp/README.md and the exact per-input manifests.")
     # The GitHub step summary has a 1 MiB ceiling. Enumerate *every* wrong
     # variant/mode here; link its full input/expected/actual/tier tables rather
     # than printing hundreds of thousands of duplicate register snapshots.
@@ -379,7 +418,7 @@ def main():
     fp_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values()
                   if "executed_paths" in e)
     if fp_random:
-        lines.extend(["", f"Scalar FP random wrong inputs: {fp_random}, counted apart from the fixed reviewed list; the FP gate rejects a new register-field combination for that encoding/mode."])
+        lines.extend(["", f"Scalar FP and Advanced SIMD random wrong inputs: {fp_random}, counted apart from the reviewed list. New register combinations, or a default-FPCR numerical error unlike those on the fixed inputs of the same test, fail the gate."])
     mem_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values()
                    if e.get("numeric_compared"))
     mem_novel=sum(e.get("random_novel_inputs",0) for modes in by_key.values() for e in modes.values()
@@ -408,7 +447,14 @@ def main():
     lines.extend("- "+err for err in errors[:40])
     print("\n".join(lines))
     if dest:=os.getenv("GITHUB_STEP_SUMMARY"):
-        with open(dest,"a") as f:f.write("\n".join(lines)+"\n")
+        # GitHub truncates a step summary at 1 MiB. Keep the complete coverage
+        # and severe-input index in the artifact even if its preview is long.
+        text="\n".join(lines)+"\n"
+        raw=text.encode()
+        if len(raw)>750_000:
+            text=raw[:730_000].decode(errors="ignore")+"\n\nFull untruncated report: insn-coverage artifact.\n"
+        with open(dest,"a") as f:f.write(text)
+    lines[severity_index_at:severity_index_at]=["",*severe_index,""]
     lines+=["","| Encoding | Instruction | Mode | Expected tier | Source | Status |",
              "|---|---|---|---|---|---|"]
     for key,modes in sorted(by_key.items()):

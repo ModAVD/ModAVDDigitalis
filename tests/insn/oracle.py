@@ -307,6 +307,14 @@ def build(args):
     manifest={"category":args.category,"seed":args.seed,"weekly":args.weekly,
               "corpus":len(rows),"pending":len(pending),"corpus_tested":len(original),
               "corpus_sha256":hashlib.sha256(args.corpus.read_bytes()).hexdigest(),"chunks":[]}
+    # Independent static guest capability probe. It is built in the existing
+    # ARM reference job, never on a developer workstation.
+    caps=args.output/"guest-caps"
+    cap_obj=args.output/"guest-caps.o"
+    subprocess.run(["as","-o",cap_obj,HERE/"guest-caps.S"],check=True)
+    subprocess.run(["ld","-static","-o",caps,cap_obj],check=True)
+    cap_obj.unlink()
+    manifest["caps_elf"]=caps.name
     literal_pattern=None
     if memory_layout and any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries):
         literal_pattern=args.output/"literal-payload.bin"
