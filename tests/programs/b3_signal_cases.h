@@ -8,6 +8,8 @@
 #define B3_USR1 (UINT64_C(1) << (SIGUSR1 - 1))
 #define B3_USR2 (UINT64_C(1) << (SIGUSR2 - 1))
 #define B3_STACK_BYTES 65536
+/* Linux UAPI altstack flag; kernel asm/signal.h need not export SS_DISABLE. */
+#define B3_SS_DISABLE 2
 #define B3_FUTEX_WORD 0x13572468
 
 /* Linux AArch64 kernel sigaction: separate restorer and eight-byte sigset. */
@@ -169,7 +171,7 @@ void b3_context_handler(int sig, siginfo_t *info, void *vp) {
     REC(sigaltstack, 12, cur.flags);
     REC(sigaltstack, 13, (uintptr_t)cur.sp);
     REC(sigaltstack, 14, cur.size);
-    struct b3_stack disabled = {0, SS_DISABLE, 0, 0};
+    struct b3_stack disabled = {0, B3_SS_DISABLE, 0, 0};
     REC(sigaltstack, 15, SYS(sigaltstack, &disabled, 0, 0, 0, 0, 0));
     REC(rt_sigprocmask, 40, current_mask());
     /* A real signal return must consume the modified saved state, not just
@@ -215,7 +217,7 @@ static void check_signal_context(void) {
     REC(rt_sigreturn, 16, out.v0lo);
     REC(rt_sigreturn, 17, out.v0hi);
     REC(rt_sigprocmask, 41, current_mask());
-    struct b3_stack disabled = {0, SS_DISABLE, 0, 0};
+    struct b3_stack disabled = {0, B3_SS_DISABLE, 0, 0};
     REC(sigaltstack, 16, SYS(sigaltstack, &disabled, 0, 0, 0, 0, 0));
     REC(sigaltstack, 17, SYS(sigaltstack, 0, &cur, 0, 0, 0, 0));
     REC(sigaltstack, 18, cur.flags);
