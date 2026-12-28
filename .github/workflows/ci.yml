@@ -298,6 +298,10 @@ jobs:
             [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] || exit 2
             echo "Baseline commit: $BASE"
             git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
+            if git cat-file -e "$BASE:tests/insn/known-wrong-unlisted.tsv" 2>/dev/null; then
+              git show "$BASE:tests/insn/known-wrong-unlisted.tsv" > "$RUNNER_TEMP/base-unlisted.tsv"
+              flags+=(--base-unlisted "$RUNNER_TEMP/base-unlisted.tsv")
+            fi
             if git cat-file -e "$BASE:tests/insn/memory-pending.tsv" 2>/dev/null; then
               git show "$BASE:tests/insn/memory-pending.tsv" > "$RUNNER_TEMP/base-memory-pending.tsv"
               flags+=(--base-memory-pending "$RUNNER_TEMP/base-memory-pending.tsv")
@@ -545,6 +549,8 @@ jobs:
           name: insn-coverage
           path: |
             coverage.md
+            branch-pending-modes.tsv
+            branch-condition-edges.tsv
             severity-default-fz.jsonl
             guest-sigill-claims.jsonl
             fp-baseline-transition.jsonl

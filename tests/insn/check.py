@@ -676,6 +676,11 @@ def main():
             stage="formal"
             journal(key,"started",word=word,mode=a.mode)
             try:
+                owner=oracle.OWNERS[meta["category"]]
+                if digitalis and hasattr(owner,"pending_mode") and (reason:=owner.pending_mode(entry,a.mode)):
+                    row["status"]="not-measured"
+                    row["pending_mode_reason"]=reason
+                    continue
                 blobs=oracle.entry_seeds(entry,meta,chunk)
                 row["case_count"]=len(blobs)
                 if worker is None:
@@ -778,6 +783,11 @@ def main():
                     if problem: raise ProbeError(problem)
                 if not digitalis and hasattr(owner,"check_reference"):
                     try:owner.check_reference(entry,blobs,raw,oracle.LAYOUT,chunk["symbols"])
+                    except ValueError as exc:raise ProbeError(str(exc)) from exc
+                if hasattr(owner,"condition_edges"):
+                    try:
+                        if (edges:=owner.condition_edges(entry,blobs,raw,oracle.LAYOUT)) is not None:
+                            row["branch_condition_edges"]=edges
                     except ValueError as exc:raise ProbeError(str(exc)) from exc
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
