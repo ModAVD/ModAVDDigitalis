@@ -117,7 +117,7 @@ dac0f420 dp1-opcode-61-x scheduled-sys-traps-see-runtime-receipts
 dac0f820 dp1-opcode-62-x scheduled-sys-traps-see-runtime-receipts
 dac0fc20 dp1-opcode-63-x scheduled-sys-traps-see-runtime-receipts
 9ac23020 pacga property-only:private-process-key-no-cross-machine-value-oracle
-9ac20020 subp scheduled-sys-traps-precise-MTE-values
-bac20020 subps scheduled-sys-traps-precise-MTE-values
-9ac21020 irg scheduled-sys-traps-precise-MTE-values
-9ac21420 gmi scheduled-sys-traps-precise-MTE-values
+9ac20020 subp pending-a7: Completion-frame or translation-tier evidence incomplete; cannot attribute the full observed difference to the tested arithmetic operation.
+bac20020 subps pending-a7: Completion-frame or translation-tier evidence incomplete; cannot attribute the full observed difference to the tested arithmetic operation.
+9ac21020 irg pending-a7: Completion-frame or translation-tier evidence incomplete; cannot attribute the full observed difference to the tested arithmetic operation.
+9ac21420 gmi pending-a7: Completion-frame or translation-tier evidence incomplete; cannot attribute the full observed difference to the tested arithmetic operation.

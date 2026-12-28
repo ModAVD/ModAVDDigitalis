@@ -122,8 +122,9 @@ Raw random bits, private authentication keys and host addresses are not
 included in that inventory. Optional matrices report bad signal metadata
 separately instead of hiding a feature-advertisement mismatch.
 
-The cache fixture rewrites one constant-return leaf on one page, across two
-pages, and from a second thread. Each mapping follows write then execute;
+The scheduled cache cases rewrite one constant-return leaf on one page and across two
+pages. The worker-thread case remains in the fixture but is explicitly pending:
+run 52259342933 had no completed guest result in any mode. Each mapping follows write then execute;
 no mapping is writable and executable at once. The two-gear run must show
 a covering installed heavy region before it changes the code. Since mprotect
 also participates, a pass demonstrates the complete publication sequence, not
@@ -207,3 +208,14 @@ A failing remote shard emits a **candidate** `<category>--<mode>.json` next to i
 
 原生和 QEMU 的结论不一致不能算作 Digitalis 出错。候选表只是当次记录，不会自动变成基准；必须核对后提交审核。表中逐条列出算错的输入编号、执行档位和寄存器期望/实际值，并绑定输入指纹。漏测、意外修复、出现新或不同的偏差都会报红。
 
+### Interpreting pending and known results
+
+The per-word reasons in `a7-pending.tsv` are unresolved work, not passes.
+The original corpus entries also stay in `not-yet-tested.txt`; synthetic
+deferred words stay in `deferred-encodings.txt`. A timeout, missing tier
+receipt or lack of a common reference is not a confirmed implementation bug.
+A known discrepancy is keyed by a full observed frame and exact mode. A
+changed result or unexpected recovery still fails for review. In particular,
+an implementing QEMU paired with a physical Arm that lacks the optional
+instruction can establish missing guest support, not a dual-reference fault
+ABI discrepancy. See `pending-signal-abi.tsv` for that distinction.

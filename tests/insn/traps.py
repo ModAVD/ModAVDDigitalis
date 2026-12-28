@@ -326,6 +326,7 @@ def run(args,meta,receipts):
     answer_dir=args.reference/"answers"; answer_dir.mkdir(exist_ok=True)
     native_file=args.reference/"native.json"
     native=json.loads(native_file.read_text())["rows"] if mode=="qemu" else {}
+    optional_frames=check.a7_optional_frames()
     known=check.load_known() if digitalis else {}
     # A QEMU-only positive reference proves missing guest support, not a
     # two-reference implementation defect. Keep its exact frame as independent
@@ -389,6 +390,44 @@ def run(args,meta,receipts):
                 if profile: row["tier_after"]=worker.require(entry["pc"],wanted)
                 if digitalis and row.get("last_signal",{}).get("signo")==signal.SIGILL and row["last_signal"]["pc_offset"]==0:
                     row.update(guest_fault_pc=entry["pc"],guest_fault_stage="formal")
+                if k in optional_frames:
+                    kind,arm_frame,qemu_frame,guest_frame=optional_frames[k]
+                    proof=answer_dir/(k+".optional-refs.json")
+                    old_frame=row["frame"]
+                    if entry["form"].startswith(("cssc-","lsfe-")):
+                        # Keep the newer, more detailed fixture. Require intact
+                        # state AND the exact per-input code before comparing its
+                        # old-wire representation to the saved historical frames.
+                        code=row["last_signal"]["si_code"]
+                        parts=line.split()
+                        if len(parts[2:-1])!=(9 if entry["form"].startswith("cssc-") else 2):
+                            raise ValueError("partial optional input frame")
+                        for i in range(2,len(parts)-1):
+                            prefix,state,part_code=parts[i].rsplit(":",2)
+                            if state!="1" or int(part_code)!=code: raise ValueError("optional per-input state or signal changed")
+                            parts[i]=prefix+":"+str(int(code==1))
+                        old_frame=" ".join(parts)+" | "+diag
+                    row["archived_frame"]=old_frame
+                    if mode=="native":
+                        if old_frame!=arm_frame: raise ValueError("native optional frame changed")
+                    elif mode=="qemu":
+                        if old_frame!=qemu_frame or native.get(k,{}).get("archived_frame")!=arm_frame:
+                            raise ValueError("independent optional reference frames changed")
+                        proof.write_text(json.dumps([arm_frame,qemu_frame]))
+                    elif digitalis:
+                        if json.loads(proof.read_text())!=[arm_frame,qemu_frame]:
+                            raise ValueError("both original independently measured frames are required")
+                        if old_frame!=guest_frame:
+                            raise ValueError("guest optional frame changed (including unexpected recovery)")
+                        if kind=="dual":
+                            if known.get((k,mode,0),{}).get("kind")!="a7-optional":
+                                raise ValueError("missing dual-reference known discrepancy")
+                            row.update(status="known-failure",expected_frame=arm_frame,source="native+qemu-undefined")
+                        else:
+                            if row.get("observed_positive_reference")!="qemu" or row.get("guest_fault_pc")!=entry["pc"]:
+                                raise ValueError("missing positive QEMU and exact guest SIGILL site")
+                            row.update(status="undefined-confirmed",frame_review_pending=True,source="qemu",reference_supported=True)
+                        continue
                 if entry["form"].startswith("svcr-"):
                     svcr_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue

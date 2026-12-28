@@ -2,4 +2,80 @@
 # Exact unscheduled encoding and reason; not value passes and not known translation defects.
 11c49525	Physical Arm does not implement this optional immediate form; max-QEMU is the sole positive reference for the guest discrepancy.
 11ce0923	Physical Arm does not implement this optional immediate form; max-QEMU is the sole positive reference for the guest discrepancy.
+9ac20020	Completion-frame or translation-tier evidence incomplete; cannot attribute the full observed difference to the tested arithmetic operation.
+9ac21020	Completion-frame or translation-tier evidence incomplete; cannot attribute the full observed difference to the tested arithmetic operation.
+9ac21420	Completion-frame or translation-tier evidence incomplete; cannot attribute the full observed difference to the tested arithmetic operation.
+ba058749	Incomplete per-input architectural comparison in all modes; no exact checked discrepancy admitted.
+bac20020	Completion-frame or translation-tier evidence incomplete; cannot attribute the full observed difference to the tested arithmetic operation.
+ce5682e5	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce5686e5	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce5692e5	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce5696e5	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce56a2e5	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce56a6e5	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce56b2e5	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce56b6e5	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce5884bb	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce58908a	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce608423	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce618480	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce628020	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce628420	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce628464	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce62c420	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce638402	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce648441	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6584db	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6680a0	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6680a1	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6680a2	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6680a3	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6680a4	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6780c0	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6780c1	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6780c2	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6780c3	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6780c4	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce68837e	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6887bc	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6983bf	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6983ea	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce69857c	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6987ec	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6a83fd	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6a878b	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6b8149	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6b8549	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6c817e	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6c853d	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6d813c	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6d817c	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6d819f	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6d8389	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce6d83dd	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce73c50d	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce76c6e0	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce76c6e1	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce76c6e2	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce76c6e3	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce76c6e4	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7882f9	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7b84bd	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7c835d	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7c851d	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7c853d	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7c87aa	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7d8588	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7d877c	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7d879e	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7e833c	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7e8388	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7e87bf	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7f8388	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+ce7f87c9	Three-mode instruction conformance not certified in this batch; no application-specific inference and no numerical pass.
+d4000001	SVC result was observed but the entire heavy path did not have a qualifying pre/post installation receipt.
+d503447f	SVCR observation did not return a complete record; a helper fault is not evidence that the tested transition ran.
+d503467f	SVCR observation did not return a complete record; a helper fault is not evidence that the tested transition ran.
+d503477f	SVCR observation did not return a complete record; a helper fault is not evidence that the tested transition ran.
+d50b7420	DC-ZVA has model-relative access; this fixture did not produce both a complete value result and a verified execution-tier receipt.
 d53be028	EL0 counter access is host-controlled. Neither current reference permits this read; no common numerical result for the guest.

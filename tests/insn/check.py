@@ -181,7 +181,30 @@ def sme_absence_frame(code):
     return (f"hwcap=0 cpuinfo=-1 runs=0 illegal=1 code={code} addr=1 state=1 base=0"
             f" | observed-signo=4 observed-code={code} pc-offset=0 addr-matches-pc=1")
 
+def a7_optional_frames():
+    records={}
+    for line in (oracle.HERE/"a7-optional-frames.tsv").read_text().splitlines():
+        if not line or line.startswith("#"): continue
+        key,kind,native,qemu,guest=line.split("\t")
+        # Host SME base availability can differ while both independent
+        # machines reject the same optional operation. Bind each source's
+        # complete frame, but do not claim identical host feature sets.
+        arch=lambda data: re.sub(r" base=[01](?= \| observed-signo=)", " base=<host>",data)
+        if (key in records or not re.fullmatch(r"[a-f0-9]{8}",key) or
+            kind not in ("dual","qemu-only") or not all((native,qemu,guest)) or
+            kind=="dual" and (arch(native)!=arch(qemu) or arch(native)==arch(guest))):
+            raise ValueError(f"unqualified A7 optional receipt: {key}")
+        records[key]=(kind,native,qemu,guest)
+    return records
+
 def table_records(item):
+    if item.get("table")=="a7-optional-frames.tsv":
+        modes=item.get("modes")
+        if sorted(modes or [])!=sorted(oracle.MODES): raise ValueError("unqualified A7 optional modes")
+        rs=[dict(key=k,case=0,mode=m,kind="a7-optional",expected_frame=n,actual_frame=g,reason=item["reason"])
+            for k,(kind,n,q,g) in a7_optional_frames().items() if kind=="dual" for m in modes]
+        if len(rs)!=len(modes)*item["count"]: raise ValueError("incomplete dual-reference frames")
+        return rs
     # Fixed allowlisted paths: never load arbitrary paths from the manifest.
     if item.get("table")=="a7-known-sme-frames.tsv":
         modes=item.get("modes")
