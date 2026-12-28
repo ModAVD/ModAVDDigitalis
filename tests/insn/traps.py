@@ -33,7 +33,9 @@ def build(args,entries,meta):
         asm+=[".balign 16",f".global site_{i}",f"site_{i}:",f".inst 0x{word}"]
         lsfe=meta["trap_forms"][word].startswith("lsfe-")
         if lsfe: memory[word]=((int(word,16)>>5)&31,-1,"lsfe")
-        if cssc or sme or mte or lsfe: asm.append("brk #0")  # success witness one instruction later
+        zva=meta["trap_forms"][word]=="cache-zva"
+        if zva: memory[word]=(0,-1,"cache-zva")
+        if cssc or sme or mte or lsfe or zva: asm.append("brk #0")  # success witness one instruction later
         asm += [
               # Falling through a supposed trap is itself a failure. Never RET
               # through the deliberately seeded X30 or dispatch another opcode.
@@ -76,6 +78,7 @@ def build(args,entries,meta):
         n=int(word,16); f=meta["trap_forms"][word]
         code=(((n>>10)&63) | (((n>>31)&1)<<8)) if f.startswith("cssc-") else (
             0x400+sme_bits[f.removeprefix("sme-ref-")] if f.startswith("sme-ref-") else 0)
+        if f=="cache-zva": code=0x500
         if f.startswith("lsfe-"): code = 0x80000000 | ((n>>30)<<15) | (((n>>12)&7)<<12) | (((n>>16)&31)<<5) | (n&31)
         if f.startswith("mte-"): code=0x300+("mte-subp","mte-subps","mte-irg","mte-gmi").index(f)
         asm.append(f".word {code}")
@@ -133,6 +136,26 @@ def mte_result(row,line,mode,folder,key,native,digitalis):
     row.update(status="passed" if runs else "undefined-confirmed" if digitalis else "native-unsupported",
                source=source,reference_supported=digitalis and not runs,mte_values=vals,
                hwcap_mte=parts[0],cpuinfo_mte=parts[1],case_count=4)
+
+def zva_result(row,line,mode,folder,key,native,digitalis):
+    # DCZID_EL0 is model-dependent. Both the line size and the DZP contract
+    # are checked in-process; don't demand the host and guest use equal sizes.
+    m=re.fullmatch(r"dcz-bs=(\d+) dzp=([01]) runs=([01]) signo=(\d+) code=(-?\d+) pc=1 addr=1 preserved=1 exact-bytes=(\d+)",line)
+    if not m: raise ValueError("invalid DC ZVA frame, changed canary or stale bytes: "+line)
+    bs,prohibited,runs,signo,code,size=map(int,m.groups())
+    if not 0<=bs<=15 or runs==prohibited or code!=1 or signo!=(signal.SIGTRAP if runs else signal.SIGILL) or size!=(4<<bs if runs else 0):
+        raise ValueError("DC ZVA disagrees with this process's DCZID or signal ABI: "+line)
+    p=folder/(key+".json")
+    if mode=="qemu":
+        if native.get(key,{}).get("status") not in ("passed","native-unsupported"):
+            raise ValueError("missing native DC ZVA relative invariant")
+        p.write_text(json.dumps({"contract":"complete-private-block-and-both-sentinels","reference_runs":bool(runs or native[key]["status"]=="passed")}))
+    if digitalis:
+        r=json.loads(p.read_text())
+        if r.get("contract")!="complete-private-block-and-both-sentinels": raise ValueError("missing verified DC ZVA contract")
+        row["reference_supported"]=r["reference_runs"] and not runs
+    row.update(status="passed" if runs else "undefined-confirmed" if digitalis else "native-unsupported",
+               source="native" if mode=="native" else "native+qemu/model-relative",dcz_bytes=4<<bs,dcz_prohibited=prohibited)
 
 def lsfe_result(row,line,mode,folder,key,native,digitalis):
     import struct
@@ -276,6 +299,9 @@ def run(args,meta,receipts):
                 line=check.strict_read(worker.proc.stdout.fileno(),size,10).decode("ascii").strip()
                 row["frame"]=line
                 if profile: row["tier_after"]=worker.require(entry["pc"],wanted)
+                if entry["form"]=="cache-zva":
+                    zva_result(row,line,mode,answer_dir,k,native,digitalis)
+                    continue
                 if entry["form"].startswith("lsfe-"):
                     lsfe_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue
