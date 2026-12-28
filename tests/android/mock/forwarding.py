@@ -22,7 +22,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from coverage import cpp_text, array, extra_tables, names, TABLE, verify_deferred_inventory
 
-LIBS = ("libc", "libm", "libandroid")
+# C7 first library batch. The remaining large EGL/GLES/Vulkan catalogs are
+# still in the source-derived pending denominator, not silently deferred.
+LIBS = ("libc", "libm", "libandroid",
+        "libOpenMAXAL", "libOpenSLES", "libaaudio", "libamidi", "libandroid_runtime", "libbinder_ndk", "libcamera2ndk", "libjnigraphics", "libmediandk", "libnativehelper", "libnativewindow", "libneuralnetworks", "libwebviewchromium_plat_support")
 WIDTH = {"int8_t": 8, "uint8_t": 8, "uint16_t": 16, "int32_t": 32,
          "uint32_t": 32, "int64_t": 64, "uint64_t": 64, "size_t": 64}
 SIMPLE = set(WIDTH) | {"void*", "float", "double"}
@@ -80,7 +83,7 @@ def argument_locations(args):
 
 
 def direct_rows(stock):
-    """Source candidates for the shared typed void path in the first three libs.
+    """Source candidates for the shared typed void path in the selected libraries.
 
     Restrict to the registered normal scalar signatures already in catalog().
     Eligibility here does not assert that a real dlsym target exists or that the
@@ -150,6 +153,29 @@ def activity_rows(api, overrides):
     return result
 
 
+MAX_CASES_PER_TU = 64
+BUILDER_CASES = ("shared_a", "shared_b", "signed_peer", "unique", "explicit",
+                 "float_arg", "override", "singleton", "missing")
+
+
+def builder_rows():
+    # Independent ordinary synthetic library symbols; each actual Builder
+    # choice and target value receives its own named receipt.
+    return {f"mock:builder:{case}": {"entry": f"mock:builder:{case}",
+                                      "test": f"builder_{case}", "kind": "builder",
+                                      "args": [], "result": "void"}
+            for case in BUILDER_CASES}
+
+
+def fixture_chunks(rows, kind=None, limit=MAX_CASES_PER_TU):
+    """Bound each generated C++ translation unit, in deterministic key order."""
+    if limit < 1:
+        raise ValueError("Invalid generated source shard size")
+    found = sorted((row for row in rows if row.get("kind") == kind),
+                   key=lambda row: row["entry"])
+    return [found[i:i + limit] for i in range(0, len(found), limit)]
+
+
 def catalog(api):
     bt = api.parent.parent / "binary_translation"
     _, overrides = extra_tables(bt)
@@ -174,6 +200,7 @@ def catalog(api):
     found.update(direct_rows(found))
     found.update(activity_rows(api, overrides))
     found.update(abi_rows())
+    found.update(builder_rows())
     return found
 
 
@@ -215,7 +242,7 @@ HEADER = r'''
 #include "berberis/guest_state/guest_state.h"
 namespace berberis {
 namespace {
-uint64_t slots[64]{};
+[[maybe_unused]] uint64_t slots[64]{};
 std::vector<uint64_t> observed;
 uint64_t calls;
 int vector_id;
@@ -413,7 +440,7 @@ def verify_inventory(found, declared=None, deferred_path=None):
     return verify_deferred_inventory(found, declared, deferred_path)
 
 
-def add_direct_test_source(text):
+def add_direct_test_source(text, filenames=("digitalis_ci_direct_forward_test.cc",)):
     # The pinned 0052 patch adds an arm64-specific test module beside the
     # upstream combined ARM/ARM64 module, both with the same source line.
     # Only the actual berberis_arm64_host_tests dependency may be changed.
@@ -425,8 +452,46 @@ def add_direct_test_source(text):
     anchor = '    srcs: ["code_gen_lib_test.cc"],'
     if not end or body.count(anchor) != 1:
         raise ValueError("Generated-code ARM64 host test library structure changed")
-    body = body.replace(anchor, '    srcs: ["code_gen_lib_test.cc", "digitalis_ci_direct_forward_test.cc"],')
+    if len(set(filenames)) != len(filenames) or any(not re.fullmatch(r"digitalis_ci_direct_forward_\w+\.cc", name)
+                                                    for name in filenames):
+        raise ValueError("Invalid direct fixture source names")
+    sources = '    srcs: ["code_gen_lib_test.cc"' + "".join(f', "{name}"' for name in filenames) + '],'
+    body = body.replace(anchor, sources)
     return before + module + body + end + rest
+
+
+def edit_module(text, name, edit):
+    marker = f'    name: "{name}",'
+    if text.count(marker) != 1:
+        raise ValueError(f"Missing test module {name}")
+    before, tail = text.split(marker)
+    body, end, rest = tail.partition("\n}\n")
+    if not end:
+        raise ValueError(f"Unterminated test module {name}")
+    return before + marker + edit(body) + end + rest
+
+
+def add_to_test_module(body, anchor, entries):
+    if body.count(anchor) != 1 or any(entry in body for entry in entries):
+        raise ValueError(f"Unexpected test module anchor {anchor!r}")
+    return body.replace(anchor, anchor + "".join("\n        " + entry for entry in entries))
+
+
+def add_builder_host_link(top):
+    # A host-only fake shared library supplies real dlsym targets; this changes
+    # only the actual host-test executable's build definition in CI's tree.
+    bp = top / "frameworks/libs/binary_translation/Android.bp"
+    def edit(body):
+        body = add_to_test_module(body, '        "liblog",', ['"libdigitalis_ci_builder_targets",'])
+        if re.search(r"^    ldflags\s*:", body, re.M):
+            raise ValueError("Unexpected host test linker flags")
+        # Host glibc requires a loading mode. The test-only wrapper adds LAZY
+        # only for this fixture's ordinary dlopen if the Android builder omits it.
+        anchor = '    defaults: ["berberis_guest_agnostic_defaults"],'
+        if body.count(anchor) != 1:
+            raise ValueError("Unexpected ARM64 host tests defaults")
+        return body.replace(anchor, anchor + '\n    ldflags: ["-Wl,--wrap=dlopen"],')
+    bp.write_text(edit_module(bp.read_text(), "berberis_arm64_host_tests", edit))
 
 
 def prepare(top, out):
@@ -437,42 +502,60 @@ def prepare(top, out):
     print(f"Mock catalog: {len(declared)} selected, {len(deferred)} deferred")
     rows = [found[key] for key in sorted(declared)]
     defs = top / "frameworks/libs/binary_translation/guest_abi/arm64"
-    file = defs / "digitalis_ci_forward_mock_test.cc"
-    file.write_text(HEADER + "\n".join(source_for(row) for row in rows
-                                        if row.get("kind") is None)
-                    + "\n}  // namespace\n}  // namespace berberis\n")
-    bp = defs / "Android.bp"
-    text = bp.read_text()
-    anchor = '        "trampoline_func_generator_test_arm64.cc",'
-    if text.count(anchor) != 1:
-        raise ValueError("Host test library structure changed")
-    text = text.replace(anchor, anchor + '\n        "digitalis_ci_forward_mock_test.cc",')
+    ordinary_files = []
+    for i, chunk in enumerate(fixture_chunks(rows)):
+        name = f"digitalis_ci_forward_mock_{i:02}.cc"
+        (defs / name).write_text(HEADER + "\n".join(source_for(row) for row in chunk)
+                                 + "\n}  // namespace\n}  // namespace berberis\n")
+        ordinary_files.append(name)
     activities = [row for row in rows if row.get("kind") == "activity"]
     if activities:
         (defs / "digitalis_ci_activity_forward_test.cc").write_text(activity_source(activities))
-        anchor = '        "digitalis_ci_forward_mock_test.cc",'
-        text = text.replace(anchor, anchor + '\n        "digitalis_ci_activity_forward_test.cc",')
-        # Add only to the existing host unit-test module, not the component.
-        module = '    name: "libberberis_guest_abi_arm64_unit_tests",'
-        if text.count(module) != 1:
-            raise ValueError("Native-activity host test module changed")
-        before, tail = text.split(module)
-        anchor = '        "berberis_test_utils_headers",'
-        if tail.count(anchor) != 1:
-            raise ValueError("Native-activity host test header list changed")
-        tail = tail.replace(anchor, anchor + '\n        "libberberis_native_activity_headers",\n        "jni_headers",')
-        text = before + module + tail
+        ordinary_files.append("digitalis_ci_activity_forward_test.cc")
+    builders = [row for row in rows if row.get("kind") == "builder"]
+    if builders:
+        for name in ("builder_test.cc", "builder_targets.cc"):
+            (defs / ("digitalis_ci_" + name)).write_text((HERE / name).read_text())
+        ordinary_files.append("digitalis_ci_builder_test.cc")
+    bp = defs / "Android.bp"
+    def edit(body):
+        body = add_to_test_module(body, '        "trampoline_func_generator_test_arm64.cc",',
+                                  [f'"{name}",' for name in ordinary_files])
+        headers = []
+        if activities:
+            headers.extend(['"libberberis_native_activity_headers",', '"jni_headers",'])
+        if builders:
+            headers.append('"libberberis_proxy_loader_headers",')
+        return add_to_test_module(body, '        "berberis_test_utils_headers",', headers)
+    text = edit_module(bp.read_text(), "libberberis_guest_abi_arm64_unit_tests", edit)
+    if builders:
+        if 'name: "libdigitalis_ci_builder_targets"' in text:
+            raise ValueError("Duplicate host builder fixture target")
+        text += """
+cc_library_shared {
+    name: "libdigitalis_ci_builder_targets",
+    host_supported: true,
+    device_supported: false,
+    srcs: ["digitalis_ci_builder_targets.cc"],
+}
+"""
+        add_builder_host_link(top)
     bp.write_text(text)
     # The emitter and existing generated-code runner live in a different
-    # host-test library. Keep both generated fixtures out of shipping targets.
+    # host-test library. Keep all generated fixtures out of shipping targets.
     defs = top / "frameworks/libs/binary_translation/cpu_emulation/code_gen_lib"
-    file = defs / "digitalis_ci_direct_forward_test.cc"
-    file.write_text(DIRECT_HEADER + HEADER.replace("int vector_id;\n", "") + "\n".join(source_for_direct(row) for row in rows
-                                                        if row.get("kind") == "direct")
-                    + "\n}  // namespace\n}  // namespace berberis\n#endif\n")
+    direct_files = []
+    for i, chunk in enumerate(fixture_chunks(rows, "direct")):
+        name = f"digitalis_ci_direct_forward_{i:02}.cc"
+        (defs / name).write_text(DIRECT_HEADER + HEADER.replace("int vector_id;\n", "")
+                                 + "\n".join(source_for_direct(row) for row in chunk)
+                                 + "\n}  // namespace\n}  // namespace berberis\n#endif\n")
+        direct_files.append(name)
     bp = defs / "Android.bp"
-    bp.write_text(add_direct_test_source(bp.read_text()))
+    bp.write_text(add_direct_test_source(bp.read_text(), direct_files))
+    print(f"Generated {len(ordinary_files)} guest ABI and {len(direct_files)} direct-adaptor test translation units")
     out.write_text(json.dumps(rows, indent=2) + "\n")
+
 
 
 def parse_case(raw, row):
@@ -489,7 +572,8 @@ def parse_case(raw, row):
         seen.add(cols[2])
         expected.append([int(x, 16) for x in cols[3].rstrip(",").split(",")])
         actual.append([int(x, 16) for x in cols[4].rstrip(",").split(",")])
-    count = (6 if row.get("kind") == "direct" else 1 + (row["result"] != "void")) + len(row["args"])
+    count = (10 if row.get("kind") == "builder" else
+             (6 if row.get("kind") == "direct" else 1 + (row["result"] != "void")) + len(row["args"]))
     if seen != {"0", "1"} or any(len(x) != count for x in expected + actual):
         raise ValueError("Missing or incomplete measured mock values")
     return expected, actual
