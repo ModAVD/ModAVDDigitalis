@@ -66,9 +66,8 @@ The build files and patches are under the [Apache License 2.0](LICENSE), `bench/
 
 ### ARM64 instruction comparisons
 
-PR Checks also build a separate Linux guest-program runner. Batched integer probes compare independent real ARM and QEMU answers with three Digitalis modes for six categories. See the [test instructions](tests/insn/README.md) for reproduction, remaining encodings, full-state checks and proof of heavy-tier installation. Test artifacts are not release components.
+PR Checks also build a separate Linux guest-program runner. Batched integer probes compare independent real ARM and QEMU answers with three Digitalis modes for six categories. See the [test instructions](tests/insn/README.md) for reproduction, remaining encodings, full-state checks and proof of heavy-tier installation. Test artifacts are not release components. Memory shards additionally compare scratch bytes, guards, base/writeback, exclusives, atomics and tag-related register values; the tagged-mapping mte scenario is still pending, and the scenario table distinguishes unavailable hardware from value passes. Fixed inputs must still match each exact reviewed record. Weekly random wrong values within reviewed field classes for the same case and mode are recorded separately and do not alone fail (memory and both guards share one class); a new wrong field still fails.
 The [vector oracle](tests/insn/vector.md) checks independent lane boundaries, full-width V registers and FPSR.
-
 
 ### ARM64 program comparisons
 
@@ -78,6 +77,6 @@ Batch 2 uses named cases and category-by-mode shards (one native ARM reference, 
 
 ## Android translation checks
 
-Checks boots a disposable Android 17 x86_64 emulator and runs a static ARM64 program with the component built in the same workflow. It compares the computed value and checks the library mapped in the live process. This does not certify the system-wide bridge, APKs, or games. See the [Android tests](tests/android/README.md) to run or extend it.
+Checks boots disposable Android 17 x86_64 emulators using the component built in the same workflow. It verifies static ARM64 arithmetic, the actual system-wide bridge mapping and file hashes, ARM64 APK launch, and JNI arguments and returns. All six shards check platform health, including boot history, effective host features and guest extensions. Only the measured scenarios are certified; game compatibility and all library forwarding are not yet covered. See the [Android tests](tests/android/README.md) to run or extend it.
 
 **Scalar floating-point tests.** On pull requests the ARM, QEMU and three Digitalis modes compare individual inputs; Linux host-runner receipts distinguish executed tiers. For single-case reproduction, category selection and adding cases, see the [instruction guide](tests/insn/README.md) and `tests/insn/fp.py`.

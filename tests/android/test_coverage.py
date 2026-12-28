@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """CI-only checks of the Android coverage baseline policy."""
 import unittest
+import base64
+import contextlib
+import io
+import sys
 import json
 from pathlib import Path
 import tempfile
-from app_check import restart_as_root
-from coverage import monotonic, rows, retirement_errors, retirement_rows, same_value, collect_receipts
+from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts, measurement_error, verify_negative_controls
 from platform_health import (FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors,
-                             process_identity, PlatformGuard, ProcessIdentityError)
+                             process_identity, PlatformGuard, ProcessIdentityError, restart_adbd, SYSTEM_SERVER_COUNT)
 
 # Fork line and PIDs as recorded on API 37 when `pidof zygote64` gave "432 2513".
 # The ps table around those PIDs is written by hand; CI saves the real one.
@@ -38,8 +41,10 @@ class FakeGuard(PlatformGuard):
             return self.table
         if args[:3] == ("logcat", "-b", "all"):
             return self.zygote_log
-        if args[:3] == ("logcat", "-b", "crash"):
+        if args[:3] in (("logcat", "-b", "crash"), ("logcat", "-b", "system")):
             return ""
+        if args == ("shell", "getprop", SYSTEM_SERVER_COUNT):
+            return "1\n"
         if args[:2] == ("shell", "dumpsys"):
             return "GL_EXT_foo " + " ".join(sorted(EXTENSIONS)) + "\n"
         raise AssertionError(f"Unexpected adb query: {args}")
@@ -58,6 +63,8 @@ def good_health(path, prior=False):
         clock = ["2026-01-01T00:00:00Z", identity["boot_id"]]
         for phase in ("start", "end"):
             (path / f"platform-boot-{index}-crash-{phase}.txt").write_text("")
+            (path / f"platform-boot-{index}-system-{phase}.txt").write_text("")
+            (path / f"platform-boot-{index}-system-server-count-{phase}.txt").write_text("1\n")
             (path / f"platform-boot-{index}-surfaceflinger-{phase}.txt").write_text(
                 "GL_EXT_foo " + " ".join(sorted(EXTENSIONS)) + "\n")
             (path / f"platform-boot-{index}-processes-{phase}.txt").write_text(
@@ -67,7 +74,7 @@ def good_health(path, prior=False):
             (path / f"platform-boot-{index}-zygote-log-{phase}.txt").write_text("")
             (path / f"platform-boot-{index}-clock-{phase}.txt").write_text("\n".join(clock) + "\n")
         return {"start": identity, "end": json.loads(json.dumps(identity)),
-                "errors": [], "status": "passed",
+                "errors": [], "status": "passed", "system_server_counts": {"start": "1", "end": "1"},
                 "guest_extensions": {"start": sorted(EXTENSIONS), "end": sorted(EXTENSIONS)},
                 "process_evidence": {phase: {"children": [], "clock": clock}
                                      for phase in ("start", "end")}}
@@ -99,16 +106,30 @@ class CoveragePolicy(unittest.TestCase):
     def test_retirement_requires_actual_removed_item_and_reason(self):
         older = {"old", "remaining"}
         required = {"remaining"}
-        self.assertEqual(retirement_errors(required, {}, older, {})[0], {"old"})
+        self.assertEqual(retirement_errors(required, (), older, ())[0], {"old"})
         retired = retirement_rows("old\tupstream removed symbol\n", "fixture")
-        self.assertFalse(any(retirement_errors(required, retired, older, {})))
-        self.assertEqual(retirement_errors(older, retired, older, {})[2], {"old"})
-        self.assertEqual(retirement_errors(required, {"invented": "no"}, older, {})[1],
-                         {"invented"})
-        self.assertEqual(retirement_errors(required, {}, required, retired)[3], {"old"})
+        self.assertFalse(any(retirement_errors(required, retired, older, ())))
+        self.assertIn("old (retired)", retirement_errors(older, retired, older, ())[2])
+        invented = retirement_rows("invented\tno\n", "fixture")
+        self.assertEqual(retirement_errors(required, invented, older, ())[2], {"invented (retired)"})
+        self.assertEqual(retirement_errors(required, (), required, retired)[4], {"old"})
         with self.assertRaises(ValueError):
             retirement_rows("old\t\n", "fixture")
 
+    def test_restoration_is_an_append_only_real_transition(self):
+        prior = retirement_rows("old\tremoved\n", "fixture")
+        restored = retirement_rows("old\tremoved\nold\trestored\tupstream restored symbol\n", "fixture")
+        self.assertEqual(active_retirements(restored), set())
+        self.assertFalse(any(retirement_errors({"old", "remaining"}, restored, {"remaining"}, prior)))
+        self.assertEqual(retirement_errors({"old", "remaining"}, prior, {"remaining"}, prior)[1], {"old"})
+        self.assertIn("old (restored)", retirement_errors({"remaining"}, restored, {"remaining"}, prior)[2])
+        mutated = retirement_rows("old\tchanged\nold\trestored\tupstream restored symbol\n", "fixture")
+        self.assertEqual(retirement_errors({"old"}, mutated, set(), prior)[4], {"old"})
+        again = retirement_rows(
+            "old\tremoved\nold\trestored\treturned\nold\tretired\tremoved again\n", "fixture")
+        self.assertFalse(any(retirement_errors(set(), again, {"old"}, again[:2])))
+        with self.assertRaises(ValueError):
+            retirement_rows("old\trestored\torphan\n", "fixture")
     def test_value_comparison_does_not_conflate_bool_int_or_strings(self):
         self.assertTrue(same_value({"value": 7, "abi": "arm64"}, {"abi": "arm64", "value": 7}))
         self.assertFalse(same_value(True, 1))
@@ -129,14 +150,14 @@ class CoveragePolicy(unittest.TestCase):
                 "shard": "boot", "platform_health": good_health(boot), "gpu_requested": "software", "sdk": metadata, "vectors": [0]*5, "negative_control": "exit 1",
                 "results": [row("boot:android17-x86_64", 1, 1),
                             row("program:arm64-numeric", 17, 17)]}))
-            done, errors = collect_receipts(path, "fixed", declared, None)
+            done, errors, _ = collect_receipts(path, "fixed", declared, None)
             self.assertEqual(done, declared - {"jni:int"})
             self.assertIn("Missing receipt shard: app", errors)
             app = path / "android-fixed-app"
             app.mkdir()
             (app / "receipt.json").write_text(json.dumps({
                 "shard": "app", "platform_health": good_health(app, prior=True), "gpu_requested": "software", "sdk": metadata, "results": [row("jni:int", 91, 92)]}))
-            done, errors = collect_receipts(path, "fixed", declared, None)
+            done, errors, _ = collect_receipts(path, "fixed", declared, None)
             self.assertNotIn("jni:int", done)
             self.assertIn("Value mismatch: jni:int", errors)
 
@@ -158,6 +179,23 @@ class CoveragePolicy(unittest.TestCase):
             crash.write_text("123 F libc: Fatal signal 6 in tid 7, pid 8 (testapp)\n")
             self.assertFalse(health_errors(health, path))
 
+    def test_pre_snapshot_system_server_failure_is_not_healthy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            health = good_health(path)
+            (path / "platform-boot-0-system-start.txt").write_text(
+                "F AndroidRuntime: *** FATAL EXCEPTION IN SYSTEM PROCESS: main\n")
+            self.assertTrue(any("Platform crash" in e for e in health_errors(health, path)))
+            health = good_health(path)
+            (path / "platform-boot-0-system-start.txt").write_text(
+                "W Watchdog: *** WATCHDOG KILLING SYSTEM PROCESS\n")
+            self.assertTrue(any("Platform crash" in e for e in health_errors(health, path)))
+            health = good_health(path)
+            (path / "platform-boot-0-system-server-count-start.txt").write_text("2\n")
+            self.assertTrue(any("start count" in e for e in health_errors(health, path)))
+            health = good_health(path)
+            (path / "platform-boot-0-system-server-count-end.txt").unlink()
+            self.assertTrue(any("start count" in e for e in health_errors(health, path)))
     def test_override_alone_is_not_effective_and_guest_extension_required(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
@@ -254,8 +292,62 @@ class CoveragePolicy(unittest.TestCase):
             self.assertTrue(any("boot ID" in e for e in
                                 health_errors(health, path, require_prior=True)))
 
-    def adb_root(self, *replies):
-        """Run restart_as_root against scripted adb answers; return its log."""
+    def test_all_key_controls_use_the_real_comparator(self):
+        rows = {"one": {"status": "observed", "expected": 7, "actual": 7},
+                "two": {"status": "observed", "expected": [False, 1], "actual": [False, 1]}}
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            verify_negative_controls(rows, set(rows))
+        self.assertEqual(log.getvalue().splitlines(), ["Value mismatch: one", "Value mismatch: two"])
+        self.assertEqual(measurement_error("one", dict(rows["one"], actual=8), set()), "Value mismatch: one")
+        with self.assertRaises(ValueError):
+            verify_negative_controls(rows, {"one"})
+        with self.assertRaises(ValueError):
+            verify_negative_controls(dict(rows, one=dict(rows["one"], actual=8)), set(rows))
+
+    def test_mock_parser_checks_both_actual_vectors(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import parse_case
+        row = {"entry": "forward:libm:expf", "args": ["float"], "result": "float"}
+        log = ("C_FORWARD\tforward:libm:expf\t0\t1,0,0,\t1,0,0,\n"
+               "C_FORWARD\tforward:libm:expf\t1\t1,bfa00000,c1820000,\t1,bfa00000,c1820001,\n")
+        expected, actual = parse_case(log, row)
+        self.assertNotEqual(expected, actual)
+        self.assertEqual(actual[-1][-1], 0xc1820001)
+        with self.assertRaises(ValueError):
+            parse_case(log.splitlines()[0], row)
+
+    def test_resolve_checks_nonzero_and_actual_module(self):
+        from upstream import resolve
+        key = "resolve:libm:powf"
+        raw = f"C_RESOLVE\t{key}\t1234\tlibm.so\n"
+        self.assertEqual(resolve.parse(raw)[key], resolve.expected(key))
+        self.assertNotEqual(resolve.parse(raw.replace("1234", "0"))[key], resolve.expected(key))
+        self.assertNotEqual(resolve.parse(raw.replace("libm.so", "libc.so"))[key], resolve.expected(key))
+        with self.assertRaises(ValueError):
+            resolve.parse(raw + raw)
+
+    def test_upstream_requires_actual_case_and_value(self):
+        from upstream import check
+        complete = b'<testsuites><testsuite><testcase name="F" classname="S" status="run" result="completed"/></testsuite></testsuites>'
+        self.assertEqual(check.parse_xml(complete, "S.F"), {"case": "S.F", "gtest": "passed"})
+        for bad in (complete.replace(b'result="completed"', b'result="skipped"'),
+                    complete.replace(b'name="F"', b'name="Other"'),
+                    complete.replace(b'/>', b'><failure/></testcase>')):
+            with self.assertRaises(ValueError):
+                check.parse_xml(bad, "S.F")
+        def encode(data):
+            return base64.b64encode(data.encode()).decode()
+        raw = ("INSTRUMENTATION_RESULT: case=testReturnInt\n"
+               f"INSTRUMENTATION_RESULT: cases64={encode(json.dumps(['testReturnInt']))}\n"
+               f"INSTRUMENTATION_RESULT: assertions64={encode(json.dumps([{'expected': 42, 'actual': 41}]))}\n"
+               f"INSTRUMENTATION_RESULT: maps64={encode('/libberberis_arm64.so /libberberis_jni_tests.so')}\n"
+               "INSTRUMENTATION_CODE: -1\n")
+        self.assertEqual(check.parse_jni(raw, "testReturnInt", ["testReturnInt"])["values"], [41])
+        self.assertNotEqual(check.parse_jni(raw, "testReturnInt", ["testReturnInt"])["values"], check.JNI_VALUES["testReturnInt"])
+
+    def adb_root(self, *replies, command="root"):
+        """Run restart_adbd against scripted adb answers; keep its log."""
         queue, log = list(replies), []
 
         def adb(*args, timeout=120):
@@ -268,7 +360,7 @@ class CoveragePolicy(unittest.TestCase):
             return answer
 
         try:
-            restart_as_root(adb, log.append, pause=lambda seconds: None)
+            restart_adbd(adb, command, log.append, pause=lambda seconds: None)
         finally:
             self.assertEqual(queue, [])
             self.log = log
@@ -288,6 +380,18 @@ class CoveragePolicy(unittest.TestCase):
             self.adb_root(("root", "adbd cannot run as root in production builds\n"), ("shell", "2000\n"))
         with self.assertRaisesRegex(ValueError, "adb root failed"):
             self.adb_root(("root", ValueError("adb root returned 1: error: unknown failure")))
+
+    def test_adb_unroot_retries_only_a_dropped_connection(self):
+        closed = ValueError("adb unroot returned 1: adb: unable to connect for unroot: closed\n")
+        # The restart can swallow the whole answer, and a repeat finds it already done.
+        self.adb_root(("unroot", closed), ("unroot", "adbd not running as root\n"), ("shell", "2000\n"), command="unroot")
+        self.adb_root(("unroot", ""), ("shell", "2000\n"), command="unroot")
+        self.adb_root(("unroot", "restarting adbd as non root\n"), ("shell", "0\n"),
+                      ("unroot", "adbd not running as root\n"), ("shell", "2000\n"), command="unroot")
+        with self.assertRaisesRegex(ValueError, "did not succeed in 5 attempts"):
+            self.adb_root(*[("unroot", closed)] * 5, command="unroot")
+        with self.assertRaisesRegex(ValueError, "adb unroot failed"):
+            self.adb_root(("unroot", ValueError("adb unroot returned 1: error: unknown failure")), command="unroot")
 
     def test_row_parser_separates_named_entries(self):
         self.assertEqual(rows('{"first", DoBadTrampoline, nullptr},\n'

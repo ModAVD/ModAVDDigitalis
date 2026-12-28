@@ -66,9 +66,8 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 
 ### ARM64 指令对照
 
-PR 的 Checks 在原有构建中一并编出 Linux 测试运行器；它不是组件内容。整数指令按六个类别生成批量静态 ELF，在 ARM 主机和 QEMU 上取得独立答案，在三个 Digitalis 模式逐位核对。完整状态、未测清单、热编译证明和复现命令见 [测试说明](tests/insn/README.md)。不要用测试产物替换发布组件。
+PR 的 Checks 在原有构建中一并编出 Linux 测试运行器；它不是组件内容。整数指令按六个类别生成批量静态 ELF，在 ARM 主机和 QEMU 上取得独立答案，在三个 Digitalis 模式逐位核对。完整状态、未测清单、热编译证明和复现命令见 [测试说明](tests/insn/README.md)。不要用测试产物替换发布组件。访存各组还核对有效地址、前后哨兵、基址写回、独占监视器、原子操作和标签相关的寄存器值；真正带标签映射的 mte 场景仍待测，场景表区分硬件不可用和实测通过。固定输入按原登记精确核对；每周随机输入若同一用例、同一执行档曾登记过相同字段类，只记录具体数值差异，不单独判红（内存和前后哨兵为同一类），新字段错误仍判红。
 向量用例按通道放入不同边界值，核对完整 V 寄存器和 FPSR。见[向量对照说明](tests/insn/vector.md)。
-
 
 ### ARM64 程序对照测试
 
@@ -78,6 +77,6 @@ Checks 的 programs 作业将同一个 ARM64 静态 ELF 在 ARM 真机和 Digita
 
 ## 安卓转译测试
 
-PR 的 Checks 在一次性 Android 17 x86_64 模拟器上，用同一轮组件的运行器执行静态 ARM64 程序。它核对返回的数值和实际装入的库，不代表系统默认转译、APK 或游戏已通过。运行方法和新增用例见 [Android tests](tests/android/README.md)。
+PR 的 Checks 在一次性 Android 17 x86_64 模拟器上，用同一轮组件核对静态 ARM64 程序的数值、系统默认转译的实际映射和文件哈希、ARM64 APK 启动及 JNI 参数和返回值。六个分片都做健康核对，包含系统重启历史、宿主特性和客体扩展；仅测试中的场景通过，不代表游戏兼容性或全部库转发已验收。运行方法和新增用例见 [Android tests](tests/android/README.md)。
 
 **标量浮点测试。** PR 的 ARM reference、QEMU reference 和三个 Digitalis 模式逐输入核值；执行路径以测试 runner 真实收据为准。类别、单条复跑、边界数据和新增用例的入口见[指令测试指南](tests/insn/README.md)及 `tests/insn/fp.py`。

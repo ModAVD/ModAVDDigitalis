@@ -86,6 +86,12 @@ def inventory(root):
     if not libs:
         raise ValueError("No proxy libraries in the component")
     bt = root.parent.parent / "binary_translation"
+    from upstream.inventory import case_inventory, case_key
+    from upstream.check import deferred_cases
+    upstream_cases = case_inventory(bt / "tests")
+    deferred_cases(upstream_cases)  # all deferred IDs must still exist in the source
+    result.update(case_key(suite, case) for suite in ("apk", "ndk")
+                  for case in upstream_cases[suite])
     extra, overrides = extra_tables(bt)
     if (extra.keys() | overrides.keys()) - libs:
         raise ValueError("Extra registrations for a library outside the component")
@@ -183,27 +189,64 @@ def inventory(root):
 
 
 def retirement_rows(lines, source):
-    rows = {}
+    """Append-only lifecycle journal. Two legacy columns mean retired."""
+    events = []
+    active = set()
     for line in lines.splitlines():
         if not line or line.startswith("#"):
             continue
-        key, sep, reason = line.partition("\t")
-        if not sep or not key or not reason.strip() or key in rows:
-            raise ValueError(f"{source}: invalid or duplicate retirement row")
-        rows[key] = reason
-    return rows
+        cols = line.split("\t")
+        if len(cols) == 2:
+            key, reason = cols
+            state = "retired"
+        elif len(cols) == 3:
+            key, state, reason = cols
+        else:
+            raise ValueError(f"{source}: invalid retirement event")
+        if not key or not reason.strip() or state not in {"retired", "restored"}:
+            raise ValueError(f"{source}: invalid retirement event")
+        if state == "retired" and key not in active:
+            active.add(key)
+        elif state == "restored" and key in active:
+            active.remove(key)
+        else:
+            raise ValueError(f"{source}: invalid lifecycle transition for {key}")
+        events.append((key, state, reason))
+    return tuple(events)
 
 
-def retirement_errors(required, retired, before_required, before_retired):
-    # A retirement must document an actual disappearance, and historical
-    # entries can't be silently edited or dropped. A still-exported item is
-    # never made optional by declaring it retired.
-    return (before_required - required - retired.keys(),
-            (retired.keys() - before_retired.keys()) - (before_required - required),
-            required & retired.keys(),
-            {key for key, reason in before_retired.items() if retired.get(key) != reason})
+def active_retirements(events):
+    active = set()
+    for key, state, _ in events:
+        if state == "retired":
+            active.add(key)
+        else:
+            active.remove(key)
+    return active
 
 
+def retirement_errors(required, journal, before_required, before_journal):
+    # Historical records are immutable. Each new event must correspond to
+    # the exact observed denominator transition; restoration is not a waiver.
+    active = active_retirements(journal)
+    before_active = active_retirements(before_journal)
+    history_errors = set()
+    if journal[:len(before_journal)] != before_journal:
+        history_errors.update(key for key, _, _ in before_journal)
+    new = journal[len(before_journal):]
+    actual = {(key, state) for key, state, _ in new}
+    expected = ({(key, "retired") for key in before_required - required}
+                | {(key, "restored") for key in required & before_active})
+    missing = expected - actual
+    invented = actual - expected
+    # Retire+restore cycles cannot be asserted within one unchanged baseline.
+    if len(actual) != len(new):
+        invented.update(actual)
+    return ({key for key, state in missing if state == "retired"},
+            {key for key, state in missing if state == "restored"},
+            {f"{key} ({state})" for key, state in invented},
+            required & active,
+            history_errors)
 
 def base_sets(base):
     paths = [HERE.relative_to(REPO).as_posix() + "/" + f for f in
@@ -212,7 +255,7 @@ def base_sets(base):
         # Weekly/menu runs have no PR base. Pull/queue/push use explicit base SHA.
         if os.environ.get("GITHUB_EVENT_NAME") in {"pull_request", "merge_group", "push"}:
             raise ValueError("PR/queue/push has no coverage baseline")
-        return set(), set(), set(), {}
+        return set(), set(), set(), ()
     if not re.fullmatch(r"[a-f0-9]{40}", base):
         raise ValueError("Invalid base SHA")
     old = set(subprocess.check_output(
@@ -220,7 +263,7 @@ def base_sets(base):
         cwd=REPO, text=True).splitlines())
     if not old:
         # First PR introducing this lane.
-        return set(), set(), set(), {}
+        return set(), set(), set(), ()
     if old != set(paths):
         raise ValueError("Incomplete Android coverage baseline")
     retire_path = HERE.relative_to(REPO).as_posix() + "/retired.tsv"
@@ -228,7 +271,7 @@ def base_sets(base):
                                     cwd=REPO, text=True)
     retired = retirement_rows(subprocess.check_output(
         ["git", "show", f"{base}:{retire_path}"], cwd=REPO, text=True),
-        retire_path) if prior.strip() else {}
+        retire_path) if prior.strip() else ()
     sets = tuple(names(subprocess.check_output(
         ["git", "show", f"{base}:{p}"], cwd=REPO, text=True), p) for p in paths)
     return (*sets, retired)
@@ -247,7 +290,19 @@ def same_value(left, right):
 def collect_receipts(directory, image, declared, corrupt):
     results, errors, sdk, failed_platform = {}, [], {}, set()
     boot_keys = {"boot:android17-x86_64", "program:arm64-numeric"}
-    assignments = {"boot": boot_keys, "app": declared - boot_keys}
+    sys.path.insert(0, str(HERE / "mock"))
+    from forwarding import receipts as mock_receipts, selected as mock_selected
+    mock_keys = mock_selected() & declared
+    from upstream import check as upstream_check, resolve as resolve_check
+    upstream_groups = {suite: {key for key in declared
+                               if key == aggregate or key.startswith(f"upstream-case:{suite}:")}
+                       for suite, aggregate in upstream_check.ENTRIES.items()}
+    upstream_keys = set().union(*upstream_groups.values())
+    resolve_keys = resolve_check.selected() & declared
+    assignments = {"boot": boot_keys, "app": declared - boot_keys - mock_keys - upstream_keys - resolve_keys}
+    if resolve_keys:
+        assignments["upstream-resolve"] = resolve_keys
+    assignments.update({f"upstream-{suite}": keys for suite, keys in upstream_groups.items() if keys})
     for shard, expected_keys in assignments.items():
         path = directory / f"android-{image}-{shard}" / "receipt.json"
         if not path.is_file():
@@ -257,13 +312,47 @@ def collect_receipts(directory, image, declared, corrupt):
         if receipt.get("shard") != shard:
             errors.append(f"Wrong shard identity: {path}")
             continue
-        environment = health_errors(receipt.get("platform_health"), path.parent, require_prior=shard == "app")
+        environment = health_errors(receipt.get("platform_health"), path.parent, require_prior=shard != "boot")
         if environment:
             failed_platform.update(expected_keys)
             errors.extend(f"{shard}: environment failure: {error}" for error in environment)
         else:
             print(f"{shard}: stable platform: {receipt['platform_health']['start']}")
             print(f"{shard}: {receipt['platform_health']['feature_lines']}")
+        if shard.startswith("upstream-"):
+            setup = receipt.get("bridge_setup", {})
+            if setup.get("status") != "observed" or not same_value(setup.get("expected"), setup.get("actual")):
+                failed_platform.update(expected_keys)
+                errors.append(f"{shard}: actual default bridge setup did not verify")
+            suite = shard.removeprefix("upstream-")
+            try:
+                stored = receipt.get("results", [])
+                if suite == "resolve":
+                    actual = resolve_check.parse((path.parent / "resolve-values.txt").read_text())
+                    if len(stored) != len(resolve_keys):
+                        raise ValueError("Incomplete symbol resolution receipt")
+                    for row in stored:
+                        key = row["entry"]
+                        if (key not in resolve_keys or not same_value(row.get("expected"), resolve_check.expected(key))
+                                or not same_value(row.get("actual"), actual.get(key))):
+                            raise ValueError(f"Raw symbol resolution differs from receipt: {key}")
+                else:
+                    manifest = json.loads((path.parent / "upstream-manifest.json").read_text())
+                    actual = upstream_check.measurements(
+                        suite, upstream_check.read_rows(path.parent, manifest, suite))
+                    expected = upstream_check.measurements(
+                        suite, upstream_check.expected_rows(manifest, suite))
+                    if (actual.keys() != expected_keys or expected.keys() != expected_keys
+                            or len(stored) != len(expected_keys)):
+                        raise ValueError("Missing or unexpected raw upstream case results")
+                    for row in stored:
+                        key = row["entry"]
+                        if (key not in expected_keys or not same_value(row.get("expected"), expected[key])
+                                or not same_value(row.get("actual"), actual[key])):
+                            raise ValueError(f"Actual raw per-case receipt differs from summary: {key}")
+            except (ValueError, KeyError, OSError) as exc:
+                failed_platform.update(expected_keys)
+                errors.append(f"{shard}: missing/invalid upstream raw results: {exc}")
         expected_gpu = "software"
         if receipt.get("gpu_requested") != expected_gpu:
             errors.append(f"Unexpected requested graphics mode for {shard}: {receipt.get('gpu_requested')}")
@@ -293,27 +382,67 @@ def collect_receipts(directory, image, declared, corrupt):
         if shard == "boot":
             if len(receipt.get("vectors", [])) != 5 or not receipt.get("negative_control"):
                 errors.append("Missing actual arithmetic vectors/negative control")
-    if len(sdk) == 2:
-        for field in ("image", "image_revision", "emulator_revision"):
-            if sdk["boot"].get(field) != sdk["app"].get(field):
-                errors.append(f"SDK revisions differ across shards: {field}")
+    if mock_keys:
+        try:
+            rows = mock_receipts(directory / "android-mock-forwarding")
+            for row in rows:
+                key = row["entry"]
+                if key not in mock_keys or key in results:
+                    errors.append(f"Duplicate/unassigned mock result: {key}")
+                    continue
+                if key == corrupt:
+                    row["actual"] = {"deliberately_corrupted": True}
+                results[key] = row
+            for key in sorted(mock_keys - results.keys()):
+                errors.append(f"Missing mock receipt: {key}")
+        except (ValueError, KeyError, OSError) as exc:
+            errors.append(f"Missing/invalid Android forwarding results: {exc}")
+    if "boot" in sdk:
+        for shard, identity in sdk.items():
+            for field in ("image", "image_revision", "emulator_revision"):
+                if sdk["boot"].get(field) != identity.get(field):
+                    errors.append(f"SDK revisions differ across shards: {shard}/{field}")
     if corrupt and corrupt not in results:
         raise ValueError(f"Unknown negative-control entry: {corrupt}")
     done = set()
     for entry, row in sorted(results.items()):
-        status = row["status"]
-        if entry in failed_platform:
-            errors.append(f"Unverified: {entry}: environment failure; {status}: {row.get('diagnostic', '')}")
-        elif status != "observed":
-            errors.append(f"Unverified: {entry}: test target/fixture failure (platform stable): {status}: {row.get('diagnostic','')}")
-        elif same_value(row["actual"], row["expected"]):
+        error = measurement_error(entry, row, failed_platform)
+        if error is None:
             done.add(entry)
             print(f"Matched value: {entry}")
         else:
-            errors.append(f"Value mismatch: {entry}")
-            print(f"Expected: {json.dumps(row['expected'], ensure_ascii=True)}", file=sys.stderr)
-            print(f"Actual:   {json.dumps(row['actual'], ensure_ascii=True)}", file=sys.stderr)
-    return done, errors
+            errors.append(error)
+            if error == f"Value mismatch: {entry}":
+                print(f"Expected: {json.dumps(row['expected'], ensure_ascii=True)}", file=sys.stderr)
+                print(f"Actual:   {json.dumps(row['actual'], ensure_ascii=True)}", file=sys.stderr)
+    return done, errors, results
+
+
+def measurement_error(entry, row, failed_platform):
+    status = row["status"]
+    if entry in failed_platform:
+        return f"Unverified: {entry}: environment failure; {status}: {row.get('diagnostic', '')}"
+    if status != "observed":
+        return f"Unverified: {entry}: test target/fixture failure (platform stable): {status}: {row.get('diagnostic','')}"
+    if not same_value(row["actual"], row["expected"]):
+        return f"Value mismatch: {entry}"
+    return None
+
+
+def verify_negative_controls(results, declared):
+    # Reuse the identical production comparator, one deliberate wrong value
+    # per measured key. Parsing multi-thousand raw receipts once is essential
+    # to keep the independent all-key controls within the hosted time budget.
+    if results.keys() != declared:
+        raise ValueError("Missing or undeclared result in negative-control set")
+    for entry, row in sorted(results.items()):
+        if measurement_error(entry, row, set()) is not None:
+            raise ValueError(f"Unverified real result cannot be a negative control: {entry}")
+        corrupt = dict(row, actual={"deliberately_corrupted": True})
+        expected = f"Value mismatch: {entry}"
+        if measurement_error(entry, corrupt, set()) != expected:
+            raise ValueError(f"Corrupted result escaped the value comparator: {entry}")
+        print(expected)
 
 
 
@@ -326,6 +455,7 @@ def main():
     parser.add_argument("--receipts", type=Path)
     parser.add_argument("--image-mode", choices=("fixed", "latest"))
     parser.add_argument("--corrupt-entry")
+    parser.add_argument("--all-negative-controls", action="store_true")
     parser.add_argument("--table", type=Path)
     parser.add_argument("--base")
     args = parser.parse_args()
@@ -343,7 +473,7 @@ def main():
     required = names(args.inventory.read_text(), "build inventory")
     pending = names((HERE / "not-yet-tested.txt").read_text(), "pending")
     declared = names((HERE / "checked.txt").read_text(), "checked")
-    done, measurement_errors = collect_receipts(args.receipts, args.image_mode, declared, args.corrupt_entry)
+    done, measurement_errors, results = collect_receipts(args.receipts, args.image_mode, declared, args.corrupt_entry)
     for error in measurement_errors: print(error, file=sys.stderr)
     scenarios = names((HERE / "device-scenarios.txt").read_text(), "device scenarios")
     before_pending, before_checked, before_scenarios, before_retired = base_sets(args.base)
@@ -355,9 +485,10 @@ def main():
     if args.base and args.base != "0"*40:
         retirement = retirement_errors(required, retired, before_pending | before_checked, before_retired)
     else:
-        retirement = (set(), set(), required & retired.keys(), set())
-    regression -= retired.keys()
-    missing_scenarios -= retired.keys()
+        retirement = (set(), set(), set(), required & active_retirements(retired), set())
+    active = active_retirements(retired)
+    regression -= active
+    missing_scenarios -= active
     undeclared = declared ^ done
     if args.table:
         args.table.write_text("item\tstatus\n" + "".join(
@@ -370,14 +501,17 @@ def main():
               ("Reopened checked item", reopened), ("Deleted device scenario", missing_scenarios),
               ("Declared/receipt disagreement", undeclared),
               ("Removed without retirement", retirement[0]),
-              ("Retirement lacks removed baseline entry", retirement[1]),
-              ("Retired but still in denominator", retirement[2]),
-              ("Changed or deleted past retirement", retirement[3]))
+              ("Restored without restoration event", retirement[1]),
+              ("Lifecycle event lacks actual baseline transition", retirement[2]),
+              ("Retired but still in denominator", retirement[3]),
+              ("Changed or deleted past lifecycle event", retirement[4]))
     for title, diff in errors:
         for item in sorted(diff):
             print(f"{title}: {item}", file=sys.stderr)
     if measurement_errors or any(diff for _, diff in errors):
         raise SystemExit(1)
+    if args.all_negative_controls:
+        verify_negative_controls(results, declared)
 
 
 if __name__ == "__main__":

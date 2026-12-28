@@ -46,7 +46,9 @@ jobs:
           persist-credentials: false
       - name: Read the instruction category registry
         id: insn-categories
-        run: echo "categories=$(python3 -I -B tests/insn/descriptors.py)" >> "$GITHUB_OUTPUT"
+        run: |
+          categories=$(python3 -I -B tests/insn/descriptors.py)
+          echo "categories=$categories" >> "$GITHUB_OUTPUT"
       - name: Test the release scripts
         run: python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Check Android coverage baseline rules
@@ -72,22 +74,52 @@ jobs:
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "signal_stress=$stress" >> "$GITHUB_OUTPUT"
 
-  insn-protocol:
+  insn-memory-fixture:
+    name: Build process-local memory fixture on ARM64
     needs: scripts
     if: needs.scripts.outputs.build == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - run: |
+          cc -O2 -static -pthread -march=armv8.5-a+memtag tests/insn/memory-system.c -o "$RUNNER_TEMP/arm-memory-system"
+          tar czf "$RUNNER_TEMP/memory-fixture.tgz" -C "$RUNNER_TEMP" arm-memory-system
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: insn-memory-fixture
+          path: ${{ runner.temp }}/memory-fixture.tgz
+          if-no-files-found: error
+
+  insn-protocol:
+    needs: [scripts, insn-memory-fixture]
+    if: needs.scripts.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: insn-memory-fixture
+          path: ${{ runner.temp }}
+      - name: Install only the baseline Linux user emulator and cross-binutils
+        run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
-          python3 -I -B tests/insn/test-harness.py
-      # Failure here is hard for every vector reference consumer (missing
+      - name: Check protocol, literal values and page edges
+        run: python3 -I -B tests/insn/test-harness.py
+      - name: Check native-built Linux fixtures on baseline QEMU
+        run: |
+          tar xzf "$RUNNER_TEMP/memory-fixture.tgz" -C "$RUNNER_TEMP"
+          python3 -I -B tests/insn/test-memory-system.py "$RUNNER_TEMP/arm-memory-system"
+
+      # Failure here is hard for every opted-in reference consumer (missing
       # artifact), but must not prevent unrelated ARM and integer results.
-      - name: Fetch and authenticate the vector reference once (QEMU 11.1.4)
+      - name: Fetch and authenticate the extended memory/vector reference once (QEMU 11.1.4)
         id: vector-qemu
         continue-on-error: true
         run: |
@@ -135,12 +167,48 @@ jobs:
           name: arm64-host-runner
           path: ${{ runner.temp }}/arm64-host-runner.tar.gz
           if-no-files-found: error
+      - name: Package the exact compiled host mocks separately
+        run: |
+          mkdir -p "$RUNNER_TEMP/android-forward-pack"
+          python3 -I -B tests/host/signal_diagnostics.py pack "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-forward-pack"
+          cp "$RUNNER_TEMP/android-forward-manifest.json" "$RUNNER_TEMP/android-forward-pack/manifest.json"
+      - name: Upload the Android forwarding test fixture
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-forward-fixture
+          path: |
+            ${{ runner.temp }}/android-forward-pack/signal-host-tests.tar.gz
+            ${{ runner.temp }}/android-forward-pack/manifest.json
+          if-no-files-found: error
+      - name: Package exact upstream Android suite sources (no shipping changes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          top="$DIGITALIS_WORK/aosp"
+          bundle="$RUNNER_TEMP/android-upstream-sources"
+          mkdir -p "$bundle/tests"
+          cp -a "$top/frameworks/libs/binary_translation/tests/"{jni_tests,tests_apk,ndk_program_tests} "$bundle/tests/"
+          # Use the same pinned googletest tree as the component's host tests.
+          cp -a "$top/external/googletest/googletest" "$bundle/googletest"
+          cp "$top/.digitalis-sources.json" "$bundle/sources.json"
+          # The NDK itself normally ships this source. Accept the identical
+          # AOSP source from the pinned tree if present, without fetching another dependency.
+          for candidate in "$top/development/ndk/sources/android/cpufeatures" "$top/prebuilts/ndk/current/sources/android/cpufeatures"; do
+            if [[ -f "$candidate/cpu-features.c" ]]; then cp -a "$candidate" "$bundle/cpufeatures"; break; fi
+          done
+          tar -czf "$RUNNER_TEMP/android-upstream-sources.tar.gz" -C "$bundle" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-upstream-sources
+          path: ${{ runner.temp }}/android-upstream-sources.tar.gz
+          if-no-files-found: error
       - name: Enumerate Android checks from the same patched sources
         run: |
-          python3 -I tests/android/coverage.py \
+          python3 -u -I tests/android/coverage.py \
             --api "$DIGITALIS_WORK/aosp/frameworks/libs/native_bridge_support/android_api" \
             --write-inventory "$RUNNER_TEMP/android-inventory.txt" \
             --write-unregistered-extras "$RUNNER_TEMP/android-unregistered-extras.tsv"
+          python3 -I -B tests/android/upstream/resolve.py "$RUNNER_TEMP/android-inventory.txt"
       - name: Save the Android coverage denominator separately from the shipping artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -184,6 +252,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: arm64-host-runner, path: artifacts}
       - name: Make batched probes and obtain native records
+        timeout-minutes: 52
         env:
           BEFORE: ${{ github.event.merge_group.base_sha || github.event.before }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -212,13 +281,26 @@ jobs:
             [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] || exit 2
             echo "Baseline commit: $BASE"
             git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
+            if git cat-file -e "$BASE:tests/insn/memory-pending.tsv" 2>/dev/null; then
+              git show "$BASE:tests/insn/memory-pending.tsv" > "$RUNNER_TEMP/base-memory-pending.tsv"
+              flags+=(--base-memory-pending "$RUNNER_TEMP/base-memory-pending.tsv")
+            fi
+            if git cat-file -e "$BASE:tests/insn/memory-aux-pending.tsv" 2>/dev/null; then
+              git show "$BASE:tests/insn/memory-aux-pending.tsv" > "$RUNNER_TEMP/base-memory-aux-pending.tsv"
+              flags+=(--base-aux-pending "$RUNNER_TEMP/base-memory-aux-pending.tsv")
+            fi
           else
             cp tests/insn/not-yet-tested.txt "$RUNNER_TEMP/base.txt"
+            if [[ -f tests/insn/memory-pending.tsv ]]; then flags+=(--base-memory-pending tests/insn/memory-pending.tsv); fi
+            if [[ -f tests/insn/memory-aux-pending.tsv ]]; then flags+=(--base-aux-pending tests/insn/memory-aux-pending.tsv); fi
           fi
           python3 -I -B tests/insn/oracle.py --category "$CATEGORY" --output reference --seed "$seed" --base-list "$RUNNER_TEMP/base.txt" \
             --inventory arm64-host-runner/inventory --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt "${flags[@]}"
           python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
             --mode native --results reference/native.json
+      - name: Run isolated memory scenarios on the ARM runner
+        if: ${{ !cancelled() && contains(fromJSON('["mem-pair","mem-lse","mem-order"]'), matrix.category) }}
+        run: python3 -I -B tests/insn/memory-aux.py reference native
       - run: tar -czf reference.tar.gz reference
         if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -249,20 +331,21 @@ jobs:
         with:
           name: insn-native-${{ matrix.category }}
           path: artifacts
-      - name: Download the pinned vector reference
-        if: startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
+      - name: Download the pinned memory/vector reference
+        if: startsWith(matrix.category, 'mem-') || startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vector-qemu-reference
           path: ${{ runner.temp }}
-      - name: Verify the exact QEMU used for this vector shard
-        if: startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
+      - name: Verify the exact QEMU used for this extended ISA shard
+        if: startsWith(matrix.category, 'mem-') || startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
         run: |
           tar -xzf "$RUNNER_TEMP/vector-oracle.tar.gz" -C "$RUNNER_TEMP"
           (cd "$RUNNER_TEMP/arm-oracle" && sha256sum --strict -c SHA256SUMS)
           "$RUNNER_TEMP/arm-oracle/qemu-aarch64" --version
           echo "$RUNNER_TEMP/arm-oracle" >> "$GITHUB_PATH"
       - name: Cross-check once for all translation modes
+        timeout-minutes: 52
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-user
@@ -270,6 +353,9 @@ jobs:
           tar xzf artifacts/reference.tar.gz
           python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
             --mode qemu --results reference/qemu.json
+      - name: Independently cross-check isolated memory scenarios on QEMU
+        if: ${{ !cancelled() && contains(fromJSON('["mem-pair","mem-lse","mem-order"]'), matrix.category) }}
+        run: python3 -I -B tests/insn/memory-aux.py reference qemu
       - run: tar -czf answers.tar.gz reference
         if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -302,6 +388,7 @@ jobs:
           name: insn-answers-${{ matrix.category }}
           path: artifacts
       - name: Compare independent answers across one mode
+        timeout-minutes: 51
         env:
           MODE: ${{ matrix.mode }}
         run: |
@@ -313,6 +400,11 @@ jobs:
           fi
           python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
             --inventory arm64-host-runner/inventory --mode "$MODE" --results "$MODE.json"
+      - name: Measure fault addresses, contention or tagged memory
+        if: ${{ !cancelled() && contains(fromJSON('["mem-pair","mem-lse","mem-order"]'), matrix.category) }}
+        env:
+          MODE: ${{ matrix.mode }}
+        run: python3 -I -B tests/insn/memory-aux.py reference "$MODE" --root arm64-host-runner
       - name: Demonstrate wrong values are rejected
         if: ${{ !cancelled() && matrix.mode == 'interpret-only' }}
         run: |
@@ -341,6 +433,8 @@ jobs:
           name: insn-results-${{ matrix.category }}-${{ matrix.mode }}
           path: |
             ${{ matrix.mode }}.json
+            ${{ matrix.mode }}.progress.jsonl
+            aux-${{ matrix.mode }}.json
             ${{ matrix.category }}--${{ matrix.mode }}.json
           if-no-files-found: error
 
@@ -368,12 +462,22 @@ jobs:
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           while IFS= read -r cat; do
             mkdir -p "refs/$cat" "results/$cat"
-            if ! tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/manifest.json; then
-              rm -f "refs/$cat/manifest.json"
+            archive="answers/insn-answers-$cat/answers.tar.gz"
+            if [[ -f "$archive" ]]; then
+              # Keep all surviving records even if a different category or
+              # one auxiliary child failed. summary.py fails on omissions.
+              members=$(tar tzf "$archive") || members=''
+              for name in manifest.json native.json qemu.json aux-native.json aux-qemu.json; do
+                if grep -Fxq "reference/$name" <<< "$members"; then
+                  tar xzf "$archive" -C "refs/$cat" --strip-components=1 "reference/$name"
+                fi
+              done
             fi
             for mode in interpret-only lite-translate-or-interpret two-gear; do
               f="shards/insn-results-$cat-$mode/$mode.json"
               if [[ -f "$f" ]]; then cp "$f" "results/$cat/$mode.json"; fi
+              a="shards/insn-results-$cat-$mode/aux-$mode.json"
+              if [[ -f "$a" ]]; then cp "$a" "results/$cat/aux-$mode.json"; fi
             done
           done < <(python3 -I -B tests/insn/descriptors.py | jq -r '.[]')
           python3 -I -B tests/insn/summary.py refs results arm64-host-runner/inventory
@@ -389,8 +493,18 @@ jobs:
             pending.tsv
             deferred.tsv
             native-defined-guest-undefined.tsv
+            both-references-guest-undefined.tsv
+            decoder-unsupported.tsv
             decoder-defined-guest-undefined.tsv
             errors.json
+            memory-scenarios.tsv
+            memory-supplementary-values.tsv
+            memory-scenarios-pending.tsv
+            tests/insn/memory-pending.tsv
+            tests/insn/memory-aux-pending.tsv
+            memory-operand-constraints.tsv
+            memory-native-feature-gaps.tsv
+            memory-index-tiers.tsv
             tests/insn/not-yet-tested.txt
             results/
           if-no-files-found: error
@@ -416,9 +530,38 @@ jobs:
           if-no-files-found: error
 
 
+  android-upstream-build:
+    name: Android / build upstream ${{ matrix.suite }}
+    needs: component
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        suite: [jni, apk, ndk, resolve]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: android-upstream-sources, path: artifacts}
+      - name: Build the selected ARM64 upstream fixture from exact sources
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          mkdir -p sources "$RUNNER_TEMP/android-upstream"
+          tar xzf artifacts/android-upstream-sources.tar.gz -C sources
+          bash tests/android/upstream/build.sh sources "$RUNNER_TEMP/android-upstream" "$SUITE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: android-fixture-${{ matrix.suite }}
+          path: ${{ runner.temp }}/android-upstream/
+          if-no-files-found: error
   android-smoke:
     name: Android / API 37 (${{ matrix.image }} / ${{ matrix.shard }})
-    needs: [component, android-app-build]
+    needs: [component, android-app-build, android-upstream-build]
     if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -429,7 +572,7 @@ jobs:
       max-parallel: 2
       matrix:
         image: ${{ fromJSON(github.event_name == 'schedule' && '["fixed","latest"]' || '["fixed"]') }}
-        shard: [boot, app]
+        shard: [boot, app, upstream-jni, upstream-apk, upstream-ndk, upstream-resolve]
     env:
       ANDROID_IMAGE_MODE: ${{ matrix.image }}
       ANDROID_SHARD: ${{ matrix.shard }}
@@ -447,6 +590,11 @@ jobs:
         with:
           name: android-app-apk
           path: ${{ runner.temp }}/android-apk
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: startsWith(matrix.shard, 'upstream-')
+        with:
+          name: android-fixture-${{ matrix.shard == 'upstream-jni' && 'jni' || matrix.shard == 'upstream-apk' && 'apk' || matrix.shard == 'upstream-ndk' && 'ndk' || 'resolve' }}
+          path: ${{ runner.temp }}/android-upstream
       - name: Boot the official emulator and collect this shard's values
         run: bash tests/android/ci.sh
       - name: Archive the exact guest results and diagnostics
@@ -457,12 +605,34 @@ jobs:
           path: ${{ runner.temp }}/android-result/
           if-no-files-found: warn
 
+  android-forwarding:
+    name: Android / scalar forwarding mocks
+    needs: component
+    runs-on: ubuntu-24.04
+    permissions: {contents: read}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: android-forward-fixture, path: artifacts}
+      - name: Check every selected registered trampoline against fake host arguments and return values
+        run: |
+          tar xzf artifacts/signal-host-tests.tar.gz
+          (cd signal-host && sha256sum --quiet -c SHA256SUMS)
+          python3 -I -B tests/android/mock/forwarding.py run signal-host artifacts/manifest.json results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: android-mock-forwarding
+          path: results/
+          if-no-files-found: error
   android-summary:
     name: Android coverage (${{ matrix.image }})
-    needs: [component, android-smoke]
+    needs: [component, android-smoke, android-forwarding]
     if: always() && needs.component.result != 'skipped'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     permissions: {contents: read}
     strategy:
       fail-fast: false
@@ -486,6 +656,11 @@ jobs:
         with:
           pattern: android-${{ matrix.image }}-*
           path: ${{ runner.temp }}/android-receipts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        continue-on-error: true
+        with:
+          name: android-mock-forwarding
+          path: ${{ runner.temp }}/android-receipts/android-mock-forwarding
       - name: Compare all shard values and retain failed or missing entries
         if: always()
         shell: bash
@@ -500,7 +675,7 @@ jobs:
           esac
           printf '%s' "$base" >"$out/base.txt"
           set +e
-          python3 -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" \
+          python3 -u -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" \
             --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE" \
             --base "$base" --table "$out/coverage.tsv" 2>&1 | tee "$out/coverage.txt"
           rc=${PIPESTATUS[0]}
@@ -512,17 +687,22 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/android-summary"
           base=$(cat "$out/base.txt")
-          while read -r entry; do
-            log="$out/negative-${entry//:/_}.txt"
+          # All keys use the same comparator as the actual summary, without
+          # reparsing the large raw receipt set thousands of times.
+          python3 -u -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt"             --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE"             --base "$base" --all-negative-controls >"$out/negative-all.txt" 2>&1
+          test "$(grep -c '^Value mismatch: ' "$out/negative-all.txt")" = "$(grep -cv '^#\|^$' tests/android/checked.txt)"
+          # Also drive the complete executable to its genuine failure exit for
+          # a representative from every newly measured category.
+          for category in boot program app bridge jni forward resolve upstream-case; do
+            entry=$(awk -v prefix="$category:" 'index($0,prefix)==1 {print; exit}' tests/android/checked.txt)
+            log="$out/negative-cli-$category.txt"
             set +e
-            python3 -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" \
-              --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE" \
-              --base "$base" --corrupt-entry "$entry" >"$log" 2>&1
+            python3 -u -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt"               --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE"               --base "$base" --corrupt-entry "$entry" >"$log" 2>&1
             rc=$?
             set -e
             test "$rc" = 1
             grep -Fx "Value mismatch: $entry" "$log"
-          done < tests/android/checked.txt
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -992,7 +1172,7 @@ jobs:
   # The only check the merge queue requires. Matrix job names change with the
   # test lists, and most jobs are skipped when nothing in the component changed.
   all-checks:
-    needs: [scripts, insn-protocol, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-smoke, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
+    needs: [scripts, insn-memory-fixture, insn-protocol, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
