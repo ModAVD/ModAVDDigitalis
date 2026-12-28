@@ -381,6 +381,9 @@ jobs:
           name: insn-coverage
           path: |
             coverage.md
+            severity-default-fz.jsonl
+            guest-sigill-claims.jsonl
+            fp-baseline-transition.jsonl
             pending.tsv
             deferred.tsv
             native-defined-guest-undefined.tsv
