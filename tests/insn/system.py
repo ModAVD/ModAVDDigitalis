@@ -129,6 +129,8 @@ def inventory(rows):
             if rows[word]!=mn: raise ValueError(f"{word}: expected {mn}, got {rows[word]}")
             out[word]=Form(form,CAT_SYS)
     if rows.get("d50b7420")=="dc": out["d50b7420"]=Form("cache-zva",CAT_TRAP)
+    for w,m in (("d503447f","smstop"),("d503467f","smstop"),("d503477f","smstart")):
+        if rows.get(w)==m:out[w]=Form("svcr-"+m,CAT_TRAP)
     original = set(out)
     # Pinned QEMU 11.1.4 target/arm/tcg/a64.decode:
     # sf:10:11010110:00000:opcode:00001:00000. Only 6/7/8 of

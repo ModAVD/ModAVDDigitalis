@@ -172,6 +172,31 @@ static int zva_frame(unsigned long idx,char *line,size_t cap) {
                     bs,dzp,runs,got.sig,got.code,got.addr==got.pc,intact,zeros);
 }
 
+/* Feature SME only changes this private process's streaming/ZA register state.
+ * Use all four SM/ZA starting values; sample the raw 2-bit result via MRS
+ * before the deliberate BRK. Linux enters handlers with both bits clear. */
+static int svcr_frame(unsigned long idx,char *line,size_t cap) {
+    unsigned code=operations[idx]-0x600,mask=code&3,setting=(code>>2)&1;
+    int pos=snprintf(line,cap,"hwcap=%u cpuinfo=%d",have_sme,arm_feature("sme")),supported=-1;
+    uintptr_t site=(uintptr_t)sites[idx];
+    for(unsigned i=0;i<4;i++) {
+        operand=i;
+        if(!once(idx)) return -1;
+        int runs=got.sig==SIGTRAP && got.pc==site+8,ill=got.sig==SIGILL && got.pc==site;
+        if(runs==ill || (supported!=-1 && supported!=runs))return -1;
+        supported=runs;
+        uint64_t value=runs ? ((i&~mask)|(setting?mask:0)):0x310f;
+        int ok=got.code==1 && got.addr==got.pc && got.sp==initial_sp && got.flags==0xa0000000 &&
+               got.fpsimd && got.fp.fpcr==(1u<<22) && got.fp.fpsr==(1u<<27);
+        for(unsigned j=0;j<31;j++)ok &= got.regs[j]==(j==15?value:0x3100+j);
+        for(unsigned j=0;j<32;j++){uint8_t z[16]={0};ok &= memcmp(z,&got.fp.vregs[j],sizeof(z))==0;}
+        if(pos<0 || (size_t)pos>=cap)return -1;
+        pos+=snprintf(line+pos,cap-pos," %u:%016" PRIx64 ":%d",i,got.regs[15],ok);
+    }
+    if(pos<0 || (size_t)pos>=cap)return -1;
+    return pos+snprintf(line+pos,cap-pos," runs=%d\n",supported);
+}
+
 static int lsfe_frame(unsigned long idx,char *line,size_t cap) {
     unsigned code=operations[idx], width=(code>>15)&3, func=(code>>12)&7;
     unsigned src=(code>>5)&31,dst=code&31,bytes=width<2?2:width==2?4:8;
@@ -293,19 +318,20 @@ int main(int argc,char **argv) {
     if(*end || warm>65536) return 2;
     for(unsigned long i=0;i<warm;i++) {
         if(!once(idx)) return 4;
-        if(got.pc!=(uintptr_t)sites[idx] && !(operations[idx] && got.sig==SIGTRAP && got.pc==(uintptr_t)sites[idx]+4)) return 4;
+        unsigned next=operations[idx]>=0x600 && operations[idx]<0x608 ? 8:4;
+        if(got.pc!=(uintptr_t)sites[idx] && !(operations[idx] && got.sig==SIGTRAP && got.pc==(uintptr_t)sites[idx]+next)) return 4;
     }
     char go;
     if(write(1,"W",1)!=1 || read(0,&go,1)!=1 || go!='g') return 3;
     char line[2048];
     if(operations[idx]) {
-        int n=operations[idx]==0x500?zva_frame(idx,line,sizeof(line)):operations[idx]&(1u<<31)?lsfe_frame(idx,line,sizeof(line)):operations[idx]>=0x400?sme_frame(idx,line,sizeof(line)):operations[idx]>=0x300?mte_frame(idx,line,sizeof(line)):cssc_frame(idx,line,sizeof(line));
+        int n=operations[idx]>=0x600 && operations[idx]<0x608?svcr_frame(idx,line,sizeof(line)):operations[idx]==0x500?zva_frame(idx,line,sizeof(line)):operations[idx]&(1u<<31)?lsfe_frame(idx,line,sizeof(line)):operations[idx]>=0x400?sme_frame(idx,line,sizeof(line)):operations[idx]>=0x300?mte_frame(idx,line,sizeof(line)):cssc_frame(idx,line,sizeof(line));
         /* Add the terminal signal metadata separately from the numerical and
          * full-register predicates. Only disclose relative site tags, never
          * host pointers. Earlier cases have their own strict per-sample checks. */
         if(n<=0 || (size_t)n>=sizeof(line) || line[n-1]!='\n') return 4;
         const uintptr_t site=(uintptr_t)sites[idx];
-        int tag=got.pc==site?0:got.pc==site+4?4:-1;
+        int tag=got.pc==site?0:got.pc==site+4?4:got.pc==site+8?8:-1;
         int tail=snprintf(line+n-1,sizeof(line)-(size_t)n+1,
             " | observed-signo=%d observed-code=%d pc-offset=%d addr-matches-pc=%d\n",
             got.sig,got.code,tag,got.addr==got.pc);

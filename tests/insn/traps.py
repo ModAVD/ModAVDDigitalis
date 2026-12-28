@@ -19,7 +19,7 @@ def observed_optional(row,line):
     if not match or not tag:return
     hw,cpu=map(int,match.groups()); frame=row["last_signal"]
     family=row["form"]
-    name=family[8:] if family.startswith("sme-ref-") else family.split("-",1)[0]
+    name=family[8:] if family.startswith("sme-ref-") else "sme" if family.startswith("svcr-") else family.split("-",1)[0]
     row.update(hwcap_claim=hw,cpuinfo_claim=cpu,feature_name=name)
     fault=(tag[1]=="0" and frame["signo"]==signal.SIGILL and frame["pc_offset"]==0)
     if fault:
@@ -51,7 +51,9 @@ def build(args,entries,meta):
         if lsfe: memory[word]=((int(word,16)>>5)&31,-1,"lsfe")
         zva=meta["trap_forms"][word]=="cache-zva"
         if zva: memory[word]=(0,-1,"cache-zva")
-        if cssc or sme or mte or lsfe or zva: asm.append("brk #0")  # success witness one instruction later
+        svcr=meta["trap_forms"][word].startswith("svcr-")
+        if svcr: asm.append("mrs x15,svcr")  # read actual SM/ZA immediately after the target
+        if cssc or sme or mte or lsfe or zva or svcr: asm.append("brk #0")  # success witness one instruction later
         asm += [
               # Falling through a supposed trap is itself a failure. Never RET
               # through the deliberately seeded X30 or dispatch another opcode.
@@ -70,7 +72,14 @@ def build(args,entries,meta):
                 asm += [f".inst 0x{0x25207810|(esz<<22)|p:08x}" for p in range(8)]  # PTRUE PN8..15
             asm += [f"dup z{r}.b,#{r+1}" for r in range(32)]
             asm += [f"b regs_{i}",f"nonstr_{i}:"]
-        asm += [f"movi v{r}.16b,#{r+1}" for r in range(32)]
+        asm += [f"movi v{r}.16b,#{0 if svcr else r+1}" for r in range(32)]
+        if svcr:
+            # Only prepare streaming state on a CPU that advertises it. Set
+            # neutral vector inputs before entering streaming mode. Between
+            # samples Linux enters the signal handler with SM=ZA=0.
+            asm += ["adrp x0,have_sme","ldr w0,[x0,:lo12:have_sme]",f"cbz w0,svcr_ready_{i}",
+                    "smstop","adrp x0,operand","ldr x0,[x0,:lo12:operand]",f"tbz x0,#0,svcr_za_{i}",
+                    "smstart sm",f"svcr_za_{i}:",f"tbz x0,#1,svcr_ready_{i}","smstart za",f"svcr_ready_{i}:"]
         if sme: asm.append(f"regs_{i}:")
         if lsfe:
             n=int(word,16); fpr=("h","h","s","d")[n>>30]+str((n>>16)&31)
@@ -95,6 +104,7 @@ def build(args,entries,meta):
         code=(((n>>10)&63) | (((n>>31)&1)<<8)) if f.startswith("cssc-") else (
             0x400+sme_bits[f.removeprefix("sme-ref-")] if f.startswith("sme-ref-") else 0)
         if f=="cache-zva": code=0x500
+        if f.startswith("svcr-"): code=0x600+((n>>9)&3)+4*((n>>8)&1)
         if f.startswith("lsfe-"): code = 0x80000000 | ((n>>30)<<15) | (((n>>12)&7)<<12) | (((n>>16)&31)<<5) | (n&31)
         if f.startswith("mte-"): code=0x300+("mte-subp","mte-subps","mte-irg","mte-gmi").index(f)
         asm.append(f".word {code}")
@@ -152,6 +162,34 @@ def mte_result(row,line,mode,folder,key,native,digitalis):
     row.update(status="passed" if runs else "undefined-confirmed" if digitalis else "native-unsupported",
                source=source,reference_supported=digitalis and not runs,mte_values=vals,
                hwcap_mte=parts[0],cpuinfo_mte=parts[1],case_count=4)
+
+def svcr_result(row,line,mode,folder,key,native,digitalis):
+    # QEMU trans_MSR_i_SVCR, LLVM MC AArch64/SME/{smstart,smstop}.s:
+    # 447f stops ZA only, 467f stops both, 477f starts both.
+    fields=line.split()
+    if len(fields)!=7 or fields[0] not in ("hwcap=0","hwcap=1") or fields[1] not in ("cpuinfo=-1","cpuinfo=0","cpuinfo=1") or fields[-1] not in ("runs=0","runs=1"):
+        raise ValueError("invalid SVCR observations: "+line)
+    hw,cpu=int(fields[0][6:]),int(fields[1][8:]); runs=fields[-1]=="runs=1"
+    row.update(feature_name="sme",hwcap_claim=hw,cpuinfo_claim=cpu)
+    if not runs and (hw or cpu==1):
+        row["advertised_missing"]=True;raise ValueError("advertised SME state transition did not run")
+    mask=2 if key=="d503447f" else 3; setting=key=="d503477f"
+    for i,field in enumerate(fields[2:-1]):
+        expected=((i&~mask)|(mask if setting else 0)) if runs else 0x310f
+        if field!=f"{i}:{expected:016x}:1":
+            raise ValueError(f"SVCR state or frame mismatch: {field}, expected {i}:{expected:016x}:1")
+    p=folder/(key+".json"); source="native"
+    if mode=="qemu":
+        prior=native.get(key,{})
+        if not runs or prior.get("status") not in ("passed","native-unsupported"):
+            raise ValueError("no independent SVCR execution")
+        source="qemu" if prior["status"]=="native-unsupported" else "native+qemu"
+        p.write_text(json.dumps({"executes":True,"source":source,"values":fields[2:-1]}))
+    elif digitalis:
+        rr=json.loads(p.read_text());source=rr["source"]
+        if runs and rr["values"]!=fields[2:-1]:raise ValueError("guest SVCR transition differs from independent result")
+    row.update(status="passed" if runs else "undefined-confirmed" if digitalis else "native-unsupported",
+               source=source,reference_supported=digitalis and not runs,case_count=4,values=fields[2:-1])
 
 def zva_result(row,line,mode,folder,key,native,digitalis):
     # DCZID_EL0 is model-dependent. Both the line size and the DZP contract
@@ -330,6 +368,9 @@ def run(args,meta,receipts):
                             ran=r.get("executes",r.get("reference_runs",bool(r.get("values"))))
                             if ran:row["observed_positive_reference"]=r.get("source","independent")
                 if profile: row["tier_after"]=worker.require(entry["pc"],wanted)
+                if entry["form"].startswith("svcr-"):
+                    svcr_result(row,line,mode,answer_dir,k,native,digitalis)
+                    continue
                 if entry["form"]=="cache-zva":
                     zva_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue
