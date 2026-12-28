@@ -50,6 +50,8 @@ with tempfile.TemporaryDirectory() as tmp:
     words=("10000001","9000001e","14000001","16000000","95ffffff","54000040",
            "b5ffffe3","b707ffe3","d61f0000","d63f03c0","d65f0020")
     entries=[(w,w,False) for w in words]
+    entries += [(f"{w:08x}-{name}",f"{w:08x}",{"flow":name}) for name,w in branch.branchflows.WORDS.items()]
+    entries.append(("54000100-flags","54000100",{"producer":0xab020020}))
     fixture=branch.Fixture(entries,set())
     (path/"b.S").write_text(oracle.source(entries,fixture=fixture))
     (path/"b.ld").write_text(fixture.linker())
@@ -62,8 +64,8 @@ with tempfile.TemporaryDirectory() as tmp:
         if len(bits)==3: symbols[bits[2]]=int(bits[0],16)
     worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"branch")])
     try:
-        for i,w in enumerate(words):
-            e={"key":w,"word":w,"pc":symbols[f"probe_{i}"]}
+        for i,(key,w,chain) in enumerate(entries):
+            e={"key":key,"word":w,"chain":chain,"index":i,"pc":symbols[f"probe_{i}"]}
             inputs=branch.seeds(e,54017,symbols["safe_stack"],False,symbols,oracle.LAYOUT)
             values=worker.ask(i,inputs)
             branch.check_reference(e,inputs,values,oracle.LAYOUT,symbols)

@@ -266,7 +266,7 @@ def build(args):
         subprocess.run(["as","-o",obj,src],check=True)
         subprocess.run(["ld","-static",*link_args,"-o",elf,obj],check=True)
         syms=subprocess.check_output(["nm","-n",elf],text=True)
-        addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(branch_land[0-2]|data_arena|safe_stack|probe_\d+|hot_\d+|end_\d+)$",syms,re.M)}
+        addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(flow_\w+|branch_land[0-2]|data_arena|safe_stack|probe_\d+|hot_\d+|end_\d+)$",syms,re.M)}
         asm=subprocess.check_output(["objdump","-d",elf],text=True)
         decoded={int(m[1],16):(m[2].lower(),m[3].strip()) for m in re.finditer(
             r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+([^\n]+)",asm,re.M)}
@@ -277,7 +277,7 @@ def build(args):
                 raise ValueError(f"{elf}: probe {ix} at {pc:x} does not contain {word}: {emitted}")
             dis[ix]=emitted[1]
         manifest["chunks"].append({"elf":elf.name,"stack":addresses["safe_stack"],
-            "symbols":{k:v for k,v in addresses.items() if k in ("data_arena","safe_stack") or k.startswith("branch_land")},"entries":[
+            "symbols":{k:v for k,v in addresses.items() if k in ("data_arena","safe_stack") or k.startswith(("flow_","branch_land"))},"entries":[
             {"key":k,"word":w,"chain":c,"pc":addresses[f"probe_{ix}"],"hot_pc":addresses.get(f"hot_{ix}",addresses[f"probe_{ix}"]),"end_pc":addresses[f"end_{ix}"],"asm":dis[ix],
              "index":ix,"form":selected[w].name,"original":w in original}
             for ix,(k,w,c) in enumerate(chunk)]})

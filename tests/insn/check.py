@@ -222,16 +222,43 @@ def main():
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
                     worker=Worker(cmd,profile,extra)
                     timings["start"]=time.monotonic()-t
+                flow=entry["chain"].get("flow") if isinstance(entry.get("chain"),dict) else None
+                warm_blob=blobs[0]
+                if profile and flow=="interior-entry":
+                    # Warm the full block *before* ever jumping to its
+                    # interior instruction. Preserve an actual range receipt.
+                    if worker.ask(entry["index"],[blobs[0]],oracle.WARM_COUNT)!=b"W":
+                        raise ProbeError("bad full-entry warm acknowledgement")
+                    j=entry["index"];syms=chunk["symbols"]
+                    allowed=("heavy",) if a.mode=="two-gear" else ("lite","lite_range")
+                    row["prior_full_block"]=worker.require(syms[f"flow_mid_{j}"],allowed,
+                        start=syms[f"flow_full_{j}"],end=syms[f"flow_mid_{j}"]+4)
+                    warm_blob=blobs[1]
+                if a.mode=="two-gear" and flow=="promote-loop" and not a.negative:
+                    # Exactly one long call between the before/after reads.
+                    # Its loop counter is never reset during promotion.
+                    expected_loop=zlib.decompress((a.reference/"answers"/(key+".z")).read_bytes())
+                    if worker.ask(entry["index"],[blobs[0]])!=expected_loop[:oracle.RECORD]:
+                        raise ProbeError("short pre-promotion loop result differs")
+                    row["loop_before"]=worker.require(entry["pc"],("lite","lite_range"),
+                        start=entry["hot_pc"],end=entry["end_pc"])
+                    if any(t=="heavy" and installed for t,_,_,installed in worker.regions(entry["hot_pc"])):
+                        raise ProbeError("loop was already heavy before the long call")
+                    actual_long=worker.ask(entry["index"],[blobs[7]])
+                    row["loop_after"]=worker.require(entry["pc"],("heavy",),
+                        start=entry["hot_pc"],end=entry["end_pc"])
+                    if actual_long!=expected_loop[7*oracle.RECORD:8*oracle.RECORD]:
+                        raise ProbeError("loop lost architectural state during promotion")
                 if a.mode=="two-gear" and heavy and defined:
                     t=time.monotonic()
-                    if worker.ask(entry["index"],[blobs[0]],oracle.WARM_COUNT)!=b"W":
+                    if worker.ask(entry["index"],[warm_blob],oracle.WARM_COUNT)!=b"W":
                         raise ProbeError("bad warm acknowledgement")
                     timings["warm"]=time.monotonic()-t
                     t=time.monotonic()
                     row["heavy_before"]=worker.require(entry["pc"],("heavy",),start=entry["hot_pc"],end=entry["end_pc"])
                     timings["evidence"]=time.monotonic()-t
                     if a.negative=="no-heavy": raise ProbeError("negative control unexpectedly reached heavy")
-                    if worker.ask(entry["index"],[blobs[0]],1024)!=b"W":
+                    if worker.ask(entry["index"],[warm_blob],1024)!=b"W":
                         raise ProbeError("bad post-install warm acknowledgement")
                 t=time.monotonic()
                 raw=worker.ask(entry["index"],blobs)
@@ -247,7 +274,7 @@ def main():
                 if profile and row["expected_tier"]=="heavy":
                     row["tier_after"]=worker.require(entry["pc"],("heavy",),start=entry["hot_pc"],end=entry["end_pc"])
                 elif profile and lite:
-                    row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"),end=entry["end_pc"])
+                    row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"),start=entry["hot_pc"],end=entry["end_pc"])
                 elif profile:
                     row["tier_after"]="no translated region; support receipt requires interpreter fallback"
                     if worker.evidence(entry["pc"],entry["hot_pc"]): raise ProbeError("unexpected translation for fallback case")

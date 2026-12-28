@@ -102,6 +102,14 @@ linked PC and also verifies the unchanged remainder of the record. The fast
 protocol job intentionally corrupts a landing marker and requires rejection.
 
 This draft covers nonzero immediate B/BL, B.cond/BC.cond, CBZ/CBNZ,
-TBZ/TBNZ, register BR/BLR/RET, and ADR/ADRP. Zero-distance self-loops,
-CMPBR, authenticated branches/returns and multi-block translation scenarios
-are not claimed by this first checkpoint.
+TBZ/TBNZ, register BR/BLR/RET, and ADR/ADRP. The CMPBR shards additionally compare signed/unsigned register, byte, halfword
+and immediate operands. Conditional branches also consume adjacent flag producers
+in both widths, with all sixteen condition fields. Zero-distance self-loops,
+and authenticated branches/returns are still pending. Additional fixed-label
+programs exercise loop promotion, an inner conditional, a second entry inside
+the same guest block, multiple predecessors, a nine-way indirect branch
+(the polymorphic call specialization stores two targets per site), a modified
+but valid local return continuation, up to 255 nested calls, a 64 KiB page
+crossing and two mutually branching blocks. All compare the full record;
+the promotion case additionally compares the long call immediately after
+the measured lite-to-heavy transition.

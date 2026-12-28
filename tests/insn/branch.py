@@ -3,8 +3,10 @@
 from collections import defaultdict
 from dataclasses import dataclass
 import random
+import flagchains
+import branchflows
 
-CATEGORIES=("branch-address", "branch-register", "branch-direct", "branch-cond", "branch-test")
+CATEGORIES=("branch-address", "branch-register", "branch-direct", "branch-cond", "branch-test", "branch-compare")
 MASK=(1<<64)-1
 PAGE=0x10000
 CENTER=0x54000000
@@ -30,10 +32,18 @@ def decode(n):
         return Form("cbnz" if n&(1<<24) else "cbz","branch-test")
     if n & 0x7e000000 == 0x36000000:
         return Form("tbnz" if n&(1<<24) else "tbz","branch-test")
+    # FEAT_CMPBR: LLVM AArch64InstrFormats.td, BaseCmpBranch{Register,Immediate}.
+    base=n>>24&127; cc=n>>21&7; sz=(n>>14)&3
+    if cc in (0,1,2,3,6,7):
+        if base==0x74 and (sz==0 or (not n>>31 and sz in (2,3))):
+            return Form(("cb","reserved","cbb","cbh")[sz]+"-reg","branch-compare")
+        if base==0x75 and not n&(1<<14):
+            return Form("cb-imm","branch-compare")
     return None
 
 
 def imm(n,form):
+    if form.category=="branch-compare": return 5,9
     if form.category=="branch-direct": return 0,26
     if form.category=="branch-cond" or form.name in ("cbz","cbnz"): return 5,19
     if form.name in ("tbz","tbnz"): return 5,14
@@ -64,6 +74,14 @@ def inventory(rows):
     choices += [0x54000000|o|c for o in (0,16) for c in range(16)]
     choices += [0x34000003|sf|op for sf in (0,1<<31) for op in (0,1<<24)]
     choices += [0x36000003|((bit>>5)<<31)|((bit&31)<<19)|op for bit in range(64) for op in (0,1<<24)]
+    for cc in (0,1,2,3,6,7):
+        for size,sf in ((0,0),(0,1<<31),(2,0),(3,0)):
+            for rm,rt in ((1,2),(2,2),(31,2),(2,31)):
+                choices.append(sf|0x74000000|cc<<21|rm<<16|size<<14|rt)
+        for sf in (0,1<<31):
+            for value in (0,1,31,32,63):
+                choices.append(sf|0x75000002|cc<<21|value<<15)
+    for n in branchflows.WORDS.values():add(n)
     for op in choices:
         pos,width=imm(op,decode(op))
         for d in (-1,1,-8,8,-(1<<(width-1)),(1<<(width-1))-1):
@@ -73,6 +91,17 @@ def inventory(rows):
 
 def entries(subset,category):
     for w in sorted(subset): yield w,w,False
+    for name,n in branchflows.WORDS.items():
+        w=f"{n:08x}"
+        if w in subset:yield f"{w}-topology-{name}",w,{"flow":name}
+    if category=="branch-cond":
+        for prod in flagchains.producers():
+            for cc in range(16):
+                # Eight instructions forward: two different real endpoints,
+                # and the producer at PC-4 cannot alias either endpoint.
+                w=f"{0x54000100|cc:08x}"
+                if w not in subset: raise ValueError(f"{w}: no primary conditional word")
+                yield f"{w}-producer-{prod:08x}",w,{"producer":prod}
 
 
 def seeds(entry,seed,stack,weekly,symbols,layout):
@@ -95,6 +124,22 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
             else:
                 bit=((n>>31)<<5)|(n>>19&31)
                 v=rng.getrandbits(64); put(f"X{n&31}",(v&~(1<<bit))|((i%2)<<bit))
+        if form.category=="branch-compare":
+            rm=n>>16&31; rt=n&31; bits=(64 if n>>31 else 32) if form.name.startswith("cb-") else (8 if form.name.startswith("cbb") else 16)
+            mask=(1<<bits)-1; sign=1<<(bits-1)
+            if form.name=="cb-imm":
+                rhs=n>>15&63
+            else:
+                rhs=(0,1,sign,sign-1,mask,2,17,63)[(i//2)%8]
+                if rm!=31: put(f"X{rm}",(rng.getrandbits(64)&~mask)|rhs)
+                else: rhs=0
+            lhs=(rhs,rhs+1,rhs-1,0,sign,sign-1,mask,1)[i%8]&mask
+            if rt!=31: put(f"X{rt}",(rng.getrandbits(64)&~mask)|lhs)
+        if isinstance(entry.get("chain"),dict) and "producer" in entry["chain"]:
+            edges=(0,1,MASK,1<<63,(1<<63)-1,1<<31,(1<<31)-1,0xaaaaaaaaaaaaaaaa)
+            put("X1",edges[i%8]);put("X2",edges[(i//2)%8])
+        if isinstance(entry.get("chain"),dict) and "flow" in entry["chain"]:
+            branchflows.inputs(entry["chain"]["flow"],entry["index"],i,put,symbols,layout)
         ret.append(bytes(buf))
     return ret
 
@@ -109,7 +154,9 @@ class Fixture:
     def __init__(self,items,heavy_only):
         self.items=items; self.pages=defaultdict(dict); self.used=set(); self.sites=[]
         self.code={}
-        for ix,(key,word,_) in enumerate(items):
+        for ix,(key,word,chain) in enumerate(items):
+            if isinstance(chain,dict) and "flow" in chain:
+                self.sites.append(None);continue
             n=int(word,16); f=decode(n)
             d=distance(n,f) if imm(n,f) else None
             # Deliberately vary both sub-page bits for ADR/ADRP. Moving the
@@ -129,7 +176,10 @@ class Fixture:
                 if at in self.pages[page]: raise ValueError(f"colliding fixture word {at:x}")
                 self.pages[page][at]=lines
             hot=word in heavy_only
-            if hot: place(pc-4,[f".global hot_{ix}",f"hot_{ix}:",".inst 0xaa1f03ff"])
+            producer=chain.get("producer") if isinstance(chain,dict) else None
+            if producer is not None:
+                place(pc-4,[f".global hot_{ix}",f"hot_{ix}:",f".inst 0x{producer:08x}"])
+            elif hot: place(pc-4,[f".global hot_{ix}",f"hot_{ix}:",".inst 0xaa1f03ff"])
             place(pc,[f".global probe_{ix}",f"probe_{ix}:",f".inst 0x{word}"])
             # end_N is inclusive-start/exclusive-end of the one measured word,
             # even on a taken branch; do not require a discontinuous region.
@@ -146,7 +196,9 @@ class Fixture:
                     raise ValueError(f"{word}: preceding target collides with heavy prelude")
                 place(pc+d,[stub(pc+d,1)])
     def start(self,ix,word,heavy_only):
-        return f"hot_{ix}" if word in heavy_only else f"probe_{ix}"
+        chain=self.items[ix][2]
+        if isinstance(chain,dict) and "flow" in chain:return f"flow_start_{ix}"
+        return f"hot_{ix}" if word in heavy_only or (isinstance(chain,dict) and "producer" in chain) else f"probe_{ix}"
     def assembly(self,layout):
         out=[".text"]
         # Keep true landing choice separate from architectural state. Preserve
@@ -157,6 +209,9 @@ class Fixture:
                     f"str x0,[x30,#{layout['X0']}]",f"mov x0,#{marker}",
                     f"str x0,[x30,#{layout['padding']}]",f"ldr x0,[x30,#{layout['X0']}]",
                     "mrs x30,tpidr_el0","b capture"]
+        for ix,(_,_,chain) in enumerate(self.items):
+            if isinstance(chain,dict) and "flow" in chain:
+                out += [".balign 16",*branchflows.body(chain["flow"],ix)]
         for side in ("lo","hi"):
             out += [f'.section .br{side},"ax",@progbits']
             for marker in range(3):
@@ -197,7 +252,11 @@ def check_reference(entry,blobs,raw,layout,symbols):
             off,size=layout.offset[name];return int.from_bytes(blob[off:off+size],"little")
         def put(name,value):
             off,size=layout.offset[name];out[off:off+size]=(value&MASK).to_bytes(size,"little")
-        if form.category=="branch-address":
+        actual=raw[i*layout.size:(i+1)*layout.size]
+        flow=entry["chain"].get("flow") if isinstance(entry.get("chain"),dict) else None
+        if flow:
+            branchflows.expected(flow,entry["index"],pc,i,get,put,symbols);mark=1
+        elif form.category=="branch-address":
             imm21=((n>>5&0x7ffff)<<2)|(n>>29&3); disp=signed(imm21,21)
             address=pc+disp if form.name=="adr" else (pc&~4095)+4096*disp
             if (n&31)!=31: put(f"X{n&31}",address)
@@ -209,10 +268,28 @@ def check_reference(entry,blobs,raw,layout,symbols):
         elif form.category=="branch-direct":
             mark=1
         elif form.category=="branch-cond":
-            nzcv=get("NZCV")>>28; N,Z,C,V=(bool(nzcv&(1<<k)) for k in (3,2,1,0))
+            if isinstance(entry.get("chain"),dict) and "producer" in entry["chain"]:
+                # Producer X0/NZCV semantics are independently covered by the
+                # integer shards. Here their *actual* native/QEMU values must
+                # select the right edge, and the complete unmasked record is
+                # still compared across all three engines.
+                for field in ("X0","NZCV"):
+                    o,s=layout.offset[field];out[o:o+s]=actual[o:o+s]
+                o,s=layout.offset["NZCV"];nzcv=int.from_bytes(out[o:o+s],"little")>>28
+            else: nzcv=get("NZCV")>>28
+            N,Z,C,V=(bool(nzcv&(1<<k)) for k in (3,2,1,0))
             cc=n&15; taken=(Z,C,N,V,C and not Z,N==V,N==V and not Z,True)[cc//2]
             if cc&1 and cc!=15: taken=not taken
             mark=int(taken or distance(n,form)==4)
+        elif form.category=="branch-compare":
+            bits=(64 if n>>31 else 32) if form.name.startswith("cb-") else (8 if form.name.startswith("cbb") else 16)
+            value=lambda r: (get(f"X{r}") if r!=31 else 0)&((1<<bits)-1)
+            x=value(n&31); immediate=form.name=="cb-imm"
+            y=(n>>15&63) if immediate else value(n>>16&31)
+            sx,sy=signed(x,bits),signed(y,bits)
+            cond=(sx>sy,(sx<sy if immediate else sx>=sy),x>y,(x<y if immediate else x>=y),
+                  False,False,x==y,x!=y)[n>>21&7]
+            mark=int(cond or distance(n,form)==4)
         else:
             val=get(f"X{n&31}") if (n&31)!=31 else 0
             if form.name in ("cbz","cbnz"):
@@ -222,7 +299,7 @@ def check_reference(entry,blobs,raw,layout,symbols):
                 bit=((n>>31)<<5)|(n>>19&31)
                 taken=bool(val&(1<<bit))==(form.name=="tbnz")
             mark=int(taken or distance(n,form)==4)
-        if form.name in ("bl","blr"): put("X30",pc+4)
+        if not flow and form.name in ("bl","blr"): put("X30",pc+4)
         put("padding",mark)
         actual=raw[i*layout.size:(i+1)*layout.size]
         if bytes(out)!=actual:

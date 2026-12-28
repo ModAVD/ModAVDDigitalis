@@ -208,6 +208,11 @@ jobs:
         with:
           name: insn-native-${{ matrix.category }}
           path: artifacts
+      - name: Select pinned CMPBR and HBC reference
+        if: matrix.category == 'branch-compare' || matrix.category == 'branch-cond'
+        run: |
+          bash tests/insn/qemu-reference.sh "$RUNNER_TEMP/arm-oracle"
+          echo "$RUNNER_TEMP/arm-oracle" >> "$GITHUB_PATH"
       - name: Cross-check once for all translation modes
         run: |
           sudo apt-get update -qq
