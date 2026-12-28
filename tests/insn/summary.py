@@ -35,6 +35,7 @@ def main():
     heavy_only_passed=[]
     undefined_confirmations=[]
     native_defined_guest_undefined=[]
+    both_references_undefined=[]
     for category in descriptors.CATEGORIES:
         manifest_path=a.refs/category/"manifest.json"
         if not manifest_path.is_file():
@@ -46,6 +47,19 @@ def main():
         expected={k for k,_,_ in descriptors.entries(selected,category)}
         if expected!=set(entries):
             errors.append(category+": missing or extra encoding/flag-chain in manifest")
+        memory=category.startswith("mem-")
+        references={}
+        if memory:
+            for ref in ("native","qemu"):
+                path=a.refs/category/f"{ref}.json"
+                if not path.is_file():
+                    errors.append(f"{category}: missing {ref} reference receipt")
+                    continue
+                report=json.loads(path.read_text())
+                if (report["mode"]!=ref or report["category"]!=category
+                        or report["seed"]!=manifest["seed"] or set(report["rows"])!=set(entries)):
+                    errors.append(f"{category}: incomplete or mismatched {ref} reference")
+                references[ref]=report["rows"]
         for mode in oracle.MODES:
             path=a.results/category/f"{mode}.json"
             if not path.exists():
@@ -59,17 +73,42 @@ def main():
                 by_key.setdefault(key,{})[mode]=entry
                 if mode=="two-gear":
                     defined,lite,heavy=support.get(entry["word"],(False,False,False))
-                    if defined and heavy and not lite:
+                    if defined and heavy and not lite and not (memory and entry["status"]=="undefined-confirmed"):
                         if entry["expected_tier"]!="heavy" or not entry.get("heavy_before") or not entry.get("tier_after"):
                             errors.append(f"{key}: heavy-only test missing heavy evidence")
                         elif entry["status"] in ("passed","known-failure"):
                             heavy_only_passed.append(key)
                 if entry["status"]=="undefined-confirmed":
-                    undefined_confirmations.append((key,mode))
-                    if entry.get("reference_supported"):
-                        native_defined_guest_undefined.append((key,mode))
+                    if memory and not check.exact_guest_undefined(entry.get("guest_undefined"),entries.get(key,{})):
+                        errors.append(f"{category}/{key}/{mode}: no exact guest word/PC SIGILL")
+                    else:
+                        undefined_confirmations.append((key,mode))
+                        if entry.get("source") in ("native+qemu","native-only-qemu-sigill"):
+                            native_defined_guest_undefined.append((key,mode))
                 if entry["status"] not in ("passed","known-failure","undefined-confirmed"):
                     errors.append(f"{category}/{key}/{mode}: {entry['status']} {entry.get('error','')}")
+        if memory and set(references)=={"native","qemu"}:
+            # One QEMU job cannot itself prove the candidate's undefined
+            # behaviour. Validate its exact native/QEMU statuses, then require
+            # actual target-level guest SIGILL independently in all three modes.
+            for key,entry in entries.items():
+                n=references["native"].get(key,{}); q=references["qemu"].get(key,{})
+                if q.get("status") not in ("reference-awaiting-guest-undefined","undefined-confirmed"):
+                    continue
+                if n.get("status")!="native-unsupported" or n.get("signal")!=-4 or q.get("signal")!=-4:
+                    errors.append(f"{category}/{key}: missing independent dual SIGILL")
+                    continue
+                modes=by_key.get(key,{})
+                if (set(modes)!=set(oracle.MODES) or any(
+                        row["status"]!="undefined-confirmed" or
+                        row.get("source") not in ("native+qemu-undefined","native-and-pinned-qemu-sigill") or
+                        not check.exact_guest_undefined(row.get("guest_undefined"),entry)
+                        for row in modes.values())):
+                    errors.append(f"{category}/{key}: both references unavailable; not undefined in all three guest modes")
+                    continue
+                both_references_undefined.append((category,key,entry["word"],entry["asm"]))
+    Path("both-references-guest-undefined.tsv").write_text("category\tkey\tword\tassembly\n"+"\n".join(
+        "\t".join(row) for row in both_references_undefined)+"\n")
     # The process-level scenarios have their own denominator; never turn a
     # missing HW capability or missing shard into an instruction value pass.
     import importlib.util
@@ -120,6 +159,7 @@ def main():
     lines += ["",f"Heavy-only (lite=0,heavy=1) inventory: {heavy_only_full} words; "
               f"selected and evidenced: {len(heavy_only_passed)} entries: {', '.join(heavy_only_passed)}.",
               f"Undefined confirmations (separate from value passes): {len(undefined_confirmations)}.",
+              f"Dual-reference SIGILL and all three exact guest SIGILL confirmations: {len(both_references_undefined)} entries.",
               f"ARM-native values exist but Digitalis raises undefined: {len(native_defined_guest_undefined)} encoding/mode entries.",
               f"Additional deferred words with explicit names/reasons: {len(deferred)}.",
               f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "

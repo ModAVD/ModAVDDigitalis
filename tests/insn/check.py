@@ -20,17 +20,69 @@ import oracle
 class ProbeError(RuntimeError): pass
 
 
-def strict_read(fd,size,timeout=60):
+class GuestUndefined(ProbeError):
+    def __init__(self,word,pc,undefined_line,signal_line):
+        super().__init__(f"guest SIGILL at 0x{pc:x}, encoding {word}")
+        self.evidence={"word":word,"pc":pc,"signal":4,"undefined_line":undefined_line,
+                       "signal_line":signal_line}
+
+
+class GuestDiagnostic:
+    """Parse only this worker's current query; never turn a timeout into SIGILL."""
+    UNDEFINED=re.compile(r"\bUndefined arm64 instruction 0x([0-9a-f]{1,8}) at 0x([0-9a-f]+)$")
+    SIGNAL=re.compile(r"\bGuest signal 4 \(fault_addr=0x([0-9a-f]+), pc=0x([0-9a-f]+)\) has no guest handler$")
+    def __init__(self):
+        self.partial=b""
+        self.undefined=None
+    def feed(self,data):
+        sys.stderr.buffer.write(data)
+        sys.stderr.buffer.flush()
+        lines=(self.partial+data).split(b"\n")
+        self.partial=lines.pop()
+        for b in lines:
+            line=b.decode("utf-8","replace").rstrip("\r")
+            if match:=self.UNDEFINED.search(line):
+                self.undefined=(f"{int(match[1],16):08x}",int(match[2],16),line)
+            elif match:=self.SIGNAL.search(line):
+                if self.undefined and int(match[1],16)==int(match[2],16)==self.undefined[1]:
+                    raise GuestUndefined(*self.undefined,line)
+                raise ProbeError("unhandled guest SIGILL without matching undefined word/PC")
+            elif re.search(r"\bGuest signal [0-9]+ \(fault_addr=0x[0-9a-f]+, pc=0x[0-9a-f]+\) has no guest handler$",line):
+                # Other terminal signals are ordinary failures, never undefined.
+                raise ProbeError("unhandled guest fault: "+line)
+        if len(self.partial)>65536:
+            raise ProbeError("unterminated guest diagnostic")
+
+
+def strict_read(fd,size,timeout=60,stderr_fd=None,diagnostics=None):
     deadline=time.monotonic()+timeout
     out=bytearray()
     while len(out)<size:
-        if not select.select([fd],[],[],max(0,deadline-time.monotonic()))[0]:
+        fds=[fd]+([stderr_fd] if stderr_fd is not None else [])
+        ready=select.select(fds,[],[],max(0,deadline-time.monotonic()))[0]
+        if not ready:
             raise ProbeError("read timeout")
-        data=os.read(fd,min(size-len(out),65536))
-        if not data:
-            raise ProbeError(f"short result: {len(out)}/{size} bytes")
-        out.extend(data)
+        if stderr_fd is not None and stderr_fd in ready:
+            data=os.read(stderr_fd,65536)
+            if data:
+                diagnostics.feed(data)
+            else:
+                stderr_fd=None
+        if fd in ready:
+            data=os.read(fd,min(size-len(out),65536))
+            if not data:
+                raise ProbeError(f"short result: {len(out)}/{size} bytes")
+            out.extend(data)
     return bytes(out)
+
+
+def exact_guest_undefined(evidence,entry):
+    if not entry or not evidence or evidence.get("signal")!=4 or evidence.get("word")!=entry["word"] or evidence.get("pc")!=entry["pc"]:
+        return False
+    word=GuestDiagnostic.UNDEFINED.search(evidence.get("undefined_line",""))
+    sig=GuestDiagnostic.SIGNAL.search(evidence.get("signal_line",""))
+    return bool(word and sig and int(word[1],16)==int(entry["word"],16)
+                and int(word[2],16)==int(sig[1],16)==int(sig[2],16)==entry["pc"])
 
 
 def strict_write(fd,data):
@@ -51,7 +103,7 @@ def clear_own_map():
 
 
 class Worker:
-    def __init__(self,cmd,profile=False,extra=None):
+    def __init__(self,cmd,profile=False,extra=None,guest_diagnostics=False):
         env=dict(os.environ,**(extra or {}))
         if profile:
             env["BERBERIS_PROFILING"]="1"
@@ -59,14 +111,16 @@ class Worker:
             # Optimize on the guest thread, so that an acknowledged warm batch
             # means the mapped region is already the one that runs.
             env["BERBERIS_OPTIMIZER_THREAD"]="0"
-        self.proc=subprocess.Popen(cmd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+        self.proc=subprocess.Popen(cmd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE if guest_diagnostics else None,
                                    preexec_fn=clear_own_map if profile else None,bufsize=0)
         self.map=map_path(self.proc.pid) if profile else None
         self.elf=Path(cmd[-1]).name
     def ask(self,index,blobs,warm=0):
         payload=struct.pack("<QQQ",index,len(blobs),warm)+b"".join(blobs)
         strict_write(self.proc.stdin.fileno(),payload)
-        return strict_read(self.proc.stdout.fileno(),1 if warm else len(blobs)*oracle.RECORD)
+        return strict_read(self.proc.stdout.fileno(),1 if warm else len(blobs)*oracle.RECORD,
+                           stderr_fd=self.proc.stderr.fileno() if self.proc.stderr else None,
+                           diagnostics=GuestDiagnostic() if self.proc.stderr else None)
     def regions(self,start):
         """Every mapped translation starting at this guest PC, oldest first."""
         if self.map is None or not self.map.exists(): return []
@@ -231,7 +285,7 @@ def main():
                 if worker is None:
                     t=time.monotonic()
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
-                    worker=Worker(cmd,profile,extra)
+                    worker=Worker(cmd,profile,extra,guest_diagnostics=digitalis and meta["category"].startswith("mem-"))
                     timings["start"]=time.monotonic()-t
                 if a.mode=="two-gear" and heavy and defined:
                     t=time.monotonic()
@@ -268,7 +322,7 @@ def main():
                     answer_meta=a.reference/"answers"/(key+".json")
                     if answer_meta.is_file():
                         oracle_source=json.loads(answer_meta.read_text())["source"]
-                        if oracle_source=="native-and-pinned-qemu-sigill":
+                        if oracle_source in ("native-and-pinned-qemu-sigill","native+qemu-undefined"):
                             row["status"]="reference-unavailable"; row["source"]=oracle_source
                             row["error"]="guest ran; neither ARM nor pinned QEMU returned a value; not passed"
                             continue
@@ -320,7 +374,26 @@ def main():
                     code=worker.stop();worker=None
                 row["error"]=str(exc)
                 row["signal"]=code
-                if (digitalis and code==-signal.SIGILL and isinstance(entry["chain"],dict)
+                if isinstance(exc,GuestUndefined):
+                    row["guest_undefined"]=exc.evidence
+                    # The host may hang after its own explicit terminal guest
+                    # signal. Keep the host exit (-SIGKILL, etc.) separate.
+                    if exact_guest_undefined(exc.evidence,entry):
+                        answer_path=a.reference/"answers"/(key+".json")
+                        if answer_path.is_file():
+                            source=json.loads(answer_path.read_text())["source"]
+                            if source in ("native+qemu","native-only-qemu-sigill","qemu",
+                                          "native+qemu-undefined","native-and-pinned-qemu-sigill"):
+                                row["status"]="undefined-confirmed"
+                                row["source"]=source
+                                row["reference_supported"]=source in ("native+qemu","native-only-qemu-sigill","qemu")
+                        if row["status"]!="undefined-confirmed":
+                            row["error"]="guest SIGILL, missing independent reference receipt"
+                    else:
+                        row["error"]="guest SIGILL at a different word/PC; not a tested target"
+                elif digitalis and meta["category"].startswith("mem-") and code==-signal.SIGILL:
+                    row["error"]="host SIGILL without exact guest word/PC; no target attribution"
+                elif (digitalis and code==-signal.SIGILL and isinstance(entry["chain"],dict)
                         and entry["chain"].get("setup_may_sigill")):
                     row["error"]="fixture setup or tested instruction raised SIGILL; no target attribution"
                 elif not defined and digitalis and code==-signal.SIGILL:
@@ -347,7 +420,7 @@ def main():
                     row["status"]="undefined-confirmed"
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":"native+qemu-undefined"}))
                 elif qemu and defined and code==-signal.SIGILL and native_rows[key].get("signal")==-signal.SIGILL:
-                    row["status"]="reference-unavailable";row["source"]="native-and-pinned-qemu-sigill"
+                    row["status"]="reference-awaiting-guest-undefined" if meta["category"].startswith("mem-") else "reference-unavailable";row["source"]="native-and-pinned-qemu-sigill"
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":row["source"]}))
                 elif native and code==-signal.SIGILL:
                     row["status"]="native-unsupported"

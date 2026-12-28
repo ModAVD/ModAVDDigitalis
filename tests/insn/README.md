@@ -100,7 +100,7 @@ Literal PCs and signed offsets remain unchanged in a padded ELF with address-spe
 All data bytes, guard bytes, registers and flags are compared to an independent
 execution; a memory access that did nothing is not by itself a success.
 Explicit exclusive-store pairs compare matched, cleared, and different-page
-reservations. Baseline LSE covers ADD/CLR/EOR/SET, signed/unsigned MIN/MAX, SWP and CAS for every width and acquire/release variant. Recent LSUI/LSE128 encodings run on the same owned user pages and on a pinned QEMU 11.1.4 Linux-user reference (the Debian amd64 package is checked by SHA-256; see `qemu-reference.sh`). Either native or QEMU must produce a value: a decoder-accepted word with two unsupported references fails explicitly rather than passing. Same-block consumers also use the loaded value, writeback base or result of an atomic operation.
+reservations. Baseline LSE covers ADD/CLR/EOR/SET, signed/unsigned MIN/MAX, SWP and CAS for every width and acquire/release variant. Recent LSUI/LSE128 encodings run on the same owned user pages and on a pinned QEMU 11.1.4 Linux-user reference (the Debian amd64 package is checked by SHA-256; see `qemu-reference.sh`). Either native or QEMU must produce a value for a numerical pass. If both independent references actually return SIGILL, QEMU records an awaiting-guest-undefined result; only exact terminal guest SIGILL diagnostics for the word and PC in **all three** modes can complete this as an undefined confirmation (a separate count, not a value pass). A companion instruction causing SIGILL, host SIGKILL without the guest evidence, a timeout and a missing record never count. When the program runner logs a terminal guest SIGILL and fails to exit, the reader saves the raw guest diagnostic promptly and terminates only its own failed worker; the host exit status is recorded separately. Same-block consumers also use the loaded value, writeback base or result of an atomic operation.
 For MOPS, each selected CPY/CPYF/SET word is measured at its exact PC inside
 its architecturally required adjacent prologue/main/epilogue group. The
 destination overlaps below the source to specify forward copying; a snapshot
@@ -117,6 +117,12 @@ the high lane. An expected failure must name the exact field and input.
 Instructions whose register overlap makes writeback architecturally
 CONSTRAINED UNPREDICTABLE stay listed at their exact encodings. Unscheduled
 address forms likewise remain in the monotonic inventory, not counted as passes.
+In particular, remaining LDTP operand-overlap encodings (ldtp, seven
+encodings), stgp (five), and stxp (four) have duplicate destinations,
+writeback/base overlap or store-status overlap. Other non-overlapping
+encodings of these mnemonics are scheduled. Two rcwcas words stay pending
+because the ISA's read-check-write operation requires an independent check
+result; testing an ordinary CAS would not establish RCW correctness.
 
 The PR's `mem-pair`, `mem-lse`, and `mem-order` shards also run
 `memory-aux.py` in separate Linux processes. Results are in

@@ -9,6 +9,36 @@ import check
 import oracle
 import memory
 
+# Exercise only the diagnostic reader here, using synthetic lines explicitly
+# labelled as fixtures. A live program runner is tested by the actual matrix.
+# A hanging process with an already observed terminal guest fault should
+# immediately yield the exact target evidence, not wait a full read timeout.
+import time
+terminal=("fixture Undefined arm64 instruction 0xdd56fb5f at 0x403650\n"
+          "fixture Guest signal 4 (fault_addr=0x403650, pc=0x403650) has no guest handler\n")
+entry={"word":"dd56fb5f","pc":0x403650}
+for text,expected in ((terminal,True),
+                      (terminal.replace("0xdd56fb5f","0xdd56fb5e"),False),
+                      (terminal.replace("pc=0x403650","pc=0x403654"),False)):
+    worker=check.Worker([sys.executable,"-c",
+                         "import sys,time;sys.stderr.write(sys.argv[1]);sys.stderr.flush();time.sleep(10)",text],
+                        guest_diagnostics=True)
+    t=time.monotonic()
+    try:
+        try: worker.ask(0,[bytes(oracle.RECORD)])
+        except check.GuestUndefined as exc:
+            if check.exact_guest_undefined(exc.evidence,entry)!=expected:
+                raise ValueError("wrong target guest diagnostic accepted")
+        except check.ProbeError as exc:
+            if expected or "unhandled guest SIGILL" not in str(exc):
+                raise
+        else: raise ValueError("terminal diagnostic did not reject request")
+        if time.monotonic()-t>=5:
+            raise ValueError("terminal guest diagnostic waited for host shutdown")
+    finally: worker.stop()
+assert not check.exact_guest_undefined({"signal":4,"word":"dd56fb5f","pc":0x403650},entry)
+print("Terminal guest fault evidence requires the same raw word, PC and signal; no bare SIGKILL or timeout.")
+
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
     entries=[("0b020020","0b020020",False),("910043ff","910043ff",False)]
