@@ -472,3 +472,11 @@ c1f9da8d sqrshr sme2
 c1f9db0e sqrshr sme2
 c1f9db8f sqrshr sme2
 c1ffc018 fclamp sme2
+804d8443 stmopa sme_stmop
+805d9249 stmopa sme_stmop
+805d95e2 stmopa sme_stmop
+807706f3 ftmopa sme_stmop_f8f32
+81498fcb utmopa sme_stmop
+81611d62 ftmopa sme_stmop
+816899c3 utmopa sme_stmop
+816a18e9 bftmopa sme_stmop_b16b16

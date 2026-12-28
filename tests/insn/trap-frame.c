@@ -163,6 +163,15 @@ static int sme_frame(unsigned long idx,char *line,size_t cap) {
         feat=first && (bit==65 || (features&(1UL<<24)));
         cpu=a==0||b==0 ? 0:a<0||b<0 ? -1:1;
         prepared=have_sme;
+    } else if(bit>=68 && bit<=70) {
+        /* FEAT_SME_TMOP and, for the two encoded floating types, their
+         * separate ZA arithmetic capability. HWCAP is relative to each host. */
+        const unsigned long extra=bit==69 ? 1UL<<59:bit==70 ? 1UL<<41:0;
+        int a=arm_feature("sme_stmop");
+        int b=bit==68?1:arm_feature(bit==69?"sme_f8f32":"sme_b16b16");
+        feat=!!(getauxval(16)&(1UL<<46)) && (!extra || (features&extra));
+        cpu=(a==0 || b==0)?0:(a<0 || b<0)?-1:1;
+        prepared=have_sme;
     } else if(bit==41 || bit==42 || bit==58 || bit==59) {
         const char *tag=bit==41?"sme_b16b16":bit==42?"sme_f16f16":bit==58?"sme_f8f16":"sme_f8f32";
         feat=(features>>bit)&1;cpu=arm_feature(tag);prepared=have_sme;

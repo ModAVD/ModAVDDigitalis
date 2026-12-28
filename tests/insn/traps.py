@@ -19,7 +19,8 @@ def build(args,entries,meta):
     sme_bits={"sme_i16i64":24,"sme_f64f64":25,"sme_i8i32":26,"sme_f16f32":27,
               "sme_b16f32":28,"sme_f32f32":29, "sme":23, "sme2":37, "sve2p1-or-sme2":64,
               "sme_mop4":65,"sme_mop4_i16i64":66,"sme2_i16i64":67,"sme_f8f32":59,
-              "sme_f8f16":58,"sme_b16b16":41,"sme_f16f16":42}
+              "sme_f8f16":58,"sme_b16b16":41,"sme_f16f16":42,
+              "sme_stmop":68,"sme_stmop_f8f32":69,"sme_stmop_b16b16":70}
     memory={}
     for line in (HERE/"sme-memory.tsv").read_text().splitlines():
         if not line or line.startswith("#"):continue
@@ -98,7 +99,10 @@ def mte_result(row,line,mode,folder,key,native,digitalis):
     if len(parts)!=7 or parts[0] not in ("hwcap=0","hwcap=1") or parts[1] not in ("cpuinfo=-1","cpuinfo=0","cpuinfo=1") or parts[-1] not in ("runs=0","runs=1"):
         raise ValueError("invalid MTE frame: "+line)
     runs=parts[-1]=="runs=1"
-    if not runs and (parts[0]=="hwcap=1" or parts[1]=="cpuinfo=1"):raise ValueError("advertised MTE operation faulted: "+line)
+    row.update(hwcap_claim=parts[0][6:],cpuinfo_claim=parts[1][8:],feature_name="mte")
+    if not runs and (parts[0]=="hwcap=1" or parts[1]=="cpuinfo=1"):
+        row["advertised_missing"]=True
+        raise ValueError("advertised MTE operation faulted: "+line)
     vals=[]
     op=row["form"][4:]
     for i,base in enumerate((0x4200,0x4204,0x41fc,0x4210)):
@@ -131,22 +135,29 @@ def sme_result(row,line,mode,folder,key,native,digitalis):
     m=re.fullmatch(r"hwcap=([01]) cpuinfo=(-1|0|1) runs=([01]) illegal=([01]) code=1 addr=1 state=1 base=([01])",line)
     if not m: raise ValueError("unexpected SME trap site, code, ucontext or address: "+line)
     hw,cpu,runs,ill,base=map(int,m.groups())
-    if runs==ill or ((hw or cpu==1) and not runs): raise ValueError("advertised SME operation did not execute: "+line)
+    row.update(hwcap_claim=hw,cpuinfo_claim=cpu,feature_name=row["form"][8:])
+    if runs==ill: raise ValueError("inconsistent SME execution witness: "+line)
+    if (hw or cpu==1) and not runs:
+        row["advertised_missing"]=True
+        raise ValueError("advertised SME operation did not execute: "+line)
     if runs and not base: raise ValueError("operation ran without streaming state preparation: "+line)
     p=folder/(key+".json")
     source="native"
     if mode=="qemu":
-        if not runs: raise ValueError("pinned max-QEMU failed to execute the allocated SME operation")
+        optional=row["form"] in ("sme-ref-sme_stmop","sme-ref-sme_stmop_f8f32","sme-ref-sme_stmop_b16b16")
+        if not runs and not optional: raise ValueError("pinned max-QEMU failed to execute the allocated SME operation")
         prior=native.get(key,{})
         if prior.get("status") not in ("passed","native-unsupported"):
             raise ValueError("no independent native receipt")
-        source="native+qemu" if prior["status"]=="passed" else "qemu"
-        p.write_text(json.dumps({"source":source,"executes":True}))
+        native_ran=prior["status"]=="passed"
+        source=("native+qemu" if runs and native_ran else "qemu" if runs else "native" if native_ran else "native+qemu-undefined")
+        p.write_text(json.dumps({"source":source,"executes":bool(runs or native_ran)}))
+    reference_supported=False
     if digitalis:
-        source=json.loads(p.read_text())["source"]
+        reference=json.loads(p.read_text());source=reference["source"];reference_supported=reference["executes"]
         if runs: raise ValueError("guest executes a formerly undefined word; dedicated ZA numerical/tier oracle required")
-    row.update(status="undefined-confirmed" if digitalis else "passed" if runs else "native-unsupported",
-               source=source,reference_supported=digitalis,hwcap_feature=hw,cpuinfo_feature=cpu)
+    row.update(status="undefined-confirmed" if digitalis else "passed" if runs else "native-unsupported" if mode=="native" else "reference-unsupported",
+               source=source,reference_supported=reference_supported,hwcap_feature=hw,cpuinfo_feature=cpu)
 
 def cssc_result(row,line,mode,folder,key,native,digitalis):
     # A Digitalis process may expose host-x86 /proc/cpuinfo. Absent ARM
@@ -155,7 +166,10 @@ def cssc_result(row,line,mode,folder,key,native,digitalis):
     if len(parts)!=12 or not re.fullmatch(r"hwcap=[01]",parts[0]) or not re.fullmatch(r"cpuinfo=(-1|0|1)",parts[1]) or parts[-1] not in ("runs=0","runs=1"):
         raise ValueError(f"invalid CSSC frame: {line}")
     hw=int(parts[0][6:]); cpu=int(parts[1][8:]); runs=parts[-1]=="runs=1"
-    if not runs and (hw==1 or cpu==1): raise ValueError(f"process advertises CSSC but {key} raised SIGILL at its own PC")
+    row.update(hwcap_claim=hw,cpuinfo_claim=cpu,feature_name="cssc")
+    if not runs and (hw==1 or cpu==1):
+        row["advertised_missing"]=True
+        raise ValueError(f"process advertises CSSC but {key} raised SIGILL at its own PC")
     n=int(row["word"],16); width=64 if n>>31 else 32; mask=(1<<width)-1
     inputs=(0,1,16,2**64-1,2**31,2**63,2**64-4,0xaaaaaaaa55555555,0x0123456789abcdef)
     results=[]

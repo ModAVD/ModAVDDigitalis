@@ -166,3 +166,10 @@ pointer or change any tag protection. PACGA checks the architecturally zero
 lower half and deterministic output within one process without exporting its
 code or key. This is explicitly property-only; a full independent numerical
 PACGA expected value remains an open item rather than a false value pass.
+
+Eight register-only FEAT_SME_TMOP cases use the separate SME_STMOP
+advertisement and their encoded arithmetic type. Pinned QEMU 11.1.4
+does not implement that optional family; two independent precise
+unadvertised SIGILLs are labelled reference-unsupported, never as native
+support or a value pass. The coverage table names each reference source
+and the actual guest HWCAP and ARM cpuinfo claims where observed.

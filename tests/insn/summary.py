@@ -28,6 +28,7 @@ def main():
     heavy_only_passed=[]
     undefined_confirmations=[]
     native_defined_guest_undefined=[]
+    advertised_missing=[]
     for category in descriptors.CATEGORIES:
         manifest_path=a.refs/category/"manifest.json"
         if not manifest_path.is_file():
@@ -57,6 +58,7 @@ def main():
                             errors.append(f"{key}: heavy-only test missing heavy evidence")
                         elif entry["status"] in ("passed","known-failure"):
                             heavy_only_passed.append(key)
+                if entry.get("advertised_missing"): advertised_missing.append((key, mode))
                 if entry["status"]=="undefined-confirmed":
                     undefined_confirmations.append((key,mode))
                     if entry.get("reference_supported"):
@@ -90,7 +92,12 @@ def main():
         entry=by_key.get(key,{}).get(mode)
         if entry is None or not 0<=case<entry["case_count"]:
             errors.append(f"known failure is no longer tested: {key}/{mode}/{case}")
-    lines=["# ARM64 comparisons","## Known wrong results"]
+    lines=["# ARM64 comparisons","## Advertised features that faulted"]
+    for key,mode in sorted(advertised_missing):
+        r=by_key[key][mode]
+        lines.append(f"- {key} ({r.get('feature_name','?')}), {mode}: HWCAP={r.get('hwcap_claim','?')}, cpuinfo={r.get('cpuinfo_claim','?')} — {r.get('error','missing')}")
+    if not advertised_missing: lines.append("None observed in the available receipts; see missing-shard failures below.")
+    lines.append("## Known wrong results")
     listed=[s for s in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines() if s and not s.startswith("#")]
     lines.extend(["- "+s for s in listed] or ["None."])
     counts={"supported-pending":0,"decoder-undefined-unverified":0,"not-classified":0}
@@ -110,8 +117,12 @@ def main():
             if reason.startswith("property-only:") or set(modes)!=set(oracle.MODES) or any(row["status"] not in ("passed","undefined-confirmed") for row in modes.values()):
                 open_deferred.append(word)
             deferred.append(f"{word}\t{name}\t{reason}\t{receipt if receipt is not None else 'unmeasured'}\t{checks or 'no runtime receipts'}")
-    Path("native-defined-guest-undefined.tsv").write_text("encoding\tmode\n"+"".join(
-        f"{key}\t{mode}\n" for key,mode in sorted(native_defined_guest_undefined)))
+    table=["encoding\tmode\treference\tfeature\tguest_hwcap\tguest_arm_cpuinfo\tstatus"]
+    for key,mode in sorted(set(native_defined_guest_undefined)|set(advertised_missing)):
+        rec=by_key[key][mode]
+        table.append("\t".join(map(str,(key,mode,rec.get("source","see independent receipt"),rec.get("feature_name","unknown"),
+                     rec.get("hwcap_claim","unknown"),rec.get("cpuinfo_claim","unknown"),rec["status"]))))
+    Path("native-defined-guest-undefined.tsv").write_text("\n".join(table)+"\n")
     Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\truntime receipts\n"+"\n".join(deferred)+"\n")
     if a.require_closed:
         if pending: errors.append(f"final closure: {len(pending)} original words still pending")

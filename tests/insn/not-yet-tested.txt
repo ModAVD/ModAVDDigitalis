@@ -32621,14 +32621,6 @@
 7f7fd2de sqrdmlah
 7fa69842 fmulx
 7fb6f3f9 sqrdmlsh
-804d8443 stmopa
-805d9249 stmopa
-805d95e2 stmopa
-807706f3 ftmopa
-81498fcb utmopa
-81611d62 ftmopa
-816899c3 utmopa
-816a18e9 bftmopa
 8800fd91 stlxr
 88017e60 stxr
 8802fc01 stlxr
