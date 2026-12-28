@@ -158,17 +158,10 @@ class Report:
         self.owner,self.entry,self.mode,self.paths,self.seed,self.layout=owner,entry,mode,paths,seed,layout
         self.counts=defaultdict(lambda:{k:0 for k in COUNTS})
         self.details=[]
-        self.value_marks=[]
     def new_default_errors(self,limit):
-        """Split them into errors to fail on and errors only to count. A descriptor with
-        few default-FPCR fixed inputs per test says so; there, a kind of error reviewed
-        for the same test under another FPCR is counted, since its absence at default
-        only shows that those few inputs missed it."""
-        new=new_default_errors(self.details,limit)
-        if not getattr(self.owner,"sparse_default_fixed",False): return new,[]
-        known=kinds(m for i,m in self.value_marks if i<limit)
-        counted=[d for d in new if kinds([d["marks"]])<=known]
-        return [d for d in new if d not in counted],counted
+        """Both scalar and vector default-FPCR errors must match a kind actually
+        observed on a fixed default input; other FPCR settings do not suffice."""
+        return new_default_errors(self.details,limit),[]
     def add(self,i,blob,expected,actual,observed):
         c=classify(self.owner,self.entry,blob,expected,actual,self.layout)
         tier=self.paths[i]
@@ -178,7 +171,6 @@ class Report:
         for k in ("fpsr","nzcv","qc","qc_lost","nan_sign","nan_quiet"):
             row[k]+=int(c[k])
         row["derived"]+=int(bool(c["derived"]) or c["derived_overwrite"])
-        if c["kind"]=="value": self.value_marks.append((i,c["marks"]))
         if c["kind"]=="value" and group in ("default","FZ"):
             self.details.append({**observed,"encoding":self.entry["word"],"asm":self.entry["asm"],
                                  "seed":self.seed,"tier":tier,"fpcr":c["fpcr"],"group":group,
