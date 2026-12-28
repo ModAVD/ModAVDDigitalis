@@ -82,6 +82,14 @@ def inventory(rows):
         w,m,cap=line.split()
         if rows.get(w)!=m: raise ValueError(f"unreviewed SME word {w} {m}")
         out[w]=Form("sme-ref-"+cap,CAT_TRAP)
+    for line in Path(__file__).with_name("sme-memory.tsv").read_text().splitlines():
+        if not line or line.startswith("#"): continue
+        w,m,cap,rn,rm=line.split(); n=int(w,16)
+        # Exclude SP bases and self-indexing address aliases. An effective
+        # address is arena-centre plus zero or a small architectural immediate.
+        if rows.get(w)!=m or int(rn)!=((n>>5)&31) or int(rn)==31 or rn==rm:
+            raise ValueError(f"unreviewed SME memory word {w} {m}")
+        out[w]=Form("sme-ref-"+cap,CAT_TRAP)
     original = set(out)
     # Pinned QEMU 11.1.4 target/arm/tcg/a64.decode:
     # sf:10:11010110:00000:opcode:00001:00000. Only 6/7/8 of

@@ -20,7 +20,9 @@ extern const void *const sites[];
 extern const unsigned case_count, operations[];
 uintptr_t initial_sp;
 uint64_t operand;
-unsigned have_sme;
+unsigned have_sme,mem_sme2,mem_sve21;
+unsigned char arena[65536] __attribute__((aligned(4096)));
+extern const unsigned char base_regs[],index_regs[];
 static sigjmp_buf out;
 static struct {
     int sig, code, fpsimd;
@@ -110,23 +112,53 @@ static int cssc_frame(unsigned long idx, char *line,size_t cap) {
 static int sme_frame(unsigned long idx,char *line,size_t cap) {
     static const char *names[]={"sme_i16i64","sme_f64f64","sme_i8i32","sme_f16f32","sme_b16f32","sme_f32f32"};
     unsigned bit=operations[idx]-0x400;
-    if(bit<24 || bit>29 || !once(idx)) return -1;
+    int feat, cpu, prepared;
+    unsigned long features=getauxval(26);
+    if(bit==23) {
+        feat=have_sme;cpu=arm_feature("sme");prepared=have_sme;
+    } else if(bit==37) {
+        feat=(features>>37)&1;cpu=arm_feature("sme2");prepared=mem_sme2;
+    } else if(bit==64) {
+        feat=!!(features&((1UL<<36)|(1UL<<37)));
+        int a=arm_feature("sve2p1"),b=arm_feature("sme2");
+        cpu=a==1||b==1 ? 1:a==-1&&b==-1 ? -1:0; prepared=mem_sve21;
+    } else if(bit==65 || bit==66 || bit==67) {
+        int first=bit==67 ? !!(features&(1UL<<37)):!!(getauxval(16)&(1UL<<47));
+        int a=arm_feature(bit==67 ? "sme2":"sme_smop4"), b=bit==65?1:arm_feature("sme_i16i64");
+        feat=first && (bit==65 || (features&(1UL<<24)));
+        cpu=a==0||b==0 ? 0:a<0||b<0 ? -1:1;
+        prepared=have_sme;
+    } else if(bit==41 || bit==42 || bit==58 || bit==59) {
+        const char *tag=bit==41?"sme_b16b16":bit==42?"sme_f16f16":bit==58?"sme_f8f16":"sme_f8f32";
+        feat=(features>>bit)&1;cpu=arm_feature(tag);prepared=have_sme;
+    } else {
+        if(bit<24 || bit>29) return -1;
+        feat=(features>>bit)&1;cpu=arm_feature(names[bit-24]);prepared=have_sme;
+    }
+    memset(arena,0xa5,sizeof(arena));
+    if(!once(idx)) return -1;
     uintptr_t pc=(uintptr_t)sites[idx];
     int runs=got.sig==SIGTRAP && got.pc==pc+4;
     int illegal=got.sig==SIGILL && got.pc==pc;
-    int gpr=1,vec=1; for(unsigned j=0;j<31;j++) gpr &= got.regs[j]==0x3100+j;
+    int gpr=1,vec=1; for(unsigned j=0;j<31;j++) {
+        uint64_t expect=(j==base_regs[idx])?(uintptr_t)(arena+32768):j==index_regs[idx]?0:0x3100+j;
+        gpr &= (got.regs[j]==expect);
+    }
     for(unsigned j=0;j<32;j++) {
         unsigned char want[16];memset(want,j+1,16);vec &= !memcmp(&got.fp.vregs[j],want,16);
     }
     int intact=gpr && got.sp==initial_sp && got.flags==0xa0000000;
     if(illegal) intact &= got.fpsimd && got.fp.fpcr==(1u<<22) && got.fp.fpsr==(1u<<27) && vec;
+    for(unsigned j=0;j<sizeof(arena);j++)
+        if(illegal || j<16384 || j>=49152) intact &= arena[j]==0xa5;
     return snprintf(line,cap,"hwcap=%d cpuinfo=%d runs=%d illegal=%d code=%d addr=%d state=%d base=%u\n",
-                    (int)((getauxval(26)>>bit)&1),arm_feature(names[bit-24]),runs,illegal,got.code,
-                    got.addr==got.pc,intact,have_sme);
+                    feat,cpu,runs,illegal,got.code,got.addr==got.pc,intact,!!prepared);
 }
 int main(int argc,char **argv) {
     if(argc!=3) return 2;
     have_sme=(getauxval(26)>>23)&1;
+    mem_sme2=(have_sme && (getauxval(26)&(1UL<<37))) ? 1:0;
+    mem_sve21=mem_sme2 ? 1: ((getauxval(16)&(1UL<<22)) && (getauxval(26)&(1UL<<36))) ? 2:0;
     char *end; unsigned long idx=strtoul(argv[1],&end,10);
     if(*end || idx>=case_count) return 2;
     struct sigaction sa={0}; sigemptyset(&sa.sa_mask);

@@ -144,3 +144,12 @@ SIGILL at the word with precise address, flags and register frame and must not
 be advertised by either HWCAP2 or the guest's ARM Features list. A newly
 executing word is red until it has a numerical descriptor. Independent ID
 register, cache and clock checks use each target's own reported capabilities.
+
+The additional fixed SME register words are classified by their individual
+SME/SME2/FP8/SMOP4 or combined ISA promises, not merely by the broad SME bit.
+Only pre-reviewed forms are emitted. For the memory forms each base register
+is set to a private 64-KiB arena centre; its scalar index is zero or an
+instruction-defined, bounded immediate. SP and base/index aliases are left
+pending. A trap must leave the entire arena unchanged; a reference operation
+must preserve both outer guards. These coverage entries are absence/evidence
+checks, not a numerical pass for vector data on an executing guest.

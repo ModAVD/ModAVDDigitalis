@@ -17,7 +17,14 @@ def build(args,entries,meta):
     # the C compiler at its default baseline; advanced assembly is conditional.
     asm=[".arch armv9-a+sme",".text"]
     sme_bits={"sme_i16i64":24,"sme_f64f64":25,"sme_i8i32":26,"sme_f16f32":27,
-              "sme_b16f32":28,"sme_f32f32":29}
+              "sme_b16f32":28,"sme_f32f32":29, "sme":23, "sme2":37, "sve2p1-or-sme2":64,
+              "sme_mop4":65,"sme_mop4_i16i64":66,"sme2_i16i64":67,"sme_f8f32":59,
+              "sme_f8f16":58,"sme_b16b16":41,"sme_f16f16":42}
+    memory={}
+    for line in (HERE/"sme-memory.tsv").read_text().splitlines():
+        if not line or line.startswith("#"):continue
+        w,_,cap,rn,rm=line.split()
+        memory[w]=(int(rn),int(rm),cap)
     for i,(_,word,_) in enumerate(entries):
         cssc=meta["trap_forms"][word].startswith("cssc-")
         sme=meta["trap_forms"][word].startswith("sme-ref-")
@@ -31,9 +38,14 @@ def build(args,entries,meta):
               "mov x0,#0xa0000000","msr nzcv,x0","mov x0,#0x400000","msr fpcr,x0",
               "mov x0,#0x8000000","msr fpsr,x0"]
         if sme:
-            asm += ["adrp x0,have_sme","ldr w0,[x0,:lo12:have_sme]",f"cbz w0,nonstr_{i}",
-                    "smstart","zero {za}"]
+            cap=meta["trap_forms"][word][8:]
+            modevar=("mem_sme2" if cap=="sme2" else "mem_sve21" if cap=="sve2p1-or-sme2" else "have_sme")
+            asm += [f"adrp x0,{modevar}",f"ldr w0,[x0,:lo12:{modevar}]",f"cbz w0,nonstr_{i}",
+                    f"tbz w0,#0,normal_sve_{i}","smstart","zero {za}",f"normal_sve_{i}:"]
             asm += [f"ptrue p{p}.b" for p in range(8)]
+            if word in memory and cap in ("sme2","sve2p1-or-sme2"):
+                esz=(int(word,16)>>13)&3
+                asm += [f".inst 0x{0x25207810|(esz<<22)|p:08x}" for p in range(8)]  # PTRUE PN8..15
             asm += [f"dup z{r}.b,#{r+1}" for r in range(32)]
             asm += [f"b regs_{i}",f"nonstr_{i}:"]
         asm += [f"movi v{r}.16b,#{r+1}" for r in range(32)]
@@ -41,6 +53,10 @@ def build(args,entries,meta):
         asm += [f"mov x{r},#{0x3100+r}" for r in range(31)]
         if cssc:
             asm += ["adrp x1,operand","ldr x1,[x1,:lo12:operand]"]
+        if word in memory:
+            rn,rm,_=memory[word]
+            if rm>=0: asm.append(f"mov x{rm},#0")
+            asm += [f"adrp x{rn},arena",f"add x{rn},x{rn},:lo12:arena",f"add x{rn},x{rn},#8,lsl #12"]
         asm += [f"b site_{i}"]
     for name,prefix in (("starts","start"),("sites","site")):
         asm+=[".section .rodata",".balign 8",f".global {name}",name+":"]
@@ -51,7 +67,10 @@ def build(args,entries,meta):
         code=(((n>>10)&63) | (((n>>31)&1)<<8)) if f.startswith("cssc-") else (
             0x400+sme_bits[f.removeprefix("sme-ref-")] if f.startswith("sme-ref-") else 0)
         asm.append(f".word {code}")
-    asm+=[".global case_count","case_count:",f".word {len(entries)}",'.section .note.GNU-stack,"",%progbits']
+    for label,field in (("base_regs",0),("index_regs",1)):
+        asm+=[".balign 1",f".global {label}",label+":"]
+        for _,w,_ in entries: asm.append(f".byte {memory.get(w,(-1,-1,None))[field]&255}")
+    asm+=[".balign 4",".global case_count","case_count:",f".word {len(entries)}",'.section .note.GNU-stack,"",%progbits']
     source=out/"traps.S"; source.write_text("\n".join(asm)+"\n")
     subprocess.run(["cc","-O2","-static","-no-pie","-o",str(elf),str(HERE/"trap-frame.c"),str(source)],check=True)
     symbols=subprocess.check_output(["nm","-n",elf],text=True)
