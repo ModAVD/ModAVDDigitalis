@@ -37,6 +37,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0042-scalar-fp-loops`](0042-scalar-fp-loops.patch) | 优化翻译器在浮点循环里少清寄存器高位、少复制寄存器。 | The optimizing translator clears upper register parts and copies registers less often in floating-point loops. |
 | [`0043-fp-selects-and-steps`](0043-fp-selects-and-steps.patch) | 优化翻译器用更少的指令翻译 `FCSEL`、`FRECPS`、`FRSQRTS`、`EXT`、`MOVI` 和 `FABD`。 | The optimizing translator needs fewer instructions for `FCSEL`, `FRECPS`, `FRSQRTS`, `EXT`, `MOVI` and `FABD`. |
 | [`0070-fp-consistency`](0070-fp-consistency.patch) | 支持 FMA3 时，解释器用硬件算双精度融合乘加，否则仍用系统 `fma()`。修正浮点比较、取整和信号返回时的状态，以及解释器对 NaN 的选择。 | The interpreter uses hardware for double-precision fused multiply-add with FMA3 and keeps the system `fma()` otherwise. Fixes floating-point comparisons, rounding, state on signal return and NaN selection in the interpreter. |
+| [`0081-fsqrt-inactive-lanes`](0081-fsqrt-inactive-lanes.patch) | 计算两路单精度平方根时，先把其余两路清零，避免未使用的数据影响浮点状态。 | Clear the two inactive lanes before FSQRT .2S so they cannot set floating-point status flags. |
 
 ## 整数、向量和加密指令 / Integer, vector and crypto instructions
 

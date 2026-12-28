@@ -1,0 +1,132 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 97595fbb27b46a2ecfb6c86b6033df1d0af9a730..efd88ae0866c00902170ece544e9713e4cd7567f 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -12564,8 +12564,8 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
+       if (args.size != 0b10 && args.size != 0b11) { UndefinedReturningVoid(); return; }
+       const bool is_double = (args.size & 1);
+       if (is_double && !args.q) { UndefinedReturningVoid(); return; }
+-      FpRegister xn = AllocTempSimdReg();
+-      builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
++      // Inactive lanes must be zero before SQRTPS so they cannot set FPSR flags.
++      FpRegister xn = GetVRegVector(args.rn, args.q);
+       FpRegister res = AllocTempSimdReg();
+       if (is_double) {
+         GenRaw<x86_64::SqrtpdXRegXReg>(res.machine_reg(), xn.machine_reg());
+@@ -12573,8 +12573,8 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
+         GenRaw<x86_64::SqrtpsXRegXReg>(res.machine_reg(), xn.machine_reg());
+       }
+       EmitDefaultNaNFix(res, xn, xn, is_double, /*is_scalar=*/false);
+-      // Q=0 (.2S) zeroes Vd[127:64] via SetVRegFull's D-form merge.
+-      SetVRegFull(args.rd, res, args.q);
++      // SQRT(+0) leaves the inactive lanes at +0.
++      SetVRegFull(args.rd, res, /*q=*/true);
+       return;
+     }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index b1a5adb82ce7bde348b8613a4bccaa3666bba29c..9ae306dc1a65059595a4f8d97381fbcf0f4f0287 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -8308,7 +8308,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FsqrtVec2D) {
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0x4008000000000000ULL);  // 3.0
+ }
+ 
+-// FSQRT v0.2s (Q=0): two FP32 lanes; upper 64 zeroed by SetVRegFull.
++// FSQRT v0.2s (Q=0): two FP32 lanes and a zero upper half.
+ TEST_F(Arm64HeavyOptimizerFrontendTest, FsqrtVec2S) {
+   static const uint32_t code[] = {FsqrtVec(/*dbl=*/false, /*q=*/false, 0, 1)};
+   SetV128(&state_, 1, 0x4110000040800000ULL, 0x1111111111111111ULL);
+@@ -8321,6 +8321,68 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FsqrtVec2S) {
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0u);
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, FsqrtVec2SInactiveLanesKeepFpsrBothTiers) {
++  // The in-place form consumes a full vector written in the same block.
++  static const uint32_t code[] = {
++      OrrVec(/*q=*/true, 2, 1, 1),  // mov v2.16b, v1.16b
++      FsqrtVec(/*dbl=*/false, /*q=*/false, 2, 2),
++      FsqrtVec(/*dbl=*/false, /*q=*/false, 0, 1),
++  };
++  const GuestAddr pc = ToGuestAddr(code);
++  const GuestAddr end = pc + sizeof(code);
++  constexpr uint32_t kQc = 1u << 27;
++  constexpr uint64_t kSquares = 0x4110000040800000ULL;  // 4, 9
++  constexpr uint64_t kRoots = 0x4040000040000000ULL;    // 2, 3
++  for (bool heavy : {true, false}) {
++    SCOPED_TRACE(::testing::Message() << "heavy=" << heavy);
++    MachineCode mc;
++    if (heavy) {
++      auto [stop, ok, n] = HeavyOptimizeRegion(pc, &mc, HeavyOptimizeParams{.end_pc = end});
++      ASSERT_TRUE(ok);
++      ASSERT_EQ(n, std::size(code));
++      ASSERT_EQ(stop, end);
++    } else {
++      auto [ok, stop] = TryLiteTranslateRegion(pc, &mc, {.end_pc = end, .allow_dispatch = false});
++      ASSERT_TRUE(ok);
++      ASSERT_EQ(stop, end);
++    }
++    TranslationCache::GetInstance()->InvalidateGuestRange(pc, end + 4);
++    ScopedExecRegion exec(&mc);
++    auto check = [&](uint64_t low, uint64_t high, uint64_t expected, bool invalid) {
++      SCOPED_TRACE(::testing::Message() << "low=" << low << " high=" << high);
++      state_.cpu.insn_addr = pc;
++      state_.cpu.emulated_fpsr = kQc;
++      state_.cpu.flags = kFlagsNZCVMask;
++      SetV128(&state_, 0, ~uint64_t{0}, ~uint64_t{0});
++      SetV128(&state_, 2, ~uint64_t{0}, ~uint64_t{0});
++      SetV128(&state_, 1, low, high);
++      const auto saved = _mm_getcsr();
++      _mm_setcsr(0x1f80);  // Mask all exceptions and clear all sticky flags.
++      TestingRunGeneratedCode(&state_, exec.get(), end);
++      const auto flags = _mm_getcsr() & _MM_EXCEPT_MASK;
++      const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
++      _mm_setcsr(saved);
++      ASSERT_EQ(state_.cpu.insn_addr, end);
++      for (unsigned rd : {0u, 2u}) {
++        EXPECT_EQ(VLo64(&state_, rd), expected);
++        EXPECT_EQ(VUpperHi64(&state_, rd), 0u);
++      }
++      EXPECT_EQ(state_.cpu.flags, kFlagsNZCVMask);
++      EXPECT_EQ(VLo64(&state_, 1), low);
++      EXPECT_EQ(VUpperHi64(&state_, 1), high);
++      EXPECT_EQ(flags, invalid ? _MM_EXCEPT_INVALID : 0u);
++      EXPECT_EQ(fpsr, kQc | (invalid ? 1u : 0u));
++    };
++    check(kSquares, 0, kRoots, false);
++    check(kSquares, 0x0000000300000001ULL, kRoots, false);  // Inactive subnormals.
++    check(kSquares, 0xbf800000ULL, kRoots, false);          // Inactive -1.
++    check(kSquares, 0x7f80000100000000ULL, kRoots, false);  // Inactive sNaN.
++    check(kSquares, 0x40000000ULL, kRoots, false);          // Inactive inexact sqrt(2).
++    check(0x41100000bf800000ULL, 0, 0x404000007fc00000ULL, true);  // Active -1.
++    check(0x7f80000140800000ULL, 0, 0x7fc0000140000000ULL, true);  // Active sNaN.
++  }
++}
++
+ // FACGE v0.4s: |v1| >= |v2| per lane -> all-ones/zero mask.
+ TEST_F(Arm64HeavyOptimizerFrontendTest, FacgeVec4S) {
+   static const uint32_t code[] = {FacgeVec(/*dbl=*/false, /*q=*/true, 0, 1, 2)};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+index f0de97e69127c1f24d63403ddbe39c636fa6fa8d..495754f842ffc51f8c1088d2892abc4fb75f2fef 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+@@ -2261,13 +2261,17 @@
+         if (is_double && !args.q) { Undefined(); return; }
+         SimdRegister xn = AllocTempSimdReg();
+         if (!success()) { return; }
+-        as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
++        // SQRTPS also processes the inactive lanes. MOVQ fills them with +0.
++        if (args.q) {
++          LoadVReg(xn, args.rn);
++        } else {
++          as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
++        }
+         if (is_double) {
+           as_.Sqrtpd(xn, xn);
+         } else {
+           as_.Sqrtps(xn, xn);
+         }
+-        if (!args.q) MaskLow64(xn);
+         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+         return;
+       }
