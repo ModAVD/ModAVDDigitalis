@@ -253,13 +253,13 @@ def input_roles(entry):
     # take turns seeding each real lane interpretation.
     widths = {r: sorted(w) for r, w in roles.items()}
     fp_source = floating and op not in ("scvtf", "ucvtf")
-    return n, args, op, floating, widths, fp_source
+    return n, args, op, floating, roles, widths, fp_source
 
 
 def legacy_seeds(entry, seed, stack, weekly, symbols, layout):
     # This entire old fixed generator, including the 54017 witness, is kept
     # unchanged. Its replay-only suffix is spliced after the new fixed inputs.
-    n, args, op, floating, widths, fp_source = input_roles(entry)
+    n, args, op, floating, roles, widths, fp_source = input_roles(entry)
     blobs = []
     base = blank(layout, stack)
     rng = random.Random(54017 ^ n)
@@ -394,7 +394,7 @@ def default_lanes(width, size, floating, bfloat):
 
 
 def default_inputs(entry, stack, layout):
-    n, args, op, floating, widths, fp_source = input_roles(entry)
+    n, args, op, floating, _, widths, fp_source = input_roles(entry)
     if not floating:
         return []
     # Operands with different widths but the same physical register cannot be
