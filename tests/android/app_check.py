@@ -16,7 +16,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from platform_health import PlatformGuard, ProcessIdentityError
+from platform_health import PlatformGuard, ProcessIdentityError, restart_adbd
 from upstream import check as upstream_check, resolve as resolve_check
 REPO = HERE.parents[1]
 PACKAGE = "org.modavd.digitalis.testapp"
@@ -61,30 +61,6 @@ def extract(component, dest):
             target.write_bytes(payload)
     (dest / "SHA256SUMS").write_bytes(manifest)
     return entries
-
-
-def restart_as_root(adb, record, attempts=5, pause=time.sleep):
-    """Restart adbd as root. adbd reconnects once more just after boot, which can
-    cut this request off. Repeating it has no other effect, so a dropped
-    connection is retried a few times; a refusal or any other error is not."""
-    for attempt in range(1, attempts + 1):
-        dropped = False
-        try:
-            reply = adb("root").strip()
-            adb("wait-for-device", timeout=240)
-            uid = adb("shell", "id", "-u").strip()
-            outcome = f"{reply}; uid {uid}"
-        except ValueError as error:
-            uid, outcome = None, str(error).strip()
-            dropped = re.search(r": closed$|device offline$|device '[^']*' not found$", outcome) is not None
-        record(f"attempt {attempt}: {outcome}\n")
-        if uid == "0":
-            return
-        if "cannot run as root" in outcome or (uid is None and not dropped):
-            raise ValueError(f"adb root failed: {outcome}")
-        if attempt < attempts:
-            pause(2)
-    raise ValueError(f"adb root did not succeed in {attempts} attempts: {outcome}")
 
 
 def main():
@@ -185,7 +161,7 @@ def main():
         nonlocal root_calls
         root_calls += 1
         with (out / f"adb-root-{root_calls}.txt").open("a", encoding="utf-8") as log:
-            restart_as_root(adb, log.write)
+            restart_adbd(adb, "root", log.write)
 
     def install_default():
         # This is the documented writable SDK emulator path. Do not change

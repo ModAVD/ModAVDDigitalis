@@ -9,10 +9,9 @@ import sys
 import json
 from pathlib import Path
 import tempfile
-from app_check import restart_as_root
 from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts, measurement_error, verify_negative_controls
 from platform_health import (FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors,
-                             process_identity, PlatformGuard, ProcessIdentityError, SYSTEM_SERVER_COUNT)
+                             process_identity, PlatformGuard, ProcessIdentityError, restart_adbd, SYSTEM_SERVER_COUNT)
 
 # Fork line and PIDs as recorded on API 37 when `pidof zygote64` gave "432 2513".
 # The ps table around those PIDs is written by hand; CI saves the real one.
@@ -347,8 +346,8 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(check.parse_jni(raw, "testReturnInt", ["testReturnInt"])["values"], [41])
         self.assertNotEqual(check.parse_jni(raw, "testReturnInt", ["testReturnInt"])["values"], check.JNI_VALUES["testReturnInt"])
 
-    def adb_root(self, *replies):
-        """Run restart_as_root against scripted adb answers; return its log."""
+    def adb_root(self, *replies, command="root"):
+        """Run restart_adbd against scripted adb answers; keep its log."""
         queue, log = list(replies), []
 
         def adb(*args, timeout=120):
@@ -361,7 +360,7 @@ class CoveragePolicy(unittest.TestCase):
             return answer
 
         try:
-            restart_as_root(adb, log.append, pause=lambda seconds: None)
+            restart_adbd(adb, command, log.append, pause=lambda seconds: None)
         finally:
             self.assertEqual(queue, [])
             self.log = log
@@ -381,6 +380,18 @@ class CoveragePolicy(unittest.TestCase):
             self.adb_root(("root", "adbd cannot run as root in production builds\n"), ("shell", "2000\n"))
         with self.assertRaisesRegex(ValueError, "adb root failed"):
             self.adb_root(("root", ValueError("adb root returned 1: error: unknown failure")))
+
+    def test_adb_unroot_retries_only_a_dropped_connection(self):
+        closed = ValueError("adb unroot returned 1: adb: unable to connect for unroot: closed\n")
+        # The restart can swallow the whole answer, and a repeat finds it already done.
+        self.adb_root(("unroot", closed), ("unroot", "adbd not running as root\n"), ("shell", "2000\n"), command="unroot")
+        self.adb_root(("unroot", ""), ("shell", "2000\n"), command="unroot")
+        self.adb_root(("unroot", "restarting adbd as non root\n"), ("shell", "0\n"),
+                      ("unroot", "adbd not running as root\n"), ("shell", "2000\n"), command="unroot")
+        with self.assertRaisesRegex(ValueError, "did not succeed in 5 attempts"):
+            self.adb_root(*[("unroot", closed)] * 5, command="unroot")
+        with self.assertRaisesRegex(ValueError, "adb unroot failed"):
+            self.adb_root(("unroot", ValueError("adb unroot returned 1: error: unknown failure")), command="unroot")
 
     def test_row_parser_separates_named_entries(self):
         self.assertEqual(rows('{"first", DoBadTrampoline, nullptr},\n'

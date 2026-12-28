@@ -23,6 +23,32 @@ CRASH_PATTERNS = [
 ]
 
 
+def restart_adbd(adb, command, record, attempts=5, pause=time.sleep):
+    """Restart adbd with "root" or "unroot". The restart it asks for, or the one
+    just after boot, can cut the connection before the answer arrives. Repeating
+    the request has no other effect, so a dropped connection is retried a few
+    times; a refusal or any other error is not."""
+    wanted = {"root": "0", "unroot": "2000"}[command]
+    for attempt in range(1, attempts + 1):
+        dropped = False
+        try:
+            reply = adb(command).strip()
+            adb("wait-for-device", timeout=240)
+            uid = adb("shell", "id", "-u").strip()
+            outcome = f"{reply}; uid {uid}"
+        except ValueError as error:
+            uid, outcome = None, str(error).strip()
+            dropped = re.search(r": closed$|device offline$|device '[^']*' not found$", outcome) is not None
+        record(f"attempt {attempt}: {outcome}\n")
+        if uid == wanted:
+            return
+        if "cannot run as root" in outcome or (uid is None and not dropped):
+            raise ValueError(f"adb {command} failed: {outcome}")
+        if attempt < attempts:
+            pause(2)
+    raise ValueError(f"adb {command} did not succeed in {attempts} attempts: {outcome}")
+
+
 def feature_lines(text):
     """Use final gfxstream values, not the initial INI or CLI override alone."""
     lines = text.splitlines()

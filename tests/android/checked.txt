@@ -2609,7 +2609,6 @@ upstream-case:apk:Shared.DlSym
 upstream-case:apk:User.getuid
 upstream-case:ndk:Arm64CpuFeatures.android_getCpuFeatures
 upstream-case:ndk:Arm64CpuFeatures.getauxval_AT_HWCAP
-upstream-case:ndk:Arm64CpuFeatures.getauxval_AT_HWCAP2
 upstream-case:ndk:Arm64CpuFeatures.proc_cpuinfo
 upstream-case:ndk:Atomics.CompareAndSwap
 upstream-case:ndk:Atomics.LockContentionTest

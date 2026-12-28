@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess as sp
 import xml.etree.ElementTree as ET
+from platform_health import restart_adbd
 from . import resolve
 from .inventory import case_key
 
@@ -175,10 +176,8 @@ def run(root, out, suite, adb, stable_service, diagnostics):
     else:
         # The installed bridge belongs to this disposable SDK AVD; run the
         # actual dynamic ARM64 ELF as the ordinary shell, not as root.
-        adb("unroot", log="upstream-unroot.txt")
-        adb("wait-for-device", timeout=240)
-        if adb("shell", "id", "-u").strip() != "2000":
-            raise ValueError("NDK program test must use the ordinary SDK shell")
+        with (out / "upstream-unroot.txt").open("a", encoding="utf-8") as record:
+            restart_adbd(adb, "unroot", record.write)
         adb("shell", "mkdir", REMOTE)
         adb("push", root / "ndk_program_tests", REMOTE + "/ndk_program_tests")
         adb("shell", "chmod", "755", REMOTE + "/ndk_program_tests")
@@ -231,10 +230,8 @@ def run(root, out, suite, adb, stable_service, diagnostics):
 
 def run_resolve(root, out, adb, stable_platform):
     _, hashes = checked_artifacts(root, "resolve")
-    adb("unroot", log="resolve-unroot.txt")
-    adb("wait-for-device", timeout=240)
-    if adb("shell", "id", "-u").strip() != "2000":
-        raise ValueError("Resolve probe must run as ordinary shell")
+    with (out / "resolve-unroot.txt").open("a", encoding="utf-8") as record:
+        restart_adbd(adb, "unroot", record.write)
     before = stable_platform()
     adb("shell", "mkdir", REMOTE)
     adb("push", root / "resolve-probe", REMOTE + "/resolve-probe")
