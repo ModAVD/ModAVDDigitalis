@@ -93,7 +93,12 @@ def seeds(word,seed,stack,weekly=False):
         value=1<<(bits-1) if sub else (1<<(bits-1))-1
         explicit.append({f"X{rn}":value,f"X{rm}":0,"NZCV":0 if sub else 1<<29})
     if f.name=="shift-reg" and rm!=31:
-        explicit.extend({f"X{rm}":shift} for shift in (0,1,31,32,63,64,127))
+        # Both 32-bit halves differ and both sign bits are set in the first
+        # value, clear in the second: a wrong shift amount changes the result.
+        values=(0x8edcba9892345671,0x7123456735792468) if rn not in (rm,31) else (None,)
+        for value in values:
+            for shift in (0,1,31,32,33,63,64,127):
+                explicit.append({f"X{rm}":shift} if value is None else {f"X{rn}":value,f"X{rm}":shift})
     rng=random.Random(seed)
     blobs=[]
     fixed_count=len(combos)+len(explicit)

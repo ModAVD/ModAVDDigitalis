@@ -93,6 +93,10 @@ def main():
                 if case.startswith("threads-") and mode=="native" and status=="unavailable-native-LSE":continue
                 errors.append(f"{category}/{mode}/{case}: missing valid independent value ({status})")
     Path("memory-scenarios.tsv").write_text("\n".join(aux_rows)+"\n")
+    for key,mode,case in check.load_known():
+        entry=by_key.get(key,{}).get(mode)
+        if entry is None or not 0<=case<entry["case_count"]:
+            errors.append(f"known failure is no longer tested: {key}/{mode}/{case}")
     lines=["# ARM64 comparisons","## Known wrong results"]
     listed=[s for s in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines() if s and not s.startswith("#")]
     lines.extend(["- "+s for s in listed] or ["None."])
