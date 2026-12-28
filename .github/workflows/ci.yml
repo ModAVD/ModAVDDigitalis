@@ -18,6 +18,7 @@ on:
         type: boolean
         default: false
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
@@ -54,7 +55,7 @@ jobs:
         id: changed
         shell: bash
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           EVENT: ${{ github.event_name }}
           REQUEST_STRESS: ${{ inputs.signal_stress }}
         run: |
@@ -184,7 +185,7 @@ jobs:
         with: {name: arm64-host-runner, path: artifacts}
       - name: Make batched probes and obtain native records
         env:
-          BEFORE: ${{ github.event.before }}
+          BEFORE: ${{ github.event.merge_group.base_sha || github.event.before }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           EVENT: ${{ github.event_name }}
           REQUESTED_SEED: ${{ inputs.insn_seed }}
@@ -207,7 +208,7 @@ jobs:
             test "$(git rev-parse --verify 'HEAD^2')" = "$PR_HEAD"
             BASE=$(git rev-parse --verify 'HEAD^1')
           fi
-          if [[ "$EVENT" = pull_request || "$EVENT" = push ]]; then
+          if [[ "$EVENT" = pull_request || "$EVENT" = merge_group || "$EVENT" = push ]]; then
             [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] || exit 2
             echo "Baseline commit: $BASE"
             git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
@@ -465,7 +466,7 @@ jobs:
         image: ${{ fromJSON(github.event_name == 'schedule' && '["fixed","latest"]' || '["fixed"]') }}
     env:
       ANDROID_IMAGE_MODE: ${{ matrix.image }}
-      EVENT_BEFORE: ${{ github.event.before }}
+      EVENT_BEFORE: ${{ github.event.merge_group.base_sha || github.event.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -490,7 +491,7 @@ jobs:
           base=""
           case "$GITHUB_EVENT_NAME" in
             pull_request) git rev-parse --verify HEAD^2 >/dev/null; base=$(git rev-parse HEAD^1) ;;
-            push) base="$EVENT_BEFORE" ;;
+            merge_group|push) base="$EVENT_BEFORE" ;;
           esac
           printf '%s' "$base" >"$out/base.txt"
           set +e
@@ -847,7 +848,7 @@ jobs:
       - name: Check that every syscall and program feature is accounted for
         env:
           EVENT: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
+          BEFORE: ${{ github.event.merge_group.base_sha || github.event.before }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
@@ -858,7 +859,7 @@ jobs:
             pull_request)
               test "$(git rev-parse --verify 'HEAD^2')" = "$PR_HEAD"
               BASE=$(git rev-parse --verify 'HEAD^1') ;;
-            push) BASE=$BEFORE ;;
+            merge_group|push) BASE=$BEFORE ;;
             *) BASE=$(git rev-parse --verify 'origin/main^{commit}') ;;
           esac
           echo "Baseline commit: $BASE"
@@ -982,3 +983,21 @@ jobs:
             missing-category-coverage.md
             missing-category.log
           if-no-files-found: warn
+
+  # The only check the merge queue requires. Matrix job names change with the
+  # test lists, and most jobs are skipped when nothing in the component changed.
+  all-checks:
+    needs: [scripts, insn-protocol, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-smoke, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Fail if any job failed or was cancelled
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq -e 'all(.[]; .result == "success" or .result == "skipped")
+            and .scripts.result == "success"
+            and (.scripts.outputs.build == "false" or .component.result == "success")' <<< "$RESULTS"
