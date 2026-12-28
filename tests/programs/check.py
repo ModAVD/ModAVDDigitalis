@@ -22,6 +22,8 @@ import time
 MODES = ("interpret-only", "lite-translate-or-interpret", "two-gear")
 HERE = Path(__file__).resolve().parent
 LOCK_START = 0x100000005
+REQUEUE_GROUPS = ("futex-requeue", "futex-cmp-requeue")
+QUEUE_GROUPS = REQUEUE_GROUPS + ("futex-wake-op-queued",)
 
 
 def digest(path):
@@ -740,6 +742,103 @@ def heavy_run(cmd, cwd, out, err, site, timeout):
     return proc.returncode, execution_error, proof, timeout_receipt
 
 
+def queue_limit(group):
+    return 3 if group in REQUEUE_GROUPS else 1
+
+
+def queue_rows(group, attempt):
+    rows = attempt["records"]
+    if not isinstance(rows, list) or any(
+            not isinstance(row, list) or len(row) != 5 or
+            any(type(value) is not int for value in row) for row in rows):
+        raise ValueError("invalid queue attempt raw records")
+    values = {(group, *row[:4]): row[4] for row in rows}
+    if len(values) != len(rows):
+        raise ValueError("duplicate queue attempt raw records")
+    return values
+
+
+def queue_attempt_status(group, g, records, attempt):
+    """Only the exact reviewed requeue transition may start another probe."""
+    try:
+        values = queue_rows(group, attempt)
+        if (attempt["returncode"] != exit_value(g) or
+                attempt["execution_error"] is not None or attempt["parse_errors"] != [] or
+                type(attempt["pid"]) is not int or attempt["pid"] <= 0 or
+                set(values) != set(g["rows"])):
+            return "invalid"
+        # The three operation returns are actual raw values. In particular,
+        # no requeue retry for a zero return, a timeout, a missing worker or
+        # any unexpected state/value elsewhere in the attempt.
+        triplet = tuple(values[(group, 98, case, 0, 0)] for case in (46, 47, 48))
+        retry = group in REQUEUE_GROUPS and triplet == (1, 1, 0)
+        if group in REQUEUE_GROUPS and not retry and triplet != (1, 0, 1):
+            return "invalid"
+        for key in g["rows"]:
+            wanted = resolve_expected(records[key]["expected"], None, None, "actual",
+                                      values, group)
+            if retry and key in ((group, 98, 47, 0, 0), (group, 98, 48, 0, 0)):
+                continue
+            if not matches(values[key], wanted):
+                return "invalid"
+        return "retry" if retry else "clean"
+    except (KeyError, TypeError, ValueError):
+        return "invalid"
+
+
+def queue_history_errors(group, g, records, history, count, selected, rc, pid):
+    """Validate all prior attempts and the unmodified final selected receipt."""
+    if (not isinstance(history, list) or type(count) is not int or
+            count != len(history) or not 1 <= count <= queue_limit(group)):
+        return ["missing or invalid bounded queue attempt count"]
+    if any(not isinstance(attempt, dict) or type(attempt.get("attempt")) is not int or
+           attempt["attempt"] != number for number, attempt in enumerate(history, 1)):
+        return ["invalid queue attempt numbering"]
+    statuses = [queue_attempt_status(group, g, records, attempt) for attempt in history]
+    errors = []
+    if any(status != "retry" for status in statuses[:-1]):
+        errors.append("retried a queue attempt other than the exact permitted requeue transition")
+    if statuses[-1] != "clean":
+        errors.append("no clean final queue attempt")
+    try:
+        final = history[-1]
+        if (queue_rows(group, final) != selected or
+                final["returncode"] != rc or final["pid"] != pid):
+            errors.append("final queue attempt differs from scored receipt")
+    except (KeyError, TypeError, ValueError):
+        errors.append("invalid final queue attempt")
+    return errors
+
+
+def run_queue_attempts(args, group, g, records, cmd, work, entry):
+    # A complete fresh probe starts a new worker and own words every time.
+    # No retries for WAKE_OP or unrelated failures. Retain every raw file and
+    # every observed value even when an allowed transient precedes a pass.
+    history = []
+    entry["queue_attempts"] = history
+    for attempt in range(1, queue_limit(group) + 1):
+        output = args.output / f"{group}-attempt-{attempt}.bin"
+        diagnostic = args.output / f"{group}-attempt-{attempt}.err"
+        with output.open("wb") as out, diagnostic.open("wb") as err:
+            rc, error, state = ordinary_run(cmd, work, out, err, args.timeout, entry["oracle"])
+        entry.update(returncode=rc, execution_error=error, timeout_state=state)
+        raw, parse_errors = transcript(output)
+        receipt = {"attempt": attempt, "pid": entry["oracle"]["values"].get("pid"),
+                   "returncode": rc, "execution_error": error, "parse_errors": parse_errors,
+                   "records": [[*key, value] for key, value in sorted(raw.items())]}
+        history.append(receipt)
+        entry["queue_attempt_count"] = len(history)
+        # Keep the scored transcript exactly equal to the last actual run.
+        (args.output / f"{group}.bin").write_bytes(output.read_bytes())
+        (args.output / f"{group}.err").write_bytes(diagnostic.read_bytes())
+        status = queue_attempt_status(group, g, records, receipt)
+        print(f"{args.mode} {group}: attempt {attempt}/{queue_limit(group)} "
+              f"{status}; {json.dumps(receipt, sort_keys=True)}", flush=True)
+        if status != "retry":
+            break
+    # Do not synthesize a passing exit or observations if all three had the
+    # allowed transient. collect/compare/summary all require a clean last probe.
+
 def run_groups(args):
     records, _, _, groups, _, heavy_groups = expected_spec(args.spec, args.inventory)
     groups = select_groups(groups, args.category)
@@ -800,14 +899,17 @@ def run_groups(args):
                 if g["litmus_kernels"]:
                     entry["oracle"].update({"litmus-warm-mode": args.mode,
                                             "litmus-kernels": g["litmus_kernels"]})
-                with (args.output / f"{group}.bin").open("wb") as out, \
-                     (args.output / f"{group}.err").open("wb") as err:
-                    if args.mode == "two-gear" and group in heavy_groups:
-                        rc, error, proof, state = heavy_run(cmd, work, out, err, site, args.timeout)
-                        entry.update(returncode=rc, execution_error=error, heavy=proof, timeout_state=state)
-                    else:
-                        rc, error, state = ordinary_run(cmd, work, out, err, args.timeout, entry["oracle"])
-                        entry.update(returncode=rc, execution_error=error, timeout_state=state)
+                if group in QUEUE_GROUPS:
+                    run_queue_attempts(args, group, g, records, cmd, work, entry)
+                else:
+                    with (args.output / f"{group}.bin").open("wb") as out, \
+                         (args.output / f"{group}.err").open("wb") as err:
+                        if args.mode == "two-gear" and group in heavy_groups:
+                            rc, error, proof, state = heavy_run(cmd, work, out, err, site, args.timeout)
+                            entry.update(returncode=rc, execution_error=error, heavy=proof, timeout_state=state)
+                        else:
+                            rc, error, state = ordinary_run(cmd, work, out, err, args.timeout, entry["oracle"])
+                            entry.update(returncode=rc, execution_error=error, timeout_state=state)
                 if group == "allowed-cpu":
                     pin = second_cpu(entry["oracle"])
                     if pin is None:
@@ -902,6 +1004,27 @@ def collect(directory, groups):
         except (OSError, ValueError) as e:
             vals = {}; errors.append(f"missing/invalid transcript: {e}")
         if vals.keys() - set(g["rows"]): errors.append(f"unexpected records {sorted(vals.keys()-set(g['rows']))}")
+        if name in QUEUE_GROUPS:
+            # Compare the recorded history with the actual retained binary files,
+            # not a selected or rewritten subset of their observed words.
+            try:
+                history = entry["queue_attempts"]
+                if not isinstance(history, list) or not 1 <= len(history) <= queue_limit(name):
+                    raise ValueError("invalid queue attempt history")
+                expected_files = {f"{name}-attempt-{number}.{suffix}"
+                                  for number in range(1, len(history) + 1)
+                                  for suffix in ("bin", "err")}
+                observed_files = {path.name for path in directory.glob(f"{name}-attempt-*")}
+                if observed_files != expected_files:
+                    raise ValueError("queue attempt file count differs from receipt")
+                for number, attempt in enumerate(history, 1):
+                    raw, parse_errors = transcript(directory / f"{name}-attempt-{number}.bin")
+                    if (attempt["attempt"] != number or
+                            queue_rows(name, attempt) != {(name, *key): v for key, v in raw.items()} or
+                            attempt["parse_errors"] != parse_errors):
+                        raise ValueError(f"queue attempt {number} differs from raw records")
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                errors.append(f"invalid queue attempt evidence: {error}")
         saved_x0 = None
         if name == "signal-registers-all":
             # Keep the actual unmodified register and getpid return in the
@@ -1007,6 +1130,12 @@ def compare(args):
         nrc, arc = ne.get("returncode"), ae.get("returncode")
         if args.mutate_exit == name: arc = (exit_value(g) + 1) & 255
         nerrors, aerrors = list(n["errors"]), list(a["errors"])
+        if name in QUEUE_GROUPS:
+            for case, entry, diagnostics in ((n, ne, nerrors), (a, ae, aerrors)):
+                diagnostics.extend(queue_history_errors(
+                    name, g, records, entry.get("queue_attempts"), entry.get("queue_attempt_count"),
+                    case["values"], entry.get("returncode"),
+                    (entry.get("oracle") or {}).get("values", {}).get("pid")))
         nsecondary = asecondary = None
         if name == "allowed-cpu":
             nsecondary = secondary_cpu_receipt(ne, args.native) if ne.get("oracle") else {}
@@ -1101,6 +1230,10 @@ def compare(args):
                                "core_pattern": ae.get("core_pattern"), "timeout_state": ae.get("timeout_state"),
                                "native_kernel": ne.get("kernel"), "actual_kernel": ae.get("kernel"),
                                "native_oracle": ne.get("oracle"), "actual_oracle": ae.get("oracle")}
+        if name in QUEUE_GROUPS:
+            for side, entry in (("native", ne), ("actual", ae)):
+                group_reports[name][side + "_queue_attempts"] = entry.get("queue_attempts")
+                group_reports[name][side + "_queue_attempt_count"] = entry.get("queue_attempt_count")
         if name == "allowed-cpu":
             group_reports[name].update(native_secondary_cpu=nsecondary, actual_secondary_cpu=asecondary)
         if name == "signal-registers-all":
@@ -1129,6 +1262,8 @@ def valid_observation(row, reference, mode, known, seen=None, group_report=None,
     # Reconstruct each criterion against its same-side raw values and oracle.
     if seen is not None and group_report is not None:
         group = reference["group"]
+        if group in QUEUE_GROUPS and group_report.get("queue_proof_valid") is not True:
+            return "failed"
         if group in ("signal-interrupt", "signal-restart-read") and (
                 not has_blocked_read_proof(group_report.get("native_oracle")) or
                 not has_blocked_read_proof(group_report.get("actual_oracle"))):
@@ -1509,6 +1644,58 @@ def summarize(args):
                    {k: row.get("actual") for k, row in rows.items()})
             for name, rows in by_group.items()
         }
+    # Summary-level negative control: a report can still contain the original
+    # passing scored words, so require a genuinely clean final attempt too.
+    # This changes only an in-memory copy of the receipt, never the artifact.
+    if args.simulate_exhausted_requeue:
+        name = "futex-cmp-requeue"
+        case = reports["interpret-only"]["groups"][name]
+        original = case["actual_queue_attempts"][-1]
+        synthetic = []
+        for number in range(1, 4):
+            altered = dict(original, attempt=number,
+                           records=[list(row) for row in original["records"]])
+            for row in altered["records"]:
+                if tuple(row[:4]) == (98, 47, 0, 0):
+                    row[4] = 1
+                elif tuple(row[:4]) == (98, 48, 0, 0):
+                    row[4] = 0
+            synthetic.append(altered)
+        case["actual_queue_attempts"] = synthetic
+        case["actual_queue_attempt_count"] = 3
+
+    queue_lines = []
+    for mode, report in reports.items():
+        for name in QUEUE_GROUPS:
+            case = report["groups"].get(name)
+            if case is None:
+                continue  # The missing-case gate already rejects this.
+            valid = True
+            sides = values_by_group.get(mode, {}).get(name, ({}, {}))
+            for side, selected in zip(("native", "actual"), sides):
+                history = case.get(side + "_queue_attempts")
+                count = case.get(side + "_queue_attempt_count")
+                problems = queue_history_errors(
+                    name, groups[name], records, history, count, selected,
+                    case.get(side + "_exit"),
+                    (case.get(side + "_oracle") or {}).get("values", {}).get("pid"))
+                if problems:
+                    valid = False
+                    case.setdefault(side + "_errors", []).extend(problems)
+                    failures.extend(f"{mode}/{name}/{side}: {problem}" for problem in problems)
+                if isinstance(history, list):
+                    for attempt in history:
+                        try:
+                            values = queue_rows(name, attempt)
+                            triplet = tuple(values.get((name, 98, n, 0, 0)) for n in (46, 47, 48))
+                            queue_lines.append(
+                                f"- {mode}/{name}/{side}: attempt {attempt['attempt']}/{count}, "
+                                f"PID={attempt['pid']}, sleeping={values.get((name, 98, 55, 0, 0))}, "
+                                f"(46,47,48)={triplet}, "
+                                f"{queue_attempt_status(name, groups[name], records, attempt)}")
+                        except (KeyError, TypeError, ValueError):
+                            queue_lines.append(f"- {mode}/{name}/{side}: invalid raw attempt")
+            case["queue_proof_valid"] = valid
     feature_names = read_names(args.features)
     items = {name: [] for names in catalog.values() for name in names}
     items.update({name: [] for name in feature_names})
@@ -1671,6 +1858,7 @@ def summarize(args):
                      f"{states.count('known wrong')} exact known wrong (not passes), "
                      f"{states.count('failed')} unexpected wrong, {states.count('not run')} missing values; "
                      f"{len(records)} scheduled observations plus {len(groups)} independent named-case exits.")
+    lines += ["", "## Queued futex observations (all attempts, final clean required)"] + queue_lines
     lines += ["", "## Independently pinned getcpu observations"] + cpu_lines
     lines += ["", "## Saved x0 in ordinary self-signal receipts"] + saved_x0_lines
     lines += ["", "## Warmed litmus exact installed-heavy access spans"] + warmed_lines
@@ -1766,6 +1954,7 @@ def main():
     p.add_argument("--previous", type=Path); p.add_argument("--previous-features", type=Path)
     p.add_argument("--previous-catalog", type=Path); p.add_argument("--simulate-missing-group")
     p.add_argument("--simulate-missing-shard")
+    p.add_argument("--simulate-exhausted-requeue", action="store_true")
     p.add_argument("--previous-expectations", type=Path)
     p.add_argument("--observation-changes", type=Path)
     p.add_argument("--previous-changes", type=Path)

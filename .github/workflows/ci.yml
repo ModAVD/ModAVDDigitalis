@@ -1284,6 +1284,16 @@ jobs:
           grep -F '| syscall/fstat/field-dev | value checked | not run |' partial-coverage.md
           grep -Fx '| syscall/openat/descriptor-allocated | value checked | value checked | value checked | value checked |' partial-coverage.md
           echo "Negative control: missing fstat failed the gate and retained other observed results."
+      - name: Prove three transient requeue attempts cannot pass the coverage gate
+        run: |
+          set -euo pipefail
+          failure=0
+          python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
+            artifacts/programs-inventory.json tests/programs/features.txt \
+            tests/programs/not-yet-tested.txt reports exhausted-requeue-coverage.md \
+            --simulate-exhausted-requeue > exhausted-requeue.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F 'interpret-only/futex-cmp-requeue/actual: no clean final queue attempt' exhausted-requeue-coverage.md
       - name: Prove a missing category shard fails while retaining other categories
         run: |
           set -euo pipefail
@@ -1305,6 +1315,8 @@ jobs:
             partial-coverage.log
             missing-feature-coverage.md
             missing-feature.log
+            exhausted-requeue-coverage.md
+            exhausted-requeue.log
             retracted-coverage.md
             retracted-coverage.log
             moved-observation.log

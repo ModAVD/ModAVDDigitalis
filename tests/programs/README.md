@@ -565,3 +565,31 @@ features; 32 previously pending ordinary subitems have actual fixture
 criteria. These are scheduled until the independent hosted run completes.
 Later thread/process flag variants, signal cases, ordinary installed-code
 rewrite, remaining futex and file/mapping cases are expressly not counted.
+
+
+### Queued futex fixture: wait for the real waiter and bound the retry
+
+The native reference and every translated mode use the same test. REQUEUE,
+CMP_REQUEUE and WAKE_OP first require the owned worker to be sleeping
+(state S, recorded as raw value 83). The queue operation is then issued
+once, with its original exact values unchanged. The Linux futex wait path
+can retry internally after a spurious wake, restoring the original
+wait address; see [Linux waitwake.c, __futex_wait](https://github.com/torvalds/linux/blob/master/kernel/futex/waitwake.c).
+This is a possible explanation for the native CMP_REQUEUE result in
+[CI 52399132814](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52399132814),
+not a demonstrated kernel defect or translation failure.
+
+Only REQUEUE/CMP_REQUEUE, only an otherwise complete successful probe with
+the exact operation/source-wake/destination-wake triple (1,1,0), can start
+a fresh probe with fresh owned worker/words. At most three attempts in
+total; the final attempt must yield (1,0,1), and all other per-attempt
+observations and exit status must satisfy their exact original criteria.
+No retries for WAKE_OP, zero moved, wrong wait result, other wrong values,
+missing records or an abnormal exit. The numbered binary and stderr files,
+raw observations and attempt count are retained. The final scored binary
+is an unmodified copy of the last attempt. Both comparison and aggregation
+verify history and the final values. A hosted summary negative control
+substitutes three transient receipts and requires a nonzero result with
+"no clean final queue attempt" even if the scored report originally passed.
+This adds three real sleep-state observations, not synthetic measured
+values or any change to the known-error list.
