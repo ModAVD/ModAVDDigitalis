@@ -479,3 +479,89 @@ remaining ordinary mapping, installed-translation rewrite, nested signal,
 and file-syscall program tests are left in the existing pending list for
 later batches. No product implementation or patch is changed.
 
+## Batch 5 actual outcome receipt
+
+Exact head 01f6d3f2 in [CI 52381805723](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52381805723) completed all-checks: 94 case exits, 7,321 observations per mode = 7,299 correct + 22 exact existing known wrong, zero unexpected and zero missing. The [coverage receipt](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52381805723/artifacts/18088672312) has 442 measured subitems, 422 correct across all modes, 20 measured wrong and 709 pending. All 22 new litmus groups actually completed 128 rounds each on each side, all 6,596 new observations correct in every mode. The table below lists outcomes in the test's permitted sets which were *not observed* in that exact finite sample, not a claim that every such outcome is architecturally possible. `01` denotes a complete raw pair (0,1); `01/10` denotes both IRIW reader pairs.
+
+| B5 case | native ARM | interpret-only | lite-translate-or-interpret | two-gear |
+|---|---|---|---|---|
+| litmus-corr-dmb | 01, 11 | 00 | none | none |
+| litmus-corr-ldar-stlr | 01 | 00 | none | none |
+| litmus-corr-ldxr-stxr | 00, 01 | 00 | none | none |
+| litmus-corr-lse | 00, 01 | 00 | none | none |
+| litmus-corr-plain | 11 | 00 | none | 01 |
+| litmus-iriw-dmb | 00/00, 00/10, 01/00, 01/01, 01/10, 10/00, 10/01, 11/01, 11/10 | 00/00, 00/01, 00/10, 01/00, 01/01, 01/10, 10/00, 10/01, 11/10 | 00/10, 01/00, 01/01, 10/00 | 00/01, 01/01, 10/00, 10/01 |
+| litmus-iriw-ldar-stlr | 00/00, 00/01, 01/00, 01/01, 01/10, 01/11, 10/00, 10/01, 10/11, 11/01 | 00/10, 00/11, 01/01, 10/11, 11/00, 11/01, 11/10 | 01/01, 10/00, 10/11 | 00/01, 01/01, 10/11, 11/10 |
+| litmus-iriw-ldxr-stxr | 00/00, 00/01, 00/10, 01/00, 01/01, 10/00, 10/01, 10/10, 10/11, 11/10 | 00/01, 00/10, 01/01, 10/00, 10/01, 10/10, 11/10 | 00/10, 01/00, 01/01, 01/10, 10/00, 10/10, 10/11, 11/00, 11/10 | 00/00, 00/01, 01/01, 10/00, 10/01, 10/10, 10/11 |
+| litmus-iriw-lse | 00/00, 00/01, 00/10, 01/00, 01/01, 01/10, 10/00, 10/10, 11/10 | 00/10, 01/00, 01/01, 10/00, 10/10, 10/11, 11/00, 11/01, 11/10 | 00/00, 00/10, 01/00, 01/01, 01/10, 10/00, 10/01, 10/10, 11/10 | 00/10, 01/01, 10/00, 10/10 |
+| litmus-iriw-plain | 00/00, 00/01, 00/10, 01/00, 01/01, 01/10, 10/00, 10/01, 10/10, 10/11, 11/01 | 00/00, 00/10, 01/00, 01/01, 01/10, 10/00, 10/10, 10/11, 11/00, 11/01, 11/10 | 00/10, 01/00, 01/01, 01/10, 10/10, 10/11, 11/00, 11/01, 11/10 | 01/01, 01/11, 10/10 |
+| litmus-lb-dmb | 01, 10 | 01, 10 | 10 | none |
+| litmus-lb-ldar-stlr | 10 | none | 10 | 10 |
+| litmus-lb-ldxr-stxr | 01, 10, 11 | 01, 10, 11 | 11 | 11 |
+| litmus-lb-lse | 01, 11 | 11 | 10, 11 | 11 |
+| litmus-lb-plain | 01, 10, 11 | 10, 11 | 11 | 11 |
+| litmus-mp-ldxr-stxr | 00, 10 | 00, 10, 11 | 10 | 10 |
+| litmus-mp-lse | 00, 10 | 00, 10 | 10 | 10 |
+| litmus-mp-plain | 11 | 10 | 10 | 10 |
+| litmus-sb-ldar-stlr | 10 | none | 10 | none |
+| litmus-sb-ldxr-stxr | 00, 01, 10 | 00, 01 | 00, 10 | 00 |
+| litmus-sb-lse | 00, 10 | 00, 10 | 00, 10 | 00 |
+| litmus-sb-plain | 11 | 00, 01 | none | 00 |
+
+For relaxed SB in that run, (0,0) was observed 35 native, 0 interpret-only, 27 lite and 0 two-gear times out of 128. Interpret-only and two-gear therefore had low finite-sample sensitivity in that control. Lack of a weak outcome in a permitted set is not evidence of stronger ordering or a fault. The full actual distributions and per-round values remain in the exact CI receipt.
+
+## Batch 6: independently warmed access kernels
+
+This next set adds eight warmed ordered SB/MP/LB/IRIW variants (DMB and LDAR/STLR) and one warmed plain SB sensitivity control. The original B5 x/y/results/epoch and the new B6 layout use separate 128-byte alignment (distinct 64- or 128-byte cache lines), independently checked from the probe's own ELF symbols. New B6 per-worker result slots also have 128-byte strides.
+
+The scored branch-free memory access sequences have separate ELF begin/end-of-memory-operations symbols. Each raw worker actually executes its own selected kernel 32,768 times on ordinary private scratch words, reporting the real warm-call count, full return sum and final words. The same function pointer and same immutable instruction bytes are invoked for scoring on the shared owned probe words. Only after every worker's warmup finishes does the guest publish its marker and wait for a host score-release byte. In two-gear, the hosted harness must read a fresh regular profiling map from its own Popen process, proving that a single installed heavy region covers *every* instruction in each required memory-operation span (including DMB, LDAR/STLR); IRIW and MP require both writer and reader kernels. Process identity, layout and exact kernel requirements are revalidated in the comparator and aggregate. Only then is scoring released. Native ARM, lite and interpret warm the same kernels and use the same release handshake, but never claim installed-heavy evidence. Missing any required span fails, and the negative control removes one line from a copy of each actual two-gear receipt to verify this. The earlier SVC-region requirements and all existing observations remain intact.
+
+Non-SB ordered cases score 128 rounds; ordered SB 512 and plain SB 2,048. A fixed small alternating pre-access delay in the SB workers varies relative starts before each kernel, equally across modes; it is bounded independently of observed outcomes. Score records preserve all raw read pairs, high halves for single-word returns, writer returns where applicable, final words, actual worker identities/readiness/termination and the warmup receipts. Full raw values and every round's finite distribution are gated. No equality of legitimate outcome frequencies is required. The exact CI coverage artifact labels each mode with zero observed (0,0) in the plain SB control as low finite-sample sensitivity. It remains a sample, not a proof of barriers, architecture correctness or statistical equivalence. No product implementation, source-layout assumption or protected-address behavior is modified or investigated.
+
+### Ordinary owned process and signal cases
+
+The fork-style raw clone uses SIGCHLD with the original stack and no shared
+VM, namespace, or privilege flags. The parent and its actual child record
+both raw clone returns, original/current stack positions, process identity,
+actual child gettid and getppid, private-word values before/after the child
+write, and wait4's actual returned child ID and termination status. The
+child exits 42 and the parent retains its original private word. This is
+basic clone/fork semantics, not all clone flags, libc fork or every wait4
+operation. The latter remains on the appropriate pending list.
+
+The hosted fixture copies only the exact current compiled guest ELF into
+its case directory. Ordinary self-exec uses the actual initial argc, argv0
+length/leading bytes/equality, selector length/bytes, same process PID and
+an ordinary literal environment marker (or the null envp variant). Only the
+replacement image yields the specified exit 53. Invalid ELF format and an
+ordinary file without execute permission have their own actual errno gates.
+No external executable, LD injection, malformed pointer or protected
+resource is tested. Remaining process flags and environment variants stay
+pending.
+
+The extended ordinary self-signal cases test a high mask bit, nonzero mask
+replacement, old/new alias, null set/query forms, blocked-and-unblocked
+pending delivery and its actual saved mask. The alternate-stack case
+observes actual initial/cleared pointer/size, alias old state, query without
+output, both nested handlers' SP on the same owned alternate stack, actual
+SS_ONSTACK flags, entry/resume order and saved/restored signal masks. The
+signal frame is observed and never modified by these cases. A separate
+SA_RESTART case uses the existing independently attested real blocked pipe
+read before sending SIGUSR1 to the actual spawned child; the handler writes
+one byte to its own pipe and the original read must return that byte with
+count one. The prior EINTR case and its criteria remain untouched.
+
+The literal real-time queue uses only the independently verified self PID
+and TID, blocks one ordinary real-time signal, queues two tgkill deliveries
+and three legitimate own rt_tgsigqueueinfo payloads, and unblocks. All five
+actual deliveries, codes, sender identities, attached FIFO values, and
+pending-mask/count transitions have explicit criteria. The queue marker is a
+new program feature, not a claim that every rt_tgsigqueueinfo/rt_sigpending
+path is covered. No other process or signal policy is manipulated.
+
+These portions schedule 18 new named cases (nine warmed litmus, five
+process, four signal), with 12,376 explicit new values and 10 new compound
+features; 32 previously pending ordinary subitems have actual fixture
+criteria. These are scheduled until the independent hosted run completes.
+Later thread/process flag variants, signal cases, ordinary installed-code
+rewrite, remaining futex and file/mapping cases are expressly not counted.
