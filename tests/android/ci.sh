@@ -19,17 +19,15 @@ case "$ANDROID_IMAGE_MODE" in
 esac
 test -n "$image"
 sdkmanager --install platform-tools emulator "$image"
-image_path="${image//;/\/}"
-revision() {
-  sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' "$1/source.properties" | tr -d '\r'
-}
-export ANDROID_TEST_IMAGE="$image"
-export ANDROID_TEST_IMAGE_REVISION="$(revision "$ANDROID_HOME/$image_path")"
-export ANDROID_TEST_EMULATOR_REVISION="$(revision "$ANDROID_HOME/emulator")"
-test -n "$ANDROID_TEST_IMAGE_REVISION"
-test -n "$ANDROID_TEST_EMULATOR_REVISION"
-printf '%s\t%s\t%s\n' "$image" "$ANDROID_TEST_IMAGE_REVISION" \
-  "$ANDROID_TEST_EMULATOR_REVISION" | tee "$out/sdk-revisions.tsv"
+sudo apt-get update -qq
+sudo apt-get install -y --no-install-recommends libpulse0
+# The installed localPackage revision is the authority. Catalog and
+# source.properties are retained for diagnosing a stale SDK cache.
+sdkmanager --list_installed >"$out/sdk-installed.txt"
+python3 -I tests/android/sdk_receipt.py --sdk "$ANDROID_HOME" --image "$image" \
+  --installed "$out/sdk-installed.txt" --catalog "$out/sdk-list.txt" | tee "$out/sdk-metadata.json"
+export ANDROID_TEST_SDK_JSON="$(cat "$out/sdk-metadata.json")"
+
 # sdkmanager/avdmanager and the native emulator can pick different user-home
 # defaults on runner images. Use one explicit directory for both sides, and
 # verify the registered AVD is visible *before* waiting for ADB.
@@ -48,13 +46,33 @@ sed -i '/^disk\.dataPartition\.size[[:space:]]*=/d' "$ini"
 printf '\ndisk.dataPartition.size=6G\n' >> "$ini"
 emulator -list-avds | grep -Fx digitalis-ci
 emulator -accel-check
-emulator @digitalis-ci -port 5560 -wipe-data -no-metrics -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect \
-  -accel on -cores 2 -memory 2048 >"$out/emulator.log" 2>&1 &
+extra=()
+# REVISE-c3: stock API 37 needs the DMA extension. In the exact SDK probe,
+# both flags enabled produced a stable platform in both rendering modes.
+# Use the supported software renderer and tested 4 GiB on both shards.
+memory=4096
+gpu=software
+if [[ "$ANDROID_SHARD" == app ]]; then
+  cp "$RUNNER_TEMP/android-apk/"{probe.apk,app-elf.txt,apk-badging.txt} "$out/"
+  extra=(-writable-system)
+fi
+export ANDROID_TEST_GPU_MODE="$gpu"
+printf "%s\n" "$gpu" >"$out/gpu-mode.txt"
+emulator @digitalis-ci "${extra[@]}" -port 5560 -wipe-data -no-metrics -no-window -no-snapshot -no-boot-anim -no-audio -gpu "$gpu" \
+  -feature GLDirectMem,HasSharedSlotsHostMemoryAllocator -verbose -accel on -cores 2 -memory "$memory" >"$out/emulator.log" 2>&1 &
 emu=$!
 trap 'adb -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true; kill "$emu" 2>/dev/null || true' EXIT
 timeout 240 adb -s "$ANDROID_SERIAL" wait-for-device
 timeout 360 bash -c 'until [[ "$(adb -s "$ANDROID_SERIAL" shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 2; done'
 adb -s "$ANDROID_SERIAL" shell df -k /data | tee "$out/guest-disk.txt"
+zips=("$RUNNER_TEMP"/component/modavd-digitalis-*.zip)
+[[ ${#zips[@]} = 1 && -f "${zips[0]}" ]]
+if [[ "$ANDROID_SHARD" == app ]]; then
+  python3 -I tests/android/app_check.py --component "${zips[0]}" --apk "$out/probe.apk" \
+    --report "$out/receipt.json"
+  exit
+fi
+[[ "$ANDROID_SHARD" == boot ]]
 # The explicit program runner is x86_64 and loads the same-run component.
 # No change to a boot image, native bridge property or global app defaults.
 clang --target=aarch64-linux-android -fuse-ld=lld -nostdlib -static -Wl,-e,_start \
@@ -63,8 +81,6 @@ readelf -h "$out/probe" | tee "$out/guest-elf.txt"
 grep -q 'Machine:.*AArch64' "$out/guest-elf.txt"
 readelf -l "$out/probe" >"$out/guest-phdrs.txt"
 if grep -q INTERP "$out/guest-phdrs.txt"; then echo 'Probe must be static' >&2; exit 1; fi
-zips=("$RUNNER_TEMP"/component/modavd-digitalis-*.zip)
-[[ ${#zips[@]} = 1 && -f "${zips[0]}" ]]
 seed="$GITHUB_RUN_ID"
 if [[ "${GITHUB_EVENT_NAME:-}" != schedule ]]; then seed=$((16#${GITHUB_SHA:0:8})); fi
 echo "image=$image seed=$seed"

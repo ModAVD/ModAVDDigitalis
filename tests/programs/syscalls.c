@@ -5,6 +5,9 @@
 #include <asm/signal.h>
 #include <linux/eventpoll.h>
 #include <linux/fcntl.h>
+#include <linux/futex.h>
+#include <linux/sched.h>
+#include <linux/time_types.h>
 #include <stdint.h>
 
 #if !defined(__aarch64__)
@@ -13,6 +16,7 @@
 
 #define SYS(n, a, b, c, d, e, f) call(__NR_##n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), (long)(f))
 #define REC(n, i, v) record(__NR_##n, (i), (v))
+#define REC_T(n, i, t, r, v) record_tagged(__NR_##n, (i), (t), (r), (v))
 #define MAGIC UINT64_C(0xbadc0ffee1eeab1e)
 #define EXIT_STATUS 37
 
@@ -33,8 +37,9 @@ static void warm_call(long nr, long a, long b, long c, long d, long e, long f) {
 struct result {
     uint32_t syscall_nr, case_nr;
     int64_t value;
+    uint32_t thread, round;
 };
-_Static_assert(sizeof(struct result) == 16, "binary result format");
+_Static_assert(sizeof(struct result) == 24, "binary result format");
 /* Real initialized writable load segment, verified by the buffer canaries. */
 static volatile uint64_t guard_seed = MAGIC;
 static __attribute__((noreturn)) void finish(int status) {
@@ -42,11 +47,16 @@ static __attribute__((noreturn)) void finish(int status) {
     __builtin_unreachable();
 }
 
-static void record(unsigned nr, unsigned id, int64_t value) {
-    /* Preserve preceding observations even if a later syscall traps. */
-    struct result row = {nr, id, value};
+static void record_tagged(unsigned nr, unsigned id, unsigned thread, unsigned round, int64_t value) {
+    /* Each raw observation is a single write immediately, even in a real
+     * concurrent worker or if a later operation terminates the process. */
+    struct result row = {nr, id, value, thread, round};
     if (SYS(write, 1, &row, sizeof(row), 0, 0, 0) != (long)sizeof(row))
         finish(111);
+}
+
+static void record(unsigned nr, unsigned id, int64_t value) {
+    record_tagged(nr, id, 0, 0, value);
 }
 
 static uint64_t little_value(const unsigned char *p, unsigned n) {
@@ -169,12 +179,126 @@ static void flag_case(unsigned id, const char *path, long flags) {
     if (fd >= 0) close_fd(fd);
 }
 
+/* B2 cases are names, not syscall-number switches. The legacy selectors remain
+ * valid for the already-reviewed 184 observations. Only actual returned values
+ * and independently checked process exits appear in the coverage declarations. */
+extern long spawn_thread(long flags, void *stack, int *parent_tid, long tls, int *child_tid);
+static unsigned char worker_stack[64 * 1024] __attribute__((aligned(16)));
+static int parent_tid_word, child_tid_word, worker_ready, worker_release;
+
+static int same_string(const char *a, const char *b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+
+static void yield_guest(void) {
+    (void)SYS(sched_yield, 0, 0, 0, 0, 0, 0);
+}
+
+/* This runs on the distinct runtime-created thread, not a synthetic tag in
+ * the parent. Publish observations atomically via the shared output FD. */
+void b2_worker(void) {
+    REC_T(clone, 3, 1, 0, __atomic_load_n(&child_tid_word, __ATOMIC_ACQUIRE));
+    for (unsigned round = 0; round < 2; ++round) {
+        REC_T(getpid, 1, 1, round, SYS(getpid, 0, 0, 0, 0, 0, 0));
+        REC_T(gettid, 1, 1, round, SYS(gettid, 0, 0, 0, 0, 0, 0));
+    }
+    __atomic_store_n(&worker_ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&worker_release, __ATOMIC_ACQUIRE)) yield_guest();
+    /* The assembly trampoline exits this thread specifically. */
+}
+
+static void check_thread_lifecycle(void) {
+    parent_tid_word = -77;
+    child_tid_word = -88;
+    worker_ready = worker_release = 0;
+    REC(getpid, 1, SYS(getpid, 0, 0, 0, 0, 0, 0));
+    REC(gettid, 1, SYS(gettid, 0, 0, 0, 0, 0, 0));
+    const long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+                       CLONE_THREAD | CLONE_SYSVSEM | CLONE_PARENT_SETTID |
+                       CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    long tid = spawn_thread(flags, worker_stack + sizeof(worker_stack),
+                            &parent_tid_word, 0, &child_tid_word);
+    REC(clone, 1, tid);
+    REC(clone, 2, __atomic_load_n(&parent_tid_word, __ATOMIC_ACQUIRE));
+    if (tid <= 0) finish(124);
+    while (!__atomic_load_n(&worker_ready, __ATOMIC_ACQUIRE)) yield_guest();
+    REC(clone, 4, __atomic_load_n(&child_tid_word, __ATOMIC_ACQUIRE));
+    __atomic_store_n(&worker_release, 1, __ATOMIC_RELEASE);
+    /* A real kernel clear-child-tid wake can race with the first FUTEX_WAIT.
+     * Its independent oracle admits wake, EAGAIN or EINTR, not any other errno. */
+    long wait_result = SYS(futex, &child_tid_word, FUTEX_WAIT, tid, 0, 0, 0);
+    REC(futex, 1, wait_result);
+    int current;
+    while ((current = __atomic_load_n(&child_tid_word, __ATOMIC_ACQUIRE)) != 0) {
+        (void)SYS(futex, &child_tid_word, FUTEX_WAIT, current, 0, 0, 0);
+    }
+    REC(clone, 5, __atomic_load_n(&child_tid_word, __ATOMIC_ACQUIRE));
+    REC(exit, 1, __atomic_load_n(&child_tid_word, __ATOMIC_ACQUIRE));
+    finish(EXIT_STATUS);
+}
+
+static void named_case(const char *arg) {
+    if (same_string(arg, "identity-main")) {
+        REC(getpid, 1, SYS(getpid, 0, 0, 0, 0, 0, 0));
+        REC(gettid, 1, SYS(gettid, 0, 0, 0, 0, 0, 0));
+        REC(getppid, 1, SYS(getppid, 0, 0, 0, 0, 0, 0));
+        finish(EXIT_STATUS);
+    }
+    if (same_string(arg, "monotonic-clock")) {
+        for (unsigned round = 0; round < 2; ++round) {
+            struct __kernel_timespec ts = {-1, -1};
+            long rc = SYS(clock_gettime, 1 /* CLOCK_MONOTONIC */, &ts, 0, 0, 0, 0);
+            REC_T(clock_gettime, 1, 0, round, rc);
+            REC_T(clock_gettime, 2, 0, round, ts.tv_sec);
+            REC_T(clock_gettime, 3, 0, round, ts.tv_nsec);
+            REC_T(clock_gettime, 4, 0, round,
+                  (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec);
+        }
+        finish(EXIT_STATUS);
+    }
+    if (same_string(arg, "allowed-cpu")) {
+        unsigned cpu = UINT32_MAX;
+        REC(getcpu, 1, SYS(getcpu, &cpu, 0, 0, 0, 0, 0));
+        REC(getcpu, 2, cpu);
+        finish(EXIT_STATUS);
+    }
+    if (same_string(arg, "exit-zero")) finish(0);
+    if (same_string(arg, "exit-77")) finish(77);
+    if (same_string(arg, "self-signal")) {
+        /* The runner creates a new session/process group for every case.
+         * Use literal 0 (this group), not an unchecked translated PID that
+         * could name an unrelated process if the translator returned garbage. */
+        REC(kill, 1, SYS(kill, 0, 0, 0, 0, 0, 0));
+        REC(kill, 2, SYS(kill, 0, -1, 0, 0, 0, 0));
+        /* Expect real SIGTERM termination of this isolated group, not a
+         * fabricated status integer. Permit asynchronous signal safe points. */
+        if (SYS(kill, 0, SIGTERM, 0, 0, 0, 0) != 0) finish(123);
+        for (;;) yield_guest();
+    }
+    if (same_string(arg, "clone-tid-lifecycle")) check_thread_lifecycle();
+    if (same_string(arg, "exec-host-fixture") || same_string(arg, "exec-missing-file")) {
+        char *const av[] = {"./exec-target", "B2EXEC!!", 0};
+        char *const ev[] = {"B2_MARKER=from-guest", 0};
+        if (same_string(arg, "exec-missing-file")) {
+            REC(execve, 2, SYS(execve, "./missing-executable", av, ev, 0, 0, 0));
+            finish(EXIT_STATUS);
+        }
+        /* Successful exec never returns. The neutral host shell fixture
+         * actually writes the argv value and exits 52 under both host ISAs. */
+        long rc = SYS(execve, "./exec-target", av, ev, 0, 0, 0);
+        REC(execve, 1, rc);
+        finish(126);
+    }
+}
+
 /* One independent syscall family per invocation. Setup calls are not claimed
  * as additional coverage. The orchestrator preserves the other families if a
  * single one fails, including on signals, a timeout or a bad process exit. */
 void program_main(const char *arg, int warm) __attribute__((noreturn));
 void program_main(const char *arg, int warm) {
     warm_requested = warm;
+    named_case(arg);
     unsigned nr = 0, digits = 0;
     for (; *arg; ++arg) {
         if (*arg < '0' || *arg > '9' || ++digits > 4)

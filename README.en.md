@@ -74,6 +74,10 @@ The [vector oracle](tests/insn/vector.md) checks independent lane boundaries, fu
 
 The programs jobs in Checks run the same static ARM64 ELF on native ARM and in all three Digitalis modes, comparing syscall return values, errno and structure data. See [tests/programs/README.md](tests/programs/README.md) for the harness, Linux reproduction and adding cases. Add actual observations and independent expectations, and shorten the pending list only when all three modes have value evidence; pending items are not passes.
 
+Batch 2 uses named cases and category-by-mode shards (one native ARM reference, B max-parallel 3). Each case declares its coverage, expected exit/signal, and independent exact, range, relation or allowed-set criteria; raw thread/round IDs are recorded immediately. See [named cases and shards](tests/programs/README.md#named-cases-categories-and-real-processthread-observations-batch-2) for the Linux `--category` run and compare options; missing shards fail the coverage gate.
+
 ## Android translation checks
 
 Checks boots a disposable Android 17 x86_64 emulator and runs a static ARM64 program with the component built in the same workflow. It compares the computed value and checks the library mapped in the live process. This does not certify the system-wide bridge, APKs, or games. See the [Android tests](tests/android/README.md) to run or extend it.
+
+**Scalar floating-point tests.** On pull requests the ARM, QEMU and three Digitalis modes compare individual inputs; Linux host-runner receipts distinguish executed tiers. For single-case reproduction, category selection and adding cases, see the [instruction guide](tests/insn/README.md) and `tests/insn/fp.py`.

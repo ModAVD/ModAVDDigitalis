@@ -1,0 +1,322 @@
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86.json b/cpu_emulation/assembler/instructions/insn_def_x86.json
+index c9e6d5be..c34359ef 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86.json
+@@ -401,6 +401,7 @@
+         "Pminuw": { "feature": "SSE4_1", "opcodes": [ "66", "0F", "38", "3A" ] },
+         "Pmuldq": { "feature": "SSE4_1", "opcodes": [ "66", "0F", "38", "28" ] },
+         "Pmulhrsw": { "feature": "SSSE3", "opcodes": [ "66", "0F", "38", "0B" ] },
++        "Pmulhuw": { "opcodes": [ "66", "0F", "E4" ] },
+         "Pmulhw": { "opcodes": [ "66", "0F", "E5" ] },
+         "Pmulld": { "feature": "SSE4_1", "opcodes": [ "66", "0F", "38", "40" ] },
+         "Pmullw": { "opcodes": [ "66", "0F", "D5" ] },
+@@ -452,6 +453,8 @@
+     },
+     {
+       "encodings": {
++        "Pabsb": { "feature": "SSSE3", "opcodes": [ "66", "0F", "38", "1C" ] },
++        "Pabsw": { "feature": "SSSE3", "opcodes": [ "66", "0F", "38", "1D" ] },
+         "Pabsd": { "feature": "SSSE3", "opcodes": [ "66", "0F", "38", "1E" ] },
+         "Rsqrtps": { "opcodes": [ "0F", "52" ] },
+         "Sqrtpd": { "opcodes": [ "66", "0F", "51" ] },
+@@ -2730,6 +2733,7 @@
+         "Vpminuw": { "feature": "AVX", "opcodes": [ "C4", "02", "01", "3A" ], "type": "vex_rm_to_reg" },
+         "Vpmuldq": { "feature": "AVX", "opcodes": [ "C4", "02", "01", "28" ], "type": "vex_rm_to_reg" },
+         "Vpmulhrsw": { "feature": "AVX", "opcodes": [ "C4", "02", "01", "0B" ], "type": "vex_rm_to_reg" },
++        "Vpmulhuw": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "E4" ], "type": "optimizable_using_commutation" },
+         "Vpmulhw": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "E5" ], "type": "optimizable_using_commutation" },
+         "Vpmulld": { "feature": "AVX", "opcodes": [ "C4", "02", "01", "40" ], "type": "vex_rm_to_reg" },
+         "Vpmullw": { "feature": "AVX", "opcodes": [ "C4", "01", "01", "D5" ], "type": "optimizable_using_commutation" },
+diff --git a/cpu_emulation/backend/x86_64/lir_instructions.json b/cpu_emulation/backend/x86_64/lir_instructions.json
+index 12252744..33168463 100644
+--- a/cpu_emulation/backend/x86_64/lir_instructions.json
++++ b/cpu_emulation/backend/x86_64/lir_instructions.json
+@@ -233,6 +233,9 @@
+         "PacksswbXRegXReg",
+         "PackusdwXRegXReg",
+         "PackuswbXRegXReg",
++        "PabsbXRegXReg",
++        "PabsdXRegXReg",
++        "PabswXRegXReg",
+         "PaddbXRegXReg",
+         "PadddXRegXReg",
+         "PaddqXRegXReg",
+@@ -284,6 +287,7 @@
+         "PmovzxwdXRegXReg",
+         "PmuldqXRegXReg",
+         "PmulhrswXRegXReg",
++        "PmulhuwXRegXReg",
+         "PmulhwXRegXReg",
+         "PmulldXRegXReg",
+         "PmullwXRegXReg",
+@@ -433,6 +437,7 @@
+         "VpminuwXRegXRegXReg",
+         "VpmuldqXRegXRegXReg",
+         "VpmulhrswXRegXRegXReg",
++        "VpmulhuwXRegXRegXReg",
+         "VpmulhwXRegXRegXReg",
+         "VpmulldXRegXRegXReg",
+         "VpmullwXRegXRegXReg",
+diff --git a/cpu_emulation/backend/x86_64/use_vex_three_operand_forms.cc b/cpu_emulation/backend/x86_64/use_vex_three_operand_forms.cc
+index c535e3a2..cdf4db4a 100644
+--- a/cpu_emulation/backend/x86_64/use_vex_three_operand_forms.cc
++++ b/cpu_emulation/backend/x86_64/use_vex_three_operand_forms.cc
+@@ -86,6 +86,7 @@ namespace {
+   REG_FORM(Pminuw, Vpminuw) \
+   REG_FORM(Pmuldq, Vpmuldq) \
+   REG_FORM(Pmulhrsw, Vpmulhrsw) \
++  REG_FORM(Pmulhuw, Vpmulhuw) \
+   REG_FORM(Pmulhw, Vpmulhw) \
+   REG_FORM(Pmulld, Vpmulld) \
+   REG_FORM(Pmullw, Vpmullw) \
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 9fb4da72..1d7e7318 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -10375,12 +10375,12 @@ void HeavyOptimizerFrontend::AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArg
+   FpRegister xm = AllocTempSimdReg();
+   builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+   builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
+-  if (args.q) {
+-    GenRaw<x86_64::PsrldqXRegImm>(xn.machine_reg(), int8_t{8});
+-    GenRaw<x86_64::PsrldqXRegImm>(xm.machine_reg(), int8_t{8});
+-  }
+   switch (args.size) {
+     case 0b00:
++      if (args.q) {
++        GenRaw<x86_64::PsrldqXRegImm>(xn.machine_reg(), int8_t{8});
++        GenRaw<x86_64::PsrldqXRegImm>(xm.machine_reg(), int8_t{8});
++      }
+       if (is_signed) {
+         GenRaw<x86_64::PmovsxbwXRegXReg>(xn.machine_reg(), xn.machine_reg());
+         GenRaw<x86_64::PmovsxbwXRegXReg>(xm.machine_reg(), xm.machine_reg());
+@@ -10390,27 +10390,37 @@ void HeavyOptimizerFrontend::AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArg
+       }
+       GenRaw<x86_64::PmullwXRegXReg>(xn.machine_reg(), xm.machine_reg());
+       break;
+-    case 0b01:
++    case 0b01: {
++      // Multiply all eight pairs in parallel. The low word is independent
++      // of signedness. Interleaving selects either half without shifting.
++      FpRegister hi = AllocTempSimdReg();
++      GenRaw<x86_64::MovdqaXRegXReg>(hi.machine_reg(), xn.machine_reg());
++      GenRaw<x86_64::PmullwXRegXReg>(xn.machine_reg(), xm.machine_reg());
+       if (is_signed) {
+-        GenRaw<x86_64::PmovsxwdXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-        GenRaw<x86_64::PmovsxwdXRegXReg>(xm.machine_reg(), xm.machine_reg());
++        GenRaw<x86_64::PmulhwXRegXReg>(hi.machine_reg(), xm.machine_reg());
+       } else {
+-        GenRaw<x86_64::PmovzxwdXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-        GenRaw<x86_64::PmovzxwdXRegXReg>(xm.machine_reg(), xm.machine_reg());
++        GenRaw<x86_64::PmulhuwXRegXReg>(hi.machine_reg(), xm.machine_reg());
++      }
++      if (args.q) {
++        GenRaw<x86_64::PunpckhwdXRegXReg>(xn.machine_reg(), hi.machine_reg());
++      } else {
++        GenRaw<x86_64::PunpcklwdXRegXReg>(xn.machine_reg(), hi.machine_reg());
+       }
+-      GenRaw<x86_64::PmulldXRegXReg>(xn.machine_reg(), xm.machine_reg());
+       break;
+-    case 0b10:
++    }
++    case 0b10: {
++      // PMUL{U}DQ only consumes dwords 0 and 2. Select [0,0,1,1] or
++      // [2,2,3,3] directly instead of shifting and extending twice.
++      const int8_t lanes = static_cast<int8_t>(args.q ? 0xfa : 0x50);
++      GenRaw<x86_64::PshufdXRegXRegImm>(xn.machine_reg(), xn.machine_reg(), lanes);
++      GenRaw<x86_64::PshufdXRegXRegImm>(xm.machine_reg(), xm.machine_reg(), lanes);
+       if (is_signed) {
+-        GenRaw<x86_64::PmovsxdqXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-        GenRaw<x86_64::PmovsxdqXRegXReg>(xm.machine_reg(), xm.machine_reg());
+         GenRaw<x86_64::PmuldqXRegXReg>(xn.machine_reg(), xm.machine_reg());
+       } else {
+-        GenRaw<x86_64::PmovzxdqXRegXReg>(xn.machine_reg(), xn.machine_reg());
+-        GenRaw<x86_64::PmovzxdqXRegXReg>(xm.machine_reg(), xm.machine_reg());
+         GenRaw<x86_64::PmuludqXRegXReg>(xn.machine_reg(), xm.machine_reg());
+       }
+       break;
++    }
+   }
+ 
+   if (is_mull) {
+@@ -11050,10 +11060,20 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
+       return;
+     }
+ 
+-    // ABS V.<T>, V.<T>: per-lane integer absolute value via
+-    // (Vn ^ sign_mask) - sign_mask, sign_mask = PCMPGT(0, Vn) = -1 if Vn<0.
+-    // size=11 (.2D) needs PCMPGTQ (not allowlisted) and bails.
++    // PABS keeps INT_MIN unchanged, as required by non-saturating ABS.
+     case Decoder::AdvSimdTwoRegMiscOpcode::kAbs: {
++      if (args.size != 0b11 && host_platform::kHasSSSE3) {
++        FpRegister src = AllocTempSimdReg();
++        builder_.GenGetSimd<16>(src.machine_reg(), vn_off);
++        auto reg = src.machine_reg();
++        switch (args.size) {
++          case 0: GenRaw<x86_64::PabsbXRegXReg>(reg, reg); break;
++          case 1: GenRaw<x86_64::PabswXRegXReg>(reg, reg); break;
++          case 2: GenRaw<x86_64::PabsdXRegXReg>(reg, reg); break;
++        }
++        SetVRegFull(args.rd, src, args.q);
++        return;
++      }
+       // .2D (size=0b11) uses PCMPGTQ for the sign mask; gate on SSE4.2.
+       if (args.size == 0b11 && !host_platform::kHasSSE4_2) {
+         UndefinedReturningVoid();
+@@ -15543,20 +15563,17 @@ void HeavyOptimizerFrontend::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVec
+     FpRegister wn = AllocTempSimdReg();
+     builder_.GenGetSimd<16>(wm.machine_reg(), w_vm_off);
+     builder_.GenGetSimd<16>(wn.machine_reg(), w_vn_off);
+-    // Bring Vn's selected source half (Q=1 -> bytes 8..15) into the low quad.
+-    if (args.q) {
+-      GenRaw<x86_64::PsrldqXRegImm>(wn.machine_reg(), int8_t{8});
+-    }
+-
+     if (args.size == 0b01) {
+-      // Broadcast Vm.h[index] across all 8 halfword lanes.
++      if (args.q) {
++        GenRaw<x86_64::PsrldqXRegImm>(wn.machine_reg(), int8_t{8});
++      }
++      // Move the dword containing the indexed halfword to the bottom.
+       if (args.index >= 4) {
+         GenRaw<x86_64::PsrldqXRegImm>(wm.machine_reg(), int8_t{8});
+       }
+-      const uint8_t i = args.index & 0b11;
+-      const int8_t imm = static_cast<int8_t>((i << 6) | (i << 4) | (i << 2) | i);
++      const int8_t imm = static_cast<int8_t>((args.index & 3) * 0x55);
++      // Only the four low halfwords feed PMOVSXWD or PMOVZXWD.
+       GenRaw<x86_64::PshuflwXRegXRegImm>(wm.machine_reg(), wm.machine_reg(), imm);
+-      GenRaw<x86_64::PshufdXRegXRegImm>(wm.machine_reg(), wm.machine_reg(), int8_t{0x44});
+       // Widen low 4 halfwords of each source to 4 x 32-bit lanes.
+       if (w_signed) {
+         GenRaw<x86_64::PmovsxwdXRegXReg>(wm.machine_reg(), wm.machine_reg());
+@@ -15583,17 +15600,17 @@ void HeavyOptimizerFrontend::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVec
+ 
+     // size=10: word sources -> .2d. Broadcast Vm.s[index] across all 4 dword
+     // lanes; PMULDQ/PMULUDQ read dword positions 0 and 2, so the broadcast
+-    // suffices (no widen of Vm). Widen Vn's low 2 dwords to 2 qword lanes.
++    // suffices. Shuffle Vn's selected pair to the two even positions.
+     {
+       const uint8_t i = args.index & 0b11;
+       const int8_t imm = static_cast<int8_t>((i << 6) | (i << 4) | (i << 2) | i);
+       GenRaw<x86_64::PshufdXRegXRegImm>(wm.machine_reg(), wm.machine_reg(), imm);
+     }
++    GenRaw<x86_64::PshufdXRegXRegImm>(
++        wn.machine_reg(), wn.machine_reg(), static_cast<int8_t>(args.q ? 0xfa : 0x50));
+     if (w_signed) {
+-      GenRaw<x86_64::PmovsxdqXRegXReg>(wn.machine_reg(), wn.machine_reg());
+       GenRaw<x86_64::PmuldqXRegXReg>(wn.machine_reg(), wm.machine_reg());
+     } else {
+-      GenRaw<x86_64::PmovzxdqXRegXReg>(wn.machine_reg(), wn.machine_reg());
+       GenRaw<x86_64::PmuludqXRegXReg>(wn.machine_reg(), wm.machine_reg());
+     }
+     FpRegister w_result = wn;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index b74070d4..1622d6ed 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -16404,6 +16404,22 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SaddlpVec1D) {
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0x0000000000000000ULL);
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, MultiplyHighHalfSignedAndUnsigned) {
++  static const uint32_t code[] = {
++      0x4e62c020,  // SMULL2 v0.4s, v1.8h, v2.8h
++      0x6e62c021,  // UMULL2 v1.4s, v1.8h, v2.8h
++  };
++  SetV128(&state_, 1, 0, 0xffff8000ffff8000ULL);
++  SetV128(&state_, 2, 0, 0xffff0002ffff0002ULL);
++  bool ok = false;
++  RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(VLo64(&state_, 0), 0x00000001ffff0000ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 0), 0x00000001ffff0000ULL);
++  EXPECT_EQ(VLo64(&state_, 1), 0xfffe000100010000ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 1), 0xfffe000100010000ULL);
++}
++
+ // SADALP v0.2s, v1.4h (Q=0): signed pair-sum {2+3, (-1)+(-2)} = {5, -3},
+ // accumulated into Vd {0x10, 0x100} -> {0x15, 0xFD}.
+ TEST_F(Arm64HeavyOptimizerFrontendTest, SadalpVec2S) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc
+index 1ec45064..204f871d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_diff_perm.inc
+@@ -527,30 +527,31 @@
+     SimdRegister xm = AllocTempSimdReg();
+     if (!success()) { return; }
+ 
+-    as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off + src_disp_extra});
+-    as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off + src_disp_extra});
++    // Each widening load reads exactly the selected eight bytes.
++    const Assembler::Operand n{.base = Assembler::rbp, .disp = vn_off + src_disp_extra};
++    const Assembler::Operand m{.base = Assembler::rbp, .disp = vm_off + src_disp_extra};
+ 
+     // Widen + multiply. After this block xn holds the 128-bit lane-wise
+     // product (eight 16-bit / four 32-bit / two 64-bit lanes).
+     switch (args.size) {
+       case 0b00:
+-        if (is_signed) { as_.Pmovsxbw(xn, xn); as_.Pmovsxbw(xm, xm); }
+-        else           { as_.Pmovzxbw(xn, xn); as_.Pmovzxbw(xm, xm); }
++        if (is_signed) { as_.Pmovsxbw(xn, n); as_.Pmovsxbw(xm, m); }
++        else           { as_.Pmovzxbw(xn, n); as_.Pmovzxbw(xm, m); }
+         as_.Pmullw(xn, xm);
+         break;
+       case 0b01:
+-        if (is_signed) { as_.Pmovsxwd(xn, xn); as_.Pmovsxwd(xm, xm); }
+-        else           { as_.Pmovzxwd(xn, xn); as_.Pmovzxwd(xm, xm); }
++        if (is_signed) { as_.Pmovsxwd(xn, n); as_.Pmovsxwd(xm, m); }
++        else           { as_.Pmovzxwd(xn, n); as_.Pmovzxwd(xm, m); }
+         as_.Pmulld(xn, xm);  // SSE4.1
+         break;
+       case 0b10:
+         if (is_signed) {
+-          as_.Pmovsxdq(xn, xn);
+-          as_.Pmovsxdq(xm, xm);
++          as_.Pmovsxdq(xn, n);
++          as_.Pmovsxdq(xm, m);
+           as_.Pmuldq(xn, xm);  // SSE4.1 — signed 32×32 → 64
+         } else {
+-          as_.Pmovzxdq(xn, xn);
+-          as_.Pmovzxdq(xm, xm);
++          as_.Pmovzxdq(xn, n);
++          as_.Pmovzxdq(xm, m);
+           as_.Pmuludq(xn, xm);  // unsigned 32×32 → 64
+         }
+         break;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+index f0de97e6..6067084d 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_two_reg_misc.inc
+@@ -813,17 +813,21 @@
+         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+         return;
+       }
+-      // ABS V.<T>, V.<T> -- per-lane integer absolute value.
+-      //   size=00 .8B/.16B  -> mask = PCMPGTB(0, Vn); Vd = PSUBB(PXOR(Vn, mask), mask)
+-      //   size=01 .4H/.8H   -> same with PCMPGTW/PSUBW
+-      //   size=10 .2S/.4S   -> same with PCMPGTD/PSUBD
+-      //   size=11 .2D       -> needs PCMPGTQ (SSE4.2); JIT-bail to interp via success_=false.
+-      // Identity: (Vn ^ sign_mask) - sign_mask  where sign_mask = -1 if Vn<0 else 0.
+-      //   Vn>=0: (Vn ^ 0) - 0 = Vn
+-      //   Vn<0 : (Vn ^ -1) - (-1) = (~Vn) + 1 = -Vn
+-      // Avoids depending on SSSE3 PABSB/W/D (not currently in the assembler defs).
+-      // INT_MIN stays INT_MIN (matches ARM ABS semantics for the most-negative lane).
++      // PABS keeps INT_MIN unchanged, as required by non-saturating ABS.
+       case Decoder::AdvSimdTwoRegMiscOpcode::kAbs: {
++        if (args.size != 0b11 && host_platform::kHasSSSE3) {
++          SimdRegister result = AllocTempSimdReg();
++          if (!success()) { return; }
++          as_.Movdqu(result, {.base = Assembler::rbp, .disp = vn_off});
++          switch (args.size) {
++            case 0: as_.Pabsb(result, result); break;
++            case 1: as_.Pabsw(result, result); break;
++            case 2: as_.Pabsd(result, result); break;
++          }
++          if (!args.q) MaskLow64(result);
++          as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, result);
++          return;
++        }
+         // .2D (size=0b11) uses PCMPGTQ for the sign mask and is gated on SSE4.2.
+         if (args.size == 0b11 && !host_platform::kHasSSE4_2) { success_ = false; return; }
+         SimdRegister xn = AllocTempSimdReg();

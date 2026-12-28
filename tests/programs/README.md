@@ -62,8 +62,8 @@ One negative control changes only the interpret-only actual observed value
 and verifies the exact mode-specific comparator failure. The branch does
 not contain an incorrect expected value.
 
-To add a case, record a new actual value in the guest source with a unique
-(syscall number, case number), specify the independent expected value and
+To add an observation, record a new actual value with a unique
+(named case, syscall number, observation number, thread, round), specify the independent expected value and
 description, and confirm the same binary on native ARM and all three modes.
 Remove an exact subitem from not-yet-tested.txt only when the independent
 native and each translated mode have genuine comparison evidence. Exact
@@ -140,10 +140,21 @@ not just the one branch being tested in this batch. List them all in
 syscall-subitems.json and leave genuine gaps in not-yet-tested.txt. A newly
 discovered child may be added to pending only if it is declared in this PR's
 catalog and absent from the previous catalog. A formerly measured child may
-never go back to pending. The initial reviewed B1 snapshot is the fallback
-baseline until the first squash merge; subsequent checks compare real main.
-CI pins the SHA-256 of those snapshot files, so a PR cannot rewrite the
-baseline together with the lists it protects.
+never go back to pending.
+
+The coverage job reads the previous pending list, features.txt, catalog and
+expectations.json from the main commit a PR merges into (the previous main
+commit for a push, origin/main for scheduled and manual runs). There is no fallback copy; a base
+without these files fails. Names retired by the first batch are rejected.
+
+Observations are protected the same way: a reviewed record (case name, syscall
+number, observation number, thread, round), its expected value and its covers,
+and each case's argument, expected termination and covers_exit, may not be
+removed or changed. When a change is really needed, add an entry to
+`observation-changes.json` with `old` (the exact baseline snapshot),
+`replacements` (exact current snapshots, or an empty list for a removal) and a
+`reason`; `observation_snapshot` in check.py defines the snapshot fields. An
+entry that no longer matches the baseline authorizes nothing.
 
 The B1 review audit traced openat through `open_emulation.cc`, ARM64 flag
 conversion and main-executable path handling (proc maps/cpuinfo, paths and
@@ -159,3 +170,67 @@ read/write/lseek/pipe2/epoll_create1/exit_group routes are direct host syscalls;
 there are no additional translator-specific branch bodies for those six in
 this pinned source. Android-only branches remain named pending, not passed
 by the Linux host runner.
+
+## Named cases, categories and real process/thread observations (batch 2)
+
+The specification now declares each case independently in `expectations.json`:
+a stable arbitrary name, guest argument, category, coverage children, and the
+expected termination `{"code": n}` or `{"signal": n}`. Every declared child has
+one or more exact observed records or a covered case exit. The old 37 selectors
+and 184 observations retain their labels and 57 exact known-failure records.
+A record's identity is now (case name, syscall number, observation number,
+thread, round). The raw guest wire format is little-endian `<IIqII>` (24 bytes).
+Each record is a separate write, preserving earlier values if a later record,
+thread, process, or category fails.
+
+One native ARM reference builds and records the same ELF for all cases.
+Hosted translated jobs run the distinct categories in all three modes with
+max-parallel 3; `--category syscalls`, `--category signals` or
+`--category threads-process-memory-order` select the category for both run
+and compare. Omit the argument for the complete native reference. The other
+categories can be added when their real cases exist. Each case uses a private
+temporary working directory and process group, including group cleanup on
+timeouts. The final coverage gate requires every mode/category receipt with
+the identical native-index digest, and independently reconstructs value
+criteria from the same raw results and runner-specific oracle. One missing
+category or case fails while retaining evidence from the others.
+
+In addition to a literal integer value (or hexadecimal string), an expectation
+may be a range with two independent bounds, an allowed set, a relation to a
+separate raw observation in the same case, or a conjunction of criteria.
+`{"host_value": "..."}` can read an independent same-runner oracle.
+Examples use the real spawned PID, parent's PID, affinity CPU set,
+monotonic ns bounds measured before/after the child and the relationship
+between the real clone result, its distinct returned TID, parent/child TID
+fields, and two rounds of actual child-thread getpid/gettid. A separate
+thread's exit must actually clear its TID while the parent remains alive.
+The guest reports the actual FUTEX_WAIT return, including the permitted
+wake/clear race, rather than a synthesized success. Signals target literal
+process group zero inside the runner's newly created case session, never an
+unchecked translated PID; actual SIGTERM (-15 process status) is expected.
+The exec success case replaces its image with a controlled executable shell
+fixture; the replacement receives guest argv and environment, writes the
+actual eight argv bytes and exits 52. This tests that exec actually replaces
+the process, **not** ARM-to-ARM re-exec or the guest loader's platform-env
+unmangling. The missing-file exec case checks -ENOENT. The zero and 77 exits
+have separate exact expected statuses.
+
+The pinned source dispatch for getpid/gettid/getppid/getcpu/clock_gettime/kill
+and futex is direct. The clone path in kernel_api/runtime_bridge.cc and
+guest_os_primitives/guest_thread_clone.cc has separate VM/fork/vfork paths,
+guest stack/TLS/sighand and host pthread/raw-clone handling, with glibc's
+explicit parent/child TID setup and child clear-TID. The tested case
+specifically exercises real shared-VM threads and both distinct TID pointers;
+other paths and flags remain separately pending. Execve uses ExecveForGuest
+in kernel_api/exec_emulation.cc, with null, unchanged, and platform LD-variable
+mangling and guest unmangling paths: only the host-script argv/exit and absent
+file case are scheduled here. The other fields, branches and programmer-level
+features remain pending; do not infer general clone/exec/signal support from
+these single cases. The new child catalog expands the source-derived
+pending denominator.
+
+The category-specific negative controls change only translated observations
+or the observed exit: outside monotonic range, outside affinity set, wrong
+parent TID relation, wrong SIGTERM and exec termination. They must exit 1 in
+the appropriate category; the old exact-value, known-error, failure isolation,
+and baseline-removal controls remain. No incorrect expectation is committed.

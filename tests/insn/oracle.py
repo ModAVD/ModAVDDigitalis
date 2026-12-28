@@ -144,7 +144,7 @@ def adr(reg,label):
     return [f"adrp {reg},{label}",f"add {reg},{reg},:lo12:{label}"]
 
 
-def source(entries,heavy_only=frozenset()):
+def source(entries,heavy_only=frozenset(),signal_receipt=False):
     # All control metadata lives in ordinary fixed objects. No tested stack
     # address is dereferenced. TPIDR_EL0 is used solely as an X30 scratch slot
     # after leaving the instruction region, then restored before service I/O.
@@ -228,6 +228,9 @@ def source(entries,heavy_only=frozenset()):
             "original_tls: .skip 8",".balign 16",f"state: .skip {RECORD}",
             f"data_arena: .skip {LAYOUT.size-start}",f"seed_buf: .skip {RECORD*MAX_CASES}",
             ".balign 4096",".skip 8192","safe_stack:",'.section .note.GNU-stack,"",%progbits']
+    if signal_receipt:
+        import sigill_protocol
+        sigill_protocol.install(out)
     return "\n".join(out)+"\n"
 
 
@@ -251,7 +254,7 @@ def build(args):
     for lo in range(0,len(entries),128):
         chunk=entries[lo:lo+128]; elf=args.output/f"probe-{lo//128:03d}"
         src=elf.with_suffix(".S"); obj=elf.with_suffix(".o")
-        src.write_text(source(chunk,heavy_only))
+        src.write_text(source(chunk,heavy_only,signal_receipt=getattr(OWNERS[args.category],"observe_tiers",False)))
         subprocess.run(["as","-o",obj,src],check=True)
         subprocess.run(["ld","-static","-o",elf,obj],check=True)
         syms=subprocess.check_output(["nm","-n",elf],text=True)

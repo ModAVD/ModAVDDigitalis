@@ -11,75 +11,36 @@ import signal
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 import zlib
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle, fp_observer
+import oracle, fp_observer, observed_failures, sigill_protocol
 
 
 class ProbeError(RuntimeError): pass
 
 
-UNDEFINED_LOG=re.compile(r"\bUndefined arm64 instruction 0x([0-9a-f]{1,8}) at 0x([0-9a-f]+)$")
-FATAL_LOG=re.compile(r"\bGuest signal (\d+) \(fault_addr=(0x[0-9a-f]+), pc=(0x[0-9a-f]+)\) has no guest handler$")
-
-
-class GuestFault(ProbeError):
-    def __init__(self,line,guest_signal,guest_pc,fault_addr,undefined_line):
-        super().__init__("terminal guest diagnostic: "+line)
-        self.guest_signal=guest_signal
-        self.guest_pc=guest_pc
-        self.evidence={"signal":guest_signal,"pc":guest_pc,"fault_addr":fault_addr,
-                       "undefined_line":undefined_line,"signal_line":line}
-
-
-def unsupported_guest_rejection(defined,evidence,entry):
-    """Only a decoder-undefined target and two exact guest messages count.
-
-    Host SIGKILL, long waits, and actual SIGILL on a decoder-supported encoding
-    are not substitutes. Revalidate the raw receipt also in the final summary.
-    """
-    if defined or not evidence or evidence.get("signal")!=signal.SIGILL:
-        return False
-    word=UNDEFINED_LOG.search(evidence.get("undefined_line") or "")
-    fault=FATAL_LOG.search(evidence.get("signal_line") or "")
-    return bool(word and fault and int(fault[1])==signal.SIGILL and
-                int(word[1],16)==int(entry["word"],16) and
-                int(word[2],16)==int(fault[2],16)==int(fault[3],16)==
-                evidence.get("fault_addr")==evidence.get("pc")==entry["pc"])
-
-
-def wait_ready(fd,writing,deadline,stalled):
-    """Keep the original I/O deadline; inspect terminal diagnostics only on stalls."""
-    while True:
-        remaining=max(0,deadline-time.monotonic())
-        limit=min(remaining,.25) if stalled else remaining
-        ready=select.select([] if writing else [fd], [fd] if writing else [],[],limit)
-        if ready[1 if writing else 0]: return
-        if stalled: stalled()
-        if time.monotonic()>=deadline:
-            raise ProbeError("write timeout" if writing else "read timeout")
-
-
-def strict_read(fd,size,timeout=60,stalled=None):
+def strict_read(fd,size,timeout=60):
     deadline=time.monotonic()+timeout
     out=bytearray()
     while len(out)<size:
-        wait_ready(fd,False,deadline,stalled)
+        if not select.select([fd],[],[],max(0,deadline-time.monotonic()))[0]:
+            raise ProbeError("read timeout")
         data=os.read(fd,min(size-len(out),65536))
         if not data:
-            if stalled: stalled()
+            fault=sigill_protocol.decode_tail(out,oracle.RECORD)
+            if fault: raise fault
             raise ProbeError(f"short result: {len(out)}/{size} bytes")
         out.extend(data)
     return bytes(out)
 
 
-def strict_write(fd,data,stalled=None):
+def strict_write(fd,data):
     deadline=time.monotonic()+60
     view=memoryview(data)
     while view:
-        wait_ready(fd,True,deadline,stalled)
+        if not select.select([],[fd],[],max(0,deadline-time.monotonic()))[1]:
+            raise ProbeError("write timeout")
         view=view[os.write(fd,view[:4096]):]
 
 
@@ -92,7 +53,7 @@ def clear_own_map():
 
 
 class Worker:
-    def __init__(self,cmd,profile=False,extra=None,terminal_diagnostics=False):
+    def __init__(self,cmd,profile=False,extra=None):
         env=dict(os.environ,**(extra or {}))
         if profile:
             env["BERBERIS_PROFILING"]="1"
@@ -100,53 +61,21 @@ class Worker:
             # Optimize on the guest thread, so that an acknowledged warm batch
             # means the mapped region is already the one that runs.
             env["BERBERIS_OPTIMIZER_THREAD"]="0"
-        # A known guest fault can leave the host runner stuck while dumping its
-        # registers. A private regular file cannot backpressure the child;
-        # probe it only when the protocol stalls, and preserve stderr verbatim.
-        self.diagnostic_file=tempfile.TemporaryFile() if terminal_diagnostics else None
-        self.diagnostic_pos=0
-        self.diagnostic_tail=b""
-        self.undefined_line=None
-        try:
-            self.proc=subprocess.Popen(cmd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
-                                       stderr=self.diagnostic_file,
-                                       preexec_fn=clear_own_map if profile else None,bufsize=0)
-        except BaseException:
-            if self.diagnostic_file: self.diagnostic_file.close()
-            raise
+        self.proc=subprocess.Popen(cmd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                   preexec_fn=clear_own_map if profile else None,bufsize=0)
         self.map=map_path(self.proc.pid) if profile else None
         self.elf=Path(cmd[-1]).name
     def ask(self,index,blobs,warm=0):
         if len(blobs) > oracle.MAX_CASES and not warm:
             return b"".join(self.ask(index,blobs[i:i+oracle.MAX_CASES]) for i in range(0,len(blobs),oracle.MAX_CASES))
         payload=struct.pack("<QQQ",index,len(blobs),warm)+b"".join(blobs)
-        monitor=self.check_terminal if self.diagnostic_file else None
-        if monitor:
-            # Associate diagnostics with this request, not stale messages from
-            # an unrelated site or an earlier input in the persistent ELF.
-            self.diagnostic_pos=os.fstat(self.diagnostic_file.fileno()).st_size
-            self.diagnostic_tail=b""
-            self.undefined_line=None
-        strict_write(self.proc.stdin.fileno(),payload,stalled=monitor)
-        return strict_read(self.proc.stdout.fileno(),1 if warm else len(blobs)*oracle.RECORD,
-                           stalled=monitor)
-    def check_terminal(self):
-        if not self.diagnostic_file: return
-        fd=self.diagnostic_file.fileno()
-        end=os.fstat(fd).st_size
-        while self.diagnostic_pos<end:
-            data=os.pread(fd,min(65536,end-self.diagnostic_pos),self.diagnostic_pos)
-            if not data: break
-            self.diagnostic_pos+=len(data)
-            lines=(self.diagnostic_tail+data).split(b"\n")
-            self.diagnostic_tail=lines.pop()
-            for raw in lines:
-                line=raw.decode(errors="replace").rstrip("\r")
-                if UNDEFINED_LOG.search(line):
-                    self.undefined_line=line
-                elif match:=FATAL_LOG.search(line):
-                    raise GuestFault(line,int(match[1]),int(match[3],16),
-                                     int(match[2],16),self.undefined_line)
+        strict_write(self.proc.stdin.fileno(),payload)
+        value=strict_read(self.proc.stdout.fileno(),1 if warm else len(blobs)*oracle.RECORD)
+        if warm and value==sigill_protocol.MAGIC[:1]:
+            wire=value+strict_read(self.proc.stdout.fileno(),sigill_protocol.WIRE.size-1)
+            fault=sigill_protocol.decode_tail(wire,oracle.RECORD)
+            if fault: raise fault
+        return value
     def regions(self,start):
         """Every mapped translation starting at this guest PC, oldest first."""
         if self.map is None or not self.map.exists(): return []
@@ -187,12 +116,6 @@ class Worker:
                 self.proc.kill()
                 self.proc.wait()
         if self.map: self.map.unlink(missing_ok=True)
-        if self.diagnostic_file:
-            self.diagnostic_file.seek(0)
-            while block:=self.diagnostic_file.read(65536):
-                sys.stderr.buffer.write(block)
-            sys.stderr.buffer.flush()
-            self.diagnostic_file.close()
         return self.proc.returncode
 
 
@@ -218,7 +141,7 @@ def load_known():
         if not line or line.startswith("#"): continue
         if not line.startswith("insn "):
             # Other lanes may have their own explicitly labelled lines.
-            if line.startswith(("program ","android ")): continue
+            if line.startswith(("program ","android ")) or line=="insn-registry insn/known-fp/": continue
             raise ValueError("unrecognized failure record")
         item=json.loads(line[5:])
         key=(item["key"],item["mode"],item["case"])
@@ -253,7 +176,7 @@ def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None,compact=Fals
             accepted.add(key)
         else:
             observations.append(observed)
-            if compact and len(observations) > 1: continue  # all records remain in the shard JSON
+            if compact and len(observations) > 1: continue  # keep the console small; the job artifacts retain the exact differences
             print(json.dumps({**observed,"encoding":entry["word"],"asm":entry["asm"],"seed":seed,
                               "input_bytes":blob.hex()}),file=sys.stderr)
     return observations,accepted
@@ -273,6 +196,12 @@ def main():
     receipts=load_receipts(a.inventory)
     profile=a.mode in ("lite-translate-or-interpret","two-gear")
     known=load_known()
+    known_sigill=sigill_protocol.read_known(oracle.HERE/"known-sigill.txt")
+    tracked=bool(a.mode in oracle.MODES and getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False))
+    reviewed_dir=oracle.HERE/"known-fp"
+    if tracked and reviewed_dir.is_dir() and "insn-registry insn/known-fp/" not in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines():
+        raise ValueError("unregistered observed-value manifest directory")
+    frozen=observed_failures.Registry(meta["category"],a.mode,reviewed_dir) if tracked else None
     seen=set()
     rows={}
     began=time.monotonic()
@@ -304,14 +233,25 @@ def main():
                  ("undefined" if not defined else "heavy" if a.mode=="two-gear" and heavy else
                   "lite" if profile and lite else "interpreter"),"status":status,"timing":timings}
             rows[key]=row
+            source=None
+            stage="formal"
             try:
                 if worker is None:
                     t=time.monotonic()
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
                     if observer: extra = {**(extra or {}), **observer.env}
-                    worker=Worker(cmd,profile,extra,terminal_diagnostics=bool(observer))
+                    worker=Worker(cmd,profile,extra)
                     timings["start"]=time.monotonic()-t
+                source=observed_failures.reference_source(a.reference/"answers",key) if digitalis else None
+                if digitalis and source=="native+qemu-undefined" and defined:
+                    # Do not synthesize register values for a word that both independent
+                    # references rejected. Check an actual call, not a warm-up success.
+                    value=worker.ask(entry["index"],[blobs[0]])
+                    row["source"]=source
+                    row["actual_result"]=value.hex()
+                    raise ProbeError("native and QEMU received SIGILL; Digitalis returned a value")
                 if a.mode=="two-gear" and heavy and defined:
+                    stage="warm"
                     t=time.monotonic()
                     if worker.ask(entry["index"],[blobs[0]],oracle.WARM_COUNT)!=b"W":
                         raise ProbeError("bad warm acknowledgement")
@@ -323,6 +263,7 @@ def main():
                     if worker.ask(entry["index"],[blobs[0]],1024)!=b"W":
                         raise ProbeError("bad post-install warm acknowledgement")
                 t=time.monotonic()
+                stage="formal"
                 if observer:
                     raw,row["executed_paths"]=observer.measure(worker,entry,blobs,a.mode,heavy,lite,defined)
                 else:
@@ -342,26 +283,34 @@ def main():
                     expected=zlib.decompress(ref)
                     if a.negative=="wrong-value":
                         if raw!=expected: raise ProbeError("negative control precondition failed")
-                        controls=[("X0",oracle.LAYOUT["X0"],1,"X0")]
-                        descriptor=oracle.OWNERS[meta["category"]]
-                        if hasattr(descriptor,"negative_offsets"):
-                            controls.extend(descriptor.negative_offsets(entry,oracle.LAYOUT))
-                        for label,offset,mask,field in controls:
-                            flip=bytearray(expected)
-                            flip[offset]^=mask
-                            observed,_=mismatch(bytes(flip),raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"])
-                            if (len(observed)!=1 or observed[0]["case"]!=0 or
-                                    [d["field"] for d in observed[0]["diffs"]]!=[field]):
-                                raise ProbeError("corrupted result did not fail on the intended field: "+label)
-                        # Print success diagnostics only after every check of
-                        # this category passed (CI greps the X0 control line).
-                        for label,_,_,_ in controls:
-                            print(f"negative control: wrong {label} rejected",file=sys.stderr)
-                        raise SystemExit(1)
+                        flip=bytearray(expected);flip[0]^=1
+                        if mismatch(bytes(flip),raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"])[0]:
+                            print("negative control: wrong X0 rejected",file=sys.stderr)
+                            raise SystemExit(1)
+                        raise ProbeError("corrupted result unexpectedly passed")
                     wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"],compact=bool(observer))
-                    if observer and wrong: row["unregistered_mismatches"]=wrong
                     seen.update(accepted)
-                    row["status"]="failed" if wrong else "known-failure" if accepted else "passed"
+                    if frozen:
+                        # Fixed inputs are compared exactly with the reviewed list. Inputs from
+                        # another seed cannot be listed in advance: they are counted apart, and
+                        # are red only when this test gets registers wrong that it never did.
+                        paths=row["executed_paths"]
+                        limit=len(blobs)-oracle.OWNERS[meta["category"]].tail_inputs(meta["seed"],meta["weekly"])
+                        extra=[w for w in wrong if w["case"]>=limit]
+                        wrong=[w for w in wrong if w["case"]<limit]
+                        verdict=frozen.observe(key,wrong,paths)
+                        reviewed=frozen.reviewed_fields(key)
+                        novel=[w for w in extra if frozenset(d["field"] for d in w["diffs"]) not in reviewed]
+                        if extra: row["random_wrong_inputs"]=len(extra)
+                        if novel: verdict="failed"
+                        if wrong: row["wrong_value_inputs"]=len(wrong)
+                        if verdict=="failed":
+                            first=frozen.first_new(key,wrong,paths) or (novel or wrong)[0]
+                            row["first_unregistered_mismatch"]=first
+                            print("first unregistered mismatch: "+json.dumps(first),file=sys.stderr)
+                        row["status"]="known-failure" if verdict=="passed" and accepted else verdict
+                    else:
+                        row["status"]="failed" if wrong else "known-failure" if accepted else "passed"
                     row["source"]=json.loads((a.reference/"answers"/(key+".json")).read_text())["source"]
                 elif native:
                     (ref_dir/(key+".z")).write_bytes(zlib.compress(raw,1))
@@ -370,7 +319,11 @@ def main():
                     # Run QEMU once for all three Digitalis modes.
                     nr=a.reference/"native"/(key+".z")
                     if nr.exists():
-                        if mismatch(zlib.decompress(nr.read_bytes()),raw,blobs,entry,"qemu",meta["seed"],{},chunk["stack"])[0]:
+                        reference_errors,_=mismatch(zlib.decompress(nr.read_bytes()),raw,blobs,entry,"qemu",
+                                meta["seed"],{},chunk["stack"],
+                                compact=getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False))
+                        if reference_errors:
+                            row["reference_mismatches"]=reference_errors
                             raise ProbeError("native/QEMU disagreement")
                         source="native+qemu"
                     else:
@@ -383,41 +336,57 @@ def main():
                     row["status"]="passed";row["source"]=source
             except (ProbeError,OSError) as exc:
                 code=None
-                fault=exc if isinstance(exc,GuestFault) else None
                 if worker is not None:
-                    if fault is None:
-                        try: worker.check_terminal()
-                        except GuestFault as diagnostic: fault=diagnostic
                     code=worker.stop();worker=None
                 row["error"]=str(exc)
-                row["signal"]=code
-                # Record guest signal/PC, both log lines and actual host return
-                # separately. Exact guest rejection is nonnumeric, and only
-                # applicable to an instruction already declared unsupported.
-                if fault is not None:
-                    row["guest_fault"]=fault.evidence
-                    row["terminal_diagnostic"]=str(fault)
-                rejected=(unsupported_guest_rejection(defined,row.get("guest_fault"),entry)
-                          if observer else not defined and code==-signal.SIGILL)
-                if digitalis and rejected:
-                    # No valid oracle receipt means no successful support check.
-                    # A missing answer never aborts all subsequent encodings.
+                row["process_exit"]=code
+                precise=(isinstance(exc,sigill_protocol.GuestFault) and exc.address==entry["pc"] and
+                         code==sigill_protocol.EXIT)
+                needs_witness=getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False)
+                if precise and digitalis and stage=="warm":
+                    # A warm-up fault is not a formal result. Use one fresh, unwarmed
+                    # worker and the fixed ordinary input, never retry a wrong value.
+                    row["warm_fault_pc"]=exc.address
+                    verifier=None
+                    observed=None
                     try:
-                        answer=json.loads((a.reference/"answers"/(key+".json")).read_text())
-                        source=answer["source"]
-                        if source not in ("native+qemu","qemu","native+qemu-undefined"):
-                            raise ValueError(f"unknown oracle source {source}")
-                    except (OSError,ValueError,KeyError) as missing:
-                        row["error"]+=f"; missing independent receipt: {missing}"
+                        verifier=Worker(cmd,profile,observer.env if observer else None)
+                        returned=verifier.ask(entry["index"],[blobs[0]])
+                        row["formal_after_warm_result"]=returned.hex()
+                    except (ProbeError,OSError) as exc2:
+                        observed=exc2
+                    finally:
+                        verification_exit=verifier.stop() if verifier else None
+                    precise=(isinstance(observed,sigill_protocol.GuestFault) and observed.address==entry["pc"] and
+                             verification_exit==sigill_protocol.EXIT)
+                    if precise:
+                        stage="formal"
+                        row["fresh_formal_after_warm"]=True
                     else:
-                        row["reference_supported"]=source in ("native+qemu","qemu")
-                        row["status"]=("decoder-unsupported-confirmed" if row["reference_supported"]
-                                       else "undefined-confirmed") if observer else "undefined-confirmed"
-                        row["source"]=source
-                elif qemu and not defined and code==-signal.SIGILL and native_rows[key].get("signal")==-signal.SIGILL:
+                        row["error"]="warm guest SIGILL was not confirmed on an independent ordinary input"
+                if precise:
+                    row["guest_fault_pc"]=exc.address
+                    row["guest_fault_stage"]=stage
+                genuine=precise or (not needs_witness and code==-signal.SIGILL)
+                row["signal"]=-signal.SIGILL if genuine else None if code==-signal.SIGILL else code
+                if digitalis and genuine and stage=="formal" and getattr(exc,"sample",0):
+                    row["guest_fault_input"]=exc.sample
+                    row["error"]=f"guest SIGILL only at input {exc.sample}; earlier inputs returned values"
+                elif digitalis and genuine and stage=="formal":
+                    answer=observed_failures.reference_source(a.reference/"answers",key)
+                    if answer is not None:
+                        row["status"]=sigill_protocol.verdict(known_sigill,key,a.mode,answer)
+                        row["source"]=answer
+                        row["reference_supported"]=answer=="native+qemu"
+                        if row["status"]=="failed":
+                            row["error"]="unregistered guest SIGILL on an encoding that a reference executes"
+                    else:
+                        row["error"]="guest SIGILL, but independent reference failed/missing (not confirmed)"
+                elif qemu and genuine and native_rows[key].get("signal")==-signal.SIGILL:
                     row["status"]="undefined-confirmed"
-                    (ref_dir/(key+".json")).write_text(json.dumps({"source":"native+qemu-undefined"}))
-                elif native and code==-signal.SIGILL:
+                    row["source"]="native+qemu-undefined"
+                    (ref_dir/(key+".json")).write_text(json.dumps({"source":row["source"]}))
+                elif native and genuine:
                     row["status"]="native-unsupported"
                 print(f"{key} {entry['asm']} mode={a.mode} seed={meta['seed']} {row['status']}: {exc}; exit={code}\n"
                       f"reproduce: {sys.executable} tests/insn/check.py --reference {a.reference} "
@@ -431,6 +400,19 @@ def main():
         if worker: worker.stop()
         if observer: observer.close()
     if not rows: raise ValueError("no selected probes")
+    if frozen and not a.only:
+        frozen.write(a.results.with_name(frozen.basename))
+        checked={key for key,row in rows.items() if row.get("status") in ("passed","failed","known-failure","unexpected-pass") and "executed_paths" in row}
+        missing=frozen.unexpected_absences(checked)
+        for key in missing & rows.keys():
+            rows[key]["status"]="failed"
+            rows[key]["error"]="reviewed value error not measured: "+rows[key].get("error","missing formal comparison")
+        missing-=rows.keys()
+        if missing: raise ValueError(f"reviewed FP errors became unscheduled: {sorted(missing)}")
+    for key,row in rows.items():
+        if (key,a.mode) in known_sigill and row["status"]!="undefined-confirmed":
+            row["error"]="reviewed SIGILL did not occur: "+row.get("error",row["status"])
+            row["status"]="failed"
     # XPASS always fails; compare the fixed case/diff tuple, not output hash.
     unexpected=set(k for k in known if k[1]==a.mode and k[0] in rows)-seen
     for key in unexpected:

@@ -10,6 +10,8 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from platform_health import health_errors
 REPO = HERE.parents[1]
 TABLE = "proxy/trampolines_arm64_to_x86_64-inl.h"
 
@@ -128,11 +130,28 @@ def inventory(root):
         if not methods or len(set(methods)) != len(methods):
             raise ValueError(f"Missing or duplicate interface registrations: {lib}")
         result.update(f"itf:{lib}:{itf}::{method}" for itf, method in methods)
+    maxal = cpp_text(bt / "android_api/libOpenMAXAL/digitalis_maxal_getinterface_override.cc")
+    xa_extra = re.findall(r'\bREGISTER_(?:CUSTOM_)?TRAMPOLINE\(\s*(XA\w+)\s*,\s*(\w+)\s*\)', maxal)
+    if not xa_extra or len(set(xa_extra)) != len(xa_extra):
+        raise ValueError("Missing or duplicate Digitalis MAXAL registrations")
+    result.update(f"itf:libOpenMAXAL:{itf}::{method}" for itf, method in xa_extra)
+    sles = cpp_text(bt / "android_api/libOpenSLES/digitalis_sles_callback_overrides.cc")
+    overrides = rows(array(sles, "NamedTrampolineOverride", "kDigitalisSlesCallbackOverrides"),
+                     "SLES callback overrides")
+    missing = {f"itf:libOpenSLES:{name}" for name in overrides} - result
+    if not overrides or missing:
+        raise ValueError(f"SLES callback override without interface registration: {sorted(missing)}")
     jni = json.loads((bt / "jni/api.json").read_text())
     functions = [f["name"] for f in jni["functions"]]
     if jni["interface"] != "JNIEnv" or not functions or len(set(functions)) != len(functions):
         raise ValueError("Invalid JNIEnv API inventory")
     result.update(f"jnienv:{name}" for name in functions)
+
+    vm = cpp_text(bt / "jni/jni_trampolines.cc")
+    methods = re.findall(r'"JavaVM::(\w+)"', vm)
+    if not methods or len(set(methods)) != len(methods):
+        raise ValueError("Missing or duplicate JavaVM registrations")
+    result.update(f"javavm:{name}" for name in methods)
 
     # Function-pointer dispatch (including entries never exported by a DSO).
     egl = (root / "libEGL/proxy/opengl_trampolines-inl.h").read_text()
@@ -163,6 +182,29 @@ def inventory(root):
 
 
 
+def retirement_rows(lines, source):
+    rows = {}
+    for line in lines.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        key, sep, reason = line.partition("\t")
+        if not sep or not key or not reason.strip() or key in rows:
+            raise ValueError(f"{source}: invalid or duplicate retirement row")
+        rows[key] = reason
+    return rows
+
+
+def retirement_errors(required, retired, before_required, before_retired):
+    # A retirement must document an actual disappearance, and historical
+    # entries can't be silently edited or dropped. A still-exported item is
+    # never made optional by declaring it retired.
+    return (before_required - required - retired.keys(),
+            (retired.keys() - before_retired.keys()) - (before_required - required),
+            required & retired.keys(),
+            {key for key, reason in before_retired.items() if retired.get(key) != reason})
+
+
+
 def base_sets(base):
     paths = [HERE.relative_to(REPO).as_posix() + "/" + f for f in
              ("not-yet-tested.txt", "checked.txt", "device-scenarios.txt")]
@@ -170,7 +212,7 @@ def base_sets(base):
         # Weekly/menu runs have no PR base. Pull/push use explicit base SHA.
         if os.environ.get("GITHUB_EVENT_NAME") in {"pull_request", "push"}:
             raise ValueError("PR/push has no coverage baseline")
-        return set(), set(), set()
+        return set(), set(), set(), {}
     if not re.fullmatch(r"[a-f0-9]{40}", base):
         raise ValueError("Invalid base SHA")
     old = set(subprocess.check_output(
@@ -178,11 +220,18 @@ def base_sets(base):
         cwd=REPO, text=True).splitlines())
     if not old:
         # First PR introducing this lane.
-        return set(), set(), set()
+        return set(), set(), set(), {}
     if old != set(paths):
         raise ValueError("Incomplete Android coverage baseline")
-    return tuple(names(subprocess.check_output(
+    retire_path = HERE.relative_to(REPO).as_posix() + "/retired.tsv"
+    prior = subprocess.check_output(["git", "ls-tree", "--name-only", base, "--", retire_path],
+                                    cwd=REPO, text=True)
+    retired = retirement_rows(subprocess.check_output(
+        ["git", "show", f"{base}:{retire_path}"], cwd=REPO, text=True),
+        retire_path) if prior.strip() else {}
+    sets = tuple(names(subprocess.check_output(
         ["git", "show", f"{base}:{p}"], cwd=REPO, text=True), p) for p in paths)
+    return (*sets, retired)
 
 
 def monotonic(pending, done, scenarios, before_pending, before_checked, before_scenarios):
@@ -191,13 +240,92 @@ def monotonic(pending, done, scenarios, before_pending, before_checked, before_s
             before_scenarios - scenarios)
 
 
+def same_value(left, right):
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def collect_receipts(directory, image, declared, corrupt):
+    results, errors, sdk, failed_platform = {}, [], {}, set()
+    boot_keys = {"boot:android17-x86_64", "program:arm64-numeric"}
+    assignments = {"boot": boot_keys, "app": declared - boot_keys}
+    for shard, expected_keys in assignments.items():
+        path = directory / f"android-{image}-{shard}" / "receipt.json"
+        if not path.is_file():
+            errors.append(f"Missing receipt shard: {shard}")
+            continue
+        receipt = json.loads(path.read_text())
+        if receipt.get("shard") != shard:
+            errors.append(f"Wrong shard identity: {path}")
+            continue
+        environment = health_errors(receipt.get("platform_health"), path.parent, require_prior=shard == "app")
+        if environment:
+            failed_platform.update(expected_keys)
+            errors.extend(f"{shard}: environment failure: {error}" for error in environment)
+        else:
+            print(f"{shard}: stable platform: {receipt['platform_health']['start']}")
+            print(f"{shard}: {receipt['platform_health']['feature_lines']}")
+        expected_gpu = "software"
+        if receipt.get("gpu_requested") != expected_gpu:
+            errors.append(f"Unexpected requested graphics mode for {shard}: {receipt.get('gpu_requested')}")
+        print(f"{shard}: requested GPU mode {receipt.get('gpu_requested')}")
+        metadata = receipt.get("sdk")
+        if not isinstance(metadata, dict) or not metadata.get("package_xml_verified_by_installed_list"):
+            errors.append(f"Missing SDK identity: {shard}")
+        else:
+            sdk[shard] = metadata
+            if image == "fixed" and metadata.get("image") != "system-images;android-37.0;google_apis;x86_64":
+                errors.append(f"Wrong fixed image: {metadata.get('image')}")
+        keys = set()
+        for row in receipt.get("results", []):
+            key = row.get("entry")
+            if not isinstance(key, str) or key in results or key not in expected_keys:
+                errors.append(f"Duplicate/unassigned result in {shard}: {key}")
+                continue
+            keys.add(key)
+            if set(("expected", "actual", "status")) - row.keys():
+                errors.append(f"Incomplete measurement: {key}")
+                continue
+            if key == corrupt:
+                row["actual"] = {"deliberately_corrupted": True}
+            results[key] = row
+        for missing in sorted(expected_keys - keys):
+            errors.append(f"Missing receipt entry: {missing}")
+        if shard == "boot":
+            if len(receipt.get("vectors", [])) != 5 or not receipt.get("negative_control"):
+                errors.append("Missing actual arithmetic vectors/negative control")
+    if len(sdk) == 2:
+        for field in ("image", "image_revision", "emulator_revision"):
+            if sdk["boot"].get(field) != sdk["app"].get(field):
+                errors.append(f"SDK revisions differ across shards: {field}")
+    if corrupt and corrupt not in results:
+        raise ValueError(f"Unknown negative-control entry: {corrupt}")
+    done = set()
+    for entry, row in sorted(results.items()):
+        status = row["status"]
+        if entry in failed_platform:
+            errors.append(f"Unverified: {entry}: environment failure; {status}: {row.get('diagnostic', '')}")
+        elif status != "observed":
+            errors.append(f"Unverified: {entry}: test target/fixture failure (platform stable): {status}: {row.get('diagnostic','')}")
+        elif same_value(row["actual"], row["expected"]):
+            done.add(entry)
+            print(f"Matched value: {entry}")
+        else:
+            errors.append(f"Value mismatch: {entry}")
+            print(f"Expected: {json.dumps(row['expected'], ensure_ascii=True)}", file=sys.stderr)
+            print(f"Actual:   {json.dumps(row['actual'], ensure_ascii=True)}", file=sys.stderr)
+    return done, errors
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api", type=Path, help="Patched native_bridge_support/android_api")
     parser.add_argument("--write-inventory", type=Path)
     parser.add_argument("--write-unregistered-extras", type=Path)
     parser.add_argument("--inventory", type=Path)
-    parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--receipts", type=Path)
+    parser.add_argument("--image-mode", choices=("fixed", "latest"))
+    parser.add_argument("--corrupt-entry")
     parser.add_argument("--table", type=Path)
     parser.add_argument("--base")
     args = parser.parse_args()
@@ -212,31 +340,24 @@ def main():
     if not args.inventory.is_file():
         print("Missing Android inventory from component job")
         raise SystemExit(1)
-    if args.receipt.is_file():
-        receipt = json.loads(args.receipt.read_text())
-    else:
-        print("No guest receipt: the emulator or shared setup did not complete.")
-        receipt = {}
     required = names(args.inventory.read_text(), "build inventory")
-    done = set(receipt.get("checked", []))
-    rows = receipt.get("vectors", [])
-    for i in range(5):
-        row = next((v for v in rows if v["case"] == i), None)
-        if not row:
-            print(f"- ARM64 vector {i}: not reached")
-        else:
-            print(f"- ARM64 vector {i} ({row['a']},{row['b']}): {row['status']}; "
-                  f"expected={row.get('expected', 'see diagnostic')}; "
-                  f"actual={row.get('actual', 'not recorded')} {row.get('diagnostic','')}")
-
     pending = names((HERE / "not-yet-tested.txt").read_text(), "pending")
     declared = names((HERE / "checked.txt").read_text(), "checked")
+    done, measurement_errors = collect_receipts(args.receipts, args.image_mode, declared, args.corrupt_entry)
+    for error in measurement_errors: print(error, file=sys.stderr)
     scenarios = names((HERE / "device-scenarios.txt").read_text(), "device scenarios")
-    before_pending, before_checked, before_scenarios = base_sets(args.base)
+    before_pending, before_checked, before_scenarios, before_retired = base_sets(args.base)
+    retired = retirement_rows((HERE / "retired.tsv").read_text(), "retired")
     omitted = required - pending - done
     stale = (pending & done) | ((done | pending) - required)
     regression, reopened, missing_scenarios = monotonic(
         pending, done, scenarios, before_pending, before_checked, before_scenarios)
+    if args.base and args.base != "0"*40:
+        retirement = retirement_errors(required, retired, before_pending | before_checked, before_retired)
+    else:
+        retirement = (set(), set(), required & retired.keys(), set())
+    regression -= retired.keys()
+    missing_scenarios -= retired.keys()
     undeclared = declared ^ done
     if args.table:
         args.table.write_text("item\tstatus\n" + "".join(
@@ -247,11 +368,15 @@ def main():
     errors = (("Unaccounted", omitted), ("Stale/unknown", stale),
               ("Previously checked but not checked now", regression),
               ("Reopened checked item", reopened), ("Deleted device scenario", missing_scenarios),
-              ("Declared/receipt disagreement", undeclared))
+              ("Declared/receipt disagreement", undeclared),
+              ("Removed without retirement", retirement[0]),
+              ("Retirement lacks removed baseline entry", retirement[1]),
+              ("Retired but still in denominator", retirement[2]),
+              ("Changed or deleted past retirement", retirement[3]))
     for title, diff in errors:
         for item in sorted(diff):
             print(f"{title}: {item}", file=sys.stderr)
-    if any(diff for _, diff in errors):
+    if measurement_errors or any(diff for _, diff in errors):
         raise SystemExit(1)
 
 

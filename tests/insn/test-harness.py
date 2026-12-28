@@ -42,50 +42,8 @@ with tempfile.TemporaryDirectory() as tmp:
         worker.stop()
     print("Batched probe, SP-independent capture, warm and repeated measurement validated.")
 
-# CI-only terminal-diagnostic regression: do not confuse a hung runner after
-# an unhandled guest signal with a protocol timeout or with an OS SIGILL exit.
-# The synthetic children are ours and are always stopped by Worker.stop().
-worker=check.Worker([sys.executable,"-c",
-    "import sys,time; print('Undefined arm64 instruction 0x0e000020 at 0x1234',file=sys.stderr,flush=True); print('Guest signal 4 (fault_addr=0x1234, pc=0x1234) has no guest handler',file=sys.stderr,flush=True); time.sleep(60)"],
-    terminal_diagnostics=True)
-try:
-    try:
-        check.strict_read(worker.proc.stdout.fileno(),1,timeout=5,stalled=worker.check_terminal)
-    except check.GuestFault as exc:
-        if exc.guest_signal!=4 or exc.guest_pc!=0x1234 or worker.proc.poll() is not None:
-            raise ValueError("terminal guest diagnostic was confused with host process exit")
-        probe={"word":"0e000020","pc":0x1234}
-        receipt=exc.evidence
-        if not check.unsupported_guest_rejection(False,receipt,probe):
-            raise ValueError("exact unsupported diagnostic was not recognized")
-        negatives=(
-            (True,receipt,probe),                         # decoder says supported
-            (False,receipt,{**probe,"word":"0e000021"}), # wrong word
-            (False,receipt,{**probe,"pc":0x1238}),        # wrong PC
-            (False,{**receipt,"fault_addr":0x1238},probe),
-            (False,{**receipt,"undefined_line":None},probe),
-            (False,{**receipt,"signal_line":receipt["signal_line"].replace("fault_addr=0x1234","fault_addr=0x1238")},probe),
-            (False,{**receipt,"signal":9},probe),         # host SIGKILL is not SIGILL
-        )
-        if any(check.unsupported_guest_rejection(*case) for case in negatives):
-            raise ValueError("accepted a supported instruction or an inexact/absent guest fault")
-    else:
-        raise ValueError("unhandled guest signal was not detected while waiting for the result")
-finally:
-    worker.stop()
-worker=check.Worker([sys.executable,"-c","import time; time.sleep(60)"],terminal_diagnostics=True)
-try:
-    try:
-        check.strict_read(worker.proc.stdout.fileno(),1,timeout=.25,stalled=worker.check_terminal)
-    except check.GuestFault as exc:
-        raise ValueError("silent worker timeout incorrectly classified as a guest signal") from exc
-    except check.ProbeError as exc:
-        if str(exc)!="read timeout": raise
-    else:
-        raise ValueError("silent result timeout was not rejected")
-finally:
-    worker.stop()
-print("Explicit guest fault is distinct from a silent timeout and the host return code.")
+# The host tracer and ISA checks belong to the same cheap CI protocol gate.
+subprocess.run([sys.executable, "-I", "-B", str(oracle.HERE/"test-fp-protocol.py")], check=True)
 
 # The vector severity descriptor is intentionally not an oracle. These tests
 # concern accurate output semantics only, and the raw mismatch remains red.

@@ -1,0 +1,274 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index fa87dd38..61689245 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -15185,7 +15185,7 @@ void HeavyOptimizerFrontend::AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArg
+       const bool is_signed_to_unsigned =
+           (args.opcode == Decoder::AdvSimdShiftImmOpcode::kSqshrun) ||
+           (args.opcode == Decoder::AdvSimdShiftImmOpcode::kSqrshrun);
+-      if (src_bits == 32 && !is_saturating_signed && !host_platform::kHasSSE4_1) {
++      if (!host_platform::kHasSSE4_1) {
+         UndefinedReturningVoid();
+         return;
+       }
+@@ -15210,15 +15210,16 @@ void HeavyOptimizerFrontend::AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArg
+       FpRegister xn = AllocTempSimdReg();
+       builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+ 
+-      // xcarry holds the SQRSHRUN pre-shift rounding carry (0/1 per lane);
+-      // computed while xn is intact, added back after the arithmetic shift.
++      // A pre-clamped rounding add can hide saturation when shifting by
++      // the destination width. Add the carry after the shift in that case.
++      const bool use_carry = is_signed_to_unsigned || narrow_rshift == src_bits / 2;
+       FpRegister xcarry;
+       if (is_rounding) {
+         const uint64_t round_lane = uint64_t{1} << (narrow_rshift - 1);
+         const uint64_t round_pattern =
+             (src_bits == 16) ? round_lane * uint64_t{0x0001000100010001ULL}
+                              : round_lane * uint64_t{0x0000000100000001ULL};
+-        if (is_saturating_unsigned) {
++        if (is_saturating_unsigned && !use_carry) {
+           FpRegister xround = broadcast(round_pattern);
+           if (src_bits == 16) {
+             // PADDUSW: unsigned-saturating word add (SSE2).
+@@ -15236,8 +15237,8 @@ void HeavyOptimizerFrontend::AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArg
+             GenRaw<x86_64::PminudXRegXReg>(xn.machine_reg(), xclamp.machine_reg());
+             GenRaw<x86_64::PadddXRegXReg>(xn.machine_reg(), xround.machine_reg());
+           }
+-        } else if (is_signed_to_unsigned) {
+-          // SQRSHRUN carry-bit identity: isolate bit (cnt-1) of each lane into
++        } else if (use_carry) {
++          // Rounding carry-bit identity: isolate bit (cnt-1) of each lane into
+           // bit 0 (shift it to the top, then logically back). No wide add ->
+           // no premature saturation.
+           xcarry = AllocTempSimdReg();
+@@ -15288,8 +15289,8 @@ void HeavyOptimizerFrontend::AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArg
+         }
+       }
+ 
+-      if (is_rounding && is_signed_to_unsigned) {
+-        // SQRSHRUN: add the pre-shift rounding carry. Post-shift magnitudes
++      if (is_rounding && use_carry) {
++        // Add the pre-shift rounding carry. Post-shift magnitudes
+         // are small (|x>>cnt| <= INT*_MAX>>1), so a plain PADD cannot overflow
+         // before the unsigned clamp below.
+         if (src_bits == 16) {
+@@ -15302,6 +15303,12 @@ void HeavyOptimizerFrontend::AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArg
+       // PACKUS treats the wide input as signed. Every valid UQ(R)SHRN
+       // shifts right by at least one, so the sign bit is already clear.
+       // SQ(R)SHRUN retains negative inputs for PACKUS to clamp to zero.
++      // Without rounding, a full narrowing shift of unchanged signedness fits.
++      const bool check_qc = is_rounding || is_signed_to_unsigned || narrow_rshift < src_bits / 2;
++      FpRegister wide = AllocTempSimdReg();
++      if (check_qc) {
++        GenRaw<x86_64::MovdqaXRegXReg>(wide.machine_reg(), xn.machine_reg());
++      }
+       if (src_bits == 16) {
+         if (is_saturating_signed) {
+           GenRaw<x86_64::PacksswbXRegXReg>(xn.machine_reg(), xn.machine_reg());
+@@ -15313,6 +15320,25 @@ void HeavyOptimizerFrontend::AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArg
+       } else {
+         GenRaw<x86_64::PackusdwXRegXReg>(xn.machine_reg(), xn.machine_reg());
+       }
++      if (check_qc) {
++        // Re-expand the packed result. Comparing whole dwords covers all
++        // eight halfwords too. A mask below 15 sets bit 27 after subtraction.
++        FpRegister exact = AllocTempSimdReg();
++        if (src_bits == 16) {
++          if (is_saturating_signed) {
++            GenRaw<x86_64::PmovsxbwXRegXReg>(exact.machine_reg(), xn.machine_reg());
++          } else {
++            GenRaw<x86_64::PmovzxbwXRegXReg>(exact.machine_reg(), xn.machine_reg());
++          }
++        } else if (is_saturating_signed) {
++          GenRaw<x86_64::PmovsxwdXRegXReg>(exact.machine_reg(), xn.machine_reg());
++        } else {
++          GenRaw<x86_64::PmovzxwdXRegXReg>(exact.machine_reg(), xn.machine_reg());
++        }
++        GenRaw<x86_64::PcmpeqdXRegXReg>(exact.machine_reg(), wide.machine_reg());
++        Register bits = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(exact.machine_reg()));
++        EmitOrFpsrQc(std::get<0>(GenInPlace<x86_64::SublRegImm>(bits, int32_t{15})));
++      }
+       SetVRegNarrow(args.rd, xn, args.q);
+       return;
+     }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 2093f97e..f4a3a901 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -17308,6 +17308,23 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SqshrnVec8B) {
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0x0000000000000000ULL);  // Q=0 upper zero
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, NarrowRoundingCarrySetsStickyQc) {
++  static const uint32_t code[] = {SqrshrnVec(false, 1, 0, 0, 1),
++                                  UqshrnVec(false, 1, 0, 2, 3)};
++  for (uint32_t initial : {1u, (1u << 27) | 1u}) {
++    for (uint64_t top : {0x7f7fULL, 0x7f80ULL}) {
++      SetV128(&state_, 1, 0, top << 48);
++      SetV128(&state_, 3, ~0ULL, ~0ULL);
++      state_.cpu.emulated_fpsr = initial;
++      bool ok = false;
++      RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
++      ASSERT_TRUE(ok);
++      EXPECT_EQ(VLo64(&state_, 0), 0x7f00000000000000ULL);
++      EXPECT_EQ(state_.cpu.emulated_fpsr, initial | (top == 0x7f80 ? 1u << 27 : 0u));
++    }
++  }
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, UnsignedNarrowAfterOneBitShift) {
+   // All ones must saturate to 65535. SHRN truncates 0x10000 to zero.
+   static const uint32_t code[] = {UqshrnVec(true, 3, 7, 0, 0), ShrnVec(false, 3, 7, 2, 1)};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 9d81936a..1309bdb8 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -42668,6 +42668,20 @@ TEST_F(Arm64LiteTranslateRegionTest, UqshrnVec8BShift5) {
+   }
+ }
+ 
++TEST_F(Arm64LiteTranslateRegionTest, UnsignedNarrowRecordsOnlySaturation) {
++  static const uint32_t code[] = {kUqshrn2Vec16B_5};
++  for (uint32_t initial : {0u, 1u << 27}) {
++    for (unsigned value : {8191u, 8192u}) {
++      uint16_t in[8] = {};
++      in[7] = static_cast<uint16_t>(value);
++      std::memcpy(&state_.cpu.v[1], in, 16);
++      state_.cpu.emulated_fpsr = initial;
++      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++      EXPECT_EQ(state_.cpu.emulated_fpsr, initial | (value == 8192 ? 1u << 27 : 0u));
++    }
++  }
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, Uqshrn2Vec16BShift5) {
+   uint16_t in[8]  = {0x0000, 0xFFFF, 0x8001, 0x4321, 0x1FFF, 0x0FFF, 0x00FF, 0xCAFE};
+   uint8_t  vd[16] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index fa5bc6d1..910f82cd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -541,9 +541,7 @@ class LiteTranslator {
+   // Zero the upper 64 bits (Q=0 / D-register semantics).
+   void MaskLow64(SimdRegister xmm) { as_.Movq(xmm, xmm); }
+ 
+-  // Of the saturating instructions only the shifts by register and the additions
+-  // and subtractions of 64-bit lanes set FPSR.QC, here and in the heavy tier:
+-  // they have to look for the overflow anyway.
++  // Set the sticky saturation bit without disturbing other FPSR bits.
+   void SetFpsrQc() {
+     as_.Orl({.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)},
+             int32_t{1 << 27});
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc
+index 4602db2d..ce550dac 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_pairwise_shift.inc
+@@ -2350,8 +2350,15 @@
+           success_ = false; return;
+         }
+         as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
+-        // SQRSHRUN computes its rounding carry pre-shift into xcarry and adds
+-        // it after the arithmetic shift (see below); other forms leave it unused.
++        const bool pack_vector = !args.scalar && src_bits <= 32 &&
++                                 (is_saturating_unsigned || uses_signed_shift);
++        if (pack_vector && !host_platform::kHasSSE4_1) {
++          success_ = false;
++          return;
++        }
++        // Keep a carry out of the source lane observable for FPSR.QC.
++        const bool use_carry = is_saturating_signed_to_unsigned ||
++                               (pack_vector && narrow_rshift == src_bits / 2);
+         SimdRegister xcarry = no_simd_register;
+         if (is_rounding) {
+           // Broadcast the per-lane rounding constant (1 << (rshift - 1))
+@@ -2378,14 +2385,14 @@
+           // SQRSHRUN does not use a broadcast rounding addend (it uses the
+           // carry-bit identity below), so skip building xround for it.
+           SimdRegister xround = no_simd_register;
+-          if (!is_saturating_signed_to_unsigned) {
++          if (!use_carry) {
+             xround = AllocTempSimdReg();
+             if (xround == no_simd_register) { success_ = false; return; }
+             as_.Movq(r1, static_cast<int64_t>(round_pattern));
+             as_.Movq(xround, r1);
+             as_.Pinsrq(xround, r1, int8_t{1});
+           }
+-          if (is_saturating_unsigned) {
++          if (is_saturating_unsigned && !use_carry) {
+             switch (src_bits) {
+               case 16:
+                 as_.Paddusw(xn, xround);
+@@ -2406,7 +2413,7 @@
+               }
+               // src_bits == 64 already bailed above.
+             }
+-          } else if (is_saturating_signed_to_unsigned) {
++          } else if (use_carry) {
+             // SQRSHRUN: the rounding-add must NOT saturate at INT_MAX before
+             // the shift.  When shift == dst_bits, a source within round_const
+             // of INT_MAX rounds up to a MID-RANGE unsigned output (not the
+@@ -2487,7 +2494,7 @@
+             case 64: as_.Psrlq(xn, cnt); break;
+           }
+         }
+-        if (is_rounding && is_saturating_signed_to_unsigned) {
++        if (is_rounding && use_carry) {
+           // SQRSHRUN: add the rounding carry (0/1 per lane) computed pre-shift.
+           // Post-shift values are small (|x>>cnt| ≤ INT*_MAX>>1), so a plain
+           // PADDW/PADDD cannot overflow before the unsigned clamp below.
+@@ -2496,6 +2503,54 @@
+             case 32: as_.Paddd(xn, xcarry); break;
+           }
+         }
++        if (pack_vector) {
++          // PACKUS takes signed input. A logical right shift by at least
++          // one clears the sign bit, including after a full-width carry.
++          as_.Movdqa(xmask, xn);
++          if (src_bits == 16) {
++            if (is_saturating_signed) {
++              as_.Packsswb(xmask, xmask);
++            } else {
++              as_.Packuswb(xmask, xmask);
++            }
++          } else if (is_saturating_signed) {
++            as_.Packssdw(xmask, xmask);
++          } else {
++            as_.Packusdw(xmask, xmask);
++          }
++          if (is_rounding || is_saturating_signed_to_unsigned || narrow_rshift < src_bits / 2) {
++            SimdRegister exact = AllocTempSimdReg();
++            if (!success()) return;
++            if (src_bits == 16) {
++              if (is_saturating_signed) {
++                as_.Pmovsxbw(exact, xmask);
++              } else {
++                as_.Pmovzxbw(exact, xmask);
++              }
++            } else if (is_saturating_signed) {
++              as_.Pmovsxwd(exact, xmask);
++            } else {
++              as_.Pmovzxwd(exact, xmask);
++            }
++            as_.Pcmpeqd(exact, xn);
++            SpillNzcv();
++            as_.Movmskps(r1, exact);
++            as_.Cmpl(r1, int32_t{15});
++            auto* fits = as_.MakeLabel();
++            as_.Jcc(Assembler::Condition::kEqual, *fits);
++            SetFpsrQc();
++            as_.Bind(fits);
++          }
++          if (args.q) {
++            as_.Movq(xn, {.base = Assembler::rbp, .disp = vd_off});
++            as_.Punpcklqdq(xn, xmask);
++            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
++          } else {
++            MaskLow64(xmask);
++            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmask);
++          }
++          return;
++        }
+         if (is_saturating_signed) {
+           // Clamp each src-element-wide lane to the signed dst range:
+           //   dst 8:  [-128, 127] as signed 16-bit = [0xFF80, 0x007F].
