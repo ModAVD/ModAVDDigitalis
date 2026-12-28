@@ -85,6 +85,29 @@ def exact_guest_undefined(evidence,entry):
                 and int(word[2],16)==int(sig[1],16)==int(sig[2],16)==entry["pc"])
 
 
+def guest_rejection_status(defined,evidence,entry,source,native,qemu):
+    """Runtime rejection cannot turn a supported decoding into a pass."""
+    if defined is not False or not exact_guest_undefined(evidence,entry):
+        return None
+    if (not native or not qemu or native.get("word")!=entry["word"] or qemu.get("word")!=entry["word"]
+            or native.get("pc")!=entry["pc"] or qemu.get("pc")!=entry["pc"]):
+        return None
+    native_sigill=(native.get("status")=="native-unsupported" and native.get("signal")==-signal.SIGILL)
+    qemu_sigill=(qemu.get("status")=="undefined-confirmed" and qemu.get("signal")==-signal.SIGILL)
+    if source=="native+qemu-undefined" and native_sigill and qemu_sigill:
+        return "undefined-confirmed"
+    # A real architectural value with a decoder-negative receipt is not an
+    # undefined architecture encoding. Keep this as a product capability
+    # rejection, with the original independently observed value available.
+    if source=="native+qemu" and native.get("status")=="passed" and qemu.get("status")=="passed" and qemu.get("source")==source:
+        return "decoder-unsupported-confirmed"
+    if source=="native-only-qemu-sigill" and native.get("status")=="passed" and qemu.get("status")=="reference-native-only" and qemu.get("signal")==-signal.SIGILL:
+        return "decoder-unsupported-confirmed"
+    if source=="qemu" and native_sigill and qemu.get("status")=="passed" and qemu.get("source")==source:
+        return "decoder-unsupported-confirmed"
+    return None
+
+
 def strict_write(fd,data):
     deadline=time.monotonic()+60
     view=memoryview(data)
@@ -240,6 +263,17 @@ def main():
     receipts=load_receipts(a.inventory)
     profile=a.mode in ("lite-translate-or-interpret","two-gear")
     known=load_known()
+    ref_receipts={}
+    if a.mode in oracle.MODES and meta["category"].startswith("mem-"):
+        for ref in ("native","qemu"):
+            report=a.reference/(ref+".json")
+            # A missing reference result must not remove the remaining shards
+            # from the report. Nothing can be confirmed using this absence.
+            if report.is_file():
+                data=json.loads(report.read_text())
+                if (data.get("mode")==ref and data.get("category")==meta["category"]
+                        and data.get("seed")==meta["seed"]):
+                    ref_receipts[ref]=data["rows"]
     seen=set()
     rows={}
     began=time.monotonic()
@@ -378,19 +412,37 @@ def main():
                     row["guest_undefined"]=exc.evidence
                     # The host may hang after its own explicit terminal guest
                     # signal. Keep the host exit (-SIGKILL, etc.) separate.
-                    if exact_guest_undefined(exc.evidence,entry):
-                        answer_path=a.reference/"answers"/(key+".json")
-                        if answer_path.is_file():
-                            source=json.loads(answer_path.read_text())["source"]
-                            if source in ("native+qemu","native-only-qemu-sigill","qemu",
-                                          "native+qemu-undefined","native-and-pinned-qemu-sigill"):
-                                row["status"]="undefined-confirmed"
-                                row["source"]=source
-                                row["reference_supported"]=source in ("native+qemu","native-only-qemu-sigill","qemu")
-                        if row["status"]!="undefined-confirmed":
-                            row["error"]="guest SIGILL, missing independent reference receipt"
-                    else:
+                    answer_path=a.reference/"answers"/(key+".json")
+                    try:
+                        source=json.loads(answer_path.read_text())["source"] if answer_path.is_file() else None
+                    except (OSError,ValueError,KeyError):
+                        source=None
+                    row["source"]=source
+                    status=guest_rejection_status(defined,exc.evidence,entry,source,
+                                ref_receipts.get("native",{}).get(key),ref_receipts.get("qemu",{}).get(key))
+                    if status=="decoder-unsupported-confirmed":
+                        # Check the real reference record is still present,
+                        # complete and bound to this run (never merely a label).
+                        reference_path=a.reference/"answers"/(key+".z")
+                        if not reference_path.is_file():
+                            status=None
+                        else:
+                            try:
+                                reference=zlib.decompress(reference_path.read_bytes())
+                            except (OSError,zlib.error):
+                                reference=b""
+                            if len(reference)!=len(blobs)*oracle.RECORD:
+                                status=None
+                            else:
+                                row["reference_value_sha256"]=hashlib.sha256(reference).hexdigest()
+                    if status is not None:
+                        row["status"]=status
+                    elif not exact_guest_undefined(exc.evidence,entry):
                         row["error"]="guest SIGILL at a different word/PC; not a tested target"
+                    elif defined:
+                        row["error"]="supported decoder word raised guest SIGILL; not a confirmed unsupported instruction"
+                    else:
+                        row["error"]="guest SIGILL without independent complete reference classification"
                 elif digitalis and meta["category"].startswith("mem-") and code==-signal.SIGILL:
                     row["error"]="host SIGILL without exact guest word/PC; no target attribution"
                 elif (digitalis and code==-signal.SIGILL and isinstance(entry["chain"],dict)
@@ -420,7 +472,7 @@ def main():
                     row["status"]="undefined-confirmed"
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":"native+qemu-undefined"}))
                 elif qemu and defined and code==-signal.SIGILL and native_rows[key].get("signal")==-signal.SIGILL:
-                    row["status"]="reference-awaiting-guest-undefined" if meta["category"].startswith("mem-") else "reference-unavailable";row["source"]="native-and-pinned-qemu-sigill"
+                    row["status"]="reference-unavailable";row["source"]="native-and-pinned-qemu-sigill"
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":row["source"]}))
                 elif native and code==-signal.SIGILL:
                     row["status"]="native-unsupported"

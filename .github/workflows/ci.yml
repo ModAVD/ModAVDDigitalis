@@ -433,6 +433,7 @@ jobs:
             deferred.tsv
             native-defined-guest-undefined.tsv
             both-references-guest-undefined.tsv
+            decoder-unsupported.tsv
             errors.json
             memory-scenarios.tsv
             memory-operand-constraints.tsv

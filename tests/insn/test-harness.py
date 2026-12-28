@@ -38,6 +38,26 @@ for text,expected in ((terminal,True),
     finally: worker.stop()
 assert not check.exact_guest_undefined({"signal":4,"word":"dd56fb5f","pc":0x403650},entry)
 print("Terminal guest fault evidence requires the same raw word, PC and signal; no bare SIGKILL or timeout.")
+u,s=terminal.splitlines()
+evidence=check.GuestUndefined(entry["word"],entry["pc"],u,s).evidence
+nr={**entry,"status":"native-unsupported","signal":-4}
+qr={**entry,"status":"undefined-confirmed","signal":-4}
+nv={**entry,"status":"passed"}
+qv={**entry,"status":"passed","source":"native+qemu"}
+assert check.guest_rejection_status(False,evidence,entry,"native+qemu-undefined",nr,qr)=="undefined-confirmed"
+assert check.guest_rejection_status(False,evidence,entry,"native+qemu",nv,qv)=="decoder-unsupported-confirmed"
+for n,q,source in ((nr,qr,"native+qemu-undefined"),(nv,qv,"native+qemu")):
+    # A supported decoded instruction's actual SIGILL must remain a failure,
+    # even with a perfectly formed guest diagnostic and reference receipts.
+    assert check.guest_rejection_status(True,evidence,entry,source,n,q) is None
+    assert check.guest_rejection_status(False,None,entry,source,n,q) is None
+    assert check.guest_rejection_status(False,{**evidence,"word":"dd56fb5e"},entry,source,n,q) is None
+    assert check.guest_rejection_status(False,evidence,entry,source,None,q) is None
+    assert check.guest_rejection_status(False,evidence,entry,source,n,{**q,"pc":entry["pc"]+4}) is None
+assert check.guest_rejection_status(False,evidence,entry,"native+qemu-undefined",{**nr,"signal":-9},qr) is None
+assert check.guest_rejection_status(False,evidence,entry,"native+qemu-undefined",nv,qv) is None
+assert check.guest_rejection_status(False,evidence,entry,"native+qemu",nr,qr) is None
+print("Supported decoder SIGILL remains a failure; two independent SIGILL and architecture-value rejection are separate.")
 
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)

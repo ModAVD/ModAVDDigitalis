@@ -18,7 +18,7 @@ ORDER=re.compile(r"ldar[bh]?|stlr[bh]?|ldlar[bh]?|stllr[bh]?|ldapr[bh]?")
 EXCL=re.compile(r"(?:ld|st)(?:a|l)?x(?:r[bh]?|p)|ld(?:a)?txr|st(?:l)?txr")
 LSE=re.compile(r"(?:(?:ld|st)(?:add|clr|eor|set|smax|smin|umax|umin)|swp)(?:a|l|al)?[bh]?")
 CAS=re.compile(r"cas(p?)(?:a|l|al)?(?:[bht])?")
-RCWCAS=re.compile(r"rcwcas(?:a|l|al)?")
+RCW=re.compile(r"rcws?(?:cas|clr|set|swp)p?(?:a|l|al)?")
 LSE128={op+s for op in ("swpp","ldclrp","ldsetp") for s in ("","a","l","al")}
 LSUI_RMW=re.compile(r"ldt(?:add|clr)(?:a|l|al)?|swpt(?:a|l|al)?")
 LSUI_PAIR={"ldtp","ldtnp","sttp","sttnp"}
@@ -41,7 +41,7 @@ def form(n,mn):
     if mn in BARRIERS: return Form(mn,"mem-order")
     if ORDER.fullmatch(mn) or mn=="stilp": return Form(mn,"mem-order")
     if EXCL.fullmatch(mn): return Form(mn,"mem-exclusive")
-    if LSE.fullmatch(mn) or CAS.fullmatch(mn) or RCWCAS.fullmatch(mn) or mn in LSE128 or LSUI_RMW.fullmatch(mn):
+    if LSE.fullmatch(mn) or CAS.fullmatch(mn) or RCW.fullmatch(mn) or mn in LSE128 or LSUI_RMW.fullmatch(mn):
         return Form(mn,"mem-lse")
     if STRUCT.fullmatch(mn): return Form(mn,"mem-structure")
     if mn in PAIR: return Form(mn,"mem-pair")
@@ -57,11 +57,11 @@ def restricted(n,f):
     # Never assume a particular implementation's writeback choice. Other
     # layouts of each instruction remain tested, including non-writeback aliases.
     rn,rt,rt2,rs=(n>>5&31,n&31,n>>10&31,n>>16&31)
-    if RCWCAS.fullmatch(f.name):
+    if RCW.fullmatch(f.name):
         # Arm DDI0602's RCWCAS description is specific to checked page-table
         # updates, not an ordinary CAS. Keep these exact words pending; a
         # separate architectural oracle is needed, not re-labelled CAS values.
-        return "RCWCAS-needs-an-independent-RCW-check-result-not-general-CAS"
+        return "RCW/THE-needs-independent-checked-memory-domain-result"
     if MOPS.fullmatch(f.name):
         if f.name.startswith("setg"):
             return "SETG-requires-observed-allocation-tags-not-ordinary-BSS"
