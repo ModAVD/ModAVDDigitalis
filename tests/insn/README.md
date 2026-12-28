@@ -165,3 +165,6 @@ and earlier run 52204264998. Do not count these as tested:
   execution-tier evidence.
 
 All other cases keep the original comparison and exact execution-tier gates.
+Every seed preserves all 18 default inputs; only the additional 32 weekly or
+two non-default manual inputs vary. This batch registers no wrong-value
+results, so any mismatch, including a random-tail mismatch, remains red.

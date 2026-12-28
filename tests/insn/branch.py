@@ -114,8 +114,11 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
     n=int(entry["word"],16); form=decode(n); ret=[]
     # Enumerate every NZCV bit pattern, and both outcomes of bit/zero tests.
     # Indirect targets alternate between two distinct mapped sentinels.
-    for i in range(16+(32 if weekly else 2)):
-        rng=random.Random((0xb83 if i<16 else seed)+i)
+    # The canonical 18 inputs, including the final two default-seed samples,
+    # remain unchanged for every run. Only the additional tail may vary.
+    for i in range(18+tail_inputs(seed,weekly)):
+        stream=0xb83 if i<16 else 54017 if i<18 else seed
+        rng=random.Random(stream+i)
         buf=bytearray(rng.getrandbits(8) for _ in range(layout.size))
         def put(name,v):
             at,size=layout.offset[name]; buf[at:at+size]=v.to_bytes(size,"little")
