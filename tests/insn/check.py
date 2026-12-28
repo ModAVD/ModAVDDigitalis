@@ -304,7 +304,7 @@ def load_known():
     return rows
 
 
-def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None,compact=False):
+def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None,compact=False,random_from=None):
     if len(expected)!=len(actual): raise ProbeError("reference or result length changed")
     observations=[]; accepted=set()
     for i,blob in enumerate(blobs):
@@ -330,10 +330,77 @@ def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None,compact=Fals
             accepted.add(key)
         else:
             observations.append(observed)
-            if compact and len(observations) > 1: continue  # keep the console small; the job artifacts retain the exact differences
+            if (random_from is not None and i>=random_from) or (compact and len(observations)>1):
+                continue  # exact random differences are retained in the result; report new fields separately
             print(json.dumps({**observed,"encoding":entry["word"],"asm":entry["asm"],"seed":seed,
                               "input_bytes":blob.hex()}),file=sys.stderr)
     return observations,accepted
+
+
+def memory_field_class(name):
+    # A misplaced write may cross the measured area's sentinel at a different
+    # address on a fresh random input. Keep the actual differing bytes/field
+    # names, but compare the three memory areas as one reviewed field class.
+    return "memory" if name in ("memory","pre_guard","post_guard") else name
+
+
+def memory_random_novel_fields(diffs,reviewed):
+    return sorted({d["field"] for d in diffs if memory_field_class(d["field"]) not in reviewed})
+
+
+def memory_input_tier(row,mode,case):
+    witnesses=row.get("memory_index_witness")
+    if witnesses is not None:
+        return witnesses[case]["path"],"exact-input-mailbox"
+    if mode=="interpret-only":
+        return "I","configured-interpret-only"
+    if row.get("tier_evidence_errors"):
+        return "?","required-tier-evidence-missing"
+    expected=row["expected_tier"]
+    return {"heavy":"H","lite":"L","interpreter":"I"}[expected],(
+        "latest-installed-region" if expected in ("heavy","lite") else "support-receipt-no-region")
+
+
+def memory_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row):
+    # Only the fixed prefix is eligible for exact reviewed mismatch matching.
+    # No random input may consume an existing fixed receipt (or vice versa).
+    limit=len(blobs)-tail
+    if not 0<=tail<len(blobs):
+        raise ProbeError("invalid memory random input count")
+    reviewed={(entry["key"],mode,i):known[entry["key"],mode,i] for i in range(limit)
+              if (entry["key"],mode,i) in known}
+    wrong,accepted=mismatch(expected,actual,blobs,entry,mode,seed,reviewed,stack,random_from=limit)
+    fixed=[w for w in wrong if w["case"]<limit]
+    missing=sorted(i for k,m,i in reviewed.keys()-accepted)
+    fields={memory_field_class(d["field"]) for record in reviewed.values() for d in record["diffs"]}
+    random=[]; novel=[]
+    for w in wrong:
+        case=w["case"]
+        if case<limit:
+            continue
+        unexpected=memory_random_novel_fields(w["diffs"],fields)
+        tier,basis=memory_input_tier(row,mode,case)
+        start=case*oracle.RECORD
+        receipt={**w,"input_bytes":blobs[case].hex(),
+                 "expected_bytes":expected[start:start+oracle.RECORD].hex(),
+                 "actual_bytes":actual[start:start+oracle.RECORD].hex(),
+                 "tier":tier,"tier_basis":basis,"unreviewed_fields":unexpected}
+        random.append(receipt)
+        if unexpected:
+            novel.append(case)
+    # Fixed exact input/field/byte differences and missing reviewed cases
+    # remain a hard gate. A random mismatch is not a value pass; a differing
+    # value in reviewed same-key/same-mode field classes is reported separately.
+    row.update(numeric_compared=True,fixed_input_count=limit,random_input_count=tail,
+               accepted_known_cases=sorted(i for k,m,i in accepted),new_mismatches=fixed,
+               random_wrong_inputs=len(random),random_mismatches=random,
+               random_novel_inputs=len(novel))
+    if missing:
+        row["missing_reviewed_cases"]=missing
+    if novel:
+        print(f"{entry['key']} {mode}: novel random wrong fields at inputs {novel}",file=sys.stderr)
+    row["status"]="failed" if fixed or missing or novel else "known-failure" if accepted else "passed"
+    return accepted
 
 
 def main():
@@ -515,7 +582,12 @@ def main():
                         for label,_,_,_ in controls:
                             print(f"negative control: wrong {label} rejected",file=sys.stderr)
                         raise SystemExit(1)
-                    wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"],compact=bool(observer) and not memory)
+                    if memory:
+                        tail=oracle.OWNERS[meta["category"]].tail_inputs(meta["seed"],meta["weekly"])
+                        accepted=memory_value_result(expected,raw,blobs,entry,a.mode,meta["seed"],
+                                                     known,chunk["stack"],tail,row)
+                    else:
+                        wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"],compact=bool(observer))
                     seen.update(accepted)
                     if frozen:
                         # Fixed inputs are compared exactly with the reviewed list. Inputs from
@@ -536,16 +608,10 @@ def main():
                             row["first_unregistered_mismatch"]=first
                             print("first unregistered mismatch: "+json.dumps(first),file=sys.stderr)
                         row["status"]="known-failure" if verdict=="passed" and accepted else verdict
-                    else:
+                    elif not memory:
                         row["status"]="failed" if wrong else "known-failure" if accepted else "passed"
-                        if memory:
-                            row["numeric_compared"]=True
-                            row["accepted_known_cases"]=sorted(case for _,_,case in accepted)
-                            row["new_mismatches"]=wrong
-                            tail=oracle.OWNERS[meta["category"]].tail_inputs(meta["seed"],meta["weekly"])
-                            row["random_wrong_inputs"]=sum(w["case"]>=len(blobs)-tail for w in wrong)
-                            if row.get("architectural_check_error") and row["status"]=="passed":
-                                raise ProbeError("direct memory invariant failed despite equal reference bytes")
+                    elif row.get("architectural_check_error") and row["status"]=="passed":
+                        raise ProbeError("direct memory invariant failed despite equal reference bytes")
                     row["source"]=json.loads((a.reference/"answers"/(key+".json")).read_text())["source"]
                     if memory and row.get("tier_evidence_errors"):
                         row["numeric_status"]=row["status"]

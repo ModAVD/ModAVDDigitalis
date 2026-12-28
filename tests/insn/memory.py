@@ -148,12 +148,13 @@ def layout_inventory(rows):
     return chosen,set(chosen)&rows.keys()
 
 
-def pending_words():
+def pending_words(path=None):
     # Exact raw words deferred after the completed three-mode matrix. Their
     # fixture layout slots remain reserved, never dispatched or counted as
     # active tests. No mnemonic-wide exception or dynamic failure filtering.
     pending={}
-    with Path(__file__).with_name("memory-pending.tsv").open(encoding="utf-8",newline="") as file:
+    path=Path(path) if path is not None else Path(__file__).with_name("memory-pending.tsv")
+    with path.open(encoding="utf-8",newline="") as file:
         reader=csv.DictReader(file,delimiter="\t")
         columns=["word","name","category","reason","observed_keys","modes","scope","run","layout_variants"]
         if reader.fieldnames!=columns:
@@ -168,6 +169,41 @@ def pending_words():
                 raise ValueError(f"invalid memory pending row: {r}")
             pending[word]=r
     return pending
+
+
+def pending_aux(path=None):
+    path=Path(path) if path is not None else Path(__file__).with_name("memory-aux-pending.tsv")
+    pending={}
+    with path.open(encoding="utf-8",newline="") as file:
+        reader=csv.DictReader(file,delimiter="\t")
+        if reader.fieldnames!=["category","case","reason","run"]:
+            raise ValueError("invalid auxiliary memory pending columns")
+        for r in reader:
+            key=(r["category"],r["case"])
+            if (key in pending or key[0] not in CATEGORIES or
+                    not re.fullmatch(r"[a-z0-9-]+",key[1]) or
+                    not r["reason"] or not r["run"].isdigit()):
+                raise ValueError(f"invalid auxiliary memory pending row: {r}")
+            pending[key]=r
+    return pending
+
+
+def check_pending_baseline(current,baseline,label):
+    additions=set(current)-set(baseline)
+    if additions:
+        raise ValueError(f"{label} pending list grew: {sorted(additions)}")
+
+
+def compare_pending_baselines(words=None,aux=None):
+    # Initial introduction has no base file yet. Once the list is committed,
+    # subsequent PR/merge-group/push baselines may only remove identifiers.
+    # Updating a recorded reason is allowed, adding a new pending key is not.
+    if words is not None:
+        current={w for w,r in pending_words().items() if r["scope"]=="synthetic"}
+        baseline={w for w,r in pending_words(words).items() if r["scope"]=="synthetic"}
+        check_pending_baseline(current,baseline,"synthetic memory words")
+    if aux is not None:
+        check_pending_baseline(pending_aux(),pending_aux(aux),"auxiliary memory scenarios")
 
 
 def inventory(rows):

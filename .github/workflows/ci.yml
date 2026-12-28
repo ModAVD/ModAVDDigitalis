@@ -245,8 +245,18 @@ jobs:
             [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] || exit 2
             echo "Baseline commit: $BASE"
             git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
+            if git cat-file -e "$BASE:tests/insn/memory-pending.tsv" 2>/dev/null; then
+              git show "$BASE:tests/insn/memory-pending.tsv" > "$RUNNER_TEMP/base-memory-pending.tsv"
+              flags+=(--base-memory-pending "$RUNNER_TEMP/base-memory-pending.tsv")
+            fi
+            if git cat-file -e "$BASE:tests/insn/memory-aux-pending.tsv" 2>/dev/null; then
+              git show "$BASE:tests/insn/memory-aux-pending.tsv" > "$RUNNER_TEMP/base-memory-aux-pending.tsv"
+              flags+=(--base-aux-pending "$RUNNER_TEMP/base-memory-aux-pending.tsv")
+            fi
           else
             cp tests/insn/not-yet-tested.txt "$RUNNER_TEMP/base.txt"
+            if [[ -f tests/insn/memory-pending.tsv ]]; then flags+=(--base-memory-pending tests/insn/memory-pending.tsv); fi
+            if [[ -f tests/insn/memory-aux-pending.tsv ]]; then flags+=(--base-aux-pending tests/insn/memory-aux-pending.tsv); fi
           fi
           python3 -I -B tests/insn/oracle.py --category "$CATEGORY" --output reference --seed "$seed" --base-list "$RUNNER_TEMP/base.txt" \
             --inventory arm64-host-runner/inventory --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt "${flags[@]}"
@@ -452,6 +462,7 @@ jobs:
             memory-supplementary-values.tsv
             memory-scenarios-pending.tsv
             tests/insn/memory-pending.tsv
+            tests/insn/memory-aux-pending.tsv
             memory-operand-constraints.tsv
             memory-native-feature-gaps.tsv
             memory-index-tiers.tsv

@@ -51,6 +51,66 @@ try: check.tier_evidence(MissingLatestTier(),{},{"pc":8,"end_pc":12},("heavy",),
 except check.ProbeError: pass
 else: raise ValueError("missing heavy negative was accepted")
 
+# Weekly memory rules: use the real comparator and a deliberately synthetic
+# two-fixed/one-random record set. This checks only harness policy; it creates
+# no new ISA coverage and cannot approve any real numerical error.
+weekly_entry={"key":"fixture-weekly","word":"00000000","asm":"fixture"}
+weekly_blobs=[bytes([i])*oracle.RECORD for i in (0,1,2)]
+weekly_expected=b"".join(weekly_blobs)
+def weekly_value(mutations):
+    actual=bytearray(weekly_expected)
+    for case,field,value in mutations:
+        actual[case*oracle.RECORD+oracle.LAYOUT[field]]^=value
+    return bytes(actual)
+fixed_mutations=[(0,"X0",1),(0,"memory",2)]
+fixed_values=weekly_value(fixed_mutations)
+fixed_wrong,_=check.mismatch(weekly_expected,fixed_values,weekly_blobs,weekly_entry,
+                             "two-gear",54017,{},random_from=0)
+weekly_known={(w["key"],w["mode"],w["case"]):w for w in fixed_wrong}
+assert len(weekly_known)==1
+def weekly_verdict(mutations,mode="two-gear",entry=weekly_entry):
+    actual=weekly_value(mutations)
+    row={"expected_tier":"heavy" if mode=="two-gear" else "lite","tier_after":"synthetic installed region"}
+    check.memory_value_result(weekly_expected,actual,weekly_blobs,entry,mode,54017,
+                              weekly_known,None,1,row)
+    return row,actual
+# Same registered field classes, new concrete bytes and a different memory area.
+row,actual=weekly_verdict(fixed_mutations+[(2,"X0",4),(2,"post_guard",8)])
+assert row["status"]=="known-failure" and row["random_wrong_inputs"]==1 and row["random_novel_inputs"]==0
+assert row["accepted_known_cases"]==[0] and row["new_mismatches"]==[]
+receipt=row["random_mismatches"][0]
+assert receipt["case"]==2 and receipt["input_bytes"]==weekly_blobs[2].hex()
+assert receipt["expected_bytes"]==weekly_expected[2*oracle.RECORD:].hex()
+assert receipt["actual_bytes"]==actual[2*oracle.RECORD:].hex() and receipt["tier"]=="H"
+assert {d["field"] for d in receipt["diffs"]}=={"X0","post_guard"}
+assert receipt["unreviewed_fields"]==[]
+row,_=weekly_verdict(fixed_mutations+[(2,"X0",4),(2,"post_guard",8),(2,"X1",1)])
+assert row["status"]=="failed" and row["random_mismatches"][0]["unreviewed_fields"]==["X1"]
+# A different key or mode with no reviewed fields cannot accept even memory alone.
+row,_=weekly_verdict([(2,"memory",1)],entry={**weekly_entry,"key":"fixture-unreviewed"})
+assert row["status"]=="failed" and row["random_novel_inputs"]==1
+row,_=weekly_verdict([(2,"memory",1)],mode="lite-translate-or-interpret")
+assert row["status"]=="failed" and row["random_novel_inputs"]==1
+assert check.memory_field_class("post_guard")==check.memory_field_class("memory")
+assert check.memory_field_class("pre_guard")==check.memory_field_class("memory")
+# A changed FIXED known value, or a now-correct fixed input, stays red even
+# if the separate random tail mismatches only previously known fields.
+row,_=weekly_verdict([(0,"X0",3),(0,"memory",2),(2,"memory",4)])
+assert row["status"]=="failed" and row["new_mismatches"][0]["case"]==0 and row["random_novel_inputs"]==0
+row,_=weekly_verdict([(2,"memory",8)])
+assert row["status"]=="failed" and row["missing_reviewed_cases"]==[0]
+print("Weekly memory gate: exact fixed values, partial known cases, same-field random differences, memory guards and novel fields verified.")
+# The baseline is an identifier set; a changed descriptive reason is allowed
+# and a smaller inventory is allowed, a new pending identifier is not.
+memory.check_pending_baseline({"one"},{"one","two"},"synthetic fixture")
+memory.check_pending_baseline({("mem-lse","join"):"new reason"},
+                              {("mem-lse","join"):"old reason"},"auxiliary fixture")
+for current,base in (({"one","new"},{"one","two"}),
+                     ({("mem-lse","new")},{("mem-lse","join")})):
+    try: memory.check_pending_baseline(current,base,"protocol fixture")
+    except ValueError: pass
+    else: raise ValueError("pending baseline growth accepted")
+
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
     entries=[("0b020020","0b020020",False),("910043ff","910043ff",False)]

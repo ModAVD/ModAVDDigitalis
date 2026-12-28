@@ -63,7 +63,7 @@ def read_corpus(path,allow_empty=False):
     return rows
 
 
-def inventory_check(rows,base):
+def inventory_check(rows,base,base_memory_pending=None,base_aux_pending=None):
     selected,original=inventory(rows)
     pending=read_corpus(HERE/"not-yet-tested.txt",allow_empty=True)
     missing={k:v for k,v in rows.items() if k not in original}
@@ -74,6 +74,11 @@ def inventory_check(rows,base):
         prev=read_corpus(base,allow_empty=True)
         if set(pending.items())-set(prev.items()):
             raise ValueError("pending list grew or changed")
+    if base_memory_pending is not None or base_aux_pending is not None:
+        mem=OWNERS.get("mem-offset")
+        if mem is None:
+            raise ValueError("memory descriptor missing despite baseline pending inventories")
+        mem.compare_pending_baselines(base_memory_pending,base_aux_pending)
     return selected,original,pending
 
 
@@ -280,7 +285,7 @@ def mops_prerequisites(entry,asm):
 
 def build(args):
     rows=read_corpus(args.corpus)
-    selected,original,pending=inventory_check(rows,args.base_list)
+    selected,original,pending=inventory_check(rows,args.base_list,args.base_memory_pending,args.base_aux_pending)
     args.output.mkdir(parents=True,exist_ok=True)
     active_entries=plan_entries(selected,args.category)
     active_keys={k for k,_,_ in active_entries}
@@ -351,6 +356,8 @@ if __name__=="__main__":
     p.add_argument("--corpus",type=Path,required=True)
     p.add_argument("--inventory",type=Path,required=True)
     p.add_argument("--base-list",type=Path,required=True)
+    p.add_argument("--base-memory-pending",type=Path)
+    p.add_argument("--base-aux-pending",type=Path)
     p.add_argument("--seed",type=int,default=54017)
     p.add_argument("--weekly",action="store_true")
     p.add_argument("--category",choices=CATEGORIES,required=True)

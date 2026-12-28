@@ -19,6 +19,7 @@ def main():
     selected,original=descriptors.inventory(corpus)
     support=check.load_receipts(a.inventory)
     errors=[]
+    known_values=check.load_known()
     if not set(corpus)<=support.keys() or not set(selected)<=support.keys():
         errors.append("missing per-word support inventory")
     pending=oracle.read_corpus(oracle.HERE/"not-yet-tested.txt",allow_empty=True)
@@ -100,6 +101,28 @@ def main():
                     if entry.get("source")!="native+qemu" or kind!="value" or not all(re.fullmatch(r"[a-f0-9]{64}",entry.get(field,""))
                             for field in ("reference_value_sha256","actual_value_sha256")):
                         errors.append(f"{key}/{mode}: numeric comparison without matching independent reference/value receipts")
+                    tail=mem.tail_inputs(manifest["seed"],manifest["weekly"])
+                    limit=entry["case_count"]-tail
+                    random=entry.get("random_mismatches",[])
+                    if (entry.get("fixed_input_count")!=limit or entry.get("random_input_count")!=tail or
+                            entry.get("random_wrong_inputs")!=len(random)):
+                        errors.append(f"{key}/{mode}: incomplete weekly memory value receipt")
+                    reviewed={check.memory_field_class(d["field"]) for i in range(limit)
+                              for d in known_values.get((key,mode,i),{}).get("diffs",[])}
+                    random_cases=set(); novel_count=0
+                    for r in random:
+                        case=r["case"]
+                        novel=check.memory_random_novel_fields(r["diffs"],reviewed)
+                        if (not limit<=case<entry["case_count"] or case in random_cases or r["key"]!=key or
+                                r["mode"]!=mode or r.get("unreviewed_fields")!=novel or not r["diffs"] or
+                                not all(re.fullmatch(r"[a-f0-9]{"+str(oracle.RECORD*2)+r"}",r.get(field,""))
+                                    for field in ("input_bytes","expected_bytes","actual_bytes")) or
+                                not r.get("tier_basis") or r.get("tier") not in {"H","L","I","h","l","?"}):
+                            errors.append(f"{key}/{mode}/{case}: invalid random memory mismatch receipt")
+                        random_cases.add(case)
+                        novel_count+=bool(novel)
+                    if entry.get("random_novel_inputs")!=novel_count or (novel_count and entry["status"]!="failed"):
+                        errors.append(f"{key}/{mode}: unreviewed random memory mismatch not failed")
                 if category=="mem-index":
                     witnesses=entry.get("memory_index_witness",[])
                     if entry.get("numeric_compared"):
@@ -199,10 +222,11 @@ def main():
     auxiliary_pending=["category\tcase\treason\trun"]
     for category,cases in aux.ALL_CASES.items():
         for case in cases:
-            if case in aux.PENDING_CASES:
+            if (category,case) in aux.PENDING_ROWS:
                 if case in aux.CASES[category]:
                     errors.append(f"{category}/{case}: pending scenario accidentally active")
-                auxiliary_pending.append(f"{category}\t{case}\t{aux.PENDING_CASES[case]}\t52261336787")
+                r=aux.PENDING_ROWS[category,case]
+                auxiliary_pending.append(f"{category}\t{case}\t{category}:{r['reason']}\t{r['run']}")
     Path("memory-scenarios-pending.tsv").write_text("\n".join(auxiliary_pending)+"\n")
     for category,cases in aux.CASES.items():
         for mode in ("native","qemu",*oracle.MODES):
@@ -227,7 +251,7 @@ def main():
                 errors.append(f"{category}/{mode}/{case}: missing valid independent value ({status})")
     Path("memory-scenarios.tsv").write_text("\n".join(aux_rows)+"\n")
     Path("memory-supplementary-values.tsv").write_text("\n".join(supplementary)+"\n")
-    for key,mode,case in check.load_known():
+    for key,mode,case in known_values:
         entry=by_key.get(key,{}).get(mode)
         if entry is None or not 0<=case<entry["case_count"]:
             errors.append(f"known failure is no longer tested: {key}/{mode}/{case}")
@@ -313,11 +337,19 @@ def main():
         pending_rows.append(f"{word}\t{mn}\t{state}")
     Path("pending.tsv").write_text("encoding\tmnemonic\tstate\n"+"\n".join(pending_rows)+"\n")
     deferred=[]
+    synthetic_pending=set()
     for line in (oracle.HERE/"deferred-encodings.txt").read_text().splitlines():
         if line and not line.startswith("#"):
             word,name,reason=line.split(maxsplit=2)
+            if reason.startswith("A3-pending-"):
+                synthetic_pending.add(word)
+                if (word not in pending_words or pending_words[word]["scope"]!="synthetic" or
+                        name!=pending_words[word]["name"] or reason!="A3-pending-"+pending_words[word]["reason"]):
+                    errors.append(f"{word}: stale or inconsistent synthetic memory pending row")
             receipt=support.get(word)
             deferred.append(f"{word}\t{name}\t{reason}\t{receipt if receipt is not None else 'unmeasured'}")
+    if synthetic_pending!={w for w,r in pending_words.items() if r["scope"]=="synthetic"}:
+        errors.append("synthetic memory pending inventory omitted or added a row")
     Path("native-defined-guest-undefined.tsv").write_text("encoding\tmode\n"+"".join(
         f"{key}\t{mode}\n" for key,mode in sorted(native_defined_guest_undefined)))
     Path("decoder-defined-guest-undefined.tsv").write_text("encoding\tmode\treference\tguest_fault_pc\n"+"".join(
@@ -344,9 +376,21 @@ def main():
                  if e["status"]=="known-failure")
     if fp_wrong:
         lines.extend(["", f"Numerically wrong formal FP inputs: {fp_wrong}; of these, exactly matched known wrong results: {fp_known}. These are not value passes."])
-    fp_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values())
+    fp_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values()
+                  if "executed_paths" in e)
     if fp_random:
-        lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. A test fails on them only when it gets registers wrong that the list never shows for it."])
+        lines.extend(["", f"Scalar FP random wrong inputs: {fp_random}, counted apart from the fixed reviewed list; the FP gate rejects a new register-field combination for that encoding/mode."])
+    mem_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values()
+                   if e.get("numeric_compared"))
+    mem_novel=sum(e.get("random_novel_inputs",0) for modes in by_key.values() for e in modes.values()
+                  if e.get("numeric_compared"))
+    if mem:
+        lines.extend(["", f"Memory random wrong inputs: {mem_random}; {mem_novel} contain unreviewed fields. "
+                      "The fixed prefix must still match each exact reviewed input and byte difference. "
+                      "A random difference outside the same encoding/variant and mode's reviewed field classes fails; "
+                      "memory and both guards share one class, registers and flags remain distinct. "
+                      "Different concrete bytes within reviewed field classes are reported (not passing values), "
+                      "and do not alone fail the random tail. See random_mismatches in the shard JSON."])
     observed = {}
     for modes in by_key.values():
         for mode, entry in modes.items():

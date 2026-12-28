@@ -8,20 +8,18 @@ import subprocess
 import sys
 import time
 HERE=Path(__file__).resolve().parent
+sys.path.insert(0,str(HERE))
+import memory
 ALL_CASES={"mem-pair":("fault-ld","fault-st","fault-cross"),
            "mem-lse":("threads-add","threads-swap","exclusive","threads-add-values","threads-swap-values"),
            "mem-order":("mte","ordering","ordering-values")}
 # Actual incomplete cases from run 52261336787, not passing or skipped
 # assertions inside an active case. Keep their source and exact predicates
 # for a later independent run; only completed full-value cases are active.
-PENDING_CASES={
-    "threads-add":"mem-lse:all-four-workers-finished-join-timed-out-no-final-value",
-    "threads-swap":"mem-lse:all-four-workers-finished-join-timed-out-no-final-value",
-    "exclusive":"mem-lse:exit24-clear-status-0-first-88-second-23-loaded-77-before-other-page",
-    "mte":"mem-order:native-and-three-guest-modes-lack-MTE-HWCAP-QEMU-only",
-    "ordering":"mem-order:4096-acknowledged-join-timed-out-no-final-value",
-}
-CASES={cat:tuple(case for case in cases if case not in PENDING_CASES)
+PENDING_ROWS=memory.pending_aux()
+if not PENDING_ROWS.keys()<={(cat,case) for cat,cases in ALL_CASES.items() for case in cases}:
+    raise ValueError("pending auxiliary scenario no longer has its original fixture")
+CASES={cat:tuple(case for case in cases if (cat,case) not in PENDING_ROWS)
        for cat,cases in ALL_CASES.items()}
 def validate(case,text):
     if case.startswith("fault-"):

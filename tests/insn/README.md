@@ -192,15 +192,45 @@ uses the existing CI-only mailbox to witness actual heavy/lite region entry
 and exact-PC interpretation. Missing, ambiguous or wrong executed paths stay
 red and appear with the independent numerical status in memory-index-tiers.tsv.
 
+### Memory weekly tail / 访存每周随机输入
+
+The six fixed inputs remain exactly reviewed per variant and mode: input
+digest, case number, every expected/actual field byte, and the complete
+set of reviewed wrong cases must match. A new, changed or unexpectedly
+correct fixed input fails. The weekly tail adds eight separately recorded
+random inputs. If the same variant and mode have no reviewed wrong fields,
+any random mismatch fails. Otherwise only a random mismatch outside the
+union of its reviewed field classes fails. Memory, pre_guard and post_guard
+share a class; every register, SP, flag field and vector register retains
+its own name. Different concrete values or combinations **within** the
+reviewed field classes are not a new random failure. This does not turn a
+wrong result into a value pass or relax the required execution-tier gate.
+Each random difference is written to random_mismatches in the shard JSON
+with case, input hash, full input/expected/actual bytes, field differences,
+tier and its evidence basis; unreviewed fields are reported explicitly.
+
+固定六个输入仍按同一用例及执行档逐个精确核对输入摘要、用例号、字段期望/实际字节、错值名单；
+多、少、变都判红。每周末尾八个随机输入单列：无已知错误的用例一错即红；有已知错误的，
+若同一用例、同一档新错只在已登记字段类的并集内（内存及前后哨兵合为一类，各寄存器、
+SP、状态字段和 V 寄存器分别按名字），只记录不同具体数值、不单独判红。新字段仍报红，
+已有随机错并不算数值通过，也不放宽真实执行档的判据。JSON 保存完整输入、期望、实际和档位证据。
+
 ### A3 closeout and exact unfinished inventory
 
 The completed run 52261336787 measured 26,901 variant/mode observations.
 The exact outstanding raw words after this run are in memory-pending.tsv:
 785 words (741 corpus, 44 synthetic, 893 original variants per mode).
-Reasons distinguish dual-reference SIGILL with a guest value, single value
-reference, guest terminal fault without a complete value, and insufficient
-execution-tier evidence. These are **not** known-value passes. The corpus
-words return to not-yet-tested.txt and synthetic words to deferred-encodings.txt.
+Reasons distinguish 399 dual-reference SIGILL words (371 guest returns a
+value, 28 guest terminal SIGSEGV); 149 single-value-reference words (124
+match the native-only value, 25 differ from the QEMU-only value and are
+suspected errors); nine MOPS words with a QEMU value but guest SIGSEGV
+(suspected errors), and 228 with insufficient execution-tier evidence.
+These are **not** known-value passes. The corpus words return to
+not-yet-tested.txt and synthetic words to deferred-encodings.txt. Once
+memory-pending.tsv and memory-aux-pending.tsv exist in the actual Git
+baseline, the synthetic raw-word identifiers and auxiliary category/case
+identifiers may only shrink; changing a recorded reason is allowed, adding
+a pending identifier is not.
 The original ELF layout slots remain byte-for-byte planned, including their
 tier metadata, to avoid changing other probes' addresses and input digests;
 the manifest lists them separately as pending_layout_slots, not executable
