@@ -67,3 +67,8 @@ signal-context/rt_sigreturn/3/t0/r0 two-gear 0 -4 After self tgkill, saved PC is
 signal-synchronous/rt_sigaction/91/t0/r0 interpret-only 1 -6 Own UDF instruction handler reports SI_TKILL (-6) rather than the native SIGILL ILL_ILLOPC (1); signal address, saved PC and actual resumed register are separately checked (CI 52271526703 attempt 2).
 signal-synchronous/rt_sigaction/91/t0/r0 lite-translate-or-interpret 1 -6 Own UDF instruction handler reports SI_TKILL (-6) rather than the native SIGILL ILL_ILLOPC (1); signal address, saved PC and actual resumed register are separately checked (CI 52271526703 attempt 2).
 signal-synchronous/rt_sigaction/91/t0/r0 two-gear 1 -6 Own UDF instruction handler reports SI_TKILL (-6) rather than the native SIGILL ILL_ILLOPC (1); signal address, saved PC and actual resumed register are separately checked (CI 52271526703 attempt 2).
+
+# B4 review: exact class for one ordinary self-directed signal's saved x0.
+signal-registers-all/rt_sigreturn/100/t0/r0 interpret-only 0 1 Saved x0 in this ordinary self-signal equals the probe's own verified getpid rather than zero; raw native and actual values retained separately (CI 52346119784). Post-return x0 remains independently checked.
+signal-registers-all/rt_sigreturn/100/t0/r0 lite-translate-or-interpret 0 1 Saved x0 in this ordinary self-signal equals the probe's own verified getpid rather than zero; raw native and actual values retained separately (CI 52346119784). Post-return x0 remains independently checked.
+signal-registers-all/rt_sigreturn/100/t0/r0 two-gear 0 1 Saved x0 in this ordinary self-signal equals the probe's own verified getpid rather than zero; raw native and actual values retained separately (CI 52346119784). Post-return x0 remains independently checked.
