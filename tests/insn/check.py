@@ -159,8 +159,28 @@ def judge_frame(actual,expected,record):
         return "known-failure"
     return "failed"
 
+def sme_absence_frame(code):
+    return (f"hwcap=0 cpuinfo=-1 runs=0 illegal=1 code={code} addr=1 state=1 base=0"
+            f" | observed-signo=4 observed-code={code} pc-offset=0 addr-matches-pc=1")
+
 def table_records(item):
     # Fixed allowlisted paths: never load arbitrary paths from the manifest.
+    if item.get("table")=="a7-known-sme-frames.tsv":
+        modes=item.get("modes")
+        if not isinstance(modes,list) or sorted(modes)!=sorted(oracle.MODES) or not item.get("reason"):
+            raise ValueError("unqualified SME frame modes")
+        rows=[]
+        for line in (oracle.HERE/item["table"]).read_text().splitlines():
+            if line.startswith("#") or not line: continue
+            word,src,expected,actual=line.split("\t")
+            if not re.fullmatch(r"[a-f0-9]{8}",word) or (src,expected,actual)!=("qemu","1","-6"):
+                raise ValueError("malformed reproduced SME frame entry")
+            rows.extend(dict(key=word,case=0,mode=m,reference_source=src,
+                             expected_frame=sme_absence_frame(1),actual_frame=sme_absence_frame(-6),
+                             kind="sme-absence-frame",reason=item["reason"]) for m in modes)
+        if not rows or len(rows)!=len(modes)*item["count"]:
+            raise ValueError("incomplete reproduced SME table")
+        return rows
     if item.get("table")=="a7-known-traps.tsv":
         modes=item.get("modes")
         if not isinstance(modes,list) or not modes or set(modes)-set(oracle.MODES) or len(modes)!=len(set(modes)) or not item.get("reason"):

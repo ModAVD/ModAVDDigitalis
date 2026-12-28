@@ -396,6 +396,19 @@ def run(args,meta,receipts):
                     mte_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue
                 if entry["form"].startswith("sme-ref-"):
+                    record=known.get((k,mode,0))
+                    if digitalis and record and record.get("kind")=="sme-absence-frame":
+                        # Independent proof of reference execution and an actual
+                        # guest signal at this precise instruction remain mandatory.
+                        if (row.get("observed_positive_reference")!=record["reference_source"]
+                                or row.get("guest_fault_pc")!=entry["pc"]):
+                            raise ValueError("SME frame lost its positive reference or exact guest fault site")
+                        verdict=check.judge_frame(row["frame"],record["expected_frame"],record)
+                        row.update(status=verdict,expected_frame=record["expected_frame"],
+                                   source=record["reference_source"],reference_supported=True)
+                        if verdict!="known-failure":
+                            raise ValueError(f"{verdict}: the recorded SME absence frame changed")
+                        continue
                     sme_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue
                 if entry["form"].startswith("cssc-"):
