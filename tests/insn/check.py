@@ -21,11 +21,33 @@ import oracle, fp_observer
 class ProbeError(RuntimeError): pass
 
 
+UNDEFINED_LOG=re.compile(r"\bUndefined arm64 instruction 0x([0-9a-f]{1,8}) at 0x([0-9a-f]+)$")
+FATAL_LOG=re.compile(r"\bGuest signal (\d+) \(fault_addr=(0x[0-9a-f]+), pc=(0x[0-9a-f]+)\) has no guest handler$")
+
+
 class GuestFault(ProbeError):
-    def __init__(self,line,guest_signal,guest_pc):
+    def __init__(self,line,guest_signal,guest_pc,fault_addr,undefined_line):
         super().__init__("terminal guest diagnostic: "+line)
         self.guest_signal=guest_signal
         self.guest_pc=guest_pc
+        self.evidence={"signal":guest_signal,"pc":guest_pc,"fault_addr":fault_addr,
+                       "undefined_line":undefined_line,"signal_line":line}
+
+
+def unsupported_guest_rejection(defined,evidence,entry):
+    """Only a decoder-undefined target and two exact guest messages count.
+
+    Host SIGKILL, long waits, and actual SIGILL on a decoder-supported encoding
+    are not substitutes. Revalidate the raw receipt also in the final summary.
+    """
+    if defined or not evidence or evidence.get("signal")!=signal.SIGILL:
+        return False
+    word=UNDEFINED_LOG.search(evidence.get("undefined_line") or "")
+    fault=FATAL_LOG.search(evidence.get("signal_line") or "")
+    return bool(word and fault and int(fault[1])==signal.SIGILL and
+                int(word[1],16)==int(entry["word"],16) and
+                int(word[2],16)==int(fault[2],16)==int(fault[3],16)==
+                evidence.get("fault_addr")==evidence.get("pc")==entry["pc"])
 
 
 def wait_ready(fd,writing,deadline,stalled):
@@ -84,6 +106,7 @@ class Worker:
         self.diagnostic_file=tempfile.TemporaryFile() if terminal_diagnostics else None
         self.diagnostic_pos=0
         self.diagnostic_tail=b""
+        self.undefined_line=None
         try:
             self.proc=subprocess.Popen(cmd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                                        stderr=self.diagnostic_file,
@@ -98,6 +121,12 @@ class Worker:
             return b"".join(self.ask(index,blobs[i:i+oracle.MAX_CASES]) for i in range(0,len(blobs),oracle.MAX_CASES))
         payload=struct.pack("<QQQ",index,len(blobs),warm)+b"".join(blobs)
         monitor=self.check_terminal if self.diagnostic_file else None
+        if monitor:
+            # Associate diagnostics with this request, not stale messages from
+            # an unrelated site or an earlier input in the persistent ELF.
+            self.diagnostic_pos=os.fstat(self.diagnostic_file.fileno()).st_size
+            self.diagnostic_tail=b""
+            self.undefined_line=None
         strict_write(self.proc.stdin.fileno(),payload,stalled=monitor)
         return strict_read(self.proc.stdout.fileno(),1 if warm else len(blobs)*oracle.RECORD,
                            stalled=monitor)
@@ -113,9 +142,11 @@ class Worker:
             self.diagnostic_tail=lines.pop()
             for raw in lines:
                 line=raw.decode(errors="replace").rstrip("\r")
-                match=re.search(r"\bGuest signal (\d+) \(fault_addr=0x[0-9a-f]+, pc=(0x[0-9a-f]+)\) has no guest handler$",line)
-                if match:
-                    raise GuestFault(line,int(match[1]),int(match[2],16))
+                if UNDEFINED_LOG.search(line):
+                    self.undefined_line=line
+                elif match:=FATAL_LOG.search(line):
+                    raise GuestFault(line,int(match[1]),int(match[3],16),
+                                     int(match[2],16),self.undefined_line)
     def regions(self,start):
         """Every mapped translation starting at this guest PC, oldest first."""
         if self.map is None or not self.map.exists(): return []
@@ -360,17 +391,15 @@ def main():
                     code=worker.stop();worker=None
                 row["error"]=str(exc)
                 row["signal"]=code
-                # Record guest signal and PC separately from the actual host
-                # return code (which may be SIGKILL after the terminal fault).
-                # This early diagnostic is *not* a numeric pass or a substitute
-                # for the exact SIGILL exit required for undefined-confirmed.
+                # Record guest signal/PC, both log lines and actual host return
+                # separately. Exact guest rejection is nonnumeric, and only
+                # applicable to an instruction already declared unsupported.
                 if fault is not None:
-                    row["guest_signal"]=fault.guest_signal
-                    row["guest_pc"]=fault.guest_pc
+                    row["guest_fault"]=fault.evidence
                     row["terminal_diagnostic"]=str(fault)
-                if (not defined and digitalis and code==-signal.SIGILL and
-                        (not observer or (fault is not None and fault.guest_signal==signal.SIGILL
-                                          and fault.guest_pc==entry["pc"]))):
+                rejected=(unsupported_guest_rejection(defined,row.get("guest_fault"),entry)
+                          if observer else not defined and code==-signal.SIGILL)
+                if digitalis and rejected:
                     # No valid oracle receipt means no successful support check.
                     # A missing answer never aborts all subsequent encodings.
                     try:
@@ -381,9 +410,10 @@ def main():
                     except (OSError,ValueError,KeyError) as missing:
                         row["error"]+=f"; missing independent receipt: {missing}"
                     else:
-                        row["status"]="undefined-confirmed"
-                        row["source"]=source
                         row["reference_supported"]=source in ("native+qemu","qemu")
+                        row["status"]=("decoder-unsupported-confirmed" if row["reference_supported"]
+                                       else "undefined-confirmed") if observer else "undefined-confirmed"
+                        row["source"]=source
                 elif qemu and not defined and code==-signal.SIGILL and native_rows[key].get("signal")==-signal.SIGILL:
                     row["status"]="undefined-confirmed"
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":"native+qemu-undefined"}))

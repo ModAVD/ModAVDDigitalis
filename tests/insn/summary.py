@@ -60,11 +60,21 @@ def main():
                             errors.append(f"{key}: heavy-only test missing heavy evidence")
                         elif entry["status"] in ("passed","known-failure"):
                             heavy_only_passed.append(key)
-                if entry["status"]=="undefined-confirmed":
-                    undefined_confirmations.append((key,mode))
-                    if entry.get("reference_supported"):
+                if entry["status"] in ("undefined-confirmed","decoder-unsupported-confirmed"):
+                    source=entry.get("source")
+                    vector_receipt=getattr(descriptors.OWNERS[category],"observe_tiers",False)
+                    valid_source=(source in ("native+qemu","qemu") if
+                                  entry["status"]=="decoder-unsupported-confirmed" else
+                                  source=="native+qemu-undefined")
+                    if vector_receipt and (not valid_source or not
+                            check.unsupported_guest_rejection(support[entry["word"]][0],
+                                                               entry.get("guest_fault"),entries[key])):
+                        errors.append(f"{category}/{key}/{mode}: missing exact unsupported guest/oracle receipt")
+                    elif entry["status"]=="decoder-unsupported-confirmed" or entry.get("reference_supported"):
                         native_defined_guest_undefined.append((key,mode))
-                if entry["status"] not in ("passed","known-failure","undefined-confirmed"):
+                    else:
+                        undefined_confirmations.append((key,mode))
+                if entry["status"] not in ("passed","known-failure","undefined-confirmed","decoder-unsupported-confirmed"):
                     errors.append(f"{category}/{key}/{mode}: {entry['status']} {entry.get('error','')}")
     for key,mode,case in check.load_known():
         entry=by_key.get(key,{}).get(mode)
@@ -91,8 +101,8 @@ def main():
     Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\n"+"\n".join(deferred)+"\n")
     lines += ["",f"Heavy-only (lite=0,heavy=1) inventory: {heavy_only_full} words; "
               f"selected and evidenced: {len(heavy_only_passed)} entries: {', '.join(heavy_only_passed)}.",
-              f"Undefined confirmations (separate from value passes): {len(undefined_confirmations)}.",
-              f"ARM-native values exist but Digitalis raises undefined: {len(native_defined_guest_undefined)} encoding/mode entries.",
+              f"Dual-reference unsupported guest confirmations (not value passes): {len(undefined_confirmations)}.",
+              f"Decoder-unsupported-confirmed, independent numeric results exist (product support gaps, not value passes): {len(native_defined_guest_undefined)} encoding/mode entries.",
               f"Additional deferred words with explicit names/reasons: {len(deferred)}.",
               f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "
               f"{len(selected)} including field variants. Remaining: {counts}.",
