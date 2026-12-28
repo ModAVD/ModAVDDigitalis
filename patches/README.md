@@ -37,6 +37,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0042-scalar-fp-loops`](0042-scalar-fp-loops.patch) | 优化翻译器在浮点循环里少清寄存器高位、少复制寄存器。 | The optimizing translator clears upper register parts and copies registers less often in floating-point loops. |
 | [`0043-fp-selects-and-steps`](0043-fp-selects-and-steps.patch) | 优化翻译器用更少的指令翻译 `FCSEL`、`FRECPS`、`FRSQRTS`、`EXT`、`MOVI` 和 `FABD`。 | The optimizing translator needs fewer instructions for `FCSEL`, `FRECPS`, `FRSQRTS`, `EXT`, `MOVI` and `FABD`. |
 | [`0070-fp-consistency`](0070-fp-consistency.patch) | 支持 FMA3 时，解释器用硬件算双精度融合乘加，否则仍用系统 `fma()`。修正浮点比较、取整和信号返回时的状态，以及解释器对 NaN 的选择。 | The interpreter uses hardware for double-precision fused multiply-add with FMA3 and keeps the system `fma()` otherwise. Fixes floating-point comparisons, rounding, state on signal return and NaN selection in the interpreter. |
+| [`0084-packed-fp-copies`](0084-packed-fp-copies.patch) | 让宿主 AVX 三操作数指令直接使用浮点向量的源寄存器，保留原有的 NaN 和异常处理。 | Use three-operand AVX instructions for packed floating-point operations without changing NaN or exception handling. |
 
 ## 整数、向量和加密指令 / Integer, vector and crypto instructions
 
@@ -55,6 +56,9 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0063-lite-ubfx-improve`](0063-lite-ubfx-improve.patch) | 宿主支持 BMI1 时，轻量翻译器可用 `BEXTR` 提取无符号位域。 | On hosts with BMI1, the lite translator can use `BEXTR` to extract unsigned bit fields. |
 | [`0064-lite-bmi1-bic`](0064-lite-bmi1-bic.patch) | 宿主支持 BMI1 时，轻量翻译器可用 `ANDN` 翻译 `BIC` 和 `BICS`。 | On hosts with BMI1, the lite translator can use `ANDN` for `BIC` and `BICS`. |
 | [`0065-lite-scaled-extended-add`](0065-lite-scaled-extended-add.patch) | 轻量翻译器用 `LEA` 把部分扩展寄存器 `ADD` 的移位和加法合成一条指令。 | The lite translator uses one `LEA` for the shift and addition in eligible extended-register `ADD` instructions. |
+| [`0081-share-ushl-counts`](0081-share-ushl-counts.patch) | 对同一基本块内连续使用相同移位量的 USHL.4S 复用移位量计算。 | Share prepared counts across adjacent USHL.4S instructions with unchanged counts in a single block. |
+| [`0083-halving-add-copies`](0083-halving-add-copies.patch) | 对 16 或 32 位向量做加法再减半时，复用输入寄存器，省去复制。 | Reuse an input register in 16- and 32-bit signed and unsigned vector halving adds. |
+| [`0085-share-xtn-masks`](0085-share-xtn-masks.patch) | 连续窄化相同宽度的向量元素时，复用重排掩码。XTN 在重排时一并清空高半部。 | Share the shuffle mask across adjacent same-width narrowing operations. XTN also clears the upper half in the shuffle. |
 
 ## 内存访问和屏障 / Memory access and barriers
 
@@ -100,6 +104,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0078-shadow-span`](0078-shadow-span.patch) | 成组检查连续页的执行权限，减少首次重建映射表时的重复读取。 | Scan adjacent executable page bits together while rebuilding memory mappings. |
 | [`0079-compact-exits`](0079-compact-exits.patch) | 在可达范围内使用短跳转，缩小间接分派和故障恢复代码。 | Shorten bounded local branches in indirect dispatch and fault recovery code. |
 | [`0080-benchmark-stop`](0080-benchmark-stop.patch) | 修正调用基准的停止位置，在预热和正式循环后校验寄存器。 | Keep the call benchmark stop distinct from its leaf and verify the iteration counts. |
+| [`0082-reuse-widened-factor`](0082-reuse-widened-factor.patch) | 向量乘法使用同一个因子时，若输入和结果所在的寄存器都未改变，省去重复的符号扩展或零扩展。 | Reuse a widened multiplier while its input and result stay in the same unmodified registers. |
 
 ## 更换代码和系统接口 / Replaced code and system interfaces
 

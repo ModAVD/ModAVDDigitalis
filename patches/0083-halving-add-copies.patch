@@ -1,0 +1,163 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 409a844ebe456ae9ca48244a7096794f44578bd3..876caea3bff0526a29d073f46774853998359513 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -9148,46 +9148,40 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+     if (!is_sub && args.size != 0b00) {
+       FpRegister xn = AllocTempSimdReg();
+       FpRegister xm = AllocTempSimdReg();
+-      FpRegister xtmp = AllocTempSimdReg();  // (a&b) for floor, (a^b) is in xn
+       builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+       builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
+-      GenRaw<x86_64::MovdqaXRegXReg>(xtmp.machine_reg(), xn.machine_reg());
++      // Keep an aliased destination in xn. Compute the XOR first so the
++      // backend can fold its copy into VPXOR before xn is overwritten.
++      if (args.rd == args.rm) std::swap(xn, xm);
++      const MachineReg a = xn.machine_reg();
++      const MachineReg b = xm.machine_reg();
++      const MachineReg diff = CopySimd(xn).machine_reg();
++      GenRaw<x86_64::PxorXRegXReg>(diff, b);
+       if (is_round) {
+-        // (a|b) - ((a^b)>>1): xtmp = a|b, xn = (a^b)>>1, xtmp -= xn.
+-        GenRaw<x86_64::PorXRegXReg>(xtmp.machine_reg(), xm.machine_reg());
+-        GenRaw<x86_64::PxorXRegXReg>(xn.machine_reg(), xm.machine_reg());
+-        if (args.size == 0b01) {
+-          if (is_signed)
+-            GenRaw<x86_64::PsrawXRegImm>(xn.machine_reg(), int8_t{1});
+-          else
+-            GenRaw<x86_64::PsrlwXRegImm>(xn.machine_reg(), int8_t{1});
+-          GenRaw<x86_64::PsubwXRegXReg>(xtmp.machine_reg(), xn.machine_reg());
+-        } else {  // size == 0b10
+-          if (is_signed)
+-            GenRaw<x86_64::PsradXRegImm>(xn.machine_reg(), int8_t{1});
+-          else
+-            GenRaw<x86_64::PsrldXRegImm>(xn.machine_reg(), int8_t{1});
+-          GenRaw<x86_64::PsubdXRegXReg>(xtmp.machine_reg(), xn.machine_reg());
+-        }
++        GenRaw<x86_64::PorXRegXReg>(a, b);
+       } else {
+-        // (a&b) + ((a^b)>>1): xtmp = a&b, xn = (a^b)>>1, xtmp += xn.
+-        GenRaw<x86_64::PandXRegXReg>(xtmp.machine_reg(), xm.machine_reg());
+-        GenRaw<x86_64::PxorXRegXReg>(xn.machine_reg(), xm.machine_reg());
+-        if (args.size == 0b01) {
+-          if (is_signed)
+-            GenRaw<x86_64::PsrawXRegImm>(xn.machine_reg(), int8_t{1});
+-          else
+-            GenRaw<x86_64::PsrlwXRegImm>(xn.machine_reg(), int8_t{1});
+-          GenRaw<x86_64::PaddwXRegXReg>(xtmp.machine_reg(), xn.machine_reg());
+-        } else {  // size == 0b10
+-          if (is_signed)
+-            GenRaw<x86_64::PsradXRegImm>(xn.machine_reg(), int8_t{1});
+-          else
+-            GenRaw<x86_64::PsrldXRegImm>(xn.machine_reg(), int8_t{1});
+-          GenRaw<x86_64::PadddXRegXReg>(xtmp.machine_reg(), xn.machine_reg());
+-        }
++        GenRaw<x86_64::PandXRegXReg>(a, b);
+       }
+-      SetVRegFull(args.rd, xtmp, args.q);
++      if (args.size == 0b01) {
++        if (is_signed)
++          GenRaw<x86_64::PsrawXRegImm>(diff, int8_t{1});
++        else
++          GenRaw<x86_64::PsrlwXRegImm>(diff, int8_t{1});
++        if (is_round)
++          GenRaw<x86_64::PsubwXRegXReg>(a, diff);
++        else
++          GenRaw<x86_64::PaddwXRegXReg>(a, diff);
++      } else {
++        if (is_signed)
++          GenRaw<x86_64::PsradXRegImm>(diff, int8_t{1});
++        else
++          GenRaw<x86_64::PsrldXRegImm>(diff, int8_t{1});
++        if (is_round)
++          GenRaw<x86_64::PsubdXRegXReg>(a, diff);
++        else
++          GenRaw<x86_64::PadddXRegXReg>(a, diff);
++      }
++      SetVRegFull(args.rd, xn, args.q);
+       return;
+     }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 6eeb08f17039fc29cf610ca98c9a47735ad8c95e..950efab0456b5b5eacbd5d3321703aebedd5e0a2 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -35,6 +35,7 @@
+ #include "berberis/runtime_primitives/indirect_call_profile.h"
+ #include "berberis/backend/x86_64/code_gen.h"
+ #include "berberis/backend/x86_64/machine_ir.h"
++#include "berberis/backend/x86_64/use_vex_three_operand_forms.h"
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/base/config_globals.h"
+ #include "berberis/decoder/arm64/decoder.h"
+@@ -11809,6 +11810,70 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UhaddVec16B) {
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0x0404040404040404ULL);
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, HalvingAddCanFoldItsCopyIntoVpxor) {
++  const uint32_t code = UhaddVec(2, true, 1, 1, 2);
++  Arena arena;
++  x86_64::MachineIR ir(&arena);
++  const GuestAddr pc = ToGuestAddr(&code);
++  HeavyOptimizerFrontend frontend(&ir, pc);
++  SemanticsPlayer player(&frontend);
++  Decoder decoder(&player);
++  frontend.StartInsn();
++  frontend.IncrementInsnAddr(decoder.Decode(ToHostAddr<const uint16_t>(pc)));
++  ASSERT_TRUE(frontend.success());
++  frontend.Finalize(pc + 4);
++  x86_64::UseVexThreeOperandForms(&ir);
++  int xors = 0;
++  for (auto* bb : ir.bb_list()) {
++    for (auto* insn : bb->insn_list()) {
++      EXPECT_NE(insn->opcode(), kMachineOpMovdqaXRegXReg);
++      xors += insn->opcode() == kMachineOpVpxorXRegXRegXReg;
++    }
++  }
++  EXPECT_EQ(xors, 1);
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, HalvingAddAliasedSources) {
++  struct Case {
++    decltype(&UhaddVec) encode;
++    bool is_signed;
++    bool round;
++  };
++  const Case cases[] = {{UhaddVec, false, false}, {UrhaddVec, false, true},
++                        {ShaddVec, true, false}, {SrhaddVec, true, true}};
++  const __uint128_t a = (__uint128_t{0x7fffffff00010003ULL} << 64) | 0xffffffff80000000ULL;
++  const __uint128_t b = (__uint128_t{0x7fffffff80000000ULL} << 64) | 0xffffffff7fffffffULL;
++  for (const auto& c : cases) {
++    for (uint8_t size : {1, 2}) {
++      const unsigned bits = 8u << size;
++      const int64_t limit = int64_t{1} << bits;
++      for (bool q : {false, true}) {
++        for (uint8_t rd : {1, 2}) {
++          const uint32_t code = c.encode(size, q, rd, 1, 2);
++          __uint128_t expected = 0;
++          for (unsigned shift = 0; shift < (q ? 128u : 64u); shift += bits) {
++            auto lane = [&](const __uint128_t v) {
++              int64_t x = static_cast<int64_t>((v >> shift) & (limit - 1));
++              return c.is_signed && x >= limit / 2 ? x - limit : x;
++            };
++            const auto avg = (lane(a) + lane(b) + c.round) >> 1;
++            expected |= static_cast<__uint128_t>(avg & (limit - 1)) << shift;
++          }
++          SetV128(&state_, 1, static_cast<uint64_t>(a), static_cast<uint64_t>(a >> 64));
++          SetV128(&state_, 2, static_cast<uint64_t>(b), static_cast<uint64_t>(b >> 64));
++          state_.cpu.insn_addr = ToGuestAddr(&code);
++          const uint32_t fpsr = rd == 1 ? 1u : 1u | (1u << 27);
++          state_.cpu.emulated_fpsr = fpsr;
++          ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(&code) + 4));
++          EXPECT_EQ(VLo64(&state_, rd), static_cast<uint64_t>(expected));
++          EXPECT_EQ(VUpperHi64(&state_, rd), static_cast<uint64_t>(expected >> 64));
++          EXPECT_EQ(state_.cpu.emulated_fpsr, fpsr);
++        }
++      }
++    }
++  }
++}
++
+ // UHADD .4S (size=10, Q=1): unsigned halving add via the bitwise word path.
+ // Lane 1 (0xFFFFFFFF + 2) proves the bitwise identity avoids the PADDD carry
+ // overflow that a naive add would lose.

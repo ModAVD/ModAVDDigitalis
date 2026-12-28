@@ -1,0 +1,189 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 97595fbb27b46a2ecfb6c86b6033df1d0af9a730..409a844ebe456ae9ca48244a7096794f44578bd3 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -3707,6 +3707,22 @@ void HeavyOptimizerFrontend::Finalize(GuestAddr stop_pc) {
+   }
+ 
+   ResolveJumps();
++  // USHL .4S prepares the signed low bytes of Vm and their negatives.
++  // Only share them across consecutive shifts after splitting at every
++  // direct entry. Both temporaries are read-only after their preparation.
++  for (size_t i = 1; i < dword_ushls_.size(); ++i) {
++    const auto& prev = dword_ushls_[i - 1];
++    const auto& curr = dword_ushls_[i];
++    if (curr.pc != prev.pc + kInsnSize || curr.rm != prev.rm || prev.rd == curr.rm) {
++      continue;
++    }
++    const auto* from = FindInsnPosition(prev.pc);
++    const auto* to = FindInsnPosition(curr.pc);
++    if (from && to && from->first && from->first == to->first) {
++      curr.left->SetRegAt(2, prev.left->RegAt(2));
++      curr.right->SetRegAt(2, prev.right->RegAt(2));
++    }
++  }
+   ReuseShaStates();
+   if (!fp_compares_.empty()) {
+     FpCompareFuser(this).Run();
+@@ -8449,11 +8465,12 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+     // sign-extended to dwords).
+     auto shift_dwords = [&](FpRegister xv, FpRegister xcount, bool is_first) {
+       FpRegister xleft;
++      MachineInsn* left = nullptr;
+       if (is_saturating_shift) {
+         xleft = saturating_left(xv, xcount, is_first);
+       } else {
+         xleft = AllocTempSimdReg();
+-        GenRaw<x86_64::VpsllvdXRegXRegXReg>(
++        left = GenRaw<x86_64::VpsllvdXRegXRegXReg>(
+             xleft.machine_reg(), xv.machine_reg(), xcount.machine_reg());
+       }
+ 
+@@ -8468,8 +8485,11 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+         GenRaw<x86_64::VpsravdXRegXRegXReg>(
+             xright.machine_reg(), xv.machine_reg(), xs.machine_reg());
+       } else {
+-        GenRaw<x86_64::VpsrlvdXRegXRegXReg>(
++        auto* right = GenRaw<x86_64::VpsrlvdXRegXRegXReg>(
+             xright.machine_reg(), xv.machine_reg(), xs.machine_reg());
++        if (args.opcode == ThreeSameOp::kUshl && args.q && args.size == 0b10) {
++          dword_ushls_.push_back({GetInsnAddr(), args.rd, args.rm, left, right});
++        }
+       }
+       if (is_rounding_shift) {
+         FpRegister xhalf = AllocTempSimdReg();
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index af5b21aa96c1a403ad9bb2880c8fd0efcb5663cc..f23ad7544e7de2f14f6219a88f375c3ff2131ac3 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -126,7 +126,8 @@ class HeavyOptimizerFrontend {
+         sha_reuses_(machine_ir->arena()),
+         no_entry_(machine_ir->arena()),
+         cond_branch_tests_(machine_ir->arena()),
+-        fp_compares_(machine_ir->arena()) {
++        fp_compares_(machine_ir->arena()),
++        dword_ushls_(machine_ir->arena()) {
+     if (loop_heads) {
+       address_bounds_.emplace(machine_ir->arena(), pc, params.get_failed_tag_checks, loop_heads);
+     }
+@@ -1400,6 +1401,14 @@ class HeavyOptimizerFrontend {
+   ArenaSet<GuestAddr> no_entry_;
+   ArenaVector<CondBranchTest> cond_branch_tests_;
+   ArenaVector<ScalarCompare> fp_compares_;
++  struct DwordUshl {
++    GuestAddr pc;
++    uint8_t rd;
++    uint8_t rm;
++    MachineInsn* left;
++    MachineInsn* right;
++  };
++  ArenaVector<DwordUshl> dword_ushls_;
+ 
+   template <typename... T>
+   static constexpr void UNUSED_ARGS(const T&...) {}
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index b1a5adb82ce7bde348b8613a4bccaa3666bba29c..6eeb08f17039fc29cf610ca98c9a47735ad8c95e 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -18988,6 +18988,101 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SqdmulhIdx4SLane3) {
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0x80000001FFFFFFFFULL);
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, ShareOnlyAdjacentUshlCountsInOneBlock) {
++  if (!host_platform::kHasAVX2 || IsConfigFlagSet(kDisableLinkJumpsWithinRegion)) GTEST_SKIP();
++  constexpr uint32_t kNop = 0xd503201f;
++  auto check = [](uint32_t prefix, uint32_t first, uint32_t last, bool shared) {
++    const uint32_t code[] = {prefix, first, last};
++    Arena arena;
++    x86_64::MachineIR ir(&arena);
++    HeavyOptimizerFrontend frontend(&ir, ToGuestAddr(code));
++    SemanticsPlayer player(&frontend);
++    Decoder decoder(&player);
++    while (frontend.GetInsnAddr() < ToGuestAddr(code) + sizeof(code)) {
++      frontend.StartInsn();
++      auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
++      ASSERT_TRUE(frontend.success());
++      frontend.IncrementInsnAddr(size);
++    }
++    frontend.Finalize(frontend.GetInsnAddr());
++    for (auto op : {kMachineOpVpsllvdXRegXRegXReg, kMachineOpVpsrlvdXRegXRegXReg}) {
++      MachineReg counts[2];
++      int n = 0;
++      for (const auto* bb : ir.bb_list()) {
++        for (const auto* insn : bb->insn_list()) {
++          if (insn->opcode() == op) {
++            ASSERT_LT(n, 2);
++            counts[n++] = insn->RegAt(2);
++          }
++        }
++      }
++      ASSERT_EQ(n, 2);
++      EXPECT_EQ(counts[0] == counts[1], shared);
++    }
++  };
++  constexpr uint32_t kFirst = 0x6ea24423;  // USHL V3.4S, V1.4S, V2.4S
++  constexpr uint32_t kLast = 0x6ea24484;   // USHL V4.4S, V4.4S, V2.4S
++  check(kNop, kFirst, kLast, true);
++  check(CbzX(0, 8), kFirst, kLast, false);
++  check(kNop, 0x6ea24422, kLast, false);  // First overwrites V2.
++  check(kNop, kFirst, 0x6ea54484, false);  // Last reads V5 counts.
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, ConsecutiveUshlReadsCountsBeforeWriteback) {
++  if (!host_platform::kHasAVX2) GTEST_SKIP();
++  static const uint32_t code[] = {
++      0x6ea24423,  // USHL V3.4S, V1.4S, V2.4S
++      0x6ea24484,  // USHL V4.4S, V4.4S, V2.4S
++      0x6ea24422,  // USHL V2.4S, V1.4S, V2.4S
++      0x6ea24425,  // USHL V5.4S, V1.4S, V2.4S (new counts)
++  };
++  const GuestAddr pc = ToGuestAddr(code);
++  const GuestAddr end = pc + sizeof(code);
++  MachineCode mc;
++  auto [stop, ok, n] = HeavyOptimizeRegion(pc, &mc, {.end_pc = end});
++  ASSERT_TRUE(ok);
++  ASSERT_EQ(stop, end);
++  ASSERT_EQ(n, 4u);
++  TranslationCache::GetInstance()->InvalidateGuestRange(pc, end + 4);
++  ScopedExecRegion exec(&mc);
++  auto shift = [](uint32_t v, uint32_t c) -> uint32_t {
++    c &= 255;
++    if (c < 32) return v << c;
++    return c > 224 ? v >> (256 - c) : 0;
++  };
++  for (unsigned i = 0; i < 256; ++i) {
++    __uint128_t a = 0, b = 0, counts = 0, first = 0, second = 0, last = 0;
++    for (unsigned lane = 0; lane < 4; ++lane) {
++      const uint32_t x = 0x8e13c0a5u + lane;
++      const uint32_t y = 0xa5b6017fu - lane;
++      const uint32_t c = 0xdeadbe00u | ((i + 73 * lane) & 255);
++      const unsigned offset = 32 * lane;
++      a |= __uint128_t{x} << offset;
++      b |= __uint128_t{y} << offset;
++      counts |= __uint128_t{c} << offset;
++      first |= __uint128_t{shift(x, c)} << offset;
++      second |= __uint128_t{shift(y, c)} << offset;
++      last |= __uint128_t{shift(x, shift(x, c))} << offset;
++    }
++    state_.cpu.insn_addr = pc;
++    SetV128(&state_, 1, uint64_t(a), uint64_t(a >> 64));
++    SetV128(&state_, 2, uint64_t(counts), uint64_t(counts >> 64));
++    SetV128(&state_, 4, uint64_t(b), uint64_t(b >> 64));
++    state_.cpu.flags = kFlagsNZCVMask;
++    const uint32_t qc = (i & 1) << 27;
++    state_.cpu.emulated_fpsr = qc;
++    TestingRunGeneratedCode(&state_, exec.get(), end);
++    EXPECT_EQ(state_.cpu.insn_addr, end);
++    const __uint128_t expected[] = {a, first, first, second, last};
++    for (unsigned reg = 1; reg <= 5; ++reg) {
++      EXPECT_EQ(VLo64(&state_, reg), uint64_t(expected[reg - 1]));
++      EXPECT_EQ(VUpperHi64(&state_, reg), uint64_t(expected[reg - 1] >> 64));
++    }
++    EXPECT_EQ(state_.cpu.flags, kFlagsNZCVMask);
++    EXPECT_EQ(state_.cpu.emulated_fpsr, qc);
++  }
++}
++
+ // Check every signed low-byte count with garbage above it. Aliasing the
+ // destination with the count vector also exercises read-before-write.
+ TEST_F(Arm64HeavyOptimizerFrontendTest, VariableShiftAllCounts) {

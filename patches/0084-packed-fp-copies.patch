@@ -1,0 +1,91 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 876caea3bff0526a29d073f46774853998359513..87a9d20f96635055f0930c4008d66c84208c49c3 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -7905,9 +7905,8 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+       GenRaw<x86_64::MovlhpsXRegXReg>(xn.machine_reg(), xn.machine_reg());
+       GenRaw<x86_64::MovlhpsXRegXReg>(xm.machine_reg(), xm.machine_reg());
+     }
+-    // The operation keeps xn, for later reads of Vn and for the NaN fix.
+-    FpRegister result = AllocTempSimdReg();
+-    GenRaw<x86_64::MovdqaXRegXReg>(result.machine_reg(), xn.machine_reg());
++    // Keep xn for the NaN fix and let AVX read it as the first source.
++    FpRegister result = CopySimd(xn);
+     if (is_double) {
+       switch (args.opcode) {
+         case Decoder::AdvSimdThreeSameOpcode::kFaddV:
+@@ -17458,8 +17457,7 @@ void HeavyOptimizerFrontend::EmitDefaultNaNFix(FpRegister value,
+                       : std::get<0>(Gen<x86_64::UcomissXRegXReg>(result, result));
+     nan = x86_64::Assembler::Condition::kParityEven;
+   } else {
+-    FpRegister mask = AllocTempSimdReg();
+-    GenRaw<x86_64::MovdqaXRegXReg>(mask.machine_reg(), result);
++    FpRegister mask = CopySimd(value);
+     compare_unordered(mask.machine_reg(), result);
+     flags = TestNaNMask(mask, 16);
+   }
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 950efab0456b5b5eacbd5d3321703aebedd5e0a2..cf71c21e2ad872049f6869a07dffd9637a4c92b9 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -8081,6 +8081,39 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FdivVec2D) {
+   EXPECT_EQ(VUpperHi64(&state_, 0), 0xC000000000000000ULL);
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, PackedFpKeepsOperandOrderAndExceptions) {
++  static const uint32_t code[] = {
++      FaddVec(false, true, 3, 1, 2),
++      FmulVec(false, true, 4, 2, 1),
++      FsubVec(false, true, 5, 1, 2),
++      FdivVec(false, true, 2, 1, 2),  // The NaN fix still needs the old denominator.
++      FsqrtVec(false, true, 6, 5),
++  };
++  // Distinct quiet NaNs in lane 0 expose any exchange of the two operands.
++  SetV128(&state_, 1, 0x00000000ffc12345ULL, 0x800000003f800000ULL);  // -qNaN, +0, 1, -0
++  SetV128(&state_, 2, 0x000000007fc56789ULL, 0x4000000000000000ULL);  // +qNaN, +0, 0,  2
++  const GuestAddr end = ToGuestAddr(code) + sizeof(code);
++  const auto saved = _mm_getcsr();
++  _mm_setcsr(0x1f80);
++  const auto pc = RunRegion(&state_, code, end);
++  const auto flags = _mm_getcsr() & (_MM_EXCEPT_INVALID | _MM_EXCEPT_DIV_ZERO);
++  _mm_setcsr(saved);
++  ASSERT_EQ(pc, end);
++  EXPECT_EQ(flags, _MM_EXCEPT_INVALID | _MM_EXCEPT_DIV_ZERO);
++  EXPECT_EQ(VLo64(&state_, 1), 0xffc12345ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 1), 0x800000003f800000ULL);
++  EXPECT_EQ(VLo64(&state_, 3), 0xffc12345ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 3), 0x400000003f800000ULL);
++  EXPECT_EQ(VLo64(&state_, 4), 0x7fc56789ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 4), 0x8000000000000000ULL);
++  EXPECT_EQ(VLo64(&state_, 5), 0xffc12345ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 5), 0xc00000003f800000ULL);
++  EXPECT_EQ(VLo64(&state_, 2), 0x7fc00000ffc12345ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 2), 0x800000007f800000ULL);
++  EXPECT_EQ(VLo64(&state_, 6), 0xffc12345ULL);
++  EXPECT_EQ(VUpperHi64(&state_, 6), 0x7fc000003f800000ULL);
++}
++
+ // Only the top lane is 0/0. Its x86 default NaN needs Arm's positive sign.
+ TEST_F(Arm64HeavyOptimizerFrontendTest, FdivDefaultNaNInTopLane) {
+   for (bool dbl : {false, true}) {
+@@ -19285,6 +19318,20 @@ std::array<int, kOpcodes> CountHostInsns(std::initializer_list<uint32_t> code,
+   return counts;
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, PackedFpInputsUseMergeableCopies) {
++  constexpr MachineOpcode kOpcodes[] = {kMachineOpCopy};
++  for (bool dbl : {false, true}) {
++    // Four arithmetic inputs and the two unordered tests for FDIV and FSQRT.
++    const auto counts = CountHostInsns({FaddVec(dbl, true, 0, 1, 2),
++                                        FsubVec(dbl, true, 1, 0, 2),
++                                        FmulVec(dbl, true, 3, 1, 1),
++                                        FdivVec(dbl, true, 2, 3, 2),
++                                        FsqrtVec(dbl, true, 4, 3)},
++                                       kOpcodes);
++    EXPECT_EQ(counts[0], 6);
++  }
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, AesRoundIsOneHostInsn) {
+   if (!host_platform::kHasAES) GTEST_SKIP() << "Host has no AES-NI";
+   constexpr uint32_t aese = 0x4E284820, aesmc = 0x4E286800;  // v0, v1; v0, v0

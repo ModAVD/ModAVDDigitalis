@@ -1,0 +1,167 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 87a9d20f96635055f0930c4008d66c84208c49c3..b30306c6d7ab3563ac733fd9c646790c706421c0 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -3788,6 +3788,18 @@ void HeavyOptimizerFrontend::Finalize(GuestAddr stop_pc) {
+     list.erase(load, std::next(test));
+     branch->set_cond(tail->host_cond);
+   }
++  // Consecutive XTN and XTN2 of the same width use the same read-only
++  // mask. ResolveJumps has split the block at any intervening entry.
++  for (size_t i = 1; i < xtn_shuffles_.size(); ++i) {
++    const auto& prev = xtn_shuffles_[i - 1];
++    const auto& curr = xtn_shuffles_[i];
++    if (curr.pc != prev.pc + kInsnSize || curr.size != prev.size) continue;
++    const auto* from = FindInsnPosition(prev.pc);
++    const auto* to = FindInsnPosition(curr.pc);
++    if (from && to && from->first && from->first == to->first) {
++      curr.shuffle->SetRegAt(1, prev.shuffle->RegAt(1));
++    }
++  }
+   // ResolveJumps has exposed all direct entries that could bypass the mask or MOV.
+   ReuseMaskedAddresses(builder_.ir());
+   CheckTagsAtEntry();
+@@ -11318,12 +11330,20 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
+       builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+       if (args.size == 0b00 || args.size == 0b01) {
+         if (host_platform::kHasSSSE3) {
+-          // Gather bytes {0,2,...,14} or halfwords {0,2,4,6} directly.
+-          Register indices = std::get<0>(Gen<x86_64::MovqRegImm>(
+-              args.size == 0b00 ? int64_t{0x0e0c0a0806040200LL} : int64_t{0x0d0c090805040100LL}));
+-          FpRegister mask = AllocTempSimdReg();
+-          GenRaw<x86_64::MovqXRegReg>(mask.machine_reg(), indices);
+-          GenRaw<x86_64::PshufbXRegXReg>(xn.machine_reg(), mask.machine_reg());
++          // PSHUFB zeroes bytes whose selector has the high bit set.
++          // The upper half is then ready for XTN without another MOVQ.
++          alignas(16) static constexpr uint64_t kMasks[][2] = {
++              {0x0e0c0a0806040200ULL, 0x8080808080808080ULL},
++              {0x0d0c090805040100ULL, 0x8080808080808080ULL},
++          };
++          Register address = GetImm(reinterpret_cast<uint64_t>(kMasks[args.size]));
++          MachineReg mask = std::get<0>(Gen<x86_64::MovdqaXRegOp>({.base = address}));
++          auto* shuffle = GenRaw<x86_64::PshufbXRegXReg>(xn.machine_reg(), mask);
++          xtn_shuffles_.push_back({GetInsnAddr(), args.size, shuffle});
++          if (!args.q) {
++            SetVRegFull(args.rd, xn, /*q=*/true);
++            return;
++          }
+         } else {
+           // SSE2: sign-extend the low half so signed packing cannot saturate.
+           if (args.size == 0b00) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index f23ad7544e7de2f14f6219a88f375c3ff2131ac3..95f487afd736930a9947df932fc54a40773aa0b2 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -120,6 +120,7 @@ class HeavyOptimizerFrontend {
+         flag_register_(machine_ir->AllocVReg()),
+         is_uncond_branch_(false),
+         insn_positions_(machine_ir->arena()),
++        xtn_shuffles_(machine_ir->arena()),
+         forward_targets_(machine_ir->arena()),
+         fused_cond_branches_(machine_ir->arena()),
+         cond_selects_(machine_ir->arena()),
+@@ -1389,6 +1390,12 @@ class HeavyOptimizerFrontend {
+   // IR positions of all guest instructions of the current region, from
+   // start_pc_. A jump to an instruction without a basic block exits the region.
+   ArenaVector<MachineInsnPosition> insn_positions_;
++  struct XtnShuffle {
++    GuestAddr pc;
++    uint8_t size;
++    MachineInsn* shuffle;
++  };
++  ArenaVector<XtnShuffle> xtn_shuffles_;
+   // The jump targets that were behind the end of the region at that time.
+   ArenaVector<GuestAddr> forward_targets_;
+   // Every B.cond of the region that BranchCond fused with its setter.
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index cf71c21e2ad872049f6869a07dffd9637a4c92b9..7a3ca34748f635ab54b602febc888bee107eb9fe 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -16508,6 +16508,87 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, XtnInPlacePreservesQc) {
+   }
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, XtnSharesMasksOnlyAcrossAdjacentMatchingShuffles) {
++  if (!host_platform::kHasSSSE3 || IsConfigFlagSet(kDisableLinkJumpsWithinRegion)) GTEST_SKIP();
++  auto check = [](std::initializer_list<uint32_t> code, bool share_first) {
++    Arena arena;
++    x86_64::MachineIR ir(&arena);
++    HeavyOptimizerFrontend frontend(&ir, ToGuestAddr(code.begin()));
++    SemanticsPlayer player(&frontend);
++    Decoder decoder(&player);
++    while (frontend.GetInsnAddr() < ToGuestAddr(code.end())) {
++      frontend.StartInsn();
++      auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
++      ASSERT_TRUE(frontend.success());
++      frontend.IncrementInsnAddr(size);
++    }
++    frontend.Finalize(frontend.GetInsnAddr());
++    MachineReg masks[3];
++    size_t n = 0;
++    for (const auto* bb : ir.bb_list()) {
++      for (const auto* insn : bb->insn_list()) {
++        if (insn->opcode() == kMachineOpPshufbXRegXReg) {
++          ASSERT_LT(n, 3u);
++          masks[n++] = insn->RegAt(1);
++        }
++        EXPECT_NE(insn->opcode(), kMachineOpMovqXRegXReg);
++      }
++    }
++    ASSERT_EQ(n, 3u);
++    EXPECT_EQ(masks[0] == masks[1], share_first);
++    EXPECT_EQ(masks[1], masks[2]);
++  };
++  constexpr uint32_t a = XtnVec(1, false, 5, 5);
++  constexpr uint32_t b = XtnVec(1, false, 6, 6);
++  constexpr uint32_t c = XtnVec(1, true, 7, 7);
++  check({a, b, c}, true);
++  check({XtnVec(0, false, 5, 5), b, c}, false);
++  check({a, 0xd503201f, b, c}, false);  // NOP
++  check({CbzX(0, 8), a, b, c}, false);
++  check({a, b, c, CbnzX(0, -8)}, false);
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, XtnMasksPreserveAliasedInputsAndFlagsAcrossEntry) {
++  if (IsConfigFlagSet(kDisableLinkJumpsWithinRegion)) GTEST_SKIP();
++  static const uint32_t code[] = {
++      CbzX(0, 8),
++      XtnVec(1, false, 4, 5),
++      XtnVec(1, false, 5, 5),
++      XtnVec(1, true, 6, 6),
++      XtnVec(0, false, 7, 7),
++      XtnVec(0, true, 8, 8),
++  };
++  const GuestAddr end = ToGuestAddr(code) + sizeof(code);
++  for (uint32_t take : {0u, 1u}) {
++    const uint32_t fpsr = 1u | (take << 27);
++    state_.cpu.emulated_fpsr = fpsr;
++    state_.cpu.flags = kFlagsNZCVMask;
++    state_.cpu.x[0] = 1 - take;
++    SetV128(&state_, 4, 1, 2);
++    for (unsigned reg : {5u, 6u, 7u, 8u}) {
++      SetV128(&state_, reg, 0x80017fffdeadbeefULL, 0xabcd0000aaaa8000ULL);
++    }
++    bool ok = false;
++    const auto pc = RunRegion(&state_, code, end, &ok);
++    ASSERT_TRUE(ok);
++    ASSERT_EQ(pc, end);
++    constexpr uint64_t kHalfwords = 0x000080007fffbeefULL;
++    constexpr uint64_t kBytes = 0xcd00aa0001ffadefULL;
++    EXPECT_EQ(VLo64(&state_, 4), take ? 1u : kHalfwords);
++    EXPECT_EQ(VUpperHi64(&state_, 4), take ? 2u : 0u);
++    EXPECT_EQ(VLo64(&state_, 5), kHalfwords);
++    EXPECT_EQ(VUpperHi64(&state_, 5), 0u);
++    EXPECT_EQ(VLo64(&state_, 6), 0x80017fffdeadbeefULL);
++    EXPECT_EQ(VUpperHi64(&state_, 6), kHalfwords);
++    EXPECT_EQ(VLo64(&state_, 7), kBytes);
++    EXPECT_EQ(VUpperHi64(&state_, 7), 0u);
++    EXPECT_EQ(VLo64(&state_, 8), 0x80017fffdeadbeefULL);
++    EXPECT_EQ(VUpperHi64(&state_, 8), kBytes);
++    EXPECT_EQ(state_.cpu.flags, kFlagsNZCVMask);
++    EXPECT_EQ(state_.cpu.emulated_fpsr, fpsr);
++  }
++}
++
+ // XTN v0.2s, v1.2d (size=10, Q=0): PSHUFD gathers the low dword of each qword.
+ TEST_F(Arm64HeavyOptimizerFrontendTest, XtnVec2S) {
+   static const uint32_t code[] = {XtnVec(0b10, /*q=*/false, 0, 1)};

@@ -1,0 +1,188 @@
+diff --git a/cpu_emulation/backend/x86_64/machine_ir_exec_test.cc b/cpu_emulation/backend/x86_64/machine_ir_exec_test.cc
+index 15dc8402de00655a59c8df4c712ebcd7c8e44d2e..78ff00ecdaf02e4b4cfc22aabab130e4b466ba0f 100644
+--- a/cpu_emulation/backend/x86_64/machine_ir_exec_test.cc
++++ b/cpu_emulation/backend/x86_64/machine_ir_exec_test.cc
+@@ -28,6 +28,7 @@
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir_builder.h"
+ #include "berberis/backend/x86_64/machine_ir_check.h"
++#include "berberis/backend/x86_64/remove_nop_reg_moves.h"
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/code_gen_lib/code_gen_lib.h"  // EmitFreeStackFrame
+ #include "berberis/runtime_primitives/platform.h"
+@@ -1438,6 +1439,50 @@ TEST(MachineIR, EmitReturnsTrueWithCall) {
+   EXPECT_TRUE(machine_ir.Emit(&as));
+ }
+ 
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++TEST(ExecMachineIR, ProductsReuseTheConvertedHalfwords) {
++  if (!host_platform::kHasSSE4_1) {
++    GTEST_SKIP() << "SSE4.1 is not available";
++  }
++  struct Data {
++    uint16_t a[8], b[8], c[8];
++    uint32_t result[2][4];
++  } data{{0, 1, 0x8000, 0xffff}, {1, 0xffff, 0x7fff, 0x8000}, {9, 2, 0xffff, 0xfffe}, {}};
++  const auto a = x86_64::MachineRegs::kXMM1;
++  const auto b = x86_64::MachineRegs::kXMM2;
++  const auto c = x86_64::MachineRegs::kXMM3;
++  const auto factor = x86_64::MachineRegs::kXMM4;
++  Arena arena;
++  x86_64::MachineIR ir(&arena);
++  x86_64::MachineIRBuilder builder(&ir);
++  auto* bb = ir.NewBasicBlock();
++  builder.StartBasicBlock(bb);
++  builder.Gen<x86_64::MovqRegImm>(kMachineRegRBP, std::bit_cast<int64_t>(&data));
++  builder.Gen<x86_64::MovdquXRegOp>(a, {.base = kMachineRegRBP, .disp = offsetof(Data, a)});
++  builder.Gen<x86_64::MovdquXRegOp>(b, {.base = kMachineRegRBP, .disp = offsetof(Data, b)});
++  builder.Gen<x86_64::MovdquXRegOp>(c, {.base = kMachineRegRBP, .disp = offsetof(Data, c)});
++  for (auto input : {a, b}) {
++    builder.Gen<x86_64::PmovzxwdXRegXReg>(input, input);
++    builder.Gen<x86_64::PmovzxwdXRegXReg>(factor, c);
++    builder.Gen<x86_64::PmulldXRegXReg, x86_64::kNoSSA>(input, factor);
++  }
++  builder.Gen<x86_64::MovdquOpXReg>(
++      {.base = kMachineRegRBP, .disp = offsetof(Data, result[0])}, a);
++  builder.Gen<x86_64::MovdquOpXReg>(
++      {.base = kMachineRegRBP, .disp = offsetof(Data, result[1])}, b);
++  const auto count = bb->insn_list().size();
++  x86_64::RemoveNopRegMoves(&ir);
++  ASSERT_EQ(bb->insn_list().size(), count - 1);
++  ExecTest test;
++  test.Init(ir);
++  test.Exec();
++  for (int i = 0; i < 4; ++i) {
++    EXPECT_EQ(data.result[0][i], uint32_t{data.a[i]} * data.c[i]);
++    EXPECT_EQ(data.result[1][i], uint32_t{data.b[i]} * data.c[i]);
++  }
++}
++#endif
++
+ // With two NaN operands the result is the first one. So the assembler must not
+ // swap the operands for the shorter encoding that XMM1 and XMM9 have the other way
+ // around.
+diff --git a/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc b/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc
+index dd185e4c404c1213307bd8be04ec4132f9622dee..2da56390e0081d23c3b2c4899c2743792981c28e 100644
+--- a/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc
++++ b/cpu_emulation/backend/x86_64/remove_nop_reg_moves.cc
+@@ -23,6 +23,49 @@ bool IsNopRegMove(const berberis::MachineInsn* insn) {
+ 
+ // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++// A series of widening multiplies can use the same extended factor.
++// Track just one pair of physical XMM registers. All allowed instructions
++// below write only operand 0. Never propagate across a call or a block edge.
++bool RepeatsWidening(const berberis::MachineInsn* insn,
++                      const berberis::MachineInsn*& previous) {
++  bool widening = false;
++  switch (insn->opcode()) {
++    case kMachineOpPmovsxbwXRegXReg:
++    case kMachineOpPmovsxwdXRegXReg:
++    case kMachineOpPmovsxdqXRegXReg:
++    case kMachineOpPmovzxbwXRegXReg:
++    case kMachineOpPmovzxwdXRegXReg:
++    case kMachineOpPmovzxdqXRegXReg:
++      widening = true;
++      break;
++    case kMachineOpPmullwXRegXReg:
++    case kMachineOpPmulldXRegXReg:
++    case kMachineOpPmuldqXRegXReg:
++    case kMachineOpPmuludqXRegXReg:
++      break;
++    default:
++      previous = nullptr;
++      return false;
++  }
++  const auto dst = insn->RegAt(0);
++  const auto src = insn->RegAt(1);
++  if (!IsXReg(dst) || !IsXReg(src) || insn->has_side_effects()) {
++    previous = nullptr;
++    return false;
++  }
++  if (previous && previous->opcode() == insn->opcode() && previous->RegAt(0) == dst &&
++      previous->RegAt(1) == src) {
++    return true;
++  }
++  if (previous && (previous->RegAt(0) == dst || previous->RegAt(1) == dst)) {
++    previous = nullptr;
++  }
++  if (widening && dst != src) {
++    previous = insn;
++  }
++  return false;
++}
++
+ // At the end of a block EOR/AND/ORR followed by CBZ/CBNZ can use the
+ // logic instruction's ZF directly. After allocation the copies between
+ // them are gone. Keep the test for mismatched widths or non-register inputs.
+@@ -69,10 +112,15 @@ void RemoveRedundantZeroTest(MachineInsnList& insns) {
+ 
+ void RemoveNopRegMoves(MachineIR* machine_ir) {
+   for (auto* machine_bb : machine_ir->bb_list()) {
+-    machine_bb->insn_list().remove_if(IsNopRegMove);
+     // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++    const berberis::MachineInsn* previous = nullptr;
++    machine_bb->insn_list().remove_if([&](const berberis::MachineInsn* insn) {
++      return IsNopRegMove(insn) || RepeatsWidening(insn, previous);
++    });
+     RemoveRedundantZeroTest(machine_bb->insn_list());
++#else
++    machine_bb->insn_list().remove_if(IsNopRegMove);
+ #endif
+     // endregion
+   }
+diff --git a/cpu_emulation/backend/x86_64/remove_nop_reg_moves_test.cc b/cpu_emulation/backend/x86_64/remove_nop_reg_moves_test.cc
+index 4708977957a31d1239f3ae8a12a68efae7eb4cfd..a3465930cfd6f63c7600f9750ebdc216c9a7f7db 100644
+--- a/cpu_emulation/backend/x86_64/remove_nop_reg_moves_test.cc
++++ b/cpu_emulation/backend/x86_64/remove_nop_reg_moves_test.cc
+@@ -20,6 +20,49 @@ constexpr auto kMachineRegXMM5 = MachineRegs::kXMM5;
+ 
+ // region digitalis
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++TEST(MachineIRRemoveNopRegMovesTest, ReuseUnmodifiedWidenedFactor) {
++  enum class Case { kSame, kSigned, kLane, kOverwrite, kInput, kInPlace, kFault, kBlock, kOther };
++  for (auto c : {Case::kSame, Case::kSigned, Case::kLane, Case::kOverwrite, Case::kInput,
++                 Case::kInPlace, Case::kFault, Case::kBlock, Case::kOther}) {
++    SCOPED_TRACE(static_cast<int>(c));
++    Arena arena;
++    MachineIR ir(&arena);
++    MachineIRBuilder builder(&ir);
++    auto* first = ir.NewBasicBlock();
++    builder.StartBasicBlock(first);
++    const auto src = c == Case::kInPlace ? kMachineRegXMM3 : kMachineRegXMM0;
++    builder.Gen<PmovzxwdXRegXReg>(kMachineRegXMM3, src);
++    const auto tmp = c == Case::kOverwrite ? kMachineRegXMM3
++                     : c == Case::kInput   ? src
++                                           : kMachineRegXMM4;
++    builder.Gen<PmulldXRegXReg, kNoSSA>(tmp, kMachineRegXMM3);
++    builder.Gen<PmovzxwdXRegXReg>(kMachineRegXMM5, kMachineRegXMM5);
++    auto* bb = first;
++    if (c == Case::kBlock) {
++      bb = ir.NewBasicBlock();
++      ir.AddEdge(first, bb);
++      builder.Gen<Branch>(bb);
++      builder.StartBasicBlock(bb);
++    } else if (c == Case::kOther) {
++      builder.Gen<MovdqaXRegXReg>(kMachineRegXMM0, kMachineRegXMM5);
++    }
++    if (c == Case::kSigned) {
++      builder.Gen<PmovsxwdXRegXReg>(kMachineRegXMM3, src);
++    } else if (c == Case::kLane) {
++      builder.Gen<PmovzxbwXRegXReg>(kMachineRegXMM3, src);
++    } else {
++      builder.Gen<PmovzxwdXRegXReg>(kMachineRegXMM3, src);
++    }
++    if (c == Case::kFault) bb->insn_list().back()->set_recovery_pc(4);
++    builder.Gen<PmulldXRegXReg, kNoSSA>(kMachineRegXMM5, kMachineRegXMM3);
++    builder.Gen<Jump>(kNullGuestAddr);
++    const auto size = bb->insn_list().size();
++    RemoveNopRegMoves(&ir);
++    EXPECT_EQ(bb->insn_list().size(), size - (c == Case::kSame));
++    EXPECT_EQ(CheckMachineIR(ir), kMachineIRCheckSuccess);
++  }
++}
++
+ TEST(MachineIRRemoveNopRegMovesTest, LogicMayFeedMatchingRegisterZeroBranch) {
+   for (int mode = 0; mode < 5; ++mode) {
+     Arena arena;
