@@ -70,3 +70,44 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         worker.stop()
 print("Scalar FP capture, all FPCR modes, boundary pairs, indexed lanes, sticky IOC and absent-path negative control passed.")
+
+# A checked-in baseline is a literal set of observations, not an instruction
+# allowlist or a saved exit status. Check precision and XPASS without Digitalis.
+from observed_failures import Registry
+with tempfile.TemporaryDirectory() as tmp:
+    folder=Path(tmp)
+    base=Registry("fp-arithmetic","two-gear",folder)
+    sample={"key":"1e224820","mode":"two-gear","case":1,"input":"ef"*32,
+            "diffs":[{"field":"FPSR","expected":"8000000000000000","actual":"0000000000000000"}]}
+    assert base.observe(sample["key"],[sample],"Hh")=="failed"
+    base.write(folder/base.basename)
+    reviewed=Registry("fp-arithmetic","two-gear",folder)
+    assert reviewed.observe(sample["key"],[sample],"Hh")=="known-failure"
+    assert reviewed.observe(sample["key"],[sample],"HH")=="failed"  # not the reviewed tier
+    assert reviewed.observe(sample["key"],[dict(sample,input="aa"*32)],"Hh")=="failed"
+    assert reviewed.observe(sample["key"],[dict(sample,diffs=[dict(sample["diffs"][0],actual="01")])],"Hh")=="failed"
+    assert reviewed.observe(sample["key"],[],"Hh")=="unexpected-pass"
+
+
+# Both cold value reads and warm-byte reads must recognize the guest's own SIGILL
+# (not a parent timeout or a host log). Validate exact fault PC independently on QEMU.
+import sigill_protocol
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)
+    (path/"ill.S").write_text(oracle.source([("ill","00000000",False)],signal_receipt=True))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"ill.o",path/"ill.S"],check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"ill",path/"ill.o"],check=True)
+    symbols=subprocess.check_output(["aarch64-linux-gnu-nm",path/"ill"],text=True)
+    pc=int(next(l.split()[0] for l in symbols.splitlines() if l.endswith(" probe_0")),16)
+    stack=int(next(l.split()[0] for l in symbols.splitlines() if l.endswith(" safe_stack")),16)
+    for warm in (0,16):
+        w=check.Worker(["qemu-aarch64","-cpu","max",str(path/"ill")])
+        try:
+            w.ask(0,[fp.seeds(entry,54017,stack,False,{},oracle.LAYOUT)[0]],warm)
+        except sigill_protocol.GuestFault as exc:
+            assert exc.number==4 and exc.address==pc
+        else:
+            raise AssertionError("an invalid probe did not report its own guest signal")
+        finally:
+            assert w.stop()==sigill_protocol.EXIT
+

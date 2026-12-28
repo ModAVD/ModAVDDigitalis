@@ -224,13 +224,13 @@ jobs:
           name: insn-native-${{ matrix.category }}
           path: artifacts
       - name: Download the pinned vector reference
-        if: startsWith(matrix.category, 'vector-')
+        if: startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vector-qemu-reference
           path: ${{ runner.temp }}
       - name: Verify the exact QEMU used for this vector shard
-        if: startsWith(matrix.category, 'vector-')
+        if: startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
         run: |
           tar -xzf "$RUNNER_TEMP/vector-oracle.tar.gz" -C "$RUNNER_TEMP"
           (cd "$RUNNER_TEMP/arm-oracle" && sha256sum --strict -c SHA256SUMS)
@@ -313,7 +313,9 @@ jobs:
         if: always()
         with:
           name: insn-results-${{ matrix.category }}-${{ matrix.mode }}
-          path: ${{ matrix.mode }}.json
+          path: |
+            ${{ matrix.mode }}.json
+            ${{ matrix.category }}--${{ matrix.mode }}.json
           if-no-files-found: error
 
   insn-summary:
@@ -356,6 +358,7 @@ jobs:
             pending.tsv
             deferred.tsv
             native-defined-guest-undefined.tsv
+            decoder-defined-guest-undefined.tsv
             errors.json
             tests/insn/not-yet-tested.txt
             results/

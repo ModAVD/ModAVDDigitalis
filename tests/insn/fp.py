@@ -321,8 +321,11 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
                         off = layout[r.bank+str(r.reg)]+r.lane*(r.width//8)
                         b = bytearray(cases[-1]); b[off:off+r.width//8] = val.to_bytes(r.width//8, "little")
                         cases[-1] = bytes(b)
-    rng = random.Random((seed << 32) ^ n)
-    for _ in range(12 if weekly else 2):
-        add(rng.randrange(32), rng.randrange(16), rng.getrandbits(32)&all_sticky, (), rng)
+    # The reviewed PR examples remain present in weekly/replay runs. A separate
+    # tail explores the requested seed; a new numerical discrepancy is still red.
+    for s, count in ((54017,2),(seed,10 if weekly else 2 if seed != 54017 else 0)):
+        rng = random.Random((s << 32) ^ n)
+        for _ in range(count):
+            add(rng.randrange(32), rng.randrange(16), rng.getrandbits(32)&all_sticky, (), rng)
     return cases
 

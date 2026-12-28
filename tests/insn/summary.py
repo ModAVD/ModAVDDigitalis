@@ -27,6 +27,7 @@ def main():
     heavy_only_passed=[]
     undefined_confirmations=[]
     native_defined_guest_undefined=[]
+    decoder_defined_guest_undefined=[]
     for category in descriptors.CATEGORIES:
         manifest=json.loads((a.refs/category/"manifest.json").read_text())
         entries={e["key"]:e for c in manifest["chunks"] for e in c["entries"]}
@@ -51,13 +52,15 @@ def main():
                         errors.append(f"{key}/{mode}: missing runtime tier witness for formal FP input")
                 if mode=="two-gear":
                     defined,lite,heavy=support[entry["word"]]
-                    if defined and heavy and not lite:
+                    if defined and heavy and not lite and entry["status"]!="undefined-confirmed":
                         if entry["expected_tier"]!="heavy" or not entry.get("heavy_before") or not entry.get("tier_after"):
                             errors.append(f"{key}: heavy-only test missing heavy evidence")
                         elif entry["status"] in ("passed","known-failure"):
                             heavy_only_passed.append(key)
                 if entry["status"]=="undefined-confirmed":
                     undefined_confirmations.append((key,mode))
+                    if support[entry["word"]][0]:
+                        decoder_defined_guest_undefined.append((key,mode,entry.get("source","-"),entry.get("guest_fault_pc")))
                     if entry.get("reference_supported"):
                         native_defined_guest_undefined.append((key,mode))
                 if entry["status"] not in ("passed","known-failure","undefined-confirmed"):
@@ -80,11 +83,14 @@ def main():
             deferred.append(f"{word}\t{name}\t{reason}\t{receipt if receipt is not None else 'unmeasured'}")
     Path("native-defined-guest-undefined.tsv").write_text("encoding\tmode\n"+"".join(
         f"{key}\t{mode}\n" for key,mode in sorted(native_defined_guest_undefined)))
+    Path("decoder-defined-guest-undefined.tsv").write_text("encoding\tmode\treference\tguest_fault_pc\n"+"".join(
+        f"{key}\t{mode}\t{source}\t{pc}\n" for key,mode,source,pc in sorted(decoder_defined_guest_undefined)))
     Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\n"+"\n".join(deferred)+"\n")
     lines += ["",f"Heavy-only (lite=0,heavy=1) inventory: {heavy_only_full} words; "
               f"selected and evidenced: {len(heavy_only_passed)} entries: {', '.join(heavy_only_passed)}.",
               f"Undefined confirmations (separate from value passes): {len(undefined_confirmations)}.",
               f"ARM-native values exist but Digitalis raises undefined: {len(native_defined_guest_undefined)} encoding/mode entries.",
+              f"Decoder marked defined, but actual guest execution signaled SIGILL: {len(decoder_defined_guest_undefined)} encoding/mode entries.",
               f"Additional deferred words with explicit names/reasons: {len(deferred)}.",
               f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "
               f"{len(selected)} including field variants. Remaining: {counts}.",
@@ -93,6 +99,11 @@ def main():
               "|---|---|---:|---:|"]
     for (cat,mode),(count,elapsed) in sorted(mode_totals.items()):
         lines.append(f"| {cat} | {mode} | {count} | {elapsed:.2f} |")
+    fp_wrong=sum(e.get("wrong_value_inputs",0) for modes in by_key.values() for e in modes.values())
+    fp_known=sum(e.get("wrong_value_inputs",0) for modes in by_key.values() for e in modes.values()
+                 if e["status"]=="known-failure")
+    if fp_wrong:
+        lines.extend(["", f"Numerically wrong formal FP inputs: {fp_wrong}; of these, exactly matched known wrong results: {fp_known}. These are not value passes."])
     observed = {}
     for modes in by_key.values():
         for mode, entry in modes.items():
