@@ -106,7 +106,6 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0080-benchmark-stop`](0080-benchmark-stop.patch) | 修正调用基准的停止位置，在预热和正式循环后校验寄存器。 | Keep the call benchmark stop distinct from its leaf and verify the iteration counts. |
 | [`0084-count-live-out-context-reads`](0084-count-live-out-context-reads.patch) | 统计后继基本块仍会用到的寄存器，避免本块比较时再次读取同一个上下文槽。 | Count register values needed by successors so a comparison can reuse the first context load. |
 | [`0085-store-word-immediate`](0085-store-word-immediate.patch) | 将写入内存的 16 位常量直接编码在存储指令中，保留原访存的故障恢复位置。 | Encode 16-bit constants in the store itself and keep the recovery point of the original access. |
-| [`0087-subtract-flags-only`](0087-subtract-flags-only.patch) | 减法结果不再使用而标志位仍有用时，改用比较，避免为减法保留左操作数副本。 | Use a compare when only the flags of a subtraction are needed, avoiding a copy of its left operand. |
 
 ## 更换代码和系统接口 / Replaced code and system interfaces
 
