@@ -183,7 +183,7 @@ def svcr_result(row,line,mode,folder,key,native,digitalis):
     for i,field in enumerate(fields[2:-1]):
         expected=((i&~mask)|(mask if setting else 0)) if runs else 0x310f
         fpsr=0x0800009f if runs and ((expected^i)&1) else 0x08000000
-        expected_field=f"{i}:{expected:016x}:{fpsr:08x}:1"
+        expected_field=f"{i}:{expected:016x}:{fpsr:08x}:1:1"
         if field!=expected_field:
             raise ValueError(f"SVCR state or frame mismatch: {field}, expected {expected_field}")
     p=folder/(key+".json"); source="native"
@@ -221,7 +221,7 @@ def zva_result(row,line,mode,folder,key,native,digitalis):
 
 def lsfe_result(row,line,mode,folder,key,native,digitalis):
     import struct
-    m=re.fullmatch(r"hwcap=([01]) cpuinfo=(-1|0|1) ([0-9a-f]{16}):([0-9a-f]{16}):1 ([0-9a-f]{16}):([0-9a-f]{16}):1 runs=([01])",line)
+    m=re.fullmatch(r"hwcap=([01]) cpuinfo=(-1|0|1) ([0-9a-f]{16}):([0-9a-f]{16}):1:1 ([0-9a-f]{16}):([0-9a-f]{16}):1:1 runs=([01])",line)
     if not m: raise ValueError("invalid scalar atomic result, precise frame or memory guard: "+line)
     hw,cpu=int(m[1]),int(m[2]); runs=m[7]=="1"
     row.update(hwcap_claim=hw,cpuinfo_claim=cpu,feature_name="lsfe")
@@ -295,7 +295,7 @@ def cssc_result(row,line,mode,folder,key,native,digitalis):
     inputs=(0,1,16,2**64-1,2**31,2**63,2**64-4,0xaaaaaaaa55555555,0x0123456789abcdef)
     results=[]
     for field,src in zip(parts[2:-1],inputs,strict=True):
-        m=re.fullmatch(r"([0-9a-f]{16}):([0-9a-f]{16}):([0-9a-f]{16}):1",field)
+        m=re.fullmatch(r"([0-9a-f]{16}):([0-9a-f]{16}):([0-9a-f]{16}):1:1",field)
         if not m or int(m[1],16)!=src: raise ValueError(f"incorrect input, signal PC, fault metadata or saved registers: {field}")
         op=row["form"]; v=src&mask
         want=((v&-v).bit_length()-1 if v else width) if op=="cssc-ctz" else v.bit_count() if op=="cssc-cnt" else (-v)&mask if v>>(width-1) else v

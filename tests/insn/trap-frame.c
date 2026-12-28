@@ -96,7 +96,7 @@ static int cssc_frame(unsigned long idx, char *line,size_t cap) {
         if(support!=-1 && runs!=support) return -1;
         support=runs;
         uint64_t val=runs?cssc_expected(op,operand):0x3100;
-        int ok=(got.code==1 && got.addr==got.pc && got.sp==initial_sp && got.flags==0xa0000000 &&
+        int ok=(got.addr==got.pc && got.sp==initial_sp && got.flags==0xa0000000 &&
             got.fpsimd && got.fp.fpcr==(1u<<22) && got.fp.fpsr==(1u<<27));
         for(unsigned j=0;j<31;j++) {
             uint64_t want=j==0?val:j==1?operand:0x3100+j;
@@ -107,8 +107,8 @@ static int cssc_frame(unsigned long idx, char *line,size_t cap) {
             ok &= !memcmp(&got.fp.vregs[j],want,16);
         }
         if(pos<0 || (size_t)pos>=cap) return -1;
-        pos+=snprintf(line+pos,cap-pos," %016" PRIx64 ":%016" PRIx64 ":%016" PRIx64 ":%d",
-                      operand,val,got.regs[0],ok);
+        pos+=snprintf(line+pos,cap-pos," %016" PRIx64 ":%016" PRIx64 ":%016" PRIx64 ":%d:%d",
+                      operand,val,got.regs[0],ok,got.code);
     }
     if(pos<0 || (size_t)pos>=cap) return -1;
     return pos+snprintf(line+pos,cap-pos," runs=%d\n",support);
@@ -190,12 +190,12 @@ static int svcr_frame(unsigned long idx,char *line,size_t cap) {
          * cumulative FPSR bits. Changing ZA alone does not. Re-seed FPSR
          * after fixture setup so this checks only the tested instruction. */
         const unsigned fpsr=runs && ((value^i)&1) ? 0x0800009f:1u<<27;
-        int ok=got.code==1 && got.addr==got.pc && got.sp==initial_sp && got.flags==0xa0000000 &&
+        int ok=got.addr==got.pc && got.sp==initial_sp && got.flags==0xa0000000 &&
                got.fpsimd && got.fp.fpcr==(1u<<22) && got.fp.fpsr==fpsr;
         for(unsigned j=0;j<31;j++)ok &= got.regs[j]==(j==15?value:0x3100+j);
         for(unsigned j=0;j<32;j++){uint8_t z[16]={0};ok &= memcmp(z,&got.fp.vregs[j],sizeof(z))==0;}
         if(pos<0 || (size_t)pos>=cap)return -1;
-        pos+=snprintf(line+pos,cap-pos," %u:%016" PRIx64 ":%08" PRIx32 ":%d",i,got.regs[15],got.fp.fpsr,ok);
+        pos+=snprintf(line+pos,cap-pos," %u:%016" PRIx64 ":%08" PRIx32 ":%d:%d",i,got.regs[15],got.fp.fpsr,ok,got.code);
     }
     if(pos<0 || (size_t)pos>=cap)return -1;
     return pos+snprintf(line+pos,cap-pos," runs=%d\n",supported);
@@ -220,7 +220,7 @@ static int lsfe_frame(unsigned long idx,char *line,size_t cap) {
         uint64_t expect=!runs?initial:func==0?bits[width][2]:(func&1)?bits[width][0]:bits[width][1];
         uint64_t actual=0,dest=0; memcpy(&actual,(void*)base_value,bytes);
         memcpy(&dest,&got.fp.vregs[dst],bytes);
-        int ok=got.code==1 && got.addr==got.pc && got.sp==(base_regs[idx]==31?base_value:initial_sp) &&
+        int ok=got.addr==got.pc && got.sp==(base_regs[idx]==31?base_value:initial_sp) &&
                got.flags==0xa0000000 && got.fpsimd && got.fp.fpcr==(1u<<22) && got.fp.fpsr==(1u<<27);
         for(unsigned j=0;j<31;j++) ok &= got.regs[j]==(j==base_regs[idx]?base_value:0x3100+j);
         for(unsigned j=0;j<32;j++) {
@@ -232,7 +232,7 @@ static int lsfe_frame(unsigned long idx,char *line,size_t cap) {
         for(unsigned j=0;j<sizeof(arena);j++) if(j<32768 || j>=32768+bytes) ok &= arena[j]==0xa5;
         ok &= actual==expect;
         if(pos<0 || (size_t)pos>=cap) return -1;
-        pos+=snprintf(line+pos,cap-pos," %016" PRIx64 ":%016" PRIx64 ":%d",actual,dest,ok);
+        pos+=snprintf(line+pos,cap-pos," %016" PRIx64 ":%016" PRIx64 ":%d:%d",actual,dest,ok,got.code);
     }
     if(pos<0 || (size_t)pos>=cap) return -1;
     return pos+snprintf(line+pos,cap-pos," runs=%d\n",support);
