@@ -114,13 +114,14 @@ three guest modes (`interpret-only`, `lite-translate-or-interpret`,
   complete frame.
 
 RMIF (`ba058749`) and the UMAX/UMIN immediate forms (`11c49525`, `11ce0923`)
-also give wrong guest results. They run with the other value probes. Their
-exact differences belong in `known-state-values.tsv`, which allows several
-changed fields per input and is switched on by its line in
-`tests/known-failures.txt`. It is empty until the first complete run has
-measured them, so these probes are red until then. The hosted Arm lacks the
-UMAX/UMIN forms: QEMU 11.1.4 is their only executing reference, and its result
-must also equal the architectural answer computed in `system.py`.
+also give wrong guest results, on all 18 fixed inputs and in all three modes.
+RMIF runs as `ADCS X9,X26,X5`: it overwrites X9 and sets NZCV from the addition.
+UMAX and UMIN run as ADDG: the destination is the 64-bit source plus 64 or 224,
+with 5 or 2 added to its tag bits. `known-state-values.tsv` has the exact
+differences. It allows several changed fields per input and is switched on by
+its line in `tests/known-failures.txt`. The hosted Arm lacks the UMAX/UMIN
+forms: QEMU 11.1.4 is their only executing reference, and its result must also
+equal the architectural answer computed in `system.py`.
 
 A new, changed or vanished error turns the job red. The whole-block AES
 examples pass; SHA and SM3 are compared per instruction here, which says
@@ -454,10 +455,21 @@ unrelated address. `isolated.py` has the words, inputs, model and ELF layout,
 - **List.** `known-isolated.tsv` has one row per wrong input: word, mode, input
   number and digest, expected line, actual line and the CI run that measured it.
   A row matches only as a whole. A new wrong line, a changed one and one that has
-  gone are all red, and `summary.py` checks the list against the shards again. It is
-  empty until the first complete run has measured the values, so the category is
-  red until then. f51238bf and f5c8babf are expected to pass: their register is
-  XZR and neither reading ever branches.
+  gone are all red, and `summary.py` checks the list against the shards again.
+
+The values come from [CI run 52372231883](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52372231883)
+and are the same in all three modes:
+
+- **CMPBR**: 1,486 of 1,904 inputs are wrong, in 236 of the 238 words. 485 fall
+  through where they must branch, 425 branch to the CBZ/CBNZ target instead of
+  their own, and 576 jump there where they must fall through. The last two end in
+  SIGSEGV at that address. Every wrong input is what CBZ/CBNZ decoding of the same
+  bits gives. No hang was seen. f51238bf and f5c8babf pass: their register is XZR
+  and neither reading ever branches.
+- **BLR XZR**: SIGSEGV with PC 0, si_addr 0 and the right X30, but si_code is
+  SEGV_ACCERR (2) instead of SEGV_MAPERR (1).
+- **DC ZVA**: the guest reads DCZID_EL0 = 0x10, which prohibits the instruction.
+  It must raise SIGILL, but it does nothing and execution continues.
 
 `test-isolated.py` checks all of this before the component is built: the list
 rules, the clock on processes that spin, sleep, answer late or exit, and the real
