@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-# Instructions measured as translated wrongly that have no exact entry yet, so they are not scheduled.
-# They are errors, not missing evidence and not passes. CI run 52250794665 (head 27b1ce00).
+# Instructions affected by confirmed translation errors that have no exact entry yet, so they are not scheduled.
+# At least 28 were measured wrong; the others are inferred from the same decoder path. None is a pass. CI run 52250794665 (head 27b1ce00).
 # cmpbr: pinned QEMU executes FEAT_CMPBR and gives a checked landing for every case; the hosted Arm lacks
 #   it and raises SIGILL. The guest does neither: it executes the word as CBZ/CBNZ, so it falls through
 #   where it must branch, or jumps to an unrelated address and crashes or hangs. All three modes of the
-#   zero-distance shard and the interpreter log of the other shard show this. An entry must also bind
-#   crashes and hangs, which the value lists cannot, and needs one complete run first. At least 27 of the
-#   238 words have an explicit wrong result in the logs; the rest take the same decoder path.
+#   zero-distance shard and the interpreter log of the other shard show this. Most entries must
+#   also bind crashes and hangs, which the value lists cannot, and all need one complete run first. At least
+#   27 of the 238 words have an explicit wrong result in the logs; the rest take the same decoder path. Two
+#   (f51238bf, f5c8babf) never branch either way and are expected to pass.
 # blr-xzr: Arm and QEMU agree on SIGSEGV with PC 0, si_addr 0, SEGV_MAPERR and the link register written.
 #   All three guest modes deliver a signal that differs; the fixture does not print which field yet.
 # encoding, name, kind (tab separated)

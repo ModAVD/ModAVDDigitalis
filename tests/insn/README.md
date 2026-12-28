@@ -152,8 +152,8 @@ The prior complete/partial evidence is retained in [CI run 52250794665, attempt
 2](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52250794665/attempts/2)
 and earlier run 52204264998. Do not count these as tested:
 
-- **Measured wrong, not yet listed exactly** (`known-wrong-unlisted.tsv`,
-  also counted in the coverage report):
+- **Affected by confirmed translation errors, not yet listed exactly**
+  (`known-wrong-unlisted.tsv`, also counted in the coverage report):
   - 238 CMPBR corpus encodings (compare and branch on a register or immediate,
     FEAT_CMPBR). Pinned QEMU executes them and gives a checked landing for
     every case; the hosted Arm lacks the extension and raises SIGILL. Digitalis
@@ -161,12 +161,13 @@ and earlier run 52204264998. Do not count these as tested:
     must branch, or jumps to an unrelated address and crashes or hangs. In the
     zero-distance shard 150 of 156 cases were wrong in each mode. At least 27
     of the 238 words have an explicit wrong result in the logs; the rest take
-    the same decoder path.
+    the same decoder path, on which all but two (f51238bf, f5c8babf) go wrong
+    for at least one input.
   - d63f03e0 / BLR XZR. Arm and QEMU agree on SIGSEGV with PC 0, `si_addr` 0 and
     `SEGV_MAPERR`; all three guest modes deliver a signal that differs.
 
-  They are not scheduled only because an exact entry must also bind crashes and
-  hangs, and needs one complete run. That is the next batch, not a pass.
+  They are not scheduled because most entries must also bind crashes and hangs,
+  which the current lists cannot, and all need one complete run. That is the next batch, not a pass.
 - 550b097f and 551ee37f / RETAASPPC: hosted ARM and pinned QEMU raised SIGILL
   during signing setup, before the actual return instruction was reached.
   Neither word has a measured target result.
