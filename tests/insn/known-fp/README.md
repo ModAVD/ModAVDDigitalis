@@ -1,8 +1,16 @@
 # Known scalar FP discrepancies
 
-### Current audited transition after #41
+### Scalar FADDP in two-gear mode (#30)
 
-These are **wrong bitwise observations**, not independent product bugs or passing tests. [Run 52252739184](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52252739184) at `9a049eb9`, based on `00371f26` following #26, measured 5,412,231 comparable fixed observations: 939,317 mismatched and 4,472,914 matched. All 919,285 prior mismatches retained their case, tier and register deltas; the 20,032 additions belong exclusively to appended single-source inputs in 2,116 key/mode rows. Nine of fifteen manifests changed. [The per-key audit](transition-41.tsv) lists every added case range and each before/after fingerprint. Applying the new baseline does not change the result of any historical input. The table directly below is current; the original category table is retained under the historical heading.
+[The reference run](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52272830968) and [the first run with the scalar FADDP fix](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52289793169) used the same 697 fixed inputs for each of 72 scalar FADDP encodings. All 50,184 inputs ran in the heavy tier. The probe files and input manifest were identical. Native ARM and QEMU agreed on every reference result in both runs.
+
+The previous code added unused lanes and could set FPSR bits for overflow (OFC) or inexact results (IXC). Evaluating just the selected pair eliminated 9,066 discrepancies. Another 2,835 inputs lost only incorrect FPSR bits and still have discrepancies. No previously correct input became incorrect. All other register differences were identical. [The audit by encoding](transition-30.tsv) records each changed case, the cleared bits and both fingerprints of the failing inputs.
+
+The 72 encodings now have 14,545 wrong observations, down from 23,611. The full fixed corpus has 930,251 mismatches and 4,481,980 matches. The number of two-gear flag-only discrepancies at default FPCR fell from 10,581 to 9,890. All other counts in the previous table below stayed the same. Only `fp-scalar-simd--two-gear.json` changed. Its SHA-256 is `ec298c7b04d914ce7bd493c60cceacffa8f86b2095041542eeb0662bbd415d22`.
+
+### Previous audited transition after #41
+
+These are **wrong bitwise observations**, not independent product bugs or passing tests. [Run 52252739184](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52252739184) at `9a049eb9`, based on `00371f26` following #26, measured 5,412,231 comparable fixed observations: 939,317 mismatched and 4,472,914 matched. All 919,285 prior mismatches retained their case, tier and register deltas; the 20,032 additions belong exclusively to appended single-source inputs in 2,116 key/mode rows. Nine of fifteen manifests changed. [The per-key audit](transition-41.tsv) lists every added case range and each before/after fingerprint. Applying the new baseline does not change the result of any historical input. The table below records that run. The original category table follows under the historical heading.
 
 | Mode | Default different value | Default NaN representation (with or without wrong flags) | Default flags only | FZ-only different value |
 |---|---:|---:|---:|---:|

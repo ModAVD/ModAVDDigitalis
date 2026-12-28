@@ -1,0 +1,405 @@
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86.json b/cpu_emulation/assembler/instructions/insn_def_x86.json
+index c34359e..3218b2c 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86.json
+@@ -1795,6 +1795,45 @@
+         { "class": "FLAGS", "usage": "def" }
+       ]
+     },
++    {
++      "encodings": {
++        "Lock Addb": { "opcodes": [ "F0", "00" ], "type": "reg_to_rm" },
++        "Lock Andb": { "opcodes": [ "F0", "20" ], "type": "reg_to_rm" },
++        "Lock Orb": { "opcodes": [ "F0", "08" ], "type": "reg_to_rm" },
++        "Lock Xorb": { "opcodes": [ "F0", "30" ], "type": "reg_to_rm" }
++      },
++      "args": [
++        { "class": "Mem8", "usage": "use_def" },
++        { "class": "GeneralReg8", "usage": "use" },
++        { "class": "FLAGS", "usage": "def" }
++      ]
++    },
++    {
++      "encodings": {
++        "Lock Addl": { "opcodes": [ "F0", "01" ], "type": "reg_to_rm" },
++        "Lock Andl": { "opcodes": [ "F0", "21" ], "type": "reg_to_rm" },
++        "Lock Orl": { "opcodes": [ "F0", "09" ], "type": "reg_to_rm" },
++        "Lock Xorl": { "opcodes": [ "F0", "31" ], "type": "reg_to_rm" }
++      },
++      "args": [
++        { "class": "Mem32", "usage": "use_def" },
++        { "class": "GeneralReg32", "usage": "use" },
++        { "class": "FLAGS", "usage": "def" }
++      ]
++    },
++    {
++      "encodings": {
++        "Lock Addw": { "opcodes": [ "F0", "66", "01" ], "type": "reg_to_rm" },
++        "Lock Andw": { "opcodes": [ "F0", "66", "21" ], "type": "reg_to_rm" },
++        "Lock Orw": { "opcodes": [ "F0", "66", "09" ], "type": "reg_to_rm" },
++        "Lock Xorw": { "opcodes": [ "F0", "66", "31" ], "type": "reg_to_rm" }
++      },
++      "args": [
++        { "class": "Mem16", "usage": "use_def" },
++        { "class": "GeneralReg16", "usage": "use" },
++        { "class": "FLAGS", "usage": "def" }
++      ]
++    },
+     {
+       "encodings": {
+         "Lock Xaddb": { "opcodes": [ "F0", "0F", "C0" ], "type": "reg_to_rm" },
+diff --git a/cpu_emulation/assembler/instructions/insn_def_x86_64.json b/cpu_emulation/assembler/instructions/insn_def_x86_64.json
+index 6f86319..8682d82 100644
+--- a/cpu_emulation/assembler/instructions/insn_def_x86_64.json
++++ b/cpu_emulation/assembler/instructions/insn_def_x86_64.json
+@@ -519,6 +519,19 @@
+         { "class": "FLAGS", "usage": "def" }
+       ]
+     },
++    {
++      "encodings": {
++        "Lock Addq": { "opcodes": [ "F0", "01" ], "type": "reg_to_rm" },
++        "Lock Andq": { "opcodes": [ "F0", "21" ], "type": "reg_to_rm" },
++        "Lock Orq": { "opcodes": [ "F0", "09" ], "type": "reg_to_rm" },
++        "Lock Xorq": { "opcodes": [ "F0", "31" ], "type": "reg_to_rm" }
++      },
++      "args": [
++        { "class": "Mem64", "usage": "use_def" },
++        { "class": "GeneralReg64", "usage": "use" },
++        { "class": "FLAGS", "usage": "def" }
++      ]
++    },
+     {
+       "encodings": {
+         "Lock Xaddq": { "opcodes": [ "F0", "0F", "C1" ], "type": "reg_to_rm" },
+diff --git a/cpu_emulation/backend/x86_64/lir_instructions.json b/cpu_emulation/backend/x86_64/lir_instructions.json
+index 3316846..1540348 100644
+--- a/cpu_emulation/backend/x86_64/lir_instructions.json
++++ b/cpu_emulation/backend/x86_64/lir_instructions.json
+@@ -149,6 +149,22 @@
+         "LockCmpXchgqRegMemRegInsns",
+         "LockCmpXchg8bRegRegRegRegMemInsns",
+         "LockCmpXchg16bRegRegRegRegMemInsns",
++        "LockAddbMemRegInsns",
++        "LockAddwMemRegInsns",
++        "LockAddlMemRegInsns",
++        "LockAddqMemRegInsns",
++        "LockAndbMemRegInsns",
++        "LockAndwMemRegInsns",
++        "LockAndlMemRegInsns",
++        "LockAndqMemRegInsns",
++        "LockOrbMemRegInsns",
++        "LockOrwMemRegInsns",
++        "LockOrlMemRegInsns",
++        "LockOrqMemRegInsns",
++        "LockXorbMemRegInsns",
++        "LockXorwMemRegInsns",
++        "LockXorlMemRegInsns",
++        "LockXorqMemRegInsns",
+         "LockXaddbMemRegInsns",
+         "LockXaddwMemRegInsns",
+         "LockXaddlMemRegInsns",
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index aac808b..5d1e8eb 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -2434,6 +2434,58 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
+   // key. Do not use Load and Store here: they would add a tag check, which would
+   // pass for the masked base and say nothing about Rn.
+   base = ClearTopByte(base);
++
++  // The STADD/STCLR/STEOR/STSET aliases discard the old value. A single
++  // locked memory update preserves atomicity and ordering, including when
++  // the operand is zero. Keep the normal fault edge and RMW fence bookkeeping.
++  using Op = Decoder::AtomicOp;
++  if (args.rt == 31 && args.size <= 3 &&
++      (args.op == Op::kLdadd || args.op == Op::kLdclr ||
++       args.op == Op::kLdeor || args.op == Op::kLdset)) {
++    Register value = args.rs == 31 ? GetImm(0) : GetReg(args.rs);
++    if (args.op == Op::kLdclr) {
++      value = std::get<0>(GenInPlace<x86_64::NotqReg>(Copy(value)));
++    }
++    switch (args.op) {
++      case Op::kLdadd:
++        switch (args.size) {
++          case 0: Gen<x86_64::LockAddbOpReg>({.base = base}, value); break;
++          case 1: Gen<x86_64::LockAddwOpReg>({.base = base}, value); break;
++          case 2: Gen<x86_64::LockAddlOpReg>({.base = base}, value); break;
++          case 3: Gen<x86_64::LockAddqOpReg>({.base = base}, value); break;
++        }
++        break;
++      case Op::kLdclr:
++        switch (args.size) {
++          case 0: Gen<x86_64::LockAndbOpReg>({.base = base}, value); break;
++          case 1: Gen<x86_64::LockAndwOpReg>({.base = base}, value); break;
++          case 2: Gen<x86_64::LockAndlOpReg>({.base = base}, value); break;
++          case 3: Gen<x86_64::LockAndqOpReg>({.base = base}, value); break;
++        }
++        break;
++      case Op::kLdset:
++        switch (args.size) {
++          case 0: Gen<x86_64::LockOrbOpReg>({.base = base}, value); break;
++          case 1: Gen<x86_64::LockOrwOpReg>({.base = base}, value); break;
++          case 2: Gen<x86_64::LockOrlOpReg>({.base = base}, value); break;
++          case 3: Gen<x86_64::LockOrqOpReg>({.base = base}, value); break;
++        }
++        break;
++      case Op::kLdeor:
++        switch (args.size) {
++          case 0: Gen<x86_64::LockXorbOpReg>({.base = base}, value); break;
++          case 1: Gen<x86_64::LockXorwOpReg>({.base = base}, value); break;
++          case 2: Gen<x86_64::LockXorlOpReg>({.base = base}, value); break;
++          case 3: Gen<x86_64::LockXorqOpReg>({.base = base}, value); break;
++        }
++        break;
++      default:
++        CHECK(false);
++    }
++    GenRecoveryBlockForLastInsn();
++    return;
++  }
++
+   auto lss = static_cast<Decoder::LoadStoreSize>(args.size);
+   const int32_t resv_addr_off = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_address));
+   const int32_t resv_val_off = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_value));
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 491e94a..57b6406 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -14040,6 +14040,41 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Swp32ZeroExtends) {
+ }
+ 
+ // LSE bitwise fetch-and-op via the heavy CMPXCHG retry loop. Encoders: base
++// Atomic operations that write the old value to WZR/XZR must still update
++// exactly one sized operand, preserve the source and settle a pending STLR.
++TEST_F(Arm64HeavyOptimizerFrontendTest, AtomicStoreAliasesAllSizesAndOrderings) {
++  constexpr uint64_t kBefore = 0x1234'5678'abcd'efedULL;
++  constexpr uint64_t kSource = 0x9876'5432'fde4'617bULL;
++  for (unsigned size = 0; size < 4; ++size) {
++    const uint64_t bits = ~uint64_t{0} >> (64 - (8u << size));
++    for (unsigned op = 0; op < 4; ++op) {
++      for (unsigned order = 0; order < 4; ++order) {
++        for (unsigned rs : {1u, 2u, 31u}) {
++          alignas(8) uint64_t word = kBefore;
++          const uint32_t code[] = {0x3820'005fu | (size << 30) | (order << 22) |
++                                   (rs << 16) | (op << 12)};
++          SCOPED_TRACE(code[0]);
++          const uint64_t base = ToGuestAddr(&word) | 0xab00'0000'0000'0000ULL;
++          state_.cpu.x[1] = kSource;
++          state_.cpu.x[2] = base;
++          state_.is_stlr_fence_pending = true;
++          state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++          const uint64_t operand = rs == 31 ? 0 : state_.cpu.x[rs];
++          const uint64_t expected[] = {
++              kBefore + operand, kBefore & ~operand, kBefore ^ operand, kBefore | operand};
++          state_.cpu.insn_addr = ToGuestAddr(code);
++          ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code)));
++          EXPECT_EQ(word, (kBefore & ~bits) | (expected[op] & bits));
++          EXPECT_EQ(state_.cpu.x[1], kSource);
++          EXPECT_EQ(state_.cpu.x[2], base);
++          EXPECT_FALSE(state_.is_stlr_fence_pending);
++          EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++        }
++      }
++    }
++  }
++}
++
+ // F8203000 (LDSET) / F8201000 (LDCLR) / F8202000 (LDEOR); W form uses B8...
+ // LDSET X1, X0, [X2]: [mem] |= Xs; old -> Xt.
+ TEST_F(Arm64HeavyOptimizerFrontendTest, Ldset64) {
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+index 56e4e3e..e53f200 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_fault_differential_fuzz_tests.cc
+@@ -434,6 +434,47 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
+   uint32_t num_data_regs_;
+ };
+ 
++TEST_F(Arm64HeavyFaultDifferentialFuzz, AtomicStoreAliasPreciseWriteFault) {
++  for (uint32_t size = 0; size < 4; ++size) {
++    for (uint32_t op = 0; op < 4; ++op) {
++      // A zero operand is still a write and must fault on read-only memory.
++      const uint32_t code[] = {
++          0x383f'005fu | (size << 30) | (op << 12),
++          0xd2800088u,  // MOVZ X8, #4 (must not execute)
++      };
++      SCOPED_TRACE(code[0]);
++      const GuestAddr start = ToGuestAddr(code);
++      const GuestAddr end = start + sizeof(code);
++      MachineCode mc;
++      auto [stop, ok, num] = HeavyOptimizeRegion(start, &mc, {.end_pc = end});
++      ASSERT_TRUE(ok);
++      ASSERT_EQ(stop, end);
++      ASSERT_EQ(num, 2u);
++      TranslationCache::GetInstance()->InvalidateGuestRange(start, end + 4);
++      ScopedExecRegion exec(&mc);
++      ASSERT_EQ(exec.recovery_map().size(), 1u);
++      const uint64_t base = ToGuestAddr(guard_) | 0xab00'0000'0000'0000ULL;
++      state_.cpu.x[2] = base;
++      state_.cpu.x[8] = 0xdead;
++      state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++      state_.cpu.insn_addr = start;
++      state_.is_stlr_fence_pending = true;
++      g_recovery_map = &exec.recovery_map();
++      g_num_faults = 0;
++      MprotectOrDie(guard_, kPageSize, PROT_READ);
++      TestingRunGeneratedCode(&state_, exec.get(), start);
++      MprotectOrDie(guard_, kPageSize, PROT_READ | PROT_WRITE);
++      g_recovery_map = nullptr;
++      ASSERT_EQ(g_num_faults, 1);
++      EXPECT_EQ(state_.cpu.insn_addr, start);
++      EXPECT_EQ(state_.cpu.x[2], base);
++      EXPECT_EQ(state_.cpu.x[8], 0xdeadu);
++      EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++      EXPECT_TRUE(state_.is_stlr_fence_pending);
++    }
++  }
++}
++
+ // Test both halves independently. A second-half load fault must expose
+ // neither loaded register; a second-half store fault keeps the first store.
+ // Pre/post-index base cannot be committed before a fault.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 1309bdb..e2f68fa 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -8156,6 +8156,40 @@ TEST_F(Arm64LiteTranslateRegionTest, LdclrClearsBitsX) {
+   EXPECT_EQ(state_.cpu.x[1], 0xFFFFFFFF'FFFFFFFFULL);
+ }
+ 
++// Atomic operations that write the old value to WZR/XZR must still update
++// exactly one sized operand, preserve the source and settle a pending STLR.
++TEST_F(Arm64LiteTranslateRegionTest, AtomicStoreAliasesAllSizesAndOrderings) {
++  constexpr uint64_t kBefore = 0x1234'5678'abcd'efedULL;
++  constexpr uint64_t kSource = 0x9876'5432'fde4'617bULL;
++  for (unsigned size = 0; size < 4; ++size) {
++    const uint64_t bits = ~uint64_t{0} >> (64 - (8u << size));
++    for (unsigned op = 0; op < 4; ++op) {
++      for (unsigned order = 0; order < 4; ++order) {
++        for (unsigned rs : {1u, 2u, 31u}) {
++          alignas(8) uint64_t word = kBefore;
++          const uint32_t code[] = {0x3820'005fu | (size << 30) | (order << 22) |
++                                   (rs << 16) | (op << 12)};
++          SCOPED_TRACE(code[0]);
++          const uint64_t base = ToGuestAddr(&word) | 0xab00'0000'0000'0000ULL;
++          state_.cpu.x[1] = kSource;
++          state_.cpu.x[2] = base;
++          state_.is_stlr_fence_pending = true;
++          state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
++          const uint64_t operand = rs == 31 ? 0 : state_.cpu.x[rs];
++          const uint64_t expected[] = {
++              kBefore + operand, kBefore & ~operand, kBefore ^ operand, kBefore | operand};
++          ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++          EXPECT_EQ(word, (kBefore & ~bits) | (expected[op] & bits));
++          EXPECT_EQ(state_.cpu.x[1], kSource);
++          EXPECT_EQ(state_.cpu.x[2], base);
++          EXPECT_FALSE(state_.is_stlr_fence_pending);
++          EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
++        }
++      }
++    }
++  }
++}
++
+ // Atomic differential fuzzer: drive every LSE atomic through the JIT and the
+ // interpreter from an identical (memory, operand) state and diff the resulting
+ // memory value AND the destination register (old value). Random values exercise
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index b3c13a8..4178782 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -419,6 +419,63 @@
+   // The fence an earlier STLR left to the loads it has to stay ahead of. Clobbers RAX.
+   void PendingStlrFence();  // implemented in .cc
+ 
++  // STADD/STCLR/STEOR/STSET need one locked memory operation. Never
++  // overwrite a mapped guest source when complementing the STCLR operand.
++  void EmitAtomicStore(const Decoder::LoadStoreExclusiveArgs& args, Assembler::Operand mem) {
++    using Op = Decoder::AtomicOp;
++    Register value = args.rs == 31 ? AllocTempReg() : GetReg(args.rs);
++    if (!success()) return;
++    if (args.rs == 31) {
++      as_.Xorl(value, value);
++    }
++    if (args.op == Op::kLdclr) {
++      Register inverted = AllocTempReg();
++      if (!success()) return;
++      as_.Movq(inverted, value);
++      as_.Notq(inverted);
++      value = inverted;
++    }
++    auto* recovery = as_.MakeLabel();
++    as_.SetRecoveryPoint(recovery);
++    switch (args.op) {
++      case Op::kLdadd:
++        switch (args.size) {
++          case 0: as_.LockAddb(mem, value); break;
++          case 1: as_.LockAddw(mem, value); break;
++          case 2: as_.LockAddl(mem, value); break;
++          case 3: as_.LockAddq(mem, value); break;
++        }
++        break;
++      case Op::kLdclr:
++        switch (args.size) {
++          case 0: as_.LockAndb(mem, value); break;
++          case 1: as_.LockAndw(mem, value); break;
++          case 2: as_.LockAndl(mem, value); break;
++          case 3: as_.LockAndq(mem, value); break;
++        }
++        break;
++      case Op::kLdset:
++        switch (args.size) {
++          case 0: as_.LockOrb(mem, value); break;
++          case 1: as_.LockOrw(mem, value); break;
++          case 2: as_.LockOrl(mem, value); break;
++          case 3: as_.LockOrq(mem, value); break;
++        }
++        break;
++      case Op::kLdeor:
++        switch (args.size) {
++          case 0: as_.LockXorb(mem, value); break;
++          case 1: as_.LockXorw(mem, value); break;
++          case 2: as_.LockXorl(mem, value); break;
++          case 3: as_.LockXorq(mem, value); break;
++        }
++        break;
++      default:
++        CHECK(false);
++    }
++    AddRecoveryExit(recovery);
++  }
++
+   // Atomics JIT
+   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
+     // The address is also the key of the exclusive monitor, so it never keeps a tag.
+@@ -556,6 +613,11 @@
+       }
+ 
+       case Decoder::AtomicOp::kLdadd: {
++        if (args.rt == 31 && args.size <= 3) {
++          EmitAtomicStore(args, mem);
++          if (!success()) return;
++          break;
++        }
+         // LDADD Xs, Xt, [Xn]: atomically add Xs to [Xn], old value to Xt.
+         // x86 LOCK XADD: adds src to [mem], old value goes to src register.
+         Register addend = AllocTempReg();
+@@ -689,11 +751,16 @@
+       }
+ 
+       // LSE bitwise atomics (LDCLR/LDSET/LDEOR).
+-      // x86 has no single-instruction equivalent; emit a CMPXCHG retry loop.
++      // Use a CMPXCHG retry loop when the old value is needed.
+       // ARM: tmp = [Xn]; [Xn] = tmp <op> Xs; Xt = tmp (zero-extended for W form).
+       case Decoder::AtomicOp::kLdclr:
+       case Decoder::AtomicOp::kLdset:
+       case Decoder::AtomicOp::kLdeor: {
++        if (args.rt == 31 && args.size <= 3) {
++          EmitAtomicStore(args, mem);
++          if (!success()) return;
++          break;
++        }
+         Register mask = (args.rs < 31) ? GetReg(args.rs) : AllocTempReg();
+         if (!success()) return;
+         if (args.rs >= 31) as_.Xorl(mask, mask);

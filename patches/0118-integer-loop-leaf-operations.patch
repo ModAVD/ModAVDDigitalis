@@ -1,0 +1,96 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 926aa36..edb1363 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -661,6 +661,63 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, InlineLoopLeafCoversRetButExitsAtFallthr
+   }
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, InlineLoopLeafWideMovesAndProducts) {
++  if (IsConfigFlagSet(kDisableLinkJumpsWithinRegion) ||
++      IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
++    GTEST_SKIP();
++  }
++  static const uint32_t code[] = {
++      0x94000004, 0x71000421, 0x54ffffc1, 0,  // BL, SUBS W1, B.NE, stop
++      MovzX(2, 5), MovkHwX(2, 1, 1), MovnX(3, 2),
++      MaddX(0, 0, 2, 3),
++      0x91001c00,  // ADD X0, X0, #7
++      0x52800044,  // MOVZ W4, #2
++      0x1b048005,  // MSUB W5, W0, W4, W0
++      0xd65f03c0,  // RET
++  };
++  const GuestAddr pc = ToGuestAddr(code);
++  HeavyOptimizeParams params{.end_pc = pc + 12,
++                             .code = code,
++                             .has_run = [](GuestAddr) { return true; },
++                             .snapshot_size = sizeof(code)};
++  MachineCode mc;
++  bool loop = false;
++  auto [end, ok, count] = HeavyOptimizeRegion(pc, &mc, params, &loop);
++  ASSERT_TRUE(ok && loop);
++  EXPECT_EQ(end, pc + sizeof(code));
++  EXPECT_EQ(count, 11u);
++  ScopedExecRegion exec(&mc);
++  state_.cpu.insn_addr = pc;
++  state_.cpu.x[0] = 3;
++  state_.cpu.x[1] = 2;
++  TestingRunGeneratedCode(&state_, exec.get(), pc + 12);
++  const uint64_t expected = (uint64_t{3} * 65541 + 4) * 65541 + 4;
++  EXPECT_EQ(state_.cpu.insn_addr, pc + 12);
++  EXPECT_EQ(state_.cpu.x[0], expected);
++  EXPECT_EQ(state_.cpu.x[1], 0u);
++  EXPECT_EQ(state_.cpu.x[3], ~uint64_t{2});
++  EXPECT_EQ(state_.cpu.x[5], static_cast<uint32_t>(0 - expected));
++  EXPECT_EQ(state_.cpu.x[30], pc + 4);
++}
++
++TEST_F(Arm64HeavyOptimizerFrontendTest, InlineLoopLeafRejectsUnsafeForms) {
++  uint32_t code[] = {0x94000004, 0x71000421, 0x54ffffc1, 0, 0, 0xd65f03c0};
++  const GuestAddr pc = ToGuestAddr(code);
++  HeavyOptimizeParams params{.end_pc = pc + 12,
++                             .code = code,
++                             .has_run = [](GuestAddr) { return true; },
++                             .snapshot_size = sizeof(code)};
++  for (auto op : {MovzX(30, 1), MsubX(30, 1, 2, 3), 0x52c00003u, 0x32800004u,
++                  0x910003e2u, 0x9100001fu, 0xb1000401u, 0x9b207c22u}) {
++    code[4] = op;
++    MachineCode mc;
++    auto [end, ok, count] = HeavyOptimizeRegion(pc, &mc, params);
++    EXPECT_TRUE(ok);
++    EXPECT_EQ(end, pc + 4);
++    EXPECT_EQ(count, 1u);
++  }
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, MovzX0Basic) {
+   static const uint32_t code[] = {MovzX(0, 0x1234)};
+   state_.cpu.insn_addr = ToGuestAddr(code);
+diff --git a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+index 18acbb2..a57a0d6 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/heavy_optimize_region.cc
+@@ -54,7 +54,22 @@ constexpr GuestAddr kMaxSizeWithSkippedInsns = 800;
+ // calls or writes to LR. A BL has unknown result bounds for every SetReg
+ // (AddressBounds::GetResult), so no tag assumption survives a clobber.
+ bool IsLeafOp(uint32_t op) {
+-  if ((op & 31) >= 30 || (!(op >> 31) && (op & (1u << 15)))) {
++  if ((op & 31) >= 30) {
++    return false;
++  }
++  // MOVN/MOVZ/MOVK. No reserved opc, no 32-bit shift of 32 or 48.
++  if ((op & 0x1f80'0000) == 0x1280'0000) {
++    return ((op >> 29) & 3) != 1 && ((op >> 31) || !(op & (1u << 22)));
++  }
++  // MADD/MSUB, including MUL/MNEG with Ra == 31. No long or high products.
++  if ((op & 0x7fe0'0000) == 0x1b00'0000) {
++    return true;
++  }
++  // ADD/SUB immediate without a flag write or an SP operand.
++  if ((op & 0x3f80'0000) == 0x1100'0000) {
++    return ((op >> 5) & 31) != 31;
++  }
++  if (!(op >> 31) && (op & (1u << 15))) {
+     return false;
+   }
+   if ((op & 0xbf20'0000) == 0x0b00'0000) {  // ADD/SUB shifted register

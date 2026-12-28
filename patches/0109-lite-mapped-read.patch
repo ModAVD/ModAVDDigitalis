@@ -1,0 +1,69 @@
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 9368be3..908c71c 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -93,24 +93,14 @@ class LiteTranslator {
+                         : ToHostAddr<const void>(pc);
+   }
+ 
+-  Register GetReg(uint8_t reg) {
++  [[gnu::always_inline]] Register GetReg(uint8_t reg) {
+     CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
+     // bail early if already in error state (e.g. from Undefined())
+     if (!success()) return no_register;
+-    if (IsRegMappingEnabled()) {
+-      auto [mapped_reg, is_new_mapping] = GetMappedRegisterOrMap(reg);
+-      if (mapped_reg != no_register) {
+-        if (is_new_mapping) {
+-          int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
+-          as_.Movq(mapped_reg, {.base = Assembler::rbp, .disp = offset});
+-        }
+-        return mapped_reg;
+-      }
++    if (IsRegMappingEnabled() && gp_maintainer_.IsMapped(reg)) {
++      return gp_maintainer_.GetMapped(reg);
+     }
+-    Register result = AllocTempReg();
+-    int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
+-    as_.Movq(result, {.base = Assembler::rbp, .disp = offset});
+-    return result;
++    return LoadUnmappedReg(reg);
+   }
+ 
+   // A final result can take over its guest register's mapping. Keep the
+@@ -430,17 +420,33 @@ class LiteTranslator {
+     if (gp_maintainer_.IsMapped(reg)) {
+       return {gp_maintainer_.GetMapped(reg), false};
+     }
++    const auto mapped = TryMapUnmappedReg(reg);
++    return {mapped, mapped != no_register};
++  }
++
++  // A mapping hit needs no assembler state. Keep emission on the miss path.
++  [[gnu::noinline]] Register LoadUnmappedReg(uint8_t reg) {
++    Register result = IsRegMappingEnabled() ? TryMapUnmappedReg(reg) : no_register;
++    if (result == no_register) {
++      result = AllocTempReg();
++    }
++    const int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
++    as_.Movq(result, {.base = Assembler::rbp, .disp = offset});
++    return result;
++  }
++
++  Register TryMapUnmappedReg(int reg) {
+     if (auto alloc_result = gp_allocator_.Alloc()) {
+       known_addresses_[alloc_result->GetPhysicalIndex()].reset();
+       gp_maintainer_.Map(reg, alloc_result.value());
+       if (loop_head_ != nullptr) {
+         mapped_after_loop_head_ = true;
+       }
+-      return {alloc_result.value(), true};
++      return alloc_result.value();
+     }
+     // An exhausted mapping pool is normal. Keep translating using
+     // the reserved temporaries and explicit ThreadState loads/stores.
+-    return {no_register, false};
++    return no_register;
+   }
+ 
+   // Track exact PC-relative values so a carry or borrow into the top byte

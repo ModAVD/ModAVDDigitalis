@@ -1,0 +1,122 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index f48ff2c..1e8bc56 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -8285,6 +8285,17 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+     FpRegister xn = AllocTempSimdReg();
+     FpRegister xm = AllocTempSimdReg();
+     builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
++    if (args.q && !(args.size & 1) && args.rn == args.rm) {
++      // FADDP Vd.4S, Vn.4S, Vn.4S. One read, two independent shuffles.
++      // Keep even + odd in that order, including NaN payload selection.
++      GenRaw<x86_64::PshufdXRegXRegImm>(
++          xm.machine_reg(), xn.machine_reg(), static_cast<int8_t>(0xdd));
++      GenRaw<x86_64::PshufdXRegXRegImm>(
++          xn.machine_reg(), xn.machine_reg(), static_cast<int8_t>(0x88));
++      GenRaw<x86_64::AddpsXRegXReg>(xn.machine_reg(), xm.machine_reg());
++      SetVRegFull(args.rd, xn, true);
++      return;
++    }
+     builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
+     if (args.size & 1) {
+       GenRaw<x86_64::HaddpdXRegXReg>(xn.machine_reg(), xm.machine_reg());
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 07c423f..926aa36 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -19561,6 +19561,27 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, StrHRegOffsetWritesTwoBytes) {
+ }
+ 
+ // faddp v0.4s, v1.4s, v2.4s: [n0+n1, n2+n3, m0+m1, m2+m3].
++TEST_F(Arm64HeavyOptimizerFrontendTest, FaddpRepeated4SRoundingAndSignedZero) {
++  // V1 = [1, 2^-24, -0, -0]. Only rounding up changes 1 + 2^-24.
++  for (unsigned mode = 0; mode < 4; ++mode) {
++    const uint32_t code[] = {0x6e21d421u};  // FADDP V1.4S, V1.4S, V1.4S
++    SetV128(&state_, 1, 0x338000003f800000ULL, 0x8000000080000000ULL);
++    const auto saved = _mm_getcsr();
++    _mm_setcsr(0x1f80 | (mode << 13));
++    bool ok = false;
++    const auto end = ToGuestAddr(code) + sizeof(code);
++    const auto pc = RunRegion(&state_, code, end, &ok);
++    const auto flags = _mm_getcsr() & 0x3f;
++    _mm_setcsr(saved);
++    ASSERT_TRUE(ok);
++    EXPECT_EQ(pc, end);
++    const uint64_t bits = 0x800000003f800000ULL + (mode == 2);
++    EXPECT_EQ(VLo64(&state_, 1), bits);
++    EXPECT_EQ(VUpperHi64(&state_, 1), bits);
++    EXPECT_EQ(flags, 0x20u);
++  }
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, FaddpVec4S) {
+   static const uint32_t code[] = {0x6e22d420u};
+   SetV128(&state_, 1, Pack2xF32(1.0f, 2.0f), Pack2xF32(3.5f, -0.5f));
+@@ -19776,6 +19797,16 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, InsGenZeroSkipsIntegerTransfer) {
+   EXPECT_EQ(CountHostInsns({0x4e051fe2u, 0x4e1e1fe4u}, kOps), (Counts{}));
+ }
+ 
++TEST_F(Arm64HeavyOptimizerFrontendTest, FaddpRepeated4SKeepsOtherForms) {
++  constexpr MachineOpcode kOps[] = {
++      kMachineOpAddpsXRegXReg, kMachineOpHaddpsXRegXReg, kMachineOpHaddpdXRegXReg};
++  using Counts = std::array<int, 3>;
++  EXPECT_EQ(CountHostInsns({0x6e21d420u}, kOps), (Counts{1, 0, 0}));
++  EXPECT_EQ(CountHostInsns({0x6e22d420u}, kOps), (Counts{0, 1, 0}));
++  EXPECT_EQ(CountHostInsns({0x2e21d420u}, kOps), (Counts{0, 1, 0}));
++  EXPECT_EQ(CountHostInsns({0x6e61d420u}, kOps), (Counts{0, 0, 1}));
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, ExtVecKeepsBothSourcesOnAvx) {
+   constexpr MachineOpcode kOps[] = {
+       kMachineOpVpalignrXRegXRegXRegImm, kMachineOpPalignrXRegXRegImm};
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index a36b8e3..c56f208 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -13734,6 +13734,27 @@ static_assert(FaddpVec8H(0, 1, 2) == 0x6E421420u);  // faddp v0.8h, v1.8h, v2.8h
+ static_assert(FaddpVec8H(3, 4, 5) == 0x6E451483u);  // faddp v3.8h, v4.8h, v5.8h
+ 
+ // FADDP .4S: low half from Vn pairs, high half from Vm pairs.
++TEST_F(Arm64LiteTranslateRegionTest, FaddpRepeated4SAliasingAndExceptions) {
++  for (uint8_t dst : {0, 1}) {
++    const uint32_t code[] = {FaddpVec4S(dst, 1, 1)};
++    // [sNaN, 1, 4, 3] -> [quieted NaN, 7, quieted NaN, 7].
++    const __uint128_t src =
++        (__uint128_t{0x4040000040800000ULL} << 64) | 0x3f8000007f800055ULL;
++    state_.cpu.v[1] = src;
++    state_.cpu.emulated_fpsr = 1u << 27;
++    const auto saved = _mm_getcsr();
++    _mm_setcsr(0x1f80);
++    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
++    const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
++    _mm_setcsr(saved);
++    ASSERT_TRUE(ok);
++    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[dst]), 0x40e000007fc00055ULL);
++    EXPECT_EQ(state_.cpu.v[dst] >> 64, 0x40e000007fc00055ULL);
++    if (dst != 1) EXPECT_EQ(state_.cpu.v[1], src);
++    EXPECT_EQ(fpsr, (1u << 27) | 1u);
++  }
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, FaddpVec4SBasic) {
+   StoreVec4S(state_.cpu, 1, 1.0f, 2.0f, 3.0f, 4.0f);
+   StoreVec4S(state_.cpu, 2, 5.0f, 6.0f, 7.0f, 8.0f);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index 23bdacd..3db93bd 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -5658,6 +5658,14 @@
+         SimdRegister xm = AllocTempSimdReg();
+         if (!success()) { return; }
+         LoadVReg(xn, args.rn);
++        if (args.q && !is_double && args.rn == args.rm) {
++          // Same .4S input twice: [0,2,0,2] + [1,3,1,3].
++          as_.Pshufd(xm, xn, static_cast<int8_t>(0xdd));
++          as_.Pshufd(xn, xn, static_cast<int8_t>(0x88));
++          as_.Addps(xn, xm);
++          StoreVReg(args.rd, xn);
++          return;
++        }
+         LoadVReg(xm, args.rm);
+         if (is_double) {
+           as_.Haddpd(xn, xm);
