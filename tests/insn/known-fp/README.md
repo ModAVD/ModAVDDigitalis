@@ -1,5 +1,25 @@
 # Known scalar FP discrepancies
 
+### Follow-up sampling and receipt format
+
+The FCVT narrowing tests for binary64 to binary32, binary64 to binary16,
+and binary32 to binary16 append both signs of values just above unit
+magnitude (not exactly representable in the narrower type) under all four
+FPCR rounding modes, after the historical fixed inputs and before the
+seed-dependent tail. The fixed registry still requires every case's
+exact normalized input fingerprint, tier, expected bytes, and observed
+bytes, not just its error feature.
+
+CI's `insn-coverage` artifact includes `severity-default-fz.jsonl` with
+the actual source operand bits and FPCR for each genuine value error at
+default and FZ-only settings. The Markdown preview places the default
+index ahead of the FZ index; the full artifact is never truncated.
+The `results/fp-known-reference-sources.tsv` ranges identify every
+registered case by variant and mode, its independent reference source,
+and whether the full fixed registry matched in that run. Native+QEMU and
+QEMU-only references are distinguished, and an unavailable or different
+reference is not a value pass.
+
 ### Scalar FADDP in two-gear mode (#30)
 
 [The reference run](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52272830968) and [the first run with the scalar FADDP fix](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52289793169) used the same 697 fixed inputs for each of 72 scalar FADDP encodings. All 50,184 inputs ran in the heavy tier. The probe files and input manifest were identical. Native ARM and QEMU agreed on every reference result in both runs.

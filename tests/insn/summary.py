@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import signal
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -101,7 +102,8 @@ def main():
             for e in slots:
                 pending_layout.setdefault(e["word"],set()).add(e["key"])
         references={}
-        if memory:
+        fp_registry=bool(getattr(oracle.OWNERS[category],"observe_tiers",False))
+        if memory or fp_registry:
             for ref in ("native","qemu"):
                 path=a.refs/category/f"{ref}.json"
                 if not path.is_file():
@@ -125,6 +127,16 @@ def main():
             mode_totals[category,mode]=(len(got),report["elapsed"])
             for key,entry in got.items():
                 by_key.setdefault(key,{})[mode]=entry
+                if fp_registry and (receipt:=entry.get("fp_registry_reference")):
+                    n=references.get("native",{}).get(key,{})
+                    q=references.get("qemu",{}).get(key,{})
+                    source=receipt["source"]
+                    if (source!=entry.get("source") or q.get("source")!=source or
+                            q.get("status")!="passed" or
+                            (source=="native+qemu" and n.get("status")!="passed") or
+                            (source=="qemu" and n.get("signal")!=-signal.SIGILL) or
+                            source not in ("native+qemu","qemu")):
+                        errors.append(f"{key}/{mode}: registry reference provenance mismatch")
                 if memory and entry.get("numeric_compared"):
                     target=entries.get(key)
                     kind=check.memory_reference_kind(entry.get("source"),target,references.get("native",{}).get(key),
@@ -396,7 +408,7 @@ def main():
                     audit.write(json.dumps({"key":key,"word":e["word"],"mode":mode,
                         "asm":e["asm"],"first_new_input":e.get("added_fixed_start"),
                         "cases":transition},separators=(",",":"))+"\n")
-    severity_lines,severe_index=severity.summarize(by_key)
+    severity_lines,severe_index=severity.summarize(by_key,a.results/"fp-known-reference-sources.tsv")
     sigill_rows.sort(key=lambda r:(not r["claimed"],not r["defined"],r["key"],r["mode"]))
     with Path("guest-sigill-claims.jsonl").open("w") as f:
         for r in sigill_rows: f.write(json.dumps(r,separators=(",",":"))+"\n")
@@ -550,7 +562,7 @@ def main():
     fp_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values()
                   if "executed_paths" in e)
     if fp_random:
-        lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. An unreviewed field in the same test and mode, or a default-FPCR numerical error unlike those on the fixed inputs, fails the gate; a different combination of previously reviewed fields alone does not."])
+        lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. An unreviewed field in the same test and mode, or a default-FPCR numerical error unlike those on the fixed inputs, fails the gate; a different combination of previously reviewed fields alone does not. A random input whose error matches the fixed errors' feature (register, byte position, number/NaN class and numerical sign) is recorded, not a value pass and not a failure merely because the concrete wrong value changed."])
     uncovered=[(key,mode) for key,modes in sorted(by_key.items()) for mode,e in sorted(modes.items())
                if e.get("random_default_uncovered")]
     if uncovered:
@@ -590,15 +602,18 @@ def main():
     lines += ["",f"Failures (including missing receipts): {len(errors)}."]
     lines.extend("- "+err for err in errors[:40])
     print("\n".join(lines))
+    # The per-case default index comes before FZ and the long denominator
+    # tables, so the step summary prioritizes it as well as the full artifact.
+    lines[severity_index_at:severity_index_at]=["",*severe_index,""]
     if dest:=os.getenv("GITHUB_STEP_SUMMARY"):
         # GitHub truncates a step summary at 1 MiB. Keep the complete coverage
         # and severe-input index in the artifact even if its preview is long.
         text="\n".join(lines)+"\n"
         raw=text.encode()
         if len(raw)>750_000:
-            text=raw[:730_000].decode(errors="ignore")+"\n\nFull untruncated report: insn-coverage artifact.\n"
+            # Never cut a per-case row midway; the artifact keeps every row.
+            text=raw[:730_000].decode(errors="ignore").rsplit("\n",1)[0]+"\n\nFull untruncated report (default and FZ-only): insn-coverage artifact.\n"
         with open(dest,"a") as f:f.write(text)
-    lines[severity_index_at:severity_index_at]=["",*severe_index,""]
     lines+=["","| Encoding | Instruction | Mode | Expected tier | Source | Status |",
              "|---|---|---|---|---|---|"]
     for key,modes in sorted(by_key.items()):
