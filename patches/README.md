@@ -39,6 +39,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0070-fp-consistency`](0070-fp-consistency.patch) | 支持 FMA3 时，解释器用硬件算双精度融合乘加，否则仍用系统 `fma()`。修正浮点比较、取整和信号返回时的状态，以及解释器对 NaN 的选择。 | The interpreter uses hardware for double-precision fused multiply-add with FMA3 and keeps the system `fma()` otherwise. Fixes floating-point comparisons, rounding, state on signal return and NaN selection in the interpreter. |
 | [`0101-fccmp-fallback`](0101-fccmp-fallback.patch) | 优化层仅在连续的 FCCMP 或 FCCMPE 中按已知 NZCV 选择后续路径。单次比较后接条件跳转仍共用原有判断。 | Heavy uses known NZCV values in chains of FCCMP or FCCMPE. A single compare followed by B.cond keeps its shared test. |
 | [`0113-active-faddp-pairs`](0113-active-faddp-pairs.patch) | ARM64 浮点成对相加时只计算有效输入，避免未用元素改变异常标志。 | Add only the active ARM64 FADDP pairs so unused lanes do not raise floating-point exceptions. |
+| [`0114-repeat-input-faddp`](0114-repeat-input-faddp.patch) | 加快 ARM64 四个单精度浮点数的成对求和，输入向量相同时只读取一次。 | Speed up ARM64 pairwise sums of four floats by reading a repeated vector operand once. |
 
 ## 整数、向量和加密指令 / Integer, vector and crypto instructions
 
