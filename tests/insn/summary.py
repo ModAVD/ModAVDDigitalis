@@ -28,6 +28,7 @@ def main():
     heavy_only_passed=[]
     undefined_confirmations=[]
     native_defined_guest_undefined=[]
+    faults_with_suspect_frame=[]
     advertised_missing=[]
     for category in descriptors.CATEGORIES:
         manifest_path=a.refs/category/"manifest.json"
@@ -59,6 +60,8 @@ def main():
                         elif entry["status"] in ("passed","known-failure"):
                             heavy_only_passed.append(key)
                 if entry.get("advertised_missing"): advertised_missing.append((key, mode))
+                if entry.get("observed_positive_reference") and entry["status"]!="undefined-confirmed":
+                    faults_with_suspect_frame.append((key,mode))
                 if entry["status"]=="undefined-confirmed":
                     undefined_confirmations.append((key,mode))
                     if entry.get("reference_supported"):
@@ -128,11 +131,11 @@ def main():
             if reason.startswith("property-only:") or set(modes)!=set(oracle.MODES) or any(row["status"] not in ("passed","undefined-confirmed") for row in modes.values()):
                 open_deferred.append(word)
             deferred.append(f"{word}\t{name}\t{reason}\t{receipt if receipt is not None else 'unmeasured'}\t{checks or 'no runtime receipts'}")
-    table=["encoding\tmode\treference\tfeature\tguest_hwcap\tguest_arm_cpuinfo\tstatus"]
-    for key,mode in sorted(set(native_defined_guest_undefined)|set(advertised_missing)):
+    table=["encoding\tmode\treference\tfeature\tguest_hwcap\tguest_arm_cpuinfo\tstatus\tobserved_si_code"]
+    for key,mode in sorted(set(native_defined_guest_undefined)|set(advertised_missing)|set(faults_with_suspect_frame)):
         rec=by_key[key][mode]
-        table.append("\t".join(map(str,(key,mode,rec.get("source","see independent receipt"),rec.get("feature_name","unknown"),
-                     rec.get("hwcap_claim","unknown"),rec.get("cpuinfo_claim","unknown"),rec["status"]))))
+        table.append("\t".join(map(str,(key,mode,rec.get("source",rec.get("observed_positive_reference","see independent receipt")),rec.get("feature_name","unknown"),
+                     rec.get("hwcap_claim","unknown"),rec.get("cpuinfo_claim","unknown"),rec["status"],rec.get("last_signal",{}).get("si_code","not reported")))))
     Path("native-defined-guest-undefined.tsv").write_text("\n".join(table)+"\n")
     Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\truntime receipts\n"+"\n".join(deferred)+"\n")
     if a.require_closed:

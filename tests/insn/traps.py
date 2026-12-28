@@ -10,6 +10,22 @@ import time
 HERE=Path(__file__).resolve().parent
 CATEGORY="sys-traps"
 
+def observed_optional(row,line):
+    # A bad si_code must not erase the stronger fact that a capability
+    # advertised by THIS guest faulted at the exact original instruction.
+    # This function only annotates; the independent full-frame gate is unchanged.
+    match=re.match(r"hwcap=([01]) cpuinfo=(-1|0|1) ",line)
+    tag=re.search(r"(?:^| )runs=([01])(?: |$)",line)
+    if not match or not tag:return
+    hw,cpu=map(int,match.groups()); frame=row["last_signal"]
+    family=row["form"]
+    name=family[8:] if family.startswith("sme-ref-") else family.split("-",1)[0]
+    row.update(hwcap_claim=hw,cpuinfo_claim=cpu,feature_name=name)
+    fault=(tag[1]=="0" and frame["signo"]==signal.SIGILL and frame["pc_offset"]==0)
+    if fault:
+        row["observed_undefined_at_site"]=True
+        if hw or cpu==1: row["advertised_missing"]=True
+
 def build(args,entries,meta):
     out=args.output
     elf=out/"trap-probe"
@@ -303,6 +319,16 @@ def run(args,meta,receipts):
                     m=re.fullmatch(r"observed-signo=(\d+) observed-code=(-?\d+) pc-offset=(-?\d+) addr-matches-pc=([01])",diag)
                     if not m: raise ValueError("malformed normalized signal diagnosis")
                     row["last_signal"]=dict(zip(("signo","si_code","pc_offset","address_matches_pc"),map(int,m.groups()),strict=True))
+                    observed_optional(row,line)
+                    if digitalis and row.get("observed_undefined_at_site"):
+                        ref=answer_dir/(k+".json")
+                        if ref.is_file():
+                            r=json.loads(ref.read_text())
+                            # CSSC/MTE value tables are written only after a real
+                            # positive QEMU result; SME/LSFE explicitly say whether
+                            # an independent target executed or both also faulted.
+                            ran=r.get("executes",r.get("reference_runs",bool(r.get("values"))))
+                            if ran:row["observed_positive_reference"]=r.get("source","independent")
                 if profile: row["tier_after"]=worker.require(entry["pc"],wanted)
                 if entry["form"]=="cache-zva":
                     zva_result(row,line,mode,answer_dir,k,native,digitalis)

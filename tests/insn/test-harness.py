@@ -73,3 +73,11 @@ assert check.judge_frame(a.replace("pc=1","pc=0"),e,rec)=="failed"
 assert check.judge_frame(a,check.fixed_frame(5,1),rec)=="failed"
 assert check.judge_frame(a,e,None)=="failed"
 
+# feature advertisement diagnosis is independent of whether the rest of the
+# signal ABI is correct. Neither a wrong site nor SIGTRAP means unsupported.
+import traps
+for signo,offset,hw,expected in ((4,0,1,True),(4,4,1,False),(5,0,1,False),(4,0,0,False)):
+    probe={"form":"sme-ref-sme2","status":"failed","last_signal":{"signo":signo,"pc_offset":offset,"si_code":-6}}
+    traps.observed_optional(probe,f"hwcap={hw} cpuinfo=-1 runs=0 illegal=1 code=-6")
+    assert bool(probe.get("advertised_missing"))==expected and probe["status"]=="failed"
+
