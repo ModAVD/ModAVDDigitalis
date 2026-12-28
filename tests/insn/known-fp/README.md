@@ -1,5 +1,19 @@
 # Known scalar FP discrepancies
 
+### Current audited transition after #41
+
+These are **wrong bitwise observations**, not independent product bugs or passing tests. [Run 52252739184](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52252739184) at `9a049eb9`, based on `00371f26` following #26, measured 5,412,231 comparable fixed observations: 939,317 mismatched and 4,472,914 matched. All 919,285 prior mismatches retained their case, tier and register deltas; the 20,032 additions belong exclusively to appended single-source inputs in 2,116 key/mode rows. Nine of fifteen manifests changed. [The per-key audit](transition-41.tsv) lists every added case range and each before/after fingerprint. Applying the new baseline does not change the result of any historical input. The table directly below is current; the original category table is retained under the historical heading.
+
+| Mode | Default different value | Default NaN representation (with or without wrong flags) | Default flags only | FZ-only different value |
+|---|---:|---:|---:|---:|
+| Interpreter | 80 | 485 | 31,498 | 87 |
+| Lite or interpreter | 123 | 4,181 | 12,019 | 45 |
+| Two-gear | 123 | 8,007 | 10,581 | 45 |
+
+Of the two-gear default numerical differences, 99 were on old inputs and 24 on new ones. In `9ee70020` case 25 (`fmov h0,x1`), expected V0 is `ffff0000000000000000000000000000` but actual is `ffffffffffffff7f0000000000000000` (little-endian bytes). The GPR bit transfer must clear the upper bits: guessing a float width from those bits incorrectly labels it a harmless NaN representation. The other 24 are new inputs of the same four FMOV encodings. These payload distinctions are for diagnosis, not a relaxation of the gate. There were 34 exact guest SIGILL variant/mode observations, all with at least one required bit absent in guest HWCAP; guest cpuinfo had no AArch64 Features line, so its claim is unknown. The primary Linux HWCAP definitions and QEMU 11.1.4 decoder/feature checks determine required bits.
+
+### Historical first full run (#41)
+
 These are **wrong numerical results**, not passing tests. The 15 JSON files were reviewed against [the first full reference and result run](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52195561170) at `85a54e2`. All five independent references used native AArch64 and the pinned QEMU 11.1.4. Every numerical discrepancy below has both references, plus an actual per-input Digitalis execution-tier receipt. One row is one test variant in one mode, not a distinct architecture bug. The interpreter, lite, and two-gear columns below count wrong input observations, not affected users.
 
 | Category | Interpreter | Lite or interpreter | Two-gear |
