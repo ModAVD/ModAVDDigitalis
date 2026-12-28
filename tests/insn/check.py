@@ -506,7 +506,9 @@ def main():
                     if answer is not None:
                         row["status"]=sigill_protocol.verdict(known_sigill,key,a.mode,answer)
                         row["source"]=answer
-                        row["reference_supported"]=answer=="native+qemu"
+                        # A QEMU-only positive reference is still positive;
+                        # never relabel it as physical native evidence.
+                        row["reference_supported"]=answer in ("native","qemu","native+qemu")
                         if row["status"]=="failed":
                             row["error"]="unregistered guest SIGILL on an encoding that a reference executes"
                     else:
