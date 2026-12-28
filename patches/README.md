@@ -85,6 +85,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0057-lite-adjacent-qpair-forward`](0057-lite-adjacent-qpair-forward.patch) | 成对加载两个 128 位向量后立即按原顺序存储时，轻量翻译器可直接复用宿主寄存器里的值。 | When a pair of 128-bit vectors is loaded and immediately stored in the same order, the lite translator can reuse the values in host registers. |
 | [`0060-residence-byte-store-correctness`](0060-residence-byte-store-correctness.patch) | 进出生成的代码时，只写一个字节的 `residence` 标志，避免覆盖相邻的线程状态。 | Writes just one byte for the `residence` flag when entering or leaving generated code, preserving adjacent thread state. |
 | [`0102-atomic-store-aliases`](0102-atomic-store-aliases.patch) | ARM64 原子加、清位、异或和置位在丢弃旧值时用一条带锁的内存操作，保留内存顺序和故障恢复。 | Use one locked memory operation for ARM64 STADD, STCLR, STEOR and STSET, preserving ordering and fault recovery. |
+| [`0115-integer-loop-leaf-operations`](0115-integer-loop-leaf-operations.patch) | 加快 ARM64 热点循环内使用整数常量、乘加和乘减的短函数。 | Inline short ARM64 loop callees that use integer constants, multiply-add and multiply-subtract. |
 
 ## 启动、翻译和优化 / Startup, translation and optimization
 
