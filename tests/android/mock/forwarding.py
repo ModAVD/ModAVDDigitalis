@@ -122,7 +122,7 @@ ACTIVITY_TYPES = {"struct ANativeActivity*": "ANativeActivity*",
 
 def activity_rows(api, overrides):
     proxy = api / "libandroid/proxy"
-    table = array(cpp_text(proxy / TABLE), "KnownTrampoline", "kKnownTrampolines")
+    table = array(cpp_text(api / "libandroid" / TABLE), "KnownTrampoline", "kKnownTrampolines")
     source = (proxy / "libandroid_trampolines.cc").read_text()
     abi = json.loads((proxy / "api_arm64.json").read_text())
     spec = re.findall(r"^template\s*<>\s*struct GuestAbi::GuestArgumentInfo<ANativeActivity\*>"
