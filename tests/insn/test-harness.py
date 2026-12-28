@@ -650,6 +650,32 @@ with tempfile.TemporaryDirectory() as tmp:
     finally: worker.stop()
     print("Bounded exact-PC self-loops and independent fall-through capture validated.")
 
+    # UDF #0 is an ordinary guaranteed illegal instruction in this separate
+    # fixture-only control; it is not an entry in the branch coverage matrix.
+    # Preparation must not exit early or publish a wire receipt. The formal
+    # request still reports the actual target fault, as does a warm request.
+    illegal_entries=[("fixture-udf","00000000",False)]
+    (path/"ill.S").write_text(branch_zero.assembly(illegal_entries,set(),oracle.LAYOUT))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"ill.o",path/"ill.S"],check=True)
+    subprocess.run(branch_zero.link("aarch64-linux-gnu-gcc",path/"ill.o",path/"zero-ill",illegal_entries,
+                                    oracle.LAYOUT,oracle.HERE/"branch-zero.c"),check=True)
+    ill_syms={f[2]:int(f[0],16) for line in subprocess.check_output(
+        ["aarch64-linux-gnu-nm",path/"zero-ill"],text=True).splitlines()
+        if len(f:=line.split())==3}
+    arg=bytearray(oracle.RECORD)
+    offset=oracle.LAYOUT["SP"]
+    arg[offset:offset+8]=ill_syms["safe_stack"].to_bytes(8,"little")
+    for warm in (0,16):
+        illegal=check.Worker(["qemu-aarch64","-cpu","max",str(path/"zero-ill")])
+        caught=None
+        try: illegal.ask(0,[bytes(arg)],warm)
+        except check.sigill_protocol.GuestFault as exc: caught=exc
+        finally: code=illegal.stop()
+        if (caught is None or caught.number!=4 or caught.address!=ill_syms["probe_0"]
+                or caught.sample!=0 or code!=check.sigill_protocol.EXIT):
+            raise ValueError(f"self-loop fixture lost real target SIGILL (warm={warm}, fault={caught}, exit={code})")
+    print("Illegal self-loop fixture target reports its actual SIGILL after preparation and during warm-up.")
+
 # The baseline audit uses synthetic table entries only. Retiring a row without
 # scheduling its raw primary instruction must fail even if another variant exists.
 before={"11111111":("example","synthetic")}

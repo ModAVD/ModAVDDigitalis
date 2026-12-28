@@ -426,7 +426,11 @@ hard-coded local destinations; keys are never read. Any unchanged source is
 checked bit-for-bit inside that worker before the input address is restored for
 cross-process comparison. The numeric return link produced by BL/BLR is never
 masked. Raw self-branches first run an unscored preparation; a permanently
-taken self-loop still needs a bounded watchdog during preparation. Formal
+taken self-loop still needs a bounded watchdog during preparation. A genuine
+SIGILL at the measured PC returns only to the fixture checkpoint during
+discarded preparation, then the formal pass independently reports the
+original wire fault; warm-up reports a real target fault without a success
+acknowledgement or repeated attempts. Unexpected fault PCs remain errors. Formal
 results require two consecutive timer observations at the exact same measured
 PC, with a normal signal return between them. An intervening other PC resets
 the observation count. The signal handler reads its own registers from its

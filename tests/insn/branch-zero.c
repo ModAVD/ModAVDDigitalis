@@ -22,7 +22,7 @@ extern void zero_dispatch(unsigned);
 static sigjmp_buf checkpoint;
 static volatile sig_atomic_t active;
 static volatile uintptr_t expected_pc;
-static volatile sig_atomic_t consecutive, observations_needed;
+static volatile sig_atomic_t consecutive, observations_needed, preparation;
 static const struct itimerval timer = {{0,50000},{0,50000}};
 static const struct itimerval timer_off = {{0,0},{0,0}};
 
@@ -35,10 +35,14 @@ static void sample(int sig,siginfo_t *info,void *frame) {
     /* Interrupts between samples, inside the libc scheduler or in a non-taken
      * path prove nothing. Let those handlers return normally, unchanged. */
     if(sig==SIGILL){
-        if(observations_needed<2)_exit(92);  /* not a formal target observation */
         /* Match the common hosted protocol, but only with a real guest PC and
          * real siginfo for this program. Never synthesize an illegal result. */
-        if(mc->pc!=(uintptr_t)info->si_addr)_exit(90);
+        if(mc->pc!=(uintptr_t)info->si_addr || mc->pc!=expected_pc)_exit(90);
+        /* An exact target fault during discarded preparation is not a
+         * wire result. Let the independent formal pass observe it again.
+         * A warm request is different: report its actual SIGILL rather
+         * than acknowledging an unsupported instruction or retrying it. */
+        if(preparation)siglongjmp(checkpoint,3);
         struct {char magic[8]; uint64_t sig,address;} fault={{'I','N','S','N','I','L','L','!'},(uint64_t)sig,mc->pc};
         if(write(1,&fault,sizeof(fault))!=(ssize_t)sizeof(fault))_exit(91);
         _exit(128+SIGILL);
@@ -78,10 +82,10 @@ static int transfer(int fd,void *buf,size_t n,int writing) {
     }
     return 1;
 }
-static int one(unsigned i, unsigned observations) {
+static int one(unsigned i, unsigned observations, int preparation_pass) {
     memcpy(arena,zero_input+O_pre_guard,sizeof(arena));
     memset(zero_out,0xa5,sizeof(zero_out));
-    expected_pc=zero_pcs[i];consecutive=0;observations_needed=observations;
+    expected_pc=zero_pcs[i];consecutive=0;observations_needed=observations;preparation=preparation_pass;
     int result=sigsetjmp(checkpoint,1);
     if (!result) {
         /* Do not inherit the previous sample's periodic alarm. A self-loop
@@ -114,15 +118,15 @@ int main(void) {
                     /* A taken branch has already spent a full timer quantum
                      * looping. The outside runner still requires a genuine
                      * installed-tier receipt before and after the real sample. */
-                    if(one((unsigned)h[0],1)==2)break;
+                    if(one((unsigned)h[0],1,0)==2)break;
                 }
                 char ack='W';if(transfer(1,&ack,1,1)!=1)return 87;
             }else{
                 /* Unscored preparation: never publish its state or use it
                  * as a formal observation. Taken infinite loops still have
                  * the same bounded watchdog during preparation. */
-                one((unsigned)h[0],1);
-                one((unsigned)h[0],2);
+                one((unsigned)h[0],1,1);
+                one((unsigned)h[0],2,0);
                 if(transfer(1,zero_out,sizeof(zero_out),1)!=1)return 88;
             }
         }
