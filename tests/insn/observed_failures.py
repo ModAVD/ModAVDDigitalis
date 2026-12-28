@@ -35,7 +35,7 @@ class Registry:
         self.rows={}
         self.old={}
         self.transition={}
-        transition=known_dir/"transition-41.tsv"
+        transition=known_dir/("transition-vector-default.tsv" if category.startswith("vector-") else "transition-41.tsv")
         if transition.is_file():
             for record in transition.read_text().splitlines():
                 if not record or record.startswith(("#","category\t")): continue

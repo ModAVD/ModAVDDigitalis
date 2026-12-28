@@ -10,8 +10,9 @@ import re
 # forms into separate CI jobs. Each word has exactly one stable owner.
 # Record the tier actually executing each formal input (including NaN exits).
 observe_tiers = True
-# Only 2 to 9 fixed inputs of a test use the default FPCR, see severity.Report.
-sparse_default_fixed = True
+# A formal vector comparison may span multiple bounded guest requests; do
+# not enlarge the on-guest record buffer or move the already reviewed sites.
+MAX_INPUTS = 1536
 SHARDS = 12
 CATEGORIES = tuple(f"vector-{i:02d}" for i in range(SHARDS))
 CRYPTO = {"aesd", "aese", "aesimc", "aesmc", "pmull", "pmull2"}
@@ -226,8 +227,7 @@ def tail_inputs(seed, weekly):
     return 16 if weekly else 1 if seed != 54017 else 0
 
 
-def seeds(entry, seed, stack, weekly, symbols, layout):
-    # Blobs must be byte-identical in the native, QEMU and all translator runs.
+def input_roles(entry):
     n = int(entry["word"], 16)
     args = operands(entry)
     op = entry["form"]
@@ -253,6 +253,13 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
     # take turns seeding each real lane interpretation.
     widths = {r: sorted(w) for r, w in roles.items()}
     fp_source = floating and op not in ("scvtf", "ucvtf")
+    return n, args, op, floating, roles, widths, fp_source
+
+
+def legacy_seeds(entry, seed, stack, weekly, symbols, layout):
+    # This entire old fixed generator, including the 54017 witness, is kept
+    # unchanged. Its replay-only suffix is spliced after the new fixed inputs.
+    n, args, op, floating, roles, widths, fp_source = input_roles(entry)
     blobs = []
     base = blank(layout, stack)
     rng = random.Random(54017 ^ n)
@@ -351,6 +358,84 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
             block[off:off+size] = value
         blobs.append(bytes(block))
     return blobs
+
+# A prime-size set provides independent pairwise coverage for distinct physical
+# operands. Seventeen distinct lane patterns also cover all 16 byte lanes
+# without splats. The integer-to-FP forms exercise integer source values.
+DEFAULT_P = 17
+
+
+@lru_cache(maxsize=None)
+def default_edges(width, floating, bfloat=False):
+    if not floating or width not in (8, 16, 32, 64):
+        return edges(width, False) + (3, 4, 5, 6)
+    sign = 1 << (width-1)
+    frac = 7 if bfloat and width == 16 else {8: 2, 16: 10, 32: 23, 64: 52}[width]
+    inf = sign - (1 << frac)
+    q = 1 << (frac-1)
+    one = (((1 << (width-frac-1))-1)//2) << frac
+    # Ordinary signed normals, both signed zeros, normal/subnormal boundaries,
+    # infinity and both NaN classes, with distinguishable signs and payloads.
+    # Byte-format words use the E5M2 patterns as raw input bits; another FP8
+    # format may interpret them differently, so do not claim typed FP8 coverage.
+    return (0, sign, one, sign|one|q, 1 << frac, sign|(1 << frac),
+            inf-1, sign|(inf-1), 1, sign|((1 << frac)-1), (1 << frac)-1,
+            inf, sign|inf, inf|q|1, sign|inf|q|((5 & (q-1)) or 1),
+            inf|1, sign|inf|((3 & (q-1)) or 1))
+
+
+@lru_cache(maxsize=256)
+def default_lanes(width, size, floating, bfloat):
+    width = min(width, size*8)
+    values = default_edges(width, floating, bfloat)
+    assert len(set(values)) == DEFAULT_P
+    return tuple(b"".join(values[(phase+5*j)%DEFAULT_P].to_bytes(width//8, "little")
+                          for j in range(size*8//width)) for phase in range(DEFAULT_P))
+
+
+def default_inputs(entry, stack, layout):
+    n, args, op, floating, _, widths, fp_source = input_roles(entry)
+    if not floating:
+        return []
+    # Operands with different widths but the same physical register cannot be
+    # set independently. Exercise each such interpretation in its own complete
+    # array. With old objdump's raw .inst fallback, try all four widths without
+    # treating the raw bits as proof of the specific operand semantics.
+    if not args:
+        widths = {r: [8, 16, 32, 64] for r in widths}
+    passes = max(map(len, widths.values()), default=1)
+    count = DEFAULT_P*DEFAULT_P if len(widths)>=2 else 2*DEFAULT_P
+    base = blank(layout, stack)
+    out = []
+    for width_pass in range(passes):
+        for i in range(count):
+            case = width_pass*count+i
+            block = bytearray(base)
+            put(block, layout, "FPCR", 0)
+            put(block, layout, "NZCV", (case&15)<<28)
+            put(block, layout, "FPSR", ((case>>9&1)<<27) | ((case>>8&1)<<7) |
+                ((case>>4)&0x1f))
+            a, b = divmod(i, DEFAULT_P)
+            for j, (r, ws) in enumerate(widths.items()):
+                width = ws[width_pass%len(ws)]
+                off, size = layout.offset[r]
+                phase = (a+j*b+j*3)%DEFAULT_P if len(widths)>=2 else i%DEFAULT_P
+                block[off:off+size] = default_lanes(width, size, fp_source and r.startswith("V"),
+                                                   op.startswith("bf"))[phase]
+            out.append(bytes(block))
+    return out
+
+
+def seeds(entry, seed, stack, weekly, symbols, layout):
+    legacy = legacy_seeds(entry, seed, stack, weekly, symbols, layout)
+    extra = default_inputs(entry, stack, layout)
+    if not extra:
+        return legacy
+    end = len(legacy)-tail_inputs(seed, weekly)
+    # The boundary is fixed for this key, regardless of random seed or run type.
+    # Do NOT regenerate or reorder a single historical fixed input.
+    entry["added_fixed_start"] = end
+    return legacy[:end] + extra + legacy[end:]
 
 def negative_offsets(entry, layout):
     d = int(entry["word"], 16) & 31

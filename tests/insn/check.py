@@ -221,7 +221,16 @@ class Worker:
         self.auth_indices=set()
     def ask(self,index,blobs,warm=0):
         if len(blobs) > oracle.MAX_CASES and not warm:
-            return b"".join(self.ask(index,blobs[i:i+oracle.MAX_CASES]) for i in range(0,len(blobs),oracle.MAX_CASES))
+            result = bytearray()
+            for i in range(0,len(blobs),oracle.MAX_CASES):
+                try:
+                    result.extend(self.ask(index,blobs[i:i+oracle.MAX_CASES]))
+                except sigill_protocol.GuestFault as fault:
+                    # strict_read counts inputs within the current request;
+                    # keep the sample number relative to the whole test.
+                    fault.sample += i
+                    raise
+            return bytes(result)
         payload=struct.pack("<QQQ",index,len(blobs),warm)+b"".join(blobs)
         strict_write(self.proc.stdin.fileno(),payload)
         kwargs={"stderr_fd":self.proc.stderr.fileno(),"diagnostics":GuestDiagnostic()} if self.proc.stderr else {}
@@ -678,6 +687,8 @@ def main():
             try:
                 blobs=oracle.entry_seeds(entry,meta,chunk)
                 row["case_count"]=len(blobs)
+                if "added_fixed_start" in entry:
+                    row["added_fixed_start"]=entry["added_fixed_start"]
                 if worker is None:
                     t=time.monotonic()
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
@@ -876,8 +887,7 @@ def main():
                             row["random_wrong_inputs"]=len(extra)
                             row["random_mismatches"]=[{**w,"input_bytes":blobs[w["case"]].hex(),
                                 "tier":paths[w["case"]]} for w in extra]
-                        new_default,uncovered=severity_report.new_default_errors(limit)
-                        if uncovered: row["random_default_uncovered"]=[d["case"] for d in uncovered]
+                        new_default,_=severity_report.new_default_errors(limit)
                         if new_default: verdict="failed"
                         if novel: verdict="failed"
                         if wrong: row["wrong_value_inputs"]=len(wrong)

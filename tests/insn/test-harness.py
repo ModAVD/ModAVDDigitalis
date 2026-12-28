@@ -572,6 +572,85 @@ if (other[:len(fixed)]!=fixed or weekly[:len(fixed)]!=fixed or
         len(other)-len(fixed)!=vector.tail_inputs(12345,False) or
         len(weekly)-len(fixed)!=vector.tail_inputs(12345,True)):
     raise ValueError("reviewed fixed vector inputs change when seed/weekly changes")
+# Vector fixed-default extension: compare every legacy byte/case index and the
+# replay-only tail at three seeds/run kinds. No fixture is executed on a
+# developer host; these are the ordinary CI protocol checks.
+from itertools import product
+layout=oracle.LAYOUT
+for case in (
+        {"word":"0e20f400","form":"fmax","asm":"fmax v0.2s, v1.2s, v2.2s"},
+        {"word":"0ef9d839","form":"frecpe","asm":"frecpe v25.4h, v1.4h"},
+        {"word":"4e61f800","form":"frecpe","asm":"frecpe v0.2d, v1.2d"},
+        {"word":"0ea16820","form":"bfcvtn","asm":"bfcvtn v0.4h, v1.4s"},
+        {"word":"0e21d820","form":"scvtf","asm":"scvtf v0.2s, v1.2s"},
+        {"word":"0e22f420","form":"fmax","asm":".inst 0x0e22f420"},
+        {"word":"0e220c20","form":"sqadd","asm":"sqadd v0.8b, v1.8b, v2.8b"}):
+    case["key"]=case["word"]
+    added=vector.default_inputs(case,0x600000,layout)
+    legacy_fixed=vector.legacy_seeds(case,54017,0x600000,False,{},layout)
+    for seed,weekly in ((54017,False),(12345,False),(12345,True)):
+        entry=case.copy()
+        prior=vector.legacy_seeds(entry,seed,0x600000,weekly,{},layout)
+        got=vector.seeds(entry,seed,0x600000,weekly,{},layout)
+        end=len(prior)-vector.tail_inputs(seed,weekly)
+        assert prior[:end]==legacy_fixed and got[:end]==prior[:end]
+        assert got[end:end+len(added)]==added and got[end+len(added):]==prior[end:]
+        assert len(got)<=vector.MAX_INPUTS
+        if added:
+            assert entry["added_fixed_start"]==end and len(added)>=32
+            assert all(severity.field(b,layout,"FPCR")==bytes(8) for b in added)
+        else:
+            assert "added_fixed_start" not in entry and got==prior
+    assert bool(added)==case["form"].startswith(("f","bf","scvtf"))
+
+# Every pair of default boundary values occurs for *each* lane of the two
+# physically distinct FP32 sources; no register is a repeated lane splat.
+pair=vector.default_inputs({"word":"0e20f400","form":"fmax",
+                            "asm":"fmax v0.2s, v1.2s, v2.2s"},0x600000,layout)
+palette={x.to_bytes(4,"little") for x in vector.default_edges(32,True)}
+assert len(pair)==vector.DEFAULT_P**2 and len(palette)==vector.DEFAULT_P
+for lane in range(4):
+    def lane_value(b,r): return severity.field(b,layout,r)[4*lane:4*lane+4]
+    assert {(lane_value(b,"V1"),lane_value(b,"V2")) for b in pair}==set(product(palette,palette))
+for b in pair:
+    for r in ("V1","V2"):
+        data=severity.field(b,layout,r)
+        assert len({data[i:i+4] for i in range(0,16,4)})==4
+assert len(set(vector.default_edges(8,True)))==17
+assert all(len(set(row))==16 for row in vector.default_lanes(8,16,True,False))
+
+# A later request's precise guest fault must retain the global sample number,
+# not be mistaken for an undefined instruction at the first formal input.
+class ChunkFault(check.Worker):
+    def __init__(self): self.requests=[]
+    def ask(self,index,blobs,warm=0):
+        if len(blobs)>oracle.MAX_CASES:
+            return super().ask(index,blobs,warm)
+        self.requests.append(len(blobs))
+        if len(self.requests)==2: raise check.sigill_protocol.GuestFault(4,0x400000)
+        return b"".join(blobs)
+chunked=ChunkFault()
+try: chunked.ask(0,[bytes(oracle.RECORD)]*(oracle.MAX_CASES+1))
+except check.sigill_protocol.GuestFault as exc:
+    assert exc.sample==oracle.MAX_CASES and chunked.requests==[oracle.MAX_CASES,1]
+else: raise ValueError("later chunk SIGILL lost its global sample index")
+
+# The top report groups by instruction name and counts distinct fixtures, not
+# input observations or repeated modes. Only actual default value details
+# belong there; complete input and differing bytes survive in the example.
+from summary import default_value_table
+example={"key":"same-key","encoding":"0e20f400","asm":"fmax v0.2s, v1.2s, v2.2s",
+         "case":3,"mode":"interpret-only","tier":"I","group":"default","fpcr":0,
+         "input_bytes":pair[0].hex(),"diffs":[{"field":"V0","expected":"01000000","actual":"02000000"}],
+         "marks":[["V0","lane",False,False,False]]}
+def report(d,source="native+qemu"): return {"source":source,"severity":{"details":[d,d]}}
+table=default_value_table({"same-key":{"interpret-only":report(example),
+                                      "two-gear":report(dict(example,mode="two-gear",tier="H"))},
+                           "another":{"two-gear":report(dict(example,key="another",mode="two-gear",tier="H"),"qemu")},
+                           "fz-only":{"two-gear":report(dict(example,key="fz-only",group="FZ",fpcr=1<<24))}})
+assert sum(line.startswith("| fmax | 2 (1/1) | interpret-only, two-gear |") for line in table)==1
+assert any("V1=" in line and "01000000" in line and "02000000" in line for line in table)
+print("Default vector pairs, per-lane distinction, exact old prefix, random suffix, chunk fault index and top report validated.")
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
     subprocess.run(["aarch64-linux-gnu-as","-o",path/"caps.o",Path(__file__).with_name("guest-caps.S")],check=True)
