@@ -165,6 +165,7 @@ static unsigned char b4_stacks[B4_THREADS][65536] __attribute__((aligned(16)));
 static int b4_ptid[B4_THREADS], b4_ctid[B4_THREADS];
 static int b4_ready[B4_THREADS];
 static unsigned b4_worker_kind;
+static volatile unsigned b4_add_start, b4_wait_finished;
 static volatile unsigned b4_total, b4_turn, b4_token;
 static volatile unsigned b4_epoch, b4_done[B4_THREADS], b4_read[B4_THREADS];
 static volatile unsigned b4_x, b4_y, b4_payload, b4_flag, b4_ack;
@@ -203,8 +204,10 @@ static void b4_wait_acquire(volatile unsigned *p, unsigned value) {
 /* kind 1 = atomic add, 2 = release/acquire handoff, 3/4 = MP, 5 = SB,
  * 6 = bitset wait, 7 = wait for requeue. Each child records its own values. */
 void b4_worker(unsigned index) {
-    __atomic_store_n(&b4_ready[index], 1, __ATOMIC_RELEASE);
+    if (b4_worker_kind != 6) __atomic_store_n(&b4_ready[index], 1, __ATOMIC_RELEASE);
     if (b4_worker_kind == 1) {
+        /* Both real workers announce readiness before the parent opens the gate. */
+        b4_wait_acquire(&b4_add_start, 1);
         unsigned count = 0;
         for (; count < B4_ADD_ROUNDS; ++count) b4_add_one(&b4_total);
         REC_T(clone, 101, index+1, 0, count);
@@ -252,7 +255,10 @@ void b4_worker(unsigned index) {
         struct __kernel_timespec deadline = {0, 0};
         if (SYS(clock_gettime, 1, &deadline, 0, 0, 0, 0) != 0) finish(145);
         deadline.tv_sec += 3;
-        REC_T(futex, 40, 1, 0, SYS(futex, &b4_wait_a, FUTEX_WAIT_BITSET, 3, &deadline, 0, 4));
+        __atomic_store_n(&b4_ready[index], 1, __ATOMIC_RELEASE);
+        long result = SYS(futex, &b4_wait_a, FUTEX_WAIT_BITSET, 3, &deadline, 0, 4);
+        b4_release(&b4_wait_finished, 1);
+        REC_T(futex, 40, 1, 0, result);
     } else if (b4_worker_kind == 7) {
         const struct __kernel_timespec deadline = {3, 0};
         REC_T(futex, 45, 1, 0, SYS(futex, &b4_wait_a, FUTEX_WAIT, 3, &deadline, 0, 0));
@@ -286,6 +292,13 @@ static void b4_join(unsigned index, long tid) {
 static void check_b4_threads(unsigned kind) {
     b4_worker_kind = kind;
     long a = b4_start(0), b = b4_start(1);
+    if (kind == 1) {
+        while (!__atomic_load_n(&b4_ready[0], __ATOMIC_ACQUIRE)) yield_guest();
+        while (!__atomic_load_n(&b4_ready[1], __ATOMIC_ACQUIRE)) yield_guest();
+        REC(clone, 107, __atomic_load_n(&b4_ready[0], __ATOMIC_ACQUIRE));
+        REC(clone, 108, __atomic_load_n(&b4_ready[1], __ATOMIC_ACQUIRE));
+        b4_release(&b4_add_start, 1);
+    }
     if (kind == 5) {
         unsigned forbidden = 0, reads = 0;
         for (unsigned i = 1; i <= B4_LITMUS_ROUNDS; ++i) {
@@ -331,6 +344,37 @@ static void check_futex_ops(void) {
     finish(EXIT_STATUS);
 }
 
+/* Read only our own just-created worker's task state. The proc stat comm
+ * is parenthesized and may contain spaces or right parentheses. */
+static int b4_worker_state(long tid) {
+    char path[64] = "/proc/self/task/", digits[24];
+    unsigned n = sizeof("/proc/self/task/") - 1, count = 0;
+    if (tid <= 0) return 0;
+    unsigned long id = (unsigned long)tid;
+    do { digits[count++] = '0' + id % 10; id /= 10; } while (id);
+    while (count) path[n++] = digits[--count];
+    const char suffix[] = "/stat";
+    for (unsigned i = 0; i < sizeof(suffix); ++i) path[n+i] = suffix[i];
+    long fd = SYS(openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) return 0;
+    char data[1024];
+    long bytes = SYS(read, fd, data, sizeof(data), 0, 0, 0);
+    close_fd(fd);
+    if (bytes < 4) return 0;
+    for (long i = bytes-3; i >= 0; --i)
+        if (data[i] == ')' && data[i+1] == ' ') return data[i+2];
+    return 0;
+}
+
+static int b4_wait_for_sleep(long tid) {
+    const struct __kernel_timespec pause = {0, 1000000};
+    for (unsigned i = 0; i < 1000 && !b4_acquire(&b4_wait_finished); ++i) {
+        if (b4_worker_state(tid) == 'S') return 'S';
+        (void)SYS(nanosleep, &pause, 0, 0, 0, 0, 0);
+    }
+    return 0;
+}
+
 static void check_futex_queue(unsigned kind, int command) {
     b4_worker_kind = kind;
     b4_wait_a = 3;
@@ -339,11 +383,22 @@ static void check_futex_queue(unsigned kind, int command) {
     while (!__atomic_load_n(&b4_ready[0], __ATOMIC_ACQUIRE)) yield_guest();
     long result = 0;
     const struct __kernel_timespec pause = {0, 1000000};
-    if (kind == 6) REC(futex, 41, SYS(futex, &b4_wait_a, FUTEX_WAKE_BITSET, 1, 0, 0, 2));
-    for (unsigned i = 0; i < 2000; ++i) {
-        if (kind == 6)
-            result = SYS(futex, &b4_wait_a, FUTEX_WAKE_BITSET, 1, 0, 0, 4);
-        else if (command == FUTEX_WAKE_OP)
+    if (kind == 6) {
+        int state = b4_wait_for_sleep(tid);
+        REC(futex, 44, state);
+        if (state != 'S') finish(145);
+        REC(futex, 41, SYS(futex, &b4_wait_a, FUTEX_WAKE_BITSET, 1, 0, 0, 2));
+        /* Give an incorrectly woken thread a chance to publish its return.
+         * Require it to be sleeping again, still unfinished, and match the
+         * next mask exactly once; a zero-count retry cannot hide the failure. */
+        const struct __kernel_timespec settle = {0, 10000000};
+        (void)SYS(nanosleep, &settle, 0, 0, 0, 0, 0);
+        state = b4_wait_for_sleep(tid);
+        REC(futex, 53, state);
+        REC(futex, 54, b4_acquire(&b4_wait_finished));
+        result = SYS(futex, &b4_wait_a, FUTEX_WAKE_BITSET, 1, 0, 0, 4);
+    } else for (unsigned i = 0; i < 2000; ++i) {
+        if (command == FUTEX_WAKE_OP)
             result = SYS(futex, &b4_wait_a, FUTEX_WAKE_OP, 1, 0, &b4_wait_b,
                          FUTEX_OP(FUTEX_OP_SET, 8, FUTEX_OP_CMP_EQ, 6));
         else
@@ -402,10 +457,7 @@ static void b4_all_handler(int sig, siginfo_t *info, void *vp) {
     (void)info;
     struct ucontext *ctx = (struct ucontext *)vp;
     REC(rt_sigaction, 100, sig);
-    /* Saved x0 is explicitly deferred: the first hosted reference/actual
-     * receipt is retained, but its dynamic discrepancy cannot be pinned in
-     * the existing exact numeric failure registry. Post-return x0 is tested. */
-    for (unsigned i = 1; i < 31; ++i) REC(rt_sigreturn, 100+i, ctx->uc_mcontext.regs[i]);
+    for (unsigned i = 0; i < 31; ++i) REC(rt_sigreturn, 100+i, ctx->uc_mcontext.regs[i]);
     REC(rt_sigreturn, 131, ctx->uc_mcontext.sp);
     struct fpsimd_context *fp = find_fpsimd(ctx);
     if (!fp) finish(148);
@@ -420,6 +472,9 @@ static void b4_all_handler(int sig, siginfo_t *info, void *vp) {
 static void check_signal_all_registers(void) {
     clear_mask();
     long pid = get_verified_self();
+    long actual_pid = SYS(getpid, 0, 0, 0, 0, 0, 0);
+    REC(getpid, 100, actual_pid);
+    if (actual_pid != pid) finish(134);
     install_b3_action(SIGUSR1, (uintptr_t)b4_all_handler, SA_SIGINFO, 0);
     REC(tgkill, 100, b4_register_probe(pid, pid, SIGUSR1));
     for (unsigned i = 0; i < 31; ++i) REC(rt_sigreturn, 140+i, b4_post_gpr[i]);

@@ -737,6 +737,15 @@ def guest_fault(path, entry, group):
             "guest_pc": pc, "svc_site": entry["svc_site"], "syscall_nr": nr}
 
 
+def saved_x0_class(receipt, oracle):
+    """Classify the single ordinary self-signal's raw register observation."""
+    pid, raw = receipt["getpid"], receipt["raw_x0"]
+    if (type(pid) is not int or pid <= 0 or
+            pid != oracle["values"]["pid"] or type(raw) is not int):
+        raise ValueError("saved-x0 receipt lacks verified own getpid or raw register")
+    return 0 if raw == 0 else 1 if raw == pid else 2
+
+
 def collect(directory, groups):
     index = read_json(directory / "index.json") if (directory / "index.json").exists() else {}
     result = {}
@@ -752,7 +761,20 @@ def collect(directory, groups):
         except (OSError, ValueError) as e:
             vals = {}; errors.append(f"missing/invalid transcript: {e}")
         if vals.keys() - set(g["rows"]): errors.append(f"unexpected records {sorted(vals.keys()-set(g['rows']))}")
+        saved_x0 = None
+        if name == "signal-registers-all":
+            # Keep the actual unmodified register and getpid return in the
+            # binary transcript and group receipt. Only the exact class is
+            # admitted to the value comparator and known-error registry.
+            key = (name, 139, 100, 0, 0)
+            saved_x0 = {"raw_x0": vals.get(key),
+                        "getpid": vals.get((name, 172, 100, 0, 0))}
+            try:
+                vals[key] = saved_x0_class(saved_x0, entry.get("oracle"))
+            except (KeyError, TypeError, ValueError) as error:
+                errors.append(f"invalid saved-x0 receipt: {error}")
         result[name] = {"entry": entry, "values": vals, "errors": errors,
+                        "saved_x0": saved_x0,
                         "fault": guest_fault(directory / f"{name}.err", entry, g)}
     return result, sorted(set(index) - groups.keys())
 
@@ -920,6 +942,8 @@ def compare(args):
                                "native_oracle": ne.get("oracle"), "actual_oracle": ae.get("oracle")}
         if name == "allowed-cpu":
             group_reports[name].update(native_secondary_cpu=nsecondary, actual_secondary_cpu=asecondary)
+        if name == "signal-registers-all":
+            group_reports[name].update(native_saved_x0=n["saved_x0"], actual_saved_x0=a["saved_x0"])
     stale = {key for key in known if key[1] == args.mode} - matched
     if stale: errors.append(f"known failure changed, passed, or not observed: {sorted(stale)}")
     output = {"mode": args.mode, "category": args.category or "all",
@@ -950,6 +974,12 @@ def valid_observation(row, reference, mode, known, seen=None, group_report=None)
         avalues = {k: v.get("actual") for k, v in seen.items() if k[0] == group}
         try:
             for side, observed, expected in (("native", nvalues, nw), ("actual", avalues, aw)):
+                if reference["label"] == "signal-registers-all/rt_sigreturn/100/t0/r0":
+                    receipt = group_report[side + "_saved_x0"]
+                    clazz = saved_x0_class(receipt, group_report[side + "_oracle"])
+                    if (receipt["getpid"] != observed[(group, 172, 100, 0, 0)] or
+                            clazz != row.get(side)):
+                        return "failed"
                 if resolve_expected(reference["expected"], group_report["native_oracle"],
                                     group_report["actual_oracle"], side, observed, group) != expected:
                     return "failed"
@@ -1196,6 +1226,8 @@ def summarize(args):
         failures.append("negative control: removed one group report")
 
     cpu_lines = []
+    proof_controls = []
+    saved_x0_lines = []
     for mode, report in reports.items():
         hot = report["groups"].get("signal-hot")
         if hot is not None:
@@ -1203,15 +1235,51 @@ def summarize(args):
                 failures.append(f"{mode}: no native own-hot-loop proof")
             if not has_hot_signal_proof(hot.get("actual_oracle"), mode):
                 failures.append(f"{mode}: no translated own-hot-loop proof")
+            elif mode == "two-gear":
+                # Execute the very same validator on a copy of the real
+                # receipt, keeping marker, PID and observations intact but
+                # removing the installed heavy-region evidence.
+                corrupt = dict(hot["actual_oracle"])
+                corrupt["hot-signal-proof"] = dict(corrupt["hot-signal-proof"], heavy=None)
+                if has_hot_signal_proof(corrupt, mode):
+                    failures.append("Negative control: missing hot-loop heavy proof was accepted")
+                else:
+                    proof_controls.append("two-gear: corrupted hot-loop receipt rejected (missing installed heavy region)")
         group = report["groups"].get("allowed-cpu")
         if group is not None:
             for side in ("native", "actual"):
                 oracle = group.get(side + "_oracle")
                 receipt = group.get(side + "_secondary_cpu") or {}
-                failures.extend(f"{mode}/{side}: {error}" for error in secondary_cpu_errors(oracle, receipt))
+                receipt_errors = secondary_cpu_errors(oracle, receipt)
+                failures.extend(f"{mode}/{side}: {error}" for error in receipt_errors)
+                if mode == "interpret-only" and side == "actual" and not receipt_errors:
+                    # No changes to the report or actual observation: corrupt
+                    # a copy and require the normal gate to report failure.
+                    corrupt = dict(receipt)
+                    if receipt["status"] == "run":
+                        corrupt["records"] = [0, 0]  # secondary pin must be nonzero
+                    else:
+                        corrupt["status"] = "run"  # unavailable must remain explicit
+                    if not secondary_cpu_errors(oracle, corrupt):
+                        failures.append("Negative control: corrupted secondary CPU receipt was accepted")
+                    else:
+                        proof_controls.append("interpret-only: corrupted second-CPU receipt rejected")
                 cpu_lines.append(f"- {mode}/{side}: primary CPU "
                                  f"{(oracle or {}).get('values', {}).get('pinned-cpu')}; "
                                  f"secondary {json.dumps(receipt, sort_keys=True)}")
+        frame = report["groups"].get("signal-registers-all")
+        if frame is not None:
+            for side in ("native", "actual"):
+                receipt = frame.get(side + "_saved_x0")
+                try:
+                    clazz = saved_x0_class(receipt, frame.get(side + "_oracle"))
+                    saved_x0_lines.append(f"- {mode}/{side}: raw x0={receipt['raw_x0']}; "
+                                          f"actual getpid={receipt['getpid']}; class={clazz}")
+                except (KeyError, TypeError, ValueError) as error:
+                    failures.append(f"{mode}/{side}: invalid saved-x0 receipt: {error}")
+    if len(proof_controls) != 2:
+        failures.append("Missing one or more successful proof negative controls")
+
     refs = {}
     for mode, report in reports.items():
         seen = {}
@@ -1362,6 +1430,8 @@ def summarize(args):
                      f"{states.count('failed')} unexpected wrong, {states.count('not run')} missing values; "
                      f"{len(records)} scheduled observations plus {len(groups)} independent named-case exits.")
     lines += ["", "## Independently pinned getcpu observations"] + cpu_lines
+    lines += ["", "## Saved x0 in ordinary self-signal receipts"] + saved_x0_lines
+    lines += ["", "## Proof negative controls"] + ["- " + proof for proof in proof_controls]
     lines += ["", "| Item | Native ARM | interpret-only | lite-translate-or-interpret | two-gear (heavy not verified except marked) |",
               "|---|---|---|---|---|"]
     for name in sorted(syscalls):

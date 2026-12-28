@@ -306,7 +306,9 @@ expected pin, ensure it differs from the primary, and retain the extra raw
 transcript and per-side pin receipt. With only one distinct permitted nonzero
 sample, the report explicitly records the unavailable second pin; it is not
 a second measured value. The optional repeat does not inflate distinct
-subitem coverage.
+subitem coverage. The aggregate gate changes a copy of the actual secondary
+receipt to a zero CPU (or an incorrect run status if unavailable) and requires
+the normal receipt validator to reject it.
 
 The five memory syscall parents are split according to the public
 arm64-to-x86-64 dispatch, `kernel_api/runtime_bridge.cc` wrappers and ordinary
@@ -322,7 +324,10 @@ owned pages: change RW to RX, call, change RX back to RW, alter the constant,
 perform ordinary instruction-cache maintenance, restore RX and call again;
 and repeatedly call the unchanged return while updating the adjacent private
 data page, checking the exact result sum, wrong-value count and last data
-word. No RWX, arbitrary mappings, concurrent executable-page modification,
+word. The modified-code case calls once before and once after the rewrite;
+it does not prove that a retranslated region had already been installed before
+the rewrite (`smc/rewrite-after-installed-translation` remains pending).
+No RWX, arbitrary mappings, concurrent executable-page modification,
 internal protected address probes, or product defect reproduction are
 included. Repeated neighbor calls don't by themselves prove the heavy tier,
 nor isolate cache-maintenance effects from mprotect, so those stronger
@@ -332,22 +337,34 @@ The raw thread cases use only Linux clone, per-worker independent stacks
 and actual clear-child-tid waits — no pthread_join dependency. Both real
 worker TIDs must match the clone returns and the actual parent-TID pointers,
 and their clear-TID words must become zero. The add case executes real
-exclusive-load/store increments and checks both iteration counts and final
-sum; the swap case performs real exchange and release/acquire handoff,
+exclusive-load/store increments: both real workers independently announce
+readiness before a single parent release opens their common start gate. Both
+readiness flags, iteration counts and final sum are checked; the swap case performs real exchange and release/acquire handoff,
 checking both per-worker prior-value sums, wrong counts and final token.
 The classic MP protocol is measured using explicit DMB and LDAR/STLR,
-and SB with DMB rejects the forbidden double zero. Each has actual finite
-round and result checks; other litmus variants remain explicitly pending.
+and SB with DMB rejects the forbidden double zero. These litmus cases each
+run 128 rounds and have no corresponding no-barrier control; observing no
+forbidden outcome is not proof of correct barrier implementation. Other
+litmus variants remain explicitly pending. The two bare clone workers have
+completed normally in this suite; the causes of the three pthread_join
+scenarios reported in #39 have not been investigated. This test does not
+distinguish the pthread/libc layer from the prior fixture.
 Ordinary futex probes measure mismatch/timeout/private, realtime flag,
 bitset match/nonmatch, actual queued requeue and compare-requeue, WAKE_OP
 including a genuinely queued waiter and its side-effect word, uncontended
 PI/trylock/PI2/unlock ownership words, and legitimate obsolete/invalid command
 and unaligned own-word returns. PI requeue/handoff variants and futex-EINTR
 remain pending, as do out-of-scope unsafe pointer/protection scenarios.
+For WAKE_BITSET, bounded polling of the real owned worker's task state must
+observe sleeping S after readiness just before WAIT. The nonmatching mask 2
+must return zero, followed by another sleeping S and an unfinished waiter;
+then the matching mask 4 must return one on its single call, and the waiter's
+actual WAIT_BITSET result must be zero. A premature initial wake cannot
+satisfy all these observations.
 
-A separate self-directed ordinary SIGUSR1 probe seeds every GPR and reads every saved register except the explicitly
-deferred saved-x0 field (all post-return GPRs are still read)
-and every vector register, the saved/current SP and FPSR/FPCR. It captures
+A separate self-directed ordinary SIGUSR1 probe seeds and reads every saved
+and post-return GPR, every vector register, the saved/current SP and FPSR/FPCR.
+It captures
 the actual restored values without modifying the signal frame. The controlled
 SIGSEGV case allocates its own page, removes access by ordinary mprotect,
 then checks the denial signal and its real address/register/PC context; its
@@ -357,8 +374,9 @@ own disposable child; the actual handler must report a PC within the known
 loop, ordinary signal values and real resumption. A two-gear receipt
 additionally requires a separate installed-heavy-region proof covering the
 loop. It cannot infer hot translated execution from a successful exit.
-All new counts are planned until real CI results arrive; any fixture which
-cannot yield reliable reference/actual evidence will remain pending.
+The aggregate negative control removes only the heavy proof in a copy of
+the actual two-gear receipt; the same normal validator must reject it.
+The source catalog explicitly leaves unmeasured variants pending.
 
 
 
@@ -366,19 +384,36 @@ First hosted run [52346119784](https://github.com/ModAVD/ModAVDDigitalis/actions
 on head 02d6370 produced real native and mode evidence: the independent
 reference, component, all syscall and all raw-thread/memory-order shards
 passed; every first/second CPU receipt observed primary 3 and secondary 2
-with raw `[0,2]`. The only new signal value discrepancy was saved x0 in
-the handler (native 0, each observed translated value dynamic). It cannot
-be represented by the existing exact numeric known-failure mechanism.
-No broader waiver is introduced. That specific saved-frame field and the
-unqualified all-register feature remain explicitly pending; every other
-saved GPR and all post-return GPRs including x0, all FPSIMD values and ordinary
-SP/FP state are still tested. [Original coverage receipt](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52346119784/artifacts/18074455451)
+with raw `[0,2]`. The new signal value discrepancy was saved x0 in the handler: native 0;
+interpret-only 2434, lite 2213, two-gear 2427, each exactly the same probe's
+actual own PID (the first argument of its own tgkill). The post-return x0
+was zero as expected. The review restores the saved-field observation and
+records exactly one of three classes: 0 if raw x0 is zero, 1 if raw x0 equals
+the probe's actual getpid, and 2 otherwise. The native criterion remains 0;
+three exact class-1 wrong values are registered, not passes. Class 2 and a
+changed-to-correct class 0 both fail the existing exact-error gate. The raw
+register and actual getpid remain in the binary transcript and each group
+receipt; that PID is independently checked against the spawned child, and
+the aggregate recomputes the class from the receipt. Every other saved and
+post-return GPR, all FPSIMD values and ordinary SP/FP state remain gated. [Original coverage receipt](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52346119784/artifacts/18074455451)
 and mode reports retain all original values.
 
 Two-gear hot-loop proof initially failed because the harness could not
 read its own newly generated profiling report. Use the existing ordinary
 own-report access convention only for a freshly generated regular file,
 without following symlinks or changing another owner's permissions. The
-actual host signal/PC/heavy-evidence requirements are unchanged. A new
-full hosted run is required; the earlier values are evidence, not proof
-of the next head.
+actual host signal/PC/heavy-evidence requirements are unchanged.
+The subsequent exact hosted run [52352604690](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52352604690)
+on 5bf9e51 passed all-checks, with all 72 case exits and 718 observations in
+each mode: 697 correct and 21 prior exact known wrong, zero unexpected and
+zero missing. Its coverage receipt had 419 measured subitems, 402 correct in
+all modes, 17 measured but wrong and 733 pending. The raw second CPU sample
+was [0,2] with primary 3 on the reference and all three modes. The owned hot
+loop resumed correctly; the two-gear mode had an independently observed
+installed heavy translation covering its ELF loop symbol, not inferred
+from its returned value. [Two-gear signal evidence](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52352604690/artifacts/18077271269).
+The review revision restores the previously omitted saved-x0 measurement,
+strengthens the waiter and thread readiness checks, and adds receipt
+negative controls. The exact current CI coverage artifact is authoritative
+for its final counts; no historical passed count is treated as evidence for
+a changed head.

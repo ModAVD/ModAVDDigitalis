@@ -29,10 +29,10 @@ process/thread-churn
 process/vfork
 real/coremark
 real/zlib
-signal/register-restoration
 smc/concurrent-patch-execute
 smc/ic-ivau-isb
 smc/munmap-remap
+smc/rewrite-after-installed-translation
 syscall/accept
 syscall/accept4
 syscall/acct
@@ -709,9 +709,7 @@ syscall/rt_sigreturn/handler-context-edited-SP
 syscall/rt_sigreturn/handler-context-frame-chain
 syscall/rt_sigreturn/handler-context-invalid-fpsimd-magic
 syscall/rt_sigreturn/nested-context-restoration
-syscall/rt_sigreturn/remaining-GPRs
 syscall/rt_sigreturn/saved-sigmask-field
-syscall/rt_sigreturn/saved-x0-signal-frame
 syscall/rt_sigreturn/valid-explicit-guest-restorer
 syscall/sigaltstack/SA_ONSTACK-without-altstack
 syscall/sigaltstack/SS_AUTODISARM
