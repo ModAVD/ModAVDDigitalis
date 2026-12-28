@@ -69,7 +69,24 @@ def main():
         entry=by_key.get(key,{}).get(mode)
         if entry is None or not 0<=case<entry["case_count"]:
             errors.append(f"known failure is no longer tested: {key}/{mode}/{case}")
+    # The per-mode checker binds every wrong value; the aggregate independently
+    # catches retired categories or keys for which the checker never ran.
+    known_fp_inputs=known_fp_rows=0
+    for path in sorted((oracle.HERE/"known-fp").glob("*.json")):
+        spec=json.loads(path.read_text())
+        category,mode=spec["category"],spec["mode"]
+        if category not in descriptors.CATEGORIES or mode not in oracle.MODES or path.name!=f"{category}--{mode}.json":
+            errors.append(f"unexpected or unscheduled FP error manifest: {path.name}")
+            continue
+        for key in spec["rows"]:
+            entry=by_key.get(key,{}).get(mode,{})
+            if entry.get("status")!="known-failure" or not entry.get("wrong_value_inputs"):
+                errors.append(f"reviewed numerical discrepancy no longer has a matching result: {category}/{key}/{mode}")
+            else:
+                known_fp_inputs+=entry["wrong_value_inputs"]
+                known_fp_rows+=1
     lines=["# ARM64 comparisons","## Known wrong results"]
+    lines.append(f"Scalar FP: {known_fp_inputs} confirmed wrong input observations in {known_fp_rows} variant/mode rows (not passing results). See tests/insn/known-fp/README.md and the exact per-input manifests.")
     listed=[s for s in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines() if s and not s.startswith("#")]
     lines.extend(["- "+s for s in listed] or ["None."])
     counts={"supported-pending":0,"decoder-undefined-unverified":0,"not-classified":0}

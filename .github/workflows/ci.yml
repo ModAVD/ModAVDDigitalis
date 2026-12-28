@@ -290,7 +290,7 @@ jobs:
       - name: Demonstrate wrong values are rejected
         if: matrix.mode == 'interpret-only'
         run: |
-          key=$(python3 -c 'import json; d=json.load(open("reference/manifest.json")); print(d["chunks"][0]["entries"][0]["key"])')
+          key=$(python3 -c 'import json; rows=json.load(open("interpret-only.json"))["rows"]; print(next(k for k in sorted(rows) if rows[k]["status"] == "passed"))')
           if python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
               --inventory arm64-host-runner/inventory --mode interpret-only --results unused.json \
               --only "$key" --negative wrong-value 2> negative.log; then
