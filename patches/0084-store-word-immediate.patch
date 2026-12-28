@@ -11,10 +11,10 @@ index 7fbdd929576d90ba9b93e6da4efb309b238ebd7d..e833c9b4ff9529dfdd4054b86f898273
          insn->opcode() != kMachineOpMovqMemBaseDispImm) {
        return false;
 diff --git a/cpu_emulation/backend/x86_64/insn_folding.cc b/cpu_emulation/backend/x86_64/insn_folding.cc
-index 8a3f6e7a8c790aa15670318a19ed26be378d3be5..484be9f449b3288e397243fd7a6748b3fc2b88c1 100644
+index 0d36cadd1d46c5fdff3785fa206c5348b61effe7..1e46fa3a874661be816a4c53727b71ca97090f42 100644
 --- a/cpu_emulation/backend/x86_64/insn_folding.cc
 +++ b/cpu_emulation/backend/x86_64/insn_folding.cc
-@@ -234,6 +234,11 @@ berberis::MachineInsn* InsnFolding::NewImmInsnFromRegInsn(const berberis::Machin
+@@ -223,6 +223,11 @@ berberis::MachineInsn* InsnFolding::NewImmInsnFromRegInsn(const berberis::Machin
        folded_insn = machine_ir_->NewInsn<ImullRegRegImm>(
            insn->RegAt(0), insn->RegAt(0), imm32, insn->RegAt(2));
        break;
@@ -26,7 +26,7 @@ index 8a3f6e7a8c790aa15670318a19ed26be378d3be5..484be9f449b3288e397243fd7a6748b3
      case kMachineOpMovlMemBaseDispReg:
        folded_insn = machine_ir_->NewInsn<MovlOpImm>(
            {.base = insn->RegAt(0), .disp = static_cast<int32_t>(AsMachineInsnX86_64(insn)->disp())},
-@@ -1002,6 +1007,7 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldInsn(
+@@ -991,6 +996,7 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldInsn(
        }
        return TryFoldRedundantMovl(insn_it);
      }
@@ -35,10 +35,18 @@ index 8a3f6e7a8c790aa15670318a19ed26be378d3be5..484be9f449b3288e397243fd7a6748b3
      case kMachineOpShllRegReg:
      case kMachineOpShrlRegReg:
 diff --git a/cpu_emulation/backend/x86_64/insn_folding_test.cc b/cpu_emulation/backend/x86_64/insn_folding_test.cc
-index 38e751f28894a5cfb12616a393477e47fb0d7d02..c6000c9add0dfde0d251c11b2e09ca7b28081924 100644
+index 58c376285922432c77412b79c3c365eadbcb22cb..4289aff1b6237f8a3ee975dd7b03dd3056fc8d9c 100644
 --- a/cpu_emulation/backend/x86_64/insn_folding_test.cc
 +++ b/cpu_emulation/backend/x86_64/insn_folding_test.cc
-@@ -860,6 +860,88 @@ TEST(InsnFoldingTest, SingleMovqMemBaseDispImm32Folding) {
+@@ -25,6 +25,7 @@
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir_builder.h"
+ #include "berberis/backend/x86_64/machine_ir_check.h"
++#include "berberis/backend/x86_64/rename_vregs.h"
+ #include "berberis/base/algorithm.h"
+ #include "berberis/base/arena_alloc.h"
+ #include "berberis/device_arch_info/x86_64/device_arch_info.h"
+@@ -859,6 +860,88 @@ TEST(InsnFoldingTest, SingleMovqMemBaseDispImm32Folding) {
    EXPECT_EQ(folded_insn->recovery_bb(), recovery_bb);
  }
  

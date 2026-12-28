@@ -73,7 +73,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0056-lite-redundant-pcrel`](0056-lite-redundant-pcrel.patch) | `ADR` 或 `ADRP` 算出的地址已在目标寄存器里时，轻量翻译器省去重复写入。 | The lite translator skips redundant writes when the destination already holds the address computed by `ADR` or `ADRP`. |
 | [`0057-lite-adjacent-qpair-forward`](0057-lite-adjacent-qpair-forward.patch) | 成对加载两个 128 位向量后立即按原顺序存储时，轻量翻译器可直接复用宿主寄存器里的值。 | When a pair of 128-bit vectors is loaded and immediately stored in the same order, the lite translator can reuse the values in host registers. |
 | [`0060-residence-byte-store-correctness`](0060-residence-byte-store-correctness.patch) | 进出生成的代码时，只写一个字节的 `residence` 标志，避免覆盖相邻的线程状态。 | Writes just one byte for the `residence` flag when entering or leaving generated code, preserving adjacent thread state. |
-| [`0086-check-copied-base`](0086-check-copied-base.patch) | 复制地址后紧接着读取时，若所有入口都执行了复制，让副本复用原地址的标签检查。 | Reuse a checked address bound for a copy made just before a load when no entry skips the copy. |
+| [`0085-check-copied-base`](0085-check-copied-base.patch) | 复制地址后紧接着读取时，若所有入口都执行了复制，让副本复用原地址的标签检查。 | Reuse a checked address bound for a copy made just before a load when no entry skips the copy. |
 
 ## 启动、翻译和优化 / Startup, translation and optimization
 
@@ -104,8 +104,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0078-shadow-span`](0078-shadow-span.patch) | 成组检查连续页的执行权限，减少首次重建映射表时的重复读取。 | Scan adjacent executable page bits together while rebuilding memory mappings. |
 | [`0079-compact-exits`](0079-compact-exits.patch) | 在可达范围内使用短跳转，缩小间接分派和故障恢复代码。 | Shorten bounded local branches in indirect dispatch and fault recovery code. |
 | [`0080-benchmark-stop`](0080-benchmark-stop.patch) | 修正调用基准的停止位置，在预热和正式循环后校验寄存器。 | Keep the call benchmark stop distinct from its leaf and verify the iteration counts. |
-| [`0084-count-live-out-context-reads`](0084-count-live-out-context-reads.patch) | 统计后继基本块仍会用到的寄存器，避免本块比较时再次读取同一个上下文槽。 | Count register values needed by successors so a comparison can reuse the first context load. |
-| [`0085-store-word-immediate`](0085-store-word-immediate.patch) | 将写入内存的 16 位常量直接编码在存储指令中，保留原访存的故障恢复位置。 | Encode 16-bit constants in the store itself and keep the recovery point of the original access. |
+| [`0084-store-word-immediate`](0084-store-word-immediate.patch) | 将写入内存的 16 位常量直接编码在存储指令中，保留原访存的故障恢复位置。 | Encode 16-bit constants in the store itself and keep the recovery point of the original access. |
 
 ## 更换代码和系统接口 / Replaced code and system interfaces
 
