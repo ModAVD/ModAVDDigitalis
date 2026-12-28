@@ -233,6 +233,20 @@ class CoveragePolicy(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_case(raw.replace(v1, v1[:-4]), direct[one])
 
+    def test_direct_test_source_changes_only_arm64_dependency(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import add_direct_test_source
+        arm64 = ('cc_test_library {\n    name: "libberberis_code_gen_lib_arm64_unit_tests",\n'
+                 '    srcs: ["code_gen_lib_test.cc"],\n}\n')
+        other = arm64.replace("arm64_unit_tests", "arm_or_arm64_unit_tests")
+        original = other + arm64 + other
+        changed = add_direct_test_source(original)
+        self.assertEqual(changed.count("digitalis_ci_direct_forward_test.cc"), 1)
+        self.assertEqual(changed, other + arm64.replace(
+            '"code_gen_lib_test.cc"', '"code_gen_lib_test.cc", "digitalis_ci_direct_forward_test.cc"') + other)
+        with self.assertRaises(ValueError):
+            add_direct_test_source(other)
+
     def test_activity_fixture_uses_selected_source_and_exact_public_signature(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from forwarding import ACTIVITY_ARGS, ACTIVITY_TYPES, activity_rows, activity_source

@@ -413,6 +413,22 @@ def verify_inventory(found, declared=None, deferred_path=None):
     return verify_deferred_inventory(found, declared, deferred_path)
 
 
+def add_direct_test_source(text):
+    # The pinned 0052 patch adds an arm64-specific test module beside the
+    # upstream combined ARM/ARM64 module, both with the same source line.
+    # Only the actual berberis_arm64_host_tests dependency may be changed.
+    module = '    name: "libberberis_code_gen_lib_arm64_unit_tests",'
+    if text.count(module) != 1:
+        raise ValueError("Generated-code ARM64 host test module changed")
+    before, tail = text.split(module)
+    body, end, rest = tail.partition("\n}\n")
+    anchor = '    srcs: ["code_gen_lib_test.cc"],'
+    if not end or body.count(anchor) != 1:
+        raise ValueError("Generated-code ARM64 host test library structure changed")
+    body = body.replace(anchor, '    srcs: ["code_gen_lib_test.cc", "digitalis_ci_direct_forward_test.cc"],')
+    return before + module + body + end + rest
+
+
 def prepare(top, out):
     api = top / "frameworks/libs/native_bridge_support/android_api"
     found = catalog(api)
@@ -455,11 +471,7 @@ def prepare(top, out):
                                                         if row.get("kind") == "direct")
                     + "\n}  // namespace\n}  // namespace berberis\n#endif\n")
     bp = defs / "Android.bp"
-    text = bp.read_text()
-    anchor = '    srcs: ["code_gen_lib_test.cc"],'
-    if text.count(anchor) != 1:
-        raise ValueError("Generated-code host test library structure changed")
-    bp.write_text(text.replace(anchor, '    srcs: ["code_gen_lib_test.cc", "digitalis_ci_direct_forward_test.cc"],'))
+    bp.write_text(add_direct_test_source(bp.read_text()))
     out.write_text(json.dumps(rows, indent=2) + "\n")
 
 
