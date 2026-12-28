@@ -35,6 +35,50 @@ def system_registers(corpus,tier,by_key):
                                  *(rows.get(mode,{}).get("status","not measured") for mode in oracle.MODES))))
     return "\n".join(result)+"\n"
 
+def default_value_table(by_key):
+    """Actionable instruction-name index from actual default-FPCR value receipts."""
+    import vector
+    grouped={}
+    for key,modes in sorted(by_key.items()):
+        for mode,entry in sorted(modes.items()):
+            for d in entry.get("severity",{}).get("details",[]):
+                if d.get("group")!="default" or d.get("fpcr")!=0:
+                    continue
+                op=d["asm"].split()[0].lower()
+                if op in (".inst",".word"): op=entry.get("form",op)
+                source=entry.get("source","missing reference receipt")
+                group=grouped.setdefault(op,{"keys":set(),"dual":set(),"modes":set(),"example":d,"source":source})
+                group["keys"].add(key)
+                group["modes"].add(mode)
+                if source=="native+qemu":
+                    group["dual"].add(key)
+                    if group["source"]!="native+qemu":
+                        group["example"],group["source"]=d,source
+    lines=["## Default FPCR: instructions with wrong numerical values",
+           "Actual numerical differences only; NaN representation and flag-only rows are excluded. Count distinct fixture keys, not inputs or modes. Single-reference differences (tests without a dual-reference difference) are shown separately and are not confirmed known errors.",
+           "The example lists the recorded operand registers in little-endian bytes (including the old destination), flags and case ID. The complete input record and every difference are in `severity-default-fz.jsonl`.","",
+           "| Instruction | Tests (dual / other refs) | Modes | Example input / reference | Expected | Actual |",
+           "|---|---:|---|---|---|---|"]
+    for op,group in sorted(grouped.items()):
+        d=group["example"]
+        blob=bytes.fromhex(d["input_bytes"])
+        # Show actual captured input bytes, not a reconstruction from mnemonic
+        # semantics. Old destinations may be inputs in accumulator/merge forms.
+        regs=list(dict.fromkeys(r for r,_,_ in vector.operands({"asm":d["asm"]}) if r in oracle.LAYOUT.offset))
+        if not regs:
+            n=int(d["encoding"],16)
+            regs=list(dict.fromkeys(f"V{r}" for r in (n&31,n>>5&31,n>>16&31)))
+        regs += ["NZCV","FPSR","FPCR"]
+        inputs=", ".join(f"{r}={severity.field(blob,oracle.LAYOUT,r).hex()}" for r in regs)
+        marked={m[0] for m in d.get("marks",[]) if len(m)>1}
+        diff=next((v for v in d["diffs"] if v["field"] in marked),
+                  next((v for v in d["diffs"] if v["field"] not in ("FPSR","NZCV")),d["diffs"][0]))
+        modes=", ".join(mode for mode in oracle.MODES if mode in group["modes"])
+        lines.append(f"| {op} | {len(group['keys'])} ({len(group['dual'])}/{len(group['keys']-group['dual'])}) | {modes} | `{d['key']}` {d['asm']}, case {d['case']} {d['mode']}/{d['tier']}, {group['source']}; {inputs} | {diff['field']}=`{diff['expected']}` | {diff['field']}=`{diff['actual']}` |")
+    if not grouped:
+        lines.extend(["","No default-FPCR numerical errors in the available receipts; see the missing-shard failures below."])
+    return lines
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("refs",type=Path);p.add_argument("results",type=Path)
@@ -412,7 +456,8 @@ def main():
     sigill_rows.sort(key=lambda r:(not r["claimed"],not r["defined"],r["key"],r["mode"]))
     with Path("guest-sigill-claims.jsonl").open("w") as f:
         for r in sigill_rows: f.write(json.dumps(r,separators=(",",":"))+"\n")
-    lines=["# ARM64 comparisons",*severity_lines,"", "## Actual guest SIGILL and advertised support",
+    default_lines=default_value_table(by_key)
+    lines=["# ARM64 comparisons",*default_lines,"",*severity_lines,"", "## Actual guest SIGILL and advertised support",
            "An independent numeric oracle, decoder-defined status and advertised feature claims are distinct. These are never value passes.","",
            "Guest HWCAP words and guest-visible Features (not host capabilities): `guest-sigill-claims.jsonl`.","",
            "| Encoding | Instruction | Mode | Decoder defined | Independent source | Required feature | Guest HWCAP | Guest Features | Result class |",
@@ -420,7 +465,7 @@ def main():
     for r in sigill_rows:
         lines.append(f"| `{r['key']}` | {r['asm']} | {r['mode']} | {r['defined']} | {r['reference']} | "+
                      f"{','.join(r['required'] or ['unknown'])} | {r['auxv']} | {r['cpuinfo']} | {r['class']} ({r['status']}) |")
-    severity_index_at=len(severity_lines)+1
+    severity_index_at=len(default_lines)+len(severity_lines)+2
     lines.extend(["", "## A7 advertised optional features that faulted"])
     for key,mode in sorted(advertised_missing):
         r=by_key[key][mode]
@@ -436,7 +481,9 @@ def main():
         errors.append(f"{word}: listed as an unscheduled translation error but no longer pending")
     lines.extend(["", "## Affected by confirmed translation errors, not scheduled yet",
                   f"{len(unlisted)} encodings ("+", ".join(f"{kind} {sum(k==kind for k in unlisted.values())}" for kind in sorted(set(unlisted.values())))+
-                  "). At least 28 were measured wrong, the others take the same decoder path. Not passes: see tests/insn/known-wrong-unlisted.tsv."])
+                  "). Not passes: see tests/insn/known-wrong-unlisted.tsv." if unlisted else "None."])
+    import isolated_run
+    lines.extend(isolated_run.report(by_key,errors))
     lines.extend(["", "## Known wrong results"])
     lines.append(f"Scalar FP and Advanced SIMD: {known_fp_inputs} confirmed wrong input observations in {known_fp_rows} variant/mode rows (not passing results). See tests/insn/known-fp/README.md and the exact per-input manifests.")
     # The GitHub step summary has a 1 MiB ceiling. Enumerate *every* wrong
@@ -562,14 +609,7 @@ def main():
     fp_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values()
                   if "executed_paths" in e)
     if fp_random:
-        lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. An unreviewed field in the same test and mode, or a default-FPCR numerical error unlike those on the fixed inputs, fails the gate; a different combination of previously reviewed fields alone does not. A random input whose error matches the fixed errors' feature (register, byte position, number/NaN class and numerical sign) is recorded, not a value pass and not a failure merely because the concrete wrong value changed."])
-    uncovered=[(key,mode) for key,modes in sorted(by_key.items()) for mode,e in sorted(modes.items())
-               if e.get("random_default_uncovered")]
-    if uncovered:
-        lines.extend(["", f"Default-FPCR numerical errors that only the random inputs show: {len(uncovered)} vector variant/mode rows. "
-                      "Their fixed inputs show the same kind of error under another FPCR but have too few default ones, so these are "
-                      "counted here and do not fail: "+", ".join(f"`{k}` {m}" for k,m in uncovered[:40])+
-                      (" and more, see random_default_uncovered in the shard JSON" if len(uncovered)>40 else "")+"."])
+        lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. An unreviewed field in the same test and mode, or a default-FPCR numerical error unlike those on its fixed default inputs, fails the gate for both scalar and vector probes. For a typed floating lane, wrong numbers of the same sign are the same error kind irrespective of numerical distance; a wrong sign or NaN/number substitution is distinct. A different combination of previously reviewed fields alone does not fail. A random input whose error matches the fixed errors' feature is recorded, not a value pass and not a failure merely because the concrete wrong value changed."])
     mem_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values()
                    if e.get("numeric_compared"))
     mem_novel=sum(e.get("random_novel_inputs",0) for modes in by_key.values() for e in modes.values()

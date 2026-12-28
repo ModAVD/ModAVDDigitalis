@@ -1,26 +1,4 @@
 # Pending supported syscall subitems/unsplit parents and program features.
-litmus/CoRR/dmb
-litmus/CoRR/ldar-stlr
-litmus/CoRR/ldxr-stxr
-litmus/CoRR/lse
-litmus/CoRR/plain
-litmus/IRIW/dmb
-litmus/IRIW/ldar-stlr
-litmus/IRIW/ldxr-stxr
-litmus/IRIW/lse
-litmus/IRIW/plain
-litmus/LB/dmb
-litmus/LB/ldar-stlr
-litmus/LB/ldxr-stxr
-litmus/LB/lse
-litmus/LB/plain
-litmus/MP/ldxr-stxr
-litmus/MP/lse
-litmus/MP/plain
-litmus/SB/ldar-stlr
-litmus/SB/ldxr-stxr
-litmus/SB/lse
-litmus/SB/plain
 loader/zero-filesz-pt-load
 process/clone
 process/execve

@@ -51,10 +51,11 @@ class Registry:
         self.dicts={k:{} for k in ("diffs","indices","patterns")}
         self.rows={}
         self.old={}
-        self.transition=read_transition(known_dir/"transition-41.tsv",category,mode)
-        # Separate historical additions: the same key can have both the
-        # #41 fixed sweep and the later narrowing append. Each has its own
-        # prior fingerprint and boundary, never replace one with the other.
+        transition=known_dir/("transition-vector-default.tsv" if category.startswith("vector-") else "transition-41.tsv")
+        self.transition=read_transition(transition,category,mode)
+        # Separate historical additions: the same scalar key can have both
+        # the #41 sweep and later narrowing append. Vector defaults retain
+        # their own #59 transition. Each keeps its exact prior fingerprint.
         self.narrow_transition=read_transition(known_dir/"transition-fp-narrowing.tsv",category,mode)
         path=known_dir/self.basename
         if path.is_file():

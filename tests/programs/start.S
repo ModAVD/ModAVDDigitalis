@@ -451,4 +451,30 @@ b4_hot_end:
     mov x0, x10
     ret
     .size b4_hot_spin, .-b4_hot_spin
+
+/* Four raw child entry points for the owned B5 litmus workers. */
+    .macro spawn_b5_entry label, worker
+    .balign 16
+    .global \label
+    .type \label, %function
+\label:
+    mov x8, #220
+    svc #0
+    cbnz x0, 1f
+    mov x0, #\worker
+    bl b5_worker
+    mov x0, #0
+    mov x8, #93
+    svc #0
+    brk #0
+1:
+    ret
+    .size \label, .-\label
+    .endm
+    spawn_b5_entry spawn_b5_worker0, 0
+    spawn_b5_entry spawn_b5_worker1, 1
+    spawn_b5_entry spawn_b5_worker2, 2
+    spawn_b5_entry spawn_b5_worker3, 3
+
+
     .section .note.GNU-stack,"",%progbits

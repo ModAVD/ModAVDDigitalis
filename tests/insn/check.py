@@ -221,7 +221,16 @@ class Worker:
         self.auth_indices=set()
     def ask(self,index,blobs,warm=0):
         if len(blobs) > oracle.MAX_CASES and not warm:
-            return b"".join(self.ask(index,blobs[i:i+oracle.MAX_CASES]) for i in range(0,len(blobs),oracle.MAX_CASES))
+            result = bytearray()
+            for i in range(0,len(blobs),oracle.MAX_CASES):
+                try:
+                    result.extend(self.ask(index,blobs[i:i+oracle.MAX_CASES]))
+                except sigill_protocol.GuestFault as fault:
+                    # strict_read counts inputs within the current request;
+                    # keep the sample number relative to the whole test.
+                    fault.sample += i
+                    raise
+            return bytes(result)
         payload=struct.pack("<QQQ",index,len(blobs),warm)+b"".join(blobs)
         strict_write(self.proc.stdin.fileno(),payload)
         kwargs={"stderr_fd":self.proc.stderr.fileno(),"diagnostics":GuestDiagnostic()} if self.proc.stderr else {}
@@ -418,6 +427,7 @@ def table_records(item):
         if not rows or len(rows)!=len(modes)*item["count"]:
             raise ValueError("incomplete known MTE frame table")
         return rows
+    if item.get("table")=="known-state-values.tsv": return state_value_records(item)
     if "table" not in item: return expand_modes(item)
     if item["table"]!="a7-known-values.tsv" or not item.get("reason") or not item.get("modes"):
         raise ValueError("unrecognized known value table")
@@ -434,6 +444,32 @@ def table_records(item):
             diffs=[dict(field=field,expected=expected,actual=actual)],reason=item["reason"])))
     if not rows or len(rows)!=len(item["modes"])*item["count"]:
         raise ValueError("incomplete exact known observation table")
+    return rows
+
+def state_value_records(item,lines=None):
+    """Known wrong values that may change several fields: key, modes, case, input,
+    field=expected>actual joined by ";" in record order, and the CI run they come from."""
+    if set(item)!={"table","count","reason"} or not item["reason"]: raise ValueError("unqualified known state table")
+    if lines is None: lines=(oracle.HERE/item["table"]).read_text().splitlines()
+    rows=[]; count=0; order=list(oracle.LAYOUT.offset)
+    for line in lines:
+        if line.startswith("#") or not line: continue
+        key,modes,case,input_id,changes,run=line.split("\t")
+        diffs=[]
+        for change in changes.split(";"):
+            match=re.fullmatch(r"(\w+)=([0-9a-f]+)>([0-9a-f]+)",change)
+            if (not match or match[1] not in order or match[2]==match[3] or
+                    {len(match[2]),len(match[3])}!={2*oracle.LAYOUT.offset[match[1]][1]}):
+                raise ValueError("malformed known state difference: "+change)
+            diffs.append(dict(field=match[1],expected=match[2],actual=match[3]))
+        fields=[order.index(d["field"]) for d in diffs]
+        if (not re.fullmatch(r"[0-9a-f]{8}",key) or not re.fullmatch(r"[0-9]+",case)
+                or not re.fullmatch(r"[0-9]{8,}",run) or fields!=sorted(set(fields))):
+            raise ValueError("malformed known state row: "+line[:80])
+        rows.extend(expand_modes(dict(key=key,case=int(case),input=input_id,diffs=diffs,reason=item["reason"],
+                                      modes=list(oracle.MODES) if modes=="all" else modes.split(","))))
+        count+=1
+    if not count or count!=item["count"]: raise ValueError("incomplete known state table")
     return rows
 
 def load_known():
@@ -530,8 +566,7 @@ def fp_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row,o
         row["random_wrong_inputs"]=len(extra)
         row["random_mismatches"]=[{**w,"input_bytes":blobs[w["case"]].hex(),
             "tier":paths[w["case"]]} for w in extra]
-    new_default,uncovered=severity_report.new_default_errors(limit)
-    if uncovered: row["random_default_uncovered"]=[d["case"] for d in uncovered]
+    new_default,_=severity_report.new_default_errors(limit)
     if new_default: verdict="failed"
     if novel: verdict="failed"
     if wrong: row["wrong_value_inputs"]=len(wrong)
@@ -683,6 +718,10 @@ def main():
         import traps
         caps=guest_caps.observe(a.mode,a.root,a.reference/meta["caps_elf"]) if a.mode in oracle.MODES else None
         return traps.run(a,meta,receipts,caps)
+    if meta["category"]=="sys-isolated":
+        import isolated_run
+        caps=guest_caps.observe(a.mode,a.root,a.reference/meta["caps_elf"]) if a.mode in oracle.MODES else None
+        return isolated_run.run(a,meta,receipts,caps)
     profile=a.mode in ("lite-translate-or-interpret","two-gear")
     known=load_known()
     known_sigill=sigill_protocol.read_known(oracle.HERE/"known-sigill.txt")
@@ -754,6 +793,8 @@ def main():
             try:
                 blobs=oracle.entry_seeds(entry,meta,chunk)
                 row["case_count"]=len(blobs)
+                if "added_fixed_start" in entry:
+                    row["added_fixed_start"]=entry["added_fixed_start"]
                 if worker is None:
                     t=time.monotonic()
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
@@ -851,6 +892,9 @@ def main():
                         details,_=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"],compact=True)
                         row["scalar_differences"]=details
                         row["source"]=json.loads((a.reference/"answers"/(key+".json")).read_text())["source"]
+                        # The reference still gives the architectural answer. Let the exact
+                        # per-field comparison below judge the guest bytes.
+                        problem=None
                     if problem: raise ProbeError(problem)
                 if not digitalis and hasattr(owner,"check_reference"):
                     try:owner.check_reference(entry,blobs,raw,oracle.LAYOUT,chunk["symbols"])

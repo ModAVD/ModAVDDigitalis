@@ -20,7 +20,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from coverage import cpp_text, array, extra_tables, names, TABLE
+from coverage import cpp_text, array, extra_tables, names, TABLE, verify_deferred_inventory
 
 LIBS = ("libc", "libm", "libandroid")
 WIDTH = {"int8_t": 8, "uint8_t": 8, "uint16_t": 16, "int32_t": 32,
@@ -79,6 +79,77 @@ def argument_locations(args):
         stack += 1
 
 
+def direct_rows(stock):
+    """Source candidates for the shared typed void path in the first three libs.
+
+    Restrict to the registered normal scalar signatures already in catalog().
+    Eligibility here does not assert that a real dlsym target exists or that the
+    runtime builder selected it; the test measures the generated adaptor.
+    """
+    groups = {}
+    for key, row in stock.items():
+        args = tuple(row["args"])
+        if (row["result"] != "void" or len(args) > 8
+                or any(typ != "void*" and WIDTH.get(typ) not in {32, 64} for typ in args)):
+            continue
+        lib = key.split(":")[1]
+        groups.setdefault((lib, args), []).append(row)
+    result = {}
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        group.sort(key=lambda row: row["entry"])
+        for index, row in enumerate(group):
+            peer = group[(index + 1) % len(group)]
+            key = "mock:direct:" + row["entry"].removeprefix("forward:")
+            result[key] = dict(row, entry=key, test="direct_" + row["test"], kind="direct",
+                               peer=peer["entry"], peer_expression=peer["expression"])
+    return result
+
+
+# The five ordinary mapped native-activity functions only. Exact public API
+# parameter types are independently checked against the pinned API JSON.
+ACTIVITY_ARGS = {
+    "ANativeActivity_finish": ["ANativeActivity*"],
+    "ANativeActivity_hideSoftInput": ["ANativeActivity*", "uint32_t"],
+    "ANativeActivity_setWindowFlags": ["ANativeActivity*", "uint32_t", "uint32_t"],
+    "ANativeActivity_setWindowFormat": ["ANativeActivity*", "int32_t"],
+    "ANativeActivity_showSoftInput": ["ANativeActivity*", "uint32_t"],
+}
+ACTIVITY_TYPES = {"struct ANativeActivity*": "ANativeActivity*",
+                  "unsigned int32": "uint32_t", "int32": "int32_t"}
+
+
+def activity_rows(api, overrides):
+    proxy = api / "libandroid/proxy"
+    table = array(cpp_text(api / "libandroid" / TABLE), "KnownTrampoline", "kKnownTrampolines")
+    source = (proxy / "libandroid_trampolines.cc").read_text()
+    abi = json.loads((proxy / "api_arm64.json").read_text())
+    spec = re.findall(r"^template\s*<>\s*struct GuestAbi::GuestArgumentInfo<ANativeActivity\*>"
+                      r"\s*:[^{]*\{.*?^\};", source, re.M | re.S)
+    if len(spec) != 1:
+        raise ValueError("Native-activity GuestArgumentInfo specialization changed")
+    result = {}
+    for symbol, args in ACTIVITY_ARGS.items():
+        thunk = "DoCustomTrampoline_" + symbol
+        registration = rf'\{{\s*"{symbol}"\s*,\s*{thunk}\s*,\s*reinterpret_cast<void\*>\(DoBadThunk\)\s*\}}'
+        if len(re.findall(registration, table)) != 1 or symbol in overrides.get("libandroid", set()):
+            raise ValueError(f"Native-activity registration changed: {symbol}")
+        decl = abi["types"][abi["symbols"][symbol]["type"]]
+        if (decl["kind"] != "function" or decl["has_variadic_args"] or decl["return_type"] != "void"
+                or [ACTIVITY_TYPES.get(typ) for typ in decl["params"]] != args):
+            raise ValueError(f"Native-activity API signature changed: {symbol}")
+        wrapper = re.findall(rf"^void {thunk}\([^{{}}]*\)\s*\{{.*?^\}}",
+                             source, re.M | re.S)
+        if len(wrapper) != 1:
+            raise ValueError(f"Missing/ambiguous native-activity wrapper: {symbol}")
+        key = f"forward:libandroid:{symbol}"
+        result[key] = {"entry": key, "test": "activity_" + symbol, "symbol": symbol,
+                       "args": args, "result": "void", "kind": "activity", "thunk": thunk,
+                       "source": wrapper[0], "specialization": spec[0]}
+    return result
+
+
 def catalog(api):
     bt = api.parent.parent / "binary_translation"
     _, overrides = extra_tables(bt)
@@ -100,6 +171,8 @@ def catalog(api):
                 raise ValueError(f"duplicate mock key {key}")
             found[key] = {"entry": key, "test": f"{lib}_{sym}", "expression": expression,
                           "args": params, "result": result}
+    found.update(direct_rows(found))
+    found.update(activity_rows(api, overrides))
     found.update(abi_rows())
     return found
 
@@ -222,23 +295,183 @@ def source_for(row):
     return "\n".join(body)
 
 
+def source_for_direct(row):
+    # Reuse the production typed binding and generated adaptor, but pass
+    # only an in-process fake target with ordinary scalar/pointer arguments.
+    # No real graphics, allocator, thread, or platform-service entry is called.
+    args, name = row["args"], row["test"]
+    params = ", ".join(f"{typ} a{i}" for i, typ in enumerate(args))
+    argc = len(args)
+    mask = sum(1 << i for i, typ in enumerate(args) if typ == "void*" or WIDTH[typ] == 64)
+    body = [f"void Fake_{name}({params}) {{",
+            "  ++calls;",
+            "  observed = {" + ", ".join(f"Encode(a{i})" for i in range(argc)) + "};",
+            "}", f"TEST({SUITE}, {name}) {{",
+            f"  const auto binding = {row['expression']};",
+            f"  const auto peer = {row['peer_expression']};",
+            f"  ASSERT_TRUE(binding.direct.enabled());",
+            f"  ASSERT_EQ({argc}, binding.direct.argc);",
+            f"  ASSERT_EQ({mask}, binding.direct.wide_mask);",
+            "  ASSERT_EQ(binding.func, peer.func);"]
+    for vector in (0, 1):
+        body += ["  {", "    ThreadState state{};",
+                 "    uint32_t guest_pc = 0, return_pc = 0;",
+                 "    uint64_t before[8]{};",
+                 "    for (unsigned r = 0; r < 8; ++r) state.cpu.x[r] = 0x1122334455667788ULL;",
+                 "    calls = 0; observed.clear();"]
+        expected = [f"{argc}ULL", f"{mask}ULL", "1ULL", "1ULL", "1ULL", "1ULL"]
+        for i, typ in enumerate(args):
+            literal, bits = value(typ, i, vector)
+            expected.append(bits)
+            raw = f"ToGuestAddr({literal})" if typ == "void*" else bits
+            if WIDTH.get(typ) == 32:
+                raw = f"({raw} | 0xddaabbcc00000000ULL)"
+            body.append(f"    state.cpu.x[{i}] = {raw};")
+        body += ["    for (unsigned r = 0; r < 8; ++r) before[r] = state.cpu.x[r];",
+                 "    MachineCode machine_code;",
+                 f"    GenDirectVoidTrampolineAdaptor(&machine_code, ToGuestAddr(&guest_pc),",
+                 f'      AsHostCode(Fake_{name}), "{name}", binding.direct);',
+                 "    ScopedExecRegion exec(&machine_code);",
+                 "    SetLinkRegister(state.cpu, ToGuestAddr(&return_pc));",
+                 "    TestingRunGeneratedCode(&state, exec.get(), ToGuestAddr(&return_pc));",
+                 "    bool unchanged = true;",
+                 "    for (unsigned r = 0; r < 8; ++r) unchanged &= before[r] == state.cpu.x[r];",
+                 "    std::vector<uint64_t> actual{binding.direct.argc, binding.direct.wide_mask,",
+                 "      static_cast<uint64_t>(binding.func == peer.func), calls,",
+                 "      static_cast<uint64_t>(state.cpu.insn_addr == ToGuestAddr(&return_pc)),",
+                 "      static_cast<uint64_t>(unchanged)};",
+                 "    actual.insert(actual.end(), observed.begin(), observed.end());",
+                 "    const std::vector<uint64_t> expected{" + ", ".join(expected) + "};",
+                 rf'    std::printf("C_FORWARD\t{row["entry"]}\t{vector}\t%s\t%s\n", Hex(expected).c_str(), Hex(actual).c_str());',
+                 "    EXPECT_EQ(expected, actual);", "  }"]
+    body += ["}", ""]
+    return "\n".join(body)
+
+
+def source_for_activity(row):
+    # Compile the actual selected source function, not a reconstruction:
+    # its original HostCode parameter is ignored and the call resolves to the
+    # fixture's exact-type ordinary host target in the same private namespace.
+    args, symbol = row["args"], row["symbol"]
+    params = ", ".join(f"{typ} a{i}" for i, typ in enumerate(args))
+    body = [f"void {symbol}({params}) {{", "  ++calls;",
+            "  observed = {" + ", ".join(f"Encode(a{i})" for i in range(len(args))) + "};",
+            "}", row["source"], f"TEST({SUITE}, {row['test']}) {{"]
+    for vector in (0, 1):
+        body += ["  {", "    ProcessState state{};",
+                 "    Guest_ANativeActivity guest{};",
+                 f"    auto* host = reinterpret_cast<ANativeActivity*>(&slots[{10 + vector}]);",
+                 "    guest.host_native_activity = host;",
+                 f"    guest.instance = ToGuestAddr(&slots[{20 + vector}]);",
+                 "    state.cpu.x[0] = ToGuestAddr(&guest);",
+                 "    calls = 0; observed.clear();"]
+        expected = ["1ULL", "Encode(host)"]
+        for i, typ in enumerate(args[1:], 1):
+            _, bits = value(typ, i, vector)
+            expected.append(bits)
+            body.append(f"    state.cpu.x[{i}] = {bits} | 0xddaabbcc00000000ULL;")
+        body += [f"    {row['thunk']}(nullptr, &state);",
+                 "    std::vector<uint64_t> actual{calls};",
+                 "    actual.insert(actual.end(), observed.begin(), observed.end());",
+                 "    const std::vector<uint64_t> expected{" + ", ".join(expected) + "};",
+                 rf'    std::printf("C_FORWARD\t{row["entry"]}\t{vector}\t%s\t%s\n", Hex(expected).c_str(), Hex(actual).c_str());',
+                 "    EXPECT_EQ(expected, actual);", "  }"]
+    body += ["}", ""]
+    return "\n".join(body)
+
+
+def activity_source(rows):
+    if not rows:
+        raise ValueError("No active native-activity fixtures")
+    specs = {row["specialization"] for row in rows}
+    if len(specs) != 1:
+        raise ValueError("Conflicting native-activity specializations")
+    return ('#include "berberis/guest_abi/function_wrappers.h"\n'
+            '#include "berberis/guest_abi/guest_params.h"\n'
+            '#include "berberis/native_activity/native_activity.h"\n'
+            'namespace berberis {\n' + next(iter(specs)) + '\n}\n'
+            + HEADER.replace("int vector_id;\n", "")
+            + "\n".join(source_for_activity(row) for row in rows)
+            + "\n}  // namespace\n}  // namespace berberis\n")
+
+
+DIRECT_HEADER = r'''
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+#include "berberis/assembler/machine_code.h"
+#include "berberis/code_gen_lib/gen_adaptor.h"
+#include "berberis/guest_abi/guest_arguments.h"
+#include "berberis/test_utils/scoped_exec_region.h"
+#include "berberis/test_utils/testing_run_generated_code.h"
+'''
+
+
+def verify_inventory(found, declared=None, deferred_path=None):
+    if declared is None:
+        declared = selected()
+    if deferred_path is None:
+        deferred_path = HERE / "deferred.tsv"
+    return verify_deferred_inventory(found, declared, deferred_path)
+
+
+def add_direct_test_source(text):
+    # The pinned 0052 patch adds an arm64-specific test module beside the
+    # upstream combined ARM/ARM64 module, both with the same source line.
+    # Only the actual berberis_arm64_host_tests dependency may be changed.
+    module = '    name: "libberberis_code_gen_lib_arm64_unit_tests",'
+    if text.count(module) != 1:
+        raise ValueError("Generated-code ARM64 host test module changed")
+    before, tail = text.split(module)
+    body, end, rest = tail.partition("\n}\n")
+    anchor = '    srcs: ["code_gen_lib_test.cc"],'
+    if not end or body.count(anchor) != 1:
+        raise ValueError("Generated-code ARM64 host test library structure changed")
+    body = body.replace(anchor, '    srcs: ["code_gen_lib_test.cc", "digitalis_ci_direct_forward_test.cc"],')
+    return before + module + body + end + rest
+
+
 def prepare(top, out):
     api = top / "frameworks/libs/native_bridge_support/android_api"
     found = catalog(api)
     declared = selected()
-    # Do not silently drop a signature or newly introduce an unreviewed row.
-    if declared != found.keys():
-        raise ValueError(f"Mock catalog changed; added={sorted(found.keys()-declared)} missing={sorted(declared-found.keys())}")
+    deferred = verify_inventory(found, declared)
+    print(f"Mock catalog: {len(declared)} selected, {len(deferred)} deferred")
     rows = [found[key] for key in sorted(declared)]
     defs = top / "frameworks/libs/binary_translation/guest_abi/arm64"
     file = defs / "digitalis_ci_forward_mock_test.cc"
-    file.write_text(HEADER + "\n".join(source_for(row) for row in rows) + "\n}  // namespace\n}  // namespace berberis\n")
+    file.write_text(HEADER + "\n".join(source_for(row) for row in rows
+                                        if row.get("kind") is None)
+                    + "\n}  // namespace\n}  // namespace berberis\n")
     bp = defs / "Android.bp"
     text = bp.read_text()
     anchor = '        "trampoline_func_generator_test_arm64.cc",'
     if text.count(anchor) != 1:
         raise ValueError("Host test library structure changed")
-    bp.write_text(text.replace(anchor, anchor + '\n        "digitalis_ci_forward_mock_test.cc",'))
+    text = text.replace(anchor, anchor + '\n        "digitalis_ci_forward_mock_test.cc",')
+    activities = [row for row in rows if row.get("kind") == "activity"]
+    if activities:
+        (defs / "digitalis_ci_activity_forward_test.cc").write_text(activity_source(activities))
+        anchor = '        "digitalis_ci_forward_mock_test.cc",'
+        text = text.replace(anchor, anchor + '\n        "digitalis_ci_activity_forward_test.cc",')
+        # Add only to the existing host unit-test module, not the component.
+        module = '    name: "libberberis_guest_abi_arm64_unit_tests",'
+        if text.count(module) != 1:
+            raise ValueError("Native-activity host test module changed")
+        before, tail = text.split(module)
+        anchor = '        "berberis_test_utils_headers",'
+        if tail.count(anchor) != 1:
+            raise ValueError("Native-activity host test header list changed")
+        tail = tail.replace(anchor, anchor + '\n        "libberberis_native_activity_headers",\n        "jni_headers",')
+        text = before + module + tail
+    bp.write_text(text)
+    # The emitter and existing generated-code runner live in a different
+    # host-test library. Keep both generated fixtures out of shipping targets.
+    defs = top / "frameworks/libs/binary_translation/cpu_emulation/code_gen_lib"
+    file = defs / "digitalis_ci_direct_forward_test.cc"
+    file.write_text(DIRECT_HEADER + HEADER.replace("int vector_id;\n", "") + "\n".join(source_for_direct(row) for row in rows
+                                                        if row.get("kind") == "direct")
+                    + "\n}  // namespace\n}  // namespace berberis\n#endif\n")
+    bp = defs / "Android.bp"
+    bp.write_text(add_direct_test_source(bp.read_text()))
     out.write_text(json.dumps(rows, indent=2) + "\n")
 
 
@@ -256,7 +489,7 @@ def parse_case(raw, row):
         seen.add(cols[2])
         expected.append([int(x, 16) for x in cols[3].rstrip(",").split(",")])
         actual.append([int(x, 16) for x in cols[4].rstrip(",").split(",")])
-    count = 1 + len(row["args"]) + (row["result"] != "void")
+    count = (6 if row.get("kind") == "direct" else 1 + (row["result"] != "void")) + len(row["args"])
     if seen != {"0", "1"} or any(len(x) != count for x in expected + actual):
         raise ValueError("Missing or incomplete measured mock values")
     return expected, actual

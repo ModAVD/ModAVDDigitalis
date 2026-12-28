@@ -213,8 +213,8 @@ assert verdict(vector,frecpe,(lane(0,0x3bfc),lane(0,0x3c00)),(0,1<<64))==(1,0)  
 # Another NaN payload beside a known error is not a new numerical error.
 assert verdict(vector,frecpe,(lane(0,0x3bfc),lane(0,0x3c00)),
                (lane(1,0x7e00)|lane(2,0x37fc),lane(1,0x7e01)|lane(2,0x3800)))==(0,0)
-# Few default fixed inputs: a kind known under another FPCR is counted, a new one is red.
-assert verdict(vector,frecpe,(lane(0,0x3bfc),lane(0,0x3c00),1<<22),(lane(3,0x37fc),lane(3,0x3800)))==(0,1)
+# Scalar and vector share the strict default-only gate: an error at another FPCR does not excuse a new default error.
+assert verdict(vector,frecpe,(lane(0,0x3bfc),lane(0,0x3c00),1<<22),(lane(3,0x37fc),lane(3,0x3800)))==(1,0)
 assert verdict(vector,frecpe,(lane(0,0x3bfc),lane(0,0x3c00),1<<22),(lane(3,0x7e00),lane(3,0x3800)))==(1,0)
 # FP16 storage conversion does not imply support for FP16 arithmetic.
 assert guest_caps.required({"word":"1e23c020","asm":"fcvt h0, s1"})==["fp"]

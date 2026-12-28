@@ -27,17 +27,40 @@ FORK_ROW = " 2513   432 zygote64                    zygote64\n"
 FORK_LOG = "12-28 01:32:00.237   432   432 D Zygote  : Forked child process 2513\n"
 
 
+EXTRA_SYSTEM_ROW = " 3034     1 system_server               system_server\n"
+SECOND_MAIN_SYSTEM_ROW = " 3034   432 system_server               system_server\n"
+
+
+def fake_stat(pid, parent, ticks="12345"):
+    # proc/stat fields 3 (state), 4 (PPID), 5..21, 22 (starttime).
+    return f"{pid} (system_server) " + " ".join(["S", parent] + ["0"]*17 + [ticks]) + "\n"
+
+
 class FakeGuard(PlatformGuard):
     """Answer the guard's read-only adb queries from fixed text."""
     def __init__(self, directory):
-        super().__init__("emulator-5560", directory)
+        super().__init__("emulator-5560", directory, pause=self.advance)
         self.table, self.zygote_log = PROCESS_TABLE, ""
+        self.ticks, self.elapsed = "12345", 0
+        self.recheck_actions = []
+
+    def advance(self, seconds):
+        if seconds != 1:
+            raise AssertionError(f"Unexpected recheck delay {seconds}")
+        self.elapsed += seconds
+        if self.recheck_actions:
+            self.table, self.ticks = self.recheck_actions.pop(0)
 
     def adb(self, *args):
-        if args[:2] == ("shell", "cat"):
+        if args == ("shell", "cat", "/proc/sys/kernel/random/boot_id"):
             return "11111111-2222-3333-4444-555555555550\n"
+        if args[:2] == ("shell", "cat") and args[2].startswith("/proc/") and args[2].endswith("/stat"):
+            pid = args[2].split("/")[2]
+            row = next(line.split() for line in self.table.splitlines()[1:] if line.split()[0] == pid)
+            return fake_stat(pid, row[1], self.ticks)
         if args[:2] == ("shell", "date"):
-            return "2026-01-01T00:00:00Z\n"
+            return f"2026-01-01T00:00:{self.elapsed:02d}Z\n"
+
         if args[:2] == ("shell", "ps"):
             return self.table
         if args[:3] == ("logcat", "-b", "all"):
@@ -60,7 +83,8 @@ def good_health(path, prior=False):
     (path / "emulator.log").write_text(original)
     def segment(index):
         identity = {"boot_id": f"11111111-2222-3333-4444-55555555555{index}",
-                    "pids": {"surfaceflinger": "494", "system_server": "645", "zygote64": "430"}}
+                    "pids": {"surfaceflinger": "494", "system_server": "645", "zygote64": "430"},
+                    "system_server_start_ticks": "12345"}
         clock = ["2026-01-01T00:00:00Z", identity["boot_id"]]
         for phase in ("start", "end"):
             (path / f"platform-boot-{index}-crash-{phase}.txt").write_text("")
@@ -74,11 +98,14 @@ def good_health(path, prior=False):
                 "645 430 system_server system_server\n")
             (path / f"platform-boot-{index}-zygote-log-{phase}.txt").write_text("")
             (path / f"platform-boot-{index}-clock-{phase}.txt").write_text("\n".join(clock) + "\n")
+            (path / f"platform-boot-{index}-system-server-stat-{phase}.txt").write_text(fake_stat("645", "430"))
         return {"start": identity, "end": json.loads(json.dumps(identity)),
                 "errors": [], "status": "passed", "system_server_counts": {"start": "1", "end": "1"},
                 "guest_extensions": {"start": sorted(EXTENSIONS), "end": sorted(EXTENSIONS)},
-                "process_evidence": {phase: {"children": [], "clock": clock}
-                                     for phase in ("start", "end")}}
+                "process_evidence": {phase: {"samples": [{"identity": json.loads(json.dumps(identity)),
+                                    "children": [], "extra_system_servers": [], "clock": clock}]}
+                                    for phase in ("start", "end")},
+                "transient_system_servers": []}
     prior_boots = [segment(0)] if prior else []
     return {"requested": REQUESTED, "feature_lines": feature_lines(original),
             "prior_boots": prior_boots, **segment(len(prior_boots))}
@@ -140,12 +167,165 @@ class CoveragePolicy(unittest.TestCase):
             with self.assertRaises(ValueError):
                 returned_rows(malformed, "fixture")
 
+    def test_returned_forward_and_resolve_partitions(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import verify_inventory as verify_mock
+        from upstream.resolve import verify_inventory as verify_resolve
+        # These are artificial names and a fixture CI URL, not real deferrals.
+        url = "https://github.com/ModAVD/ModAVDDigitalis/actions/runs/123/job/456"
+        for prefix, directory, filename, verify in (
+                ("forward:libc:", "mock", "deferred.tsv", verify_mock),
+                ("resolve:libc:", "upstream", "resolve-deferred.tsv", verify_resolve)):
+            keep, returned = prefix + "keep", prefix + "returned"
+            event = f"{returned}\tprior fixture did not measure\t{url}\n"
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / directory).mkdir()
+                path = root / directory / filename
+                journal = root / "returned.tsv"
+                checked = root / "checked.txt"
+                pending = root / "not-yet-tested.txt"
+                inventory = root / "inventory.txt"
+                inventory.write_text(f"{keep}\n{returned}\n")
+                advertised = inventory if prefix.startswith("resolve:") else {keep, returned}
+                def run(active):
+                    return verify(advertised, active, path)
+                journal.write_text(event)
+                checked.write_text(f"{keep}\n")
+                pending.write_text(f"{returned}\n")
+                path.write_text(event)
+                self.assertEqual(run({keep}), {returned})
+                for contents, error in (
+                        ("", "source catalog changed"),
+                        (event.replace("prior fixture did not measure", ""), "invalid return-to-pending"),
+                        (event.replace("prior fixture did not measure", "different reason"), "missing exact"),
+                        (event + event, "repeated evidence"),
+                        (event + event.replace("/123/", "/124/"), "duplicate deferral")):
+                    path.write_text(contents)
+                    with self.assertRaisesRegex(ValueError, error):
+                        run({keep})
+                path.write_text(event)
+                journal.write_text("")
+                with self.assertRaisesRegex(ValueError, "missing exact"):
+                    run({keep})
+                journal.write_text(event)
+                with self.assertRaisesRegex(ValueError, "pending only"):
+                    run({keep, returned})
+                pending.write_text("")
+                with self.assertRaisesRegex(ValueError, "pending only"):
+                    run({keep})
+                pending.write_text(f"{returned}\n")
+                checked.write_text(f"{keep}\n{returned}\n")
+                with self.assertRaisesRegex(ValueError, "pending only"):
+                    run({keep})
+                # A rechecked item goes back into the active list, but the
+                # append-only history of the old deferral is not erased.
+                pending.write_text("")
+                path.write_text("")
+                self.assertEqual(run({keep, returned}), set())
+                self.assertEqual(journal.read_text(), event)
+
+    def test_direct_candidates_require_same_library_shared_void_integer_signature(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import direct_rows, source_for_direct, parse_case
+        stock = {}
+        def add(lib, name, args, result="void"):
+            key = f"forward:{lib}:{name}"
+            stock[key] = {"entry": key, "test": f"{lib}_{name}", "args": args,
+                          "result": result,
+                          "expression": f"GetTrampolineFunc<auto({', '.join(args)}) -> {result}>()"}
+        for name in ("One", "Two"):
+            add("libc", name, ["int32_t", "void*"])
+            add("libandroid", name, ["float"])
+            add("libandroid", name + "Return", ["int32_t"], "int32_t")
+            add("libandroid", name + "Wide", ["uint32_t"]*9)
+        add("libm", "Only", ["int32_t", "void*"])
+        direct = direct_rows(stock)
+        one, two = "mock:direct:libc:One", "mock:direct:libc:Two"
+        self.assertEqual(set(direct), {one, two})
+        self.assertEqual(direct[one]["peer"], "forward:libc:Two")
+        source = source_for_direct(direct[one])
+        self.assertIn("GenDirectVoidTrampolineAdaptor", source)
+        self.assertIn("TestingRunGeneratedCode", source)
+        self.assertIn("binding.direct.wide_mask", source)
+        self.assertIn("ASSERT_EQ(2, binding.direct.wide_mask)", source)
+        self.assertIn("observed = {Encode(a0), Encode(a1)}", source)
+        v0 = "2,2,1,1,1,1,0,0,"
+        v1 = "2,2,1,1,1,1,fffffff3,123,"
+        wrong = "2,2,1,1,1,1,fffffff3,124,"
+        raw = f"C_FORWARD\t{one}\t0\t{v0}\t{v0}\nC_FORWARD\t{one}\t1\t{v1}\t{wrong}\n"
+        exp, actual = parse_case(raw, direct[one])
+        self.assertNotEqual(exp, actual)
+        self.assertEqual(exp[-1][-1], 0x123)
+        with self.assertRaises(ValueError):
+            parse_case(raw.replace(v1, v1[:-4]), direct[one])
+
+    def test_direct_test_source_changes_only_arm64_dependency(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import add_direct_test_source
+        arm64 = ('cc_test_library {\n    name: "libberberis_code_gen_lib_arm64_unit_tests",\n'
+                 '    srcs: ["code_gen_lib_test.cc"],\n}\n')
+        other = arm64.replace("arm64_unit_tests", "arm_or_arm64_unit_tests")
+        original = other + arm64 + other
+        changed = add_direct_test_source(original)
+        self.assertEqual(changed.count("digitalis_ci_direct_forward_test.cc"), 1)
+        self.assertEqual(changed, other + arm64.replace(
+            '"code_gen_lib_test.cc"', '"code_gen_lib_test.cc", "digitalis_ci_direct_forward_test.cc"') + other)
+        with self.assertRaises(ValueError):
+            add_direct_test_source(other)
+
+    def test_activity_fixture_uses_selected_source_and_exact_public_signature(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import ACTIVITY_ARGS, ACTIVITY_TYPES, activity_rows, activity_source
+        with tempfile.TemporaryDirectory() as temp:
+            api = Path(temp)
+            proxy = api / "libandroid/proxy"
+            proxy.mkdir(parents=True)
+            rows = []
+            source = ["template <>\nstruct GuestAbi::GuestArgumentInfo<ANativeActivity*> : "
+                      "GuestAbi::GuestArgumentInfo<void*> {\n"
+                      "  using GuestType = berberis::Guest_ANativeActivity*;\n"
+                      "  using HostType = ANativeActivity*;\n};\n"]
+            metadata = {"symbols": {}, "types": {}}
+            reverse = {value: key for key, value in ACTIVITY_TYPES.items()}
+            for symbol, args in ACTIVITY_ARGS.items():
+                thunk = "DoCustomTrampoline_" + symbol
+                rows.append(f'{{"{symbol}", {thunk}, reinterpret_cast<void*>(DoBadThunk)}},')
+                source.append(f"void {thunk}(HostCode /* callee */, ProcessState* state) {{\n"
+                              "  // Exact fixture marker (actual hosted test uses the source tree).\n"
+                              "}\n")
+                typename = "func " + symbol
+                metadata["symbols"][symbol] = {"type": typename}
+                metadata["types"][typename] = {"kind": "function", "return_type": "void",
+                    "params": [reverse[arg] for arg in args], "has_variadic_args": False}
+            table = proxy / "trampolines_arm64_to_x86_64-inl.h"
+            table.write_text("KnownTrampoline kKnownTrampolines[] = {\n" + "\n".join(rows) + "\n};\n")
+            (proxy / "libandroid_trampolines.cc").write_text("\n".join(source))
+            api_json = proxy / "api_arm64.json"
+            api_json.write_text(json.dumps(metadata))
+            found = activity_rows(api, {})
+            self.assertEqual(len(found), 5)
+            compiled = activity_source(list(found.values()))
+            self.assertIn("Guest_ANativeActivity guest{}", compiled)
+            self.assertIn("guest.host_native_activity = host;", compiled)
+            for row in found.values():
+                self.assertIn(row["source"], compiled)
+                self.assertIn(row["thunk"] + "(nullptr, &state)", compiled)
+            self.assertIn("void ANativeActivity_setWindowFormat(ANativeActivity* a0, int32_t a1)", compiled)
+            with self.assertRaisesRegex(ValueError, "registration changed"):
+                activity_rows(api, {"libandroid": {"ANativeActivity_finish"}})
+            metadata["types"]["func ANativeActivity_setWindowFormat"]["params"][-1] = "unsigned int32"
+            api_json.write_text(json.dumps(metadata))
+            with self.assertRaisesRegex(ValueError, "signature changed"):
+                activity_rows(api, {})
+
     def test_method_counts_are_disjoint_and_actual_only(self):
         done = {"resolve:libc:memcpy", "forward:libc:memcpy", "app:upstream-jni-tests",
                 "upstream-case:ndk:Cpp.Exception", "jni:int", "bridge:zygote-pr-hash",
-                "boot:android17-x86_64", "program:arm64-numeric", "var:libc:environ"}
+                "boot:android17-x86_64", "program:arm64-numeric", "var:libc:environ",
+                "mock:direct:libc:freeaddrinfo", "forward:libandroid:ANativeActivity_finish"}
         counts = measured_counts(done)
-        self.assertEqual(counts, {"resolver-only": 1, "mock-abi": 1, "upstream": 2,
+        self.assertEqual(counts, {"resolver-only": 1, "mock-abi": 1, "direct-adaptor": 1, "custom-activity": 1, "upstream": 2,
                                   "app-scenarios": 2, "boot-program": 2, "other": 1})
         self.assertEqual(sum(counts.values()), len(done))
 
@@ -260,10 +440,11 @@ class CoveragePolicy(unittest.TestCase):
             self.assertTrue(any("guest DMA" in e for e in health_errors(health, path)))
 
     def test_only_the_expected_main_processes(self):
-        self.assertEqual(process_identity(PROCESS_TABLE, ""), (MAIN_PIDS, []))
+        self.assertEqual(process_identity(PROCESS_TABLE, ""), (MAIN_PIDS, [], []))
 
     def test_forked_child_with_parent_and_log_record_is_accepted(self):
-        pids, children = process_identity(PROCESS_TABLE + FORK_ROW, FORK_LOG)
+        pids, children, extra = process_identity(PROCESS_TABLE + FORK_ROW, FORK_LOG)
+        self.assertEqual(extra, [])
         self.assertEqual(pids, MAIN_PIDS)
         self.assertEqual([(row["pid"], row["ppid"]) for row in children], [("2513", "432")])
         self.assertEqual(children[0]["fork_log"] + "\n", FORK_LOG)
@@ -315,15 +496,115 @@ class CoveragePolicy(unittest.TestCase):
                     self.assertTrue(any(failure in e for e in guard.report["errors"]))
                     self.assertTrue(errors)
 
+    def test_transient_system_server_must_disappear_with_same_primary_starttime(self):
+        changed_pid = PROCESS_TABLE.replace("  651   432 system_server", "  652   432 system_server")
+        for name, first, ticks, rechecks, wanted, pauses in (
+                ("one transient extra", PROCESS_TABLE + EXTRA_SYSTEM_ROW, "12345",
+                 [(PROCESS_TABLE, "12345")], None, 1),
+                ("persistent extra", PROCESS_TABLE + EXTRA_SYSTEM_ROW, "12345",
+                 [], "did not disappear", 3),
+                ("two zygote-owned mains", PROCESS_TABLE + SECOND_MAIN_SYSTEM_ROW, "12345",
+                 [(PROCESS_TABLE, "12345")], "ambiguous zygote-owned", 0),
+                ("main replaced before end", changed_pid, "12345",
+                 [], "PID/boot changed", 0),
+                ("main replaced during recheck", PROCESS_TABLE + EXTRA_SYSTEM_ROW, "12345",
+                 [(changed_pid, "12345")], "PID/boot changed", 1),
+                ("same PID reused before end", PROCESS_TABLE, "54321",
+                 [], "starttime changed", 0),
+                ("same PID reused during recheck", PROCESS_TABLE + EXTRA_SYSTEM_ROW, "12345",
+                 [(PROCESS_TABLE, "54321")], "starttime changed", 1),
+                ("unknown zygote even with extra system_server", PROCESS_TABLE + EXTRA_SYSTEM_ROW
+                 + FORK_ROW, "12345", [(PROCESS_TABLE, "12345")], "Unknown extra zygote", 0)):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp)
+                good_health(path)
+                guard = FakeGuard(path)
+                guard.report["start"] = guard.snapshot("start")
+                self.assertEqual(guard.capture("start"), [])
+                guard.table, guard.ticks = first, ticks
+                guard.recheck_actions = list(rechecks)
+                guard.finish()
+                errors = health_errors(guard.report, path)
+                self.assertEqual(guard.elapsed, pauses)
+                self.assertIn(first.strip(), (path / "platform-boot-0-processes-end.txt").read_text())
+                if wanted is None:
+                    self.assertEqual((guard.report["status"], errors), ("passed", []))
+                    samples = guard.report["process_evidence"]["end"]["samples"]
+                    self.assertEqual(len(samples), 2)
+                    self.assertEqual(samples[0]["extra_system_servers"][0]["pid"], "3034")
+                    self.assertEqual(samples[-1]["extra_system_servers"], [])
+                    self.assertEqual(samples[0]["identity"], samples[-1]["identity"])
+                    # Replaying the actual first and last raw snapshots, rather
+                    # than trusting a clean last claimed value, is mandatory.
+                    raw = path / "platform-boot-0-processes-end-recheck-1.txt"
+                    raw.write_text(raw.read_text() + EXTRA_SYSTEM_ROW)
+                    self.assertTrue(health_errors(guard.report, path))
+                    raw.write_text(PROCESS_TABLE)
+                    stat = path / "platform-boot-0-system-server-stat-end-recheck-1.txt"
+                    stat.write_text(fake_stat("651", "432", "54321"))
+                    self.assertTrue(health_errors(guard.report, path))
+                    stat.write_text(fake_stat("651", "432"))
+                    clock = path / "platform-boot-0-clock-end-recheck-1.txt"
+                    clock.write_text((path / "platform-boot-0-clock-end.txt").read_text())
+                    samples[1]["clock"] = list(samples[0]["clock"])
+                    self.assertTrue(any("at least one second apart" in e for e in
+                                        health_errors(guard.report, path)))
+                else:
+                    self.assertEqual(guard.report["status"], "environment-failed")
+                    self.assertTrue(any(wanted in e for e in guard.report["errors"]))
+                    self.assertTrue(errors)
+                    # A second finally/finish must not turn a red snapshot
+                    # into success or overwrite its original raw evidence.
+                    before = (path / "platform-boot-0-processes-end.txt").read_text()
+                    guard.table, guard.ticks = PROCESS_TABLE, "12345"
+                    guard.finish()
+                    self.assertEqual((path / "platform-boot-0-processes-end.txt").read_text(), before)
+                    self.assertEqual(guard.report["status"], "environment-failed")
+
+    def test_transient_system_server_between_endpoints_has_raw_journal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            good_health(path)
+            guard = FakeGuard(path)
+            guard.report["start"] = guard.snapshot("start")
+            self.assertEqual(guard.capture("start"), [])
+            guard.table = PROCESS_TABLE + EXTRA_SYSTEM_ROW
+            guard.recheck_actions = [(PROCESS_TABLE, "12345")]
+            self.assertEqual(guard.snapshot(), guard.report["start"])
+            guard.finish()
+            self.assertEqual((guard.report["status"], health_errors(guard.report, path)), ("passed", []))
+            self.assertEqual(len(guard.report["transient_system_servers"]), 1)
+            raw = path / "platform-boot-0-processes-observation-0.txt"
+            self.assertIn(EXTRA_SYSTEM_ROW, raw.read_text())
+            self.assertIn("3034", raw.read_text())
+            guard.report["transient_system_servers"] = []
+            self.assertTrue(any("observation files differ" in e for e in health_errors(guard.report, path)))
+
+    def test_persistent_extra_during_case_cannot_be_hidden_by_clean_endpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            good_health(path)
+            guard = FakeGuard(path)
+            guard.report["start"] = guard.snapshot("start")
+            self.assertEqual(guard.capture("start"), [])
+            guard.table = PROCESS_TABLE + EXTRA_SYSTEM_ROW
+            with self.assertRaisesRegex(ProcessIdentityError, "did not disappear"):
+                guard.snapshot()
+            self.assertEqual(guard.elapsed, 3)
+            guard.table = PROCESS_TABLE
+            guard.finish()
+            self.assertEqual(guard.report["status"], "environment-failed")
+            self.assertTrue(health_errors(guard.report, path))
+
     def test_receipt_must_match_raw_process_evidence(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
             health = good_health(path)
             raw = path / "platform-boot-0-processes-end.txt"
             raw.write_text(raw.read_text().replace("430", "431"))
-            self.assertTrue(any("differs from receipt" in e for e in health_errors(health, path)))
+            self.assertTrue(any("parent/starttime" in e for e in health_errors(health, path)))
             raw.unlink()
-            self.assertTrue(any("missing raw process" in e for e in health_errors(health, path)))
+            self.assertTrue(any("Missing raw process" in e for e in health_errors(health, path)))
     def test_prior_platform_crash_cannot_be_hidden_by_new_boot(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
