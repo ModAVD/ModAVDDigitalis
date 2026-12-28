@@ -17,7 +17,7 @@ import time
 
 SUITE = "GuestSignalLock"
 TEST_BIN = "berberis_arm64_host_tests"
-LIMIT = 20.0
+LIMIT = 30.0
 TRACE_AT = 15.0
 # Patch 0040 intentionally checks progress every 3 s for 10 rounds in this test.
 # Enforce its existing progress assertions, not a harness timeout before round 7.
@@ -79,12 +79,12 @@ def capture(pid, group, output, budget):
             stream.write(f"Thread state unavailable: {error}\n".encode())
         if pid not in owned_pids(group):
             return
-        command = ["sudo", "-n", "gdb", "-nx", "-batch",
+        command = ["sudo", "-n", "timeout", "-k", "1", str(budget), "gdb", "-nx", "-batch",
                    "-iex", "set auto-load off", "-ex", "set debuginfod enabled off",
                    "-ex", "thread apply all bt", "-ex", "detach", "-p", str(pid)]
         try:
             result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT,
-                                    timeout=budget, check=False)
+                                    timeout=budget + 2, check=False)
             stream.write(f"\ngdb exit={result.returncode}\n".encode())
         except (OSError, subprocess.TimeoutExpired) as error:
             stream.write(f"\ngdb failed or timed out: {error}\n".encode())
@@ -140,7 +140,7 @@ def run_case(binary, env, name, prefix):
                     break
                 if elapsed >= trace_at and not traced:
                     traced = True
-                    trace = capture_group(proc.pid, prefix, limit - trace_at - 2)
+                    trace = capture_group(proc.pid, prefix, max(1.0, limit - trace_at - 4))
                 time.sleep(0.05)
         finally:
             # Kill only the new group belonging to this specific test invocation.
