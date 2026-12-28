@@ -1,5 +1,5 @@
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 8252ecb..a0942ea 100644
+index 4dc70e8..751fbc9 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 @@ -7176,6 +7176,14 @@ void HeavyOptimizerFrontend::AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args) {
@@ -18,10 +18,10 @@ index 8252ecb..a0942ea 100644
                                    : std::get<0>(Gen<x86_64::MovqRegImm>(int64_t{0}));
      switch (esize) {
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index a1bfefb..7c4df1e 100644
+index e2bb9b3..9646b7c 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-@@ -11082,6 +11082,27 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CmgtVec8H) {
+@@ -11157,6 +11157,27 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CmgtVec8H) {
  }
  
  // INS (general): insert a GP register into one vector lane, preserving the rest.
@@ -49,7 +49,7 @@ index a1bfefb..7c4df1e 100644
  TEST_F(Arm64HeavyOptimizerFrontendTest, InsGenS) {
    static const uint32_t code[] = {0x4E141C20u};  // mov v0.s[2], w1
    SetV128(&state_, 0, 0x2222222211111111ULL, 0x4444444433333333ULL);  // [11,22,33,44]
-@@ -19567,6 +19588,16 @@ constexpr uint32_t IndexedLongH(uint32_t op, bool q, uint32_t lane, uint32_t rd,
+@@ -19676,6 +19697,16 @@ constexpr uint32_t IndexedLongH(uint32_t op, bool q, uint32_t lane, uint32_t rd,
           (rm << 16) | (1u << 5) | rd;
  }
  

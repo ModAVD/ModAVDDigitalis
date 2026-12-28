@@ -281,6 +281,16 @@ def prepare(work, group, mode):
     # neither identity is compared across unrelated machines.
     oracle["values"]["parent-pid"] = os.getpid()
     oracle["sets"] = {"allowed-cpus": sorted(os.sched_getaffinity(0))}
+    oracle["values"]["uid"] = os.getuid()
+    if group == "allowed-cpu":
+        candidates = [cpu for cpu in oracle["sets"]["allowed-cpus"] if cpu != 0]
+        if not candidates:
+            raise ValueError("getcpu fixture requires an allowed nonzero CPU")
+        oracle["values"]["pinned-cpu"] = candidates[-1]
+    if group in ("signal-context", "signal-nested", "signal-actions"):
+        oracle["host-pid-fixture"] = True
+    if group == "signal-interrupt":
+        oracle["blocked-read-interrupt"] = True
     if group == "exec-host-fixture":
         target = work / "exec-target"
         # Replacement shell receives the actual guest argv and environment.
@@ -296,11 +306,69 @@ def prepare(work, group, mode):
         target.chmod(0o700)
     return oracle, lock
 
-def symbol_address(probe):
+def probe_symbols(probe):
+    wanted = {"svc_site", "b3_context_after", "b3_ill_site", "b3_ill_after",
+              "b3_alt_stack", "b3_context_handler", "b3_legacy_handler"}
+    symbols = {}
     for line in subprocess.check_output(["readelf", "-sW", probe], text=True).splitlines():
-        if line.split()[-1:] == ["svc_site"]:
-            return int(line.split()[1], 16)
-    raise ValueError("Missing svc_site symbol")
+        parts = line.split()
+        if parts and parts[-1] in wanted:
+            symbols[parts[-1]] = int(parts[1], 16)
+    if symbols.keys() != wanted:
+        raise ValueError(f"Missing probe ELF symbols: {sorted(wanted-symbols.keys())}")
+    values = {"symbol:" + name: address for name, address in symbols.items()}
+    values["altstack-last"] = symbols["b3_alt_stack"] + 65535
+    return symbols["svc_site"], values
+
+
+def deliver_blocked_read_signal(proc, work, oracle):
+    """Hosted-only fixture: signal our own child after a real blocked read.
+
+    The guest publishes the local pipe descriptor, not a process ID. Read
+    /proc for our Popen PID and require the actual host syscall, matching fd
+    and sleeping state. Only then deliver an ordinary SIGUSR1 to that PID.
+    """
+    deadline = time.monotonic() + 10
+    ready = work / "interrupt-ready"
+    last = None
+    read_nr = 63 if os.uname().machine == "aarch64" else 0
+    while time.monotonic() < deadline and proc.poll() is None:
+        try:
+            if ready.stat().st_size != 8:
+                time.sleep(0.005)
+                continue
+            fd, = struct.unpack("<q", ready.read_bytes())
+            task = Path(f"/proc/{proc.pid}/task/{proc.pid}")
+            syscall = (task / "syscall").read_text().split()
+            status = (task / "status").read_text().splitlines()
+            state = next(line for line in status if line.startswith("State:"))
+            wchan = (task / "wchan").read_text().strip()
+            last = {"syscall": syscall, "state": state, "wchan": wchan, "fd": fd,
+                    "pid": proc.pid, "read_nr": read_nr}
+            if (len(syscall) >= 2 and syscall[0].isdigit() and
+                    int(syscall[0]) == read_nr and int(syscall[1], 0) == fd and
+                    state.split()[1] == "S"):
+                oracle["interrupt-proof"] = last
+                os.kill(proc.pid, signal.SIGUSR1)
+                print("Independent blocked-read signal proof: " + json.dumps(last), flush=True)
+                return
+        except (FileNotFoundError, ProcessLookupError, ValueError, StopIteration):
+            pass
+        time.sleep(0.005)
+    raise RuntimeError(f"No actual blocked-read evidence before delivering SIGUSR1: {last}")
+
+
+def has_blocked_read_proof(oracle):
+    if not isinstance(oracle, dict):
+        return False
+    proof = oracle.get("interrupt-proof") or {}
+    try:
+        syscall = proof["syscall"]
+        return (proof["pid"] == oracle["values"]["pid"] and
+                proof["read_nr"] in (0, 63) and int(syscall[0]) == proof["read_nr"] and
+                int(syscall[1], 0) == proof["fd"] and proof["state"].split()[1] == "S")
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
 
 
 def snapshot_timeout(proc, err):
@@ -337,10 +405,26 @@ def kill_own_group(proc):
 
 def ordinary_run(cmd, cwd, out, err, timeout, oracle):
     before = time.monotonic_ns()
-    proc = subprocess.Popen(cmd, stdout=out, stderr=err, cwd=cwd, start_new_session=True)
+    pinned = oracle["values"].get("pinned-cpu")
+    original_affinity = os.sched_getaffinity(0) if pinned is not None else None
+    try:
+        if pinned is not None:
+            os.sched_setaffinity(0, {pinned})
+            if os.sched_getaffinity(0) != {pinned}:
+                raise RuntimeError("getcpu fixture failed to bind to one nonzero CPU")
+        proc = subprocess.Popen(cmd, stdout=out, stderr=err, cwd=cwd, start_new_session=True)
+    finally:
+        if original_affinity is not None:
+            os.sched_setaffinity(0, original_affinity)
     oracle["values"].update({"pid": proc.pid, "monotonic-before-ns": before,
                              "monotonic-before-sec": before // 10**9})
     try:
+        if oracle.get("host-pid-fixture"):
+            temporary = cwd / "host-pid.tmp"
+            temporary.write_bytes(struct.pack("<q", proc.pid))
+            temporary.replace(cwd / "host-pid")
+        if oracle.get("blocked-read-interrupt"):
+            deliver_blocked_read_signal(proc, cwd, oracle)
         return proc.wait(timeout=timeout), None, None
     except subprocess.TimeoutExpired:
         state = snapshot_timeout(proc, err)
@@ -440,7 +524,7 @@ def run_groups(args):
     kernel = subprocess.check_output(["uname", "-r"], text=True).strip()
     print(f"{args.mode} uname -r: {kernel}")
     index = {}
-    site = symbol_address(args.probe)
+    site, elf_values = probe_symbols(args.probe)
     if args.simulate_failure_group and args.simulate_failure_group not in groups:
         raise ValueError("Invalid negative-control group")
     for group, g in sorted(groups.items()):
@@ -454,6 +538,7 @@ def run_groups(args):
             lock = None
             try:
                 entry["oracle"], lock = prepare(work, group, args.mode)
+                entry["oracle"]["values"].update(elf_values)
                 with (args.output / f"{group}.bin").open("wb") as out, \
                      (args.output / f"{group}.err").open("wb") as err:
                     if args.mode == "two-gear" and group in heavy_groups:
@@ -609,6 +694,11 @@ def compare(args):
         nrc, arc = ne.get("returncode"), ae.get("returncode")
         if args.mutate_exit == name: arc = (exit_value(g) + 1) & 255
         nerrors, aerrors = list(n["errors"]), list(a["errors"])
+        if name == "signal-interrupt":
+            if not has_blocked_read_proof(ne.get("oracle")):
+                nerrors.append("no independent native blocked-read signal proof")
+            if not has_blocked_read_proof(ae.get("oracle")):
+                aerrors.append("no independent translated blocked-read signal proof")
         known_exit = False
         for key in g["rows"]:
             if records[key]["label"] == mutate_label and key in a["values"]:
@@ -704,6 +794,10 @@ def valid_observation(row, reference, mode, known, seen=None, group_report=None)
     # Reconstruct each criterion against its same-side raw values and oracle.
     if seen is not None and group_report is not None:
         group = reference["group"]
+        if group == "signal-interrupt" and (
+                not has_blocked_read_proof(group_report.get("native_oracle")) or
+                not has_blocked_read_proof(group_report.get("actual_oracle"))):
+            return "failed"
         nvalues = {k: v.get("native") for k, v in seen.items() if k[0] == group}
         avalues = {k: v.get("actual") for k, v in seen.items() if k[0] == group}
         try:
@@ -799,20 +893,11 @@ def observation_title(snapshot):
             f"/t{snapshot['thread']}/r{snapshot['round']} (nr={snapshot['nr']})")
 
 
-def observation_regressions(previous_path, current_path, changes_path):
-    """A covered child cannot silently steal evidence from a removed record.
-
-    Exceptions are explicit, exact old/new snapshots with a reviewable reason.
-    An entry applies only while its old snapshot is what the baseline has, so
-    it needs no commit pin: it survives main moving, and after the merge it
-    remains only as an audit record that authorizes nothing.
-    """
-    previous = observation_snapshot(read_json(previous_path))
-    current = observation_snapshot(read_json(current_path))
-    doc = read_json(changes_path)
+def change_entries(path):
+    doc = read_json(path)
     if set(doc) != {"changes"} or not isinstance(doc["changes"], list):
         raise ValueError("Invalid observation change registry")
-    allowed = {}
+    entries = {}
     for entry in doc["changes"]:
         if (set(entry) != {"old", "replacements", "reason"}
                 or not isinstance(entry["reason"], str) or not entry["reason"].strip()
@@ -822,11 +907,52 @@ def observation_regressions(previous_path, current_path, changes_path):
         replacement_keys = [observation_key(row) for row in entry["replacements"]]
         if len(set(replacement_keys)) != len(replacement_keys):
             raise ValueError(f"Duplicate observation replacement for {key}")
-        if previous.get(key) == entry["old"]:
-            if key in allowed:
-                raise ValueError(f"Duplicate observation change entry {key}")
-            allowed[key] = entry
+        # A reason or replacement-list reordering cannot revive the same
+        # reviewed old/new allowance. Git history is the durable audit log.
+        identity = json.dumps({"old": entry["old"],
+                               "replacements": sorted(entry["replacements"],
+                                                      key=lambda x: json.dumps(x, sort_keys=True))},
+                              sort_keys=True)
+        if identity in entries:
+            raise ValueError(f"Duplicate observation change entry {key}")
+        entries[identity] = entry
+    return entries
+
+
+def observation_regressions(previous_path, current_path, changes_path,
+                            previous_changes_path):
+    """Protect reviewed observations and heavy-evidence cases.
+
+    Each allowance is new in this PR, exact, and reasoned. An allowance
+    already in BASE never authorizes anything again. Leaving it in the
+    registry is harmless and does not fail, so that one merged change does
+    not turn every later, unrelated PR red until somebody deletes it.
+    """
+    previous_spec = read_json(previous_path)
+    current_spec = read_json(current_path)
+    previous = observation_snapshot(previous_spec)
+    current = observation_snapshot(current_spec)
+    old_heavy = set(previous_spec["heavy_groups"])
+    new_heavy = set(current_spec["heavy_groups"])
     failures = []
+    removed = old_heavy - new_heavy
+    if removed:
+        failures.append(f"Baseline heavy groups removed: {sorted(removed)}")
+    inherited = change_entries(previous_changes_path)
+    active = change_entries(changes_path)
+    allowed = {}
+    for identity, entry in active.items():
+        key = observation_key(entry["old"])
+        if identity in inherited:
+            print(f"Inactive observation allowance, already merged: {observation_title(entry['old'])}")
+            continue
+        if previous.get(key) != entry["old"]:
+            failures.append(f"Observation allowance is not for a current BASE observation: "
+                            f"{observation_title(entry['old'])}")
+            continue
+        if key in allowed:
+            raise ValueError(f"Duplicate observation change entry {key}")
+        allowed[key] = entry
     used = set()
     for key, old in previous.items():
         now = current.get(key)
@@ -849,13 +975,14 @@ def observation_regressions(previous_path, current_path, changes_path):
         failures.append(f"Unused observation change allowance: {observation_title(allowed[key]['old'])}")
     if not failures:
         print(f"BASE observation gate: {len(previous)} previous records/exits protected; "
-              f"{len(current)} current; {len(used)} exact reviewed change entries.")
+              f"{len(current)} current; {len(used)} exact reviewed change entries; "
+              f"{len(old_heavy)} required heavy groups protected.")
     return failures
 
 
 def observations(args):
     failures = observation_regressions(args.previous_expectations, args.spec,
-                                      args.observation_changes)
+                                      args.observation_changes, args.previous_changes)
     for error in failures:
         print(f"MISMATCH {error}", file=sys.stderr)
     return 1 if failures else 0
@@ -868,11 +995,11 @@ def summarize(args):
     shards = {(mode, cat) for mode in MODES for cat in categories}
     receipts, failures = {}, []
     if args.previous_expectations:
-        if not args.observation_changes:
-            failures.append("Previous observation catalog requires the change registry")
+        if not args.observation_changes or not args.previous_changes:
+            failures.append("Previous observation catalog requires both real BASE and current change registries")
         else:
             failures.extend(observation_regressions(args.previous_expectations, args.spec,
-                                                    args.observation_changes))
+                                                    args.observation_changes, args.previous_changes))
     elif args.previous:
         failures.append("Previous pending baseline requires its exact observations")
     reports = {mode: {"groups": {}, "records": []} for mode in MODES}
@@ -1135,10 +1262,12 @@ def main():
     p.add_argument("--simulate-missing-shard")
     p.add_argument("--previous-expectations", type=Path)
     p.add_argument("--observation-changes", type=Path)
+    p.add_argument("--previous-changes", type=Path)
     p = commands.add_parser("observations")
     p.add_argument("previous_expectations", type=Path)
     p.add_argument("spec", type=Path)
     p.add_argument("observation_changes", type=Path)
+    p.add_argument("--previous-changes", type=Path, required=True)
     p = commands.add_parser("isolation")
     p.add_argument("normal", type=Path); p.add_argument("negative", type=Path); p.add_argument("group")
     args = parser.parse_args()

@@ -46,7 +46,9 @@ jobs:
           persist-credentials: false
       - name: Read the instruction category registry
         id: insn-categories
-        run: echo "categories=$(python3 -I -B tests/insn/descriptors.py)" >> "$GITHUB_OUTPUT"
+        run: |
+          categories=$(python3 -I -B tests/insn/descriptors.py)
+          echo "categories=$categories" >> "$GITHUB_OUTPUT"
       - name: Test the release scripts
         run: python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Check Android coverage baseline rules
@@ -72,22 +74,52 @@ jobs:
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "signal_stress=$stress" >> "$GITHUB_OUTPUT"
 
-  insn-protocol:
+  insn-memory-fixture:
+    name: Build process-local memory fixture on ARM64
     needs: scripts
     if: needs.scripts.outputs.build == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - run: |
+          cc -O2 -static -pthread -march=armv8.5-a+memtag tests/insn/memory-system.c -o "$RUNNER_TEMP/arm-memory-system"
+          tar czf "$RUNNER_TEMP/memory-fixture.tgz" -C "$RUNNER_TEMP" arm-memory-system
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: insn-memory-fixture
+          path: ${{ runner.temp }}/memory-fixture.tgz
+          if-no-files-found: error
+
+  insn-protocol:
+    needs: [scripts, insn-memory-fixture]
+    if: needs.scripts.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: insn-memory-fixture
+          path: ${{ runner.temp }}
+      - name: Install only the baseline Linux user emulator and cross-binutils
+        run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
-          python3 -I -B tests/insn/test-harness.py
-      # Failure here is hard for every vector reference consumer (missing
+      - name: Check protocol, literal values and page edges
+        run: python3 -I -B tests/insn/test-harness.py
+      - name: Check native-built Linux fixtures on baseline QEMU
+        run: |
+          tar xzf "$RUNNER_TEMP/memory-fixture.tgz" -C "$RUNNER_TEMP"
+          python3 -I -B tests/insn/test-memory-system.py "$RUNNER_TEMP/arm-memory-system"
+
+      # Failure here is hard for every opted-in reference consumer (missing
       # artifact), but must not prevent unrelated ARM and integer results.
-      - name: Fetch and authenticate the vector reference once (QEMU 11.1.4)
+      - name: Fetch and authenticate the extended memory/vector reference once (QEMU 11.1.4)
         id: vector-qemu
         continue-on-error: true
         run: |
@@ -220,6 +252,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: arm64-host-runner, path: artifacts}
       - name: Make batched probes and obtain native records
+        timeout-minutes: 52
         env:
           BEFORE: ${{ github.event.merge_group.base_sha || github.event.before }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -248,13 +281,26 @@ jobs:
             [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] || exit 2
             echo "Baseline commit: $BASE"
             git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
+            if git cat-file -e "$BASE:tests/insn/memory-pending.tsv" 2>/dev/null; then
+              git show "$BASE:tests/insn/memory-pending.tsv" > "$RUNNER_TEMP/base-memory-pending.tsv"
+              flags+=(--base-memory-pending "$RUNNER_TEMP/base-memory-pending.tsv")
+            fi
+            if git cat-file -e "$BASE:tests/insn/memory-aux-pending.tsv" 2>/dev/null; then
+              git show "$BASE:tests/insn/memory-aux-pending.tsv" > "$RUNNER_TEMP/base-memory-aux-pending.tsv"
+              flags+=(--base-aux-pending "$RUNNER_TEMP/base-memory-aux-pending.tsv")
+            fi
           else
             cp tests/insn/not-yet-tested.txt "$RUNNER_TEMP/base.txt"
+            if [[ -f tests/insn/memory-pending.tsv ]]; then flags+=(--base-memory-pending tests/insn/memory-pending.tsv); fi
+            if [[ -f tests/insn/memory-aux-pending.tsv ]]; then flags+=(--base-aux-pending tests/insn/memory-aux-pending.tsv); fi
           fi
           python3 -I -B tests/insn/oracle.py --category "$CATEGORY" --output reference --seed "$seed" --base-list "$RUNNER_TEMP/base.txt" \
             --inventory arm64-host-runner/inventory --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt "${flags[@]}"
           python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
             --mode native --results reference/native.json
+      - name: Run isolated memory scenarios on the ARM runner
+        if: ${{ !cancelled() && contains(fromJSON('["mem-pair","mem-lse","mem-order"]'), matrix.category) }}
+        run: python3 -I -B tests/insn/memory-aux.py reference native
       - run: tar -czf reference.tar.gz reference
         if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -267,7 +313,7 @@ jobs:
   insn-qemu:
     name: QEMU reference (${{ matrix.category }})
     needs: [scripts, component, insn-reference]
-    if: always() && needs.component.result == 'success'
+    if: always() && !cancelled() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: {contents: read}
@@ -285,20 +331,21 @@ jobs:
         with:
           name: insn-native-${{ matrix.category }}
           path: artifacts
-      - name: Download the pinned vector reference
-        if: startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
+      - name: Download the pinned memory/vector reference
+        if: startsWith(matrix.category, 'mem-') || startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vector-qemu-reference
           path: ${{ runner.temp }}
-      - name: Verify the exact QEMU used for this vector shard
-        if: startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
+      - name: Verify the exact QEMU used for this extended ISA shard
+        if: startsWith(matrix.category, 'mem-') || startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-')
         run: |
           tar -xzf "$RUNNER_TEMP/vector-oracle.tar.gz" -C "$RUNNER_TEMP"
           (cd "$RUNNER_TEMP/arm-oracle" && sha256sum --strict -c SHA256SUMS)
           "$RUNNER_TEMP/arm-oracle/qemu-aarch64" --version
           echo "$RUNNER_TEMP/arm-oracle" >> "$GITHUB_PATH"
       - name: Cross-check once for all translation modes
+        timeout-minutes: 52
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-user
@@ -306,6 +353,9 @@ jobs:
           tar xzf artifacts/reference.tar.gz
           python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
             --mode qemu --results reference/qemu.json
+      - name: Independently cross-check isolated memory scenarios on QEMU
+        if: ${{ !cancelled() && contains(fromJSON('["mem-pair","mem-lse","mem-order"]'), matrix.category) }}
+        run: python3 -I -B tests/insn/memory-aux.py reference qemu
       - run: tar -czf answers.tar.gz reference
         if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -318,7 +368,7 @@ jobs:
   insn:
     name: Instruction (${{ matrix.category }}, ${{ matrix.mode }})
     needs: [scripts, component, insn-reference, insn-qemu]
-    if: always() && needs.component.result == 'success'
+    if: always() && !cancelled() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: {contents: read}
@@ -338,6 +388,7 @@ jobs:
           name: insn-answers-${{ matrix.category }}
           path: artifacts
       - name: Compare independent answers across one mode
+        timeout-minutes: 51
         env:
           MODE: ${{ matrix.mode }}
         run: |
@@ -349,6 +400,11 @@ jobs:
           fi
           python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
             --inventory arm64-host-runner/inventory --mode "$MODE" --results "$MODE.json"
+      - name: Measure fault addresses, contention or tagged memory
+        if: ${{ !cancelled() && contains(fromJSON('["mem-pair","mem-lse","mem-order"]'), matrix.category) }}
+        env:
+          MODE: ${{ matrix.mode }}
+        run: python3 -I -B tests/insn/memory-aux.py reference "$MODE" --root arm64-host-runner
       - name: Demonstrate wrong values are rejected
         if: matrix.mode == 'interpret-only'
         run: |
@@ -377,12 +433,14 @@ jobs:
           name: insn-results-${{ matrix.category }}-${{ matrix.mode }}
           path: |
             ${{ matrix.mode }}.json
+            ${{ matrix.mode }}.progress.jsonl
+            aux-${{ matrix.mode }}.json
             ${{ matrix.category }}--${{ matrix.mode }}.json
           if-no-files-found: error
 
   insn-summary:
     needs: [scripts, component, insn-reference, insn-qemu, insn]
-    if: always() && needs.component.result == 'success'
+    if: always() && !cancelled() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions: {contents: read}
@@ -404,10 +462,22 @@ jobs:
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           while IFS= read -r cat; do
             mkdir -p "refs/$cat" "results/$cat"
-            tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/manifest.json
+            archive="answers/insn-answers-$cat/answers.tar.gz"
+            if [[ -f "$archive" ]]; then
+              # Keep all surviving records even if a different category or
+              # one auxiliary child failed. summary.py fails on omissions.
+              members=$(tar tzf "$archive") || members=''
+              for name in manifest.json native.json qemu.json aux-native.json aux-qemu.json; do
+                if grep -Fxq "reference/$name" <<< "$members"; then
+                  tar xzf "$archive" -C "refs/$cat" --strip-components=1 "reference/$name"
+                fi
+              done
+            fi
             for mode in interpret-only lite-translate-or-interpret two-gear; do
               f="shards/insn-results-$cat-$mode/$mode.json"
               if [[ -f "$f" ]]; then cp "$f" "results/$cat/$mode.json"; fi
+              a="shards/insn-results-$cat-$mode/aux-$mode.json"
+              if [[ -f "$a" ]]; then cp "$a" "results/$cat/aux-$mode.json"; fi
             done
           done < <(python3 -I -B tests/insn/descriptors.py | jq -r '.[]')
           python3 -I -B tests/insn/summary.py refs results arm64-host-runner/inventory
@@ -423,8 +493,18 @@ jobs:
             pending.tsv
             deferred.tsv
             native-defined-guest-undefined.tsv
+            both-references-guest-undefined.tsv
+            decoder-unsupported.tsv
             decoder-defined-guest-undefined.tsv
             errors.json
+            memory-scenarios.tsv
+            memory-supplementary-values.tsv
+            memory-scenarios-pending.tsv
+            tests/insn/memory-pending.tsv
+            tests/insn/memory-aux-pending.tsv
+            memory-operand-constraints.tsv
+            memory-native-feature-gaps.tsv
+            memory-index-tiers.tsv
             tests/insn/not-yet-tested.txt
             results/
           if-no-files-found: error
@@ -798,13 +878,15 @@ jobs:
           grep -Fx 'MISMATCH interpret-only openat/1: expected 1, actual 0' mutation.log
           for label in monotonic-clock/clock_gettime/4/t0/r0 allowed-cpu/getcpu/2/t0/r0; do
             log="predicate-negative-${label%%/*}.log"
+            bad=-1
+            if [[ "$label" == allowed-cpu/* ]]; then bad=0; fi
             failure=0
             python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
               artifacts/programs-inventory.json reference/native actual \
-              --mode interpret-only --category syscalls --mutate-label "$label" --mutate-value=-1 \
+              --mode interpret-only --category syscalls --mutate-label "$label" --mutate-value="$bad" \
               > "$log" 2>&1 || failure=$?
             test "$failure" = 1
-            grep -F "MISMATCH interpret-only $label:" "$log" | grep -F 'actual -1'
+            grep -F "MISMATCH interpret-only $label:" "$log" | grep -F "actual $bad"
           done
           echo 1 > mutation-status.txt
           echo "Negative control: the same comparison gate exits 1 for an incorrect interpret-only observed value."
@@ -878,6 +960,14 @@ jobs:
               > predicate-negative.log 2>&1 || failure=$?
             test "$failure" = 1
             grep -F 'MISMATCH interpret-only self-signal: exit expected -15 actual ' predicate-negative.log
+            failure=0
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category "$CATEGORY" \
+              --mutate-label signal-context/rt_sigreturn/1/t0/r0 --mutate-value=0 \
+              > predicate-negative-context.log 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -Fx 'MISMATCH interpret-only signal-context/rt_sigreturn/1/t0/r0: expected 4951, actual 0' predicate-negative-context.log
           elif [[ "$CATEGORY" == threads-process-memory-order ]]; then
             python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
               artifacts/programs-inventory.json reference/native actual \
@@ -893,6 +983,22 @@ jobs:
               > exit-negative.log 2>&1 || failure=$?
             test "$failure" = 1
             grep -Fx 'MISMATCH interpret-only exec-host-fixture: exit expected 52 actual 53' exit-negative.log
+            failure=0
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category "$CATEGORY" \
+              --mutate-label futex-real-wake/futex/20/t1/r0 --mutate-value=-11 \
+              > predicate-negative-futex-wake.log 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -Fx 'MISMATCH interpret-only futex-real-wake/futex/20/t1/r0: expected 0, actual -11' predicate-negative-futex-wake.log
+            failure=0
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category "$CATEGORY" \
+              --mutate-label clone-tid-lifecycle/futex/1/t0/r0 --mutate-value=-4 \
+              > predicate-negative-futex-race.log 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -Fx 'MISMATCH interpret-only clone-tid-lifecycle/futex/1/t0/r0: expected {"one_of":[-11,0]}, actual -4' predicate-negative-futex-race.log
           else
             echo "Missing category-specific negative control: $CATEGORY" >&2
             exit 1
@@ -973,6 +1079,7 @@ jobs:
           git show "$BASE:tests/programs/features.txt" > previous-features.txt
           git show "$BASE:tests/programs/syscall-subitems.json" > previous-catalog.json
           git show "$BASE:tests/programs/expectations.json" > previous-expectations.json
+          git show "$BASE:tests/programs/observation-changes.json" > previous-changes.json
           rc=0
           python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
             artifacts/programs-inventory.json tests/programs/features.txt \
@@ -980,7 +1087,8 @@ jobs:
             --previous previous-pending.txt --previous-features previous-features.txt \
             --previous-catalog previous-catalog.json \
             --previous-expectations previous-expectations.json \
-            --observation-changes tests/programs/observation-changes.json || rc=$?
+            --observation-changes tests/programs/observation-changes.json \
+            --previous-changes previous-changes.json || rc=$?
           if [[ -f programs-coverage.md ]]; then
             cat programs-coverage.md >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -1009,17 +1117,70 @@ jobs:
           renumbered = copy.deepcopy(spec)
           find(renumbered, 6)['nr'] = 64
           Path('renumbered-observation.json').write_text(json.dumps(renumbered))
+          no_heavy = copy.deepcopy(spec)
+          no_heavy['heavy_groups'].remove('fstat')
+          Path('missing-heavy-group.json').write_text(json.dumps(no_heavy))
           PY
           for kind in moved renumbered; do
             failure=0
             python3 -I -B tests/programs/check.py observations previous-expectations.json \
               "$kind-observation.json" tests/programs/observation-changes.json \
-              > "$kind-observation.log" 2>&1 || failure=$?
+              --previous-changes previous-changes.json > "$kind-observation.log" 2>&1 || failure=$?
             cat "$kind-observation.log"
             test "$failure" = 1
             grep -Fx 'MISMATCH Baseline observation removed: read/read/6/t0/r0 (nr=63)' "$kind-observation.log"
           done
           grep -Fx 'MISMATCH Baseline observation changed: read/read/5/t0/r0 (nr=63)' moved-observation.log
+          failure=0
+          python3 -I -B tests/programs/check.py observations previous-expectations.json \
+            missing-heavy-group.json tests/programs/observation-changes.json \
+            --previous-changes previous-changes.json > missing-heavy-group.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -Fx "MISMATCH Baseline heavy groups removed: ['fstat']" missing-heavy-group.log
+      - name: Prove merged observation allowances cannot resurrect
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import json
+          from pathlib import Path
+          case = {"argument": "named", "exit": {"code": 37}, "covers_exit": [],
+                  "category": "syscalls", "covers": ["syscall/read/synthetic"]}
+          row = {"group": "named", "syscall": "read", "nr": 63, "case": 123,
+                 "thread": 0, "round": 0, "label": "named/read/123/t0/r0",
+                 "expected": 12, "covers": ["syscall/read/synthetic"]}
+          old = {"cases": {"named": case}, "records": [row], "heavy_groups": []}
+          replacement = dict(row, expected=13)
+          new = dict(old, records=[replacement])
+          change = {"old": dict(row, kind="record"),
+                    "replacements": [dict(replacement, kind="record")],
+                    "reason": "Synthetic first PR"}
+          for path, obj in (("allow-old.json", old), ("allow-new.json", new),
+                            ("allow-empty.json", {"changes": []}),
+                            ("allow-merged.json", {"changes": [change]}),
+                            ("allow-reworded.json", {"changes": [dict(change, reason="Reworded historical reason")]})):
+              Path(path).write_text(json.dumps(obj))
+          PY
+          # Newly reviewed correction works. The same old/new snapshots
+          # already present in BASE must never authorize the change again.
+          python3 -I -B tests/programs/check.py observations allow-old.json allow-new.json \
+            allow-merged.json --previous-changes allow-empty.json > allowance-positive.log
+          grep -F '1 exact reviewed change entries' allowance-positive.log
+          failure=0
+          python3 -I -B tests/programs/check.py observations allow-old.json allow-new.json \
+            allow-reworded.json --previous-changes allow-merged.json \
+            > allowance-resurrection.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F 'Inactive observation allowance, already merged:' allowance-resurrection.log
+          grep -F 'MISMATCH Baseline observation changed:' allowance-resurrection.log
+          failure=0
+          python3 -I -B tests/programs/check.py observations allow-old.json allow-new.json \
+            allow-merged.json --previous-changes allow-merged.json > allowance-inactive.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F 'MISMATCH Baseline observation changed:' allowance-inactive.log
+          # A later PR that does not touch the observation passes with the merged entry still listed.
+          python3 -I -B tests/programs/check.py observations allow-new.json allow-new.json \
+            allow-merged.json --previous-changes allow-merged.json > allowance-leftover.log
+          grep -F 'Inactive observation allowance, already merged:' allowance-leftover.log
       - name: Prove removal of a reviewed feature fails the coverage gate
         run: |
           set -euo pipefail
@@ -1044,7 +1205,7 @@ jobs:
             --previous previous-pending.txt --previous-catalog previous-catalog.json \
             --previous-expectations previous-expectations.json \
             --observation-changes tests/programs/observation-changes.json \
-            > retracted-coverage.log 2>&1 || failure=$?
+            --previous-changes previous-changes.json > retracted-coverage.log 2>&1 || failure=$?
           test "$failure" = 1
           grep -F "Previously measured subitems returned to pending: ['syscall/fcntl/F_SETLK-disjoint-return']" retracted-coverage.md
           grep -F "Retired subitem names must not be used again: ['syscall/fcntl/F_SETLK-disjoint']" retracted-coverage.md
@@ -1085,6 +1246,10 @@ jobs:
             retracted-coverage.log
             moved-observation.log
             renumbered-observation.log
+            missing-heavy-group.log
+            allowance-positive.log
+            allowance-resurrection.log
+            allowance-inactive.log
             missing-category-coverage.md
             missing-category.log
           if-no-files-found: warn
@@ -1092,7 +1257,7 @@ jobs:
   # The only check the merge queue requires. Matrix job names change with the
   # test lists, and most jobs are skipped when nothing in the component changed.
   all-checks:
-    needs: [scripts, insn-protocol, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
+    needs: [scripts, insn-memory-fixture, insn-protocol, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

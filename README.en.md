@@ -66,13 +66,15 @@ The build files and patches are under the [Apache License 2.0](LICENSE), `bench/
 
 ### ARM64 instruction comparisons
 
-PR Checks also build a separate Linux guest-program runner. Batched integer probes compare independent real ARM and QEMU answers with three Digitalis modes for six categories. See the [test instructions](tests/insn/README.md) for reproduction, remaining encodings, full-state checks and proof of heavy-tier installation. Test artifacts are not release components.
+PR Checks also build a separate Linux guest-program runner. Batched integer probes compare independent real ARM and QEMU answers with three Digitalis modes for six categories. See the [test instructions](tests/insn/README.md) for reproduction, remaining encodings, full-state checks and proof of heavy-tier installation. Test artifacts are not release components. Memory shards additionally compare scratch bytes, guards, base/writeback, exclusives, atomics and tag-related register values; the tagged-mapping mte scenario is still pending, and the scenario table distinguishes unavailable hardware from value passes. Fixed inputs must still match each exact reviewed record. Weekly random wrong values within reviewed field classes for the same case and mode are recorded separately and do not alone fail (memory and both guards share one class); a new wrong field still fails.
 
 ### ARM64 program comparisons
 
 The programs jobs in Checks run the same static ARM64 ELF on native ARM and in all three Digitalis modes, comparing syscall return values, errno and structure data. See [tests/programs/README.md](tests/programs/README.md) for the harness, Linux reproduction and adding cases. Add actual observations and independent expectations, and shorten the pending list only when all three modes have value evidence; pending items are not passes.
 
 Batch 2 uses named cases and category-by-mode shards (one native ARM reference, B max-parallel 3). Each case declares its coverage, expected exit/signal, and independent exact, range, relation or allowed-set criteria; raw thread/round IDs are recorded immediately. See [named cases and shards](tests/programs/README.md#named-cases-categories-and-real-processthread-observations-batch-2) for the Linux `--category` run and compare options; missing shards fail the coverage gate.
+
+Batch 3 protects prior heavy evidence and keeps merged observation exceptions from allowing anything again, pins getcpu to a single nonzero CPU, requires a real futex wait/wake, and checks ordinary signal ABI fields, registers, PC, nesting and interrupted reads. See [batch 3 checks](tests/programs/README.md#batch-3-tighter-observations-actual-signals-and-futex-wake); remaining signal/FP/register subitems stay pending.
 
 ## Android translation checks
 

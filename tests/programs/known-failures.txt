@@ -58,3 +58,12 @@ epoll_pwait/30 two-gear 8608196880778817904 8608196880576701796 two-ready slot 3
 epoll_pwait/54 interpret-only 9186918263483431288 8029475498074204520 two-ready slot 3 high 0x7f7e7d7c7b7a7978 -> 0x6f6e6d6c6b6a6968; packed host array converted for maxevents rather than returned count.
 epoll_pwait/54 lite-translate-or-interpret 9186918263483431288 8029475498074204520 two-ready slot 3 high 0x7f7e7d7c7b7a7978 -> 0x6f6e6d6c6b6a6968; packed host array converted for maxevents rather than returned count.
 epoll_pwait/54 two-gear 9186918263483431288 8029475498074204520 two-ready slot 3 high 0x7f7e7d7c7b7a7978 -> 0x6f6e6d6c6b6a6968; packed host array converted for maxevents rather than returned count.
+
+# B3: actual ARM64 native-vs-translated observations, CI 52271526703 attempt 2.
+# Retain the native/ABI criteria and pin exact wrong values, never count as a pass.
+signal-context/rt_sigreturn/3/t0/r0 interpret-only 0 -4 After self tgkill, saved PC is four bytes before the independent expected next-instruction ELF symbol; native delta is 0 (CI 52271526703 attempt 2).
+signal-context/rt_sigreturn/3/t0/r0 lite-translate-or-interpret 0 -4 After self tgkill, saved PC is four bytes before the independent expected next-instruction ELF symbol; native delta is 0 (CI 52271526703 attempt 2).
+signal-context/rt_sigreturn/3/t0/r0 two-gear 0 -4 After self tgkill, saved PC is four bytes before the independent expected next-instruction ELF symbol; native delta is 0 (CI 52271526703 attempt 2).
+signal-synchronous/rt_sigaction/91/t0/r0 interpret-only 1 -6 Own UDF instruction handler reports SI_TKILL (-6) rather than the native SIGILL ILL_ILLOPC (1); signal address, saved PC and actual resumed register are separately checked (CI 52271526703 attempt 2).
+signal-synchronous/rt_sigaction/91/t0/r0 lite-translate-or-interpret 1 -6 Own UDF instruction handler reports SI_TKILL (-6) rather than the native SIGILL ILL_ILLOPC (1); signal address, saved PC and actual resumed register are separately checked (CI 52271526703 attempt 2).
+signal-synchronous/rt_sigaction/91/t0/r0 two-gear 1 -6 Own UDF instruction handler reports SI_TKILL (-6) rather than the native SIGILL ILL_ILLOPC (1); signal address, saved PC and actual resumed register are separately checked (CI 52271526703 attempt 2).

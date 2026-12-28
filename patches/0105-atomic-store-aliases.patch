@@ -100,7 +100,7 @@ index 3316846..1540348 100644
          "LockXaddwMemRegInsns",
          "LockXaddlMemRegInsns",
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index f959f55..f7cac94 100644
+index aac808b..5d1e8eb 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 @@ -2434,6 +2434,58 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
@@ -163,10 +163,10 @@ index f959f55..f7cac94 100644
    const int32_t resv_addr_off = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_address));
    const int32_t resv_val_off = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_value));
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index 04e7dda..3600115 100644
+index 491e94a..57b6406 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-@@ -13965,6 +13965,41 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Swp32ZeroExtends) {
+@@ -14040,6 +14040,41 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Swp32ZeroExtends) {
  }
  
  // LSE bitwise fetch-and-op via the heavy CMPXCHG retry loop. Encoders: base

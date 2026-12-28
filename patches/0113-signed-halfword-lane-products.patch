@@ -1,8 +1,8 @@
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 45e8e4b..8252ecb 100644
+index c16524d..4dc70e8 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-@@ -15733,12 +15733,9 @@ void HeavyOptimizerFrontend::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVec
+@@ -15704,12 +15704,9 @@ void HeavyOptimizerFrontend::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVec
    //   *MLAL : Vd += widen(Vn.selected) * widen(broadcast(Vm.lane[index]))
    //   *MLSL : Vd -= widen(Vn.selected) * widen(broadcast(Vm.lane[index]))
    // Q=0 selects the low source half (Vn bytes 0..7); Q=1 selects the high
@@ -18,7 +18,7 @@ index 45e8e4b..8252ecb 100644
    //
    // Verified encodings (ARM ARM C7.2):
    //   smull  v0.4s, v1.4h, v2.h[0] = 0x0F42A020
-@@ -15773,25 +15770,37 @@ void HeavyOptimizerFrontend::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVec
+@@ -15744,25 +15741,37 @@ void HeavyOptimizerFrontend::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVec
      builder_.GenGetSimd<16>(wm.machine_reg(), w_vm_off);
      builder_.GenGetSimd<16>(wn.machine_reg(), w_vn_off);
      if (args.size == 0b01) {
@@ -71,10 +71,10 @@ index 45e8e4b..8252ecb 100644
        if (w_accum) {
          FpRegister wd = AllocTempSimdReg();
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index 4d99a16..a1bfefb 100644
+index 5454ad7..e2bb9b3 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-@@ -19561,6 +19561,63 @@ std::array<int, kOpcodes> CountHostInsns(std::initializer_list<uint32_t> code,
+@@ -19670,6 +19670,63 @@ std::array<int, kOpcodes> CountHostInsns(std::initializer_list<uint32_t> code,
    return counts;
  }
  

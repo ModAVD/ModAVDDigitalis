@@ -24,6 +24,17 @@ def main(top,report):
     fp_observer.prepare(bt)
     rows=oracle.read_corpus(corpus)
     chosen,_=descriptors.inventory(rows)
+    # Retain decoder/code-generation metadata for reserved memory slots,
+    # including synthetic words outside the corpus. This does not schedule
+    # their guest execution; the exact active manifest is separate. The
+    # old heavy-only layout must not change previously measured raw values.
+    memory=next((m for m in descriptors.MODULES if m.__name__=="memory"),None)
+    if memory:
+        layout,_=memory.layout_inventory(rows)
+        for word,f in layout.items():
+            if word in chosen and chosen[word]!=f:
+                raise ValueError(f"foreign descriptor owns reserved memory word: {word}")
+            chosen[word]=f
     report.mkdir(parents=True,exist_ok=True)
     # Deferred encodings deliberately remain unexecuted until their bounded
     # templates are implemented. Their exact words are independently retained.

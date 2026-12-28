@@ -34,10 +34,10 @@ index f08756b..0da0910 100644
    REG_FORM(Pcmpeqd, Vpcmpeqd) \
    REG_FORM(Pcmpeqq, Vpcmpeqq) \
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 909d4e5..45e8e4b 100644
+index d820410..c16524d 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-@@ -9393,18 +9393,18 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+@@ -9403,18 +9403,18 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
    // (a+b+1)>>1), and SHSUB/UHSUB (halving sub: (a-b)>>1), signed or unsigned.
    // Mirrors lite_translator.h's kShadd/kUhadd/kSrhadd/kUrhadd/kShsub/kUhsub
    // blocks. ARM ARM C7.2 reserves the .2D (size=11) form -> bail.
@@ -62,7 +62,7 @@ index 909d4e5..45e8e4b 100644
    if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kShadd ||
        args.opcode == Decoder::AdvSimdThreeSameOpcode::kUhadd ||
        args.opcode == Decoder::AdvSimdThreeSameOpcode::kSrhadd ||
-@@ -9425,6 +9425,20 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+@@ -9435,6 +9435,20 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
      const bool is_sub =
          (args.opcode == Decoder::AdvSimdThreeSameOpcode::kShsub) ||
          (args.opcode == Decoder::AdvSimdThreeSameOpcode::kUhsub);
@@ -84,10 +84,10 @@ index 909d4e5..45e8e4b 100644
      const bool needs_widen = is_sub || (args.size == 0b00);
      if (needs_widen && !host_platform::kHasSSE4_1) {
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index 5131616..4d99a16 100644
+index 7b0d25a..5454ad7 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-@@ -12004,8 +12004,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SrhaddVec4S) {
+@@ -12079,8 +12079,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SrhaddVec4S) {
    EXPECT_EQ(VUpperHi64(&state_, 0), 0x800000007FFFFFFFULL);
  }
  
@@ -97,7 +97,7 @@ index 5131616..4d99a16 100644
  TEST_F(Arm64HeavyOptimizerFrontendTest, UrhaddVec8B) {
    static const uint32_t code[] = {UrhaddVec(0b00, /*q=*/false, 0, 1, 2)};
    SetV128(&state_, 1, 0x05FE037F100100FFULL, 0xDEADBEEFCAFEF00DULL);  // Vn (hi unused)
-@@ -12019,6 +12018,33 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UrhaddVec8B) {
+@@ -12094,6 +12093,33 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UrhaddVec8B) {
    EXPECT_EQ(VUpperHi64(&state_, 0), 0x0ULL);
  }
  
@@ -131,7 +131,7 @@ index 5131616..4d99a16 100644
  // SHSUB .8H (size=01, Q=1): signed halving sub via widen-to-dword, PSUBD,
  // PSRAD, PACKSSDW. Lanes 2/3 span the full INT16 range (needs 32-bit widening).
  TEST_F(Arm64HeavyOptimizerFrontendTest, ShsubVec8H) {
-@@ -19535,6 +19561,18 @@ std::array<int, kOpcodes> CountHostInsns(std::initializer_list<uint32_t> code,
+@@ -19644,6 +19670,18 @@ std::array<int, kOpcodes> CountHostInsns(std::initializer_list<uint32_t> code,
    return counts;
  }
  

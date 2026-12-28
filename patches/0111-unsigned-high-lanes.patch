@@ -1,8 +1,8 @@
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index f7cac94..909d4e5 100644
+index 5d1e8eb..d820410 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-@@ -10097,21 +10097,72 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+@@ -10068,21 +10068,72 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
    SetVRegFull(args.rd, vn, args.q);
  }
  
@@ -85,7 +85,7 @@ index f7cac94..909d4e5 100644
  //
  // Also mirrors the narrowing-high subset:
  //   ADDHN/SUBHN/RADDHN/RSUBHN — add/sub the two wide-lane sources, then take
-@@ -10224,57 +10275,11 @@ void HeavyOptimizerFrontend::AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArg
+@@ -10195,57 +10246,11 @@ void HeavyOptimizerFrontend::AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArg
      FpRegister xm = AllocTempSimdReg();
      builder_.GenGetSimd<16>(xn.machine_reg(), vn_off_as);
      builder_.GenGetSimd<16>(xm.machine_reg(), vm_off_as);
@@ -148,7 +148,7 @@ index f7cac94..909d4e5 100644
      }
      // xn = Vn +/- Vm at the wide lane width.
      switch (args.size) {
-@@ -14466,40 +14471,20 @@ void HeavyOptimizerFrontend::AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArg
+@@ -14437,40 +14442,20 @@ void HeavyOptimizerFrontend::AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArg
            (args.opcode == Decoder::AdvSimdShiftImmOpcode::kSshll);
        FpRegister xn = AllocTempSimdReg();
        builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
@@ -204,10 +204,10 @@ index f7cac94..909d4e5 100644
        }
        SetVRegFull(args.rd, xn, /*q=*/true);
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
-index 24eb6c6..cf68fda 100644
+index 1df3eef..2ea8abd 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
-@@ -1061,6 +1061,11 @@ class HeavyOptimizerFrontend {
+@@ -1067,6 +1067,11 @@ class HeavyOptimizerFrontend {
      SetVRegFull(rd, lo, q);
    }
  
@@ -220,10 +220,10 @@ index 24eb6c6..cf68fda 100644
    // regardless of prior contents), but its operand is use_def, so a PseudoDefReg
    // first gives the vreg a lifetime for the data-flow analysis (mirrors the
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index 3600115..5131616 100644
+index 57b6406..7b0d25a 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-@@ -18413,6 +18413,29 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SsubwVec4S) {
+@@ -18522,6 +18522,29 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SsubwVec4S) {
    EXPECT_EQ(VUpperHi64(&state_, 0), 0x7FFF800100008000ULL);
  }
  
@@ -253,7 +253,7 @@ index 3600115..5131616 100644
  // UADDW2 .4S: Vn full .4S + ZeroExtend(upper Vm.8H) (Q=1).
  TEST_F(Arm64HeavyOptimizerFrontendTest, Uaddw2Vec4S) {
    static const uint32_t code[] = {UaddwVec(0b01, /*q=*/true, 0, 1, 2)};
-@@ -19512,6 +19535,19 @@ std::array<int, kOpcodes> CountHostInsns(std::initializer_list<uint32_t> code,
+@@ -19621,6 +19644,19 @@ std::array<int, kOpcodes> CountHostInsns(std::initializer_list<uint32_t> code,
    return counts;
  }
  

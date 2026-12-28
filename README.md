@@ -66,13 +66,15 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 
 ### ARM64 指令对照
 
-PR 的 Checks 在原有构建中一并编出 Linux 测试运行器；它不是组件内容。整数指令按六个类别生成批量静态 ELF，在 ARM 主机和 QEMU 上取得独立答案，在三个 Digitalis 模式逐位核对。完整状态、未测清单、热编译证明和复现命令见 [测试说明](tests/insn/README.md)。不要用测试产物替换发布组件。
+PR 的 Checks 在原有构建中一并编出 Linux 测试运行器；它不是组件内容。整数指令按六个类别生成批量静态 ELF，在 ARM 主机和 QEMU 上取得独立答案，在三个 Digitalis 模式逐位核对。完整状态、未测清单、热编译证明和复现命令见 [测试说明](tests/insn/README.md)。不要用测试产物替换发布组件。访存各组还核对有效地址、前后哨兵、基址写回、独占监视器、原子操作和标签相关的寄存器值；真正带标签映射的 mte 场景仍待测，场景表区分硬件不可用和实测通过。固定输入按原登记精确核对；每周随机输入若同一用例、同一执行档曾登记过相同字段类，只记录具体数值差异，不单独判红（内存和前后哨兵为同一类），新字段错误仍判红。
 
 ### ARM64 程序对照测试
 
 Checks 的 programs 作业将同一个 ARM64 静态 ELF 在 ARM 真机和 Digitalis 三种模式运行，逐项核对系统调用的返回值、errno 和结构数据。测试脚本和本地 Linux 复现步骤见 [tests/programs/README.md](tests/programs/README.md)。新增用例须增加观测值与独立期望，并只在三种模式均有值证据时缩减待测清单；未测不算通过。
 
 第 2 批采用命名用例与类别×模式分片（同一套 ARM 原生参考，最多并行 3 个 B 作业）。新增用例在 `expectations.json` 声明覆盖子项、独立退出状态/信号、范围/关系/允许值集合；线程号与轮次随每条原始观测即时写出。详见 [命名用例与分片说明](tests/programs/README.md#named-cases-categories-and-real-processthread-observations-batch-2)。在 Linux 上可按文档给运行和比较命令加 `--category`，缺片会被覆盖守卫拒绝。
+
+第 3 批收紧了 BASE heavy 证据和已合观测例外名单、单个非 0 CPU 的 getcpu、确定真正排队等待并被唤醒的 futex，以及普通进程信号的真实字段/寄存器/PC/嵌套/中断读操作验收。详见 [第 3 批测试说明](tests/programs/README.md#batch-3-tighter-observations-actual-signals-and-futex-wake)；仍由 GitHub CI 三模式核值，不代表全部信号和寄存器子项已清空。
 
 ## 安卓转译测试
 

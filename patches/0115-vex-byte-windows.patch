@@ -23,10 +23,10 @@ index f1a642c..2347369 100644
          "VpandnXRegXRegXReg",
          "VpavgbXRegXRegXReg",
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index a0942ea..212bfaa 100644
+index 751fbc9..73108ac 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-@@ -16258,6 +16258,14 @@ void HeavyOptimizerFrontend::AdvSimdExtract(uint8_t rd, uint8_t rn, uint8_t rm,
+@@ -16229,6 +16229,14 @@ void HeavyOptimizerFrontend::AdvSimdExtract(uint8_t rd, uint8_t rn, uint8_t rm,
    }
    FpRegister xm = AllocTempSimdReg();
    builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
@@ -42,10 +42,10 @@ index a0942ea..212bfaa 100644
      GenRaw<x86_64::PalignrXRegXRegImm>(
          xm.machine_reg(), xn.machine_reg(), static_cast<int8_t>(index));
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index 7c4df1e..23ba66a 100644
+index 9646b7c..278049f 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-@@ -14596,6 +14596,32 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ExtVec16B) {
+@@ -14671,6 +14671,32 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ExtVec16B) {
    EXPECT_EQ(VUpperHi64(&state_, 0), 0x050607088899AABBULL);
  }
  
@@ -78,7 +78,7 @@ index 7c4df1e..23ba66a 100644
  // EXT .16B (Q=1), #0: index 0 copies Vn verbatim (fast path, no byte shift).
  TEST_F(Arm64HeavyOptimizerFrontendTest, ExtVec16BIndex0) {
    static const uint32_t code[] = {ExtVec(/*q=*/true, 0, 1, 2, /*imm4=*/0)};
-@@ -19598,6 +19624,19 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, InsGenZeroSkipsIntegerTransfer) {
+@@ -19707,6 +19733,19 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, InsGenZeroSkipsIntegerTransfer) {
    EXPECT_EQ(CountHostInsns({0x4e051fe2u, 0x4e1e1fe4u}, kOps), (Counts{}));
  }
  

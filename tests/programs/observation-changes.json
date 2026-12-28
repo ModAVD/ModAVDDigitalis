@@ -1,1 +1,87 @@
-{"changes":[]}
+{
+  "changes": [
+    {
+      "old": {
+        "kind": "record",
+        "group": "allowed-cpu",
+        "syscall": "getcpu",
+        "nr": 168,
+        "case": 2,
+        "thread": 0,
+        "round": 0,
+        "label": "allowed-cpu/getcpu/2/t0/r0",
+        "expected": {
+          "one_of": {
+            "host_values": "allowed-cpus"
+          }
+        },
+        "covers": [
+          "syscall/getcpu/cpu-only-value"
+        ]
+      },
+      "replacements": [
+        {
+          "kind": "record",
+          "group": "allowed-cpu",
+          "syscall": "getcpu",
+          "nr": 168,
+          "case": 2,
+          "thread": 0,
+          "round": 0,
+          "label": "allowed-cpu/getcpu/2/t0/r0",
+          "expected": {
+            "host_value": "pinned-cpu"
+          },
+          "covers": [
+            "syscall/getcpu/cpu-only-value"
+          ]
+        }
+      ],
+      "reason": "The hosted launcher binds this case to an independently selected nonzero CPU before exec; a fixed zero must fail rather than match a broad affinity set."
+    },
+    {
+      "old": {
+        "kind": "record",
+        "group": "clone-tid-lifecycle",
+        "syscall": "futex",
+        "nr": 98,
+        "case": 1,
+        "thread": 0,
+        "round": 0,
+        "label": "clone-tid-lifecycle/futex/1/t0/r0",
+        "expected": {
+          "one_of": [
+            0,
+            -11,
+            -4
+          ]
+        },
+        "covers": [
+          "syscall/futex/WAIT-child-tid-return"
+        ]
+      },
+      "replacements": [
+        {
+          "kind": "record",
+          "group": "clone-tid-lifecycle",
+          "syscall": "futex",
+          "nr": 98,
+          "case": 1,
+          "thread": 0,
+          "round": 0,
+          "label": "clone-tid-lifecycle/futex/1/t0/r0",
+          "expected": {
+            "one_of": [
+              0,
+              -11
+            ]
+          },
+          "covers": [
+            "syscall/futex/WAIT-child-tid-return"
+          ]
+        }
+      ],
+      "reason": "The original clear-child-tid race sends no interrupting signal. Only wake (0) or an already-cleared mismatch (EAGAIN -11) are justified; a separate matching-word case now requires actual blocked wait and wake count one."
+    }
+  ]
+}

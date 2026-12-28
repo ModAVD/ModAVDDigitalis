@@ -7,6 +7,109 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import check
 import oracle
+import memory
+
+# A terminal host diagnostic is a failure even if its text names the tested
+# instruction. Only a guest wire receipt with exact target and exit is accepted.
+import time
+terminal="fixture Guest signal 4 (fault_addr=0x403650, pc=0x403650) has no guest handler\n"
+worker=check.Worker([sys.executable,"-c",
+                     "import sys,time;sys.stderr.write(sys.argv[1]);sys.stderr.flush();time.sleep(10)",terminal],
+                    guest_diagnostics=True)
+try:
+    began=time.monotonic()
+    try: worker.ask(0,[bytes(oracle.RECORD)])
+    except check.TerminalGuestFault:
+        if time.monotonic()-began>=5: raise ValueError("terminal failure waited for host shutdown")
+    else: raise ValueError("terminal diagnostic produced a result")
+finally:
+    worker.stop()
+assert not check.exact_memory_sigill({"process_exit":132},{"word":"00000000","pc":0x400000})
+
+# A value that is returned from the wrong tier must remain failed, not
+# disappear from the numerical receipt. The actual CI mem-index matrix
+# independently supplies one mailbox record for every formal input.
+def tier_fixture(mode,lite,heavy,observed):
+    return check.memory_index_path(mode,True,lite,heavy,observed)
+lite_only={"lite":True,"heavy":False,"interpreted":0}
+heavy_only={"lite":False,"heavy":True,"interpreted":0}
+interp_only={"lite":False,"heavy":False,"interpreted":1}
+assert tier_fixture("two-gear",True,True,lite_only)==("L","executed path does not satisfy requested tier")
+assert tier_fixture("two-gear",True,True,heavy_only)==("H",None)
+assert tier_fixture("two-gear",False,True,{**heavy_only,"interpreted":1})==("h",None)
+assert tier_fixture("interpret-only",True,True,interp_only)==("I",None)
+assert tier_fixture("lite-translate-or-interpret",True,True,lite_only)==("L",None)
+assert tier_fixture("two-gear",True,True,{**heavy_only,"lite":True})[0]=="?"
+assert tier_fixture("two-gear",True,True,{**heavy_only,"interpreted":2})[0]=="?"
+class MissingLatestTier:
+    def require(self,*a,**kw):
+        raise check.ProbeError("latest region is lite")
+snapshot={}
+check.tier_evidence(MissingLatestTier(),snapshot,{"pc":8,"end_pc":12},("heavy",),8,"tier_after",True)
+assert snapshot=={"tier_evidence_errors":["tier_after: latest region is lite"]}
+try: check.tier_evidence(MissingLatestTier(),{},{"pc":8,"end_pc":12},("heavy",),8,"tier_after",False)
+except check.ProbeError: pass
+else: raise ValueError("missing heavy negative was accepted")
+
+# Weekly memory rules: use the real comparator and a deliberately synthetic
+# two-fixed/one-random record set. This checks only harness policy; it creates
+# no new ISA coverage and cannot approve any real numerical error.
+weekly_entry={"key":"fixture-weekly","word":"00000000","asm":"fixture"}
+weekly_blobs=[bytes([i])*oracle.RECORD for i in (0,1,2)]
+weekly_expected=b"".join(weekly_blobs)
+def weekly_value(mutations):
+    actual=bytearray(weekly_expected)
+    for case,field,value in mutations:
+        actual[case*oracle.RECORD+oracle.LAYOUT[field]]^=value
+    return bytes(actual)
+fixed_mutations=[(0,"X0",1),(0,"memory",2)]
+fixed_values=weekly_value(fixed_mutations)
+fixed_wrong,_=check.mismatch(weekly_expected,fixed_values,weekly_blobs,weekly_entry,
+                             "two-gear",54017,{},random_from=0)
+weekly_known={(w["key"],w["mode"],w["case"]):w for w in fixed_wrong}
+assert len(weekly_known)==1
+def weekly_verdict(mutations,mode="two-gear",entry=weekly_entry):
+    actual=weekly_value(mutations)
+    row={"expected_tier":"heavy" if mode=="two-gear" else "lite","tier_after":"synthetic installed region"}
+    check.memory_value_result(weekly_expected,actual,weekly_blobs,entry,mode,54017,
+                              weekly_known,None,1,row)
+    return row,actual
+# Same registered field classes, new concrete bytes and a different memory area.
+row,actual=weekly_verdict(fixed_mutations+[(2,"X0",4),(2,"post_guard",8)])
+assert row["status"]=="known-failure" and row["random_wrong_inputs"]==1 and row["random_novel_inputs"]==0
+assert row["accepted_known_cases"]==[0] and row["new_mismatches"]==[]
+receipt=row["random_mismatches"][0]
+assert receipt["case"]==2 and receipt["input_bytes"]==weekly_blobs[2].hex()
+assert receipt["expected_bytes"]==weekly_expected[2*oracle.RECORD:].hex()
+assert receipt["actual_bytes"]==actual[2*oracle.RECORD:].hex() and receipt["tier"]=="H"
+assert {d["field"] for d in receipt["diffs"]}=={"X0","post_guard"}
+assert receipt["unreviewed_fields"]==[]
+row,_=weekly_verdict(fixed_mutations+[(2,"X0",4),(2,"post_guard",8),(2,"X1",1)])
+assert row["status"]=="failed" and row["random_mismatches"][0]["unreviewed_fields"]==["X1"]
+# A different key or mode with no reviewed fields cannot accept even memory alone.
+row,_=weekly_verdict([(2,"memory",1)],entry={**weekly_entry,"key":"fixture-unreviewed"})
+assert row["status"]=="failed" and row["random_novel_inputs"]==1
+row,_=weekly_verdict([(2,"memory",1)],mode="lite-translate-or-interpret")
+assert row["status"]=="failed" and row["random_novel_inputs"]==1
+assert check.memory_field_class("post_guard")==check.memory_field_class("memory")
+assert check.memory_field_class("pre_guard")==check.memory_field_class("memory")
+# A changed FIXED known value, or a now-correct fixed input, stays red even
+# if the separate random tail mismatches only previously known fields.
+row,_=weekly_verdict([(0,"X0",3),(0,"memory",2),(2,"memory",4)])
+assert row["status"]=="failed" and row["new_mismatches"][0]["case"]==0 and row["random_novel_inputs"]==0
+row,_=weekly_verdict([(2,"memory",8)])
+assert row["status"]=="failed" and row["missing_reviewed_cases"]==[0]
+print("Weekly memory gate: exact fixed values, partial known cases, same-field random differences, memory guards and novel fields verified.")
+# The baseline is an identifier set; a changed descriptive reason is allowed
+# and a smaller inventory is allowed, a new pending identifier is not.
+memory.check_pending_baseline({"one"},{"one","two"},"synthetic fixture")
+memory.check_pending_baseline({("mem-lse","join"):"new reason"},
+                              {("mem-lse","join"):"old reason"},"auxiliary fixture")
+for current,base in (({"one","new"},{"one","two"}),
+                     ({("mem-lse","new")},{("mem-lse","join")})):
+    try: memory.check_pending_baseline(current,base,"protocol fixture")
+    except ValueError: pass
+    else: raise ValueError("pending baseline growth accepted")
 
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
@@ -42,5 +145,225 @@ with tempfile.TemporaryDirectory() as tmp:
         worker.stop()
     print("Batched probe, SP-independent capture, warm and repeated measurement validated.")
 
+    # A store changing memory must have a positive, independent value check
+    # before the full matrices run. This catches addressing/canary fixture
+    # mistakes even when both higher-level comparators consume the same blob.
+    for word,mn in (("f9000020","str"),("f9400020","ldr"),("f8626820","ldr"),("f8408c20","ldr"),
+                    ("f8200420","ldraa"),("f8a08c20","ldrab")):
+        form=memory.form(int(word,16),mn)
+        entries=list(memory.entries({word:form},form.category))
+        (path/"p.S").write_text(oracle.source(entries,memory_layout=True))
+        subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
+        subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
+        syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
+              subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True).splitlines()
+              if ln.split()[-1] in ("safe_stack","data_arena")}
+        worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
+        try:
+            e={"key":word,"word":word,"form":mn}
+            records=memory.seeds(e,54017,syms["safe_stack"],False,syms,oracle.LAYOUT)
+            observed=worker.ask(0,records)
+            want=[]; crossed=False
+            for sample in records:
+                row=bytearray(sample)
+                reg=lambda i: int.from_bytes(row[oracle.LAYOUT[f"X{i}"]:oracle.LAYOUT[f"X{i}"]+8],"little")
+                addr=reg(1)
+                if word=="f8626820": addr=(addr+reg(2))&oracle.MASK
+                if word in ("f8408c20","f8a08c20"):
+                    addr+=8 if word=="f8408c20" else 64
+                    o=oracle.LAYOUT["X1"]; row[o:o+8]=addr.to_bytes(8,"little")
+                off=oracle.LAYOUT["pre_guard"]+addr-syms["data_arena"]; dest=oracle.LAYOUT["X0"]
+                if not oracle.LAYOUT["memory"]<=off<=oracle.LAYOUT["post_guard"]-8: raise ValueError(word)
+                if mn=="str": row[off:off+8]=row[dest:dest+8]
+                else: row[dest:dest+8]=row[off:off+8]
+                crossed |= (addr>>12)!=((addr+7)>>12)
+                want.append(row)
+            if not crossed or b"".join(want)!=observed:
+                raise ValueError(f"{word}: wrong memory value / guard / effective address / writeback")
+        finally: worker.stop()
+    print("Validated scaled, register, pre-indexed, unaligned and cross-page values.")
+
+    # The original corpus word occasionally lost its reservation on real
+    # ARM. Exercise it and store-status-discarded single/pair layouts under
+    # the same bounded guest LL/SC protocol and independently verify bytes.
+    excases={"c81d0ab3":"stxr","c81f7c22":"stxr","883f06d3":"stxp"}
+    ee=[q for w,mn in excases.items() for q in
+        memory.entries({w:memory.form(int(w,16),mn)},"mem-exclusive") if q[0].endswith("-matched")]
+    (path/"p.S").write_text(oracle.source(ee,memory_layout=True))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
+    syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
+          subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True).splitlines()
+          if ln.split()[-1] in ("safe_stack","data_arena")}
+    worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
+    try:
+        for i,(key,w,_) in enumerate(ee):
+            e={"key":key,"word":w,"form":excases[w]}
+            records=memory.seeds(e,54017,syms["safe_stack"],False,syms,oracle.LAYOUT)
+            actual=worker.ask(i,records)
+            memory.check_matched_store(e,records,actual,syms,oracle.LAYOUT)
+            try: memory.check_matched_store(e,records,b"".join(records),syms,oracle.LAYOUT)
+            except ValueError: pass
+            else: raise ValueError(f"{w}: a store that never wrote was accepted")
+    finally: worker.stop()
+    print("Validated bounded matched store success, including discarded status and paired values.")
+
+    # Cross-check native reference collection with an independently calculated
+    # state for signed/unsigned choices, overflow, and 8/16/32/64-bit stores.
+    # The bytes immediately outside the write and the unwritten upper return
+    # bits are part of the full-state comparison.
+    names={"ldaddal","ldsmaxalb","ldumaxalb","ldsminlh","lduminlh","swpa"}
+    rms=[(f"{n:08x}",mn) for n,mn in memory.synthetic() if mn in names]
+    (path/"p.S").write_text(oracle.source([(w,w,False) for w,_ in rms],memory_layout=True))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
+    syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
+          subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True).splitlines()
+          if ln.split()[-1] in ("safe_stack","data_arena")}
+    worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
+    try:
+        for index,(w,mn) in enumerate(rms):
+            n=int(w,16); width=1<<(n>>30); bits=width*8; mask=(1<<bits)-1
+            samples=memory.seeds({"word":w,"form":mn},54017,syms["safe_stack"],False,syms,oracle.LAYOUT)
+            expected=[]
+            for sample in samples:
+                result=bytearray(sample)
+                get=lambda r: int.from_bytes(sample[oracle.LAYOUT[f"X{r}"]:oracle.LAYOUT[f"X{r}"]+8],"little")
+                off=oracle.LAYOUT["pre_guard"]+get(1)-syms["data_arena"]
+                old=int.from_bytes(result[off:off+width],"little"); value=get(2)&mask
+                if mn.startswith("ldadd"): new=old+value
+                elif mn.startswith("swp"): new=value
+                else:
+                    order=(lambda x: x-(1<<bits) if x>>(bits-1) else x) if mn.startswith("lds") else (lambda x:x)
+                    new=(min if "min" in mn else max)((old,value),key=order)
+                result[off:off+width]=(new&mask).to_bytes(width,"little")
+                off=oracle.LAYOUT["X3"];result[off:off+8]=old.to_bytes(8,"little")
+                expected.append(result)
+            if worker.ask(index,samples)!=b"".join(expected):
+                raise ValueError(f"{w} {mn}: wrong atomic old value, boundary, memory width or guard")
+    finally: worker.stop()
+    print("Atomic width, wraparound, signed/unsigned extrema, returned old data and guards validated.")
+
+    # Each corpus phase executes inside the *adjacent* complete MOPS group.
+    # A fresh ELF per target makes main/epilogue probes independent of each
+    # other; the answer checks all bytes, end pointers and zero remaining count.
+    cases={"1d010443":"cpyp","1d410443":"cpym","1d810443":"cpye","19c6465a":"setm"}
+    for w,mn in cases.items():
+        selected={w:memory.form(int(w,16),mn)}
+        mops_entries=list(memory.entries(selected,"mem-pair"))
+        (path/"p.S").write_text(oracle.source(mops_entries,memory_layout=True,signal_receipt=True))
+        subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
+        subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
+        syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
+              subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True).splitlines()
+              if ln.split()[-1] in ("safe_stack","data_arena")}
+        e={"key":w,"word":w,"form":mn,"chain":mops_entries[0][2]}
+        records=memory.seeds(e,54017,syms["safe_stack"],False,syms,oracle.LAYOUT)
+        if mn=="cpym":
+            nm=subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True)
+            pc=int(next(ln.split()[0] for ln in nm.splitlines() if ln.endswith(" probe_0")),16)
+            e["pc"]=pc
+            dump=subprocess.check_output(["aarch64-linux-gnu-objdump","-d",path/"probe"],text=True)
+            e["mops_prerequisites"]=oracle.mops_prerequisites(e,dump)
+            first=e["mops_prerequisites"][0]
+            # Cortex-A72 lacks MOPS. The same real QEMU guest must first
+            # fault on the P word; this synthetic capability receipt only
+            # exercises the classifier, not the formal native reference.
+            absent=check.Worker(["qemu-aarch64","-cpu","cortex-a72",str(path/"probe")])
+            caught=None
+            try: absent.ask(0,records)
+            except check.sigill_protocol.GuestFault as exc: caught=exc
+            finally: exit_code=absent.stop()
+            if caught is None: raise ValueError("MOPS prerequisite fault not observed")
+            fact={**e,"status":"native-mops-feature-unavailable","native_hwcap2":0,
+                  "guest_fault_pc":caught.address,"guest_fault_word":first["word"],
+                  "guest_fault_number":caught.number,"guest_fault_stage":"formal",
+                  "guest_fault_input":caught.sample,"signal":-4,"process_exit":exit_code}
+            assert check.native_mops_feature_unavailable(fact,e)
+            assert not check.exact_memory_sigill(fact,e)
+            for mutation in ({"native_hwcap2":None},{"native_hwcap2":check.HWCAP2_MOPS},
+                             {"guest_fault_pc":e["pc"]},{"guest_fault_word":w},
+                             {"process_exit":-9},{"guest_fault_input":1}):
+                assert not check.native_mops_feature_unavailable({**fact,**mutation},e)
+            positive={**e,"status":"passed","source":"qemu-mops-native-feature-unavailable","mops_value_verified":True}
+            assert check.memory_reference_kind(positive["source"],e,fact,positive)=="value"
+            assert check.memory_reference_kind(positive["source"],e,fact,{**positive,"mops_value_verified":False}) is None
+            assert check.memory_reference_kind("native+qemu-undefined",e,fact,positive) is None
+            print("Independent no-MOPS CPU faults at prerequisite P; verified QEMU-only oracle, missing capability/value rejected.")
+        worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
+        try: actual=worker.ask(0,records)
+        finally: worker.stop()
+        memory.mops_result(e,records,actual,syms,oracle.LAYOUT,True)
+        damaged=bytearray(actual);damaged[oracle.LAYOUT["memory"]+112]^=1
+        try: memory.mops_result(e,records,damaged,syms,oracle.LAYOUT,True)
+        except ValueError as err:
+            if "memory byte" not in str(err): raise
+        else: raise ValueError(f"{w}: wrong copied/set byte passed")
+    print("MOPS copy prologue/main/epilogue and set: byte, counter, pointer and flag controls validated.")
+
+    # A zero-filled read-only pad would let an always-zero literal load pass.
+    # Check the value at the *exact* extreme signed location in the ELF image.
+    words=("58800000","587fffe0")
+    literal=path/"pattern.bin"
+    import struct
+    literal.write_bytes(b"".join(struct.pack("<I",(i*65537+0x9e3779b9)&0xffffffff)
+                                  for i in range((2*1048576+16)//4)))
+    (path/"p.S").write_text(oracle.source([(w,w,False) for w in words],literal_pattern=literal,memory_layout=True))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
+    subprocess.run(["aarch64-linux-gnu-objcopy","-O","binary","-j",".text",path/"probe",path/"text"],check=True)
+    syms={ln.split()[-1]:int(ln.split()[0],16) for ln in
+          subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True).splitlines()
+          if ln.split()[-1] in ("safe_stack","data_arena","probe_0","probe_1","_start")}
+    code=(path/"text").read_bytes()
+    worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
+    try:
+        for i,w in enumerate(words):
+            sample=memory.seeds({"word":w,"form":"ldr"},54017,syms["safe_stack"],False,syms,oracle.LAYOUT)[0]
+            outside=syms[f"probe_{i}"]-syms["_start"]+(-1048576 if i==0 else 1048572)
+            result=bytearray(sample)
+            expected=code[outside:outside+8]
+            if len(expected)!=8 or expected==bytes(8): raise ValueError(f"{w}: vacuous literal check")
+            result[oracle.LAYOUT["X0"]:oracle.LAYOUT["X0"]+8]=expected
+            if worker.ask(i,[sample])!=bytes(result): raise ValueError(f"{w}: incorrect literal address/value")
+    finally: worker.stop()
+    print("Both signed literal endpoints returned their actual unique ELF payload.")
+
+# Use a real QEMU guest SIGILL with SP inside our own measured data arena.
+# The separate signal stack proves this receipt does not rely on the operand SP.
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)
+    (path/"p.S").write_text(oracle.source([("00000000","00000000",False)],
+                                       signal_receipt=True,memory_layout=True))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"p.o",path/"p.S"],check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"probe",path/"p.o"],check=True)
+    sym={ln.split()[-1]:int(ln.split()[0],16) for ln in
+         subprocess.check_output(["aarch64-linux-gnu-nm",path/"probe"],text=True).splitlines()
+         if ln.split()[-1] in ("safe_stack","data_arena","probe_0")}
+    target={"word":"00000000","pc":sym["probe_0"]}
+    arg=bytearray(oracle.seeds("0b020020",54017,sym["safe_stack"])[0])
+    offset=oracle.LAYOUT["SP"]
+    arg[offset:offset+8]=(sym["data_arena"]+16).to_bytes(8,"little")
+    worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"probe")])
+    caught=None
+    try: worker.ask(0,[bytes(arg)])
+    except check.sigill_protocol.GuestFault as exc: caught=exc
+    finally: code=worker.stop()
+    if caught is None: raise ValueError("private-SP SIGILL probe returned no guest wire fault")
+    row={**target,"guest_fault_pc":caught.address,"guest_fault_word":target["word"],
+         "guest_fault_number":caught.number,"guest_fault_input":caught.sample,
+         "guest_fault_stage":"formal","process_exit":code,"signal":-4}
+    assert check.exact_memory_sigill(row,target)
+    for mutation in ({"process_exit":-9},{"guest_fault_word":"00000001"},
+                     {"guest_fault_pc":target["pc"]+4},{"guest_fault_stage":"warm"},
+                     {"guest_fault_input":1},{"guest_fault_number":11}):
+        assert not check.exact_memory_sigill({**row,**mutation},target)
+    native={**row,"status":"native-unsupported"}
+    qemu={**row,"status":"undefined-confirmed"}
+    assert check.memory_reference_kind("native+qemu-undefined",target,native,qemu)=="dual-sigill"
+    assert check.memory_reference_kind("native+qemu-undefined",target,{**native,"process_exit":-9},qemu) is None
+    assert check.memory_reference_kind("native+qemu-undefined",target,native,None) is None
+    assert check.memory_reference_kind("native+qemu",target,native,qemu) is None
+    print("Independent QEMU SIGILL uses a separate signal stack; wrong word/PC/stage/exit rejected.")
 # The host tracer and ISA checks belong to the same cheap CI protocol gate.
 subprocess.run([sys.executable, "-I", "-B", str(oracle.HERE/"test-fp-protocol.py")], check=True)

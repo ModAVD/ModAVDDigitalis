@@ -63,7 +63,7 @@ def read_corpus(path,allow_empty=False):
     return rows
 
 
-def inventory_check(rows,base):
+def inventory_check(rows,base,base_memory_pending=None,base_aux_pending=None):
     selected,original=inventory(rows)
     pending=read_corpus(HERE/"not-yet-tested.txt",allow_empty=True)
     missing={k:v for k,v in rows.items() if k not in original}
@@ -74,6 +74,11 @@ def inventory_check(rows,base):
         prev=read_corpus(base,allow_empty=True)
         if set(pending.items())-set(prev.items()):
             raise ValueError("pending list grew or changed")
+    if base_memory_pending is not None or base_aux_pending is not None:
+        mem=OWNERS.get("mem-offset")
+        if mem is None:
+            raise ValueError("memory descriptor missing despite baseline pending inventories")
+        mem.compare_pending_baselines(base_memory_pending,base_aux_pending)
     return selected,original,pending
 
 
@@ -144,7 +149,7 @@ def adr(reg,label):
     return [f"adrp {reg},{label}",f"add {reg},{reg},:lo12:{label}"]
 
 
-def source(entries,heavy_only=frozenset(),signal_receipt=False):
+def source(entries,heavy_only=frozenset(),literal_pattern=None,signal_receipt=False,memory_layout=False):
     # All control metadata lives in ordinary fixed objects. No tested stack
     # address is dereferenced. TPIDR_EL0 is used solely as an X30 scratch slot
     # after leaving the instruction region, then restored before service I/O.
@@ -162,21 +167,30 @@ def source(entries,heavy_only=frozenset(),signal_receipt=False):
     for ix,(key,word,chain) in enumerate(entries):
         out += [".balign 16"]
         start_label=f"probe_{ix}"
-        if word in heavy_only:
+        leading=chain.get("leading",[]) if isinstance(chain,dict) else []
+        if word in heavy_only or leading:
             start_label=f"hot_{ix}"
             # ORR XZR,XZR,XZR changes no recorded architectural state and has
             # a lite translation, letting a hot region grow over a heavy-only
             # target such as CLS. The tested PC remains a separate symbol.
-            out += [f".global {start_label}",f"{start_label}:",".inst 0xaa1f03ff"]
+            out += [f".global {start_label}",f"{start_label}:"]
+            if word in heavy_only: out.append(".inst 0xaa1f03ff")
+            out.extend(leading)
         out += [f".global probe_{ix}",f"probe_{ix}:",f".inst 0x{word}"]
-        if isinstance(chain,(list,tuple)):
+        if isinstance(chain,dict):
+            out.extend(chain.get("after",[]))
+        elif isinstance(chain,(list,tuple)):
             out.extend(chain)
         elif chain:
             rd=int(word,16)&31
             if rd!=31:
                 out.append(f"eor x25,x25,x{rd}")
             out.append("adc x26,x26,x27")
-        out += [f".global end_{ix}",f"end_{ix}:","b capture",".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
+        out += [f".global end_{ix}",f"end_{ix}:"]
+        # Test-only bookkeeping after the measured block (e.g. the bounded
+        # retry branch of a legal LL/SC operation), before capturing state.
+        if isinstance(chain,dict): out.extend(chain.get("outside",[]))
+        out += ["b capture",".balign 16","entry_"+str(ix)+":",*adr("x30","meta"),"ldr x30,[x30,#24]"]
         # Initialize scratch memory and its two canaries before loading guest V registers.
         out += adr("x29","data_arena")
         start=LAYOUT["pre_guard"]
@@ -190,7 +204,9 @@ def source(entries,heavy_only=frozenset(),signal_receipt=False):
         for i in range(0,30,2): out.append(f"ldp x{i},x{i+1},[x30,#{LAYOUT[f'X{i}']}]")
         # Entry follows its measured site. The jump is always backward, so
         # forward-region fusion cannot consume the test point's hot counter.
-        out += [f"ldr x30,[x30,#{LAYOUT['X30']}]",f"b {start_label}"]
+        out.append(f"ldr x30,[x30,#{LAYOUT['X30']}]")
+        if isinstance(chain,dict): out.extend(chain.get("before",[]))
+        out.append(f"b {start_label}")
     sites=out[sites_at:]
     del out[sites_at:]
     # Put capture below every target so no last forward branch can merge
@@ -221,31 +237,71 @@ def source(entries,heavy_only=frozenset(),signal_receipt=False):
             "mov x2,x13","mov x8,#64","svc #0","cmp x0,#0","b.le failed","add x12,x12,x0",
             "subs x13,x13,x0","b.ne write_loop","ret","failed:","mov x0,#1","b exit","eof:","mov x0,#0",
             "exit:","mov x8,#93","svc #0"]
+    # Relocations of literal instructions are part of the issued encoding. Keep
+    # the entire signed imm19:00 range inside our read-only executable segment,
+    # even for the first/last probe. No candidate word is rewritten.
+    literal=memory_layout and any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries)
+    if literal:
+        if literal_pattern is None: raise ValueError("missing address-specific literal payload")
+        lit=json.dumps(str(literal_pattern.resolve()))
+        out += [".balign 16",f".incbin {lit},0,1048576"]
     out += sites
+    if literal: out += [".balign 16",f".incbin {lit},1048576,1048592"]
     out += [".section .rodata",".balign 8","entry_table:"]
     out += [f".quad entry_{ix}" for ix in range(len(entries))]
     out += ['warm_byte: .ascii "W"',".data",".byte 0",".bss",".balign 16","header: .skip 24","meta: .skip 32",
             "original_tls: .skip 8",".balign 16",f"state: .skip {RECORD}",
-            f"data_arena: .skip {LAYOUT.size-start}",f"seed_buf: .skip {RECORD*MAX_CASES}",
+            ]
+    if memory_layout:
+        # Only the memory batches use this larger/aligned mapping. Do not
+        # relocate the already reviewed integer and FP fixtures.
+        out += [".balign 65536",".skip 65392",f"data_arena: .skip {LAYOUT.size-start}",
+                ".balign 4096",".skip 4096","exclusive_other: .skip 32"]
+    else:
+        out.append(f"data_arena: .skip {LAYOUT.size-start}")
+    out += [f"seed_buf: .skip {RECORD*MAX_CASES}",
             ".balign 4096",".skip 8192","safe_stack:",'.section .note.GNU-stack,"",%progbits']
     if signal_receipt:
         import sigill_protocol
-        sigill_protocol.install(out)
+        sigill_protocol.install(out,alternate_stack=memory_layout)
     return "\n".join(out)+"\n"
+
+
+def mops_prerequisites(entry,asm):
+    chain=entry["chain"]
+    if not isinstance(chain,dict) or not chain.get("mops"):
+        return []
+    leading=chain.get("leading",[])
+    words={int(m[1],16):m[2] for m in re.finditer(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+",asm,re.M)}
+    sites=[]
+    for i,op in enumerate(leading):
+        match=re.fullmatch(r"\.inst 0x([0-9a-f]{8})",op)
+        pc=entry["pc"]-4*(len(leading)-i)
+        if not match or words.get(pc)!=match[1]:
+            raise ValueError(f"{entry['key']}: prerequisite raw word/PC absent from actual ELF")
+        sites.append({"pc":pc,"word":match[1]})
+    return sites
 
 
 def build(args):
     rows=read_corpus(args.corpus)
-    selected,original,pending=inventory_check(rows,args.base_list)
+    selected,original,pending=inventory_check(rows,args.base_list,args.base_memory_pending,args.base_aux_pending)
     args.output.mkdir(parents=True,exist_ok=True)
-    entries=plan_entries(selected,args.category)
+    active_entries=plan_entries(selected,args.category)
+    active_keys={k for k,_,_ in active_entries}
+    memory_layout=args.category.startswith("mem-")
+    # Keep the exact old ELF entry-table and address layout when a memory word
+    # returns to the pending list. Only active_keys appear in the executable
+    # test manifest; reserved slots are metadata and are never requested.
+    layout_selected=OWNERS[args.category].layout_inventory(rows)[0] if memory_layout else selected
+    entries=plan_entries(layout_selected,args.category) if memory_layout else active_entries
     tiers={}
     for line in (args.inventory/"tiers.txt").read_text().splitlines():
         word,lite,heavy=line.split()
         if word in tiers:
             raise ValueError(f"duplicate tier: {word}")
         tiers[word]=(lite=="1",heavy=="1")
-    if set(selected)-tiers.keys():
+    if (set(selected)|set(layout_selected))-tiers.keys():
         raise ValueError("missing tier receipts before generation")
     heavy_only={word for word,(lite,heavy) in tiers.items() if not lite and heavy}
     manifest={"category":args.category,"seed":args.seed,"weekly":args.weekly,
@@ -259,25 +315,47 @@ def build(args):
     subprocess.run(["ld","-static","-o",caps,cap_obj],check=True)
     cap_obj.unlink()
     manifest["caps_elf"]=caps.name
+    literal_pattern=None
+    if memory_layout and any(int(w,16)&0x3b000000==0x18000000 for _,w,_ in entries):
+        literal_pattern=args.output/"literal-payload.bin"
+        # Unique nonzero-ish dwords at every offset, so a nearby or wrongly
+        # sign-extended literal address does not silently load the same zeros.
+        literal_pattern.write_bytes(b"".join(struct.pack("<I",(i*65537+0x9e3779b9)&0xffffffff)
+                                             for i in range((2*1048576+16)//4)))
     for lo in range(0,len(entries),128):
         chunk=entries[lo:lo+128]; elf=args.output/f"probe-{lo//128:03d}"
         src=elf.with_suffix(".S"); obj=elf.with_suffix(".o")
-        src.write_text(source(chunk,heavy_only,signal_receipt=getattr(OWNERS[args.category],"observe_tiers",False)))
+        src.write_text(source(chunk,heavy_only,literal_pattern,
+                              signal_receipt=memory_layout or getattr(OWNERS[args.category],"observe_tiers",False),
+                              memory_layout=memory_layout))
         subprocess.run(["as","-o",obj,src],check=True)
         subprocess.run(["ld","-static","-o",elf,obj],check=True)
         syms=subprocess.check_output(["nm","-n",elf],text=True)
         addresses={m[2]:int(m[1],16) for m in re.finditer(r"^([0-9a-f]+)\s+\S\s+(data_arena|safe_stack|probe_\d+|hot_\d+|end_\d+)$",syms,re.M)}
-        asm=subprocess.check_output(["objdump","-d",elf],text=True)
-        dis={int(m[1]):m[2].strip() for m in re.finditer(
-              r"^\s*[0-9a-f]+ <probe_(\d+)>:\n\s*[0-9a-f]+:\s+[0-9a-f]+\s+([^\n]+)",asm,re.M)}
-        if len(dis)!=len(chunk): raise ValueError(f"probe site missing: {elf}")
-        manifest["chunks"].append({"elf":elf.name,"stack":addresses["safe_stack"],
-            "symbols":{"data_arena":addresses["data_arena"],"safe_stack":addresses["safe_stack"]},"entries":[
+        pcs=[addr for name,addr in addresses.items() if name.startswith("probe_")]
+        asm=subprocess.check_output(["objdump","-d","--start-address="+str(min(pcs)-16),
+                                     "--stop-address="+str(max(pcs)+8),elf],text=True)
+        decoded={int(m[1]):(m[2],m[3].strip()) for m in re.finditer(
+              r"^\s*[0-9a-f]+ <probe_(\d+)>:\n\s*[0-9a-f]+:\s+([0-9a-f]{8})\s+([^\n]+)",asm,re.M)}
+        if len(decoded)!=len(chunk) or any(decoded[ix][0]!=w for ix,(_,w,_) in enumerate(chunk)):
+            raise ValueError(f"probe site missing or raw word changed: {elf}")
+        dis={ix:value[1] for ix,value in decoded.items()}
+        entry_records=[
             {"key":k,"word":w,"chain":c,"pc":addresses[f"probe_{ix}"],"hot_pc":addresses.get(f"hot_{ix}",addresses[f"probe_{ix}"]),"end_pc":addresses[f"end_{ix}"],"asm":dis[ix],
-             "index":ix,"form":selected[w].name,"original":w in original}
-            for ix,(k,w,c) in enumerate(chunk)]})
+             "index":ix,"form":layout_selected[w].name,"original":w in original}
+            for ix,(k,w,c) in enumerate(chunk)]
+        for entry in entry_records:
+            if isinstance(entry["chain"],dict) and entry["chain"].get("mops"):
+                entry["mops_prerequisites"]=mops_prerequisites(entry,asm)
+        chunk_record={"elf":elf.name,"stack":addresses["safe_stack"],
+            "symbols":{"data_arena":addresses["data_arena"],"safe_stack":addresses["safe_stack"]},
+            "entries":[e for e in entry_records if e["key"] in active_keys]}
+        if memory_layout:
+            chunk_record["pending_layout_slots"]=[e for e in entry_records if e["key"] not in active_keys]
+        manifest["chunks"].append(chunk_record)
         src.unlink();obj.unlink()
-    if not entries: raise ValueError("empty category")
+    if literal_pattern is not None: literal_pattern.unlink()
+    if not active_entries: raise ValueError("empty active category")
     (args.output/"manifest.json").write_text(json.dumps(manifest,indent=2))
 
 
@@ -286,6 +364,8 @@ if __name__=="__main__":
     p.add_argument("--corpus",type=Path,required=True)
     p.add_argument("--inventory",type=Path,required=True)
     p.add_argument("--base-list",type=Path,required=True)
+    p.add_argument("--base-memory-pending",type=Path)
+    p.add_argument("--base-aux-pending",type=Path)
     p.add_argument("--seed",type=int,default=54017)
     p.add_argument("--weekly",action="store_true")
     p.add_argument("--category",choices=CATEGORIES,required=True)

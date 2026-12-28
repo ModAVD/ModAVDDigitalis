@@ -1,5 +1,5 @@
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 0620b03..ab81c23 100644
+index 1e8bc56..7910515 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 @@ -389,6 +389,28 @@ void HeavyOptimizerFrontend::Branch(int32_t offset) {
@@ -32,10 +32,10 @@ index 0620b03..ab81c23 100644
  // Mirrors lite_translator.h::BranchRegister, which does NOT mask the top byte
  // (no TBI): it simply exits indirect to `target`.
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
-index cf68fda..38582a2 100644
+index 2ea8abd..b5b1e6a 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
-@@ -316,6 +316,9 @@ class HeavyOptimizerFrontend {
+@@ -322,6 +322,9 @@ class HeavyOptimizerFrontend {
    // byte (it just exits indirect to `target`).
    void BranchRegister(Register target, bool is_link);
  
@@ -46,7 +46,7 @@ index cf68fda..38582a2 100644
    void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset);
  
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index 3a6e8dd..7c75fb0 100644
+index edb1363..ed317ca 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 @@ -718,6 +718,193 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, InlineLoopLeafRejectsUnsafeForms) {

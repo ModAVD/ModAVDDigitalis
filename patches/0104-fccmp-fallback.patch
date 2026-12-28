@@ -1,5 +1,5 @@
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 6168924..f959f55 100644
+index fc806c1..aac808b 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 @@ -485,6 +485,112 @@ static x86_64::Assembler::Condition EmitHostCondition(
@@ -145,10 +145,10 @@ index 6168924..f959f55 100644
  
    builder_.StartBasicBlock(merge_bb);
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
-index e634dbe..24eb6c6 100644
+index e29bee6..1df3eef 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
-@@ -1178,6 +1178,10 @@ class HeavyOptimizerFrontend {
+@@ -1184,6 +1184,10 @@ class HeavyOptimizerFrontend {
                        MachineBasicBlock* then_bb,
                        MachineBasicBlock* else_bb);
  
@@ -159,7 +159,7 @@ index e634dbe..24eb6c6 100644
    // The AND, optional XOR and store of an EmitMaterializeNZCV sequence that
    // ends the current block, or is followed only by gap instructions, taken out
    // so that a B.cond can test the host flags its ReadFlags still sees.
-@@ -1416,6 +1420,11 @@ class HeavyOptimizerFrontend {
+@@ -1422,6 +1426,11 @@ class HeavyOptimizerFrontend {
    ArenaVector<CondBranchTest> cond_branch_tests_;
    ArenaVector<ScalarCompare> fp_compares_;
  
@@ -172,10 +172,10 @@ index e634dbe..24eb6c6 100644
    static constexpr void UNUSED_ARGS(const T&...) {}
  };
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index f4a3a90..04e7dda 100644
+index fd244cc..491e94a 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-@@ -9081,6 +9081,72 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FccmpSNeCondFalseWritesImm) {
+@@ -9156,6 +9156,72 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FccmpSNeCondFalseWritesImm) {
    ExpectNZCV(state_, /*n=*/false, /*z=*/true, /*c=*/true, /*v=*/false);
  }
  

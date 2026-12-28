@@ -1,5 +1,5 @@
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index 0cca0c2..3a6e8dd 100644
+index 926aa36..edb1363 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 @@ -661,6 +661,63 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, InlineLoopLeafCoversRetButExitsAtFallthr
