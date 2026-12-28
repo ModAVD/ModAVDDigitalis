@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Describe wrong independent results without relaxing any comparison or registry."""
+from collections import defaultdict
+import json
+from pathlib import Path
+
+
+COUNTS=("value","nan","flags","fpsr","nzcv","qc","qc_lost","derived")
+
+
+def field(record,layout,name):
+    off,size=layout.offset[name]
+    return bytes(record[off:off+size])
+
+
+def fpcr_group(value):
+    if not value: return "default"
+    used=(3<<22)|(1<<19)|(1<<24)|(1<<25)
+    groups=[name for name,bit in (("FZ",24),("DN",25),("FZ16",19)) if value&(1<<bit)]
+    if rounding:=((value>>22)&3): groups.append(f"RM{rounding}")
+    if value&~used: groups.append(f"other=0x{value&~used:x}")
+    return "+".join(groups)
+
+
+def is_nan(raw,kind=None):
+    if kind=="bf16": exponent,fraction=8,7
+    else: exponent,fraction={2:(5,10),4:(8,23),8:(11,52)}[len(raw)]
+    value=int.from_bytes(raw,"little")
+    return (value>>fraction)&((1<<exponent)-1)==(1<<exponent)-1 and bool(value&((1<<fraction)-1))
+
+
+def lane_kind(old,new,lanes):
+    """Every changed byte must be within a demonstrated floating output lane."""
+    covered=set()
+    nan=False
+    for lane in lanes:
+        off,width=lane[:2]; kind=lane[2] if len(lane)>2 else None
+        if width not in (2,4,8) or not 0<=off<=len(old)-width:
+            raise ValueError("invalid severity lane declaration")
+        indices=set(range(off,off+width))
+        if indices&covered: raise ValueError("overlapping severity lanes")
+        covered.update(indices)
+        a,b=old[off:off+width],new[off:off+width]
+        if a==b: continue
+        # Any NaN-to-NaN representation difference is separate; a finite/NaN
+        # substitution or a changed non-result/upper register byte is real.
+        if not (is_nan(a,kind) and is_nan(b,kind)): return "value"
+        nan=True
+    if any(old[i]!=new[i] for i in range(len(old)) if i not in covered): return "value"
+    return "nan" if nan else "same"
+
+
+def classify(owner,entry,blob,expected,actual,layout):
+    # The vector descriptor exposes typed result lanes; its same assembly-based
+    # description is also valid for scalar FP output arrangements. Raw FMOV,
+    # conversions to integer and condition masks are deliberately not typed.
+    from vector import severity_lanes
+    typed=owner.severity_lanes(entry) if hasattr(owner,"severity_lanes") else severity_lanes({**entry,"form":entry["asm"].split()[0]})
+    diff={name for name in layout.offset if field(expected,layout,name)!=field(actual,layout,name)}
+    derived=set()
+    recovered=None
+    if hasattr(owner,"severity_consumers"):
+        derived=owner.severity_consumers(entry,blob,expected,actual,layout)
+    elif entry["key"].endswith("-consumer") and len(typed)==1:
+        # Accepted scalar consumer: EOR V24.16B,Vd.16B,V25.16B. Prove the
+        # exact captured bytes, not just the destination register's name.
+        reg=next(iter(typed)); d=int(reg[1:]); chain=entry.get("chain")
+        if isinstance(chain,(tuple,list)) and chain and chain[0]==f"eor v24.16b,v{d}.16b,v25.16b":
+            base=field(blob,layout,"V25")
+            xor=lambda a,b:bytes(x^y for x,y in zip(a,b))
+            if d==24 and "V25" not in diff:
+                # EOR overwrites the producer itself; invert the known operand.
+                recovered=(xor(field(expected,layout,reg),base),xor(field(actual,layout,reg),base))
+            elif d!=24:
+                if d==25: ebase,abase=field(expected,layout,reg),field(actual,layout,reg)
+                else: ebase=abase=base
+                if (field(expected,layout,"V24")==xor(field(expected,layout,reg),ebase) and
+                        field(actual,layout,"V24")==xor(field(actual,layout,reg),abase)):
+                    derived.add("V24")
+    flags=diff&{"FPSR","NZCV"}
+    primary=diff-flags-derived
+    kinds=[]
+    for name in primary:
+        a,b=field(expected,layout,name),field(actual,layout,name)
+        if name in typed:
+            if recovered is not None: a,b=recovered
+            kinds.append(lane_kind(a,b,typed[name]))
+        else: kinds.append("value")
+    numeric="value" in kinds or (bool(diff&derived) and "nan" not in kinds)
+    kind="value" if numeric else "nan" if "nan" in kinds else "flags"
+    qc_mask=1<<27
+    e=int.from_bytes(field(expected,layout,"FPSR"),"little")
+    a=int.from_bytes(field(actual,layout,"FPSR"),"little")
+    return {"kind":kind,"fpcr":int.from_bytes(field(blob,layout,"FPCR"),"little"),
+            "fpsr":"FPSR" in flags,"nzcv":"NZCV" in flags,"qc":bool((e^a)&qc_mask),
+            "qc_lost":bool(e&qc_mask and not a&qc_mask),
+            "derived":sorted(diff&derived) if kind=="nan" else [],
+            "derived_overwrite":bool(recovered is not None and kind=="nan")}
+
+
+class Report:
+    def __init__(self,owner,entry,mode,paths,seed,layout):
+        self.owner,self.entry,self.mode,self.paths,self.seed,self.layout=owner,entry,mode,paths,seed,layout
+        self.counts=defaultdict(lambda:{k:0 for k in COUNTS})
+        self.details=[]
+    def add(self,i,blob,expected,actual,observed):
+        c=classify(self.owner,self.entry,blob,expected,actual,self.layout)
+        tier=self.paths[i]
+        group=fpcr_group(c["fpcr"])
+        row=self.counts[tier+"|"+group]
+        row[c["kind"]]+=1
+        for k in ("fpsr","nzcv","qc","qc_lost"):
+            row[k]+=int(c[k])
+        row["derived"]+=int(bool(c["derived"]) or c["derived_overwrite"])
+        if c["kind"]=="value" and group in ("default","FZ"):
+            self.details.append({**observed,"encoding":self.entry["word"],"asm":self.entry["asm"],
+                                 "seed":self.seed,"tier":tier,"fpcr":c["fpcr"],"group":group,
+                                 "input_bytes":blob.hex(),"derived":c["derived"]})
+    def as_dict(self): return {"counts":dict(self.counts),"details":self.details}
+
+
+def summarize(by_key):
+    totals=defaultdict(lambda:{k:0 for k in COUNTS})
+    details=[]
+    for key,modes in by_key.items():
+        for mode,entry in modes.items():
+            report=entry.get("severity",{})
+            for k,counts in report.get("counts",{}).items():
+                tier,group=k.split("|",1)
+                total=totals[mode,tier,group]
+                for name in COUNTS: total[name]+=counts[name]
+            details.extend(report.get("details",[]))
+    lines=["## Wrong-result severity (each input once; flag columns may overlap)",
+           "No mismatch is waived by this classification. NaN-to-NaN representation differences and exact consumer propagation are kept as raw wrong results.","",
+           "| Mode | Actual tier | FPCR | Different value | NaN representation only | Flags only | FPSR | NZCV | QC differs | QC lost | Derived NaN |",
+           "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for (mode,tier,group),counts in sorted(totals.items()):
+        lines.append(f"| {mode} | {tier} | {group} | "+" | ".join(str(counts[k]) for k in COUNTS)+" |")
+    details.sort(key=lambda d:(d["group"]!="default",d["asm"].split()[0],d["mode"],d["key"],d["case"]))
+    # Untruncated artifact: every severe case with exact inputs, expected and
+    # actual bytes, mode and actual tier. The step summary stays below 1 MiB.
+    with Path("severity-default-fz.jsonl").open("w") as f:
+        for d in details: f.write(json.dumps(d,separators=(",",":"))+"\n")
+    lines.extend(["",f"Default/FZ-only genuine value discrepancies: {len(details)}; the complete grouped per-input evidence is in `severity-default-fz.jsonl`."])
+    full=["## Default / FZ-only genuine value discrepancies (complete index)"]
+    previous=None
+    for d in details:
+        group=(d["group"],d["asm"].split()[0])
+        if group!=previous:
+            full.extend(["",f"### {group[0]} / {group[1]}"]); previous=group
+        full.append(f"- `{d['key']}` {d['asm']}, case {d['case']} {d['mode']}/{d['tier']}, input `{d['input']}`: "+
+                    "; ".join(f"{v['field']} {v['expected']} -> {v['actual']}" for v in d["diffs"]))
+    return lines,full

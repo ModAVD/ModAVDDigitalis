@@ -201,6 +201,10 @@ def blank(layout, stack):
     return bytes(block)
 
 
+def tail_inputs(seed, weekly):
+    return 16 if weekly else 1 if seed != 54017 else 0
+
+
 def seeds(entry, seed, stack, weekly, symbols, layout):
     # Blobs must be byte-identical in the native, QEMU and all translator runs.
     n = int(entry["word"], 16)
@@ -230,7 +234,8 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
     fp_source = floating and op not in ("scvtf", "ucvtf")
     blobs = []
     base = blank(layout, stack)
-    rng = random.Random(seed ^ n)
+    rng = random.Random(54017 ^ n)
+    rng_tail = random.Random((seed << 32) ^ n ^ 0x71a90)
     if floating:
         # Worker warms a site with blobs[0]. A payload NaN in that first
         # vector might exit translated code during every warm iteration; put
@@ -253,7 +258,7 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
     extra = 32 if floating else (16 if table or saturating else 4)
     walk_start = fixed + extra
     random_start = walk_start + 32
-    for i in range(random_start + (16 if weekly else 1)):
+    for i in range(random_start + 1 + tail_inputs(seed,weekly)):
         block = bytearray(base)
         a, b = divmod(i, INT_P)
         phase = i % 32
@@ -273,7 +278,7 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
                 value = lane_table(w, size, fp_source and r.startswith("V"),
                                    op.startswith("bf"))[p]
             elif i >= random_start:
-                value = rng.randbytes(size)
+                value = (rng if i == random_start else rng_tail).randbytes(size)
             elif i >= walk_start:
                 # The 13 boundary patterns above can repeat within a 16-byte
                 # vector. Change a single lane at a time against both a zero
@@ -341,7 +346,7 @@ FLOAT_RESULTS = set("""
     bfcvtn bfcvtn2 bfdot bfmlalb bfmlalt bfmmla fabd fabs fadd faddp famax famin
     fcadd fcmla fcvt fcvtl fcvtl2 fcvtn fcvtn2 fcvtxn fcvtxn2 fdiv fdot fmax
     fmaxnm fmaxnmp fmaxnmv fmaxp fmaxv fmin fminnm fminnmp fminnmv fminp fminv
-    fmla fmlal fmlal2 fmlalb fmlalltb fmlalltt fmlalt fmls fmlsl fmlsl2 fmul
+    fmla fmlal fmlal2 fmlalb fmlalltb fmlalltt fmlalt fmls fmlsl fmlsl2 fmadd fmsub fnmadd fnmsub fnmul fmul
     fmulx fneg frecpe frecps frint32x frint32z frint64x frint64z frinta frinti
     frintm frintn frintp frintx frintz frsqrte frsqrts fscale fsqrt fsub scvtf ucvtf
 """.split())

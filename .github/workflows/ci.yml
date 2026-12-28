@@ -220,7 +220,7 @@ jobs:
   insn-qemu:
     name: QEMU reference (${{ matrix.category }})
     needs: [scripts, component, insn-reference]
-    if: always() && needs.component.result == 'success'
+    if: ${{ !cancelled() && needs.component.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: {contents: read}
@@ -271,7 +271,7 @@ jobs:
   insn:
     name: Instruction (${{ matrix.category }}, ${{ matrix.mode }})
     needs: [scripts, component, insn-reference, insn-qemu]
-    if: always() && needs.component.result == 'success'
+    if: ${{ !cancelled() && needs.component.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: {contents: read}
@@ -303,7 +303,7 @@ jobs:
           python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
             --inventory arm64-host-runner/inventory --mode "$MODE" --results "$MODE.json"
       - name: Demonstrate wrong values are rejected
-        if: matrix.mode == 'interpret-only'
+        if: ${{ !cancelled() && matrix.mode == 'interpret-only' }}
         run: |
           key=$(python3 -c 'import json; rows=json.load(open("interpret-only.json"))["rows"]; print(next(k for k in sorted(rows) if rows[k]["status"] == "passed"))')
           if python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
@@ -335,7 +335,7 @@ jobs:
 
   insn-summary:
     needs: [scripts, component, insn-reference, insn-qemu, insn]
-    if: always() && needs.component.result == 'success'
+    if: ${{ !cancelled() && needs.component.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions: {contents: read}
@@ -357,7 +357,9 @@ jobs:
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           while IFS= read -r cat; do
             mkdir -p "refs/$cat" "results/$cat"
-            tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/manifest.json
+            if ! tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/manifest.json; then
+              rm -f "refs/$cat/manifest.json"
+            fi
             for mode in interpret-only lite-translate-or-interpret two-gear; do
               f="shards/insn-results-$cat-$mode/$mode.json"
               if [[ -f "$f" ]]; then cp "$f" "results/$cat/$mode.json"; fi
@@ -370,6 +372,8 @@ jobs:
           name: insn-coverage
           path: |
             coverage.md
+            severity-default-fz.jsonl
+            guest-sigill-claims.jsonl
             pending.tsv
             deferred.tsv
             native-defined-guest-undefined.tsv

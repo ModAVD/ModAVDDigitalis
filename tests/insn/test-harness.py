@@ -82,3 +82,42 @@ result[oracle.LAYOUT["V1"]]^=1
 if severity_consumers(probe,seed,reference,result,oracle.LAYOUT):
     raise ValueError("incorrect EOR result incorrectly downgraded")
 print("Vector severity follows actual output lanes and exact consumer propagation.")
+
+# CI-only checks: severity metadata never changes the raw comparison. Prove a
+# real high-half error, an integer NaN-looking mask, QC loss and FZ-only grouping.
+import vector, severity, guest_caps
+seed=bytearray(oracle.RECORD)
+reference=bytearray(seed); result=bytearray(seed)
+probe={"key":"0e20f400","word":"0e20f400","form":"fmax","asm":"fmax v0.2s, v1.2s, v2.2s"}
+off=oracle.LAYOUT["V0"]
+reference[off:off+4]=(0x7fc00001).to_bytes(4,"little")
+result[off:off+4]=(0x7fc00002).to_bytes(4,"little")
+if severity.classify(vector,probe,seed,reference,result,oracle.LAYOUT)["kind"]!="nan":
+    raise ValueError("NaN lane representation misclassified")
+result[off+12]=1
+if severity.classify(vector,probe,seed,reference,result,oracle.LAYOUT)["kind"]!="value":
+    raise ValueError("non-result high-half corruption classified as NaN")
+result[off+12]=0
+if severity.classify(vector,{**probe,"form":"fcmeq","asm":"fcmeq v0.2s,v1.2s,v2.2s"},seed,reference,result,oracle.LAYOUT)["kind"]!="value":
+    raise ValueError("NaN-looking integer mask classified as floating result")
+result[:]=reference
+reference[oracle.LAYOUT["FPSR"]+3]=8
+seed[oracle.LAYOUT["FPCR"]+3]=1
+row=severity.classify(vector,probe,seed,reference,result,oracle.LAYOUT)
+if row["kind"]!="flags" or not row["qc_lost"] or severity.fpcr_group(row["fpcr"])!="FZ":
+    raise ValueError("QC/FZ classification incorrect")
+fixed=vector.seeds(probe,54017,0x600000,False,{},oracle.LAYOUT)
+other=vector.seeds(probe,12345,0x600000,False,{},oracle.LAYOUT)
+weekly=vector.seeds(probe,12345,0x600000,True,{},oracle.LAYOUT)
+if (other[:len(fixed)]!=fixed or weekly[:len(fixed)]!=fixed or
+        len(other)-len(fixed)!=vector.tail_inputs(12345,False) or
+        len(weekly)-len(fixed)!=vector.tail_inputs(12345,True)):
+    raise ValueError("reviewed fixed vector inputs change when seed/weekly changes")
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"caps.o",Path(__file__).with_name("guest-caps.S")],check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-o",path/"caps",path/"caps.o"],check=True)
+    receipt=guest_caps.parse(subprocess.check_output(["qemu-aarch64","-cpu","max",path/"caps"]))
+    if guest_caps.claim(receipt,probe)["auxv"]!="yes":
+        raise ValueError("guest capability probe missed QEMU's ARM64 ASIMD")
+print("Strict vector severity, fixed seed retention and guest capability wire validated.")
