@@ -41,3 +41,38 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         worker.stop()
     print("Batched probe, SP-independent capture, warm and repeated measurement validated.")
+
+# Exercise sparse section layout, real destinations and unchanged state before
+# the costly build. Same bytes, same guest PCs, same invariants as the matrix.
+import branch
+with tempfile.TemporaryDirectory() as tmp:
+    path=Path(tmp)
+    words=("10000001","9000001e","14000001","16000000","95ffffff","54000040",
+           "b5ffffe3","b707ffe3","d61f0000","d63f03c0","d65f0020")
+    entries=[(w,w,False) for w in words]
+    fixture=branch.Fixture(entries,set())
+    (path/"b.S").write_text(oracle.source(entries,fixture=fixture))
+    (path/"b.ld").write_text(fixture.linker())
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"b.o",path/"b.S"],check=True)
+    subprocess.run(["aarch64-linux-gnu-ld","-static","-z","max-page-size=65536","-T",path/"b.ld",
+                    "-o",path/"branch",path/"b.o"],check=True)
+    symbols={}
+    for line in subprocess.check_output(["aarch64-linux-gnu-nm",path/"branch"],text=True).splitlines():
+        bits=line.split()
+        if len(bits)==3: symbols[bits[2]]=int(bits[0],16)
+    worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"branch")])
+    try:
+        for i,w in enumerate(words):
+            e={"key":w,"word":w,"pc":symbols[f"probe_{i}"]}
+            inputs=branch.seeds(e,54017,symbols["safe_stack"],False,symbols,oracle.LAYOUT)
+            values=worker.ask(i,inputs)
+            branch.check_reference(e,inputs,values,oracle.LAYOUT,symbols)
+            # A corrupted sentinel must fail even when the remaining bytes,
+            # including the architectural result, exactly match.
+            changed=bytearray(values);changed[oracle.LAYOUT["padding"]]^=1
+            try: branch.check_reference(e,inputs,changed,oracle.LAYOUT,symbols)
+            except ValueError as exc:
+                if "padding" not in str(exc):raise
+            else: raise ValueError(f"{w}: corrupt landing marker was accepted")
+    finally: worker.stop()
+    print("Sparse branch layout, maximum displacements, BLR X30 and sentinel negative control validated.")

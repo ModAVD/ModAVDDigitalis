@@ -1,0 +1,231 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Control-flow fixtures. All executable destinations are owned by this static test ELF."""
+from collections import defaultdict
+from dataclasses import dataclass
+import random
+
+CATEGORIES=("branch-address", "branch-register", "branch-direct", "branch-cond", "branch-test")
+MASK=(1<<64)-1
+PAGE=0x10000
+CENTER=0x54000000
+
+
+@dataclass(frozen=True)
+class Form:
+    name: str
+    category: str
+
+
+def decode(n):
+    if n & 0x1f000000 == 0x10000000:
+        return Form("adrp" if n>>31 else "adr","branch-address")
+    for op, name in ((0xd61f0000,"br"),(0xd63f0000,"blr"),(0xd65f0000,"ret")):
+        if n & 0xfffffc1f == op and (n>>5)&31 != 31:
+            return Form(name,"branch-register")
+    if n & 0x7c000000 == 0x14000000:
+        return Form("bl" if n>>31 else "b","branch-direct")
+    if n & 0xff000000 == 0x54000000:
+        return Form("bc.cond" if n&16 else "b.cond","branch-cond")
+    if n & 0x7e000000 == 0x34000000:
+        return Form("cbnz" if n&(1<<24) else "cbz","branch-test")
+    if n & 0x7e000000 == 0x36000000:
+        return Form("tbnz" if n&(1<<24) else "tbz","branch-test")
+    return None
+
+
+def imm(n,form):
+    if form.category=="branch-direct": return 0,26
+    if form.category=="branch-cond" or form.name in ("cbz","cbnz"): return 5,19
+    if form.name in ("tbz","tbnz"): return 5,14
+    return None
+
+
+def distance(n,form):
+    pos,width=imm(n,form)
+    field=n>>pos & ((1<<width)-1)
+    return 4*(field-(1<<width) if field & (1<<(width-1)) else field)
+
+
+def inventory(rows):
+    selected={}
+    def add(n):
+        form=decode(n)
+        if form and (not imm(n,form) or distance(n,form)!=0):
+            selected[f"{n:08x}"]=form
+    for word in rows: add(int(word,16))
+    for op in (0x10000000,0x90000000):
+        for d in (0,1,-1,-(1<<20),(1<<20)-1):
+            unsigned=d&0x1fffff
+            for rd in (0,30,31):
+                add(op|((unsigned&3)<<29)|((unsigned>>2)<<5)|rd)
+    for op in (0xd61f0000,0xd63f0000,0xd65f0000):
+        for rn in range(31): add(op|(rn<<5))
+    choices=[0x14000000,0x94000000]
+    choices += [0x54000000|o|c for o in (0,16) for c in range(16)]
+    choices += [0x34000003|sf|op for sf in (0,1<<31) for op in (0,1<<24)]
+    choices += [0x36000003|((bit>>5)<<31)|((bit&31)<<19)|op for bit in range(64) for op in (0,1<<24)]
+    for op in choices:
+        pos,width=imm(op,decode(op))
+        for d in (-1,1,-8,8,-(1<<(width-1)),(1<<(width-1))-1):
+            add(op|((d&((1<<width)-1))<<pos))
+    return selected,rows.keys() & selected.keys()
+
+
+def entries(subset,category):
+    for w in sorted(subset): yield w,w,False
+
+
+def seeds(entry,seed,stack,weekly,symbols,layout):
+    n=int(entry["word"],16); form=decode(n); ret=[]
+    # Enumerate every NZCV bit pattern, and both outcomes of bit/zero tests.
+    # Indirect targets alternate between two distinct mapped sentinels.
+    for i in range(16+(32 if weekly else 2)):
+        rng=random.Random((0xb83 if i<16 else seed)+i)
+        buf=bytearray(rng.getrandbits(8) for _ in range(layout.size))
+        def put(name,v):
+            at,size=layout.offset[name]; buf[at:at+size]=v.to_bytes(size,"little")
+        put("SP",stack);put("NZCV",(i%16)<<28);put("FPCR",(i%4)<<22);put("FPSR",i&31);put("padding",0)
+        if form.category=="branch-register":
+            put(f"X{n>>5&31}",symbols["branch_land"+str(1+i%2)])
+        if form.category=="branch-test" and (n&31)!=31:
+            if form.name in ("cbz","cbnz"):
+                lo=(0,1,0x80000000,0xffffffff)[i%4]
+                hi=(0,0xffffffff,0x8abc1234,0x1)[(i//4)%4]
+                put(f"X{n&31}",lo+(hi<<32))
+            else:
+                bit=((n>>31)<<5)|(n>>19&31)
+                v=rng.getrandbits(64); put(f"X{n&31}",(v&~(1<<bit))|((i%2)<<bit))
+        ret.append(bytes(buf))
+    return ret
+
+
+class Fixture:
+    """Place exact corpus words and sentinels at fixed VMAs, without 128 MiB blobs.
+
+    Group disjoint RX sites into actual host-page-sized segments. PT_LOADs and
+    file offsets stay small even for the minimum/maximum imm26 displacements.
+    Never map writable executable memory; no guest mapping is changed at runtime.
+    """
+    def __init__(self,items,heavy_only):
+        self.items=items; self.pages=defaultdict(dict); self.used=set(); self.sites=[]
+        self.code={}
+        for ix,(key,word,_) in enumerate(items):
+            n=int(word,16); f=decode(n)
+            d=distance(n,f) if imm(n,f) else None
+            # Deliberately vary both sub-page bits for ADR/ADRP. Moving the
+            # probe among slots cannot alter its raw immediate or return PC.
+            pc=CENTER+ix*0x2000+(ix*28%0xc00)+0x200
+            while True:
+                addresses={pc-4,pc,pc+4}
+                if d is not None: addresses.add(pc+d)
+                reserved=(0x4f000000,0x59000000)
+                if (not addresses & self.used and
+                        not any((at//PAGE*PAGE in reserved or 0x55000000<=at<0x55200000)
+                                for at in addresses)): break
+                pc+=0x80
+            self.used.update(addresses); self.sites.append(pc)
+            def place(at,lines):
+                page=at//PAGE*PAGE
+                if at in self.pages[page]: raise ValueError(f"colliding fixture word {at:x}")
+                self.pages[page][at]=lines
+            hot=word in heavy_only
+            if hot: place(pc-4,[f".global hot_{ix}",f"hot_{ix}:",".inst 0xaa1f03ff"])
+            place(pc,[f".global probe_{ix}",f"probe_{ix}:",f".inst 0x{word}"])
+            # end_N is inclusive-start/exclusive-end of the one measured word,
+            # even on a taken branch; do not require a discontinuous region.
+            def stub(at,mark):
+                # One four-byte B at each landing PC preserves *all* GPRs/NZCV.
+                # Multiple fixed-address bridges keep every B in imm26 range.
+                bridge="lo" if at<CENTER else "hi"
+                return f"b branch_{bridge}{mark}"
+            mark=1 if d==4 else 0
+            place(pc+4,[f".global end_{ix}",f"end_{ix}:",stub(pc+4,mark)])
+            if d not in (None,4):
+                if d==-4 and hot:
+                    # PC-4 may not be both a landing and a tier prefix.
+                    raise ValueError(f"{word}: preceding target collides with heavy prelude")
+                place(pc+d,[stub(pc+d,1)])
+    def start(self,ix,word,heavy_only):
+        return f"hot_{ix}" if word in heavy_only else f"probe_{ix}"
+    def assembly(self,layout):
+        out=[".text"]
+        # Keep true landing choice separate from architectural state. Preserve
+        # X0/X30 (including BLR X30), every other register, and all flags.
+        for marker in range(3):
+            out += [f".global branch_land{marker}",f"branch_land{marker}:",
+                    "msr tpidr_el0,x30","adrp x30,state","add x30,x30,:lo12:state",
+                    f"str x0,[x30,#{layout['X0']}]",f"mov x0,#{marker}",
+                    f"str x0,[x30,#{layout['padding']}]",f"ldr x0,[x30,#{layout['X0']}]",
+                    "mrs x30,tpidr_el0","b capture"]
+        for side in ("lo","hi"):
+            out += [f'.section .br{side},"ax",@progbits']
+            for marker in range(3):
+                out += [f"branch_{side}{marker}:",f"b branch_land{marker}"]
+        for page,records in sorted(self.pages.items()):
+            # Start at the lowest used address modulo page, not 64K of NOPs.
+            first=min(records)
+            out.append(f'.section .br{page:x},"ax",@progbits')
+            for at,lines in sorted(records.items()):
+                out += [f".org {at-first}",*lines]
+        return "\n".join(out)+"\n"
+    def linker(self):
+        # The two bridge VMAs are close enough for a single branch both from
+        # the outermost landing and to the shared capture routine in .text.
+        groups=[(".brlo",CENTER-0x05000000),(".brhi",CENTER+0x05000000)]
+        groups += [(f".br{p:x}",min(r)) for p,r in sorted(self.pages.items())]
+        segs=[("text",0x55000000,".text : { *(.text) *(.rodata) } :text",5),
+              ("data",0x55100000,".data : { *(.data) } :data\n.bss (NOLOAD) : { *(.bss) } :data",6)]
+        segs += [(f"br{i}",at,f"{name} : {{ *({name}) }} :br{i}",5)
+                 for i,(name,at) in enumerate(groups)]
+        segs.sort(key=lambda seg:seg[1])
+        lines=["ENTRY(_start)","PHDRS {","hdr PT_LOAD FILEHDR PHDRS FLAGS(4);"]
+        lines += [f"{name} PT_LOAD FLAGS({flags});" for name,_,_,flags in segs]
+        lines += ["stack PT_GNU_STACK FLAGS(6);","}","SECTIONS {",
+                  ". = 0x48000000 + SIZEOF_HEADERS;",".hdr : { BYTE(0) } :hdr"]
+        for name,at,section,flags in segs:
+            lines += [f". = 0x{at:x};",section]
+        return "\n".join([*lines,"/DISCARD/ : { *(.note.GNU-stack) *(.comment) }","}"])+"\n"
+
+def check_reference(entry,blobs,raw,layout,symbols):
+    """Prove the fixture observed the intended edges, not just matching no-ops."""
+    n=int(entry["word"],16); form=decode(n); pc=entry["pc"]
+    def signed(v,width):
+        return v-(1<<width) if v&(1<<(width-1)) else v
+    for i,blob in enumerate(blobs):
+        out=bytearray(blob)
+        def get(name):
+            off,size=layout.offset[name];return int.from_bytes(blob[off:off+size],"little")
+        def put(name,value):
+            off,size=layout.offset[name];out[off:off+size]=(value&MASK).to_bytes(size,"little")
+        if form.category=="branch-address":
+            imm21=((n>>5&0x7ffff)<<2)|(n>>29&3); disp=signed(imm21,21)
+            address=pc+disp if form.name=="adr" else (pc&~4095)+4096*disp
+            if (n&31)!=31: put(f"X{n&31}",address)
+            mark=0
+        elif form.category=="branch-register":
+            target=get(f"X{n>>5&31}")
+            destinations={symbols["branch_land"+str(j)]:j for j in (1,2)}
+            mark=destinations[target]
+        elif form.category=="branch-direct":
+            mark=1
+        elif form.category=="branch-cond":
+            nzcv=get("NZCV")>>28; N,Z,C,V=(bool(nzcv&(1<<k)) for k in (3,2,1,0))
+            cc=n&15; taken=(Z,C,N,V,C and not Z,N==V,N==V and not Z,True)[cc//2]
+            if cc&1 and cc!=15: taken=not taken
+            mark=int(taken or distance(n,form)==4)
+        else:
+            val=get(f"X{n&31}") if (n&31)!=31 else 0
+            if form.name in ("cbz","cbnz"):
+                val=val if n>>31 else val&0xffffffff
+                taken=(val==0) if form.name=="cbz" else (val!=0)
+            else:
+                bit=((n>>31)<<5)|(n>>19&31)
+                taken=bool(val&(1<<bit))==(form.name=="tbnz")
+            mark=int(taken or distance(n,form)==4)
+        if form.name in ("bl","blr"): put("X30",pc+4)
+        put("padding",mark)
+        actual=raw[i*layout.size:(i+1)*layout.size]
+        if bytes(out)!=actual:
+            field=next((k for k,(off,sz) in layout.offset.items()
+                        if out[off:off+sz]!=actual[off:off+sz]),"record")
+            raise ValueError(f"{entry['key']} input {i}: reference {field} disagrees with landing/state invariant")

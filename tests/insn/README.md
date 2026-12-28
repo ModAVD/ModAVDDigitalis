@@ -88,3 +88,20 @@ unsupported encoding. An additional deferred-encodings.txt inventories scalar de
 but unverified opcodes and PACGA/MTE operations not covered by this batch.
 The remaining non-integer families need dedicated
 bounded instruction/operand/control-flow templates in subsequent batches.
+
+## Control flow: exact guest addresses
+
+The branch shards execute the *original word*. Fixed-address static ELFs use
+sparse, read/execute-only sections for branch sites and landing markers; the
+signed displacement bits are never rewritten to a local label. A marker is
+recorded in a nonarchitectural slot after preserving X0 and X30. For indirect
+branches, two real destinations alternate. All actual registers, including the
+link after BL or BLR X30, are retained in the comparison. A second check on
+native and QEMU validates each landing, ADR/ADRP result and link against the
+linked PC and also verifies the unchanged remainder of the record. The fast
+protocol job intentionally corrupts a landing marker and requires rejection.
+
+This draft covers nonzero immediate B/BL, B.cond/BC.cond, CBZ/CBNZ,
+TBZ/TBNZ, register BR/BLR/RET, and ADR/ADRP. Zero-distance self-loops,
+CMPBR, authenticated branches/returns and multi-block translation scenarios
+are not claimed by this first checkpoint.

@@ -236,6 +236,12 @@ def main():
                 t=time.monotonic()
                 raw=worker.ask(entry["index"],blobs)
                 timings["measure"]=time.monotonic()-t
+                owner=oracle.OWNERS[meta["category"]]
+                if not digitalis and hasattr(owner,"check_reference"):
+                    try:
+                        owner.check_reference(entry,blobs,raw,oracle.LAYOUT,chunk["symbols"])
+                    except ValueError as exc:
+                        raise ProbeError(str(exc)) from exc
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
                 if profile and row["expected_tier"]=="heavy":
@@ -287,7 +293,7 @@ def main():
                     row["status"]="undefined-confirmed"
                     answer=json.loads((a.reference/"answers"/(key+".json")).read_text())
                     row["source"]=answer["source"]
-                    row["reference_supported"]=answer["source"]=="native+qemu"
+                    row["reference_supported"]=answer["source"] in ("qemu","native+qemu")
                 elif qemu and not defined and code==-signal.SIGILL and native_rows[key].get("signal")==-signal.SIGILL:
                     row["status"]="undefined-confirmed"
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":"native+qemu-undefined"}))
