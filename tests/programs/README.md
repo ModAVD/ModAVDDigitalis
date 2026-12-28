@@ -30,7 +30,9 @@ python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
 
 Use the **same** ELF, fixture and native transcripts on Linux x86-64,
 downloading the component job's host runner and inventory artifacts as the
-workflow does. Verify the host runner hashes before running it:
+workflow does. The kernel's core_pattern must not be a pipe (check.py refuses
+to run otherwise, see below); use a disposable machine where you may change it.
+Verify the host runner hashes before running it:
 
 ```sh
 (cd arm64-host-runner && sha256sum --quiet -c SHA256SUMS)
@@ -140,6 +142,8 @@ discovered child may be added to pending only if it is declared in this PR's
 catalog and absent from the previous catalog. A formerly measured child may
 never go back to pending. The initial reviewed B1 snapshot is the fallback
 baseline until the first squash merge; subsequent checks compare real main.
+CI pins the SHA-256 of those snapshot files, so a PR cannot rewrite the
+baseline together with the lists it protects.
 
 The B1 review audit traced openat through `open_emulation.cc`, ARM64 flag
 conversion and main-executable path handling (proc maps/cpuinfo, paths and

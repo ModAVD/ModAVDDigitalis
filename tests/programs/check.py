@@ -675,6 +675,9 @@ def summarize(args):
     unseen_parents = {f"syscall/{name}" for name in supported - catalog.keys()}
     remaining = (set(items) | unseen_parents | feature_names) - measured
     pending = read_names(args.pending)
+    reused = set(renamed) & (set(items) | pending)
+    if reused:
+        failures.append(f"Retired subitem names must not be used again: {sorted(reused)}")
     if remaining != pending:
         failures.append(f"unlisted not-run: {sorted(remaining-pending)}; measured but still pending: {sorted(pending-remaining)}")
     if args.previous:

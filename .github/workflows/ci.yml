@@ -666,6 +666,30 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {pattern: 'programs-report-*', path: reports}
         continue-on-error: true # The summary itself fails on missing reports, but must still write the table.
+      - name: Verify the pinned fallback lists and prove an edited one is rejected
+        env:
+          # The lists a reviewer approved in the first batch. They stand in for the
+          # base only while it has none, so the PR they protect must not rewrite them.
+          PINS: |
+            7e751ed41edb71c16858ede64fcda62be323b8bb70c6bde4ba0e869bf1018c97  tests/programs/catalog-b1-baseline.json
+            707e8db182781f403381647c7fd36d0a385da5d12376bfc1202d414f5d5ff5d1  tests/programs/features-b1-baseline.txt
+            f51fe236c59683854e7e6a5886a4046dd2d000137b673491ee28789c8a3811e0  tests/programs/pending-b1-baseline.txt
+        run: |
+          set -euo pipefail
+          printf '%s' "$PINS" > pins.sha256
+          sha256sum --strict -c pins.sha256
+          mkdir -p edited/tests/programs
+          cp tests/programs/*-b1-baseline.* edited/tests/programs/
+          grep -q 'syscall/openat/EACCES' edited/tests/programs/catalog-b1-baseline.json
+          sed -i '/syscall\/openat\/EACCES/d' edited/tests/programs/catalog-b1-baseline.json
+          echo syscall/read/bad-descriptor-errno >> edited/tests/programs/pending-b1-baseline.txt
+          failure=0
+          (cd edited && sha256sum --strict -c ../pins.sha256) > edited.log 2>&1 || failure=$?
+          cat edited.log
+          test "$failure" = 1
+          grep -Fx 'tests/programs/catalog-b1-baseline.json: FAILED' edited.log
+          grep -Fx 'tests/programs/features-b1-baseline.txt: OK' edited.log
+          grep -Fx 'tests/programs/pending-b1-baseline.txt: FAILED' edited.log
       - name: Check that every syscall and program feature is accounted for
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
