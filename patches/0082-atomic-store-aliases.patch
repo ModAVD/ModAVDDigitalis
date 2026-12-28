@@ -100,10 +100,10 @@ index 12252744..1f756b7b 100644
          "LockXaddwMemRegInsns",
          "LockXaddlMemRegInsns",
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index c4dbf3e7..999b64da 100644
+index 22416b64..f5a44277 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-@@ -2421,6 +2421,58 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
+@@ -2428,6 +2428,58 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
    // key. Do not use Load and Store here: they would add a tag check, which would
    // pass for the masked base and say nothing about Rn.
    base = ClearTopByte(base);
@@ -163,12 +163,12 @@ index c4dbf3e7..999b64da 100644
    const int32_t resv_addr_off = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_address));
    const int32_t resv_val_off = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_value));
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index 3ff494c7..f0467c85 100644
+index c86938d3..d5c35636 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-@@ -13861,6 +13861,41 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Swp32ZeroExtends) {
+@@ -13867,6 +13867,41 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Swp32ZeroExtends) {
  }
- 
+
  // LSE bitwise fetch-and-op via the heavy CMPXCHG retry loop. Encoders: base
 +// Atomic operations that write the old value to WZR/XZR must still update
 +// exactly one sized operand, preserve the source and settle a pending STLR.
@@ -215,7 +215,7 @@ index 56e4e3ec..e53f200e 100644
 @@ -434,6 +434,47 @@ class Arm64HeavyFaultDifferentialFuzz : public ::testing::Test {
    uint32_t num_data_regs_;
  };
- 
+
 +TEST_F(Arm64HeavyFaultDifferentialFuzz, AtomicStoreAliasPreciseWriteFault) {
 +  for (uint32_t size = 0; size < 4; ++size) {
 +    for (uint32_t op = 0; op < 4; ++op) {
@@ -267,7 +267,7 @@ index df5bc75a..992a5704 100644
 @@ -8099,6 +8099,40 @@ TEST_F(Arm64LiteTranslateRegionTest, LdclrClearsBitsX) {
    EXPECT_EQ(state_.cpu.x[1], 0xFFFFFFFF'FFFFFFFFULL);
  }
- 
+
 +// Atomic operations that write the old value to WZR/XZR must still update
 +// exactly one sized operand, preserve the source and settle a pending STLR.
 +TEST_F(Arm64LiteTranslateRegionTest, AtomicStoreAliasesAllSizesAndOrderings) {
@@ -312,7 +312,7 @@ index b3c13a8f..4178782b 100644
 @@ -419,6 +419,63 @@
    // The fence an earlier STLR left to the loads it has to stay ahead of. Clobbers RAX.
    void PendingStlrFence();  // implemented in .cc
- 
+
 +  // STADD/STCLR/STEOR/STSET need one locked memory operation. Never
 +  // overwrite a mapped guest source when complementing the STCLR operand.
 +  void EmitAtomicStore(const Decoder::LoadStoreExclusiveArgs& args, Assembler::Operand mem) {
@@ -375,7 +375,7 @@ index b3c13a8f..4178782b 100644
      // The address is also the key of the exclusive monitor, so it never keeps a tag.
 @@ -556,6 +613,11 @@
        }
- 
+
        case Decoder::AtomicOp::kLdadd: {
 +        if (args.rt == 31 && args.size <= 3) {
 +          EmitAtomicStore(args, mem);
@@ -387,7 +387,7 @@ index b3c13a8f..4178782b 100644
          Register addend = AllocTempReg();
 @@ -689,11 +751,16 @@
        }
- 
+
        // LSE bitwise atomics (LDCLR/LDSET/LDEOR).
 -      // x86 has no single-instruction equivalent; emit a CMPXCHG retry loop.
 +      // Use a CMPXCHG retry loop when the old value is needed.

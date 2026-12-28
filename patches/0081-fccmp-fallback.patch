@@ -1,11 +1,11 @@
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-index 97595fbb..c4dbf3e7 100644
+index 97595fbb..22416b64 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
-@@ -479,10 +479,115 @@ static x86_64::Assembler::Condition EmitHostCondition(
+@@ -479,6 +479,112 @@ static x86_64::Assembler::Condition EmitHostCondition(
    return HostCond::kZero;
  }
- 
+
 +// The condition on the fallback edge is known, even after FCCMPE. Use the
 +// four Arm immediate bits directly, before they are packed into cpu.flags.
 +static bool HoldsOnImmediate(HeavyOptimizerFrontend::Decoder::Condition cond, uint8_t nzcv) {
@@ -49,10 +49,13 @@ index 97595fbb..c4dbf3e7 100644
 +// Redirect only the immediate arm, keeping its store for any live-out NZCV.
 +// The original test remains the target of direct entries. After ResolveJumps
 +// the existing FpCompareFuser can fold the test on a single incoming compare.
-+void HeavyOptimizerFrontend::ThreadFccmpFallback(Decoder::Condition cond,
++bool HeavyOptimizerFrontend::ThreadFccmpFallback(Decoder::Condition cond,
 +                                                 MachineBasicBlock* then_bb,
 +                                                 MachineBasicBlock* else_bb) {
 +  auto* edge = fccmp_fallback_;
++  if (!edge || edge->dst() != builder_.bb()) {
++    return false;
++  }
 +  // The new destination can itself be a fallthrough. Consume this edge
 +  // once so a series of B.cond instructions cannot accumulate copies.
 +  fccmp_fallback_ = nullptr;
@@ -95,7 +98,7 @@ index 97595fbb..c4dbf3e7 100644
 +  };
 +  if (incoming.size() != 2 || incoming.back() != edge || gap.size() > kMaxCopies ||
 +      !std::all_of(gap.begin(), gap.end(), can_copy)) {
-+    return;
++    return false;
 +  }
 +  auto& body = edge->src()->insn_list();
 +  auto* target = HoldsOnImmediate(cond, fccmp_nzcv_) ? then_bb : else_bb;
@@ -106,63 +109,78 @@ index 97595fbb..c4dbf3e7 100644
 +  edge->set_dst(target);
 +  target->in_edges().push_back(edge);
 +  incoming.pop_back();
++  return true;
 +}
 +
  void HeavyOptimizerFrontend::EmitCondBranch(Decoder::Condition cond,
                                              MachineBasicBlock* then_bb,
                                              MachineBasicBlock* else_bb) {
-   auto& insns = builder_.bb()->insn_list();
-+  if (fccmp_fallback_ && fccmp_fallback_->dst() == builder_.bb()) {
-+    ThreadFccmpFallback(cond, then_bb, else_bb);
-+  }
-   const bool empty = insns.empty();
-   auto last = empty ? insns.end() : std::prev(insns.end());
-   auto taken = EmitHostCondition(builder_, cond, GetFlagsRegister());
-@@ -1845,6 +1950,8 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
+@@ -523,6 +629,11 @@ void HeavyOptimizerFrontend::BranchCond(Decoder::Condition cond, int32_t offset)
+     fused_cond_branches_.push_back({GetInsnAddr(), cond, *tail, then_bb, else_bb});
+     builder_.Gen<CondBranch>(tail->host_cond, then_bb, else_bb, tail->host_flags);
+   } else {
++    // A lone FCCMP followed by B.cond is faster with the original shared
++    // test. Only redirect the final branch of an already threaded chain.
++    if (fccmp_in_chain_) {
++      ThreadFccmpFallback(cond, then_bb, else_bb);
++    }
+     EmitCondBranch(cond, then_bb, else_bb);
+   }
+
+@@ -1835,6 +1946,7 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
+
+   // Condition is read from the pre-compare cpu.flags (EmitCondBranch loads them
+   // in cur_bb, before the compare path overwrites them).
++  fccmp_in_chain_ = ThreadFccmpFallback(args.cond, cmp_bb, imm_bb);
+   EmitCondBranch(args.cond, cmp_bb, imm_bb);
+
+   builder_.StartBasicBlock(cmp_bb);
+@@ -1845,6 +1957,8 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
    builder_.StartBasicBlock(imm_bb);
    emit_immediate_path();
    ir->AddEdge(imm_bb, merge_bb);
 +  fccmp_fallback_ = imm_bb->out_edges().front();
 +  fccmp_nzcv_ = args.nzcv;
    builder_.Gen<berberis::Branch>(merge_bb);
- 
+
    builder_.StartBasicBlock(merge_bb);
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
-index af5b21aa..87530878 100644
+index af5b21aa..a1b70b15 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
 @@ -1174,6 +1174,10 @@ class HeavyOptimizerFrontend {
                        MachineBasicBlock* then_bb,
                        MachineBasicBlock* else_bb);
- 
-+  void ThreadFccmpFallback(Decoder::Condition cond,
+
++  bool ThreadFccmpFallback(Decoder::Condition cond,
 +                           MachineBasicBlock* then_bb,
 +                           MachineBasicBlock* else_bb);
 +
    // The AND, optional XOR and store of an EmitMaterializeNZCV sequence that
    // ends the current block, or is followed only by gap instructions, taken out
    // so that a B.cond can test the host flags its ReadFlags still sees.
-@@ -1401,6 +1405,10 @@ class HeavyOptimizerFrontend {
+@@ -1401,6 +1405,11 @@ class HeavyOptimizerFrontend {
    ArenaVector<CondBranchTest> cond_branch_tests_;
    ArenaVector<ScalarCompare> fp_compares_;
- 
+
 +  // A candidate for jump threading only while still in its merge block.
 +  MachineEdge* fccmp_fallback_ = nullptr;
 +  uint8_t fccmp_nzcv_ = 0;
++  bool fccmp_in_chain_ = false;
 +
    template <typename... T>
    static constexpr void UNUSED_ARGS(const T&...) {}
  };
 diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-index b1a5adb8..3ff494c7 100644
+index b1a5adb8..c86938d3 100644
 --- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
 +++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
-@@ -8983,6 +8983,66 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FccmpSNeCondFalseWritesImm) {
+@@ -8983,6 +8983,72 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FccmpSNeCondFalseWritesImm) {
    ExpectNZCV(state_, /*n=*/false, /*z=*/true, /*c=*/true, /*v=*/false);
  }
- 
-+// Only the first FCCMP should still read cpu.flags. A guest load is a
-+// potential recovery site, so the next test must keep its own read there.
+
++// Only the first FCCMP in a threaded chain should still read cpu.flags.
++// A guest load is a potential recovery site, so it must break the chain.
 +TEST_F(Arm64HeavyOptimizerFrontendTest, FccmpFallbackForwardsKnownFlags) {
 +  auto check = [](std::initializer_list<uint32_t> code,
 +                  size_t expected_reads,
@@ -204,6 +222,11 @@ index b1a5adb8..3ff494c7 100644
 +    }
 +  };
 +  const uint32_t first = FccmpS(0, 1, 8, kCondEQ), second = FccmpS(2, 4, 2, kCondMI);
++  // Keep the shared flag test for a single compare, even across a scalar
++  // operation or after an earlier candidate was rejected.
++  check({first, Bcond(kCondHI, 8), AddImmX(5, 5, 1)}, 2);
++  check({first, FmulS(2, 2, 3), Bcond(kCondHI, 8), AddImmX(5, 5, 1)}, 2);
++  check({first, LdrXuoff(7, 1, 0), second, Bcond(kCondHI, 8), AddImmX(5, 5, 1)}, 3);
 +  check({first, second, Bcond(kCondHI, 8), AddImmX(5, 5, 1)}, 1);
 +  check({first, FmulS(2, 2, 3), second}, 1);
 +  check({first, FmulD(2, 2, 3), second}, 1);
@@ -211,7 +234,8 @@ index b1a5adb8..3ff494c7 100644
 +
 +  // NZCV=0 falls through both branches. Only the first gap should be
 +  // duplicated into the FCCMP fallback. The second test has two writers.
-+  check({FccmpS(0, 1, 0, kCondEQ),
++  check({first,
++         FccmpS(0, 1, 0, kCondMI),
 +         FmulS(2, 2, 3),
 +         Bcond(kCondEQ, 16),
 +         FmulS(4, 4, 5),
@@ -247,7 +271,7 @@ index 2fc4a87a..7bccbc6b 100644
 @@ -697,6 +699,107 @@ TEST_F(Arm64HeavyScalarFpLoopFuzz, EveryConditionAfterACompare) {
    EXPECT_EQ(compared, 2 * 3 * 5 * 14 * 100);
  }
- 
+
 +// A taken and a skipped FCCMP can feed the same predicate with entirely
 +// different NZCV. Exercise both paths and compare the live-out flags, the
 +// following branch, and the sticky Invalid Operation bit to the interpreter.
