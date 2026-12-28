@@ -153,8 +153,8 @@ and each case's argument, expected termination and covers_exit, may not be
 removed or changed. When a change is really needed, add an entry to
 `observation-changes.json` with `old` (the exact baseline snapshot),
 `replacements` (exact current snapshots, or an empty list for a removal) and a
-`reason`; `observation_snapshot` in check.py defines the snapshot fields. An
-entry that no longer matches the baseline authorizes nothing.
+`reason`; `observation_snapshot` in check.py defines the snapshot fields. An entry already present in BASE is never active again; the next PR must
+remove it from the registry. Git history preserves its review reason.
 
 The B1 review audit traced openat through `open_emulation.cc`, ARM64 flag
 conversion and main-executable path handling (proc maps/cpuinfo, paths and
@@ -205,7 +205,7 @@ between the real clone result, its distinct returned TID, parent/child TID
 fields, and two rounds of actual child-thread getpid/gettid. A separate
 thread's exit must actually clear its TID while the parent remains alive.
 The guest reports the actual FUTEX_WAIT return, including the permitted
-wake/clear race, rather than a synthesized success. Signals target literal
+wake/clear race (0 or EAGAIN), rather than a synthesized success. Signals target literal
 process group zero inside the runner's newly created case session, never an
 unchecked translated PID; actual SIGTERM (-15 process status) is expected.
 The exec success case replaces its image with a controlled executable shell
@@ -234,3 +234,63 @@ or the observed exit: outside monotonic range, outside affinity set, wrong
 parent TID relation, wrong SIGTERM and exec termination. They must exit 1 in
 the appropriate category; the old exact-value, known-error, failure isolation,
 and baseline-removal controls remain. No incorrect expectation is committed.
+
+## Batch 3: tighter observations, actual signals and futex wake
+
+The coverage job protects every prior heavy-evidence group from BASE, in
+addition to the original observation and subitem lists. The active observation
+change registry is only for the current PR. Entries already in BASE are
+inactive: they may stay or be removed, and later PRs do not fail because of
+them. An inherited old/replacement pair never authorizes a change
+again, even if its reason is reworded, the replacements reordered, or an older
+observation reappears. Git history retains the reviewed reasons.
+The actual BASE registry is fetched just like the other lists. Hosted negative
+controls remove a heavy group, try resurrection and rewording, and keep the
+previous deleted/renumbered observation and retired-name controls.
+
+The getcpu case selects the highest-numbered allowed **nonzero** CPU independently in the Linux
+host launcher. Temporarily bind the launching thread to that single CPU
+before Popen, verify the binding, restore the original launcher affinity as
+soon as the child has been spawned, and compare the raw guest CPU to that
+exact value. A synthetic return of 0 fails. The older child-TID wait race
+accepts only 0 or EAGAIN: no interrupting signal is sent in that case, so
+EINTR is not an allowed result. The separate futex case keeps a nonzero word
+unchanged and another real cloned thread calls FUTEX_WAIT with the matching
+value. FUTEX_WAKE must return exactly 1 (a real queued waiter) and the waiter's
+actual return must be 0, not EAGAIN. Both operations are recorded separately.
+
+B3 adds independent named cases for signal action round-trip (including
+legacy-handler and SA_SIGINFO ABIs, alias old/new, default and ignore),
+full mask block/unblock/set and errors, actual alternate-stack address/size/
+flags/handler SP and on-stack disable rejection, nested handlers and masks,
+and synchronous UDF in the probe. An ordinary tgkill case verifies its own
+main PID/TID against the independent Popen PID before targeting only that
+thread. In the actual SA_SIGINFO handler, numeric signo/si_code/pid/uid,
+saved x10/x11, PC displacement from the exact ELF symbol, architectural
+NZCV and FPSIMD frame header/FPSR/FPCR/v0 low and high are observed. The
+handler edits the selected saved register and FP fields, and the assembly
+caller observes actual returned values. This covers the ordinary signal
+return path (native kernel sigreturn or translator's context restoration),
+not unsupported direct rt_sigreturn with an arbitrary frame. The UDF
+fixture records SIGILL code, actual address/PC displacement and changed
+saved register at a known program instruction, then resumes at the next
+instruction in the same probe.
+
+For asynchronous interruption the guest publishes a pipe's real fd; the
+host observes its own child in the actual kernel read syscall (matching fd
+and sleeping state in /proc), then sends SIGUSR1 to that precise Popen PID.
+Both native and translated receipts must contain this proof. The result
+checks read EINTR (not merely return success), unchanged byte, handler count,
+SI_USER and real sender identity. No external process, account, production
+device, protected application, or anti-tamper path is tested.
+
+The signal dispatch/wrapper audit is in the expanded syscall-subitems.json.
+Claimed/unclaimed and wrapped signal actions, signal mask flags/errors,
+alternate stack branches, normal signal-frame restore and tgkill paths
+not exercised by these fixtures remain pending. Only x10/x11 and selected
+FP/v0 fields are covered here: full register/FP-state features, SIGSEGV
+fault-frame checks, valid custom restorer ABI and a signal while executing
+verified hot translated code remain named pending, not passed by the new
+representative cases. There is no product code change in this batch.
+
+Observed in hosted [CI 52271526703 attempt 2](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52271526703/attempts/2): the separate ARM64 native reference agreed with the two exact ABI criteria, and each translated mode completed all 53 named cases with 337 observations (316 correct, the previous 19 exact known wrong, and two new wrong values; no missing observations). The two observed differences were saved PC delta 0 -> -4 after self tgkill and synchronous UDF SIGILL si_code 1 -> -6. They are separately checked, exact known failures for each mode, not successes or relaxed expectations. The raw reference, three reports, and coverage receipt are retained by that run. Other new observations, including the actual futex wait/wake and the independent nonzero pinned CPU, passed in the same attempt. No product investigation or change is included here.

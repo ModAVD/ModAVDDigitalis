@@ -75,6 +75,8 @@ The programs jobs in Checks run the same static ARM64 ELF on native ARM and in a
 
 Batch 2 uses named cases and category-by-mode shards (one native ARM reference, B max-parallel 3). Each case declares its coverage, expected exit/signal, and independent exact, range, relation or allowed-set criteria; raw thread/round IDs are recorded immediately. See [named cases and shards](tests/programs/README.md#named-cases-categories-and-real-processthread-observations-batch-2) for the Linux `--category` run and compare options; missing shards fail the coverage gate.
 
+Batch 3 protects prior heavy evidence and keeps merged observation exceptions from allowing anything again, pins getcpu to a single nonzero CPU, requires a real futex wait/wake, and checks ordinary signal ABI fields, registers, PC, nesting and interrupted reads. See [batch 3 checks](tests/programs/README.md#batch-3-tighter-observations-actual-signals-and-futex-wake); remaining signal/FP/register subitems stay pending.
+
 ## Android translation checks
 
 Checks boots disposable Android 17 x86_64 emulators using the component built in the same workflow. It verifies static ARM64 arithmetic, the actual system-wide bridge mapping and file hashes, ARM64 APK launch, and JNI arguments and returns. All six shards check platform health, including boot history, effective host features and guest extensions. Only the measured scenarios are certified; game compatibility and all library forwarding are not yet covered. See the [Android tests](tests/android/README.md) to run or extend it.

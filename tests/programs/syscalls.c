@@ -226,7 +226,7 @@ static void check_thread_lifecycle(void) {
     REC(clone, 4, __atomic_load_n(&child_tid_word, __ATOMIC_ACQUIRE));
     __atomic_store_n(&worker_release, 1, __ATOMIC_RELEASE);
     /* A real kernel clear-child-tid wake can race with the first FUTEX_WAIT.
-     * Its independent oracle admits wake, EAGAIN or EINTR, not any other errno. */
+     * Its oracle admits wake or the clear race (EAGAIN), not EINTR: no signal is sent. */
     long wait_result = SYS(futex, &child_tid_word, FUTEX_WAIT, tid, 0, 0, 0);
     REC(futex, 1, wait_result);
     int current;
@@ -238,7 +238,10 @@ static void check_thread_lifecycle(void) {
     finish(EXIT_STATUS);
 }
 
+#include "b3_signal_cases.h"
+
 static void named_case(const char *arg) {
+    b3_named_case(arg);
     if (same_string(arg, "identity-main")) {
         REC(getpid, 1, SYS(getpid, 0, 0, 0, 0, 0, 0));
         REC(gettid, 1, SYS(gettid, 0, 0, 0, 0, 0, 0));

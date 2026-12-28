@@ -75,6 +75,8 @@ Checks 的 programs 作业将同一个 ARM64 静态 ELF 在 ARM 真机和 Digita
 
 第 2 批采用命名用例与类别×模式分片（同一套 ARM 原生参考，最多并行 3 个 B 作业）。新增用例在 `expectations.json` 声明覆盖子项、独立退出状态/信号、范围/关系/允许值集合；线程号与轮次随每条原始观测即时写出。详见 [命名用例与分片说明](tests/programs/README.md#named-cases-categories-and-real-processthread-observations-batch-2)。在 Linux 上可按文档给运行和比较命令加 `--category`，缺片会被覆盖守卫拒绝。
 
+第 3 批收紧了 BASE heavy 证据和已合观测例外名单、单个非 0 CPU 的 getcpu、确定真正排队等待并被唤醒的 futex，以及普通进程信号的真实字段/寄存器/PC/嵌套/中断读操作验收。详见 [第 3 批测试说明](tests/programs/README.md#batch-3-tighter-observations-actual-signals-and-futex-wake)；仍由 GitHub CI 三模式核值，不代表全部信号和寄存器子项已清空。
+
 ## 安卓转译测试
 
 PR 的 Checks 在一次性 Android 17 x86_64 模拟器上，用同一轮组件核对静态 ARM64 程序的数值、系统默认转译的实际映射和文件哈希、ARM64 APK 启动及 JNI 参数和返回值。六个分片都做健康核对，包含系统重启历史、宿主特性和客体扩展；仅测试中的场景通过，不代表游戏兼容性或全部库转发已验收。运行方法和新增用例见 [Android tests](tests/android/README.md)。

@@ -878,13 +878,15 @@ jobs:
           grep -Fx 'MISMATCH interpret-only openat/1: expected 1, actual 0' mutation.log
           for label in monotonic-clock/clock_gettime/4/t0/r0 allowed-cpu/getcpu/2/t0/r0; do
             log="predicate-negative-${label%%/*}.log"
+            bad=-1
+            if [[ "$label" == allowed-cpu/* ]]; then bad=0; fi
             failure=0
             python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
               artifacts/programs-inventory.json reference/native actual \
-              --mode interpret-only --category syscalls --mutate-label "$label" --mutate-value=-1 \
+              --mode interpret-only --category syscalls --mutate-label "$label" --mutate-value="$bad" \
               > "$log" 2>&1 || failure=$?
             test "$failure" = 1
-            grep -F "MISMATCH interpret-only $label:" "$log" | grep -F 'actual -1'
+            grep -F "MISMATCH interpret-only $label:" "$log" | grep -F "actual $bad"
           done
           echo 1 > mutation-status.txt
           echo "Negative control: the same comparison gate exits 1 for an incorrect interpret-only observed value."
@@ -958,6 +960,14 @@ jobs:
               > predicate-negative.log 2>&1 || failure=$?
             test "$failure" = 1
             grep -F 'MISMATCH interpret-only self-signal: exit expected -15 actual ' predicate-negative.log
+            failure=0
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category "$CATEGORY" \
+              --mutate-label signal-context/rt_sigreturn/1/t0/r0 --mutate-value=0 \
+              > predicate-negative-context.log 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -Fx 'MISMATCH interpret-only signal-context/rt_sigreturn/1/t0/r0: expected 4951, actual 0' predicate-negative-context.log
           elif [[ "$CATEGORY" == threads-process-memory-order ]]; then
             python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
               artifacts/programs-inventory.json reference/native actual \
@@ -973,6 +983,22 @@ jobs:
               > exit-negative.log 2>&1 || failure=$?
             test "$failure" = 1
             grep -Fx 'MISMATCH interpret-only exec-host-fixture: exit expected 52 actual 53' exit-negative.log
+            failure=0
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category "$CATEGORY" \
+              --mutate-label futex-real-wake/futex/20/t1/r0 --mutate-value=-11 \
+              > predicate-negative-futex-wake.log 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -Fx 'MISMATCH interpret-only futex-real-wake/futex/20/t1/r0: expected 0, actual -11' predicate-negative-futex-wake.log
+            failure=0
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category "$CATEGORY" \
+              --mutate-label clone-tid-lifecycle/futex/1/t0/r0 --mutate-value=-4 \
+              > predicate-negative-futex-race.log 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -Fx 'MISMATCH interpret-only clone-tid-lifecycle/futex/1/t0/r0: expected {"one_of":[-11,0]}, actual -4' predicate-negative-futex-race.log
           else
             echo "Missing category-specific negative control: $CATEGORY" >&2
             exit 1
@@ -1053,6 +1079,7 @@ jobs:
           git show "$BASE:tests/programs/features.txt" > previous-features.txt
           git show "$BASE:tests/programs/syscall-subitems.json" > previous-catalog.json
           git show "$BASE:tests/programs/expectations.json" > previous-expectations.json
+          git show "$BASE:tests/programs/observation-changes.json" > previous-changes.json
           rc=0
           python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
             artifacts/programs-inventory.json tests/programs/features.txt \
@@ -1060,7 +1087,8 @@ jobs:
             --previous previous-pending.txt --previous-features previous-features.txt \
             --previous-catalog previous-catalog.json \
             --previous-expectations previous-expectations.json \
-            --observation-changes tests/programs/observation-changes.json || rc=$?
+            --observation-changes tests/programs/observation-changes.json \
+            --previous-changes previous-changes.json || rc=$?
           if [[ -f programs-coverage.md ]]; then
             cat programs-coverage.md >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -1089,17 +1117,70 @@ jobs:
           renumbered = copy.deepcopy(spec)
           find(renumbered, 6)['nr'] = 64
           Path('renumbered-observation.json').write_text(json.dumps(renumbered))
+          no_heavy = copy.deepcopy(spec)
+          no_heavy['heavy_groups'].remove('fstat')
+          Path('missing-heavy-group.json').write_text(json.dumps(no_heavy))
           PY
           for kind in moved renumbered; do
             failure=0
             python3 -I -B tests/programs/check.py observations previous-expectations.json \
               "$kind-observation.json" tests/programs/observation-changes.json \
-              > "$kind-observation.log" 2>&1 || failure=$?
+              --previous-changes previous-changes.json > "$kind-observation.log" 2>&1 || failure=$?
             cat "$kind-observation.log"
             test "$failure" = 1
             grep -Fx 'MISMATCH Baseline observation removed: read/read/6/t0/r0 (nr=63)' "$kind-observation.log"
           done
           grep -Fx 'MISMATCH Baseline observation changed: read/read/5/t0/r0 (nr=63)' moved-observation.log
+          failure=0
+          python3 -I -B tests/programs/check.py observations previous-expectations.json \
+            missing-heavy-group.json tests/programs/observation-changes.json \
+            --previous-changes previous-changes.json > missing-heavy-group.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -Fx "MISMATCH Baseline heavy groups removed: ['fstat']" missing-heavy-group.log
+      - name: Prove merged observation allowances cannot resurrect
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import json
+          from pathlib import Path
+          case = {"argument": "named", "exit": {"code": 37}, "covers_exit": [],
+                  "category": "syscalls", "covers": ["syscall/read/synthetic"]}
+          row = {"group": "named", "syscall": "read", "nr": 63, "case": 123,
+                 "thread": 0, "round": 0, "label": "named/read/123/t0/r0",
+                 "expected": 12, "covers": ["syscall/read/synthetic"]}
+          old = {"cases": {"named": case}, "records": [row], "heavy_groups": []}
+          replacement = dict(row, expected=13)
+          new = dict(old, records=[replacement])
+          change = {"old": dict(row, kind="record"),
+                    "replacements": [dict(replacement, kind="record")],
+                    "reason": "Synthetic first PR"}
+          for path, obj in (("allow-old.json", old), ("allow-new.json", new),
+                            ("allow-empty.json", {"changes": []}),
+                            ("allow-merged.json", {"changes": [change]}),
+                            ("allow-reworded.json", {"changes": [dict(change, reason="Reworded historical reason")]})):
+              Path(path).write_text(json.dumps(obj))
+          PY
+          # Newly reviewed correction works. The same old/new snapshots
+          # already present in BASE must never authorize the change again.
+          python3 -I -B tests/programs/check.py observations allow-old.json allow-new.json \
+            allow-merged.json --previous-changes allow-empty.json > allowance-positive.log
+          grep -F '1 exact reviewed change entries' allowance-positive.log
+          failure=0
+          python3 -I -B tests/programs/check.py observations allow-old.json allow-new.json \
+            allow-reworded.json --previous-changes allow-merged.json \
+            > allowance-resurrection.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F 'Inactive observation allowance, already merged:' allowance-resurrection.log
+          grep -F 'MISMATCH Baseline observation changed:' allowance-resurrection.log
+          failure=0
+          python3 -I -B tests/programs/check.py observations allow-old.json allow-new.json \
+            allow-merged.json --previous-changes allow-merged.json > allowance-inactive.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F 'MISMATCH Baseline observation changed:' allowance-inactive.log
+          # A later PR that does not touch the observation passes with the merged entry still listed.
+          python3 -I -B tests/programs/check.py observations allow-new.json allow-new.json \
+            allow-merged.json --previous-changes allow-merged.json > allowance-leftover.log
+          grep -F 'Inactive observation allowance, already merged:' allowance-leftover.log
       - name: Prove removal of a reviewed feature fails the coverage gate
         run: |
           set -euo pipefail
@@ -1124,7 +1205,7 @@ jobs:
             --previous previous-pending.txt --previous-catalog previous-catalog.json \
             --previous-expectations previous-expectations.json \
             --observation-changes tests/programs/observation-changes.json \
-            > retracted-coverage.log 2>&1 || failure=$?
+            --previous-changes previous-changes.json > retracted-coverage.log 2>&1 || failure=$?
           test "$failure" = 1
           grep -F "Previously measured subitems returned to pending: ['syscall/fcntl/F_SETLK-disjoint-return']" retracted-coverage.md
           grep -F "Retired subitem names must not be used again: ['syscall/fcntl/F_SETLK-disjoint']" retracted-coverage.md
@@ -1165,6 +1246,10 @@ jobs:
             retracted-coverage.log
             moved-observation.log
             renumbered-observation.log
+            missing-heavy-group.log
+            allowance-positive.log
+            allowance-resurrection.log
+            allowance-inactive.log
             missing-category-coverage.md
             missing-category.log
           if-no-files-found: warn
