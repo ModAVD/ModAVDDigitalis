@@ -11,6 +11,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -20,25 +21,43 @@ import oracle, fp_observer
 class ProbeError(RuntimeError): pass
 
 
-def strict_read(fd,size,timeout=60):
+class GuestFault(ProbeError):
+    def __init__(self,line,guest_signal,guest_pc):
+        super().__init__("terminal guest diagnostic: "+line)
+        self.guest_signal=guest_signal
+        self.guest_pc=guest_pc
+
+
+def wait_ready(fd,writing,deadline,stalled):
+    """Keep the original I/O deadline; inspect terminal diagnostics only on stalls."""
+    while True:
+        remaining=max(0,deadline-time.monotonic())
+        limit=min(remaining,.25) if stalled else remaining
+        ready=select.select([] if writing else [fd], [fd] if writing else [],[],limit)
+        if ready[1 if writing else 0]: return
+        if stalled: stalled()
+        if time.monotonic()>=deadline:
+            raise ProbeError("write timeout" if writing else "read timeout")
+
+
+def strict_read(fd,size,timeout=60,stalled=None):
     deadline=time.monotonic()+timeout
     out=bytearray()
     while len(out)<size:
-        if not select.select([fd],[],[],max(0,deadline-time.monotonic()))[0]:
-            raise ProbeError("read timeout")
+        wait_ready(fd,False,deadline,stalled)
         data=os.read(fd,min(size-len(out),65536))
         if not data:
+            if stalled: stalled()
             raise ProbeError(f"short result: {len(out)}/{size} bytes")
         out.extend(data)
     return bytes(out)
 
 
-def strict_write(fd,data):
+def strict_write(fd,data,stalled=None):
     deadline=time.monotonic()+60
     view=memoryview(data)
     while view:
-        if not select.select([],[fd],[],max(0,deadline-time.monotonic()))[1]:
-            raise ProbeError("write timeout")
+        wait_ready(fd,True,deadline,stalled)
         view=view[os.write(fd,view[:4096]):]
 
 
@@ -51,7 +70,7 @@ def clear_own_map():
 
 
 class Worker:
-    def __init__(self,cmd,profile=False,extra=None):
+    def __init__(self,cmd,profile=False,extra=None,terminal_diagnostics=False):
         env=dict(os.environ,**(extra or {}))
         if profile:
             env["BERBERIS_PROFILING"]="1"
@@ -59,16 +78,44 @@ class Worker:
             # Optimize on the guest thread, so that an acknowledged warm batch
             # means the mapped region is already the one that runs.
             env["BERBERIS_OPTIMIZER_THREAD"]="0"
-        self.proc=subprocess.Popen(cmd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
-                                   preexec_fn=clear_own_map if profile else None,bufsize=0)
+        # A known guest fault can leave the host runner stuck while dumping its
+        # registers. A private regular file cannot backpressure the child;
+        # probe it only when the protocol stalls, and preserve stderr verbatim.
+        self.diagnostic_file=tempfile.TemporaryFile() if terminal_diagnostics else None
+        self.diagnostic_pos=0
+        self.diagnostic_tail=b""
+        try:
+            self.proc=subprocess.Popen(cmd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                       stderr=self.diagnostic_file,
+                                       preexec_fn=clear_own_map if profile else None,bufsize=0)
+        except BaseException:
+            if self.diagnostic_file: self.diagnostic_file.close()
+            raise
         self.map=map_path(self.proc.pid) if profile else None
         self.elf=Path(cmd[-1]).name
     def ask(self,index,blobs,warm=0):
         if len(blobs) > oracle.MAX_CASES and not warm:
             return b"".join(self.ask(index,blobs[i:i+oracle.MAX_CASES]) for i in range(0,len(blobs),oracle.MAX_CASES))
         payload=struct.pack("<QQQ",index,len(blobs),warm)+b"".join(blobs)
-        strict_write(self.proc.stdin.fileno(),payload)
-        return strict_read(self.proc.stdout.fileno(),1 if warm else len(blobs)*oracle.RECORD)
+        monitor=self.check_terminal if self.diagnostic_file else None
+        strict_write(self.proc.stdin.fileno(),payload,stalled=monitor)
+        return strict_read(self.proc.stdout.fileno(),1 if warm else len(blobs)*oracle.RECORD,
+                           stalled=monitor)
+    def check_terminal(self):
+        if not self.diagnostic_file: return
+        fd=self.diagnostic_file.fileno()
+        end=os.fstat(fd).st_size
+        while self.diagnostic_pos<end:
+            data=os.pread(fd,min(65536,end-self.diagnostic_pos),self.diagnostic_pos)
+            if not data: break
+            self.diagnostic_pos+=len(data)
+            lines=(self.diagnostic_tail+data).split(b"\n")
+            self.diagnostic_tail=lines.pop()
+            for raw in lines:
+                line=raw.decode(errors="replace").rstrip("\r")
+                match=re.search(r"\bGuest signal (\d+) \(fault_addr=0x[0-9a-f]+, pc=(0x[0-9a-f]+)\) has no guest handler$",line)
+                if match:
+                    raise GuestFault(line,int(match[1]),int(match[2],16))
     def regions(self,start):
         """Every mapped translation starting at this guest PC, oldest first."""
         if self.map is None or not self.map.exists(): return []
@@ -109,6 +156,12 @@ class Worker:
                 self.proc.kill()
                 self.proc.wait()
         if self.map: self.map.unlink(missing_ok=True)
+        if self.diagnostic_file:
+            self.diagnostic_file.seek(0)
+            while block:=self.diagnostic_file.read(65536):
+                sys.stderr.buffer.write(block)
+            sys.stderr.buffer.flush()
+            self.diagnostic_file.close()
         return self.proc.returncode
 
 
@@ -225,7 +278,7 @@ def main():
                     t=time.monotonic()
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
                     if observer: extra = {**(extra or {}), **observer.env}
-                    worker=Worker(cmd,profile,extra)
+                    worker=Worker(cmd,profile,extra,terminal_diagnostics=bool(observer))
                     timings["start"]=time.monotonic()-t
                 if a.mode=="two-gear" and heavy and defined:
                     t=time.monotonic()
@@ -299,15 +352,38 @@ def main():
                     row["status"]="passed";row["source"]=source
             except (ProbeError,OSError) as exc:
                 code=None
+                fault=exc if isinstance(exc,GuestFault) else None
                 if worker is not None:
+                    if fault is None:
+                        try: worker.check_terminal()
+                        except GuestFault as diagnostic: fault=diagnostic
                     code=worker.stop();worker=None
                 row["error"]=str(exc)
                 row["signal"]=code
-                if not defined and digitalis and code==-signal.SIGILL:
-                    row["status"]="undefined-confirmed"
-                    answer=json.loads((a.reference/"answers"/(key+".json")).read_text())
-                    row["source"]=answer["source"]
-                    row["reference_supported"]=answer["source"]=="native+qemu"
+                # Record guest signal and PC separately from the actual host
+                # return code (which may be SIGKILL after the terminal fault).
+                # This early diagnostic is *not* a numeric pass or a substitute
+                # for the exact SIGILL exit required for undefined-confirmed.
+                if fault is not None:
+                    row["guest_signal"]=fault.guest_signal
+                    row["guest_pc"]=fault.guest_pc
+                    row["terminal_diagnostic"]=str(fault)
+                if (not defined and digitalis and code==-signal.SIGILL and
+                        (not observer or (fault is not None and fault.guest_signal==signal.SIGILL
+                                          and fault.guest_pc==entry["pc"]))):
+                    # No valid oracle receipt means no successful support check.
+                    # A missing answer never aborts all subsequent encodings.
+                    try:
+                        answer=json.loads((a.reference/"answers"/(key+".json")).read_text())
+                        source=answer["source"]
+                        if source not in ("native+qemu","qemu","native+qemu-undefined"):
+                            raise ValueError(f"unknown oracle source {source}")
+                    except (OSError,ValueError,KeyError) as missing:
+                        row["error"]+=f"; missing independent receipt: {missing}"
+                    else:
+                        row["status"]="undefined-confirmed"
+                        row["source"]=source
+                        row["reference_supported"]=source in ("native+qemu","qemu")
                 elif qemu and not defined and code==-signal.SIGILL and native_rows[key].get("signal")==-signal.SIGILL:
                     row["status"]="undefined-confirmed"
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":"native+qemu-undefined"}))

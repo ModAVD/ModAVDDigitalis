@@ -41,3 +41,33 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         worker.stop()
     print("Batched probe, SP-independent capture, warm and repeated measurement validated.")
+
+# CI-only terminal-diagnostic regression: do not confuse a hung runner after
+# an unhandled guest signal with a protocol timeout or with an OS SIGILL exit.
+# The synthetic children are ours and are always stopped by Worker.stop().
+worker=check.Worker([sys.executable,"-c",
+    "import sys,time; print('Guest signal 4 (fault_addr=0x1234, pc=0x1234) has no guest handler',file=sys.stderr,flush=True); time.sleep(60)"],
+    terminal_diagnostics=True)
+try:
+    try:
+        check.strict_read(worker.proc.stdout.fileno(),1,timeout=5,stalled=worker.check_terminal)
+    except check.GuestFault as exc:
+        if exc.guest_signal!=4 or exc.guest_pc!=0x1234 or worker.proc.poll() is not None:
+            raise ValueError("terminal guest diagnostic was confused with host process exit")
+    else:
+        raise ValueError("unhandled guest signal was not detected while waiting for the result")
+finally:
+    worker.stop()
+worker=check.Worker([sys.executable,"-c","import time; time.sleep(60)"],terminal_diagnostics=True)
+try:
+    try:
+        check.strict_read(worker.proc.stdout.fileno(),1,timeout=.25,stalled=worker.check_terminal)
+    except check.GuestFault as exc:
+        raise ValueError("silent worker timeout incorrectly classified as a guest signal") from exc
+    except check.ProbeError as exc:
+        if str(exc)!="read timeout": raise
+    else:
+        raise ValueError("silent result timeout was not rejected")
+finally:
+    worker.stop()
+print("Explicit guest fault is distinct from a silent timeout and the host return code.")
