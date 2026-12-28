@@ -56,7 +56,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0064-lite-bmi1-bic`](0064-lite-bmi1-bic.patch) | 宿主支持 BMI1 时，轻量翻译器可用 `ANDN` 翻译 `BIC` 和 `BICS`。 | On hosts with BMI1, the lite translator can use `ANDN` for `BIC` and `BICS`. |
 | [`0065-lite-scaled-extended-add`](0065-lite-scaled-extended-add.patch) | 轻量翻译器用 `LEA` 把部分扩展寄存器 `ADD` 的移位和加法合成一条指令。 | The lite translator uses one `LEA` for the shift and addition in eligible extended-register `ADD` instructions. |
 | [`0081-narrow-pairwise`](0081-narrow-pairwise.patch) | 用移位和打包计算相邻字节之和，以及相邻字节或半字的最大、最小值。两个来源相同时只计算一次。 | Use shifts and packing for pairwise byte sums and byte or halfword minima and maxima. Fold identical inputs only once. |
-| [`0082-unsigned-vector-compare`](0082-unsigned-vector-compare.patch) | 用无符号最小值和相等比较翻译向量 `CMHS` 和 `CMHI`。宿主不支持相应位宽时保留原路径。 | Lower vector `CMHS` and `CMHI` with unsigned minimum and equality. Keep the previous path when the host lacks that lane width. |
+| [`0082-unsigned-vector-compare`](0082-unsigned-vector-compare.patch) | 用无符号最小值和相等比较翻译向量 `CMHS` 和 `CMHI`。宿主没有对应位宽的无符号最小值指令时保留原路径。 | Lower vector `CMHS` and `CMHI` with unsigned minimum and equality. Keep the previous path if the host has no unsigned minimum instruction for that lane width. |
 
 ## 内存访问和屏障 / Memory access and barriers
 
