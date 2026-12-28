@@ -593,3 +593,75 @@ substitutes three transient receipts and requires a nonzero result with
 "no clean final queue attempt" even if the scored report originally passed.
 This adds three real sleep-state observations, not synthetic measured
 values or any change to the known-error list.
+
+
+## Batch 6 remainder (stacked on the first Batch 6 PR)
+
+This second piece adds 46 ordinary named probes and 883 explicit exact or
+independently resolved observations per mode. It is scheduled, not measured,
+until the hosted comparison and summary pass. 105 previously named pending
+subitems/features now have concrete criteria. Another 36 previously unsplit
+pending syscall parents gain 44 independently checked, named ordinary
+subitems; their other forms and errors remain pending. No parent is
+pretended complete simply by making one successful call. The scheduled
+pending list is 572 names after both parts, if their independent tests pass;
+the full Batch 6 planned scope is about 191 concrete covered subitems and
+features, not a claim that the remaining catalog is empty.
+
+- The ordinary self-owned return function is warmed with 65,536 real calls
+  returning 17. A fresh own-work-directory marker identifies its exact
+  eight-byte instruction span; two-gear must produce a fresh installed
+  heavy region covering the complete span before the host releases the
+  rewrite gate. Native and the other two modes use the same release
+  handshake. The mapping is RW for changes and RX for execution, never
+  writable and executable at once. The existing ordinary instruction-cache
+  maintenance is used; after the gate the return must change to 29, and all
+  128 subsequent calls, sum, errors and unmap results are checked. The
+  comparator and aggregate require the actual receipt; the aggregate
+  rejects a copy with the installed proof removed. Reviewed BASE
+  requirements cannot be removed.
+- Owned futex WAIT interruption and correctly paired PI wait/requeue use
+  a single worker, real sleeping state, exact waiter result, signal/owner
+  identity, PI unlock and final words. The blocking-write signal case fills
+  one private pipe, checks the worker actually sleeps, interrupts the owned
+  worker once, then verifies every remaining byte and length. No retries
+  for these new cases. Sixteen ordinary thread lifecycles verify actual
+  clone return, worker ID, parent/clear-TID words and execution count.
+  Shared-file/current-directory/handler effects and independent worker
+  signal masks are tested with the same ordinary CLONE_THREAD flags.
+  Own-signal cases check SA_NODEFER, reset-on-delivery, query-only actions,
+  disabled alternate-stack fallback, and a real owned child's reported
+  exit under SA_NOCLDWAIT. No third-party process is involved.
+- Ordinary disposable file coverage includes seven 16-field stat cases:
+  directory, nofollow symlink descriptor, sparse high-offset inode,
+  empty path, nofollow, no-automount, relative directory FD. Every
+  returned field is compared with an independently obtained host stat of
+  that very object; both surrounding guard words are checked. The sparse
+  file writes only two short actual extents, not a large allocation; exact
+  64-bit seek/read/write and host-derived SEEK_DATA/HOLE are checked.
+  Directory enumerations compare actual inode, opaque offset, record
+  length, type and full names with an independent Linux host descriptor;
+  cwd paths are compared as all zero-initialized 256-byte words and exact
+  length. A normal file path's inode, hardlink counts, symlink target,
+  rename/unlink, ordinary mode, create-mask, access, size, sync return
+  and data are checked. Successful sync is not claimed to prove durability
+  after a physical power loss.
+- Returned flags and actual data are checked for ordinary open/descriptor
+  forms, no-atime, O_PATH, unnamed temporary file, descriptor duplication
+  and owned file/pipe notification configuration. Partial/zero-length,
+  full/closed pipe, local socketpair, vector and positioned vector I/O,
+  memfd and eventfd cases compare actual values, bytes, lengths, offsets
+  and ordinary counter/seal state. No network connection.
+- Own mappings check file offset, read-only mapping data, shared write
+  and readback after msync, partial munmap and its actual mincore result,
+  remap growth and retained/zero-extended words, standard advice return
+  and data (MADV_FREE explicitly permits old or reclaimed zero), ordinary
+  fork inheritance or wipe, and shared anonymous child/parent data.
+  Advisory return/data tests do not claim a particular physical memory
+  reclamation, hugepage allocation or kernel performance characteristic.
+
+All of these use an owned temporary working directory/process, no product
+or patch changes, and no new known-error allowances. Actual outcomes,
+including any ordinary mismatches or fixture failures, remain for hosted
+CI. This stacked draft is not to receive full CI or merge before the first
+Batch 6 PR is itself accepted and merged; only quick checks run now.

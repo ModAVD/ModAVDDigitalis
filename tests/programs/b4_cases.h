@@ -205,6 +205,7 @@ static void b4_wait_acquire(volatile unsigned *p, unsigned value) {
  * 6 = bitset wait, 7 = wait for requeue. Each child records its own values. */
 void b4_worker(unsigned index) {
     if (b4_worker_kind != 6) __atomic_store_n(&b4_ready[index], 1, __ATOMIC_RELEASE);
+    if (b4_worker_kind >= 8) { b7_worker(index); return; }
     if (b4_worker_kind == 1) {
         /* Both real workers announce readiness before the parent opens the gate. */
         b4_wait_acquire(&b4_add_start, 1);

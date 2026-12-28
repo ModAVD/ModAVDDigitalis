@@ -239,11 +239,13 @@ static void check_thread_lifecycle(void) {
 }
 
 #include "b3_signal_cases.h"
+static void b7_worker(unsigned index);
 #include "b4_cases.h"
 #include "b5_cases.h"
 #include "b6_cases.h"
 #include "b6_process_cases.h"
 #include "b6_signal_cases.h"
+#include "b7_cases.h"
 
 static void named_case(const char *arg) {
     b3_named_case(arg);
@@ -252,6 +254,7 @@ static void named_case(const char *arg) {
     b6_named_case(arg);
     b6_process_named_case(arg);
     b6_signal_named_case(arg);
+    b7_named_case(arg);
     if (same_string(arg, "identity-main")) {
         REC(getpid, 1, SYS(getpid, 0, 0, 0, 0, 0, 0));
         REC(gettid, 1, SYS(gettid, 0, 0, 0, 0, 0, 0));
