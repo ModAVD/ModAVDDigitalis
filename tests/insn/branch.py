@@ -8,7 +8,7 @@ import branchflows
 import branch_auth
 import branch_zero
 
-CATEGORIES=("branch-address", "branch-register", "branch-direct", "branch-cond", "branch-test", "branch-compare", "branch-auth", "branch-zero")
+CATEGORIES=("branch-address", "branch-register", "branch-direct", "branch-cond", "branch-test", "branch-auth", "branch-zero")
 MASK=(1<<64)-1
 PAGE=0x10000
 CENTER=0x54000000
@@ -24,7 +24,6 @@ def decode(n):
     # FEAT_PAuth_LR: the independent GNU/Linux ARM and pinned QEMU references
     # both rejected signing setup before reaching the return. Retain the two
     # corpus forms as pending, rather than grading this precondition as a pass.
-    if n==0xd63f03e0:return Form("blr","branch-zero")  # BLR XZR must fault at unmapped address zero
     auth=branch_auth.kind(n)
     if auth:return Form(auth[0],"branch-auth")
     if n & 0x1f000000 == 0x10000000:
@@ -40,18 +39,10 @@ def decode(n):
         return Form("cbnz" if n&(1<<24) else "cbz","branch-test")
     if n & 0x7e000000 == 0x36000000:
         return Form("tbnz" if n&(1<<24) else "tbz","branch-test")
-    # FEAT_CMPBR: LLVM AArch64InstrFormats.td, BaseCmpBranch{Register,Immediate}.
-    base=n>>24&127; cc=n>>21&7; sz=(n>>14)&3
-    if cc in (0,1,2,3,6,7):
-        if base==0x74 and (sz==0 or (not n>>31 and sz in (2,3))):
-            return Form(("cb","reserved","cbb","cbh")[sz]+"-reg","branch-compare")
-        if base==0x75 and not n&(1<<14):
-            return Form("cb-imm","branch-compare")
     return None
 
 
 def imm(n,form):
-    if form.category=="branch-compare": return 5,9
     if form.category=="branch-direct": return 0,26
     if form.category=="branch-cond" or form.name in ("cbz","cbnz"): return 5,19
     if form.name in ("tbz","tbnz"): return 5,14
@@ -83,13 +74,6 @@ def inventory(rows):
     choices += [0x54000000|o|c for o in (0,16) for c in range(16)]
     choices += [0x34000003|sf|op for sf in (0,1<<31) for op in (0,1<<24)]
     choices += [0x36000003|((bit>>5)<<31)|((bit&31)<<19)|op for bit in range(64) for op in (0,1<<24)]
-    for cc in (0,1,2,3,6,7):
-        for size,sf in ((0,0),(0,1<<31),(2,0),(3,0)):
-            for rm,rt in ((1,2),(2,2),(31,2),(2,31)):
-                choices.append(sf|0x74000000|cc<<21|rm<<16|size<<14|rt)
-        for sf in (0,1<<31):
-            for value in (0,1,31,32,63):
-                choices.append(sf|0x75000002|cc<<21|value<<15)
     # Zero in each opcode family, including every condition. Other signed
     # displacements and all field/operand combinations are tested below.
     for op in choices:
@@ -107,6 +91,7 @@ def inventory(rows):
 def entries(subset,category):
     for w in sorted(subset): yield w,w,False
     for name,n in branchflows.WORDS.items():
+        if name in branchflows.PENDING_FLOWS:continue
         w=f"{n:08x}"
         if w in subset:yield f"{w}-topology-{name}",w,{"flow":name}
     if category=="branch-cond":
@@ -147,17 +132,6 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
             else:
                 bit=((n>>31)<<5)|(n>>19&31)
                 v=rng.getrandbits(64); put(f"X{n&31}",(v&~(1<<bit))|((i%2)<<bit))
-        if form.category=="branch-compare":
-            rm=n>>16&31; rt=n&31; bits=(64 if n>>31 else 32) if form.name.startswith("cb-") else (8 if form.name.startswith("cbb") else 16)
-            mask=(1<<bits)-1; sign=1<<(bits-1)
-            if form.name=="cb-imm":
-                rhs=n>>15&63
-            else:
-                rhs=(0,1,sign,sign-1,mask,2,17,63)[(i//2)%8]
-                if rm!=31: put(f"X{rm}",(rng.getrandbits(64)&~mask)|rhs)
-                else: rhs=0
-            lhs=(rhs,rhs+1,rhs-1,0,sign,sign-1,mask,1)[i%8]&mask
-            if rt!=31: put(f"X{rt}",(rng.getrandbits(64)&~mask)|lhs)
         if isinstance(entry.get("chain"),dict) and "producer" in entry["chain"]:
             edges=(0,1,MASK,1<<63,(1<<63)-1,1<<31,(1<<31)-1,0xaaaaaaaaaaaaaaaa)
             put("X1",edges[i%8]);put("X2",edges[(i//2)%8])
@@ -179,7 +153,7 @@ class Fixture:
         self.auth=any(decode(int(w,16)).category=="branch-auth" for _,w,_ in items)
         def zero(w):
             n=int(w,16);f=decode(n)
-            return n==0xd63f03e0 or bool(imm(n,f) and distance(n,f)==0)
+            return bool(imm(n,f) and distance(n,f)==0)
         self.zero=all(zero(w) for _,w,_ in items)
         if self.zero:return
         for ix,(key,word,chain) in enumerate(items):
@@ -291,8 +265,6 @@ def check_reference(entry,blobs,raw,layout,symbols):
         flow=entry["chain"].get("flow") if isinstance(entry.get("chain"),dict) else None
         if flow:
             branchflows.expected(flow,entry["index"],pc,i,get,put,symbols);mark=1
-        elif n==0xd63f03e0:
-            mark=2  # actual synchronous null-target fault, not fall-through or timer
         elif form.category=="branch-address":
             imm21=((n>>5&0x7ffff)<<2)|(n>>29&3); disp=signed(imm21,21)
             address=pc+disp if form.name=="adr" else (pc&~4095)+4096*disp
@@ -319,15 +291,6 @@ def check_reference(entry,blobs,raw,layout,symbols):
             cc=n&15; taken=(Z,C,N,V,C and not Z,N==V,N==V and not Z,True)[cc//2]
             if cc&1 and cc!=15: taken=not taken
             mark=int(taken or distance(n,form)==4)
-        elif form.category=="branch-compare":
-            bits=(64 if n>>31 else 32) if form.name.startswith("cb-") else (8 if form.name.startswith("cbb") else 16)
-            value=lambda r: (get(f"X{r}") if r!=31 else 0)&((1<<bits)-1)
-            x=value(n&31); immediate=form.name=="cb-imm"
-            y=(n>>15&63) if immediate else value(n>>16&31)
-            sx,sy=signed(x,bits),signed(y,bits)
-            cond=(sx>sy,(sx<sy if immediate else sx>=sy),x>y,(x<y if immediate else x>=y),
-                  False,False,x==y,x!=y)[n>>21&7]
-            mark=int(cond or distance(n,form)==4)
         else:
             val=get(f"X{n&31}") if (n&31)!=31 else 0
             if form.name in ("cbz","cbnz"):

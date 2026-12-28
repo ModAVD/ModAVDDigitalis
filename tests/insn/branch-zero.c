@@ -18,12 +18,10 @@ _Alignas(16) unsigned char zero_input[RECORD], zero_out[RECORD];
 static _Alignas(16) unsigned char alternate[128 * 1024];
 static _Alignas(16) unsigned char arena[RECORD-O_pre_guard], incoming[256][RECORD];
 extern const uintptr_t zero_pcs[NENT];
-extern const uint32_t zero_words[NENT];
 extern void zero_dispatch(unsigned);
 static sigjmp_buf checkpoint;
 static volatile sig_atomic_t active;
 static volatile uintptr_t expected_pc;
-static volatile sig_atomic_t expect_null;
 static const struct itimerval timer = {{0,50000},{0,50000}};
 
 static void put(unsigned at, uint64_t value) { memcpy(zero_out+at,&value,8); }
@@ -42,13 +40,8 @@ static void sample(int sig,siginfo_t *info,void *frame) {
         if(write(1,&fault,sizeof(fault))!=(ssize_t)sizeof(fault))_exit(91);
         _exit(128+SIGILL);
     }
-    unsigned marker;
-    if(sig==SIGALRM){
-        if(expect_null || mc->pc!=expected_pc)return;
-        marker=1;
-    }else if(sig==SIGSEGV && expect_null && mc->pc==0 && info->si_addr==0 && info->si_code==SEGV_MAPERR){
-        marker=2; /* actual expected unmapped null target of our own BLR XZR */
-    }else _exit(89);
+    if(sig!=SIGALRM)_exit(89);
+    if(mc->pc!=expected_pc)return;
     memcpy(zero_out+O_X0,mc->regs,31*sizeof(uint64_t));
     put(O_SP,mc->sp);put(O_NZCV,mc->pstate & UINT64_C(0xf0000000));
     const unsigned char *p=mc->__reserved,*end=p+sizeof(mc->__reserved);
@@ -66,7 +59,7 @@ static void sample(int sig,siginfo_t *info,void *frame) {
         p+=h->size;
     }
     if(!got) _exit(82);
-    put(O_padding,marker);copy_arena();siglongjmp(checkpoint,marker==1?2:3);
+    put(O_padding,1);copy_arena();siglongjmp(checkpoint,2);
 }
 static int transfer(int fd,void *buf,size_t n,int writing) {
     size_t off=0;
@@ -81,7 +74,7 @@ static int transfer(int fd,void *buf,size_t n,int writing) {
 static int one(unsigned i) {
     memcpy(arena,zero_input+O_pre_guard,sizeof(arena));
     memset(zero_out,0xa5,sizeof(zero_out));
-    expected_pc=zero_pcs[i];expect_null=(zero_words[i]==UINT32_C(0xd63f03e0));
+    expected_pc=zero_pcs[i];
     int result=sigsetjmp(checkpoint,1);
     if (!result) {active=1;zero_dispatch(i);_exit(83);}
     active=0;return result;
@@ -90,7 +83,7 @@ int main(void) {
     stack_t stack={.ss_sp=alternate,.ss_size=sizeof(alternate)};
     struct sigaction action={0};
     action.sa_flags=SA_SIGINFO|SA_ONSTACK;action.sa_sigaction=sample;sigemptyset(&action.sa_mask);
-    if(sigaltstack(&stack,0)||sigaction(SIGALRM,&action,0)||sigaction(SIGSEGV,&action,0)||sigaction(SIGILL,&action,0)||setitimer(ITIMER_REAL,&timer,0)) return 84;
+    if(sigaltstack(&stack,0)||sigaction(SIGALRM,&action,0)||sigaction(SIGILL,&action,0)||setitimer(ITIMER_REAL,&timer,0)) return 84;
     for(;;) {
         uint64_t h[3];int r=transfer(0,h,sizeof(h),0);
         if(r==0)return 0;

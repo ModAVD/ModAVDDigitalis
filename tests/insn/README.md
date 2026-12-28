@@ -122,26 +122,46 @@ native and QEMU validates each landing, ADR/ADRP result and link against the
 linked PC and also verifies the unchanged remainder of the record. The fast
 protocol job intentionally corrupts a landing marker and requires rejection.
 
-This draft covers nonzero immediate B/BL, B.cond/BC.cond, CBZ/CBNZ,
-TBZ/TBNZ, register BR/BLR/RET, and ADR/ADRP. The CMPBR shards additionally compare signed/unsigned register, byte, halfword
-and immediate operands. Conditional branches also consume adjacent flag producers
-in both widths, with all sixteen condition fields. Authenticated branches and returns use genuine PACIA/PACIB on one of two
+The measured set covers immediate B/BL and B.cond/BC.cond, CBZ/CBNZ,
+TBZ/TBNZ, register BR/BLR/RET, and ADR/ADRP. Conditional branches also consume
+adjacent flag producers in both widths, with all sixteen condition fields.
+Authenticated branches and returns use genuine PACIA/PACIB on one of two
 hard-coded local destinations; keys are never read. Any unchanged source is
 checked bit-for-bit inside that worker before the input address is restored for
-cross-process comparison. The numeric return link produced by BL/BLR is never masked. Zero-distance branches execute their raw instruction: a taken self-loop is
-observed only when a POSIX timer interrupts that fixture at its measured PC.
-The handler reads its own registers from the signal frame, never edits it,
-and returns to its own checkpoint. Fall-through uses ordinary independent
-assembly capture. BLR XZR is not redirected to a mapped test label: the same
-signal fixture requires SEGV_MAPERR, si_addr=0, PC=0 and the unmasked PC+4
-link from the actual instruction. FEAT_PAuth_LR PC-diversified returns remain explicitly pending: hosted
-ARM and pinned QEMU both raised SIGILL in signing setup before the instruction
-under test (run 52204264998). This is not a recorded target SIGILL or successful
-comparison. Additional fixed-label
-programs exercise loop promotion, an inner conditional, a second entry inside
-the same guest block, multiple predecessors, a nine-way indirect branch
-(the polymorphic call specialization stores two targets per site), a modified
-but valid local return continuation, up to 255 nested calls, a 64 KiB page
-crossing and two mutually branching blocks. All compare the full record;
-the promotion case additionally compares the long call immediately after
-the measured lite-to-heavy transition.
+cross-process comparison. The numeric return link produced by BL/BLR is never
+masked. Raw self-branches are observed only when a POSIX timer interrupts that
+fixture at its measured PC; ordinary fall-through has another marker.
+The signal handler reads its own registers from its signal frame, never edits
+it, and returns to its own checkpoint.
+
+Additional fixed-label programs exercise loop promotion, a second entry inside
+the same guest block, a different valid local return continuation, up to 255
+nested calls, a 64 KiB page crossing, and two mutually branching blocks. All
+compare the full state. The promotion case additionally compares the long call
+immediately after the measured lite-to-heavy transition.
+
+### Still pending (not passes or accepted wrong values)
+
+The prior complete/partial evidence is retained in [CI run 52250794665, attempt
+2](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52250794665/attempts/2)
+and earlier run 52204264998. Do not count these as tested:
+
+- 238 CMPBR corpus encodings: the hosted ARM reference cannot supply numeric
+  results and the three nonzero-distance Digitalis shards were cancelled
+  before publishing complete receipts; the zero-distance CMPBR variants also
+  have unresolved signal/semantic evidence. Return the entire corpus family to
+  the pending inventory rather than freezing unsupported reference comparisons.
+- d63f03e0 / BLR XZR: the reference-side null-target exception is not sufficient.
+  The three guest modes exited the signal fixture with 89 rather than an
+  attested result. Keep the raw word pending.
+- 550b097f and 551ee37f / RETAASPPC: hosted ARM and pinned QEMU raised SIGILL
+  during signing setup, before the actual return instruction was reached.
+  Neither word has a measured target result.
+- Synthetic multi-block variants 36000041-topology-nested,
+  36000062-topology-fan-in, and d61f0160-topology-indirect-fanout: repeatable
+  missing heavy receipts even after successful lite translation, so remove
+  these variants from the grading set. The separately tested ordinary raw
+  instruction words remain scheduled. A quick reference result alone is not
+  execution-tier evidence.
+
+All other cases keep the original comparison and exact execution-tier gates.

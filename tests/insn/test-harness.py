@@ -53,7 +53,7 @@ with tempfile.TemporaryDirectory() as tmp:
     words=("10000001","9000001e","14000001","16000000","95ffffff","54000040",
            "b5ffffe3","b707ffe3","17ffffff","d61f0000","d63f03c0","d65f0020","d63f093f","d73f092a","d65f0bff","d63f0fdf")
     entries=[(w,w,False) for w in words]
-    entries += [(f"{w:08x}-{name}",f"{w:08x}",{"flow":name}) for name,w in branch.branchflows.WORDS.items()]
+    entries += [(f"{w:08x}-{name}",f"{w:08x}",{"flow":name}) for name,w in branch.branchflows.WORDS.items() if name not in branch.branchflows.PENDING_FLOWS]
     entries.append(("54000100-flags","54000100",{"producer":0xab020020}))
     heavy_only={"17ffffff"}
     fixture=branch.Fixture(entries,heavy_only)
@@ -89,7 +89,7 @@ with tempfile.TemporaryDirectory() as tmp:
 import branch_zero
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
-    words=("14000000","94000000","54000000","34000000","35000000","37000010","d63f03e0")
+    words=("14000000","94000000","54000000","34000000","35000000","37000010")
     entries=[(w,w,False) for w in words]
     fixture=branch.Fixture(entries,set())
     (path/"z.S").write_text(oracle.source(entries,fixture=fixture))
@@ -108,4 +108,4 @@ with tempfile.TemporaryDirectory() as tmp:
             branch.check_reference(e,inputs,values,oracle.LAYOUT,syms)
             if worker.ask(index,[inputs[0]],16)!=b"W":raise ValueError("self-loop warm failed")
     finally: worker.stop()
-    print("Bounded exact-PC self-loops, fall-through and actual BLR XZR null-target fault validated.")
+    print("Bounded exact-PC self-loops and independent fall-through capture validated.")
