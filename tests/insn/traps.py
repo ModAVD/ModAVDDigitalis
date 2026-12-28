@@ -80,7 +80,12 @@ def build(args,entries,meta):
             asm += ["adrp x0,have_sme","ldr w0,[x0,:lo12:have_sme]",f"cbz w0,svcr_ready_{i}",
                     "smstop","adrp x0,operand","ldr x0,[x0,:lo12:operand]",f"tbz x0,#0,svcr_za_{i}",
                     "smstart sm",f"svcr_za_{i}:",f"tbz x0,#1,svcr_ready_{i}","smstart za",f"svcr_ready_{i}:"]
-        if sme: asm.append(f"regs_{i}:")
+        if sme:
+            asm += [f"regs_{i}:","mov x0,#0xa0000000","msr nzcv,x0",
+                    "mov x0,#0x400000","msr fpcr,x0","mov x0,#0x8000000","msr fpsr,x0"]
+            # The state contract applies at the test site, after streaming
+            # setup. Do not rely on the SM/ZA transition to preserve synthetic
+            # values that were written before the mode changed.
         if lsfe:
             n=int(word,16); fpr=("h","h","s","d")[n>>30]+str((n>>16)&31)
             asm += ["adrp x0,operand",f"ldr {fpr},[x0,:lo12:operand]"]
