@@ -107,6 +107,24 @@ def inventory(rows):
         if rows.get(w)!=m or n&0x3f208c00!=0x3c200000 or (n>>12)&7 not in (0,4,5,6,7):
             raise ValueError(f"unreviewed scalar atomic word: {w} {m}")
         out[w]=Form("lsfe-"+m,CAT_TRAP)
+    fixed={"d50b7b24":("dc","cache-preserve"),
+           "d50b7b2a":("dc","cache-preserve"),
+           "d50b7e29":("dc","cache-preserve"),
+           "d50b7520":("ic","cache-preserve"),
+           "d50b7522":("ic","cache-preserve"),
+           "d50b7529":("ic","cache-preserve"),
+           "d50b752b":("ic","cache-preserve"),
+           "d50330ff":("sb","sb"),
+           "d4000001":("svc","getpid-pair"),
+           "dac147e8":("xpacd","pac-strip-valid"),
+           "dac143e8":("xpaci","pac-strip-valid"),
+           "ba058749":("rmif","rmif"),
+           "11c49525":("umax","umax-imm"),
+           "11ce0923":("umin","umin-imm")}
+    for word,(mn,form) in fixed.items():
+        if word in rows:
+            if rows[word]!=mn: raise ValueError(f"{word}: expected {mn}, got {rows[word]}")
+            out[word]=Form(form,CAT_SYS)
     original = set(out)
     # Pinned QEMU 11.1.4 target/arm/tcg/a64.decode:
     # sf:10:11010110:00000:opcode:00001:00000. Only 6/7/8 of
@@ -140,6 +158,11 @@ def entries(subset, cat):
         f = subset[word]
         n=int(word,16)
         chain=[f".inst 0x{PAC_PAIRS[n]:08x}"] if n in PAC_PAIRS else False
+        if f.name=="getpid-pair":
+            # Use only getpid for the current unprivileged process. Two raw
+            # PIDs may vary by target; retain equality and positivity only.
+            chain=["mov x25,x0","svc #0","eor x0,x0,x25","mrs x26,nzcv","cmp x25,#0",
+                   "cset x25,gt","msr nzcv,x26","mov x26,#0"]
         if f.name=="pacga-property":
             # Never log a private authentication code. Retain only the zero
             # architectural bits and an equality check within the same process.
@@ -170,6 +193,10 @@ def entries(subset, cat):
 
 def before_target(word):
     n=int(word,16)
+    # Sign a valid synthetic pointer in X8 before stripping it. No signature
+    # or secret is exported: the measured result is the original plain value.
+    if n==0xdac143e8: return [".inst 0xdac10128"]  # PACIA X8,X9
+    if n==0xdac147e8: return [".inst 0xdac10928"]  # PACDA X8,X9
     if n in REG_AUTH: return [f".inst 0x{REG_AUTH[n]:08x}"]
     if n in AUT_PAIRS: return [f".inst 0x{AUT_PAIRS[n]:08x}"]
     if n==STRIP_LR: return [".inst 0xd503233f"]  # sign valid LR before stripping
@@ -224,7 +251,15 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
             for ix,r in enumerate(operand_regs(n,name)):
                 idx=(a,b,a+b,a+2*b)[ix] % len(EDGE)
                 put(buf,f"V{r}",EDGE[idx])
-        if name=="pac-valid-pair":
+        if name=="getpid-pair": put(buf,"X8",172)
+        if name=="cache-preserve":
+            addr=entry["pc"] if n&~31==0xd50b7520 else symbols["data_arena"]+80
+            put(buf,f"X{n&31}",addr)
+        if name in ("umax-imm","umin-imm"):
+            imm=(n>>10)&255
+            vals=(0,imm-1 if imm else 0,imm,imm+1,0xffffffff,(1<<63)|imm)
+            put(buf,f"X{(n>>5)&31}",vals[i%len(vals)] if fixed else rng.getrandbits(64))
+        if name in ("pac-valid-pair","pac-strip-valid"):
             put(buf,f"X{n & 31}",0x0000000000410000 + (rng.getrandbits(15)<<2))
         if name=="pac-hint":
             for reg in (17,30):
@@ -245,6 +280,12 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
     return result
 
 def known_answer(entry, raw, layout):
+    if entry["form"]=="getpid-pair":
+        for reg,expect in (("X0",0),("X25",1)):
+            off,size=layout.offset[reg]
+            if any(int.from_bytes(raw[i+off:i+off+size],"little")!=expect for i in range(0,len(raw),layout.size)):
+                return "getpid pair did not return the same strictly positive process ID"
+        return None
     if entry["form"]=="pacga-property":
         for reg in ("X0","X25"):
             off=layout.offset[reg][0]
@@ -272,7 +313,25 @@ def known_answer(entry, raw, layout):
 
 def input_answer(entry,raw,blobs,layout):
     n=int(entry["word"],16)
-    if entry["form"]=="pac-valid-pair":
+    form=entry["form"]
+    if form in ("cache-preserve","sb","rmif","umax-imm","umin-imm"):
+        for i,b in enumerate(blobs):
+            expected=bytearray(b)
+            if form=="rmif":
+                s=(n>>5)&31;rot=(n>>15)&63
+                mask=n&15; off,size=layout.offset["NZCV"]
+                flags=int.from_bytes(b[off:off+size],"little")>>28
+                src=int.from_bytes(b[layout[f"X{s}"]:layout[f"X{s}"]+8],"little")
+                val=((src>>rot)|(src<<((64-rot)&63)))&15
+                expected[off:off+size]=(((flags&~mask)|(val&mask))<<28).to_bytes(size,"little")
+            elif form in ("umax-imm","umin-imm"):
+                src=(n>>5)&31;imm=(n>>10)&255
+                value=int.from_bytes(b[layout[f"X{src}"]:layout[f"X{src}"]+4],"little")
+                dest=layout[f"X{n&31}"]
+                expected[dest:dest+8]=(max(value,imm) if form=="umax-imm" else min(value,imm)).to_bytes(8,"little")
+            if raw[i*layout.size:(i+1)*layout.size]!=expected: return f"{form}: wrong architectural state at {i}"
+        return None
+    if form in ("pac-valid-pair","pac-strip-valid"):
         reg=n&31
     elif entry["form"]=="pac-hint":
         reg=17 if n in (0xd503211f,0xd503219f,0xd503215f,0xd50321df) else 30

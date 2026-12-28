@@ -4325,8 +4325,6 @@
 10ffcfc8 adr
 10ffeb43 adr
 10fffc24 adr
-11c49525 umax
-11ce0923 umin
 14000000 b
 140008cc b
 140011a4 b
@@ -34620,7 +34618,6 @@ b998a7ea ldrsw
 b99faac8 ldrsw
 b9a352f0 ldrsw
 b9ab8ea9 ldrsw
-ba058749 rmif
 bacd0069 subps
 bacf0349 subps
 bc1043b0 stur
@@ -35347,7 +35344,6 @@ d1aa31af subg
 d1ae5563 subg
 d1b02737 subg
 d1b424e4 subg
-d4000001 svc
 d400f702 hvc
 d411e943 smc
 d417e883 smc
@@ -35358,7 +35354,6 @@ d5031cca msr
 d503207f wfi
 d50324ff pacm
 d503251f chkfeat
-d50330ff sb
 d503319f dsb
 d50339bf dmb
 d5033abf dmb
@@ -35383,14 +35378,7 @@ d5082c13 sys
 d5085679 sys
 d508de78 sys
 d50b7420 dc
-d50b7520 ic
-d50b7522 ic
-d50b7529 ic
-d50b752b ic
 d50b771e gcspushm
-d50b7b24 dc
-d50b7b2a dc
-d50b7e29 dc
 d50d074d sys
 d50dc833 sys
 d50e2362 sys
@@ -35642,8 +35630,6 @@ d9fd2498 stz2g
 da082665 subpt
 da0c3574 subpt
 da11210c subpt
-dac143e8 xpaci
-dac147e8 xpacd
 dd00da6a stlur
 dd02090f stlur
 dd0539a7 stlur
