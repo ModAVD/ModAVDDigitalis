@@ -54,6 +54,14 @@ runs:
         file="$RUNNER_TEMP/packaging/scripts/build.sh"
         test "$(grep -Fxc 'host_test_targets=(' "$file")" = 1
         sed -i '/^host_test_targets=($/a\  out/host/linux-x86/bin/berberis_program_runner_arm64' "$file"
+    - name: Generate the exact decoder and translator support receipts
+      if: inputs.host-runner == 'true'
+      shell: bash
+      run: |
+        python3 -I -B tests/insn/prepare-inventory.py "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/insn-inventory"
+        echo "DIGITALIS_INSN_EXTRA_FILE=$RUNNER_TEMP/insn-inventory/extra-words.txt" >> "$GITHUB_ENV"
+        echo "DIGITALIS_INSN_TIER_FILE=$RUNNER_TEMP/insn-inventory/tiers.txt" >> "$GITHUB_ENV"
+        echo "DIGITALIS_INSN_DECODE_FILE=$RUNNER_TEMP/insn-inventory/decode.txt" >> "$GITHUB_ENV"
     - name: Build
       shell: bash
       run: |

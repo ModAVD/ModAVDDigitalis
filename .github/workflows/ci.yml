@@ -5,6 +5,10 @@ on:
     - cron: '41 3 * * 2'
   workflow_dispatch:
     inputs:
+      insn_seed:
+        description: Optional numeric instruction seed
+        required: false
+        type: string
       signal_stress:
         description: Run the signal-lock suite 50 times with thread-stack diagnostics
         type: boolean
@@ -59,8 +63,22 @@ jobs:
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "signal_stress=$stress" >> "$GITHUB_OUTPUT"
 
-  component:
+  insn-protocol:
     needs: scripts
+    if: needs.scripts.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
+          python3 -I -B tests/insn/test-harness.py
+
+  component:
+    needs: [scripts, insn-protocol]
     if: needs.scripts.outputs.build == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -115,40 +133,60 @@ jobs:
           if-no-files-found: error
 
   insn-reference:
+    name: ARM reference (${{ matrix.category }})
     needs: component
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        category: [add-sub, logical, shift-bitfield, multiply-divide, conditional, move-crc-reverse]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false, fetch-depth: 0}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: arm64-host-runner, path: artifacts}
-      - name: Build and execute the integer probes on AArch64
+      - name: Make batched probes and obtain native records
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           EVENT: ${{ github.event_name }}
+          REQUESTED_SEED: ${{ inputs.insn_seed }}
+          CATEGORY: ${{ matrix.category }}
         run: |
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           seed=54017
-          if [[ "$EVENT" = schedule ]]; then seed=$(date -u +%s); fi
-          echo "ARM64 instruction seed: $seed"
-          if [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] && git cat-file -e "$BASE:tests/insn/not-yet-tested.txt" 2>/dev/null; then
-            git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
+          flags=()
+          if [[ "$EVENT" = schedule ]]; then seed=$(date -u +%s); flags+=(--weekly); fi
+          if [[ "$EVENT" = workflow_dispatch && -n "$REQUESTED_SEED" ]]; then
+            [[ "$REQUESTED_SEED" =~ ^[0-9]{1,16}$ ]] || exit 2
+            seed="$REQUESTED_SEED"
           fi
-          python3 -I -B tests/insn/oracle.py build --output reference --seed "$seed" --base-list "$RUNNER_TEMP/base.txt" \
-            --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt
-          python3 -I -B tests/insn/oracle.py reference --output reference
-          tar -czf reference.tar.gz reference
+          echo "ARM64 seed: $seed"
+          if [[ "$EVENT" = pull_request || "$EVENT" = push ]]; then
+            [[ "$BASE" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] || exit 2
+            git show "$BASE:tests/insn/not-yet-tested.txt" > "$RUNNER_TEMP/base.txt"
+          else
+            cp tests/insn/not-yet-tested.txt "$RUNNER_TEMP/base.txt"
+          fi
+          python3 -I -B tests/insn/oracle.py --category "$CATEGORY" --output reference --seed "$seed" --base-list "$RUNNER_TEMP/base.txt" \
+            --inventory arm64-host-runner/inventory --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt "${flags[@]}"
+          python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
+            --mode native --results reference/native.json
+      - run: tar -czf reference.tar.gz reference
+        if: always()
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
-          name: insn-reference
+          name: insn-native-${{ matrix.category }}
           path: reference.tar.gz
           if-no-files-found: error
 
-  insn:
-    name: Integer ADD comparison (${{ matrix.mode }})
+  insn-qemu:
+    name: QEMU reference (${{ matrix.category }})
     needs: [component, insn-reference]
+    if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: {contents: read}
@@ -156,6 +194,45 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
+        category: [add-sub, logical, shift-bitfield, multiply-divide, conditional, move-crc-reverse]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: arm64-host-runner, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: insn-native-${{ matrix.category }}
+          path: artifacts
+      - name: Cross-check once for all translation modes
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+          tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
+          tar xzf artifacts/reference.tar.gz
+          python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
+            --mode qemu --results reference/qemu.json
+      - run: tar -czf answers.tar.gz reference
+        if: always()
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: insn-answers-${{ matrix.category }}
+          path: answers.tar.gz
+          if-no-files-found: error
+
+  insn:
+    name: Integer (${{ matrix.category }}, ${{ matrix.mode }})
+    needs: [component, insn-reference, insn-qemu]
+    if: always() && needs.component.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        category: [add-sub, logical, shift-bitfield, multiply-divide, conditional, move-crc-reverse]
         mode: [interpret-only, lite-translate-or-interpret, two-gear]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -163,64 +240,92 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: arm64-host-runner, path: artifacts}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: {name: insn-reference, path: artifacts}
-      - name: Compare one ELF per word on native ARM, QEMU and Digitalis
+        with:
+          name: insn-answers-${{ matrix.category }}
+          path: artifacts
+      - name: Compare independent answers across one mode
         env:
           MODE: ${{ matrix.mode }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user
           tar xzf artifacts/arm64-host-runner.tar.gz
-          tar xzf artifacts/reference.tar.gz
+          tar xzf artifacts/answers.tar.gz
           (cd arm64-host-runner && sha256sum --quiet -c SHA256SUMS)
-          if [[ "$MODE" = two-gear ]]; then
-            # Runtime profiler's fixed path on this disposable hosted Linux VM.
+          if [[ "$MODE" != interpret-only ]]; then
             sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0700 /data/local/tmp
           fi
           python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
-            --mode "$MODE" --results "$MODE.json"
-      - name: Demonstrate that one wrong integer result makes the checker exit nonzero
+            --inventory arm64-host-runner/inventory --mode "$MODE" --results "$MODE.json"
+      - name: Demonstrate wrong values are rejected
         if: matrix.mode == 'interpret-only'
         run: |
+          key=$(python3 -c 'import json; d=json.load(open("reference/manifest.json")); print(d["chunks"][0]["entries"][0]["key"])')
           if python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
-              --mode interpret-only --results unused.json --corrupt-expected 2> negative-control.log; then
-            echo "Integer negative control did not fail"; exit 1
+              --inventory arm64-host-runner/inventory --mode interpret-only --results unused.json \
+              --only "$key" --negative wrong-value 2> negative.log; then
+            exit 1
           fi
-          grep -F 'deliberately flipped X0:' negative-control.log
+          grep -F 'negative control: wrong X0 rejected' negative.log
+      - name: Demonstrate missing heavy evidence is rejected
+        if: matrix.category == 'add-sub' && matrix.mode == 'two-gear'
+        run: |
+          if python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner \
+              --inventory arm64-host-runner/inventory --mode two-gear --results unused.json \
+              --only 0b000000 --negative no-heavy 2> negative.log; then
+            exit 1
+          fi
+          grep -F 'negative control: absent heavy rejected' negative.log
+      - name: Demonstrate a missing backlog entry fails
+        if: matrix.category == 'add-sub' && matrix.mode == 'interpret-only'
+        run: python3 -I -B tests/insn/negative-inventory.py arm64-host-runner/inventory/arm64_decoder_encodings.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: insn-results-${{ matrix.mode }}
+          name: insn-results-${{ matrix.category }}-${{ matrix.mode }}
           path: ${{ matrix.mode }}.json
           if-no-files-found: error
 
   insn-summary:
-    needs: [component, insn-reference, insn]
-    if: always() && needs.component.result != 'skipped'
+    needs: [component, insn-reference, insn-qemu, insn]
+    if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: {name: insn-reference}
+        with: {name: arm64-host-runner, path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: insn-answers-*
+          path: answers
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: insn-results-*
-          path: results
-          merge-multiple: true
-      - run: |
-          tar xzf reference.tar.gz reference/manifest.json
-          python3 -I -B tests/insn/summary.py reference results
+          path: shards
+      - name: Summarize even if an individual mode failed
+        run: |
+          tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
+          for cat in add-sub logical shift-bitfield multiply-divide conditional move-crc-reverse; do
+            mkdir -p "refs/$cat" "results/$cat"
+            tar xzf "answers/insn-answers-$cat/answers.tar.gz" -C "refs/$cat" --strip-components=1 reference/manifest.json
+            for mode in interpret-only lite-translate-or-interpret two-gear; do
+              f="shards/insn-results-$cat-$mode/$mode.json"
+              if [[ -f "$f" ]]; then cp "$f" "results/$cat/$mode.json"; fi
+            done
+          done
+          python3 -I -B tests/insn/summary.py refs results arm64-host-runner/inventory
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: insn-coverage
           path: |
             coverage.md
+            pending.tsv
+            deferred.tsv
+            errors.json
             tests/insn/not-yet-tested.txt
-            results/*.json
+            results/
           if-no-files-found: error
 
   android-smoke:

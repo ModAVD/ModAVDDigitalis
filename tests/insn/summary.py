@@ -1,52 +1,114 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reject absent/incomplete shards; publish the exact covered/remaining lists."""
+"""Combine complete category-mode receipts, even when individual samples failed."""
 import argparse
 import json
 import os
 from pathlib import Path
 import sys
-
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle
+import oracle,integer,check,flagchains
 
 
 def main():
-    parser=argparse.ArgumentParser()
-    parser.add_argument("reference",type=Path)
-    parser.add_argument("results",type=Path)
-    a=parser.parse_args()
-    meta=json.loads((a.reference/"manifest.json").read_text())
-    words=set(meta["words"])
-    if not words or meta["rows"]<=0:
-        raise ValueError("empty reference")
-    reports={}
-    for mode in oracle.MODES:
-        check=json.loads((a.results/f"{mode}.json").read_text())
-        if check["mode"]!=mode or check["seed"]!=meta["seed"] or set(check["rows"])!=words:
-            raise ValueError(f"missing, extra, or mismatched shard: {mode}")
-        if any(v["cases"]!=meta["rows"] for v in check["rows"].values()):
-            raise ValueError(f"wrong row count: {mode}")
-        reports[mode]=check["rows"]
-    lines=["# ARM64 instruction comparisons","", "## Known wrong results"]
+    p=argparse.ArgumentParser()
+    p.add_argument("refs",type=Path);p.add_argument("results",type=Path)
+    p.add_argument("inventory",type=Path)
+    a=p.parse_args()
+    corpus=oracle.read_corpus(a.inventory/"arm64_decoder_encodings.txt")
+    selected,original=integer.inventory(corpus)
+    support=check.load_receipts(a.inventory)
+    errors=[]
+    if not set(corpus)<=support.keys() or not set(selected)<=support.keys():
+        errors.append("missing per-word support inventory")
+    pending=oracle.read_corpus(oracle.HERE/"not-yet-tested.txt",allow_empty=True)
+    by_key={}
+    mode_totals={}
+    heavy_only_full=sum(defined and heavy and not lite for defined,lite,heavy in support.values())
+    heavy_only_passed=[]
+    undefined_confirmations=[]
+    for category in integer.CATEGORIES:
+        manifest=json.loads((a.refs/category/"manifest.json").read_text())
+        entries={e["key"]:e for c in manifest["chunks"] for e in c["entries"]}
+        # Check planned inventory against an independent reconstruction.
+        want={w for w,f in selected.items() if f.category==category}
+        expected=set(want)
+        seen_forms=set()
+        for word in sorted(want):
+            form=selected[word].name
+            if form not in seen_forms:
+                seen_forms.add(form)
+                expected.add(word+"-chain")
+        expected.update(key for key,word,_ in flagchains.chains() if selected[word].category==category)
+        if expected!=set(entries):
+            errors.append(category+": missing or extra encoding/flag-chain in manifest")
+        for mode in oracle.MODES:
+            path=a.results/category/f"{mode}.json"
+            if not path.exists():
+                errors.append(f"{category}/{mode}: missing shard");continue
+            report=json.loads(path.read_text())
+            got=report["rows"]
+            if report["mode"]!=mode or report["category"]!=category or report["seed"]!=manifest["seed"] or set(got)!=set(entries):
+                errors.append(f"{category}/{mode}: incomplete or mismatched shard")
+            mode_totals[category,mode]=(len(got),report["elapsed"])
+            for key,entry in got.items():
+                by_key.setdefault(key,{})[mode]=entry
+                if mode=="two-gear":
+                    defined,lite,heavy=support[entry["word"]]
+                    if defined and heavy and not lite:
+                        if entry["expected_tier"]!="heavy" or not entry.get("heavy_before") or not entry.get("tier_after"):
+                            errors.append(f"{key}: heavy-only test missing heavy evidence")
+                        elif entry["status"] in ("passed","known-failure"):
+                            heavy_only_passed.append(key)
+                if entry["status"]=="undefined-confirmed":
+                    undefined_confirmations.append((key,mode))
+                if entry["status"] not in ("passed","known-failure","undefined-confirmed"):
+                    errors.append(f"{category}/{key}/{mode}: {entry['status']} {entry.get('error','')}")
+    for key,mode,case in check.load_known():
+        entry=by_key.get(key,{}).get(mode)
+        if entry is None or not 0<=case<entry["case_count"]:
+            errors.append(f"known failure is no longer tested: {key}/{mode}/{case}")
+    lines=["# ARM64 comparisons","## Known wrong results"]
     listed=[s for s in (oracle.HERE.parent/"known-failures.txt").read_text().splitlines() if s and not s.startswith("#")]
     lines.extend(["- "+s for s in listed] or ["None."])
-    lines += ["",f"Seed: {meta['seed']}. Native ARM and QEMU agree on every compared result.",
-              f"Corpus entries: {meta['corpus']}; tested corpus words: {meta['corpus_tested']}; "
-              f"explicitly outstanding: {meta['pending']} (conservative: unclassified words included).",
-              f"{len(words)} exact words including field variants × {meta['rows']} inputs × 3 modes.",
-              "", "| Encoding | Instruction | " + " | ".join(oracle.MODES)+" |",
-              "|---|---|---|---|---|"]
-    for word in sorted(words):
-        lines.append("| "+word+" | "+reports[oracle.MODES[0]][word]["asm"]+" | "+
-                     " | ".join(reports[m][word]["status"] for m in oracle.MODES)+" |")
-    output="\n".join(lines)+"\n"
-    Path("coverage.md").write_text(output)
+    counts={"supported-pending":0,"decoder-undefined-unverified":0,"not-classified":0}
+    pending_rows=[]
+    for word,mn in pending.items():
+        state="not-classified" if word not in support else "supported-pending" if support[word][0] else "decoder-undefined-unverified"
+        counts[state]+=1
+        pending_rows.append(f"{word}\t{mn}\t{state}")
+    Path("pending.tsv").write_text("encoding\tmnemonic\tstate\n"+"\n".join(pending_rows)+"\n")
+    deferred=[]
+    for line in (oracle.HERE/"deferred-encodings.txt").read_text().splitlines():
+        if line and not line.startswith("#"):
+            word,name,reason=line.split(maxsplit=2)
+            receipt=support.get(word)
+            deferred.append(f"{word}\t{name}\t{reason}\t{receipt if receipt is not None else 'unmeasured'}")
+    Path("deferred.tsv").write_text("encoding\tname\treason\tdecode/lite/heavy_receipt\n"+"\n".join(deferred)+"\n")
+    lines += ["",f"Heavy-only (lite=0,heavy=1) inventory: {heavy_only_full} words; "
+              f"selected and evidenced: {len(heavy_only_passed)} entries: {', '.join(heavy_only_passed)}.",
+              f"Undefined confirmations (separate from value passes): {len(undefined_confirmations)}.",
+              f"Additional deferred words with explicit names/reasons: {len(deferred)}.",
+              f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "
+              f"{len(selected)} including field variants. Remaining: {counts}.",
+              "Undefined receipts are not counted as guest SIGILL tests unless all three modes confirm them.",
+              "", "## Timings", "| Category | Mode | Encodings (with chains) | Seconds |",
+              "|---|---|---:|---:|"]
+    for (cat,mode),(count,elapsed) in sorted(mode_totals.items()):
+        lines.append(f"| {cat} | {mode} | {count} | {elapsed:.2f} |")
+    lines += ["",f"Failures (including missing receipts): {len(errors)}."]
+    lines.extend("- "+err for err in errors[:40])
+    print("\n".join(lines))
     if dest:=os.getenv("GITHUB_STEP_SUMMARY"):
-        with open(dest,"a") as f:
-            f.write(output)
-    if any(v["status"] not in ("passed","known-failure") for report in reports.values() for v in report.values()):
-        raise SystemExit("instruction comparison failed; see coverage.md")
+        with open(dest,"a") as f:f.write("\n".join(lines)+"\n")
+    lines+=["","| Encoding | Instruction | Mode | Expected tier | Source | Status |",
+             "|---|---|---|---|---|---|"]
+    for key,modes in sorted(by_key.items()):
+        for mode,entry in modes.items():
+            lines.append(f"| {key} | {entry['asm']} | {mode} | {entry['expected_tier']} | "
+                         f"{entry.get('source','-')} | {entry['status']} |")
+    Path("coverage.md").write_text("\n".join(lines)+"\n")
+    Path("errors.json").write_text(json.dumps(errors,indent=2))
+    if errors: raise SystemExit(1)
 
 
-if __name__=="__main__":
-    main()
+if __name__=="__main__":main()
