@@ -209,9 +209,9 @@ def base_sets(base):
     paths = [HERE.relative_to(REPO).as_posix() + "/" + f for f in
              ("not-yet-tested.txt", "checked.txt", "device-scenarios.txt")]
     if not base or base == "0"*40:
-        # Weekly/menu runs have no PR base. Pull/push use explicit base SHA.
-        if os.environ.get("GITHUB_EVENT_NAME") in {"pull_request", "push"}:
-            raise ValueError("PR/push has no coverage baseline")
+        # Weekly/menu runs have no PR base. Pull/queue/push use explicit base SHA.
+        if os.environ.get("GITHUB_EVENT_NAME") in {"pull_request", "merge_group", "push"}:
+            raise ValueError("PR/queue/push has no coverage baseline")
         return set(), set(), set(), {}
     if not re.fullmatch(r"[a-f0-9]{40}", base):
         raise ValueError("Invalid base SHA")
