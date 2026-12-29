@@ -7,7 +7,9 @@
 #include <jni.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -52,15 +54,41 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_modavd_digitalis_testapp_D12_windo
   ANativeWindow_release(w);
   return e->NewStringUTF(data);
 }
+// The control: a descriptor that no host object owns. The same system call must
+// really close it. Other threads of the app can open a file at any time and get
+// the lowest free number, so close a high number that nobody else is given.
+static const char* CloseOwnDescriptor() {
+  int own[2];
+  if (pipe2(own, O_CLOEXEC)) return "own fd: no pipe";
+  const char* problem = nullptr;
+  const int high = fcntl(own[0], F_DUPFD_CLOEXEC, 900);
+  if (high < 900 || fcntl(high, F_GETFD) < 0) {
+    problem = "own fd: no duplicate";
+  } else if (syscall(SYS_close, high) != 0) {
+    problem = "own fd: close failed";
+  } else {
+    errno = 0;
+    if (fcntl(high, F_GETFD) != -1) problem = "own fd: still open";
+    else if (errno != EBADF) problem = "own fd: not EBADF";
+  }
+  close(own[0]);
+  close(own[1]);
+  return problem;
+}
 extern "C" JNIEXPORT jstring JNICALL Java_org_modavd_digitalis_testapp_D12_descriptor(
     JNIEnv* e, jclass, jint fd) {
-  // Java retains ownership. Its fd is valid throughout this ordinary
-  // read, and only Java closes it. This probe does not test the host-owner
-  // close rewrite or infer a host tag from a private guest table.
-  if(fd<0 || fcntl(fd,F_GETFD)<0) return e->NewStringUTF("bad fd");
-  unsigned char data=0;
-  if(read(fd,&data,1)!=1 || fcntl(fd,F_GETFD)<0)
-    return e->NewStringUTF("bad pipe value");
+  // Java made this pipe, and ParcelFileDescriptor tagged its read end in the
+  // host's fdsan table. The translator must answer the guest's close with 0 and
+  // leave the descriptor open for its owner (RunGuestSyscall___NR_close). The
+  // guest's libc has a table of its own and cannot see that tag, so check only
+  // what the kernel says. Java closes the descriptor afterwards.
+  if (fd < 0 || fcntl(fd, F_GETFD) < 0) return e->NewStringUTF("java fd: not open");
+  if (syscall(SYS_close, fd) != 0) return e->NewStringUTF("java fd: close failed");
+  if (fcntl(fd, F_GETFD) < 0) return e->NewStringUTF("java fd: closed by the guest");
+  // The byte that Java wrote shows that this is still the same pipe.
+  unsigned char data = 0;
+  if (read(fd, &data, 1) != 1) return e->NewStringUTF("java fd: no byte");
+  if (const char* problem = CloseOwnDescriptor()) return e->NewStringUTF(problem);
   char receipt[32]; snprintf(receipt,sizeof(receipt),"pfd:%u",unsigned(data));
   return e->NewStringUTF(receipt);
 }

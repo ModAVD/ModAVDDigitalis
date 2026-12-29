@@ -1272,6 +1272,10 @@ class CoveragePolicy(unittest.TestCase):
         self.assertIn("DIGITALIS_D12_DROP_EVENT", actual)
         self.assertIn("DIGITALIS_D12_BAD_DURATION", actual)
         self.assertNotIn("TEST_F(DISABLED_DigitalisOrdinaryCallback, ACameraManager_registerExtendedAvailabilityCallback)",actual)
+        # The guest closes Java's descriptor with a real system call, and then one of its own.
+        descriptor=(Path(__file__).parent/"app/d12_env.cc").read_text()
+        self.assertIn("syscall(SYS_close, fd) != 0",descriptor)
+        self.assertIn("errno != EBADF",descriptor)
         env=d12_env.source(api)
         self.assertEqual(len(d12_env.cases()),33)
         self.assertIn("env_wrong_receiver",env)
