@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""First-measurement receipts; these rows are not registered as tested yet."""
+"""The D12 guest GTests. ../d12_receipts.py takes the registered ones from their result files."""
 import hashlib
 import json
 import re

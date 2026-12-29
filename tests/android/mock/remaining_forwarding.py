@@ -112,8 +112,8 @@ def cases():
 
 
 def attempt_cases():
-    # Keep the older registered inventory untouched until each new candidate
-    # has its own passing digitalis guest/host values reviewed.
+    # Everything this job runs. A D12 case counts as tested only once
+    # checked.txt lists it; receipts() then takes it from its raw output.
     return cases() | {key: {"suite": "DISABLED_DigitalisOrdinaryCallback",
                             "test": key.split(":")[-1], "vectors": 2, "words": WORDS}
                       for key in D12_CALLBACKS} | {

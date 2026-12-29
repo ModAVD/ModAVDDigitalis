@@ -36,7 +36,7 @@ The denominator is generated from the exact patched build tree, not just the ups
 - `resolve:` lists advertised ARM64 ABI symbols. `forward:` lists callable static dispatch, including Digitalis extra registrations that replace a missing/bad primary in ProxyLibraryBuilder. A chained override stays under its existing function's key. Each shipped proxy must have callable entries.
 - `var:` comes from `KnownVariable` (including environ, SL/XA IID and media-key slots); the resolver reads what the variable points at and compares it. `proc:` includes both upstream EGL/Vulkan dynamic dispatch and Digitalis kAngleProcs.
 - `itf:` lists each interface method registered by OpenSL ES and OpenMAX AL, including custom callback wrappers. `jnienv:` lists all functions in the JNIEnv API JSON; neither interface dispatch is inferred from exported symbols. Device scenarios have an additional explicit list.
-- The libc/libm guest stubs deliberately register only a subset of libc/libm's exported functions. Merely adding a host-side extra table cannot intercept an ordinary guest implementation: its ARM64 stub needs an `INIT_INTERCEPTABLE_STUB_FUNCTION` call. CI writes **every unregistered supplement and the reason** to `android-unregistered-extras.tsv`; the current pin has 32 libc and 15 libm extras without that registration. The 12 chained libc pthread overrides do have registered, working primary entries. They remain pending forwards. An unregistered extra for another library, or an unreachable chained override, is an inventory error rather than a silent omission.
+- The libc/libm guest stubs deliberately register only a subset of libc/libm's exported functions. Merely adding a host-side extra table cannot intercept an ordinary guest implementation: its ARM64 stub needs an `INIT_INTERCEPTABLE_STUB_FUNCTION` call. CI writes **every unregistered supplement and the reason** to `android-unregistered-extras.tsv`; the current pin has 32 libc and 15 libm extras without that registration. The 12 chained libc pthread overrides do have registered, working primary entries. They are measured through guest programs (`derived.tsv`). An unregistered extra for another library, or an unreachable chained override, is an inventory error rather than a silent omission.
 
 Each coverage key is in exactly one of three lists: checked (an independent value receipt in this run and a line in `checked.txt`), pending (`not-yet-tested.txt`) or not tested (`not-tested.tsv`). Together they must match the generated denominator exactly, without overlap. Against the base commit, checked keys must still be checked unless genuinely returned to pending with evidence (below) or retired from the source. Device scenario names may not disappear unless their actual retirement is recorded. A newly discovered item may enter the pending list only if it was absent from the previous combined checked/pending denominator and is present in the new source-derived inventory. A removed pending item is not proof of success.
 
@@ -73,7 +73,7 @@ The component job exports the **same patched upstream test source tree**, the pi
 
 The first complete run of these upstream fixtures ([Checks 52256504143](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52256504143), head 8c22df1) measured 9/9 JNI methods, 9/11 APK cases and 98/99 dynamic NDK cases. The APK and program GTest inventories are tracked by original per-case IDs (from the actual pinned sources, not a manually shortened list). Of the 107 GTest cases that passed, 106 are independent required measurements; `Arm64CpuFeatures.getauxval_AT_HWCAP2` returns at once under any bridge but libndk_translation, so its pass checks nothing. It and the three other cases that are not run are in `not-tested.tsv`, with their exact evidence and reason in `upstream/deferred.tsv`: the API 37 greylisted-library lookup, system-library symbol assertion and the upstream-disabled signal/semaphore case (adb exit 158, no completed GTest XML). They are not run, not silently skipped or treated as known-correct. The two whole-suite items `app:ndk-tests-apk` and `program:ndk-program-tests-dynamic` hold when every case of their suite that is run holds; `derived.py` computes them from the same receipts. Their original failing CI run and raw receipts remain linked; no expectation or platform policy was changed. A new source case must enter the real pending or checked inventory, and each required case must still have a successful raw measured receipt. Remove a deferral only once the case can be measured under its original expectation.
 
-`derived.tsv` lists forwards that another case of the same run really calls and checks: 13 libc functions through the dynamic NDK program (`pthread_create`, `setjmp`, `fork`, `malloc`) and two stubs through host unit tests of the component job. Each row names the cases, the function they call and what they establish, including what they do not: `free` and the interceptor stub have no result to compare. The summary takes the result from the receipts of those cases in the run at hand, and the component job checks that their source still calls the function. The NDK program runs only in the default translation mode on Android.
+`derived.tsv` lists forwards that another case of the same run really calls and checks: 13 libc functions through the dynamic NDK program (`pthread_create`, `setjmp`, `fork`, `malloc`), 24 through the D12 program (`sigsetjmp`, `realloc`, `pthread_setname_np`) and two stubs through host unit tests of the component job. Each row names the cases, the function they call and what they establish, including what they do not: `free` and the interceptor stub have no result to compare. The summary takes the result from the receipts of those cases in the run at hand, and the component job checks that their source still calls the function. Both programs run only in the default translation mode on Android.
 
 The separate ARM64 dynamic resolver checks **5,540 advertised symbol names of 20 libraries** without calling them: 2,104 of libc, libm and libandroid, and 3,436 of 17 more libraries that an application can open. Each actual address must be nonzero and `dladdr` must identify the corresponding library; the request list is checked against the exact patched build inventory and its guest hash. This only credits resolution, not invocation.
 
@@ -648,11 +648,19 @@ lookup/host identity, result, raw receipt and CI gates remain unchanged.
 
 These cases run in the jobs that were there before. Each one has to give its
 expected value or have a registered known error, so a wrong value fails its job.
-148 of the 151 forwarding and JNI entries are in `checked.txt`: they were equal
-in run [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148),
-and the summary computes them again from the raw output and process exit of
-every run. The other three are camera registrations, see below. The app,
-program and NDK cases are not registered yet.
+All of the guest cases and 148 of the 151 forwarding and JNI entries are in
+`checked.txt`: they had their expected values in run
+[52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148).
+The summary computes them again from the raw output of every run, and a missing
+or different one fails it. The other three entries are camera registrations,
+see below.
+
+A guest case is an item under the name of its case, `d12:app:*`,
+`d12:program:*` or `d12:ndk:*` (`d12_receipts.py`); only the EGL frame has an
+older name, `gfx:gles-readback`. That makes 52 more device scenarios. 24 libc
+functions that had no case of their own stand on the `d12:ndk:D12.*` cases, see
+`derived.tsv` for what each of them establishes. The changed-input controls are
+no items. They must fail in their own way, or the shard fails.
 
 * App shard: an offscreen EGL frame, an asset, a bitmap, a surface, shared
   memory, and a pipe whose read end belongs to a `ParcelFileDescriptor`. In the
@@ -686,8 +694,10 @@ to the run. A case that then fails in another way, does not fail any more or
 does not finish is an error. A known error stays in `not-yet-tested.txt`.
 Negative controls cannot have an entry. `d12_known.py` lists the receipts.
 
-中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。转发和 JNI 的 151 条里，
-148 条按运行 52621461148 登记为已测，每次运行都从原始输出和退出码重算；相机的两条扩展注册
+中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。客体用例全部、转发和 JNI 的 151 条里
+148 条，按运行 52621461148 登记为已测，每次运行都从原始输出重算，缺一条或不一致就失败。
+客体用例用自己的名字（`d12:app:*`、`d12:program:*`、`d12:ndk:*`）作条目，读回像素沿用
+`gfx:gles-readback`，场景因此多 52 条；另有 24 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`。相机的两条扩展注册
 和 `ACameraManager_openSharedCamera` 首轮量到产品错，留在待测，等修好后的运行量过再登记。
 `d12-known-wrong.json` 登记已知错，格式和 C10 的一样，一开始是空的，只按 CI 实测
 登记：现象变了、没了、修好了或没跑完，都算失败。登记过的仍留在待测名单。

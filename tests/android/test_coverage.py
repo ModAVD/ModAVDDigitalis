@@ -252,6 +252,86 @@ class CoveragePolicy(unittest.TestCase):
             report.with_suffix(".exit").unlink()
             self.assertEqual(verdict(item=stub, root=Path(temp)), f"Value mismatch: {stub}")
 
+    def test_d12_guest_cases_count_only_from_their_raw_files(self):
+        import d12_oracle, d12_program, d12_receipts, derived
+        here = Path(__file__).resolve().parent
+        checked = names((here / "checked.txt").read_text(), "checked")
+        scenarios = names((here / "device-scenarios.txt").read_text(), "scenarios")
+        listed = set().union(*map(d12_receipts.items, d12_receipts.SHARDS))
+        self.assertEqual(len(listed), 53)
+        self.assertLessEqual(listed, scenarios)
+        self.assertEqual({key for key in scenarios if key.startswith("d12:")}, listed - {d12_receipts.FRAME})
+        self.assertFalse(any("mutant" in key.lower() for key in listed))
+        self.assertLessEqual(listed, checked | names((here / "not-yet-tested.txt").read_text(), "pending"))
+        counts = measured_counts(listed)
+        self.assertEqual((counts["guest-case"], counts["app-scenarios"], counts["other"]), (52, 1, 0))
+
+        def app(value, name="d12-pixels", code=-1):
+            return (f"INSTRUMENTATION_RESULT: case={name}\n"
+                    f"INSTRUMENTATION_RESULT: value64={base64.b64encode(value.encode()).decode()}\n"
+                    f"INSTRUMENTATION_CODE: {code}\n")
+        frame, wrong = d12_oracle.VALUES["pixels"], d12_oracle.MUTANTS["pixels-mutant"]
+        xml = ('<testsuites><testsuite><testcase name="{}" status="run" result="completed" classname="D12">{}'
+               '</testcase></testsuite></testsuites>')
+        good, failed = xml.format("Jumps", ""), xml.format("Jumps", '<failure message="x"/>')
+        done = {"status": "observed", "receipt": None}
+
+        def verdict(shard, item, file, text, field, row):
+            with tempfile.TemporaryDirectory() as temp:
+                out = Path(temp)
+                if text is not None:
+                    (out / file).write_text(text)
+                (out / "receipt.json").write_text(json.dumps({field: {d12_receipts.items(shard)[item]: row}}))
+                result, = d12_receipts.receipts(out, shard, {item})
+                return result, measurement_error(item, result, set())
+
+        def program(case, code, output, raw=None):
+            return ("program", f"d12:program:{case}", f"d12-program-{case}.txt", (output if raw is None else raw) + "\n",
+                    "d12_program", {"exit": code, "output": output})
+
+        pixels = ("app", d12_receipts.FRAME, "jni-d12-pixels.txt")
+        jumps = ("upstream-ndk", "d12:ndk:D12.Jumps", "d12-D12.Jumps.xml")
+        for arguments in ((*pixels, app(frame), "d12_candidates", {"actual": frame}),
+                          program("fdsan", 0, d12_program.VALUES["fdsan"]), program("cpu", 0, "cpu=2,2,2"),
+                          (*jumps, good, "d12_ndk", done)):
+            with self.subTest(right=arguments):
+                self.assertIsNone(verdict(*arguments)[1])
+        for arguments in ((*pixels, app(wrong), "d12_candidates", {"actual": wrong}),
+                          (*pixels, app(wrong), "d12_candidates", {"actual": frame}),
+                          (*pixels, app(frame, code=0), "d12_candidates", {"actual": frame}),
+                          (*pixels, app(frame, name="d12-pixels-mutant"), "d12_candidates", {"actual": frame}),
+                          (*pixels, None, "d12_candidates", {"actual": frame}),
+                          (*pixels, app(frame), "d12_candidates", {"error": "lost"}),
+                          program("fdsan", 1, d12_program.VALUES["fdsan"]), program("fdsan", 0, "owned=1"),
+                          program("fdsan", 0, d12_program.VALUES["fdsan"], raw="owned=1"),
+                          program("cpu", 0, "cpu=2,1,2"), program("cpu", 0, "cpu=0,0,0"), program("cpu", 0, ""),
+                          (*jumps, failed, "d12_ndk", done), (*jumps, None, "d12_ndk", done),
+                          (*jumps, xml.format("Stack", ""), "d12_ndk", done), (*jumps, "<cut", "d12_ndk", done),
+                          (*jumps, good, "d12_ndk", {"status": "signal", "receipt": {}})):
+            with self.subTest(wrong=arguments):
+                self.assertIsNotNone(verdict(*arguments)[1])
+
+        # A function that stands on such a case falls with it, also when the platform was not healthy.
+        case, function = "d12:ndk:D12.Jumps", "forward:libc:siglongjmp"
+        row = verdict(*jumps, good, "d12_ndk", done)[0]
+        bad = verdict(*jumps, failed, "d12_ndk", done)[0]
+        for results, environment, message in (({case: row}, set(), None), ({case: bad}, set(), f"Value mismatch: {function}"),
+                                              ({}, set(), f"Value mismatch: {function}"),
+                                              ({case: row}, {case}, f"Value mismatch: {function}")):
+            result, = derived.receipts(Path("missing"), "fixed", results, environment, {function})
+            self.assertEqual(measurement_error(function, result, set()), message)
+
+    def test_missing_guest_case_is_an_error_of_the_summary(self):
+        declared = {"boot:android17-x86_64", "program:arm64-numeric", "gfx:gles-readback", "d12:program:cpu",
+                    "d12:ndk:D12.Jumps"}
+        with tempfile.TemporaryDirectory() as temp:
+            done, errors, results = collect_receipts(Path(temp), "fixed", declared, None)
+        self.assertEqual((done, results), (set(), {}))
+        for message in ("Missing receipt shard: app", "Missing receipt shard: program", "Missing receipt shard: upstream-ndk",
+                        "Missing guest case receipt: gfx:gles-readback", "Missing guest case receipt: d12:program:cpu",
+                        "Missing guest case receipt: d12:ndk:D12.Jumps"):
+            self.assertIn(message, errors)
+
     def test_whole_suite_item_needs_every_active_case(self):
         import derived
         item, names_ = "app:ndk-tests-apk", ["A.One", "A.Two"]
@@ -281,6 +361,12 @@ class CoveragePolicy(unittest.TestCase):
                                 (dict(listed[key], cases=["Signal.Gone"]), "expected one source file")):
             with self.assertRaisesRegex(ValueError, message):
                 derived.verify_sources(bt, {key: change})
+        # The D12 cases are in one file, so another case that calls the function is no evidence.
+        guest = listed["forward:libc:siglongjmp"]
+        for change, message in ((dict(guest, call="pthread_detach"), "no longer calls pthread_detach"),
+                                (dict(guest, cases=["D12.StackTop"]), "expected one source file")):
+            with self.assertRaisesRegex(ValueError, message):
+                derived.verify_sources(bt, {"forward:libc:siglongjmp": change})
         checked = names((Path(__file__).parent / "checked.txt").read_text(), "checked")
         self.assertLessEqual(derived.keys(), checked)
 
@@ -1507,7 +1593,7 @@ class CoveragePolicy(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/dynamic-manifest.json results/dynamic", workflow)
         self.assertIn("mock:builder custom-activity proc remaining-callback aggregate-return "
-                      "from-other-cases from-host-test whole-suite var typed-graphics callback-structure itf; do", workflow)
+                      "from-other-cases from-host-test whole-suite var typed-graphics callback-structure itf gfx d12:app d12:program d12:ndk from-guest-case; do", workflow)
         # Both follow-up generators modify the same test-only module; after
         # integration neither may hide the other's source or selected keys.
         from remaining_forwarding import selected as remaining_selected, add_test_sources as add_remaining
@@ -2555,7 +2641,7 @@ class CoveragePolicy(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/remaining-manifest.json results/remaining", workflow)
         self.assertIn("custom-activity proc remaining-callback aggregate-return "
-                      "from-other-cases from-host-test whole-suite var typed-graphics callback-structure itf; do", workflow)
+                      "from-other-cases from-host-test whole-suite var typed-graphics callback-structure itf gfx d12:app d12:program d12:ndk from-guest-case; do", workflow)
 
     def test_custom_receipts_exact_vector_count_and_separate_methods(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))

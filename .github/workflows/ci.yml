@@ -1134,7 +1134,7 @@ jobs:
           test "$(grep -c '^Value mismatch: ' "$out/negative-all.txt")" = "$(grep -cv '^#\|^$' tests/android/checked.txt)"
           # Also drive the complete executable to its genuine failure exit for
           # a representative from every newly measured category.
-          for category in boot program app bridge jni forward resolve upstream-case mock mock:direct mock:direct-return32 mock:builder custom-activity proc remaining-callback aggregate-return from-other-cases from-host-test whole-suite var typed-graphics callback-structure itf; do
+          for category in boot program app bridge jni forward resolve upstream-case mock mock:direct mock:direct-return32 mock:builder custom-activity proc remaining-callback aggregate-return from-other-cases from-host-test whole-suite var typed-graphics callback-structure itf gfx d12:app d12:program d12:ndk from-guest-case; do
             prefix="$category:"
             if [[ "$category" == custom-activity ]]; then prefix="forward:libandroid:ANativeActivity_"; fi
             if [[ "$category" == remaining-callback ]]; then prefix="forward:libaaudio:AAudioStreamBuilder_setDataCallback"; fi
@@ -1144,6 +1144,7 @@ jobs:
             if [[ "$category" == whole-suite ]]; then prefix="program:ndk-program-tests-dynamic"; fi
             if [[ "$category" == typed-graphics ]]; then prefix="forward:libvulkan:vkAllocateMemory"; fi
             if [[ "$category" == callback-structure ]]; then prefix="forward:libcamera2ndk:ACameraDevice_createCaptureSession"; fi
+            if [[ "$category" == from-guest-case ]]; then prefix="forward:libc:siglongjmp"; fi
             entry=$(awk -v prefix="$prefix" 'index($0,prefix)==1 {print; exit}' tests/android/checked.txt)
             log="$out/negative-cli-${category//:/-}.txt"
             set +e
