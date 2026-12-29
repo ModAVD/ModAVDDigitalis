@@ -616,6 +616,8 @@ jobs:
             memory-supplementary-values.tsv
             memory-scenarios-pending.tsv
             tests/insn/memory-pending.tsv
+            tests/insn/memory-known-outcomes.tsv
+            memory-pending-observations.tsv
             tests/insn/memory-aux-pending.tsv
             memory-operand-constraints.tsv
             memory-native-feature-gaps.tsv

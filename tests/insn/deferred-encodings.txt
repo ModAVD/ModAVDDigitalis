@@ -17,15 +17,3 @@ bac20020 subps pending-a7: X0/NZCV match in interpret-only and lite, integrity u
 4e54c5d4 synthetic-vector vector-single-reference-value-mismatch-native-unsupported
 4e54c5d6 fmlalltt vector-single-reference-value-mismatch-native-unsupported
 4e54c5df synthetic-vector vector-single-reference-value-mismatch-native-unsupported
-19221023 ldclrp A3-pending-single-QEMU-value-native-SIGILL-guest-value-differs-suspected-error
-19223023 ldsetp A3-pending-single-QEMU-value-native-SIGILL-guest-value-differs-suspected-error
-19228023 swpp A3-pending-single-QEMU-value-native-SIGILL-guest-value-differs-suspected-error
-19621023 ldclrpl A3-pending-single-QEMU-value-native-SIGILL-guest-value-differs-suspected-error
-19623023 ldsetpl A3-pending-single-QEMU-value-native-SIGILL-guest-value-differs-suspected-error
-19628023 swppl A3-pending-single-QEMU-value-native-SIGILL-guest-value-differs-suspected-error
-19a21023 ldclrpa A3-pending-single-QEMU-value-native-SIGILL-guest-value-differs-suspected-error
-19a23023 ldsetpa A3-pending-single-QEMU-value-native-SIGILL-guest-value-differs-suspected-error
-19a28023 swppa A3-pending-single-QEMU-value-native-SIGILL-guest-value-differs-suspected-error
-19e21023 ldclrpal A3-pending-single-QEMU-value-native-SIGILL-guest-value-differs-suspected-error
-19e23023 ldsetpal A3-pending-single-QEMU-value-native-SIGILL-guest-value-differs-suspected-error
-19e28023 swppal A3-pending-single-QEMU-value-native-SIGILL-guest-value-differs-suspected-error

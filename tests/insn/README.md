@@ -407,6 +407,33 @@ tier and its evidence basis; unreviewed fields are reported explicitly.
 SP、状态字段和 V 寄存器分别按名字），只记录不同具体数值、不单独判红。新字段仍报红，
 已有随机错并不算数值通过，也不放宽真实执行档的判据。JSON 保存完整输入、期望、实际和档位证据。
 
+### Undeclared extensions that run instead of raising SIGILL
+
+The guest declares FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, LSE and CPUID. An
+encoding of any other extension must raise SIGILL. For 380 memory encodings it does
+not. ADDG and SUBG are translated although MTE is not declared. For the others the
+decoder does not look at the bits that tell the extension apart, and runs the word as an
+older instruction: `LDAPUR B8,[X3,#-48]`, for example, runs as `LDR S8` (literal).
+`memory-known-outcomes.tsv` lists them, and `known_outcomes.py` has the rules:
+
+| Extension | Encodings | What happens | References |
+|---|---:|---|---|
+| FEAT_LSUI, FEAT_MTE, FEAT_LRCPC3 | 318 | a value comes back | Arm and QEMU raise SIGILL |
+| FEAT_LRCPC3 (SIMD LDAPUR/STLUR) | 28 | the guest ends with SIGSEGV | Arm and QEMU raise SIGILL |
+| FEAT_LSE128, FEAT_MOPS | 25 | the value differs | QEMU only, the Arm runner lacks both |
+| FEAT_MOPS | 9 | the guest ends with SIGSEGV | QEMU only |
+
+The 17 SIMD words in `memory-a9-known-returns.tsv` are the same error. Each row gives
+the outcome exactly: the hash of the returned record, of both sets of records, or the
+signal with its PC and address. All three modes gave the same one in run 52261336787.
+A different outcome, a correct one, a missing one or a lost reference turns the job
+red, and the summary computes every outcome again from the receipts. Applications that
+look at HWCAP do not reach these encodings.
+
+36 STTXR/STLTXR words have the same error, but their old results predate the
+correction of CLREX (#75), which changes them. They stay pending. Each run records what
+they do now in `memory-pending-observations.tsv` without judging it.
+
 ### A3 closeout and exact unfinished inventory
 
 The completed run 52261336787 measured 26,901 variant/mode observations.

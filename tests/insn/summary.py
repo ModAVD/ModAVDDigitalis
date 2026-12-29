@@ -8,7 +8,7 @@ import signal
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle,descriptors,check,sigill_protocol,severity,guest_caps,word_lists
+import oracle,descriptors,check,sigill_protocol,severity,guest_caps,known_outcomes,word_lists
 
 
 def system_registers(corpus,tier,by_key):
@@ -127,6 +127,8 @@ def main():
     a9_caps={}
     a9_receipts=[]
     a9_seen_returns=set()
+    seen_outcomes=set()
+    pending_observations=["category\tkey\tmode\toutcome"]
     branch_pending_modes=[]
     branch_edges=[]
     for category in descriptors.CATEGORIES:
@@ -175,6 +177,8 @@ def main():
                 errors.append(f"{category}/{mode}: missing shard");continue
             report=json.loads(path.read_text())
             got=report["rows"]
+            pending_observations+=[f"{category}\t{key}\t{mode}\t{seen}" for key,seen in
+                                   sorted(report.get("pending_observations",{}).items())]
             caps=report.get("guest_caps")
             if caps is None or "error" in caps: errors.append(f"{category}/{mode}: missing guest HWCAP receipt: {caps}")
             if report["mode"]!=mode or report["category"]!=category or report["seed"]!=manifest["seed"] or set(got)!=set(entries):
@@ -362,6 +366,18 @@ def main():
                         for mode,row in by_key.get(key,{}).items():
                             if row["status"] in ("passed","known-failure","undefined-confirmed") and row.get("source")!=source:
                                 errors.append(f"{category}/{key}/{mode}: lost single-reference provenance")
+                known=known_outcomes.ROWS.get(key)
+                if known:
+                    # Recomputed from the receipts, not taken from the shard's own verdict.
+                    kind=check.memory_reference_kind(known["reference"],entry,n,q)
+                    for mode in oracle.MODES:
+                        row=by_key.get(key,{}).get(mode,{})
+                        if (row.get("status")=="known-failure" and row.get("known_outcome")==known_outcomes.RUN and
+                                known_outcomes.accepts(row,entry,row.get("source"),kind)):
+                            seen_outcomes.add((key,mode))
+                        else:
+                            errors.append(f"{category}/{key}/{mode}: listed outcome absent or changed")
+                    continue
                 if check.memory_reference_kind("native+qemu-undefined",entry,n,q)!="dual-sigill":
                     continue
                 modes=by_key.get(key,{})
@@ -384,6 +400,9 @@ def main():
                     dual_sigill.append((category,key,entry["word"],str(int(support[entry["word"]][0]))))
     if a9_seen_returns!=set(oracle.a9_memory.KNOWN_RETURNS):
         errors.append("A9 ordinary return registry differs from independently measured receipts")
+    if seen_outcomes!={(key,mode) for key in known_outcomes.ROWS for mode in oracle.MODES}:
+        errors.append("memory-known-outcomes.tsv differs from the receipts")
+    Path("memory-pending-observations.tsv").write_text("\n".join(pending_observations)+"\n")
     for word,r in pending_words.items():
         if len(pending_layout.get(word,set()))!=int(r["layout_variants"]):
             errors.append(f"{word}: pending layout does not retain every original variant")
@@ -595,6 +614,12 @@ def main():
                       "|---|"+"---:|"*len(oracle.MODES)])
         for k,modes in sorted(memory_known.items()):
             lines.append("| "+k+" | "+" | ".join(str(modes.get(mode,"-")) for mode in oracle.MODES)+" |")
+    extensions={}
+    for row in known_outcomes.ROWS.values(): extensions[row["extension"]]=extensions.get(row["extension"],0)+1
+    lines.append(f"Undeclared extensions that run instead of raising SIGILL: {len(known_outcomes.ROWS)} encodings ("+
+                 ", ".join(f"{name} {count}" for name,count in sorted(extensions.items()))+"), exactly the listed outcome in "
+                 f"{len(seen_outcomes)} of {3*len(known_outcomes.ROWS)} encoding/mode observations. Not passes. See tests/insn/memory-known-outcomes.tsv.")
+    lines.append(f"Pending words whose guest outcome was recorded without judging it: {len(pending_observations)-1} observations. See memory-pending-observations.tsv.")
     lines.append(f"Memory auxiliary scenarios deferred, not passed: {len(auxiliary_pending)-1}. See memory-scenarios-pending.tsv.")
     lines.append(f"Memory words with a reserved place that do not run (pending or not tested), not counted as coverage: {len(pending_words)} "
                  f"({sum(r['scope']=='corpus' for r in pending_words.values())} corpus, "

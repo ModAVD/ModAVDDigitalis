@@ -14,7 +14,7 @@ import sys
 import time
 import zlib
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle, fp_observer, observed_failures, sigill_protocol, severity, guest_caps
+import oracle, fp_observer, observed_failures, sigill_protocol, severity, guest_caps, known_outcomes
 
 
 class ProbeError(RuntimeError): pass
@@ -22,8 +22,11 @@ class ProbeError(RuntimeError): pass
 
 class TerminalGuestFault(ProbeError):
     """Early failure, never an accepted SIGILL receipt."""
+    LINE=re.compile(r"\bGuest signal (\d+) \(fault_addr=0x([0-9a-f]+), pc=0x([0-9a-f]+)\) has no guest handler$")
     def __init__(self,line):
         self.line=line
+        number,address,pc=self.LINE.search(line).groups()
+        self.fault={"number":int(number),"address":int(address,16),"pc":int(pc,16)}
         super().__init__("terminal guest diagnostic without protocol receipt: "+line)
 
 
@@ -67,6 +70,11 @@ def strict_read(fd,size,timeout=60,stderr_fd=None,diagnostics=None):
                 if fault:
                     fault.sample=(len(out)-sigill_protocol.WIRE.size)//oracle.RECORD
                     raise fault
+                # The guest is gone. Its last words may still be in the other pipe.
+                while stderr_fd is not None and select.select([stderr_fd],[],[],5)[0]:
+                    data=os.read(stderr_fd,65536)
+                    if not data: break
+                    diagnostics.feed(data)
                 raise ProbeError(f"short result: {len(out)}/{size} bytes")
             out.extend(data)
     return bytes(out)
@@ -764,6 +772,8 @@ def main():
     frozen=observed_failures.Registry(meta["category"],a.mode,reviewed_dir) if tracked else None
     seen=set()
     rows={}
+    observations={}
+    waiting=oracle.OWNERS[meta["category"]].pending_words() if memory else {}
     began=time.monotonic()
     progress=a.results.with_suffix(".progress.jsonl")
     progress.write_text("")
@@ -854,6 +864,13 @@ def main():
                         row["status"]="known-failure"
                         row["a9_return_registry"]="52516199862"
                         continue
+                    if memory:
+                        row["actual_outcome"]=known_outcomes.returned(value)
+                        if known_outcomes.accepts(row,entry,source,memory_reference_kind(source,entry,
+                                ref_receipts.get("native",{}).get(key),ref_receipts.get("qemu",{}).get(key))):
+                            row["status"]="known-failure"
+                            row["known_outcome"]=known_outcomes.RUN
+                            continue
                     raise ProbeError("native and QEMU received SIGILL; Digitalis returned a value")
                 flow=entry["chain"].get("flow") if isinstance(entry.get("chain"),dict) else None
                 warm_blob=blobs[0]
@@ -991,6 +1008,21 @@ def main():
                         else:
                             raise ProbeError("unexpected translation for fallback case")
                 if digitalis:
+                    kind=memory_reference_kind(source,entry,ref_receipts.get("native",{}).get(key),
+                                               ref_receipts.get("qemu",{}).get(key)) if memory else None
+                    if memory and kind=="value" and source in known_outcomes.SINGLE:
+                        # One reference only: never a comparison that can pass, but a listed
+                        # difference from it must stay exactly the listed one.
+                        expected=zlib.decompress((a.reference/"answers"/(key+".z")).read_bytes())
+                        row["source"]=source
+                        if len(expected)==len(raw)==len(blobs)*oracle.RECORD:
+                            row["reference_value_sha256"]=hashlib.sha256(expected).hexdigest()
+                            row["actual_value_sha256"]=hashlib.sha256(raw).hexdigest()
+                            row["actual_outcome"]=known_outcomes.values(expected,raw)
+                            if known_outcomes.accepts(row,entry,source,kind):
+                                row["status"]="known-failure"
+                                row["known_outcome"]=known_outcomes.RUN
+                                continue
                     if memory and (source!="native+qemu" or
                             memory_reference_kind(source,entry,ref_receipts.get("native",{}).get(key),
                                                   ref_receipts.get("qemu",{}).get(key))!="value"):
@@ -1189,6 +1221,17 @@ def main():
                     (ref_dir/(key+".json")).write_text(json.dumps({"source":row["source"]}))
                 elif native and genuine:
                     row["status"]="native-unsupported"
+                elif digitalis and memory and isinstance(exc,TerminalGuestFault):
+                    # The first fixed input also warms, so a fault there is the same observation.
+                    row["terminal_fault"]=exc.fault
+                    answer=observed_failures.reference_source(a.reference/"answers",key)
+                    kind=memory_reference_kind(answer,entry,ref_receipts.get("native",{}).get(key),
+                                               ref_receipts.get("qemu",{}).get(key))
+                    row["source"]=answer
+                    row["actual_outcome"]=known_outcomes.of_row(row,entry)
+                    if known_outcomes.accepts(row,entry,answer,kind):
+                        row["status"]="known-failure"
+                        row["known_outcome"]=known_outcomes.RUN
                 print(f"{key} {entry['asm']} mode={a.mode} seed={meta['seed']} {row['status']}: {exc}; exit={code}\n"
                       f"reproduce: {sys.executable} tests/insn/check.py --reference {a.reference} "
                       f"--inventory {a.inventory} --mode {a.mode} --root {a.root or '.'} "
@@ -1206,6 +1249,20 @@ def main():
                     worker.stop();worker=None
                 journal(key,"finished",status=row["status"],cases=row["case_count"],
                         signal=row.get("signal"),error=row.get("error","")[:240])
+        # Words that lack only a measurement of the current translator. Recorded apart from the
+        # rows and never judged: they stay pending whatever happens here.
+        for slot in (chunk.get("pending_layout_slots",[]) if digitalis and memory and not a.only else []):
+            if waiting[slot["word"]]["reason"]!=known_outcomes.REMEASURE: continue
+            if worker is None:
+                worker=Worker(cmd,profile,observer.env if observer else None,guest_diagnostics=True)
+            try:
+                observed=known_outcomes.returned(worker.ask(slot["index"],[oracle.entry_seeds(slot,meta,chunk)[0]]))
+            except (ProbeError,OSError,ValueError) as exc:
+                worker.stop();worker=None
+                observed=(known_outcomes.signal(exc.fault,slot["pc"]) if isinstance(exc,TerminalGuestFault)
+                          else f"no result: {exc}")
+            observations[slot["key"]]=observed
+            print(f"pending, recorded only: {slot['key']} {slot['asm']} {a.mode}: {observed}")
         if worker: worker.stop()
         if observer: observer.close()
     if not rows: raise ValueError("no selected probes")
@@ -1230,6 +1287,12 @@ def main():
                     rows[key].get("a9_return_registry")!=known_return["run"]):
                 rows[key]["status"]="failed"
                 rows[key]["error"]="reviewed A9 return missing or changed: "+rows[key].get("error","")
+        # The same for the listed outcomes of undeclared extensions.
+        for key in known_outcomes.ROWS.keys()&rows.keys():
+            if rows[key]["status"]!="known-failure" or rows[key].get("known_outcome")!=known_outcomes.RUN:
+                rows[key]["status"]="failed"
+                rows[key]["error"]=(f"listed outcome missing or changed: {known_outcomes.ROWS[key]['outcome']}, "
+                                     f"now {rows[key].get('actual_outcome')}: "+rows[key].get("error",""))
     # XPASS always fails; compare the fixed case/diff tuple, not output hash.
     unexpected=set(k for k in known if k[1]==a.mode and k[0] in rows)-seen
     for key in unexpected:
@@ -1240,7 +1303,8 @@ def main():
         else:
             row["status"]="unexpected-pass"
     a.results.write_text(json.dumps({"mode":a.mode,"category":meta["category"],"seed":meta["seed"],
-                        "elapsed":time.monotonic()-began,"guest_caps":caps,"rows":rows},indent=2))
+                        "elapsed":time.monotonic()-began,"guest_caps":caps,"rows":rows,
+                        **({"pending_observations":observations} if observations else {})},indent=2))
     if a.negative: raise ValueError("negative control produced no expected rejection")
     if any(v["status"]=="failed" or v["status"]=="unexpected-pass" for v in rows.values()):
         raise SystemExit(1)

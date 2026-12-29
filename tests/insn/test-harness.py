@@ -238,7 +238,51 @@ def word_list_checks():
     open_items=set((programs/"not-yet-tested.txt").read_text().splitlines())
     for word,(name,case,_) in word_lists.elsewhere().items():
         if case not in covered or case in open_items: raise ValueError(f"{word}: {case} is not measured by the program tests")
-    print("Word lists verified.")
+
+    # Known errors of undeclared extensions: only the exact outcome, against the exact references, counts.
+    import hashlib
+    import known_outcomes
+    payload=bytes(range(64))
+    entry={"key":"e8000820","word":"e8000820","pc":0x401000}
+    def listed_row(reference,outcome): return {"reference":reference,"outcome":outcome}
+    row={"actual_result":payload.hex()}
+    known=listed_row(known_outcomes.DUAL,"returned "+hashlib.sha256(payload).hexdigest())
+    def accepted(row,known,source=None,kind="dual-sigill",entry=entry):
+        return known_outcomes.accepts(row,entry,source or known["reference"],kind,known)
+    assert accepted(row,known)
+    assert not accepted({"actual_result":(b"\x01"+payload[1:]).hex()},known)      # another value
+    assert not accepted({**row,"signal":-11},known)                                # a signal instead
+    assert not accepted({},known) and not accepted(row,known,kind=None)             # nothing, or a lost reference
+    assert not accepted(row,known,source="native+qemu",kind="value")
+    assert not accepted(row,known,entry={**entry,"key":"e8000820-consumer"})
+    fault={"number":11,"address":0x401000+0x500,"pc":0x401000}
+    known=listed_row(known_outcomes.DUAL,"signal 11 pc+0 address pc+1280")
+    assert accepted({"terminal_fault":fault},known)
+    for change in ({"number":4},{"address":0x401504},{"pc":0x401004}):
+        assert not accepted({"terminal_fault":{**fault,**change}},known)
+    assert not accepted(row,known)                                                  # a value instead of the signal
+    known=listed_row("qemu","signal 11 pc+0 address 0x191")
+    assert accepted({"terminal_fault":{**fault,"address":0x191}},known,kind="value")
+    assert not accepted({"terminal_fault":{**fault,"address":0x192}},known,kind="value")
+    first,second=hashlib.sha256(b"q").hexdigest(),hashlib.sha256(b"g").hexdigest()
+    known=listed_row("qemu",f"values {first} {second}")
+    row={"reference_value_sha256":first,"actual_value_sha256":second}
+    assert accepted(row,known,kind="value")
+    assert not accepted({**row,"actual_value_sha256":first},known,kind="value")     # now right: no longer this error
+    assert not accepted({**row,"tier_evidence_errors":["missing"]},known,kind="value")
+    with tempfile.TemporaryDirectory() as tmp:
+        table=Path(tmp)/"rows.tsv"
+        good=f"e8000820\tstp\tFEAT_X\t{known_outcomes.DUAL}\treturned {first}\n"
+        table.write_text(good); assert len(known_outcomes.read(table))==1
+        for bad in (good+good,good.replace("returned","values"),good.replace(known_outcomes.DUAL,"qemu"),
+                    good.replace(known_outcomes.DUAL,"native"),good.replace("FEAT_X",""),good.replace(first,"any"),
+                    f"e8000820\tstp\tFEAT_X\tqemu\tvalues {first} {first}\n"):
+            table.write_text(bad)
+            refused("malformed",known_outcomes.read,table)
+    assert len(known_outcomes.ROWS)==380
+    error=check.TerminalGuestFault(terminal.strip())
+    assert error.fault=={"number":4,"address":0x403650,"pc":0x403650}
+    print("Word lists and exact known outcomes verified.")
 word_list_checks()
 
 with tempfile.TemporaryDirectory() as tmp:
