@@ -498,3 +498,135 @@ vectors) and 28/28 remaining (56/56 vectors); these exact earlier raw
 measurements do not establish the strengthened fourth-revision checks
 or whole-run acceptance. Shipping build and pinned SHA gate are
 unchanged. No local compilation or testing is performed.
+
+
+## Batch 9 ordinary value measurement and ANGLE usage fix (C9)
+
+This measures previously pending named JNI operations and ordinary
+EGL/GLES/Vulkan dynamic procedures. The original C9 base was
+ModAVD/ModAVDDigitalis#72 (main ccad2d0f), then complete-source main
+8e8d19db (#64, including #75/#77/#78), now main 8db2eb6e (#70).
+The 3,907 candidates that already matched are registered here: 11,291
+checked and 6,410 pending named items (17,701 total). The two corrected
+ANGLE functions stay pending until a run has measured the fix; the
+declaration is not receipt evidence.
+
+The first complete four-group hosted measurement was run 52510545478,
+head b9faf858: all groups compiled; 3,907 of 3,909 candidates matched
+both exact vectors (JNI 234/234, EGL0 1,720/1,722, EGL1 1,722/1,722,
+Vulkan 231/231), zero actual null/unsupported lookups and all 16 actual
+negative controls failed as intended. Only the two pixel-local-storage
+ANGLE functions had value differences, both at the trailing usage
+argument. The two ordinary GLbitfield forwarding signatures are now
+corrected. The new head must repeat all 3,909 exact raw comparisons
+for the registrations to pass; unsupported/missing or mismatching
+receipts cannot make the retest pass. Detailed measured evidence and
+static catalogue comparison are in mock/PENDING-ABI.md.
+
+* The JNI catalogue has 229 JNIEnv slots plus all five JavaVM slots.
+  Its ordered signatures agree with the Android17 public JNI header
+  (the 31 A-form jvalue pointers are const-qualified in that header).
+  Every fake target has its own identity and a typed signature and
+  independent slot-offset assertion. The actual original product
+  jni_trampolines.cc and generated headers (not a second implementation)
+  wrap the two owned fake JNIEnv objects and one owned fake JavaVM.
+  Two independent ordinary vectors call each wrapped slot from the guest
+  ABI frame, recording argument values, actual target identity, host
+  receiver, return bits, applicable out values and return PC. Ordinary
+  method calls include A, V and direct variadic variants, public AAPCS64
+  GP and FP stack spills, default float promotion, and signed/narrow
+  values. RegisterNatives records its actual method record and uses the
+  real guest-JNI callback wrapper to enter a self-contained ARM64
+  function, checking owned output words and its return. Field/array/
+  reference/string, two-way environment/VM mapping and other ordinary
+  entries are included. The JVM and all method data are process-local
+  test stand-ins; no real Java class loading, abort, service or platform
+  policy is exercised. Existing real Android JNI scenarios are preserved.
+* The dynamic catalog covers all 4,202 previously pending proc names. It
+  records independent public Khronos/ANGLE/Android registry declarations
+  and separates ordinary scalar/handle/address ABI candidates from
+  structure, callback, pNext and platform-specific forms. The ordinary
+  candidates (3,444 EGL/GLES and 231 Vulkan) genuinely call the prepared
+  eglGetProcAddress (including its actual ANGLE chain) or the device/
+  instance Vulkan lookup wrapper. The fake host records exact requested
+  name, applicable handle, expected address, each target's unique ID,
+  every public typed argument, result and returned PC. Only an actual
+  kHostWrapped cache entry is invoked. All buffers and handles are
+  bounded owned local test stand-ins; pointer ABI transport does not
+  demonstrate actual pointee semantics or a real graphics operation.
+  A genuine null from the registered lookup is reported separately as
+  unsupported, not an observed successful value. The actual lookup
+  route and original source registrations remain checkable.
+* There are four parallel independent hosted host-only compile groups:
+  JNI (234 entries), EGL 0/1 (1,722 each) and Vulkan (231). Name-specific
+  fake targets delegate to shared bodies for the same public signature;
+  each raw result is isolated, and each group retains its own compile
+  and execution logs. All four run only after the existing approval
+  gate. Source pins and packed binary SHA are independently compared
+  with the shipping component. Actual wrong-slot/identity, missing or
+  extra argument and width controls must produce their exact intended
+  mismatch; the raw parser also independently rejects missing or extra
+  vectors. Candidate summary re-parses every group; one group's failure
+  does not erase the others. All new jobs are covered by all-checks.
+  Build times will be reported from CI; subdivide again if a group
+  exceeds the 25-minute compile target. No Windows-local build or test.
+
+* Product source provenance: the repository paths are
+  `src/binary_translation/` and `src/native_bridge_support/`.
+  The composite build action runs `scripts/component.py apply` before
+  C9 generation, installing these checkout trees into the pinned AOSP
+  build directories; both generators read those installed sources.
+  The scripts quick check verifies the JNI declaration and ordinary
+  graphics registrations directly against the checked-out source trees,
+  and checks that the install precedes C9 fixture generation. The
+  separate binary receipt hashes and existing independent value
+  checks are retained. The repository component file list is
+  `component-files.txt`; the generated binary archive retains its
+  internal SHA256SUMS receipt.
+
+The first complete candidate run observed all 3,909 keys / 7,818
+vectors. Exactly 3,907 keys matched and two did not. The corrected
+source does not constitute a result: the strict independent C9 summary
+now requires all 3,909 exact matches, and the subsequent registration
+must use verify_raw against fresh hosted receipts. Refer to
+mock/PENDING-ABI.md and the named catalogues for the still-pending forms.
+
+
+### C9 pre-measurement review: independent argument slots
+
+Ordinary unbounded scalar slots now always use the full-width independent
+value oracle indexed by the exact slot, never a modulo counter. The
+second vector supplies negative signed 8/16/32/64 values, unsigned 8/16/32
+high bits, and nonzero high and low 32-bit halves for 64-bit values.
+Public ordinary Vulkan enum arguments use distinct representable integer
+values in a separate range (not real driver commands). The runtime
+fixture rejects any duplicate expected argument word before invocation.
+There are at most 17 arguments in this catalogue, no actual C++ bool
+argument, so even 8-bit values suffice. GLboolean/EGLBoolean/VkBool32
+and enum returns keep their ordinary two alternatives; all other
+integer returns use the full-width values, including GLushort
+glGetStageIndexNV with the second vector's high bit set.
+
+The only constraints are the explicitly named 42 Vulkan length-bearing
+signatures in c9_procs.py's BOUNDED table and three ordinary
+glGetPointerv aliases. Public registry len/altlen associates these array
+or byte-size slots with the owned data. The actual generated Vulkan
+HostArrayHolder path uses Length() for a non-compatible array; the
+manually handled vkFreeCommandBuffers also has a conditional count
+loop. Preserve legal counts/sizes even when a compatible LP64 array is
+borrowed in place. Each cell has 256 bytes and up to 32 initialized
+typed elements; the associated counts, byte lengths and relevant
+stride/count combinations remain inside that cell. Other scalar slots
+of these names still have the full-width values. The ordinary GL
+pointer-query pnames stay on non-callback pointer queries.
+
+In addition to the prior 13 controls, each of the three dynamic groups
+now has a true same-type integer argument-swap control. The real guest
+frame swaps glColor4i slots 0/3, glUniform4i slots 1/4, and
+vkCmdDrawIndexed slots 2/5 before invoking the actual wrapper. The
+independent expected list and fake receiver's own recording remain
+unchanged. Both vectors must fail exactly at the two swapped positions;
+the parser rejects any other change, equal operands or false success.
+The old JNI Count(2 + index + vector) was audited: it is injective within
+one call; no JNI change is needed. The candidate ledger and all actual
+lookup/host identity, result, raw receipt and CI gates remain unchanged.

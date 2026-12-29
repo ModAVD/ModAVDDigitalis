@@ -270,8 +270,9 @@ constexpr AngleProc kAngleProcs[] = {
     // GL_ANGLE_shader_pixel_local_storage
     {"glBeginPixelLocalStorageANGLE", WrapAs<void (*)(GLsizei_t, const void*)>},
     {"glEndPixelLocalStorageANGLE", WrapAs<void (*)(GLsizei_t, const void*)>},
+    // Older ANGLE ignores the appended usage argument.
     {"glFramebufferMemorylessPixelLocalStorageANGLE",
-     WrapAs<void (*)(GLint_t, GLenum_t)>},
+     WrapAs<void (*)(GLint_t, GLenum_t, GLbitfield_t)>},
     {"glFramebufferPixelLocalClearValuefvANGLE",
      WrapAs<void (*)(GLint_t, const void*)>},
     {"glFramebufferPixelLocalClearValueivANGLE",
@@ -281,7 +282,7 @@ constexpr AngleProc kAngleProcs[] = {
     {"glFramebufferPixelLocalStorageInterruptANGLE", WrapAs<void (*)()>},
     {"glFramebufferPixelLocalStorageRestoreANGLE", WrapAs<void (*)()>},
     {"glFramebufferTexturePixelLocalStorageANGLE",
-     WrapAs<void (*)(GLint_t, GLuint_t, GLint_t, GLint_t)>},
+     WrapAs<void (*)(GLint_t, GLuint_t, GLint_t, GLint_t, GLbitfield_t)>},
     {"glGetFramebufferPixelLocalStorageParameterfvRobustANGLE",
      WrapAs<void (*)(GLint_t, GLenum_t, GLsizei_t, void*, void*)>},
     {"glGetFramebufferPixelLocalStorageParameterivRobustANGLE",

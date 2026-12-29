@@ -1216,6 +1216,256 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(integrated.count('"digitalis_ci_remaining_aggregate.cc"'), 1)
         self.assertEqual(integrated.count('"libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"'), 1)
 
+
+    def test_c9_candidate_inventory_and_actual_receipt_policy(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from c9_jni import cases as jni_cases, generated, verify_source
+        from c9_procs import (catalog, cases as proc_cases, GROUPS, group_rows, fnsig,
+                             width_control_candidate, control_rows, negative_specs, register_options,
+                             bounded_rules, boolean_return, BOUNDED, verify_registry_sources)
+        from c9_receipts import parse, negative_ok
+        from dynamic_forwarding import verify_sources
+
+        # The source repository now holds the actual two complete trees.
+        # Check the ordinary declarations/registrations against this checkout
+        # on the scripts job, without waiting for a full AOSP compile.
+        root = Path(__file__).resolve().parents[2]
+        bt = root / "src/binary_translation"
+        api = root / "src/native_bridge_support/android_api"
+        verify_source(bt)
+        verify_registry_sources(api, bt)
+        verify_sources(api, bt)
+        action = (root / ".github/actions/build-component/action.yml").read_text()
+        install = action.index('scripts/component.py apply "$DIGITALIS_WORK/aosp"')
+        for script in ("c9_jni.py", "c9_procs.py"):
+            self.assertLess(install, action.index("tests/android/mock/" + script))
+        jni = jni_cases()
+        self.assertEqual(len(jni), 234)
+        self.assertEqual(sum(k.startswith("jnienv:") for k in jni), 229)
+        self.assertEqual(sum(k.startswith("javavm:") for k in jni), 5)
+        source = generated()
+        self.assertEqual(source.count("static_assert(offsetof(JNINativeInterface,"),229)
+        self.assertIn("WrapGuestJNIFunction",source)
+        self.assertIn("VaFixture fixture",source)
+        self.assertIn("MakeJavaArgs",source)
+        self.assertIn("negative_wrong_slot",source)
+        rows = catalog()
+        self.assertEqual(len(rows),4202)
+        groups=[set(proc_cases(group)) for group in GROUPS]
+        self.assertEqual([len(g) for g in groups],[1722,1722,231])
+        self.assertEqual(len(set().union(*groups)),3675)
+        self.assertEqual(set().union(*groups),{k for k,v in rows.items() if v["category"]=="ordinary"})
+        self.assertEqual(len(BOUNDED),45)
+        self.assertEqual(bounded_rules(rows["proc:vulkan:vkFreeCommandBuffers"]),{2:"Count"})
+        self.assertEqual(bounded_rules(rows["proc:vulkan:vkCmdSetSampleMaskEXT"]),{1:"SampleCount"})
+        self.assertEqual(bounded_rules(rows["proc:vulkan:vkGetQueryPoolResults"]),
+                         {3:"SmallCount",4:"Bytes",6:"Stride"})
+        self.assertEqual(bounded_rules(rows["proc:egl:glColor4i"]),{})
+        self.assertEqual(bounded_rules(rows["proc:egl:glGetPointerv"]),{0:"PointerQuery"})
+        self.assertFalse(boolean_return(rows["proc:egl:glGetStageIndexNV"]))
+        self.assertEqual(max(len(r["args"]) for r in rows.values() if r["category"]=="ordinary"),17)
+        for group in GROUPS:
+            self.assertTrue(any(width_control_candidate(row) for row in group_rows(group)))
+            self.assertTrue(all(fnsig(row) for row in group_rows(group)))
+            control=[row for row in control_rows(group) if row[0]=="SwapIntegers"]
+            self.assertEqual(len(control),1)
+            _,row,_,slots=control[0]
+            self.assertEqual(slots[1]-slots[0],3)
+            self.assertEqual(row["args"][slots[0]],row["args"][slots[1]])
+            self.assertEqual(negative_specs(group)[f"negative:{group}_SwapIntegers"]["slots"],list(slots))
+            self.assertTrue(register_options(row,slots).endswith(f",{slots[0]},{slots[1]}"))
+        self.assertFalse(any("DebugMessageCallback" in k for k in set().union(*groups)))
+        key="proc:egl:glUniform1i"
+        spec={"test":"DISABLED_DigitalisC9Egl0.glUniform1i","vectors":2,"lookup":True}
+        def log(e,a,*,failed=False):
+            def enc(words): return "".join(f"{word:x}," for word in words)
+            status="FAILED" if failed else "OK"
+            return ("".join(f"C9\t{key}\t{i}\t{enc(e)}\t{enc(a)}\n" for i in (0,1))
+                    + f"[  {status}  ] {spec['test']} (1 ms)\n")
+        good=[13,1,1,0,9,1,1,0,1,4,1,1,18,0x100000008]
+        row=parse(log(good,good),key,spec,0)
+        self.assertEqual(row["status"],"observed")
+        wrong=good.copy();wrong[4]=10;wrong[12]=19
+        row=parse(log(good,wrong,failed=True),key,spec,1)
+        self.assertTrue(negative_ok(row,{"fault":"Identity"}))
+        wrong[13]=0
+        self.assertFalse(negative_ok(parse(log(good,wrong,failed=True),key,spec,1),{"fault":"Identity"}))
+        narrowed=good.copy();narrowed[13]=8
+        self.assertTrue(negative_ok(parse(log(good,narrowed,failed=True),key,spec,1),{"fault":"Width"}))
+        dropped=good[:-1];dropped[0]-=1
+        self.assertTrue(negative_ok(parse(log(good,dropped,failed=True),key,spec,1),{"fault":"DropArg"}))
+        raised=good+[0x9abc];raised[0]+=1
+        self.assertTrue(negative_ok(parse(log(good,raised,failed=True),key,spec,1),{"fault":"ExtraArg"}))
+        # Actual GTest controls swap two same-type guest inputs before
+        # invocation. The parser must recognize only that exact difference.
+        swap_ref=good[:-1]+[0xffffffff9edcba98,0xffffffff9edcba99,0xffffffff9edcba9a,0xffffffff9edcba9b]
+        swap_ref[0]=len(swap_ref)-1
+        swap_bad=swap_ref.copy()
+        swap_bad[13],swap_bad[16]=swap_bad[16],swap_bad[13]
+        swap_spec={"fault":"SwapIntegers","slots":[0,3]}
+        self.assertTrue(negative_ok(parse(log(swap_ref,swap_bad,failed=True),key,spec,1),swap_spec))
+        not_swap=swap_bad.copy();not_swap[14]^=1
+        self.assertFalse(negative_ok(parse(log(swap_ref,not_swap,failed=True),key,spec,1),swap_spec))
+        self.assertFalse(negative_ok(parse(log(swap_ref,swap_bad,failed=True),key,spec,1),
+                                     {"fault":"SwapIntegers","slots":[0,2]}))
+        same=swap_ref.copy();same[16]=same[13]
+        self.assertFalse(negative_ok({"status":"mismatch","expected":[same,same],"actual":[same,same]},swap_spec))
+        with self.assertRaises(ValueError): parse(log(swap_ref,swap_bad),key,spec,0)
+        raw=log(good,good)
+        with self.assertRaises(ValueError): parse(raw.split("\n",1)[1],key,spec,0)
+        with self.assertRaises(ValueError): parse(raw+raw.splitlines()[0]+"\n",key,spec,0)
+        with self.assertRaises(ValueError): parse(raw.replace("C9\t"+key+"\t1","C9\tother\t1"),key,spec,0)
+        unsupported=(f"C9_UNSUPPORTED\t{key}\t0\t0\t0\nC9_UNSUPPORTED\t{key}\t1\t0\t0\n"
+                     f"[  OK  ] {spec['test']} (1 ms)\n")
+        self.assertEqual(parse(unsupported,key,spec,0)["status"],"unsupported")
+        with self.assertRaises(ValueError): parse(unsupported+raw,key,spec,0)
+        with self.assertRaises(ValueError): parse(unsupported,key,spec,1)
+
+    def test_c9_all_generated_cpp_lexical_guards(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from c9_jni import fixture_sources as jni_sources
+        from c9_procs import fixture_sources as proc_sources, GROUPS, NO_CORE_PFN
+        from c9_receipts import validate_cpp_sources
+
+        root = Path(__file__).resolve().parents[2]
+        bt = root / "src/binary_translation"
+        api = root / "src/native_bridge_support/android_api"
+        # Exact texts used by hosted Soong generation, including the copied
+        # product prefixes, shared headers and every disjoint generated TU.
+        self.assertEqual(validate_cpp_sources(jni_sources(bt)), 5)
+        counts = {"egl0": 21, "egl1": 21, "vulkan": 6}
+        for group in GROUPS:
+            with self.subTest(group=group):
+                files, controls = proc_sources(bt, api, group)
+                self.assertEqual(len(controls), 5)
+                self.assertEqual(validate_cpp_sources(files), counts[group])
+                if group == "vulkan":
+                    body = "\n".join(files.values())
+                    self.assertIn("#include <vulkan/vk_android_native_buffer.h>", body)
+                    for name in ("vkAcquireImageANDROID", "vkQueueSignalReleaseImageANDROID",
+                                 "vkGetSwapchainGrallocUsageANDROID", "vkGetSwapchainGrallocUsage2ANDROID"):
+                        self.assertIn(f",::PFN_{name}>", body)
+                    self.assertEqual(NO_CORE_PFN, {"vkGetPhysicalDeviceRefreshableObjectTypesKHR"})
+
+        self.assertEqual(validate_cpp_sources({"good.cc":
+            'void f() { const char* s = "}"; /* { */ int x = 0x808e + 1; }'}), 1)
+        for text, error in (("namespace x { } }", "extra closing"),
+                            ("namespace x {", "unclosed"),
+                            ("int x = 0x808e+1;", "hex literal"),
+                            ("int x = 0XABCE+1;", "hex literal")):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, error):
+                validate_cpp_sources({"bad.cc": text})
+
+    def test_c9_all_prepare_paths_write_exact_fixtures(self):
+        import hashlib
+        import shutil
+        from coverage import TABLE
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from c9_jni import prepare as prepare_jni, cases as jni_cases
+        from c9_procs import prepare as prepare_procs, cases as proc_cases, GROUPS, catalog
+        from c9_receipts import read_plan, validate_manifest, validate_cpp_sources
+        from dynamic_forwarding import VULKAN_GEN
+
+        root = Path(__file__).resolve().parents[2] / "src"
+        proxy = Path("binary_translation/android_api/digitalis_extra_proxy")
+        api = Path("native_bridge_support/android_api")
+        # Only the read inputs of the real generators, not a full AOSP
+        # checkout. Each group owns a fresh miniature build tree.
+        inputs = [Path("binary_translation/jni") / x for x in
+                  ("api.json", "jni_trampolines.cc", "guest_jni_trampolines.cc")]
+        inputs += [proxy / "Android.bp"]
+        inputs += [p.relative_to(root) for p in (root / proxy).glob("digitalis_extra_*_trampolines.cc")]
+        inputs += [api / lib / TABLE for lib in ("libEGL", "libvulkan")]
+        inputs += [api / "libEGL/proxy" / x for x in
+                   ("egl_trampolines.cc", "opengl_trampolines-inl.h")]
+        inputs += [api / "libvulkan/proxy/vulkan_trampolines.cc"]
+        marker = '    name: "libberberis_digitalis_extra_proxy_arm64_unit_tests",'
+
+        def module(text):
+            pre, tail = text.split(marker)
+            body, end, rest = tail.partition("\n}\n")
+            self.assertTrue(end)
+            return pre, body, rest
+
+        def list_field(body, name):
+            matches = re.findall(r"(?ms)^    " + name + r": \[(.*?)\],", body)
+            self.assertLessEqual(len(matches), 1)
+            return re.findall(r'"([^"]+)"', matches[0]) if matches else []
+
+        sizes = {"jni": (234, 5, 1), "egl0": (1722, 21, 5),
+                 "egl1": (1722, 21, 5), "vulkan": (231, 6, 5)}
+        for group in ("jni", *GROUPS):
+            with self.subTest(group=group), tempfile.TemporaryDirectory() as temp:
+                top = Path(temp) / "aosp"
+                libs = top / "frameworks/libs"
+                for relative in inputs:
+                    target = libs / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(root / relative, target)
+                dst = libs / proxy
+                bp = dst / "Android.bp"
+                original = bp.read_text()
+                manifest = Path(temp) / "manifest.json"
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    if group == "jni":
+                        prepare_jni(top, manifest)
+                    else:
+                        prepare_procs(top, manifest, group)
+                count, file_count, control_count = sizes[group]
+                self.assertIn(str(count), output.getvalue())
+                plan = validate_manifest(read_plan(manifest), group, None)
+                expected_cases = jni_cases() if group == "jni" else proc_cases(group)
+                self.assertEqual(plan["cases"], expected_cases)
+                self.assertEqual(len(plan["cases"]), count)
+                self.assertEqual(len(plan["negative"]), control_count)
+                generated = {p.name: p for p in dst.glob("digitalis_ci_c9_*")}
+                self.assertEqual(len(generated), file_count)
+                self.assertEqual(set(generated), set(plan["fixture_sha256"]))
+                for name, file in generated.items():
+                    self.assertEqual(hashlib.sha256(file.read_bytes()).hexdigest(),
+                                     plan["fixture_sha256"][name])
+                self.assertEqual(validate_cpp_sources({n: p.read_text() for n, p in generated.items()}),
+                                 file_count)
+                # The only edit in the copied AOSP inputs is the target
+                # test-only Android.bp, with its source/header additions.
+                for relative in inputs:
+                    if relative != proxy / "Android.bp":
+                        self.assertEqual((libs / relative).read_bytes(), (root / relative).read_bytes())
+                before, old_body, old_rest = module(original)
+                after, new_body, new_rest = module(bp.read_text())
+                self.assertEqual((after, new_rest), (before, old_rest))
+                self.assertCountEqual(list_field(new_body, "srcs"),
+                    list_field(old_body, "srcs") + [n for n in generated if n.endswith(".cc")])
+                if group == "jni":
+                    headers = ["jni_headers", "libopenjdkjvmti_headers", "libberberis_jni_headers",
+                               "libberberis_guest_loader_headers", "libberberis_guest_os_primitives_headers",
+                               "libberberis_native_bridge_headers"]
+                    gen = ["libberberis_jni_gen_headers", "libberberis_jvmti_gen_headers",
+                           "libberberis_jvmti_ext_gen_headers"]
+                    includes = ["frameworks/libs/binary_translation/jni"]
+                    flags = []
+                    guard = generated["digitalis_ci_c9_jni_loader_guard.cc"].read_text()
+                    self.assertIn("std::abort()", guard)
+                    for name in ("GetInstance", "GetExportedNamespace", "DlSym", "DlOpenExt"):
+                        self.assertIn(f"GuestLoader::{name}(", guard)
+                        self.assertIn(f'UnexpectedLoaderCall("{name}")', guard)
+                    self.assertNotIn("classification", plan)
+                else:
+                    headers = ["hwvulkan_headers", "vulkan_headers", "libberberis_guest_loader_headers",
+                               "libberberis_guest_os_primitives_headers"]
+                    gen = [VULKAN_GEN] if group == "vulkan" else []
+                    includes = ["frameworks/libs/native_bridge_support/android_api/libvulkan/proxy",
+                                "frameworks/libs/native_bridge_support/android_api/libEGL/proxy",
+                                "frameworks/libs/native_bridge_support/android_api/libEGL/proxy/include",
+                                "frameworks/native/opengl/include"]
+                    flags = ["-DVK_USE_PLATFORM_ANDROID_KHR"]
+                    self.assertEqual(sum(plan["classification"].values()), len(catalog()))
+                self.assertCountEqual(list_field(new_body, "header_libs"),
+                                      list_field(old_body, "header_libs") + headers)
+                self.assertEqual(list_field(new_body, "generated_headers"), gen)
+                self.assertEqual(list_field(new_body, "include_dirs"), includes)
+                self.assertEqual(list_field(new_body, "cflags"), flags)
+
     def test_remaining_ordinary_callback_source_and_receipts(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from remaining_forwarding import (cases, parse_case, callback_keys, AGGREGATE, WORDS,
