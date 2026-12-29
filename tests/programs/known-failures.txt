@@ -1,1 +1,10 @@
 # case mode expected actual reason
+signal-self-resethand/rt_sigaction/8/t0/r0 interpret-only 0 1 #70 run 52443642176: ordinary one-shot signal disposition remains exactly the owned ELF handler b7_wait_handler after delivery, independently read from same probe; raw retained.
+file-stat-symlink/fstat/30/t0/r0 interpret-only 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
+file-stat-symlink/fstat/31/t0/r0 interpret-only 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
+signal-self-resethand/rt_sigaction/8/t0/r0 lite-translate-or-interpret 0 1 #70 run 52443642176: ordinary one-shot signal disposition remains exactly the owned ELF handler b7_wait_handler after delivery, independently read from same probe; raw retained.
+file-stat-symlink/fstat/30/t0/r0 lite-translate-or-interpret 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
+file-stat-symlink/fstat/31/t0/r0 lite-translate-or-interpret 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
+signal-self-resethand/rt_sigaction/8/t0/r0 two-gear 0 1 #70 run 52443642176: ordinary one-shot signal disposition remains exactly the owned ELF handler b7_wait_handler after delivery, independently read from same probe; raw retained.
+file-stat-symlink/fstat/30/t0/r0 two-gear 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
+file-stat-symlink/fstat/31/t0/r0 two-gear 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.

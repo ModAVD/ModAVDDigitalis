@@ -82,6 +82,146 @@
         }
       ],
       "reason": "The original clear-child-tid race sends no interrupting signal. Only wake (0) or an already-cleared mismatch (EAGAIN -11) are justified; a separate matching-word case now requires actual blocked wait and wake count one."
+    },
+    {
+      "old": {
+        "kind": "record",
+        "group": "litmus-sb-dmb-warmed",
+        "syscall": "clone",
+        "nr": 220,
+        "case": 214,
+        "thread": 1,
+        "round": 0,
+        "label": "litmus-sb-dmb-warmed/clone/214/t1/r0",
+        "expected": 512,
+        "covers": [
+          "litmus/SB/dmb/installed-heavy",
+          "syscall/clone/raw-worker-identity-and-clean-termination"
+        ]
+      },
+      "replacements": [
+        {
+          "kind": "record",
+          "group": "litmus-sb-dmb-warmed",
+          "syscall": "clone",
+          "nr": 220,
+          "case": 214,
+          "thread": 1,
+          "round": 0,
+          "label": "litmus-sb-dmb-warmed/clone/214/t1/r0",
+          "expected": 16384,
+          "covers": [
+            "litmus/SB/dmb/installed-heavy",
+            "syscall/clone/raw-worker-identity-and-clean-termination"
+          ]
+        }
+      ],
+      "reason": "NEXT-b7: require the actual worker to finish all 16,384 ordered SB scores instead of 512, with every original and additional round's values still checked."
+    },
+    {
+      "old": {
+        "kind": "record",
+        "group": "litmus-sb-dmb-warmed",
+        "syscall": "clone",
+        "nr": 220,
+        "case": 214,
+        "thread": 2,
+        "round": 0,
+        "label": "litmus-sb-dmb-warmed/clone/214/t2/r0",
+        "expected": 512,
+        "covers": [
+          "litmus/SB/dmb/installed-heavy",
+          "syscall/clone/raw-worker-identity-and-clean-termination"
+        ]
+      },
+      "replacements": [
+        {
+          "kind": "record",
+          "group": "litmus-sb-dmb-warmed",
+          "syscall": "clone",
+          "nr": 220,
+          "case": 214,
+          "thread": 2,
+          "round": 0,
+          "label": "litmus-sb-dmb-warmed/clone/214/t2/r0",
+          "expected": 16384,
+          "covers": [
+            "litmus/SB/dmb/installed-heavy",
+            "syscall/clone/raw-worker-identity-and-clean-termination"
+          ]
+        }
+      ],
+      "reason": "NEXT-b7: require the actual worker to finish all 16,384 ordered SB scores instead of 512, with every original and additional round's values still checked."
+    },
+    {
+      "old": {
+        "kind": "record",
+        "group": "litmus-sb-ldar-stlr-warmed",
+        "syscall": "clone",
+        "nr": 220,
+        "case": 214,
+        "thread": 1,
+        "round": 0,
+        "label": "litmus-sb-ldar-stlr-warmed/clone/214/t1/r0",
+        "expected": 512,
+        "covers": [
+          "litmus/SB/ldar-stlr/installed-heavy",
+          "syscall/clone/raw-worker-identity-and-clean-termination"
+        ]
+      },
+      "replacements": [
+        {
+          "kind": "record",
+          "group": "litmus-sb-ldar-stlr-warmed",
+          "syscall": "clone",
+          "nr": 220,
+          "case": 214,
+          "thread": 1,
+          "round": 0,
+          "label": "litmus-sb-ldar-stlr-warmed/clone/214/t1/r0",
+          "expected": 16384,
+          "covers": [
+            "litmus/SB/ldar-stlr/installed-heavy",
+            "syscall/clone/raw-worker-identity-and-clean-termination"
+          ]
+        }
+      ],
+      "reason": "NEXT-b7: require the actual worker to finish all 16,384 ordered SB scores instead of 512, with every original and additional round's values still checked."
+    },
+    {
+      "old": {
+        "kind": "record",
+        "group": "litmus-sb-ldar-stlr-warmed",
+        "syscall": "clone",
+        "nr": 220,
+        "case": 214,
+        "thread": 2,
+        "round": 0,
+        "label": "litmus-sb-ldar-stlr-warmed/clone/214/t2/r0",
+        "expected": 512,
+        "covers": [
+          "litmus/SB/ldar-stlr/installed-heavy",
+          "syscall/clone/raw-worker-identity-and-clean-termination"
+        ]
+      },
+      "replacements": [
+        {
+          "kind": "record",
+          "group": "litmus-sb-ldar-stlr-warmed",
+          "syscall": "clone",
+          "nr": 220,
+          "case": 214,
+          "thread": 2,
+          "round": 0,
+          "label": "litmus-sb-ldar-stlr-warmed/clone/214/t2/r0",
+          "expected": 16384,
+          "covers": [
+            "litmus/SB/ldar-stlr/installed-heavy",
+            "syscall/clone/raw-worker-identity-and-clean-termination"
+          ]
+        }
+      ],
+      "reason": "NEXT-b7: require the actual worker to finish all 16,384 ordered SB scores instead of 512, with every original and additional round's values still checked."
     }
   ]
 }

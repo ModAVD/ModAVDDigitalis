@@ -19,6 +19,8 @@ sys.path.insert(0, str(HERE))
 from platform_health import PlatformGuard, ProcessIdentityError, restart_adbd
 from upstream import check as upstream_check, resolve as resolve_check
 REPO = HERE.parents[1]
+sys.path.insert(0, str(REPO / "tests/programs"))
+import argv0_fixture
 PACKAGE = "org.modavd.digitalis.testapp"
 REMOTE = "/data/local/tmp/digitalis-system-ci"
 LIBRARY = "system/lib64/libberberis_arm64.so"
@@ -74,6 +76,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--component", type=Path, required=True)
     parser.add_argument("--apk", type=Path)
+    parser.add_argument("--program-reference", type=Path)
     parser.add_argument("--upstream-suite", choices=(*upstream_check.ENTRIES, "resolve"))
     parser.add_argument("--upstream-artifacts", type=Path)
     parser.add_argument("--report", type=Path, required=True)
@@ -93,7 +96,15 @@ def main():
     }
     app_expected = {"abi": "arm64-v8a", "marker": "ready:108",
                     "bridge_mapped": True, "stock_mapped": False, "native_mapped": True}
-    if args.upstream_suite:
+    if args.program_reference:
+        if args.upstream_suite or args.apk:
+            raise ValueError("Program shard is independent of APK/upstream suites")
+        native = argv0_fixture.read_reference(args.program_reference / "argv0",
+                                               args.program_reference / "probe")
+        all_expected = {f"program:exec-argv0-{case}": row["actual"]
+                        for case, row in native["cases"].items()}
+        shard = "program"
+    elif args.upstream_suite:
         if not args.upstream_artifacts:
             raise ValueError("Upstream shard requires verified test artifacts")
         manifest, _ = upstream_check.checked_artifacts(args.upstream_artifacts, args.upstream_suite)
@@ -114,7 +125,7 @@ def main():
     report = {"shard": shard, "gpu_requested": os.environ["ANDROID_TEST_GPU_MODE"],
               "sdk": json.loads(os.environ["ANDROID_TEST_SDK_JSON"]),
               "results": list(results.values())}
-    if args.upstream_suite:
+    if args.upstream_suite or args.program_reference:
         report["bridge_setup"] = {"entry": "bridge:zygote-pr-hash", "expected": bridge_expected,
                                   "actual": None, "status": "not-reached"}
     guard = PlatformGuard(serial, out)
@@ -286,7 +297,7 @@ def main():
 
 
     def measure(entry, call):
-        row = report["bridge_setup"] if args.upstream_suite and entry == "bridge:zygote-pr-hash" else results[entry]
+        row = report["bridge_setup"] if (args.upstream_suite or args.program_reference) and entry == "bridge:zygote-pr-hash" else results[entry]
         row.update(status="running")
         save()
         try:
@@ -370,7 +381,28 @@ def main():
     try:
         if measure("bridge:zygote-pr-hash", check_bridge):
             diagnostics("before-app")
-            if args.upstream_suite == "resolve":
+            if args.program_reference:
+                try:
+                    with (out / "program-unroot.txt").open("a", encoding="utf-8") as log:
+                        restart_adbd(adb, "unroot", log.write)
+                    stable_program_platform()
+                    actual = argv0_fixture.android(
+                        args.program_reference / "probe", args.program_reference / "argv0",
+                        out / "argv0", serial, adb, stable_program_platform,
+                        "/data/local/tmp/digitalis-argv0-ci")
+                    for case, value in actual["cases"].items():
+                        row = results[f"program:exec-argv0-{case}"]
+                        row.update(actual=value["actual"],
+                                   status="known wrong" if value["known_wrong"] else "error",
+                                   known_observed=value["known_observed"],
+                                   diagnostic=value["errors"])
+                        save()
+                except (ValueError, KeyError, OSError, sp.SubprocessError) as error:
+                    for row in results.values():
+                        if row["status"] == "not-reached":
+                            row.update(status="error", diagnostic=str(error))
+                    save()
+            elif args.upstream_suite == "resolve":
                 try:
                     actual = upstream_check.run_resolve(args.upstream_artifacts, out, adb, stable_program_platform)
                     for key, row in results.items():
@@ -417,7 +449,10 @@ def main():
         save()
     if guard.report["status"] != "passed":
         raise SystemExit(f"Platform environment failed: {guard.report['errors']}")
-    if any(row["status"] != "observed" or row["actual"] != row["expected"] for row in results.values()):
+    if args.program_reference:
+        if any(not argv0_fixture.android_known_measurement(key, row) for key, row in results.items()):
+            raise SystemExit("Android ordinary display-name result changed; all available cases were recorded")
+    elif any(row["status"] != "observed" or row["actual"] != row["expected"] for row in results.values()):
         raise SystemExit("One or more Android app receipts failed; all available cases were recorded")
 
 

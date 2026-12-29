@@ -503,6 +503,9 @@ jni:short
 jni:stack-args
 jni:void
 program:arm64-numeric
+program:exec-argv0-basename
+program:exec-argv0-label
+program:exec-argv0-text-name
 resolve:libandroid:AActivityManager_addUidImportanceListener
 resolve:libandroid:AActivityManager_createProcessObserver
 resolve:libandroid:AActivityManager_destroyProcessObserver
@@ -2664,6 +2667,7 @@ upstream-case:ndk:SetJmp.CalleeSavedRegistersRestoredArm64
 upstream-case:ndk:SetJmp.Jmp
 upstream-case:ndk:SetJmp.JmpFromSignalHandler
 upstream-case:ndk:SetJmp.LongjmpZeroReturnsOne
+upstream-case:ndk:Signal.Arm64InstructionTrapsAndTgkill
 upstream-case:ndk:Signal.AsyncSigsegv
 upstream-case:ndk:Signal.InterruptInterRegionLoop
 upstream-case:ndk:Signal.InterruptLoopWithinRegion

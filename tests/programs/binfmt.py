@@ -105,6 +105,28 @@ def remove_owned(state, receipt):
         with receipt.open("a", encoding="utf-8") as out:
             out.write("Fixture-created standard binfmt_misc mount removed.\n")
 
+def compile_launcher(runner, work, libs, mode, launcher):
+    # Shared strict hosted compiler command. This function only builds the
+    # native test adapter; it never runs the adapter or registers an interpreter.
+    # No shell is used as interpreter, since it adds to an originally empty env.
+    macros = {"B6_RUNNER": str(runner), "B6_WORK": str(work),
+              "B6_MODE_ENV": "BERBERIS_MODE=" + mode,
+              "B6_LIBS_ENV": "LD_LIBRARY_PATH=" + str(libs)}
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror",
+                    *[f"-D{k}={json.dumps(v)}" for k, v in macros.items()],
+                    str(HERE / "binfmt-launch.c"), "-o", str(launcher)], check=True)
+
+
+def compile_only(output):
+    # The same compiler and macro quoting as setup, but only dummy fixture
+    # paths are compiled. No runtime files, registry, mount or execution.
+    root = output.parent / "arm64-host-runner"
+    compile_launcher(root / "bin" / "modavd_programs_binfmt_runner_arm64",
+                     output.parent / "reference/work", root / "lib64",
+                     MODES[0], output)
+
+
+
 def setup(root, work, state, mode, receipt):
     if (REGISTRY / NAME).exists():
         raise ValueError("Linux ARM ELF registration is already occupied")
@@ -115,14 +137,7 @@ def setup(root, work, state, mode, receipt):
         raise ValueError("Test runner artifact or owned work directory missing")
     state.mkdir(parents=True, exist_ok=False)
     launcher = (state / "launcher").resolve()
-    # Hosted-only native adapter; no shell is used as the interpreter, as
-    # the shell would introduce PWD/SHLVL/_ into an originally empty env.
-    macros = {"B6_RUNNER": str(runner), "B6_WORK": str(work),
-              "B6_MODE_ENV": "BERBERIS_MODE=" + mode,
-              "B6_LIBS_ENV": "LD_LIBRARY_PATH=" + str(libs)}
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror",
-                    *[f"-D{k}={json.dumps(v)}" for k, v in macros.items()],
-                    str(HERE / "binfmt-launch.c"), "-o", str(launcher)], check=True)
+    compile_launcher(runner, work, libs, mode, launcher)
     name = str(launcher).encode("ascii")
     if b":" in name or b"\n" in name:
         raise ValueError("Invalid hosted fixture interpreter path")
@@ -162,6 +177,8 @@ def main():
     install.add_argument("state", type=Path)
     install.add_argument("mode", choices=MODES)
     install.add_argument("receipt", type=Path)
+    compile_check = commands.add_parser("compile-only")
+    compile_check.add_argument("output", type=Path)
     remove = commands.add_parser("cleanup")
     remove.add_argument("state", type=Path)
     remove.add_argument("receipt", type=Path)
@@ -171,6 +188,8 @@ def main():
         if args.command == "setup":
             setup(args.root.resolve(), args.work.resolve(), args.state.resolve(), args.mode,
                   args.receipt.resolve())
+        elif args.command == "compile-only":
+            compile_only(args.output.resolve())
         else:
             remove_owned(args.state.resolve(), args.receipt.resolve())
     except (OSError, ValueError, subprocess.SubprocessError) as error:
