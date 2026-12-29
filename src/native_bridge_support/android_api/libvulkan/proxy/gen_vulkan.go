@@ -1290,6 +1290,8 @@ func printGuestStructPointerConversionsType(w io.Writer, name string, typе cpp_
 	extensible_type := isExtensibleType(typе)
 
 	// Structures which are used for output are handed over in place if possible, see hasIdenticalLayout.
+	// So is the geometry of the acceleration structures: which member of its union is in use depends on geometryType,
+	// and it comes either as an array or as an array of pointers. The conversions below don't cover all of that.
 	pass_through := isInputCompatible(typе, host_arch, guest_arch) || hasIdenticalLayout(typе, host_arch, guest_arch)
 
 	_, err := fmt.Fprintf(w, `inline GuestType<%[1]s*>::GuestType(GuestType<%[1]s>* const& new_value) : value_(ToGuestAddr(new_value)) {}
@@ -1609,7 +1611,7 @@ inline %[1]s* ToHostType(const GuestType<%[1]s*>& new_value, GuestType<%[1]s*>::
 
 	if conversion[name].need_const_convertor {
 		if name == "VkAccelerationStructureBuildGeometryInfoKHR" {
-			if isInputCompatible(typе, host_arch, guest_arch) {
+			if pass_through {
 				_, err = fmt.Fprintf(w, `class GuestType<const VkAccelerationStructureBuildGeometryInfoKHR*>::GuestHolder {
  public:
   friend GuestType<const VkAccelerationStructureBuildGeometryInfoKHR*>;
@@ -2076,7 +2078,7 @@ inline const %[1]s* ToHostType(const GuestType<const %[1]s*>& new_value, GuestTy
 
 	if conversion[name].need_const_array_convertor {
 		if name == "VkAccelerationStructureGeometryKHR" {
-			if isInputCompatible(typе, host_arch, guest_arch) {
+			if pass_through {
 				_, err = fmt.Fprintf(w, `class GuestType<const VkAccelerationStructureGeometryKHR*>::GuestArrayHolder {
  public:
   ~GuestArrayHolder();
@@ -2261,7 +2263,7 @@ inline const VkAccelerationStructureGeometryKHR* ToHostType(
 				return err
 			}
 		} else if name == "VkAccelerationStructureBuildGeometryInfoKHR" {
-			if isInputCompatible(typе, host_arch, guest_arch) {
+			if pass_through {
 				_, err = fmt.Fprintf(w, `class GuestType<const VkAccelerationStructureBuildGeometryInfoKHR*>::GuestArrayHolder {
  public:
   ~GuestArrayHolder();

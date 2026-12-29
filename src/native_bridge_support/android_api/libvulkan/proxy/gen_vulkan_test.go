@@ -123,3 +123,19 @@ func TestOutputStructuresAreUsedInPlace(t *testing.T) {
 		t.Error("Nothing should be copied back into the output structure")
 	}
 }
+
+func TestAccelerationStructureGeometryIsUsedInPlace(t *testing.T) {
+	name := "VkAccelerationStructureGeometryKHR"
+	geometry_type := testStruct(name, "", vulkan_xml.ExtendedField("geometryType", cpp_types.UInt32TType, nil, nil))
+	conversion := map[string]*NeededConvertor{name: &NeededConvertor{need_const_array_convertor: true}}
+	var out bytes.Buffer
+	if err := printGuestStructPointerConversionsType(&out, name, geometry_type, cpp_types.X86_64, cpp_types.Arm64, conversion); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "return ToHostAddr<const VkAccelerationStructureGeometryKHR>(ToGuestAddr(new_value));") {
+		t.Error("Acceleration structure geometry must be used in place")
+	}
+	if strings.Contains(out.String(), "std::nothrow") {
+		t.Error("Acceleration structure geometry must not be copied")
+	}
+}
