@@ -793,7 +793,9 @@ def main():
         # Weekly/menu runs have no transition to compare; the append-only
         # records were checked when entering main. All normal gates still run.
         returns = (set(), set(), set(), set())
-    partition = partition_errors(required, declared, pending, excluded, before_checked)
+    # An item that was returned to pending was checked once. Two changes in a row cannot exclude it either.
+    partition = partition_errors(required, declared, pending, excluded,
+                                 before_checked | {key for key, _, _ in returned})
     omitted = required - pending - done - excluded
     stale = (pending & done) | ((done | pending) - required)
     regression, reopened, missing_scenarios = monotonic(

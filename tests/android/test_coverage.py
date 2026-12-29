@@ -211,7 +211,10 @@ class CoveragePolicy(unittest.TestCase):
                 ({"not_yet_tested": "app:c\ngfx:b\n"}, "Listed in more than one list: app:c"),
                 ({"inventory": "app:c\napp:c2\nboot:a\ngfx:b\n", "not_tested": f"app:c*\t1\t{names_check({'app:c'})}\tnot public\n"},
                  "Not-tested rule covers 2 items, not 1: app:c*"),
-                ({"inventory": "boot:a\ngfx:b\n"}, "Not-tested rule covers 0 items, not 1: app:c")):
+                ({"inventory": "boot:a\ngfx:b\n"}, "Not-tested rule covers 0 items, not 1: app:c"),
+                # Returned to pending by an earlier change, excluded by this one.
+                ({"returned": "app:c\tunstable\thttps://github.com/ModAVD/ModAVDDigitalis/actions/runs/123\n"},
+                 "Checked before, now excluded from testing: app:c")):
             with self.subTest(change=change):
                 status, text = run(**change)
                 self.assertEqual(status, 1)
