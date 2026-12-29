@@ -675,6 +675,7 @@
   "exit": [
     "syscall/exit/worker-exit-clears-tid",
     "syscall/exit/exit-main-with-live-worker",
+    "syscall/exit/first-stack-readable-after-main-exit",
     "syscall/exit/last-thread-exit-status",
     "syscall/exit/guest-thread-table-cleanup"
   ],

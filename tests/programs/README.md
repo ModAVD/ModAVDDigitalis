@@ -1024,3 +1024,14 @@ has to refuse that receipt.
   by the inode and size that the host sees for the probe.
 - `s2-self-maps-flags`: `/proc/self/maps` through an own link, and `O_NOFOLLOW`
   on that link and on the file itself.
+- `s2-main-exits`: the main thread exits first. Another thread waits until proc
+  shows it as a zombie, goes on, and ends the process with a status of its own.
+  It also checks that the registered thread word was cleared and that the first
+  stack of the process is still there.
+- `s2-main-exits-last-thread`: the same, but the other thread only ends itself.
+  On Linux 6 the status of the process is then the one of the last thread. The
+  translator runs it without its own optimizer thread, which would otherwise be
+  the last one whenever it had been started within the second before.
+- `s2-worker-exit-group`: `exit_group` from a thread, once the main thread is
+  asleep in a futex and a third one is running.
+- `s2-thread-churn`: 2,000 threads, four at a time, with all counts and results.

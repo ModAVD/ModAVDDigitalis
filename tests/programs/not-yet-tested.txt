@@ -73,9 +73,6 @@ syscall/execve/mangle-LD_DEBUG
 syscall/execve/mangle-LD_LIBRARY_PATH
 syscall/execve/mangle-LD_PRELOAD
 syscall/execve/mixed-plain-and-platform-env
-syscall/exit/exit-main-with-live-worker
-syscall/exit/guest-thread-table-cleanup
-syscall/exit_group/thread-group-exit
 syscall/faccessat/other-forms-and-errors
 syscall/faccessat2/other-forms-and-errors
 syscall/fadvise64/other-forms-and-errors
@@ -290,7 +287,6 @@ syscall/sendmmsg/single-short-datagram
 syscall/sendmsg/connected-datagram
 syscall/sendto/explicit-loopback-destination
 syscall/set_robust_list/owned-empty-list-size-error
-syscall/set_tid_address/clear-own-registration-at-exit
 syscall/setitimer/virtual-readback
 syscall/setpgid/own-child-to-existing-group
 syscall/setpriority/nice-increase-private-child

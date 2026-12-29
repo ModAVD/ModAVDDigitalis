@@ -143,6 +143,167 @@ static void check_s2_self_maps_flags(void) {
     close_fd(source);
 }
 
+/* How threads and the process end. The main thread is only the first thread:
+ * after its exit the others go on, its registered word is cleared and the stack
+ * the kernel gave it (argc, argv, environment) stays readable. */
+enum { S2_CHURN = 1, S2_MAIN_EXITS, S2_MAIN_EXITS_LAST_THREAD, S2_GROUP_EXIT };
+#define S2_THREADS 4
+#define S2_CHURN_ROUNDS 500
+
+struct s2_thread {
+    unsigned char stack[16384];
+    uint64_t slot, round;  /* at the first stack pointer */
+    int parent_tid, child_tid;
+} __attribute__((aligned(16)));
+_Static_assert(__builtin_offsetof(struct s2_thread, slot) % 16 == 0, "aligned first stack pointer");
+
+extern long spawn_s2_worker(long flags, void *stack, int *parent_tid, long tls, int *child_tid);
+static const uintptr_t *s2_initial;
+static struct s2_thread s2_threads[S2_THREADS];
+static volatile uint64_t s2_results[S2_THREADS];
+static volatile unsigned s2_finished, s2_spinning;
+static volatile unsigned s2_worker_kind;
+static volatile long s2_main_tid;
+static volatile uintptr_t s2_first_words[2];
+static int s2_main_word;
+
+static long s2_start(unsigned slot, unsigned round) {
+    struct s2_thread *t = &s2_threads[slot];
+    t->slot = slot;
+    t->round = round;
+    t->parent_tid = -77;
+    t->child_tid = -88;
+    return spawn_s2_worker(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+                           CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID |
+                           CLONE_CHILD_CLEARTID, &t->slot, &t->parent_tid, 0, &t->child_tid);
+}
+
+static void s2_join(unsigned slot) {
+    int *word = &s2_threads[slot].child_tid, current;
+    while ((current = __atomic_load_n(word, __ATOMIC_ACQUIRE)) != 0)
+        (void)SYS(futex, word, FUTEX_WAIT, current, 0, 0, 0);
+}
+
+static uint64_t s2_churn_result(uint64_t slot, uint64_t round) {
+    return slot * 1000003 + round * 17 + 5;
+}
+
+static uint64_t s2_squares(void) {
+    volatile uint64_t sum = 0;
+    for (unsigned i = 1; i <= (d13_negative ? 999U : 1000U); ++i) sum += (uint64_t)i * i;
+    return sum;
+}
+
+/* Copy the words with a system call, which fails where a load would end the
+ * process. Something else at that address would not have the same words. */
+static int s2_first_words_readable(void) {
+    uintptr_t copy[2] = {0, 0};
+    open_pipe();
+    int same = SYS(write, pipefds[1], s2_initial, sizeof(copy), 0, 0, 0) == (long)sizeof(copy) &&
+               SYS(read, pipefds[0], copy, sizeof(copy), 0, 0, 0) == (long)sizeof(copy) &&
+               copy[0] == s2_first_words[0] && copy[1] == s2_first_words[1];
+    close_fd(pipefds[0]);
+    close_fd(pipefds[1]);
+    return same;
+}
+
+/* Up to 20 seconds, and the harness stops the case after 30. */
+#define S2_POLLS 20000
+static void s2_pause(void) {
+    const struct __kernel_timespec pause = {0, 1000000};
+    (void)SYS(nanosleep, &pause, 0, 0, 0, 0, 0);
+}
+
+static long s2_after_main(void) {
+    int state = b4_worker_state(s2_main_tid);
+    for (unsigned i = 0; i < S2_POLLS && state != 'Z'; ++i) {
+        s2_pause();
+        state = b4_worker_state(s2_main_tid);
+    }
+    REC_T(exit, 820, 1, 0, state);
+    REC_T(exit, 821, 1, 0, s2_squares());
+    if (s2_worker_kind == S2_MAIN_EXITS_LAST_THREAD) return 5;
+    REC_T(set_tid_address, 820, 1, 0, __atomic_load_n(&s2_main_word, __ATOMIC_ACQUIRE));
+    REC_T(exit, 822, 1, 0, SYS(getpid, 0, 0, 0, 0, 0, 0) == s2_main_tid);
+    REC_T(exit, 823, 1, 0, s2_first_words_readable());
+    finish(23);
+}
+
+static void s2_end_group(void) {
+    while (!b4_acquire(&s2_spinning)) yield_guest();
+    int asleep = 0;
+    for (unsigned i = 0; i < S2_POLLS && !asleep; ++i) {
+        asleep = b4_worker_blocked_in(s2_main_tid, __NR_futex, B4_X86_64_FUTEX,
+                                      (uintptr_t)&s2_main_word) == 1 &&
+                 b4_worker_state(s2_main_tid) == 'S';
+        if (!asleep) s2_pause();
+    }
+    REC_T(exit_group, 820, 1, 0, asleep);
+    REC_T(exit_group, 821, 1, 0, s2_squares());
+    finish(29);
+}
+
+long s2_worker(const uint64_t *own) {
+    if (s2_worker_kind == S2_CHURN) {
+        s2_results[own[0]] = s2_churn_result(own[0], own[1]);
+        b4_add_one(&s2_finished);
+        return 0;
+    }
+    if (s2_worker_kind != S2_GROUP_EXIT) return s2_after_main();
+    if (own[0] == 0) s2_end_group();
+    b4_release(&s2_spinning, 1);
+    for (;;) yield_guest();
+}
+
+static void check_s2_churn(void) {
+    unsigned rounds = d13_negative ? S2_CHURN_ROUNDS - 1 : S2_CHURN_ROUNDS;
+    unsigned created = 0, failed = 0, wrong = 0;
+    uint64_t sum = 0;
+    s2_worker_kind = S2_CHURN;
+    for (unsigned round = 0; round < rounds; ++round) {
+        for (unsigned slot = 0; slot < S2_THREADS; ++slot) {
+            s2_results[slot] = 0;
+            if (s2_start(slot, round) > 0) {
+                ++created;
+            } else {
+                ++failed;
+                s2_threads[slot].child_tid = 0;
+            }
+        }
+        for (unsigned slot = 0; slot < S2_THREADS; ++slot) {
+            s2_join(slot);
+            wrong += s2_results[slot] != s2_churn_result(slot, round);
+            sum += s2_results[slot];
+        }
+    }
+    REC(clone, 830, created);
+    REC(clone, 831, b4_acquire(&s2_finished));
+    REC(clone, 832, failed);
+    REC(clone, 833, wrong);
+    REC(clone, 834, sum);
+}
+
+static __attribute__((noreturn)) void check_s2_main_exits(unsigned kind) {
+    s2_worker_kind = kind;
+    s2_main_tid = SYS(getpid, 0, 0, 0, 0, 0, 0);
+    s2_first_words[0] = s2_initial[0];
+    s2_first_words[1] = s2_initial[1];
+    s2_main_word = 1;
+    if (SYS(set_tid_address, &s2_main_word, 0, 0, 0, 0, 0) != s2_main_tid) finish(163);
+    if (s2_start(0, 0) <= 0) finish(164);
+    SYS(exit, 9, 0, 0, 0, 0, 0);
+    finish(165);
+}
+
+static __attribute__((noreturn)) void check_s2_group_exit(void) {
+    s2_worker_kind = S2_GROUP_EXIT;
+    s2_main_tid = SYS(getpid, 0, 0, 0, 0, 0, 0);
+    s2_main_word = 1;
+    if (s2_start(1, 0) <= 0 || s2_start(0, 0) <= 0) finish(164);
+    /* Nobody ever changes the word or wakes this thread. */
+    for (;;) (void)SYS(futex, &s2_main_word, FUTEX_WAIT, 1, 0, 0, 0);
+}
+
 static void s2_named_case(const char *arg) {
     if (b6_has_prefix(arg, "neg-")) { d13_negative = 1; arg += 4; }
     if (same_string(arg, "s2-openat2-flags")) check_s2_openat2_flags();
@@ -150,6 +311,10 @@ static void s2_named_case(const char *arg) {
     else if (same_string(arg, "s2-self-exe-open")) check_s2_self_exe_open();
     else if (same_string(arg, "s2-self-exe-stat")) check_s2_self_exe_stat();
     else if (same_string(arg, "s2-self-maps-flags")) check_s2_self_maps_flags();
+    else if (same_string(arg, "s2-thread-churn")) check_s2_churn();
+    else if (same_string(arg, "s2-main-exits")) check_s2_main_exits(S2_MAIN_EXITS);
+    else if (same_string(arg, "s2-main-exits-last-thread")) check_s2_main_exits(S2_MAIN_EXITS_LAST_THREAD);
+    else if (same_string(arg, "s2-worker-exit-group")) check_s2_group_exit();
     else return;
     finish(EXIT_STATUS);
 }

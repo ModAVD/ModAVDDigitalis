@@ -323,6 +323,7 @@ static void named_case(const char *arg) {
 void program_main(const char *arg, int warm, const uintptr_t *initial) __attribute__((noreturn));
 void program_main(const char *arg, int warm, const uintptr_t *initial) {
     warm_requested = warm;
+    s2_initial = initial;
     b6_exec_replacement(arg, initial);
     b7_exec_names(arg, initial);
     named_case(arg);

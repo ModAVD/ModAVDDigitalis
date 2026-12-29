@@ -42,6 +42,10 @@ CONTROLS = {
     "s2-self-exe-open": (56, 820, 0, 0, -1000),
     "s2-self-exe-stat": (79, 823, 0, 0, 16384),
     "s2-self-maps-flags": (56, 820, 0, 0, 0),
+    "s2-thread-churn": (220, 830, 0, 0, 1996),
+    "s2-main-exits": (93, 821, 1, 0, 332833500),
+    "s2-main-exits-last-thread": (93, 821, 1, 0, 332833500),
+    "s2-worker-exit-group": (94, 821, 1, 0, 332833500),
 }
 
 

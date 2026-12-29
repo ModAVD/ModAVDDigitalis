@@ -679,4 +679,22 @@ b6_store1_acqrel_ops_end:
     spawn_smc_entry spawn_smc_worker, 220
     spawn_smc_entry spawn_smc_worker3, 435
 
+/* One raw thread of the s2 cases. Its argument is its first stack pointer, where
+ * its own numbers are, and what it returns is its exit status. */
+    .balign 16
+    .global spawn_s2_worker
+    .type spawn_s2_worker, %function
+spawn_s2_worker:
+    mov x8, #220
+    svc #0
+    cbnz x0, 1f
+    mov x0, sp
+    bl s2_worker
+    mov x8, #93
+    svc #0
+    brk #0
+1:
+    ret
+    .size spawn_s2_worker, .-spawn_s2_worker
+
     .section .note.GNU-stack,"",%progbits

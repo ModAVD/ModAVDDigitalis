@@ -1140,7 +1140,10 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
     b8_clock_bound(oracle, "before")
     if oracle.get("d13-tai"):
         oracle["values"]["d13-tai-before"] = time.clock_gettime_ns(11) // 10**9
-    env = dict(os.environ, BERBERIS_PROFILING="1") if profile else None
+    extra = dict(oracle.get("s2-env", {}))
+    if profile:
+        extra["BERBERIS_PROFILING"] = "1"
+    env = dict(os.environ, **extra) if extra else None
     pinned = oracle["values"].get("pinned-cpu")
     original_affinity = os.sched_getaffinity(0) if pinned is not None else None
     try:
