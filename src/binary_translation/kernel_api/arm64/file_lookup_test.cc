@@ -255,6 +255,47 @@ TEST_F(Arm64FileLookupTest, Pipe2PacketModeAndInvalidFlags) {
   close(fds[1]);
 }
 
+TEST_F(Arm64FileLookupTest, Openat2FlagsPointersAndSizes) {
+  constexpr uint64_t kGuestDirectory = 040000;
+  constexpr uint64_t kGuestNofollow = 0100000;
+  struct {
+    uint64_t flags, mode, resolve, tail;
+  } how = {};
+  auto open2 = [&](const char* name, uint64_t flags, const void* pointer, size_t size) {
+    how.flags = flags;
+    state_.cpu.x[8] = 437;  // ARM64 openat2
+    state_.cpu.x[0] = directory_;
+    state_.cpu.x[1] = reinterpret_cast<uint64_t>(name);
+    state_.cpu.x[2] = reinterpret_cast<uint64_t>(pointer);
+    state_.cpu.x[3] = size;
+    RunGuestSyscall(&state_);
+    const long result = static_cast<int64_t>(state_.cpu.x[0]);
+    if (result >= 0) {
+      EXPECT_EQ(close(result), 0);
+      return 0L;
+    }
+    return result;
+  };
+  if (open2("file", O_RDONLY, &how, 24) == -ENOSYS) {
+    GTEST_SKIP() << "The kernel has no openat2";
+  }
+  EXPECT_EQ(open2("file", O_RDONLY, &how, 24), 0);
+  EXPECT_EQ(open2("link", O_RDONLY, &how, 24), 0);
+  EXPECT_EQ(open2(".", O_RDONLY | kGuestDirectory, &how, 24), 0);
+  EXPECT_EQ(open2("file", O_RDONLY | kGuestDirectory, &how, 24), -ENOTDIR);
+  EXPECT_EQ(open2("link", O_RDONLY | kGuestNofollow, &how, 24), -ELOOP);
+  EXPECT_EQ(how.flags, O_RDONLY | kGuestNofollow);  // The guest's copy stays.
+  EXPECT_EQ(open2("file", uint64_t{1} << 40, &how, 24), -EINVAL);
+
+  EXPECT_EQ(open2("file", O_RDONLY, &how, 23), -EINVAL);
+  EXPECT_EQ(open2("file", O_RDONLY, &how, size_t{1} << 20), -E2BIG);
+  EXPECT_EQ(open2("file", O_RDONLY, nullptr, 24), -EFAULT);
+  EXPECT_EQ(open2("file", O_RDONLY, reinterpret_cast<const void*>(1), 24), -EFAULT);
+  EXPECT_EQ(open2("file", O_RDONLY, &how, 32), 0);
+  how.tail = 1;
+  EXPECT_EQ(open2("file", O_RDONLY, &how, 32), -E2BIG);
+}
+
 TEST_F(Arm64FileLookupTest, OpenFileDescriptionLocks) {
   auto lock = [&](int fd, int cmd, struct flock* range) {
     state_.cpu.x[8] = 25;  // ARM64 fcntl
