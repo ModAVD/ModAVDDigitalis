@@ -318,6 +318,58 @@ def word_list_checks():
     print("Word lists and exact known outcomes verified.")
 word_list_checks()
 
+def machine_checks():
+    # The Arm machine of a reference job: its receipt, and the list of its SIGILLs.
+    import machines
+    cpuinfo="".join(f"processor\t: {i}\nCPU implementer\t: 0x41\nCPU part\t: 0xd84\n\n" for i in range(4))
+    new=machines.parse(cpuinfo,[0xeeffffff,0x1973f7,None]); old=machines.parse(cpuinfo.replace("0xd84","0xd49"),[0xeeffffff,0x73f7,0])
+    assert new["part"]=="0xd84" and machines.valid(new) and machines.valid(old)
+    assert machines.has(new,"rng") and not machines.has(old,"rng")
+    assert "0xd84 (Neoverse V3)" in machines.describe(new) and "HWCAP2=0x1973f7" in machines.describe(new)
+    assert "not seen before" in machines.describe({**new,"part":"0xd4f"})
+    for bad in (None,{},machines.parse("model name: x86\n",[1,2,3]),{**new,"hwcap":[1,None,None]},{**new,"hwcap":[1,2]}):
+        assert not machines.valid(bad) and machines.compare("mem-order",bad,{},{})
+    listed={"00000001":None,"00000002":"rng"}
+    ill,value={"status":"native-unsupported"},{"status":"passed"}
+    same={"00000001":{"status":"native-mops-feature-unavailable"},"00000003":value}
+    assert machines.compare("c",old,{**same,"00000002":ill},listed)==[]
+    assert machines.compare("c",new,{**same,"00000002":value},listed)==[]
+    def one(machine,rows,*parts):
+        errors=machines.compare("c",machine,{**same,"00000002":value if machines.has(machine,"rng") else ill,**rows},listed)
+        if len(errors)!=1 or any(part not in errors[0] for part in parts): raise ValueError(f"machine difference not named: {errors}")
+    # Every way in which one machine can answer unlike the others is an error that names the word and the machine.
+    one(new,{"00000001":value},"c/00000001","gave a value on CPU part 0xd84")
+    one(old,{"00000003":ill},"c/00000003","raised SIGILL on CPU part 0xd49")
+    one(new,{"00000002":ill},"has rng","raised SIGILL")
+    one(old,{"00000002":value},"lacks rng","gave a value")
+    assert machines.compare("c",old,{"00000001":ill},listed)==["c/00000002: in native-sigill.tsv, but not in the native report"]
+    assert machines.compare("c",old,{**same,"00000001":{"status":"failed"},"00000002":ill},listed)==[]  # an error of its own
+    for machine,answer,text in ((old,ill,"QEMU is the only reference"),(new,value,"Arm and QEMU are the references")):
+        errors=[]
+        lines="\n".join(machines.report({"c":{"machine":machine,"rows":{**same,"00000002":answer}}},errors,{"c":listed}))
+        assert not errors and f"{machine['part']} (" in lines and ": c\n" in lines and text in lines
+    errors=[]; lines="\n".join(machines.report({"c":{"rows":{**same,"00000002":ill}},"d":None},errors,{"c":listed,"e":{}}))
+    assert errors==["c: no valid receipt of the Arm machine","d: no native report","e: in native-sigill.tsv, but not a category"]
+    assert all("- "+error in lines for error in errors)
+    with tempfile.TemporaryDirectory() as tmp:
+        table=Path(tmp)/"rows.tsv"; good="# note\nmem-order\t91818e90\talways\nsys-state-hints\td53b2400\trng\n"
+        table.write_text(good); assert machines.read(table)=={"mem-order":{"91818e90":None},"sys-state-hints":{"d53b2400":"rng"}}
+        for bad in (good+good,good.replace("always","sometimes"),good.replace("\trng",""),good.replace("91818e90","")):
+            table.write_text(bad)
+            try: machines.read(table)
+            except ValueError: pass
+            else: raise ValueError("malformed native SIGILL list accepted")
+    # The list itself: scheduled tests only, and none of the words with several right answers.
+    import descriptors, word_lists
+    corpus=oracle.read_corpus(oracle.HERE.parent.parent/"src/binary_translation/cpu_emulation/decoder/arm64_test/arm64_decoder_encodings.txt")
+    selected,_=descriptors.inventory(corpus)
+    for category,rows in machines.read().items():
+        if extra:=rows.keys()-{key for key,_,_ in descriptors.entries(selected,category)}:
+            raise ValueError(f"{category}: native SIGILL of a test that is not scheduled: {sorted(extra)[:20]}")
+        assert not rows.keys()&word_lists.not_tested().keys()
+    print("Arm machine receipts and the list of native SIGILLs verified.")
+machine_checks()
+
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
     entries=[("0b020020","0b020020",False),("910043ff","910043ff",False)]

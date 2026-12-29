@@ -312,7 +312,7 @@ def cssc_result(row,line,mode,folder,key,native,digitalis):
                source=source,reference_supported=digitalis and not runs,cssc_values=results,
                case_count=len(inputs),hwcap_cssc=hw,cpuinfo_cssc=cpu)
 
-def run(args,meta,receipts,caps=None):
+def run(args,meta,receipts,caps=None,machine=None):
     import check, oracle
     mode=args.mode; digitalis=mode in oracle.MODES
     answer_dir=args.reference/"answers"; answer_dir.mkdir(exist_ok=True)
@@ -466,5 +466,5 @@ def run(args,meta,receipts,caps=None):
             finally:
                 if worker: worker.stop()
     if not rows: raise ValueError("no trap results")
-    args.results.write_text(json.dumps({"mode":mode,"category":CATEGORY,"seed":meta["seed"],"elapsed":time.monotonic()-started,"guest_caps":caps,"rows":rows},indent=2))
+    args.results.write_text(json.dumps({"mode":mode,"category":CATEGORY,"seed":meta["seed"],"elapsed":time.monotonic()-started,"guest_caps":caps,"rows":rows,**({"machine":machine} if machine else {})},indent=2))
     if args.negative or any(r["status"] in ("failed","unexpected-pass") for r in rows.values()): raise SystemExit(1)
