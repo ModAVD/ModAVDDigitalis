@@ -297,7 +297,7 @@ static void d13_owned_signal_queue(void) {
 }
 
 static void d13_vfork_exit(void) {
-    long child=d13_vfork_exit(d13_negative?32:31);int code=-1;
+    long child=d13_vfork_child_exit(d13_negative?32:31);int code=-1;
     REC(clone, 800, child>0);
     if(child<=0)finish(228);
     REC(clone, 801, SYS(wait4,child,&code,0,0,0,0)==child);

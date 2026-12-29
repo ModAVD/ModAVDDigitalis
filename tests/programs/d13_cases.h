@@ -56,17 +56,17 @@ static int d13_find_mapping(long fd,unsigned long target) {
 /* This leaf immediately exits in the child and never reads/writes the
  * calling C stack there. The kernel wakes the parent on child exit. */
 static int d13_negative;
-extern long d13_vfork_exit(int child_code);
+extern long d13_vfork_child_exit(int child_code);
 __asm__(".text\n"
         ".balign 4\n"
-        ".type d13_vfork_exit,%function\n"
-        "d13_vfork_exit:\n"
+        ".type d13_vfork_child_exit,%function\n"
+        "d13_vfork_child_exit:\n"
         "mov x5,x0\n"
         "mov x0,#0x4111\n" /* CLONE_VM | CLONE_VFORK | SIGCHLD */
         "mov x1,#0\nmov x2,#0\nmov x3,#0\nmov x4,#0\n"
         "mov x8,#220\nsvc #0\ncbnz x0,1f\n"
         "mov x0,x5\nmov x8,#93\nsvc #0\n"
-        "1: ret\n.size d13_vfork_exit,.-d13_vfork_exit\n");
+        "1: ret\n.size d13_vfork_child_exit,.-d13_vfork_child_exit\n");
 
 static volatile int d13_sigseen, d13_sigcount;
 static void d13_saw_signal(int sig, siginfo_t *info, void *vp) {
@@ -75,7 +75,7 @@ static void d13_saw_signal(int sig, siginfo_t *info, void *vp) {
 }
 
 static void d13_armed(long fd) {
-    long mark=SYS(openat,AT_FDCWD,"d13-armed.tmp",O_WRONLY|O_CREAT|O_EXCL,0600,0,0,0);
+    long mark=SYS(openat,AT_FDCWD,"d13-armed.tmp",O_WRONLY|O_CREAT|O_EXCL,0600,0,0);
     if(mark<0 || SYS(write,mark,&fd,sizeof(fd),0,0,0)!=(long)sizeof(fd)) finish(145);
     close_fd(mark);
     if(SYS(renameat,AT_FDCWD,"d13-armed.tmp",AT_FDCWD,"d13-armed",0,0)) finish(146);
