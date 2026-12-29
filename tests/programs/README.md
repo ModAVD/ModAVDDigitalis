@@ -794,8 +794,8 @@ The same run measured the ordinary self-signal reset query retaining the
 old test handler, and the owned symlink stat returning the observed run-time
 access timestamp in place of its preset time. The exact classes preserve
 raw receipts and compare against an independent ELF symbol or independently
-observed case start/end plus preset stat. Any other class or a newly
-correct value fails. Six ordinary memory/file cases had never run in a
+observed case start/end plus preset stat. Any other class fails. Both errors
+have been fixed since, and their entries are gone. Six ordinary memory/file cases had never run in a
 matrix shard (84 missing values); they were assigned to existing syscalls
 or threads shards and the spec/matrix category sets are checked in quick
 CI. Their first translated measurements and the completed CI 52455682675
