@@ -1187,14 +1187,33 @@ class CoveragePolicy(unittest.TestCase):
         for broken in ("", *(controls + message(i, differs) for i in right), controls + "/tmp/t.cc:2:10: fatal error: 'a.h' file not found\n"):
             with self.assertRaises(ValueError):
                 check.verdicts(broken, "t.cc", owners)
+        # A known difference is one exact row that still differs, and nothing more.
+        row, known = "auto(void*, int32_t) -> void", {("libx", "f"): ("auto(void*, int32_t) -> void", "length")}
+        def judged(rows_, found, lib="libx"):
+            results, wrong = check.judge(lib, rows_, found, lambda *_: "no signature", known)
+            return {symbol: header for symbol, (header, _) in results.items()}, wrong
+        self.assertEqual(judged({"f": row, "g": row}, {"f": "differs", "g": "same"}),
+                         ({"f": "known difference", "g": "same"}, []))
+        self.assertEqual(judged({"g": row}, {"g": "same"}, "liby")[1], [])
+        for rows_, found, message_ in (
+                ({"f": "auto(void*, int64_t) -> void"}, {"f": "differs"}, "f: auto(void*, int64_t) -> void differs"),
+                ({"g": row}, {"g": "same"}, "f: no longer the known difference: no such row"),
+                ({"f": row}, {"f": "same"}, "f: no longer the known difference"),
+                ({"f": row}, {"f": "not declared"}, "f: no longer the known difference"),
+                ({"f": row, "g": row}, {"f": "differs", "g": "differs"}, "g: auto(void*, int32_t) -> void differs")):
+            with self.subTest(rows=rows_, found=found):
+                self.assertIn(message_, "\n".join(judged(rows_, found)[1]))
+        self.assertEqual({key: (check.table_rows((check.API / key[0] / check.TABLE).read_text())[key[1]])
+                          for key in check.KNOWN}, {key: row for key, (row, _) in check.KNOWN.items()})
         # The fallback, on the real files: nothing differs, and a changed row does.
-        total = 0
+        total = unsettled = 0
         for lib in check.LIBS:
             rows_ = check.table_rows((check.API / lib / check.TABLE).read_text())
             api = json.loads((check.API / lib / "proxy/api_arm64.json").read_text())
             total += len(rows_)
+            unsettled += sum(check.platform_verdict(api, name, text) == "no signature" for name, text in rows_.items())
             self.assertEqual([name for name, text in rows_.items() if check.platform_verdict(api, name, text) == "differs"], [])
-        self.assertEqual(total, 3560)
+        self.assertEqual((total, unsettled), (3560, 26))
         for changed in ("auto(void*, int32_t) -> void", "auto(int64_t) -> void", "auto(void*) -> int32_t"):
             android = json.loads((check.API / "libandroid/proxy/api_arm64.json").read_text())
             self.assertEqual(check.platform_verdict(android, "AAsset_close", "auto(void*) -> void"), "same")

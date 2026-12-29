@@ -39,6 +39,13 @@ LIBS = {
     "libGLESv2": (GLES, ("GL_GLEXT_PROTOTYPES",)), "libGLESv3": (GLES, ("GL_GLEXT_PROTOTYPES",)),
     "libvulkan": (("vulkan/vulkan.h",), ("VK_USE_PLATFORM_ANDROID_KHR",)),
 }
+# Rows known to differ from the NDK header: library and function, then the exact signature in the table and why.
+# Known errors, not exceptions: a row that is gone, changed or right again fails until it is removed here.
+KNOWN = {
+    ("libc", "memcmp"): ("auto(void*, void*, int32_t) -> int32_t",
+                         "The length is a size_t. Without effect so far: ProxyLibraryBuilder gives memcmp a call of its own, "
+                         "Arm64LibcMemcmp or a direct one, and does not use this signature."),
+}
 PRELUDE = """
 #include <cstddef>
 #include <cstdint>
@@ -200,19 +207,25 @@ def platform_verdict(api, symbol, signature):
     return "same" if same else "differs"
 
 
-def judge(lib, rows, found, platform):
+def judge(lib, rows, found, platform, known=KNOWN):
     """What each comparison said about each function, and what is wrong with this library's table.
 
     found: verdicts() of the NDK headers. platform: function and signature -> platform_verdict()."""
     results, wrong = {}, []
     for symbol, signature in rows.items():
         header = found[symbol]
+        if header == "differs" and known.get((lib, symbol), ("",))[0] == signature:
+            header = "known difference"
         # Only where the headers say nothing. The tables come from this file, so agreeing is no second opinion.
         data = platform(symbol, signature) if header in {"not declared", "cannot compare"} else "-"
         results[symbol] = header, data
         if "differs" in (header, data):
             wrong.append(f"{lib}: {symbol}: {signature} differs from "
                          f"{'the NDK header' if header == 'differs' else 'api_arm64.json'}")
+    for library, symbol in known:
+        if library == lib and results.get(symbol, ("",))[0] != "known difference":
+            wrong.append(f"{lib}: {symbol}: no longer the known difference: {rows.get(symbol, 'no such row')}, "
+                         f"{results.get(symbol, ('not in the table',))[0]}")
     return results, wrong
 
 
