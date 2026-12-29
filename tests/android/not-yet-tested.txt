@@ -1,5 +1,4 @@
 app:ndk-tests-apk
-forward:libEGL:eglGetProcAddress
 forward:libGLESv2:glDebugMessageCallback
 forward:libGLESv2:glDebugMessageCallbackKHR
 forward:libGLESv2:glGetPointervKHR
@@ -311,12 +310,10 @@ forward:libvulkan:vkGetDeviceImageMemoryRequirements
 forward:libvulkan:vkGetDeviceImageSparseMemoryRequirements
 forward:libvulkan:vkGetDeviceImageSubresourceLayout
 forward:libvulkan:vkGetDeviceMemoryOpaqueCaptureAddress
-forward:libvulkan:vkGetDeviceProcAddr
 forward:libvulkan:vkGetDeviceQueue2
 forward:libvulkan:vkGetImageMemoryRequirements2
 forward:libvulkan:vkGetImageSparseMemoryRequirements2
 forward:libvulkan:vkGetImageSubresourceLayout2
-forward:libvulkan:vkGetInstanceProcAddr
 forward:libvulkan:vkGetMemoryAndroidHardwareBufferANDROID
 forward:libvulkan:vkGetPhysicalDeviceExternalBufferProperties
 forward:libvulkan:vkGetPhysicalDeviceExternalFenceProperties
@@ -1206,7 +1203,6 @@ proc:egl:glBindRenderbufferOES
 proc:egl:glBindSampler
 proc:egl:glBindSamplers
 proc:egl:glBindTexGenParameterEXT
-proc:egl:glBindTexture
 proc:egl:glBindTextureEXT
 proc:egl:glBindTextureUnit
 proc:egl:glBindTextureUnitParameterEXT
@@ -1309,7 +1305,6 @@ proc:egl:glClearBufferfi
 proc:egl:glClearBufferfv
 proc:egl:glClearBufferiv
 proc:egl:glClearBufferuiv
-proc:egl:glClearColor
 proc:egl:glClearColorIiEXT
 proc:egl:glClearColorIuiEXT
 proc:egl:glClearColorx
@@ -2043,7 +2038,6 @@ proc:egl:glGetDoublei_vEXT
 proc:egl:glGetDoublev
 proc:egl:glGetDriverControlStringQCOM
 proc:egl:glGetDriverControlsQCOM
-proc:egl:glGetError
 proc:egl:glGetFenceivNV
 proc:egl:glGetFinalCombinerInputParameterfvNV
 proc:egl:glGetFinalCombinerInputParameterivNV
@@ -2105,7 +2099,6 @@ proc:egl:glGetIntegeri_vEXT
 proc:egl:glGetIntegeri_vRobustANGLE
 proc:egl:glGetIntegerui64i_vNV
 proc:egl:glGetIntegerui64vNV
-proc:egl:glGetIntegerv
 proc:egl:glGetIntegervRobustANGLE
 proc:egl:glGetInternalformatSampleivNV
 proc:egl:glGetInternalformati64v
@@ -3416,7 +3409,6 @@ proc:egl:glReplacementCodeuiVertex3fvSUN
 proc:egl:glReplacementCodeuivSUN
 proc:egl:glReplacementCodeusSUN
 proc:egl:glReplacementCodeusvSUN
-proc:egl:glRequestExtensionANGLE
 proc:egl:glRequestResidentProgramsNV
 proc:egl:glResetHistogram
 proc:egl:glResetHistogramEXT
@@ -4467,7 +4459,6 @@ proc:vulkan:vkCmdBeginVideoCodingKHR
 proc:vulkan:vkCmdBindDescriptorBufferEmbeddedSamplers2EXT
 proc:vulkan:vkCmdBindDescriptorBufferEmbeddedSamplersEXT
 proc:vulkan:vkCmdBindDescriptorBuffersEXT
-proc:vulkan:vkCmdBindDescriptorSets
 proc:vulkan:vkCmdBindDescriptorSets2
 proc:vulkan:vkCmdBindDescriptorSets2KHR
 proc:vulkan:vkCmdBindIndexBuffer
@@ -4538,7 +4529,6 @@ proc:vulkan:vkCmdDispatchGraphIndirectAMDX
 proc:vulkan:vkCmdDispatchGraphIndirectCountAMDX
 proc:vulkan:vkCmdDispatchIndirect
 proc:vulkan:vkCmdDispatchTileQCOM
-proc:vulkan:vkCmdDraw
 proc:vulkan:vkCmdDrawClusterHUAWEI
 proc:vulkan:vkCmdDrawClusterIndirectHUAWEI
 proc:vulkan:vkCmdDrawIndexed
@@ -4583,9 +4573,6 @@ proc:vulkan:vkCmdNextSubpass
 proc:vulkan:vkCmdNextSubpass2
 proc:vulkan:vkCmdNextSubpass2KHR
 proc:vulkan:vkCmdOpticalFlowExecuteNV
-proc:vulkan:vkCmdPipelineBarrier
-proc:vulkan:vkCmdPipelineBarrier2
-proc:vulkan:vkCmdPipelineBarrier2KHR
 proc:vulkan:vkCmdPreprocessGeneratedCommandsNV
 proc:vulkan:vkCmdPushConstants
 proc:vulkan:vkCmdPushConstants2
@@ -4869,14 +4856,12 @@ proc:vulkan:vkDestroyTensorViewARM
 proc:vulkan:vkDestroyValidationCacheEXT
 proc:vulkan:vkDestroyVideoSessionKHR
 proc:vulkan:vkDestroyVideoSessionParametersKHR
-proc:vulkan:vkDeviceWaitIdle
 proc:vulkan:vkDisplayPowerControlEXT
 proc:vulkan:vkEndCommandBuffer
 proc:vulkan:vkEnumerateDeviceExtensionProperties
 proc:vulkan:vkEnumerateDeviceLayerProperties
 proc:vulkan:vkEnumerateInstanceExtensionProperties
 proc:vulkan:vkEnumerateInstanceLayerProperties
-proc:vulkan:vkEnumerateInstanceVersion
 proc:vulkan:vkEnumeratePhysicalDeviceGroups
 proc:vulkan:vkEnumeratePhysicalDeviceGroupsKHR
 proc:vulkan:vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR
@@ -5133,9 +5118,6 @@ proc:vulkan:vkQueueNotifyOutOfBandNV
 proc:vulkan:vkQueuePresentKHR
 proc:vulkan:vkQueueSetPerformanceConfigurationINTEL
 proc:vulkan:vkQueueSignalReleaseImageANDROID
-proc:vulkan:vkQueueSubmit
-proc:vulkan:vkQueueSubmit2
-proc:vulkan:vkQueueSubmit2KHR
 proc:vulkan:vkQueueWaitIdle
 proc:vulkan:vkRegisterDeviceEventEXT
 proc:vulkan:vkRegisterDisplayEventEXT
@@ -5150,7 +5132,6 @@ proc:vulkan:vkResetCommandBuffer
 proc:vulkan:vkResetCommandPool
 proc:vulkan:vkResetDescriptorPool
 proc:vulkan:vkResetEvent
-proc:vulkan:vkResetFences
 proc:vulkan:vkResetQueryPool
 proc:vulkan:vkResetQueryPoolEXT
 proc:vulkan:vkSetBufferCollectionBufferConstraintsFUCHSIA
@@ -5178,9 +5159,7 @@ proc:vulkan:vkUnmapMemory2
 proc:vulkan:vkUnmapMemory2KHR
 proc:vulkan:vkUpdateDescriptorSetWithTemplate
 proc:vulkan:vkUpdateDescriptorSetWithTemplateKHR
-proc:vulkan:vkUpdateDescriptorSets
 proc:vulkan:vkUpdateVideoSessionParametersKHR
-proc:vulkan:vkWaitForFences
 proc:vulkan:vkWaitForPresent2KHR
 proc:vulkan:vkWaitForPresentKHR
 proc:vulkan:vkWaitSemaphores

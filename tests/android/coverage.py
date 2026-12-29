@@ -386,8 +386,10 @@ def measured_counts(done):
     # Split them out of the base "other" bucket, preserving its other categories.
     result = base_measured_counts(done)
     from custom_forwarding import callback_keys, window_keys
+    from dynamic_forwarding import selected as dynamic_selected
     for category, keys in (("custom-callback", callback_keys()),
-                           ("custom-window-lock", window_keys())):
+                           ("custom-window-lock", window_keys()),
+                           ("dynamic-procedure", dynamic_selected())):
         count = len(done & keys)
         if count:
             result[category] = count
@@ -409,15 +411,17 @@ def collect_receipts(directory, image, declared, corrupt):
     mock_keys = mock_selected() & declared
     from custom_forwarding import receipts as custom_receipts, selected as custom_selected
     custom_keys = custom_selected() & declared
-    if mock_keys & custom_keys:
-        raise ValueError("Overlapping scalar and custom mock entries")
+    from dynamic_forwarding import receipts as dynamic_receipts, selected as dynamic_selected
+    dynamic_keys = dynamic_selected() & declared
+    if mock_keys & custom_keys or dynamic_keys & (mock_keys | custom_keys):
+        raise ValueError("Overlapping scalar, custom or dynamic mock entries")
     from upstream import check as upstream_check, resolve as resolve_check
     upstream_groups = {suite: {key for key in declared
                                if key == aggregate or key.startswith(f"upstream-case:{suite}:")}
                        for suite, aggregate in upstream_check.ENTRIES.items()}
     upstream_keys = set().union(*upstream_groups.values())
     resolve_keys = resolve_check.selected() & declared
-    assignments = {"boot": boot_keys, "app": declared - boot_keys - mock_keys - custom_keys - upstream_keys - resolve_keys}
+    assignments = {"boot": boot_keys, "app": declared - boot_keys - mock_keys - custom_keys - dynamic_keys - upstream_keys - resolve_keys}
     if resolve_keys:
         assignments["upstream-resolve"] = resolve_keys
     assignments.update({f"upstream-{suite}": keys for suite, keys in upstream_groups.items() if keys})
@@ -529,6 +533,20 @@ def collect_receipts(directory, image, declared, corrupt):
                 errors.append(f"Missing custom receipt: {key}")
         except (ValueError, KeyError, OSError) as exc:
             errors.append(f"Missing/invalid custom forwarding results: {exc}")
+    if dynamic_keys:
+        try:
+            for row in dynamic_receipts(directory / "android-mock-forwarding/dynamic"):
+                key = row["entry"]
+                if key not in dynamic_keys or key in results:
+                    errors.append(f"Duplicate/unassigned ordinary graphics result: {key}")
+                    continue
+                if key == corrupt:
+                    row["actual"] = {"deliberately_corrupted": True}
+                results[key] = row
+            for key in sorted(dynamic_keys - results.keys()):
+                errors.append(f"Missing ordinary graphics receipt: {key}")
+        except (ValueError, KeyError, OSError) as exc:
+            errors.append(f"Missing/invalid ordinary graphics results: {exc}")
     if "boot" in sdk:
         for shard, identity in sdk.items():
             for field in ("image", "image_revision", "emulator_revision"):

@@ -1070,6 +1070,58 @@ class CoveragePolicy(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Missing reachable window override"):
                 window_source(api, bt, {"libandroid": {"ANativeWindow_lock"}})
 
+    def test_normal_dynamic_graphics_receipts_are_independent(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from dynamic_forwarding import cases, parse_case, selected, WORDS, source_prefix, add_test_sources
+        plan = cases()
+        self.assertEqual(len(plan), 21)
+        self.assertEqual(sum(r["vectors"] for r in plan.values()), 42)
+        done = set(plan)
+        self.assertEqual(measured_counts(done)["dynamic-procedure"], len(done))
+        self.assertEqual(measured_counts(done)["other"], 0)
+        checked = set((Path(__file__).parent / "checked.txt").read_text().splitlines())
+        pending = set((Path(__file__).parent / "not-yet-tested.txt").read_text().splitlines())
+        self.assertTrue(selected() <= checked)
+        self.assertFalse(selected() & pending)
+        for key, spec in plan.items():
+            first = "3,1,2,3," + "0," * (WORDS - 4)
+            second = "3,a,b,c," + "0," * (WORDS - 4)
+            bad = "3,a,b,d," + "0," * (WORDS - 4)
+            raw = (f"C_DYNAMIC\t{key}\t0\t{first}\t{first}\n"
+                   f"C_DYNAMIC\t{key}\t1\t{second}\t{bad}\n"
+                   f"[       OK ] {spec['suite']}.{spec['test']} (0 ms)\n")
+            expected, actual = parse_case(raw, key)
+            self.assertNotEqual(expected, actual)
+            self.assertEqual(expected[-1][3], 12)
+            self.assertEqual(actual[-1][3], 13)
+            for malformed in (raw.replace(first, "2,1,2,3," + "0," * (WORDS - 4)),
+                              raw.replace(second, "4,a,b,c,"),
+                              raw.replace("\t1\t", "\t0\t"),
+                              raw.replace("[       OK ]", "[  FAILED  ]")):
+                with self.assertRaises(ValueError):
+                    parse_case(malformed, key)
+
+        source = ('namespace berberis {\nvoid ordinary() {}\n'
+                  '#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM) && defined(__i386__)\n'
+                  'extern "C" void InitProxyLibrary() {}\n#endif\n}')
+        out = source_prefix(source, "}")
+        self.assertEqual(out, "namespace berberis {\nvoid ordinary() {}\n}\n")
+        with self.assertRaises(ValueError):
+            source_prefix(source.replace("InitProxyLibrary", "Different"), "}")
+        module = ('cc_test_library {\n    name: "libberberis_digitalis_extra_proxy_arm64_unit_tests",\n'
+                  '    header_libs: [\n        "berberis_test_utils_headers",\n    ],\n'
+                  '    srcs: [\n        "digitalis_ci_custom_window_test.cc",\n    ],\n}\n')
+        other = module.replace("libberberis_digitalis_extra_proxy_arm64_unit_tests", "other_module")
+        changed = add_test_sources(other + module + other)
+        self.assertTrue(changed.startswith(other))
+        self.assertTrue(changed.endswith(other))
+        self.assertEqual(changed.count('"digitalis_ci_dynamic_vulkan_test.cc"'), 1)
+        self.assertEqual(changed.count('"digitalis_ci_dynamic_egl_test.cc"'), 1)
+        self.assertEqual(changed.count('"libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"'), 1)
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
+        self.assertIn("artifacts/dynamic-manifest.json results/dynamic", workflow)
+        self.assertIn("mock:builder custom-activity proc; do", workflow)
+
     def test_custom_receipts_exact_vector_count_and_separate_methods(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from custom_forwarding import cases, parse_case, callback_keys, window_keys

@@ -382,3 +382,40 @@ hosted CI verifies every raw value and the existing coverage/negative
 controls. Dynamic proc-address, specialized array paths, other handwritten
 callbacks/aggregates and actual graphics operations are deliberately not
 part of this batch.
+
+## Batch 8 follow-up: ordinary dynamic graphics procedures (draft)
+
+The ordinary dynamic route is measured separately from ordinary exported
+forward and direct-emitter cases. This fixture uses the actual prepared
+upstream EGL primary wrapper and actual Digitalis ANGLE chain, plus the
+actual prepared Vulkan primary lookup wrappers and the generated ARM64
+procedure table. Only the test-only source copy excludes the shipping
+export registration; the original lookup and marshalling bodies, typed
+registrations and selected generated functions are retained.
+
+The 21 already-inventoried names (42 vectors) include three outer
+procedure queries and 18 returned ordinary procedures. The local fake
+lookup records the complete query name and applicable handle, exact
+count, returned function identity, actual registered wrapper invocation
+and return PC. The fake function records all input values and applicable
+outputs/results. EGL includes normal integer and float calls and an
+actual ANGLE extra table entry. Vulkan includes handle and offset arrays,
+ordinary submit/submit2, barrier/barrier2 and descriptor write/copy
+arrays, including core/KHR names. Public LP64 input sizes and field
+offsets are independently compared with the guest layout, with valid
+owned handles and typed objects only. Small valid arrays and five-element
+ordinary arrays must agree with the exact field/element values; the
+selected borrow-path cases also compare the expected reuse observation.
+The three small descriptor payload kinds are image, buffer and texel.
+No external graphics driver or actual graphics operation is invoked.
+
+The isolated host compile includes the real generated Vulkan definitions;
+full hosted CI must establish compilation, shipping hash equality and
+every raw result before any coverage credit. Every case emits an exact
+separate receipt including actual length, two required vectors, success
+identity and independent expected/actual values. Results are classified
+as `dynamic-procedure`; the earlier scalar and handwritten test groups
+and all-key negative comparisons remain mandatory. Required=17,696,
+declared checked=7,352, pending=10,344; these are registry counts only.
+Other procedure names, handwritten callbacks, structures and variadics
+remain pending, with their own subsequent batches.

@@ -67,6 +67,10 @@ runs:
       if: inputs.android-mocks-only == 'true'
       shell: bash
       run: python3 -I -B tests/android/mock/custom_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-custom-manifest.json"
+    - name: Generate the ordinary dynamic graphics host fixture in the test-only tree
+      if: inputs.android-mocks-only == 'true'
+      shell: bash
+      run: python3 -I -B tests/android/mock/dynamic_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-dynamic-manifest.json"
     - name: Add the Linux test-runner target to the same Soong invocation
       if: inputs.host-runner == 'true'
       shell: bash
