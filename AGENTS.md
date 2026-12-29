@@ -17,6 +17,16 @@
 
 直接改 `src/` 对应项目，保留原文件的许可声明。换上游版本时，把新旧上游提交的差异套进这棵树，解冲突并更新钉子，见[操作步骤](README.md#改源码和更新上游)。成品的哈希由 CI 生成，不提交到仓库；只搬源码时，改动前后两次运行的 `built-SHA256SUMS` 应当一样。增删成品文件时，同步改 `component-files.txt`。
 
+## 修错和优化性能
+
+- 已知的转译错和进度都在 ModAVD/ModAVD#1018。修好一类，就在同一个 PR 里按实测结果，把 `tests/` 下已知错名单里对应的条目删掉；不改期望值，不放宽比较。
+- **已知错只许变短，不许变长。** 优化或修复让任何一份名单多出一条，就不能合。只有一种例外：新加的测试测出了原来就有的错，可以按实测精确登记，并补进 ModAVD/ModAVD#1018。
+- 下面四条都满足，才继续优化性能；哪一块先达标，就先放开哪一块：
+  1. main 的整套测试全绿。
+  2. 默认设置（FPCR=0）下，客体 HWCAP 声明支持的指令在 `lite-translate-or-interpret` 和 `two-gear` 里没有算错的数；启动、信号和常用系统调用没有已知会出事的错。
+  3. 优化最容易弄坏的地方都有测试：内存序、应用改写自己的代码、随时到来的信号、JNI。
+  4. 有一份性能基线：`bench/` 的负载，加上真实游戏的冷启动时间。每个性能 PR 都附上和它的对比。
+- 这些不挡优化，可以边优化边修：没有声明支持的指令（FP16、FCMA、BF16、SME 等），只差 FPSR / NZCV 或 NaN 表示，非默认舍入模式下的误差，还没测的 Android 接口。
 ## 交之前自己测
 
 - 不用编译就能跑：`python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v`，它会查钉子、整树替换和组件哈希。Windows 上把 `python3` 换成 `python`。改了 `bench/workloads/android.py` 再跑 `python3 -B -I bench/workloads/test_android.py`。
