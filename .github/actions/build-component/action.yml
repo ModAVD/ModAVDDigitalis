@@ -41,7 +41,7 @@ runs:
         "$RUNNER_TEMP/packaging/scripts/free-runner-disk.sh" modavd-digitalis
         sudo apt-get update -qq
         sudo apt-get install -y -qq --no-install-recommends binutils e2fsprogs erofs-utils jq
-    # Only the measured upstream pin is cacheable in this experiment. A new
+    # Only the measured upstream pin is cacheable. A new
     # packaging/Android pin uses the original download path until remeasured.
     - name: Restore verified fixed Clang input
       id: clang-cache

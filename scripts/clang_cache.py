@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Temporary CI cache experiment for one measured, pinned Clang input."""
+"""Verified CI cache for a pinned Clang input."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -43,7 +43,16 @@ def fetch_with_cache(packaging, top, android, translator):
         if (project["commit"] != COMMIT
                 or lock.resolve_sparse(project, clang_versions, rust_versions) != SPARSE):
             raise SystemExit("Clang cache does not match the actual upstream inputs")
-        verify(tree_top / PROJECT)
+        tree = tree_top / PROJECT
+        try:
+            verify(tree)
+        except (SystemExit, OSError, subprocess.CalledProcessError):
+            print("::warning::Clang cache validation failed; fetching pinned upstream instead.",
+                  flush=True)
+            if tree.is_symlink() or (tree.exists() and not tree.is_dir()):
+                tree.unlink()
+            original(tree_top, project, clang_versions, rust_versions)
+            verify(tree)
 
     fetch_source.fetch_project = fetch_project
     fetch_source.main(["--android", android, "--top", str(top), "--jobs", "8",
