@@ -27,7 +27,10 @@ The native answers of both were compared for every scheduled test. They differ i
   references, on 0xd49 only QEMU is. The guest has to pass the same status check either way.
 
 Everything else has the same values, or SIGILL on both. CHKFEAT, PACM, WFI and the read of
-CNTPCT_EL0 have no 0xd84 run yet, and the read of TPIDRRO_EL0 has no run at all.
+CNTPCT_EL0 have no 0xd84 run yet, and the read of TPIDRRO_EL0 has no run at all. The
+older reports of `sys-traps` and `sys-isolated` do not name their machine, but all 73 and
+53 of them agree. The program references do not name it either: 114 of 115 passed every check, and
+one lost a race between two threads in a futex test that has been corrected since.
 
 A test must not depend on the machine that a run happens to get:
 
