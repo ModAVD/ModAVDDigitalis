@@ -1163,7 +1163,7 @@ class CoveragePolicy(unittest.TestCase):
         def message(owner, reason):
             return f"/tmp/t.cc:{lines[owner]}:15: error: {reason}\n"
         differs = "static assertion failed due to requirement 'a != b': DIFFERS"
-        controls = "".join(message(i, differs) for i, (_, agrees) in enumerate(check.CONTROLS) if not agrees)
+        controls = "".join(message(i, differs) for i, (_, _, agrees) in enumerate(check.CONTROLS) if not agrees)
         def verdicts(more=""):
             return check.verdicts(controls + more, "t.cc", owners)
         self.assertEqual(verdicts(), {"f": "same", "g": "same"})
@@ -1171,7 +1171,9 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(verdicts(message("f", "no member named 'f' in the global namespace")),
                          {"f": "not declared", "g": "same"})
         self.assertEqual(verdicts("/ndk/usr/include/x.h:3:1: error: unknown type name 'y'\n"), {"f": "same", "g": "same"})
-        for broken in ("", controls + message(0, differs), controls + "/tmp/t.cc:2:10: fatal error: 'a.h' file not found\n"):
+        right = [i for i, (_, _, agrees) in enumerate(check.CONTROLS) if agrees]
+        self.assertEqual({check.CONTROLS[i][0] for i in right}, {"signature_check_control", "signature_check_enum_control"})
+        for broken in ("", *(controls + message(i, differs) for i in right), controls + "/tmp/t.cc:2:10: fatal error: 'a.h' file not found\n"):
             with self.assertRaises(ValueError):
                 check.verdicts(broken, "t.cc", owners)
         # The fallback, on the real files: nothing differs, and a changed row does.

@@ -8,7 +8,8 @@ the compiler's own message for that line says whether the two agree. A function 
 declare is compared with the platform's api_arm64.json instead. The tables were generated from that file,
 so this second comparison finds an edited line but not a mistake in the source: it is not independent.
 
-What counts is what decides registers: pointer, float, and integer width and signedness.
+What counts is what decides registers: pointer, float, and integer width and signedness. Of an enum only the
+width counts: the platform data that the tables come from calls every enum unsigned, also one with negative values.
 """
 import argparse
 import json
@@ -47,14 +48,17 @@ constexpr int Class() {
   using U = std::remove_cv_t<T>;
   if constexpr (std::is_void_v<U>) return 1;
   else if constexpr (std::is_pointer_v<U> || std::is_reference_v<U>) return 2;
-  else if constexpr (std::is_enum_v<U>) return Class<std::underlying_type_t<U>>();
+  else if constexpr (std::is_enum_v<U>) return 400 + sizeof(U);
   else if constexpr (std::is_same_v<U, char>) return 3;
   else if constexpr (std::is_floating_point_v<U>) return 100 + sizeof(U);
   else if constexpr (std::is_integral_v<U>) return (std::is_signed_v<U> ? 200 : 300) + sizeof(U);
   else return 0;
 }
-// Plain char is signed on one side of the bridge and unsigned on the other.
-constexpr bool Equal(int header, int table) { return header == table || (header == 3 && table % 100 == 1 && table > 200); }
+// Plain char is signed on one side of the bridge and unsigned on the other. An enum is an integer of its width.
+constexpr bool Equal(int header, int table) {
+  return header == table || (header == 3 && table % 100 == 1 && table > 200) ||
+         (header > 400 && (table == header - 200 || table == header - 100));
+}
 template <typename Declared, typename Table>
 struct Comparison { static constexpr int Get() { return kOther; } };
 template <typename R, typename... A, typename Q, typename... B>
@@ -72,13 +76,19 @@ template <typename R, typename... A, typename Table>
 struct Comparison<R (*)(A...) noexcept, Table> : Comparison<R (*)(A...), Table> {};
 }  // namespace signature_check
 extern "C" int signature_check_control(void*, int, float);
+enum signature_check_enum { signature_check_negative = -1 };
+extern "C" signature_check_enum signature_check_enum_control(signature_check_enum);
 """
-# (signature, whether it agrees with signature_check_control). In every file, so that a header that stops
-# the compiler early cannot make the remaining lines look right.
-CONTROLS = (("auto(void*, int32_t, float) -> int32_t", True), ("auto(void*, int64_t, float) -> int32_t", False),
-            ("auto(void*, int32_t) -> int32_t", False), ("auto(int64_t, int32_t, float) -> int32_t", False),
-            ("auto(void*, int32_t, int32_t) -> int32_t", False), ("auto(void*, int32_t, float) -> uint32_t", False),
-            ("auto(void*, int32_t, float) -> void", False))
+# (function above, signature, whether they agree). In every file, so that a header that stops the compiler
+# early cannot make the remaining lines look right.
+CONTROLS = (*(("signature_check_control", signature, agrees) for signature, agrees in (
+                ("auto(void*, int32_t, float) -> int32_t", True), ("auto(void*, int64_t, float) -> int32_t", False),
+                ("auto(void*, int32_t) -> int32_t", False), ("auto(int64_t, int32_t, float) -> int32_t", False),
+                ("auto(void*, int32_t, int32_t) -> int32_t", False), ("auto(void*, int32_t, float) -> uint32_t", False),
+                ("auto(void*, int32_t, float) -> void", False))),
+            *(("signature_check_enum_control", signature, agrees) for signature, agrees in (
+                ("auto(uint32_t) -> uint32_t", True), ("auto(int32_t) -> int32_t", True),
+                ("auto(uint64_t) -> uint32_t", False), ("auto(float) -> uint32_t", False))))
 
 
 def table_rows(text):
@@ -104,7 +114,7 @@ def source(headers, defines, rows):
     text = "".join(f"#define {name} 1\n" for name in defines)
     text += "".join(f"#include <{name}>\n" for name in headers) + PRELUDE
     owners = {}
-    for owner, name, signature in [*((i, "signature_check_control", s) for i, (s, _) in enumerate(CONTROLS)),
+    for owner, name, signature in [*((i, name, s) for i, (name, s, _) in enumerate(CONTROLS)),
                                    *((symbol, symbol, s) for symbol, s in rows.items())]:
         owners[text.count("\n") + 1] = owner
         text += line(name, signature)
@@ -124,9 +134,9 @@ def verdicts(diagnostics, filename, owners):
             result[owner] = "differs"
         elif result[owner] != "differs":
             result[owner] = "not declared"
-    for index, (signature, agrees) in enumerate(CONTROLS):
+    for index, (name, signature, agrees) in enumerate(CONTROLS):
         if result.pop(index) != ("same" if agrees else "differs"):
-            raise ValueError(f"The comparison does not work here: control {signature}")
+            raise ValueError(f"The comparison does not work here: {name} {signature}")
     return result
 
 
