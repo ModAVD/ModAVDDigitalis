@@ -538,17 +538,30 @@ def fp_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row,o
     row["severity"]=severity_report.as_dict()
     if "double_fixed_start" in entry:
         row["double_rounding_fixed_count"]=limit-entry["double_fixed_start"]
+    refinement=entry.get("double_refinement_fixed_start")
+    if refinement is not None:
+        if not entry["double_fixed_start"]<=refinement<=limit:
+            raise ValueError(f"{key}: invalid refinement fixed-input boundary")
+        row["double_refinement_fixed_start"]=refinement
+        row["double_refinement_fixed_count"]=limit-refinement
     # The independent oracle remains the only value verdict. In addition,
     # count exact matches to distinguishable mathematical hypotheses.
     hypotheses=rounding_twice.diagnose(entry,expected,actual,oracle.LAYOUT,source)
     if hypotheses:
         counts={}
         examples=[]
+        refinement_counts={}
+        refinement_examples=[]
         for receipt in hypotheses:
             name=receipt["alternative"]+"|"+receipt["result"]
             counts[name]=counts.get(name,0)+1
             if receipt["result"]!="direct": examples.append(receipt)
+            if refinement is not None and receipt["case"]>=refinement:
+                refinement_counts[name]=refinement_counts.get(name,0)+1
+                if receipt["result"]!="direct": refinement_examples.append(receipt)
         row["double_rounding_hypotheses"]={"counts":counts,"non_direct":examples}
+        if refinement is not None:
+            row["double_refinement_hypotheses"]={"counts":refinement_counts,"non_direct":refinement_examples}
     extra=[w for w in wrong if w["case"]>=limit]
     wrong=[w for w in wrong if w["case"]<limit]
     verdict=frozen.observe(key,wrong,paths)
@@ -573,13 +586,23 @@ def fp_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row,o
                 raise ValueError(f"{key}: {name} fixed-input boundary missing")
             end=next((entry[later] for later in boundaries[i+1:] if later in entry),limit)
             frozen.confirm_transition(key,wrong,entry[name],table,end=end)
+            if name=="double_fixed_start" and refinement is not None:
+                # The previous reviewed table may describe just the already
+                # registered A8 prefix. Independently audit that exact prefix
+                # while the additional witnesses are still unregistered.
+                # The full-stage audit above and exact observe() remain in
+                # force; after a combined table records later indices, it
+                # is audited across the whole A8 stage.
+                prior_added=table[key][0]
+                if all(case<refinement for case in prior_added):
+                    frozen.confirm_transition(key,wrong,entry[name],table,end=refinement)
     except ValueError as exc:
         row["status"]="failed"; row["error"]=str(exc); row["source"]=source
         if previous_cases: row["fp_registry_reference"]["exact"]=False
         print(f"{key}: {exc}",file=sys.stderr)
         return accepted  # preserve other independent results
     if verdict in ("failed","unexpected-pass"):
-        row["baseline_changes_start"]=entry.get("double_fixed_start",limit)
+        row["baseline_changes_start"]=entry.get("double_refinement_fixed_start",entry.get("double_fixed_start",limit))
         row["baseline_changes"]=frozen.changes(key,wrong,paths,row["baseline_changes_start"])
     reviewed=frozen.reviewed_fields(key)
     novel=[w for w in extra if not {d["field"] for d in w["diffs"]} <= reviewed]
@@ -819,7 +842,7 @@ def main():
                     continue
                 blobs=oracle.entry_seeds(entry,meta,chunk)
                 row["case_count"]=len(blobs)
-                for boundary in ("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start", "double_fixed_start"):
+                for boundary in ("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start", "double_fixed_start", "double_refinement_fixed_start"):
                     if boundary in entry:
                         row[boundary]=entry[boundary]
                 if worker is None:

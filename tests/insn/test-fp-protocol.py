@@ -462,3 +462,153 @@ assert not twice.diagnose(e,expected,actual,oracle.LAYOUT,"qemu")
 expected[off:off+width//8]=(direct^1).to_bytes(width//8,"little")
 assert twice.diagnose(e,expected,actual,oracle.LAYOUT,"native+qemu")[0]["result"]=="reference-other"
 print("Exact integer ties, finite FP16 neighbours, distinct staged/fused hypotheses, per-lane preservation and scalar weekly FPCR controls validated.")
+
+
+# Second-round A8: exact finite candidates, not an expectation generator.
+# These independent literal examples distinguish a rounded FP32 *fused
+# result* from a rounded half product. Test all target parity/side/sign
+# groups, not merely one successful formula.
+for op,b,direct,staged in (("frecps",0x0fd9,0x3fff,0x4000),
+                           ("frsqrts",0x13d9,0x3dff,0x3e00)):
+    palette=twice.step_refinement(op,16)
+    supplied=next(p for p in palette if p.values==(0x3c14,b))
+    assert ("via-FP32",direct,staged) in twice.hypotheses(supplied)
+    via={p.kind for p in palette if any(h[0]=="via-FP32" for h in twice.hypotheses(p))}
+    assert {"step-same-odd-side--1","step-same-even-side-+1",
+            "step-opposite-even-side-+1","step-opposite-odd-side--1"}<=via
+    for relation in ("same","opposite"):
+        for parity in ("even","odd"):
+            for side in (-1,1):
+                kind=f"step-{relation}-{parity}-side-{side:+d}"
+                examples=[p for p in palette if p.kind==kind]
+                assert examples, (op,kind)
+                for example in examples:
+                    assert any(q.values==tuple(v^0x8000 for v in example.values) for q in examples)
+    assert any(h[0]=="rounded-product" for p in twice.fused_palette(op,16)+palette
+               for h in twice.hypotheses(p))
+    assert any(h[0]=="via-FP64" for p in twice.step_refinement(op,32)
+               for h in twice.hypotheses(p))
+
+# Around both overflow and subnormal midpoints: exact source range and
+# fixed-point scaling determine when a physical integer neighbour exists.
+mask=(1<<32)-1
+overflow={p.values[0] for p in twice.integer_half_refinement(32,True,0)}
+assert {(sign*n)&mask for n in (65519,65520,65521) for sign in (-1,1)}<=overflow
+assert {p.values[0] for p in twice.integer_half_refinement(16,False,0)}=={65519,65520,65521}
+assert not twice.integer_half_refinement(16,True,0)
+for n,want in ((65519,0x7bff),(65520,0x7c00),(65521,0x7c00)):
+    assert twice.encode(Fraction(n),twice.FORMATS[16])==want
+    assert twice.encode(Fraction(-n),twice.FORMATS[16])==(want|0x8000)
+subnormals={p.values[0] for p in twice.integer_half_refinement(32,True,32)}
+for lower in (0,1,1022,1023):
+    center=(2*lower+1)*128
+    assert {(sign*(center+delta))&mask for delta in (-1,0,1) for sign in (-1,1)}<=subnormals
+    assert twice.encode(Fraction(center,1<<32),twice.FORMATS[16])==lower+(lower&1)
+assert not twice.integer_half_refinement(16,False,16)  # neither requested boundary is expressible
+
+# Every sign/parity combination has an ordinary distinguishable fused
+# candidate at H=>FP32 and S=>FP64. The old cancellation / rounded-product
+# candidates remain separate; the complex operation resolves signs per lane.
+for width in (16,32):
+    name=f"via-FP{2*width}"
+    for op in ("fmla","fmls","fmadd","fmsub","fnmadd","fnmsub","fcmla"):
+        palette=twice.fused_refinement(op,width)
+        assert len(palette)==8
+        for parity in (0,1):
+            # increment 1 yields odd-lower, increment 3 even-lower.
+            span=palette[4*(1-parity):4*(1-parity)+4]
+            for sign in (1,-1):
+                rows=span[0:2] if sign==1 else span[2:4]
+                if op=="fcmla":
+                    rows=[twice.fused_refined_hypothesis(p.values,width,1,1) for p in rows]
+                assert any(h[0]==name and bool(h[1]>>(width-1))==(sign<0)
+                           for p in rows for h in twice.hypotheses(p)), (op,width,parity,sign)
+        old=twice.fused_palette(op,width)
+        if op!="fcmla":
+            assert any(h[0]=="rounded-product" for p in old+palette for h in twice.hypotheses(p))
+
+# Actual scalar and vector step forms from the measured corpus, including
+# destination aliases. Every active source/destination lane sees the given
+# pair. The existing 701/528-record fixed prefixes and old diagnostic tuples
+# are unchanged, including the two seeded tail forms. Additional equal-source
+# neighbours are allowed only as genuine physical operand tuples.
+for owner,word,asm,form,old_count,src1,src2,lanes,b in (
+        (fp,"5e423c20","frecps h0, h1, h2","simd-half-binary",701,"V1","V2",1,0x0fd9),
+        (fp,"5ec23c20","frsqrts h0, h1, h2","simd-half-binary",701,"V1","V2",1,0x13d9),
+        (vector,"0e443c60","frecps v0.4h, v3.4h, v4.4h","frecps",528,"V3","V4",4,0x0fd9),
+        (vector,"4e453c65","frecps v5.8h, v3.8h, v5.8h","frecps",528,"V3","V5",8,0x0fd9),
+        (vector,"0ec23c21","frsqrts v1.4h, v1.4h, v2.4h","frsqrts",528,"V1","V2",4,0x13d9),
+        (vector,"4ec43c63","frsqrts v3.8h, v3.8h, v4.8h","frsqrts",528,"V3","V4",8,0x13d9)):
+    for seed,weekly in ((54017,False),(19,False),(19,True)):
+        e={"word":word,"key":word,"asm":asm,"form":form}
+        prior=owner.before_refinement(e,seed,0x600000,weekly,{},oracle.LAYOUT)
+        tail=owner.tail_inputs(seed,weekly)
+        boundary=len(prior)-tail
+        old_witnesses=list(e.get("double_rounding_witnesses",()))
+        old_start=e["double_fixed_start"]
+        assert boundary==old_count,(word,boundary,old_count)
+        observed=owner.seeds(e,seed,0x600000,weekly,{},oracle.LAYOUT)
+        end=len(observed)-tail
+        assert observed[:boundary]==prior[:boundary] and observed[end:]==prior[boundary:]
+        assert e["double_fixed_start"]==old_start and e["double_refinement_fixed_start"]==boundary
+        assert len(observed)<=owner.MAX_INPUTS
+        assert e["double_rounding_witnesses"][:len(old_witnesses)]==old_witnesses
+        case=next(i for i in range(boundary,end) if all(
+            val(observed[i],src1,2,lane)==0x3c14 and val(observed[i],src2,2,lane)==b
+            for lane in range(lanes)))
+        assert all(val(observed[i],"FPCR")==0 for i in range(boundary,end))
+        want,via=(0x3fff,0x4000) if b==0x0fd9 else (0x3dff,0x3e00)
+        assert {w[2] for w in e["double_rounding_witnesses"] if
+                w[0]==case and w[3]==16 and w[5:]==("via-FP32",want,via)}==set(range(lanes))
+
+# Use the actual registered fixed-point integer form and vector half form
+# to verify both new per-lane coverage and the exact older prefix.
+for owner,word,asm,form,source,width,signed,fbits in (
+        (fp,"1ec28020","scvtf h0, w1, #32","fixed-from-int","X1",32,True,32),
+        (vector,"6e79d842","ucvtf v2.8h, v2.8h","ucvtf","V2",16,False,0)):
+    e={"word":word,"key":word,"asm":asm,"form":form}
+    prior=owner.before_refinement(e,54017,0x600000,False,{},oracle.LAYOUT)
+    observed=owner.seeds(e,54017,0x600000,False,{},oracle.LAYOUT)
+    boundary=e["double_refinement_fixed_start"]
+    assert boundary==len(prior) and observed[:boundary]==prior and len(observed)<=owner.MAX_INPUTS
+    palette={p.values[0] for p in twice.integer_half_refinement(width,signed,fbits)}
+    for lane in range(8 if owner==vector else 1):
+        assert palette<={val(blob,source,width//8,lane) for blob in observed[boundary:]}
+
+# Exercise the exact result gate across an existing A8 prefix and one
+# unregistered appended case. Audit old and combined transitions without
+# treating the extra case as an accepted failure or moving old errors.
+with tempfile.TemporaryDirectory() as tmp:
+    folder=Path(tmp); mode="interpret-only"; key="1ee22820"
+    blobs=[record("V1",0x3c00+i) for i in range(3)]
+    def judge_refined(values,registry,refine=None):
+        probe={"key":key,"word":key,"asm":"fadd h0,h1,h2","double_fixed_start":1}
+        if refine is not None: probe["double_refinement_fixed_start"]=refine
+        actual=b"".join(record("V0",value) for value in values)
+        expected=b"".join(record("V0",0x3c00) for _ in values)
+        row={"executed_paths":"I"*len(values),"status":"failed"}
+        check.fp_value_result(expected,actual,blobs[:len(values)],probe,mode,54017,{},None,0,
+                              row,fp,registry,"native+qemu")
+        return row
+    fresh=lambda:Registry("fp-arithmetic",mode,folder)
+    builder=fresh()
+    assert judge_refined((0x3bff,),builder)["status"]=="failed"
+    h0=builder.rows[key][0]
+    assert judge_refined((0x3bff,0x3bff),builder)["status"]=="failed"
+    h1=builder.rows[key][0]
+    builder.write(folder/builder.basename)
+    table=folder/"transition-fp-double-rounding.tsv"
+    table.write_text(f"fp-arithmetic\t{mode}\t{key}\t1\t1\t{h0}\t{h1}\n")
+    fresh_result=judge_refined((0x3bff,0x3bff,0x3bff),fresh(),2)
+    assert fresh_result["status"]=="failed" and fresh_result["baseline_changes"]=={"new-input errors":"2"}
+    assert fresh_result["baseline_changes_start"]==2
+    changed=judge_refined((0x3bfe,0x3bff,0x3bff),fresh(),2)
+    assert changed["status"]=="failed" and changed["baseline_changes"]["changed tier or bytes"]=="0"
+    builder=fresh()
+    judge_refined((0x3bff,0x3bff,0x3bff),builder,2)
+    h2=builder.rows[key][0]
+    builder.write(folder/builder.basename)
+    table.write_text(f"fp-arithmetic\t{mode}\t{key}\t1-2\t2\t{h0}\t{h2}\n")
+    final=judge_refined((0x3bff,0x3bff,0x3bff),fresh(),2)
+    assert final["status"]=="known-failure" and not final.get("baseline_changes")
+print("A8 second-round exact step hypotheses, integer overflow/subnormal, fused signs/parity, per-lane prior prefix and strict combined registry validated.")

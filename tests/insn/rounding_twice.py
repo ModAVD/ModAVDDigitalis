@@ -92,6 +92,7 @@ class Probe:
     direct: int | None = None
     alternate: int | None = None
     alternative: str = ""
+    extra_hypotheses: tuple = ()
 
 
 def operands(entry):
@@ -393,9 +394,199 @@ def probes(entry):
     return (),(),()
 
 
-def append(entry, first, layout, boundary):
+def hypotheses(probe):
+    """The legacy primary hypothesis, followed by any distinct refinements."""
+    primary = ((probe.alternative, probe.direct, probe.alternate),) if probe.alternate is not None else ()
+    return primary + probe.extra_hypotheses
+
+
+def refinement_probe(raw, kind, value, fmt, alternatives):
+    """Record every distinguishable arithmetic candidate, never an oracle."""
+    direct = encode(value, fmt)
+    differences = []
+    for name, result in alternatives:
+        candidate = encode(result, fmt)
+        if candidate != direct:
+            differences.append((name, direct, candidate))
+    if not differences:
+        return Probe(raw, kind)
+    name, direct, other = differences[0]
+    return Probe(raw, kind, direct, other, name, tuple(differences[1:]))
+
+
+@lru_cache(maxsize=None)
+def integer_half_refinement(source, signed, fbits):
+    """Finite/overflow boundary and subnormal integer-scaled midpoints.
+
+    The integer source range, not a rounded floating surrogate, determines
+    whether an exact midpoint is expressible. A source width may preclude it.
+    """
+    lo = -(1 << (source-1)) if signed else 0
+    hi = (1 << (source-(1 if signed else 0)))-1
+    mask = (1 << source)-1
+    fmt = FORMATS[16]
+    out = {}
+    values = [(v << fbits, "half-overflow-integer") for v in (65519,65520,65521)]
+    if fbits >= 25:
+        # Half subnormal spacing is 2^-24, including the first normal
+        # boundary. Midpoint numerator is odd, scaled exactly to an integer.
+        for lower in (0,1,1022,1023):
+            center = (2*lower+1) << (fbits-25)
+            for delta in (-1,0,1):
+                values.append((center+delta, f"half-subnormal-integer-{lower}-{delta:+d}"))
+    for v, label in values:
+        for sign in ((1,-1) if signed else (1,)):
+            n = sign*v
+            if lo <= n <= hi:
+                raw = n & mask
+                out[raw] = alternative_probe((raw,), label, Fraction(n)*pow2(-fbits),
+                                            fmt, [("via-FP32",FORMATS[32]),("via-FP64",FORMATS[64])])
+    return tuple(out.values())
+
+
+def step_value(op, a, b):
+    base, scale = (2,1) if op=="frecps" else (3,2)
+    return (base-a*b)/scale
+
+
+def step_refined_hypotheses(op, raw, width, kind):
+    fmt = FORMATS[width]
+    a,b = (decode(v,fmt) for v in raw)
+    value = step_value(op,a,b)
+    # A wider rounded fused value is not a separately rounded product.
+    alternatives = []
+    if width in (16,32):
+        mid = width*2
+        alternatives.append((f"via-FP{mid}",rounded(value,FORMATS[mid])))
+    try:
+        base,scale = (2,1) if op=="frecps" else (3,2)
+        alternatives.append(("rounded-product",(base-rounded(a*b,fmt))/scale))
+    except ValueError:
+        pass
+    return refinement_probe(raw,kind,value,fmt,alternatives)
+
+
+@lru_cache(maxsize=None)
+def step_refinement(op,width):
+    """Construct exact witnesses above/below the nearest four result ties.
+
+    In H, one product just above a power-of-two target is supplied by the
+    independently specified finite examples. Scaling the second operand by
+    a power of two carries it to the opposite-product-sign boundary exactly.
+    The two other ties need a product just below 3 times a power of two:
+    (1+2u)*(1-2u)*P = P*(1-4u^2). Each factor is an exact source value
+    when P has significand 1.5. Adjacent representable second operands provide
+    both sides of each midpoint. S has the latter construction for FP64.
+    """
+    if width not in (16,32):
+        return ()
+    fmt=FORMATS[width]
+    base,scale=(2,1) if op=="frecps" else (3,2)
+    center=exact(Fraction(base,scale),fmt)
+    u=pow2(-fmt[1])
+    out={}
+    sign_bit=1<<(width-1)
+    first_target=Fraction(base)-scale*(decode(center-1,fmt)+decode(center,fmt))/2
+    for lower in (center-2,center-1,center,center+1):
+        midpoint=(decode(lower,fmt)+decode(lower+1,fmt))/2
+        target=Fraction(base)-scale*midpoint
+        magnitude=abs(target)
+        if width==16 and lower in (center-1,center):
+            a=decode(0x3c14,fmt)
+            b=decode(0x0fd9 if op=="frecps" else 0x13d9,fmt)*magnitude/first_target
+        elif lower in (center-2,center+1):
+            a=1+2*u
+            b=magnitude*(1-2*u)
+        else:
+            # No assertion about a staged match where no special S pair is
+            # constructed; the two exact S candidates above do distinguish.
+            continue
+        a_raw=exact(a,fmt)
+        b_center=exact(b,fmt)
+        for b_abs in (b_center,b_center-1,b_center+1):
+            b_raw=b_abs|(sign_bit if target<0 else 0)
+            for mirror in (0,sign_bit):
+                raw=(a_raw^mirror,b_raw^mirror)
+                actual=step_value(op,*(decode(v,fmt) for v in raw))
+                side=(actual>midpoint)-(actual<midpoint)
+                kind=f"step-{'same' if target>0 else 'opposite'}-{'odd' if lower&1 else 'even'}-side-{side:+d}"
+                out[raw]=step_refined_hypotheses(op,raw,width,kind)
+        if target>0:
+            # When the two physical source registers alias, distinct source
+            # values cannot be installed. Equal-source neighbours are still
+            # ordinary valid probes, with a staged hypothesis only if the
+            # exact square construction actually distinguishes it.
+            middle=square_root_bits(magnitude,fmt)
+            for raw in (middle-1,middle,middle+1):
+                for mirror in (0,sign_bit):
+                    pair=(raw^mirror,raw^mirror)
+                    out.setdefault(pair,step_refined_hypotheses(op,pair,width,"step-equal-source-neighbour"))
+    return tuple(out.values())
+
+
+def fused_refined_hypothesis(raw,width,acc_sign,product_sign):
+    fmt=FORMATS[width]
+    acc,a,b=(decode(v,fmt) for v in raw)
+    value=acc_sign*acc+product_sign*a*b
+    alternatives=[]
+    if width in (16,32):
+        mid=width*2
+        alternatives.append((f"via-FP{mid}",rounded(value,FORMATS[mid])))
+    alternatives.append(("rounded-product",acc_sign*acc+product_sign*rounded(a*b,fmt)))
+    return refinement_probe(raw,"fused-refined-midpoint",value,fmt,alternatives)
+
+
+@lru_cache(maxsize=None)
+def fused_refinement(op,width):
+    if op in ("frecps","frsqrts"):
+        return step_refinement(op,width)
+    if width not in (16,32):
+        return ()
+    fmt=FORMATS[width]
+    u=pow2(-fmt[1])
+    tiny=pow2(-FORMATS[width*2][1]-1)
+    signs=(1,1) if op=="fcmla" else {
+        "fmla":(1,1),"fmadd":(1,1),"fmls":(1,-1),"fmsub":(1,-1),
+        "fnmadd":(-1,-1),"fnmsub":(-1,1)}[op]
+    out=[]
+    for increment in (1,3):
+        # 1.5 * (1+u) is the odd-lower midpoint; 1.5 * (1+3u)
+        # is even-lower. The tiny addend is half the next precision's ULP.
+        for sign in (1,-1):
+            for side in (-1,1):
+                raw=tuple(exact(v,fmt) for v in
+                          (sign*side*tiny*signs[0],sign*Fraction(3,2)*signs[1],1+increment*u))
+                if op=="fcmla":
+                    # Rotation changes the sign lane by lane; the complete
+                    # set is evaluated from the actual source values below.
+                    out.append(Probe(raw,"complex-fused-refined-midpoint"))
+                else:
+                    out.append(fused_refined_hypothesis(raw,width,*signs))
+    return tuple(out)
+
+
+def refinement_probes(entry):
+    op,args,fbits=operands(entry)
+    dst,roles,old=probes(entry)
+    if not roles:
+        return dst,roles,()
+    if op in ("scvtf","ucvtf") and dst.width==16:
+        palette=integer_half_refinement(roles[0].width,op=="scvtf",fbits)
+    elif op in ("fmla","fmls","fcmla","fmadd","fmsub","fnmadd","fnmsub","frecps","frsqrts"):
+        palette=fused_refinement(op,dst.width)
+    else:
+        return dst,roles,()
+    # Existing inputs, including their order and original primary hypothesis,
+    # are not rewritten. Append only new source tuples, independently of
+    # the current registry or reference result.
+    old_values={p.values for p in old}
+    return dst,roles,tuple(p for p in palette if p.values not in old_values)
+
+def append(entry, first, layout, boundary, *, refinement=False):
     """Return extra fixed probes only, with optional diagnostic by result lane."""
-    dst,roles,palette=probes(entry)
+    if not refinement:
+        entry.pop("double_rounding_witnesses",None)
+    dst,roles,palette=(refinement_probes(entry) if refinement else probes(entry))
     mnemonic,_,rotation=operands(entry)
     if not palette or not roles or any(r.register is None for r in roles):
         return []
@@ -443,13 +634,16 @@ def append(entry, first, layout, boundary):
                     # differ only by rotation sign. Reference values must
                     # agree before this diagnostic calls a staged match.
                     sign={0:(1,1),90:(-1,1),180:(-1,-1),270:(1,-1)}[rotation][lane%2]
-                    witness=fused_hypothesis(probe.values,dst.width,1,sign)
-                if witness.alternate is not None and witness.direct!=witness.alternate:
-                    diagnostics.append((boundary+len(cases),dst.register,offset+lane,dst.width,
-                                        witness.kind,witness.alternative,witness.direct,witness.alternate))
+                    resolver=fused_refined_hypothesis if refinement else fused_hypothesis
+                    witness=resolver(probe.values,dst.width,1,sign)
+                for alternative,direct,staged in hypotheses(witness):
+                    if direct!=staged:
+                        diagnostics.append((boundary+len(cases),dst.register,offset+lane,dst.width,
+                                            witness.kind,alternative,direct,staged))
         cases.append(bytes(block))
     if diagnostics:
-        entry["double_rounding_witnesses"]=diagnostics
+        prior=entry.get("double_rounding_witnesses",[]) if refinement else []
+        entry["double_rounding_witnesses"]=prior+diagnostics
     return cases
 
 

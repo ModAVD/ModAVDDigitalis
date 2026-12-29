@@ -484,7 +484,7 @@ def before_double_rounding(entry, seed, stack, weekly, symbols, layout):
     return prior[:end] + added + suffix
 
 
-def seeds(entry, seed, stack, weekly, symbols, layout):
+def before_refinement(entry, seed, stack, weekly, symbols, layout):
     prior=before_double_rounding(entry,seed,stack,weekly,symbols,layout)
     tail=tail_inputs(seed,weekly)
     end=len(prior)-tail
@@ -493,6 +493,19 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
         entry["double_fixed_start"]=end
     suffix=prior[end:]
     return prior[:end]+added+suffix
+
+
+def seeds(entry, seed, stack, weekly, symbols, layout):
+    # The previously measured A8 segment remains an exact prefix. Append
+    # only the second-round witnesses, before the identical random/replay tail.
+    entry.pop("double_refinement_fixed_start",None)
+    prior=before_refinement(entry,seed,stack,weekly,symbols,layout)
+    end=len(prior)-tail_inputs(seed,weekly)
+    added=rounding_twice.append(entry,prior[0],layout,end,refinement=True)
+    if added:
+        entry.setdefault("double_fixed_start",end)
+        entry["double_refinement_fixed_start"]=end
+    return prior[:end]+added+prior[end:]
 
 
 def negative_offsets(entry, layout):

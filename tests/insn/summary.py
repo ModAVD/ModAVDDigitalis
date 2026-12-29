@@ -473,7 +473,7 @@ def main():
                 if transition:=e.get("baseline_changes"):
                     audit.write(json.dumps({"key":key,"word":e["word"],"mode":mode,
                         "asm":e["asm"],"first_new_input":e.get("baseline_changes_start"),
-                        **{name:e[name] for name in ("added_fixed_start","narrow_fixed_start","rounding_fixed_start","double_fixed_start") if name in e},
+                        **{name:e[name] for name in ("added_fixed_start","narrow_fixed_start","rounding_fixed_start","double_fixed_start","double_refinement_fixed_start") if name in e},
                         "cases":transition},separators=(",",":"))+"\n")
     severity_lines,severe_index=severity.summarize(by_key,a.results/"fp-known-reference-sources.tsv")
     sigill_rows.sort(key=lambda r:(not r["claimed"],not r["defined"],r["key"],r["mode"]))
@@ -683,7 +683,7 @@ def main():
             # Never cut a per-case row midway; the artifact keeps every row.
             text=raw[:730_000].decode(errors="ignore").rsplit("\n",1)[0]+"\n\nFull untruncated report (default and FZ-only): insn-coverage artifact.\n"
         with open(dest,"a") as f:f.write(text)
-    rounding_totals={}
+    rounding_totals={}; refinement_totals={}
     for key,modes in sorted(by_key.items()):
         for mode,e in sorted(modes.items()):
             if "double_rounding_fixed_count" not in e:
@@ -695,11 +695,24 @@ def main():
             row["inputs"]+=e["double_rounding_fixed_count"]
             for k,n in e.get("double_rounding_hypotheses",{}).get("counts",{}).items():
                 row["hypotheses"][k]=row["hypotheses"].get(k,0)+n
+            if "double_refinement_fixed_count" in e:
+                new=refinement_totals.setdefault((op,mode,source),{"rows":0,"inputs":0,"hypotheses":{}})
+                new["rows"]+=1
+                new["inputs"]+=e["double_refinement_fixed_count"]
+                for k,n in e.get("double_refinement_hypotheses",{}).get("counts",{}).items():
+                    new["hypotheses"][k]=new["hypotheses"].get(k,0)+n
     lines += ["", "## Ordinary finite rounding hypotheses (diagnostic only)",
               "Only the matching independent ARM/QEMU output is the value oracle. An alternative-match means the actual lane equals a distinguishable staged arithmetic candidate, not proof of an implementation route. Reference-other and other remain separately visible; none changes a value verdict. Per-lane non-direct observations are retained in the instruction result artifacts.",
               "", "| Instruction | Mode | Source | Variants | Added fixed inputs | Hypothesis lane receipts |",
               "|---|---|---|---:|---:|---|"]
     for (op,mode,source),r in sorted(rounding_totals.items()):
+        counts=", ".join(f"{name.replace('|', '/')}={n}" for name,n in sorted(r["hypotheses"].items())) or ("none distinguishable" if source=="native+qemu" else "no dual-reference hypothesis receipt")
+        lines.append(f"| {op} | {mode} | {source} | {r['rows']} | {r['inputs']} | {counts} |")
+    lines += ["", "## A8 second-round appended rounding hypotheses (diagnostic only)",
+              "Only the new fixed refinement inputs, after the exact previously reviewed A8 prefix. Separate mathematical alternatives may describe the same lane; none changes the oracle or gates.",
+              "", "| Instruction | Mode | Source | Variants | Added fixed inputs | Hypothesis lane receipts |",
+              "|---|---|---|---:|---:|---|"]
+    for (op,mode,source),r in sorted(refinement_totals.items()):
         counts=", ".join(f"{name.replace('|', '/')}={n}" for name,n in sorted(r["hypotheses"].items())) or ("none distinguishable" if source=="native+qemu" else "no dual-reference hypothesis receipt")
         lines.append(f"| {op} | {mode} | {source} | {r['rows']} | {r['inputs']} | {counts} |")
     lines+=["","| Encoding | Instruction | Mode | Expected tier | Source | Status |",
