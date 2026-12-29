@@ -1503,7 +1503,8 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(changed.count('"libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"'), 1)
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/dynamic-manifest.json results/dynamic", workflow)
-        self.assertIn("mock:builder custom-activity proc remaining-callback aggregate-return; do", workflow)
+        self.assertIn("mock:builder custom-activity proc remaining-callback aggregate-return "
+                      "from-other-cases from-host-test whole-suite; do", workflow)
         # Both follow-up generators modify the same test-only module; after
         # integration neither may hide the other's source or selected keys.
         from remaining_forwarding import selected as remaining_selected, add_test_sources as add_remaining
@@ -1866,7 +1867,8 @@ class CoveragePolicy(unittest.TestCase):
         self.assertNotIn('"digitalis_ci_remaining_libneuralnetworks.cc"', changed)
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/remaining-manifest.json results/remaining", workflow)
-        self.assertIn("custom-activity proc remaining-callback aggregate-return; do", workflow)
+        self.assertIn("custom-activity proc remaining-callback aggregate-return "
+                      "from-other-cases from-host-test whole-suite; do", workflow)
 
     def test_custom_receipts_exact_vector_count_and_separate_methods(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
