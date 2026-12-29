@@ -370,7 +370,8 @@ SIGSEGV case allocates its own page, removes access by ordinary mprotect,
 then checks the denial signal and its real address/register/PC context; its
 handler immediately exits, never bypasses the denial, changes protections,
 or resumes the faulted load. The hot signal case only targets the harness's
-own disposable child; the actual handler must report a PC within the known
+own disposable child, once its main thread has used at least five clock ticks
+of CPU time after its marker; the actual handler must report a PC within the known
 loop, ordinary signal values and real resumption. A two-gear receipt
 additionally requires a separate installed-heavy-region proof covering the
 loop. It cannot infer hot translated execution from a successful exit.

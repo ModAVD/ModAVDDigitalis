@@ -3,6 +3,9 @@ from pathlib import Path
 import json
 import re
 import shlex
+import subprocess
+import sys
+import time
 import unittest
 
 
@@ -139,6 +142,21 @@ class NextB7GateTest(unittest.TestCase):
                 self.assertIn(before, workflow)
                 with self.assertRaisesRegex(ValueError, "not in"):
                     check_mutation_categories(workflow.replace(before, after, 1), labels, exits)
+
+    def test_hot_signal_waits_until_the_loop_has_run(self):
+        def start(*command):
+            proc = subprocess.Popen(command)
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+            return proc
+        busy = start(sys.executable, "-I", "-c", "while True: pass")
+        before = CHECK.main_thread_cpu_ticks(busy.pid)
+        CHECK.wait_for_cpu_time(busy, time.monotonic() + 60)
+        self.assertGreaterEqual(CHECK.main_thread_cpu_ticks(busy.pid), before + 5)
+        # A process that never gets into a loop must not get the signal.
+        idle = start("sleep", "600")
+        with self.assertRaisesRegex(RuntimeError, "did not use the CPU"):
+            CHECK.wait_for_cpu_time(idle, time.monotonic() + 0.5)
 
     def test_reset_disposition_requires_exact_owned_symbol(self):
         oracle = {"values": {"symbol:b7_wait_handler": 123}}
