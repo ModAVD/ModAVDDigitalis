@@ -5958,14 +5958,17 @@ void HeavyOptimizerFrontend::FpIntConversion(const Decoder::FpIntConvArgs& args)
   UndefinedReturningVoid();
 }
 
-// See GetFcvtAwayRange. Zeros convert like the inputs in range, and the interpreter
-// takes the rest: subnormals, NaNs, negative inputs of FCVTAU and all that may saturate.
-// No call here, not even a cold one: that would keep the loop optimizer off the whole loop.
+// See GetFcvtAwayRange. Zeros convert like the inputs in range, and so do negative inputs
+// of FCVTAU but for subnormals, see below. The interpreter takes the rest: subnormals, NaNs
+// and all other inputs that may saturate. No call here, not even a cold one: that would
+// keep the loop optimizer off the whole loop.
 Register HeavyOptimizerFrontend::EmitFcvtAway(uint8_t rn,
                                               bool is_double,
                                               bool wide,
                                               bool is_unsigned) {
   const FpRegister src = GetVRegScalar(rn, is_double);
+  // FCVTAU may replace its input. Later reads of Vn may reuse src.
+  const MachineReg input = is_unsigned ? CopySimd(src).machine_reg() : src.machine_reg();
   Register bits;
   Register magnitude;
   if (is_double) {
@@ -5983,21 +5986,40 @@ Register HeavyOptimizerFrontend::EmitFcvtAway(uint8_t rn,
   Register flags = std::get<0>(Gen<x86_64::CmplRegImm>(magnitude, range.size));
   EmitCold(x86_64::Assembler::Condition::kAboveEqual, flags, [&] {
     // Doubling the bits drops the sign.
-    Register nonzero = is_double ? std::get<1>(GenInPlace<x86_64::AddqRegReg>(bits, bits))
-                                 : std::get<1>(GenInPlace<x86_64::AddlRegReg>(bits, bits));
+    Register special = Copy(bits);
+    special = std::get<0>(is_double ? GenInPlace<x86_64::AddqRegReg>(special, special)
+                                    : GenInPlace<x86_64::AddlRegReg>(special, special));
+    if (is_unsigned) {
+      // Negative inputs give zero, those above -0.5 with IXC as below. From -0.5 on, with
+      // infinity and NaNs, Arm raises IOC alone. So does a quiet NaN below: both conversions
+      // return INT64_MIN.
+      constexpr auto kBelow = x86_64::Assembler::Condition::kBelow;
+      const Register zero = GetImm(0);
+      const Register minus_half = GetImm(is_double ? 0xbfe0000000000000 : 0xbf000000);
+      const Register value = GetImm(is_double ? 0x7ff8000000000000 : 0x7fc00000);
+      Register is_small = std::get<0>(Gen<x86_64::CmpqRegReg>(bits, minus_half));
+      GenRaw<x86_64::CmovqRegReg>(kBelow, value, bits, is_small);
+      GenRaw<x86_64::MovqXRegReg>(input, value);
+      // The upper word of a negative input that is not subnormal: [first + 2^31, 2^32).
+      magnitude = std::get<0>(GenInPlace<x86_64::SublRegImm>(magnitude, INT32_MIN));
+      Register is_negative = std::get<0>(Gen<x86_64::CmplRegImm>(
+          magnitude, static_cast<int32_t>(0x80000000u - range.first)));
+      GenRaw<x86_64::CmovqRegReg>(kBelow, special, zero, is_negative);
+    }
+    Register nonzero = std::get<0>(Gen<x86_64::TestqRegReg>(special, special));
     EmitInterpretExit(x86_64::Assembler::Condition::kNotZero, nonzero);
   });
 
   // The first conversion raises IXC, also if nothing reads the result.
   MachineReg truncated = AllocTempReg();
   MachineReg result = AllocTempReg();
-  MachineReg twice = CopySimd(src).machine_reg();
+  MachineReg twice = CopySimd(FpRegister{input}).machine_reg();
   if (is_double) {
-    GenRaw<x86_64::Cvttsd2siqRegXReg>(truncated, src.machine_reg())->set_has_side_effects();
+    GenRaw<x86_64::Cvttsd2siqRegXReg>(truncated, input)->set_has_side_effects();
     GenRaw<x86_64::AddsdXRegXReg>(twice, twice);
     GenRaw<x86_64::Cvttsd2siqRegXReg>(result, twice);
   } else {
-    GenRaw<x86_64::Cvttss2siqRegXReg>(truncated, src.machine_reg())->set_has_side_effects();
+    GenRaw<x86_64::Cvttss2siqRegXReg>(truncated, input)->set_has_side_effects();
     GenRaw<x86_64::AddssXRegXReg>(twice, twice);
     GenRaw<x86_64::Cvttss2siqRegXReg>(result, twice);
   }

@@ -41,7 +41,7 @@ constexpr uint32_t PackSimdFcvtAwayArgs(const Args& args) {
 // This needs a normal x with |x| < 2^62, and a rounded value in the range of
 // the destination. Compare the upper word of a D, or an S, as an unsigned
 // number: without its sign for a signed destination, and with it for an
-// unsigned one, where every negative input is out of range.
+// unsigned one, so that no negative input passes.
 struct FcvtAwayRange {
   int32_t first;  // the smallest normal number
   int32_t size;

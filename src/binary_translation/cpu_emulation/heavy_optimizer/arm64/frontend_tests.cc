@@ -7936,7 +7936,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtAwayInlineRangeIsExact) {
       0x4a800001, 0x4affffff, 0x4b000000, 0x4b000001, 0x4b7fffff,        // 2^22 + 0.5, 2^23
       0x4e800000, 0x4effffff, 0x4f000000, 0x4f000001, 0x4f7fffff,        // 2^30, 2^31
       0x4f800000, 0x5e7fffff, 0x5e800000, 0x5effffff, 0x5f000000,        // 2^32, 2^62, 2^63
-      0x5f7fffff, 0x5f800000, 0x7f7fffff, 0x7f800000, 0x7f800001, 0x7fc00000};
+      0x5f7fffff, 0x5f800000, 0x7f7fffff, 0x7f800000, 0x7f800001, 0x7fc00000, 0x7fffffff};
   static constexpr uint64_t kDoubles[] = {
       0, 1, 0xffffffff, 0x100000000, 0x000fffffffffffff, 0x0010000000000000,
       0x3fdfffffffffffff, 0x3fe0000000000000, 0x3fe0000000000001, 0x3fefffffffffffff,
@@ -7948,7 +7948,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtAwayInlineRangeIsExact) {
       0x4320000000000001, 0x432fffffffffffff, 0x4330000000000000, 0x4330000000000001,  // 2^52
       0x433fffffffffffff, 0x43cfffffffffffff, 0x43d0000000000000, 0x43dfffffffffffff,  // 2^62
       0x43e0000000000000, 0x43efffffffffffff, 0x43f0000000000000, 0x7fefffffffffffff,
-      0x7ff0000000000000, 0x7ff0000000000001, 0x7ff8000000000000};
+      0x7ff0000000000000, 0x7ff0000000000001, 0x7ff8000000000000, 0x7fffffffffffffff};
   constexpr uint32_t kSticky = 1u << 27;
   ThreadState reference{};
 
@@ -7973,6 +7973,9 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtAwayInlineRangeIsExact) {
       const bool is_inline =
           magnitude == 0 || (magnitude >= first_normal && magnitude <= form.last &&
                              !(negative && form.is_unsigned));
+      // Heavy also translates FCVTAU of all negative inputs but subnormals.
+      const bool is_inline_in_heavy =
+          is_inline || (negative && form.is_unsigned && magnitude >= first_normal);
       auto prepare = [&] {
         state_.cpu.cached_fpcr = fpcr;
         state_.cpu.emulated_fpsr = kSticky;
@@ -7993,14 +7996,14 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtAwayInlineRangeIsExact) {
         }
         EXPECT_EQ(state_.cpu.emulated_fpsr | host_flags, reference.cpu.emulated_fpsr);
         // The inline path leaves its flags in MXCSR. The others raise none there.
-        if (is_inline) {
+        if (insn == &heavy ? is_inline_in_heavy : is_inline) {
           EXPECT_EQ(state_.cpu.emulated_fpsr, kSticky);
         } else {
           EXPECT_EQ(host_flags, 0u);
         }
       }
       prepare();
-      EXPECT_EQ(heavy.IsInterpreted(&state_), !is_inline);
+      EXPECT_EQ(heavy.IsInterpreted(&state_), !is_inline_in_heavy);
     };
     auto check_all = [&](const auto& magnitudes) {
       for (uint64_t magnitude : magnitudes) {
