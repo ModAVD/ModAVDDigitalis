@@ -2,7 +2,7 @@
 
 [简体中文](README.md)
 
-After changing a patch or the upstream version, use these tools to compare translation speed and to check the results of single-precision fused multiply-add. Building, packing and releasing the component do not use this directory.
+After changing the source or its upstream version, use these tools to compare translation speed and to check the results of single-precision fused multiply-add. Building, packing and releasing the component do not use this directory.
 
 | File | Purpose |
 |---|---|
@@ -16,7 +16,7 @@ Building needs Linux x86-64. Run all commands from the repository root. These to
 
 ## Building the Android test programs
 
-The test programs use Bionic and zlib from the AOSP source tree, so build the component once first. The steps below fetch the sources using the pins in `upstream.json`. Like [CI](../.github/actions/build-component/action.yml), they use `scripts/component.py apply` to verify the source revisions and patch both the translator and `native_bridge_support`. Install `binutils`, `e2fsprogs`, `erofs-utils` and `jq` first. This downloads several gigabytes, and paths must not contain spaces.
+The test programs use Bionic and zlib from the AOSP source tree, so build the component once first. The steps below fetch the sources using the pins in `upstream.json`. Like [CI](../.github/actions/build-component/action.yml), they use `scripts/component.py apply` to verify both upstream pins and replace both AOSP projects with the copies in `src/`. Install `binutils`, `e2fsprogs`, `erofs-utils` and `jq` first. This downloads several gigabytes, and paths must not contain spaces.
 
 ```sh
 set -eu
@@ -92,7 +92,7 @@ The script compares the whole destination register and FPSR for 65,536 inputs an
 
 ## Comparing two upstream commits on Linux
 
-`build.sh` uses [Droiduin](https://github.com/allenguarnes/droiduin/tree/0c0841ffd1cdd9133c1eb4e3ae12023be3491f6b/bridge) to build two glibc translators. The baseline is the upstream commit before [pull request 20](https://github.com/DigitalisX64/platform_frameworks_libs_binary_translation/pull/20), the candidate the commit in `upstream.json`. Neither has the patches in `patches/`. To measure our component, use the Android test above.
+`build.sh` uses [Droiduin](https://github.com/allenguarnes/droiduin/tree/0c0841ffd1cdd9133c1eb4e3ae12023be3491f6b/bridge) to build two glibc translators. The baseline is the upstream commit before [pull request 20](https://github.com/DigitalisX64/platform_frameworks_libs_binary_translation/pull/20), the candidate the commit in `upstream.json`. Both are upstream builds and neither uses the modified copies under `src/`. To measure our component, use the Android test above.
 
 You need Git, curl, GNU Make, patch, Python 3, Clang, llvm-ar, Zig and static libc++ and libc++abi. Validation used Clang 23.1.7 and Zig 0.13.0. `LIBCXX` is the directory with `include/c++/v1`, `lib/libc++.a` and `lib/libc++abi.a`. Paths must not contain spaces.
 

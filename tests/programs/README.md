@@ -54,7 +54,7 @@ coverage job adjudicate every family and fail only after writing reports.
 The coverage artifact is uploaded even on failure. A synthetic missing-family
 negative control demonstrates that an unrelated family remains visible.
 
-Coverage reconciles the actual patched source syscall switch exported by the
+Coverage reconciles the actual source-tree syscall switch exported by the
 component job (explicit ENOSYS branches are unsupported). A missing or
 duplicate observation, malformed record, changed value, wrong exit status,
 missing mode report, stale pending entry or unlisted supported item fails.
@@ -118,9 +118,9 @@ F_GETFL bit is masked in the probe. For lock conflict checks the runner owns
 a real external byte-range lock and records its PID. Pipe sizing uses
 independent local fcntl results on each runner. The transcript keeps actual
 field values rather than comparing absolute identities between machines.
-The epoll unused slots are initialized byte-by-byte to distinct values
-and both raw 64-bit halves of each 16-byte slot are compared. A homogeneous
-sentinel would conceal an in-place packed-to-aligned copy between unused slots.
+With zero, one or two ready events, the epoll probe checks both 64-bit halves
+of every unused slot in a four-event array. Each byte starts with a distinct
+value so an in-place copy between unused slots is visible.
 
 Representative lseek (direct), fstat (structure), fcntl (flags), and close
 (error) groups warm the same SVC site later used for measurement. In two-gear
@@ -156,28 +156,20 @@ removed or changed. When a change is really needed, add an entry to
 `reason`; `observation_snapshot` in check.py defines the snapshot fields. An entry already present in BASE is never active again; it may remain or be removed,
 and Git history preserves its review reason. Neither choice re-authorizes it.
 
-The B1 review audit traced openat through `open_emulation.cc`, ARM64 flag
-conversion and main-executable path handling (proc maps/cpuinfo, paths and
-redirect/nonredirect branches). fstat and close include emulated maps fd
-state, signal/fork bookkeeping and Android-only fdsan branches; newfstatat
-includes executable-link routing. fcntl includes Linux UAPI commands in the
-default ENOSYS branch, flag conversion and host ABI conditional paths. The
-three existing POSIX lock names now explicitly say return, and the self-owned
-l_type result remains separately measured; another process verifying the
-actual byte-range lock held/released is still pending. epoll_ctl/pwait include
-null/non-null and successful/error buffer conversion paths. The generated
-read/write/lseek/pipe2/epoll_create1/exit_group routes are direct host syscalls;
-there are no additional translator-specific branch bodies for those six in
-this pinned source. Android-only branches remain named pending, not passed
-by the Linux host runner.
+The ARM64 guest translates pipe2 flags before dispatch. fcntl forwards
+the three OFD lock commands with the LP64 flock layout. File metadata
+and epoll event conversions check the guest buffer before reporting success.
+The Linux runner still leaves Android-only branches pending.
 
 ## Named cases, categories and real process/thread observations (batch 2)
 
 The specification now declares each case independently in `expectations.json`:
 a stable arbitrary name, guest argument, category, coverage children, and the
 expected termination `{"code": n}` or `{"signal": n}`. Every declared child has
-one or more exact observed records or a covered case exit. The old 37 selectors
-and 184 observations retain their labels and 57 exact known-failure records.
+one or more exact observed records or a covered case exit. The original 37
+selectors and 184 observations retain their labels. The initial run recorded 57
+exact failures. With one or two events ready, all ten observations of unused
+`epoll_pwait` slots must now match native ARM in each mode.
 A record's identity is now (case name, syscall number, observation number,
 thread, round). The raw guest wire format is little-endian `<IIqII>` (24 bytes).
 Each record is a separate write, preserving earlier values if a later record,
@@ -216,13 +208,13 @@ unmangling. The missing-file exec case checks -ENOENT. The zero and 77 exits
 have separate exact expected statuses.
 
 The pinned source dispatch for getpid/gettid/getppid/getcpu/clock_gettime/kill
-and futex is direct. The clone path in kernel_api/runtime_bridge.cc and
-guest_os_primitives/guest_thread_clone.cc has separate VM/fork/vfork paths,
+and futex is direct. The clone path in src/binary_translation/kernel_api/runtime_bridge.cc and
+src/binary_translation/guest_os_primitives/guest_thread_clone.cc has separate VM/fork/vfork paths,
 guest stack/TLS/sighand and host pthread/raw-clone handling, with glibc's
 explicit parent/child TID setup and child clear-TID. The tested case
 specifically exercises real shared-VM threads and both distinct TID pointers;
 other paths and flags remain separately pending. Execve uses ExecveForGuest
-in kernel_api/exec_emulation.cc, with null, unchanged, and platform LD-variable
+in src/binary_translation/kernel_api/exec_emulation.cc, with null, unchanged, and platform LD-variable
 mangling and guest unmangling paths: only the host-script argv/exit and absent
 file case are scheduled here. The other fields, branches and programmer-level
 features remain pending; do not infer general clone/exec/signal support from
@@ -311,8 +303,8 @@ receipt to a zero CPU (or an incorrect run status if unavailable) and requires
 the normal receipt validator to reject it.
 
 The five memory syscall parents are split according to the public
-arm64-to-x86-64 dispatch, `kernel_api/runtime_bridge.cc` wrappers and ordinary
-`kernel_api/sys_mman_emulation.cc` mapping operations; madvise is direct.
+arm64-to-x86-64 dispatch, `src/binary_translation/kernel_api/runtime_bridge.cc` wrappers and ordinary
+`src/binary_translation/kernel_api/sys_mman_emulation.cc` mapping operations; madvise is direct.
 The source catalog explicitly retains unused ordinary flags, alternative
 remapping paths, file/ELF and platform-specific mapping cases, protected
 mapping restrictions and untested advice/error paths. Tests only allocate
@@ -812,3 +804,33 @@ program suite. The warmed rewrite observation supports its named rewrite
 feature, but standalone cache-maintenance coverage remains pending. No
 full-catalog success is inferred from this revision.
 
+
+## Main source changes after #1018 (previous run counts are historical)
+
+The three modes now check the native results for packet-mode pipes, OFD
+locks, four invalid file and epoll pointers, saved signal state, synchronous
+SIGILL and alternate stack aliasing. These 16 observations per mode retain
+their original criteria. The ten epoll_pwait discrepancies per mode are fixed
+too, so main resets its earlier active list. The batch counts above describe historical runs, before the current source tree was measured.
+
+The interpret-only negative control copies the real syscall transcripts
+and checker into separate directories. Only that copy receives four
+historical exceptions. It must reject a now-correct result, a changed
+errno, a fault at another address and an exit without signal evidence.
+
+## Source-tree integration (main 8e8d19db)
+
+The product sources now live under `src/binary_translation/` and
+`src/native_bridge_support/`; the source component list is
+`component-files.txt`. Prior program numbers in this document and in the
+PR are observations from their exact earlier CI heads, not current
+measurements on the new source tree. Main's earlier known-error list was
+reset for the merged fixes; this branch preserves only its nine additional
+ordinary B observations and its separate 12 measured display-name
+registrations. The ordinary one-shot signal flag is now explicitly
+referenced by the new source; the result needs fresh independent measured
+confirmation. The retained metadata and display-name observations also
+require fresh evidence. No registration is retired by a source assumption.
+The explicit label negative controls and main's independent historical-copy
+negative control both remain. CI and all product changes are inherited from
+main; full CI remains a maintainer decision after main's first full run.

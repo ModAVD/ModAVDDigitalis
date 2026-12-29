@@ -9,7 +9,7 @@ if (( $# != 1 )); then
 fi
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 # The baseline is the upstream commit before DigitalisX64/platform_frameworks_libs_binary_translation#20,
-# the candidate the one pinned in upstream.json. Neither gets the patches in patches/.
+# the candidate the one pinned in upstream.json. Neither uses the modified source in src/.
 digitalis_base=1f1efae4697b24d363b6d8589aa47030a98552f0
 digitalis_candidate=$(python3 -I -B "$here/../scripts/component.py" env | sed -n 's/^translator=//p')
 droiduin=0c0841ffd1cdd9133c1eb4e3ae12023be3491f6b

@@ -48,6 +48,12 @@ static int fault(const char *which) {
     if(sigsetjmp(resume,1)==0) {
         if(strcmp(which,"store")==0) __asm__ volatile("strb wzr,[%0]"::"r"(access):"memory");
         else if(strcmp(which,"load-cross")==0) __asm__ volatile("ldr xzr,[%0]"::"r"(access):"memory");
+        else if(strcmp(which,"ldar")==0) __asm__ volatile("ldarb wzr,[%0]"::"r"(boundary):"memory");
+        else if(strcmp(which,"stlr")==0) __asm__ volatile("stlrb wzr,[%0]"::"r"(boundary):"memory");
+        else if(strcmp(which,"ldapur")==0)
+            __asm__ volatile("ldapurb wzr,[%0,#1]"::"r"(boundary-1):"memory");
+        else if(strcmp(which,"stlur")==0)
+            __asm__ volatile("stlurb wzr,[%0,#1]"::"r"(boundary-1):"memory");
         else __asm__ volatile("ldrb wzr,[%0]"::"r"(access):"memory");
         fputs("missing synchronous fault\n",stderr); return 5;
     }
@@ -257,6 +263,10 @@ int main(int argc,char **argv){
     if(!strcmp(argv[1],"fault-ld")) return fault("load");
     if(!strcmp(argv[1],"fault-st")) return fault("store");
     if(!strcmp(argv[1],"fault-cross")) return fault("load-cross");
+    if(!strcmp(argv[1],"fault-ldar")) return fault("ldar");
+    if(!strcmp(argv[1],"fault-stlr")) return fault("stlr");
+    if(!strcmp(argv[1],"fault-ldapur")) return fault("ldapur");
+    if(!strcmp(argv[1],"fault-stlur")) return fault("stlur");
     if(!strcmp(argv[1],"threads-add")) return contention(0,0);
     if(!strcmp(argv[1],"threads-swap")) return contention(1,0);
     if(!strcmp(argv[1],"ordering")) return ordering(0);

@@ -354,59 +354,22 @@ def a7_optional_frames():
     records={}
     for line in (oracle.HERE/"a7-optional-frames.tsv").read_text().splitlines():
         if not line or line.startswith("#"): continue
-        key,kind,native,qemu,guest=line.split("\t")
+        key,kind,native,qemu=line.split("\t")
         # Host SME base availability can differ while both independent
         # machines reject the same optional operation. Bind each source's
         # complete frame, but do not claim identical host feature sets.
         arch=lambda data: re.sub(r" base=[01](?= \| observed-signo=)", " base=<host>",data)
         if (key in records or not re.fullmatch(r"[a-f0-9]{8}",key) or
-            kind not in ("dual","qemu-only") or not all((native,qemu,guest)) or
-            kind=="dual" and (arch(native)!=arch(qemu) or arch(native)==arch(guest))):
+            kind not in ("dual","qemu-only") or not all((native,qemu)) or
+            kind=="dual" and arch(native)!=arch(qemu)):
             raise ValueError(f"unqualified A7 optional receipt: {key}")
+        # The guest lacks an ARM Features line. Keep every other field,
+        # including each input's value and the exact fault metadata.
+        guest=native.replace("cpuinfo=0 ", "cpuinfo=-1 ")
         records[key]=(kind,native,qemu,guest)
     return records
 
 def table_records(item):
-    if item.get("table")=="a7-optional-frames.tsv":
-        modes=item.get("modes")
-        if sorted(modes or [])!=sorted(oracle.MODES): raise ValueError("unqualified A7 optional modes")
-        rs=[dict(key=k,case=0,mode=m,kind="a7-optional",expected_frame=n,actual_frame=g,reason=item["reason"])
-            for k,(kind,n,q,g) in a7_optional_frames().items() if kind=="dual" for m in modes]
-        if len(rs)!=len(modes)*item["count"]: raise ValueError("incomplete dual-reference frames")
-        return rs
-    # Fixed allowlisted paths: never load arbitrary paths from the manifest.
-    if item.get("table")=="a7-known-sme-frames.tsv":
-        modes=item.get("modes")
-        if not isinstance(modes,list) or sorted(modes)!=sorted(oracle.MODES) or not item.get("reason"):
-            raise ValueError("unqualified SME frame modes")
-        rows=[]
-        for line in (oracle.HERE/item["table"]).read_text().splitlines():
-            if line.startswith("#") or not line: continue
-            word,src,expected,actual=line.split("\t")
-            if not re.fullmatch(r"[a-f0-9]{8}",word) or (src,expected,actual)!=("qemu","1","-6"):
-                raise ValueError("malformed reproduced SME frame entry")
-            rows.extend(dict(key=word,case=0,mode=m,reference_source=src,
-                             expected_frame=sme_absence_frame(1),actual_frame=sme_absence_frame(-6),
-                             kind="sme-absence-frame",reason=item["reason"]) for m in modes)
-        if not rows or len(rows)!=len(modes)*item["count"]:
-            raise ValueError("incomplete reproduced SME table")
-        return rows
-    if item.get("table")=="a7-known-traps.tsv":
-        modes=item.get("modes")
-        if not isinstance(modes,list) or not modes or set(modes)-set(oracle.MODES) or len(modes)!=len(set(modes)) or not item.get("reason"):
-            raise ValueError("unqualified known signal-frame modes")
-        rows=[]
-        for line in (oracle.HERE/item["table"]).read_text().splitlines():
-            if line.startswith("#") or not line: continue
-            word,es,ec,actual_s,actual_c=line.split("\t")
-            if not re.fullmatch(r"[a-f0-9]{8}",word) or es not in ("4","5") or ec!="1" or actual_s not in ("4","5") or not re.fullmatch(r"-?\d+",actual_c):
-                raise ValueError("malformed known signal-frame observation")
-            e=fixed_frame(es,ec);a=fixed_frame(actual_s,actual_c)
-            if e==a: raise ValueError("known signal frames must differ")
-            rows.extend(dict(key=word,case=0,mode=m,expected_frame=e,actual_frame=a,reason=item["reason"]) for m in modes)
-        if not rows or len(rows)!=len(modes)*item["count"]:
-            raise ValueError("incomplete exact signal-frame observation table")
-        return rows
     if item.get("table")=="a7-known-mte-frames.tsv":
         modes=item.get("modes")
         if not isinstance(modes,list) or sorted(modes)!=sorted(oracle.MODES) or not item.get("reason"):
