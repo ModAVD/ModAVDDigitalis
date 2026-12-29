@@ -1,5 +1,27 @@
 # Known scalar FP discrepancies
 
+### BF16 accumulation, complex multiply-add and FP16 min/max ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+The baseline is `8e8d19d`. The three modes ran the same fixed inputs (seed 54017)
+against native ARM and QEMU references from [run 52443114484](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484).
+Each removed instruction/mode row matched both references on every input.
+
+| Instruction | Rows removed | Wrong observations resolved |
+|---|---:|---:|
+| BFDOT | 492 | 270,954 |
+| BFMMLA | 429 | 227,835 |
+| BFMLALB and BFMLALT | 108 | 46,655 |
+| Single- and double-precision FCMLA | 210 | 60,978 |
+| Half-precision FMAXNM, FMINNM and their pairwise and reduction forms | 146 | 25,822 |
+| Total | 1,385 | 632,244 |
+
+The interpreter also stopped raising spurious FPSR flags for discarded lanes
+of double-precision FCADD. All nine rows remain. Of the original 1,777 wrong
+observations, 64 now match and 17 still differ in fewer fields or flag bits.
+The manifests retain all 1,713 remaining discrepancies, including unchanged
+register differences. The lite and two-gear results did not change.
+Half-precision FCMLA remains outside this update.
+
 ### ARM64 SIMD fixes ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
 
 The three execution modes were checked locally against the fixed native ARM
