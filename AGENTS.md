@@ -15,14 +15,14 @@
 
 ## 改源码
 
-直接改 `src/` 对应项目，保留原文件的许可声明。换上游版本时，把新旧上游提交的差异套进这棵树，解冲突并更新钉子，见[操作步骤](README.md#改源码和更新上游)。改了二进制时，`SHA256SUMS` 只从同一轮 CI 的 `built-SHA256SUMS` 取，不手工拼。只搬源码必须通过原清单。
+直接改 `src/` 对应项目，保留原文件的许可声明。换上游版本时，把新旧上游提交的差异套进这棵树，解冲突并更新钉子，见[操作步骤](README.md#改源码和更新上游)。成品的哈希由 CI 生成，不提交到仓库；只搬源码时，改动前后两次运行的 `built-SHA256SUMS` 应当一样。增删成品文件时，同步改 `component-files.txt`。
 
 ## 交之前自己测
 
 - 不用编译就能跑：`python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v`，它会查钉子、整树替换和组件哈希。Windows 上把 `python3` 换成 `python`。改了 `bench/workloads/android.py` 再跑 `python3 -B -I bench/workloads/test_android.py`。
 - 改了组件代码或上游版本，用 CI 编出的组件在实例上测，步骤见 [bench/README.md](bench/README.md)。它只测 CPU 转译速度，游戏要另外实跑。测了什么、结果怎样写进 PR。
 - CI 没有隐私扫描，推之前用 ModAVD 的脚本扫一遍：`python <ModAVD 仓库>/scripts/privacy.py .`。
-- `SHA256SUMS` 换好以后，`component` 检查要通过才能合。合并走合并队列，队列只认汇总检查 `all-checks`；在 `ci.yml` 里加任务时，把它也写进 `all-checks` 的 `needs`。
+- 合并走合并队列，队列只认汇总检查 `all-checks`；在 `ci.yml` 里加任务时，把它也写进 `all-checks` 的 `needs`。
 - PR 上只自动跑几分钟内能完的快检查。编组件和后面整套测试要 ModAVD 组织的 `core-contributors` 或 `maintainers` 成员在运行页点「Review deployments」批准 `full-ci`，没批准之前 `all-checks` 不会通过；每推一次都要重新批准。先把快检查弄绿、准备交验了再请人批准，没有成员明确授权，AI 工具不替人批准。合并队列、main 和每周定时不用批准。
 
 ## issue 和发版

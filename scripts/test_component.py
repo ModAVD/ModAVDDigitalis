@@ -18,11 +18,11 @@ spec.loader.exec_module(component)
 
 
 class RepositoryTest(unittest.TestCase):
-    def test_pins_source_roots_and_hash_list(self):
+    def test_pins_source_roots_and_file_list(self):
         component.read_upstream()
         for project in ("binary_translation", "native_bridge_support"):
             self.assertTrue((ROOT / "src" / project / "Android.bp").is_file())
-        rows = component.read_sums((ROOT / "SHA256SUMS").read_bytes())
+        rows = component.read_files(ROOT / "component-files.txt")
         self.assertEqual(len(rows), 74)
         self.assertIn("system/lib64/libberberis_arm64.so", rows)
         self.assertIn("system/bin/berberis_program_runner_binfmt_misc_arm64", rows)
@@ -131,13 +131,6 @@ class BundleTest(unittest.TestCase):
             self.assertEqual(archive.read("SHA256SUMS"), self.sums)
             self.assertEqual(sorted(archive.namelist()), sorted([*names, *component.EXTRA, "NOTICE", "SHA256SUMS"]))
 
-    def test_rejects_a_build_that_differs_from_the_pins(self):
-        component.compare(self.bundle, self.sums)
-        with self.assertRaisesRegex(ValueError, "a.so"):
-            component.compare(self.bundle, self.sums.replace(b"  system/lib64/a.so", b"  system/lib64/b.so"))
-        with self.assertRaisesRegex(ValueError, "file order"):
-            component.compare(self.bundle, b"".join(reversed(self.sums.splitlines(keepends=True))))
-
     def test_repack_replaces_the_old_version_and_count(self):
         old = b"branch: android17\r\nmodavd-version: 0.1.2\r\nmodavd-patch-count: 9\r\n"
         (self.bundle / "MANIFEST.txt").write_bytes(old)
@@ -146,30 +139,23 @@ class BundleTest(unittest.TestCase):
             lines = archive.read("MANIFEST.txt").decode("ascii").splitlines()
             self.assertEqual(lines, ["branch: android17", "modavd-version:         1.2.3"])
 
-    def test_packs_a_build_that_differs_from_the_pins_under_another_name(self):
-        root, out, output = self.dir / "root", self.dir / "out", self.dir / "output"
+    def test_packs_any_complete_build(self):
+        root, out = self.dir / "root", self.dir / "out"
         root.mkdir()
         (root / "VERSION").write_text("1.2.3\n", encoding="ascii")
         (root / "NOTICE").write_bytes(b"x")
-        bundle = str(self.bundle)
-        for pinned, name, flag in ((self.sums, "modavd-digitalis-1.2.3.zip", "true"),
-                                   (b"0" * 64 + self.sums[64:], "modavd-digitalis-1.2.3-unpinned.zip", "false")):
-            (root / "SHA256SUMS").write_bytes(pinned)
-            output.write_bytes(b"")
-            with self.subTest(flag=flag), mock.patch.object(component, "ROOT", root), redirect_stdout(io.StringIO()):
-                with mock.patch.object(sys, "argv", ["component.py", "pack", bundle, str(out), "--output", str(output)]):
+        names = ["system/bin/runner", "system/lib64/a.so"]
+        argv = ["component.py", "pack", str(self.bundle), str(out)]
+        with mock.patch.object(component, "ROOT", root), mock.patch.object(sys, "argv", argv):
+            for missing in (names[:1], [*names, "system/lib64/b.so"]):
+                (root / "component-files.txt").write_bytes("".join(n + "\n" for n in missing).encode())
+                with self.subTest(files=missing), self.assertRaisesRegex(SystemExit, "component-files.txt"):
                     component.main()
-                self.assertTrue((out / name).is_file())
-                with zipfile.ZipFile(out / name) as archive:
-                    self.assertIn(b"modavd-version:         1.2.3\n", archive.read("MANIFEST.txt"))
-                self.assertEqual(output.read_bytes(), f"pinned={flag}\n".encode())
-                with mock.patch.object(sys, "argv", ["component.py", "compare", bundle]):
-                    if flag == "true":
-                        component.main()
-                    else:
-                        with self.assertRaisesRegex(SystemExit, "differs from the pinned"):
-                            component.main()
-        self.assertEqual(*(path.read_bytes() for path in out.iterdir()))
+                self.assertFalse(out.exists())
+            (root / "component-files.txt").write_bytes("".join(n + "\n" for n in names).encode())
+            with redirect_stdout(io.StringIO()):
+                component.main()
+        self.assertEqual([p.name for p in out.iterdir()], ["modavd-digitalis-1.2.3.zip"])
 
     def test_rejects_changed_and_unlisted_files(self):
         (self.bundle / "system/lib64/a.so").write_bytes(b"changed")

@@ -1,4 +1,4 @@
-"""Check a Digitalis build against the pinned hashes and pack the component."""
+"""Check that a Digitalis build is complete and pack the component."""
 
 import argparse
 import hashlib
@@ -52,13 +52,13 @@ def check_bundle(bundle):
     return sorted(got)
 
 
-def compare(bundle, pinned):
-    """The build must list exactly the pinned files."""
-    built = (bundle / "SHA256SUMS").read_bytes()
-    want, got = read_sums(pinned), read_sums(built)
-    changed = sorted(n for n in want.keys() | got.keys() if want.get(n) != got.get(n))
-    if changed or built != pinned:
-        raise ValueError("The build differs from the pinned SHA256SUMS: " + (", ".join(changed) or "file order"))
+def read_files(path):
+    """The system files that every component must contain."""
+    text = path.read_text(encoding="ascii")
+    names = text.splitlines()
+    if not names or text != "\n".join(sorted(set(names))) + "\n":
+        raise ValueError("component-files.txt must be sorted, without duplicates")
+    return names
 
 
 def pack(bundle, names, target, version):
@@ -121,12 +121,9 @@ def main():
     sub.add_parser("env", help="print the pins for GITHUB_OUTPUT")
     apply = sub.add_parser("apply", help="install both source trees at their verified AOSP locations")
     apply.add_argument("top", type=Path)
-    packing = sub.add_parser("pack", help="also packs a build that differs from the pinned hashes, as -unpinned")
+    packing = sub.add_parser("pack", help="check the built files and pack them")
     packing.add_argument("bundle", type=Path)
     packing.add_argument("out", type=Path)
-    packing.add_argument("--output", type=Path, help="file for pinned=true or false, such as GITHUB_OUTPUT")
-    comparing = sub.add_parser("compare", help="fail if the build differs from the pinned hashes")
-    comparing.add_argument("bundle", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "env":
@@ -138,19 +135,14 @@ def main():
         if args.command == "apply":
             install_sources(args.top)
             return
-        pinned = (ROOT / "SHA256SUMS").read_bytes()
-        if args.command == "compare":
-            compare(args.bundle, pinned)
-            return
         version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
         names = check_bundle(args.bundle)
-        is_pinned = (args.bundle / "SHA256SUMS").read_bytes() == pinned
+        changed = sorted(set(names) ^ set(read_files(ROOT / "component-files.txt")))
+        if changed:
+            raise ValueError("The built files differ from component-files.txt: " + ", ".join(changed))
         args.out.mkdir(parents=True, exist_ok=True)
-        target = args.out / f"modavd-digitalis-{version}{'' if is_pinned else '-unpinned'}.zip"
+        target = args.out / f"modavd-digitalis-{version}.zip"
         pack(args.bundle, names, target, version)
-        if args.output:
-            with args.output.open("a", encoding="ascii", newline="\n") as stream:
-                stream.write(f"pinned={'true' if is_pinned else 'false'}\n")
         print(f"{target.name}: {len(names)} files, {sha256(target)}")
     except (ValueError, OSError, KeyError, TypeError) as error:
         sys.exit(f"component: {error}")

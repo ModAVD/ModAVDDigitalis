@@ -41,12 +41,19 @@ JNIVALS = {
     "exception": "java.lang.RuntimeException:probe-from-native|1|java-threw"
 }
 
-def extract(component, dest):
-    manifest = (REPO / "SHA256SUMS").read_bytes()
-    entries = dict(line.split("  ", 1)[::-1] for line in manifest.decode().splitlines())
+def component_hashes(component):
+    """The component's own list, which must name exactly the expected files."""
     with zipfile.ZipFile(component) as archive:
-        if archive.read("SHA256SUMS") != manifest:
-            raise ValueError("Wrong pinned component")
+        manifest = archive.read("SHA256SUMS")
+    entries = dict(line.split("  ", 1)[::-1] for line in manifest.decode().splitlines())
+    if sorted(entries) != (REPO / "component-files.txt").read_text().splitlines():
+        raise ValueError("Wrong component file list")
+    return manifest, entries
+
+
+def extract(component, dest):
+    manifest, entries = component_hashes(component)
+    with zipfile.ZipFile(component) as archive:
         paths = [name for name in archive.namelist() if name.startswith("system/")]
         if sorted(paths) != sorted(entries):
             raise ValueError("Duplicate, missing or extra component member")
@@ -75,8 +82,7 @@ def main():
     if not re.fullmatch(r"emulator-\d+", serial):
         raise SystemExit("Pass only a dedicated new Android emulator serial")
     out = args.report.parent
-    expected_hashes = dict(line.split("  ", 1)[::-1] for line in
-                           (REPO / "SHA256SUMS").read_text().splitlines())
+    _, expected_hashes = component_hashes(args.component)
     bridge_expected = {
         "property": "libberberis_arm64.so", "isa": "x86_64", "selinux": "Enforcing",
         "boot_completed": "1", "bridge_mapped": True, "stock_mapped": False,

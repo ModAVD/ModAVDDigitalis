@@ -342,8 +342,8 @@ same product changes. The test job derives a private host-only sibling of
 the pinned packaging build entry point, checking the exact target block and
 build invocations before selecting the existing ARM64 host test target. The
 distribution job no longer generates Android test-only sources and keeps its
-original shipping bundle, host tests, Linux runner, and unchanged
-`SHA256SUMS` comparison. The Android forwarding runner compares the two
+original shipping bundle, host tests, Linux runner, and component
+file check. The Android forwarding runner compares the two
 source-pin receipts and verifies the host fixture archive's hashes before
 executing either independent fixture. The new compile job is a required
 dependency of both forwarding and all-checks. The exact accepted run passed

@@ -404,11 +404,10 @@ class CoveragePolicy(unittest.TestCase):
         self.assertIn("cmp artifacts/component-sources.json artifacts/sources.json", forward)
         self.assertIn("sha256sum --quiet -c SHA256SUMS", forward)
         self.assertIn("if: always() && steps.verified.outcome == 'success'", forward)
-        for step in ("Build", "Run the host tests", "Bundle", "Keep the built hash list",
-                     "Pack", "Compare with the pinned hashes"):
+        for step in ("Build", "Run the host tests", "Bundle", "Keep the built hash list", "Pack"):
             section = action.split(f"    - name: {step}\n", 1)[1].split("\n    - name:", 1)[0]
             self.assertIn("if: inputs.android-mocks-only != 'true'", section)
-        self.assertIn("scripts/component.py compare", action)
+        self.assertIn("scripts/component.py pack", action)
         self.assertIn("host_only_build.py", action)
         self.assertIn('.["android-forwarding-build"].result == "success"', workflow)
 

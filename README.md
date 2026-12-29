@@ -12,7 +12,7 @@ ModAVD 的 Windows 整包自带这个组件，新引擎的 Google Play 实例默
 |---|---|
 | `upstream.json` | 钉住的上游打包工具和转译器提交 |
 | `src/binary_translation/`、`src/native_bridge_support/` | 改过的完整源码树；迁移前的改动见[历史清单](docs/changes.md) |
-| `SHA256SUMS` | 组件 `system/` 目录下每个文件的哈希，构建结果必须和它一致 |
+| `component-files.txt` | 组件 `system/` 目录下该有的文件，构建结果多一个、少一个都不行 |
 | `VERSION`、`changelog.d/` | 组件版本和更新说明 |
 | [`bench/`](bench/README.md) | 测转译速度、核对浮点结果的工具，不进组件 |
 
@@ -27,7 +27,7 @@ git fetch <上游检出> <新提交>
 git apply --3way --directory=src/binary_translation upstream.diff
 ```
 
-解冲突，核对结果，更新 `upstream.json` 的转译器提交。更新 native bridge support 时换成它的目录，并把 `NATIVE_BRIDGE_PIN` 对齐打包工具的 Android 17 钉子。开 PR，每个新头的整套 CI 都要维护者批准。确实改变二进制时，测过 CI 产物后，从同一次运行的 `built-SHA256SUMS` 取新清单提交，下一轮 CI 必须对得上，不手工拼清单。仅搬源码时必须过原清单，不许换。
+解冲突，核对结果，更新 `upstream.json` 的转译器提交。更新 native bridge support 时换成它的目录，并把 `NATIVE_BRIDGE_PIN` 对齐打包工具的 Android 17 钉子。开 PR，每个新头的整套 CI 都要维护者批准。每个文件的哈希由 CI 生成，写在组件自带的 `SHA256SUMS` 里，不提交到仓库。只搬源码、不该改变成品时，拿改动前后两次运行的 `built-SHA256SUMS` 比一比，应当一样。
 
 ## 发版
 

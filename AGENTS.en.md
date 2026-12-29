@@ -15,14 +15,14 @@ The general rules (which language to write in, what goes in a PR description, ca
 
 ## Editing the source
 
-Edit the corresponding project under `src/`. Keep its upstream license notices. For a new upstream revision, apply the old-to-new diff to that tree, resolve conflicts and update its pin ([instructions](README.en.md#changing-the-source-or-updating-upstream)). Only take new binary hashes from the same CI run’s `built-SHA256SUMS`; never assemble them by hand. A source-only reorganization must match the existing hashes.
+Edit the corresponding project under `src/`. Keep its upstream license notices. For a new upstream revision, apply the old-to-new diff to that tree, resolve conflicts and update its pin ([instructions](README.en.md#changing-the-source-or-updating-upstream)). CI generates the binary hashes; do not commit them. For a source-only reorganization, `built-SHA256SUMS` must be the same in the runs before and after it. When a built file is added or removed, update `component-files.txt`.
 
 ## Test it yourself before you hand it in
 
 - This needs no build: `python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v`. It checks pin validation, clean source replacement and bundle hashes. On Windows use `python` instead of `python3`. If you changed `bench/workloads/android.py`, also run `python3 -B -I bench/workloads/test_android.py`.
 - If you changed component code or the upstream version, test the component built by CI on an instance, as described in [bench/README.en.md](bench/README.en.md). That only measures CPU translation speed, so run games as well. Say in the PR what you tested and how it went.
 - CI has no privacy scan. Before you push, scan with the script from ModAVD: `python <ModAVD repository>/scripts/privacy.py .`.
-- Once `SHA256SUMS` is replaced, the `component` check must pass before the PR is merged. PRs are merged through the merge queue, which requires only the summary check `all-checks`; when you add a job to `ci.yml`, add it to the `needs` of `all-checks` too.
+- PRs are merged through the merge queue, which requires only the summary check `all-checks`; when you add a job to `ci.yml`, add it to the `needs` of `all-checks` too.
 - On a PR, only the quick checks that take a few minutes start on their own. Building the component and everything after it waits until a member of `core-contributors` or `maintainers` in the ModAVD organization approves `full-ci` with "Review deployments" on the run page. `all-checks` does not pass before that, and every push needs a new approval. Get the quick checks green and the PR ready before you ask for one. AI tools do not approve unless a member has clearly told them to. The merge queue, main and the weekly run need no approval.
 
 ## Issues and releases

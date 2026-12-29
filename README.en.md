@@ -12,7 +12,7 @@ The ModAVD package for Windows includes this component, and Google Play instance
 |---|---|
 | `upstream.json` | The pinned commits of the upstream packaging tools and translator |
 | `src/binary_translation/`, `src/native_bridge_support/` | Complete modified source trees; [pre-migration changes](docs/changes.md) |
-| `SHA256SUMS` | The hash of every file under `system/` in the component. A build must match them |
+| `component-files.txt` | The files the component must have under `system/`. A build with a missing or extra file fails |
 | `VERSION`, `changelog.d/` | The component version and release notes |
 | [`bench/`](bench/README.en.md) | Tools that measure translation speed and check floating-point results. Not part of the component |
 
@@ -27,7 +27,7 @@ git fetch <upstream-checkout> <new>
 git apply --3way --directory=src/binary_translation upstream.diff
 ```
 
-Resolve conflicts, review the result and update the translator pin in `upstream.json`. For native bridge support use its directory and update `NATIVE_BRIDGE_PIN` to match the packaging tools' Android 17 pin. Open a PR; a maintainer must approve the full CI for each new head. For a change intended to alter the binaries, test the component from CI, take `built-SHA256SUMS` from that same run, commit it and require CI to match. Never splice manifests. For a source-only move the existing `SHA256SUMS` must match unchanged.
+Resolve conflicts, review the result and update the translator pin in `upstream.json`. For native bridge support use its directory and update `NATIVE_BRIDGE_PIN` to match the packaging tools' Android 17 pin. Open a PR; a maintainer must approve the full CI for each new head. CI generates the hash of every file into the component's own `SHA256SUMS`; they are not committed. When a change must not alter the binaries, compare `built-SHA256SUMS` from the runs before and after it. They must be the same.
 
 ## Releasing
 
