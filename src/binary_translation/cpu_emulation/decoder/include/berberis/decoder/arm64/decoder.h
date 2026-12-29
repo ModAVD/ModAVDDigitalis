@@ -217,6 +217,8 @@ class Decoder {
     kStgm,   // store tag multiple — NOP without MTE backing
     kStzgm,  // store tag multiple + zero block — tag NOP; block size is
              // GMID_EL1-defined (not emulated), so treated as a tag NOP
+    // Not FEAT_MTE, but it zeroes memory in the same way.
+    kDcZva,  // DC ZVA, Xt: zero the 64-byte block with the address in rt
   };
 
   struct MteLoadStoreArgs {
@@ -2589,6 +2591,18 @@ class Decoder {
       // riscv_flush_icache syscall; ARM64 has no such syscall.)
       if (op1 == 0b011 && crn == 0b0111 && op2 == 0b001) {
         switch (crm) {
+          case 0b0100:
+            // DC ZVA. DCZID_EL0.DZP prohibits it, and by the architecture it is then undefined.
+            // It zeroes a block all the same, on purpose: every Arm device permits it, so some
+            // programs never read DCZID_EL0. The size is the one they expect.
+            insn_consumer_->MteLoadStore({
+                .opcode = MteLoadStoreOpcode::kDcZva,
+                .rn = 0,
+                .rt = rt,
+                .imm = 0,
+                .op2 = 0b10,
+            });
+            return;
           case 0b0101:
             insn_consumer_->IcIvau(rt);
             return;
@@ -2603,9 +2617,8 @@ class Decoder {
             break;
         }
       }
-      // DC ZVA is undefined because DCZID_EL0.DZP prohibits it. As a NOP it would leave memory
-      // unchanged that the program expects to be zero. The others are DC operations of extensions
-      // that are not declared (DC CVADP, DC GVA, GCSPUSHM, ...), or not for user space (AT, TLBI).
+      // The others are DC operations of extensions that are not declared (DC CVADP, DC GVA,
+      // GCSPUSHM, ...), or not for user space (AT, TLBI).
       Undefined();
       return;
     }

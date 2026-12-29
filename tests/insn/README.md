@@ -527,7 +527,11 @@ place of a 9-bit displacement. `isolated.py` has the words, inputs, model and EL
   result must equal the answer computed from the architecture's definition of
   each condition. BLR XZR has both references. DC ZVA is judged by the
   DCZID_EL0 that the same process reads: a permitted DC ZVA clears exactly that
-  block, a prohibited one raises SIGILL.
+  block, a prohibited one clears 64 bytes.
+- **Deliberate difference from the architecture.** The translator reports DC ZVA as
+  prohibited (DCZID_EL0 = 0x10), so that programs use stores it can translate. The
+  architecture then makes DC ZVA undefined. It clears a 64-byte block instead: every
+  Arm device permits DC ZVA with that size, and some programs do not read DCZID_EL0.
 - **Tiers.** Lite and two-gear require a receipt at the measured PC.
   The standard warm-up selects an input that returns on both the old
   and new decoders. It skips BLR XZR and four CMPBR words on XZR
@@ -544,7 +548,7 @@ resolved 1,486 listed errors per mode across 236 words. The regular
 two-gear run measured 234 words in Heavy and the four XZR words in Lite.
 A separate check warmed each XZR word with its first fixed input and
 verified Heavy code at its PC before and after the eight measured inputs.
-BLR XZR and DC ZVA are no longer listed either. In the run below they still were wrong.
+BLR XZR and DC ZVA are no longer listed either. In the run below they were still wrong.
 
 [CI run 52372231883](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52372231883)
 recorded the same outcomes in all three modes.
@@ -557,7 +561,7 @@ recorded the same outcomes in all three modes.
 - **BLR XZR**: SIGSEGV with PC 0, si_addr 0 and the right X30, but si_code is
   SEGV_ACCERR (2) instead of SEGV_MAPERR (1).
 - **DC ZVA**: the guest reads DCZID_EL0 = 0x10, which prohibits the instruction.
-  It must raise SIGILL, but it does nothing and execution continues.
+  It did nothing and execution continued. Now it clears 64 bytes, see above.
 
 `test-isolated.py` checks all of this before the component is built: the list
 rules, the clock on processes that spin, sleep, answer late or exit, and the real

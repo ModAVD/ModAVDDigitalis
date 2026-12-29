@@ -437,6 +437,38 @@ TEST(GuestSignal, HandlerMakesCodeExecutable) {
   EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
 }
 
+// DC ZVA writes a whole block, but a fault has the address that the program gave.
+TEST(GuestSignal, AddressOfDcZvaFault) {
+  auto run = [] {
+    InitBerberis();
+    alignas(8) static const uint32_t code[] = {
+        0xd50b7420,  // dc zva, x0
+        0xd65f03c0,  // ret
+    };
+    alignas(8) static const uint32_t handler[] = {
+        0xf9400820,  // ldr x0, [x1, #16] (si_addr)
+        0xd2800bc8,  // mov x8, #94 (exit_group)
+        0xd4000001,  // svc #0
+    };
+    auto* shadow = GuestMapShadow::GetInstance();
+    shadow->SetExecutable(ToGuestAddr(code), sizeof(code));
+    shadow->SetExecutable(ToGuestAddr(handler), sizeof(handler));
+    Guest_sigaction action{}, old_action{};
+    action.guest_sa_sigaction = ToGuestAddr(handler);
+    action.sa_flags = SA_SIGINFO;
+    int error = 0;
+    if (!SetGuestSignalHandler(SIGSEGV, &action, &old_action, &error)) {
+      _exit(99);
+    }
+    void* page = mmap(nullptr, getpagesize(), PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    GuestCall call;
+    call.AddArgGuestAddr(ToGuestAddr(page) + 0x155);
+    call.RunVoid(ToGuestAddr(code));
+    _exit(98);
+  };
+  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0x55), "");  // The low byte of the address.
+}
+
 // Executing data and executing nothing at all differ in si_code only.
 TEST(GuestSignal, CodeOfNoExecFault) {
   auto run = [] {

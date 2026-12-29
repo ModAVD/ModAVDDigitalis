@@ -319,7 +319,11 @@ class Recorder {
   void Isb() { name = "Isb"; }
   void IcIvau(uint8_t) { name = "IcIvau"; }
   void MteDataProc(const Decoder::MteDataProcArgs&) { name = "MteDataProc"; }
-  void MteLoadStore(const Decoder::MteLoadStoreArgs&) { name = "MteLoadStore"; }
+  void MteLoadStore(const Decoder::MteLoadStoreArgs& a) {
+    name = "MteLoadStore";
+    opcode = static_cast<int>(a.opcode);
+    rt = a.rt;
+  }
   void FpIntConversion(const Decoder::FpIntConvArgs&) { name = "FpIntConversion"; }
   void FpMovImmediate(uint8_t, uint8_t, uint8_t) { name = "FpMovImmediate"; }
   void FpDataProc1(const Decoder::FpDataProc1Args&) { name = "FpDataProc1"; }
@@ -513,11 +517,17 @@ TEST(Arm64DecoderTest, SystemInstructionsOfUserSpace) {
   for (uint32_t word : {0xd50b7a20u, 0xd50b7b20u, 0xd50b7c20u, 0xd50b7e20u}) {
     EXPECT_STREQ(Decode(word).name, "Nop") << std::hex << word;
   }
+  for (uint32_t rt : {0u, 5u, 31u}) {
+    const Recorder zva = Decode(0xd50b7420 | rt);  // dc zva, x<rt>, prohibited but still executed
+    EXPECT_STREQ(zva.name, "MteLoadStore");
+    EXPECT_EQ(zva.opcode, static_cast<int>(Dec::MteLoadStoreOpcode::kDcZva));
+    EXPECT_EQ(zva.rt, static_cast<int>(rt));
+  }
   EXPECT_STREQ(Decode(0xd50b7520).name, "IcIvau");
   EXPECT_STREQ(Decode(0xd503319f).name, "Nop");                // dsb oshld
   EXPECT_STREQ(Decode(0xd5033a9f).name, "StoreStoreBarrier");  // dsb ishst
   const uint32_t undefined[] = {
-      0xd50b7420, 0xd50b7460, 0xd50b7480,              // dc zva, gva, gzva
+      0xd50b7460, 0xd50b7480,                          // dc gva, gzva
       0xd50b7d20,                                      // dc cvadp
       0xd5087620, 0xd508871f, 0xd5087800, 0xd508751f,  // dc ivac, tlbi, at, ic iallu
       0xd50b7380, 0xd50b7700,                          // cfp rctx, gcspushm
