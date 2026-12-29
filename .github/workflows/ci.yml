@@ -969,6 +969,10 @@ jobs:
           tar xzf artifacts/programs-reference.tar.gz
           (cd arm64-host-runner && sha256sum --quiet -c SHA256SUMS)
           (cd reference && sha256sum --quiet -c SHA256SUMS)
+          if [[ "$CATEGORY" == syscalls ]]; then
+            python3 -I -B tests/programs/binfmt.py setup arm64-host-runner reference/work \
+              "$RUNNER_TEMP/modavd-programs-binfmt" "$MODE" binfmt-arm64-exe.txt
+          fi
           # Disposable hosted runner only: establish original handler behavior,
           # then use a non-piped kernel pattern and RLIMIT_CORE=0 for the gates.
           cat /proc/sys/kernel/core_pattern | tee core-pattern-before.txt
@@ -1095,6 +1099,16 @@ jobs:
               > predicate-negative-context.log 2>&1 || failure=$?
             test "$failure" = 1
             grep -Fx 'MISMATCH interpret-only signal-context/rt_sigreturn/1/t0/r0: expected 4951, actual 0' predicate-negative-context.log
+            # This mutates an in-memory report value, never a guest address.
+            # Only the measured raw zero may match the alias pointer entry.
+            failure=0
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category "$CATEGORY" \
+              --mutate-label signal-altstack-alias-owned/sigaltstack/359/t0/r0 --mutate-value=-1 \
+              > predicate-negative-alias-value.log 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -F 'MISMATCH interpret-only signal-altstack-alias-owned/sigaltstack/359/t0/r0:' predicate-negative-alias-value.log | grep -F 'actual -1'
           elif [[ "$CATEGORY" == threads-process-memory-order ]]; then
             python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
               artifacts/programs-inventory.json reference/native actual \
@@ -1131,6 +1145,12 @@ jobs:
             exit 1
           fi
           echo 1 > mutation-status.txt
+      - name: Remove only the owned hosted ARM ELF fixture registration
+        if: ${{ always() && matrix.category == 'syscalls' }}
+        run: |
+          set -euo pipefail
+          python3 -I -B tests/programs/binfmt.py cleanup \
+            "$RUNNER_TEMP/modavd-programs-binfmt" binfmt-arm64-exe.txt
       - name: Restore the hosted runner core handler
         if: always()
         run: |
@@ -1148,6 +1168,7 @@ jobs:
             actual-negative/
             core-original/
             core-pattern-before.txt
+            binfmt-arm64-exe.txt
             isolated-negative.json
             isolated-negative.log
             mutation.log
@@ -1348,6 +1369,16 @@ jobs:
           grep -F '| syscall/fstat/field-dev | value checked | not run |' partial-coverage.md
           grep -Fx '| syscall/openat/descriptor-allocated | value checked | value checked | value checked | value checked |' partial-coverage.md
           echo "Negative control: missing fstat failed the gate and retained other observed results."
+      - name: Prove three transient requeue attempts cannot pass the coverage gate
+        run: |
+          set -euo pipefail
+          failure=0
+          python3 -I -B tests/programs/check.py summarize tests/programs/expectations.json \
+            artifacts/programs-inventory.json tests/programs/features.txt \
+            tests/programs/not-yet-tested.txt reports exhausted-requeue-coverage.md \
+            --simulate-exhausted-requeue > exhausted-requeue.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -F 'interpret-only/futex-cmp-requeue/actual: no clean final queue attempt' exhausted-requeue-coverage.md
       - name: Prove a missing category shard fails while retaining other categories
         run: |
           set -euo pipefail
@@ -1369,6 +1400,8 @@ jobs:
             partial-coverage.log
             missing-feature-coverage.md
             missing-feature.log
+            exhausted-requeue-coverage.md
+            exhausted-requeue.log
             retracted-coverage.md
             retracted-coverage.log
             moved-observation.log
