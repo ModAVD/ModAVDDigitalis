@@ -25,7 +25,7 @@ template <int ID,typename... A> struct D12Field<ID,void(*)(A...)> {
    e.push_back(ee.back()); a.push_back(aa.back());
  }
 };
-int mode, nulls; CallbackWords ex,got;
+int mode; unsigned nulls; CallbackWords ex,got;
 """
 def source(api,bt):
     lib="libcamera2ndk"

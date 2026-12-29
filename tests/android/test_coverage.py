@@ -1280,7 +1280,11 @@ class CoveragePolicy(unittest.TestCase):
             self.assertIn(f"#undef {name}",env)
             self.assertIn(f"jint D12_{name}(",env)
             self.assertNotIn(f"jint {name}(",env)
-        from upstream.d12_ndk import ACTIVE, FILE
+        from upstream.d12_ndk import ACTIVE, BIONIC, FILE
+        self.assertNotIn("D12.StackTop",BIONIC)
+        bionic_source=(Path(__file__).parent/"upstream/d12_bionic.cc").read_text()
+        self.assertNotIn("TEST(D12, StackTop)",bionic_source)
+        self.assertIn("unsigned nulls;",generated[1])
         self.assertEqual(len(ACTIVE & FILE),31)
         self.assertEqual(FILE-ACTIVE,{"File.Getdents","File.FdPrintf"})
 

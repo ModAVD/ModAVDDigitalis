@@ -33,17 +33,8 @@ TEST(D12, Stack) {
   const uintptr_t lo=reinterpret_cast<uintptr_t>(bottom), here=reinterpret_cast<uintptr_t>(&a);
   EXPECT_GE(here,lo); EXPECT_LT(here-lo,size);
 }
-TEST(D12, StackTop) {
-  auto top=Sym<uintptr_t(*)()>("__get_thread_stack_top"); ASSERT_NE(top,nullptr);
-  pthread_attr_t a; ASSERT_EQ(pthread_getattr_np(pthread_self(),&a),0);
-  void* bottom=nullptr; size_t size=0;
-  ASSERT_EQ(pthread_attr_getstack(&a,&bottom,&size),0); pthread_attr_destroy(&a);
-  const uintptr_t top_addr=top();
-  // pthread attributes include the full reserved extent; the thread's
-  // usable stack top is within it, above an ordinary live stack object.
-  EXPECT_GT(top_addr,reinterpret_cast<uintptr_t>(&a));
-  EXPECT_LE(top_addr,reinterpret_cast<uintptr_t>(bottom)+size);
-}
+// __get_thread_stack_top is not exported by the ARM64 public libc ABI.
+// Do not invoke an unavailable private entry in a guest GTest.
 TEST(D12, DetachedHandshake) {
   struct Context { sem_t start,done; int value=0; };
   static Context c;
