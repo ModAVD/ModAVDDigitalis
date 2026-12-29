@@ -187,7 +187,7 @@ def structures():
             else:
                 small = any(n in field.lower() for n in ("count", "index", "level", "layer"))
                 output.append(fill_value(m["type"], f"x.{field}", "p", "slot", small))
-        output += ["}", f"static void Read(const {typ}& x,Words& w) {{","(void)x;(void)w;"]
+        output.extend(["}", f"static void Read(const {typ}& x,Words& w) {{","(void)x;(void)w;"])
         for m in ms:
             field = m["name"]
             if field == "pNext":
@@ -196,13 +196,13 @@ def structures():
                 output.append(f"Each(x.{field},[&](const auto& e){{{read_value(m['type'],'e','w')}}});")
             else:
                 output.append(read_value(m["type"], f"x.{field}", "w"))
-        output += ["}", f"static void Header(const {typ}& x,Words& w) {{","(void)x;(void)w;"]
+        output.extend(["}", f"static void Header(const {typ}& x,Words& w) {{","(void)x;(void)w;"])
         for m in ms:
             if m["name"] == "pNext":
                 output.append("w.push_back(x.pNext!=nullptr);")
             elif m.get("stype"):
                 output.append("w.push_back(Bits(x.sType));")
-        output += ["}", "};"]
+        output.extend(["}", "};"])
 
     for t in sorted(TYPES):
         emit(t)
@@ -254,7 +254,7 @@ def structures():
         output += ["void Guard(Words& w) const {"]
         for i in range(len(chain)):
             output.append(f"n{i}.Guard(w);")
-        output += ["}", "};"]
+        output.extend(["}", "};"])
     return "\n".join(output+["}  // namespace berberis::c10",""])
 
 

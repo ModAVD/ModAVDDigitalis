@@ -67,8 +67,19 @@ def fixtures(bt,api,group):
             n=key.rsplit(":",1)[1]
             if not re.search(r'\{"'+re.escape(n)+r'"\s*,\s*DoCustomTrampoline_'+re.escape(n)+r'\s*,',table):
                 raise ValueError(f"Actual ordinary GLES KHR row changed: {n}")
-        gles=source_prefix((api/lib/"proxy"/(stem+"_trampolines.cc")).read_text(),
-                           "}  // namespace\n}  // namespace berberis")
+        # Unlike EGL/Vulkan, these two library sources invoke a macro
+        # rather than spelling InitProxyLibrary out. Keep the two real
+        # callback/query wrappers above the architecture-table boundary
+        # and leave the shipping registration out of this local fixture.
+        raw=(api/lib/"proxy"/(stem+"_trampolines.cc")).read_text()
+        anchor="#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM) && defined(__i386__)"
+        init=f'DEFINE_INIT_PROXY_LIBRARY("{lib}.so")'
+        if raw.count(anchor)!=1 or raw.count(init)!=1:
+            raise ValueError(f"Unexpected ordinary GLES source layout: {lib}")
+        gles=raw.split(anchor,1)[0].rstrip()
+        if "DEFINE_INIT_PROXY_LIBRARY(" in gles:
+            raise ValueError(f"Unexpected shipping GLES initialization: {lib}")
+        gles+="\n}  // namespace\n}  // namespace berberis\n"
         source=insert((HERE/"c10_gles_special.cc").read_text(),"// @GLES_SOURCE@",gles)
         source=source.replace("@GROUP@",group).replace("@LIB@",lib)
         files["digitalis_ci_c10_gles_special.cc"]=source
