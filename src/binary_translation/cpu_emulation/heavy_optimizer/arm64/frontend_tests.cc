@@ -663,11 +663,15 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AuthenticatedAndTaggedOffsets) {
       {0xf8e00420, -4096, 0},     // LDRAB X0, [X1, #-4096]
       {0xf825cc20, 736, 736},     // LDRAA X0, [X1, #736]!
       {0xf8fffc20, -8, -8},       // LDRAB X0, [X1, #-8]!
+      {0x69040820, 128, 0},       // STGP X0, X2, [X1, #128]
+      {0x68a00820, 0, -1024},     // STGP X0, X2, [X1], #-1024
+      {0x699f8820, 1008, 1008},   // STGP X0, X2, [X1, #1008]!
   };
   static uint64_t mem[1024];
   constexpr size_t kMiddle = std::size(mem) / 2;
   for (const auto& c : kCases) {
     const GuestAddr pc = ToGuestAddr(&c.insn);
+    const bool is_store = (c.insn >> 24) != 0xf8;
     for (int tier = 0; tier < 3; ++tier) {
       SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
       for (size_t i = 0; i < std::size(mem); ++i) {
@@ -693,9 +697,13 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AuthenticatedAndTaggedOffsets) {
       }
       const size_t index = kMiddle + c.offset / 8;
       EXPECT_EQ(state_.cpu.x[1], ToGuestAddr(&mem[kMiddle]) + c.writeback);
-      EXPECT_EQ(state_.cpu.x[0], 0x0123'4567'0000'0000 + index);
+      EXPECT_EQ(state_.cpu.x[0], is_store ? 0x1111'2222'3333'4444 : 0x0123'4567'0000'0000 + index);
       for (size_t i = 0; i < std::size(mem); ++i) {
-        ASSERT_EQ(mem[i], 0x0123'4567'0000'0000 + i);
+        const uint64_t old = 0x0123'4567'0000'0000 + i;
+        ASSERT_EQ(mem[i],
+                  is_store && i == index       ? 0x1111'2222'3333'4444
+                  : is_store && i == index + 1 ? 0x5555'6666'7777'8888
+                                               : old);
       }
     }
   }

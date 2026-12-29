@@ -3241,9 +3241,8 @@ class Decoder {
   }
 
   void DecodeLoadStorePair() {
-    // opc = bits[31:30]: 00=32-bit, 01=LDPSW (load-only, 32-bit element sign-
-    // extended to 64-bit), 10=64-bit. bit31 alone selects the access width; the
-    // low opc bit (bit30) marks the signed-word load. Missing bit30 silently
+    // opc = bits[31:30]: 00=32-bit, 01=LDPSW (32-bit element sign-extended to
+    // 64-bit) or STGP, 10=64-bit. Missing bit30 silently
     // zero-extends LDPSW — observed as hello-qt's libQt6Gui rasteriser walking a
     // negative path coordinate (e.g. -96) as +4294967200, blowing a DDA endpoint
     // up to ~2^26 so the fill loop never converges (blank render).
@@ -3264,11 +3263,17 @@ class Decoder {
 
     LoadStoreSize size = is_64bit ? LoadStoreSize::k64bit : LoadStoreSize::k32bit;
     uint8_t scale = is_64bit ? 3 : 2;
+    bool is_signed = is_load && !is_64bit && opc_low;  // LDPSW
+    // opc=01 stores with STGP (FEAT_MTE): two X registers, and the offset counts 16-byte granules.
+    // Without tagged memory there is no tag to store.
+    if (opc_low && !is_load) {
+      size = LoadStoreSize::k64bit;
+      scale = 4;
+    }
     int32_t offset = SignExtend<7>(imm7) << scale;
 
     bool is_preindex = (type == 0b11);
     bool is_postindex = (type == 0b01);
-    bool is_signed = is_load && !is_64bit && opc_low;  // LDPSW
 
     const LoadStorePairArgs args = {
         .rt1 = rt1,

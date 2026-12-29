@@ -125,6 +125,7 @@ class Recorder {
   }
   void LoadStorePair(const Decoder::LoadStorePairArgs& a) {
     name = "LoadStorePair";
+    offset = a.offset;
     rt = a.rt1;
     rt2 = a.rt2;
     rn = a.rn;
@@ -773,6 +774,35 @@ TEST(Arm64DecoderTest, UndeclaredLoadStoreExtensions) {
   EXPECT_STREQ(Decode(0x99000020).name, "LoadStoreExclusive");  // stlur w0, [x1]
   EXPECT_STREQ(Decode(0x0d408420).name, "AdvSimdSingleStruct");  // ld1 {v0.d}[0], [x1]
   EXPECT_STREQ(Decode(0x0dc18420).name, "AdvSimdSingleStruct");  // ld1 {v0.d}[0], [x1], x1
+}
+
+TEST(Arm64DecoderTest, StoreTaggedPair) {
+  struct Row {
+    uint32_t enc;
+    int32_t offset;
+    bool pre, post;
+  };
+  const Row rows[] = {
+      {0x69040820, 128, false, false},  // stgp x0, x2, [x1, #128]
+      {0x68a00820, -1024, false, true},  // stgp x0, x2, [x1], #-1024
+      {0x699f8820, 1008, true, false},  // stgp x0, x2, [x1, #1008]!
+  };
+  for (const auto& r : rows) {
+    const Recorder rec = Decode(r.enc);
+    SCOPED_TRACE(::testing::Message() << std::hex << r.enc);
+    EXPECT_STREQ(rec.name, "LoadStorePair");
+    EXPECT_EQ(rec.offset, r.offset);
+    EXPECT_EQ(rec.size, 64);
+    EXPECT_TRUE(rec.is_store);
+    EXPECT_FALSE(rec.is_signed);
+    EXPECT_EQ(rec.is_preindex, r.pre);
+    EXPECT_EQ(rec.is_postindex, r.post);
+    EXPECT_EQ(rec.rt, 0);
+    EXPECT_EQ(rec.rt2, 2);
+    EXPECT_EQ(rec.rn, 1);
+  }
+  EXPECT_EQ(Decode(0xa9010440).offset, 16);  // stp x0, x1, [x2, #16]
+  EXPECT_EQ(Decode(0x69410440).offset, 8);   // ldpsw x0, x1, [x2, #8]
 }
 
 TEST(Arm64DecoderTest, LoadAuthenticated) {

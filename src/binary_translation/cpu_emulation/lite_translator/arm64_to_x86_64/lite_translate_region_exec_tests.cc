@@ -19377,6 +19377,21 @@ TEST_F(Arm64LiteTranslateRegionTest, Frint64zVector2D) {
   EXPECT_DOUBLE_EQ(out[1], -9223372036854775808.0);  // > INT64_MAX -> saturate
 }
 
+// STZ2G zeroes two 16-byte granules from any granule on, not a 32-byte block.
+TEST_F(Arm64LiteTranslateRegionTest, Stz2gNeedsNo32ByteAlignment) {
+  alignas(32) static uint8_t buf[96];
+  memset(buf, 0xA5, sizeof(buf));
+  state_.cpu.x[1] = ToGuestAddr(&buf[16]);
+  static const uint32_t stz2g[] = {0xD9E02820u};  // stz2g x0, [x1, #32]
+  state_.cpu.insn_addr = ToGuestAddr(stz2g);
+  InterpretInsn(&state_);
+  EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(stz2g) + 4);
+  EXPECT_EQ(state_.cpu.x[1], ToGuestAddr(&buf[16]));
+  for (size_t i = 0; i < sizeof(buf); ++i) {
+    EXPECT_EQ(buf[i], i >= 48 && i < 80 ? 0 : 0xA5) << i;
+  }
+}
+
 // LDGM/STGM/STZGM (FEAT_MTE tag-block): without MTE
 // backing, LDGM reads tags as zero (Rt=0) and STGM/STZGM are tag NOPs.
 TEST_F(Arm64LiteTranslateRegionTest, LdgmStgmStzgmTagBlock) {

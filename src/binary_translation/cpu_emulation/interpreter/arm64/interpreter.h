@@ -1102,9 +1102,9 @@ class Interpreter {
   //   op2=01 (post-index): addr = Xn,       writeback Xn = Xn + imm.
   //   op2=10 (offset):     addr = Xn + imm, no writeback.
   //   op2=11 (pre-index):  addr = Xn + imm, writeback Xn = Xn + imm.
-  // The effective address must be granule-aligned (16 for the 'g' forms,
-  // 32 for the '2g' forms); we mask defensively before zeroing so a
-  // misaligned guest address can't tear a host page.
+  // The effective address must be aligned to 16 bytes, for the '2g' forms
+  // too; we mask defensively before zeroing so a misaligned guest address
+  // can't tear a host page.
   void MteLoadStore(const Decoder::MteLoadStoreArgs& args) {
     CHECK(!exception_raised_);
 
@@ -1155,8 +1155,8 @@ class Interpreter {
         break;
       }
       case Decoder::MteLoadStoreOpcode::kStz2g: {
-        // Zero the 32-byte granule containing access_addr.
-        uint64_t aligned = access_addr & ~uint64_t{0x1F};
+        // Zero the 16-byte granule containing access_addr and the next one.
+        uint64_t aligned = access_addr & ~uint64_t{0x0F};
         for (int i = 0; i < 32; i += 8) {
           if (FaultyStore(ToHostAddr<void>(ApplyTbi(aligned + i)), 8, 0)) {
             HandleMemoryFault(aligned + i);
