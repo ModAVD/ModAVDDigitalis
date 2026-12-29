@@ -498,3 +498,67 @@ vectors) and 28/28 remaining (56/56 vectors); these exact earlier raw
 measurements do not establish the strengthened fourth-revision checks
 or whole-run acceptance. Shipping build and pinned SHA gate are
 unchanged. No local compilation or testing is performed.
+
+
+## Batch 9 first ordinary value measurement (C9)
+
+This is the first measurement of previously pending named JNI operations
+and ordinary EGL/GLES/Vulkan dynamic procedures. The baseline is the
+maintainer-merged ModAVD/ModAVDDigitalis#72 (main ccad2d0f). The
+existing checked/pending ledger (7,380 / 10,316 / 17,696 required) and
+all earlier test paths remain unchanged in this first measurement.
+Candidates, unsupported lookups, incomplete results, and ordinary value
+differences are separate; no candidate is represented as already passed.
+
+* The JNI catalogue has 229 JNIEnv slots plus all five JavaVM slots.
+  Its ordered signatures agree with the Android17 public JNI header
+  (the 31 A-form jvalue pointers are const-qualified in that header).
+  Every fake target has its own identity and a typed signature and
+  independent slot-offset assertion. The actual original product
+  jni_trampolines.cc and generated headers (not a second implementation)
+  wrap the two owned fake JNIEnv objects and one owned fake JavaVM.
+  Two independent ordinary vectors call each wrapped slot from the guest
+  ABI frame, recording argument values, actual target identity, host
+  receiver, return bits, applicable out values and return PC. Ordinary
+  method calls include A, V and direct variadic variants, public AAPCS64
+  GP and FP stack spills, default float promotion, and signed/narrow
+  values. RegisterNatives records its actual method record and uses the
+  real guest-JNI callback wrapper to enter a self-contained ARM64
+  function, checking owned output words and its return. Field/array/
+  reference/string, two-way environment/VM mapping and other ordinary
+  entries are included. The JVM and all method data are process-local
+  test stand-ins; no real Java class loading, abort, service or platform
+  policy is exercised. Existing real Android JNI scenarios are preserved.
+* The dynamic catalog covers all 4,202 previously pending proc names. It
+  records independent public Khronos/ANGLE/Android registry declarations
+  and separates ordinary scalar/handle/address ABI candidates from
+  structure, callback, pNext and platform-specific forms. The ordinary
+  candidates (3,444 EGL/GLES and 231 Vulkan) genuinely call the prepared
+  eglGetProcAddress (including its actual ANGLE chain) or the device/
+  instance Vulkan lookup wrapper. The fake host records exact requested
+  name, applicable handle, expected address, each target's unique ID,
+  every public typed argument, result and returned PC. Only an actual
+  kHostWrapped cache entry is invoked. All buffers and handles are
+  bounded owned local test stand-ins; pointer ABI transport does not
+  demonstrate actual pointee semantics or a real graphics operation.
+  A genuine null from the registered lookup is reported separately as
+  unsupported, not an observed successful value. The actual lookup
+  route and original source registrations remain checkable.
+* There are four parallel independent hosted host-only compile groups:
+  JNI (234 entries), EGL 0/1 (1,722 each) and Vulkan (231). Name-specific
+  fake targets delegate to shared bodies for the same public signature;
+  each raw result is isolated, and each group retains its own compile
+  and execution logs. All four run only after the existing approval
+  gate. Source pins and packed binary SHA are independently compared
+  with the shipping component. Actual wrong-slot/identity, missing or
+  extra argument and width controls must produce their exact intended
+  mismatch; the raw parser also independently rejects missing or extra
+  vectors. Candidate summary re-parses every group; one group's failure
+  does not erase the others. All new jobs are covered by all-checks.
+  Build times will be reported from CI; subdivide again if a group
+  exceeds the 25-minute compile target. No Windows-local build or test.
+
+The first candidate run covers 3,909 keys / 7,818 intended vectors, but
+only exact independently verified hosted results can change the ledger
+in a subsequent reviewed registration. Refer to mock/PENDING-ABI.md and
+the named catalogues for all omitted forms.

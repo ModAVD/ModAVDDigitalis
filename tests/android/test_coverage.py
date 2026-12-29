@@ -1166,6 +1166,63 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(integrated.count('"digitalis_ci_remaining_aggregate.cc"'), 1)
         self.assertEqual(integrated.count('"libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"'), 1)
 
+
+    def test_c9_candidate_inventory_and_actual_receipt_policy(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from c9_jni import cases as jni_cases, generated
+        from c9_procs import catalog, cases as proc_cases, GROUPS, group_rows, wide_argument, fnsig
+        from c9_receipts import parse, negative_ok
+        jni = jni_cases()
+        self.assertEqual(len(jni), 234)
+        self.assertEqual(sum(k.startswith("jnienv:") for k in jni), 229)
+        self.assertEqual(sum(k.startswith("javavm:") for k in jni), 5)
+        source = generated()
+        self.assertEqual(source.count("static_assert(offsetof(JNINativeInterface,"),229)
+        self.assertIn("WrapGuestJNIFunction",source)
+        self.assertIn("VaFixture fixture",source)
+        self.assertIn("MakeJavaArgs",source)
+        self.assertIn("negative_wrong_slot",source)
+        rows = catalog()
+        self.assertEqual(len(rows),4202)
+        groups=[set(proc_cases(group)) for group in GROUPS]
+        self.assertEqual([len(g) for g in groups],[1722,1722,231])
+        self.assertEqual(len(set().union(*groups)),3675)
+        self.assertEqual(set().union(*groups),{k for k,v in rows.items() if v["category"]=="ordinary"})
+        for group in GROUPS:
+            self.assertTrue(any(wide_argument(row) for row in group_rows(group)))
+            self.assertTrue(all(fnsig(row) for row in group_rows(group)))
+        self.assertFalse(any("DebugMessageCallback" in k for k in set().union(*groups)))
+        key="proc:egl:glUniform1i"
+        spec={"test":"DISABLED_DigitalisC9Egl0.glUniform1i","vectors":2,"lookup":True}
+        def log(e,a,*,failed=False):
+            def enc(words): return "".join(f"{word:x}," for word in words)
+            status="FAILED" if failed else "OK"
+            return ("".join(f"C9\t{key}\t{i}\t{enc(e)}\t{enc(a)}\n" for i in (0,1))
+                    + f"[  {status}  ] {spec['test']} (1 ms)\n")
+        good=[13,1,1,0,9,1,1,0,1,4,1,1,18,0x100000008]
+        row=parse(log(good,good),key,spec,0)
+        self.assertEqual(row["status"],"observed")
+        wrong=good.copy();wrong[4]=10;wrong[12]=19
+        row=parse(log(good,wrong,failed=True),key,spec,1)
+        self.assertTrue(negative_ok(row,{"fault":"Identity"}))
+        wrong[13]=0
+        self.assertFalse(negative_ok(parse(log(good,wrong,failed=True),key,spec,1),{"fault":"Identity"}))
+        narrowed=good.copy();narrowed[13]=8
+        self.assertTrue(negative_ok(parse(log(good,narrowed,failed=True),key,spec,1),{"fault":"Width"}))
+        dropped=good[:-1];dropped[0]-=1
+        self.assertTrue(negative_ok(parse(log(good,dropped,failed=True),key,spec,1),{"fault":"DropArg"}))
+        raised=good+[0x9abc];raised[0]+=1
+        self.assertTrue(negative_ok(parse(log(good,raised,failed=True),key,spec,1),{"fault":"ExtraArg"}))
+        raw=log(good,good)
+        with self.assertRaises(ValueError): parse(raw.split("\n",1)[1],key,spec,0)
+        with self.assertRaises(ValueError): parse(raw+raw.splitlines()[0]+"\n",key,spec,0)
+        with self.assertRaises(ValueError): parse(raw.replace("C9\t"+key+"\t1","C9\tother\t1"),key,spec,0)
+        unsupported=(f"C9_UNSUPPORTED\t{key}\t0\t0\t0\nC9_UNSUPPORTED\t{key}\t1\t0\t0\n"
+                     f"[  OK  ] {spec['test']} (1 ms)\n")
+        self.assertEqual(parse(unsupported,key,spec,0)["status"],"unsupported")
+        with self.assertRaises(ValueError): parse(unsupported+raw,key,spec,0)
+        with self.assertRaises(ValueError): parse(unsupported,key,spec,1)
+
     def test_remaining_ordinary_callback_source_and_receipts(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from remaining_forwarding import (cases, parse_case, callback_keys, AGGREGATE, WORDS,

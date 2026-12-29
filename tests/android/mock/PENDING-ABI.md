@@ -92,3 +92,46 @@ identity and nonzero-field checks still need exact hosted receipts.
 The registry is 7,380 checked and 10,316 pending of 17,696 required.
 Actual pNext chain conversion and all other pending dynamic/handwritten
 names and real pointee/service semantics remain unmeasured.
+
+
+## Batch 9 public declaration inventory (first measurement)
+
+The C9 catalogue covers the exact 4,202 previously pending dynamic
+names, not merely exports found in a proxy DSO. Independent declaration
+sources (public revisions) are:
+
+* JNI libnativehelper android17-release 5b63a7e308ca88c5c4a2a74dfda9c73ed17cfebb,
+  Android JNI header include_jni/jni.h.
+* Khronos OpenGL-Registry XML 6af574a14089ccfee87efe230ebcdd8742859813,
+  EGL-Registry XML aa39a34729e6d20b0b982e279c351976a5c91075.
+* ANGLE's public gl_angle_ext.xml and egl_angle_ext.xml
+  3520225609ec9b75e347a52147aa219cd7cab44f.
+* Android17 Vulkan-Headers registry
+  ee4343a1f27d9faca189b9ac2c064254e23ba2e2 (including Android extensions);
+  normal Vulkan signatures also compile against the actual public PFN
+  declarations. Android hardware/private-header and one SC-registry
+  name without a core PFN use the exact independent XML declaration.
+
+| Primary classification (disjoint) | EGL/GLES | Vulkan |
+| --- | ---: | ---: |
+| Ordinary scalar, handle, address transport candidate | 3444 | 231 |
+| Function pointer / callback form | 7 | 130 |
+| Structure with pNext | 0 | 309 |
+| Other structure array | 0 | 41 |
+| Other structure | 2 | 20 |
+| Other platform / type | 0 | 18 |
+| Variadic | 0 | 0 |
+| Total pending names catalogued | 3453 | 749 |
+
+Some forms have multiple out-of-scope characteristics; use the primary
+classification in c9-procs.tsv to count each named entry once. No actual
+pNext chain, structure-array/content, callback or foreign-platform
+call is credited by this ordinary batch; typed opaque address transport
+does not measure pointee semantics. EGL's Vulkan image-export structure
+form remains pending even though its declared parameters include void
+pointers. The 527 excluded names remain in the pending list. A genuinely
+null product lookup is reported with the lookup call count and source
+registration path as an unsupported result, neither a value pass nor
+a value failure. All 234 JNI named slots are separately selected.
+Candidate registration count 3,909; not yet measured or accepted,
+and none is moved out of the verified pending ledger in the initial run.
