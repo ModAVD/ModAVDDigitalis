@@ -25,7 +25,6 @@
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <iterator>
 
 #include "berberis/assembler/x86_64.h"
@@ -65,24 +64,6 @@ struct HeavyBailStats {
 };
 HeavyBailStats g_heavy_bail_stats;
 
-// Dump the histogram to the trace every N bails; 0 (default) disables periodic
-// dumps. Mirrors GetGearUpMinInsns' ConfigStr pattern.
-size_t GetHeavyBailDumpEvery() {
-  static const size_t value = []() -> size_t {
-    static ConfigStr config("BERBERIS_HEAVY_BAIL_DUMP_EVERY", "berberis.heavy_bail_dump_every");
-    const char* str = config.get();
-    if (str) {
-      char* end = nullptr;
-      unsigned long parsed = strtoul(str, &end, 10);
-      if (end != str && (*end == '\0' || *end == '\n')) {
-        return static_cast<size_t>(parsed);
-      }
-    }
-    return 0;  // disabled
-  }();
-  return value;
-}
-
 void DumpHeavyBailStats() {
   TRACE("heavy-bail histogram: total=%" PRIu64,
         g_heavy_bail_stats.total.load(std::memory_order_relaxed));
@@ -103,8 +84,8 @@ void DumpHeavyBailStats() {
 // lookup that bit-matches the interpreter's UnsignedRecipEstimate/RSqrtEstimate. This
 // mirrors the identical table the lite translator builds; kept self-contained here so
 // the heavy backend takes no cross-file dependency.
-const uint32_t* BuildHeavyUnsignedEstimateTable(bool is_rsqrt) {
-  uint32_t* t = new uint32_t[512];
+constexpr std::array<uint32_t, 512> BuildHeavyUnsignedEstimateTable(bool is_rsqrt) {
+  std::array<uint32_t, 512> t{};
   for (int idx = 0; idx < 512; ++idx) {
     uint32_t r;
     if (!is_rsqrt) {
@@ -140,9 +121,9 @@ const uint32_t* BuildHeavyUnsignedEstimateTable(bool is_rsqrt) {
   return t;
 }
 const uint32_t* HeavyUnsignedEstimateTable(bool is_rsqrt) {
-  static const uint32_t* const kRecpe = BuildHeavyUnsignedEstimateTable(false);
-  static const uint32_t* const kRsqrte = BuildHeavyUnsignedEstimateTable(true);
-  return is_rsqrt ? kRsqrte : kRecpe;
+  static constexpr auto kRecpe = BuildHeavyUnsignedEstimateTable(false);
+  static constexpr auto kRsqrte = BuildHeavyUnsignedEstimateTable(true);
+  return (is_rsqrt ? kRsqrte : kRecpe).data();
 }
 
 // What the inline FRECPE and FRSQRTE of FP32 lanes read, by address. Arm defines
@@ -250,11 +231,11 @@ struct alignas(16) StructPermuteMask {
 };
 using StructPermuteMasks = std::array<StructPermuteMask, kStructMaxRegs * kStructMaxChunks>;
 
-int StructTotalBytes(int num_regs, bool q) {
+constexpr int StructTotalBytes(int num_regs, bool q) {
   return num_regs * (q ? 16 : 8);
 }
 
-StructPermuteMasks BuildStructPermuteMasks(bool is_store, int num_regs, int size, bool q) {
+constexpr StructPermuteMasks BuildStructPermuteMasks(bool is_store, int num_regs, int size, bool q) {
   StructPermuteMasks masks{};
   for (auto& mask : masks) {
     std::fill(std::begin(mask.bytes), std::end(mask.bytes), uint8_t{0x80});
@@ -276,17 +257,17 @@ StructPermuteMasks BuildStructPermuteMasks(bool is_store, int num_regs, int size
   return masks;
 }
 
-// Indexed by [is_store][num_regs - 2][size][q]; built once and never freed,
-// since translated code reads the masks by address.
+// Indexed by [is_store][num_regs - 2][size][q]. Translated code reads the masks
+// by address.
 const StructPermuteMasks& GetStructPermuteMasks(bool is_store, int num_regs, int size, bool q) {
   using Table = std::array<StructPermuteMasks, 2 * 3 * 4 * 2>;
-  static const Table* const kTable = [] {
-    auto* table = new Table;
+  static constexpr Table kTable = [] {
+    Table table{};
     for (int st = 0; st < 2; st++) {
       for (int n = 2; n <= 4; n++) {
         for (int s = 0; s < 4; s++) {
           for (int qq = 0; qq < 2; qq++) {
-            (*table)[((st * 3 + (n - 2)) * 4 + s) * 2 + qq] =
+            table[((st * 3 + (n - 2)) * 4 + s) * 2 + qq] =
                 BuildStructPermuteMasks(st != 0, n, s, qq != 0);
           }
         }
@@ -294,7 +275,7 @@ const StructPermuteMasks& GetStructPermuteMasks(bool is_store, int num_regs, int
     }
     return table;
   }();
-  return (*kTable)[(((is_store ? 1 : 0) * 3 + (num_regs - 2)) * 4 + size) * 2 + (q ? 1 : 0)];
+  return kTable[(((is_store ? 1 : 0) * 3 + (num_regs - 2)) * 4 + size) * 2 + (q ? 1 : 0)];
 }
 
 // The first value that fails a tag check, see HeavyOptimizeParams::get_failed_tag_checks.

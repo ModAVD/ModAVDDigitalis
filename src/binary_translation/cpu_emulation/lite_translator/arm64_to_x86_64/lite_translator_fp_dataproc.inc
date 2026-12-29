@@ -761,8 +761,8 @@
   // for URECPE, top two bits clear for URSQRTE — is encoded in that field's
   // high bits), so a 512-entry table per op lets the JIT do a per-lane lookup
   // that bit-matches the interpreter's UnsignedRecipEstimate/RSqrtEstimate.
-  static const uint32_t* BuildUnsignedEstimateTable(bool is_rsqrt) {
-    uint32_t* t = new uint32_t[512];
+  static constexpr std::array<uint32_t, 512> BuildUnsignedEstimateTable(bool is_rsqrt) {
+    std::array<uint32_t, 512> t{};
     for (int idx = 0; idx < 512; ++idx) {
       uint32_t r;
       if (!is_rsqrt) {
@@ -798,8 +798,8 @@
     return t;
   }
   static const uint32_t* UnsignedEstimateTable(bool is_rsqrt) {
-    static const uint32_t* const kRecpe = BuildUnsignedEstimateTable(false);
-    static const uint32_t* const kRsqrte = BuildUnsignedEstimateTable(true);
-    return is_rsqrt ? kRsqrte : kRecpe;
+    static constexpr auto kRecpe = BuildUnsignedEstimateTable(false);
+    static constexpr auto kRsqrte = BuildUnsignedEstimateTable(true);
+    return (is_rsqrt ? kRsqrte : kRecpe).data();
   }
 
