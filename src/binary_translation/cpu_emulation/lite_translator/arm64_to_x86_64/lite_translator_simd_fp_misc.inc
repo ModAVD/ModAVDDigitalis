@@ -127,7 +127,7 @@
       return;
     }
     if (args.size == 0b01) {
-      // FP16 vector FCMA JIT
+      // Preserve the existing U=0 path. HalfComplex handles real FP16 FCMA.
       //
       // Lower FP16 FCADD/FCMLA via F16C round-trip: widen each operand
       // half (4 FP16 lanes = 2 complex pairs) to FP32, run the FP32
@@ -473,126 +473,6 @@
       CallFpHelper(RunFcmla, PackFcmlaArgs(args, args.index + 1), CaptureCallerSavedRegs());
       return;
     }
-    if (args.size == 0b01) {
-      // FP16 indexed FCMLA JIT
-      //
-      // Lower FP16-indexed FCMLA via F16C round-trip on each half: read
-      // the indexed complex pair Vm[2*index : 2*index+1] (2 FP16) into
-      // a working XMM, widen to 4 FP32 lanes via a single Vcvtph2ps
-      // (covering the 4-FP16 chunk that contains the pair), broadcast
-      // the indexed pair across both 4-FP32-lane halves via PSHUFD,
-      // then run the FP32-indexed FCMLA core on each output half.
-      //
-      // Byte offset of the indexed pair in Vm is (index*4); the 8-byte
-      // chunk containing the pair starts at ((index/2)*8). Within that
-      // chunk after Vcvtph2ps, the pair is at FP32 lanes 0..1 (index
-      // even) or 2..3 (index odd) — broadcast with PSHUFD imm=0x44 or
-      // 0xEE respectively.
-      if (!host_platform::kHasF16C) { success_ = false; return; }
-
-      SimdRegister xmm_n_fp16 = AllocTempSimdReg();
-      SimdRegister xmm_m_fp16 = AllocTempSimdReg();
-      SimdRegister xmm_d_fp16 = AllocTempSimdReg();
-      SimdRegister xmm_sign_fp16 = AllocTempSimdReg();
-      SimdRegister xmm_lane_fp16 = AllocTempSimdReg();
-      if (!success()) { return; }
-      SimdRegister xmm_lo_save_fp16 = no_simd_register;
-      if (args.q) {
-        xmm_lo_save_fp16 = AllocTempSimdReg();
-        if (xmm_lo_save_fp16 == no_simd_register) { success_ = false; return; }
-      }
-
-      int8_t broadcast_imm =
-          ((args.index & 1) == 0) ? int8_t{0x44}
-                                  : static_cast<int8_t>(0xEE);
-      int32_t src_n_off_fp16 = VRegOffset(args.rn);
-      int32_t src_m_off_fp16 = VRegOffset(args.rm);
-      int32_t dst_off_fp16 = VRegOffset(args.rd);
-      int32_t vm_load_off = src_m_off_fp16 + (args.index / 2) * 8;
-
-      auto emit_fp32_core = [&](SimdRegister rn, SimdRegister rm,
-                                SimdRegister rd, SimdRegister rsign,
-                                SimdRegister rlane) -> SimdRegister {
-        as_.Pcmpeqd(rsign, rsign);
-        as_.Pslld(rsign, static_cast<int8_t>(31));
-        switch (args.rot) {
-          case 0:
-            break;
-          case 1:
-            as_.Shufps(rm, rm, static_cast<int8_t>(0xB1));
-            as_.Pcmpeqd(rlane, rlane);
-            as_.Psrlq(rlane, static_cast<int8_t>(32));
-            as_.Pand(rsign, rlane);
-            as_.Xorps(rm, rsign);
-            break;
-          case 2:
-            as_.Xorps(rm, rsign);
-            break;
-          default:  // case 3
-            as_.Shufps(rm, rm, static_cast<int8_t>(0xB1));
-            as_.Pcmpeqd(rlane, rlane);
-            as_.Psllq(rlane, static_cast<int8_t>(32));
-            as_.Pand(rsign, rlane);
-            as_.Xorps(rm, rsign);
-            break;
-        }
-        if (args.rot == 0 || args.rot == 2) {
-          as_.Pshufd(rn, rn, static_cast<int8_t>(0xA0));
-        } else {
-          as_.Pshufd(rn, rn, static_cast<int8_t>(0xF5));
-        }
-        as_.Mulps(rn, rm);
-        as_.Addps(rd, rn);
-        return rd;
-      };
-
-      if (!args.q) {
-        // .4H indexed: 2 output pairs (lanes 0..3).
-        as_.Movq(xmm_n_fp16, {.base = Assembler::rbp, .disp = src_n_off_fp16});
-        as_.Vcvtph2ps(xmm_n_fp16, xmm_n_fp16);
-        as_.Movq(xmm_d_fp16, {.base = Assembler::rbp, .disp = dst_off_fp16});
-        as_.Vcvtph2ps(xmm_d_fp16, xmm_d_fp16);
-        as_.Movq(xmm_m_fp16, {.base = Assembler::rbp, .disp = vm_load_off});
-        as_.Vcvtph2ps(xmm_m_fp16, xmm_m_fp16);
-        as_.Pshufd(xmm_m_fp16, xmm_m_fp16, broadcast_imm);
-        SimdRegister xmm_res = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
-                                              xmm_d_fp16, xmm_sign_fp16,
-                                              xmm_lane_fp16);
-        as_.Vcvtps2ph(xmm_res, xmm_res, int8_t{0});
-        as_.Movdqu({.base = Assembler::rbp, .disp = dst_off_fp16}, xmm_res);
-      } else {
-        // .8H indexed: 4 output pairs (lanes 0..7). Two passes.
-        as_.Movq(xmm_n_fp16, {.base = Assembler::rbp, .disp = src_n_off_fp16});
-        as_.Vcvtph2ps(xmm_n_fp16, xmm_n_fp16);
-        as_.Movq(xmm_d_fp16, {.base = Assembler::rbp, .disp = dst_off_fp16});
-        as_.Vcvtph2ps(xmm_d_fp16, xmm_d_fp16);
-        as_.Movq(xmm_m_fp16, {.base = Assembler::rbp, .disp = vm_load_off});
-        as_.Vcvtph2ps(xmm_m_fp16, xmm_m_fp16);
-        as_.Pshufd(xmm_m_fp16, xmm_m_fp16, broadcast_imm);
-        SimdRegister xmm_res1 = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
-                                               xmm_d_fp16, xmm_sign_fp16,
-                                               xmm_lane_fp16);
-        as_.Vcvtps2ph(xmm_res1, xmm_res1, int8_t{0});
-        as_.Movdqa(xmm_lo_save_fp16, xmm_res1);
-
-        as_.Movq(xmm_n_fp16, {.base = Assembler::rbp, .disp = src_n_off_fp16 + 8});
-        as_.Vcvtph2ps(xmm_n_fp16, xmm_n_fp16);
-        as_.Movq(xmm_d_fp16, {.base = Assembler::rbp, .disp = dst_off_fp16 + 8});
-        as_.Vcvtph2ps(xmm_d_fp16, xmm_d_fp16);
-        as_.Movq(xmm_m_fp16, {.base = Assembler::rbp, .disp = vm_load_off});
-        as_.Vcvtph2ps(xmm_m_fp16, xmm_m_fp16);
-        as_.Pshufd(xmm_m_fp16, xmm_m_fp16, broadcast_imm);
-        SimdRegister xmm_res2 = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
-                                               xmm_d_fp16, xmm_sign_fp16,
-                                               xmm_lane_fp16);
-        as_.Vcvtps2ph(xmm_res2, xmm_res2, int8_t{0});
-        as_.Pslldq(xmm_res2, int8_t{8});
-        as_.Por(xmm_res2, xmm_lo_save_fp16);
-        as_.Movdqu({.base = Assembler::rbp, .disp = dst_off_fp16}, xmm_res2);
-      }
-      return;
-    }
-
     if (args.size != 0b10) {
       // FP64-indexed (size=0b11) is reserved by the architecture;
       // size=0b00 is unreachable via the decoder. Bail to interpreter.
@@ -674,6 +554,10 @@
 
     // FP32-indexed FCMLA mandates Q=1, so no Q=0 zero-clear is needed.
     as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_d);
+  }
+
+  void Fhm(const Decoder::FhmArgs& args) {
+    CallFpHelper(RunFhm, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
   }
 
   void AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameArgs& args) {

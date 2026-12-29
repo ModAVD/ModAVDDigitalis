@@ -47,6 +47,17 @@ constexpr uint32_t PackFmaSingleArgs(uint8_t rd,
 // an inline arithmetic operation and mirrors MXCSR on region exit.
 void RunFmaSingle(ThreadState* state, uint32_t args);
 
+// FZ detects a tiny result before rounding. With a normal addend of
+// magnitude >= 2^-63 (S) or >= 2^-895 (D), a product close enough to
+// cancel it has a least significant bit >= 2^-111 or >= 2^-1001. Both
+// operands are then multiples of the minimum normal. Test the top 2 or
+// 4 exponent bits to keep that common case in generated code.
+constexpr uint32_t kFmaDoubleLarge = 0x78000000u;
+using FmaVector = float __attribute__((vector_size(16)));
+enum FmaFlushKind : uint32_t { kFnmsubS, kFnmsubD, kFmls4S };
+FmaVector FmaFlush(ThreadState*, uint32_t, FmaVector, FmaVector, FmaVector);
+void RunFnmsubDoubleFlush(ThreadState*, uint32_t);
+
 // A decoded FRECPE/FRSQRTE for JITs: x86's estimates are not Arm's. Size 0, 1, and 2 mean
 // scalar, 64-bit vector, and 128-bit vector. The half-precision forms are not covered.
 constexpr uint32_t PackFpEstimateArgs(uint8_t rd,
@@ -59,6 +70,15 @@ constexpr uint32_t PackFpEstimateArgs(uint8_t rd,
 
 // Only touches V registers and FP state, like RunFmaSingle.
 void RunFpEstimate(ThreadState* state, uint32_t args);
+
+// FHM uses half-precision inputs and a single-precision accumulator.
+using FhmVector = float __attribute__((vector_size(16)));
+FhmVector AccumulateFhm(ThreadState* state,
+                        uint32_t packed,
+                        FhmVector vd,
+                        FhmVector vn,
+                        FhmVector vm);
+void RunFhm(ThreadState* state, uint32_t packed);
 
 // Pack decoded BFDOT, BFMMLA and BFMLAL operands for the JITs.
 template <typename Args>

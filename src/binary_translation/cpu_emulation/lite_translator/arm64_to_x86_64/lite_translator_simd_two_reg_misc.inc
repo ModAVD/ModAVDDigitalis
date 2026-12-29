@@ -22,6 +22,64 @@
 // Methods:
 //   AdvSimdTwoRegMisc
 
+  void Fcvtxn(uint8_t rd, uint8_t rn, bool scalar, bool high) {
+    using namespace fcvtxn;
+    auto* slow = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    SimdRegister src = AllocTempSimdReg();
+    SimdRegister tmp = AllocTempSimdReg();
+    SimdRegister out = AllocTempSimdReg();
+    SimdRegister exact = AllocTempSimdReg();
+    SimdRegister one = AllocTempSimdReg();
+    if (!success()) return;
+    if (scalar) as_.Movq(src, {.base = as_.rbp, .disp = VRegOffset(rn)});
+    else LoadVReg(src, rn);
+    auto splat = [&](uint32_t value) {
+      as_.Movl(as_.rax, static_cast<int32_t>(value));
+      as_.Movd(one, as_.rax);
+      as_.Pshufd(one, one, int8_t{0});
+    };
+    // Test the unbiased range using an unsigned subtraction, biased for PCMPGTD.
+    as_.Pshufd(tmp, src, static_cast<int8_t>(scalar ? 0x55 : 0xdd));
+    as_.Pslld(tmp, int8_t{1});
+    as_.Psrld(tmp, int8_t{21});
+    splat(0x80000000u - kFirst);
+    as_.Paddd(tmp, one);
+    splat(0x80000000u + kLast - kFirst);
+    as_.Pcmpgtd(tmp, one);
+    as_.Movmskps(as_.rax, tmp);
+    as_.Testl(as_.rax, as_.rax);
+    as_.Jcc(Condition::kNotZero, *slow);
+
+    // CVTPD2PS raises IXC and chooses either adjacent float. Its low bit
+    // differs from the truncated low bit exactly when we must step back.
+    as_.Cvtpd2ps(out, src);
+    as_.Cvtps2pd(exact, out);
+    as_.Cmpeqpd(exact, src);
+    as_.Pshufd(exact, exact, int8_t{8});
+    as_.Psrlq(src, int8_t{29});
+    as_.Pshufd(src, src, int8_t{8});
+    splat(1);
+    as_.Pxor(src, out);
+    as_.Pand(src, one);
+    as_.Psubd(out, src);
+    as_.Pandn(exact, one);
+    as_.Por(out, exact);
+    if (high) {
+      LoadVReg(tmp, rd);
+      as_.Punpcklqdq(tmp, out);
+      StoreVReg(rd, tmp);
+    } else {
+      as_.Movq(out, out);
+      StoreVReg(rd, out);
+    }
+    as_.Jmp(*done);
+    as_.Bind(slow);
+    const auto form = scalar ? kScalar : high ? kHigh : kLow;
+    CallFpHelper(fcvtxn::Run, rd | (rn << 5) | (form << 10), CaptureCallerSavedRegs());
+    as_.Bind(done);
+  }
+
   void AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwoRegMiscArgs& args) {
     // JIT for CMEQZ (cmeq Vd, Vn, #0) used by the
     // dynamic linker's calculate_gnu_hash_neon. Other opcodes fall
@@ -102,70 +160,6 @@
           as_.Pinsrd(xres, val, static_cast<int8_t>(i));
         }
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xres);
-        return;
-      }
-
-      // FCVTXN / FCVTXN2 (vector FP64->FP32, round-to-odd).
-      // Per lane, mirror the validated scalar FCVTXN: one-shot MXCSR RC=RTZ +
-      // CVTSD2SS, then OR the FP32 LSB if that lane's PE (inexact) bit was set.
-      // (PE stays 0 for NaN/Inf/exact, so those keep CVTSD2SS's value.) Two
-      // doubles -> two floats; Q=0 (FCVTXN) writes the low 64 of Vd (upper
-      // zeroed), Q=1 (FCVTXN2) the high 64 (low preserved). Cumulative MXCSR
-      // exception bits are preserved across the op.
-      case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtxn: {
-        if (args.size != 0b01) { success_ = false; return; }  // FP64 source only
-        SimdRegister xmm = AllocTempSimdReg();
-        SimdRegister xres = AllocTempSimdReg();
-        Register tmp = AllocTempReg();
-        Register mxcsr_save = AllocTempReg();
-        Register mxcsr_after = AllocTempReg();
-        if (xmm == no_simd_register || xres == no_simd_register ||
-            tmp == no_register || mxcsr_save == no_register ||
-            mxcsr_after == no_register) {
-          success_ = false; return;
-        }
-        as_.Pxor(xres, xres);
-        as_.Stmxcsr({.base = Assembler::rsp, .disp = 0});
-        as_.Movl(mxcsr_save, {.base = Assembler::rsp, .disp = 0});
-        for (int lane = 0; lane < 2; lane++) {
-          as_.Movsd(xmm, {.base = Assembler::rbp, .disp = vn_off + lane * 8});
-          // RC=RTZ (bits 13-14 = 11), clear the six exception flags.
-          as_.Movl(mxcsr_after, mxcsr_save);
-          as_.Andl(mxcsr_after, int32_t{~int32_t{0x3F}});
-          as_.Orl(mxcsr_after, int32_t{0x6000});
-          as_.Movl({.base = Assembler::rsp, .disp = 0}, mxcsr_after);
-          as_.Ldmxcsr({.base = Assembler::rsp, .disp = 0});
-          as_.Cvtsd2ss(xmm, xmm);
-          as_.Stmxcsr({.base = Assembler::rsp, .disp = 0});
-          as_.Movl(mxcsr_after, {.base = Assembler::rsp, .disp = 0});
-          as_.Andl(mxcsr_after, int32_t{0x3F});
-          as_.Orl(mxcsr_save, mxcsr_after);  // accumulate cumulative exceptions
-          as_.Movd(tmp, xmm);
-          Assembler::Label* done = as_.MakeLabel();
-          as_.Testl(mxcsr_after, int32_t{0x20});  // PE (inexact)
-          as_.Jcc(Assembler::Condition::kZero, *done);
-          as_.Orl(tmp, int32_t{1});  // round-to-odd: force LSB
-          as_.Bind(done);
-          as_.Pinsrd(xres, tmp, static_cast<int8_t>(lane));
-        }
-        // Restore cumulative MXCSR (original RC + accumulated exceptions).
-        as_.Movl({.base = Assembler::rsp, .disp = 0}, mxcsr_save);
-        as_.Ldmxcsr({.base = Assembler::rsp, .disp = 0});
-        if (!args.q) {
-          SimdRegister xz = AllocTempSimdReg();
-          if (!success()) { return; }
-          as_.Pxor(xz, xz);
-          as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xz);
-          as_.Movq({.base = Assembler::rbp, .disp = vd_off}, xres);
-        } else {
-          SimdRegister xd = AllocTempSimdReg();
-          if (!success()) { return; }
-          as_.Movdqu(xd, {.base = Assembler::rbp, .disp = vd_off});
-          as_.Pslldq(xres, int8_t{8});  // move the 2 floats into the high 64
-          MaskLow64(xd);               // keep Vd's low 64, zero the high
-          as_.Por(xd, xres);
-          as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xd);
-        }
         return;
       }
 
@@ -1349,6 +1343,8 @@
           SimdRegister lo = AllocTempSimdReg();
           SimdRegister hi = args.q ? AllocTempSimdReg() : no_simd_register;
           if (!success()) return;
+          auto* done = ties_away ? nullptr
+                                 : GuardHalfFrint(args.rd, args.rn, args.q ? 8 : 4, round_imm);
           LoadVReg(lo, args.rn);
           if (args.q) {
             as_.Movdqa(hi, lo);
@@ -1370,6 +1366,7 @@
             as_.Por(lo, hi);
           }
           StoreVReg(args.rd, lo);
+          if (done) as_.Bind(done);
           return;
         }
         const bool is_double = args.size & 1;
@@ -1394,17 +1391,6 @@
         return;
       }
 
-      // Vector FSQRT (FP32 .2S/.4S, FP64 .2D, FP16 .4H/.8H) -- per-lane
-      // square root.
-      //   FP32/FP64: SSE SQRTPS / SQRTPD; default MXCSR rounding (RNE)
-      //   matches ARM's default FPCR rounding. NaN, signed zeros and
-      //   negative finites all behave identically to the ARM ARM
-      //   semantics (SQRTPS/PD propagate NaN, produce -0 for -0 input
-      //   and qNaN for negative finite input).
-      //   FP16: F16C round-trip (Vcvtph2ps widen -> SQRTPS -> Vcvtps2ph
-      //   narrow imm=0). Per the standing rule, F16C round-trip is
-      //   exact for FP16 unary FSQRT. The .8H form splits the upper 4
-      //   half-lanes into a second F16C round-trip (no AVX YMM path).
       // FCVTZS V (vector FP→signed int, truncating).  Handles .2S / .4S
       // (FP32 → S32) directly with CVTTPS2DQ plus an ARM-vs-x86 saturation
       // fix-up; .2D (FP64 → S64) via per-lane scalar Cvttsd2siq + scalar
@@ -2232,42 +2218,6 @@
         return;
       }
       case Decoder::AdvSimdTwoRegMiscOpcode::kFsqrtV: {
-        if (args.is_fp16) {
-          if (!host_platform::kHasF16C) { success_ = false; return; }
-          SimdRegister xlo = AllocTempSimdReg();
-          if (!success()) { return; }
-          if (!args.q) {
-            // .4H: 4 FP16 lanes in low 64 bits of Vn.
-            as_.Movq(xlo, {.base = Assembler::rbp, .disp = vn_off});
-            as_.Vcvtph2ps(xlo, xlo);
-            as_.Sqrtps(xlo, xlo);
-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
-            // Vcvtps2ph already zeroes the upper 64 bits of xlo.
-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
-          } else {
-            // .8H: 8 FP16 lanes; process low 4 then high 4.
-            SimdRegister xhi = AllocTempSimdReg();
-            if (!success()) { return; }
-            as_.Movdqu(xhi, {.base = Assembler::rbp, .disp = vn_off});
-            // Low half: copy then widen lanes 0-3.
-            as_.Movdqa(xlo, xhi);
-            as_.Vcvtph2ps(xlo, xlo);
-            // High half: shift right 8 bytes so upper 4 FP16 -> low 64
-            // bits of xhi, then widen.
-            as_.Psrldq(xhi, int8_t{8});
-            as_.Vcvtph2ps(xhi, xhi);
-            as_.Sqrtps(xlo, xlo);
-            as_.Sqrtps(xhi, xhi);
-            // Narrow each back to 4 FP16 in the low 64 bits.
-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
-            as_.Vcvtps2ph(xhi, xhi, int8_t{0});
-            // Shift high result into the upper 64 bits and OR with low.
-            as_.Pslldq(xhi, int8_t{8});
-            as_.Por(xlo, xhi);
-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
-          }
-          return;
-        }
         if (args.size != 0b10 && args.size != 0b11) { Undefined(); return; }
         const bool is_double = (args.size & 1);
         if (is_double && !args.q) { Undefined(); return; }
