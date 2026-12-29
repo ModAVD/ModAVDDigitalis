@@ -110,6 +110,7 @@ void RunEgl(const char* key, DynamicEgl selected) {
                         dynamic_target_count, invoked, has_result ? invoke.state.cpu.x[0] : 0,
                         output ? static_cast<uint64_t>(dynamic_gl_out) : 0};
     actual.insert(actual.end(), dynamic_observed.begin(), dynamic_observed.end());
+    invoke.AddInvokeEvidence(key, v, expected, actual);
     DynamicReceipt(key, v, expected, actual);
   }
 }

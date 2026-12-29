@@ -1092,7 +1092,7 @@ class CoveragePolicy(unittest.TestCase):
 
     def test_normal_dynamic_graphics_receipts_are_independent(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
-        from dynamic_forwarding import cases, parse_case, selected, WORDS, source_prefix, add_test_sources
+        from dynamic_forwarding import cases, parse_case, selected, WORDS, ENTRY_WORDS, source_prefix, add_test_sources
         plan = cases()
         self.assertEqual(len(plan), 21)
         self.assertEqual(sum(r["vectors"] for r in plan.values()), 42)
@@ -1104,17 +1104,27 @@ class CoveragePolicy(unittest.TestCase):
         self.assertTrue(selected() <= checked)
         self.assertFalse(selected() & pending)
         for key, spec in plan.items():
-            first = "3,1,2,3," + "0," * (WORDS - 4)
-            second = "3,a,b,c," + "0," * (WORDS - 4)
-            bad = "3,a,b,d," + "0," * (WORDS - 4)
+            self.assertEqual(ENTRY_WORDS, 6)
+            # Synthetic receipt: exact enum and all five status bits before
+            # three ordinary result words. A changed kind or missing code
+            # must remain a mismatch, even with an otherwise valid receipt.
+            padding = "0," * (WORDS - 10)
+            first = "9,1,1,4,1,1,1,1,2,3," + padding
+            second = "9,1,1,4,1,1,1,a,b,c," + padding
+            bad = "9,1,1,4,1,1,1,a,b,d," + padding
             raw = (f"C_DYNAMIC\t{key}\t0\t{first}\t{first}\n"
                    f"C_DYNAMIC\t{key}\t1\t{second}\t{bad}\n"
                    f"[       OK ] {spec['suite']}.{spec['test']} (0 ms)\n")
             expected, actual = parse_case(raw, key)
             self.assertNotEqual(expected, actual)
-            self.assertEqual(expected[-1][3], 12)
-            self.assertEqual(actual[-1][3], 13)
-            for malformed in (raw.replace(first, "2,1,2,3," + "0," * (WORDS - 4)),
+            self.assertEqual(expected[-1][9], 12)
+            self.assertEqual(actual[-1][9], 13)
+            for wrong in ("9,1,1,3,0,1,1,a,b,c," + padding,
+                          "9,1,1,4,1,1,0,a,b,c," + padding):
+                expected, actual = parse_case(raw.replace(bad, wrong), key)
+                self.assertNotEqual(expected, actual)
+            for malformed in (raw.replace(first, "8,1,1,4,1,1,1,1,2,3," + padding),
+                              raw.replace(first, "9,1,1,4,0,1,1,1,2,3," + padding),
                               raw.replace(second, "4,a,b,c,"),
                               raw.replace("\t1\t", "\t0\t"),
                               raw.replace("[       OK ]", "[  FAILED  ]")):

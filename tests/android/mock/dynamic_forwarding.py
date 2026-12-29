@@ -21,6 +21,9 @@ from coverage import TABLE, array, cpp_text, extra_tables
 from custom_forwarding import one, insert
 
 WORDS = 257
+# DynamicFrame supplies six fixed invocation words before the value payload:
+# inspected, registered, exact enum value, host-wrapped, code slot, code.
+ENTRY_WORDS = 6
 EGL = {
     "forward:libEGL:eglGetProcAddress": "outer",
     **{f"proc:egl:{s}": s for s in (
@@ -191,8 +194,12 @@ def parse_case(raw, key):
             raise ValueError(f"Malformed ordinary graphics receipt: {key}")
         values = [[int(x, 16) for x in c.rstrip(",").split(",")] for c in cols[3:]]
         for vector in values:
-            if len(vector) != WORDS or not 1 <= vector[0] < WORDS or any(vector[1 + vector[0]:]):
+            if (len(vector) != WORDS or not ENTRY_WORDS < vector[0] < WORDS
+                    or any(vector[1 + vector[0]:])):
                 raise ValueError(f"Incomplete or ambiguous graphics values: {key}")
+        expected = values[0]
+        if expected[1:3] != [1, 1] or not 0 <= expected[3] <= 0xff or expected[4:7] != [1, 1, 1]:
+            raise ValueError(f"Missing strict host-wrapper expectation: {key}")
         found[cols[2]] = values
     if set(found) != {"0", "1"}:
         raise ValueError(f"Missing ordinary graphics vectors: {key}")
@@ -228,6 +235,9 @@ def run(root, manifest, out):
                     prefix = prefix.decode(errors="replace")
                 log.write_text(prefix + "\n" + str(error))
             statuses[key] = "error"
+            for line in log.read_text().splitlines():
+                if line.startswith("C_DYNAMIC_ENTRY\t"):
+                    print(line, file=sys.stderr)
             print(f"{key}: {error}", file=sys.stderr)
     (out / "statuses.json").write_text(json.dumps(statuses, indent=2) + "\n")
     print(f"Ordinary graphics procedures: {sum(v == 'observed' for v in statuses.values())}/{len(cases())}")

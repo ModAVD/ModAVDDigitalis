@@ -68,6 +68,12 @@ struct DynamicFrame {
   ThreadState state{};
   alignas(16) uint64_t stack[8]{};
   uint32_t return_pc = 0;
+  static constexpr uint64_t kExpectedKind = static_cast<uint64_t>(GuestCodeEntry::Kind::kHostWrapped);
+  bool cache_inspected = false;
+  bool entry_present = false;
+  uint64_t entry_kind = ~uint64_t{0};
+  bool code_slot_present = false;
+  bool code_present = false;
   explicit DynamicFrame(const DynamicWords& args, const DynamicWords& fp = {}) {
     for (size_t i = 0; i < args.size(); ++i) {
       if (i < 8) state.cpu.x[i] = args[i];
@@ -78,12 +84,35 @@ struct DynamicFrame {
     SetLinkRegister(state.cpu, ToGuestAddr(&return_pc));
   }
   bool Invoke(GuestAddr pc) {
-    auto* entry = TranslationCache::GetInstance()->LookupGuestCodeEntryUnsafeForTesting(pc);
-    if (!entry || entry->kind != GuestCodeEntry::Kind::kGuestWrapped || !entry->host_code) return false;
-    HostCode code = AsHostCode(entry->host_code->load());
-    if (!code) return false;
+    cache_inspected = true;
+    const auto* entry = TranslationCache::GetInstance()->LookupGuestCodeEntryUnsafeForTesting(pc);
+    if (!entry) return false;
+    entry_present = true;
+    entry_kind = static_cast<uint64_t>(entry->kind);
+    code_slot_present = entry->host_code != nullptr;
+    HostCode code = code_slot_present ? AsHostCode(entry->host_code->load()) : nullptr;
+    code_present = code != nullptr;
+    // The returned address is a local host function wrapped by
+    // WrapHostFunctionImpl. Builder guest-symbol interception is a different
+    // path; do not allow kGuestWrapped here even if its code is non-null.
+    if (entry->kind != GuestCodeEntry::Kind::kHostWrapped || !code) return false;
     TestingRunGeneratedCode(&state, code, ToGuestAddr(&return_pc));
     return state.cpu.insn_addr == ToGuestAddr(&return_pc);
+  }
+
+  void AddInvokeEvidence(const char* key, int vector, DynamicWords& expected, DynamicWords& actual) const {
+    // Fixed prefix: inspected, registered, exact enum, host-wrapped, code
+    // slot, code. A mismatched returned address is never called or inspected.
+    const bool host_wrapped = entry_present && entry_kind == kExpectedKind;
+    expected.insert(expected.begin(), {1, 1, kExpectedKind, 1, 1, 1});
+    actual.insert(actual.begin(), {cache_inspected, entry_present, entry_kind, host_wrapped,
+                                   code_slot_present, code_present});
+    std::printf("C_DYNAMIC_ENTRY\t%s\t%d\tinspected=%d entry=%d kind=%llx expected_kind=%llx "
+                "host_wrapped=%d slot=%d code=%d\n",
+                key, vector, cache_inspected, entry_present,
+                static_cast<unsigned long long>(entry_kind),
+                static_cast<unsigned long long>(kExpectedKind), host_wrapped,
+                code_slot_present, code_present);
   }
 };
 

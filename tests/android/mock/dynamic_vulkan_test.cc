@@ -8,7 +8,8 @@ namespace {
 constexpr uint32_t kArrayMax = 5;
 std::array<uint64_t, 128> dynamic_handles{};
 uint32_t dynamic_version;
-std::array<uint64_t, 3> dynamic_input{};
+std::array<uint64_t, 4> dynamic_input{};
+std::array<std::array<uint64_t, 3>, kArrayMax> dynamic_nested_input{};
 
 template <typename T>
 T LocalHandle(size_t index) {
@@ -24,7 +25,11 @@ bool ValidOrdinaryArray(uint32_t count, const T* data) {
 }
 template <typename T>
 void RecordSubmit(DynamicWords& words, const T& s) {
-  words.insert(words.end(), {DynamicWord(s.sType), DynamicWord(s.pNext), s.waitSemaphoreCount});
+  // These compatible handle/stage arrays are forwarded in place even when
+  // the containing extended VkSubmitInfo array requires a host holder.
+  words.insert(words.end(), {DynamicWord(s.sType), DynamicWord(s.pNext), s.waitSemaphoreCount,
+                            DynamicWord(s.pWaitSemaphores), DynamicWord(s.pWaitDstStageMask),
+                            DynamicWord(s.pCommandBuffers), DynamicWord(s.pSignalSemaphores)});
   if (!ValidOrdinaryArray(s.waitSemaphoreCount, s.pWaitSemaphores) ||
       !ValidOrdinaryArray(s.waitSemaphoreCount, s.pWaitDstStageMask)) return;
   for (uint32_t j = 0; j < s.waitSemaphoreCount; ++j) {
@@ -132,18 +137,18 @@ void RecordWrite(DynamicWords& words, const T& s) {
     switch (DynamicWord(s.descriptorType)) {
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
         if (!s.pImageInfo) { ADD_FAILURE() << "Absent image payload"; return; }
-        words.insert(words.end(), {DynamicWord(s.pImageInfo[k].sampler),
+        words.insert(words.end(), {DynamicWord(s.pImageInfo), DynamicWord(s.pImageInfo[k].sampler),
                                   DynamicWord(s.pImageInfo[k].imageView),
                                   DynamicWord(s.pImageInfo[k].imageLayout)});
         break;
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
         if (!s.pBufferInfo) { ADD_FAILURE() << "Absent buffer payload"; return; }
-        words.insert(words.end(), {DynamicWord(s.pBufferInfo[k].buffer),
+        words.insert(words.end(), {DynamicWord(s.pBufferInfo), DynamicWord(s.pBufferInfo[k].buffer),
                                   s.pBufferInfo[k].offset, s.pBufferInfo[k].range});
         break;
       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
         if (!s.pTexelBufferView) { ADD_FAILURE() << "Absent texel payload"; return; }
-        words.push_back(DynamicWord(s.pTexelBufferView[k]));
+        words.insert(words.end(), {DynamicWord(s.pTexelBufferView), DynamicWord(s.pTexelBufferView[k])});
         break;
       default:
         words.push_back(0);
@@ -175,13 +180,13 @@ void FakeDraw(VkCommandBuffer command, uint32_t vertices, uint32_t instances,
 VkResult FakeWaitFences(VkDevice device, uint32_t count, const VkFence* fences,
                         VkBool32 all, uint64_t timeout) {
   ++dynamic_target_count;
-  dynamic_observed = {DynamicWord(device), all, timeout};
+  dynamic_observed = {DynamicWord(device), all, timeout, DynamicWord(fences)};
   DynamicArray(dynamic_observed, count, fences);
   return static_cast<VkResult>(dynamic_variant ? 2 : 0);
 }
 VkResult FakeResetFences(VkDevice device, uint32_t count, const VkFence* fences) {
   ++dynamic_target_count;
-  dynamic_observed = {DynamicWord(device)};
+  dynamic_observed = {DynamicWord(device), DynamicWord(fences)};
   DynamicArray(dynamic_observed, count, fences);
   return static_cast<VkResult>(0);
 }
@@ -189,7 +194,8 @@ void FakeBindSets(VkCommandBuffer command, VkPipelineBindPoint bind, VkPipelineL
                   uint32_t first, uint32_t count, const VkDescriptorSet* sets,
                   uint32_t offsets, const uint32_t* values) {
   ++dynamic_target_count;
-  dynamic_observed = {DynamicWord(command), DynamicWord(bind), DynamicWord(layout), first};
+  dynamic_observed = {DynamicWord(command), DynamicWord(bind), DynamicWord(layout), first,
+                      DynamicWord(sets), DynamicWord(values)};
   DynamicArray(dynamic_observed, count, sets);
   DynamicArray(dynamic_observed, offsets, values);
 }
@@ -206,7 +212,15 @@ VkResult FakeQueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* su
   dynamic_observed = {DynamicWord(queue), count, DynamicWord(fence),
                        DynamicWord(submit) == dynamic_input[0]};
   if (!ValidOrdinaryArray(count, submit)) return static_cast<VkResult>(0);
-  for (uint32_t j = 0; j < count; ++j) RecordSubmit2(dynamic_observed, submit[j]);
+  for (uint32_t j = 0; j < count; ++j) {
+    const auto& s = submit[j];
+    const auto& original = dynamic_nested_input[j];
+    dynamic_observed.insert(dynamic_observed.end(), {
+        DynamicWord(s.pWaitSemaphoreInfos) == original[0],
+        DynamicWord(s.pCommandBufferInfos) == original[1],
+        DynamicWord(s.pSignalSemaphoreInfos) == original[2]});
+    RecordSubmit2(dynamic_observed, s);
+  }
   return static_cast<VkResult>(0);
 }
 void FakePipelineBarrier(VkCommandBuffer command, VkPipelineStageFlags src, VkPipelineStageFlags dst,
@@ -222,7 +236,7 @@ void FakePipelineBarrier(VkCommandBuffer command, VkPipelineStageFlags src, VkPi
 void FakePipelineBarrier2(VkCommandBuffer command, const VkDependencyInfo* d) {
   ++dynamic_target_count;
   if (!d) { ADD_FAILURE() << "Absent ordinary dependency"; return; }
-  dynamic_observed = {DynamicWord(command),
+  dynamic_observed = {DynamicWord(command), DynamicWord(d) == dynamic_input[3],
                        DynamicWord(d->pMemoryBarriers) == dynamic_input[0],
                        DynamicWord(d->pBufferMemoryBarriers) == dynamic_input[1],
                        DynamicWord(d->pImageMemoryBarriers) == dynamic_input[2]};
@@ -456,6 +470,7 @@ void RunVk(const char* key, DynamicVk selected) {
   for (int v = 0; v < 2; ++v) {
     ResetDynamic(v);
     dynamic_input = {};
+    dynamic_nested_input = {};
     dynamic_version = 0;
     const auto kind = selected == DynamicVk::OuterDevice ? DynamicVk::Idle
                      : selected == DynamicVk::OuterInstance ? DynamicVk::Version : selected;
@@ -500,21 +515,21 @@ void RunVk(const char* key, DynamicVk selected) {
         result32 = true;
         result = v ? 2 : 0;
         args = {device, count, DynamicWord(in.fences.data()), 1, v ? 500000ULL : 100000ULL};
-        values = {device, args[3], args[4]};
+        values = {device, args[3], args[4], args[2]};
         DynamicArray(values, count, in.fences.data());
         break;
       case DynamicVk::Reset:
         PICK(vkResetFences, FakeResetFences);
         result32 = true;
         args = {device, count, DynamicWord(in.fences.data())};
-        values = {device};
+        values = {device, args[2]};
         DynamicArray(values, count, in.fences.data());
         break;
       case DynamicVk::Bind:
         PICK(vkCmdBindDescriptorSets, FakeBindSets);
         args = {cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, count, DynamicWord(in.sets.data()),
                 count, DynamicWord(in.offsets.data())};
-        values = {cmd, args[1], layout, args[3]};
+        values = {cmd, args[1], layout, args[3], args[5], args[7]};
         DynamicArray(values, count, in.sets.data());
         DynamicArray(values, count, in.offsets.data());
         break;
@@ -534,7 +549,17 @@ void RunVk(const char* key, DynamicVk selected) {
         dynamic_input[0] = DynamicWord(in.submits2.data());
         args = {queue, count, dynamic_input[0], fence};
         values = {queue, count, fence, borrowed};
-        for (uint32_t j = 0; j < count; ++j) RecordSubmit2(values, in.submits2[j]);
+        for (uint32_t j = 0; j < count; ++j) {
+          const auto& s = in.submits2[j];
+          dynamic_nested_input[j] = {DynamicWord(s.pWaitSemaphoreInfos),
+                                     DynamicWord(s.pCommandBufferInfos),
+                                     DynamicWord(s.pSignalSemaphoreInfos)};
+          // The small plain outer array borrows all three nested arrays.
+          // The large outer array takes the generated holder path: its
+          // extensible nested structs also have independent host holders.
+          values.insert(values.end(), {borrowed, borrowed, borrowed});
+          RecordSubmit2(values, s);
+        }
         break;
       case DynamicVk::Barrier:
         PICK(vkCmdPipelineBarrier, FakePipelineBarrier);
@@ -550,9 +575,11 @@ void RunVk(const char* key, DynamicVk selected) {
         name = kind == DynamicVk::Barrier2 ? "vkCmdPipelineBarrier2" : "vkCmdPipelineBarrier2KHR";
         fn = reinterpret_cast<PFN_vkVoidFunction>(&FakePipelineBarrier2);
         dynamic_input = {DynamicWord(in.memory2.data()), DynamicWord(in.buffers2.data()),
-                         DynamicWord(in.images2.data())};
-        args = {cmd, DynamicWord(&in.dependency)};
-        values = {cmd, borrowed, borrowed, borrowed};
+                         DynamicWord(in.images2.data()), DynamicWord(&in.dependency)};
+        args = {cmd, dynamic_input[3]};
+        // DependencyInfo itself always has a single-structure HostHolder;
+        // the three nested barrier arrays borrow only in the small vector.
+        values = {cmd, 0, borrowed, borrowed, borrowed};
         RecordDependency(values, in.dependency);
         break;
       case DynamicVk::Descriptor:
@@ -582,6 +609,7 @@ void RunVk(const char* key, DynamicVk selected) {
                         returned, dynamic_target_count, invoked,
                         result32 ? invoke.state.cpu.x[0] : 0, dynamic_version};
     actual.insert(actual.end(), dynamic_observed.begin(), dynamic_observed.end());
+    invoke.AddInvokeEvidence(key, v, expected, actual);
     DynamicReceipt(key, v, expected, actual);
   }
 }
