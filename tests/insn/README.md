@@ -9,6 +9,42 @@ the Digitalis jobs consume. Native and QEMU compare bit-for-bit when both
 succeed. A native SIGILL is eligible for QEMU fallback; other native failures
 are not silently accepted.
 
+## The Arm machines
+
+GitHub gives every `ubuntu-24.04-arm` job one of several machines, so the shards of one
+run have different ones. Two kinds were seen in 957 jobs of 79 runs from 27 to 29 December 2026:
+
+| CPU part | Core | HWCAP | HWCAP2 | Share of the jobs |
+|---|---|---|---|---:|
+| 0xd49 | Neoverse N2 | 0xeeffffff | 0x73f7 | about 3 in 4 |
+| 0xd84 | Neoverse V3 | 0xeeffffff | 0x1973f7: also RNG, ECV and AFP | about 1 in 4 |
+
+The native answers of both were compared for every scheduled test. They differ in two places:
+
+- 45 ADDG and SUBG words with bits [15:14] not zero. 0xd49 raises SIGILL, 0xd84 ignores
+  the bits. The architecture allows both, so the words are in `not-tested.tsv`.
+- The five RNDR and RNDRRS words. Only 0xd84 has them. There Arm and QEMU are both
+  references, on 0xd49 only QEMU is. The guest has to pass the same status check either way.
+
+Everything else has the same values, or SIGILL on both. CHKFEAT, PACM and WFI have no 0xd84 run yet.
+
+A test must not depend on the machine that a run happens to get:
+
+- Every native report has the CPU part and the HWCAP words of its machine. The summary
+  starts with the machine of each category. The program tests keep theirs in
+  `machine.json` of the `programs-reference` artifact and in the step summary.
+- `native-sigill.tsv` lists the tests where Arm raises SIGILL: always, or only on a
+  machine that does not declare a named feature. The summary compares it with the native
+  reports. A machine that disagrees fails the summary, which names the test, the CPU part
+  and both results. A new test that Arm refuses needs a row there.
+- A word belongs in `not-tested.tsv` if the architecture leaves its result open. If it
+  depends on a feature, its row names the feature. Running the job again until it gets the
+  other machine is not a fix.
+
+143 LDXR, LDXP and STXR words have a field that should be one and is not. The architecture
+leaves these open too, but both machines and QEMU give the same values, so they stay tested.
+Should another machine disagree, they belong in `not-tested.tsv`.
+
 ## Integer batches
 
 The first batch covered unshifted register ADD. The second introduces a
@@ -454,8 +490,7 @@ they do now in `memory-pending-observations.tsv` without judging it.
 45 ADDG and SUBG words were in this list until the Arm runners were found to disagree
 about them. Bits [15:14] of both instructions should be zero, and in these words they are
 not. The architecture leaves the result open then: CPU part 0xd49 raises SIGILL, 0xd84
-ignores the two bits. No answer of the guest would be wrong, so the words are in
-`not-tested.tsv`. ADDG and SUBG with the bits at zero stay tested.
+ignores the two bits. The guest may do either, so the words are in `not-tested.tsv`. ADDG and SUBG with the bits at zero stay tested.
 
 ### A3 closeout and exact unfinished inventory
 

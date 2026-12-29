@@ -14,7 +14,7 @@ import sys
 import time
 import zlib
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle, fp_observer, observed_failures, sigill_protocol, severity, guest_caps, known_outcomes
+import oracle, fp_observer, observed_failures, sigill_protocol, severity, guest_caps, known_outcomes, machines
 
 
 class ProbeError(RuntimeError): pass
@@ -754,14 +754,18 @@ def main():
     a=p.parse_args()
     meta=json.loads((a.reference/"manifest.json").read_text())
     receipts=load_receipts(a.inventory)
+    machine=machines.observe() if a.mode=="native" else None
+    if machine:
+        print(Path("/proc/cpuinfo").read_text().split("\n\n")[0])
+        print("Arm machine: "+machines.describe(machine))
     if meta["category"]=="sys-traps":
         import traps
         caps=guest_caps.observe(a.mode,a.root,a.reference/meta["caps_elf"]) if a.mode in oracle.MODES else None
-        return traps.run(a,meta,receipts,caps)
+        return traps.run(a,meta,receipts,caps,machine)
     if meta["category"]=="sys-isolated":
         import isolated_run
         caps=guest_caps.observe(a.mode,a.root,a.reference/meta["caps_elf"]) if a.mode in oracle.MODES else None
-        return isolated_run.run(a,meta,receipts,caps)
+        return isolated_run.run(a,meta,receipts,caps,machine)
     profile=a.mode in ("lite-translate-or-interpret","two-gear")
     known=load_known()
     known_sigill=sigill_protocol.read_known(oracle.HERE/"known-sigill.txt")
@@ -791,17 +795,8 @@ def main():
         msg={"key":key,"event":event,"elapsed":round(time.monotonic()-began,3),**details}
         with progress.open("a",encoding="utf-8") as file:
             file.write(json.dumps(msg,separators=(",",":"))+"\n")
-    native_hwcap2=None
+    native_hwcap2=machine["hwcap"][1] if machine else None
     caps=guest_caps.observe(a.mode,a.root,a.reference/meta["caps_elf"]) if a.mode in oracle.MODES else None
-    if a.mode=="native":
-        print(Path("/proc/cpuinfo").read_text().split("\n\n")[0])
-        import ctypes
-        libc=ctypes.CDLL(None,use_errno=True); libc.getauxval.restype=ctypes.c_ulong
-        ctypes.set_errno(0)
-        hwcap2=int(libc.getauxval(26))
-        if not ctypes.get_errno():
-            native_hwcap2=hwcap2
-        print("HWCAP",hex(libc.getauxval(16)),"HWCAP2",hex(hwcap2))
     if a.mode=="qemu":
         print(subprocess.check_output(["qemu-aarch64","--version"],text=True).splitlines()[0])
     for chunk in meta["chunks"]:
@@ -1340,7 +1335,7 @@ def main():
         else:
             row["status"]="unexpected-pass"
     a.results.write_text(json.dumps({"mode":a.mode,"category":meta["category"],"seed":meta["seed"],
-                        "elapsed":time.monotonic()-began,"guest_caps":caps,"rows":rows,
+                        "elapsed":time.monotonic()-began,"guest_caps":caps,"rows":rows,**({"machine":machine} if machine else {}),
                         **({"pending_observations":observations} if observations else {})},indent=2))
     if a.negative: raise ValueError("negative control produced no expected rejection")
     if any(v["status"]=="failed" or v["status"]=="unexpected-pass" for v in rows.values()):
