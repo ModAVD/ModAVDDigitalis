@@ -554,6 +554,11 @@ def collect_receipts(directory, image, declared, corrupt):
                         if (key not in resolve_keys or not same_value(row.get("expected"), resolve_check.expected(key))
                                 or not same_value(row.get("actual"), actual.get(key))):
                             raise ValueError(f"Raw symbol resolution differs from receipt: {key}")
+                    # Information only: candidates are pending, whatever they returned.
+                    others = path.parent / "resolve-candidate-values.txt"
+                    if others.is_file():
+                        print(resolve_check.candidate_summary(resolve_check.candidate_report(
+                            others.read_text(), resolve_check.candidates())))
                 else:
                     manifest = json.loads((path.parent / "upstream-manifest.json").read_text())
                     actual = upstream_check.measurements(

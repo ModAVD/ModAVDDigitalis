@@ -4,6 +4,7 @@
 import unittest
 import base64
 import contextlib
+import hashlib
 import io
 import sys
 import json
@@ -332,6 +333,7 @@ class CoveragePolicy(unittest.TestCase):
                 checked = root / "checked.txt"
                 pending = root / "not-yet-tested.txt"
                 inventory = root / "inventory.txt"
+                (root / "not-tested.tsv").write_text("")
                 inventory.write_text(f"{keep}\n{returned}\n")
                 advertised = inventory if prefix.startswith("resolve:") else {keep, returned}
                 def run(active):
@@ -1117,6 +1119,80 @@ class CoveragePolicy(unittest.TestCase):
         self.assertNotEqual(resolve.parse(raw.replace("libm.so", "libc.so"))[key], resolve.expected(key))
         with self.assertRaises(ValueError):
             resolve.parse(raw + raw)
+
+    def test_variable_contents_and_null_are_compared(self):
+        from upstream import resolve
+        def raw(key, value, kind=None, module=None):
+            wanted = resolve.expected(key)
+            text = value if wanted["kind"] == "uuid" or value == "-" else value.encode().hex()
+            return f"C_VARIABLE\t{key}\t{module or wanted['module']}\t{kind or wanted['kind']}\t{text}\n"
+        for key, other in (("var:libmediandk:AMEDIAFORMAT_KEY_WIDTH", "height"),
+                           ("var:libOpenSLES:SL_IID_PLAY", resolve.variables()["var:libOpenSLES:SL_IID_SEEK"]["value"]),
+                           (resolve.ENVIRON, "DIGITALIS_ENVIRON_PROBE=other")):
+            good = resolve.expected(key)["value"]
+            def verdict(text):
+                row = {"entry": key, "expected": resolve.expected(key), "actual": resolve.parse(text, {key}).get(key),
+                       "status": "observed"}
+                return measurement_error(key, row, set())
+            with self.subTest(key=key):
+                self.assertIsNone(verdict(raw(key, good)))
+                for text in (raw(key, other), raw(key, "-"), raw(key, good, module="libc++.so"), ""):
+                    self.assertEqual(verdict(text), f"Value mismatch: {key}")
+                for text in (raw(key, good) * 2, raw(key, good).replace("C_VARIABLE", "C_RESOLVE"),
+                             raw(key, good).replace(":", ".", 1), f"C_VARIABLE\t{key}\n"):
+                    with self.assertRaises(ValueError):
+                        resolve.parse(text, {key})
+        self.assertEqual(resolve.expected("var:libmediandk:AMEDIAFORMAT_KEY_WIDTH")["value"], "width")
+        # SLInterfaceID_ is a 32-bit field, three 16-bit fields and six bytes.
+        self.assertEqual(resolve.expected("var:libOpenSLES:SL_IID_PLAY")["value"], "c0d90bef" "d7dd" "db11" "49bf" "0002a5d5c51b")
+
+    def test_every_variable_has_expected_contents(self):
+        from upstream import resolve
+        here = Path(__file__).resolve().parent
+        listed = {key for name in ("checked.txt", "not-yet-tested.txt")
+                  for key in names((here / name).read_text(), name) if key.startswith("var:")}
+        self.assertEqual(listed, set(resolve.variables()))
+        self.assertFalse(resolve.selected() & resolve.candidates())
+
+    def test_candidate_lookups_are_kept_apart_from_required_ones(self):
+        from unittest import mock
+        from upstream import check, resolve
+        required = {"resolve:libm:powf"}
+        waiting = {"resolve:libneuralnetworks:a", "resolve:libneuralnetworks:b", "resolve:libvulkan:c",
+                   "resolve:libvulkan:d"}
+        def run(broken):
+            pushed = {}
+            def adb(*cmd, timeout=0, log=None):
+                if cmd[0] == "push":
+                    pushed[cmd[2]] = Path(cmd[1])
+                if cmd[1] == "sha256sum":
+                    path = pushed[cmd[2]]
+                    return ("probe" if path.name == "resolve-probe" else
+                            hashlib.sha256(path.read_bytes()).hexdigest()) + "  file\n"
+                if cmd[0] != "shell" or not str(cmd[1]).endswith("/resolve-probe"):
+                    return ""
+                keys = [line.split("\t")[0] for line in pushed[cmd[2]].read_text().splitlines()]
+                lines = [f"C_RESOLVE\t{key}\t{'0' if key.endswith(':d') else '10'}\t{cmd[3]}.so\n"
+                         for key in keys if key.split(":")[1] == cmd[3]]
+                if cmd[3] == broken:
+                    (out / log).write_text(lines[0] + "Aborted")
+                    raise ValueError("adb shell returned 134")
+                return "".join(lines)
+            with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch.object(check, "checked_artifacts", return_value=(None, {"resolve-probe": "probe"})), \
+                    mock.patch.object(check, "restart_adbd"), \
+                    mock.patch.object(resolve, "selected", return_value=required), \
+                    mock.patch.object(resolve, "candidates", return_value=waiting):
+                out = Path(temp)
+                values = check.run_resolve(out, out, adb, lambda: 1)
+                report = [line.split("\t")[:2] for line in (out / "resolve-candidates.tsv").read_text().splitlines()]
+                return values, dict(report)
+        values, report = run("libneuralnetworks")
+        self.assertEqual(values, {key: resolve.expected(key) for key in required})
+        self.assertEqual(report, {"resolve:libneuralnetworks:a": "match", "resolve:libneuralnetworks:b": "missing",
+                                  "resolve:libvulkan:c": "match", "resolve:libvulkan:d": "differs"})
+        with self.assertRaisesRegex(ValueError, "134"):
+            run("libm")
 
     def test_upstream_requires_actual_case_and_value(self):
         from upstream import check
