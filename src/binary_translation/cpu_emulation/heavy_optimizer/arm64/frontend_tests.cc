@@ -42,6 +42,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+#include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -597,6 +598,57 @@ class Arm64HeavyOptimizerFrontendTest : public ::testing::Test {
  protected:
   ThreadState state_{};
 };
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, UnsignedMinMaxImmediate) {
+  // The W forms compare only the low word and zero-extend either result.
+  struct Case {
+    uint32_t insn;
+    uint64_t input;
+    uint64_t expected;
+  };
+  static constexpr Case kCases[] = {
+      {0x11c49525, 0xffff'ffff'0000'0000, 37},  // UMAX W5, W9, #37
+      {0x11c49525, 37, 37},
+      {0x11c49525, UINT64_MAX, UINT32_MAX},
+      {0x11ce0923, 0xaaaa'aaaa'0000'007f, 127},  // UMIN W3, W9, #130
+      {0x11ce0923, 130, 130},
+      {0x11ce0923, 0x8000'0000, 130},
+      {0x91c49529, UINT64_MAX, UINT64_MAX},      // UMAX X9, X9, #37
+      {0x91ce0929, 0x8000'0000'0000'0000, 130},  // UMIN X9, X9, #130
+      {0x11c403e9, UINT64_MAX, 0},               // UMAX W9, WZR, #0
+      {0x91c7ffe9, 0, 255},                      // UMAX X9, XZR, #255
+      {0x11cfffe9, 31, 0},                       // UMIN W9, WZR, #255
+      {0x91cc013f, 99, 99},                      // UMIN XZR, X9, #0
+  };
+  for (const auto& c : kCases) {
+    const GuestAddr pc = ToGuestAddr(&c.insn);
+    for (int tier = 0; tier < 3; ++tier) {
+      SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
+      state_.cpu.insn_addr = pc;
+      state_.cpu.x[9] = c.input;
+      state_.cpu.sp = 0x1234'5678'9abc'def0;
+      state_.cpu.flags = CPUState::kFlagNegative | CPUState::kFlagOverflow;
+      if (tier == 0) {
+        InterpretInsn(&state_);
+      } else if (tier == 1) {
+        MachineCode mc;
+        auto [ok, stop] =
+            TryLiteTranslateRegion(pc, &mc, {.end_pc = pc + 4, .allow_dispatch = false});
+        ASSERT_TRUE(ok);
+        ASSERT_EQ(stop, pc + 4);
+        TranslationCache::GetInstance()->InvalidateGuestRange(pc, stop + 4);
+        ScopedExecRegion exec(&mc);
+        TestingRunGeneratedCode(&state_, exec.get(), stop);
+      } else {
+        ASSERT_TRUE(RunOneInstruction(&state_, pc + 4));
+      }
+      unsigned dst = c.insn & 31;
+      EXPECT_EQ(state_.cpu.x[dst == 31 ? 9 : dst], c.expected);
+      EXPECT_EQ(state_.cpu.sp, 0x1234'5678'9abc'def0u);
+      EXPECT_EQ(state_.cpu.flags, CPUState::kFlagNegative | CPUState::kFlagOverflow);
+    }
+  }
+}
 
 TEST_F(Arm64HeavyOptimizerFrontendTest, SubpDoesNotEnableOtherMteInstructions) {
   for (uint32_t insn : {0x9ac21020u, 0x9ac21420u, 0x91810820u, 0xd1820c20u}) {

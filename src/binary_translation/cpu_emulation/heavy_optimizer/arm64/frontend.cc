@@ -4210,6 +4210,19 @@ Register HeavyOptimizerFrontend::AddSubImm(bool is_sub, bool set_flags, bool is_
   return res;
 }
 
+Register HeavyOptimizerFrontend::UnsignedMinMaxImm(bool is_64bit,
+                                                   bool is_min,
+                                                   Register src,
+                                                   uint8_t imm) {
+  if (!success()) return AllocTempReg();
+  using Condition = x86_64::Assembler::Condition;
+  Register result = GetImm(imm);
+  Register flags = is_64bit ? std::get<0>(Gen<x86_64::CmpqRegImm>(src, int32_t{imm}))
+                            : std::get<0>(Gen<x86_64::CmplRegImm>(src, int32_t{imm}));
+  GenRaw<x86_64::CmovqRegReg>(is_min ? Condition::kBelow : Condition::kAbove, result, src, flags);
+  return is_64bit ? result : std::get<0>(Gen<x86_64::MovlRegReg>(result));
+}
+
 Register HeavyOptimizerFrontend::AddSubImmTags(bool is_sub, Register src, uint8_t uimm6, uint8_t uimm4) {
   UndefinedReturningReg();
   UNUSED_ARGS(is_sub, src, uimm6, uimm4);

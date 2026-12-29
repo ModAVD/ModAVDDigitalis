@@ -160,6 +160,7 @@ class Recorder {
 
   // --- integer / branch / fp (handler name only) ---
   void AddSubImm(const Decoder::AddSubImmArgs&) { h = "AddSubImm"; }
+  void UnsignedMinMaxImm(const Decoder::UnsignedMinMaxImmArgs&) { h = "UnsignedMinMaxImm"; }
   void AddSubImmTags(const Decoder::AddSubImmTagsArgs&) { h = "AddSubImmTags"; }
   void LogicalImm(const Decoder::LogicalImmArgs&) { h = "LogicalImm"; }
   void MoveWide(const Decoder::MoveWideArgs&) { h = "MoveWide"; }

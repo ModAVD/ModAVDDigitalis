@@ -118,6 +118,11 @@ class Interpreter {
     return result;
   }
 
+  Register UnsignedMinMaxImm(bool is_64bit, bool is_min, Register src, uint8_t imm) {
+    const uint64_t value = is_64bit ? src : static_cast<uint32_t>(src);
+    return (is_min ? value < imm : value > imm) ? value : imm;
+  }
+
   // Top-byte-ignore. ARM64 ignores bits [63:56] of an address on access, and
   // Android's allocator uses them: Scudo tags heap pointers (e.g. `orr xN, xM,
   // #0x200000000000000`) and dereferences the tagged value directly. x86_64

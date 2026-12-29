@@ -250,6 +250,13 @@ class Recorder {
 
   // --- integer / branch / system / fp (name, plus a few field-checked) ---
   void AddSubImm(const Decoder::AddSubImmArgs&) { name = "AddSubImm"; }
+  void UnsignedMinMaxImm(const Decoder::UnsignedMinMaxImmArgs& a) {
+    name = a.is_min ? "UminImm" : "UmaxImm";
+    rd = a.dst;
+    rn = a.src;
+    offset = a.imm;
+    is_64bit_target = a.is_64bit;
+  }
   void AddSubImmTags(const Decoder::AddSubImmTagsArgs&) { name = "AddSubImmTags"; }
   void LogicalImm(const Decoder::LogicalImmArgs&) { name = "LogicalImm"; }
   void MoveWide(const Decoder::MoveWideArgs&) { name = "MoveWide"; }
@@ -341,6 +348,34 @@ TEST(Arm64DecoderTest, ExceptionGeneration) {
   EXPECT_STREQ(Decode(0xd4400000).name, "Hlt");
   EXPECT_STREQ(Decode(0xd4200004).name, "Undefined");
   EXPECT_STREQ(Decode(0xd4000005).name, "Undefined");
+}
+
+TEST(Arm64DecoderTest, UnsignedMinMaxImmediateAndTaggedAddSubtract) {
+  const auto max = Decode(0x11c49525);  // UMAX W5, W9, #37
+  EXPECT_STREQ(max.name, "UmaxImm");
+  EXPECT_FALSE(max.is_64bit_target);
+  EXPECT_EQ(max.rd, 5);
+  EXPECT_EQ(max.rn, 9);
+  EXPECT_EQ(max.offset, 37);
+  const auto min = Decode(0x91ce0923);  // UMIN X3, X9, #130
+  EXPECT_STREQ(min.name, "UminImm");
+  EXPECT_TRUE(min.is_64bit_target);
+  EXPECT_EQ(min.offset, 130);
+  EXPECT_STREQ(Decode(0x91841525).name, "AddSubImmTags");  // ADDG X5, X9, #64, #5
+  EXPECT_STREQ(Decode(0xd18e0923).name, "AddSubImmTags");  // SUBG X3, X9, #224, #2
+  // Reserved fields and unsupported signed forms must not become tagged adds.
+  for (uint32_t word : {0x11800000u,
+                        0xb1800000u,
+                        0x91804000u,
+                        0x91808000u,
+                        0x31c40000u,
+                        0x51c40000u,
+                        0x11d40000u,
+                        0x11e40000u,
+                        0x11c3fd25u,
+                        0x11cbf923u}) {
+    EXPECT_STREQ(Decode(word).name, "Undefined") << std::hex << word;
+  }
 }
 
 TEST(Arm64DecoderTest, ClearExclusive) {

@@ -110,6 +110,16 @@
     SetHostNzcv(NzcvKind::kAdd);
   }
 
+  Register UnsignedMinMaxImm(bool is_64bit, bool is_min, Register src, uint8_t imm) {
+    Register result = GetImm(imm);
+    if (!success()) return no_register;
+    if (is_64bit) as_.Cmpq(src, static_cast<int32_t>(imm));
+    else as_.Cmpl(src, static_cast<int32_t>(imm));
+    as_.Cmovq(is_min ? Condition::kBelow : Condition::kAbove, result, src);
+    if (!is_64bit) as_.Movl(result, result);
+    return result;
+  }
+
   // ADDG/SUBG (MTE tag arithmetic). Rare; handled by the
   // interpreter. End the region before this instruction (success_=false); the
   // returned register is discarded along with the un-installed region.

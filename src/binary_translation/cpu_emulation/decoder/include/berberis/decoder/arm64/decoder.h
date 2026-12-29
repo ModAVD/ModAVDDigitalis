@@ -530,6 +530,14 @@ class Decoder {
     bool set_flags;    // S bit: true to set NZCV flags (ADDS/SUBS/CMP/CMN)
   };
 
+  struct UnsignedMinMaxImmArgs {
+    uint8_t dst;
+    uint8_t src;
+    uint8_t imm;
+    bool is_64bit;
+    bool is_min;
+  };
+
   // ADDG/SUBG: add/subtract immediate, with tags (FEAT_MTE).
   struct AddSubImmTagsArgs {
     uint8_t dst;     // Xd|SP
@@ -2036,8 +2044,12 @@ class Decoder {
         DecodeAddSubImmediate();
         break;
       case 0b011:
-        // Add/subtract (immediate, with tags): ADDG/SUBG.
-        DecodeAddSubImmTags();
+        // Bit 22 separates the min/max immediate group from ADDG/SUBG.
+        if (GetBits<22, 1>()) {
+          DecodeUnsignedMinMaxImm();
+        } else {
+          DecodeAddSubImmTags();
+        }
         break;
       case 0b100:
         // Logical (immediate).
@@ -2102,9 +2114,29 @@ class Decoder {
     insn_consumer_->AddSubImm(args);
   }
 
+  // UMAX/UMIN (immediate): sf 00 100011 1 00 min 1 imm8 Rn Rd.
+  void DecodeUnsignedMinMaxImm() {
+    if (GetBits<29, 2>() != 0 || GetBits<20, 2>() != 0 || !GetBits<18, 1>()) {
+      // Includes the unsupported signed SMAX/SMIN forms.
+      Undefined();
+      return;
+    }
+    insn_consumer_->UnsignedMinMaxImm(UnsignedMinMaxImmArgs{
+        .dst = GetBits<0, 5>(),
+        .src = GetBits<5, 5>(),
+        .imm = GetBits<10, 8>(),
+        .is_64bit = GetBits<31, 1>() != 0,
+        .is_min = GetBits<19, 1>() != 0,
+    });
+  }
+
   // ADDG/SUBG (add/subtract immediate, with tags).
   // Encoding: sf=1 op S=0 100011 0 uimm6[21:16] (00) uimm4[13:10] Rn Rd.
   void DecodeAddSubImmTags() {
+    if (!GetBits<31, 1>() || GetBits<29, 1>() || GetBits<14, 2>() != 0) {
+      Undefined();
+      return;
+    }
     bool is_sub = GetBits<30, 1>();
     const AddSubImmTagsArgs args = {
         .dst = GetBits<0, 5>(),

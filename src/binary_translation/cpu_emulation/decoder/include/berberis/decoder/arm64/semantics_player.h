@@ -56,6 +56,13 @@ class SemanticsPlayer {
     }
   }
 
+  // Both operands use ZR for register 31, unlike the adjacent tagged adds.
+  void UnsignedMinMaxImm(const typename Decoder::UnsignedMinMaxImmArgs& args) {
+    Register src = GetRegOrZero(args.src);
+    Register result = listener_->UnsignedMinMaxImm(args.is_64bit, args.is_min, src, args.imm);
+    SetRegOrIgnore(args.dst, result);
+  }
+
   // ADDG/SUBG (add/subtract immediate, with tags).
   // Rn/Rd = 31 mean SP (not ZR). The listener does the address + tag-nibble
   // arithmetic on the value; the player handles the SP read/write.

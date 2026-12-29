@@ -280,6 +280,7 @@ class HeavyOptimizerFrontend {
     SetReg(dst, value);
   }
 
+  Register UnsignedMinMaxImm(bool is_64bit, bool is_min, Register src, uint8_t imm);
   Register AddSubImmTags(bool is_sub, Register src, uint8_t uimm6, uint8_t uimm4);
 
   Register LogicalImm(Decoder::LogicalImmOpcode opcode, bool is_64bit, Register src, uint64_t imm);
