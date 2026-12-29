@@ -1385,6 +1385,103 @@ TEST_F(Arm64HeavyScalarFpLoopFuzz, ConversionsLeaveTheLoopInAnyIteration) {
   }
 }
 
+// With FZ, FMLS .4S and FNMSUB leave the region behind themselves if a small nonzero
+// input may make the result tiny. Let one do so in any iteration of a loop that keeps
+// the guest registers in host registers.
+TEST_F(Arm64HeavyScalarFpLoopFuzz, MultiplySubtractLeavesTheLoopInAnyIteration) {
+  if (!host_platform::kHasFMA) {
+    GTEST_SKIP() << "the heavy tier does not translate it";
+  }
+  constexpr uint32_t kIterations = 16;
+  constexpr uint32_t kFz = 1u << 24;
+  constexpr uint32_t kFactors = 512, kAddends = 1024;  // offsets in memory_
+  struct Form {
+    uint32_t insn;
+    bool is_double;
+    bool is_vector;
+  };
+  const Form kForms[] = {
+      {0x4EA3CC22, false, true},   // fmls v2.4s, v1.4s, v3.4s
+      {0x4F835022, false, true},   // fmls v2.4s, v1.4s, v3.s[0]
+      {0x1F238822, false, false},  // fnmsub s2, s1, s3, s2
+      {0x1F638822, true, false},   // fnmsub d2, d1, d3, d2
+  };
+  struct Special {
+    bool is_addend;
+    uint64_t single_bits;
+    uint64_t double_bits;
+  };
+  const Special kSpecial[] = {
+      {true, 1, 1},
+      {true, 0x00800000, 0x0010000000000000},
+      {true, 0x9fffffff, 0x87ffffffffffffff},
+      {false, 0x80000001, 0x8000000000000001},
+      {false, 0x00800000, 0x0010000000000000},
+      {false, 0x2b7fffff, 0x233fffff80000000},
+  };
+  seed_ = 9;
+  for (const Form& form : kForms) {
+    Program p;
+    p.Add(0x3CC10401);  // ldr q1, [x0], #16
+    p.Add(0x3CC10422);  // ldr q2, [x1], #16
+    p.Add(0x8B090063);  // add x3, x3, x9
+    p.Add(form.insn);
+    const GuestAddr behind_insn = 4 * p.code.size();
+    p.Add(0x6E221C84);  // eor v4.16b, v4.16b, v2.16b
+    p.Add(0x8B0300A5);  // add x5, x5, x3
+    GenBackEdge(&p, 9, 0);
+    ASSERT_TRUE(Translate(p)) << std::hex << form.insn;
+    const GuestAddr start = ToGuestAddr(p.code.data());
+
+    init_.cpu = {};
+    init_.cpu.cached_fpcr = kFz;
+    init_.cpu.x[0] = ToGuestAddr(memory_ + kFactors);
+    init_.cpu.x[1] = ToGuestAddr(memory_ + kAddends);
+    init_.cpu.x[9] = kIterations;
+    const uint64_t factor = form.is_double ? 0x3FF8000000000000 : 0x3FC000003FC00000;  // 1.5
+    init_.cpu.v[3] = static_cast<__uint128_t>(factor) << 64 | factor;
+    init_.memory.assign(kPage, 0);
+    const uint32_t size = form.is_double ? 8 : 4;
+    auto random_bits = [&]() -> uint64_t {
+      if (!form.is_double) return RandomFloatBits(Corpus::kArithmetic);
+      return static_cast<uint64_t>(Rnd(2)) << 63 | static_cast<uint64_t>(1015 + Rnd(16)) << 52 |
+             Rnd() << 20;
+    };
+    for (const Special& special : kSpecial) {
+      for (uint32_t at = 0; at < kIterations; at++) {
+        for (uint32_t i = 0; i < kIterations; i++) {
+          for (uint32_t lane = 0; lane < 16 / size; lane++) {
+            // A small factor only matters next to a small addend, here zero.
+            uint64_t x = random_bits();
+            uint64_t a = special.is_addend ? random_bits() : 0;
+            if (i == at && lane == (form.is_vector ? at % 4 : 0)) {
+              (special.is_addend ? a : x) =
+                  form.is_double ? special.double_bits : special.single_bits;
+            }
+            memcpy(&init_.memory[kFactors + i * 16 + lane * size], &x, size);
+            memcpy(&init_.memory[kAddends + i * 16 + lane * size], &a, size);
+          }
+        }
+        const uint32_t saved = _mm_getcsr();
+        _mm_setcsr(HostMxcsrWithGuestFpcr(_MM_MASK_MASK, kFz));
+        // The region ends right behind the instruction, in this iteration.
+        Start(start);
+        TestingRunGeneratedCode(&state_, exec_->get(), start + p.code.size() * 4);
+        const GuestAddr exit_pc = state_.cpu.insn_addr;
+        const uint64_t iterations_left = state_.cpu.x[9];
+        const bool compared = RunCase(p, Exit::kEnd, Corpus::kSpecialValues);
+        _mm_setcsr(saved);
+        EXPECT_EQ(exit_pc, start + behind_insn);
+        EXPECT_EQ(iterations_left, kIterations - at);
+        EXPECT_TRUE(compared);
+        ASSERT_FALSE(HasFailure()) << std::hex << form.insn << " " << special.double_bits
+                                   << (special.is_addend ? " as addend" : " as factor") << " at "
+                                   << at;
+      }
+    }
+  }
+}
+
 TEST_F(Arm64HeavyScalarFpLoopFuzz, ArithmeticToTheEnd) {
   Fuzz(1, Corpus::kArithmetic, Exit::kEnd, 1200, 600);
 }

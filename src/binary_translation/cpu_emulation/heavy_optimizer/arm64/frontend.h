@@ -590,7 +590,8 @@ class HeavyOptimizerFrontend {
   // FNMSUB or FMLS .4S. The result replaces the addend a.
   void EmitFmaFlush(uint8_t rd, FpRegister a, FpRegister n, FpRegister m, uint32_t kind);
   // One bit for each lane with a nonzero input below 2^-40 (S) or 2^-459 (D).
-  // Only then can a fused multiply-add of the lane be tiny.
+  // Only then can a fused multiply-add of the lane be tiny. For D this compares
+  // the upper words only, so inputs from 0x233fffff80000001 on count as 2^-459.
   [[nodiscard]] Register EmitSmallFmaInputs(FpRegister a,
                                             FpRegister n,
                                             FpRegister m,

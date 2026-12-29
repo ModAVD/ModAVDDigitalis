@@ -8643,8 +8643,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FmaFlushLeavesRegionOnlyForSmallInputs) 
       0, 1u << 31, 1, 0x00800000, 0x2b7fffff, 0x2b800000, 0xab800001, 0x3f800000,
       0xbfc00001, 0x7f7fffff, 0x7f800000, 0x7fc12345, 0x7f800001};
   static constexpr uint64_t kDoubleFactors[] = {
-      0, 1ULL << 63, 1, 0x0010000000000000, 0x233fffffffffffff, 0x2340000000000000,
-      0xa340000000000001, 0x3ff0000000000000, 0xbff8000000000001, 0x7fefffffffffffff,
+      0, 1ULL << 63, 1, 0x0010000000000000, 0x233fffff80000000, 0x233fffff80000001,
+      0x2340000000000000, 0xa340000000000001, 0x3ff0000000000000, 0xbff8000000000001, 0x7fefffffffffffff,
       0x7ff0000000000000, 0x7ff8000000012345, 0x7ff0000000000001};
   ThreadState reference{};
 
@@ -8661,7 +8661,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FmaFlushLeavesRegionOnlyForSmallInputs) 
 
     auto is_small = [&](uint64_t bits) {
       const uint64_t magnitude = bits & (is_double ? UINT64_MAX >> 1 : uint64_t{0x7fffffff});
-      const uint64_t limit = is_double ? 0x2340000000000000 : 0x2b800000;  // 2^-459, 2^-40
+      // 2^-40, or 2^-459 as far as the upper word of 2 * abs(x) + INT64_MAX tells.
+      const uint64_t limit = is_double ? 0x233fffff80000001 : 0x2b800000;
       return magnitude != 0 && magnitude < limit;
     };
     auto check = [&](uint64_t a, uint64_t x, uint64_t y, unsigned lane, uint32_t fpcr) {
