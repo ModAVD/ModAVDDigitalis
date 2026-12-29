@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "digitalis_ci_remaining_callback_common.h"
 
+#include <functional>
+
 namespace berberis {
 namespace {
 struct AImageReader {};
@@ -46,7 +48,25 @@ static_assert(offsetof(AMediaCodecBufferInfo, presentationTimeUs) == 8);
 static_assert(offsetof(AMediaCodecBufferInfo, flags) == 16);
 
 CallbackWords media_snapshots;
+// Another thread may set the listener of a second reader while the host has not
+// read the first one yet. The fake host makes that call itself, so the order is
+// fixed, and then keeps the context it finds in the first listener.
+std::function<void()> media_overlap;
+bool media_in_overlap;
+const void* media_overlap_context;
+template <typename Listener>
+bool MediaOverlap(const Listener* listener) {
+  if (media_in_overlap) return true;
+  if (!media_overlap) return false;
+  media_in_overlap = true;
+  media_overlap();
+  media_in_overlap = false;
+  media_overlap = nullptr;
+  media_overlap_context = listener ? listener->context : nullptr;
+  return true;
+}
 media_status_t AImageReader_setImageListener(AImageReader* reader, AImageReader_ImageListener* listener) {
+  if (MediaOverlap(listener)) return 0;
   ++cb_outer_calls;
   if (!listener) {
     ADD_FAILURE() << "Missing ordinary image listener";
@@ -58,6 +78,7 @@ media_status_t AImageReader_setImageListener(AImageReader* reader, AImageReader_
 }
 media_status_t AImageReader_setBufferRemovedListener(AImageReader* reader,
                                                      AImageReader_BufferRemovedListener* listener) {
+  if (MediaOverlap(listener)) return 0;
   ++cb_outer_calls;
   if (!listener) {
     ADD_FAILURE() << "Missing ordinary buffer listener";
@@ -106,6 +127,22 @@ void AMediaDataSource_setReadAt(AMediaDataSource* source, AMediaDataSourceReadAt
 }
 
 // @MEDIA_WRAPPERS@
+
+template <typename Listener>
+void CheckMediaOverlap(void (*wrapper)(HostCode, ProcessState*), Listener first) {
+  Listener second = first;
+  second.context = CallbackValue<void*>(1);
+  auto call = [wrapper](Listener* listener) {
+    ThreadState state{};
+    state.cpu.x[0] = CallbackWord(CallbackValue<void*>(0));
+    state.cpu.x[1] = ToGuestAddr(listener);
+    wrapper(nullptr, &state);
+  };
+  media_overlap_context = nullptr;
+  media_overlap = [&call, &second] { call(&second); };
+  call(&first);
+  EXPECT_EQ(media_overlap_context, first.context);
+}
 
 enum class MediaCase { Image, Buffer, Async, Close, Size, Read };
 void CheckMedia(const char* key, MediaCase kind) {
@@ -198,6 +235,10 @@ void CheckMedia(const char* key, MediaCase kind) {
       AppendActualCallback(actual, 0);
     actual.push_back(result32 ? state.cpu.x[0] : 0);
     OrdinaryReceipt(key, expected, actual);
+    if (kind == MediaCase::Image)
+      CheckMediaOverlap(DoCustomTrampoline_AImageReader_setImageListener, image_listener);
+    if (kind == MediaCase::Buffer)
+      CheckMediaOverlap(DoCustomTrampoline_AImageReader_setBufferRemovedListener, buffer_listener);
   }
 }
 #define MEDIA_CASE(name, kind) \
