@@ -401,13 +401,16 @@ struct OrdinaryVkInputs {
       commands[j] = LocalHandle<::VkCommandBuffer>(64 + n);
       submits[j] = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1, &wait[j], &stages[j],
                     1, &commands[j], 1, &signal[j]};
+      // The large, converted vector uses distinct legal values for a local
+      // four-device group, so dropping flags or device fields is detectable.
       waits2[j] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, wait[j], 40 + n,
-                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0};
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, v ? 2u : 0u};
       signals2[j] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, signal[j], 100 + n,
-                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0};
-      commands2[j] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, commands[j], 1};
-      submits2[j] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 1, &waits2[j], 1,
-                     &commands2[j], 1, &signals2[j]};
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, v ? 3u : 0u};
+      commands2[j] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, commands[j], v ? 0xcu : 1u};
+      submits2[j] = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr,
+                     v ? static_cast<::VkSubmitFlags>(VK_SUBMIT_PROTECTED_BIT) : 0u,
+                     1, &waits2[j], 1, &commands2[j], 1, &signals2[j]};
 
       constexpr uint32_t family = VK_QUEUE_FAMILY_IGNORED;
       constexpr ::VkAccessFlags src_access = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -439,7 +442,8 @@ struct OrdinaryVkInputs {
       auto& w = writes[j];
       w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       w.dstSet = sets[j];
-      w.dstBinding = j;
+      w.dstBinding = v ? 16 + j : j;
+      w.dstArrayElement = v ? 24 + j : 0;
       w.descriptorCount = 1;
       switch (j % 3) {
         case 0:
@@ -455,10 +459,13 @@ struct OrdinaryVkInputs {
           w.pTexelBufferView = &desc_views[j];
           break;
       }
-      copies[j] = {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, nullptr, sets[j], 0, 0,
-                   LocalHandle<::VkDescriptorSet>(96 + j), 1, 0, 1};
+      copies[j] = {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, nullptr, sets[j],
+                   v ? 32 + j : 0, v ? 40 + j : 0,
+                   LocalHandle<::VkDescriptorSet>(96 + j),
+                   v ? 48 + j : 1, v ? 56 + j : 0, 1};
     }
-    dependency = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0,
+    dependency = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr,
+                  v ? static_cast<::VkDependencyFlags>(VK_DEPENDENCY_DEVICE_GROUP_BIT) : 0u,
                   count, memory2.data(), count, buffers2.data(), count, images2.data()};
   }
 };
@@ -566,7 +573,8 @@ void RunVk(const char* key, DynamicVk selected) {
         dynamic_input = {DynamicWord(in.memory.data()), DynamicWord(in.buffers.data()),
                          DynamicWord(in.images.data())};
         args = {cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                0, count, dynamic_input[0], count, dynamic_input[1], count, dynamic_input[2]};
+                v ? static_cast<uint64_t>(VK_DEPENDENCY_BY_REGION_BIT) : 0ULL,
+                count, dynamic_input[0], count, dynamic_input[1], count, dynamic_input[2]};
         values = {cmd, args[1], args[2], args[3], borrowed, borrowed, borrowed};
         RecordBarriers(values, count, in.memory.data(), count, in.buffers.data(), count, in.images.data());
         break;

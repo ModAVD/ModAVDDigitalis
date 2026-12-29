@@ -109,15 +109,15 @@ void AMediaDataSource_setReadAt(AMediaDataSource* source, AMediaDataSourceReadAt
 
 enum class MediaCase { Image, Buffer, Async, Close, Size, Read };
 void CheckMedia(const char* key, MediaCase kind) {
-  const auto image = MakeOrdinaryRecorder<0, void, void*, AImageReader*>();
-  const auto buffer = MakeOrdinaryRecorder<0, void, void*, AImageReader*, AHardwareBuffer*>();
-  const auto input = MakeOrdinaryRecorder<1, void, AMediaCodec*, void*, int32_t>();
-  const auto output = MakeOrdinaryRecorder<1, void, AMediaCodec*, void*, int32_t, AMediaCodecBufferInfo*>();
-  const auto format = MakeOrdinaryRecorder<1, void, AMediaCodec*, void*, AMediaFormat*>();
-  const auto err = MakeOrdinaryRecorder<1, void, AMediaCodec*, void*, media_status_t, int32_t, const char*>();
-  const auto close = MakeOrdinaryRecorder<0, void, void*>();
-  const auto size = MakeOrdinaryRecorder<0, int64_t, void*>();
-  const auto read = MakeOrdinaryRecorder<0, int64_t, void*, int64_t, void*, uint64_t>();
+  const auto image = MakeOrdinaryRecorder<0, void, void*, AImageReader*>(0x101);
+  const auto buffer = MakeOrdinaryRecorder<0, void, void*, AImageReader*, AHardwareBuffer*>(0x102);
+  const auto input = MakeOrdinaryRecorder<1, void, AMediaCodec*, void*, int32_t>(0x103);
+  const auto output = MakeOrdinaryRecorder<1, void, AMediaCodec*, void*, int32_t, AMediaCodecBufferInfo*>(0x104);
+  const auto format = MakeOrdinaryRecorder<1, void, AMediaCodec*, void*, AMediaFormat*>(0x105);
+  const auto err = MakeOrdinaryRecorder<1, void, AMediaCodec*, void*, media_status_t, int32_t, const char*>(0x106);
+  const auto close = MakeOrdinaryRecorder<0, void, void*>(0x107);
+  const auto size = MakeOrdinaryRecorder<0, int64_t, void*>(0x108);
+  const auto read = MakeOrdinaryRecorder<0, int64_t, void*, int64_t, void*, uint64_t>(0x109);
   for (int v = 0; v < 2; ++v) {
     ResetOrdinaryCallbacks(v);
     media_snapshots.clear();
@@ -145,14 +145,14 @@ void CheckMedia(const char* key, MediaCase kind) {
       case MediaCase::Image:
         state.cpu.x[1] = ToGuestAddr(&image_listener);
         expected.insert(expected.end(), {ctx, 1});
-        AppendExpectedCallback<0, void, void*, AImageReader*>(expected, 0);
+        AppendExpectedCallback<0, void, void*, AImageReader*>(expected, 0, 0x101);
         DoCustomTrampoline_AImageReader_setImageListener(nullptr, &state);
         result32 = true;
         break;
       case MediaCase::Buffer:
         state.cpu.x[1] = ToGuestAddr(&buffer_listener);
         expected.insert(expected.end(), {ctx, 1});
-        AppendExpectedCallback<0, void, void*, AImageReader*, AHardwareBuffer*>(expected, 0);
+        AppendExpectedCallback<0, void, void*, AImageReader*, AHardwareBuffer*>(expected, 0, 0x102);
         DoCustomTrampoline_AImageReader_setBufferRemovedListener(nullptr, &state);
         result32 = true;
         break;
@@ -163,29 +163,29 @@ void CheckMedia(const char* key, MediaCase kind) {
         state.cpu.x[2] = ctx;
         expected.insert(expected.end(), {ctx, 1, 1, 1, 1});
         for (unsigned j = 1; j < 4; ++j) cb_records[j] = context;
-        AppendExpectedCallback<1, void, AMediaCodec*, void*, int32_t>(expected, 0);
-        AppendExpectedCallback<1, void, AMediaCodec*, void*, int32_t, AMediaCodecBufferInfo*>(expected, 1);
-        AppendExpectedCallback<1, void, AMediaCodec*, void*, AMediaFormat*>(expected, 2);
-        AppendExpectedCallback<1, void, AMediaCodec*, void*, media_status_t, int32_t, const char*>(expected, 3);
+        AppendExpectedCallback<1, void, AMediaCodec*, void*, int32_t>(expected, 0, 0x103);
+        AppendExpectedCallback<1, void, AMediaCodec*, void*, int32_t, AMediaCodecBufferInfo*>(expected, 1, 0x104);
+        AppendExpectedCallback<1, void, AMediaCodec*, void*, AMediaFormat*>(expected, 2, 0x105);
+        AppendExpectedCallback<1, void, AMediaCodec*, void*, media_status_t, int32_t, const char*>(expected, 3, 0x106);
         DoCustomTrampoline_AMediaCodec_setAsyncNotifyCallback(nullptr, &state);
         result32 = true;
         break;
       case MediaCase::Close:
         state.cpu.x[1] = close;
         expected.push_back(1);
-        AppendExpectedCallback<0, void, void*>(expected, 0);
+        AppendExpectedCallback<0, void, void*>(expected, 0, 0x107);
         DoCustomTrampoline_AMediaDataSource_setClose(nullptr, &state);
         break;
       case MediaCase::Size:
         state.cpu.x[1] = size;
         expected.push_back(1);
-        AppendExpectedCallback<0, int64_t, void*>(expected, 0);
+        AppendExpectedCallback<0, int64_t, void*>(expected, 0, 0x108);
         DoCustomTrampoline_AMediaDataSource_setGetSize(nullptr, &state);
         break;
       case MediaCase::Read:
         state.cpu.x[1] = read;
         expected.push_back(1);
-        AppendExpectedCallback<0, int64_t, void*, int64_t, void*, uint64_t>(expected, 0);
+        AppendExpectedCallback<0, int64_t, void*, int64_t, void*, uint64_t>(expected, 0, 0x109);
         DoCustomTrampoline_AMediaDataSource_setReadAt(nullptr, &state);
         break;
     }

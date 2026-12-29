@@ -390,7 +390,7 @@ Dynamic proc-address, specialized array paths, other handwritten
 callbacks/aggregates and actual graphics operations were deliberately not
 part of that measured batch.
 
-## Batch 8 follow-up: ordinary dynamic graphics procedures (draft)
+## Batch 8 follow-up: ordinary dynamic graphics procedures
 
 The ordinary dynamic route is measured separately from ordinary exported
 forward and direct-emitter cases. This fixture uses the actual prepared
@@ -417,17 +417,21 @@ The three small descriptor payload kinds are image, buffer and texel.
 No external graphics driver or actual graphics operation is invoked.
 
 The isolated host compile includes the real generated Vulkan definitions;
-full hosted CI must establish compilation, shipping hash equality and
-every raw result before any coverage credit. Every case emits an exact
+the exact third-revision hosted run compiled and linked the fixture and
+measured every selected dynamic value. The strengthened field-value
+checks below still require their own hosted results and full acceptance. Every case emits an exact
 separate receipt including actual length, two required vectors, success
 identity and independent expected/actual values. Results are classified
 as `dynamic-procedure`; the earlier scalar and handwritten test groups
 and all-key negative comparisons remain mandatory. Required=17,696,
 declared checked=7,380, pending=10,316; these are registry counts only.
-Other procedure names, handwritten callbacks, structures and variadics
-remain pending, with their own subsequent batches.
+The second vector now uses distinct nonzero fields for ordinary submit
+flags, semaphore device indices, command device masks, dependency flags,
+descriptor binding and array indices. Conversion of actual pNext chains
+is still untested; these cases use null pNext. Other procedure names,
+handwritten callbacks, structures and variadics remain pending.
 
-## Batch 8 follow-up: remaining ordinary callbacks and aggregate return (draft)
+## Batch 8 follow-up: remaining ordinary callbacks and aggregate return
 
 This integrated test-only follow-up from ModAVD/ModAVDDigitalis#71 selects 28 previously pending
 ordinary named registrations, each with two independent valid local value
@@ -463,25 +467,34 @@ parcel/allocator callbacks and special typed paths remain pending.
 The independent host artifact has per-case raw expected/actual receipts,
 exact vector length, success record and statuses. The coverage summary
 classifies `ordinary-callback` and `aggregate-return` separately and
-retains the old scalar/custom tests and every negative control. Counts
-required=17,696 / declared checked=7,380 / pending=10,316 are the planned
-registry, not measured success. The full hosted CI and original shipping
-SHA comparison must still run after maintainer approval.
+retains the old scalar/custom tests and every negative control. Each
+ordinary guest recorder now writes its own function identity; the
+independent expected identity is assigned by the callback role. Camera
+swap and duplicate-target negative controls must both show the precise
+identity-only mismatch using the real wrapper and fake local host.
+Signed 32-bit callback arguments include negative values and unsigned
+arguments include high-bit values. The third-revision raw receipts
+measured all 28 entries (56 vectors); the strengthened fourth revision
+must be measured anew. Required=17,696 / declared checked=7,380 /
+pending=10,316 remains the registry; the full gate remains mandatory.
 
-## Integrated follow-up build plan
+## Integrated follow-up measured baseline
 
 Both follow-ups share the exact accepted shipping baseline and independent
 host compile. Their 21 dynamic and 28 ordinary callback/aggregate keys
 are disjoint additions from the prior pending list: 7,331 + 21 + 28 =
-7,380 planned checked, 10,365 - 21 - 28 = 10,316 pending; denominator
+7,380 registered checked, 10,365 - 21 - 28 = 10,316 pending; denominator
 17,696 unchanged. The original 5,093 scalar mock and 9 custom entries
 remain mandatory. Both additional runners retain separate complete raw
 receipts and run even if an earlier value group failed after fixture
-verification. The new generated sources add two ordinary dynamic
-translation units (including the existing generated Vulkan table), four
-normal callback units, and three handwritten/aggregate units. Relative to
-the measured 17m48s host compile (57 ABI + 28 direct units and existing
-custom units), estimate roughly 25–35 minutes on the same hosted runner,
-not yet measured. If actual compile exceeds 40 minutes, independently
-split the host fixture again before further expansion; shipping build and
-pinned SHA gate remain unchanged.
+verification.
+
+The exact third-revision head 5903d3d566976ead83e89632dc9f7ad18d5834cb,
+[run 52455157812](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52455157812),
+measured 16m36s for host compile and 32m38s for the component job.
+The [forwarding job](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52455157812/job/162291288606)
+reported 5,093/5,093 scalar mock, 9/9 custom, 21/21 dynamic (42/42
+vectors) and 28/28 remaining (56/56 vectors); these exact earlier raw
+measurements do not establish the strengthened fourth-revision checks
+or whole-run acceptance. Shipping build and pinned SHA gate are
+unchanged. No local compilation or testing is performed.

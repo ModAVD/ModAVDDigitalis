@@ -7,6 +7,7 @@ import contextlib
 import io
 import sys
 import json
+import re
 from pathlib import Path
 import tempfile
 from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts, measurement_error, verify_negative_controls
@@ -1168,7 +1169,9 @@ class CoveragePolicy(unittest.TestCase):
     def test_remaining_ordinary_callback_source_and_receipts(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from remaining_forwarding import (cases, parse_case, callback_keys, AGGREGATE, WORDS,
-                                          parse_signature, normal_source, add_test_sources)
+                                          parse_signature, normal_source, add_test_sources,
+                                          CAMERA_REGISTER, CAMERA_ID_INDEXES, CAMERA_IDS,
+                                          CAMERA_NEGATIVES, verify_camera_negative)
         plan = cases()
         self.assertEqual(len(plan), 28)
         self.assertEqual(len(callback_keys()), 27)
@@ -1197,6 +1200,41 @@ class CoveragePolicy(unittest.TestCase):
         self.assertIn(expression, generated)
         self.assertIn("binding.func(AsHostCode(Fake_Synthetic), &state)", generated)
         self.assertIn("AppendActualCallback(actual, 0)", generated)
+        twin_signature = "auto(auto(*)(void*) -> void, auto(*)(void*) -> void) -> void"
+        twin_args, twin_ret = parse_signature(twin_signature, "auto(")
+        twin_expression = f"GetTrampolineFunc<{twin_signature}>()"
+        twin = normal_source({"SyntheticTwin": (twin_expression, twin_args, twin_ret,
+                             {0: (["void*"], "void", 0, None),
+                              1: (["void*"], "void", 0, None)})}, "libaaudio")
+        ids = re.findall(r"MakeOrdinaryRecorder<0, void, void\*>\((\d+)\)", twin)
+        self.assertEqual(len(ids), 2)
+        self.assertNotEqual(ids[0], ids[1])
+        for slot, function_id in enumerate(ids):
+            self.assertIn(f"AppendExpectedCallback<0, void, void*>(expected, {slot}, {function_id})", twin)
+        # Match the camera's full receipt shape; the compiled host job runs
+        # both negative controls and must observe exactly these ID differences.
+        reference = [30] + list(range(1, 31)) + [0] * (WORDS - 31)
+        for position, function_id in zip(CAMERA_ID_INDEXES, CAMERA_IDS):
+            reference[position] = function_id
+        def encode(row):
+            return "".join(f"{word:x}," for word in row)
+        for test, observed_ids in CAMERA_NEGATIVES.items():
+            altered = reference.copy()
+            for position, function_id in zip(CAMERA_ID_INDEXES, observed_ids):
+                altered[position] = function_id
+            def negative_raw(values):
+                return ("".join(f"C_REMAIN\t{CAMERA_REGISTER}\t{i}\t{encode(reference)}\t{encode(values)}\n"
+                                for i in (0, 1)) +
+                        f"[  FAILED  ] {plan[CAMERA_REGISTER]['suite']}.{test} (1 ms)\n")
+            verify_camera_negative(negative_raw(altered), 1, test)
+            with self.assertRaises(ValueError):
+                verify_camera_negative(negative_raw(altered), 0, test)
+            with self.assertRaises(ValueError):
+                verify_camera_negative(negative_raw(reference), 1, test)
+            wrong_other = altered.copy()
+            wrong_other[1] ^= 1
+            with self.assertRaises(ValueError):
+                verify_camera_negative(negative_raw(wrong_other), 1, test)
         for key, spec in plan.items():
             first = "3,1,2,3," + "0," * (WORDS - 4)
             second = "3,a,b,c," + "0," * (WORDS - 4)

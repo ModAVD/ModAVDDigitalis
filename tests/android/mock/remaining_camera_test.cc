@@ -16,6 +16,8 @@ ACameraManager_AvailabilityCallbacks saved_callbacks{};
 ACameraManager* saved_manager;
 CallbackWords camera_snapshots;
 uint64_t camera_removed;
+enum class CameraDispatch { Normal, Swap, Duplicate };
+CameraDispatch camera_dispatch = CameraDispatch::Normal;
 camera_status_t ACameraManager_registerAvailabilityCallback(
     ACameraManager* manager, const ACameraManager_AvailabilityCallbacks* cb) {
   ++cb_outer_calls;
@@ -27,11 +29,17 @@ camera_status_t ACameraManager_registerAvailabilityCallback(
   saved_callbacks = *cb;
   cb_outer_observed = {CallbackWord(manager), CallbackWord(cb->context),
                        cb->onCameraAvailable != nullptr, cb->onCameraUnavailable != nullptr};
+  // Negative controls alter only the fake host delivery order, not the
+  // extracted product wrapper or the slot-specific expected receipt.
+  const auto available = camera_dispatch == CameraDispatch::Swap
+                             ? cb->onCameraUnavailable : cb->onCameraAvailable;
+  const auto unavailable = camera_dispatch == CameraDispatch::Normal
+                               ? cb->onCameraUnavailable : cb->onCameraAvailable;
   *cb_records[0] = {};
-  FireOrdinaryCallback<0>(cb->onCameraAvailable, 0, cb->context);
+  FireOrdinaryCallback<0>(available, 0, cb->context);
   AppendActualCallback(camera_snapshots, 0);
   *cb_records[1] = {};
-  FireOrdinaryCallback<0>(cb->onCameraUnavailable, 1, cb->context);
+  FireOrdinaryCallback<0>(unavailable, 1, cb->context);
   AppendActualCallback(camera_snapshots, 1);
   return CallbackResult<camera_status_t>(6);
 }
@@ -53,9 +61,10 @@ camera_status_t ACameraManager_unregisterAvailabilityCallback(
 
 // @CAMERA_WRAPPERS@
 
-void CheckCameraAvailability(const char* key, bool remove) {
-  const auto available = MakeOrdinaryRecorder<0, void, void*, const char*>();
-  const auto unavailable = MakeOrdinaryRecorder<0, void, void*, const char*>();
+void CheckCameraAvailability(const char* key, bool remove, CameraDispatch dispatch = CameraDispatch::Normal) {
+  camera_dispatch = dispatch;
+  const auto available = MakeOrdinaryRecorder<0, void, void*, const char*>(0x201);
+  const auto unavailable = MakeOrdinaryRecorder<0, void, void*, const char*>(0x202);
   for (int v = 0; v < 2; ++v) {
     ResetOrdinaryCallbacks(v);
     camera_snapshots.clear();
@@ -69,8 +78,8 @@ void CheckCameraAvailability(const char* key, bool remove) {
         reinterpret_cast<ACameraManager_AvailabilityCallback>(unavailable)};
     auto* manager = CallbackValue<ACameraManager*>(0);
     CallbackWords expected{1, CallbackWord(manager), CallbackWord(guest.context), 1, 1};
-    AppendExpectedCallback<0, void, void*, const char*>(expected, 0);
-    AppendExpectedCallback<0, void, void*, const char*>(expected, 1);
+    AppendExpectedCallback<0, void, void*, const char*>(expected, 0, 0x201);
+    AppendExpectedCallback<0, void, void*, const char*>(expected, 1, 0x202);
     if (remove) {
       expected.insert(expected.end(), {CallbackWord(manager), CallbackWord(guest.context), 1, 1, 1, 1});
     }
@@ -102,5 +111,16 @@ TEST_F(DISABLED_DigitalisOrdinaryCallback, ACameraManager_registerAvailabilityCa
 }
 TEST_F(DISABLED_DigitalisOrdinaryCallback, ACameraManager_unregisterAvailabilityCallback) {
   CheckCameraAvailability("forward:libcamera2ndk:ACameraManager_unregisterAvailabilityCallback", true);
+}
+// These two separate invocations must fail the exact value check. They
+// deliberately deliver ordinary same-signature local callbacks to the wrong
+// fake slots, retaining every other input and expected value.
+TEST_F(DISABLED_DigitalisOrdinaryCallback, CameraIdentitySwapNegative) {
+  CheckCameraAvailability("forward:libcamera2ndk:ACameraManager_registerAvailabilityCallback",
+                          false, CameraDispatch::Swap);
+}
+TEST_F(DISABLED_DigitalisOrdinaryCallback, CameraIdentityDuplicateNegative) {
+  CheckCameraAvailability("forward:libcamera2ndk:ACameraManager_registerAvailabilityCallback",
+                          false, CameraDispatch::Duplicate);
 }
 } }  // namespace berberis

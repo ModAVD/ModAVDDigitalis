@@ -62,6 +62,15 @@ MEDIA = ("AImageReader_setImageListener", "AImageReader_setBufferRemovedListener
 CAMERA = ("ACameraManager_registerAvailabilityCallback",
           "ACameraManager_unregisterAvailabilityCallback")
 AGGREGATE = "forward:libc:native_bridge_mallinfo"
+CAMERA_REGISTER = "forward:libcamera2ndk:ACameraManager_registerAvailabilityCallback"
+# Receipt length word, five outer words, then two 11-word callback records.
+# Last word of each record is the guest-written function ID.
+CAMERA_ID_INDEXES = (16, 27)
+CAMERA_IDS = (0x201, 0x202)
+CAMERA_NEGATIVES = {
+    "CameraIdentitySwapNegative": (0x202, 0x201),
+    "CameraIdentityDuplicateNegative": (0x201, 0x201),
+}
 HEADER = "digitalis_ci_remaining_callback_common.h"
 NORMAL_FILES = [f"digitalis_ci_remaining_{lib}.cc" for lib, group in NORMAL.items() if group]
 SPECIAL_FILES = ["digitalis_ci_remaining_media.cc", "digitalis_ci_remaining_camera.cc",
@@ -186,7 +195,9 @@ def normal_rows(table, abi, lib, overrides):
 
 def normal_source(rows, lib):
     pieces = ['#include "' + HEADER + '"', 'namespace berberis { namespace {']
-    for name, (expression, args, ret, callbacks) in rows.items():
+    for row_index, (name, (expression, args, ret, callbacks)) in enumerate(rows.items()):
+        # Distinct bounded IDs for each emitted recorder in all generated TUs.
+        recorder_base = 0x1000 + (list(NORMAL).index(lib) + 1) * 0x100 + row_index * 8
         by_context = {ctx: j for j, (_, _, _, ctx) in enumerate(callbacks.values()) if ctx is not None}
         aliases = {i: f"Cb_{name}_{j}" for j, i in enumerate(callbacks)}
         for i, (ca, cr, _, _) in callbacks.items():
@@ -203,7 +214,7 @@ def normal_source(rows, lib):
         pieces += ["}", f"TEST_F(DISABLED_DigitalisOrdinaryCallback, {name}) {{"]
         for j, (ca, cr, cookie, _) in enumerate(callbacks.values()):
             params = ", ".join([str(cookie), cr] + ca)
-            pieces.append(f"  const auto recorder{j} = MakeOrdinaryRecorder<{params}>();")
+            pieces.append(f"  const auto recorder{j} = MakeOrdinaryRecorder<{params}>({recorder_base + j + 1});")
         pieces += ["  for (int v = 0; v < 2; ++v) {", "    ResetOrdinaryCallbacks(v);",
                    "    ThreadState state{};"]
         for j, (_, cr, _, _) in enumerate(callbacks.values()):
@@ -221,11 +232,13 @@ def normal_source(rows, lib):
             else:
                 value = f"CallbackValue<{arg}>({i})"
                 pieces.append(f"    state.cpu.x[{i}] = CallbackWord({value});")
+                if arg in WIDTHS and WIDTHS[arg][0] == 32:
+                    pieces.append(f"    state.cpu.x[{i}] |= 0xddaabbcc00000000ULL;")
                 expected.append(f"CallbackWord({value})")
         pieces += ["    CallbackWords expected{" + ", ".join(expected) + "};"]
         for j, (ca, cr, cookie, _) in enumerate(callbacks.values()):
             params = ", ".join([str(cookie), cr] + ca)
-            pieces.append(f"    AppendExpectedCallback<{params}>(expected, {j});")
+            pieces.append(f"    AppendExpectedCallback<{params}>(expected, {j}, {recorder_base + j + 1});")
         pieces.append(f"    expected.push_back({'0' if ret == 'void' else f'CallbackWord(CallbackResult<{ret}>(6))'});")
         pieces += [f"    const auto binding = {expression};", "    ASSERT_NE(binding.func, nullptr);",
                    f"    binding.func(AsHostCode(Fake_{name}), &state);",
@@ -460,7 +473,7 @@ def read_manifest(path):
     return plan
 
 
-def parse_case(raw, key):
+def parse_vectors(raw, key):
     spec = cases()[key]
     found = {}
     for line in raw.splitlines():
@@ -478,10 +491,62 @@ def parse_case(raw, key):
         found[cols[2]] = values
     if set(found) != {"0", "1"}:
         raise ValueError(f"Missing ordinary callback vectors: {key}")
+    return [found[i][0] for i in ("0", "1")], [found[i][1] for i in ("0", "1")]
+
+
+def parse_case(raw, key):
+    expected, actual = parse_vectors(raw, key)
+    spec = cases()[key]
     passage = f"{spec['suite']}.{spec['test']}"
     if not re.search(r"^\[\s*OK\s*\] " + re.escape(passage) + r" \(", raw, re.M):
         raise ValueError(f"Actual ordinary callback GTest passage absent: {key}")
-    return [found[i][0] for i in ("0", "1")], [found[i][1] for i in ("0", "1")]
+    return expected, actual
+
+
+def verify_camera_negative(raw, returncode, test):
+    # These are genuine negative executions of the original camera wrapper;
+    # only the fake host delivery order is changed. Demand a failed GTest
+    # and precisely the two expected distinct/duplicate recorder IDs, not
+    # merely a crash, any other failed field, or a parser failure.
+    observed_ids = CAMERA_NEGATIVES[test]
+    passage = f"{cases()[CAMERA_REGISTER]['suite']}.{test}"
+    if returncode != 1 or not re.search(r"^\[\s*FAILED\s*\] " + re.escape(passage) + r" \(", raw, re.M):
+        raise ValueError(f"Camera identity control did not fail as expected: {test}")
+    expected, actual = parse_vectors(raw, CAMERA_REGISTER)
+    for reference, observed in zip(expected, actual):
+        if reference[0] != 30 or observed[0] != 30:
+            raise ValueError(f"Unexpected camera identity control receipt shape: {test}")
+        if tuple(reference[i] for i in CAMERA_ID_INDEXES) != CAMERA_IDS:
+            raise ValueError(f"Camera identity control lacks independent slot expectations: {test}")
+        wrong = reference.copy()
+        for i, function_id in zip(CAMERA_ID_INDEXES, observed_ids):
+            wrong[i] = function_id
+        if reference == wrong or observed != wrong:
+            raise ValueError(f"Camera identity control differs outside the exact ID fields: {test}")
+
+
+def run_camera_negatives(binary, env, out):
+    passed = 0
+    suite = cases()[CAMERA_REGISTER]["suite"]
+    for test in CAMERA_NEGATIVES:
+        log = out / (test + ".txt")
+        try:
+            proc = sp.run([str(binary), "--gtest_color=no", "--gtest_also_run_disabled_tests",
+                           f"--gtest_filter={suite}.{test}"], cwd=binary.parent, env=env,
+                          text=True, errors="replace", stdout=sp.PIPE, stderr=sp.STDOUT, timeout=30)
+            log.write_text(proc.stdout)
+            verify_camera_negative(proc.stdout, proc.returncode, test)
+            print(f"{test}: rejected exact guest-recorder identity mismatch")
+            passed += 1
+        except (ValueError, OSError, sp.SubprocessError) as error:
+            if not log.is_file():
+                prefix = getattr(error, "output", None) or ""
+                if isinstance(prefix, bytes):
+                    prefix = prefix.decode(errors="replace")
+                log.write_text(prefix + "\n" + str(error))
+            print(f"{test}: {error}", file=sys.stderr)
+    print(f"Camera identity negative controls: {passed}/{len(CAMERA_NEGATIVES)}")
+    return passed == len(CAMERA_NEGATIVES)
 
 
 def run(root, manifest, out):
@@ -513,7 +578,8 @@ def run(root, manifest, out):
             print(f"{key}: {error}", file=sys.stderr)
     (out / "statuses.json").write_text(json.dumps(statuses, indent=2) + "\n")
     print(f"Ordinary callbacks/aggregate: {sum(v == 'observed' for v in statuses.values())}/{len(cases())}")
-    return any(s != "observed" for s in statuses.values())
+    negatives_ok = run_camera_negatives(binary, env, out)
+    return any(s != "observed" for s in statuses.values()) or not negatives_ok
 
 
 def receipts(directory):

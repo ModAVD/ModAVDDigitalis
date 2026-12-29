@@ -83,8 +83,12 @@ measured all 5,093/5,093 scalar and 9/9 independent custom mock entries:
 selection cases and signed-16 `glDrawTexsOES`. The coverage summary measured
 7,331 keys, with 10,365 pending. The separate host build took 17m48s; the
 component job 25m43s; ordinary graphics shared bodies 639/212; actual
-shipping hashes matched the committed list. The next integrated draft
-selects 21 ordinary dynamic and 28 ordinary callback/aggregate keys from
-that pending set; they require their own exact hosted value receipts.
-All other dynamic/handwritten names and real pointee/service semantics
-remain unmeasured.
+shipping hashes matched the committed list. The integrated third
+revision (5903d3d, [run 52455157812](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52455157812))
+measured 21/21 ordinary dynamic and 28/28 ordinary callback/aggregate
+keys (42 and 56 exact vectors) from that pending set, in addition to
+5,093/5,093 scalar and 9/9 custom. The strengthened fourth-revision
+identity and nonzero-field checks still need exact hosted receipts.
+The registry is 7,380 checked and 10,316 pending of 17,696 required.
+Actual pNext chain conversion and all other pending dynamic/handwritten
+names and real pointee/service semantics remain unmeasured.
