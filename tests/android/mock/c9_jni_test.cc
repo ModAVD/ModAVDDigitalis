@@ -314,7 +314,21 @@ jvmtiError JNICALL TiIterateThroughHeap(jvmtiEnv* env,jint filter,jclass klass,
   ti_seen={Bits(env),Semantic(filter),Bits(klass),cb!=nullptr,Bits(data)};
   return cb?JVMTI_ERROR_NONE:JVMTI_ERROR_NULL_POINTER;
 }
+// The first word tells it from the function above, which is wrapped on its own.
+jvmtiError JNICALL TiIterateThroughHeapExt(jvmtiEnv* env,jint filter,jclass klass,
+                                           const jvmtiHeapCallbacks* cb,const void* data) {
+  ti_seen={0xe,Bits(env),Semantic(filter),Bits(klass),cb!=nullptr,Bits(data)};
+  return cb?JVMTI_ERROR_NONE:JVMTI_ERROR_NULL_POINTER;
+}
+jvmtiExtensionFunctionInfo ti_extension{};
+jvmtiError JNICALL TiGetExtensionFunctions(jvmtiEnv*,jint* count,jvmtiExtensionFunctionInfo** list) {
+  *count=1; *list=&ti_extension;
+  return JVMTI_ERROR_NONE;
+}
 void CheckJvmtiCallbacks() {
+  ti_extension.func=std::bit_cast<jvmtiExtensionFunction>(&TiIterateThroughHeapExt);
+  ti_extension.id=const_cast<char*>("com.android.art.heap.iterate_through_heap_ext");
+  ti_table.GetExtensionFunctions=&TiGetExtensionFunctions;
   ti_table.SetEventCallbacks=&TiSetEventCallbacks;
   ti_table.FollowReferences=&TiFollowReferences;
   ti_table.IterateThroughHeap=&TiIterateThroughHeap;
@@ -351,6 +365,17 @@ void CheckJvmtiCallbacks() {
   EXPECT_TRUE(heap.Invoke(Bits(ti_table.IterateThroughHeap)));
   EXPECT_EQ(ti_seen,(Words{Bits(env),4,Bits(klass),0,Bits(data)}));
   EXPECT_EQ(heap.Result<jvmtiError>(),Bits(JVMTI_ERROR_NULL_POINTER));
+
+  // The extension function becomes callable when the agent asks for the list.
+  jint count=0; jvmtiExtensionFunctionInfo* list=nullptr;
+  Frame extensions; extensions.Put(env); extensions.Put(&count); extensions.Put(&list);
+  ASSERT_TRUE(extensions.Invoke(Bits(ti_table.GetExtensionFunctions)));
+  ASSERT_EQ(count,1); ASSERT_EQ(list,&ti_extension);
+  Frame ext; ext.Put(env); ext.Put(static_cast<jint>(4)); ext.Put(klass);
+  ext.Put(static_cast<void*>(nullptr)); ext.Put(data);
+  EXPECT_TRUE(ext.Invoke(Bits(list->func)));
+  EXPECT_EQ(ti_seen,(Words{0xe,Bits(env),4,Bits(klass),0,Bits(data)}));
+  EXPECT_EQ(ext.Result<jvmtiError>(),Bits(JVMTI_ERROR_NULL_POINTER));
 }
 
 // @TESTS@
