@@ -7,6 +7,12 @@ inputs:
   android-mocks-only:
     description: Compile only the separate Android forwarding host test fixture, never shipping artifacts
     default: 'false'
+  artifact-retention-days:
+    description: Retention for the build's diagnostic artifacts (0 uses the repository default)
+    default: '0'
+  read-clang-cache:
+    description: Read the fixed Clang cache from the approved manual host-runner workflow only
+    default: 'false'
   android-c9-group:
     description: Optional isolated ordinary C9 test group (jni, egl0, egl1, vulkan)
     default: ''
@@ -39,7 +45,7 @@ runs:
       run: |
         set -euo pipefail
         git init -q "$RUNNER_TEMP/packaging"
-        git -C "$RUNNER_TEMP/packaging" fetch -q --depth 1 "$URL" "$COMMIT"
+        bash .github/retry-download.sh git -C "$RUNNER_TEMP/packaging" fetch -q --depth 1 "$URL" "$COMMIT"
         git -C "$RUNNER_TEMP/packaging" checkout -q --detach "$COMMIT"
         test "$(git -C "$RUNNER_TEMP/packaging" rev-parse HEAD)" = "$COMMIT"
     - name: Free disk space and install tools
@@ -47,21 +53,57 @@ runs:
       run: |
         set -euo pipefail
         "$RUNNER_TEMP/packaging/scripts/free-runner-disk.sh" modavd-digitalis
-        sudo apt-get update -qq
-        sudo apt-get install -y -qq --no-install-recommends binutils e2fsprogs erofs-utils jq
+        bash .github/retry-download.sh sudo apt-get update -qq
+        bash .github/retry-download.sh sudo apt-get install -y -qq --no-install-recommends binutils e2fsprogs erofs-utils jq
+    # Only the measured upstream pin is cacheable. A new
+    # packaging/Android pin uses the original download path until remeasured.
+    - name: Restore verified fixed Clang input
+      id: clang-cache
+      if: github.workflow == 'Checks' && runner.os == 'Linux' && runner.arch == 'X64' && steps.pins.outputs.android == 'android17' && steps.pins.outputs.packaging == '631dc9b3fae1a55bff2aa9f67bc546a09c3365fc' && steps.pins.outputs.packaging_url == 'https://github.com/DigitalisX64/digitalis_prebuilts'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ env.DIGITALIS_WORK }}/aosp/prebuilts/clang/host/linux-x86
+        key: digitalis-clang-v1-Linux-X64-android17-631dc9b3fae1a55bff2aa9f67bc546a09c3365fc-29182889399818f97baa65ea238c80e8117981eb
+    # The manual host runner can only restore the same public, pinned input.
+    # Cache writes remain exclusive to the existing Checks path below.
+    - name: Restore fixed Clang input for the manual host runner
+      id: host-clang-cache
+      if: inputs.read-clang-cache == 'true' && github.workflow == 'Host runner validation' && github.event_name == 'workflow_dispatch' && runner.os == 'Linux' && runner.arch == 'X64' && steps.pins.outputs.android == 'android17' && steps.pins.outputs.packaging == '631dc9b3fae1a55bff2aa9f67bc546a09c3365fc' && steps.pins.outputs.packaging_url == 'https://github.com/DigitalisX64/digitalis_prebuilts'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ env.DIGITALIS_WORK }}/aosp/prebuilts/clang/host/linux-x86
+        key: digitalis-clang-v1-Linux-X64-android17-631dc9b3fae1a55bff2aa9f67bc546a09c3365fc-29182889399818f97baa65ea238c80e8117981eb
     - name: Fetch the AOSP libraries and sources
       shell: bash
       env:
+        # The server sends almost nothing while it prepares a large repository.
+        GIT_HTTP_LOW_SPEED_TIME: '600'
         ANDROID_BRANCH: ${{ steps.pins.outputs.android }}
         TRANSLATOR: ${{ steps.pins.outputs.translator }}
+        CLANG_CACHE_HIT: ${{ steps.clang-cache.outputs.cache-hit == 'true' || steps.host-clang-cache.outputs.cache-hit == 'true' }}
       run: |
         set -euo pipefail
         tools="$RUNNER_TEMP/packaging/scripts"
         python3 "$tools/fetch_aosp_libs.py" --android "$ANDROID_BRANCH" \
           --framework-out "$DIGITALIS_WORK/framework-libs" \
           --guest-out "$DIGITALIS_WORK/guest-libs" --work-dir "$DIGITALIS_WORK"
-        python3 "$tools/fetch_source.py" --android "$ANDROID_BRANCH" \
-          --top "$DIGITALIS_WORK/aosp" --jobs 8 --bt-ref "$TRANSLATOR"
+        if [[ "$CLANG_CACHE_HIT" == true ]]; then
+          python3 -I -B scripts/clang_cache.py --packaging "$RUNNER_TEMP/packaging" \
+            --android "$ANDROID_BRANCH" --top "$DIGITALIS_WORK/aosp" --translator "$TRANSLATOR"
+        else
+          python3 "$tools/fetch_source.py" --android "$ANDROID_BRANCH" \
+            --top "$DIGITALIS_WORK/aosp" --jobs 8 --bt-ref "$TRANSLATOR"
+        fi
+    - name: Verify cold Clang input before caching
+      if: steps.clang-cache.outcome == 'success' && steps.clang-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: python3 -I -B scripts/clang_cache.py --top "$DIGITALIS_WORK/aosp"
+    - name: Save verified fixed Clang input before source replacement and build
+      if: steps.clang-cache.outcome == 'success' && steps.clang-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ env.DIGITALIS_WORK }}/aosp/prebuilts/clang/host/linux-x86
+        key: digitalis-clang-v1-Linux-X64-android17-631dc9b3fae1a55bff2aa9f67bc546a09c3365fc-29182889399818f97baa65ea238c80e8117981eb
     - name: Install the verified source trees
       shell: bash
       run: |
@@ -171,6 +213,7 @@ runs:
       with:
         name: host-test-reports-${{ github.job }}
         path: ${{ env.DIGITALIS_WORK }}/reports/
+        retention-days: ${{ inputs.artifact-retention-days }}
         if-no-files-found: warn
     - name: Bundle
       if: inputs.android-mocks-only != 'true'
@@ -201,6 +244,7 @@ runs:
       with:
         name: built-SHA256SUMS
         path: ${{ runner.temp }}/built/SHA256SUMS
+        retention-days: ${{ inputs.artifact-retention-days }}
         if-no-files-found: error
     - name: Pack
       if: inputs.android-mocks-only != 'true'

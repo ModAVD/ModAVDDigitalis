@@ -8,7 +8,7 @@ test -c /dev/kvm || { echo "GitHub runner has no /dev/kvm" >&2; exit 1; }
 sudo setfacl -m "u:$(id -un):rw" /dev/kvm
 # PRs use the product's exact API-37.0 SDK image. Only the scheduled
 # matrix variant selects the newest API-37 Google APIs image.
-sdkmanager --list >"$out/sdk-list.txt"
+bash .github/retry-download.sh bash -c 'sdkmanager --list >"$1"' _ "$out/sdk-list.txt"
 case "$ANDROID_IMAGE_MODE" in
   fixed) image="system-images;android-37.0;google_apis;x86_64" ;;
   latest)
@@ -18,9 +18,9 @@ case "$ANDROID_IMAGE_MODE" in
   *) echo 'Unknown Android image mode' >&2; exit 1 ;;
 esac
 test -n "$image"
-sdkmanager --install platform-tools emulator "$image"
-sudo apt-get update -qq
-sudo apt-get install -y --no-install-recommends libpulse0
+bash .github/retry-download.sh sdkmanager --install platform-tools emulator "$image"
+bash .github/retry-download.sh sudo apt-get update -qq
+bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends libpulse0
 # The installed localPackage revision is the authority. Catalog and
 # source.properties are retained for diagnosing a stale SDK cache.
 sdkmanager --list_installed >"$out/sdk-installed.txt"

@@ -8,7 +8,7 @@ suite="$3"
 case "$suite" in jni|apk|ndk|resolve) ;; *) echo "Invalid suite" >&2; exit 2 ;; esac
 mkdir -p "$out"
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-sdkmanager --install 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.3.13750724'
+bash .github/retry-download.sh sdkmanager --install 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.3.13750724'
 ndk="$ANDROID_HOME/ndk/27.3.13750724"
 tools="$ANDROID_HOME/build-tools/37.0.0"
 jar="$ANDROID_HOME/platforms/android-37.0/android.jar"

@@ -13,7 +13,7 @@ import tempfile
 from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts, measurement_error, verify_negative_controls
 from coverage import returned_rows, return_errors, measured_counts
 from platform_health import (FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors,
-                             process_identity, PlatformGuard, ProcessIdentityError, restart_adbd, SYSTEM_SERVER_COUNT)
+                             process_identity, PlatformGuard, ProcessIdentityError, connection_dropped, restart_adbd, SYSTEM_SERVER_COUNT)
 
 # Fork line and PIDs as recorded on API 37 when `pidof zygote64` gave "432 2513".
 # The ps table around those PIDs is written by hand; CI saves the real one.
@@ -41,9 +41,9 @@ class FakeGuard(PlatformGuard):
     """Answer the guard's read-only adb queries from fixed text."""
     def __init__(self, directory):
         super().__init__("emulator-5560", directory, pause=self.advance)
-        self.table, self.zygote_log = PROCESS_TABLE, ""
+        self.table, self.log = PROCESS_TABLE, ""
         self.ticks, self.elapsed = "12345", 0
-        self.recheck_actions = []
+        self.recheck_actions, self.later_logs = [], []
 
     def advance(self, seconds):
         if seconds != 1:
@@ -51,6 +51,8 @@ class FakeGuard(PlatformGuard):
         self.elapsed += seconds
         if self.recheck_actions:
             self.table, self.ticks = self.recheck_actions.pop(0)
+        if self.later_logs:
+            self.log = self.later_logs.pop(0)
 
     def adb(self, *args):
         if args == ("shell", "cat", "/proc/sys/kernel/random/boot_id"):
@@ -65,7 +67,7 @@ class FakeGuard(PlatformGuard):
         if args[:2] == ("shell", "ps"):
             return self.table
         if args[:3] == ("logcat", "-b", "all"):
-            return self.zygote_log
+            return self.log
         if args[:3] in (("logcat", "-b", "crash"), ("logcat", "-b", "system")):
             return ""
         if args == ("shell", "getprop", SYSTEM_SERVER_COUNT):
@@ -743,7 +745,7 @@ class CoveragePolicy(unittest.TestCase):
                 guard = FakeGuard(path)
                 guard.report["start"] = guard.snapshot("start")
                 self.assertEqual(guard.capture("start"), [])
-                guard.table, guard.zygote_log = table, log
+                guard.table, guard.log = table, log
                 guard.finish()
                 errors = health_errors(guard.report, path)
                 if failure is None:
@@ -751,6 +753,45 @@ class CoveragePolicy(unittest.TestCase):
                 else:
                     self.assertEqual(guard.report["status"], "environment-failed")
                     self.assertTrue(any(failure in e for e in guard.report["errors"]))
+                    self.assertTrue(errors)
+
+    def test_late_fork_record_is_read_again_but_never_replaced(self):
+        other_parent = FORK_ROW.replace("  432 ", "  900 ")
+        other_fork = FORK_LOG.replace("2513", "2514")
+        for name, row, logs, pauses, passes in (
+                ("already there", FORK_ROW, [FORK_LOG], 0, True),
+                ("one second late", FORK_ROW, ["", FORK_LOG], 1, True),
+                ("three seconds late", FORK_ROW, ["", "", "", FORK_LOG], 3, True),
+                ("too late", FORK_ROW, ["", "", "", "", FORK_LOG], 3, False),
+                ("only another child", FORK_ROW, [other_fork] * 5, 3, False),
+                # Not a child of the primary zygote: no log can explain it.
+                ("other parent", other_parent, ["", FORK_LOG], 0, False),
+                ("late child and other parent", FORK_ROW + other_parent.replace("2513", "2514"),
+                 ["", FORK_LOG], 0, False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp)
+                good_health(path)
+                guard = FakeGuard(path)
+                guard.report["start"] = guard.snapshot("start")
+                self.assertEqual(guard.capture("start"), [])
+                guard.table, guard.log = PROCESS_TABLE + row, logs[0]
+                guard.later_logs = logs[1:]
+                # A later process table without the child must not be used.
+                guard.recheck_actions = [(PROCESS_TABLE, "12345")]
+                guard.finish()
+                errors = health_errors(guard.report, path)
+                self.assertEqual(guard.elapsed, pauses)
+                self.assertIn(row, (path / "platform-boot-0-processes-end.txt").read_text())
+                kept = (path / "platform-boot-0-zygote-log-end.txt").read_text()
+                self.assertEqual(kept, logs[pauses])
+                if passes:
+                    self.assertEqual((guard.report["status"], errors), ("passed", []))
+                    # The summary judges the kept files again, without the emulator.
+                    (path / "platform-boot-0-zygote-log-end.txt").write_text("")
+                    self.assertTrue(any("Unknown extra" in e for e in health_errors(guard.report, path)))
+                else:
+                    self.assertEqual(guard.report["status"], "environment-failed")
+                    self.assertTrue(any("Unknown extra" in e for e in guard.report["errors"]))
                     self.assertTrue(errors)
 
     def test_transient_system_server_must_disappear_with_same_primary_starttime(self):
@@ -771,7 +812,7 @@ class CoveragePolicy(unittest.TestCase):
                 ("same PID reused during recheck", PROCESS_TABLE + EXTRA_SYSTEM_ROW, "12345",
                  [(PROCESS_TABLE, "54321")], "starttime changed", 1),
                 ("unknown zygote even with extra system_server", PROCESS_TABLE + EXTRA_SYSTEM_ROW
-                 + FORK_ROW, "12345", [(PROCESS_TABLE, "12345")], "Unknown extra zygote", 0)):
+                 + FORK_ROW, "12345", [(PROCESS_TABLE, "12345")], "Unknown extra zygote", 3)):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
                 path = Path(temp)
                 good_health(path)
@@ -987,6 +1028,16 @@ class CoveragePolicy(unittest.TestCase):
             self.adb_root(("root", "adbd cannot run as root in production builds\n"), ("shell", "2000\n"))
         with self.assertRaisesRegex(ValueError, "adb root failed"):
             self.adb_root(("root", ValueError("adb root returned 1: error: unknown failure")))
+
+    def test_only_a_lost_connection_is_not_an_adb_failure(self):
+        # app_check.py gives this the message of its own adb() for "adb reboot".
+        for answer, dropped in (("error: closed\n", True), ("error: device offline\n", True),
+                                ("adb: device 'emulator-5560' not found\n", True),
+                                ("", False), ("error: unknown failure\n", False),
+                                ("error: closed\nerror: insufficient permissions for device\n", False),
+                                ("reboot: Operation not permitted\n", False)):
+            with self.subTest(answer):
+                self.assertEqual(connection_dropped(f"adb reboot returned 1: {answer}"), dropped)
 
     def test_adb_unroot_retries_only_a_dropped_connection(self):
         closed = ValueError("adb unroot returned 1: adb: unable to connect for unroot: closed\n")

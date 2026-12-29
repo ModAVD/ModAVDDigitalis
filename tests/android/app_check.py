@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import d12_oracle
 import d12_program
-from platform_health import PlatformGuard, ProcessIdentityError, restart_adbd
+from platform_health import PlatformGuard, ProcessIdentityError, connection_dropped, restart_adbd
 from upstream import check as upstream_check, resolve as resolve_check
 from upstream import d12_ndk
 REPO = HERE.parents[1]
@@ -158,7 +158,15 @@ def main():
         old = adb("shell", "cat", "/proc/sys/kernel/random/boot_id").strip()
         guard.before_planned_reboot()
         save()
-        adb("reboot")
+        try:
+            adb("reboot")
+        except ValueError as error:
+            # The device can go away before it answers. The new boot ID below
+            # tells whether it did restart.
+            (out / f"adb-reboot-{len(guard.report['prior_boots'])}.txt").write_text(
+                str(error), encoding="utf-8")
+            if not connection_dropped(str(error)):
+                raise
         adb("wait-for-device", timeout=240)
         deadline = time.monotonic() + 360
         while time.monotonic() < deadline:

@@ -124,6 +124,9 @@ inline constexpr uint16_t kFlagsFpEqual = CPUState::kFlagZero | CPUState::kFlagC
 inline constexpr uint16_t kFlagsFpUnordered = CPUState::kFlagCarry | CPUState::kFlagOverflow;
 
 #if defined(__x86_64__)
+// Multiply a four-bit NZCV value by this constant to put copies at bits
+// 0, 7 and 12. Masking with kFlagsNZCVMask then selects V, C and Z/N.
+inline constexpr int32_t kNzcvSpread = 1 + (1 << 7) + (1 << 12);
 static_assert(kFlagsNZCVMask == 0xC101);
 static_assert(kFlagNegativeBit == 15 && (1 << kFlagNegativeBit) == CPUState::kFlagNegative);
 static_assert(kFlagZeroBit == 14 && (1 << kFlagZeroBit) == CPUState::kFlagZero);

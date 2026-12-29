@@ -9183,6 +9183,52 @@ constexpr uint32_t kFcvtauXs0 = 0x9E250000;
 constexpr uint32_t kFcvtauWd0 = 0x1E650000;
 constexpr uint32_t kFcvtauXd0 = 0x9E650000;
 
+TEST_F(Arm64LiteTranslateRegionTest, FcvtAwayGprModeAndFlags) {
+  constexpr uint32_t kFz = 1u << 24;
+  constexpr uint32_t kFz16 = 1u << 19;
+  constexpr uint32_t kSticky = 1u << 27;
+  struct Case {
+    uint32_t op;
+    uint32_t fpcr;
+    uint64_t input;
+    uint64_t result;
+    uint32_t fpsr;
+  };
+  constexpr Case cases[] = {
+      {kFcvtasWs0, 0, 0x3fc00000, 2, 16},  // +1.5
+      {kFcvtasWs0, 0, 0xbfc00000, 0xfffffffe, 16},
+      {kFcvtasWs0, 0, 0x3effffff, 0, 16},  // predecessor of 0.5
+      {kFcvtauXs0, 0, 0x3f800000, 1, 0},
+      {kFcvtauWs0, 0, 0xbeffffff, 0, 16},
+      {kFcvtauWs0, 0, 0xbf000000, 0, 1},  // -0.5 rounds out of range
+      {kFcvtasWd0, 0, 0x41dfffffffe00000ULL, INT32_MAX, 1},  // 2^31 - 0.5
+      {kFcvtasXd0, 0, 0xc3e0000000000000ULL, 1ULL << 63, 0},
+      {kFcvtauXd0, 0, 0x43f0000000000000ULL, UINT64_MAX, 1},
+      {kFcvtauXd0, 0, 0x7ff8000000000001ULL, 0, 1},
+      {kFcvtasWs0, kFz, 1, 0, 128},
+      {0x1ee40000, kFz, 1, 0, 16},    // FZ does not flush H inputs.
+      {0x9ee50000, kFz16, 1, 0, 0},  // FZ16 flushes without IDC.
+  };
+  for (const auto& c : cases) {
+    for (uint32_t mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(::testing::Message() << std::hex << c.op << " mode=" << mode);
+      const uint32_t code[] = {MovzX(3, 42), c.op | 3u, AddImmX(4, 3, 0)};
+      state_.cpu.v[0] = c.input;
+      state_.cpu.cached_fpcr = (mode << 22) | c.fpcr;
+      state_.cpu.emulated_fpsr = kSticky;
+      const auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, state_.cpu.cached_fpcr));
+      const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+      const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(state_.cpu.x[3], c.result);
+      EXPECT_EQ(state_.cpu.x[4], c.result);  // Also check the live mapping.
+      EXPECT_EQ(flags, kSticky | c.fpsr);
+    }
+  }
+}
+
 // Halfway tie: FCVTAS rounds 2.5 -> 3 (away from zero), NOT 2 (RNE round-
 // to-even).  This is the load-bearing distinguishing case vs FCVTNS.
 TEST_F(Arm64LiteTranslateRegionTest, FcvtasWs2p5TiesAway) {
@@ -11689,15 +11735,64 @@ TEST_F(Arm64LiteTranslateRegionTest, FjcvtzsNegativeInfinity) {
   EXPECT_EQ(state_.cpu.flags & 0xC101, uint16_t{0});
 }
 
-// 7. -0.0 → 0, exact (Z=1, because trunc(-0) == d in FP).
+// 7. The sign of -0.0 cannot be represented by the integer result.
 TEST_F(Arm64LiteTranslateRegionTest, FjcvtzsNegativeZero) {
   StoreDoubleToV0(state_, -0.0);
-  state_.cpu.flags = 0;
+  state_.cpu.flags = CPUState::kFlagZero;
   state_.cpu.x[2] = 0xCAFEBABEDEADBEEFULL;
   static const uint32_t code[] = {kFjcvtzsW2D0};
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
   EXPECT_EQ(state_.cpu.x[2], uint64_t{0});
-  EXPECT_EQ(state_.cpu.flags & 0xC101, uint16_t{0x4000});  // Z=1
+  EXPECT_EQ(state_.cpu.flags & 0xC101, uint16_t{0});
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FjcvtzsFlagsAndWriteback) {
+  struct Case {
+    uint64_t bits;
+    uint32_t word;
+    uint32_t flags;
+    uint32_t fpsr;
+  };
+  constexpr Case cases[] = {
+      {0, 0, CPUState::kFlagZero, 0},
+      {1ULL << 63, 0, 0, 0},
+      {0x3ff8000000000000ULL, 1, 0, 16},  // 1.5
+      {0xc1e0000000000000ULL, 0x80000000, CPUState::kFlagZero, 0},
+      {0xc1e0000000000001ULL, 0x80000000, 0, 16},
+      {0x41e0000000000000ULL, 0x80000000, 0, 1},
+      {0x41f0000000580000ULL, 5, 0, 1},  // 2^32 + 5.5
+      {0xc1f0000000500000ULL, 0xfffffffb, 0, 1},
+      {0x7ff8000000000001ULL, 0, 0, 1},
+      {0xfff0000000000000ULL, 0, 0, 1},
+  };
+  for (bool jit : {false, true}) {
+    for (bool flush : {false, true}) {
+      auto check = [&](Case c) {
+        static const uint32_t code[] = {kFjcvtzsW2D0};
+        state_.cpu.v[0] = c.bits;
+        state_.cpu.x[2] = UINT64_MAX;
+        state_.cpu.flags = 0xc101;
+        state_.cpu.cached_fpcr = flush ? 1u << 24 : 0;
+        state_.cpu.emulated_fpsr = 2;
+        const auto saved = _mm_getcsr();
+        _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, state_.cpu.cached_fpcr));
+        if (jit) {
+          EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+        } else {
+          state_.cpu.insn_addr = ToGuestAddr(code);
+          InterpretInsn(&state_);
+        }
+        const auto flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+        _mm_setcsr(saved);
+        EXPECT_EQ(state_.cpu.x[2], c.word);
+        EXPECT_EQ(state_.cpu.flags & 0xc101u, c.flags);
+        EXPECT_EQ(flags, 2u | c.fpsr);
+      };
+      for (const auto& c : cases) check(c);
+      check({1, 0, 0, flush ? 128u : 16u});
+      check({0x8000000000000001ULL, 0, 0, flush ? 128u : 16u});
+    }
+  }
 }
 
 // 8. Out-of-range positive: 2^31 = 2147483648.0 → ECMAScript ToInt32 = -2^31
@@ -16037,6 +16132,136 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4SNaNInputDefaultsToQnan) {
   EXPECT_FLOAT_EQ(r[1], 2.0f);
   // Lane 2: 2 - 1*1 = 1.
   EXPECT_FLOAT_EQ(r[2], 1.0f);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FcaddDoubleIgnoresUnusedOverflow) {
+  constexpr double max = std::numeric_limits<double>::max();
+  for (const uint32_t insn : {0x6ec2e420u, 0x6ec2f420u}) {  // #90 and #270
+    const bool first = insn == 0x6ec2e420u;
+    StoreVec2D(state_.cpu, 1, first ? max : 0.0, first ? 0.0 : max);
+    StoreVec2D(state_.cpu, 2, first ? 0.0 : max, first ? max : 0.0);
+    state_.cpu.insn_addr = ToGuestAddr(&insn);
+    state_.cpu.emulated_fpsr = 2;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(0x1f80u);
+    InterpretInsn(&state_);
+    const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    EXPECT_EQ(state_.cpu.v[0], __uint128_t{0});
+    EXPECT_EQ(flags, 2u);
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FcmlaDoubleSoftwareRounding) {
+  // A nonzero operand below 2^-459 selects the same software path even
+  // on hosts with FMA3. Exercise it directly without changing host features.
+  static constexpr uint32_t insn = 0x6ec2c420;  // fcmla v0.2d, v1.2d, v2.2d, #0
+  auto check = [&](uint32_t fpcr, double a, double n, double m, uint64_t expected, uint32_t fpsr) {
+    state_.cpu.insn_addr = ToGuestAddr(&insn);
+    state_.cpu.cached_fpcr = fpcr;
+    state_.cpu.emulated_fpsr = 2u;
+    StoreVec2D(state_.cpu, 0, a, a);
+    StoreVec2D(state_.cpu, 1, n, 0.0);
+    StoreVec2D(state_.cpu, 2, m, m);
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80u, fpcr));
+    InterpretInsn(&state_);
+    const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    EXPECT_EQ(state_.cpu.v[0], (__uint128_t{expected} << 64) | expected);
+    EXPECT_EQ(flags, 2u | fpsr);
+  };
+  constexpr uint32_t kFz = 1u << 24;
+  for (uint32_t mode = 0; mode < 4; ++mode) {
+    SCOPED_TRACE(mode);
+    const auto fpcr = mode << 22;
+    // Exact cancellation and cancellation to a one-bit residual.
+    check(fpcr, -1.0, 0x1p-500, 0x1p500, mode == 2 ? 1ULL << 63 : 0, 0);
+    check(fpcr, -1.0, 0x1.0000000000001p-500, 0x1.ffffffffffffep499,
+          0xb970000000000000ULL, 0);
+    // Ties at even and odd significands, then a distant sticky bit.
+    check(fpcr, 1.0, 0x1p-500, 0x1p447, 0x3ff0000000000000ULL + (mode == 1), 0x10);
+    check(fpcr, 0x1.0000000000001p0, 0x1p-500, 0x1p447,
+          0x3ff0000000000001ULL + (mode < 2), 0x10);
+    check(fpcr | kFz, -0.5, 0x1p-1022, 0x1p-1022,
+          0xbfe0000000000000ULL - (mode == 1 || mode == 3), 0x10);
+    // Overflow to infinity or the largest finite value.
+    check(fpcr, 0x1p-1022, 0x1p1023, 2.0, 0x7ff0000000000000ULL - (mode >= 2), 0x14);
+  }
+  check(0, 0, 0x1p-1022, -0.5, 0x8008000000000000ULL, 0);
+  check(kFz, 0, 0x1p-1022, -0.5, 1ULL << 63, 8);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FcmlaHostHelperIndexedAlias) {
+  // Run the no-FMA helper directly on a host with or without FMA3.
+  struct {
+    unsigned rd, rn, rm, rot, q, size;
+  } args{2, 1, 2, 1, 1, 2};
+  StoreVec4S(state_.cpu, 1, 0, 2, 0, 3);
+  StoreVec4S(state_.cpu, 2, 1, 2, 3, 4);
+  RunFcmla(&state_, PackFcmlaArgs(args, 2));
+  float out[4];
+  LoadVec4S(state_.cpu, 2, out);
+  EXPECT_EQ(out[0], -7.0f);
+  EXPECT_EQ(out[1], 8.0f);
+  EXPECT_EQ(out[2], -9.0f);
+  EXPECT_EQ(out[3], 13.0f);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FcmlaFusedPairsAndFlags) {
+  auto pair = [](uint64_t lo, uint64_t hi) { return (__uint128_t{hi} << 64) | lo; };
+  auto check = [&](uint32_t insn, uint32_t fpcr, __uint128_t expected, uint32_t fpsr) {
+    SCOPED_TRACE(::testing::Message() << std::hex << insn << " fpcr=" << fpcr);
+    const uint32_t code[] = {insn};
+    constexpr uint32_t kSticky = 1u << 27;
+    state_.cpu.cached_fpcr = fpcr;
+    state_.cpu.emulated_fpsr = kSticky;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80u, fpcr));
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    const auto flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.v[insn & 31], expected);
+    EXPECT_EQ(flags, kSticky | fpsr);
+  };
+
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    // Vd == Vn. The inactive signalling NaNs must not raise IOC.
+    state_.cpu.v[1] = pair(0xbf8000003f800001ULL, 0x7f8000017f800001ULL);
+    state_.cpu.v[2] = 0x3f7ffffebf7fffffULL;
+    check(0x2e82c421, mode << 22, 0xa880000033800001ULL, 0);  // .2S #0
+
+    // Vd == Vm. Broadcast the original high pair and ignore both real
+    // components of Vn. The third lane rounds down for RM and RZ.
+    state_.cpu.v[1] = pair(0x3f8000017f800001ULL, 0x3f8000017f800001ULL);
+    state_.cpu.v[2] = pair(0xbf800000bf800000ULL, 0xbf7ffffe3f7ffffeULL);
+    check(0x6f823822, mode << 22,
+          pair(0xa8800000a8800000ULL, 0x33fffffe3fffffffULL - (mode >= 2)), 0x10);  // .4S [1] #90
+  }
+
+  // (1 + 2^-52) * (1 - 2^-52) leaves an exact residual in both lanes.
+  StoreVec2D(state_.cpu, 0, 1.0, -1.0);
+  StoreVec2D(state_.cpu, 1, 0x1.0000000000001p0, 0.0);
+  StoreVec2D(state_.cpu, 2, 0x1.ffffffffffffep-1, -0x1.ffffffffffffep-1);
+  check(0x6ec2d420, 1u << 24, pair(0x3970000000000000ULL, 0xb970000000000000ULL), 0);  // .2D #180
+
+  for (bool fz : {false, true}) {
+    // Just below the smallest normal: Arm flushes before rounding, so FZ
+    // produces signed zeros and UFC without IXC.
+    state_.cpu.v[0] = 0;
+    state_.cpu.v[1] = pair(0x0010000000000000ULL, 0x7ff0000000000001ULL);
+    state_.cpu.v[2] = pair(0x3fefffffffffffffULL, 0xbfefffffffffffffULL);
+    const uint64_t mag = fz ? 0 : 0x0010000000000000ULL;
+    check(0x6ec2c420, fz ? 1u << 24 : 0, pair(mag, mag | (1ULL << 63)), fz ? 8 : 0x18);
+
+    // .4S #270: tiny negative product, signed NaN payload and signalling NaN.
+    state_.cpu.v[0] = 0;
+    state_.cpu.v[1] = pair(0x8080000000000001ULL, 0x8080000000000001ULL);
+    state_.cpu.v[2] = pair(0x0000000100000001ULL, 0x7f8000457fc00023ULL);
+    check(0x6e82dc20, fz ? 1u << 24 : 0,
+          pair(fz ? 0 : 0x80000000u, 0xffc000237fc00045ULL), fz ? 0x81 : 0x19);
+  }
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, FrsqrtsSpecialInputs) {
@@ -31252,11 +31477,6 @@ TEST_F(Arm64LiteTranslateRegionTest, FcmpHUnordered) {
 //
 // llvm-mc-verified: `bfcvt h0, s1` = 0x1e634020.
 //
-// The JIT lowering at lite_translator.h FpDataProc1 (just before the
-// FSQRT/FRINT switch) mirrors the interpreter's FloatToBf16 helper at
-// interpreter.h:1330 — RTNE bias with quiet-NaN forcing — and emits
-// pure GP ops + one PXOR + one MOVDQU + one MOVW (no AVX-512-BF16
-// dependency).
 constexpr uint32_t BfcvtHS(uint8_t rd, uint8_t rn) {
   return 0x1E634000 | (static_cast<uint32_t>(rn) << 5) | rd;
 }
@@ -31334,10 +31554,6 @@ TEST_F(Arm64LiteTranslateRegionTest, BfcvtScalarSignallingNanQuieted) {
 //   bfcvtn  v0.4h, v1.4s   = 0x0EA16820
 //   bfcvtn2 v0.8h, v1.4s   = 0x4EA16820
 //
-// JIT lowering in `lite_translator.h` AdvSimdTwoRegMisc kBfcvtn case applies
-// the same RTNE primitive as scalar BFCVT vectorized over 4
-// FP32 lanes via PCMPEQD/PSRLD/PSLLD/PADDD/PANDN/PACKUSDW.  Constants are
-// synthesized from PCMPEQD all-ones via shifts (no rodata, no AVX-512-BF16).
 constexpr uint32_t BfcvtnVec(uint8_t rd, uint8_t rn) {
   return 0x0EA16800u | (static_cast<uint32_t>(rn) << 5) | rd;
 }
@@ -31352,6 +31568,41 @@ inline uint16_t LoadBf16Lane(const CPUState& cpu, uint8_t v, uint8_t lane) {
   uint16_t bits;
   std::memcpy(&bits, reinterpret_cast<const uint8_t*>(&cpu.v[v]) + lane * 2, 2);
   return bits;
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, BfcvtDirectedRoundingPreservesStickyFlags) {
+  static const uint32_t code[] = {BfcvtHS(0, 0)};
+  constexpr uint16_t positive[] = {0x3f80, 0x3f81, 0x3f80, 0x3f80};
+  constexpr uint16_t negative[] = {0xbf80, 0xbf80, 0xbf81, 0xbf80};
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    for (bool neg : {false, true}) {
+      // A signaling NaN in the inactive lane must not raise IOC.
+      state_.cpu.v[0] = ~__uint128_t{0};
+      StoreFp32LaneBits(state_.cpu, 0, 0, neg ? 0xbf808000u : 0x3f808000u);
+      StoreFp32LaneBits(state_.cpu, 0, 1, 0x7f800001u);
+      state_.cpu.cached_fpcr = mode << 22;
+      state_.cpu.emulated_fpsr = 2;
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(state_.cpu.v[0], __uint128_t{neg ? negative[mode] : positive[mode]});
+      EXPECT_EQ(state_.cpu.emulated_fpsr, 0x12u);
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, Bfcvtn2AliasedFlagsAndNaNs) {
+  static const uint32_t code[] = {Bfcvtn2Vec(1, 1)};
+  for (bool flush : {false, true}) {
+    state_.cpu.v[1] = (__uint128_t{0xffc100017f800001ULL} << 64) | 0x7f7fffff807fffffULL;
+    state_.cpu.cached_fpcr = flush ? (3u << 24) : 0;
+    state_.cpu.emulated_fpsr = 0;
+    ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[1]), 0x7f7fffff807fffffULL);
+    EXPECT_EQ(LoadBf16Lane(state_.cpu, 1, 4), flush ? 0x8000 : 0x8080);
+    EXPECT_EQ(LoadBf16Lane(state_.cpu, 1, 5), 0x7f80);
+    EXPECT_EQ(LoadBf16Lane(state_.cpu, 1, 6), 0x7fc0);
+    EXPECT_EQ(LoadBf16Lane(state_.cpu, 1, 7), flush ? 0x7fc0 : 0xffc1);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, flush ? 0x95u : 0x1du);
+  }
 }
 
 // BFCVTN basic: 4 FP32 inputs -> 4 BF16 outputs in low 64; upper 64 bits of
@@ -31473,6 +31724,32 @@ inline uint32_t LoadFp32LaneBits(const CPUState& cpu, uint8_t v, uint8_t lane) {
   uint32_t bits;
   std::memcpy(&bits, reinterpret_cast<const uint8_t*>(&cpu.v[v]) + lane * 4, 4);
   return bits;
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, BfdotRoundsPairToOddAndPreservesFlags) {
+  static const uint32_t code[] = {BfdotVec(0, 1, 2, true)};
+  const auto saved = _mm_getcsr();
+  // 1 + 2^-24 rounds to the odd neighbor before subtracting 1. The
+  // second lane rounds the final addition to odd, even in truncate mode.
+  state_.cpu.v[0] = 0x3f800000bf800000ULL;
+  state_.cpu.v[1] = 0x0000338033803f80ULL;
+  state_.cpu.v[2] = 0x00003f803f803f80ULL;
+  // Inf * zero gives the default NaN. A subnormal input is flushed.
+  StoreBf16Lane(state_.cpu, 1, 4, 0x7f80);
+  StoreBf16Lane(state_.cpu, 1, 6, 1);
+  StoreBf16Lane(state_.cpu, 2, 6, 0x7f7f);
+  state_.cpu.emulated_fpsr = 2;
+  state_.cpu.cached_fpcr = 3u << 22;
+  _mm_setcsr(0x7f80u);
+  const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+  const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 0), 0x34000000u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 1), 0x3f800001u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 2), 0x7fc00000u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 3), 0u);
+  EXPECT_EQ(flags, 2u);
 }
 
 // BFDOT vector Q=0 — 2 output lanes from 4 BF16 pairs.
@@ -31693,6 +31970,26 @@ constexpr uint32_t BfmlalIdx(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t idx,
 // BFMLALB vector: B picks the EVEN BF16 lanes (h[0], h[2], h[4], h[6]).
 // Pollute the ODD lanes of Vn and Vm with qNaN to prove only the evens
 // are read.
+TEST_F(Arm64LiteTranslateRegionTest, BfmlaltIndexedFusesBeforeOverflow) {
+  static const uint32_t code[] = {BfmlalIdx(0, 1, 0, 7, true)};
+  // Vm aliases Vd. Multiply the largest finite BF16 by 2, then add
+  // its negation. A separate multiply would overflow and set OFC/IXC.
+  state_.cpu.v[0] = 0x00000000ff7f0000ULL;
+  StoreBf16Lane(state_.cpu, 0, 7, 0x4000);
+  state_.cpu.v[1] = 0x7f8100007f7f0000ULL;
+  const auto saved = _mm_getcsr();
+  state_.cpu.emulated_fpsr = 0;
+  state_.cpu.cached_fpcr = 0;
+  _mm_setcsr(0x1f80u);
+  const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+  const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 0), 0x7f7f0000u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 1), 0x7fc10000u);
+  EXPECT_EQ(flags, 1u);  // Only the signaling NaN in lane 1 raises IOC.
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, BfmlalbVecBasic) {
   state_.cpu.v[1] = 0;
   state_.cpu.v[2] = 0;
@@ -31908,6 +32205,26 @@ constexpr uint32_t Bfmmla(uint8_t rd, uint8_t rn, uint8_t rm) {
        | (static_cast<uint32_t>(rm) << 16)
        | (static_cast<uint32_t>(rn) << 5)
        | static_cast<uint32_t>(rd);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, BfmmlaRoundsEachPairAndPreservesFlags) {
+  static const uint32_t code[] = {Bfmmla(0, 1, 2)};
+  state_.cpu.v[0] = 0;
+  state_.cpu.v[1] = (__uint128_t{0x7f80} << 64) | 0x0000bf8033803f80ULL;
+  state_.cpu.v[2] = 0x3f803f803f803f80ULL;
+  const auto saved = _mm_getcsr();
+  state_.cpu.emulated_fpsr = 2;
+  _mm_setcsr(0x1f80u);
+  const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+  const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  // Round (1 + 2^-24) to odd before the second pair cancels the 1.
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 0), 0x34000000u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 1), 0u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 2), 0x7f800000u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 3), 0x7fc00000u);
+  EXPECT_EQ(flags, 2u);
 }
 
 // BfmmlaBasic — exercises all 4 output lanes against an asymmetric input
@@ -50011,6 +50328,21 @@ TEST_F(Arm64LiteTranslateRegionTest, AdcsCarryOutOnSaturatedAddend) {
   Interpret(0xba020020U);  // adcs x0, x1, x2
   EXPECT_EQ(state_.cpu.x[0], 30ULL);
   EXPECT_FALSE((state_.cpu.flags & CPUState::kFlagCarry) != 0);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, RmifPreservesLiveCarry) {
+  static const uint32_t code[] = {
+      0xeb01003f,  // cmp x1, x1 -> ZC
+      0xba058749,  // rmif x26, #11, #9 -> NZC
+      0x9a1f03e0,  // adc x0, xzr, xzr
+  };
+  state_.cpu.x[26] = 1u << 14;
+  state_.cpu.x[9] = 42;
+  ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+  EXPECT_EQ(state_.cpu.x[9], 42u);
+  EXPECT_EQ(state_.cpu.x[26], 1u << 14);
+  EXPECT_EQ(state_.cpu.x[0], 1u);
+  EXPECT_EQ(state_.cpu.flags, CPUState::kFlagNegative | CPUState::kFlagZero | CPUState::kFlagCarry);
 }
 
 // JIT (lite) coverage for ADC/ADCS/SBC/SBCS. Before this cycle AddSubWithCarry

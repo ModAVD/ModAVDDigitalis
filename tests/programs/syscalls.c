@@ -247,6 +247,8 @@ static void b7_worker(unsigned index);
 #include "b7_exec_names.h"
 #include "b6_signal_cases.h"
 #include "b7_cases.h"
+#include "b8_cases.h"
+#include "smc_cases.h"
 
 static void named_case(const char *arg) {
     b3_named_case(arg);
@@ -256,6 +258,8 @@ static void named_case(const char *arg) {
     b6_process_named_case(arg);
     b6_signal_named_case(arg);
     b7_named_case(arg);
+    b8_named_case(arg);
+    smc_named_case(arg);
     if (same_string(arg, "identity-main")) {
         REC(getpid, 1, SYS(getpid, 0, 0, 0, 0, 0, 0));
         REC(gettid, 1, SYS(gettid, 0, 0, 0, 0, 0, 0));

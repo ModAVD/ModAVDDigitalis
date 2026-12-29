@@ -108,9 +108,8 @@ def main():
                    "bash",str(HERE/"run-guest.sh"),a.mode,str(a.root.resolve())]
             t=time.monotonic()
             if name=="cache-rewrite":
-                rc,detail=cache_run(prefix+[str(exe)],a.mode,cases=(0,1))
-                out[name]={"mode":a.mode,"exit":rc,"seconds":time.monotonic()-t,"output":detail,
-                           "pending_cases":{"2":"worker-thread publication: native and QEMU complete; all three guest modes hit the 120 s deadline (runs 52250665066, 52259342933)"}}
+                rc,detail=cache_run(prefix+[str(exe)],a.mode)
+                out[name]={"mode":a.mode,"exit":rc,"seconds":time.monotonic()-t,"output":detail}
                 print(detail,flush=True)
                 continue
             run=subprocess.run(prefix+[str(exe)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=60)
