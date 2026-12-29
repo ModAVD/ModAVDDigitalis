@@ -121,14 +121,11 @@ Use the same reference/check commands above, replacing the category with
 `crypto-aes-poly`, `crypto-sha-sm` or `sys-state-hints`. A probe being listed
 is not evidence that it passed; read its per-mode result and tier receipt.
 
-**Known translation errors (not passes).** Physical Arm and QEMU agree, the
-three guest modes (`interpret-only`, `lite-translate-or-interpret`,
-`two-gear`) all give the same other result, and the error is listed in
-`tests/known-failures.txt`, run every time and compared exactly:
-
-- IRG with every tag excluded (`9ac21020`): the source register comes back
-  unchanged instead of with tag 0. `a7-known-mte-frames.tsv` holds the
-  complete frame.
+**Known translation errors (not passes).** None is listed for these probes at
+the moment. One belongs in `tests/known-failures.txt` when physical Arm and QEMU
+agree and the three guest modes (`interpret-only`,
+`lite-translate-or-interpret`, `two-gear`) give another result. It is then run
+every time and compared exactly.
 
 SHA512H, SHA512H2, SM3PARTW2, SM3TT1A and SM3TT1B (66 encodings) had 2,980
 wrong fixed inputs per mode. The interpreter now follows the Arm pseudocode.
@@ -245,8 +242,8 @@ undefined receipts. A decoder report is never a substitute for a guest frame.
 
 The MTE probes are register-only; they do not dereference a tagged pointer or
 change any tag protection. Only IRG (with all tags excluded, a deterministic
-input) is run, and its error is listed. SUBP, SUBPS and GMI are **not run**:
-`a7-pending.tsv` records what was seen and what is missing for each. This paragraph describes the A7 signal-frame fixtures; the reviewed A3 mem-order register-value fixtures are independent and cannot fill the pending signal-frame cases. In the combined inventory IRG retains the ordinary "9ac21020" key and the existing, separately measured frame uses "9ac21020-mte-frame" (same raw word). The IRG value error remains pinned with the following BRK at PC + 4 and code 1. The word contributes to decoder/corpus coverage only once. PACGA checks the architecturally zero
+input) is run. SUBP, SUBPS and GMI are **not run**:
+`a7-pending.tsv` records what was seen and what is missing for each. This paragraph describes the A7 signal-frame fixtures; the reviewed A3 mem-order register-value fixtures are independent and cannot fill the pending signal-frame cases. In the combined inventory IRG retains the ordinary "9ac21020" key and the existing, separately measured frame uses "9ac21020-mte-frame" (same raw word). The frame ends at the following BRK, at PC + 4 with code 1. The word contributes to decoder/corpus coverage only once. PACGA checks the architecturally zero
 lower half and deterministic output within one process without exporting its
 code or key. This is explicitly property-only; a full independent numerical
 PACGA expected value remains an open item rather than a false value pass.
@@ -426,52 +423,33 @@ tier and its evidence basis; unreviewed fields are reported explicitly.
 SP、状态字段和 V 寄存器分别按名字），只记录不同具体数值、不单独判红。新字段仍报红，
 已有随机错并不算数值通过，也不放宽真实执行档的判据。JSON 保存完整输入、期望、实际和档位证据。
 
-### Undeclared extensions that run instead of raising SIGILL
+### Extensions that the guest does not declare
 
 The guest declares FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, LSE and CPUID. An
-encoding of any other extension must raise SIGILL. For 380 memory encodings it does
-not. The 45 ADDG and SUBG words are translated although MTE is not declared. The
-architecture also requires bits [15:14] of ADDG and SUBG to be zero. In these 45 words
-they are not, and the decoder ignores that, so the words must raise SIGILL even if the
-translator declares MTE one day. For the others the decoder does not look at the bits
-that tell the extension apart, and runs the word as an older instruction:
-`LDAPUR B8,[X3,#-48]`, for example, runs as `LDR S8` (literal).
-`memory-known-outcomes.tsv` lists them, and `known_outcomes.py` has the rules:
+encoding of any other extension must raise SIGILL, unless the translator implements it
+anyway. `memory-known-outcomes.tsv` lists memory encodings where the ordinary comparison is
+not enough, and `known_outcomes.py` has the rules:
 
-| Extension | Encodings | What happens | References |
-|---|---:|---|---|
-| FEAT_LSUI, FEAT_MTE, FEAT_LRCPC3 | 318 | a value comes back | Arm and QEMU raise SIGILL |
-| FEAT_LRCPC3 (SIMD LDAPUR/STLUR) | 28 | the guest ends with SIGSEGV | Arm and QEMU raise SIGILL |
-| FEAT_LSE128, FEAT_MOPS | 25 | the value differs | QEMU only, the Arm runner lacks both |
-| FEAT_MOPS | 9 | the guest ends with SIGSEGV | QEMU only |
+- **Known errors**, where the word comes back with a value or ends with another signal. There
+  are none now. A row gives the outcome exactly, and each mode runs the word once, with the
+  first fixed input and without warming up.
+- **`undefined`.** 13 FEAT_LSE128 and 21 FEAT_MOPS words that only QEMU runs, because the Arm
+  runner lacks both extensions. The run requires SIGILL at the encoding in all three modes and
+  a guest that does not declare the extension. This is reported apart, never as a value pass.
+  For 15 of the MOPS rows, the main and epilogue instructions, SIGILL may come at the first
+  instruction of their group, as on an Arm CPU without the feature; the encoding itself is
+  then not reached, and the summary says how many those are.
 
-The 17 SIMD words in `memory-a9-known-returns.tsv` are the same error. Each row gives
-the outcome exactly: the hash of the returned record, of both sets of records, or the
-signal with its PC and address. All three modes gave the same one in run 52261336787.
-For the 346 rows where Arm and QEMU raise SIGILL, each mode runs the encoding once, with
-the first fixed input and without warming up. Two-gear then has not optimized it yet, so
-**what the optimizer does with these encodings is not tested.**
-A different outcome, a correct one, a missing one or a lost reference turns the job
-red, and the summary computes every outcome again from the receipts.
+A different outcome, a missing one or a lost reference turns the job red, and the summary
+computes every outcome again from the receipts. Once an error is corrected, the job turns red
+once and the row changes in the same pull request: it is removed if both references raise
+SIGILL, and becomes `undefined` if only QEMU runs the word.
 
-When the translator raises SIGILL for these encodings, the job turns red once and the
-list changes in the same pull request:
-
-- 346 rows with both references behind them are removed. The words then pass the ordinary
-  check that all three saw SIGILL.
-- For the 34 rows with QEMU alone the outcome becomes `undefined`. The run then requires
-  SIGILL at the encoding in all three modes and a guest that does not declare the
-  extension. This is reported apart, never as a value pass. For 15 of the 21 MOPS rows,
-  the main and epilogue instructions, SIGILL may come at the first instruction of their
-  group, as on an Arm CPU without the feature; the encoding itself is then not reached,
-  and the summary says how many those are.
-
-The 17 words of `memory-a9-known-returns.tsv` need the same; `a9_memory.py` has their fixed
-number. Applications that look at HWCAP do not reach these encodings.
-
-36 STTXR/STLTXR words have the same error, but their old results predate the
-correction of CLREX (#75), which changes them. They stay pending. Each run records what
-they do now in `memory-pending-observations.tsv` without judging it.
+The decoder used to ignore the bits that tell FEAT_LSUI, FEAT_LRCPC3, FEAT_LSE128 and
+FEAT_MOPS from older instructions: `LDAPUR B8,[X3,#-48]` ran as `LDR S8` (literal). It also
+ran ADDG and SUBG with bits [15:14] set, which must be zero. 346 rows with both references,
+the 17 words of `memory-a9-known-returns.tsv` and 36 pending STTXR/STLTXR words now belong to
+the ordinary check that Arm, QEMU and the guest all raise SIGILL.
 
 ### A3 closeout and exact unfinished inventory
 
@@ -507,8 +485,8 @@ active registry; their literal inputs and outputs remain in the previous
 commit 25b922ba0d27b501e5cf9fb6c5dcc266e38c49e3 and the run receipts.
 Native ARM and QEMU agreed on all 12,042 numerical discrepancies recorded
 in that run. The `CLREX` and integer `LDAPUR*`/`STLUR*` fixes removed 7,722 and
-1,026 observations respectively. The 3,294 remaining observations cover
-authenticated loads and the memory-order shard.
+1,026 observations respectively. The offsets of authenticated loads, the tag 0 of
+ADDG, SUBG and IRG, and the offsets and alignment of STGP and STZ2G removed the rest.
 
 On Linux, use the reference and host-runner artifacts described above.
 For example, from a native `mem-lse` artifact and its unpacked QEMU/host
@@ -569,7 +547,7 @@ resolved 1,486 listed errors per mode across 236 words. The regular
 two-gear run measured 234 words in Heavy and the four XZR words in Lite.
 A separate check warmed each XZR word with its first fixed input and
 verified Heavy code at its PC before and after the eight measured inputs.
-The four BLR XZR and DC ZVA error rows are unchanged.
+BLR XZR and DC ZVA are no longer listed either. In the run below they still were wrong.
 
 [CI run 52372231883](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52372231883)
 recorded the same outcomes in all three modes.

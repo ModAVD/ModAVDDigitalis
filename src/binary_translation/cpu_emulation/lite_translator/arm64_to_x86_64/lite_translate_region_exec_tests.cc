@@ -19377,6 +19377,21 @@ TEST_F(Arm64LiteTranslateRegionTest, Frint64zVector2D) {
   EXPECT_DOUBLE_EQ(out[1], -9223372036854775808.0);  // > INT64_MAX -> saturate
 }
 
+// STZ2G zeroes two 16-byte granules from any granule on, not a 32-byte block.
+TEST_F(Arm64LiteTranslateRegionTest, Stz2gNeedsNo32ByteAlignment) {
+  alignas(32) static uint8_t buf[96];
+  memset(buf, 0xA5, sizeof(buf));
+  state_.cpu.x[1] = ToGuestAddr(&buf[16]);
+  static const uint32_t stz2g[] = {0xD9E02820u};  // stz2g x0, [x1, #32]
+  state_.cpu.insn_addr = ToGuestAddr(stz2g);
+  InterpretInsn(&state_);
+  EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(stz2g) + 4);
+  EXPECT_EQ(state_.cpu.x[1], ToGuestAddr(&buf[16]));
+  for (size_t i = 0; i < sizeof(buf); ++i) {
+    EXPECT_EQ(buf[i], i >= 48 && i < 80 ? 0 : 0xA5) << i;
+  }
+}
+
 // LDGM/STGM/STZGM (FEAT_MTE tag-block): without MTE
 // backing, LDGM reads tags as zero (Rt=0) and STGM/STZGM are tag NOPs.
 TEST_F(Arm64LiteTranslateRegionTest, LdgmStgmStzgmTagBlock) {
@@ -20051,18 +20066,22 @@ TEST_F(Arm64LiteTranslateRegionTest, MmlaJitMatchesInterpreter) {
   check(usmmla);
 }
 
-// ADDG/SUBG (FEAT_MTE): add/sub a 16-byte-scaled offset to
-// the address and adjust the logical tag in bits[59:56]. Interpreter-only.
-TEST_F(Arm64LiteTranslateRegionTest, AddgSubgTagArithmetic) {
-  state_.cpu.x[1] = 0x0500000000001000ULL;  // tag 5, address 0x1000
+// ADDG/SUBG/IRG (FEAT_MTE): every tag is excluded, so the logical tag in
+// bits[59:56] of the result is 0. The other bits are kept. Interpreter-only.
+TEST_F(Arm64LiteTranslateRegionTest, AddgSubgIrgExcludeAllTags) {
+  state_.cpu.x[1] = 0xA500000000001000ULL;  // tag 5, address 0x1000
   static const uint32_t addg[] = {0x91810820u};  // addg x0, x1, #16, #2
   state_.cpu.insn_addr = ToGuestAddr(addg);
   InterpretInsn(&state_);
-  EXPECT_EQ(state_.cpu.x[0], 0x0700000000001010ULL);  // tag (5+2)=7, addr 0x1010
+  EXPECT_EQ(state_.cpu.x[0], 0xA000000000001010ULL);
   static const uint32_t subg[] = {0xD1820C20u};  // subg x0, x1, #32, #3
   state_.cpu.insn_addr = ToGuestAddr(subg);
   InterpretInsn(&state_);
-  EXPECT_EQ(state_.cpu.x[0], 0x0200000000000FE0ULL);  // tag (5-3)=2, addr 0xFE0
+  EXPECT_EQ(state_.cpu.x[0], 0xA000000000000FE0ULL);
+  static const uint32_t irg[] = {0x9AC21020u};  // irg x0, x1, x2
+  state_.cpu.insn_addr = ToGuestAddr(irg);
+  InterpretInsn(&state_);
+  EXPECT_EQ(state_.cpu.x[0], 0xA000000000001000ULL);
 }
 
 // Pure SUBP/SUBPS semantics (Arm A64): SignExtend address[55:0] individually,
@@ -50376,7 +50395,7 @@ TEST_F(Arm64LiteTranslateRegionTest, StoreExclusivePair32FailsOnConcurrentWrite)
 }
 
 // MRS of the generic-timer counters: CNTFRQ_EL0 is a fixed 19.2 MHz; the
-// CNTVCT_EL0/CNTPCT_EL0 counters are monotonic and share that frequency.
+// CNTVCT_EL0 counter is monotonic and has that frequency.
 TEST_F(Arm64LiteTranslateRegionTest, MrsCounterTimer) {
   Interpret(0xd53be001U);  // mrs x1, cntfrq_el0
   EXPECT_EQ(state_.cpu.x[1], 19200000ULL);
@@ -50386,9 +50405,23 @@ TEST_F(Arm64LiteTranslateRegionTest, MrsCounterTimer) {
   EXPECT_GT(t0, 0ULL);
   Interpret(0xd53be041U);  // mrs x1, cntvct_el0
   EXPECT_GE(state_.cpu.x[1], t0);
+}
 
-  Interpret(0xd53be021U);  // mrs x1, cntpct_el0
-  EXPECT_GE(state_.cpu.x[1], t0);
+// Linux keeps the physical counter from user space.
+TEST_F(Arm64LiteTranslateRegionTest, MrsPhysicalCounterDeliversSigill) {
+  struct sigaction sa = {};
+  struct sigaction old_sa = {};
+  sa.sa_handler = BrkTrapHandler;
+  sigemptyset(&sa.sa_mask);
+  ASSERT_EQ(sigaction(SIGILL, &sa, &old_sa), 0);
+  static const uint32_t code[] = {0xD53BE021u};  // mrs x1, cntpct_el0
+  state_.cpu.insn_addr = ToGuestAddr(code);
+  g_brk_signal = 0;
+  if (sigsetjmp(g_brk_jmp, 1) == 0) {
+    InterpretInsn(&state_);
+  }
+  sigaction(SIGILL, &old_sa, nullptr);
+  EXPECT_EQ(g_brk_signal, SIGILL);
 }
 
 // DUP (general) from the zero register must broadcast zero, not call

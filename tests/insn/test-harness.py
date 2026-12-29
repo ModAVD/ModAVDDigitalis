@@ -279,7 +279,7 @@ def word_list_checks():
                     f"e8000820\tstp\tFEAT_X\tqemu\tvalues {first} {first}\n"):
             table.write_text(bad)
             refused("malformed",known_outcomes.read,table)
-    assert len(known_outcomes.ROWS)==380
+    assert len(known_outcomes.ROWS)==34
     # After a fix: a listed encoding that only QEMU runs may be refused, while its extension is not declared.
     def refusing(entry,fault,**changes):
         row={"word":entry["word"],"pc":entry["pc"],"guest_fault_pc":fault["pc"],"guest_fault_word":fault["word"],"guest_fault_number":4,
@@ -304,7 +304,7 @@ def word_list_checks():
     assert not right(kind=None) and not right(source="native+qemu") and not right(entry={**swp,"key":"19ba82a9-consumer"})
     assert not right(listed={**listed_swp,"outcome":f"values {'0'*64} {'1'*64}"})        # still listed as an error
     assert not known_outcomes.accepts({"guest_fault_number":4},swp,"qemu","value",listed_swp)  # and never as a value
-    assert not any(known_outcomes.expects_undefined(key) for key in known_outcomes.ROWS)
+    assert all(known_outcomes.expects_undefined(key) for key in known_outcomes.ROWS)
     with tempfile.TemporaryDirectory() as tmp:
         table=Path(tmp)/"rows.tsv"
         good="19ba82a9\tswppa\tFEAT_LSE128\tqemu\tundefined\n"

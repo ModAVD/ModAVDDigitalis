@@ -650,6 +650,65 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UnsignedMinMaxImmediate) {
   }
 }
 
+// Loads and stores whose offset is not scaled like that of LDR and STP.
+TEST_F(Arm64HeavyOptimizerFrontendTest, AuthenticatedAndTaggedOffsets) {
+  struct Case {
+    uint32_t insn;
+    int32_t offset;
+    int32_t writeback;
+  };
+  static constexpr Case kCases[] = {
+      {0xf8200420, 0, 0},         // LDRAA X0, [X1]
+      {0xf83ff420, 4088, 0},      // LDRAA X0, [X1, #4088]
+      {0xf8e00420, -4096, 0},     // LDRAB X0, [X1, #-4096]
+      {0xf825cc20, 736, 736},     // LDRAA X0, [X1, #736]!
+      {0xf8fffc20, -8, -8},       // LDRAB X0, [X1, #-8]!
+      {0x69040820, 128, 0},       // STGP X0, X2, [X1, #128]
+      {0x68a00820, 0, -1024},     // STGP X0, X2, [X1], #-1024
+      {0x699f8820, 1008, 1008},   // STGP X0, X2, [X1, #1008]!
+  };
+  static uint64_t mem[1024];
+  constexpr size_t kMiddle = std::size(mem) / 2;
+  for (const auto& c : kCases) {
+    const GuestAddr pc = ToGuestAddr(&c.insn);
+    const bool is_store = (c.insn >> 24) != 0xf8;
+    for (int tier = 0; tier < 3; ++tier) {
+      SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
+      for (size_t i = 0; i < std::size(mem); ++i) {
+        mem[i] = 0x0123'4567'0000'0000 + i;
+      }
+      state_.cpu.insn_addr = pc;
+      state_.cpu.x[0] = 0x1111'2222'3333'4444;
+      state_.cpu.x[1] = ToGuestAddr(&mem[kMiddle]);
+      state_.cpu.x[2] = 0x5555'6666'7777'8888;
+      if (tier == 0) {
+        InterpretInsn(&state_);
+      } else if (tier == 1) {
+        MachineCode mc;
+        auto [ok, stop] =
+            TryLiteTranslateRegion(pc, &mc, {.end_pc = pc + 4, .allow_dispatch = false});
+        ASSERT_TRUE(ok);
+        ASSERT_EQ(stop, pc + 4);
+        TranslationCache::GetInstance()->InvalidateGuestRange(pc, stop + 4);
+        ScopedExecRegion exec(&mc);
+        TestingRunGeneratedCode(&state_, exec.get(), stop);
+      } else {
+        ASSERT_TRUE(RunOneInstruction(&state_, pc + 4));
+      }
+      const size_t index = kMiddle + c.offset / 8;
+      EXPECT_EQ(state_.cpu.x[1], ToGuestAddr(&mem[kMiddle]) + c.writeback);
+      EXPECT_EQ(state_.cpu.x[0], is_store ? 0x1111'2222'3333'4444 : 0x0123'4567'0000'0000 + index);
+      for (size_t i = 0; i < std::size(mem); ++i) {
+        const uint64_t old = 0x0123'4567'0000'0000 + i;
+        ASSERT_EQ(mem[i],
+                  is_store && i == index       ? 0x1111'2222'3333'4444
+                  : is_store && i == index + 1 ? 0x5555'6666'7777'8888
+                                               : old);
+      }
+    }
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, SubpDoesNotEnableOtherMteInstructions) {
   for (uint32_t insn : {0x9ac21020u, 0x9ac21420u, 0x91810820u, 0xd1820c20u}) {
     // IRG, GMI, ADDG, SUBG remain interpreter-only.

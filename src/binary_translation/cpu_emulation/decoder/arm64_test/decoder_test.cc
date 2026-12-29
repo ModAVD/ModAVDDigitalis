@@ -98,6 +98,7 @@ class Recorder {
   // --- load/store (field-checked) ---
   void LoadStoreImm(const Decoder::LoadStoreImmArgs& a) {
     name = "LoadStoreImm";
+    offset = a.offset;
     rt = a.rt;
     rn = a.rn;
     size = SzBits(a.size);
@@ -107,6 +108,7 @@ class Recorder {
   }
   void LoadStoreImmPreIndex(const Decoder::LoadStoreImmArgs& a) {
     name = "LoadStoreImmPreIndex";
+    offset = a.offset;
     rt = a.rt;
     rn = a.rn;
     size = SzBits(a.size);
@@ -123,6 +125,7 @@ class Recorder {
   }
   void LoadStorePair(const Decoder::LoadStorePairArgs& a) {
     name = "LoadStorePair";
+    offset = a.offset;
     rt = a.rt1;
     rt2 = a.rt2;
     rn = a.rn;
@@ -305,7 +308,10 @@ class Recorder {
   void ConditionalCompare(const Decoder::ConditionalCompareArgs&) { name = "ConditionalCompare"; }
   void DataProc1Src(uint8_t, uint8_t, uint8_t, bool) { name = "DataProc1Src"; }
   void DataProc2Src(const Decoder::DataProc2SrcArgs&) { name = "DataProc2Src"; }
-  void DataProc3Src(const Decoder::DataProc3SrcArgs&) { name = "DataProc3Src"; }
+  void DataProc3Src(const Decoder::DataProc3SrcArgs& a) {
+    name = "DataProc3Src";
+    opcode = static_cast<int>(a.opcode);
+  }
   void Nop() { name = "Nop"; }
   void DataMemoryBarrier(bool) { name = "DataMemoryBarrier"; }
   void StoreStoreBarrier() { name = "StoreStoreBarrier"; }
@@ -370,12 +376,69 @@ TEST(Arm64DecoderTest, CompareBranchEncodings) {
   }
 }
 
-TEST(Arm64DecoderTest, HalfComplexRequiresU) {
-  // The FP8 encodings share the old dispatch, but cannot use FP16 FCMA.
-  for (uint32_t word : {0x0e4ef709u, 0x4e54c5d6u}) {
-    EXPECT_FALSE(Decode(word).fcma_u);
-    EXPECT_TRUE(Decode(word | (1u << 29)).fcma_u);
+TEST(Arm64DecoderTest, ReservedDataProcessingAndBranches) {
+  const uint32_t undefined[] = {
+      0x3a00080d, 0x3a00482d,              // setf8, setf16
+      0x9a022020, 0xda022020,              // addpt, subpt
+      0x9b620c20, 0x9b628c20,              // maddpt, msubpt
+      0x9b42fc20, 0x9b820c20,              // SMULH with o0=1, op31=100
+      0x1b220c20, 0x3b020c20,              // SMADDL with sf=0, MADD with bit 29
+      0x76000040, 0xf7000040,              // TBZ, TBNZ with bit 30
+      0x550b097f, 0x551ee37f, 0x56000000,  // retaasppc
+      0xd65f0be1, 0xd65f0800, 0xd61e0020,  // retaasppc x1, RETAA with wrong fields, BR with op2=30
+      0xd61f0021, 0xd61f0420,              // BR with op4=1, with op3=1
+      0xf3a5513f, 0x93e20c20, 0x13828020,  // autibsppc, EXTR with o0=1, with lsb=32 of W
+      0x13207c20, 0x5300fc20,              // bitfields with bit 5 of immr or imms in W
+      0x0b628020,                          // ADD (extended) with opt=1
+      0x1a421020, 0x7a421420, 0x7a421030,  // CCMP with S=0, o2=1, o3=1
+      0x7ac01020, 0x5ac00c20, 0xdac12041,  // CLZ with S=1, REV of W with opc=3, PACIZA with Rn=2
+      0x1ac24c20, 0x9ac24020, 0x1ac23020,  // CRC32X with sf=0, CRC32B with sf=1, PACGA with sf=0
+  };
+  for (uint32_t word : undefined) {
+    EXPECT_STREQ(Decode(word).name, "Undefined") << std::hex << word;
   }
+  struct Row {
+    uint32_t enc;
+    const char* name;
+    Dec::DataProc3SrcOpcode opcode;
+  };
+  using Op = Dec::DataProc3SrcOpcode;
+  const Row rows[] = {
+      {0x1b020c20, "madd w", Op::kMadd},     {0x9b028c20, "msub x", Op::kMsub},
+      {0x9b220c20, "smaddl", Op::kSmaddl},   {0x9b228c20, "smsubl", Op::kSmsubl},
+      {0x9b427c20, "smulh", Op::kSmulh},     {0x9ba20c20, "umaddl", Op::kUmaddl},
+      {0x9ba28c20, "umsubl", Op::kUmsubl},   {0x9bc27c20, "umulh", Op::kUmulh},
+  };
+  for (const auto& r : rows) {
+    const Recorder rec = Decode(r.enc);
+    EXPECT_STREQ(rec.name, "DataProc3Src") << r.name;
+    EXPECT_EQ(rec.opcode, static_cast<int>(r.opcode)) << r.name;
+  }
+  EXPECT_STREQ(Decode(0x9a020020).name, "AddSubWithCarry");      // adc x0, x1, x2
+  EXPECT_STREQ(Decode(0x0b228020).name, "AddSubExtendedReg");    // add w0, w1, w2, sxtb
+  EXPECT_STREQ(Decode(0x7a421020).name, "ConditionalCompare");   // ccmp w1, w2, #0, ne
+  EXPECT_STREQ(Decode(0x13827c20).name, "Extr");                 // extr w0, w1, w2, #31
+  EXPECT_STREQ(Decode(0x93c2fc20).name, "Extr");                 // extr x0, x1, x2, #63
+  EXPECT_STREQ(Decode(0x531f7c20).name, "Bitfield");             // lsr w0, w1, #31
+  EXPECT_STREQ(Decode(0x9ac24c20).name, "DataProc2Src");         // crc32x w0, w1, x2
+  EXPECT_STREQ(Decode(0x1ac25820).name, "DataProc2Src");         // crc32cw w0, w1, w2
+  EXPECT_STREQ(Decode(0x5ac00820).name, "DataProc1Src");         // rev w0, w1
+  EXPECT_STREQ(Decode(0xdac123e1).name, "DataProc1Src");         // paciza x1
+  EXPECT_STREQ(Decode(0x54000041).name, "BranchCond");           // b.ne
+  // br x1; blr x1; ret; braaz x1; retaa; blrab x1, sp
+  for (uint32_t word :
+       {0xd61f0020u, 0xd63f0020u, 0xd65f03c0u, 0xd61f083fu, 0xd65f0bffu, 0xd73f0c3fu}) {
+    EXPECT_STREQ(Decode(word).name, "BranchReg") << std::hex << word;
+  }
+}
+
+TEST(Arm64DecoderTest, HalfComplexRequiresU) {
+  // FEAT_FP8 has the encodings with U=0: fcvtn, fmlalltt and fmlalb.
+  for (uint32_t word : {0x0e4ef709u, 0x4e54c5d6u, 0x0ec2fc20u}) {
+    EXPECT_STREQ(Decode(word).name, "Undefined") << std::hex << word;
+  }
+  EXPECT_TRUE(Decode(0x2e4ef709u).fcma_u);
+  EXPECT_TRUE(Decode(0x6e54c5d6u).fcma_u);
 }
 
 TEST(Arm64DecoderTest, FhmVector) {
@@ -416,9 +479,9 @@ TEST(Arm64DecoderTest, UnsignedMinMaxImmediateAndTaggedAddSubtract) {
   EXPECT_EQ(min.offset, 130);
   EXPECT_STREQ(Decode(0x91841525).name, "AddSubImmTags");  // ADDG X5, X9, #64, #5
   EXPECT_STREQ(Decode(0xd18e0923).name, "AddSubImmTags");  // SUBG X3, X9, #224, #2
-  for (uint32_t bits : {0u, 0x4000u, 0x8000u, 0xc000u}) {
-    EXPECT_STREQ(Decode(0x91800e90u | bits).name, "AddSubImmTags");
-    EXPECT_STREQ(Decode(0xd1800e90u | bits).name, "AddSubImmTags");
+  for (uint32_t bits : {0x4000u, 0x8000u, 0xc000u}) {
+    EXPECT_STREQ(Decode(0x91841525u | bits).name, "Undefined");
+    EXPECT_STREQ(Decode(0xd18e0923u | bits).name, "Undefined");
   }
   // Reserved fields and unsupported signed forms must not become tagged adds.
   for (uint32_t word : {0x11800000u, 0xb1800000u, 0x31c40000u, 0x51c40000u,
@@ -434,6 +497,40 @@ TEST(Arm64DecoderTest, ClearExclusive) {
   EXPECT_STREQ(Decode(0xd503225f).name, "Nop");    // tsb csync
   EXPECT_STRNE(Decode(0xd5023f5f).name, "Clrex");  // different op1
   EXPECT_STRNE(Decode(0xd5033f5e).name, "Clrex");  // different Rt
+}
+
+TEST(Arm64DecoderTest, HintsStayNops) {
+  // Compilers emit hints of newer extensions because older CPUs skip them.
+  for (uint32_t hint = 0; hint < 128; ++hint) {
+    EXPECT_STREQ(Decode(0xd503201f | (hint << 5)).name, "Nop") << hint;
+  }
+  EXPECT_STREQ(Decode(0xd503201e).name, "Undefined");  // Rt is not 31
+  EXPECT_STREQ(Decode(0xd50720df).name, "Undefined");  // op1 is not 3
+}
+
+TEST(Arm64DecoderTest, SystemInstructionsOfUserSpace) {
+  // dc cvac, cvau, cvap, civac
+  for (uint32_t word : {0xd50b7a20u, 0xd50b7b20u, 0xd50b7c20u, 0xd50b7e20u}) {
+    EXPECT_STREQ(Decode(word).name, "Nop") << std::hex << word;
+  }
+  EXPECT_STREQ(Decode(0xd50b7520).name, "IcIvau");
+  EXPECT_STREQ(Decode(0xd503319f).name, "Nop");                // dsb oshld
+  EXPECT_STREQ(Decode(0xd5033a9f).name, "StoreStoreBarrier");  // dsb ishst
+  const uint32_t undefined[] = {
+      0xd50b7420, 0xd50b7460, 0xd50b7480,              // dc zva, gva, gzva
+      0xd50b7d20,                                      // dc cvadp
+      0xd5087620, 0xd508871f, 0xd5087800, 0xd508751f,  // dc ivac, tlbi, at, ic iallu
+      0xd50b7380, 0xd50b7700,                          // cfp rctx, gcspushm
+      0xd52b7720, 0xd52ba0b2,                          // gcspopm, sysl
+      0xd500401f, 0xd500403f, 0xd500405f,              // cfinv, xaflag, axflag
+      0xd503477f, 0xd503467f,                          // smstart, smstop
+      0xd503323f, 0xd503307f, 0xd503301f, 0xd50331ff,  // dsb oshnxs, tcommit, two reserved ones
+      0xd5023fbf, 0xd5033fbe,                          // dmb with another op1, another Rt
+      0xd5031000,                                      // wfet
+  };
+  for (uint32_t word : undefined) {
+    EXPECT_STREQ(Decode(word).name, "Undefined") << std::hex << word;
+  }
 }
 
 TEST(Arm64DecoderTest, InstructionSynchronizationBarrier) {
@@ -709,6 +806,158 @@ TEST(Arm64DecoderTest, RcpcUnscaled) {
   EXPECT_STREQ(Decode(0xd9c00020).name, "Undefined");
   EXPECT_STREQ(Decode(0xd9601020).name, "MteLoadStore");  // ldg x0, [x1, #16]
   EXPECT_STREQ(Decode(0xf9401020).name, "LoadStoreImm");  // ldr x0, [x1, #32]
+}
+
+// Extensions that the guest does not declare share most bits with older loads and stores. They must
+// not run as those. Names and encodings from llvm-objdump with every extension enabled.
+TEST(Arm64DecoderTest, UndeclaredLoadStoreExtensions) {
+  struct Row {
+    uint32_t enc;
+    const char* asmtext;
+  };
+  const Row rows[] = {
+      // FEAT_LSUI
+      {0x890269ea, "sttxr"},
+      {0x894d368d, "ldtxr"},
+      {0x8941c9fe, "ldatxr"},
+      {0xc98250ec, "cast"},
+      {0x499a1954, "caspt"},
+      {0xe880ee77, "sttp"},
+      {0xe8c198a7, "ldtp"},
+      {0xe8025fa5, "sttnp"},
+      {0xe840f18d, "ldtnp"},
+      {0xecc10440, "ldtp q0, q1, [x2], #32"},
+      {0x193505b0, "ldtadd"},
+      {0x592c84af, "swpt"},
+      // FEAT_LRCPC3
+      {0x1d0c4a08, "stlur b"},
+      {0x1d485914, "ldapur b"},
+      {0x9d400820, "ldapur s0, [x1]"},
+      {0x990a0bbf, "stilp"},
+      {0x994019b3, "ldiapp"},
+      {0x99c00960, "ldapr post-index"},
+      {0xd9800a71, "stlr pre-index"},
+      {0x0d418420, "ldap1 {v0.d}[0], [x1]"},
+      // FEAT_LSE128
+      {0x19a28023, "swppa"},
+      {0x19221023, "ldclrp"},
+      {0x19223023, "ldsetp"},
+      // FEAT_MOPS
+      {0x1902b615, "cpyfptrn"},
+      {0x195007b4, "cpyfm"},
+      {0x19c6465a, "setm"},
+      {0x1d010443, "cpyp"},
+      {0x1d810443, "cpye"},
+      {0x1dd0a446, "setgen"},
+      // FEAT_THE, FEAT_GCS
+      {0x19300b29, "rcwcas"},
+      {0x5923b295, "rcwssetp"},
+      {0xd91f0c00, "gcsstr"},
+  };
+  for (const auto& r : rows) {
+    EXPECT_STREQ(Decode(r.enc).name, "Undefined") << r.asmtext;
+  }
+  // The older encodings next to them.
+  EXPECT_STREQ(Decode(0x88027c41).name, "LoadStoreExclusive");  // stxr w2, w1, [x2]
+  EXPECT_STREQ(Decode(0xa9010440).name, "LoadStorePair");       // stp x0, x1, [x2, #16]
+  EXPECT_STREQ(Decode(0xa8010440).name, "LoadStorePair");       // stnp x0, x1, [x2, #16]
+  EXPECT_STREQ(Decode(0x28410440).name, "LoadStorePair");       // ldnp w0, w1, [x2, #8]
+  EXPECT_STREQ(Decode(0x1c000040).name, "SimdLoadLiteral");     // ldr s0, 0x8
+  EXPECT_STREQ(Decode(0x3d400020).name, "SimdLoadStoreImm");    // ldr b0, [x1]
+  EXPECT_STREQ(Decode(0x39400020).name, "LoadStoreImm");        // ldrb w0, [x1]
+  EXPECT_STREQ(Decode(0x99000020).name, "LoadStoreExclusive");  // stlur w0, [x1]
+  EXPECT_STREQ(Decode(0x0d408420).name, "AdvSimdSingleStruct");  // ld1 {v0.d}[0], [x1]
+  EXPECT_STREQ(Decode(0x0dc18420).name, "AdvSimdSingleStruct");  // ld1 {v0.d}[0], [x1], x1
+}
+
+TEST(Arm64DecoderTest, StoreTaggedPair) {
+  struct Row {
+    uint32_t enc;
+    int32_t offset;
+    bool pre, post;
+  };
+  const Row rows[] = {
+      {0x69040820, 128, false, false},  // stgp x0, x2, [x1, #128]
+      {0x68a00820, -1024, false, true},  // stgp x0, x2, [x1], #-1024
+      {0x699f8820, 1008, true, false},  // stgp x0, x2, [x1, #1008]!
+  };
+  for (const auto& r : rows) {
+    const Recorder rec = Decode(r.enc);
+    SCOPED_TRACE(::testing::Message() << std::hex << r.enc);
+    EXPECT_STREQ(rec.name, "LoadStorePair");
+    EXPECT_EQ(rec.offset, r.offset);
+    EXPECT_EQ(rec.size, 64);
+    EXPECT_TRUE(rec.is_store);
+    EXPECT_FALSE(rec.is_signed);
+    EXPECT_EQ(rec.is_preindex, r.pre);
+    EXPECT_EQ(rec.is_postindex, r.post);
+    EXPECT_EQ(rec.rt, 0);
+    EXPECT_EQ(rec.rt2, 2);
+    EXPECT_EQ(rec.rn, 1);
+  }
+  EXPECT_EQ(Decode(0xa9010440).offset, 16);  // stp x0, x1, [x2, #16]
+  EXPECT_EQ(Decode(0x69410440).offset, 8);   // ldpsw x0, x1, [x2, #8]
+}
+
+TEST(Arm64DecoderTest, LoadAuthenticated) {
+  struct Row {
+    uint32_t enc;
+    const char* name;
+    int32_t offset;
+    int rt, rn;
+  };
+  const Row rows[] = {
+      {0xf825ce7c, "LoadStoreImmPreIndex", 736, 28, 19},    // ldraa x28, [x19, #736]!
+      {0xf8200420, "LoadStoreImm", 0, 0, 1},                // ldraa x0, [x1]
+      {0xf83ff420, "LoadStoreImm", 4088, 0, 1},             // ldraa x0, [x1, #4088]
+      {0xf8e00420, "LoadStoreImm", -4096, 0, 1},            // ldrab x0, [x1, #-4096]
+      {0xf8fffc20, "LoadStoreImmPreIndex", -8, 0, 1},       // ldrab x0, [x1, #-8]!
+      {0xf8a08fff, "LoadStoreImmPreIndex", 64, 31, 31},     // ldrab xzr, [sp, #64]!
+  };
+  for (const auto& r : rows) {
+    const Recorder rec = Decode(r.enc);
+    SCOPED_TRACE(::testing::Message() << std::hex << r.enc);
+    EXPECT_STREQ(rec.name, r.name);
+    EXPECT_EQ(rec.offset, r.offset);
+    EXPECT_EQ(rec.rt, r.rt);
+    EXPECT_EQ(rec.rn, r.rn);
+    EXPECT_EQ(rec.size, 64);
+    EXPECT_FALSE(rec.is_store);
+    EXPECT_FALSE(rec.is_signed);
+  }
+  // Only the 64-bit size is allocated.
+  for (uint32_t word : {0x38200420u, 0x78200c20u, 0xb8600420u}) {
+    EXPECT_STREQ(Decode(word).name, "Undefined") << std::hex << word;
+  }
+}
+
+TEST(Arm64DecoderTest, UnallocatedLoadStore) {
+  const uint32_t words[] = {
+      0xb8c00020, 0xf8c00020,              // LDURSW and LDUR to a W register
+      0xb9c00020, 0xf9c00020,              // the same with an unsigned offset
+      0xb8e26820, 0xf8e26820,              // the same with a register offset
+      0xb8c00420, 0xf8c00c20, 0xf8800420,  // the same post- and pre-indexed, PRFM post-indexed
+      0xf8800820, 0xf8c00820, 0xb8c00820,  // PRFM and wrong signed loads, unprivileged
+      0xf8a20820,                          // PRFM with a reserved extension
+      0x68010440, 0x68410440,              // opc=01 without write-back or offset
+      0x8c407020, 0x0c417020, 0x0c607020,  // LD1 with bit 31, with Rm, with bit 21
+      0x0c408c20, 0x0cdf0c20,              // LD2 and LD4 of .1d
+      0x88a10402,                          // CAS with Rt2=1
+      0x08217c40, 0x08207c41, 0x08200440,  // CASP of an odd pair, twice, and with Rt2=1
+      0xf83fc020, 0xf8ffc020, 0xf8a0c020,  // LDAPR with A=0, with R=1, with Rs=0
+      0xd9201020, 0xd9a01020, 0xd9e01020,  // STZGM, STGM and LDGM with an offset
+  };
+  for (uint32_t word : words) {
+    EXPECT_STREQ(Decode(word).name, "Undefined") << std::hex << word;
+  }
+  EXPECT_STREQ(Decode(0xf8bfc020).name, "LoadStoreExclusive");  // ldapr x0, [x1]
+  EXPECT_STREQ(Decode(0x88a17c02).name, "LoadStoreExclusive");  // cas w1, w2, [x0]
+  EXPECT_STREQ(Decode(0x08207c42).name, "LoadStoreExclusive");  // casp w0, w1, w2, w3, [x2]
+  EXPECT_STREQ(Decode(0xf8826820).name, "Undefined");           // bit 21 clear: unprivileged, opc=10
+  EXPECT_STREQ(Decode(0xf8a26820).name, "Nop");                 // prfm pldl1keep, [x1, x2]
+  EXPECT_STREQ(Decode(0xf8800020).name, "Nop");                 // prfum pldl1keep, [x1]
+  EXPECT_STREQ(Decode(0x4c408c20).name, "AdvSimdMultiStruct");  // ld2 {v0.2d, v1.2d}, [x1]
+  EXPECT_STREQ(Decode(0x0c407c20).name, "AdvSimdMultiStruct");  // ld1 {v0.1d}, [x1]
 }
 
 // ============================================================================
