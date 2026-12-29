@@ -4,7 +4,7 @@
 #define B6_WORKERS 4
 #define B6_WARM_ROUNDS 32768
 #define B6_SCORE_ROUNDS 128
-#define B6_SB_ORDERED_ROUNDS 512
+#define B6_SB_ORDERED_ROUNDS 16384
 #define B6_SB_PLAIN_ROUNDS 2048
 
 typedef uint64_t (*b6_kernel)(volatile unsigned *, volatile unsigned *, unsigned);

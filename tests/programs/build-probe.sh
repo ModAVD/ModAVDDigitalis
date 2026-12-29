@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Compile/link the exact same ARM64 native probe in the early and full jobs.
+set -euo pipefail
+if [[ $# != 1 ]]; then
+  echo "Usage: $0 OUTPUT" >&2
+  exit 2
+fi
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+gcc -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector \
+  -fno-pie -no-pie -static -nostdlib -Wl,-e,_start \
+  "$here/syscalls.c" "$here/start.S" -o "$1"
+

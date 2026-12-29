@@ -1,0 +1,74 @@
+{
+  "run": 52443642176,
+  "head": "c6c400610358c8e5aaa829c16294a4d220da4948",
+  "cases": {
+    "interpret-only": {
+      "basename": {
+        "exit": 125,
+        "stderr": "B6 exec fixture runner failed: Unable to get realpath of arm-target\n",
+        "records": "one-pre-exec-getpid"
+      },
+      "label": {
+        "exit": 125,
+        "stderr": "B6 exec fixture runner failed: Unable to get realpath of ordinary-worker\n",
+        "records": "one-pre-exec-getpid"
+      },
+      "text-name": {
+        "exit": 125,
+        "stderr": "B6 exec fixture runner failed: \"<CASE_DIR>/display-name.txt\" is too small to be an ELF executable: only found 50 bytes\n",
+        "records": "one-pre-exec-getpid"
+      }
+    },
+    "lite-translate-or-interpret": {
+      "basename": {
+        "exit": 125,
+        "stderr": "B6 exec fixture runner failed: Unable to get realpath of arm-target\n",
+        "records": "one-pre-exec-getpid"
+      },
+      "label": {
+        "exit": 125,
+        "stderr": "B6 exec fixture runner failed: Unable to get realpath of ordinary-worker\n",
+        "records": "one-pre-exec-getpid"
+      },
+      "text-name": {
+        "exit": 125,
+        "stderr": "B6 exec fixture runner failed: \"<CASE_DIR>/display-name.txt\" is too small to be an ELF executable: only found 50 bytes\n",
+        "records": "one-pre-exec-getpid"
+      }
+    },
+    "two-gear": {
+      "basename": {
+        "exit": 125,
+        "stderr": "B6 exec fixture runner failed: Unable to get realpath of arm-target\n",
+        "records": "one-pre-exec-getpid"
+      },
+      "label": {
+        "exit": 125,
+        "stderr": "B6 exec fixture runner failed: Unable to get realpath of ordinary-worker\n",
+        "records": "one-pre-exec-getpid"
+      },
+      "text-name": {
+        "exit": 125,
+        "stderr": "B6 exec fixture runner failed: \"<CASE_DIR>/display-name.txt\" is too small to be an ELF executable: only found 50 bytes\n",
+        "records": "one-pre-exec-getpid"
+      }
+    },
+    "android": {
+      "basename": {
+        "exit": 255,
+        "stderr": "Error running ./b7-image/arm-target: Unable to get realpath of arm-target",
+        "records": "one-pre-exec-getpid"
+      },
+      "label": {
+        "exit": 255,
+        "stderr": "Error running ./b7-image/arm-target: Unable to get realpath of ordinary-worker",
+        "records": "one-pre-exec-getpid"
+      },
+      "text-name": {
+        "exit": 255,
+        "stderr": "Error running ./b7-image/arm-target: \"<CASE_DIR>/display-name.txt\" is too small to be an ELF executable: only found 50 bytes",
+        "records": "one-pre-exec-getpid"
+      }
+    }
+  }
+}

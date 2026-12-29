@@ -54,7 +54,7 @@ coverage job adjudicate every family and fail only after writing reports.
 The coverage artifact is uploaded even on failure. A synthetic missing-family
 negative control demonstrates that an unrelated family remains visible.
 
-Coverage reconciles the actual patched source syscall switch exported by the
+Coverage reconciles the actual source-tree syscall switch exported by the
 component job (explicit ENOSYS branches are unsupported). A missing or
 duplicate observation, malformed record, changed value, wrong exit status,
 missing mode report, stale pending entry or unlisted supported item fails.
@@ -208,13 +208,13 @@ unmangling. The missing-file exec case checks -ENOENT. The zero and 77 exits
 have separate exact expected statuses.
 
 The pinned source dispatch for getpid/gettid/getppid/getcpu/clock_gettime/kill
-and futex is direct. The clone path in kernel_api/runtime_bridge.cc and
-guest_os_primitives/guest_thread_clone.cc has separate VM/fork/vfork paths,
+and futex is direct. The clone path in src/binary_translation/kernel_api/runtime_bridge.cc and
+src/binary_translation/guest_os_primitives/guest_thread_clone.cc has separate VM/fork/vfork paths,
 guest stack/TLS/sighand and host pthread/raw-clone handling, with glibc's
 explicit parent/child TID setup and child clear-TID. The tested case
 specifically exercises real shared-VM threads and both distinct TID pointers;
 other paths and flags remain separately pending. Execve uses ExecveForGuest
-in kernel_api/exec_emulation.cc, with null, unchanged, and platform LD-variable
+in src/binary_translation/kernel_api/exec_emulation.cc, with null, unchanged, and platform LD-variable
 mangling and guest unmangling paths: only the host-script argv/exit and absent
 file case are scheduled here. The other fields, branches and programmer-level
 features remain pending; do not infer general clone/exec/signal support from
@@ -303,8 +303,8 @@ receipt to a zero CPU (or an incorrect run status if unavailable) and requires
 the normal receipt validator to reject it.
 
 The five memory syscall parents are split according to the public
-arm64-to-x86-64 dispatch, `kernel_api/runtime_bridge.cc` wrappers and ordinary
-`kernel_api/sys_mman_emulation.cc` mapping operations; madvise is direct.
+arm64-to-x86-64 dispatch, `src/binary_translation/kernel_api/runtime_bridge.cc` wrappers and ordinary
+`src/binary_translation/kernel_api/sys_mman_emulation.cc` mapping operations; madvise is direct.
 The source catalog explicitly retains unused ordinary flags, alternative
 remapping paths, file/ELF and platform-specific mapping cases, protected
 mapping restrictions and untested advice/error paths. Tests only allocate
@@ -316,14 +316,15 @@ owned pages: change RW to RX, call, change RX back to RW, alter the constant,
 perform ordinary instruction-cache maintenance, restore RX and call again;
 and repeatedly call the unchanged return while updating the adjacent private
 data page, checking the exact result sum, wrong-value count and last data
-word. The modified-code case calls once before and once after the rewrite;
-it does not prove that a retranslated region had already been installed before
-the rewrite (`smc/rewrite-after-installed-translation` remains pending).
+word. The original modified-code case called once before and once after the
+rewrite; it did not itself establish a previously installed translation.
+The later warmed rewrite case established that ordinary feature in completed
+CI 52455682675. Its existing observations remain valid for
+`smc/rewrite-after-installed-translation`, but do not distinguish standalone
+cache-maintenance behavior; `smc/ic-ivau-isb` remains explicitly pending.
 No RWX, arbitrary mappings, concurrent executable-page modification,
 internal protected address probes, or product defect reproduction are
-included. Repeated neighbor calls don't by themselves prove the heavy tier,
-nor isolate cache-maintenance effects from mprotect, so those stronger
-features stay pending.
+included. Repeated neighbor calls don't by themselves prove the heavy tier.
 
 The raw thread cases use only Linux clone, per-worker independent stacks
 and actual clear-child-tid waits — no pthread_join dependency. Both real
@@ -508,7 +509,7 @@ This next set adds eight warmed ordered SB/MP/LB/IRIW variants (DMB and LDAR/STL
 
 The scored branch-free memory access sequences have separate ELF begin/end-of-memory-operations symbols. Each raw worker actually executes its own selected kernel 32,768 times on ordinary private scratch words, reporting the real warm-call count, full return sum and final words. The same function pointer and same immutable instruction bytes are invoked for scoring on the shared owned probe words. Only after every worker's warmup finishes does the guest publish its marker and wait for a host score-release byte. In two-gear, the hosted harness must read a fresh regular profiling map from its own Popen process, proving that a single installed heavy region covers *every* instruction in each required memory-operation span (including DMB, LDAR/STLR); IRIW and MP require both writer and reader kernels. Process identity, layout and exact kernel requirements are revalidated in the comparator and aggregate. Only then is scoring released. Native ARM, lite and interpret warm the same kernels and use the same release handshake, but never claim installed-heavy evidence. Missing any required span fails, and the negative control removes one line from a copy of each actual two-gear receipt to verify this. The earlier SVC-region requirements and all existing observations remain intact.
 
-Non-SB ordered cases score 128 rounds; ordered SB 512 and plain SB 2,048. A fixed small alternating pre-access delay in the SB workers varies relative starts before each kernel, equally across modes; it is bounded independently of observed outcomes. Score records preserve all raw read pairs, high halves for single-word returns, writer returns where applicable, final words, actual worker identities/readiness/termination and the warmup receipts. Full raw values and every round's finite distribution are gated. No equality of legitimate outcome frequencies is required. The exact CI coverage artifact labels each mode with zero observed (0,0) in the plain SB control as low finite-sample sensitivity. It remains a sample, not a proof of barriers, architecture correctness or statistical equivalence. No product implementation, source-layout assumption or protected-address behavior is modified or investigated.
+Non-SB ordered cases score 128 rounds; ordered SB now scores 16,384 and plain SB 2,048. All original 512 ordered SB records remain and the compact additional-round declaration expands into the same three exact per-round records through round 16,384; comparison, summary and future baseline snapshots check every expanded record. The earlier finite-sample distributions below refer to the earlier 512-round gate. The completed larger gate in CI 52455682675 measured zero forbidden outcomes in each ordered variant and 15/0/4/62 relaxed (0,0) outcomes in ARM/interpret-only/lite/two-gear respectively (2,048 rounds each); the interpret-only relaxed sample still has low finite-sample sensitivity. A fixed small alternating pre-access delay in the SB workers varies relative starts before each kernel, equally across modes; it is bounded independently of observed outcomes. Score records preserve all raw read pairs, high halves for single-word returns, writer returns where applicable, final words, actual worker identities/readiness/termination and the warmup receipts. Full raw values and every round's finite distribution are gated. No equality of legitimate outcome frequencies is required. The exact CI coverage artifact labels each mode with zero observed (0,0) in the plain SB control as low finite-sample sensitivity. It remains a sample, not a proof of barriers, architecture correctness or statistical equivalence. No product implementation, source-layout assumption or protected-address behavior is modified or investigated.
 
 ### Ordinary owned process and signal cases
 
@@ -551,10 +552,12 @@ pending-mask/count transitions have explicit criteria. The queue marker is a
 new program feature, not a claim that every rt_tgsigqueueinfo/rt_sigpending
 path is covered. No other process or signal policy is manipulated.
 
-These portions schedule 18 new named cases (nine warmed litmus, five
-process, four signal), with 12,376 explicit new values and 10 new compound
-features; 32 previously pending ordinary subitems have actual fixture
-criteria. These are scheduled until the independent hosted run completes.
+The first B6 portion schedules 19 named cases (nine warmed litmus, five
+process, five signal including the isolated alternate-stack alias).
+The original increase of 12,376 explicit values and 10 compound features
+was before the extra alias and ordered SB expansion; the latter adds
+95,232 per-mode raw score records. The 32 previously pending ordinary
+subitems retain actual fixture criteria. These are scheduled until the independent hosted run completes.
 Later thread/process flag variants, signal cases, ordinary installed-code
 rewrite, remaining futex and file/mapping cases are expressly not counted.
 
@@ -563,8 +566,9 @@ rewrite, remaining futex and file/mapping cases are expressly not counted.
 
 The native reference and every translated mode use the same test. REQUEUE,
 CMP_REQUEUE and WAKE_OP first require the owned worker to be sleeping
-(state S, recorded as raw value 83). The queue operation is then issued
-once, with its original exact values unchanged. The Linux futex wait path
+(state S, recorded as raw value 83). In the earlier completed run the queue operation was issued once.
+The original operation arguments and exact final values stay unchanged.
+See the bounded in-process pre-call handling below. The Linux futex wait path
 can retry internally after a spurious wake, restoring the original
 wait address; see [Linux waitwake.c, __futex_wait](https://github.com/torvalds/linux/blob/master/kernel/futex/waitwake.c).
 This is a possible explanation for the native CMP_REQUEUE result in
@@ -576,8 +580,9 @@ the exact operation/source-wake/destination-wake triple (1,1,0), can start
 a fresh probe with fresh owned worker/words. At most three attempts in
 total; the final attempt must yield (1,0,1), and all other per-attempt
 observations and exit status must satisfy their exact original criteria.
-No retries for WAKE_OP, zero moved, wrong wait result, other wrong values,
-missing records or an abnormal exit. The numbered binary and stderr files,
+No fresh-process retry for WAKE_OP, final zero moved, wrong wait result,
+other wrong values, missing records or an abnormal exit. The new
+in-process handling below does not broaden this outer gate. The numbered binary and stderr files,
 raw observations and attempt count are retained. The final scored binary
 is an unmodified copy of the last attempt. Both comparison and aggregation
 verify history and the final values. A hosted summary negative control
@@ -620,9 +625,10 @@ appends the two host-only configuration entries separately. The runner
 copies only the original entries to the normal guest loader. This avoids
 a shell adding variables to an originally empty environment, and retains
 the original argc, argv0, selector, marker, empty environment and PID
-criteria. No registration on ARM native or other categories, no alternate
-interpreter on setup failure, no skip, and no claim that this new hosted
-setup is verified before it actually runs.
+criteria. No registration on ARM native or other Linux categories, no alternate
+interpreter on setup failure and no skip. The Linux CI entry is explicitly
+test-only. The Android program shard exercises the actual installed
+component's normal system registration, with its ordinary shell identity.
 
 The ordinary alternate-stack alias test is now separate and never sends a
 signal. In all three translated modes the earlier installed pointer was
@@ -643,15 +649,188 @@ variable-value exemptions. Known unexpected passes and other values
 still fail. A report-only negative mutation rejects a different pointer
 value. All previous 66 exact known errors stay unchanged.
 
-## Current program failures after #1018
+## Batch 6 remainder (stacked on the first Batch 6 PR)
+
+This second piece adds 46 ordinary named probes and 883 explicit exact or
+independently resolved observations per mode. The comparison and summary
+completed in CI 52455682675, including all six initially omitted cases.
+Before the coverage-only correction, each translated mode measured 115,816
+correct returned values plus 29 exact established known errors, with zero
+unexpected or missing values (115,845 scheduled observations, plus 159
+named-case exits for the combined batch). Another 36 previously unsplit
+pending syscall parents gained 44 independently checked, named ordinary
+subitems; their other forms and errors remain pending. No parent is
+pretended complete simply by making one successful call, and a measured
+known error is not counted as correct. The catalog is not complete.
+
+- The ordinary self-owned return function is warmed with 65,536 real calls
+  returning 17. A fresh own-work-directory marker identifies its exact
+  eight-byte instruction span; two-gear must produce a fresh installed
+  heavy region covering the complete span before the host releases the
+  rewrite gate. Native and the other two modes use the same release
+  handshake. The mapping is RW for changes and RX for execution, never
+  writable and executable at once. The existing ordinary instruction-cache
+  maintenance is used; after the gate the return must change to 29, and all
+  128 subsequent calls, sum, errors and unmap results are checked. The
+  comparator and aggregate require the actual receipt; the aggregate
+  rejects a copy with the installed proof removed. The completed run
+  52455682675 verified this warmed rewrite feature, not the independent
+  effect of cache maintenance, which remains pending. Reviewed BASE
+  requirements cannot be removed.
+- Owned futex WAIT interruption and correctly paired PI wait/requeue use
+  a single worker, real sleeping state, exact waiter result, signal/owner
+  identity, PI unlock and final words. The blocking-write signal case fills
+  one private pipe, checks the worker actually sleeps, interrupts the owned
+  worker once, then verifies every remaining byte and length. No retries
+  for these new cases. Sixteen ordinary thread lifecycles verify actual
+  clone return, worker ID, parent/clear-TID words and execution count.
+  Shared-file/current-directory/handler effects and independent worker
+  signal masks are tested with the same ordinary CLONE_THREAD flags.
+  Own-signal cases check SA_NODEFER, reset-on-delivery, query-only actions,
+  disabled alternate-stack fallback, and a real owned child's reported
+  exit under SA_NOCLDWAIT. No third-party process is involved.
+- Ordinary disposable file coverage includes seven 16-field stat cases:
+  directory, nofollow symlink descriptor, sparse high-offset inode,
+  empty path, nofollow, no-automount, relative directory FD. Every
+  returned field is compared with an independently obtained host stat of
+  that very object; both surrounding guard words are checked. The sparse
+  file writes only two short actual extents, not a large allocation; exact
+  64-bit seek/read/write and host-derived SEEK_DATA/HOLE are checked.
+  Directory enumerations compare actual inode, opaque offset, record
+  length, type and full names with an independent Linux host descriptor;
+  cwd paths are compared as all zero-initialized 256-byte words and exact
+  length. A normal file path's inode, hardlink counts, symlink target,
+  rename/unlink, ordinary mode, create-mask, access, size, sync return
+  and data are checked. Successful sync is not claimed to prove durability
+  after a physical power loss.
+- Returned flags and actual data are checked for ordinary open/descriptor
+  forms, no-atime, O_PATH, unnamed temporary file, descriptor duplication
+  and owned file/pipe notification configuration. Partial/zero-length,
+  full/closed pipe, local socketpair, vector and positioned vector I/O,
+  memfd and eventfd cases compare actual values, bytes, lengths, offsets
+  and ordinary counter/seal state. No network connection.
+- Own mappings check file offset, read-only mapping data, shared write
+  and readback after msync, partial munmap and its actual mincore result,
+  remap growth and retained/zero-extended words, standard advice return
+  and data (MADV_FREE explicitly permits old or reclaimed zero), ordinary
+  fork inheritance or wipe, and shared anonymous child/parent data.
+  Advisory return/data tests do not claim a particular physical memory
+  reclamation, hugepage allocation or kernel performance characteristic.
+
+All of these use an owned temporary working directory/process and no product
+or patch changes. The first Batch 6 PR was merged before the full run
+52455682675; this measured the remaining ordinary cases and retains exact
+known-error records separately from correct values. The third-review
+coverage correction changes only what is claimed by the coverage catalog,
+not any observation, expected value or existing gate.
+
+
+### NEXT-b7: extended ordered SB, pre-call queue receipt, ordinary self-exec
+
+The ordered warmed SB variants now schedule 16,384 real rounds each while
+the relaxed sensitivity control stays at 2,048. The same warmed kernels,
+full raw read values, upper halves and final words are retained for all
+rounds. The compact spec extends the original round-512 criteria into
+rounds 513–16,384 in the exact comparison, coverage aggregate and BASE
+protection. The four worker completion observations now require the real
+16,384 final epoch (reviewed old/new entries); ordinary score timeout is
+120 seconds for only these longer variants. Original 128/512/2,048-round
+historical distributions remain in the earlier reports. The first full run (52443642176, head c6c400610358c8e5aaa829c16294a4d220da4948)
+measured all three translation modes and the ARM native reference. Both
+ordered variants had zero (0,0) outcomes in 16,384 rounds on each side.
+The 2,048-round relaxed control yielded 99 (native), 0 (interpret-only),
+2 (lite-translate-or-interpret) and 125 (two-gear) in that first run.
+Completed CI 52455682675 again found zero forbidden outcomes in each ordered
+variant and 15/0/4/62 in the relaxed control. Thus the relaxed control
+demonstrated sensitivity on native, lite and two-gear in these runs, not on
+interpret-only. A finite sample with zero relaxed outcomes does not prove
+that a particular outcome is impossible.
+
+For kind-7 REQUEUE/CMP_REQUEUE, a zero with **still-unset immediately
+before-call marker**, unfinished worker and both owned words unchanged
+may be followed by a five-millisecond wait and new sleep check, at most
+three operations. A zero after the marker is not evidence that waiting
+had not started: ambiguous/internal-sleep zeros remain failures, as do
+all-zero runs. WAKE_OP is never replayed, since it modifies the second
+word even on a zero result. The number of actual operations, each raw
+result and the pre-call proof are independently retained in each numbered
+probe and its coverage receipt; the comparison and summary require
+exact zero/proof pairs followed by one successful count, and sentinel
+slots only for operations not called. The previous narrow whole-process
+requeue retry, actual worker exit, source/destination wake and all
+other exact predicates remain intact. No new known-error allowance.
+
+The three new ordinary self-exec cases run the same owned ARM ELF with
+a basename, an ordinary display label and a path-like display name that
+is only a non-executable text fixture. The executed file supplied by the
+caller is always the single owned test image. No alternative executable,
+protected process or privilege-related path is exercised. Native ARM
+receipts include the actual raw argc/name bytes, name match, preserved PID,
+own /proc/self/exe readlink bytes and actual exit; the Linux three modes
+compare each raw receipt and normalized result against that independently
+verified run. The Linux entry is a test-only adapter, scoped to fixed
+fixture filenames and display names; it does not substitute a different
+executable or change product Run(). The Android program matrix shard
+uses the existing exact installed-component and system-registration checks,
+then the ordinary shell identity, with the same verified ARM ELF and native
+receipts. Each failure or missing field is retained independently, and
+the real CI matrix is a hard gate. The first full run verified the native results and measured three failures in
+each translated mode and on Android. The exact known-error registry
+`argv0-known-failures.json` requires the entire diagnostic (only the
+individual case directory is normalized), actual status 125 for the
+test-only Linux launcher or 255 for the Android product, and exactly one
+initial own-process observation. Missing, changed, additional, or newly
+successful results fail the gate; native values must remain correct.
+Android records these three as measured known-wrong, not value-correct,
+with both independent native and actual raw receipts. Linux also recorded
+all three independently in each translated mode in completed CI 52455682675.
+The separate Linux named-case results are measured known-wrong; the generic
+subitem table does not yet consume those receipts and still shows its
+`syscall/execve/argv0-*` entries as not run. That bookkeeping change requires
+a separate update to the table logic and is deferred; none is claimed
+correct. A distinct executable as a display name remains explicitly untested.
+
+The same run measured the ordinary self-signal reset query retaining the
+old test handler, and the owned symlink stat returning the observed run-time
+access timestamp in place of its preset time. The exact classes preserve
+raw receipts and compare against an independent ELF symbol or independently
+observed case start/end plus preset stat. Any other class or a newly
+correct value fails. Six ordinary memory/file cases had never run in a
+matrix shard (84 missing values); they were assigned to existing syscalls
+or threads shards and the spec/matrix category sets are checked in quick
+CI. Their first translated measurements and the completed CI 52455682675
+were all correct, with no unexpected or missing values in the combined
+program suite. The warmed rewrite observation supports its named rewrite
+feature, but standalone cache-maintenance coverage remains pending. No
+full-catalog success is inferred from this revision.
+
+
+## Main source changes after #1018 (previous run counts are historical)
 
 The three modes now check the native results for packet-mode pipes, OFD
 locks, four invalid file and epoll pointers, saved signal state, synchronous
 SIGILL and alternate stack aliasing. These 16 observations per mode retain
 their original criteria. The ten epoll_pwait discrepancies per mode are fixed
-too, so the active list is empty. The batch counts above describe historical runs.
+too, so main resets its earlier active list. The batch counts above describe historical runs, before the current source tree was measured.
 
 The interpret-only negative control copies the real syscall transcripts
 and checker into separate directories. Only that copy receives four
 historical exceptions. It must reject a now-correct result, a changed
 errno, a fault at another address and an exit without signal evidence.
+
+## Source-tree integration (main 8e8d19db)
+
+The product sources now live under `src/binary_translation/` and
+`src/native_bridge_support/`; the source component list is
+`component-files.txt`. Prior program numbers in this document and in the
+PR are observations from their exact earlier CI heads, not current
+measurements on the new source tree. Main's earlier known-error list was
+reset for the merged fixes; this branch preserves only its nine additional
+ordinary B observations and its separate 12 measured display-name
+registrations. The ordinary one-shot signal flag is now explicitly
+referenced by the new source; the result needs fresh independent measured
+confirmation. The retained metadata and display-name observations also
+require fresh evidence. No registration is retired by a source assumption.
+The explicit label negative controls and main's independent historical-copy
+negative control both remain. CI and all product changes are inherited from
+main; full CI remains a maintainer decision after main's first full run.
