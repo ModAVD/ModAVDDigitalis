@@ -44,6 +44,8 @@ runs:
     - name: Fetch the AOSP libraries and sources
       shell: bash
       env:
+        # The server sends almost nothing while it prepares a large repository.
+        GIT_HTTP_LOW_SPEED_TIME: '600'
         ANDROID_BRANCH: ${{ steps.pins.outputs.android }}
         TRANSLATOR: ${{ steps.pins.outputs.translator }}
       run: |
