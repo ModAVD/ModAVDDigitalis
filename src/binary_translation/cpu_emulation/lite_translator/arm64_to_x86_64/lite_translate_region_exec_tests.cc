@@ -8399,9 +8399,9 @@ TEST_F(Arm64LiteTranslateRegionTest, PrePostIndexMatchesInterpreter) {
     if (is_store) {
       opc = 0;  // STR
     } else {
-      // LDR (01), or for byte/half/word a signed load (10=S64, 11=S32).
+      // LDR (01), or a signed load: 10=S64 for byte/half/word, 11=S32 only for byte/half.
       uint32_t pick = next() % 4;
-      opc = (size == 3) ? 1 : (pick == 0 ? 2 : (pick == 1 ? 3 : 1));
+      opc = (size == 3 || pick >= 2) ? 1 : (pick == 1 && size < 2 ? 3 : 2);
     }
     uint32_t enc = LsImmIdx(size, opc, idx, rt, rn, imm9);
     bool writeback = (idx != 0);
