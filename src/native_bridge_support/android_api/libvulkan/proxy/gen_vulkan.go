@@ -3363,6 +3363,12 @@ func printGuestStructVerification(w io.Writer, sorted_type_names []string, types
 
 func printConvertOptionalStructures(w io.Writer, sorted_type_names []string, types map[string]cpp_types.Type, conversion map[string]*NeededConvertor, host_arch, guest_arch cpp_types.Arch) (err error) {
 	var compatible_structs []string
+	// The loader puts these two into the chain for the layers. vk.xml only has their numbers. They hold function
+	// pointers, so do not treat them like the other structures which we do not know.
+	incompatible_structs := []string{
+		"BERBERIS_VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO",
+		"BERBERIS_VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO",
+	}
 	var convert_guest_in_structure []string
 	var convert_host_in_structure []string
 	var convert_guest_out_structure []string
@@ -3378,6 +3384,8 @@ func printConvertOptionalStructures(w io.Writer, sorted_type_names []string, typ
 		optional_value := typе.(vulkan_xml.ExtendedStructInfo).OptionalValue()
 		if cpp_types.IsInputCompatible(typе, host_arch, guest_arch) {
 			compatible_structs = append(compatible_structs, "BERBERIS_"+optional_value)
+		} else {
+			incompatible_structs = append(incompatible_structs, "BERBERIS_"+optional_value)
 		}
 		if conversion[name].need_base_convertor {
 			convert_guest_out_structure = append(convert_guest_out_structure, fmt.Sprintf(`      case %[1]s: {
@@ -3453,15 +3461,25 @@ func printConvertOptionalStructures(w io.Writer, sorted_type_names []string, typ
 		}
 	}
 
+	// An application may put structures of newer extensions into the chain and the driver must get to see them. With
+	// two LP64 ABIs they look the same for the guest and the host, so only the structures which are known to hold
+	// function pointers need a conversion. With other ABIs we can only pass on the structures which we know.
+	//
+	// Note: a structure which we do not know can't be copied, because we don't know its size. If something behind it in
+	// the chain needs a conversion then it is still left out. Only instance and device creation may have such chains.
+	var compatibility_cases string
+	if isLP64(host_arch) && isLP64(guest_arch) {
+		compatibility_cases = "      case " + strings.Join(incompatible_structs, ":\n      case ") + ":\n        return false;\n      default:\n        continue;"
+	} else {
+		compatibility_cases = "      case " + strings.Join(compatible_structs, ":\n      case ") + ":\n        continue;\n      default:\n        return false;"
+	}
+
 	_, err = fmt.Fprintf(w,
 		`
 bool AreAllOptionalStructuresCompatible(GuestType<const void*> head) {
   for (auto ptr = StaticCast<GuestType<const VkBaseInStructure*>>(head); ToGuestAddr(ptr) != kNullGuestAddr; ptr = ToHostAddr<GuestType<VkBaseInStructure>>(ToGuestAddr(ptr))->pNext) {
     switch (VkStructureType(ToHostAddr<GuestType<const VkBaseInStructure>>(ToGuestAddr(ptr))->sType)) {
-      case %[1]s:
-        continue;
-      default:
-        return false;
+%[1]s
     }
   }
   return true;
@@ -3470,10 +3488,7 @@ bool AreAllOptionalStructuresCompatible(GuestType<const void*> head) {
 bool AreAllOptionalStructuresCompatible(GuestType<void*> head) {
   for (auto ptr = StaticCast<GuestType<VkBaseOutStructure*>>(head); ToGuestAddr(ptr) != kNullGuestAddr; ptr = ToHostAddr<GuestType<VkBaseOutStructure>>(ToGuestAddr(ptr))->pNext) {
     switch (VkStructureType(ToHostAddr<GuestType<VkBaseOutStructure>>(ToGuestAddr(ptr))->sType)) {
-      case %[1]s:
-        continue;
-      default:
-        return false;
+%[1]s
     }
   }
   return true;
@@ -3482,10 +3497,7 @@ bool AreAllOptionalStructuresCompatible(GuestType<void*> head) {
 bool AreAllOptionalStructuresCompatible(const void* head) {
   for (auto* ptr = static_cast<const VkBaseInStructure*>(head); ptr != nullptr; ptr = ptr->pNext) {
     switch (ptr->sType) {
-      case %[1]s:
-        continue;
-      default:
-        return false;
+%[1]s
     }
   }
   return true;
@@ -3494,10 +3506,7 @@ bool AreAllOptionalStructuresCompatible(const void* head) {
 bool AreAllOptionalStructuresCompatible(void* head) {
   for (auto* ptr = static_cast<VkBaseOutStructure*>(head); ptr != nullptr; ptr = ptr->pNext) {
     switch (ptr->sType) {
-      case %[1]s:
-        continue;
-      default:
-        return false;
+%[1]s
     }
   }
   return true;
@@ -3560,7 +3569,7 @@ GuestType<void*> ConvertOptionalStructures(void* head, std::unique_ptr<GuestHold
 }
 
 `,
-		strings.Join(compatible_structs, ":\n      case "),
+		compatibility_cases,
 		strings.Join(convert_guest_in_structure, ""),
 		strings.Join(convert_guest_out_structure, ""),
 		strings.Join(convert_host_in_structure, ""),
@@ -3893,6 +3902,10 @@ func isInputCompatible(typе cpp_types.Type, host_arch, guest_arch cpp_types.Arc
 		return false
 	}
 	return cpp_types.IsInputCompatible(typе, host_arch, guest_arch)
+}
+
+func isLP64(arch cpp_types.Arch) bool {
+	return cpp_types.PointerType(cpp_types.VoidType).Bits(arch) == 64
 }
 
 func isExtensibleType(typе cpp_types.Type) bool {
