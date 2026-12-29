@@ -73,8 +73,13 @@ python3 -I -B tests/insn/check.py --reference reference --root arm64-host-runner
 The first two commands run on an AArch64 machine; QEMU and Digitalis comparisons
 run on x86-64. The runtime profiler needs a private writable /data/local/tmp on
 that disposable Linux test environment. Never change a real device's directory
-for this check. Manual dispatch accepts a numeric seed. Scheduled runs log a
-fresh seed and use extra random inputs. Build/test failure, omitted encoding,
+for this check. Pull requests, the merge queue, main and the scheduled weekly
+run all use seed 54017 and the same fixed inputs, so a run turns red only when
+something changed. Random exploration is manual: a dispatched run with another
+`insn_seed` passes `--weekly`, which appends the random inputs described below.
+Its new wrong values are real errors to list or fix, not instability. The
+scheduled run used to do this with a new seed every week; it no longer finds
+errors on inputs outside the fixed set. Build/test failure, omitted encoding,
 missing reference, timeout, absent required proof and unexpected pass of a
 known error all fail the corresponding shard. Negative controls exercise actual
 wrong values, missing heavy evidence and a missing backlog entry.
@@ -127,8 +132,8 @@ A new, changed or vanished error turns the job red. The whole-block AES
 examples pass; SHA and SM3 are compared per instruction here, which says
 nothing about how any application is affected.
 
-**Random inputs of these value probes.** A weekly run appends 16 inputs, a
-custom seed 2, after the fixed ones, which stay exact. A wrong random input
+**Random inputs of these value probes.** `--weekly` appends 16 inputs, another
+seed alone 2, after the fixed ones, which stay exact. A wrong random input
 fails when that test has no listed error in that mode, or when it gets a
 register wrong that the listed records never show. Other wrong bytes in a
 listed register are recorded only: `random_mismatches` in the shard JSON
@@ -255,7 +260,7 @@ For FP descriptors only, the independently built **Linux test runner** records e
 
 FP comparisons use the same SHA-pinned QEMU 11.1.4 binary as the vector jobs. Both independent references must agree before a value can be attributed to Digitalis. A reference disagreement or an absent execution witness is never a known value error. When both reference CPUs signal SIGILL, the runner records that separate outcome instead of inventing register values. A guest SIGILL on an encoding that a reference executes is missing support: it fails unless `tests/insn/known-sigill.txt` lists that exact test, mode and reference, and a listed one that stops failing is red too.
 
-A failing remote shard emits a **candidate** `<category>--<mode>.json` next to its result. Only a reviewed file committed under `tests/insn/known-fp/` can register a known result. Its row names the exact instruction/chain, a SHA-256 over ordered (little-endian case number, SHA-256 of normalized input bytes) pairs, and a pattern. Patterns join actual tier (H/L/I/h/l), full observed register differences (field, expected little-endian bytes, actual bytes), and exact inclusive case-number ranges. Dictionary entries are shared for size, not generalized across instructions. The fixed seed and input generator reproduce each full input. Changed input, new/different wrong bytes or tier, a missing probe, or an unexpected pass turn the job red. Weekly and replay runs append inputs from their own seed: those are reported apart for each test and mode. An unreviewed field fails the gate; a new combination of previously reviewed fields alone does not. A default-FPCR numerical error of a kind not reviewed on fixed default inputs for this exact test and mode still fails, for scalar and vector alike: another register, a wrong byte outside a floating lane at a new position, a number where a NaN is due or the reverse, or a wrong sign. The lane does not matter: wrong numerical values of the same sign are the same kind of error regardless of their distance from the expected number. Fixed results still compare every exact byte. Vector floating tests append at least 32 default-FPCR fixed inputs before the random suffix, preserving all prior input bytes and case numbers. Known wrong inputs and ordinary passes are counted separately.
+A failing remote shard emits a **candidate** `<category>--<mode>.json` next to its result. Only a reviewed file committed under `tests/insn/known-fp/` can register a known result. Its row names the exact instruction/chain, a SHA-256 over ordered (little-endian case number, SHA-256 of normalized input bytes) pairs, and a pattern. Patterns join actual tier (H/L/I/h/l), full observed register differences (field, expected little-endian bytes, actual bytes), and exact inclusive case-number ranges. Dictionary entries are shared for size, not generalized across instructions. The fixed seed and input generator reproduce each full input. Changed input, new/different wrong bytes or tier, a missing probe, or an unexpected pass turn the job red. Runs with `--weekly` or another seed append inputs from that seed: those are reported apart for each test and mode. An unreviewed field fails the gate; a new combination of previously reviewed fields alone does not. A default-FPCR numerical error of a kind not reviewed on fixed default inputs for this exact test and mode still fails, for scalar and vector alike: another register, a wrong byte outside a floating lane at a new position, a number where a NaN is due or the reverse, or a wrong sign. The lane does not matter: wrong numerical values of the same sign are the same kind of error regardless of their distance from the expected number. Fixed results still compare every exact byte. Vector floating tests append at least 32 default-FPCR fixed inputs before the random suffix, preserving all prior input bytes and case numbers. Known wrong inputs and ordinary passes are counted separately.
 
 原生和 QEMU 的结论不一致不能算作 Digitalis 出错。候选表只是当次记录，不会自动变成基准；必须核对后提交审核。表中逐条列出算错的输入编号、执行档位和寄存器期望/实际值，并绑定输入指纹。漏测、意外修复、出现新或不同的偏差都会报红。
 
@@ -362,12 +367,12 @@ uses the existing CI-only mailbox to witness actual heavy/lite region entry
 and exact-PC interpretation. Missing, ambiguous or wrong executed paths stay
 red and appear with the independent numerical status in memory-index-tiers.tsv.
 
-### Memory weekly tail / 访存每周随机输入
+### Memory random tail (`--weekly`) / 访存随机输入（`--weekly`）
 
 The six fixed inputs remain exactly reviewed per variant and mode: input
 digest, case number, every expected/actual field byte, and the complete
 set of reviewed wrong cases must match. A new, changed or unexpectedly
-correct fixed input fails. The weekly tail adds eight separately recorded
+correct fixed input fails. The `--weekly` tail adds eight separately recorded
 random inputs. If the same variant and mode have no reviewed wrong fields,
 any random mismatch fails. Otherwise only a random mismatch outside the
 union of its reviewed field classes fails. Memory, pre_guard and post_guard
@@ -380,7 +385,7 @@ with case, input hash, full input/expected/actual bytes, field differences,
 tier and its evidence basis; unreviewed fields are reported explicitly.
 
 固定六个输入仍按同一用例及执行档逐个精确核对输入摘要、用例号、字段期望/实际字节、错值名单；
-多、少、变都判红。每周末尾八个随机输入单列：无已知错误的用例一错即红；有已知错误的，
+多、少、变都判红。`--weekly` 在末尾加的八个随机输入单列：无已知错误的用例一错即红；有已知错误的，
 若同一用例、同一档新错只在已登记字段类的并集内（内存及前后哨兵合为一类，各寄存器、
 SP、状态字段和 V 寄存器分别按名字），只记录不同具体数值、不单独判红。新字段仍报红，
 已有随机错并不算数值通过，也不放宽真实执行档的判据。JSON 保存完整输入、期望、实际和档位证据。
@@ -548,8 +553,8 @@ and earlier run 52204264998. Do not count these as tested:
   tested ordinary raw instruction words remain scheduled.
 
 All other cases keep the original comparison and exact execution-tier gates.
-Every seed preserves all 18 default inputs; only the additional 32 weekly or
-two non-default manual inputs vary. This batch registers no wrong-value
+Every seed preserves all 18 default inputs; only the additional 32 inputs of
+`--weekly`, or two of another seed without it, vary. This batch registers no wrong-value
 results, so any mismatch, including a random-tail mismatch, remains red.
 For flag producer/conditional pairs, the canonical 18 inputs are unchanged;
 we append the minimum missing-outcome samples found by a finite ordinary

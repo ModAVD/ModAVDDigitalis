@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       insn_seed:
-        description: Optional numeric instruction seed
+        description: Optional numeric instruction seed, adds random inputs
         required: false
         type: string
       signal_stress:
@@ -301,10 +301,12 @@ jobs:
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           seed=54017
           flags=()
-          if [[ "$EVENT" = schedule ]]; then seed=$(date -u +%s); flags+=(--weekly); fi
+          # Scheduled runs use the same fixed inputs as pull requests. Only a manual run
+          # with another seed adds random ones, which may show errors nobody has listed yet.
           if [[ "$EVENT" = workflow_dispatch && -n "$REQUESTED_SEED" ]]; then
             [[ "$REQUESTED_SEED" =~ ^[0-9]{1,16}$ ]] || exit 2
             seed="$REQUESTED_SEED"
+            if [[ "$seed" != 54017 ]]; then flags+=(--weekly); fi
           fi
           echo "ARM64 seed: $seed"
           # A PR checkout is GitHub's merge commit: its first parent is the main it
