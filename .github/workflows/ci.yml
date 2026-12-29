@@ -415,11 +415,16 @@ jobs:
           (cd "$RUNNER_TEMP/arm-oracle" && sha256sum --strict -c SHA256SUMS)
           "$RUNNER_TEMP/arm-oracle/qemu-aarch64" --version
           echo "$RUNNER_TEMP/arm-oracle" >> "$GITHUB_PATH"
-      - name: Cross-check once for all translation modes
-        timeout-minutes: 52
+      - name: Install the distribution's QEMU for the categories without a pinned one
+        if: ${{ !(startsWith(matrix.category, 'sys-') || startsWith(matrix.category, 'mem-') || startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-') || startsWith(matrix.category, 'branch-')) }}
         run: |
           bash .github/retry-download.sh sudo apt-get update -qq
           bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends qemu-user
+      - name: Cross-check once for all translation modes
+        timeout-minutes: 52
+        run: |
+          command -v qemu-aarch64
+          qemu-aarch64 --version
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           tar xzf artifacts/reference.tar.gz
           python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
