@@ -651,6 +651,13 @@ registered known error, so a wrong value fails its job.
   OpenSL ES and OpenMAX AL. The C9 JNI group has the 33 functions that take a
   `JNIEnv` or an `ARect`.
 
+The two extended camera availability registrations also check two fields that
+the thunk leaves on its stack. The product's own conversion fills a structure
+whose bytes are known beforehand, and the test copies the two fields as memory:
+each must be empty or the wrapper of the guest's callback. It never calls them.
+For `ACameraManager_openSharedCamera` the run only records what the host gets in
+`onClientSharedAccessPriorityChanged`; see `fields` in `d12-results.json`.
+
 `d12-known-wrong.json` holds the known errors of these cases, in the form of the
 C10 file `mock/c10-known-wrong.json`. It starts empty. Add an entry only from a
 CI run: the key, the receipt that the failed job prints, the reason and the link

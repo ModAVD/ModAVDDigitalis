@@ -26,10 +26,13 @@ import d12_audio
 import d12_heap
 import d12_thermal
 import d12_shared_camera
+import d12_extended_camera
 import d12_known
-D12_CALLBACKS = D12_PLAIN | d12_camera.KEYS | d12_thermal.KEYS | d12_shared_camera.KEYS
+D12_CALLBACKS = (D12_PLAIN | d12_camera.KEYS | d12_thermal.KEYS | d12_shared_camera.KEYS
+                 | d12_extended_camera.KEYS)
 D12_KEYS = D12_CALLBACKS | set(d12_audio.ALL) | set(d12_heap.CASES)
-D12_SOURCES = [d12_camera.SRC,d12_thermal.SRC,d12_shared_camera.SRC,d12_heap.SRC,*d12_audio.SOURCES]
+D12_SOURCES = [d12_camera.SRC,d12_thermal.SRC,d12_shared_camera.SRC,d12_extended_camera.SRC,
+               d12_heap.SRC,*d12_audio.SOURCES]
 
 WORDS = 65
 # Per callback: argument carrying the owned record, and actual outer user-data
@@ -520,6 +523,7 @@ def prepare(top, out):
     files[SPECIAL_FILES[2]] = aggregate_source(api, overrides)
     files[d12_camera.SRC] = d12_camera.source(api, overrides)
     files[d12_shared_camera.SRC] = d12_shared_camera.source(api,bt)
+    files[d12_extended_camera.SRC] = d12_extended_camera.source(api, overrides)
     files[d12_thermal.SRC] = d12_thermal.source(api,top)
     files[d12_heap.SRC] = d12_heap.source(api)
     files.update(d12_audio.sources(api))
@@ -653,6 +657,10 @@ def run(root, manifest, out):
             log.write_text(proc.stdout)
             if key in D12_KEYS:
                 row = d12_rows[key] = {"exit": proc.returncode}
+                if key == d12_camera.SHARED_KEY and proc.returncode == 0:
+                    row["fields"] = {d12_camera.SHARED_FIELD: d12_camera.shared_field(proc.stdout)}
+                    print(f"{key}: observed only, {d12_camera.SHARED_FIELD} reached the host "
+                          f"{row['fields'][d12_camera.SHARED_FIELD]}")
                 status, receipt = d12_result(proc.stdout, key, proc.returncode)
                 statuses[key] = d12_known.verdict(key, status, receipt, known)
                 row.update(status=status, receipt=receipt, verdict=statuses[key])

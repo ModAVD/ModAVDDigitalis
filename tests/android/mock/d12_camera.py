@@ -19,6 +19,11 @@ NAMES.update({"ACameraDevice_createCaptureSession": STATE,
               "ACameraDevice_createCaptureSessionWithSessionParameters": STATE,
               "ACameraManager_openCamera": DEVICE, "ACameraManager_openSharedCamera": DEVICE})
 KEYS = {"forward:libcamera2ndk:" + n for n in NAMES}
+# The one public field that the translator's device conversion never fills. It
+# exists for shared camera clients only. What reaches the host is recorded, not
+# judged: the exact values of openSharedCamera do not include it.
+SHARED_FIELD = "onClientSharedAccessPriorityChanged"
+SHARED_KEY = "forward:libcamera2ndk:ACameraManager_openSharedCamera"
 SRC = "digitalis_ci_d12_camera.cc"
 
 
@@ -58,6 +63,18 @@ def layout(abi, name):
     return result
 
 
+def shared_field(raw):
+    """What the fake host got in the field that only shared clients use."""
+    name = SHARED_KEY.rsplit(":", 1)[1]
+    seen = [line.split("\t")[1:] for line in raw.splitlines() if line.startswith("D12_FIELD\t")]
+    states = [row[3] for row in seen if len(row) == 4 and row[:2] == [name, SHARED_FIELD]]
+    if len(seen) != 2 or [row[2] for row in seen if len(row) == 4] != ["0", "1"] or len(states) != 2:
+        raise ValueError(f"Missing observation of {SHARED_FIELD}")
+    if len(set(states)) != 1 or states[0] not in {"empty", "wrapped"}:
+        raise ValueError(f"{SHARED_FIELD} reached the host with an unknown value: {states}")
+    return states[0]
+
+
 def source(api, overrides):
     lib = "libcamera2ndk"
     root = api / lib / "proxy"
@@ -69,6 +86,7 @@ def source(api, overrides):
            "struct ACameraDevice; struct ACameraManager; struct ACaptureSessionOutputContainer;",
            "CallbackWords camera_exp, camera_got; unsigned stage, null_calls;"]
     groups = {}
+    shared_args = None
     for group in sorted(set(NAMES.values())):
         groups[group] = layout(abi, group)
         out.append(f"struct {group} {{ void* context;")
@@ -76,10 +94,7 @@ def source(api, overrides):
             out.append(f"  void (*{field})({', '.join(args)}) = nullptr;")
         out.append("};")
         if group==DEVICE:
-            # This candidate claims only the two ordinary public notification slots.
-            # The optional shared-client priority notification is not one
-            # of the ordinary state events exercised by these fixtures.
-            groups[group]={k:v for k,v in groups[group].items() if k in ('onDisconnected','onError')}
+            shared_args = groups[group].pop(SHARED_FIELD)
         helper = one(rf"^{group}\*\s+ToHost{group}\([^{{}}]*\)\s*\{{.*?^\}}",
                      text, "actual " + group + " helper")
         out.append(helper)
@@ -128,6 +143,14 @@ def source(api, overrides):
                 f"  if (stage == 2) {{ EXPECT_EQ({cb},nullptr); ++null_calls; return 73; }}",
                 f"  if (!{cb} || {cb}->context != cb_records[0]) {{ ADD_FAILURE(); return 0; }}"]
         out.extend("  "+line for line in host_checks)
+        shared = name == "ACameraManager_openSharedCamera"
+        if shared:
+            # Only a pointer comparison. An unexpected address is never called.
+            out += [f"  if (stage == 1) {{ EXPECT_EQ({cb}->{SHARED_FIELD},nullptr); }} else {{",
+                    f"    auto wrapped = WrapGuestFunction(GuestType(raw_{name}.{SHARED_FIELD}), \"d12-{SHARED_FIELD}\");",
+                    f"    const char* seen = !{cb}->{SHARED_FIELD} ? \"empty\" : {cb}->{SHARED_FIELD} == wrapped ? \"wrapped\" : \"other\";",
+                    f"    std::printf(\"D12_FIELD\\t{name}\\t{SHARED_FIELD}\\t%d\\t%s\\n\", cb_vector, seen);",
+                    "  }"]
         for j,(f,args) in enumerate(fields.items()):
             num = 0x3200 + k*16 + j
             out += [f"  if (stage == 1) {{ EXPECT_EQ({cb}->{f},nullptr); }} else {{",
@@ -149,6 +172,9 @@ def source(api, overrides):
         for j,(f,args) in enumerate(fields.items()):
             num = 0x3200+k*16+j
             out.append(f"    guest.{f}=reinterpret_cast<decltype(guest.{f})>(MakeOrdinaryRecorder<0,void,{', '.join(args)}>({num}));")
+        if shared:
+            out.append(f"    guest.{SHARED_FIELD}=reinterpret_cast<decltype(guest.{SHARED_FIELD})>("
+                       f"MakeOrdinaryRecorder<0,void,{', '.join(shared_args)}>({0x3200+k*16+15}));")
         out += [f"    raw_{name}=guest;", f"    const auto binding={binding};",
                 *("    "+s for s in setup),
                 "    auto call=[&](auto* ptr) { ThreadState state{};"]

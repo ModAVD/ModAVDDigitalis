@@ -1222,7 +1222,8 @@ class CoveragePolicy(unittest.TestCase):
         from remaining_forwarding import (
             attempt_cases, cases, D12_CALLBACKS, NORMAL, normal_rows, normal_source,
             extra_tables, array, cpp_text, TABLE)
-        import d12_audio, d12_camera, d12_shared_camera, d12_thermal, d12_heap, d12_env
+        import d12_audio, d12_camera, d12_shared_camera, d12_thermal, d12_heap, d12_env, d12_extended_camera
+        from c9_receipts import validate_cpp_sources
         from remaining_forwarding import verify_type
         types={"a":{"kind":"int","size":8,"signed":False},
                "p":{"kind":"pointer","size":64,"pointee_type":"a"},
@@ -1242,13 +1243,14 @@ class CoveragePolicy(unittest.TestCase):
         bt,api = root/"binary_translation",root/"native_bridge_support/android_api"
         _,overrides=extra_tables(bt)
         self.assertEqual(len(cases()),28)
-        self.assertEqual(len(D12_CALLBACKS),77)
+        self.assertEqual(len(D12_CALLBACKS),79)
         self.assertEqual(len(d12_audio.ALL),36)
         self.assertEqual(len(d12_heap.CASES),3)
-        self.assertEqual(len(attempt_cases()),144)
+        self.assertEqual(len(attempt_cases()),146)
         self.assertTrue(set(cases()).isdisjoint(D12_CALLBACKS | set(d12_audio.ALL) | set(d12_heap.CASES)))
         generated=[d12_camera.source(api,overrides), d12_shared_camera.source(api,bt),
-                   d12_thermal.fixture(api,[0xd65f03c0]), d12_heap.source(api)]
+                   d12_thermal.fixture(api,[0xd65f03c0]), d12_heap.source(api),
+                   d12_extended_camera.source(api,overrides)]
         # The singleton word checks only translation-unit construction. The host
         # component job compiles and executes the real record-only thermal callback.
         audio_sources=d12_audio.sources(api)
@@ -1266,12 +1268,30 @@ class CoveragePolicy(unittest.TestCase):
             table=array(cpp_text(api/lib/TABLE),"KnownTrampoline","kKnownTrampolines")
             abi=json.loads((api/lib/"proxy/api_arm64.json").read_text())
             generated.append(normal_source(normal_rows(table,abi,lib,overrides),lib))
+        self.assertEqual(validate_cpp_sources({str(i):text for i,text in enumerate(generated)}),len(generated))
         actual="\n".join(generated)
         for key in D12_CALLBACKS | set(d12_audio.ALL) | set(d12_heap.CASES):
             self.assertIn('"'+key+'"',actual,key)
         self.assertIn("DIGITALIS_D12_DROP_EVENT", actual)
         self.assertIn("DIGITALIS_D12_BAD_DURATION", actual)
-        self.assertNotIn("TEST_F(DISABLED_DigitalisOrdinaryCallback, ACameraManager_registerExtendedAvailabilityCallback)",actual)
+        # The two physical camera fields are compared as memory and never called.
+        for name in d12_extended_camera.NAMES:
+            self.assertIn(f"TEST_F(DISABLED_DigitalisOrdinaryCallback, {name})",generated[4])
+            self.assertIn(f"binding.func(AsHostCode(DoThunk_{name}), &state);",generated[4])
+        self.assertEqual(generated[4].count("std::memset(&host, v ? 0xa5 : 0x5a, sizeof(host));"),2)
+        self.assertNotIn("@",generated[4])
+        self.assertIsNone(re.search(r"(?:cb|host)(?:->|\.)onPhysicalCamera",
+                                    "\n".join(line for line in generated[4].splitlines() if "offsetof" not in line)))
+        self.assertIn("guest.onClientSharedAccessPriorityChanged=",generated[0])
+        self.assertEqual(generated[0].count("D12_FIELD"),1)
+        field="D12_FIELD\tACameraManager_openSharedCamera\tonClientSharedAccessPriorityChanged\t{}\t{}\n"
+        self.assertEqual(d12_camera.shared_field(field.format(0,"empty")+field.format(1,"empty")),"empty")
+        self.assertEqual(d12_camera.shared_field(field.format(0,"wrapped")+field.format(1,"wrapped")),"wrapped")
+        for text in ("",field.format(0,"empty"),field.format(0,"empty")*2,
+                     field.format(0,"empty")+field.format(1,"wrapped"),
+                     field.format(0,"other")+field.format(1,"other")):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                d12_camera.shared_field(text)
         # The guest closes Java's descriptor with a real system call, and then one of its own.
         descriptor=(Path(__file__).parent/"app/d12_env.cc").read_text()
         self.assertIn("syscall(SYS_close, fd) != 0",descriptor)
