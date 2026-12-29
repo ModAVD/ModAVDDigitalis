@@ -235,3 +235,101 @@ with tempfile.TemporaryDirectory() as tmp:
     try: reg.confirm_transition("fp",[base,fresh],1)
     except ValueError as exc: assert "fingerprint" in str(exc)
     else: raise AssertionError("archived pre-existing inputs changed undetected")
+
+# The additional FCVT narrowing inputs appear after the #41 fixed prefix
+# and before any random tail; both signs are present under each rounding.
+for enc,bits,magnitude in (("1e624020",64,0x3ff0000000000001),
+                           ("1e63c020",64,0x3ff0000020000000),
+                           ("1e23c020",32,0x3f800001)):
+    probe={"key":enc,"word":enc}
+    fixed=fp.seeds(probe,54017,0x600000,False,{},oracle.LAYOUT)
+    boundary=probe["narrow_fixed_start"]
+    assert probe["added_fixed_start"]<=boundary==len(fixed)-8
+    new=fixed[boundary:]
+    assert {(val(b,"FPCR"),val(b,"V1",bits//8)) for b in new}=={
+        (r<<22,magnitude|sign) for r in range(4) for sign in (0,1<<(bits-1))}
+    operands=fp.source_operands(probe,new[-1],oracle.LAYOUT)
+    assert operands==[{"register":"V1","lane":0,"bits":bits,
+                       "value":f"0x{magnitude|(1<<(bits-1)):0{bits//4}x}"}]
+    replay=fp.seeds(probe,7,0x600000,True,{},oracle.LAYOUT)
+    assert replay[:-fp.tail_inputs(7,True)]==fixed and probe["narrow_fixed_start"]==boundary
+
+# The exact input's EOR operand turns both captured V24 lanes into non-NaNs.
+# Classification and its sign/quiet-bit features must use pre-consumer V24.
+overwritten={"key":"probe-consumer","word":"1e224838","asm":"fmax s24,s1,s2",
+             "chain":["eor v24.16b,v24.16b,v25.16b"]}
+xor_input=0x7f800000
+blob=record("V25",xor_input)
+expect=record("V25",xor_input); actual=record("V25",xor_input)
+write(expect,"V24",0x7f800001^xor_input)
+write(actual,"V24",0xffc00001^xor_input)
+recovered=severity.classify(fp,overwritten,blob,expect,actual,oracle.LAYOUT)
+assert recovered["kind"]=="nan" and recovered["derived_overwrite"]
+assert recovered["nan_sign"] and recovered["nan_quiet"]
+write(actual,"V25",xor_input^1)
+assert severity.classify(fp,overwritten,blob,expect,actual,oracle.LAYOUT)["kind"]=="value"
+# The vector path shares the exact same typed NaN-lane flag extraction.
+vp={"key":"probe","word":"0e22f438","form":"fmax","asm":"fmax v24.2s,v1.2s,v2.2s"}
+classification=severity.classify(vector,vp,record("FPCR",0),
+    record("V24",0x7f800001),record("V24",0xffc00001),oracle.LAYOUT)
+assert classification["kind"]=="nan" and classification["nan_sign"] and classification["nan_quiet"]
+
+# Go through the same full value gate as real translated output, including
+# mismatch(), exact fingerprint/bytes/tier registry, and random-tail features.
+# Both fixed cases start with genuine but previously reviewed wrong numbers.
+with tempfile.TemporaryDirectory() as tmp:
+    folder=Path(tmp); mode="interpret-only"
+    probe={"key":"1ee22820","word":"1ee22820","asm":"fadd h0,h1,h2"}
+    blobs=[record("V1",i+0x3c00) for i in range(3)]
+    expected=b"".join(record("V0",0xbc00) for _ in blobs)
+    def judge(values,registry):
+        actual=b"".join(record("V0",v) for v in values)
+        row={"executed_paths":"III","status":"failed"}
+        check.fp_value_result(expected,actual,blobs,probe,mode,54017,{},None,1,
+                              row,fp,registry,"native+qemu")
+        return row
+    fresh=lambda:Registry("fp-arithmetic",mode,folder)
+    builder=fresh()
+    assert judge((0xbbff,0xbbff,0xbc00),builder)["status"]=="failed"
+    builder.write(folder/builder.basename)
+    accepted=judge((0xbbff,0xbbff,0xbc00),fresh())
+    assert accepted["status"]=="known-failure"
+    assert accepted["fp_registry_reference"]=={"cases":"0-1","source":"native+qemu","exact":True}
+    changed=judge((0xbbfe,0xbbff,0xbc00),fresh())
+    assert changed["status"]=="failed" and changed["first_unregistered_mismatch"]["case"]==0
+    partial=judge((0xbc00,0xbbff,0xbc00),fresh())
+    assert partial["status"]=="failed" and partial["missing_reviewed_cases"]==[0]
+    wrong_sign=judge((0xbbff,0xbbff,0x3c00),fresh())
+    assert wrong_sign["status"]=="failed" and wrong_sign["first_unregistered_mismatch"]["case"]==2
+    same_kind=judge((0xbbff,0xbbff,0xbbfe),fresh())
+    assert same_kind["status"]=="known-failure" and same_kind["random_wrong_inputs"]==1
+    assert same_kind["severity"]["details"][-1]["fpcr"]==0
+    assert same_kind["severity"]["details"][-1]["operands"][0]["value"]=="0x3c02"
+print("FCVT narrowing cases, recovered NaN features and production FP gate negative controls passed.")
+
+# The historical #41 and narrowing additions can share a key. Load both
+# archives independently and verify the immediate prior fingerprint of
+# the latest audited input append without weakening the exact registry.
+with tempfile.TemporaryDirectory() as tmp:
+    folder=Path(tmp); mode="two-gear"; key="1e23c020"
+    fixture={"key":key,"mode":mode,"case":0,"input":"00"*32,
+             "diffs":[{"field":"FPSR","expected":"10","actual":"00"}]}
+    samples=[dict(fixture,case=i,input=f"{i:02x}"*32) for i in range(3)]
+    registry=Registry("fp-convert",mode,folder)
+    hashes=[]
+    for count in (1,2,3):
+        registry.observe(key,samples[:count],"H"*count)
+        hashes.append(registry.rows[key][0])
+    registry.write(folder/registry.basename)
+    for name,i in (("transition-41.tsv",1),("transition-fp-narrowing.tsv",2)):
+        (folder/name).write_text(f"fp-convert\t{mode}\t{key}\t{i}\t1\t{hashes[i-1]}\t{hashes[i]}\n")
+    checked=Registry("fp-convert",mode,folder)
+    assert checked.transition[key]==({1},hashes[0],hashes[1])
+    assert checked.narrow_transition[key]==({2},hashes[1],hashes[2])
+    assert checked.observe(key,samples,"HHH")=="known-failure"
+    checked.confirm_transition(key,samples,2,checked.narrow_transition)
+    broken={key:({2},"f"*64,hashes[2])}
+    try: checked.confirm_transition(key,samples,2,broken)
+    except ValueError as exc: assert "fingerprint" in str(exc)
+    else: raise AssertionError("incorrect pre-narrowing fingerprint was accepted")
+print("Independent fixed-input narrowing transition audit passed.")

@@ -558,6 +558,8 @@ jobs:
           name: insn-coverage
           path: |
             coverage.md
+            branch-pending-modes.tsv
+            branch-condition-edges.tsv
             severity-default-fz.jsonl
             guest-sigill-claims.jsonl
             fp-baseline-transition.jsonl

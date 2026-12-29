@@ -498,10 +498,16 @@ Authenticated branches and returns use genuine PACIA/PACIB on one of two
 hard-coded local destinations; keys are never read. Any unchanged source is
 checked bit-for-bit inside that worker before the input address is restored for
 cross-process comparison. The numeric return link produced by BL/BLR is never
-masked. Raw self-branches are observed only when a POSIX timer interrupts that
-fixture at its measured PC; ordinary fall-through has another marker.
-The signal handler reads its own registers from its signal frame, never edits
-it, and returns to its own checkpoint.
+masked. Raw self-branches first run an unscored preparation; a permanently
+taken self-loop still needs a bounded watchdog during preparation. A genuine
+SIGILL at the measured PC returns only to the fixture checkpoint during
+discarded preparation, then the formal pass independently reports the
+original wire fault; warm-up reports a real target fault without a success
+acknowledgement or repeated attempts. Unexpected fault PCs remain errors. Formal
+results require two consecutive timer observations at the exact same measured
+PC, with a normal signal return between them. An intervening other PC resets
+the observation count. The signal handler reads its own registers from its
+signal frame, never edits it. Ordinary fall-through is a distinct marker.
 
 Additional fixed-label programs exercise loop promotion, a second entry inside
 the same guest block, a different valid local return continuation, up to 255
@@ -519,13 +525,31 @@ and earlier run 52204264998. Do not count these as tested:
   during signing setup, before the actual return instruction was reached.
   Neither word has a measured target result.
 - Synthetic multi-block variants 36000041-topology-nested,
-  36000062-topology-fan-in, and d61f0160-topology-indirect-fanout: repeatable
-  missing heavy receipts even after successful lite translation, so remove
-  these variants from the grading set. The separately tested ordinary raw
-  instruction words remain scheduled. A quick reference result alone is not
-  execution-tier evidence.
+  36000062-topology-fan-in, and d61f0160-topology-indirect-fanout: the ordinary
+  interpreter and lite execution checks are scheduled. Only the two-gear
+  mode is explicitly not measured because the prior complete run lacked heavy
+  receipts. The exact deferred mode and reason are in branch-pending-modes.tsv;
+  it cannot count as a value pass or an execution receipt. The independently
+  tested ordinary raw instruction words remain scheduled.
 
 All other cases keep the original comparison and exact execution-tier gates.
 Every seed preserves all 18 default inputs; only the additional 32 weekly or
 two non-default manual inputs vary. This batch registers no wrong-value
 results, so any mismatch, including a random-tail mismatch, remains red.
+For flag producer/conditional pairs, the canonical 18 inputs are unchanged;
+we append the minimum missing-outcome samples found by a finite ordinary
+arithmetic/NZCV edge search. The actual landing marker is checked separately
+for every input. branch-condition-edges.tsv enumerates the observed and missing
+sides in each mode, including AL/NV (always takes) and other sides the
+finite search did not realize; absence is never called coverage.
+
+An unlisted confirmed-error row may only be removed relative to the actual
+Git baseline if its exact raw primary corpus encoding enters the formal
+comparison plan. A synthetic variant or reserved slot is insufficient; the
+usual full matrix receipt checks still apply. The quick protocol checks the
+list deletion gate with synthetic text records, not new guest instructions.
+
+Authentication coverage is limited to positive, legitimately paired local
+calls and the existing result/protocol rejection checks. Actual invalid
+signature behavior is not measured by this follow-up, and the two RETAASPPC
+setup-unsupported rows remain pending.

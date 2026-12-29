@@ -7,6 +7,7 @@ import flagchains
 import branchflows
 import branch_auth
 import branch_zero
+import branch_condition
 
 CATEGORIES=("branch-address", "branch-register", "branch-direct", "branch-cond", "branch-test", "branch-auth", "branch-zero")
 MASK=(1<<64)-1
@@ -91,7 +92,6 @@ def inventory(rows):
 def entries(subset,category):
     for w in sorted(subset): yield w,w,False
     for name,n in branchflows.WORDS.items():
-        if name in branchflows.PENDING_FLOWS:continue
         w=f"{n:08x}"
         if w in subset:yield f"{w}-topology-{name}",w,{"flow":name}
     if category=="branch-cond":
@@ -105,6 +105,15 @@ def entries(subset,category):
 
 
 signal_receipt=True
+
+
+def pending_mode(entry,mode):
+    if mode!="two-gear":return None
+    for name in branchflows.PENDING_HEAVY_FLOWS:
+        word=f"{branchflows.WORDS[name]:08x}"
+        if entry["key"]==f"{word}-topology-{name}" and entry["word"]==word:
+            return "heavy execution receipt missing in run 52250794665 attempt 2"
+    return None
 
 def tail_inputs(seed,weekly):
     return 32 if weekly else 2 if seed!=54017 else 0
@@ -141,7 +150,11 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
         if isinstance(entry.get("chain"),dict) and "flow" in entry["chain"]:
             branchflows.inputs(entry["chain"]["flow"],entry["index"],i,put,symbols,layout)
         ret.append(bytes(buf))
-    return ret
+    return ret[:18]+branch_condition.targeted(entry,ret[:18],layout)+ret[18:]
+
+
+def condition_edges(entry,blobs,raw,layout):
+    return branch_condition.receipt(entry,blobs,raw,layout)
 
 
 class Fixture:
