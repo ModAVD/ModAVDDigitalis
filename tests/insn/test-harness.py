@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fast independent QEMU test of the probe protocol before the expensive component build."""
+import argparse
 import subprocess
 from pathlib import Path
 import tempfile
@@ -8,6 +9,8 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 import check
 import oracle
 import memory
+
+argparse.ArgumentParser(description=__doc__).parse_args()
 
 # A terminal host diagnostic is a failure even if its text names the tested
 # instruction. Only a guest wire receipt with exact target and exit is accepted.

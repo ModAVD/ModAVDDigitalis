@@ -67,6 +67,14 @@ runs:
       if: inputs.android-mocks-only == 'true'
       shell: bash
       run: python3 -I -B tests/android/mock/custom_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-custom-manifest.json"
+    - name: Generate the ordinary dynamic graphics host fixture in the test-only tree
+      if: inputs.android-mocks-only == 'true'
+      shell: bash
+      run: python3 -I -B tests/android/mock/dynamic_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-dynamic-manifest.json"
+    - name: Generate the ordinary remaining callback/aggregate host fixture in the test-only tree
+      if: inputs.android-mocks-only == 'true'
+      shell: bash
+      run: python3 -I -B tests/android/mock/remaining_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-remaining-manifest.json"
     - name: Add the Linux test-runner target to the same Soong invocation
       if: inputs.host-runner == 'true'
       shell: bash
@@ -109,7 +117,10 @@ runs:
         set -euo pipefail
         tools="$RUNNER_TEMP/packaging/scripts"
         python3 -I -B tests/android/mock/host_only_build.py "$tools/build.sh" "$tools/build-android-mocks.sh"
-        bash "$tools/build-android-mocks.sh" "$DIGITALIS_WORK/aosp" "$DIGITALIS_WORK/framework-libs"
+        # Preserve every compiler/linker diagnostic in a hosted log. With
+        # pipefail, a failing build still fails even if tee succeeds.
+        bash "$tools/build-android-mocks.sh" "$DIGITALIS_WORK/aosp" "$DIGITALIS_WORK/framework-libs" \
+          2>&1 | tee "$RUNNER_TEMP/android-forward-build.log"
     - name: Run the host tests
       if: inputs.android-mocks-only != 'true'
       shell: bash

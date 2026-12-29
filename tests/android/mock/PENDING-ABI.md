@@ -74,12 +74,21 @@ actual primary/override rows. Complete hosted receipts are required before
 any coverage credit; the other handwritten, JNI, general callback and
 aggregate paths remain pending.
 
-## Batch 8 normal Vulkan route (CI value gate required)
+## Batch 8 normal Vulkan route (measured)
 
-The previous normal graphics group is measured by #69. Batch 8 registers
-the remaining normal scalar Vulkan void direct signatures and ordinary
-32-bit result direct signatures as separately measured paths, plus
-`glDrawTexsOES` (signed 16-bit arguments). Only the actual registered normal
-typed binding and actual Builder selection are the oracles for the
-fixture. Dynamic proc-address and specialized arrays, other custom
-callbacks, and the pointee's full structure contents remain pending.
+The accepted exact ModAVD/ModAVDDigitalis#71 run
+[52431066407](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52431066407)
+measured all 5,093/5,093 scalar and 9/9 independent custom mock entries:
+83 normal Vulkan void direct and 37 return32, the separate actual Builder
+selection cases and signed-16 `glDrawTexsOES`. The coverage summary measured
+7,331 keys, with 10,365 pending. The separate host build took 17m48s; the
+component job 25m43s; ordinary graphics shared bodies 639/212; actual
+shipping hashes matched the committed list. The integrated third
+revision (5903d3d, [run 52455157812](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52455157812))
+measured 21/21 ordinary dynamic and 28/28 ordinary callback/aggregate
+keys (42 and 56 exact vectors) from that pending set, in addition to
+5,093/5,093 scalar and 9/9 custom. The strengthened fourth-revision
+identity and nonzero-field checks still need exact hosted receipts.
+The registry is 7,380 checked and 10,316 pending of 17,696 required.
+Actual pNext chain conversion and all other pending dynamic/handwritten
+names and real pointee/service semantics remain unmeasured.

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bundle the Linux test runner (never the Android component) and its private DSOs."""
+import argparse
 import hashlib
 from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tarfile
 
 
@@ -50,4 +50,8 @@ def main(top, dest):
 
 
 if __name__ == "__main__":
-    main(*(Path(x).resolve() for x in sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("top", type=Path)
+    parser.add_argument("dest", type=Path)
+    args = parser.parse_args()
+    main(args.top.resolve(), args.dest.resolve())

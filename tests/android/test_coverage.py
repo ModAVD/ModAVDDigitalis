@@ -7,6 +7,7 @@ import contextlib
 import io
 import sys
 import json
+import re
 from pathlib import Path
 import tempfile
 from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts, measurement_error, verify_negative_controls
@@ -350,15 +351,25 @@ class CoveragePolicy(unittest.TestCase):
 
     def test_android_host_build_split_keeps_shipping_and_checks_both_source_trees(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
-        from host_only_build import TARGET_BLOCK, HOST_ONLY, EXPECTED_INVOCATIONS, host_only_source
-        pinned_shape = "preamble\n" + TARGET_BLOCK + "\n" + "\n".join(EXPECTED_INVOCATIONS) + "\nrest\n"
-        self.assertEqual(host_only_source(pinned_shape), pinned_shape.replace(TARGET_BLOCK, HOST_ONLY))
+        from host_only_build import (TARGET_BLOCK, HOST_ONLY, EXPECTED_INVOCATIONS,
+                                     ORIGINAL_COMPILE, HOST_COMPILE, STATUS_EXIT, host_only_source)
+        pinned_shape = ("preamble\n" + TARGET_BLOCK + "\n" +
+                        "\n".join(EXPECTED_INVOCATIONS) + "\nrest\n" + STATUS_EXIT + "\n")
+        changed = host_only_source(pinned_shape)
+        self.assertEqual(changed, pinned_shape.replace(TARGET_BLOCK, HOST_ONLY)
+                         .replace(ORIGINAL_COMPILE, HOST_COMPILE))
+        self.assertEqual(changed.count(HOST_COMPILE), 1)
+        self.assertIn('m -k0 ', HOST_COMPILE)
+        self.assertIn(' || status=$?', HOST_COMPILE)
+        self.assertTrue(changed.endswith('exit "$status"\n'))
         self.assertIn("build_targets=()", HOST_ONLY)
         self.assertIn("berberis_arm64_host_tests", HOST_ONLY)
         self.assertNotIn("berberis_native_bridge_load_error_tests", HOST_ONLY)
         self.assertNotIn("package_bundle.py", HOST_ONLY)
         for changed in (pinned_shape.replace(TARGET_BLOCK, "changed"),
                         pinned_shape.replace(EXPECTED_INVOCATIONS[1], "changed"),
+                        pinned_shape.replace(ORIGINAL_COMPILE, ORIGINAL_COMPILE.replace("|| status=$?", "|| true")),
+                        pinned_shape.replace(STATUS_EXIT, "exit 0"),
                         pinned_shape + TARGET_BLOCK):
             with self.assertRaises(ValueError):
                 host_only_source(changed)
@@ -376,6 +387,16 @@ class CoveragePolicy(unittest.TestCase):
         self.assertIn("if: needs.scripts.outputs.build == 'true'", build)
         self.assertIn("android-mocks-only: 'true'", build)
         self.assertIn("android-forward-fixture", build)
+        diagnostics = build.split("      - name: Keep the complete Android forwarding build failure diagnostics", 1)[1]
+        diagnostics = diagnostics.split("\n      - name:", 1)[0]
+        self.assertIn("if: failure()", diagnostics)
+        self.assertIn("android-forward-build-diagnostics", diagnostics)
+        self.assertIn("android-forward-build.log", diagnostics)
+        host = action.split("    - name: Build only the Android forwarding host test\n", 1)[1]
+        host = host.split("\n    - name:", 1)[0]
+        self.assertIn("if: inputs.android-mocks-only == 'true'", host)
+        self.assertIn("set -euo pipefail", host)
+        self.assertIn('2>&1 | tee "$RUNNER_TEMP/android-forward-build.log"', host)
         self.assertIn(".digitalis-sources.json", build)
         self.assertNotIn("modavd-digitalis", build)
         forward = workflow.split("\n  android-forwarding:\n", 1)[1].split("\n  android-summary:", 1)[0]
@@ -1069,6 +1090,181 @@ class CoveragePolicy(unittest.TestCase):
             self.assertNotIn("// @WINDOW_SOURCE@", prepared)
             with self.assertRaisesRegex(ValueError, "Missing reachable window override"):
                 window_source(api, bt, {"libandroid": {"ANativeWindow_lock"}})
+
+    def test_normal_dynamic_graphics_receipts_are_independent(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from dynamic_forwarding import cases, parse_case, selected, WORDS, ENTRY_WORDS, source_prefix, add_test_sources
+        plan = cases()
+        self.assertEqual(len(plan), 21)
+        self.assertEqual(sum(r["vectors"] for r in plan.values()), 42)
+        done = set(plan)
+        self.assertEqual(measured_counts(done)["dynamic-procedure"], len(done))
+        self.assertEqual(measured_counts(done)["other"], 0)
+        checked = set((Path(__file__).parent / "checked.txt").read_text().splitlines())
+        pending = set((Path(__file__).parent / "not-yet-tested.txt").read_text().splitlines())
+        self.assertTrue(selected() <= checked)
+        self.assertFalse(selected() & pending)
+        for key, spec in plan.items():
+            self.assertEqual(ENTRY_WORDS, 6)
+            # Synthetic receipt: exact enum and all five status bits before
+            # three ordinary result words. A changed kind or missing code
+            # must remain a mismatch, even with an otherwise valid receipt.
+            padding = "0," * (WORDS - 10)
+            first = "9,1,1,4,1,1,1,1,2,3," + padding
+            second = "9,1,1,4,1,1,1,a,b,c," + padding
+            bad = "9,1,1,4,1,1,1,a,b,d," + padding
+            raw = (f"C_DYNAMIC\t{key}\t0\t{first}\t{first}\n"
+                   f"C_DYNAMIC\t{key}\t1\t{second}\t{bad}\n"
+                   f"[       OK ] {spec['suite']}.{spec['test']} (0 ms)\n")
+            expected, actual = parse_case(raw, key)
+            self.assertNotEqual(expected, actual)
+            self.assertEqual(expected[-1][9], 12)
+            self.assertEqual(actual[-1][9], 13)
+            for wrong in ("9,1,1,3,0,1,1,a,b,c," + padding,
+                          "9,1,1,4,1,1,0,a,b,c," + padding):
+                expected, actual = parse_case(raw.replace(bad, wrong), key)
+                self.assertNotEqual(expected, actual)
+            for malformed in (raw.replace(first, "8,1,1,4,1,1,1,1,2,3," + padding),
+                              raw.replace(first, "9,1,1,4,0,1,1,1,2,3," + padding),
+                              raw.replace(second, "4,a,b,c,"),
+                              raw.replace("\t1\t", "\t0\t"),
+                              raw.replace("[       OK ]", "[  FAILED  ]")):
+                with self.assertRaises(ValueError):
+                    parse_case(malformed, key)
+
+        source = ('namespace berberis {\nvoid ordinary() {}\n'
+                  '#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM) && defined(__i386__)\n'
+                  'extern "C" void InitProxyLibrary() {}\n#endif\n}')
+        out = source_prefix(source, "}")
+        self.assertEqual(out, "namespace berberis {\nvoid ordinary() {}\n}\n")
+        with self.assertRaises(ValueError):
+            source_prefix(source.replace("InitProxyLibrary", "Different"), "}")
+        module = ('cc_test_library {\n    name: "libberberis_digitalis_extra_proxy_arm64_unit_tests",\n'
+                  '    header_libs: [\n        "berberis_test_utils_headers",\n    ],\n'
+                  '    srcs: [\n        "digitalis_ci_custom_window_test.cc",\n    ],\n}\n')
+        other = module.replace("libberberis_digitalis_extra_proxy_arm64_unit_tests", "other_module")
+        changed = add_test_sources(other + module + other)
+        self.assertTrue(changed.startswith(other))
+        self.assertTrue(changed.endswith(other))
+        self.assertEqual(changed.count('"digitalis_ci_dynamic_vulkan_test.cc"'), 1)
+        self.assertEqual(changed.count('"digitalis_ci_dynamic_egl_test.cc"'), 1)
+        self.assertEqual(changed.count('"libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"'), 1)
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
+        self.assertIn("artifacts/dynamic-manifest.json results/dynamic", workflow)
+        self.assertIn("mock:builder custom-activity proc remaining-callback aggregate-return; do", workflow)
+        # Both follow-up generators modify the same test-only module; after
+        # integration neither may hide the other's source or selected keys.
+        from remaining_forwarding import selected as remaining_selected, add_test_sources as add_remaining
+        self.assertFalse(selected() & remaining_selected())
+        methods = measured_counts(selected() | remaining_selected())
+        self.assertEqual(methods["dynamic-procedure"], 21)
+        self.assertEqual(methods["ordinary-callback"], 27)
+        self.assertEqual(methods["aggregate-return"], 1)
+        self.assertEqual(methods["other"], 0)
+        integrated = add_remaining(changed)
+        self.assertEqual(integrated.count('"digitalis_ci_dynamic_vulkan_test.cc"'), 1)
+        self.assertEqual(integrated.count('"digitalis_ci_remaining_aggregate.cc"'), 1)
+        self.assertEqual(integrated.count('"libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"'), 1)
+
+    def test_remaining_ordinary_callback_source_and_receipts(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from remaining_forwarding import (cases, parse_case, callback_keys, AGGREGATE, WORDS,
+                                          parse_signature, normal_source, add_test_sources,
+                                          CAMERA_REGISTER, CAMERA_ID_INDEXES, CAMERA_IDS,
+                                          CAMERA_NEGATIVES, verify_camera_negative)
+        plan = cases()
+        self.assertEqual(len(plan), 28)
+        self.assertEqual(len(callback_keys()), 27)
+        self.assertEqual(sum(r["vectors"] for r in plan.values()), 56)
+        counts = measured_counts(set(plan))
+        self.assertEqual(counts["ordinary-callback"], 27)
+        self.assertEqual(counts["aggregate-return"], 1)
+        self.assertEqual(counts["other"], 0)
+        checked = set((Path(__file__).parent / "checked.txt").read_text().splitlines())
+        pending = set((Path(__file__).parent / "not-yet-tested.txt").read_text().splitlines())
+        self.assertTrue(set(plan) <= checked)
+        self.assertFalse(set(plan) & pending)
+        signature = "auto(void*, auto(*)(void*, int32_t) -> int32_t, void*) -> void"
+        args, result = parse_signature(signature, "auto(")
+        self.assertEqual(args, ["void*", "auto(*)(void*, int32_t) -> int32_t", "void*"])
+        self.assertEqual(result, "void")
+        callback, ret = parse_signature(args[1], "auto(*)(")
+        self.assertEqual(callback, ["void*", "int32_t"])
+        self.assertEqual(ret, "int32_t")
+        expression = f"GetTrampolineFunc<{signature}>()"
+        generated = normal_source({"Synthetic": (expression, args, result,
+                                   {1: (callback, ret, 0, 2)})}, "libaaudio")
+        self.assertIn("FireOrdinaryCallback<0>(a1, 0, a2)", generated)
+        self.assertIn("state.cpu.x[2] = CallbackWord(cb_records[0]);", generated)
+        self.assertIn("AppendExpectedCallback<0, int32_t, void*, int32_t>", generated)
+        self.assertIn(expression, generated)
+        self.assertIn("binding.func(AsHostCode(Fake_Synthetic), &state)", generated)
+        self.assertIn("AppendActualCallback(actual, 0)", generated)
+        twin_signature = "auto(auto(*)(void*) -> void, auto(*)(void*) -> void) -> void"
+        twin_args, twin_ret = parse_signature(twin_signature, "auto(")
+        twin_expression = f"GetTrampolineFunc<{twin_signature}>()"
+        twin = normal_source({"SyntheticTwin": (twin_expression, twin_args, twin_ret,
+                             {0: (["void*"], "void", 0, None),
+                              1: (["void*"], "void", 0, None)})}, "libaaudio")
+        ids = re.findall(r"MakeOrdinaryRecorder<0, void, void\*>\((\d+)\)", twin)
+        self.assertEqual(len(ids), 2)
+        self.assertNotEqual(ids[0], ids[1])
+        for slot, function_id in enumerate(ids):
+            self.assertIn(f"AppendExpectedCallback<0, void, void*>(expected, {slot}, {function_id})", twin)
+        # Match the camera's full receipt shape; the compiled host job runs
+        # both negative controls and must observe exactly these ID differences.
+        reference = [30] + list(range(1, 31)) + [0] * (WORDS - 31)
+        for position, function_id in zip(CAMERA_ID_INDEXES, CAMERA_IDS):
+            reference[position] = function_id
+        def encode(row):
+            return "".join(f"{word:x}," for word in row)
+        for test, observed_ids in CAMERA_NEGATIVES.items():
+            altered = reference.copy()
+            for position, function_id in zip(CAMERA_ID_INDEXES, observed_ids):
+                altered[position] = function_id
+            def negative_raw(values):
+                return ("".join(f"C_REMAIN\t{CAMERA_REGISTER}\t{i}\t{encode(reference)}\t{encode(values)}\n"
+                                for i in (0, 1)) +
+                        f"[  FAILED  ] {plan[CAMERA_REGISTER]['suite']}.{test} (1 ms)\n")
+            verify_camera_negative(negative_raw(altered), 1, test)
+            with self.assertRaises(ValueError):
+                verify_camera_negative(negative_raw(altered), 0, test)
+            with self.assertRaises(ValueError):
+                verify_camera_negative(negative_raw(reference), 1, test)
+            wrong_other = altered.copy()
+            wrong_other[1] ^= 1
+            with self.assertRaises(ValueError):
+                verify_camera_negative(negative_raw(wrong_other), 1, test)
+        for key, spec in plan.items():
+            first = "3,1,2,3," + "0," * (WORDS - 4)
+            second = "3,a,b,c," + "0," * (WORDS - 4)
+            bad = "3,a,b,d," + "0," * (WORDS - 4)
+            raw = (f"C_REMAIN\t{key}\t0\t{first}\t{first}\n"
+                   f"C_REMAIN\t{key}\t1\t{second}\t{bad}\n"
+                   f"[       OK ] {spec['suite']}.{spec['test']} (0 ms)\n")
+            expected, actual = parse_case(raw, key)
+            self.assertNotEqual(expected, actual)
+            self.assertEqual(expected[-1][3], 12)
+            self.assertEqual(actual[-1][3], 13)
+            for malformed in (raw.replace(first, "2,1,2,3," + "0," * (WORDS - 4)),
+                              raw.replace(second, "4,a,b,c,"),
+                              raw.replace("\t1\t", "\t0\t"),
+                              raw.replace("[       OK ]", "[  FAILED  ]")):
+                with self.assertRaises(ValueError):
+                    parse_case(malformed, key)
+        module = ('cc_test_library {\n    name: "libberberis_digitalis_extra_proxy_arm64_unit_tests",\n'
+                  '    srcs: [\n        "digitalis_ci_custom_window_test.cc",\n    ],\n}\n')
+        other = module.replace("libberberis_digitalis_extra_proxy_arm64_unit_tests", "other_module")
+        changed = add_test_sources(other + module + other)
+        self.assertTrue(changed.startswith(other))
+        self.assertTrue(changed.endswith(other))
+        self.assertEqual(changed.count('"digitalis_ci_remaining_aggregate.cc"'), 1)
+        self.assertEqual(changed.count('"digitalis_ci_remaining_camera.cc"'), 1)
+        self.assertEqual(changed.count('"digitalis_ci_remaining_media.cc"'), 1)
+        self.assertNotIn('"digitalis_ci_remaining_libneuralnetworks.cc"', changed)
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
+        self.assertIn("artifacts/remaining-manifest.json results/remaining", workflow)
+        self.assertIn("custom-activity proc remaining-callback aggregate-return; do", workflow)
 
     def test_custom_receipts_exact_vector_count_and_separate_methods(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))

@@ -4,6 +4,7 @@
 The optional argument is the pinned QEMU 11.1.4. Without it the CMPBR words are
 skipped here (the baseline emulator lacks them); the reference job still runs them.
 """
+import argparse
 import os
 from pathlib import Path
 import sys
@@ -11,6 +12,10 @@ import tempfile
 import time
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import check, isolated, isolated_run, oracle
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("qemu", nargs="?")
+args = parser.parse_args()
 
 
 def rejects(action,text=""):
@@ -103,8 +108,8 @@ fixed={"14000000":"loop pc=pc+0x0 state=same",                                  
        "14000010":"sig=5 code=1 pc=pc+0x40 addr=pc+0x40 state=same",             # B to the BRK filler
        "92800005":"fall X5=0xffffffffffffffff"}                                  # MOV X5,#-1
 words=[*fixed,"d63f03e0","d50b7420"]
-pinned=len(sys.argv)>1
-qemu=sys.argv[1] if pinned else "qemu-aarch64"
+pinned=args.qemu is not None
+qemu=args.qemu if pinned else "qemu-aarch64"
 if pinned:
     distances=(1,-1,2,255,-256,7,-8,0)
     count=0

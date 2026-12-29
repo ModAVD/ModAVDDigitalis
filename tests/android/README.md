@@ -335,7 +335,7 @@ The original single float signature could not distinguish a disabled direct bind
 
 ## Batch 8: normal Vulkan direct routes and isolated host compile
 
-The exact #69 run is the last measured baseline. Batch 8 separates the
+The exact ModAVD/ModAVDDigitalis#71 run [52431066407](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52431066407) is the measured baseline for this split. Batch 8 separates the
 Android forwarding-specific generated host fixture from the distribution
 component job. Both hosted jobs fetch the same pinned source and apply the
 same product changes. The test job derives a private host-only sibling of
@@ -346,9 +346,14 @@ original shipping bundle, host tests, Linux runner, and unchanged
 `SHA256SUMS` comparison. The Android forwarding runner compares the two
 source-pin receipts and verifies the host fixture archive's hashes before
 executing either independent fixture. The new compile job is a required
-dependency of both forwarding and all-checks. Actual shipping hash equality
-and the two wall times still require the new full CI; source separation is
-not itself a measurement.
+dependency of both forwarding and all-checks. The exact accepted run passed
+all-checks (242 successful jobs, two conditional signal-stress skips);
+its 74-entry built SHA256SUMS receipt is byte-identical to the committed
+hash list. The component wall time was 25m43s instead of 33m13s, and the
+separate forwarding host compile job took 17m48s. Soong main invocations
+took 8m35s and 7m58s, respectively. The actual generated graphics catalog
+contained 2,205 ordinary names / 639 shared bodies and 1,429 void direct
+names / 212 shared bodies, plus 37 distinct return32 entries.
 
 The previous 61 named Vulkan void direct cases were only the shared
 same-signature subset. The normal Vulkan registration table's typed
@@ -375,10 +380,121 @@ these ordinary tests; no real graphics operations are called.
 
 Signed 16-bit scalar arguments are included in the actual catalog, adding
 the previously pending `forward:libGLESv1_CM:glDrawTexsOES` ordinary case.
-The source-derived selected plan is now 5,093, with nine independent
-custom cases unchanged. Required=17,696, declared checked=7,331,
-pending=10,365, scenarios=1,712. These are registry counts until exact
-hosted CI verifies every raw value and the existing coverage/negative
-controls. Dynamic proc-address, specialized array paths, other handwritten
-callbacks/aggregates and actual graphics operations are deliberately not
-part of this batch.
+The exact accepted run measured all 5,093/5,093 scalar mock selections and
+9/9 independent custom cases with matching values. Required=17,696,
+value-checked=7,331, pending=10,365, scenarios=1,712; existing coverage and
+negative controls passed. The focused raw receipt review included all 83
+normal Vulkan void, 37 return32, four library-specific Builder and one
+signed-16 case (125 keys, 250 vectors, 2,522 words, all matching).
+Dynamic proc-address, specialized array paths, other handwritten
+callbacks/aggregates and actual graphics operations were deliberately not
+part of that measured batch.
+
+## Batch 8 follow-up: ordinary dynamic graphics procedures
+
+The ordinary dynamic route is measured separately from ordinary exported
+forward and direct-emitter cases. This fixture uses the actual prepared
+upstream EGL primary wrapper and actual Digitalis ANGLE chain, plus the
+actual prepared Vulkan primary lookup wrappers and the generated ARM64
+procedure table. Only the test-only source copy excludes the shipping
+export registration; the original lookup and marshalling bodies, typed
+registrations and selected generated functions are retained.
+
+The 21 already-inventoried names (42 vectors) include three outer
+procedure queries and 18 returned ordinary procedures. The local fake
+lookup records the complete query name and applicable handle, exact
+count, returned function identity, actual registered wrapper invocation
+and return PC. The fake function records all input values and applicable
+outputs/results. EGL includes normal integer and float calls and an
+actual ANGLE extra table entry. Vulkan includes handle and offset arrays,
+ordinary submit/submit2, barrier/barrier2 and descriptor write/copy
+arrays, including core/KHR names. Public LP64 input sizes and field
+offsets are independently compared with the guest layout, with valid
+owned handles and typed objects only. Small valid arrays and five-element
+ordinary arrays must agree with the exact field/element values; the
+selected borrow-path cases also compare the expected reuse observation.
+The three small descriptor payload kinds are image, buffer and texel.
+No external graphics driver or actual graphics operation is invoked.
+
+The isolated host compile includes the real generated Vulkan definitions;
+the exact third-revision hosted run compiled and linked the fixture and
+measured every selected dynamic value. The strengthened field-value
+checks below still require their own hosted results and full acceptance. Every case emits an exact
+separate receipt including actual length, two required vectors, success
+identity and independent expected/actual values. Results are classified
+as `dynamic-procedure`; the earlier scalar and handwritten test groups
+and all-key negative comparisons remain mandatory. Required=17,696,
+declared checked=7,380, pending=10,316; these are registry counts only.
+The second vector now uses distinct nonzero fields for ordinary submit
+flags, semaphore device indices, command device masks, dependency flags,
+descriptor binding and array indices. Conversion of actual pNext chains
+is still untested; these cases use null pNext. Other procedure names,
+handwritten callbacks, structures and variadics remain pending.
+
+## Batch 8 follow-up: remaining ordinary callbacks and aggregate return
+
+This integrated test-only follow-up from ModAVD/ModAVDDigitalis#71 selects 28 previously pending
+ordinary named registrations, each with two independent valid local value
+vectors. Actual normal typed callbacks are taken from the prepared source
+registration and checked against public ARM64 function/callback argument
+and result types: AAudio (5), MediaNDK (5), Camera (1), BinderNDK (8).
+The actual registered typed trampoline calls a process-local fake host
+function, which calls the actual wrapped guest callback with owned
+synthetic context and ordinary arguments. The guest recorder observes
+each supplied scalar or opaque pointer, exact invocation count, and
+applicable return. Neither real Binder connections nor platform services,
+media devices or real applications are used. Opaque pointer bit transport
+is not a claim about their real pointee semantics.
+
+The separate handwritten fixture uses the six actual MediaNDK wrappers:
+image and buffer listeners, async codec callback (the four-function
+AAPCS64 structure by value), and data-source close/size/read callbacks.
+Two actual Camera availability register/unregister thunks use their
+original typed helper and compare callback argument/cookie/return values
+and registration/unregistration callback identity. The actual
+native_bridge_mallinfo wrapper returns all ten distinct bionic unsigned
+64-bit fields into the valid AAPCS64 indirect-return buffer. The public
+source metadata verifies the 80-byte structure and exact offsets.
+
+NeuralNetworks has no normal registered callback in the selected source
+tables. Variadic declarations were independently inventoried in all 21 source
+libraries: 48 public declarations (39 libc, 9 libandroid_runtime), the latter
+nine primary entries are non-callable stubs, and there are no callable
+variadic primary registrations. No exported declaration or stub is
+credited as executed; the CI preparation retains the actual inventory. Other camera capture/extended structures, complex
+parcel/allocator callbacks and special typed paths remain pending.
+
+The independent host artifact has per-case raw expected/actual receipts,
+exact vector length, success record and statuses. The coverage summary
+classifies `ordinary-callback` and `aggregate-return` separately and
+retains the old scalar/custom tests and every negative control. Each
+ordinary guest recorder now writes its own function identity; the
+independent expected identity is assigned by the callback role. Camera
+swap and duplicate-target negative controls must both show the precise
+identity-only mismatch using the real wrapper and fake local host.
+Signed 32-bit callback arguments include negative values and unsigned
+arguments include high-bit values. The third-revision raw receipts
+measured all 28 entries (56 vectors); the strengthened fourth revision
+must be measured anew. Required=17,696 / declared checked=7,380 /
+pending=10,316 remains the registry; the full gate remains mandatory.
+
+## Integrated follow-up measured baseline
+
+Both follow-ups share the exact accepted shipping baseline and independent
+host compile. Their 21 dynamic and 28 ordinary callback/aggregate keys
+are disjoint additions from the prior pending list: 7,331 + 21 + 28 =
+7,380 registered checked, 10,365 - 21 - 28 = 10,316 pending; denominator
+17,696 unchanged. The original 5,093 scalar mock and 9 custom entries
+remain mandatory. Both additional runners retain separate complete raw
+receipts and run even if an earlier value group failed after fixture
+verification.
+
+The exact third-revision head 5903d3d566976ead83e89632dc9f7ad18d5834cb,
+[run 52455157812](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52455157812),
+measured 16m36s for host compile and 32m38s for the component job.
+The [forwarding job](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52455157812/job/162291288606)
+reported 5,093/5,093 scalar mock, 9/9 custom, 21/21 dynamic (42/42
+vectors) and 28/28 remaining (56/56 vectors); these exact earlier raw
+measurements do not establish the strengthened fourth-revision checks
+or whole-run acceptance. Shipping build and pinned SHA gate are
+unchanged. No local compilation or testing is performed.
