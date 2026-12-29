@@ -1305,6 +1305,88 @@ class CoveragePolicy(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, error):
                 validate_cpp_sources({"bad.cc": text})
 
+    def test_c10_exact_catalogue_and_all_hosted_prepare_paths(self):
+        # The scripts job executes every generator on its actual read-only
+        # product inputs before the separately approved compile jobs.
+        import hashlib
+        import shutil
+        import subprocess
+        sys.path.insert(0,str(Path(__file__).parent/"mock"))
+        from c10_prepare import GROUPS, case_specs, negative_specs, validate_catalog
+        from c10_receipts import read_plan, parse, negative_ok
+        from c9_receipts import validate_cpp_sources
+        from coverage import names
+
+        catalog=validate_catalog()
+        here=Path(__file__).resolve().parent
+        root=here.parents[1]/"src"
+        proxy=Path("binary_translation/android_api/digitalis_extra_proxy")
+        api=Path("native_bridge_support/android_api")
+        pending=names((here/"not-yet-tested.txt").read_text(),"pending")
+        checked=names((here/"checked.txt").read_text(),"checked")
+        candidates=set()
+        inputs=[proxy/"Android.bp",proxy/"digitalis_extra_libegl_trampolines.cc"]
+        inputs += [api/"libvulkan/proxy"/n for n in
+                   ("vulkan_trampolines.cc","trampolines_arm64_to_x86_64-inl.h",
+                    "custom_trampolines_arm64_to_x86_64.json")]
+        inputs += [api/"libEGL/proxy"/n for n in ("egl_trampolines.cc","opengl_trampolines-inl.h")]
+        inputs += [api/lib/"proxy/trampolines_arm64_to_x86_64-inl.h" for lib in ("libGLESv2","libGLESv3")]
+        for group in GROUPS:
+            with self.subTest(group=group), tempfile.TemporaryDirectory() as temp:
+                top=Path(temp)/"aosp"; libs=top/"frameworks/libs"
+                for relative in inputs:
+                    target=libs/relative;target.parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copy2(root/relative,target)
+                bp=libs/proxy/"Android.bp";old=bp.read_text()
+                manifest=Path(temp)/"manifest.json"
+                proc=subprocess.run([sys.executable,"-I","-B",str(here/"mock/c10_prepare.py"),
+                    str(top),str(manifest),group],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+                self.assertEqual(proc.returncode,0,proc.stdout)
+                plan=read_plan(manifest,group)
+                self.assertEqual(plan["cases"],case_specs(group))
+                self.assertEqual(plan["negative"],negative_specs(group))
+                self.assertTrue(plan["cases"])
+                self.assertFalse(candidates & set(plan["cases"]))
+                candidates.update(plan["cases"])
+                files={n:libs/proxy/n for n in plan["fixture_sha256"]}
+                self.assertTrue(all(p.is_file() for p in files.values()))
+                for name,p in files.items():
+                    self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(),plan["fixture_sha256"][name])
+                self.assertEqual(validate_cpp_sources({n:p.read_text() for n,p in files.items()}),len(files))
+                marker='    name: "libberberis_digitalis_extra_proxy_arm64_unit_tests",'
+                before,tail=old.split(marker)
+                newpre,newtail=bp.read_text().split(marker)
+                self.assertEqual(before,newpre)
+                self.assertEqual(tail.partition("\n}\n")[2],newtail.partition("\n}\n")[2])
+                for name in files:
+                    if name.endswith(".cc"):self.assertIn('"'+name+'"',newtail)
+                for relative in inputs:
+                    if relative!=proxy/"Android.bp":
+                        self.assertEqual((libs/relative).read_bytes(),(root/relative).read_bytes())
+        self.assertEqual(len(candidates),233)
+        self.assertTrue(candidates <= pending)
+        self.assertFalse(candidates & checked)
+        self.assertEqual(candidates,{k for k,v in catalog.items() if v[2].startswith("candidate-")})
+
+        # A parser-only unit control models receipt framing. It does NOT
+        # count as the real changed-input controls in the full hosted jobs.
+        key="negative:c10_fixture_parser"
+        spec={"test":"DISABLED_DigitalisC10fake.Control","vectors":2}
+        entry=[1,1,0,123,1,1,2,1,1,0]
+        def receipt(vector,host,after):
+            e=entry+[len(host)]+host+after
+            return str(vector), ",".join(format(v,"x") for v in [len(e),*e])+","
+        def raw(host_change,guest_change):
+            lines=[]
+            for v in range(2):
+                _,e=receipt(v,[1,7,9],[10])
+                _,a=receipt(v,[1,7,8 if host_change else 9],[11 if guest_change else 10])
+                lines.append(f"C10\t{key}\t{v}\t{e}\t{a}")
+            return "\n".join(lines)+"\n[  FAILED  ] "+spec["test"]+" (1 ms)\n"
+        self.assertTrue(negative_ok(parse(raw(True,False),key,spec,1),spec))
+        self.assertFalse(negative_ok(parse(raw(False,True),key,spec,1),spec))
+        with self.assertRaises(ValueError):parse(raw(True,True),key,spec,0)
+
     def test_c9_all_prepare_paths_write_exact_fixtures(self):
         import hashlib
         import shutil

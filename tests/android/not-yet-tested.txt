@@ -711,8 +711,6 @@ proc:egl:glDebugMessageCallback
 proc:egl:glDebugMessageCallbackAMD
 proc:egl:glDebugMessageCallbackARB
 proc:egl:glDebugMessageCallbackKHR
-proc:egl:glFramebufferMemorylessPixelLocalStorageANGLE
-proc:egl:glFramebufferTexturePixelLocalStorageANGLE
 proc:vulkan:vkAcquireFullScreenExclusiveModeEXT
 proc:vulkan:vkAcquireNextImage2KHR
 proc:vulkan:vkAcquirePerformanceConfigurationINTEL

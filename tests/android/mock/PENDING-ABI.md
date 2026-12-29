@@ -144,8 +144,9 @@ Candidate count 3,909. In the first complete hosted run 52510545478
 (head b9faf858), all groups compiled and all 3,909 keys produced both
 vectors. 3,907 matched, two had exact value differences, and none was
 unsupported. All 16 actual negative controls passed their failure tests.
-The 3,907 that matched are registered; the two corrected ANGLE functions
-remain pending until a run has measured the fix. The 527 excluded dynamic names remain
+All 3,909 now have actual equal-value receipts from corrected C9 head 414d8a18,
+run 52518990922. This next batch registers the two previously pending ANGLE keys.
+The 527 excluded dynamic names remain
 outside the C9 ordinary scope.
 
 
@@ -282,10 +283,26 @@ ordinary measured batch. No other mismatching signature was found or
 changed. This is a static declaration comparison, not device callback,
 structure or graphics-operation verification.
 
-The corrected-head C9 summary must reparse all independent actual raw
-receipts and require all 3,909 to be observed and equal, retaining the
-16 real negative controls. An unsupported or unexecuted candidate
-cannot satisfy this gate. No candidate is registered from the old head
-alone; after the full retest the registration uses verify_raw and the
-normal monotonic Android coverage gate. The 527 excluded forms stay
-pending, as do the other main pending entries outside this batch.
+Corrected C9 head 414d8a18684bffdfcdf066e418bc37e60966e7f7, run
+52518990922 (job 162501629679), independently measured all 3,909 keys
+and 7,818 vectors equal, retaining all 16 real negative controls. The
+two remaining ANGLE keys are now registered from that exact receipt,
+not from the old source change. Memoryless usage: 0x12347, 0x81234569;
+texture usage: 0x12349, 0x8123456b. Fresh CI still reparses the independent
+raw receipts with verify_raw and the monotonic Android coverage gate.
+The 527 excluded forms and other pending entries are not registered.
+
+## C10 remaining graphics ABI classification
+
+See `c10-inventory.tsv` for each of the 664 original names, the exact
+product route (direct registered wrapper or procedure-address lookup),
+shape and first-measurement/pending reason. Registry evidence for 58
+non-Android platform entries is the platform attribute and extension
+name in Android17 vk.xml at ee4343a1; they are not candidate runs.
+The 216 ordinary flat/by-value/array candidates and 17 ordinary
+callback candidates remain pending until independently measured and
+reviewed; special nested pointers, external resources, manual lifecycles,
+other callback signatures and unrecognized structures remain pending.
+The two C9 ANGLE entries are registered only from actual corrected-head
+run 52518990922. Full scope and limitations are in ../README.md.
+
