@@ -31,14 +31,17 @@
 
     // A saturating narrow changes a widened value iff saturation occurred.
     // All 128 bits of each compared source half are active. Clobbers before.
-    auto set_qc_if_changed = [&](SimdRegister before, SimdRegister after, Register mask) {
-      as_.Pcmpeqd(before, after);
-      as_.Movmskps(mask, before);
+    auto set_qc_from_exact_mask = [&](SimdRegister lanes, Register mask) {
+      as_.Movmskps(mask, lanes);
       as_.Cmpl(mask, int32_t{15});
       auto* exact = as_.MakeLabel();
       as_.Jcc(Condition::kEqual, *exact);
       SetFpsrQc();
       as_.Bind(exact);
+    };
+    auto set_qc_if_changed = [&](SimdRegister before, SimdRegister after, Register mask) {
+      as_.Pcmpeqd(before, after);
+      set_qc_from_exact_mask(before, mask);
     };
 
     switch (args.opcode) {
@@ -1170,13 +1173,15 @@
         }
         as_.Movdqa(xn, dlo);
         widen_lo(xn, /*is_signed=*/!usqadd);
-        set_qc_if_changed(xd, xn, mask);
+        as_.Pcmpeqd(xd, xn);
         if (args.q) {
           as_.Movdqa(xn, dlo);
           as_.Psrldq(xn, int8_t{8});
           widen_lo(xn, /*is_signed=*/!usqadd);
-          set_qc_if_changed(hi, xn, mask);
+          as_.Pcmpeqd(hi, xn);
+          as_.Pand(xd, hi);
         }
+        set_qc_from_exact_mask(xd, mask);
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, dlo);
         return;
       }

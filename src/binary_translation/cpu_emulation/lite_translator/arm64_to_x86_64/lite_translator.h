@@ -694,8 +694,12 @@ class LiteTranslator {
     if (!success()) return;
     const int32_t active = q ? 0b1111 : 0b0011;
     as_.Movmskps(mask, lanes);
-    if (mask_is_exact) as_.Xorl(mask, active);
-    as_.Testl(mask, active);
+    if (mask_is_exact && q) {
+      as_.Cmpl(mask, active);
+    } else {
+      if (mask_is_exact) as_.Xorl(mask, active);
+      as_.Testl(mask, active);
+    }
     auto* exact = as_.MakeLabel();
     as_.Jcc(Assembler::Condition::kZero, *exact);
     SetFpsrQc();

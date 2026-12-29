@@ -241,6 +241,7 @@
         "OrbMemImmInsns",
         "OrbMemRegInsns",
         "OrbRegReg",
+        "OrlMemRegInsns",
         "OrlRegImm",
         "OrlRegReg",
         "OrqRegImm",

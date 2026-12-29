@@ -1019,7 +1019,7 @@ class HeavyOptimizerFrontend {
                                            bool is_double);
 
   // Sets FPSR.QC if bit 27 of bits is set.
-  void EmitOrFpsrQc(Register bits);
+  void EmitOrFpsrQc(Register bits, bool use_memory_or = false);
   [[nodiscard]] FpRegister EmitSaturatingAddSub64(FpRegister xn,
                                                   FpRegister xm,
                                                   bool is_add,
