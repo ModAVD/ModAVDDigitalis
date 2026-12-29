@@ -8,6 +8,7 @@ from coverage import TABLE, array, cpp_text
 CAP = "ACameraCaptureSession_captureCallbacks"
 LOGICAL = "ACameraCaptureSession_logicalCamera_captureCallbacks"
 STATE = "ACameraCaptureSession_stateCallbacks"
+DEVICE = "ACameraDevice_StateCallbacks"
 NAMES = {
     "ACameraCaptureSession_" + prefix + name + suffix:
         (LOGICAL if prefix else CAP) + suffix
@@ -15,7 +16,8 @@ NAMES = {
     for name in ("capture", "setRepeatingRequest") for suffix in ("", "V2")
 }
 NAMES.update({"ACameraDevice_createCaptureSession": STATE,
-              "ACameraDevice_createCaptureSessionWithSessionParameters": STATE})
+              "ACameraDevice_createCaptureSessionWithSessionParameters": STATE,
+              "ACameraManager_openCamera": DEVICE, "ACameraManager_openSharedCamera": DEVICE})
 KEYS = {"forward:libcamera2ndk:" + n for n in NAMES}
 SRC = "digitalis_ci_d12_camera.cc"
 
@@ -34,7 +36,8 @@ def scalar(abi, ty):
 def layout(abi, name):
     decl = abi["types"]["struct " + name]
     fields = decl["fields"]
-    expected = (["context","onClosed","onReady","onActive"] if name == STATE else
+    expected = (["context","onDisconnected","onError","onClientSharedAccessPriorityChanged"] if name == DEVICE else
+                ["context","onClosed","onReady","onActive"] if name == STATE else
                 ["context","onCaptureStarted","onCaptureProgressed",
                  "onLogicalCameraCaptureCompleted" if name.startswith(LOGICAL) else "onCaptureCompleted",
                  "onLogicalCameraCaptureFailed" if name.startswith(LOGICAL) else "onCaptureFailed",
@@ -63,15 +66,19 @@ def source(api, overrides):
     table = array(cpp_text(api / lib / TABLE), "KnownTrampoline", "kKnownTrampolines")
     out = ['#include "digitalis_ci_remaining_callback_common.h"', "namespace berberis { namespace {",
            "using camera_status_t = uint32_t;", "struct ACameraCaptureSession; struct ACaptureRequest;",
-           "struct ACameraDevice; struct ACaptureSessionOutputContainer;",
+           "struct ACameraDevice; struct ACameraManager; struct ACaptureSessionOutputContainer;",
            "CallbackWords camera_exp, camera_got; unsigned stage, null_calls;"]
     groups = {}
     for group in sorted(set(NAMES.values())):
         groups[group] = layout(abi, group)
         out.append(f"struct {group} {{ void* context;")
         for field, args in groups[group].items():
-            out.append(f"  void (*{field})({', '.join(args)});")
+            out.append(f"  void (*{field})({', '.join(args)}) = nullptr;")
         out.append("};")
+        if group==DEVICE:
+            # This candidate claims only the two ordinary public notification slots.
+            # Never diagnose or call an optional field not initialized by the wrapper.
+            groups[group]={k:v for k,v in groups[group].items() if k in ('onDisconnected','onError')}
         helper = one(rf"^{group}\*\s+ToHost{group}\([^{{}}]*\)\s*\{{.*?^\}}",
                      text, "actual " + group + " helper")
         out.append(helper)
@@ -89,12 +96,37 @@ def source(api, overrides):
         binding = one(rf'^\s*\{{"{name}",\s*(GetTrampolineFunc<.*>\(\)),\s*reinterpret_cast<void\*>\({thunk}\)\}},',
                       table,name+" primary+thunk registration",re.M)
         fields = groups[group]
+        # All input arrays and output pointers have properly typed local storage, not
+        # merely integer addresses that a mock happens not to dereference.
+        owned, setup, host_checks, post = {}, [], [], []
+        for i,(ty,n) in enumerate(zip(types,arg_names)):
+            if ty == "ACaptureRequest**":
+                setup += ["ACaptureRequest* request=CallbackValue<ACaptureRequest*>(45);"]
+                owned[i] = "&request"
+                host_checks += [f"EXPECT_EQ({n}[0],CallbackValue<ACaptureRequest*>(45));"]
+            elif ty == "int" and n == "numRequests":
+                owned[i] = "1"
+                host_checks += [f"EXPECT_EQ({n},1);"]
+            elif ty in ("ACameraDevice**","ACameraCaptureSession**"):
+                setup += [f"{ty[:-1]} output_{i}=nullptr;"]
+                owned[i] = f"&output_{i}"
+                host_checks += [f"*{n}=CallbackValue<{ty[:-1]}>(46);"]
+                post += [f"EXPECT_EQ(output_{i},CallbackValue<{ty[:-1]}>(46));"]
+            elif ty == "int*" or ty == "bool*":
+                setup += [f"{ty[:-1]} output_{i}={{}};"]
+                owned[i]=f"&output_{i}"
+                want = "(cb_vector!=0)" if ty=="bool*" else "(431+cb_vector)"
+                host_checks += [f"*{n}={want};"]
+                post += [f"EXPECT_EQ(output_{i},{want});"]
+            elif ty == "const char*":
+                owned[i] = '(v?"d12-camera-B":"d12-camera-A")'
         out += [f"{group} raw_{name}{{}};", sig.replace(thunk,name)+" {",
                 "  ++cb_outer_calls;",
                 "  cb_outer_observed = {" + ",".join("0" if i==cb_i else "CallbackWord("+a+")"
                                                        for i,a in enumerate(arg_names))+"};",
                 f"  if (stage == 2) {{ EXPECT_EQ({cb},nullptr); ++null_calls; return 73; }}",
                 f"  if (!{cb} || {cb}->context != cb_records[0]) {{ ADD_FAILURE(); return 0; }}"]
+        out.extend("  "+line for line in host_checks)
         for j,(f,args) in enumerate(fields.items()):
             num = 0x3200 + k*16 + j
             out += [f"  if (stage == 1) {{ EXPECT_EQ({cb}->{f},nullptr); }} else {{",
@@ -107,7 +139,7 @@ def source(api, overrides):
                     "    AppendActualCallback(actual_words,0); EXPECT_EQ(expected_words,actual_words);",
                     "    camera_exp.push_back(expected_words.back()); camera_got.push_back(actual_words.back());",
                     "  }"]
-        out += ["  if (stage == 1) ++null_calls; return 73;", "}", body,
+        out += ["  if (stage == 1) { ++null_calls; } return 73;", "}", body,
                 f"TEST_F(DISABLED_DigitalisOrdinaryCallback, {name}) {{",
                 "  for (int v=0; v<2; ++v) {",
                 "    stage=0; null_calls=0; ResetOrdinaryCallbacks(v); camera_exp.clear(); camera_got.clear();",
@@ -117,14 +149,16 @@ def source(api, overrides):
             num = 0x3200+k*16+j
             out.append(f"    guest.{f}=reinterpret_cast<decltype(guest.{f})>(MakeOrdinaryRecorder<0,void,{', '.join(args)}>({num}));")
         out += [f"    raw_{name}=guest;", f"    const auto binding={binding};",
+                *("    "+s for s in setup),
                 "    auto call=[&](auto* ptr) { ThreadState state{};"]
         expected = []
         for i,t in enumerate(types):
-            value = "ToGuestAddr(ptr)" if i==cb_i else f"CallbackWord(CallbackValue<{t}>({i}))"
+            value = ("ToGuestAddr(ptr)" if i==cb_i else f"CallbackWord({owned[i]})" if i in owned
+                     else f"CallbackWord(CallbackValue<{t}>({i}))")
             out.append(f"      state.cpu.x[{i}]={value};")
             expected.append("0" if i==cb_i else value)
         out += [f"      binding.func(AsHostCode({thunk}),&state); return state.cpu.x[0]; }};",
-                "    const auto rc=call(&guest);", f"    CallbackWords e{{1,{','.join(expected)}}};",
+                "    const auto rc=call(&guest);", *("    "+s for s in post), f"    CallbackWords e{{1,{','.join(expected)}}};",
                 "    CallbackWords a{cb_outer_calls}; a.insert(a.end(),cb_outer_observed.begin(),cb_outer_observed.end());",
                 "    e.insert(e.end(),camera_exp.begin(),camera_exp.end()); a.insert(a.end(),camera_got.begin(),camera_got.end());",
                 f"    ASSERT_EQ(camera_exp.size(),{len(fields)}u); e.push_back(73); a.push_back(rc);",

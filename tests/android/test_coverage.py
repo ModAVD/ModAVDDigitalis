@@ -1217,6 +1217,42 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(integrated.count('"libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"'), 1)
 
 
+    def test_d12_plan_checks_published_bindings_without_granting_coverage(self):
+        sys.path.insert(0,str(Path(__file__).parent/"mock"))
+        from remaining_forwarding import (
+            attempt_cases, cases, D12_CALLBACKS, NORMAL, normal_rows, normal_source,
+            extra_tables, array, cpp_text, TABLE)
+        import d12_audio, d12_camera, d12_shared_camera, d12_thermal, d12_heap, d12_env
+        root = Path(__file__).resolve().parents[2]/"src"
+        bt,api = root/"binary_translation",root/"native_bridge_support/android_api"
+        _,overrides=extra_tables(bt)
+        self.assertEqual(len(cases()),28)
+        self.assertEqual(len(D12_CALLBACKS),77)
+        self.assertEqual(len(d12_audio.ALL),36)
+        self.assertEqual(len(d12_heap.CASES),3)
+        self.assertEqual(len(attempt_cases()),144)
+        self.assertTrue(set(cases()).isdisjoint(D12_CALLBACKS | set(d12_audio.ALL) | set(d12_heap.CASES)))
+        generated=[d12_camera.source(api,overrides), d12_shared_camera.source(api,bt),
+                   d12_thermal.fixture(api,[0xd65f03c0]), d12_heap.source(api)]
+        # The singleton word checks only translation-unit construction. The host
+        # component job compiles and executes the real record-only thermal callback.
+        generated.extend(d12_audio.sources(api).values())
+        for lib,group in NORMAL.items():
+            if not group:
+                continue
+            table=array(cpp_text(api/lib/TABLE),"KnownTrampoline","kKnownTrampolines")
+            abi=json.loads((api/lib/"proxy/api_arm64.json").read_text())
+            generated.append(normal_source(normal_rows(table,abi,lib,overrides),lib))
+        actual="\n".join(generated)
+        for key in D12_CALLBACKS | set(d12_audio.ALL) | set(d12_heap.CASES):
+            self.assertIn('"'+key+'"',actual,key)
+        self.assertIn("DIGITALIS_D12_DROP_EVENT", actual)
+        self.assertIn("DIGITALIS_D12_BAD_DURATION", actual)
+        self.assertNotIn("TEST_F(DISABLED_DigitalisOrdinaryCallback, ACameraManager_registerExtendedAvailabilityCallback)",actual)
+        env=d12_env.source(api)
+        self.assertEqual(len(d12_env.cases()),33)
+        self.assertIn("env_wrong_receiver",env)
+
     def test_c9_candidate_inventory_and_actual_receipt_policy(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from c9_jni import cases as jni_cases, generated, verify_source

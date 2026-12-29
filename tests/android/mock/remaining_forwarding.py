@@ -23,7 +23,11 @@ from forwarding import LIBS
 from d12_callbacks import EXTRA as D12_EXTRA, ALL_KEYS as D12_PLAIN
 import d12_camera
 import d12_audio
-D12_CALLBACKS = D12_PLAIN | d12_camera.KEYS
+import d12_heap
+import d12_thermal
+import d12_shared_camera
+D12_CALLBACKS = D12_PLAIN | d12_camera.KEYS | d12_thermal.KEYS | d12_shared_camera.KEYS
+D12_SOURCES = [d12_camera.SRC,d12_thermal.SRC,d12_shared_camera.SRC,d12_heap.SRC,*d12_audio.SOURCES]
 
 WORDS = 65
 # Per callback: argument carrying the owned record, and actual outer user-data
@@ -83,7 +87,7 @@ HEADER = "digitalis_ci_remaining_callback_common.h"
 NORMAL_FILES = [f"digitalis_ci_remaining_{lib}.cc" for lib, group in NORMAL.items() if group]
 SPECIAL_FILES = ["digitalis_ci_remaining_media.cc", "digitalis_ci_remaining_camera.cc",
                  "digitalis_ci_remaining_aggregate.cc"]
-FILES = [HEADER] + NORMAL_FILES + SPECIAL_FILES + [d12_camera.SRC, *d12_audio.SOURCES]
+FILES = [HEADER] + NORMAL_FILES + SPECIAL_FILES + D12_SOURCES
 WIDTHS = {"int8_t": (8, True), "uint8_t": (8, False), "int16_t": (16, True),
           "uint16_t": (16, False), "int32_t": (32, True), "uint32_t": (32, False),
           "int64_t": (64, True), "uint64_t": (64, False), "size_t": (64, False)}
@@ -109,7 +113,7 @@ def attempt_cases():
                             "test": key.split(":")[-1], "vectors": 2, "words": WORDS}
                       for key in D12_CALLBACKS} | {
         k: {"suite": "DISABLED_DigitalisOrdinaryCallback", "test": n, "vectors": 2, "words": WORDS}
-        for k,n in d12_audio.ALL.items()}
+        for k,n in (d12_audio.ALL | d12_heap.CASES).items()}
 
 
 def callback_keys():
@@ -462,9 +466,13 @@ def add_test_sources(text):
         raise ValueError("Malformed ordinary callback host test module")
     anchor = '        "digitalis_ci_custom_window_test.cc",'
     body = insert(body, anchor, anchor + "\n" +
-                  "\n".join(f'        "{n}",' for n in NORMAL_FILES + SPECIAL_FILES + [d12_camera.SRC,*d12_audio.SOURCES]))
-    body=insert(body,'        "frameworks/native/opengl/include",',
-                '        "frameworks/native/opengl/include",\n        "frameworks/wilhelm/include",')
+                  "\n".join(f'        "{n}",' for n in NORMAL_FILES + SPECIAL_FILES + D12_SOURCES))
+    headers = '    include_dirs: ['
+    wilhelm = '"frameworks/wilhelm/include"'
+    if headers in body:
+        body = insert(body, headers, headers + "\n        " + wilhelm + ",")
+    else:
+        body += "\n" + headers + wilhelm + "],"
     return before + marker + body + end + rest
 
 
@@ -489,6 +497,9 @@ def prepare(top, out):
     files[SPECIAL_FILES[1]] = camera_source(api, overrides)
     files[SPECIAL_FILES[2]] = aggregate_source(api, overrides)
     files[d12_camera.SRC] = d12_camera.source(api, overrides)
+    files[d12_shared_camera.SRC] = d12_shared_camera.source(api,bt)
+    files[d12_thermal.SRC] = d12_thermal.source(api,top)
+    files[d12_heap.SRC] = d12_heap.source(api)
     files.update(d12_audio.sources(api))
     dst = bt / "android_api/digitalis_extra_proxy"
     hashes = {}
@@ -621,6 +632,7 @@ def run(root, manifest, out):
     (out / "statuses.json").write_text(json.dumps({k: statuses[k] for k in cases()}, indent=2) + "\n")
     (out / "d12-callback-statuses.json").write_text(json.dumps({k: statuses[k] for k in sorted(D12_CALLBACKS)}, indent=2) + "\n")
     (out / "d12-audio-statuses.json").write_text(json.dumps({k: statuses[k] for k in sorted(d12_audio.ALL)}, indent=2) + "\n")
+    (out / "d12-heap-abi-statuses.json").write_text(json.dumps({k: statuses[k] for k in sorted(d12_heap.CASES)}, indent=2) + "\n")
     print(f"Ordinary callback/interface candidates: {sum(v == 'observed' for v in statuses.values())}/{len(statuses)}")
     negatives_ok = run_camera_negatives(binary, env, out)
     d12_negative_ok = dropped_event_control(binary, env, out)
