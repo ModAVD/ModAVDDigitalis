@@ -657,4 +657,26 @@ b6_store1_acqrel_ops_end:
     ret
     .size b6_store1_acqrel, .-b6_store1_acqrel
 
+/* One raw worker of the code-rewriting cases, started by clone(flags, stack,
+ * ptid, tls, ctid) or by clone3(args, size). */
+    .macro spawn_smc_entry label, number
+    .balign 16
+    .global \label
+    .type \label, %function
+\label:
+    mov x8, #\number
+    svc #0
+    cbnz x0, 1f
+    bl smc_worker
+    mov x0, #0
+    mov x8, #93
+    svc #0
+    brk #0
+1:
+    ret
+    .size \label, .-\label
+    .endm
+    spawn_smc_entry spawn_smc_worker, 220
+    spawn_smc_entry spawn_smc_worker3, 435
+
     .section .note.GNU-stack,"",%progbits

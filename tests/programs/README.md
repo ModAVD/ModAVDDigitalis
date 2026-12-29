@@ -321,7 +321,8 @@ rewrite; it did not itself establish a previously installed translation.
 The later warmed rewrite case established that ordinary feature in completed
 CI 52455682675. Its existing observations remain valid for
 `smc/rewrite-after-installed-translation`, but do not distinguish standalone
-cache-maintenance behavior; `smc/ic-ivau-isb` remains explicitly pending.
+cache-maintenance behavior. That has its own cases, see
+[code rewriting without mprotect](#code-rewriting-without-mprotect).
 No RWX, arbitrary mappings, concurrent executable-page modification,
 internal protected address probes, or product defect reproduction are
 included. Repeated neighbor calls don't by themselves prove the heavy tier.
@@ -884,4 +885,87 @@ rewriting, and detailed localization of the previously reported
 executable-rewrite hang are not claimed covered by these ordinary
 functional fixtures. The existing pending entries remain pending; this
 batch does not add executable mappings or targeted runtime-weakness
-probes, investigate protected paths, or modify product sources.
+probes, investigate protected paths, or modify product sources. The next
+section schedules the first and the last of these three.
+
+## Code rewriting without mprotect
+
+Applications with a just-in-time compiler (browser engines, Mono, LuaJIT)
+rewrite code in their own memory and make it visible with `dc cvau`, `dsb`,
+`ic ivau`, `dsb`, `isb`. A translator has to drop what it translated from the
+old code at `ic ivau`. The earlier rewrite cases call `mprotect` before and
+after the change, and the product already drops the whole page there: with an
+`ic ivau` that does nothing they would still pass.
+
+The eight cases in `smc_cases.h` (228 observations per mode) use one page that
+is readable, writable and executable from the start. **Results are pending the
+first hosted run**; nothing here says that they pass. They are in the
+`threads-process-memory-order` shard.
+
+| Case | Records | What it measures |
+|---|---|---|
+| `smc-ic-ivau-only` | 10 | A hot function is replaced in place. The next call returns the new value, and so do 128 more. |
+| `smc-ic-ivau-cross-line` | 17 | The function lies across two cache lines, with the line size read from `CTR_EL0`. Both lines change; then only the second; then only the first. Every changed line is maintained. |
+| `smc-ic-ivau-one-immediate` | 10 | One immediate changes, the other instructions stay. |
+| `smc-ic-ivau-hot-loop` | 15 | The changed instruction is in the body of a hot loop. The loop gets hot again and is changed once more. |
+| `smc-ic-ivau-other-thread` | 107 | Thread A rewrites and publishes with store-release. Thread B, which has run the function hot, sees that with load-acquire, does its own `isb` and calls. 32 rounds. |
+| `smc-worker-rewrite` | 20 | A worker from raw `clone` rewrites what the main thread has run hot. Every step has its own record. |
+| `smc-worker-rewrite-clone3` | 20 | The same worker from raw `clone3`, with the thread ID flags of glibc's `pthread_create`. |
+| `smc-munmap-remap` | 29 | Other code at an address that was unmapped in between: anonymous memory, then two pages of an own memfd. |
+
+**No system call hides the effect.** In the first five cases there is none
+between a rewrite and the calls that follow it. In the worker cases the steps
+are recorded with `write`, which changes no mapping; of all system
+calls the product drops translations in `mmap`, `munmap`, `mprotect` and
+`mremap` only. Entering the
+kernel also synchronizes a real ARM CPU, so these two cases say nothing about
+`isb`. In `smc-munmap-remap` the system calls are the subject. Its last two
+rounds map file pages as read-only code and do no cache maintenance in the
+probe, as with `dlclose` and `dlopen`: Linux does that for a new executable
+file mapping, and in the product only `munmap`/`mmap` can drop the old
+translation.
+
+**The old code really was translated.** The probe stops before each rewrite
+until the harness has found the mode's own tier in the runtime's map: an
+installed `heavy` region over every named instruction for two-gear, a `lite`
+region for lite-translate-or-interpret. At a second gate the map line has to be
+newer than the first gate; for the loop that is the proof that it was
+translated again. interpret-only keeps no translation of the code, so it
+checks the values there but cannot notice an `ic ivau` that does nothing.
+
+**An `ic ivau` that does nothing is red.** `required_smc_proofs` in
+`expectations.json` gives, for each rewrite, the record that sees it and the
+value from before it. A case whose expectation would accept that value is
+refused when the file is loaded. `scripts/test_programs_smc.py` puts each old
+value into an otherwise complete made-up receipt and requires exactly that
+mismatch; the coverage job does the same with a copy of every real row. By hand,
+on the results of a run:
+
+```sh
+python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+    programs-inventory.json reference/native actual --mode two-gear \
+    --category threads-process-memory-order \
+    --mutate-label smc-ic-ivau-only/mmap/520/t0/r0 --mutate-value=17
+```
+
+**A stopped worker is located.** `cache-rewrite` case 2 in `tests/insn` hit its
+120-second deadline in every mode. The two worker cases have a deadline of 20
+seconds (`timeout` in their case entry). If one stops, all records before that
+are kept, and each missing one is reported as
+`stalled:20s@<syscall number>.<case>.<thread>.<round>`, the last completed
+record. This needs complete records that are an exact beginning of the scheduled
+order and a process that was still alive; any other timeout stays an ordinary
+failure. The text can be registered in `known-failures.txt` once measured, for
+exactly that place; none is registered now. The wait for the worker's exit has
+no timeout of its own, as in `pthread_join`, so that a lost wake-up shows.
+
+Not measured:
+
+- `smc/concurrent-patch-execute` stays pending. Running code while another
+  thread changes it, without synchronization, is only defined for a few
+  instructions (such as `b`, `bl`, `nop`); it needs a case of its own.
+- Changing two cache lines and maintaining one: the architecture does not say
+  which code runs then.
+- A missing `isb` or `dsb`. Removing one would not have to change a value.
+- `clone3` as such: `syscall/clone3` stays pending, one set of flags is not the
+  whole call.
