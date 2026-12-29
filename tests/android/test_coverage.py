@@ -1170,6 +1170,17 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(verdicts(message("f", differs)), {"f": "differs", "g": "same"})
         self.assertEqual(verdicts(message("f", "no member named 'f' in the global namespace")),
                          {"f": "not declared", "g": "same"})
+        # A name that the compiler replaced by a similar one was not compared, in either order of the messages.
+        gone = message("f", "no member named 'f' in the global namespace; did you mean 'g'?")
+        for more in (gone + message("f", differs), message("f", differs) + gone, gone + message("f", "anything")):
+            self.assertEqual(verdicts(more), {"f": "not declared", "g": "same"})
+        for reason in ("reference to overloaded function could not be resolved; did you mean to call it?",
+                       differs.replace("DIFFERS", "OTHER")):
+            self.assertEqual(verdicts(message("f", reason)), {"f": "cannot compare", "g": "same"})
+        self.assertEqual(check.judge("libx", {"f": "s", "g": "s", "h": "s"}, {"f": "same", "g": "not declared", "h": "cannot compare"},
+                                     lambda symbol, _: {"g": "no signature", "h": "differs"}[symbol]),
+                         ({"f": ("same", "-"), "g": ("not declared", "no signature"), "h": ("cannot compare", "differs")},
+                          ["libx: h: s differs from api_arm64.json"]))
         self.assertEqual(verdicts("/ndk/usr/include/x.h:3:1: error: unknown type name 'y'\n"), {"f": "same", "g": "same"})
         right = [i for i, (_, _, agrees) in enumerate(check.CONTROLS) if agrees]
         self.assertEqual({check.CONTROLS[i][0] for i in right}, {"signature_check_control", "signature_check_enum_control"})

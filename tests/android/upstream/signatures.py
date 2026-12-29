@@ -5,13 +5,15 @@
 The forwarding mocks take their expected values from the same tables, so they cannot notice a signature
 that is wrong there. The NDK compiler can: it only checks, nothing is linked or run. One line per function;
 the compiler's own message for that line says whether the two agree. A function that the headers do not
-declare is compared with the platform's api_arm64.json instead. The tables were generated from that file,
+declare, or declare in a way that cannot be compared (overloaded, variadic, a structure passed by value),
+is compared with the platform's api_arm64.json instead. The tables were generated from that file,
 so this second comparison finds an edited line but not a mistake in the source: it is not independent.
 
 What counts is what decides registers: pointer, float, and integer width and signedness. Of an enum only the
 width counts: the platform data that the tables come from calls every enum unsigned, also one with negative values.
 """
 import argparse
+import collections
 import json
 from pathlib import Path
 import re
@@ -122,7 +124,7 @@ def source(headers, defines, rows):
 
 
 def verdicts(diagnostics, filename, owners):
-    """same / differs / not declared, from the compiler's messages about each line."""
+    """same / differs / not declared / cannot compare, from the compiler's messages about each line."""
     result = dict.fromkeys(owners.values(), "same")
     if re.search(r": fatal error: ", diagnostics):
         raise ValueError("The compiler stopped early: " + re.search(r"^.*: fatal error: .*$", diagnostics, re.M)[0])
@@ -130,10 +132,14 @@ def verdicts(diagnostics, filename, owners):
         owner = owners.get(int(number)) if Path(path).name == filename else None
         if owner is None:
             continue  # In a header. The declarations after it are still read.
-        if re.search(r'^static.assert.*\bDIFFERS"?$', message):
-            result[owner] = "differs"
-        elif result[owner] != "differs":
+        # Whatever else the compiler says about a line, a function that does not exist was not compared.
+        if message.startswith("no member named "):
             result[owner] = "not declared"
+        elif result[owner] != "not declared":
+            if re.search(r'^static.assert.*\bDIFFERS"?$', message):
+                result[owner] = "differs"
+            elif result[owner] != "differs":
+                result[owner] = "cannot compare"
     for index, (name, signature, agrees) in enumerate(CONTROLS):
         if result.pop(index) != ("same" if agrees else "differs"):
             raise ValueError(f"The comparison does not work here: {name} {signature}")
@@ -183,15 +189,31 @@ def platform_verdict(api, symbol, signature):
                 ("float" if match[2] == "float" else "uint" if match[1] == "unsigned " else "int") + match[3])
     function = types.get(api["symbols"].get(symbol, {}).get("type"), {})
     if function.get("kind") != "function" or function.get("has_variadic_args"):
-        return "no signature to compare with"
+        return "no signature"
     wanted = [*(one(name) for name in function["params"]), one(function["return_type"])]
     arguments, result = classes(signature)
     found = [*arguments, result]
     if None in wanted or (len(wanted) != len(found) and not function["params"]):
-        return "no signature to compare with"
+        return "no signature"
     same = len(wanted) == len(found) and all(
         a == b or (a == "char8" and b in {"int8", "uint8"}) for a, b in zip(wanted, found))
     return "same" if same else "differs"
+
+
+def judge(lib, rows, found, platform):
+    """What each comparison said about each function, and what is wrong with this library's table.
+
+    found: verdicts() of the NDK headers. platform: function and signature -> platform_verdict()."""
+    results, wrong = {}, []
+    for symbol, signature in rows.items():
+        header = found[symbol]
+        # Only where the headers say nothing. The tables come from this file, so agreeing is no second opinion.
+        data = platform(symbol, signature) if header in {"not declared", "cannot compare"} else "-"
+        results[symbol] = header, data
+        if "differs" in (header, data):
+            wrong.append(f"{lib}: {symbol}: {signature} differs from "
+                         f"{'the NDK header' if header == 'differs' else 'api_arm64.json'}")
+    return results, wrong
 
 
 def main():
@@ -201,7 +223,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="Directory for the report and the compiler's messages")
     args = parser.parse_args()
     include = args.sysroot / "usr/include"
-    report, wrong, total = ["library\tfunction\tsignature in the table\tcompared with\tresult"], [], {}
+    report = ["library\tfunction\tsignature in the table\tNDK header\tapi_arm64.json (not independent)"]
+    wrong, headers_said, data_said = [], collections.Counter(), collections.Counter()
     for lib, (patterns, defines) in LIBS.items():
         rows = table_rows((API / lib / TABLE).read_text())
         api = json.loads((API / lib / "proxy/api_arm64.json").read_text())
@@ -210,26 +233,29 @@ def main():
         text, owners = source(headers, defines, rows)
         path = args.out / f"signatures-{lib}.cc"
         path.write_text(text)
-        done = sp.run([args.clang, "-std=c++20", "-fsyntax-only", "-ferror-limit=0", "-fno-color-diagnostics",
-                       "-fno-caret-diagnostics", "-w", str(path)], stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=600)
+        # Without -fno-spell-checking a function that the headers lack is replaced by one with a similar
+        # name, and the signature of that one is compared.
+        done = sp.run([args.clang, "-std=c++20", "-fsyntax-only", "-ferror-limit=0", "-fno-spell-checking",
+                       "-fno-color-diagnostics", "-fno-caret-diagnostics", "-w", str(path)],
+                      stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=600)
         path.with_suffix(".txt").write_text(done.stdout)
-        found = verdicts(done.stdout, path.name, owners)
-        count = {}
-        for symbol, signature in rows.items():
-            against, verdict = "NDK header", found[symbol]
-            if verdict == "not declared":
-                against, verdict = "api_arm64.json (not independent)", platform_verdict(api, symbol, signature)
-            report.append("\t".join((lib, symbol, signature, against, verdict)))
-            count[against, verdict] = count.get((against, verdict), 0) + 1
-            total[against, verdict] = total.get((against, verdict), 0) + 1
-            if verdict == "differs":
-                wrong.append(f"{lib}: {symbol}: {signature} differs from the {against}")
+        results, problems = judge(lib, rows, verdicts(done.stdout, path.name, owners),
+                                  lambda symbol, signature: platform_verdict(api, symbol, signature))
+        wrong += problems
+        report += ["\t".join((lib, symbol, rows[symbol], *said)) for symbol, said in results.items()]
+        said = collections.Counter(header for header, _ in results.values())
+        headers_said += said
+        data_said += collections.Counter(data for _, data in results.values() if data != "-")
         print(f"{lib}: {len(rows)} signatures, {len(headers)} headers: " +
-              ", ".join(f"{against}: {verdict} {n}" for (against, verdict), n in sorted(count.items())))
+              ", ".join(f"{verdict} {n}" for verdict, n in sorted(said.items())))
     (args.out / "signatures.tsv").write_text("\n".join(report) + "\n")
-    print("All: " + ", ".join(f"{against}: {verdict} {n}" for (against, verdict), n in sorted(total.items())))
+    print(f"All {headers_said.total()} against the NDK headers: " +
+          ", ".join(f"{verdict} {n}" for verdict, n in sorted(headers_said.items())))
+    print(f"The {data_said.total()} that the headers do not settle, against api_arm64.json (not independent): " +
+          ", ".join(f"{verdict} {n}" for verdict, n in sorted(data_said.items())))
+    print(f"Compared with neither: {data_said['no signature']}")
     print("\n".join(wrong), file=sys.stderr)
-    return bool(wrong) or not total.get(("NDK header", "same"))
+    return bool(wrong) or not headers_said["same"]
 
 
 if __name__ == "__main__":
