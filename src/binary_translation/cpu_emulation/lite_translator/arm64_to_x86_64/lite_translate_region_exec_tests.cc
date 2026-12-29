@@ -16039,6 +16039,46 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4SNaNInputDefaultsToQnan) {
   EXPECT_FLOAT_EQ(r[2], 1.0f);
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, FcmlaDoubleSoftwareRounding) {
+  // A nonzero operand below 2^-459 selects the same software path even
+  // on hosts with FMA3. Exercise it directly without changing host features.
+  static constexpr uint32_t insn = 0x6ec2c420;  // fcmla v0.2d, v1.2d, v2.2d, #0
+  auto check = [&](uint32_t fpcr, double a, double n, double m, uint64_t expected, uint32_t fpsr) {
+    state_.cpu.insn_addr = ToGuestAddr(&insn);
+    state_.cpu.cached_fpcr = fpcr;
+    state_.cpu.emulated_fpsr = 2u;
+    StoreVec2D(state_.cpu, 0, a, a);
+    StoreVec2D(state_.cpu, 1, n, 0.0);
+    StoreVec2D(state_.cpu, 2, m, m);
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80u, fpcr));
+    InterpretInsn(&state_);
+    const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    EXPECT_EQ(state_.cpu.v[0], (__uint128_t{expected} << 64) | expected);
+    EXPECT_EQ(flags, 2u | fpsr);
+  };
+  constexpr uint32_t kFz = 1u << 24;
+  for (uint32_t mode = 0; mode < 4; ++mode) {
+    SCOPED_TRACE(mode);
+    const auto fpcr = mode << 22;
+    // Exact cancellation and cancellation to a one-bit residual.
+    check(fpcr, -1.0, 0x1p-500, 0x1p500, mode == 2 ? 1ULL << 63 : 0, 0);
+    check(fpcr, -1.0, 0x1.0000000000001p-500, 0x1.ffffffffffffep499,
+          0xb970000000000000ULL, 0);
+    // Ties at even and odd significands, then a distant sticky bit.
+    check(fpcr, 1.0, 0x1p-500, 0x1p447, 0x3ff0000000000000ULL + (mode == 1), 0x10);
+    check(fpcr, 0x1.0000000000001p0, 0x1p-500, 0x1p447,
+          0x3ff0000000000001ULL + (mode < 2), 0x10);
+    check(fpcr | kFz, -0.5, 0x1p-1022, 0x1p-1022,
+          0xbfe0000000000000ULL - (mode == 1 || mode == 3), 0x10);
+    // Overflow to infinity or the largest finite value.
+    check(fpcr, 0x1p-1022, 0x1p1023, 2.0, 0x7ff0000000000000ULL - (mode >= 2), 0x14);
+  }
+  check(0, 0, 0x1p-1022, -0.5, 0x8008000000000000ULL, 0);
+  check(kFz, 0, 0x1p-1022, -0.5, 1ULL << 63, 8);
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, FcmlaFusedPairsAndFlags) {
   if (!host_platform::kHasFMA) GTEST_SKIP();
   auto pair = [](uint64_t lo, uint64_t hi) { return (__uint128_t{hi} << 64) | lo; };

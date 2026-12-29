@@ -1137,41 +1137,106 @@ class Interpreter {
     }
   }
 
+  // FCMLA double fallback for tiny inputs and hosts without FMA3. A
+  // software libm fma may read the x87 rounding mode instead of MXCSR.
+  // The inputs are finite, with FPCR.FZ already applied.
+  double FcmlaFiniteDouble(double a, double n, double m) {
+    using Wide = __uint128_t;
+    constexpr uint64_t kSign = uint64_t{1} << 63;
+    constexpr uint64_t kOne = uint64_t{1} << 52;
+    const uint32_t fpcr = state_->cpu.cached_fpcr;
+    auto& fpsr = state_->cpu.emulated_fpsr;
+    const unsigned mode = (fpcr >> 22) & 3;
+    const bool product_negative = std::signbit(n) != std::signbit(m);
+    const bool addend_negative = std::signbit(a);
+    auto unpack = [](double x) {
+      uint64_t bits = std::bit_cast<uint64_t>(x);
+      int exp = (bits >> 52) & 0x7ff;
+      uint64_t frac = (bits & (kOne - 1)) | (exp ? kOne : 0);
+      return std::pair{frac, (exp ? exp : 1) - 1075};
+    };
+    auto [nx, ne] = unpack(n);
+    auto [mx, me] = unpack(m);
+    auto [ax, ae] = unpack(a);
+    Wide product = Wide{nx} * mx;
+    if (!product) {
+      if (ax || product_negative == addend_negative) return a;
+      return mode == 2 ? -0.0 : 0.0;
+    }
+
+    // Place the larger leading bit at bit 126, reserving bit 127 for
+    // carry. A product has at most 106 bits, so alignment loses bits
+    // only when the two terms are too far apart for deep cancellation.
+    auto top = [](Wide x) {
+      uint64_t hi = x >> 64;
+      return hi ? 127 - std::countl_zero(hi) : 63 - std::countl_zero(uint64_t(x));
+    };
+    int high = ne + me + top(product);
+    if (ax && ae + top(ax) > high) high = ae + top(ax);
+    const int unit = high - 126;
+    auto align = [unit](Wide x, int exp) -> Wide {
+      if (!x) return 0;
+      const int shift = unit - exp;
+      if (shift <= 0) return x << -shift;
+      if (shift >= 128) return 1;
+      return (x >> shift) | ((x << (128 - shift)) != 0);
+    };
+    product = align(product, ne + me);
+    const Wide addend = align(ax, ae);
+    const bool negative = product >= addend ? product_negative : addend_negative;
+    Wide sum;
+    if (product_negative == addend_negative) {
+      sum = product + addend;
+    } else {
+      sum = product >= addend ? product - addend : addend - product;
+      if (!sum) return mode == 2 ? -0.0 : 0.0;
+    }
+    const uint64_t sign = negative ? kSign : 0;
+    const int exponent = unit + top(sum);
+    const bool tiny = exponent < -1022;
+    if (tiny && (fpcr & (1u << 24))) {
+      fpsr |= 1u << 3;  // Flush before rounding, without IXC.
+      return std::bit_cast<double>(sign);
+    }
+
+    const int shift = (tiny ? -1022 : exponent) - 52 - unit;
+    uint64_t rounded;
+    const bool away = mode == (negative ? 2u : 1u);
+    if (shift <= 0) {
+      rounded = sum << -shift;
+    } else {
+      rounded = shift < 128 ? sum >> shift : 0;
+      const Wide tail = shift < 128 ? sum << (128 - shift) : 1;
+      if (tail) {
+        fpsr |= (1u << 4) | (tiny ? 1u << 3 : 0u);
+        constexpr Wide kHalf = Wide{1} << 127;
+        if (away || (mode == 0 && (tail > kHalf || (tail == kHalf && (rounded & 1))))) ++rounded;
+      }
+    }
+    if (exponent > 1023 || (exponent == 1023 && rounded == 2 * kOne)) {
+      fpsr |= (1u << 2) | (1u << 4);  // OFC and IXC
+      constexpr uint64_t kInf = 0x7ff0000000000000ULL;
+      return std::bit_cast<double>(sign | (mode == 0 || away ? kInf : kInf - 1));
+    }
+    // The implicit bit and any rounding carry contribute to the exponent.
+    uint64_t base = tiny ? 0 : static_cast<uint64_t>(exponent + 1022) << 52;
+    return std::bit_cast<double>(sign | (base + rounded));
+  }
+
   double FcmlaDouble(double a, double n, double m) {
     FpCheckFlushedInputs({a, n, m});
+    a = FpFlushInput(a);
+    n = FpFlushInput(n);
+    m = FpFlushInput(m);
+    if (!std::isfinite(a) || !std::isfinite(n) || !std::isfinite(m)) return FpMulAdd(a, n, m);
 #if defined(__x86_64__)
-    // Arm detects tininess before rounding. With FZ it flushes even an exact
-    // tiny result and sets UFC alone, whereas x86 FTZ sets both UE and PE.
-    constexpr uint64_t kSign = uint64_t{1} << 63;
-    constexpr uint64_t kMin = uint64_t{1} << 52;
-    const bool fz = state_->cpu.cached_fpcr & (1u << 24);
-    uint32_t before = 0;
-    if (fz) asm volatile("stmxcsr %0" : "=m"(before));
-    double result = FpMulAdd(a, n, m);
-    const auto mag = std::bit_cast<uint64_t>(result) & ~kSign;
-    if (mag == kMin || (fz && mag < kMin)) {
-      // Truncation without FTZ distinguishes an exact cancellation from
-      // a tiny result rounded up to the smallest normal (or down to zero).
-      uint32_t after;
-      asm volatile("stmxcsr %0" : "=m"(after));
-      const uint32_t truncate = (after & ~0x803fu) | 0x6000u;
-      asm volatile("ldmxcsr %0" : : "m"(truncate));
-      const auto bits = std::bit_cast<uint64_t>(HostFma(n, m, a));
-      uint32_t status;
-      asm volatile("stmxcsr %0" : "=m"(status));
-      if ((bits & ~kSign) < kMin && ((bits & ~kSign) || (status & 0x20u))) {
-        state_->cpu.emulated_fpsr |= 1u << 3;
-        if (fz) {
-          result = std::bit_cast<double>(bits & kSign);
-          after = before;
-        }
-      }
-      asm volatile("ldmxcsr %0" : : "m"(after));
+    auto ordinary = [](double x) { return x == 0 || std::abs(x) >= 0x1p-459; };
+    if (host_platform::kHasFMA && host_platform::kHasAVX && ordinary(a) && ordinary(n) &&
+        ordinary(m)) {
+      return HostFma(n, m, a);
     }
-    return result;
-#else
-    return FpMulAdd(a, n, m);
 #endif
+    return FcmlaFiniteDouble(a, n, m);
   }
 
   template <typename F>
