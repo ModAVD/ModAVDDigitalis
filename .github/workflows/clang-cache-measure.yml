@@ -1,0 +1,107 @@
+name: Independent Clang cache measurement
+
+on:
+  push:
+    branches: [digitalis-clang-cache-measure-20261229-unique]
+
+permissions: {}
+
+jobs:
+  cold:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
+      bytes: ${{ steps.manifest.outputs.bytes }}
+    steps:
+      - name: Fetch pinned packaging tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          packaging="$RUNNER_TEMP/clang-measure-packaging"
+          pin=631dc9b3fae1a55bff2aa9f67bc546a09c3365fc
+          git init -q "$packaging"
+          git -C "$packaging" fetch -q --depth 1 https://github.com/DigitalisX64/digitalis_prebuilts "$pin"
+          git -C "$packaging" checkout -q --detach "$pin"
+          test "$(git -C "$packaging" rev-parse HEAD)" = "$pin"
+
+      - name: Cold download Clang with original sparse-fetch routine
+        shell: bash
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          python3 -I -B - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          temp = Path(os.environ["RUNNER_TEMP"])
+          sys.path.insert(0, str(temp / "clang-measure-packaging" / "scripts"))
+          import fetch_source
+          import lock
+          version = lock.get_version(lock.load_lock(lock.DEFAULT_LOCK), "android17")
+          project = lock.get_project(version, "prebuilts/clang/host/linux-x86")
+          assert project["commit"] == "29182889399818f97baa65ea238c80e8117981eb"
+          assert project["url"] == "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86"
+          clang = ["clang-r584948b"]
+          assert lock.resolve_sparse(project, clang, ()) == ("cone", ["soong", "clang-r584948b", "clang-stable", "llvm-binutils-stable"])
+          top = temp / "clang-cache-measure"
+          top.mkdir(exist_ok=False)
+          fetch_source.fetch_project(top, project, clang, ())
+          PY
+          echo "cold_fetch_seconds=$(($(date +%s)-start))"
+      - name: Record complete input manifest
+        id: manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/clang-cache-measure/prebuilts/clang/host/linux-x86"
+          test ! -e .git
+          bytes=$(du --apparent-size -B1 -s . | cut -f1)
+          digest=$({ LC_ALL=C find . -printf '%y %m %P %l\n' | LC_ALL=C sort; find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; } | sha256sum | cut -d' ' -f1)
+          echo "bytes=$bytes" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+          echo "digest=$digest" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+          echo "files=$(find . -type f | wc -l)"
+      - name: Save isolated experimental cache
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/clang-cache-measure/prebuilts/clang/host/linux-x86
+          key: clang-experiment-v1-${{ github.run_id }}-${{ github.run_attempt }}-291828893998
+
+  warm:
+    needs: cold
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Verify fresh runner has no cached inputs
+        shell: bash
+        run: test ! -e "$RUNNER_TEMP/clang-cache-measure"
+      - name: Restore exact isolated experimental cache
+        id: restore
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/clang-cache-measure/prebuilts/clang/host/linux-x86
+          key: clang-experiment-v1-${{ github.run_id }}-${{ github.run_attempt }}-291828893998
+          fail-on-cache-miss: true
+      - name: Verify every restored file, mode and symlink against cold manifest
+        shell: bash
+        env:
+          EXPECTED_DIGEST: ${{ needs.cold.outputs.digest }}
+          EXPECTED_BYTES: ${{ needs.cold.outputs.bytes }}
+          CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          test "$CACHE_HIT" = true
+          cd "$RUNNER_TEMP/clang-cache-measure/prebuilts/clang/host/linux-x86"
+          test ! -e .git
+          bytes=$(du --apparent-size -B1 -s . | cut -f1)
+          digest=$({ LC_ALL=C find . -printf '%y %m %P %l\n' | LC_ALL=C sort; find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; } | sha256sum | cut -d' ' -f1)
+          echo "bytes=$bytes expected=$EXPECTED_BYTES"
+          echo "digest=$digest expected=$EXPECTED_DIGEST"
+          test "$digest" = "$EXPECTED_DIGEST"
+          # Directory sizes can vary independently of contents after extraction.
+          echo "cache_hit=true; complete content manifest identical" >> "$GITHUB_STEP_SUMMARY"
+          echo "bytes=$bytes digest=$digest" >> "$GITHUB_STEP_SUMMARY"
