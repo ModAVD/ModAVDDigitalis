@@ -137,3 +137,41 @@ The added FRINTA/FRINTN (158/68 variants per mode), FCVTAS/AU (158/115), FCVTNS/
 #### Integer and double-rounding follow-up boundary
 
 The next append starts at `double_fixed_start` and retains every previous fixed byte. Its future measured transition is `transition-fp-double-rounding.tsv`; the independent stage audit checks each earlier stage on its own prefix before this append. The ordinary finite arithmetic hypotheses are descriptive receipts from actual independent reference/guest outputs, not accepted values or a translated implementation diagnosis. The new registry contains no predicted or unmeasured errors.
+
+#### Measured integer and double-rounding boundaries
+
+[Run 52445003070](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52445003070), head `2a89664191c2cf7cbea64eee2ed2f810bbae0eea`, actual CI merge base `aff3466642a569eb263a30ecfa0e01e88604367a`: all 17 native ARM and 17 QEMU FP/vector references passed. The fixed-seed extension contains 2,317 variant rows and 31,767 additional inputs per mode (95,301 independent numerical observations in total); these include plain and chained fixtures. Of 51 retrieved FP/vector candidate registries, 46 differ and are copied verbatim. Independent comparison of all 29,895 historical registered rows retained 27,914 unchanged and 1,981 append-only, with zero new keys, vanished errors, historical case/tier/field/expected/actual changes or audit exceptions. All 1,981 failed variant/mode results contain only `new-input errors`, and every addition is within `double_fixed_start` with matching native ARM/QEMU results. The older transition tables remain byte-for-byte identical; [the new transition](transition-fp-double-rounding.tsv) records exact case ranges and earlier/later fingerprints.
+
+| Mode | Variants / added fixed inputs | Rows with additions | New wrong fixed inputs | Genuine value differences | NaN only | NaN + flags | Flags only |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Interpreter | 2,317 / 31,767 | 809 | 12,777 | 2,218 | 0 | 0 | 10,559 |
+| Lite or interpreter | 2,317 / 31,767 | 707 | 6,236 | 856 | 0 | 0 | 5,380 |
+| Two-gear | 2,317 / 31,767 | 465 | 5,853 | 647 | 0 | 0 | 5,206 |
+| Total | 6,951 / 95,301 | 1,981 | 24,866 | 3,721 | 0 | 0 | 21,145 |
+
+70,435 new observations match the complete reference result; every mismatch, including flags-only differences, remains an exact wrong observation, not a pass. Numerical cases include wrong values with or without flag differences. All of these appended cases use FPCR=0. The mode rows count input states; the following diagnostic counts instead count distinguishable **lanes** and must not be added to the wrong-input count. A match to a staged mathematical candidate means the measured result is **consistent with that algorithm's result**, not that the implementation route has been established. The dual-reference full-state comparison remains unchanged.
+
+**FP16 fused operations.** All of the distinguishable `via-FP32` lanes for these seven operations in lite/two-gear equal the result of rounding the exact fused value to FP32 and then to FP16; the same candidates in interpreter mode equal the direct result. The counts below are per mode (direct or matching that alternative, respectively).
+
+| Instruction | Interpreter: direct | Lite: consistent with FP32 then FP16 | Two-gear: consistent with FP32 then FP16 |
+|---|---:|---:|---:|
+| FMLA | 246 | 246 | 246 |
+| FMLS | 186 | 186 | 186 |
+| FMADD | 1 | 1 | 1 |
+| FMSUB | 1 | 1 | 1 |
+| FNMADD | 2 | 2 | 2 |
+| FNMSUB | 2 | 2 | 2 |
+| FCMLA | 360 | 360 | 360 |
+| Total | 798 | 798 | 798 |
+
+Measured example: `1fc20c20`, `fmadd h0,h1,h2,h3`, input case 731, FPCR=0, H1=`3e00`, H2=`3c01`, H3=`8001`; native/QEMU H0=`3e01`, two-gear actual heavy H0=`3e02` (the FP32-then-FP16 candidate). These are full actual register receipts, not predicted failures.
+
+**Integer conversion.** Each mode has 36 SCVTF and 18 UCVTF distinguishable half-precision lanes consistent with the FP32-then-FP16 result. Those matches are in `#fbits` forms. Unscaled integers within the finite FP16 range are exactly representable in FP32, so that comparison cannot exhibit this particular intermediate-rounding effect. Other observed integer conversion differences do not thereby demonstrate double rounding. Of the 180 distinguishable `via-FP64` conversion lanes per mode (120 SCVTF, 60 UCVTF, integer-to-single), all match the direct result, not the staged candidate. For the measured fixed-point example `1ec28020` `scvtf h0,w1,#32`, interpreter case 179, W1=`02004001`, expected H0=`2001`, actual `2000`, consistent with the FP32 intermediary candidate.
+
+**Rounded-product hypotheses.** The independent reference remains fused. In interpreter mode, the measured lanes consistent with a separately rounded product are FMLA 310/3,269, FMADD 1/634, FNMADD 3/608 and FRECPS 49/1,683; another 49 FRECPS lanes match neither candidate, and 1,585 match the direct value. FCMLA also has 1,289/3,633 such lanes in interpreter and 973/3,633 in each of lite/two-gear. The remaining FCMLA lanes match the direct result. These are distinct from the separate FP32-to-FP16 fused-value candidates above. Other interpreter FMLA/FMLS/FMADD/FMSUB/FNMADD/FNMSUB numerical differences on new inputs are separately registered rather than automatically attributed to either hypothesis.
+
+**Repeated and negative findings.** Ordinary FP16 arithmetic in interpreter mode again gives numerical differences consistent with the previously observed truncation pattern; the actual state, including flags, is registered. Plain UCVTF `.2s` and `.4s` produce 39 and 170 wrong numerical input states, respectively, solely in the lite mode; a further 11 UCVTF `.8h` ordinary wrong numerical inputs in each mode are not a distinguishable FP32 intermediary claim. Scalar FCVT D→H has 4/8 distinguishable lanes matching the FP32-then-FP16 algorithm in interpreter mode and 8/8 in both lite and two-gear. The S→H interpreter results also include 76/152 matches to the explicitly hypothetical p16 intermediate precision; this is not evidence that such a format exists in the implementation. For the D→S hypothetical p40 candidate, 272/272 lanes per mode match the direct result.
+
+No staged-match observation was found on the distinguishable FCVTN/FCVTN2 inputs (6,352 direct lanes per mode across the hypothetical p16/p40 candidates), BFCVT/BFCVTN/BFCVTN2 (5,648 direct lanes per mode against the FP16 candidate), or FRSQRTS (520 direct rounded-product comparison lanes per mode across scalar/vector; ordinary FP16 numerical discrepancies still exist). For FADD, FSUB, FMUL, FDIV, FSQRT (and FMULX), the finite input construction did **not** yield distinguishable direct-vs-FP32-staged values; the actual ordinary boundary tests and wrong results remain, but this is not proof of correct rounding or proof against all double rounding. These measurements do not establish correctness for unexercised input spaces.
+
+The branch-direction summary has no unproved search miss: the 1,116 bidirectional and 180 unconditional AL/NV mode receipts are distinct from the 144 architecturally excluded-direction receipts (72 ANDS/BICS C/V, 60 ANDS #1 N, 12 ADDS #1 C/Z). Three previous unmeasured topology modes remain separate. First full CI returned 46 FP/vector failures and two aggregate failures by design while new errors were unregistered, with 194 successes and two conditionally skipped jobs; another full CI approval is required after exact registration. Weekly random-tail FPCR balancing is a fixture requirement checked by the quick protocol; this fixed matrix is not a weekly execution claim.
