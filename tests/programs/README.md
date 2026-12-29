@@ -787,8 +787,8 @@ with both independent native and actual raw receipts. Linux also recorded
 all three independently in each translated mode in completed CI 52455682675.
 The separate Linux named-case results are measured known-wrong. In Batch 8
 the generic table is wired to recheck the raw native and actual receipts
-for the three tested names; the new table status is pending its own hosted
-CI. The not-reached replaced-image identity and distinct executable-name
+for the three tested names; run 52520811650 shows them as known wrong in every
+mode. The not-reached replaced-image identity and distinct executable-name
 case remain explicitly untested, and no known-wrong result counts as correct.
 
 The same run measured the ordinary self-signal reset query retaining the
@@ -898,8 +898,10 @@ after the change, and the product already drops the whole page there: with an
 `ic ivau` that does nothing they would still pass.
 
 The eight cases in `smc_cases.h` (228 observations per mode) use one page that
-is readable, writable and executable from the start. **Results are pending the
-first hosted run**; nothing here says that they pass. They are in the
+is readable, writable and executable from the start. In hosted run
+[52520811650](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52520811650)
+all of them had the right value in all three modes. `smc-munmap-remap` was
+changed after that run, see below. They are in the
 `threads-process-memory-order` shard.
 
 | Case | Records | What it measures |
@@ -911,7 +913,7 @@ first hosted run**; nothing here says that they pass. They are in the
 | `smc-ic-ivau-other-thread` | 107 | Thread A rewrites and publishes with store-release. Thread B, which has run the function hot, sees that with load-acquire, does its own `isb` and calls. 32 rounds. |
 | `smc-worker-rewrite` | 20 | A worker from raw `clone` rewrites what the main thread has run hot. Every step has its own record. |
 | `smc-worker-rewrite-clone3` | 20 | The same worker from raw `clone3`, with the thread ID flags of glibc's `pthread_create`. |
-| `smc-munmap-remap` | 29 | Other code at an address that was unmapped in between: anonymous memory, then two pages of an own memfd. |
+| `smc-munmap-remap` | 29 | Other code at an address that was unmapped in between: anonymous memory, then at another address two pages of an own memfd. |
 
 **No system call hides the effect.** In the first five cases there is none
 between a rewrite and the calls that follow it. In the worker cases the steps
@@ -923,7 +925,10 @@ kernel also synchronizes a real ARM CPU, so these two cases say nothing about
 rounds map file pages as read-only code and do no cache maintenance in the
 probe, as with `dlclose` and `dlopen`: Linux does that for a new executable
 file mapping, and in the product only `munmap`/`mmap` can drop the old
-translation.
+translation. These two rounds have an address of their own. In the first version
+they shared the one of the first two rounds, and in lite mode the line of the map
+taken as proof at the second gate belonged to the code of round 2, which was
+already unmapped. `distinct_addresses` in `expectations.json` refuses that.
 
 **The old code really was translated.** The probe stops before each rewrite
 until the harness has found the mode's own tier in the runtime's map: an
@@ -948,8 +953,9 @@ python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
     --mutate-label smc-ic-ivau-only/mmap/520/t0/r0 --mutate-value=17
 ```
 
-**A stopped worker is located.** `cache-rewrite` case 2 in `tests/insn` hit its
-120-second deadline in every mode. The two worker cases have a deadline of 20
+**A stopped worker is located.** `cache-rewrite` case 2 in `tests/insn` used to hit
+its 120-second deadline in every mode, because `clone3` did not pass `child_tid`
+for `CLONE_CHILD_CLEARTID` alone. The two worker cases have a deadline of 20
 seconds (`timeout` in their case entry). If one stops, all records before that
 are kept, and each missing one is reported as
 `stalled:20s@<syscall number>.<case>.<thread>.<round>`, the last completed

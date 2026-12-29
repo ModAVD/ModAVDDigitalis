@@ -163,9 +163,10 @@ included in that inventory. Optional matrices report bad signal metadata
 separately instead of hiding a feature-advertisement mismatch.
 
 The scheduled cache cases rewrite one constant-return leaf on one page and across two
-pages. The worker-thread case remains in the fixture but is explicitly pending:
-physical Arm and QEMU complete it, while all three guest modes hit its 120 s
-deadline after the rewrite in runs 52250665066 and 52259342933. Each mapping follows write then execute;
+pages. In the third case a worker thread does the rewrite. All three guest modes
+used to hit its 120 s deadline (runs 52250665066 and 52259342933): the rewrite was
+fine, but `clone3` lost `child_tid`, so the join never returned. It is required
+since that is fixed. Each mapping follows write then execute;
 no mapping is writable and executable at once. The two-gear run must show
 a covering installed heavy region before it changes the code. Since mprotect
 also participates, a pass demonstrates the complete publication sequence, not

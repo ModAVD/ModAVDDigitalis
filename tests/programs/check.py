@@ -121,13 +121,17 @@ def smc_requirements(spec):
     gates: length in bytes of the span proven at each gate. stale: records whose
     value before the rewrite is known; expected_spec refuses a case that would
     accept one, since it could not tell an IC IVAU that does nothing.
+    distinct_addresses: each gate proves code at an address of its own. Needed
+    where other code ran between the gates: at a shared address its translation
+    would pass for one of the code at the second gate.
     """
     groups = spec.get("required_smc_proofs", {})
     names = {name for name in spec.get("cases", {}) if name.startswith("smc-")}
     if not isinstance(groups, dict) or set(groups) != names:
         raise ValueError("Every code-rewriting case must declare its installed-code proof")
     for name, item in groups.items():
-        if (not isinstance(item, dict) or set(item) != {"gates", "stale"} or
+        if (not isinstance(item, dict) or set(item) - {"distinct_addresses"} != {"gates", "stale"} or
+                item.get("distinct_addresses", True) is not True or
                 not isinstance(item["gates"], list) or not 1 <= len(item["gates"]) <= 2 or
                 any(type(n) is not int or n % 4 or not 8 <= n <= 64 for n in item["gates"]) or
                 not isinstance(item["stale"], list) or not item["stale"] or
@@ -1039,6 +1043,9 @@ def has_smc_proof(oracle, mode, requirement):
         tier = SMC_TIERS[mode]
         if (oracle["smc-mode"] != mode or proof["pid"] != values["pid"] or
                 [gate["length"] for gate in proof["gates"]] != requirement["gates"]):
+            return False
+        if (requirement.get("distinct_addresses") and
+                len({gate["address"] for gate in proof["gates"]}) != len(proof["gates"])):
             return False
         released = 0
         for number, gate in enumerate(proof["gates"], 1):
@@ -2258,6 +2265,14 @@ def summarize(args):
                 actual["smc-proof"], gates=[*gates[:-1], dict(gates[-1], installed=None)])})
             if has_smc_proof(broken, mode, requirement):
                 failures.append(f"{name}/{mode}: negative control accepted absent installed code")
+            if requirement.get("distinct_addresses"):
+                shared = gates[0]["address"]
+                broken = dict(actual, values=dict(
+                    actual["values"], **{f"smc-gate-{len(gates)}-address": shared}), **{
+                    "smc-proof": dict(actual["smc-proof"], gates=[*gates[:-1], dict(
+                        gates[-1], address=shared, installed=gates[0]["installed"])])})
+                if has_smc_proof(broken, mode, requirement):
+                    failures.append(f"{name}/{mode}: negative control accepted code of an earlier mapping")
     refs, refs_by_group, values_by_group = {}, {}, {}
     for mode, report in reports.items():
         seen, by_group = {}, {}

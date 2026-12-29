@@ -76,8 +76,9 @@ class CodeRewritingCases(unittest.TestCase):
         """What a correct run of the harness would have recorded."""
         tier = self.check.SMC_TIERS[mode]
         values, gates = {"pid": PID}, []
-        for number, length in enumerate(self.spec["required_smc_proofs"][name]["gates"], 1):
-            address = 0x7f0000001040
+        requirement = self.spec["required_smc_proofs"][name]
+        for number, length in enumerate(requirement["gates"], 1):
+            address = 0x7f0000001040 + (0x100000 * number if requirement.get("distinct_addresses") else 0)
             values[f"smc-gate-{number}-address"] = address
             line = f"0x40001000 0x80 _{tier}_{address:#x}+{length}" if tier else None
             gates.append({"address": address, "length": length, "installed": line,
@@ -236,6 +237,31 @@ class CodeRewritingCases(unittest.TestCase):
                     self.assertFalse(self.check.has_smc_proof(oracle, mode, requirement))
         self.assertFalse(self.check.has_smc_proof(self.oracle(name, "native"), "two-gear", requirement))
         self.assertFalse(self.check.has_smc_proof(None, "two-gear", requirement))
+
+    def test_translation_of_an_earlier_mapping_is_refused(self):
+        """Other code ran at the first address after the first gate was released."""
+        name = "smc-munmap-remap"
+        requirement = self.spec["required_smc_proofs"][name]
+        for mode in ("lite-translate-or-interpret", "two-gear"):
+            tier = self.check.SMC_TIERS[mode]
+            with self.subTest(mode=mode):
+                oracle = self.oracle(name, mode)
+                self.assertTrue(self.check.has_smc_proof(oracle, mode, requirement))
+                first, second = oracle["smc-proof"]["gates"]
+                # A longer region at the old address does not cover the new one.
+                second["installed"] = f"0x40001000 0x80 _{tier}_{first['address']:#x}+12"
+                self.assertFalse(self.check.has_smc_proof(oracle, mode, requirement))
+                # Nor may the file code be put back to the old address, where it would.
+                second["address"] = first["address"]
+                oracle["values"]["smc-gate-2-address"] = first["address"]
+                self.assertTrue(self.check.installed_line(
+                    second["installed"], tier, second["address"], second["address"] + 8))
+                self.assertFalse(self.check.has_smc_proof(oracle, mode, requirement))
+        mapped = {row["round"]: row["expected"] for row in self.spec["records"]
+                  if (row["group"], row["nr"], row["case"]) == (name, 222, 505)}
+        self.assertEqual(mapped[1], mapped[2])
+        self.assertEqual(mapped[3], mapped[4])
+        self.assertNotEqual(mapped[1], mapped[3])
 
     def test_partial_lite_region_counts_and_other_names_do_not(self):
         covers = self.check.installed_line

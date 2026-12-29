@@ -19,6 +19,9 @@
 /* Far below any address the kernel picks itself: nothing else in the process
  * can move into the hole between munmap and the next mmap. */
 #define SMC_REMAP_ADDRESS INT64_C(0x2000000000)
+/* The file rounds use an address where nothing ran before, so that a line of
+ * the map for it can only be a translation of the file's own code. */
+#define SMC_REMAP_FILE_ADDRESS INT64_C(0x2000100000)
 #define SMC_RET UINT32_C(0xd65f03c0)
 
 typedef unsigned (*smc_fn)(void);
@@ -392,15 +395,16 @@ void smc_worker(void) {
 
 /* 7. Another function at an address that was unmapped in between. Rounds 1 and 2
  * use anonymous memory with the usual maintenance. Rounds 3 and 4 map two
- * different pages of an own file as read-only code, as dlclose and dlopen do:
+ * different pages of an own file at one other address as read-only code, as
+ * dlclose and dlopen do:
  * the probe does no cache maintenance there, so only munmap/mmap can drop what
  * was translated before. */
-static volatile uint32_t *smc_map_again(unsigned round, unsigned long page, int prot,
-                                        int flags, long fd, unsigned long offset) {
-    const long at = SYS(mmap, SMC_REMAP_ADDRESS, page, prot,
+static volatile uint32_t *smc_map_again(unsigned round, long wanted, unsigned long page,
+                                        int prot, int flags, long fd, unsigned long offset) {
+    const long at = SYS(mmap, wanted, page, prot,
                         MAP_PRIVATE | MAP_FIXED_NOREPLACE | flags, fd, offset);
     REC_T(mmap, 505, 0, round, at);
-    if (at != SMC_REMAP_ADDRESS) finish(185);
+    if (at != wanted) finish(185);
     return (volatile uint32_t *)(uintptr_t)at;
 }
 static void smc_unmap(unsigned round, volatile uint32_t *code, unsigned long page) {
@@ -411,7 +415,8 @@ static void smc_unmap(unsigned round, volatile uint32_t *code, unsigned long pag
 static void check_smc_remap(void) {
     const unsigned long page = b4_pagesize();
     volatile uint32_t *code =
-        smc_map_again(1, page, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANONYMOUS, -1, 0);
+        smc_map_again(1, SMC_REMAP_ADDRESS, page, PROT_READ | PROT_WRITE | PROT_EXEC,
+                      MAP_ANONYMOUS, -1, 0);
     const smc_fn f = smc_function(code);
     code[0] = smc_movz(17);
     code[1] = SMC_RET;
@@ -419,7 +424,8 @@ static void check_smc_remap(void) {
     smc_record_warm(0, 1, smc_call(f, SMC_WARM_CALLS, 17));
     smc_gate(0, code, 2);
     smc_unmap(1, code, page);
-    code = smc_map_again(2, page, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANONYMOUS, -1, 0);
+    code = smc_map_again(2, SMC_REMAP_ADDRESS, page, PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_ANONYMOUS, -1, 0);
     REC_T(mmap, 506, 0, 2, code[0]);
     code[0] = smc_movz(23);
     code[1] = smc_add(6);
@@ -436,12 +442,13 @@ static void check_smc_remap(void) {
     REC(ftruncate, 500, SYS(ftruncate, fd, 2 * page, 0, 0, 0, 0));
     REC_T(pwrite64, 500, 0, 3, SYS(pwrite64, fd, words[0], sizeof(words[0]), 0, 0, 0));
     REC_T(pwrite64, 500, 0, 4, SYS(pwrite64, fd, words[1], sizeof(words[1]), page, 0, 0));
-    code = smc_map_again(3, page, PROT_READ | PROT_EXEC, 0, fd, 0);
-    smc_record_warm(0, 3, smc_call(f, SMC_WARM_CALLS, 31));
+    code = smc_map_again(3, SMC_REMAP_FILE_ADDRESS, page, PROT_READ | PROT_EXEC, 0, fd, 0);
+    const smc_fn g = smc_function(code);
+    smc_record_warm(0, 3, smc_call(g, SMC_WARM_CALLS, 31));
     smc_gate(1, code, 2);
     smc_unmap(3, code, page);
-    code = smc_map_again(4, page, PROT_READ | PROT_EXEC, 0, fd, page);
-    r = smc_call(f, SMC_CALLS, 43);
+    code = smc_map_again(4, SMC_REMAP_FILE_ADDRESS, page, PROT_READ | PROT_EXEC, 0, fd, page);
+    r = smc_call(g, SMC_CALLS, 43);
     smc_record_new(0, 4, r);
     smc_unmap(4, code, page);
     close_fd(fd);
