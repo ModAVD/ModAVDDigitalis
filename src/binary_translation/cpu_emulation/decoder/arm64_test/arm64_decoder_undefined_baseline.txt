@@ -68,6 +68,7 @@ famax
 famin
 fclamp
 fcvt
+fcvtn
 fcvtn2
 fdot
 fmaxnmv

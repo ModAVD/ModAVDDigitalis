@@ -240,7 +240,7 @@ fcvtl 128 128 128
 fcvtl2 128 128 128
 fcvtms 128 126 123
 fcvtmu 71 69 69
-fcvtn 128 128 127
+fcvtn 128 127 127
 fcvtn2 128 127 127
 fcvtns 128 121 81
 fcvtnu 40 39 39
@@ -271,7 +271,7 @@ fmlal2 54 0 0
 fmlalb 3 0 0
 fmlall 3 0 0
 fmlalltb 1 0 0
-fmlalltt 2 1 0
+fmlalltt 2 0 0
 fmlalt 3 0 0
 fmls 128 128 125
 fmlsl 6 0 0

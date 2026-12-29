@@ -433,11 +433,12 @@ TEST(Arm64DecoderTest, ReservedDataProcessingAndBranches) {
 }
 
 TEST(Arm64DecoderTest, HalfComplexRequiresU) {
-  // The FP8 encodings share the old dispatch, but cannot use FP16 FCMA.
-  for (uint32_t word : {0x0e4ef709u, 0x4e54c5d6u}) {
-    EXPECT_FALSE(Decode(word).fcma_u);
-    EXPECT_TRUE(Decode(word | (1u << 29)).fcma_u);
+  // FEAT_FP8 has the encodings with U=0: fcvtn, fmlalltt and fmlalb.
+  for (uint32_t word : {0x0e4ef709u, 0x4e54c5d6u, 0x0ec2fc20u}) {
+    EXPECT_STREQ(Decode(word).name, "Undefined") << std::hex << word;
   }
+  EXPECT_TRUE(Decode(0x2e4ef709u).fcma_u);
+  EXPECT_TRUE(Decode(0x6e54c5d6u).fcma_u);
 }
 
 TEST(Arm64DecoderTest, FhmVector) {

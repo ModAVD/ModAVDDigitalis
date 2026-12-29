@@ -3647,8 +3647,7 @@ class Decoder {
     // pinning bit15=1, bit14=1, bit10=1 carves the FCMA subspace cleanly.
     // Other three-same-extra opcodes (SDOT, UDOT, SQRDMLAH, SQRDMLSH,
     // USDOT, BF*) all have bit14=0 in their opcode field, so the
-    // bit14=1 guard excludes them. This legacy dispatch also accepts U=0.
-    // Preserve that bit so the FP16 arithmetic path only handles U=1.
+    // bit14=1 guard excludes them.
     if (!bit31 && GetBits<24, 5>() == 0b01110 && !GetBits<21, 1>() &&
         GetBits<15, 1>() && GetBits<14, 1>() && GetBits<10, 1>()) {
       DecodeAdvSimdFcma();
@@ -4787,6 +4786,8 @@ class Decoder {
   // size == 01 (FP16): both Q=0 (.4h, 2 pairs) and Q=1 (.8h, 4 pairs) are
   // accepted for U=1 and use the half-precision arithmetic helpers.
   void DecodeAdvSimdFcma() {
+    // U=0 has FCVTN, FDOT, FMLAL*, FMLALL* and FMMLA of FEAT_FP8, which is not declared.
+    if (!GetBits<29, 1>()) { Undefined(); return; }
     bool q = GetBits<30, 1>();
     uint8_t size = GetBits<22, 2>();
     uint8_t rm = GetBits<16, 5>();
