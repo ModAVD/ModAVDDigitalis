@@ -22,6 +22,7 @@ from custom_forwarding import one, insert, api_function
 from forwarding import LIBS
 from d12_callbacks import EXTRA as D12_EXTRA, ALL_KEYS as D12_PLAIN
 import d12_camera
+import d12_audio
 D12_CALLBACKS = D12_PLAIN | d12_camera.KEYS
 
 WORDS = 65
@@ -82,7 +83,7 @@ HEADER = "digitalis_ci_remaining_callback_common.h"
 NORMAL_FILES = [f"digitalis_ci_remaining_{lib}.cc" for lib, group in NORMAL.items() if group]
 SPECIAL_FILES = ["digitalis_ci_remaining_media.cc", "digitalis_ci_remaining_camera.cc",
                  "digitalis_ci_remaining_aggregate.cc"]
-FILES = [HEADER] + NORMAL_FILES + SPECIAL_FILES + [d12_camera.SRC]
+FILES = [HEADER] + NORMAL_FILES + SPECIAL_FILES + [d12_camera.SRC, *d12_audio.SOURCES]
 WIDTHS = {"int8_t": (8, True), "uint8_t": (8, False), "int16_t": (16, True),
           "uint16_t": (16, False), "int32_t": (32, True), "uint32_t": (32, False),
           "int64_t": (64, True), "uint64_t": (64, False), "size_t": (64, False)}
@@ -106,7 +107,9 @@ def attempt_cases():
     # has its own passing digitalis guest/host values reviewed.
     return cases() | {key: {"suite": "DISABLED_DigitalisOrdinaryCallback",
                             "test": key.split(":")[-1], "vectors": 2, "words": WORDS}
-                      for key in D12_CALLBACKS}
+                      for key in D12_CALLBACKS} | {
+        k: {"suite": "DISABLED_DigitalisOrdinaryCallback", "test": n, "vectors": 2, "words": WORDS}
+        for k,n in d12_audio.ALL.items()}
 
 
 def callback_keys():
@@ -459,7 +462,9 @@ def add_test_sources(text):
         raise ValueError("Malformed ordinary callback host test module")
     anchor = '        "digitalis_ci_custom_window_test.cc",'
     body = insert(body, anchor, anchor + "\n" +
-                  "\n".join(f'        "{n}",' for n in NORMAL_FILES + SPECIAL_FILES + [d12_camera.SRC]))
+                  "\n".join(f'        "{n}",' for n in NORMAL_FILES + SPECIAL_FILES + [d12_camera.SRC,*d12_audio.SOURCES]))
+    body=insert(body,'        "frameworks/native/opengl/include",',
+                '        "frameworks/native/opengl/include",\n        "frameworks/wilhelm/include",')
     return before + marker + body + end + rest
 
 
@@ -484,6 +489,7 @@ def prepare(top, out):
     files[SPECIAL_FILES[1]] = camera_source(api, overrides)
     files[SPECIAL_FILES[2]] = aggregate_source(api, overrides)
     files[d12_camera.SRC] = d12_camera.source(api, overrides)
+    files.update(d12_audio.sources(api))
     dst = bt / "android_api/digitalis_extra_proxy"
     hashes = {}
     for name, source in files.items():
@@ -534,7 +540,7 @@ def parse_case(raw, key):
     passage = f"{spec['suite']}.{spec['test']}"
     if not re.search(r"^\[\s*OK\s*\] " + re.escape(passage) + r" \(", raw, re.M):
         raise ValueError(f"Actual ordinary callback GTest passage absent: {key}")
-    if key in D12_CALLBACKS and raw.splitlines().count(f"D12_NULL {spec['test']} 1") != 1:
+    if (key in D12_CALLBACKS or key in d12_audio.CB) and raw.splitlines().count(f"D12_NULL {spec['test']} 1") != 1:
         raise ValueError(f"Missing/null callback delivery observation: {key}")
     return expected, actual
 
@@ -614,11 +620,33 @@ def run(root, manifest, out):
             print(f"{key}: {error}", file=sys.stderr)
     (out / "statuses.json").write_text(json.dumps({k: statuses[k] for k in cases()}, indent=2) + "\n")
     (out / "d12-callback-statuses.json").write_text(json.dumps({k: statuses[k] for k in sorted(D12_CALLBACKS)}, indent=2) + "\n")
-    print(f"Ordinary callbacks/aggregate: {sum(v == 'observed' for v in statuses.values())}/{len(cases())}")
+    (out / "d12-audio-statuses.json").write_text(json.dumps({k: statuses[k] for k in sorted(d12_audio.ALL)}, indent=2) + "\n")
+    print(f"Ordinary callback/interface candidates: {sum(v == 'observed' for v in statuses.values())}/{len(statuses)}")
     negatives_ok = run_camera_negatives(binary, env, out)
     d12_negative_ok = dropped_event_control(binary, env, out)
-    return any(s != "observed" for s in statuses.values()) or not negatives_ok or not d12_negative_ok
+    audio_ok=audio_control(binary,env,out)
+    return any(s != "observed" for s in statuses.values()) or not negatives_ok or not d12_negative_ok or not audio_ok
 
+
+def audio_control(binary, env, out):
+    key = "itf:libOpenSLES:SLPlay::GetDuration"
+    name = "DISABLED_DigitalisOrdinaryCallback.SLPlay_GetDuration"
+    try:
+        job = sp.run([str(binary),"--gtest_color=no","--gtest_also_run_disabled_tests","--gtest_filter="+name],
+                     cwd=binary.parent,env=dict(env,DIGITALIS_D12_BAD_DURATION="1"),
+                     text=True,errors="replace",stdout=sp.PIPE,stderr=sp.STDOUT,timeout=30)
+        (out/"d12-duration-mutant.txt").write_text(job.stdout)
+        if job.returncode != 1 or not re.search(r"^\[\s*FAILED\s*\] "+re.escape(name)+r" \(",job.stdout,re.M):
+            return False
+        reference,observed=parse_vectors(job.stdout,key)
+        for v,(e,a) in enumerate(zip(reference,observed)):
+            if e[0]!=5 or e[4]!=2+v: return False
+            want=e[:]; want[4]+=1
+            if a!=want: return False
+        return True
+    except (ValueError, KeyError, OSError, sp.SubprocessError) as error:
+        print(f"D12 duration control: {error}",file=sys.stderr)
+        return False
 
 def dropped_event_control(binary, env, out):
     key = "forward:libandroid:AChoreographer_postFrameCallback64"
