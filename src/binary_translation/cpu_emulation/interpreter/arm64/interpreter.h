@@ -44,20 +44,20 @@
 #include "berberis/interpreter/arm64/bfloat_convert.h"
 #include "berberis/interpreter/arm64/half_binary.h"
 #include "berberis/interpreter/arm64/half_compare.h"
-#include "berberis/interpreter/arm64/half_convert.h"
 #include "berberis/interpreter/arm64/half_complex.h"
+#include "berberis/interpreter/arm64/half_convert.h"
 #include "berberis/interpreter/arm64/half_fixed.h"
 #include "berberis/interpreter/arm64/half_fma.h"
+#include "berberis/interpreter/arm64/half_frint.h"
 #include "berberis/interpreter/arm64/half_mask.h"
 #include "berberis/interpreter/arm64/half_min_max.h"
-#include "berberis/interpreter/arm64/half_frint.h"
 #include "berberis/interpreter/arm64/half_sqrt.h"
 #include "berberis/interpreter/arm64/half_step.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
+#include "berberis/runtime_library/runtime_library.h"
 #include "berberis/runtime_primitives/interpret_helpers.h"
 #include "berberis/runtime_primitives/platform.h"
-#include "berberis/runtime_library/runtime_library.h"
 
 namespace berberis {
 
