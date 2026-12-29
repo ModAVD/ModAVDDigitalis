@@ -607,7 +607,12 @@ static void check_b7_cwd(void) {
     finish(EXIT_STATUS);
 }
 static void check_b7_dents(void) {
-    unsigned char buf[512] = {0}; long fd=b7_fd(SYS(openat, AT_FDCWD, "subdir", O_RDONLY|O_DIRECTORY, 0, 0, 0));
+    unsigned char buf[512];
+    /* Preserve initialization without a compiler-generated libc memset in
+     * this freestanding, -nostdlib probe. Volatile stores stay bytewise. */
+    volatile unsigned char *clear = buf;
+    for (unsigned i=0; i<sizeof(buf); ++i) clear[i]=0;
+    long fd=b7_fd(SYS(openat, AT_FDCWD, "subdir", O_RDONLY|O_DIRECTORY, 0, 0, 0));
     long size = SYS(getdents64, fd, buf, sizeof(buf), 0, 0, 0);
     REC(getdents64, 1, size);
     if (size <= 0 || size > (long)sizeof(buf)) finish(162);
