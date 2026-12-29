@@ -26,7 +26,9 @@ import d12_audio
 import d12_heap
 import d12_thermal
 import d12_shared_camera
+import d12_known
 D12_CALLBACKS = D12_PLAIN | d12_camera.KEYS | d12_thermal.KEYS | d12_shared_camera.KEYS
+D12_KEYS = D12_CALLBACKS | set(d12_audio.ALL) | set(d12_heap.CASES)
 D12_SOURCES = [d12_camera.SRC,d12_thermal.SRC,d12_shared_camera.SRC,d12_heap.SRC,*d12_audio.SOURCES]
 
 WORDS = 65
@@ -622,8 +624,20 @@ def run_camera_negatives(binary, env, out):
     return passed == len(CAMERA_NEGATIVES)
 
 
+def d12_result(raw, key, exit_code):
+    """Status and receipt of a D12 case. It is right only with its null-callback line too."""
+    spec = attempt_cases()[key]
+    status, receipt = d12_known.host_result(raw, "C_REMAIN", key, f"{spec['suite']}.{spec['test']}",
+                                            spec["vectors"], exit_code)
+    if status == "observed":
+        parse_case(raw, key)
+    return status, receipt
+
+
 def run(root, manifest, out):
     plan = read_manifest(manifest)
+    known, known_sha = d12_known.load()
+    d12_rows = {}
     out.mkdir(parents=True, exist_ok=True)
     (out / "manifest.json").write_text(json.dumps(plan, indent=2) + "\n")
     binary = root / "bin/berberis_arm64_host_tests"
@@ -637,6 +651,13 @@ def run(root, manifest, out):
                            f"--gtest_filter={name}"], cwd=binary.parent, env=env,
                           text=True, errors="replace", stdout=sp.PIPE, stderr=sp.STDOUT, timeout=30)
             log.write_text(proc.stdout)
+            if key in D12_KEYS:
+                row = d12_rows[key] = {"exit": proc.returncode}
+                status, receipt = d12_result(proc.stdout, key, proc.returncode)
+                statuses[key] = d12_known.verdict(key, status, receipt, known)
+                row.update(status=status, receipt=receipt, verdict=statuses[key])
+                d12_known.describe(key, status, receipt, statuses[key], known)
+                continue
             exp, actual = parse_case(proc.stdout, key)
             if proc.returncode != 0 or exp != actual:
                 raise ValueError(f"ordinary callback value mismatch or exit {proc.returncode}")
@@ -653,11 +674,17 @@ def run(root, manifest, out):
     (out / "d12-callback-statuses.json").write_text(json.dumps({k: statuses[k] for k in sorted(D12_CALLBACKS)}, indent=2) + "\n")
     (out / "d12-audio-statuses.json").write_text(json.dumps({k: statuses[k] for k in sorted(d12_audio.ALL)}, indent=2) + "\n")
     (out / "d12-heap-abi-statuses.json").write_text(json.dumps({k: statuses[k] for k in sorted(d12_heap.CASES)}, indent=2) + "\n")
-    print(f"Ordinary callback/interface candidates: {sum(v == 'observed' for v in statuses.values())}/{len(statuses)}")
+    (out / "d12-results.json").write_text(json.dumps(
+        {"known_wrong_sha256": known_sha, "rows": d12_rows}, indent=2) + "\n")
+    print(f"Ordinary callback/interface candidates: {sum(v == 'observed' for v in statuses.values())}/{len(statuses)}, "
+          f"known wrong {sum(v == 'known-wrong' for v in statuses.values())}")
     negatives_ok = run_camera_negatives(binary, env, out)
     d12_negative_ok = dropped_event_control(binary, env, out)
     audio_ok=audio_control(binary,env,out)
-    return any(s != "observed" for s in statuses.values()) or not negatives_ok or not d12_negative_ok or not audio_ok
+    print(f"D12 controls: dropped event {'rejected' if d12_negative_ok else 'NOT REJECTED'}, "
+          f"wrong duration {'rejected' if audio_ok else 'NOT REJECTED'}")
+    return (any(s not in d12_known.ACCEPTED for s in statuses.values())
+            or not negatives_ok or not d12_negative_ok or not audio_ok)
 
 
 def audio_control(binary, env, out):

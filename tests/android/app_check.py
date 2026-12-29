@@ -16,6 +16,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import d12_known
 import d12_oracle
 import d12_program
 from platform_health import PlatformGuard, ProcessIdentityError, connection_dropped, restart_adbd
@@ -464,11 +465,15 @@ def main():
                     adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
                 except (ValueError, OSError, sp.SubprocessError) as error:
                     print(f"D12 wake-up key: {error}", flush=True)
-                for name in (*d12_oracle.VALUES, "pixels-mutant", "asset-mutant"):
+                for name in (*d12_oracle.VALUES, *d12_oracle.MUTANTS):
                     try:
-                        rows[name] = jni_case("d12-" + name)
+                        rows[name] = {"actual": jni_case("d12-" + name)}
                     except (ValueError, OSError, sp.SubprocessError) as error:
-                        rows[name] = {"error": str(error)}
+                        log = out / f"jni-d12-{name}.txt"
+                        failed = d12_oracle.failed_result(
+                            log.read_text(encoding="utf-8"), name) if log.is_file() else None
+                        rows[name] = {"failed": failed} if failed else {"error": str(error)}
+                        diagnostics("d12-" + name)
                     save()
         else:
             # Never treat values produced via the stock bridge as Digitalis results.
@@ -485,12 +490,17 @@ def main():
         save()
     if guard.report["status"] != "passed":
         raise SystemExit(f"Platform environment failed: {guard.report['errors']}")
-    if args.program_reference and not d12_program.ok(report.get("d12_program", {})):
-        raise SystemExit("D12 Android program candidates or file control failed")
-    if args.upstream_suite == "ndk" and not d12_ndk.ok(report.get("d12_ndk", {})):
-        raise SystemExit("D12 NDK candidate/negative receipt missing or incorrect")
-    if not args.program_reference and not args.upstream_suite and not d12_oracle.verify(report.get("d12_candidates", {})):
-        raise SystemExit("D12 app measurements or exact negative controls failed; see candidate values")
+    known, _ = d12_known.load()
+    if args.program_reference:
+        d12 = d12_program.problems(report.get("d12_program", {}), known)
+    elif args.upstream_suite == "ndk":
+        d12 = d12_ndk.problems(report.get("d12_ndk", {}), known)
+    elif not args.upstream_suite:
+        d12 = d12_oracle.problems(report.get("d12_candidates", {}), known)
+    else:
+        d12 = []
+    if d12:
+        raise SystemExit("D12 cases are not as expected:\n" + "\n".join(d12))
     if args.program_reference:
         if any(not argv0_fixture.android_known_measurement(key, row) for key, row in results.items()):
             raise SystemExit("Android ordinary display-name result changed; all available cases were recorded")

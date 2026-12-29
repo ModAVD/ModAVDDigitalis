@@ -1292,6 +1292,179 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(len(ACTIVE & FILE),31)
         self.assertEqual(FILE-ACTIVE,{"File.Getdents","File.FdPrintf"})
 
+    def test_d12_known_wrong_entries_are_exact(self):
+        # Made-up receipts for the parser and the rules only. The real file is
+        # checked at the end; nothing here is written to it.
+        import copy
+        import d12_known, d12_oracle, d12_program
+        from upstream import d12_ndk
+        run_url = "https://github.com/ModAVD/ModAVDDigitalis/actions/runs/1/job/2"
+
+        def policy(entries):
+            return d12_known.read_policy(json.dumps({"schema": 1, "entries": {
+                key: {"receipt": receipt, "reason": "example", "evidence": run_url}
+                for key, receipt in entries.items()}}), d12_known.candidates())
+
+        # Host GTests, as in the C9 group and the callback run.
+        key, test = "forward:libandroid:AAssetManager_fromJava", "DISABLED_Suite.case"
+
+        def log(value, *, vectors=2, end="FAILED", place="a/b/fake.cc:12"):
+            lines = [f"[ RUN      ] {test}"]
+            for i in range(vectors):
+                lines.append(f"C9\t{key}\t{i}\t2,7,8,\t2,7,{value:x},")
+                if value != 8:
+                    lines += [f"{place}: Failure", "Expected equality of these values:"]
+            if end:
+                lines.append(f"[{end:>8}  ] {test} (1 ms)")
+            return "\n".join(lines) + "\n"
+
+        def host(raw, code):
+            return d12_known.host_result(raw, "C9", key, test, 2, code)
+
+        self.assertEqual(host(log(8, end="OK"), 0), ("observed", None))
+        status, wrong = host(log(9), 1)
+        self.assertEqual(status, "mismatch")
+        self.assertEqual(wrong["failures"], ["fake.cc:12", "fake.cc:12"])
+        self.assertEqual(wrong["vectors"][1]["differences"], [[2, 8, 9]])
+        status, ended = host(log(9, vectors=1, end=""), -11)
+        self.assertEqual((status, ended["signal"], len(ended["vectors"])), ("signal", "SIGSEGV", 1))
+        for raw, code in ((log(8, end="OK"), 1), (log(9), 0), (log(8), 1), (log(9, end=""), -9),
+                          (log(9, end=""), 1), (log(9, end=""), None), ("", -11),
+                          (log(9) + log(9), 1), (log(8, vectors=1, end="OK"), 0)):
+            with self.subTest(raw=raw, code=code), self.assertRaises(ValueError):
+                host(raw, code)
+
+        entries = policy({key: wrong})
+        self.assertEqual(d12_known.verdict(key, "mismatch", wrong, entries), "known-wrong")
+        self.assertEqual(d12_known.verdict(key, "mismatch", wrong, {}), "mismatch")
+        for status, receipt in (host(log(10), 1), host(log(9, place="fake.cc:13"), 1),
+                                host(log(8, end="OK"), 0), ("signal", ended)):
+            self.assertEqual(d12_known.verdict(key, status, receipt, entries), "known-wrong-changed")
+
+        # App cases.
+        good = {name: {"actual": value} for name, value in (d12_oracle.VALUES | d12_oracle.MUTANTS).items()}
+        crash_log = ("INSTRUMENTATION_RESULT: shortMsg=Native crash\n"
+                     "INSTRUMENTATION_RESULT: longMsg=Native crash: Segmentation fault\nINSTRUMENTATION_CODE: 0\n")
+        crash = d12_oracle.failed_result(crash_log, "pfd")
+        self.assertEqual(crash["kind"], "crash")
+        self.assertIsNone(d12_oracle.failed_result("INSTRUMENTATION_CODE: -1\n", "pfd"))
+        self.assertIsNone(d12_oracle.failed_result("", "pfd"))
+        # Program cases.
+        programs = {"cpu": {"exit": 0, "output": "cpu=2,2,2"}, "lib-mutant": {"exit": 0, "output": "lib=22"},
+                    **{name: {"exit": 0, "output": value} for name, value in d12_program.VALUES.items()}}
+        # Guest GTests.
+        xml = ('<testsuites><testsuite><testcase name="{}" status="run" result="completed" classname="{}">'
+               '{}</testcase></testsuite></testsuites>')
+        fail = '<failure message="/home/x/d12_bionic.cc:9&#x0A;{}" type=""></failure>'
+
+        def guest(case, code, inner="", text=None):
+            group, name = case.split(".")
+            text = f"[ RUN      ] {case}\n" if text is None else text
+            status, receipt = d12_ndk.measure(case, code, text, lambda: xml.format(name, group, inner).encode())
+            return {"status": status, "receipt": receipt}
+
+        guests = {case: guest(case, 0) for case in d12_ndk.ACTIVE}
+        guests["D12.Mutant"] = guest("D12.Mutant", 1, fail.format("d12-owned-byte=86"))
+        lost = {"error": "no connection"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            for module, rows, case, section, bad in (
+                    (d12_oracle, good, "pfd", "app", {"actual": "java fd: closed by the guest"}),
+                    (d12_oracle, good, "window", "app", {"failed": crash}),
+                    (d12_program, programs, "cpu", "program", {"exit": 1, "output": "cpu=2,1,2"}),
+                    (d12_program, programs, "fdsan", "program", {"exit": 139, "output": "Segmentation fault"}),
+                    (d12_ndk, guests, "D12.Stack", "ndk", guest("D12.Stack", 1, fail.format("not equal"))),
+                    (d12_ndk, guests, "File.Pipe", "ndk", guest("File.Pipe", 134))):
+                with self.subTest(case=case):
+                    name = f"d12:{section}:{case}"
+                    self.assertEqual(module.problems(rows, {}), [])
+                    broken = {**rows, case: bad}
+                    self.assertEqual(len(module.problems(broken, {})), 1)
+                    receipt = bad.get("receipt") or module.result(case, bad)[1]
+                    entries = policy({name: receipt})
+                    self.assertEqual(module.problems(broken, entries), [])
+                    # Repaired, changed and unfinished cases are all red.
+                    self.assertEqual(len(module.problems(rows, entries)), 1)
+                    other = copy.deepcopy(receipt)
+                    if other["kind"] == "signal":
+                        other.update(exit=135, signal="SIGBUS")
+                    else:
+                        field = {"value": "actual", "crash": "long", "failure": "messages"}[other["kind"]]
+                        other[field] = ["other"] if field == "messages" else "other"
+                    self.assertEqual(len(module.problems(broken, policy({name: other}))), 1)
+                    unfinished = {"status": "error", **lost} if module is d12_ndk else lost
+                    self.assertEqual(len(module.problems({**rows, case: unfinished}, entries)), 1)
+                    self.assertTrue(module.problems({k: v for k, v in rows.items() if k != case}, entries))
+            for module, rows, mutant in ((d12_oracle, good, "pixels-mutant"), (d12_oracle, good, "asset-mutant"),
+                                         (d12_program, programs, "lib-mutant"), (d12_ndk, guests, "D12.Mutant")):
+                self.assertEqual(len(module.problems({**rows, mutant: {"status": "error", **lost}}, {})), 1)
+                self.assertTrue(module.problems({"setup": "no fixture"}, {}))
+        for case, code, inner, text in (("D12.Stack", 124, "", None), ("D12.Stack", 137, "", None),
+                                        ("D12.Stack", 139, "", ""), ("D12.Stack", 1, "", None),
+                                        ("D12.Stack", 0, fail.format("x"), None)):
+            with self.subTest(case=case, code=code), self.assertRaises(ValueError):
+                guest(case, code, inner, text)
+        self.assertEqual(guest("D12.Stack", 1, fail.format("x"))["receipt"]["messages"], ["d12_bionic.cc:9\nx"])
+
+        # Only the exit code of the program may be taken out of adb's message.
+        def shell(*args, **options):
+            raise ValueError(args[1])
+        self.assertEqual(d12_program.exit_and_output(shell, "adb shell returned 139: core\ndump"), (139, "core\ndump"))
+        with self.assertRaises(ValueError):
+            d12_program.exit_and_output(shell, "adb push returned 1: x")
+
+        entry = {"receipt": wrong, "reason": "example", "evidence": run_url}
+        for name, change in ((key, {"reason": " "}), (key, {"evidence": "https://example.com/1"}),
+                             (key, {"receipt": {**wrong, "failures": []}}),
+                             (key, {"receipt": {**wrong, "kind": "value"}}),
+                             (key, {"receipt": {**ended, "signal": "SIGKILL"}}),
+                             ("forward:libandroid:*", {}), ("d12:ndk:D12.Mutant", {}),
+                             ("d12:app:pixels-mutant", {}), ("d12:program:lib-mutant", {})):
+            with self.subTest(name=name, change=change), self.assertRaises(ValueError):
+                d12_known.read_policy(json.dumps({"schema": 1, "entries": {name: {**entry, **change}}}),
+                                      d12_known.candidates())
+        with self.assertRaises(ValueError):
+            d12_known.read_policy('{"schema":1,"entries":{},"entries":{}}', d12_known.candidates())
+        actual, digest = d12_known.load()
+        self.assertIsInstance(actual, dict)
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+    def test_d12_known_wrong_jni_case_reaches_the_c9_gate(self):
+        import d12_known
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        import c9_receipts, d12_env
+        from unittest import mock
+        key, spec = next(iter(d12_env.cases().items()))
+        plan = {"cases": {key: spec}, "negative": {}}
+
+        def text(value, end):
+            lines = [f"[ RUN      ] {spec['test']}"]
+            for i in range(2):
+                lines.append(f"C9\t{key}\t{i}\t2,7,8,\t2,7,{value:x},")
+                if value != 8:
+                    lines.append("fake.cc:3: Failure")
+            return "\n".join([*lines, f"[{end:>8}  ] {spec['test']} (1 ms)"]) + "\n"
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            out = Path(tmp)
+            log = out / (spec["test"] + ".txt")
+            log.write_text(text(9, "FAILED"))
+            _, receipt = d12_known.host_result(log.read_text(), "C9", key, spec["test"], 2, 1)
+            entries = {key: {"receipt": receipt, "reason": "example", "evidence": "example"}}
+
+            def verdict(code):
+                return c9_receipts.d12_verdicts(out, plan, {key: {"entry": key, "exit": code}})[key]
+            self.assertEqual(verdict(1), "mismatch")
+            with mock.patch.object(d12_known, "load", return_value=(entries, "")):
+                self.assertEqual(verdict(1), "known-wrong")
+                self.assertEqual(verdict(None), "error")
+                log.write_text(text(10, "FAILED"))
+                self.assertEqual(verdict(1), "known-wrong-changed")
+                log.write_text(text(8, "OK"))
+                self.assertEqual(verdict(0), "known-wrong-changed")
+            self.assertEqual(verdict(0), "observed")
+            # C9's own cases never use the file.
+            self.assertEqual(c9_receipts.d12_verdicts(out, {"cases": {"jnienv:GetVersion": spec}}, {}), {})
+
     def test_c9_candidate_inventory_and_actual_receipt_policy(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from c9_jni import cases as jni_cases, generated, verify_source
