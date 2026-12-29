@@ -593,3 +593,57 @@ substitutes three transient receipts and requires a nonzero result with
 "no clean final queue attempt" even if the scored report originally passed.
 This adds three real sleep-state observations, not synthetic measured
 values or any change to the known-error list.
+
+
+### Batch 6 first actual run and isolated re-exec/altstack revision
+
+[Run 52405165907](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52405165907)
+at the earlier exact head f040db7 measured the three thread/process-memory
+shards successfully. Each of the three queued futex cases was clean on
+attempt 1, all actual sleeping measurements 83; REQUEUE/CMP_REQUEUE returned
+(1,0,1), and WAKE_OP (1,0,0), for native and all translated modes. All nine
+warmed groups included the required installed-heavy proof before scoring
+(13 required access spans in that run). The warmed plain SB 2,048-round
+control observed (0,0) native / interpret-only / lite / two-gear = 3 / 0 /
+11 / 7 respectively. Interpret-only therefore still has **low finite-sample
+sensitivity** to that outcome. Ordered SB yielded no forbidden (0,0).
+These are the earlier run's observed ordinary values, not the revised
+head's full-CI verdict. The earlier full coverage receipt had 19,700
+scheduled observations per mode: 19,653 correct, 22 older exact known
+wrong, 9 unexpectedly wrong and 16 missing; 476 measured subitems, 456
+correct in all modes and 685 pending/failed. Other jobs were stopped.
+
+The two owned ELF replacement probes returned ENOEXEC on the translated
+host because its disposable Linux job had no product ARM ELF binfmt entry.
+Native was correct. The hosted-only fixture now copies the actual product
+ARM executable definition from the same built source tree into the hashed
+host-runner artifact, uses its unchanged exact magic, mask and preserve-
+argv0 flag, verifies the single registration, and removes only what it
+created at the end. The interpreter is restricted to the two disposable
+probe paths. The test-specific entry point invokes the same normal product
+Run() and runtime without changing product sources or patches; it lives
+only in the ephemeral test build tree. Its native adapter forwards the
+actual original argv and the full original environment unchanged, then
+appends the two host-only configuration entries separately. The runner
+copies only the original entries to the normal guest loader. This avoids
+a shell adding variables to an originally empty environment, and retains
+the original argc, argv0, selector, marker, empty environment and PID
+criteria. No registration on ARM native or other categories, no alternate
+interpreter on setup failure, no skip, and no claim that this new hosted
+setup is verified before it actually runs.
+
+The ordinary alternate-stack alias test is now separate and never sends a
+signal. In all three translated modes the earlier installed pointer was
+zero (native the independently resolved owned ELF symbol, then 4983872)
+and size was zero (native 65536). These two measured differences have
+exact entries; the pointer expects only the independent ELF symbol and
+allows only actual zero, not other addresses. The direct alias flags
+query is a new strictly checked raw field (expected zero); a new actual
+result must precede any additional registry entry. Separate input/output
+in the nested test allows it to exercise the actual enabled stack. Its
+old raw stack, order, signal and mask criteria remain; the observed
+ordinary inner saved mask 512 -> 0 is separately registered. The earlier
+dependent on-stack and pointer failures are not suppressed or given
+variable-value exemptions. Known unexpected passes and other values
+still fail. A report-only negative mutation rejects a different pointer
+value. All previous 66 exact known errors stay unchanged.
