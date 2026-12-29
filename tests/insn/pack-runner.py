@@ -14,8 +14,8 @@ def main(top, dest):
     root = dest / "arm64-host-runner"
     (root / "bin").mkdir(parents=True)
     (root / "lib64").mkdir()
-    runner = "berberis_program_runner_arm64"
-    pending = [(host / "bin" / runner, root / "bin" / runner)]
+    runners = ("berberis_program_runner_arm64", "modavd_programs_binfmt_runner_arm64")
+    pending = [(host / "bin" / runner, root / "bin" / runner) for runner in runners]
     seen = set()
     while pending:
         src, dst = pending.pop()
@@ -30,6 +30,10 @@ def main(top, dest):
                 pending.append((candidate, root / "lib64" / soname))
     bt = top / "frameworks/libs/binary_translation"
     (root / "inventory").mkdir()
+    # Use the product's actual configured bytes from this exact built source,
+    # not a guessed ELF matcher or a dependency on patch numbering.
+    shutil.copyfile(bt / "prebuilt/system/etc/binfmt_misc/arm64_exe",
+                    root / "inventory" / "binfmt-arm64-exe")
     for name in ("cpu_emulation/decoder/arm64_test/arm64_decoder_encodings.txt",
                  "cpu_emulation/decoder/arm64_test/arm64_decoder_undefined_baseline.txt",
                  "cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt"):

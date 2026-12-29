@@ -11,6 +11,7 @@ _start:
     b.hi 1f
     ldr x0, [sp, #16]
     cset x1, eq
+    mov x2, sp
     b program_main
 1:
     mov x0, #116
@@ -476,5 +477,167 @@ b4_hot_end:
     spawn_b5_entry spawn_b5_worker2, 2
     spawn_b5_entry spawn_b5_worker3, 3
 
+
+
+/* Raw owned B6 worker entries. */
+    .macro spawn_b6_entry label, worker
+    .balign 16
+    .global \label
+    .type \label, %function
+\label:
+    mov x8, #220
+    svc #0
+    cbnz x0, 1f
+    mov x0, #\worker
+    bl b6_worker
+    mov x0, #0
+    mov x8, #93
+    svc #0
+    brk #0
+1:
+    ret
+    .size \label, .-\label
+    .endm
+    spawn_b6_entry spawn_b6_worker0, 0
+    spawn_b6_entry spawn_b6_worker1, 1
+    spawn_b6_entry spawn_b6_worker2, 2
+    spawn_b6_entry spawn_b6_worker3, 3
+
+/* Separate, branch-free access kernels. ops_end excludes only result
+ * packing and return, so the profiler must cover the entire actual memory
+ * sequence, including any DMB or acquire/release instructions. */
+
+    .balign 16
+    .global b6_sb_dmb
+    .type b6_sb_dmb, %function
+b6_sb_dmb:
+    str w2, [x0]
+    dmb ish
+    ldr w0, [x1]
+    .global b6_sb_dmb_ops_end
+b6_sb_dmb_ops_end:
+    ret
+    .size b6_sb_dmb, .-b6_sb_dmb
+
+    .balign 16
+    .global b6_sb_acqrel
+    .type b6_sb_acqrel, %function
+b6_sb_acqrel:
+    stlr w2, [x0]
+    ldar w0, [x1]
+    .global b6_sb_acqrel_ops_end
+b6_sb_acqrel_ops_end:
+    ret
+    .size b6_sb_acqrel, .-b6_sb_acqrel
+
+    .balign 16
+    .global b6_sb_plain
+    .type b6_sb_plain, %function
+b6_sb_plain:
+    str w2, [x0]
+    ldr w0, [x1]
+    .global b6_sb_plain_ops_end
+b6_sb_plain_ops_end:
+    ret
+    .size b6_sb_plain, .-b6_sb_plain
+
+    .balign 16
+    .global b6_lb_dmb
+    .type b6_lb_dmb, %function
+b6_lb_dmb:
+    ldr w3, [x0]
+    dmb ish
+    str w2, [x1]
+    .global b6_lb_dmb_ops_end
+b6_lb_dmb_ops_end:
+    mov w0, w3
+    ret
+    .size b6_lb_dmb, .-b6_lb_dmb
+
+    .balign 16
+    .global b6_lb_acqrel
+    .type b6_lb_acqrel, %function
+b6_lb_acqrel:
+    ldar w3, [x0]
+    stlr w2, [x1]
+    .global b6_lb_acqrel_ops_end
+b6_lb_acqrel_ops_end:
+    mov w0, w3
+    ret
+    .size b6_lb_acqrel, .-b6_lb_acqrel
+
+    .balign 16
+    .global b6_store2_dmb
+    .type b6_store2_dmb, %function
+b6_store2_dmb:
+    str w2, [x0]
+    dmb ish
+    str w2, [x1]
+    .global b6_store2_dmb_ops_end
+b6_store2_dmb_ops_end:
+    mov w0, #0
+    ret
+    .size b6_store2_dmb, .-b6_store2_dmb
+
+    .balign 16
+    .global b6_store2_acqrel
+    .type b6_store2_acqrel, %function
+b6_store2_acqrel:
+    stlr w2, [x0]
+    stlr w2, [x1]
+    .global b6_store2_acqrel_ops_end
+b6_store2_acqrel_ops_end:
+    mov w0, #0
+    ret
+    .size b6_store2_acqrel, .-b6_store2_acqrel
+
+    .balign 16
+    .global b6_read2_dmb
+    .type b6_read2_dmb, %function
+b6_read2_dmb:
+    ldr w3, [x0]
+    dmb ish
+    ldr w4, [x1]
+    .global b6_read2_dmb_ops_end
+b6_read2_dmb_ops_end:
+    lsl x3, x3, #32
+    orr x0, x3, x4
+    ret
+    .size b6_read2_dmb, .-b6_read2_dmb
+
+    .balign 16
+    .global b6_read2_acqrel
+    .type b6_read2_acqrel, %function
+b6_read2_acqrel:
+    ldar w3, [x0]
+    ldar w4, [x1]
+    .global b6_read2_acqrel_ops_end
+b6_read2_acqrel_ops_end:
+    lsl x3, x3, #32
+    orr x0, x3, x4
+    ret
+    .size b6_read2_acqrel, .-b6_read2_acqrel
+
+    .balign 16
+    .global b6_store1_plain
+    .type b6_store1_plain, %function
+b6_store1_plain:
+    str w2, [x0]
+    .global b6_store1_plain_ops_end
+b6_store1_plain_ops_end:
+    mov w0, #0
+    ret
+    .size b6_store1_plain, .-b6_store1_plain
+
+    .balign 16
+    .global b6_store1_acqrel
+    .type b6_store1_acqrel, %function
+b6_store1_acqrel:
+    stlr w2, [x0]
+    .global b6_store1_acqrel_ops_end
+b6_store1_acqrel_ops_end:
+    mov w0, #0
+    ret
+    .size b6_store1_acqrel, .-b6_store1_acqrel
 
     .section .note.GNU-stack,"",%progbits

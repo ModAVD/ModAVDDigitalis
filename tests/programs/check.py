@@ -22,6 +22,8 @@ import time
 MODES = ("interpret-only", "lite-translate-or-interpret", "two-gear")
 HERE = Path(__file__).resolve().parent
 LOCK_START = 0x100000005
+REQUEUE_GROUPS = ("futex-requeue", "futex-cmp-requeue")
+QUEUE_GROUPS = REQUEUE_GROUPS + ("futex-wake-op-queued",)
 
 
 def digest(path):
@@ -87,8 +89,23 @@ def exit_value(g):
     return g["expected_exit"]
 
 
+def warmed_litmus_requirements(spec):
+    groups = spec.get("required_litmus_kernels", {})
+    if not isinstance(groups, dict):
+        raise ValueError("Invalid warmed litmus requirements")
+    names = {name for name in spec.get("cases", {}) if name.startswith("litmus-") and name.endswith("-warmed")}
+    if set(groups) != names:
+        raise ValueError("Every warmed litmus case must declare its exact memory kernels")
+    for name, kernels in groups.items():
+        if (not isinstance(kernels, list) or not kernels or len(kernels) != len(set(kernels)) or
+                any(not isinstance(k, str) or not re.fullmatch(r"b6_[a-z0-9_]+", k) for k in kernels)):
+            raise ValueError(f"Invalid warmed litmus kernels: {name}")
+    return groups
+
+
 def expected_spec(spec_path, inventory_path):
     spec = read_json(spec_path)
+    warmed = warmed_litmus_requirements(spec)
     syscalls = {r["name"]: r for r in read_json(inventory_path)}
     records, groups = {}, {}
     catalog = read_json(HERE / "syscall-subitems.json")
@@ -125,7 +142,7 @@ def expected_spec(spec_path, inventory_path):
                 len(set(covered_exit)) != len(covered_exit) or
                 not set(covered_exit) <= set(covered) <= catalog_items):
             raise ValueError(f"Invalid coverage declaration {name}")
-        groups[name] = dict(case, expected_exit=rc, rows=[])
+        groups[name] = dict(case, expected_exit=rc, rows=[], litmus_kernels=warmed.get(name, []))
     if not groups or len({g["argument"] for g in groups.values()}) != len(groups):
         raise ValueError("Missing or duplicate case argument")
     labels = set()
@@ -157,7 +174,8 @@ def expected_spec(spec_path, inventory_path):
                 raise ValueError(f"Unresolved or self-referential observation {key}")
         if set(value) == {"iriw_ordered_second_pair"}:
             target = (key[0], *value["iriw_ordered_second_pair"])
-            if (key[0] not in ("litmus-iriw-dmb", "litmus-iriw-ldar-stlr") or
+            if (key[0] not in ("litmus-iriw-dmb", "litmus-iriw-ldar-stlr",
+                                   "litmus-iriw-dmb-warmed", "litmus-iriw-ldar-stlr-warmed") or
                     key[1:4] != (220, 201, 0) or
                     target != (key[0], 220, 200, 0, key[4]) or target not in records):
                 raise ValueError(f"Invalid IRIW opposite reader reference {key}")
@@ -187,6 +205,18 @@ def select_groups(groups, category):
 def criterion_text(value):
     return str(value) if isinstance(value, int) else json.dumps(
         value, separators=(",", ":"), sort_keys=True)
+
+
+def known_expected_text(row, resolved):
+    # This one ordinary alias result has an independently identified ELF
+    # address that can change across builds. Pin the exact symbolic
+    # reference, resolved separately by the native/actual oracle, and the
+    # observed raw zero only. No generic dynamic-value allowance.
+    if (row["label"] == "signal-altstack-alias-owned/sigaltstack/359/t0/r0" and
+            row["expected"] == {"host_value": "symbol:b3_alt_stack"} and
+            type(resolved) is int and resolved > 0):
+        return criterion_text(row["expected"])
+    return criterion_text(resolved)
 
 
 def known_failures(records, groups):
@@ -298,9 +328,10 @@ def prepare(work, group, mode):
         page_size = os.sysconf("SC_PAGESIZE")
         (work / "host-pagesize").write_bytes(struct.pack("<Q", page_size))
         oracle["values"]["page-size"] = page_size
-    if group in ("signal-context", "signal-nested", "signal-actions", "signal-registers-all", "futex-pi"):
+    if group in ("signal-context", "signal-nested", "signal-actions", "signal-registers-all", "futex-pi",
+                 "signal-mask-owned-extended", "signal-altstack-nested-owned", "signal-realtime-owned"):
         oracle["host-pid-fixture"] = True
-    if group == "signal-interrupt":
+    if group in ("signal-interrupt", "signal-restart-read"):
         oracle["blocked-read-interrupt"] = True
     if group == "signal-hot":
         oracle["hot-signal-mode"] = mode
@@ -356,17 +387,21 @@ def secondary_cpu_errors(oracle, receipt):
         return [f"invalid secondary affinity proof: {error}"]
 
 
-def probe_symbols(probe):
-    wanted = {"svc_site", "b3_context_after", "b3_ill_site", "b3_ill_after",
+def probe_symbols(probe, litmus_kernels=()):
+    mandatory = {"svc_site", "b3_context_after", "b3_ill_site", "b3_ill_after",
               "b3_alt_stack", "b3_context_handler", "b3_legacy_handler",
               "b4_fault_site", "b4_hot_begin", "b4_hot_end"}
+    wanted = mandatory | {name for k in litmus_kernels for name in (k, k + "_ops_end")}
+    if litmus_kernels:
+        wanted |= {f"b{batch}_{word}" for batch in (5, 6) for word in ("x", "y", "results", "epoch")}
     symbols = {}
     for line in subprocess.check_output(["readelf", "-sW", probe], text=True).splitlines():
         parts = line.split()
         if parts and parts[-1] in wanted:
             symbols[parts[-1]] = int(parts[1], 16)
-    if symbols.keys() != wanted:
-        raise ValueError(f"Missing probe ELF symbols: {sorted(wanted-symbols.keys())}")
+    if not mandatory <= symbols.keys():
+        raise ValueError(f"Missing probe ELF symbols: {sorted(mandatory-symbols.keys())}")
+    # Missing optional warmed-case symbols fail only the warmed-case proof.
     values = {"symbol:" + name: address for name, address in symbols.items()}
     values["altstack-last"] = symbols["b3_alt_stack"] + 65535
     values["hot-last-delta"] = symbols["b4_hot_end"] - symbols["b4_hot_begin"] - 4
@@ -514,11 +549,111 @@ def has_hot_signal_proof(oracle, mode):
         return False
 
 
+def litmus_layout(oracle):
+    """Independently read the owned ELF symbol starts for the scored layouts."""
+    values = oracle["values"]
+    result = {}
+    for batch in (5, 6):
+        group = [values[f"symbol:b{batch}_{word}"] for word in ("x", "y", "results", "epoch")]
+        if (any(type(address) is not int or address <= 0 or address % 128 for address in group)
+                or len(set(group)) != 4):
+            raise ValueError(f"B{batch} litmus words are not on separate aligned cache lines")
+        result[f"b{batch}"] = group
+    return result
+
+
+def litmus_span(oracle, kernel):
+    values = oracle["values"]
+    begin, end = values["symbol:" + kernel], values["symbol:" + kernel + "_ops_end"]
+    if (type(begin) is not int or type(end) is not int or begin <= 0 or begin % 4 or
+            end % 4 or not 4 <= end - begin <= 64):
+        raise ValueError(f"Invalid memory kernel ELF span: {kernel}")
+    return begin, end
+
+
+def heavy_kernel_line(line, begin, end):
+    """A single actual installed-heavy region must cover the whole access pair."""
+    m = re.search(r"heavy_0x([0-9a-f]+)\+(\d+)$", line or "")
+    return bool(m and int(m[1], 16) <= begin and int(m[1], 16)+int(m[2]) >= end)
+
+
+def release_litmus_score(proc, work, oracle, profile_started):
+    mode = oracle["litmus-warm-mode"]
+    kernels = oracle["litmus-kernels"]
+    try:
+        layout = litmus_layout(oracle)
+        spans = {kernel: litmus_span(oracle, kernel) for kernel in kernels}
+    except (KeyError, TypeError, ValueError) as error:
+        raise RuntimeError(f"Missing owned litmus ELF evidence: {error}") from error
+    ready = work / "b6-warm-ready"
+    until = time.monotonic() + 90
+    while not ready.is_file():
+        if proc.poll() is not None or time.monotonic() >= until:
+            raise RuntimeError("Owned litmus workers did not finish warmup")
+        time.sleep(0.01)
+    installed = {}
+    if mode == "two-gear":
+        path = Path(f"/data/local/tmp/perf-{proc.pid}.map")
+        until = time.monotonic() + 30
+        while time.monotonic() < until and proc.poll() is None:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                info = None
+            if (info is not None and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_mtime_ns >= profile_started):
+                # Same private, freshly generated owned profiling report
+                # convention as the existing ordinary signal fixture.
+                path.chmod(0o600)
+                lines = path.read_text(errors="replace").splitlines()
+                for kernel, (begin, end) in spans.items():
+                    line = next((line for line in lines if heavy_kernel_line(line, begin, end)), None)
+                    if line is not None:
+                        installed[kernel] = line
+            if installed.keys() == spans.keys():
+                break
+            time.sleep(0.05)
+        if installed.keys() != spans.keys():
+            raise RuntimeError(f"Missing installed heavy access-kernel proof: {sorted(spans.keys()-installed.keys())}")
+    if proc.poll() is not None:
+        raise RuntimeError("Owned litmus child exited before score release")
+    temporary = work / "b6-score-go.tmp"
+    temporary.write_bytes(b"K")
+    temporary.replace(work / "b6-score-go")
+    oracle["litmus-warm-proof"] = {
+        "pid": proc.pid, "warm_marker": True, "score_released": True,
+        "layout": layout, "installed": installed,
+    }
+
+
+def has_litmus_warm_proof(oracle, mode, kernels):
+    if not oracle:
+        return False
+    try:
+        proof = oracle["litmus-warm-proof"]
+        if (oracle["litmus-warm-mode"] != mode or oracle["litmus-kernels"] != kernels or
+                proof["pid"] != oracle["values"]["pid"] or proof["warm_marker"] is not True or
+                proof["score_released"] is not True or proof["layout"] != litmus_layout(oracle)):
+            return False
+        spans = {k: litmus_span(oracle, k) for k in kernels}
+        installed = proof["installed"]
+        if not isinstance(installed, dict):
+            return False
+        if mode != "two-gear":
+            return not installed
+        return (set(installed) == set(kernels) and
+                all(heavy_kernel_line(installed[k], *spans[k]) for k in kernels))
+    except (TypeError, KeyError, ValueError):
+        return False
+
+
 def ordinary_run(cmd, cwd, out, err, timeout, oracle):
     before = time.monotonic_ns()
     hot_profile = oracle.get("hot-signal-mode") == "two-gear"
+    litmus_profile = oracle.get("litmus-warm-mode") == "two-gear"
+    profile = hot_profile or litmus_profile
     profile_started = time.time_ns()
-    env = dict(os.environ, BERBERIS_PROFILING="1") if hot_profile else None
+    env = dict(os.environ, BERBERIS_PROFILING="1") if profile else None
     pinned = oracle["values"].get("pinned-cpu")
     original_affinity = os.sched_getaffinity(0) if pinned is not None else None
     try:
@@ -542,6 +677,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
             deliver_blocked_read_signal(proc, cwd, oracle)
         if oracle.get("hot-signal-mode"):
             deliver_hot_signal(proc, cwd, oracle, profile_started)
+        if oracle.get("litmus-warm-mode"):
+            release_litmus_score(proc, cwd, oracle, profile_started)
         return proc.wait(timeout=timeout), None, None
     except subprocess.TimeoutExpired:
         state = snapshot_timeout(proc, err)
@@ -554,7 +691,7 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
         # named case even if its parent exits without reaping them.
         kill_own_group(proc)
         proc.wait()
-        if hot_profile:
+        if profile:
             path = Path(f"/data/local/tmp/perf-{proc.pid}.map")
             try:
                 info = path.lstat()
@@ -617,6 +754,103 @@ def heavy_run(cmd, cwd, out, err, site, timeout):
     return proc.returncode, execution_error, proof, timeout_receipt
 
 
+def queue_limit(group):
+    return 3 if group in REQUEUE_GROUPS else 1
+
+
+def queue_rows(group, attempt):
+    rows = attempt["records"]
+    if not isinstance(rows, list) or any(
+            not isinstance(row, list) or len(row) != 5 or
+            any(type(value) is not int for value in row) for row in rows):
+        raise ValueError("invalid queue attempt raw records")
+    values = {(group, *row[:4]): row[4] for row in rows}
+    if len(values) != len(rows):
+        raise ValueError("duplicate queue attempt raw records")
+    return values
+
+
+def queue_attempt_status(group, g, records, attempt):
+    """Only the exact reviewed requeue transition may start another probe."""
+    try:
+        values = queue_rows(group, attempt)
+        if (attempt["returncode"] != exit_value(g) or
+                attempt["execution_error"] is not None or attempt["parse_errors"] != [] or
+                type(attempt["pid"]) is not int or attempt["pid"] <= 0 or
+                set(values) != set(g["rows"])):
+            return "invalid"
+        # The three operation returns are actual raw values. In particular,
+        # no requeue retry for a zero return, a timeout, a missing worker or
+        # any unexpected state/value elsewhere in the attempt.
+        triplet = tuple(values[(group, 98, case, 0, 0)] for case in (46, 47, 48))
+        retry = group in REQUEUE_GROUPS and triplet == (1, 1, 0)
+        if group in REQUEUE_GROUPS and not retry and triplet != (1, 0, 1):
+            return "invalid"
+        for key in g["rows"]:
+            wanted = resolve_expected(records[key]["expected"], None, None, "actual",
+                                      values, group)
+            if retry and key in ((group, 98, 47, 0, 0), (group, 98, 48, 0, 0)):
+                continue
+            if not matches(values[key], wanted):
+                return "invalid"
+        return "retry" if retry else "clean"
+    except (KeyError, TypeError, ValueError):
+        return "invalid"
+
+
+def queue_history_errors(group, g, records, history, count, selected, rc, pid):
+    """Validate all prior attempts and the unmodified final selected receipt."""
+    if (not isinstance(history, list) or type(count) is not int or
+            count != len(history) or not 1 <= count <= queue_limit(group)):
+        return ["missing or invalid bounded queue attempt count"]
+    if any(not isinstance(attempt, dict) or type(attempt.get("attempt")) is not int or
+           attempt["attempt"] != number for number, attempt in enumerate(history, 1)):
+        return ["invalid queue attempt numbering"]
+    statuses = [queue_attempt_status(group, g, records, attempt) for attempt in history]
+    errors = []
+    if any(status != "retry" for status in statuses[:-1]):
+        errors.append("retried a queue attempt other than the exact permitted requeue transition")
+    if statuses[-1] != "clean":
+        errors.append("no clean final queue attempt")
+    try:
+        final = history[-1]
+        if (queue_rows(group, final) != selected or
+                final["returncode"] != rc or final["pid"] != pid):
+            errors.append("final queue attempt differs from scored receipt")
+    except (KeyError, TypeError, ValueError):
+        errors.append("invalid final queue attempt")
+    return errors
+
+
+def run_queue_attempts(args, group, g, records, cmd, work, entry):
+    # A complete fresh probe starts a new worker and own words every time.
+    # No retries for WAKE_OP or unrelated failures. Retain every raw file and
+    # every observed value even when an allowed transient precedes a pass.
+    history = []
+    entry["queue_attempts"] = history
+    for attempt in range(1, queue_limit(group) + 1):
+        output = args.output / f"{group}-attempt-{attempt}.bin"
+        diagnostic = args.output / f"{group}-attempt-{attempt}.err"
+        with output.open("wb") as out, diagnostic.open("wb") as err:
+            rc, error, state = ordinary_run(cmd, work, out, err, args.timeout, entry["oracle"])
+        entry.update(returncode=rc, execution_error=error, timeout_state=state)
+        raw, parse_errors = transcript(output)
+        receipt = {"attempt": attempt, "pid": entry["oracle"]["values"].get("pid"),
+                   "returncode": rc, "execution_error": error, "parse_errors": parse_errors,
+                   "records": [[*key, value] for key, value in sorted(raw.items())]}
+        history.append(receipt)
+        entry["queue_attempt_count"] = len(history)
+        # Keep the scored transcript exactly equal to the last actual run.
+        (args.output / f"{group}.bin").write_bytes(output.read_bytes())
+        (args.output / f"{group}.err").write_bytes(diagnostic.read_bytes())
+        status = queue_attempt_status(group, g, records, receipt)
+        print(f"{args.mode} {group}: attempt {attempt}/{queue_limit(group)} "
+              f"{status}; {json.dumps(receipt, sort_keys=True)}", flush=True)
+        if status != "retry":
+            break
+    # Do not synthesize a passing exit or observations if all three had the
+    # allowed transient. collect/compare/summary all require a clean last probe.
+
 def run_groups(args):
     records, _, _, groups, _, heavy_groups = expected_spec(args.spec, args.inventory)
     groups = select_groups(groups, args.category)
@@ -650,7 +884,8 @@ def run_groups(args):
     kernel = subprocess.check_output(["uname", "-r"], text=True).strip()
     print(f"{args.mode} uname -r: {kernel}")
     index = {}
-    site, elf_values = probe_symbols(args.probe)
+    litmus_kernels = {k for g in groups.values() for k in g["litmus_kernels"]}
+    site, elf_values = probe_symbols(args.probe, litmus_kernels)
     if args.simulate_failure_group and args.simulate_failure_group not in groups:
         raise ValueError("Invalid negative-control group")
     for group, g in sorted(groups.items()):
@@ -664,15 +899,29 @@ def run_groups(args):
             lock = None
             try:
                 entry["oracle"], lock = prepare(work, group, args.mode)
+                if group in ("process-exec-arm", "process-exec-empty", "process-exec-denied"):
+                    target = work / "b6-arm-target"
+                    target.write_bytes(args.probe.read_bytes())
+                    target.chmod(0o600 if group == "process-exec-denied" else 0o700)
+                elif group == "process-exec-invalid":
+                    target = work / "b6-invalid-elf"
+                    target.write_bytes(b"ordinary non-executable text\n")
+                    target.chmod(0o700)
                 entry["oracle"]["values"].update(elf_values)
-                with (args.output / f"{group}.bin").open("wb") as out, \
-                     (args.output / f"{group}.err").open("wb") as err:
-                    if args.mode == "two-gear" and group in heavy_groups:
-                        rc, error, proof, state = heavy_run(cmd, work, out, err, site, args.timeout)
-                        entry.update(returncode=rc, execution_error=error, heavy=proof, timeout_state=state)
-                    else:
-                        rc, error, state = ordinary_run(cmd, work, out, err, args.timeout, entry["oracle"])
-                        entry.update(returncode=rc, execution_error=error, timeout_state=state)
+                if g["litmus_kernels"]:
+                    entry["oracle"].update({"litmus-warm-mode": args.mode,
+                                            "litmus-kernels": g["litmus_kernels"]})
+                if group in QUEUE_GROUPS:
+                    run_queue_attempts(args, group, g, records, cmd, work, entry)
+                else:
+                    with (args.output / f"{group}.bin").open("wb") as out, \
+                         (args.output / f"{group}.err").open("wb") as err:
+                        if args.mode == "two-gear" and group in heavy_groups:
+                            rc, error, proof, state = heavy_run(cmd, work, out, err, site, args.timeout)
+                            entry.update(returncode=rc, execution_error=error, heavy=proof, timeout_state=state)
+                        else:
+                            rc, error, state = ordinary_run(cmd, work, out, err, args.timeout, entry["oracle"])
+                            entry.update(returncode=rc, execution_error=error, timeout_state=state)
                 if group == "allowed-cpu":
                     pin = second_cpu(entry["oracle"])
                     if pin is None:
@@ -767,6 +1016,27 @@ def collect(directory, groups):
         except (OSError, ValueError) as e:
             vals = {}; errors.append(f"missing/invalid transcript: {e}")
         if vals.keys() - set(g["rows"]): errors.append(f"unexpected records {sorted(vals.keys()-set(g['rows']))}")
+        if name in QUEUE_GROUPS:
+            # Compare the recorded history with the actual retained binary files,
+            # not a selected or rewritten subset of their observed words.
+            try:
+                history = entry["queue_attempts"]
+                if not isinstance(history, list) or not 1 <= len(history) <= queue_limit(name):
+                    raise ValueError("invalid queue attempt history")
+                expected_files = {f"{name}-attempt-{number}.{suffix}"
+                                  for number in range(1, len(history) + 1)
+                                  for suffix in ("bin", "err")}
+                observed_files = {path.name for path in directory.glob(f"{name}-attempt-*")}
+                if observed_files != expected_files:
+                    raise ValueError("queue attempt file count differs from receipt")
+                for number, attempt in enumerate(history, 1):
+                    raw, parse_errors = transcript(directory / f"{name}-attempt-{number}.bin")
+                    if (attempt["attempt"] != number or
+                            queue_rows(name, attempt) != {(name, *key): v for key, v in raw.items()} or
+                            attempt["parse_errors"] != parse_errors):
+                        raise ValueError(f"queue attempt {number} differs from raw records")
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                errors.append(f"invalid queue attempt evidence: {error}")
         saved_x0 = None
         if name == "signal-registers-all":
             # Keep the actual unmodified register and getpid return in the
@@ -808,7 +1078,8 @@ def resolve_expected(value, native_oracle, actual_oracle, side, observations, gr
         # DMB or acquire ordering, both observing (1,0) in the same round is
         # forbidden. Keep the two full raw pairs and derive the independent
         # same-round allowed set separately for native and translated runs.
-        if group not in ("litmus-iriw-dmb", "litmus-iriw-ldar-stlr"):
+        if group not in ("litmus-iriw-dmb", "litmus-iriw-ldar-stlr",
+                         "litmus-iriw-dmb-warmed", "litmus-iriw-ldar-stlr-warmed"):
             raise ValueError("IRIW ordered-pair criterion outside its named cases")
         first = observations[(group, *value["iriw_ordered_second_pair"])]
         pairs = [0, 1, 1 << 32, (1 << 32) | 1]
@@ -871,13 +1142,19 @@ def compare(args):
         nrc, arc = ne.get("returncode"), ae.get("returncode")
         if args.mutate_exit == name: arc = (exit_value(g) + 1) & 255
         nerrors, aerrors = list(n["errors"]), list(a["errors"])
+        if name in QUEUE_GROUPS:
+            for case, entry, diagnostics in ((n, ne, nerrors), (a, ae, aerrors)):
+                diagnostics.extend(queue_history_errors(
+                    name, g, records, entry.get("queue_attempts"), entry.get("queue_attempt_count"),
+                    case["values"], entry.get("returncode"),
+                    (entry.get("oracle") or {}).get("values", {}).get("pid")))
         nsecondary = asecondary = None
         if name == "allowed-cpu":
             nsecondary = secondary_cpu_receipt(ne, args.native) if ne.get("oracle") else {}
             asecondary = secondary_cpu_receipt(ae, args.actual) if ae.get("oracle") else {}
             nerrors.extend(secondary_cpu_errors(ne.get("oracle"), nsecondary))
             aerrors.extend(secondary_cpu_errors(ae.get("oracle"), asecondary))
-        if name == "signal-interrupt":
+        if name in ("signal-interrupt", "signal-restart-read"):
             if not has_blocked_read_proof(ne.get("oracle")):
                 nerrors.append("no independent native blocked-read signal proof")
             if not has_blocked_read_proof(ae.get("oracle")):
@@ -887,6 +1164,11 @@ def compare(args):
                 nerrors.append("no independent native own-hot-loop signal proof")
             if not has_hot_signal_proof(ae.get("oracle"), args.mode):
                 aerrors.append("no independent translated own-hot-loop signal proof")
+        if g["litmus_kernels"]:
+            if not has_litmus_warm_proof(ne.get("oracle"), "native", g["litmus_kernels"]):
+                nerrors.append("no independent native warm-before-score proof")
+            if not has_litmus_warm_proof(ae.get("oracle"), args.mode, g["litmus_kernels"]):
+                aerrors.append("no independent translated warm-before-score kernel proof")
         known_exit = False
         for key in g["rows"]:
             if records[key]["label"] == mutate_label and key in a["values"]:
@@ -916,7 +1198,7 @@ def compare(args):
                 if exact:
                     errors.append(f"{args.mode} {label}: known failure unexpectedly passed")
             elif nstatus == "value checked" and aw is not None and exact and (
-                    exact[0] == criterion_text(aw) and exact[1] == observed and
+                    exact[0] == known_expected_text(row, aw) and exact[1] == observed and
                     (av is not None or (len(g["rows"]) == 1 and arc != exit_value(g) and
                      ((arc is not None and not ae.get("execution_error")) or fault)))):
                 status = "known wrong"
@@ -960,10 +1242,16 @@ def compare(args):
                                "core_pattern": ae.get("core_pattern"), "timeout_state": ae.get("timeout_state"),
                                "native_kernel": ne.get("kernel"), "actual_kernel": ae.get("kernel"),
                                "native_oracle": ne.get("oracle"), "actual_oracle": ae.get("oracle")}
+        if name in QUEUE_GROUPS:
+            for side, entry in (("native", ne), ("actual", ae)):
+                group_reports[name][side + "_queue_attempts"] = entry.get("queue_attempts")
+                group_reports[name][side + "_queue_attempt_count"] = entry.get("queue_attempt_count")
         if name == "allowed-cpu":
             group_reports[name].update(native_secondary_cpu=nsecondary, actual_secondary_cpu=asecondary)
         if name == "signal-registers-all":
             group_reports[name].update(native_saved_x0=n["saved_x0"], actual_saved_x0=a["saved_x0"])
+        if g["litmus_kernels"]:
+            group_reports[name]["litmus_kernels"] = g["litmus_kernels"]
     stale = {key for key in known if key[1] == args.mode} - matched
     if stale: errors.append(f"known failure changed, passed, or not observed: {sorted(stale)}")
     output = {"mode": args.mode, "category": args.category or "all",
@@ -979,19 +1267,30 @@ def compare(args):
     return 1 if errors else 0
 
 
-def valid_observation(row, reference, mode, known, seen=None, group_report=None):
+def valid_observation(row, reference, mode, known, seen=None, group_report=None, side_values=None):
     if not row:
         return "not run"
     nw, aw = row.get("native_expected"), row.get("actual_expected")
     # Reconstruct each criterion against its same-side raw values and oracle.
     if seen is not None and group_report is not None:
         group = reference["group"]
-        if group == "signal-interrupt" and (
+        if group in QUEUE_GROUPS and group_report.get("queue_proof_valid") is not True:
+            return "failed"
+        if group in ("signal-interrupt", "signal-restart-read") and (
                 not has_blocked_read_proof(group_report.get("native_oracle")) or
                 not has_blocked_read_proof(group_report.get("actual_oracle"))):
             return "failed"
-        nvalues = {k: v.get("native") for k, v in seen.items() if k[0] == group}
-        avalues = {k: v.get("actual") for k, v in seen.items() if k[0] == group}
+        if group.startswith("litmus-") and group.endswith("-warmed"):
+            kernels = group_report.get("litmus_kernels")
+            if (not kernels or
+                    not has_litmus_warm_proof(group_report.get("native_oracle"), "native", kernels) or
+                    not has_litmus_warm_proof(group_report.get("actual_oracle"), mode, kernels)):
+                return "failed"
+        if side_values is None:
+            nvalues = {k: v.get("native") for k, v in seen.items() if k[0] == group}
+            avalues = {k: v.get("actual") for k, v in seen.items() if k[0] == group}
+        else:
+            nvalues, avalues = side_values
         try:
             for side, observed, expected in (("native", nvalues, nw), ("actual", avalues, aw)):
                 if reference["label"] == "signal-registers-all/rt_sigreturn/100/t0/r0":
@@ -1013,7 +1312,7 @@ def valid_observation(row, reference, mode, known, seen=None, group_report=None)
     label = reference["label"]
     entry = known.get((label, mode))
     if (status == "known wrong" and entry and entry[:2] ==
-            (criterion_text(aw), row.get("observed")) and
+            (known_expected_text(reference, aw), row.get("observed")) and
             (row.get("actual") is None or str(row["actual"]) == row.get("observed"))):
         return status
     return "not run" if row.get("actual") is None else "failed"
@@ -1136,6 +1435,10 @@ def observation_regressions(previous_path, current_path, changes_path,
     removed = old_heavy - new_heavy
     if removed:
         failures.append(f"Baseline heavy groups removed: {sorted(removed)}")
+    old_kernels = warmed_litmus_requirements(previous_spec)
+    new_kernels = warmed_litmus_requirements(current_spec)
+    if any(new_kernels.get(name) != kernels for name, kernels in old_kernels.items()):
+        failures.append("Baseline warmed litmus kernel requirements removed or changed")
     inherited = change_entries(previous_changes_path)
     active = change_entries(changes_path)
     allowed = {}
@@ -1300,7 +1603,40 @@ def summarize(args):
     if len(proof_controls) != 2:
         failures.append("Missing one or more successful proof negative controls")
 
-    refs, refs_by_group = {}, {}
+    warmed_lines, warmed_controls = [], []
+    for name, g in groups.items():
+        kernels = g["litmus_kernels"]
+        if not kernels:
+            continue
+        for mode, report in reports.items():
+            case = report["groups"].get(name, {})
+            if case.get("litmus_kernels") != kernels:
+                failures.append(f"{name}/{mode}: missing or changed exact kernel requirement receipt")
+            native = case.get("native_oracle")
+            actual = case.get("actual_oracle")
+            if not has_litmus_warm_proof(native, "native", kernels):
+                failures.append(f"{name}/{mode}: missing independent native warm-before-score proof")
+            if not has_litmus_warm_proof(actual, mode, kernels):
+                failures.append(f"{name}/{mode}: missing independent translated warm-before-score kernel proof")
+                continue
+            if mode != "two-gear":
+                continue
+            proof = actual["litmus-warm-proof"]
+            for kernel in kernels:
+                begin, end = litmus_span(actual, kernel)
+                warmed_lines.append(f"- {name}/{kernel}: [0x{begin:x},0x{end:x}) covered by `{proof['installed'][kernel]}` before score")
+            # Exercise each exact receipt: losing any whole access span must
+            # produce a failed proof even if all actual values remain intact.
+            corrupt = dict(actual)
+            incomplete = dict(proof["installed"])
+            incomplete.pop(kernels[0])
+            corrupt["litmus-warm-proof"] = dict(proof, installed=incomplete)
+            if has_litmus_warm_proof(corrupt, mode, kernels):
+                failures.append(f"{name}: negative control accepted absent installed kernel")
+            else:
+                warmed_controls.append(f"- {name}: missing-kernel receipt rejected")
+
+    refs, refs_by_group, values_by_group = {}, {}, {}
     for mode, report in reports.items():
         seen, by_group = {}, {}
         for row in report["records"]:
@@ -1313,6 +1649,65 @@ def summarize(args):
             seen[key] = row
             by_group.setdefault(key[0], {})[key] = row
         refs[mode], refs_by_group[mode] = seen, by_group
+        # The exact per-group raw-value dictionaries are immutable during
+        # aggregate validation; compute once instead of once per long round.
+        values_by_group[mode] = {
+            name: ({k: row.get("native") for k, row in rows.items()},
+                   {k: row.get("actual") for k, row in rows.items()})
+            for name, rows in by_group.items()
+        }
+    # Summary-level negative control: a report can still contain the original
+    # passing scored words, so require a genuinely clean final attempt too.
+    # This changes only an in-memory copy of the receipt, never the artifact.
+    if args.simulate_exhausted_requeue:
+        name = "futex-cmp-requeue"
+        case = reports["interpret-only"]["groups"][name]
+        original = case["actual_queue_attempts"][-1]
+        synthetic = []
+        for number in range(1, 4):
+            altered = dict(original, attempt=number,
+                           records=[list(row) for row in original["records"]])
+            for row in altered["records"]:
+                if tuple(row[:4]) == (98, 47, 0, 0):
+                    row[4] = 1
+                elif tuple(row[:4]) == (98, 48, 0, 0):
+                    row[4] = 0
+            synthetic.append(altered)
+        case["actual_queue_attempts"] = synthetic
+        case["actual_queue_attempt_count"] = 3
+
+    queue_lines = []
+    for mode, report in reports.items():
+        for name in QUEUE_GROUPS:
+            case = report["groups"].get(name)
+            if case is None:
+                continue  # The missing-case gate already rejects this.
+            valid = True
+            sides = values_by_group.get(mode, {}).get(name, ({}, {}))
+            for side, selected in zip(("native", "actual"), sides):
+                history = case.get(side + "_queue_attempts")
+                count = case.get(side + "_queue_attempt_count")
+                problems = queue_history_errors(
+                    name, groups[name], records, history, count, selected,
+                    case.get(side + "_exit"),
+                    (case.get(side + "_oracle") or {}).get("values", {}).get("pid"))
+                if problems:
+                    valid = False
+                    case.setdefault(side + "_errors", []).extend(problems)
+                    failures.extend(f"{mode}/{name}/{side}: {problem}" for problem in problems)
+                if isinstance(history, list):
+                    for attempt in history:
+                        try:
+                            values = queue_rows(name, attempt)
+                            triplet = tuple(values.get((name, 98, n, 0, 0)) for n in (46, 47, 48))
+                            queue_lines.append(
+                                f"- {mode}/{name}/{side}: attempt {attempt['attempt']}/{count}, "
+                                f"PID={attempt['pid']}, sleeping={values.get((name, 98, 55, 0, 0))}, "
+                                f"(46,47,48)={triplet}, "
+                                f"{queue_attempt_status(name, groups[name], records, attempt)}")
+                        except (KeyError, TypeError, ValueError):
+                            queue_lines.append(f"- {mode}/{name}/{side}: invalid raw attempt")
+            case["queue_proof_valid"] = valid
     feature_names = read_names(args.features)
     items = {name: [] for names in catalog.values() for name in names}
     items.update({name: [] for name in feature_names})
@@ -1362,7 +1757,8 @@ def summarize(args):
                 # case. Preserve that exact set without rebuilding it by
                 # scanning all thousands of other litmus rounds each time.
                 status = valid_observation(row, records[key], mode, known,
-                                           refs_by_group.get(mode, {}).get(key[0], {}), g)
+                                           refs_by_group.get(mode, {}).get(key[0], {}), g,
+                                           values_by_group.get(mode, {}).get(key[0]))
                 if status == "known wrong" and str(row.get("observed")).startswith("guest-signal:"):
                     fault = g.get("guest_fault") or {}
                     if fault.get("observed") != row.get("observed") or fault.get("syscall_nr") != key[1]:
@@ -1467,14 +1863,18 @@ def summarize(args):
         seen = refs.get(mode, {})
         states = [valid_observation(seen.get(key, {}), row, mode, known,
                                    refs_by_group.get(mode, {}).get(key[0], {}),
-                                   reports[mode]["groups"].get(row["group"]))
+                                   reports[mode]["groups"].get(row["group"]),
+                                   values_by_group.get(mode, {}).get(key[0]))
                   for key, row in records.items()]
         lines.append(f"- {mode}: {states.count('value checked')} correct returned values, "
                      f"{states.count('known wrong')} exact known wrong (not passes), "
                      f"{states.count('failed')} unexpected wrong, {states.count('not run')} missing values; "
                      f"{len(records)} scheduled observations plus {len(groups)} independent named-case exits.")
+    lines += ["", "## Queued futex observations (all attempts, final clean required)"] + queue_lines
     lines += ["", "## Independently pinned getcpu observations"] + cpu_lines
     lines += ["", "## Saved x0 in ordinary self-signal receipts"] + saved_x0_lines
+    lines += ["", "## Warmed litmus exact installed-heavy access spans"] + warmed_lines
+    lines += ["", "## Warmed litmus proof negative controls"] + warmed_controls
     lines += ["", "## Proof negative controls"] + ["- " + proof for proof in proof_controls]
     if litmus_negative:
         lines.append("- interpret-only: corrupted ordered IRIW opposite reader pairs rejected")
@@ -1500,6 +1900,8 @@ def summarize(args):
             label = "native ARM" if side == "native" else mode
             distribution = "; ".join(f"{key}: {value}" for key, value in sorted(counts.items()))
             lines.append(f"| {group} | {label} | {distribution} |")
+            if group == "litmus-sb-plain-warmed" and counts.get("0,0", 0) == 0:
+                lines.append(f"| {group} | {label} | No 0,0 observed: low finite-sample sensitivity |")
     lines += ["", "| Item | Native ARM | interpret-only | lite-translate-or-interpret | two-gear (heavy not verified except marked) |",
               "|---|---|---|---|---|"]
     for name in sorted(syscalls):
@@ -1564,6 +1966,7 @@ def main():
     p.add_argument("--previous", type=Path); p.add_argument("--previous-features", type=Path)
     p.add_argument("--previous-catalog", type=Path); p.add_argument("--simulate-missing-group")
     p.add_argument("--simulate-missing-shard")
+    p.add_argument("--simulate-exhausted-requeue", action="store_true")
     p.add_argument("--previous-expectations", type=Path)
     p.add_argument("--observation-changes", type=Path)
     p.add_argument("--previous-changes", type=Path)
