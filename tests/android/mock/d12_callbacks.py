@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""D12 additional candidates. Not a real-results registry."""
+"""D12 callback registrations. What counts as tested is in ../checked.txt."""
 EXTRA = {
     "libandroid": {
         "AActivityManager_ProcessObserver_setOnForegroundActivitiesChanged": [(3, None)],

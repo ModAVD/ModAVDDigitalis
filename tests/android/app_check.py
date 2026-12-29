@@ -458,8 +458,8 @@ def main():
                 measure("app:apk-arm64", start_app)
                 for name in JNIVALS:
                     measure(f"jni:{name}", lambda name=name: jni_case(name))
-                # First measurements, not coverage registration. The app gate
-                # is still strict and retains every independent raw receipt.
+                # The coverage summary reads these again from the raw output of
+                # each case (d12_receipts.py).
                 rows = report["d12_candidates"] = {}
                 try:
                     # The window case needs a display that is on.

@@ -98,14 +98,18 @@ def excluded_graphics(lines):
 
 def check_catalog_partition(catalog, pending, checked, excluded):
     actual = {k for k in pending if k.startswith(GRAPHICS_PREFIXES)}
+    # A candidate moves to the checked list once it has been measured.
+    registered = {k for k in checked if k in catalog and catalog[k][2].startswith("candidate-")}
+    if registered & pending:
+        raise ValueError("A C10 candidate is both checked and pending")
     if excluded & (pending | checked):
         raise ValueError("A C10 platform key occurs in multiple coverage lists")
     if any(k not in catalog or catalog[k][1] != "platform-specific" for k in excluded):
         raise ValueError("A C10 candidate or unrelated graphics key was excluded")
     if not C9_ANGLE <= (pending | checked) or C9_ANGLE & pending & checked:
         raise ValueError("Prior C9 ANGLE entries must occur in exactly one ledger")
-    if set(catalog) != (actual | excluded | C9_ANGLE):
-        raise ValueError("Current pending/excluded graphics inventory changed")
+    if set(catalog) != (actual | excluded | registered | C9_ANGLE):
+        raise ValueError("Current pending/checked/excluded graphics inventory changed")
 
 
 def validate_catalog():
