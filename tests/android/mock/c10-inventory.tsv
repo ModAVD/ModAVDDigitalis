@@ -143,8 +143,8 @@ proc:egl:glDebugMessageCallback	c9-procs.tsv:egl-core	callback	candidate-ordinar
 proc:egl:glDebugMessageCallbackAMD	c9-procs.tsv:egl-core	callback	pending public AMD callback has a different signature; no unsafe callback invocation
 proc:egl:glDebugMessageCallbackARB	c9-procs.tsv:egl-core	callback	candidate-ordinary-callback
 proc:egl:glDebugMessageCallbackKHR	c9-procs.tsv:egl-core	callback	candidate-ordinary-callback
-proc:egl:glFramebufferMemorylessPixelLocalStorageANGLE	c9-procs.tsv:egl-angle	ordinary prior measured	C9 observed; register from exact run 52518990922
-proc:egl:glFramebufferTexturePixelLocalStorageANGLE	c9-procs.tsv:egl-angle	ordinary prior measured	C9 observed; register from exact run 52518990922
+proc:egl:glFramebufferMemorylessPixelLocalStorageANGLE	c9-procs.tsv:egl-angle	ordinary prior measured	C9 observed in exact run 52518990922; ledger registration belongs to #93
+proc:egl:glFramebufferTexturePixelLocalStorageANGLE	c9-procs.tsv:egl-angle	ordinary prior measured	C9 observed in exact run 52518990922; ledger registration belongs to #93
 proc:vulkan:vkAcquireFullScreenExclusiveModeEXT	vkGetProcAddr:device;ordinary/generated	platform-specific	pending VK_EXT_full_screen_exclusive platform=win32; public platform-or-other-type; no Android platform fixture
 proc:vulkan:vkAcquireNextImage2KHR	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-flat-fields
 proc:vulkan:vkAcquirePerformanceConfigurationINTEL	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-flat-fields

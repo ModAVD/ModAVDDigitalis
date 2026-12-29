@@ -1363,7 +1363,9 @@ class CoveragePolicy(unittest.TestCase):
         import shutil
         import subprocess
         sys.path.insert(0,str(Path(__file__).parent/"mock"))
-        from c10_prepare import GROUPS, case_specs, negative_specs, validate_catalog
+        from c10_prepare import (GROUPS, C9_ANGLE, case_specs,
+                                 negative_specs, validate_catalog,
+                                 check_catalog_partition, excluded_graphics)
         from c10_receipts import read_plan, parse, negative_ok
         from c9_receipts import validate_cpp_sources
         from coverage import names
@@ -1375,6 +1377,26 @@ class CoveragePolicy(unittest.TestCase):
         api=Path("native_bridge_support/android_api")
         pending=names((here/"not-yet-tested.txt").read_text(),"pending")
         checked=names((here/"checked.txt").read_text(),"checked")
+        # Check both merge orders without changing any actual ledger.
+        # The same ordinary C10 candidates remain pending; #93 alone
+        # records the two already measured ANGLE entries.
+        platform = {k for k, v in catalog.items() if v[1] == "platform-specific"}
+        self.assertEqual(len(platform), 58)
+        prior_pending = pending | platform | C9_ANGLE
+        prior_checked = checked - C9_ANGLE
+        check_catalog_partition(catalog, prior_pending, prior_checked, excluded_graphics(""))
+        relocated = excluded_graphics("\n".join(f"{k}\t1\t-\tOther public platform" for k in sorted(platform)))
+        self.assertEqual(relocated, platform)
+        check_catalog_partition(catalog, prior_pending-platform-C9_ANGLE,
+                                prior_checked|C9_ANGLE, relocated)
+        with self.assertRaisesRegex(ValueError, "multiple coverage lists"):
+            check_catalog_partition(catalog, prior_pending, prior_checked, relocated)
+        with self.assertRaisesRegex(ValueError, "candidate or unrelated"):
+            candidate = next(k for k, v in catalog.items() if v[2].startswith("candidate-"))
+            check_catalog_partition(catalog, prior_pending-{candidate},
+                                    prior_checked, {candidate})
+        self.assertRaises(ValueError, excluded_graphics,
+                          "proc:vulkan:vkFake*\t2\t0123456789abcdef\tNot an exact row")
         candidates=set()
         inputs=[proxy/"Android.bp",proxy/"digitalis_extra_libegl_trampolines.cc",
                 proxy/"digitalis_extra_libvulkan_trampolines.cc"]

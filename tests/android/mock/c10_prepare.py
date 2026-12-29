@@ -61,9 +61,45 @@ def domain(t):
     return "{" + ",".join(f"{int(v) & ((1<<64)-1)}ULL" for v in values) + "}"
 
 
+GRAPHICS_PREFIXES = ("proc:vulkan:", "forward:libvulkan:", "proc:egl:",
+                     "forward:libGLESv2:", "forward:libGLESv3:")
+
+
+def excluded_graphics(lines):
+    # #93 relocates each platform-specific Vulkan key as an exact row.
+    # Do not expand an unknown prefix or count-only rule as evidence.
+    result = set()
+    for line in lines.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        key = cols[0]
+        if not key.startswith(GRAPHICS_PREFIXES):
+            continue
+        if (len(cols) != 4 or "*" in key or cols[1:3] != ["1", "-"] or
+                not cols[3].strip() or key in result):
+            raise ValueError(f"Invalid exact C10 not-tested platform row: {key}")
+        result.add(key)
+    return result
+
+
+def check_catalog_partition(catalog, pending, checked, excluded):
+    actual = {k for k in pending if k.startswith(GRAPHICS_PREFIXES)}
+    if excluded & (pending | checked):
+        raise ValueError("A C10 platform key occurs in multiple coverage lists")
+    if any(k not in catalog or catalog[k][1] != "platform-specific" for k in excluded):
+        raise ValueError("A C10 candidate or unrelated graphics key was excluded")
+    if not C9_ANGLE <= (pending | checked) or C9_ANGLE & pending & checked:
+        raise ValueError("Prior C9 ANGLE entries must occur in exactly one ledger")
+    if set(catalog) != (actual | excluded | C9_ANGLE):
+        raise ValueError("Current pending/excluded graphics inventory changed")
+
+
 def validate_catalog():
     pending = names((HERE.parent / "not-yet-tested.txt").read_text(), "pending")
     checked = names((HERE.parent / "checked.txt").read_text(), "checked")
+    excluded_path = HERE.parent / "not-tested.tsv"
+    excluded = excluded_graphics(excluded_path.read_text() if excluded_path.exists() else "")
     catalog = {}
     for line in (HERE / "c10-inventory.tsv").read_text().splitlines():
         if line.startswith("#") or not line:
@@ -72,11 +108,7 @@ def validate_catalog():
         if key in catalog or not all((product, public, state)):
             raise ValueError(f"Invalid per-key C10 classification: {key}")
         catalog[key] = (product, public, state)
-    actual = {k for k in pending if k.startswith(
-        ("proc:vulkan:", "forward:libvulkan:", "proc:egl:",
-         "forward:libGLESv2:", "forward:libGLESv3:"))}
-    if set(catalog) != (actual | C9_ANGLE) or not C9_ANGLE <= checked:
-        raise ValueError("Current pending graphics inventory or prior C9 registrations changed")
+    check_catalog_partition(catalog, pending, checked, excluded)
     keys = [r["key"] for r in ROWS]
     if len(keys) != len(set(keys)) or set(keys) != {
             k for k, v in catalog.items() if v[2] == "candidate-flat-fields"}:

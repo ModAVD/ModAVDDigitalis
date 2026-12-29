@@ -507,10 +507,9 @@ EGL/GLES/Vulkan dynamic procedures. The original C9 base was
 ModAVD/ModAVDDigitalis#72 (main ccad2d0f), then complete-source main
 8e8d19db (#64, including #75/#77/#78), now main 8db2eb6e (#70).
 All 3,909 C9 candidates now matched in corrected-head hosted run
-52518990922, head 414d8a18. This next batch registers the two remaining
-measured ANGLE keys: 11,293 checked and 6,408 pending named items
-(17,701 total at the C9 baseline). The registration is based on actual
-exact receipts, not on the declaration or code change alone.
+52518990922, head 414d8a18. The two remaining measured ANGLE keys are
+registered by #93 rather than this C10 change. The registration is based
+on actual exact receipts, not on the declaration or code change alone.
 
 The first complete four-group hosted measurement was run 52510545478,
 head b9faf858: all groups compiled; 3,907 of 3,909 candidates matched
@@ -645,8 +644,9 @@ platform extensions and one Vulkan SC procedure). Three additional
 rows have no safe supported invocation: two direct glGetVkProcAddrNV
 entries select DoBadTrampoline, and the public AMD debug-callback
 signature does not match the ordinary callback fixture. All remain
-pending. The two C9 ANGLE keys that already measured equal are the only
-new registrations here.
+pending (or explicitly not tested, if #93 is already merged). The two
+C9 ANGLE keys measured equal in the prior corrected-head CI; #93 owns
+their ledger registration. This C10 change adds no registrations.
 
 This first C10 cohort plans **600 still-pending keys** and **2,508
 ordinary value vectors**, including separate direct and proc routes:

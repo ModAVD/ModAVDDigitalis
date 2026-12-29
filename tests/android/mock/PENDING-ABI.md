@@ -286,8 +286,8 @@ structure or graphics-operation verification.
 Corrected C9 head 414d8a18684bffdfcdf066e418bc37e60966e7f7, run
 52518990922 (job 162501629679), independently measured all 3,909 keys
 and 7,818 vectors equal, retaining all 16 real negative controls. The
-two remaining ANGLE keys are now registered from that exact receipt,
-not from the old source change. Memoryless usage: 0x12347, 0x81234569;
+two remaining ANGLE keys are registered by #93 from that exact receipt,
+not from the old source change; this C10 change does not register them again. Memoryless usage: 0x12347, 0x81234569;
 texture usage: 0x12349, 0x8123456b. Fresh CI still reparses the independent
 raw receipts with verify_raw and the monotonic Android coverage gate.
 The 527 excluded forms and other pending entries are not registered.
@@ -309,7 +309,9 @@ pending until independently measured and reviewed. Selected recognized
 public pNext chains are included; unknown/malformed nodes, remaining
 uncovered extension combinations and real platform resources are not.
 No declaration-only or mock setup result is registered as runtime
-evidence. The two C9 ANGLE entries are registered only from actual
-corrected-head run 52518990922. Full scope and limitations are in
-../README.md.
+evidence. The two C9 ANGLE entries were observed in actual corrected-head
+run 52518990922; #93 owns the ledger change. The C10 inventory remains
+valid whether #93 has already relocated its 58 exact platform rows into
+not-tested.tsv or the original pending ledger still holds them. Full
+scope and limitations are in ../README.md.
 

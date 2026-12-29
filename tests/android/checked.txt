@@ -8512,7 +8512,6 @@ proc:egl:glFramebufferFetchBarrierEXT
 proc:egl:glFramebufferFetchBarrierQCOM
 proc:egl:glFramebufferFoveationConfigQCOM
 proc:egl:glFramebufferFoveationParametersQCOM
-proc:egl:glFramebufferMemorylessPixelLocalStorageANGLE
 proc:egl:glFramebufferParameteri
 proc:egl:glFramebufferPixelLocalClearValuefvANGLE
 proc:egl:glFramebufferPixelLocalClearValueivANGLE
@@ -8550,7 +8549,6 @@ proc:egl:glFramebufferTextureLayerEXT
 proc:egl:glFramebufferTextureMultisampleMultiviewOVR
 proc:egl:glFramebufferTextureMultiviewOVR
 proc:egl:glFramebufferTextureOES
-proc:egl:glFramebufferTexturePixelLocalStorageANGLE
 proc:egl:glFreeObjectBufferATI
 proc:egl:glFrontFace
 proc:egl:glFrustum
