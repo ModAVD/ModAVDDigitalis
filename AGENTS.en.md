@@ -19,6 +19,14 @@ Edit the corresponding project under `src/`. Keep its upstream license notices. 
 
 ## Fixing errors and improving performance
 
+**Function first, performance second.** Results have to be right and apps have to run before speed matters.
+
+- **A fix may make things slower, but by no more than 5%.** Compared with main before the merge, no workload in `bench/` and no cold start of a real game may be more than 5% slower.
+  - Only PRs that change generated code or a hot path of the runtime need measuring. Alternate the old and the new component over several rounds and put the results in the PR. If you only changed tests, documentation or a path that is rarely taken, say in one sentence why there is nothing to measure.
+  - A small loop of just the fixed instruction may slow down more, but say in the PR by how much and open an issue to follow up.
+  - If it is more than 5%, first keep a fast path for ordinary inputs. If that is not enough and the fix cannot wait, a maintainer decides.
+  - Before a release, compare with the last released component as well: the total may not exceed 5% either.
+- **An optimization must not leave anything incomplete.** Do not remove instructions or interfaces that are supported, do not disable tests, and do not trade correct results for speed.
 - Known translation errors and their progress are in ModAVD/ModAVD#1018. When you fix one, delete its entries from the known-error lists under `tests/` in the same PR, based on measured results. Do not change expected values or loosen a comparison.
 - **The known-error lists may only get shorter.** An optimization or a fix that adds an entry to any of them cannot be merged. The one exception is a new test that finds an error which was already there: record it exactly as measured and add it to ModAVD/ModAVD#1018.
 - Performance work continues once all four of these hold. An area that meets them first can go ahead first:
@@ -27,6 +35,7 @@ Edit the corresponding project under `src/`. Keep its upstream license notices. 
   3. There are tests for what optimizations break most easily: memory ordering, apps that rewrite their own code, signals arriving at any moment, and JNI.
   4. There is a performance baseline: the workloads in `bench/` plus the cold start time of a real game. Every performance PR includes a comparison with it.
 - These do not block performance work and can be fixed along the way: instructions that are not announced (FP16, FCMA, BF16, SME and others), differences only in FPSR / NZCV or in how a NaN is represented, errors in non-default rounding modes, and Android interfaces that are not tested yet.
+
 ## Test it yourself before you hand it in
 
 - This needs no build: `python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v`. It checks pin validation, clean source replacement and bundle hashes. On Windows use `python` instead of `python3`. If you changed `bench/workloads/android.py`, also run `python3 -B -I bench/workloads/test_android.py`.

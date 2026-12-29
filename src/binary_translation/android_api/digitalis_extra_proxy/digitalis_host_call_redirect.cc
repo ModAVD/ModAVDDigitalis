@@ -51,6 +51,8 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/runtime_library/runtime_library.h"
 
+#include "digitalis_host_native_bridge.h"
+
 namespace berberis {
 
 namespace {
@@ -111,6 +113,13 @@ bool RedirectHostSystemLibCallToGuest(ThreadState* state) {
   }
   if (!IsHostSystemLibPath(info.dli_fname)) {
     return false;
+  }
+  // There is no guest copy of libnativebridge, as the guest side of the bridge has no use for it.
+  // Risk-control SDKs (Shumei's libsmsdk in Blue Archive CN) ask it NativeBridgeError this way, and
+  // their thread kept faulting at the same address for good.
+  if (WrapHostNativeBridgeQuery(Basename(info.dli_fname), info.dli_sname, host_pc)) {
+    TRACE("Guest calls host %s '%s'", info.dli_fname, info.dli_sname);
+    return true;
   }
   // ResolveGuestEquivalent runs guest linker code on THIS thread's CPUState the
   // first (uncached) time a library/symbol is resolved: DlOpen relocates the
