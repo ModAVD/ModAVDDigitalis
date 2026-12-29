@@ -5,7 +5,7 @@ out="$1"
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
 work="$(mktemp -d "$RUNNER_TEMP/digitalis-app-build.XXXXXX")"
 mkdir -p "$work/dex" "$work/staging/lib/arm64-v8a" "$work/classes"
-sdkmanager --install 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.3.13750724'
+bash .github/retry-download.sh sdkmanager --install 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.3.13750724'
 tools="$ANDROID_HOME/build-tools/37.0.0"
 jar="$ANDROID_HOME/platforms/android-37.0/android.jar"
 clang="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"

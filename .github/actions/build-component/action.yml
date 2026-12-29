@@ -31,7 +31,7 @@ runs:
       run: |
         set -euo pipefail
         git init -q "$RUNNER_TEMP/packaging"
-        git -C "$RUNNER_TEMP/packaging" fetch -q --depth 1 "$URL" "$COMMIT"
+        bash .github/retry-download.sh git -C "$RUNNER_TEMP/packaging" fetch -q --depth 1 "$URL" "$COMMIT"
         git -C "$RUNNER_TEMP/packaging" checkout -q --detach "$COMMIT"
         test "$(git -C "$RUNNER_TEMP/packaging" rev-parse HEAD)" = "$COMMIT"
     - name: Free disk space and install tools
@@ -39,8 +39,8 @@ runs:
       run: |
         set -euo pipefail
         "$RUNNER_TEMP/packaging/scripts/free-runner-disk.sh" modavd-digitalis
-        sudo apt-get update -qq
-        sudo apt-get install -y -qq --no-install-recommends binutils e2fsprogs erofs-utils jq
+        bash .github/retry-download.sh sudo apt-get update -qq
+        bash .github/retry-download.sh sudo apt-get install -y -qq --no-install-recommends binutils e2fsprogs erofs-utils jq
     - name: Fetch the AOSP libraries and sources
       shell: bash
       env:
