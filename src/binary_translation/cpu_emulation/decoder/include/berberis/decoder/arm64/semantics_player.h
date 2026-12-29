@@ -21,6 +21,19 @@
 
 namespace berberis {
 
+// The two JITs pass a decoded instruction in a single 32-bit immediate.
+// A scalar pairwise instruction is a reduction of two input lanes.
+struct HalfMinMaxArgs {
+  enum Form : uint8_t { kElementwise, kPairwise, kReduce };
+  uint8_t rd;
+  uint8_t rn;
+  uint8_t rm;
+  uint8_t lanes : 4;
+  uint8_t is_min : 1;
+  Form form : 3;
+};
+static_assert(sizeof(HalfMinMaxArgs) == sizeof(uint32_t));
+
 // This class expresses the semantics of ARM64 instructions by calling a sequence of
 // SemanticsListener callbacks.
 template <class SemanticsListener>
@@ -534,6 +547,17 @@ class SemanticsPlayer {
   }
 
   void AdvSimdThreeSame(const typename Decoder::AdvSimdThreeSameArgs& args) {
+    using O = typename Decoder::AdvSimdThreeSameOpcode;
+    if (args.is_fp16) {
+      const auto op = args.opcode;
+      const bool pair = op == O::kFmaxnmpV || op == O::kFminnmpV;
+      if (pair || op == O::kFmaxnmV || op == O::kFminnmV) {
+        return listener_->HalfMinMaxNumber(
+            {args.rd, args.rn, args.rm, static_cast<uint8_t>(args.q ? 8 : 4),
+             op == O::kFminnmV || op == O::kFminnmpV,
+             pair ? HalfMinMaxArgs::kPairwise : HalfMinMaxArgs::kElementwise});
+      }
+    }
     listener_->AdvSimdThreeSame(args);
   }
 
@@ -657,6 +681,10 @@ class SemanticsPlayer {
   }
 
   void FpDataProc2(const typename Decoder::FpDataProc2Args& args) {
+    if (args.ftype == 0b11 && (args.opcode == 0b0110 || args.opcode == 0b0111)) {
+      return listener_->HalfMinMaxNumber(
+          {args.rd, args.rn, args.rm, 1, args.opcode == 0b0111, HalfMinMaxArgs::kElementwise});
+    }
     listener_->FpDataProc2(args);
   }
 
@@ -669,6 +697,12 @@ class SemanticsPlayer {
   }
 
   void AdvSimdTwoRegMisc(const typename Decoder::AdvSimdTwoRegMiscArgs& args) {
+    using O = typename Decoder::AdvSimdTwoRegMiscOpcode;
+    if (args.is_fp16 && (args.opcode == O::kFmaxnmv || args.opcode == O::kFminnmv)) {
+      return listener_->HalfMinMaxNumber(
+          {args.rd, args.rn, args.rn, static_cast<uint8_t>(args.q ? 8 : 4),
+           args.opcode == O::kFminnmv, HalfMinMaxArgs::kReduce});
+    }
     listener_->AdvSimdTwoRegMisc(args);
   }
 
@@ -681,6 +715,11 @@ class SemanticsPlayer {
   }
 
   void AdvSimdScalarPairwise(const typename Decoder::AdvSimdScalarPairwiseArgs& args) {
+    using O = typename Decoder::AdvSimdScalarPairwiseOpcode;
+    if (args.is_fp16 && (args.opcode == O::kFmaxnmpScalar || args.opcode == O::kFminnmpScalar)) {
+      return listener_->HalfMinMaxNumber(
+          {args.rd, args.rn, args.rn, 2, args.opcode == O::kFminnmpScalar, HalfMinMaxArgs::kReduce});
+    }
     listener_->AdvSimdScalarPairwise(args);
   }
 

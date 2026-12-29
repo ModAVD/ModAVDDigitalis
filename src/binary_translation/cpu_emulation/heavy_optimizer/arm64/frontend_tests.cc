@@ -42,6 +42,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+#include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -8374,6 +8375,89 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FpAcrossLanesMinMaxSignedZeros) {
             << std::hex << "insn 0x" << code[0] << " pattern 0x" << pattern;
         EXPECT_EQ(VUpperHi64(&state_, 0), 0u);
       }
+    }
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, HalfMinMaxNumberAllTiers) {
+  using Lanes = std::array<uint16_t, 8>;
+  constexpr uint32_t kDn = 1u << 25;
+  constexpr uint32_t kFz16 = 1u << 19;
+  constexpr uint32_t kSticky = (1u << 27) | (1u << 4);
+  struct Case {
+    uint32_t insn;
+    uint32_t fpcr;
+    Lanes n;
+    Lanes m;
+    Lanes expected;
+    bool invalid;
+  };
+  // Each destination aliases a source. Poison inactive lanes with sNaNs.
+  static constexpr Case kCases[] = {
+      // FMAXNM H1, H1, H2 and FMINNM H2, H1, H2. The first sNaN wins.
+      {0x1ee26821, 0, {0xfc05}, {0x7c01}, {0xfe05}, true},
+      {0x1ee27822, 0, {0x7e01}, {0xfc05}, {0xfe05}, true},
+      {0x1ee26821, kDn, {0xfc05}, {0x3c00}, {0x7e00}, true},
+      {0x1ee27822, kDn, {0x7e01, 0x7c01}, {0x8000, 0x7c01}, {0x8000}, false},
+      // FMINNM V2.4H. FZ16 flushes a signed subnormal before NaN suppression.
+      {0x0ec20422,
+       kFz16,
+       {0x8001, 0, 1, 0xfe03, 0x7c01},
+       {0x7e01, 0x8000, 0x3c00, 0x7e01, 0x7c01},
+       {0x8000, 0x8000, 0, 0xfe03},
+       false},
+      // FMAXNM V1.8H. FPCR.FZ alone leaves half subnormals intact.
+      {0x4e420421,
+       1u << 24,
+       {0x8000, 1, 0, 0x7e01, 0, 0xfc05, 0xbc00, 0x7c00},
+       {0, 0, 0x8000, 0x8001, 0x7e00, 0, 0x8000, 0xfc00},
+       {0, 1, 0, 0x8001, 0, 0xfe05, 0x8000, 0x7c00},
+       true},
+      // FMAXNMP H1 and FMINNMP V2.4H.
+      {0x5e30c821, 0, {0x3c00, 0xfc05, 0x7c01}, {}, {0xfe05}, true},
+      {0x2ec20422,
+       0,
+       {0, 0x8000, 0x7e00, 1},
+       {0x7c01, 0x3c00, 0xfe03, 0x7e00},
+       {0x8000, 1, 0x7e01, 0xfe03},
+       true},
+      // FMAXNMV H1, V1.4H. First combine (0, 2) and (3, sNaN), then (2, qNaN).
+      {0x0e30c821, 0, {0, 0x4000, 0x4200, 0x7c01, 0x7c00}, {}, {0x4000}, true},
+      // FMINNMV H1, V1.8H. Preserve the first quieted payload through all rounds.
+      {0x4eb0c821,
+       0,
+       {0xfe03, 0x7c01, 0xfe04, 0xfe05, 0xfe06, 0xfe07, 0xfe08, 0xfe09},
+       {},
+       {0x7e01},
+       true},
+  };
+  for (const auto& c : kCases) {
+    for (int tier = 0; tier < 3; ++tier) {
+      SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
+      const GuestAddr pc = ToGuestAddr(&c.insn);
+      state_.cpu.insn_addr = pc;
+      state_.cpu.cached_fpcr = c.fpcr;
+      state_.cpu.emulated_fpsr = kSticky;
+      memcpy(&state_.cpu.v[1], c.n.data(), 16);
+      memcpy(&state_.cpu.v[2], c.m.data(), 16);
+      if (tier == 0) {
+        InterpretInsn(&state_);
+      } else if (tier == 1) {
+        MachineCode mc;
+        auto [ok, stop] =
+            TryLiteTranslateRegion(pc, &mc, {.end_pc = pc + 4, .allow_dispatch = false});
+        ASSERT_TRUE(ok);
+        ASSERT_EQ(stop, pc + 4);
+        TranslationCache::GetInstance()->InvalidateGuestRange(pc, stop + 4);
+        ScopedExecRegion exec(&mc);
+        TestingRunGeneratedCode(&state_, exec.get(), stop);
+      } else {
+        ASSERT_TRUE(RunOneInstruction(&state_, pc + 4));
+      }
+      Lanes actual;
+      memcpy(actual.data(), &state_.cpu.v[c.insn & 31], 16);
+      EXPECT_EQ(actual, c.expected);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, kSticky | c.invalid);
     }
   }
 }

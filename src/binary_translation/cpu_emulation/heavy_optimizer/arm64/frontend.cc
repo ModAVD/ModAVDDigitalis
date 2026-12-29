@@ -41,6 +41,7 @@
 #include "berberis/base/tracing.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/interpreter/arm64/half_min_max.h"
 
 namespace berberis {
 
@@ -17945,6 +17946,27 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
 }
 
 static int FpLanes(bool q, bool is_double) { return q ? (is_double ? 2 : 4) : (is_double ? 1 : 2); }
+
+void HeavyOptimizerFrontend::HalfMinMaxNumber(HalfMinMaxArgs args) {
+  if (!success()) return;
+  // Let the optimizer see both vector reads and the destination write.
+  // Only FPCR/FPSR are accessed through ThreadState by the helper.
+  using Vector = float __attribute__((vector_size(16), may_alias));
+  auto compute = +[](ThreadState* state, uint32_t packed, Vector n, Vector m) -> Vector {
+    return std::bit_cast<Vector>(HalfMinMaxNumberResult(state,
+                                                        std::bit_cast<HalfMinMaxArgs>(packed),
+                                                        std::bit_cast<HalfLanes>(n),
+                                                        std::bit_cast<HalfLanes>(m)));
+  };
+  const auto n = GetVRegVector(args.rn, true);
+  const auto m = args.rn == args.rm ? n : GetVRegVector(args.rm, true);
+  const auto result = builder_.GenCallImm(
+      compute,
+      GetFlagsRegister(),
+      std::tuple{
+          x86_64::kMachineRegRBP, std::bit_cast<uint32_t>(args), n.machine_reg(), m.machine_reg()});
+  SetVRegFull(args.rd, FpRegister{std::get<1>(result)[0]}, true);
+}
 
 void HeavyOptimizerFrontend::FpDataProc2(const Decoder::FpDataProc2Args& args) {
   if (args.ftype > 0b01) return FpDataProc2Lowering(args);

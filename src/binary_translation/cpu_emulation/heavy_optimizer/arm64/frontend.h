@@ -511,6 +511,7 @@ class HeavyOptimizerFrontend {
 
   void FpDataProc1(const Decoder::FpDataProc1Args& args);
 
+  void HalfMinMaxNumber(HalfMinMaxArgs args);
   void FpDataProc2(const Decoder::FpDataProc2Args& args);
   void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args);
 

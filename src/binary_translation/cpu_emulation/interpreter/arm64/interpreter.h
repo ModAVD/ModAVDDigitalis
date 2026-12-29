@@ -38,6 +38,7 @@
 #include "berberis/decoder/arm64/semantics_player.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/interpreter/arm64/half_min_max.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/runtime_primitives/interpret_helpers.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -5669,6 +5670,11 @@ class Interpreter {
   //
   // FP data-processing (2 source): FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FNMUL.
   //
+  void HalfMinMaxNumber(HalfMinMaxArgs args) {
+    CHECK(!exception_raised_);
+    RunHalfMinMaxNumber(state_, std::bit_cast<uint32_t>(args));
+  }
+
   void FpDataProc2(const Decoder::FpDataProc2Args& args) {
     CHECK(!exception_raised_);
     uint8_t ftype = args.ftype;
