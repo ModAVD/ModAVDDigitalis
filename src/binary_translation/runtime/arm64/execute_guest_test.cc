@@ -673,8 +673,10 @@ TEST(Arm64ExecuteGuest, TranslateNextToChangingPage) {
   WriteFunctions(code, kFunctions);
   shadow->SetExecutable(ToGuestAddr(ptr), page_size);
   std::atomic<bool> stop = false;
+  std::atomic<bool> started = false;
   std::atomic<uint32_t> num_changes = 0, num_cancelled = 0;
   std::thread other([&] {
+    started = true;
     while (!stop) {
       for (size_t i = 0; i < kFunctions; i++) {
         const GuestAddr pc = ToGuestAddr(code + i * 8);
@@ -687,10 +689,18 @@ TEST(Arm64ExecuteGuest, TranslateNextToChangingPage) {
       }
     }
   });
-  for (int i = 0; i < 2000; i++) {
+  while (!started) {
+    std::this_thread::yield();
+  }
+  // The other thread may not get a CPU for a while. Without a change this has tested nothing. The
+  // limit is there because each translation takes new code memory.
+  for (int i = 0; i < 2000 || (num_changes == 0 && i < 20'000); i++) {
     CallFunctions(code, kFunctions, 1);
     // Nothing is being translated now.
     InvalidateGuestRange(ToGuestAddr(code), next_page);
+    if (i >= 2000) {
+      std::this_thread::yield();
+    }
   }
   stop = true;
   other.join();
