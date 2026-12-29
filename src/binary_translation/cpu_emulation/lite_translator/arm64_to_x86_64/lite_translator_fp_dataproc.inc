@@ -80,6 +80,51 @@
     if (hi != no_simd_register) round(hi);
   }
 
+  void EmitConvertToHalf(uint8_t rd, uint8_t rn, half_convert::Kind kind) {
+    using namespace half_convert;
+    const auto exact = [&] {
+      CallFpHelper(half_convert::Run, rd | (rn << 5) | (kind << 10), CaptureCallerSavedRegs());
+    };
+    if (kind == kDouble || !host_platform::kHasF16C) return exact();
+
+    auto* slow = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    SimdRegister src = AllocTempSimdReg();
+    SimdRegister check = AllocTempSimdReg();
+    SimdRegister bound = AllocTempSimdReg();
+    if (!success()) return;
+    as_.Movl(as_.rax, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
+    as_.Testl(as_.rax, int32_t{kSpecialControl});
+    as_.Jcc(Condition::kNotZero, *slow);
+    if (kind == kSingle) {
+      as_.Movss(src, {.base = as_.rbp, .disp = VRegOffset(rn)});
+    } else {
+      as_.Movdqu(src, {.base = as_.rbp, .disp = VRegOffset(rn)});
+    }
+    // Arm detects tininess before rounding. Check bits 30:14 as in heavy.
+    as_.Movdqa(check, src);
+    as_.Pslld(check, int8_t{1});
+    as_.Psrld(check, int8_t{15});
+    as_.Movl(as_.rax, int32_t{kBoundary});
+    as_.Movd(bound, as_.rax);
+    as_.Pshufd(bound, bound, int8_t{0});
+    as_.Pcmpeqd(check, bound);
+    as_.Movmskps(as_.rax, check);
+    as_.Testl(as_.rax, as_.rax);
+    as_.Jcc(Condition::kNotZero, *slow);
+    as_.Vcvtps2ph(src, src, int8_t{4});  // MXCSR.RC
+    if (kind == kVectorHigh) {
+      as_.Movq(check, {.base = as_.rbp, .disp = VRegOffset(rd)});
+      as_.Punpcklqdq(check, src);
+      src = check;
+    }
+    as_.Movdqu({.base = as_.rbp, .disp = VRegOffset(rd)}, src);
+    as_.Jmp(*done);
+    as_.Bind(slow);
+    exact();
+    as_.Bind(done);
+  }
+
   void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args) {
     // JIT path for FP one-source ops across FP16/FP32/FP64.
     //
@@ -276,24 +321,8 @@
       as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_dst);
       return;
     }
-    // FCVT Hd, Sn / FCVT Hd, Dn — narrow to half.  Needs F16C for VCVTPS2PH.
-    // For FP64 source, first narrow double->single via CVTSD2SS into a
-    // zeroed XMM, then VCVTPS2PH narrows single->half and zeroes upper 64.
     if (args.opcode == 0b000111) {
-      if (!host_platform::kHasF16C) { success_ = false; return; }
-      SimdRegister xmm_src = AllocTempSimdReg();
-      SimdRegister xmm_dst = AllocTempSimdReg();
-      if (!success()) { return; }
-      if (is_double) {
-        as_.Movsd(xmm_src, {.base = Assembler::rbp, .disp = src_offset});
-        as_.Pxor(xmm_dst, xmm_dst);
-        as_.Cvtsd2ss(xmm_dst, xmm_src);            // single in xmm_dst lane 0
-        as_.Vcvtps2ph(xmm_dst, xmm_dst, int8_t{0}); // half in xmm_dst lane 0
-      } else {
-        as_.Movss(xmm_src, {.base = Assembler::rbp, .disp = src_offset});
-        as_.Vcvtps2ph(xmm_dst, xmm_src, int8_t{0}); // half in xmm_dst lane 0
-      }
-      as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_dst);
+      EmitConvertToHalf(args.rd, args.rn, is_double ? half_convert::kDouble : half_convert::kSingle);
       return;
     }
 
@@ -310,68 +339,9 @@
       return;
     }
 
-    // BFCVT Hd, Sn (single -> BF16) (§H2).
-    //
-    // Encoding: ftype=01 (D-form discriminant), opcode=0b000110.  The
-    // source register is read as FP32 (Sn) despite ftype=01 — the
-    // discriminant is purely an opcode-namespace selector, not a "source
-    // is double" hint.  Mirrors interpreter handling at
-    // `interpreter.h:4934` and the FloatToBf16 helper at
-    // `interpreter.h:1330`.
-    //
-    // Algorithm:
-    //   bits = src as uint32_t                  ; raw FP32 bits
-    //   if (exp == 0xFF && mant != 0):
-    //     out = (bits >> 16) | 0x0040           ; quiet NaN with payload top
-    //   else:
-    //     lsb = (bits >> 16) & 1                ; tie-to-even bias
-    //     out = (bits + 0x7FFF + lsb) >> 16     ; RTNE narrow
-    //   Vd = 0; low 16 bits of Vd = out
-    //
-    // ±Inf and ±0 pass through structurally identical (RTNE on Inf:
-    // exp=0xFF mant=0, the +0x7FFF+lsb doesn't carry into the exponent;
-    // top-16 still encodes the same Inf).  No AVX-512-BF16 dependency.
     if (args.opcode == 0b000110 && is_double) {
-      SimdRegister xmm_zero = AllocTempSimdReg();
-      if (!success()) { return; }
-      Register bits = AllocTempReg();
-      Register tmp = AllocTempReg();
-      Register lsb = AllocTempReg();
-
-      as_.Movl(bits, {.base = Assembler::rbp, .disp = src_offset});
-
-      Assembler::Label* nan_label = as_.MakeLabel();
-      Assembler::Label* done_label = as_.MakeLabel();
-      Assembler::Label* rtne_label = as_.MakeLabel();
-
-      // NaN check: exponent == 0xFF AND mantissa != 0.
-      as_.Movl(tmp, bits);
-      as_.Andl(tmp, int32_t{0x7F800000});
-      as_.Cmpl(tmp, int32_t{0x7F800000});
-      as_.Jcc(Assembler::Condition::kNotEqual, *rtne_label);
-      as_.Movl(tmp, bits);
-      as_.Andl(tmp, int32_t{0x007FFFFF});
-      as_.Jcc(Assembler::Condition::kNotZero, *nan_label);
-
-      // Fall through (±Inf): treat as RTNE.  Top 16 bits are the BF16.
-      as_.Bind(rtne_label);
-      as_.Movl(lsb, bits);
-      as_.Shrl(lsb, int8_t{16});
-      as_.Andl(lsb, int32_t{1});
-      as_.Addl(lsb, int32_t{0x7FFF});
-      as_.Addl(bits, lsb);
-      as_.Shrl(bits, int8_t{16});
-      as_.Jmp(*done_label);
-
-      // NaN fixup: quiet by setting top bit of BF16 mantissa.
-      as_.Bind(nan_label);
-      as_.Shrl(bits, int8_t{16});
-      as_.Orl(bits, int32_t{0x0040});
-
-      as_.Bind(done_label);
-      as_.Pxor(xmm_zero, xmm_zero);
-      as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_zero);
-      as_.Movw({.base = Assembler::rbp, .disp = dst_offset}, bits);
+      CallFpHelper(RunBfcvt, PackBfcvtArgs(args.rd, args.rn, BfcvtForm::kScalar),
+                   CaptureCallerSavedRegs());
       return;
     }
 

@@ -9183,6 +9183,52 @@ constexpr uint32_t kFcvtauXs0 = 0x9E250000;
 constexpr uint32_t kFcvtauWd0 = 0x1E650000;
 constexpr uint32_t kFcvtauXd0 = 0x9E650000;
 
+TEST_F(Arm64LiteTranslateRegionTest, FcvtAwayGprModeAndFlags) {
+  constexpr uint32_t kFz = 1u << 24;
+  constexpr uint32_t kFz16 = 1u << 19;
+  constexpr uint32_t kSticky = 1u << 27;
+  struct Case {
+    uint32_t op;
+    uint32_t fpcr;
+    uint64_t input;
+    uint64_t result;
+    uint32_t fpsr;
+  };
+  constexpr Case cases[] = {
+      {kFcvtasWs0, 0, 0x3fc00000, 2, 16},  // +1.5
+      {kFcvtasWs0, 0, 0xbfc00000, 0xfffffffe, 16},
+      {kFcvtasWs0, 0, 0x3effffff, 0, 16},  // predecessor of 0.5
+      {kFcvtauXs0, 0, 0x3f800000, 1, 0},
+      {kFcvtauWs0, 0, 0xbeffffff, 0, 16},
+      {kFcvtauWs0, 0, 0xbf000000, 0, 1},  // -0.5 rounds out of range
+      {kFcvtasWd0, 0, 0x41dfffffffe00000ULL, INT32_MAX, 1},  // 2^31 - 0.5
+      {kFcvtasXd0, 0, 0xc3e0000000000000ULL, 1ULL << 63, 0},
+      {kFcvtauXd0, 0, 0x43f0000000000000ULL, UINT64_MAX, 1},
+      {kFcvtauXd0, 0, 0x7ff8000000000001ULL, 0, 1},
+      {kFcvtasWs0, kFz, 1, 0, 128},
+      {0x1ee40000, kFz, 1, 0, 16},    // FZ does not flush H inputs.
+      {0x9ee50000, kFz16, 1, 0, 0},  // FZ16 flushes without IDC.
+  };
+  for (const auto& c : cases) {
+    for (uint32_t mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(::testing::Message() << std::hex << c.op << " mode=" << mode);
+      const uint32_t code[] = {MovzX(3, 42), c.op | 3u, AddImmX(4, 3, 0)};
+      state_.cpu.v[0] = c.input;
+      state_.cpu.cached_fpcr = (mode << 22) | c.fpcr;
+      state_.cpu.emulated_fpsr = kSticky;
+      const auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, state_.cpu.cached_fpcr));
+      const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+      const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(state_.cpu.x[3], c.result);
+      EXPECT_EQ(state_.cpu.x[4], c.result);  // Also check the live mapping.
+      EXPECT_EQ(flags, kSticky | c.fpsr);
+    }
+  }
+}
+
 // Halfway tie: FCVTAS rounds 2.5 -> 3 (away from zero), NOT 2 (RNE round-
 // to-even).  This is the load-bearing distinguishing case vs FCVTNS.
 TEST_F(Arm64LiteTranslateRegionTest, FcvtasWs2p5TiesAway) {
@@ -31382,11 +31428,6 @@ TEST_F(Arm64LiteTranslateRegionTest, FcmpHUnordered) {
 //
 // llvm-mc-verified: `bfcvt h0, s1` = 0x1e634020.
 //
-// The JIT lowering at lite_translator.h FpDataProc1 (just before the
-// FSQRT/FRINT switch) mirrors the interpreter's FloatToBf16 helper at
-// interpreter.h:1330 — RTNE bias with quiet-NaN forcing — and emits
-// pure GP ops + one PXOR + one MOVDQU + one MOVW (no AVX-512-BF16
-// dependency).
 constexpr uint32_t BfcvtHS(uint8_t rd, uint8_t rn) {
   return 0x1E634000 | (static_cast<uint32_t>(rn) << 5) | rd;
 }
@@ -31464,10 +31505,6 @@ TEST_F(Arm64LiteTranslateRegionTest, BfcvtScalarSignallingNanQuieted) {
 //   bfcvtn  v0.4h, v1.4s   = 0x0EA16820
 //   bfcvtn2 v0.8h, v1.4s   = 0x4EA16820
 //
-// JIT lowering in `lite_translator.h` AdvSimdTwoRegMisc kBfcvtn case applies
-// the same RTNE primitive as scalar BFCVT vectorized over 4
-// FP32 lanes via PCMPEQD/PSRLD/PSLLD/PADDD/PANDN/PACKUSDW.  Constants are
-// synthesized from PCMPEQD all-ones via shifts (no rodata, no AVX-512-BF16).
 constexpr uint32_t BfcvtnVec(uint8_t rd, uint8_t rn) {
   return 0x0EA16800u | (static_cast<uint32_t>(rn) << 5) | rd;
 }
@@ -31482,6 +31519,41 @@ inline uint16_t LoadBf16Lane(const CPUState& cpu, uint8_t v, uint8_t lane) {
   uint16_t bits;
   std::memcpy(&bits, reinterpret_cast<const uint8_t*>(&cpu.v[v]) + lane * 2, 2);
   return bits;
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, BfcvtDirectedRoundingPreservesStickyFlags) {
+  static const uint32_t code[] = {BfcvtHS(0, 0)};
+  constexpr uint16_t positive[] = {0x3f80, 0x3f81, 0x3f80, 0x3f80};
+  constexpr uint16_t negative[] = {0xbf80, 0xbf80, 0xbf81, 0xbf80};
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    for (bool neg : {false, true}) {
+      // A signaling NaN in the inactive lane must not raise IOC.
+      state_.cpu.v[0] = ~__uint128_t{0};
+      StoreFp32LaneBits(state_.cpu, 0, 0, neg ? 0xbf808000u : 0x3f808000u);
+      StoreFp32LaneBits(state_.cpu, 0, 1, 0x7f800001u);
+      state_.cpu.cached_fpcr = mode << 22;
+      state_.cpu.emulated_fpsr = 2;
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(state_.cpu.v[0], __uint128_t{neg ? negative[mode] : positive[mode]});
+      EXPECT_EQ(state_.cpu.emulated_fpsr, 0x12u);
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, Bfcvtn2AliasedFlagsAndNaNs) {
+  static const uint32_t code[] = {Bfcvtn2Vec(1, 1)};
+  for (bool flush : {false, true}) {
+    state_.cpu.v[1] = (__uint128_t{0xffc100017f800001ULL} << 64) | 0x7f7fffff807fffffULL;
+    state_.cpu.cached_fpcr = flush ? (3u << 24) : 0;
+    state_.cpu.emulated_fpsr = 0;
+    ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[1]), 0x7f7fffff807fffffULL);
+    EXPECT_EQ(LoadBf16Lane(state_.cpu, 1, 4), flush ? 0x8000 : 0x8080);
+    EXPECT_EQ(LoadBf16Lane(state_.cpu, 1, 5), 0x7f80);
+    EXPECT_EQ(LoadBf16Lane(state_.cpu, 1, 6), 0x7fc0);
+    EXPECT_EQ(LoadBf16Lane(state_.cpu, 1, 7), flush ? 0x7fc0 : 0xffc1);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, flush ? 0x95u : 0x1du);
+  }
 }
 
 // BFCVTN basic: 4 FP32 inputs -> 4 BF16 outputs in low 64; upper 64 bits of

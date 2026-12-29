@@ -7716,9 +7716,26 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtpsWFromSPosOverflow) {
   EXPECT_EQ(state_.cpu.x[0], static_cast<uint64_t>(uint32_t{0x7FFFFFFFu}));  // INT32_MAX
 }
 
-// FCVTAS/FCVTAU: round-to-nearest, ties AWAY from zero (distinct from fcvtns'
-// ties-to-even). x86 has no ties-away mode; the heavy path adds copysign(0.5,x)
-// gated off at |x| >= 2^23, then truncates.
+// FCVTAS and FCVTAU round to nearest, with ties away from zero.
+TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtAwayUsesLowBitsAndKeepsFlagsForZeroReg) {
+  static const uint32_t code[] = {
+      0x1e240003,  // FCVTAS W3, S0
+      0x9ee50024,  // FCVTAU X4, H1
+      0x9e64005f,  // FCVTAS XZR, D2
+  };
+  SetV128(&state_, 0, 0x7f8000013fc00000ULL, UINT64_MAX);
+  SetV128(&state_, 1, 0xffffffffffff4100ULL, UINT64_MAX);  // 2.5
+  SetV128(&state_, 2, 0x7ff0000000000000ULL, 0);
+  state_.cpu.cached_fpcr = 2u << 22;
+  state_.cpu.emulated_fpsr = 1u << 27;
+  bool ok = false;
+  RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(state_.cpu.x[3], 2u);
+  EXPECT_EQ(state_.cpu.x[4], 3u);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, (1u << 27) | 17u);
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtasWFromSTieAway) {
   static const uint32_t code[] = {0x1e240020u};  // fcvtas w0, s1
   SetVf32(&state_, 1, 2.5f);                      // ties away -> 3 (fcvtns would give 2)
@@ -9771,6 +9788,102 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtHtoD) {
   EXPECT_DOUBLE_EQ(GetVf64(&state_, 0), 2.0);
   EXPECT_EQ(VUpperHi64(&state_, 0), 0u);
 }
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, NarrowToHalfRoundsOnce) {
+  constexpr uint32_t kUp = 1u << 22;
+  constexpr uint32_t kDown = 2u << 22;
+  constexpr uint32_t kSticky = (1u << 27) | 2u;
+  struct Case {
+    uint32_t insn;
+    uint32_t fpcr;
+    uint64_t lo;
+    uint64_t hi;
+    uint64_t expected_lo;
+    uint64_t expected_hi;
+    uint32_t flags;
+  };
+  // V1 aliases the destination. Inactive lanes must not raise invalid.
+  static constexpr Case kCases[] = {
+      // FCVT H1, D1. Both values would become midpoints in binary32.
+      {0x1e63c021, 0, 0x3ff0020000000001, 0, 0x3c01, 0, 0x10},
+      {0x1e63c021, 0, 0x3ff005ffffffffff, 0, 0x3c01, 0, 0x10},
+      // FCVT H1, S1. Test directed rounding, FZ16 vs FZ, and DN.
+      {0x1e23c021, kUp, 0x7f8000013f800001, 1, 0x3c01, 0, 0x10},
+      {0x1e23c021, kDown, 0xbf800001, 1, 0xbc01, 0, 0x10},
+      {0x1e23c021, 1u << 19, 0x33800000, 1, 1, 0, 0},
+      {0x1e23c021, 1u << 24, 0x80000001, 1, 0x8000, 0, 0x80},
+      {0x1e23c021, 1u << 25, 0xff810000, 1, 0x7e00, 0, 1},
+      {0x1e23c021, 1u << 26, 0x7f800000, 1, 0x7fff, 0, 1},
+      {0x1e23c021, 0, 0x387fffff, 1, 0x0400, 0, 0x18},
+      // FCVTN and FCVTN2. Only the second form preserves Vd.low.
+      {0x0e216821, kUp, 0xbf8000013f800001, 0x800000007f800001, 0x80007e00bc003c01, 0, 0x11},
+      {0x4e216821,
+       kDown,
+       0xbf8000013f800001,
+       0x800000007f800001,
+       0xbf8000013f800001,
+       0x80007e00bc013c00,
+       0x11},
+      {0x4e216821,
+       0,
+       0x33800000387fffff,
+       0x000000007f800000,
+       0x33800000387fffff,
+       0x00007c0000010400,
+       0x18},
+      // SCVTF and UCVTF from W1/X1, including a bit below binary64 precision.
+      {0x1ec2fc21, 3u << 22, 0x80000000, 1, 0xfbff, 0, 0x14},
+      {0x9ec30821, 0, (2049ULL << 51) + 1, 1, 0x3c01, 0, 0x10},
+      {0x9ec20021, 0, 0x8000000000000000, 1, 0xb800, 0, 0},
+      {0x1ec38021, kUp, 1, 1, 1, 0, 0x18},
+      {0x1ec38021, kUp | (1u << 19), 1, 1, 0, 0, 8},
+      {0x9ee203e1, kDown, 0xffff, 1, 0, 0, 0},  // SCVTF H1, XZR
+      {0x1ee30021, 0, 0xffffffff00000801, 1, 0x6800, 0, 0x10},
+      // In-place UCVTF V1.8H and SCVTF V1.4H.
+      {0x6e79d821, 0, 0x00007ffe7fffffff, 0x0003000200010000,
+       0x0000780078007c00, 0x420040003c000000, 0x14},
+      {0x0e79d821, 0, 0x000080000001ffff, 0x7fff, 0x0000f8003c00bc00, 0, 0},
+  };
+  for (const auto& c : kCases) {
+    for (int tier = 0; tier != 3; ++tier) {
+      // Vector integer-to-half needs F16C in both JITs.
+      if (tier && !host_platform::kHasF16C &&
+          (c.insn == 0x6e79d821 || c.insn == 0x0e79d821)) continue;
+      SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
+      const GuestAddr pc = ToGuestAddr(&c.insn);
+      state_.cpu.insn_addr = pc;
+      state_.cpu.cached_fpcr = c.fpcr;
+      state_.cpu.emulated_fpsr = kSticky;
+      state_.cpu.x[1] = c.lo;
+      SetV128(&state_, 1, c.lo, c.hi);
+      const auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, c.fpcr));
+      bool ok = true;
+      if (tier == 0) {
+        InterpretInsn(&state_);
+      } else if (tier == 1) {
+        MachineCode mc;
+        auto [success, stop] =
+            TryLiteTranslateRegion(pc, &mc, {.end_pc = pc + 4, .allow_dispatch = false});
+        ok = success && stop == pc + 4;
+        if (ok) {
+          TranslationCache::GetInstance()->InvalidateGuestRange(pc, stop + 4);
+          ScopedExecRegion exec(&mc);
+          TestingRunGeneratedCode(&state_, exec.get(), stop);
+        }
+      } else {
+        ok = RunOneInstruction(&state_, pc + 4);
+      }
+      uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(VLo64(&state_, 1), c.expected_lo);
+      EXPECT_EQ(VUpperHi64(&state_, 1), c.expected_hi);
+      EXPECT_EQ(flags, kSticky | c.flags);
+    }
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtStoH) {
   if (!host_platform::kHasF16C) GTEST_SKIP() << "no F16C";
   static const uint32_t code[] = {FcvtStoH(0, 1)};

@@ -38,6 +38,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_arch.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+#include "berberis/interpreter/arm64/half_convert.h"
 #include "berberis/intrinsics/intrinsics.h"
 #include "berberis/intrinsics/macro_assembler.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -509,6 +510,7 @@ class HeavyOptimizerFrontend {
 
   void FpIntConversion(const Decoder::FpIntConvArgs& args);
 
+  void EmitBfcvt(uint32_t args);
   void FpDataProc1(const Decoder::FpDataProc1Args& args);
 
   void HalfMinMaxNumber(HalfMinMaxArgs args);
@@ -555,15 +557,11 @@ class HeavyOptimizerFrontend {
   // `round_imm >= 0` (an x86 ROUND imm8 for RNE / +inf / -inf) and the source
   // is ROUND-ed to an integer-valued FP first (NaN/±Inf/sign-of-zero pass
   // through unchanged), so the truncating cvtt then yields the rounded integer
-  // with the ARM out-of-range/NaN semantics preserved. FCVTAS/AU (ties-away,
-  // op 100/101) have no x86 round mode; pass `ties_away = true` (FP32 only) to
-  // add a copysign(0.5, x) addend — gated to 0 when |x| >= 2^23, where a 0.5
-  // addend would round the wrong way — before the same truncating ladder.
+  // with the ARM out-of-range/NaN semantics preserved.
   // `fbits != 0` selects the fixed-point form (FCVTZS/FCVTZU fixed): the FP
   // source is pre-multiplied by 2^+fbits (exact power-of-2 scale) before the
   // truncating cvtt + saturation ladder. `fbits == 0` is the plain integer form.
-  // Fixed-point never combines with the rounding/ties-away paths (round_imm < 0,
-  // ties_away false). Mirrors lite_translator.h::FpFixedPointConversion.
+  // Fixed-point never combines with the rounding paths (round_imm < 0).
   // `dest_to_simd` (used by the scalar-SIMD `.d` FCVTZS/FCVTZU Dd,Dn forms):
   // commit the integer result to V[rd]'s low 64-bit lane (via
   // SetVRegScalarFromGp, zeroing Vd[127:64]) instead of the general register
@@ -571,7 +569,6 @@ class HeavyOptimizerFrontend {
   void EmitFcvtz(const Decoder::FpIntConvArgs& args,
                  bool is_double,
                  int8_t round_imm = -1,
-                 bool ties_away = false,
                  uint8_t fbits = 0,
                  bool dest_to_simd = false);
 
@@ -1123,6 +1120,8 @@ class HeavyOptimizerFrontend {
   void SetVRegFull(uint8_t reg, FpRegister value, bool q);
 
   void SetVRegNarrow(uint8_t rd, FpRegister narrowed, bool q);
+  void EmitConvertToHalf(uint8_t rd, uint8_t rn, half_convert::Kind kind);
+  void EmitIntegerToHalf(uint8_t rd, uint8_t rn, uint32_t options);
 
   // Lower a scalar FP binary op through the guest-agnostic intrinsic layer.
   // kFunction is intrinsics::FAdd/FSub/FMul/FDiv<FloatN>; passing rm=DYN makes
