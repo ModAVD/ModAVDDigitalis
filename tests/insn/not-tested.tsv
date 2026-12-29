@@ -237,16 +237,16 @@ d503415f	msr	corpus	FEAT_DIT is not declared to the guest (HWCAP, /proc/cpuinfo)
 d503419f	msr	corpus	FEAT_MTE (PSTATE.TCO) is not declared to the guest (HWCAP, /proc/cpuinfo), so a program that checks does not run it. Never measured: the translator may still run it instead of raising SIGILL, as it does for memory-known-outcomes.tsv.
 d504057f	msr	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
 d504885a	msr	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
-d50720d1	msr	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
+d50720d1	msr	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
 d5079d60	msr	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
-d5082c13	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
-d5085679	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
-d508de78	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
+d5082c13	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
+d5085679	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
+d508de78	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
 d50b771e	gcspushm	corpus	FEAT_GCS is not declared to the guest (HWCAP, /proc/cpuinfo), so a program that checks does not run it. Never measured: the translator may still run it instead of raising SIGILL, as it does for memory-known-outcomes.tsv.
-d50d074d	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
-d50dc833	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
-d50e2362	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
-d50f41d8	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
+d50d074d	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
+d50dc833	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
+d50e2362	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
+d50f41d8	sys	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
 d513f5c0	msr	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
 d514592c	msr	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
 d5163997	msr	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
@@ -263,15 +263,15 @@ d52082ee	mrs	corpus	EL0 may not use this system encoding, or it is not allocated
 d520e43e	mrs	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
 d523ff8d	mrs	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
 d524ed2e	mrs	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
-d5286b95	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
-d52ad85d	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
+d5286b95	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
+d52ad85d	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
 d52b7728	gcspopm	corpus	FEAT_GCS is not declared to the guest (HWCAP, /proc/cpuinfo), so a program that checks does not run it. Never measured: the translator may still run it instead of raising SIGILL, as it does for memory-known-outcomes.tsv.
 d52b7729	gcspopm	corpus	FEAT_GCS is not declared to the guest (HWCAP, /proc/cpuinfo), so a program that checks does not run it. Never measured: the translator may still run it instead of raising SIGILL, as it does for memory-known-outcomes.tsv.
-d52ba0b2	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
-d52bad3b	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
-d52c6b75	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
-d52e2fff	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
-d52fb16b	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
+d52ba0b2	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
+d52bad3b	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
+d52c6b75	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
+d52e2fff	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
+d52fb16b	sysl	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it. Never measured: by its decoder the translator skips it as a no-op instead of raising SIGILL.
 d5300d08	mrs	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
 d534ed0d	mrs	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
 d539e87a	mrs	corpus	EL0 may not use this system encoding, or it is not allocated. Applications do not run it.
