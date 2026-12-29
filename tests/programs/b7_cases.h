@@ -141,7 +141,7 @@ static void check_b7_futex_interrupt(void) {
     b4_wait_a = 3;
     long tid = b4_start(0);
     while (!__atomic_load_n(&b4_ready[0], __ATOMIC_ACQUIRE)) yield_guest();
-    int state = b4_wait_for_sleep(tid);
+    int state = b4_wait_for_futex_sleep(tid);
     REC(futex, 400, state);
     if (state != 'S') finish(161);
     REC(tgkill, 400, SYS(tgkill, pid, tid, SIGUSR1, 0, 0, 0));
@@ -156,7 +156,7 @@ static void check_b7_futex_pi_requeue(void) {
     b4_wait_b = 0;
     long tid = b4_start(0);
     while (!__atomic_load_n(&b4_ready[0], __ATOMIC_ACQUIRE)) yield_guest();
-    int state = b4_wait_for_sleep(tid);
+    int state = b4_wait_for_futex_sleep(tid);
     REC(futex, 410, state);
     if (state != 'S') finish(161);
     REC(futex, 411, SYS(futex, &b4_wait_a, FUTEX_CMP_REQUEUE_PI, 1, 1, &b4_wait_b, 3));
@@ -1098,7 +1098,8 @@ static void check_b7_pipe_interrupt(void) {
     b4_worker_kind=12;
     long tid=b4_start(0);
     while(!__atomic_load_n(&b4_ready[0],__ATOMIC_ACQUIRE)) yield_guest();
-    int state=b4_wait_for_sleep(tid); REC(write,1,state);
+    int state=b4_wait_for_sleep(tid,__NR_write,B4_X86_64_WRITE,(uint64_t)b7_pipe_write_fd);
+    REC(write,1,state);
     if(state!='S') finish(165);
     REC(tgkill,1,SYS(tgkill,pid,tid,SIGUSR1,0,0,0));
     b4_join(0,tid);
