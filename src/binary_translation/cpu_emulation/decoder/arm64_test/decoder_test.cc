@@ -945,6 +945,7 @@ TEST(Arm64DecoderTest, UnallocatedLoadStore) {
       0x88a10402,                          // CAS with Rt2=1
       0x08217c40, 0x08207c41, 0x08200440,  // CASP of an odd pair, twice, and with Rt2=1
       0xf83fc020, 0xf8ffc020, 0xf8a0c020,  // LDAPR with A=0, with R=1, with Rs=0
+      0xd9201020, 0xd9a01020, 0xd9e01020,  // STZGM, STGM and LDGM with an offset
   };
   for (uint32_t word : words) {
     EXPECT_STREQ(Decode(word).name, "Undefined") << std::hex << word;

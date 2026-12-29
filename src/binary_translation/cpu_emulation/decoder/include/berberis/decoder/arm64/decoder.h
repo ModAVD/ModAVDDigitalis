@@ -2965,6 +2965,8 @@ class Decoder {
     } else if (opc == 0b11 && op2 != 0b00) {
       mte_op = MteLoadStoreOpcode::kStz2g;
     // tag-block (granule-multiple) forms: op2=00, imm9=0.
+    } else if (op2 == 0b00 && imm9 != 0) {
+      return Undefined();
     } else if (opc == 0b11 && op2 == 0b00) {
       mte_op = MteLoadStoreOpcode::kLdgm;
     } else if (opc == 0b10 && op2 == 0b00) {
