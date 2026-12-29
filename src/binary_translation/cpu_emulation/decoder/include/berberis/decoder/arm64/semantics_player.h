@@ -639,6 +639,12 @@ class SemanticsPlayer {
     listener_->AdvSimdSingleStruct(args);
   }
 
+  void Rmif(uint8_t rn, uint8_t shift, uint8_t mask) {
+    if (mask != 0) {
+      listener_->Rmif(GetRegOrZero(rn), shift, mask);
+    }
+  }
+
   void AddSubWithCarry(uint8_t rd, uint8_t rn, uint8_t rm, bool is_64bit, bool is_sub, bool set_flags) {
     Register src1 = GetRegOrZero(rn);
     Register src2 = GetRegOrZero(rm);

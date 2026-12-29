@@ -5369,6 +5369,23 @@ Register HeavyOptimizerFrontend::DataProc3Src(Decoder::DataProc3SrcOpcode opcode
   }
 }
 
+void HeavyOptimizerFrontend::Rmif(Register src, uint8_t shift, uint8_t mask) {
+  if (!success()) return;
+  const int32_t selected = (mask * kNzcvSpread) & kFlagsNZCVMask;
+  const int32_t flags = offsetof(ThreadState, cpu.flags);
+  Register value = EmitShiftImm(src, Decoder::ShiftType::kRor, shift, /*is_64bit=*/true);
+  value = std::get<0>(GenInPlace<x86_64::AndlRegImm>(value, int32_t{15}));
+  value = std::get<0>(Gen<x86_64::ImullRegReg>(value, GetImm(kNzcvSpread)));
+  value = std::get<0>(GenInPlace<x86_64::AndlRegImm>(value, selected));
+  if (mask != 15) {
+    Register old =
+        std::get<0>(Gen<x86_64::MovwRegOp>({.base = x86_64::kMachineRegRBP, .disp = flags}));
+    old = std::get<0>(GenInPlace<x86_64::AndlRegImm>(old, kFlagsNZCVMask ^ selected));
+    value = std::get<0>(GenInPlace<x86_64::OrlRegReg>(value, old));
+  }
+  GenRaw<x86_64::MovwOpReg>({.base = x86_64::kMachineRegRBP, .disp = flags}, value);
+}
+
 // ADC/ADCS/SBC/SBCS (add/subtract with the guest carry flag). Mirrors
 // lite_translator.h::AddSubWithCarry: the guest carry (ARM NZCV C =
 // cpu.flags bit 8) is loaded into x86 CF, then one x86 ADC/SBB does the

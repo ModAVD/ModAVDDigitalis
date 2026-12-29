@@ -1458,6 +1458,37 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AdcSbcCarryIn) {
   EXPECT_EQ(state_.cpu.x[0], uint64_t{69});
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, Rmif) {
+  struct Case {
+    uint32_t insn;
+    uint64_t src;
+    uint16_t expected;
+  };
+  constexpr uint16_t kN = CPUState::kFlagNegative;
+  constexpr uint16_t kZ = CPUState::kFlagZero;
+  constexpr uint16_t kC = CPUState::kFlagCarry;
+  constexpr uint16_t kV = CPUState::kFlagOverflow;
+  static constexpr Case kCases[] = {
+      {0xba058749, 1u << 14, kN | kC},                  // rmif x26, #11, #9
+      {0xba1f874f, 0x8000'0000'0000'0003, kZ | kC | kV},  // rmif x26, #63, #15
+      {0xba00074f, 0xffff'ffff'ffff'fff8, kN},           // rmif x26, #0, #15
+      {0xba000740, 0, kC | kV},                        // rmif x26, #0, #0
+      {0xba0007e2, 0, kV},                             // rmif xzr, #0, #2
+  };
+  for (const auto& c : kCases) {
+    const GuestAddr pc = ToGuestAddr(&c.insn);
+    state_.cpu.insn_addr = pc;
+    state_.cpu.flags = kC | kV;
+    state_.cpu.x[26] = c.src;
+    state_.cpu.x[9] = 42;
+    state_.cpu.sp = 15;
+    ASSERT_TRUE(RunOneInstruction(&state_, pc + 4));
+    EXPECT_EQ(state_.cpu.flags, c.expected);
+    EXPECT_EQ(state_.cpu.x[9], 42u);
+    EXPECT_EQ(state_.cpu.x[26], c.src);
+  }
+}
+
 // ADCS carry-out on a saturated addend (the RSA/TLS bignum case) — the naive
 // carry-fold loses the carry; verify the fused Adc keeps it.
 TEST_F(Arm64HeavyOptimizerFrontendTest, AdcsSaturatedCarryOut) {

@@ -183,6 +183,7 @@ class Recorder {
   void LogicalShiftedReg(const Decoder::LogicalShiftedRegArgs&) { h = "LogicalShiftedReg"; }
   void AddSubShiftedReg(const Decoder::AddSubShiftedRegArgs&) { h = "AddSubShiftedReg"; }
   void AddSubExtendedReg(const Decoder::AddSubExtendedRegArgs&) { h = "AddSubExtendedReg"; }
+  void Rmif(uint8_t, uint8_t, uint8_t) { h = "Rmif"; }
   void AddSubWithCarry(uint8_t, uint8_t, uint8_t, bool, bool, bool) { h = "AddSubWithCarry"; }
   void ConditionalSelect(const Decoder::ConditionalSelectArgs&) { h = "ConditionalSelect"; }
   void ConditionalCompare(const Decoder::ConditionalCompareArgs&) { h = "ConditionalCompare"; }

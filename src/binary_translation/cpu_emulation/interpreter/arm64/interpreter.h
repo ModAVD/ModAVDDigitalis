@@ -1834,6 +1834,12 @@ class Interpreter {
     return result;
   }
 
+  void Rmif(Register src, uint8_t shift, uint8_t mask) {
+    const uint64_t old = Mrs(Decoder::SystemReg::kNzcv);
+    const uint64_t selected = uint64_t{mask} << 28;
+    Msr(Decoder::SystemReg::kNzcv, (old & ~selected) | ((std::rotr(src, shift) << 28) & selected));
+  }
+
   Register AddSubWithCarry(Register src1, Register src2, bool is_64bit, bool is_sub, bool set_flags) {
     CHECK(!exception_raised_);
     uint64_t op1 = is_64bit ? src1 : (src1 & 0xFFFFFFFFULL);

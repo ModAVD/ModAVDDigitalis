@@ -50013,6 +50013,21 @@ TEST_F(Arm64LiteTranslateRegionTest, AdcsCarryOutOnSaturatedAddend) {
   EXPECT_FALSE((state_.cpu.flags & CPUState::kFlagCarry) != 0);
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, RmifPreservesLiveCarry) {
+  static const uint32_t code[] = {
+      0xeb01003f,  // cmp x1, x1 -> ZC
+      0xba058749,  // rmif x26, #11, #9 -> NZC
+      0x9a1f03e0,  // adc x0, xzr, xzr
+  };
+  state_.cpu.x[26] = 1u << 14;
+  state_.cpu.x[9] = 42;
+  ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+  EXPECT_EQ(state_.cpu.x[9], 42u);
+  EXPECT_EQ(state_.cpu.x[26], 1u << 14);
+  EXPECT_EQ(state_.cpu.x[0], 1u);
+  EXPECT_EQ(state_.cpu.flags, CPUState::kFlagNegative | CPUState::kFlagZero | CPUState::kFlagCarry);
+}
+
 // JIT (lite) coverage for ADC/ADCS/SBC/SBCS. Before this cycle AddSubWithCarry
 // bailed to the interpreter; these exercise the emitted Btw/Cmc/Adc(Sbb) path
 // via Run() (a bail would make Run() return false).

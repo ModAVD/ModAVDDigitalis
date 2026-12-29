@@ -289,6 +289,7 @@ class Recorder {
   void LogicalShiftedReg(const Decoder::LogicalShiftedRegArgs&) { name = "LogicalShiftedReg"; }
   void AddSubShiftedReg(const Decoder::AddSubShiftedRegArgs&) { name = "AddSubShiftedReg"; }
   void AddSubExtendedReg(const Decoder::AddSubExtendedRegArgs&) { name = "AddSubExtendedReg"; }
+  void Rmif(uint8_t, uint8_t, uint8_t) { name = "Rmif"; }
   void AddSubWithCarry(uint8_t, uint8_t, uint8_t, bool, bool, bool) { name = "AddSubWithCarry"; }
   void ConditionalSelect(const Decoder::ConditionalSelectArgs&) { name = "ConditionalSelect"; }
   void ConditionalCompare(const Decoder::ConditionalCompareArgs&) { name = "ConditionalCompare"; }
@@ -931,6 +932,14 @@ TEST(Arm64DecoderTest, SimdLoadStore_Bit21Split) {
 // == 0b0000 unconditionally to Undefined(); these are the reserved-space
 // encodings (UDF and friends) that must never be mistaken for a real op.
 // ============================================================================
+TEST(Arm64DecoderTest, RotateMaskIntoFlags) {
+  EXPECT_STREQ(Decode(0xba058749).name, "Rmif");  // rmif x26, #11, #9
+  EXPECT_STREQ(Decode(0xba1f87ef).name, "Rmif");  // rmif xzr, #63, #15
+  EXPECT_STREQ(Decode(0xba050349).name, "AddSubWithCarry");  // adcs x9, x26, x5
+  EXPECT_STREQ(Decode(0xba058759).name, "Undefined");  // bit 4 set
+  EXPECT_STREQ(Decode(0x3a058749).name, "Undefined");  // sf clear
+}
+
 TEST(Arm64DecoderTest, ReservedUndefined) {
   struct Row {
     uint32_t enc;

@@ -7431,18 +7431,19 @@ class Decoder {
       // bit[28]=1, bit[24]=0
       uint8_t op2_bits = GetBits<21, 3>();  // bits [23:21]
 
-      // // uint8_t op2_bits = GetBits<21, 4>();  // bits [24:21]
       if (op2_bits == 0b000) {
-        // Add/sub with carry: ADC, ADCS, SBC, SBCS
-        {
-          bool sf = GetBits<31, 1>();
-          bool op = GetBits<30, 1>();   // 0=ADC, 1=SBC
-          bool s = GetBits<29, 1>();    // set flags
-          uint8_t rm = GetBits<16, 5>();
-          uint8_t rn = GetBits<5, 5>();
-          uint8_t rd = GetBits<0, 5>();
-          insn_consumer_->AddSubWithCarry(rd, rn, rm, sf, op, s);
+        // RMIF has bit 15 in the rotate amount and a flag mask in
+        // bits [3:0], not a destination register.
+        if (GetBits<10, 5>() == 0b00001) {
+          if (GetBits<29, 3>() != 0b101 || GetBits<4, 1>()) {
+            Undefined();
+            return;
+          }
+          insn_consumer_->Rmif(GetBits<5, 5>(), GetBits<15, 6>(), GetBits<0, 4>());
+          return;
         }
+        insn_consumer_->AddSubWithCarry(GetBits<0, 5>(), GetBits<5, 5>(), GetBits<16, 5>(),
+                                        GetBits<31, 1>(), GetBits<30, 1>(), GetBits<29, 1>());
         return;
       }
       if (op2_bits == 0b010) {

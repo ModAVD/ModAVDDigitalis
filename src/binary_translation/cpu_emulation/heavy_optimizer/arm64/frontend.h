@@ -470,6 +470,7 @@ class HeavyOptimizerFrontend {
                         Register src2,
                         Register src3);
 
+  void Rmif(Register src, uint8_t shift, uint8_t mask);
   Register AddSubWithCarry(Register src1, Register src2, bool is_64bit, bool is_sub, bool set_flags);
 
   Register DataProc1Src(Register src, uint8_t opcode2, bool is_64bit);
