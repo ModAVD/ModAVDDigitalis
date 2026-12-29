@@ -279,7 +279,7 @@ def word_list_checks():
                     f"e8000820\tstp\tFEAT_X\tqemu\tvalues {first} {first}\n"):
             table.write_text(bad)
             refused("malformed",known_outcomes.read,table)
-    assert len(known_outcomes.ROWS)==380
+    assert len(known_outcomes.ROWS)==335
     # After a fix: a listed encoding that only QEMU runs may be refused, while its extension is not declared.
     def refusing(entry,fault,**changes):
         row={"word":entry["word"],"pc":entry["pc"],"guest_fault_pc":fault["pc"],"guest_fault_word":fault["word"],"guest_fault_number":4,
