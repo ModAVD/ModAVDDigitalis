@@ -42,9 +42,17 @@ final class D12 {
                         throw new IllegalStateException("surface creation/resize timed out");
                     // The reference remains live while the UI thread inspects it.
                     final String[] r = {null};
-                    runner.runOnMainSync(() -> r[0] = window(a.holder.getSurface()));
+                    // Android's pinned compile-only SDK bootclasspath does
+                    // not supply LambdaMetafactory. Use normal Java objects.
+                    runner.runOnMainSync(new Runnable() {
+                        @Override public void run() { r[0] = window(a.holder.getSurface()); }
+                    });
                     return r[0];
-                } finally { runner.runOnMainSync(a::finish); }
+                } finally {
+                    runner.runOnMainSync(new Runnable() {
+                        @Override public void run() { a.finish(); }
+                    });
+                }
             }
             case "pfd": {
                 android.os.ParcelFileDescriptor[] ends = android.os.ParcelFileDescriptor.createPipe();
