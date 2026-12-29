@@ -587,7 +587,7 @@ static catalogue comparison are in mock/PENDING-ABI.md.
 The first complete candidate run observed all 3,909 keys / 7,818
 vectors; exactly 3,907 matched and two did not. Corrected C9 head
 414d8a18 subsequently measured all 3,909 equal on run 52518990922.
-The last two ANGLE keys are registered in this batch; the strict
+The last two ANGLE keys are registered by #93, not C10; the strict
 independent C9 summary and verify_raw still require fresh exact hosted
 receipts. Refer to mock/PENDING-ABI.md for still-pending forms.
 
@@ -688,11 +688,25 @@ values, a shorter recognized public chain, allocator and debug callback
 argument changes, an ordinary nested semaphore value, and swapping two
 ordinary blob callback registrations. Every candidate requires exact
 raw values and terminal GTest exit status. Missing/unexecuted/null
-lookup is not a value mismatch or a pass. A real numerical mismatch
-retains both vectors and fails the candidate measurement. Per-key process
-isolation preserves results even if another candidate cannot complete.
-Actual controls require a changed host receipt rather than a guest-only
+lookup is not a value mismatch or a pass. Natural process termination
+retains the independent exit signal and complete prefix vectors; each
+test has its own process, stdout and exit receipt. Per-key isolation
+preserves results even if another candidate cannot complete. Actual
+controls require a changed host receipt rather than a guest-only
 memory difference.
+
+The reviewed ordinary known-wrong policy is
+`mock/c10-known-wrong.json`; it starts with no entries. A later exact
+measurement may be reviewed into the policy using the candidate key,
+reason, actual CI evidence link and complete differing-word/length
+receipt (or a naturally observed fault termination with its signal
+and completed-vector prefix). Differing values are never masked.
+An exact known-wrong match is reported separately, remains pending
+and does not count as a successful value. New errors, changed
+phenomena, repaired values, invalid receipts or missing execution
+fail the gate. The summary rechecks raw values, process exits and
+the policy digest independently; negative controls cannot be waived
+by this policy.
 
 The independently reduced Android17 Vulkan-Headers registry metadata
 is pinned to ee4343a1f27d9faca189b9ac2c064254e23ba2e2. The typed oracle

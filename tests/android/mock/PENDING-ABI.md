@@ -145,7 +145,7 @@ Candidate count 3,909. In the first complete hosted run 52510545478
 vectors. 3,907 matched, two had exact value differences, and none was
 unsupported. All 16 actual negative controls passed their failure tests.
 All 3,909 now have actual equal-value receipts from corrected C9 head 414d8a18,
-run 52518990922. This next batch registers the two previously pending ANGLE keys.
+run 52518990922. #93 registers the two previously pending ANGLE keys; C10 does not duplicate that ledger change.
 The 527 excluded dynamic names remain
 outside the C9 ordinary scope.
 
@@ -312,7 +312,10 @@ pNext chains and ordinary null/non-null allocators are included;
 unknown/malformed nodes, targeted AHB special passthrough-chain
 behavior, remaining uncovered extension combinations and real platform
 resources are not. No declaration-only or mock setup result is registered
-as runtime evidence. The two C9 ANGLE entries were observed in actual
+as runtime evidence. The exact ordinary failure policy starts empty in
+`c10-known-wrong.json`; a subsequently reviewed actual value mismatch
+or natural process termination may match it exactly, but remains pending.
+Unknown or changed results, repaired values and invalid receipts fail. The two C9 ANGLE entries were observed in actual
 corrected-head run 52518990922; #93 owns the ledger change. The C10
 inventory remains valid whether #93 has already relocated its 58 exact
 platform rows into not-tested.tsv or the original pending ledger still

@@ -1472,6 +1472,134 @@ class CoveragePolicy(unittest.TestCase):
         self.assertFalse(negative_ok(parse(raw(False,True),key,spec,1),spec))
         with self.assertRaises(ValueError):parse(raw(True,True),key,spec,0)
 
+    def test_c10_exact_known_wrong_and_independent_signal_receipts(self):
+        # Parser-only synthetic receipts: never launch a faulting process.
+        # These in-memory policy examples are not product observations and
+        # are never written to the real, independently reviewed policy.
+        import signal
+        from unittest import mock
+        sys.path.insert(0,str(Path(__file__).parent/"mock"))
+        import c10_receipts as c10
+
+        keys=("proc:vulkan:ordinary_fixture_value",
+              "proc:vulkan:ordinary_fixture_termination",
+              "proc:vulkan:ordinary_fixture_equal")
+        specs={k:{"test":"DISABLED_DigitalisC10fake.C"+str(i),"vectors":2}
+               for i,k in enumerate(keys)}
+        prefix=[1,1,0,123,1,1,2,1,1,0]
+        def raw(key,value=9,complete=True,entered=True):
+            spec=specs[key]
+            e=prefix+[3,1,7,9,10]
+            a=prefix+[3,1,7,value,10]
+            if not entered:a[4]=0
+            def words(v):return ",".join(format(w,"x") for w in [len(v),*v])+","
+            lines=["[ RUN      ] "+spec["test"]]
+            for i in range(2 if complete else 1):
+                lines.append(f"C10\t{key}\t{i}\t{words(e)}\t{words(a)}")
+            if complete:
+                lines.append(("[       OK ] " if e==a else "[  FAILED  ] ")+spec["test"]+" (1 ms)")
+            return "\n".join(lines)+"\n"
+
+        value,termination,equal=keys
+        mismatch=c10.parse(raw(value,8),value,specs[value],1)
+        ended=c10.parse(raw(termination,complete=False),termination,specs[termination],-signal.SIGABRT)
+        self.assertEqual(ended["status"],"signal")
+        self.assertEqual(ended["signal"],"SIGABRT")
+        self.assertEqual(len(ended["actual"]),1)
+        self.assertFalse(c10.negative_ok(ended,specs[termination]))
+        self.assertEqual(c10.classify(mismatch,specs[value],{})["verdict"],"mismatch")
+        self.assertEqual(c10.classify(ended,specs[termination],{})["verdict"],"signal")
+        with self.assertRaises(ValueError):
+            c10.parse("no named test ran",termination,specs[termination],-signal.SIGABRT)
+
+        # These two examples are deliberately synthetic, including the
+        # example run URL used only to exercise the strict format parser.
+        def entry(row,key):
+            return {"receipt":c10.failure_receipt(row,specs[key]),
+                    "reason":"synthetic policy unit fixture",
+                    "evidence":"https://github.com/ModAVD/ModAVDDigitalis/actions/runs/1/job/2"}
+        examples={value:entry(mismatch,value),termination:entry(ended,termination)}
+        def policy_text(entries):
+            return json.dumps({"schema":1,"entries":entries})
+        policy=c10.read_policy(policy_text(examples),specs)
+        self.assertEqual(c10.classify(mismatch,specs[value],policy)["verdict"],"known-wrong")
+        self.assertEqual(c10.classify(ended,specs[termination],policy)["verdict"],"known-wrong")
+        self.assertEqual(c10.classify(c10.parse(raw(value,7),value,specs[value],1),
+                                      specs[value],policy)["verdict"],"known-wrong-changed")
+        self.assertEqual(c10.classify(c10.parse(raw(value),value,specs[value],0),
+                                      specs[value],policy)["verdict"],"known-wrong-changed")
+        self.assertEqual(c10.classify(c10.parse(raw(value,8,entered=False),value,specs[value],1),
+                                      specs[value],policy)["status"],"not-executed")
+        self.assertEqual(c10.classify(c10.parse(raw(termination,complete=False),termination,
+                                                specs[termination],-signal.SIGTERM),
+                                      specs[termination],policy)["verdict"],"known-wrong-changed")
+        with self.assertRaises(ValueError):
+            c10.read_policy(policy_text({"proc:vulkan:*":examples[value]}),specs)
+        malformed=json.loads(policy_text(examples))
+        malformed["entries"][value]["receipt"]["vectors"][0]["differences"][0][2]="wildcard"
+        with self.assertRaises(ValueError):
+            c10.read_policy(json.dumps(malformed),specs)
+        with self.assertRaises(ValueError):
+            c10.read_policy('{"schema":1,"schema":1,"entries":{}}',specs)
+        with self.assertRaises(ValueError):
+            c10.read_policy(policy_text({value:{**examples[value],"reason":""}}),specs)
+
+        # Independently exercise the actual run/summary code with a fake
+        # subprocess result provider. No executable or signal is invoked.
+        replies={specs[value]["test"]:(1,raw(value,8)),
+                 specs[termination]["test"]:(-signal.SIGABRT,raw(termination,complete=False)),
+                 specs[equal]["test"]:(0,raw(equal))}
+        def fake_process(argv,**kwargs):
+            name=argv[-1].removeprefix("--gtest_filter=")
+            code,stdout=replies[name]
+            return c10.sp.CompletedProcess(argv,code,stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            manifest=root/"input.json"
+            inventory=root/"inventory.txt"
+            out=root/"android-c10-results-fixture"
+            manifest.write_text(json.dumps({"cases":specs,"negative":{},
+                                             "fixture_sha256":{"fixture.cc":"0"*64}}))
+            inventory.write_text("\n".join(keys)+"\n")
+            with (mock.patch.object(c10,"GROUPS",("fixture",)),
+                  mock.patch.object(c10,"case_specs",return_value=specs),
+                  mock.patch.object(c10,"negative_specs",return_value={}),
+                  mock.patch.object(c10,"load_policy",return_value=(policy,"fixture-policy")),
+                  mock.patch.object(c10.sp,"run",side_effect=fake_process) as process):
+                self.assertFalse(c10.run(root,manifest,out,"fixture",inventory))
+                self.assertEqual(process.call_count,3)
+                for spec in specs.values():
+                    self.assertTrue((out/(spec["test"]+".txt")).is_file())
+                    self.assertTrue((out/(spec["test"]+".exit.json")).is_file())
+                results={r["entry"]:r for r in json.loads((out/"results.json").read_text())}
+                self.assertEqual(results[value]["verdict"],"known-wrong")
+                self.assertEqual(results[termination]["verdict"],"known-wrong")
+                self.assertEqual(results[equal]["verdict"],"observed")
+                self.assertFalse(c10.summary(root,inventory))
+                # A changed independently measured value is red, even if
+                # all other named cases still match their exact policy.
+                replies[specs[value]["test"]]=(0,raw(value))
+                self.assertTrue(c10.run(root,manifest,out,"fixture",inventory))
+                self.assertTrue(c10.summary(root,inventory))
+                self.assertEqual(process.call_count,6)
+                results={r["entry"]:r for r in json.loads((out/"results.json").read_text())}
+                self.assertEqual(results[value]["verdict"],"known-wrong-changed")
+                self.assertEqual(results[termination]["verdict"],"known-wrong")
+                self.assertEqual(results[equal]["verdict"],"observed")
+                replies[specs[value]["test"]]=(1,raw(value,8))
+                self.assertFalse(c10.run(root,manifest,out,"fixture",inventory))
+                exit_path=out/(specs[termination]["test"]+".exit.json")
+                exit_path.write_text(json.dumps({"completed":True,"returncode":-signal.SIGTERM}))
+                self.assertTrue(c10.summary(root,inventory))
+
+        # The real policy is read-only and must always validate against
+        # the current ordinary candidate specs, whether empty or populated
+        # by a later review of actual CI receipts.
+        actual_policy,digest=c10.load_policy()
+        self.assertRegex(digest,r"^[0-9a-f]{64}$")
+        self.assertIsInstance(actual_policy,dict)
+
+
     def test_c9_all_prepare_paths_write_exact_fixtures(self):
         import hashlib
         import shutil

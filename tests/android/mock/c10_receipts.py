@@ -4,10 +4,12 @@
 import argparse
 import collections
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess as sp
 import sys
 
@@ -16,6 +18,12 @@ sys.path.insert(0,str(HERE))
 from c10_prepare import GROUPS, case_specs, negative_specs, validate_catalog
 
 HEX=re.compile(r"(?:[0-9a-f]{1,16},)+")
+KNOWN_WRONG=HERE/"c10-known-wrong.json"
+EVIDENCE=re.compile(r"https://github\.com/ModAVD/ModAVDDigitalis/actions/runs/[1-9][0-9]*(?:/job/[1-9][0-9]*)?")
+# Only normal process fault terminations can be explicitly recorded from
+# actual measurements. Interruptions, external kills, timeouts, missing
+# lookups and malformed receipts are always errors, never accepted waivers.
+FAULT_SIGNALS={"SIGABRT","SIGBUS","SIGFPE","SIGILL","SIGSEGV"}
 
 
 def read_plan(path, group, inventory=None):
@@ -35,7 +43,7 @@ def read_plan(path, group, inventory=None):
     return plan
 
 
-def parse(raw,key,spec,exit_code):
+def read_vectors(raw,key,spec):
     vectors={}
     for line in raw.splitlines():
         if not line.startswith("C10\t"):
@@ -50,11 +58,33 @@ def parse(raw,key,spec,exit_code):
         if any(not v or v[0]!=len(v)-1 or len(v)>65536 for v in pair):
             raise ValueError(f"{key}: typed value word count")
         vectors[int(cols[2])]=pair
+    return vectors
+
+
+def signal_name(number):
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return f"signal-{number}"
+
+
+def parse(raw,key,spec,exit_code):
+    vectors=read_vectors(raw,key,spec)
+    ok=bool(re.search(r"^\[\s*OK\s*\] "+re.escape(spec["test"])+r" \(",raw,re.M))
+    fail=bool(re.search(r"^\[\s*FAILED\s*\] "+re.escape(spec["test"])+r" \(",raw,re.M))
+    if type(exit_code) is int and exit_code<0:
+        # A normal test may terminate naturally. Keep each complete prefix
+        # vector and the operating-system exit signal. Do not invent a
+        # value result, or accept a termination outside the named GTest.
+        started=bool(re.search(r"^\[\s*RUN\s*\]\s+"+re.escape(spec["test"])+r"\s*$",raw,re.M))
+        if not started or ok or fail or set(vectors)!=set(range(len(vectors))):
+            raise ValueError(f"{key}: signal outside a valid in-progress test receipt")
+        expected,actual=([vectors[i][j] for i in range(len(vectors))] for j in (0,1))
+        return {"entry":key,"status":"signal","exit":exit_code,"signal":signal_name(-exit_code),
+                "expected":expected,"actual":actual}
     if set(vectors)!=set(range(spec["vectors"])):
         raise ValueError(f"{key}: missing real vectors")
     expected,actual=([vectors[i][j] for i in range(spec["vectors"])] for j in (0,1))
-    ok=bool(re.search(r"^\[\s*OK\s*\] "+re.escape(spec["test"])+r" \(",raw,re.M))
-    fail=bool(re.search(r"^\[\s*FAILED\s*\] "+re.escape(spec["test"])+r" \(",raw,re.M))
     if expected==actual and exit_code==0 and ok:
         status="observed"
     elif expected!=actual and exit_code==1 and fail:
@@ -66,6 +96,127 @@ def parse(raw,key,spec,exit_code):
     else:
         raise ValueError(f"{key}: inconsistent actual GTest exit/receipt ({exit_code})")
     return {"entry":key,"status":status,"exit":exit_code,"expected":expected,"actual":actual}
+
+
+def failure_receipt(row,spec):
+    """Exact differing words, lengths and completed vector indices.
+
+    Matched words are omitted from this compact receipt (ordinary owned
+    pointer values may differ between processes); differing words are
+    never normalized, masked or matched by a wildcard. The full raw
+    words and stdout remain in the measurement artifacts.
+    """
+    if row["status"] not in ("mismatch","signal"):
+        return None
+    vectors=[]
+    for i,(expected,actual) in enumerate(zip(row["expected"],row["actual"])):
+        differences=[]
+        for j in range(max(len(expected),len(actual))):
+            e=expected[j] if j<len(expected) else None
+            a=actual[j] if j<len(actual) else None
+            if e!=a:
+                differences.append([j,e,a])
+        vectors.append({"vector":i,"expected_length":len(expected),"actual_length":len(actual),
+                        "differences":differences})
+    receipt={"kind":row["status"],"planned_vectors":spec["vectors"],"vectors":vectors}
+    if row["status"]=="signal":
+        receipt.update({"exit":row["exit"],"signal":row["signal"]})
+    return receipt
+
+
+def _word(value):
+    return type(value) is int and 0<=value<1<<64
+
+
+def valid_failure_receipt(receipt,spec):
+    if not isinstance(receipt,dict) or receipt.get("kind") not in ("mismatch","signal"):
+        return False
+    is_signal=receipt["kind"]=="signal"
+    fields={"kind","planned_vectors","vectors"} | ({"exit","signal"} if is_signal else set())
+    if set(receipt)!=fields or type(receipt["planned_vectors"]) is not int or receipt["planned_vectors"]!=spec["vectors"]:
+        return False
+    if is_signal and (type(receipt["exit"]) is not int or receipt["exit"]>=0 or
+            not isinstance(receipt["signal"],str) or receipt["signal"] not in FAULT_SIGNALS or signal_name(-receipt["exit"])!=receipt["signal"]):
+        return False
+    rows=receipt["vectors"]
+    if not isinstance(rows,list) or len(rows)>spec["vectors"] or (not is_signal and len(rows)!=spec["vectors"]):
+        return False
+    have_difference=False
+    for i,v in enumerate(rows):
+        if (not isinstance(v,dict) or set(v)!={"vector","expected_length","actual_length","differences"} or
+                type(v["vector"]) is not int or v["vector"]!=i):
+            return False
+        el,al=v["expected_length"],v["actual_length"]
+        if not all(type(n) is int and 1<=n<=65536 for n in (el,al)):
+            return False
+        diff=v["differences"]
+        if not isinstance(diff,list):
+            return False
+        prior=-1
+        missing=set()
+        for d in diff:
+            if not isinstance(d,list) or len(d)!=3:
+                return False
+            j,e,a=d
+            if (type(j) is not int or not prior<j<max(el,al) or e==a or
+                    (not _word(e) if j<el else e is not None) or
+                    (not _word(a) if j<al else a is not None)):
+                return False
+            if j>=min(el,al):
+                missing.add(j)
+            have_difference=True
+            prior=j
+        if missing!=set(range(min(el,al),max(el,al))):
+            return False
+    return is_signal or have_difference
+
+
+def _no_duplicate_pairs(pairs):
+    result={}
+    for k,v in pairs:
+        if k in result:
+            raise ValueError(f"Duplicate C10 known-wrong field: {k}")
+        result[k]=v
+    return result
+
+
+def read_policy(text,specs):
+    obj=json.loads(text,object_pairs_hook=_no_duplicate_pairs)
+    if not isinstance(obj,dict) or set(obj)!={"schema","entries"} or type(obj["schema"]) is not int or obj["schema"]!=1:
+        raise ValueError("Invalid C10 known-wrong schema")
+    entries=obj["entries"]
+    if not isinstance(entries,dict):
+        raise ValueError("Invalid C10 known-wrong entries")
+    for key,entry in entries.items():
+        if (key not in specs or not isinstance(entry,dict) or
+                set(entry)!={"receipt","reason","evidence"} or
+                not isinstance(entry["reason"],str) or not entry["reason"].strip() or
+                not isinstance(entry["evidence"],str) or not EVIDENCE.fullmatch(entry["evidence"]) or
+                not valid_failure_receipt(entry["receipt"],specs[key])):
+            raise ValueError(f"Invalid exact C10 known-wrong entry: {key}")
+    return entries
+
+
+def load_policy():
+    specs={key:spec for group in GROUPS for key,spec in case_specs(group).items()}
+    text=KNOWN_WRONG.read_bytes()
+    return read_policy(text.decode("utf-8"),specs),hashlib.sha256(text).hexdigest()
+
+
+def classify(row,spec,entries):
+    """Keep actual status separate from the exact policy verdict."""
+    result=dict(row)
+    result["verdict"]=row["status"]
+    receipt=failure_receipt(row,spec)
+    if receipt is not None:
+        result["failure_receipt"]=receipt
+    entry=entries.get(row["entry"])
+    if entry is not None:
+        matched=receipt is not None and receipt==entry["receipt"]
+        result["verdict"]="known-wrong" if matched else "known-wrong-changed"
+        result["known_wrong"]={"reason":entry["reason"],"evidence":entry["evidence"],
+                               "expected_receipt":entry["receipt"]}
+    return result
 
 
 def negative_ok(row,spec):
@@ -95,43 +246,68 @@ def negative_ok(row,spec):
     return True
 
 
+def describe(row):
+    print(row["entry"],row["verdict"],"actual",row["status"],
+          row.get("signal",row.get("diagnostic","")))
+    if "failure_receipt" in row:
+        print("  ordinary failure receipt:",json.dumps(row["failure_receipt"],sort_keys=True))
+    if row["verdict"]=="known-wrong-changed":
+        print("  previous exact receipt:",json.dumps(row["known_wrong"]["expected_receipt"],sort_keys=True))
+
+
 def run(root,manifest,out,group,inventory):
     plan=read_plan(manifest,group,inventory)
+    policy,policy_sha=load_policy()
     out.mkdir(parents=True,exist_ok=True)
-    (out/"manifest.json").write_text(json.dumps(plan,indent=2)+"\n")
+    (out/"manifest.json").write_text(json.dumps({**plan,"known_wrong_sha256":policy_sha},indent=2)+"\n")
     binary=root/"bin/berberis_arm64_host_tests"
     env=dict(os.environ,LD_LIBRARY_PATH=str(root/"lib64"))
     def one(item):
         key,spec=item
         log=out/(spec["test"]+".txt")
+        proc=None
         try:
+            # One independent process per actual ordinary test. A natural
+            # abnormal termination does not stop any other named test.
             proc=sp.run([str(binary),"--gtest_color=no","--gtest_also_run_disabled_tests",
                          "--gtest_filter="+spec["test"]],cwd=binary.parent,env=env,
                         text=True,errors="replace",stdout=sp.PIPE,stderr=sp.STDOUT,timeout=60)
             log.write_text(proc.stdout)
-            return parse(proc.stdout,key,spec,proc.returncode)
+            row=parse(proc.stdout,key,spec,proc.returncode)
         except (ValueError,OSError,sp.SubprocessError) as exc:
             if not log.is_file():
                 prefix=getattr(exc,"output",None) or ""
                 if isinstance(prefix,bytes):prefix=prefix.decode(errors="replace")
                 log.write_text(prefix+"\n"+str(exc))
-            return {"entry":key,"status":"error","diagnostic":str(exc)}
+            row={"entry":key,"status":"error","diagnostic":str(exc)}
+            if proc is not None:
+                row["exit"]=proc.returncode
+                if proc.returncode<0:
+                    row["signal"]=signal_name(-proc.returncode)
+        # Preserve the measured process termination separately from the
+        # parsed words; summary rechecks both artifacts independently.
+        meta={"completed":proc is not None}
+        if proc is not None:
+            meta["returncode"]=proc.returncode
+        (out/(spec["test"]+".exit.json")).write_text(json.dumps(meta,sort_keys=True)+"\n")
+        return classify(row,spec,policy)
     with ThreadPoolExecutor(max_workers=4) as pool:
         rows=list(pool.map(one,sorted(plan["cases"].items())))
     controls=[one(x) for x in sorted(plan["negative"].items())]
     (out/"results.json").write_text(json.dumps(rows,indent=2)+"\n")
     (out/"negative.json").write_text(json.dumps(controls,indent=2)+"\n")
-    counts=collections.Counter(r["status"] for r in rows)
+    counts=collections.Counter(r["verdict"] for r in rows)
     print(group,"C10 candidate measurements:",dict(counts))
     for row in rows:
-        if row["status"]!="observed":
-            print(row["entry"],row["status"],row.get("diagnostic","raw structured values differ"))
+        if row["verdict"]!="observed":
+            describe(row)
     controls_ok=all(negative_ok(r,plan["negative"][r["entry"]]) for r in controls)
     print(group,"Actual changed-input controls:",sum(negative_ok(r,plan["negative"][r["entry"]]) for r in controls),"/",len(controls))
-    return not controls_ok or any(k!="observed" for k in counts)
+    return not controls_ok or any(k not in ("observed","known-wrong") for k in counts)
 
 
 def summary(root,inventory):
+    policy,policy_sha=load_policy()
     seen=set()
     totals=collections.Counter()
     errors=[]
@@ -139,6 +315,8 @@ def summary(root,inventory):
         d=root/f"android-c10-results-{group}"
         try:
             plan=read_plan(d/"manifest.json",group,inventory)
+            if plan.get("known_wrong_sha256")!=policy_sha:
+                raise ValueError(f"{group}: known-wrong policy changed between run and summary")
             for filename,expected,control in (("results.json",plan["cases"],False),
                                                ("negative.json",plan["negative"],True)):
                 rows=json.loads((d/filename).read_text())
@@ -149,25 +327,42 @@ def summary(root,inventory):
                     row=got[key]
                     if not control:
                         if key in seen: raise ValueError(f"Duplicate cross-group result {key}")
-                        seen.add(key);totals[row["status"]]+=1
-                    if row["status"]=="error":
-                        errors.append(f"{key}: {row.get('diagnostic','no terminal result')}")
-                        continue
-                    fresh=parse((d/(spec["test"]+".txt")).read_text(),key,spec,row["exit"])
-                    if fresh!=row:
-                        errors.append(f"{key}: raw and stored disagree")
-                    elif control and not negative_ok(fresh,spec):
-                        errors.append(f"{key}: wrong actual negative result")
-                    elif not control and fresh["status"]!="observed":
-                        errors.append(f"{key}: {fresh['status']}")
-                        print(key,"expected",fresh["expected"],"actual",fresh["actual"])
+                        seen.add(key)
+                    try:
+                        if row["status"]=="error":
+                            raise ValueError(row.get("diagnostic","no terminal result"))
+                        meta=json.loads((d/(spec["test"]+".exit.json")).read_text())
+                        if (not isinstance(meta,dict) or set(meta)!={"completed","returncode"} or
+                                meta["completed"] is not True or type(meta["returncode"]) is not int or
+                                type(row["exit"]) is not int or row["exit"]!=meta["returncode"]):
+                            raise ValueError("actual process exit receipt missing or changed")
+                        fresh=classify(parse((d/(spec["test"]+".txt")).read_text(),key,spec,meta["returncode"]),spec,policy)
+                        if fresh!=row:
+                            raise ValueError("raw and stored disagree")
+                        if control:
+                            if not negative_ok(fresh,spec):
+                                raise ValueError("wrong actual negative result")
+                        else:
+                            totals[fresh["verdict"]]+=1
+                            if fresh["verdict"]!="observed":
+                                describe(fresh)
+                            if fresh["verdict"] not in ("observed","known-wrong"):
+                                errors.append(f"{key}: {fresh['verdict']}")
+                    except (ValueError,OSError,KeyError,TypeError) as exc:
+                        # Keep independent group evidence even if one
+                        # named test lacked a complete valid receipt.
+                        if not control:
+                            totals["error"]+=1
+                        errors.append(f"{key}: {exc}")
+                        if row.get("signal"):
+                            print(key,"actual process signal",row["signal"])
             print(group,"independent raw verification complete")
-        except (ValueError,OSError,KeyError) as exc:
+        except (ValueError,OSError,KeyError,TypeError) as exc:
             errors.append(f"{group}: {exc}")
     expected=set().union(*(set(case_specs(g)) for g in GROUPS))
     if seen!=expected:errors.append(f"Candidate union missing={len(expected-seen)} extra={len(seen-expected)}")
     print("C10 first measurement",len(seen),"/",len(expected),dict(totals))
-    print("New C10 candidates remain pending; actual mismatches/errors are not passes.")
+    print("C10 candidates remain pending; known-wrong entries are still untested, not successful values.")
     for error in errors:print(error,file=sys.stderr)
     return bool(errors)
 

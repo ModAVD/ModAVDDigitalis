@@ -5,7 +5,7 @@ namespace {
 using complex::AllocatorFixture;
 AllocatorFixture allocator;
 alignas(16) std::array<std::array<unsigned char,128>,8> owned{};
-unsigned seed=0,calls=0,destroyed=0,delivered=0;
+unsigned seed=0,calls=0,destroyed=0;
 Words host,cleanup;
 CallbackRecord* report_cookie;
 struct PayloadRecord {
@@ -57,7 +57,7 @@ GuestAddr MakeUtilsRecorder() {
 }
 void FireReport(unsigned slot) {
   if(!report_active[slot])return;
-  ++delivered;*report_cookie={};report_cookie->result=seed?1:0;
+  *report_cookie={};report_cookie->result=seed?1:0;
   auto ret=report_active[slot](ReportFlags(),::VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT,
       Bits(owned[4].data()),seed?19u:7u,seed?27:13,IdText(),MsgText(),report_cookie);
   host.insert(host.end(),std::begin(report_cookie->args),std::end(report_cookie->args));
@@ -70,7 +70,7 @@ void ExpectedReport(Words& w) {
 }
 void FireUtils(unsigned slot) {
   if(!utils_active[slot])return;
-  ++delivered;*utils_cookie={};utils_cookie->result=seed?1:0;
+  *utils_cookie={};utils_cookie->result=seed?1:0;
   ::VkDebugUtilsMessengerCallbackDataEXT data{};
   data.sType=::VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT;
   data.pMessageIdName=IdText();data.messageIdNumber=seed?31:11;data.pMessage=MsgText();
@@ -125,7 +125,7 @@ void Check(bool utils,const char* key) {
                                      uint64_t,size_t,int32_t,const char*,const char*,void*>(0x802);
   auto utils_pc=MakeUtilsRecorder();
   for(seed=0;seed<2;++seed) {
-    calls=destroyed=delivered=0;host.clear();cleanup.clear();report_active.fill(nullptr);utils_active.fill(nullptr);
+    calls=destroyed=0;host.clear();cleanup.clear();report_active.fill(nullptr);utils_active.fill(nullptr);
     allocator.Seed(seed);
     auto target=utils?Bits(&FakeUtils):Bits(&FakeReport);
     auto lookup=Lookup(utils?"vkCreateDebugUtilsMessengerEXT":"vkCreateDebugReportCallbackEXT",target,Route::Instance,Bits(Instance()),false);
