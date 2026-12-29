@@ -28,18 +28,24 @@ extern "C" void* __real_dlopen(const char*, int);
 
 namespace {
 constexpr char kLibrary[] = "libdigitalis_ci_builder_targets.so";
+constexpr char kVulkanLibrary[] = "libvulkan.so";
+bool test_vulkan_alias;
 uint64_t loads;
 }  // namespace
 
 // The Android loader may accept RTLD_GLOBAL alone; glibc requires a loading
-// mode. Adapt only this host-only test DSO's call and retain the real dlsym.
-// No product code or other library loading is changed.
+// mode. Adapt only this host-only test DSO's call and retain real dlsym.
+// In the scoped synthetic Vulkan Builder probe, supply the same test DSO
+// instead of any real Vulkan library while the actual Builder receives its
+// Vulkan library name. No other test or product library loading is changed.
 extern "C" void* __wrap_dlopen(const char* name, int flags) {
-  if (name && std::strcmp(name, kLibrary) == 0) {
+  if (name && (std::strcmp(name, kLibrary) == 0 ||
+               (test_vulkan_alias && std::strcmp(name, kVulkanLibrary) == 0))) {
     ++loads;
     if (!(flags & (RTLD_LAZY | RTLD_NOW))) {
       flags |= RTLD_LAZY;
     }
+    return __real_dlopen(kLibrary, flags);
   }
   return __real_dlopen(name, flags);
 }
@@ -56,6 +62,8 @@ using SignedPeer = void(int32_t, uint64_t);
 using Unique = void(uint32_t);
 using FloatArg = void(float);
 using NonVoid = uint64_t(uint32_t, uint64_t);
+using Return32 = uint32_t(uint32_t, uint64_t);
+enum class Probe { None, VulkanVoid, OtherVoid, VulkanReturn32, OtherReturn32 };
 
 template <typename Signature, uint64_t Tag>
 void ObservedMarshal(HostCode callee, ThreadState* state) {
@@ -100,7 +108,8 @@ void RunCase(const char* key,
              uint64_t target_id,
              uint64_t expected_marshal,
              uint64_t expected_override = 0,
-             bool singleton = false) {
+             bool singleton = false,
+             Probe probe = Probe::None) {
   InitBerberis();
   const auto load_before = loads;
   const KnownTrampoline shared[] = {
@@ -122,11 +131,23 @@ void RunCase(const char* key,
   const KnownTrampoline isolated[] = {
       {"digitalis_ci_builder_singleton", Binding<Shared, 1>(), nullptr},
   };
+  const KnownTrampoline isolated_return32[] = {
+      {"digitalis_ci_builder_result32", Binding<Return32, 6>(), nullptr},
+  };
   static const KnownTrampoline overrides[] = {
       {"digitalis_ci_builder_override", ObserveOverride, nullptr},
   };
   ProxyLibraryBuilder builder;
-  if (singleton) {
+  if (probe != Probe::None) {
+    // Same exact one-entry table and fake target with different real Builder
+    // library names. Only the scoped test loader alias is substituted.
+    const bool vulkan = probe == Probe::VulkanVoid || probe == Probe::VulkanReturn32;
+    const bool result32 = probe == Probe::VulkanReturn32 || probe == Probe::OtherReturn32;
+    test_vulkan_alias = vulkan;
+    builder.Build(vulkan ? kVulkanLibrary : kLibrary, 1,
+                  result32 ? isolated_return32 : isolated, 0, nullptr);
+    test_vulkan_alias = false;
+  } else if (singleton) {
     // A one-row Builder must not borrow a peer from another Builder/table.
     ProxyLibraryBuilder other;
     other.Build(kLibrary, std::size(shared), shared, 0, nullptr);
@@ -176,7 +197,12 @@ void RunCase(const char* key,
     Receipt actual{loads - load_before, record[0], record[1], record[2], record[3],
                    marshal_calls, marshal_tag, override_calls, missing_calls,
                    static_cast<uint64_t>(state.cpu.insn_addr == ToGuestAddr(&return_pc))};
-    if (target_id == 10 || target_id == 11) {
+    if (target_id == 12) {
+      // Both Vulkan return32 and the identical non-Vulkan ordinary control
+      // must materialize only the low W0 bits, irrespective of entry X0.
+      expected.push_back(vector ? 0x80000013ULL : 0x12345678ULL);
+      actual.push_back(state.cpu.x[0]);
+    } else if (target_id == 10 || target_id == 11) {
       // Independently calculated constants for the known two vector inputs.
       expected.push_back(target_id == 10
           ? (vector ? 0x1234abcd9abc1234ULL : 0x1234abcd00000000ULL)
@@ -207,6 +233,23 @@ BUILDER_CASE(override, 7, 1, 1, false)
 BUILDER_CASE(singleton, 8, 1, 0, true)
 BUILDER_CASE(missing, 0, 1, 0, false)
 #undef BUILDER_CASE
+
+TEST(DISABLED_DigitalisForwardMock, builder_vulkan_void) {
+  RunCase("mock:builder:vulkan_void", "digitalis_ci_builder_singleton",
+          8, 0, 0, false, Probe::VulkanVoid);
+}
+TEST(DISABLED_DigitalisForwardMock, builder_other_void) {
+  RunCase("mock:builder:other_void", "digitalis_ci_builder_singleton",
+          8, 1, 0, false, Probe::OtherVoid);
+}
+TEST(DISABLED_DigitalisForwardMock, builder_vulkan_return32) {
+  RunCase("mock:builder:vulkan_return32", "digitalis_ci_builder_result32",
+          12, 0, 0, false, Probe::VulkanReturn32);
+}
+TEST(DISABLED_DigitalisForwardMock, builder_other_return32) {
+  RunCase("mock:builder:other_return32", "digitalis_ci_builder_result32",
+          12, 6, 0, false, Probe::OtherReturn32);
+}
 }  // namespace
 }  // namespace berberis
 

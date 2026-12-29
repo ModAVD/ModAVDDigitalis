@@ -364,18 +364,20 @@ def base_measured_counts(done):
     from forwarding import selected as mock_selected, ACTIVITY_ARGS
     resolver = {k for k in done if k.startswith("resolve:")}
     direct = {k for k in done & mock_selected() if k.startswith("mock:direct:")}
+    return32 = {k for k in done & mock_selected() if k.startswith("mock:direct-return32:")}
     activities = done & mock_selected() & {f"forward:libandroid:{sym}" for sym in ACTIVITY_ARGS}
     builders = {k for k in done & mock_selected() if k.startswith("mock:builder:")}
-    mocks = (done & mock_selected()) - direct - activities - builders
+    mocks = (done & mock_selected()) - direct - return32 - activities - builders
     upstream = {k for k in done if k.startswith("upstream-case:") or k in {
         "app:upstream-jni-tests", "app:ndk-tests-apk", "program:ndk-program-tests-dynamic"}}
     boot = done & {"boot:android17-x86_64", "program:arm64-numeric"}
     app = {k for k in done - upstream if k.startswith(("app:", "bridge:", "jni:", "gfx:"))}
     return {
         "resolver-only": len(resolver), "mock-abi": len(mocks), "direct-adaptor": len(direct),
+        "direct-return32": len(return32),
         "custom-activity": len(activities), "builder-route": len(builders), "upstream": len(upstream),
         "app-scenarios": len(app), "boot-program": len(boot),
-        "other": len(done - resolver - mocks - direct - activities - builders - upstream - app - boot),
+        "other": len(done - resolver - mocks - direct - return32 - activities - builders - upstream - app - boot),
     }
 
 

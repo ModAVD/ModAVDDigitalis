@@ -1,6 +1,5 @@
 app:ndk-tests-apk
 forward:libEGL:eglGetProcAddress
-forward:libGLESv1_CM:glDrawTexsOES
 forward:libGLESv2:glDebugMessageCallback
 forward:libGLESv2:glDebugMessageCallbackKHR
 forward:libGLESv2:glGetPointervKHR
