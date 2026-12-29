@@ -50,10 +50,11 @@ CONTROLS = {
     "s2-elf-file-map": (222, 821, 0, 0, 0),
     "s2-elf-container-map": (222, 821, 0, 0, 0),
     "s2-handler-jump-out": (131, 821, 0, 0, 2999),
+    "s2-altered-signature": (134, 820, 0, 0, 0),
 }
 
 
-def run_control(args, name, cmd, prepare, ordinary_run):
+def run_control(args, name, cmd, prepare, ordinary_run, receipt):
     # Fresh fixture directory: a negative control never mutates the positive
     # run's files, file descriptors, handler state, process mask or scheduler.
     with tempfile.TemporaryDirectory(prefix="negative-", dir=args.cwd.resolve()) as tmp:
@@ -65,7 +66,7 @@ def run_control(args, name, cmd, prepare, ordinary_run):
              (args.output / (name + ".negative.err")).open("wb") as err:
             rc, error, _ = ordinary_run([*cmd[:-1], "neg-" + name], work, out, err,
                                         args.timeout, oracle)
-        return {"returncode": rc, "error": error, "oracle": oracle}
+        return {"returncode": rc, "error": error, "oracle": oracle, "s2": receipt(work, name)}
 
 
 def inspect(directory, name, entry, spec, records, transcript, resolve_expected, matches):

@@ -96,12 +96,47 @@ def prepare(work, group, oracle, probe, stat_oracle):
 
 def receipt(work, group):
     """What a case left in its directory, also when it did not finish."""
-    if group != "s2-handler-jump-out":
-        return None
     try:
-        return {"started_jumps": struct.unpack("<Q", (work / "s2-jump-round").read_bytes())[0]}
+        if group == "s2-handler-jump-out":
+            return {"started_jumps": struct.unpack("<Q", (work / "s2-jump-round").read_bytes())[0]}
+        if group == "s2-altered-signature":
+            words = struct.unpack("<6Q", (work / "s2-signature").read_bytes())
+            out = dict(zip(("declared", "pointer", "signed", "altered", "result", "traps"), words))
+            return dict(out, outcome=signature_outcome(out), judged=bool(out["declared"]))
     except (OSError, struct.error) as error:
         return {"error": str(error)}
+    return None
+
+
+def signature_outcome(values):
+    if values["traps"] & 4:
+        return "SIGILL"
+    return "accepted" if values["result"] == values["pointer"] else "another pointer"
+
+
+def accepts_unaltered(values):
+    """The same judgement on a signature that nobody altered."""
+    return (isinstance(values, dict) and values.get("altered") == values.get("signed") is not None and
+            values.get("outcome") == "accepted")
+
+
+def signature_errors(values, native):
+    """Judge the altered signature only where the processor declares signatures.
+
+    Digitalis does not declare them, so what it does is written down and is
+    neither right nor wrong. Physical ARM has to declare and to refuse.
+    """
+    if not isinstance(values, dict) or "outcome" not in values:
+        return [f"no receipt of the altered signature: {values}"]
+    if not values["declared"]:
+        return ["the reference processor declares no pointer signatures"] if native else []
+    if values["traps"] & 1:
+        return ["signing is declared but not defined"]
+    if values["altered"] ^ values["signed"] != 1 << 54:
+        return ["the signature was not altered in bit 54"]
+    if values["outcome"] == "accepted":
+        return ["an altered signature was accepted"]
+    return []
 
 
 def main():

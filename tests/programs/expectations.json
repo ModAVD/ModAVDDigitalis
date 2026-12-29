@@ -1,5 +1,6 @@
 {
   "cases": {
+    "s2-altered-signature": {"argument":"s2-altered-signature","category":"signals","exit":{"code":37},"covers_exit":[],"covers":["pac/valid-signature-round-trip"]},
     "s2-handler-jump-out": {"argument":"s2-handler-jump-out","category":"signals","exit":{"code":37},"covers_exit":[],"covers":["signal/repeated-nonlocal-exit-from-handler"],"timeout":60},
     "s2-zero-filesz-elf": {"argument":"s2-zero-filesz-elf","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["loader/zero-filesz-pt-load"]},
     "s2-elf-file-map": {"argument":"s2-elf-file-map","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["syscall/mmap/file-backed-ELF-load-bss"]},
@@ -233,6 +234,7 @@
   "heavy_groups": ["lseek","fstat","fcntl","close"],
   "ordered_sb_additional_rounds": {"litmus-sb-dmb-warmed":16384,"litmus-sb-ldar-stlr-warmed":16384},
   "records": [
+    {"group":"s2-altered-signature","syscall":"rt_sigaction","case":820,"thread":0,"round":0,"label":"s2-altered-signature/rt_sigaction/820/t0/r0","description":"an unaltered signature gives the pointer back","expected":1,"covers":["pac/valid-signature-round-trip"],"nr":134},
     {"group":"s2-handler-jump-out","syscall":"tgkill","case":820,"thread":0,"round":1,"label":"s2-handler-jump-out/tgkill/820/t0/r1","description":"handlers left by a jump so far","expected":500,"covers":["signal/repeated-nonlocal-exit-from-handler"],"nr":131},
     {"group":"s2-handler-jump-out","syscall":"tgkill","case":820,"thread":0,"round":2,"label":"s2-handler-jump-out/tgkill/820/t0/r2","description":"handlers left by a jump so far","expected":1000,"covers":["signal/repeated-nonlocal-exit-from-handler"],"nr":131},
     {"group":"s2-handler-jump-out","syscall":"tgkill","case":820,"thread":0,"round":3,"label":"s2-handler-jump-out/tgkill/820/t0/r3","description":"handlers left by a jump so far","expected":1500,"covers":["signal/repeated-nonlocal-exit-from-handler"],"nr":131},

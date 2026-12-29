@@ -1,4 +1,5 @@
 # Inventory key<TAB>reason; out of scope is not a pass.
+pac/altered-signature-refused	The guest declares no pointer signatures. s2-altered-signature writes down what it does and judges only physical ARM.
 syscall/acct	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
 syscall/add_key	Kernel keyring management; excluded from application profile.
 syscall/adjtimex	Changes the host clock or system time; not exercised by application CI.

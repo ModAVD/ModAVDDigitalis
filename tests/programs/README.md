@@ -1046,3 +1046,8 @@ has to refuse that receipt.
   run. If the process stops or a signal ends it, each missing record is reported
   as `stalled:60s@` or `crashed:<signal>@` and the last completed record, which
   comes every 500 rounds. The stack limit is 16 MiB in every run.
+- `s2-altered-signature`: a pointer is signed and authenticated, then one bit of
+  the signature is changed. Physical ARM has to refuse that one, with `SIGILL`
+  or with another pointer. The guest declares no pointer signatures, so its
+  result is only written down: `pac/altered-signature-refused` is in
+  `out-of-scope.tsv` and does not count as measured.

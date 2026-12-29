@@ -33,6 +33,8 @@ litmus/SB/lse
 litmus/SB/plain
 litmus/SB/plain/installed-heavy-sensitivity
 loader/zero-filesz-pt-load
+pac/altered-signature-refused
+pac/valid-signature-round-trip
 process/clone
 process/execve
 process/fork

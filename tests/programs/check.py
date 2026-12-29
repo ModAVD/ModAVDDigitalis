@@ -634,6 +634,10 @@ def prepare_case(work, group, mode, probe):
     return oracle, lock
 
 
+def case_receipt(work, group):
+    return d13_module("s2_fixture").receipt(work, group) if group.startswith("s2-") else None
+
+
 def second_cpu(oracle):
     """The second pin is a different nonzero member of the actual affinity."""
     allowed = oracle["sets"]["allowed-cpus"]
@@ -1475,9 +1479,8 @@ def run_groups(args):
                         entry["secondary_cpu"] = {"status": "run", "pinned": pin,
                             "returncode": rc, "execution_error": error, "timeout_state": state}
                         print(f"{args.mode} allowed-cpu secondary pin={pin}, exit={rc}, error={error}")
-                if group.startswith("s2-"):
-                    entry["s2"] = d13_module("s2_fixture").receipt(work, group)
-                    if entry["s2"]: print(f"{args.mode} {group}: {json.dumps(entry['s2'])}", flush=True)
+                entry["s2"] = case_receipt(work, group)
+                if entry["s2"]: print(f"{args.mode} {group}: {json.dumps(entry['s2'])}", flush=True)
             except (OSError, ValueError, RuntimeError) as error:
                 entry["execution_error"] = str(error)
             finally:
@@ -1487,7 +1490,8 @@ def run_groups(args):
             try:
                 entry["d13_negative"] = d13_module().run_control(
                     args, group, cmd,
-                    lambda work, name, mode: prepare_case(work, name, mode, args.probe), ordinary_run)
+                    lambda work, name, mode: prepare_case(work, name, mode, args.probe),
+                    ordinary_run, case_receipt)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 entry["d13_negative"] = {"error": str(exc)}
         print(f"{args.mode} {group}: exit={entry['returncode']} error={entry['execution_error']} "
@@ -1774,6 +1778,12 @@ def compare(args):
         if name.startswith(CONTROLLED):
             nerrors.extend(d13_module().inspect(args.native, name, ne, g, records,
                                                  transcript, resolve_expected, matches))
+        if name == "s2-altered-signature":
+            signatures = d13_module("s2_fixture")
+            nerrors.extend(signatures.signature_errors(ne.get("s2"), native=True))
+            aerrors.extend(signatures.signature_errors(ae.get("s2"), native=args.mode == "native"))
+            if not signatures.accepts_unaltered((ne.get("d13_negative") or {}).get("s2")):
+                nerrors.append("negative control: an unaltered signature was not accepted")
         if name in QUEUE_GROUPS:
             for case, entry, diagnostics in ((n, ne, nerrors), (a, ae, aerrors)):
                 diagnostics.extend(queue_history_errors(
@@ -1909,7 +1919,9 @@ def compare(args):
         if g["smc"]:
             group_reports[name].update(smc=g["smc"], stage_timeout=a.get("stall"))
         if name in STAGED:
-            group_reports[name].update(stage_timeout=a.get("stall"), native_s2=ne.get("s2"), actual_s2=ae.get("s2"))
+            group_reports[name].update(stage_timeout=a.get("stall"))
+        if ne.get("s2") or ae.get("s2"):
+            group_reports[name].update(native_s2=ne.get("s2"), actual_s2=ae.get("s2"))
     stale = {key for key in known if key[1] == args.mode} - matched
     if stale: errors.append(f"known failure changed, passed, or not observed: {sorted(stale)}")
     output = {"mode": args.mode, "category": args.category or "all",

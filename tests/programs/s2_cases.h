@@ -373,6 +373,64 @@ static void check_s2_handler_jump_out(void) {
     close_fd(s2_jump_file);
 }
 
+/* Pointer signatures. An unaltered one gives the pointer back. An altered one
+ * has to be refused, by a trap or by another pointer, but only on a processor
+ * that declares them. So the harness judges that part, see s2_fixture.py. */
+struct s2_signature { uint64_t declared, pointer, with_signature, altered, result, traps; };
+static volatile unsigned s2_signature_step, s2_signature_traps;
+static unsigned char s2_signed_object;
+
+static uint64_t s2_auxiliary(uint64_t type) {
+    const uintptr_t *p = s2_initial + 1 + s2_initial[0] + 1;  /* after argc, argv and its end */
+    while (*p) ++p;  /* environment */
+    for (++p; p[0]; p += 2)
+        if (p[0] == type) return p[1];
+    return 0;
+}
+
+static void s2_signature_trap(int sig, siginfo_t *info, void *vp) {
+    struct ucontext *ctx = (struct ucontext *)vp;
+    (void)sig;
+    (void)info;
+    s2_signature_traps |= 1U << s2_signature_step;
+    ctx->uc_mcontext.pc += 4;  /* only ever one of the two instructions below */
+}
+
+static uint64_t s2_pacia(uint64_t value, uint64_t modifier) {
+    register uint64_t x0 __asm__("x0") = value;
+    register uint64_t x1 __asm__("x1") = modifier;
+    __asm__ volatile (".inst 0xdac10020" : "+r"(x0) : "r"(x1) : "memory");  /* pacia x0, x1 */
+    return x0;
+}
+
+static uint64_t s2_autia(uint64_t value, uint64_t modifier) {
+    register uint64_t x0 __asm__("x0") = value;
+    register uint64_t x1 __asm__("x1") = modifier;
+    __asm__ volatile (".inst 0xdac11020" : "+r"(x0) : "r"(x1) : "memory");  /* autia x0, x1 */
+    return x0;
+}
+
+static void check_s2_altered_signature(void) {
+    enum { at_hwcap = 16, hwcap_paca = 30 };
+    /* Bit 54 belongs to the signature with 48-bit and with 52-bit addresses. */
+    const uint64_t modifier = UINT64_C(0x123456789), bit = UINT64_C(1) << 54;
+    struct s2_signature r;
+    clear_mask();
+    install_b3_action(SIGILL, (uintptr_t)s2_signature_trap, SA_SIGINFO, 0);
+    r.declared = (s2_auxiliary(at_hwcap) >> hwcap_paca) & 1;
+    r.pointer = (uintptr_t)&s2_signed_object;
+    r.with_signature = s2_pacia(r.pointer, modifier);
+    s2_signature_step = 1;
+    REC(rt_sigaction, 820, s2_autia(r.with_signature ^ (d13_negative ? bit : 0), modifier) == r.pointer);
+    s2_signature_step = 2;
+    r.altered = r.with_signature ^ (d13_negative ? 0 : bit);
+    r.result = s2_autia(r.altered, modifier);
+    r.traps = s2_signature_traps;
+    long fd = SYS(openat, AT_FDCWD, "s2-signature", O_WRONLY | O_CREAT | O_EXCL, 0600, 0, 0);
+    if (fd < 0 || SYS(write, fd, &r, sizeof(r), 0, 0, 0) != (long)sizeof(r)) finish(163);
+    close_fd(fd);
+}
+
 static void s2_named_case(const char *arg) {
     if (b6_has_prefix(arg, "neg-")) { d13_negative = 1; arg += 4; }
     if (same_string(arg, "s2-openat2-flags")) check_s2_openat2_flags();
@@ -387,6 +445,7 @@ static void s2_named_case(const char *arg) {
     else if (same_string(arg, "s2-elf-file-map")) check_s2_elf_map(0);
     else if (same_string(arg, "s2-elf-container-map")) check_s2_elf_map(4);
     else if (same_string(arg, "s2-handler-jump-out")) check_s2_handler_jump_out();
+    else if (same_string(arg, "s2-altered-signature")) check_s2_altered_signature();
     else return;
     finish(EXIT_STATUS);
 }
