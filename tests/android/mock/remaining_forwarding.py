@@ -161,7 +161,11 @@ def unqualified(abi, type_name):
     while dtype["kind"] in ("const", "volatile", "restrict"):
         underlying = dtype["base_type"]
         base = abi["types"][underlying]
-        if underlying in seen or base["size"] != dtype["size"]:
+        # Opaque public handles (incomplete pointees) do not have a size;
+        # the source describes their qualified forms with size 0. Only
+        # their enclosing pointer needs an exact 64-bit size.
+        width = base.get("size", 0) if base["kind"] == "incomplete" else base["size"]
+        if underlying in seen or width != dtype["size"]:
             raise ValueError(f"Invalid qualified ABI type: {type_name}")
         seen.add(underlying)
         dtype = base

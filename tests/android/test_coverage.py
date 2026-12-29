@@ -1229,8 +1229,12 @@ class CoveragePolicy(unittest.TestCase):
                "q":{"kind":"const","size":64,"base_type":"p"},
                "wrong":{"kind":"const","size":32,"base_type":"p"},
                "f":{"kind":"function","size":0},
-               "pf":{"kind":"pointer","size":64,"pointee_type":"f"}}
+               "pf":{"kind":"pointer","size":64,"pointee_type":"f"},
+               "incomplete":{"kind":"incomplete"},
+               "qualified-incomplete":{"kind":"const","size":0,"base_type":"incomplete"},
+               "opaque-p":{"kind":"pointer","size":64,"pointee_type":"qualified-incomplete"}}
         verify_type({"types":types},"q","void*")
+        verify_type({"types":types},"opaque-p","void*")
         for t in ("a","wrong","pf"):
             with self.assertRaises(ValueError):
                 verify_type({"types":types},t,"void*")
