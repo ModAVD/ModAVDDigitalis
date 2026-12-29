@@ -324,14 +324,15 @@ owned pages: change RW to RX, call, change RX back to RW, alter the constant,
 perform ordinary instruction-cache maintenance, restore RX and call again;
 and repeatedly call the unchanged return while updating the adjacent private
 data page, checking the exact result sum, wrong-value count and last data
-word. The modified-code case calls once before and once after the rewrite;
-it does not prove that a retranslated region had already been installed before
-the rewrite (`smc/rewrite-after-installed-translation` remains pending).
+word. The original modified-code case called once before and once after the
+rewrite; it did not itself establish a previously installed translation.
+The later warmed rewrite case established that ordinary feature in completed
+CI 52455682675. Its existing observations remain valid for
+`smc/rewrite-after-installed-translation`, but do not distinguish standalone
+cache-maintenance behavior; `smc/ic-ivau-isb` remains explicitly pending.
 No RWX, arbitrary mappings, concurrent executable-page modification,
 internal protected address probes, or product defect reproduction are
-included. Repeated neighbor calls don't by themselves prove the heavy tier,
-nor isolate cache-maintenance effects from mprotect, so those stronger
-features stay pending.
+included. Repeated neighbor calls don't by themselves prove the heavy tier.
 
 The raw thread cases use only Linux clone, per-worker independent stacks
 and actual clear-child-tid waits — no pthread_join dependency. Both real
@@ -516,7 +517,7 @@ This next set adds eight warmed ordered SB/MP/LB/IRIW variants (DMB and LDAR/STL
 
 The scored branch-free memory access sequences have separate ELF begin/end-of-memory-operations symbols. Each raw worker actually executes its own selected kernel 32,768 times on ordinary private scratch words, reporting the real warm-call count, full return sum and final words. The same function pointer and same immutable instruction bytes are invoked for scoring on the shared owned probe words. Only after every worker's warmup finishes does the guest publish its marker and wait for a host score-release byte. In two-gear, the hosted harness must read a fresh regular profiling map from its own Popen process, proving that a single installed heavy region covers *every* instruction in each required memory-operation span (including DMB, LDAR/STLR); IRIW and MP require both writer and reader kernels. Process identity, layout and exact kernel requirements are revalidated in the comparator and aggregate. Only then is scoring released. Native ARM, lite and interpret warm the same kernels and use the same release handshake, but never claim installed-heavy evidence. Missing any required span fails, and the negative control removes one line from a copy of each actual two-gear receipt to verify this. The earlier SVC-region requirements and all existing observations remain intact.
 
-Non-SB ordered cases score 128 rounds; ordered SB now scores 16,384 and plain SB 2,048. All original 512 ordered SB records remain and the compact additional-round declaration expands into the same three exact per-round records through round 16,384; comparison, summary and future baseline snapshots check every expanded record. The earlier finite-sample distributions below refer to the earlier 512-round gate; new sensitivity remains to be measured in hosted CI. A fixed small alternating pre-access delay in the SB workers varies relative starts before each kernel, equally across modes; it is bounded independently of observed outcomes. Score records preserve all raw read pairs, high halves for single-word returns, writer returns where applicable, final words, actual worker identities/readiness/termination and the warmup receipts. Full raw values and every round's finite distribution are gated. No equality of legitimate outcome frequencies is required. The exact CI coverage artifact labels each mode with zero observed (0,0) in the plain SB control as low finite-sample sensitivity. It remains a sample, not a proof of barriers, architecture correctness or statistical equivalence. No product implementation, source-layout assumption or protected-address behavior is modified or investigated.
+Non-SB ordered cases score 128 rounds; ordered SB now scores 16,384 and plain SB 2,048. All original 512 ordered SB records remain and the compact additional-round declaration expands into the same three exact per-round records through round 16,384; comparison, summary and future baseline snapshots check every expanded record. The earlier finite-sample distributions below refer to the earlier 512-round gate. The completed larger gate in CI 52455682675 measured zero forbidden outcomes in each ordered variant and 15/0/4/62 relaxed (0,0) outcomes in ARM/interpret-only/lite/two-gear respectively (2,048 rounds each); the interpret-only relaxed sample still has low finite-sample sensitivity. A fixed small alternating pre-access delay in the SB workers varies relative starts before each kernel, equally across modes; it is bounded independently of observed outcomes. Score records preserve all raw read pairs, high halves for single-word returns, writer returns where applicable, final words, actual worker identities/readiness/termination and the warmup receipts. Full raw values and every round's finite distribution are gated. No equality of legitimate outcome frequencies is required. The exact CI coverage artifact labels each mode with zero observed (0,0) in the plain SB control as low finite-sample sensitivity. It remains a sample, not a proof of barriers, architecture correctness or statistical equivalence. No product implementation, source-layout assumption or protected-address behavior is modified or investigated.
 
 ### Ordinary owned process and signal cases
 
@@ -659,15 +660,16 @@ value. All previous 66 exact known errors stay unchanged.
 ## Batch 6 remainder (stacked on the first Batch 6 PR)
 
 This second piece adds 46 ordinary named probes and 883 explicit exact or
-independently resolved observations per mode. It is scheduled, not measured,
-until the hosted comparison and summary pass. 105 previously named pending
-subitems/features now have concrete criteria. Another 36 previously unsplit
-pending syscall parents gain 44 independently checked, named ordinary
+independently resolved observations per mode. The comparison and summary
+completed in CI 52455682675, including all six initially omitted cases.
+Before the coverage-only correction, each translated mode measured 115,816
+correct returned values plus 29 exact established known errors, with zero
+unexpected or missing values (115,845 scheduled observations, plus 159
+named-case exits for the combined batch). Another 36 previously unsplit
+pending syscall parents gained 44 independently checked, named ordinary
 subitems; their other forms and errors remain pending. No parent is
-pretended complete simply by making one successful call. The scheduled
-pending list is 572 names after both parts, if their independent tests pass;
-the full Batch 6 planned scope is about 191 concrete covered subitems and
-features, not a claim that the remaining catalog is empty.
+pretended complete simply by making one successful call, and a measured
+known error is not counted as correct. The catalog is not complete.
 
 - The ordinary self-owned return function is warmed with 65,536 real calls
   returning 17. A fresh own-work-directory marker identifies its exact
@@ -679,7 +681,9 @@ features, not a claim that the remaining catalog is empty.
   maintenance is used; after the gate the return must change to 29, and all
   128 subsequent calls, sum, errors and unmap results are checked. The
   comparator and aggregate require the actual receipt; the aggregate
-  rejects a copy with the installed proof removed. Reviewed BASE
+  rejects a copy with the installed proof removed. The completed run
+  52455682675 verified this warmed rewrite feature, not the independent
+  effect of cache maintenance, which remains pending. Reviewed BASE
   requirements cannot be removed.
 - Owned futex WAIT interruption and correctly paired PI wait/requeue use
   a single worker, real sleeping state, exact waiter result, signal/owner
@@ -721,11 +725,12 @@ features, not a claim that the remaining catalog is empty.
   Advisory return/data tests do not claim a particular physical memory
   reclamation, hugepage allocation or kernel performance characteristic.
 
-All of these use an owned temporary working directory/process, no product
-or patch changes, and no new known-error allowances. Actual outcomes,
-including any ordinary mismatches or fixture failures, remain for hosted
-CI. This stacked draft is not to receive full CI or merge before the first
-Batch 6 PR is itself accepted and merged; only quick checks run now.
+All of these use an owned temporary working directory/process and no product
+or patch changes. The first Batch 6 PR was merged before the full run
+52455682675; this measured the remaining ordinary cases and retains exact
+known-error records separately from correct values. The third-review
+coverage correction changes only what is claimed by the coverage catalog,
+not any observation, expected value or existing gate.
 
 
 ### NEXT-b7: extended ordered SB, pre-call queue receipt, ordinary self-exec
@@ -742,8 +747,10 @@ historical distributions remain in the earlier reports. The first full run (5244
 measured all three translation modes and the ARM native reference. Both
 ordered variants had zero (0,0) outcomes in 16,384 rounds on each side.
 The 2,048-round relaxed control yielded 99 (native), 0 (interpret-only),
-2 (lite-translate-or-interpret) and 125 (two-gear). Thus the relaxed control
-demonstrated sensitivity on native, lite and two-gear in this run, not on
+2 (lite-translate-or-interpret) and 125 (two-gear) in that first run.
+Completed CI 52455682675 again found zero forbidden outcomes in each ordered
+variant and 15/0/4/62 in the relaxed control. Thus the relaxed control
+demonstrated sensitivity on native, lite and two-gear in these runs, not on
 interpret-only. A finite sample with zero relaxed outcomes does not prove
 that a particular outcome is impossible.
 
@@ -783,8 +790,13 @@ test-only Linux launcher or 255 for the Android product, and exactly one
 initial own-process observation. Missing, changed, additional, or newly
 successful results fail the gate; native values must remain correct.
 Android records these three as measured known-wrong, not value-correct,
-with both independent native and actual raw receipts. A distinct executable
-as a display name remains explicitly untested.
+with both independent native and actual raw receipts. Linux also recorded
+all three independently in each translated mode in completed CI 52455682675.
+The separate Linux named-case results are measured known-wrong; the generic
+subitem table does not yet consume those receipts and still shows its
+`syscall/execve/argv0-*` entries as not run. That bookkeeping change requires
+a separate update to the table logic and is deferred; none is claimed
+correct. A distinct executable as a display name remains explicitly untested.
 
 The same run measured the ordinary self-signal reset query retaining the
 old test handler, and the owned symlink stat returning the observed run-time
@@ -792,8 +804,11 @@ access timestamp in place of its preset time. The exact classes preserve
 raw receipts and compare against an independent ELF symbol or independently
 observed case start/end plus preset stat. Any other class or a newly
 correct value fails. Six ordinary memory/file cases had never run in a
-matrix shard (84 missing values); categorize them in existing syscalls or
-threads shards and verify the spec/matrix category sets in quick CI. Their
-first translated measurements remain pending. No new product behavior or
-full-coverage success is inferred from this revision.
+matrix shard (84 missing values); they were assigned to existing syscalls
+or threads shards and the spec/matrix category sets are checked in quick
+CI. Their first translated measurements and the completed CI 52455682675
+were all correct, with no unexpected or missing values in the combined
+program suite. The warmed rewrite observation supports its named rewrite
+feature, but standalone cache-maintenance coverage remains pending. No
+full-catalog success is inferred from this revision.
 

@@ -4,6 +4,7 @@ process/vfork
 real/coremark
 real/zlib
 smc/concurrent-patch-execute
+smc/ic-ivau-isb
 smc/munmap-remap
 syscall/accept
 syscall/accept4
