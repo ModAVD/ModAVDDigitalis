@@ -518,10 +518,10 @@ This measures previously pending named JNI operations and ordinary
 EGL/GLES/Vulkan dynamic procedures. The original C9 base was
 ModAVD/ModAVDDigitalis#72 (main ccad2d0f), then complete-source main
 8e8d19db (#64, including #75/#77/#78), now main 8db2eb6e (#70).
-The 3,907 candidates that already matched are registered here: 11,291
-checked and 6,410 pending named items (17,701 total). The two corrected
-ANGLE functions stay pending until a run has measured the fix; the
-declaration is not receipt evidence.
+All 3,909 C9 candidates now matched in corrected-head hosted run
+52518990922, head 414d8a18. The two remaining measured ANGLE keys are
+registered by #93 rather than this C10 change. The registration is based
+on actual exact receipts, not on the declaration or code change alone.
 
 The first complete four-group hosted measurement was run 52510545478,
 head b9faf858: all groups compiled; 3,907 of 3,909 candidates matched
@@ -530,7 +530,7 @@ Vulkan 231/231), zero actual null/unsupported lookups and all 16 actual
 negative controls failed as intended. Only the two pixel-local-storage
 ANGLE functions had value differences, both at the trailing usage
 argument. The two ordinary GLbitfield forwarding signatures are now
-corrected. The new head must repeat all 3,909 exact raw comparisons
+corrected. Corrected head 414d8a18 repeated all 3,909 exact raw comparisons
 for the registrations to pass; unsupported/missing or mismatching
 receipts cannot make the retest pass. Detailed measured evidence and
 static catalogue comparison are in mock/PENDING-ABI.md.
@@ -597,11 +597,11 @@ static catalogue comparison are in mock/PENDING-ABI.md.
   internal SHA256SUMS receipt.
 
 The first complete candidate run observed all 3,909 keys / 7,818
-vectors. Exactly 3,907 keys matched and two did not. The corrected
-source does not constitute a result: the strict independent C9 summary
-now requires all 3,909 exact matches, and the subsequent registration
-must use verify_raw against fresh hosted receipts. Refer to
-mock/PENDING-ABI.md and the named catalogues for the still-pending forms.
+vectors; exactly 3,907 matched and two did not. Corrected C9 head
+414d8a18 subsequently measured all 3,909 equal on run 52518990922.
+The last two ANGLE keys are registered by #93, not C10; the strict
+independent C9 summary and verify_raw still require fresh exact hosted
+receipts. Refer to mock/PENDING-ABI.md for still-pending forms.
 
 
 ### C9 pre-measurement review: independent argument slots
@@ -680,3 +680,135 @@ Negative controls cannot have an entry. `d12_known.py` lists the receipts.
 中文：D12 的用例都放在原有作业里，还没登记为已测，但值不对就会让所在作业失败。
 `d12-known-wrong.json` 登记已知错，格式和 C10 的一样，一开始是空的，只按 CI 实测
 登记：现象变了、没了、修好了或没跑完，都算失败。登记过的仍留在待测名单。
+
+### C10: first ordinary typed graphics measurement
+
+The per-key classification is `mock/c10-inventory.tsv`: all 664 pending
+at the C9 starting head (518 Vulkan dynamic procedures, 127 Vulkan
+forwarding entries, 11 EGL procedures, and four direct entries each
+in GLESv2 and GLESv3). Each row identifies the actual direct registry
+entry, dynamic lookup category and generated/handwritten or Digitalis
+extra wrapper. There are 61 non-Android-platform/ABI rows (58 explicit
+platform extensions and three Vulkan SC procedures). Three additional
+rows have no safe supported invocation: two direct glGetVkProcAddrNV
+entries select DoBadTrampoline, and the public AMD debug-callback
+signature does not match the ordinary callback fixture. All remain
+pending (or explicitly not tested, if #93 is already merged). The two
+C9 ANGLE keys measured equal in the prior corrected-head CI; #93 owns
+their ledger registration. This C10 change adds no registrations.
+
+This first C10 cohort plans **598 still-pending keys** and **2,726
+ordinary value vectors**, including separate direct and proc routes:
+
+| Compile / receipt group | Keys | Planned vectors |
+| --- | ---: | ---: |
+| vkflat | 215 | 894 |
+| vxearly | 162 | 824 |
+| vxlate | 161 | 786 |
+| vkspecial | 46 | 194 |
+| glpair2 | 7 | 14 |
+| glpair3 | 7 | 14 |
+| Total | 598 | 2726 |
+
+Twenty distinct original case groups keep their GTest/receipt names.
+Six compilation groups share common test-only sources across those
+groups (matrix max-parallel four); the two GLES local driver fakes
+remain in different binaries. There are 215 flat/by-value structure
+and bounded top-level array candidates, 323 nested-field and allocator
+candidates, 17 separately typed callbacks, and 43 specialized descriptor,
+geometry, ordinary local lifecycle, opaque mock-result, Android
+base-structure or callback candidates. The local opaque result sizes are
+mock contracts, not actual GPU capture-data sizes. There is no actual
+driver, device, graphics service, external native resource or CUDA launch.
+
+The exact public Vulkan registry and normal typed arguments determine
+the value oracle; the Vulkan SC-only commands and types are not in the
+Android fixtures. Android's public native-buffer declarations supply
+the two gralloc types. The fixed two-element fragment combiner array
+is passed and compared as an array, not a scalar. The extra Vulkan
+table is compiled in a separate test-only translation unit. Its actual
+row supplies the normal named extra wrapper; the ordinary primary
+direct fixtures select the actual registry wrapper and call a local fake
+target, not the shipping ProxyLibraryBuilder installation path. The
+existing proxy-library builder tests cover installation separately.
+
+Five more receipts, 16 vectors, belong to entries of this table and are
+kept apart from their normal values, under the name `<entry>#<what>`
+(`mock/c10_vk_unknown.cc` and `mock/c10_vk_ahb.cc`, group vkspecial):
+
+- `#unknown-node`: a pNext chain with a structure type that no registry
+  defines between two known ones. Vulkan lets newer extensions add such
+  nodes, so the host has to see all three in the same order. For the
+  unknown one only the type, the address and the successor are compared.
+  `vkCreateBuffer` has a root the product rebuilds,
+  `vkCmdBindDescriptorBuffersEXT` one that it forwards as it is.
+- `#android-chain`: `VkImportAndroidHardwareBufferInfoANDROID` or
+  `VkExternalFormatANDROID`, alone and next to known nodes, with the
+  default allocator, on the direct `vkAllocateMemory`, `vkCreateImage` and
+  `vkCreateSamplerYcbcrConversion`. These entries then hand the guest's own
+  chain to the host, so the address of every node is compared as well. The
+  buffer is an opaque token, never a real AHardwareBuffer. These three
+  entries need both receipts before they count as tested.
+
+Nine genuine changed-input controls cover ordinary field and array
+values, a shorter recognized public chain, allocator and debug callback
+argument changes, an ordinary nested semaphore value, swapping two
+ordinary blob callback registrations, a chain without its unknown node
+and another imported buffer. Every candidate requires exact
+raw values and terminal GTest exit status. Missing/unexecuted/null
+lookup is not a value mismatch or a pass. Natural process termination
+retains the independent exit signal and complete prefix vectors; each
+test has its own process, stdout and exit receipt. Per-key isolation
+preserves results even if another candidate cannot complete. Actual
+controls require a changed host receipt rather than a guest-only
+memory difference.
+
+The reviewed ordinary known-wrong policy is
+`mock/c10-known-wrong.json`; it starts with no entries. A later exact
+measurement may be reviewed into the policy using the candidate key,
+reason, actual CI evidence link and complete differing-word/length
+receipt (or a naturally observed fault termination with its signal
+and completed-vector prefix). Differing values are never masked. An
+address is different in every process, so a differing one is written as
+the first word with the same address: `expected[4]`, or `actual[9]` if it
+is not expected at all. A failed check that the receipt does not show
+makes the case an error, whether or not the rest matches.
+An exact known-wrong match is reported separately, remains pending
+and does not count as a successful value. New errors, changed
+phenomena, repaired values, invalid receipts or missing execution
+fail the gate. The summary rechecks raw values, process exits and
+the policy digest independently; negative controls cannot be waived
+by this policy. The job page of the summary lists every case that is not
+equal: its signal and the number of vectors before it, or the words that
+differ. The complete receipts are in the job log and the artifacts.
+
+The independently reduced Android17 Vulkan-Headers registry metadata
+is pinned to ee4343a1f27d9faca189b9ac2c064254e23ba2e2. The typed oracle
+reads named members rather than padding, checks guest outputs and
+owned-storage guards, and uses 0/1/3 elements only where public optional
+count or query semantics allow zero. The flat and nested metadata name
+20 roots with selected non-null recognized public pNext nodes, including
+ordinary features/properties, format/queue/surface queries and graphics
+creation structures. Chains are checked for order, expected typed fields
+and termination; where only one selected extension exists, the ordinary
+cases are null/single. All other roots remain null-only. Malformed
+chains, invalid pointers and actual device resources are not exercised.
+This is not exhaustive coverage of all permitted extension combinations
+or all opaque-output contracts.
+The 149 typed allocator candidates exercise both non-null callbacks
+and the ordinary default allocator. The separate create/destroy
+allocator fixtures include null as well as two real callback uses.
+GL debug registers twice and checks the ordinary null unregister
+arguments and pointer results. Vulkan debug callbacks check actual
+registration, delivery values and normal destroy handle/allocator
+arguments; synthetic host lifetime is not evidence that the product
+cannot invoke a destroyed callback.
+
+No new C10 key is counted as tested before hosted value evidence
+and review, regardless of planned coverage. All new C10 builds and
+measurements run only in hosted CI after the owner-approved full-CI
+gate. Fast checks exercise actual source generation and manifest
+validation in CI; the local machine does not compile, run tests or
+generate/execute fixtures. No component sources or shipping artifacts
+are changed.
+

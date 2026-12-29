@@ -1928,6 +1928,284 @@ class CoveragePolicy(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, error):
                 validate_cpp_sources({"bad.cc": text})
 
+    def test_c10_exact_catalogue_and_all_hosted_prepare_paths(self):
+        # The scripts job executes every generator on its actual read-only
+        # product inputs before the separately approved compile jobs.
+        import hashlib
+        import shutil
+        import subprocess
+        sys.path.insert(0,str(Path(__file__).parent/"mock"))
+        from c10_prepare import (GROUPS, C9_ANGLE, case_specs,
+                                 negative_specs, validate_catalog,
+                                 check_catalog_partition, excluded_graphics)
+        from c10_receipts import read_plan, parse, negative_ok
+        from c9_receipts import validate_cpp_sources
+        from coverage import names
+
+        catalog=validate_catalog()
+        here=Path(__file__).resolve().parent
+        root=here.parents[1]/"src"
+        proxy=Path("binary_translation/android_api/digitalis_extra_proxy")
+        api=Path("native_bridge_support/android_api")
+        pending=names((here/"not-yet-tested.txt").read_text(),"pending")
+        checked=names((here/"checked.txt").read_text(),"checked")
+        # Check both merge orders without changing any actual ledger.
+        # The same ordinary C10 candidates remain pending; #93 alone
+        # records the two already measured ANGLE entries.
+        platform = {k for k, v in catalog.items() if v[1] == "platform-specific"}
+        self.assertEqual(len(platform), 58)
+        prior_pending = pending | platform | C9_ANGLE
+        prior_checked = checked - C9_ANGLE
+        check_catalog_partition(catalog, prior_pending, prior_checked, excluded_graphics(""))
+        relocated = excluded_graphics("\n".join(f"{k}\t1\t-\tOther public platform" for k in sorted(platform)))
+        self.assertEqual(relocated, platform)
+        check_catalog_partition(catalog, prior_pending-platform-C9_ANGLE,
+                                prior_checked|C9_ANGLE, relocated)
+        with self.assertRaisesRegex(ValueError, "multiple coverage lists"):
+            check_catalog_partition(catalog, prior_pending, prior_checked, relocated)
+        with self.assertRaisesRegex(ValueError, "candidate or unrelated"):
+            candidate = next(k for k, v in catalog.items() if v[2].startswith("candidate-"))
+            check_catalog_partition(catalog, prior_pending-{candidate},
+                                    prior_checked, {candidate})
+        self.assertRaises(ValueError, excluded_graphics,
+                          "proc:vulkan:vkFake*\t2\t0123456789abcdef\tNot an exact row")
+        self.assertEqual(len(GROUPS),6)
+        candidates=set()
+        scenarios=set()
+        inputs=[proxy/"Android.bp",proxy/"digitalis_extra_libegl_trampolines.cc",
+                proxy/"digitalis_extra_libvulkan_trampolines.cc"]
+        inputs += [api/"libvulkan/proxy"/n for n in
+                   ("vulkan_trampolines.cc","trampolines_arm64_to_x86_64-inl.h",
+                    "custom_trampolines_arm64_to_x86_64.json")]
+        inputs += [api/"libEGL/proxy"/n for n in ("egl_trampolines.cc","opengl_trampolines-inl.h")]
+        inputs += [api/lib/"proxy/trampolines_arm64_to_x86_64-inl.h" for lib in ("libGLESv2","libGLESv3")]
+        inputs += [api/"libGLESv2/proxy/gles2_trampolines.cc",api/"libGLESv3/proxy/gles3_trampolines.cc"]
+        for group in GROUPS:
+            with self.subTest(group=group), tempfile.TemporaryDirectory() as temp:
+                top=Path(temp)/"aosp"; libs=top/"frameworks/libs"
+                for relative in inputs:
+                    target=libs/relative;target.parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copy2(root/relative,target)
+                bp=libs/proxy/"Android.bp";old=bp.read_text()
+                manifest=Path(temp)/"manifest.json"
+                proc=subprocess.run([sys.executable,"-I","-B",str(here/"mock/c10_prepare.py"),
+                    str(top),str(manifest),group],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+                self.assertEqual(proc.returncode,0,proc.stdout)
+                plan=read_plan(manifest,group)
+                self.assertEqual(plan["cases"],case_specs(group))
+                self.assertEqual(plan["negative"],negative_specs(group))
+                self.assertTrue(plan["cases"])
+                self.assertFalse(candidates & set(plan["cases"]))
+                candidates.update(k for k in plan["cases"] if "#" not in k)
+                scenarios.update(k for k in plan["cases"] if "#" in k)
+                files={n:libs/proxy/n for n in plan["fixture_sha256"]}
+                self.assertTrue(all(p.is_file() for p in files.values()))
+                if group in ("vkflat","vxearly","vxlate","vkspecial"):
+                    primary=files["digitalis_ci_c10_vulkan_bridge.cc"].read_text()
+                    self.assertNotIn("kDigitalisLibVulkanOverrides",primary)
+                    self.assertEqual(primary.count("GuestAddr Direct("),1)
+                    if group!="vkflat":
+                        extra=files["digitalis_ci_c10_vulkan_extra.cc"].read_text()
+                        self.assertIn("C10FindVulkanExtra(",extra)
+                        self.assertNotIn("REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES(",extra)
+                for name,p in files.items():
+                    self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(),plan["fixture_sha256"][name])
+                self.assertEqual(validate_cpp_sources({n:p.read_text() for n,p in files.items()}),len(files))
+                marker='    name: "libberberis_digitalis_extra_proxy_arm64_unit_tests",'
+                before,tail=old.split(marker)
+                newpre,newtail=bp.read_text().split(marker)
+                self.assertEqual(before,newpre)
+                self.assertEqual(tail.partition("\n}\n")[2],newtail.partition("\n}\n")[2])
+                for name in files:
+                    if name.endswith(".cc"):self.assertIn('"'+name+'"',newtail)
+                for relative in inputs:
+                    if relative!=proxy/"Android.bp":
+                        self.assertEqual((libs/relative).read_bytes(),(root/relative).read_bytes())
+        self.assertEqual(len(candidates),598)
+        self.assertEqual(sum(spec["vectors"] for group in GROUPS for key,spec in case_specs(group).items()
+                             if "#" not in key),2726)
+        self.assertEqual(len(scenarios),5)
+        self.assertTrue({k.partition("#")[0] for k in scenarios} <= candidates)
+        self.assertTrue(candidates <= pending)
+        self.assertFalse(candidates & checked)
+        self.assertEqual(candidates,{k for k,v in catalog.items() if v[2].startswith("candidate-")})
+
+        # A parser-only unit control models receipt framing. It does NOT
+        # count as the real changed-input controls in the full hosted jobs.
+        key="negative:c10_fixture_parser"
+        spec={"test":"DISABLED_DigitalisC10fake.Control","vectors":2}
+        entry=[1,1,0,123,1,1,2,1,1,0]
+        def receipt(vector,host,after):
+            e=entry+[len(host)]+host+after
+            return str(vector), ",".join(format(v,"x") for v in [len(e),*e])+","
+        def raw(host_change,guest_change):
+            lines=[]
+            for v in range(2):
+                _,e=receipt(v,[1,7,9],[10])
+                _,a=receipt(v,[1,7,8 if host_change else 9],[11 if guest_change else 10])
+                lines.append(f"C10\t{key}\t{v}\t{e}\t{a}")
+                lines.append("fixture.h:1: Failure")
+            return "\n".join(lines)+"\n[  FAILED  ] "+spec["test"]+" (1 ms)\n"
+        self.assertTrue(negative_ok(parse(raw(True,False),key,spec,1),spec))
+        self.assertFalse(negative_ok(parse(raw(False,True),key,spec,1),spec))
+        with self.assertRaises(ValueError):parse(raw(True,True),key,spec,0)
+
+    def test_c10_exact_known_wrong_and_independent_signal_receipts(self):
+        # Parser-only synthetic receipts: never launch a faulting process.
+        # These in-memory policy examples are not product observations and
+        # are never written to the real, independently reviewed policy.
+        import signal
+        from unittest import mock
+        sys.path.insert(0,str(Path(__file__).parent/"mock"))
+        import c10_receipts as c10
+
+        keys=("proc:vulkan:ordinary_fixture_value",
+              "proc:vulkan:ordinary_fixture_termination",
+              "proc:vulkan:ordinary_fixture_equal")
+        specs={k:{"test":"DISABLED_DigitalisC10fake.C"+str(i),"vectors":2}
+               for i,k in enumerate(keys)}
+        prefix=[1,1,0,123,1,1,2,1,1,0]
+        def raw(key,value=9,complete=True,entered=True):
+            spec=specs[key]
+            e=prefix+[3,1,7,9,10]
+            a=prefix+[3,1,7,value,10]
+            if not entered:a[4]=0
+            def words(v):return ",".join(format(w,"x") for w in [len(v),*v])+","
+            lines=["[ RUN      ] "+spec["test"]]
+            for i in range(2 if complete else 1):
+                lines.append(f"C10\t{key}\t{i}\t{words(e)}\t{words(a)}")
+                if e!=a:lines.append("fixture.h:1: Failure")
+            if complete:
+                lines.append(("[       OK ] " if e==a else "[  FAILED  ] ")+spec["test"]+" (1 ms)")
+            return "\n".join(lines)+"\n"
+
+        value,termination,equal=keys
+        mismatch=c10.parse(raw(value,8),value,specs[value],1)
+        ended=c10.parse(raw(termination,complete=False),termination,specs[termination],-signal.SIGABRT)
+        self.assertEqual(ended["status"],"signal")
+        self.assertEqual(ended["signal"],"SIGABRT")
+        self.assertEqual(len(ended["actual"]),1)
+        self.assertFalse(c10.negative_ok(ended,specs[termination]))
+        self.assertEqual(c10.classify(mismatch,specs[value],{})["verdict"],"mismatch")
+        self.assertEqual(c10.classify(ended,specs[termination],{})["verdict"],"signal")
+        with self.assertRaises(ValueError):
+            c10.parse("no named test ran",termination,specs[termination],-signal.SIGABRT)
+        # A check that failed beside the compared values is not covered by them.
+        with self.assertRaisesRegex(ValueError,"3 failed checks, but 2"):
+            c10.parse(raw(value,8)+"other.cc:2: Failure\n",value,specs[value],1)
+
+        # Addresses move with every process. The same failure must keep the
+        # same receipt, and a pointer to another object must change it.
+        def moved(base,wrong):
+            e=prefix+[3,1,base+16,base+32,10]
+            a=prefix+[3,1,base+16,wrong,10]
+            return c10.failure_receipt({"status":"mismatch","expected":[[len(e),*e]],
+                                        "actual":[[len(a),*a]]},{"vectors":1})
+        first,second=0x55d000000000,0x7f1200000000
+        self.assertEqual(moved(first,first+16),moved(second,second+16))
+        self.assertEqual(moved(first,first+16)["vectors"][0]["differences"],[[14,"expected[14]","expected[13]"]])
+        self.assertEqual(moved(first,first+64)["vectors"][0]["differences"],[[14,"expected[14]","actual[14]"]])
+        self.assertEqual(moved(first,0)["vectors"][0]["differences"],[[14,"expected[14]",0]])
+        for good in (moved(first,first+16),moved(first,first+64),moved(first,0)):
+            self.assertTrue(c10.valid_failure_receipt(good,{"vectors":1}))
+        for e,a in (("expected[15]",0),("actual[14]",0),(first,0),("expected[14]","actual[15]"),("expected[14]","any")):
+            bad=moved(first,0)
+            bad["vectors"][0]["differences"]=[[14,e,a]]
+            self.assertFalse(c10.valid_failure_receipt(bad,{"vectors":1}))
+
+        # These two examples are deliberately synthetic, including the
+        # example run URL used only to exercise the strict format parser.
+        def entry(row,key):
+            return {"receipt":c10.failure_receipt(row,specs[key]),
+                    "reason":"synthetic policy unit fixture",
+                    "evidence":"https://github.com/ModAVD/ModAVDDigitalis/actions/runs/1/job/2"}
+        examples={value:entry(mismatch,value),termination:entry(ended,termination)}
+        def policy_text(entries):
+            return json.dumps({"schema":1,"entries":entries})
+        policy=c10.read_policy(policy_text(examples),specs)
+        self.assertEqual(c10.classify(mismatch,specs[value],policy)["verdict"],"known-wrong")
+        self.assertEqual(c10.classify(ended,specs[termination],policy)["verdict"],"known-wrong")
+        self.assertEqual(c10.classify(c10.parse(raw(value,7),value,specs[value],1),
+                                      specs[value],policy)["verdict"],"known-wrong-changed")
+        self.assertEqual(c10.classify(c10.parse(raw(value),value,specs[value],0),
+                                      specs[value],policy)["verdict"],"known-wrong-changed")
+        self.assertEqual(c10.classify(c10.parse(raw(value,8,entered=False),value,specs[value],1),
+                                      specs[value],policy)["status"],"not-executed")
+        self.assertEqual(c10.classify(c10.parse(raw(termination,complete=False),termination,
+                                                specs[termination],-signal.SIGTERM),
+                                      specs[termination],policy)["verdict"],"known-wrong-changed")
+        with self.assertRaises(ValueError):
+            c10.read_policy(policy_text({"proc:vulkan:*":examples[value]}),specs)
+        malformed=json.loads(policy_text(examples))
+        malformed["entries"][value]["receipt"]["vectors"][0]["differences"][0][2]="wildcard"
+        with self.assertRaises(ValueError):
+            c10.read_policy(json.dumps(malformed),specs)
+        with self.assertRaises(ValueError):
+            c10.read_policy('{"schema":1,"schema":1,"entries":{}}',specs)
+        with self.assertRaises(ValueError):
+            c10.read_policy(policy_text({value:{**examples[value],"reason":""}}),specs)
+
+        # Independently exercise the actual run/summary code with a fake
+        # subprocess result provider. No executable or signal is invoked.
+        replies={specs[value]["test"]:(1,raw(value,8)),
+                 specs[termination]["test"]:(-signal.SIGABRT,raw(termination,complete=False)),
+                 specs[equal]["test"]:(0,raw(equal))}
+        def fake_process(argv,**kwargs):
+            name=argv[-1].removeprefix("--gtest_filter=")
+            code,stdout=replies[name]
+            return c10.sp.CompletedProcess(argv,code,stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            manifest=root/"input.json"
+            inventory=root/"inventory.txt"
+            out=root/"android-c10-results-fixture"
+            manifest.write_text(json.dumps({"cases":specs,"negative":{},
+                                             "fixture_sha256":{"fixture.cc":"0"*64}}))
+            inventory.write_text("\n".join(keys)+"\n")
+            with (mock.patch.object(c10,"GROUPS",("fixture",)),
+                  mock.patch.object(c10,"case_specs",return_value=specs),
+                  mock.patch.object(c10,"negative_specs",return_value={}),
+                  mock.patch.object(c10,"load_policy",return_value=(policy,"fixture-policy")),
+                  mock.patch.object(c10.sp,"run",side_effect=fake_process) as process):
+                self.assertFalse(c10.run(root,manifest,out,"fixture",inventory))
+                self.assertEqual(process.call_count,3)
+                for spec in specs.values():
+                    self.assertTrue((out/(spec["test"]+".txt")).is_file())
+                    self.assertTrue((out/(spec["test"]+".exit.json")).is_file())
+                results={r["entry"]:r for r in json.loads((out/"results.json").read_text())}
+                self.assertEqual(results[value]["verdict"],"known-wrong")
+                self.assertEqual(results[termination]["verdict"],"known-wrong")
+                self.assertEqual(results[equal]["verdict"],"observed")
+                brief=root/"brief.md"
+                self.assertFalse(c10.summary(root,inventory,brief))
+                self.assertIn(f"- `{termination}`: SIGABRT after 1 of 2 vectors",brief.read_text())
+                self.assertIn(f"- `{value}`: vector 0: words [14]",brief.read_text())
+                self.assertNotIn("What fails",brief.read_text())
+                # A changed independently measured value is red, even if
+                # all other named cases still match their exact policy.
+                replies[specs[value]["test"]]=(0,raw(value))
+                self.assertTrue(c10.run(root,manifest,out,"fixture",inventory))
+                self.assertTrue(c10.summary(root,inventory,brief))
+                self.assertIn(f"- {value}: known-wrong-changed",brief.read_text())
+                self.assertEqual(process.call_count,6)
+                results={r["entry"]:r for r in json.loads((out/"results.json").read_text())}
+                self.assertEqual(results[value]["verdict"],"known-wrong-changed")
+                self.assertEqual(results[termination]["verdict"],"known-wrong")
+                self.assertEqual(results[equal]["verdict"],"observed")
+                replies[specs[value]["test"]]=(1,raw(value,8))
+                self.assertFalse(c10.run(root,manifest,out,"fixture",inventory))
+                exit_path=out/(specs[termination]["test"]+".exit.json")
+                exit_path.write_text(json.dumps({"completed":True,"returncode":-signal.SIGTERM}))
+                self.assertTrue(c10.summary(root,inventory))
+
+        # The real policy is read-only and must always validate against
+        # the current ordinary candidate specs, whether empty or populated
+        # by a later review of actual CI receipts.
+        actual_policy,digest=c10.load_policy()
+        self.assertRegex(digest,r"^[0-9a-f]{64}$")
+        self.assertIsInstance(actual_policy,dict)
+
+
     def test_c9_all_prepare_paths_write_exact_fixtures(self):
         import hashlib
         import shutil

@@ -144,8 +144,9 @@ Candidate count 3,909. In the first complete hosted run 52510545478
 (head b9faf858), all groups compiled and all 3,909 keys produced both
 vectors. 3,907 matched, two had exact value differences, and none was
 unsupported. All 16 actual negative controls passed their failure tests.
-The 3,907 that matched are registered; the two corrected ANGLE functions
-remain pending until a run has measured the fix. The 527 excluded dynamic names remain
+All 3,909 now have actual equal-value receipts from corrected C9 head 414d8a18,
+run 52518990922. #93 registers the two previously pending ANGLE keys; C10 does not duplicate that ledger change.
+The 527 excluded dynamic names remain
 outside the C9 ordinary scope.
 
 
@@ -282,10 +283,42 @@ ordinary measured batch. No other mismatching signature was found or
 changed. This is a static declaration comparison, not device callback,
 structure or graphics-operation verification.
 
-The corrected-head C9 summary must reparse all independent actual raw
-receipts and require all 3,909 to be observed and equal, retaining the
-16 real negative controls. An unsupported or unexecuted candidate
-cannot satisfy this gate. No candidate is registered from the old head
-alone; after the full retest the registration uses verify_raw and the
-normal monotonic Android coverage gate. The 527 excluded forms stay
-pending, as do the other main pending entries outside this batch.
+Corrected C9 head 414d8a18684bffdfcdf066e418bc37e60966e7f7, run
+52518990922 (job 162501629679), independently measured all 3,909 keys
+and 7,818 vectors equal, retaining all 16 real negative controls. The
+two remaining ANGLE keys are registered by #93 from that exact receipt,
+not from the old source change; this C10 change does not register them again. Memoryless usage: 0x12347, 0x81234569;
+texture usage: 0x12349, 0x8123456b. Fresh CI still reparses the independent
+raw receipts with verify_raw and the monotonic Android coverage gate.
+The 527 excluded forms and other pending entries are not registered.
+
+## C10 remaining graphics ABI classification
+
+See `c10-inventory.tsv` for each of the 664 original names, the exact
+product route (direct registered wrapper or procedure-address lookup),
+shape and first-measurement/pending reason. Registry evidence for 58
+non-Android platform entries is the platform attribute and extension
+name in Android17 vk.xml at ee4343a1; vkGetFaultData,
+vkGetCommandPoolMemoryConsumption and vkCmdRefreshObjectsKHR are
+Vulkan SC. The two direct glGetVkProcAddrNV rows select DoBadTrampoline,
+and the AMD callback's distinct public signature remains pending without
+attempting an incompatible callback invocation.
+
+The 598 new ordinary candidates (215 flat, 323 nested, 17 separately
+typed callbacks and 43 specialized calls, 2,726 planned vectors) remain
+pending until independently measured and reviewed. Six compiled groups
+retain the original disjoint case names. Selected recognized public
+pNext chains and ordinary null/non-null allocators are included, and five
+further receipts cover an unknown node in a chain and the Android
+hardware-buffer chains of the three direct create/allocate entries.
+Malformed chains, remaining uncovered extension combinations and real
+platform resources are not included. No declaration-only or mock setup result is registered
+as runtime evidence. The exact ordinary failure policy starts empty in
+`c10-known-wrong.json`; a subsequently reviewed actual value mismatch
+or natural process termination may match it exactly, but remains pending.
+Unknown or changed results, repaired values and invalid receipts fail. The two C9 ANGLE entries were observed in actual
+corrected-head run 52518990922; #93 owns the ledger change. The C10
+inventory remains valid whether #93 has already relocated its 58 exact
+platform rows into not-tested.tsv or the original pending ledger still
+holds them. Full scope and limitations are in ../README.md.
+
