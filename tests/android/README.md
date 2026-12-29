@@ -342,8 +342,8 @@ same product changes. The test job derives a private host-only sibling of
 the pinned packaging build entry point, checking the exact target block and
 build invocations before selecting the existing ARM64 host test target. The
 distribution job no longer generates Android test-only sources and keeps its
-original shipping bundle, host tests, Linux runner, and unchanged
-`SHA256SUMS` comparison. The Android forwarding runner compares the two
+original shipping bundle, host tests, Linux runner, and component
+file check. The Android forwarding runner compares the two
 source-pin receipts and verifies the host fixture archive's hashes before
 executing either independent fixture. The new compile job is a required
 dependency of both forwarding and all-checks. The exact accepted run passed
@@ -503,8 +503,9 @@ unchanged. No local compilation or testing is performed.
 ## Batch 9 first ordinary value measurement (C9)
 
 This is the first measurement of previously pending named JNI operations
-and ordinary EGL/GLES/Vulkan dynamic procedures. The baseline is the
-maintainer-merged ModAVD/ModAVDDigitalis#72 (main ccad2d0f). The
+and ordinary EGL/GLES/Vulkan dynamic procedures. The original C9 base
+was ModAVD/ModAVDDigitalis#72 (main ccad2d0f), now merged with the
+complete-source main 8e8d19db (#64, including #75/#77/#78). The
 existing checked/pending ledger (7,380 / 10,316 / 17,696 required) and
 all earlier test paths remain unchanged in this first measurement.
 Candidates, unsupported lookups, incomplete results, and ordinary value
@@ -557,6 +558,19 @@ differences are separate; no candidate is represented as already passed.
   does not erase the others. All new jobs are covered by all-checks.
   Build times will be reported from CI; subdivide again if a group
   exceeds the 25-minute compile target. No Windows-local build or test.
+
+* Product source provenance: the repository paths are
+  `src/binary_translation/` and `src/native_bridge_support/`.
+  The composite build action runs `scripts/component.py apply` before
+  C9 generation, installing these checkout trees into the pinned AOSP
+  build directories; both generators read those installed sources.
+  The scripts quick check verifies the JNI declaration and ordinary
+  graphics registrations directly against the checked-out source trees,
+  and checks that the install precedes C9 fixture generation. The
+  separate binary receipt hashes and existing independent value
+  checks are retained. The repository component file list is
+  `component-files.txt`; the generated binary archive retains its
+  internal SHA256SUMS receipt.
 
 The first candidate run covers 3,909 keys / 7,818 intended vectors, but
 only exact independently verified hosted results can change the ledger

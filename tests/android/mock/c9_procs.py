@@ -263,6 +263,8 @@ def emit(group,rows,ids,controls):
 
 
 def prepare(top,out,group):
+    # CI has already installed both checkout source trees at these AOSP
+    # build locations (component.py apply); read the installed product files.
     bt=top/"frameworks/libs/binary_translation"
     api=top/"frameworks/libs/native_bridge_support/android_api"
     extra=verify_registry_sources(api,bt)

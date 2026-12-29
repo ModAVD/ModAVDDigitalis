@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-改补丁或换上游版本后，用这里的工具比较转译速度，核对单精度融合乘加的结果。编译、打包和发版都不用这个目录。
+改源码或换上游版本后，用这里的工具比较转译速度，核对单精度融合乘加的结果。编译、打包和发版都不用这个目录。
 
 | 文件 | 作用 |
 |---|---|
@@ -16,7 +16,7 @@
 
 ## 编译安卓测试程序
 
-测试程序用 AOSP 源码树里的 Bionic 和 zlib，所以先编一遍组件。下面的步骤按 `upstream.json` 获取源码，和 [CI](../.github/actions/build-component/action.yml) 一样用 `scripts/component.py apply` 核对源码版本，分别给转译器和 `native_bridge_support` 打补丁。先装好 `binutils`、`e2fsprogs`、`erofs-utils` 和 `jq`。要下载数 GB，路径不能有空格。
+测试程序用 AOSP 源码树里的 Bionic 和 zlib，所以先编一遍组件。下面的步骤按 `upstream.json` 获取源码，和 [CI](../.github/actions/build-component/action.yml) 一样用 `scripts/component.py apply` 核对两个项目的上游版本，再用 `src/` 里的完整目录替换它们。先装好 `binutils`、`e2fsprogs`、`erofs-utils` 和 `jq`。要下载数 GB，路径不能有空格。
 
 ```sh
 set -eu
@@ -92,7 +92,7 @@ QEMU_AARCH64=qemu-aarch64-static ADB=adb \
 
 ## 在 Linux 上比较两份上游代码
 
-`build.sh` 借 [Droiduin](https://github.com/allenguarnes/droiduin/tree/0c0841ffd1cdd9133c1eb4e3ae12023be3491f6b/bridge) 编两份 glibc 版转译器：基准是上游 [PR 20](https://github.com/DigitalisX64/platform_frameworks_libs_binary_translation/pull/20) 之前的提交，候选是 `upstream.json` 里的提交。两份都不打 `patches/` 里的补丁，要测我们的组件用上面的安卓测试。
+`build.sh` 借 [Droiduin](https://github.com/allenguarnes/droiduin/tree/0c0841ffd1cdd9133c1eb4e3ae12023be3491f6b/bridge) 编两份 glibc 版转译器：基准是上游 [PR 20](https://github.com/DigitalisX64/platform_frameworks_libs_binary_translation/pull/20) 之前的提交，候选是 `upstream.json` 里的提交。两份都直接用上游，不用 `src/` 里的改动，要测我们的组件用上面的安卓测试。
 
 需要 Git、curl、GNU Make、patch、Python 3、Clang、llvm-ar、Zig、静态的 libc++ 和 libc++abi。验证时用的是 Clang 23.1.7 和 Zig 0.13.0。`LIBCXX` 指向含有 `include/c++/v1`、`lib/libc++.a` 和 `lib/libc++abi.a` 的目录，路径不能有空格。
 

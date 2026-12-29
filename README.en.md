@@ -2,7 +2,7 @@
 
 [简体中文](README.md)
 
-The [Digitalis](https://github.com/DigitalisX64) ARM64 translator as used by ModAVD. It runs arm64-only apps on x86_64 Android 17. This repository holds the build, our patches and the pinned upstream versions. It does not copy the upstream sources.
+The [Digitalis](https://github.com/DigitalisX64) ARM64 translator as used by ModAVD. It runs arm64-only apps on x86_64 Android 17. This repository contains the two modified source trees, the build tools and their upstream revisions.
 
 The ModAVD package for Windows includes this component, and Google Play instances of the new engine use it by default.
 
@@ -11,24 +11,23 @@ The ModAVD package for Windows includes this component, and Google Play instance
 | File | Purpose |
 |---|---|
 | `upstream.json` | The pinned commits of the upstream packaging tools and translator |
-| [`patches/`](patches/README.md) | Patches for the translator and `native_bridge_support`, numbered separately in each directory. The index describes each patch |
-| `SHA256SUMS` | The hash of every file under `system/` in the component. A build must match them |
+| `src/binary_translation/`, `src/native_bridge_support/` | Complete modified source trees; [pre-migration changes](docs/changes.md) |
+| `component-files.txt` | The files the component must have under `system/`. A build with a missing or extra file fails |
 | `VERSION`, `changelog.d/` | The component version and release notes |
 | [`bench/`](bench/README.en.md) | Tools that measure translation speed and check floating-point results. Not part of the component |
 
-## Changing a patch or the upstream version
+## Changing the source or updating upstream
 
-1. Change `patches/` or `upstream.json` and open a PR. When you add or remove a patch, update [`patches/README.md`](patches/README.md) too.
-2. The quick checks start on their own. Building the component and running all the tests waits until an organization member approves `full-ci` on the run page, once for every push. The checks then build the new component, run the tests and fail when comparing the result with `SHA256SUMS`. The `modavd-digitalis-unpinned` artifact already holds the component, so it can be tried on a device right away.
-3. Take the new list from the same run's `built-SHA256SUMS` artifact, replace the one in the repository and push again. The build must now match the new list. This run and the device test can go on at the same time: if the `SHA256SUMS` in the ZIP that was tried is the same as the new list in the repository, it is the same component. The ZIPs themselves may differ, because they contain the build date.
+Edit the appropriate tree under `src/` directly. There are no patch numbers to maintain.
 
-When several PRs change `patches/` or `upstream.json`, the one merged later has to repeat this:
+To update the translator, fetch both revisions in its upstream checkout and export their difference with `git diff --binary --full-index <old> <new> > upstream.diff`. From this repository's root, import the new upstream objects and apply that difference:
 
-1. Bring in the latest main. If `SHA256SUMS` conflicts, take main's copy as it is for now.
-2. If the numbers of your new patches clash with main, give yours the next numbers and update `patches/README.md`.
-3. Push, take `built-SHA256SUMS` from the new run, replace the file and push again. Two lists cannot be combined by hand.
+```sh
+git fetch <upstream-checkout> <new>
+git apply --3way --directory=src/binary_translation upstream.diff
+```
 
-Please send general fixes upstream as well. Once upstream has a fix, it is removed here.
+Resolve conflicts, review the result and update the translator pin in `upstream.json`. For native bridge support use its directory and update `NATIVE_BRIDGE_PIN` to match the packaging tools' Android 17 pin. Open a PR; a maintainer must approve the full CI for each new head. CI generates the hash of every file into the component's own `SHA256SUMS`; they are not committed. When a change must not alter the binaries, compare `built-SHA256SUMS` from the runs before and after it. They must be the same.
 
 ## Releasing
 
@@ -44,7 +43,7 @@ To use a component you built yourself:
 2. Choose Digitalis under "ARM64 translator" in the instance settings, or run `modavd set <index> --next-translator digitalis`. On automatic, the manager only uses the version from the package and otherwise falls back to Google's translator.
 3. Cold boot. If the instance already has an older version, the first cold boot still uses it and the second one switches to the new version.
 
-In the ZIP's `MANIFEST.txt`, `modavd-version` comes from the repository's `VERSION` file and `modavd-patch-count` counts the patches at packaging time. Compare `SHA256SUMS` to tell builds of the same version apart.
+In the ZIP's `MANIFEST.txt`, `modavd-version` comes from the repository's `VERSION` file. Compare `SHA256SUMS` to tell builds of the same version apart.
 
 ## Troubleshooting logs
 
@@ -62,7 +61,7 @@ Report problems in [ModAVD's Issues](https://github.com/ModAVD/ModAVD/issues). [
 
 ## License
 
-The build files and patches are under the [Apache License 2.0](LICENSE), `bench/` is under [AGPL-3.0-or-later](bench/LICENSE). See [NOTICE](NOTICE) for where the component comes from.
+The source trees retain their upstream license notices. The build files are under the [Apache License 2.0](LICENSE), `bench/` is under [AGPL-3.0-or-later](bench/LICENSE). See [NOTICE](NOTICE) for where the component comes from.
 
 ### ARM64 instruction comparisons
 

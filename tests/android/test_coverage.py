@@ -404,11 +404,10 @@ class CoveragePolicy(unittest.TestCase):
         self.assertIn("cmp artifacts/component-sources.json artifacts/sources.json", forward)
         self.assertIn("sha256sum --quiet -c SHA256SUMS", forward)
         self.assertIn("if: always() && steps.verified.outcome == 'success'", forward)
-        for step in ("Build", "Run the host tests", "Bundle", "Keep the built hash list",
-                     "Pack", "Compare with the pinned hashes"):
+        for step in ("Build", "Run the host tests", "Bundle", "Keep the built hash list", "Pack"):
             section = action.split(f"    - name: {step}\n", 1)[1].split("\n    - name:", 1)[0]
             self.assertIn("if: inputs.android-mocks-only != 'true'", section)
-        self.assertIn("scripts/component.py compare", action)
+        self.assertIn("scripts/component.py pack", action)
         self.assertIn("host_only_build.py", action)
         self.assertIn('.["android-forwarding-build"].result == "success"', workflow)
 
@@ -1169,11 +1168,26 @@ class CoveragePolicy(unittest.TestCase):
 
     def test_c9_candidate_inventory_and_actual_receipt_policy(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
-        from c9_jni import cases as jni_cases, generated
+        from c9_jni import cases as jni_cases, generated, verify_source
         from c9_procs import (catalog, cases as proc_cases, GROUPS, group_rows, fnsig,
                              width_control_candidate, control_rows, negative_specs, register_options,
-                             bounded_rules, boolean_return, BOUNDED)
+                             bounded_rules, boolean_return, BOUNDED, verify_registry_sources)
         from c9_receipts import parse, negative_ok
+        from dynamic_forwarding import verify_sources
+
+        # The source repository now holds the actual two complete trees.
+        # Check the ordinary declarations/registrations against this checkout
+        # on the scripts job, without waiting for a full AOSP compile.
+        root = Path(__file__).resolve().parents[2]
+        bt = root / "src/binary_translation"
+        api = root / "src/native_bridge_support/android_api"
+        verify_source(bt)
+        verify_registry_sources(api, bt)
+        verify_sources(api, bt)
+        action = (root / ".github/actions/build-component/action.yml").read_text()
+        install = action.index('scripts/component.py apply "$DIGITALIS_WORK/aosp"')
+        for script in ("c9_jni.py", "c9_procs.py"):
+            self.assertLess(install, action.index("tests/android/mock/" + script))
         jni = jni_cases()
         self.assertEqual(len(jni), 234)
         self.assertEqual(sum(k.startswith("jnienv:") for k in jni), 229)

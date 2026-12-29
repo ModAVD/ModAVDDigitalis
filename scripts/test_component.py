@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -17,20 +18,17 @@ spec.loader.exec_module(component)
 
 
 class RepositoryTest(unittest.TestCase):
-    def test_pins_patches_and_hash_list(self):
+    def test_pins_source_roots_and_file_list(self):
         component.read_upstream()
-        patch_names = component.patches()
-        self.assertEqual(len(patch_names), len(list((ROOT / "patches").rglob("*.patch"))))
-        self.assertIn("native_bridge_support/0001-vulkan-submit-borrow.patch", patch_names)
-        self.assertIn("native_bridge_support/0002-vulkan-barrier-borrow.patch", patch_names)
-        self.assertIn("native_bridge_support/0003-vulkan-descriptor-borrow.patch", patch_names)
-        rows = component.read_sums((ROOT / "SHA256SUMS").read_bytes())
+        for project in ("binary_translation", "native_bridge_support"):
+            self.assertTrue((ROOT / "src" / project / "Android.bp").is_file())
+        rows = component.read_files(ROOT / "component-files.txt")
         self.assertEqual(len(rows), 74)
         self.assertIn("system/lib64/libberberis_arm64.so", rows)
         self.assertIn("system/bin/berberis_program_runner_binfmt_misc_arm64", rows)
 
 
-class PatchRoutingTest(unittest.TestCase):
+class SourceInstallTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -49,10 +47,12 @@ class PatchRoutingTest(unittest.TestCase):
                         "projects": {"frameworks/libs/binary_translation": upstream["translator"],
                                      component.NATIVE_BRIDGE_SUPPORT: component.NATIVE_BRIDGE_PIN.copy()}}
         self.write_sources()
-        self.add_patch("0001-root.patch", "original", "translator")
-        self.add_patch("native_bridge_support/0001-external.patch", "original", "external-1")
-        self.add_patch("native_bridge_support/0002-external.patch", "external-1", "external-2")
-        self.add_patch("native_bridge_support/0003-external.patch", "external-2", "external-3")
+        for target in (self.translator, self.support):
+            source = self.root / "src" / target.name
+            source.mkdir(parents=True)
+            file = source / "replacement"
+            file.write_bytes(target.name.encode())
+            file.chmod(0o755)
         patch = mock.patch.object(component, "ROOT", self.root)
         patch.start()
         self.addCleanup(patch.stop)
@@ -60,37 +60,45 @@ class PatchRoutingTest(unittest.TestCase):
     def write_sources(self):
         (self.top / ".digitalis-sources.json").write_text(json.dumps(self.sources))
 
-    def add_patch(self, name, old, new):
-        file = self.root / "patches" / name
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(f"--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-{old}\n+{new}\n")
+    def test_replaces_both_complete_trees(self):
+        component.install_sources(self.top)
+        for target in (self.translator, self.support):
+            self.assertEqual(list(p.name for p in target.iterdir()), ["replacement"])
+            self.assertEqual((target / "replacement").read_bytes(), target.name.encode())
 
-    def test_separate_numbering_and_exact_root_routing(self):
-        self.assertEqual(component.patches(), ["0001-root.patch",
-            "native_bridge_support/0001-external.patch",
-            "native_bridge_support/0002-external.patch",
-            "native_bridge_support/0003-external.patch"])
-        component.apply_patches(self.top)
-        self.assertEqual((self.translator / "example.txt").read_text(), "translator\n")
-        self.assertEqual((self.support / "example.txt").read_text(), "external-3\n")
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits")
+    def test_preserves_executable_and_plain_modes(self):
+        source = self.root / "src" / self.support.name
+        (source / "plain").write_bytes(b"test")
+        (source / "plain").chmod(0o644)
+        component.install_sources(self.top)
+        self.assertEqual((self.support / "replacement").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.support / "plain").stat().st_mode & 0o777, 0o644)
 
-    def test_wrong_pin_rejected_before_any_patch(self):
-        self.sources["projects"][component.NATIVE_BRIDGE_SUPPORT]["commit"] = "0" * 40
-        self.write_sources()
-        with self.assertRaisesRegex(ValueError, "Source pin mismatch"):
-            component.apply_patches(self.top)
+    def test_wrong_pin_rejected_before_install(self):
+        for project in (component.TRANSLATOR, component.NATIVE_BRIDGE_SUPPORT):
+            with self.subTest(project=project):
+                self.sources["projects"][project]["commit"] = "0" * 40
+                self.write_sources()
+                with self.assertRaisesRegex(ValueError, "Source pin mismatch"):
+                    component.install_sources(self.top)
+                self.assertEqual((self.translator / "example.txt").read_text(), "original\n")
+                self.assertEqual((self.support / "example.txt").read_text(), "original\n")
+                pin = (component.read_upstream()["translator"] if project == component.TRANSLATOR
+                       else component.NATIVE_BRIDGE_PIN)
+                self.sources["projects"][project] = pin.copy()
+
+    def test_rejects_symlink_before_install(self):
+        real = self.support.with_name("elsewhere")
+        self.support.rename(real)
+        try:
+            self.support.symlink_to(real, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"cannot create directory symlink: {exc}")
+        with self.assertRaisesRegex(ValueError, "Unexpected source or destination"):
+            component.install_sources(self.top)
+        self.assertEqual((real / "example.txt").read_text(), "original\n")
         self.assertEqual((self.translator / "example.txt").read_text(), "original\n")
-        self.assertEqual((self.support / "example.txt").read_text(), "original\n")
-
-    def test_rejects_noncontiguous_and_unknown_patch_group(self):
-        path = self.root / "patches/native_bridge_support/0002-external.patch"
-        path.rename(path.with_name("0004-external.patch"))
-        with self.assertRaisesRegex(ValueError, "expected 0002"):
-            component.patches()
-        path.with_name("0004-external.patch").rename(path)
-        self.add_patch("other/0001-extra.patch", "original", "unexpected")
-        with self.assertRaisesRegex(ValueError, "outside a supported source group"):
-            component.patches()
 
 
 class BundleTest(unittest.TestCase):
@@ -118,18 +126,10 @@ class BundleTest(unittest.TestCase):
         self.assertEqual((self.dir / "1.zip").read_bytes(), (self.dir / "2.zip").read_bytes())
         with zipfile.ZipFile(self.dir / "1.zip") as archive:
             manifest = archive.read("MANIFEST.txt").decode("ascii").splitlines()
-            self.assertEqual(manifest, ["x", f"modavd-version:         {version}",
-                                        f"modavd-patch-count:     {len(component.patches())}"])
+            self.assertEqual(manifest, ["x", f"modavd-version:         {version}"])
             self.assertEqual((self.bundle / "MANIFEST.txt").read_bytes(), b"x")
             self.assertEqual(archive.read("SHA256SUMS"), self.sums)
             self.assertEqual(sorted(archive.namelist()), sorted([*names, *component.EXTRA, "NOTICE", "SHA256SUMS"]))
-
-    def test_rejects_a_build_that_differs_from_the_pins(self):
-        component.compare(self.bundle, self.sums)
-        with self.assertRaisesRegex(ValueError, "a.so"):
-            component.compare(self.bundle, self.sums.replace(b"  system/lib64/a.so", b"  system/lib64/b.so"))
-        with self.assertRaisesRegex(ValueError, "file order"):
-            component.compare(self.bundle, b"".join(reversed(self.sums.splitlines(keepends=True))))
 
     def test_repack_replaces_the_old_version_and_count(self):
         old = b"branch: android17\r\nmodavd-version: 0.1.2\r\nmodavd-patch-count: 9\r\n"
@@ -137,33 +137,25 @@ class BundleTest(unittest.TestCase):
         component.pack(self.bundle, component.check_bundle(self.bundle), self.dir / "new.zip", "1.2.3")
         with zipfile.ZipFile(self.dir / "new.zip") as archive:
             lines = archive.read("MANIFEST.txt").decode("ascii").splitlines()
-            self.assertEqual(lines, ["branch: android17", "modavd-version:         1.2.3",
-                                     f"modavd-patch-count:     {len(component.patches())}"])
+            self.assertEqual(lines, ["branch: android17", "modavd-version:         1.2.3"])
 
-    def test_packs_a_build_that_differs_from_the_pins_under_another_name(self):
-        root, out, output = self.dir / "root", self.dir / "out", self.dir / "output"
+    def test_packs_any_complete_build(self):
+        root, out = self.dir / "root", self.dir / "out"
         root.mkdir()
         (root / "VERSION").write_text("1.2.3\n", encoding="ascii")
         (root / "NOTICE").write_bytes(b"x")
-        bundle = str(self.bundle)
-        for pinned, name, flag in ((self.sums, "modavd-digitalis-1.2.3.zip", "true"),
-                                   (b"0" * 64 + self.sums[64:], "modavd-digitalis-1.2.3-unpinned.zip", "false")):
-            (root / "SHA256SUMS").write_bytes(pinned)
-            output.write_bytes(b"")
-            with self.subTest(flag=flag), mock.patch.object(component, "ROOT", root), redirect_stdout(io.StringIO()):
-                with mock.patch.object(sys, "argv", ["component.py", "pack", bundle, str(out), "--output", str(output)]):
+        names = ["system/bin/runner", "system/lib64/a.so"]
+        argv = ["component.py", "pack", str(self.bundle), str(out)]
+        with mock.patch.object(component, "ROOT", root), mock.patch.object(sys, "argv", argv):
+            for missing in (names[:1], [*names, "system/lib64/b.so"]):
+                (root / "component-files.txt").write_bytes("".join(n + "\n" for n in missing).encode())
+                with self.subTest(files=missing), self.assertRaisesRegex(SystemExit, "component-files.txt"):
                     component.main()
-                self.assertTrue((out / name).is_file())
-                with zipfile.ZipFile(out / name) as archive:
-                    self.assertIn(b"modavd-version:         1.2.3\n", archive.read("MANIFEST.txt"))
-                self.assertEqual(output.read_bytes(), f"pinned={flag}\n".encode())
-                with mock.patch.object(sys, "argv", ["component.py", "compare", bundle]):
-                    if flag == "true":
-                        component.main()
-                    else:
-                        with self.assertRaisesRegex(SystemExit, "differs from the pinned"):
-                            component.main()
-        self.assertEqual(*(path.read_bytes() for path in out.iterdir()))
+                self.assertFalse(out.exists())
+            (root / "component-files.txt").write_bytes("".join(n + "\n" for n in names).encode())
+            with redirect_stdout(io.StringIO()):
+                component.main()
+        self.assertEqual([p.name for p in out.iterdir()], ["modavd-digitalis-1.2.3.zip"])
 
     def test_rejects_changed_and_unlisted_files(self):
         (self.bundle / "system/lib64/a.so").write_bytes(b"changed")

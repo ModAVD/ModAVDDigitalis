@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-ModAVD 用的 [Digitalis](https://github.com/DigitalisX64) ARM64 转译层：让只有 arm64 版本的应用在 x86_64 的 Android 17 上运行。这里放构建流程、我们的补丁和钉住的上游版本，不复制上游源码。
+ModAVD 用的 [Digitalis](https://github.com/DigitalisX64) ARM64 转译层：让只有 arm64 版本的应用在 x86_64 的 Android 17 上运行。这里保存改过的两个完整源码树、构建流程及上游版本。
 
 ModAVD 的 Windows 整包自带这个组件，新引擎的 Google Play 实例默认用它。
 
@@ -11,24 +11,23 @@ ModAVD 的 Windows 整包自带这个组件，新引擎的 Google Play 实例默
 | 文件 | 作用 |
 |---|---|
 | `upstream.json` | 钉住的上游打包工具和转译器提交 |
-| [`patches/`](patches/README.md) | 转译器和 `native_bridge_support` 的补丁，按目录分别编号，具体作用见补丁清单 |
-| `SHA256SUMS` | 组件 `system/` 目录下每个文件的哈希，构建结果必须和它一致 |
+| `src/binary_translation/`、`src/native_bridge_support/` | 改过的完整源码树；迁移前的改动见[历史清单](docs/changes.md) |
+| `component-files.txt` | 组件 `system/` 目录下该有的文件，构建结果多一个、少一个都不行 |
 | `VERSION`、`changelog.d/` | 组件版本和更新说明 |
 | [`bench/`](bench/README.md) | 测转译速度、核对浮点结果的工具，不进组件 |
 
-## 改补丁或换上游版本
+## 改源码和更新上游
 
-1. 改 `patches/` 或 `upstream.json`，开 PR。增删补丁时一起改 [`patches/README.md`](patches/README.md)。
-2. 快检查自动跑；编组件和整套测试要等组织成员在运行页批准 `full-ci`，每推一次批一次。批准后，检查会编出新的组件、跑完测试，在和 `SHA256SUMS` 对比那一步失败。这时附件 `modavd-digitalis-unpinned` 里已经有组件，可以先拿去上机测试。
-3. 从同一次运行的 `built-SHA256SUMS` 附件取新清单，替换仓库里的那份，再推一次。构建结果要和新清单一致。测试和这一轮可以同时进行：测过的压缩包里的 `SHA256SUMS` 和仓库里的新清单相同，就是同一个组件。压缩包本身的哈希可能不同，因为里面写着编译日期。
+直接改 `src/` 里对应项目的文件，不再写补丁或排编号。
 
-几个 PR 都改了 `patches/` 或 `upstream.json` 时，后合的那个要重做一遍：
+更新转译器时，在上游检出里取齐新旧提交，用 `git diff --binary --full-index <旧提交> <新提交> > upstream.diff` 导出差异。回到本仓库根目录，取到上游对象，再套差异：
 
-1. 并入最新的 main，`SHA256SUMS` 冲突时先整份用 main 的。
-2. 新加的补丁和 main 撞号，就改成下一个编号，并更新 `patches/README.md`。
-3. 推一次，从新的运行里取 `built-SHA256SUMS`，替换后再推。两份清单不能手工拼。
+```sh
+git fetch <上游检出> <新提交>
+git apply --3way --directory=src/binary_translation upstream.diff
+```
 
-通用的修复请同时提给上游，上游收了就从这里删掉。
+解冲突，核对结果，更新 `upstream.json` 的转译器提交。更新 native bridge support 时换成它的目录，并把 `NATIVE_BRIDGE_PIN` 对齐打包工具的 Android 17 钉子。开 PR，每个新头的整套 CI 都要维护者批准。每个文件的哈希由 CI 生成，写在组件自带的 `SHA256SUMS` 里，不提交到仓库。只搬源码、不该改变成品时，拿改动前后两次运行的 `built-SHA256SUMS` 比一比，应当一样。
 
 ## 发版
 
@@ -44,7 +43,7 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 2. 在实例设置的「ARM64 转译层」里选 Digitalis，或运行 `modavd set <编号> --next-translator digitalis`。留在自动时，管理器只用随包的版本，对不上就改用 Google 的转译层。
 3. 冷启动。实例里已有旧版时，第一次冷启动沿用旧版，再冷启动一次换成新的。
 
-压缩包里 `MANIFEST.txt` 的 `modavd-version` 是仓库 `VERSION` 里的版本号，`modavd-patch-count` 是打包时的补丁数。同版本的不同构建用 `SHA256SUMS` 区分。
+压缩包里 `MANIFEST.txt` 的 `modavd-version` 是仓库 `VERSION` 里的版本号。同版本的不同构建用 `SHA256SUMS` 区分。
 
 ## 排障日志
 
@@ -62,7 +61,7 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 
 ## 许可
 
-构建文件和补丁按 [Apache License 2.0](LICENSE) 发布，`bench/` 按 [AGPL-3.0-or-later](bench/LICENSE) 发布。组件的来源见 [NOTICE](NOTICE)。
+源码树保留各自的上游许可声明。构建文件按 [Apache License 2.0](LICENSE) 发布，`bench/` 按 [AGPL-3.0-or-later](bench/LICENSE) 发布。组件的来源见 [NOTICE](NOTICE)。
 
 ### ARM64 指令对照
 

@@ -82,7 +82,7 @@ def extra_tables(bt):
 def inventory(root):
     result = names((HERE / "device-scenarios.txt").read_text(), "device scenarios")
     libs = {line.split("libberberis_proxy_", 1)[1][:-3] for line in
-            (REPO / "SHA256SUMS").read_text().splitlines() if "lib64/libberberis_proxy_" in line}
+            (REPO / "component-files.txt").read_text().splitlines() if "lib64/libberberis_proxy_" in line}
     if not libs:
         raise ValueError("No proxy libraries in the component")
     bt = root.parent.parent / "binary_translation"

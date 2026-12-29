@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Generate ordinary fake JVM tables for the real JNI trampolines, CI only.
-The catalogue must agree with the patched source AND compile-time public
+The catalogue must agree with the installed repository source AND compile-time public
 JNI signatures and slot offsets. All objects belong to the fixture."""
 import argparse
 import json
@@ -267,10 +267,12 @@ def generated():
 
 
 def prepare(top,out):
+    # CI installs the checkout's src/binary_translation via component.py apply
+    # before generation; this is its AOSP build location, not the fetched base.
     bt=top/"frameworks/libs/binary_translation"
     verify_source(bt)
     dst=bt/"android_api/digitalis_extra_proxy"
-    # Compile exact upstream product source and original generated JNI
+    # Compile the installed repository product source and original generated JNI
     # registration headers in a host-only test module. The local runtime
     # implements only ordinary fake method metadata and JNI host table.
     # Host glibc's public guest_loader header lacks the Android enum in the
