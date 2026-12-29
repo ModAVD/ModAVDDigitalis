@@ -638,8 +638,11 @@ zero (native the independently resolved owned ELF symbol, then 4983872)
 and size was zero (native 65536). These two measured differences have
 exact entries; the pointer expects only the independent ELF symbol and
 allows only actual zero, not other addresses. The direct alias flags
-query is a new strictly checked raw field (expected zero); a new actual
-result must precede any additional registry entry. Separate input/output
+query is a new strictly checked raw field (expected zero); the maintainer
+has explicitly authorized a provisional exact actual value of 2 based on
+the ordinary source behavior (source-derived, pending confirmation by this
+run; not an observed no-signal alias result). Any value other than the
+stated 2, including an unexpected pass of 0, remains a failing gate. Separate input/output
 in the nested test allows it to exercise the actual enabled stack. Its
 old raw stack, order, signal and mask criteria remain; the observed
 ordinary inner saved mask 512 -> 0 is separately registered. The earlier
