@@ -279,7 +279,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
     steps:
@@ -374,7 +374,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
     steps:
@@ -438,7 +438,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
         mode: [interpret-only, lite-translate-or-interpret, two-gear]
@@ -990,7 +990,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         mode: [interpret-only, lite-translate-or-interpret, two-gear]
         category: [syscalls, signals, threads-process-memory-order]
