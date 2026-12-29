@@ -17,7 +17,7 @@ addha 8 0 0
 addhn 128 128 128
 addhn2 128 128 128
 addp 128 128 128
-addpt 4 4 4
+addpt 4 0 0
 adds 128 128 128
 addv 128 128 128
 adr 128 128 128
@@ -40,7 +40,7 @@ autiaz 1 1 1
 autib 1 1 1
 autib1716 1 1 1
 autibsp 1 1 1
-autibsppc 1 1 1
+autibsppc 1 0 0
 autibz 1 1 1
 autiza 1 1 1
 autizb 1 1 1
@@ -459,7 +459,7 @@ lsr 128 128 128
 luti2 1 0 0
 luti4 13 0 0
 madd 128 128 128
-maddpt 13 13 13
+maddpt 13 0 0
 mla 128 128 128
 mls 128 128 128
 mneg 128 128 128
@@ -472,7 +472,7 @@ mrs 125 78 31
 msr 57 26 3
 msrr 6 0 0
 msub 128 128 128
-msubpt 6 6 6
+msubpt 6 0 0
 mul 128 128 128
 mvn 128 128 128
 mvni 128 128 128
@@ -522,7 +522,7 @@ rcwsswppa 2 0 0
 rcwswpl 1 0 0
 ret 11 11 11
 retaa 1 1 1
-retaasppc 2 2 2
+retaasppc 2 0 0
 rev 128 128 128
 rev16 128 128 128
 rev32 128 128 128
@@ -722,7 +722,7 @@ subg 23 0 0
 subhn 26 26 26
 subhn2 30 30 30
 subps 2 2 2
-subpt 3 3 3
+subpt 3 0 0
 subs 128 128 128
 sudot 6 6 6
 sumlall 1 0 0

@@ -308,7 +308,10 @@ class Recorder {
   void ConditionalCompare(const Decoder::ConditionalCompareArgs&) { name = "ConditionalCompare"; }
   void DataProc1Src(uint8_t, uint8_t, uint8_t, bool) { name = "DataProc1Src"; }
   void DataProc2Src(const Decoder::DataProc2SrcArgs&) { name = "DataProc2Src"; }
-  void DataProc3Src(const Decoder::DataProc3SrcArgs&) { name = "DataProc3Src"; }
+  void DataProc3Src(const Decoder::DataProc3SrcArgs& a) {
+    name = "DataProc3Src";
+    opcode = static_cast<int>(a.opcode);
+  }
   void Nop() { name = "Nop"; }
   void DataMemoryBarrier(bool) { name = "DataMemoryBarrier"; }
   void StoreStoreBarrier() { name = "StoreStoreBarrier"; }
@@ -370,6 +373,62 @@ TEST(Arm64DecoderTest, CompareBranchEncodings) {
   for (uint32_t word : {0x74810040u, 0x75a00040u, 0x74014040u, 0xf4018040u,
                         0xf401c040u, 0x75004040u}) {
     EXPECT_STREQ(Decode(word).name, "Undefined");
+  }
+}
+
+TEST(Arm64DecoderTest, ReservedDataProcessingAndBranches) {
+  const uint32_t undefined[] = {
+      0x3a00080d, 0x3a00482d,              // setf8, setf16
+      0x9a022020, 0xda022020,              // addpt, subpt
+      0x9b620c20, 0x9b628c20,              // maddpt, msubpt
+      0x9b42fc20, 0x9b820c20,              // SMULH with o0=1, op31=100
+      0x1b220c20, 0x3b020c20,              // SMADDL with sf=0, MADD with bit 29
+      0x76000040, 0xf7000040,              // TBZ, TBNZ with bit 30
+      0x550b097f, 0x551ee37f, 0x56000000,  // retaasppc
+      0xd65f0be1, 0xd65f0800, 0xd61e0020,  // retaasppc x1, RETAA with wrong fields, BR with op2=30
+      0xd61f0021, 0xd61f0420,              // BR with op4=1, with op3=1
+      0xf3a5513f, 0x93e20c20, 0x13828020,  // autibsppc, EXTR with o0=1, with lsb=32 of W
+      0x13207c20, 0x5300fc20,              // bitfields with bit 5 of immr or imms in W
+      0x0b628020,                          // ADD (extended) with opt=1
+      0x1a421020, 0x7a421420, 0x7a421030,  // CCMP with S=0, o2=1, o3=1
+      0x7ac01020, 0x5ac00c20, 0xdac12041,  // CLZ with S=1, REV of W with opc=3, PACIZA with Rn=2
+      0x1ac24c20, 0x9ac24020, 0x1ac23020,  // CRC32X with sf=0, CRC32B with sf=1, PACGA with sf=0
+  };
+  for (uint32_t word : undefined) {
+    EXPECT_STREQ(Decode(word).name, "Undefined") << std::hex << word;
+  }
+  struct Row {
+    uint32_t enc;
+    const char* name;
+    Dec::DataProc3SrcOpcode opcode;
+  };
+  using Op = Dec::DataProc3SrcOpcode;
+  const Row rows[] = {
+      {0x1b020c20, "madd w", Op::kMadd},     {0x9b028c20, "msub x", Op::kMsub},
+      {0x9b220c20, "smaddl", Op::kSmaddl},   {0x9b228c20, "smsubl", Op::kSmsubl},
+      {0x9b427c20, "smulh", Op::kSmulh},     {0x9ba20c20, "umaddl", Op::kUmaddl},
+      {0x9ba28c20, "umsubl", Op::kUmsubl},   {0x9bc27c20, "umulh", Op::kUmulh},
+  };
+  for (const auto& r : rows) {
+    const Recorder rec = Decode(r.enc);
+    EXPECT_STREQ(rec.name, "DataProc3Src") << r.name;
+    EXPECT_EQ(rec.opcode, static_cast<int>(r.opcode)) << r.name;
+  }
+  EXPECT_STREQ(Decode(0x9a020020).name, "AddSubWithCarry");      // adc x0, x1, x2
+  EXPECT_STREQ(Decode(0x0b228020).name, "AddSubExtendedReg");    // add w0, w1, w2, sxtb
+  EXPECT_STREQ(Decode(0x7a421020).name, "ConditionalCompare");   // ccmp w1, w2, #0, ne
+  EXPECT_STREQ(Decode(0x13827c20).name, "Extr");                 // extr w0, w1, w2, #31
+  EXPECT_STREQ(Decode(0x93c2fc20).name, "Extr");                 // extr x0, x1, x2, #63
+  EXPECT_STREQ(Decode(0x531f7c20).name, "Bitfield");             // lsr w0, w1, #31
+  EXPECT_STREQ(Decode(0x9ac24c20).name, "DataProc2Src");         // crc32x w0, w1, x2
+  EXPECT_STREQ(Decode(0x1ac25820).name, "DataProc2Src");         // crc32cw w0, w1, w2
+  EXPECT_STREQ(Decode(0x5ac00820).name, "DataProc1Src");         // rev w0, w1
+  EXPECT_STREQ(Decode(0xdac123e1).name, "DataProc1Src");         // paciza x1
+  EXPECT_STREQ(Decode(0x54000041).name, "BranchCond");           // b.ne
+  // br x1; blr x1; ret; braaz x1; retaa; blrab x1, sp
+  for (uint32_t word :
+       {0xd61f0020u, 0xd63f0020u, 0xd65f03c0u, 0xd61f083fu, 0xd65f0bffu, 0xd73f0c3fu}) {
+    EXPECT_STREQ(Decode(word).name, "BranchReg") << std::hex << word;
   }
 }
 

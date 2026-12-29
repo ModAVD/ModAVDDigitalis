@@ -2239,8 +2239,8 @@ class Decoder {
       return Undefined();
     }
 
-    // N must match sf.
-    if (sf != n) {
+    // N must match sf, and the 32-bit form has only 5 bits of immr and imms.
+    if (sf != n || (!sf && ((immr | imms) & 0x20))) {
       return Undefined();
     }
 
@@ -2268,8 +2268,13 @@ class Decoder {
         DecodeBranchImm();
         break;
       case 0b010:
-        // Conditional branch: B.cond.
-        DecodeBranchCond();
+        // Conditional branch: B.cond. The others are RETAASPPC and RETABSPPC (FEAT_PAuth_LR), which
+        // is not declared, and unallocated.
+        if (GetBits<24, 2>() != 0) {
+          Undefined();
+        } else {
+          DecodeBranchCond();
+        }
         break;
       case 0b001:
       case 0b101:
@@ -2286,7 +2291,7 @@ class Decoder {
       case 0b011:
       case 0b111:
         if (GetBits<25, 1>()) {
-          DecodeTestAndBranch();
+          Undefined();
         } else {
           DecodeCmpBranch();
         }
@@ -2642,15 +2647,24 @@ class Decoder {
     //   000000 = no PAC; 000010 = A-key PAC; 000011 = B-key PAC.
     // BRAAZ/BRABZ (opc=0000) and BLRAAZ/BLRABZ (opc=0001) already route
     // correctly through the existing BR/BLR cases since Rn carries the
-    // actual target and op4 is ignored.  RETAA/RETAB (opc=0010, op3!=0)
+    // actual target.  RETAA/RETAB (opc=0010, op3!=0)
     // need the implicit LR (X30) as the source — the encoding hardcodes
-    // Rn=11111 (XZR) which would otherwise be misrouted.  BRAA/BRAB
-    // (opc=1000) and BLRAA/BLRAB (opc=1001) currently bail to Undefined.
+    // Rn=11111 (XZR) which would otherwise be misrouted.
     // PAC modifier in op4/Rm is ignored: Digitalis never inserts PAC bits
     // into pointers, so Rn already holds the clean target — no masking
     // is needed.
     uint8_t op3 = GetBits<10, 6>();
     bool is_pac = (op3 == 0b000010 || op3 == 0b000011);
+    uint8_t op4 = GetBits<0, 5>();
+
+    // op2 is all ones. op4 is only a modifier in BRAA, BRAB, BLRAA and BLRAB. RETAASPPC and
+    // RETABSPPC (FEAT_PAuth_LR, not declared) have a register there.
+    const bool has_modifier = opc >= 0b1000;
+    if (GetBits<16, 5>() != 31 || (op3 != 0 && !is_pac) ||
+        (!has_modifier && op4 != (is_pac ? 31 : 0)) || (opc == 0b0010 && is_pac && rn != 31)) {
+      Undefined();
+      return;
+    }
 
     switch (opc) {
       case 0b0000: {
@@ -4529,6 +4543,12 @@ class Decoder {
     uint8_t imms = GetBits<10, 6>();
     uint8_t rn = GetBits<5, 5>();
     uint8_t rd = GetBits<0, 5>();
+    // opc=11 is AUTIASPPC/AUTIBSPPC (FEAT_PAuth_LR), which is not declared.
+    if (GetBits<29, 2>() != 0 || GetBits<22, 1>() != sf || GetBits<21, 1>() ||
+        (!sf && imms >= 32)) {
+      Undefined();
+      return;
+    }
     // EXTR Xd, Xn, Xm, #lsb: result = (Xn:Xm) >> lsb
     // For 32-bit: result = (Wn:Wm) >> lsb (lsb < 32)
     // When Rn == Rm, this is ROR.
@@ -4569,6 +4589,10 @@ class Decoder {
     uint8_t opcode2 = GetBits<10, 6>();
     uint8_t rn = GetBits<5, 5>();
     uint8_t rd = GetBits<0, 5>();
+    if (GetBits<29, 1>()) {
+      Undefined();
+      return;
+    }
     // Dispatch based on opcode2
     // 000000 = RBIT, 000001 = REV16, 000010 = REV32(32-bit)/REV(64-bit),
     // 000011 = REV(64-bit only), 000100 = CLZ, 000101 = CLS
@@ -4589,7 +4613,7 @@ class Decoder {
         Undefined();
         return;
       }
-      if (opcode2 > 0b010001) {
+      if (opcode2 > 0b010001 || (opcode2 >= 0b001000 && rn != 31)) {
         // Reserved encoding within the PAuth family.
         Undefined();
         return;
@@ -4612,6 +4636,10 @@ class Decoder {
       Undefined();
       return;
     }
+    if (!sf && opcode2 == 0b000011) {
+      Undefined();
+      return;
+    }
     insn_consumer_->DataProc1Src(rd, rn, opcode2, sf);
   }
 
@@ -4623,6 +4651,12 @@ class Decoder {
     uint8_t cond = GetBits<12, 4>();
     uint8_t rn = GetBits<5, 5>();
     uint8_t nzcv = GetBits<0, 4>();
+
+    // S must be 1, o2 and o3 must be 0.
+    if (!GetBits<29, 1>() || GetBits<10, 1>() || GetBits<4, 1>()) {
+      Undefined();
+      return;
+    }
 
     const ConditionalCompareArgs args = {
         .rn = rn,
@@ -7581,6 +7615,11 @@ class Decoder {
           insn_consumer_->Rmif(GetBits<5, 5>(), GetBits<15, 6>(), GetBits<0, 4>());
           return;
         }
+        // SETF8 and SETF16 (FEAT_FlagM), ADDPT and SUBPT (FEAT_CPA) are not declared.
+        if (GetBits<10, 6>() != 0) {
+          Undefined();
+          return;
+        }
         insn_consumer_->AddSubWithCarry(GetBits<0, 5>(), GetBits<5, 5>(), GetBits<16, 5>(),
                                         GetBits<31, 1>(), GetBits<30, 1>(), GetBits<29, 1>());
         return;
@@ -7689,8 +7728,8 @@ class Decoder {
     uint8_t rn = GetBits<5, 5>();
     uint8_t rd = GetBits<0, 5>();
 
-    // imm3 must be <= 4.
-    if (imm3 > 4) {
+    // opt (bits 23:22) must be 0 and imm3 must be <= 4.
+    if (GetBits<22, 2>() != 0 || imm3 > 4) {
       return Undefined();
     }
 
@@ -7778,6 +7817,12 @@ class Decoder {
       return Undefined();
     }
 
+    // PACGA is 64-bit only. Of CRC32B/H/W/X and CRC32CB/CH/CW/CX, only the X forms are 64-bit.
+    if ((opcode == 0b001100 && !sf) ||
+        ((opcode & 0b111000) == 0b010000 && ((opcode & 0b11) == 0b11) != sf)) {
+      return Undefined();
+    }
+
     const DataProc2SrcArgs args = {
         .opcode = DataProc2SrcOpcode{opcode},
         .dst = rd,
@@ -7797,48 +7842,26 @@ class Decoder {
     uint8_t rn = GetBits<5, 5>();
     uint8_t rd = GetBits<0, 5>();
 
-    // Encode opcode from op31[1:0] and o0.
-    // ARM64 DataProc3Src: op31[2] is the unsigned flag (U), op31[1:0]+o0 select the operation.
-    // Map: MADD=000, MSUB=001, SMADDL=010, SMSUBL=011, SMULH=100,
-    //       UMADDL=101, UMSUBL=110, UMULH=111
-    // For unsigned variants (op31[2]=1), add 5 to the signed equivalent.
-    uint8_t op_low = (op31 & 3);  // bits[1:0] of op31
-    bool is_unsigned = (op31 & 4) != 0;  // bit[2] of op31
-    uint8_t opcode;
-    if (!is_unsigned) {
-      opcode = static_cast<uint8_t>((op_low << 1) | o0);
-    } else {
-      // Unsigned: UMADDL(5), UMSUBL(6), UMULH(7)
-      opcode = static_cast<uint8_t>(5 + (op_low << 1) + o0 - 2);
-      // Actually: op31=101,o0=0 -> UMADDL=5; op31=101,o0=1 -> UMSUBL=6
-      //           op31=110,o0=0 -> UMULH=7
-      // Simpler: UMADDL = op_low=01,o0=0 -> (1<<1)|0 + 4 = 6? No...
-      // Let me just map directly:
-      opcode = static_cast<uint8_t>(((op31 & 3) << 1) | o0);
-      if (is_unsigned) opcode += 4; // shift unsigned by 4 (SMADDL=2 -> UMADDL=6?)
-      // Hmm this doesn't match the enum either.
+    // op54 (bits 30:29) is 0, and only MADD and MSUB have a 32-bit form. MADDPT and MSUBPT
+    // (op31=011, FEAT_CPA) are not declared, and the others are unallocated.
+    if (GetBits<29, 2>() != 0 || (!sf && op31 != 0)) {
+      return Undefined();
     }
-    // Actually the simplest fix: just use the original formula but cap at 7
-    opcode = static_cast<uint8_t>((op31 << 1) | o0);
-    // Map the ARM64 encoding to our enum:
-    // op31=000,o0=0 -> 0 (kMadd) ✓
-    // op31=000,o0=1 -> 1 (kMsub) ✓
-    // op31=001,o0=0 -> 2 (kSmaddl) ✓
-    // op31=001,o0=1 -> 3 (kSmsubl) ✓
-    // op31=010,o0=0 -> 4 (kSmulh) ✓
-    // op31=101,o0=0 -> 10 ← PROBLEM! Should be kUmaddl=5
-    // op31=101,o0=1 -> 11 ← Should be kUmsubl=6
-    // op31=110,o0=0 -> 12 ← Should be kUmulh=7
-    // Fix: if op31 >= 4, remap
-    if (op31 >= 4) {
-      opcode = static_cast<uint8_t>(5 + ((op31 & 3) << 1) + o0 - 2);
-      // op31=101: 5 + (1<<1) + 0 - 2 = 5 (kUmaddl) ✓
-      // op31=101: 5 + (1<<1) + 1 - 2 = 6 (kUmsubl) ✓
-      // op31=110: 5 + (2<<1) + 0 - 2 = 7 (kUmulh) ✓
+    DataProc3SrcOpcode opcode;
+    switch ((op31 << 1) | o0) {
+      case 0b0000: opcode = DataProc3SrcOpcode::kMadd; break;
+      case 0b0001: opcode = DataProc3SrcOpcode::kMsub; break;
+      case 0b0010: opcode = DataProc3SrcOpcode::kSmaddl; break;
+      case 0b0011: opcode = DataProc3SrcOpcode::kSmsubl; break;
+      case 0b0100: opcode = DataProc3SrcOpcode::kSmulh; break;
+      case 0b1010: opcode = DataProc3SrcOpcode::kUmaddl; break;
+      case 0b1011: opcode = DataProc3SrcOpcode::kUmsubl; break;
+      case 0b1100: opcode = DataProc3SrcOpcode::kUmulh; break;
+      default: return Undefined();
     }
 
     const DataProc3SrcArgs args = {
-        .opcode = DataProc3SrcOpcode{opcode},
+        .opcode = opcode,
         .dst = rd,
         .src1 = rn,
         .src2 = rm,

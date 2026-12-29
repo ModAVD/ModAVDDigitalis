@@ -25,6 +25,8 @@
 abs
 addg
 addha
+addpt
+autibsppc
 bfmla
 bfmlal
 bfmlsl
@@ -127,10 +129,12 @@ ldtp
 ldtxr
 luti2
 luti4
+maddpt
 mrrs
 mrs
 msr
 msrr
+msubpt
 rcwcas
 rcwcasa
 rcwclr
@@ -146,6 +150,7 @@ rcwsswp
 rcwsswpp
 rcwsswppa
 rcwswpl
+retaasppc
 sclamp
 sdot
 sel
@@ -179,6 +184,7 @@ sttnp
 sttp
 sttxr
 subg
+subpt
 sumlall
 sumopa
 sumops
