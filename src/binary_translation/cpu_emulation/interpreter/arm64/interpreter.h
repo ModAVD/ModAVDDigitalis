@@ -3431,6 +3431,19 @@ class Interpreter {
     }
   }
 
+  // A host uint64_t cast may subtract equal FP values and produce -0
+  // under round-down. Signed conversion preserves +0. Above INT64_MAX,
+  // retain a sticky bit on the shift so all rounding modes and IXC see
+  // the discarded fraction. Doubling the rounded result is exact.
+  static double UnsignedToDouble(uint64_t value) {
+    if (value <= INT64_MAX) {
+      return static_cast<double>(static_cast<int64_t>(value));
+    }
+    const int64_t half = static_cast<int64_t>((value >> 1) | (value & 1));
+    const double rounded = static_cast<double>(half);
+    return rounded + rounded;
+  }
+
   // FP <-> fixed-point conversion: SCVTF, UCVTF, FCVTZS, FCVTZU (scalar, fixed-point)
   void FpFixedPointConversion(const Decoder::FpFixedPointArgs& args) {
     CHECK(!exception_raised_);
@@ -3438,6 +3451,22 @@ class Interpreter {
     if (args.ftype == 0b11 && (args.op == Op::kScvtf || args.op == Op::kUcvtf)) {
       const auto options = half_convert::IntegerOptions(args.sf, args.op == Op::kUcvtf, args.fbits);
       half_convert::RunInteger(state_, args.rd | (args.rn << 5) | (options << 10));
+      return;
+    }
+
+    if (args.ftype == 0b11 && (args.op == Op::kFcvtzs || args.op == Op::kFcvtzu)) {
+      const unsigned width = args.sf ? 64 : 32;
+      if (args.fbits == 0 || args.fbits > width) {
+        Undefined();
+        return;
+      }
+      const uint64_t result = half_convert::ToInteger(state_,
+                                                       state_->cpu.v[args.rn],
+                                                       width,
+                                                       args.op == Op::kFcvtzu,
+                                                       half_convert::Direction::kZero,
+                                                       args.fbits);
+      if (args.rd != 31) state_->cpu.x[args.rd] = result;
       return;
     }
 
@@ -3464,18 +3493,14 @@ class Interpreter {
       }
       case Op::kUcvtf: {
         // Unsigned integer -> FP, divided by 2^fbits
-        uint64_t uint_val;
-        if (args.sf) {
-          uint_val = state_->cpu.x[args.rn];
-        } else {
-          uint_val = static_cast<uint32_t>(state_->cpu.x[args.rn]);
-        }
+        const uint64_t reg = args.rn < 31 ? state_->cpu.x[args.rn] : 0;
+        const uint64_t uint_val = args.sf ? reg : static_cast<uint32_t>(reg);
         state_->cpu.v[args.rd] = 0;
         if (args.ftype == 0b00) {
           float result = std::ldexp(static_cast<float>(uint_val), -args.fbits);
           memcpy(&state_->cpu.v[args.rd], &result, 4);
         } else {
-          double result = std::ldexp(static_cast<double>(uint_val), -args.fbits);
+          double result = std::ldexp(UnsignedToDouble(uint_val), -args.fbits);
           memcpy(&state_->cpu.v[args.rd], &result, 8);
         }
         break;
@@ -3487,9 +3512,6 @@ class Interpreter {
           float f;
           memcpy(&f, &state_->cpu.v[args.rn], 4);
           fp_val = static_cast<double>(f);
-        } else if (args.ftype == 0b11) {
-          uint16_t h; memcpy(&h, &state_->cpu.v[args.rn], 2);
-          fp_val = static_cast<double>(FpHalfToSingle(h));  // exact fp16 widen
         } else {
           memcpy(&fp_val, &state_->cpu.v[args.rn], 8);
         }
@@ -3505,9 +3527,6 @@ class Interpreter {
           float f;
           memcpy(&f, &state_->cpu.v[args.rn], 4);
           fp_val = static_cast<double>(f);
-        } else if (args.ftype == 0b11) {
-          uint16_t h; memcpy(&h, &state_->cpu.v[args.rn], 2);
-          fp_val = static_cast<double>(FpHalfToSingle(h));  // exact fp16 widen
         } else {
           memcpy(&fp_val, &state_->cpu.v[args.rn], 8);
         }
@@ -3614,6 +3633,17 @@ class Interpreter {
       return;
     }
 
+    // FCVTPS and FCVTPU to a general register.
+    if (args.ftype == 0b11 && rmode == 0b01 && opcode <= 1) {
+      const uint64_t result = half_convert::ToInteger(state_,
+                                                       state_->cpu.v[args.rn],
+                                                       args.sf ? 64 : 32,
+                                                       opcode == 1,
+                                                       half_convert::Direction::kUp);
+      if (args.rd != 31) state_->cpu.x[args.rd] = result;
+      return;
+    }
+
     // FMOV copies bits. Both W and X forms transfer only the low 16 bits for H.
     if (rmode == 0b00 && opcode == 0b111) {
       uint64_t gp_val = (args.rn < 31) ? state_->cpu.x[args.rn] : 0;
@@ -3705,7 +3735,7 @@ class Interpreter {
         float f = static_cast<float>(uval);
         memcpy(&state_->cpu.v[args.rd], &f, 4);
       } else if (args.ftype == 0b01) {
-        double d = static_cast<double>(uval);
+        double d = UnsignedToDouble(uval);
         memcpy(&state_->cpu.v[args.rd], &d, 8);
       } else { Undefined(); }
       return;
@@ -3752,7 +3782,15 @@ class Interpreter {
       return static_cast<uint64_t>(r);
     };
 
-    if ((rmode == 0b00 || rmode == 0b01 || rmode == 0b10) &&
+    if (rmode == 0 && opcode <= 1 && args.ftype != 2) {
+      const auto bits = static_cast<uint64_t>(state_->cpu.v[args.rn]);
+      const auto result = FcvtNearest(state_, args.ftype, args.sf ? 64 : 32,
+                                      opcode == 1, /*ties_away=*/false, bits);
+      if (args.rd != 31) state_->cpu.x[args.rd] = result;
+      return;
+    }
+
+    if ((rmode == 0b01 || rmode == 0b10) &&
         (opcode == 0b000 || opcode == 0b001)) {
       bool is_signed = (opcode == 0b000);
       uint64_t result = 0;
@@ -3766,11 +3804,7 @@ class Interpreter {
         uint16_t h; memcpy(&h, &state_->cpu.v[args.rn], 2);
         dval = static_cast<double>(FpHalfToSingle(h));  // fp16 widen is exact
       } else { Undefined(); return; }
-      // Apply rounding
-      double rounded;
-      if (rmode == 0b00) rounded = rint(dval);        // nearest, ties to even
-      else if (rmode == 0b01) rounded = ceil(dval);    // toward +inf
-      else rounded = floor(dval);                       // toward -inf
+      double rounded = rmode == 0b01 ? ceil(dval) : floor(dval);
       if (is_signed) {
         if (args.sf) result = static_cast<uint64_t>(sat_to_int64(rounded));
         else result = static_cast<uint64_t>(static_cast<uint32_t>(sat_to_int32(rounded)));
@@ -5623,7 +5657,7 @@ class Interpreter {
           // UCVTF Dd, Dn: uint64 → float64
           uint64_t ival;
           memcpy(&ival, &src, sizeof(ival));
-          double fval = static_cast<double>(ival);
+          double fval = UnsignedToDouble(ival);
           memcpy(&result, &fval, sizeof(fval));
         }
         break;
@@ -6991,7 +7025,7 @@ class Interpreter {
           } else {
             double d;
             if (is_unsigned) {
-              d = static_cast<double>(int_bits);
+              d = UnsignedToDouble(int_bits);
             } else {
               d = static_cast<double>(static_cast<int64_t>(int_bits));
             }
@@ -7014,7 +7048,18 @@ class Interpreter {
       // FCVTP[S|U] (toward +inf), FCVTA[S|U] (ties-away-from-zero).
       // FCVTZ[S|U] (truncate) keeps its existing dedicated case below.
       case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtnsV:
-      case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtnuV:
+      case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtnuV: {
+        const unsigned type = args.is_fp16 ? 3 : (args.size & 1);
+        const unsigned width = args.is_fp16 ? 16 : type ? 64 : 32;
+        const bool is_unsigned = args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFcvtnuV;
+        for (unsigned shift = 0; shift < vec_len * 8u; shift += width) {
+          const uint64_t bits = static_cast<uint64_t>(src >> shift);
+          const uint64_t lane = FcvtNearest(state_, type, width, is_unsigned,
+                                             /*ties_away=*/false, bits);
+          result |= __uint128_t{lane} << shift;
+        }
+        break;
+      }
       case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtmsV:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtmuV:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtpsV:
@@ -7022,15 +7067,11 @@ class Interpreter {
       case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtasV:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtauV: {
         bool is_unsigned =
-            (args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFcvtnuV ||
-             args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFcvtmuV ||
+            (args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFcvtmuV ||
              args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFcvtpuV ||
              args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFcvtauV);
         auto apply_round = [&](double x) -> double {
           switch (args.opcode) {
-            case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtnsV:
-            case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtnuV:
-              return rint(x);   // ties-to-even (assumes default FE_TONEAREST)
             case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtmsV:
             case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtmuV:
               return floor(x);
@@ -7051,6 +7092,15 @@ class Interpreter {
           for (uint8_t i = 0; i < fp_count; i++) {
             uint16_t h;
             memcpy(&h, reinterpret_cast<const uint8_t*>(&src) + i * 2, 2);
+            using Op = Decoder::AdvSimdTwoRegMiscOpcode;
+            if (args.opcode == Op::kFcvtmsV || args.opcode == Op::kFcvtpsV ||
+                args.opcode == Op::kFcvtpuV) {
+              const auto direction = args.opcode == Op::kFcvtmsV ? half_convert::Direction::kDown
+                                                                  : half_convert::Direction::kUp;
+              const auto lane = half_convert::ToInteger(state_, h, 16, is_unsigned, direction);
+              result |= static_cast<__uint128_t>(lane) << (16 * i);
+              continue;
+            }
             float f = FpHalfToSingle(h);
             double r = (f != f) ? static_cast<double>(f) : apply_round(static_cast<double>(f));
             uint16_t out;
@@ -8875,7 +8925,7 @@ class Interpreter {
           } else {
             uint64_t ival;
             memcpy(&ival, reinterpret_cast<const uint8_t*>(&src) + i * 8, 8);
-            double fval = static_cast<double>(ival) / scale;
+            double fval = UnsignedToDouble(ival) / scale;
             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 8, &fval, 8);
           }
         }

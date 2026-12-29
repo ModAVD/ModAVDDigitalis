@@ -1,5 +1,19 @@
 # Known scalar FP discrepancies
 
+### Integer conversion ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+For 299 encodings and their consumer chains, the 353 cases contained
+55,158 inputs per mode. The [native Arm recordings](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484)
+and QEMU 11.1.4 agreed byte for byte (seed 54017). The table counts an
+input in one mode as one observation. Each removed row now passes in its
+original execution tier. The other rows retain their original entries.
+
+| Conversion | Rows removed | Corrected observations |
+|---|---:|---:|
+| FCVTNS and FCVTNU to general or vector registers | 265 | 18,871 |
+| Half-precision FCVTMS, FCVTPS, FCVTPU and fixed-point FCVTZS, FCVTZU | 141 | 14,523 |
+| Unsigned integer to double, rounding down | 75 | 444 |
+
 ### Half-precision comparisons and rounding ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
 
 With seed 54017, 155 encodings and their consumer chains covered 188 cases
