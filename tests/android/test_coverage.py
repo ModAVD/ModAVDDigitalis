@@ -1285,9 +1285,9 @@ class CoveragePolicy(unittest.TestCase):
         self.assertIn("guest.onClientSharedAccessPriorityChanged=",generated[0])
         self.assertEqual(generated[0].count("D12_FIELD"),1)
         field="D12_FIELD\tACameraManager_openSharedCamera\tonClientSharedAccessPriorityChanged\t{}\t{}\n"
-        self.assertEqual(d12_camera.shared_field(field.format(0,"empty")+field.format(1,"empty")),"empty")
         self.assertEqual(d12_camera.shared_field(field.format(0,"wrapped")+field.format(1,"wrapped")),"wrapped")
-        for text in ("",field.format(0,"empty"),field.format(0,"empty")*2,
+        for text in ("",field.format(0,"wrapped"),field.format(0,"wrapped")*2,
+                     field.format(0,"empty")+field.format(1,"empty"),
                      field.format(0,"empty")+field.format(1,"wrapped"),
                      field.format(0,"other")+field.format(1,"other")):
             with self.subTest(text=text), self.assertRaises(ValueError):

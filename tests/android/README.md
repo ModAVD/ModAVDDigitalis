@@ -656,8 +656,9 @@ the thunk leaves on its stack. The product's own conversion fills a structure
 whose bytes are known beforehand, and the test copies the two fields as memory:
 each must be the wrapper of the guest's callback, or empty when the guest has
 none. It never calls them.
-For `ACameraManager_openSharedCamera` the run only records what the host gets in
-`onClientSharedAccessPriorityChanged`; see `fields` in `d12-results.json`.
+For `ACameraManager_openSharedCamera` the host must get the wrapper of the
+guest's `onClientSharedAccessPriorityChanged`; see `fields` in
+`d12-results.json`.
 
 `d12-known-wrong.json` holds the known errors of these cases, in the form of the
 C10 file `mock/c10-known-wrong.json`. It starts empty. Add an entry only from a
