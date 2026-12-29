@@ -13,7 +13,7 @@ from pathlib import Path
 import tempfile
 from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts, measurement_error, verify_negative_controls
 from coverage import returned_rows, return_errors, measured_counts
-from coverage import names, not_tested_rows, not_tested_items, partition_errors
+from coverage import names, names_check, not_tested_rows, not_tested_items, partition_errors
 from platform_health import (FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors,
                              process_identity, PlatformGuard, ProcessIdentityError, connection_dropped, restart_adbd, SYSTEM_SERVER_COUNT)
 
@@ -134,7 +134,9 @@ class CoveragePolicy(unittest.TestCase):
 
     def test_not_tested_rules_are_exact_and_counted(self):
         universe = {"resolve:libx:a", "resolve:libx:b", "resolve:liby:a", "forward:libx:a"}
-        rules = not_tested_rows("# comment\nresolve:libx:*\t2\tinternal library\nforward:libx:a\t1\thook\n", "fixture")
+        both = names_check({"resolve:libx:a", "resolve:libx:b"})
+        self.assertEqual(both, "835cae66afb1d2cb")  # sha256sum of the two lines without a final line feed
+        rules = not_tested_rows(f"# comment\nresolve:libx:*\t2\t{both}\tinternal library\nforward:libx:a\t1\t-\thook\n", "fixture")
         self.assertEqual(not_tested_items(rules, universe),
                          ({"resolve:libx:a", "resolve:libx:b", "forward:libx:a"}, []))
         # A name the source adds under a rule, or drops, is reported, not absorbed.
@@ -142,11 +144,16 @@ class CoveragePolicy(unittest.TestCase):
                       "".join(not_tested_items(rules, universe | {"resolve:libx:new"})[1]))
         self.assertIn("covers 0 items, not 1: forward:libx:a",
                       "".join(not_tested_items(rules, universe - {"forward:libx:a"})[1]))
-        twice = not_tested_rows("resolve:libx:*\t2\tone\nresolve:libx:a\t1\ttwo\n", "fixture")
+        # One name replaced by another: the number stays right.
+        replaced = universe - {"resolve:libx:b"} | {"resolve:libx:new"}
+        self.assertEqual([error.split(": now")[0] for error in not_tested_items(rules, replaced)[1]],
+                         ["Not-tested rule covers other names than listed: resolve:libx:*"])
+        twice = not_tested_rows(f"resolve:libx:*\t2\t{both}\tone\nresolve:libx:a\t1\t-\ttwo\n", "fixture")
         self.assertIn("two not-tested rules: resolve:libx:a", "".join(not_tested_items(twice, universe)[1]))
-        for bad in ("resolve:libx:*\t2\t\n", "resolve:libx:*\t0\tno\n", "resolve:libx:*\tno count\n",
-                    "*\t4\teverything\n", "resolve:*:a\t2\tinner star\n", "forward:libx:a\t2\tnot one\n",
-                    "resolve:libx:*\t2\tone\nresolve:libx:*\t2\tagain\n"):
+        for bad in (f"resolve:libx:*\t2\t{both}\t\n", f"resolve:libx:*\t0\t{both}\tno\n", "resolve:libx:*\tno count\n",
+                    f"*\t4\t{both}\teverything\n", f"resolve:*:a\t2\t{both}\tinner star\n", "forward:libx:a\t2\t-\tnot one\n",
+                    "resolve:libx:*\t2\t-\tno check value\n", f"forward:libx:a\t1\t{both}\tneeds none\n",
+                    f"resolve:libx:*\t2\t{both}\tone\nresolve:libx:*\t2\t{both}\tagain\n"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 not_tested_rows(bad, "fixture")
 
@@ -177,7 +184,7 @@ class CoveragePolicy(unittest.TestCase):
     def test_the_summary_program_applies_the_three_list_gate(self):
         import coverage
         from unittest import mock
-        lists = {"checked.txt": "boot:a\n", "not-yet-tested.txt": "gfx:b\n", "not-tested.tsv": "app:c\t1\tnot public\n",
+        lists = {"checked.txt": "boot:a\n", "not-yet-tested.txt": "gfx:b\n", "not-tested.tsv": "app:c\t1\t-\tnot public\n",
                  "device-scenarios.txt": "", "retired.tsv": "", "returned.tsv": ""}
         row = {"entry": "boot:a", "expected": 1, "actual": 1, "status": "observed"}
         def run(inventory="app:c\nboot:a\ngfx:b\n", **changed):
@@ -202,7 +209,7 @@ class CoveragePolicy(unittest.TestCase):
         for change, message in (
                 ({"not_tested": ""}, "Listed in no list: app:c"),
                 ({"not_yet_tested": "app:c\ngfx:b\n"}, "Listed in more than one list: app:c"),
-                ({"inventory": "app:c\napp:c2\nboot:a\ngfx:b\n", "not_tested": "app:c*\t1\tnot public\n"},
+                ({"inventory": "app:c\napp:c2\nboot:a\ngfx:b\n", "not_tested": f"app:c*\t1\t{names_check({'app:c'})}\tnot public\n"},
                  "Not-tested rule covers 2 items, not 1: app:c*"),
                 ({"inventory": "boot:a\ngfx:b\n"}, "Not-tested rule covers 0 items, not 1: app:c")):
             with self.subTest(change=change):

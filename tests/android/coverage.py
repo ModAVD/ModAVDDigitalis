@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Derive the denominator from the patched sources used in this build."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,30 +29,36 @@ def names(lines, source):
 
 
 def not_tested_rows(lines, source):
-    """Rules for what is deliberately not measured: exact name or prefix*, number of names, reason."""
+    """Rules for what is deliberately not measured: exact name or prefix*, number and check value of the names, reason."""
     result = []
     for line in lines.splitlines():
         if not line or line.startswith("#"):
             continue
         cols = line.split("\t")
-        if (len(cols) != 3 or not re.fullmatch(r"[^\s*]*[^\s*:]:[^\s*]*\*?", cols[0])
-                or not re.fullmatch(r"[1-9][0-9]*", cols[1]) or not cols[2].strip()
-                or (not cols[0].endswith("*") and cols[1] != "1")):
-            raise ValueError(f"{source}: expected item, count and reason: {line}")
-        result.append((cols[0], int(cols[1]), cols[2]))
-    if len({rule for rule, _, _ in result}) != len(result):
+        if (len(cols) != 4 or not re.fullmatch(r"[^\s*]*[^\s*:]:[^\s*]*\*?", cols[0])
+                or not re.fullmatch(r"[1-9][0-9]*", cols[1]) or not cols[3].strip()
+                or not (re.fullmatch(r"[0-9a-f]{16}", cols[2]) if cols[0].endswith("*") else cols[1:3] == ["1", "-"])):
+            raise ValueError(f"{source}: expected item, count, check value and reason: {line}")
+        result.append((cols[0], int(cols[1]), cols[2], cols[3]))
+    if len({row[0] for row in result}) != len(result):
         raise ValueError(f"{source}: duplicate rule")
     return tuple(result)
+
+
+def names_check(keys):
+    return hashlib.sha256("\n".join(sorted(keys)).encode()).hexdigest()[:16]
 
 
 def not_tested_items(rules, universe):
     """The names these rules cover, and every rule that no longer describes the inventory."""
     owner, errors = {}, []
-    for rule, count, _ in rules:
+    for rule, count, check, _ in rules:
         found = ({key for key in universe if key.startswith(rule[:-1])} if rule.endswith("*")
                  else {rule} & universe)
         if len(found) != count:
             errors.append(f"Not-tested rule covers {len(found)} items, not {count}: {rule}")
+        if rule.endswith("*") and names_check(found) != check:
+            errors.append(f"Not-tested rule covers other names than listed: {rule}: now {len(found)} names, {names_check(found)}")
         for key in sorted(found & owner.keys()):
             errors.append(f"Covered by two not-tested rules: {key}: {owner[key]} and {rule}")
         owner.update(dict.fromkeys(found, rule))

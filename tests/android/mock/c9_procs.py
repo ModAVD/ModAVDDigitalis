@@ -120,7 +120,7 @@ def catalog():
     required_pending=names((HERE.parent/"not-yet-tested.txt").read_text(),"pending")
     old_checked=names((HERE.parent/"checked.txt").read_text(),"checked")
     # Procedures are excluded one by one, never by a prefix rule.
-    excluded={rule for rule,_,_ in not_tested_rows((HERE.parent/"not-tested.tsv").read_text(),"not-tested")}
+    excluded={row[0] for row in not_tested_rows((HERE.parent/"not-tested.tsv").read_text(),"not-tested")}
     if set(rows)!=({k for k in required_pending|old_checked|excluded if k.startswith("proc:")}-
                    {k for k in old_checked if k.startswith("proc:") and k not in rows}):
         raise ValueError("Current pending/checked/not-tested proc names differ from the C9 inventory")
