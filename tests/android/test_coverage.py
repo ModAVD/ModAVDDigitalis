@@ -13,7 +13,7 @@ import tempfile
 from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts, measurement_error, verify_negative_controls
 from coverage import returned_rows, return_errors, measured_counts
 from platform_health import (FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors,
-                             process_identity, PlatformGuard, ProcessIdentityError, restart_adbd, SYSTEM_SERVER_COUNT)
+                             process_identity, PlatformGuard, ProcessIdentityError, connection_dropped, restart_adbd, SYSTEM_SERVER_COUNT)
 
 # Fork line and PIDs as recorded on API 37 when `pidof zygote64` gave "432 2513".
 # The ps table around those PIDs is written by hand; CI saves the real one.
@@ -1028,6 +1028,16 @@ class CoveragePolicy(unittest.TestCase):
             self.adb_root(("root", "adbd cannot run as root in production builds\n"), ("shell", "2000\n"))
         with self.assertRaisesRegex(ValueError, "adb root failed"):
             self.adb_root(("root", ValueError("adb root returned 1: error: unknown failure")))
+
+    def test_only_a_lost_connection_is_not_an_adb_failure(self):
+        # app_check.py gives this the message of its own adb() for "adb reboot".
+        for answer, dropped in (("error: closed\n", True), ("error: device offline\n", True),
+                                ("adb: device 'emulator-5560' not found\n", True),
+                                ("", False), ("error: unknown failure\n", False),
+                                ("error: closed\nerror: insufficient permissions for device\n", False),
+                                ("reboot: Operation not permitted\n", False)):
+            with self.subTest(answer):
+                self.assertEqual(connection_dropped(f"adb reboot returned 1: {answer}"), dropped)
 
     def test_adb_unroot_retries_only_a_dropped_connection(self):
         closed = ValueError("adb unroot returned 1: adb: unable to connect for unroot: closed\n")

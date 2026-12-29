@@ -26,6 +26,11 @@ CRASH_PATTERNS = [
 ]
 
 
+def connection_dropped(outcome):
+    """Whether adb only lost the connection to the device, and did not get a refusal."""
+    return re.search(r": closed$|device offline$|device '[^']*' not found$", outcome.strip()) is not None
+
+
 def restart_adbd(adb, command, record, attempts=5, pause=time.sleep):
     """Restart adbd with "root" or "unroot". The restart it asks for, or the one
     just after boot, can cut the connection before the answer arrives. Repeating
@@ -41,7 +46,7 @@ def restart_adbd(adb, command, record, attempts=5, pause=time.sleep):
             outcome = f"{reply}; uid {uid}"
         except ValueError as error:
             uid, outcome = None, str(error).strip()
-            dropped = re.search(r": closed$|device offline$|device '[^']*' not found$", outcome) is not None
+            dropped = connection_dropped(outcome)
         record(f"attempt {attempt}: {outcome}\n")
         if uid == wanted:
             return
