@@ -1,5 +1,8 @@
 {
   "cases": {
+    "s2-zero-filesz-elf": {"argument":"s2-zero-filesz-elf","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["loader/zero-filesz-pt-load"]},
+    "s2-elf-file-map": {"argument":"s2-elf-file-map","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["syscall/mmap/file-backed-ELF-load-bss"]},
+    "s2-elf-container-map": {"argument":"s2-elf-container-map","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["syscall/mmap/container-file-ELF-segment"]},
     "s2-thread-churn": {"argument":"s2-thread-churn","category":"threads-process-memory-order","exit":{"code":37},"covers_exit":[],"covers":["syscall/exit/guest-thread-table-cleanup"]},
     "s2-main-exits": {"argument":"s2-main-exits","category":"threads-process-memory-order","exit":{"code":23},"covers_exit":["syscall/exit/exit-main-with-live-worker"],"covers":["syscall/exit/exit-main-with-live-worker","syscall/set_tid_address/clear-own-registration-at-exit","syscall/exit/first-stack-readable-after-main-exit"]},
     "s2-main-exits-last-thread": {"argument":"s2-main-exits-last-thread","category":"threads-process-memory-order","exit":{"code":5},"covers_exit":["syscall/exit/exit-main-with-live-worker"],"covers":["syscall/exit/exit-main-with-live-worker"]},
@@ -229,6 +232,19 @@
   "heavy_groups": ["lseek","fstat","fcntl","close"],
   "ordered_sb_additional_rounds": {"litmus-sb-dmb-warmed":16384,"litmus-sb-ldar-stlr-warmed":16384},
   "records": [
+    {"group":"s2-zero-filesz-elf","syscall":"mmap","case":820,"thread":0,"round":0,"label":"s2-zero-filesz-elf/mmap/820/t0/r0","description":"zero data at the start and two bytes written","expected":255,"covers":["loader/zero-filesz-pt-load"],"nr":222},
+    {"group":"s2-elf-file-map","syscall":"mmap","case":820,"thread":0,"round":0,"label":"s2-elf-file-map/mmap/820/t0/r0","description":"mapped at the wanted address","expected":1,"covers":["syscall/mmap/file-backed-ELF-load-bss"],"nr":222},
+    {"group":"s2-elf-file-map","syscall":"mmap","case":821,"thread":0,"round":0,"label":"s2-elf-file-map/mmap/821/t0/r0","description":"last byte of the segment in the file","expected":90,"covers":["syscall/mmap/file-backed-ELF-load-bss"],"nr":222},
+    {"group":"s2-elf-file-map","syscall":"mmap","case":822,"thread":0,"round":0,"label":"s2-elf-file-map/mmap/822/t0/r0","description":"next byte of the file","expected":231,"covers":["syscall/mmap/file-backed-ELF-load-bss"],"nr":222},
+    {"group":"s2-elf-file-map","syscall":"mmap","case":823,"thread":0,"round":0,"label":"s2-elf-file-map/mmap/823/t0/r0","description":"last byte of the file page","expected":231,"covers":["syscall/mmap/file-backed-ELF-load-bss"],"nr":222},
+    {"group":"s2-elf-file-map","syscall":"mmap","case":824,"thread":0,"round":0,"label":"s2-elf-file-map/mmap/824/t0/r0","description":"the same bytes once the program cleared them","expected":0,"covers":["syscall/mmap/file-backed-ELF-load-bss"],"nr":222},
+    {"group":"s2-elf-file-map","syscall":"mmap","case":825,"thread":0,"round":0,"label":"s2-elf-file-map/mmap/825/t0/r0","description":"first byte of the segment after that","expected":90,"covers":["syscall/mmap/file-backed-ELF-load-bss"],"nr":222},
+    {"group":"s2-elf-container-map","syscall":"mmap","case":820,"thread":0,"round":0,"label":"s2-elf-container-map/mmap/820/t0/r0","description":"mapped at the wanted address","expected":1,"covers":["syscall/mmap/container-file-ELF-segment"],"nr":222},
+    {"group":"s2-elf-container-map","syscall":"mmap","case":821,"thread":0,"round":0,"label":"s2-elf-container-map/mmap/821/t0/r0","description":"last byte of the segment in the file","expected":90,"covers":["syscall/mmap/container-file-ELF-segment"],"nr":222},
+    {"group":"s2-elf-container-map","syscall":"mmap","case":822,"thread":0,"round":0,"label":"s2-elf-container-map/mmap/822/t0/r0","description":"next byte of the file","expected":231,"covers":["syscall/mmap/container-file-ELF-segment"],"nr":222},
+    {"group":"s2-elf-container-map","syscall":"mmap","case":823,"thread":0,"round":0,"label":"s2-elf-container-map/mmap/823/t0/r0","description":"last byte of the file page","expected":231,"covers":["syscall/mmap/container-file-ELF-segment"],"nr":222},
+    {"group":"s2-elf-container-map","syscall":"mmap","case":824,"thread":0,"round":0,"label":"s2-elf-container-map/mmap/824/t0/r0","description":"the same bytes once the program cleared them","expected":0,"covers":["syscall/mmap/container-file-ELF-segment"],"nr":222},
+    {"group":"s2-elf-container-map","syscall":"mmap","case":825,"thread":0,"round":0,"label":"s2-elf-container-map/mmap/825/t0/r0","description":"first byte of the segment after that","expected":90,"covers":["syscall/mmap/container-file-ELF-segment"],"nr":222},
     {"group":"s2-thread-churn","syscall":"clone","case":830,"thread":0,"round":0,"label":"s2-thread-churn/clone/830/t0/r0","description":"threads created, four at a time","expected":2000,"covers":["syscall/exit/guest-thread-table-cleanup"],"nr":220},
     {"group":"s2-thread-churn","syscall":"clone","case":831,"thread":0,"round":0,"label":"s2-thread-churn/clone/831/t0/r0","description":"threads that ran to their end","expected":2000,"covers":["syscall/exit/guest-thread-table-cleanup"],"nr":220},
     {"group":"s2-thread-churn","syscall":"clone","case":832,"thread":0,"round":0,"label":"s2-thread-churn/clone/832/t0/r0","description":"threads that could not be created","expected":0,"covers":["syscall/exit/guest-thread-table-cleanup"],"nr":220},

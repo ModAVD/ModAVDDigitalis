@@ -304,6 +304,29 @@ static __attribute__((noreturn)) void check_s2_group_exit(void) {
     for (;;) (void)SYS(futex, &s2_main_word, FUTEX_WAIT, 1, 0, 0, 0);
 }
 
+/* The file page that ends a writable segment of a shared object. mmap gives all
+ * of the page as it is in the file; the zeros that follow the segment in memory
+ * are the loader's work, here ours. */
+static void check_s2_elf_map(unsigned pages_before) {
+    enum { bytes_in_file = 0x200 };
+    unsigned long page = b4_pagesize();
+    volatile unsigned char *p = b4_mapping(b4_anon(2 * page, PROT_READ | PROT_WRITE));
+    long fd = SYS(openat, AT_FDCWD, "s2-elf", O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) finish(163);
+    unsigned long offset = (pages_before + (d13_negative ? 0 : 1)) * page;
+    REC(mmap, 820, SYS(mmap, p, bytes_in_file, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
+                       fd, offset) == (long)(uintptr_t)p);
+    REC(mmap, 821, p[bytes_in_file - 1]);
+    REC(mmap, 822, p[bytes_in_file]);
+    REC(mmap, 823, p[page - 1]);
+    for (unsigned long i = bytes_in_file; i < page; ++i) p[i] = 0;
+    unsigned long sum = 0;
+    for (unsigned long i = bytes_in_file; i < page; ++i) sum += p[i];
+    REC(mmap, 824, sum);
+    REC(mmap, 825, p[0]);
+    close_fd(fd);
+}
+
 static void s2_named_case(const char *arg) {
     if (b6_has_prefix(arg, "neg-")) { d13_negative = 1; arg += 4; }
     if (same_string(arg, "s2-openat2-flags")) check_s2_openat2_flags();
@@ -315,6 +338,8 @@ static void s2_named_case(const char *arg) {
     else if (same_string(arg, "s2-main-exits")) check_s2_main_exits(S2_MAIN_EXITS);
     else if (same_string(arg, "s2-main-exits-last-thread")) check_s2_main_exits(S2_MAIN_EXITS_LAST_THREAD);
     else if (same_string(arg, "s2-worker-exit-group")) check_s2_group_exit();
+    else if (same_string(arg, "s2-elf-file-map")) check_s2_elf_map(0);
+    else if (same_string(arg, "s2-elf-container-map")) check_s2_elf_map(4);
     else return;
     finish(EXIT_STATUS);
 }

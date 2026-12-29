@@ -46,6 +46,9 @@ CONTROLS = {
     "s2-main-exits": (93, 821, 1, 0, 332833500),
     "s2-main-exits-last-thread": (93, 821, 1, 0, 332833500),
     "s2-worker-exit-group": (94, 821, 1, 0, 332833500),
+    "s2-zero-filesz-elf": (222, 820, 0, 0, 182),
+    "s2-elf-file-map": (222, 821, 0, 0, 0),
+    "s2-elf-container-map": (222, 821, 0, 0, 0),
 }
 
 

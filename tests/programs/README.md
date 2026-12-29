@@ -77,9 +77,8 @@ BSS-only writable PT_LOAD had filesz 0, offset 0xffe8 past the 0x14a0-byte ELF.
 Native Linux executed it, while all three runner modes rejected it before
 the first syscall. To keep this batch about real syscall results, the probe
 now uses a file-backed initialized guard seed and checks its value via
-canaries. CI logs program headers. The zero-filesz loader behavior remains a
-named pending program test, not an accepted syscall mismatch. Reproduce the
-original ELF from the first PR head with its original compile command.
+canaries. CI logs program headers. `s2-zero-filesz-elf` now tests such a
+program on its own.
 The interpret-only job also runs an isolated negative control with an invalid argument for fstat only; the exit checker must fail that family while preserving the independently recorded statuses of all other groups.
 
 ## First-batch revision
@@ -1035,3 +1034,10 @@ has to refuse that receipt.
 - `s2-worker-exit-group`: `exit_group` from a thread, once the main thread is
   asleep in a futex and a third one is running.
 - `s2-thread-churn`: 2,000 threads, four at a time, with all counts and results.
+- `s2-zero-filesz-elf`: a second small program, `s2_zero_filesz.c`, whose
+  writable `PT_LOAD` has no bytes in the file. The build puts the unused file
+  offset of that segment behind the end of the file, where `ld` had put it in the
+  first run, so that the case does not depend on the version of `ld`.
+- `s2-elf-file-map`, `s2-elf-container-map`: the file page at the end of a
+  writable segment, in an ELF and in an ELF inside another file. Linux maps the
+  page as it is in the file. The zeros behind the segment come from the loader.

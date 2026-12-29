@@ -1412,7 +1412,10 @@ def run_groups(args):
         raise ValueError("Invalid negative-control group")
     for group, g in sorted(groups.items()):
         argument = "not-a-number" if group == args.simulate_failure_group else g["argument"]
-        cmd = prefix + [str(args.probe.resolve()), argument]
+        program = args.probe
+        if group.startswith("s2-"):
+            program = d13_module("s2_fixture").program(group, args.probe)
+        cmd = prefix + [str(program.resolve()), argument]
         entry = {"argument": g["argument"], "returncode": None, "execution_error": None,
                  "oracle": None, "heavy": None, "kernel": kernel, "svc_site": site,
                  "core_pattern": core_pattern, "timeout_state": None}

@@ -1,5 +1,4 @@
 # Pending supported syscall subitems/unsplit parents and program features.
-loader/zero-filesz-pt-load
 real/coremark
 real/zlib
 smc/concurrent-patch-execute
@@ -166,8 +165,6 @@ syscall/mknodat/relative-to-owned-dirfd
 syscall/mlock/second-owned-page
 syscall/mlock2
 syscall/mlockall
-syscall/mmap/container-file-ELF-segment
-syscall/mmap/file-backed-ELF-load-bss
 syscall/mmap/mapping-flags-and-prot-errors
 syscall/mmap/other-mapping-flags
 syscall/mmap/protected-region-ordinary-rejection
