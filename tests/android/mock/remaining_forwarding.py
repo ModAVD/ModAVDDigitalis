@@ -385,8 +385,11 @@ def variadic_inventory(api_root):
         public = {name for name, sym in abi["symbols"].items()
                   if abi["types"][sym["type"]].get("has_variadic_args")}
         table = array(cpp_text(api_root / lib / TABLE), "KnownTrampoline", "kKnownTrampolines")
-        primary = set(re.findall(r'^\s*\{\s*"([^"]+)"\s*,', table, re.M))
-        result[lib] = {"public": len(public), "registered": sorted(public & primary)}
+        primary = dict(re.findall(r'^\s*\{\s*"([^"]+)"\s*,\s*([^,\n]+)', table, re.M))
+        registered = public & primary.keys()
+        stubs = {name for name in registered if primary[name].strip() == "DoBadTrampoline"}
+        result[lib] = {"public": len(public), "registered_stubs": sorted(stubs),
+                       "callable_primary": sorted(registered - stubs)}
     return result
 
 
