@@ -924,9 +924,9 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
-        group: [vk0, vk1, vk2, vkcb, glcb, vx0, vx1, vx2, vx3, vx4, vx5, gx2, gx3, eglx, vkm, vkdebug, vkd, vka, vko, vkandroid]
+        group: [vkflat, vxearly, vxlate, vkspecial, glpair2, glpair3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -967,9 +967,9 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
-        group: [vk0, vk1, vk2, vkcb, glcb, vx0, vx1, vx2, vx3, vx4, vx5, gx2, gx3, eglx, vkm, vkdebug, vkd, vka, vko, vkandroid]
+        group: [vkflat, vxearly, vxlate, vkspecial, glpair2, glpair3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}

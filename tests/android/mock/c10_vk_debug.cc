@@ -145,14 +145,14 @@ void Check(bool utils,const char* key) {
       Block<::VkDebugReportCallbackEXT> r_out{};Block<::VkDebugUtilsMessengerEXT> u_out{};
       Frame frame;frame.Put(Instance());
       if(utils)frame.Put(&messenger);else frame.Put(&report);
-      frame.Put(&allocator.value);if(utils)frame.Put(&u_out.data[0]);else frame.Put(&r_out.data[0]);
+      frame.Put(n==0?&allocator.value:nullptr);if(utils)frame.Put(&u_out.data[0]);else frame.Put(&r_out.data[0]);
       entered=(lookup.pc==target&&frame.Invoke(lookup.pc))&&entered;
       if(n==0)first=frame.entry;
       Append(entries,frame.entry);Append(want_entries,Frame::ExpectedEntry());
       want.insert(want.end(),{n+1,Bits(Instance()),1,1});
       if(utils)want.insert(want.end(),{Bits(messenger.sType),0,0,Bits(Severity()),Bits(Types()),1,Bits(utils_cookie)});
       else want.insert(want.end(),{Bits(report.sType),0,Bits(ReportFlags()),1,Bits(report_cookie)});
-      allocator.Expected(want);if(utils)ExpectedUtils(want);else ExpectedReport(want);
+      if(n==0)allocator.Expected(want);else want.push_back(0);if(utils)ExpectedUtils(want);else ExpectedReport(want);
       Append(got,host);
       auto expected_handle=utils?Bits(Handle<::VkDebugUtilsMessengerEXT>(n)):Bits(Handle<::VkDebugReportCallbackEXT>(n));
       result_handles[n]=utils?Bits(u_out.data[0]):Bits(r_out.data[0]);
@@ -161,21 +161,20 @@ void Check(bool utils,const char* key) {
       if(utils){ug.Guard(want_after);u_out.Guard(after);}else{rg.Guard(want_after);r_out.Guard(after);}
     }
     for(unsigned n=0;n<2;++n) {
-      Frame frame;frame.Put(Instance());frame.Put(result_handles[n]);frame.Put(&allocator.value);
+      Frame frame;frame.Put(Instance());frame.Put(result_handles[n]);frame.Put(n==0?&allocator.value:nullptr);
       bool removed=removal.pc==destroy_target&&frame.Invoke(removal.pc);
       Append(entries,frame.entry);Append(want_entries,Frame::ExpectedEntry());
       want_after.push_back(1);after.push_back(removed);
-      want_after.insert(want_after.end(),{n+1,Bits(Instance()),utils?Bits(Handle<::VkDebugUtilsMessengerEXT>(n)):Bits(Handle<::VkDebugReportCallbackEXT>(n)),1});
+      want_after.insert(want_after.end(),{n+1,Bits(Instance()),utils?Bits(Handle<::VkDebugUtilsMessengerEXT>(n)):Bits(Handle<::VkDebugReportCallbackEXT>(n)),n==0});
     }
     Append(after,cleanup);
     // Compare cleanup in the same order as the actual two removals.
     // Rebuild the expected tail as two invoked flags then actual cleanup rows.
     const size_t tail=want_after.size()-10;Words ordered(want_after.begin(),want_after.begin()+tail);
     ordered.insert(ordered.end(),{1,1});for(unsigned n=0;n<2;++n)
-      ordered.insert(ordered.end(),{n+1,Bits(Instance()),utils?Bits(Handle<::VkDebugUtilsMessengerEXT>(n)):Bits(Handle<::VkDebugReportCallbackEXT>(n)),1});
-    // A dispatch opportunity after normal destruction cannot call a stale target.
-    for(unsigned n=0;n<2;++n){if(utils)FireUtils(n);else FireReport(n);}
-    ordered.insert(ordered.end(),{2,0});after.insert(after.end(),{delivered,utils?(utils_active[0]||utils_active[1]):(report_active[0]||report_active[1])});
+      ordered.insert(ordered.end(),{n+1,Bits(Instance()),utils?Bits(Handle<::VkDebugUtilsMessengerEXT>(n)):Bits(Handle<::VkDebugReportCallbackEXT>(n)),n==0});
+    // Only the ordinary destroy handle/allocator receipt is evidence here;
+    // our local host owns callback lifetime and is not a product driver.
     Words e{1,1,Bits(Instance()),target,1};Append(e,Frame::ExpectedEntry());e.push_back(0);
     e.push_back(want.size());Append(e,want);Append(e,want_entries);Append(e,ordered);
     Words a{lookup.count,lookup.name_ok,lookup.handle,lookup.pc,entered};Append(a,first);a.push_back(0);

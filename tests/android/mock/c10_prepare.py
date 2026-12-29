@@ -23,7 +23,19 @@ from custom_forwarding import insert
 
 import c10_complex as COMPLEX
 import c10_special_calls as SPECIAL_CALLS
-GROUPS = ("vk0", "vk1", "vk2", "vkcb", "glcb") + COMPLEX.GROUPS + SPECIAL_CALLS.GROUPS
+from c10_vulkan_bridge import bridge_sources
+
+FLAT_GROUPS = ("vk0", "vk1", "vk2")
+CASE_GROUPS = FLAT_GROUPS + ("vkcb", "glcb") + COMPLEX.GROUPS + SPECIAL_CALLS.GROUPS
+COMPILE_GROUPS = {
+    "vkflat": FLAT_GROUPS,
+    "vxearly": COMPLEX.GROUPS[:3],
+    "vxlate": COMPLEX.GROUPS[3:],
+    "vkspecial": ("vkcb","vkm","vkdebug","vkd","vka","vko","vkandroid"),
+    "glpair2": ("glcb","gx2"),
+    "glpair3": ("eglx","gx3"),
+}
+GROUPS = tuple(COMPILE_GROUPS)
 META = json.loads((HERE / "c10-vulkan.json").read_text())
 TYPES = META["types"]
 CHAINS = META["chains"]
@@ -37,7 +49,7 @@ C9_ANGLE = {
 
 
 def rows_for(group):
-    return [r for r in ROWS if GROUPS[r["group"]] == group]
+    return [r for r in ROWS if FLAT_GROUPS[r["group"]] == group]
 
 
 def public_name(t):
@@ -134,6 +146,11 @@ def validate_catalog():
             if a.get("len") and (a["len"] not in by_name or
                                  by_name[a["len"]]["base"] != "uint32_t"):
                 raise ValueError(f"Unbounded public count: {r['key']}")
+            if a["constant"] and not a["pointer"]:
+                raise ValueError(f"Const public array must be passed as a pointer: {r['key']}")
+            if a.get("fixed_count") not in (None,2) or (a.get("fixed_count") and
+                    (not a["pointer"] or not a["constant"] or a.get("len"))):
+                raise ValueError(f"Invalid fixed public input count: {r['key']}")
             if a["pointer"] and a["base"] == "void":
                 raise ValueError("Opaque dynamic memory not part of this cohort")
             public_name(a["base"])
@@ -179,7 +196,11 @@ def structures():
             if m.get("stype"):
                 if not NAME.fullmatch(m["stype"]):
                     raise ValueError("Invalid public sType constant")
-                output.append(f"x.{field}=::{m['stype']};")
+                # Android native-buffer sType constants are macros whose
+                # public expansion already supplies a cast.
+                prefix="" if m["stype"] in ("VK_STRUCTURE_TYPE_GRALLOC_USAGE_INFO_ANDROID",
+                                           "VK_STRUCTURE_TYPE_GRALLOC_USAGE_INFO_2_ANDROID") else "::"
+                output.append(f"x.{field}={prefix}{m['stype']};")
             elif m.get("array"):
                 output.append(f"Each(x.{field},[&](auto& e){{{fill_value(m['type'],'e','p','slot')}}});")
                 if m["type"] == "char":
@@ -276,6 +297,8 @@ def counts(row):
 
 def n_expr(row, slot, obj):
     a = row["args"][slot]
+    if a.get("fixed_count"):
+        return f"{a['fixed_count']}u"
     if not a.get("len"):
         return "1u"
     n = next(i for i,v in enumerate(row["args"]) if v["name"] == a["len"])
@@ -305,12 +328,12 @@ def parameter(a):
     return ("const " if a["constant"] and a["pointer"] else "") + public_name(a["type"]) + ("*" if a["pointer"] else "")
 
 
-def case_specs(group):
+def _case_specs(group):
     suite = "DISABLED_DigitalisC10"+group
     if group in COMPLEX.GROUPS:return COMPLEX.specs(group)
     if group in SPECIAL_CALLS.GROUPS:return SPECIAL_CALLS.specs(group)
     if group in CALLBACK_CASES:
-        return {key:{"test":suite+"."+test,"vectors":4 if group=="vkcb" else 2}
+        return {key:{"test":suite+"."+test,"vectors":6 if group=="vkcb" else 2}
                 for key,test in CALLBACK_CASES[group].items()}
     return {r["key"]: {"test": f"{suite}.c{ROWS.index(r)}", "vectors": 2*variations(r)}
             for r in rows_for(group)}
@@ -328,12 +351,12 @@ def controls_for(group):
     result = {}
     for label,(key,fault) in CONTROLS.items():
         row = next(r for r in ROWS if r["key"] == key)
-        if GROUPS[row["group"]] == group:
+        if FLAT_GROUPS[row["group"]] == group:
             result[f"negative:c10_{label}"] = (row, fault)
     return result
 
 
-def negative_specs(group):
+def _negative_specs(group):
     if group in COMPLEX.GROUPS:return COMPLEX.negatives(group)
     if group in SPECIAL_CALLS.GROUPS:return SPECIAL_CALLS.negatives(group)
     if group=="vkcb":
@@ -343,6 +366,24 @@ def negative_specs(group):
     return {k: {"test": "DISABLED_DigitalisC10"+group+"."+k.split(":")[1],
                 "vectors":2*variations(r), "fault":fault}
             for k,(r,fault) in controls_for(group).items()}
+
+
+def _combined_specs(group, getter):
+    result = {}
+    for case_group in COMPILE_GROUPS[group]:
+        rows = getter(case_group)
+        if result.keys() & rows.keys():
+            raise ValueError(f"Duplicate ordinary C10 case: {case_group}")
+        result.update(rows)
+    return result
+
+
+def case_specs(group):
+    return _combined_specs(group, _case_specs)
+
+
+def negative_specs(group):
+    return _combined_specs(group, _negative_specs)
 
 
 def emit_case(row, group, key, test, fault=None):
@@ -435,7 +476,7 @@ def emit_case(row, group, key, test, fault=None):
         if not a["pointer"]:
             o.append(f"host.push_back(Bits(h{i}));")
             continue
-        n = "1u"
+        n = f"{a.get('fixed_count',1)}u"
         if a.get("len"):
             ref = next(j for j,v in enumerate(args) if v["name"]==a["len"])
             n=f"count{ref}"
@@ -542,24 +583,16 @@ def callback_sources(bt,api,group):
     if group=="vkcb":
         table=(api/"libvulkan/proxy/trampolines_arm64_to_x86_64-inl.h").read_text()
         custom=json.loads((api/"libvulkan/proxy/custom_trampolines_arm64_to_x86_64.json").read_text())["symbols"]
-        vk=source_prefix((api/"libvulkan/proxy/vulkan_trampolines.cc").read_text(),"}  // namespace berberis")
-        marker="std::mutex g_primary_command_buffer_mutex;"
-        vk=insert(vk,marker,"[[maybe_unused]] "+marker)
-        bridge=insert((HERE/"c9_vulkan_bridge.cc").read_text(),"// @UPSTREAM_VULKAN@",vk)
-        bridge+='\n#include "digitalis_ci_c10_common.h"\nnamespace berberis::c10 {\n'
-        bridge+='GuestAddr Direct(const char* name,uintptr_t target) {\n'
         for key in CALLBACK_CASES[group]:
             n=key.rsplit(":",1)[1]
             if key.startswith("forward:"):
                 m=re.search(r'\{"'+re.escape(n)+r'"\s*,\s*([^,\n]+)',table)
                 if not m or m[1].strip()!="DoCustomTrampolineWithThunk_"+n:
                     raise ValueError(f"Vulkan allocator direct row changed: {n}")
-                bridge+=(f'if(std::strcmp(name,"{n}")==0){{WrapHostFunctionImpl(reinterpret_cast<void*>(target),'
-                         f'DoCustomTrampolineWithThunk_{n},name);return static_cast<GuestAddr>(target);}}\n')
             elif custom.get(n,{}).get("call_method")!="custom_trampoline_with_thunk":
                 raise ValueError(f"Vulkan allocator lookup row changed: {n}")
-        bridge+='return 0;\n}\n}\n'
         files["digitalis_ci_c10_vk_callback.cc"]=(HERE/"c10_vk_callback.cc").read_text()
+        return files
     elif group=="glcb":
         rows=[]
         for lib in ("libGLESv2","libGLESv3"):
@@ -595,8 +628,7 @@ def callback_sources(bt,api,group):
     files["digitalis_ci_c10_cb_bridge.cc"]=bridge
     return files
 
-def fixture_sources(bt, api, group):
-    catalog=validate_catalog()
+def _case_fixture_sources(bt, api, group, catalog):
     if group in COMPLEX.GROUPS:return COMPLEX.fixture_sources(bt,api,group,catalog)
     if group in SPECIAL_CALLS.GROUPS:return SPECIAL_CALLS.fixtures(bt,api,group)
     if group in CALLBACK_CASES:
@@ -614,25 +646,12 @@ def fixture_sources(bt, api, group):
             actual_kind=custom.get(n,{}).get("call_method","ordinary/generated")
             if not catalog[r["key"]][0].endswith(";"+actual_kind):
                 raise ValueError(f"Actual ordinary dynamic Vulkan wrapper changed: {n}")
-    vk = source_prefix((api/"libvulkan/proxy/vulkan_trampolines.cc").read_text(),
-                       "}  // namespace berberis")
-    marker = "std::mutex g_primary_command_buffer_mutex;"
-    vk = insert(vk,marker,"[[maybe_unused]] "+marker)
-    bridge = insert((HERE/"c9_vulkan_bridge.cc").read_text(),"// @UPSTREAM_VULKAN@",vk)
-    bridge += '\n#include "digitalis_ci_c10_common.h"\nnamespace berberis::c10 {\n'
-    bridge += 'GuestAddr Direct(const char* name,uintptr_t target) {\n'
-    for r in rows:
-        if r["route"]=="direct":
-            n=r["name"]
-            bridge += (f'if(std::strcmp(name,"{n}")==0){{WrapHostFunctionImpl(reinterpret_cast<void*>(target),'
-                       f'DoCustomTrampolineWithThunk_{n},name);return static_cast<GuestAddr>(target);}}\n')
-    bridge += '(void)name;(void)target;return 0;\n}\n}\n'
     files = {
         "digitalis_ci_c9_common.h": (HERE/"c9_common.h").read_text(),
         "digitalis_ci_c9_proc_common.h": (HERE/"c9_proc_common.h").read_text(),
         "digitalis_ci_c10_common.h": (HERE/"c10_common.h").read_text(),
         "digitalis_ci_c10_structures.h": structures(),
-        "digitalis_ci_c10_bridge.cc": bridge,
+
     }
     for i,start in enumerate(range(0,len(rows),12)):
         chunk=rows[start:start+12]
@@ -643,6 +662,42 @@ def fixture_sources(bt, api, group):
             for k,(r,fault) in controls_for(group).items():
                 sources.append(emit_case(r,group,k,k.split(":")[1],fault))
         files[f"digitalis_ci_c10_{i}.cc"]="\n".join(sources+["}",""])
+    return files
+
+
+def fixture_sources(bt, api, group):
+    catalog=validate_catalog()
+    # Check that every legacy case subgroup appears exactly once, not
+    # merely that the matrix's total count happens to be unchanged.
+    assigned = [g for groups in COMPILE_GROUPS.values() for g in groups]
+    if len(assigned)!=len(set(assigned)) or set(assigned)!=set(CASE_GROUPS):
+        raise ValueError("Ordinary C10 compilation groups are not a partition")
+    files = {}
+    direct = set()
+    named_extra = set()
+    for case_group in COMPILE_GROUPS[group]:
+        for name, source in _case_fixture_sources(bt,api,case_group,catalog).items():
+            if name.endswith(".cc"):
+                name = "digitalis_ci_c10_"+case_group+"_"+name.removeprefix("digitalis_ci_c10_")
+            if name in files and files[name] != source:
+                raise ValueError(f"Different shared fixture definitions: {name}")
+            files[name] = source
+        if case_group in FLAT_GROUPS or case_group in COMPLEX.GROUPS:
+            rows = rows_for(case_group) if case_group in FLAT_GROUPS else COMPLEX.rows_for(case_group)
+            direct.update(r["name"] for r in rows if r["route"]=="direct")
+            named_extra.update(r["name"] for r in rows if r["route"]=="direct" and r.get("extra"))
+        elif case_group=="vkcb":
+            direct.update(key.rsplit(":",1)[1] for key in CALLBACK_CASES[case_group] if key.startswith("forward:"))
+        elif case_group in ("vkm","vkdebug","vkd","vka","vko","vkandroid"):
+            direct.update(key.rsplit(":",1)[1] for key in SPECIAL_CALLS.CASES[case_group] if key.startswith("forward:"))
+            if case_group=="vkm":
+                direct.add("vkAllocateCommandBuffers")  # ordinary lifecycle setup for vkBeginCommandBuffer
+            if case_group=="vkandroid":
+                named_extra.update(("vkGetAndroidHardwareBufferPropertiesANDROID","vkGetMemoryAndroidHardwareBufferANDROID"))
+    if group in ("vkflat","vxearly","vxlate","vkspecial"):
+        for name, source in bridge_sources(bt,api,direct,named_extra).items():
+            if name in files:raise ValueError(f"Unexpected duplicate Vulkan bridge file {name}")
+            files[name]=source
     return files
 
 

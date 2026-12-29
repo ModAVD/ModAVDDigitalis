@@ -249,7 +249,7 @@ proc:vulkan:vkCmdPushDescriptorSet2KHR	vkGetProcAddr:device;custom_trampoline_wi
 proc:vulkan:vkCmdPushDescriptorSetKHR	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-nested-fields
 proc:vulkan:vkCmdPushDescriptorSetWithTemplate2	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-special-calls
 proc:vulkan:vkCmdPushDescriptorSetWithTemplate2KHR	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-special-calls
-proc:vulkan:vkCmdRefreshObjectsKHR	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-nested-fields
+proc:vulkan:vkCmdRefreshObjectsKHR	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	other Vulkan SC public ABI, not Android Vulkan
 proc:vulkan:vkCmdResolveImage	vkGetProcAddr:device;ordinary/generated	structure-array	candidate-flat-fields
 proc:vulkan:vkCmdResolveImage2	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-nested-fields
 proc:vulkan:vkCmdResolveImage2KHR	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-nested-fields
@@ -453,7 +453,7 @@ proc:vulkan:vkGetBufferOpaqueCaptureAddressKHR	vkGetProcAddr:device;custom_tramp
 proc:vulkan:vkGetBufferOpaqueCaptureDescriptorDataEXT	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-special-calls
 proc:vulkan:vkGetCalibratedTimestampsEXT	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-flat-fields
 proc:vulkan:vkGetCalibratedTimestampsKHR	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-flat-fields
-proc:vulkan:vkGetCommandPoolMemoryConsumption	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-flat-fields
+proc:vulkan:vkGetCommandPoolMemoryConsumption	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	other Vulkan SC public ABI, not Android Vulkan
 proc:vulkan:vkGetCudaModuleCacheNV	vkGetProcAddr:device;ordinary/generated	other public ABI	candidate-nested-fields
 proc:vulkan:vkGetDescriptorEXT	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-special-calls
 proc:vulkan:vkGetDescriptorSetLayoutHostMappingInfoVALVE	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-flat-fields

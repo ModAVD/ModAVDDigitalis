@@ -298,20 +298,23 @@ See `c10-inventory.tsv` for each of the 664 original names, the exact
 product route (direct registered wrapper or procedure-address lookup),
 shape and first-measurement/pending reason. Registry evidence for 58
 non-Android platform entries is the platform attribute and extension
-name in Android17 vk.xml at ee4343a1; vkGetFaultData is Vulkan SC.
-The two direct glGetVkProcAddrNV rows select DoBadTrampoline, and the
-AMD callback's distinct public signature remains pending without
+name in Android17 vk.xml at ee4343a1; vkGetFaultData,
+vkGetCommandPoolMemoryConsumption and vkCmdRefreshObjectsKHR are
+Vulkan SC. The two direct glGetVkProcAddrNV rows select DoBadTrampoline,
+and the AMD callback's distinct public signature remains pending without
 attempting an incompatible callback invocation.
 
-The 600 new ordinary candidates (216 flat, 324 nested, 17 separately
-typed callbacks and 43 specialized calls, 2,508 planned vectors) remain
-pending until independently measured and reviewed. Selected recognized
-public pNext chains are included; unknown/malformed nodes, remaining
-uncovered extension combinations and real platform resources are not.
-No declaration-only or mock setup result is registered as runtime
-evidence. The two C9 ANGLE entries were observed in actual corrected-head
-run 52518990922; #93 owns the ledger change. The C10 inventory remains
-valid whether #93 has already relocated its 58 exact platform rows into
-not-tested.tsv or the original pending ledger still holds them. Full
-scope and limitations are in ../README.md.
+The 598 new ordinary candidates (215 flat, 323 nested, 17 separately
+typed callbacks and 43 specialized calls, 2,726 planned vectors) remain
+pending until independently measured and reviewed. Six compiled groups
+retain the original disjoint case names. Selected recognized public
+pNext chains and ordinary null/non-null allocators are included;
+unknown/malformed nodes, targeted AHB special passthrough-chain
+behavior, remaining uncovered extension combinations and real platform
+resources are not. No declaration-only or mock setup result is registered
+as runtime evidence. The two C9 ANGLE entries were observed in actual
+corrected-head run 52518990922; #93 owns the ledger change. The C10
+inventory remains valid whether #93 has already relocated its 58 exact
+platform rows into not-tested.tsv or the original pending ledger still
+holds them. Full scope and limitations are in ../README.md.
 

@@ -181,5 +181,5 @@ if __name__=="__main__":
     s=sub.add_parser("summary");s.add_argument("root",type=Path);s.add_argument("inventory",type=Path)
     a=p.parse_args()
     validate_catalog()
-    code=run(a.root,a.manifest,a.out,a.group,a.inventory) if a.action=="run" else summary(a.root,a.inventory)
+    code=run(a.root.resolve(),a.manifest,a.out,a.group,a.inventory) if a.action=="run" else summary(a.root,a.inventory)
     raise SystemExit(code)

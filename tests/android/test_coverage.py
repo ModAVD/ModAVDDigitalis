@@ -1397,6 +1397,7 @@ class CoveragePolicy(unittest.TestCase):
                                     prior_checked, {candidate})
         self.assertRaises(ValueError, excluded_graphics,
                           "proc:vulkan:vkFake*\t2\t0123456789abcdef\tNot an exact row")
+        self.assertEqual(len(GROUPS),6)
         candidates=set()
         inputs=[proxy/"Android.bp",proxy/"digitalis_extra_libegl_trampolines.cc",
                 proxy/"digitalis_extra_libvulkan_trampolines.cc"]
@@ -1425,6 +1426,14 @@ class CoveragePolicy(unittest.TestCase):
                 candidates.update(plan["cases"])
                 files={n:libs/proxy/n for n in plan["fixture_sha256"]}
                 self.assertTrue(all(p.is_file() for p in files.values()))
+                if group in ("vkflat","vxearly","vxlate","vkspecial"):
+                    primary=files["digitalis_ci_c10_vulkan_bridge.cc"].read_text()
+                    self.assertNotIn("kDigitalisLibVulkanOverrides",primary)
+                    self.assertEqual(primary.count("GuestAddr Direct("),1)
+                    if group!="vkflat":
+                        extra=files["digitalis_ci_c10_vulkan_extra.cc"].read_text()
+                        self.assertIn("C10FindVulkanExtra(",extra)
+                        self.assertNotIn("REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES(",extra)
                 for name,p in files.items():
                     self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(),plan["fixture_sha256"][name])
                 self.assertEqual(validate_cpp_sources({n:p.read_text() for n,p in files.items()}),len(files))
@@ -1438,7 +1447,8 @@ class CoveragePolicy(unittest.TestCase):
                 for relative in inputs:
                     if relative!=proxy/"Android.bp":
                         self.assertEqual((libs/relative).read_bytes(),(root/relative).read_bytes())
-        self.assertEqual(len(candidates),600)
+        self.assertEqual(len(candidates),598)
+        self.assertEqual(sum(spec["vectors"] for group in GROUPS for spec in case_specs(group).values()),2726)
         self.assertTrue(candidates <= pending)
         self.assertFalse(candidates & checked)
         self.assertEqual(candidates,{k for k,v in catalog.items() if v[2].startswith("candidate-")})

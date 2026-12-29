@@ -3,6 +3,8 @@
 #pragma once
 #define VK_ENABLE_BETA_EXTENSIONS 1
 #include <vulkan/vulkan.h>
+#include <hardware/hwvulkan.h>
+#include <vulkan/vk_android_native_buffer.h>
 #include "digitalis_ci_c9_proc_common.h"
 #include <algorithm>
 #include <initializer_list>

@@ -104,45 +104,12 @@ def fixtures(bt,api,group):
         files["digitalis_ci_c10_egl_special_bridge.cc"]=bridge
         files["digitalis_ci_c10_egl_special.cc"]=(HERE/"c10_egl_special.cc").read_text()
     elif group in ("vkm","vkdebug","vkd","vka","vko","vkandroid"):
-        table=(api/"libvulkan/proxy/trampolines_arm64_to_x86_64-inl.h").read_text()
-        vk=source_prefix((api/"libvulkan/proxy/vulkan_trampolines.cc").read_text(),"}  // namespace berberis")
-        marker="std::mutex g_primary_command_buffer_mutex;"
-        vk=insert(vk,marker,"[[maybe_unused]] "+marker)
-        bridge=insert((HERE/"c9_vulkan_bridge.cc").read_text(),"// @UPSTREAM_VULKAN@",vk)
-        named=("vkGetAndroidHardwareBufferPropertiesANDROID","vkGetMemoryAndroidHardwareBufferANDROID") if group=="vkandroid" else ()
-        if named:
-            extra=(bt/"android_api/digitalis_extra_proxy/digitalis_extra_libvulkan_trampolines.cc").read_text()
-            for n in named:
-                if not re.search(r'\{"'+re.escape(n)+r'"\s*,\s*DoTrampoline_'+re.escape(n)+r'\s*,\s*nullptr\}',extra):
-                    raise ValueError(f"Actual ordinary extra row changed: {n}")
-            extra=insert(extra,'REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("libvulkan.so", kDigitalisLibVulkanOverrides)',
-                         "// Actual named wrapper, normal base structures only.")
-            bridge+="\n"+extra+"\n"
-        bridge+='\n#include "digitalis_ci_c10_common.h"\nnamespace berberis::c10 {\n'
-        bridge+='GuestAddr Direct(const char* name,uintptr_t target) {\n'
-        if group in ("vkm","vkd","vkandroid"):
-            names={"vkm":("vkBeginCommandBuffer","vkAllocateCommandBuffers"),
-                   "vkd":("vkCmdPushDescriptorSetWithTemplate2",),
-                   "vkandroid":("vkCreateAndroidSurfaceKHR",)+named}[group]
-            for n in names:
-                match=re.search(r'\{"'+re.escape(n)+r'"\s*,\s*([^,\n]+)',table)
-                if not match or match[1].strip()!="DoCustomTrampolineWithThunk_"+n:
-                    raise ValueError(f"Actual ordinary lifecycle row changed: {n}")
-                if n in named:
-                    bridge+=(f'if(std::strcmp(name,"{n}")==0){{static ChainedTrampoline chain;'
-                             f'chain={{DoCustomTrampolineWithThunk_{n},reinterpret_cast<void*>(target)}};'
-                             f'MakeTrampolineCallable(static_cast<GuestAddr>(target),false,DoTrampoline_{n},&chain,name);'
-                             f'return static_cast<GuestAddr>(target);}}\n')
-                else:
-                    bridge+=(f'if(std::strcmp(name,"{n}")==0){{WrapHostFunctionImpl(reinterpret_cast<void*>(target),'
-                             f'DoCustomTrampolineWithThunk_{n},name);return static_cast<GuestAddr>(target);}}\n')
+        # The group-level Vulkan bridge is built once by c10_prepare.
         if group=="vkm":
             files["digitalis_ci_c10_vk_manual.cc"]=(HERE/"c10_vk_manual.cc").read_text()
         else:
             files["digitalis_ci_c10_complex_common.h"]=(HERE/"c10_complex_common.h").read_text()
             stem={"vkdebug":"debug","vkd":"descriptor","vka":"acceleration","vko":"opaque","vkandroid":"android"}[group]
             files[f"digitalis_ci_c10_vk_{stem}.cc"]=(HERE/f"c10_vk_{stem}.cc").read_text()
-        bridge+='(void)name;(void)target;return 0;\n}\n}\n'
-        files["digitalis_ci_c10_vk_special_bridge.cc"]=bridge
     else:raise ValueError(group)
     return files

@@ -312,7 +312,7 @@ def variant_count(t,seen=None):
 
 def variants(r):
     base=3 if any(linked(a) or has_count(a["base"]) for a in r["args"]) else 1
-    return max(base,*(variant_count(a["base"]) for a in r["args"]))
+    return max(base,2 if r["allocator"] else 1,*(variant_count(a["base"]) for a in r["args"]))
 
 
 def rows_for(group):
@@ -343,6 +343,8 @@ def count_member(row,ref,host=False,obj=""):
 
 
 def top_count(row,i,host=False,obj=""):
+    if kind(row["args"][i])=="allocator":
+        return "(variation==1?0u:1u)"
     ref=linked(row["args"][i])
     return f"Extent({count_member(row,ref,host,obj)})" if ref else "1u"
 
@@ -412,7 +414,7 @@ def emit_case(row,group,key,test,negative=False):
     for i,a in enumerate(args):
         k=kind(a)
         if not a["depth"] or k=="opaquevalue":o.append(read_storage(a,f"a{i}","w"));continue
-        if k=="allocator":o.append("allocator.Expected(w);");continue
+        if k=="allocator":o.append("if(variation==1)w.push_back(0);else allocator.Expected(w);");continue
         if k=="text":o.append(f"ReadText(a{i}.data.data(),w);");continue
         n=top_count(row,i)
         if k=="texts":o.append(f"ReadTextArray({n}?a{i}.data.data():nullptr,{n},w);");continue
@@ -509,7 +511,7 @@ def emit_case(row,group,key,test,negative=False):
 
 
 def fixture_sources(bt,api,group,catalog):
-    from dynamic_forwarding import source_prefix
+
     from custom_forwarding import insert
     table=(api/"libvulkan/proxy/trampolines_arm64_to_x86_64-inl.h").read_text()
     custom=json.loads((api/"libvulkan/proxy/custom_trampolines_arm64_to_x86_64.json").read_text())["symbols"]
@@ -524,33 +526,6 @@ def fixture_sources(bt,api,group,catalog):
             chosen=custom.get(n,{}).get("call_method","ordinary/generated")
             if not catalog[r["key"]][0].endswith(";"+chosen):
                 raise ValueError(f"Actual ordinary lookup Vulkan wrapper changed: {n}")
-    vk=source_prefix((api/"libvulkan/proxy/vulkan_trampolines.cc").read_text(),"}  // namespace berberis")
-    marker="std::mutex g_primary_command_buffer_mutex;"
-    vk=insert(vk,marker,"[[maybe_unused]] "+marker)
-    bridge=insert((HERE/"c9_vulkan_bridge.cc").read_text(),"// @UPSTREAM_VULKAN@",vk)
-    named_rows=[r for r in rows if r["route"]=="direct" and r.get("extra")]
-    if named_rows:
-        extra=(bt/"android_api/digitalis_extra_proxy/digitalis_extra_libvulkan_trampolines.cc").read_text()
-        for r in named_rows:
-            if not re.search(r'\{"'+re.escape(r["name"])+r'"\s*,\s*DoTrampoline_'+re.escape(r["name"])+r'\s*,\s*nullptr\}',extra):
-                raise ValueError(f"Actual ordinary extra row changed: {r['name']}")
-        extra=insert(extra,'REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("libvulkan.so", kDigitalisLibVulkanOverrides)',
-                     "// Use the actual named wrapper in the ordinary local fixture.")
-        bridge+="\n"+extra+"\n"
-    bridge+='\n#include "digitalis_ci_c10_common.h"\nnamespace berberis::c10 {\n'
-    bridge+='GuestAddr Direct(const char* name,uintptr_t target) {\n'
-    for r in rows:
-        if r["route"]=="direct":
-            n=r["name"]
-            if r.get("extra"):
-                bridge+=(f'if(std::strcmp(name,"{n}")==0){{static ChainedTrampoline chain;'
-                         f'chain={{DoCustomTrampolineWithThunk_{n},reinterpret_cast<void*>(target)}};'
-                         f'MakeTrampolineCallable(static_cast<GuestAddr>(target),false,DoTrampoline_{n},&chain,name);'
-                         f'return static_cast<GuestAddr>(target);}}\n')
-            else:
-                bridge+=(f'if(std::strcmp(name,"{n}")==0){{WrapHostFunctionImpl(reinterpret_cast<void*>(target),'
-                         f'DoCustomTrampolineWithThunk_{n},name);return static_cast<GuestAddr>(target);}}\n')
-    bridge+='(void)name;(void)target;return 0;\n}\n}\n'
     callbacks=insert((HERE/"remaining_callback_common.h").read_text(),"void OrdinaryReceipt(",
                      "[[maybe_unused]] void OrdinaryReceipt(")
     files={
@@ -561,7 +536,7 @@ def fixture_sources(bt,api,group,catalog):
         "digitalis_ci_c10_complex_common.h":(HERE/"c10_complex_common.h").read_text(),
         "digitalis_ci_c10_special_fields.h":(HERE/"c10_special_fields.h").read_text(),
         "digitalis_ci_c10_complex_structs.h":structs(),
-        "digitalis_ci_c10_complex_bridge.cc":bridge,
+
     }
     for i,start in enumerate(range(0,len(rows),8)):
         chunk=rows[start:start+8]

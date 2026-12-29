@@ -639,8 +639,8 @@ at the C9 starting head (518 Vulkan dynamic procedures, 127 Vulkan
 forwarding entries, 11 EGL procedures, and four direct entries each
 in GLESv2 and GLESv3). Each row identifies the actual direct registry
 entry, dynamic lookup category and generated/handwritten or Digitalis
-extra wrapper. There are 59 non-Android-platform/ABI rows (58 explicit
-platform extensions and one Vulkan SC procedure). Three additional
+extra wrapper. There are 61 non-Android-platform/ABI rows (58 explicit
+platform extensions and three Vulkan SC procedures). Three additional
 rows have no safe supported invocation: two direct glGetVkProcAddrNV
 entries select DoBadTrampoline, and the public AMD debug-callback
 signature does not match the ordinary callback fixture. All remain
@@ -648,41 +648,40 @@ pending (or explicitly not tested, if #93 is already merged). The two
 C9 ANGLE keys measured equal in the prior corrected-head CI; #93 owns
 their ledger registration. This C10 change adds no registrations.
 
-This first C10 cohort plans **600 still-pending keys** and **2,508
+This first C10 cohort plans **598 still-pending keys** and **2,726
 ordinary value vectors**, including separate direct and proc routes:
 
-| Fixture group | Keys | Planned vectors |
+| Compile / receipt group | Keys | Planned vectors |
 | --- | ---: | ---: |
-| vk0 | 73 | 302 |
-| vk1 | 73 | 314 |
-| vk2 | 70 | 280 |
-| vx0 | 55 | 240 |
-| vx1 | 54 | 248 |
-| vx2 | 54 | 240 |
-| vx3 | 54 | 238 |
-| vx4 | 54 | 234 |
-| vx5 | 53 | 214 |
-| vkcb | 12 | 48 |
-| glcb | 5 | 10 |
-| gx2 | 2 | 4 |
-| gx3 | 2 | 4 |
-| vkm | 6 | 20 |
-| vkdebug | 2 | 4 |
-| vkd | 6 | 30 |
-| vka | 4 | 24 |
-| vko | 10 | 28 |
-| vkandroid | 6 | 16 |
-| eglx | 5 | 10 |
-| Total | 600 | 2508 |
+| vkflat | 215 | 894 |
+| vxearly | 162 | 824 |
+| vxlate | 161 | 786 |
+| vkspecial | 46 | 194 |
+| glpair2 | 7 | 14 |
+| glpair3 | 7 | 14 |
+| Total | 598 | 2726 |
 
-This extends the first 233 candidates by 367. There are 216 flat/by-value
-structure and bounded top-level array candidates, 324 nested-field and
-allocator candidates, 17 separately typed ordinary callback candidates,
-and 43 specialized descriptor, geometry, ordinary local lifecycle,
-opaque mock-result, Android base-structure or callback candidates.
-The local opaque result sizes are mock contracts, not actual GPU
-capture-data sizes. There is no driver, device, graphics service,
-external native resource or actual kernel launch involved.
+Twenty distinct original case groups keep their GTest/receipt names.
+Six compilation groups share common test-only sources across those
+groups (matrix max-parallel four); the two GLES local driver fakes
+remain in different binaries. There are 215 flat/by-value structure
+and bounded top-level array candidates, 323 nested-field and allocator
+candidates, 17 separately typed callbacks, and 43 specialized descriptor,
+geometry, ordinary local lifecycle, opaque mock-result, Android
+base-structure or callback candidates. The local opaque result sizes are
+mock contracts, not actual GPU capture-data sizes. There is no actual
+driver, device, graphics service, external native resource or CUDA launch.
+
+The exact public Vulkan registry and normal typed arguments determine
+the value oracle; the Vulkan SC-only commands and types are not in the
+Android fixtures. Android's public native-buffer declarations supply
+the two gralloc types. The fixed two-element fragment combiner array
+is passed and compared as an array, not a scalar. The extra Vulkan
+table is compiled in a separate test-only translation unit. Its actual
+row supplies the normal named extra wrapper; the ordinary primary
+direct fixtures select the actual registry wrapper and call a local fake
+target, not the shipping ProxyLibraryBuilder installation path. The
+existing proxy-library builder tests cover installation separately.
 
 Seven genuine changed-input controls cover ordinary field and array
 values, a shorter recognized public chain, allocator and debug callback
@@ -708,9 +707,17 @@ cases are null/single. All other roots remain null-only. Unknown or
 malformed sType, invalid pointers, protection/bypass cases and actual
 device resources are not exercised. This is not exhaustive coverage of
 all permitted extension combinations or all opaque-output contracts.
-Allocator callbacks exercise each of the five ordinary public signatures;
-the separate repeated GL debug fixtures also exercise unregister and a
-dispatch opportunity without invoking a removed callback.
+The three named Android extra create/allocate entries have ordinary
+null-allocator base/recognized-chain variants; targeted AHB special
+passthrough-chain behavior is not a measured candidate variant.
+The 149 typed allocator candidates exercise both non-null callbacks
+and the ordinary default allocator. The separate create/destroy
+allocator fixtures include null as well as two real callback uses.
+GL debug registers twice and checks the ordinary null unregister
+arguments and pointer results. Vulkan debug callbacks check actual
+registration, delivery values and normal destroy handle/allocator
+arguments; synthetic host lifetime is not evidence that the product
+cannot invoke a destroyed callback.
 
 No new C10 key is counted as tested before hosted value evidence
 and review, regardless of planned coverage. All new C10 builds and

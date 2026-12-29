@@ -10,7 +10,7 @@ using FF=::PFN_vkFreeFunction;
 using IF=::PFN_vkInternalAllocationNotification;
 // The public internal-allocation and internal-free signatures agree.
 static_assert(std::is_same_v<IF,::PFN_vkInternalFreeNotification>);
-alignas(128) std::array<std::array<unsigned char,256>,10> storage{};
+alignas(128) std::array<std::array<unsigned char,256>,12> storage{};
 CallbackRecord* cookie;
 Words host;
 unsigned seed,iteration;
@@ -105,8 +105,10 @@ void Check(const char* key,const char* name,bool direct,bool bad=false) {
   swap_allocator_args=bad;
   // Two independent sets, each passing the same live owned callbacks twice
   // (not a stale function or a real allocation). No pointer outlives the test.
-  for(seed=0;seed<2;++seed)for(unsigned repeat=0;repeat<2;++repeat) {
-    iteration=2*seed+repeat;host.clear();host_calls=0;
+  const unsigned repetitions=bad?2:3;
+  for(seed=0;seed<2;++seed)for(unsigned repeat=0;repeat<repetitions;++repeat) {
+    const bool present=repeat<2;
+    iteration=repetitions*seed+repeat;host.clear();host_calls=0;
     auto device=reinterpret_cast<::VkDevice>(storage[seed+4].data());
     Block<I> info{};
     info.data[0].sType=CreateType<I>();
@@ -118,14 +120,14 @@ void Check(const char* key,const char* name,bool direct,bool bad=false) {
     frame.Put(device);
     if constexpr(Create) {
       target=Bits(&FakeCreate<I,H>);
-      frame.Put(&info.data[0]);frame.Put(&allocator);frame.Put(&out.data[0]);
+      frame.Put(&info.data[0]);frame.Put(present?&allocator:nullptr);frame.Put(&out.data[0]);
       expected_host.insert(expected_host.end(),{1,Bits(CreateType<I>()),0,Flags<I>()});
     } else {
       target=Bits(&FakeDestroy<H>);
-      frame.Put(OutputHandle<H>());frame.Put(&allocator);
+      frame.Put(OutputHandle<H>());frame.Put(present?&allocator:nullptr);
       expected_host.push_back(Bits(OutputHandle<H>()));
     }
-    AppendExpectedAllocator(expected_host);
+    if(present)AppendExpectedAllocator(expected_host);else expected_host.push_back(0);
     if constexpr(Create)expected_host.push_back(1);
     const uintptr_t handle=direct?0:Bits(device);
     auto lookup=Lookup(name,target,Route::Device,handle,direct);
@@ -143,7 +145,7 @@ void Check(const char* key,const char* name,bool direct,bool bad=false) {
       a.insert(a.end(),{Bits(info.data[0].sType),info.data[0].pNext!=nullptr,
                         Bits(info.data[0].flags),Bits(out.data[1]),Bits(out.data[2])});
     }
-    Receipt(key,2*seed+repeat,e,a);
+    Receipt(key,repetitions*seed+repeat,e,a);
   }
   swap_allocator_args=false;
 }
