@@ -3,6 +3,7 @@
 // No real JVM, login, platform service, protection or exceptional foreign state.
 #include "digitalis_ci_c9_common.h"
 #include <jni.h>
+#include <jvmti.h>
 #include "berberis/guest_abi/function_wrappers.h"
 #include "berberis/guest_abi/guest_params.h"
 #include "berberis/jni/jni_trampolines.h"
@@ -256,8 +257,10 @@ jint VmDaemon(JavaVM* vm,JNIEnv** env,void* args) {
   if(env) { *env=&host_env[vector_id]; }
   return JNI_OK;
 }
+jvmtiEnv ti_env{};
 jint VmGetEnv(JavaVM* vm,void** env,jint version) {
   ++calls; observed={0x106,Bits(vm),env!=nullptr,Semantic(version)};
+  if(env && version==JVMTI_VERSION_1_2) { *env=&ti_env; return JNI_OK; }
   if(env) { *env=&host_env[vector_id]; }
   return JNI_OK;
 }
@@ -291,6 +294,63 @@ void Init() {
   guest_vm=reinterpret_cast<JavaVM*>(ToGuestAddr(ToGuestJavaVM(&host_vm)));
   ASSERT_NE(guest_vm,&host_vm);
   ASSERT_NE(guest_vm,nullptr);
+}
+
+// Structures with callbacks that a JVMTI agent may pass as null, or shorter than
+// the host's. Part of the GetEnv case, which is how an agent gets its jvmtiEnv.
+jvmtiInterface_1_ ti_table{};
+Words ti_seen;
+jvmtiError JNICALL TiSetEventCallbacks(jvmtiEnv* env,const jvmtiEventCallbacks* cb,jint size) {
+  ti_seen={Bits(env),cb!=nullptr,Semantic(size),cb?Bits(cb->VMInit):0,cb?Bits(cb->VMDeath):0};
+  return JVMTI_ERROR_NONE;
+}
+jvmtiError JNICALL TiFollowReferences(jvmtiEnv* env,jint filter,jclass klass,jobject initial,
+                                      const jvmtiHeapCallbacks* cb,const void* data) {
+  ti_seen={Bits(env),Semantic(filter),Bits(klass),Bits(initial),cb!=nullptr,Bits(data)};
+  return cb?JVMTI_ERROR_NONE:JVMTI_ERROR_NULL_POINTER;
+}
+jvmtiError JNICALL TiIterateThroughHeap(jvmtiEnv* env,jint filter,jclass klass,
+                                        const jvmtiHeapCallbacks* cb,const void* data) {
+  ti_seen={Bits(env),Semantic(filter),Bits(klass),cb!=nullptr,Bits(data)};
+  return cb?JVMTI_ERROR_NONE:JVMTI_ERROR_NULL_POINTER;
+}
+void CheckJvmtiCallbacks() {
+  ti_table.SetEventCallbacks=&TiSetEventCallbacks;
+  ti_table.FollowReferences=&TiFollowReferences;
+  ti_table.IterateThroughHeap=&TiIterateThroughHeap;
+  ti_env.functions=&ti_table;
+  void* env=nullptr;
+  Frame get; get.Put(guest_vm); get.Put(&env); get.Put(static_cast<jint>(JVMTI_VERSION_1_2));
+  ASSERT_TRUE(get.Invoke(Bits(guest_vm->functions->GetEnv)));
+  ASSERT_EQ(env,&ti_env);
+
+  auto set=[&](const void* callbacks,jint size) {
+    Frame f; f.Put(env); f.Put(callbacks); f.Put(size);
+    EXPECT_TRUE(f.Invoke(Bits(ti_table.SetEventCallbacks)));
+    EXPECT_EQ(f.Result<jvmtiError>(),Bits(JVMTI_ERROR_NONE));
+  };
+  set(nullptr,0);
+  EXPECT_EQ(ti_seen,(Words{Bits(env),0,0,0,0}));
+  // One callback, and then something that is not one.
+  constexpr jint kOneCallback=sizeof(void*);
+  uint32_t code[]={0xd65f03c0};  // ret
+  const uint64_t table_of_one[]={MakeGuestExecRegion(code),0x5a5a5a5a5a5a5a5a};
+  set(table_of_one,kOneCallback);
+  ASSERT_EQ(ti_seen.size(),5u);
+  EXPECT_NE(ti_seen[3],0u);
+  EXPECT_EQ(ti_seen,(Words{Bits(env),1,Semantic(kOneCallback),ti_seen[3],0}));
+
+  auto klass=Argument<jclass>(1); auto object=Argument<jobject>(2); auto data=Argument<void*>(3);
+  Frame follow; follow.Put(env); follow.Put(static_cast<jint>(4)); follow.Put(klass);
+  follow.Put(object); follow.Put(static_cast<void*>(nullptr)); follow.Put(data);
+  EXPECT_TRUE(follow.Invoke(Bits(ti_table.FollowReferences)));
+  EXPECT_EQ(ti_seen,(Words{Bits(env),4,Bits(klass),Bits(object),0,Bits(data)}));
+  EXPECT_EQ(follow.Result<jvmtiError>(),Bits(JVMTI_ERROR_NULL_POINTER));
+  Frame heap; heap.Put(env); heap.Put(static_cast<jint>(4)); heap.Put(klass);
+  heap.Put(static_cast<void*>(nullptr)); heap.Put(data);
+  EXPECT_TRUE(heap.Invoke(Bits(ti_table.IterateThroughHeap)));
+  EXPECT_EQ(ti_seen,(Words{Bits(env),4,Bits(klass),0,Bits(data)}));
+  EXPECT_EQ(heap.Result<jvmtiError>(),Bits(JVMTI_ERROR_NULL_POINTER));
 }
 
 // @TESTS@

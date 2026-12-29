@@ -184,8 +184,13 @@ void DoTrampoline_jvmtiEnv_FollowReferences(HostCode /* callee */, ProcessState*
   jvmtiEnv* arg_0 = ToHostJvmtiEnv(arg_env);
   auto&& [ret] = GuestReturnReference<PFN_callee>(state);
 
-  auto host_callbacks = WrapGuestJvmtiHeapCallbacks(callbacks);
-  ret = arg_0->functions->FollowReferences(arg_0, arg_1, arg_2, arg_3, &host_callbacks, arg_5);
+  // The host reports null callbacks as an error.
+  jvmtiHeapCallbacks host_callbacks{};
+  if (callbacks != nullptr) {
+    host_callbacks = WrapGuestJvmtiHeapCallbacks(callbacks);
+  }
+  ret = arg_0->functions->FollowReferences(
+      arg_0, arg_1, arg_2, arg_3, callbacks != nullptr ? &host_callbacks : nullptr, arg_5);
 }
 
 void DoTrampoline_jvmtiEnv_IterateThroughHeap(HostCode /* callee */, ProcessState* state) {
@@ -195,8 +200,13 @@ void DoTrampoline_jvmtiEnv_IterateThroughHeap(HostCode /* callee */, ProcessStat
   jvmtiEnv* arg_0 = ToHostJvmtiEnv(arg_env);
   auto&& [ret] = GuestReturnReference<PFN_callee>(state);
 
-  auto host_callbacks = WrapGuestJvmtiHeapCallbacks(callbacks);
-  ret = arg_0->functions->IterateThroughHeap(arg_0, arg_1, arg_2, &host_callbacks, arg_4);
+  // The host reports null callbacks as an error.
+  jvmtiHeapCallbacks host_callbacks{};
+  if (callbacks != nullptr) {
+    host_callbacks = WrapGuestJvmtiHeapCallbacks(callbacks);
+  }
+  ret = arg_0->functions->IterateThroughHeap(
+      arg_0, arg_1, arg_2, callbacks != nullptr ? &host_callbacks : nullptr, arg_4);
 }
 
 void DoTrampoline_jvmtiEnv_SetEventCallbacks(HostCode /* callee */, ProcessState* state) {
@@ -206,8 +216,17 @@ void DoTrampoline_jvmtiEnv_SetEventCallbacks(HostCode /* callee */, ProcessState
   jvmtiEnv* arg_0 = ToHostJvmtiEnv(arg_env);
   auto&& [ret] = GuestReturnReference<PFN_callee>(state);
 
-  auto host_callbacks = WrapGuestJvmtiEventCallbacks(guest_callbacks);
-  ret = arg_0->functions->SetEventCallbacks(arg_0, &host_callbacks, arg_2);
+  // Null removes the callbacks. An agent built with an older jvmti.h has a shorter structure and
+  // says so with its size: what follows it is not a callback.
+  jvmtiEventCallbacks host_callbacks{};
+  if (guest_callbacks != nullptr && arg_2 > 0) {
+    jvmtiEventCallbacks known_callbacks{};
+    size_t size = std::min(sizeof(known_callbacks), static_cast<size_t>(arg_2));
+    memcpy(&known_callbacks, ToHostAddr(guest_callbacks), size - size % sizeof(void*));
+    host_callbacks = WrapGuestJvmtiEventCallbacks(&known_callbacks);
+  }
+  ret = arg_0->functions->SetEventCallbacks(
+      arg_0, guest_callbacks != nullptr ? &host_callbacks : nullptr, arg_2);
 }
 
 void DoTrampoline_jvmtiEnv_GetExtensionFunctions(HostCode /* callee */, ProcessState* state) {
