@@ -8,7 +8,7 @@ import signal
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle,descriptors,check,sigill_protocol,severity,guest_caps,known_outcomes,word_lists
+import oracle,descriptors,check,sigill_protocol,severity,guest_caps,known_outcomes,word_lists,machines
 
 
 def system_registers(corpus,tier,by_key):
@@ -108,6 +108,7 @@ def main():
                 memory_excluded.append(f"{w}\t{mn}\t{why}\tuncertain-operand-only; not a value pass")
     Path("memory-operand-constraints.tsv").write_text("\n".join(memory_excluded)+"\n")
     by_key={}
+    natives=dict.fromkeys(descriptors.CATEGORIES)
     mode_totals={}
     heavy_only_full=sum(defined and heavy and not lite for defined,lite,heavy in support.values())
     heavy_only_passed=[]
@@ -134,6 +135,11 @@ def main():
     branch_pending_modes=[]
     branch_edges=[]
     for category in descriptors.CATEGORIES:
+        native=a.refs/category/"native.json"
+        if native.is_file():
+            report=json.loads(native.read_text())
+            natives[category]={"machine":report.get("machine"),
+                               "rows":{key:{"status":row.get("status")} for key,row in report["rows"].items()}}
         try:
             manifest=json.loads((a.refs/category/"manifest.json").read_text())
             entries={e["key"]:e for c in manifest["chunks"] for e in c["entries"]}
@@ -550,7 +556,9 @@ def main():
     with Path("guest-sigill-claims.jsonl").open("w") as f:
         for r in sigill_rows: f.write(json.dumps(r,separators=(",",":"))+"\n")
     default_lines=default_value_table(by_key)
-    lines=["# ARM64 comparisons",*default_lines,"",*severity_lines,"", "## Actual guest SIGILL and advertised support",
+    # First, so that a truncated step summary still has it.
+    machine_lines=machines.report(natives,errors)
+    lines=["# ARM64 comparisons",*machine_lines,"",*default_lines,"",*severity_lines,"", "## Actual guest SIGILL and advertised support",
            "An independent numeric oracle, decoder-defined status and advertised feature claims are distinct. These are never value passes.","",
            "Guest HWCAP words and guest-visible Features (not host capabilities): `guest-sigill-claims.jsonl`.","",
            "| Encoding | Instruction | Mode | Decoder defined | Independent source | Required feature | Guest HWCAP | Guest Features | Result class |",
@@ -558,7 +566,7 @@ def main():
     for r in sigill_rows:
         lines.append(f"| `{r['key']}` | {r['asm']} | {r['mode']} | {r['defined']} | {r['reference']} | "+
                      f"{','.join(r['required'] or ['unknown'])} | {r['auxv']} | {r['cpuinfo']} | {r['class']} ({r['status']}) |")
-    severity_index_at=len(default_lines)+len(severity_lines)+2
+    severity_index_at=len(machine_lines)+1+len(default_lines)+len(severity_lines)+2
     lines.extend(["", "## A7 advertised optional features that faulted"])
     for key,mode in sorted(advertised_missing):
         r=by_key[key][mode]
