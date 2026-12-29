@@ -31532,6 +31532,32 @@ inline uint32_t LoadFp32LaneBits(const CPUState& cpu, uint8_t v, uint8_t lane) {
   return bits;
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, BfdotRoundsPairToOddAndPreservesFlags) {
+  static const uint32_t code[] = {BfdotVec(0, 1, 2, true)};
+  const auto saved = _mm_getcsr();
+  // 1 + 2^-24 rounds to the odd neighbor before subtracting 1. The
+  // second lane rounds the final addition to odd, even in truncate mode.
+  state_.cpu.v[0] = 0x3f800000bf800000ULL;
+  state_.cpu.v[1] = 0x0000338033803f80ULL;
+  state_.cpu.v[2] = 0x00003f803f803f80ULL;
+  // Inf * zero gives the default NaN. A subnormal input is flushed.
+  StoreBf16Lane(state_.cpu, 1, 4, 0x7f80);
+  StoreBf16Lane(state_.cpu, 1, 6, 1);
+  StoreBf16Lane(state_.cpu, 2, 6, 0x7f7f);
+  state_.cpu.emulated_fpsr = 2;
+  state_.cpu.cached_fpcr = 3u << 22;
+  _mm_setcsr(0x7f80u);
+  const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+  const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 0), 0x34000000u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 1), 0x3f800001u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 2), 0x7fc00000u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 3), 0u);
+  EXPECT_EQ(flags, 2u);
+}
+
 // BFDOT vector Q=0 — 2 output lanes from 4 BF16 pairs.
 // lane0 = Vd[0] + (n0*m0 + n1*m1); lane1 = Vd[1] + (n2*m2 + n3*m3).
 // Upper 64 of Vd must be zeroed regardless of pre-existing content.
@@ -31750,6 +31776,26 @@ constexpr uint32_t BfmlalIdx(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t idx,
 // BFMLALB vector: B picks the EVEN BF16 lanes (h[0], h[2], h[4], h[6]).
 // Pollute the ODD lanes of Vn and Vm with qNaN to prove only the evens
 // are read.
+TEST_F(Arm64LiteTranslateRegionTest, BfmlaltIndexedFusesBeforeOverflow) {
+  static const uint32_t code[] = {BfmlalIdx(0, 1, 0, 7, true)};
+  // Vm aliases Vd. Multiply the largest finite BF16 by 2, then add
+  // its negation. A separate multiply would overflow and set OFC/IXC.
+  state_.cpu.v[0] = 0x00000000ff7f0000ULL;
+  StoreBf16Lane(state_.cpu, 0, 7, 0x4000);
+  state_.cpu.v[1] = 0x7f8100007f7f0000ULL;
+  const auto saved = _mm_getcsr();
+  state_.cpu.emulated_fpsr = 0;
+  state_.cpu.cached_fpcr = 0;
+  _mm_setcsr(0x1f80u);
+  const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+  const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 0), 0x7f7f0000u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 1), 0x7fc10000u);
+  EXPECT_EQ(flags, 1u);  // Only the signaling NaN in lane 1 raises IOC.
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, BfmlalbVecBasic) {
   state_.cpu.v[1] = 0;
   state_.cpu.v[2] = 0;

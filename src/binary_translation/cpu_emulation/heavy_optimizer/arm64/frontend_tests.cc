@@ -11050,6 +11050,18 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, BfdotIndexed4S) {
   EXPECT_EQ(VUpperHi64(&state_, 0), 0x4160000041600000ULL);
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, BfdotIndexedReadsAliasedHighPair) {
+  static const uint32_t code[] = {0x0f60f820u};  // bfdot v0.2s, v1.4h, v0.2h[3]
+  SetV128(&state_, 0, 0x800000003f800000ULL, 0x3f803f8000000000ULL);
+  SetV128(&state_, 1, 0x8000800000003380ULL, 0);
+  bool ok = false;
+  RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+  ASSERT_TRUE(ok);
+  // 1 + 2^-24 rounds to odd. Three negative zeroes sum to -0.
+  EXPECT_EQ(VLo64(&state_, 0), 0x800000003f800001ULL);
+  EXPECT_EQ(VUpperHi64(&state_, 0), 0u);
+}
+
 // ---- BFMMLA (.4s, Q=1 only) ----
 TEST_F(Arm64HeavyOptimizerFrontendTest, BfmmlaBasic) {
   static const uint32_t code[] = {0x6E42EC20u};  // bfmmla v0.4s, v1.8h, v2.8h

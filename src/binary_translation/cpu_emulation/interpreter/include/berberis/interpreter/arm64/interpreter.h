@@ -60,6 +60,24 @@ constexpr uint32_t PackFpEstimateArgs(uint8_t rd,
 // Only touches V registers and FP state, like RunFmaSingle.
 void RunFpEstimate(ThreadState* state, uint32_t args);
 
+// Pack decoded vector and indexed BFDOT/BFMLAL operands for the JITs.
+template <typename Args>
+constexpr uint32_t PackBf16Args(const Args& args) {
+  return args.rd | (args.rn << 5) | (args.rm << 10) |
+         (static_cast<uint32_t>(args.opcode) << 15) | (args.index << 18) | (args.q << 21);
+}
+
+void RunBf16Accumulate(ThreadState* state, uint32_t args);
+
+// The optimizing JIT keeps V registers in its IR. Pass them by value and
+// use ThreadState only for FPCR/FPSR, never to read or overwrite cached Vd.
+using Bf16Vector = float __attribute__((vector_size(16)));
+Bf16Vector AccumulateBf16(ThreadState* state,
+                          uint32_t args,
+                          Bf16Vector vd,
+                          Bf16Vector vn,
+                          Bf16Vector vm);
+
 // IC IVAU for JITs: drops the translations of a cache line. The caller must look up the code that
 // follows in the translation cache.
 void RunIcIvau(GuestAddr addr);

@@ -42,6 +42,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/half_min_max.h"
+#include "berberis/interpreter/arm64/interpreter.h"
 
 namespace berberis {
 
@@ -6649,13 +6650,6 @@ void HeavyOptimizerFrontend::AdvSimdFcmaIdx(const Decoder::FcmaIdxArgs& args) {
   builder_.GenSetSimd<16>(vd_off, xd.machine_reg());
 }
 
-// AdvSIMD BFloat16 three-same-extra (Armv8.6-BF16): BFDOT / BFMMLA /
-// BFMLAL{B,T}, vector and by-element. Mirrors
-// lite_translator_simd_fp_misc.inc's AdvSimdBf16ThreeSame. Bf16ToFloat(x) is
-// just (uint32_t(x) << 16) reinterpreted as FP32 (bit-exact for normals,
-// subnormals, zeros, inf, NaN), so every widen is PMOVZXWD+PSLLD $16 (BFDOT/
-// BFMMLA) or an in-lane PSLLD/PSRLD (BFMLAL). The host baseline lacks AVX-512-
-// BF16, so products go through MULPS and horizontal folds through HADDPS.
 void HeavyOptimizerFrontend::AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameArgs& args) {
   if (!success()) {
     return;
@@ -6725,95 +6719,17 @@ void HeavyOptimizerFrontend::AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameAr
     return;
   }
 
-  if (is_bfmlal) {
-    // Per-FP32-lane widening MAC. off = T?1:0 selects odd/even BF16 of each
-    // Vn dword lane; Vm is the matching vector lane (B/T) or a single indexed
-    // BF16 broadcast. Q always 1 (dest .4s).
-    const bool is_t = (args.opcode == Op::kBfmlaltVec || args.opcode == Op::kBfmlaltIdx);
-    const bool is_idx = (args.opcode == Op::kBfmlalbIdx || args.opcode == Op::kBfmlaltIdx);
-
-    // Vn widen: keep the wanted BF16 in the high 16 of each dword, clear low 16.
-    //   B (off=0): PSLLD $16 lifts the low BF16 to the high half.
-    //   T (off=1): PSRLD $16 then PSLLD $16 = AND 0xFFFF0000 (keep high BF16).
-    FpRegister xn = AllocTempSimdReg();
-    builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
-    if (is_t) {
-      GenRaw<x86_64::PsrldXRegImm>(xn.machine_reg(), int8_t{16});
-    }
-    GenRaw<x86_64::PslldXRegImm>(xn.machine_reg(), int8_t{16});
-
-    FpRegister xm;
-    if (is_idx) {
-      // m = Bf16ToFloat(Vm.h[index]) broadcast to all 4 lanes. Broadcast the
-      // dword holding h[index] (index/2), then align by parity: even -> PSLLD
-      // (low BF16 to high), odd -> PSRLD+PSLLD (keep high BF16).
-      FpRegister vm = AllocTempSimdReg();
-      builder_.GenGetSimd<16>(vm.machine_reg(), vm_off);
-      const uint8_t d = args.index >> 1;
-      xm = FpRegister{std::get<0>(Gen<x86_64::PshufdXRegXRegImm>(
-          vm.machine_reg(), static_cast<int8_t>(d * 0x55)))};
-      if (args.index & 1) {
-        GenRaw<x86_64::PsrldXRegImm>(xm.machine_reg(), int8_t{16});
-      }
-      GenRaw<x86_64::PslldXRegImm>(xm.machine_reg(), int8_t{16});
-    } else {
-      xm = AllocTempSimdReg();
-      builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
-      if (is_t) {
-        GenRaw<x86_64::PsrldXRegImm>(xm.machine_reg(), int8_t{16});
-      }
-      GenRaw<x86_64::PslldXRegImm>(xm.machine_reg(), int8_t{16});
-    }
-
-    GenRaw<x86_64::MulpsXRegXReg>(xn.machine_reg(), xm.machine_reg());
-    FpRegister vd = AllocTempSimdReg();
-    builder_.GenGetSimd<16>(vd.machine_reg(), vd_off);
-    GenRaw<x86_64::AddpsXRegXReg>(xn.machine_reg(), vd.machine_reg());
-    builder_.GenSetSimd<16>(vd_off, xn.machine_reg());
-    return;
-  }
-
-  // BFDOT: each FP32 lane += Bf16(Vn.h[2i])*Bf16(Vm.h[2i]) + Bf16(Vn.h[2i+1])*
-  // Bf16(Vm.h[2i+1]). Widen both, MULPS, HADDPS folds adjacent pairs.
-  const bool is_idx = (args.opcode == Op::kBfdotIdx);
-  FpRegister vn = AllocTempSimdReg();
-  builder_.GenGetSimd<16>(vn.machine_reg(), vn_off);
-  FpRegister vm = AllocTempSimdReg();
-  builder_.GenGetSimd<16>(vm.machine_reg(), vm_off);
-
-  // Widened Vm low operand. Indexed broadcasts the dword pair at `index` first.
-  FpRegister m_lo;
-  if (is_idx) {
-    FpRegister m_bcast = FpRegister{std::get<0>(Gen<x86_64::PshufdXRegXRegImm>(
-        vm.machine_reg(), static_cast<int8_t>(args.index * 0x55)))};
-    m_lo = widen_bf(m_bcast);
-  } else {
-    m_lo = widen_bf(vm);
-  }
-  FpRegister n_lo = widen_bf(vn);
-  GenRaw<x86_64::MulpsXRegXReg>(n_lo.machine_reg(), m_lo.machine_reg());
-
-  if (args.q) {
-    FpRegister n_hi = widen_bf(high_half(vn));
-    FpRegister m_hi = is_idx ? m_lo : widen_bf(high_half(vm));
-    GenRaw<x86_64::MulpsXRegXReg>(n_hi.machine_reg(), m_hi.machine_reg());
-    // [p0+p1, p2+p3, p4+p5, p6+p7] = the 4 output lanes.
-    GenRaw<x86_64::HaddpsXRegXReg>(n_lo.machine_reg(), n_hi.machine_reg());
-    FpRegister vd = AllocTempSimdReg();
-    builder_.GenGetSimd<16>(vd.machine_reg(), vd_off);
-    GenRaw<x86_64::AddpsXRegXReg>(n_lo.machine_reg(), vd.machine_reg());
-    builder_.GenSetSimd<16>(vd_off, n_lo.machine_reg());
-  } else {
-    // .2s: 2 lanes. HADDPS vs a zeroed reg -> [lane0, lane1, 0, 0]; accumulate
-    // Vd, then PUNPCKLQDQ with zero keeps the low 64 and clears the D-form upper.
-    FpRegister zero = AllocZeroedSimdReg();
-    GenRaw<x86_64::HaddpsXRegXReg>(n_lo.machine_reg(), zero.machine_reg());
-    FpRegister vd = AllocTempSimdReg();
-    builder_.GenGetSimd<16>(vd.machine_reg(), vd_off);
-    GenRaw<x86_64::AddpsXRegXReg>(n_lo.machine_reg(), vd.machine_reg());
-    GenRaw<x86_64::PunpcklqdqXRegXReg>(n_lo.machine_reg(), zero.machine_reg());
-    builder_.GenSetSimd<16>(vd_off, n_lo.machine_reg());
-  }
+  // Even a .2S indexed BFDOT can select a pair from the high half of Vm.
+  auto load = [&](int32_t offset) {
+    auto reg = builder_.ir()->AllocVReg();
+    builder_.GenGetSimd<16>(reg, offset);
+    return reg;
+  };
+  auto operands = std::tuple{x86_64::kMachineRegRBP, PackBf16Args(args),
+                             load(vd_off), load(vn_off), load(vm_off)};
+  auto [call, result] = builder_.GenCallImm(
+      &AccumulateBf16, builder_.ir()->AllocVReg(), operands, "AccumulateBf16");
+  builder_.GenSetSimd<16>(vd_off, result[0]);
 }
 
 // I8MM 8-bit matrix multiply-accumulate SMMLA/UMMLA/USMMLA (Q=1 only). Vd is a

@@ -16,6 +16,7 @@
 
 #include "berberis/interpreter/arm64/interpreter.h"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -197,6 +198,117 @@ void RunFmaSingle(ThreadState* state, uint32_t args) {
     result[i] = compute(i, broadcast ? rm_lane : i);
   }
   std::memcpy(&state->cpu.v[rd], result, sizeof(result));
+}
+
+namespace {
+
+// Standard BF16 (FPCR.EBF == 0) always flushes subnormals, uses the
+// default NaN, and leaves FPSR alone. Integer arithmetic keeps these rules
+// independent of the guest's current MXCSR rounding and exception flags.
+constexpr uint32_t kBfSign = 0x8000'0000u;
+constexpr uint32_t kBfInf = 0x7f80'0000u;
+constexpr uint32_t kBfNaN = 0x7fc0'0000u;
+
+uint32_t BfMul(uint16_t x, uint16_t y) {
+  const uint32_t sign = (static_cast<uint32_t>(x ^ y) << 16) & kBfSign;
+  const int ex = (x >> 7) & 255;
+  const int ey = (y >> 7) & 255;
+  if (ex == 255 || ey == 255) {
+    if ((x & 0x7fff) > 0x7f80 || (y & 0x7fff) > 0x7f80 || !ex || !ey) return kBfNaN;
+    return sign | kBfInf;
+  }
+  if (!ex || !ey) return sign;
+  // Both operands have eight significant bits. The unflushed product
+  // fits exactly in binary32, with its leading bit at position 14 or 15.
+  const uint32_t product = (128 + (x & 127)) * (128 + (y & 127));
+  const int carry = product >> 15;
+  const int exp = ex + ey - 127 + carry;
+  if (exp < 1) return sign;
+  if (exp >= 255) return sign | kBfInf;
+  return sign | (exp << 23) | ((product << (9 - carry)) & 0x007f'ffffu);
+}
+
+uint32_t BfAdd(uint32_t x, uint32_t y) {
+  if ((x & ~kBfSign) < (y & ~kBfSign)) std::swap(x, y);
+  const uint32_t sign = x & kBfSign;
+  const bool subtract = (x ^ y) & kBfSign;
+  x &= ~kBfSign;
+  y &= ~kBfSign;
+  if (x >= kBfInf) {
+    if (x > kBfInf || (subtract && y == kBfInf)) return kBfNaN;
+    return sign | kBfInf;
+  }
+  const int ex = x >> 23;
+  const int ey = y >> 23;
+  if (!ex) return subtract ? 0 : sign;
+  if (!ey) return sign | x;
+  if (subtract && x == y) return 0;
+
+  // Keep the full smaller operand across cancellation. Beyond 32 places
+  // only its direction matters, including a borrow below an exact power of two.
+  auto significand = [](uint32_t v) -> uint64_t {
+    return uint64_t{(v & 0x007f'ffffu) | 0x0080'0000u} << 32;
+  };
+  const uint64_t a = significand(x);
+  const uint64_t b = ex - ey > 32 ? 1 : significand(y) >> (ex - ey);
+  const uint64_t sum = subtract ? a - b : a + b;
+  const int shift = 63 - std::countl_zero(sum) - 23;
+  const int exp = ex + shift - 32;
+  if (exp < 1) return sign;
+  if (exp >= 255) return sign | kBfInf;
+  // Round to odd: truncate and force the low bit on any discarded tail.
+  const uint32_t fraction = (sum >> shift) & 0x007f'ffffu;
+  const bool inexact = (sum & ((uint64_t{1} << shift) - 1)) != 0;
+  return sign | (exp << 23) | fraction | inexact;
+}
+
+}  // namespace
+
+Bf16Vector AccumulateBf16(ThreadState* state,
+                          uint32_t args,
+                          Bf16Vector vd,
+                          Bf16Vector vn,
+                          Bf16Vector vm) {
+  using Op = Interpreter::Decoder::Bf16ThreeSameOpcode;
+  const auto op = static_cast<Op>((args >> 15) & 7);
+  const unsigned index = (args >> 18) & 7;
+  const unsigned lanes = (args & (1u << 21)) ? 4 : 2;
+  const auto n = std::bit_cast<std::array<uint16_t, 8>>(vn);
+  const auto m = std::bit_cast<std::array<uint16_t, 8>>(vm);
+  if (op == Op::kBfdot || op == Op::kBfdotIdx) {
+    const auto d = std::bit_cast<std::array<uint32_t, 4>>(vd);
+    std::array<uint32_t, 4> result{};
+    for (unsigned i = 0; i < lanes; ++i) {
+      const unsigned j = op == Op::kBfdotIdx ? 2 * index : 2 * i;
+      const uint32_t pair = BfAdd(BfMul(n[2 * i], m[j]), BfMul(n[2 * i + 1], m[j + 1]));
+      result[i] = BfAdd(d[i], pair);
+    }
+    return std::bit_cast<Bf16Vector>(result);
+  }
+
+  // BFMLAL uses ordinary FP32 fused multiply-add, including FPCR and FPSR.
+  Interpreter interpreter(state);
+  const unsigned top = op == Op::kBfmlaltVec || op == Op::kBfmlaltIdx;
+  const bool indexed = op == Op::kBfmlalbIdx || op == Op::kBfmlaltIdx;
+  for (unsigned i = 0; i < 4; ++i) {
+    const unsigned j = 2 * i + top;
+    const float x = Interpreter::Bf16ToFloat(n[j]);
+    const float y = Interpreter::Bf16ToFloat(m[indexed ? index : j]);
+    vd[i] = interpreter.FpMulAdd(vd[i], x, y);
+  }
+  return vd;
+}
+
+void RunBf16Accumulate(ThreadState* state, uint32_t args) {
+  auto& v = state->cpu.v;
+  const unsigned rd = args & 31;
+  const unsigned rn = (args >> 5) & 31;
+  const unsigned rm = (args >> 10) & 31;
+  v[rd] = std::bit_cast<__uint128_t>(AccumulateBf16(state,
+                                                   args,
+                                                   std::bit_cast<Bf16Vector>(v[rd]),
+                                                   std::bit_cast<Bf16Vector>(v[rn]),
+                                                   std::bit_cast<Bf16Vector>(v[rm])));
 }
 
 void RunFpEstimate(ThreadState* state, uint32_t args) {

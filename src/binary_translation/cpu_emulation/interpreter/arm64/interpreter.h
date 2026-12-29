@@ -39,6 +39,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/half_min_max.h"
+#include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/runtime_primitives/interpret_helpers.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -1637,131 +1638,26 @@ class Interpreter {
     return sign | mant_f;
   }
 
-  // Advanced SIMD BFloat16 three-same-extra (Armv8.6-BF16): BFDOT (vec),
-  // BFMMLA, BFMLALB/T (vec), BFDOT (idx), BFMLALB/T (idx).
-  //
-  // BFDOT (vector):
-  //   for each FP32 output lane i in [0..lanes):
-  //     n0 = Bf16ToFloat(Vn.h[2i + 0])
-  //     n1 = Bf16ToFloat(Vn.h[2i + 1])
-  //     m0 = Bf16ToFloat(Vm.h[2i + 0])
-  //     m1 = Bf16ToFloat(Vm.h[2i + 1])
-  //     Vd.s[i] = Vd.s[i] + n0 * m0 + n1 * m1
-  //   lanes = q ? 4 : 2 (Q selects 4S vs 2S).
-  //   For Q=0, the upper 64 bits of Vd are zeroed.
-  //
-  // BFMMLA: Vd.4S viewed as a 2×2 FP32 matrix; Vn.8H / Vm.8H viewed as
-  //   2×4 BF16 matrices.  Vd += Vn * Vm^T per ARM ARM C7.2.55:
-  //     for i in [0..2):
-  //       for j in [0..2):
-  //         sum = Vd.s[i*2 + j]
-  //         for k in [0..4):
-  //           sum += Bf16ToFloat(Vn.h[i*4 + k]) * Bf16ToFloat(Vm.h[j*4 + k])
-  //         Vd.s[i*2 + j] = sum
-  //   Q is always 1 (decoder rejected Q=0); no upper-half zeroing needed.
-  //
-  // BFMLALB / BFMLALT (vector): per-FP32-lane single-pair widening MAC.
-  //   off = (T ? 1 : 0)
-  //   for i in [0..4):
-  //     Vd.s[i] = Vd.s[i] + Bf16ToFloat(Vn.h[2i + off]) * Bf16ToFloat(Vm.h[2i + off])
-  //   Always 4S (Q implicit 1).
-  //
-  // BFDOT (by element): same pair-MAC as BFDOT vector but Vm reads a
-  //   single indexed BF16 pair (Vm.h[2*idx], Vm.h[2*idx + 1]) and
-  //   broadcasts it across all output lanes.  lanes = q ? 4 : 2.
-  //
-  // BFMLAL{B,T} (by element): per-FP32-lane single-element widening MAC.
-  //   off = (T ? 1 : 0)
-  //   m = Bf16ToFloat(Vm.h[idx])
-  //   for i in [0..4):
-  //     Vd.s[i] = Vd.s[i] + Bf16ToFloat(Vn.h[2i + off]) * m
-  //   Always 4S (Q implicit 1).
   void AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameArgs& args) {
     CHECK(!exception_raised_);
-
-    __uint128_t src_n = state_->cpu.v[args.rn];
-    __uint128_t src_m = state_->cpu.v[args.rm];
-    __uint128_t dst = state_->cpu.v[args.rd];
-
-    uint16_t n_h[8], m_h[8];
-    for (uint8_t i = 0; i < 8; i++) {
-      memcpy(&n_h[i], reinterpret_cast<const uint8_t*>(&src_n) + i * 2, 2);
-      memcpy(&m_h[i], reinterpret_cast<const uint8_t*>(&src_m) + i * 2, 2);
+    if (args.opcode != Decoder::Bf16ThreeSameOpcode::kBfmmla) {
+      RunBf16Accumulate(state_, PackBf16Args(args));
+      return;
     }
 
-    __uint128_t result = 0;
-    switch (args.opcode) {
-      case Decoder::Bf16ThreeSameOpcode::kBfdot: {
-        uint8_t lanes = args.q ? 4 : 2;
-        for (uint8_t i = 0; i < lanes; i++) {
-          float acc;
-          memcpy(&acc, reinterpret_cast<const uint8_t*>(&dst) + i * 4, 4);
-          float n0 = Bf16ToFloat(n_h[2 * i + 0]);
-          float n1 = Bf16ToFloat(n_h[2 * i + 1]);
-          float m0 = Bf16ToFloat(m_h[2 * i + 0]);
-          float m1 = Bf16ToFloat(m_h[2 * i + 1]);
-          acc = acc + n0 * m0 + n1 * m1;
-          memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &acc, 4);
+    // BFMMLA accumulates a 2x2 matrix of four-element dot products.
+    auto& v = state_->cpu.v;
+    const auto n = std::bit_cast<std::array<uint16_t, 8>>(v[args.rn]);
+    const auto m = std::bit_cast<std::array<uint16_t, 8>>(v[args.rm]);
+    auto result = std::bit_cast<std::array<float, 4>>(v[args.rd]);
+    for (unsigned i = 0; i < 2; ++i) {
+      for (unsigned j = 0; j < 2; ++j) {
+        for (unsigned k = 0; k < 4; ++k) {
+          result[i * 2 + j] += Bf16ToFloat(n[i * 4 + k]) * Bf16ToFloat(m[j * 4 + k]);
         }
-        break;
-      }
-      case Decoder::Bf16ThreeSameOpcode::kBfmmla: {
-        // BFMMLA: 2x2 output matrix.
-        for (uint8_t i = 0; i < 2; i++) {
-          for (uint8_t j = 0; j < 2; j++) {
-            float sum;
-            memcpy(&sum, reinterpret_cast<const uint8_t*>(&dst) + (i * 2 + j) * 4, 4);
-            for (uint8_t k = 0; k < 4; k++) {
-              sum += Bf16ToFloat(n_h[i * 4 + k]) * Bf16ToFloat(m_h[j * 4 + k]);
-            }
-            memcpy(reinterpret_cast<uint8_t*>(&result) + (i * 2 + j) * 4, &sum, 4);
-          }
-        }
-        break;
-      }
-      case Decoder::Bf16ThreeSameOpcode::kBfmlalbVec:
-      case Decoder::Bf16ThreeSameOpcode::kBfmlaltVec: {
-        uint8_t off = (args.opcode == Decoder::Bf16ThreeSameOpcode::kBfmlaltVec) ? 1 : 0;
-        for (uint8_t i = 0; i < 4; i++) {
-          float acc;
-          memcpy(&acc, reinterpret_cast<const uint8_t*>(&dst) + i * 4, 4);
-          float n = Bf16ToFloat(n_h[2 * i + off]);
-          float m = Bf16ToFloat(m_h[2 * i + off]);
-          acc = acc + n * m;
-          memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &acc, 4);
-        }
-        break;
-      }
-      case Decoder::Bf16ThreeSameOpcode::kBfdotIdx: {
-        uint8_t lanes = args.q ? 4 : 2;
-        float m0 = Bf16ToFloat(m_h[2 * args.index + 0]);
-        float m1 = Bf16ToFloat(m_h[2 * args.index + 1]);
-        for (uint8_t i = 0; i < lanes; i++) {
-          float acc;
-          memcpy(&acc, reinterpret_cast<const uint8_t*>(&dst) + i * 4, 4);
-          float n0 = Bf16ToFloat(n_h[2 * i + 0]);
-          float n1 = Bf16ToFloat(n_h[2 * i + 1]);
-          acc = acc + n0 * m0 + n1 * m1;
-          memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &acc, 4);
-        }
-        break;
-      }
-      case Decoder::Bf16ThreeSameOpcode::kBfmlalbIdx:
-      case Decoder::Bf16ThreeSameOpcode::kBfmlaltIdx: {
-        uint8_t off = (args.opcode == Decoder::Bf16ThreeSameOpcode::kBfmlaltIdx) ? 1 : 0;
-        float m = Bf16ToFloat(m_h[args.index]);
-        for (uint8_t i = 0; i < 4; i++) {
-          float acc;
-          memcpy(&acc, reinterpret_cast<const uint8_t*>(&dst) + i * 4, 4);
-          float n = Bf16ToFloat(n_h[2 * i + off]);
-          acc = acc + n * m;
-          memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &acc, 4);
-        }
-        break;
       }
     }
-
-    state_->cpu.v[args.rd] = result;
+    v[args.rd] = std::bit_cast<__uint128_t>(result);
   }
 
   Register DataProc3Src(Decoder::DataProc3SrcOpcode opcode, bool is_64bit,
@@ -9298,6 +9194,7 @@ class Interpreter {
 
  private:
   friend void RunFmaSingle(ThreadState*, uint32_t);
+  friend Bf16Vector AccumulateBf16(ThreadState*, uint32_t, Bf16Vector, Bf16Vector, Bf16Vector);
   friend void RunFpEstimate(ThreadState*, uint32_t);
 
   // Writing FPCR via MSR must program the host's MXCSR, see HostMxcsrWithGuestFpcr.
