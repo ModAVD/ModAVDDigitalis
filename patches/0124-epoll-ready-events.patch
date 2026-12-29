@@ -1,0 +1,16 @@
+diff --git a/kernel_api/arm64/epoll_emulation.cc b/kernel_api/arm64/epoll_emulation.cc
+index 274d07e..ef8c6df 100644
+--- a/kernel_api/arm64/epoll_emulation.cc
++++ b/kernel_api/arm64/epoll_emulation.cc
+@@ -77,8 +77,9 @@ long RunGuestSyscall___NR_epoll_pwait(long arg_1,
+                                       long arg_5,
+                                       long arg_6) {
+   long res = syscall(__NR_epoll_pwait, arg_1, arg_2, arg_3, arg_4, arg_5, arg_6);
+-  if (res != -1 && arg_2 != 0) {
+-    ConvertHostEPollEventArrayToGuestInPlace(std::bit_cast<Guest_epoll_event*>(arg_2), arg_3);
++  if (res > 0) {
++    ConvertHostEPollEventArrayToGuestInPlace(std::bit_cast<Guest_epoll_event*>(arg_2),
++                                            static_cast<int>(res));
+   }
+   return res;
+ }

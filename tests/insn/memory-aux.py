@@ -10,7 +10,8 @@ import time
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
 import memory
-ALL_CASES={"mem-pair":("fault-ld","fault-st","fault-cross"),
+ALL_CASES={"mem-pair":("fault-ld","fault-st","fault-cross",
+                       "fault-ldar","fault-stlr","fault-ldapur","fault-stlur"),
            "mem-lse":("threads-add","threads-swap","exclusive","threads-add-values","threads-swap-values"),
            "mem-order":("mte","ordering","ordering-values")}
 # Actual incomplete cases from run 52261336787, not passing or skipped

@@ -1,0 +1,241 @@
+diff --git a/cpu_emulation/decoder/arm64_test/decoder_test.cc b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+index 86dae3e..74abf2b 100644
+--- a/cpu_emulation/decoder/arm64_test/decoder_test.cc
++++ b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+@@ -77,6 +77,8 @@ class Recorder {
+   int atomic_op = -1;  // AtomicOp value (exclusive / LSE atomics).
+   bool is_store = false, is_signed = false, is_64bit_target = false;
+   bool q = false, u = false, is_fp16 = false, is_adrp = false, scalar = false;
++  int32_t offset = 0;
++  bool acquire = false, release = false;
+   bool is_preindex = false, is_postindex = false;
+ 
+   static int SzBits(Decoder::LoadStoreSize s) {
+@@ -148,6 +150,11 @@ class Recorder {
+   }
+   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& a) {
+     name = "LoadStoreExclusive";
++    offset = a.offset;
++    is_signed = a.is_signed;
++    is_64bit_target = a.is_64bit_target;
++    acquire = a.acquire;
++    release = a.release;
+     atomic_op = static_cast<int>(a.op);
+     rt = a.rt;
+     rt2 = a.rt2;
+@@ -583,6 +590,35 @@ TEST(Arm64DecoderTest, ThreeSameInteger_OpcodeMapping) {
+   }
+ }
+ 
++TEST(Arm64DecoderTest, RcpcUnscaled) {
++  Recorder load = Decode(0x1980b2b4);  // ldapursb x20, [x21, #11]
++  EXPECT_EQ(load.atomic_op, static_cast<int>(Dec::AtomicOp::kLdar));
++  EXPECT_TRUE(load.acquire);
++  EXPECT_TRUE(load.is_signed);
++  EXPECT_TRUE(load.is_64bit_target);
++  EXPECT_EQ(load.size, 0);
++  EXPECT_EQ(load.offset, 11);
++
++  Recorder store = Decode(0x9901b301);  // stlur w1, [x24, #27]
++  EXPECT_EQ(store.atomic_op, static_cast<int>(Dec::AtomicOp::kStlr));
++  EXPECT_TRUE(store.release);
++  EXPECT_EQ(store.size, 2);
++  EXPECT_EQ(store.offset, 27);
++
++  Recorder half = Decode(0x59d003e0);  // ldapursh w0, [sp, #-256]
++  EXPECT_EQ(half.rn, 31);
++  EXPECT_EQ(half.offset, -256);
++  EXPECT_TRUE(half.is_signed);
++  EXPECT_FALSE(half.is_64bit_target);
++  EXPECT_EQ(Decode(0x194ff020).offset, 255);  // ldapurb w0, [x1, #255]
++
++  EXPECT_STREQ(Decode(0x99c00020).name, "Undefined");
++  EXPECT_STREQ(Decode(0xd9800020).name, "Undefined");
++  EXPECT_STREQ(Decode(0xd9c00020).name, "Undefined");
++  EXPECT_STREQ(Decode(0xd9601020).name, "MteLoadStore");  // ldg x0, [x1, #16]
++  EXPECT_STREQ(Decode(0xf9401020).name, "LoadStoreImm");  // ldr x0, [x1, #32]
++}
++
+ // ============================================================================
+ // LSE atomics — SWP vs LDADD and the full opcode fan-out. All decode to
+ // LoadStoreExclusive; the AtomicOp discriminator must match the mnemonic (SWP
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+index e54c65e..d1e19e7 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+@@ -866,6 +866,10 @@ class Decoder {
+     uint8_t size;      // 0=8bit, 1=16bit, 2=32bit, 3=64bit
+     bool acquire;      // Acquire semantics
+     bool release;      // Release semantics
++    // LDAPUR*/STLUR* use the LDAR/STLR paths with a signed byte offset.
++    int32_t offset = 0;
++    bool is_signed = false;
++    bool is_64bit_target = false;
+   };
+ 
+   enum class AdvSimdCopyOpcode : uint8_t {
+@@ -2738,11 +2742,13 @@ class Decoder {
+         return;
+       }
+       if (op_24) {
+-        // MTE load/store memory tags (LDG/STG/ST2G/STZG/STZ2G):
+-        //   bits[31:24]=11011001, bit[21]=1.
+-        // op_29=0 distinguishes from ordinary LDR/STR (unsigned imm), which
+-        // has op_29=1. size==11 is required by the MTE encoding; other
+-        // bits[31:30] with op_29=0 here are unallocated per ARM ARM.
++        // FEAT_LRCPC2: size 011001 opc 0 imm9 00 Rn Rt. The offset counts
++        // bytes, unlike the scaled imm12 in LDR/STR (bit[29]=1).
++        if (op_29 == 0 && !GetBits<21, 1>() && op4 == 0) {
++          DecodeLoadStoreRcpc();
++          return;
++        }
++        // MTE load/store memory tags: bits[31:24]=11011001, bit[21]=1.
+         if (op_29 == 0 && GetBits<30, 2>() == 0b11 && GetBits<21, 1>()) {
+           DecodeLoadStoreMemTag();
+           return;
+@@ -2931,6 +2937,32 @@ class Decoder {
+     return size == 0b11 && opc == 0b10;
+   }
+ 
++  void DecodeLoadStoreRcpc() {
++    uint8_t size = GetBits<30, 2>();
++    uint8_t opc = GetBits<22, 2>();
++    // Signed loads must widen the source. There is no prefetch form.
++    if ((opc == 0b10 && size == 0b11) || (opc == 0b11 && size >= 0b10)) {
++      Undefined();
++      return;
++    }
++    LoadStoreOpcFlags flags = DecodeLoadStoreOpcFlags(opc);
++    // As for LDAPR, LDAR provides at least the required acquire ordering.
++    const LoadStoreExclusiveArgs args = {
++        .op = flags.is_store ? AtomicOp::kStlr : AtomicOp::kLdar,
++        .rt = GetBits<0, 5>(),
++        .rt2 = 31,
++        .rn = GetBits<5, 5>(),
++        .rs = 31,
++        .size = size,
++        .acquire = !flags.is_store,
++        .release = flags.is_store,
++        .offset = SignExtend<9>(GetBits<12, 9>()),
++        .is_signed = flags.is_signed,
++        .is_64bit_target = flags.is_64bit_target,
++    };
++    insn_consumer_->LoadStoreExclusive(args);
++  }
++
+   void DecodeLoadStoreUnsignedImm() {
+     uint8_t size = GetBits<30, 2>();
+     uint8_t opc = GetBits<22, 2>();
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index b5a546b..f5bc389 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -643,6 +643,9 @@ class SemanticsPlayer {
+ 
+   void LoadStoreExclusive(const typename Decoder::LoadStoreExclusiveArgs& args) {
+     Register base = GetRegOrSp(args.rn);
++    if (args.offset != 0) {
++      base = listener_->AddImm(base, args.offset);
++    }
+     listener_->LoadStoreExclusive(args, base);
+   }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 7910515..678efb2 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -2516,7 +2516,7 @@ void HeavyOptimizerFrontend::EmitLoadStoreExclusive(const Decoder::LoadStoreExcl
+     case Decoder::AtomicOp::kLdar: {
+       // Load-acquire: x86-TSO provides acquire ordering for all loads.
+       PendingStlrFence();
+-      Register res = LoadFrom(lss, /*is_signed=*/false, /*is_64bit_target=*/true, {.base = base});
++      Register res = LoadFrom(lss, args.is_signed, args.is_64bit_target, {.base = base});
+       if (!success()) {
+         return;
+       }
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 7ab0463..6c6b849 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -4044,14 +4044,20 @@ class Interpreter {
+     // LDXR in one and its STXR in the other must agree on a tagged pointer.
+     base = ApplyTbi(base);
+     void* host_addr = ToHostAddr<void>(base);
+-    // Atomic ops use __atomic builtins which handle their own faults via
+-    // the registered FaultyLoad/FaultyStore recovery code addresses.
+ 
+     if (args.acquire) FencePendingStlr(state_);
+ 
+     switch (args.op) {
+-      case Decoder::AtomicOp::kLdxr:
++      // Use the same fault recovery as ordinary loads and stores, including
++      // for LDAPUR/STLUR with a zero offset. x86 loads already have acquire ordering.
+       case Decoder::AtomicOp::kLdar: {
++        Register val = Load(static_cast<Decoder::LoadStoreSize>(args.size), args.is_signed,
++                            args.is_64bit_target, base, 0);
++        if (args.rt < 31) SetReg(args.rt, val);
++        break;
++      }
++
++      case Decoder::AtomicOp::kLdxr: {
+         uint64_t val = 0;
+         switch (args.size) {
+           case 0: val = AtomicLoad<uint8_t>(host_addr); break;
+@@ -4059,10 +4065,8 @@ class Interpreter {
+           case 2: val = AtomicLoad<uint32_t>(host_addr); break;
+           case 3: val = AtomicLoad<uint64_t>(host_addr); break;
+         }
+-        if (args.op == Decoder::AtomicOp::kLdxr) {
+-          state_->cpu.reservation_address = base;
+-          memcpy(&state_->cpu.reservation_value, &val, sizeof(val));
+-        }
++        state_->cpu.reservation_address = base;
++        memcpy(&state_->cpu.reservation_value, &val, sizeof(val));
+         if (args.rt < 31) state_->cpu.x[args.rt] = val;
+         break;
+       }
+@@ -4088,12 +4092,10 @@ class Interpreter {
+ 
+       case Decoder::AtomicOp::kStlr: {
+         uint64_t val = (args.rt < 31) ? state_->cpu.x[args.rt] : 0;
+-        switch (args.size) {
+-          case 0: AtomicStore<uint8_t>(host_addr, val); break;
+-          case 1: AtomicStore<uint16_t>(host_addr, val); break;
+-          case 2: AtomicStore<uint32_t>(host_addr, val); break;
+-          case 3: AtomicStore<uint64_t>(host_addr, val); break;
+-        }
++        StoreStoreBarrier();
++        Store(static_cast<Decoder::LoadStoreSize>(args.size), base, 0, val);
++        // Preserve STLR's ordering with subsequent acquire loads.
++        DataMemoryBarrier(/*cpus_only=*/false);
+         break;
+       }
+ 
+@@ -9992,14 +9994,6 @@ class Interpreter {
+     return static_cast<uint64_t>(__atomic_load_n(static_cast<T*>(addr), __ATOMIC_ACQUIRE));
+   }
+ 
+-  template <typename T>
+-  void AtomicStore(void* addr, uint64_t val) {
+-    // ARM STLR is sequentially consistent (RCsc), not merely release: it orders
+-    // the store before any subsequent load. x86 release (a plain store) does not
+-    // give StoreLoad ordering, so use SEQ_CST (MFENCE / locked xchg on x86).
+-    __atomic_store_n(static_cast<T*>(addr), static_cast<T>(val), __ATOMIC_SEQ_CST);
+-  }
+-
+   template <typename T>
+   bool AtomicCAS(void* addr, uint64_t expected, uint64_t desired) {
+     T exp = static_cast<T>(expected);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+index 4178782..edf3ff7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_int_carry_excl.inc
+@@ -487,7 +487,7 @@
+       case Decoder::AtomicOp::kLdar: {
+         // Load-acquire: x86 TSO provides acquire semantics for all loads.
+         PendingStlrFence();
+-        Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
++        Register res = Load(lss, args.is_signed, args.is_64bit_target, base, 0);
+         if (!success()) return;
+         if (args.rt < 31) {
+           SetRegNoRename(args.rt, res);
