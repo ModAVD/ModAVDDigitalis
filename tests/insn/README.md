@@ -106,12 +106,15 @@ three guest modes (`interpret-only`, `lite-translate-or-interpret`,
 `two-gear`) all give the same other result, and the error is listed in
 `tests/known-failures.txt`, run every time and compared exactly:
 
-- SM3PARTW2, SM3TT1A and SM3TT1B: 17 encodings, 706
-  fixed inputs per mode return a wrong Vd. `a7-known-values.tsv` binds each
-  input by SHA-256 and gives the expected and actual bytes.
 - IRG with every tag excluded (`9ac21020`): the source register comes back
   unchanged instead of with tag 0. `a7-known-mte-frames.tsv` holds the
   complete frame.
+
+SHA512H, SHA512H2, SM3PARTW2, SM3TT1A and SM3TT1B (66 encodings) had 2,980
+wrong fixed inputs per mode. The interpreter now follows the Arm pseudocode.
+The records in `a7-known-values.tsv` and the line enabling them were removed
+after an independent model reproduced every recorded wrong value with the old
+formulas and every expected value with the new ones.
 
 RMIF (`ba058749`) and the UMAX/UMIN immediate forms (`11c49525`, `11ce0923`)
 now match all 18 fixed inputs in each mode. The 54 records in

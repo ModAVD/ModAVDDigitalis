@@ -19830,9 +19830,9 @@ TEST_F(Arm64LiteTranslateRegionTest, SuqaddUsqadd4SMatchesInterpreter) {
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), 0ULL);
 }
 
-// SM3 (FEAT_SM3): SM3SS1, SM3TT1A/2A, SM3PARTW1/2. Inputs
-// and outputs are validated against the SM3 round/expansion (the full sequence
-// reproduces the published SM3("abc") digest). Interpreter-only.
+// SM3 (FEAT_SM3): SM3SS1, SM3TT1A/2A, SM3PARTW1/2 one at a time, expected
+// values computed from the Arm ARM pseudocode. Arm64InterpreterOnlyTest.Sm3Digest
+// runs the full sequence against the published SM3("abc") digest. Interpreter-only.
 TEST_F(Arm64LiteTranslateRegionTest, Sm3Ops) {
   uint64_t r[2];
   // SM3SS1 v0.4s, v1.4s, v2.4s, v3.4s = 0xCE420C20.
@@ -19855,7 +19855,7 @@ TEST_F(Arm64LiteTranslateRegionTest, Sm3Ops) {
   InterpretInsn(&state_);
   GetV128(state_.cpu, 0, r);
   EXPECT_EQ(r[0], 0x29657292172442D7ULL);
-  EXPECT_EQ(r[1], 0xB52C21697380166FULL);
+  EXPECT_EQ(r[1], 0xB64A6C317380166FULL);
 
   // SM3TT2A v0.4s, v1.4s, v2.s[0] = 0xCE428820.
   SetV128(state_.cpu, 0, 0xE38DEE4DB0FB0E4EULL, 0xA96F30BC163138AAULL);
@@ -19887,8 +19887,8 @@ TEST_F(Arm64LiteTranslateRegionTest, Sm3Ops) {
   state_.cpu.insn_addr = ToGuestAddr(pw2);
   InterpretInsn(&state_);
   GetV128(state_.cpu, 0, r);
-  EXPECT_EQ(r[0], 0x534D5759DA08FD0DULL);
-  EXPECT_EQ(r[1], 0xB13D8224B30A847CULL);
+  EXPECT_EQ(r[0], 0xE6D6A2CA5DF73E85ULL);
+  EXPECT_EQ(r[1], 0x6A0F7DD0DD47AA6FULL);
 }
 
 // SM4 (FEAT_SM4): SM4E (encryption rounds) and SM4EKEY (key

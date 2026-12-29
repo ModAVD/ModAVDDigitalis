@@ -25,7 +25,7 @@
 // Families: CRC32/CRC32C, TBL/TBX, ZIP/UZP/TRN permutes, across-lane
 // reductions (ADDV/SMAXV/UMINV/FMAXV/...), pairwise (ADDP/SMAXP/FADDP,
 // vector+scalar), SQDMULH/SQRDMULH, AES (AESE/AESD/AESMC/AESIMC), SHA-1/SHA-256,
-// SHA-512, FCADD/FCMLA, SDOT/UDOT dot products, FCVTXN narrowing convert.
+// SHA-512, SM3, FCADD/FCMLA, SDOT/UDOT dot products, FCVTXN narrowing convert.
 
 #include "gtest/gtest.h"
 
@@ -1344,7 +1344,7 @@ TEST_F(Arm64InterpreterOnlyTest, Fcvtxn_scalar) {
     EXPECT_VREG(0, 0x0000000040700000ULL, 0x0000000000000000ULL);
 }
 
-// --- SHA-512 (single-block digest) ----------------------------------------
+// --- SHA-512 and SM3 (single-block digests) --------------------------------
 //
 // Run the published one-block "abc" message through the instruction sequence
 // that crypto libraries use, so that a wrong operand lane in any round or
@@ -1416,6 +1416,56 @@ TEST_F(Arm64InterpreterOnlyTest, Sha512Digest) {
   const uint64_t state[8] = {a, b, c, d, e, f, g, h};
   for (unsigned i = 0; i < 8; ++i) {
     EXPECT_EQ(state[i] + kInit[i], kDigest[i]) << i;
+  }
+}
+
+// GB/T 32905-2016 example 1: SM3("abc").
+TEST_F(Arm64InterpreterOnlyTest, Sm3Digest) {
+  static const uint32_t kInit[8] = {0x7380166fu, 0x4914b2b9u, 0x172442d7u, 0xda8a0600u,
+                                    0xa96f30bcu, 0x163138aau, 0xe38dee4du, 0xb0fb0e4eu};
+  static const uint32_t kDigest[8] = {0x66c7f0f4u, 0x62eeedd9u, 0xd1f2d46bu, 0xdc10e4e2u,
+                                      0x4167c487u, 0x5cf2f7a2u, 0x297da02bu, 0x8f4ba8e0u};
+  auto set_words = [&](int reg, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    SetVReg(reg, (uint64_t{w1} << 32) | w0, (uint64_t{w3} << 32) | w2);
+  };
+  uint32_t w[68] = {0x61626380u};
+  w[15] = 24;
+  for (unsigned i = 16; i < 68; i += 4) {
+    set_words(0, w[i - 16], w[i - 15], w[i - 14], w[i - 13]);
+    set_words(1, w[i - 9], w[i - 8], w[i - 7], w[i - 6]);
+    set_words(2, w[i - 4], w[i - 3], w[i - 2], w[i - 1]);
+    Interpret(0xce62c020u);  // sm3partw1 v0.4s, v1.4s, v2.4s
+    set_words(1, w[i - 6], w[i - 5], w[i - 4], w[i - 3]);
+    set_words(2, w[i - 13], w[i - 12], w[i - 11], w[i - 10]);
+    Interpret(0xce62c420u);  // sm3partw2 v0.4s, v1.4s, v2.4s
+    const auto [lo, hi] = GetVReg(0);
+    w[i] = static_cast<uint32_t>(lo);
+    w[i + 1] = static_cast<uint32_t>(lo >> 32);
+    w[i + 2] = static_cast<uint32_t>(hi);
+    w[i + 3] = static_cast<uint32_t>(hi >> 32);
+  }
+  set_words(0, kInit[3], kInit[2], kInit[1], kInit[0]);  // {d, c, b, a}
+  set_words(1, kInit[7], kInit[6], kInit[5], kInit[4]);  // {h, g, f, e}
+  for (unsigned j = 0; j < 64; ++j) {
+    const bool late = j >= 16;
+    const uint32_t k = late ? 0x7a879d8au : 0x79cc4519u;
+    set_words(2, 0, 0, 0, (k << (j % 32)) | (k >> ((32 - j % 32) % 32)));
+    Interpret(0xce410803u);  // sm3ss1 v3.4s, v0.4s, v1.4s, v2.4s
+    const unsigned g = j & ~3u;
+    set_words(4, w[g], w[g + 1], w[g + 2], w[g + 3]);
+    set_words(5, w[g] ^ w[g + 4], w[g + 1] ^ w[g + 5], w[g + 2] ^ w[g + 6], w[g + 3] ^ w[g + 7]);
+    const uint32_t lane = (j % 4) << 12;
+    // sm3tt1a / sm3tt1b v0.4s, v3.4s, v5.s[lane]
+    Interpret((late ? 0xce458460u : 0xce458060u) | lane);
+    // sm3tt2a / sm3tt2b v1.4s, v3.4s, v4.s[lane]
+    Interpret((late ? 0xce448c61u : 0xce448861u) | lane);
+  }
+  const auto [dc, ba] = GetVReg(0);
+  const auto [hg, fe] = GetVReg(1);
+  const uint64_t state[4] = {ba, dc, fe, hg};
+  for (unsigned i = 0; i < 8; ++i) {
+    const uint32_t word = static_cast<uint32_t>(state[i / 2] >> (i % 2 == 0 ? 32 : 0));
+    EXPECT_EQ(word ^ kInit[i], kDigest[i]) << i;
   }
 }
 
