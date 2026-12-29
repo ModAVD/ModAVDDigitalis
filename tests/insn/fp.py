@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import random
 import re
+import rounding_inputs
 
 CATEGORIES = ("fp-arithmetic", "fp-fused", "fp-convert", "fp-compare", "fp-scalar-simd")
 ARITH, FUSED, CONVERT, COMPARE, SIMD = CATEGORIES
@@ -253,7 +254,7 @@ def tail_inputs(seed, weekly):
     return 10 if weekly else 2 if seed != 54017 else 0
 
 
-def seeds(entry, seed, stack, weekly, symbols, layout):
+def prior_seeds(entry, seed, stack, weekly, symbols, layout):
     n = int(entry["word"], 16)
     form = form_for(n)
     rng = random.Random(48059)
@@ -380,6 +381,36 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
     for _ in range(tail_inputs(seed,weekly)):
         add(rng.randrange(32),rng.randrange(16),rng.getrandbits(32)&all_sticky,(),rng)
     return cases
+
+
+def rounding_cases(entry, first, layout):
+    args = rounding_inputs.scalar_operands(entry.get("asm", ""))
+    if args is None:
+        return []
+    op, width, dest, reg = args
+    palette = rounding_inputs.values(op, width, dest)
+    if not palette:
+        return []
+    off, _ = layout.offset[reg]
+    size = width//8
+    out = []
+    for value in palette:
+        block = bytearray(first)
+        for name in ("FPCR", "FPSR", "NZCV"):
+            start, n = layout.offset[name]
+            block[start:start+n] = bytes(n)
+        block[off:off+size] = value.to_bytes(size, "little")
+        out.append(bytes(block))
+    return out
+
+
+def seeds(entry, seed, stack, weekly, symbols, layout):
+    prior = prior_seeds(entry, seed, stack, weekly, symbols, layout)
+    end = len(prior)-tail_inputs(seed, weekly)
+    added = rounding_cases(entry, prior[0], layout)
+    if added:
+        entry["rounding_fixed_start"] = end
+    return prior[:end] + added + prior[end:]
 
 
 def source_operands(entry, blob, layout):
