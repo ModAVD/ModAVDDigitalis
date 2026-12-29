@@ -53,6 +53,47 @@ def matches_return(word,mode,row,record_size,expected=None):
     return len(record)==record_size and hashlib.sha256(record).hexdigest()==known["return_sha256"]
 
 
+# Current cohort has only distinct 64-bit index operands with the original
+# alternating data offsets. Do not silently include other operand classes
+# under this measured pattern.
+if any((int(w,16)>>13&7) not in (3,7) or
+       (int(w,16)>>16&31) in (31,int(w,16)>>5&31) for w in INDEX):
+    raise ValueError("A9 index cohort changed; specify its ordinary fixture expectation")
+
+
+def phase_plan(word,count):
+    if word not in INDEX or count<6:
+        raise ValueError("unexpected A9 phased input set")
+    return [("positive",0,list(range(0,count,2)),("lite","heavy")),
+            ("mixed",1,list(range(count)),("lite","heavy","lite","heavy"))]
+
+
+def matching_regions(records,tiers):
+    return (len(records)==len(tiers) and tuple(r.get("tier") for r in records)==tiers and
+            all(r.get("published") is True and r.get("covers_target") is True and
+                isinstance(r.get("guest_bytes"),int) and r["guest_bytes"]>=12 for r in records))
+
+
+def complete_phases(word,count,warm_count,phases):
+    plan=phase_plan(word,count)
+    if len(phases)!=len(plan):
+        return False
+    for stage,(name,warm_case,indices,tiers) in zip(phases,plan):
+        paths=stage.get("paths",[])
+        digest=stage.get("expected_sha256","")
+        if (stage.get("phase")!=name or stage.get("warm_case")!=warm_case or
+                stage.get("indices")!=indices or stage.get("warm_count")!=warm_count or
+                stage.get("published_before") is not True or
+                not matching_regions(stage.get("before",[]),tiers) or
+                not matching_regions(stage.get("after",[]),tiers) or
+                len(paths)!=len(indices) or any(p.get("path")!="H" or p.get("error") is not None or
+                    p.get("heavy") is not True or p.get("lite") is not False or p.get("interpreted")!=0
+                    for p in paths) or stage.get("byte_equal") is not True or
+                not re.fullmatch(r"[a-f0-9]{64}",digest) or stage.get("actual_sha256")!=digest):
+            return False
+    return True
+
+
 def direct_path(mode, path):
     return {"interpret-only": "I", "lite-translate-or-interpret": "L", "two-gear": "H"}[mode] == path
 

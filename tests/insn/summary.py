@@ -183,15 +183,14 @@ def main():
                             entry.get("source")!="native+qemu" or entry.get("case_count",0)<1):
                         errors.append(f"{category}/{key}/{mode}: A9 requires the complete independent value comparison")
                     if key in oracle.a9_memory.INDEX and mode=="two-gear":
-                        samples=entry.get("a9_samples",[])
-                        complete=(len(samples)==entry.get("case_count",0) and all(
-                            s.get("input")==i and s.get("warm_count")==oracle.WARM_COUNT+1024 and
-                            s.get("heavy_before") and s.get("tier_after") and not s.get("tier_evidence_errors") and
-                            s.get("regions") and s["regions"][-1].get("tier")=="heavy" and
-                            s["regions"][-1].get("published") is True and s["regions"][-1].get("covers_target") is True
-                            for i,s in enumerate(samples)))
-                        if not complete:
-                            errors.append(f"{key}/{mode}: missing independent per-input heavy publication receipt")
+                        phases=entry.get("a9_phases",[])
+                        count=entry.get("case_count",0)
+                        if (count<6 or not oracle.a9_memory.complete_phases(
+                                key,count,oracle.WARM_COUNT+1024,phases) or
+                                phases[-1]["paths"]!=entry.get("memory_index_witness") or
+                                phases[-1]["expected_sha256"]!=entry.get("reference_value_sha256") or
+                                phases[-1]["actual_sha256"]!=entry.get("actual_value_sha256")):
+                            errors.append(f"{key}/{mode}: incomplete phased heavy publication/path/value receipt")
                     path_counts={}
                     for witness in entry.get("memory_index_witness",[]):
                         p=witness["path"]

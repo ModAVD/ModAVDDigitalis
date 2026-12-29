@@ -65,41 +65,52 @@ for heavy in (set(),{a9word}):
     region=asm.split("hot_0:\n",1)[1].split("entry_0:",1)[0]
     assert region.count(".inst 0xaa1f03ff")==2 and region.count(".inst 0x"+a9word)==1
     assert "b hot_0" in asm
-# Synthetic controls, not additional guest instructions: every input uses
-# its own worker, a single fixed warm sequence, and an independent receipt.
+# Synthetic controls, not additional guest instructions. Verify that every
+# original case stays in the same hot worker and phase receipts fail closed.
+import copy
 class FakeHot:
     def __init__(self):
         self.calls=[]
-        self.closed=False
     def ask(self,index,blobs,warm=0):
         self.calls.append((index,blobs[0],warm))
         return b"W"
     def require(self,*args,**kwargs):
         return "published heavy"
     def regions(self,start):
-        return [("heavy","published",start+16,True)]
-    def stop(self):
-        self.closed=True
+        tiers=("lite","heavy")*len(self.calls)
+        return [(tier,"published",start+16,True) for tier in tiers]
 
 class FakeObserved:
     def measure_memory(self,w,e,blobs,*args):
-        assert len(blobs)==1 and len(w.calls)==2
-        assert w.calls[0]==(e["index"],blobs[0],oracle.WARM_COUNT)
-        assert w.calls[1]==(e["index"],blobs[0],1024)
-        return blobs[0],[{"path":"H","error":None}]
+        assert len(w.calls) in (1,2)
+        return b"".join(blobs),[{"path":"H","error":None,"heavy":True,"lite":False,
+                                 "interpreted":0} for _ in blobs]
 
-workers=[]
-def new_hot():
-    worker=FakeHot()
-    workers.append(worker)
-    return worker
+samples=[bytes([i])*oracle.RECORD for i in range(6)]
+warm=oracle.WARM_COUNT+1024
+hot=FakeHot()
 holder={}
-raw,paths=check.a9_measure_isolated(new_hot,FakeObserved(),
-    {"index":0,"pc":8,"hot_pc":0,"end_pc":12},
-    [b"A",b"B"],"two-gear",True,True,True,holder)
-assert raw==b"AB" and len(paths)==len(workers)==len(holder["a9_samples"])==2
-assert all(w.closed for w in workers)
-assert [s["input"] for s in holder["a9_samples"]]==[0,1]
+raw,paths=check.a9_measure_phases(hot,FakeObserved(),
+    {"word":a9word,"index":0,"pc":8,"hot_pc":0,"end_pc":12},
+    samples,"two-gear",True,True,True,b"".join(samples),holder)
+assert raw==b"".join(samples) and len(paths)==6
+assert hot.calls==[(0,samples[0],warm),(0,samples[1],warm)]
+phases=holder["a9_phases"]
+assert phases[0]["indices"]==[0,2,4] and phases[1]["indices"]==list(range(6))
+assert oracle.a9_memory.complete_phases(a9word,6,warm,phases)
+assert not holder.get("tier_evidence_errors")
+for kind in ("missing","extra","unpublished","wrong-path","wrong-value","missing-input"):
+    mutated=copy.deepcopy(phases)
+    if kind=="missing": mutated[1]["after"].pop()
+    if kind=="extra": mutated[1]["after"].append(dict(mutated[1]["after"][-1]))
+    if kind=="unpublished": mutated[0]["before"][1]["published"]=False
+    if kind=="wrong-path": mutated[1]["paths"][0]["path"]="L"
+    if kind=="wrong-value": mutated[0]["byte_equal"]=False
+    if kind=="missing-input": mutated[0]["indices"].pop()
+    assert not oracle.a9_memory.complete_phases(a9word,6,warm,mutated)
+# Weekly extras are all still included in the mixed phase; the preliminary
+# phase also checks each even-indexed input against the existing fixture.
+assert oracle.a9_memory.phase_plan(a9word,14)[1][2]==list(range(14))
 payload=b"ordinary fixture bytes"
 sha=check.hashlib.sha256(payload).hexdigest()
 review={"input_sha256":"a"*64,"return_sha256":sha}

@@ -190,49 +190,45 @@ def tier_evidence(worker,row,entry,wanted,start,label,allow_values):
         row.setdefault("tier_evidence_errors",[]).append(f"{label}: {exc}")
 
 
-def a9_measure_isolated(factory,observer,entry,blobs,mode,heavy,lite,defined,row):
-    """One deterministic hot context per formal input, without retry.
-    
-    The first shared-worker run published heavy, then re-published lite when
-    switching inputs. An isolated warm-up proves each input's own execution
-    tier, and cannot borrow an earlier input's witness.
-    """
-    raw=bytearray()
-    witnesses=[]
-    samples=[]
-    row["a9_samples"]=samples
-    row["a9_warm_count"]=oracle.WARM_COUNT+1024
-    for i,blob in enumerate(blobs):
-        w=factory()
-        evidence={"input":i,"warm_count":0}
-        samples.append(evidence)
+def a9_measure_phases(worker,observer,entry,blobs,mode,heavy,lite,defined,expected,row):
+    """Fixed, valid data inputs in one hot context; no per-case retry."""
+    length=oracle.RECORD
+    if len(expected)!=len(blobs)*length:
+        raise ProbeError("A9 independent reference length mismatch")
+    phases=[]
+    row["a9_phases"]=phases
+    warm_count=oracle.WARM_COUNT+1024
+    def snapshot():
+        return [{"tier":tier,"published":installed,"guest_bytes":end-entry["hot_pc"],
+                 "covers_target":entry["pc"]+4<=end}
+                for tier,_,end,installed in worker.regions(entry["hot_pc"])]
+    for name,warm_case,indices,_ in oracle.a9_memory.phase_plan(entry["word"],len(blobs)):
+        stage={"phase":name,"warm_case":warm_case,"indices":indices,"warm_count":0}
+        phases.append(stage)
+        if worker.ask(entry["index"],[blobs[warm_case]],warm_count)!=b"W":
+            raise ProbeError("bad phased warm acknowledgement")
+        stage["warm_count"]=warm_count
+        # The optimizer is synchronous in the existing profiling worker;
+        # bound the publication wait once per phase, not once per sample.
         try:
-            if w.ask(entry["index"],[blob],oracle.WARM_COUNT)!=b"W":
-                raise ProbeError("bad isolated warm acknowledgement")
-            evidence["warm_count"]+=oracle.WARM_COUNT
-            tier_evidence(w,evidence,entry,("heavy",),entry["hot_pc"],"heavy_before",True)
-            if w.ask(entry["index"],[blob],1024)!=b"W":
-                raise ProbeError("bad isolated post-install warm acknowledgement")
-            evidence["warm_count"]+=1024
-            value,paths=observer.measure_memory(w,entry,[blob],mode,heavy,lite,defined)
-            raw.extend(value)
-            witnesses.extend(paths)
-            tier_evidence(w,evidence,entry,("heavy",),entry["hot_pc"],"tier_after",True)
-            evidence["regions"]=[{"tier":t,"published":installed,"guest_bytes":end-entry["hot_pc"],
-                                  "covers_target":entry["pc"]+4<=end}
-                                 for t,_,end,installed in w.regions(entry["hot_pc"])]
-            for problem in evidence.get("tier_evidence_errors",[]):
-                row.setdefault("tier_evidence_errors",[]).append(f"input {i}: {problem}")
-        finally:
-            w.stop()
-    # Existing summary conventions: evidence for every case remains in
-    # a9_samples; these fields are a pointer to the last actual case, not
-    # a substitute for checking each sample's proof.
-    if samples:
-        for field in ("heavy_before","tier_after"):
-            if field in samples[-1]:
-                row[field]=samples[-1][field]
-    return bytes(raw),witnesses
+            worker.require(entry["pc"],("heavy",),start=entry["hot_pc"],end=entry["end_pc"])
+            stage["published_before"]=True
+        except ProbeError:
+            stage["published_before"]=False
+        stage["before"]=snapshot()
+        raw,paths=observer.measure_memory(worker,entry,[blobs[i] for i in indices],mode,heavy,lite,defined)
+        stage["paths"]=paths
+        stage["after"]=snapshot()
+        expected_phase=b"".join(expected[i*length:(i+1)*length] for i in indices)
+        stage["expected_sha256"]=hashlib.sha256(expected_phase).hexdigest()
+        stage["actual_sha256"]=hashlib.sha256(raw).hexdigest()
+        stage["byte_equal"]=raw==expected_phase
+    row["a9_warm_count"]=len(phases)*warm_count
+    if not oracle.a9_memory.complete_phases(entry["word"],len(blobs),warm_count,phases):
+        row.setdefault("tier_evidence_errors",[]).append("A9 phase publication/path/value evidence differs")
+    # The last phase includes every original input in order. The existing
+    # full-record comparator also independently checks those bytes below.
+    return raw,paths
 
 
 def strict_write(fd,data):
@@ -825,6 +821,11 @@ def main():
                 for boundary in ("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start"):
                     if boundary in entry:
                         row[boundary]=entry[boundary]
+                phased_a9=(digitalis and index_witness and not a.negative and
+                           word in oracle.a9_memory.INDEX and a.mode=="two-gear" and heavy and defined)
+                if phased_a9 and worker is not None:
+                    worker.stop()
+                    worker=None
                 if worker is None:
                     t=time.monotonic()
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
@@ -879,9 +880,7 @@ def main():
                         start=entry["hot_pc"],end=entry["end_pc"])
                     if actual_long!=expected_loop[7*oracle.RECORD:8*oracle.RECORD]:
                         raise ProbeError("loop lost architectural state during promotion")
-                isolated_a9=(digitalis and index_witness and not a.negative and
-                             word in oracle.a9_memory.INDEX and a.mode=="two-gear" and heavy and defined)
-                if a.mode=="two-gear" and heavy and defined and not isolated_a9:
+                if a.mode=="two-gear" and heavy and defined and not phased_a9:
                     stage="warm"
                     t=time.monotonic()
                     if worker.ask(entry["index"],[warm_blob],oracle.WARM_COUNT)!=b"W":
@@ -896,22 +895,20 @@ def main():
                 t=time.monotonic()
                 stage="formal"
                 if index_witness:
-                    if isolated_a9:
-                        # Keep every original input and compare its full bytes.
-                        # Warm a new worker exactly once per input; no retry or
-                        # selective re-measurement when a witness is wrong.
-                        worker.stop()
-                        worker=None
-                        def factory():
-                            return Worker(cmd,profile,observer.env,guest_diagnostics=True)
-                        raw,row["memory_index_witness"]=a9_measure_isolated(
-                            factory,observer,entry,blobs,a.mode,heavy,lite,defined,row)
+                    if phased_a9:
+                        if memory_reference_kind(source,entry,ref_receipts.get("native",{}).get(key),
+                                                 ref_receipts.get("qemu",{}).get(key))!="value" or source!="native+qemu":
+                            raise ProbeError("A9 phased warm requires matching independent value references")
+                        expected=zlib.decompress((a.reference/"answers"/(key+".z")).read_bytes())
+                        raw,row["memory_index_witness"]=a9_measure_phases(
+                            worker,observer,entry,blobs,a.mode,heavy,lite,defined,expected,row)
                     else:
                         raw,row["memory_index_witness"]=observer.measure_memory(worker,entry,blobs,a.mode,heavy,lite,defined)
                     if word in oracle.a9_memory.INDEX:
-                        row["a9_warm_count"]=oracle.WARM_COUNT+1024 if a.mode=="two-gear" and heavy and defined else 0
+                        if not phased_a9:
+                            row["a9_warm_count"]=oracle.WARM_COUNT+1024 if a.mode=="two-gear" and heavy and defined else 0
                         row["a9_tier_support"]={"defined":defined,"lite":lite,"heavy":heavy}
-                        if profile and not isolated_a9:
+                        if profile and not phased_a9:
                             row["a9_regions"]=[{"tier":tier,"published":installed,"guest_bytes":stop-entry["hot_pc"],
                                                 "covers_target":entry["pc"]+4<=stop}
                                                for tier,_,stop,installed in worker.regions(entry["hot_pc"])]
@@ -968,9 +965,9 @@ def main():
                     except ValueError as exc:raise ProbeError(str(exc)) from exc
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
-                if isolated_a9:
-                    # Each fresh worker published and executed the measured input;
-                    # a9_measure_isolated already checked its post-measure map.
+                if phased_a9:
+                    # The shared-worker phase checks retained both exact map
+                    # histories and formal-input paths.
                     pass
                 elif profile and row["expected_tier"]=="heavy":
                     tier_evidence(worker,row,entry,("heavy",),entry["hot_pc"],"tier_after",memory and not a.negative)
