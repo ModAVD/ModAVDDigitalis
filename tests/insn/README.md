@@ -388,14 +388,15 @@ SP、状态字段和 V 寄存器分别按名字），只记录不同具体数值
 ### A3 closeout and exact unfinished inventory
 
 The completed run 52261336787 measured 26,901 variant/mode observations.
-The exact outstanding raw words after this run are in memory-pending.tsv:
+At that historical commit, memory-pending.tsv listed
 785 words (741 corpus, 44 synthetic, 893 original variants per mode).
 Reasons distinguish 399 dual-reference SIGILL words (371 guest returns a
 value, 28 guest terminal SIGSEGV); 149 single-value-reference words (124
 match the native-only value, 25 differ from the QEMU-only value and are
 suspected errors); nine MOPS words with a QEMU value but guest SIGSEGV
 (suspected errors), and 228 with insufficient execution-tier evidence.
-These are **not** known-value passes. The corpus words return to
+See [the A9 retest](A9-memory.md) for what is scheduled on the current baseline.
+These historical results are **not** known-value passes. The corpus words return to
 not-yet-tested.txt and synthetic words to deferred-encodings.txt. Once
 memory-pending.tsv and memory-aux-pending.tsv exist in the actual Git
 baseline, the synthetic raw-word identifiers and auxiliary category/case
