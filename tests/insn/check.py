@@ -51,7 +51,9 @@ def strict_read(fd,size,timeout=60,stderr_fd=None,diagnostics=None):
         fds=[fd]+([stderr_fd] if stderr_fd is not None else [])
         ready=select.select(fds,[],[],max(0,deadline-time.monotonic()))[0]
         if not ready:
-            raise ProbeError("read timeout")
+            done=(f"{len(out)//oracle.RECORD} of {size//oracle.RECORD} inputs" if size%oracle.RECORD==0
+                  else f"{len(out)} of {size} bytes")
+            raise ProbeError(f"read timeout: received {done} of this request")
         if stderr_fd is not None and stderr_fd in ready:
             data=os.read(stderr_fd,65536)
             if data:
@@ -1197,6 +1199,11 @@ def main():
                         raise SystemExit(1)
                     raise
             finally:
+                if digitalis and meta["category"]=="branch-zero" and worker is not None:
+                    # All tier evidence of this word is taken by now. See
+                    # "Raw self-branches" in README.md for why the next word
+                    # gets a new process. Inputs and checks stay the same.
+                    worker.stop();worker=None
                 journal(key,"finished",status=row["status"],cases=row["case_count"],
                         signal=row.get("signal"),error=row.get("error","")[:240])
         if worker: worker.stop()

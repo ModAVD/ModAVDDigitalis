@@ -529,6 +529,15 @@ PC, with a normal signal return between them. An intervening other PC resets
 the observation count. The signal handler reads its own registers from its
 signal frame, never edits it. Ordinary fall-through is a distinct marker.
 
+Under Digitalis each raw self-branch word gets a process of its own. The fixture
+leaves its signal handler with `siglongjmp` twice per taken input, and the
+translator probably does not free the host stack of a handler that was left this
+way: in run 52512796809 the word `94000000` stopped in all three modes after
+about 1,180 such inputs in one process, and every later word passed in a new
+one. A new process per word **avoids** this suspected product error, it does not
+test it. The error has not been confirmed on its own yet. A read timeout now
+says how many inputs of the request had arrived.
+
 Additional fixed-label programs exercise loop promotion, a second entry inside
 the same guest block, a different valid local return continuation, up to 255
 nested calls, a 64 KiB page crossing, and two mutually branching blocks. All

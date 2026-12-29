@@ -29,6 +29,20 @@ finally:
     worker.stop()
 assert not check.exact_memory_sigill({"process_exit":132},{"word":"00000000","pc":0x400000})
 
+# A request that stops half way says how far it got.
+import os
+for size,sent,wanted in ((3*oracle.RECORD,oracle.RECORD+5,"received 1 of 3 inputs of this request"),
+                         (oracle.RECORD-1,7,f"received 7 of {oracle.RECORD-1} bytes of this request")):
+    reader,writer=os.pipe()
+    try:
+        os.write(writer,bytes(sent))
+        try: check.strict_read(reader,size,timeout=0.1)
+        except check.ProbeError as error:
+            if str(error)!="read timeout: "+wanted: raise ValueError(f"unclear timeout: {error}")
+        else: raise ValueError("an incomplete request produced a result")
+    finally:
+        os.close(reader);os.close(writer)
+
 # A value that is returned from the wrong tier must remain failed, not
 # disappear from the numerical receipt. The actual CI mem-index matrix
 # independently supplies one mailbox record for every formal input.
