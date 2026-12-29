@@ -6,6 +6,8 @@
 # Arm runner lacks the extension, so the pinned QEMU is the only reference with a value.
 # returned SHA-256: the record after the first fixed input. values SHA-256 SHA-256: reference and guest records of all six
 # inputs. signal N pc+D address A: the guest process ends there; D and pc in A are relative to the encoding.
+# undefined (none yet): the guest now raises SIGILL, for encodings that only QEMU runs. Right, but not a value pass.
+# When the translator is corrected, a native+qemu-undefined row is removed and any other row becomes undefined.
 # Measured in run 52261336787. Run 52251265869 gave the same outcomes where it has them, and run 52516199862 the same
 # 28 signals. The CLREX correction of #75 came later; the 36 STTXR/STLTXR words it can change stay in memory-pending.tsv.
 8941c9fe	ldatxr	FEAT_LSUI	native+qemu-undefined	returned 4b25391fc9e3a685a3f4a123529f9f6b8b90a940956ffd6a70a30f207ef49858

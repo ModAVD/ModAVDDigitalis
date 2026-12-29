@@ -128,6 +128,8 @@ def main():
     a9_receipts=[]
     a9_seen_returns=set()
     seen_outcomes=set()
+    refused_outcomes={}
+    mode_caps={}
     pending_observations=["category\tkey\tmode\toutcome"]
     branch_pending_modes=[]
     branch_edges=[]
@@ -180,6 +182,7 @@ def main():
             pending_observations+=[f"{category}\t{key}\t{mode}\t{seen}" for key,seen in
                                    sorted(report.get("pending_observations",{}).items())]
             caps=report.get("guest_caps")
+            mode_caps[category,mode]=caps
             if caps is None or "error" in caps: errors.append(f"{category}/{mode}: missing guest HWCAP receipt: {caps}")
             if report["mode"]!=mode or report["category"]!=category or report["seed"]!=manifest["seed"] or set(got)!=set(entries):
                 errors.append(f"{category}/{mode}: incomplete or mismatched shard")
@@ -286,7 +289,9 @@ def main():
                            else guest_caps.claim(caps,entry))
                     source=entry.get("source","-")
                     defined=support[entry["word"]][0]
-                    classification=("missing independent evidence" if source not in ("native+qemu","qemu","native+qemu-undefined")
+                    classification=("undeclared extension that only QEMU runs: rightly refused"
+                        if entry["status"]=="undefined-confirmed" and memory and known_outcomes.expects_undefined(key)
+                        else "missing independent evidence" if source not in ("native+qemu","qemu","native+qemu-undefined")
                         else "all three saw SIGILL" if source=="native+qemu-undefined"
                         else "error: decoder claims support, reference has value" if defined
                         else "decoder unsupported; architectural reference has value")
@@ -327,7 +332,8 @@ def main():
                     pending_signal_abi.append((key,mode,entry["source"],entry["frame"]))
                 if entry.get("observed_positive_reference") and entry["status"]!="undefined-confirmed":
                     faults_with_suspect_frame.append((key,mode))
-                if entry["status"]=="undefined-confirmed":
+                # The listed ones that only QEMU runs are judged with their references below.
+                if entry["status"]=="undefined-confirmed" and not (memory and known_outcomes.expects_undefined(key)):
                     if memory:
                         target=entries.get(key)
                         kind=check.memory_reference_kind(entry.get("source"),target,
@@ -372,11 +378,17 @@ def main():
                     kind=check.memory_reference_kind(known["reference"],entry,n,q)
                     for mode in oracle.MODES:
                         row=by_key.get(key,{}).get(mode,{})
-                        if (row.get("status")=="known-failure" and row.get("known_outcome")==known_outcomes.RUN and
+                        listed=row.get("known_outcome")==known_outcomes.RUN
+                        if known_outcomes.expects_undefined(key):
+                            if (listed and row.get("status")=="undefined-confirmed" and known_outcomes.confirms_undefined(
+                                    entry,row.get("source"),kind,mode_caps.get((category,mode)),check.guest_refusal(row,entry))):
+                                refused_outcomes[key,mode]=check.guest_refusal(row,entry)
+                                continue
+                        elif (listed and row.get("status")=="known-failure" and
                                 known_outcomes.accepts(row,entry,row.get("source"),kind)):
                             seen_outcomes.add((key,mode))
-                        else:
-                            errors.append(f"{category}/{key}/{mode}: listed outcome absent or changed")
+                            continue
+                        errors.append(f"{category}/{key}/{mode}: listed outcome absent or changed")
                     continue
                 if check.memory_reference_kind("native+qemu-undefined",entry,n,q)!="dual-sigill":
                     continue
@@ -400,7 +412,7 @@ def main():
                     dual_sigill.append((category,key,entry["word"],str(int(support[entry["word"]][0]))))
     if a9_seen_returns!=set(oracle.a9_memory.KNOWN_RETURNS):
         errors.append("A9 ordinary return registry differs from independently measured receipts")
-    if seen_outcomes!={(key,mode) for key in known_outcomes.ROWS for mode in oracle.MODES}:
+    if seen_outcomes|refused_outcomes.keys()!={(key,mode) for key in known_outcomes.ROWS for mode in oracle.MODES}:
         errors.append("memory-known-outcomes.tsv differs from the receipts")
     Path("memory-pending-observations.tsv").write_text("\n".join(pending_observations)+"\n")
     for word,r in pending_words.items():
@@ -614,11 +626,15 @@ def main():
                       "|---|"+"---:|"*len(oracle.MODES)])
         for k,modes in sorted(memory_known.items()):
             lines.append("| "+k+" | "+" | ".join(str(modes.get(mode,"-")) for mode in oracle.MODES)+" |")
+    wrong_outcomes={key:row for key,row in known_outcomes.ROWS.items() if not known_outcomes.expects_undefined(key)}
     extensions={}
-    for row in known_outcomes.ROWS.values(): extensions[row["extension"]]=extensions.get(row["extension"],0)+1
-    lines.append(f"Undeclared extensions that run instead of raising SIGILL: {len(known_outcomes.ROWS)} encodings ("+
+    for row in wrong_outcomes.values(): extensions[row["extension"]]=extensions.get(row["extension"],0)+1
+    lines.append(f"Undeclared extensions that run instead of raising SIGILL: {len(wrong_outcomes)} encodings ("+
                  ", ".join(f"{name} {count}" for name,count in sorted(extensions.items()))+"), exactly the listed outcome in "
-                 f"{len(seen_outcomes)} of {3*len(known_outcomes.ROWS)} encoding/mode observations. Not passes. See tests/insn/memory-known-outcomes.tsv.")
+                 f"{len(seen_outcomes)} of {3*len(wrong_outcomes)} encoding/mode observations. Not passes. See tests/insn/memory-known-outcomes.tsv.")
+    lines.append(f"Undeclared extensions that only QEMU runs and the guest refuses: {len(refused_outcomes)} encoding/mode observations, "
+                 f"{sum(where=='group' for where in refused_outcomes.values())} of them at the first instruction of the CPY/SET group, before the "
+                 "listed encoding. Right, but not value passes and not part of the counts of undefined encodings below.")
     lines.append(f"Pending words whose guest outcome was recorded without judging it: {len(pending_observations)-1} observations. See memory-pending-observations.tsv.")
     lines.append(f"Memory auxiliary scenarios deferred, not passed: {len(auxiliary_pending)-1}. See memory-scenarios-pending.tsv.")
     lines.append(f"Memory words with a reserved place that do not run (pending or not tested), not counted as coverage: {len(pending_words)} "

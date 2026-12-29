@@ -280,6 +280,39 @@ def word_list_checks():
             table.write_text(bad)
             refused("malformed",known_outcomes.read,table)
     assert len(known_outcomes.ROWS)==380
+    # After a fix: a listed encoding that only QEMU runs may be refused, while its extension is not declared.
+    def refusing(entry,fault,**changes):
+        row={"word":entry["word"],"pc":entry["pc"],"guest_fault_pc":fault["pc"],"guest_fault_word":fault["word"],"guest_fault_number":4,
+             "guest_fault_stage":"formal","process_exit":132,"signal":-4,"guest_fault_input":0,**changes}
+        return check.guest_refusal(row,entry)
+    swp={"key":"19ba82a9","word":"19ba82a9","pc":0x401000,"chain":False}
+    prologue={"pc":0x401000,"word":"1d010443"}
+    copy={"key":"1d410443","word":"1d410443","pc":0x401004,"mops_prerequisites":[prologue],
+          "chain":{"leading":[".inst 0x1d010443"],"after":[".inst 0x1d810443"],"mops":True}}
+    assert refusing(swp,swp)=="encoding" and refusing(copy,copy)=="encoding" and refusing(copy,prologue)=="group"
+    assert refusing(swp,prologue) is None and refusing(copy,{**prologue,"pc":0x400ffc}) is None
+    assert refusing(copy,{**prologue,"word":"1d010444"}) is None
+    for change in ({"signal":None},{"process_exit":-9},{"guest_fault_stage":"warm"},{"guest_fault_input":1},{"guest_fault_number":11}):
+        assert refusing(swp,swp,**change) is None and refusing(copy,prologue,**change) is None
+    today={"presence":1,"hwcap":[2555,0,0,0]}                                      # no AT_HWCAP2 at all
+    listed_swp={"reference":"qemu","outcome":known_outcomes.UNDEFINED,"extension":"FEAT_LSE128"}
+    def right(entry=swp,source="qemu",kind="value",caps=today,refusal="encoding",listed=listed_swp):
+        return known_outcomes.confirms_undefined(entry,source,kind,caps,refusal,listed)
+    assert right() and right(caps={"presence":3,"hwcap":[2555,1<<43,0,0]})             # MOPS declared, not LSE128
+    assert not right(caps={"presence":3,"hwcap":[2555,1<<47,0,0]})                     # declared: refusing it is wrong
+    assert not right(caps=None) and not right(caps={"error":"no receipt"}) and not right(refusal=None)
+    assert not right(kind=None) and not right(source="native+qemu") and not right(entry={**swp,"key":"19ba82a9-consumer"})
+    assert not right(listed={**listed_swp,"outcome":f"values {'0'*64} {'1'*64}"})        # still listed as an error
+    assert not known_outcomes.accepts({"guest_fault_number":4},swp,"qemu","value",listed_swp)  # and never as a value
+    assert not any(known_outcomes.expects_undefined(key) for key in known_outcomes.ROWS)
+    with tempfile.TemporaryDirectory() as tmp:
+        table=Path(tmp)/"rows.tsv"
+        good="19ba82a9\tswppa\tFEAT_LSE128\tqemu\tundefined\n"
+        table.write_text(good); assert known_outcomes.read(table)["19ba82a9"]["outcome"]==known_outcomes.UNDEFINED
+        for bad in (good.replace("\tqemu\t",f"\t{known_outcomes.DUAL}\t"),good.replace("FEAT_LSE128","FEAT_LSUI"),
+                    good.replace("undefined","undefined 1")):
+            table.write_text(bad)
+            refused("malformed",known_outcomes.read,table)
     error=check.TerminalGuestFault(terminal.strip())
     assert error.fault=={"number":4,"address":0x403650,"pc":0x403650}
     print("Word lists and exact known outcomes verified.")

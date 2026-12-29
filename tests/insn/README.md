@@ -427,8 +427,22 @@ The 17 SIMD words in `memory-a9-known-returns.tsv` are the same error. Each row 
 the outcome exactly: the hash of the returned record, of both sets of records, or the
 signal with its PC and address. All three modes gave the same one in run 52261336787.
 A different outcome, a correct one, a missing one or a lost reference turns the job
-red, and the summary computes every outcome again from the receipts. Applications that
-look at HWCAP do not reach these encodings.
+red, and the summary computes every outcome again from the receipts.
+
+When the translator raises SIGILL for these encodings, the job turns red once and the
+list changes in the same pull request:
+
+- 346 rows with both references behind them are removed. The words then pass the ordinary
+  check that all three saw SIGILL.
+- For the 34 rows with QEMU alone the outcome becomes `undefined`. The run then requires
+  SIGILL at the encoding in all three modes and a guest that does not declare the
+  extension. This is reported apart, never as a value pass. For 15 of the 21 MOPS rows,
+  the main and epilogue instructions, SIGILL may come at the first instruction of their
+  group, as on an Arm CPU without the feature; the encoding itself is then not reached,
+  and the summary says how many those are.
+
+The 17 words of `memory-a9-known-returns.tsv` need the same; `a9_memory.py` has their fixed
+number. Applications that look at HWCAP do not reach these encodings.
 
 36 STTXR/STLTXR words have the same error, but their old results predate the
 correction of CLREX (#75), which changes them. They stay pending. Each run records what
