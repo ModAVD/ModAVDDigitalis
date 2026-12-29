@@ -1256,6 +1256,15 @@ class Interpreter {
     }
   }
 
+  // A packed add and subtract followed by a blend would raise exceptions
+  // for discarded lanes. Keep strict evaluation local to this operation.
+  static double FcaddDoubleLane(double n, double m, bool subtract) {
+#if defined(__clang__)
+#pragma clang fp exceptions(strict)
+#endif
+    return subtract ? n - m : n + m;
+  }
+
   // Advanced SIMD complex floating-point (Armv8.3-FCMA): FCADD / FCMLA.
   //
   // FCADD <Vd>.<T>, <Vn>.<T>, <Vm>.<T>, #<rotation>:
@@ -1372,18 +1381,8 @@ class Interpreter {
       memcpy(&d_im, reinterpret_cast<const uint8_t*>(&dst) + 8,    8);
       double r_re, r_im;
       if (args.opcode == Decoder::FcmaOpcode::kFcadd) {
-        // A packed add and subtract followed by a blend would raise flags
-        // for discarded lanes. Only the two selected operations affect FPSR.
-#if defined(__clang__)
-#pragma clang fp exceptions(strict)
-#endif
-        if (args.rot == 0) {
-          r_re = n_re - m_im;
-          r_im = n_im + m_re;
-        } else {
-          r_re = n_re + m_im;
-          r_im = n_im - m_re;
-        }
+        r_re = FcaddDoubleLane(n_re, m_im, args.rot == 0);
+        r_im = FcaddDoubleLane(n_im, m_re, args.rot != 0);
       } else {
         FcmlaPair(args.rot, n_re, n_im, m_re, m_im, d_re, d_im, r_re, r_im);
       }
