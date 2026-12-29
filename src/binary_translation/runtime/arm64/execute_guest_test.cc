@@ -1124,6 +1124,100 @@ TEST(Arm64ExecuteGuest, OptimizedCodeMeetsAddressTags) {
   GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(code), sizeof(code));
 }
 
+// A 64-bit index is checked together with the base, so a negative one fails like a tag does: the
+// region runs in the lite tier until it is hot again, and then has no check. An index of 32 bits is
+// never checked.
+TEST(Arm64ExecuteGuest, OptimizedCodeMeetsNegativeIndex) {
+  // The record of failed checks is never cleared, and an instruction shares its slot there with all
+  // others at a multiple of 64 KiB from it. Tests that run random code at random addresses may have
+  // used the slot of a copy: its index is not checked from the start then. The copies are less than
+  // 64 KiB in total, so that each has a slot of its own.
+  constexpr size_t kCopies = 8, kCopyInsns = 1028;
+  constexpr uint64_t kHotLoops = 2 * config::kGearSwitchThreshold;
+  constexpr auto kLite = GuestCodeEntry::Kind::kLiteTranslated;
+  constexpr auto kHeavy = GuestCodeEntry::Kind::kHeavyOptimized;
+  alignas(16) static uint32_t code[kCopies + 1][kCopyInsns];
+  static_assert(sizeof(code) < 64 * 1024);
+  static const uint64_t data[] = {0x0123456789abcdef, 0x1122334455667788, 0xfedcba9876543210};
+  // The exit is in front: the optimizer goes on at the target of a forward branch, which is not
+  // meant to be part of the region.
+  for (auto& copy : code) {
+    copy[0] = 0xd503201f;  // nop  (stop_pc)
+    copy[1] = 0xf8656822;  // ldr x2, [x1, x5]
+    copy[2] = 0x17fffffe;  // b .-8  (exit the region to stop_pc)
+  }
+  code[kCopies][1] = 0xf865c822;  // ldr x2, [x1, w5, sxtw]
+
+  InitBerberis();
+  GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
+  auto* cache = TranslationCache::GetInstance();
+  ThreadState* state = GetCurrentGuestThread()->state();
+  auto& cpu = state->cpu;
+  // A failed check is recorded for all registers with high bits. Let that be x5 only: the other
+  // tests of these checks have it in no address.
+  std::fill(std::begin(cpu.x), std::end(cpu.x), 0);
+  auto load = [&](const uint32_t* insns, int64_t index, uint64_t loops) {
+    const uint64_t expected = data[1 + index / 8];
+    const GuestAddr stop_pc = ToGuestAddr(&insns[-1]);
+    uint64_t num_wrong = 0;
+    ASSERT_TRUE(cache->SetStop(stop_pc));
+    for (uint64_t i = 0; i < loops; i++) {
+      cpu.x[1] = ToGuestAddr(&data[1]);
+      cpu.x[2] = 0;
+      cpu.x[5] = static_cast<uint64_t>(index);
+      cpu.insn_addr = ToGuestAddr(insns);
+      ExecuteGuest(state);
+      num_wrong += cpu.x[2] != expected;
+    }
+    cache->TestingClearStop(stop_pc);
+    EXPECT_EQ(num_wrong, 0u) << "index " << index;
+    OptimizerThread::GetInstance()->WaitUntilIdleForTesting();
+  };
+  auto get_kind = [&](const uint32_t* insns) {
+    auto* entry = cache->LookupGuestCodeEntryUnsafeForTesting(ToGuestAddr(insns));
+    return entry ? entry->kind : GuestCodeEntry::Kind::kInterpreted;
+  };
+  auto get_host_code = [&](const uint32_t* insns) {
+    return cache->GetHostCodePtr(ToGuestAddr(insns))->load();
+  };
+
+  const uint32_t* checked = nullptr;
+  HostCodeAddr checks_index = kNullHostCodeAddr;
+  for (size_t i = 0; i < kCopies && !checked; i++) {
+    const uint32_t* insns = &code[i][1];
+    load(insns, 8, kHotLoops);
+    ASSERT_EQ(get_kind(insns), kHeavy);
+    checks_index = get_host_code(insns);
+    load(insns, -8, 1);
+    if (get_kind(insns) != kHeavy || get_host_code(insns) != checks_index) {
+      checked = insns;
+    }
+  }
+  ASSERT_NE(checked, nullptr) << "a negative index did not leave the optimized code of any copy";
+  EXPECT_EQ(get_kind(checked), kLite);
+  load(checked, -8, kHotLoops);
+  ASSERT_EQ(get_kind(checked), kHeavy);
+  const HostCodeAddr checks_none = get_host_code(checked);
+  EXPECT_NE(checks_none, checks_index);
+  for (int i = 0; i < 16; i++) {
+    load(checked, i % 2 == 0 ? 8 : -8, 1);
+    EXPECT_EQ(get_kind(checked), kHeavy) << i;
+    EXPECT_EQ(get_host_code(checked), checks_none) << i;
+  }
+
+  const uint32_t* extended = &code[kCopies][1];
+  load(extended, 8, kHotLoops);
+  ASSERT_EQ(get_kind(extended), kHeavy);
+  const HostCodeAddr extended_code = get_host_code(extended);
+  for (int i = 0; i < 16; i++) {
+    load(extended, i % 2 == 0 ? -8 : 8, 1);
+    EXPECT_EQ(get_kind(extended), kHeavy) << i;
+    EXPECT_EQ(get_host_code(extended), extended_code) << i;
+  }
+
+  GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(code), sizeof(code));
+}
+
 // Not once for each access through the same tagged pointer.
 TEST(Arm64ExecuteGuest, OptimizedCodeMeetsTaggedObject) {
   alignas(16) static const uint32_t code[] = {
