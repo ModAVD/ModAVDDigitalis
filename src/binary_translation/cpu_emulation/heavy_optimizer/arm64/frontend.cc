@@ -11020,6 +11020,14 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
   }
   const int32_t vn_off = GetVRegOffset(args.rn);
 
+  // Compare all active wide lanes before and after narrowing. An unequal
+  // dword leaves a zero movemask bit; borrowing from 15 sets FPSR.QC.
+  auto set_qc_if_changed = [&](FpRegister before, FpRegister after) {
+    GenRaw<x86_64::PcmpeqdXRegXReg>(before.machine_reg(), after.machine_reg());
+    Register mask = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(before.machine_reg()));
+    EmitOrFpsrQc(std::get<0>(GenInPlace<x86_64::SublRegImm>(mask, int32_t{15})));
+  };
+
   switch (args.opcode) {
     case Decoder::AdvSimdTwoRegMiscOpcode::kBfcvtn: {
       if (args.size != 0b10) {
@@ -11639,6 +11647,9 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
           GenRaw<x86_64::PandnXRegXReg>(m.machine_reg(), t.machine_reg());
           GenRaw<x86_64::PxorXRegXReg>(x.machine_reg(), m.machine_reg());
         }
+        FpRegister original = AllocTempSimdReg();
+        builder_.GenGetSimd<16>(original.machine_reg(), vn_off);
+        set_qc_if_changed(original, x);
         GenRaw<x86_64::PshufdXRegXRegImm>(x.machine_reg(), x.machine_reg(), int8_t{0b00001000});
         SetVRegNarrow(args.rd, x, args.q);
         return;
@@ -11677,6 +11688,22 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
           GenRaw<x86_64::PackssdwXRegXReg>(xn.machine_reg(), xz.machine_reg());
         }
       }
+      // Unpack the narrowed result to its original lane width before testing QC.
+      FpRegister restored = CopySimd(xn);
+      if (args.size == 0b00) {
+        if (opc == Decoder::AdvSimdTwoRegMiscOpcode::kSqxtn) {
+          GenRaw<x86_64::PcmpgtbXRegXReg>(xz.machine_reg(), xn.machine_reg());
+        }
+        GenRaw<x86_64::PunpcklbwXRegXReg>(restored.machine_reg(), xz.machine_reg());
+      } else {
+        if (opc == Decoder::AdvSimdTwoRegMiscOpcode::kSqxtn) {
+          GenRaw<x86_64::PcmpgtwXRegXReg>(xz.machine_reg(), xn.machine_reg());
+        }
+        GenRaw<x86_64::PunpcklwdXRegXReg>(restored.machine_reg(), xz.machine_reg());
+      }
+      FpRegister original = AllocTempSimdReg();
+      builder_.GenGetSimd<16>(original.machine_reg(), vn_off);
+      set_qc_if_changed(original, restored);
       SetVRegNarrow(args.rd, xn, args.q);
       return;
     }
@@ -11749,6 +11776,7 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
           widen_lo(nhi, /*is_signed=*/usqadd);
           add_wide(hi, nhi);  // hi = widened lane sums (high half)
         }
+        GenRaw<x86_64::MovdqaXRegXReg>(xd.machine_reg(), dlo.machine_reg());
         // Narrow with the destination-signedness saturating pack.
         if (args.size == 0b00) {
           if (usqadd) {
@@ -11762,6 +11790,15 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
           } else {
             GenRaw<x86_64::PackssdwXRegXReg>(dlo.machine_reg(), hi.machine_reg());
           }
+        }
+        GenRaw<x86_64::MovdqaXRegXReg>(xn.machine_reg(), dlo.machine_reg());
+        widen_lo(xn, /*is_signed=*/!usqadd);
+        set_qc_if_changed(xd, xn);
+        if (args.q) {
+          GenRaw<x86_64::MovdqaXRegXReg>(xn.machine_reg(), dlo.machine_reg());
+          GenRaw<x86_64::PsrldqXRegImm>(xn.machine_reg(), int8_t{8});
+          widen_lo(xn, /*is_signed=*/!usqadd);
+          set_qc_if_changed(hi, xn);
         }
         SetVRegFull(args.rd, dlo, args.q);
         return;
@@ -11801,6 +11838,7 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
             GenRaw<x86_64::PmovzxdqXRegXReg>(n.machine_reg(), n.machine_reg());
           }
           GenRaw<x86_64::PaddqXRegXReg>(d.machine_reg(), n.machine_reg());
+          GenRaw<x86_64::MovdqaXRegXReg>(n.machine_reg(), d.machine_reg());  // unclamped sums
           FpRegister c = AllocTempSimdReg();
           FpRegister m = AllocTempSimdReg();
           // clamp above: where d > hi_bound, take hi_bound.
@@ -11813,6 +11851,7 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
           GenRaw<x86_64::MovdqaXRegXReg>(m.machine_reg(), c.machine_reg());
           GenRaw<x86_64::PcmpgtqXRegXReg>(m.machine_reg(), d.machine_reg());
           blend(d, c, m);
+          set_qc_if_changed(n, d);
           GenRaw<x86_64::PshufdXRegXRegImm>(d.machine_reg(), d.machine_reg(), int8_t{0b00001000});
           return d;
         };
