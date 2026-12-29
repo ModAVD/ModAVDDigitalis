@@ -152,13 +152,29 @@ def parse_signature(text, prefix):
     return args, result
 
 
-def verify_type(abi, type_name, expected):
+def unqualified(abi, type_name):
     dtype = abi["types"][type_name]
+    # The published ABI describes top-level cv qualification separately.
+    # A qualified pointer is still passed as an address; retain its width
+    # and underlying kind rather than mistaking it for another scalar.
+    seen = {type_name}
+    while dtype["kind"] in ("const", "volatile", "restrict"):
+        underlying = dtype["base_type"]
+        base = abi["types"][underlying]
+        if underlying in seen or base["size"] != dtype["size"]:
+            raise ValueError(f"Invalid qualified ABI type: {type_name}")
+        seen.add(underlying)
+        dtype = base
+    return dtype
+
+
+def verify_type(abi, type_name, expected):
+    dtype = unqualified(abi,type_name)
     if expected == "void":
         valid = type_name == "void"
     elif expected == "void*":
         valid = dtype["kind"] == "pointer" and dtype["size"] == 64 and \
-                abi["types"][dtype["pointee_type"]]["kind"] != "function"
+                unqualified(abi,dtype["pointee_type"])["kind"] != "function"
     else:
         size, signed = WIDTHS[expected]
         valid = dtype["kind"] == "int" and dtype["size"] == size and dtype["signed"] == signed
@@ -177,8 +193,8 @@ def verify_normal(api, name, args, result, callbacks):
             verify_type(api, actual, typ)
             continue
         cb_args, cb_result, cookie, context = callbacks[i]
-        pointer = api["types"][actual]
-        target = api["types"][pointer["pointee_type"]]
+        pointer = unqualified(api,actual)
+        target = unqualified(api,pointer["pointee_type"])
         if (pointer["kind"] != "pointer" or pointer["size"] != 64 or target["kind"] != "function"
                 or target["has_variadic_args"] or len(target["params"]) != len(cb_args)):
             raise ValueError(f"Public callback signature differs: {name}")

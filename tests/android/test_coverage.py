@@ -1223,6 +1223,17 @@ class CoveragePolicy(unittest.TestCase):
             attempt_cases, cases, D12_CALLBACKS, NORMAL, normal_rows, normal_source,
             extra_tables, array, cpp_text, TABLE)
         import d12_audio, d12_camera, d12_shared_camera, d12_thermal, d12_heap, d12_env
+        from remaining_forwarding import verify_type
+        types={"a":{"kind":"int","size":8,"signed":False},
+               "p":{"kind":"pointer","size":64,"pointee_type":"a"},
+               "q":{"kind":"const","size":64,"base_type":"p"},
+               "wrong":{"kind":"const","size":32,"base_type":"p"},
+               "f":{"kind":"function","size":0},
+               "pf":{"kind":"pointer","size":64,"pointee_type":"f"}}
+        verify_type({"types":types},"q","void*")
+        for t in ("a","wrong","pf"):
+            with self.assertRaises(ValueError):
+                verify_type({"types":types},t,"void*")
         root = Path(__file__).resolve().parents[2]/"src"
         bt,api = root/"binary_translation",root/"native_bridge_support/android_api"
         _,overrides=extra_tables(bt)
