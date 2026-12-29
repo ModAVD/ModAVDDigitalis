@@ -34,9 +34,9 @@ namespace {
 //         AImageReader* reader, AImageReader_BufferRemovedListener* listener);
 void DoCustomTrampoline_AImageReader_setBufferRemovedListener(HostCode /* callee */,
                                                               ProcessState* state) {
-  // The documentation says that "Note that calling this method will replace previously
-  // registered listeners."
-  static AImageReader_BufferRemovedListener host_listener;
+  // The host copies the listener. It must not be shared: other threads may set the listeners of
+  // other readers at the same time.
+  AImageReader_BufferRemovedListener host_listener;
   auto [reader, listener] =
       GuestParamsValues<decltype(AImageReader_setBufferRemovedListener)>(state);
   if (listener != nullptr) {
@@ -56,9 +56,8 @@ void DoCustomTrampoline_AImageReader_setBufferRemovedListener(HostCode /* callee
 // media_status_t AImageReader_setImageListener(
 //         AImageReader* reader, AImageReader_ImageListener* listener);
 void DoCustomTrampoline_AImageReader_setImageListener(HostCode /* callee */, ProcessState* state) {
-  // The documentation says that "Note that calling this method will replace previously
-  // registered listeners."
-  static AImageReader_ImageListener host_listener;
+  // The host copies the listener, see DoCustomTrampoline_AImageReader_setBufferRemovedListener.
+  AImageReader_ImageListener host_listener;
   auto [reader, listener] = GuestParamsValues<decltype(AImageReader_setImageListener)>(state);
   if (listener != nullptr) {
     host_listener.context = listener->context;

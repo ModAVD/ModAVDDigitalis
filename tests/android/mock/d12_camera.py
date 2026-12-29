@@ -19,9 +19,9 @@ NAMES.update({"ACameraDevice_createCaptureSession": STATE,
               "ACameraDevice_createCaptureSessionWithSessionParameters": STATE,
               "ACameraManager_openCamera": DEVICE, "ACameraManager_openSharedCamera": DEVICE})
 KEYS = {"forward:libcamera2ndk:" + n for n in NAMES}
-# The one public field that the translator's device conversion never fills. It
-# exists for shared camera clients only. What reaches the host is recorded, not
-# judged: the exact values of openSharedCamera do not include it.
+# The one public field that only shared camera clients have. It is compared with
+# the wrapper of the guest's callback and not called: the exact values of
+# openSharedCamera do not include it.
 SHARED_FIELD = "onClientSharedAccessPriorityChanged"
 SHARED_KEY = "forward:libcamera2ndk:ACameraManager_openSharedCamera"
 SRC = "digitalis_ci_d12_camera.cc"
@@ -70,8 +70,8 @@ def shared_field(raw):
     states = [row[3] for row in seen if len(row) == 4 and row[:2] == [name, SHARED_FIELD]]
     if len(seen) != 2 or [row[2] for row in seen if len(row) == 4] != ["0", "1"] or len(states) != 2:
         raise ValueError(f"Missing observation of {SHARED_FIELD}")
-    if len(set(states)) != 1 or states[0] not in {"empty", "wrapped"}:
-        raise ValueError(f"{SHARED_FIELD} reached the host with an unknown value: {states}")
+    if set(states) != {"wrapped"}:
+        raise ValueError(f"{SHARED_FIELD} did not reach the host as the guest's callback: {states}")
     return states[0]
 
 

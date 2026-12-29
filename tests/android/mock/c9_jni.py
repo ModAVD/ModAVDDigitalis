@@ -237,7 +237,7 @@ def vm_test(name):
     lines+=[f"    extra_expected.push_back(Bits(&{func})); extra_actual.push_back(pc);",
             f"    Finish<jint>(\"javavm:{name}\",frame,invoked,expected,Bits(static_cast<jint>("+
             ("v?JNI_ERR:JNI_OK" if name in {"DestroyJavaVM","DetachCurrentThread"} else "JNI_OK")+")));",
-            "  }","}"]
+            "  }",*(["  CheckJvmtiCallbacks();"] if name=="GetEnv" else []),"}"]
     return "\n".join(lines)+"\n"
 
 

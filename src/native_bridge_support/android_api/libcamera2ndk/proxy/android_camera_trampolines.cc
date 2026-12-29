@@ -63,6 +63,16 @@ ACameraManager_ExtendedAvailabilityCallbacks* ToHostACameraManager_ExtendedAvail
       WrapGuestFunction(GuestType(guest_callback->onCameraAccessPrioritiesChanged),
                         "onCameraAccessPrioritiesChanged-callback");
 
+  // typedef void (*ACameraManager_PhysicalCameraAvailabilityCallback)(void* context,
+  //                                                                   const char* cameraId,
+  //                                                                   const char* physicalCameraId);
+  host_callback->onPhysicalCameraAvailable =
+      WrapGuestFunction(GuestType(guest_callback->onPhysicalCameraAvailable),
+                        "onPhysicalCameraAvailable-callback");
+  host_callback->onPhysicalCameraUnavailable =
+      WrapGuestFunction(GuestType(guest_callback->onPhysicalCameraUnavailable),
+                        "onPhysicalCameraUnavailable-callback");
+
   memset(&(host_callback->reserved), 0, sizeof(host_callback->reserved));
 
   return host_callback;
@@ -387,6 +397,17 @@ camera_status_t DoThunk_ACameraManager_openSharedCamera(ACameraManager* manager,
                                                         bool* primaryClient) {
   ACameraDevice_StateCallbacks host_callbacks_holder;
   auto host_callbacks = ToHostACameraDevice_StateCallbacks(callbacks, &host_callbacks_holder);
+  if (host_callbacks != nullptr) {
+    // Not in ToHostACameraDevice_StateCallbacks: apps built before this function existed pass a
+    // shorter structure to ACameraManager_openCamera, which never uses this callback.
+    //
+    // typedef void (*ACameraDevice_ClientSharedAccessPriorityChangedCallback)(void* context,
+    //                                                                         ACameraDevice* device,
+    //                                                                         bool isPrimaryClient);
+    host_callbacks->onClientSharedAccessPriorityChanged =
+        WrapGuestFunction(GuestType(callbacks->onClientSharedAccessPriorityChanged),
+                          "onClientSharedAccessPriorityChanged-callback");
+  }
   return ACameraManager_openSharedCamera(manager, cameraId, host_callbacks, device, primaryClient);
 }
 

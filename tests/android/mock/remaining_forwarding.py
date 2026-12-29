@@ -659,7 +659,7 @@ def run(root, manifest, out):
                 row = d12_rows[key] = {"exit": proc.returncode}
                 if key == d12_camera.SHARED_KEY and proc.returncode == 0:
                     row["fields"] = {d12_camera.SHARED_FIELD: d12_camera.shared_field(proc.stdout)}
-                    print(f"{key}: observed only, {d12_camera.SHARED_FIELD} reached the host "
+                    print(f"{key}: {d12_camera.SHARED_FIELD} reached the host "
                           f"{row['fields'][d12_camera.SHARED_FIELD]}")
                 status, receipt = d12_result(proc.stdout, key, proc.returncode)
                 statuses[key] = d12_known.verdict(key, status, receipt, known)

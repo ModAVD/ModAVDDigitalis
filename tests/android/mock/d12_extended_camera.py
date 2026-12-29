@@ -4,9 +4,9 @@
 The structure has five callbacks. Three go through the real thunks and are
 delivered like every other camera callback. For the two physical camera fields
 the product's own conversion fills a structure whose bytes are known, and the
-test only copies those fields as memory: each must be empty or the wrapper of
-the guest's callback. They are never called, and never read from the structure
-that the thunk leaves on its stack.
+test only copies those fields as memory: each must be the wrapper of the
+guest's callback, or empty when the guest has none. They are never called, and
+never read from the structure that the thunk leaves on its stack.
 """
 import json
 import re
@@ -92,13 +92,13 @@ camera_status_t FakeCameraService(ACameraManager* manager, const Extended* cb, u
   return 73;
 }
 
-// 1 for a field that is empty or wraps the guest's callback, otherwise the
-// field's own bits. The bits are only compared, never called.
+// 1 for a field that wraps the guest's callback, or is empty when the guest has
+// none, otherwise the field's own bits. The bits are only compared, never called.
 uint64_t PhysicalField(const Extended& host, size_t offset, Physical guest) {
   uint64_t bits = 0;
   std::memcpy(&bits, reinterpret_cast<const char*>(&host) + offset, sizeof(bits));
   const uint64_t wrapped = CallbackWord(WrapGuestFunction(GuestType(guest), "d12-physical-camera"));
-  return (bits == 0 || bits == wrapped) ? 1 : bits;
+  return bits == wrapped ? 1 : bits;
 }
 """
 
