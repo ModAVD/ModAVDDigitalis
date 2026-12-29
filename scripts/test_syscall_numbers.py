@@ -1,7 +1,8 @@
 """Compare the ARM64 to x86-64 system call table with Linux's own numbers.
 
-This finds a wrong number, a wrong name or swapped arguments. It does not run a
-call, and says nothing about flags or structures that differ between the two.
+This finds a wrong number, a wrong name or swapped arguments. It does not check how
+many arguments a call passes on, does not run a call, and says nothing about flags or
+structures that differ between the two.
 """
 from pathlib import Path
 import re
