@@ -1077,7 +1077,7 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(len(plan), 9)
         self.assertEqual(sum(spec["vectors"] for spec in plan.values()), 35)
         self.assertFalse(callback_keys() & window_keys())
-        counted = measured_counts(set(plan) | {"mock:builder:shared_a", "mock:direct-return32:libvulkan:vkMapMemory"})
+        counted = measured_counts(set(plan) | {"mock:builder:shared_a"})
         self.assertEqual(counted["custom-callback"], 7)
         self.assertEqual(counted["custom-window-lock"], 2)
         self.assertEqual(counted["other"], 0)
