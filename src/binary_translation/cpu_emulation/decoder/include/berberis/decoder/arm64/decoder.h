@@ -530,6 +530,14 @@ class Decoder {
     bool set_flags;    // S bit: true to set NZCV flags (ADDS/SUBS/CMP/CMN)
   };
 
+  struct UnsignedMinMaxImmArgs {
+    uint8_t dst;
+    uint8_t src;
+    uint8_t imm;
+    bool is_64bit;
+    bool is_min;
+  };
+
   // ADDG/SUBG: add/subtract immediate, with tags (FEAT_MTE).
   struct AddSubImmTagsArgs {
     uint8_t dst;     // Xd|SP
@@ -592,6 +600,15 @@ class Decoder {
     int32_t offset;    // PC-relative offset (signed, in bytes)
     bool is_64bit;
     bool is_nonzero;   // true for CBNZ, false for CBZ
+  };
+
+  struct CmpBranchArgs {
+    Condition cond;
+    uint8_t width;
+    uint8_t rt;
+    uint8_t operand;  // Rm or unsigned imm6.
+    bool immediate;
+    int32_t offset;
   };
 
   struct TestAndBranchArgs {
@@ -1561,6 +1578,7 @@ class Decoder {
     //   For integer ops (SQABS/SQNEG/SQXTUN), size selects the lane width
     //   in bytes via `1 << size`: 0=B, 1=H, 2=S, 3=D.
     uint8_t size;
+    bool is_fp16 = false;
   };
 
   //
@@ -2036,8 +2054,12 @@ class Decoder {
         DecodeAddSubImmediate();
         break;
       case 0b011:
-        // Add/subtract (immediate, with tags): ADDG/SUBG.
-        DecodeAddSubImmTags();
+        // Bit 22 separates the min/max immediate group from ADDG/SUBG.
+        if (GetBits<22, 1>()) {
+          DecodeUnsignedMinMaxImm();
+        } else {
+          DecodeAddSubImmTags();
+        }
         break;
       case 0b100:
         // Logical (immediate).
@@ -2102,9 +2124,30 @@ class Decoder {
     insn_consumer_->AddSubImm(args);
   }
 
+  // UMAX/UMIN (immediate): sf 00 100011 1 00 min 1 imm8 Rn Rd.
+  void DecodeUnsignedMinMaxImm() {
+    if (GetBits<29, 2>() != 0 || GetBits<20, 2>() != 0 || !GetBits<18, 1>()) {
+      // Includes the unsupported signed SMAX/SMIN forms.
+      Undefined();
+      return;
+    }
+    insn_consumer_->UnsignedMinMaxImm(UnsignedMinMaxImmArgs{
+        .dst = GetBits<0, 5>(),
+        .src = GetBits<5, 5>(),
+        .imm = GetBits<10, 8>(),
+        .is_64bit = GetBits<31, 1>() != 0,
+        .is_min = GetBits<19, 1>() != 0,
+    });
+  }
+
   // ADDG/SUBG (add/subtract immediate, with tags).
-  // Encoding: sf=1 op S=0 100011 0 uimm6[21:16] (00) uimm4[13:10] Rn Rd.
+  // Encoding: sf=1 op S=0 100011 0 uimm6[21:16] xx uimm4[13:10] Rn Rd.
+  // Keep accepting bits 15:14 as in the existing ADDG/SUBG corpus.
   void DecodeAddSubImmTags() {
+    if (!GetBits<31, 1>() || GetBits<29, 1>()) {
+      Undefined();
+      return;
+    }
     bool is_sub = GetBits<30, 1>();
     const AddSubImmTagsArgs args = {
         .dst = GetBits<0, 5>(),
@@ -2230,13 +2273,10 @@ class Decoder {
         break;
       case 0b011:
       case 0b111:
-        // // Test and branch: TBZ/TBNZ.
-        // DecodeTestAndBranch();
-        // Same dispatch as above — both x01 and x11 can reach here.
         if (GetBits<25, 1>()) {
           DecodeTestAndBranch();
         } else {
-          DecodeCompareAndBranch();
+          DecodeCmpBranch();
         }
         break;
       case 0b110: {
@@ -2305,6 +2345,41 @@ class Decoder {
         .is_nonzero = is_nonzero,
     };
     insn_consumer_->CompareAndBranch(args);
+  }
+
+  // FEAT_CMPBR has a signed imm9 displacement, unlike CBZ/CBNZ (imm19).
+  void DecodeCmpBranch() {
+    const bool sf = GetBits<31, 1>();
+    const bool immediate = GetBits<24, 1>();
+    const uint8_t cc = GetBits<21, 3>();
+    const uint8_t size = GetBits<14, 2>();
+    if (cc == 4 || cc == 5) {
+      return Undefined();
+    }
+    // Bit 15 belongs to imm6 in the immediate form. Register forms with
+    // size 10/11 are CBB/CBH and only allow W registers.
+    if (immediate ? GetBits<14, 1>() : (size == 1 || (sf && size != 0))) {
+      return Undefined();
+    }
+
+    // The immediate forms use LT/LO where the register forms use GE/HS.
+    using C = Condition;
+    const C conditions[] = {C::kGt, immediate ? C::kLt : C::kGe,
+                            C::kHi, immediate ? C::kCc : C::kCs,
+                            C::kNv, C::kNv, C::kEq, C::kNe};
+    uint8_t width = sf ? 64 : 32;
+    if (!immediate && size != 0) {
+      width = size == 2 ? 8 : 16;
+    }
+    const uint8_t operand = immediate ? GetBits<15, 6>() : GetBits<16, 5>();
+    const uint8_t rt = GetBits<0, 5>();
+    const uint32_t imm9 = GetBits<5, 9>();
+    insn_consumer_->CmpBranch({.cond = conditions[cc],
+                               .width = width,
+                               .rt = rt,
+                               .operand = operand,
+                               .immediate = immediate,
+                               .offset = SignExtend<11>(imm9 << 2)});
   }
 
   void DecodeTestAndBranch() {
@@ -3130,6 +3205,15 @@ class Decoder {
     // AdvSIMD modified immediate: bit31=0, bits[28:24]=01111, bits[23:19]=00000, bit10=1
     if (!bit31 && GetBits<24, 5>() == 0b01111 && GetBits<19, 5>() == 0 && GetBits<10, 1>()) {
       DecodeAdvSimdModifiedImm();
+      return;
+    }
+
+    // Scalar half comparisons against zero have a separate two-register
+    // encoding. Keep the other scalar FP16 opcodes out of this decoder.
+    if (!bit31 && GetBits<30, 1>() && GetBits<24, 5>() == 0b11110 &&
+        GetBits<17, 7>() == 0b1111100 && GetBits<10, 2>() == 0b10 &&
+        GetBits<12, 5>() >= 0b01100 && GetBits<12, 5>() <= 0b01110) {
+      DecodeAdvSimdScalarTwoRegMisc(/*is_fp16=*/true);
       return;
     }
 
@@ -5696,7 +5780,7 @@ class Decoder {
   // AdvSIMD scalar two-reg misc.
   // Encoding: 01 U 11110 size 10000 opcode 10 Rn Rd
   //
-  void DecodeAdvSimdScalarTwoRegMisc() {
+  void DecodeAdvSimdScalarTwoRegMisc(bool is_fp16 = false) {
     bool u = GetBits<29, 1>();
     uint8_t size = GetBits<22, 2>();
     uint8_t opcode = GetBits<12, 5>();
@@ -5857,6 +5941,7 @@ class Decoder {
         // the new SQABS/SQNEG/SQXTUN family uses size ∈ {0..3}. See the
         // struct doc-comment above.
         .size = size,
+        .is_fp16 = is_fp16,
     };
     insn_consumer_->AdvSimdScalarTwoRegMisc(args);
   }
@@ -7358,18 +7443,19 @@ class Decoder {
       // bit[28]=1, bit[24]=0
       uint8_t op2_bits = GetBits<21, 3>();  // bits [23:21]
 
-      // // uint8_t op2_bits = GetBits<21, 4>();  // bits [24:21]
       if (op2_bits == 0b000) {
-        // Add/sub with carry: ADC, ADCS, SBC, SBCS
-        {
-          bool sf = GetBits<31, 1>();
-          bool op = GetBits<30, 1>();   // 0=ADC, 1=SBC
-          bool s = GetBits<29, 1>();    // set flags
-          uint8_t rm = GetBits<16, 5>();
-          uint8_t rn = GetBits<5, 5>();
-          uint8_t rd = GetBits<0, 5>();
-          insn_consumer_->AddSubWithCarry(rd, rn, rm, sf, op, s);
+        // RMIF has bit 15 in the rotate amount and a flag mask in
+        // bits [3:0], not a destination register.
+        if (GetBits<10, 5>() == 0b00001) {
+          if (GetBits<29, 3>() != 0b101 || GetBits<4, 1>()) {
+            Undefined();
+            return;
+          }
+          insn_consumer_->Rmif(GetBits<5, 5>(), GetBits<15, 6>(), GetBits<0, 4>());
+          return;
         }
+        insn_consumer_->AddSubWithCarry(GetBits<0, 5>(), GetBits<5, 5>(), GetBits<16, 5>(),
+                                        GetBits<31, 1>(), GetBits<30, 1>(), GetBits<29, 1>());
         return;
       }
       if (op2_bits == 0b010) {

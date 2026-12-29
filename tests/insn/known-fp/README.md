@@ -1,5 +1,45 @@
 # Known scalar FP discrepancies
 
+### BF16 accumulation, complex multiply-add and FP16 min/max ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+The baseline is `8e8d19d`. The three modes ran the same fixed inputs (seed 54017)
+against native ARM and QEMU references from [run 52443114484](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484).
+Each removed instruction/mode row matched both references on every input.
+
+| Instruction | Rows removed | Wrong observations resolved |
+|---|---:|---:|
+| BFDOT | 492 | 270,954 |
+| BFMMLA | 429 | 227,835 |
+| BFMLALB and BFMLALT | 108 | 46,655 |
+| Single- and double-precision FCMLA | 210 | 60,978 |
+| Half-precision FMAXNM, FMINNM and their pairwise and reduction forms | 146 | 25,822 |
+| Total | 1,385 | 632,244 |
+
+The interpreter also stopped raising spurious FPSR flags for discarded lanes
+of double-precision FCADD. All nine rows remain. Of the original 1,777 wrong
+observations, 64 now match and 17 still differ in fewer fields or flag bits.
+The manifests retain all 1,713 remaining discrepancies, including unchanged
+register differences. The lite and two-gear results did not change.
+Half-precision FCMLA remains outside this update.
+
+### ARM64 conversion fixes ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+The fixed inputs for every removed row matched the native ARM and QEMU
+answers from [run 52443114484](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484).
+The baseline is `8e8d19d`. All three execution modes used seed 54017.
+
+| Conversion | Instruction/mode rows removed | Wrong observations resolved |
+|---|---:|---:|
+| FCVT, FCVTN and FCVTN2 to half precision | 519 | 80,262 |
+| SCVTF and UCVTF to half precision | 57 | 5,079 |
+| BFCVT, BFCVTN and BFCVTN2 to BF16 | 609 | 133,135 |
+| FCVTAS and FCVTAU to general registers | 327 | 29,090 |
+| Total | 1,512 | 247,566 |
+
+Each retained row has the same input fingerprint, execution tier, failing
+cases and register differences as before. FCVTAS and FCVTAU with a SIMD
+destination remain outside this update.
+
 ### ARM64 SIMD fixes ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
 
 The three execution modes were checked locally against the fixed native ARM
@@ -23,6 +63,27 @@ Four interpreter-only FMOV encodings (`1ee60020`, `1ee70020`, `9ee60020`,
 They are removed separately from [known-sigill.txt](../known-sigill.txt)
 and excluded from the counts above. Earlier transition tables describe
 the measurements at their respective revisions.
+
+### ARM64 comparisons and FJCVTZS ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+All three modes were tested against `8e8d19d` with seed 54017. The candidate
+used the same native ARM observations from [run 52443114484](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484).
+Regenerating the probes with the candidate's tier inventory changed the
+layout of 24 ELF files. Their 522,973 inputs were byte-identical to the
+originals. Rerunning QEMU 11.1.4 produced the same answers on all 17 shards.
+
+| Instruction | Variant/mode rows removed | Wrong observations resolved |
+|---|---:|---:|
+| Half-precision FCMP, FCMPE, FCCMP and FCCMPE | 138 | 1,017 |
+| Half-precision FCMEQ, FCMGE, FCMGT, FCMLE and FCMLT | 201 | 6,748 |
+| FJCVTZS | 6 | 594 |
+| Total | 345 | 8,359 |
+
+All fixed inputs for the removed rows matched both references. In Lite
+mode, 38 vector comparisons against zero now complete in Lite without
+calling the interpreter. Three scalar comparisons now run in Heavy in
+two-gear mode. Every retained row kept its input fingerprint, execution
+tier, case numbers and register differences.
 
 ### Follow-up sampling and receipt format
 

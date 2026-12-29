@@ -114,14 +114,13 @@ three guest modes (`interpret-only`, `lite-translate-or-interpret`,
   complete frame.
 
 RMIF (`ba058749`) and the UMAX/UMIN immediate forms (`11c49525`, `11ce0923`)
-also give wrong guest results, on all 18 fixed inputs and in all three modes.
-RMIF runs as `ADCS X9,X26,X5`: it overwrites X9 and sets NZCV from the addition.
-UMAX and UMIN run as ADDG: the destination is the 64-bit source plus 64 or 224,
-with 5 or 2 added to its tag bits. `known-state-values.tsv` has the exact
-differences. It allows several changed fields per input and is switched on by
-its line in `tests/known-failures.txt`. The hosted Arm lacks the UMAX/UMIN
-forms: QEMU 11.1.4 is their only executing reference, and its result must also
-equal the architectural answer computed in `system.py`.
+now match all 18 fixed inputs in each mode. The 54 records in
+`known-state-values.tsv` and the line enabling them in
+`tests/known-failures.txt` were removed after replaying the references
+from [run 52488335078](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52488335078).
+RMIF has both native Arm and QEMU answers. The hosted Arm lacks these
+UMAX/UMIN forms. QEMU 11.1.4 supplies their answers, also checked against
+the architectural result in `system.py`.
 
 A new, changed or vanished error turns the job red. The whole-block AES
 examples pass; SHA and SM3 are compared per instruction here, which says
@@ -430,9 +429,9 @@ mutation in `memory-aux.py` alongside its fixture in `memory-system.c`.
 
 `sys-isolated` holds the words whose wrong translation can be a wrong jump, a
 signal or a hang: the 238 CMPBR words of the corpus (FEAT_CMPBR, compare and
-branch), BLR XZR (`d63f03e0`) and DC ZVA (`d50b7420`). The translator decodes
-CMPBR as CBZ/CBNZ, so it falls through where it must branch, or jumps to an
-unrelated address. `isolated.py` has the words, inputs, model and ELF layout,
+branch), BLR XZR (`d63f03e0`) and DC ZVA (`d50b7420`). The previous decoder treated
+CMPBR as CBZ/CBNZ, using the wrong test and a 19-bit displacement in
+place of a 9-bit displacement. `isolated.py` has the words, inputs, model and ELF layout,
 `isolated.c` the program, `isolated_run.py` the clock, the comparison and the list.
 
 - **Layout.** Every word has a page of its own, filled with BRK. The next segment
@@ -461,24 +460,32 @@ unrelated address. `isolated.py` has the words, inputs, model and ELF layout,
   each condition. BLR XZR has both references. DC ZVA is judged by the
   DCZID_EL0 that the same process reads: a permitted DC ZVA clears exactly that
   block, a prohibited one raises SIGILL.
-- **Tiers.** Lite and two-gear need a receipt that the measured word is in the
-  requested tier. The warm-up uses an input that returns. BLR XZR and the
-  CBZ-like CMPBR words on XZR (`7401fa5f`, `7419f7ff`, `74f0269f`, `f449325f`)
-  have none, so two-gear runs them in lite; the report says heavy is not measured.
+- **Tiers.** Lite and two-gear require a receipt at the measured PC.
+  The standard warm-up selects an input that returns on both the old
+  and new decoders. It skips BLR XZR and four CMPBR words on XZR
+  (`7401fa5f`, `7419f7ff`, `74f0269f`, `f449325f`). In two-gear mode
+  the report records Lite for these five words and leaves Heavy unmeasured.
 - **List.** `known-isolated.tsv` has one row per wrong input: word, mode, input
   number and digest, expected line, actual line and the CI run that measured it.
   A row matches only as a whole. A new wrong line, a changed one and one that has
   gone are all red, and `summary.py` checks the list against the shards again.
 
-The values come from [CI run 52372231883](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52372231883)
-and are the same in all three modes:
+All 238 CMPBR words now match the QEMU and architectural answers on all
+1,904 fixed inputs in each mode. Replaying [run 52488335078](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52488335078)
+resolved 1,486 listed errors per mode across 236 words. The regular
+two-gear run measured 234 words in Heavy and the four XZR words in Lite.
+A separate check warmed each XZR word with its first fixed input and
+verified Heavy code at its PC before and after the eight measured inputs.
+The four BLR XZR and DC ZVA error rows are unchanged.
 
-- **CMPBR**: 1,486 of 1,904 inputs are wrong, in 236 of the 238 words. 485 fall
-  through where they must branch, 425 branch to the CBZ/CBNZ target instead of
-  their own, and 576 jump there where they must fall through. The last two end in
-  SIGSEGV at that address. Every wrong input is what CBZ/CBNZ decoding of the same
-  bits gives. No hang was seen. f51238bf and f5c8babf pass: their register is XZR
-  and neither reading ever branches.
+[CI run 52372231883](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52372231883)
+recorded the same outcomes in all three modes.
+
+- **CMPBR** had 485 missed branches and 1,001 jumps to the wrong address.
+  Of the latter, 425 should have jumped to the CMPBR target and 576 should
+  have fallen through. All 1,001 raised SIGSEGV at the CBZ/CBNZ target.
+  The two passing words, `f51238bf` and `f5c8babf`, tested XZR and never
+  branched under either interpretation.
 - **BLR XZR**: SIGSEGV with PC 0, si_addr 0 and the right X30, but si_code is
   SEGV_ACCERR (2) instead of SEGV_MAPERR (1).
 - **DC ZVA**: the guest reads DCZID_EL0 = 0x10, which prohibits the instruction.
