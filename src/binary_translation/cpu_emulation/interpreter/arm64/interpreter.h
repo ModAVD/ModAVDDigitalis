@@ -38,6 +38,7 @@
 #include "berberis/decoder/arm64/semantics_player.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/interpreter/arm64/half_compare.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/runtime_primitives/interpret_helpers.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -5746,8 +5747,17 @@ class Interpreter {
       state_->cpu.flags = compare(std::bit_cast<double>(static_cast<uint64_t>(n)),
                                   std::bit_cast<double>(static_cast<uint64_t>(m)));
     } else if (args.ftype == 0b11) {
-      state_->cpu.flags = compare(FpHalfToSingle(static_cast<uint16_t>(n)),
-                                  FpHalfToSingle(static_cast<uint16_t>(m)));
+      using Result = half_compare::Result;
+      switch (half_compare::Compare(static_cast<uint16_t>(n),
+                                    static_cast<uint16_t>(m),
+                                    args.signal_nans,
+                                    state_->cpu.cached_fpcr,
+                                    state_->cpu.emulated_fpsr)) {
+        case Result::kLess: state_->cpu.flags = kFlagsFpLess; break;
+        case Result::kEqual: state_->cpu.flags = kFlagsFpEqual; break;
+        case Result::kGreater: state_->cpu.flags = kFlagsFpGreater; break;
+        case Result::kUnordered: state_->cpu.flags = kFlagsFpUnordered; break;
+      }
     } else {
       Undefined();
     }

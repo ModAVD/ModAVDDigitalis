@@ -42,6 +42,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+#include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -9734,6 +9735,81 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FmovImmHTwo) {
 }
 
 // --- FCMP / FCCMP FP16 ---
+TEST_F(Arm64HeavyOptimizerFrontendTest, HalfCompareFlushAndConsumeNzcv) {
+  constexpr uint32_t kFz16 = 1u << 19;
+  constexpr uint32_t kSticky = (1u << 27) | 2;
+  constexpr uint32_t kCompareZero = 0x1ee02028;  // FCMP H1, #0
+  constexpr uint32_t kSignal = 1u << 4;
+  constexpr uint32_t kConditional = FccmpH(1, 2, /*nzcv=*/9, /*cond=*/kCondEq);
+  constexpr uint16_t kImmediate = CPUState::kFlagNegative | CPUState::kFlagOverflow;
+  struct Case {
+    uint32_t insn;
+    uint32_t fpcr;
+    uint16_t lhs;
+    uint16_t rhs;
+    bool equal_in;
+    uint16_t expected;
+    bool invalid;
+  };
+  constexpr Case kCases[] = {
+      {kCompareZero, kFz16, 1, 0x7c01, false, kFlagsFpEqual, false},
+      {kCompareZero, 1u << 24, 1, 0, false, kFlagsFpGreater, false},
+      {kCompareZero | kSignal, kFz16, 0x83ff, 0, false, kFlagsFpEqual, false},
+      {FcmpH(1, 2), kFz16, 0x8000, 0x03ff, false, kFlagsFpEqual, false},
+      {FcmpH(1, 2), kFz16, 0x8400, 0x83ff, false, kFlagsFpLess, false},
+      {FcmpH(1, 2), kFz16, 0x7e01, 1, false, kFlagsFpUnordered, false},
+      {FcmpH(1, 2), kFz16, 1, 0xfc01, false, kFlagsFpUnordered, true},
+      {kConditional, kFz16, 1, 0x8001, true, kFlagsFpEqual, false},
+      {kConditional, 0, 1, 0x8001, true, kFlagsFpGreater, false},
+      {kConditional | kSignal, kFz16, 0xfe03, 0, true, kFlagsFpUnordered, true},
+      {kConditional | kSignal, kFz16, 0x7c01, 0x7c01, false, kImmediate, false},
+  };
+  for (const auto& c : kCases) {
+    static uint32_t code[2];
+    code[0] = c.insn;
+    code[1] = CselX(0, 3, 4, kCondEq);
+    const GuestAddr pc = ToGuestAddr(code);
+    const GuestAddr end = pc + sizeof(code);
+    for (int tier = 0; tier != (host_platform::kHasF16C ? 3 : 1); ++tier) {
+      SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
+      state_.cpu.insn_addr = pc;
+      state_.cpu.x[3] = 3;
+      state_.cpu.x[4] = 4;
+      state_.cpu.flags = c.equal_in ? CPUState::kFlagZero : 0;
+      state_.cpu.cached_fpcr = c.fpcr;
+      state_.cpu.emulated_fpsr = kSticky;
+      // Signaling NaNs in inactive lanes must not affect FPSR.
+      SetV128(&state_, 1, 0x7c017c017c010000ULL | c.lhs, 0);
+      SetV128(&state_, 2, 0x7c017c017c010000ULL | c.rhs, 0);
+      const auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, c.fpcr));
+      bool ok = true;
+      if (tier == 0) {
+        InterpretInsn(&state_);
+        InterpretInsn(&state_);
+      } else if (tier == 1) {
+        MachineCode mc;
+        auto [success, stop] =
+            TryLiteTranslateRegion(pc, &mc, {.end_pc = end, .allow_dispatch = false});
+        ok = success && stop == end;
+        if (ok) {
+          TranslationCache::GetInstance()->InvalidateGuestRange(pc, end + 4);
+          ScopedExecRegion exec(&mc);
+          TestingRunGeneratedCode(&state_, exec.get(), end);
+        }
+      } else {
+        ok = RunRegion(&state_, code, end) == end;
+      }
+      const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(state_.cpu.flags, c.expected);
+      EXPECT_EQ(state_.cpu.x[0], (c.expected & CPUState::kFlagZero) ? 3u : 4u);
+      EXPECT_EQ(fpsr, kSticky | c.invalid);
+    }
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FcmpHGreater) {
   if (!host_platform::kHasF16C) GTEST_SKIP() << "no F16C";
   static const uint32_t code[] = {FcmpH(1, 2)};

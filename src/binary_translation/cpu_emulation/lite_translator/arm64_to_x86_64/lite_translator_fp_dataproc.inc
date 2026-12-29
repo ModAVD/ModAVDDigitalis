@@ -652,6 +652,32 @@
     }
   }
 
+  // Only the low half is active. Flush before widening without changing
+  // either source register. Both zero signs compare equal.
+  void LoadHalfCompareInputs(SimdRegister n, SimdRegister m,
+                             int32_t n_off, int32_t m_off, bool with_zero) {
+    Register limit = AllocTempReg();
+    Register bits = AllocTempReg();
+    Register zero = AllocTempReg();
+    if (!success()) return;
+    as_.Movl(limit, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
+    as_.Andl(limit, int32_t{half_compare::kFz16});
+    as_.Shrl(limit, int8_t{9});  // 0x0400 (smallest normal half) or 0.
+    as_.Xorl(zero, zero);
+    auto load = [&](SimdRegister dst, int32_t offset) {
+      as_.Movzxwl(bits, {.base = as_.rbp, .disp = offset});
+      as_.Movl(as_.rax, bits);
+      as_.Andl(as_.rax, int32_t{0x7fff});
+      as_.Cmpl(as_.rax, limit);
+      as_.Cmovq(Condition::kBelow, bits, zero);
+      as_.Movd(dst, bits);
+      as_.Vcvtph2ps(dst, dst);
+    };
+    load(n, n_off);
+    if (with_zero) as_.Pxor(m, m);
+    else load(m, m_off);
+  }
+
   void FpCompare(const Decoder::FpCompareArgs& args) {
     // FCMP Sn, Sm / FCMP Dn, Dm / FCMP Hn, Hm: compare and set NZCV flags.
     if (args.ftype == 0b10) { Undefined(); return; }
@@ -671,17 +697,8 @@
     const auto tested = NextTestedCondition(pc_ + 4);
     const bool swapped = tested && PrefersSwappedCompare(*tested);
     if (is_half) {
-      // Widen both operands FP16->FP32 via F16C. FP16 zero
-      // (0x0000) round-trips through Vcvtph2ps to FP32 +0.0, so the with_zero
-      // path simply leaves xmm_m as Pxor'd (FP32 zero in lane 0).
-      as_.Pxor(xmm_n, xmm_n);
-      as_.Pinsrw(xmm_n, {.base = Assembler::rbp, .disp = src_n_off}, int8_t{0});
-      as_.Vcvtph2ps(xmm_n, xmm_n);
-      as_.Pxor(xmm_m, xmm_m);
-      if (!args.with_zero) {
-        as_.Pinsrw(xmm_m, {.base = Assembler::rbp, .disp = src_m_off}, int8_t{0});
-        as_.Vcvtph2ps(xmm_m, xmm_m);
-      }
+      LoadHalfCompareInputs(xmm_n, xmm_m, src_n_off, src_m_off, args.with_zero);
+      if (!success()) return;
     } else {
       const unsigned bytes = is_double ? 8 : 4;
       if (args.with_zero) {
@@ -750,13 +767,8 @@
       as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
       as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
     } else if (is_half) {
-      // Widen both FP16 operands to FP32 as in FpCompare.
-      as_.Pxor(xmm_n, xmm_n);
-      as_.Pinsrw(xmm_n, {.base = Assembler::rbp, .disp = src_n_off}, int8_t{0});
-      as_.Vcvtph2ps(xmm_n, xmm_n);
-      as_.Pxor(xmm_m, xmm_m);
-      as_.Pinsrw(xmm_m, {.base = Assembler::rbp, .disp = src_m_off}, int8_t{0});
-      as_.Vcvtph2ps(xmm_m, xmm_m);
+      LoadHalfCompareInputs(xmm_n, xmm_m, src_n_off, src_m_off, /*with_zero=*/false);
+      if (!success()) return;
     } else {
       as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
       as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
