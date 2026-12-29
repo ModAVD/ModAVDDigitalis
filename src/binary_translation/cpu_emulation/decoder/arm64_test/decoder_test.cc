@@ -271,6 +271,7 @@ class Recorder {
   void BranchCond(const Decoder::BranchCondArgs&) { name = "BranchCond"; }
   void BranchReg(const Decoder::BranchRegArgs&) { name = "BranchReg"; }
   void CompareAndBranch(const Decoder::CompareAndBranchArgs&) { name = "CompareAndBranch"; }
+  void CmpBranch(const Decoder::CmpBranchArgs&) { name = "CmpBranch"; }
   void TestAndBranch(const Decoder::TestAndBranchArgs&) { name = "TestAndBranch"; }
   void Svc(const Decoder::SvcArgs&) { name = "Svc"; }
   void Brk(uint16_t) { name = "Brk"; }
@@ -341,6 +342,21 @@ Recorder Decode(uint32_t enc) {
   Dec dec(&rec);
   dec.Decode(reinterpret_cast<const uint16_t*>(&enc));
   return rec;
+}
+
+TEST(Arm64DecoderTest, CompareBranchEncodings) {
+  EXPECT_STREQ(Decode(0x34000040).name, "CompareAndBranch");  // CBZ
+  EXPECT_STREQ(Decode(0xb5000040).name, "CompareAndBranch");  // CBNZ
+  EXPECT_STREQ(Decode(0x36000040).name, "TestAndBranch");     // TBZ
+  EXPECT_STREQ(Decode(0xb7000040).name, "TestAndBranch");     // TBNZ
+  for (uint32_t word : {0x74010040u, 0x74018040u, 0x7401c040u, 0xf4010040u,
+                        0x751f8040u, 0xf51f8040u}) {
+    EXPECT_STREQ(Decode(word).name, "CmpBranch");
+  }
+  for (uint32_t word : {0x74810040u, 0x75a00040u, 0x74014040u, 0xf4018040u,
+                        0xf401c040u, 0x75004040u}) {
+    EXPECT_STREQ(Decode(word).name, "Undefined");
+  }
 }
 
 TEST(Arm64DecoderTest, ExceptionGeneration) {

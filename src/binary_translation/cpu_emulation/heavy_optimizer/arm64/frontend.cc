@@ -973,6 +973,45 @@ void HeavyOptimizerFrontend::CompareAndBranch(bool is_nonzero,
   if (!success()) {
     return;
   }
+  // TEST sets ZF=1 when src is zero. CBNZ branches when nonzero (ZF==0 ->
+  // kNotZero); CBZ branches when zero (ZF==1 -> kZero).
+  Register flags = is_64bit ? std::get<0>(Gen<x86_64::TestqRegReg>(src, src))
+                            : std::get<0>(Gen<x86_64::TestlRegReg>(src, src));
+  using Cond = x86_64::Assembler::Condition;
+  BranchOnHostFlags(is_nonzero ? Cond::kNotZero : Cond::kZero, flags, offset);
+}
+
+void HeavyOptimizerFrontend::CmpBranch(Decoder::Condition cond,
+                                       bool is_64bit,
+                                       Register lhs,
+                                       Register rhs,
+                                       int32_t offset) {
+  if (!success()) {
+    return;
+  }
+  // CMP produces temporary host flags only. ARM HS/LO correspond to !CF/CF.
+  using C = Decoder::Condition;
+  using Host = x86_64::Assembler::Condition;
+  Host taken;
+  switch (cond) {
+    case C::kEq: taken = Host::kEqual; break;
+    case C::kNe: taken = Host::kNotEqual; break;
+    case C::kGt: taken = Host::kGreater; break;
+    case C::kGe: taken = Host::kGreaterEqual; break;
+    case C::kLt: taken = Host::kLess; break;
+    case C::kHi: taken = Host::kAbove; break;
+    case C::kCs: taken = Host::kAboveEqual; break;
+    case C::kCc: taken = Host::kBelow; break;
+    default: CHECK(false); return;
+  }
+  Register flags = is_64bit ? std::get<0>(Gen<x86_64::CmpqRegReg>(lhs, rhs))
+                            : std::get<0>(Gen<x86_64::CmplRegReg>(lhs, rhs));
+  BranchOnHostFlags(taken, flags, offset);
+}
+
+void HeavyOptimizerFrontend::BranchOnHostFlags(x86_64::Assembler::Condition cond,
+                                               Register flags,
+                                               int32_t offset) {
   GuestAddr target = GetInsnAddr() + offset;
 
   auto* ir = builder_.ir();
@@ -982,15 +1021,7 @@ void HeavyOptimizerFrontend::CompareAndBranch(bool is_nonzero,
   ir->AddEdge(cur_bb, then_bb);
   ir->AddEdge(cur_bb, else_bb);
 
-  // TEST sets ZF=1 when src is zero. CBNZ branches when nonzero (ZF==0 ->
-  // kNotZero); CBZ branches when zero (ZF==1 -> kZero).
-  Register flags = is_64bit ? std::get<0>(Gen<x86_64::TestqRegReg>(src, src))
-                            : std::get<0>(Gen<x86_64::TestlRegReg>(src, src));
-  builder_.Gen<CondBranch>(
-      is_nonzero ? x86_64::Assembler::Condition::kNotZero : x86_64::Assembler::Condition::kZero,
-      then_bb,
-      else_bb,
-      flags);
+  builder_.Gen<CondBranch>(cond, then_bb, else_bb, flags);
 
   builder_.StartBasicBlock(then_bb);
   GenJump(target);

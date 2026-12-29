@@ -161,6 +161,20 @@ class SemanticsPlayer {
     listener_->CompareAndBranch(args.is_nonzero, args.is_64bit, src, args.offset);
   }
 
+  void CmpBranch(const typename Decoder::CmpBranchArgs& args) {
+    Register lhs = GetRegOrZero(args.rt);
+    Register rhs = args.immediate ? listener_->GetImm(args.operand) : GetRegOrZero(args.operand);
+    if (args.width < 32) {
+      // CBB and CBH compare the low byte or halfword of both registers.
+      using C = typename Decoder::Condition;
+      using B = typename Decoder::BitfieldOpcode;
+      const auto extend = args.cond == C::kGt || args.cond == C::kGe ? B::kSbfm : B::kUbfm;
+      lhs = listener_->Bitfield(extend, false, lhs, lhs, 0, args.width - 1);
+      rhs = listener_->Bitfield(extend, false, rhs, rhs, 0, args.width - 1);
+    }
+    listener_->CmpBranch(args.cond, args.width == 64, lhs, rhs, args.offset);
+  }
+
   void TestAndBranch(const typename Decoder::TestAndBranchArgs& args) {
     Register src = GetRegOrZero(args.src);
     listener_->TestAndBranch(args.is_nonzero, src, args.bit, args.offset);

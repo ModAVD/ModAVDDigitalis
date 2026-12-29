@@ -3140,6 +3140,35 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, BranchCondDelayRequiresSameBlockAndNoFla
   check({cmp, add, CselX(2, 3, 4, kCondEQ), madd, bne}, 2);
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, CmpBranchWidthAndFlags) {
+  struct Case {
+    uint32_t word;
+    uint64_t x0;
+    uint64_t x1;
+    bool taken;
+  };
+  const Case cases[] = {
+      {0x74018040, 0x7f, 0xff, true},        // CBBGT W0, W1, +8
+      {0x7441c040, 0x10000, 1, false},       // CBHHI W0, W1, +8
+      {0x74c10040, 1ull << 32, 0, true},     // CBEQ W0, W1, +8
+      {0xf4c10040, 1ull << 32, 0, false},    // CBEQ X0, X1, +8
+      {0x753f8040, 62, 0, true},             // CBLT W0, #63, +8
+      {0xf57f8040, ~0ull, 0, false},         // CBLO X0, #63, +8
+  };
+  for (const auto& c : cases) {
+    const uint32_t code[] = {c.word, MovzX(2, 1), MovzX(3, 1)};
+    const GuestAddr end = ToGuestAddr(code) + sizeof(code);
+    state_.cpu.x[0] = c.x0;
+    state_.cpu.x[1] = c.x1;
+    state_.cpu.x[2] = state_.cpu.x[3] = 0;
+    state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+    ASSERT_EQ(RunRegion(&state_, code, end), end);
+    EXPECT_EQ(state_.cpu.x[2], c.taken ? 0u : 1u);
+    EXPECT_EQ(state_.cpu.x[3], 1u);
+    EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
+  }
+}
+
 // CBZ taken: X0 == 0 -> branch over code[2].
 TEST_F(Arm64HeavyOptimizerFrontendTest, CompareAndBranchCbzTaken) {
   static const uint32_t code[] = {

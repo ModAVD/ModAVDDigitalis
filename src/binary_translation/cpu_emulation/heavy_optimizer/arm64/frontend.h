@@ -330,6 +330,8 @@ class HeavyOptimizerFrontend {
   // CBZ (is_nonzero=false) / CBNZ (is_nonzero=true).
   void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset);
 
+  void CmpBranch(Decoder::Condition cond, bool is_64bit, Register lhs, Register rhs, int32_t offset);
+
   // TBZ (is_nonzero=false) / TBNZ (is_nonzero=true).
   void TestAndBranch(bool is_nonzero, Register src, uint8_t bit, int32_t offset);
 
@@ -1190,6 +1192,8 @@ class HeavyOptimizerFrontend {
 
   // Emit a conditional branch to then_bb when `cond` is met, else_bb otherwise,
   // by testing the NZCV word directly (no 0/1 predicate is built).
+  void BranchOnHostFlags(x86_64::Assembler::Condition cond, Register flags, int32_t offset);
+
   void EmitCondBranch(Decoder::Condition cond,
                       MachineBasicBlock* then_bb,
                       MachineBasicBlock* else_bb);

@@ -173,6 +173,7 @@ class Recorder {
   void BranchCond(const Decoder::BranchCondArgs&) { h = "BranchCond"; }
   void BranchReg(const Decoder::BranchRegArgs&) { h = "BranchReg"; }
   void CompareAndBranch(const Decoder::CompareAndBranchArgs&) { h = "CompareAndBranch"; }
+  void CmpBranch(const Decoder::CmpBranchArgs&) { h = "CmpBranch"; }
   void TestAndBranch(const Decoder::TestAndBranchArgs&) { h = "TestAndBranch"; }
   void Svc(const Decoder::SvcArgs&) { h = "Svc"; }
   void Brk(uint16_t) { h = "Brk"; }

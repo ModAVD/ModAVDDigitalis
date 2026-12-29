@@ -602,6 +602,15 @@ class Decoder {
     bool is_nonzero;   // true for CBNZ, false for CBZ
   };
 
+  struct CmpBranchArgs {
+    Condition cond;
+    uint8_t width;
+    uint8_t rt;
+    uint8_t operand;  // Rm or unsigned imm6.
+    bool immediate;
+    int32_t offset;
+  };
+
   struct TestAndBranchArgs {
     uint8_t src;       // Register to test
     uint8_t bit;       // Bit number to test (0-63)
@@ -2262,13 +2271,10 @@ class Decoder {
         break;
       case 0b011:
       case 0b111:
-        // // Test and branch: TBZ/TBNZ.
-        // DecodeTestAndBranch();
-        // Same dispatch as above — both x01 and x11 can reach here.
         if (GetBits<25, 1>()) {
           DecodeTestAndBranch();
         } else {
-          DecodeCompareAndBranch();
+          DecodeCmpBranch();
         }
         break;
       case 0b110: {
@@ -2337,6 +2343,41 @@ class Decoder {
         .is_nonzero = is_nonzero,
     };
     insn_consumer_->CompareAndBranch(args);
+  }
+
+  // FEAT_CMPBR has a signed imm9 displacement, unlike CBZ/CBNZ (imm19).
+  void DecodeCmpBranch() {
+    const bool sf = GetBits<31, 1>();
+    const bool immediate = GetBits<24, 1>();
+    const uint8_t cc = GetBits<21, 3>();
+    const uint8_t size = GetBits<14, 2>();
+    if (cc == 4 || cc == 5) {
+      return Undefined();
+    }
+    // Bit 15 belongs to imm6 in the immediate form. Register forms with
+    // size 10/11 are CBB/CBH and only allow W registers.
+    if (immediate ? GetBits<14, 1>() : (size == 1 || (sf && size != 0))) {
+      return Undefined();
+    }
+
+    // The immediate forms use LT/LO where the register forms use GE/HS.
+    using C = Condition;
+    const C conditions[] = {C::kGt, immediate ? C::kLt : C::kGe,
+                            C::kHi, immediate ? C::kCc : C::kCs,
+                            C::kNv, C::kNv, C::kEq, C::kNe};
+    uint8_t width = sf ? 64 : 32;
+    if (!immediate && size != 0) {
+      width = size == 2 ? 8 : 16;
+    }
+    const uint8_t operand = immediate ? GetBits<15, 6>() : GetBits<16, 5>();
+    const uint8_t rt = GetBits<0, 5>();
+    const uint32_t imm9 = GetBits<5, 9>();
+    insn_consumer_->CmpBranch({.cond = conditions[cc],
+                               .width = width,
+                               .rt = rt,
+                               .operand = operand,
+                               .immediate = immediate,
+                               .offset = SignExtend<11>(imm9 << 2)});
   }
 
   void DecodeTestAndBranch() {

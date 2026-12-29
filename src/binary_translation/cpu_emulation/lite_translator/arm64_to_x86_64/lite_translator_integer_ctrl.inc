@@ -524,21 +524,27 @@
   }
 
   void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset) {
-    Assembler::Label* cont = as_.MakeLabel();
     // Test the register for zero/nonzero.
     if (is_64bit) {
       as_.Testq(src, src);
     } else {
       as_.Testl(src, src);
     }
-    // Jump to continuation (fall through) on the NOT-taken case.
-    if (is_nonzero) {
-      // CBNZ: branch if nonzero, so skip branch (fall through) if zero.
-      as_.Jcc(Condition::kEqual, *cont);
+    BranchOnHostFlags(is_nonzero ? Condition::kNotEqual : Condition::kEqual, offset);
+  }
+
+  void CmpBranch(Decoder::Condition cond, bool is_64bit, Register lhs, Register rhs, int32_t offset) {
+    if (is_64bit) {
+      as_.Cmpq(lhs, rhs);
     } else {
-      // CBZ: branch if zero, so skip branch (fall through) if nonzero.
-      as_.Jcc(Condition::kNotEqual, *cont);
+      as_.Cmpl(lhs, rhs);
     }
+    BranchOnHostFlags(*IntegerHostCondition(cond, /*sub=*/true), offset);
+  }
+
+  void BranchOnHostFlags(Condition taken, int32_t offset) {
+    Assembler::Label* cont = as_.MakeLabel();
+    as_.Jcc(ToReverseCond(taken), *cont);
     // forward branch extension with back-edge detection
     GuestAddr target = GetInsnAddr() + offset;
     if (offset <= 0) {
