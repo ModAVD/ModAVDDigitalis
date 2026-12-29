@@ -21,9 +21,26 @@ def require_host():
 
 
 def decode_bytes(encoded):
-    if not re.fullmatch(rb"(?:\\x[0-9a-fA-F]{2})+", encoded):
+    # The pinned product line mixes literal printable ASCII and \xNN tokens.
+    # Reject every other escape or byte; ':' remains a field delimiter.
+    decoded = bytearray()
+    position = 0
+    while position < len(encoded):
+        value = encoded[position]
+        if value == ord("\\"):
+            escaped = re.match(rb"\\x([0-9a-fA-F]{2})", encoded[position:])
+            if escaped is None:
+                raise ValueError("Invalid pinned ARM ELF registration bytes")
+            decoded.append(int(escaped.group(1), 16))
+            position += 4
+        elif 0x20 <= value <= 0x7e and value != ord(":"):
+            decoded.append(value)
+            position += 1
+        else:
+            raise ValueError("Invalid pinned ARM ELF registration bytes")
+    if not decoded:
         raise ValueError("Invalid pinned ARM ELF registration bytes")
-    return bytes.fromhex(encoded.decode("ascii").replace("\\x", ""))
+    return bytes(decoded)
 
 
 def original_rule(root):
