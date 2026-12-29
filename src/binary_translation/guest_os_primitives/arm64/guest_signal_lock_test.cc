@@ -84,11 +84,18 @@ GuestAddr GetNewCodeHandler() {
 
 // Runs body, which returns whether all went well, while the thread gets a signal every period
 // microseconds. Exits with 0 then, and with 2 if the thread hangs.
+// A thread that is not a guest thread becomes one for each signal. That may take longer than a short
+// period, and then the thread hardly gets to run body at all. So it is a guest thread from the
+// start, unless the test is about one that is not and has a long period.
 template <typename Body>
 [[noreturn]] void RunWhileSignalsArrive(GuestAddr (*get_handler)(),
                                         const Body& body,
-                                        int period = 20) {
+                                        int period = 20,
+                                        bool is_guest_thread = true) {
   InitBerberis();
+  if (is_guest_thread) {
+    GetCurrentGuestThread();
+  }
   static GuestAddr handler;
   handler = get_handler();
   static std::atomic<bool> started = false;
@@ -99,7 +106,7 @@ template <typename Body>
           &thread,
           nullptr,
           [](void* arg) -> void* {
-            // This makes the thread that calls it a guest thread. Leave that to body.
+            // This makes the thread that calls it a guest thread, so the other one must not.
             Guest_sigaction action{}, old_action{};
             action.guest_sa_sigaction = handler;
             action.sa_flags = SA_SIGINFO | SA_RESTART;
@@ -325,7 +332,28 @@ TEST(GuestSignalLock, WrapHostFunctionsWhileSignalsArrive) {
 
 // The thread is only a guest thread while it handles a signal, which takes long.
 TEST(GuestSignalLock, WrapHostFunctionsInHostThreadWhileSignalsArrive) {
-  EXPECT_EXIT(RunWhileSignalsArrive(GetNewCodeHandler, WrapManyFunctions, 2000),
+  EXPECT_EXIT(RunWhileSignalsArrive(GetNewCodeHandler, WrapManyFunctions, 2000, false),
+              ::testing::ExitedWithCode(0),
+              "");
+}
+
+// A signal may arrive while the thread becomes a guest thread, or stops being one.
+TEST(GuestSignalLock, AttachWhileSignalsArrive) {
+  EXPECT_EXIT(RunWhileSignalsArrive(
+                  GetNewCodeHandler,
+                  [] {
+                    for (int i = 0; i < 500; i++) {
+                      bool attached = false;
+                      GuestThread* thread = AttachCurrentThread(false, &attached);
+                      if (!thread || !attached) {
+                        return false;
+                      }
+                      DetachCurrentThread();
+                    }
+                    return true;
+                  },
+                  2000,
+                  false),
               ::testing::ExitedWithCode(0),
               "");
 }
