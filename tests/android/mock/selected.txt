@@ -5024,3 +5024,6 @@ mock:direct:libvulkan:vkResetQueryPool
 mock:direct:libvulkan:vkTrimCommandPool
 mock:direct:libvulkan:vkUnmapMemory
 mock:direct:libvulkan:vkUpdateDescriptorSetWithTemplate
+mock:builder:float_peer
+mock:builder:nonvoid_a
+mock:builder:nonvoid_b

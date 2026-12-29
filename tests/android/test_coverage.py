@@ -366,7 +366,7 @@ class CoveragePolicy(unittest.TestCase):
             self.assertEqual(changed.count('"libdigitalis_ci_builder_targets",'), 1)
             self.assertEqual(changed.count("-Wl,--wrap=dlopen"), 1)
         constructors = builder_rows()
-        self.assertEqual(len(constructors), 9)
+        self.assertEqual(len(constructors), 12)
         key = "mock:builder:shared_a"
         row = constructors[key]
         correct = "1,1,1,0,0,0,0,0,0,1,"
@@ -377,6 +377,34 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(actual[-1][5:7], [1, 1])
         with self.assertRaises(ValueError):
             parse_case(raw.replace(correct, correct[:-2]), row)
+
+        self.assertIn("mock:builder:float_peer", constructors)
+        for key in ("mock:builder:nonvoid_a", "mock:builder:nonvoid_b"):
+            self.assertEqual(constructors[key]["result"], "uint64_t")
+            words = correct + "1234abcd00000000,"
+            raw = f"C_FORWARD\t{key}\t0\t{words}\t{words}\nC_FORWARD\t{key}\t1\t{words}\t{words}\n"
+            expected, actual = parse_case(raw, constructors[key])
+            self.assertEqual(expected, actual)
+            self.assertEqual(actual[0][-1], 0x1234abcd00000000)
+            self.assertEqual(len(actual[0]), 11)
+            with self.assertRaises(ValueError):
+                parse_case(raw.replace(words, correct), constructors[key])
+            expected, actual = parse_case(raw.replace(words + "\n", correct + "dead,\n"), constructors[key])
+            self.assertNotEqual(expected, actual)
+
+    def test_signed_int64_vectors_distinguish_32bit_sign_extension(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import value
+        for index in (0, 7, 40):
+            for result in (False, True):
+                pair = []
+                for vector in (0, 1):
+                    _, expected = value("int64_t", index, vector, result)
+                    bits = int(expected.removeprefix("0x").removesuffix("ULL"), 16)
+                    pair.append(bits)
+                    self.assertNotIn(bits >> 32, (0, 0xffffffff))
+                    self.assertNotEqual(bool(bits & (1 << 63)), bool(bits & (1 << 31)))
+                self.assertEqual(pair, [0x1234567880000010 + index, 0xfedcba9870000010 + index])
 
     def test_activity_fixture_uses_selected_source_and_exact_public_signature(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
@@ -881,6 +909,8 @@ class CoveragePolicy(unittest.TestCase):
             for index in range(len(CALLBACKS)):
                 self.assertIn(f"FixtureOriginalMarker{index}();", prepared)
             self.assertNotIn("// @CALLBACK_WRAPPERS@", prepared)
+            self.assertIn("narrow_indices = {1, 2, 3};", prepared)
+            self.assertIn("for (size_t i : narrow_indices) state.cpu.x[i] |= 0xddaabbcc00000000ULL;", prepared)
             api["types"]["callback0"]["params"] = ["int32", "void*"]
             with self.assertRaisesRegex(ValueError, "pointee signature"):
                 verify_callback(api, next(iter(CALLBACKS)))

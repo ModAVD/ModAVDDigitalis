@@ -157,7 +157,8 @@ def activity_rows(api, overrides):
 MAX_CASES_PER_TU = 64
 GRAPHICS_LIBS = ("libEGL", "libvulkan", "libGLESv1_CM", "libGLESv2", "libGLESv3")
 BUILDER_CASES = ("shared_a", "shared_b", "signed_peer", "unique", "explicit",
-                 "float_arg", "override", "singleton", "missing")
+                 "float_arg", "float_peer", "nonvoid_a", "nonvoid_b",
+                 "override", "singleton", "missing")
 
 
 def builder_rows():
@@ -165,7 +166,8 @@ def builder_rows():
     # choice and target value receives its own named receipt.
     return {f"mock:builder:{case}": {"entry": f"mock:builder:{case}",
                                       "test": f"builder_{case}", "kind": "builder",
-                                      "args": [], "result": "void"}
+                                      "args": [],
+                                      "result": "uint64_t" if case in {"nonvoid_a", "nonvoid_b"} else "void"}
             for case in BUILDER_CASES}
 
 
@@ -254,7 +256,14 @@ def value(typ, index, vector, result=False):
         return f"std::bit_cast<{typ}>(uint{width}_t{{0x{bits:x}ULL}})", f"0x{bits:x}ULL"
     width = WIDTH[typ]
     signed = typ.startswith("int")
-    number = 0 if not vector else -(index + 13) if signed else ((1 << (width-1)) + index + 3)
+    if typ == "int64_t":
+        # Distinguish correct 64-bit values from truncation followed by sign
+        # extension. Both high words carry data and the low-word sign is
+        # deliberately opposite the full signed value.
+        number = (0x1234567880000010 + index if not vector
+                  else 0xfedcba9870000010 + index - (1 << 64))
+    else:
+        number = 0 if not vector else -(index + 13) if signed else ((1 << (width-1)) + index + 3)
     literal = f"static_cast<{typ}>({number}{'LL' if signed else 'ULL'})"
     # Host recorder records exactly the declared width. AArch64 narrow
     # integer results are required to materialize W0, including sign extension.
@@ -658,7 +667,7 @@ def parse_case(raw, row):
         seen.add(cols[2])
         expected.append([int(x, 16) for x in cols[3].rstrip(",").split(",")])
         actual.append([int(x, 16) for x in cols[4].rstrip(",").split(",")])
-    count = (10 if row.get("kind") == "builder" else
+    count = (10 + (row["result"] != "void") if row.get("kind") == "builder" else
              (6 if row.get("kind") == "direct" else 1 + (row["result"] != "void")) + len(row["args"]))
     if seen != {"0", "1"} or any(len(x) != count for x in expected + actual):
         raise ValueError("Missing or incomplete measured mock values")

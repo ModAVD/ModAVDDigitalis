@@ -175,6 +175,7 @@ class DISABLED_DigitalisCallbackForward : public TranslationTest {
       const int force = variant;
       ProcessState state{};
       std::vector<uint64_t> args, expected_host;
+      std::vector<size_t> narrow_indices;
       uint64_t expected_outer_return = 0;
       calls = 0;
       callback_return = 0;
@@ -192,15 +193,18 @@ class DISABLED_DigitalisCallbackForward : public TranslationTest {
         case Case::Looper:
           args = {ToGuestAddr(&looper), Word(fd), Word(ident), Word(events), callback, data};
           expected_host = {Word(&looper), Word(fd), Word(ident), Word(events), present, Word(cookie)};
+          narrow_indices = {1, 2, 3};
           expected_outer_return = variant == 1 ? 0xffffffffULL : 1;
           break;
         case Case::Input:
           args = {ToGuestAddr(&queue), ToGuestAddr(&looper), Word(ident), callback, data};
           expected_host = {Word(&queue), Word(&looper), Word(ident), present, Word(cookie)};
+          narrow_indices = {2};
           break;
         case Case::Sensor:
           args = {ToGuestAddr(&sensor), ToGuestAddr(&looper), Word(ident), callback, data};
           expected_host = {Word(&sensor), Word(&looper), Word(ident), present, Word(cookie)};
+          narrow_indices = {2};
           expected_outer_return = variant == 1 ? 0 : ToGuestAddr(&sensor_queue);
           break;
         case Case::Mount:
@@ -210,9 +214,14 @@ class DISABLED_DigitalisCallbackForward : public TranslationTest {
         case Case::Unmount:
           args = {ToGuestAddr(&storage), ToGuestAddr(filename), Word(force), callback, data};
           expected_host = {Word(&storage), Word(filename), Word(force), present, Word(cookie)};
+          narrow_indices = {2};
           break;
       }
       for (size_t i = 0; i < args.size(); ++i) state.cpu.x[i] = args[i];
+      // The public 32-bit parameters may arrive with arbitrary upper words.
+      // Poison only those declared narrow integer slots, never an address,
+      // callback pointer, or the long delay parameter.
+      for (size_t i : narrow_indices) state.cpu.x[i] |= 0xddaabbcc00000000ULL;
       switch (type) {
         case Case::Frame: DoCustomTrampoline_AChoreographer_postFrameCallback(nullptr, &state); break;
         case Case::Delayed: DoCustomTrampoline_AChoreographer_postFrameCallbackDelayed(nullptr, &state); break;
