@@ -1,0 +1,151 @@
+name: Independent remaining AOSP cache measurement
+
+on:
+  push:
+    branches: [digitalis-rest-cache-measure-20261229]
+
+permissions: {}
+
+jobs:
+  cold:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
+      bytes: ${{ steps.manifest.outputs.bytes }}
+    steps:
+      - name: Fetch pinned packaging tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          packaging="$RUNNER_TEMP/rest-measure-packaging"
+          pin=631dc9b3fae1a55bff2aa9f67bc546a09c3365fc
+          git init -q "$packaging"
+          git -C "$packaging" fetch -q --depth 1 https://github.com/DigitalisX64/digitalis_prebuilts "$pin"
+          git -C "$packaging" checkout -q --detach "$pin"
+          test "$(git -C "$packaging" rev-parse HEAD)" = "$pin"
+      - name: Install trusted extraction dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends e2fsprogs erofs-utils
+      - name: Cold download and extract verified fixed framework and guest libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/rest-cache-measure"
+          mkdir "$root"
+          start=$(date +%s)
+          python3 -I -B "$RUNNER_TEMP/rest-measure-packaging/scripts/fetch_aosp_libs.py" --android android17 --framework-out "$root/framework-libs" --guest-out "$root/guest-libs" --work-dir "$root"
+          echo "cold_libraries_seconds=$(($(date +%s)-start))"
+      - name: Cold fetch remaining fixed AOSP sources in original parallel order
+        shell: bash
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          python3 -I -B - <<'PY'
+          import os
+          import sys
+          import time
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          temp = Path(os.environ["RUNNER_TEMP"])
+          sys.path.insert(0, str(temp / "rest-measure-packaging" / "scripts"))
+          import fetch_source
+          import lock
+          version = lock.get_version(lock.load_lock(lock.DEFAULT_LOCK), "android17")
+          top = temp / "rest-cache-measure" / "aosp"
+          top.mkdir(exist_ok=False)
+          projects = fetch_source.apply_ref_overrides(version["projects"], android="android17", bt_ref="293807044be2ea9d714d6dd3a14dde50cddaf584")
+          clang_project = [p for p in projects if p["path"] == "prebuilts/clang/host/linux-x86"]
+          assert len(clang_project) == 1 and clang_project[0]["commit"] == "29182889399818f97baa65ea238c80e8117981eb"
+          projects = [p for p in projects if p["path"] != "prebuilts/clang/host/linux-x86"]
+          def fetch_timed(proj, clang, rust):
+              start = time.monotonic()
+              fetch_source.fetch_project(top, proj, clang, rust)
+              print(f"project_seconds {proj['path']} {time.monotonic()-start:.3f}", flush=True)
+          bootstrap = [p for p in projects if p["path"] in fetch_source.BOOTSTRAP_PATHS]
+          for proj in bootstrap:
+              fetch_timed(proj, (), ())
+          clang = lock.detect_clang_versions(top)
+          rust = lock.detect_rust_versions(top)
+          assert clang == ["clang-r584948b"]
+          print(f"detected clang={clang}; rust={rust}", flush=True)
+          rest = [p for p in projects if p["path"] not in fetch_source.BOOTSTRAP_PATHS]
+          rest.sort(key=lambda p: not p["path"].startswith("prebuilts/"))
+          with ThreadPoolExecutor(max_workers=8) as pool:
+              futures = [pool.submit(fetch_timed, p, clang, rust) for p in rest]
+              for future in futures:
+                  future.result()
+          for proj in projects:
+              fetch_source.materialize_links(top, proj)
+          assert not (top / "prebuilts/clang/host/linux-x86").exists()
+          assert not (top / "out").exists()
+          print(f"fetched {len(projects)} fixed projects; excluded Clang", flush=True)
+          PY
+          echo "cold_sources_seconds=$(($(date +%s)-start))"
+      - name: Record complete input manifest
+        id: manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/rest-cache-measure"
+          test ! -e aosp/prebuilts/clang/host/linux-x86
+          test ! -e aosp/out
+          test -z "$(find . -name .git -print -quit)"
+          echo "library counts: $(find framework-libs -type f | wc -l) framework, $(find guest-libs -type f | wc -l) guest"
+          test "$(find framework-libs -type f | wc -l)" -eq 19
+          test "$(find guest-libs -type f | wc -l)" -eq 7
+          du --apparent-size -B1 -d1 . aosp/prebuilts
+          bytes=$(du --apparent-size -B1 -s . | cut -f1)
+          digest=$({ LC_ALL=C find . -printf '%y %m %P %l\n' | LC_ALL=C sort; find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; } | sha256sum | cut -d' ' -f1)
+          echo "bytes=$bytes" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+          echo "digest=$digest" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+          echo "files=$(find . -type f | wc -l)"
+      - name: Save isolated experimental remaining cache
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/rest-cache-measure
+          key: aosp-rest-experiment-v1-${{ github.run_id }}-${{ github.run_attempt }}-631dc9b3fae1-293807044be2
+
+  warm:
+    needs: cold
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - name: Verify fresh runner has no inputs
+        shell: bash
+        run: test ! -e "$RUNNER_TEMP/rest-cache-measure"
+      - name: Restore exact isolated experimental remaining cache
+        id: restore
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/rest-cache-measure
+          key: aosp-rest-experiment-v1-${{ github.run_id }}-${{ github.run_attempt }}-631dc9b3fae1-293807044be2
+          fail-on-cache-miss: true
+      - name: Verify every restored file, mode and symlink against cold manifest
+        shell: bash
+        env:
+          EXPECTED_DIGEST: ${{ needs.cold.outputs.digest }}
+          EXPECTED_BYTES: ${{ needs.cold.outputs.bytes }}
+          CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          test "$CACHE_HIT" = true
+          cd "$RUNNER_TEMP/rest-cache-measure"
+          test ! -e aosp/prebuilts/clang/host/linux-x86
+          test ! -e aosp/out
+          test -z "$(find . -name .git -print -quit)"
+          bytes=$(du --apparent-size -B1 -s . | cut -f1)
+          digest=$({ LC_ALL=C find . -printf '%y %m %P %l\n' | LC_ALL=C sort; find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; } | sha256sum | cut -d' ' -f1)
+          echo "bytes=$bytes expected=$EXPECTED_BYTES"
+          echo "digest=$digest expected=$EXPECTED_DIGEST"
+          test "$digest" = "$EXPECTED_DIGEST"
+          echo "cache_hit=true; complete content manifest identical" >> "$GITHUB_STEP_SUMMARY"
+          echo "bytes=$bytes digest=$digest" >> "$GITHUB_STEP_SUMMARY"
