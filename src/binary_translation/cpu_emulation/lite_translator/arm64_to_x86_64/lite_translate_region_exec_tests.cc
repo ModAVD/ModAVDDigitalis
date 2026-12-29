@@ -11689,15 +11689,15 @@ TEST_F(Arm64LiteTranslateRegionTest, FjcvtzsNegativeInfinity) {
   EXPECT_EQ(state_.cpu.flags & 0xC101, uint16_t{0});
 }
 
-// 7. -0.0 → 0, exact (Z=1, because trunc(-0) == d in FP).
+// 7. The sign of -0.0 cannot be represented by the integer result.
 TEST_F(Arm64LiteTranslateRegionTest, FjcvtzsNegativeZero) {
   StoreDoubleToV0(state_, -0.0);
-  state_.cpu.flags = 0;
+  state_.cpu.flags = CPUState::kFlagZero;
   state_.cpu.x[2] = 0xCAFEBABEDEADBEEFULL;
   static const uint32_t code[] = {kFjcvtzsW2D0};
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
   EXPECT_EQ(state_.cpu.x[2], uint64_t{0});
-  EXPECT_EQ(state_.cpu.flags & 0xC101, uint16_t{0x4000});  // Z=1
+  EXPECT_EQ(state_.cpu.flags & 0xC101, uint16_t{0});
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, FjcvtzsFlagsAndWriteback) {
