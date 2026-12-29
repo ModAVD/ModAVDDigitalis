@@ -685,7 +685,7 @@ for case in (
     for seed,weekly in ((54017,False),(12345,False),(12345,True)):
         entry=case.copy()
         prior=vector.legacy_seeds(entry,seed,0x600000,weekly,{},layout)
-        got=vector.seeds(entry,seed,0x600000,weekly,{},layout)
+        got=vector.before_double_rounding(entry,seed,0x600000,weekly,{},layout)
         end=len(prior)-vector.tail_inputs(seed,weekly)
         assert prior[:end]==legacy_fixed and got[:end]==prior[:end]
         assert got[end:end+len(added)]==added
@@ -740,7 +740,7 @@ for mnemonic,asm,word,width,centers in (
     prior=vector.prior_seeds(entry,54017,0x600000,False,{},layout)
     for seed,weekly in ((54017,False),(19,False),(19,True)):
         raw=vector.prior_seeds(entry,seed,0x600000,weekly,{},layout)
-        got=vector.seeds(entry,seed,0x600000,weekly,{},layout)
+        got=vector.before_double_rounding(entry,seed,0x600000,weekly,{},layout)
         assert entry["rounding_fixed_start"]==len(prior) and got[:len(prior)]==prior
         end=len(got)-vector.tail_inputs(seed,weekly)
         added=got[len(prior):end]
@@ -810,6 +810,24 @@ assert branch_condition.unreachable_reason(0xf2400020,4,{1})=="architecturally u
 assert branch_condition.unreachable_reason(0xb1000420,8,{1})=="architecturally unreachable: ADDS #1 cannot have C=1 and Z=0"
 assert "not reached by deterministic" in branch_condition.unreachable_reason(0xb1000420,2,{1})
 assert branch_condition.unreachable_reason(0xb1000420,2,set())==""
+def branch_edge(producer, cc, observed, reason):
+    entry={"word":f"{0x54000100|cc:08x}","chain":{"producer":producer}}
+    edges={"producer":f"{producer:08x}","condition":cc,"observed":observed,
+           "expected":observed,"missing":sorted({0,1}-set(observed)),"reason":reason}
+    return branch_condition.disposition(entry,edges)
+assert branch_edge(0x6a020020,2,[0],"architecturally unreachable: ANDS/BICS always clear C and V")=="architectural"
+assert branch_edge(0xf2400020,4,[0],"architecturally unreachable: ANDS #1 always clears N (also C and V)")=="architectural"
+assert branch_edge(0xb1000420,8,[0],"architecturally unreachable: ADDS #1 cannot have C=1 and Z=0")=="architectural"
+assert branch_edge(0xb1000420,14,[1],"AL/NV always takes the branch")=="unconditional"
+assert branch_edge(0xb1000420,14,[0],"AL/NV always takes the branch")=="invalid"
+assert branch_edge(0xb1000420,2,[0],"architecturally unreachable: ADDS #1 cannot have C=1 and Z=0")=="invalid"
+assert branch_edge(0xb1000420,2,[0],"other edge not reached by deterministic operand/NZCV search (not counted)")=="unproven"
+assert branch_edge(0xb1000420,2,[0,1],"")=="complete"
+baseline=branch_condition.read_search_baseline(Path(__file__).with_name("branch-search-baseline.tsv"))
+miss=("54000102-flags-b1000420","interpret-only","1")
+assert not baseline and branch_condition.new_search_misses([miss],baseline)=={miss}
+assert not branch_condition.new_search_misses([miss],{miss})
+print("Conditional search misses cannot masquerade as architectural unreachable directions.")
 # Existing branch protocol continues below.
 import branch
 with tempfile.TemporaryDirectory() as tmp:

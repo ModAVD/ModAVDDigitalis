@@ -14,7 +14,7 @@ import sys
 import time
 import zlib
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle, fp_observer, observed_failures, sigill_protocol, severity, guest_caps
+import oracle, fp_observer, observed_failures, sigill_protocol, severity, guest_caps, rounding_twice
 
 
 class ProbeError(RuntimeError): pass
@@ -544,6 +544,32 @@ def fp_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row,o
                             compact=True,severity_report=severity_report)
     row["source"]=source
     row["severity"]=severity_report.as_dict()
+    if "double_fixed_start" in entry:
+        row["double_rounding_fixed_count"]=limit-entry["double_fixed_start"]
+    refinement=entry.get("double_refinement_fixed_start")
+    if refinement is not None:
+        if not entry["double_fixed_start"]<=refinement<=limit:
+            raise ValueError(f"{key}: invalid refinement fixed-input boundary")
+        row["double_refinement_fixed_start"]=refinement
+        row["double_refinement_fixed_count"]=limit-refinement
+    # The independent oracle remains the only value verdict. In addition,
+    # count exact matches to distinguishable mathematical hypotheses.
+    hypotheses=rounding_twice.diagnose(entry,expected,actual,oracle.LAYOUT,source)
+    if hypotheses:
+        counts={}
+        examples=[]
+        refinement_counts={}
+        refinement_examples=[]
+        for receipt in hypotheses:
+            name=receipt["alternative"]+"|"+receipt["result"]
+            counts[name]=counts.get(name,0)+1
+            if receipt["result"]!="direct": examples.append(receipt)
+            if refinement is not None and receipt["case"]>=refinement:
+                refinement_counts[name]=refinement_counts.get(name,0)+1
+                if receipt["result"]!="direct": refinement_examples.append(receipt)
+        row["double_rounding_hypotheses"]={"counts":counts,"non_direct":examples}
+        if refinement is not None:
+            row["double_refinement_hypotheses"]={"counts":refinement_counts,"non_direct":refinement_examples}
     extra=[w for w in wrong if w["case"]>=limit]
     wrong=[w for w in wrong if w["case"]<limit]
     verdict=frozen.observe(key,wrong,paths)
@@ -552,7 +578,7 @@ def fp_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row,o
         row["fp_registry_reference"]={
             "cases":observed_failures.runs(sorted(previous_cases)),
             "source":source,"exact":verdict=="known-failure"}
-    boundaries=("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start")
+    boundaries=("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start", "double_fixed_start")
     for name in boundaries:
         if name in entry:
             row[name]=entry[name]
@@ -560,27 +586,38 @@ def fp_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row,o
         ordered=[entry[name] for name in boundaries if name in entry]
         if ordered!=sorted(ordered) or any(not 0<=b<=limit for b in ordered):
             raise ValueError(f"{key}: invalid fixed-input stage boundaries")
-        if "added_fixed_start" in entry:
-            # Independently validate the #41 or #59 archive on its own
-            # fixed-input stage, even when later appends have more errors.
-            end=entry.get("narrow_fixed_start",entry.get("rounding_fixed_start",limit))
-            frozen.confirm_transition(key,wrong,entry["added_fixed_start"],end=end)
-        if key in frozen.narrow_transition:
-            if "narrow_fixed_start" not in entry:
-                raise ValueError(f"{key}: narrowing fixed-input boundary missing")
-            frozen.confirm_transition(key,wrong,entry["narrow_fixed_start"],frozen.narrow_transition,
-                                      end=entry.get("rounding_fixed_start",limit))
-        if key in frozen.rounding_transition:
-            if "rounding_fixed_start" not in entry:
-                raise ValueError(f"{key}: rounding fixed-input boundary missing")
-            frozen.confirm_transition(key,wrong,entry["rounding_fixed_start"],frozen.rounding_transition,end=limit)
+        stages=(frozen.transition,frozen.narrow_transition,frozen.rounding_transition,frozen.double_transition)
+        for i,(name,table) in enumerate(zip(boundaries,stages)):
+            if key not in table:
+                continue
+            if name not in entry:
+                raise ValueError(f"{key}: {name} fixed-input boundary missing")
+            end=next((entry[later] for later in boundaries[i+1:] if later in entry),limit)
+            frozen.confirm_transition(key,wrong,entry[name],table,end=end)
+            if name=="double_fixed_start" and refinement is not None:
+                # The previous reviewed table may describe just the already
+                # registered A8 prefix. Independently audit that exact prefix
+                # while the additional witnesses are still unregistered.
+                # The full-stage audit above and exact observe() remain in
+                # force; after a combined table records later indices, it
+                # is audited across the whole A8 stage.
+                prior_added=table[key][0]
+                if all(case<refinement for case in prior_added):
+                    frozen.confirm_transition(key,wrong,entry[name],table,end=refinement)
     except ValueError as exc:
         row["status"]="failed"; row["error"]=str(exc); row["source"]=source
         if previous_cases: row["fp_registry_reference"]["exact"]=False
         print(f"{key}: {exc}",file=sys.stderr)
         return accepted  # preserve other independent results
     if verdict in ("failed","unexpected-pass"):
-        row["baseline_changes_start"]=entry.get("rounding_fixed_start",limit)
+        # With no reviewed fourth transition, the entire A8 segment,
+        # including its supplemental append, is new relative to main.
+        # This is reporting only: observe() above still compares every
+        # fixed case to the exact current registry.
+        start=entry.get("double_fixed_start",limit)
+        if frozen.double_transition_present:
+            start=entry.get("double_refinement_fixed_start",start)
+        row["baseline_changes_start"]=start
         row["baseline_changes"]=frozen.changes(key,wrong,paths,row["baseline_changes_start"])
     reviewed=frozen.reviewed_fields(key)
     novel=[w for w in extra if not {d["field"] for d in w["diffs"]} <= reviewed]
@@ -820,7 +857,7 @@ def main():
                     continue
                 blobs=oracle.entry_seeds(entry,meta,chunk)
                 row["case_count"]=len(blobs)
-                for boundary in ("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start"):
+                for boundary in ("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start", "double_fixed_start", "double_refinement_fixed_start"):
                     if boundary in entry:
                         row[boundary]=entry[boundary]
                 phased_a9=(digitalis and index_witness and not a.negative and

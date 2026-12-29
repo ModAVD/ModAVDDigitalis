@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import random
 import re
 import rounding_inputs
+import rounding_twice
 
 CATEGORIES = ("fp-arithmetic", "fp-fused", "fp-convert", "fp-compare", "fp-scalar-simd")
 ARITH, FUSED, CONVERT, COMPARE, SIMD = CATEGORIES
@@ -404,13 +405,43 @@ def rounding_cases(entry, first, layout):
     return out
 
 
-def seeds(entry, seed, stack, weekly, symbols, layout):
+def before_double_rounding(entry, seed, stack, weekly, symbols, layout):
     prior = prior_seeds(entry, seed, stack, weekly, symbols, layout)
     end = len(prior)-tail_inputs(seed, weekly)
     added = rounding_cases(entry, prior[0], layout)
     if added:
         entry["rounding_fixed_start"] = end
     return prior[:end] + added + prior[end:]
+
+
+def before_refinement(entry, seed, stack, weekly, symbols, layout):
+    prior=before_double_rounding(entry,seed,stack,weekly,symbols,layout)
+    tail=tail_inputs(seed,weekly)
+    end=len(prior)-tail
+    added=rounding_twice.append(entry,prior[0],layout,end)
+    if added:
+        entry["double_fixed_start"]=end
+    suffix=prior[end:]
+    if weekly:
+        # Half of the scalar weekly random controls are explicitly default.
+        # No fixed witness, operand bits or RNG draw is changed.
+        off,size=layout.offset["FPCR"]
+        suffix=[b[:off]+bytes(size)+b[off+size:] if i%2==0 else b
+                for i,b in enumerate(suffix)]
+    return prior[:end]+added+suffix
+
+
+def seeds(entry, seed, stack, weekly, symbols, layout):
+    # The previously measured A8 segment remains an exact prefix. Append
+    # only the second-round witnesses, before the identical random/replay tail.
+    entry.pop("double_refinement_fixed_start",None)
+    prior=before_refinement(entry,seed,stack,weekly,symbols,layout)
+    end=len(prior)-tail_inputs(seed,weekly)
+    added=rounding_twice.append(entry,prior[0],layout,end,refinement=True)
+    if added:
+        entry.setdefault("double_fixed_start",end)
+        entry["double_refinement_fixed_start"]=end
+    return prior[:end]+added+prior[end:]
 
 
 def source_operands(entry, blob, layout):
