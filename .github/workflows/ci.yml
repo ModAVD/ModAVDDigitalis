@@ -769,7 +769,7 @@ jobs:
           test "$(grep -c '^Value mismatch: ' "$out/negative-all.txt")" = "$(grep -cv '^#\|^$' tests/android/checked.txt)"
           # Also drive the complete executable to its genuine failure exit for
           # a representative from every newly measured category.
-          for category in boot program app bridge jni forward resolve upstream-case mock mock:direct custom-activity; do
+          for category in boot program app bridge jni forward resolve upstream-case mock mock:direct mock:builder custom-activity; do
             prefix="$category:"
             if [[ "$category" == custom-activity ]]; then prefix="forward:libandroid:ANativeActivity_"; fi
             entry=$(awk -v prefix="$prefix" 'index($0,prefix)==1 {print; exit}' tests/android/checked.txt)
