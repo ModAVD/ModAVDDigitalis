@@ -23,6 +23,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <tuple>
 #include <utility>
 
@@ -42,6 +43,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+#include "berberis/interpreter/arm64/fcvt_away.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/code_pool.h"
@@ -7847,6 +7849,203 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtAwayUsesLowBitsAndKeepsFlagsForZeroR
   EXPECT_EQ(state_.cpu.emulated_fpsr, (1u << 27) | 17u);
 }
 
+// One translated instruction. Guest memory can be changed behind its back: the
+// interpreter fetches the instruction from there, translated code does not.
+class TranslatedInsn {
+ public:
+  TranslatedInsn(uint32_t insn, bool heavy) : insn_{insn} {
+    const GuestAddr pc = ToGuestAddr(&insn_);
+    MachineCode mc;
+    if (heavy) {
+      auto [stop, ok, n] = HeavyOptimizeRegion(pc, &mc, HeavyOptimizeParams{.end_pc = pc + 4});
+      success_ = ok && stop == pc + 4;
+    } else {
+      auto [ok, stop] =
+          TryLiteTranslateRegion(pc, &mc, {.end_pc = pc + 4, .allow_dispatch = false});
+      success_ = ok && stop == pc + 4;
+    }
+    if (success_) {
+      TranslationCache::GetInstance()->InvalidateGuestRange(pc, pc + 8);
+      exec_ = std::make_unique<ScopedExecRegion>(&mc);
+    }
+  }
+  TranslatedInsn(const TranslatedInsn&) = delete;
+  TranslatedInsn& operator=(const TranslatedInsn&) = delete;
+
+  [[nodiscard]] bool success() const { return success_; }
+
+  // Runs in the mode of cached_fpcr. Returns the exception flags left in MXCSR.
+  uint32_t Run(ThreadState* state) {
+    const GuestAddr pc = ToGuestAddr(&insn_);
+    state->cpu.insn_addr = pc;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, state->cpu.cached_fpcr));
+    TestingRunGeneratedCode(state, exec_->get(), pc + 4);
+    const uint32_t flags = GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    return flags;
+  }
+
+  // Whether the interpreter runs the instruction for this input.
+  bool IsInterpreted(ThreadState* state) {
+    constexpr uint16_t kMark = 0x5a5a;
+    const uint32_t insn = insn_;
+    insn_ = MovzX(7, kMark);
+    state->cpu.x[7] = 0;
+    Run(state);
+    insn_ = insn;
+    return state->cpu.x[7] == kMark;
+  }
+
+ private:
+  uint32_t insn_;
+  bool success_ = false;
+  std::unique_ptr<ScopedExecRegion> exec_;
+};
+
+// FCVTAS and FCVTAU of S and D around each limit of the inline path, against the
+// integer algorithm of the interpreter.
+TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtAwayInlineRangeIsExact) {
+  struct Form {
+    uint32_t insn;
+    bool is_double;
+    bool wide;
+    bool is_unsigned;
+    uint64_t last;  // the largest magnitude converted inline
+  };
+  static constexpr Form kForms[] = {
+      {0x1e240023, false, false, false, 0x4effffff},         // FCVTAS W3, S1
+      {0x1e250023, false, false, true, 0x4f7fffff},          // FCVTAU W3, S1
+      {0x9e240023, false, true, false, 0x5e7fffff},          // FCVTAS X3, S1
+      {0x9e250023, false, true, true, 0x5e7fffff},           // FCVTAU X3, S1
+      {0x1e640023, true, false, false, 0x41dffffeffffffff},  // FCVTAS W3, D1
+      {0x1e650023, true, false, true, 0x41effffeffffffff},   // FCVTAU W3, D1
+      {0x9e640023, true, true, false, 0x43cfffffffffffff},   // FCVTAS X3, D1
+      {0x9e650023, true, true, true, 0x43cfffffffffffff},    // FCVTAU X3, D1
+      {0x5e21c823, false, false, false, 0x4effffff},         // FCVTAS S3, S1
+      {0x7e21c823, false, false, true, 0x4f7fffff},          // FCVTAU S3, S1
+      {0x5e61c823, true, true, false, 0x43cfffffffffffff},   // FCVTAS D3, D1
+      {0x7e61c823, true, true, true, 0x43cfffffffffffff},    // FCVTAU D3, D1
+  };
+  static constexpr uint64_t kSingles[] = {
+      0, 1, 0x007fffff, 0x00800000, 0x00800001,                          // zero, subnormal, normal
+      0x3effffff, 0x3f000000, 0x3f000001, 0x3f7fffff, 0x3f800000,        // 0.5, 1
+      0x3fbfffff, 0x3fc00000, 0x40200000,                                // 1.5, 2.5
+      0x4a800001, 0x4affffff, 0x4b000000, 0x4b000001, 0x4b7fffff,        // 2^22 + 0.5, 2^23
+      0x4e800000, 0x4effffff, 0x4f000000, 0x4f000001, 0x4f7fffff,        // 2^30, 2^31
+      0x4f800000, 0x5e7fffff, 0x5e800000, 0x5effffff, 0x5f000000,        // 2^32, 2^62, 2^63
+      0x5f7fffff, 0x5f800000, 0x7f7fffff, 0x7f800000, 0x7f800001, 0x7fc00000};
+  static constexpr uint64_t kDoubles[] = {
+      0, 1, 0xffffffff, 0x100000000, 0x000fffffffffffff, 0x0010000000000000,
+      0x3fdfffffffffffff, 0x3fe0000000000000, 0x3fe0000000000001, 0x3fefffffffffffff,
+      0x3ff0000000000000, 0x3ff7ffffffffffff, 0x3ff8000000000000, 0x4004000000000000,
+      0x41dffffeffffffff, 0x41dfffff00000000, 0x41dfffffffdfffff, 0x41dfffffffe00000,  // 2^31 - 0.5
+      0x41dfffffffffffff, 0x41e0000000000000, 0x41e0000000100000,
+      0x41effffeffffffff, 0x41efffff00000000, 0x41efffffffefffff, 0x41effffffff00000,  // 2^32 - 0.5
+      0x41efffffffffffff, 0x41f0000000000000,
+      0x4320000000000001, 0x432fffffffffffff, 0x4330000000000000, 0x4330000000000001,  // 2^52
+      0x433fffffffffffff, 0x43cfffffffffffff, 0x43d0000000000000, 0x43dfffffffffffff,  // 2^62
+      0x43e0000000000000, 0x43efffffffffffff, 0x43f0000000000000, 0x7fefffffffffffff,
+      0x7ff0000000000000, 0x7ff0000000000001, 0x7ff8000000000000};
+  constexpr uint32_t kSticky = 1u << 27;
+  ThreadState reference{};
+
+  for (const Form& form : kForms) {
+    TranslatedInsn lite(form.insn, /*heavy=*/false);
+    TranslatedInsn heavy(form.insn, /*heavy=*/true);
+    ASSERT_TRUE(lite.success() && heavy.success()) << std::hex << form.insn;
+    const bool to_simd = form.insn & (1u << 30);
+    const uint64_t sign = form.is_double ? 1ULL << 63 : 1ULL << 31;
+    const uint64_t first_normal = form.is_double ? 0x0010000000000000 : 0x00800000;
+
+    auto check = [&](uint64_t magnitude, bool negative, uint32_t fpcr) {
+      const uint64_t bits = magnitude | (negative ? sign : 0);
+      reference.cpu.cached_fpcr = fpcr;
+      reference.cpu.emulated_fpsr = kSticky;
+      const uint64_t expected = FcvtNearest(&reference,
+                                            form.is_double,
+                                            form.wide ? 64 : 32,
+                                            form.is_unsigned,
+                                            /*ties_away=*/true,
+                                            bits);
+      const bool is_inline =
+          magnitude == 0 || (magnitude >= first_normal && magnitude <= form.last &&
+                             !(negative && form.is_unsigned));
+      auto prepare = [&] {
+        state_.cpu.cached_fpcr = fpcr;
+        state_.cpu.emulated_fpsr = kSticky;
+        state_.cpu.x[3] = 17;
+        // Inactive lanes with a signaling NaN must not raise a flag.
+        SetV128(&state_, 1, form.is_double ? bits : bits | 0x7f80000100000000, 0x7ff0000000000001);
+        SetV128(&state_, 3, UINT64_MAX, UINT64_MAX);
+      };
+      for (TranslatedInsn* insn : {&lite, &heavy}) {
+        prepare();
+        const uint32_t host_flags = insn->Run(&state_);
+        if (to_simd) {
+          EXPECT_EQ(VLo64(&state_, 3), expected);
+          EXPECT_EQ(VUpperHi64(&state_, 3), 0u);
+          EXPECT_EQ(state_.cpu.x[3], 17u);
+        } else {
+          EXPECT_EQ(state_.cpu.x[3], expected);
+        }
+        EXPECT_EQ(state_.cpu.emulated_fpsr | host_flags, reference.cpu.emulated_fpsr);
+        // The inline path leaves its flags in MXCSR. The others raise none there.
+        if (is_inline) {
+          EXPECT_EQ(state_.cpu.emulated_fpsr, kSticky);
+        } else {
+          EXPECT_EQ(host_flags, 0u);
+        }
+      }
+      prepare();
+      EXPECT_EQ(heavy.IsInterpreted(&state_), !is_inline);
+    };
+    auto check_all = [&](const auto& magnitudes) {
+      for (uint64_t magnitude : magnitudes) {
+        for (uint32_t mode = 0; mode < 16; ++mode) {
+          SCOPED_TRACE(::testing::Message() << std::hex << form.insn << " of " << magnitude
+                                            << " mode=" << mode);
+          // FPCR.RMode, FZ and the sign.
+          check(magnitude, mode >> 3, ((mode & 3) << 22) | (((mode >> 2) & 1) << 24));
+          if (HasFailure()) return;
+        }
+      }
+    };
+    if (form.is_double) {
+      check_all(kDoubles);
+    } else {
+      check_all(kSingles);
+    }
+    ASSERT_FALSE(HasFailure());
+  }
+}
+
+// Nothing reads the result, but the conversion still raises IXC, and without a call.
+TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtAwayToZeroRegisterRaisesInexact) {
+  struct Case {
+    uint32_t insn;
+    uint64_t input;
+  };
+  static constexpr Case kCases[] = {
+      {0x1e24003f, 0x3fc00000},          // FCVTAS WZR, S1 of 1.5
+      {0x9e65003f, 0x3ff8000000000000},  // FCVTAU XZR, D1 of 1.5
+  };
+  for (const auto& c : kCases) {
+    for (bool is_heavy : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << std::hex << c.insn << " heavy=" << is_heavy);
+      TranslatedInsn insn(c.insn, is_heavy);
+      ASSERT_TRUE(insn.success());
+      SetV128(&state_, 1, c.input, 0);
+      state_.cpu.cached_fpcr = 0;
+      state_.cpu.emulated_fpsr = 0;
+      state_.cpu.sp = 0x1230;
+      EXPECT_EQ(insn.Run(&state_), 16u);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, 0u);
+      EXPECT_EQ(state_.cpu.sp, 0x1230u);
+    }
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtasWFromSTieAway) {
   static const uint32_t code[] = {0x1e240020u};  // fcvtas w0, s1
   SetVf32(&state_, 1, 2.5f);                      // ties away -> 3 (fcvtns would give 2)
@@ -8413,6 +8612,37 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FmaFlushBeforeRounding) {
     for (int reg : {0, 2, 4, 6}) EXPECT_EQ(VUpperHi64(&state_, reg), 0u);
     EXPECT_EQ(fpsr, (1u << 27) | (1u << 3)) << tier;
   }
+}
+
+// RemoveLoopGuestContextAccesses gives up on a loop with a call in any of its blocks, also in
+// a cold one. A block that leaves the region is not part of the loop.
+int CountCallsThatStayInRegion(uint32_t insn) {
+  Arena arena;
+  x86_64::MachineIR ir(&arena);
+  HeavyOptimizerFrontend frontend(&ir, ToGuestAddr(&insn));
+  SemanticsPlayer player(&frontend);
+  Decoder decoder(&player);
+  frontend.StartInsn();
+  frontend.IncrementInsnAddr(decoder.Decode(ToHostAddr<const uint16_t>(ToGuestAddr(&insn))));
+  EXPECT_TRUE(frontend.success());
+  frontend.Finalize(frontend.GetInsnAddr());
+  int calls = 0;
+  for (auto* bb : ir.bb_list()) {
+    if (bb->out_edges().empty()) continue;
+    for (auto* op : bb->insn_list()) calls += op->opcode() == kMachineOpCallImm;
+  }
+  return calls;
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, FpSlowPathsDoNotBlockLoopOptimizer) {
+  auto check = [](std::initializer_list<uint32_t> insns) {
+    for (uint32_t insn : insns) {
+      EXPECT_EQ(CountCallsThatStayInRegion(insn), 0) << std::hex << insn;
+    }
+  };
+  // FCVTAS and FCVTAU from S1 and D1, to W3 and X3, S3 and D3.
+  check({0x1e240023, 0x1e250023, 0x9e240023, 0x9e250023, 0x1e640023, 0x1e650023,
+         0x9e640023, 0x9e650023, 0x5e21c823, 0x7e21c823, 0x5e61c823, 0x7e61c823});
 }
 
 // Multi-instruction FP region: chained FADD/FMUL across S and D, with an FMOV

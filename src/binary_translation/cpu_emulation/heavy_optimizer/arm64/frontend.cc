@@ -5829,8 +5829,8 @@ void HeavyOptimizerFrontend::FpMovImmediate(uint8_t rd, uint8_t imm8, uint8_t ft
 // x86 CVTSI2SS/SD ops (EmitScvtfUcvtf) and FCVTZS/FCVTZU (FP -> int, truncate
 // toward zero) via CVTT{SS,SD}2SI + the ARM saturation/NaN fix-up (EmitFcvtz).
 // The FMOV top-half (V.D[1]) forms are handled here; the rounding FP -> int
-// conversions (FCVTNS/PS/MS) use EmitFcvtz, and FCVTAS/AU use FcvtAway
-// for all three input widths.
+// conversions (FCVTNS/PS/MS) use EmitFcvtz, and FCVTAS/AU use EmitFcvtAway
+// for S and D and call FcvtAway for H.
 // Guest V[] access stays in the XMM domain (GetVRegScalar / SetVRegScalar*),
 // and the GP<->XMM crossing is an explicit register move, not a forwarded
 // guest-context GET. Mirrors lite_translator.h::FpIntConversion (FMOV +
@@ -5883,8 +5883,13 @@ void HeavyOptimizerFrontend::FpIntConversion(const Decoder::FpIntConvArgs& args)
     }
     return;
   }
-  if (args.rmode == 0 && (args.op == 4 || args.op == 5) && args.ftype != 2) {
-    FpRegister src = GetVRegScalar(args.rn, args.ftype == 1);
+  if (args.rmode == 0 && (args.op == 4 || args.op == 5) && args.ftype < 2) {
+    Register result = EmitFcvtAway(args.rn, args.ftype == 1, args.sf, args.op == 5);
+    if (args.rd != 31) SetReg(args.rd, result);
+    return;
+  }
+  if (args.rmode == 0 && (args.op == 4 || args.op == 5) && args.ftype == 3) {
+    FpRegister src = GetVRegScalar(args.rn, /*is_double=*/false);
     Register bits = std::get<0>(Gen<x86_64::MovqRegXReg>(src.machine_reg()));
     auto operands = std::tuple{x86_64::kMachineRegRBP, PackFcvtAwayArgs(args), bits};
     auto [call, result] = builder_.GenCallImm(&FcvtAway, GetFlagsRegister(), operands, "FcvtAway");
@@ -5941,6 +5946,53 @@ void HeavyOptimizerFrontend::FpIntConversion(const Decoder::FpIntConvArgs& args)
   }
   // Everything else (rmode==01 V.D[1] FMOV) bails to lite.
   UndefinedReturningVoid();
+}
+
+// See GetFcvtAwayRange. Zeros convert like the inputs in range, and the interpreter
+// takes the rest: subnormals, NaNs, negative inputs of FCVTAU and all that may saturate.
+// No call here, not even a cold one: that would keep the loop optimizer off the whole loop.
+Register HeavyOptimizerFrontend::EmitFcvtAway(uint8_t rn,
+                                              bool is_double,
+                                              bool wide,
+                                              bool is_unsigned) {
+  const FpRegister src = GetVRegScalar(rn, is_double);
+  Register bits;
+  Register magnitude;
+  if (is_double) {
+    bits = std::get<0>(Gen<x86_64::MovqRegXReg>(src.machine_reg()));
+    magnitude = std::get<0>(GenInPlace<x86_64::ShrqRegImm>(Copy(bits), int8_t{32}));
+  } else {
+    bits = std::get<0>(Gen<x86_64::MovdRegXReg>(src.machine_reg()));
+    magnitude = Copy(bits);
+  }
+  if (!is_unsigned) {
+    magnitude = std::get<0>(GenInPlace<x86_64::AndlRegImm>(magnitude, int32_t{0x7fffffff}));
+  }
+  const FcvtAwayRange range = GetFcvtAwayRange(is_double, wide, is_unsigned);
+  magnitude = std::get<0>(GenInPlace<x86_64::SublRegImm>(magnitude, range.first));
+  Register flags = std::get<0>(Gen<x86_64::CmplRegImm>(magnitude, range.size));
+  EmitCold(x86_64::Assembler::Condition::kAboveEqual, flags, [&] {
+    // Doubling the bits drops the sign.
+    Register nonzero = is_double ? std::get<1>(GenInPlace<x86_64::AddqRegReg>(bits, bits))
+                                 : std::get<1>(GenInPlace<x86_64::AddlRegReg>(bits, bits));
+    EmitInterpretExit(x86_64::Assembler::Condition::kNotZero, nonzero);
+  });
+
+  // The first conversion raises IXC, also if nothing reads the result.
+  MachineReg truncated = AllocTempReg();
+  MachineReg result = AllocTempReg();
+  MachineReg twice = CopySimd(src).machine_reg();
+  if (is_double) {
+    GenRaw<x86_64::Cvttsd2siqRegXReg>(truncated, src.machine_reg())->set_has_side_effects();
+    GenRaw<x86_64::AddsdXRegXReg>(twice, twice);
+    GenRaw<x86_64::Cvttsd2siqRegXReg>(result, twice);
+  } else {
+    GenRaw<x86_64::Cvttss2siqRegXReg>(truncated, src.machine_reg())->set_has_side_effects();
+    GenRaw<x86_64::AddssXRegXReg>(twice, twice);
+    GenRaw<x86_64::Cvttss2siqRegXReg>(result, twice);
+  }
+  return wide ? std::get<0>(GenInPlace<x86_64::SubqRegReg>(result, truncated))
+              : std::get<0>(GenInPlace<x86_64::SublRegReg>(result, truncated));
 }
 
 // Like Lite's EmitFrinta. For r = nearest-even(x), change r only if
@@ -13064,11 +13116,8 @@ void HeavyOptimizerFrontend::AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScala
   if (args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtas ||
       args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtau) {
     const bool wide = args.size == 1;
-    FpRegister src = GetVRegScalar(args.rn, wide);
-    Register bits = std::get<0>(Gen<x86_64::MovqRegXReg>(src.machine_reg()));
-    auto operands = std::tuple{x86_64::kMachineRegRBP, PackSimdFcvtAwayArgs(args), bits};
-    auto [call, result] = builder_.GenCallImm(&FcvtAway, GetFlagsRegister(), operands, "FcvtAway");
-    SetVRegScalarFromGp(args.rd, result[0], wide);
+    const bool is_unsigned = args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtau;
+    SetVRegScalarFromGp(args.rd, EmitFcvtAway(args.rn, wide, wide, is_unsigned), wide);
     return;
   }
   const bool is_fcvtzs =

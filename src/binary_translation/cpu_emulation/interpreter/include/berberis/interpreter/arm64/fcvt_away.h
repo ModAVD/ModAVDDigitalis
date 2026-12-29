@@ -32,6 +32,28 @@ constexpr uint32_t PackSimdFcvtAwayArgs(const Args& args) {
          (args.rn << 4) | (args.rd << 9);
 }
 
+// JITs convert ordinary S and D inputs inline, as trunc(2 * x) - trunc(x) in
+// 64-bit integers. Doubling a normal x is exact in every rounding mode. The
+// truncated double is 2 * trunc(x), plus one away from zero from the midpoint
+// on. Truncating x raises IXC unless x is an integer, as Arm does. The other
+// steps raise no other flag.
+//
+// This needs a normal x with |x| < 2^62, and a rounded value in the range of
+// the destination. Compare the upper word of a D, or an S, as an unsigned
+// number: without its sign for a signed destination, and with it for an
+// unsigned one, where every negative input is out of range.
+struct FcvtAwayRange {
+  int32_t first;  // the smallest normal number
+  int32_t size;
+};
+constexpr FcvtAwayRange GetFcvtAwayRange(bool is_double, bool wide, bool is_unsigned) {
+  const int32_t first = is_double ? 0x00100000 : 0x00800000;
+  const int32_t end = wide          ? (is_double ? 0x43d00000 : 0x5e800000)   // 2^62
+                      : is_unsigned ? (is_double ? 0x41efffff : 0x4f800000)   // 2^32 - 2048, 2^32
+                                    : (is_double ? 0x41dfffff : 0x4f000000);  // 2^31 - 1024, 2^31
+  return {first, end - first};
+}
+
 // Round the magnitude before saturation, independently of FPCR.RMode.
 // FCVTN selects ties to even and FCVTA selects ties away from zero.
 inline uint64_t FcvtNearest(ThreadState* state,

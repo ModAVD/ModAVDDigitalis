@@ -1345,6 +1345,46 @@ TEST_F(Arm64HeavyScalarFpLoopFuzz, VectorConversionsAndLaneMoves) {
   EXPECT_EQ(compared, static_cast<int>(insns.size()) * 300);
 }
 
+// Heavy keeps the guest registers of this loop in host registers and leaves the
+// conversions of special inputs to the interpreter. Let one do so in any iteration.
+TEST_F(Arm64HeavyScalarFpLoopFuzz, ConversionsLeaveTheLoopInAnyIteration) {
+  constexpr uint32_t kIterations = 16;
+  const uint32_t kSpecial[] = {
+      0x00000000, 0x80000000, 0x00000001, 0xbf000000, 0xc0200000, 0x387fc000,
+      0x4f000000, 0x5e800000, 0xff800000, 0x7fc00000, 0x7f800001};
+  Program p;
+  p.Add(0xBC404401);  // ldr s1, [x0], #4
+  p.Add(0x1E240022);  // fcvtas w2, s1
+  p.Add(0x8B020063);  // add x3, x3, x2
+  p.Add(0x9E250024);  // fcvtau x4, s1
+  p.Add(0xCA0400A5);  // eor x5, x5, x4
+  p.Add(0x5E21C824);  // fcvtas s4, s1
+  p.Add(0x6E241C63);  // eor v3.16b, v3.16b, v4.16b
+  if (host_platform::kHasF16C) {
+    p.Add(0x1E23C022);  // fcvt h2, s1
+    p.Add(0x6E221C63);  // eor v3.16b, v3.16b, v2.16b
+  }
+  GenBackEdge(&p, 9, 0);
+  ASSERT_TRUE(Translate(p));
+
+  seed_ = 8;
+  init_.cpu = {};
+  init_.cpu.x[0] = ToGuestAddr(memory_ + 512);
+  init_.cpu.x[9] = kIterations;
+  init_.memory.assign(kPage, 0);
+  for (uint32_t special : kSpecial) {
+    for (uint32_t at = 0; at < kIterations; at++) {
+      for (uint32_t i = 0; i < kIterations; i++) {
+        const uint32_t bits =
+            i == at ? special : RandomFloatBits(Corpus::kArithmetic) & 0x7fffffff;
+        memcpy(&init_.memory[512 + i * 4], &bits, sizeof(bits));
+      }
+      EXPECT_TRUE(RunCase(p, Exit::kEnd, Corpus::kSpecialValues));
+      ASSERT_FALSE(HasFailure()) << std::hex << special << " at " << at;
+    }
+  }
+}
+
 TEST_F(Arm64HeavyScalarFpLoopFuzz, ArithmeticToTheEnd) {
   Fuzz(1, Corpus::kArithmetic, Exit::kEnd, 1200, 600);
 }

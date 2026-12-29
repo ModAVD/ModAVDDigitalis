@@ -580,6 +580,9 @@ class HeavyOptimizerFrontend {
                  uint8_t fbits = 0,
                  bool dest_to_simd = false);
 
+  // FCVTAS/FCVTAU of S or D. Returns the integer, zero-extended from 32 bits if not `wide`.
+  Register EmitFcvtAway(uint8_t rn, bool is_double, bool wide, bool is_unsigned);
+
   //
   // Advanced SIMD (Args-struct forms).
   //
