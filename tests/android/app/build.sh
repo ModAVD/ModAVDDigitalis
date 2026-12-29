@@ -12,6 +12,12 @@ clang="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin
 "$clang" -std=c++17 -shared -fPIC -O2 -static-libstdc++ -Wl,-z,max-page-size=16384 -Wall -Wextra \
   tests/android/app/probe.cc tests/android/app/d12_env.cc tests/android/app/d12_pixels.cc \
   -lEGL -lGLESv2 -landroid -ljnigraphics -o "$work/staging/lib/arm64-v8a/libprobe.so"
+program_compiler="${clang/android27/android35}"
+"$program_compiler" -std=c++17 -O2 -static-libstdc++ -Wl,-z,max-page-size=16384 \
+  tests/android/upstream/d12_program.cc -o "$out/d12-program"
+readelf -h "$out/d12-program" >"$out/d12-program-elf.txt"
+grep -q 'Machine:.*AArch64' "$out/d12-program-elf.txt"
+(cd "$out" && sha256sum d12-program >d12-program.sha256)
 readelf -h "$work/staging/lib/arm64-v8a/libprobe.so" >"$out/app-elf.txt"
 grep -q 'Machine:.*AArch64' "$out/app-elf.txt"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$jar" \

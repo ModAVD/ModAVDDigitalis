@@ -17,8 +17,10 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import d12_oracle
+import d12_program
 from platform_health import PlatformGuard, ProcessIdentityError, restart_adbd
 from upstream import check as upstream_check, resolve as resolve_check
+from upstream import d12_ndk
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "tests/programs"))
 import argv0_fixture
@@ -78,6 +80,7 @@ def main():
     parser.add_argument("--component", type=Path, required=True)
     parser.add_argument("--apk", type=Path)
     parser.add_argument("--program-reference", type=Path)
+    parser.add_argument("--d12-program-artifacts", type=Path)
     parser.add_argument("--upstream-suite", choices=(*upstream_check.ENTRIES, "resolve"))
     parser.add_argument("--upstream-artifacts", type=Path)
     parser.add_argument("--report", type=Path, required=True)
@@ -403,6 +406,11 @@ def main():
                         if row["status"] == "not-reached":
                             row.update(status="error", diagnostic=str(error))
                     save()
+                try:
+                    report["d12_program"] = d12_program.run(args.d12_program_artifacts, adb, stable_program_platform)
+                except (KeyError, ValueError, OSError, sp.SubprocessError) as error:
+                    report["d12_program"] = {"setup": str(error)}
+                save()
             elif args.upstream_suite == "resolve":
                 try:
                     actual = upstream_check.run_resolve(args.upstream_artifacts, out, adb, stable_program_platform)
@@ -428,6 +436,11 @@ def main():
                     for row in results.values():
                         row.update(status="error", diagnostic=str(error))
                     diagnostics("upstream-failed")
+                if args.upstream_suite == "ndk":
+                    try:
+                        report["d12_ndk"] = d12_ndk.run(args.upstream_artifacts, out, adb, stable_program_platform)
+                    except (KeyError, ValueError, OSError, sp.SubprocessError) as error:
+                        report["d12_ndk"] = {"setup": str(error)}
                 save()
             else:
                 # Even if activity launch fails, try every independent instrumentation
@@ -459,6 +472,10 @@ def main():
         save()
     if guard.report["status"] != "passed":
         raise SystemExit(f"Platform environment failed: {guard.report['errors']}")
+    if args.program_reference and not d12_program.ok(report.get("d12_program", {})):
+        raise SystemExit("D12 Android program candidates or file control failed")
+    if args.upstream_suite == "ndk" and not d12_ndk.ok(report.get("d12_ndk", {})):
+        raise SystemExit("D12 NDK candidate/negative receipt missing or incorrect")
     if not args.program_reference and not args.upstream_suite and not d12_oracle.verify(report.get("d12_candidates", {})):
         raise SystemExit("D12 app measurements or exact negative controls failed; see candidate values")
     if args.program_reference:

@@ -18,6 +18,7 @@ final class D12 {
     static native String bitmap(Bitmap bitmap);
     static native String window(Surface surface);
     static native String shared(SharedMemory memory);
+    static native String descriptor(int fd);
     static String run(String name, Instrumentation runner) throws Exception {
         switch (name) {
             case "pixels": return pixels(false);
@@ -44,6 +45,15 @@ final class D12 {
                     runner.runOnMainSync(() -> r[0] = window(a.holder.getSurface()));
                     return r[0];
                 } finally { runner.runOnMainSync(a::finish); }
+            }
+            case "pfd": {
+                android.os.ParcelFileDescriptor[] ends = android.os.ParcelFileDescriptor.createPipe();
+                try (android.os.ParcelFileDescriptor read = ends[0];
+                     android.os.ParcelFileDescriptor.AutoCloseOutputStream out =
+                             new android.os.ParcelFileDescriptor.AutoCloseOutputStream(ends[1])) {
+                    out.write(173); out.flush();
+                    return descriptor(read.getFd());
+                }
             }
             case "shared": {
                 try (SharedMemory m = SharedMemory.create("d12-owned", 4096)) {

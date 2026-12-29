@@ -3,7 +3,7 @@
 BLUE, RED, YELLOW, GREEN, BLACK = "0000ffff", "ff0000ff", "ffff00ff", "00ff00ff", "000000ff"
 PIXELS = [BLUE, RED, YELLOW, BLUE, BLACK, GREEN, BLUE]
 VALUES = {"pixels": ",".join(PIXELS), "asset": "digitalis-d12:asset:073",
-          "bitmap": "12a43cff,7b39d6ff", "window": "73,41", "shared": "4096:39:ad"}
+          "bitmap": "12a43cff,7b39d6ff", "window": "73,41", "shared": "4096:39:ad", "pfd": "pfd:173"}
 def matches(case, value):
     return value == VALUES[case]
 def verify(rows):
