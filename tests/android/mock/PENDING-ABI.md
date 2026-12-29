@@ -135,3 +135,48 @@ registration path as an unsupported result, neither a value pass nor
 a value failure. All 234 JNI named slots are separately selected.
 Candidate registration count 3,909; not yet measured or accepted,
 and none is moved out of the verified pending ledger in the initial run.
+
+
+### Explicit C9 local buffer/input exceptions
+
+The BOUNDED table in c9_procs.py names the public length slots from
+Android17 Vulkan-Headers, with no global scalar clamp. These are fixture
+input constraints, not evidence that every compatible LP64 wrapper
+copies the array. The source generator printCustomTrampolies only needs
+Length()/HostArrayHolder for non-compatible inputs; the original
+vulkan_trampolines.cc contains the conditional count loop for
+vkFreeCommandBuffers. The named input constraints are:
+
+- Element count: vkCmdBeginTransformFeedbackEXT, vkCmdBindShadersEXT,
+  vkCmdBindTransformFeedbackBuffersEXT, vkCmdBindVertexBuffers,
+  vkCmdBindVertexBuffers2, vkCmdBindVertexBuffers2EXT,
+  vkCmdEndTransformFeedbackEXT, vkCmdExecuteCommands,
+  vkCmdSetColorBlendEnableEXT, vkCmdSetColorWriteEnableEXT,
+  vkCmdSetColorWriteMaskEXT, vkCmdSetCoverageModulationTableNV,
+  vkCmdSetDescriptorBufferOffsetsEXT, vkCmdWriteAccelerationStructuresPropertiesKHR,
+  vkCmdWriteAccelerationStructuresPropertiesNV, vkCmdWriteMicromapsPropertiesEXT,
+  vkFreeCommandBuffers, vkFreeDescriptorSets, vkMergePipelineCaches,
+  vkMergeValidationCachesEXT, vkQueueSignalReleaseImageANDROID.
+- Byte length or sample-mask size: vkCmdPushConstants,
+  vkCmdSetSampleMaskEXT, vkCmdUpdateBuffer,
+  vkGetAccelerationStructureHandleNV, vkGetQueryPoolResults,
+  vkGetRayTracingCaptureReplayShaderGroupHandlesKHR,
+  vkGetRayTracingShaderGroupHandlesKHR, vkGetRayTracingShaderGroupHandlesNV,
+  vkWriteAccelerationStructuresPropertiesKHR, vkWriteMicromapsPropertiesEXT.
+  For buffer/stride and group-count relationships, the specific
+  associated fields are also bounded within the owned 256-byte cell.
+- Count pointer: vkEnumeratePhysicalDevices,
+  vkGetDisplayPlaneSupportedDisplaysKHR,
+  vkGetPhysicalDeviceCalibrateableTimeDomainsEXT,
+  vkGetPhysicalDeviceCalibrateableTimeDomainsKHR,
+  vkGetPhysicalDeviceRefreshableObjectTypesKHR,
+  vkGetPhysicalDeviceSurfacePresentModesKHR, vkGetSwapchainImagesKHR.
+- Byte-size pointer: vkGetPipelineCacheData, vkGetShaderBinaryDataEXT,
+  vkGetShaderInfoAMD, vkGetValidationCacheDataEXT.
+- Ordinary non-callback pointer query enum: glGetPointerv,
+  glGetPointervEXT, glGetPointervKHR, because the actual EGL custom
+  wrapper distinguishes pointer queries. No real GPU or callback is used.
+
+The 42 Vulkan names and three EGL names above are the only exceptions;
+the integer-argument uniqueness guard is still applied per invocation.
+No change to the candidate or pending counts.

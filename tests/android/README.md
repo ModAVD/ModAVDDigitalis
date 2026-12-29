@@ -562,3 +562,43 @@ The first candidate run covers 3,909 keys / 7,818 intended vectors, but
 only exact independently verified hosted results can change the ledger
 in a subsequent reviewed registration. Refer to mock/PENDING-ABI.md and
 the named catalogues for all omitted forms.
+
+
+### C9 pre-measurement review: independent argument slots
+
+Ordinary unbounded scalar slots now always use the full-width independent
+value oracle indexed by the exact slot, never a modulo counter. The
+second vector supplies negative signed 8/16/32/64 values, unsigned 8/16/32
+high bits, and nonzero high and low 32-bit halves for 64-bit values.
+Public ordinary Vulkan enum arguments use distinct representable integer
+values in a separate range (not real driver commands). The runtime
+fixture rejects any duplicate expected argument word before invocation.
+There are at most 17 arguments in this catalogue, no actual C++ bool
+argument, so even 8-bit values suffice. GLboolean/EGLBoolean/VkBool32
+and enum returns keep their ordinary two alternatives; all other
+integer returns use the full-width values, including GLushort
+glGetStageIndexNV with the second vector's high bit set.
+
+The only constraints are the explicitly named 42 Vulkan length-bearing
+signatures in c9_procs.py's BOUNDED table and three ordinary
+glGetPointerv aliases. Public registry len/altlen associates these array
+or byte-size slots with the owned data. The actual generated Vulkan
+HostArrayHolder path uses Length() for a non-compatible array; the
+manually handled vkFreeCommandBuffers also has a conditional count
+loop. Preserve legal counts/sizes even when a compatible LP64 array is
+borrowed in place. Each cell has 256 bytes and up to 32 initialized
+typed elements; the associated counts, byte lengths and relevant
+stride/count combinations remain inside that cell. Other scalar slots
+of these names still have the full-width values. The ordinary GL
+pointer-query pnames stay on non-callback pointer queries.
+
+In addition to the prior 13 controls, each of the three dynamic groups
+now has a true same-type integer argument-swap control. The real guest
+frame swaps glColor4i slots 0/3, glUniform4i slots 1/4, and
+vkCmdDrawIndexed slots 2/5 before invoking the actual wrapper. The
+independent expected list and fake receiver's own recording remain
+unchanged. Both vectors must fail exactly at the two swapped positions;
+the parser rejects any other change, equal operands or false success.
+The old JNI Count(2 + index + vector) was audited: it is injective within
+one call; no JNI change is needed. The candidate ledger and all actual
+lookup/host identity, result, raw receipt and CI gates remain unchanged.

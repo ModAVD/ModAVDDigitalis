@@ -80,7 +80,7 @@ def parse(raw, key, spec, returncode):
 def validate_manifest(plan, group, inventory):
     sys.path.insert(0,str(HERE))
     from c9_jni import cases as jni_cases
-    from c9_procs import cases as proc_cases, catalog
+    from c9_procs import cases as proc_cases, catalog, negative_specs
     expected = jni_cases() if group == "jni" else proc_cases(group)
     if plan["cases"] != expected:
         raise ValueError(f"Missing, extra, or changed {group} manifest entries")
@@ -92,10 +92,7 @@ def validate_manifest(plan, group, inventory):
     if group=="jni":
         controls={"negative:JNI_wrong_slot":{"test":"DISABLED_DigitalisC9Jni.negative_wrong_slot","vectors":2}}
     else:
-        suite="DISABLED_DigitalisC9"+group.capitalize()
-        controls={f"negative:{group}_{fault}":{"test":f"{suite}.negative_{fault}","vectors":2,
-                                              "lookup":True,"fault":fault}
-                  for fault in ("Identity","DropArg","ExtraArg","Width")}
+        controls=negative_specs(group)
     if plan.get("negative")!=controls:
         raise ValueError("Missing, extra, or changed actual C9 ordinary negative tests")
     return plan
@@ -105,6 +102,10 @@ def negative_ok(row, spec):
     if row["status"] != "mismatch":
         return False
     fault=spec.get("fault","JNIIdentity")
+    if fault not in {"JNIIdentity","Identity","DropArg","ExtraArg","Width","SwapIntegers"}:
+        return False
+    if len(row["expected"])!=2 or len(row["actual"])!=2:
+        return False
     for expected, actual in zip(row["expected"], row["actual"]):
         if fault == "DropArg":
             if actual[1:] != expected[1:-1] or actual[0] != expected[0]-1: return False
@@ -119,6 +120,15 @@ def negative_ok(row, spec):
                 if len(changes)!=1: return False
                 idx=next(iter(changes))
                 if idx<13 or actual[idx] != (expected[idx]&0xffffffff): return False
+            if fault=="SwapIntegers":
+                slots=spec.get("slots",[])
+                if (len(slots)!=2 or any(type(i) is not int or i<0 for i in slots)
+                        or slots[0]==slots[1]): return False
+                left,right=(13+i for i in slots)
+                if (max(left,right)>=len(expected) or expected[left]==expected[right]
+                        or changes!={left,right}
+                        or actual[left]!=expected[right] or actual[right]!=expected[left]):
+                    return False
     return True
 
 

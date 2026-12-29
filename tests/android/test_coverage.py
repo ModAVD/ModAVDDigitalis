@@ -1170,7 +1170,9 @@ class CoveragePolicy(unittest.TestCase):
     def test_c9_candidate_inventory_and_actual_receipt_policy(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from c9_jni import cases as jni_cases, generated
-        from c9_procs import catalog, cases as proc_cases, GROUPS, group_rows, wide_argument, fnsig
+        from c9_procs import (catalog, cases as proc_cases, GROUPS, group_rows, fnsig,
+                             width_control_candidate, control_rows, negative_specs, register_options,
+                             bounded_rules, boolean_return, BOUNDED)
         from c9_receipts import parse, negative_ok
         jni = jni_cases()
         self.assertEqual(len(jni), 234)
@@ -1188,9 +1190,25 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual([len(g) for g in groups],[1722,1722,231])
         self.assertEqual(len(set().union(*groups)),3675)
         self.assertEqual(set().union(*groups),{k for k,v in rows.items() if v["category"]=="ordinary"})
+        self.assertEqual(len(BOUNDED),45)
+        self.assertEqual(bounded_rules(rows["proc:vulkan:vkFreeCommandBuffers"]),{2:"Count"})
+        self.assertEqual(bounded_rules(rows["proc:vulkan:vkCmdSetSampleMaskEXT"]),{1:"SampleCount"})
+        self.assertEqual(bounded_rules(rows["proc:vulkan:vkGetQueryPoolResults"]),
+                         {3:"SmallCount",4:"Bytes",6:"Stride"})
+        self.assertEqual(bounded_rules(rows["proc:egl:glColor4i"]),{})
+        self.assertEqual(bounded_rules(rows["proc:egl:glGetPointerv"]),{0:"PointerQuery"})
+        self.assertFalse(boolean_return(rows["proc:egl:glGetStageIndexNV"]))
+        self.assertEqual(max(len(r["args"]) for r in rows.values() if r["category"]=="ordinary"),17)
         for group in GROUPS:
-            self.assertTrue(any(wide_argument(row) for row in group_rows(group)))
+            self.assertTrue(any(width_control_candidate(row) for row in group_rows(group)))
             self.assertTrue(all(fnsig(row) for row in group_rows(group)))
+            control=[row for row in control_rows(group) if row[0]=="SwapIntegers"]
+            self.assertEqual(len(control),1)
+            _,row,_,slots=control[0]
+            self.assertEqual(slots[1]-slots[0],3)
+            self.assertEqual(row["args"][slots[0]],row["args"][slots[1]])
+            self.assertEqual(negative_specs(group)[f"negative:{group}_SwapIntegers"]["slots"],list(slots))
+            self.assertTrue(register_options(row,slots).endswith(f",{slots[0]},{slots[1]}"))
         self.assertFalse(any("DebugMessageCallback" in k for k in set().union(*groups)))
         key="proc:egl:glUniform1i"
         spec={"test":"DISABLED_DigitalisC9Egl0.glUniform1i","vectors":2,"lookup":True}
@@ -1213,6 +1231,21 @@ class CoveragePolicy(unittest.TestCase):
         self.assertTrue(negative_ok(parse(log(good,dropped,failed=True),key,spec,1),{"fault":"DropArg"}))
         raised=good+[0x9abc];raised[0]+=1
         self.assertTrue(negative_ok(parse(log(good,raised,failed=True),key,spec,1),{"fault":"ExtraArg"}))
+        # Actual GTest controls swap two same-type guest inputs before
+        # invocation. The parser must recognize only that exact difference.
+        swap_ref=good[:-1]+[0xffffffff9edcba98,0xffffffff9edcba99,0xffffffff9edcba9a,0xffffffff9edcba9b]
+        swap_ref[0]=len(swap_ref)-1
+        swap_bad=swap_ref.copy()
+        swap_bad[13],swap_bad[16]=swap_bad[16],swap_bad[13]
+        swap_spec={"fault":"SwapIntegers","slots":[0,3]}
+        self.assertTrue(negative_ok(parse(log(swap_ref,swap_bad,failed=True),key,spec,1),swap_spec))
+        not_swap=swap_bad.copy();not_swap[14]^=1
+        self.assertFalse(negative_ok(parse(log(swap_ref,not_swap,failed=True),key,spec,1),swap_spec))
+        self.assertFalse(negative_ok(parse(log(swap_ref,swap_bad,failed=True),key,spec,1),
+                                     {"fault":"SwapIntegers","slots":[0,2]}))
+        same=swap_ref.copy();same[16]=same[13]
+        self.assertFalse(negative_ok({"status":"mismatch","expected":[same,same],"actual":[same,same]},swap_spec))
+        with self.assertRaises(ValueError): parse(log(swap_ref,swap_bad),key,spec,0)
         raw=log(good,good)
         with self.assertRaises(ValueError): parse(raw.split("\n",1)[1],key,spec,0)
         with self.assertRaises(ValueError): parse(raw+raw.splitlines()[0]+"\n",key,spec,0)
