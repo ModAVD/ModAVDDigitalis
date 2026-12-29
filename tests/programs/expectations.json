@@ -220,6 +220,9 @@
   "heavy_groups": ["lseek","fstat","fcntl","close"],
   "ordered_sb_additional_rounds": {"litmus-sb-dmb-warmed":16384,"litmus-sb-ldar-stlr-warmed":16384},
   "records": [
+    {"group":"d13-own-identity","syscall":"fchown","case":804,"thread":0,"round":0,"label":"d13-own-identity/fchown/804/t0/r0","description":"own-fd-owner-and-group","expected":0,"covers":["syscall/fchown/own-fd-owner-and-group"],"nr":55},
+    {"group":"d13-own-identity","syscall":"fchown","case":805,"thread":0,"round":0,"label":"d13-own-identity/fchown/805/t0/r0","description":"own-fd-owner-and-group","expected":{"host_value":"d13-egid"},"covers":["syscall/fchown/own-fd-owner-and-group"],"nr":55},
+    {"group":"d13-timer-status","syscall":"setitimer","case":801,"thread":0,"round":0,"label":"d13-timer-status/setitimer/801/t0/r0","description":"disarm-real-readback","expected":1,"covers":["syscall/setitimer/disarm-real-readback"],"nr":103},
     {"group":"d13-timer-status","syscall":"getrandom","case":802,"thread":0,"round":0,"label":"d13-timer-status/getrandom/802/t0/r0","description":"normal-byte-count-and-boundaries","expected":1,"covers":["syscall/getrandom/normal-byte-count-and-boundaries"],"nr":278},
     {"group":"d13-local-sockets","syscall":"epoll_pwait","case":850,"thread":0,"round":0,"label":"d13-local-sockets/epoll_pwait/850/t0/r0","description":"EPOLLPRI","expected":1,"covers":["syscall/epoll_pwait/EPOLLPRI"],"nr":22},
     {"group":"d13-local-sockets","syscall":"epoll_pwait","case":851,"thread":0,"round":0,"label":"d13-local-sockets/epoll_pwait/851/t0/r0","description":"EPOLLPRI","expected":2,"covers":["syscall/epoll_pwait/EPOLLPRI"],"nr":22},
@@ -365,7 +368,7 @@
     {"group":"d13-own-identity","syscall":"fchown","case":800,"thread":0,"round":0,"label":"d13-own-identity/fchown/800/t0/r0","description":"own-fd-owner-and-group","expected":0,"covers":["syscall/fchown/own-fd-owner-and-group"],"nr":55},
     {"group":"d13-own-identity","syscall":"fchown","case":801,"thread":0,"round":0,"label":"d13-own-identity/fchown/801/t0/r0","description":"own-fd-owner-and-group","expected":0,"covers":["syscall/fchown/own-fd-owner-and-group"],"nr":55},
     {"group":"d13-own-identity","syscall":"fchown","case":802,"thread":0,"round":0,"label":"d13-own-identity/fchown/802/t0/r0","description":"own-fd-owner-and-group","expected":{"host_value":"d13-euid"},"covers":["syscall/fchown/own-fd-owner-and-group"],"nr":55},
-    {"group":"d13-own-identity","syscall":"fchown","case":803,"thread":0,"round":0,"label":"d13-own-identity/fchown/803/t0/r0","description":"own-fd-owner-and-group","expected":{"host_value":"d13-egid"},"covers":["syscall/fchown/own-fd-owner-and-group"],"nr":55},
+    {"group":"d13-own-identity","syscall":"fchown","case":803,"thread":0,"round":0,"label":"d13-own-identity/fchown/803/t0/r0","description":"own-fd-owner-and-group","expected":{"host_value":"d13-owner-target-gid"},"covers":["syscall/fchown/own-fd-owner-and-group"],"nr":55},
     {"group":"d13-own-identity","syscall":"fchownat","case":800,"thread":0,"round":0,"label":"d13-own-identity/fchownat/800/t0/r0","description":"own-relative-file","expected":0,"covers":["syscall/fchownat/own-relative-file"],"nr":54},
     {"group":"d13-own-identity","syscall":"fchownat","case":801,"thread":0,"round":0,"label":"d13-own-identity/fchownat/801/t0/r0","description":"own-relative-file","expected":0,"covers":["syscall/fchownat/own-relative-file"],"nr":54},
     {"group":"d13-own-identity","syscall":"fchownat","case":802,"thread":0,"round":0,"label":"d13-own-identity/fchownat/802/t0/r0","description":"own-relative-file","expected":{"host_value":"d13-euid"},"covers":["syscall/fchownat/own-relative-file"],"nr":54},

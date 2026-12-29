@@ -102,13 +102,25 @@ static void d13_own_identity(void) {
     REC(getpgid, 800, SYS(getpgid,0,0,0,0,0,0));
     REC(getsid, 800, SYS(getsid,0,0,0,0,0,0));
     struct stat s={0};
+    uint64_t alternate_gid=UINT64_MAX;
+    long group_fd=SYS(openat,AT_FDCWD,"d13-owner-gid",O_RDONLY|O_CLOEXEC,0,0,0);
+    if(group_fd<0 || SYS(read,group_fd,&alternate_gid,sizeof(alternate_gid),0,0,0)
+                      !=(long)sizeof(alternate_gid) || alternate_gid>UINT32_MAX)finish(173);
+    close_fd(group_fd);
     long fd=open_file();
-    REC(fchown, 800, SYS(fchown,fd,euid,egid,0,0,0));
+    s.st_gid=UINT32_MAX;
+    REC(fchown, 804, SYS(fstat,fd,&s,0,0,0,0));
+    REC(fchown, 805, s.st_gid);
+    REC(fchown, 800, SYS(fchown,fd,euid,alternate_gid,0,0,0));
+    s.st_uid=UINT32_MAX;s.st_gid=UINT32_MAX;
     REC(fchown, 801, SYS(fstat,fd,&s,0,0,0,0));
     REC(fchown, 802, s.st_uid);
     REC(fchown, 803, s.st_gid);
     close_fd(fd);
+    /* Restore the fixture's starting group. Without a distinct supplementary
+       group these are same-group calls, never proof of a group transition. */
     REC(fchownat, 800, SYS(fchownat,AT_FDCWD,"fixture",euid,egid,0,0));
+    s.st_uid=UINT32_MAX;s.st_gid=UINT32_MAX;
     REC(fchownat, 801, SYS(newfstatat,AT_FDCWD,"fixture",&s,0,0,0));
     REC(fchownat, 802, s.st_uid);
     REC(fchownat, 803, s.st_gid);

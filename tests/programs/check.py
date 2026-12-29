@@ -568,8 +568,21 @@ def prepare(work, group, mode):
     oracle["sets"] = {"allowed-cpus": sorted(os.sched_getaffinity(0))}
     oracle["values"]["uid"] = os.getuid()
     if group == "d13-own-identity":
+        # A regular fixture owned by this unprivileged invocation only.
+        # Start from the effective group, not a possibly setgid directory.
+        gid = os.getegid()
+        alternate = next((g for g in sorted(os.getgroups()) if g != gid), gid)
+        os.chown(file, -1, gid)
+        oracle["stat"]["fixture"] = stat_oracle(file)
+        if oracle["stat"]["fixture"]["gid"] != gid:
+            raise ValueError("D13 owner fixture has the wrong starting group")
+        (work / "d13-owner-gid").write_bytes(struct.pack("<Q", alternate))
         oracle["values"].update({"d13-uid": os.getuid(), "d13-euid": os.geteuid(),
-                                 "d13-gid": os.getgid(), "d13-egid": os.getegid()})
+                                 "d13-gid": os.getgid(), "d13-egid": gid,
+                                 "d13-owner-target-gid": alternate})
+        oracle["d13-ownership-fixture"] = ("alternate-group-and-restore" if alternate != gid
+                                            else "same-group-return-only")
+        print(f"{mode} {group}: ownership scope={oracle['d13-ownership-fixture']}", flush=True)
     if group == "d13-owned-limits":
         oracle["d13-tai"] = True
     if group in ("d13-wait-epoll", "d13-wait-suspend"):

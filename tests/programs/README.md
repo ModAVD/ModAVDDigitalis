@@ -996,6 +996,13 @@ union must equal the supported syscall parents, declared subitems and
 program features. `not-yet-tested.txt` lists pending entries, and
 `pending-forms.tsv` states the exact forms still outstanding for the retained
 umbrella rows. `out-of-scope.tsv` documents inapplicable entries, not passes.
+The ownership fixture starts at the invocation's effective group. With a
+distinct supplementary group, the fd call changes the ordinary owned
+file to that group and the pathname call restores the original group;
+both read back the actual metadata against the host-selected IDs. If no
+distinct supplementary group exists, the recorded oracle explicitly
+reports a same-group return/readback check, not a measured group change.
+
 Specialized filter, path-protection, and executable-path flag variants
 remain individually pending; the ordinary `openat2` content read does not
 claim coverage of those forms. The checker rejects overlapping or omitted

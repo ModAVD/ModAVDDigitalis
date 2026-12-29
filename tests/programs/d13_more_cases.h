@@ -39,6 +39,7 @@ static void d13_owned_fds(void) {
 static void d13_timer_status(void) {
     struct {long interval_s,interval_us,value_s,value_us;} it={0,0,0,0}, old={-1,-1,-1,-1};
     REC(setitimer, 800, SYS(setitimer,0,&it,&old,0,0,0));
+    REC(setitimer, 801, old.interval_s==0 && old.interval_us==0 && old.value_s==0 && old.value_us==0);
     d13_poison_output(&old,sizeof(old));
     REC(getitimer, 800, SYS(getitimer,0,&old,0,0,0,0));
     REC(getitimer, 801, old.interval_s==0 && old.interval_us==0 && old.value_s==0 && old.value_us==0);
