@@ -25,6 +25,23 @@ def runs(numbers):
     return ",".join(str(a) if a == b else f"{a}-{b}" for a,b in answer)
 
 
+def read_transition(path,category,mode):
+    result={}
+    if path.is_file():
+        for record in path.read_text().splitlines():
+            if not record or record.startswith(("#","category\t")): continue
+            cat,m,key,intervals,count,old_digest,new_digest=record.split("\t")
+            if (cat,m)!=(category,mode): continue
+            added=set()
+            for part in intervals.split(","):
+                first,_,last=part.partition("-")
+                added.update(range(int(first),int(last or first)+1))
+            if key in result or len(added)!=int(count):
+                raise ValueError(f"{key}: ambiguous input transition")
+            result[key]=(added,old_digest,new_digest)
+    return result
+
+
 class Registry:
     def __init__(self,category,mode,known_dir):
         if not re.fullmatch(r"[a-z0-9-]+",category) or not re.fullmatch(r"[a-z0-9-]+",mode):
@@ -34,20 +51,12 @@ class Registry:
         self.dicts={k:{} for k in ("diffs","indices","patterns")}
         self.rows={}
         self.old={}
-        self.transition={}
         transition=known_dir/("transition-vector-default.tsv" if category.startswith("vector-") else "transition-41.tsv")
-        if transition.is_file():
-            for record in transition.read_text().splitlines():
-                if not record or record.startswith(("#","category\t")): continue
-                cat,m,key,intervals,count,old_digest,new_digest=record.split("\t")
-                if (cat,m)!=(category,mode): continue
-                added=set()
-                for part in intervals.split(","):
-                    first,_,last=part.partition("-")
-                    added.update(range(int(first),int(last or first)+1))
-                if key in self.transition or len(added)!=int(count):
-                    raise ValueError(f"{key}: ambiguous input transition")
-                self.transition[key]=(added,old_digest,new_digest)
+        self.transition=read_transition(transition,category,mode)
+        # Separate historical additions: the same scalar key can have both
+        # the #41 sweep and later narrowing append. Vector defaults retain
+        # their own #59 transition. Each keeps its exact prior fingerprint.
+        self.narrow_transition=read_transition(known_dir/"transition-fp-narrowing.tsv",category,mode)
         path=known_dir/self.basename
         if path.is_file():
             spec=json.loads(path.read_text())
@@ -105,12 +114,13 @@ class Registry:
         previous=self.old.get(key)
         return {d[0] for _,diffs,_ in previous[1] for d in diffs} if previous else set()
 
-    def confirm_transition(self,key,wrong,boundary):
+    def confirm_transition(self,key,wrong,boundary,transition=None):
         """For the reviewed update, independently recompute the old input digest.
         This audit is additive and never accepts a wrong value or opens a future allowance.
         """
-        if key not in self.transition: return
-        added,old_digest,new_digest=self.transition[key]
+        recorded=self.transition if transition is None else transition
+        if key not in recorded: return
+        added,old_digest,new_digest=recorded[key]
         active=self.rows.get(key)
         if not active or active[0]!=new_digest: return  # ordinary exact matcher handles drift
         if {s["case"] for s in wrong if s["case"]>=boundary}!=added:

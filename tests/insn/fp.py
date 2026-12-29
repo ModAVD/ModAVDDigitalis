@@ -359,10 +359,40 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
         if form.category==CONVERT and r.width==64 and not r.integral:
             for value in (0x47f0000000000000,0xc7f0000000000000):
                 exact(value,0)  # +/-2^128: FCVT S,D overflows in round-to-nearest
+    # Append non-exact *narrowing* inputs after all formerly fixed cases
+    # (including the #41 additions). Widening has no rounding error.
+    # Preserve the #41 transition boundary independently of this new one.
+    if form.name == "one-source" and form.category == CONVERT:
+        opcode = n >> 15 & 63
+        dest_width = {4:32, 5:64, 7:16}.get(opcode)
+        if dest_width is not None and roles[0].width > dest_width:
+            entry["narrow_fixed_start"] = len(cases)
+            source_width = roles[0].width
+            magnitude = {
+                (64,32): 0x3ff0000000000001, # 1 + 2^-52
+                (64,16): 0x3ff0000020000000, # exactly 1 + 2^-23
+                (32,16): 0x3f800001,         # exactly 1 + 2^-23
+            }[source_width,dest_width]
+            for rounding in range(4):
+                for sign in (0, 1 << (source_width-1)):
+                    exact(magnitude | sign, rounding)
     rng=random.Random((seed<<32)^n)
     for _ in range(tail_inputs(seed,weekly)):
         add(rng.randrange(32),rng.randrange(16),rng.getrandbits(32)&all_sticky,(),rng)
     return cases
+
+
+def source_operands(entry, blob, layout):
+    """Report each real source lane's input bits, including aliased operands."""
+    form = form_for(int(entry["word"], 16))
+    operands = []
+    for r in dict.fromkeys(form.roles):
+        name = r.bank + str(r.reg)
+        off = layout[name] + r.lane * (r.width // 8)
+        value = int.from_bytes(blob[off:off+r.width//8], "little")
+        operands.append({"register": name, "lane": r.lane, "bits": r.width,
+                         "value": f"0x{value:0{r.width//4}x}"})
+    return operands
 
 
 def severity_lanes(entry):

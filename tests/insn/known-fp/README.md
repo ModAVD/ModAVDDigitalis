@@ -1,5 +1,57 @@
 # Known scalar FP discrepancies
 
+### Follow-up sampling and receipt format
+
+The FCVT narrowing tests for binary64 to binary32, binary64 to binary16,
+and binary32 to binary16 append both signs of values just above unit
+magnitude (not exactly representable in the narrower type) under all four
+FPCR rounding modes, after the historical fixed inputs and before the
+seed-dependent tail. The fixed registry still requires every case's
+exact normalized input fingerprint, tier, expected bytes, and observed
+bytes, not just its error feature.
+
+CI's `insn-coverage` artifact includes `severity-default-fz.jsonl` with
+the actual source operand bits and FPCR for each genuine value error at
+default and FZ-only settings. The Markdown preview places the default
+index ahead of the FZ index; the full artifact is never truncated.
+The `results/fp-known-reference-sources.tsv` ranges identify every
+registered case by variant and mode, its independent reference source,
+and whether the full fixed registry matched in that run. Native+QEMU and
+QEMU-only references are distinguished, and an unavailable or different
+reference is not a value pass.
+
+### Narrowing comparison (#61)
+
+[Run 52381770028](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52381770028)
+at `1b8627b2` measured 55 narrowing variants with eight new fixed
+inputs each in all three modes (1,320 comparisons). Native ARM and
+QEMU agreed for every added case. The three conversion candidate
+registries preserve all 167,391 previously recorded wrong inputs,
+including their tier and expected/actual bytes. All 2,518 unchanged
+variant/mode rows keep their exact input fingerprints.
+
+| Mode | New comparisons | New wrong numerical values | NaN representation only | Flags only |
+|---|---:|---:|---:|---:|
+| Interpreter | 440 | 40 | 0 | 120 |
+| Lite or interpreter | 440 | 40 | 0 | 0 |
+| Two-gear | 440 | 40 | 0 | 0 |
+
+All 240 new wrong observations are on the newly appended inputs in
+[60 variant/mode rows](transition-fp-narrowing.tsv). For 19 S-to-H
+variants and one D-to-H variant, positive round-toward-positive and
+negative round-toward-negative inputs return a result one half-precision
+ULP toward zero from the reference: expected `0x3c01` or `0xbc01`,
+actual `0x3c00` or `0xbc00`. In the interpreter those 40 numerical
+differences also miss the inexact flag (IXC), and the other 120 wrong
+observations miss IXC alone. All 840 new D-to-S comparisons match.
+
+The transition table records each added case set and the old and new
+fingerprints independently from the #41 historical sweep. The CI
+comparison reconstructs the old fingerprint from the current real
+case IDs and input bytes, while the registry still checks the complete
+new tier/byte fingerprint. No change to a previously recorded value
+is granted by the transition. These observations are not new passes.
+
 ### Scalar FADDP in two-gear mode (#30)
 
 [The reference run](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52272830968) and [the first run with the scalar FADDP fix](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52289793169) used the same 697 fixed inputs for each of 72 scalar FADDP encodings. All 50,184 inputs ran in the heavy tier. The probe files and input manifest were identical. Native ARM and QEMU agreed on every reference result in both runs.
