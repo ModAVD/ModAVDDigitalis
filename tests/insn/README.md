@@ -411,9 +411,12 @@ SP、状态字段和 V 寄存器分别按名字），只记录不同具体数值
 
 The guest declares FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, LSE and CPUID. An
 encoding of any other extension must raise SIGILL. For 380 memory encodings it does
-not. ADDG and SUBG are translated although MTE is not declared. For the others the
-decoder does not look at the bits that tell the extension apart, and runs the word as an
-older instruction: `LDAPUR B8,[X3,#-48]`, for example, runs as `LDR S8` (literal).
+not. The 45 ADDG and SUBG words are translated although MTE is not declared. The
+architecture also requires bits [15:14] of ADDG and SUBG to be zero. In these 45 words
+they are not, and the decoder ignores that, so the words must raise SIGILL even if the
+translator declares MTE one day. For the others the decoder does not look at the bits
+that tell the extension apart, and runs the word as an older instruction:
+`LDAPUR B8,[X3,#-48]`, for example, runs as `LDR S8` (literal).
 `memory-known-outcomes.tsv` lists them, and `known_outcomes.py` has the rules:
 
 | Extension | Encodings | What happens | References |
