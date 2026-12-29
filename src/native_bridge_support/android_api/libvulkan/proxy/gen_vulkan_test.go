@@ -104,3 +104,22 @@ func TestUnknownOptionalStructures(t *testing.T) {
 		t.Error("Only known structures may be passed on if layout may differ")
 	}
 }
+
+func TestOutputStructuresAreUsedInPlace(t *testing.T) {
+	// Like VkExternalComputeQueueDataParamsNV and VkCheckpointDataNV: one member for the callee and one pointer from it.
+	output_type := testStruct("VkOutput", "",
+		vulkan_xml.ExtendedField("input", cpp_types.UInt32TType, nil, nil),
+		vulkan_xml.ExtendedField("pMarker", cpp_types.PointerType(cpp_types.VoidType), nil, nil))
+	conversion := map[string]*NeededConvertor{
+		"VkOutput": &NeededConvertor{need_base_convertor: true, need_array_convertor: true}}
+	var out bytes.Buffer
+	if err := printGuestStructPointerConversionsType(&out, "VkOutput", output_type, cpp_types.X86_64, cpp_types.Arm64, conversion); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(out.String(), "return ToHostAddr<VkOutput>(ToGuestAddr(new_value));") != 2 {
+		t.Error("Output structure and array of output structures must be used in place")
+	}
+	if strings.Contains(out.String(), "origin_") {
+		t.Error("Nothing should be copied back into the output structure")
+	}
+}
