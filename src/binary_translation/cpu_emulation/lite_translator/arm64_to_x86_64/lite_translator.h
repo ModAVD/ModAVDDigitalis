@@ -688,6 +688,20 @@ class LiteTranslator {
     StoreVReg(rd, lo);
   }
 
+  // D-form operations must ignore the upper two dwords when setting sticky QC.
+  void SetFpsrQcFromDwordMask(SimdRegister lanes, bool q, bool mask_is_exact = false) {
+    Register mask = AllocTempReg();
+    if (!success()) return;
+    const int32_t active = q ? 0b1111 : 0b0011;
+    as_.Movmskps(mask, lanes);
+    if (mask_is_exact) as_.Xorl(mask, active);
+    as_.Testl(mask, active);
+    auto* exact = as_.MakeLabel();
+    as_.Jcc(Assembler::Condition::kZero, *exact);
+    SetFpsrQc();
+    as_.Bind(exact);
+  }
+
   // The same if one of the qwords is negative.
   void SetFpsrQcIfNegative(SimdRegister qwords) {
     Register mask = AllocTempReg();
@@ -755,6 +769,42 @@ class LiteTranslator {
         as_.Movdqa(xn, t);
       }
     }
+  }
+
+  // For packed byte/halfword arithmetic, compare the saturating result to
+  // its wrapping counterpart. Any changed bit in an active dword means QC.
+  void SaturatingAddSub8Or16(const Decoder::AdvSimdThreeSameArgs& args,
+                            bool is_add,
+                            bool is_signed) {
+    SimdRegister xn = AllocTempSimdReg();
+    SimdRegister xm = AllocTempSimdReg();
+    SimdRegister wrap = AllocTempSimdReg();
+    if (!success()) return;
+    LoadVReg(xn, args.rn);
+    LoadVReg(xm, args.rm);
+    as_.Movdqa(wrap, xn);
+    if (args.size == 0b00) {
+      if (is_add) {
+        as_.Paddb(wrap, xm);
+        if (is_signed) as_.Paddsb(xn, xm); else as_.Paddusb(xn, xm);
+      } else {
+        as_.Psubb(wrap, xm);
+        if (is_signed) as_.Psubsb(xn, xm); else as_.Psubusb(xn, xm);
+      }
+    } else {
+      if (is_add) {
+        as_.Paddw(wrap, xm);
+        if (is_signed) as_.Paddsw(xn, xm); else as_.Paddusw(xn, xm);
+      } else {
+        as_.Psubw(wrap, xm);
+        if (is_signed) as_.Psubsw(xn, xm); else as_.Psubusw(xn, xm);
+      }
+    }
+    as_.Pcmpeqd(wrap, xn);
+    SetFpsrQcFromDwordMask(wrap, args.q, /*mask_is_exact=*/true);
+    if (!success()) return;
+    if (!args.q) MaskLow64(xn);
+    StoreVReg(args.rd, xn);
   }
 
   // SQADD/UQADD/SQSUB/UQSUB .2D.
