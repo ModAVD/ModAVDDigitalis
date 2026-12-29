@@ -1,0 +1,86 @@
+# Inventory key<TAB>reason; out of scope is not a pass.
+syscall/acct	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/add_key	Kernel keyring management; excluded from application profile.
+syscall/adjtimex	Changes the host clock or system time; not exercised by application CI.
+syscall/bpf	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
+syscall/capget	Credential, capability, or host identity administration; not part of this application test profile.
+syscall/capset	Credential, capability, or host identity administration; not part of this application test profile.
+syscall/chroot	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/clock_adjtime	Changes the host clock or system time; not exercised by application CI.
+syscall/clock_settime	Changes the host clock or system time; not exercised by application CI.
+syscall/clone/CLONE_NEWCGROUP	Namespace creation is intentionally outside ordinary unprivileged application CI.
+syscall/clone/CLONE_NEWIPC	Namespace creation is intentionally outside ordinary unprivileged application CI.
+syscall/clone/CLONE_NEWNET	Namespace creation is intentionally outside ordinary unprivileged application CI.
+syscall/clone/CLONE_NEWNS	Namespace creation is intentionally outside ordinary unprivileged application CI.
+syscall/clone/CLONE_NEWPID	Namespace creation is intentionally outside ordinary unprivileged application CI.
+syscall/clone/CLONE_NEWUSER	Namespace creation is intentionally outside ordinary unprivileged application CI.
+syscall/clone/CLONE_NEWUTS	Namespace creation is intentionally outside ordinary unprivileged application CI.
+syscall/clone/glibc-pthread-create-error	This is a glibc wrapper behavior, not a Linux raw syscall result.
+syscall/delete_module	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
+syscall/fcntl/F_GETLK-musl-failure-no-output-writeback	musl-specific behavior; this guest fixture uses the Linux/AArch64 syscall ABI directly.
+syscall/fcntl/F_GETLK-musl-null-input	musl-specific behavior; this guest fixture uses the Linux/AArch64 syscall ABI directly.
+syscall/fcntl/F_GETLK-musl-success-output-conversion	musl-specific behavior; this guest fixture uses the Linux/AArch64 syscall ABI directly.
+syscall/fcntl/F_SETLK-musl-input-conversion	musl-specific behavior; this guest fixture uses the Linux/AArch64 syscall ABI directly.
+syscall/fcntl/F_SETLKW-musl-input-conversion	musl-specific behavior; this guest fixture uses the Linux/AArch64 syscall ABI directly.
+syscall/fcntl/legacy-F_GETLK64-number12	Legacy 32-bit lock command; not part of LP64 application ABI.
+syscall/fcntl/legacy-F_SETLK64-number13	Legacy 32-bit lock command; not part of LP64 application ABI.
+syscall/fcntl/legacy-F_SETLKW64-number14	Legacy 32-bit lock command; not part of LP64 application ABI.
+syscall/finit_module	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
+syscall/fsconfig	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/fsmount	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/fsopen	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/fspick	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/init_module	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
+syscall/io_cancel	Legacy Linux AIO subsystem; outside the Android application test inventory.
+syscall/io_destroy	Legacy Linux AIO subsystem; outside the Android application test inventory.
+syscall/io_getevents	Legacy Linux AIO subsystem; outside the Android application test inventory.
+syscall/io_pgetevents	Legacy Linux AIO subsystem; outside the Android application test inventory.
+syscall/io_setup	Legacy Linux AIO subsystem; outside the Android application test inventory.
+syscall/io_submit	Legacy Linux AIO subsystem; outside the Android application test inventory.
+syscall/io_uring_enter	Linux io_uring subsystem; not an ordinary supported Android app-CI fixture.
+syscall/io_uring_register	Linux io_uring subsystem; not an ordinary supported Android app-CI fixture.
+syscall/io_uring_setup	Linux io_uring subsystem; not an ordinary supported Android app-CI fixture.
+syscall/ioprio_get	Legacy, kernel-internal or application-profile-excluded interface (not a claim that every invocation requires privilege).
+syscall/ioprio_set	Legacy, kernel-internal or application-profile-excluded interface (not a claim that every invocation requires privilege).
+syscall/kcmp	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
+syscall/keyctl	Kernel keyring management; excluded from application profile.
+syscall/lookup_dcookie	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
+syscall/madvise/HWPOISON-or-privileged-advice	Privileged system administration advice is not an application fixture.
+syscall/memfd_secret	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
+syscall/mount	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/mount_setattr	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/move_mount	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/nfsservctl	Legacy, kernel-internal or application-profile-excluded interface (not a claim that every invocation requires privilege).
+syscall/open_tree	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/perf_event_open	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
+syscall/pivot_root	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/process_mrelease	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
+syscall/quotactl	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/quotactl_fd	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/reboot	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/remap_file_pages	Legacy, kernel-internal or application-profile-excluded interface (not a claim that every invocation requires privilege).
+syscall/request_key	Kernel keyring management; excluded from application profile.
+syscall/restart_syscall	Legacy, kernel-internal or application-profile-excluded interface (not a claim that every invocation requires privilege).
+syscall/rt_sigaction/host-restorer-null	Host signal-restorer internals are not a portable guest application contract.
+syscall/rt_sigaction/host-restorer-stripped	Host signal-restorer internals are not a portable guest application contract.
+syscall/sched_setattr	Legacy, kernel-internal or application-profile-excluded interface (not a claim that every invocation requires privilege).
+syscall/setdomainname	Credential, capability, or host identity administration; not part of this application test profile.
+syscall/setfsgid	Credential, capability, or host identity administration; not part of this application test profile.
+syscall/setfsuid	Credential, capability, or host identity administration; not part of this application test profile.
+syscall/setgid	Credential, capability, or host identity administration; not part of this application test profile.
+syscall/setgroups	Credential, capability, or host identity administration; not part of this application test profile.
+syscall/sethostname	Credential, capability, or host identity administration; not part of this application test profile.
+syscall/setns	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/setregid	Credential, capability, or host identity administration; not part of this application test profile.
+syscall/setresgid	Credential, capability, or host identity administration; not part of this application test profile.
+syscall/setresuid	Credential, capability, or host identity administration; not part of this application test profile.
+syscall/setreuid	Credential, capability, or host identity administration; not part of this application test profile.
+syscall/settimeofday	Changes the host clock or system time; not exercised by application CI.
+syscall/setuid	Credential, capability, or host identity administration; not part of this application test profile.
+syscall/swapoff	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/swapon	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/syslog	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
+syscall/umount2	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/unshare	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.
+syscall/userfaultfd	Kernel instrumentation, special service or system administration; no ordinary application CI fixture.
+syscall/vhangup	Machine, namespace, filesystem or other system administration; not exercised by unprivileged application CI.

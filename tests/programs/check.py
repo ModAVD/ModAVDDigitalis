@@ -30,6 +30,17 @@ SMC_TIERS = {"native": None, "interpret-only": None,
              "lite-translate-or-interpret": "lite", "two-gear": "heavy"}
 
 
+def d13_module(name="d13_negative"):
+    from importlib.util import module_from_spec, spec_from_file_location
+    info = spec_from_file_location(name, HERE / (name + ".py"))
+    mod = module_from_spec(info)
+    info.loader.exec_module(mod)
+    return mod
+
+
+
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -506,6 +517,7 @@ def b8_prepare(group, oracle):
 def b8_clock_bound(oracle, side):
     values = oracle["values"]
     for clock in oracle.get("b8-clock-ids", []):
+
         ns = time.clock_gettime_ns(clock)
         values[f"b8-clock-{clock}-{side}-ns"] = ns
         values[f"b8-clock-{clock}-{side}-sec"] = ns // 10**9
@@ -555,6 +567,16 @@ def prepare(work, group, mode):
     oracle["values"]["parent-pid"] = os.getpid()
     oracle["sets"] = {"allowed-cpus": sorted(os.sched_getaffinity(0))}
     oracle["values"]["uid"] = os.getuid()
+    if group == "d13-own-identity":
+        oracle["values"].update({"d13-uid": os.getuid(), "d13-euid": os.geteuid(),
+                                 "d13-gid": os.getgid(), "d13-egid": os.getegid()})
+    if group == "d13-owned-limits":
+        oracle["d13-tai"] = True
+    if group in ("d13-wait-epoll", "d13-wait-suspend"):
+        oracle["d13-wait"] = group
+    if group in ("d13-mapped-data", "d13-private-data-pages", "d13-owned-maps",
+                 "d13-page-shapes", "d13-plain-path-and-pipe"):
+        (work / "host-pagesize").write_bytes(struct.pack("<Q", os.sysconf("SC_PAGESIZE")))
     if group == "allowed-cpu":
         candidates = [cpu for cpu in oracle["sets"]["allowed-cpus"] if cpu != 0]
         if not candidates:
@@ -1077,6 +1099,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
                or smc_tier is not None)
     profile_started = time.time_ns()
     b8_clock_bound(oracle, "before")
+    if oracle.get("d13-tai"):
+        oracle["values"]["d13-tai-before"] = time.clock_gettime_ns(11) // 10**9
     env = dict(os.environ, BERBERIS_PROFILING="1") if profile else None
     pinned = oracle["values"].get("pinned-cpu")
     original_affinity = os.sched_getaffinity(0) if pinned is not None else None
@@ -1094,6 +1118,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
                              "monotonic-before-sec": before // 10**9,
                              "realtime-before-ns": profile_started})
     try:
+        if oracle.get("d13-wait"):
+            d13_module("d13_wait").deliver(proc, cwd, oracle)
         if oracle.get("host-pid-fixture"):
             temporary = cwd / "host-pid.tmp"
             temporary.write_bytes(struct.pack("<q", proc.pid))
@@ -1134,6 +1160,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
                                  "monotonic-after-sec": after // 10**9,
                                  "realtime-after-ns": time.time_ns()})
         b8_clock_bound(oracle, "after")
+        if oracle.get("d13-tai"):
+            oracle["values"]["d13-tai-after"] = time.clock_gettime_ns(11) // 10**9
 
 def heavy_run(cmd, cwd, out, err, site, timeout):
     env = dict(os.environ, BERBERIS_PROFILING="1")
@@ -1399,6 +1427,11 @@ def run_groups(args):
             finally:
                 if lock is not None: os.close(lock)
         index[group] = entry
+        if args.mode == "native" and group.startswith("d13-"):
+            try:
+                entry["d13_negative"] = d13_module().run_control(args, group, cmd, prepare, ordinary_run)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                entry["d13_negative"] = {"error": str(exc)}
         print(f"{args.mode} {group}: exit={entry['returncode']} error={entry['execution_error']} "
               f"heavy={entry['heavy']}; argument={argument}; {shlex.join(cmd)}", flush=True)
         write_json(args.output / "index.json", index)
@@ -1673,6 +1706,9 @@ def compare(args):
         nrc, arc = ne.get("returncode"), ae.get("returncode")
         if args.mutate_exit == name: arc = (exit_value(g) + 1) & 255
         nerrors, aerrors = list(n["errors"]), list(a["errors"])
+        if name.startswith("d13-"):
+            nerrors.extend(d13_module().inspect(args.native, name, ne, g, records,
+                                                 transcript, resolve_expected, matches))
         if name in QUEUE_GROUPS:
             for case, entry, diagnostics in ((n, ne, nerrors), (a, ae, aerrors)):
                 diagnostics.extend(queue_history_errors(
@@ -2363,6 +2399,20 @@ def summarize(args):
     items = {name: [] for names in catalog.values() for name in names}
     items.update({name: [] for name in feature_names})
     exits = {name: [] for name in items}
+
+    # Separate actual already-emitted receipts for these parent calls. Never
+    # infer coverage by syscall number alone, nor modify baseline observations.
+    aliases = {
+        "syscall/rt_sigpending/blocked-standard-bit-and-clear": (("signal-mask-owned-extended", 136, 330, 0, 0), ("signal-mask-owned-extended", 136, 331, 0, 0), ("signal-mask-owned-extended", 136, 332, 0, 0), ("signal-mask-owned-extended", 136, 333, 0, 0)),
+        "syscall/rt_sigpending/queued-realtime-bit-and-clear": (("signal-realtime-owned", 136, 380, 0, 0), ("signal-realtime-owned", 136, 381, 0, 0), ("signal-realtime-owned", 136, 382, 0, 0), ("signal-realtime-owned", 136, 383, 0, 0)),
+        "syscall/wait4/owned-child-return-and-status": (("process-fork-owned", 260, 300, 0, 0), ("process-fork-owned", 260, 301, 0, 0)),
+        "syscall/clone3/own-thread-created-parent-tid": (("smc-worker-rewrite-clone3", 435, 530, 0, 0), ("smc-worker-rewrite-clone3", 435, 531, 0, 0)),
+    }
+    for item, keys in aliases.items():
+        if item not in items or not all(key in records for key in keys):
+            failures.append(f"Missing original rows for former unsplit parent: {item}")
+        else:
+            items[item].extend(keys)
     for key, row in records.items():
         for item in row["covers"]:
             if item in items: items[item].append(key)
@@ -2483,6 +2533,15 @@ def summarize(args):
     unseen_parents = {f"syscall/{name}" for name in supported - catalog.keys()}
     remaining = (set(items) | unseen_parents | feature_names) - measured
     pending = read_names(args.pending)
+    from importlib.util import module_from_spec, spec_from_file_location
+    inv_module = spec_from_file_location("d13_inventory", HERE / "d13_inventory.py")
+    d13_inventory = module_from_spec(inv_module)
+    inv_module.loader.exec_module(d13_inventory)
+    excluded, accounting_errors = d13_inventory.reconciled(
+        HERE / "out-of-scope.tsv", HERE / "pending-forms.tsv",
+        set(items) | unseen_parents | feature_names, measured, pending)
+    failures.extend(accounting_errors)
+    remaining -= set(excluded)
     reused = retired & (set(items) | pending)
     if reused:
         failures.append(f"Retired subitem names must not be used again: {sorted(reused)}")
@@ -2530,7 +2589,7 @@ def summarize(args):
     lines += ["", f"Fully measured syscall parents: **{len(complete)} / {len(supported)}**; "
               f"fully correct syscall parents **{len(complete_correct)} / {len(supported)}**; "
               f"measured subitems **{len(measured)}**, correct in all modes **{len(correct)}**, "
-              f"pending or failed **{len(remaining)}**.",
+              f"pending or failed **{len(remaining)}**, excluded (not measured) **{len(excluded)}**.",
               "Representatives with required heavy SVC evidence: " + ", ".join(sorted(heavy_groups)) + ".",
               ""]
     for mode in MODES:

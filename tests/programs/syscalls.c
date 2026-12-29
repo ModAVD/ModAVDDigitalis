@@ -248,6 +248,7 @@ static void b7_worker(unsigned index);
 #include "b6_signal_cases.h"
 #include "b7_cases.h"
 #include "b8_cases.h"
+#include "d13_cases.h"
 #include "smc_cases.h"
 
 static void named_case(const char *arg) {
@@ -259,6 +260,7 @@ static void named_case(const char *arg) {
     b6_signal_named_case(arg);
     b7_named_case(arg);
     b8_named_case(arg);
+    d13_named_case(arg);
     smc_named_case(arg);
     if (same_string(arg, "identity-main")) {
         REC(getpid, 1, SYS(getpid, 0, 0, 0, 0, 0, 0));
