@@ -17,6 +17,16 @@ The general rules (which language to write in, what goes in a PR description, ca
 
 Edit the corresponding project under `src/`. Keep its upstream license notices. For a new upstream revision, apply the old-to-new diff to that tree, resolve conflicts and update its pin ([instructions](README.en.md#changing-the-source-or-updating-upstream)). CI generates the binary hashes; do not commit them. For a source-only reorganization, `built-SHA256SUMS` must be the same in the runs before and after it. When a built file is added or removed, update `component-files.txt`.
 
+## Fixing errors and improving performance
+
+- Known translation errors and their progress are in ModAVD/ModAVD#1018. When you fix one, delete its entries from the known-error lists under `tests/` in the same PR, based on measured results. Do not change expected values or loosen a comparison.
+- **The known-error lists may only get shorter.** An optimization or a fix that adds an entry to any of them cannot be merged. The one exception is a new test that finds an error which was already there: record it exactly as measured and add it to ModAVD/ModAVD#1018.
+- Performance work continues once all four of these hold. An area that meets them first can go ahead first:
+  1. The full test suite is green on main.
+  2. With default settings (FPCR=0), no instruction that the guest HWCAP announces gives a wrong number in `lite-translate-or-interpret` or `two-gear`, and startup, signals and common system calls have no known error that would break an app.
+  3. There are tests for what optimizations break most easily: memory ordering, apps that rewrite their own code, signals arriving at any moment, and JNI.
+  4. There is a performance baseline: the workloads in `bench/` plus the cold start time of a real game. Every performance PR includes a comparison with it.
+- These do not block performance work and can be fixed along the way: instructions that are not announced (FP16, FCMA, BF16, SME and others), differences only in FPSR / NZCV or in how a NaN is represented, errors in non-default rounding modes, and Android interfaces that are not tested yet.
 ## Test it yourself before you hand it in
 
 - This needs no build: `python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v`. It checks pin validation, clean source replacement and bundle hashes. On Windows use `python` instead of `python3`. If you changed `bench/workloads/android.py`, also run `python3 -B -I bench/workloads/test_android.py`.
