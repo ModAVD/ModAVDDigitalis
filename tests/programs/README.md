@@ -118,9 +118,9 @@ F_GETFL bit is masked in the probe. For lock conflict checks the runner owns
 a real external byte-range lock and records its PID. Pipe sizing uses
 independent local fcntl results on each runner. The transcript keeps actual
 field values rather than comparing absolute identities between machines.
-The epoll unused slots are initialized byte-by-byte to distinct values
-and both raw 64-bit halves of each 16-byte slot are compared. A homogeneous
-sentinel would conceal an in-place packed-to-aligned copy between unused slots.
+With zero, one or two ready events, the epoll probe checks both 64-bit halves
+of every unused slot in a four-event array. Each byte starts with a distinct
+value so an in-place copy between unused slots is visible.
 
 Representative lseek (direct), fstat (structure), fcntl (flags), and close
 (error) groups warm the same SVC site later used for measurement. In two-gear
@@ -176,8 +176,10 @@ by the Linux host runner.
 The specification now declares each case independently in `expectations.json`:
 a stable arbitrary name, guest argument, category, coverage children, and the
 expected termination `{"code": n}` or `{"signal": n}`. Every declared child has
-one or more exact observed records or a covered case exit. The old 37 selectors
-and 184 observations retain their labels and 57 exact known-failure records.
+one or more exact observed records or a covered case exit. The original 37
+selectors and 184 observations retain their labels. With one or two events
+ready, all ten observations of unused `epoll_pwait` slots must now match
+native ARM in each mode.
 A record's identity is now (case name, syscall number, observation number,
 thread, round). The raw guest wire format is little-endian `<IIqII>` (24 bytes).
 Each record is a separate write, preserving earlier values if a later record,

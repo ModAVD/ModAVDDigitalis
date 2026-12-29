@@ -323,13 +323,13 @@ the required behavior. These exact words remain in the outstanding table.
 
 The `mem-pair`, `mem-lse`, and `mem-order` shards also run
 `memory-aux.py` in separate Linux processes. Active complete results are in
-`memory-scenarios.tsv`: SIGSEGV signal/code/address at a private guard page
-and the supplementary value histories described below. Each successful
-scenario is checked against deliberately corrupted measured data.
-The full matched/cleared/different-address exclusive sequence, the original
-two four-thread LSE histories requiring pthread joins, the full ordering/join
-case and tagged anonymous memory are explicitly pending from this batch
-(`memory-scenarios-pending.tsv`), with the original fixture and predicates intact.
+`memory-scenarios.tsv`. Guard-page probes check the signal, code, fault address
+and preceding byte for ordinary accesses, `LDARB`/`STLRB` and `LDAPURB`/`STLURB`.
+Separate probes check matched, cleared and different-address exclusive stores
+and the supplementary value histories below. Each successful scenario must
+reject a deliberately corrupted result. The two four-thread LSE histories requiring pthread joins,
+the full ordering/join case and tagged anonymous memory remain pending in
+`memory-aux-pending.tsv` with their original fixtures and predicates.
 A missing MTE HWCAP is explicitly unavailable, **not** a successful tagged
 memory run. The ordinary MTE instruction probes on a normal mapping cover a
 different condition. The same static Linux executable is used everywhere.
@@ -402,8 +402,10 @@ https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52261336787 .
 The 306 earlier A3-only single-reference known entries are removed from the
 active registry; their literal inputs and outputs remain in the previous
 commit 25b922ba0d27b501e5cf9fb6c5dcc266e38c49e3 and the run receipts.
-The remaining 12,042 exact known numerical observations had both native and
-QEMU agreeing; they are not passing numerical results.
+Native ARM and QEMU agreed on all 12,042 numerical discrepancies recorded
+in that run. The `CLREX` and integer `LDAPUR*`/`STLUR*` fixes removed 7,722 and
+1,026 observations respectively. The 3,294 remaining observations cover
+authenticated loads and the memory-order shard.
 
 On Linux, use the reference and host-runner artifacts described above.
 For example, from a native `mem-lse` artifact and its unpacked QEMU/host
