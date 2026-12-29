@@ -61,6 +61,10 @@ CI_EXPORT void digitalis_ci_builder_override(uint32_t a, uint64_t b) {
 CI_EXPORT void digitalis_ci_builder_singleton(uint32_t a, uint64_t b) {
   Record(8, a, b);
 }
+CI_EXPORT uint32_t digitalis_ci_builder_result32(uint32_t a, uint64_t b) {
+  Record(12, a, b);
+  return a ? 0x80000013u : 0x12345678u;
+}
 // digitalis_ci_builder_missing deliberately has no definition. Its ordinary
 // missing-symbol route is observed without invoking the nonreturning stub.
 #undef CI_EXPORT

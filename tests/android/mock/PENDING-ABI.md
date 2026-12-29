@@ -73,3 +73,13 @@ vector. The real chain source has typed local fake allocator targets and both
 actual primary/override rows. Complete hosted receipts are required before
 any coverage credit; the other handwritten, JNI, general callback and
 aggregate paths remain pending.
+
+## Batch 8 normal Vulkan route (CI value gate required)
+
+The previous normal graphics group is measured by #69. Batch 8 registers
+the remaining normal scalar Vulkan void direct signatures and ordinary
+32-bit result direct signatures as separately measured paths, plus
+`glDrawTexsOES` (signed 16-bit arguments). Only the actual registered normal
+typed binding and actual Builder selection are the oracles for the
+fixture. Dynamic proc-address and specialized arrays, other custom
+callbacks, and the pointee's full structure contents remain pending.

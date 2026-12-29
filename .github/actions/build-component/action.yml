@@ -4,13 +4,25 @@ inputs:
   host-runner:
     description: Include the Linux ARM64 guest runner in this build for downstream CI checks
     default: 'false'
+  android-mocks-only:
+    description: Compile only the separate Android forwarding host test fixture, never shipping artifacts
+    default: 'false'
 runs:
   using: composite
   steps:
     - name: Read the pins
       id: pins
       shell: bash
-      run: python3 -I -B scripts/component.py env >> "$GITHUB_OUTPUT"
+      env:
+        HOST_RUNNER: ${{ inputs.host-runner }}
+        MOCK_ONLY: ${{ inputs.android-mocks-only }}
+      run: |
+        set -euo pipefail
+        if [[ "$HOST_RUNNER" == true && "$MOCK_ONLY" == true ]]; then
+          echo "The distribution and Android-only host builds must be separate" >&2
+          exit 1
+        fi
+        python3 -I -B scripts/component.py env >> "$GITHUB_OUTPUT"
     - name: Fetch the pinned packaging tools
       shell: bash
       env:
@@ -48,11 +60,11 @@ runs:
         set -euo pipefail
         python3 -I -B scripts/component.py apply "$DIGITALIS_WORK/aosp"
     - name: Generate the Android scalar forwarding host mocks in the test-only tree
-      if: inputs.host-runner == 'true'
+      if: inputs.android-mocks-only == 'true'
       shell: bash
       run: python3 -I -B tests/android/mock/forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-forward-manifest.json"
     - name: Generate the Android custom forwarding host mocks in the test-only tree
-      if: inputs.host-runner == 'true'
+      if: inputs.android-mocks-only == 'true'
       shell: bash
       run: python3 -I -B tests/android/mock/custom_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-custom-manifest.json"
     - name: Add the Linux test-runner target to the same Soong invocation
@@ -86,10 +98,20 @@ runs:
         echo "DIGITALIS_INSN_TIER_FILE=$RUNNER_TEMP/insn-inventory/tiers.txt" >> "$GITHUB_ENV"
         echo "DIGITALIS_INSN_DECODE_FILE=$RUNNER_TEMP/insn-inventory/decode.txt" >> "$GITHUB_ENV"
     - name: Build
+      if: inputs.android-mocks-only != 'true'
       shell: bash
       run: |
         "$RUNNER_TEMP/packaging/scripts/build.sh" "$DIGITALIS_WORK/aosp" "$DIGITALIS_WORK/framework-libs"
+    - name: Build only the Android forwarding host test
+      if: inputs.android-mocks-only == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        tools="$RUNNER_TEMP/packaging/scripts"
+        python3 -I -B tests/android/mock/host_only_build.py "$tools/build.sh" "$tools/build-android-mocks.sh"
+        bash "$tools/build-android-mocks.sh" "$DIGITALIS_WORK/aosp" "$DIGITALIS_WORK/framework-libs"
     - name: Run the host tests
+      if: inputs.android-mocks-only != 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -115,13 +137,14 @@ runs:
         fi
         exit "$status"
     - name: Keep full host test reports even if a test failed
-      if: always()
+      if: always() && inputs.android-mocks-only != 'true'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: host-test-reports-${{ github.job }}
         path: ${{ env.DIGITALIS_WORK }}/reports/
         if-no-files-found: warn
     - name: Bundle
+      if: inputs.android-mocks-only != 'true'
       shell: bash
       env:
         ANDROID_BRANCH: ${{ steps.pins.outputs.android }}
@@ -144,12 +167,14 @@ runs:
     # A change to a pin or a patch also changes the hashes. Take the new list from this
     # artifact and commit it as SHA256SUMS; the next run must then reproduce it.
     - name: Keep the built hash list
+      if: inputs.android-mocks-only != 'true'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: built-SHA256SUMS
         path: ${{ runner.temp }}/built/SHA256SUMS
         if-no-files-found: error
     - name: Pack
+      if: inputs.android-mocks-only != 'true'
       id: pack
       shell: bash
       run: |
@@ -158,12 +183,13 @@ runs:
     # So that it can be tried on a device before the new hashes are committed. It is the component of
     # the next run if its SHA256SUMS is the list that gets committed.
     - name: Keep a build that differs from the pinned hashes for testing
-      if: steps.pack.outputs.pinned == 'false'
+      if: inputs.android-mocks-only != 'true' && steps.pack.outputs.pinned == 'false'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: modavd-digitalis-unpinned
         path: ${{ runner.temp }}/component/
         if-no-files-found: error
     - name: Compare with the pinned hashes
+      if: inputs.android-mocks-only != 'true'
       shell: bash
       run: python3 -I -B scripts/component.py compare "$DIGITALIS_WORK/dist/digitalis-prebuilts"

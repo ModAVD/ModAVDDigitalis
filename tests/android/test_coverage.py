@@ -260,6 +260,64 @@ class CoveragePolicy(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_case(raw.replace(v1, v1[:-4]), direct[one])
 
+    def test_vulkan_direct_candidates_include_unique_normal_signatures(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import (SIMPLE, direct_rows, direct_return32_rows, vulkan_metadata_source,
+                                source_for_direct, source_for_return32, parse_case)
+        stock = {}
+        def add(lib, name, args, result="void"):
+            key = f"forward:{lib}:{name}"
+            stock[key] = {"entry": key, "test": f"{lib}_{name}", "args": args,
+                          "result": result,
+                          "expression": f"GetTrampolineFunc<auto({', '.join(args)}) -> {result}>()"}
+        add("libvulkan", "Unique", ["int32_t", "void*"])
+        add("libEGL", "Unique", ["int32_t", "void*"])
+        add("libvulkan", "UnsignedResult", ["uint32_t", "void*"], "uint32_t")
+        add("libvulkan", "SignedResult", ["int64_t"], "int32_t")
+        add("libEGL", "OtherResult", ["int64_t"], "int32_t")
+        add("libvulkan", "Narrow", ["int16_t"])
+        add("libvulkan", "Floating", ["float"])
+        add("libvulkan", "TooMany", ["uint32_t"]*9)
+        add("libvulkan", "EmptyResult", [], "uint32_t")
+        add("libvulkan", "WideResult", ["uint32_t"], "uint64_t")
+        self.assertIn("int16_t", SIMPLE)
+        voids = direct_rows(stock)
+        result32 = direct_return32_rows(stock)
+        unique = "mock:direct:libvulkan:Unique"
+        unsigned = "mock:direct-return32:libvulkan:UnsignedResult"
+        signed = "mock:direct-return32:libvulkan:SignedResult"
+        self.assertEqual(set(voids), {unique})
+        self.assertTrue(voids[unique]["vulkan_singleton"])
+        self.assertNotIn("peer_expression", voids[unique])
+        self.assertEqual(set(result32), {unsigned, signed})
+        src = source_for_direct(voids[unique])
+        self.assertIn("GenDirectVoidTrampolineAdaptor", src)
+        self.assertIn("kNumGuestRegs", src)
+        self.assertIn("original_sp == state.cpu.sp", src)
+        self.assertNotIn("const auto peer", src)
+        src = source_for_return32(result32[unsigned])
+        self.assertIn("GenDirectReturn32TrampolineAdaptor", src)
+        self.assertIn("0xddaabbcc80000013ULL", src)
+        self.assertIn("0x80000013ULL", src)
+        self.assertIn("state.cpu.x[0]", src)
+        self.assertIn("r = 1; r < kNumGuestRegs", src)
+        rows = [r for r in stock.values() if r["entry"].startswith("forward:libvulkan:")]
+        meta = vulkan_metadata_source(rows)
+        self.assertEqual(meta.count("static_assert("), 2*len(rows))
+        self.assertIn('.direct.enabled() == true, "forward:libvulkan:Unique void ABI"', meta)
+        self.assertIn('.direct_return32.enabled() == true, "forward:libvulkan:SignedResult return32 ABI"', meta)
+        self.assertIn('.direct_return32.enabled() == false, "forward:libvulkan:WideResult return32 ABI"', meta)
+        first = "2,2,1,1,1,1,12345678,0,0,"
+        second = "2,2,1,1,1,1,80000013,12,123,"
+        wrong = second.replace("80000013", "ddaabbcc80000013")
+        raw = f"C_FORWARD\t{unsigned}\t0\t{first}\t{first}\nC_FORWARD\t{unsigned}\t1\t{second}\t{wrong}\n"
+        expected, actual = parse_case(raw, result32[unsigned])
+        self.assertNotEqual(expected, actual)
+        self.assertEqual(expected[-1][6], 0x80000013)
+        self.assertEqual(actual[-1][6], 0xddaabbcc80000013)
+        with self.assertRaises(ValueError):
+            parse_case(raw.replace(first, first[:-2]), result32[unsigned])
+
     def test_direct_test_source_changes_only_arm64_dependency(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from forwarding import add_direct_test_source
@@ -289,6 +347,49 @@ class CoveragePolicy(unittest.TestCase):
                          sorted(r["entry"] for r in direct))
         with self.assertRaises(ValueError):
             fixture_chunks(rows, limit=0)
+
+    def test_android_host_build_split_keeps_shipping_and_checks_both_source_trees(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from host_only_build import TARGET_BLOCK, HOST_ONLY, EXPECTED_INVOCATIONS, host_only_source
+        pinned_shape = "preamble\n" + TARGET_BLOCK + "\n" + "\n".join(EXPECTED_INVOCATIONS) + "\nrest\n"
+        self.assertEqual(host_only_source(pinned_shape), pinned_shape.replace(TARGET_BLOCK, HOST_ONLY))
+        self.assertIn("build_targets=()", HOST_ONLY)
+        self.assertIn("berberis_arm64_host_tests", HOST_ONLY)
+        self.assertNotIn("berberis_native_bridge_load_error_tests", HOST_ONLY)
+        self.assertNotIn("package_bundle.py", HOST_ONLY)
+        for changed in (pinned_shape.replace(TARGET_BLOCK, "changed"),
+                        pinned_shape.replace(EXPECTED_INVOCATIONS[1], "changed"),
+                        pinned_shape + TARGET_BLOCK):
+            with self.assertRaises(ValueError):
+                host_only_source(changed)
+
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/ci.yml").read_text()
+        action = (root / ".github/actions/build-component/action.yml").read_text()
+        component = workflow.split("\n  component:\n", 1)[1].split("\n  insn-reference:", 1)[0]
+        self.assertIn("host-runner: 'true'", component)
+        self.assertIn("modavd-digitalis", component)
+        self.assertIn("android-upstream-sources", component)
+        self.assertNotIn("android-forward-fixture", component)
+        build = workflow.split("\n  android-forwarding-build:\n", 1)[1].split("\n  android-forwarding:", 1)[0]
+        self.assertIn("needs: [scripts, insn-protocol, approve-full]", build)
+        self.assertIn("if: needs.scripts.outputs.build == 'true'", build)
+        self.assertIn("android-mocks-only: 'true'", build)
+        self.assertIn("android-forward-fixture", build)
+        self.assertIn(".digitalis-sources.json", build)
+        self.assertNotIn("modavd-digitalis", build)
+        forward = workflow.split("\n  android-forwarding:\n", 1)[1].split("\n  android-summary:", 1)[0]
+        self.assertIn("needs: [component, android-forwarding-build]", forward)
+        self.assertIn("cmp artifacts/component-sources.json artifacts/sources.json", forward)
+        self.assertIn("sha256sum --quiet -c SHA256SUMS", forward)
+        self.assertIn("if: always() && steps.verified.outcome == 'success'", forward)
+        for step in ("Build", "Run the host tests", "Bundle", "Keep the built hash list",
+                     "Pack", "Compare with the pinned hashes"):
+            section = action.split(f"    - name: {step}\n", 1)[1].split("\n    - name:", 1)[0]
+            self.assertIn("if: inputs.android-mocks-only != 'true'", section)
+        self.assertIn("scripts/component.py compare", action)
+        self.assertIn("host_only_build.py", action)
+        self.assertIn('.["android-forwarding-build"].result == "success"', workflow)
 
     def test_graphics_source_shares_only_exact_library_signatures_and_keeps_each_key(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
@@ -366,7 +467,7 @@ class CoveragePolicy(unittest.TestCase):
             self.assertEqual(changed.count('"libdigitalis_ci_builder_targets",'), 1)
             self.assertEqual(changed.count("-Wl,--wrap=dlopen"), 1)
         constructors = builder_rows()
-        self.assertEqual(len(constructors), 12)
+        self.assertEqual(len(constructors), 16)
         key = "mock:builder:shared_a"
         row = constructors[key]
         correct = "1,1,1,0,0,0,0,0,0,1,"
@@ -379,8 +480,11 @@ class CoveragePolicy(unittest.TestCase):
             parse_case(raw.replace(correct, correct[:-2]), row)
 
         self.assertIn("mock:builder:float_peer", constructors)
-        for key in ("mock:builder:nonvoid_a", "mock:builder:nonvoid_b"):
-            self.assertEqual(constructors[key]["result"], "uint64_t")
+        for key in ("mock:builder:vulkan_void", "mock:builder:other_void"):
+            self.assertEqual(constructors[key]["result"], "void")
+        for key in ("mock:builder:nonvoid_a", "mock:builder:nonvoid_b",
+                    "mock:builder:vulkan_return32", "mock:builder:other_return32"):
+            self.assertEqual(constructors[key]["result"], "uint32_t" if key.endswith("return32") else "uint64_t")
             words = correct + "1234abcd00000000,"
             raw = f"C_FORWARD\t{key}\t0\t{words}\t{words}\nC_FORWARD\t{key}\t1\t{words}\t{words}\n"
             expected, actual = parse_case(raw, constructors[key])
@@ -456,9 +560,9 @@ class CoveragePolicy(unittest.TestCase):
                 "upstream-case:ndk:Cpp.Exception", "jni:int", "bridge:zygote-pr-hash",
                 "boot:android17-x86_64", "program:arm64-numeric", "var:libc:environ",
                 "mock:direct:libc:freeaddrinfo", "forward:libandroid:ANativeActivity_finish",
-                "mock:builder:shared_a"}
+                "mock:builder:shared_a", "mock:direct-return32:libvulkan:vkMapMemory"}
         counts = measured_counts(done)
-        self.assertEqual(counts, {"resolver-only": 1, "mock-abi": 1, "direct-adaptor": 1, "custom-activity": 1, "builder-route": 1, "upstream": 2,
+        self.assertEqual(counts, {"resolver-only": 1, "mock-abi": 1, "direct-adaptor": 1, "direct-return32": 1, "custom-activity": 1, "builder-route": 1, "upstream": 2,
                                   "app-scenarios": 2, "boot-program": 2, "other": 1})
         self.assertEqual(sum(counts.values()), len(done))
 

@@ -272,10 +272,10 @@ The integrated plan combines the library group and the separate nine custom keys
 
 ## Remaining ordinary graphics forwarding tables (stacked batch 7)
 
-This draft contains all changes from the exact combined #68 head 079b157d.
-#65 is merged (83f1537d); the branch now merges that main without losing
-#68. Per the updated decision, #68 is included here rather than merged
-separately. Its already-running hosted CI is retained for diagnosis.
+This integrated batch was merged as #69 at ec0ac2df after the exact hosted
+run [52415612309](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52415612309)
+passed, including all-checks. It includes the earlier #65 and #68 groups;
+the earlier #68 standalone run remains only diagnostic evidence.
 
 | Library | Ordinary scalar/pointer | Same-signature generated direct |
 |---|---:|---:|
@@ -301,15 +301,14 @@ identical signatures share the same ordinary typed fake-target/test body.
 The noinline body uses exactly the previous two-vector argument/return,
 register/stack placement and direct-adaptor oracle; there is still a
 distinct named GTest invocation and distinct expected/actual raw pair per
-symbol in its own host process. The expected count of generated normal
-graphics TUs is 35 and direct TUs 22; the source dry inventory has 614
-ordinary typed/library signature groups and 171 direct groups (some cross
-a chunk boundary, so about 644 and 191 compiled helper bodies). This is
-much smaller than emitting 3,611 independent full bodies and preserves
-the existing bounded legacy sources, real Builder cases and custom mocks.
-With the observed 25-minute parent component and roughly 835 additional heavy bodies, estimate 32–39 minutes (not measured). Actual full hosted CI will report generated helper counts, component build
-duration and per-name values; if a job exceeds 40 minutes, partition its
-build as prescribed rather than silently dropping keys.
+symbol in its own host process. The actual #69 run reported 2,204 named ordinary graphics cases with 636
+shared bodies, and 1,407 named direct cases with 190 shared bodies, in a
+total of 56 guest ABI and 26 direct-adaptor test translation units.
+Component wall-time was 33m13s, including its 12m30s main Soong invocation.
+All 5,029/5,029 scalar forwarding/mock and 9/9 independent custom entries
+passed. The summary measured 7,267 of 17,633 keys, with 10,366 pending.
+These are measured results for that exact head, not an estimate for
+future additions.
 
 Registry transition from the exact stacked parents: 2,204 known pending
 ordinary keys moved to the selected plan, 1,407 separately named direct
@@ -330,6 +329,56 @@ semantics are still unmeasured.
 
 ### Review correction after #65 (new cases require fresh CI)
 
-The actual #65 run [52402730012](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52402730012) completed successfully, including all-checks, component 25m02s, and 1,415/1,415 scalar forwarding/mock values. The #65 first group is measured; the changes below are deliberately not counted until their own exact hosted receipts.
+The actual #65 run [52402730012](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52402730012) completed successfully, including all-checks, component 25m02s, and 1,415/1,415 scalar forwarding/mock values. The #65 first group is measured; the changes below were measured separately by the successful exact #69 run above.
 
 The original single float signature could not distinguish a disabled direct binding from the lack of a typed peer. A second same-signature float target now shares its exact marshaller; two matching non-void targets likewise share their typed marshaller. Each must select the real ordinary Builder branch despite the available same-signature peer. The pair with an actual uint64_t return also compares the final guest x0 value to an independent constant derived from the two input vectors. This adds three named Builder cases (12 total; the existing nine unchanged in scope). Receipt shape is 10 words for the existing/float cases, 11 for the two non-void returns. The new signed-int64 vectors contain meaningful high words and have the opposite low-32 sign, so a truncated sign-extended value cannot agree. The seven actual callback wrappers now poison only their declared 32-bit integer input slots' upper words, never pointer or long fields. No product behavior or gate is loosened.
+
+## Batch 8: normal Vulkan direct routes and isolated host compile
+
+The exact #69 run is the last measured baseline. Batch 8 separates the
+Android forwarding-specific generated host fixture from the distribution
+component job. Both hosted jobs fetch the same pinned source and apply the
+same product changes. The test job derives a private host-only sibling of
+the pinned packaging build entry point, checking the exact target block and
+build invocations before selecting the existing ARM64 host test target. The
+distribution job no longer generates Android test-only sources and keeps its
+original shipping bundle, host tests, Linux runner, and unchanged
+`SHA256SUMS` comparison. The Android forwarding runner compares the two
+source-pin receipts and verifies the host fixture archive's hashes before
+executing either independent fixture. The new compile job is a required
+dependency of both forwarding and all-checks. Actual shipping hash equality
+and the two wall times still require the new full CI; source separation is
+not itself a measurement.
+
+The previous 61 named Vulkan void direct cases were only the shared
+same-signature subset. The normal Vulkan registration table's typed
+integer/pointer bindings and library-specific Builder selection yield 83
+void direct candidates (22 previously omitted singleton signatures) and
+37 ordinary 32-bit result candidates, independently derived from source.
+The latter have a separate actual direct-return adaptor and a separate
+`direct-return32` reporting category. The compile-time typed metadata
+comparison covers every normal Vulkan scalar row, including excluded
+signatures. The old ordinary C++ mock coverage is retained; this does not
+credit it as the actual normal Vulkan direct route.
+
+Each candidate has its own process and two independent expected/actual
+vectors, recording argument width metadata, every argument, exact host
+call count, unchanged guest general registers (other than the applicable
+result register), stack pointer and return PC. The return32 cases compare
+the complete guest x0 word to the expected zero-extended 32-bit value,
+including a result with its low-word sign bit set. Four additional actual
+Builder cases use a single registered fake target in otherwise identical
+Vulkan and non-Vulkan library tables (void and 32-bit result); the observed
+ordinary marshaller count/tag, call and result distinguish the actual
+library-specific selection. The local host test DSO is scoped only to
+these ordinary tests; no real graphics operations are called.
+
+Signed 16-bit scalar arguments are included in the actual catalog, adding
+the previously pending `forward:libGLESv1_CM:glDrawTexsOES` ordinary case.
+The source-derived selected plan is now 5,093, with nine independent
+custom cases unchanged. Required=17,696, declared checked=7,331,
+pending=10,365, scenarios=1,712. These are registry counts until exact
+hosted CI verifies every raw value and the existing coverage/negative
+controls. Dynamic proc-address, specialized array paths, other handwritten
+callbacks/aggregates and actual graphics operations are deliberately not
+part of this batch.

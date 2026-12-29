@@ -27,11 +27,11 @@ from coverage import cpp_text, array, extra_tables, names, TABLE, verify_deferre
 LIBS = ("libc", "libm", "libandroid",
         "libOpenMAXAL", "libOpenSLES", "libaaudio", "libamidi", "libandroid_runtime", "libbinder_ndk", "libcamera2ndk", "libjnigraphics", "libmediandk", "libnativehelper", "libnativewindow", "libneuralnetworks", "libwebviewchromium_plat_support",
         "libEGL", "libvulkan", "libGLESv1_CM", "libGLESv2", "libGLESv3")
-WIDTH = {"int8_t": 8, "uint8_t": 8, "uint16_t": 16, "int32_t": 32,
+WIDTH = {"int8_t": 8, "uint8_t": 8, "int16_t": 16, "uint16_t": 16, "int32_t": 32,
          "uint32_t": 32, "int64_t": 64, "uint64_t": 64, "size_t": 64}
 SIMPLE = set(WIDTH) | {"void*", "float", "double"}
 # Synthetic ABI cases add types without silently widening the pinned symbol catalog.
-WIDTH.update({"int16_t": 16, "bool": 8})
+WIDTH.update({"bool": 8})
 SUITE = "DISABLED_DigitalisForwardMock"
 PATTERN = re.compile(r'^\s*\{"([A-Za-z0-9_]+)",\s*(GetTrampolineFunc<auto\(([^()]*)\)\s*->\s*([^<>]+)>\(\)),\s*reinterpret_cast<void\*>\(NULL\)\s*\},', re.M)
 
@@ -83,32 +83,79 @@ def argument_locations(args):
         stack += 1
 
 
-def direct_rows(stock):
-    """Source candidates for the shared typed void path in the selected libraries.
+def integer_direct_args(args):
+    # Independent reading of the ordinary scalar portion of the product's
+    # typed ABI proof: no variadic, floating, narrow, callback, nested pointer
+    # or aggregate argument, at most eight integer-class parameters. Other
+    # special Vulkan typed array/dynamic routes are deliberately separate.
+    return len(args) <= 8 and all(typ == "void*" or WIDTH.get(typ) in {32, 64}
+                                  for typ in args)
 
-    Restrict to the registered normal scalar signatures already in catalog().
-    Eligibility here does not assert that a real dlsym target exists or that the
-    runtime builder selected it; the test measures the generated adaptor.
+
+def void_direct_candidate(row):
+    return row["result"] == "void" and integer_direct_args(row["args"])
+
+
+def return32_direct_candidate(row):
+    return (row["result"] in {"int32_t", "uint32_t"} and bool(row["args"])
+            and integer_direct_args(row["args"]))
+
+
+def direct_rows(stock):
+    """Normal void source candidates: sharing, or the real Vulkan-table rule.
+
+    The ordinary stock table parser excludes explicit targets and overrides.
+    Actual metadata is separately compiled and each selected emitter is run;
+    real single-row Builder tests verify the library-specific selection.
     """
     groups = {}
     for key, row in stock.items():
-        args = tuple(row["args"])
-        if (row["result"] != "void" or len(args) > 8
-                or any(typ != "void*" and WIDTH.get(typ) not in {32, 64} for typ in args)):
-            continue
-        lib = key.split(":")[1]
-        groups.setdefault((lib, args), []).append(row)
+        if void_direct_candidate(row):
+            groups.setdefault((key.split(":")[1], tuple(row["args"])), []).append(row)
     result = {}
-    for group in groups.values():
-        if len(group) < 2:
+    for (lib, _), group in groups.items():
+        if len(group) < 2 and lib != "libvulkan":
             continue
         group.sort(key=lambda row: row["entry"])
         for index, row in enumerate(group):
-            peer = group[(index + 1) % len(group)]
             key = "mock:direct:" + row["entry"].removeprefix("forward:")
-            result[key] = dict(row, entry=key, test="direct_" + row["test"], kind="direct",
-                               peer=peer["entry"], peer_expression=peer["expression"])
+            candidate = dict(row, entry=key, test="direct_" + row["test"], kind="direct")
+            if len(group) > 1:
+                peer = group[(index + 1) % len(group)]
+                candidate.update(peer=peer["entry"], peer_expression=peer["expression"])
+            else:
+                candidate["vulkan_singleton"] = True
+            result[key] = candidate
     return result
+
+
+def direct_return32_rows(stock):
+    # Build()'s scalar 32-bit direct-return rule is Vulkan-specific even for
+    # one symbol. Derive candidates from the actual registered normal table.
+    result = {}
+    for row in stock.values():
+        if row["entry"].startswith("forward:libvulkan:") and return32_direct_candidate(row):
+            key = "mock:direct-return32:" + row["entry"].removeprefix("forward:")
+            result[key] = dict(row, entry=key, test="direct_return32_" + row["test"],
+                               kind="direct-return32")
+    return result
+
+
+def vulkan_metadata_source(rows):
+    # Compile an independent oracle against the actual typed binding of every
+    # normal Vulkan row, including those correctly excluded. A changed
+    # product ABI eligibility rule fails instead of silently missing a case.
+    source = ['#include <cstdint>', '#include "berberis/guest_abi/function_wrappers.h"',
+              'namespace berberis { namespace {']
+    for row in rows:
+        expression = row["expression"]
+        key = row["entry"]
+        void = str(void_direct_candidate(row)).lower()
+        ret32 = str(return32_direct_candidate(row)).lower()
+        source.append(f'static_assert({expression}.direct.enabled() == {void}, "{key} void ABI");')
+        source.append(f'static_assert({expression}.direct_return32.enabled() == {ret32}, "{key} return32 ABI");')
+    return "\n".join(source + ["} }", ""])
+
 
 
 # The five ordinary mapped native-activity functions only. Exact public API
@@ -158,7 +205,8 @@ MAX_CASES_PER_TU = 64
 GRAPHICS_LIBS = ("libEGL", "libvulkan", "libGLESv1_CM", "libGLESv2", "libGLESv3")
 BUILDER_CASES = ("shared_a", "shared_b", "signed_peer", "unique", "explicit",
                  "float_arg", "float_peer", "nonvoid_a", "nonvoid_b",
-                 "override", "singleton", "missing")
+                 "override", "singleton", "missing",
+                 "vulkan_void", "other_void", "vulkan_return32", "other_return32")
 
 
 def builder_rows():
@@ -167,7 +215,8 @@ def builder_rows():
     return {f"mock:builder:{case}": {"entry": f"mock:builder:{case}",
                                       "test": f"builder_{case}", "kind": "builder",
                                       "args": [],
-                                      "result": "uint64_t" if case in {"nonvoid_a", "nonvoid_b"} else "void"}
+                                      "result": ("uint64_t" if case in {"nonvoid_a", "nonvoid_b"} else
+                                                 "uint32_t" if case in {"vulkan_return32", "other_return32"} else "void")}
             for case in BUILDER_CASES}
 
 
@@ -186,14 +235,14 @@ def graphics_library(row):
     # custom/Builder cases enter these shareable normal and direct groups.
     entry = row["entry"]
     for lib in GRAPHICS_LIBS:
-        if entry.startswith((f"forward:{lib}:", f"mock:direct:{lib}:")):
+        if entry.startswith((f"forward:{lib}:", f"mock:direct:{lib}:", f"mock:direct-return32:{lib}:")):
             return lib
     return None
 
 
 def signature_group(row):
     lib = graphics_library(row)
-    if lib is None or row.get("kind") not in {None, "direct"}:
+    if lib is None or row.get("kind") not in {None, "direct", "direct-return32"}:
         raise ValueError(f"Not an ordinary graphics fixture: {row['entry']}")
     return (lib, row.get("kind") or "ordinary", tuple(row["args"]), row["result"],
             row["expression"], row.get("peer_expression", ""))
@@ -226,16 +275,17 @@ def catalog(api):
                 continue
             params = [] if args.strip() in {"", "void"} else [arg.strip() for arg in args.split(",")]
             result = result.strip()
-            if set(params) - SIMPLE or result not in (SIMPLE | {"void"}):
-                continue
-            if len(params) > 32:
-                continue  # larger signatures require a separately sized fixture
+            if set(params) - SIMPLE or result not in (SIMPLE | {"void"}) or len(params) > 32:
+                if lib == "libvulkan":
+                    raise ValueError(f"Unclassified normal Vulkan ABI row: {sym}")
+                continue  # larger or non-scalar signatures need dedicated fixtures
             key = f"forward:{lib}:{sym}"
             if key in found:
                 raise ValueError(f"duplicate mock key {key}")
             found[key] = {"entry": key, "test": f"{lib}_{sym}", "expression": expression,
                           "args": params, "result": result}
     found.update(direct_rows(found))
+    found.update(direct_return32_rows({key: row for key, row in found.items() if key.startswith("forward:")}))
     found.update(activity_rows(api, overrides))
     found.update(abi_rows())
     found.update(builder_rows())
@@ -378,23 +428,34 @@ def source_for_direct(row, shared=False):
     params = ", ".join(f"{typ} a{i}" for i, typ in enumerate(args))
     argc = len(args)
     mask = sum(1 << i for i, typ in enumerate(args) if typ == "void*" or WIDTH[typ] == 64)
+    peer_expression = row.get("peer_expression")
+    if not peer_expression and not row.get("vulkan_singleton"):
+        raise ValueError(f"Unpaired non-Vulkan direct case: {row['entry']}")
+    full_registers = graphics_library(row) == "libvulkan"
+    register_count = "kNumGuestRegs" if full_registers else "8"
     body = [f"void Fake_{name}({params}) {{",
             "  ++calls;",
             "  observed = {" + ", ".join(f"Encode(a{i})" for i in range(argc)) + "};",
             "}", (f"[[gnu::noinline]] void Run_{name}(const char* entry) {{" if shared
                     else f"TEST({SUITE}, {name}) {{"),
             f"  const auto binding = {row['expression']};",
-            f"  const auto peer = {row['peer_expression']};",
             f"  ASSERT_TRUE(binding.direct.enabled());",
             f"  ASSERT_EQ({argc}, binding.direct.argc);",
-            f"  ASSERT_EQ({mask}, binding.direct.wide_mask);",
-            "  ASSERT_EQ(binding.func, peer.func);"]
+            f"  ASSERT_EQ({mask}, binding.direct.wide_mask);"]
+    if peer_expression:
+        body += [f"  const auto peer = {peer_expression};", "  ASSERT_EQ(binding.func, peer.func);"]
+    proof = "binding.func == peer.func" if peer_expression else "binding.direct.enabled()"
     for vector in (0, 1):
         body += ["  {", "    ThreadState state{};",
                  "    uint32_t guest_pc = 0, return_pc = 0;",
-                 "    uint64_t before[8]{};",
-                 "    for (unsigned r = 0; r < 8; ++r) state.cpu.x[r] = 0x1122334455667788ULL;",
+                 f"    uint64_t before[{register_count}]{{}};",
+                 f"    for (unsigned r = 0; r < {register_count}; ++r) state.cpu.x[r] = 0x1122334455667788ULL + r;",
                  "    calls = 0; observed.clear();"]
+        if full_registers:
+            body += ["    alignas(16) uint64_t stack[2]{};",
+                     "    state.cpu.sp = ToGuestAddr(stack);",
+                     "    const auto original_sp = state.cpu.sp;",
+                     "    SetLinkRegister(state.cpu, ToGuestAddr(&return_pc));"]
         expected = [f"{argc}ULL", f"{mask}ULL", "1ULL", "1ULL", "1ULL", "1ULL"]
         for i, typ in enumerate(args):
             literal, bits = value(typ, i, vector)
@@ -403,7 +464,7 @@ def source_for_direct(row, shared=False):
             if WIDTH.get(typ) == 32:
                 raw = f"({raw} | 0xddaabbcc00000000ULL)"
             body.append(f"    state.cpu.x[{i}] = {raw};")
-        body += ["    for (unsigned r = 0; r < 8; ++r) before[r] = state.cpu.x[r];",
+        body += [f"    for (unsigned r = 0; r < {register_count}; ++r) before[r] = state.cpu.x[r];",
                  "    MachineCode machine_code;",
                  f"    GenDirectVoidTrampolineAdaptor(&machine_code, ToGuestAddr(&guest_pc),",
                  (f'      AsHostCode(Fake_{name}), entry, binding.direct);' if shared else
@@ -411,12 +472,80 @@ def source_for_direct(row, shared=False):
                  "    ScopedExecRegion exec(&machine_code);",
                  "    SetLinkRegister(state.cpu, ToGuestAddr(&return_pc));",
                  "    TestingRunGeneratedCode(&state, exec.get(), ToGuestAddr(&return_pc));",
-                 "    bool unchanged = true;",
-                 "    for (unsigned r = 0; r < 8; ++r) unchanged &= before[r] == state.cpu.x[r];",
+                 ("    bool unchanged = original_sp == state.cpu.sp;" if full_registers else "    bool unchanged = true;"),
+                 f"    for (unsigned r = 0; r < {register_count}; ++r) unchanged &= before[r] == state.cpu.x[r];",
                  "    std::vector<uint64_t> actual{binding.direct.argc, binding.direct.wide_mask,",
-                 "      static_cast<uint64_t>(binding.func == peer.func), calls,",
+                 f"      static_cast<uint64_t>({proof}), calls,",
                  "      static_cast<uint64_t>(state.cpu.insn_addr == ToGuestAddr(&return_pc)),",
                  "      static_cast<uint64_t>(unchanged)};",
+                 "    actual.insert(actual.end(), observed.begin(), observed.end());",
+                 "    const std::vector<uint64_t> expected{" + ", ".join(expected) + "};",
+                 (rf'    std::printf("C_FORWARD\t%s\t{vector}\t%s\t%s\n", entry, Hex(expected).c_str(), Hex(actual).c_str());'
+                  if shared else
+                  rf'    std::printf("C_FORWARD\t{row["entry"]}\t{vector}\t%s\t%s\n", Hex(expected).c_str(), Hex(actual).c_str());'),
+                 "    EXPECT_EQ(expected, actual);", "  }"]
+    body += ["}", ""]
+    return "\n".join(body)
+
+
+def source_for_return32(row, shared=False):
+    """Measure the real typed 32-bit result adaptor with owned scalar targets.
+
+    The test target returns a 64-bit machine value with deliberate nonzero
+    upper bits. This is used only through the emitted ABI adaptor, never
+    through an incompatible C++ function-pointer call. SysV leaves upper
+    return bits unspecified for a 32-bit result; the guest must still see
+    the exact zero-extended W0 representation.
+    """
+    args, name, ret = row["args"], row["test"], row["result"]
+    if not return32_direct_candidate(row):
+        raise ValueError(f"Invalid return32 fixture: {row['entry']}")
+    argc = len(args)
+    mask = sum(1 << i for i, typ in enumerate(args) if typ == "void*" or WIDTH[typ] == 64)
+    params = ", ".join(f"{typ} a{i}" for i, typ in enumerate(args))
+    body = [f"uint64_t Fake_{name}({params}) {{",
+            "  ++calls;",
+            "  observed = {" + ", ".join(f"Encode(a{i})" for i in range(argc)) + "};",
+            "  return vector_id ? 0xddaabbcc80000013ULL : 0x1122334412345678ULL;",
+            "}", (f"[[gnu::noinline]] void Run_{name}(const char* entry) {{" if shared
+                    else f"TEST({SUITE}, {name}) {{"),
+            f"  const auto binding = {row['expression']};",
+            "  ASSERT_FALSE(binding.direct.enabled());",
+            "  ASSERT_TRUE(binding.direct_return32.enabled());",
+            f"  ASSERT_EQ({argc}, binding.direct_return32.argc);",
+            f"  ASSERT_EQ({mask}, binding.direct_return32.wide_mask);"]
+    for vector in (0, 1):
+        body += ["  {", "    ThreadState state{};",
+                 "    uint32_t guest_pc = 0, return_pc = 0;",
+                 "    alignas(16) uint64_t stack[2]{};",
+                 "    uint64_t before[kNumGuestRegs]{};",
+                 "    for (unsigned r = 0; r < kNumGuestRegs; ++r) state.cpu.x[r] = 0x1122334455667788ULL + r;",
+                 "    state.cpu.sp = ToGuestAddr(stack);",
+                 "    const auto original_sp = state.cpu.sp;",
+                 "    SetLinkRegister(state.cpu, ToGuestAddr(&return_pc));",
+                 f"    vector_id = {vector}; calls = 0; observed.clear();"]
+        expected = [f"{argc}ULL", f"{mask}ULL", "1ULL", "1ULL", "1ULL", "1ULL",
+                    "0x80000013ULL" if vector else "0x12345678ULL"]
+        for i, typ in enumerate(args):
+            literal, bits = value(typ, i, vector)
+            expected.append(bits)
+            raw = f"ToGuestAddr({literal})" if typ == "void*" else bits
+            if WIDTH.get(typ) == 32:
+                raw = f"({raw} | 0xddaabbcc00000000ULL)"
+            body.append(f"    state.cpu.x[{i}] = {raw};")
+        body += ["    for (unsigned r = 0; r < kNumGuestRegs; ++r) before[r] = state.cpu.x[r];",
+                 "    MachineCode machine_code;",
+                 "    GenDirectReturn32TrampolineAdaptor(&machine_code, ToGuestAddr(&guest_pc),",
+                 (f'      AsHostCode(Fake_{name}), entry, binding.direct_return32);' if shared else
+                  f'      AsHostCode(Fake_{name}), "{name}", binding.direct_return32);'),
+                 "    ScopedExecRegion exec(&machine_code);",
+                 "    TestingRunGeneratedCode(&state, exec.get(), ToGuestAddr(&return_pc));",
+                 "    bool unchanged = original_sp == state.cpu.sp;",
+                 "    for (unsigned r = 1; r < kNumGuestRegs; ++r) unchanged &= before[r] == state.cpu.x[r];",
+                 "    std::vector<uint64_t> actual{binding.direct_return32.argc, binding.direct_return32.wide_mask,",
+                 "      static_cast<uint64_t>(binding.direct_return32.enabled()), calls,",
+                 "      static_cast<uint64_t>(state.cpu.insn_addr == ToGuestAddr(&return_pc)),",
+                 "      static_cast<uint64_t>(unchanged), state.cpu.x[0]};",
                  "    actual.insert(actual.end(), observed.begin(), observed.end());",
                  "    const std::vector<uint64_t> expected{" + ", ".join(expected) + "};",
                  (rf'    std::printf("C_FORWARD\t%s\t{vector}\t%s\t%s\n", entry, Hex(expected).c_str(), Hex(actual).c_str());'
@@ -444,7 +573,8 @@ def shared_graphics_source(chunk):
     body = []
     for group in groups.values():
         representative = group[0]
-        renderer = source_for_direct if representative.get("kind") == "direct" else source_for
+        renderer = {"direct": source_for_direct, "direct-return32": source_for_return32}.get(
+            representative.get("kind"), source_for)
         body.append(renderer(representative, shared=True))
         for row in group:
             body.append(f'TEST({SUITE}, {row["test"]}) {{ Run_{representative["test"]}("{row["entry"]}"); }}')
@@ -591,6 +721,9 @@ def prepare(top, out):
         (defs / name).write_text(HEADER + shared_graphics_source(chunk)
                                  + "\n}  // namespace\n}  // namespace berberis\n")
         ordinary_files.append(name)
+    normal_vulkan = [row for row in rows if row["entry"].startswith("forward:libvulkan:")]
+    (defs / "digitalis_ci_vulkan_binding_inventory_test.cc").write_text(vulkan_metadata_source(normal_vulkan))
+    ordinary_files.append("digitalis_ci_vulkan_binding_inventory_test.cc")
     activities = [row for row in rows if row.get("kind") == "activity"]
     if activities:
         (defs / "digitalis_ci_activity_forward_test.cc").write_text(activity_source(activities))
@@ -646,6 +779,14 @@ cc_library_shared {
           f"{sum(len({signature_group(row) for row in chunk}) for chunk in graphics_ordinary)} shared bodies; "
           f"{sum(len(chunk) for chunk in graphics_direct)} named direct cases / "
           f"{sum(len({signature_group(row) for row in chunk}) for chunk in graphics_direct)} shared bodies")
+    graphics_return32 = graphics_fixture_chunks(rows, "direct-return32")
+    for i, chunk in enumerate(graphics_return32):
+        name = f"digitalis_ci_direct_forward_return32_{i:02}.cc"
+        (defs / name).write_text(DIRECT_HEADER + HEADER + shared_graphics_source(chunk)
+                                 + "\n}  // namespace\n}  // namespace berberis\n#endif\n")
+        direct_files.append(name)
+    print(f"Vulkan source candidates: {sum(row['entry'].startswith('mock:direct:libvulkan:') for row in rows)} void / "
+          f"{sum(len(chunk) for chunk in graphics_return32)} return32")
     bp = defs / "Android.bp"
     bp.write_text(add_direct_test_source(bp.read_text(), direct_files))
     print(f"Generated {len(ordinary_files)} guest ABI and {len(direct_files)} direct-adaptor test translation units")
@@ -668,7 +809,8 @@ def parse_case(raw, row):
         expected.append([int(x, 16) for x in cols[3].rstrip(",").split(",")])
         actual.append([int(x, 16) for x in cols[4].rstrip(",").split(",")])
     count = (10 + (row["result"] != "void") if row.get("kind") == "builder" else
-             (6 if row.get("kind") == "direct" else 1 + (row["result"] != "void")) + len(row["args"]))
+             (7 if row.get("kind") == "direct-return32" else
+              6 if row.get("kind") == "direct" else 1 + (row["result"] != "void")) + len(row["args"]))
     if seen != {"0", "1"} or any(len(x) != count for x in expected + actual):
         raise ValueError("Missing or incomplete measured mock values")
     return expected, actual
