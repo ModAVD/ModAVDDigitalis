@@ -309,13 +309,25 @@ Bf16Vector AccumulateBf16(ThreadState* state,
   const unsigned lanes = (args & (1u << 21)) ? 4 : 2;
   const auto n = std::bit_cast<std::array<uint16_t, 8>>(vn);
   const auto m = std::bit_cast<std::array<uint16_t, 8>>(vm);
-  if (op == Op::kBfdot || op == Op::kBfdotIdx) {
+  if (op == Op::kBfdot || op == Op::kBfdotIdx || op == Op::kBfmmla) {
+    auto dot = [&](uint32_t acc, unsigned x, unsigned y) {
+      const uint32_t pair = BfAdd(BfMul(n[x], m[y]), BfMul(n[x + 1], m[y + 1]));
+      return BfAdd(acc, pair);
+    };
     const auto d = std::bit_cast<std::array<uint32_t, 4>>(vd);
     std::array<uint32_t, 4> result{};
-    for (unsigned i = 0; i < lanes; ++i) {
-      const unsigned j = op == Op::kBfdotIdx ? 2 * index : 2 * i;
-      const uint32_t pair = BfAdd(BfMul(n[2 * i], m[j]), BfMul(n[2 * i + 1], m[j + 1]));
-      result[i] = BfAdd(d[i], pair);
+    if (op == Op::kBfmmla) {
+      // Vn holds two rows and Vm holds two columns. Each output element
+      // accumulates two adjacent pairs in order, with a rounding after each.
+      for (unsigned i = 0; i < 4; ++i) {
+        const unsigned x = 4 * (i / 2);
+        const unsigned y = 4 * (i % 2);
+        result[i] = dot(dot(d[i], x, y), x + 2, y + 2);
+      }
+    } else {
+      for (unsigned i = 0; i < lanes; ++i) {
+        result[i] = dot(d[i], 2 * i, op == Op::kBfdotIdx ? 2 * index : 2 * i);
+      }
     }
     return std::bit_cast<Bf16Vector>(result);
   }

@@ -1705,24 +1705,7 @@ class Interpreter {
 
   void AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameArgs& args) {
     CHECK(!exception_raised_);
-    if (args.opcode != Decoder::Bf16ThreeSameOpcode::kBfmmla) {
-      RunBf16Accumulate(state_, PackBf16Args(args));
-      return;
-    }
-
-    // BFMMLA accumulates a 2x2 matrix of four-element dot products.
-    auto& v = state_->cpu.v;
-    const auto n = std::bit_cast<std::array<uint16_t, 8>>(v[args.rn]);
-    const auto m = std::bit_cast<std::array<uint16_t, 8>>(v[args.rm]);
-    auto result = std::bit_cast<std::array<float, 4>>(v[args.rd]);
-    for (unsigned i = 0; i < 2; ++i) {
-      for (unsigned j = 0; j < 2; ++j) {
-        for (unsigned k = 0; k < 4; ++k) {
-          result[i * 2 + j] += Bf16ToFloat(n[i * 4 + k]) * Bf16ToFloat(m[j * 4 + k]);
-        }
-      }
-    }
-    v[args.rd] = std::bit_cast<__uint128_t>(result);
+    RunBf16Accumulate(state_, PackBf16Args(args));
   }
 
   Register DataProc3Src(Decoder::DataProc3SrcOpcode opcode, bool is_64bit,

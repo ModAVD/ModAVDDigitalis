@@ -60,7 +60,7 @@ constexpr uint32_t PackFpEstimateArgs(uint8_t rd,
 // Only touches V registers and FP state, like RunFmaSingle.
 void RunFpEstimate(ThreadState* state, uint32_t args);
 
-// Pack decoded vector and indexed BFDOT/BFMLAL operands for the JITs.
+// Pack decoded BFDOT, BFMMLA and BFMLAL operands for the JITs.
 template <typename Args>
 constexpr uint32_t PackBf16Args(const Args& args) {
   return args.rd | (args.rn << 5) | (args.rm << 10) |

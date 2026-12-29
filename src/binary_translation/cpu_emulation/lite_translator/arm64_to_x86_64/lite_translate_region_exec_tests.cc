@@ -32068,6 +32068,26 @@ constexpr uint32_t Bfmmla(uint8_t rd, uint8_t rn, uint8_t rm) {
        | static_cast<uint32_t>(rd);
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, BfmmlaRoundsEachPairAndPreservesFlags) {
+  static const uint32_t code[] = {Bfmmla(0, 1, 2)};
+  state_.cpu.v[0] = 0;
+  state_.cpu.v[1] = (__uint128_t{0x7f80} << 64) | 0x0000bf8033803f80ULL;
+  state_.cpu.v[2] = 0x3f803f803f803f80ULL;
+  const auto saved = _mm_getcsr();
+  state_.cpu.emulated_fpsr = 2;
+  _mm_setcsr(0x1f80u);
+  const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+  const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  // Round (1 + 2^-24) to odd before the second pair cancels the 1.
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 0), 0x34000000u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 1), 0u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 2), 0x7f800000u);
+  EXPECT_EQ(LoadFp32LaneBits(state_.cpu, 0, 3), 0x7fc00000u);
+  EXPECT_EQ(flags, 2u);
+}
+
 // BfmmlaBasic — exercises all 4 output lanes against an asymmetric input
 // so a row/column transposition bug would not cancel out.  Vn row0 =
 // (1,2,3,4); row1 = (5,6,7,8); Vm row0 = (1,0,0,0); row1 = (0,1,0,0).

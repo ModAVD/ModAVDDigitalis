@@ -6668,82 +6668,13 @@ void HeavyOptimizerFrontend::AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameAr
   if (!success()) {
     return;
   }
-  using Op = Decoder::Bf16ThreeSameOpcode;
-  const bool is_bfdot = (args.opcode == Op::kBfdot || args.opcode == Op::kBfdotIdx);
-  const bool is_bfmmla = (args.opcode == Op::kBfmmla);
-  const bool is_bfmlal =
-      (args.opcode == Op::kBfmlalbVec || args.opcode == Op::kBfmlaltVec ||
-       args.opcode == Op::kBfmlalbIdx || args.opcode == Op::kBfmlaltIdx);
-  if (!is_bfdot && !is_bfmmla && !is_bfmlal) {
-    UndefinedReturningVoid();
-    return;
-  }
-
-  const int32_t vn_off = GetVRegOffset(args.rn);
-  const int32_t vm_off = GetVRegOffset(args.rm);
-  const int32_t vd_off = GetVRegOffset(args.rd);
-
-  // Widen the low 4 BF16 words of `src` to 4 FP32 lanes (PMOVZXWD then PSLLD $16
-  // lifts each 16-bit BF16 into the high half of its dword = Bf16ToFloat).
-  auto widen_bf = [&](FpRegister src) -> FpRegister {
-    FpRegister r = FpRegister{std::get<0>(Gen<x86_64::PmovzxwdXRegXReg>(src.machine_reg()))};
-    GenRaw<x86_64::PslldXRegImm>(r.machine_reg(), int8_t{16});
-    return r;
-  };
-  // High 8 bytes of `src` moved into the low 8 (PSHUFD 0x0E).
-  auto high_half = [&](FpRegister src) -> FpRegister {
-    return FpRegister{std::get<0>(
-        Gen<x86_64::PshufdXRegXRegImm>(src.machine_reg(), static_cast<int8_t>(0x0E)))};
-  };
-
-  if (is_bfmmla) {
-    // 2x2 FP32 output; Vn/Vm are 2x4 BF16 row matrices. Output lane (2i+j) =
-    // Vd += dot(Vn_row_i, Vm_row_j) over 4 BF16. Q always 1.
-    FpRegister vn = AllocTempSimdReg();
-    builder_.GenGetSimd<16>(vn.machine_reg(), vn_off);
-    FpRegister vm = AllocTempSimdReg();
-    builder_.GenGetSimd<16>(vm.machine_reg(), vm_off);
-    FpRegister n0 = widen_bf(vn);              // Vn row0 (h0..3)
-    FpRegister n1 = widen_bf(high_half(vn));   // Vn row1 (h4..7)
-    FpRegister m0 = widen_bf(vm);              // Vm row0
-    FpRegister m1 = widen_bf(high_half(vm));   // Vm row1
-
-    // Row 0: dots (0,0) and (0,1). Copy n0 so it survives the second MULPS.
-    FpRegister r0 = FpRegister{std::get<0>(Gen<x86_64::MovdqaXRegXReg>(n0.machine_reg()))};
-    GenRaw<x86_64::MulpsXRegXReg>(r0.machine_reg(), m0.machine_reg());
-    GenRaw<x86_64::MulpsXRegXReg>(n0.machine_reg(), m1.machine_reg());
-    GenRaw<x86_64::HaddpsXRegXReg>(r0.machine_reg(), n0.machine_reg());
-    GenRaw<x86_64::HaddpsXRegXReg>(r0.machine_reg(), r0.machine_reg());
-    // r0[63:0] = (dot00, dot01).
-
-    // Row 1: dots (1,0) and (1,1).
-    FpRegister r1 = FpRegister{std::get<0>(Gen<x86_64::MovdqaXRegXReg>(n1.machine_reg()))};
-    GenRaw<x86_64::MulpsXRegXReg>(r1.machine_reg(), m0.machine_reg());
-    GenRaw<x86_64::MulpsXRegXReg>(n1.machine_reg(), m1.machine_reg());
-    GenRaw<x86_64::HaddpsXRegXReg>(r1.machine_reg(), n1.machine_reg());
-    GenRaw<x86_64::HaddpsXRegXReg>(r1.machine_reg(), r1.machine_reg());
-    // r1[63:0] = (dot10, dot11).
-
-    // Pack: MOVLHPS r0, r1 -> [dot00, dot01, dot10, dot11].
-    GenRaw<x86_64::MovlhpsXRegXReg>(r0.machine_reg(), r1.machine_reg());
-    FpRegister vd = AllocTempSimdReg();
-    builder_.GenGetSimd<16>(vd.machine_reg(), vd_off);
-    GenRaw<x86_64::AddpsXRegXReg>(r0.machine_reg(), vd.machine_reg());
-    builder_.GenSetSimd<16>(vd_off, r0.machine_reg());
-    return;
-  }
-
   // Even a .2S indexed BFDOT can select a pair from the high half of Vm.
-  auto load = [&](int32_t offset) {
-    auto reg = builder_.ir()->AllocVReg();
-    builder_.GenGetSimd<16>(reg, offset);
-    return reg;
-  };
+  auto load = [&](unsigned reg) { return GetVRegVector(reg, true).machine_reg(); };
   auto operands = std::tuple{x86_64::kMachineRegRBP, PackBf16Args(args),
-                             load(vd_off), load(vn_off), load(vm_off)};
-  auto [call, result] = builder_.GenCallImm(
-      &AccumulateBf16, GetFlagsRegister(), operands, "AccumulateBf16");
-  builder_.GenSetSimd<16>(vd_off, result[0]);
+                             load(args.rd), load(args.rn), load(args.rm)};
+  auto [call, result] =
+      builder_.GenCallImm(&AccumulateBf16, GetFlagsRegister(), operands, "AccumulateBf16");
+  builder_.GenSetSimd<16>(GetVRegOffset(args.rd), result[0]);
 }
 
 // I8MM 8-bit matrix multiply-accumulate SMMLA/UMMLA/USMMLA (Q=1 only). Vd is a
