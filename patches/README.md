@@ -40,6 +40,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0104-fccmp-fallback`](0104-fccmp-fallback.patch) | 优化层仅在连续的 FCCMP 或 FCCMPE 中按已知 NZCV 选择后续路径。单次比较后接条件跳转仍共用原有判断。 | Heavy uses known NZCV values in chains of FCCMP or FCCMPE. A single compare followed by B.cond keeps its shared test. |
 | [`0116-active-faddp-pairs`](0116-active-faddp-pairs.patch) | ARM64 浮点成对相加时只计算有效输入，避免未用元素改变异常标志。 | Add only the active ARM64 FADDP pairs so unused lanes do not raise floating-point exceptions. |
 | [`0117-repeat-input-faddp`](0117-repeat-input-faddp.patch) | 加快 ARM64 四个单精度浮点数的成对求和，输入向量相同时只读取一次。 | Speed up ARM64 pairwise sums of four floats by reading a repeated vector operand once. |
+| [`0121-lite-ucvtf`](0121-lite-ucvtf.patch) | 轻量翻译器执行 `UCVTF .2S/.4S` 时只舍入一次，`SCVTF/UCVTF .2S` 的高两路不再影响浮点异常标志。 | Round unsigned 32-bit vector conversions to float once in the lite translator. Ignore inactive lanes in two-lane signed and unsigned conversions. |
 
 ## 整数、向量和加密指令 / Integer, vector and crypto instructions
 
@@ -90,6 +91,8 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0105-atomic-store-aliases`](0105-atomic-store-aliases.patch) | ARM64 原子加、清位、异或和置位在丢弃旧值时用一条带锁的内存操作，保留内存顺序和故障恢复。 | Use one locked memory operation for ARM64 STADD, STCLR, STEOR and STSET, preserving ordering and fault recovery. |
 | [`0118-integer-loop-leaf-operations`](0118-integer-loop-leaf-operations.patch) | 加快 ARM64 热点循环内使用整数常量、乘加和乘减的短函数。 | Inline short ARM64 loop callees that use integer constants, multiply-add and multiply-subtract. |
 | [`0119-guarded-indirect-loop-leaves`](0119-guarded-indirect-loop-leaves.patch) | ARM64 热点循环反复间接调用同一短整数函数时校验目标并内联，目标变化时继续正常分派。 | Check a stable ARM64 indirect call at loop entry and recheck each iteration if the target can change. |
+| [`0122-clear-exclusive`](0122-clear-exclusive.patch) | `CLREX` 清除当前线程的独占标记，重新独占读取前的独占写入会失败。 | Clear the thread's exclusive monitor on `CLREX` so an exclusive store fails until the next exclusive load. |
+| [`0123-rcpc-offset`](0123-rcpc-offset.patch) | 整数 `LDAPUR*` 和 `STLUR*` 按有符号字节偏移读写，带符号加载按目标寄存器宽度扩展。 | Use signed byte offsets for integer `LDAPUR*` and `STLUR*` and sign-extend signed loads to the destination width. |
 
 ## 启动、翻译和优化 / Startup, translation and optimization
 
@@ -157,6 +160,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0083-vulkan-typed-direct-calls`](0083-vulkan-typed-direct-calls.patch) | 签名已验证的 Vulkan 空返回值调用不再要求共享包装函数，允许直接传入只读描述符集句柄数组。 | Allow typed Vulkan void calls without a shared wrapper and pass read-only descriptor set handle arrays to eligible result calls. |
 | [`0084-vulkan-short-command-dispatch`](0084-vulkan-short-command-dispatch.patch) | 已验证签名的短 Vulkan 命令通过设备或实例函数指针调用时也可直接转发。 | Forward short Vulkan commands with verified signatures directly through device and instance procedure addresses. |
 | [`0106-file-metadata`](0106-file-metadata.patch) | ARM64 应用查询文件状态或打开文件时，只在当次调用中复用路径信息。 | Reuse path metadata within a single ARM64 file status or open call. |
+| [`0124-epoll-ready-events`](0124-epoll-ready-events.patch) | ARM64 的 `epoll_pwait` 只转换实际返回的事件，保留缓冲区其余内容。 | Convert only the events returned by ARM64 `epoll_pwait`, leaving the rest of the buffer intact. |
 
 ## Vulkan 代理 / Vulkan proxy (`native_bridge_support/`)
 
