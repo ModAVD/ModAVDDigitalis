@@ -87,7 +87,7 @@ static void b7_worker(unsigned index) {
     (void)index;
     long tid = SYS(gettid, 0, 0, 0, 0, 0, 0);
     if (b4_worker_kind == 8) {
-        const struct __kernel_timespec delay = {3, 0};
+        const struct __kernel_timespec delay = {B3_WORKER_SECONDS, 0};
         long rc = SYS(futex, &b4_wait_a, FUTEX_WAIT, 3, &delay, 0, 0);
         b4_release(&b4_wait_finished, 1);
         REC_T(futex, 400, 1, 0, rc);
@@ -98,7 +98,7 @@ static void b7_worker(unsigned index) {
     } else if (b4_worker_kind == 9) {
         struct __kernel_timespec deadline = {0, 0};
         if (SYS(clock_gettime, 1, &deadline, 0, 0, 0, 0) != 0) finish(161);
-        deadline.tv_sec += 3;
+        deadline.tv_sec += B3_WORKER_SECONDS;
         long rc = SYS(futex, &b4_wait_a, FUTEX_WAIT_REQUEUE_PI, 3, &deadline, &b4_wait_b, 0);
         b4_release(&b4_wait_finished, 1);
         REC_T(futex, 410, 1, 0, rc);

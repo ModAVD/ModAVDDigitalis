@@ -255,13 +255,13 @@ void b4_worker(unsigned index) {
     } else if (b4_worker_kind == 6) {
         struct __kernel_timespec deadline = {0, 0};
         if (SYS(clock_gettime, 1, &deadline, 0, 0, 0, 0) != 0) finish(145);
-        deadline.tv_sec += 3;
+        deadline.tv_sec += B3_WORKER_SECONDS;
         __atomic_store_n(&b4_ready[index], 1, __ATOMIC_RELEASE);
         long result = SYS(futex, &b4_wait_a, FUTEX_WAIT_BITSET, 3, &deadline, 0, 4);
         b4_release(&b4_wait_finished, 1);
         REC_T(futex, 40, 1, 0, result);
     } else if (b4_worker_kind == 7) {
-        const struct __kernel_timespec deadline = {3, 0};
+        const struct __kernel_timespec deadline = {B3_WORKER_SECONDS, 0};
         b4_release(&b4_wait_entering, 1);
         long result = SYS(futex, &b4_wait_a, FUTEX_WAIT, 3, &deadline, 0, 0);
         b4_release(&b4_wait_finished, 1);
@@ -423,7 +423,7 @@ static __attribute__((noreturn)) void b4_no_worker_syscall(long error) {
 static int b4_wait_for_sleep(long tid, unsigned long nr, unsigned long host_nr,
                              uint64_t first_argument) {
     const struct __kernel_timespec pause = {0, 1000000};
-    for (unsigned i = 0; i < 1000 && !b4_acquire(&b4_wait_finished); ++i) {
+    for (unsigned i = 0; i < 10000 && !b4_acquire(&b4_wait_finished); ++i) {
         int blocked = b4_worker_blocked_in(tid, nr, host_nr, first_argument);
         if (blocked < 0) {
             if (b4_acquire(&b4_wait_finished)) break;  /* It may be gone by now. */

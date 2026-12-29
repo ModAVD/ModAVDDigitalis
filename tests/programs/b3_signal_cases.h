@@ -304,9 +304,14 @@ static void check_signal_synchronous(void) {
     finish(EXIT_STATUS);
 }
 
+/* How long a worker waits for a wake or signal that got lost. It only has to be
+ * longer than what the main thread may take on a slow machine, and end before
+ * the harness stops the case after 30 seconds. */
+#define B3_WORKER_SECONDS 20
+
 void b3_worker(void) {
     __atomic_store_n(&worker_ready, 1, __ATOMIC_RELEASE);
-    const struct __kernel_timespec deadline = {3, 0};
+    const struct __kernel_timespec deadline = {B3_WORKER_SECONDS, 0};
     long rc = SYS(futex, &futex_shared_word, FUTEX_WAIT, B3_FUTEX_WORD, &deadline, 0, 0);
     REC_T(futex, 20, 1, 0, rc);
 }
