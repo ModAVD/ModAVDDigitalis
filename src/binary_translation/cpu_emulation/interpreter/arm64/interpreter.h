@@ -2400,6 +2400,7 @@ class Interpreter {
   // published SM3("abc") digest. P0(x)=x^rol(x,9)^rol(x,17),
   // P1(x)=x^rol(x,15)^rol(x,23).
   static uint32_t Sm3P0(uint32_t x) { return x ^ Sm4Rol(x, 9) ^ Sm4Rol(x, 17); }
+  static uint32_t Sm3P1(uint32_t x) { return x ^ Sm4Rol(x, 15) ^ Sm4Rol(x, 23); }
   static uint32_t Sm3Ror(uint32_t x, int n) { return Sm4Rol(x, 32 - n); }
   // SM3SS1: Vd[3] = rol(rol(Vn[3],12) + Vm[3] + Va[3], 7); Vd[2:0] = 0.
   void Sm3ss1(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
@@ -2415,8 +2416,8 @@ class Interpreter {
     state_->cpu.v[rd] = vd;
   }
   // SM3TT: op 00=TT1A, 01=TT1B, 10=TT2A, 11=TT2B. Vd holds the working state
-  // (D,C,B,A) for TT1 / (H,G,F,E) for TT2 in lanes 0..3; Vn[3] is SS2 (TT1) or
-  // SS1 (TT2); Vm[imm2] is W'[j] (TT1) or W[j] (TT2).
+  // (D,C,B,A) for TT1 / (H,G,F,E) for TT2 in lanes 0..3; Vn[3] is SS1 for both,
+  // TT1 derives SS2 = SS1 ^ rol(A, 12) itself; Vm[imm2] is W'[j] (TT1) or W[j] (TT2).
   void Sm3tt(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t imm2, uint8_t op) {
     CHECK(!exception_raised_);
     uint32_t d[4], n[4], m[4];
@@ -2431,7 +2432,8 @@ class Interpreter {
     if (!is_tt2) {
       uint32_t ff = is_b ? ((d[3] & d[2]) | (d[3] & d[1]) | (d[2] & d[1]))
                          : (d[3] ^ d[2] ^ d[1]);
-      uint32_t t = ff + d[0] + n[3] + wj;
+      uint32_t ss2 = n[3] ^ Sm4Rol(d[3], 12);
+      uint32_t t = ff + d[0] + ss2 + wj;
       out[0] = d[1];
       out[1] = Sm3Ror(d[2], 23);
       out[2] = d[3];
@@ -2456,16 +2458,16 @@ class Interpreter {
     memcpy(d, &vd, 16);
     memcpy(n, &vn, 16);
     memcpy(m, &vm, 16);
-    auto p1 = [](uint32_t x) { return x ^ Sm4Rol(x, 15) ^ Sm4Rol(x, 23); };
     uint32_t t;
-    t = d[0] ^ n[0] ^ Sm4Rol(m[1], 15); d[0] = p1(t);
-    t = d[1] ^ n[1] ^ Sm4Rol(m[2], 15); d[1] = p1(t);
-    t = d[2] ^ n[2] ^ Sm4Rol(m[3], 15); d[2] = p1(t);
-    t = d[3] ^ n[3] ^ Sm4Rol(d[0], 15); d[3] = p1(t);
+    t = d[0] ^ n[0] ^ Sm4Rol(m[1], 15); d[0] = Sm3P1(t);
+    t = d[1] ^ n[1] ^ Sm4Rol(m[2], 15); d[1] = Sm3P1(t);
+    t = d[2] ^ n[2] ^ Sm4Rol(m[3], 15); d[2] = Sm3P1(t);
+    t = d[3] ^ n[3] ^ Sm4Rol(d[0], 15); d[3] = Sm3P1(t);
     memcpy(&vd, d, 16);
     state_->cpu.v[rd] = vd;
   }
-  // SM3PARTW2: Vd[i] ^= rol(Vn[i],7) ^ Vm[i].
+  // SM3PARTW2: tmp[i] = Vn[i] ^ rol(Vm[i],7); Vd[i] ^= tmp[i]. Lane 3 also takes
+  // P1(rol(tmp[0],15)): W[j+3] depends on W[j], which this instruction produces.
   void Sm3partw2(uint8_t rd, uint8_t rn, uint8_t rm) {
     CHECK(!exception_raised_);
     uint32_t d[4], n[4], m[4];
@@ -2473,7 +2475,11 @@ class Interpreter {
     memcpy(d, &vd, 16);
     memcpy(n, &vn, 16);
     memcpy(m, &vm, 16);
-    for (int i = 0; i < 4; i++) d[i] ^= Sm4Rol(n[i], 7) ^ m[i];
+    for (int i = 0; i < 4; i++) {
+      n[i] ^= Sm4Rol(m[i], 7);
+      d[i] ^= n[i];
+    }
+    d[3] ^= Sm3P1(Sm4Rol(n[0], 15));
     memcpy(&vd, d, 16);
     state_->cpu.v[rd] = vd;
   }
@@ -2508,21 +2514,26 @@ class Interpreter {
 
     uint64_t out[2] = {d[0], d[1]};
     switch (op) {
+      // Two rounds of T1. On entry Vn = {f,g}, Vm = {d,e} and Vd = {g,h} with
+      // K+W already added; lane 1 is the first round, lane 0 the second.
       case Decoder::Sha512Op::kSha512h: {
-        uint64_t e = m[0], f = n[0], g = n[1];
-        uint64_t tmp = ((e & f) ^ (~e & g)) + big_sigma1(e) + d[1];
-        out[1] = d[0] + tmp;
-        out[0] = tmp;
+        auto ch = [](uint64_t e, uint64_t f, uint64_t g) -> uint64_t {
+          return (e & f) ^ (~e & g);
+        };
+        out[1] = d[1] + big_sigma1(m[1]) + ch(m[1], n[0], n[1]);
+        const uint64_t next_e = m[0] + out[1];
+        out[0] = d[0] + big_sigma1(next_e) + ch(next_e, m[1], n[0]);
         break;
       }
+      // Two rounds of T2 added to Vd = T1. Vn[0] = c, Vm = {a,b}.
       case Decoder::Sha512Op::kSha512h2: {
         auto maj = [](uint64_t a, uint64_t b, uint64_t c) -> uint64_t {
           return (a & b) ^ (a & c) ^ (b & c);
         };
         uint64_t new_d1 =
-            d[1] + big_sigma0(n[0]) + maj(n[0], m[0], m[1]);
+            d[1] + big_sigma0(m[0]) + maj(n[0], m[1], m[0]);
         uint64_t new_d0 =
-            d[0] + big_sigma0(new_d1) + maj(new_d1, n[0], m[0]);
+            d[0] + big_sigma0(new_d1) + maj(new_d1, m[0], m[1]);
         out[0] = new_d0;
         out[1] = new_d1;
         break;
