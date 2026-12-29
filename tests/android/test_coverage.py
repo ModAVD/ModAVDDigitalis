@@ -1331,6 +1331,7 @@ class CoveragePolicy(unittest.TestCase):
                     "custom_trampolines_arm64_to_x86_64.json")]
         inputs += [api/"libEGL/proxy"/n for n in ("egl_trampolines.cc","opengl_trampolines-inl.h")]
         inputs += [api/lib/"proxy/trampolines_arm64_to_x86_64-inl.h" for lib in ("libGLESv2","libGLESv3")]
+        inputs += [api/"libGLESv2/proxy/gles2_trampolines.cc",api/"libGLESv3/proxy/gles3_trampolines.cc"]
         for group in GROUPS:
             with self.subTest(group=group), tempfile.TemporaryDirectory() as temp:
                 top=Path(temp)/"aosp"; libs=top/"frameworks/libs"
@@ -1363,7 +1364,7 @@ class CoveragePolicy(unittest.TestCase):
                 for relative in inputs:
                     if relative!=proxy/"Android.bp":
                         self.assertEqual((libs/relative).read_bytes(),(root/relative).read_bytes())
-        self.assertEqual(len(candidates),233)
+        self.assertEqual(len(candidates),555)
         self.assertTrue(candidates <= pending)
         self.assertFalse(candidates & checked)
         self.assertEqual(candidates,{k for k,v in catalog.items() if v[2].startswith("candidate-")})

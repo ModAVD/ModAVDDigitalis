@@ -21,7 +21,9 @@ from c9_receipts import add_test_module, write_sources, write_plan
 from dynamic_forwarding import source_prefix, VULKAN_GEN
 from custom_forwarding import insert
 
-GROUPS = ("vk0", "vk1", "vk2", "vkcb", "glcb")
+import c10_complex as COMPLEX
+import c10_special_calls as SPECIAL_CALLS
+GROUPS = ("vk0", "vk1", "vk2", "vkcb", "glcb") + COMPLEX.GROUPS + SPECIAL_CALLS.GROUPS
 META = json.loads((HERE / "c10-vulkan.json").read_text())
 TYPES = META["types"]
 CHAINS = META["chains"]
@@ -81,6 +83,12 @@ def validate_catalog():
     callbacks=set().union(*(set(v) for v in CALLBACK_CASES.values()))
     if callbacks != {k for k,v in catalog.items() if v[2] == "candidate-ordinary-callback"} or callbacks & set(keys):
         raise ValueError("Callback inventory differs from C10 candidate plan")
+    complex_keys=COMPLEX.validate()
+    if complex_keys != {k for k,v in catalog.items() if v[2]=="candidate-nested-fields"} or complex_keys & (callbacks | set(keys)):
+        raise ValueError("Additional nested/allocator candidate inventory differs")
+    special_keys=SPECIAL_CALLS.validate()
+    if special_keys != {k for k,v in catalog.items() if v[2]=="candidate-special-calls"} or special_keys & (complex_keys | callbacks | set(keys)):
+        raise ValueError("Additional special call candidate inventory differs")
     for r in ROWS:
         if not NAME.fullmatch(r["name"]) or r["key"].rsplit(":", 1)[-1] != r["name"]:
             raise ValueError("C10 candidate identity changed")
@@ -264,6 +272,8 @@ def parameter(a):
 
 def case_specs(group):
     suite = "DISABLED_DigitalisC10"+group
+    if group in COMPLEX.GROUPS:return COMPLEX.specs(group)
+    if group in SPECIAL_CALLS.GROUPS:return SPECIAL_CALLS.specs(group)
     if group in CALLBACK_CASES:
         return {key:{"test":suite+"."+test,"vectors":4 if group=="vkcb" else 2}
                 for key,test in CALLBACK_CASES[group].items()}
@@ -289,6 +299,8 @@ def controls_for(group):
 
 
 def negative_specs(group):
+    if group in COMPLEX.GROUPS:return COMPLEX.negatives(group)
+    if group in SPECIAL_CALLS.GROUPS:return SPECIAL_CALLS.negatives(group)
     if group=="vkcb":
         return {"negative:c10_allocator_swap":{"test":"DISABLED_DigitalisC10vkcb.negative_allocator_swap","vectors":4,"fault":"callback-swap"}}
     if group=="glcb":
@@ -550,6 +562,8 @@ def callback_sources(bt,api,group):
 
 def fixture_sources(bt, api, group):
     catalog=validate_catalog()
+    if group in COMPLEX.GROUPS:return COMPLEX.fixture_sources(bt,api,group,catalog)
+    if group in SPECIAL_CALLS.GROUPS:return SPECIAL_CALLS.fixtures(bt,api,group)
     if group in CALLBACK_CASES:
         return callback_sources(bt,api,group)
     table = (api/"libvulkan/proxy/trampolines_arm64_to_x86_64-inl.h").read_text()
