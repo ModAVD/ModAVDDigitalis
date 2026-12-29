@@ -26,7 +26,10 @@ The native answers of both were compared for every scheduled test. They differ i
 - The five RNDR and RNDRRS words. Only 0xd84 has them. There Arm and QEMU are both
   references, on 0xd49 only QEMU is. The guest has to pass the same status check either way.
 
-Everything else has the same values, or SIGILL on both. CHKFEAT, PACM and WFI have no 0xd84 run yet.
+Everything else has the same values, or SIGILL on both. CHKFEAT, PACM and WFI have no 0xd84 run
+yet. The older reports of `sys-traps` and `sys-isolated` do not name their machine, but all 73 and
+53 of them agree. The program references do not name it either: 114 of 115 passed every check, and
+one lost a race between two threads in a futex test that has been corrected since.
 
 A test must not depend on the machine that a run happens to get:
 
