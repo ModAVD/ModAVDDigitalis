@@ -302,6 +302,29 @@ TEST_F(Arm64FileLookupTest, SpecialNamesAreRelativeToTheDirectoryDescriptor) {
   close(self);
 }
 
+TEST_F(Arm64FileLookupTest, LinkerScriptIsReplacedOnlyForReading) {
+  const std::string script = root_ + "/libc++.so";
+  int file = open(script.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  ASSERT_GE(file, 0);
+  EXPECT_EQ(write(file, "INPUT(-lc++_shared)", 19), 19);
+  struct stat expected = {};
+  EXPECT_EQ(fstat(file, &expected), 0);
+  close(file);
+  auto is_script = [&](int flags) {
+    const long fd = Invoke(kGuestOpenat, AT_FDCWD, script.c_str(), flags, 0600);
+    struct stat observed = {};
+    const bool same = fd >= 0 && fstat(fd, &observed) == 0 && observed.st_ino == expected.st_ino &&
+                      observed.st_dev == expected.st_dev;
+    if (fd >= 0) close(fd);
+    return same;
+  };
+  EXPECT_FALSE(is_script(O_RDONLY));  // The system's library, which a Linux host does not have.
+  EXPECT_TRUE(is_script(O_RDWR));
+  EXPECT_TRUE(is_script(O_RDONLY | O_CREAT));
+  EXPECT_TRUE(is_script(O_WRONLY | O_CREAT | O_TRUNC));
+  EXPECT_EQ(unlink(script.c_str()), 0);
+}
+
 TEST_F(Arm64FileLookupTest, OpeningALinkItselfKeepsItsAccessTime) {
   const struct timespec times[2] = {{.tv_sec = 1000000000, .tv_nsec = 123456789},
                                     {.tv_sec = 1000000001, .tv_nsec = 987654321}};

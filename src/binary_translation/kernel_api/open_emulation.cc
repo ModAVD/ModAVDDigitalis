@@ -443,7 +443,10 @@ int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
 
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  if (real_path == nullptr) {
+  // Only for reading: a program may also write its own copy, for example when it unpacks one.
+  const bool read_only =
+      (host_flags & O_ACCMODE) == O_RDONLY && (host_flags & (O_CREAT | O_TRUNC)) == 0;
+  if (real_path == nullptr && read_only) {
     real_path = TryRedirectNdkLibcxxLinkerScript(dirfd, path);
   }
   if (real_path == nullptr) {
