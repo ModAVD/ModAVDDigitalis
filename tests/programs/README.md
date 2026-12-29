@@ -340,9 +340,9 @@ and SB with DMB rejects the forbidden double zero. These litmus cases each
 run 128 rounds and have no corresponding no-barrier control; observing no
 forbidden outcome is not proof of correct barrier implementation. Other
 litmus variants remain explicitly pending. The two bare clone workers have
-completed normally in this suite; the causes of the three pthread_join
-scenarios reported in #39 have not been investigated. This test does not
-distinguish the pthread/libc layer from the prior fixture.
+completed normally in this suite. The three pthread_join scenarios reported in
+#39 hung because `clone3` lost `child_tid`; `tests/insn/memory-aux.py` runs them
+again since that is fixed.
 Ordinary futex probes measure mismatch/timeout/private, realtime flag,
 bitset match/nonmatch, actual queued requeue and compare-requeue, WAKE_OP
 including a genuinely queued waiter and its side-effect word, uncontended

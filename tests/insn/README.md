@@ -344,9 +344,12 @@ The `mem-pair`, `mem-lse`, and `mem-order` shards also run
 and preceding byte for ordinary accesses, `LDARB`/`STLRB` and `LDAPURB`/`STLURB`.
 Separate probes check matched, cleared and different-address exclusive stores
 and the supplementary value histories below. Each successful scenario must
-reject a deliberately corrupted result. The two four-thread LSE histories requiring pthread joins,
-the full ordering/join case and tagged anonymous memory remain pending in
-`memory-aux-pending.tsv` with their original fixtures and predicates.
+reject a deliberately corrupted result. The two four-thread LSE histories
+(`threads-add`, `threads-swap`) and the full ordering case (`ordering`) also
+require successful pthread joins. They timed out in run 52261336787 with all
+workers done, because `clone3` lost `child_tid`; they are required since that is
+fixed. Tagged anonymous memory remains pending in `memory-aux-pending.tsv` with
+its original fixture and predicate.
 A missing MTE HWCAP is explicitly unavailable, **not** a successful tagged
 memory run. The ordinary MTE instruction probes on a normal mapping cover a
 different condition. The same static Linux executable is used everywhere.
@@ -355,9 +358,7 @@ capture the same 16,384 operations or 4,096 handoffs after observing each
 worker's release/acquire completion flag. They check the complete histories
 or error count and the same negative controls. These are supplementary
 value-only observations in `memory-supplementary-values.tsv`, **not** pthread
-lifecycle success. The original pending cases still require successful joins,
-full values and negative controls in a future run; their real timeouts in
-run 52261336787 were not accepted as passes.
+lifecycle success, which only the three cases with joins show.
 These process-level scenarios do not assert which execution tier was installed;
 per-word JIT installation evidence is captured by the instruction probes.
 If a memory instruction returns bytes but the newest mapped range is the wrong
