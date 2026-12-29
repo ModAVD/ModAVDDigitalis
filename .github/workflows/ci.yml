@@ -75,6 +75,8 @@ jobs:
           echo "Checked $count isolated command-line entrypoints"
           test "$count" -gt 0
           test "$failed" -eq 0
+      - name: Validate ordinary program receipt aggregation
+        run: python3 -I -B -m unittest discover -s tests/programs -p 'test_b8_coverage.py' -v
       - name: Check Android coverage baseline rules
         run: python3 -I -B -m unittest discover -s tests/android -p 'test_coverage.py' -v
       - name: Build only when something that goes into the component changed
@@ -1065,6 +1067,13 @@ jobs:
             test "$failure" = 1
             grep -F "MISMATCH interpret-only $label:" "$log" | grep -F "actual $bad"
           done
+          failure=0
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native actual \
+            --mode interpret-only --category syscalls --mutate-label b8-readiness/ppoll/700/t0/r0 --mutate-value=1 \
+            > predicate-negative-b8-pipe.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -Fx 'MISMATCH interpret-only b8-readiness/ppoll/700/t0/r0: expected 0, actual 1' predicate-negative-b8-pipe.log
           echo 1 > mutation-status.txt
           echo "Negative control: the same comparison gate exits 1 for an incorrect interpret-only observed value."
       - name: Reject changed known values, an unexpected pass and an unattested hang
@@ -1130,6 +1139,14 @@ jobs:
               > predicate-negative-alias-value.log 2>&1 || failure=$?
             test "$failure" = 1
             grep -F 'MISMATCH interpret-only signal-altstack-alias-owned/sigaltstack/359/t0/r0:' predicate-negative-alias-value.log | grep -F 'actual -1'
+            failure=0
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category "$CATEGORY" \
+              --mutate-label b8-signal-computation/rt_sigaction/701/t0/r1 --mutate-value=0 \
+              > predicate-negative-b8-signal.log 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -Fx 'MISMATCH interpret-only b8-signal-computation/rt_sigaction/701/t0/r1: expected 10, actual 0' predicate-negative-b8-signal.log
           elif [[ "$CATEGORY" == threads-process-memory-order ]]; then
             python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
               artifacts/programs-inventory.json reference/native actual \
@@ -1221,6 +1238,8 @@ jobs:
             mutation-status.txt
             predicate-negative*.log
             exit-negative.log
+            reference/argv0/
+            argv0-actual/
           if-no-files-found: warn
 
   programs-coverage:

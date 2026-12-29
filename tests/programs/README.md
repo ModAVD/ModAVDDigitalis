@@ -784,11 +784,11 @@ successful results fail the gate; native values must remain correct.
 Android records these three as measured known-wrong, not value-correct,
 with both independent native and actual raw receipts. Linux also recorded
 all three independently in each translated mode in completed CI 52455682675.
-The separate Linux named-case results are measured known-wrong; the generic
-subitem table does not yet consume those receipts and still shows its
-`syscall/execve/argv0-*` entries as not run. That bookkeeping change requires
-a separate update to the table logic and is deferred; none is claimed
-correct. A distinct executable as a display name remains explicitly untested.
+The separate Linux named-case results are measured known-wrong. In Batch 8
+the generic table is wired to recheck the raw native and actual receipts
+for the three tested names; the new table status is pending its own hosted
+CI. The not-reached replaced-image identity and distinct executable-name
+case remain explicitly untested, and no known-wrong result counts as correct.
 
 The same run measured the ordinary self-signal reset query retaining the
 old test handler, and the owned symlink stat returning the observed run-time
@@ -834,3 +834,54 @@ require fresh evidence. No registration is retired by a source assumption.
 The explicit label negative controls and main's independent historical-copy
 negative control both remain. CI and all product changes are inherited from
 main; full CI remains a maintainer decision after main's first full run.
+
+## Batch 8: ordinary read-only state, local I/O and signal delivery
+
+This batch adds seven independent ordinary cases with 1,063 planned
+value observations per mode. The same freestanding AArch64 reference and
+three mode comparisons remain the gate; this section describes planned
+coverage, not a measured result until the exact hosted CI succeeds.
+
+- Ordinary realtime, raw/coarse monotonic and boottime queries use
+  independently read host clock bounds and exact ordinary resolution
+  fields. Raw times, structure guards and combined timestamps are checked.
+  Read-only own UID/GID/group list, inherited NOFILE/STACK limits, scheduler
+  policy/priority range and normal yield use independent host baselines.
+  No credential, limit, scheduling policy or system clock is changed.
+- Zero-timeout pipe readiness before a write, after the exact eight-byte
+  write, and after the matching read checks both ready count and mask with
+  ppoll and pselect6. The ordinary local socket type/error, file advice with
+  data readback, and disarmed nonblocking timer descriptor check actual
+  flags, lengths, bytes and time fields. Other forms and errors remain
+  explicitly cataloged; a normal success is not claimed to cover every
+  supported syscall variant.
+- One ordinary signal sender in the same process sends a single SIGUSR1
+  per epoch while the main thread performs integer, owned data, atomic
+  counter, exact FP and ordinary self-syscall calculations. One hundred
+  epochs, twenty per category, require actual delivery count/signum,
+  recipient identity, phase progress, every checked computation result,
+  zero incorrect chunks and normal worker termination. It does not depend
+  on delivery at any specific machine instruction, read or alter saved
+  signal context, or exercise protection mechanisms. The observed progress
+  is evidence of an active calculation phase, not proof of interruption
+  at every instruction or in an exact optimization tier.
+- The aggregate now imports the three previously separate ordinary Linux
+  display-name receipts and independently rechecks their raw native and
+  actual records against the existing exact registry. Only those three
+  names count as measured known-wrong. A missing, changed or unexpectedly
+  successful raw receipt fails, without erasing other cases. The
+  not-reached replaced-image identity and distinct executable-name case
+  remain pending. The separate fixture and its known values are unchanged.
+
+The actual comparison has new ordinary pipe and signal-number mutations
+in existing category-specific negative controls. Synthetic quick checks
+also prove a changed raw receipt is rejected while other values remain
+available, and an absent shard cannot supply inferred evidence. All
+values are conditional on hosted CI execution; no local builds or tests.
+
+Standalone cache-maintenance isolation, concurrent executable-code
+rewriting, and detailed localization of the previously reported
+executable-rewrite hang are not claimed covered by these ordinary
+functional fixtures. The existing pending entries remain pending; this
+batch does not add executable mappings or targeted runtime-weakness
+probes, investigate protected paths, or modify product sources.

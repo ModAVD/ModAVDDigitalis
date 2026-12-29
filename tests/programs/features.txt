@@ -45,6 +45,7 @@ signal/asynchronous
 signal/during-translation
 signal/fp-restoration
 signal/nested
+signal/ordinary-computation-under-delivery
 signal/realtime-queued-payload-order
 signal/register-restoration
 signal/segv-address-registers

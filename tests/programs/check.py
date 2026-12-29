@@ -424,6 +424,52 @@ def b7_prepare(work, group, mode, oracle):
     if group == "memory-code-warmed-rewrite":
         oracle["code-rewrite-mode"] = mode
 
+B8_CLOCK_IDS = (0, 4, 5, 6, 7)
+B8_GROUP_SLOTS = 32
+
+
+def b8_prepare(group, oracle):
+    """Independent host baselines for ordinary own-process values."""
+    values = oracle["values"]
+    if group == "b8-clock-queries":
+        oracle["b8-clock-ids"] = list(B8_CLOCK_IDS)
+        for clock in B8_CLOCK_IDS:
+            resolution = round(time.clock_getres(clock) * 10**9)
+            sec, ns = divmod(resolution, 10**9)
+            values[f"b8-clock-{clock}-res-sec"] = sec
+            values[f"b8-clock-{clock}-res-ns"] = ns
+    if group == "b8-identity-queries":
+        for tag, identities in (("uid", os.getresuid()), ("gid", os.getresgid())):
+            for index, value in enumerate(identities):
+                values[f"b8-{tag}-{index}"] = value
+        groups = os.getgroups()
+        if len(groups) > B8_GROUP_SLOTS:
+            raise ValueError("Host supplementary group count exceeds ordinary fixture capacity")
+        values["b8-group-count"] = len(groups)
+        for index in range(B8_GROUP_SLOTS):
+            values[f"b8-group-{index}"] = groups[index] if index < len(groups) else 0xffffffff
+    if group == "b8-limits-scheduler":
+        for index, limit in enumerate((resource.RLIMIT_NOFILE, resource.RLIMIT_STACK)):
+            soft, hard = resource.getrlimit(limit)
+            values[f"b8-limit-{index}-soft"] = soft
+            values[f"b8-limit-{index}-hard"] = hard
+        values["b8-priority"] = 20 - os.getpriority(os.PRIO_PROCESS, 0)
+        values["b8-scheduler"] = os.sched_getscheduler(0)
+        values["b8-sched-param"] = os.sched_getparam(0).sched_priority
+        for policy in (0, 1, 2):
+            values[f"b8-sched-min-{policy}"] = os.sched_get_priority_min(policy)
+            values[f"b8-sched-max-{policy}"] = os.sched_get_priority_max(policy)
+
+
+def b8_clock_bound(oracle, side):
+    values = oracle["values"]
+    for clock in oracle.get("b8-clock-ids", []):
+        ns = time.clock_gettime_ns(clock)
+        values[f"b8-clock-{clock}-{side}-ns"] = ns
+        values[f"b8-clock-{clock}-{side}-sec"] = ns // 10**9
+        if clock == 0:
+            values[f"b8-wall-{side}-us"] = ns // 1000
+
 def prepare(work, group, mode):
     file = work / "fixture"
     stat_fixture = group in ("fstat", "newfstatat")
@@ -497,6 +543,7 @@ def prepare(work, group, mode):
             "exit 52\n", encoding="ascii")
         target.chmod(0o700)
     b7_prepare(work, group, mode, oracle)
+    b8_prepare(group, oracle)
     return oracle, lock
 
 def second_cpu(oracle):
@@ -864,6 +911,7 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
     litmus_profile = oracle.get("litmus-warm-mode") == "two-gear"
     profile = hot_profile or litmus_profile or oracle.get("code-rewrite-mode") == "two-gear"
     profile_started = time.time_ns()
+    b8_clock_bound(oracle, "before")
     env = dict(os.environ, BERBERIS_PROFILING="1") if profile else None
     pinned = oracle["values"].get("pinned-cpu")
     original_affinity = os.sched_getaffinity(0) if pinned is not None else None
@@ -918,6 +966,7 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
         oracle["values"].update({"monotonic-after-ns": after,
                                  "monotonic-after-sec": after // 10**9,
                                  "realtime-after-ns": time.time_ns()})
+        b8_clock_bound(oracle, "after")
 
 def heavy_run(cmd, cwd, out, err, site, timeout):
     env = dict(os.environ, BERBERIS_PROFILING="1")
@@ -1148,7 +1197,7 @@ def run_groups(args):
                     entry["oracle"].update({"litmus-warm-mode": args.mode,
                                             "litmus-kernels": g["litmus_kernels"]})
                 score_timeout = (max(args.timeout, 120)
-                                 if group in ("litmus-sb-dmb-warmed", "litmus-sb-ldar-stlr-warmed")
+                                 if group in ("litmus-sb-dmb-warmed", "litmus-sb-ldar-stlr-warmed", "b8-signal-computation")
                                  else args.timeout)
                 if group in QUEUE_GROUPS:
                     run_queue_attempts(args, group, g, records, cmd, work, entry)
@@ -2122,6 +2171,26 @@ def summarize(args):
             measured.add(item)
             if all(x == "value checked" for x in modes): correct.add(item)
         statuses[item] = [nstate, *modes]
+
+    # Reuse the separate ordinary display-name raw receipts instead of
+    # claiming a successful replacement or silently leaving measured named
+    # cases pending. The not-reached self-image field and alternate-name
+    # execution remain pending. Only this aggregate imports the helper;
+    # the isolated main known-negative checker copy is unchanged.
+    from importlib.util import module_from_spec, spec_from_file_location
+    spec = spec_from_file_location("programs_ordinary_names", HERE / "argv0_fixture.py")
+    names = module_from_spec(spec)
+    spec.loader.exec_module(names)
+    available = {mode for mode in MODES if (mode, "syscalls") in receipts}
+    named, name_errors = names.linux_coverage_receipts(args.reports, available)
+    failures.extend(name_errors)
+    for item, observed in named.items():
+        if item not in items or items[item] or exits[item]:
+            failures.append(f"Unexpected overlapping ordinary display-name coverage: {item}")
+            continue
+        statuses[item] = observed
+        if observed == ["value checked", *(["known wrong"] * len(MODES))]:
+            measured.add(item)
 
     if args.previous_features:
         removed = read_names(args.previous_features) - feature_names

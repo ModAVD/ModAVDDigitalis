@@ -57,6 +57,23 @@ spawn_thread:
     ret
     .size spawn_thread, .-spawn_thread
 
+
+/* B8: ordinary same-process signal-sender thread. */
+    .balign 16
+    .global spawn_b8_signal_sender
+    .type spawn_b8_signal_sender, %function
+spawn_b8_signal_sender:
+    mov x8, #220
+    svc #0
+    cbnz x0, 1f
+    bl b8_signal_sender
+    mov x0, #0
+    mov x8, #93
+    svc #0
+    brk #0
+1:
+    ret
+    .size spawn_b8_signal_sender, .-spawn_b8_signal_sender
 /* B3: one true clone thread, separate from the original lifecycle fixture. */
     .balign 16
     .global spawn_b3_worker
