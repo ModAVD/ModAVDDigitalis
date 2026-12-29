@@ -57,7 +57,7 @@ Afterwards, restore the original value of `berberis.flags` and restart the app. 
 
 ## Contributing
 
-Report problems in [ModAVD's Issues](https://github.com/ModAVD/ModAVD/issues). [Contributing](https://modavd.github.io/en/develop/) explains how to open a PR and how it is reviewed. The rules for AI tools are in [AGENTS.en.md](AGENTS.en.md).
+Report problems in [ModAVD's Issues](https://github.com/ModAVD/ModAVD/issues). [Contributing](https://modavd.github.io/en/develop/) explains how to open a PR and how it is reviewed. The rules for fixes and performance work (function first, a fix costs at most 5%) and the notes for AI tools are in [AGENTS.en.md](AGENTS.en.md).
 
 ## License
 

@@ -57,7 +57,7 @@ Release 里的 `modavd-digitalis-<版本>.zip` 解开就是 ModAVD 整包里 `sd
 
 ## 参与
 
-问题开在 [ModAVD 的 Issues](https://github.com/ModAVD/ModAVD/issues)。PR 怎么提、怎么审见[参与开发](https://modavd.github.io/develop/)，给 AI 工具看的规矩在 [AGENTS.md](AGENTS.md)。
+问题开在 [ModAVD 的 Issues](https://github.com/ModAVD/ModAVD/issues)。PR 怎么提、怎么审见[参与开发](https://modavd.github.io/develop/)，修错和优化性能的规矩（功能第一，修复最多慢 5%）、给 AI 工具看的说明在 [AGENTS.md](AGENTS.md)。
 
 ## 许可
 
