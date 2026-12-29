@@ -1070,6 +1070,69 @@ class CoveragePolicy(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Missing reachable window override"):
                 window_source(api, bt, {"libandroid": {"ANativeWindow_lock"}})
 
+    def test_remaining_ordinary_callback_source_and_receipts(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from remaining_forwarding import (cases, parse_case, callback_keys, AGGREGATE, WORDS,
+                                          parse_signature, normal_source, add_test_sources)
+        plan = cases()
+        self.assertEqual(len(plan), 28)
+        self.assertEqual(len(callback_keys()), 27)
+        self.assertEqual(sum(r["vectors"] for r in plan.values()), 56)
+        counts = measured_counts(set(plan))
+        self.assertEqual(counts["ordinary-callback"], 27)
+        self.assertEqual(counts["aggregate-return"], 1)
+        self.assertEqual(counts["other"], 0)
+        checked = set((Path(__file__).parent / "checked.txt").read_text().splitlines())
+        pending = set((Path(__file__).parent / "not-yet-tested.txt").read_text().splitlines())
+        self.assertTrue(set(plan) <= checked)
+        self.assertFalse(set(plan) & pending)
+        signature = "auto(void*, auto(*)(void*, int32_t) -> int32_t, void*) -> void"
+        args, result = parse_signature(signature, "auto(")
+        self.assertEqual(args, ["void*", "auto(*)(void*, int32_t) -> int32_t", "void*"])
+        self.assertEqual(result, "void")
+        callback, ret = parse_signature(args[1], "auto(*)(")
+        self.assertEqual(callback, ["void*", "int32_t"])
+        self.assertEqual(ret, "int32_t")
+        expression = f"GetTrampolineFunc<{signature}>()"
+        generated = normal_source({"Synthetic": (expression, args, result,
+                                   {1: (callback, ret, 0, 2)})}, "libaaudio")
+        self.assertIn("FireOrdinaryCallback<0>(a1, 0, a2)", generated)
+        self.assertIn("state.cpu.x[2] = CallbackWord(cb_records[0]);", generated)
+        self.assertIn("AppendExpectedCallback<0, int32_t, void*, int32_t>", generated)
+        self.assertIn(expression, generated)
+        self.assertIn("binding.func(AsHostCode(Fake_Synthetic), &state)", generated)
+        self.assertIn("AppendActualCallback(actual, 0)", generated)
+        for key, spec in plan.items():
+            first = "3,1,2,3," + "0," * (WORDS - 4)
+            second = "3,a,b,c," + "0," * (WORDS - 4)
+            bad = "3,a,b,d," + "0," * (WORDS - 4)
+            raw = (f"C_REMAIN\t{key}\t0\t{first}\t{first}\n"
+                   f"C_REMAIN\t{key}\t1\t{second}\t{bad}\n"
+                   f"[       OK ] {spec['suite']}.{spec['test']} (0 ms)\n")
+            expected, actual = parse_case(raw, key)
+            self.assertNotEqual(expected, actual)
+            self.assertEqual(expected[-1][3], 12)
+            self.assertEqual(actual[-1][3], 13)
+            for malformed in (raw.replace(first, "2,1,2,3," + "0," * (WORDS - 4)),
+                              raw.replace(second, "4,a,b,c,"),
+                              raw.replace("\t1\t", "\t0\t"),
+                              raw.replace("[       OK ]", "[  FAILED  ]")):
+                with self.assertRaises(ValueError):
+                    parse_case(malformed, key)
+        module = ('cc_test_library {\n    name: "libberberis_digitalis_extra_proxy_arm64_unit_tests",\n'
+                  '    srcs: [\n        "digitalis_ci_custom_window_test.cc",\n    ],\n}\n')
+        other = module.replace("libberberis_digitalis_extra_proxy_arm64_unit_tests", "other_module")
+        changed = add_test_sources(other + module + other)
+        self.assertTrue(changed.startswith(other))
+        self.assertTrue(changed.endswith(other))
+        self.assertEqual(changed.count('"digitalis_ci_remaining_aggregate.cc"'), 1)
+        self.assertEqual(changed.count('"digitalis_ci_remaining_camera.cc"'), 1)
+        self.assertEqual(changed.count('"digitalis_ci_remaining_media.cc"'), 1)
+        self.assertNotIn('"digitalis_ci_remaining_libneuralnetworks.cc"', changed)
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
+        self.assertIn("artifacts/remaining-manifest.json results/remaining", workflow)
+        self.assertIn("custom-activity remaining-callback aggregate-return; do", workflow)
+
     def test_custom_receipts_exact_vector_count_and_separate_methods(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from custom_forwarding import cases, parse_case, callback_keys, window_keys

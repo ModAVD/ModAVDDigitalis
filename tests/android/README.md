@@ -382,3 +382,43 @@ hosted CI verifies every raw value and the existing coverage/negative
 controls. Dynamic proc-address, specialized array paths, other handwritten
 callbacks/aggregates and actual graphics operations are deliberately not
 part of this batch.
+
+## Batch 8 follow-up: remaining ordinary callbacks and aggregate return (draft)
+
+This separate test-only batch from #71 selects 28 previously pending
+ordinary named registrations, each with two independent valid local value
+vectors. Actual normal typed callbacks are taken from the prepared source
+registration and checked against public ARM64 function/callback argument
+and result types: AAudio (5), MediaNDK (5), Camera (1), BinderNDK (8).
+The actual registered typed trampoline calls a process-local fake host
+function, which calls the actual wrapped guest callback with owned
+synthetic context and ordinary arguments. The guest recorder observes
+each supplied scalar or opaque pointer, exact invocation count, and
+applicable return. Neither real Binder connections nor platform services,
+media devices or real applications are used. Opaque pointer bit transport
+is not a claim about their real pointee semantics.
+
+The separate handwritten fixture uses the six actual MediaNDK wrappers:
+image and buffer listeners, async codec callback (the four-function
+AAPCS64 structure by value), and data-source close/size/read callbacks.
+Two actual Camera availability register/unregister thunks use their
+original typed helper and compare callback argument/cookie/return values
+and registration/unregistration callback identity. The actual
+native_bridge_mallinfo wrapper returns all ten distinct bionic unsigned
+64-bit fields into the valid AAPCS64 indirect-return buffer. The public
+source metadata verifies the 80-byte structure and exact offsets.
+
+NeuralNetworks has no normal registered callback in the selected source
+tables. Variadic declarations are independently inventoried from actual
+public API metadata versus primary registrations; a guest-only exported
+declaration is never credited as executed. No new variadic key is
+declared checked. Other camera capture/extended structures, complex
+parcel/allocator callbacks and special typed paths remain pending.
+
+The independent host artifact has per-case raw expected/actual receipts,
+exact vector length, success record and statuses. The coverage summary
+classifies `ordinary-callback` and `aggregate-return` separately and
+retains the old scalar/custom tests and every negative control. Counts
+required=17,696 / declared checked=7,359 / pending=10,337 are the planned
+registry, not measured success. The full hosted CI and original shipping
+SHA comparison must still run after maintainer approval.
