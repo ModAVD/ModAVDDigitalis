@@ -24,9 +24,17 @@ constexpr uint32_t PackFcvtAwayArgs(const Args& args) {
   return args.ftype | (args.sf << 2) | ((args.op & 1) << 3) | (args.rn << 4) | (args.rd << 9);
 }
 
-// FCVTAS and FCVTAU to a general register. Round the magnitude before
-// applying signed or unsigned saturation. No host arithmetic should depend
-// on FPCR.RMode or raise a spurious IXC on an integral or invalid input.
+// SIMD scalar S and D use the same width for the input and the result.
+template <typename Args>
+constexpr uint32_t PackSimdFcvtAwayArgs(const Args& args) {
+  using O = decltype(args.opcode);
+  return args.size | (args.size << 2) | ((args.opcode == O::kFcvtau) << 3) |
+         (args.rn << 4) | (args.rd << 9);
+}
+
+// FCVTAS and FCVTAU round the magnitude before applying signed or unsigned
+// saturation. Avoid dependence on FPCR.RMode and spurious IXC on integral
+// or invalid inputs.
 inline uint64_t FcvtAway(ThreadState* state, uint32_t args, uint64_t bits) {
   const unsigned type = args & 3;
   const bool wide = args & 4;
@@ -82,6 +90,12 @@ inline void RunFcvtAway(ThreadState* state, uint32_t args) {
   const unsigned rn = (args >> 4) & 31;
   const uint64_t result = FcvtAway(state, args, static_cast<uint64_t>(state->cpu.v[rn]));
   if (rd != 31) state->cpu.x[rd] = result;
+}
+
+inline void RunSimdFcvtAway(ThreadState* state, uint32_t args) {
+  // V31 is an ordinary vector register. Read before writing for Vd == Vn.
+  const unsigned rn = (args >> 4) & 31;
+  state->cpu.v[args >> 9] = FcvtAway(state, args, static_cast<uint64_t>(state->cpu.v[rn]));
 }
 
 }  // namespace berberis

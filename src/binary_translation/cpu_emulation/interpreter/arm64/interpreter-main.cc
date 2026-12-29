@@ -158,6 +158,44 @@ float Interpreter::FiniteFmaSingle(float n, float m, float a) {
   asm volatile("cvtsd2ss %1, %0" : "=x"(result) : "x"(sum));
   return result;
 }
+
+// Called before the hardware FMA: a tentative rounded result would
+// already have set IXC. Retain the original host instruction on special
+// inputs, including unrelated NaNs in another lane of a vector.
+FmaVector FmaFlush(ThreadState* state, uint32_t kind, FmaVector a, FmaVector n, FmaVector m) {
+  Interpreter fp(state);
+  if (kind == kFnmsubD) {
+    auto low = [](FmaVector x) { return std::bit_cast<double>(static_cast<uint64_t>(
+        std::bit_cast<__uint128_t>(x))); };
+    double d = low(a), x = low(n), y = low(m);
+    if (std::isfinite(x) && std::isfinite(y)) {
+      d = fp.FcmlaDouble(-d, x, y);
+    } else {
+      asm volatile("vfmsub231sd %2, %1, %0" : "+x"(d) : "x"(x), "x"(y));
+    }
+    return std::bit_cast<FmaVector>(__uint128_t{std::bit_cast<uint64_t>(d)});
+  }
+  const bool vector = kind == kFmls4S;
+  FmaVector result{};
+  for (int i = 0; i < (vector ? 4 : 1); ++i) {
+    float d = a[i], x = n[i], y = m[i];
+    if (std::isfinite(d) && std::isfinite(x) && std::isfinite(y)) {
+      d = fp.FiniteFmaSingle(vector ? -x : x, y, vector ? d : -d);
+    } else if (vector) {
+      asm volatile("vfnmadd231ss %2, %1, %0" : "+x"(d) : "x"(x), "x"(y));
+    } else {
+      asm volatile("vfmsub231ss %2, %1, %0" : "+x"(d) : "x"(x), "x"(y));
+    }
+    result[i] = d;
+  }
+  return result;
+}
+
+void RunFnmsubDoubleFlush(ThreadState* state, uint32_t args) {
+  auto load = [&](unsigned reg) { return std::bit_cast<FmaVector>(state->cpu.v[reg & 31]); };
+  auto result = FmaFlush(state, kFnmsubD, load(args >> 15), load(args >> 5), load(args >> 10));
+  state->cpu.v[args & 31] = std::bit_cast<__uint128_t>(result);
+}
 #endif
 
 void RunFmaSingle(ThreadState* state, uint32_t args) {

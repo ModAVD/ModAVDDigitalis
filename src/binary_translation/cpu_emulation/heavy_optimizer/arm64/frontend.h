@@ -519,6 +519,7 @@ class HeavyOptimizerFrontend {
 
   void HalfBinary(HalfBinaryArgs args);
   void HalfFixed(HalfFixedArgs args);
+  void Fcvtxn(uint8_t rd, uint8_t rn, bool scalar, bool high);
   void HalfMinMaxNumber(HalfMinMaxArgs args);
   void FpDataProc2(const Decoder::FpDataProc2Args& args);
   void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args);
@@ -583,6 +584,7 @@ class HeavyOptimizerFrontend {
   // Advanced SIMD (Args-struct forms).
   //
 
+  void EmitFmaFlush(FpRegister a, FpRegister n, FpRegister m, uint32_t kind);
   void EmitSoftFcmla(uint32_t args);
   void EmitFcmla(FpRegister d, FpRegister n, FpRegister m, bool is_double, bool q);
   void AdvSimdFcma(const Decoder::FcmaArgs& args);

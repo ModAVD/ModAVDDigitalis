@@ -15,6 +15,7 @@
  */
 
 #include "berberis/interpreter/arm64/fcvt_away.h"
+#include "berberis/interpreter/arm64/fcvtxn.h"
 #include "berberis/interpreter/arm64/fjcvtzs.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 
@@ -1603,90 +1604,6 @@ class Interpreter {
     float f;
     memcpy(&f, &bits, 4);
     return f;
-  }
-
-  // Narrow one FP64 to FP32 with the ARMv8 "Round to Odd" mode (used only by
-  // FCVTXN / FCVTXN2). RtO is double-rounding-safe: take the
-  // round-toward-zero result, then if any source bits were discarded force
-  // the LSB of the result mantissa to 1. NaN propagates as a quiet FP32 NaN;
-  // ±Inf passes through; ±0 passes through. The overflow case returns
-  // ±FP32_MAX (round-toward-zero clamps the magnitude); the LSB of FP32_MAX
-  // is already 1, so RtO leaves it alone. Implemented with manual bit
-  // manipulation because there is no softfloat library in-tree and the C++
-  // compiler does not expose round-to-odd.
-  static uint32_t FpDoubleToFloatRtO(double d) {
-    uint64_t bits;
-    memcpy(&bits, &d, 8);
-    uint32_t sign = static_cast<uint32_t>((bits >> 63) & 1) << 31;
-    uint32_t exp_d = static_cast<uint32_t>((bits >> 52) & 0x7FF);
-    uint64_t mant_d = bits & ((1ULL << 52) - 1);
-
-    // NaN or ±Inf.
-    if (exp_d == 0x7FF) {
-      if (mant_d == 0) {
-        return sign | 0x7F800000u;
-      }
-      // Quiet NaN: keep top of payload, force quiet bit.
-      return sign | 0x7FC00000u | static_cast<uint32_t>(mant_d >> 29);
-    }
-
-    // ±0.
-    if (exp_d == 0 && mant_d == 0) {
-      return sign;
-    }
-
-    int32_t unbiased_exp;
-    uint64_t mant_full;
-    if (exp_d == 0) {
-      // FP64 subnormal: value = mant_d * 2^-1074. Treat as having
-      // unbiased exponent -1074 with no leading implicit bit. Any FP64
-      // subnormal is far below FP32 range so the result will be ±smallest
-      // FP32 denormal via the round-to-odd LSB fixup below.
-      unbiased_exp = -1074;
-      mant_full = mant_d;
-    } else {
-      unbiased_exp = static_cast<int32_t>(exp_d) - 1023;
-      mant_full = mant_d | (1ULL << 52);  // implicit 1 + 52 fraction bits
-    }
-
-    int32_t exp_f = unbiased_exp + 127;
-
-    // Overflow: round-toward-zero clamps to FP32_MAX = 0x7F7FFFFF, whose
-    // LSB is already 1 → odd, so RtO leaves it.
-    if (exp_f >= 0xFF) {
-      return sign | 0x7F7FFFFFu;
-    }
-
-    uint32_t mant_f;
-    bool any_discarded;
-    if (exp_f >= 1) {
-      // Normal FP32: top 23 bits of the 53-bit normalized mantissa.
-      mant_f = static_cast<uint32_t>((mant_full >> 29) & 0x7FFFFFu);
-      any_discarded = (mant_full & ((1ULL << 29) - 1)) != 0;
-      mant_f |= static_cast<uint32_t>(exp_f) << 23;
-    } else {
-      // Subnormal FP32 (or underflow to 0): shift mant_full right by
-      // (30 - exp_f) so the result lands in the FP32 denormal mantissa.
-      // For exp_f = 0, shift = 30; for exp_f <= -23, the mantissa zeros
-      // out and RtO forces the LSB to 1 → smallest denormal.
-      int32_t shift = 30 - exp_f;
-      if (shift >= 64) {
-        mant_f = 0;
-        any_discarded = (mant_full != 0);
-      } else {
-        mant_f = static_cast<uint32_t>(mant_full >> shift);
-        uint64_t mask = (shift == 0) ? 0 : ((1ULL << shift) - 1);
-        any_discarded = (mant_full & mask) != 0;
-      }
-    }
-
-    // RtO: if any low bits were discarded, force LSB to 1. (No-op if
-    // already 1.)
-    if (any_discarded) {
-      mant_f |= 1;
-    }
-
-    return sign | mant_f;
   }
 
   void Fhm(const Decoder::FhmArgs& args) {
@@ -3622,7 +3539,13 @@ class Interpreter {
       memcpy(&fm, &state_->cpu.v[rm], 8);
       memcpy(&fa, &state_->cpu.v[ra], 8);
       FpCheckFlushedInputs({fn, fm, fa});
-      double result = FpMulAdd(o1 ? -fa : fa, o0 != o1 ? -fn : fn, fm);
+      double result;
+      if (o1 && o0 && (state_->cpu.cached_fpcr & (1u << 24)) &&
+          !(std::bit_cast<uint64_t>(fa) & (uint64_t{kFmaDoubleLarge} << 32))) {
+        result = FcmlaDouble(-fa, fn, fm);
+      } else {
+        result = FpMulAdd(o1 ? -fa : fa, o0 != o1 ? -fn : fn, fm);
+      }
       state_->cpu.v[rd] = 0;
       memcpy(&state_->cpu.v[rd], &result, 8);
     } else {
@@ -5504,6 +5427,13 @@ class Interpreter {
     half_convert::RunFixed(state_, std::bit_cast<uint32_t>(args));
   }
 
+  void Fcvtxn(uint8_t rd, uint8_t rn, bool scalar, bool high) {
+    CHECK(!exception_raised_);
+    using namespace fcvtxn;
+    const auto form = scalar ? kScalar : high ? kHigh : kLow;
+    fcvtxn::Run(state_, rd | (rn << 5) | (form << 10));
+  }
+
   void HalfMinMaxNumber(HalfMinMaxArgs args) {
     CHECK(!exception_raised_);
     RunHalfMinMaxNumber(state_, std::bit_cast<uint32_t>(args));
@@ -5703,10 +5633,12 @@ class Interpreter {
         }
         break;
       }
-      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtzs:
-      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtzu:
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtas:
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtau:
+        result = FcvtAway(state_, PackSimdFcvtAwayArgs(args), static_cast<uint64_t>(src));
+        break;
+      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtzs:
+      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtzu:
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtns:
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtnu:
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtps:
@@ -5715,10 +5647,9 @@ class Interpreter {
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtmu: {
         using O = Decoder::AdvSimdScalarTwoRegMiscOpcode;
         O o = args.opcode;
-        bool is_unsigned = o == O::kFcvtzu || o == O::kFcvtau || o == O::kFcvtnu ||
+        bool is_unsigned = o == O::kFcvtzu || o == O::kFcvtnu ||
                            o == O::kFcvtpu || o == O::kFcvtmu;
         FpRound rmode = (o == O::kFcvtzs || o == O::kFcvtzu)   ? FpRound::kZero
-                        : (o == O::kFcvtas || o == O::kFcvtau) ? FpRound::kTiesAway
                         : (o == O::kFcvtns || o == O::kFcvtnu) ? FpRound::kNearest
                         : (o == O::kFcvtps || o == O::kFcvtpu) ? FpRound::kPlusInf
                                                                : FpRound::kMinusInf;
@@ -5892,16 +5823,8 @@ class Interpreter {
         memcpy(&result, &out, dst_esize);
         break;
       }
-      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtxn: {
-        // FCVTXN Sd, Dn — single-lane FP64→FP32 round-to-odd.
-        // Decoder pins args.size == 0b01 (FP64 source). Reuses the
-        // FpDoubleToFloatRtO helper shipped for vector FCVTXN.
-        double d;
-        memcpy(&d, &src, sizeof(d));
-        uint32_t f_bits = FpDoubleToFloatRtO(d);
-        memcpy(&result, &f_bits, sizeof(f_bits));
-        break;
-      }
+      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtxn:
+        return Fcvtxn(args.rd, args.rn, /*scalar=*/true, /*high=*/false);
       // scalar FRECPE / FRSQRTE: sz=args.size&1 selects single (0) vs double (1).
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFrecpe:
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFrsqrte: {
@@ -7694,25 +7617,6 @@ class Interpreter {
                                        args.q ? BfcvtForm::kHigh : BfcvtForm::kLow));
         return;
       }
-      // FCVTXN / FCVTXN2 (vector narrow FP64->FP32, RtO).
-      // Decoder pins size=01 (FP64 source). Q=0 writes 2 narrow FP32 lanes
-      // into Vd.s[0..1] (upper 64 bits zeroed); Q=1 writes Vd.s[2..3]
-      // (lower 64 bits preserved). Round-to-odd is computed by
-      // FpDoubleToFloatRtO from the FP64 bits — manual implementation
-      // because the host compiler does not expose RtO.
-      case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtxn: {
-        if (args.size != 0b01) { Undefined(); return; }
-        result = args.q ? state_->cpu.v[args.rd] : static_cast<__uint128_t>(0);
-        uint8_t dst_off = args.q ? 8 : 0;
-        for (uint8_t i = 0; i < 2; i++) {
-          double d;
-          memcpy(&d, reinterpret_cast<const uint8_t*>(&src) + i * 8, 8);
-          uint32_t f_bits = FpDoubleToFloatRtO(d);
-          memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 4, &f_bits, 4);
-        }
-        break;
-      }
-
       // Less critical ops: leave as undefined for now.
       default:
         Undefined();
@@ -9090,6 +8994,7 @@ class Interpreter {
 
  private:
   friend void RunFmaSingle(ThreadState*, uint32_t);
+  friend FmaVector FmaFlush(ThreadState*, uint32_t, FmaVector, FmaVector, FmaVector);
   friend FhmVector AccumulateFhm(ThreadState*, uint32_t, FhmVector, FhmVector, FhmVector);
   friend Bf16Vector AccumulateBf16(ThreadState*, uint32_t, Bf16Vector, Bf16Vector, Bf16Vector);
   friend void RunFpEstimate(ThreadState*, uint32_t);

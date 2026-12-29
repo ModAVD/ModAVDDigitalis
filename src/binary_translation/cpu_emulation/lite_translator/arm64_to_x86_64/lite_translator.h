@@ -40,6 +40,7 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/bfloat_convert.h"
 #include "berberis/interpreter/arm64/fcvt_away.h"
+#include "berberis/interpreter/arm64/fcvtxn.h"
 #include "berberis/interpreter/arm64/fjcvtzs.h"
 #include "berberis/interpreter/arm64/half_binary.h"
 #include "berberis/interpreter/arm64/half_compare.h"

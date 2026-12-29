@@ -43,6 +43,7 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/bfloat_convert.h"
 #include "berberis/interpreter/arm64/fcvt_away.h"
+#include "berberis/interpreter/arm64/fcvtxn.h"
 #include "berberis/interpreter/arm64/half_binary.h"
 #include "berberis/interpreter/arm64/half_compare.h"
 #include "berberis/interpreter/arm64/half_complex.h"
@@ -5678,6 +5679,58 @@ void HeavyOptimizerFrontend::FpFixedPointConversion(const Decoder::FpFixedPointA
   }
 }
 
+void HeavyOptimizerFrontend::EmitFmaFlush(FpRegister a,
+                                          FpRegister n,
+                                          FpRegister m,
+                                          uint32_t kind) {
+  auto* ir = builder_.ir();
+  auto* test = ir->NewBasicBlock();
+  auto* fast = ir->NewBasicBlock();
+  auto* slow = ir->NewBasicBlock();
+  auto* done = ir->NewBasicBlock();
+  slow->MarkAsCold();
+
+  Register control = std::get<0>(Gen<x86_64::MovlRegOp>(
+      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}));
+  Register flags = std::get<0>(Gen<x86_64::TestlRegImm>(control, int32_t{1 << 24}));
+  ir->AddEdge(builder_.bb(), fast);
+  ir->AddEdge(builder_.bb(), test);
+  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kZero, fast, test, flags);
+
+  builder_.StartBasicBlock(test);
+  // See kFmaDoubleLarge. Test only the active high words.
+  auto check = CopySimd(a).machine_reg();
+  GenRaw<x86_64::PslldXRegImm>(check, int8_t{1});
+  GenRaw<x86_64::PsrldXRegImm>(check, kind == kFnmsubD ? int8_t{28} : int8_t{30});
+  GenRaw<x86_64::PcmpeqdXRegXReg>(check, AllocZeroedSimdReg().machine_reg());
+  Register mask = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(check));
+  const int32_t active = kind == kFmls4S ? 15 : kind == kFnmsubD ? 2 : 1;
+  flags = std::get<0>(Gen<x86_64::TestlRegImm>(mask, active));
+  ir->AddEdge(test, slow);
+  ir->AddEdge(test, fast);
+  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, slow, fast, flags);
+
+  builder_.StartBasicBlock(fast);
+  if (kind == kFmls4S) {
+    GenRaw<x86_64::Vfnmadd231psXRegXRegXReg>(a.machine_reg(), n.machine_reg(), m.machine_reg());
+  } else if (kind == kFnmsubD) {
+    GenRaw<x86_64::Vfmsub231sdXRegXRegXReg>(a.machine_reg(), n.machine_reg(), m.machine_reg());
+  } else {
+    GenRaw<x86_64::Vfmsub231ssXRegXRegXReg>(a.machine_reg(), n.machine_reg(), m.machine_reg());
+  }
+  ir->AddEdge(fast, done);
+  builder_.Gen<berberis::Branch>(done);
+
+  builder_.StartBasicBlock(slow);
+  auto operands = std::tuple{x86_64::kMachineRegRBP, kind, a.machine_reg(),
+                             n.machine_reg(), m.machine_reg()};
+  auto [call, result] = builder_.GenCallImm(&FmaFlush, GetFlagsRegister(), operands, "FmaFlush");
+  GenRaw<x86_64::MovdqaXRegXReg>(a.machine_reg(), result[0]);
+  ir->AddEdge(slow, done);
+  builder_.Gen<berberis::Branch>(done);
+  builder_.StartBasicBlock(done);
+}
+
 // FMADD/FMSUB/FNMADD/FNMSUB (FP data-processing, 3 source) at S/D. Lowered to
 // the x86 FMA3 231-form ops, which — like ARM's fused multiply-add — round the
 // whole a+n*m once. A plain MUL+ADD would double-round and is wrong, so a host
@@ -5733,13 +5786,7 @@ void HeavyOptimizerFrontend::FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uin
           acc.machine_reg(), xmm_n.machine_reg(), xmm_m.machine_reg());
     }
   } else {  // FNMSUB
-    if (is_double) {
-      GenRaw<x86_64::Vfmsub231sdXRegXRegXReg>(
-          acc.machine_reg(), xmm_n.machine_reg(), xmm_m.machine_reg());
-    } else {
-      GenRaw<x86_64::Vfmsub231ssXRegXRegXReg>(
-          acc.machine_reg(), xmm_n.machine_reg(), xmm_m.machine_reg());
-    }
+    EmitFmaFlush(acc, xmm_n, xmm_m, is_double ? kFnmsubD : kFnmsubS);
   }
   SetVRegScalar(rd, acc, is_double);
 }
@@ -8277,6 +8324,8 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
       if (is_double) {
         GenRaw<x86_64::Vfnmadd231pdXRegXRegXReg>(
             xd.machine_reg(), xn.machine_reg(), xm.machine_reg());
+      } else if (args.q) {
+        EmitFmaFlush(xd, xn, xm, kFmls4S);
       } else {
         GenRaw<x86_64::Vfnmadd231psXRegXRegXReg>(
             xd.machine_reg(), xn.machine_reg(), xm.machine_reg());
@@ -12630,106 +12679,6 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
       return;
     }
 
-    // FCVTXN / FCVTXN2 Vd.2S/4S, Vn.2D (size=01): narrow 2 FP64 -> 2 FP32 with the
-    // ARMv8 "round to odd" mode. Round-to-odd = round-toward-zero, then force the
-    // result mantissa LSB to 1 whenever the conversion discarded any bits (this is the
-    // double-rounding-safe rounding FCVTXN mandates). Computed with pure SSE, no MXCSR
-    // (a mode flip is unsafe in a reordering backend): n = CVTPD2PS(x) (RNE), back =
-    // CVTPS2PD(n) (exact). A lane is FINITE-inexact where (x==x) AND (back!=x). For
-    // such a lane, step n one ULP toward zero iff RNE overshot (|back|>|x|) -- that
-    // recovers the round-toward-zero neighbor -- then OR the LSB. NaN passes through
-    // CVTPD2PS's qNaN untouched (bit-exact to the interpreter's
-    // sign|0x7FC00000|(mant>>29)); +/-Inf, +/-0 and exact lanes are not inexact so are
-    // untouched; a finite overflow makes RNE round to +/-Inf, which the overshoot step
-    // decrements to +/-FP32_MAX -- exactly ARM's clamped RtO result. The two FP64 lane
-    // masks are collapsed to n's two low 32-bit lanes with PSHUFD 0x08. Verified
-    // bit-exact vs interpreter FpDoubleToFloatRtO over 20M fuzz cases. size!=01 is not
-    // an FCVTXN encoding and bails. Q=0 stores Vd.low (upper zeroed); Q=1 (FCVTXN2)
-    // stores Vd.high preserving the low 64 -- both via SetVRegNarrow.
-    case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtxn: {
-      if (args.size != 0b01) {
-        UndefinedReturningVoid();
-        return;
-      }
-      FpRegister xn = AllocTempSimdReg();
-      builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);  // x = 2 doubles
-
-      // n = CVTPD2PS(x) (RNE);  back = CVTPS2PD(n) (exact widen).
-      FpRegister n = AllocTempSimdReg();
-      GenRaw<x86_64::Cvtpd2psXRegXReg>(n.machine_reg(), xn.machine_reg());
-      FpRegister back = AllocTempSimdReg();
-      GenRaw<x86_64::Cvtps2pdXRegXReg>(back.machine_reg(), n.machine_reg());
-
-      // force64 = (NOT (back==x)) AND (x==x)  -> finite-AND-inexact, per 64-bit lane.
-      FpRegister force = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(force.machine_reg(), back.machine_reg());
-      GenRaw<x86_64::CmpeqpdXRegXReg>(force.machine_reg(), xn.machine_reg());  // back==x
-      FpRegister ord = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(ord.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::CmpeqpdXRegXReg>(ord.machine_reg(), xn.machine_reg());   // x==x
-      GenRaw<x86_64::PandnXRegXReg>(force.machine_reg(), ord.machine_reg());  // ~force & ord
-
-      // over64 = |x| < |back|  (RNE rounded away from zero), per 64-bit lane.
-      FpRegister absm = AllocZeroedSimdReg();
-      GenRaw<x86_64::PcmpeqdXRegXReg>(absm.machine_reg(), absm.machine_reg());
-      GenRaw<x86_64::PsrlqXRegImm>(absm.machine_reg(), int8_t{1});  // 0x7FFF..F/qword
-      FpRegister over = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(over.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(over.machine_reg(), absm.machine_reg());  // |x|
-      FpRegister aback = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(aback.machine_reg(), back.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(aback.machine_reg(), absm.machine_reg());     // |back|
-      GenRaw<x86_64::CmpltpdXRegXReg>(over.machine_reg(), aback.machine_reg());  // |x|<|back|
-
-      // Collapse both 64-bit lane masks to 32-bit dword masks aligned with n's two low
-      // floats: PSHUFD 0x08 moves src dwords {0,2} into dwords {0,1}.
-      FpRegister force32 = FpRegister{
-          std::get<0>(Gen<x86_64::PshufdXRegXRegImm>(force.machine_reg(), int8_t{0x08}))};
-      FpRegister over32 = FpRegister{
-          std::get<0>(Gen<x86_64::PshufdXRegXRegImm>(over.machine_reg(), int8_t{0x08}))};
-
-      // Per-dword constant masks from an all-ones reg (self-Pcmpeq off a zeroed reg to
-      // satisfy the use-before-def lifetime check).
-      FpRegister ones = AllocZeroedSimdReg();
-      GenRaw<x86_64::PcmpeqdXRegXReg>(ones.machine_reg(), ones.machine_reg());
-      FpRegister signm = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(signm.machine_reg(), ones.machine_reg());
-      GenRaw<x86_64::PslldXRegImm>(signm.machine_reg(), int8_t{31});  // 0x80000000/dword
-      FpRegister magm = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(magm.machine_reg(), ones.machine_reg());
-      GenRaw<x86_64::PsrldXRegImm>(magm.machine_reg(), int8_t{1});  // 0x7FFFFFFF/dword
-      FpRegister onem = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(onem.machine_reg(), ones.machine_reg());
-      GenRaw<x86_64::PsrldXRegImm>(onem.machine_reg(), int8_t{31});  // 0x00000001/dword
-
-      // sign = n & 0x80000000 ; mag = n & 0x7FFFFFFF.
-      FpRegister sign = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(sign.machine_reg(), n.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), signm.machine_reg());
-      FpRegister mag = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(mag.machine_reg(), n.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(mag.machine_reg(), magm.machine_reg());
-
-      // dec = (over & force) & 1 -> step to the round-toward-zero neighbor.
-      FpRegister dec = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(dec.machine_reg(), over32.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(dec.machine_reg(), force32.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(dec.machine_reg(), onem.machine_reg());
-      GenRaw<x86_64::PsubdXRegXReg>(mag.machine_reg(), dec.machine_reg());
-
-      // orb = force & 1 -> round-to-odd (force LSB on inexact finite lanes).
-      FpRegister orb = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(orb.machine_reg(), force32.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(orb.machine_reg(), onem.machine_reg());
-      GenRaw<x86_64::PorXRegXReg>(mag.machine_reg(), orb.machine_reg());
-
-      // result = sign | mag (reconstructs n exactly for untouched lanes).
-      GenRaw<x86_64::PorXRegXReg>(mag.machine_reg(), sign.machine_reg());
-
-      SetVRegNarrow(args.rd, mag, args.q);
-      return;
-    }
-
     // FRECPE / FRSQRTE Vd.2S/4S, Vn. The FP64 and FP16 forms bail to lite.
     case Decoder::AdvSimdTwoRegMiscOpcode::kFrecpeV:
     case Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV:
@@ -13105,97 +13054,14 @@ void HeavyOptimizerFrontend::AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScala
     SetVRegFull(args.rd, xres, /*q=*/false);
     return;
   }
-  // FCVTAS / FCVTAU scalar (S): float -> integer, round-to-nearest ties-away.
-  // x86 ROUNDPS has no ties-away mode, so mirror the vector kFcvtasV/kFcvtauV
-  // FRINTA trick (see AdvSimdTwoRegMisc) on a lane-0-scrubbed source: per-lane
-  // addend = copysign(0.5, x) gated to 0 when |x| >= 2^23 (already integer),
-  // ADDPS, ROUNDPS imm=3 (trunc), then the FCVTZS (signed) / FCVTZU (unsigned)
-  // saturation/NaN fix-up. FP32 (size=00) only; FP16 (size=01) and D bail to
-  // lite (size&1 gate below). The scrubbed lanes 1.. are +0.0 -> 0, so the
-  // scalar Vd[127:32]=0 result is preserved by SetVRegFull q=false.
   if (args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtas ||
       args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtau) {
-    if ((args.size & 1) != 0) {
-      UndefinedReturningVoid();
-      return;
-    }
-    const bool is_unsigned =
-        (args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtau);
-    const int32_t vn_off_a =
-        GetVRegOffset(args.rn);
-    FpRegister xn = AllocTempSimdReg();
-    FpRegister copysign = AllocZeroedSimdReg();
-    FpRegister half = AllocTempSimdReg();
-    FpRegister abs_bits = AllocZeroedSimdReg();
-    builder_.GenGetSimd<16>(xn.machine_reg(), vn_off_a);
-    // Scrub to lane 0: keep the low 32 bits (the scalar float), zero bytes [15:4].
-    GenRaw<x86_64::PslldqXRegImm>(xn.machine_reg(), int8_t{12});
-    GenRaw<x86_64::PsrldqXRegImm>(xn.machine_reg(), int8_t{12});
-    // FRINTA dance (FP32 form).
-    GenRaw<x86_64::PcmpeqdXRegXReg>(abs_bits.machine_reg(), abs_bits.machine_reg());
-    GenRaw<x86_64::PsrldXRegImm>(abs_bits.machine_reg(), int8_t{1});         // 0x7FFFFFFF
-    GenRaw<x86_64::PandXRegXReg>(abs_bits.machine_reg(), xn.machine_reg());  // |bits|
-    GenRaw<x86_64::PcmpeqdXRegXReg>(copysign.machine_reg(), copysign.machine_reg());
-    GenRaw<x86_64::PslldXRegImm>(copysign.machine_reg(), int8_t{31});        // 0x80000000
-    GenRaw<x86_64::PandXRegXReg>(copysign.machine_reg(), xn.machine_reg());  // sign bit
-    Register gp_half = std::get<0>(Gen<x86_64::MovlRegImm>(static_cast<int32_t>(0x3EFFFFFF)));  // pred(0.5): 0.5 rounds 0.4999.. up
-    GenRaw<x86_64::MovdXRegReg>(half.machine_reg(), gp_half);
-    GenRaw<x86_64::PshufdXRegXRegImm>(half.machine_reg(), half.machine_reg(), int8_t{0x00});
-    GenRaw<x86_64::PorXRegXReg>(copysign.machine_reg(), half.machine_reg());  // sign|0.5
-    Register gp_pow = std::get<0>(Gen<x86_64::MovlRegImm>(static_cast<int32_t>(0x4B000000)));  // 2^23
-    GenRaw<x86_64::MovdXRegReg>(half.machine_reg(), gp_pow);
-    GenRaw<x86_64::PshufdXRegXRegImm>(half.machine_reg(), half.machine_reg(), int8_t{0x00});
-    GenRaw<x86_64::PcmpgtdXRegXReg>(half.machine_reg(),
-                                    abs_bits.machine_reg());                   // 1s where |x|<2^23
-    GenRaw<x86_64::PandXRegXReg>(copysign.machine_reg(), half.machine_reg());  // zero addend if int
-    GenRaw<x86_64::AddpsXRegXReg>(xn.machine_reg(), copysign.machine_reg());
-    GenRaw<x86_64::RoundpsXRegXRegImm>(xn.machine_reg(), xn.machine_reg(), int8_t{0x03});  // trunc
-    if (!is_unsigned) {
-      // FCVTZS .2S/.4S saturation fix-up.
-      FpRegister x_dst = AllocTempSimdReg();
-      FpRegister x_mask = AllocTempSimdReg();
-      FpRegister x_eqmin = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(x_dst.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::Cvttps2dqXRegXReg>(x_dst.machine_reg(), x_dst.machine_reg());
-      GenRaw<x86_64::MovdqaXRegXReg>(x_mask.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::CmpunordpsXRegXReg>(x_mask.machine_reg(), x_mask.machine_reg());
-      GenRaw<x86_64::PandnXRegXReg>(x_mask.machine_reg(), x_dst.machine_reg());
-      GenRaw<x86_64::MovdqaXRegXReg>(x_dst.machine_reg(), x_mask.machine_reg());
-      GenRaw<x86_64::PcmpeqdXRegXReg>(x_mask.machine_reg(), x_mask.machine_reg());
-      GenRaw<x86_64::PslldXRegImm>(x_mask.machine_reg(), int8_t{31});
-      GenRaw<x86_64::MovdqaXRegXReg>(x_eqmin.machine_reg(), x_dst.machine_reg());
-      GenRaw<x86_64::PcmpeqdXRegXReg>(x_eqmin.machine_reg(), x_mask.machine_reg());
-      GenRaw<x86_64::MovdqaXRegXReg>(x_mask.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::PsradXRegImm>(x_mask.machine_reg(), int8_t{31});
-      GenRaw<x86_64::PandnXRegXReg>(x_mask.machine_reg(), x_eqmin.machine_reg());
-      GenRaw<x86_64::PxorXRegXReg>(x_dst.machine_reg(), x_mask.machine_reg());
-      SetVRegFull(args.rd, x_dst, /*q=*/false);
-    } else {
-      // FCVTZU .2S/.4S saturation fix-up (offset-by-2^31 trick).
-      FpRegister x_dst = AllocTempSimdReg();
-      FpRegister x_pow31 = AllocTempSimdReg();
-      FpRegister x_needs_off = AllocTempSimdReg();
-      FpRegister x_scratch = AllocZeroedSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(x_dst.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::MaxpsXRegXReg>(x_dst.machine_reg(), x_scratch.machine_reg());
-      Register gp2 = std::get<0>(Gen<x86_64::MovlRegImm>(static_cast<int32_t>(0x4F000000)));
-      GenRaw<x86_64::MovdXRegReg>(x_pow31.machine_reg(), gp2);
-      GenRaw<x86_64::PshufdXRegXRegImm>(x_pow31.machine_reg(), x_pow31.machine_reg(), int8_t{0x00});
-      GenRaw<x86_64::MovdqaXRegXReg>(x_needs_off.machine_reg(), x_pow31.machine_reg());
-      GenRaw<x86_64::CmplepsXRegXReg>(x_needs_off.machine_reg(), x_dst.machine_reg());
-      GenRaw<x86_64::MovdqaXRegXReg>(x_scratch.machine_reg(), x_pow31.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(x_scratch.machine_reg(), x_needs_off.machine_reg());
-      GenRaw<x86_64::SubpsXRegXReg>(x_dst.machine_reg(), x_scratch.machine_reg());
-      GenRaw<x86_64::MovdqaXRegXReg>(x_scratch.machine_reg(), x_pow31.machine_reg());
-      GenRaw<x86_64::CmplepsXRegXReg>(x_scratch.machine_reg(), x_dst.machine_reg());
-      GenRaw<x86_64::Cvttps2dqXRegXReg>(x_dst.machine_reg(), x_dst.machine_reg());
-      GenRaw<x86_64::PcmpeqdXRegXReg>(x_pow31.machine_reg(), x_pow31.machine_reg());
-      GenRaw<x86_64::PslldXRegImm>(x_pow31.machine_reg(), int8_t{31});
-      GenRaw<x86_64::PandXRegXReg>(x_pow31.machine_reg(), x_needs_off.machine_reg());
-      GenRaw<x86_64::PorXRegXReg>(x_dst.machine_reg(), x_pow31.machine_reg());
-      GenRaw<x86_64::PorXRegXReg>(x_dst.machine_reg(), x_scratch.machine_reg());
-      SetVRegFull(args.rd, x_dst, /*q=*/false);
-    }
+    const bool wide = args.size == 1;
+    FpRegister src = GetVRegScalar(args.rn, wide);
+    Register bits = std::get<0>(Gen<x86_64::MovqRegXReg>(src.machine_reg()));
+    auto operands = std::tuple{x86_64::kMachineRegRBP, PackSimdFcvtAwayArgs(args), bits};
+    auto [call, result] = builder_.GenCallImm(&FcvtAway, GetFlagsRegister(), operands, "FcvtAway");
+    SetVRegScalarFromGp(args.rd, result[0], wide);
     return;
   }
   const bool is_fcvtzs =
@@ -15541,6 +15407,8 @@ void HeavyOptimizerFrontend::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVec
         if (fp_is_double) {
           GenRaw<x86_64::Vfnmadd231pdXRegXRegXReg>(
               fxd.machine_reg(), fxn.machine_reg(), fxm.machine_reg());
+        } else if (args.q) {
+          EmitFmaFlush(fxd, fxn, fxm, kFmls4S);
         } else {
           GenRaw<x86_64::Vfnmadd231psXRegXRegXReg>(
               fxd.machine_reg(), fxn.machine_reg(), fxm.machine_reg());
@@ -17701,6 +17569,63 @@ void HeavyOptimizerFrontend::HalfFixed(HalfFixedArgs args) {
   auto operands = std::tuple{x86_64::kMachineRegRBP, bits, std::bit_cast<uint32_t>(args)};
   auto [call, result] = builder_.GenCallImm(&half_convert::ConvertFixed, GetFlagsRegister(), operands);
   SetVRegScalarFromGp(args.rd, result[0], /*is_double=*/false);
+}
+
+void HeavyOptimizerFrontend::Fcvtxn(uint8_t rd, uint8_t rn, bool scalar, bool high) {
+  if (!success()) return;
+  using namespace fcvtxn;
+  const auto src = GetVRegVector(rn, true);
+  auto value = CopySimd(src).machine_reg();
+  if (scalar) GenRaw<x86_64::MovqXRegXReg>(value, value);
+  auto exponent = AllocTempSimdReg().machine_reg();
+  GenRaw<x86_64::PshufdXRegXRegImm>(exponent, value, static_cast<int8_t>(scalar ? 0x55 : 0xdd));
+  GenRaw<x86_64::PslldXRegImm>(exponent, int8_t{1});
+  GenRaw<x86_64::PsrldXRegImm>(exponent, int8_t{21});
+  GenRaw<x86_64::PadddXRegXReg>(exponent, EmitSplat32(0x80000000u - kFirst).machine_reg());
+  GenRaw<x86_64::PcmpgtdXRegXReg>(exponent, EmitSplat32(0x80000000u + kLast - kFirst).machine_reg());
+  auto mask = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(exponent));
+  auto flags = std::get<0>(Gen<x86_64::TestlRegReg>(mask, mask));
+  auto* ir = builder_.ir();
+  auto* slow = ir->NewBasicBlock();
+  auto* fast = ir->NewBasicBlock();
+  auto* done = ir->NewBasicBlock();
+  slow->MarkAsCold();
+  ir->AddEdge(builder_.bb(), slow);
+  ir->AddEdge(builder_.bb(), fast);
+  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, slow, fast, flags);
+
+  builder_.StartBasicBlock(fast);
+  auto out = AllocTempSimdReg();
+  auto exact = AllocTempSimdReg().machine_reg();
+  auto one = EmitSplat32(1).machine_reg();
+  // Match Lite: undo rounding away from zero, then jam the discarded bits.
+  GenRaw<x86_64::Cvtpd2psXRegXReg>(out.machine_reg(), value);
+  GenRaw<x86_64::Cvtps2pdXRegXReg>(exact, out.machine_reg());
+  GenRaw<x86_64::CmpeqpdXRegXReg>(exact, value);
+  GenRaw<x86_64::PshufdXRegXRegImm>(exact, exact, int8_t{8});
+  GenRaw<x86_64::PsrlqXRegImm>(value, int8_t{29});
+  GenRaw<x86_64::PshufdXRegXRegImm>(value, value, int8_t{8});
+  GenRaw<x86_64::PxorXRegXReg>(value, out.machine_reg());
+  GenRaw<x86_64::PandXRegXReg>(value, one);
+  GenRaw<x86_64::PsubdXRegXReg>(out.machine_reg(), value);
+  GenRaw<x86_64::PandnXRegXReg>(exact, one);
+  GenRaw<x86_64::PorXRegXReg>(out.machine_reg(), exact);
+  ir->AddEdge(fast, done);
+  builder_.Gen<berberis::Branch>(done);
+
+  builder_.StartBasicBlock(slow);
+  using Vector = float __attribute__((vector_size(16), may_alias));
+  auto compute = +[](ThreadState* state, uint32_t mode, Vector x) -> uint64_t {
+    return Apply(state, static_cast<Form>(mode), std::bit_cast<__uint128_t>(x));
+  };
+  const auto form = scalar ? kScalar : high ? kHigh : kLow;
+  auto operands = std::tuple{x86_64::kMachineRegRBP, static_cast<uint32_t>(form), src.machine_reg()};
+  auto [call, result] = builder_.GenCallImm(compute, GetFlagsRegister(), operands);
+  GenRaw<x86_64::MovqXRegReg>(out.machine_reg(), result[0]);
+  ir->AddEdge(slow, done);
+  builder_.Gen<berberis::Branch>(done);
+  builder_.StartBasicBlock(done);
+  SetVRegNarrow(rd, out, high);
 }
 
 void HeavyOptimizerFrontend::HalfMinMaxNumber(HalfMinMaxArgs args) {

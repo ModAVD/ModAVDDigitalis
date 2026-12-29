@@ -428,7 +428,21 @@
     } else if (o1 && !o0) {
       as_.Vfnmsub231sd(xmm_a, xmm_n, xmm_m);
     } else {
+      auto* fast = as_.MakeLabel();
+      auto* done = as_.MakeLabel();
+      as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3}, int8_t{1});
+      as_.Jcc(Condition::kZero, *fast);
+      as_.Movl(as_.rax, {.base = as_.rbp, .disp = src_a_off + 4});
+      as_.Testl(as_.rax, int32_t{kFmaDoubleLarge});
+      as_.Jcc(Condition::kNotZero, *fast);
+      CallFpHelper(RunFnmsubDoubleFlush,
+                   PackFmaSingleArgs(rd, rn, rm, ra, false, true),
+                   CaptureCallerSavedRegs());
+      as_.Movsd(xmm_a, {.base = as_.rbp, .disp = VRegOffset(rd)});
+      as_.Jmp(*done);
+      as_.Bind(fast);
       as_.Vfmsub231sd(xmm_a, xmm_n, xmm_m);
+      as_.Bind(done);
     }
     StoreFpResult(rd, xmm_a, 8);
   }

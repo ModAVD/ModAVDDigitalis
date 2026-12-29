@@ -1,5 +1,27 @@
 # Known scalar FP discrepancies
 
+### Rounding and flush-to-zero ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+Relative to `9989d76`, 233 instruction and consumer-chain cases covered
+143,032 fixed inputs per mode. The [native Arm recordings](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484)
+and QEMU 11.1.4 agreed byte for byte (seed 54017). The table counts a
+test and mode as one row, and a single input in one mode as one observation.
+
+| Operation | Rows removed | Rows reduced | Observations fully corrected | Observations partially corrected |
+|---|---:|---:|---:|---:|
+| Scalar SIMD FCVTAS and FCVTAU (S, D) | 12 | 0 | 1,103 | 0 |
+| FCVTXN and FCVTXN2 | 21 | 0 | 942 | 0 |
+| FMLS .4S (including indexed) and FNMSUB (S, D) | 74 | 296 | 8,216 | 378 |
+| Total | 107 | 296 | 10,261 | 378 |
+
+All changes to the multiply-subtract results and flags occurred with
+FPCR.FZ set. For each partially corrected observation, every changed
+32-bit lane now matches the reference and every changed FPSR bit removes
+a previous difference. The remaining errors still count as failures.
+All earlier dictionary entries kept their indices. The two double-precision
+SIMD FCVTAS/FCVTAU cases and scalar FCVTXN now run in Heavy in two-gear
+mode. No other execution path changed in these 51 shards.
+
 ### ARM64 half-precision arithmetic ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
 
 Relative to `9989d76`, the following 312 encodings and their instruction

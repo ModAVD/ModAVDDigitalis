@@ -880,6 +880,9 @@ class SemanticsPlayer {
         default: break;
       }
     }
+    if (args.opcode == O::kFcvtxn) {
+      return listener_->Fcvtxn(args.rd, args.rn, /*scalar=*/false, args.q);
+    }
     listener_->AdvSimdTwoRegMisc(args);
   }
 
@@ -898,6 +901,9 @@ class SemanticsPlayer {
         case O::kFcmltZero: return emit(HalfMaskArgs::kLt);
         default: break;
       }
+    }
+    if (args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtxn) {
+      return listener_->Fcvtxn(args.rd, args.rn, /*scalar=*/true, /*high=*/false);
     }
     listener_->AdvSimdScalarTwoRegMisc(args);
   }
