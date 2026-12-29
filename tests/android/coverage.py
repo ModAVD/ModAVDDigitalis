@@ -15,7 +15,7 @@ from platform_health import health_errors
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "tests/programs"))
 import argv0_fixture
-PROGRAM_KNOWN_KEYS = {f"program:exec-argv0-{case}" for case in argv0_fixture.CASES}
+PROGRAM_KEYS = {f"program:exec-argv0-{case}" for case in argv0_fixture.CASES}
 TABLE = "proxy/trampolines_arm64_to_x86_64-inl.h"
 
 
@@ -447,7 +447,7 @@ def collect_receipts(directory, image, declared, corrupt):
                        for suite, aggregate in upstream_check.ENTRIES.items()}
     upstream_keys = set().union(*upstream_groups.values())
     resolve_keys = resolve_check.selected() & declared
-    program_keys = PROGRAM_KNOWN_KEYS & declared
+    program_keys = PROGRAM_KEYS & declared
     assignments = {"boot": boot_keys, "app": declared - boot_keys - program_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - c9_keys - upstream_keys - resolve_keys}
     if program_keys:
         assignments["program"] = program_keys
@@ -477,7 +477,7 @@ def collect_receipts(directory, image, declared, corrupt):
                 errors.append(f"{shard}: actual default bridge setup did not verify")
             try:
                 program_report = json.loads((path.parent / "argv0/results.json").read_text())
-                if expected_keys != PROGRAM_KNOWN_KEYS:
+                if expected_keys != PROGRAM_KEYS:
                     raise ValueError("Incomplete declared ordinary display-name cases")
                 for row in receipt.get("results", []):
                     key = row.get("entry")
@@ -641,10 +641,7 @@ def collect_receipts(directory, image, declared, corrupt):
         error = measurement_error(entry, row, failed_platform)
         if error is None:
             done.add(entry)
-            if row["status"] == "known wrong":
-                print(f"Measured known wrong: {entry} (not correct)")
-            else:
-                print(f"Matched value: {entry}")
+            print(f"Matched value: {entry}")
         else:
             errors.append(error)
             if error == f"Value mismatch: {entry}":
@@ -657,8 +654,6 @@ def measurement_error(entry, row, failed_platform):
     status = row["status"]
     if entry in failed_platform:
         return f"Unverified: {entry}: environment failure; {status}: {row.get('diagnostic', '')}"
-    if entry in PROGRAM_KNOWN_KEYS:
-        return None if argv0_fixture.android_known_measurement(entry, row) else f"Value mismatch: {entry}"
     if status != "observed":
         return f"Unverified: {entry}: test target/fixture failure (platform stable): {status}: {row.get('diagnostic','')}"
     if not same_value(row["actual"], row["expected"]):
@@ -734,13 +729,12 @@ def main():
     regression -= active
     missing_scenarios -= active
     undeclared = declared ^ done
-    wrong = {key for key in done if results[key].get("status") == "known wrong"}
     if args.table:
         args.table.write_text("item\tstatus\n" + "".join(
-            f"{item}\t{('known-wrong' if item in wrong else 'value-checked' if item in done else 'pending' if item in pending else 'missing/failed')}\n"
+            f"{item}\t{('value-checked' if item in done else 'pending' if item in pending else 'missing/failed')}\n"
             for item in sorted(required)))
 
-    print(f"required={len(required)} value-checked={len(done - wrong)} known-wrong={len(wrong)} explicitly pending={len(pending)}")
+    print(f"required={len(required)} value-checked={len(done)} explicitly pending={len(pending)}")
     counts = measured_counts(done)
     print("measured by method: " + " ".join(f"{key}={value}" for key, value in counts.items()))
     print(f"returned-to-pending={len(returns[0])} historical-return-events={len(returned)} "

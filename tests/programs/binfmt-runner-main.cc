@@ -64,7 +64,7 @@ int main(int argc, char* argv[], char* envp[]) {
 #endif
   std::string error;
   const char* guest_argv[] = {argv[3], argv[4], nullptr};
-  if (!berberis::Run(nullptr, nullptr, argc - 3, guest_argv, guest_env.data(), &error)) {
+  if (!berberis::Run(argv[2], nullptr, nullptr, argc - 3, guest_argv, guest_env.data(), &error)) {
     std::fprintf(stderr, "B6 exec fixture runner failed: %s\n", error.c_str());
     return 125;
   }

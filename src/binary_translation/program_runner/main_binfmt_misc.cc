@@ -27,7 +27,10 @@ int main(int argc, const char* argv[], [[maybe_unused]] char* envp[]) {
     return 0;
   }
   std::string error_msg;
+  // The kernel puts the path of the program into argv[1]. The arguments of the program start
+  // behind it, and its argv[0] need not be a path at all.
   if (!berberis::Run(
+          argv[1],
           /* vdso_path */ nullptr,
           /* loader_path */ nullptr,
           argc - 2,

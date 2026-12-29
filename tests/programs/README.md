@@ -781,21 +781,14 @@ executable or change product Run(). The Android program matrix shard
 uses the existing exact installed-component and system-registration checks,
 then the ordinary shell identity, with the same verified ARM ELF and native
 receipts. Each failure or missing field is retained independently, and
-the real CI matrix is a hard gate. The first full run verified the native results and measured three failures in
-each translated mode and on Android. The exact known-error registry
-`argv0-known-failures.json` requires the entire diagnostic (only the
-individual case directory is normalized), actual status 125 for the
-test-only Linux launcher or 255 for the Android product, and exactly one
-initial own-process observation. Missing, changed, additional, or newly
-successful results fail the gate; native values must remain correct.
-Android records these three as measured known-wrong, not value-correct,
-with both independent native and actual raw receipts. Linux also recorded
-all three independently in each translated mode in completed CI 52455682675.
-The separate Linux named-case results are measured known-wrong. In Batch 8
-the generic table is wired to recheck the raw native and actual receipts
-for the three tested names; run 52520811650 shows them as known wrong in every
-mode. The not-reached replaced-image identity and distinct executable-name
-case remain explicitly untested, and no known-wrong result counts as correct.
+the real CI matrix is a hard gate. The first full runs (52455682675 and
+52520811650) verified the native results and measured all three names as wrong
+in each translated mode and on Android: the runner looked for the program under
+its argv[0]. It now uses the path that the kernel gives it, and there is no list
+of known errors for these cases any more: each one has to match the native
+receipt. The generic table rechecks the raw native and actual receipts for the
+three names. The replaced-image identity and distinct executable-name items
+remain listed as untested.
 
 The same run measured the ordinary self-signal reset query retaining the
 old test handler, and the owned symlink stat returning the observed run-time
@@ -874,11 +867,9 @@ coverage, not a measured result until the exact hosted CI succeeds.
   at every instruction or in an exact optimization tier.
 - The aggregate now imports the three previously separate ordinary Linux
   display-name receipts and independently rechecks their raw native and
-  actual records against the existing exact registry. Only those three
-  names count as measured known-wrong. A missing, changed or unexpectedly
-  successful raw receipt fails, without erasing other cases. The
-  not-reached replaced-image identity and distinct executable-name case
-  remain pending. The separate fixture and its known values are unchanged.
+  actual records. A missing, changed or wrong raw receipt fails, without
+  erasing other cases. The replaced-image identity and distinct
+  executable-name items remain pending.
 
 The actual comparison has new ordinary pipe and signal-number mutations
 in existing category-specific negative controls. Synthetic quick checks

@@ -21,75 +21,7 @@ IMAGE = "b7-image/arm-target"
 TEXT_NAME = "display-name.txt"
 TEXT = b"Ordinary display-name fixture, not an executable.\n"
 ROW = struct.Struct("<IIqII")
-
-
-KNOWN_PATH = Path(__file__).with_name("argv0-known-failures.json")
-KNOWN_MODES = ("interpret-only", "lite-translate-or-interpret", "two-gear", "android")
-
-
-def known_registry():
-    doc = json.loads(KNOWN_PATH.read_text(encoding="utf-8"))
-    if set(doc) != {"run", "head", "cases"} or type(doc["run"]) is not int or not re.fullmatch(r"[a-f0-9]{40}", doc["head"]):
-        raise ValueError("Invalid display-name known-error provenance")
-    entries = doc["cases"]
-    if set(entries) != set(KNOWN_MODES):
-        raise ValueError("Missing or unexpected display-name known-error mode")
-    for mode, cases in entries.items():
-        if set(cases) != set(CASES):
-            raise ValueError(f"Incomplete display-name known-error registry: {mode}")
-        for value in cases.values():
-            if (set(value) != {"exit", "stderr", "records"} or
-                    type(value["exit"]) is not int or
-                    not isinstance(value["stderr"], str) or
-                    value["records"] != "one-pre-exec-getpid"):
-                raise ValueError("Invalid exact display-name known-error entry")
-    return entries
-
-
-def observed_failure(raw, stderr, rc, directory):
-    kind = None
-    if len(raw) == ROW.size:
-        nr, label, value, thread, rnd = ROW.unpack(raw)
-        if (nr, label, thread, rnd) == (172, 410, 0, 0) and value > 0:
-            kind = "one-pre-exec-getpid"
-    try:
-        # The only variable text is the exact case directory, not arbitrary
-        # prefixes, paths, lines, whitespace, or other diagnostics.
-        message = stderr.decode("utf-8")
-        message = None if "<CASE_DIR>" in message else message.replace(directory, "<CASE_DIR>")
-    except UnicodeError:
-        message = None
-    return {"exit": rc, "stderr": message, "records": kind}
-
-
-def adjudicate(mode, case, row, raw, stderr):
-    actual = observed_failure(raw, stderr, row["actual"]["exit"], row["directory"])
-    want = known_registry()[mode][case]
-    row["known_observed"] = actual
-    row["known_wrong"] = not row["passed"] and actual == want
-    if not row["known_wrong"]:
-        row["errors"].append("known display-name failure changed or unexpectedly passed")
-    return row
-
-
-def failed_normalized(rc):
-    return {"argc": None, "argv0": None, "exact_name": None,
-            "pid_preserved": False, "image_is_owned_target": False, "exit": rc}
-
-
-def android_known_measurement(entry, row):
-    case = entry.removeprefix("program:exec-argv0-")
-    if case not in CASES or entry != "program:exec-argv0-" + case:
-        return False
-    want = known_registry()["android"][case]
-    def same(left, right):
-        return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
-
-    return (row.get("status") == "known wrong"
-            and same(row.get("known_observed"), want)
-            and same(row.get("expected"), expected(CASES[case]))
-            and same(row.get("actual"), failed_normalized(want["exit"])))
-
+LINUX_MODES = ("interpret-only", "lite-translate-or-interpret", "two-gear")
 
 
 def save(path, data):
@@ -226,15 +158,10 @@ def local(probe, work, out, mode, runner, root, reference):
                 row = retain(out, case, raw, err, None, str(directory), name)
                 row["errors"].append(type(error).__name__)
                 row["passed"] = False
-            if mode != "native":
-                adjudicate(mode, case, row, (out / f"{case}.bin").read_bytes(),
-                           (out / f"{case}.err").read_bytes())
             report["cases"][case] = row
             save(out / "results.json", report)
-            print(f"{mode}/{case}: {row['actual']}, "
-                  f"known wrong={row.get('known_wrong', False)}, errors={row['errors']}", flush=True)
-    return all(row["passed"] if mode == "native" else row["known_wrong"]
-               for row in report["cases"].values())
+            print(f"{mode}/{case}: {row['actual']}, errors={row['errors']}", flush=True)
+    return all(row["passed"] for row in report["cases"].values())
 
 
 def android(probe, reference, out, serial, adb, check_platform, remote):
@@ -271,7 +198,7 @@ def android(probe, reference, out, serial, adb, check_platform, remote):
                 if row["actual"] != baseline["cases"][case]["actual"]:
                     row["errors"].append("different from independent ARM native receipt")
                     row["passed"] = False
-                adjudicate("android", case, row, result.stdout, result.stderr)
+
             except (OSError, ValueError, sp.SubprocessError) as error:
                 raw = getattr(error, "stdout", None) or b""
                 err = getattr(error, "stderr", None) or b""
@@ -288,8 +215,6 @@ def android(probe, reference, out, serial, adb, check_platform, remote):
                 row = retain(out, case, raw, err, rc, directory, name)
                 row["errors"].append(str(error))
                 row["passed"] = False
-                row["known_wrong"] = False
-                row["known_observed"] = observed_failure(raw, err, rc, directory)
             report["cases"][case] = row
             save(out / "results.json", report)
             print(f"android/{case}: {row['actual']}, errors={row['errors']}", flush=True)
@@ -312,13 +237,11 @@ def verify_android_case(base, program_report, stored, case):
     if fresh["actual"] != native["cases"][case]["actual"]:
         fresh["errors"].append("different from independent ARM native receipt")
         fresh["passed"] = False
-    adjudicate("android", case, fresh, raw, stderr)
-    if fresh != old or not fresh["known_wrong"]:
-        raise ValueError("Android raw display-name failure differs from the exact observed registry")
-    if (stored.get("expected") != native["cases"][case]["actual"] or
-            stored.get("actual") != fresh["actual"] or
-            stored.get("known_observed") != fresh["known_observed"] or
-            not android_known_measurement("program:exec-argv0-" + case, stored)):
+    if fresh != old or not fresh["passed"]:
+        raise ValueError("Android raw display-name receipt is wrong or differs from its report")
+    if (stored.get("status") != "observed" or
+            stored.get("expected") != native["cases"][case]["actual"] or
+            stored.get("actual") != fresh["actual"]):
         raise ValueError("Android display-name summary differs from raw evidence")
 
 
@@ -332,7 +255,7 @@ LINUX_COVERAGE = {
 
 def linux_raw_case(base, mode, native, report, case):
     """Recheck a previously retained ordinary name receipt; run no guest."""
-    if mode not in KNOWN_MODES[:-1] or report.get("mode") != mode:
+    if mode not in LINUX_MODES or report.get("mode") != mode:
         raise ValueError("Wrong Linux ordinary-display receipt identity")
     if set(report.get("cases", {})) != set(CASES):
         raise ValueError("Missing or unexpected Linux display-name case")
@@ -347,19 +270,17 @@ def linux_raw_case(base, mode, native, report, case):
     if fresh["actual"] != native["cases"][case]["actual"]:
         fresh["errors"].append("different from independent ARM native receipt")
         fresh["passed"] = False
-    adjudicate(mode, case, fresh, raw, stderr)
-    if fresh != old or not fresh["known_wrong"]:
-        raise ValueError("Linux ordinary raw receipt differs from exact observed registry")
+    if fresh != old or not fresh["passed"]:
+        raise ValueError("Linux ordinary raw receipt is wrong or differs from its report")
 
 
 def linux_coverage_receipts(reports, available_modes):
     """Three specific display names; no new execution or unobserved identity claims."""
-    modes = KNOWN_MODES[:-1]
     result = {item: ["not run"] * 4 for item in LINUX_COVERAGE.values()}
     errors = []
     reference = None
     references_agree = True
-    for index, mode in enumerate(modes, 1):
+    for index, mode in enumerate(LINUX_MODES, 1):
         if mode not in available_modes:
             continue  # the normal shard-presence gate reports this
         base = reports / f"programs-report-{mode}-syscalls"
@@ -381,7 +302,7 @@ def linux_coverage_receipts(reports, available_modes):
                 result[item][index] = "failed"
                 errors.append(f"{mode}/{case}: invalid ordinary display-name result: {error}")
             else:
-                result[item][index] = "known wrong"
+                result[item][index] = "value checked"
     if reference is not None and references_agree:
         for statuses in result.values():
             statuses[0] = "value checked"
@@ -395,8 +316,7 @@ def main():
     parser.add_argument("--probe", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--mode", choices=("native", "interpret-only",
-                                          "lite-translate-or-interpret", "two-gear"), required=True)
+    parser.add_argument("--mode", choices=("native", *LINUX_MODES), required=True)
     parser.add_argument("--runner", type=Path)
     parser.add_argument("--root", type=Path)
     parser.add_argument("--reference", type=Path)
