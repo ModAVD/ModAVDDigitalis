@@ -63,6 +63,16 @@ ACameraManager_ExtendedAvailabilityCallbacks* ToHostACameraManager_ExtendedAvail
       WrapGuestFunction(GuestType(guest_callback->onCameraAccessPrioritiesChanged),
                         "onCameraAccessPrioritiesChanged-callback");
 
+  // typedef void (*ACameraManager_PhysicalCameraAvailabilityCallback)(void* context,
+  //                                                                   const char* cameraId,
+  //                                                                   const char* physicalCameraId);
+  host_callback->onPhysicalCameraAvailable =
+      WrapGuestFunction(GuestType(guest_callback->onPhysicalCameraAvailable),
+                        "onPhysicalCameraAvailable-callback");
+  host_callback->onPhysicalCameraUnavailable =
+      WrapGuestFunction(GuestType(guest_callback->onPhysicalCameraUnavailable),
+                        "onPhysicalCameraUnavailable-callback");
+
   memset(&(host_callback->reserved), 0, sizeof(host_callback->reserved));
 
   return host_callback;

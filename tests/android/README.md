@@ -654,7 +654,8 @@ registered known error, so a wrong value fails its job.
 The two extended camera availability registrations also check two fields that
 the thunk leaves on its stack. The product's own conversion fills a structure
 whose bytes are known beforehand, and the test copies the two fields as memory:
-each must be empty or the wrapper of the guest's callback. It never calls them.
+each must be the wrapper of the guest's callback, or empty when the guest has
+none. It never calls them.
 For `ACameraManager_openSharedCamera` the run only records what the host gets in
 `onClientSharedAccessPriorityChanged`; see `fields` in `d12-results.json`.
 
