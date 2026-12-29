@@ -378,37 +378,20 @@
   //   FNMADD -> Vfnmsub231(ss|sd) : -(Rn*Rm) - Ra  = -(Ra + Rn*Rm)
   //   FNMSUB -> Vfmsub231(ss|sd)  :  Rn*Rm - Ra
   //
-  // FP16 (ftype=11) is JIT-lifted via FP16 -> FP32 -> FP64 and dispatched
-  // through the SD form of VFMADD/VFNMADD/VFMSUB/VFNMSUB.  The interpreter
-  // does the multiply-add in binary64 then narrows once to FP16 (single
-  // rounding); binary64's 53-bit mantissa holds (binary16 * binary16) +
-  // binary16 exactly, so an FP32-only round-trip would double-round on
-  // some inputs.
+  // FP16 goes through HalfFma. Single precision uses the fused helper.
   void FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra,
                    uint8_t ftype, bool o1, bool o0) {
-    if (ftype != 0b00 && ftype != 0b01 && ftype != 0b11) {
+    if (ftype == 0b00) {
+      EmitFmaSingle(PackFmaSingleArgs(rd, rn, rm, ra, o0 != o1, o1));
+      return;
+    }
+    if (ftype != 0b01 || !host_platform::kHasFMA) {
       success_ = false;
       return;
     }
-    if (ftype == 0b00 || !host_platform::kHasFMA) {
-      if (ftype == 0b00) {
-        EmitFmaSingle(PackFmaSingleArgs(rd, rn, rm, ra, o0 != o1, o1));
-        return;
-      }
-      success_ = false;
-      return;
-    }
-    if (ftype == 0b11 && !host_platform::kHasF16C) {
-      success_ = false;
-      return;
-    }
-    const bool is_double = (ftype == 0b01);
-    const bool is_half = (ftype == 0b11);
-
     const int32_t src_n_off = VRegOffset(rn);
     const int32_t src_m_off = VRegOffset(rm);
     const int32_t src_a_off = VRegOffset(ra);
-    const int32_t dst_off = VRegOffset(rd);
 
     SimdRegister xmm_n = AllocTempSimdReg();
     if (!success()) { return; }
@@ -417,87 +400,51 @@
     SimdRegister xmm_a = AllocTempSimdReg();
     if (!success()) { return; }
 
-    if (is_double) {
-      // One source may still be in the register of the previous result.
-      SimdRegister* forwarded = CanForwardFp(ra, 8)    ? &xmm_a
-                                : CanForwardFp(rn, 16) ? &xmm_n
-                                : CanForwardFp(rm, 16) ? &xmm_m
-                                                       : nullptr;
-      if (forwarded != nullptr) {
-        const SimdRegister value = ForwardedFp();
-        SimdRegister* holder = value == xmm_a   ? &xmm_a
-                               : value == xmm_n ? &xmm_n
-                               : value == xmm_m ? &xmm_m
-                                                : nullptr;
-        if (holder != nullptr) {
-          std::swap(*holder, *forwarded);
-        } else {
-          as_.Movaps(*forwarded, value);
-        }
+    // One source may still be in the register of the previous result.
+    SimdRegister* forwarded = CanForwardFp(ra, 8)    ? &xmm_a
+                              : CanForwardFp(rn, 16) ? &xmm_n
+                              : CanForwardFp(rm, 16) ? &xmm_m
+                                                     : nullptr;
+    if (forwarded != nullptr) {
+      const SimdRegister value = ForwardedFp();
+      SimdRegister* holder = value == xmm_a   ? &xmm_a
+                             : value == xmm_n ? &xmm_n
+                             : value == xmm_m ? &xmm_m
+                                              : nullptr;
+      if (holder != nullptr) {
+        std::swap(*holder, *forwarded);
+      } else {
+        as_.Movaps(*forwarded, value);
       }
-      if (forwarded != &xmm_n) as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
-      if (forwarded != &xmm_m) as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
-      if (forwarded != &xmm_a) as_.Movsd(xmm_a, {.base = Assembler::rbp, .disp = src_a_off});
-    } else if (is_half) {
-      // FP16 -> FP32 -> FP64 lift.  Pxor + Pinsrw isolates the 16-bit
-      // input in lane 0 with FP16 +0.0 in lanes 1..3; Vcvtph2ps then
-      // produces FP32 [value, 0, 0, 0]; Vcvtps2pd narrows the low 2
-      // FP32 lanes to 2 FP64 lanes [FP64(value), FP64(0)].  The
-      // preserved FP64(0) in lane 1 is consumed by the Vcvtpd2ps narrow
-      // below and produces an FP32 +0.0 lane that Vcvtps2ph rounds to
-      // FP16 +0.0 — matching the AArch64 zero-extend semantic for Hd.
-      as_.Pxor(xmm_n, xmm_n);
-      as_.Pinsrw(xmm_n, {.base = Assembler::rbp, .disp = src_n_off}, int8_t{0});
-      as_.Vcvtph2ps(xmm_n, xmm_n);
-      as_.Vcvtps2pd(xmm_n, xmm_n);
-      as_.Pxor(xmm_m, xmm_m);
-      as_.Pinsrw(xmm_m, {.base = Assembler::rbp, .disp = src_m_off}, int8_t{0});
-      as_.Vcvtph2ps(xmm_m, xmm_m);
-      as_.Vcvtps2pd(xmm_m, xmm_m);
-      as_.Pxor(xmm_a, xmm_a);
-      as_.Pinsrw(xmm_a, {.base = Assembler::rbp, .disp = src_a_off}, int8_t{0});
-      as_.Vcvtph2ps(xmm_a, xmm_a);
-      as_.Vcvtps2pd(xmm_a, xmm_a);
-    } else {
-      as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
-      as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
-      as_.Movss(xmm_a, {.base = Assembler::rbp, .disp = src_a_off});
     }
+    if (forwarded != &xmm_n) as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
+    if (forwarded != &xmm_m) as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
+    if (forwarded != &xmm_a) as_.Movsd(xmm_a, {.base = Assembler::rbp, .disp = src_a_off});
 
-    // FP16 dispatches through the SD form because the value is already
-    // binary64 in lane 0 after the Vcvtph2ps + Vcvtps2pd lift.
-    const bool use_double_fma = is_double || is_half;
     if (!o1 && !o0) {
-      if (use_double_fma) as_.Vfmadd231sd(xmm_a, xmm_n, xmm_m);
-      else as_.Vfmadd231ss(xmm_a, xmm_n, xmm_m);
+      as_.Vfmadd231sd(xmm_a, xmm_n, xmm_m);
     } else if (!o1 && o0) {
-      if (use_double_fma) as_.Vfnmadd231sd(xmm_a, xmm_n, xmm_m);
-      else as_.Vfnmadd231ss(xmm_a, xmm_n, xmm_m);
+      as_.Vfnmadd231sd(xmm_a, xmm_n, xmm_m);
     } else if (o1 && !o0) {
-      if (use_double_fma) as_.Vfnmsub231sd(xmm_a, xmm_n, xmm_m);
-      else as_.Vfnmsub231ss(xmm_a, xmm_n, xmm_m);
+      as_.Vfnmsub231sd(xmm_a, xmm_n, xmm_m);
     } else {
-      if (use_double_fma) as_.Vfmsub231sd(xmm_a, xmm_n, xmm_m);
-      else as_.Vfmsub231ss(xmm_a, xmm_n, xmm_m);
+      auto* fast = as_.MakeLabel();
+      auto* done = as_.MakeLabel();
+      as_.Testb({.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr) + 3}, int8_t{1});
+      as_.Jcc(Condition::kZero, *fast);
+      as_.Movl(as_.rax, {.base = as_.rbp, .disp = src_a_off + 4});
+      as_.Testl(as_.rax, int32_t{kFmaDoubleLarge});
+      as_.Jcc(Condition::kNotZero, *fast);
+      CallFpHelper(RunFnmsubDoubleFlush,
+                   PackFmaSingleArgs(rd, rn, rm, ra, false, true),
+                   CaptureCallerSavedRegs());
+      as_.Movsd(xmm_a, {.base = as_.rbp, .disp = VRegOffset(rd)});
+      as_.Jmp(*done);
+      as_.Bind(fast);
+      as_.Vfmsub231sd(xmm_a, xmm_n, xmm_m);
+      as_.Bind(done);
     }
-
-    if (is_half) {
-      // Narrow FP64 -> FP32 -> FP16.  Vcvtpd2ps writes 2 FP32 lanes into
-      // the low 64 bits and zeroes the upper 64; lane 1 was FP64 +0.0
-      // (preserved by the SD FMA above), so the resulting FP32 has +0.0
-      // in lanes 1..3.  Vcvtps2ph rounds 4 FP32 -> 4 FP16 and zeroes the
-      // upper 64 bits: lane 0 = FP16(FMA result), lanes 1..3 = FP16(+0.0)
-      // = 0.  Storing the full 128 bits gives the correct Hd layout
-      // (result in bits[15:0], all other bits zero).
-      as_.Vcvtpd2ps(xmm_a, xmm_a);
-      as_.Vcvtps2ph(xmm_a, xmm_a, int8_t{0});
-      as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_a);
-      return;
-    }
-
-    // ARM zero-extends Vd above the result lane. The scalar load of Ra
-    // cleared the upper lanes of xmm_a and the FMA left them alone.
-    StoreFpResult(rd, xmm_a, is_double ? 8 : 4);
+    StoreFpResult(rd, xmm_a, 8);
   }
 
   // FMOV (scalar, immediate): JIT - load a FP constant into SIMD register

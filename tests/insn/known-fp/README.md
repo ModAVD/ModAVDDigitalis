@@ -1,5 +1,81 @@
 # Known scalar FP discrepancies
 
+### Integer conversion ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+For 299 encodings and their consumer chains, the 353 cases contained
+55,158 inputs per mode. The [native Arm recordings](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484)
+and QEMU 11.1.4 agreed byte for byte (seed 54017). The table counts an
+input in one mode as one observation. Each removed row now passes in its
+original execution tier. The other rows retain their original entries.
+
+| Conversion | Rows removed | Corrected observations |
+|---|---:|---:|
+| FCVTNS and FCVTNU to general or vector registers | 265 | 18,871 |
+| Half-precision FCVTMS, FCVTPS, FCVTPU and fixed-point FCVTZS, FCVTZU | 141 | 14,523 |
+| Unsigned integer to double, rounding down | 75 | 444 |
+
+### Half-precision comparisons and rounding ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+With seed 54017, 155 encodings and their consumer chains covered 188 cases
+and 81,106 inputs per mode. The regenerated programs used the same input
+bytes as the [native Arm run](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484).
+QEMU 11.1.4 reproduced the recorded answers. Each mode cleared all 188
+rows, including the two FRINTM cases that only differed in the NaN payload
+with DN enabled. The 86,003 corrected observations across the three modes
+break down as follows.
+
+| Operation | Rows removed | Corrected observations |
+|---|---:|---:|
+| FMAX, FMIN, FMAXP, FMINP | 288 | 76,269 |
+| FACGE, FACGT | 138 | 4,019 |
+| FRINTI, FRINTM, FRINTP, FRINTX | 138 | 5,715 |
+
+### Rounding and flush-to-zero ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+Relative to `9989d76`, 233 instruction and consumer-chain cases covered
+143,032 fixed inputs per mode. The [native Arm recordings](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484)
+and QEMU 11.1.4 agreed byte for byte (seed 54017). The table counts a
+test and mode as one row, and a single input in one mode as one observation.
+
+| Operation | Rows removed | Rows reduced | Observations fully corrected | Observations partially corrected |
+|---|---:|---:|---:|---:|
+| Scalar SIMD FCVTAS and FCVTAU (S, D) | 12 | 0 | 1,103 | 0 |
+| FCVTXN and FCVTXN2 | 21 | 0 | 942 | 0 |
+| FMLS .4S (including indexed) and FNMSUB (S, D) | 74 | 296 | 8,216 | 378 |
+| Total | 107 | 296 | 10,261 | 378 |
+
+All changes to the multiply-subtract results and flags occurred with
+FPCR.FZ set. For each partially corrected observation, every changed
+32-bit lane now matches the reference and every changed FPSR bit removes
+a previous difference. The remaining errors still count as failures.
+All earlier dictionary entries kept their indices. The two double-precision
+SIMD FCVTAS/FCVTAU cases and scalar FCVTXN now run in Heavy in two-gear
+mode. No other execution path changed in these 51 shards.
+
+### ARM64 half-precision arithmetic ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+Relative to `9989d76`, the following 312 encodings and their instruction
+chains matched all 203,641 fixed inputs in each of the three modes. The
+same inputs (seed 54017) were checked against the native Arm recordings
+from [run 52443114484](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484)
+and a fresh run of QEMU 11.1.4. Both references agreed byte for byte.
+
+| Half-precision operations | Encodings | Variant/mode rows removed | Wrong observations resolved |
+|---|---:|---:|---:|
+| FADD, FADDP, FSUB, FABD | 36 | 123 | 21,120 |
+| FMUL, FMULX, FNMUL, FDIV | 34 | 138 | 31,824 |
+| FMADD, FMSUB, FNMADD, FNMSUB, FMLA, FMLS | 94 | 315 | 117,996 |
+| FRECPS, FRSQRTS | 27 | 102 | 43,309 |
+| FCMLA, including indexed pairs | 97 | 357 | 120,337 |
+| FCADD | 17 | 96 | 24,492 |
+| FSQRT | 7 | 27 | 2,445 |
+| Total | 312 | 1,158 | 361,523 |
+
+In two-gear mode, 245 variants now run in Heavy instead of Lite.
+Every retained row kept its exact input fingerprint, failing case numbers,
+execution tier and register differences. Half-precision FRINT
+operations remain outside this update.
+
 ### BF16 accumulation, complex multiply-add and FP16 min/max ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
 
 The baseline is `8e8d19d`. The three modes ran the same fixed inputs (seed 54017)

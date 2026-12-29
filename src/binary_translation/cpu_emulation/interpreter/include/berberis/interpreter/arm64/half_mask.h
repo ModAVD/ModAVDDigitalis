@@ -24,19 +24,26 @@ inline HalfMaskVector CompareHalfLanes(ThreadState* state,
   const auto args = std::bit_cast<HalfMaskArgs>(packed);
   const auto lhs = std::bit_cast<Lanes>(n);
   const auto rhs = std::bit_cast<Lanes>(m);
+  // FACGE and FACGT compare magnitudes. Clear only the sign bits,
+  // leaving signaling NaNs and FZ16 handling to the same comparison.
+  const bool absolute =
+      args.predicate == HalfMaskArgs::kAbsGe || args.predicate == HalfMaskArgs::kAbsGt;
+  const uint16_t mask = absolute ? 0x7fff : 0xffff;
   Lanes result{};
   for (unsigned i = 0; i < args.lanes; ++i) {
     // FCMEQ raises IOC only for signaling NaNs. Ordered comparisons
     // raise it for either kind, even if the result mask is already zero.
-    const Result order = half_compare::Compare(lhs[i],
-                                                args.zero ? 0 : rhs[i],
+    const Result order = half_compare::Compare(lhs[i] & mask,
+                                                args.zero ? 0 : (rhs[i] & mask),
                                                 args.predicate != HalfMaskArgs::kEq,
                                                 state->cpu.cached_fpcr,
                                                 state->cpu.emulated_fpsr);
     bool match = false;
     switch (args.predicate) {
       case HalfMaskArgs::kEq: match = order == Result::kEqual; break;
+      case HalfMaskArgs::kAbsGe:
       case HalfMaskArgs::kGe: match = order == Result::kGreater || order == Result::kEqual; break;
+      case HalfMaskArgs::kAbsGt:
       case HalfMaskArgs::kGt: match = order == Result::kGreater; break;
       case HalfMaskArgs::kLe: match = order == Result::kLess || order == Result::kEqual; break;
       case HalfMaskArgs::kLt: match = order == Result::kLess; break;

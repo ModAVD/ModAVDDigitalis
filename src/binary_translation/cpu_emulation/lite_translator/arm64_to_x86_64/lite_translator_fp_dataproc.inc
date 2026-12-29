@@ -125,6 +125,69 @@
     as_.Bind(done);
   }
 
+  // Match the heavy path: handle negative inputs and FZ16/DN in the
+  // shared helper, and follow MXCSR.RC in both hardware rounding steps.
+  void HalfSqrt(uint8_t rd, uint8_t rn, uint8_t lanes) {
+    auto exact = [&] {
+      CallFpHelper(half_arithmetic::RunSqrt, rd | (rn << 5) | (lanes << 10), CaptureCallerSavedRegs());
+    };
+    if (!host_platform::kHasF16C) return exact();
+    auto* slow = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    SimdRegister lo = AllocTempSimdReg();
+    SimdRegister hi = AllocTempSimdReg();
+    SimdRegister signs = AllocTempSimdReg();
+    if (!success()) return;
+
+    as_.Movl(as_.rax, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
+    as_.Testl(as_.rax, int32_t{half_arithmetic::kSqrtControl});
+    as_.Jcc(Condition::kNotZero, *slow);
+    if (lanes == 1) {
+      as_.Pxor(lo, lo);
+      as_.Pinsrw(lo, {.base = as_.rbp, .disp = VRegOffset(rn)}, int8_t{0});
+    } else {
+      as_.Movq(lo, {.base = as_.rbp, .disp = VRegOffset(rn)});
+    }
+    as_.Vcvtph2ps(lo, lo);
+    if (lanes == 8) {
+      as_.Movq(hi, {.base = as_.rbp, .disp = VRegOffset(rn) + 8});
+      as_.Vcvtph2ps(hi, hi);
+      as_.Movdqa(signs, lo);
+      as_.Por(signs, hi);
+    }
+    as_.Movmskps(as_.rax, lanes == 8 ? signs : lo);
+    as_.Testl(as_.rax, as_.rax);
+    as_.Jcc(Condition::kNotZero, *slow);
+    as_.Sqrtps(lo, lo);
+    as_.Vcvtps2ph(lo, lo, int8_t{4});
+    if (lanes == 8) {
+      as_.Sqrtps(hi, hi);
+      as_.Vcvtps2ph(hi, hi, int8_t{4});
+      as_.Punpcklqdq(lo, hi);
+    }
+    StoreVReg(rd, lo);
+    as_.Jmp(*done);
+    as_.Bind(slow);
+    exact();
+    as_.Bind(done);
+  }
+
+  // Widening with F16C cannot see FPCR.FZ16 or FPCR.DN. Handle
+  // those controls before a subnormal can raise IXC in FRINTX.
+  Assembler::Label* GuardHalfFrint(uint8_t rd, uint8_t rn, unsigned lanes, int8_t imm) {
+    using namespace half_arithmetic;
+    if (imm != kMinus && imm != kPlus && imm != kExact && imm != kCurrent) return nullptr;
+    auto* fast = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    as_.Movl(as_.rax, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
+    as_.Testl(as_.rax, int32_t{kFrintControl});
+    as_.Jcc(Condition::kZero, *fast);
+    CallFpHelper(RunFrint, rd | (rn << 5) | (lanes << 10) | (imm << 14), CaptureCallerSavedRegs());
+    as_.Jmp(*done);
+    as_.Bind(fast);
+    return done;
+  }
+
   void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args) {
     // JIT path for FP one-source ops across FP16/FP32/FP64.
     //
@@ -132,8 +195,7 @@
     //   FABS / FNEG   : sign-bit clear / flip via GP register mask
     //                   (0x7FFF / 0x8000 for FP16, 0x7FFFFFFF / 0x80000000
     //                   for FP32, sign byte at +7 for FP64).
-    //   FSQRT         : SQRTSS / SQRTSD natively at FP32/FP64; F16C
-    //                   round-trip with SQRTSS at FP16.
+    //   FSQRT         : SQRTSS / SQRTSD at FP32/FP64. HalfSqrt handles FP16.
     //   FRINTN/M/P/Z/X/I :  ROUNDSS / ROUNDSD natively at FP32/FP64;
     //                   F16C round-trip with ROUNDSS at FP16.
     //   FRINTA        : see EmitFrinta.
@@ -150,11 +212,6 @@
     //     11 = zero (FRINTZ)
     //   FRINTX uses current FPCR and signals Inexact -> imm 0x04.
     //   FRINTI uses current FPCR without raising Inexact -> imm 0x0C
-    //
-    // The F16C round-trip is exact for FP16 FSQRT / FRINT* because
-    // binary32's 24-bit mantissa fully covers a single-rounding narrowing
-    // from any FP16 unary result; the only rounding is at VCVTPS2PH (RNE,
-    // matching ARM default FPCR.RMode=0).
 
     int32_t src_offset = VRegOffset(args.rn);
     int32_t dst_offset = VRegOffset(args.rd);
@@ -192,7 +249,7 @@
         return;
       }
 
-      // FSQRT, FRINT*, and FCVT-from-half need F16C; bail to interpreter
+      // FRINT* and FCVT-from-half need F16C; bail to interpreter
       // if absent.
       if (!host_platform::kHasF16C) { success_ = false; return; }
 
@@ -224,9 +281,7 @@
       }
 
       int8_t round_imm = 0;
-      bool is_sqrt = false;
       switch (args.opcode) {
-        case 0b000011: is_sqrt = true; break;       // FSQRT
         case 0b001100: break;                       // FRINTA
         case 0b001000: round_imm = 0x08; break;     // FRINTN
         case 0b001001: round_imm = 0x0A; break;     // FRINTP
@@ -240,14 +295,13 @@
           return;
       }
 
+      auto* done = GuardHalfFrint(args.rd, args.rn, 1, round_imm);
       SimdRegister xmm = AllocTempSimdReg();
       if (!success()) { return; }
       as_.Pxor(xmm, xmm);
       as_.Pinsrw(xmm, {.base = Assembler::rbp, .disp = src_offset}, int8_t{0});
       as_.Vcvtph2ps(xmm, xmm);
-      if (is_sqrt) {
-        as_.Sqrtss(xmm, xmm);
-      } else if (args.opcode == 0b001100) {
+      if (args.opcode == 0b001100) {
         EmitFrinta(xmm, /*is_double=*/false);
         if (!success()) return;
       } else {
@@ -255,6 +309,7 @@
       }
       as_.Vcvtps2ph(xmm, xmm, int8_t{0});
       as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm);
+      if (done) as_.Bind(done);
       return;
     }
 
@@ -495,19 +550,131 @@
     return true;
   }
 
-  // FP arithmetic JIT
-  //
-  // FP16 (ftype=0b11) lowering: F16C round-trip.
-  //   PINSRW [src] -> XMM lane0       (load the 16-bit half, upper lanes zero)
-  //   VCVTPH2PS XMM, XMM              (widen 4 halves->4 singles; lanes 1-3 are zero)
-  //   <op>SS    XMM, XMM              (perform the binary op in single precision)
-  //   VCVTPS2PH XMM, XMM, imm=0       (narrow back, RNE, ignore MXCSR)
-  //   MOVDQU [dst], XMM               (store 128 bits: result in low 16, rest zero)
-  //
-  // The round-trip is exact for FADD/FSUB/FMUL/FDIV because binary32's 24-bit
-  // mantissa fully covers a single-rounding narrowing from any FP16 op result.
-  // RNE matches the ARM default rounding mode (FPCR.RMode=0, ties-to-even).
-  // F16C is part of the IvyBridge+ baseline; bail to interpreter if absent.
+  // Packed F16C path for binary half arithmetic. Replicate scalar inputs
+  // before widening so inactive lanes cannot raise an exception.
+  void HalfBinary(HalfBinaryArgs args) {
+    using B = HalfBinaryArgs;
+    const auto exact = [&] {
+      CallFpHelper(half_arithmetic::RunBinary, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+    };
+    if (!host_platform::kHasF16C) return exact();
+    auto* slow = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    const bool pair = args.op == B::kPairAdd;
+    const bool wide = args.lanes == 8;
+    const bool scalar = args.lanes == 1;
+    SimdRegister a = AllocTempSimdReg();
+    SimdRegister b = AllocTempSimdReg();
+    SimdRegister c = AllocTempSimdReg();
+    SimdRegister d = AllocTempSimdReg();
+    SimdRegister t = AllocTempSimdReg();
+    SimdRegister mask = AllocTempSimdReg();
+    if (!success()) return;
+    as_.Movl(as_.rax, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
+    as_.Testl(as_.rax, int32_t{half_arithmetic::kFz16});
+    as_.Jcc(Condition::kNotZero, *slow);
+    auto splat = [&](uint32_t bits) {
+      as_.Movl(as_.rax, static_cast<int32_t>(bits));
+      as_.Movd(t, as_.rax);
+      as_.Pshufd(t, t, int8_t{0});
+    };
+    auto load = [&](SimdRegister v, uint8_t reg, bool high, bool indexed, bool divisor, bool rotate = false) {
+      int start = indexed ? args.index - 1 : high ? 4 : 0;
+      as_.Movq(v, {.base = as_.rbp, .disp = VRegOffset(reg) + (start & 4) * 2});
+      if (scalar || indexed) {
+        as_.Pshuflw(v, v, static_cast<int8_t>(pair ? 0x44 : (start & 3) * 0x55));
+      }
+      if (rotate) {
+        as_.Pshuflw(v, v, static_cast<int8_t>(0xb1));
+        splat(args.rot == 1 ? 0x8000u : 0x80000000u);
+        as_.Pxor(v, t);
+      }
+      as_.Vcvtph2ps(v, v);
+      // Maximize the signless magnitudes, keeping the exponent in bits 31:24.
+      as_.Movdqa(t, v);
+      as_.Pslld(t, int8_t{1});
+      as_.Pmaxud(mask, t);
+      if (divisor) {
+        SimdRegister zero = AllocTempSimdReg();
+        if (!success()) return;
+        as_.Pxor(zero, zero);
+        as_.Pcmpeqd(t, zero);
+        as_.Por(mask, t);
+      }
+    };
+    as_.Pxor(mask, mask);
+    load(a, args.rn, false, false, false);
+    load(b, args.rm, false, args.index, args.op == B::kDiv, args.rot);
+    if (wide) {
+      load(c, args.rn, true, false, false);
+      load(d, args.rm, true, args.index, args.op == B::kDiv, args.rot);
+      if (pair) std::swap(b, c);
+    }
+    if (!success()) return;
+    auto check = [&] {
+      as_.Movmskps(as_.rax, mask);
+      as_.Testl(as_.rax, as_.rax);
+      as_.Jcc(Condition::kNotZero, *slow);
+    };
+    as_.Psrld(mask, int8_t{24});
+    splat(255);
+    as_.Pcmpeqd(mask, t);
+    check();
+    auto compute = [&](SimdRegister x, SimdRegister y) {
+      switch (args.op) {
+        case B::kPairAdd: as_.Haddps(x, y); break;
+        case B::kAdd: as_.Addps(x, y); break;
+        case B::kAbsDiff:
+        case B::kSub: as_.Subps(x, y); break;
+        case B::kDiv: as_.Divps(x, y); break;
+        default: as_.Mulps(x, y); break;
+      }
+    };
+    compute(a, b);
+    if (wide) compute(c, d);
+    // Add/subtract are exact for tiny half results. For multiply and
+    // divide guard the tininess-before-rounding boundary as in FCVT.
+    if (args.op != B::kAdd && args.op != B::kSub && args.op != B::kAbsDiff && !pair) {
+      splat(half_convert::kBoundary);
+      auto boundary = [&](SimdRegister bits, SimdRegister x) {
+        as_.Movdqa(bits, x);
+        as_.Pslld(bits, int8_t{1});
+        as_.Psrld(bits, int8_t{15});
+        as_.Pcmpeqd(bits, t);
+      };
+      boundary(mask, a);
+      if (wide) {
+        boundary(d, c);
+        as_.Por(mask, d);
+      }
+      check();
+    }
+    as_.Vcvtps2ph(a, a, int8_t{4});
+    if (wide) {
+      as_.Vcvtps2ph(c, c, int8_t{4});
+      as_.Punpcklqdq(a, c);
+    }
+    if (args.op == B::kAbsDiff) {
+      splat(0x7fff7fff);
+      as_.Pand(a, t);
+    }
+    if (scalar) {
+      as_.Pcmpeqd(t, t);
+      as_.Psrldq(t, int8_t{14});
+      as_.Pand(a, t);
+      if (args.op == B::kNegMul) {
+        as_.Psllw(t, int8_t{15});
+        as_.Pxor(a, t);
+      }
+    }
+    as_.Movdqu({.base = as_.rbp, .disp = VRegOffset(args.rd)}, a);
+    as_.Jmp(*done);
+    as_.Bind(slow);
+    exact();
+    as_.Bind(done);
+  }
+
+  // HalfBinary and HalfMinMax handle valid half operations before this lowering.
   void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args) {
     // Only handle single (ftype=00), double (ftype=01), and half (ftype=11).
     if (args.ftype == 0b10) { Undefined(); return; }

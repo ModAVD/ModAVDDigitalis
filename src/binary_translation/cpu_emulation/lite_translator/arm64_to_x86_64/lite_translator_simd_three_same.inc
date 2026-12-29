@@ -1351,91 +1351,41 @@
       case Decoder::AdvSimdThreeSameOpcode::kFsubV:
       case Decoder::AdvSimdThreeSameOpcode::kFmulV:
       case Decoder::AdvSimdThreeSameOpcode::kFdivV: {
-        // FP16 vector FADD/FSUB/FMUL/FDIV via F16C round-trip (below).
         // FP32 (.2S/.4S) and FP64 (.2D) lower directly to SSE2 packed FP
         // arithmetic: ADDPS/PD, SUBPS/PD, MULPS/PD, DIVPS/PD.  args.size=0
         // selects FP32 (4-byte lanes); args.size=1 selects FP64 (8-byte
         // lanes; the decoder already rejects sz=1 with Q=0).
-        if (!args.is_fp16) {
-          const bool is_double = (args.size & 1);
-          SimdRegister xn = AllocTempSimdReg();
-          SimdRegister xm = AllocTempSimdReg();
-          if (!success()) { return; }
-          LoadFpBinary(xn, xm, args.rn, args.rm, args.q ? 16 : 8);
-          // A narrow load clears unused lanes, but DIVPS on those zeroes
-          // would still raise invalid. Duplicate only the active operands.
-          if (!args.q && args.opcode == Decoder::AdvSimdThreeSameOpcode::kFdivV) {
-            as_.Punpcklqdq(xn, xn);
-            as_.Punpcklqdq(xm, xm);
-          }
-          if (is_double) {
-            switch (args.opcode) {
-              case Decoder::AdvSimdThreeSameOpcode::kFaddV: as_.Addpd(xn, xm); break;
-              case Decoder::AdvSimdThreeSameOpcode::kFsubV: as_.Subpd(xn, xm); break;
-              case Decoder::AdvSimdThreeSameOpcode::kFmulV: as_.Mulpd(xn, xm); break;
-              case Decoder::AdvSimdThreeSameOpcode::kFdivV: as_.Divpd(xn, xm); break;
-              default: success_ = false; return;
-            }
-          } else {
-            switch (args.opcode) {
-              case Decoder::AdvSimdThreeSameOpcode::kFaddV: as_.Addps(xn, xm); break;
-              case Decoder::AdvSimdThreeSameOpcode::kFsubV: as_.Subps(xn, xm); break;
-              case Decoder::AdvSimdThreeSameOpcode::kFmulV: as_.Mulps(xn, xm); break;
-              case Decoder::AdvSimdThreeSameOpcode::kFdivV: as_.Divps(xn, xm); break;
-              default: success_ = false; return;
-            }
-          }
-          // .2S (q=0, FP32 only) zeroes the upper 64 bits of the destination.
-          if (!args.q) MaskLow64(xn);
-          StoreFpResult(args.rd, xn, args.q ? 16 : 8);
-          return;
-        }
-        if (!host_platform::kHasF16C) { Undefined(); return; }
+        const bool is_double = (args.size & 1);
         SimdRegister xn = AllocTempSimdReg();
         SimdRegister xm = AllocTempSimdReg();
         if (!success()) { return; }
-        auto fp_op = [&](SimdRegister dst, SimdRegister src) {
-          switch (args.opcode) {
-            case Decoder::AdvSimdThreeSameOpcode::kFaddV: as_.Addps(dst, src); break;
-            case Decoder::AdvSimdThreeSameOpcode::kFsubV: as_.Subps(dst, src); break;
-            case Decoder::AdvSimdThreeSameOpcode::kFmulV: as_.Mulps(dst, src); break;
-            case Decoder::AdvSimdThreeSameOpcode::kFdivV: as_.Divps(dst, src); break;
-            default: break;  // unreachable
-          }
-        };
-        if (!args.q) {
-          // .4H: 4 FP16 lanes in low 64 bits of each operand.
-          as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
-          as_.Vcvtph2ps(xn, xn);
-          as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
-          as_.Vcvtph2ps(xm, xm);
-          fp_op(xn, xm);
-          as_.Vcvtps2ph(xn, xn, int8_t{0});
-          // Vcvtps2ph auto-zeroes upper 64 bits.
-          as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
-        } else {
-          // .8H: process low 4 lanes, then high 4 lanes, then recombine.
-          SimdRegister xn_hi = AllocTempSimdReg();
-          SimdRegister xm_hi = AllocTempSimdReg();
-          if (!success()) { return; }
-          as_.Movdqu(xn_hi, {.base = Assembler::rbp, .disp = vn_off});
-          as_.Movdqa(xn, xn_hi);
-          as_.Vcvtph2ps(xn, xn);
-          as_.Psrldq(xn_hi, int8_t{8});
-          as_.Vcvtph2ps(xn_hi, xn_hi);
-          as_.Movdqu(xm_hi, {.base = Assembler::rbp, .disp = vm_off});
-          as_.Movdqa(xm, xm_hi);
-          as_.Vcvtph2ps(xm, xm);
-          as_.Psrldq(xm_hi, int8_t{8});
-          as_.Vcvtph2ps(xm_hi, xm_hi);
-          fp_op(xn, xm);
-          fp_op(xn_hi, xm_hi);
-          as_.Vcvtps2ph(xn, xn, int8_t{0});
-          as_.Vcvtps2ph(xn_hi, xn_hi, int8_t{0});
-          as_.Pslldq(xn_hi, int8_t{8});
-          as_.Por(xn, xn_hi);
-          as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+        LoadFpBinary(xn, xm, args.rn, args.rm, args.q ? 16 : 8);
+        // A narrow load clears unused lanes, but DIVPS on those zeroes
+        // would still raise invalid. Duplicate only the active operands.
+        if (!args.q && args.opcode == Decoder::AdvSimdThreeSameOpcode::kFdivV) {
+          as_.Punpcklqdq(xn, xn);
+          as_.Punpcklqdq(xm, xm);
         }
+        if (is_double) {
+          switch (args.opcode) {
+            case Decoder::AdvSimdThreeSameOpcode::kFaddV: as_.Addpd(xn, xm); break;
+            case Decoder::AdvSimdThreeSameOpcode::kFsubV: as_.Subpd(xn, xm); break;
+            case Decoder::AdvSimdThreeSameOpcode::kFmulV: as_.Mulpd(xn, xm); break;
+            case Decoder::AdvSimdThreeSameOpcode::kFdivV: as_.Divpd(xn, xm); break;
+            default: success_ = false; return;
+          }
+        } else {
+          switch (args.opcode) {
+            case Decoder::AdvSimdThreeSameOpcode::kFaddV: as_.Addps(xn, xm); break;
+            case Decoder::AdvSimdThreeSameOpcode::kFsubV: as_.Subps(xn, xm); break;
+            case Decoder::AdvSimdThreeSameOpcode::kFmulV: as_.Mulps(xn, xm); break;
+            case Decoder::AdvSimdThreeSameOpcode::kFdivV: as_.Divps(xn, xm); break;
+            default: success_ = false; return;
+          }
+        }
+        // .2S (q=0, FP32 only) zeroes the upper 64 bits of the destination.
+        if (!args.q) MaskLow64(xn);
+        StoreFpResult(args.rd, xn, args.q ? 16 : 8);
         return;
       }
       case Decoder::AdvSimdThreeSameOpcode::kFabdV: {
@@ -1445,76 +1395,22 @@
         // bit yields FPAbs — including on NaN, where ARM FPAbs also clears the
         // sign bit. The sign-clear constant is built in an XMM temp with the
         // `PCMPEQD self ; PSRLD/PSRLQ 1` idiom (avoids a rodata load).
-        //
-        // FP32 (.2S/.4S, args.size=0b00) and FP64 (.2D, args.size=0b01) lower
-        // directly; FP16 (.4H/.8H) uses an F16C round-trip: widen each operand
-        // half to FP32, compute (a-b) at FP32, sign-clear the FP32 result, then
-        // narrow. The F16C round-trip is bit-exact for FP16 FSUB (FP32's
-        // mantissa strictly contains FP16's) and the subsequent AND is exact by
-        // construction, so it composes cleanly. .1D (Q=0, size=01) is
-        // ARM-reserved and rejected by the decoder before reaching here.
-        if (!args.is_fp16) {
-          const bool is_double = (args.size & 1);
-          SimdRegister xn = AllocTempSimdReg();
-          SimdRegister xm = AllocTempSimdReg();
-          SimdRegister mask = AllocTempSimdReg();
-          if (!success()) { return; }
-          LoadVReg(xn, args.rn);
-          LoadVReg(xm, args.rm);
-          if (is_double) as_.Subpd(xn, xm);
-          else           as_.Subps(xn, xm);
-          as_.Pcmpeqd(mask, mask);
-          if (is_double) as_.Psrlq(mask, int8_t{1});  // 0x7FFFFFFFFFFFFFFF/qword
-          else           as_.Psrld(mask, int8_t{1});  // 0x7FFFFFFF/dword
-          as_.Pand(xn, mask);
-          // .2S (q=0, FP32) zeroes the destination's upper 64 bits.
-          if (!args.q) MaskLow64(xn);
-          StoreVReg(args.rd, xn);
-          return;
-        }
-        if (!host_platform::kHasF16C) { Undefined(); return; }
+        const bool is_double = (args.size & 1);
         SimdRegister xn = AllocTempSimdReg();
         SimdRegister xm = AllocTempSimdReg();
         SimdRegister mask = AllocTempSimdReg();
         if (!success()) { return; }
+        LoadVReg(xn, args.rn);
+        LoadVReg(xm, args.rm);
+        if (is_double) as_.Subpd(xn, xm);
+        else           as_.Subps(xn, xm);
         as_.Pcmpeqd(mask, mask);
-        as_.Psrld(mask, int8_t{1});  // 0x7FFFFFFF per dword (FP32 sign-clear).
-        if (!args.q) {
-          // .4H: 4 FP16 lanes in the low 64 bits of each operand.
-          as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
-          as_.Vcvtph2ps(xn, xn);
-          as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
-          as_.Vcvtph2ps(xm, xm);
-          as_.Subps(xn, xm);
-          as_.Pand(xn, mask);
-          as_.Vcvtps2ph(xn, xn, int8_t{0});
-          // Vcvtps2ph auto-zeroes the upper 64 bits.
-          as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
-        } else {
-          // .8H: process low 4 lanes, then high 4 lanes, then recombine.
-          SimdRegister xn_hi = AllocTempSimdReg();
-          SimdRegister xm_hi = AllocTempSimdReg();
-          if (!success()) { return; }
-          as_.Movdqu(xn_hi, {.base = Assembler::rbp, .disp = vn_off});
-          as_.Movdqa(xn, xn_hi);
-          as_.Vcvtph2ps(xn, xn);
-          as_.Psrldq(xn_hi, int8_t{8});
-          as_.Vcvtph2ps(xn_hi, xn_hi);
-          as_.Movdqu(xm_hi, {.base = Assembler::rbp, .disp = vm_off});
-          as_.Movdqa(xm, xm_hi);
-          as_.Vcvtph2ps(xm, xm);
-          as_.Psrldq(xm_hi, int8_t{8});
-          as_.Vcvtph2ps(xm_hi, xm_hi);
-          as_.Subps(xn, xm);
-          as_.Subps(xn_hi, xm_hi);
-          as_.Pand(xn, mask);
-          as_.Pand(xn_hi, mask);
-          as_.Vcvtps2ph(xn, xn, int8_t{0});
-          as_.Vcvtps2ph(xn_hi, xn_hi, int8_t{0});
-          as_.Pslldq(xn_hi, int8_t{8});
-          as_.Por(xn, xn_hi);
-          as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
-        }
+        if (is_double) as_.Psrlq(mask, int8_t{1});  // 0x7FFFFFFFFFFFFFFF/qword
+        else           as_.Psrld(mask, int8_t{1});  // 0x7FFFFFFF/dword
+        as_.Pand(xn, mask);
+        // .2S (q=0, FP32) zeroes the destination's upper 64 bits.
+        if (!args.q) MaskLow64(xn);
+        StoreVReg(args.rd, xn);
         return;
       }
       case Decoder::AdvSimdThreeSameOpcode::kFcmeqV:
@@ -1950,116 +1846,6 @@
       //
       // FP16 .4H/.8H via F16C round-trip — see dedicated branch below.
       case Decoder::AdvSimdThreeSameOpcode::kFmulxV: {
-        // FP16 vector FMULX .4H / .8H via F16C round-trip.
-        // The interpreter computes each FP16 lane as
-        // FpSingleToHalf(FmulxScalar<float>(a, b)) — i.e. the whole FMULX
-        // (including the ±0×±∞ → ±2.0 special-case override and sign-of-xor
-        // adjustment) runs in FP32 then narrows to half.  Lift:
-        //   widen FP16 -> FP32 via Vcvtph2ps (4 FP32 lanes in xmm);
-        //   run the FP32 FMULX algorithm — mul = a*b; mul_unord =
-        //     cmpunord(mul,mul); input_unord = cmpunord(a,b);
-        //     special = mul_unord AND NOT input_unord;
-        //     two_signed = ((a XOR b) AND sign_mask) OR bits-of(+2.0);
-        //     result = (mul AND NOT special) OR (two_signed AND special);
-        //   narrow FP32 -> FP16 via Vcvtps2ph.
-        // For .8H process low 4 lanes and high 4 lanes in two passes,
-        // reusing the same temp set, then recombine via Pslldq + Por
-        // (matches the FP16 FRECPS / FRSQRTS vector pattern below).
-        if (args.is_fp16) {
-          if (!host_platform::kHasF16C) { success_ = false; return; }
-
-          SimdRegister xn = AllocTempSimdReg();
-          SimdRegister xm = AllocTempSimdReg();
-          SimdRegister xmul = AllocTempSimdReg();
-          SimdRegister xmuun = AllocTempSimdReg();
-          SimdRegister xiu = AllocTempSimdReg();
-          SimdRegister xtwo = AllocTempSimdReg();
-          SimdRegister xlo = args.q ? AllocTempSimdReg() : no_simd_register;
-          if (xn == no_simd_register || xm == no_simd_register ||
-              xmul == no_simd_register || xmuun == no_simd_register ||
-              xiu == no_simd_register || xtwo == no_simd_register ||
-              (args.q && xlo == no_simd_register)) {
-            success_ = false; return;
-          }
-          Register tmp_gpr = AllocTempReg();
-          if (tmp_gpr == Assembler::no_register) {
-            success_ = false; return;
-          }
-
-          // Run the FP32 FMULX algorithm on xn/xm (which already hold 4 FP32
-          // lanes lifted from FP16).  Result ends up in xiu.  Destroys
-          // xn/xm/xmul/xmuun/xtwo (all considered scratch within emit_pass).
-          auto emit_pass = [&]() {
-            // mul = a * b
-            as_.Movdqa(xmul, xn);
-            as_.Mulps(xmul, xm);
-            // mul_unord = cmpunord(mul, mul)
-            as_.Movdqa(xmuun, xmul);
-            as_.Cmpunordps(xmuun, xmuun);
-            // input_unord = cmpunord(a, b)
-            as_.Movdqa(xiu, xn);
-            as_.Cmpunordps(xiu, xm);
-            // special_mask = mul_unord AND NOT input_unord.  Pandn writes
-            // dst = (NOT dst) AND src, so the result lands in xiu.
-            as_.Pandn(xiu, xmuun);
-            // two_signed: ((a XOR b) AND sign_mask) OR bits-of(+2.0).
-            // Reuse xn as the XOR scratch; xmuun as the sign mask.
-            as_.Xorps(xn, xm);
-            as_.Pcmpeqd(xmuun, xmuun);
-            as_.Pslld(xmuun, int8_t{31});
-            as_.Pand(xn, xmuun);
-            // Broadcast +2.0 bits into all four FP32 lanes of xtwo.
-            as_.Movl(tmp_gpr, int32_t{0x40000000});
-            as_.Movd(xtwo, tmp_gpr);
-            as_.Pshufd(xtwo, xtwo, int8_t{0});
-            as_.Por(xn, xtwo);
-            // xn now holds ±2.0 per lane (sign = sign(a) XOR sign(b)).
-            // Blend: result = (mul AND NOT special) OR (±2.0 AND special).
-            // Reuse xm as masked-±2.0; xiu as result.
-            as_.Movdqa(xm, xn);
-            as_.Pand(xm, xiu);
-            as_.Pandn(xiu, xmul);
-            as_.Por(xiu, xm);
-            // xiu holds the FP32 result (4 lanes).
-          };
-
-          if (!args.q) {
-            // .4H: 4 FP16 lanes in low 64 bits of each operand.
-            as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
-            as_.Vcvtph2ps(xn, xn);
-            as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
-            as_.Vcvtph2ps(xm, xm);
-            emit_pass();
-            as_.Vcvtps2ph(xiu, xiu, int8_t{0});
-            // Vcvtps2ph auto-zeroes upper 64 bits.
-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xiu);
-          } else {
-            // .8H: pass 1 (low 4 lanes), narrow & stash in xlo; pass 2 (high
-            // 4 lanes via Psrldq 8), narrow, recombine via Pslldq + Por.
-            as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
-            as_.Vcvtph2ps(xn, xn);
-            as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
-            as_.Vcvtph2ps(xm, xm);
-            emit_pass();
-            as_.Vcvtps2ph(xlo, xiu, int8_t{0});
-            // xlo holds 4 FP16 lanes in low 64 (lanes 0..3 of result).
-
-            as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
-            as_.Psrldq(xn, int8_t{8});
-            as_.Vcvtph2ps(xn, xn);
-            as_.Movdqu(xm, {.base = Assembler::rbp, .disp = vm_off});
-            as_.Psrldq(xm, int8_t{8});
-            as_.Vcvtph2ps(xm, xm);
-            emit_pass();
-            as_.Vcvtps2ph(xiu, xiu, int8_t{0});
-            // xiu holds 4 FP16 lanes in low 64 (lanes 4..7 of result).
-
-            as_.Pslldq(xiu, int8_t{8});
-            as_.Por(xlo, xiu);
-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
-          }
-          return;
-        }
         const bool is_double = (args.size & 1);
         if (is_double && !args.q) { success_ = false; return; }
 
@@ -2334,135 +2120,7 @@
       // fused semantics).  Reserved .1D shape (size=01 && q=0) bails.
       case Decoder::AdvSimdThreeSameOpcode::kFrecpsV:
       case Decoder::AdvSimdThreeSameOpcode::kFrsqrtsV: {
-        // FP16 vector FRECPS / FRSQRTS .4H / .8H via
-        // F16C round-trip.  The interpreter computes FP16 lanes as
-        // FpSingleToHalf(FrecpsScalar<float>(a, b)) — i.e. the whole
-        // Newton step is done in FP32 then narrowed to half.  Lift:
-        //   widen FP16 -> FP32 via Vcvtph2ps;
-        //   run the FP32 FRECPS/FRSQRTS algorithm (same constants as the
-        //   FP32 path below);
-        //   narrow FP32 -> FP16 via Vcvtps2ph.
-        // For .8H process low 4 lanes and high 4 lanes in two passes,
-        // reusing the same temp set, then recombine via PSLLDQ + POR
-        // (matches the FP16 FADD/FSUB/FMUL/FDIV vector pattern earlier
-        // in this function).
-        if (args.is_fp16) {
-          if (!host_platform::kHasFMA) { success_ = false; return; }
-          if (!host_platform::kHasF16C) { success_ = false; return; }
-          const bool is_frecps_fp16 =
-              (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFrecpsV);
-
-          const int32_t k_fma_bits = is_frecps_fp16 ? int32_t{0x40000000}   // +2.0
-                                                    : int32_t{0x40400000};  // +3.0
-          const int32_t k_sat_bits = is_frecps_fp16 ? int32_t{0x40000000}   // +2.0
-                                                    : int32_t{0x3FC00000};  // +1.5
-          const int32_t qnan_bits  = int32_t{0x7FC00000};
-          const int32_t two_bits   = int32_t{0x40000000};
-
-          // Allocate temps once — reuse across both passes for .8H so we
-          // don't burn through the 16-reg XMM pool with redundant temps.
-          SimdRegister xn = AllocTempSimdReg();
-          SimdRegister xm = AllocTempSimdReg();
-          SimdRegister xmul = AllocTempSimdReg();
-          SimdRegister xiu = AllocTempSimdReg();
-          SimdRegister xsp = AllocTempSimdReg();
-          SimdRegister xlo = args.q ? AllocTempSimdReg() : no_simd_register;
-          if (xn == no_simd_register || xm == no_simd_register ||
-              xmul == no_simd_register || xiu == no_simd_register ||
-              xsp == no_simd_register ||
-              (args.q && xlo == no_simd_register)) {
-            success_ = false; return;
-          }
-          Register tmp_gpr = AllocTempReg();
-          if (tmp_gpr == Assembler::no_register) {
-            success_ = false; return;
-          }
-
-          // Emit the FP32 FRECPS/FRSQRTS Newton-step lowering on xn/xm
-          // (which already hold 4 FP32 lanes).  Result ends up in xmul.
-          auto emit_pass = [&]() {
-            // mul = a * b (only its NaN bit is observed via cmpunord).
-            as_.Movdqa(xmul, xn);
-            as_.Mulps(xmul, xm);
-            // input_unord = cmpunord(a, b)
-            as_.Movdqa(xiu, xn);
-            as_.Cmpunordps(xiu, xm);
-            // mul_unord reused in xmul (product value no longer needed).
-            as_.Cmpunordps(xmul, xmul);
-            // special_mask = (NOT input_unord) AND mul_unord.
-            as_.Movdqa(xsp, xiu);
-            as_.Pandn(xsp, xmul);
-
-            // fma_result = K_fma - a*b via VFNMADD231PS into broadcast K_fma.
-            as_.Movl(tmp_gpr, k_fma_bits);
-            as_.Movd(xmul, tmp_gpr);
-            as_.Pshufd(xmul, xmul, int8_t{0});
-            as_.Vfnmadd231ps(xmul, xn, xm);
-
-            if (!is_frecps_fp16) {
-              // FRSQRTS: divide by 2 (exact one-exponent decrement).  Reuse
-              // xn as a broadcast-2.0 scratch; a is no longer needed.
-              as_.Movl(tmp_gpr, two_bits);
-              as_.Movd(xn, tmp_gpr);
-              as_.Pshufd(xn, xn, int8_t{0});
-              as_.Divps(xmul, xn);
-            }
-            // xmul holds fma_result.
-
-            // First select: result_first = special_mask ? K_sat : fma_result.
-            as_.Movl(tmp_gpr, k_sat_bits);
-            as_.Movd(xn, tmp_gpr);
-            as_.Pshufd(xn, xn, int8_t{0});
-            as_.Pand(xn, xsp);
-            as_.Pandn(xsp, xmul);
-            as_.Por(xn, xsp);  // xn = result_first
-
-            // Second select: result_final = input_unord ? qnan : result_first.
-            as_.Movl(tmp_gpr, qnan_bits);
-            as_.Movd(xmul, tmp_gpr);
-            as_.Pshufd(xmul, xmul, int8_t{0});
-            as_.Pand(xmul, xiu);
-            as_.Pandn(xiu, xn);
-            as_.Por(xmul, xiu);  // xmul = result_final (FP32 lanes)
-          };
-
-          if (!args.q) {
-            // .4H: 4 FP16 lanes in low 64 bits.
-            as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
-            as_.Vcvtph2ps(xn, xn);
-            as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
-            as_.Vcvtph2ps(xm, xm);
-            emit_pass();
-            as_.Vcvtps2ph(xmul, xmul, int8_t{0});
-            // Vcvtps2ph auto-zeroes upper 64 bits.
-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmul);
-          } else {
-            // .8H: pass 1 (low 4 lanes), narrow & save in xlo; pass 2 (high
-            // 4 lanes via Psrldq 8), narrow, recombine via Pslldq + Por.
-            as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
-            as_.Vcvtph2ps(xn, xn);
-            as_.Movq(xm, {.base = Assembler::rbp, .disp = vm_off});
-            as_.Vcvtph2ps(xm, xm);
-            emit_pass();
-            as_.Vcvtps2ph(xlo, xmul, int8_t{0});
-            // xlo has 4 FP16 lanes in low 64 bits.
-
-            as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
-            as_.Psrldq(xn, int8_t{8});
-            as_.Vcvtph2ps(xn, xn);
-            as_.Movdqu(xm, {.base = Assembler::rbp, .disp = vm_off});
-            as_.Psrldq(xm, int8_t{8});
-            as_.Vcvtph2ps(xm, xm);
-            emit_pass();
-            as_.Vcvtps2ph(xmul, xmul, int8_t{0});
-            // xmul has 4 FP16 lanes in low 64 bits.
-
-            as_.Pslldq(xmul, int8_t{8});
-            as_.Por(xlo, xmul);
-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
-          }
-          return;
-        }
+        // HalfStep handles the half-precision forms.
         if (!host_platform::kHasFMA) { success_ = false; return; }
         const bool is_double = (args.size & 1);
         if (is_double && !args.q) { success_ = false; return; }
@@ -5403,65 +5061,6 @@
       // The Armv8.2 FP16 form (.4H/.8H) keeps the same pair layout but needs an
       // F16C round-trip to reach a packed-single HADDPS; see the branch below.
       case Decoder::AdvSimdThreeSameOpcode::kFaddpV: {
-        if (args.is_fp16) {
-          // FP16 vector FADDP .4H / .8H via the F16C round-trip.  Widen each
-          // group of four half-lanes to FP32 with VCVTPH2PS, fold the adjacent
-          // pairs with HADDPS — whose lane order is already ARM's — and narrow
-          // once with VCVTPS2PH imm=0 (round-to-nearest-even).
-          //
-          //   .4H (Q=0): HADDPS(widen(Vn.h[0..3]), widen(Vm.h[0..3])) yields
-          //     [n0+n1, n2+n3, m0+m1, m2+m3], the complete result.
-          //   .8H (Q=1): HADDPS(widen(Vn low), widen(Vn high)) yields result
-          //     lanes 0..3 and HADDPS(widen(Vm low), widen(Vm high)) lanes
-          //     4..7; narrow both and recombine with PSLLDQ + POR.
-          //
-          // The rounding matches a native FP16 FADDP.  The sum is rounded twice
-          // — once to FP32's 24 significand bits, once to FP16's 11 — and
-          // double rounding of an addition is innocuous once the intermediate
-          // precision is at least 2*11 + 2 = 24 bits, which FP32 exactly meets,
-          // so the pair of roundings gives the same value as a single
-          // correctly-rounded FP16 add.  FP32 also brackets the whole FP16
-          // exponent range, so subnormal and overflowing sums narrow to the
-          // same FP16 result.  A widened FP16 NaN stays NaN through ADDPS and
-          // narrows back to a NaN, matching the interpreter, which runs the
-          // identical FpHalfToSingle / add / FpSingleToHalf round-trip.
-          if (!host_platform::kHasF16C) { success_ = false; return; }
-          SimdRegister xlo = AllocTempSimdReg();
-          SimdRegister xhi = AllocTempSimdReg();
-          SimdRegister xacc = args.q ? AllocTempSimdReg() : no_simd_register;
-          if (!success()) { return; }
-          // First HADDPS group: Vn's low four halves against the second half of
-          // the pair — Vm's low four for .4H, Vn's high four for .8H.
-          as_.Movq(xlo, {.base = Assembler::rbp, .disp = vn_off});
-          as_.Vcvtph2ps(xlo, xlo);
-          if (!args.q) {
-            as_.Movq(xhi, {.base = Assembler::rbp, .disp = vm_off});
-          } else {
-            as_.Movdqu(xhi, {.base = Assembler::rbp, .disp = vn_off});
-            as_.Psrldq(xhi, int8_t{8});
-          }
-          as_.Vcvtph2ps(xhi, xhi);
-          as_.Haddps(xlo, xhi);
-          if (!args.q) {
-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
-            // Vcvtps2ph already zeroes the upper 64 bits; no MaskLow64 needed.
-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
-            return;
-          }
-          // .8H: stash lanes 0..3, then fold Vm's two halves into lanes 4..7.
-          as_.Vcvtps2ph(xacc, xlo, int8_t{0});
-          as_.Movq(xlo, {.base = Assembler::rbp, .disp = vm_off});
-          as_.Vcvtph2ps(xlo, xlo);
-          as_.Movdqu(xhi, {.base = Assembler::rbp, .disp = vm_off});
-          as_.Psrldq(xhi, int8_t{8});
-          as_.Vcvtph2ps(xhi, xhi);
-          as_.Haddps(xlo, xhi);
-          as_.Vcvtps2ph(xlo, xlo, int8_t{0});
-          as_.Pslldq(xlo, int8_t{8});
-          as_.Por(xacc, xlo);
-          as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xacc);
-          return;
-        }
         const bool is_double = (args.size & 1);
         SimdRegister xn = AllocTempSimdReg();
         SimdRegister xm = AllocTempSimdReg();

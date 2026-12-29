@@ -13000,17 +13000,23 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsScalarHNegInfTimesZero) {
   EXPECT_EQ(reinterpret_cast<const uint16_t*>(&state_.cpu.v[0])[0], 0x4000u);
 }
 
-// FRECPS Hd: NaN input -> default qNaN, NOT the input NaN payload.
-// FP16 default qNaN has exp=0x1F, MSB of frac=1, sign=0.  Pattern:
-// 0x7E00 (sign=0, exp=0x1F, frac MSB=1, low frac=0).
+// The first operand is negated before NaN propagation. DN forces positive default NaN.
 TEST_F(Arm64LiteTranslateRegionTest, FrecpsScalarHNaNInput) {
-  StoreScalarH(state_.cpu, 1, 0x7E00u);  // qNaN
-  StoreScalarH(state_.cpu, 2, 0x3C00u);  // 1.0
   static const uint32_t code[] = {FrecpsScalarH(0, 1, 2)};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  uint16_t result = reinterpret_cast<const uint16_t*>(&state_.cpu.v[0])[0];
-  // Default qNaN: sign=0, exp all ones, MSB of frac set.
-  EXPECT_EQ(result & 0xFE00u, 0x7E00u);  // sign=0, exp=0x1F, frac MSB=1
+  for (uint32_t dn : {0u, 1u << 25}) {
+    StoreScalarH(state_.cpu, 1, 0x7E00u);
+    StoreScalarH(state_.cpu, 2, 0x3C00u);
+    state_.cpu.cached_fpcr = dn;
+    state_.cpu.emulated_fpsr = 0;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    const auto flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.v[0], dn ? 0x7E00u : 0xFE00u);
+    EXPECT_EQ(flags, 0u);
+  }
 }
 
 // FRECPS Hd: zero * finite -> FMA(-0, 5, 2) = +2.0 (ordinary FMA, not
@@ -13055,6 +13061,86 @@ constexpr uint32_t FrsqrtsScalarH(uint8_t rd, uint8_t rn, uint8_t rm) {
          (static_cast<uint32_t>(rn) << 5) | rd;
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, HalfFcaddRotatesBeforeNaNPropagation) {
+  // FCADD V0.4H,V1.4H,V2.4H,#90. An sNaN in the unused upper half is ignored.
+  const uint32_t code[] = {0x2e42e420};
+  state_.cpu.v[1] = 0x3c00;
+  state_.cpu.v[2] = (__uint128_t{0x7c01} << 64) | 0x00017c017e030000ULL;
+  state_.cpu.cached_fpcr = 1u << 19;  // FZ16
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(0x1f80);
+  const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+  const auto flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(state_.cpu.v[0], 0x7e0100000000fe03ULL);
+  EXPECT_EQ(flags, 1u);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, HalfFcmlaIgnoresUnusedSignalingNaNs) {
+  // FCMLA V0.4H,V1.4H,V2.H[1],#90 uses Vn.im and only the second pair in Vm.
+  const uint32_t code[] = {0x2f623020};
+  state_.cpu.v[0] = ~__uint128_t{0} << 64;
+  state_.cpu.v[1] = 0x3c007c013c007c01ULL;
+  state_.cpu.v[2] = 0x420040007c017c01ULL;
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(0x1f80);
+  const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+  const auto flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(state_.cpu.v[0], 0x4000c2004000c200ULL);
+  EXPECT_EQ(flags, 0u);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, HalfFcmlaKeepsExactCancellation) {
+  // (-1) + (1 + 2^-10) * (1 - 2^-10) = -2^-20 in both components.
+  const uint32_t code[] = {0x2e42c420};  // FCMLA V0.4H,V1.4H,V2.4H,#0
+  state_.cpu.v[0] = 0xbc00bc00ULL;
+  state_.cpu.v[1] = 0x3c01;
+  state_.cpu.v[2] = 0x3bfe3bfe;
+  ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+  EXPECT_EQ(state_.cpu.v[0], 0x80108010u);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, HalfStepRoundsOnceAndPreservesExceptions) {
+  struct Case {
+    uint32_t word;
+    uint32_t fpcr;
+    uint16_t a;
+    uint16_t b;
+    uint16_t expected;
+    uint32_t flags;
+  };
+  const Case cases[] = {
+      // Flushing the first input produces the special 0 * infinity case.
+      {FrecpsScalarH(1, 1, 2), 1u << 19, 1, 0x7c00, 0x4000, 0},
+      // The NaN from the negated first operand is quieted.
+      {FrecpsScalarH(1, 1, 2), 0, 0x7c01, 0x3c00, 0xfe01, 1},
+      {FrecpsScalarH(1, 1, 2), 1u << 25, 0x7c01, 0x3c00, 0x7e00, 1},
+      // Cancellation gives negative zero when rounding toward minus infinity.
+      {FrsqrtsScalarH(1, 1, 2), 2u << 22, 0x4200, 0x3c00, 0x8000, 0},
+      // The product overflows half precision, but the halved result fits.
+      {FrsqrtsScalarH(1, 1, 2), 0, 0x7bff, 0x4000, 0xfbff, 0x10},
+      {FrsqrtsScalarH(1, 1, 2), 0, 0x7bff, 0x4200, 0xfc00, 0x14},
+  };
+  for (const auto& c : cases) {
+    const uint32_t code[] = {c.word};
+    state_.cpu.v[1] = (~__uint128_t{0} << 16) | c.a;
+    state_.cpu.v[2] = c.b;
+    state_.cpu.cached_fpcr = c.fpcr;
+    state_.cpu.emulated_fpsr = 2;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    const auto flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.v[1], static_cast<__uint128_t>(c.expected));
+    EXPECT_EQ(flags, 2u | c.flags);
+  }
+}
+
 // FRSQRTS Hd: regular finite Newton step.  (3 - 0.5*3)/2 = 0.75 in FP16.
 // 0.5h=0x3800, 3.0h=0x4200, 0.75h=0x3A00.
 TEST_F(Arm64LiteTranslateRegionTest, FrsqrtsScalarHRegular) {
@@ -13097,14 +13183,23 @@ TEST_F(Arm64LiteTranslateRegionTest, FrsqrtsScalarHNegInfTimesZero) {
   EXPECT_EQ(reinterpret_cast<const uint16_t*>(&state_.cpu.v[0])[0], 0x3E00u);
 }
 
-// FRSQRTS Hd: NaN input -> default qNaN, NOT the input NaN payload.
+// The first operand is negated before NaN propagation. DN forces positive default NaN.
 TEST_F(Arm64LiteTranslateRegionTest, FrsqrtsScalarHNaNInput) {
-  StoreScalarH(state_.cpu, 1, 0x7E00u);  // qNaN
-  StoreScalarH(state_.cpu, 2, 0x3C00u);  // 1.0
   static const uint32_t code[] = {FrsqrtsScalarH(0, 1, 2)};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  uint16_t result = reinterpret_cast<const uint16_t*>(&state_.cpu.v[0])[0];
-  EXPECT_EQ(result & 0xFE00u, 0x7E00u);
+  for (uint32_t dn : {0u, 1u << 25}) {
+    StoreScalarH(state_.cpu, 1, 0x7E00u);
+    StoreScalarH(state_.cpu, 2, 0x3C00u);
+    state_.cpu.cached_fpcr = dn;
+    state_.cpu.emulated_fpsr = 0;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    const auto flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.v[0], dn ? 0x7E00u : 0xFE00u);
+    EXPECT_EQ(flags, 0u);
+  }
 }
 
 // FRSQRTS Hd: zero * finite -> ordinary FMA, NOT saturation.
@@ -17275,25 +17370,69 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4HZeroTimesInfSaturation) {
   EXPECT_EQ(r[3], kHalf_2_0);
 }
 
-// FRECPS .4H — NaN input yields default qNaN, not the saturation constant.
+// DN applies to either NaN source. Only Vn changes sign when DN is clear.
 TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4HNaNInputDefaultsToQnan) {
   const uint16_t n_lanes[8] = {kHalf_qNaN, kHalf_pos0,    kHalf_1_0, kHalf_1_0, 0, 0, 0, 0};
   const uint16_t m_lanes[8] = {kHalf_1_0,  kHalf_pos_inf, kHalf_1_0, kHalf_qNaN, 0, 0, 0, 0};
   uint16_t d_init[8] = {0xAAAA, 0xAAAA, 0xAAAA, 0xAAAA, 0, 0, 0, 0};
-  StoreVec8H(state_.cpu, 1, n_lanes);
-  StoreVec8H(state_.cpu, 2, m_lanes);
-  StoreVec8H(state_.cpu, 0, d_init);
   static const uint32_t code[] = {FrecpsVec4H(0, 1, 2)};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  uint16_t r[8];
-  LoadVec8H(state_.cpu, 0, r);
-  // Lane 0/3: NaN input -> qNaN.
-  EXPECT_EQ(r[0], kHalf_qNaN);
-  EXPECT_EQ(r[3], kHalf_qNaN);
-  // Lane 1: (+0, +inf) cross -> +2.0.
-  EXPECT_EQ(r[1], kHalf_2_0);
-  // Lane 2: 2 - 1*1 = 1.
-  EXPECT_EQ(r[2], kHalf_1_0);
+  for (uint32_t dn : {0u, 1u << 25}) {
+    StoreVec8H(state_.cpu, 1, n_lanes);
+    StoreVec8H(state_.cpu, 2, m_lanes);
+    StoreVec8H(state_.cpu, 0, d_init);
+    state_.cpu.cached_fpcr = dn;
+    state_.cpu.emulated_fpsr = 0;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    const auto flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    uint16_t r[8];
+    LoadVec8H(state_.cpu, 0, r);
+    EXPECT_EQ(r[0], dn ? kHalf_qNaN : 0xfe00u);
+    EXPECT_EQ(r[1], kHalf_2_0);
+    EXPECT_EQ(r[2], kHalf_1_0);
+    EXPECT_EQ(r[3], kHalf_qNaN);
+    EXPECT_EQ(state_.cpu.v[0] >> 64, 0u);
+    EXPECT_EQ(flags, 0u);
+  }
+}
+
+// Fixed native Arm and QEMU observations, seed 54017. Exercise both
+// directions of the sign change and a signaling NaN in either source.
+TEST_F(Arm64LiteTranslateRegionTest, HalfStepNaNPayloads) {
+  struct Case {
+    uint32_t word;
+    uint64_t lhs;
+    uint64_t rhs;
+    uint64_t result;
+    uint32_t flags;
+  };
+  const Case cases[] = {
+      // fp-scalar-simd #679 and #371
+      {0x5e423c20, 0x7e03, 0x3c00, 0xfe03, 0},
+      {0x5ec23c20, 0x7e03, 0x3c00, 0xfe03, 0},
+      {0x5e423c20, 0xfe17, 0, 0x7e17, 0},
+      {0x5ec23c20, 0xfe17, 0, 0x7e17, 0},
+      // vector-01 #97
+      {0x0e443c60, 0x7e010400fc037c00ULL, 0x0400fc037c000001ULL, 0xfe01fe037e03fc00ULL, 1},
+  };
+  for (const auto& c : cases) {
+    const uint32_t code[] = {c.word};
+    state_.cpu.v[1] = state_.cpu.v[3] = c.lhs;
+    state_.cpu.v[2] = state_.cpu.v[4] = c.rhs;
+    state_.cpu.cached_fpcr = 0;
+    state_.cpu.emulated_fpsr = 0;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    const auto flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.v[0], static_cast<__uint128_t>(c.result));
+    EXPECT_EQ(flags, c.flags);
+  }
 }
 
 // FRSQRTS .4H — Newton step (3 - a*b) / 2, lane by lane.

@@ -245,8 +245,17 @@ class Recorder {
   void SimdModifiedImm(const Decoder::SimdModifiedImmArgs&) { name = "SimdModifiedImm"; }
   void AdvSimdDotProduct(const Decoder::DotProductArgs&) { name = "AdvSimdDotProduct"; }
   void AdvSimdMatMul(const Decoder::MatMulArgs&) { name = "AdvSimdMatMul"; }
-  void AdvSimdFcma(const Decoder::FcmaArgs&) { name = "AdvSimdFcma"; }
+  bool fcma_u = false;
+  void AdvSimdFcma(const Decoder::FcmaArgs& args) {
+    name = "AdvSimdFcma";
+    fcma_u = args.u;
+  }
   void AdvSimdFcmaIdx(const Decoder::FcmaIdxArgs&) { name = "AdvSimdFcmaIdx"; }
+  Decoder::FhmArgs fhm{};
+  void Fhm(const Decoder::FhmArgs& args) {
+    name = "Fhm";
+    fhm = args;
+  }
   void AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameArgs&) { name = "AdvSimdBf16ThreeSame"; }
 
   // --- integer / branch / system / fp (name, plus a few field-checked) ---
@@ -358,6 +367,32 @@ TEST(Arm64DecoderTest, CompareBranchEncodings) {
   for (uint32_t word : {0x74810040u, 0x75a00040u, 0x74014040u, 0xf4018040u,
                         0xf401c040u, 0x75004040u}) {
     EXPECT_STREQ(Decode(word).name, "Undefined");
+  }
+}
+
+TEST(Arm64DecoderTest, HalfComplexRequiresU) {
+  // The FP8 encodings share the old dispatch, but cannot use FP16 FCMA.
+  for (uint32_t word : {0x0e4ef709u, 0x4e54c5d6u}) {
+    EXPECT_FALSE(Decode(word).fcma_u);
+    EXPECT_TRUE(Decode(word | (1u << 29)).fcma_u);
+  }
+}
+
+TEST(Arm64DecoderTest, FhmVector) {
+  // clang --target=aarch64-linux-gnu -march=armv8.6-a+fp16fml
+  for (uint32_t word : {0x0e22ec20u, 0x4e22ec20u, 0x2e22cc20u, 0x6e22cc20u,
+                        0x0ea2ec20u, 0x4ea2ec20u, 0x2ea2cc20u, 0x6ea2cc20u}) {
+    const auto rec = Decode(word);
+    ASSERT_STREQ(rec.name, "Fhm");
+    EXPECT_EQ(rec.fhm.rd, 0u);
+    EXPECT_EQ(rec.fhm.rn, 1u);
+    EXPECT_EQ(rec.fhm.rm, 2u);
+    EXPECT_EQ(rec.fhm.lanes, word & (1u << 30) ? 4u : 2u);
+    EXPECT_EQ(rec.fhm.upper, (word >> 29) & 1u);
+    EXPECT_EQ(rec.fhm.subtract, (word >> 23) & 1u);
+    EXPECT_EQ(rec.fhm.index, 0u);
+    EXPECT_STREQ(Decode(word | (1u << 22)).name, "Undefined");
+    EXPECT_STREQ(Decode(word ^ (1u << 29)).name, "AdvSimdThreeSame");
   }
 }
 
@@ -771,6 +806,28 @@ TEST(Arm64DecoderTest, ThreeDiff) {
 // AdvSIMD shift-by-immediate — SHL/SSHR/USHR/SHRN/SSHLL. Signedness (u) and the
 // opcode enumerator distinguish them from each other and from three-same.
 // ============================================================================
+TEST(Arm64DecoderTest, ScalarHalfFixedPoint) {
+  using Op = Dec::AdvSimdShiftImmOpcode;
+  for (uint32_t base : {0x5f00e420u, 0x7f00e420u, 0x5f00fc20u, 0x7f00fc20u}) {
+    const bool u = base & (1u << 29);
+    const auto op = (base & (1u << 11)) ? (u ? Op::kFcvtzuFixed : Op::kFcvtzsFixed)
+                                        : (u ? Op::kUcvtfFixed : Op::kScvtfFixed);
+    for (unsigned imm = 8; imm < 32; ++imm) {
+      const auto got = Decode(base | (imm << 16));
+      if (imm < 16) {
+        EXPECT_STREQ(got.name, "Undefined");  // immh=0001 has no byte conversion.
+        continue;
+      }
+      EXPECT_STREQ(got.name, "AdvSimdShiftByImm");
+      EXPECT_TRUE(got.scalar);
+      EXPECT_EQ(got.opcode, static_cast<int>(op));
+      EXPECT_EQ(got.u, u);
+      EXPECT_EQ(got.rn, 1);
+      EXPECT_EQ(got.rd, 0);
+    }
+  }
+}
+
 TEST(Arm64DecoderTest, ShiftByImm) {
   struct Row {
     uint32_t enc;
@@ -859,6 +916,36 @@ TEST(Arm64DecoderTest, FmovGeneralHalf) {
   }
   EXPECT_STREQ(Decode(0x9eae0020).name, "FpIntConversion");  // fmov x0, v1.d[1]
   EXPECT_STREQ(Decode(0x9eaf0020).name, "FpIntConversion");  // fmov v0.d[1], x1
+}
+
+TEST(Arm64DecoderTest, FhmIndexed) {
+  // Q=0 does not restrict the indexed lane to the lower half of Vm.
+  const auto upper = Decode(0x2fbd8abd);  // fmlal2 v29.2s,v21.2h,v13.h[7]
+  ASSERT_STREQ(upper.name, "Fhm");
+  EXPECT_EQ(upper.fhm.rd, 29u);
+  EXPECT_EQ(upper.fhm.rn, 21u);
+  EXPECT_EQ(upper.fhm.rm, 13u);
+  EXPECT_EQ(upper.fhm.lanes, 2u);
+  EXPECT_TRUE(upper.fhm.upper);
+  EXPECT_FALSE(upper.fhm.subtract);
+  EXPECT_EQ(upper.fhm.index, 8u);
+
+  for (unsigned lane = 0; lane < 8; ++lane) {
+    const uint32_t bits = ((lane & 4) << 9) | ((lane & 3) << 20);
+    const auto rec = Decode(0x4f824020 | bits);  // fmlsl v0.4s,v1.4h,v2.h[lane]
+    ASSERT_STREQ(rec.name, "Fhm");
+    EXPECT_EQ(rec.fhm.rm, 2u);
+    EXPECT_EQ(rec.fhm.lanes, 4u);
+    EXPECT_FALSE(rec.fhm.upper);
+    EXPECT_TRUE(rec.fhm.subtract);
+    EXPECT_EQ(rec.fhm.index, lane + 1);
+  }
+
+  // Adjacent MLA, MLS, MUL, SQDMULH and FMLA must keep their own handlers.
+  for (uint32_t word : {0x6f820020u, 0x2f824020u, 0x4f828020u, 0x4f82c020u, 0x4f821020u}) {
+    EXPECT_STREQ(Decode(word).name, "AdvSimdVecXIndexedElement");
+  }
+  EXPECT_STREQ(Decode(0x2f428020).name, "Undefined");  // U=1, size=01, opcode=1000
 }
 
 // ============================================================================

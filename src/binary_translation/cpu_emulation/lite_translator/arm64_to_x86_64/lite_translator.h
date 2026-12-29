@@ -40,11 +40,19 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/bfloat_convert.h"
 #include "berberis/interpreter/arm64/fcvt_away.h"
+#include "berberis/interpreter/arm64/fcvtxn.h"
 #include "berberis/interpreter/arm64/fjcvtzs.h"
+#include "berberis/interpreter/arm64/half_binary.h"
 #include "berberis/interpreter/arm64/half_compare.h"
+#include "berberis/interpreter/arm64/half_complex.h"
 #include "berberis/interpreter/arm64/half_convert.h"
+#include "berberis/interpreter/arm64/half_fixed.h"
+#include "berberis/interpreter/arm64/half_fma.h"
+#include "berberis/interpreter/arm64/half_frint.h"
 #include "berberis/interpreter/arm64/half_mask.h"
 #include "berberis/interpreter/arm64/half_min_max.h"
+#include "berberis/interpreter/arm64/half_sqrt.h"
+#include "berberis/interpreter/arm64/half_step.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -279,8 +287,97 @@ class LiteTranslator {
     FpDataProc1Lowering(args);
     if (args.opcode == 0b000011 && args.ftype <= 0b01) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FSQRT
   }
-  void HalfMinMaxNumber(HalfMinMaxArgs args) {
-    CallFpHelper(RunHalfMinMaxNumber, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+  void HalfFixed(HalfFixedArgs args) {
+    CallFpHelper(half_convert::RunFixed, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+  }
+  void HalfMinMax(HalfMinMaxArgs args) {
+    auto exact = [&] {
+      CallFpHelper(RunHalfMinMax, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+    };
+    if (!args.propagate_nan) return exact();
+    auto a = AllocTempSimdReg();
+    auto b = AllocTempSimdReg();
+    auto t = AllocTempSimdReg();
+    auto u = AllocTempSimdReg();
+    auto mag = AllocTempSimdReg();
+    if (!success()) return;
+    const bool scalar = args.lanes <= 2;
+    auto load = [&](SimdRegister v, uint8_t reg, int lane) {
+      if (args.lanes == 8) {
+        as_.Movdqu(v, {.base = as_.rbp, .disp = VRegOffset(reg)});
+      } else if (scalar) {
+        as_.Movzxwl(as_.rax, {.base = as_.rbp, .disp = VRegOffset(reg) + lane * 2});
+        as_.Movd(v, as_.rax);
+      } else {
+        as_.Movq(v, {.base = as_.rbp, .disp = VRegOffset(reg)});
+      }
+    };
+    load(a, args.rn, 0);
+    load(b, args.rm, args.lanes == 2 ? 1 : 0);
+    auto* slow = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    as_.Pcmpeqw(mag, mag);
+    as_.Psrlw(mag, int8_t{1});
+    as_.Movdqa(t, a);
+    as_.Movdqa(u, b);
+    as_.Pand(t, mag);
+    as_.Pand(u, mag);
+    as_.Pmaxsw(t, u);
+    as_.Movl(as_.rax, int32_t{0x7c007c00});
+    as_.Movd(u, as_.rax);
+    as_.Pshufd(u, u, int8_t{0});
+    as_.Pcmpgtw(t, u);
+    as_.Pmovmskb(as_.rax, t);
+    as_.Testl(as_.rax, as_.rax);
+    as_.Jcc(Condition::kNotZero, *slow);
+
+    if (args.form == HalfMinMaxArgs::kPairwise) {
+      if (args.lanes == 4) {
+        as_.Punpcklqdq(a, b);
+        as_.Pxor(b, b);
+      }
+      // Sign extend the even and odd halves separately, then pack without saturation.
+      as_.Movdqa(t, a);
+      as_.Movdqa(u, b);
+      as_.Pslld(a, int8_t{16});
+      as_.Pslld(b, int8_t{16});
+      as_.Psrad(a, int8_t{16});
+      as_.Psrad(b, int8_t{16});
+      as_.Packssdw(a, b);
+      as_.Psrad(t, int8_t{16});
+      as_.Psrad(u, int8_t{16});
+      as_.Packssdw(t, u);
+      std::swap(b, t);
+    }
+    // Reverse the negative magnitudes. The same XOR maps the winner back.
+    auto flip = [&](SimdRegister x) {
+      as_.Movdqa(t, x);
+      as_.Psraw(t, int8_t{15});
+      as_.Pand(t, mag);
+      as_.Pxor(x, t);
+    };
+    flip(a);
+    flip(b);
+    if (args.is_min) as_.Pminsw(a, b);
+    else as_.Pmaxsw(a, b);
+    flip(a);
+
+    // Sign-preserving flush is monotone, so only the winning magnitude needs it.
+    as_.Movl(as_.rax, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
+    as_.Andl(as_.rax, int32_t{half_compare::kFz16});
+    as_.Shrl(as_.rax, int8_t{9});
+    as_.Movd(t, as_.rax);
+    as_.Pshuflw(t, t, int8_t{0});
+    as_.Punpcklqdq(t, t);
+    as_.Pand(mag, a);
+    as_.Pcmpgtw(t, mag);
+    as_.Pand(t, mag);
+    as_.Pxor(a, t);
+    as_.Movdqu({.base = as_.rbp, .disp = VRegOffset(args.rd)}, a);
+    as_.Jmp(*done);
+    as_.Bind(slow);
+    exact();
+    as_.Bind(done);
   }
   void FpDataProc2(const Decoder::FpDataProc2Args& args) {
     if (args.ftype > 0b01) return FpDataProc2Lowering(args);
@@ -290,6 +387,18 @@ class LiteTranslator {
     FpDataProc2Lowering(args);
     if (args.opcode == 0b0001) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FDIV
   }
+  void HalfComplex(HalfComplexArgs args) {
+    CallFpHelper(RunHalfComplex, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+  }
+
+  void HalfStep(HalfStepArgs args) {
+    CallFpHelper(RunHalfStep, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+  }
+
+  void HalfFma(HalfFmaArgs args) {
+    CallFpHelper(RunHalfFma, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+  }
+
   void HalfCompareMask(HalfMaskArgs args) {
     CallFpHelper(RunHalfCompareMask, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
   }

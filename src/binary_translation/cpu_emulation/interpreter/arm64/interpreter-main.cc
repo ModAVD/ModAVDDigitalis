@@ -158,6 +158,44 @@ float Interpreter::FiniteFmaSingle(float n, float m, float a) {
   asm volatile("cvtsd2ss %1, %0" : "=x"(result) : "x"(sum));
   return result;
 }
+
+// Called before the hardware FMA: a tentative rounded result would
+// already have set IXC. Retain the original host instruction on special
+// inputs, including unrelated NaNs in another lane of a vector.
+FmaVector FmaFlush(ThreadState* state, uint32_t kind, FmaVector a, FmaVector n, FmaVector m) {
+  Interpreter fp(state);
+  if (kind == kFnmsubD) {
+    auto low = [](FmaVector x) { return std::bit_cast<double>(static_cast<uint64_t>(
+        std::bit_cast<__uint128_t>(x))); };
+    double d = low(a), x = low(n), y = low(m);
+    if (std::isfinite(x) && std::isfinite(y)) {
+      d = fp.FcmlaDouble(-d, x, y);
+    } else {
+      asm volatile("vfmsub231sd %2, %1, %0" : "+x"(d) : "x"(x), "x"(y));
+    }
+    return std::bit_cast<FmaVector>(__uint128_t{std::bit_cast<uint64_t>(d)});
+  }
+  const bool vector = kind == kFmls4S;
+  FmaVector result{};
+  for (int i = 0; i < (vector ? 4 : 1); ++i) {
+    float d = a[i], x = n[i], y = m[i];
+    if (std::isfinite(d) && std::isfinite(x) && std::isfinite(y)) {
+      d = fp.FiniteFmaSingle(vector ? -x : x, y, vector ? d : -d);
+    } else if (vector) {
+      asm volatile("vfnmadd231ss %2, %1, %0" : "+x"(d) : "x"(x), "x"(y));
+    } else {
+      asm volatile("vfmsub231ss %2, %1, %0" : "+x"(d) : "x"(x), "x"(y));
+    }
+    result[i] = d;
+  }
+  return result;
+}
+
+void RunFnmsubDoubleFlush(ThreadState* state, uint32_t args) {
+  auto load = [&](unsigned reg) { return std::bit_cast<FmaVector>(state->cpu.v[reg & 31]); };
+  auto result = FmaFlush(state, kFnmsubD, load(args >> 15), load(args >> 5), load(args >> 10));
+  state->cpu.v[args & 31] = std::bit_cast<__uint128_t>(result);
+}
 #endif
 
 void RunFmaSingle(ThreadState* state, uint32_t args) {
@@ -296,6 +334,41 @@ void RunFcmla(ThreadState* state, uint32_t args) {
       std::bit_cast<FcmlaVector>(vd),
       std::bit_cast<FcmlaVector>(v[(args >> 5) & 31]),
       std::bit_cast<FcmlaVector>(v[(args >> 10) & 31])));
+}
+
+FhmVector AccumulateFhm(ThreadState* state,
+                        uint32_t packed,
+                        FhmVector vd,
+                        FhmVector vn,
+                        FhmVector vm) {
+  const auto args = std::bit_cast<Interpreter::Decoder::FhmArgs>(packed);
+  const auto n = std::bit_cast<std::array<uint16_t, 8>>(vn);
+  const auto m = std::bit_cast<std::array<uint16_t, 8>>(vm);
+  const bool fz16 = state->cpu.cached_fpcr & (1u << 19);
+  auto widen = [fz16](uint16_t h) {
+    // Flush half inputs without IDC. Keep the NaN payload and signaling
+    // bit intact until the FP32 fused operation selects a result.
+    if (fz16 && (h & 0x7c00) == 0) h &= 0x8000;
+    return Interpreter::FpHalfToSingle(h);
+  };
+  Interpreter interpreter(state);
+  FhmVector result{};
+  for (unsigned i = 0; i < args.lanes; ++i) {
+    // The upper half begins at H[2] for .2S and H[4] for .4S.
+    // An indexed Vm always uses the full register independently of Q.
+    const unsigned j = args.upper ? args.lanes + i : i;
+    const float x = widen(n[j] ^ (args.subtract ? 0x8000 : 0));
+    const float y = widen(m[args.index ? args.index - 1 : j]);
+    result[i] = interpreter.FpMulAdd(vd[i], x, y);
+  }
+  return result;
+}
+
+void RunFhm(ThreadState* state, uint32_t packed) {
+  const auto args = std::bit_cast<Interpreter::Decoder::FhmArgs>(packed);
+  auto load = [state](unsigned r) { return std::bit_cast<FhmVector>(state->cpu.v[r]); };
+  state->cpu.v[args.rd] = std::bit_cast<__uint128_t>(
+      AccumulateFhm(state, packed, load(args.rd), load(args.rn), load(args.rm)));
 }
 
 Bf16Vector AccumulateBf16(ThreadState* state,
