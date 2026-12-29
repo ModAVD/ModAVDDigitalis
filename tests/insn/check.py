@@ -1139,7 +1139,11 @@ def main():
                 precise=(isinstance(exc,sigill_protocol.GuestFault) and exc.address==entry["pc"] and
                          code==sigill_protocol.EXIT)
                 needs_witness=(getattr(oracle.OWNERS[meta["category"]],"observe_tiers",False) or getattr(oracle.OWNERS[meta["category"]],"signal_receipt",False))
-                if precise and digitalis and stage=="warm":
+                prerequisites=entry.get("mops_prerequisites",[])
+                # As on an Arm CPU without the feature, a CPY/SET group may stop at its first instruction.
+                group=bool(memory and digitalis and prerequisites and code==sigill_protocol.EXIT and
+                           isinstance(exc,sigill_protocol.GuestFault) and exc.address==prerequisites[0]["pc"])
+                if (precise or group) and digitalis and stage=="warm":
                     # A warm-up fault is not a formal result. Use one fresh, unwarmed
                     # worker and the fixed ordinary input, never retry a wrong value.
                     row["warm_fault_pc"]=exc.address
@@ -1154,9 +1158,10 @@ def main():
                         observed=exc2
                     finally:
                         verification_exit=verifier.stop() if verifier else None
-                    precise=(isinstance(observed,sigill_protocol.GuestFault) and observed.address==entry["pc"] and
-                             verification_exit==sigill_protocol.EXIT)
-                    if precise:
+                    confirmed=(isinstance(observed,sigill_protocol.GuestFault) and observed.address==exc.address and
+                               verification_exit==sigill_protocol.EXIT)
+                    precise=precise and confirmed; group=group and confirmed
+                    if confirmed:
                         stage="formal"
                         row["fresh_formal_after_warm"]=True
                     else:
@@ -1170,15 +1175,11 @@ def main():
                         row["guest_fault_input"]=exc.sample
                 native_feature_gap=False
                 refusal=None
-                prerequisites=entry.get("mops_prerequisites",[])
-                if (memory and digitalis and not precise and stage=="formal" and prerequisites and code==sigill_protocol.EXIT
-                        and isinstance(exc,sigill_protocol.GuestFault) and exc.number==signal.SIGILL
-                        and exc.address==prerequisites[0]["pc"]):
-                    # As on an Arm CPU without the feature, the group stops at its first instruction.
-                    group=dict(guest_fault_pc=exc.address,guest_fault_word=prerequisites[0]["word"],guest_fault_number=4,
+                if group and not precise:
+                    fault=dict(guest_fault_pc=exc.address,guest_fault_word=prerequisites[0]["word"],guest_fault_number=4,
                                guest_fault_stage=stage,guest_fault_input=exc.sample)
-                    if mops_group_refused({**row,**group,"signal":-signal.SIGILL},entry):
-                        row.update(group); refusal="group"
+                    if mops_group_refused({**row,**fault,"signal":-signal.SIGILL},entry):
+                        row.update(fault); refusal="group"
                 if (memory and native and not precise and prerequisites and isinstance(exc,sigill_protocol.GuestFault)
                         and exc.number==signal.SIGILL and exc.address==prerequisites[0]["pc"]):
                     row.update(native_hwcap2=native_hwcap2,guest_fault_pc=exc.address,
