@@ -8,16 +8,20 @@ mkdir -p "$work/dex" "$work/staging/lib/arm64-v8a" "$work/classes"
 sdkmanager --install 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.3.13750724'
 tools="$ANDROID_HOME/build-tools/37.0.0"
 jar="$ANDROID_HOME/platforms/android-37.0/android.jar"
-clang="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+clang="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android27-clang++"
 "$clang" -std=c++17 -shared -fPIC -O2 -static-libstdc++ -Wl,-z,max-page-size=16384 -Wall -Wextra \
-  tests/android/app/probe.cc -o "$work/staging/lib/arm64-v8a/libprobe.so"
+  tests/android/app/probe.cc tests/android/app/d12_env.cc tests/android/app/d12_pixels.cc \
+  -lEGL -lGLESv2 -landroid -ljnigraphics -o "$work/staging/lib/arm64-v8a/libprobe.so"
 readelf -h "$work/staging/lib/arm64-v8a/libprobe.so" >"$out/app-elf.txt"
 grep -q 'Machine:.*AArch64' "$out/app-elf.txt"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$jar" \
   -d "$work/classes" tests/android/app/*.java
 "$tools/d8" --min-api 26 --lib "$jar" --output "$work/dex" \
   $(find "$work/classes" -name '*.class' -print)
-"$tools/aapt2" link -I "$jar" --manifest tests/android/app/AndroidManifest.xml \
+mkdir -p "$work/assets"
+printf '%s' 'digitalis-d12:asset:019' >"$work/assets/d12-mutant.txt"
+printf '%s' 'digitalis-d12:asset:073' >"$work/assets/d12.txt"
+"$tools/aapt2" link -A "$work/assets" -I "$jar" --manifest tests/android/app/AndroidManifest.xml \
   -o "$work/unsigned.apk"
 cp "$work/dex/classes.dex" "$work/staging/classes.dex"
 (cd "$work/staging" && zip -q "$work/unsigned.apk" classes.dex lib/arm64-v8a/libprobe.so)

@@ -16,6 +16,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import d12_oracle
 from platform_health import PlatformGuard, ProcessIdentityError, restart_adbd
 from upstream import check as upstream_check, resolve as resolve_check
 REPO = HERE.parents[1]
@@ -357,7 +358,7 @@ def main():
         if after_stop != before:
             raise ValueError(f"Android restarted services during force-stop: {before} -> {after_stop}")
         data = adb("shell", "am", "instrument", "-w", "-r", "-e", "case", name,
-                   PACKAGE + "/.ProbeInstrumentation", timeout=90, log=f"jni-{name}.txt")
+                   PACKAGE + "/.ProbeInstrumentation", timeout=150, log=f"jni-{name}.txt")
         cases = re.findall(r"^INSTRUMENTATION_RESULT: case=(.*)$", data, re.M)
         values = re.findall(r"^INSTRUMENTATION_RESULT: value64=([A-Za-z0-9+/=]+)$", data, re.M)
         if cases != [name] or len(values) != 1 or not re.search(
@@ -434,6 +435,15 @@ def main():
                 measure("app:apk-arm64", start_app)
                 for name in JNIVALS:
                     measure(f"jni:{name}", lambda name=name: jni_case(name))
+                # First measurements, not coverage registration. The app gate
+                # is still strict and retains every independent raw receipt.
+                rows = report["d12_candidates"] = {}
+                for name in (*d12_oracle.VALUES, "pixels-mutant", "asset-mutant"):
+                    try:
+                        rows[name] = jni_case("d12-" + name)
+                    except (ValueError, OSError, sp.SubprocessError) as error:
+                        rows[name] = {"error": str(error)}
+                    save()
         else:
             # Never treat values produced via the stock bridge as Digitalis results.
             for key, row in results.items():
@@ -449,6 +459,8 @@ def main():
         save()
     if guard.report["status"] != "passed":
         raise SystemExit(f"Platform environment failed: {guard.report['errors']}")
+    if not args.program_reference and not args.upstream_suite and not d12_oracle.verify(report.get("d12_candidates", {})):
+        raise SystemExit("D12 app measurements or exact negative controls failed; see candidate values")
     if args.program_reference:
         if any(not argv0_fixture.android_known_measurement(key, row) for key, row in results.items()):
             raise SystemExit("Android ordinary display-name result changed; all available cases were recorded")

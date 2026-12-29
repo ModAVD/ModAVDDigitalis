@@ -1189,7 +1189,8 @@ class CoveragePolicy(unittest.TestCase):
         for script in ("c9_jni.py", "c9_procs.py"):
             self.assertLess(install, action.index("tests/android/mock/" + script))
         jni = jni_cases()
-        self.assertEqual(len(jni), 234)
+        self.assertEqual(len(jni), 267)
+        self.assertEqual(sum(k.startswith("forward:") for k in jni), 33)
         self.assertEqual(sum(k.startswith("jnienv:") for k in jni), 229)
         self.assertEqual(sum(k.startswith("javavm:") for k in jni), 5)
         source = generated()
@@ -1324,6 +1325,8 @@ class CoveragePolicy(unittest.TestCase):
                   ("api.json", "jni_trampolines.cc", "guest_jni_trampolines.cc")]
         inputs += [proxy / "Android.bp"]
         inputs += [p.relative_to(root) for p in (root / proxy).glob("digitalis_extra_*_trampolines.cc")]
+        import d12_env
+        inputs += [api / p for p in d12_env.inputs()]
         inputs += [api / lib / TABLE for lib in ("libEGL", "libvulkan")]
         inputs += [api / "libEGL/proxy" / x for x in
                    ("egl_trampolines.cc", "opengl_trampolines-inl.h")]
@@ -1341,7 +1344,7 @@ class CoveragePolicy(unittest.TestCase):
             self.assertLessEqual(len(matches), 1)
             return re.findall(r'"([^"]+)"', matches[0]) if matches else []
 
-        sizes = {"jni": (234, 5, 1), "egl0": (1722, 21, 5),
+        sizes = {"jni": (267, 5, 2), "egl0": (1722, 21, 5),
                  "egl1": (1722, 21, 5), "vulkan": (231, 6, 5)}
         for group in ("jni", *GROUPS):
             with self.subTest(group=group), tempfile.TemporaryDirectory() as temp:

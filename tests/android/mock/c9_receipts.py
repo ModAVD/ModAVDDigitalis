@@ -90,7 +90,8 @@ def validate_manifest(plan, group, inventory):
         if not selected <= required:
             raise ValueError(f"Candidate source inventory differs: {sorted(selected-required)[:5]}")
     if group=="jni":
-        controls={"negative:JNI_wrong_slot":{"test":"DISABLED_DigitalisC9Jni.negative_wrong_slot","vectors":2}}
+        controls={"negative:JNI_wrong_slot":{"test":"DISABLED_DigitalisC9Jni.negative_wrong_slot","vectors":2},
+                  "negative:D12_env":{"test":"DISABLED_DigitalisC9Jni.env_wrong_receiver","vectors":2,"fault":"D12Env"}}
     else:
         controls=negative_specs(group)
     if plan.get("negative")!=controls:
@@ -102,7 +103,7 @@ def negative_ok(row, spec):
     if row["status"] != "mismatch":
         return False
     fault=spec.get("fault","JNIIdentity")
-    if fault not in {"JNIIdentity","Identity","DropArg","ExtraArg","Width","SwapIntegers"}:
+    if fault not in {"D12Env","JNIIdentity","Identity","DropArg","ExtraArg","Width","SwapIntegers"}:
         return False
     if len(row["expected"])!=2 or len(row["actual"])!=2:
         return False
@@ -114,6 +115,7 @@ def negative_ok(row, spec):
         else:
             if len(expected)!=len(actual): return False
             changes={i for i,(a,b) in enumerate(zip(expected,actual)) if a!=b}
+            if fault=="D12Env" and changes!={2}: return False
             if fault=="Identity" and changes!={4,12}: return False
             if fault=="JNIIdentity" and changes!={8,len(expected)-1}: return False
             if fault=="Width":

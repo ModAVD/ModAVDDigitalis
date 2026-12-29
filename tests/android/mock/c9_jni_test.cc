@@ -3,6 +3,8 @@
 // No real JVM, login, platform service, protection or exceptional foreign state.
 #include "digitalis_ci_c9_common.h"
 #include <jni.h>
+#include "berberis/guest_abi/function_wrappers.h"
+#include "berberis/guest_abi/guest_params.h"
 #include "berberis/jni/jni_trampolines.h"
 #include "berberis/test_utils/guest_exec_region.h"
 #include "berberis/native_bridge/jmethod_shorty.h"
@@ -292,6 +294,7 @@ void Init() {
 }
 
 // @TESTS@
+// @D12@
 } // namespace jni
 } // namespace berberis::c9
 
