@@ -16039,6 +16039,24 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4SNaNInputDefaultsToQnan) {
   EXPECT_FLOAT_EQ(r[2], 1.0f);
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, FcaddDoubleIgnoresUnusedOverflow) {
+  constexpr double max = std::numeric_limits<double>::max();
+  for (const uint32_t insn : {0x6ec2e420u, 0x6ec2f420u}) {  // #90 and #270
+    const bool first = insn == 0x6ec2e420u;
+    StoreVec2D(state_.cpu, 1, first ? max : 0.0, first ? 0.0 : max);
+    StoreVec2D(state_.cpu, 2, first ? 0.0 : max, first ? max : 0.0);
+    state_.cpu.insn_addr = ToGuestAddr(&insn);
+    state_.cpu.emulated_fpsr = 2;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(0x1f80u);
+    InterpretInsn(&state_);
+    const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    EXPECT_EQ(state_.cpu.v[0], __uint128_t{0});
+    EXPECT_EQ(flags, 2u);
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, FcmlaDoubleSoftwareRounding) {
   // A nonzero operand below 2^-459 selects the same software path even
   // on hosts with FMA3. Exercise it directly without changing host features.

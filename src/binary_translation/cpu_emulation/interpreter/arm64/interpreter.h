@@ -1372,6 +1372,11 @@ class Interpreter {
       memcpy(&d_im, reinterpret_cast<const uint8_t*>(&dst) + 8,    8);
       double r_re, r_im;
       if (args.opcode == Decoder::FcmaOpcode::kFcadd) {
+        // A packed add and subtract followed by a blend would raise flags
+        // for discarded lanes. Only the two selected operations affect FPSR.
+#if defined(__clang__)
+#pragma clang fp exceptions(strict)
+#endif
         if (args.rot == 0) {
           r_re = n_re - m_im;
           r_im = n_im + m_re;
