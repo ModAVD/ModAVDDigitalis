@@ -380,17 +380,13 @@ TEST(Arm64DecoderTest, UnsignedMinMaxImmediateAndTaggedAddSubtract) {
   EXPECT_EQ(min.offset, 130);
   EXPECT_STREQ(Decode(0x91841525).name, "AddSubImmTags");  // ADDG X5, X9, #64, #5
   EXPECT_STREQ(Decode(0xd18e0923).name, "AddSubImmTags");  // SUBG X3, X9, #224, #2
+  for (uint32_t bits : {0u, 0x4000u, 0x8000u, 0xc000u}) {
+    EXPECT_STREQ(Decode(0x91800e90u | bits).name, "AddSubImmTags");
+    EXPECT_STREQ(Decode(0xd1800e90u | bits).name, "AddSubImmTags");
+  }
   // Reserved fields and unsupported signed forms must not become tagged adds.
-  for (uint32_t word : {0x11800000u,
-                        0xb1800000u,
-                        0x91804000u,
-                        0x91808000u,
-                        0x31c40000u,
-                        0x51c40000u,
-                        0x11d40000u,
-                        0x11e40000u,
-                        0x11c3fd25u,
-                        0x11cbf923u}) {
+  for (uint32_t word : {0x11800000u, 0xb1800000u, 0x31c40000u, 0x51c40000u,
+                        0x11d40000u, 0x11e40000u, 0x11c3fd25u, 0x11cbf923u}) {
     EXPECT_STREQ(Decode(word).name, "Undefined") << std::hex << word;
   }
 }

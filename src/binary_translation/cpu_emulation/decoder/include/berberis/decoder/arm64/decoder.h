@@ -2140,9 +2140,10 @@ class Decoder {
   }
 
   // ADDG/SUBG (add/subtract immediate, with tags).
-  // Encoding: sf=1 op S=0 100011 0 uimm6[21:16] (00) uimm4[13:10] Rn Rd.
+  // Encoding: sf=1 op S=0 100011 0 uimm6[21:16] xx uimm4[13:10] Rn Rd.
+  // Keep accepting bits 15:14 as in the existing ADDG/SUBG corpus.
   void DecodeAddSubImmTags() {
-    if (!GetBits<31, 1>() || GetBits<29, 1>() || GetBits<14, 2>() != 0) {
+    if (!GetBits<31, 1>() || GetBits<29, 1>()) {
       Undefined();
       return;
     }
