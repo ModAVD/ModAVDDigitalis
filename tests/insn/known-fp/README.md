@@ -133,3 +133,7 @@ The 33,592 additional vector errors are flags only. The 128 real numerical diffe
 | D→H, odd lower significand, below tie | 0 / 2 / 2 | `1e63c020` | `3ff005ffffffffff` | `3c01` → `3c02` |
 
 The added FRINTA/FRINTN (158/68 variants per mode), FCVTAS/AU (158/115), FCVTNS/NU (163/74) probes constitute 39,744 dual-reference comparisons across all three modes. Every variant received eighteen new finite inputs (both signs of 0.5, 1.5, 2.5 and their immediate source neighbors). None was missing and no numerical error was observed on those new inputs; these measurements do not show away-vs-even tie confusion. This is not a claim that all flags agree. The measured run uses fixed seed 54017; weekly-tail FPCR balancing is covered by the quick protocol, not a claim of a completed weekly matrix.
+
+#### Integer and double-rounding follow-up boundary
+
+The next append starts at `double_fixed_start` and retains every previous fixed byte. Its future measured transition is `transition-fp-double-rounding.tsv`; the independent stage audit checks each earlier stage on its own prefix before this append. The ordinary finite arithmetic hypotheses are descriptive receipts from actual independent reference/guest outputs, not accepted values or a translated implementation diagnosis. The new registry contains no predicted or unmeasured errors.

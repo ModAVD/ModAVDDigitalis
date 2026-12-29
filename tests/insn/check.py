@@ -14,7 +14,7 @@ import sys
 import time
 import zlib
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle, fp_observer, observed_failures, sigill_protocol, severity, guest_caps
+import oracle, fp_observer, observed_failures, sigill_protocol, severity, guest_caps, rounding_twice
 
 
 class ProbeError(RuntimeError): pass
@@ -536,6 +536,19 @@ def fp_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row,o
                             compact=True,severity_report=severity_report)
     row["source"]=source
     row["severity"]=severity_report.as_dict()
+    if "double_fixed_start" in entry:
+        row["double_rounding_fixed_count"]=limit-entry["double_fixed_start"]
+    # The independent oracle remains the only value verdict. In addition,
+    # count exact matches to distinguishable mathematical hypotheses.
+    hypotheses=rounding_twice.diagnose(entry,expected,actual,oracle.LAYOUT,source)
+    if hypotheses:
+        counts={}
+        examples=[]
+        for receipt in hypotheses:
+            name=receipt["alternative"]+"|"+receipt["result"]
+            counts[name]=counts.get(name,0)+1
+            if receipt["result"]!="direct": examples.append(receipt)
+        row["double_rounding_hypotheses"]={"counts":counts,"non_direct":examples}
     extra=[w for w in wrong if w["case"]>=limit]
     wrong=[w for w in wrong if w["case"]<limit]
     verdict=frozen.observe(key,wrong,paths)
@@ -544,7 +557,7 @@ def fp_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row,o
         row["fp_registry_reference"]={
             "cases":observed_failures.runs(sorted(previous_cases)),
             "source":source,"exact":verdict=="known-failure"}
-    boundaries=("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start")
+    boundaries=("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start", "double_fixed_start")
     for name in boundaries:
         if name in entry:
             row[name]=entry[name]
@@ -552,27 +565,21 @@ def fp_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row,o
         ordered=[entry[name] for name in boundaries if name in entry]
         if ordered!=sorted(ordered) or any(not 0<=b<=limit for b in ordered):
             raise ValueError(f"{key}: invalid fixed-input stage boundaries")
-        if "added_fixed_start" in entry:
-            # Independently validate the #41 or #59 archive on its own
-            # fixed-input stage, even when later appends have more errors.
-            end=entry.get("narrow_fixed_start",entry.get("rounding_fixed_start",limit))
-            frozen.confirm_transition(key,wrong,entry["added_fixed_start"],end=end)
-        if key in frozen.narrow_transition:
-            if "narrow_fixed_start" not in entry:
-                raise ValueError(f"{key}: narrowing fixed-input boundary missing")
-            frozen.confirm_transition(key,wrong,entry["narrow_fixed_start"],frozen.narrow_transition,
-                                      end=entry.get("rounding_fixed_start",limit))
-        if key in frozen.rounding_transition:
-            if "rounding_fixed_start" not in entry:
-                raise ValueError(f"{key}: rounding fixed-input boundary missing")
-            frozen.confirm_transition(key,wrong,entry["rounding_fixed_start"],frozen.rounding_transition,end=limit)
+        stages=(frozen.transition,frozen.narrow_transition,frozen.rounding_transition,frozen.double_transition)
+        for i,(name,table) in enumerate(zip(boundaries,stages)):
+            if key not in table:
+                continue
+            if name not in entry:
+                raise ValueError(f"{key}: {name} fixed-input boundary missing")
+            end=next((entry[later] for later in boundaries[i+1:] if later in entry),limit)
+            frozen.confirm_transition(key,wrong,entry[name],table,end=end)
     except ValueError as exc:
         row["status"]="failed"; row["error"]=str(exc); row["source"]=source
         if previous_cases: row["fp_registry_reference"]["exact"]=False
         print(f"{key}: {exc}",file=sys.stderr)
         return accepted  # preserve other independent results
     if verdict in ("failed","unexpected-pass"):
-        row["baseline_changes_start"]=entry.get("rounding_fixed_start",limit)
+        row["baseline_changes_start"]=entry.get("double_fixed_start",limit)
         row["baseline_changes"]=frozen.changes(key,wrong,paths,row["baseline_changes_start"])
     reviewed=frozen.reviewed_fields(key)
     novel=[w for w in extra if not {d["field"] for d in w["diffs"]} <= reviewed]
@@ -812,7 +819,7 @@ def main():
                     continue
                 blobs=oracle.entry_seeds(entry,meta,chunk)
                 row["case_count"]=len(blobs)
-                for boundary in ("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start"):
+                for boundary in ("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start", "double_fixed_start"):
                     if boundary in entry:
                         row[boundary]=entry[boundary]
                 if worker is None:

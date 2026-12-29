@@ -58,6 +58,7 @@ class Registry:
         # their own #59 transition. Each keeps its exact prior fingerprint.
         self.narrow_transition=read_transition(known_dir/"transition-fp-narrowing.tsv",category,mode)
         self.rounding_transition=read_transition(known_dir/"transition-fp-rounding.tsv",category,mode)
+        self.double_transition=read_transition(known_dir/"transition-fp-double-rounding.tsv",category,mode)
         path=known_dir/self.basename
         if path.is_file():
             spec=json.loads(path.read_text())

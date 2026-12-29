@@ -6,6 +6,7 @@ import random
 from pathlib import Path
 import re
 import rounding_inputs
+import rounding_twice
 
 # Keep every shard below the Actions time budget without fragmenting instruction
 # forms into separate CI jobs. Each word has exactly one stable owner.
@@ -465,7 +466,7 @@ def prior_seeds(entry, seed, stack, weekly, symbols, layout):
     return legacy[:end] + extra + legacy[end:]
 
 
-def seeds(entry, seed, stack, weekly, symbols, layout):
+def before_double_rounding(entry, seed, stack, weekly, symbols, layout):
     prior = prior_seeds(entry, seed, stack, weekly, symbols, layout)
     tail = tail_inputs(seed, weekly)
     end = len(prior)-tail
@@ -481,6 +482,17 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
             put(refreshed, layout, "FPCR", 0)
             suffix[i] = bytes(refreshed)
     return prior[:end] + added + suffix
+
+
+def seeds(entry, seed, stack, weekly, symbols, layout):
+    prior=before_double_rounding(entry,seed,stack,weekly,symbols,layout)
+    tail=tail_inputs(seed,weekly)
+    end=len(prior)-tail
+    added=rounding_twice.append(entry,prior[0],layout,end)
+    if added:
+        entry["double_fixed_start"]=end
+    suffix=prior[end:]
+    return prior[:end]+added+suffix
 
 
 def negative_offsets(entry, layout):

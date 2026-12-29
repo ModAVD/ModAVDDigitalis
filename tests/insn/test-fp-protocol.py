@@ -316,29 +316,30 @@ with tempfile.TemporaryDirectory() as tmp:
     folder=Path(tmp); mode="two-gear"; key="1e23c020"
     fixture={"key":key,"mode":mode,"case":0,"input":"00"*32,
              "diffs":[{"field":"FPSR","expected":"10","actual":"00"}]}
-    samples=[dict(fixture,case=i,input=f"{i:02x}"*32) for i in range(4)]
+    samples=[dict(fixture,case=i,input=f"{i:02x}"*32) for i in range(5)]
     registry=Registry("fp-convert",mode,folder)
     hashes=[]
-    for count in (1,2,3,4):
+    for count in (1,2,3,4,5):
         registry.observe(key,samples[:count],"H"*count)
         hashes.append(registry.rows[key][0])
     registry.write(folder/registry.basename)
     for name,i in (("transition-41.tsv",1),("transition-fp-narrowing.tsv",2),
-                   ("transition-fp-rounding.tsv",3)):
+                   ("transition-fp-rounding.tsv",3),("transition-fp-double-rounding.tsv",4)):
         (folder/name).write_text(f"fp-convert\t{mode}\t{key}\t{i}\t1\t{hashes[i-1]}\t{hashes[i]}\n")
     checked=Registry("fp-convert",mode,folder)
     assert checked.transition[key]==({1},hashes[0],hashes[1])
     assert checked.narrow_transition[key]==({2},hashes[1],hashes[2])
     assert checked.rounding_transition[key]==({3},hashes[2],hashes[3])
-    assert checked.observe(key,samples,"HHHH")=="known-failure"
+    assert checked.double_transition[key]==({4},hashes[3],hashes[4])
+    assert checked.observe(key,samples,"HHHHH")=="known-failure"
     for stage,table in ((1,checked.transition),(2,checked.narrow_transition),
-                        (3,checked.rounding_transition)):
+                        (3,checked.rounding_transition),(4,checked.double_transition)):
         checked.confirm_transition(key,samples,stage,table,end=stage+1)
         broken={key:({stage},"f"*64,hashes[stage])}
         try: checked.confirm_transition(key,samples,stage,broken,end=stage+1)
         except ValueError as exc: assert "fingerprint" in str(exc)
         else: raise AssertionError(f"incorrect pre-stage-{stage} fingerprint was accepted")
-print("Historical, narrowing and rounding fixed-input transition audits are independent.")
+print("Historical, narrowing, rounding and double-rounding fixed-input transition audits are independent.")
 
 
 # Exact source bit boundaries for scalar FP conversions. The old fixed prefix
@@ -357,7 +358,7 @@ for word,asm,width,centers in (
     fixed=fp.prior_seeds(entry,54017,0x600000,False,{},oracle.LAYOUT)
     for seed,weekly in ((54017,False),(19,False),(19,True)):
         raw=fp.prior_seeds(entry,seed,0x600000,weekly,{},oracle.LAYOUT)
-        got=fp.seeds(entry,seed,0x600000,weekly,{},oracle.LAYOUT)
+        got=fp.before_double_rounding(entry,seed,0x600000,weekly,{},oracle.LAYOUT)
         end=len(got)-fp.tail_inputs(seed,weekly)
         added=got[len(fixed):end]
         assert entry["rounding_fixed_start"]==len(fixed) and got[:len(fixed)]==fixed
@@ -368,3 +369,96 @@ for word,asm,width,centers in (
         assert {val(b,"V1",width//8) for b in added}==expected
         assert got[end:]==raw[len(fixed):]
 print("Scalar finite FPCR=0 rounding boundaries and unchanged historical inputs validated.")
+
+# A8: exact finite fractional input generation; independent constants and
+# comparisons here validate witness construction, never the translated result.
+from fractions import Fraction
+import rounding_twice as twice
+
+for width,raw in ((16,0x3c00),(32,0x3f800000),(64,0x3ff0000000000000)):
+    assert twice.exact(Fraction(1),twice.FORMATS[width])==raw
+assert twice.exact(Fraction(1,1<<24),twice.FORMATS[16])==1
+assert twice.square_root_bits(Fraction(1),twice.FORMATS[16])==0x3c00
+signed={p.values[0] for p in twice.integer_palette(32,32,True,0)}
+for m in ((1<<24)+1,(1<<24)+3):
+    assert {(sign*(m+delta))&0xffffffff for sign in (-1,1) for delta in (-1,0,1)}<=signed
+unsigned=twice.integer_palette(64,32,False,0)
+assert any(p.values[0]>=1<<63 for p in unsigned)
+assert any(p.alternative=="via-FP64" for p in unsigned)
+assert any(p.alternative=="via-FP32" for p in twice.integer_palette(32,16,True,16))
+scaled={p.values[0] for p in twice.integer_palette(64,16,True,32)}
+for m in ((1<<18)+128,(1<<18)+384):
+    assert {(sign*(m+delta))&((1<<64)-1) for sign in (-1,1) for delta in (-1,0,1)}<=scaled
+
+# Broad normal-range conversion witnesses and a concrete half FMA whose tiny
+# addend moves a midpoint to the other side. FMA cancellation detects a
+# separately rounded product even when a wider-precision candidate does not.
+assert any(p.alternative=="via-FP32" for p in twice.narrow_palette("fcvt",64,16))
+assert any(p.alternative=="via-FP16" for p in twice.narrow_palette("bfcvtn",32,16))
+assert any(p.alternative=="via-p40-hypothetical" for p in twice.narrow_palette("fcvtn",64,32))
+assert any(p.alternative=="via-p16-hypothetical" for p in twice.narrow_palette("fcvtn",32,16))
+fma=twice.fused_palette("fmla",16)
+assert any(p.values==(0x8001,0x3e00,0x3c01) and p.direct==0x3e01 and
+           p.alternate==0x3e02 and p.alternative=="via-FP32" for p in fma)
+assert any(p.values==(0xbf800000,0x3f800001,0x3f7ffffe) and
+           p.direct==0xa8800000 and p.alternate==0 and p.alternative=="rounded-product"
+           for p in twice.fused_palette("fmla",32))
+assert any(p.alternative=="rounded-product" for p in twice.fused_palette("frecps",32))
+assert any(p.alternative=="rounded-product" for p in twice.fused_palette("frsqrts",32))
+for op in ("fadd","fsub","fmul","fmulx","fdiv","fsqrt"):
+    palette=twice.half_palette(op)
+    assert palette and all(0<=v<=0xffff for p in palette for v in p.values)
+
+# Preserve the *entire* #67 prefix and the exact nonweekly replay suffix;
+# only the scalar weekly FPCR controls change, independently of operands.
+for enc,asm in (("9e220020","scvtf s0, x1"),
+                ("9ec28020","scvtf h0, x1, #32"),
+                ("1e63c020","fcvt h0, d1"),
+                ("1f020c20","fmadd s0, s1, s2, s3")):
+    e={"word":enc,"key":enc,"asm":asm}
+    fixed=fp.before_double_rounding(e,54017,0x600000,False,{},oracle.LAYOUT)
+    for seed,weekly in ((54017,False),(19,False),(19,True)):
+        prior=fp.before_double_rounding(e,seed,0x600000,weekly,{},oracle.LAYOUT)
+        observed=fp.seeds(e,seed,0x600000,weekly,{},oracle.LAYOUT)
+        end=len(observed)-fp.tail_inputs(seed,weekly)
+        assert observed[:len(fixed)]==fixed and e["double_fixed_start"]==len(fixed)
+        assert end>len(fixed) and len(observed)<=fp.MAX_INPUTS
+        assert all(val(b,"FPCR")==0 for b in observed[len(fixed):end])
+        suffix=prior[len(fixed):];off,size=oracle.LAYOUT.offset["FPCR"]
+        if weekly:
+            suffix=[b[:off]+bytes(size)+b[off+size:] if i%2==0 else b for i,b in enumerate(suffix)]
+            assert sum(val(b,"FPCR")==0 for b in suffix)>=5
+        assert observed[end:]==suffix
+
+# Independent physical vector lanes all receive every integer midpoint and
+# adjacent value; the existing A7 fixed prefix and replay/weekly tail stay.
+for name,enc,asm,source,dest,signed_flag,fbits in (
+        ("scvtf","4e21d820","scvtf v0.4s, v1.4s",32,32,True,0),
+        ("ucvtf","6e61d820","ucvtf v0.2d, v1.2d",64,64,False,0),
+        ("scvtf","0f3fe420","scvtf v0.2s, v1.2s, #1",32,32,True,1)):
+    e={"word":enc,"key":enc,"form":name,"asm":asm}
+    fixed=vector.before_double_rounding(e,54017,0x600000,False,{},oracle.LAYOUT)
+    prior=vector.before_double_rounding(e,19,0x600000,True,{},oracle.LAYOUT)
+    observed=vector.seeds(e,19,0x600000,True,{},oracle.LAYOUT)
+    end=len(observed)-vector.tail_inputs(19,True)
+    assert observed[:len(fixed)]==fixed and e["double_fixed_start"]==len(fixed)
+    assert observed[end:]==prior[len(fixed):] and len(observed)<=vector.MAX_INPUTS
+    palette={p.values[0] for p in twice.integer_palette(source,dest,signed_flag,fbits)}
+    for lane in range(128//source):
+        assert {val(b,"V1",source//8,lane) for b in observed[len(fixed):end]}==palette
+
+# Precise diagnostic matching is conditional on both actual references
+# agreeing with the direct candidate. Never label an unproven alternative.
+e={"word":"6e82c420","key":"6e82c420","form":"fcmla","asm":"fcmla v0.4s, v1.4s, v2.4s, #0"}
+observed=vector.seeds(e,54017,0x600000,False,{},oracle.LAYOUT)
+assert e["double_rounding_witnesses"]
+case,reg,lane,width,kind,alt,direct,staged=e["double_rounding_witnesses"][0]
+expected=bytearray(len(observed)*oracle.LAYOUT.size);actual=bytearray(expected)
+off=case*oracle.LAYOUT.size+oracle.LAYOUT[reg]+lane*(width//8)
+expected[off:off+width//8]=direct.to_bytes(width//8,"little")
+actual[off:off+width//8]=staged.to_bytes(width//8,"little")
+assert twice.diagnose(e,expected,actual,oracle.LAYOUT,"native+qemu")[0]["result"]=="alternative-match"
+assert not twice.diagnose(e,expected,actual,oracle.LAYOUT,"qemu")
+expected[off:off+width//8]=(direct^1).to_bytes(width//8,"little")
+assert twice.diagnose(e,expected,actual,oracle.LAYOUT,"native+qemu")[0]["result"]=="reference-other"
+print("Exact integer ties, finite FP16 neighbours, distinct staged/fused hypotheses, per-lane preservation and scalar weekly FPCR controls validated.")

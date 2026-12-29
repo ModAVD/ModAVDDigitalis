@@ -113,6 +113,50 @@ def unreachable_reason(p, cc, missing):
     return "other edge not reached by deterministic operand/NZCV search (not counted)"
 
 
+def disposition(entry, edges):
+    """Independently verify architecture exemptions; prose proves nothing."""
+    p=producer(entry)
+    cc=int(entry["word"],16)&15
+    if not edges or edges.get("producer")!=f"{p:08x}" or edges.get("condition")!=cc:
+        return "invalid"
+    observed=set(edges.get("observed",()))
+    missing=set(edges.get("missing",()))
+    if (edges.get("expected")!=edges.get("observed") or not observed or
+            observed|missing!={0,1} or observed&missing):
+        return "invalid"
+    reason=edges.get("reason", "")
+    if not missing:
+        return "complete" if not reason else "invalid"
+    if cc>=14:
+        # AL/NV are unconditionally taken, not missed conditional outcomes.
+        return "unconditional" if observed=={1} and reason=="AL/NV always takes the branch" else "invalid"
+    calculated=unreachable_reason(p,cc,missing)
+    if reason!=calculated:
+        return "invalid"
+    if calculated in ("architecturally unreachable: ANDS/BICS always clear C and V",
+                      "architecturally unreachable: ANDS #1 always clears N (also C and V)",
+                      "architecturally unreachable: ADDS #1 cannot have C=1 and Z=0"):
+        return "architectural"
+    return "unproven"
+
+
+def read_search_baseline(path):
+    rows=set()
+    for line in path.read_text().splitlines():
+        if not line or line.startswith(("#","key\t")):
+            continue
+        key,mode,missing=line.split("\t")
+        if (key,mode,missing) in rows or missing not in ("0","1"):
+            raise ValueError(f"invalid duplicate branch search baseline: {line}")
+        rows.add((key,mode,missing))
+    return rows
+
+
+def new_search_misses(current,baseline):
+    # Compare identities, not just totals (a new miss cannot cancel an old fix).
+    return set(current)-set(baseline)
+
+
 def receipt(entry,blobs,raw,layout):
     """Read the actual landing slot for each formal input, not a planned count."""
     p=producer(entry)
