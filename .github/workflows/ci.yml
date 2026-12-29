@@ -1054,7 +1054,7 @@ jobs:
 
   android-summary:
     name: Android coverage (${{ matrix.image }})
-    needs: [component, android-smoke, android-forwarding, android-c9-run]
+    needs: [component, android-smoke, android-forwarding, android-c9-run, android-c10-run]
     if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -1090,6 +1090,11 @@ jobs:
         continue-on-error: true
         with:
           pattern: android-c9-results-*
+          path: ${{ runner.temp }}/android-receipts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        continue-on-error: true
+        with:
+          pattern: android-c10-results-*
           path: ${{ runner.temp }}/android-receipts
       # Two items stand on unit tests of the component job (tests/android/derived.tsv).
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -1129,7 +1134,7 @@ jobs:
           test "$(grep -c '^Value mismatch: ' "$out/negative-all.txt")" = "$(grep -cv '^#\|^$' tests/android/checked.txt)"
           # Also drive the complete executable to its genuine failure exit for
           # a representative from every newly measured category.
-          for category in boot program app bridge jni forward resolve upstream-case mock mock:direct mock:direct-return32 mock:builder custom-activity proc remaining-callback aggregate-return from-other-cases from-host-test whole-suite var; do
+          for category in boot program app bridge jni forward resolve upstream-case mock mock:direct mock:direct-return32 mock:builder custom-activity proc remaining-callback aggregate-return from-other-cases from-host-test whole-suite var typed-graphics; do
             prefix="$category:"
             if [[ "$category" == custom-activity ]]; then prefix="forward:libandroid:ANativeActivity_"; fi
             if [[ "$category" == remaining-callback ]]; then prefix="forward:libaaudio:AAudioStreamBuilder_setDataCallback"; fi
@@ -1137,6 +1142,7 @@ jobs:
             if [[ "$category" == from-other-cases ]]; then prefix="forward:libc:pthread_create"; fi
             if [[ "$category" == from-host-test ]]; then prefix="forward:libbinder_ndk:_Z25AIBinder_toPlatformBinder"; fi
             if [[ "$category" == whole-suite ]]; then prefix="program:ndk-program-tests-dynamic"; fi
+            if [[ "$category" == typed-graphics ]]; then prefix="forward:libvulkan:vkAllocateMemory"; fi
             entry=$(awk -v prefix="$prefix" 'index($0,prefix)==1 {print; exit}' tests/android/checked.txt)
             log="$out/negative-cli-${category//:/-}.txt"
             set +e

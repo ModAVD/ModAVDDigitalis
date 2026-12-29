@@ -1507,7 +1507,7 @@ class CoveragePolicy(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/dynamic-manifest.json results/dynamic", workflow)
         self.assertIn("mock:builder custom-activity proc remaining-callback aggregate-return "
-                      "from-other-cases from-host-test whole-suite var; do", workflow)
+                      "from-other-cases from-host-test whole-suite var typed-graphics; do", workflow)
         # Both follow-up generators modify the same test-only module; after
         # integration neither may hide the other's source or selected keys.
         from remaining_forwarding import selected as remaining_selected, add_test_sources as add_remaining
@@ -1953,8 +1953,8 @@ class CoveragePolicy(unittest.TestCase):
         pending=names((here/"not-yet-tested.txt").read_text(),"pending")
         checked=names((here/"checked.txt").read_text(),"checked")
         # Check both merge orders without changing any actual ledger.
-        # The same ordinary C10 candidates remain pending; #93 alone
-        # records the two already measured ANGLE entries.
+        # Registered candidates are in the checked list; the two ANGLE
+        # entries were measured before them.
         platform = {k for k, v in catalog.items() if v[1] == "platform-specific"}
         self.assertEqual(len(platform), 58)
         prior_pending = pending | platform | C9_ANGLE
@@ -1969,7 +1969,12 @@ class CoveragePolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "candidate or unrelated"):
             candidate = next(k for k, v in catalog.items() if v[2].startswith("candidate-"))
             check_catalog_partition(catalog, prior_pending-{candidate},
-                                    prior_checked, {candidate})
+                                    prior_checked-{candidate}, {candidate})
+        # A candidate is in one of the two lists: not in both, and not in neither.
+        for lists, message in (((prior_pending|{candidate}, prior_checked|{candidate}), "both checked and pending"),
+                               ((prior_pending-{candidate}, prior_checked-{candidate}), "inventory changed")):
+            with self.assertRaisesRegex(ValueError, message):
+                check_catalog_partition(catalog, *lists, set())
         self.assertRaises(ValueError, excluded_graphics,
                           "proc:vulkan:vkFake*\t2\t0123456789abcdef\tNot an exact row")
         self.assertEqual(len(GROUPS),6)
@@ -2029,8 +2034,8 @@ class CoveragePolicy(unittest.TestCase):
                              if "#" not in key),2726)
         self.assertEqual(len(scenarios),5)
         self.assertTrue({k.partition("#")[0] for k in scenarios} <= candidates)
-        self.assertTrue(candidates <= pending)
-        self.assertFalse(candidates & checked)
+        self.assertTrue(candidates <= pending | checked)
+        self.assertFalse(candidates & pending & checked)
         self.assertEqual(candidates,{k for k,v in catalog.items() if v[2].startswith("candidate-")})
 
         # A parser-only unit control models receipt framing. It does NOT
@@ -2201,6 +2206,24 @@ class CoveragePolicy(unittest.TestCase):
                 exit_path.write_text(json.dumps({"completed":True,"returncode":-signal.SIGTERM}))
                 self.assertTrue(c10.summary(root,inventory))
 
+        self.check_c10_entry_needs_all_receipts(c10)
+
+        # A known wrong scenario keeps its entry pending, like a known wrong entry.
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_dir=Path(tmp)/"mock"
+            mock_dir.mkdir()
+            file=mock_dir/"c10-known-wrong.json"
+            scenario=value+"#unit-scenario"
+            file.write_text(policy_text({scenario:examples[value]}))
+            with (mock.patch.object(c10,"HERE",mock_dir),mock.patch.object(c10,"KNOWN_WRONG",file),
+                  mock.patch.object(c10,"GROUPS",("fixture",)),
+                  mock.patch.object(c10,"case_specs",return_value={**specs,scenario:specs[value]})):
+                (Path(tmp)/"not-yet-tested.txt").write_text(value+"\n")
+                self.assertEqual(set(c10.load_policy()[0]),{scenario})
+                (Path(tmp)/"not-yet-tested.txt").write_text("")
+                with self.assertRaisesRegex(ValueError,"must stay in not-yet-tested"):
+                    c10.load_policy()
+
         # The real policy is read-only and must always validate against
         # the current ordinary candidate specs, whether empty or populated
         # by a later review of actual CI receipts.
@@ -2208,6 +2231,61 @@ class CoveragePolicy(unittest.TestCase):
         self.assertRegex(digest,r"^[0-9a-f]{64}$")
         self.assertIsInstance(actual_policy,dict)
 
+
+    def check_c10_entry_needs_all_receipts(self,c10):
+        """An entry with a scenario in another group counts only if both receipts are equal."""
+        from unittest import mock
+        entry,scenario="proc:vulkan:unit_entry","proc:vulkan:unit_entry#unit-chain"
+        specs={"one":{entry:{"test":"DISABLED_DigitalisC10one.Entry","vectors":2}},
+               "two":{scenario:{"test":"DISABLED_DigitalisC10two.Chain","vectors":2}}}
+        def raw(key,spec,value):
+            words=lambda v:",".join(format(w,"x") for w in [len(v),*v])+","
+            lines=["[ RUN      ] "+spec["test"]]
+            for i in range(2):
+                lines.append(f"C10\t{key}\t{i}\t{words([1,1,7])}\t{words([1,1,value])}")
+                if value!=7:lines.append("fixture.h:1: Failure")
+            lines.append(("[       OK ] " if value==7 else "[  FAILED  ] ")+spec["test"]+" (1 ms)")
+            return "\n".join(lines)+"\n"
+        def verdict(bad=None,change=lambda root:None):
+            with tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                for group,cases in specs.items():
+                    out=root/f"android-c10-results-{group}"
+                    out.mkdir()
+                    rows=[]
+                    for key,spec in cases.items():
+                        text,code=raw(key,spec,8 if key==bad else 7),int(key==bad)
+                        (out/(spec["test"]+".txt")).write_text(text)
+                        (out/(spec["test"]+".exit.json")).write_text(json.dumps({"completed":True,"returncode":code}))
+                        rows.append(c10.classify(c10.parse(text,key,spec,code),spec,{}))
+                    (out/"results.json").write_text(json.dumps(rows))
+                    (out/"manifest.json").write_text(json.dumps(
+                        {"cases":cases,"negative":{},"fixture_sha256":{"fixture.cc":"0"*64}}))
+                change(root)
+                row,=c10.accepted_receipts(root,{entry})
+                return measurement_error(entry,row,set())
+        def damage(name,text=None):
+            def change(root):
+                path=root/name
+                path.unlink() if text is None else path.write_text(text)
+            return change
+        with (mock.patch.object(c10,"GROUPS",("one","two")),
+              mock.patch.object(c10,"case_specs",side_effect=lambda group:specs[group]),
+              mock.patch.object(c10,"negative_specs",return_value={})):
+            self.assertEqual(set(c10.entry_receipts()[entry]),{entry,scenario})
+            self.assertIsNone(verdict())
+            chain="android-c10-results-two/DISABLED_DigitalisC10two.Chain"
+            for bad,change in ((entry,None),(scenario,None),(None,damage(chain+".txt")),(None,damage(chain+".exit.json")),
+                               (None,damage(chain+".exit.json",'{"completed":true,"returncode":1}')),
+                               (None,damage(chain+".txt",raw(scenario,specs["two"][scenario],8))),
+                               (None,damage("android-c10-results-two/results.json","[]")),
+                               (None,damage("android-c10-results-one/manifest.json"))):
+                with self.subTest(bad=bad,change=change):
+                    self.assertIn(f"Unverified: {entry}",verdict(bad,change or (lambda root:None)))
+        with (mock.patch.object(c10,"GROUPS",("two",)),
+              mock.patch.object(c10,"case_specs",side_effect=lambda group:specs[group]),
+              self.assertRaisesRegex(ValueError,"without the values of its entry")):
+            c10.entry_receipts()
 
     def test_c9_all_prepare_paths_write_exact_fixtures(self):
         import hashlib
@@ -2420,7 +2498,7 @@ class CoveragePolicy(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/remaining-manifest.json results/remaining", workflow)
         self.assertIn("custom-activity proc remaining-callback aggregate-return "
-                      "from-other-cases from-host-test whole-suite var; do", workflow)
+                      "from-other-cases from-host-test whole-suite var typed-graphics; do", workflow)
 
     def test_custom_receipts_exact_vector_count_and_separate_methods(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))

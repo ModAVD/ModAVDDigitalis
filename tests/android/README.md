@@ -694,13 +694,14 @@ extra wrapper. There are 61 non-Android-platform/ABI rows (58 explicit
 platform extensions and three Vulkan SC procedures). Three additional
 rows have no safe supported invocation: two direct glGetVkProcAddrNV
 entries select DoBadTrampoline, and the public AMD debug-callback
-signature does not match the ordinary callback fixture. All remain
-pending (or explicitly not tested, if #93 is already merged). The two
-C9 ANGLE keys measured equal in the prior corrected-head CI; #93 owns
-their ledger registration. This C10 change adds no registrations.
+signature does not match the ordinary callback fixture. The 58 platform
+rows are in `not-tested.tsv`, the other six stay pending. The two C9
+ANGLE keys measured equal in the prior corrected-head CI and were
+registered with C9.
 
-This first C10 cohort plans **598 still-pending keys** and **2,726
-ordinary value vectors**, including separate direct and proc routes:
+This C10 cohort measures **598 entries** with **2,726 ordinary value
+vectors**, including separate direct and proc routes. 587 of them are
+registered, see the first measurement below:
 
 | Compile / receipt group | Keys | Planned vectors |
 | --- | ---: | ---: |
@@ -749,8 +750,25 @@ kept apart from their normal values, under the name `<entry>#<what>`
   default allocator, on the direct `vkAllocateMemory`, `vkCreateImage` and
   `vkCreateSamplerYcbcrConversion`. These entries then hand the guest's own
   chain to the host, so the address of every node is compared as well. The
-  buffer is an opaque token, never a real AHardwareBuffer. These three
-  entries need both receipts before they count as tested.
+  buffer is an opaque token, never a real AHardwareBuffer.
+
+An entry with such a receipt counts as tested only if its own values and
+the extra receipt are both equal, also when they are measured in different
+groups. A known error of the extra receipt keeps the entry pending.
+
+First measurement, run
+[52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148),
+head a4d1f16d, before any product fix: 592 of the 603 receipts were equal,
+six had different values and five ended with SIGSEGV. 587 entries had all
+their receipts equal and are in `checked.txt`. `coverage.py` computes them
+again from the raw output and process exit of every run, so one that is
+missing or not equal fails the summary. These 11 stay pending:
+
+| Entry (`proc:vulkan:`) | First measurement |
+| --- | --- |
+| `vkBuildAccelerationStructuresKHR`, `vkCmdBuildAccelerationStructuresKHR`, `vkCmdBuildAccelerationStructuresIndirectKHR`, `vkGetAccelerationStructureBuildSizesKHR`, `vkGetDeviceFaultInfoEXT` | SIGSEGV |
+| `vkCreatePipelineBinariesKHR`, `vkGetExternalComputeQueueDataNV`, `vkGetPipelineExecutableInternalRepresentationsKHR`, `vkGetQueueCheckpointDataNV`, `vkGetQueueCheckpointData2NV` | different values |
+| `vkCreateBuffer` | its own values equal, `#unknown-node` different |
 
 Nine genuine changed-input controls cover ordinary field and array
 values, a shorter recognized public chain, allocator and debug callback
@@ -806,11 +824,15 @@ registration, delivery values and normal destroy handle/allocator
 arguments; synthetic host lifetime is not evidence that the product
 cannot invoke a destroyed callback.
 
-No new C10 key is counted as tested before hosted value evidence
-and review, regardless of planned coverage. All new C10 builds and
+A C10 entry is counted as tested only after hosted value evidence
+and review, regardless of planned coverage. All C10 builds and
 measurements run only in hosted CI after the owner-approved full-CI
 gate. Fast checks exercise actual source generation and manifest
 validation in CI; the local machine does not compile, run tests or
 generate/execute fixtures. No component sources or shipping artifacts
 are changed.
+
+中文：C10 共 598 个条目、603 份回执。首轮（运行 52621461148，还没有产品修复）592 份一致，
+6 份值不对，5 份段错误。登记了 587 个条目，每次运行都从原始输出和退出码重算，缺一条或不一致就失败。
+带 `#场景` 的条目，自己的值和场景两份都一致才算已测，所以 `vkCreateBuffer` 和上表另外 10 条留在待测。
 

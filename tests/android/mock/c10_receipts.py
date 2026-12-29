@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""CI-only C10 independent candidate receipts; never register a new key."""
+"""CI-only C10 receipts of the ordinary graphics entries.
+
+Every case is measured in every run. What counts as tested is decided by
+checked.txt: coverage.py takes accepted_receipts() for the entries listed there."""
 import argparse
 import collections
 from concurrent.futures import ThreadPoolExecutor
@@ -60,6 +63,25 @@ def read_vectors(raw,key,spec):
             raise ValueError(f"{key}: typed value word count")
         vectors[int(cols[2])]=pair
     return vectors
+
+
+def entry_receipts():
+    """Inventory entry -> every receipt it needs, as {key: (group, spec)}.
+
+    An entry has its own values, and some have one more receipt "<entry>#<what>".
+    The receipts of one entry can be in different groups.
+    """
+    result={}
+    for group in GROUPS:
+        for key,spec in case_specs(group).items():
+            needed=result.setdefault(key.partition("#")[0],{})
+            if key in needed:
+                raise ValueError(f"C10 receipt planned twice: {key}")
+            needed[key]=(group,spec)
+    lost=sorted(entry for entry,needed in result.items() if entry not in needed)
+    if lost:
+        raise ValueError(f"C10 scenario without the values of its entry: {lost}")
+    return result
 
 
 def signal_name(number):
@@ -234,10 +256,10 @@ def load_policy():
     specs={key:spec for group in GROUPS for key,spec in case_specs(group).items()}
     text=KNOWN_WRONG.read_bytes()
     entries=read_policy(text.decode("utf-8"),specs)
-    # A known failure is not a tested entry. A scenario stands beside the
-    # entry's own values, so it does not hold the entry back.
+    # A known failure is not a tested entry. An entry needs all of its
+    # receipts, so a known wrong scenario holds the entry back as well.
     pending=names((HERE.parent/"not-yet-tested.txt").read_text(),"pending")
-    tested=sorted(k for k in entries if "#" not in k and k not in pending)
+    tested=sorted(k for k in entries if k.partition("#")[0] not in pending)
     if tested:
         raise ValueError(f"Known-wrong C10 entries must stay in not-yet-tested.txt: {tested}")
     return entries,hashlib.sha256(text).hexdigest()
@@ -257,6 +279,60 @@ def classify(row,spec,entries):
         result["known_wrong"]={"reason":entry["reason"],"evidence":entry["evidence"],
                                "expected_receipt":entry["receipt"]}
     return result
+
+
+def read_case(directory,key,spec,row):
+    """Parse one case again from its own output and process exit, not from the stored words."""
+    meta=json.loads((directory/(spec["test"]+".exit.json")).read_text())
+    if (not isinstance(meta,dict) or set(meta)!={"completed","returncode"} or
+            meta["completed"] is not True or type(meta["returncode"]) is not int or
+            type(row["exit"]) is not int or row["exit"]!=meta["returncode"]):
+        raise ValueError("actual process exit receipt missing or changed")
+    return parse((directory/(spec["test"]+".txt")).read_text(),key,spec,meta["returncode"])
+
+
+def accepted_receipts(root,accepted):
+    """One row for each accepted entry, computed again from the raw output.
+
+    An entry is observed only if all of its receipts are: a scenario that is
+    wrong or missing is not hidden by equal ordinary values.
+    """
+    needed=entry_receipts()
+    groups={}
+
+    def load(group):
+        directory=root/f"android-c10-results-{group}"
+        plan=read_plan(directory/"manifest.json",group)
+        rows=json.loads((directory/"results.json").read_text())
+        stored={r["entry"]:r for r in rows}
+        if len(stored)!=len(rows) or set(stored)!=set(plan["cases"]):
+            raise ValueError(f"{group}: missing/extra results.json entries")
+        return directory,stored
+
+    for entry in sorted(accepted):
+        expected,actual={},{}
+        try:
+            for key,(group,spec) in sorted(needed[entry].items()):
+                if group not in groups:
+                    try:
+                        groups[group]=load(group)
+                    except (ValueError,OSError,KeyError,TypeError) as exc:
+                        groups[group]=f"{group}: {exc}"
+                if isinstance(groups[group],str):
+                    raise ValueError(groups[group])
+                directory,stored=groups[group]
+                if stored[key]["status"]=="error":
+                    raise ValueError(f"{key}: {stored[key].get('diagnostic','no terminal result')}")
+                fresh=read_case(directory,key,spec,stored[key])
+                if classify(fresh,spec,{})!=stored[key]:
+                    raise ValueError(f"{key}: raw and stored disagree")
+                if fresh["status"]!="observed":
+                    raise ValueError(f"{key}: {outcome(stored[key],spec)}")
+                expected[key],actual[key]=fresh["expected"],fresh["actual"]
+        except (ValueError,OSError,KeyError,TypeError) as exc:
+            yield {"entry":entry,"status":"error","expected":None,"actual":None,"diagnostic":str(exc)}
+            continue
+        yield {"entry":entry,"status":"observed","expected":expected,"actual":actual}
 
 
 def negative_ok(row,spec):
@@ -395,12 +471,7 @@ def summary(root,inventory,brief=None):
                     try:
                         if row["status"]=="error":
                             raise ValueError(row.get("diagnostic","no terminal result"))
-                        meta=json.loads((d/(spec["test"]+".exit.json")).read_text())
-                        if (not isinstance(meta,dict) or set(meta)!={"completed","returncode"} or
-                                meta["completed"] is not True or type(meta["returncode"]) is not int or
-                                type(row["exit"]) is not int or row["exit"]!=meta["returncode"]):
-                            raise ValueError("actual process exit receipt missing or changed")
-                        fresh=classify(parse((d/(spec["test"]+".txt")).read_text(),key,spec,meta["returncode"]),spec,policy)
+                        fresh=classify(read_case(d,key,spec,row),spec,policy)
                         if fresh!=row:
                             raise ValueError("raw and stored disagree")
                         if control:
@@ -424,8 +495,9 @@ def summary(root,inventory,brief=None):
             errors.append(f"{group}: {exc}")
     expected=set().union(*(set(case_specs(g)) for g in GROUPS))
     if seen!=expected:errors.append(f"Candidate union missing={len(expected-seen)} extra={len(seen-expected)}")
-    print("C10 first measurement",len(seen),"/",len(expected),dict(totals))
-    print("C10 candidates remain pending; known-wrong entries are still untested, not successful values.")
+    print("C10 measurement",len(seen),"/",len(expected),dict(totals))
+    print("Only entries in checked.txt count as tested, and the coverage summary computes those again. "
+          "Known-wrong entries are untested, not successful values.")
     for error in errors:print("FAILED",error)
     if brief is not None:
         brief.write_text(brief_text(totals,len(expected),findings,errors))

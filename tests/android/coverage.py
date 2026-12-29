@@ -442,6 +442,7 @@ def measured_counts(done):
     from remaining_forwarding import callback_keys as ordinary_callbacks, AGGREGATE
     from c9_jni import cases as c9_jni_cases
     from c9_procs import cases as c9_proc_cases, GROUPS as c9_proc_groups
+    from c10_receipts import entry_receipts as c10_entries
     for category, keys in (("custom-callback", callback_keys()),
                            ("custom-window-lock", window_keys()),
                            ("dynamic-procedure", dynamic_selected()),
@@ -450,6 +451,7 @@ def measured_counts(done):
                            ("variable-contents", {key for key in done if key.startswith("var:")}),
                            ("from-other-cases", derived.keys() - {"app:ndk-tests-apk", "program:ndk-program-tests-dynamic"}),
                            ("jni-abi", set(c9_jni_cases())),
+                           ("typed-graphics", set(c10_entries())),
                            ("ordinary-scalar-procedure", set().union(*(set(c9_proc_cases(g)) for g in c9_proc_groups)))):
         count = len(done & keys)
         if count:
@@ -489,6 +491,12 @@ def collect_receipts(directory, image, declared, corrupt):
     if (sum(map(len, c9_groups.values())) != len(c9_keys)
             or c9_keys & (mock_keys | custom_keys | dynamic_keys | remaining_keys)):
         raise ValueError("Overlapping C9 candidate or previous mock keys")
+    # Typed structures, chains and callbacks of the graphics libraries. Some
+    # entries need the receipts of two groups.
+    from c10_receipts import entry_receipts as c10_entries, accepted_receipts as c10_receipts
+    c10_keys = set(c10_entries()) & declared
+    if c10_keys & (mock_keys | custom_keys | dynamic_keys | remaining_keys | c9_keys):
+        raise ValueError("Overlapping C10 and earlier mock keys")
     if (mock_keys & custom_keys or dynamic_keys & (mock_keys | custom_keys)
             or remaining_keys & (mock_keys | custom_keys | dynamic_keys)):
         raise ValueError("Overlapping scalar, custom, dynamic or ordinary callback mock entries")
@@ -501,7 +509,7 @@ def collect_receipts(directory, image, declared, corrupt):
     upstream_keys = set().union(*upstream_groups.values())
     resolve_keys = resolve_check.selected() & declared
     program_keys = PROGRAM_KEYS & declared
-    assignments = {"boot": boot_keys, "app": declared - boot_keys - program_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - c9_keys - upstream_keys - resolve_keys - derived_keys}
+    assignments = {"boot": boot_keys, "app": declared - boot_keys - program_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - c9_keys - c10_keys - upstream_keys - resolve_keys - derived_keys}
     if program_keys:
         assignments["program"] = program_keys
     if resolve_keys:
@@ -687,6 +695,20 @@ def collect_receipts(directory, image, declared, corrupt):
                 errors.append(f"Missing accepted C9 receipt: {key}")
         except (ValueError, KeyError, OSError) as exc:
             errors.append(f"Missing/invalid C9 exact raw results: {exc}")
+    if c10_keys:
+        try:
+            for row in c10_receipts(directory, c10_keys):
+                key = row["entry"]
+                if key in results:
+                    errors.append(f"Duplicate C10 result: {key}")
+                    continue
+                if key == corrupt:
+                    row["actual"] = {"deliberately_corrupted": True}
+                results[key] = row
+        except (ValueError, KeyError, OSError) as exc:
+            errors.append(f"Missing/invalid C10 results: {exc}")
+        for key in sorted(c10_keys - results.keys()):
+            errors.append(f"Missing C10 receipt: {key}")
     if derived_keys & results.keys():
         raise ValueError("A derived item also has a receipt of its own")
     try:
