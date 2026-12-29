@@ -43,9 +43,18 @@ static void check_s2_openat2_flags(void) {
     close_fd(dir);
 }
 
+/* How a program asks whether the kernel has filters: a filter mode with no
+ * filter is EFAULT, any other unknown mode is EINVAL. Nothing gets installed.
+ * One record only, so that a process that dies here is still an exact result. */
+static void check_s2_prctl_null_filter(void) {
+    enum { set_seccomp = 22, mode_filter = 2, no_such_mode = 99 };
+    REC(prctl, 820, SYS(prctl, set_seccomp, d13_negative ? no_such_mode : mode_filter, 0, 0, 0, 0));
+}
+
 static void s2_named_case(const char *arg) {
     if (b6_has_prefix(arg, "neg-")) { d13_negative = 1; arg += 4; }
     if (same_string(arg, "s2-openat2-flags")) check_s2_openat2_flags();
+    else if (same_string(arg, "s2-prctl-null-filter")) check_s2_prctl_null_filter();
     else return;
     finish(EXIT_STATUS);
 }

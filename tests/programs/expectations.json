@@ -1,5 +1,6 @@
 {
   "cases": {
+    "s2-prctl-null-filter": {"argument":"s2-prctl-null-filter","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["syscall/prctl/PR_SET_SECCOMP-null-filter-EFAULT"]},
     "s2-openat2-flags": {"argument":"s2-openat2-flags","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["syscall/openat2/O_DIRECTORY-regular-file-ENOTDIR","syscall/openat2/O_NOFOLLOW-symlink-ELOOP","syscall/openat2/O_DIRECTORY-owned-directory","syscall/openat2/ordinary-owned-directory-fd-relative-file"]},
     "d13-file-content": {"argument":"d13-file-content","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["syscall/openat2/ordinary-regular-file-content","syscall/fstat/proc-self-maps-fd-return","syscall/close/proc-self-maps-close-return","syscall/fstat/proc-self-maps-fd-after-reuse","syscall/close/proc-self-maps-close-fd-reuse-clears-bookkeeping","syscall/personality/query-only-current-mode"]},
     "d13-page-shapes": {"argument":"d13-page-shapes","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["syscall/mremap/grow-blocked-existing-mapping","syscall/mprotect/owned-unmapped-range","syscall/mremap/DONTUNMAP-flag"]},
@@ -221,6 +222,7 @@
   "heavy_groups": ["lseek","fstat","fcntl","close"],
   "ordered_sb_additional_rounds": {"litmus-sb-dmb-warmed":16384,"litmus-sb-ldar-stlr-warmed":16384},
   "records": [
+    {"group":"s2-prctl-null-filter","syscall":"prctl","case":820,"thread":0,"round":0,"label":"s2-prctl-null-filter/prctl/820/t0/r0","description":"filter mode without a filter","expected":-14,"covers":["syscall/prctl/PR_SET_SECCOMP-null-filter-EFAULT"],"nr":167},
     {"group":"s2-openat2-flags","syscall":"openat2","case":820,"thread":0,"round":0,"label":"s2-openat2-flags/openat2/820/t0/r0","description":"O_DIRECTORY on a regular file","expected":-20,"covers":["syscall/openat2/O_DIRECTORY-regular-file-ENOTDIR"],"nr":437},
     {"group":"s2-openat2-flags","syscall":"openat2","case":821,"thread":0,"round":0,"label":"s2-openat2-flags/openat2/821/t0/r0","description":"O_NOFOLLOW on a symbolic link","expected":-40,"covers":["syscall/openat2/O_NOFOLLOW-symlink-ELOOP"],"nr":437},
     {"group":"s2-openat2-flags","syscall":"openat2","case":822,"thread":0,"round":0,"label":"s2-openat2-flags/openat2/822/t0/r0","description":"O_DIRECTORY on a directory","expected":1,"covers":["syscall/openat2/O_DIRECTORY-owned-directory"],"nr":437},

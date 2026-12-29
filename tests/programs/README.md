@@ -1015,3 +1015,6 @@ has to refuse that receipt.
 - `s2-openat2-flags`: `O_DIRECTORY` on a file, `O_NOFOLLOW` on a symbolic link,
   and a directory and a file below it that do open. These two flags have other
   values on AArch64 than on x86-64.
+- `s2-prctl-null-filter`: `PR_SET_SECCOMP` with `SECCOMP_MODE_FILTER` and no
+  filter is `EFAULT`. It installs nothing. The case has one record, so a process
+  that dies in the call is registered by its exact exit.

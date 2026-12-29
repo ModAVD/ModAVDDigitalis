@@ -38,6 +38,7 @@ CONTROLS = {
     "d13-owned-tls": (220, 800, 0, 0, 9728),
     "d13-child-signal": (129, 801, 0, 0, -1),
     "s2-openat2-flags": (437, 820, 0, 0, 1),
+    "s2-prctl-null-filter": (167, 820, 0, 0, -22),
 }
 
 

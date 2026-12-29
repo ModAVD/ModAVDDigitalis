@@ -236,7 +236,6 @@ syscall/pipe2/O_DIRECT-F_GETFL
 syscall/pipe2/O_DIRECT-packet-boundaries
 syscall/pipe2/O_NOTIFICATION_PIPE
 syscall/ppoll/other-forms-and-errors
-syscall/prctl/PR_SET_SECCOMP-null-filter-EFAULT
 syscall/prctl/get-timerslack
 syscall/pread64/other-forms-and-errors
 syscall/preadv/other-forms-and-errors
