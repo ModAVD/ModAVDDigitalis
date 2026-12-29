@@ -34,8 +34,10 @@
 // for a variable number of arguments, which Linux passes like named ones on ARM64. For those x86_64
 // has the number of vector registers in al: it is not needed one way and the maximum the other way.
 // What the two ABIs do too differently for this are more than 8 floating point arguments, long
-// double, va_list, and structs that are passed by value or returned in memory. Even these arrive
-// unchanged if the guest function only passes on what it got: then both mappings cancel out.
+// double, va_list, structs that are passed by value or returned in memory, and those structs in
+// registers for which the two do not take the same ones: {float, float} is all in xmm0, but in v0
+// and v1, and {int64_t, double} in rax and xmm0, but in x0 and x1. Even these arrive unchanged if
+// the guest function only passes on what it got: then both mappings cancel out.
 
 #include "berberis/runtime_library/runtime_library.h"
 
@@ -46,10 +48,13 @@
 #include <cstdint>
 #include <cstring>
 
+#include <unistd.h>
+
 #include "berberis/base/bit_util.h"
 #include "berberis/base/host_signal.h"
 #include "berberis/base/logging.h"
 #include "berberis/base/mmap.h"
+#include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
@@ -120,11 +125,12 @@ __attribute__((used, __visibility__("hidden"))) void berberis_RunNativeCallToGue
   uint64_t stack_args[kNumStackArgs];
   ReadStackArgs(stack_args, reinterpret_cast<uintptr_t>(stack + 1), kNumStackArgs);
 
-  GuestThread* thread = GetCurrentGuestThread();
-  ThreadState* state = thread->state();
-  CPUState& cpu = state->cpu;
   int guest_errno;
   {
+    ScopedNativeCallGuestThread scoped_thread;
+    GuestThread* thread = scoped_thread.get();
+    ThreadState* state = thread->state();
+    CPUState& cpu = state->cpu;
     ScopedPendingSignalsEnabler scoped_pending_signals_enabler(thread);
     ScopedVirtualGuestCallFrame virtual_guest_call_frame(&cpu, pc);
 
@@ -261,8 +267,18 @@ void CallNativeFunction(ThreadState* state) {
                 kNumStackArgs - kNumStackArgsInGuestRegisters);
   FencePendingStlr(state);
 
+  void* function = ToHostAddr<void>(cpu.insn_addr);
+  // The child would return from here and call other functions, before the parent does the same on
+  // the stack they share. It may as well be the child of a fork().
+  if (function == reinterpret_cast<void*>(&vfork)) {
+    function = reinterpret_cast<void*>(&fork);
+  }
   errno = guest_errno;
-  berberis_CallNativeFunction(ToHostAddr<void>(cpu.insn_addr), &registers, stack_args);
+  berberis_CallNativeFunction(function, &registers, stack_args);
+  {
+    ScopedErrno scoped_errno;
+    KeepGuestThreadAfterNativeCall(GetGuestThread(*state));
+  }
 
   memcpy(cpu.x, registers.general, 2 * sizeof(cpu.x[0]));
   memcpy(cpu.v, registers.simd, 2 * sizeof(cpu.v[0]));

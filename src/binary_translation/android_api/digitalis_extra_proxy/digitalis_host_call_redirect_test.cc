@@ -40,14 +40,15 @@
 
 namespace berberis {
 
-// There are no guest libraries in this test.
-GuestLoader* GuestLoader::GetInstance() {
+// There are no guest libraries in these tests. Weak, as other tests in the same program may need
+// definitions of their own.
+__attribute__((weak)) GuestLoader* GuestLoader::GetInstance() {
   return nullptr;
 }
-void* GuestLoader::DlOpen(const char*, int) {
+__attribute__((weak)) void* GuestLoader::DlOpen(const char*, int) {
   return nullptr;
 }
-GuestAddr GuestLoader::DlSym(void*, const char*) {
+__attribute__((weak)) GuestAddr GuestLoader::DlSym(void*, const char*) {
   return 0;
 }
 
@@ -180,21 +181,27 @@ TEST(DigitalisHostCallRedirect, GuestFunctionsInGotOfHostLibrary) {
   EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
 }
 
-// Only a guest function that was called like this may call host functions.
+int HostFunction() {
+  return 42;
+}
+
+// Only a guest function that was called like this may call host functions. This one is not in a
+// system library, for which the guest might have a copy.
 TEST(DigitalisHostCallRedirect, OtherGuestFunctionsCannotCallHostFunctions) {
   auto run = [] {
     InitBerberis();
     alignas(8) static uint32_t code[] = {
         0x58000050,  // ldr x16, &code[2]
         0xd61f0200,  // br x16
-        0,           // getpid
+        0,           // HostFunction
         0,
     };
-    auto* function = &getpid;
+    auto* function = &HostFunction;
     memcpy(&code[2], &function, sizeof(function));
     GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
-    pid_t (*volatile by_address)() = reinterpret_cast<pid_t (*)()>(code);
-    REQUIRE(by_address() == getpid());
+    int (*volatile by_address)() = reinterpret_cast<int (*)()>(code);
+    REQUIRE(by_address() == 42);
+    REQUIRE(by_address() == 42);  // Remembers the function.
     GuestCall().RunVoid(ToGuestAddr(code));
     _exit(0);
   };

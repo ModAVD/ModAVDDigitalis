@@ -25,6 +25,9 @@
 #include <cstddef>  // size_t
 
 #include "berberis/base/checks.h"
+// region digitalis
+#include "berberis/base/gettid.h"
+// endregion
 #include "berberis/base/host_signal.h"
 #include "berberis/base/macros.h"  // UNUSED
 #include "berberis/base/scoped_errno.h"
@@ -33,6 +36,7 @@
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
 // region digitalis
 #include "berberis/guest_os_primitives/scoped_pending_signals.h"
+#include "berberis/guest_state/guest_state_opaque.h"
 // endregion
 #include "berberis/instrument/guest_thread.h"
 #include "berberis/runtime_primitives/code_pool.h"  // ResetAllExecRegions
@@ -42,6 +46,13 @@
 #include "guest_thread_manager_impl.h"
 #include "guest_thread_map.h"
 #include "scoped_signal_blocker.h"
+
+// region digitalis
+#if defined(__BIONIC__)
+#include "get_tls.h"
+#include "private/bionic_tls.h"
+#endif
+// endregion
 
 namespace berberis {
 
@@ -65,9 +76,57 @@ void SetCurrentThread(GuestThread* thread) {
   g_current_thread = g_host_tls_sharers.load(std::memory_order_relaxed) == 0 ? thread : nullptr;
 }
 
+// The process this memory belongs to. Its vfork children have another pid.
+std::atomic<pid_t> g_process_pid = 0;
+
+// The guest thread that ScopedNativeCallGuestThread has made for a vfork child, and what the parent
+// had in the TLS they share. If the child calls execve, it is up to the parent to clean up.
+struct VforkChild {
+  pid_t pid = 0;
+  GuestThread* thread = nullptr;
+  GuestThread* parent_thread = nullptr;
+  int parent_host_tls_sharers = 0;
+  void* parent_guest_state = nullptr;
+};
+thread_local VforkChild g_vfork_child;
+
+// Bionic's debuggerd looks here for the state of the guest.
+void*& HostTlsGuestStateSlot() {
+#if defined(__BIONIC__)
+  return GetTls()[TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE];
+#else
+  static void* unused;
+  return unused;
+#endif
+}
+
+// The guest thread if the current thread is such a child, otherwise nullptr. A child that this one
+// makes by vfork() in turn uses the same.
+GuestThread* FindVforkChild() {
+  if (g_vfork_child.thread != nullptr &&
+      (g_vfork_child.pid == GetpidSyscall() || g_vfork_child.pid == getppid())) {
+    return g_vfork_child.thread;
+  }
+  return nullptr;
+}
+
+// For the child at the end of its call. If it never got there, for the parent, which has been
+// waiting meanwhile, or for the next child.
+void EndVforkChild() {
+  ScopedSignalBlocker signal_blocker;
+  const VforkChild child = g_vfork_child;
+  g_vfork_child.thread = nullptr;
+  GuestThread::Destroy(child.thread);
+  HostTlsGuestStateSlot() = child.parent_guest_state;
+  g_host_tls_sharers.store(child.parent_host_tls_sharers, std::memory_order_relaxed);
+  g_current_thread = child.parent_thread;
+}
+
 // A host fork() copies the parent's thread-locals, but the child has a new tid and so attaches
 // anew. (Forks by the guest go through ResetCurrentGuestThreadAfterFork.)
 void ForgetCurrentThread() {
+  g_process_pid = GetpidSyscall();
+  g_vfork_child.thread = nullptr;
   g_host_tls_sharers.store(0, std::memory_order_relaxed);
   g_current_thread = nullptr;
   OptimizerThread::GetInstance()->ResetAfterFork();
@@ -132,6 +191,7 @@ void InitGuestThreadManager(ForkFileLocks files) {
   // region digitalis
   // Creates the instance: the child of a vfork must not do it.
   UNUSED(OptimizerThread::GetInstance());
+  g_process_pid = GetpidSyscall();
   g_fork_files = files;
   CHECK_EQ(0,
            pthread_atfork(
@@ -173,6 +233,9 @@ GuestThread* GetCurrentGuestThread() {
   if (GuestThread* thread = g_current_thread) {
     return thread;
   }
+  if (g_vfork_child.thread != nullptr && FindVforkChild() == nullptr) {
+    EndVforkChild();
+  }
   // endregion
   bool attached;
   return AttachCurrentThread(true, &attached);
@@ -183,8 +246,17 @@ GuestThread* FindCurrentThread() {
   if (GuestThread* thread = g_current_thread) {
     return thread;
   }
+  if (GuestThread* thread = FindVforkChild()) {
+    return thread;
+  }
   ScopedSignalBlocker signal_blocker;
   return GuestThreadMap::GetInstance()->FindThread(GettidSyscall());
+}
+
+void KeepGuestThreadAfterNativeCall(GuestThread* thread) {
+  if (FindCurrentThread() != thread) {
+    ResetCurrentGuestThreadAfterFork(thread);
+  }
 }
 // endregion
 
@@ -195,6 +267,8 @@ void ResetCurrentGuestThreadAfterFork(GuestThread* thread) {
   GuestThreadMap::GetInstance()->ResetThreadTable(GettidSyscall(), thread);
   // region digitalis
   // The child has its own copy of the host TLS.
+  g_process_pid = GetpidSyscall();
+  g_vfork_child.thread = nullptr;
   g_host_tls_sharers.store(0, std::memory_order_relaxed);
   g_current_thread = thread;
   // endregion
@@ -237,6 +311,12 @@ bool GetGuestThreadAttr(pid_t tid,
 }
 
 void ExitCurrentThread(int status) {
+  // region digitalis
+  if (FindVforkChild() != nullptr) {
+    // Not in the table, and the parent cleans up.
+    syscall(__NR_exit, status);
+  }
+  // endregion
   pid_t tid = GettidSyscall();
 
   // The following code is not reentrant!
@@ -291,6 +371,27 @@ void FlushGuestCodeCache() {
   });
 }
 
+// region digitalis
+namespace {
+
+// With the stack sizes of the current host thread.
+GuestThread* CreateGuestThread() {
+  size_t stack_size;
+  size_t guard_size;
+  pthread_attr_t attr;
+  CHECK_EQ(0, pthread_getattr_np(pthread_self(), &attr));
+  CHECK_EQ(0, pthread_attr_getstacksize(&attr, &stack_size));
+  CHECK_EQ(0, pthread_attr_getguardsize(&attr, &guard_size));
+  // glibc's pthread_getattr_np allocates (the affinity cpuset); bionic's does not.
+  pthread_attr_destroy(&attr);
+  GuestThread* thread = GuestThread::CreatePthread(nullptr, stack_size, guard_size);
+  CHECK(thread);
+  return thread;
+}
+
+}  // namespace
+// endregion
+
 // Common guest thread function attaches GuestThread lazily on first call and detaches in pthread
 // key destructor (register_dtor = true).
 //
@@ -311,6 +412,10 @@ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached) {
     *attached = false;
     return thread;
   }
+  if (GuestThread* thread = FindVforkChild()) {
+    *attached = false;
+    return thread;
+  }
   // endregion
   // The following code is not reentrant!
   ScopedSignalBlocker signal_blocker;
@@ -326,19 +431,9 @@ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached) {
     return thread;
   }
 
-  // Copy host stack size attributes.
-  size_t stack_size;
-  size_t guard_size;
-  pthread_attr_t attr;
-  CHECK_EQ(0, pthread_getattr_np(pthread_self(), &attr));
-  CHECK_EQ(0, pthread_attr_getstacksize(&attr, &stack_size));
-  CHECK_EQ(0, pthread_attr_getguardsize(&attr, &guard_size));
   // region digitalis
-  // glibc's pthread_getattr_np allocates (the affinity cpuset); bionic's does not.
-  pthread_attr_destroy(&attr);
+  thread = CreateGuestThread();
   // endregion
-  thread = GuestThread::CreatePthread(nullptr, stack_size, guard_size);
-  CHECK(thread);
 
   InsertCurrentThread(thread, register_dtor);
   thread->InitStaticTls();
@@ -399,5 +494,50 @@ void DetachCurrentThread() {
   TRACE("guest thread detached %d", tid);
   GuestThread::Destroy(thread);
 }
+
+// region digitalis
+ScopedNativeCallGuestThread::ScopedNativeCallGuestThread() {
+  if (GetpidSyscall() == g_process_pid) {
+    thread_ = GetCurrentGuestThread();
+    return;
+  }
+  ScopedSignalBlocker signal_blocker;
+  // The guest's own clones with CLONE_VM are in the table.
+  if (FindVforkChild() != nullptr ||
+      GuestThreadMap::GetInstance()->FindThread(GettidSyscall()) != nullptr) {
+    thread_ = GetCurrentGuestThread();
+    return;
+  }
+  if (g_vfork_child.thread != nullptr) {
+    EndVforkChild();
+  }
+  is_temporary_ = true;
+  GuestThread* parent = g_current_thread;
+  g_vfork_child = {.pid = GetpidSyscall(),
+                   .parent_thread = parent,
+                   .parent_host_tls_sharers = g_host_tls_sharers.load(std::memory_order_relaxed),
+                   .parent_guest_state = HostTlsGuestStateSlot()};
+  if (parent != nullptr) {
+    // Like after a vfork() by the guest: on the parent's guest stack and guest TLS.
+    thread_ = GuestThread::CreateClone(parent, /* share_signal_actions= */ false);
+    CHECK(thread_);
+  } else {
+    thread_ = CreateGuestThread();
+    thread_->CloneSignalActionsTableFrom(thread_->GetSignalActionsTable());
+    thread_->InitStaticTls();
+  }
+  SetPendingSignalsStatusAtomic(*thread_->state(), kPendingSignalsDisabled);
+  SetResidence(*thread_->state(), kOutsideGeneratedCode);
+  g_vfork_child.thread = thread_;
+  BeginHostTlsSharing();
+}
+
+ScopedNativeCallGuestThread::~ScopedNativeCallGuestThread() {
+  // It is another one now if the guest function has called fork().
+  if (is_temporary_ && g_vfork_child.thread == thread_) {
+    EndVforkChild();
+  }
+}
+// endregion
 
 }  // namespace berberis

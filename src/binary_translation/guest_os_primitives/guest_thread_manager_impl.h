@@ -26,7 +26,8 @@ void DetachCurrentThread();
 void InsertCurrentThread(GuestThread* thread, bool register_dtor);
 
 // region digitalis
-// The guest thread of the current thread, or nullptr if it is not attached.
+// The guest thread of the current thread, or nullptr if it is not attached. Can be used in signal
+// handlers.
 GuestThread* FindCurrentThread();
 
 // Call before a raw CLONE_VM clone: the child runs on the caller's host TLS, so from then on

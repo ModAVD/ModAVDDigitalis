@@ -41,6 +41,7 @@
 #include <thread>
 #include <vector>
 
+#include "berberis/base/gettid.h"
 #include "berberis/guest_abi/function_wrappers.h"
 #include "berberis/guest_abi/guest_call.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
@@ -54,8 +55,11 @@
 #include "berberis/runtime_library/runtime_library.h"
 
 #include "guest_thread_manager_impl.h"
+#include "guest_thread_map.h"
 
 namespace berberis {
+
+extern pthread_key_t g_guest_thread_key;
 
 namespace {
 
@@ -803,6 +807,313 @@ TEST(NativeCallsGuest, PassesOnToNativeFunction) {
     _exit(0);
   });
 }
+
+// --- The child of a vfork() by native code shares the parent's memory and TLS ---
+
+// Ends the child in the way that never returns through the call. Only returns if that fails.
+void ExecTrue(int (*exec)(const char*, char* const*, char* const*)) {
+  char name[] = "true";
+  char* argv[] = {name, nullptr};
+  char* envp[] = {nullptr};
+  for (const char* path : {"/system/bin/true", "/bin/true", "/usr/bin/true"}) {
+    exec(path, argv, envp);
+  }
+}
+
+decltype(execve)* g_exec;
+
+// What calls leave as it was in the guest thread.
+struct GuestThreadView {
+  GuestThread* thread;
+  CPUState cpu;
+  GuestCallExecution* execution;
+  GuestAddr tls;
+  uint8_t pending_signals;
+
+  static GuestThreadView Get() {
+    GuestThread* thread = GetCurrentGuestThread();
+    ThreadState* state = thread->state();
+    return {thread,
+            state->cpu,
+            thread->guest_call_execution(),
+            GetTlsAddr(*state),
+            GetPendingSignalsStatusAtomic(*state)};
+  }
+
+  bool operator==(const GuestThreadView& other) const {
+    return thread == other.thread && execution == other.execution && tls == other.tls &&
+           pending_signals == other.pending_signals && cpu.sp == other.cpu.sp &&
+           cpu.insn_addr == other.cpu.insn_addr &&
+           // x18 is the shadow call stack.
+           std::equal(cpu.x + 18, cpu.x + 31, other.cpu.x + 18);
+  }
+};
+
+uint64_t RecordGuestStack(uint64_t arg) {
+  *ToHostAddr<GuestAddr>(arg) = GetCurrentGuestThread()->state()->cpu.sp;
+  return 0;
+}
+
+// The guest calls this, as JNI code calls a system library which starts a program.
+uint64_t VforkAndExec(uint64_t arg) {
+  auto* record_stack = InGot<uint64_t(uint64_t)>(GetCallHost<7>(RecordGuestStack));
+  const GuestThreadView before = GuestThreadView::Get();
+  static GuestAddr first_child_sp, child_sp;
+  for (int i = 0; i < 20; i++) {
+    const pid_t pid = vfork();
+    if (pid == 0) {
+      // Calls that return, then one that does not.
+      REQUIRE(InGot<AddFunc>(kAdd)(3, 4) == 7);
+      record_stack(ToGuestAddr(&child_sp));
+      ExecTrue(g_exec);
+      _exit(1);
+    }
+    REQUIRE(pid > 0);
+    int status = -1;
+    REQUIRE(waitpid(pid, &status, 0) == pid);
+    REQUIRE(status == 0);
+    // No child finds anything of the one before it.
+    if (i == 0) {
+      first_child_sp = child_sp;
+    }
+    REQUIRE(child_sp == first_child_sp);
+    if (i % 3 == 0) {
+      // Not every time, as it cleans up.
+      REQUIRE(InGot<AddFunc>(kAdd)(5, 6) == 11);
+      REQUIRE(GuestThreadView::Get() == before);
+      // Its host TLS and the table both have the thread.
+      auto* map = GuestThreadMap::GetInstance();
+      REQUIRE(map->RemoveThread(GettidSyscall()) == before.thread);
+      REQUIRE(FindCurrentThread() == before.thread);
+      map->InsertThread(GettidSyscall(), before.thread);
+    }
+  }
+  return arg * 2;
+}
+
+TEST(NativeCallsGuest, VforkedChildCallsExecInGuestCall) {
+  EXPECT_SUCCESS([] {
+    InitBerberis();
+    SetHandleNoExecHook(CallNativeIfHook);
+    SetExecutable(kAdd);
+    g_exec = InGot<decltype(execve)>(GetPassOn(reinterpret_cast<void*>(execve)));
+    // f(arg) = VforkAndExec(arg) + arg, with arg kept in the guest's x19 meanwhile.
+    const GuestAddr function = ToGuestAddr(GetCallHost<5>(VforkAndExec));
+    for (uint64_t i = 1; i < 4; i++) {
+      GuestCall call;
+      call.AddArgInt64(i);
+      REQUIRE(call.RunResInt64(function) == 3 * i);
+      // The same if native code has called the outer function by its address, too.
+      REQUIRE(InGot<uint64_t(uint64_t)>(ToHostAddr<void>(function))(i) == 3 * i);
+    }
+    _exit(0);
+  });
+}
+
+TEST(NativeCallsGuest, VforkedChildOfUnattachedThread) {
+  EXPECT_SUCCESS([] {
+    InitBerberis();
+    SetHandleNoExecHook(CallNativeIfHook);
+    SetExecutable(kAdd);
+    g_exec = InGot<decltype(execve)>(GetPassOn(reinterpret_cast<void*>(execve)));
+    for (const bool exec : {false, true}) {
+      for (const bool attach : {false, true}) {
+        std::thread([exec, attach] {
+          for (int i = 0; i < 20; i++) {
+            const pid_t pid = vfork();
+            if (pid == 0) {
+              REQUIRE(InGot<AddFunc>(kAdd)(3, 4) == 7);
+              if (exec) {
+                ExecTrue(g_exec);
+              }
+              _exit(exec ? 1 : 0);
+            }
+            REQUIRE(pid > 0);
+            int status = -1;
+            REQUIRE(waitpid(pid, &status, 0) == pid);
+            REQUIRE(status == 0);
+            // The parent is as unattached as before.
+            REQUIRE(FindCurrentThread() == nullptr);
+            REQUIRE(pthread_getspecific(g_guest_thread_key) == nullptr);
+          }
+          if (attach) {
+            REQUIRE(InGot<AddFunc>(kAdd)(5, 6) == 11);
+            GuestThread* thread = FindCurrentThread();
+            REQUIRE(thread != nullptr);
+            REQUIRE(GuestThreadMap::GetInstance()->FindThread(GettidSyscall()) == thread);
+            REQUIRE(pthread_getspecific(g_guest_thread_key) == thread);
+          }
+          // Its end removes the thread from the table, if it is there.
+        }).join();
+      }
+    }
+    _exit(0);
+  });
+}
+
+TEST(NativeCallsGuest, VforkedChildExitsInGuestFunction) {
+  EXPECT_SUCCESS([] {
+    InitBerberis();
+    SetExecutable(kAdd);
+    // One ends the thread, the other the process. For a process of one thread it is the same.
+    alignas(8) static const uint32_t exits[][4] = {
+        {0xd2800ba8, 0xd4000001},  // mov x8, #93 (exit); svc #0
+        {0xd2800bc8, 0xd4000001},  // mov x8, #94 (exit_group); svc #0
+    };
+    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(exits), sizeof(exits));
+    const GuestThreadView before = GuestThreadView::Get();
+    for (const auto& code : exits) {
+      const pid_t pid = vfork();
+      if (pid == 0) {
+        InGot<void(int)>(code)(42);
+        _exit(1);
+      }
+      REQUIRE(pid > 0);
+      int status = -1;
+      REQUIRE(waitpid(pid, &status, 0) == pid);
+      REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+      REQUIRE(InGot<AddFunc>(kAdd)(5, 6) == 11);
+      REQUIRE(GuestThreadView::Get() == before);
+    }
+    _exit(0);
+  });
+}
+
+// Everything in the call sees the child's own guest thread, which is on the parent's guest TLS.
+TEST(NativeCallsGuest, GuestThreadOfVforkedChild) {
+  EXPECT_SUCCESS([] {
+    InitBerberis();
+    SetExecutable(kAdd);
+    static GuestThreadView child, nested;
+    static auto* look = +[](uint64_t depth) -> uint64_t {
+      (depth == 0 ? child : nested) = GuestThreadView::Get();
+      REQUIRE(FindCurrentThread() == GetCurrentGuestThread());
+      if (depth == 0) {
+        REQUIRE(InGot<AddFunc>(kAdd)(3, 4) == 7);
+        GuestCall call;
+        call.AddArgInt64(1);
+        call.RunVoid(ToGuestAddr(reinterpret_cast<void*>(g_nest)));
+      }
+      return 0;
+    };
+    g_nest = InGot<uint64_t(uint64_t)>(GetCallHost<6>(look));
+    const GuestThreadView before = GuestThreadView::Get();
+    const pid_t pid = vfork();
+    if (pid == 0) {
+      g_nest(0);
+      _exit(0);
+    }
+    REQUIRE(pid > 0);
+    int status = -1;
+    REQUIRE(waitpid(pid, &status, 0) == pid && status == 0);
+    REQUIRE(child.thread != before.thread);
+    REQUIRE(child.tls == before.tls);
+    REQUIRE(nested.thread == child.thread);
+    REQUIRE(GuestThreadView::Get() == before);
+    _exit(0);
+  });
+}
+
+// --- Guest functions in the place of fork() and vfork() ---
+
+GuestThread* g_forking_thread;
+
+// Runs in the guest function right after the fork, in both processes.
+uint64_t CheckGuestThreadAfterFork(uint64_t pid) {
+  REQUIRE(FindCurrentThread() == g_forking_thread);
+  REQUIRE(GetCurrentGuestThread() == g_forking_thread);
+  REQUIRE(GuestThreadMap::GetInstance()->FindThread(GettidSyscall()) == g_forking_thread);
+  // Native code and the guest call each other as before.
+  REQUIRE(InGot<AddFunc>(kAdd)(5, 6) == 11);
+  return pid;
+}
+
+// pid_t f() { return CheckGuestThreadAfterFork(make_child()); }
+pid_t (*GetForkHook(pid_t (*make_child)()))() {
+  alignas(8) static uint32_t code[] = {
+      0xa9bf7bfd,  // stp x29, x30, [sp, #-16]!
+      0x910003fd,  // mov x29, sp
+      0x580000c9,  // ldr x9, &code[8]
+      0xd63f0120,  // blr x9
+      0x580000c9,  // ldr x9, &code[10]
+      0xd63f0120,  // blr x9
+      0xa8c17bfd,  // ldp x29, x30, [sp], #16
+      0xd65f03c0,  // ret
+      0,           // make_child
+      0,
+      0,  // CheckGuestThreadAfterFork
+      0,
+  };
+  WrapHostFunction(CheckGuestThreadAfterFork, "CheckGuestThreadAfterFork");
+  auto* check = &CheckGuestThreadAfterFork;
+  memcpy(&code[8], &make_child, sizeof(make_child));
+  memcpy(&code[10], &check, sizeof(check));
+  SetExecutable(code);
+  return InGot<pid_t()>(code);
+}
+
+[[noreturn]] void TestForkHook(pid_t (*make_child)()) {
+  InitBerberis();
+  SetHandleNoExecHook(CallNativeIfHook);
+  SetExecutable(kAdd);
+  auto* hooked_fork = GetForkHook(make_child);
+  g_forking_thread = GetCurrentGuestThread();
+  const GuestThreadView before = GuestThreadView::Get();
+  for (int i = 0; i < 20; i++) {
+    const pid_t pid = hooked_fork();
+    REQUIRE(pid >= 0);
+    REQUIRE(GuestThreadView::Get() == before);
+    if (pid == 0) {
+      // And once more.
+      const pid_t grandchild = hooked_fork();
+      REQUIRE(grandchild >= 0);
+      REQUIRE(grandchild == 0 || Reap(grandchild));
+      _exit(0);
+    }
+    REQUIRE(Reap(pid));
+  }
+  _exit(0);
+}
+
+TEST(NativeCallsGuest, PassesOnToFork) {
+  EXPECT_SUCCESS([] { TestForkHook(fork); });
+}
+
+TEST(NativeCallsGuest, PassesOnToVfork) {
+  EXPECT_SUCCESS([] { TestForkHook(vfork); });
+}
+
+// A child of vfork() that goes on in a child of its own.
+TEST(NativeCallsGuest, VforkedChildForks) {
+  EXPECT_SUCCESS([] {
+    InitBerberis();
+    SetHandleNoExecHook(CallNativeIfHook);
+    SetExecutable(kAdd);
+    static auto* hooked_fork =
+        InGot<pid_t()>(GetPassOn(reinterpret_cast<void*>(static_cast<pid_t (*)()>(fork))));
+    const GuestThreadView before = GuestThreadView::Get();
+    for (int i = 0; i < 20; i++) {
+      const pid_t pid = vfork();
+      if (pid == 0) {
+        const pid_t grandchild = hooked_fork();
+        REQUIRE(InGot<AddFunc>(kAdd)(3, 4) == 7);
+        if (grandchild == 0) {
+          REQUIRE(GuestThreadMap::GetInstance()->FindThread(GettidSyscall()) ==
+                  GetCurrentGuestThread());
+          _exit(0);
+        }
+        _exit(grandchild > 0 && Reap(grandchild) ? 0 : 1);
+      }
+      REQUIRE(pid > 0);
+      REQUIRE(Reap(pid));
+      REQUIRE(InGot<AddFunc>(kAdd)(5, 6) == 11);
+      REQUIRE(GuestThreadView::Get() == before);
+    }
+    _exit(0);
+  });
+}
+
+// --- More of what guest functions do with the native one ---
 
 // Memory that native code maps through such a function stays executable for native code.
 TEST(NativeCallsGuest, MmapForNativeCode) {
