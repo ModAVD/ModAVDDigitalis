@@ -120,6 +120,7 @@ def main():
     sigill_rows=[]
     a9_caps={}
     a9_receipts=[]
+    a9_seen_returns=set()
     branch_pending_modes=[]
     branch_edges=[]
     for category in descriptors.CATEGORIES:
@@ -181,6 +182,16 @@ def main():
                     if key in oracle.a9_memory.INDEX and (not entry.get("numeric_compared") or
                             entry.get("source")!="native+qemu" or entry.get("case_count",0)<1):
                         errors.append(f"{category}/{key}/{mode}: A9 requires the complete independent value comparison")
+                    if key in oracle.a9_memory.INDEX and mode=="two-gear":
+                        samples=entry.get("a9_samples",[])
+                        complete=(len(samples)==entry.get("case_count",0) and all(
+                            s.get("input")==i and s.get("warm_count")==oracle.WARM_COUNT+1024 and
+                            s.get("heavy_before") and s.get("tier_after") and not s.get("tier_evidence_errors") and
+                            s.get("regions") and s["regions"][-1].get("tier")=="heavy" and
+                            s["regions"][-1].get("published") is True and s["regions"][-1].get("covers_target") is True
+                            for i,s in enumerate(samples)))
+                        if not complete:
+                            errors.append(f"{key}/{mode}: missing independent per-input heavy publication receipt")
                     path_counts={}
                     for witness in entry.get("memory_index_witness",[]):
                         p=witness["path"]
@@ -349,12 +360,25 @@ def main():
                 if check.memory_reference_kind("native+qemu-undefined",entry,n,q)!="dual-sigill":
                     continue
                 modes=by_key.get(key,{})
-                if set(modes)!=set(oracle.MODES) or any(row["status"]!="undefined-confirmed" or
+                if key in oracle.a9_memory.RETURN_WORDS:
+                    # Only exact, independently measured ordinary full-record
+                    # returns are known errors. Never turn a fault or a missing
+                    # result into a value pass.
+                    for mode in oracle.MODES:
+                        row=modes.get(mode,{})
+                        if (row.get("status")=="known-failure" and row.get("a9_return_registry")=="52516199862"
+                                and oracle.a9_memory.matches_return(key,mode,row,oracle.RECORD)):
+                            a9_seen_returns.add((key,mode))
+                        else:
+                            errors.append(f"{category}/{key}/{mode}: reviewed ordinary return absent or changed")
+                elif set(modes)!=set(oracle.MODES) or any(row["status"]!="undefined-confirmed" or
                         row.get("source")!="native+qemu-undefined" or not check.exact_memory_sigill(row,entry)
                         for row in modes.values()):
                     errors.append(f"{category}/{key}: dual reference SIGILL without all three actual guest rejections")
                 else:
                     dual_sigill.append((category,key,entry["word"],str(int(support[entry["word"]][0]))))
+    if a9_seen_returns!=set(oracle.a9_memory.KNOWN_RETURNS):
+        errors.append("A9 ordinary return registry differs from independently measured receipts")
     for word,r in pending_words.items():
         if len(pending_layout.get(word,set()))!=int(r["layout_variants"]):
             errors.append(f"{word}: pending layout does not retain every original variant")

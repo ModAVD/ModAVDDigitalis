@@ -190,6 +190,51 @@ def tier_evidence(worker,row,entry,wanted,start,label,allow_values):
         row.setdefault("tier_evidence_errors",[]).append(f"{label}: {exc}")
 
 
+def a9_measure_isolated(factory,observer,entry,blobs,mode,heavy,lite,defined,row):
+    """One deterministic hot context per formal input, without retry.
+    
+    The first shared-worker run published heavy, then re-published lite when
+    switching inputs. An isolated warm-up proves each input's own execution
+    tier, and cannot borrow an earlier input's witness.
+    """
+    raw=bytearray()
+    witnesses=[]
+    samples=[]
+    row["a9_samples"]=samples
+    row["a9_warm_count"]=oracle.WARM_COUNT+1024
+    for i,blob in enumerate(blobs):
+        w=factory()
+        evidence={"input":i,"warm_count":0}
+        samples.append(evidence)
+        try:
+            if w.ask(entry["index"],[blob],oracle.WARM_COUNT)!=b"W":
+                raise ProbeError("bad isolated warm acknowledgement")
+            evidence["warm_count"]+=oracle.WARM_COUNT
+            tier_evidence(w,evidence,entry,("heavy",),entry["hot_pc"],"heavy_before",True)
+            if w.ask(entry["index"],[blob],1024)!=b"W":
+                raise ProbeError("bad isolated post-install warm acknowledgement")
+            evidence["warm_count"]+=1024
+            value,paths=observer.measure_memory(w,entry,[blob],mode,heavy,lite,defined)
+            raw.extend(value)
+            witnesses.extend(paths)
+            tier_evidence(w,evidence,entry,("heavy",),entry["hot_pc"],"tier_after",True)
+            evidence["regions"]=[{"tier":t,"published":installed,"guest_bytes":end-entry["hot_pc"],
+                                  "covers_target":entry["pc"]+4<=end}
+                                 for t,_,end,installed in w.regions(entry["hot_pc"])]
+            for problem in evidence.get("tier_evidence_errors",[]):
+                row.setdefault("tier_evidence_errors",[]).append(f"input {i}: {problem}")
+        finally:
+            w.stop()
+    # Existing summary conventions: evidence for every case remains in
+    # a9_samples; these fields are a pointer to the last actual case, not
+    # a substitute for checking each sample's proof.
+    if samples:
+        for field in ("heavy_before","tier_after"):
+            if field in samples[-1]:
+                row[field]=samples[-1][field]
+    return bytes(raw),witnesses
+
+
 def strict_write(fd,data):
     deadline=time.monotonic()+60
     view=memoryview(data)
@@ -799,6 +844,13 @@ def main():
                         # expected-failure marker imported from the previous build.
                         row["a9_input_sha256"]=hashlib.sha256(blobs[0]).hexdigest()
                         row["a9_return_sha256"]=hashlib.sha256(value).hexdigest()
+                    if ((word,a.mode) in oracle.a9_memory.KNOWN_RETURNS and
+                            memory_reference_kind(source,entry,ref_receipts.get("native",{}).get(key),
+                                                  ref_receipts.get("qemu",{}).get(key))=="dual-sigill" and
+                            oracle.a9_memory.matches_return(word,a.mode,row,oracle.RECORD)):
+                        row["status"]="known-failure"
+                        row["a9_return_registry"]="52516199862"
+                        continue
                     raise ProbeError("native and QEMU received SIGILL; Digitalis returned a value")
                 flow=entry["chain"].get("flow") if isinstance(entry.get("chain"),dict) else None
                 warm_blob=blobs[0]
@@ -827,7 +879,9 @@ def main():
                         start=entry["hot_pc"],end=entry["end_pc"])
                     if actual_long!=expected_loop[7*oracle.RECORD:8*oracle.RECORD]:
                         raise ProbeError("loop lost architectural state during promotion")
-                if a.mode=="two-gear" and heavy and defined:
+                isolated_a9=(digitalis and index_witness and not a.negative and
+                             word in oracle.a9_memory.INDEX and a.mode=="two-gear" and heavy and defined)
+                if a.mode=="two-gear" and heavy and defined and not isolated_a9:
                     stage="warm"
                     t=time.monotonic()
                     if worker.ask(entry["index"],[warm_blob],oracle.WARM_COUNT)!=b"W":
@@ -842,11 +896,22 @@ def main():
                 t=time.monotonic()
                 stage="formal"
                 if index_witness:
-                    raw,row["memory_index_witness"]=observer.measure_memory(worker,entry,blobs,a.mode,heavy,lite,defined)
+                    if isolated_a9:
+                        # Keep every original input and compare its full bytes.
+                        # Warm a new worker exactly once per input; no retry or
+                        # selective re-measurement when a witness is wrong.
+                        worker.stop()
+                        worker=None
+                        def factory():
+                            return Worker(cmd,profile,observer.env,guest_diagnostics=True)
+                        raw,row["memory_index_witness"]=a9_measure_isolated(
+                            factory,observer,entry,blobs,a.mode,heavy,lite,defined,row)
+                    else:
+                        raw,row["memory_index_witness"]=observer.measure_memory(worker,entry,blobs,a.mode,heavy,lite,defined)
                     if word in oracle.a9_memory.INDEX:
                         row["a9_warm_count"]=oracle.WARM_COUNT+1024 if a.mode=="two-gear" and heavy and defined else 0
                         row["a9_tier_support"]={"defined":defined,"lite":lite,"heavy":heavy}
-                        if profile:
+                        if profile and not isolated_a9:
                             row["a9_regions"]=[{"tier":tier,"published":installed,"guest_bytes":stop-entry["hot_pc"],
                                                 "covers_target":entry["pc"]+4<=stop}
                                                for tier,_,stop,installed in worker.regions(entry["hot_pc"])]
@@ -903,7 +968,11 @@ def main():
                     except ValueError as exc:raise ProbeError(str(exc)) from exc
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
-                if profile and row["expected_tier"]=="heavy":
+                if isolated_a9:
+                    # Each fresh worker published and executed the measured input;
+                    # a9_measure_isolated already checked its post-measure map.
+                    pass
+                elif profile and row["expected_tier"]=="heavy":
                     tier_evidence(worker,row,entry,("heavy",),entry["hot_pc"],"tier_after",memory and not a.negative)
                 elif profile and lite:
                     if entry.get("form")=="getpid-pair":
@@ -1149,6 +1218,14 @@ def main():
         if (key,a.mode) in known_sigill and row["status"]!="undefined-confirmed":
             row["error"]="reviewed SIGILL did not occur: "+row.get("error",row["status"])
             row["status"]="failed"
+    # Each independently reviewed ordinary return must still occur exactly.
+    if a.mode in oracle.MODES:
+        for (key,mode),known_return in oracle.a9_memory.KNOWN_RETURNS.items():
+            if mode==a.mode and key in rows and (
+                    rows[key]["status"]!="known-failure" or
+                    rows[key].get("a9_return_registry")!=known_return["run"]):
+                rows[key]["status"]="failed"
+                rows[key]["error"]="reviewed A9 return missing or changed: "+rows[key].get("error","")
     # XPASS always fails; compare the fixed case/diff tuple, not output hash.
     unexpected=set(k for k in known if k[1]==a.mode and k[0] in rows)-seen
     for key in unexpected:

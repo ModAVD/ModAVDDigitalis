@@ -65,6 +65,51 @@ for heavy in (set(),{a9word}):
     region=asm.split("hot_0:\n",1)[1].split("entry_0:",1)[0]
     assert region.count(".inst 0xaa1f03ff")==2 and region.count(".inst 0x"+a9word)==1
     assert "b hot_0" in asm
+# Synthetic controls, not additional guest instructions: every input uses
+# its own worker, a single fixed warm sequence, and an independent receipt.
+class FakeHot:
+    def __init__(self):
+        self.calls=[]
+        self.closed=False
+    def ask(self,index,blobs,warm=0):
+        self.calls.append((index,blobs[0],warm))
+        return b"W"
+    def require(self,*args,**kwargs):
+        return "published heavy"
+    def regions(self,start):
+        return [("heavy","published",start+16,True)]
+    def stop(self):
+        self.closed=True
+
+class FakeObserved:
+    def measure_memory(self,w,e,blobs,*args):
+        assert len(blobs)==1 and len(w.calls)==2
+        assert w.calls[0]==(e["index"],blobs[0],oracle.WARM_COUNT)
+        assert w.calls[1]==(e["index"],blobs[0],1024)
+        return blobs[0],[{"path":"H","error":None}]
+
+workers=[]
+def new_hot():
+    worker=FakeHot()
+    workers.append(worker)
+    return worker
+holder={}
+raw,paths=check.a9_measure_isolated(new_hot,FakeObserved(),
+    {"index":0,"pc":8,"hot_pc":0,"end_pc":12},
+    [b"A",b"B"],"two-gear",True,True,True,holder)
+assert raw==b"AB" and len(paths)==len(workers)==len(holder["a9_samples"])==2
+assert all(w.closed for w in workers)
+assert [s["input"] for s in holder["a9_samples"]]==[0,1]
+payload=b"ordinary fixture bytes"
+sha=check.hashlib.sha256(payload).hexdigest()
+review={"input_sha256":"a"*64,"return_sha256":sha}
+row={"source":"native+qemu-undefined","a9_input_sha256":"a"*64,
+     "a9_return_sha256":sha,"actual_result":payload.hex()}
+match=lambda r: oracle.a9_memory.matches_return(rcpc_word,"two-gear",r,len(payload),review)
+assert match(row)
+for wrong in (dict(row,actual_result="00"),dict(row,a9_input_sha256="b"*64),
+              dict(row,source="qemu"),dict(row,signal=-11),dict(row,a9_return_sha256="c"*64)):
+    assert not match(wrong)
 class MissingLatestTier:
     def require(self,*a,**kw):
         raise check.ProbeError("latest region is lite")
