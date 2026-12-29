@@ -102,7 +102,7 @@ jobs:
             files=$(git diff --name-only "$BASE...HEAD")
             echo "$files"
             if [[ "$EVENT" == pull_request ]] && grep -qE '^tests/host/' <<< "$files"; then stress=true; fi
-            grep -qE '^(tests/|src/|upstream\.json$|component-files\.txt$|scripts/component\.py$|\.github/)' <<< "$files" || build=false
+            grep -qE '^(tests/|src/|upstream\.json$|component-files\.txt$|scripts/(component|clang_cache)\.py$|\.github/)' <<< "$files" || build=false
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "signal_stress=$stress" >> "$GITHUB_OUTPUT"
@@ -288,7 +288,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
     steps:
@@ -385,7 +385,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
     steps:
@@ -454,7 +454,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
         mode: [interpret-only, lite-translate-or-interpret, two-gear]
@@ -1006,7 +1006,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         mode: [interpret-only, lite-translate-or-interpret, two-gear]
         category: [syscalls, signals, threads-process-memory-order]

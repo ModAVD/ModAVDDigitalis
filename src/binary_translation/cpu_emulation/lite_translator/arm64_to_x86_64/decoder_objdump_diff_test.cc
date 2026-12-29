@@ -160,6 +160,7 @@ class Recorder {
 
   // --- integer / branch / fp (handler name only) ---
   void AddSubImm(const Decoder::AddSubImmArgs&) { h = "AddSubImm"; }
+  void UnsignedMinMaxImm(const Decoder::UnsignedMinMaxImmArgs&) { h = "UnsignedMinMaxImm"; }
   void AddSubImmTags(const Decoder::AddSubImmTagsArgs&) { h = "AddSubImmTags"; }
   void LogicalImm(const Decoder::LogicalImmArgs&) { h = "LogicalImm"; }
   void MoveWide(const Decoder::MoveWideArgs&) { h = "MoveWide"; }
@@ -172,6 +173,7 @@ class Recorder {
   void BranchCond(const Decoder::BranchCondArgs&) { h = "BranchCond"; }
   void BranchReg(const Decoder::BranchRegArgs&) { h = "BranchReg"; }
   void CompareAndBranch(const Decoder::CompareAndBranchArgs&) { h = "CompareAndBranch"; }
+  void CmpBranch(const Decoder::CmpBranchArgs&) { h = "CmpBranch"; }
   void TestAndBranch(const Decoder::TestAndBranchArgs&) { h = "TestAndBranch"; }
   void Svc(const Decoder::SvcArgs&) { h = "Svc"; }
   void Brk(uint16_t) { h = "Brk"; }
@@ -181,6 +183,7 @@ class Recorder {
   void LogicalShiftedReg(const Decoder::LogicalShiftedRegArgs&) { h = "LogicalShiftedReg"; }
   void AddSubShiftedReg(const Decoder::AddSubShiftedRegArgs&) { h = "AddSubShiftedReg"; }
   void AddSubExtendedReg(const Decoder::AddSubExtendedRegArgs&) { h = "AddSubExtendedReg"; }
+  void Rmif(uint8_t, uint8_t, uint8_t) { h = "Rmif"; }
   void AddSubWithCarry(uint8_t, uint8_t, uint8_t, bool, bool, bool) { h = "AddSubWithCarry"; }
   void ConditionalSelect(const Decoder::ConditionalSelectArgs&) { h = "ConditionalSelect"; }
   void ConditionalCompare(const Decoder::ConditionalCompareArgs&) { h = "ConditionalCompare"; }

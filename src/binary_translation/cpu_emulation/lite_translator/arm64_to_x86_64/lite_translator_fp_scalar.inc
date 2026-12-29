@@ -73,6 +73,17 @@
     as_.Movdqu({.base = Assembler::rbp, .disp = v_rd_off}, xmm);
   }
 
+  void EmitIntegerToHalf(uint8_t rd, uint8_t rn, uint32_t options) {
+    // RunInteger reads Xn from ThreadState. A previous instruction may
+    // still hold the latest value in a mapped register.
+    if (rn != 31 && IsRegMappingEnabled() && gp_maintainer_.IsMapped(rn)) {
+      const int32_t off = offsetof(ThreadState, cpu.x[0]) + rn * 8;
+      as_.Movq({.base = as_.rbp, .disp = off}, gp_maintainer_.GetMapped(rn));
+    }
+    CallFpHelper(half_convert::RunInteger,
+                 rd | (rn << 5) | (options << 10), CaptureCallerSavedRegs());
+  }
+
   // FP <-> fixed-point conversion (GPR↔FPR, FpFixedPoint encoding family).
   //
   //   SCVTF / UCVTF: signed/unsigned integer in Wn/Xn → FP in Sd/Dd,
@@ -86,17 +97,20 @@
   // Multiplication by a power of 2 is exact in IEEE-754 (it only biases
   // the exponent), so the single-rounding semantics of CVTSI2{SS,SD}
   // (int→FP) and the saturation classification post-CVTT (FP→int)
-  // carry through verbatim.
-  //
-  // FP16 (ftype != 00 && != 01) falls back to interpreter.
+  // carry through verbatim. Integer to half uses a single integer rounding.
   void FpFixedPointConversion(const Decoder::FpFixedPointArgs& args) {
     using Op = Decoder::FpFixedPointOp;
-    if (args.ftype != 0b00 && args.ftype != 0b01) {
+    const uint8_t fbits = args.fbits;
+    if (fbits == 0 || fbits > (args.sf ? 64u : 32u)) {
       success_ = false;
       return;
     }
-    const uint8_t fbits = args.fbits;
-    if (fbits == 0 || fbits > (args.sf ? 64u : 32u)) {
+    if (args.ftype == 0b11 && (args.op == Op::kScvtf || args.op == Op::kUcvtf)) {
+      EmitIntegerToHalf(args.rd, args.rn,
+                        half_convert::IntegerOptions(args.sf, args.op == Op::kUcvtf, fbits));
+      return;
+    }
+    if (args.ftype != 0b00 && args.ftype != 0b01) {
       success_ = false;
       return;
     }
@@ -528,6 +542,10 @@
     uint8_t rmode = args.rmode;
     uint8_t opcode = args.op;
 
+    if (args.ftype == 0b11 && args.rmode == 0 && (args.op == 0b010 || args.op == 0b011)) {
+      EmitIntegerToHalf(args.rd, args.rn, half_convert::IntegerOptions(args.sf, args.op == 0b011, 0));
+      return;
+    }
     // FMOV GP → FP: opcode=0b111, rmode=0b00
     if (rmode == 0b00 && opcode == 0b111) {
       SimdRegister xmm = AllocTempSimdReg();
@@ -927,7 +945,7 @@
     // from Ucomi self) and the FP-sign-bit branch still classify them
     // correctly.  FCVTAS / FCVTAU (rmode=00, opcode in {100, 101}, ties-
     // away-from-zero) has no native x86 ROUND mode; see the dedicated
-    // magnitude-gated add-half-and-trunc path further down.
+    // integer helper below.
     if ((rmode == 0b00 || rmode == 0b01 || rmode == 0b10) &&
         (opcode == 0b000 || opcode == 0b001) &&
         (args.ftype == 0b00 || args.ftype == 0b01)) {
@@ -1075,311 +1093,56 @@
       return;
     }
 
-    // FCVTAS (signed) / FCVTAU (unsigned) scalar FP -> int, round to nearest
-    // ties-AWAY-from-zero:
-    //   rmode=00, opcode=100 (signed) or 101 (unsigned), ftype in {00, 01}.
-    //
-    // x86 has no native ROUND* imm for ties-away.  Strategy: the canonical
-    // "trunc(x + copysign(0.5, x))" trick, gated on magnitude.  For
-    // |x| < 2^23 (FP32) / 2^52 (FP64) the add lands a tie x=k+/-0.5 exactly
-    // on k+/-1, and trunc rounds it away from zero.  For |x| >= threshold,
-    // x is already an exact integer (FP step >= 1 at that magnitude), so we
-    // skip the add and trunc directly — without the gate, odd integers x in
-    // [threshold, dst_max) would be wrongly bumped to x+1 by RNE of x+0.5
-    // (since 0.5 lies below the LSB and RNE rounds half-to-even).
-    //
-    // After the magnitude branch the saturation fix-up is identical to the
-    // FCVTZS/FCVTZU paths above: classify by NaN (Ucomi self -> PF=1) and
-    // by post-rounded FP sign, saturate to INT_MAX / INT_MIN / 0 /
-    // UINT*_MAX accordingly.
-    if (rmode == 0b00 && (opcode == 0b100 || opcode == 0b101) &&
-        (args.ftype == 0b00 || args.ftype == 0b01)) {
-      const bool is_unsigned = (opcode == 0b101);
-
-      SimdRegister xmm = AllocTempSimdReg();
-      if (!success()) { return; }
-      SimdRegister half_xmm = AllocTempSimdReg();
-      if (!success()) { return; }
-      Register tmp = AllocTempReg();
-      if (tmp == no_register) { success_ = false; return; }
-      Register sign_tmp = AllocTempReg();
-      if (sign_tmp == no_register) { success_ = false; return; }
-
-      int32_t src_off = VRegOffset(args.rn);
-      if (args.ftype == 0b00) {
-        as_.Movss(xmm, {.base = Assembler::rbp, .disp = src_off});
-      } else {
-        as_.Movsd(xmm, {.base = Assembler::rbp, .disp = src_off});
-      }
-
-      // Magnitude gate via integer-domain compare on |bits(x)|.  IEEE-754
-      // bits compare as unsigned int for non-negative values: larger
-      // exponent -> larger bit value; mantissa breaks ties left-to-right.
-      // NaN bits (exponent all 1) and +/-Inf both exceed any finite
-      // threshold, so they skip the add (NaN+0.5=NaN passes through
-      // ROUNDSS and the saturation fix-up classifies them correctly).
-      Assembler::Label* skip_add = as_.MakeLabel();
-      if (args.ftype == 0b00) {
-        as_.Movd(sign_tmp, xmm);
-        as_.Andl(sign_tmp, int32_t{0x7FFFFFFF});
-        as_.Cmpl(sign_tmp, int32_t{0x4B000000});  // FP32 bits of 2^23
-        as_.Jcc(Assembler::Condition::kAboveEqual, *skip_add);
-      } else {
-        as_.Movq(sign_tmp, xmm);
-        as_.Movq(tmp, static_cast<int64_t>(0x7FFFFFFFFFFFFFFFLL));
-        as_.Andq(sign_tmp, tmp);
-        as_.Movq(tmp, static_cast<int64_t>(0x4330000000000000LL));  // FP64 bits of 2^52
-        as_.Cmpq(sign_tmp, tmp);
-        as_.Jcc(Assembler::Condition::kAboveEqual, *skip_add);
-      }
-
-      // |x| < threshold: build copysign(0.5, x) in half_xmm, add to xmm.
-      // Adds copysign(pred(0.5), x): adding 0.5 itself would round 0.4999... up to 1.
-      // FP32 bits = (bits(x) & 0x80000000) | 0x3EFFFFFF.
-      // FP64 high 32 bits = (high32(bits(x)) & 0x80000000) | 0x3FDFFFFF;
-      // low 32 bits are all ones.  Mirrors the FRINTA pattern at line ~5400.
-      if (args.ftype == 0b00) {
-        as_.Movd(tmp, xmm);
-        as_.Andl(tmp, static_cast<int32_t>(0x80000000));
-        as_.Orl(tmp, int32_t{0x3EFFFFFF});  // pred(0.5): 0.5 would round 0.49999997 up
-        as_.Movd(half_xmm, tmp);
-        as_.Addss(xmm, half_xmm);
-      } else {
-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = src_off + 4});
-        as_.Andl(tmp, static_cast<int32_t>(0x80000000));
-        as_.Orl(tmp, int32_t{0x3FDFFFFF});  // high32(pred(0.5d))
-        as_.Pcmpeqd(half_xmm, half_xmm);    // low32(pred(0.5d)) = ~0
-        as_.Pinsrd(half_xmm, tmp, int8_t{1});
-        as_.Addsd(xmm, half_xmm);
-      }
-      as_.Bind(skip_add);
-
-      // Truncate toward zero.  For exact-integer skipped-add inputs this
-      // is a no-op; for |x| < threshold inputs the add already produced a
-      // (possibly half-)integer whose trunc is the ARM result.
-      if (args.ftype == 0b00) {
-        as_.Roundss(xmm, xmm, int8_t{0x03});
-      } else {
-        as_.Roundsd(xmm, xmm, int8_t{0x03});
-      }
-
-      if (!is_unsigned) {
-        // Signed saturation fix-up (mirror of FCVTZS).
-        if (args.sf) {
-          if (args.ftype == 0b00) as_.Cvttss2siq(tmp, xmm);
-          else as_.Cvttsd2siq(tmp, xmm);
-        } else {
-          if (args.ftype == 0b00) as_.Cvttss2sil(tmp, xmm);
-          else as_.Cvttsd2sil(tmp, xmm);
-        }
-        Assembler::Label* nan_path = as_.MakeLabel();
-        Assembler::Label* done = as_.MakeLabel();
-        if (args.ftype == 0b00) as_.Ucomiss(xmm, xmm);
-        else as_.Ucomisd(xmm, xmm);
-        as_.Jcc(Assembler::Condition::kParityEven, *nan_path);
-        if (args.ftype == 0b00) {
-          as_.Movd(sign_tmp, xmm);
-          as_.Testl(sign_tmp, sign_tmp);
-        } else {
-          as_.Movq(sign_tmp, xmm);
-          as_.Testq(sign_tmp, sign_tmp);
-        }
-        as_.Jcc(Assembler::Condition::kNegative, *done);
-        if (args.sf) as_.Testq(tmp, tmp);
-        else as_.Testl(tmp, tmp);
-        as_.Jcc(Assembler::Condition::kPositiveOrZero, *done);
-        if (args.sf) {
-          as_.Movq(tmp, static_cast<int64_t>(INT64_MAX));
-        } else {
-          as_.Movl(tmp, int32_t{INT32_MAX});
-        }
-        as_.Jmp(*done);
-        as_.Bind(nan_path);
-        if (args.sf) as_.Xorq(tmp, tmp);
-        else as_.Xorl(tmp, tmp);
-        as_.Bind(done);
-      } else {
-        // Unsigned saturation fix-up (mirror of FCVTZU).
-        Assembler::Label* zero_path = as_.MakeLabel();
-        Assembler::Label* done = as_.MakeLabel();
-        if (args.ftype == 0b00) as_.Ucomiss(xmm, xmm);
-        else as_.Ucomisd(xmm, xmm);
-        as_.Jcc(Assembler::Condition::kParityEven, *zero_path);
-        if (args.ftype == 0b00) {
-          as_.Movd(sign_tmp, xmm);
-          as_.Testl(sign_tmp, sign_tmp);
-        } else {
-          as_.Movq(sign_tmp, xmm);
-          as_.Testq(sign_tmp, sign_tmp);
-        }
-        as_.Jcc(Assembler::Condition::kNegative, *zero_path);
-        if (!args.sf) {
-          // sf=0 (uint32): cvtt-Q + upper-32 zero classifies in-range.
-          if (args.ftype == 0b00) as_.Cvttss2siq(tmp, xmm);
-          else as_.Cvttsd2siq(tmp, xmm);
-          as_.Movq(sign_tmp, tmp);
-          as_.Shrq(sign_tmp, int8_t{32});
-          as_.Testq(sign_tmp, sign_tmp);
-          as_.Jcc(Assembler::Condition::kZero, *done);
-          as_.Movl(tmp, int32_t{-1});  // UINT32_MAX
-          as_.Jmp(*done);
-          as_.Bind(zero_path);
-          as_.Xorq(tmp, tmp);
-        } else {
-          // sf=1 (uint64): offset-trick + 2^64 saturation.
-          SimdRegister bound_xmm = AllocTempSimdReg();
-          if (!success()) { return; }
-          Assembler::Label* sat_max = as_.MakeLabel();
-          Assembler::Label* direct_path = as_.MakeLabel();
-          if (args.ftype == 0b00) {
-            as_.Movl(tmp, int32_t{0x5F000000});               // FP32(2^63)
-            as_.Movd(bound_xmm, tmp);
-          } else {
-            as_.Movq(tmp, static_cast<int64_t>(0x43E0000000000000LL));  // FP64(2^63)
-            as_.Movq(bound_xmm, tmp);
-          }
-          if (args.ftype == 0b00) as_.Ucomiss(xmm, bound_xmm);
-          else as_.Ucomisd(xmm, bound_xmm);
-          as_.Jcc(Assembler::Condition::kBelow, *direct_path);
-          SimdRegister bound2_xmm = AllocTempSimdReg();
-          if (!success()) { return; }
-          if (args.ftype == 0b00) {
-            as_.Movl(tmp, int32_t{0x5F800000});               // FP32(2^64)
-            as_.Movd(bound2_xmm, tmp);
-          } else {
-            as_.Movq(tmp, static_cast<int64_t>(0x43F0000000000000LL));  // FP64(2^64)
-            as_.Movq(bound2_xmm, tmp);
-          }
-          if (args.ftype == 0b00) as_.Ucomiss(xmm, bound2_xmm);
-          else as_.Ucomisd(xmm, bound2_xmm);
-          as_.Jcc(Assembler::Condition::kAboveEqual, *sat_max);
-          if (args.ftype == 0b00) {
-            as_.Subss(xmm, bound_xmm);
-            as_.Cvttss2siq(tmp, xmm);
-          } else {
-            as_.Subsd(xmm, bound_xmm);
-            as_.Cvttsd2siq(tmp, xmm);
-          }
-          as_.Btsq(tmp, int8_t{63});
-          as_.Jmp(*done);
-          as_.Bind(sat_max);
-          as_.Movq(tmp, static_cast<int64_t>(-1));  // UINT64_MAX
-          as_.Jmp(*done);
-          as_.Bind(direct_path);
-          if (args.ftype == 0b00) as_.Cvttss2siq(tmp, xmm);
-          else as_.Cvttsd2siq(tmp, xmm);
-          as_.Jmp(*done);
-          as_.Bind(zero_path);
-          as_.Xorq(tmp, tmp);
-        }
-        as_.Bind(done);
-      }
-      if (args.rd < 31) {
-        SetRegNoRename(args.rd, tmp);
+    // FCVTAS/FCVTAU update FPSR even for WZR/XZR. The helper writes the
+    // context, so refresh any live mapping of the destination afterwards.
+    if (rmode == 0 && (opcode == 4 || opcode == 5) && args.ftype != 2) {
+      CallFpHelper(RunFcvtAway, PackFcvtAwayArgs(args), CaptureCallerSavedRegs());
+      if (args.rd != 31 && IsRegMappingEnabled() && gp_maintainer_.IsMapped(args.rd)) {
+        const Register dst = gp_maintainer_.GetMapped(args.rd);
+        const int32_t offset = offsetof(ThreadState, cpu.x[0]) + args.rd * 8;
+        as_.Movq(dst, {.base = Assembler::rbp, .disp = offset});
+        known_addresses_[dst.GetPhysicalIndex()].reset();
       }
       return;
     }
 
-    // (FJCVTZS — Armv8.3-JSCVT, double -> int32 ECMAScript ToInt32)
-    //
-    // FJCVTZS Wd, Dn: rmode=11, opcode=110, ftype=01, sf=0.
-    //
-    // ARM ARM C7.2.110 semantics: NaN/±Inf -> 0; otherwise apply ECMAScript
-    // ToInt32 to trunc(d) -- i.e. take trunc(d) modulo 2^32, signed.  Sets
-    // PSTATE.Z = 1 iff the input was a finite integer-valued double in
-    // [INT32_MIN, INT32_MAX] (i.e., ToInt32 was exact); N = C = V = 0 always.
-    //
-    // Universal inline lowering (works for NaN, ±Inf, and every finite
-    // input including the |d| > 2^31 ECMAScript modular-reduction case):
-    //
-    //   q   = trunc(d / 2^32)             ; ROUNDSD imm=0x03 (trunc + suppress)
-    //   rem = d - q * 2^32                ; |rem| < 2^32 for finite d, NaN for ±Inf/NaN
-    //   tmp = Cvttsd2siq(rem)             ; rem fits in int64 exactly; NaN -> INT64_MIN
-    //   result_wd = (uint32_t)tmp         ; low 32 bits = ECMAScript ToInt32
-    //
-    // Why this is exact:
-    //   - Finite d: ROUNDSD-trunc(d/2^32) computes the FP integer quotient
-    //     in [-2^21, 2^21] (since |d|/2^32 <= 2^21 once |d| fits in FP64's
-    //     2^1024 range and |trunc(d/2^32)| <= 2^21 when |d| < 2^53; for larger
-    //     |d| both sides become multiples of higher powers of 2 and the
-    //     subtraction is still exact at FP64 precision).  q * 2^32 is exact
-    //     because 2^32 is a power of two and the product can't gain
-    //     precision.  d - q*2^32 has magnitude < 2^32 so Cvttsd2siq is exact.
-    //   - NaN: every arithmetic step propagates NaN; Cvttsd2siq(NaN) =
-    //     INT64_MIN, whose low 32 bits are zero -- matching ARM's "NaN -> 0".
-    //   - ±Inf: q = ±Inf, q * 2^32 = ±Inf, d - q*2^32 = Inf - Inf = NaN, then
-    //     the NaN path above applies -- result = 0.
-    //
-    // Exactness for the Z flag:
-    //   back = (int32_t)result, converted to FP64 (Cvtsi2sdl reads low 32 of tmp
-    //   as int32 and produces the exact FP64).  Z = 1 iff Ucomisd(back, d) is
-    //   ordered-equal (ZF=1 AND PF=0).  For NaN/Inf, ordered-equal is false;
-    //   for in-range integers, back == d.  For out-of-range or non-integer
-    //   inputs, back != d.
+    // FJCVTZS Wd, Dn: a signed conversion is sufficient for normal
+    // inputs with |d| < 2^31. It also sets IXC on any discarded fraction.
     if (rmode == 0b11 && opcode == 0b110 && args.ftype == 0b01 && !args.sf) {
-      SimdRegister xmm = AllocTempSimdReg();
-      if (!success()) { return; }
-      SimdRegister q_xmm = AllocTempSimdReg();
-      if (!success()) { return; }
-      SimdRegister scale_xmm = AllocTempSimdReg();
-      if (!success()) { return; }
-      SimdRegister rem_xmm = AllocTempSimdReg();
-      if (!success()) { return; }
-      SimdRegister back_xmm = AllocTempSimdReg();
-      if (!success()) { return; }
-      Register tmp = AllocTempReg();
-      if (tmp == no_register) { success_ = false; return; }
-      Register flags_tmp = AllocTempReg();
-      if (flags_tmp == no_register) { success_ = false; return; }
+      SimdRegister value = AllocTempSimdReg();
+      SimdRegister back = AllocTempSimdReg();
+      Register result = AllocTempReg();
+      if (!success()) return;
 
-      int32_t src_off = VRegOffset(args.rn);
+      auto* slow = as_.MakeLabel();
+      auto* done = as_.MakeLabel();
+      as_.Movsd(value, {.base = Assembler::rbp, .disp = VRegOffset(args.rn)});
+      as_.Movq(result, value);
+      as_.Shrq(result, int8_t{52});
+      as_.Andl(result, int32_t{0x7ff});
+      as_.Subl(result, int32_t{1});
+      as_.Cmpl(result, int32_t{1023 + 31 - 1});
+      as_.Jcc(Condition::kAboveEqual, *slow);
 
-      // Load d into xmm.
-      as_.Movsd(xmm, {.base = Assembler::rbp, .disp = src_off});
+      as_.Cvttsd2sil(result, value);
+      as_.Cvtsi2sdl(back, result);
+      as_.Movl(as_.rax, int32_t{0});
+      as_.Ucomisd(back, value);
+      as_.Setcc(Condition::kEqual, as_.rax);
+      as_.Shll(as_.rax, int8_t{14});  // Only Z may be set.
+      as_.Movw({.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.flags)}, as_.rax);
+      as_.Jmp(*done);
 
-      // Materialize 2^32 as FP64 constant in scale_xmm via GP scratch.
-      // FP64(2^32) bit pattern: exponent = 1023 + 32 = 1055 = 0x41F, mantissa = 0
-      // => 0x41F0000000000000.
-      as_.Movq(tmp, static_cast<int64_t>(0x41F0000000000000LL));
-      as_.Movq(scale_xmm, tmp);
-
-      // q_xmm = trunc(d / 2^32).
-      as_.Movsd(q_xmm, xmm);
-      as_.Divsd(q_xmm, scale_xmm);
-      as_.Roundsd(q_xmm, q_xmm, int8_t{0x03});  // truncate-toward-zero + suppress
-
-      // rem_xmm = d - q_xmm * 2^32.
-      as_.Mulsd(q_xmm, scale_xmm);
-      as_.Movsd(rem_xmm, xmm);
-      as_.Subsd(rem_xmm, q_xmm);
-
-      // tmp = (int64)trunc(rem); NaN -> INT64_MIN (0x8000000000000000), so
-      // low 32 bits = 0 which is the ARM-mandated NaN/Inf result.
-      as_.Cvttsd2siq(tmp, rem_xmm);
-
-      // Exactness: back_xmm = (int32_t)tmp converted to FP64.  Cvtsi2sdl reads
-      // the low 32 of tmp as int32 and sign-extends in the FP convert, so the
-      // exactness comparison is against the same value that gets written to Wd.
-      as_.Cvtsi2sdl(back_xmm, tmp);
-      as_.Ucomisd(back_xmm, xmm);
-
-      // flags = (ZF=1 AND PF=0) ? 0x4000 : 0 (only Z bit; N/C/V always 0).
-      // The two MOVs and the two Jcc don't perturb the Ucomisd flags read.
-      Assembler::Label* skip_exact = as_.MakeLabel();
-      as_.Movl(flags_tmp, int32_t{0});           // default: not exact
-      as_.Jcc(Assembler::Condition::kParityEven, *skip_exact);  // NaN
-      as_.Jcc(Assembler::Condition::kNotEqual, *skip_exact);    // not equal
-      as_.Movl(flags_tmp, int32_t{0x4000});      // exact: Z bit
-      as_.Bind(skip_exact);
-      int32_t flags_offset = offsetof(ThreadState, cpu.flags);
-      as_.Movw({.base = Assembler::rbp, .disp = flags_offset}, flags_tmp);
-
-      if (args.rd < 31) {
-        // Zero-extend low 32 of tmp into the full 64-bit guest register
-        // (Wd write semantics).  Movl on x86-64 auto-zeros the upper 32.
-        as_.Movl(tmp, tmp);
-        SetRegNoRename(args.rd, tmp);
+      // Handle signed zeros, subnormals, modular reduction and non-finite
+      // values without host arithmetic setting unrelated sticky flags.
+      as_.Bind(slow);
+      CallFpHelper(RunFjcvtzs, args.rd | (args.rn << 5), CaptureCallerSavedRegs());
+      if (args.rd != 31) {
+        const int32_t offset = offsetof(ThreadState, cpu.x[0]) + args.rd * 8;
+        as_.Movq(result, {.base = Assembler::rbp, .disp = offset});
       }
+      as_.Bind(done);
+      if (args.rd != 31) SetRegNoRename(args.rd, result);
       return;
     }
 
