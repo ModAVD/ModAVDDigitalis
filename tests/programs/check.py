@@ -539,7 +539,7 @@ def secondary_cpu_errors(oracle, receipt):
 def probe_symbols(probe, litmus_kernels=()):
     mandatory = {"svc_site", "b3_context_after", "b3_ill_site", "b3_ill_after",
               "b3_alt_stack", "b3_context_handler", "b3_legacy_handler",
-              "b4_fault_site", "b4_hot_begin", "b4_hot_end"}
+              "b4_fault_site", "b4_hot_begin", "b4_hot_end", "b7_wait_handler"}
     wanted = mandatory | {name for k in litmus_kernels for name in (k, k + "_ops_end")}
     if litmus_kernels:
         wanted |= {f"b{batch}_{word}" for batch in (5, 6) for word in ("x", "y", "results", "epoch")}
@@ -878,7 +878,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
         if original_affinity is not None:
             os.sched_setaffinity(0, original_affinity)
     oracle["values"].update({"pid": proc.pid, "monotonic-before-ns": before,
-                             "monotonic-before-sec": before // 10**9})
+                             "monotonic-before-sec": before // 10**9,
+                             "realtime-before-ns": profile_started})
     try:
         if oracle.get("host-pid-fixture"):
             temporary = cwd / "host-pid.tmp"
@@ -915,7 +916,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
                 path.unlink()
         after = time.monotonic_ns()
         oracle["values"].update({"monotonic-after-ns": after,
-                                 "monotonic-after-sec": after // 10**9})
+                                 "monotonic-after-sec": after // 10**9,
+                                 "realtime-after-ns": time.time_ns()})
 
 def heavy_run(cmd, cwd, out, err, site, timeout):
     env = dict(os.environ, BERBERIS_PROFILING="1")
@@ -1238,6 +1240,33 @@ def saved_x0_class(receipt, oracle):
     return 0 if raw == 0 else 1 if raw == pid else 2
 
 
+def reset_action_class(receipt, oracle):
+    """Ordinary one-shot disposition: default, the exact owned handler, other."""
+    raw = receipt["raw_handler"]
+    handler = oracle["values"]["symbol:b7_wait_handler"]
+    if type(raw) is not int or type(handler) is not int or handler <= 0:
+        raise ValueError("missing independently identified owned handler")
+    return 0 if raw == 0 else 1 if raw == handler else 2
+
+
+def symlink_atime_class(receipt, oracle):
+    """Compare the complete sec/nsec pair with the prepared stat and host clock."""
+    stat = oracle["stat"]["b7-target"]
+    values = oracle["values"]
+    sec, ns = receipt["sec"], receipt["nsec"]
+    wanted_sec, wanted_ns = stat["atime_sec"], stat["atime_nsec"]
+    before, after = values["realtime-before-ns"], values["realtime-after-ns"]
+    if (any(type(v) is not int for v in (sec, ns, wanted_sec, wanted_ns, before, after))
+            or not 0 <= wanted_ns < 10**9 or not 0 < before <= after):
+        raise ValueError("invalid independent symlink access-time oracle")
+    if not 0 <= ns < 10**9:
+        return 2
+    if (sec, ns) == (wanted_sec, wanted_ns):
+        return 0
+    return 1 if before <= sec * 10**9 + ns <= after else 2
+
+
+
 def collect(directory, groups):
     index = read_json(directory / "index.json") if (directory / "index.json").exists() else {}
     result = {}
@@ -1286,8 +1315,27 @@ def collect(directory, groups):
                 vals[key] = saved_x0_class(saved_x0, entry.get("oracle"))
             except (KeyError, TypeError, ValueError) as error:
                 errors.append(f"invalid saved-x0 receipt: {error}")
+        reset_action = None
+        symlink_atime = None
+        if name == "signal-self-resethand":
+            key = (name, 134, 8, 0, 0)
+            reset_action = {"raw_handler": vals.get(key)}
+            try:
+                vals[key] = reset_action_class(reset_action, entry.get("oracle"))
+            except (KeyError, TypeError, ValueError) as error:
+                errors.append(f"invalid reset disposition receipt: {error}")
+        if name == "file-stat-symlink":
+            sec_key, ns_key = (name, 80, 30, 0, 0), (name, 80, 31, 0, 0)
+            symlink_atime = {"sec": vals.get(sec_key), "nsec": vals.get(ns_key)}
+            try:
+                classified = symlink_atime_class(symlink_atime, entry.get("oracle"))
+                vals[sec_key] = vals[ns_key] = classified
+            except (KeyError, TypeError, ValueError) as error:
+                errors.append(f"invalid symlink access-time receipt: {error}")
+
         result[name] = {"entry": entry, "values": vals, "errors": errors,
-                        "saved_x0": saved_x0,
+                        "saved_x0": saved_x0, "reset_action": reset_action,
+                        "symlink_atime": symlink_atime,
                         "fault": guest_fault(directory / f"{name}.err", entry, g)}
     return result, sorted(set(index) - groups.keys())
 
@@ -1492,6 +1540,10 @@ def compare(args):
             group_reports[name].update(native_secondary_cpu=nsecondary, actual_secondary_cpu=asecondary)
         if name == "signal-registers-all":
             group_reports[name].update(native_saved_x0=n["saved_x0"], actual_saved_x0=a["saved_x0"])
+        if name == "signal-self-resethand":
+            group_reports[name].update(native_reset_action=n["reset_action"], actual_reset_action=a["reset_action"])
+        if name == "file-stat-symlink":
+            group_reports[name].update(native_symlink_atime=n["symlink_atime"], actual_symlink_atime=a["symlink_atime"])
         if g["litmus_kernels"]:
             group_reports[name]["litmus_kernels"] = g["litmus_kernels"]
     stale = {key for key in known if key[1] == args.mode} - matched
@@ -1544,6 +1596,18 @@ def valid_observation(row, reference, mode, known, seen=None, group_report=None,
                     clazz = saved_x0_class(receipt, group_report[side + "_oracle"])
                     if (receipt["getpid"] != observed[(group, 172, 100, 0, 0)] or
                             clazz != row.get(side)):
+                        return "failed"
+                if reference["label"] == "signal-self-resethand/rt_sigaction/8/t0/r0":
+                    clazz = reset_action_class(group_report[side + "_reset_action"],
+                                               group_report[side + "_oracle"])
+                    if clazz != row.get(side) or clazz != observed[(group, 134, 8, 0, 0)]:
+                        return "failed"
+                if reference["label"] in ("file-stat-symlink/fstat/30/t0/r0",
+                                          "file-stat-symlink/fstat/31/t0/r0"):
+                    clazz = symlink_atime_class(group_report[side + "_symlink_atime"],
+                                               group_report[side + "_oracle"])
+                    if (clazz != row.get(side) or clazz != observed[(group, 80, 30, 0, 0)]
+                            or clazz != observed[(group, 80, 31, 0, 0)]):
                         return "failed"
                 if resolve_expected(reference["expected"], group_report["native_oracle"],
                                     group_report["actual_oracle"], side, observed, group) != expected:

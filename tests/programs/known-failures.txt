@@ -85,3 +85,13 @@ signal-altstack-nested-owned/rt_sigreturn/341/t0/r0 two-gear 512 0 #66 run 52405
 signal-altstack-alias-owned/sigaltstack/365/t0/r0 interpret-only 0 2 guest_os_primitives/guest_signal_handling.cc SigAltStack ordinary alias; confirmed by hosted run 52416855399 in all three modes (已实测确认，运行 52416855399).
 signal-altstack-alias-owned/sigaltstack/365/t0/r0 lite-translate-or-interpret 0 2 guest_os_primitives/guest_signal_handling.cc SigAltStack ordinary alias; confirmed by hosted run 52416855399 in all three modes (已实测确认，运行 52416855399).
 signal-altstack-alias-owned/sigaltstack/365/t0/r0 two-gear 0 2 guest_os_primitives/guest_signal_handling.cc SigAltStack ordinary alias; confirmed by hosted run 52416855399 in all three modes (已实测确认，运行 52416855399).
+
+signal-self-resethand/rt_sigaction/8/t0/r0 interpret-only 0 1 #70 run 52443642176: ordinary one-shot signal disposition remains exactly the owned ELF handler b7_wait_handler after delivery, independently read from same probe; raw retained.
+file-stat-symlink/fstat/30/t0/r0 interpret-only 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
+file-stat-symlink/fstat/31/t0/r0 interpret-only 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
+signal-self-resethand/rt_sigaction/8/t0/r0 lite-translate-or-interpret 0 1 #70 run 52443642176: ordinary one-shot signal disposition remains exactly the owned ELF handler b7_wait_handler after delivery, independently read from same probe; raw retained.
+file-stat-symlink/fstat/30/t0/r0 lite-translate-or-interpret 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
+file-stat-symlink/fstat/31/t0/r0 lite-translate-or-interpret 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
+signal-self-resethand/rt_sigaction/8/t0/r0 two-gear 0 1 #70 run 52443642176: ordinary one-shot signal disposition remains exactly the owned ELF handler b7_wait_handler after delivery, independently read from same probe; raw retained.
+file-stat-symlink/fstat/30/t0/r0 two-gear 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
+file-stat-symlink/fstat/31/t0/r0 two-gear 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.

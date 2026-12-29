@@ -738,9 +738,14 @@ rounds 513–16,384 in the exact comparison, coverage aggregate and BASE
 protection. The four worker completion observations now require the real
 16,384 final epoch (reviewed old/new entries); ordinary score timeout is
 120 seconds for only these longer variants. Original 128/512/2,048-round
-historical distributions remain in the earlier reports. New per-mode
-distributions, finite sensitivity and elapsed time must come from this
-head's hosted run.
+historical distributions remain in the earlier reports. The first full run (52443642176, head c6c400610358c8e5aaa829c16294a4d220da4948)
+measured all three translation modes and the ARM native reference. Both
+ordered variants had zero (0,0) outcomes in 16,384 rounds on each side.
+The 2,048-round relaxed control yielded 99 (native), 0 (interpret-only),
+2 (lite-translate-or-interpret) and 125 (two-gear). Thus the relaxed control
+demonstrated sensitivity on native, lite and two-gear in this run, not on
+interpret-only. A finite sample with zero relaxed outcomes does not prove
+that a particular outcome is impossible.
 
 For kind-7 REQUEUE/CMP_REQUEUE, a zero with **still-unset immediately
 before-call marker**, unfinished worker and both owned words unchanged
@@ -770,8 +775,25 @@ executable or change product Run(). The Android program matrix shard
 uses the existing exact installed-component and system-registration checks,
 then the ordinary shell identity, with the same verified ARM ELF and native
 receipts. Each failure or missing field is retained independently, and
-the real CI matrix is a hard gate. These new semantic subitems and Android
-scenarios stay on the pending lists until actual results are reviewed; a
-distinct executable as a display name remains explicitly untested. No
-new observed value or measured coverage is claimed before full CI.
+the real CI matrix is a hard gate. The first full run verified the native results and measured three failures in
+each translated mode and on Android. The exact known-error registry
+`argv0-known-failures.json` requires the entire diagnostic (only the
+individual case directory is normalized), actual status 125 for the
+test-only Linux launcher or 255 for the Android product, and exactly one
+initial own-process observation. Missing, changed, additional, or newly
+successful results fail the gate; native values must remain correct.
+Android records these three as measured known-wrong, not value-correct,
+with both independent native and actual raw receipts. A distinct executable
+as a display name remains explicitly untested.
+
+The same run measured the ordinary self-signal reset query retaining the
+old test handler, and the owned symlink stat returning the observed run-time
+access timestamp in place of its preset time. The exact classes preserve
+raw receipts and compare against an independent ELF symbol or independently
+observed case start/end plus preset stat. Any other class or a newly
+correct value fails. Six ordinary memory/file cases had never run in a
+matrix shard (84 missing values); categorize them in existing syscalls or
+threads shards and verify the spec/matrix category sets in quick CI. Their
+first translated measurements remain pending. No new product behavior or
+full-coverage success is inferred from this revision.
 

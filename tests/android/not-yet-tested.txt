@@ -5187,10 +5187,7 @@ proc:vulkan:vkWaitSemaphores
 proc:vulkan:vkWaitSemaphoresKHR
 proc:vulkan:vkWriteAccelerationStructuresPropertiesKHR
 proc:vulkan:vkWriteMicromapsPropertiesEXT
-program:exec-argv0-basename
 program:exec-argv0-distinct-executable-name
-program:exec-argv0-label
-program:exec-argv0-text-name
 program:ndk-program-tests-dynamic
 resolve:libEGL:_Z13eglBeginFramePvS_
 resolve:libEGL:_ZN7android11egl_cache_t10initializeEPNS_13egl_display_tE

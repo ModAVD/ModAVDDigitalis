@@ -503,6 +503,9 @@ jni:short
 jni:stack-args
 jni:void
 program:arm64-numeric
+program:exec-argv0-basename
+program:exec-argv0-label
+program:exec-argv0-text-name
 resolve:libandroid:AActivityManager_addUidImportanceListener
 resolve:libandroid:AActivityManager_createProcessObserver
 resolve:libandroid:AActivityManager_destroyProcessObserver

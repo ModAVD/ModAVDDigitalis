@@ -1,5 +1,7 @@
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+import json
+import re
 import unittest
 
 
@@ -18,6 +20,39 @@ ARGV0 = load("argv0_fixture")
 
 
 class NextB7GateTest(unittest.TestCase):
+    def test_program_matrix_matches_all_spec_categories(self):
+        spec = json.loads((ROOT / "tests/programs/expectations.json").read_text())
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        block = re.search(r"(?ms)^  programs:\n(.*?)(?=^  [a-z][\w-]*:\n|\Z)", workflow)
+        self.assertIsNotNone(block)
+        entries = re.findall(r"(?m)^\s+category: \[([^\]]+)\]\s*$", block.group(1))
+        self.assertEqual(len(entries), 1)
+        matrix = [value.strip() for value in entries[0].split(",")]
+        self.assertEqual(len(matrix), len(set(matrix)))
+        self.assertEqual(set(matrix), {case["category"] for case in spec["cases"].values()})
+
+    def test_reset_disposition_requires_exact_owned_symbol(self):
+        oracle = {"values": {"symbol:b7_wait_handler": 123}}
+        self.assertEqual(CHECK.reset_action_class({"raw_handler": 0}, oracle), 0)
+        self.assertEqual(CHECK.reset_action_class({"raw_handler": 123}, oracle), 1)
+        self.assertEqual(CHECK.reset_action_class({"raw_handler": 124}, oracle), 2)
+        with self.assertRaises((KeyError, ValueError)):
+            CHECK.reset_action_class({"raw_handler": 123}, {"values": {}})
+
+    def test_symlink_atime_requires_both_raw_fields_and_clock_bound(self):
+        oracle = {"stat": {"b7-target": {"atime_sec": 16, "atime_nsec": 22}},
+                  "values": {"realtime-before-ns": 30_000_000_100,
+                             "realtime-after-ns": 30_000_000_200}}
+        self.assertEqual(CHECK.symlink_atime_class({"sec": 16, "nsec": 22}, oracle), 0)
+        self.assertEqual(CHECK.symlink_atime_class({"sec": 30, "nsec": 150}, oracle), 1)
+        self.assertEqual(CHECK.symlink_atime_class({"sec": 30, "nsec": 99}, oracle), 2)
+        self.assertEqual(CHECK.symlink_atime_class({"sec": 30, "nsec": 201}, oracle), 2)
+        self.assertEqual(CHECK.symlink_atime_class({"sec": 29, "nsec": 150}, oracle), 2)
+        self.assertEqual(CHECK.symlink_atime_class({"sec": 30, "nsec": 10**9}, oracle), 2)
+        with self.assertRaises((KeyError, ValueError)):
+            CHECK.symlink_atime_class({"sec": 30}, oracle)
+
+
     def test_expanded_sb_values_are_exact_and_complete(self):
         group = "litmus-sb-dmb-warmed"
         rows = [dict(group=group, nr=220, case=case, thread=0, round=512,
@@ -69,6 +104,42 @@ class NextB7GateTest(unittest.TestCase):
                                       53, directory, name)["passed"])
         self.assertFalse(ARGV0.checked(data, stderr, 0, directory, name)["passed"])
 
+
+    def test_exact_display_name_failure_receipt(self):
+        for mode, cases in ARGV0.known_registry().items():
+            for case, want in cases.items():
+                with self.subTest(mode=mode, case=case):
+                    directory = "/tmp/owned-fixture"
+                    name = ARGV0.CASES[case]
+                    raw = ARGV0.ROW.pack(172, 410, 123, 0, 0)
+                    stderr = want["stderr"].replace("<CASE_DIR>", directory).encode()
+
+                    def receipt(data, err, rc):
+                        row = ARGV0.checked(data, err, rc, directory, name)
+                        row["directory"] = directory
+                        return ARGV0.adjudicate(mode, case, row, data, err)
+
+                    ok = receipt(raw, stderr, want["exit"])
+                    self.assertTrue(ok["known_wrong"])
+                    self.assertFalse(ok["passed"])
+                    self.assertFalse(receipt(raw, stderr + b"\n", want["exit"])["known_wrong"])
+                    self.assertFalse(receipt(raw, b"", want["exit"])["known_wrong"])
+                    self.assertFalse(receipt(raw + raw, stderr, want["exit"])["known_wrong"])
+                    self.assertFalse(receipt(b"", stderr, want["exit"])["known_wrong"])
+                    self.assertFalse(receipt(raw, stderr, 53)["known_wrong"])
+                    if case == "text-name":
+                        self.assertFalse(receipt(raw, stderr.replace(directory.encode(), b"/other"),
+                                                 want["exit"])["known_wrong"])
+                    ok["passed"] = True
+                    self.assertFalse(ARGV0.adjudicate(mode, case, ok, raw, stderr)["known_wrong"])
+                    if mode == "android":
+                        row = {"status": "known wrong", "expected": ARGV0.expected(name),
+                               "actual": ARGV0.failed_normalized(want["exit"]), "known_observed": want}
+                        key = "program:exec-argv0-" + case
+                        self.assertTrue(ARGV0.android_known_measurement(key, row))
+                        self.assertFalse(ARGV0.android_known_measurement(key, dict(row, status="observed")))
+                        self.assertFalse(ARGV0.android_known_measurement(key, dict(
+                            row, actual=ARGV0.expected(name))))
 
 if __name__ == "__main__":
     unittest.main()

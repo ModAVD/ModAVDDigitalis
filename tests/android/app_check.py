@@ -387,7 +387,8 @@ def main():
                     for case, value in actual["cases"].items():
                         row = results[f"program:exec-argv0-{case}"]
                         row.update(actual=value["actual"],
-                                   status="observed" if value["passed"] else "error",
+                                   status="known wrong" if value["known_wrong"] else "error",
+                                   known_observed=value["known_observed"],
                                    diagnostic=value["errors"])
                         save()
                 except (ValueError, KeyError, OSError, sp.SubprocessError) as error:
@@ -442,7 +443,10 @@ def main():
         save()
     if guard.report["status"] != "passed":
         raise SystemExit(f"Platform environment failed: {guard.report['errors']}")
-    if any(row["status"] != "observed" or row["actual"] != row["expected"] for row in results.values()):
+    if args.program_reference:
+        if any(not argv0_fixture.android_known_measurement(key, row) for key, row in results.items()):
+            raise SystemExit("Android ordinary display-name result changed; all available cases were recorded")
+    elif any(row["status"] != "observed" or row["actual"] != row["expected"] for row in results.values()):
         raise SystemExit("One or more Android app receipts failed; all available cases were recorded")
 
 
