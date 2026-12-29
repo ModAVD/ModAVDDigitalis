@@ -79,7 +79,10 @@ something changed. Random exploration is manual: a dispatched run with another
 `insn_seed` passes `--weekly`, which appends the random inputs described below.
 Its new wrong values are real errors to list or fix, not instability. The
 scheduled run used to do this with a new seed every week; it no longer finds
-errors on inputs outside the fixed set. Build/test failure, omitted encoding,
+errors on inputs outside the fixed set. Its last such run, 52512796809, found
+wrong vector values that are not listed yet (ModAVD/ModAVD#1018). Each shard
+prints its own seed, 1798546733 in vector-02 for example; a manual run with it
+repeats that shard's inputs. Build/test failure, omitted encoding,
 missing reference, timeout, absent required proof and unexpected pass of a
 known error all fail the corresponding shard. Negative controls exercise actual
 wrong values, missing heavy evidence and a missing backlog entry.
@@ -536,7 +539,7 @@ translator probably does not free the host stack of a handler that was left this
 way: in run 52512796809 the word `94000000` stopped in all three modes after
 about 1,180 such inputs in one process, and every later word passed in a new
 one. A new process per word **avoids** this suspected product error, it does not
-test it. The error has not been confirmed on its own yet. A read timeout now
+test it. The error has not been confirmed on its own yet (ModAVD/ModAVD#1018). A read timeout now
 says how many inputs of the request had arrived.
 
 Additional fixed-label programs exercise loop promotion, a second entry inside

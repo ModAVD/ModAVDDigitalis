@@ -159,6 +159,8 @@ def main():
         except ValueError as error:
             # The device can go away before it answers. The new boot ID below
             # tells whether it did restart.
+            (out / f"adb-reboot-{len(guard.report['prior_boots'])}.txt").write_text(
+                str(error), encoding="utf-8")
             if not connection_dropped(str(error)):
                 raise
         adb("wait-for-device", timeout=240)
