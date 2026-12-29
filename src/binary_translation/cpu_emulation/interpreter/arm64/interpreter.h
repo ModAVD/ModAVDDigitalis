@@ -15,6 +15,7 @@
  */
 
 #include "berberis/interpreter/arm64/fcvt_away.h"
+#include "berberis/interpreter/arm64/fjcvtzs.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 
 #include <array>
@@ -40,7 +41,9 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/bfloat_convert.h"
+#include "berberis/interpreter/arm64/half_compare.h"
 #include "berberis/interpreter/arm64/half_convert.h"
+#include "berberis/interpreter/arm64/half_mask.h"
 #include "berberis/interpreter/arm64/half_min_max.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
@@ -3884,51 +3887,9 @@ class Interpreter {
       return;
     }
 
-    // (FJCVTZS — Armv8.3-JSCVT)
-    // FJCVTZS Wd, Dn: convert double-precision FP to 32-bit signed integer
-    // using ECMAScript ToInt32 semantics (round-toward-zero + modular reduction).
-    // Encoding: ftype=01 (double), rmode=11, opcode=110, sf=0.
-    // Semantics (ARM ARM C7.2.110): NaN/±Inf → 0; truncate toward zero, then
-    // map result modulo 2^32 to signed range [-2^31, 2^31).  Sets PSTATE.Z=1
-    // iff the conversion was exact (input was an integer-valued finite double
-    // in [INT32_MIN, INT32_MAX]); N=C=V=0 always.
+    // FJCVTZS Wd, Dn (Armv8.3-JSCVT).
     if (rmode == 0b11 && opcode == 0b110 && args.ftype == 0b01 && !args.sf) {
-      double d;
-      memcpy(&d, &state_->cpu.v[args.rn], 8);
-
-      uint32_t result;
-      bool exact;
-      if (std::isnan(d) || std::isinf(d)) {
-        result = 0;
-        exact = false;
-      } else {
-        double t = std::trunc(d);
-        if (t >= static_cast<double>(INT32_MIN) && t <= static_cast<double>(INT32_MAX)) {
-          result = static_cast<uint32_t>(static_cast<int32_t>(t));
-          exact = (t == d);
-        } else {
-          // ECMAScript ToInt32 modular reduction.  fmod gives |t| mod 2^32 as
-          // a non-negative double; cast to uint32_t to get the low 32 bits,
-          // then negate for the sign-preserving signed mapping.
-          double abs_t = std::fabs(t);
-          double mod_v = std::fmod(abs_t, 4294967296.0);
-          uint32_t u = static_cast<uint32_t>(mod_v);
-          if (std::signbit(t)) {
-            u = static_cast<uint32_t>(-static_cast<int64_t>(u));
-          }
-          result = u;
-          exact = false;
-        }
-      }
-
-      uint32_t flags = 0;
-      if (exact) flags |= CPUState::kFlagZero;
-      state_->cpu.flags = flags;
-
-      if (args.rd < 31) {
-        // Zero-extend the 32-bit result into Xd (Wd write, upper 32 bits zero).
-        state_->cpu.x[args.rd] = static_cast<uint64_t>(result);
-      }
+      RunFjcvtzs(state_, args.rd | (args.rn << 5));
       return;
     }
 
@@ -4449,6 +4410,11 @@ class Interpreter {
         Undefined();
         break;
     }
+  }
+
+  void HalfCompareMask(HalfMaskArgs args) {
+    CHECK(!exception_raised_);
+    RunHalfCompareMask(state_, std::bit_cast<uint32_t>(args));
   }
 
   //
@@ -5673,8 +5639,17 @@ class Interpreter {
       state_->cpu.flags = compare(std::bit_cast<double>(static_cast<uint64_t>(n)),
                                   std::bit_cast<double>(static_cast<uint64_t>(m)));
     } else if (args.ftype == 0b11) {
-      state_->cpu.flags = compare(FpHalfToSingle(static_cast<uint16_t>(n)),
-                                  FpHalfToSingle(static_cast<uint16_t>(m)));
+      using Result = half_compare::Result;
+      switch (half_compare::Compare(static_cast<uint16_t>(n),
+                                    static_cast<uint16_t>(m),
+                                    args.signal_nans,
+                                    state_->cpu.cached_fpcr,
+                                    state_->cpu.emulated_fpsr)) {
+        case Result::kLess: state_->cpu.flags = kFlagsFpLess; break;
+        case Result::kEqual: state_->cpu.flags = kFlagsFpEqual; break;
+        case Result::kGreater: state_->cpu.flags = kFlagsFpGreater; break;
+        case Result::kUnordered: state_->cpu.flags = kFlagsFpUnordered; break;
+      }
     } else {
       Undefined();
     }

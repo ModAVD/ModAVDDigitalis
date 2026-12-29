@@ -1561,6 +1561,7 @@ class Decoder {
     //   For integer ops (SQABS/SQNEG/SQXTUN), size selects the lane width
     //   in bytes via `1 << size`: 0=B, 1=H, 2=S, 3=D.
     uint8_t size;
+    bool is_fp16 = false;
   };
 
   //
@@ -3130,6 +3131,15 @@ class Decoder {
     // AdvSIMD modified immediate: bit31=0, bits[28:24]=01111, bits[23:19]=00000, bit10=1
     if (!bit31 && GetBits<24, 5>() == 0b01111 && GetBits<19, 5>() == 0 && GetBits<10, 1>()) {
       DecodeAdvSimdModifiedImm();
+      return;
+    }
+
+    // Scalar half comparisons against zero have a separate two-register
+    // encoding. Keep the other scalar FP16 opcodes out of this decoder.
+    if (!bit31 && GetBits<30, 1>() && GetBits<24, 5>() == 0b11110 &&
+        GetBits<17, 7>() == 0b1111100 && GetBits<10, 2>() == 0b10 &&
+        GetBits<12, 5>() >= 0b01100 && GetBits<12, 5>() <= 0b01110) {
+      DecodeAdvSimdScalarTwoRegMisc(/*is_fp16=*/true);
       return;
     }
 
@@ -5696,7 +5706,7 @@ class Decoder {
   // AdvSIMD scalar two-reg misc.
   // Encoding: 01 U 11110 size 10000 opcode 10 Rn Rd
   //
-  void DecodeAdvSimdScalarTwoRegMisc() {
+  void DecodeAdvSimdScalarTwoRegMisc(bool is_fp16 = false) {
     bool u = GetBits<29, 1>();
     uint8_t size = GetBits<22, 2>();
     uint8_t opcode = GetBits<12, 5>();
@@ -5857,6 +5867,7 @@ class Decoder {
         // the new SQABS/SQNEG/SQXTUN family uses size ∈ {0..3}. See the
         // struct doc-comment above.
         .size = size,
+        .is_fp16 = is_fp16,
     };
     insn_consumer_->AdvSimdScalarTwoRegMisc(args);
   }

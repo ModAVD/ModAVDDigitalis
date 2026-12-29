@@ -520,6 +520,7 @@ class HeavyOptimizerFrontend {
   // FCMP/FCMPE: compare and set NZCV. Only FCMPE signals on a quiet NaN.
   // Finalize lets readers compare the operands themselves (FpCompareFuser).
   void FpCompare(const Decoder::FpCompareArgs& args);
+  void EmitHalfCompare(uint8_t rn, uint8_t rm, bool with_zero, bool signal_nans);
 
   // FCCMP/FCCMPE: if `cond` holds, perform the FCMP compare + NZCV mapping;
   // otherwise write the 4-bit nzcv immediate without raising exceptions.
@@ -602,6 +603,7 @@ class HeavyOptimizerFrontend {
 
   void AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args);
 
+  void HalfCompareMask(HalfMaskArgs args);
   void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args);
   // guarded_n and guarded_m are the sources of a minimum or maximum behind the NaN guard.
   void AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args,

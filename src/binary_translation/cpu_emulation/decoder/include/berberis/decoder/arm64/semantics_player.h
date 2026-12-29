@@ -34,6 +34,19 @@ struct HalfMinMaxArgs {
 };
 static_assert(sizeof(HalfMinMaxArgs) == sizeof(uint32_t));
 
+// Decoded half comparisons produce one all-ones or all-zero mask per lane.
+// Both JITs can pass the descriptor as one immediate.
+struct HalfMaskArgs {
+  enum Predicate : uint8_t { kEq, kGe, kGt, kLe, kLt };
+  uint8_t rd;
+  uint8_t rn;
+  uint8_t rm;
+  uint8_t lanes : 4;
+  Predicate predicate : 3;
+  uint8_t zero : 1;
+};
+static_assert(sizeof(HalfMaskArgs) == sizeof(uint32_t));
+
 // This class expresses the semantics of ARM64 instructions by calling a sequence of
 // SemanticsListener callbacks.
 template <class SemanticsListener>
@@ -557,6 +570,16 @@ class SemanticsPlayer {
              op == O::kFminnmV || op == O::kFminnmpV,
              pair ? HalfMinMaxArgs::kPairwise : HalfMinMaxArgs::kElementwise});
       }
+      auto emit = [&](HalfMaskArgs::Predicate predicate) {
+        listener_->HalfCompareMask(
+            {args.rd, args.rn, args.rm, static_cast<uint8_t>(args.q ? 8 : 4), predicate, false});
+      };
+      switch (args.opcode) {
+        case O::kFcmeqV: return emit(HalfMaskArgs::kEq);
+        case O::kFcmgtV: return emit(HalfMaskArgs::kGt);
+        case O::kFcmgeV: return emit(HalfMaskArgs::kGe);
+        default: break;
+      }
     }
     listener_->AdvSimdThreeSame(args);
   }
@@ -703,14 +726,56 @@ class SemanticsPlayer {
           {args.rd, args.rn, args.rn, static_cast<uint8_t>(args.q ? 8 : 4),
            args.opcode == O::kFminnmv, HalfMinMaxArgs::kReduce});
     }
+    if (args.is_fp16) {
+      auto emit = [&](HalfMaskArgs::Predicate predicate) {
+        listener_->HalfCompareMask(
+            {args.rd, args.rn, args.rn, static_cast<uint8_t>(args.q ? 8 : 4), predicate, true});
+      };
+      switch (args.opcode) {
+        case O::kCmeqZero: return emit(HalfMaskArgs::kEq);
+        case O::kCmgtZero: return emit(HalfMaskArgs::kGt);
+        case O::kCmgeZero: return emit(HalfMaskArgs::kGe);
+        case O::kCmleZero: return emit(HalfMaskArgs::kLe);
+        case O::kCmltZero: return emit(HalfMaskArgs::kLt);
+        default: break;
+      }
+    }
     listener_->AdvSimdTwoRegMisc(args);
   }
 
   void AdvSimdScalarTwoRegMisc(const typename Decoder::AdvSimdScalarTwoRegMiscArgs& args) {
+    if (args.is_fp16) {
+      using O = typename Decoder::AdvSimdScalarTwoRegMiscOpcode;
+      auto emit = [&](HalfMaskArgs::Predicate predicate) {
+        listener_->HalfCompareMask(
+            {args.rd, args.rn, args.rn, 1, predicate, true});
+      };
+      switch (args.opcode) {
+        case O::kFcmeqZero: return emit(HalfMaskArgs::kEq);
+        case O::kFcmgtZero: return emit(HalfMaskArgs::kGt);
+        case O::kFcmgeZero: return emit(HalfMaskArgs::kGe);
+        case O::kFcmleZero: return emit(HalfMaskArgs::kLe);
+        case O::kFcmltZero: return emit(HalfMaskArgs::kLt);
+        default: break;
+      }
+    }
     listener_->AdvSimdScalarTwoRegMisc(args);
   }
 
   void AdvSimdScalarThreeSame(const typename Decoder::AdvSimdScalarThreeSameArgs& args) {
+    if (args.is_fp16) {
+      using O = typename Decoder::AdvSimdScalarThreeSameOpcode;
+      auto emit = [&](HalfMaskArgs::Predicate predicate) {
+        listener_->HalfCompareMask(
+            {args.rd, args.rn, args.rm, 1, predicate, false});
+      };
+      switch (args.opcode) {
+        case O::kFcmeq: return emit(HalfMaskArgs::kEq);
+        case O::kFcmgt: return emit(HalfMaskArgs::kGt);
+        case O::kFcmge: return emit(HalfMaskArgs::kGe);
+        default: break;
+      }
+    }
     listener_->AdvSimdScalarThreeSame(args);
   }
 

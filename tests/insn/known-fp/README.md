@@ -64,6 +64,27 @@ They are removed separately from [known-sigill.txt](../known-sigill.txt)
 and excluded from the counts above. Earlier transition tables describe
 the measurements at their respective revisions.
 
+### ARM64 comparisons and FJCVTZS ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+All three modes were tested against `8e8d19d` with seed 54017. The candidate
+used the same native ARM observations from [run 52443114484](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484).
+Regenerating the probes with the candidate's tier inventory changed the
+layout of 24 ELF files. Their 522,973 inputs were byte-identical to the
+originals. Rerunning QEMU 11.1.4 produced the same answers on all 17 shards.
+
+| Instruction | Variant/mode rows removed | Wrong observations resolved |
+|---|---:|---:|
+| Half-precision FCMP, FCMPE, FCCMP and FCCMPE | 138 | 1,017 |
+| Half-precision FCMEQ, FCMGE, FCMGT, FCMLE and FCMLT | 201 | 6,748 |
+| FJCVTZS | 6 | 594 |
+| Total | 345 | 8,359 |
+
+All fixed inputs for the removed rows matched both references. In Lite
+mode, 38 vector comparisons against zero now complete in Lite without
+calling the interpreter. Three scalar comparisons now run in Heavy in
+two-gear mode. Every retained row kept its input fingerprint, execution
+tier, case numbers and register differences.
+
 ### Follow-up sampling and receipt format
 
 The FCVT narrowing tests for binary64 to binary32, binary64 to binary16,

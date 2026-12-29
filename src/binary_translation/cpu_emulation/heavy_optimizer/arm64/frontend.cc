@@ -43,6 +43,8 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/bfloat_convert.h"
 #include "berberis/interpreter/arm64/fcvt_away.h"
+#include "berberis/interpreter/arm64/half_compare.h"
+#include "berberis/interpreter/arm64/half_mask.h"
 #include "berberis/interpreter/arm64/half_min_max.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 
@@ -1890,6 +1892,33 @@ struct HeavyOptimizerFrontend::FpCompareFuser {
   ArenaVector<bool> live_in_;
 };
 
+// Select zero for subnormal inputs only when FZ16 is set. Do this inside
+// the taken FCCMP block so a skipped sNaN does not raise IOC at the widen.
+void HeavyOptimizerFrontend::EmitHalfCompare(uint8_t rn,
+                                             uint8_t rm,
+                                             bool with_zero,
+                                             bool signal_nans) {
+  Register limit = std::get<0>(Gen<x86_64::MovlRegOp>(
+      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}));
+  limit = std::get<0>(GenInPlace<x86_64::AndlRegImm>(limit, int32_t{half_compare::kFz16}));
+  limit = std::get<0>(GenInPlace<x86_64::ShrlRegImm>(limit, int8_t{9}));  // 0x400 or 0
+  const Register zero = GetImm(0);
+  auto load = [&](uint8_t reg) {
+    auto src = GetVRegScalar(reg, /*is_double=*/false);
+    auto bits = std::get<0>(Gen<x86_64::PextrwRegXRegImm>(src.machine_reg(), int8_t{0}));
+    auto mag = std::get<0>(GenInPlace<x86_64::AndlRegImm>(Copy(bits), int32_t{0x7fff}));
+    auto flags = std::get<0>(Gen<x86_64::CmplRegReg>(mag, limit));
+    GenRaw<x86_64::CmovqRegReg>(x86_64::Assembler::Condition::kBelow, bits, zero, flags);
+    auto value = AllocTempSimdReg();
+    GenRaw<x86_64::MovdXRegReg>(value.machine_reg(), bits);
+    GenRaw<x86_64::Vcvtph2psXRegXReg>(value.machine_reg(), value.machine_reg());
+    return value;
+  };
+  auto n = load(rn);
+  auto m = with_zero ? no_fp_register : load(rm);
+  EmitFpCompare(n, m, /*is_double=*/false, signal_nans);
+}
+
 // FCMP/FCMPE Sn/Dn, Sm/Dm (or #0.0). Mirrors lite_translator.h::FpCompare:
 // load lane 0 of the operands, (U)COMIS{S,D}, then store the NZCV. The reserved
 // ftype 0b10 bails to the lite tier, and so does FP16 without host F16C.
@@ -1909,9 +1938,7 @@ void HeavyOptimizerFrontend::FpCompare(const Decoder::FpCompareArgs& args) {
       Undefined();
       return;
     }
-    FpRegister n = EmitWidenHalfToF32(args.rn);
-    FpRegister m = args.with_zero ? no_fp_register : EmitWidenHalfToF32(args.rm);
-    EmitFpCompare(n, m, /*is_double=*/false, args.signal_nans);
+    EmitHalfCompare(args.rn, args.rm, args.with_zero, args.signal_nans);
     return;
   }
   const bool is_double = (args.ftype == 0b01);
@@ -1958,8 +1985,9 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
   };
 
   auto emit_compare_path = [&]() {
-    FpRegister xmm_n = is_half ? EmitWidenHalfToF32(args.rn) : GetVRegScalar(args.rn, is_double);
-    FpRegister xmm_m = is_half ? EmitWidenHalfToF32(args.rm) : GetVRegScalar(args.rm, is_double);
+    if (is_half) return EmitHalfCompare(args.rn, args.rm, /*with_zero=*/false, args.signal_nans);
+    FpRegister xmm_n = GetVRegScalar(args.rn, is_double);
+    FpRegister xmm_m = GetVRegScalar(args.rm, is_double);
     EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
   };
 
@@ -17715,6 +17743,19 @@ void HeavyOptimizerFrontend::FpDataProc2(const Decoder::FpDataProc2Args& args) {
     FpNaNGuardSources(args.rn, args.rm, args.ftype == 0b01, 1);
   }
   FpDataProc2Lowering(args);
+}
+
+void HeavyOptimizerFrontend::HalfCompareMask(HalfMaskArgs args) {
+  if (!success()) return;
+  const auto n = GetVRegVector(args.rn, true);
+  const auto m = args.rn == args.rm ? n : GetVRegVector(args.rm, true);
+  auto [call, result] = builder_.GenCallImm(
+      &CompareHalfLanes,
+      GetFlagsRegister(),
+      std::tuple{x86_64::kMachineRegRBP, std::bit_cast<uint32_t>(args),
+                 n.machine_reg(), m.machine_reg()},
+      "CompareHalfLanes");
+  SetVRegFull(args.rd, FpRegister{result[0]}, true);
 }
 
 void HeavyOptimizerFrontend::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args) {
