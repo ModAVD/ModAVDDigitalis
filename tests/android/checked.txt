@@ -2664,6 +2664,7 @@ upstream-case:ndk:SetJmp.CalleeSavedRegistersRestoredArm64
 upstream-case:ndk:SetJmp.Jmp
 upstream-case:ndk:SetJmp.JmpFromSignalHandler
 upstream-case:ndk:SetJmp.LongjmpZeroReturnsOne
+upstream-case:ndk:Signal.Arm64InstructionTrapsAndTgkill
 upstream-case:ndk:Signal.AsyncSigsegv
 upstream-case:ndk:Signal.InterruptInterRegionLoop
 upstream-case:ndk:Signal.InterruptLoopWithinRegion
