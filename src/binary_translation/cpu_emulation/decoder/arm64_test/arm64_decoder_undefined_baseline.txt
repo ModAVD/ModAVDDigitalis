@@ -58,6 +58,7 @@ cpyp
 cpypn
 cpyprtrn
 cpypwtwn
+dc
 dcps1
 dcps2
 dcps3
@@ -86,6 +87,8 @@ frintn
 fscale
 ftmopa
 fvdot
+gcspopm
+gcspushm
 hvc
 ld1b
 ld1d
@@ -156,6 +159,8 @@ smlsll
 smop4a
 smopa
 smops
+smstart
+smstop
 sqrshr
 st1b
 st1d
@@ -181,6 +186,8 @@ svdot
 swppa
 swpt
 swptl
+sys
+sysl
 sysp
 uclamp
 udf

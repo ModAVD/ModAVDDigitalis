@@ -2456,6 +2456,12 @@ class Decoder {
 
     // NOP and other HINT instructions: SYS with CRn=0010, op0=00.
     if (op0 == 0b00 && l == 0) {
+      // Everything here has ones in Rt. MSR (immediate) uses op1 to select the field, and the
+      // hints and the barriers are op1=011 only.
+      if (rt != 31 || (crn != 0b0100 && op1 != 0b011)) {
+        Undefined();
+        return;
+      }
       if (crn == 0b0010) {
         // hint audit (HINT #N = CRm:op2[2:0]).
         // The HINT (CRn=0010) space encodes a 7-bit hint number formed
@@ -2526,32 +2532,40 @@ class Decoder {
           insn_consumer_->DataMemoryBarrier(cpus_only);
         } else if ((is_dmb || is_dsb) && barrier_type == 0b10) {
           insn_consumer_->StoreStoreBarrier();
-        } else if (op1 == 0b011 && op2 == 0b010 && rt == 31) {
+        } else if (op2 == 0b010) {
           // CLREX clears the local monitor for every immediate (CRm).
           insn_consumer_->Clrex();
-        } else if (op1 == 0b011 && op2 == 0b110 && rt == 31) {
+        } else if (op2 == 0b110) {
           insn_consumer_->Isb();
+        } else if (is_dmb || is_dsb || (op2 == 0b111 && crm == 0)) {
+          insn_consumer_->Nop();  // The load-only barriers and SB.
         } else {
-          insn_consumer_->Nop();
+          // Not allocated, DSB with nXS (FEAT_XS) or TCOMMIT (FEAT_TME).
+          Undefined();
         }
         return;
       }
       if (crn == 0b0100) {
-        // MSR (immediate): write a PSTATE field. CRm:op2 select the field; Rt
+        // MSR (immediate): write a PSTATE field. op1:op2 select the field; Rt
         // is fixed 0b11111. Encodings (op1:op2), verified against the ARM ARM:
         //   CFINV=000:000, XAFLAG=000:001, AXFLAG=000:010, UAO=000:011,
         //   PAN=000:100, SPSel=000:101, ALLINT=001:000, SSBS=011:001,
         //   DIT=011:010, SVCRSM/SVCRZA(SME)=011:011, TCO=011:100,
         //   DAIFSet=011:110, DAIFClr=011:111.
-        // All of these PSTATE bits are EL0-irrelevant for binary translation:
-        // they govern MTE tag-check (TCO), data-independent timing (DIT),
-        // speculative-store-bypass (SSBS), privileged access control
-        // (PAN/UAO/SPSel/ALLINT) and interrupt masking (DAIF) — none affects the
-        // data computation we translate, and at EL0 user code cannot change the
-        // privileged ones anyway. So every MSR-immediate is a no-op here, exactly
-        // like the HINT space above. NOPing avoids a spurious SIGILL on MTE/
-        // DIT/SSBS-hardened guest code (e.g. Chromium's Scudo `msr TCO` toggles).
-        insn_consumer_->Nop();
+        // User code may write TCO (MTE tag checks), DIT (data-independent
+        // timing) and SSBS (speculative-store-bypass). None affects the data
+        // computation we translate, so they are no-ops. NOPing avoids a spurious
+        // SIGILL on MTE/DIT/SSBS-hardened guest code (e.g. Chromium's Scudo
+        // `msr TCO` toggles).
+        //
+        // The others are undefined at EL0 (UAO, PAN, SPSel, ALLINT, DAIF) or
+        // belong to extensions that are not declared: SVCR (SME) and CFINV,
+        // XAFLAG and AXFLAG (FEAT_FlagM), which would change NZCV.
+        if (op1 == 0b011 && (op2 == 0b001 || op2 == 0b010 || op2 == 0b100)) {
+          insn_consumer_->Nop();
+        } else {
+          Undefined();
+        }
         return;
       }
     }
@@ -2564,19 +2578,32 @@ class Decoder {
       // issues IC IVAU per cache line. A binary translator MUST invalidate its
       // translation cache for that address, otherwise it keeps running a stale
       // translation of the previous code. (On riscv64 the equivalent is the
-      // riscv_flush_icache syscall; ARM64 has no such syscall.) All other cache
-      // maintenance (DC, IC IALLU, TLB) is safe to NOP for a shared-memory
-      // in-process translator.
-      if (op1 == 0b011 && crn == 0b0111 && crm == 0b0101 && op2 == 0b001) {
-        insn_consumer_->IcIvau(rt);
-        return;
+      // riscv_flush_icache syscall; ARM64 has no such syscall.)
+      if (op1 == 0b011 && crn == 0b0111 && op2 == 0b001) {
+        switch (crm) {
+          case 0b0101:
+            insn_consumer_->IcIvau(rt);
+            return;
+          case 0b1010:  // DC CVAC
+          case 0b1011:  // DC CVAU
+          case 0b1100:  // DC CVAP, which /proc/cpuinfo of the guest declares (dcpop)
+          case 0b1110:  // DC CIVAC
+            // Safe to NOP for a shared-memory in-process translator.
+            insn_consumer_->Nop();
+            return;
+          default:
+            break;
+        }
       }
-      insn_consumer_->Nop();
+      // DC ZVA is undefined because DCZID_EL0.DZP prohibits it. As a NOP it would leave memory
+      // unchanged that the program expects to be zero. The others are DC operations of extensions
+      // that are not declared (DC CVADP, DC GVA, GCSPUSHM, ...), or not for user space (AT, TLBI).
+      Undefined();
       return;
     }
-    // SYSL instructions (op0=01, l=1): also safe as NOP.
+    // SYSL (op0=01, l=1): only FEAT_GCS, which is not declared, has some for user space.
     if (op0 == 0b01 && l == 1) {
-      insn_consumer_->Nop();
+      Undefined();
       return;
     }
 

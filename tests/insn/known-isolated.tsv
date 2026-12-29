@@ -2,5 +2,3 @@
 # Reviewed wrong outcomes of the sys-isolated words (isolated_run.py). Not passes. Tab separated:
 # word, mode (all, or a comma list), input number, input digest, expected line, actual line, CI run it was measured in.
 # The whole line must match. A new, missing or different one fails.
-d50b7420	all	0	19534c70b14bf2d5	sig=4 code=1 pc=pc+0x0 addr=pc+0x0 state=same dczid=0x10 zeroed=0+0 dirtied=0	fall state=same dczid=0x10 zeroed=0+0 dirtied=0	52372231883
-d50b7420	all	1	95e4fee66e5aeb2c	sig=4 code=1 pc=pc+0x0 addr=pc+0x0 state=same dczid=0x10 zeroed=0+0 dirtied=0	fall state=same dczid=0x10 zeroed=0+0 dirtied=0	52372231883

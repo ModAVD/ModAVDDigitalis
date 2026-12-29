@@ -200,7 +200,7 @@ csetm 128 128 128
 csinc 128 128 128
 csinv 128 128 128
 csneg 128 128 128
-dc 4 4 4
+dc 4 3 3
 dcps1 1 0 0
 dcps2 1 0 0
 dcps3 1 0 0
@@ -305,8 +305,8 @@ fsqrt 128 128 128
 fsub 128 128 128
 ftmopa 2 0 0
 fvdot 2 0 0
-gcspopm 2 2 2
-gcspushm 1 1 1
+gcspopm 2 0 0
+gcspushm 1 0 0
 hlt 128 0 0
 hvc 1 0 0
 ic 4 4 0
@@ -469,7 +469,7 @@ movk 128 128 128
 movz 1 1 1
 mrrs 17 0 0
 mrs 125 78 31
-msr 57 27 4
+msr 57 26 3
 msrr 6 0 0
 msub 128 128 128
 msubpt 6 6 6
@@ -614,8 +614,8 @@ smop4a 5 0 0
 smopa 58 0 0
 smops 7 0 0
 smov 128 128 128
-smstart 1 1 1
-smstop 2 2 2
+smstart 1 0 0
+smstop 2 0 0
 smsubl 128 128 128
 smulh 128 128 128
 smull 128 128 128
@@ -748,8 +748,8 @@ swptl 1 0 0
 sxtb 128 128 128
 sxth 128 128 128
 sxtw 128 128 128
-sys 7 7 7
-sysl 7 7 7
+sys 7 0 0
+sysl 7 0 0
 sysp 5 0 0
 tbl 128 128 128
 tbnz 128 128 128

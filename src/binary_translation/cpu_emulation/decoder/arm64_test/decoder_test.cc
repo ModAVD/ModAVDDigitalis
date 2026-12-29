@@ -439,6 +439,40 @@ TEST(Arm64DecoderTest, ClearExclusive) {
   EXPECT_STRNE(Decode(0xd5033f5e).name, "Clrex");  // different Rt
 }
 
+TEST(Arm64DecoderTest, HintsStayNops) {
+  // Compilers emit hints of newer extensions because older CPUs skip them.
+  for (uint32_t hint = 0; hint < 128; ++hint) {
+    EXPECT_STREQ(Decode(0xd503201f | (hint << 5)).name, "Nop") << hint;
+  }
+  EXPECT_STREQ(Decode(0xd503201e).name, "Undefined");  // Rt is not 31
+  EXPECT_STREQ(Decode(0xd50720df).name, "Undefined");  // op1 is not 3
+}
+
+TEST(Arm64DecoderTest, SystemInstructionsOfUserSpace) {
+  // dc cvac, cvau, cvap, civac
+  for (uint32_t word : {0xd50b7a20u, 0xd50b7b20u, 0xd50b7c20u, 0xd50b7e20u}) {
+    EXPECT_STREQ(Decode(word).name, "Nop") << std::hex << word;
+  }
+  EXPECT_STREQ(Decode(0xd50b7520).name, "IcIvau");
+  EXPECT_STREQ(Decode(0xd503319f).name, "Nop");                // dsb oshld
+  EXPECT_STREQ(Decode(0xd5033a9f).name, "StoreStoreBarrier");  // dsb ishst
+  const uint32_t undefined[] = {
+      0xd50b7420, 0xd50b7460, 0xd50b7480,              // dc zva, gva, gzva
+      0xd50b7d20,                                      // dc cvadp
+      0xd5087620, 0xd508871f, 0xd5087800, 0xd508751f,  // dc ivac, tlbi, at, ic iallu
+      0xd50b7380, 0xd50b7700,                          // cfp rctx, gcspushm
+      0xd52b7720, 0xd52ba0b2,                          // gcspopm, sysl
+      0xd500401f, 0xd500403f, 0xd500405f,              // cfinv, xaflag, axflag
+      0xd503477f, 0xd503467f,                          // smstart, smstop
+      0xd503323f, 0xd503307f, 0xd503301f, 0xd50331ff,  // dsb oshnxs, tcommit, two reserved ones
+      0xd5023fbf, 0xd5033fbe,                          // dmb with another op1, another Rt
+      0xd5031000,                                      // wfet
+  };
+  for (uint32_t word : undefined) {
+    EXPECT_STREQ(Decode(word).name, "Undefined") << std::hex << word;
+  }
+}
+
 TEST(Arm64DecoderTest, InstructionSynchronizationBarrier) {
   for (uint32_t imm = 0; imm < 16; ++imm) {
     EXPECT_STREQ(Decode(0xd50330df | (imm << 8)).name, "Isb") << imm;
