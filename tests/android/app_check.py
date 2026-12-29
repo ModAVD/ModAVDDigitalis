@@ -40,7 +40,9 @@ JNIVALS = {
     "stack-args": "89797|1|44880;-3945|1|-1991",
     "register-natives": "1122334455667788",
     "attach": "-2,0,0,4667,0,-2|1|4660",
-    "exception": "java.lang.RuntimeException:probe-from-native|1|java-threw"
+    "exception": "java.lang.RuntimeException:probe-from-native|1|java-threw",
+    # As libsigchain does it on a device: the handler ran for both faults and is still there.
+    "one-shot-fault": "2,1;2,1;"
 }
 
 def component_hashes(component):

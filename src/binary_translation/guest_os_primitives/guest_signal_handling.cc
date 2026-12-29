@@ -24,6 +24,10 @@
 #include <mutex>
 // region digitalis
 #include <android/log.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <cstdint>
 #if defined(__x86_64__)
 #include <xmmintrin.h>
 #endif
@@ -100,6 +104,15 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context);
 // The kernel resets a one-shot action on signal entry, together with choosing it. Only the handler
 // changes, the flags and the mask stay. Call with the lock of the actions.
 bool ResetHandler(GuestSignalAction& entry, int signal) {
+  // In an app some signals, SIGSEGV for one, belong to ART's libsigchain, which passes them on to
+  // the app's action and ignores SA_RESETHAND. So on a device such a handler stays, and here it
+  // has to stay as well: libsigchain would call the null handler. Its sigaction() shows the app's
+  // action, only the kernel knows who gets the signal.
+  uintptr_t kernel_action[4]{};  // The handler comes first, the mask has 8 bytes.
+  if (syscall(SYS_rt_sigaction, signal, nullptr, kernel_action, _NSIG / 8) == 0 &&
+      kernel_action[0] != reinterpret_cast<uintptr_t>(&HandleHostSignal)) {
+    return true;
+  }
   Guest_sigaction reset = *entry.TryGetGuestAction();
   reset.guest_sa_sigaction = Guest_SIG_DFL;
   int error;
@@ -108,7 +121,7 @@ bool ResetHandler(GuestSignalAction& entry, int signal) {
 
 // For ARM64, return a nullable pointer so unclaimed signals get the kernel
 // default action (terminate) instead of CHECK-failing.
-// A one-shot action is reset here, and *one_shot has the copy to run.
+// A one-shot action is reset here (see ResetHandler), and *one_shot has the copy to run.
 const Guest_sigaction* TakeSignalHandler(GuestSignalActionsTable& signal_actions,
                                          int signal,
                                          Guest_sigaction* one_shot) {

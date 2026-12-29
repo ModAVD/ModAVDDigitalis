@@ -498,6 +498,7 @@ jni:float
 jni:int
 jni:long
 jni:object
+jni:one-shot-fault
 jni:register-natives
 jni:short
 jni:stack-args
