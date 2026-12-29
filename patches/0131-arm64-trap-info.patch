@@ -1,8 +1,8 @@
 diff --git a/cpu_emulation/decoder/arm64_test/decoder_test.cc b/cpu_emulation/decoder/arm64_test/decoder_test.cc
-index c2c00b5..8ea78e1 100644
+index 92b7596..500d8c8 100644
 --- a/cpu_emulation/decoder/arm64_test/decoder_test.cc
 +++ b/cpu_emulation/decoder/arm64_test/decoder_test.cc
-@@ -260,6 +260,7 @@ class Recorder {
+@@ -267,6 +267,7 @@ class Recorder {
    void TestAndBranch(const Decoder::TestAndBranchArgs&) { name = "TestAndBranch"; }
    void Svc(const Decoder::SvcArgs&) { name = "Svc"; }
    void Brk(uint16_t) { name = "Brk"; }
@@ -10,7 +10,7 @@ index c2c00b5..8ea78e1 100644
    void Mrs(const Decoder::MrsArgs& a) {
      name = "Mrs";
      rd = a.dst;
-@@ -327,6 +328,13 @@ Recorder Decode(uint32_t enc) {
+@@ -335,6 +336,13 @@ Recorder Decode(uint32_t enc) {
    return rec;
  }
  
@@ -21,14 +21,14 @@ index c2c00b5..8ea78e1 100644
 +  EXPECT_STREQ(Decode(0xd4000005).name, "Undefined");
 +}
 +
- TEST(Arm64DecoderTest, InstructionSynchronizationBarrier) {
+ TEST(Arm64DecoderTest, ClearExclusive) {
    for (uint32_t imm = 0; imm < 16; ++imm) {
-     EXPECT_STREQ(Decode(0xd50330df | (imm << 8)).name, "Isb") << imm;
+     EXPECT_STREQ(Decode(0xd503305f | (imm << 8)).name, "Clrex") << imm;
 diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
-index d46aa33..8c42953 100644
+index b69341a..0d9630a 100644
 --- a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
 +++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
-@@ -2339,6 +2339,11 @@ class Decoder {
+@@ -2330,6 +2330,11 @@ class Decoder {
      uint16_t imm16 = GetBits<5, 16>();
      uint8_t ll = GetBits<0, 2>();
  
@@ -40,7 +40,7 @@ index d46aa33..8c42953 100644
      // SVC: opc=000, ll=01
      if (opc == 0b000 && ll == 0b01) {
        const SvcArgs args = {
-@@ -2347,16 +2352,12 @@ class Decoder {
+@@ -2338,16 +2343,12 @@ class Decoder {
        insn_consumer_->Svc(args);
        return;
      }
@@ -60,7 +60,7 @@ index d46aa33..8c42953 100644
      }
      // HVC (opc=000, ll=10), SMC (opc=000, ll=11) and DCPS1-3 (opc=101) are
 diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
-index 27754bb..17fb8bd 100644
+index f5bc389..9f257a3 100644
 --- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
 +++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
 @@ -264,6 +264,9 @@ class SemanticsPlayer {
@@ -74,7 +74,7 @@ index 27754bb..17fb8bd 100644
      Register result = listener_->Mrs(args.sysreg);
      SetRegOrIgnore(args.dst, result);
 diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
-index f9a739c..9d3bafe 100644
+index 29cad07..201b1e7 100644
 --- a/cpu_emulation/interpreter/arm64/interpreter.h
 +++ b/cpu_emulation/interpreter/arm64/interpreter.h
 @@ -21,6 +21,7 @@
@@ -102,7 +102,7 @@ index f9a739c..9d3bafe 100644
    }
  
    Register Mrs(Decoder::SystemReg sysreg) {
-@@ -3398,9 +3393,20 @@ class Interpreter {
+@@ -3399,9 +3394,20 @@ class Interpreter {
      RunIcIvau(state_->cpu.x[rt]);
    }
  
@@ -126,7 +126,7 @@ index f9a739c..9d3bafe 100644
  
    //
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
-index ab1b116..804a557 100644
+index 73baa82..1db37d3 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
 @@ -175,6 +175,7 @@ class Recorder {
@@ -138,10 +138,10 @@ index ab1b116..804a557 100644
    void Msr(const Decoder::MsrArgs&) { h = "Msr"; }
    void LogicalShiftedReg(const Decoder::LogicalShiftedRegArgs&) { h = "LogicalShiftedReg"; }
 diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
-index c56f208..1bae2e9 100644
+index 536f17e..4007045 100644
 --- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 +++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
-@@ -18799,24 +18799,21 @@ TEST_F(Arm64LiteTranslateRegionTest, BrkDeliversSigtrap) {
+@@ -18878,24 +18878,21 @@ TEST_F(Arm64LiteTranslateRegionTest, BrkDeliversSigtrap) {
    EXPECT_EQ(g_brk_signal, SIGTRAP);
  }
  

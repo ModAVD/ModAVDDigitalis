@@ -1,0 +1,1741 @@
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+index a222d7a..b67905a 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+@@ -1034,10 +1034,8 @@ class Decoder {
+     //   size in {01 (.4h/.8h), 10 (.2s/.4s)}; size=00 / size=11 reserved.
+     kSqrdmlahVec,  // SQRDMLAH (vector, three-same): three-same-extra
+                    //   U=1, opcode4=0000, size ∈ {01,10}.
+-                   // Vd[i] = sat_signed(Vd[i] + SQRDMULH(Vn[i], Vm[i])).
+     kSqrdmlshVec,  // SQRDMLSH (vector, three-same): three-same-extra
+                    //   U=1, opcode4=0001, size ∈ {01,10}.
+-                   // Vd[i] = sat_signed(Vd[i] - SQRDMULH(Vn[i], Vm[i])).
+   };
+ 
+   struct AdvSimdThreeSameArgs {
+@@ -1656,9 +1654,7 @@ class Decoder {
+     //   multiply accumulate / subtract high (H/S only).
+     //   size = 01 -> H, 10 -> S.  Lane widths B and D are unallocated for
+     //   this opcode; the decoder rejects them as Undefined.
+-    //   Stage 1: SQRDMULH(Vn, Vm) (rounding doubling multiply high, signed
+-    //   saturated).  Stage 2: signed-saturating ADD (SQRDMLAH) or SUB
+-    //   (SQRDMLSH) of stage-1 result into Vd.
++    //   Accumulate the full signed product before rounding and saturating.
+     //   See ARM ARM C7.2.299 / .301 (SQRDMLAH / SQRDMLSH, scalar form).
+     //   Encoding (scalar three-same-extra):
+     //     SQRDMLAH <V>d, <V>n, <V>m  = 01 1 11110 size 0 Rm 1 0000 1 Rn Rd
+@@ -1814,14 +1810,8 @@ class Decoder {
+     kSqdmlslIdx,   // SQDMLSL/SQDMLSL2 (by element): U=0, opcode=0111, size in {01,10}.
+                    // Vd_wide[i] = SignedSat(Vd_wide[i] - SignedSat(2 * sn * sm)).
+     kSqrdmlahIdx,  // SQRDMLAH (by element, Armv8.1-RDM): U=1, opcode=1101,
+-                   // size in {01,10}.  Non-widening: dst lane width = source
+-                   // lane width.  Per-lane: addend = SignedSat(round(2*sn*sm)
+-                   // >> esize_bits), then Vd[i] = SignedSat(Vd[i] + addend).
+-                   // Reuses the SQRDMULH math for the addend computation.
+-    kSqrdmlshIdx,  // SQRDMLSH (by element, Armv8.1-RDM): U=1, opcode=1111,
+-                   // size in {01,10}.  Same as kSqrdmlahIdx but subtracts the
+-                   // saturated rounded-doubled product: Vd[i] = SignedSat(
+-                   // Vd[i] - SignedSat(round(2*sn*sm) >> esize_bits)).
++                   // size in {01,10}. Round and saturate after accumulation.
++    kSqrdmlshIdx,  // U=1, opcode=1111. Subtract the product before rounding.
+   };
+ 
+   struct AdvSimdVecXIdxArgs {
+@@ -1853,10 +1843,7 @@ class Decoder {
+     kFmls,   // FMLS  (scalar by element): U=0, opcode=0101.  Fused negated multiply-add.
+     // Armv8.1-RDM scalar by-element saturating rounding
+     //   doubling multiply accumulate / subtract high (H/S only).
+-    //   Stage 1: SQRDMULH(Vn, broadcast(Vm[index])).  Stage 2: signed-
+-    //   saturating ADD (SQRDMLAH) or SUB (SQRDMLSH) of stage-1 result
+-    //   into Vd.  Sibling of the vector by-element forms
+-    //   kSqrdmlahIdx / kSqrdmlshIdx; same math, scalar lane width.
++    //   As above, with the selected lane of Vm.
+     //   See ARM ARM C7.2.300 / .302 (SQRDMLAH / SQRDMLSH, scalar by-element).
+     //   Encoding (scalar x indexed element):
+     //     SQRDMLAH <V>d, <V>n, <Vm>.<T>[i] = 01 1 11111 size L M Rm 1101 H 0 Rn Rd
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 18cc429..1aec8e6 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -14029,114 +14029,39 @@ void HeavyOptimizerFrontend::AdvSimdScalarThreeSame(const Decoder::AdvSimdScalar
+ 
+   }
+ 
+-  // SQRDMLAH/SQRDMLSH scalar (Armv8.1-RDM), H/S only. Lite lowers these
+-  // (SSSE3 H / SSE4.1 S), so heavy mirrors. Stage 1 = SQRDMULH(Vn,Vm) with the
+-  // (INT_MIN)^2 corner fix; stage 2 = signed-saturating add (MLAH) / sub (MLSH)
+-  // of the stage-1 result into Vd. Sources/Vd loaded full and scrubbed to lane 0.
++  // SQRDMLAH/SQRDMLSH scalar. Keep the full signed product, including
++  // INT32_MIN squared. Negate before rounding for the subtract form.
+   if (args.opcode == ScOp::kSqrdmlahScalar || args.opcode == ScOp::kSqrdmlshScalar) {
+-    if (args.size != 0b01 && args.size != 0b10) {
+-      UndefinedReturningVoid();
+-      return;
+-    }
+-    const bool is_sub = (args.opcode == ScOp::kSqrdmlshScalar);
+-    if (args.size == 0b01) {  // H: PMULHRSW stage 1 (SSSE3).
+-      if (!host_platform::kHasSSSE3) {
+-        UndefinedReturningVoid();
+-        return;
+-      }
+-      FpRegister xn = AllocTempSimdReg();
+-      FpRegister xm = AllocTempSimdReg();
+-      FpRegister xd = AllocTempSimdReg();
+-      builder_.GenGetSimd<16>(xn.machine_reg(), GetVRegOffset(args.rn));
+-      builder_.GenGetSimd<16>(xm.machine_reg(), GetVRegOffset(args.rm));
+-      builder_.GenGetSimd<16>(xd.machine_reg(), GetVRegOffset(args.rd));
+-      // Scrub to lane 0 (keep low 2 bytes).
+-      for (FpRegister r : {xn, xm, xd}) {
+-        GenRaw<x86_64::PslldqXRegImm>(r.machine_reg(), int8_t{14});
+-        GenRaw<x86_64::PsrldqXRegImm>(r.machine_reg(), int8_t{14});
+-      }
+-      FpRegister x_min = AllocOnesSimdReg();
+-      GenRaw<x86_64::PsllwXRegImm>(x_min.machine_reg(), int8_t{15});  // 0x8000 bcast
+-      FpRegister xn_c = AllocTempSimdReg();
+-      FpRegister xm_c = AllocTempSimdReg();
+-      GenRaw<x86_64::MovdqaXRegXReg>(xn_c.machine_reg(), xn.machine_reg());
+-      GenRaw<x86_64::MovdqaXRegXReg>(xm_c.machine_reg(), xm.machine_reg());
+-      GenRaw<x86_64::PmulhrswXRegXReg>(xn.machine_reg(), xm.machine_reg());  // stage 1
+-      GenRaw<x86_64::PcmpeqwXRegXReg>(xn_c.machine_reg(), x_min.machine_reg());
+-      GenRaw<x86_64::PcmpeqwXRegXReg>(xm_c.machine_reg(), x_min.machine_reg());
+-      GenRaw<x86_64::PandXRegXReg>(xn_c.machine_reg(), xm_c.machine_reg());
+-      GenRaw<x86_64::PxorXRegXReg>(xn.machine_reg(), xn_c.machine_reg());  // corner fix
+-      if (is_sub)
+-        GenRaw<x86_64::PsubswXRegXReg>(xd.machine_reg(), xn.machine_reg());
+-      else
+-        GenRaw<x86_64::PaddswXRegXReg>(xd.machine_reg(), xn.machine_reg());
+-      SetVRegFull(args.rd, xd, /*q=*/false);
+-      return;
+-    }
+-    // S: PMULDQ stage 1 (SSE4.1) + 32-bit signed-saturating accumulate.
+-    if (!host_platform::kHasSSE4_1) {
+-      UndefinedReturningVoid();
+-      return;
+-    }
+-    FpRegister xn = AllocTempSimdReg();
+-    FpRegister xm = AllocTempSimdReg();
+-    FpRegister xd = AllocTempSimdReg();
+-    builder_.GenGetSimd<16>(xn.machine_reg(), GetVRegOffset(args.rn));
+-    builder_.GenGetSimd<16>(xm.machine_reg(), GetVRegOffset(args.rm));
+-    builder_.GenGetSimd<16>(xd.machine_reg(), GetVRegOffset(args.rd));
+-    for (FpRegister r : {xn, xm, xd}) {
+-      GenRaw<x86_64::PslldqXRegImm>(r.machine_reg(), int8_t{12});  // keep low 4 bytes
+-      GenRaw<x86_64::PsrldqXRegImm>(r.machine_reg(), int8_t{12});
+-    }
+-    FpRegister x_const = AllocOnesSimdReg();
+-    GenRaw<x86_64::PslldXRegImm>(x_const.machine_reg(), int8_t{31});  // INT32_MIN bcast
+-    FpRegister corner = AllocTempSimdReg();
+-    FpRegister xp = AllocTempSimdReg();
+-    GenRaw<x86_64::MovdqaXRegXReg>(corner.machine_reg(), xn.machine_reg());
+-    GenRaw<x86_64::PcmpeqdXRegXReg>(corner.machine_reg(), x_const.machine_reg());
+-    GenRaw<x86_64::MovdqaXRegXReg>(xp.machine_reg(), xm.machine_reg());
+-    GenRaw<x86_64::PcmpeqdXRegXReg>(xp.machine_reg(), x_const.machine_reg());
+-    GenRaw<x86_64::PandXRegXReg>(corner.machine_reg(), xp.machine_reg());
+-    // Stage 1: 2 * sext(Vn.s0) * sext(Vm.s0), rounded (+2^31), high32 -> dword0.
+-    GenRaw<x86_64::MovdqaXRegXReg>(xp.machine_reg(), xn.machine_reg());
+-    GenRaw<x86_64::PmuldqXRegXReg>(xp.machine_reg(), xm.machine_reg());
+-    GenRaw<x86_64::PsllqXRegImm>(xp.machine_reg(), int8_t{1});  // double
+-    GenRaw<x86_64::PcmpeqdXRegXReg>(x_const.machine_reg(), x_const.machine_reg());
+-    GenRaw<x86_64::PsllqXRegImm>(x_const.machine_reg(), int8_t{63});
+-    GenRaw<x86_64::PsrlqXRegImm>(x_const.machine_reg(), int8_t{32});         // 2^31 per qword
+-    GenRaw<x86_64::PaddqXRegXReg>(xp.machine_reg(), x_const.machine_reg());  // rounding
+-    GenRaw<x86_64::PsrlqXRegImm>(xp.machine_reg(), int8_t{32});              // high32 -> dword0
+-    GenRaw<x86_64::PxorXRegXReg>(xp.machine_reg(), corner.machine_reg());    // corner -> INT32_MAX
+-    // Stage 2: 32-bit signed-saturating accumulate xd (+/-)= xp (wrap + XOR-blend).
+-    FpRegister t_sum = AllocTempSimdReg();
+-    FpRegister t_ovf = AllocTempSimdReg();
+-    FpRegister t_sat = AllocTempSimdReg();
+-    GenRaw<x86_64::MovdqaXRegXReg>(t_sum.machine_reg(), xd.machine_reg());
+-    if (is_sub)
+-      GenRaw<x86_64::PsubdXRegXReg>(t_sum.machine_reg(), xp.machine_reg());
+-    else
+-      GenRaw<x86_64::PadddXRegXReg>(t_sum.machine_reg(), xp.machine_reg());
+-    GenRaw<x86_64::MovdqaXRegXReg>(t_ovf.machine_reg(), xd.machine_reg());
+-    GenRaw<x86_64::PxorXRegXReg>(t_ovf.machine_reg(), xp.machine_reg());  // d ^ p
+-    GenRaw<x86_64::MovdqaXRegXReg>(t_sat.machine_reg(), xd.machine_reg());
+-    GenRaw<x86_64::PxorXRegXReg>(t_sat.machine_reg(), t_sum.machine_reg());  // d ^ sum
+-    if (!is_sub) {
+-      GenRaw<x86_64::PcmpeqdXRegXReg>(xp.machine_reg(), xp.machine_reg());  // -1
+-      GenRaw<x86_64::PxorXRegXReg>(t_ovf.machine_reg(), xp.machine_reg());  // ~(d^p)
+-      GenRaw<x86_64::PandXRegXReg>(t_ovf.machine_reg(), t_sat.machine_reg());
+-      GenRaw<x86_64::PsrldXRegImm>(xp.machine_reg(), int8_t{1});  // 0x7FFFFFFF
+-    } else {
+-      GenRaw<x86_64::PandXRegXReg>(t_ovf.machine_reg(), t_sat.machine_reg());
+-      GenRaw<x86_64::PcmpeqdXRegXReg>(xp.machine_reg(), xp.machine_reg());
+-      GenRaw<x86_64::PsrldXRegImm>(xp.machine_reg(), int8_t{1});  // 0x7FFFFFFF
+-    }
+-    GenRaw<x86_64::PsradXRegImm>(t_ovf.machine_reg(), int8_t{31});     // ovf mask
+-    GenRaw<x86_64::PsradXRegImm>(xd.machine_reg(), int8_t{31});        // sign(d)
+-    GenRaw<x86_64::PxorXRegXReg>(xd.machine_reg(), xp.machine_reg());  // sat
+-    GenRaw<x86_64::PxorXRegXReg>(xd.machine_reg(), t_sum.machine_reg());
+-    GenRaw<x86_64::PandXRegXReg>(xd.machine_reg(), t_ovf.machine_reg());
+-    GenRaw<x86_64::PxorXRegXReg>(xd.machine_reg(), t_sum.machine_reg());
+-    SetVRegFull(args.rd, xd, /*q=*/false);
++    const bool half = args.size == 1;
++    const int8_t shift = half ? 15 : 31;
++    auto lane = [&](uint8_t reg) {
++      FpRegister x = GetVRegScalar(reg, /*is_double=*/false);
++      Register v = std::get<0>(Gen<x86_64::MovdRegXReg>(x.machine_reg()));
++      return half ? std::get<0>(Gen<x86_64::MovsxwqRegReg>(v))
++                  : std::get<0>(Gen<x86_64::MovsxlqRegReg>(v));
++    };
++    Register prod = std::get<0>(Gen<x86_64::ImulqRegReg>(lane(args.rn), lane(args.rm)));
++    if (args.opcode == ScOp::kSqrdmlshScalar) {
++      prod = std::get<0>(Gen<x86_64::SubqRegReg>(GetImm(0), prod));
++    }
++    prod = std::get<0>(GenInPlace<x86_64::AddqRegImm>(prod, int32_t{1} << (shift - 1)));
++    prod = std::get<0>(GenInPlace<x86_64::SarqRegImm>(prod, shift));
++    Register sum = std::get<0>(GenInPlace<x86_64::AddqRegReg>(prod, lane(args.rd)));
++
++    // The sum needs at most one extra bit. Its top two bits differ exactly
++    // when the result must saturate, including negative overflow.
++    Register sign = std::get<0>(GenInPlace<x86_64::SarqRegImm>(Copy(sum), int8_t{63}));
++    Register ov = std::get<0>(GenInPlace<x86_64::SarqRegImm>(Copy(sum), shift));
++    ov = std::get<0>(GenInPlace<x86_64::XorqRegReg>(ov, sign));
++    Register bound = std::get<0>(GenInPlace<x86_64::XorqRegReg>(
++        sign, GetImm(half ? INT16_MAX : INT32_MAX)));
++    Register flags = std::get<0>(Gen<x86_64::TestqRegReg>(ov, ov));
++    GenRaw<x86_64::CmovqRegReg>(x86_64::Assembler::Condition::kNotZero, sum, bound, flags);
++    EmitOrFpsrQc(std::get<0>(GenInPlace<x86_64::ShllRegImm>(ov, int8_t{27})));
++    if (half) {
++      sum = std::get<0>(GenInPlace<x86_64::AndlRegImm>(sum, int32_t{0xffff}));
++    }
++    SetVRegScalarFromGp(args.rd, sum, /*is_double=*/false);
+     return;
+   }
+ 
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index 3de7be7..da7582a 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -13008,6 +13008,31 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FrsqrtsScalarD) {
+ }
+ 
+ // ---- SQRDMLAH / SQRDMLSH (H/S) ----
++TEST_F(Arm64HeavyOptimizerFrontendTest, SqrdmlScalarFullPrecisionAndQc) {
++  static const uint32_t add[] = {SqrdmlScalar(false, 2, 0, 1, 2)};
++  static const uint32_t sub[] = {SqrdmlScalar(true, 1, 0, 1, 2)};
++  state_.cpu.emulated_fpsr = 1;
++  for (int i = 0; i < 3; ++i) SetV128(&state_, i, 0x80000000, UINT64_MAX);
++  bool ok = false;
++  RunRegion(&state_, add, ToGuestAddr(add) + sizeof(add), &ok);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(VLo64(&state_, 0), 0u);
++  EXPECT_EQ(VUpperHi64(&state_, 0), 0u);
++  EXPECT_EQ(state_.cpu.emulated_fpsr, 1u);
++  RunRegion(&state_, add, ToGuestAddr(add) + sizeof(add), &ok);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(VLo64(&state_, 0), 0x7fffffffu);
++  EXPECT_EQ(state_.cpu.emulated_fpsr, (1u << 27) | 1u);
++
++  SetV128(&state_, 0, 0, 0);
++  SetV128(&state_, 1, 1, 0);
++  SetV128(&state_, 2, 0x4000, 0);
++  RunRegion(&state_, sub, ToGuestAddr(sub) + sizeof(sub), &ok);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(VLo64(&state_, 0), 0u);
++  EXPECT_EQ(state_.cpu.emulated_fpsr, (1u << 27) | 1u);
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, SqrdmlahScalarH) {
+   static const uint32_t code[] = {SqrdmlScalar(false, 0b01, 0, 1, 2)};
+   SetV128(&state_, 1, 0x1111222233334000ULL, 0xAAAAAAAAAAAAAAAAULL);
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 9627628..3873fbc 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -5040,52 +5040,11 @@ class Interpreter {
+             });
+         break;
+       }
+-      // Armv8.1-RDM SQRDMLAH / SQRDMLSH three-same vector.
+-      // Decoder restricts size to {01, 10}.  Stage 1 reuses the SQRDMULH
+-      // recipe per lane (doubled product + rounding constant, shifted by
+-      // bits_local, saturated to the signed narrow range).  Stage 2
+-      // signed-saturating-adds (SQRDMLAH) or subtracts (SQRDMLSH) the addend
+-      // into the lane's existing Vd value.  Same math as the by-element form
+-      // in InsnConsumer::AdvSimdVecXIndexedElement at the kSqrdmlahIdx /
+-      // kSqrdmlshIdx arm; only the Vm source changes from a broadcasted
+-      // lane to per-lane Vm[i].
+       case Decoder::AdvSimdThreeSameOpcode::kSqrdmlahVec:
+-      case Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec: {
+-        uint8_t bits_local = esize * 8;
+-        int64_t smax = (1LL << (bits_local - 1)) - 1;
+-        int64_t smin = -(1LL << (bits_local - 1));
+-        __int128 round = static_cast<__int128>(1) << (bits_local - 1);
+-        bool is_sub = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec);
+-        uint8_t shift = (8 - esize) * 8;
+-
+-        for (uint8_t i = 0; i < num_elements; i++) {
+-          uint64_t a_u = 0, b_u = 0;
+-          memcpy(&a_u,
+-                 reinterpret_cast<const uint8_t*>(&src_n) + i * esize,
+-                 esize);
+-          memcpy(&b_u,
+-                 reinterpret_cast<const uint8_t*>(&src_m) + i * esize,
+-                 esize);
+-          int64_t a = static_cast<int64_t>(a_u << shift) >> shift;
+-          int64_t b = static_cast<int64_t>(b_u << shift) >> shift;
+-
+-          // Stage 1: SQRDMULH(a, b).  2*a*b fits int64_t for esize<=4.
+-          __int128 product = (static_cast<__int128>(2) * a * b) + round;
+-          int64_t addend = SatClampSigned(static_cast<int64_t>(product >> bits_local), smin, smax);
+-
+-          // Stage 2: signed-saturating add/sub into Vd[i].
+-          uint64_t acc_u = 0;
+-          memcpy(&acc_u,
+-                 reinterpret_cast<const uint8_t*>(&dst) + i * esize,
+-                 esize);
+-          int64_t acc = static_cast<int64_t>(acc_u << shift) >> shift;
+-          int64_t out = SatClampSigned(is_sub ? acc - addend : acc + addend, smin, smax);
+-          uint64_t out_u = static_cast<uint64_t>(out);
+-          memcpy(reinterpret_cast<uint8_t*>(&result) + i * esize, &out_u, esize);
+-        }
+-        ClearUpperIfNotQ(&result, args.q);
+-        break;
+-      }
++      case Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec:
++        Sqrdml(args.rd, args.rn, args.rm, args.size, vec_len,
++               args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec);
++        return;
+       case Decoder::AdvSimdThreeSameOpcode::kMla: {
+         // MLA: Vd[i] = Vd[i] + Vn[i] * Vm[i]
+         uint64_t emask = ElementMask(esize);
+@@ -6479,45 +6438,11 @@ class Interpreter {
+             static_cast<__uint128_t>(static_cast<uint64_t>(res) & mask);
+         return;
+       }
+-      // SQRDMLAH / SQRDMLSH scalar (H/S only, Armv8.1-RDM).
+-      //   Vd[0:bits_local] = sat_signed(
+-      //       Vd[0:bits_local]
+-      //       ± sat_signed((2 * sext(Vn) * sext(Vm) + round) >> bits_local))
+-      //   where round = 1 << (bits_local - 1); bits_local = 16 (size=01, H)
+-      //   or 32 (size=10, S).  SQRDMLAH adds, SQRDMLSH subtracts.  Both
+-      //   stages saturate to the signed narrow range, then the result is
+-      //   zero-extended into Vd (the top of the 128-bit vector register).
+-      //   Sibling of the vector form kSqrdmlahVec / kSqrdmlshVec.
+       case Decoder::AdvSimdScalarThreeSameOpcode::kSqrdmlahScalar:
+-      case Decoder::AdvSimdScalarThreeSameOpcode::kSqrdmlshScalar: {
+-        const uint8_t esize = uint8_t{1} << args.size;  // 2 or 4
+-        const uint8_t bits_local = esize * 8;           // 16 or 32
+-        const int shift_to_64 = 64 - bits_local;
+-        const int64_t sa =
+-            static_cast<int64_t>(static_cast<uint64_t>(state_->cpu.v[args.rn])
+-                                 << shift_to_64) >> shift_to_64;
+-        const int64_t sb =
+-            static_cast<int64_t>(static_cast<uint64_t>(state_->cpu.v[args.rm])
+-                                 << shift_to_64) >> shift_to_64;
+-        const int64_t sd =
+-            static_cast<int64_t>(static_cast<uint64_t>(state_->cpu.v[args.rd])
+-                                 << shift_to_64) >> shift_to_64;
+-        const __int128 round = static_cast<__int128>(1) << (bits_local - 1);
+-        const __int128 product =
+-            (static_cast<__int128>(2) * sa * sb) + round;
+-        int64_t addend = static_cast<int64_t>(product >> bits_local);
+-        const int64_t smax = (int64_t{1} << (bits_local - 1)) - 1;
+-        const int64_t smin = -(int64_t{1} << (bits_local - 1));
+-        addend = SatClampSigned(addend, smin, smax);
+-        const bool is_sub =
+-            (args.opcode == Decoder::AdvSimdScalarThreeSameOpcode::kSqrdmlshScalar);
+-        int64_t res = is_sub ? sd - addend : sd + addend;
+-        res = SatClampSigned(res, smin, smax);
+-        const uint64_t mask = (uint64_t{1} << bits_local) - 1;
+-        state_->cpu.v[args.rd] =
+-            static_cast<__uint128_t>(static_cast<uint64_t>(res) & mask);
++      case Decoder::AdvSimdScalarThreeSameOpcode::kSqrdmlshScalar:
++        Sqrdml(args.rd, args.rn, args.rm, args.size, 1 << args.size,
++               args.opcode == Decoder::AdvSimdScalarThreeSameOpcode::kSqrdmlshScalar);
+         return;
+-      }
+       default:
+         break;
+     }
+@@ -8087,69 +8012,10 @@ class Interpreter {
+       return;
+     }
+ 
+-    // SQRDMLAH / SQRDMLSH by-element (Armv8.1-RDM).
+-    //   size=0b01 -> halfword (.4h/.8h, esize=2).
+-    //   size=0b10 -> word     (.2s/.4s, esize=4).
+-    // Non-widening: destination lane width matches source lane width.
+-    // Per-lane semantics (ARM ARM):
+-    //   addend = SignedSat((2 * sn * sm + round) >> esize_bits)   // = SQRDMULH(sn,sm)
+-    //   SQRDMLAH: Vd[i] = SignedSat(Vd[i] + addend)
+-    //   SQRDMLSH: Vd[i] = SignedSat(Vd[i] - addend)
+-    // The addend lives in the narrow range [INT_MIN_out, INT_MAX_out] (SQRDMULH
+-    // saturates), so accumulator add/sub is done in the next wider signed type
+-    // (int32 for halfword, int64 for word) and re-saturated to the narrow range.
+-    // SQRDMLSH reuses the SQRDMLAH path with `addend = -addend`; safe because
+-    // `addend != INT_MIN_out` is only reachable when SQRDMULH itself rounded the
+-    // (INT_MIN_in, INT_MIN_in) corner to INT_MAX_out (no INT_MIN_out output).
+     if (args.opcode == Decoder::AdvSimdVecXIdxOpcode::kSqrdmlahIdx ||
+         args.opcode == Decoder::AdvSimdVecXIdxOpcode::kSqrdmlshIdx) {
+-      if (args.size != 0b01 && args.size != 0b10) {
+-        Undefined();
+-        return;
+-      }
+-      uint8_t esize = (args.size == 0b01) ? 2 : 4;
+-      uint8_t num_elements = (args.q ? 16 : 8) / esize;
+-      uint8_t bits_local = esize * 8;
+-      int64_t smax = (1LL << (bits_local - 1)) - 1;
+-      int64_t smin = -(1LL << (bits_local - 1));
+-      __int128 round = static_cast<__int128>(1) << (bits_local - 1);
+-      bool is_sub = (args.opcode == Decoder::AdvSimdVecXIdxOpcode::kSqrdmlshIdx);
+-
+-      uint64_t indexed_u = 0;
+-      memcpy(&indexed_u,
+-             reinterpret_cast<const uint8_t*>(&src_m) + args.index * esize,
+-             esize);
+-      uint8_t shift = (8 - esize) * 8;
+-      int64_t indexed_s =
+-          static_cast<int64_t>(indexed_u << shift) >> shift;
+-
+-      for (uint8_t i = 0; i < num_elements; i++) {
+-        uint64_t lane_u = 0;
+-        memcpy(&lane_u,
+-               reinterpret_cast<const uint8_t*>(&src_n) + i * esize,
+-               esize);
+-        int64_t lane_s =
+-            static_cast<int64_t>(lane_u << shift) >> shift;
+-
+-        // Stage 1: SQRDMULH(lane_s, indexed_s).  The doubled product
+-        // 2*lane_s*indexed_s fits int64_t for esize <= 4 (|product| <= 2^62).
+-        __int128 product =
+-            (static_cast<__int128>(2) * lane_s * indexed_s) + round;
+-        int64_t addend = SatClampSigned(static_cast<int64_t>(product >> bits_local), smin, smax);
+-
+-        // Stage 2: signed-saturating add/sub of addend into Vd[i].
+-        uint64_t acc_u = 0;
+-        memcpy(&acc_u,
+-               reinterpret_cast<const uint8_t*>(&result) + i * esize,
+-               esize);
+-        int64_t acc = static_cast<int64_t>(acc_u << shift) >> shift;
+-        int64_t out = SatClampSigned(is_sub ? acc - addend : acc + addend, smin, smax);
+-        uint64_t out_u = static_cast<uint64_t>(out);
+-        memcpy(reinterpret_cast<uint8_t*>(&result) + i * esize, &out_u, esize);
+-      }
+-
+-      ClearUpperIfNotQ(&result, args.q);
+-      state_->cpu.v[args.rd] = result;
++      Sqrdml(args.rd, args.rn, args.rm, args.size, args.q ? 16 : 8,
++             args.opcode == Decoder::AdvSimdVecXIdxOpcode::kSqrdmlshIdx, args.index);
+       return;
+     }
+ 
+@@ -8473,47 +8339,9 @@ class Interpreter {
+ 
+     using Op = typename Decoder::AdvSimdScalarXIdxOpcode;
+ 
+-    // SQRDMLAH / SQRDMLSH scalar by-element (Armv8.1-RDM).
+-    //   Vd = sat_signed(
+-    //       Vd ± sat_signed((2 * sext(Vn) * sext(Vm[index]) + round) >>
+-    //                       bits_local))
+-    //   bits_local = 16 (size=01, H) or 32 (size=10, S).  Reads exactly one
+-    //   esize-wide lane from Vn and the indexed lane of Vm; saturates to
+-    //   the signed narrow range at both stages; zero-extends the result
+-    //   into the 128-bit Vd.
+-    if (args.opcode == Op::kSqrdmlahScalarIdx ||
+-        args.opcode == Op::kSqrdmlshScalarIdx) {
+-      if (args.size != 0b01 && args.size != 0b10) {
+-        Undefined();
+-        return;
+-      }
+-      const uint8_t esize_rdm = uint8_t{1} << args.size;  // 2 or 4
+-      const uint8_t bits_local = esize_rdm * 8;           // 16 or 32
+-      const int shift_to_64 = 64 - bits_local;
+-      __uint128_t src_n_rdm = state_->cpu.v[args.rn];
+-      __uint128_t src_m_rdm = state_->cpu.v[args.rm];
+-      __uint128_t src_d_rdm = state_->cpu.v[args.rd];
+-      uint64_t n_u = 0, m_u = 0, d_u = 0;
+-      memcpy(&n_u, reinterpret_cast<const uint8_t*>(&src_n_rdm), esize_rdm);
+-      memcpy(&m_u,
+-             reinterpret_cast<const uint8_t*>(&src_m_rdm) + args.index * esize_rdm,
+-             esize_rdm);
+-      memcpy(&d_u, reinterpret_cast<const uint8_t*>(&src_d_rdm), esize_rdm);
+-      const int64_t sa = static_cast<int64_t>(n_u << shift_to_64) >> shift_to_64;
+-      const int64_t sb = static_cast<int64_t>(m_u << shift_to_64) >> shift_to_64;
+-      const int64_t sd = static_cast<int64_t>(d_u << shift_to_64) >> shift_to_64;
+-      const __int128 round = static_cast<__int128>(1) << (bits_local - 1);
+-      const __int128 product = (static_cast<__int128>(2) * sa * sb) + round;
+-      int64_t addend = static_cast<int64_t>(product >> bits_local);
+-      const int64_t smax = (int64_t{1} << (bits_local - 1)) - 1;
+-      const int64_t smin = -(int64_t{1} << (bits_local - 1));
+-      addend = SatClampSigned(addend, smin, smax);
+-      const bool is_sub = (args.opcode == Op::kSqrdmlshScalarIdx);
+-      int64_t res = is_sub ? sd - addend : sd + addend;
+-      res = SatClampSigned(res, smin, smax);
+-      const uint64_t mask = (uint64_t{1} << bits_local) - 1;
+-      state_->cpu.v[args.rd] =
+-          static_cast<__uint128_t>(static_cast<uint64_t>(res) & mask);
++    if (args.opcode == Op::kSqrdmlahScalarIdx || args.opcode == Op::kSqrdmlshScalarIdx) {
++      Sqrdml(args.rd, args.rn, args.rm, args.size, 1 << args.size,
++             args.opcode == Op::kSqrdmlshScalarIdx, args.index);
+       return;
+     }
+ 
+@@ -9719,6 +9547,26 @@ class Interpreter {
+     return static_cast<uint64_t>(static_cast<int64_t>(x)) & mask;
+   }
+ 
++  // Armv8.1-RDM. Divide by 2^(bits-1) instead of doubling the product so
++  // even INT32_MIN squared fits. Subtraction negates before rounding.
++  void Sqrdml(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t size, int bytes, bool sub,
++              int index = -1) {
++    const int bits = 8 << size;
++    const int64_t limit = int64_t{1} << (bits - 1);
++    auto lane = [&](uint8_t reg, int i) -> int64_t {
++      auto v = state_->cpu.v[reg] >> (i * bits);
++      return size == 1 ? static_cast<int16_t>(v) : static_cast<int32_t>(v);
++    };
++    __uint128_t result = 0;
++    for (int i = 0; i < (bytes >> size); ++i) {
++      const int64_t product = lane(rn, i) * lane(rm, index < 0 ? i : index);
++      const int64_t delta = ((sub ? -product : product) + limit / 2) >> (bits - 1);
++      const int64_t value = SatClampSigned(lane(rd, i) + delta, -limit, limit - 1);
++      result |= static_cast<__uint128_t>(value & (2 * limit - 1)) << (i * bits);
++    }
++    state_->cpu.v[rd] = result;
++  }
++
+   // Clamp a signed value to the inclusive [min, max] range.
+   int64_t SatClampSigned(int64_t value, int64_t min, int64_t max) {
+     if (value > max || value < min) SetFpsrQc();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 0afacfe..38541f7 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -21528,14 +21528,10 @@ constexpr uint32_t SqrdmlshIdx4S(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t k)
+          (static_cast<uint32_t>(rn) << 5) | rd;
+ }
+ 
+-// SQRDMLAH/SQRDMLSH by element are interpreter-only — the JIT path bails
+-// via the FP opcode whitelist further down.  These tests drive
+-// InterpretInsn directly.
++// Indexed forms executed directly by the interpreter.
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HAccumulatesRoundedDoubledHigh) {
+-  // SQRDMLAH .4h, .4h, .h[0]: Vd[i] = SignedSat(Vd[i] + SQRDMULH(Vn[i],
+-  // Vm.h[0])).  Inputs avoid both stage-1 and stage-2 saturation so every
+-  // lane equals Vd_pre + ((2*sn*sm + 0x8000) >> 16).
++  // Non-saturating lanes with a product equal to half the source.
+   // Vm.h[0] = 0x4000; per lane: addend = (2 * Vn * 0x4000 + 0x8000) >> 16
+   //                                   = (Vn * 0x8000 + 0x8000) >> 16.
+   //   Vn=0x4000: (0x4000*0x8000 + 0x8000)>>16 = (0x20008000)>>16 = 0x2000.
+@@ -21564,7 +21560,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HAccumulatesRoundedDoubledHi
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HStage2PositiveSaturates) {
+-  // Stage-2 saturation: addend = 0x2000 (rounded high), Vd_pre near INT16_MAX
++  // Saturation: addend = 0x2000 (rounded high), Vd_pre near INT16_MAX
+   // so Vd_pre + addend exceeds INT16_MAX and must clamp to INT16_MAX.  Lane 1
+   // accumulator stays inside range as a sanity check.
+   uint16_t n_lanes[8] = {0x4000, 0x4000, 0, 0, 0, 0, 0, 0};
+@@ -21584,9 +21580,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HStage2PositiveSaturates) {
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec8HIntMinSquaredCornerClamps) {
+-  // Stage-1 saturation: sn = sm = INT16_MIN.  SQRDMULH would produce 0x8000
+-  // pre-saturation; ARM SQRDMULH clamps to INT16_MAX, so addend = 0x7FFF.
+-  // Stage-2: Vd_pre = 0 means result = 0 + 0x7FFF = 0x7FFF (no overflow).
++  // INT16_MIN squared adds 32768, so a zero accumulator saturates.
+   // Q=1 uses all 8 lanes; lane 7 cross-checks the broadcast.
+   uint16_t n_lanes[8] = {0x8000, 0x8000, 0x8000, 0x8000,
+                          0x8000, 0x8000, 0x8000, 0x8000};
+@@ -21608,9 +21602,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec8HIntMinSquaredCornerClamps)
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshIdxVec4HSubtractsRoundedAddend) {
+-  // SQRDMLSH .4h: Vd[i] = SignedSat(Vd[i] - SQRDMULH(Vn[i], Vm.h[0])).
+-  // Same inputs as SqrdmlahIdxVec4HAccumulatesRoundedDoubledHigh except we
+-  // subtract; result = Vd_pre - addend.
++  // All products divide exactly. Subtract half of each input lane.
+   uint16_t n_lanes[8] = {0x4000, 0x2000, 0x1000, 0x0800, 0, 0, 0, 0};
+   uint16_t m_lanes[8] = {0x4000, 0, 0, 0, 0, 0, 0, 0};
+   StoreVec8H(state_.cpu, 1, n_lanes);
+@@ -21630,7 +21622,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshIdxVec4HSubtractsRoundedAddend) {
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshIdxVec4HStage2NegativeSaturates) {
+-  // Stage-2 negative saturation: Vd_pre near INT16_MIN; subtracting a positive
++  // Negative saturation: Vd_pre near INT16_MIN; subtracting a positive
+   // addend drives accumulator below INT16_MIN.  Lane 0 saturates; lane 1
+   // fits without saturation.
+   uint16_t n_lanes[8] = {0x4000, 0x4000, 0, 0, 0, 0, 0, 0};
+@@ -21646,7 +21638,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshIdxVec4HStage2NegativeSaturates) {
+   EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(code) + 4);
+   uint16_t r[8];
+   LoadVec8H(state_.cpu, 0, r);
+-  EXPECT_EQ(r[0], 0x8000u);    // INT16_MIN after stage-2 saturation.
++  EXPECT_EQ(r[0], 0x8000u);    // INT16_MIN after saturation.
+   // Lane 1: -0x1000 - 0x2000 = -0x3000 = 0xD000 as uint16_t.
+   EXPECT_EQ(r[1], 0xD000u);
+ }
+@@ -21816,10 +21808,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec8HSubtractsPerLaneNoSaturation)
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahVec8HStage1CornerSaturates) {
+-  // Stage-1 (INT16_MIN, INT16_MIN) corner: SQRDMULH of (-2^15, -2^15) wraps to
+-  // INT16_MIN in raw arithmetic; the architectural output is INT16_MAX.
+-  // After saturation, lane 0 receives addend=INT16_MAX; Vd_pre[0]=0 -> result
+-  // is INT16_MAX.  Other lanes verify no spurious side effects.
++  // Lane 0 saturates on adding 32768 to zero.
+   uint16_t n_lanes[8] = {0x8000, 0x4000, 0, 0, 0, 0, 0, 0};
+   uint16_t m_lanes[8] = {0x8000, 0x4000, 0, 0, 0, 0, 0, 0};
+   StoreVec8H(state_.cpu, 1, n_lanes);
+@@ -21832,7 +21821,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahVec8HStage1CornerSaturates) {
+   EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(code) + 4);
+   uint16_t r[8];
+   LoadVec8H(state_.cpu, 0, r);
+-  EXPECT_EQ(r[0], 0x7FFFu);                       // stage-1 corner saturated.
++  EXPECT_EQ(r[0], 0x7FFFu);                       // Final sum saturated.
+   // Lane 1: addend = ((2 * 0x4000 * 0x4000) + 0x8000) >> 16
+   //               = (0x20000000 + 0x8000) >> 16 = 0x2000.  result = 0x100 + 0x2000.
+   EXPECT_EQ(r[1], 0x2100u);
+@@ -21840,7 +21829,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahVec8HStage1CornerSaturates) {
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4HStage2NegativeSaturates) {
+-  // Stage-2 negative saturation: Vd_pre near INT16_MIN; subtracting a positive
++  // Negative saturation: Vd_pre near INT16_MIN; subtracting a positive
+   // addend drives the accumulator below INT16_MIN.  Lane 0 saturates to
+   // INT16_MIN; lane 1 fits.
+   uint16_t n_lanes[8] = {0x4000, 0x4000, 0, 0, 0, 0, 0, 0};
+@@ -21886,13 +21875,8 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahVec2SUpperZero) {
+   EXPECT_EQ(r[3], 0);
+ }
+ 
+-TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4SStage1CornerAndStage2Sat) {
+-  // Combines the (INT32_MIN, INT32_MIN) stage-1 corner with a Vd_pre near
+-  // INT32_MAX for stage-2 positive saturation.  Lane 0: stage-1 corner saturates
+-  // addend to INT32_MAX, then Vd_pre - addend = INT32_MIN + 100 - INT32_MAX
+-  // underflows -> INT32_MIN.  Lane 1: ordinary subtract.  Lane 2: stage-2
+-  // negative saturation (Vd_pre = INT32_MAX - 100, addend = INT32_MAX -> the
+-  // negative result fits).  Lane 3: zero-zero -> addend=0.
++TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4SFullProduct) {
++  // Subtract 2^31 in lanes 0 and 2. Only lane 0 underflows.
+   int32_t n_lanes[4] = {INT32_MIN, 0x40000000, INT32_MIN, 0};
+   int32_t m_lanes[4] = {INT32_MIN, 0x40000000, INT32_MIN, 0};
+   StoreVec4SInt(state_.cpu, 1, n_lanes[0], n_lanes[1], n_lanes[2], n_lanes[3]);
+@@ -21905,9 +21889,9 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4SStage1CornerAndStage2Sat) {
+   EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(code) + 4);
+   int32_t r[4];
+   LoadVec4SInt(state_.cpu, 0, r);
+-  EXPECT_EQ(r[0], INT32_MIN);                       // stage-2 underflow.
++  EXPECT_EQ(r[0], INT32_MIN);                       // underflow.
+   EXPECT_EQ(r[1], 0x100 - 0x20000000);              // ordinary subtract.
+-  EXPECT_EQ(r[2], (INT32_MAX - 100) - INT32_MAX);   // fits: -100.
++  EXPECT_EQ(r[2], -101);
+   EXPECT_EQ(r[3], 0x42);                            // 0 - 0 = 0; pre unchanged.
+ }
+ 
+@@ -21953,8 +21937,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec8HSubtractsPerLaneNoSaturationJi
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahVec8HStage1CornerSaturatesJit) {
+-  // Stage-1 (INT16_MIN, INT16_MIN) corner must saturate to INT16_MAX before
+-  // stage-2 accumulates.  Lane 0 receives addend=INT16_MAX -> result INT16_MAX.
++  // Lane 0 saturates on adding 32768 to zero.
+   uint16_t n_lanes[8] = {0x8000, 0x4000, 0, 0, 0, 0, 0, 0};
+   uint16_t m_lanes[8] = {0x8000, 0x4000, 0, 0, 0, 0, 0, 0};
+   StoreVec8H(state_.cpu, 1, n_lanes);
+@@ -22004,7 +21987,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahVec2SUpperZeroJit) {
+   EXPECT_EQ(r[3], 0);
+ }
+ 
+-TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4SStage1CornerAndStage2SatJit) {
++TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4SFullProductJit) {
+   int32_t n_lanes[4] = {INT32_MIN, 0x40000000, INT32_MIN, 0};
+   int32_t m_lanes[4] = {INT32_MIN, 0x40000000, INT32_MIN, 0};
+   StoreVec4SInt(state_.cpu, 1, n_lanes[0], n_lanes[1], n_lanes[2], n_lanes[3]);
+@@ -22017,7 +22000,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4SStage1CornerAndStage2SatJit) {
+   LoadVec4SInt(state_.cpu, 0, r);
+   EXPECT_EQ(r[0], INT32_MIN);
+   EXPECT_EQ(r[1], 0x100 - 0x20000000);
+-  EXPECT_EQ(r[2], (INT32_MAX - 100) - INT32_MAX);
++  EXPECT_EQ(r[2], -101);
+   EXPECT_EQ(r[3], 0x42);
+ }
+ 
+@@ -22088,8 +22071,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahScalarHAccumulates) {
+   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), uint64_t{0});
+ }
+ 
+-// Stage-1 corner: SQRDMULH(INT16_MIN, INT16_MIN) saturates to INT16_MAX;
+-// added into Vd_pre=0 -> INT16_MAX.
++// Adding 32768 to zero saturates to INT16_MAX.
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahScalarHStage1CornerSaturates) {
+   state_.cpu.v[1] = static_cast<__uint128_t>(uint16_t{0x8000});
+   state_.cpu.v[2] = static_cast<__uint128_t>(uint16_t{0x8000});
+@@ -22100,9 +22082,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahScalarHStage1CornerSaturates) {
+   EXPECT_EQ(static_cast<uint16_t>(state_.cpu.v[0]), uint16_t{0x7FFF});
+ }
+ 
+-// Stage-2 negative saturation at H form: addend = INT16_MAX (corner) above,
+-// Vd_pre = INT16_MIN + 100 (= 0x8064 as uint16_t), SQRDMLSH subtracts so
+-// result = (INT16_MIN + 100) - INT16_MAX saturates to INT16_MIN = 0x8000.
++// Subtracting 32768 from INT16_MIN + 100 saturates to INT16_MIN.
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarHStage2NegativeSaturates) {
+   state_.cpu.v[1] = static_cast<__uint128_t>(uint16_t{0x8000});  // INT16_MIN
+   state_.cpu.v[2] = static_cast<__uint128_t>(uint16_t{0x8000});
+@@ -22128,9 +22108,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahScalarSAccumulates) {
+   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), uint64_t{0});
+ }
+ 
+-// S form stage-1 corner + stage-2 underflow combined: SQRDMULH(INT32_MIN,
+-// INT32_MIN) saturates to INT32_MAX; SQRDMLSH from Vd_pre=INT32_MIN+100
+-// underflows to INT32_MIN.
++// Subtracting 2^31 from INT32_MIN + 100 saturates to INT32_MIN.
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarSStage1AndStage2Saturate) {
+   state_.cpu.v[1] = static_cast<__uint128_t>(uint32_t{0x80000000u});  // INT32_MIN
+   state_.cpu.v[2] = static_cast<__uint128_t>(uint32_t{0x80000000u});
+@@ -22142,10 +22120,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarSStage1AndStage2Saturate) {
+   EXPECT_EQ(static_cast<int32_t>(state_.cpu.v[0]), INT32_MIN);
+ }
+ 
+-// Armv8.1-RDM scalar by-element (SQRDMLAH / SQRDMLSH).  Reads one indexed
+-// lane from Vm; same two-stage saturation semantics as the scalar
+-// three-same form above.  JIT bails to interpreter.  Encoding (per
+-// ARM ARM C7.2.300 / .302):
++// Scalar RDM by element reads one lane of Vm (ARM ARM C7.2.300 / .302).
+ //   01 1 11111 size L M Rm4 1 opcode3 H 0 Rn Rd
+ // where U=1, bit30=1, bits[28:24]=11111, bit10=0, bits[15:13]=110,
+ // bit12=op (0=SQRDMLAH, 1=SQRDMLSH), bit11=H, size ∈ {01,10}.
+@@ -22229,10 +22204,8 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahScalarIdxHReadsLane) {
+   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), uint64_t{0});
+ }
+ 
+-// S form by-element with subtract path and stage-1 corner: Vn=INT32_MIN,
+-// Vm.4s with INT32_MIN at lane index 2; SQRDMLSH subtracts the saturated
+-// stage-1 (= INT32_MAX) from Vd_pre=INT32_MAX -> result 0.
+-TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarIdxSStage1CornerSubtracts) {
++// INT32_MAX minus 2^31 is exactly -1.
++TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarIdxSFullProduct) {
+   state_.cpu.v[1] = static_cast<__uint128_t>(uint32_t{0x80000000u});
+   __uint128_t vm = 0;
+   uint32_t m_lanes[4] = {0, 0, 0x80000000u, 0};
+@@ -22243,7 +22216,42 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarIdxSStage1CornerSubtracts) {
+   static const uint32_t code[] = {SqrdmlxScalarIdxS(/*is_sub=*/true, 0, 1, 2, 2)};
+   state_.cpu.insn_addr = ToGuestAddr(code);
+   InterpretInsn(&state_);
+-  EXPECT_EQ(static_cast<int32_t>(state_.cpu.v[0]), 0);
++  EXPECT_EQ(static_cast<int32_t>(state_.cpu.v[0]), -1);
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, SqrdmlFullPrecisionAndQc) {
++  static const uint32_t add[] = {0x2f82d020};  // sqrdmlah v0.2s, v1.2s, v2.s[0]
++  static const uint32_t sub[] = {0x2e428c20};  // sqrdmlsh v0.4h, v1.4h, v2.4h
++  constexpr uint32_t qc = 1u << 27;
++  for (bool jit : {false, true}) {
++    auto run = [&](const auto& code) {
++      if (jit) {
++        ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++      } else {
++        state_.cpu.insn_addr = ToGuestAddr(code);
++        InterpretInsn(&state_);
++      }
++    };
++    // The product cancels the accumulator. Inactive lanes would saturate.
++    StoreVec4SInt(state_.cpu, 0, INT32_MIN, INT32_MIN, 0, 0);
++    StoreVec4SInt(state_.cpu, 1, INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN);
++    StoreVec4SInt(state_.cpu, 2, INT32_MIN, 0, 0, 0);
++    state_.cpu.emulated_fpsr = 1;
++    run(add);
++    EXPECT_EQ(state_.cpu.v[0], 0u);
++    EXPECT_EQ(state_.cpu.emulated_fpsr, 1u);
++    run(add);
++    EXPECT_EQ(state_.cpu.v[0], 0x7fffffff7fffffffULL);
++    EXPECT_EQ(state_.cpu.emulated_fpsr, qc | 1u);
++
++    // Round -0.5 to 0 and +0.5 to 1. Previous QC must stay set.
++    state_.cpu.v[0] = 0;
++    state_.cpu.v[1] = 0xffff0001;
++    state_.cpu.v[2] = 0x40004000;
++    run(sub);
++    EXPECT_EQ(state_.cpu.v[0], 0x00010000u);
++    EXPECT_EQ(state_.cpu.emulated_fpsr, qc | 1u);
++  }
+ }
+ 
+ // JIT-driven coverage for SQRDMLAH/SQRDMLSH scalar three-same and scalar
+@@ -22318,7 +22326,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahScalarIdxHReadsLaneJit) {
+   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), uint64_t{0});
+ }
+ 
+-TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarIdxSStage1CornerSubtractsJit) {
++TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarIdxSFullProductJit) {
+   state_.cpu.v[1] = static_cast<__uint128_t>(uint32_t{0x80000000u});
+   __uint128_t vm = 0;
+   uint32_t m_lanes[4] = {0, 0, 0x80000000u, 0};
+@@ -22328,7 +22336,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarIdxSStage1CornerSubtractsJit)
+       static_cast<__uint128_t>(static_cast<uint32_t>(INT32_MAX));
+   static const uint32_t code[] = {SqrdmlxScalarIdxS(/*is_sub=*/true, 0, 1, 2, 2)};
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+-  EXPECT_EQ(static_cast<int32_t>(state_.cpu.v[0]), 0);
++  EXPECT_EQ(static_cast<int32_t>(state_.cpu.v[0]), -1);
+   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]) >> 32, uint64_t{0});
+   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), uint64_t{0});
+ }
+@@ -30162,17 +30170,10 @@ TEST_F(Arm64LiteTranslateRegionTest,
+   EXPECT_EQ(r[7], 0xF800u);
+ }
+ 
+-// JIT-driven coverage for SQRDMLAH/SQRDMLSH by-element at size=01
+-// (.4h/.8h).  Stage-1 reuses the SQRDMULH PMULHRSW + corner fixup path;
+-// stage-2 signed-saturating add/sub uses PADDSW/PSUBSW at 16-bit lane
+-// granularity.  The interpreter-driven tests earlier in this file
+-// continue to pin the interpreter math; the tests below drive Run() so
+-// the lite_translator lowering is exercised.
++// JIT coverage of halfword SQRDMLAH/SQRDMLSH by element.
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HAccumulatesRoundedJit) {
+-  // No saturation in either stage.  Vm.h[0] = 0x4000; per-lane addend
+-  // = SQRDMULH(Vn, 0x4000) = ((2*Vn*0x4000) + 0x8000) >> 16
+-  //                        = (Vn*0x8000 + 0x8000) >> 16.
++  // Vm.h[0] = 0x4000. Each lane adds half of Vn without saturation.
+   //   Vn=0x4000 -> 0x2000.  Vn=0x2000 -> 0x1000.
+   //   Vn=0x1000 -> 0x0800.  Vn=0x0800 -> 0x0400.
+   uint16_t n_lanes[8] = {0x4000, 0x2000, 0x1000, 0x0800, 0, 0, 0, 0};
+@@ -30195,9 +30196,8 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HAccumulatesRoundedJit) {
+ 
+ TEST_F(Arm64LiteTranslateRegionTest,
+        SqrdmlahIdxVec4HStage2PositiveOverflowSaturatesJit) {
+-  // Stage-2 saturation: addend = 0x2000 (rounded high), Vd_pre near
++  // Saturation: addend = 0x2000 (rounded high), Vd_pre near
+   // INT16_MAX so Vd_pre + addend exceeds INT16_MAX and must clamp.
+-  // Pins the PADDSW saturation behavior.
+   uint16_t n_lanes[8] = {0x4000, 0x4000, 0, 0, 0, 0, 0, 0};
+   uint16_t m_lanes[8] = {0x4000, 0, 0, 0, 0, 0, 0, 0};
+   StoreVec8H(state_.cpu, 1, n_lanes);
+@@ -30208,16 +30208,13 @@ TEST_F(Arm64LiteTranslateRegionTest,
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+   uint16_t r[8];
+   LoadVec8H(state_.cpu, 0, r);
+-  EXPECT_EQ(r[0], 0x7FFFu);    // saturated to INT16_MAX via PADDSW.
++  EXPECT_EQ(r[0], 0x7FFFu);    // saturated to INT16_MAX.
+   EXPECT_EQ(r[1], 0x3000u);    // 0x1000 + 0x2000, fits.
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest,
+        SqrdmlahIdxVec8HStage1CornerSaturatesJit) {
+-  // Stage-1 saturation: sn = sm = INT16_MIN.  PMULHRSW yields 0x8000
+-  // pre-fixup; the corner-mask XOR flips it to 0x7FFF, then stage-2
+-  // PADDSW(0 + 0x7FFF) = 0x7FFF.  Q=1 covers all 8 lanes; broadcast
+-  // index 7 from the high half of Vm.
++  // Each lane adds 32768 from broadcast index 7 and saturates.
+   uint16_t n_lanes[8] = {0x8000, 0x8000, 0x8000, 0x8000,
+                          0x8000, 0x8000, 0x8000, 0x8000};
+   uint16_t m_lanes[8] = {0, 0, 0, 0, 0, 0, 0, 0x8000};
+@@ -30233,8 +30230,7 @@ TEST_F(Arm64LiteTranslateRegionTest,
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshIdxVec4HSubtractsRoundedJit) {
+-  // SQRDMLSH .4h: Vd[i] = SignedSat(Vd[i] - SQRDMULH(Vn[i], Vm.h[0])).
+-  // Same lane math as the SQRDMLAH basic case but with subtraction.
++  // All products divide exactly. Subtract half of each input lane.
+   uint16_t n_lanes[8] = {0x4000, 0x2000, 0x1000, 0x0800, 0, 0, 0, 0};
+   uint16_t m_lanes[8] = {0x4000, 0, 0, 0, 0, 0, 0, 0};
+   StoreVec8H(state_.cpu, 1, n_lanes);
+@@ -30254,9 +30250,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshIdxVec4HSubtractsRoundedJit) {
+ 
+ TEST_F(Arm64LiteTranslateRegionTest,
+        SqrdmlshIdxVec4HStage2NegativeOverflowSaturatesJit) {
+-  // Stage-2 negative saturation: subtracting a positive addend from a
+-  // Vd_pre close to INT16_MIN underflows.  Pins the PSUBSW saturation
+-  // direction.
++  // Subtracting the positive product from a value near INT16_MIN underflows.
+   uint16_t n_lanes[8] = {0x4000, 0x4000, 0, 0, 0, 0, 0, 0};
+   uint16_t m_lanes[8] = {0x4000, 0, 0, 0, 0, 0, 0, 0};
+   StoreVec8H(state_.cpu, 1, n_lanes);
+@@ -30268,16 +30262,15 @@ TEST_F(Arm64LiteTranslateRegionTest,
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+   uint16_t r[8];
+   LoadVec8H(state_.cpu, 0, r);
+-  EXPECT_EQ(r[0], 0x8000u);    // INT16_MIN after PSUBSW saturation.
++  EXPECT_EQ(r[0], 0x8000u);    // INT16_MIN after saturation.
+   // Lane 1: -0x1000 - 0x2000 = -0x3000 = 0xD000 as uint16_t.
+   EXPECT_EQ(r[1], 0xD000u);
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest,
+-       SqrdmlshIdxVec8HStage1CornerSaturatesJit) {
++       SqrdmlshIdxVec8HExactMinimumJit) {
+   // Q=1 SQRDMLSH with the (INT16_MIN, INT16_MIN) corner in every lane.
+-  // Stage-1 SQRDMULH clamps to 0x7FFF via the corner fixup; stage-2
+-  // Vd_pre = 0 then PSUBSW(0, 0x7FFF) = -0x7FFF (= 0x8001 as uint16_t).
++  // Subtracting 32768 from zero is exact.
+   uint16_t n_lanes[8] = {0x8000, 0x8000, 0x8000, 0x8000,
+                          0x8000, 0x8000, 0x8000, 0x8000};
+   uint16_t m_lanes[8] = {0x8000, 0, 0, 0, 0, 0, 0, 0};
+@@ -30292,7 +30285,8 @@ TEST_F(Arm64LiteTranslateRegionTest,
+   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+   uint16_t r[8];
+   LoadVec8H(state_.cpu, 0, r);
+-  for (int i = 0; i < 8; i++) EXPECT_EQ(r[i], 0x8001u) << "lane " << i;
++  for (int i = 0; i < 8; i++) EXPECT_EQ(r[i], 0x8000u) << "lane " << i;
++  EXPECT_EQ(state_.cpu.emulated_fpsr & (1u << 27), 0u);
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HUpperZeroJit) {
+@@ -30443,9 +30437,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmulhIdxVec4SHighLaneJit) {
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4SAccumulatesRoundedJit) {
+-  // SQRDMLAH .4s: Vd[i] = SignedSat(Vd[i] + SQRDMULH(Vn[i], Vm.s[index])).
+-  // Vm.s[0] = 0x40000000 broadcast.  Per-lane addend math matches
+-  // SqrdmulhIdxVec4S*.
++  // Vm.s[0] = 0x40000000. Each lane adds half of Vn.
+   int32_t n_lanes[4] = {0x40000000, 0x20000000, 0x10000000, 0x08000000};
+   int32_t m_lanes[4] = {0x40000000, 0, 0, 0};
+   StoreVec4SInt(state_.cpu, 1, n_lanes[0], n_lanes[1], n_lanes[2], n_lanes[3]);
+@@ -30463,7 +30455,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4SAccumulatesRoundedJit) {
+ 
+ TEST_F(Arm64LiteTranslateRegionTest,
+        SqrdmlahIdxVec4SStage2PositiveOverflowSaturatesJit) {
+-  // Stage-2 positive saturation: addend = 0x20000000, Vd_pre near INT32_MAX
++  // Positive saturation: addend = 0x20000000, Vd_pre near INT32_MAX
+   // so a+b overflows; result must clamp to INT32_MAX.  Lane 1 fits to
+   // sanity-check the non-overflow path runs through the same arm.
+   int32_t n_lanes[4] = {0x40000000, 0x40000000, 0, 0};
+@@ -30481,9 +30473,7 @@ TEST_F(Arm64LiteTranslateRegionTest,
+ 
+ TEST_F(Arm64LiteTranslateRegionTest,
+        SqrdmlshIdxVec4SStage2NegativeOverflowSaturatesJit) {
+-  // Stage-2 negative saturation via PSUBD-based wrap path: Vd_pre near
+-  // INT32_MIN minus a positive addend underflows; result must clamp to
+-  // INT32_MIN.  Lane 1 fits without saturation.
++  // Only lane 0 underflows on subtracting the positive product.
+   int32_t n_lanes[4] = {0x40000000, 0x40000000, 0, 0};
+   int32_t m_lanes[4] = {0x40000000, 0, 0, 0};
+   StoreVec4SInt(state_.cpu, 1, n_lanes[0], n_lanes[1], n_lanes[2], n_lanes[3]);
+@@ -30499,9 +30489,7 @@ TEST_F(Arm64LiteTranslateRegionTest,
+ 
+ TEST_F(Arm64LiteTranslateRegionTest,
+        SqrdmlahIdxVec4SStage1CornerSaturatesJit) {
+-  // Stage-1 (INT32_MIN, INT32_MIN) corner in every lane: SQRDMULH would
+-  // produce 0x80000000 without the corner XOR fixup; the architectural
+-  // result is INT32_MAX.  Then stage-2 PADDD(0 + 0x7FFFFFFF) = 0x7FFFFFFF.
++  // Adding 2^31 to zero saturates in every lane.
+   int32_t n_lanes[4] = {static_cast<int32_t>(0x80000000),
+                         static_cast<int32_t>(0x80000000),
+                         static_cast<int32_t>(0x80000000),
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+index 908c71c..1f9a8dc 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -549,6 +549,131 @@ class LiteTranslator {
+             int32_t{1 << 27});
+   }
+ 
++  // SQRDMLAH/SQRDMLSH: compute (d << (bits - 1)) +/- n*m + round in
++  // double-width lanes. The entire sum fits, including INT_MIN squared.
++  // Round and saturate once, after the subtraction for SQRDMLSH.
++  void EmitSqrdml(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t size, int bytes, bool sub,
++                  int index = -1) {
++    const bool half = size == 1;
++    if (!half && !host_platform::kHasSSE4_1) {
++      success_ = false;
++      return;
++    }
++    SimdRegister n = AllocTempSimdReg();
++    SimdRegister m = AllocTempSimdReg();
++    SimdRegister d = AllocTempSimdReg();
++    SimdRegister lo = AllocTempSimdReg();
++    SimdRegister hi = AllocTempSimdReg();
++    SimdRegister prod = AllocTempSimdReg();
++    SimdRegister tmp = AllocTempSimdReg();
++    SimdRegister round = AllocTempSimdReg();
++    Register mask = AllocTempReg();
++    if (!success()) return;
++    LoadVReg(n, rn);
++    LoadVReg(m, rm);
++    LoadVReg(d, rd);
++    if (index >= 0) {
++      const int8_t select = static_cast<int8_t>((index & 3) * 0x55);
++      if (half) {
++        if (index >= 4) as_.Psrldq(m, int8_t{8});
++        as_.Pshuflw(m, m, select);
++        as_.Pshufd(m, m, int8_t{0x44});
++      } else {
++        as_.Pshufd(m, m, select);
++      }
++    }
++    if (bytes < 8) {
++      // Inactive lanes must not affect QC. A zero multiplicand is enough.
++      for (SimdRegister x : {n, d}) {
++        as_.Pslldq(x, static_cast<int8_t>(16 - bytes));
++        as_.Psrldq(x, static_cast<int8_t>(16 - bytes));
++      }
++    }
++    as_.Movl(mask, half ? int32_t{1 << 14} : int32_t{1 << 30});
++    as_.Movd(round, mask);
++    as_.Pshufd(round, round, half ? int8_t{0} : int8_t{0x44});
++    auto accumulate = [&](SimdRegister sum, bool upper) {
++      as_.Movdqa(prod, n);
++      as_.Movdqa(tmp, m);
++      if (half) {
++        // PMADDWD with a zero partner produces one full product per lane.
++        as_.Pxor(sum, sum);
++        if (upper) {
++          as_.Punpckhwd(prod, sum);
++          as_.Punpckhwd(tmp, sum);
++          as_.Punpckhwd(sum, d);
++        } else {
++          as_.Punpcklwd(prod, sum);
++          as_.Punpcklwd(tmp, sum);
++          as_.Punpcklwd(sum, d);
++        }
++        as_.Pmaddwd(prod, tmp);
++        as_.Psrad(sum, int8_t{1});  // sign-extended d << 15
++        as_.Paddd(sum, round);
++        if (sub) as_.Psubd(sum, prod);
++        else as_.Paddd(sum, prod);
++      } else {
++        if (upper) {
++          as_.Punpckhdq(prod, prod);
++          as_.Punpckhdq(tmp, tmp);
++          as_.Pshufd(sum, d, static_cast<int8_t>(0xee));
++        } else {
++          as_.Punpckldq(prod, prod);
++          as_.Punpckldq(tmp, tmp);
++          as_.Movdqa(sum, d);
++        }
++        as_.Pmuldq(prod, tmp);
++        as_.Pmovsxdq(sum, sum);
++        as_.Psllq(sum, int8_t{31});
++        as_.Paddq(sum, round);
++        if (sub) as_.Psubq(sum, prod);
++        else as_.Paddq(sum, prod);
++      }
++    };
++    accumulate(lo, false);
++    if (bytes == 16) accumulate(hi, true);
++    else as_.Pxor(hi, hi);
++
++    // Overflow iff the two top bits of the wide sum disagree. MOVMSKPS
++    // extracts these flags without touching the other FPSR bits.
++    if (half) {
++      as_.Movdqa(tmp, lo);
++      as_.Pslld(tmp, int8_t{1});
++      as_.Pxor(tmp, lo);
++      as_.Movdqa(prod, hi);
++      as_.Pslld(prod, int8_t{1});
++      as_.Pxor(prod, hi);
++      as_.Por(tmp, prod);
++      as_.Movmskps(mask, tmp);
++      as_.Psrad(lo, int8_t{15});
++      as_.Psrad(hi, int8_t{15});
++      as_.Packssdw(lo, hi);
++    } else {
++      as_.Movdqa(tmp, lo);
++      as_.Shufps(tmp, hi, static_cast<int8_t>(0xdd));  // bits 63:32
++      as_.Psrlq(lo, int8_t{31});
++      as_.Psrlq(hi, int8_t{31});
++      as_.Shufps(lo, hi, static_cast<int8_t>(0x88));   // bits 62:31
++      as_.Movdqa(prod, tmp);
++      as_.Pxor(prod, lo);
++      as_.Movmskps(mask, prod);
++      as_.Psrad(prod, int8_t{31});  // overflow mask
++      as_.Psrad(tmp, int8_t{31});
++      as_.Pcmpeqd(hi, hi);
++      as_.Psrld(hi, int8_t{1});
++      as_.Pxor(tmp, hi);  // INT_MIN or INT_MAX from the original sign
++      as_.Pxor(tmp, lo);
++      as_.Pand(tmp, prod);
++      as_.Pxor(lo, tmp);
++    }
++    as_.Testl(mask, mask);
++    auto* exact = as_.MakeLabel();
++    as_.Jcc(Assembler::Condition::kZero, *exact);
++    SetFpsrQc();
++    as_.Bind(exact);
++    StoreVReg(rd, lo);
++  }
++
+   // The same if one of the qwords is negative.
+   void SetFpsrQcIfNegative(SimdRegister qwords) {
+     Register mask = AllocTempReg();
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_indexed.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_indexed.inc
+index 8f157a7..32fe6c9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_indexed.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_indexed.inc
+@@ -137,51 +137,16 @@
+       return;
+     }
+ 
+-    // SQDMULH / SQRDMULH / SQRDMLAH / SQRDMLSH by-element
+-    // (.4h / .8h, size=01).
+-    //
+-    // Per-lane (SQDMULH/SQRDMULH):
+-    //   Vd[i] = SAT16((2 * Vn[i] * Vm[index]) >> 16), with SQRDMULH
+-    //   adding a rounding constant 1<<15 to the doubled product before the
+-    //   shift.
+-    //
+-    // Per-lane (SQRDMLAH/SQRDMLSH, Armv8.1-RDM):
+-    //   addend = SQRDMULH(Vn[i], Vm[index])
+-    //   Vd[i] = SignedSat16(Vd[i] ± addend)
+-    // — the stage-1 SQRDMULH lane reuses the PMULHRSW + corner fixup recipe;
+-    // stage-2 signed-saturating add/sub against [INT16_MIN, INT16_MAX] is
+-    // PADDSW (SQRDMLAH) / PSUBSW (SQRDMLSH), which match the architectural
+-    // saturation exactly at 16-bit lane granularity (SSE2).
+-    //
+-    // SQRDMULH .8h: SSSE3 PMULHRSW computes ((a*b)>>14 + 1)>>1 = SQRDMULH,
+-    // except for the single corner case (a=0x8000, b=0x8000) where SQRDMULH
+-    // saturates to 0x7FFF but PMULHRSW yields 0x8000.  Fixup: build a mask
+-    // where both inputs were 0x8000, then XOR the affected lanes
+-    // (0x8000 ^ 0xFFFF = 0x7FFF).
+-    //
+-    // SQDMULH .8h: full 32-bit signed product, arithmetic right-shift by 15,
+-    // then signed-saturating pack back to 16-bit lanes (PACKSSDW) handles
+-    // the (INT16_MIN)^2 overflow corner.  PMULLW gives the low 16 bits and
+-    // PMULHW gives the high 16 bits (signed); interleave via Punpcklwd /
+-    // Punpckhwd to reconstruct the 32-bit signed products.
+-    //
+-    // .2s/.4s (size=10) and the FP16 / FP32 / FP64 size codes fall through
+-    // to the existing FP-only guard below.  SQRDMLAH/SQRDMLSH at size=10
+-    // bail to interpreter (handled by the FP-only guard).
+-    if ((args.opcode == Op::kSqdmulhIdx ||
+-         args.opcode == Op::kSqrdmulhIdx ||
+-         args.opcode == Op::kSqrdmlahIdx ||
+-         args.opcode == Op::kSqrdmlshIdx) &&
+-        args.size == 0b01) {
++    if (args.opcode == Op::kSqrdmlahIdx || args.opcode == Op::kSqrdmlshIdx) {
++      EmitSqrdml(args.rd, args.rn, args.rm, args.size, args.q ? 16 : 8,
++                 args.opcode == Op::kSqrdmlshIdx, args.index);
++      return;
++    }
++
++    // SQDMULH / SQRDMULH by-element, 16-bit lanes.
++    if ((args.opcode == Op::kSqdmulhIdx || args.opcode == Op::kSqrdmulhIdx) && args.size == 1) {
+       if (!host_platform::kHasSSSE3) { success_ = false; return; }
+-      const bool is_rounded =
+-          (args.opcode == Op::kSqrdmulhIdx ||
+-           args.opcode == Op::kSqrdmlahIdx ||
+-           args.opcode == Op::kSqrdmlshIdx);
+-      const bool is_accum =
+-          (args.opcode == Op::kSqrdmlahIdx ||
+-           args.opcode == Op::kSqrdmlshIdx);
+-      const bool is_sub = (args.opcode == Op::kSqrdmlshIdx);
++      const bool is_rounded = args.opcode == Op::kSqrdmulhIdx;
+ 
+       int32_t vn_off = VRegOffset(args.rn);
+       int32_t vm_off = VRegOffset(args.rm);
+@@ -253,21 +218,6 @@
+         xmm_result = x_lo_lanes;
+       }
+ 
+-      if (is_accum) {
+-        // Stage 2: load Vd and signed-saturating add (SQRDMLAH) or
+-        // subtract (SQRDMLSH) the per-lane addend at 16-bit granularity.
+-        // PADDSW / PSUBSW saturate to [INT16_MIN, INT16_MAX] natively (SSE2).
+-        SimdRegister xd = AllocTempSimdReg();
+-        if (!success()) { return; }
+-        as_.Movdqu(xd, {.base = Assembler::rbp, .disp = vd_off});
+-        if (is_sub) {
+-          as_.Psubsw(xd, xmm_result);
+-        } else {
+-          as_.Paddsw(xd, xmm_result);
+-        }
+-        xmm_result = xd;
+-      }
+-
+       if (!args.q) {
+         as_.Pslldq(xmm_result, int8_t{8});
+         as_.Psrldq(xmm_result, int8_t{8});
+@@ -276,63 +226,10 @@
+       return;
+     }
+ 
+-    // SQDMULH / SQRDMULH / SQRDMLAH / SQRDMLSH by-element
+-    // (.2s / .4s, size=10).
+-    //
+-    // 32-bit-lane sibling of the size=01 arm above.  Stage 1 reconstructs
+-    // SQDMULH .4s / SQRDMULH .4s without PSRAQ via PMULDQ at qword
+-    // granularity + PSHUFD-to-high-32-bits + PUNPCKLDQ-merge.  Stage 2
+-    // (SQRDMLAH / SQRDMLSH only) reuses the 32-bit-lane wrap-add +
+-    // overflow-bit-XOR-blend recipe from the SQDMLAL .4s arm below.
+-    //
+-    // Per-lane (SQDMULH/SQRDMULH .4s):
+-    //   product = sext_i64(Vn.s[i]) * sext_i64(Vm.s[index])
+-    //   doubled = 2 * product  [+ 0x80000000 for SQRDMULH]
+-    //   Vd.s[i] = SAT_INT32(doubled >> 32)
+-    // The 32x32 signed product fits in int64 (|INT32_MIN^2| = 2^62), and
+-    // doubling overflows int64 only at the lone corner (Vn.s[i] = INT32_MIN
+-    // AND Vm.s[index] = INT32_MIN), which wraps to INT64_MIN.  The upper 32
+-    // bits of INT64_MIN are 0x80000000 = INT32_MIN, but the architectural
+-    // saturated answer is INT32_MAX.  Fixup: detect the corner at 32-bit
+-    // lane level (PCMPEQD against INT32_MIN broadcast), then XOR the
+-    // affected output lanes (INT32_MIN ^ 0xFFFFFFFF = INT32_MAX).
+-    //
+-    // Per-lane (SQRDMLAH/SQRDMLSH .4s, Armv8.1-RDM):
+-    //   addend = SQRDMULH(Vn.s[i], Vm.s[index])
+-    //   Vd.s[i] = SignedSat32(Vd.s[i] ± addend)
+-    // Stage 2 is the same wrap-add / wrap-sub + sign-bit / XOR-blend
+-    // recipe the size=01 SQDMLAL/SQDMLSL arm uses for its 32-bit-lane
+-    // accumulator step.
+-    //
+-    // PMULDQ uses the low 32 bits of each 64-bit qword.  Vm.s[index] is
+-    // broadcast across all 4 dwords of xm, so the same xm serves both the
+-    // "lanes 0,2" PMULDQ and the "lanes 1,3" PMULDQ (after PSRLQ 32 of
+-    // xn) — Vm's qword-low-32 after PSRLQ 32 equals the unshifted value
+-    // because all 4 dwords are identical.
+-    //
+-    // Verified encodings (aarch64-linux-gnu-as -march=armv8.2-a):
+-    //   sqdmulh  v0.2s, v1.2s, v2.s[0]  = 0x0F82C020
+-    //   sqdmulh  v0.4s, v1.4s, v2.s[3]  = 0x4FA2C820
+-    //   sqrdmulh v0.2s, v1.2s, v2.s[1]  = 0x0FA2D020
+-    //   sqrdmulh v0.4s, v1.4s, v2.s[2]  = 0x4F82D820
+-    //   sqrdmlah v0.2s, v1.2s, v2.s[0]  = 0x2F82D020
+-    //   sqrdmlah v0.4s, v1.4s, v2.s[3]  = 0x6FA2D820
+-    //   sqrdmlsh v0.2s, v1.2s, v2.s[1]  = 0x2FA2F020
+-    //   sqrdmlsh v0.4s, v1.4s, v2.s[2]  = 0x6F82F820
+-    if ((args.opcode == Op::kSqdmulhIdx ||
+-         args.opcode == Op::kSqrdmulhIdx ||
+-         args.opcode == Op::kSqrdmlahIdx ||
+-         args.opcode == Op::kSqrdmlshIdx) &&
+-        args.size == 0b10) {
++    // SQDMULH / SQRDMULH by-element, 32-bit lanes.
++    if ((args.opcode == Op::kSqdmulhIdx || args.opcode == Op::kSqrdmulhIdx) && args.size == 2) {
+       if (!host_platform::kHasSSE4_1) { success_ = false; return; }
+-      const bool is_rounded =
+-          (args.opcode == Op::kSqrdmulhIdx ||
+-           args.opcode == Op::kSqrdmlahIdx ||
+-           args.opcode == Op::kSqrdmlshIdx);
+-      const bool is_accum =
+-          (args.opcode == Op::kSqrdmlahIdx ||
+-           args.opcode == Op::kSqrdmlshIdx);
+-      const bool is_sub = (args.opcode == Op::kSqrdmlshIdx);
++      const bool is_rounded = args.opcode == Op::kSqrdmulhIdx;
+ 
+       int32_t vn_off = VRegOffset(args.rn);
+       int32_t vm_off = VRegOffset(args.rm);
+@@ -427,52 +324,6 @@
+ 
+       SimdRegister xmm_result = xp_lo;
+ 
+-      if (is_accum) {
+-        // Stage 2: 32-bit signed-saturating add/sub of Vd and the
+-        // saturated stage-1 product.  Same wrap-add + overflow-bit-XOR-
+-        // blend recipe as the SQDMLAL .4s arm (size=01) below.
+-        //   sum  = a ± b              (PADDD/PSUBD wraps mod 2^32)
+-        //   ovf  = ~(a^b) & (a^sum)   for ADD  (sign bit indicates overflow)
+-        //        |  (a^b) & (a^diff)  for SUB
+-        //   sat  = (a < 0) ? INT32_MIN : INT32_MAX
+-        //   res  = sum ^ ((sum ^ sat) & ovf_mask)
+-        SimdRegister xd = AllocTempSimdReg();
+-        SimdRegister t_sum = AllocTempSimdReg();
+-        SimdRegister t_ovf = AllocTempSimdReg();
+-        SimdRegister t_sat = AllocTempSimdReg();
+-        if (!success()) { return; }
+-        as_.Movdqu(xd, {.base = Assembler::rbp, .disp = vd_off});
+-        as_.Movdqa(t_sum, xd);
+-        if (is_sub) {
+-          as_.Psubd(t_sum, xmm_result);
+-        } else {
+-          as_.Paddd(t_sum, xmm_result);
+-        }
+-        as_.Movdqa(t_ovf, xd);
+-        as_.Pxor(t_ovf, xmm_result);
+-        as_.Movdqa(t_sat, xd);
+-        as_.Pxor(t_sat, t_sum);
+-        // xmm_result (the addend 'b') is dead after t_ovf and t_sum are
+-        // computed; reuse its slot for the INT32_MAX broadcast.
+-        if (!is_sub) {
+-          as_.Pcmpeqd(xmm_result, xmm_result);
+-          as_.Pxor(t_ovf, xmm_result);   // ~(a^b)
+-          as_.Pand(t_ovf, t_sat);        // ~(a^b) & (a^sum)
+-          as_.Psrld(xmm_result, int8_t{1});  // INT32_MAX broadcast
+-        } else {
+-          as_.Pand(t_ovf, t_sat);        // (a^b) & (a^diff)
+-          as_.Pcmpeqd(xmm_result, xmm_result);
+-          as_.Psrld(xmm_result, int8_t{1});  // INT32_MAX broadcast
+-        }
+-        as_.Psrad(t_ovf, int8_t{31});    // overflow mask (all-1s or 0)
+-        as_.Psrad(xd, int8_t{31});       // xd = (a<0) ? -1 : 0
+-        as_.Pxor(xd, xmm_result);        // xd = sat = (a<0) ? INT_MIN : INT_MAX
+-        as_.Pxor(xd, t_sum);             // xd = sat ^ sum
+-        as_.Pand(xd, t_ovf);             // ... & ovf
+-        as_.Pxor(xd, t_sum);             // = sum ^ ((sum^sat) & ovf)
+-        xmm_result = xd;
+-      }
+-
+       if (!args.q) {
+         as_.Pslldq(xmm_result, int8_t{8});
+         as_.Psrldq(xmm_result, int8_t{8});
+@@ -1318,111 +1169,9 @@
+   // (scalar destination semantics).
+   void AdvSimdScalarXIndexedElement(const Decoder::AdvSimdScalarXIdxArgs& args) {
+     using Op = Decoder::AdvSimdScalarXIdxOpcode;
+-    // SQRDMLAH/SQRDMLSH scalar by-element (Armv8.1-RDM).
+-    // Same single-lane saturation recipe as the scalar three-same form,
+-    // but reads Vm.lane[index] instead of Vm.lane[0].
+-    if (args.opcode == Op::kSqrdmlahScalarIdx ||
+-        args.opcode == Op::kSqrdmlshScalarIdx) {
+-      if (args.size != 0b01 && args.size != 0b10) {
+-        success_ = false; return;
+-      }
+-      const bool is_sub = (args.opcode == Op::kSqrdmlshScalarIdx);
+-      int32_t vn_off = VRegOffset(args.rn);
+-      int32_t vm_off = VRegOffset(args.rm);
+-      int32_t vd_off = VRegOffset(args.rd);
+-      if (args.size == 0b01) {
+-        if (!host_platform::kHasSSSE3) { success_ = false; return; }
+-        SimdRegister xn = AllocTempSimdReg();
+-        SimdRegister xm = AllocTempSimdReg();
+-        SimdRegister xd = AllocTempSimdReg();
+-        SimdRegister xn_corner = AllocTempSimdReg();
+-        SimdRegister xm_corner = AllocTempSimdReg();
+-        SimdRegister x_min = AllocTempSimdReg();
+-        if (!success()) { return; }
+-        const int32_t vm_lane_off = vm_off + static_cast<int32_t>(args.index) * 2;
+-        as_.Pxor(xn, xn);
+-        as_.Pinsrw(xn, {.base = Assembler::rbp, .disp = vn_off}, int8_t{0});
+-        as_.Pxor(xm, xm);
+-        as_.Pinsrw(xm, {.base = Assembler::rbp, .disp = vm_lane_off}, int8_t{0});
+-        as_.Pxor(xd, xd);
+-        as_.Pinsrw(xd, {.base = Assembler::rbp, .disp = vd_off}, int8_t{0});
+-        as_.Pcmpeqw(x_min, x_min);
+-        as_.Psllw(x_min, int8_t{15});
+-        as_.Movdqa(xn_corner, xn);
+-        as_.Movdqa(xm_corner, xm);
+-        as_.Pmulhrsw(xn, xm);
+-        as_.Pcmpeqw(xn_corner, x_min);
+-        as_.Pcmpeqw(xm_corner, x_min);
+-        as_.Pand(xn_corner, xm_corner);
+-        as_.Pxor(xn, xn_corner);
+-        if (is_sub) {
+-          as_.Psubsw(xd, xn);
+-        } else {
+-          as_.Paddsw(xd, xn);
+-        }
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xd);
+-        return;
+-      }
+-      // size == 0b10 (S form).
+-      if (!host_platform::kHasSSE4_1) { success_ = false; return; }
+-      SimdRegister xn = AllocTempSimdReg();
+-      SimdRegister xm = AllocTempSimdReg();
+-      SimdRegister xd = AllocTempSimdReg();
+-      SimdRegister x_const = AllocTempSimdReg();
+-      SimdRegister corner = AllocTempSimdReg();
+-      SimdRegister xp = AllocTempSimdReg();
+-      if (!success()) { return; }
+-      const int32_t vm_lane_off = vm_off + static_cast<int32_t>(args.index) * 4;
+-      as_.Movd(xn, {.base = Assembler::rbp, .disp = vn_off});
+-      as_.Movd(xm, {.base = Assembler::rbp, .disp = vm_lane_off});
+-      as_.Movd(xd, {.base = Assembler::rbp, .disp = vd_off});
+-      as_.Pcmpeqd(x_const, x_const);
+-      as_.Pslld(x_const, int8_t{31});
+-      as_.Movdqa(corner, xn);
+-      as_.Pcmpeqd(corner, x_const);
+-      as_.Movdqa(xp, xm);
+-      as_.Pcmpeqd(xp, x_const);
+-      as_.Pand(corner, xp);
+-      as_.Movdqa(xp, xn);
+-      as_.Pmuldq(xp, xm);
+-      as_.Psllq(xp, int8_t{1});
+-      as_.Pcmpeqd(x_const, x_const);
+-      as_.Psllq(x_const, int8_t{63});
+-      as_.Psrlq(x_const, int8_t{32});
+-      as_.Paddq(xp, x_const);
+-      as_.Psrlq(xp, int8_t{32});
+-      as_.Pxor(xp, corner);
+-      SimdRegister t_sum = AllocTempSimdReg();
+-      SimdRegister t_ovf = AllocTempSimdReg();
+-      SimdRegister t_sat = AllocTempSimdReg();
+-      if (!success()) { return; }
+-      as_.Movdqa(t_sum, xd);
+-      if (is_sub) {
+-        as_.Psubd(t_sum, xp);
+-      } else {
+-        as_.Paddd(t_sum, xp);
+-      }
+-      as_.Movdqa(t_ovf, xd);
+-      as_.Pxor(t_ovf, xp);
+-      as_.Movdqa(t_sat, xd);
+-      as_.Pxor(t_sat, t_sum);
+-      if (!is_sub) {
+-        as_.Pcmpeqd(xp, xp);
+-        as_.Pxor(t_ovf, xp);
+-        as_.Pand(t_ovf, t_sat);
+-        as_.Psrld(xp, int8_t{1});
+-      } else {
+-        as_.Pand(t_ovf, t_sat);
+-        as_.Pcmpeqd(xp, xp);
+-        as_.Psrld(xp, int8_t{1});
+-      }
+-      as_.Psrad(t_ovf, int8_t{31});
+-      as_.Psrad(xd, int8_t{31});
+-      as_.Pxor(xd, xp);
+-      as_.Pxor(xd, t_sum);
+-      as_.Pand(xd, t_ovf);
+-      as_.Pxor(xd, t_sum);
+-      as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xd);
++    if (args.opcode == Op::kSqrdmlahScalarIdx || args.opcode == Op::kSqrdmlshScalarIdx) {
++      EmitSqrdml(args.rd, args.rn, args.rm, args.size, 1 << args.size,
++                 args.opcode == Op::kSqrdmlshScalarIdx, args.index);
+       return;
+     }
+     if (args.opcode != Op::kFmulx && args.opcode != Op::kFmul &&
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
+index ba7be19..6f5c495 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
+@@ -237,153 +237,11 @@
+         !is_uqrshl_scalar_d && !is_sqrshl_scalar_d) {
+       success_ = false; return;
+     }
+-    // SQRDMLAH/SQRDMLSH scalar three-same (Armv8.1-RDM).
+-    // Single-lane port of the AdvSimdThreeSame vector lowering:
+-    //   size=01 (H): SSSE3 PMULHRSW + (INT16_MIN)² corner fix, then PADDSW /
+-    //                PSUBSW for the stage-2 signed-saturating accumulate.
+-    //   size=10 (S): SSE4.1 PMULDQ to reconstruct the signed 32×32 → 64
+-    //                product in qword 0, PSLLQ 1 to double, PADDQ rounding
+-    //                constant 2^31, PSRLQ 32 to extract the upper 32 bits
+-    //                into dword 0 (PSRLQ also zero-fills dwords 1..3 because
+-    //                qword 1 = 0x80000000 → shifted out), then PCMPEQD-based
+-    //                corner XOR, then the wrap-add + overflow-bit-XOR-blend
+-    //                signed-saturating 32-bit accumulate.
+-    // Vd zero-extends above the lane: Vn/Vm/Vd are loaded with Movd / Pxor +
+-    // Pinsrw, so all upper lanes are 0 throughout; the recipe propagates
+-    // zeros into the upper lanes of the result; a full 128-bit Movdqu then
+-    // writes Vd with Vd[127:bits_local] = 0.
+     if (is_sqrdm_scalar) {
+-      if (args.size != 0b01 && args.size != 0b10) {
+-        success_ = false; return;
+-      }
+-      const bool is_sub = is_sqrdmlsh_scalar;
+-      int32_t vn_off = VRegOffset(args.rn);
+-      int32_t vm_off = VRegOffset(args.rm);
+-      int32_t vd_off = VRegOffset(args.rd);
+-      if (args.size == 0b01) {
+-        if (!host_platform::kHasSSSE3) { success_ = false; return; }
+-        SimdRegister xn = AllocTempSimdReg();
+-        SimdRegister xm = AllocTempSimdReg();
+-        SimdRegister xd = AllocTempSimdReg();
+-        SimdRegister xn_corner = AllocTempSimdReg();
+-        SimdRegister xm_corner = AllocTempSimdReg();
+-        SimdRegister x_min = AllocTempSimdReg();
+-        if (!success()) { return; }
+-        // Load Vn.h[0], Vm.h[0], Vd.h[0] with upper-lane zero.
+-        as_.Pxor(xn, xn);
+-        as_.Pinsrw(xn, {.base = Assembler::rbp, .disp = vn_off}, int8_t{0});
+-        as_.Pxor(xm, xm);
+-        as_.Pinsrw(xm, {.base = Assembler::rbp, .disp = vm_off}, int8_t{0});
+-        as_.Pxor(xd, xd);
+-        as_.Pinsrw(xd, {.base = Assembler::rbp, .disp = vd_off}, int8_t{0});
+-        // x_min = 0x8000 broadcast across 8 halfwords.  Upper lanes of xn/xm
+-        // are 0 ≠ 0x8000, so the corner mask collapses to 0 in lanes 1..7.
+-        as_.Pcmpeqw(x_min, x_min);
+-        as_.Psllw(x_min, int8_t{15});
+-        // Stage 1: SQRDMULH via PMULHRSW with corner fix at lane 0.
+-        as_.Movdqa(xn_corner, xn);
+-        as_.Movdqa(xm_corner, xm);
+-        as_.Pmulhrsw(xn, xm);
+-        as_.Pcmpeqw(xn_corner, x_min);
+-        as_.Pcmpeqw(xm_corner, x_min);
+-        as_.Pand(xn_corner, xm_corner);
+-        as_.Pxor(xn, xn_corner);
+-        // Stage 2: signed-saturating PADDSW / PSUBSW into Vd.h[0].
+-        if (is_sub) {
+-          as_.Psubsw(xd, xn);
+-        } else {
+-          as_.Paddsw(xd, xn);
+-        }
+-        // Lanes 1..7 of xd: 0 ± 0 = 0.  Lane 0 holds the saturated result.
+-        as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xd);
+-        return;
+-      }
+-      // size == 0b10 (S form).
+-      if (!host_platform::kHasSSE4_1) { success_ = false; return; }
+-      SimdRegister xn = AllocTempSimdReg();
+-      SimdRegister xm = AllocTempSimdReg();
+-      SimdRegister xd = AllocTempSimdReg();
+-      SimdRegister x_const = AllocTempSimdReg();
+-      SimdRegister corner = AllocTempSimdReg();
+-      SimdRegister xp = AllocTempSimdReg();
+-      if (!success()) { return; }
+-      // Load Vn.s[0], Vm.s[0], Vd.s[0] with upper-lane zero.
+-      as_.Movd(xn, {.base = Assembler::rbp, .disp = vn_off});
+-      as_.Movd(xm, {.base = Assembler::rbp, .disp = vm_off});
+-      as_.Movd(xd, {.base = Assembler::rbp, .disp = vd_off});
+-      // x_const = INT32_MIN broadcast across 4 dwords.
+-      as_.Pcmpeqd(x_const, x_const);
+-      as_.Pslld(x_const, int8_t{31});
+-      // Corner detection (lane 0 only — lanes 1..3 of xn/xm are 0 ≠
+-      // INT32_MIN, so corner mask collapses to 0 there).
+-      as_.Movdqa(corner, xn);
+-      as_.Pcmpeqd(corner, x_const);
+-      as_.Movdqa(xp, xm);
+-      as_.Pcmpeqd(xp, x_const);
+-      as_.Pand(corner, xp);
+-      // Stage 1: PMULDQ → qword 0 = sext(Vn.s[0]) * sext(Vm.s[0]); qword 1 = 0
+-      // (since src lanes 2/3 are 0).
+-      as_.Movdqa(xp, xn);
+-      as_.Pmuldq(xp, xm);
+-      // Double via PSLLQ 1.
+-      as_.Psllq(xp, int8_t{1});
+-      // Rounding constant 2^31 per qword.  Build in x_const.
+-      as_.Pcmpeqd(x_const, x_const);
+-      as_.Psllq(x_const, int8_t{63});
+-      as_.Psrlq(x_const, int8_t{32});
+-      as_.Paddq(xp, x_const);
+-      // Extract the upper 32 bits of qword 0 into dword 0 via PSRLQ 32.
+-      //   qword 0 after shift = (2*product + 0x80000000) >> 32 = high32
+-      //   qword 1 after shift = 0x80000000 >> 32 = 0
+-      // Resulting layout: dword[0] = high32, dword[1..3] = 0.
+-      as_.Psrlq(xp, int8_t{32});
+-      // Apply corner mask: INT32_MIN ^ 0xFFFFFFFF = INT32_MAX at lane 0;
+-      // lanes 1..3 of corner are 0 so no perturbation there.
+-      as_.Pxor(xp, corner);
+-      // Stage 2: 32-bit signed-saturating add/sub via wrap+XOR-blend recipe.
+-      SimdRegister t_sum = AllocTempSimdReg();
+-      SimdRegister t_ovf = AllocTempSimdReg();
+-      SimdRegister t_sat = AllocTempSimdReg();
+-      if (!success()) { return; }
+-      as_.Movdqa(t_sum, xd);
+-      if (is_sub) {
+-        as_.Psubd(t_sum, xp);
+-      } else {
+-        as_.Paddd(t_sum, xp);
+-      }
+-      as_.Movdqa(t_ovf, xd);
+-      as_.Pxor(t_ovf, xp);
+-      as_.Movdqa(t_sat, xd);
+-      as_.Pxor(t_sat, t_sum);
+-      if (!is_sub) {
+-        as_.Pcmpeqd(xp, xp);
+-        as_.Pxor(t_ovf, xp);
+-        as_.Pand(t_ovf, t_sat);
+-        as_.Psrld(xp, int8_t{1});
+-      } else {
+-        as_.Pand(t_ovf, t_sat);
+-        as_.Pcmpeqd(xp, xp);
+-        as_.Psrld(xp, int8_t{1});
+-      }
+-      as_.Psrad(t_ovf, int8_t{31});
+-      as_.Psrad(xd, int8_t{31});
+-      as_.Pxor(xd, xp);
+-      as_.Pxor(xd, t_sum);
+-      as_.Pand(xd, t_ovf);
+-      as_.Pxor(xd, t_sum);
+-      // Lane-0 = saturated result.  Lanes 1..3 stay zero because xd started
+-      // zero in those lanes and the recipe propagates 0 through PSRAD /
+-      // PAND / PXOR with t_sum=0 and t_ovf=0.
+-      as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xd);
++      EmitSqrdml(args.rd, args.rn, args.rm, args.size, 1 << args.size, is_sqrdmlsh_scalar);
+       return;
+     }
+     // SQDMULH / SQRDMULH scalar (H/S only).
+-    //
+-    // Single-lane port of stage 1 of the SQRDMLAH/SQRDMLSH scalar recipe
+-    // above (same MOVQ/MOVD load shape, same corner-fix XOR), minus the
+-    // stage-2 saturating accumulate.  SQDMULH skips the rounding constant;
+-    // SQRDMULH includes it.
+-    //
+     // size=01 (H): two paths.
+     //   SQRDMULH .H: SSSE3 PMULHRSW + (INT16_MIN)^2 corner fix at lane 0.
+     //                Lanes 1..7 of operands are 0 by construction (Pinsrw
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index 3db93bd..1237005 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -2601,12 +2601,12 @@
+       //   SQRDMULH: PMULHRSW (SSSE3) computes ((a * b * 2 + 0x8000) >> 16),
+       //     exactly matching SQRDMULH except for the (INT16_MIN)^2 lane.
+       //     1 PMUL + corner fixup.
+-      //   Corner fixup at .8H (same as kSqrdmlahVec):
++      //   Corner fixup at .8H:
+       //     x_min = 0x8000 broadcast across 8 halfwords.
+       //     corner = (Vn == x_min) PCMPEQW AND (Vm == x_min) PCMPEQW.
+       //     result ^= corner   (0x8000 ^ 0xFFFF = 0x7FFF = INT16_MAX).
+       //
+-      // size=10 (.2S/.4S): reuse the kSqrdmlahVec stage-1 recipe.  Two PMULDQs
++      // size=10 (.2S/.4S): two PMULDQs
+       //   (SSE4.1) reconstruct the 4 signed 32×32 → 64 products.  PSLLQ 1
+       //   doubles each.  For SQRDMULH, PADDQ the rounding constant
+       //   0x80000000 per qword.  PSHUFD 0xDD picks the high dword of each
+@@ -2835,180 +2835,11 @@
+         StoreVReg(args.rd, xacc);
+         return;
+       }
+-      // Armv8.1-RDM SQRDMLAH / SQRDMLSH three-same vector.
+-      //
+-      // Decoder restricts size to {01, 10}.  size=01 (.4h/.8h) uses PMULHRSW
+-      // (SSSE3) for stage-1 SQRDMULH with corner fixup at (INT16_MIN,
+-      // INT16_MIN) lanes, then PADDSW/PSUBSW for stage-2 signed-saturating
+-      // accumulate.  size=10 (.2s/.4s) reconstructs 4 signed 32×32 → 64
+-      // products via two PMULDQs (SSE4.1), doubles via PSLLQ 1, adds the
+-      // rounding constant 2^31 per qword, extracts the upper 32 bits via
+-      // PSHUFD 0xDD + PUNPCKLDQ, applies the (INT32_MIN, INT32_MIN) corner
+-      // fixup via PCMPEQD + XOR, then signed-saturating accumulates via the
+-      // wrap-add + overflow-bit-XOR-blend recipe.
+-      //
+-      // Same recipe as the by-element form at size=01 and size=10 in
+-      // AdvSimdVecXIndexedElement, with two adjustments for three-same:
+-      //   * No Vm broadcast: Vm comes from memory as-is.
+-      //   * size=10 needs PSRLQ 32 on BOTH xn AND xm for the "high pass"
+-      //     (the by-element form's xm has all 4 dwords identical from the
+-      //     broadcast, so it can be reused without the extra shift).
+       case Decoder::AdvSimdThreeSameOpcode::kSqrdmlahVec:
+-      case Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec: {
+-        const bool is_sub =
+-            (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec);
+-        if (args.size == 0b01) {
+-          if (!host_platform::kHasSSSE3) { success_ = false; return; }
+-
+-          SimdRegister xn = AllocTempSimdReg();
+-          SimdRegister xm = AllocTempSimdReg();
+-          SimdRegister xn_corner = AllocTempSimdReg();
+-          SimdRegister xm_corner = AllocTempSimdReg();
+-          SimdRegister x_min = AllocTempSimdReg();
+-          if (!success()) { return; }
+-          LoadVReg(xn, args.rn);
+-          LoadVReg(xm, args.rm);
+-
+-          // x_min = 0x8000 broadcast across 8 halfwords.
+-          as_.Pcmpeqw(x_min, x_min);
+-          as_.Psllw(x_min, int8_t{15});
+-
+-          // Stage 1: SQRDMULH via PMULHRSW + corner fixup.
+-          as_.Movdqa(xn_corner, xn);
+-          as_.Movdqa(xm_corner, xm);
+-          as_.Pmulhrsw(xn, xm);              // SQRDMULH except (INT16_MIN)^2 corner.
+-          as_.Pcmpeqw(xn_corner, x_min);     // Vn lanes == 0x8000.
+-          as_.Pcmpeqw(xm_corner, x_min);     // Vm lanes == 0x8000.
+-          as_.Pand(xn_corner, xm_corner);    // Combined corner mask.
+-          as_.Pxor(xn, xn_corner);           // 0x8000 ^ 0xFFFF = 0x7FFF on corner.
+-
+-          // Stage 2: PADDSW / PSUBSW into Vd (signed-saturating).
+-          SimdRegister xd = AllocTempSimdReg();
+-          if (!success()) { return; }
+-          LoadVReg(xd, args.rd);
+-          if (is_sub) {
+-            as_.Psubsw(xd, xn);
+-          } else {
+-            as_.Paddsw(xd, xn);
+-          }
+-
+-          if (!args.q) MaskLow64(xd);
+-          StoreVReg(args.rd, xd);
+-          return;
+-        }
+-        if (args.size == 0b10) {
+-          if (!host_platform::kHasSSE4_1) { success_ = false; return; }
+-
+-          SimdRegister xn = AllocTempSimdReg();
+-          SimdRegister xm = AllocTempSimdReg();
+-          SimdRegister x_const = AllocTempSimdReg();
+-          SimdRegister corner = AllocTempSimdReg();
+-          SimdRegister xp_lo = AllocTempSimdReg();
+-          SimdRegister xp_hi = AllocTempSimdReg();
+-          SimdRegister xm_hi = AllocTempSimdReg();
+-          if (!success()) { return; }
+-          LoadVReg(xn, args.rn);
+-          LoadVReg(xm, args.rm);
+-
+-          // x_const = INT32_MIN broadcast across 4 dwords.
+-          as_.Pcmpeqd(x_const, x_const);
+-          as_.Pslld(x_const, int8_t{31});
+-
+-          // Corner detection: lanes where Vn.s[i] == INT32_MIN AND
+-          // Vm.s[i] == INT32_MIN.  PCMPEQD destroys dst, so preserve xn and
+-          // xm in scratch slots first.
+-          as_.Movdqa(corner, xn);
+-          as_.Pcmpeqd(corner, x_const);
+-          as_.Movdqa(xp_lo, xm);
+-          as_.Pcmpeqd(xp_lo, x_const);
+-          as_.Pand(corner, xp_lo);
+-          // xp_lo is dead and about to be repurposed.
+-
+-          // Stage 1: two PMULDQs reconstruct the 4 signed 32×32 → 64 products.
+-          //   xp_lo qword 0 = sext_i64(Vn.s[0]) * sext_i64(Vm.s[0])
+-          //   xp_lo qword 1 = sext_i64(Vn.s[2]) * sext_i64(Vm.s[2])
+-          //   xp_hi qword 0 = sext_i64(Vn.s[1]) * sext_i64(Vm.s[1])
+-          //   xp_hi qword 1 = sext_i64(Vn.s[3]) * sext_i64(Vm.s[3])
+-          // Unlike the by-element form (Vm broadcast → all 4 dwords identical),
+-          // the three-same Vm has distinct dwords per lane, so the "high pass"
+-          // needs PSRLQ 32 on BOTH xn AND xm.
+-          as_.Movdqa(xp_lo, xn);
+-          as_.Pmuldq(xp_lo, xm);
+-          as_.Movdqa(xp_hi, xn);
+-          as_.Psrlq(xp_hi, int8_t{32});
+-          as_.Movdqa(xm_hi, xm);
+-          as_.Psrlq(xm_hi, int8_t{32});
+-          as_.Pmuldq(xp_hi, xm_hi);
+-          // xn, xm, xm_hi are dead from here; x_const is dead (reused next).
+-
+-          // Double each 64-bit signed product via PSLLQ 1.
+-          as_.Psllq(xp_lo, int8_t{1});
+-          as_.Psllq(xp_hi, int8_t{1});
+-
+-          // Rounding constant 2^31 = 0x80000000 per qword.
+-          as_.Pcmpeqd(x_const, x_const);
+-          as_.Psllq(x_const, int8_t{63});
+-          as_.Psrlq(x_const, int8_t{32});
+-          as_.Paddq(xp_lo, x_const);
+-          as_.Paddq(xp_hi, x_const);
+-
+-          // Extract the upper 32 bits of each 64-bit lane.
+-          as_.Pshufd(xp_lo, xp_lo, static_cast<int8_t>(0xDD));
+-          as_.Pshufd(xp_hi, xp_hi, static_cast<int8_t>(0xDD));
+-          as_.Punpckldq(xp_lo, xp_hi);
+-
+-          // Apply corner mask: INT32_MIN ^ 0xFFFFFFFF = INT32_MAX.
+-          as_.Pxor(xp_lo, corner);
+-
+-          SimdRegister xmm_result = xp_lo;
+-
+-          // Stage 2: 32-bit signed-saturating add/sub of Vd and the stage-1
+-          // product, via the wrap-add + overflow-bit-XOR-blend recipe.
+-          //   sum  = a ± b              (PADDD/PSUBD wraps mod 2^32)
+-          //   ovf  = ~(a^b) & (a^sum)   for ADD
+-          //        |  (a^b) & (a^diff)  for SUB
+-          //   sat  = (a < 0) ? INT32_MIN : INT32_MAX
+-          //   res  = sum ^ ((sum ^ sat) & ovf_mask)
+-          SimdRegister xd = AllocTempSimdReg();
+-          SimdRegister t_sum = AllocTempSimdReg();
+-          SimdRegister t_ovf = AllocTempSimdReg();
+-          SimdRegister t_sat = AllocTempSimdReg();
+-          if (!success()) { return; }
+-          LoadVReg(xd, args.rd);
+-          as_.Movdqa(t_sum, xd);
+-          if (is_sub) {
+-            as_.Psubd(t_sum, xmm_result);
+-          } else {
+-            as_.Paddd(t_sum, xmm_result);
+-          }
+-          as_.Movdqa(t_ovf, xd);
+-          as_.Pxor(t_ovf, xmm_result);
+-          as_.Movdqa(t_sat, xd);
+-          as_.Pxor(t_sat, t_sum);
+-          if (!is_sub) {
+-            as_.Pcmpeqd(xmm_result, xmm_result);
+-            as_.Pxor(t_ovf, xmm_result);       // ~(a^b)
+-            as_.Pand(t_ovf, t_sat);            // ~(a^b) & (a^sum)
+-            as_.Psrld(xmm_result, int8_t{1});  // INT32_MAX broadcast
+-          } else {
+-            as_.Pand(t_ovf, t_sat);            // (a^b) & (a^diff)
+-            as_.Pcmpeqd(xmm_result, xmm_result);
+-            as_.Psrld(xmm_result, int8_t{1});  // INT32_MAX broadcast
+-          }
+-          as_.Psrad(t_ovf, int8_t{31});        // overflow mask (all-1s or 0)
+-          as_.Psrad(xd, int8_t{31});           // xd = (a<0) ? -1 : 0
+-          as_.Pxor(xd, xmm_result);            // xd = sat = INT_MIN or INT_MAX
+-          as_.Pxor(xd, t_sum);                 // xd = sat ^ sum
+-          as_.Pand(xd, t_ovf);                 // ... & ovf
+-          as_.Pxor(xd, t_sum);                 // = sum ^ ((sum^sat) & ovf)
+-
+-          if (!args.q) MaskLow64(xd);
+-          StoreVReg(args.rd, xd);
+-          return;
+-        }
+-        // size=00 / size=11 are reserved by the decoder; bail safely.
+-        success_ = false; return;
+-      }
++      case Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec:
++        EmitSqrdml(args.rd, args.rn, args.rm, args.size, args.q ? 16 : 8,
++                   args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec);
++        return;
+       // SSHL / USHL use the signed low byte of each Vm lane. Left shifts
+       // by the lane width or more give zero. Oversized right shifts give
+       // zero for USHL and the sign bit broadcast for SSHL.

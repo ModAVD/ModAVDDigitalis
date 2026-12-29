@@ -1,0 +1,72 @@
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index 610ed84..501617f 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -182,22 +182,29 @@ TEST(TranslationCacheTest, AddAndLockForWrapping) {
+ 
+ HostCodeAddr kHostCodeStub = AsHostCodeAddr(AsHostCode(0xdead'beef));
+ 
++// As in ExecuteGuest, resolve a shared slot by exact PC. A neighbour can
++// move entry->host_code under the shard lock even while this entry is busy.
++HostCodeAddr ReadHostCodeForPc(const TranslationCache* tc, GuestAddr pc) {
++  auto code = tc->PeekHostCode(pc);
++  return code == kEntryExitGeneratedCode ? tc->GetHostCodeFromSharedSlot(pc) : code;
++}
++
+ void TestWrappingWorker(TranslationCache* tc, GuestAddr pc) {
+   while (true) {
+     GuestCodeEntry* entry = tc->AddAndLockForWrapping(pc);
+     if (entry) {
+-      EXPECT_EQ(entry->host_code->load(), kEntryWrapping);
++      EXPECT_EQ(ReadHostCodeForPc(tc, pc), kEntryWrapping);
+       EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kUnderProcessing);
+       // Give other threads some time to run the loop. Typical test
+       // time is 1 ms, make sleep order of magnitude longer - 10ms.
+       std::this_thread::sleep_for(10ms);
+       tc->SetWrappedAndUnlock(pc, entry, kWrappedHostFunc, {kHostCodeStub, 0});
+-      EXPECT_EQ(entry->host_code->load(), kHostCodeStub);
++      EXPECT_EQ(ReadHostCodeForPc(tc, pc), kHostCodeStub);
+       EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kHostWrapped);
+       return;
+     }
+ 
+-    auto host_code = tc->GetHostCodePtr(pc)->load();
++    auto host_code = ReadHostCodeForPc(tc, pc);
+ 
+     // Warning: the order of comparisons here is
+     // important since code can change in between.
+@@ -216,18 +223,18 @@ void TestTranslationWorker(TranslationCache* tc, GuestAddr pc) {
+   while (true) {
+     GuestCodeEntry* entry = tc->AddAndLockForTranslation(pc, 0);
+     if (entry) {
+-      EXPECT_EQ(entry->host_code->load(), kEntryTranslating);
++      EXPECT_EQ(ReadHostCodeForPc(tc, pc), kEntryTranslating);
+       EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kUnderProcessing);
+       // Give other threads some time to run the loop. Typical test
+       // time is 1 ms, make sleep order of magnitude longer - 10ms.
+       std::this_thread::sleep_for(10ms);
+       tc->SetTranslatedAndUnlock(
+           pc, entry, 1, GuestCodeEntry::Kind::kSpecialHandler, {kHostCodeStub, 0});
+-      EXPECT_EQ(entry->host_code->load(), kHostCodeStub);
++      EXPECT_EQ(ReadHostCodeForPc(tc, pc), kHostCodeStub);
+       return;
+     }
+ 
+-    auto host_code = tc->GetHostCodePtr(pc)->load();
++    auto host_code = ReadHostCodeForPc(tc, pc);
+     if (host_code == kEntryTranslating) {
+       continue;
+     }
+@@ -957,8 +964,11 @@ TEST(TranslationCacheTest, UnalignedWrappedFunctionsKeepTheirOwnCode) {
+   // The first function is still being wrapped when the second one appears.
+   GuestCodeEntry* entry = tc.AddAndLockForWrapping(kGuestPC);
+   ASSERT_TRUE(entry);
+-  ASSERT_EQ(tc.GetHostCodePtr(kGuestPC)->load(), kEntryWrapping);
++  const auto* slot = tc.GetHostCodePtr(kGuestPC);
++  ASSERT_EQ(slot->load(), kEntryWrapping);
+   ASSERT_TRUE(Wrap(&tc, kGuestPC + 1, kCode1));
++  EXPECT_EQ(slot->load(), kEntryExitGeneratedCode);
++  EXPECT_EQ(ReadHostCodeForPc(&tc, kGuestPC), kEntryWrapping);
+   EXPECT_EQ(tc.GetHostCodeFromSharedSlot(kGuestPC), kEntryWrapping);
+   tc.SetWrappedAndUnlock(kGuestPC, entry, kWrappedHostFunc, {kCode0, 0});
+   ASSERT_TRUE(Wrap(&tc, kGuestPC + 3, kCode3));

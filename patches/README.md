@@ -22,8 +22,8 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0068-isb-refetch`](0068-isb-refetch.patch) | 两层翻译器都在 `ISB` 处结束当前翻译，重新查找下一条指令，避免继续执行其他线程已替换的旧代码。 | Both translators end the region at `ISB` and look up the next instruction again, so they see code replaced by another thread. |
 | [`0069-guest-fork-locks`](0069-guest-fork-locks.patch) | 派生子进程时保护回调包装表。不共享内存的 `CLONE_VFORK` 也保护各张表，并让父进程的其他线程继续运行。共享内存的独立进程可能比创建者活得更久，两边改用同步优化。 | Protects the callback cache across fork. A `CLONE_VFORK` that copies memory also protects the other tables while allowing other parent threads to continue. When a process shares memory and can outlive its creator, both use synchronous optimization. |
 | [`0071-libc-fork-locks`](0071-libc-fork-locks.patch) | 应用通过 libc 的 `fork()` 派生子进程时，也按相同顺序锁住转译层的各张表，子进程会清掉其他线程未完成的翻译。 | Host `fork()`, including calls from the guest libc proxy, locks the runtime tables in the same order as `clone`. The child discards unfinished translations from other threads. |
-| [`0121-signal-frames`](0121-signal-frames.patch) | ARM64 应用给自己发信号时，处理函数能读到系统调用的返回值和下一条指令地址。保留被中断时的信号掩码，允许 sigaltstack 共用输入输出缓冲区。 | Deliver self-signals after the ARM64 syscall returns. Save the interrupted mask and handle aliased sigaltstack buffers. |
-| [`0122-arm64-trap-info`](0122-arm64-trap-info.patch) | ARM64 断点和非法指令报告各自的信号、原因和指令地址。应用主动发出的信号保留发送方信息。 | Report the signal, code and faulting PC for ARM64 breakpoints and illegal instructions. Keep sender information on signals sent by the app. |
+| [`0130-signal-frames`](0130-signal-frames.patch) | ARM64 应用给自己发信号时，处理函数能读到系统调用的返回值和下一条指令地址。保留被中断时的信号掩码，允许 sigaltstack 共用输入输出缓冲区。 | Deliver self-signals after the ARM64 syscall returns. Save the interrupted mask and handle aliased sigaltstack buffers. |
+| [`0131-arm64-trap-info`](0131-arm64-trap-info.patch) | ARM64 断点和非法指令报告各自的信号、原因和指令地址。应用主动发出的信号保留发送方信息。 | Report the signal, code and faulting PC for ARM64 breakpoints and illegal instructions. Keep sender information on signals sent by the app. |
 
 ## 浮点 / Floating point
 
@@ -42,6 +42,10 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0104-fccmp-fallback`](0104-fccmp-fallback.patch) | 优化层仅在连续的 FCCMP 或 FCCMPE 中按已知 NZCV 选择后续路径。单次比较后接条件跳转仍共用原有判断。 | Heavy uses known NZCV values in chains of FCCMP or FCCMPE. A single compare followed by B.cond keeps its shared test. |
 | [`0116-active-faddp-pairs`](0116-active-faddp-pairs.patch) | ARM64 浮点成对相加时只计算有效输入，避免未用元素改变异常标志。 | Add only the active ARM64 FADDP pairs so unused lanes do not raise floating-point exceptions. |
 | [`0117-repeat-input-faddp`](0117-repeat-input-faddp.patch) | 加快 ARM64 四个单精度浮点数的成对求和，输入向量相同时只读取一次。 | Speed up ARM64 pairwise sums of four floats by reading a repeated vector operand once. |
+| [`0126-half-fmov`](0126-half-fmov.patch) | 修正半精度寄存器与通用寄存器之间的 FMOV，只传递低 16 位并清零目标其余位。 | Move only the low 16 bits between half-precision and general registers with FMOV and clear the remaining destination bits. |
+| [`0128-frsqrts-overflow`](0128-frsqrts-overflow.patch) | 单、双精度 FRSQRTS 在折半后舍入，避免中间溢出，并修正特殊输入的结果和异常标志。 | Round single- and double-precision FRSQRTS after halving to avoid intermediate overflow and handle special values and flags. |
+| [`0129-fp-estimates`](0129-fp-estimates.patch) | 修正半精度、单精度和双精度 FRECPE、FRSQRTE 的估算值及异常标志。 | Correct reciprocal and reciprocal square root estimates and exception flags for half, single and double precision. |
+| [`0121-lite-ucvtf`](0121-lite-ucvtf.patch) | 轻量翻译器执行 `UCVTF .2S/.4S` 时只舍入一次，`SCVTF/UCVTF .2S` 的高两路不再影响浮点异常标志。 | Round unsigned 32-bit vector conversions to float once in the lite translator. Ignore inactive lanes in two-lane signed and unsigned conversions. |
 
 ## 整数、向量和加密指令 / Integer, vector and crypto instructions
 
@@ -73,6 +77,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0113-signed-halfword-lane-products`](0113-signed-halfword-lane-products.patch) | 用成对乘加加快 ARM64 有符号半字按元素扩宽乘法、乘加和乘减。 | Use paired products for signed ARM64 widening halfword multiplies by element, including adds and subtracts. |
 | [`0114-clear-vector-lanes`](0114-clear-vector-lanes.patch) | 向 ARM64 向量中的 32 位或 64 位元素写零时，直接清空该元素。 | Clear a 32-bit or 64-bit ARM64 vector lane directly on inserts from the zero register. |
 | [`0115-vex-byte-windows`](0115-vex-byte-windows.patch) | 在支持 AVX 的宿主上复用 ARM64 向量提取指令的两个输入。 | Keep both inputs of 128-bit ARM64 EXT instructions available on AVX hosts. |
+| [`0127-round-saturating-multiply`](0127-round-saturating-multiply.patch) | SQRDMLAH 和 SQRDMLSH 先累加或减去完整乘积，再舍入、饱和，并按最终结果设置 QC。 | For SQRDMLAH and SQRDMLSH, add or subtract the full product before rounding and saturating. Set QC only on final saturation. |
 
 ## 内存访问和屏障 / Memory access and barriers
 
@@ -92,6 +97,8 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0105-atomic-store-aliases`](0105-atomic-store-aliases.patch) | ARM64 原子加、清位、异或和置位在丢弃旧值时用一条带锁的内存操作，保留内存顺序和故障恢复。 | Use one locked memory operation for ARM64 STADD, STCLR, STEOR and STSET, preserving ordering and fault recovery. |
 | [`0118-integer-loop-leaf-operations`](0118-integer-loop-leaf-operations.patch) | 加快 ARM64 热点循环内使用整数常量、乘加和乘减的短函数。 | Inline short ARM64 loop callees that use integer constants, multiply-add and multiply-subtract. |
 | [`0119-guarded-indirect-loop-leaves`](0119-guarded-indirect-loop-leaves.patch) | ARM64 热点循环反复间接调用同一短整数函数时校验目标并内联，目标变化时继续正常分派。 | Check a stable ARM64 indirect call at loop entry and recheck each iteration if the target can change. |
+| [`0122-clear-exclusive`](0122-clear-exclusive.patch) | `CLREX` 清除当前线程的独占标记，重新独占读取前的独占写入会失败。 | Clear the thread's exclusive monitor on `CLREX` so an exclusive store fails until the next exclusive load. |
+| [`0123-rcpc-offset`](0123-rcpc-offset.patch) | 整数 `LDAPUR*` 和 `STLUR*` 按有符号字节偏移读写，带符号加载按目标寄存器宽度扩展。 | Use signed byte offsets for integer `LDAPUR*` and `STLUR*` and sign-extend signed loads to the destination width. |
 
 ## 启动、翻译和优化 / Startup, translation and optimization
 
@@ -136,6 +143,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0086-inline-integer-loop-leaves`](0086-inline-integer-loop-leaves.patch) | 将热点循环调用的邻近短整数函数一起编译，保留链接寄存器和循环信号检查。 | Inline nearby short integer leaf functions in hot loops, retaining the link register and backedge signal checks. |
 | [`0107-reuse-translation-tracking`](0107-reuse-translation-tracking.patch) | 每个分区直接记录第一段翻译中的代码，其他并发任务仍用有序表。 | Each shard tracks its first in-flight translation inline and uses the ordered map for concurrent work. |
 | [`0120-cancel-only-overlapping`](0120-cancel-only-overlapping.patch) | 应用不停修改某一页内存时，只作废真正用到被改代码的翻译，紧挨着的热代码不再反复重译、耗光代码区。代码区耗光后包装函数时写明原因再退出，不再跳到空地址。 | When an app keeps changing a page of memory, only translations that use the changed code are dropped, so hot code next to it is no longer translated over and over until code memory runs out. If it does run out, wrapping a function ends the process with a clear message instead of jumping to address 0. |
+| [`0125-shared-slot-tests`](0125-shared-slot-tests.patch) | 多线程测试按完整地址读取转译状态，避免把相邻地址共用的入口误判为包装或转译失败。 | Resolve the exact guest address in concurrent cache tests when adjacent functions share a dispatch slot. |
 | [`0108-lite-register-promotion`](0108-lite-register-promotion.patch) | 轻量翻译器在替换已有的寄存器映射时省去容量检查，指令结束时统一回收临时寄存器。 | The lite translator skips the capacity check when replacing an existing register mapping and reclaims temporaries at the end of each instruction. |
 | [`0109-lite-mapped-read`](0109-lite-mapped-read.patch) | 轻量翻译器读取已有映射的通用寄存器时直接返回。只有缺少映射时才生成加载代码。 | Return mapped general registers immediately in the lite translator and emit loads only on a miss. |
 | [`0110-lite-constant-prefix`](0110-lite-constant-prefix.patch) | 轻量翻译器只对立即数数据处理类指令尝试常量折叠，其他指令直接解码。 | Only try constant folding on data-processing immediate prefixes in the lite translator. |
@@ -159,8 +167,9 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0083-vulkan-typed-direct-calls`](0083-vulkan-typed-direct-calls.patch) | 签名已验证的 Vulkan 空返回值调用不再要求共享包装函数，允许直接传入只读描述符集句柄数组。 | Allow typed Vulkan void calls without a shared wrapper and pass read-only descriptor set handle arrays to eligible result calls. |
 | [`0084-vulkan-short-command-dispatch`](0084-vulkan-short-command-dispatch.patch) | 已验证签名的短 Vulkan 命令通过设备或实例函数指针调用时也可直接转发。 | Forward short Vulkan commands with verified signatures directly through device and instance procedure addresses. |
 | [`0106-file-metadata`](0106-file-metadata.patch) | ARM64 应用查询文件状态或打开文件时，只在当次调用中复用路径信息。 | Reuse path metadata within a single ARM64 file status or open call. |
-| [`0123-pipe-and-ofd-locks`](0123-pipe-and-ofd-locks.patch) | 转换 ARM64 的 pipe2 标志，支持查询、设置和等待打开文件描述锁（OFD 锁）。 | Translate ARM64 pipe2 flags and support querying, setting and waiting for open file description locks. |
-| [`0124-guest-syscall-buffers`](0124-guest-syscall-buffers.patch) | ARM64 应用向 openat、fstat、newfstatat 和 epoll_ctl 传入无效缓冲区时，返回系统调用错误。 | Return syscall errors for invalid ARM64 buffers passed to openat, fstat, newfstatat and epoll_ctl. |
+| [`0132-pipe-and-ofd-locks`](0132-pipe-and-ofd-locks.patch) | 转换 ARM64 的 pipe2 标志，支持查询、设置和等待打开文件描述锁（OFD 锁）。 | Translate ARM64 pipe2 flags and support querying, setting and waiting for open file description locks. |
+| [`0133-guest-syscall-buffers`](0133-guest-syscall-buffers.patch) | ARM64 应用向 openat、fstat、newfstatat 和 epoll_ctl 传入无效缓冲区时，返回系统调用错误。 | Return syscall errors for invalid ARM64 buffers passed to openat, fstat, newfstatat and epoll_ctl. |
+| [`0124-epoll-ready-events`](0124-epoll-ready-events.patch) | ARM64 的 `epoll_pwait` 只转换实际返回的事件，保留缓冲区其余内容。 | Convert only the events returned by ARM64 `epoll_pwait`, leaving the rest of the buffer intact. |
 
 ## Vulkan 代理 / Vulkan proxy (`native_bridge_support/`)
 

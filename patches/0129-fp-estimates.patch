@@ -1,0 +1,156 @@
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 9767c46..4423dbf 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -7518,25 +7518,7 @@ class Interpreter {
+       case Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV: {
+         bool is_rsqrt =
+             (args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV);
+-        // FP16 form (FRECPE/FRSQRTE v.4h, v.4h).
+-        if (args.is_fp16) {
+-          uint8_t fp_count = args.q ? 8 : 4;
+-          for (uint8_t i = 0; i < fp_count; i++) {
+-            uint16_t h;
+-            memcpy(&h, reinterpret_cast<const uint8_t*>(&src) + i * 2, 2);
+-            float f = FpHalfToSingle(h);
+-            float r;
+-            if (is_rsqrt) {
+-              r = (f <= 0.0f || f != f) ? __builtin_nanf("") : 1.0f / __builtin_sqrtf(f);
+-            } else {
+-              r = (f == 0.0f) ? __builtin_inff() * (1.0f / f) : 1.0f / f;
+-            }
+-            uint16_t rh = FpSingleToHalf(r);
+-            memcpy(reinterpret_cast<uint8_t*>(&result) + i * 2, &rh, 2);
+-          }
+-          break;
+-        }
+-        uint8_t fp_esize = (args.size & 1) ? 8 : 4;
++        const uint8_t fp_esize = args.is_fp16 ? 2 : ((args.size & 1) ? 8 : 4);
+         uint8_t fp_count = vec_len / fp_esize;
+         for (uint8_t i = 0; i < fp_count; i++) {
+           uint64_t x = 0;
+@@ -9316,32 +9298,33 @@ class Interpreter {
+   static uint64_t FpProcessNaN32(uint32_t x) { return x | 0x00400000u; }
+   static uint64_t FpProcessNaN64(uint64_t x) { return x | (uint64_t{1} << 51); }
+ 
+-  // Arm ARM FPRecipEstimate / FPRSqrtEstimate for N = 32 or 64 bits (8-bit estimates;
+-  // round-to-nearest overflow; no FPCR.FZ flushing). Raises IOC/DZC/OFC like the pseudocode;
+-  // a NaN operand goes through FPProcessNaN (IOC for a signalling NaN, FPCR.DN).
++  // FPRecipEstimate / FPRSqrtEstimate use the same 8-bit estimates at all three widths.
++  // Align fractions at bit 52 so the table index and subnormal shifts are width-independent.
+   uint64_t FpEstimate(uint64_t op, unsigned n, bool rsqrt) {
+     constexpr uint64_t kFrac52 = (uint64_t{1} << 52) - 1;
+-    const unsigned fb = n == 32 ? 23 : 52;
+-    const int64_t emax = n == 32 ? 0xff : 0x7ff;
++    const unsigned fb = n == 16 ? 10 : (n == 32 ? 23 : 52);
++    const int64_t bias = n == 16 ? 15 : (n == 32 ? 127 : 1023);
++    const int64_t emax = 2 * bias + 1;
+     const uint64_t sign = op & (uint64_t{1} << (n - 1));
+     const uint64_t inf = uint64_t(emax) << fb;
++    const uint64_t quiet = uint64_t{1} << (fb - 1);
+     uint64_t frac = (op & ((uint64_t{1} << fb) - 1)) << (52 - fb);
+     int64_t exp = static_cast<int64_t>(op >> fb) & emax;
++    const uint32_t fpcr = state_->cpu.cached_fpcr;
++    const bool flush = fpcr & (1u << (n == 16 ? 19 : 24));  // FZ16 or FZ
+     uint32_t& fpsr = state_->cpu.emulated_fpsr;
+     if (exp == emax && frac) {
+-      if (n == 32) {
+-        float x = std::bit_cast<float>(static_cast<uint32_t>(op));
+-        return std::bit_cast<uint32_t>(FpProcessNaNs<float>({x}));
+-      }
+-      return std::bit_cast<uint64_t>(FpProcessNaNs<double>({std::bit_cast<double>(op)}));
++      if (!(op & quiet)) fpsr |= 1u;  // IOC for a signalling NaN
++      return (fpcr & (1u << 25)) ? (inf | quiet) : (op | quiet);  // DN
+     }
+-    if (exp == 0 && frac == 0) {
++    if (exp == 0 && (frac == 0 || flush)) {
++      if (frac && n != 16) fpsr |= 1u << 7;  // FZ16 does not raise IDC
+       fpsr |= 1u << 1;  // DZC
+       return sign | inf;
+     }
+     if (rsqrt && sign) {
+       fpsr |= 1u;  // IOC
+-      return n == 32 ? uint64_t{0x7fc00000} : uint64_t{0x7ff8} << 48;
++      return inf | quiet;
+     }
+     if (exp == emax) return sign;  // 1/±Inf = ±0, 1/sqrt(+Inf) = +0
+     if (rsqrt) {
+@@ -9353,12 +9336,18 @@ class Interpreter {
+         frac = (frac << 1) & kFrac52;
+       }
+       uint64_t a = (exp & 1) == 0 ? (0x100 | frac >> 44) : (0x80 | frac >> 45);  // RecipSqrtEstimate
+-      uint64_t rexp = static_cast<uint64_t>(((n == 32 ? 380 : 3068) - exp) / 2);
++      uint64_t rexp = static_cast<uint64_t>((3 * bias - 1 - exp) / 2);
+       return (rexp << fb) | (uint64_t{kRecipSqrtEstimate[a - 128]} << (fb - 8));
+     }
+     if (exp == 0 && !(frac >> 50)) {
+       fpsr |= (1u << 2) | (1u << 4);  // OFC, IXC: |x| < 2^-(bias+1) overflows
+-      return sign | inf;
++      const unsigned mode = (fpcr >> 22) & 3;
++      const bool to_inf = mode == 0 || (mode == 1 && !sign) || (mode == 2 && sign);
++      return sign | (to_inf ? inf : inf - 1);
++    }
++    if (flush && exp >= 2 * bias - 1) {
++      fpsr |= 1u << 3;  // UFC without IXC for a flushed result
++      return sign;
+     }
+     if (exp == 0) {
+       if (!(frac >> 51)) {
+@@ -9370,7 +9359,7 @@ class Interpreter {
+     }
+     uint64_t a = (0x100 | frac >> 44) * 2 + 1;  // RecipEstimate
+     uint64_t f = ((((uint64_t{1} << 19) / a + 1) / 2) & 0xff) << 44;
+-    int64_t rexp = (n == 32 ? 253 : 2045) - exp;
++    int64_t rexp = 2 * bias - 1 - exp;
+     if (rexp == 0) {
+       f = (uint64_t{1} << 51) | (f >> 1);
+     } else if (rexp == -1) {
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 7da0fb9..f8e3540 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -52418,6 +52418,44 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteInterpVsExpected) {
+   }
+ }
+ 
++TEST_F(Arm64LiteTranslateRegionTest, FpEstimateFpcrAndStickyFlags) {
++  constexpr uint32_t kFz16 = 1u << 19;
++  constexpr uint32_t kFz = 1u << 24;
++  constexpr uint32_t kDn = 1u << 25;
++  constexpr uint32_t kQc = 1u << 27;
++  constexpr uint32_t kRec4H = 0x0ef9d800;
++  constexpr uint32_t kSqrt8H = 0x6ef9d800;
++  constexpr uint32_t kRecS = 0x5ea1d800;
++  constexpr uint32_t kSqrtD = 0x7ee1d800;
++
++  auto check = [&](uint32_t insn, uint32_t fpcr, __uint128_t src,
++                   __uint128_t expected, uint32_t flags) {
++    SCOPED_TRACE(::testing::Message() << std::hex << insn << " FPCR=" << fpcr);
++    state_.cpu.cached_fpcr = fpcr;
++    state_.cpu.emulated_fpsr = kQc;
++    state_.cpu.v[0] = src;
++    Interpret(insn);
++    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), static_cast<uint64_t>(expected));
++    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), static_cast<uint64_t>(expected >> 64));
++    EXPECT_EQ(state_.cpu.emulated_fpsr, kQc | flags);
++  };
++
++  // An inactive upper half full of signalling NaNs must not raise IOC.
++  check(kRec4H, kFz, (__uint128_t{0x7c017c017c017c01} << 64) | 0x7400010040003c00,
++        0x03fe7bfc37fc3bfc, 0);
++  check(kRec4H, kFz16, 0xf400740080010001, 0x80000000fc007c00, 0x0a);
++  check(kRec4H, kDn, 0xfc23fe0380000000, 0x7e007e00fc007c00, 0x03);
++  check(kSqrt8H, 0, (__uint128_t{0xfc23fe03bc008000} << 64) | 0x00013c0040007c00,
++        (__uint128_t{0xfe23fe037e00fc00} << 64) | 0x6bfc3bfc39a40000, 0x03);
++  check(kSqrtD, kFz, 0x8000000000000001, 0xfff0000000000000, 0x82);
++  check(kRecS, kFz, 0xfe800000, 0x80000000, 0x08);
++  for (unsigned mode = 0; mode < 4; ++mode) {
++    const uint32_t fpcr = kFz16 | (mode << 22);
++    check(kRecS, fpcr, 1, mode < 2 ? 0x7f800000 : 0x7f7fffff, 0x14);
++    check(kRecS, fpcr, 0x80000001, mode & 1 ? 0xff7fffff : 0xff800000, 0x14);
++  }
++}
++
+ TEST_F(Arm64LiteTranslateRegionTest, RoundedSaturatingVectorShiftStickyQc) {
+ 
+   constexpr uint32_t kQc = 1u << 27;

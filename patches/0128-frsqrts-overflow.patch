@@ -1,0 +1,478 @@
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 1aec8e6..9a65075 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -216,6 +216,7 @@ struct alignas(16) FpStepTable {
+   // The result for the product of a zero and an infinity.
+   Lanes special;
+   Lanes half = Splat(T{0.5});
++  Lanes exponent_unit = Splat(std::numeric_limits<T>::min());
+   Lanes nan = Splat(std::numeric_limits<T>::quiet_NaN());
+ };
+ 
+@@ -8926,7 +8927,8 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
+                                    args.rm,
+                                    is_double,
+                                    /*is_scalar=*/false,
+-                                   args.opcode == Decoder::AdvSimdThreeSameOpcode::kFrsqrtsV);
++                                   args.opcode == Decoder::AdvSimdThreeSameOpcode::kFrsqrtsV,
++                                   args.q);
+     SetVRegFull(args.rd, result, args.q);
+     return;
+   }
+@@ -17757,16 +17759,14 @@ void HeavyOptimizerFrontend::EmitFpEstimate(uint8_t rd, uint8_t rn, int lanes, b
+   }
+ }
+ 
+-// FRECPS: 2 - n * m, FRSQRTS: (3 - n * m) / 2. The difference is rounded once, and
+-// before it is halved: FRSQRTS is infinite where only the difference overflows, as
+-// in the other tiers. Two kinds of lanes differ, and all of them start out as a NaN
+-// here: a NaN operand gives the default NaN, the product of a zero and an infinity 2
+-// (FRECPS) or 1.5 (FRSQRTS).
++// FRECPS: 2 - n * m, FRSQRTS: (3 - n * m) / 2. Round only the final result.
++// A NaN operand gives the default NaN, zero times infinity gives 2 or 1.5.
+ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn,
+                                                                       uint8_t rm,
+                                                                       bool is_double,
+                                                                       bool is_scalar,
+-                                                                      bool is_rsqrt) {
++                                                                      bool is_rsqrt,
++                                                                      bool q) {
+   const void* table = is_double ? (is_rsqrt ? static_cast<const void*>(&kFrsqrtsTable<double>)
+                                             : &kFrecpsTable<double>)
+                                 : (is_rsqrt ? static_cast<const void*>(&kFrsqrtsTable<float>)
+@@ -17799,11 +17799,62 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
+     GenRaw<x86_64::MovdqaXRegXReg>(dst, mask);
+   };
+ 
+-  MachineReg n = AllocTempSimdReg().machine_reg();
+-  MachineReg m = AllocTempSimdReg().machine_reg();
+-  builder_.GenGetSimd<16>(n, GetVRegOffset(rn));
+-  builder_.GenGetSimd<16>(m, GetVRegOffset(rm));
++  // Inactive .2S lanes must not contribute to FPSR.
++  MachineReg n = GetVRegVector(rn, q || !is_rsqrt).machine_reg();
++  MachineReg m = GetVRegVector(rm, q || !is_rsqrt).machine_reg();
+   MachineReg result = constant(offsetof(Table, minuend));
++  MachineReg half;
++  if (is_rsqrt) {
++    // Handle NaNs, infinities and subnormals in the interpreter before
++    // the FMA can raise an exception (notably for 0 * infinity). Adding
++    // one exponent unit to |x| makes non-finites negative as signed bits.
++    // Subnormals fall strictly between one and two units; keep zeros fast.
++    MachineReg unit = constant(offsetof(Table, exponent_unit));
++    auto exceptional = [&](MachineReg x) {
++      MachineReg biased = AllocTempSimdReg().machine_reg();
++      GenRaw<x86_64::MovdqaXRegXReg>(biased, x);
++      if (is_double) {
++        GenRaw<x86_64::PsllqXRegImm>(biased, int8_t{1});
++        GenRaw<x86_64::PsrlqXRegImm>(biased, int8_t{1});
++      } else {
++        GenRaw<x86_64::PslldXRegImm>(biased, int8_t{1});
++        GenRaw<x86_64::PsrldXRegImm>(biased, int8_t{1});
++      }
++      GenRaw<x86_64::PadddXRegXReg>(biased, unit);
++      MachineReg mask = AllocTempSimdReg().machine_reg();
++      GenRaw<x86_64::MovdqaXRegXReg>(mask, unit);
++      GenRaw<x86_64::PadddXRegXReg>(mask, unit);
++      GenRaw<x86_64::PcmpgtdXRegXReg>(mask, biased);
++      if (is_double) {
++        GenRaw<x86_64::PcmpeqqXRegXReg>(biased, unit);
++      } else {
++        GenRaw<x86_64::PcmpeqdXRegXReg>(biased, unit);
++      }
++      GenRaw<x86_64::PandnXRegXReg>(biased, mask);
++      return biased;
++    };
++    MachineReg suspect = exceptional(n);
++    if (rn != rm) GenRaw<x86_64::PorXRegXReg>(suspect, exceptional(m));
++    // MOVMSKPD observes only the high dword of each double.
++    Register mask = is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(suspect))
++                              : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(suspect));
++    int lanes = is_scalar ? 1 : (is_double || !q ? 2 : 4);
++    Register flags = std::get<0>(Gen<x86_64::TestlRegImm>(mask, (1 << lanes) - 1));
++    EmitInterpretExit(x86_64::Assembler::Condition::kNotZero, flags);
++
++    // The top exponent bit of (e + 1) selects finite |n| >= 1. Subtract
++    // one exponent unit from n and 3 in these lanes, and change the
++    // final scale from 0.5 to 1. For doubles only the high dword changes.
++    MachineReg shift = AllocTempSimdReg().machine_reg();
++    GenRaw<x86_64::MovdqaXRegXReg>(shift, n);
++    GenRaw<x86_64::PadddXRegXReg>(shift, unit);
++    GenRaw<x86_64::PsrldXRegImm>(shift, is_double ? int8_t{10} : int8_t{7});
++    GenRaw<x86_64::PandXRegXReg>(shift, unit);
++    GenRaw<x86_64::PsubdXRegXReg>(n, shift);
++    GenRaw<x86_64::PsubdXRegXReg>(result, shift);
++    half = constant(offsetof(Table, half));
++    GenRaw<x86_64::PadddXRegXReg>(half, shift);
++  }
+   if (is_scalar) {
+     is_double ? (void)GenRaw<x86_64::Vfnmadd231sdXRegXRegXReg>(result, n, m)
+               : (void)GenRaw<x86_64::Vfnmadd231ssXRegXRegXReg>(result, n, m);
+@@ -17812,8 +17863,7 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
+               : (void)GenRaw<x86_64::Vfnmadd231psXRegXRegXReg>(result, n, m);
+   }
+   if (is_rsqrt) {
+-    // Exact, as the difference is never subnormal.
+-    MachineReg half = constant(offsetof(Table, half));
++    // Cancellation near 3 cannot produce a nonzero subnormal difference.
+     if (is_scalar) {
+       is_double ? (void)GenRaw<x86_64::MulsdXRegXReg>(result, half)
+                 : (void)GenRaw<x86_64::MulssXRegXReg>(result, half);
+@@ -17821,6 +17871,7 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpStep(uint8_t rn
+       is_double ? (void)GenRaw<x86_64::MulpdXRegXReg>(result, half)
+                 : (void)GenRaw<x86_64::MulpsXRegXReg>(result, half);
+     }
++    return FpRegister{result};
+   }
+ 
+   auto nan = x86_64::Assembler::Condition::kNotZero;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.h b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+index b5b1e6a..bbcf506 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -1339,7 +1339,8 @@ class HeavyOptimizerFrontend {
+                                       uint8_t rm,
+                                       bool is_double,
+                                       bool is_scalar,
+-                                      bool is_rsqrt);
++                                      bool is_rsqrt,
++                                      bool q = true);
+ 
+   // Conversions of four 32-bit lanes.
+   [[nodiscard]] FpRegister GetVRegVector(uint8_t reg, bool q);
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index 3873fbc..9767c46 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -5239,7 +5239,7 @@ class Interpreter {
+               case Decoder::AdvSimdThreeSameOpcode::kFrecpsV:
+                 rh = FpSingleToHalf(FrecpsScalar<float>(a, b)); break;
+               case Decoder::AdvSimdThreeSameOpcode::kFrsqrtsV:
+-                rh = FpSingleToHalf(FrsqrtsScalar<float>(a, b)); break;
++                rh = FpSingleToHalf(FrsqrtsHalf(a, b)); break;
+               default: Undefined(); return;
+             }
+             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 2, &rh, 2);
+@@ -6092,7 +6092,7 @@ class Interpreter {
+               r16 = FpSingleToHalf(FrecpsScalar<float>(a, b));
+               break;
+             case Decoder::AdvSimdScalarThreeSameOpcode::kFrsqrts:
+-              r16 = FpSingleToHalf(FrsqrtsScalar<float>(a, b));
++              r16 = FpSingleToHalf(FrsqrtsHalf(a, b));
+               break;
+             default:
+               Undefined();
+@@ -10079,24 +10079,30 @@ class Interpreter {
+     return HostFma(-a, b, FpType{2});
+   }
+ 
+-  // FRSQRTS scalar semantics: (3.0 - a*b)/2, used as a Newton-Raphson
+-  // refinement step after FRSQRTE.  Per ARM ARM C7.2.155 FRSQRTS:
+-  //   - if either operand is NaN, the default NaN is returned
+-  //   - if exactly one operand is ±0 and the other is ±inf, result is +1.5
+-  //   - otherwise: FPRSqrtStepFused = FMA(-a, b, 3.0) / 2  (FMA single rounding,
+-  //     then divide-by-two is exact since it's just an exponent decrement for
+-  //     non-denormals; for denormals the divide-by-two is also exact in IEEE
+-  //     binary FP)
++  // The half-precision forms still widen to single before narrowing.
++  static float FrsqrtsHalf(float a, float b) {
++    if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<float>::quiet_NaN();
++    if ((a == 0 && std::isinf(b)) || (std::isinf(a) && b == 0)) return 1.5f;
++    return HostFma(-a, b, 3.0f) / 2.0f;
++  }
++
++  // FPRSqrtStepFused negates the first operand before processing NaNs.
+   template <typename FpType>
+-  static FpType FrsqrtsScalar(FpType a, FpType b) {
+-    if (std::isnan(a) || std::isnan(b)) {
+-      return std::numeric_limits<FpType>::quiet_NaN();
+-    }
+-    if ((a == FpType{0} && std::isinf(b)) ||
+-        (std::isinf(a) && b == FpType{0})) {
+-      return FpType{1.5};
+-    }
+-    return HostFma(-a, b, FpType{3}) / FpType{2};
++  FpType FrsqrtsScalar(FpType a, FpType b) {
++    FpCheckFlushedInputs({a, b});
++    a = FpFlushInput(a);
++    b = FpFlushInput(b);
++    if (std::isnan(a) || std::isnan(b)) return FpProcessNaNs({-a, b});
++    if ((a == 0 && std::isinf(b)) || (std::isinf(a) && b == 0)) return FpType{1.5};
++
++    // Halving a tiny input can lose bits. If |a| < 1, even the largest b
++    // cannot overflow the difference. Otherwise halve a and 3 exactly
++    // before the FMA so only the final result can raise overflow.
++    const bool scale = std::fabs(a) >= FpType{1};
++    if (scale) a *= FpType{0.5};
++    const FpType addend = scale ? FpType{1.5} : FpType{3};
++    const FpType result = FpMulAdd(addend, -a, b);
++    return scale ? result : result * FpType{0.5};
+   }
+ 
+   // FMAX / FMIN / FMAXNM / FMINNM scalar semantics, parameterized by FP type.
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 38541f7..7da0fb9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -11892,7 +11892,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FmulxScalarSZeroTimesFinite) {
+ }
+ 
+ // FRECPS / FRSQRTS scalar three-same JIT (FP32/FP64).
+-// FRECPS  = std::fma(-a, b, 2.0); FRSQRTS = std::fma(-a, b, 3.0)/2.
++// FRECPS = 2 - a*b; FRSQRTS = (3 - a*b)/2. Both round only once.
+ // Special cases: NaN input -> default qNaN; (±0,±inf) cross -> +2.0/+1.5.
+ // Encoding (per ARM ARM C7.2.151/155 and llvm-mc verification):
+ //   FRECPS  Sd, Sn, Sm = 0x5E22FC00 | (rm<<16) | (rn<<5) | rd
+@@ -16035,6 +16035,53 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4SNaNInputDefaultsToQnan) {
+   EXPECT_FLOAT_EQ(r[2], 1.0f);
+ }
+ 
++TEST_F(Arm64LiteTranslateRegionTest, FrsqrtsSpecialInputs) {
++  if (!host_platform::kHasFMA) GTEST_SKIP();
++  const auto saved = _mm_getcsr();
++  static const uint32_t code[] = {FrsqrtsVec2S(1, 1, 2)};
++  for (bool dn : {false, true}) {
++    // A subnormal flushed to zero times infinity gives 1.5 and IDC, not
++    // invalid. The first NaN is negated before payload selection.
++    state_.cpu.v[1] = 0x7fc0012300000001ULL;
++    state_.cpu.v[2] = 0x3f8000007f800000ULL;
++    state_.cpu.emulated_fpsr = 1u << 27;
++    state_.cpu.cached_fpcr = (1u << 24) | (dn ? 1u << 25 : 0u);
++    _mm_setcsr(0x9fc0u);
++    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
++    const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
++    _mm_setcsr(saved);
++    ASSERT_TRUE(ok);
++    const uint64_t expected = dn ? 0x7fc000003fc00000ULL : 0xffc001233fc00000ULL;
++    EXPECT_EQ(state_.cpu.v[1], static_cast<__uint128_t>(expected));
++    EXPECT_EQ(flags, (1u << 27) | (1u << 7));
++  }
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, FrsqrtsRoundsAfterHalving) {
++  if (!host_platform::kHasFMA) GTEST_SKIP();
++  constexpr float max = std::numeric_limits<float>::max();
++  const auto saved = _mm_getcsr();
++  static const uint32_t code[] = {FrsqrtsVec2S(1, 1, 2), FrsqrtsScalarD(3, 3, 6)};
++  for (unsigned mode = 0; mode < 4; ++mode) {
++    // The inactive lanes would overflow even after halving.
++    StoreVec4S(state_.cpu, 1, -max, 0.5f, max, max);
++    StoreVec4S(state_.cpu, 2, 2.0f, 4.0f, max, max);
++    StoreScalarToV<double>(state_.cpu, 3, -std::numeric_limits<double>::max());
++    StoreScalarToV<double>(state_.cpu, 6, 2.0);
++    state_.cpu.emulated_fpsr = 0;
++    _mm_setcsr(0x1f80u | (mode << 13));
++    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
++    const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
++    _mm_setcsr(saved);
++    ASSERT_TRUE(ok);
++    // max + 1.5 rounds to infinity only toward positive infinity.
++    const bool up = mode == 2;
++    EXPECT_EQ(state_.cpu.v[1], static_cast<__uint128_t>(0x3f0000007f7fffffull + up));
++    EXPECT_EQ(state_.cpu.v[3], static_cast<__uint128_t>(0x7fefffffffffffffull + up));
++    EXPECT_EQ(flags & 0x1fu, up ? 0x14u : 0x10u);
++  }
++}
++
+ // FRSQRTS .4S — Newton step for reciprocal-sqrt: result = (3 - a*b) / 2.
+ TEST_F(Arm64LiteTranslateRegionTest, FrsqrtsVec4SAllLanes) {
+   StoreVec4S(state_.cpu, 1, 1.0f, 2.0f, -1.0f, 0.5f);
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
+index 6f5c495..b4d4392 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_scalar_three_same.inc
+@@ -22,6 +22,101 @@
+ // Methods:
+ //   AdvSimdScalarThreeSame
+ 
++  // Single and double precision, both scalar and packed. A preliminary
++  // multiply just to detect 0 * infinity would itself raise spurious flags.
++  void EmitFrsqrts(uint8_t rd, uint8_t rn, uint8_t rm, bool is_double, int bytes) {
++    SimdRegister n = AllocTempSimdReg();
++    SimdRegister m = AllocTempSimdReg();
++    SimdRegister result = AllocTempSimdReg();
++    SimdRegister shift = AllocTempSimdReg();
++    SimdRegister unit = AllocTempSimdReg();
++    SimdRegister factor = AllocTempSimdReg();
++    Register tmp = AllocTempReg();
++    if (!success()) return;
++    auto load = [&](SimdRegister dst, uint8_t reg) {
++      if (bytes == 4) {
++        as_.Movss(dst, {.base = Assembler::rbp, .disp = VRegOffset(reg)});
++      } else if (bytes == 8) {
++        as_.Movq(dst, {.base = Assembler::rbp, .disp = VRegOffset(reg)});
++      } else {
++        LoadVReg(dst, reg);
++      }
++    };
++    auto splat = [&](SimdRegister dst, double value) {
++      if (is_double) {
++        as_.Movq(tmp, std::bit_cast<int64_t>(value));
++        as_.Movq(dst, tmp);
++        as_.Punpcklqdq(dst, dst);
++      } else {
++        as_.Movl(tmp, std::bit_cast<int32_t>(static_cast<float>(value)));
++        as_.Movd(dst, tmp);
++        as_.Pshufd(dst, dst, int8_t{0});
++      }
++    };
++    load(n, rn);
++    load(m, rm);
++    // Same integer test as heavy's EmitFpStep. Adding one exponent unit
++    // makes non-finites negative and puts subnormals strictly between one
++    // and two units. Test for zero at full precision, including binary64.
++    splat(unit, is_double ? 0x1p-1022 : 0x1p-126);
++    auto exceptional = [&](SimdRegister dst, SimdRegister x) {
++      as_.Movdqa(dst, x);
++      if (is_double) {
++        as_.Psllq(dst, int8_t{1});
++        as_.Psrlq(dst, int8_t{1});
++      } else {
++        as_.Pslld(dst, int8_t{1});
++        as_.Psrld(dst, int8_t{1});
++      }
++      as_.Paddd(dst, unit);
++      as_.Movdqa(shift, unit);
++      as_.Paddd(shift, unit);
++      as_.Pcmpgtd(shift, dst);
++      if (is_double) as_.Pcmpeqq(dst, unit);
++      else as_.Pcmpeqd(dst, unit);
++      as_.Pandn(dst, shift);
++    };
++    exceptional(result, n);
++    if (rn != rm) {
++      exceptional(factor, m);
++      as_.Por(result, factor);
++    }
++    if (is_double) as_.Movmskpd(tmp, result);
++    else as_.Movmskps(tmp, result);
++    as_.Testl(tmp, tmp);
++    auto* exit = as_.MakeLabel();
++    as_.Jcc(Assembler::Condition::kNotZero, *exit);
++    AddRecoveryExit(exit, /*interpret=*/true);
++
++    splat(result, 3.0);
++    splat(factor, 0.5);
++    // The top exponent bit of (e + 1) selects finite |n| >= 1. Halve
++    // both n and 3 before the FMA in those lanes, so the intermediate
++    // cannot overflow. For |n| < 1 the product fits, and halving n could
++    // lose bits. In binary64 only the high dword contains exponent bits.
++    as_.Movdqa(shift, n);
++    as_.Paddd(shift, unit);
++    as_.Psrld(shift, is_double ? int8_t{10} : int8_t{7});
++    as_.Pand(shift, unit);
++    as_.Psubd(n, shift);
++    as_.Psubd(result, shift);
++    as_.Paddd(factor, shift);
++    if (is_double) {
++      as_.Vfnmadd231pd(result, n, m);
++      as_.Mulpd(result, factor);
++    } else {
++      as_.Vfnmadd231ps(result, n, m);
++      as_.Mulps(result, factor);
++    }
++    if (bytes == 4) {
++      as_.Pslldq(result, int8_t{12});
++      as_.Psrldq(result, int8_t{12});
++    } else if (bytes == 8) {
++      MaskLow64(result);
++    }
++    StoreVReg(rd, result);
++  }
++
+   // FMULX / FRECPS / FRSQRTS (scalar three-same, FP32/FP64)
+   // JIT.
+   //
+@@ -50,13 +145,7 @@
+   //   - either input NaN  -> default qNaN
+   //   - (±0, ±inf) cross  -> +2.0 (unsigned — note: not ±2.0 like FMULX)
+   //   - otherwise         -> single-rounded (2.0 - a*b) via VFNMADD231.
+-  // FRSQRTS semantics (ARM ARM C7.2.155): FPRSqrtStepFused = FMA(-a,b,3.0)/2.
+-  //   - either input NaN  -> default qNaN
+-  //   - (±0, ±inf) cross  -> +1.5
+-  //   - otherwise         -> (3.0 - a*b) via VFNMADD231, then /2.0 (the
+-  //                          divide-by-2 is exact in IEEE binary FP, so
+-  //                          the overall single-rounded property carries
+-  //                          through from the FMA).
++  // FRSQRTS S/D uses EmitFrsqrts above. H uses a widened FP32 FMA.
+   // FRECPS / FRSQRTS strategy: build two masks (input_unord, special_mask)
+   // exactly like FMULX, then layered-select between fma_normal, the K_sat
+   // saturation constant (+2.0 / +1.5), and the default qNaN.  Saturation
+@@ -1705,6 +1794,10 @@
+       return;
+     }
+ 
++    if (is_frsqrts && !args.is_fp16) {
++      EmitFrsqrts(args.rd, args.rn, args.rm, is_double, is_double ? 8 : 4);
++      return;
++    }
+     if (is_frecps || is_frsqrts) {
+       // Constants: K_fma (the additive in FMA(-a,b,K)) and K_sat (the
+       // saturation value when (0,inf) cross).
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+index 1237005..a9b4d95 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc
+@@ -2318,7 +2318,7 @@
+       // (AdvSimdScalarThreeSame).  Same single-rounded structure:
+       //
+       //   FRECPS  result = 2 - a*b                    (special-case overrides)
+-      //   FRSQRTS result = (3 - a*b) / 2              (divide-by-2 is exact)
++      //   FRSQRTS result = (3 - a*b) / 2              (see EmitFrsqrts)
+       //
+       // Implemented as VFNMADD231PD/PS of (K_fma - a*b) into a destination
+       // pre-loaded with broadcast K_fma.  The special-case override fires
+@@ -2466,22 +2466,16 @@
+         if (!host_platform::kHasFMA) { success_ = false; return; }
+         const bool is_double = (args.size & 1);
+         if (is_double && !args.q) { success_ = false; return; }
+-        const bool is_frecps =
+-            (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFrecpsV);
+-
+-        // Constants (lane-broadcasted below).
+-        const int64_t k_fma_bits_d = is_frecps ? int64_t{0x4000000000000000LL}   // +2.0
+-                                                : int64_t{0x4008000000000000LL};  // +3.0
+-        const int32_t k_fma_bits_s = is_frecps ? int32_t{0x40000000}              // +2.0
+-                                                : int32_t{0x40400000};             // +3.0
+-        const int64_t k_sat_bits_d = is_frecps ? int64_t{0x4000000000000000LL}   // +2.0
+-                                                : int64_t{0x3FF8000000000000LL};  // +1.5
+-        const int32_t k_sat_bits_s = is_frecps ? int32_t{0x40000000}              // +2.0
+-                                                : int32_t{0x3FC00000};             // +1.5
++        if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFrsqrtsV) {
++          EmitFrsqrts(args.rd, args.rn, args.rm, is_double, args.q ? 16 : 8);
++          return;
++        }
++        const int64_t k_fma_bits_d = 0x4000000000000000LL;
++        const int32_t k_fma_bits_s = 0x40000000;
++        const int64_t k_sat_bits_d = k_fma_bits_d;
++        const int32_t k_sat_bits_s = k_fma_bits_s;
+         const int64_t qnan_bits_d  = int64_t{0x7FF8000000000000LL};
+         const int32_t qnan_bits_s  = int32_t{0x7FC00000};
+-        const int64_t two_bits_d   = int64_t{0x4000000000000000LL};
+-        const int32_t two_bits_s   = int32_t{0x40000000};
+ 
+         SimdRegister xmm_n = AllocTempSimdReg();
+         SimdRegister xmm_m = AllocTempSimdReg();
+@@ -2529,22 +2523,6 @@
+           as_.Vfnmadd231ps(xmm_mul, xmm_n, xmm_m);
+         }
+ 
+-        // FRSQRTS: divide by 2 (one-exponent decrement; exact under IEEE
+-        // binary FP — the rounding-once invariant carries through).
+-        // Reuse xmm_n as a broadcast-2.0 scratch; a is no longer needed.
+-        if (!is_frecps) {
+-          if (is_double) {
+-            as_.Movq(tmp_gpr, two_bits_d);
+-            as_.Movq(xmm_n, tmp_gpr);
+-            as_.Punpcklqdq(xmm_n, xmm_n);
+-            as_.Divpd(xmm_mul, xmm_n);
+-          } else {
+-            as_.Movl(tmp_gpr, two_bits_s);
+-            as_.Movd(xmm_n, tmp_gpr);
+-            as_.Pshufd(xmm_n, xmm_n, int8_t{0});
+-            as_.Divps(xmm_mul, xmm_n);
+-          }
+-        }
+         // xmm_mul now holds fma_result.  xmm_n, xmm_m are free as scratch.
+ 
+         // First select: result_first = special_mask ? K_sat : fma_result.

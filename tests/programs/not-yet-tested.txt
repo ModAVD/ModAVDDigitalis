@@ -126,7 +126,6 @@ syscall/epoll_pwait/error-preserves-event-array
 syscall/epoll_pwait/infinite-timeout
 syscall/epoll_pwait/maxevents-1-return0-padding
 syscall/epoll_pwait/maxevents-overflow
-syscall/epoll_pwait/maxevents4-zero-ready-all-untouched
 syscall/epoll_pwait/null-event-pointer-ready-EFAULT
 syscall/epoll_pwait/null-event-pointer-zero-ready
 syscall/epoll_pwait/positive-timeout-elapsed
