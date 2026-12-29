@@ -112,8 +112,8 @@ def cases():
 
 
 def attempt_cases():
-    # Keep the older registered inventory untouched until each new candidate
-    # has its own passing digitalis guest/host values reviewed.
+    # Everything this job runs. A D12 case counts as tested only once
+    # checked.txt lists it; receipts() then takes it from its raw output.
     return cases() | {key: {"suite": "DISABLED_DigitalisOrdinaryCallback",
                             "test": key.split(":")[-1], "vectors": 2, "words": WORDS}
                       for key in D12_CALLBACKS} | {
@@ -741,18 +741,34 @@ def dropped_event_control(binary, env, out):
         return False
 
 
-def receipts(directory):
+def d12_state(raw, key, row):
+    """The state of a D12 case from its output and process exit. Only "observed" counts as tested."""
+    if key == d12_camera.SHARED_KEY:
+        d12_camera.shared_field(raw)
+    status, _ = d12_result(raw, key, row.get("exit"))
+    if row.get("status") != status or row.get("verdict") != status:
+        raise ValueError(f"The stored D12 result differs from its raw output: {key}")
+    return status
+
+
+def receipts(directory, accepted):
+    """One row for each accepted case. The others are measured, but do not count yet."""
     read_manifest(directory / "manifest.json")
     states = json.loads((directory / "statuses.json").read_text())
     if set(states) != selected() or any(v not in {"observed", "error"} for v in states.values()):
         raise ValueError("Missing or unknown ordinary callback status")
+    d12_rows = json.loads((directory / "d12-results.json").read_text())["rows"]
     results = []
-    for key, spec in cases().items():
+    for key, spec in attempt_cases().items():
+        if key not in accepted:
+            continue
         try:
             name = f"{spec['suite']}.{spec['test']}"
-            expected, actual = parse_case((directory / (name + ".txt")).read_text(), key)
-            results.append(dict(entry=key, status=states[key], expected=expected, actual=actual))
-        except (ValueError, OSError) as exc:
+            raw = (directory / (name + ".txt")).read_text()
+            expected, actual = parse_case(raw, key)
+            state = d12_state(raw, key, d12_rows[key]) if key in D12_KEYS else states[key]
+            results.append(dict(entry=key, status=state, expected=expected, actual=actual))
+        except (ValueError, KeyError, OSError) as exc:
             results.append(dict(entry=key, status="error", expected=None, actual=None, diagnostic=str(exc)))
     return results
 

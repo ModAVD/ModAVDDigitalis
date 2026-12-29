@@ -2,6 +2,8 @@
 
 Source-only inventory for the first three proxy libraries. Pins: native_bridge_support 3d6ed1bcc2f0be54f92cf40458253647e8891176, translator 293807044be2ea9d714d6dd3a14dde50cddaf584; checked against the real registration tables and the current named forward inventory. This is planning, not measured coverage. Batch 7 first group selects 13 smaller library tables for normal scalar forwarding (716 ordinary and 86 same-signature direct candidates); actual CI verifies the prepared source inventory. The separate dedicated callback and chain fixtures below are included; the next graphics group registers the remaining normal scalar/direct candidates; dynamic and other custom forms still need fixtures. Do not treat an exported symbol, an opaque-pointer test, or a call to a substitute as proof of the handwritten wrapper itself.
 
+Since then most of the names below have been measured, last in run 52621461148 (callbacks, JNIEnv rows, thread, allocator and jump functions). `../checked.txt` and `../not-yet-tested.txt` say what holds now; this file keeps why each form needed a fixture.
+
 ## Handwritten wrappers
 
 All 24 primary custom-trampoline rows in these three libraries use more than the ordinary direct scalar template. Batch 5 selects the five native-activity cases below for actual source-wrapper CI checks; the next dedicated batch registers seven callbacks; the other 12 still need dedicated fixtures. An actual source check (libc proxy files and libandroid_trampolines.cc) found that they ignore the incoming HostCode rather than calling a substitutable fake callee. Do not route them through a generic GetTrampolineFunc and claim the custom wrapper passed. The fixture must include the actual wrapper (or a hosted test-only link substitution of its underlying library target), with the original declarations and independent expected observations.
@@ -305,8 +307,9 @@ and the AMD callback's distinct public signature remains pending without
 attempting an incompatible callback invocation.
 
 The 598 new ordinary candidates (215 flat, 323 nested, 17 separately
-typed callbacks and 43 specialized calls, 2,726 planned vectors) remain
-pending until independently measured and reviewed. Six compiled groups
+typed callbacks and 43 specialized calls, 2,726 planned vectors) were
+first measured in run 52621461148. The 587 whose receipts were all equal
+are registered, the other 11 remain pending. Six compiled groups
 retain the original disjoint case names. Selected recognized public
 pNext chains and ordinary null/non-null allocators are included, and five
 further receipts cover an unknown node in a chain and the Android
@@ -317,8 +320,6 @@ as runtime evidence. The exact ordinary failure policy starts empty in
 `c10-known-wrong.json`; a subsequently reviewed actual value mismatch
 or natural process termination may match it exactly, but remains pending.
 Unknown or changed results, repaired values and invalid receipts fail. The two C9 ANGLE entries were observed in actual
-corrected-head run 52518990922; #93 owns the ledger change. The C10
-inventory remains valid whether #93 has already relocated its 58 exact
-platform rows into not-tested.tsv or the original pending ledger still
-holds them. Full scope and limitations are in ../README.md.
+corrected-head run 52518990922. The 58 exact platform rows are in
+not-tested.tsv. Full scope and limitations are in ../README.md.
 

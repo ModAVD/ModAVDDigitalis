@@ -34,9 +34,9 @@ Use a new AVD per run. The script refuses to reuse its guest directory. PR CI us
 The denominator is generated from the exact patched build tree, not just the upstream ABI list:
 
 - `resolve:` lists advertised ARM64 ABI symbols. `forward:` lists callable static dispatch, including Digitalis extra registrations that replace a missing/bad primary in ProxyLibraryBuilder. A chained override stays under its existing function's key. Each shipped proxy must have callable entries.
-- `var:` comes from `KnownVariable` (including environ, SL/XA IID and media-key slots); the resolver reads what the variable points at. `proc:` includes both upstream EGL/Vulkan dynamic dispatch and Digitalis kAngleProcs.
+- `var:` comes from `KnownVariable` (including environ, SL/XA IID and media-key slots); the resolver reads what the variable points at and compares it. `proc:` includes both upstream EGL/Vulkan dynamic dispatch and Digitalis kAngleProcs.
 - `itf:` lists each interface method registered by OpenSL ES and OpenMAX AL, including custom callback wrappers. `jnienv:` lists all functions in the JNIEnv API JSON; neither interface dispatch is inferred from exported symbols. Device scenarios have an additional explicit list.
-- The libc/libm guest stubs deliberately register only a subset of libc/libm's exported functions. Merely adding a host-side extra table cannot intercept an ordinary guest implementation: its ARM64 stub needs an `INIT_INTERCEPTABLE_STUB_FUNCTION` call. CI writes **every unregistered supplement and the reason** to `android-unregistered-extras.tsv`; the current pin has 32 libc and 15 libm extras without that registration. The 12 chained libc pthread overrides do have registered, working primary entries. They remain pending forwards. An unregistered extra for another library, or an unreachable chained override, is an inventory error rather than a silent omission.
+- The libc/libm guest stubs deliberately register only a subset of libc/libm's exported functions. Merely adding a host-side extra table cannot intercept an ordinary guest implementation: its ARM64 stub needs an `INIT_INTERCEPTABLE_STUB_FUNCTION` call. CI writes **every unregistered supplement and the reason** to `android-unregistered-extras.tsv`; the current pin has 32 libc and 15 libm extras without that registration. The 12 chained libc pthread overrides do have registered, working primary entries. They are measured through guest programs (`derived.tsv`). An unregistered extra for another library, or an unreachable chained override, is an inventory error rather than a silent omission.
 
 Each coverage key is in exactly one of three lists: checked (an independent value receipt in this run and a line in `checked.txt`), pending (`not-yet-tested.txt`) or not tested (`not-tested.tsv`). Together they must match the generated denominator exactly, without overlap. Against the base commit, checked keys must still be checked unless genuinely returned to pending with evidence (below) or retired from the source. Device scenario names may not disappear unless their actual retirement is recorded. A newly discovered item may enter the pending list only if it was absent from the previous combined checked/pending denominator and is present in the new source-derived inventory. A removed pending item is not proof of success.
 
@@ -46,7 +46,7 @@ If a previously verified key is actually unstable or the old fixture was discove
 
 Summary counts split resolution-only, fake-host ABI, upstream suite/cases, app scenarios, boot/explicit program, and any other actual named checks. These are disjoint measured-key counts (an aggregate upstream key may encompass several separate case receipts); resolution proves symbol identity only, not a call. A returned key is pending, not a pass.
 
-覆盖分母取实际编译的已打补丁源码：补充表注册、ANGLE 动态入口、OpenSL ES/OpenMAX AL 接口方法及 JNIEnv 全表分别计入；数据变量另列 `var:`，将来要核指针值。libc/libm 中未由 guest stub 的 INIT 登记的补充项逐名输出在 `android-unregistered-extras.tsv`，不会被误当作已核对。待测名单允许新增源码证明的漏项，但 `checked.txt` 中上一版已核对的项目必须继续通过，除非按下文追加真实退回记录或源头确实退休；`device-scenarios.txt` 不许无记录删行。CI 对名单外缺项、名存实测、删除场景、无记录的已核项回退均判失败。合法新增或退回不是通过。
+覆盖分母取实际编译的已打补丁源码：补充表注册、ANGLE 动态入口、OpenSL ES/OpenMAX AL 接口方法及 JNIEnv 全表分别计入；数据变量另列 `var:`，核它指向的内容。libc/libm 中未由 guest stub 的 INIT 登记的补充项逐名输出在 `android-unregistered-extras.tsv`，不会被误当作已核对。待测名单允许新增源码证明的漏项，但 `checked.txt` 中上一版已核对的项目必须继续通过，除非按下文追加真实退回记录或源头确实退休；`device-scenarios.txt` 不许无记录删行。CI 对名单外缺项、名存实测、删除场景、无记录的已核项回退均判失败。合法新增或退回不是通过。
 
 `not-tested.tsv` 是「不测」名单：应用够不着的系统内部库和内部符号、别的平台的 Vulkan 函数、安卓拿不到的 OpenSL ES 接口、过时的上游用例。每行写条目（或以 `*` 结尾的前缀）、覆盖条数、校验值和原因。前缀的校验值是所覆盖名字的哈希，名字有增、有减、有替换都会报红。已测、待测、不测三份加起来必须正好等于全部、互不重叠；测过的不许移进来，先退回待测（`returned.tsv`）再移也不行；不测的不算通过。
 
@@ -73,15 +73,15 @@ The component job exports the **same patched upstream test source tree**, the pi
 
 The first complete run of these upstream fixtures ([Checks 52256504143](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52256504143), head 8c22df1) measured 9/9 JNI methods, 9/11 APK cases and 98/99 dynamic NDK cases. The APK and program GTest inventories are tracked by original per-case IDs (from the actual pinned sources, not a manually shortened list). Of the 107 GTest cases that passed, 106 are independent required measurements; `Arm64CpuFeatures.getauxval_AT_HWCAP2` returns at once under any bridge but libndk_translation, so its pass checks nothing. It and the three other cases that are not run are in `not-tested.tsv`, with their exact evidence and reason in `upstream/deferred.tsv`: the API 37 greylisted-library lookup, system-library symbol assertion and the upstream-disabled signal/semaphore case (adb exit 158, no completed GTest XML). They are not run, not silently skipped or treated as known-correct. The two whole-suite items `app:ndk-tests-apk` and `program:ndk-program-tests-dynamic` hold when every case of their suite that is run holds; `derived.py` computes them from the same receipts. Their original failing CI run and raw receipts remain linked; no expectation or platform policy was changed. A new source case must enter the real pending or checked inventory, and each required case must still have a successful raw measured receipt. Remove a deferral only once the case can be measured under its original expectation.
 
-`derived.tsv` lists forwards that another case of the same run really calls and checks: 13 libc functions through the dynamic NDK program (`pthread_create`, `setjmp`, `fork`, `malloc`) and two stubs through host unit tests of the component job. Each row names the cases, the function they call and what they establish, including what they do not: `free` and the interceptor stub have no result to compare. The summary takes the result from the receipts of those cases in the run at hand, and the component job checks that their source still calls the function. The NDK program runs only in the default translation mode on Android.
+`derived.tsv` lists forwards that another case of the same run really calls and checks: 13 libc functions through the dynamic NDK program (`pthread_create`, `setjmp`, `fork`, `malloc`), 24 through the D12 program (`sigsetjmp`, `realloc`, `pthread_setname_np`) and two stubs through host unit tests of the component job. Each row names the cases, the function they call and what they establish, including what they do not: `free` and the interceptor stub have no result to compare. The summary takes the result from the receipts of those cases in the run at hand, and the component job checks that their source still calls the function. Both programs run only in the default translation mode on Android.
 
-The separate ARM64 dynamic resolver checks **all 2,104 advertised libc/libm/libandroid symbol names** without calling them. Each actual address must be nonzero and `dladdr` must identify the corresponding library; the request list is checked against the exact patched build inventory and its guest hash. This only credits resolution, not invocation.
+The separate ARM64 dynamic resolver checks **5,540 advertised symbol names of 20 libraries** without calling them: 2,104 of libc, libm and libandroid, and 3,436 of 17 more libraries that an application can open. Each actual address must be nonzero and `dladdr` must identify the corresponding library; the request list is checked against the exact patched build inventory and its guest hash. This only credits resolution, not invocation.
 
-The resolver also looks up the names of 17 more libraries that an application can open, and reads the contents of 257 exported variables. The expected contents are in `upstream/variables.tsv`, taken from the AOSP sources with their commits: 162 strings and 94 interface IDs of 16 bytes. `environ` has no fixed contents, so the probe sets a variable and requires its entry in this very list, at the address that `getenv` returns. These lookups are **candidates**: they run on every pull request, but stay pending until their names move to `checked.txt` and `upstream/resolve-selected.txt`, and until then no result of theirs can pass or fail the run. `resolve-candidates.tsv` in the artifact says for each name whether it matched. Every library has a process of its own, because the bridge stops the process when the host has no library of that name.
+The resolver also reads the contents of 257 exported variables. The expected contents are in `upstream/variables.tsv`, taken from the AOSP sources with their commits: 162 strings and 94 interface IDs of 16 bytes. `environ` has no fixed contents, so the probe sets a variable and requires its entry in this very list, at the address that `getenv` returns. The names of the 17 libraries and all the variables were registered from run [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148), where 3,693 of 3,694 matched. Every run looks them up again, and a name that is missing or differs fails. The one that is left is `JNI_OnLoad` of `libwebviewchromium_plat_support`: the ARM64 stub does not export it. A name that is still pending is a **candidate**: it is looked up too, but its result can neither pass nor fail the run until it moves to `checked.txt` and `upstream/resolve-selected.txt`. `resolve-candidates.tsv` in the artifact says for each candidate whether it matched. Every library has a process of its own, because the bridge stops the process when the host has no library of that name.
 
 The mock generator reads the actual patched trampoline registration tables and requires the explicit selected inventory to match exactly. It generates per-function C++ fake host targets in the host test library, with two distinct raw AArch64 argument register sets, recorded host arguments and independent raw return-register expectations. A separate hosted job runs each generated case once, and the final Android summary reconstructs each value from raw test output. This batch selects 477 normal scalar/pointer `GetTrampolineFunc` rows (libc 61, libm 2, libandroid 414). It checks the precise registered marshalling template; these are synthetic host targets, not claims about real library side effects or symbol resolution. The expected values follow the signature in the same registration table, so a signature copied wrongly into that table is not caught here, but by `upstream/signatures.py` below. No selected row uses a double or passes an argument on the stack. Custom/explicit thunks, chained overrides, JNIEnv-specific paths, callbacks, structs and varargs remain in the explicit pending list until dedicated fixtures exercise them. No mock source or test artifact enters the shipped component; pinned hashes must still reproduce.
 
-符号解析另对 17 个应用能打开的库查名字，并读 257 个导出变量的内容；期望值取 AOSP 源码（`upstream/variables.tsv`，带提交号），`environ` 核和 `getenv` 看到的是同一份。这些先只实测、仍算待测，逐条结果在 `resolve-candidates.tsv`；登记进 `checked.txt` 和 `resolve-selected.txt` 后才算数。只查到名字不等于核过参数。
+符号解析共查 20 个应用能打开的库的 5,540 个名字，并读 257 个导出变量的内容；期望值取 AOSP 源码（`upstream/variables.tsv`，带提交号），`environ` 核和 `getenv` 看到的是同一份。后加的 17 个库和全部变量按运行 52621461148 登记，3,694 条里对上 3,693 条，每次运行都重新查，缺一条或不一样就失败。剩下的一条是 `libwebviewchromium_plat_support` 的 `JNI_OnLoad`，ARM64 空壳没有导出它，留在待测，逐条结果在 `resolve-candidates.tsv`。只查到名字不等于核过参数。
 
 第三批首轮实测：上游 JNI 9/9，APK 9/11，动态 NDK 98/99；两套 GTest 通过 107 条，其中 106 条独立验值；`getauxval_AT_HWCAP2` 在 Digitalis 下一开始就返回，什么也没核，和未完成的整套场景、三条未解决用例一起留在待测名单（见 upstream/deferred.tsv，含失败原因及原 CI 链接）。没有改原判据、放宽系统访问权限或新增功能用例。
 
@@ -646,9 +646,21 @@ lookup/host identity, result, raw receipt and CI gates remain unchanged.
 
 ## Android program, app and callback cases (D12)
 
-These cases run in the jobs that were there before. None of them is in
-`checked.txt` yet, but each one has to give its expected value or have a
-registered known error, so a wrong value fails its job.
+These cases run in the jobs that were there before. Each one has to give its
+expected value or have a registered known error, so a wrong value fails its job.
+All of the guest cases and 148 of the 151 forwarding and JNI entries are in
+`checked.txt`: they had their expected values in run
+[52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148).
+The summary computes them again from the raw output of every run, and a missing
+or different one fails it. The other three entries are camera registrations,
+see below.
+
+A guest case is an item under the name of its case, `d12:app:*`,
+`d12:program:*` or `d12:ndk:*` (`d12_receipts.py`); only the EGL frame has an
+older name, `gfx:gles-readback`. That makes 52 more device scenarios. 24 libc
+functions that had no case of their own stand on the `d12:ndk:D12.*` cases, see
+`derived.tsv` for what each of them establishes. The changed-input controls are
+no items. They must fail in their own way, or the shard fails.
 
 * App shard: an offscreen EGL frame, an asset, a bitmap, a surface, shared
   memory, and a pipe whose read end belongs to a `ParcelFileDescriptor`. In the
@@ -671,6 +683,9 @@ none. It never calls them.
 For `ACameraManager_openSharedCamera` the host must get the wrapper of the
 guest's `onClientSharedAccessPriorityChanged`; see `fields` in
 `d12-results.json`.
+In that first run the two extended registrations left both fields unset, and
+the shared callback did not reach the host. So these three entries stay pending
+until a run has measured the corrected product.
 
 `d12-known-wrong.json` holds the known errors of these cases, in the form of the
 C10 file `mock/c10-known-wrong.json`. It starts empty. Add an entry only from a
@@ -679,7 +694,11 @@ to the run. A case that then fails in another way, does not fail any more or
 does not finish is an error. A known error stays in `not-yet-tested.txt`.
 Negative controls cannot have an entry. `d12_known.py` lists the receipts.
 
-中文：D12 的用例都放在原有作业里，还没登记为已测，但值不对就会让所在作业失败。
+中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。客体用例全部、转发和 JNI 的 151 条里
+148 条，按运行 52621461148 登记为已测，每次运行都从原始输出重算，缺一条或不一致就失败。
+客体用例用自己的名字（`d12:app:*`、`d12:program:*`、`d12:ndk:*`）作条目，读回像素沿用
+`gfx:gles-readback`，场景因此多 52 条；另有 24 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`。相机的两条扩展注册
+和 `ACameraManager_openSharedCamera` 首轮量到产品错，留在待测，等修好后的运行量过再登记。
 `d12-known-wrong.json` 登记已知错，格式和 C10 的一样，一开始是空的，只按 CI 实测
 登记：现象变了、没了、修好了或没跑完，都算失败。登记过的仍留在待测名单。
 
@@ -694,13 +713,14 @@ extra wrapper. There are 61 non-Android-platform/ABI rows (58 explicit
 platform extensions and three Vulkan SC procedures). Three additional
 rows have no safe supported invocation: two direct glGetVkProcAddrNV
 entries select DoBadTrampoline, and the public AMD debug-callback
-signature does not match the ordinary callback fixture. All remain
-pending (or explicitly not tested, if #93 is already merged). The two
-C9 ANGLE keys measured equal in the prior corrected-head CI; #93 owns
-their ledger registration. This C10 change adds no registrations.
+signature does not match the ordinary callback fixture. The 58 platform
+rows are in `not-tested.tsv`, the other six stay pending. The two C9
+ANGLE keys measured equal in the prior corrected-head CI and were
+registered with C9.
 
-This first C10 cohort plans **598 still-pending keys** and **2,726
-ordinary value vectors**, including separate direct and proc routes:
+This C10 cohort measures **598 entries** with **2,726 ordinary value
+vectors**, including separate direct and proc routes. 587 of them are
+registered, see the first measurement below:
 
 | Compile / receipt group | Keys | Planned vectors |
 | --- | ---: | ---: |
@@ -749,8 +769,25 @@ kept apart from their normal values, under the name `<entry>#<what>`
   default allocator, on the direct `vkAllocateMemory`, `vkCreateImage` and
   `vkCreateSamplerYcbcrConversion`. These entries then hand the guest's own
   chain to the host, so the address of every node is compared as well. The
-  buffer is an opaque token, never a real AHardwareBuffer. These three
-  entries need both receipts before they count as tested.
+  buffer is an opaque token, never a real AHardwareBuffer.
+
+An entry with such a receipt counts as tested only if its own values and
+the extra receipt are both equal, also when they are measured in different
+groups. A known error of the extra receipt keeps the entry pending.
+
+First measurement, run
+[52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148),
+head a4d1f16d, before any product fix: 592 of the 603 receipts were equal,
+six had different values and five ended with SIGSEGV. 587 entries had all
+their receipts equal and are in `checked.txt`. `coverage.py` computes them
+again from the raw output and process exit of every run, so one that is
+missing or not equal fails the summary. These 11 stay pending:
+
+| Entry (`proc:vulkan:`) | First measurement |
+| --- | --- |
+| `vkBuildAccelerationStructuresKHR`, `vkCmdBuildAccelerationStructuresKHR`, `vkCmdBuildAccelerationStructuresIndirectKHR`, `vkGetAccelerationStructureBuildSizesKHR`, `vkGetDeviceFaultInfoEXT` | SIGSEGV |
+| `vkCreatePipelineBinariesKHR`, `vkGetExternalComputeQueueDataNV`, `vkGetPipelineExecutableInternalRepresentationsKHR`, `vkGetQueueCheckpointDataNV`, `vkGetQueueCheckpointData2NV` | different values |
+| `vkCreateBuffer` | its own values equal, `#unknown-node` different |
 
 Nine genuine changed-input controls cover ordinary field and array
 values, a shorter recognized public chain, allocator and debug callback
@@ -806,11 +843,15 @@ registration, delivery values and normal destroy handle/allocator
 arguments; synthetic host lifetime is not evidence that the product
 cannot invoke a destroyed callback.
 
-No new C10 key is counted as tested before hosted value evidence
-and review, regardless of planned coverage. All new C10 builds and
+A C10 entry is counted as tested only after hosted value evidence
+and review, regardless of planned coverage. All C10 builds and
 measurements run only in hosted CI after the owner-approved full-CI
 gate. Fast checks exercise actual source generation and manifest
 validation in CI; the local machine does not compile, run tests or
 generate/execute fixtures. No component sources or shipping artifacts
 are changed.
+
+中文：C10 共 598 个条目、603 份回执。首轮（运行 52621461148，还没有产品修复）592 份一致，
+6 份值不对，5 份段错误。登记了 587 个条目，每次运行都从原始输出和退出码重算，缺一条或不一致就失败。
+带 `#场景` 的条目，自己的值和场景两份都一致才算已测，所以 `vkCreateBuffer` 和上表另外 10 条留在待测。
 

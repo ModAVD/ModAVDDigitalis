@@ -252,6 +252,86 @@ class CoveragePolicy(unittest.TestCase):
             report.with_suffix(".exit").unlink()
             self.assertEqual(verdict(item=stub, root=Path(temp)), f"Value mismatch: {stub}")
 
+    def test_d12_guest_cases_count_only_from_their_raw_files(self):
+        import d12_oracle, d12_program, d12_receipts, derived
+        here = Path(__file__).resolve().parent
+        checked = names((here / "checked.txt").read_text(), "checked")
+        scenarios = names((here / "device-scenarios.txt").read_text(), "scenarios")
+        listed = set().union(*map(d12_receipts.items, d12_receipts.SHARDS))
+        self.assertEqual(len(listed), 53)
+        self.assertLessEqual(listed, scenarios)
+        self.assertEqual({key for key in scenarios if key.startswith("d12:")}, listed - {d12_receipts.FRAME})
+        self.assertFalse(any("mutant" in key.lower() for key in listed))
+        self.assertLessEqual(listed, checked | names((here / "not-yet-tested.txt").read_text(), "pending"))
+        counts = measured_counts(listed)
+        self.assertEqual((counts["guest-case"], counts["app-scenarios"], counts["other"]), (52, 1, 0))
+
+        def app(value, name="d12-pixels", code=-1):
+            return (f"INSTRUMENTATION_RESULT: case={name}\n"
+                    f"INSTRUMENTATION_RESULT: value64={base64.b64encode(value.encode()).decode()}\n"
+                    f"INSTRUMENTATION_CODE: {code}\n")
+        frame, wrong = d12_oracle.VALUES["pixels"], d12_oracle.MUTANTS["pixels-mutant"]
+        xml = ('<testsuites><testsuite><testcase name="{}" status="run" result="completed" classname="D12">{}'
+               '</testcase></testsuite></testsuites>')
+        good, failed = xml.format("Jumps", ""), xml.format("Jumps", '<failure message="x"/>')
+        done = {"status": "observed", "receipt": None}
+
+        def verdict(shard, item, file, text, field, row):
+            with tempfile.TemporaryDirectory() as temp:
+                out = Path(temp)
+                if text is not None:
+                    (out / file).write_text(text)
+                (out / "receipt.json").write_text(json.dumps({field: {d12_receipts.items(shard)[item]: row}}))
+                result, = d12_receipts.receipts(out, shard, {item})
+                return result, measurement_error(item, result, set())
+
+        def program(case, code, output, raw=None):
+            return ("program", f"d12:program:{case}", f"d12-program-{case}.txt", (output if raw is None else raw) + "\n",
+                    "d12_program", {"exit": code, "output": output})
+
+        pixels = ("app", d12_receipts.FRAME, "jni-d12-pixels.txt")
+        jumps = ("upstream-ndk", "d12:ndk:D12.Jumps", "d12-D12.Jumps.xml")
+        for arguments in ((*pixels, app(frame), "d12_candidates", {"actual": frame}),
+                          program("fdsan", 0, d12_program.VALUES["fdsan"]), program("cpu", 0, "cpu=2,2,2"),
+                          (*jumps, good, "d12_ndk", done)):
+            with self.subTest(right=arguments):
+                self.assertIsNone(verdict(*arguments)[1])
+        for arguments in ((*pixels, app(wrong), "d12_candidates", {"actual": wrong}),
+                          (*pixels, app(wrong), "d12_candidates", {"actual": frame}),
+                          (*pixels, app(frame, code=0), "d12_candidates", {"actual": frame}),
+                          (*pixels, app(frame, name="d12-pixels-mutant"), "d12_candidates", {"actual": frame}),
+                          (*pixels, None, "d12_candidates", {"actual": frame}),
+                          (*pixels, app(frame), "d12_candidates", {"error": "lost"}),
+                          program("fdsan", 1, d12_program.VALUES["fdsan"]), program("fdsan", 0, "owned=1"),
+                          program("fdsan", 0, d12_program.VALUES["fdsan"], raw="owned=1"),
+                          program("cpu", 0, "cpu=2,1,2"), program("cpu", 0, "cpu=0,0,0"), program("cpu", 0, ""),
+                          (*jumps, failed, "d12_ndk", done), (*jumps, None, "d12_ndk", done),
+                          (*jumps, xml.format("Stack", ""), "d12_ndk", done), (*jumps, "<cut", "d12_ndk", done),
+                          (*jumps, good, "d12_ndk", {"status": "signal", "receipt": {}})):
+            with self.subTest(wrong=arguments):
+                self.assertIsNotNone(verdict(*arguments)[1])
+
+        # A function that stands on such a case falls with it, also when the platform was not healthy.
+        case, function = "d12:ndk:D12.Jumps", "forward:libc:siglongjmp"
+        row = verdict(*jumps, good, "d12_ndk", done)[0]
+        bad = verdict(*jumps, failed, "d12_ndk", done)[0]
+        for results, environment, message in (({case: row}, set(), None), ({case: bad}, set(), f"Value mismatch: {function}"),
+                                              ({}, set(), f"Value mismatch: {function}"),
+                                              ({case: row}, {case}, f"Value mismatch: {function}")):
+            result, = derived.receipts(Path("missing"), "fixed", results, environment, {function})
+            self.assertEqual(measurement_error(function, result, set()), message)
+
+    def test_missing_guest_case_is_an_error_of_the_summary(self):
+        declared = {"boot:android17-x86_64", "program:arm64-numeric", "gfx:gles-readback", "d12:program:cpu",
+                    "d12:ndk:D12.Jumps"}
+        with tempfile.TemporaryDirectory() as temp:
+            done, errors, results = collect_receipts(Path(temp), "fixed", declared, None)
+        self.assertEqual((done, results), (set(), {}))
+        for message in ("Missing receipt shard: app", "Missing receipt shard: program", "Missing receipt shard: upstream-ndk",
+                        "Missing guest case receipt: gfx:gles-readback", "Missing guest case receipt: d12:program:cpu",
+                        "Missing guest case receipt: d12:ndk:D12.Jumps"):
+            self.assertIn(message, errors)
+
     def test_whole_suite_item_needs_every_active_case(self):
         import derived
         item, names_ = "app:ndk-tests-apk", ["A.One", "A.Two"]
@@ -281,6 +361,12 @@ class CoveragePolicy(unittest.TestCase):
                                 (dict(listed[key], cases=["Signal.Gone"]), "expected one source file")):
             with self.assertRaisesRegex(ValueError, message):
                 derived.verify_sources(bt, {key: change})
+        # The D12 cases are in one file, so another case that calls the function is no evidence.
+        guest = listed["forward:libc:siglongjmp"]
+        for change, message in ((dict(guest, call="pthread_detach"), "no longer calls pthread_detach"),
+                                (dict(guest, cases=["D12.StackTop"]), "expected one source file")):
+            with self.assertRaisesRegex(ValueError, message):
+                derived.verify_sources(bt, {"forward:libc:siglongjmp": change})
         checked = names((Path(__file__).parent / "checked.txt").read_text(), "checked")
         self.assertLessEqual(derived.keys(), checked)
 
@@ -740,7 +826,7 @@ class CoveragePolicy(unittest.TestCase):
                 "mock:builder:shared_a", "mock:direct-return32:libvulkan:vkMapMemory"}
         counts = measured_counts(done)
         self.assertEqual(counts, {"resolver-only": 1, "mock-abi": 1, "direct-adaptor": 1, "direct-return32": 1, "custom-activity": 1, "builder-route": 1, "upstream": 2,
-                                  "app-scenarios": 2, "boot-program": 2, "other": 1})
+                                  "app-scenarios": 2, "boot-program": 2, "variable-contents": 1, "other": 0})
         self.assertEqual(sum(counts.values()), len(done))
 
     def test_device_scenario_cannot_disappear(self):
@@ -1236,6 +1322,9 @@ class CoveragePolicy(unittest.TestCase):
                   for key in names((here / name).read_text(), name) if key.startswith("var:")}
         self.assertEqual(listed, set(resolve.variables()))
         self.assertFalse(resolve.selected() & resolve.candidates())
+        # A checked name of these libraries is looked up in the run that must succeed.
+        checked = names((here / "checked.txt").read_text(), "checked")
+        self.assertEqual(resolve.selected(), {key for key in checked if resolve.KEY.fullmatch(key)})
 
     def test_candidate_lookups_are_kept_apart_from_required_ones(self):
         from unittest import mock
@@ -1504,7 +1593,7 @@ class CoveragePolicy(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/dynamic-manifest.json results/dynamic", workflow)
         self.assertIn("mock:builder custom-activity proc remaining-callback aggregate-return "
-                      "from-other-cases from-host-test whole-suite; do", workflow)
+                      "from-other-cases from-host-test whole-suite var typed-graphics callback-structure itf gfx d12:app d12:program d12:ndk from-guest-case; do", workflow)
         # Both follow-up generators modify the same test-only module; after
         # integration neither may hide the other's source or selected keys.
         from remaining_forwarding import selected as remaining_selected, add_test_sources as add_remaining
@@ -1751,6 +1840,63 @@ class CoveragePolicy(unittest.TestCase):
         self.assertIsInstance(actual, dict)
         self.assertRegex(digest, r"^[0-9a-f]{64}$")
 
+    def test_d12_host_cases_count_only_from_their_raw_output(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        import remaining_forwarding as remaining
+        from remaining_forwarding import FILES, WORDS, attempt_cases, d12_audio, d12_camera, d12_heap
+        plan = attempt_cases()
+        callback = "forward:libcamera2ndk:ACameraDevice_createCaptureSession"
+        shared, table = d12_camera.SHARED_KEY, "itf:libOpenSLES:SLPlay::GetDuration"
+        heap, older = next(iter(d12_heap.CASES)), "forward:libaaudio:AAudioStreamBuilder_setDataCallback"
+        self.assertIn(table, d12_audio.ALL)
+        keys = {callback, shared, table, heap, older}
+
+        def raw(key, value=7, field="wrapped", null=True):
+            spec = plan[key]
+            name = f"{spec['suite']}.{spec['test']}"
+            encode = lambda word: f"2,1,{word:x}," + "0," * (WORDS - 3)
+            lines = [f"[ RUN      ] {name}"]
+            for i in (0, 1):
+                lines.append(f"C_REMAIN\t{key}\t{i}\t{encode(7)}\t{encode(value)}")
+                if value != 7:
+                    lines.append("a/fake.cc:12: Failure")
+                if key == shared:
+                    lines.append(f"D12_FIELD\t{spec['test']}\t{d12_camera.SHARED_FIELD}\t{i}\t{field}")
+            if null and key != heap:
+                lines.append(f"D12_NULL {spec['test']} 1")
+            lines.append(f"[{'OK' if value == 7 else 'FAILED':>8}  ] {name} (1 ms)")
+            return "\n".join(lines) + "\n"
+
+        def verdicts(accepted=keys, drop=None, exits=None, **changed):
+            with tempfile.TemporaryDirectory() as temp:
+                out = Path(temp)
+                (out / "manifest.json").write_text(json.dumps(
+                    {"cases": plan, "fixture_sha256": dict.fromkeys(FILES, "0" * 64)}))
+                (out / "statuses.json").write_text(json.dumps(dict.fromkeys(remaining.cases(), "observed")))
+                rows_ = {}
+                for key in keys:
+                    text = raw(key, **changed.get("texts", {}).get(key, {}))
+                    if key != drop:
+                        (out / f"{plan[key]['suite']}.{plan[key]['test']}.txt").write_text(text)
+                    if key != older:
+                        rows_[key] = {"exit": 0, "status": "observed", "verdict": "observed", **(exits or {}).get(key, {})}
+                (out / "d12-results.json").write_text(json.dumps({"known_wrong_sha256": "", "rows": rows_}))
+                return {row["entry"]: measurement_error(row["entry"], row, set())
+                        for row in remaining.receipts(out, accepted)}
+
+        self.assertEqual(verdicts(), dict.fromkeys(keys))
+        self.assertEqual(verdicts(accepted={table}), {table: None})
+        for key in (callback, shared, table, heap):
+            for change in ({"drop": key}, {"texts": {key: {"value": 8}}}, {"exits": {key: {"exit": 1}}},
+                           {"exits": {key: {"exit": -11}}}, {"exits": {key: {"status": "mismatch"}}},
+                           {"exits": {key: {"verdict": "known-wrong"}}}):
+                with self.subTest(key=key, change=change):
+                    found = verdicts(**change)
+                    self.assertTrue(found.pop(key).startswith("Unverified: "))
+                    self.assertEqual(found, dict.fromkeys(keys - {key}))
+        self.assertIsNotNone(verdicts(texts={shared: {"field": "empty"}})[shared])
+        self.assertIsNotNone(verdicts(texts={callback: {"null": False}})[callback])
+
     def test_d12_known_wrong_jni_case_reaches_the_c9_gate(self):
         import d12_known
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
@@ -1950,8 +2096,8 @@ class CoveragePolicy(unittest.TestCase):
         pending=names((here/"not-yet-tested.txt").read_text(),"pending")
         checked=names((here/"checked.txt").read_text(),"checked")
         # Check both merge orders without changing any actual ledger.
-        # The same ordinary C10 candidates remain pending; #93 alone
-        # records the two already measured ANGLE entries.
+        # Registered candidates are in the checked list; the two ANGLE
+        # entries were measured before them.
         platform = {k for k, v in catalog.items() if v[1] == "platform-specific"}
         self.assertEqual(len(platform), 58)
         prior_pending = pending | platform | C9_ANGLE
@@ -1966,7 +2112,12 @@ class CoveragePolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "candidate or unrelated"):
             candidate = next(k for k, v in catalog.items() if v[2].startswith("candidate-"))
             check_catalog_partition(catalog, prior_pending-{candidate},
-                                    prior_checked, {candidate})
+                                    prior_checked-{candidate}, {candidate})
+        # A candidate is in one of the two lists: not in both, and not in neither.
+        for lists, message in (((prior_pending|{candidate}, prior_checked|{candidate}), "both checked and pending"),
+                               ((prior_pending-{candidate}, prior_checked-{candidate}), "inventory changed")):
+            with self.assertRaisesRegex(ValueError, message):
+                check_catalog_partition(catalog, *lists, set())
         self.assertRaises(ValueError, excluded_graphics,
                           "proc:vulkan:vkFake*\t2\t0123456789abcdef\tNot an exact row")
         self.assertEqual(len(GROUPS),6)
@@ -2026,8 +2177,8 @@ class CoveragePolicy(unittest.TestCase):
                              if "#" not in key),2726)
         self.assertEqual(len(scenarios),5)
         self.assertTrue({k.partition("#")[0] for k in scenarios} <= candidates)
-        self.assertTrue(candidates <= pending)
-        self.assertFalse(candidates & checked)
+        self.assertTrue(candidates <= pending | checked)
+        self.assertFalse(candidates & pending & checked)
         self.assertEqual(candidates,{k for k,v in catalog.items() if v[2].startswith("candidate-")})
 
         # A parser-only unit control models receipt framing. It does NOT
@@ -2198,6 +2349,24 @@ class CoveragePolicy(unittest.TestCase):
                 exit_path.write_text(json.dumps({"completed":True,"returncode":-signal.SIGTERM}))
                 self.assertTrue(c10.summary(root,inventory))
 
+        self.check_c10_entry_needs_all_receipts(c10)
+
+        # A known wrong scenario keeps its entry pending, like a known wrong entry.
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_dir=Path(tmp)/"mock"
+            mock_dir.mkdir()
+            file=mock_dir/"c10-known-wrong.json"
+            scenario=value+"#unit-scenario"
+            file.write_text(policy_text({scenario:examples[value]}))
+            with (mock.patch.object(c10,"HERE",mock_dir),mock.patch.object(c10,"KNOWN_WRONG",file),
+                  mock.patch.object(c10,"GROUPS",("fixture",)),
+                  mock.patch.object(c10,"case_specs",return_value={**specs,scenario:specs[value]})):
+                (Path(tmp)/"not-yet-tested.txt").write_text(value+"\n")
+                self.assertEqual(set(c10.load_policy()[0]),{scenario})
+                (Path(tmp)/"not-yet-tested.txt").write_text("")
+                with self.assertRaisesRegex(ValueError,"must stay in not-yet-tested"):
+                    c10.load_policy()
+
         # The real policy is read-only and must always validate against
         # the current ordinary candidate specs, whether empty or populated
         # by a later review of actual CI receipts.
@@ -2205,6 +2374,61 @@ class CoveragePolicy(unittest.TestCase):
         self.assertRegex(digest,r"^[0-9a-f]{64}$")
         self.assertIsInstance(actual_policy,dict)
 
+
+    def check_c10_entry_needs_all_receipts(self,c10):
+        """An entry with a scenario in another group counts only if both receipts are equal."""
+        from unittest import mock
+        entry,scenario="proc:vulkan:unit_entry","proc:vulkan:unit_entry#unit-chain"
+        specs={"one":{entry:{"test":"DISABLED_DigitalisC10one.Entry","vectors":2}},
+               "two":{scenario:{"test":"DISABLED_DigitalisC10two.Chain","vectors":2}}}
+        def raw(key,spec,value):
+            words=lambda v:",".join(format(w,"x") for w in [len(v),*v])+","
+            lines=["[ RUN      ] "+spec["test"]]
+            for i in range(2):
+                lines.append(f"C10\t{key}\t{i}\t{words([1,1,7])}\t{words([1,1,value])}")
+                if value!=7:lines.append("fixture.h:1: Failure")
+            lines.append(("[       OK ] " if value==7 else "[  FAILED  ] ")+spec["test"]+" (1 ms)")
+            return "\n".join(lines)+"\n"
+        def verdict(bad=None,change=lambda root:None):
+            with tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                for group,cases in specs.items():
+                    out=root/f"android-c10-results-{group}"
+                    out.mkdir()
+                    rows=[]
+                    for key,spec in cases.items():
+                        text,code=raw(key,spec,8 if key==bad else 7),int(key==bad)
+                        (out/(spec["test"]+".txt")).write_text(text)
+                        (out/(spec["test"]+".exit.json")).write_text(json.dumps({"completed":True,"returncode":code}))
+                        rows.append(c10.classify(c10.parse(text,key,spec,code),spec,{}))
+                    (out/"results.json").write_text(json.dumps(rows))
+                    (out/"manifest.json").write_text(json.dumps(
+                        {"cases":cases,"negative":{},"fixture_sha256":{"fixture.cc":"0"*64}}))
+                change(root)
+                row,=c10.accepted_receipts(root,{entry})
+                return measurement_error(entry,row,set())
+        def damage(name,text=None):
+            def change(root):
+                path=root/name
+                path.unlink() if text is None else path.write_text(text)
+            return change
+        with (mock.patch.object(c10,"GROUPS",("one","two")),
+              mock.patch.object(c10,"case_specs",side_effect=lambda group:specs[group]),
+              mock.patch.object(c10,"negative_specs",return_value={})):
+            self.assertEqual(set(c10.entry_receipts()[entry]),{entry,scenario})
+            self.assertIsNone(verdict())
+            chain="android-c10-results-two/DISABLED_DigitalisC10two.Chain"
+            for bad,change in ((entry,None),(scenario,None),(None,damage(chain+".txt")),(None,damage(chain+".exit.json")),
+                               (None,damage(chain+".exit.json",'{"completed":true,"returncode":1}')),
+                               (None,damage(chain+".txt",raw(scenario,specs["two"][scenario],8))),
+                               (None,damage("android-c10-results-two/results.json","[]")),
+                               (None,damage("android-c10-results-one/manifest.json"))):
+                with self.subTest(bad=bad,change=change):
+                    self.assertIn(f"Unverified: {entry}",verdict(bad,change or (lambda root:None)))
+        with (mock.patch.object(c10,"GROUPS",("two",)),
+              mock.patch.object(c10,"case_specs",side_effect=lambda group:specs[group]),
+              self.assertRaisesRegex(ValueError,"without the values of its entry")):
+            c10.entry_receipts()
 
     def test_c9_all_prepare_paths_write_exact_fixtures(self):
         import hashlib
@@ -2417,7 +2641,7 @@ class CoveragePolicy(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/remaining-manifest.json results/remaining", workflow)
         self.assertIn("custom-activity proc remaining-callback aggregate-return "
-                      "from-other-cases from-host-test whole-suite; do", workflow)
+                      "from-other-cases from-host-test whole-suite var typed-graphics callback-structure itf gfx d12:app d12:program d12:ndk from-guest-case; do", workflow)
 
     def test_custom_receipts_exact_vector_count_and_separate_methods(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Expected values of the D12 app cases, separate from the registry until they are measured."""
+"""Expected values of the D12 app cases."""
 import re
 
 import d12_known

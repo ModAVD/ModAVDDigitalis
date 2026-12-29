@@ -439,16 +439,23 @@ def measured_counts(done):
     result = base_measured_counts(done)
     from custom_forwarding import callback_keys, window_keys
     from dynamic_forwarding import selected as dynamic_selected
-    from remaining_forwarding import callback_keys as ordinary_callbacks, AGGREGATE
+    from remaining_forwarding import callback_keys as ordinary_callbacks, AGGREGATE, D12_KEYS
     from c9_jni import cases as c9_jni_cases
     from c9_procs import cases as c9_proc_cases, GROUPS as c9_proc_groups
+    from c10_receipts import entry_receipts as c10_entries
+    import d12_receipts
+    guest_cases = set().union(*map(d12_receipts.items, d12_receipts.SHARDS)) - {d12_receipts.FRAME}
     for category, keys in (("custom-callback", callback_keys()),
                            ("custom-window-lock", window_keys()),
                            ("dynamic-procedure", dynamic_selected()),
                            ("ordinary-callback", ordinary_callbacks()),
                            ("aggregate-return", {AGGREGATE}),
+                           ("callback-structure-or-interface-table", D12_KEYS),
+                           ("variable-contents", {key for key in done if key.startswith("var:")}),
                            ("from-other-cases", derived.keys() - {"app:ndk-tests-apk", "program:ndk-program-tests-dynamic"}),
                            ("jni-abi", set(c9_jni_cases())),
+                           ("typed-graphics", set(c10_entries())),
+                           ("guest-case", guest_cases),
                            ("ordinary-scalar-procedure", set().union(*(set(c9_proc_cases(g)) for g in c9_proc_groups)))):
         count = len(done & keys)
         if count:
@@ -473,8 +480,8 @@ def collect_receipts(directory, image, declared, corrupt):
     custom_keys = custom_selected() & declared
     from dynamic_forwarding import receipts as dynamic_receipts, selected as dynamic_selected
     dynamic_keys = dynamic_selected() & declared
-    from remaining_forwarding import receipts as remaining_receipts, selected as remaining_selected
-    remaining_keys = remaining_selected() & declared
+    from remaining_forwarding import receipts as remaining_receipts, attempt_cases as remaining_cases
+    remaining_keys = set(remaining_cases()) & declared
     # Candidate C9 keys stay pending on the initial measurement. If a
     # reviewed later commit registers exact successful keys, only their
     # independent hosted raw receipts may count, never an address lookup
@@ -488,6 +495,16 @@ def collect_receipts(directory, image, declared, corrupt):
     if (sum(map(len, c9_groups.values())) != len(c9_keys)
             or c9_keys & (mock_keys | custom_keys | dynamic_keys | remaining_keys)):
         raise ValueError("Overlapping C9 candidate or previous mock keys")
+    # Typed structures, chains and callbacks of the graphics libraries. Some
+    # entries need the receipts of two groups.
+    from c10_receipts import entry_receipts as c10_entries, accepted_receipts as c10_receipts
+    c10_keys = set(c10_entries()) & declared
+    if c10_keys & (mock_keys | custom_keys | dynamic_keys | remaining_keys | c9_keys):
+        raise ValueError("Overlapping C10 and earlier mock keys")
+    # Guest cases that a shard runs beside its own results.
+    import d12_receipts
+    guest_groups = {shard: set(d12_receipts.items(shard)) & declared for shard in d12_receipts.SHARDS}
+    guest_keys = set().union(*guest_groups.values())
     if (mock_keys & custom_keys or dynamic_keys & (mock_keys | custom_keys)
             or remaining_keys & (mock_keys | custom_keys | dynamic_keys)):
         raise ValueError("Overlapping scalar, custom, dynamic or ordinary callback mock entries")
@@ -500,12 +517,13 @@ def collect_receipts(directory, image, declared, corrupt):
     upstream_keys = set().union(*upstream_groups.values())
     resolve_keys = resolve_check.selected() & declared
     program_keys = PROGRAM_KEYS & declared
-    assignments = {"boot": boot_keys, "app": declared - boot_keys - program_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - c9_keys - upstream_keys - resolve_keys - derived_keys}
-    if program_keys:
+    assignments = {"boot": boot_keys, "app": declared - boot_keys - program_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - c9_keys - c10_keys - upstream_keys - resolve_keys - derived_keys - guest_keys}
+    if program_keys or guest_groups["program"]:
         assignments["program"] = program_keys
     if resolve_keys:
         assignments["upstream-resolve"] = resolve_keys
-    assignments.update({f"upstream-{suite}": keys for suite, keys in upstream_groups.items() if keys})
+    assignments.update({f"upstream-{suite}": keys for suite, keys in upstream_groups.items()
+                        if keys or guest_groups.get(f"upstream-{suite}")})
     for shard, expected_keys in assignments.items():
         path = directory / f"android-{image}-{shard}" / "receipt.json"
         if not path.is_file():
@@ -515,9 +533,10 @@ def collect_receipts(directory, image, declared, corrupt):
         if receipt.get("shard") != shard:
             errors.append(f"Wrong shard identity: {path}")
             continue
+        shard_keys = expected_keys | guest_groups.get(shard, set())
         environment = health_errors(receipt.get("platform_health"), path.parent, require_prior=shard != "boot")
         if environment:
-            failed_platform.update(expected_keys)
+            failed_platform.update(shard_keys)
             errors.extend(f"{shard}: environment failure: {error}" for error in environment)
         else:
             print(f"{shard}: stable platform: {receipt['platform_health']['start']}")
@@ -525,7 +544,7 @@ def collect_receipts(directory, image, declared, corrupt):
         if shard == "program":
             setup = receipt.get("bridge_setup", {})
             if setup.get("status") != "observed" or not same_value(setup.get("expected"), setup.get("actual")):
-                failed_platform.update(expected_keys)
+                failed_platform.update(shard_keys)
                 errors.append(f"{shard}: actual default bridge setup did not verify")
             try:
                 program_report = json.loads((path.parent / "argv0/results.json").read_text())
@@ -547,7 +566,7 @@ def collect_receipts(directory, image, declared, corrupt):
         if shard.startswith("upstream-"):
             setup = receipt.get("bridge_setup", {})
             if setup.get("status") != "observed" or not same_value(setup.get("expected"), setup.get("actual")):
-                failed_platform.update(expected_keys)
+                failed_platform.update(shard_keys)
                 errors.append(f"{shard}: actual default bridge setup did not verify")
             suite = shard.removeprefix("upstream-")
             try:
@@ -657,7 +676,7 @@ def collect_receipts(directory, image, declared, corrupt):
             errors.append(f"Missing/invalid ordinary graphics results: {exc}")
     if remaining_keys:
         try:
-            for row in remaining_receipts(directory / "android-mock-forwarding/remaining"):
+            for row in remaining_receipts(directory / "android-mock-forwarding/remaining", remaining_keys):
                 key = row["entry"]
                 if key not in remaining_keys or key in results:
                     errors.append(f"Duplicate/unassigned ordinary callback result: {key}")
@@ -686,6 +705,36 @@ def collect_receipts(directory, image, declared, corrupt):
                 errors.append(f"Missing accepted C9 receipt: {key}")
         except (ValueError, KeyError, OSError) as exc:
             errors.append(f"Missing/invalid C9 exact raw results: {exc}")
+    if c10_keys:
+        try:
+            for row in c10_receipts(directory, c10_keys):
+                key = row["entry"]
+                if key in results:
+                    errors.append(f"Duplicate C10 result: {key}")
+                    continue
+                if key == corrupt:
+                    row["actual"] = {"deliberately_corrupted": True}
+                results[key] = row
+        except (ValueError, KeyError, OSError) as exc:
+            errors.append(f"Missing/invalid C10 results: {exc}")
+        for key in sorted(c10_keys - results.keys()):
+            errors.append(f"Missing C10 receipt: {key}")
+    for shard, accepted in guest_groups.items():
+        if not accepted:
+            continue
+        try:
+            for row in d12_receipts.receipts(directory / f"android-{image}-{shard}", shard, accepted):
+                key = row["entry"]
+                if key in results:
+                    errors.append(f"Duplicate guest case result: {key}")
+                    continue
+                if key == corrupt:
+                    row["actual"] = {"deliberately_corrupted": True}
+                results[key] = row
+        except (ValueError, KeyError, OSError) as exc:
+            errors.append(f"Missing/invalid guest case results of {shard}: {exc}")
+        for key in sorted(accepted - results.keys()):
+            errors.append(f"Missing guest case receipt: {key}")
     if derived_keys & results.keys():
         raise ValueError("A derived item also has a receipt of its own")
     try:
