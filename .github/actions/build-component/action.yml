@@ -52,7 +52,14 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        "$RUNNER_TEMP/packaging/scripts/free-runner-disk.sh" modavd-digitalis
+        # Deleting the preinstalled software takes 3 to 6 minutes. The runner has 85 GB free without it, and swap and
+        # build together use about 23 GB. Only delete when space is short; the rest of the script always runs.
+        file="$RUNNER_TEMP/packaging/scripts/free-runner-disk.sh"
+        test "$(grep -Fxc 'sudo rm -rf \' "$file")" = 1
+        test "$(grep -Fxc 'sudo apt-get clean' "$file")" = 1
+        sed -i -e '/^sudo rm -rf \\$/i\if (( $(df -k --output=avail / | tail -n 1) < 40 * 1024 * 1024 )); then' \
+          -e '/^sudo apt-get clean$/i\fi' "$file"
+        "$file" modavd-digitalis
         sudo apt-get update -qq
         sudo apt-get install -y -qq --no-install-recommends binutils e2fsprogs erofs-utils jq
     # Only the measured upstream pin is cacheable. A new
@@ -168,6 +175,7 @@ runs:
       shell: bash
       run: |
         "$RUNNER_TEMP/packaging/scripts/build.sh" "$DIGITALIS_WORK/aosp" "$DIGITALIS_WORK/framework-libs"
+        df -h "$DIGITALIS_WORK"
     - name: Build only the Android forwarding host test
       if: inputs.android-mocks-only == 'true'
       shell: bash
@@ -179,6 +187,7 @@ runs:
         # pipefail, a failing build still fails even if tee succeeds.
         bash "$tools/build-android-mocks.sh" "$DIGITALIS_WORK/aosp" "$DIGITALIS_WORK/framework-libs" \
           2>&1 | tee "$RUNNER_TEMP/android-forward-build.log"
+        df -h "$DIGITALIS_WORK"
     - name: Run the host tests
       if: inputs.android-mocks-only != 'true'
       shell: bash
@@ -190,6 +199,10 @@ runs:
         test "$(grep -Fxc '  return "$status"' "$file")" = 1
         sed -i '/^  return "\$status"$/i\  printf "%s\\n" "$status" > "${report_dir}/${name}.exit"' "$file"
         mkdir -p "$reports"
+        # Two tests crash a child on purpose. The runner's default handler then reads that whole process for a dump
+        # nobody collects, which took one test up to 5 minutes. A piped handler ignores the size limit, so set both.
+        sudo sysctl -q -w kernel.core_pattern=core
+        ulimit -c 0
         status=0
         "$file" "$DIGITALIS_WORK/aosp" "$reports" || status=$?
         printf '%s\n' "$status" > "$reports/overall.exit"
