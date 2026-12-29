@@ -93,6 +93,14 @@ void InitGuestSignalHandling();
 // Register HandleHostSignal for fault signals (SIGSEGV, SIGBUS) so that
 // FaultyLoad/FaultyStore recovery works before guest code sets up handlers.
 void ClaimHostFaultSignals();
+
+#if defined(__x86_64__)
+// Call this first for a host signal. Returns true if native code has called a guest function by its
+// address, which only is an error for x86_64. Then the signal handler has to return: the function
+// runs after that, in place of the call, and not in the signal handler.
+// Otherwise returns false and does nothing.
+bool RedirectNativeCallToGuest(int sig, const siginfo_t* info, void* context);
+#endif
 #endif
 // endregion
 

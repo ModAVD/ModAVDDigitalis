@@ -60,6 +60,9 @@
 #include "berberis/guest_abi/guest_call.h"
 #include "berberis/guest_loader/guest_loader.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
+// region digitalis
+#include "berberis/guest_os_primitives/guest_signal.h"
+// endregion
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/jni/jni_trampolines.h"
 #include "berberis/native_activity/native_activity_wrapper.h"
@@ -734,6 +737,18 @@ bool native_bridge_isCompatibleWith(uint32_t bridge_version) {
 
 android::NativeBridgeSignalHandlerFn native_bridge_getSignalHandler(int signal) {
   LOG_NB("native_bridge_getSignalHandler(signal=%d)", signal);
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  // The runtime calls this handler before all that were set by sigaction. HandleHostSignal does the
+  // same, but only if it gets the signal. A crash reporter that was started later, like the one of
+  // WebView, takes a call to a guest function for a crash.
+  if (signal == SIGSEGV) {
+    return [](int sig, siginfo_t* info, void* context) {
+      return berberis::RedirectNativeCallToGuest(sig, info, context);
+    };
+  }
+#endif
+  // endregion
   return nullptr;
 }
 

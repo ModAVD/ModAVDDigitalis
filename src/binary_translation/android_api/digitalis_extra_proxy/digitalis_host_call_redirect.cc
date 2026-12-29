@@ -47,6 +47,7 @@
 
 #include "berberis/base/tracing.h"
 #include "berberis/guest_loader/guest_loader.h"
+#include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/runtime_library/runtime_library.h"
@@ -105,8 +106,22 @@ bool RedirectHostSystemLibCallToGuest(ThreadState* state) {
   CPUState& cpu = GetCPUState(*state);
   void* host_pc = ToHostAddr<void>(GetInsnAddr(cpu));
   Dl_info info;
-  if (dladdr(host_pc, &info) == 0 || info.dli_sname == nullptr || info.dli_fname == nullptr ||
-      info.dli_saddr != host_pc) {
+  if (dladdr(host_pc, &info) == 0) {
+    return false;
+  }
+  // A guest function in the GOT of a host library passes its arguments on to the host function it
+  // has replaced. These come from host code, and the result goes there. So the guest's copy would be
+  // wrong: the two differ in struct stat, open flags and what is executable after mmap, and each
+  // knows its own handles and function pointers only.
+  // For strlen and the like the GOT has one of several implementations, which has no name.
+  const auto* execution = GetGuestThread(*state)->guest_call_execution();
+  if (execution != nullptr && execution->called_by_address &&
+      (info.dli_sname == nullptr || info.dli_saddr == host_pc)) {
+    TRACE("Guest function called by host code calls %p in host %s", host_pc, info.dli_fname);
+    CallNativeFunction(state);
+    return true;
+  }
+  if (info.dli_sname == nullptr || info.dli_fname == nullptr || info.dli_saddr != host_pc) {
     return false;
   }
   if (!IsHostSystemLibPath(info.dli_fname)) {

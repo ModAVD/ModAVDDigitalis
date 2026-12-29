@@ -26,11 +26,17 @@
 
 namespace berberis {
 
-void ExecuteGuestCall(ThreadState* state) {
+// region digitalis
+// void ExecuteGuestCall(ThreadState* state) {
+void ExecuteGuestCall(ThreadState* state, bool called_by_address) {
+  // endregion
   CHECK(state);
   auto* thread = GetGuestThread(*state);
   GuestCallExecution guest_call_execution{.parent = thread->guest_call_execution(),
-                                          .sp = GetStackRegister(GetCPUState(*state))};
+                                          .sp = GetStackRegister(GetCPUState(*state)),
+                                          // region digitalis
+                                          .called_by_address = called_by_address};
+  // endregion
 
   // ATTENTION: don't save/restore signal mask, this is done by guest!
   sigsetjmp(guest_call_execution.buf, 0);

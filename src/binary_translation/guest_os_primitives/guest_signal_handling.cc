@@ -37,7 +37,13 @@
 #include "berberis/base/config_globals.h"
 #include "berberis/base/forever_alloc.h"
 #include "berberis/base/host_signal.h"
+// region digitalis
+#include "berberis/base/scoped_errno.h"
+// endregion
 #include "berberis/base/tracing.h"
+// region digitalis
+#include "berberis/guest_os_primitives/guest_map_shadow.h"
+// endregion
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
@@ -46,6 +52,7 @@
 #include "berberis/guest_state/guest_state_opaque.h"
 // region digitalis
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/runtime_library/runtime_library.h"
 // endregion
 #include "berberis/runtime_primitives/crash_reporter.h"
 #include "berberis/runtime_primitives/interpret_helpers.h"
@@ -160,6 +167,11 @@ static thread_local int g_handle_host_signal_depth = 0;
 void HandleHostSignal(int sig, siginfo_t* info, void* context) {
   ucontext_t* ucontext = std::bit_cast<ucontext_t*>(context);
   // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  if (RedirectNativeCallToGuest(sig, info, context)) {
+    return;
+  }
+#endif
   ++g_handle_host_signal_depth;
   int depth = g_handle_host_signal_depth;
   // endregion
@@ -886,6 +898,82 @@ void ClaimHostFaultSignals() {
     }
   }
 }
+
+#if defined(__x86_64__)
+namespace {
+
+// Whether the instruction that ends here is a call: e8 (rel32) or ff /2 (register or memory). Reads
+// the last 7 bytes at most.
+bool IsBehindCall(const uint8_t* end) {
+  if (end[-5] == 0xe8) {
+    return true;
+  }
+  for (int size = 2; size <= 7; size++) {
+    const uint8_t* insn = end - size;
+    const int mod = insn[1] >> 6, reg = insn[1] >> 3 & 7, rm = insn[1] & 7;
+    if (insn[0] != 0xff || reg != 2) {
+      continue;
+    }
+    int expected_size = 2;
+    int base = rm;
+    if (mod != 3 && rm == 4) {
+      if (size == 2) {
+        continue;
+      }
+      base = insn[2] & 7;  // From the SIB byte.
+      expected_size = 3;
+    }
+    if (mod == 1) {
+      expected_size += 1;
+    } else if (mod == 2 || (mod == 0 && base == 5)) {
+      expected_size += 4;
+    }
+    if (size == expected_size) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+// On a device a library may put the address of one of its functions into the GOT of a system
+// library, or pass it on by some other way the loader and JNI know nothing about, and have native
+// code call it. Here native code is x86_64, and guest code is not executable for the host. So the
+// call faults on the first instruction, with everything still as the caller has left it.
+//
+// All that happens in the signal handler is to let the thread continue in a function of ours, with
+// the address of the guest function in a register that has no meaning in a call. Whatever needs
+// memory or may take long, like attaching the thread or translating the function, runs there.
+//
+// Each such call costs a signal, some 1.5 us. To save it, the caller would need another address, but
+// the one it has is data that the guest has written and may check.
+bool RedirectNativeCallToGuest(int sig, const siginfo_t* info, void* context) {
+  auto* ucontext = static_cast<ucontext_t*>(context);
+  const uintptr_t pc = GetHostRegIP(ucontext);
+  auto& gregs = ucontext->uc_mcontext.gregs;
+  // Bit 4 of the page fault error code is set for an instruction fetch.
+  if (sig != SIGSEGV || info->si_code != SEGV_ACCERR || ToGuestAddr(info->si_addr) != pc ||
+      (gregs[REG_ERR] & 0x10) == 0 || pc % 4 != 0 ||
+      !GuestMapShadow::GetInstance()->IsExecutable(pc, 4)) {
+    return false;
+  }
+  ScopedErrno scoped_errno;
+  // Translated code never branches to the address of guest code. If it does, something is broken.
+  GuestThread* thread = FindCurrentThread();
+  if (thread != nullptr && GetResidence(*thread->state()) == kInsideGeneratedCode) {
+    return false;
+  }
+  // The same if this is no call, but a return to a damaged address, for example.
+  const auto* stack = reinterpret_cast<const uint8_t* const*>(gregs[REG_RSP]);
+  if (!IsReadable(stack) || !IsReadable(*stack - 8) || !IsBehindCall(*stack)) {
+    return false;
+  }
+  gregs[REG_R11] = pc;
+  SetHostRegIP(ucontext, reinterpret_cast<uintptr_t>(&berberis_entry_NativeCallsGuest));
+  return true;
+}
+#endif
 #endif
 // endregion
 

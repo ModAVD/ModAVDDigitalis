@@ -28,6 +28,7 @@ cc_library_static {
     arch: {
         x86_64: {
             srcs: [
+                "native_calls_x86_64.cc",
                 "translator_x86_64.cc",
             ],
             header_libs: [

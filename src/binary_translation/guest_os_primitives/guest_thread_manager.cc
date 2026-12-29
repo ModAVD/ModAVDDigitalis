@@ -178,6 +178,16 @@ GuestThread* GetCurrentGuestThread() {
   return AttachCurrentThread(true, &attached);
 }
 
+// region digitalis
+GuestThread* FindCurrentThread() {
+  if (GuestThread* thread = g_current_thread) {
+    return thread;
+  }
+  ScopedSignalBlocker signal_blocker;
+  return GuestThreadMap::GetInstance()->FindThread(GettidSyscall());
+}
+// endregion
+
 void ResetCurrentGuestThreadAfterFork(GuestThread* thread) {
   // The libc proxy gets here after the host atfork handlers have returned.
   // A signal would look up the current thread in the table we are resetting.

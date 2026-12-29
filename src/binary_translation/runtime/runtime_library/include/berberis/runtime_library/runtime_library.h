@@ -86,7 +86,22 @@ void RunMain(GuestAddr entry_point,
 
 void RunGuestCall(GuestAddr pc, GuestArgumentBuffer* buf);
 
-void ExecuteGuestCall(ThreadState* state);
+// region digitalis
+// void ExecuteGuestCall(ThreadState* state);
+// called_by_address: see GuestCallExecution.
+void ExecuteGuestCall(ThreadState* state, bool called_by_address = false);
+
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+// Runs the guest function at r11 for native code that has just called it, and returns there. The
+// arguments are where native code puts them, whatever the type of the function is.
+// See RedirectNativeCallToGuest.
+extern "C" void berberis_entry_NativeCallsGuest();
+
+// The other way round: the guest has just branched to the native function at its PC, with arguments
+// for a guest function of the same type. Calls it and returns to the guest's link register.
+void CallNativeFunction(ThreadState* state);
+#endif
+// endregion
 
 // region digitalis
 // Optional hook invoked by berberis_HandleNoExec before it raises SIGSEGV. A
