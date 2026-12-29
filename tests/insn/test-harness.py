@@ -594,7 +594,18 @@ for case in (
         got=vector.seeds(entry,seed,0x600000,weekly,{},layout)
         end=len(prior)-vector.tail_inputs(seed,weekly)
         assert prior[:end]==legacy_fixed and got[:end]==prior[:end]
-        assert got[end:end+len(added)]==added and got[end+len(added):]==prior[end:]
+        assert got[end:end+len(added)]==added
+        old_tail=prior[end:]
+        if weekly and added:
+            # New policy: explicitly set half of weekly FPCR controls to zero,
+            # without changing any seed operands or non-FPCR input bytes.
+            off,n=layout.offset["FPCR"]
+            old_tail=[b[:off]+bytes(n)+b[off+n:] if i%2==0 else b
+                      for i,b in enumerate(old_tail)]
+            assert sum(severity.field(b,layout,"FPCR")==bytes(n) for b in old_tail)>=8
+        rounding=vector.rounding_cases(entry,prior[0],layout)
+        assert got[end+len(added):end+len(added)+len(rounding)]==rounding
+        assert got[end+len(added)+len(rounding):]==old_tail
         assert len(got)<=vector.MAX_INPUTS
         if added:
             assert entry["added_fixed_start"]==end and len(added)>=32
@@ -618,6 +629,42 @@ for b in pair:
         assert len({data[i:i+4] for i in range(0,16,4)})==4
 assert len(set(vector.default_edges(8,True)))==17
 assert all(len(set(row))==16 for row in vector.default_lanes(8,16,True,False))
+
+# Explicit finite rounding boundaries, independent constants rather than the
+# generator's own output. These inspect fixture inputs; ARM/QEMU still supply
+# all of the actual arithmetic expected values in the matrix.
+for mnemonic,asm,word,width,centers in (
+        ("frinta","frinta v0.4s, v1.4s","6e218820",32,(0x3f000000,0x3fc00000,0x40200000)),
+        ("frintn","frintn v0.4s, v1.4s","4e218820",32,(0x3f000000,0x3fc00000,0x40200000)),
+        ("fcvtas","fcvtas v0.4s, v1.4s","4e21c820",32,(0x3f000000,0x3fc00000,0x40200000)),
+        ("fcvtn","fcvtn v0.4h, v1.4s","0e216820",32,(0x3f801000,0x3f803000)),
+        ("fcvtn2","fcvtn2 v0.8h, v1.4s","4e216820",32,(0x3f801000,0x3f803000)),
+        ("fcvtxn","fcvtxn v0.2s, v1.2d","2e616820",64,(0x3ff0000010000000,0x3ff0000030000000)),
+        ("bfcvtn","bfcvtn v0.4h, v1.4s","0ea16820",32,(0x3f808000,0x3f818000))):
+    entry={"word":word,"key":word,"form":mnemonic,"asm":asm}
+    expected={s | (c+d) for c in centers for s in (0,1<<(width-1)) for d in (-1,0,1)}
+    prior=vector.prior_seeds(entry,54017,0x600000,False,{},layout)
+    for seed,weekly in ((54017,False),(19,False),(19,True)):
+        raw=vector.prior_seeds(entry,seed,0x600000,weekly,{},layout)
+        got=vector.seeds(entry,seed,0x600000,weekly,{},layout)
+        assert entry["rounding_fixed_start"]==len(prior) and got[:len(prior)]==prior
+        end=len(got)-vector.tail_inputs(seed,weekly)
+        added=got[len(prior):end]
+        assert len(added)==len(expected) and len(got)<=vector.MAX_INPUTS
+        assert all(severity.field(b,layout,"FPCR")==bytes(8) and
+                   severity.field(b,layout,"FPSR")==bytes(8) for b in added)
+        n=width//8
+        for lane in range(16//n):
+            assert {int.from_bytes(severity.field(b,layout,"V1")[lane*n:(lane+1)*n],"little")
+                    for b in added}==expected
+        assert all(severity.field(b,layout,"V0")==severity.field(prior[0],layout,"V0") for b in added)
+        expected_tail=raw[len(prior):]
+        if weekly:
+            off,n=layout.offset["FPCR"]
+            expected_tail=[b[:off]+bytes(n)+b[off+n:] if i%2==0 else b
+                           for i,b in enumerate(expected_tail)]
+        assert got[end:]==expected_tail
+print("Vector rounding ties, independent lanes, historical fixed prefix and weekly FPCR controls validated.")
 
 # A later request's precise guest fault must retain the global sample number,
 # not be mistaken for an undefined instruction at the first formal input.
@@ -662,6 +709,14 @@ print("Strict vector severity, fixed seed retention and guest capability wire va
 
 # Exercise sparse section layout, real destinations and unchanged state before
 # the costly build. Same bytes, same guest PCs, same invariants as the matrix.
+import branch_condition
+assert branch_condition.unreachable_reason(0x6a020020,2,{1})=="architecturally unreachable: ANDS/BICS always clear C and V"
+assert branch_condition.unreachable_reason(0xea220020,6,{1})=="architecturally unreachable: ANDS/BICS always clear C and V"
+assert branch_condition.unreachable_reason(0xf2400020,4,{1})=="architecturally unreachable: ANDS #1 always clears N (also C and V)"
+assert branch_condition.unreachable_reason(0xb1000420,8,{1})=="architecturally unreachable: ADDS #1 cannot have C=1 and Z=0"
+assert "not reached by deterministic" in branch_condition.unreachable_reason(0xb1000420,2,{1})
+assert branch_condition.unreachable_reason(0xb1000420,2,set())==""
+# Existing branch protocol continues below.
 import branch
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)

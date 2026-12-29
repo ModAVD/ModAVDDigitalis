@@ -470,7 +470,8 @@ def main():
             for mode,e in sorted(modes.items()):
                 if transition:=e.get("baseline_changes"):
                     audit.write(json.dumps({"key":key,"word":e["word"],"mode":mode,
-                        "asm":e["asm"],"first_new_input":e.get("added_fixed_start"),
+                        "asm":e["asm"],"first_new_input":e.get("baseline_changes_start"),
+                        **{name:e[name] for name in ("added_fixed_start","narrow_fixed_start","rounding_fixed_start") if name in e},
                         "cases":transition},separators=(",",":"))+"\n")
     severity_lines,severe_index=severity.summarize(by_key,a.results/"fp-known-reference-sources.tsv")
     sigill_rows.sort(key=lambda r:(not r["claimed"],not r["defined"],r["key"],r["mode"]))
@@ -599,6 +600,7 @@ def main():
     if a.require_closed:
         if pending_signal_abi: errors.append(f"final closure: {len(pending_signal_abi)} single-reference ABI observations still pending")
         if pending: errors.append(f"final closure: {len(pending)} original words still pending")
+        if branch_pending_modes: errors.append(f"final closure: {len(branch_pending_modes)} branch mode observations still pending")
         if open_deferred: errors.append("final closure: deferred words with missing runtime evidence "+", ".join(open_deferred))
         if partial_undefined: errors.append("final closure: incomplete three-mode undefined receipts "+", ".join(sorted(partial_undefined)))
     lines += ["",f"Heavy-only (lite=0,heavy=1) inventory: {heavy_only_full} words; "
@@ -611,6 +613,7 @@ def main():
               f"Independent ARM/QEMU values exist but Digitalis raises undefined: {len(native_defined_guest_undefined)} encoding/mode entries.",
               f"Decoder marked defined, but actual guest execution signaled SIGILL: {len(decoder_defined_guest_undefined)} encoding/mode entries.",
               f"Pending signal ABI: {len(pending_signal_abi)} exact word/mode observations (QEMU executes, physical Arm lacks the option). Guest SIGILL is measured; full ABI is neither a numerical pass nor a confirmed two-reference mismatch. See pending-signal-abi.tsv.",
+              f"Unmeasured branch modes: {len(branch_pending_modes)} exact key/mode observations; not counted as coverage. See branch-pending-modes.tsv.",
               f"Deferred word inventory: {len(deferred)}; lacking complete three-mode evidence: {len(open_deferred)}.",
               f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "
               f"{len(selected)} including field variants. Remaining: {counts}.",

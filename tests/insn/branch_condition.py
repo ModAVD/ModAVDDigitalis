@@ -90,6 +90,29 @@ def targeted(entry,fixed,layout):
     return added
 
 
+def unreachable_reason(p, cc, missing):
+    """Use architectural arithmetic restrictions, not a finite search miss."""
+    if not missing:
+        return ""
+    if cc>=14:
+        return "AL/NV always takes the branch"
+    op=p&0x7fffffff
+    if op in (0x6a020020,0x6a220020):
+        possible=(0,4,8)  # ANDS/BICS: N and Z from result, C=V=0.
+        reason="architecturally unreachable: ANDS/BICS always clear C and V"
+    elif op in (0x72000020,0x72400020):
+        possible=(0,4)  # ANDS #1: result 0/1, N=C=V=0.
+        reason="architecturally unreachable: ANDS #1 always clears N (also C and V)"
+    elif op==0x31000420:
+        possible=(0,8,9,6)  # ADDS #1: carry occurs only at wrap to zero.
+        reason="architecturally unreachable: ADDS #1 cannot have C=1 and Z=0"
+    else:
+        return "other edge not reached by deterministic operand/NZCV search (not counted)"
+    if {0,1}-{taken(f,cc) for f in possible}==missing:
+        return reason
+    return "other edge not reached by deterministic operand/NZCV search (not counted)"
+
+
 def receipt(entry,blobs,raw,layout):
     """Read the actual landing slot for each formal input, not a planned count."""
     p=producer(entry)
@@ -105,7 +128,6 @@ def receipt(entry,blobs,raw,layout):
         observed.add(got)
     cc=int(entry["word"],16)&15
     missing={0,1}-observed
-    reason=("" if not missing else "AL/NV always takes the branch" if cc>=14 else
-            "other edge not reached by deterministic operand/NZCV search (not counted)")
+    reason=unreachable_reason(p,cc,missing)
     return {"producer":f"{p:08x}","condition":cc,"expected":sorted(expected),
             "observed":sorted(observed),"missing":sorted(missing),"reason":reason}

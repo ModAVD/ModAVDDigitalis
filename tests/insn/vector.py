@@ -5,6 +5,7 @@ from functools import lru_cache
 import random
 from pathlib import Path
 import re
+import rounding_inputs
 
 # Keep every shard below the Actions time budget without fragmenting instruction
 # forms into separate CI jobs. Each word has exactly one stable owner.
@@ -426,16 +427,61 @@ def default_inputs(entry, stack, layout):
     return out
 
 
-def seeds(entry, seed, stack, weekly, symbols, layout):
+def rounding_cases(entry, first, layout):
+    args = operands(entry)
+    if len(args) < 2:
+        return []
+    _, dest, _ = args[0]
+    reg, width, _ = args[1]
+    if reg is None or not reg.startswith("V"):
+        return []
+    palette = rounding_inputs.values(entry["form"], width, dest)
+    if not palette:
+        return []
+    off, size = layout.offset[reg]
+    lane = width // 8
+    out = []
+    for i in range(len(palette)):
+        block = bytearray(first)
+        put(block, layout, "FPCR", 0)
+        put(block, layout, "FPSR", 0)
+        put(block, layout, "NZCV", 0)
+        # Every physical lane sees every tie and both neighbours. No splats;
+        # differing lane results and narrow-high preserved halves stay visible.
+        block[off:off+size] = b"".join(palette[(i+j)%len(palette)].to_bytes(lane, "little")
+                                      for j in range(size//lane))
+        out.append(bytes(block))
+    return out
+
+
+def prior_seeds(entry, seed, stack, weekly, symbols, layout):
+    """Exactly the reviewed #59 inputs, before the rounding-boundary extension."""
     legacy = legacy_seeds(entry, seed, stack, weekly, symbols, layout)
     extra = default_inputs(entry, stack, layout)
     if not extra:
         return legacy
     end = len(legacy)-tail_inputs(seed, weekly)
-    # The boundary is fixed for this key, regardless of random seed or run type.
-    # Do NOT regenerate or reorder a single historical fixed input.
     entry["added_fixed_start"] = end
     return legacy[:end] + extra + legacy[end:]
+
+
+def seeds(entry, seed, stack, weekly, symbols, layout):
+    prior = prior_seeds(entry, seed, stack, weekly, symbols, layout)
+    tail = tail_inputs(seed, weekly)
+    end = len(prior)-tail
+    added = rounding_cases(entry, prior[0], layout)
+    if added:
+        entry["rounding_fixed_start"] = end
+    suffix = prior[end:]
+    if weekly and "added_fixed_start" in entry:
+        # Only the dedicated weekly tail changes. Preserve all operand bytes,
+        # status inputs, RNG draws and all fixed/replay witness inputs.
+        for i in range(0, len(suffix), 2):
+            refreshed = bytearray(suffix[i])
+            put(refreshed, layout, "FPCR", 0)
+            suffix[i] = bytes(refreshed)
+    return prior[:end] + added + suffix
+
 
 def negative_offsets(entry, layout):
     d = int(entry["word"], 16) & 31
