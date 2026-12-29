@@ -1467,6 +1467,7 @@ class CoveragePolicy(unittest.TestCase):
                 _,e=receipt(v,[1,7,9],[10])
                 _,a=receipt(v,[1,7,8 if host_change else 9],[11 if guest_change else 10])
                 lines.append(f"C10\t{key}\t{v}\t{e}\t{a}")
+                lines.append("fixture.h:1: Failure")
             return "\n".join(lines)+"\n[  FAILED  ] "+spec["test"]+" (1 ms)\n"
         self.assertTrue(negative_ok(parse(raw(True,False),key,spec,1),spec))
         self.assertFalse(negative_ok(parse(raw(False,True),key,spec,1),spec))
@@ -1496,6 +1497,7 @@ class CoveragePolicy(unittest.TestCase):
             lines=["[ RUN      ] "+spec["test"]]
             for i in range(2 if complete else 1):
                 lines.append(f"C10\t{key}\t{i}\t{words(e)}\t{words(a)}")
+                if e!=a:lines.append("fixture.h:1: Failure")
             if complete:
                 lines.append(("[       OK ] " if e==a else "[  FAILED  ] ")+spec["test"]+" (1 ms)")
             return "\n".join(lines)+"\n"
@@ -1511,6 +1513,28 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(c10.classify(ended,specs[termination],{})["verdict"],"signal")
         with self.assertRaises(ValueError):
             c10.parse("no named test ran",termination,specs[termination],-signal.SIGABRT)
+        # A check that failed beside the compared values is not covered by them.
+        with self.assertRaisesRegex(ValueError,"3 failed checks, but 2"):
+            c10.parse(raw(value,8)+"other.cc:2: Failure\n",value,specs[value],1)
+
+        # Addresses move with every process. The same failure must keep the
+        # same receipt, and a pointer to another object must change it.
+        def moved(base,wrong):
+            e=prefix+[3,1,base+16,base+32,10]
+            a=prefix+[3,1,base+16,wrong,10]
+            return c10.failure_receipt({"status":"mismatch","expected":[[len(e),*e]],
+                                        "actual":[[len(a),*a]]},{"vectors":1})
+        first,second=0x55d000000000,0x7f1200000000
+        self.assertEqual(moved(first,first+16),moved(second,second+16))
+        self.assertEqual(moved(first,first+16)["vectors"][0]["differences"],[[14,"expected[14]","expected[13]"]])
+        self.assertEqual(moved(first,first+64)["vectors"][0]["differences"],[[14,"expected[14]","actual[14]"]])
+        self.assertEqual(moved(first,0)["vectors"][0]["differences"],[[14,"expected[14]",0]])
+        for good in (moved(first,first+16),moved(first,first+64),moved(first,0)):
+            self.assertTrue(c10.valid_failure_receipt(good,{"vectors":1}))
+        for e,a in (("expected[15]",0),("actual[14]",0),(first,0),("expected[14]","actual[15]"),("expected[14]","any")):
+            bad=moved(first,0)
+            bad["vectors"][0]["differences"]=[[14,e,a]]
+            self.assertFalse(c10.valid_failure_receipt(bad,{"vectors":1}))
 
         # These two examples are deliberately synthetic, including the
         # example run URL used only to exercise the strict format parser.
@@ -1575,12 +1599,17 @@ class CoveragePolicy(unittest.TestCase):
                 self.assertEqual(results[value]["verdict"],"known-wrong")
                 self.assertEqual(results[termination]["verdict"],"known-wrong")
                 self.assertEqual(results[equal]["verdict"],"observed")
-                self.assertFalse(c10.summary(root,inventory))
+                brief=root/"brief.md"
+                self.assertFalse(c10.summary(root,inventory,brief))
+                self.assertIn(f"- `{termination}`: SIGABRT after 1 of 2 vectors",brief.read_text())
+                self.assertIn(f"- `{value}`: vector 0: words [14]",brief.read_text())
+                self.assertNotIn("What fails",brief.read_text())
                 # A changed independently measured value is red, even if
                 # all other named cases still match their exact policy.
                 replies[specs[value]["test"]]=(0,raw(value))
                 self.assertTrue(c10.run(root,manifest,out,"fixture",inventory))
-                self.assertTrue(c10.summary(root,inventory))
+                self.assertTrue(c10.summary(root,inventory,brief))
+                self.assertIn(f"- {value}: known-wrong-changed",brief.read_text())
                 self.assertEqual(process.call_count,6)
                 results={r["entry"]:r for r in json.loads((out/"results.json").read_text())}
                 self.assertEqual(results[value]["verdict"],"known-wrong-changed")

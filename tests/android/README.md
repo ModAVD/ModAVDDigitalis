@@ -700,13 +700,19 @@ The reviewed ordinary known-wrong policy is
 measurement may be reviewed into the policy using the candidate key,
 reason, actual CI evidence link and complete differing-word/length
 receipt (or a naturally observed fault termination with its signal
-and completed-vector prefix). Differing values are never masked.
+and completed-vector prefix). Differing values are never masked. An
+address is different in every process, so a differing one is written as
+the first word with the same address: `expected[4]`, or `actual[9]` if it
+is not expected at all. A failed check that the receipt does not show
+makes the case an error, whether or not the rest matches.
 An exact known-wrong match is reported separately, remains pending
 and does not count as a successful value. New errors, changed
 phenomena, repaired values, invalid receipts or missing execution
 fail the gate. The summary rechecks raw values, process exits and
 the policy digest independently; negative controls cannot be waived
-by this policy.
+by this policy. The job page of the summary lists every case that is not
+equal: its signal and the number of vectors before it, or the words that
+differ. The complete receipts are in the job log and the artifacts.
 
 The independently reduced Android17 Vulkan-Headers registry metadata
 is pinned to ee4343a1f27d9faca189b9ac2c064254e23ba2e2. The typed oracle
