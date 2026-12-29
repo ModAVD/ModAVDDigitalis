@@ -187,3 +187,48 @@ vkFreeCommandBuffers. The named input constraints are:
 The 42 Vulkan names and three EGL names above are the only exceptions;
 the integer-argument uniqueness guard is still applied per invocation.
 No change to the candidate or pending counts.
+
+### C9 ordinary host fixture link audit (second compile revision)
+
+The exact previous four-group CI run 52506015690 reached the linker for
+JNI and reported only the four unresolved GuestLoader methods. The other
+three groups stopped at the final status print in prepare(), after
+generation, before compiling. This is a static dependency inventory, not
+a claim that the new full build has already passed.
+
+| Test-only source group / non-header symbol family | Provider in the existing ARM64 host test target |
+| --- | --- |
+| All four: InitBerberis | libberberis_runtime_arm64; runtime/berberis.cc |
+| All four: TranslationCache::GetInstance and backing operations for the inline cache and test entry helpers | libberberis_runtime_primitives (also linked via libberberis_runtime_primitives_arm64); runtime_primitives/translation_cache.cc |
+| All four: berberis_RunGeneratedCode, ordinary guest calls, RunGuestCall / ExecuteGuestCall | libberberis_runtime_arm64, including libberberis_runtime_library_arm64; runtime/arm64/run_guest_call.cc and runtime/execute_guest_call.cc |
+| JNI and graphics: compiled host/guest function wrapper implementations, registration and MakeTrampolineCallable | libberberis_runtime_primitives and its ARM64 variant; runtime_primitives/guest_function_wrapper_impl.cc, host_function_wrapper_impl.cc, host_function_wrapper_impl_arm64.cc and known_guest_function_wrapper.cc |
+| JNI: GuestCall::AddArg*, RunVoid, RunResInt32 and the local guest recorder's MmapForGuest | libberberis_guest_abi_arm64 (guest_abi/arm64/guest_call.cc) and libberberis_kernel_api_arm64 (kernel_api/sys_mman_emulation.cc) |
+| JNI: ToGuestJNIEnv, ToGuestJavaVM, WrapGuestJNIFunction, normal JNI table wrappers and locale-helper references | exact copied jni/jni_trampolines.cc, guest_jni_trampolines.cc and the three generated JNI/JVMTI headers; the locally owned fixture supplies GetJMethodShorty and its fake JNI tables |
+| JNI only: four missing GuestLoader::GetInstance, GetExportedNamespace, DlSym, DlOpenExt | test-only c9_jni_loader_guard.cc, using the existing declarations; every call logs a GTest failure and aborts, never returns a value or performs a loader operation |
+| EGL0/EGL1: LookupProcedure, named fake targets, ordinary EGL and ANGLE lookup wrappers | each group's own generated bridge and case files; product source prefixes are the same as the already tested dynamic_forwarding.py fixture; wrapper runtime provided as above |
+| Vulkan: LookupProcedure, fake target, ordinary Vulkan lookup wrappers | own generated Vulkan bridge and case files; same product prefix as dynamic_forwarding.py (including generated vulkan_xml.h), actual public PFNs; wrapper runtime provided as above |
+| All four: logging, checks, test registration (including RegisterTest), test assertions and C/C++ runtime | existing libberberis_base / liblog / libbase, cc_test_host GTest / libgmock, host C and C++ runtime |
+
+The host test target already links these runtime, guest-ABI, kernel-API
+and proxy-loader static libraries. Its guest-loader unit-test library
+contains only guest_loader_arch.cc and the matching arch tests, not the
+real loader. Adding the whole libberberis_guest_loader_arm64 would pull
+the device/ELF and linker callback sources and additional loader
+dependencies, including the tinyloader which is not a dependency of the
+current host test target. The C9 fake JVM intentionally uses only its owned
+objects and does not implement a loader. The four explicit failure-only
+definitions are therefore linked only in the JNI fixture. An accidental
+call terminates that isolated candidate with a conspicuous error, not a
+successful value receipt. No new product/library behavior or shipping
+source is introduced.
+
+To catch a generator failure after source/manifest writing, the hosted
+scripts quick check now calls all four actual prepare() entrypoints from
+start to return in separate miniature AOSP trees containing their source
+inputs and Android.bp. It independently checks the generated filenames,
+each source digest, candidate and negative-control inventories, output
+count, exact source/header/generated-header/include/flag entries in the
+target test-only module and unchanged copied files outside that module.
+It also verifies the lexical guards on the resulting written sources.
+Only the full hosted compile and run establishes actual link success
+and ordinary values.

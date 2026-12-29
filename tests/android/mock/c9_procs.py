@@ -319,8 +319,9 @@ def prepare(top,out,group):
         cflags=("-DVK_USE_PLATFORM_ANDROID_KHR",)))
     negative=negative_specs(group,controls)
     categories=collections.Counter((row["entry"].split(":")[1],row["category"]) for row in catalog().values())
-    write_plan(out,cases(group),negative,hashes,classification={":".join(k):v for k,v in sorted(categories.items())})
-    print(f"C9 {group}: {len(rows)} named ordinary procedure candidates; no real GPU operations.")
+    plan=cases(group)
+    write_plan(out,plan,negative,hashes,classification={":".join(k):v for k,v in sorted(categories.items())})
+    print(f"C9 {group}: {len(plan)} named ordinary procedure candidates; no real GPU operations.")
 
 
 if __name__=="__main__":

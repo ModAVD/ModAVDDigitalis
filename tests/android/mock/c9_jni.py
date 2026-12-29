@@ -279,9 +279,15 @@ def fixture_sources(bt):
     helper='#include <memory>\n#if !defined(__BIONIC__)\nconstexpr uint64_t ANDROID_DLEXT_USE_NAMESPACE=0x200;\n#endif\n'+helper
     # Include cstdint before the ordinary host compatibility constant.
     helper='#include <cstdint>\n'+helper
+    # The whole guest-loader library would bring the device/ELF loader
+    # dependency chain into this owned fake-JVM host fixture (the current
+    # host test binary does not link it). The four unused locale-helper
+    # references have strict local failure-only definitions; never supply a
+    # usable loader or return a pretend-success value.
     return {HEADER:(HERE/"c9_common.h").read_text(),SOURCE:generated(),
             "digitalis_ci_c9_jni_product.cc":(bt/"jni/jni_trampolines.cc").read_text(),
-            "digitalis_ci_c9_jni_helper.cc":helper}
+            "digitalis_ci_c9_jni_helper.cc":helper,
+            "digitalis_ci_c9_jni_loader_guard.cc":(HERE/"c9_jni_loader_guard.cc").read_text()}
 
 
 def prepare(top,out):
