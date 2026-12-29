@@ -527,7 +527,6 @@ class Decoder {
     // backs the counters with the host monotonic clock and reports a matching
     // frequency.
     kCntfrqEl0 = SysRegEncoding(3, 3, 14, 0, 0),  // CNTFRQ_EL0 (counter frequency)
-    kCntpctEl0 = SysRegEncoding(3, 3, 14, 0, 1),  // CNTPCT_EL0 (physical count)
     kCntvctEl0 = SysRegEncoding(3, 3, 14, 0, 2),  // CNTVCT_EL0 (virtual count)
   };
 

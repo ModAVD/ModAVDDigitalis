@@ -50395,7 +50395,7 @@ TEST_F(Arm64LiteTranslateRegionTest, StoreExclusivePair32FailsOnConcurrentWrite)
 }
 
 // MRS of the generic-timer counters: CNTFRQ_EL0 is a fixed 19.2 MHz; the
-// CNTVCT_EL0/CNTPCT_EL0 counters are monotonic and share that frequency.
+// CNTVCT_EL0 counter is monotonic and has that frequency.
 TEST_F(Arm64LiteTranslateRegionTest, MrsCounterTimer) {
   Interpret(0xd53be001U);  // mrs x1, cntfrq_el0
   EXPECT_EQ(state_.cpu.x[1], 19200000ULL);
@@ -50405,9 +50405,23 @@ TEST_F(Arm64LiteTranslateRegionTest, MrsCounterTimer) {
   EXPECT_GT(t0, 0ULL);
   Interpret(0xd53be041U);  // mrs x1, cntvct_el0
   EXPECT_GE(state_.cpu.x[1], t0);
+}
 
-  Interpret(0xd53be021U);  // mrs x1, cntpct_el0
-  EXPECT_GE(state_.cpu.x[1], t0);
+// Linux keeps the physical counter from user space.
+TEST_F(Arm64LiteTranslateRegionTest, MrsPhysicalCounterDeliversSigill) {
+  struct sigaction sa = {};
+  struct sigaction old_sa = {};
+  sa.sa_handler = BrkTrapHandler;
+  sigemptyset(&sa.sa_mask);
+  ASSERT_EQ(sigaction(SIGILL, &sa, &old_sa), 0);
+  static const uint32_t code[] = {0xD53BE021u};  // mrs x1, cntpct_el0
+  state_.cpu.insn_addr = ToGuestAddr(code);
+  g_brk_signal = 0;
+  if (sigsetjmp(g_brk_jmp, 1) == 0) {
+    InterpretInsn(&state_);
+  }
+  sigaction(SIGILL, &old_sa, nullptr);
+  EXPECT_EQ(g_brk_signal, SIGILL);
 }
 
 // DUP (general) from the zero register must broadcast zero, not call

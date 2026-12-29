@@ -631,12 +631,12 @@ class Interpreter {
       }
       case Decoder::SystemReg::kCntfrqEl0:
         // Counter frequency: 19.2 MHz, the de-facto Android generic-timer rate.
-        // CNTVCT/CNTPCT below are scaled to match, so cntvct/cntfrq = seconds.
+        // CNTVCT below is scaled to match, so cntvct/cntfrq = seconds.
         return 19200000ULL;
-      case Decoder::SystemReg::kCntvctEl0:
-      case Decoder::SystemReg::kCntpctEl0: {
-        // Monotonic virtual/physical counter backed by the host steady clock,
+      case Decoder::SystemReg::kCntvctEl0: {
+        // Monotonic virtual counter backed by the host steady clock,
         // expressed in 19.2 MHz ticks. __uint128_t intermediate avoids overflow.
+        // Linux does not let user space read the physical one, CNTPCT_EL0.
         uint64_t ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
