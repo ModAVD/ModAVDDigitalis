@@ -23,6 +23,25 @@
 //   AddSubWithCarry, DataProc1Src, Extr, ConditionalCompare,
 //   LoadStoreExclusive
 
+  void Rmif(Register src, uint8_t shift, uint8_t mask) {
+    const int32_t selected = (mask * kNzcvSpread) & kFlagsNZCVMask;
+    const int32_t flags = offsetof(ThreadState, cpu.flags);
+    Register value = AllocTempReg();
+    if (!success()) return;
+    EmitShift(value, src, Decoder::ShiftType::kRor, shift, /*is_64bit=*/true);
+    as_.Andl(value, int32_t{15});
+    as_.Imull(value, value, kNzcvSpread);
+    as_.Andl(value, selected);
+    if (mask != 15) {
+      Register old = AllocTempReg();
+      if (!success()) return;
+      as_.Movzxwl(old, {.base = Assembler::rbp, .disp = flags});
+      as_.Andl(old, kFlagsNZCVMask ^ selected);
+      as_.Orl(value, old);
+    }
+    as_.Movw({.base = Assembler::rbp, .disp = flags}, value);
+  }
+
   // ADC/ADCS/SBC/SBCS (add/subtract with the guest carry flag).
   //   ADC: res = src1 + src2 + C
   //   SBC: res = src1 + ~src2 + C  (ARM subtract-with-carry)

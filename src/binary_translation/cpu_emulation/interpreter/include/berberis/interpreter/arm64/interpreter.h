@@ -60,6 +60,35 @@ constexpr uint32_t PackFpEstimateArgs(uint8_t rd,
 // Only touches V registers and FP state, like RunFmaSingle.
 void RunFpEstimate(ThreadState* state, uint32_t args);
 
+// Pack decoded BFDOT, BFMMLA and BFMLAL operands for the JITs.
+template <typename Args>
+constexpr uint32_t PackBf16Args(const Args& args) {
+  return args.rd | (args.rn << 5) | (args.rm << 10) |
+         (static_cast<uint32_t>(args.opcode) << 15) | (args.index << 18) | (args.q << 21);
+}
+
+void RunBf16Accumulate(ThreadState* state, uint32_t args);
+
+// The optimizing JIT keeps V registers in its IR. Pass them by value and
+// use ThreadState only for FPCR/FPSR, never to read or overwrite cached Vd.
+using Bf16Vector = float __attribute__((vector_size(16)));
+Bf16Vector AccumulateBf16(ThreadState* state,
+                          uint32_t args,
+                          Bf16Vector vd,
+                          Bf16Vector vn,
+                          Bf16Vector vm);
+
+// On hosts without FMA3 both JITs call the same pair operation as the
+// interpreter. A zero selector means vector, 1 and 2 select Vm[0] and Vm[1].
+template <typename Args>
+constexpr uint32_t PackFcmlaArgs(const Args& args, unsigned selector = 0) {
+  return args.rd | (args.rn << 5) | (args.rm << 10) | (args.rot << 15) |
+         (args.q << 17) | ((args.size == 3) << 18) | (selector << 19);
+}
+using FcmlaVector = float __attribute__((vector_size(16)));
+FcmlaVector AccumulateFcmla(ThreadState*, uint32_t, FcmlaVector, FcmlaVector, FcmlaVector);
+void RunFcmla(ThreadState*, uint32_t);
+
 // IC IVAU for JITs: drops the translations of a cache line. The caller must look up the code that
 // follows in the translation cache.
 void RunIcIvau(GuestAddr addr);

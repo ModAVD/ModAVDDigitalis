@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include "berberis/interpreter/arm64/fcvt_away.h"
+#include "berberis/interpreter/arm64/fjcvtzs.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 
 #include <array>
@@ -38,6 +40,12 @@
 #include "berberis/decoder/arm64/semantics_player.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/interpreter/arm64/bfloat_convert.h"
+#include "berberis/interpreter/arm64/half_compare.h"
+#include "berberis/interpreter/arm64/half_convert.h"
+#include "berberis/interpreter/arm64/half_mask.h"
+#include "berberis/interpreter/arm64/half_min_max.h"
+#include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/runtime_primitives/interpret_helpers.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -116,6 +124,11 @@ class Interpreter {
     }
 
     return result;
+  }
+
+  Register UnsignedMinMaxImm(bool is_64bit, bool is_min, Register src, uint8_t imm) {
+    const uint64_t value = is_64bit ? src : static_cast<uint32_t>(src);
+    return (is_min ? value < imm : value > imm) ? value : imm;
   }
 
   // Top-byte-ignore. ARM64 ignores bits [63:56] of an address on access, and
@@ -351,6 +364,29 @@ class Interpreter {
     uint64_t val = is_64bit ? src : (src & 0xFFFFFFFFULL);
     bool take_branch = is_nonzero ? (val != 0) : (val == 0);
     if (take_branch) {
+      Branch(offset);
+    }
+  }
+
+  void CmpBranch(Decoder::Condition cond, bool is_64bit, Register lhs, Register rhs, int32_t offset) {
+    CHECK(!exception_raised_);
+    // Compare directly, without setting guest NZCV.
+    auto compare = [cond]<typename T>(T x, T y) {
+      using S = std::make_signed_t<T>;
+      using C = Decoder::Condition;
+      switch (cond) {
+        case C::kEq: return x == y;
+        case C::kNe: return x != y;
+        case C::kGt: return static_cast<S>(x) > static_cast<S>(y);
+        case C::kGe: return static_cast<S>(x) >= static_cast<S>(y);
+        case C::kLt: return static_cast<S>(x) < static_cast<S>(y);
+        case C::kHi: return x > y;
+        case C::kCs: return x >= y;
+        case C::kCc: return x < y;
+        default: CHECK(false); return false;
+      }
+    };
+    if (is_64bit ? compare(lhs, rhs) : compare(uint32_t(lhs), uint32_t(rhs))) {
       Branch(offset);
     }
   }
@@ -1135,6 +1171,134 @@ class Interpreter {
     }
   }
 
+  // FCMLA double fallback for tiny inputs and hosts without FMA3. A
+  // software libm fma may read the x87 rounding mode instead of MXCSR.
+  // The inputs are finite, with FPCR.FZ already applied.
+  double FcmlaFiniteDouble(double a, double n, double m) {
+    using Wide = __uint128_t;
+    constexpr uint64_t kSign = uint64_t{1} << 63;
+    constexpr uint64_t kOne = uint64_t{1} << 52;
+    const uint32_t fpcr = state_->cpu.cached_fpcr;
+    auto& fpsr = state_->cpu.emulated_fpsr;
+    const unsigned mode = (fpcr >> 22) & 3;
+    const bool product_negative = std::signbit(n) != std::signbit(m);
+    const bool addend_negative = std::signbit(a);
+    auto unpack = [](double x) {
+      uint64_t bits = std::bit_cast<uint64_t>(x);
+      int exp = (bits >> 52) & 0x7ff;
+      uint64_t frac = (bits & (kOne - 1)) | (exp ? kOne : 0);
+      return std::pair{frac, (exp ? exp : 1) - 1075};
+    };
+    auto [nx, ne] = unpack(n);
+    auto [mx, me] = unpack(m);
+    auto [ax, ae] = unpack(a);
+    Wide product = Wide{nx} * mx;
+    if (!product) {
+      if (ax || product_negative == addend_negative) return a;
+      return mode == 2 ? -0.0 : 0.0;
+    }
+
+    // Place the larger leading bit at bit 126, reserving bit 127 for
+    // carry. A product has at most 106 bits, so alignment loses bits
+    // only when the two terms are too far apart for deep cancellation.
+    auto top = [](Wide x) {
+      uint64_t hi = x >> 64;
+      return hi ? 127 - std::countl_zero(hi) : 63 - std::countl_zero(uint64_t(x));
+    };
+    int high = ne + me + top(product);
+    if (ax && ae + top(ax) > high) high = ae + top(ax);
+    const int unit = high - 126;
+    auto align = [unit](Wide x, int exp) -> Wide {
+      if (!x) return 0;
+      const int shift = unit - exp;
+      if (shift <= 0) return x << -shift;
+      if (shift >= 128) return 1;
+      return (x >> shift) | ((x << (128 - shift)) != 0);
+    };
+    product = align(product, ne + me);
+    const Wide addend = align(ax, ae);
+    const bool negative = product >= addend ? product_negative : addend_negative;
+    Wide sum;
+    if (product_negative == addend_negative) {
+      sum = product + addend;
+    } else {
+      sum = product >= addend ? product - addend : addend - product;
+      if (!sum) return mode == 2 ? -0.0 : 0.0;
+    }
+    const uint64_t sign = negative ? kSign : 0;
+    const int exponent = unit + top(sum);
+    const bool tiny = exponent < -1022;
+    if (tiny && (fpcr & (1u << 24))) {
+      fpsr |= 1u << 3;  // Flush before rounding, without IXC.
+      return std::bit_cast<double>(sign);
+    }
+
+    const int shift = (tiny ? -1022 : exponent) - 52 - unit;
+    uint64_t rounded;
+    const bool away = mode == (negative ? 2u : 1u);
+    if (shift <= 0) {
+      rounded = sum << -shift;
+    } else {
+      rounded = shift < 128 ? sum >> shift : 0;
+      const Wide tail = shift < 128 ? sum << (128 - shift) : 1;
+      if (tail) {
+        fpsr |= (1u << 4) | (tiny ? 1u << 3 : 0u);
+        constexpr Wide kHalf = Wide{1} << 127;
+        if (away || (mode == 0 && (tail > kHalf || (tail == kHalf && (rounded & 1))))) ++rounded;
+      }
+    }
+    if (exponent > 1023 || (exponent == 1023 && rounded == 2 * kOne)) {
+      fpsr |= (1u << 2) | (1u << 4);  // OFC and IXC
+      constexpr uint64_t kInf = 0x7ff0000000000000ULL;
+      return std::bit_cast<double>(sign | (mode == 0 || away ? kInf : kInf - 1));
+    }
+    // The implicit bit and any rounding carry contribute to the exponent.
+    uint64_t base = tiny ? 0 : static_cast<uint64_t>(exponent + 1022) << 52;
+    return std::bit_cast<double>(sign | (base + rounded));
+  }
+
+  double FcmlaDouble(double a, double n, double m) {
+    FpCheckFlushedInputs({a, n, m});
+    a = FpFlushInput(a);
+    n = FpFlushInput(n);
+    m = FpFlushInput(m);
+    if (!std::isfinite(a) || !std::isfinite(n) || !std::isfinite(m)) return FpMulAdd(a, n, m);
+#if defined(__x86_64__)
+    auto ordinary = [](double x) { return x == 0 || std::abs(x) >= 0x1p-459; };
+    if (host_platform::kHasFMA && host_platform::kHasAVX && ordinary(a) && ordinary(n) &&
+        ordinary(m)) {
+      return HostFma(n, m, a);
+    }
+#endif
+    return FcmlaFiniteDouble(a, n, m);
+  }
+
+  template <typename F>
+  void FcmlaPair(uint8_t rot, F n_re, F n_im, F m_re, F m_im, F d_re, F d_im, F& r_re, F& r_im) {
+    // Rotate Vm before NaN selection. Only the selected component of Vn
+    // participates in either FMA, including input denormal and NaN checks.
+    const F n = rot & 1 ? n_im : n_re;
+    if (rot & 1) std::swap(m_re, m_im);
+    if (rot == 1 || rot == 2) m_re = -m_re;
+    if (rot >= 2) m_im = -m_im;
+    if constexpr (std::is_same_v<F, double>) {
+      r_re = FcmlaDouble(d_re, n, m_re);
+      r_im = FcmlaDouble(d_im, n, m_im);
+    } else {
+      r_re = FpMulAdd(d_re, n, m_re);
+      r_im = FpMulAdd(d_im, n, m_im);
+    }
+  }
+
+  // A packed add and subtract followed by a blend would raise exceptions
+  // for discarded lanes. Keep strict evaluation local to this operation.
+  static double FcaddDoubleLane(double n, double m, bool subtract) {
+#if defined(__clang__)
+#pragma clang fp exceptions(strict)
+#endif
+    return subtract ? n - m : n + m;
+  }
+
   // Advanced SIMD complex floating-point (Armv8.3-FCMA): FCADD / FCMLA.
   //
   // FCADD <Vd>.<T>, <Vn>.<T>, <Vm>.<T>, #<rotation>:
@@ -1234,12 +1398,7 @@ class Interpreter {
             r_im = n_im - m_re;
           }
         } else {                         // FCMLA
-          switch (args.rot) {
-            case 0:  r_re = d_re + n_re * m_re;  r_im = d_im + n_re * m_im;  break;
-            case 1:  r_re = d_re + n_im * -m_im; r_im = d_im + n_im * m_re;  break;
-            case 2:  r_re = d_re + n_re * -m_re; r_im = d_im + n_re * -m_im; break;
-            default: r_re = d_re + n_im * m_im;  r_im = d_im + n_im * -m_re; break;
-          }
+          FcmlaPair(args.rot, n_re, n_im, m_re, m_im, d_re, d_im, r_re, r_im);
         }
         memcpy(reinterpret_cast<uint8_t*>(&result) + lane_re * 4, &r_re, 4);
         memcpy(reinterpret_cast<uint8_t*>(&result) + lane_im * 4, &r_im, 4);
@@ -1256,20 +1415,10 @@ class Interpreter {
       memcpy(&d_im, reinterpret_cast<const uint8_t*>(&dst) + 8,    8);
       double r_re, r_im;
       if (args.opcode == Decoder::FcmaOpcode::kFcadd) {
-        if (args.rot == 0) {
-          r_re = n_re - m_im;
-          r_im = n_im + m_re;
-        } else {
-          r_re = n_re + m_im;
-          r_im = n_im - m_re;
-        }
+        r_re = FcaddDoubleLane(n_re, m_im, args.rot == 0);
+        r_im = FcaddDoubleLane(n_im, m_re, args.rot != 0);
       } else {
-        switch (args.rot) {
-          case 0:  r_re = d_re + n_re * m_re;  r_im = d_im + n_re * m_im;  break;
-          case 1:  r_re = d_re + n_im * -m_im; r_im = d_im + n_im * m_re;  break;
-          case 2:  r_re = d_re + n_re * -m_re; r_im = d_im + n_re * -m_im; break;
-          default: r_re = d_re + n_im * m_im;  r_im = d_im + n_im * -m_re; break;
-        }
+        FcmlaPair(args.rot, n_re, n_im, m_re, m_im, d_re, d_im, r_re, r_im);
       }
       memcpy(reinterpret_cast<uint8_t*>(&result) + 0, &r_re, 8);
       memcpy(reinterpret_cast<uint8_t*>(&result) + 8, &r_im, 8);
@@ -1367,12 +1516,7 @@ class Interpreter {
         memcpy(&d_re, reinterpret_cast<const uint8_t*>(&dst)   + lane_re * 4, 4);
         memcpy(&d_im, reinterpret_cast<const uint8_t*>(&dst)   + lane_im * 4, 4);
         float r_re, r_im;
-        switch (args.rot) {
-          case 0:  r_re = d_re + n_re *  m_re; r_im = d_im + n_re *  m_im; break;
-          case 1:  r_re = d_re + n_im * -m_im; r_im = d_im + n_im *  m_re; break;
-          case 2:  r_re = d_re + n_re * -m_re; r_im = d_im + n_re * -m_im; break;
-          default: r_re = d_re + n_im *  m_im; r_im = d_im + n_im * -m_re; break;
-        }
+        FcmlaPair(args.rot, n_re, n_im, m_re, m_im, d_re, d_im, r_re, r_im);
         memcpy(reinterpret_cast<uint8_t*>(&result) + lane_re * 4, &r_re, 4);
         memcpy(reinterpret_cast<uint8_t*>(&result) + lane_im * 4, &r_im, 4);
       }
@@ -1496,23 +1640,6 @@ class Interpreter {
     return f;
   }
 
-  // Narrow one FP32 to BF16 with round-to-nearest-even.  NaN becomes a
-  // quiet BF16 NaN; ±Inf and zeros pass through structurally identical.
-  static uint16_t FloatToBf16(float f) {
-    uint32_t bits;
-    memcpy(&bits, &f, 4);
-    // NaN: force MSB of the BF16 mantissa to 1 so it stays quiet, and
-    // make sure the BF16 keeps at least one mantissa bit set.
-    if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0) {
-      return static_cast<uint16_t>((bits >> 16) | 0x0040u);
-    }
-    // Round to nearest, ties to even: add half-ulp plus low-bit-of-result
-    // (so a tie rounds toward even).
-    uint32_t lsb = (bits >> 16) & 1u;
-    uint32_t rounded = bits + 0x7FFFu + lsb;
-    return static_cast<uint16_t>(rounded >> 16);
-  }
-
   // Narrow one FP64 to FP32 with the ARMv8 "Round to Odd" mode (used only by
   // FCVTXN / FCVTXN2). RtO is double-rounding-safe: take the
   // round-toward-zero result, then if any source bits were discarded force
@@ -1597,131 +1724,9 @@ class Interpreter {
     return sign | mant_f;
   }
 
-  // Advanced SIMD BFloat16 three-same-extra (Armv8.6-BF16): BFDOT (vec),
-  // BFMMLA, BFMLALB/T (vec), BFDOT (idx), BFMLALB/T (idx).
-  //
-  // BFDOT (vector):
-  //   for each FP32 output lane i in [0..lanes):
-  //     n0 = Bf16ToFloat(Vn.h[2i + 0])
-  //     n1 = Bf16ToFloat(Vn.h[2i + 1])
-  //     m0 = Bf16ToFloat(Vm.h[2i + 0])
-  //     m1 = Bf16ToFloat(Vm.h[2i + 1])
-  //     Vd.s[i] = Vd.s[i] + n0 * m0 + n1 * m1
-  //   lanes = q ? 4 : 2 (Q selects 4S vs 2S).
-  //   For Q=0, the upper 64 bits of Vd are zeroed.
-  //
-  // BFMMLA: Vd.4S viewed as a 2×2 FP32 matrix; Vn.8H / Vm.8H viewed as
-  //   2×4 BF16 matrices.  Vd += Vn * Vm^T per ARM ARM C7.2.55:
-  //     for i in [0..2):
-  //       for j in [0..2):
-  //         sum = Vd.s[i*2 + j]
-  //         for k in [0..4):
-  //           sum += Bf16ToFloat(Vn.h[i*4 + k]) * Bf16ToFloat(Vm.h[j*4 + k])
-  //         Vd.s[i*2 + j] = sum
-  //   Q is always 1 (decoder rejected Q=0); no upper-half zeroing needed.
-  //
-  // BFMLALB / BFMLALT (vector): per-FP32-lane single-pair widening MAC.
-  //   off = (T ? 1 : 0)
-  //   for i in [0..4):
-  //     Vd.s[i] = Vd.s[i] + Bf16ToFloat(Vn.h[2i + off]) * Bf16ToFloat(Vm.h[2i + off])
-  //   Always 4S (Q implicit 1).
-  //
-  // BFDOT (by element): same pair-MAC as BFDOT vector but Vm reads a
-  //   single indexed BF16 pair (Vm.h[2*idx], Vm.h[2*idx + 1]) and
-  //   broadcasts it across all output lanes.  lanes = q ? 4 : 2.
-  //
-  // BFMLAL{B,T} (by element): per-FP32-lane single-element widening MAC.
-  //   off = (T ? 1 : 0)
-  //   m = Bf16ToFloat(Vm.h[idx])
-  //   for i in [0..4):
-  //     Vd.s[i] = Vd.s[i] + Bf16ToFloat(Vn.h[2i + off]) * m
-  //   Always 4S (Q implicit 1).
   void AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameArgs& args) {
     CHECK(!exception_raised_);
-
-    __uint128_t src_n = state_->cpu.v[args.rn];
-    __uint128_t src_m = state_->cpu.v[args.rm];
-    __uint128_t dst = state_->cpu.v[args.rd];
-
-    uint16_t n_h[8], m_h[8];
-    for (uint8_t i = 0; i < 8; i++) {
-      memcpy(&n_h[i], reinterpret_cast<const uint8_t*>(&src_n) + i * 2, 2);
-      memcpy(&m_h[i], reinterpret_cast<const uint8_t*>(&src_m) + i * 2, 2);
-    }
-
-    __uint128_t result = 0;
-    switch (args.opcode) {
-      case Decoder::Bf16ThreeSameOpcode::kBfdot: {
-        uint8_t lanes = args.q ? 4 : 2;
-        for (uint8_t i = 0; i < lanes; i++) {
-          float acc;
-          memcpy(&acc, reinterpret_cast<const uint8_t*>(&dst) + i * 4, 4);
-          float n0 = Bf16ToFloat(n_h[2 * i + 0]);
-          float n1 = Bf16ToFloat(n_h[2 * i + 1]);
-          float m0 = Bf16ToFloat(m_h[2 * i + 0]);
-          float m1 = Bf16ToFloat(m_h[2 * i + 1]);
-          acc = acc + n0 * m0 + n1 * m1;
-          memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &acc, 4);
-        }
-        break;
-      }
-      case Decoder::Bf16ThreeSameOpcode::kBfmmla: {
-        // BFMMLA: 2x2 output matrix.
-        for (uint8_t i = 0; i < 2; i++) {
-          for (uint8_t j = 0; j < 2; j++) {
-            float sum;
-            memcpy(&sum, reinterpret_cast<const uint8_t*>(&dst) + (i * 2 + j) * 4, 4);
-            for (uint8_t k = 0; k < 4; k++) {
-              sum += Bf16ToFloat(n_h[i * 4 + k]) * Bf16ToFloat(m_h[j * 4 + k]);
-            }
-            memcpy(reinterpret_cast<uint8_t*>(&result) + (i * 2 + j) * 4, &sum, 4);
-          }
-        }
-        break;
-      }
-      case Decoder::Bf16ThreeSameOpcode::kBfmlalbVec:
-      case Decoder::Bf16ThreeSameOpcode::kBfmlaltVec: {
-        uint8_t off = (args.opcode == Decoder::Bf16ThreeSameOpcode::kBfmlaltVec) ? 1 : 0;
-        for (uint8_t i = 0; i < 4; i++) {
-          float acc;
-          memcpy(&acc, reinterpret_cast<const uint8_t*>(&dst) + i * 4, 4);
-          float n = Bf16ToFloat(n_h[2 * i + off]);
-          float m = Bf16ToFloat(m_h[2 * i + off]);
-          acc = acc + n * m;
-          memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &acc, 4);
-        }
-        break;
-      }
-      case Decoder::Bf16ThreeSameOpcode::kBfdotIdx: {
-        uint8_t lanes = args.q ? 4 : 2;
-        float m0 = Bf16ToFloat(m_h[2 * args.index + 0]);
-        float m1 = Bf16ToFloat(m_h[2 * args.index + 1]);
-        for (uint8_t i = 0; i < lanes; i++) {
-          float acc;
-          memcpy(&acc, reinterpret_cast<const uint8_t*>(&dst) + i * 4, 4);
-          float n0 = Bf16ToFloat(n_h[2 * i + 0]);
-          float n1 = Bf16ToFloat(n_h[2 * i + 1]);
-          acc = acc + n0 * m0 + n1 * m1;
-          memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &acc, 4);
-        }
-        break;
-      }
-      case Decoder::Bf16ThreeSameOpcode::kBfmlalbIdx:
-      case Decoder::Bf16ThreeSameOpcode::kBfmlaltIdx: {
-        uint8_t off = (args.opcode == Decoder::Bf16ThreeSameOpcode::kBfmlaltIdx) ? 1 : 0;
-        float m = Bf16ToFloat(m_h[args.index]);
-        for (uint8_t i = 0; i < 4; i++) {
-          float acc;
-          memcpy(&acc, reinterpret_cast<const uint8_t*>(&dst) + i * 4, 4);
-          float n = Bf16ToFloat(n_h[2 * i + off]);
-          acc = acc + n * m;
-          memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &acc, 4);
-        }
-        break;
-      }
-    }
-
-    state_->cpu.v[args.rd] = result;
+    RunBf16Accumulate(state_, PackBf16Args(args));
   }
 
   Register DataProc3Src(Decoder::DataProc3SrcOpcode opcode, bool is_64bit,
@@ -1804,6 +1809,12 @@ class Interpreter {
     }
 
     return result;
+  }
+
+  void Rmif(Register src, uint8_t shift, uint8_t mask) {
+    const uint64_t old = Mrs(Decoder::SystemReg::kNzcv);
+    const uint64_t selected = uint64_t{mask} << 28;
+    Msr(Decoder::SystemReg::kNzcv, (old & ~selected) | ((std::rotr(src, shift) << 28) & selected));
   }
 
   Register AddSubWithCarry(Register src1, Register src2, bool is_64bit, bool is_sub, bool set_flags) {
@@ -3536,6 +3547,11 @@ class Interpreter {
   void FpFixedPointConversion(const Decoder::FpFixedPointArgs& args) {
     CHECK(!exception_raised_);
     using Op = Decoder::FpFixedPointOp;
+    if (args.ftype == 0b11 && (args.op == Op::kScvtf || args.op == Op::kUcvtf)) {
+      const auto options = half_convert::IntegerOptions(args.sf, args.op == Op::kUcvtf, args.fbits);
+      half_convert::RunInteger(state_, args.rd | (args.rn << 5) | (options << 10));
+      return;
+    }
 
     switch (args.op) {
       case Op::kScvtf: {
@@ -3552,14 +3568,6 @@ class Interpreter {
         if (args.ftype == 0b00) {
           float result = std::ldexp(static_cast<float>(int_val), -args.fbits);
           memcpy(&state_->cpu.v[args.rd], &result, 4);
-        } else if (args.ftype == 0b11) {
-          // int / 2^fbits in the FP32 domain, then RNE narrow to fp16. The
-          // 2^-fbits scale is an exact power-of-two float (biases the exponent
-          // only). Was previously mis-handled as FP64 (silent 8-byte write).
-          uint32_t sb = static_cast<uint32_t>(127u - args.fbits) << 23;  // 2^-fbits
-          float sf; memcpy(&sf, &sb, 4);
-          uint16_t h = FpSingleToHalfRN(static_cast<float>(int_val) * sf);
-          memcpy(&state_->cpu.v[args.rd], &h, 2);
         } else {
           double result = std::ldexp(static_cast<double>(int_val), -args.fbits);
           memcpy(&state_->cpu.v[args.rd], &result, 8);
@@ -3578,11 +3586,6 @@ class Interpreter {
         if (args.ftype == 0b00) {
           float result = std::ldexp(static_cast<float>(uint_val), -args.fbits);
           memcpy(&state_->cpu.v[args.rd], &result, 4);
-        } else if (args.ftype == 0b11) {
-          uint32_t sb = static_cast<uint32_t>(127u - args.fbits) << 23;  // 2^-fbits
-          float sf; memcpy(&sf, &sb, 4);
-          uint16_t h = FpSingleToHalfRN(static_cast<float>(uint_val) * sf);
-          memcpy(&state_->cpu.v[args.rd], &h, 2);
         } else {
           double result = std::ldexp(static_cast<double>(uint_val), -args.fbits);
           memcpy(&state_->cpu.v[args.rd], &result, 8);
@@ -3737,6 +3740,12 @@ class Interpreter {
     uint8_t rmode = args.rmode;
     uint8_t opcode = args.op;
 
+    if (args.ftype == 0b11 && rmode == 0 && (opcode == 0b010 || opcode == 0b011)) {
+      const auto options = half_convert::IntegerOptions(args.sf, opcode == 0b011, 0);
+      half_convert::RunInteger(state_, args.rd | (args.rn << 5) | (options << 10));
+      return;
+    }
+
     // FMOV copies bits. Both W and X forms transfer only the low 16 bits for H.
     if (rmode == 0b00 && opcode == 0b111) {
       uint64_t gp_val = (args.rn < 31) ? state_->cpu.x[args.rn] : 0;
@@ -3814,11 +3823,6 @@ class Interpreter {
       } else if (args.ftype == 0b01) {
         double d = static_cast<double>(ival);
         memcpy(&state_->cpu.v[args.rd], &d, 8);
-      } else if (args.ftype == 0b11) {
-        // int -> FP32 (RNE), then narrow FP32 -> fp16 (RNE); matches the JIT's
-        // CVTSI2SS + VCVTPS2PH and ARM's default rounding.
-        uint16_t h = FpSingleToHalfRN(static_cast<float>(ival));
-        memcpy(&state_->cpu.v[args.rd], &h, 2);
       } else { Undefined(); }
       return;
     }
@@ -3835,9 +3839,6 @@ class Interpreter {
       } else if (args.ftype == 0b01) {
         double d = static_cast<double>(uval);
         memcpy(&state_->cpu.v[args.rd], &d, 8);
-      } else if (args.ftype == 0b11) {
-        uint16_t h = FpSingleToHalfRN(static_cast<float>(uval));
-        memcpy(&state_->cpu.v[args.rd], &h, 2);
       } else { Undefined(); }
       return;
     }
@@ -3915,81 +3916,14 @@ class Interpreter {
       return;
     }
 
-    // FCVTAS/FCVTAU: rmode=00, opcode=100 (signed) or 101 (unsigned)
-    // Round to nearest, ties away from zero
-    if (rmode == 0b00 && (opcode == 0b100 || opcode == 0b101)) {
-      bool is_signed = (opcode == 0b100);
-      uint64_t result = 0;
-      double dval = 0;
-      if (args.ftype == 0b00) {
-        float f; memcpy(&f, &state_->cpu.v[args.rn], 4);
-        dval = f;
-      } else if (args.ftype == 0b01) {
-        memcpy(&dval, &state_->cpu.v[args.rn], 8);
-      } else if (args.ftype == 0b11) {
-        uint16_t h; memcpy(&h, &state_->cpu.v[args.rn], 2);
-        dval = static_cast<double>(FpHalfToSingle(h));  // fp16 widen is exact
-      } else { Undefined(); return; }
-      // Round to nearest, ties away from zero
-      double rounded = round(dval);
-      if (is_signed) {
-        if (args.sf) result = static_cast<uint64_t>(sat_to_int64(rounded));
-        else result = static_cast<uint64_t>(static_cast<uint32_t>(sat_to_int32(rounded)));
-      } else {
-        if (args.sf) result = sat_to_uint64(rounded);
-        else result = sat_to_uint32(rounded);
-      }
-      if (args.rd < 31) {
-        state_->cpu.x[args.rd] = args.sf ? result : (result & 0xFFFFFFFFULL);
-      }
+    if (rmode == 0 && (opcode == 4 || opcode == 5) && args.ftype != 2) {
+      RunFcvtAway(state_, PackFcvtAwayArgs(args));
       return;
     }
 
-    // (FJCVTZS — Armv8.3-JSCVT)
-    // FJCVTZS Wd, Dn: convert double-precision FP to 32-bit signed integer
-    // using ECMAScript ToInt32 semantics (round-toward-zero + modular reduction).
-    // Encoding: ftype=01 (double), rmode=11, opcode=110, sf=0.
-    // Semantics (ARM ARM C7.2.110): NaN/±Inf → 0; truncate toward zero, then
-    // map result modulo 2^32 to signed range [-2^31, 2^31).  Sets PSTATE.Z=1
-    // iff the conversion was exact (input was an integer-valued finite double
-    // in [INT32_MIN, INT32_MAX]); N=C=V=0 always.
+    // FJCVTZS Wd, Dn (Armv8.3-JSCVT).
     if (rmode == 0b11 && opcode == 0b110 && args.ftype == 0b01 && !args.sf) {
-      double d;
-      memcpy(&d, &state_->cpu.v[args.rn], 8);
-
-      uint32_t result;
-      bool exact;
-      if (std::isnan(d) || std::isinf(d)) {
-        result = 0;
-        exact = false;
-      } else {
-        double t = std::trunc(d);
-        if (t >= static_cast<double>(INT32_MIN) && t <= static_cast<double>(INT32_MAX)) {
-          result = static_cast<uint32_t>(static_cast<int32_t>(t));
-          exact = (t == d);
-        } else {
-          // ECMAScript ToInt32 modular reduction.  fmod gives |t| mod 2^32 as
-          // a non-negative double; cast to uint32_t to get the low 32 bits,
-          // then negate for the sign-preserving signed mapping.
-          double abs_t = std::fabs(t);
-          double mod_v = std::fmod(abs_t, 4294967296.0);
-          uint32_t u = static_cast<uint32_t>(mod_v);
-          if (std::signbit(t)) {
-            u = static_cast<uint32_t>(-static_cast<int64_t>(u));
-          }
-          result = u;
-          exact = false;
-        }
-      }
-
-      uint32_t flags = 0;
-      if (exact) flags |= CPUState::kFlagZero;
-      state_->cpu.flags = flags;
-
-      if (args.rd < 31) {
-        // Zero-extend the 32-bit result into Xd (Wd write, upper 32 bits zero).
-        state_->cpu.x[args.rd] = static_cast<uint64_t>(result);
-      }
+      RunFjcvtzs(state_, args.rd | (args.rn << 5));
       return;
     }
 
@@ -4510,6 +4444,11 @@ class Interpreter {
         Undefined();
         break;
     }
+  }
+
+  void HalfCompareMask(HalfMaskArgs args) {
+    CHECK(!exception_raised_);
+    RunHalfCompareMask(state_, std::bit_cast<uint32_t>(args));
   }
 
   //
@@ -5473,14 +5412,9 @@ class Interpreter {
           memcpy(&state_->cpu.v[args.rd], &d, 8);
           return;
         }
-        case 0b000111: {  // FCVT Hd, Sn (single -> half) - approximate
-          // Store as half-precision using truncation to 16-bit float.
-          // For simplicity, store the lower 16 bits of the float representation.
-          uint16_t half = FpSingleToHalf(src);
-          state_->cpu.v[args.rd] = 0;
-          memcpy(&state_->cpu.v[args.rd], &half, 2);
+        case 0b000111:  // FCVT Hd, Sn
+          state_->cpu.v[args.rd] = half_convert::FromFloat(state_, std::bit_cast<uint32_t>(src));
           return;
-        }
         case 0b001000: result = Frint<0x08>(src); break;  // FRINTN
         case 0b001001: result = Frint<0x0a>(src); break;  // FRINTP
         case 0b001010: result = Frint<0x09>(src); break;  // FRINTM
@@ -5530,24 +5464,12 @@ class Interpreter {
           memcpy(&state_->cpu.v[args.rd], &f, 4);
           return;
         }
-        case 0b000111: {  // FCVT Hd, Dn (double -> half) - approximate
-          float f = static_cast<float>(src);
-          uint16_t half = FpSingleToHalf(f);
-          state_->cpu.v[args.rd] = 0;
-          memcpy(&state_->cpu.v[args.rd], &half, 2);
+        case 0b000111:  // FCVT Hd, Dn
+          state_->cpu.v[args.rd] = half_convert::FromFloat(state_, std::bit_cast<uint64_t>(src));
           return;
-        }
-        case 0b000110: {  // BFCVT Hd, Sn (single -> BF16)
-          // The encoding uses ftype=01 even though the *source* is single-
-          // precision (Sn), so explicitly reload the source as a 32-bit
-          // float rather than reusing `src` (a 64-bit double from above).
-          float src_single;
-          memcpy(&src_single, &state_->cpu.v[args.rn], 4);
-          uint16_t bf = FloatToBf16(src_single);
-          state_->cpu.v[args.rd] = 0;
-          memcpy(&state_->cpu.v[args.rd], &bf, 2);
+        case 0b000110:  // BFCVT Hd, Sn reads a single despite ftype=01.
+          RunBfcvt(state_, PackBfcvtArgs(args.rd, args.rn, BfcvtForm::kScalar));
           return;
-        }
         case 0b001000: result = Frint<0x08>(src); break;  // FRINTN
         case 0b001001: result = Frint<0x0a>(src); break;  // FRINTP
         case 0b001010: result = Frint<0x09>(src); break;  // FRINTM
@@ -5630,6 +5552,11 @@ class Interpreter {
   //
   // FP data-processing (2 source): FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FNMUL.
   //
+  void HalfMinMaxNumber(HalfMinMaxArgs args) {
+    CHECK(!exception_raised_);
+    RunHalfMinMaxNumber(state_, std::bit_cast<uint32_t>(args));
+  }
+
   void FpDataProc2(const Decoder::FpDataProc2Args& args) {
     CHECK(!exception_raised_);
     uint8_t ftype = args.ftype;
@@ -5746,8 +5673,17 @@ class Interpreter {
       state_->cpu.flags = compare(std::bit_cast<double>(static_cast<uint64_t>(n)),
                                   std::bit_cast<double>(static_cast<uint64_t>(m)));
     } else if (args.ftype == 0b11) {
-      state_->cpu.flags = compare(FpHalfToSingle(static_cast<uint16_t>(n)),
-                                  FpHalfToSingle(static_cast<uint16_t>(m)));
+      using Result = half_compare::Result;
+      switch (half_compare::Compare(static_cast<uint16_t>(n),
+                                    static_cast<uint16_t>(m),
+                                    args.signal_nans,
+                                    state_->cpu.cached_fpcr,
+                                    state_->cpu.emulated_fpsr)) {
+        case Result::kLess: state_->cpu.flags = kFlagsFpLess; break;
+        case Result::kEqual: state_->cpu.flags = kFlagsFpEqual; break;
+        case Result::kGreater: state_->cpu.flags = kFlagsFpGreater; break;
+        case Result::kUnordered: state_->cpu.flags = kFlagsFpUnordered; break;
+      }
     } else {
       Undefined();
     }
@@ -7164,10 +7100,9 @@ class Interpreter {
           for (uint8_t i = 0; i < fp_count; i++) {
             uint16_t int_bits;
             memcpy(&int_bits, reinterpret_cast<const uint8_t*>(&src) + i * 2, 2);
-            float f = is_unsigned_fp16
-                          ? static_cast<float>(int_bits)
-                          : static_cast<float>(static_cast<int16_t>(int_bits));
-            uint16_t rh = FpSingleToHalf(f);
+            const auto raw = is_unsigned_fp16 ? int_bits : static_cast<int16_t>(int_bits);
+            uint16_t rh = half_convert::FromInteger(
+                state_, raw, half_convert::IntegerOptions(false, is_unsigned_fp16, 0));
             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 2, &rh, 2);
           }
           break;
@@ -7822,19 +7757,9 @@ class Interpreter {
             memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 4, &f, 4);
           }
         } else if (args.size == 0b00) {
-          // FP32 -> FP16 narrow (4 lanes), round-to-nearest-even (the _Float16
-          // conversion matches the JIT's VCVTPS2PH imm8=0). FCVTN2 (Q=1) writes
-          // the high 64 bits and preserves the low half.
-          result = args.q ? state_->cpu.v[args.rd] : static_cast<__uint128_t>(0);
-          uint8_t dst_off = args.q ? 8 : 0;
-          for (uint8_t i = 0; i < 4; i++) {
-            float f;
-            memcpy(&f, reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
-            _Float16 hf = static_cast<_Float16>(f);
-            uint16_t h;
-            memcpy(&h, &hf, 2);
-            memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 2, &h, 2);
-          }
+          const auto half = half_convert::Narrow(state_, half_convert::kVector, src);
+          result = args.q ? (__uint128_t{half} << 64) | static_cast<uint64_t>(state_->cpu.v[args.rd])
+                          : half;
         } else {
           Undefined();
           return;
@@ -7847,15 +7772,9 @@ class Interpreter {
       // Decoder pins size=10 (only valid FP32 source).
       case Decoder::AdvSimdTwoRegMiscOpcode::kBfcvtn: {
         if (args.size != 0b10) { Undefined(); return; }
-        result = args.q ? state_->cpu.v[args.rd] : static_cast<__uint128_t>(0);
-        uint8_t dst_off = args.q ? 8 : 0;
-        for (uint8_t i = 0; i < 4; i++) {
-          float f;
-          memcpy(&f, reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
-          uint16_t bf = FloatToBf16(f);
-          memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 2, &bf, 2);
-        }
-        break;
+        RunBfcvt(state_, PackBfcvtArgs(args.rd, args.rn,
+                                       args.q ? BfcvtForm::kHigh : BfcvtForm::kLow));
+        return;
       }
       // FCVTXN / FCVTXN2 (vector narrow FP64->FP32, RtO).
       // Decoder pins size=01 (FP64 source). Q=0 writes 2 narrow FP32 lanes
@@ -9253,6 +9172,7 @@ class Interpreter {
 
  private:
   friend void RunFmaSingle(ThreadState*, uint32_t);
+  friend Bf16Vector AccumulateBf16(ThreadState*, uint32_t, Bf16Vector, Bf16Vector, Bf16Vector);
   friend void RunFpEstimate(ThreadState*, uint32_t);
 
   // Writing FPCR via MSR must program the host's MXCSR, see HostMxcsrWithGuestFpcr.
@@ -9991,50 +9911,6 @@ class Interpreter {
       return sign | static_cast<uint16_t>(frac);
     }
     return sign | static_cast<uint16_t>((exp + 15) << 10) | static_cast<uint16_t>(frac >> 13);
-  }
-
-  // FP32 -> FP16 round-to-nearest-even. Distinct from FpSingleToHalf above,
-  // which truncates (round-toward-zero). This matches x86 VCVTPS2PH imm=0 and
-  // ARM's default FPCR rounding, so int->fp16 conversions (SCVTF/UCVTF, ftype=11)
-  // agree with the JIT lowering. Verified bit-identical to hardware F16C over the
-  // entire 2^32 FP32 space. The rounding carry is allowed to propagate from the
-  // mantissa into the exponent naturally (an overflow to exponent 0x1F yields the
-  // +/-Inf pattern), which is why no explicit post-round overflow fix is needed.
-  static uint16_t FpSingleToHalfRN(float f) {
-    uint32_t x;
-    memcpy(&x, &f, 4);
-    uint32_t sign = (x >> 16) & 0x8000u;
-    uint32_t e = (x >> 23) & 0xFF;
-    uint32_t m = x & 0x7FFFFFu;
-    if (e == 255) {  // Inf / NaN
-      return static_cast<uint16_t>(m ? (sign | 0x7E00u | (m >> 13)) : (sign | 0x7C00u));
-    }
-    int32_t big_e = static_cast<int32_t>(e) - 127 + 15;  // rebiased fp16 exponent
-    if (big_e >= 0x1F) {
-      return static_cast<uint16_t>(sign | 0x7C00u);  // overflow -> Inf
-    }
-    if (big_e <= 0) {  // subnormal fp16 or zero
-      if (big_e < -10) {
-        return static_cast<uint16_t>(sign);  // too small -> +/-0
-      }
-      m |= 0x800000u;
-      int shift = 14 - big_e;
-      uint32_t half = 1u << (shift - 1);
-      uint32_t frac = m >> shift;
-      uint32_t rem = m & ((1u << shift) - 1);
-      if (rem > half || (rem == half && (frac & 1))) {
-        frac++;  // carry into the exponent bit -> smallest normal, which is correct
-      }
-      return static_cast<uint16_t>(sign | frac);
-    }
-    uint32_t half = 1u << 12;
-    uint32_t frac = m >> 13;
-    uint32_t rem = m & 0x1FFFu;
-    uint16_t out = static_cast<uint16_t>((static_cast<uint32_t>(big_e) << 10) | frac);
-    if (rem > half || (rem == half && (frac & 1))) {
-      out++;  // carry propagates into the exponent (0x1F,0 == Inf) automatically
-    }
-    return static_cast<uint16_t>(sign | out);
   }
 
   // FMULX scalar semantics, parameterized by FP type.  Same as a * b except
