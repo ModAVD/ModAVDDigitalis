@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <iterator>
 #include <mutex>
+#include <new>
 #include <thread>
 
 #include "berberis/assembler/machine_code.h"
@@ -772,7 +773,11 @@ TEST(Arm64ExecuteGuest, OptimizesDuringVfork) {
   auto* shadow = GuestMapShadow::GetInstance();
   shadow->SetExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
   shadow->SetExecutable(ToGuestAddr(code), sizeof(code));
-  std::atomic<int> rounds = 0;
+  // The child has its own copy of everything else.
+  void* shared = mmap(
+      nullptr, sizeof(std::atomic<int>), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(shared, MAP_FAILED);
+  auto& rounds = *new (shared) std::atomic<int>(0);
   std::atomic<bool> stop = false;
   std::thread other([&] {
     for (; !stop; rounds++) {
@@ -788,7 +793,13 @@ TEST(Arm64ExecuteGuest, OptimizesDuringVfork) {
   pid_t pid = CloneGuestThread(GetCurrentGuestThread(), CLONE_VFORK | SIGCHLD, 0, 0, 0, 0);
   ASSERT_NE(pid, -1);
   if (pid == 0) {
-    usleep(300'000);
+    // Ends when the other thread has gone on, or fails when that takes too long.
+    for (int ms = 0; rounds <= rounds_before + 10; ms++) {
+      if (ms == 10'000) {
+        _exit(1);
+      }
+      usleep(1000);
+    }
     _exit(0);
   }
   EXPECT_GT(rounds, rounds_before + 10);
@@ -797,6 +808,7 @@ TEST(Arm64ExecuteGuest, OptimizesDuringVfork) {
   int status;
   ASSERT_EQ(waitpid(pid, &status, 0), pid);
   EXPECT_EQ(status, 0);
+  munmap(shared, sizeof(std::atomic<int>));
   shadow->ClearExecutable(ToGuestAddr(code), sizeof(code));
   shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
 }
