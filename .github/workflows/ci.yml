@@ -672,6 +672,14 @@ jobs:
           mkdir -p sources "$RUNNER_TEMP/android-upstream"
           tar xzf artifacts/android-upstream-sources.tar.gz -C sources
           bash tests/android/upstream/build.sh sources "$RUNNER_TEMP/android-upstream" "$SUITE"
+      # Uses the NDK that the step above installed. The fixture is already built, so a difference here
+      # does not keep the device tests from running.
+      - name: Compare the forwarding signatures with the NDK headers
+        if: matrix.suite == 'resolve'
+        run: |
+          llvm="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64"
+          python3 -I -B tests/android/upstream/signatures.py --sysroot "$llvm/sysroot" \
+            --clang "$llvm/bin/aarch64-linux-android35-clang++" --out "$RUNNER_TEMP/android-upstream"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

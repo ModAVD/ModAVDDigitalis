@@ -1146,6 +1146,47 @@ class CoveragePolicy(unittest.TestCase):
         # SLInterfaceID_ is a 32-bit field, three 16-bit fields and six bytes.
         self.assertEqual(resolve.expected("var:libOpenSLES:SL_IID_PLAY")["value"], "c0d90bef" "d7dd" "db11" "49bf" "0002a5d5c51b")
 
+    def test_forwarding_signatures_against_headers_and_platform(self):
+        from upstream import signatures as check
+        text = ('    {"f", GetTrampolineFunc<auto(void*, auto(*)(void*, int32_t) -> int32_t) -> uint8_t>(), reinterpret_cast<void*>(NULL)},\n'
+                '    {"g", GetTrampolineFunc<auto(void) -> void>(), reinterpret_cast<void*>(DoBadThunk)},\n'
+                '    {"h", DoCustomTrampoline_h, reinterpret_cast<void*>(DoBadThunk)},\n')
+        rows_ = check.table_rows(text)
+        self.assertEqual(rows_, {"f": "auto(void*, auto(*)(void*, int32_t) -> int32_t) -> uint8_t", "g": "auto(void) -> void"})
+        self.assertEqual(check.classes(rows_["f"]), (["pointer", "pointer"], "uint8"))
+        self.assertEqual(check.classes(rows_["g"]), ([], "void"))
+        # The compiler's messages, line by line.
+        source, owners = check.source(["android/looper.h"], ["X"], rows_)
+        lines = {owner: number for number, owner in owners.items()}
+        for name in rows_:
+            self.assertIn(f"decltype(&::{name})", source.splitlines()[lines[name] - 1])
+        def message(owner, reason):
+            return f"/tmp/t.cc:{lines[owner]}:15: error: {reason}\n"
+        differs = "static assertion failed due to requirement 'a != b': DIFFERS"
+        controls = "".join(message(i, differs) for i, (_, agrees) in enumerate(check.CONTROLS) if not agrees)
+        def verdicts(more=""):
+            return check.verdicts(controls + more, "t.cc", owners)
+        self.assertEqual(verdicts(), {"f": "same", "g": "same"})
+        self.assertEqual(verdicts(message("f", differs)), {"f": "differs", "g": "same"})
+        self.assertEqual(verdicts(message("f", "no member named 'f' in the global namespace")),
+                         {"f": "not declared", "g": "same"})
+        self.assertEqual(verdicts("/ndk/usr/include/x.h:3:1: error: unknown type name 'y'\n"), {"f": "same", "g": "same"})
+        for broken in ("", controls + message(0, differs), controls + "/tmp/t.cc:2:10: fatal error: 'a.h' file not found\n"):
+            with self.assertRaises(ValueError):
+                check.verdicts(broken, "t.cc", owners)
+        # The fallback, on the real files: nothing differs, and a changed row does.
+        total = 0
+        for lib in check.LIBS:
+            rows_ = check.table_rows((check.API / lib / check.TABLE).read_text())
+            api = json.loads((check.API / lib / "proxy/api_arm64.json").read_text())
+            total += len(rows_)
+            self.assertEqual([name for name, text in rows_.items() if check.platform_verdict(api, name, text) == "differs"], [])
+        self.assertEqual(total, 3560)
+        for changed in ("auto(void*, int32_t) -> void", "auto(int64_t) -> void", "auto(void*) -> int32_t"):
+            android = json.loads((check.API / "libandroid/proxy/api_arm64.json").read_text())
+            self.assertEqual(check.platform_verdict(android, "AAsset_close", "auto(void*) -> void"), "same")
+            self.assertEqual(check.platform_verdict(android, "AAsset_close", changed), "differs")
+
     def test_every_variable_has_expected_contents(self):
         from upstream import resolve
         here = Path(__file__).resolve().parent
