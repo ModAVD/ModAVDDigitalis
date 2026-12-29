@@ -3,8 +3,9 @@
 """Derive the Android host-only build entry point from the pinned CI tool.
 
 Use the same reduced tree, headers, environment, lunch and missing-inputs
-validation as the shipping build. Only the target list is changed, and
-only in this separate hosted job's private copy of the packaging script.
+validation as the shipping build. Change only the target list and explicitly
+request unlimited Ninja keep-going in this hosted job's private script copy.
+The original shipping script and final nonzero status are preserved.
 """
 import argparse
 from pathlib import Path
@@ -25,10 +26,15 @@ host_test_targets=(
   berberis_arm64_host_tests
 )'''
 # All three invocations use precisely these arrays in the pinned script.
+# Pinned Soong already interprets bare -k as zero; spell the limit out in
+# the host-only copy and preserve the original status assignment.
+ORIGINAL_COMPILE = 'm -k -j"$(nproc)" "${build_targets[@]}" "${host_test_targets[@]}" || status=$?'
+HOST_COMPILE = 'm -k0 -j"$(nproc)" "${build_targets[@]}" "${host_test_targets[@]}" || status=$?'
+STATUS_EXIT = 'exit "$status"'
 EXPECTED_INVOCATIONS = (
     'm --skip-ninja "${build_targets[@]}" "${host_test_targets[@]}"',
     '    "${build_targets[@]}" "${host_test_targets[@]}" \\',
-    'm -k -j"$(nproc)" "${build_targets[@]}" "${host_test_targets[@]}"',
+    ORIGINAL_COMPILE,
 )
 
 
@@ -38,7 +44,9 @@ def host_only_source(source):
     for line in EXPECTED_INVOCATIONS:
         if source.count(line) != 1:
             raise ValueError("Pinned packaging build invocation changed; review the split build")
-    return source.replace(TARGET_BLOCK, HOST_ONLY)
+    if source.count(STATUS_EXIT) != 1:
+        raise ValueError("Pinned packaging failure exit changed; review the split build")
+    return source.replace(TARGET_BLOCK, HOST_ONLY).replace(ORIGINAL_COMPILE, HOST_COMPILE)
 
 
 def main():
@@ -50,7 +58,7 @@ def main():
     if args.source.resolve() == args.output.resolve() or args.source.parent.resolve() != args.output.parent.resolve():
         raise ValueError("Use a new sibling script in the private CI packaging checkout")
     args.output.write_text(host_only_source(args.source.read_text()))
-    print("Android forwarding host-only target: berberis_arm64_host_tests")
+    print("Android forwarding host-only target: berberis_arm64_host_tests (Soong -k0; failure status retained)")
 
 
 if __name__ == "__main__":

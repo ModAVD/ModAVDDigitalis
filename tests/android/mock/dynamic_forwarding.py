@@ -150,6 +150,10 @@ def prepare(top, out):
                  "[[maybe_unused]] HostCode WrapEglGuestFunction(")
     vulkan = source_prefix((api / "libvulkan/proxy/vulkan_trampolines.cc").read_text(),
                            "}  // namespace berberis")
+    # The pinned ARM64 converter can discard command-buffer tracking at
+    # compile time. Keep the actual source and annotate only its unused mutex.
+    mutex_decl = "std::mutex g_primary_command_buffer_mutex;"
+    vulkan = insert(vulkan, mutex_decl, "[[maybe_unused]] " + mutex_decl)
     egl_fixture = insert((HERE / "dynamic_egl_test.cc").read_text(), "// @UPSTREAM_EGL@", egl)
     egl_fixture = insert(egl_fixture, "// @EXTRA_EGL@", extra)
     vk_fixture = insert((HERE / "dynamic_vulkan_test.cc").read_text(), "// @UPSTREAM_VULKAN@", vulkan)

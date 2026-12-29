@@ -706,6 +706,13 @@ jobs:
         uses: ./.github/actions/build-component
         with:
           android-mocks-only: 'true'
+      - name: Keep the complete Android forwarding build failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-forward-build-diagnostics
+          path: ${{ runner.temp }}/android-forward-build.log
+          if-no-files-found: warn
       - name: Package the exact compiled host mocks separately
         run: |
           mkdir -p "$RUNNER_TEMP/android-forward-pack"

@@ -350,15 +350,25 @@ class CoveragePolicy(unittest.TestCase):
 
     def test_android_host_build_split_keeps_shipping_and_checks_both_source_trees(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
-        from host_only_build import TARGET_BLOCK, HOST_ONLY, EXPECTED_INVOCATIONS, host_only_source
-        pinned_shape = "preamble\n" + TARGET_BLOCK + "\n" + "\n".join(EXPECTED_INVOCATIONS) + "\nrest\n"
-        self.assertEqual(host_only_source(pinned_shape), pinned_shape.replace(TARGET_BLOCK, HOST_ONLY))
+        from host_only_build import (TARGET_BLOCK, HOST_ONLY, EXPECTED_INVOCATIONS,
+                                     ORIGINAL_COMPILE, HOST_COMPILE, STATUS_EXIT, host_only_source)
+        pinned_shape = ("preamble\n" + TARGET_BLOCK + "\n" +
+                        "\n".join(EXPECTED_INVOCATIONS) + "\nrest\n" + STATUS_EXIT + "\n")
+        changed = host_only_source(pinned_shape)
+        self.assertEqual(changed, pinned_shape.replace(TARGET_BLOCK, HOST_ONLY)
+                         .replace(ORIGINAL_COMPILE, HOST_COMPILE))
+        self.assertEqual(changed.count(HOST_COMPILE), 1)
+        self.assertIn('m -k0 ', HOST_COMPILE)
+        self.assertIn(' || status=$?', HOST_COMPILE)
+        self.assertTrue(changed.endswith('exit "$status"\n'))
         self.assertIn("build_targets=()", HOST_ONLY)
         self.assertIn("berberis_arm64_host_tests", HOST_ONLY)
         self.assertNotIn("berberis_native_bridge_load_error_tests", HOST_ONLY)
         self.assertNotIn("package_bundle.py", HOST_ONLY)
         for changed in (pinned_shape.replace(TARGET_BLOCK, "changed"),
                         pinned_shape.replace(EXPECTED_INVOCATIONS[1], "changed"),
+                        pinned_shape.replace(ORIGINAL_COMPILE, ORIGINAL_COMPILE.replace("|| status=$?", "|| true")),
+                        pinned_shape.replace(STATUS_EXIT, "exit 0"),
                         pinned_shape + TARGET_BLOCK):
             with self.assertRaises(ValueError):
                 host_only_source(changed)
@@ -376,6 +386,16 @@ class CoveragePolicy(unittest.TestCase):
         self.assertIn("if: needs.scripts.outputs.build == 'true'", build)
         self.assertIn("android-mocks-only: 'true'", build)
         self.assertIn("android-forward-fixture", build)
+        diagnostics = build.split("      - name: Keep the complete Android forwarding build failure diagnostics", 1)[1]
+        diagnostics = diagnostics.split("\n      - name:", 1)[0]
+        self.assertIn("if: failure()", diagnostics)
+        self.assertIn("android-forward-build-diagnostics", diagnostics)
+        self.assertIn("android-forward-build.log", diagnostics)
+        host = action.split("    - name: Build only the Android forwarding host test\n", 1)[1]
+        host = host.split("\n    - name:", 1)[0]
+        self.assertIn("if: inputs.android-mocks-only == 'true'", host)
+        self.assertIn("set -euo pipefail", host)
+        self.assertIn('2>&1 | tee "$RUNNER_TEMP/android-forward-build.log"', host)
         self.assertIn(".digitalis-sources.json", build)
         self.assertNotIn("modavd-digitalis", build)
         forward = workflow.split("\n  android-forwarding:\n", 1)[1].split("\n  android-summary:", 1)[0]
