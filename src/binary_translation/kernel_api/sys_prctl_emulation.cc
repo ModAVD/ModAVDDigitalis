@@ -73,6 +73,15 @@ int PrctlForGuest(int option,
       // Nothing gets installed. The kernel knows which error comes first.
       return prctl(option, arg2, &prog, arg4, arg5);
     }
+    // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    // As for seccomp() in arm64/syscall_emulation.cc, which has the reasons: report success and
+    // install nothing. The filter is for AArch64. It would refuse the first system call of the
+    // translator, which the kernel sees as an x86-64 process, and so end the program.
+    TRACE("ignoring guest prctl(PR_SET_SECCOMP) filter with %d instructions", prog.len);
+    return 0;
+#else
+    // endregion
     for (struct sock_filter& filter : filters) {
       if (BPF_CLASS(filter.code) != BPF_JMP) {
         continue;
@@ -92,6 +101,9 @@ int PrctlForGuest(int option,
     // endregion
     prog.filter = filters.data();
     return prctl(option, arg2, &prog, arg4, arg5);
+    // region digitalis
+#endif
+    // endregion
   }
 
   return prctl(option, arg2, arg3, arg4, arg5);

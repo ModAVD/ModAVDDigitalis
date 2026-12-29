@@ -118,7 +118,7 @@ TEST(SeccompNeuterTest, SetModeFilterReportsSuccessButInstallsNothing) {
 
 // Programs ask this way whether the kernel has filters. The translator reads the
 // program itself, but a bad pointer still has to be the kernel's error.
-TEST(SeccompPrctlTest, BadFilterProgramIsAnError) {
+TEST(SeccompPrctlTest, BadFilterProgramIsAnErrorAndAGoodOneIsNotInstalled) {
   constexpr long kArm64NrPrctl = 167;
   std::thread worker([] {
     // Otherwise the missing right to install a filter comes before a bad filter pointer.
@@ -147,6 +147,13 @@ TEST(SeccompPrctlTest, BadFilterProgramIsAnError) {
     EXPECT_EQ(set_filter(&program), -EINVAL);
     program.len = BPF_MAXINSNS + 1;
     EXPECT_EQ(set_filter(&program), -EINVAL);
+
+    // A good program is accepted but not installed, as with seccomp(). It allows everything, so
+    // that installing it would be seen here and not end the test.
+    struct sock_filter allow[] = {BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+    program.filter = allow;
+    program.len = 1;
+    EXPECT_EQ(set_filter(&program), 0);
     EXPECT_EQ(prctl(PR_GET_SECCOMP), 0);
     GuestThread::Destroy(guest_thread);
   });
