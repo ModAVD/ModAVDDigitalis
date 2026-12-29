@@ -683,9 +683,9 @@ direct fixtures select the actual registry wrapper and call a local fake
 target, not the shipping ProxyLibraryBuilder installation path. The
 existing proxy-library builder tests cover installation separately.
 
-Two more receipts, 4 vectors, belong to entries of this table and are
+Five more receipts, 16 vectors, belong to entries of this table and are
 kept apart from their normal values, under the name `<entry>#<what>`
-(`mock/c10_vk_unknown.cc`, group vkspecial):
+(`mock/c10_vk_unknown.cc` and `mock/c10_vk_ahb.cc`, group vkspecial):
 
 - `#unknown-node`: a pNext chain with a structure type that no registry
   defines between two known ones. Vulkan lets newer extensions add such
@@ -693,12 +693,19 @@ kept apart from their normal values, under the name `<entry>#<what>`
   unknown one only the type, the address and the successor are compared.
   `vkCreateBuffer` has a root the product rebuilds,
   `vkCmdBindDescriptorBuffersEXT` one that it forwards as it is.
+- `#android-chain`: `VkImportAndroidHardwareBufferInfoANDROID` or
+  `VkExternalFormatANDROID`, alone and next to known nodes, with the
+  default allocator, on the direct `vkAllocateMemory`, `vkCreateImage` and
+  `vkCreateSamplerYcbcrConversion`. These entries then hand the guest's own
+  chain to the host, so the address of every node is compared as well. The
+  buffer is an opaque token, never a real AHardwareBuffer. These three
+  entries need both receipts before they count as tested.
 
-Eight genuine changed-input controls cover ordinary field and array
+Nine genuine changed-input controls cover ordinary field and array
 values, a shorter recognized public chain, allocator and debug callback
 argument changes, an ordinary nested semaphore value, swapping two
-ordinary blob callback registrations, and a chain without its unknown
-node. Every candidate requires exact
+ordinary blob callback registrations, a chain without its unknown node
+and another imported buffer. Every candidate requires exact
 raw values and terminal GTest exit status. Missing/unexecuted/null
 lookup is not a value mismatch or a pass. Natural process termination
 retains the independent exit signal and complete prefix vectors; each
@@ -739,9 +746,6 @@ cases are null/single. All other roots remain null-only. Malformed
 chains, invalid pointers and actual device resources are not exercised.
 This is not exhaustive coverage of all permitted extension combinations
 or all opaque-output contracts.
-The three named Android extra create/allocate entries have ordinary
-null-allocator base/recognized-chain variants; targeted AHB special
-passthrough-chain behavior is not a measured candidate variant.
 The 149 typed allocator candidates exercise both non-null callbacks
 and the ordinary default allocator. The separate create/destroy
 allocator fixtures include null as well as two real callback uses.

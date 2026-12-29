@@ -1452,7 +1452,7 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(len(candidates),598)
         self.assertEqual(sum(spec["vectors"] for group in GROUPS for key,spec in case_specs(group).items()
                              if "#" not in key),2726)
-        self.assertEqual(len(scenarios),2)
+        self.assertEqual(len(scenarios),5)
         self.assertTrue({k.partition("#")[0] for k in scenarios} <= candidates)
         self.assertTrue(candidates <= pending)
         self.assertFalse(candidates & checked)

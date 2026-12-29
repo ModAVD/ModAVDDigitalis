@@ -48,6 +48,11 @@ SCENARIOS={
         "proc:vulkan:vkCreateBuffer#unknown-node":"create",
         "proc:vulkan:vkCmdBindDescriptorBuffersEXT#unknown-node":"bind",
     },
+    "vkahb":{
+        "forward:libvulkan:vkAllocateMemory#android-chain":"memory",
+        "forward:libvulkan:vkCreateImage#android-chain":"image",
+        "forward:libvulkan:vkCreateSamplerYcbcrConversion#android-chain":"conversion",
+    },
 }
 GROUPS=(*CASES,*SCENARIOS)
 def names(group):
@@ -55,7 +60,7 @@ def names(group):
 def vectors(group,name):
     if name=="descriptor":return 20
     if group=="vka" or name.endswith(("_enum","_launch")):return 6
-    return 4 if name.startswith("surface_") else 2
+    return 4 if group=="vkahb" or name.startswith("surface_") else 2
 def specs(group):
     return {k:{"test":"DISABLED_DigitalisC10"+group+"."+name,"vectors":vectors(group,name)}
             for k,name in names(group).items()}
@@ -66,6 +71,9 @@ def negatives(group):
     if group=="vkunknown":
         return {"negative:c10_unknown_dropped":{"test":"DISABLED_DigitalisC10vkunknown.negative_dropped",
                    "vectors":2,"fault":"chain-node"}}
+    if group=="vkahb":
+        return {"negative:c10_android_buffer":{"test":"DISABLED_DigitalisC10vkahb.negative_buffer",
+                   "vectors":4,"fault":"chain-field"}}
     return {}
 def validate():
     keys=[key for cases in CASES.values() for key in cases]
@@ -130,7 +138,7 @@ def fixtures(bt,api,group):
         bridge+='GuestAddr Direct(const char*,uintptr_t){return 0;}\n}\n'
         files["digitalis_ci_c10_egl_special_bridge.cc"]=bridge
         files["digitalis_ci_c10_egl_special.cc"]=(HERE/"c10_egl_special.cc").read_text()
-    elif group in ("vkm","vkdebug","vkd","vka","vko","vkandroid","vkunknown"):
+    elif group in ("vkm","vkdebug","vkd","vka","vko","vkandroid","vkunknown","vkahb"):
         # The group-level Vulkan bridge is built once by c10_prepare.
         if group=="vkunknown":
             # One root the product rebuilds, and one it forwards untouched.
@@ -142,7 +150,7 @@ def fixtures(bt,api,group):
             files["digitalis_ci_c10_vk_manual.cc"]=(HERE/"c10_vk_manual.cc").read_text()
         else:
             files["digitalis_ci_c10_complex_common.h"]=(HERE/"c10_complex_common.h").read_text()
-            stem={"vkdebug":"debug","vkd":"descriptor","vka":"acceleration","vko":"opaque","vkandroid":"android","vkunknown":"unknown"}[group]
+            stem={"vkdebug":"debug","vkd":"descriptor","vka":"acceleration","vko":"opaque","vkandroid":"android","vkunknown":"unknown","vkahb":"ahb"}[group]
             files[f"digitalis_ci_c10_vk_{stem}.cc"]=(HERE/f"c10_vk_{stem}.cc").read_text()
     else:raise ValueError(group)
     return files

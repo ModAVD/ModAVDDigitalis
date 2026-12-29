@@ -308,9 +308,10 @@ The 598 new ordinary candidates (215 flat, 323 nested, 17 separately
 typed callbacks and 43 specialized calls, 2,726 planned vectors) remain
 pending until independently measured and reviewed. Six compiled groups
 retain the original disjoint case names. Selected recognized public
-pNext chains and ordinary null/non-null allocators are included, and two
-further receipts cover an unknown node in a chain. Malformed chains,
-targeted AHB special passthrough-chain behavior, remaining uncovered extension combinations and real
+pNext chains and ordinary null/non-null allocators are included, and five
+further receipts cover an unknown node in a chain and the Android
+hardware-buffer chains of the three direct create/allocate entries.
+Malformed chains, remaining uncovered extension combinations and real
 platform resources are not included. No declaration-only or mock setup result is registered
 as runtime evidence. The exact ordinary failure policy starts empty in
 `c10-known-wrong.json`; a subsequently reviewed actual value mismatch

@@ -32,7 +32,7 @@ COMPILE_GROUPS = {
     "vkflat": FLAT_GROUPS,
     "vxearly": COMPLEX.GROUPS[:3],
     "vxlate": COMPLEX.GROUPS[3:],
-    "vkspecial": ("vkcb","vkm","vkdebug","vkd","vka","vko","vkandroid","vkunknown"),
+    "vkspecial": ("vkcb","vkm","vkdebug","vkd","vka","vko","vkandroid","vkunknown","vkahb"),
     "glpair2": ("glcb","gx2"),
     "glpair3": ("eglx","gx3"),
 }
