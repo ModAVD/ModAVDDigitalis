@@ -26,6 +26,46 @@ def names(lines, source):
     return set(rows)
 
 
+def not_tested_rows(lines, source):
+    """Rules for what is deliberately not measured: exact name or prefix*, number of names, reason."""
+    result = []
+    for line in lines.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if (len(cols) != 3 or not re.fullmatch(r"[^\s*]*[^\s*:]:[^\s*]*\*?", cols[0])
+                or not re.fullmatch(r"[1-9][0-9]*", cols[1]) or not cols[2].strip()
+                or (not cols[0].endswith("*") and cols[1] != "1")):
+            raise ValueError(f"{source}: expected item, count and reason: {line}")
+        result.append((cols[0], int(cols[1]), cols[2]))
+    if len({rule for rule, _, _ in result}) != len(result):
+        raise ValueError(f"{source}: duplicate rule")
+    return tuple(result)
+
+
+def not_tested_items(rules, universe):
+    """The names these rules cover, and every rule that no longer describes the inventory."""
+    owner, errors = {}, []
+    for rule, count, _ in rules:
+        found = ({key for key in universe if key.startswith(rule[:-1])} if rule.endswith("*")
+                 else {rule} & universe)
+        if len(found) != count:
+            errors.append(f"Not-tested rule covers {len(found)} items, not {count}: {rule}")
+        for key in sorted(found & owner.keys()):
+            errors.append(f"Covered by two not-tested rules: {key}: {owner[key]} and {rule}")
+        owner.update(dict.fromkeys(found, rule))
+    return set(owner), errors
+
+
+def partition_errors(required, checked, pending, excluded, before_checked):
+    """Checked, pending and not tested must be exactly the inventory, each item once."""
+    listed = checked | pending | excluded
+    return (("Listed in no list", required - listed),
+            ("Listed in more than one list", (checked & pending) | (checked & excluded) | (pending & excluded)),
+            ("Listed but not in the inventory", listed - required),
+            ("Checked before, now excluded from testing", excluded & before_checked))
+
+
 def cpp_text(path):
     # These are generated scalar rows / registration macro calls, not arbitrary
     # C++ expressions. Ignore commented-out registrations.
@@ -710,7 +750,10 @@ def main():
     required = names(args.inventory.read_text(), "build inventory")
     pending = names((HERE / "not-yet-tested.txt").read_text(), "pending")
     declared = names((HERE / "checked.txt").read_text(), "checked")
+    excluded, rule_errors = not_tested_items(
+        not_tested_rows((HERE / "not-tested.tsv").read_text(), "not-tested"), required)
     done, measurement_errors, results = collect_receipts(args.receipts, args.image_mode, declared, args.corrupt_entry)
+    measurement_errors += rule_errors
     for error in measurement_errors: print(error, file=sys.stderr)
     scenarios = names((HERE / "device-scenarios.txt").read_text(), "device scenarios")
     before_pending, before_checked, before_scenarios, before_retired, before_returned = base_sets(args.base)
@@ -722,7 +765,8 @@ def main():
         # Weekly/menu runs have no transition to compare; the append-only
         # records were checked when entering main. All normal gates still run.
         returns = (set(), set(), set(), set())
-    omitted = required - pending - done
+    partition = partition_errors(required, declared, pending, excluded, before_checked)
+    omitted = required - pending - done - excluded
     stale = (pending & done) | ((done | pending) - required)
     regression, reopened, missing_scenarios = monotonic(
         pending, done, scenarios, before_pending, before_checked, before_scenarios, returns[0])
@@ -737,15 +781,15 @@ def main():
     wrong = {key for key in done if results[key].get("status") == "known wrong"}
     if args.table:
         args.table.write_text("item\tstatus\n" + "".join(
-            f"{item}\t{('known-wrong' if item in wrong else 'value-checked' if item in done else 'pending' if item in pending else 'missing/failed')}\n"
+            f"{item}\t{('known-wrong' if item in wrong else 'value-checked' if item in done else 'pending' if item in pending else 'not-tested' if item in excluded else 'missing/failed')}\n"
             for item in sorted(required)))
 
-    print(f"required={len(required)} value-checked={len(done - wrong)} known-wrong={len(wrong)} explicitly pending={len(pending)}")
+    print(f"required={len(required)} value-checked={len(done - wrong)} known-wrong={len(wrong)} explicitly pending={len(pending)} not tested={len(excluded)}")
     counts = measured_counts(done)
     print("measured by method: " + " ".join(f"{key}={value}" for key, value in counts.items()))
     print(f"returned-to-pending={len(returns[0])} historical-return-events={len(returned)} "
           f"previously-returned-still-pending={len(pending & {key for key, _, _ in returned})}")
-    errors = (("Unaccounted", omitted), ("Stale/unknown", stale),
+    errors = (*partition, ("Unaccounted", omitted), ("Stale/unknown", stale),
               ("Previously checked but not checked now", regression),
               ("Reopened checked item", reopened), ("Deleted device scenario", missing_scenarios),
               ("Declared/receipt disagreement", undeclared),

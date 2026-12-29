@@ -12,6 +12,7 @@ from pathlib import Path
 import tempfile
 from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts, measurement_error, verify_negative_controls
 from coverage import returned_rows, return_errors, measured_counts
+from coverage import names, not_tested_rows, not_tested_items, partition_errors
 from platform_health import (FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors,
                              process_identity, PlatformGuard, ProcessIdentityError, connection_dropped, restart_adbd, SYSTEM_SERVER_COUNT)
 
@@ -130,6 +131,83 @@ class CoveragePolicy(unittest.TestCase):
                          older_pending, checked, set())
         self.assertEqual(errs[:2], (checked, checked))
 
+    def test_not_tested_rules_are_exact_and_counted(self):
+        universe = {"resolve:libx:a", "resolve:libx:b", "resolve:liby:a", "forward:libx:a"}
+        rules = not_tested_rows("# comment\nresolve:libx:*\t2\tinternal library\nforward:libx:a\t1\thook\n", "fixture")
+        self.assertEqual(not_tested_items(rules, universe),
+                         ({"resolve:libx:a", "resolve:libx:b", "forward:libx:a"}, []))
+        # A name the source adds under a rule, or drops, is reported, not absorbed.
+        self.assertIn("covers 3 items, not 2: resolve:libx:*",
+                      "".join(not_tested_items(rules, universe | {"resolve:libx:new"})[1]))
+        self.assertIn("covers 0 items, not 1: forward:libx:a",
+                      "".join(not_tested_items(rules, universe - {"forward:libx:a"})[1]))
+        twice = not_tested_rows("resolve:libx:*\t2\tone\nresolve:libx:a\t1\ttwo\n", "fixture")
+        self.assertIn("two not-tested rules: resolve:libx:a", "".join(not_tested_items(twice, universe)[1]))
+        for bad in ("resolve:libx:*\t2\t\n", "resolve:libx:*\t0\tno\n", "resolve:libx:*\tno count\n",
+                    "*\t4\teverything\n", "resolve:*:a\t2\tinner star\n", "forward:libx:a\t2\tnot one\n",
+                    "resolve:libx:*\t2\tone\nresolve:libx:*\t2\tagain\n"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                not_tested_rows(bad, "fixture")
+
+    def test_three_lists_are_exactly_the_inventory(self):
+        required = {"a:1", "a:2", "a:3"}
+        def problems(checked, pending, excluded, before=frozenset()):
+            return {title: items for title, items in
+                    partition_errors(required, checked, pending, excluded, before) if items}
+        self.assertEqual(problems({"a:1"}, {"a:2"}, {"a:3"}), {})
+        self.assertEqual(problems({"a:1"}, {"a:2"}, set()), {"Listed in no list": {"a:3"}})
+        for lists in (({"a:1", "a:3"}, {"a:2"}, {"a:3"}), ({"a:1"}, {"a:2", "a:3"}, {"a:3"}),
+                      ({"a:1", "a:3"}, {"a:2", "a:3"}, set())):
+            self.assertEqual(problems(*lists), {"Listed in more than one list": {"a:3"}})
+        self.assertEqual(problems({"a:1"}, {"a:2"}, {"a:3", "a:4"}), {"Listed but not in the inventory": {"a:4"}})
+        # Leaving the pending list this way is fine, leaving the checked list is not.
+        self.assertEqual(problems({"a:1"}, {"a:2"}, {"a:3"}, {"a:1"}), {})
+        self.assertEqual(problems({"a:1"}, {"a:2"}, {"a:3"}, {"a:3"}),
+                         {"Checked before, now excluded from testing": {"a:3"}})
+
+    def test_repository_lists_do_not_overlap(self):
+        here = Path(__file__).resolve().parent
+        checked = names((here / "checked.txt").read_text(), "checked")
+        pending = names((here / "not-yet-tested.txt").read_text(), "pending")
+        rules = not_tested_rows((here / "not-tested.tsv").read_text(), "not-tested")
+        self.assertFalse(checked & pending)
+        self.assertEqual(not_tested_items(rules, checked | pending)[0], set())
+
+    def test_the_summary_program_applies_the_three_list_gate(self):
+        import coverage
+        from unittest import mock
+        lists = {"checked.txt": "boot:a\n", "not-yet-tested.txt": "gfx:b\n", "not-tested.tsv": "app:c\t1\tnot public\n",
+                 "device-scenarios.txt": "", "retired.tsv": "", "returned.tsv": ""}
+        row = {"entry": "boot:a", "expected": 1, "actual": 1, "status": "observed"}
+        def run(inventory="app:c\nboot:a\ngfx:b\n", **changed):
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                for name, text in lists.items():
+                    (root / name).write_text(changed.get(name.split(".")[0].replace("-", "_"), text))
+                (root / "inventory.txt").write_text(inventory)
+                argv = ["coverage.py", "--inventory", str(root / "inventory.txt"), "--receipts", str(root)]
+                out, status = io.StringIO(), 0
+                with mock.patch.object(coverage, "HERE", root), mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(coverage, "collect_receipts", return_value=({"boot:a"}, [], {"boot:a": row})), \
+                        mock.patch.object(coverage, "measured_counts", return_value={}), \
+                        mock.patch.object(coverage, "base_sets", return_value=(set(), set(), set(), (), ())), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    try:
+                        coverage.main()
+                    except SystemExit as error:
+                        status = error.code
+                return status, out.getvalue()
+        self.assertEqual(run()[0], 0)
+        for change, message in (
+                ({"not_tested": ""}, "Listed in no list: app:c"),
+                ({"not_yet_tested": "app:c\ngfx:b\n"}, "Listed in more than one list: app:c"),
+                ({"inventory": "app:c\napp:c2\nboot:a\ngfx:b\n", "not_tested": "app:c*\t1\tnot public\n"},
+                 "Not-tested rule covers 2 items, not 1: app:c*"),
+                ({"inventory": "boot:a\ngfx:b\n"}, "Not-tested rule covers 0 items, not 1: app:c")):
+            with self.subTest(change=change):
+                status, text = run(**change)
+                self.assertEqual(status, 1)
+                self.assertIn(message, text)
     def test_explicit_return_with_evidence_only_for_actual_transition(self):
         key = "forward:libc:memcpy"
         url = "https://github.com/ModAVD/ModAVDDigitalis/actions/runs/123/job/456"
