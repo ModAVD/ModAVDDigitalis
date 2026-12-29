@@ -144,8 +144,8 @@ Candidate count 3,909. In the first complete hosted run 52510545478
 (head b9faf858), all groups compiled and all 3,909 keys produced both
 vectors. 3,907 matched, two had exact value differences, and none was
 unsupported. All 16 actual negative controls passed their failure tests.
-All 3,909 remain pending until the corrected head establishes their
-exact successful raw values. The 527 excluded dynamic names remain
+The 3,907 that matched are registered; the two corrected ANGLE functions
+remain pending until a run has measured the fix. The 527 excluded dynamic names remain
 outside the C9 ordinary scope.
 
 

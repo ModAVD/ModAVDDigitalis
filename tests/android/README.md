@@ -506,9 +506,10 @@ This measures previously pending named JNI operations and ordinary
 EGL/GLES/Vulkan dynamic procedures. The original C9 base was
 ModAVD/ModAVDDigitalis#72 (main ccad2d0f), then complete-source main
 8e8d19db (#64, including #75/#77/#78), now main 8db2eb6e (#70).
-The current main declares 7,384 checked and 10,317 pending named items
-(17,701 total). C9 candidates remain in the pending list until the
-corrected-head remeasurement; the declaration is not receipt evidence.
+The 3,907 candidates that already matched are registered here: 11,291
+checked and 6,410 pending named items (17,701 total). The two corrected
+ANGLE functions stay pending until a run has measured the fix; the
+declaration is not receipt evidence.
 
 The first complete four-group hosted measurement was run 52510545478,
 head b9faf858: all groups compiled; 3,907 of 3,909 candidates matched
@@ -518,7 +519,7 @@ negative controls failed as intended. Only the two pixel-local-storage
 ANGLE functions had value differences, both at the trailing usage
 argument. The two ordinary GLbitfield forwarding signatures are now
 corrected. The new head must repeat all 3,909 exact raw comparisons
-before any registration is accepted; unsupported/missing or mismatching
+for the registrations to pass; unsupported/missing or mismatching
 receipts cannot make the retest pass. Detailed measured evidence and
 static catalogue comparison are in mock/PENDING-ABI.md.
 
