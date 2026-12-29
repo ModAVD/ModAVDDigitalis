@@ -1416,7 +1416,7 @@ def compare(args):
     if aextra: errors.append(f"unexpected {args.mode} groups: {aextra}")
     matched = set()
     rows, group_reports = [], {}
-    mutate_label = next(iter(records.values()))["label"] if args.mutate else args.mutate_label
+    mutate_label = args.mutate_label
     if mutate_label and mutate_label not in selected_labels:
         raise ValueError("Negative-control label not in selected category")
     if args.mutate_exit and args.mutate_exit not in groups:
@@ -1462,7 +1462,7 @@ def compare(args):
         known_exit = False
         for key in g["rows"]:
             if records[key]["label"] == mutate_label and key in a["values"]:
-                a["values"][key] = a["values"][key] ^ 1 if args.mutate else args.mutate_value
+                a["values"][key] = args.mutate_value
         for key in g["rows"]:
             row = records[key]
             label = row["label"]
@@ -2295,7 +2295,7 @@ def main():
     p = commands.add_parser("compare")
     for name in ("spec", "inventory", "native", "actual"): p.add_argument(name, type=Path)
     p.add_argument("--mode", choices=("native", *MODES), required=True)
-    p.add_argument("--result", type=Path); p.add_argument("--mutate", action="store_true")
+    p.add_argument("--result", type=Path)
     p.add_argument("--category"); p.add_argument("--mutate-label")
     p.add_argument("--mutate-value", type=int, default=-1); p.add_argument("--mutate-exit")
     p = commands.add_parser("summarize")

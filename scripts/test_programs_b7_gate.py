@@ -2,6 +2,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import json
 import re
+import shlex
 import unittest
 
 
@@ -19,6 +20,95 @@ CHECK = load("check")
 ARGV0 = load("argv0_fixture")
 
 
+def mutation_targets(workflow):
+    """Read the explicit program compare controls, never execute workflow shell."""
+    block = re.search(r"(?ms)^  programs:\n(.*?)(?=^  [a-z][\w-]*:\n|\Z)", workflow)
+    if not block:
+        raise ValueError("Missing programs workflow job")
+    flag_pattern = r"(?<![\w-])--mutate(?:-label|-exit)?(?=\s|=|$)"
+    targets = []
+    checked_flags = 0
+    for step in re.split(r"(?m)^(?=      - )", block.group(1)):
+        branches = {}
+        loops = {}
+        loop_used = {}
+        # The checked workflow uses explicit category branches and a literal
+        # list loop. Fail closed if a dynamic value cannot be resolved.
+        logical = re.sub(r"\\\n[ \t]*", " ", step)
+        for number, line in enumerate(logical.splitlines()):
+            body = line.lstrip()
+            if not body or body.startswith("#"):
+                continue
+            indent = len(line) - len(body)
+            branches = {i: value for i, value in branches.items() if i < indent}
+            loops = {i: value for i, value in loops.items() if i < indent}
+            branch = re.fullmatch(r'(?:if|elif) \[\[ "\$CATEGORY" == ([\w-]+) \]\]; then', body)
+            if branch:
+                branches[indent] = branch.group(1)
+            loop = re.fullmatch(r"for label in (.+); do", body)
+            if loop:
+                entries = shlex.split(loop.group(1))
+                if not entries or any(not re.fullmatch(r"[\w/-]+", entry) for entry in entries):
+                    raise ValueError("Negative-control loop labels must be literal names")
+                loops[indent] = number, entries
+                loop_used[number] = False
+            if not re.search(flag_pattern, body):
+                continue
+            tokens = shlex.split(body)
+            if "tests/programs/check.py" not in tokens or "compare" not in tokens:
+                raise ValueError("Unrecognized program mutation command")
+
+            def option(name):
+                matching = [i for i, item in enumerate(tokens)
+                            if item == name or item.startswith(name + "=")]
+                if len(matching) > 1:
+                    raise ValueError(f"Duplicate {name} option")
+                if not matching:
+                    return None
+                i = matching[0]
+                if tokens[i] == name:
+                    if i + 1 == len(tokens) or tokens[i + 1].startswith("--"):
+                        raise ValueError(f"Missing argument for {name}")
+                    return tokens[i + 1]
+                return tokens[i].split("=", 1)[1]
+
+            if "--mutate" in tokens:
+                raise ValueError("Negative control may not use an implicit first record")
+            label = option("--mutate-label")
+            exit_case = option("--mutate-exit")
+            if (label is None) == (exit_case is None):
+                raise ValueError("Every mutation must name exactly one value or exit")
+            category = option("--category")
+            if category == "$CATEGORY":
+                if not branches:
+                    raise ValueError("Cannot resolve mutation category branch")
+                category = branches[max(branches)]
+            if not category or not re.fullmatch(r"[\w-]+", category):
+                raise ValueError("Mutation requires an explicit category")
+            checked_flags += 1
+            if label == "$label":
+                if not loops:
+                    raise ValueError("Cannot resolve mutation label loop")
+                loop_id, entries = loops[max(loops)]
+                loop_used[loop_id] = True
+                targets.extend(("label", entry, category) for entry in entries)
+            elif label is not None:
+                targets.append(("label", label, category))
+            else:
+                targets.append(("exit", exit_case, category))
+        if not all(loop_used.values()):
+            raise ValueError("Unvalidated negative-control label list")
+    if checked_flags != len(re.findall(flag_pattern, workflow)) or not targets:
+        raise ValueError("Missing or unsupported workflow mutation control")
+    return targets
+
+
+def check_mutation_categories(workflow, labels, exits):
+    for kind, name, category in mutation_targets(workflow):
+        actual = (labels if kind == "label" else exits).get(name)
+        if actual != category:
+            raise ValueError(f"Negative-control {kind} {name} not in {category} (actual category: {actual})")
+
 class NextB7GateTest(unittest.TestCase):
     def test_program_matrix_matches_all_spec_categories(self):
         spec = json.loads((ROOT / "tests/programs/expectations.json").read_text())
@@ -30,6 +120,25 @@ class NextB7GateTest(unittest.TestCase):
         matrix = [value.strip() for value in entries[0].split(",")]
         self.assertEqual(len(matrix), len(set(matrix)))
         self.assertEqual(set(matrix), {case["category"] for case in spec["cases"].values()})
+
+    def test_program_negative_controls_name_real_values_in_their_shards(self):
+        spec = json.loads((ROOT / "tests/programs/expectations.json").read_text())
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        exits = {name: case["category"] for name, case in spec["cases"].items()}
+        labels = {row["label"]: exits[row["group"]] for row in CHECK.spec_records(spec)}
+        check_mutation_categories(workflow, labels, exits)
+        # Reproduce the actual wrong-shard selection, without running a guest.
+        for before, after in (
+            ("--mutate-label openat/1", "--mutate-label futex-requeue/futex/56/t0/r0"),
+            ("--mutate-label openat/1", "--mutate-label no-such-observation/1"),
+            ("for label in monotonic-clock/clock_gettime/4/t0/r0",
+             "for label in futex-requeue/futex/56/t0/r0"),
+            ("--mutate-exit self-signal", "--mutate-exit exec-host-fixture"),
+        ):
+            with self.subTest(after=after):
+                self.assertIn(before, workflow)
+                with self.assertRaisesRegex(ValueError, "not in"):
+                    check_mutation_categories(workflow.replace(before, after, 1), labels, exits)
 
     def test_reset_disposition_requires_exact_owned_symbol(self):
         oracle = {"values": {"symbol:b7_wait_handler": 123}}

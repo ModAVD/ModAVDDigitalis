@@ -1008,7 +1008,7 @@ jobs:
           failure=0
           python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
             artifacts/programs-inventory.json reference/native actual \
-            --mode "$MODE" --category syscalls --mutate > mutation.log 2>&1 || failure=$?
+            --mode "$MODE" --category syscalls --mutate-label openat/1 --mutate-value=0 > mutation.log 2>&1 || failure=$?
           cat mutation.log
           test "$failure" = 1
           grep -Fx 'MISMATCH interpret-only openat/1: expected 1, actual 0' mutation.log
