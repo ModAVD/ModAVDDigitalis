@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Real ProxyLibraryBuilder::Build/InterceptSymbol, test-only local host DSO.
 // Observe the ordinary scalar forwarding path, not private builder state.
-#include <array>
+#include <vector>
 #include <bit>
 #include <cstdint>
 #include <cstdio>
@@ -55,6 +55,7 @@ using Shared = void(uint32_t, uint64_t);
 using SignedPeer = void(int32_t, uint64_t);
 using Unique = void(uint32_t);
 using FloatArg = void(float);
+using NonVoid = uint64_t(uint32_t, uint64_t);
 
 template <typename Signature, uint64_t Tag>
 void ObservedMarshal(HostCode callee, ThreadState* state) {
@@ -85,7 +86,7 @@ void ObserveOverride(HostCode payload, ThreadState* state) {
   chain->marshal_and_call(chain->thunk, state);
 }
 
-using Receipt = std::array<uint64_t, 10>;
+using Receipt = std::vector<uint64_t>;
 std::string HexReceipt(const Receipt& values) {
   std::ostringstream stream;
   for (auto v : values) {
@@ -109,7 +110,12 @@ void RunCase(const char* key,
       {"digitalis_ci_builder_unique", Binding<Unique, 3>(), nullptr},
       {"digitalis_ci_builder_explicit", Binding<Shared, 1>(),
        std::bit_cast<void*>(&digitalis_ci_builder_explicit)},
+      // Both otherwise shared-signature pairs must take the ordinary path:
+      // float arguments and non-void results are not direct-void bindings.
       {"digitalis_ci_builder_float_arg", Binding<FloatArg, 4>(), nullptr},
+      {"digitalis_ci_builder_float_peer", Binding<FloatArg, 4>(), nullptr},
+      {"digitalis_ci_builder_nonvoid_a", Binding<NonVoid, 5>(), nullptr},
+      {"digitalis_ci_builder_nonvoid_b", Binding<NonVoid, 5>(), nullptr},
       {"digitalis_ci_builder_override", Binding<Shared, 1>(), nullptr},
       {"digitalis_ci_builder_missing", Binding<Shared, 1>(), nullptr},
   };
@@ -158,16 +164,25 @@ void RunCase(const char* key,
     uint64_t record[4]{};
     digitalis_ci_builder_read(record);
     const bool absent = (target_id == 0);
-    // load count, target count/id/arguments, ordinary marshaller count/tag,
+    const bool float_arg = target_id == 6 || target_id == 9;
+    // Load count, target count/id/arguments, ordinary marshaller count/tag,
     // chained override count, missing placeholder count and actual return PC.
-    const Receipt expected{expected_loads, absent ? 0ULL : 1ULL, target_id,
-                           absent ? 0ULL : target_id == 6 ? fp : arg0,
-                           absent || target_id == 4 || target_id == 6 ? 0ULL : arg1,
-                           expected_marshal ? 1ULL : 0ULL, expected_marshal,
-                           expected_override, absent ? 1ULL : 0ULL, 1ULL};
-    const Receipt actual{loads - load_before, record[0], record[1], record[2], record[3],
-                         marshal_calls, marshal_tag, override_calls, missing_calls,
-                         static_cast<uint64_t>(state.cpu.insn_addr == ToGuestAddr(&return_pc))};
+    // The two non-void cases also observe their real guest return register.
+    Receipt expected{expected_loads, absent ? 0ULL : 1ULL, target_id,
+                     absent ? 0ULL : float_arg ? fp : arg0,
+                     absent || target_id == 4 || float_arg ? 0ULL : arg1,
+                     expected_marshal ? 1ULL : 0ULL, expected_marshal,
+                     expected_override, absent ? 1ULL : 0ULL, 1ULL};
+    Receipt actual{loads - load_before, record[0], record[1], record[2], record[3],
+                   marshal_calls, marshal_tag, override_calls, missing_calls,
+                   static_cast<uint64_t>(state.cpu.insn_addr == ToGuestAddr(&return_pc))};
+    if (target_id == 10 || target_id == 11) {
+      // Independently calculated constants for the known two vector inputs.
+      expected.push_back(target_id == 10
+          ? (vector ? 0x1234abcd9abc1234ULL : 0x1234abcd00000000ULL)
+          : (vector ? 0x1122334655667789ULL : 0x0000000200000001ULL));
+      actual.push_back(state.cpu.x[0]);
+    }
     std::printf("C_FORWARD\t%s\t%d\t%s\t%s\n", key, vector,
                 HexReceipt(expected).c_str(), HexReceipt(actual).c_str());
     EXPECT_EQ(expected, actual);
@@ -185,6 +200,9 @@ BUILDER_CASE(signed_peer, 3, 2, 0, false)
 BUILDER_CASE(unique, 4, 3, 0, false)
 BUILDER_CASE(explicit, 5, 1, 0, false)
 BUILDER_CASE(float_arg, 6, 4, 0, false)
+BUILDER_CASE(float_peer, 9, 4, 0, false)
+BUILDER_CASE(nonvoid_a, 10, 5, 0, false)
+BUILDER_CASE(nonvoid_b, 11, 5, 0, false)
 BUILDER_CASE(override, 7, 1, 1, false)
 BUILDER_CASE(singleton, 8, 1, 0, true)
 BUILDER_CASE(missing, 0, 1, 0, false)

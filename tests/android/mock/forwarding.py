@@ -22,10 +22,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from coverage import cpp_text, array, extra_tables, names, TABLE, verify_deferred_inventory
 
-# C7 first library batch. The remaining large EGL/GLES/Vulkan catalogs are
-# still in the source-derived pending denominator, not silently deferred.
+# C7 normal scalar catalog: first group plus the five graphics libraries.
+# Overrides, custom signatures and dynamic routes still need separate tests.
 LIBS = ("libc", "libm", "libandroid",
-        "libOpenMAXAL", "libOpenSLES", "libaaudio", "libamidi", "libandroid_runtime", "libbinder_ndk", "libcamera2ndk", "libjnigraphics", "libmediandk", "libnativehelper", "libnativewindow", "libneuralnetworks", "libwebviewchromium_plat_support")
+        "libOpenMAXAL", "libOpenSLES", "libaaudio", "libamidi", "libandroid_runtime", "libbinder_ndk", "libcamera2ndk", "libjnigraphics", "libmediandk", "libnativehelper", "libnativewindow", "libneuralnetworks", "libwebviewchromium_plat_support",
+        "libEGL", "libvulkan", "libGLESv1_CM", "libGLESv2", "libGLESv3")
 WIDTH = {"int8_t": 8, "uint8_t": 8, "uint16_t": 16, "int32_t": 32,
          "uint32_t": 32, "int64_t": 64, "uint64_t": 64, "size_t": 64}
 SIMPLE = set(WIDTH) | {"void*", "float", "double"}
@@ -154,8 +155,10 @@ def activity_rows(api, overrides):
 
 
 MAX_CASES_PER_TU = 64
+GRAPHICS_LIBS = ("libEGL", "libvulkan", "libGLESv1_CM", "libGLESv2", "libGLESv3")
 BUILDER_CASES = ("shared_a", "shared_b", "signed_peer", "unique", "explicit",
-                 "float_arg", "override", "singleton", "missing")
+                 "float_arg", "float_peer", "nonvoid_a", "nonvoid_b",
+                 "override", "singleton", "missing")
 
 
 def builder_rows():
@@ -163,7 +166,8 @@ def builder_rows():
     # choice and target value receives its own named receipt.
     return {f"mock:builder:{case}": {"entry": f"mock:builder:{case}",
                                       "test": f"builder_{case}", "kind": "builder",
-                                      "args": [], "result": "void"}
+                                      "args": [],
+                                      "result": "uint64_t" if case in {"nonvoid_a", "nonvoid_b"} else "void"}
             for case in BUILDER_CASES}
 
 
@@ -173,6 +177,40 @@ def fixture_chunks(rows, kind=None, limit=MAX_CASES_PER_TU):
         raise ValueError("Invalid generated source shard size")
     found = sorted((row for row in rows if row.get("kind") == kind),
                    key=lambda row: row["entry"])
+    return [found[i:i + limit] for i in range(0, len(found), limit)]
+
+
+def graphics_library(row):
+    # The catalog has already checked the actual source registration, including
+    # the exact type and override exclusion. Neither ABI synthetic cases nor
+    # custom/Builder cases enter these shareable normal and direct groups.
+    entry = row["entry"]
+    for lib in GRAPHICS_LIBS:
+        if entry.startswith((f"forward:{lib}:", f"mock:direct:{lib}:")):
+            return lib
+    return None
+
+
+def signature_group(row):
+    lib = graphics_library(row)
+    if lib is None or row.get("kind") not in {None, "direct"}:
+        raise ValueError(f"Not an ordinary graphics fixture: {row['entry']}")
+    return (lib, row.get("kind") or "ordinary", tuple(row["args"]), row["result"],
+            row["expression"], row.get("peer_expression", ""))
+
+
+def graphics_fixture_chunks(rows, kind=None, limit=MAX_CASES_PER_TU):
+    """Bound each TU and keep identical source signatures adjacent.
+
+    Fixture bodies may be shared only for the exact same library, ordinary
+    or direct kind, actual registered expression and typed signature (and
+    direct peer expression). Each per-name GTest still runs both fresh values
+    and emits its own raw receipt. A group that exceeds the TU limit is split.
+    """
+    if limit < 1:
+        raise ValueError("Invalid generated source shard size")
+    found = sorted((row for row in rows if graphics_library(row) and row.get("kind") == kind),
+                   key=lambda row: (signature_group(row), row["entry"]))
     return [found[i:i + limit] for i in range(0, len(found), limit)]
 
 
@@ -218,7 +256,14 @@ def value(typ, index, vector, result=False):
         return f"std::bit_cast<{typ}>(uint{width}_t{{0x{bits:x}ULL}})", f"0x{bits:x}ULL"
     width = WIDTH[typ]
     signed = typ.startswith("int")
-    number = 0 if not vector else -(index + 13) if signed else ((1 << (width-1)) + index + 3)
+    if typ == "int64_t":
+        # Distinguish correct 64-bit values from truncation followed by sign
+        # extension. Both high words carry data and the low-word sign is
+        # deliberately opposite the full signed value.
+        number = (0x1234567880000010 + index if not vector
+                  else 0xfedcba9870000010 + index - (1 << 64))
+    else:
+        number = 0 if not vector else -(index + 13) if signed else ((1 << (width-1)) + index + 3)
     literal = f"static_cast<{typ}>({number}{'LL' if signed else 'ULL'})"
     # Host recorder records exactly the declared width. AArch64 narrow
     # integer results are required to materialize W0, including sign extension.
@@ -261,7 +306,7 @@ std::string Hex(const std::vector<uint64_t>& values) {
 '''
 
 
-def source_for(row):
+def source_for(row, shared=False):
     args, ret = row["args"], row["result"]
     name = row["test"]
     params = ", ".join(f"{typ} a{i}" for i, typ in enumerate(args))
@@ -273,7 +318,8 @@ def source_for(row):
         r0, _ = value(ret, return_index, 0, True)
         r1, _ = value(ret, return_index, 1, True)
         body.append(f"  return vector_id ? {r1} : {r0};")
-    body += ["}", f"TEST({SUITE}, {name}) {{"]
+    body += ["}", (f"[[gnu::noinline]] void Run_{name}(const char* entry) {{" if shared
+                    else f"TEST({SUITE}, {name}) {{")]
     for vector in (0, 1):
         body += ["  {", "    ProcessState state{};",
                  "    alignas(16) uint64_t stack[32]{};",
@@ -315,14 +361,16 @@ def source_for(row):
                 body.append("    actual.push_back(state.cpu.x[0]);")
             else:
                 body.append("    actual.push_back(state.cpu.x[0]);")
+        receipt = (rf'    std::printf("C_FORWARD\t%s\t{vector}\t%s\t%s\n", entry, Hex(expected).c_str(), Hex(actual).c_str());'
+                   if shared else
+                   rf'    std::printf("C_FORWARD\t{row["entry"]}\t{vector}\t%s\t%s\n", Hex(expected).c_str(), Hex(actual).c_str());')
         body += ["    const std::vector<uint64_t> expected{" + ", ".join(expected) + "};",
-                 rf'    std::printf("C_FORWARD\t{row["entry"]}\t{vector}\t%s\t%s\n", Hex(expected).c_str(), Hex(actual).c_str());',
-                 "    EXPECT_EQ(expected, actual);", "  }"]
+                 receipt, "    EXPECT_EQ(expected, actual);", "  }"]
     body += ["}", ""]
     return "\n".join(body)
 
 
-def source_for_direct(row):
+def source_for_direct(row, shared=False):
     # Reuse the production typed binding and generated adaptor, but pass
     # only an in-process fake target with ordinary scalar/pointer arguments.
     # No real graphics, allocator, thread, or platform-service entry is called.
@@ -333,7 +381,8 @@ def source_for_direct(row):
     body = [f"void Fake_{name}({params}) {{",
             "  ++calls;",
             "  observed = {" + ", ".join(f"Encode(a{i})" for i in range(argc)) + "};",
-            "}", f"TEST({SUITE}, {name}) {{",
+            "}", (f"[[gnu::noinline]] void Run_{name}(const char* entry) {{" if shared
+                    else f"TEST({SUITE}, {name}) {{"),
             f"  const auto binding = {row['expression']};",
             f"  const auto peer = {row['peer_expression']};",
             f"  ASSERT_TRUE(binding.direct.enabled());",
@@ -357,7 +406,8 @@ def source_for_direct(row):
         body += ["    for (unsigned r = 0; r < 8; ++r) before[r] = state.cpu.x[r];",
                  "    MachineCode machine_code;",
                  f"    GenDirectVoidTrampolineAdaptor(&machine_code, ToGuestAddr(&guest_pc),",
-                 f'      AsHostCode(Fake_{name}), "{name}", binding.direct);',
+                 (f'      AsHostCode(Fake_{name}), entry, binding.direct);' if shared else
+                  f'      AsHostCode(Fake_{name}), "{name}", binding.direct);'),
                  "    ScopedExecRegion exec(&machine_code);",
                  "    SetLinkRegister(state.cpu, ToGuestAddr(&return_pc));",
                  "    TestingRunGeneratedCode(&state, exec.get(), ToGuestAddr(&return_pc));",
@@ -369,9 +419,35 @@ def source_for_direct(row):
                  "      static_cast<uint64_t>(unchanged)};",
                  "    actual.insert(actual.end(), observed.begin(), observed.end());",
                  "    const std::vector<uint64_t> expected{" + ", ".join(expected) + "};",
-                 rf'    std::printf("C_FORWARD\t{row["entry"]}\t{vector}\t%s\t%s\n", Hex(expected).c_str(), Hex(actual).c_str());',
+                 (rf'    std::printf("C_FORWARD\t%s\t{vector}\t%s\t%s\n", entry, Hex(expected).c_str(), Hex(actual).c_str());'
+                  if shared else
+                  rf'    std::printf("C_FORWARD\t{row["entry"]}\t{vector}\t%s\t%s\n", Hex(expected).c_str(), Hex(actual).c_str());'),
                  "    EXPECT_EQ(expected, actual);", "  }"]
     body += ["}", ""]
+    return "\n".join(body)
+
+
+def shared_graphics_source(chunk):
+    """Reuse the unchanged typed two-vector body, never its measurement.
+
+    GTest cases remain individually named, each launched in an isolated
+    process by run() below, each recording both fresh expected/actual vectors.
+    No name is credited from a peer's execution.
+    """
+    groups = {}
+    seen = set()
+    for row in chunk:
+        if row["entry"] in seen:
+            raise ValueError(f"Duplicate graphics fixture: {row['entry']}")
+        seen.add(row["entry"])
+        groups.setdefault(signature_group(row), []).append(row)
+    body = []
+    for group in groups.values():
+        representative = group[0]
+        renderer = source_for_direct if representative.get("kind") == "direct" else source_for
+        body.append(renderer(representative, shared=True))
+        for row in group:
+            body.append(f'TEST({SUITE}, {row["test"]}) {{ Run_{representative["test"]}("{row["entry"]}"); }}')
     return "\n".join(body)
 
 
@@ -503,9 +579,16 @@ def prepare(top, out):
     rows = [found[key] for key in sorted(declared)]
     defs = top / "frameworks/libs/binary_translation/guest_abi/arm64"
     ordinary_files = []
-    for i, chunk in enumerate(fixture_chunks(rows)):
+    legacy = [row for row in rows if graphics_library(row) is None]
+    for i, chunk in enumerate(fixture_chunks(legacy)):
         name = f"digitalis_ci_forward_mock_{i:02}.cc"
         (defs / name).write_text(HEADER + "\n".join(source_for(row) for row in chunk)
+                                 + "\n}  // namespace\n}  // namespace berberis\n")
+        ordinary_files.append(name)
+    graphics_ordinary = graphics_fixture_chunks(rows)
+    for i, chunk in enumerate(graphics_ordinary):
+        name = f"digitalis_ci_forward_graphics_{i:02}.cc"
+        (defs / name).write_text(HEADER + shared_graphics_source(chunk)
                                  + "\n}  // namespace\n}  // namespace berberis\n")
         ordinary_files.append(name)
     activities = [row for row in rows if row.get("kind") == "activity"]
@@ -545,12 +628,24 @@ cc_library_shared {
     # host-test library. Keep all generated fixtures out of shipping targets.
     defs = top / "frameworks/libs/binary_translation/cpu_emulation/code_gen_lib"
     direct_files = []
-    for i, chunk in enumerate(fixture_chunks(rows, "direct")):
+    for i, chunk in enumerate(fixture_chunks(legacy, "direct")):
         name = f"digitalis_ci_direct_forward_{i:02}.cc"
         (defs / name).write_text(DIRECT_HEADER + HEADER.replace("int vector_id;\n", "")
                                  + "\n".join(source_for_direct(row) for row in chunk)
                                  + "\n}  // namespace\n}  // namespace berberis\n#endif\n")
         direct_files.append(name)
+    graphics_direct = graphics_fixture_chunks(rows, "direct")
+    for i, chunk in enumerate(graphics_direct):
+        name = f"digitalis_ci_direct_forward_graphics_{i:02}.cc"
+        (defs / name).write_text(DIRECT_HEADER + HEADER.replace("int vector_id;\n", "")
+                                 + shared_graphics_source(chunk)
+                                 + "\n}  // namespace\n}  // namespace berberis\n#endif\n")
+        direct_files.append(name)
+    print("Ordinary graphics: "
+          f"{sum(len(chunk) for chunk in graphics_ordinary)} named scalar cases / "
+          f"{sum(len({signature_group(row) for row in chunk}) for chunk in graphics_ordinary)} shared bodies; "
+          f"{sum(len(chunk) for chunk in graphics_direct)} named direct cases / "
+          f"{sum(len({signature_group(row) for row in chunk}) for chunk in graphics_direct)} shared bodies")
     bp = defs / "Android.bp"
     bp.write_text(add_direct_test_source(bp.read_text(), direct_files))
     print(f"Generated {len(ordinary_files)} guest ABI and {len(direct_files)} direct-adaptor test translation units")
@@ -572,7 +667,7 @@ def parse_case(raw, row):
         seen.add(cols[2])
         expected.append([int(x, 16) for x in cols[3].rstrip(",").split(",")])
         actual.append([int(x, 16) for x in cols[4].rstrip(",").split(",")])
-    count = (10 if row.get("kind") == "builder" else
+    count = (10 + (row["result"] != "void") if row.get("kind") == "builder" else
              (6 if row.get("kind") == "direct" else 1 + (row["result"] != "void")) + len(row["args"]))
     if seen != {"0", "1"} or any(len(x) != count for x in expected + actual):
         raise ValueError("Missing or incomplete measured mock values")

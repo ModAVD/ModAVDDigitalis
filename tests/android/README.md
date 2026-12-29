@@ -153,17 +153,17 @@ host mock loop just 13s. Expanding all 2,920 remaining scalar and 1,493
 direct source candidates in a single large C++ unit is not a reasonable
 compile-time plan. This PR selects the following 13 smaller library tables
 (including two verified zero-normal-candidate tables); large EGL/GLES/Vulkan
-tables remain explicitly pending for subsequent groups. The CI generator
+tables were held for the subsequent graphics group below. The CI generator
 reads the actual already-prepared source tree, checks *every* selected
 candidate against that tree and splits ordinary/direct sources in sorted
 chunks of at most 64 cases per translation unit. No test-generated target
 enters the shipping build. The bounded first group adds 802 per-symbol
 cases (716 C++ marshalling plus 86 generated void adaptors), plus nine
-synthetic real Builder route cases. Estimated component wall-time is about
-33–39 minutes with the smaller parallel host TUs; report actual build/job
-duration and split the next group further if a job exceeds 40 minutes.
-Execution of the fixture loop is a separate job and remains isolated per
-test. These are source/test-plan counts until exact-head hosted receipts pass.
+synthetic real Builder route cases. The exact #65 hosted run
+52402730012 completed successfully: component wall-time 25m02s, Soong main
+build 7m09s, all 1,415/1,415 scalar forwarding/mock values and all-checks
+passed. Execution of the fixture loop is a separate job and remains isolated
+per test. The next group is split further if a job exceeds 40 minutes.
 
 | Library | Ordinary scalar candidates | Shared typed direct candidates |
 |---|---:|---:|
@@ -194,8 +194,7 @@ unchanged. None of these fake targets invokes actual graphics, media, JNI,
 binder, allocator, thread, or platform-service operations. Resolving a
 symbol, interface dispatch, real callbacks, extra/explicit/custom
 registrations or the pointee's full structure contents are not thereby
-measured. Both registered ANativeWindow_lock chained overrides remain
-pending their own actual buffer fixture.
+measured. Both registered ANativeWindow_lock chained overrides are excluded from this generic list; the dedicated actual buffer fixture follows below.
 
 **Actual Builder selection, separate from emitter-only tests.** The
 test-only ordinary target DSO exports simple scalar functions and argument
@@ -230,7 +229,107 @@ chunk completeness and separate raw receipt/negative control.
 和安装后的测试包装，借无真实业务作用的本地测试 DSO 的可观测封送函数
 和目标回执区别直接/普通路，包括不同签名、显式目标、浮点、覆盖、
 独立单表和目标缺失；不读私有状态、不重算规则冒充结果。
-各测试均为 CI 夹具，未测的大图形库、两个 ANativeWindow_lock 链式、
-其余实际回调等仍明确待测。上次 604 项 component 32m36s，本组已按
-64例拆编译单元，估33–39分钟，最终用真实CI时间核对。
+各测试均为 CI 夹具；大图形库和两个 ANativeWindow_lock 链式、七个回调的独立夹具见以下各节，均须完整 CI 值回执。#65 精确 CI 实测 component 25m02s、1,415/1,415 条通过、all-checks 全绿并已合；新增修订另等实测。
 
+### Batch 7: independent custom callback and window-chain host receipts
+
+The custom-forwarding fixture runs separately from the scalar-forwarding
+fixture within the same hosted job; a scalar failure does not hide the custom
+results. It copies the seven named libandroid handwritten callback wrappers
+and their original looper helper from that CI build's prepared source. The
+registered outer signatures and callback pointee signatures must match the
+public ARM64 API declarations. Fake in-process host targets record exact
+outer arguments, the real guest function wrapper invokes an ordinary guest
+recorder on its own cookie, and the fixture compares every argument, callback
+count and applicable callback/outer return. Frame and storage callbacks use
+two independent valid input/cookie tuples; looper/input/sensor also test the
+permitted absent callback. There are no system-service, file-mount, real
+graphics or third-party calls in these mocks.
+
+The two `ANativeWindow_lock` keys use their actual independent override-table
+entries and primary registered marshals, copying the original chain and
+stride helper bodies from the prepared source. Valid synthetic typed buffers
+and rectangle/window objects, the fake primary return and fields, and a
+test-local lookup of typed allocator functions exercise nine scenarios per
+library: packed RGB, existing nonzero stride, actual YV12 row stride, Y16
+byte/pixel conversion, Y8 describe fallback, allocation rejection, semiplanar
+fallback, primary failure and matching-window cache reuse. Each compares
+the original host lock arguments, return, every buffer field, allocation
+description, allocator call counts and the resulting stride. This is not a
+real gralloc/window service measurement.
+
+The nine existing keys move from pending to selected only with complete
+exact-value receipts, 35 vectors across the two fixture families. The
+independent artifact manifest, raw logs, statuses and full summary
+classify `custom-callback` and `custom-window-lock` separately. Every
+measured key receives the existing all-key negative control, plus each custom
+family's full CLI negative control. No new source dependence on patch
+filenames or the patches directory. Other custom/aggregate/dynamic paths
+remain pending until dedicated value fixtures actually pass.
+
+
+The integrated plan combines the library group and the separate nine custom keys: required=16223, declared checked=3653, pending=12570. These are exact set-union/partition counts, not measured success until the corresponding full CI has passed.
+
+## Remaining ordinary graphics forwarding tables (stacked batch 7)
+
+This draft contains all changes from the exact combined #68 head 079b157d.
+#65 is merged (83f1537d); the branch now merges that main without losing
+#68. Per the updated decision, #68 is included here rather than merged
+separately. Its already-running hosted CI is retained for diagnosis.
+
+| Library | Ordinary scalar/pointer | Same-signature generated direct |
+|---|---:|---:|
+| libEGL | 108 | 11 |
+| libvulkan | 135 | 61 |
+| libGLESv1_CM | 277 | 203 |
+| libGLESv2 | 842 | 566 |
+| libGLESv3 | 842 | 566 |
+| Total | 2,204 | 1,407 |
+
+These are all the previously inventoried ordinary normal candidates in the
+five remaining libraries, from the exact per-name registered scalar
+expressions in their prepared source tables. Chained overrides, explicit
+targets, handwritten wrappers, dynamic proc-address routes, JNI, callback
+pointers and aggregates do not become measured with this change.
+
+The prior #65 component actually completed in 25m02s (Soong build 7m09s,
+1,415 selected tests, scalar loop 44s). To bound compile growth without
+duplicating giant test bodies, graphics cases are sorted/grouped by the
+exact library, typed parameters/return, kind, registered expression and
+direct peer expression. Within each bounded 64-case translation unit,
+identical signatures share the same ordinary typed fake-target/test body.
+The noinline body uses exactly the previous two-vector argument/return,
+register/stack placement and direct-adaptor oracle; there is still a
+distinct named GTest invocation and distinct expected/actual raw pair per
+symbol in its own host process. The expected count of generated normal
+graphics TUs is 35 and direct TUs 22; the source dry inventory has 614
+ordinary typed/library signature groups and 171 direct groups (some cross
+a chunk boundary, so about 644 and 191 compiled helper bodies). This is
+much smaller than emitting 3,611 independent full bodies and preserves
+the existing bounded legacy sources, real Builder cases and custom mocks.
+With the observed 25-minute parent component and roughly 835 additional heavy bodies, estimate 32–39 minutes (not measured). Actual full hosted CI will report generated helper counts, component build
+duration and per-name values; if a job exceeds 40 minutes, partition its
+build as prescribed rather than silently dropping keys.
+
+Registry transition from the exact stacked parents: 2,204 known pending
+ordinary keys moved to the selected plan, 1,407 separately named direct
+scenarios added. Exact named counts are selected scalar/direct/activity/
+builder 5,029 (including three additional review Builder scenarios),
+combined declared checked 7,267, pending 10,366, denominator 17,633,
+scenario keys 1,649. Nine separate window/callback keys remain
+included. No function is measured merely because it shares another
+function's signature, or because it resolves; the raw receipt parser and
+summary still require both actual vectors for every name (5,029 scalar
+runner cases), every negative control and all earlier gates.
+
+Only the actual prepared source registration supplies each selected
+expression. No product, device library, graphics service or real external
+application is modified or called by these ordinary ABI fake-target tests.
+The remaining non-scalar/custom/dynamic and actual graphics operation
+semantics are still unmeasured.
+
+### Review correction after #65 (new cases require fresh CI)
+
+The actual #65 run [52402730012](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52402730012) completed successfully, including all-checks, component 25m02s, and 1,415/1,415 scalar forwarding/mock values. The #65 first group is measured; the changes below are deliberately not counted until their own exact hosted receipts.
+
+The original single float signature could not distinguish a disabled direct binding from the lack of a typed peer. A second same-signature float target now shares its exact marshaller; two matching non-void targets likewise share their typed marshaller. Each must select the real ordinary Builder branch despite the available same-signature peer. The pair with an actual uint64_t return also compares the final guest x0 value to an independent constant derived from the two input vectors. This adds three named Builder cases (12 total; the existing nine unchanged in scope). Receipt shape is 10 words for the existing/float cases, 11 for the two non-void returns. The new signed-int64 vectors contain meaningful high words and have the opposite low-32 sign, so a truncated sign-extended value cannot agree. The seven actual callback wrappers now poison only their declared 32-bit integer input slots' upper words, never pointer or long fields. No product behavior or gate is loosened.

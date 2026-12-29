@@ -290,6 +290,62 @@ class CoveragePolicy(unittest.TestCase):
         with self.assertRaises(ValueError):
             fixture_chunks(rows, limit=0)
 
+    def test_graphics_source_shares_only_exact_library_signatures_and_keeps_each_key(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import (GRAPHICS_LIBS, graphics_fixture_chunks, shared_graphics_source,
+                                signature_group, graphics_library)
+        self.assertEqual(set(GRAPHICS_LIBS), {"libEGL", "libvulkan", "libGLESv1_CM", "libGLESv2", "libGLESv3"})
+
+        def row(lib, name, args, result="void", kind=None):
+            expr = f"GetTrampolineFunc<auto({', '.join(args)}) -> {result}>()"
+            prefix = "mock:direct:" if kind == "direct" else "forward:"
+            item = {"entry": prefix + lib + ":" + name, "test": lib + "_" + name,
+                    "args": args, "result": result, "expression": expr}
+            if kind:
+                item.update(kind=kind, peer_expression=expr)
+            return item
+
+        # Artificial named examples exercising the grouping policy and generated
+        # test registrations only; the actual CI catalog derives real names.
+        first = row("libGLESv2", "First", ["uint32_t", "void*"])
+        second = row("libGLESv2", "Second", ["uint32_t", "void*"])
+        other_type = row("libGLESv2", "Signed", ["int32_t", "void*"])
+        other_lib = row("libGLESv3", "First", ["uint32_t", "void*"])
+        prior = row("libandroid", "Previous", ["uint32_t", "void*"])
+        direct_a = row("libEGL", "DirectA", ["uint32_t"], kind="direct")
+        direct_b = row("libEGL", "DirectB", ["uint32_t"], kind="direct")
+        direct_other_peer = dict(row("libEGL", "DifferentPeer", ["uint32_t"], kind="direct"),
+                                 peer_expression="GetTrampolineFunc<auto(int32_t) -> void>()")
+        self.assertIsNone(graphics_library(prior))
+        self.assertEqual(signature_group(first), signature_group(second))
+        self.assertNotEqual(signature_group(first), signature_group(other_type))
+        self.assertNotEqual(signature_group(first), signature_group(other_lib))
+        self.assertNotEqual(signature_group(direct_a), signature_group(direct_other_peer))
+        items = [other_lib, second, prior, other_type, first, direct_b, direct_a, direct_other_peer]
+        chunks = graphics_fixture_chunks(items, limit=2)
+        self.assertTrue(all(0 < len(c) <= 2 for c in chunks))
+        self.assertEqual({r["entry"] for c in chunks for r in c},
+                         {r["entry"] for r in (first, second, other_type, other_lib)})
+        self.assertEqual(sum(map(len, chunks)), 4)
+        src = shared_graphics_source([first, second, other_type, other_lib])
+        self.assertEqual(src.count("[[gnu::noinline]] void Run_"), 3)
+        self.assertEqual(src.count("TEST(DISABLED_DigitalisForwardMock, "), 4)
+        self.assertIn('Run_libGLESv2_First("forward:libGLESv2:First");', src)
+        self.assertIn('Run_libGLESv2_First("forward:libGLESv2:Second");', src)
+        self.assertIn("GetTrampolineFunc<auto(int32_t, void*) -> void>()", src)
+        self.assertEqual(src.count(r"C_FORWARD\t%s\t"), 6)  # two vectors per actual body
+        direct_chunks = graphics_fixture_chunks(items, "direct", limit=2)
+        self.assertEqual(sum(map(len, direct_chunks)), 3)
+        src = shared_graphics_source([direct_a, direct_b, direct_other_peer])
+        self.assertEqual(src.count("[[gnu::noinline]] void Run_"), 2)
+        self.assertEqual(src.count("TEST(DISABLED_DigitalisForwardMock, "), 3)
+        self.assertEqual(src.count("GenDirectVoidTrampolineAdaptor("), 4)
+        self.assertIn('Run_libEGL_DirectA("mock:direct:libEGL:DirectB");', src)
+        with self.assertRaisesRegex(ValueError, "Duplicate graphics fixture"):
+            shared_graphics_source([first, first])
+        with self.assertRaisesRegex(ValueError, "Not an ordinary graphics fixture"):
+            shared_graphics_source([prior])
+
     def test_builder_host_link_and_route_receipt_are_separate(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from forwarding import add_builder_host_link, builder_rows, parse_case
@@ -310,7 +366,7 @@ class CoveragePolicy(unittest.TestCase):
             self.assertEqual(changed.count('"libdigitalis_ci_builder_targets",'), 1)
             self.assertEqual(changed.count("-Wl,--wrap=dlopen"), 1)
         constructors = builder_rows()
-        self.assertEqual(len(constructors), 9)
+        self.assertEqual(len(constructors), 12)
         key = "mock:builder:shared_a"
         row = constructors[key]
         correct = "1,1,1,0,0,0,0,0,0,1,"
@@ -321,6 +377,34 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(actual[-1][5:7], [1, 1])
         with self.assertRaises(ValueError):
             parse_case(raw.replace(correct, correct[:-2]), row)
+
+        self.assertIn("mock:builder:float_peer", constructors)
+        for key in ("mock:builder:nonvoid_a", "mock:builder:nonvoid_b"):
+            self.assertEqual(constructors[key]["result"], "uint64_t")
+            words = correct + "1234abcd00000000,"
+            raw = f"C_FORWARD\t{key}\t0\t{words}\t{words}\nC_FORWARD\t{key}\t1\t{words}\t{words}\n"
+            expected, actual = parse_case(raw, constructors[key])
+            self.assertEqual(expected, actual)
+            self.assertEqual(actual[0][-1], 0x1234abcd00000000)
+            self.assertEqual(len(actual[0]), 11)
+            with self.assertRaises(ValueError):
+                parse_case(raw.replace(words, correct), constructors[key])
+            expected, actual = parse_case(raw.replace(words + "\n", correct + "dead,\n"), constructors[key])
+            self.assertNotEqual(expected, actual)
+
+    def test_signed_int64_vectors_distinguish_32bit_sign_extension(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import value
+        for index in (0, 7, 40):
+            for result in (False, True):
+                pair = []
+                for vector in (0, 1):
+                    _, expected = value("int64_t", index, vector, result)
+                    bits = int(expected.removeprefix("0x").removesuffix("ULL"), 16)
+                    pair.append(bits)
+                    self.assertNotIn(bits >> 32, (0, 0xffffffff))
+                    self.assertNotEqual(bool(bits & (1 << 63)), bool(bits & (1 << 31)))
+                self.assertEqual(pair, [0x1234567880000010 + index, 0xfedcba9870000010 + index])
 
     def test_activity_fixture_uses_selected_source_and_exact_public_signature(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
@@ -791,6 +875,125 @@ class CoveragePolicy(unittest.TestCase):
             self.adb_root(*[("unroot", closed)] * 5, command="unroot")
         with self.assertRaisesRegex(ValueError, "adb unroot failed"):
             self.adb_root(("unroot", ValueError("adb unroot returned 1: error: unknown failure")), command="unroot")
+
+    def test_custom_source_exact_callbacks_and_module_partition(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from custom_forwarding import CALLBACKS, callback_source, verify_callback, add_test_sources
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            proxy = root / "libandroid/proxy"
+            proxy.mkdir(parents=True)
+            api = {"symbols": {}, "types": {}}
+            wrappers = ('typedef int (*ALooper_callbackFunc)(int fd, int events, void* data);\n'
+                        'template <typename ResultType, typename... ArgumentType>\n'
+                        'ALooper_callbackFunc WrapLooperCallback(GuestType<ResultType (*)(ArgumentType...)> callback) {\n'
+                        '  return nullptr;\n}\n')
+            table = "const KnownTrampoline kKnownTrampolines[] = {\n"
+            for index, (name, spec) in enumerate(CALLBACKS.items()):
+                params, result, callback_params, callback_result, _ = spec
+                actual = [f"callback{index}*" if p == "callback" else p for p in params]
+                api["symbols"][name] = {"type": f"outer{index}"}
+                api["types"][f"outer{index}"] = {"kind": "function", "has_variadic_args": False,
+                    "params": actual, "return_type": result}
+                api["types"][f"callback{index}*"] = {"kind": "pointer", "size": 64,
+                    "pointee_type": f"callback{index}"}
+                api["types"][f"callback{index}"] = {"kind": "function", "has_variadic_args": False,
+                    "params": callback_params, "return_type": callback_result}
+                wrappers += (f"void DoCustomTrampoline_{name}(HostCode callee, ProcessState* state) {{\n"
+                             f"  FixtureOriginalMarker{index}();\n}}\n")
+                table += f'{{"{name}", DoCustomTrampoline_{name}, reinterpret_cast<void*>(DoBadThunk)}},\n'
+            (proxy / "libandroid_trampolines.cc").write_text(wrappers)
+            (proxy / "trampolines_arm64_to_x86_64-inl.h").write_text(table + "};\n")
+            (proxy / "api_arm64.json").write_text(json.dumps(api))
+            prepared = callback_source(root, {})
+            for index in range(len(CALLBACKS)):
+                self.assertIn(f"FixtureOriginalMarker{index}();", prepared)
+            self.assertNotIn("// @CALLBACK_WRAPPERS@", prepared)
+            self.assertIn("narrow_indices = {1, 2, 3};", prepared)
+            self.assertIn("for (size_t i : narrow_indices) state.cpu.x[i] |= 0xddaabbcc00000000ULL;", prepared)
+            api["types"]["callback0"]["params"] = ["int32", "void*"]
+            with self.assertRaisesRegex(ValueError, "pointee signature"):
+                verify_callback(api, next(iter(CALLBACKS)))
+            with self.assertRaisesRegex(ValueError, "Unexpected override"):
+                callback_source(root, {"libandroid": {next(iter(CALLBACKS))}})
+
+        shipping = ('cc_library_static {\n    name: "libberberis_digitalis_extra_proxy_arm64",\n'
+                    '        "camera2ndk_shared_capture_callbacks_test.cc",\n}\n')
+        host = ('cc_test_library {\n    name: "libberberis_digitalis_extra_proxy_arm64_unit_tests",\n'
+                '        "berberis_test_utils_headers",\n'
+                '        "camera2ndk_shared_capture_callbacks_test.cc",\n}\n')
+        prepared = add_test_sources(shipping + host)
+        self.assertTrue(prepared.startswith(shipping))
+        self.assertEqual(prepared.count("digitalis_ci_custom_window_test.cc"), 1)
+        self.assertEqual(prepared.count("digitalis_ci_custom_callback_test.cc"), 1)
+        self.assertEqual(prepared.count('"jni_headers"'), 1)
+        with self.assertRaisesRegex(ValueError, "library changed"):
+            add_test_sources(shipping)
+
+    def test_window_fixture_reuses_both_original_chain_entries(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from custom_forwarding import WINDOWS, window_source
+        with tempfile.TemporaryDirectory() as temp:
+            top = Path(temp)
+            bt, api = top / "translator", top / "native"
+            directory = bt / "android_api/digitalis_extra_proxy"
+            directory.mkdir(parents=True)
+            source = ("struct ANativeWindowBuffer {\n  int32_t stride;\n};\n"
+                      "void DoDigitalisANativeWindowLock(HostCode callee, ThreadState* state) {\n"
+                      "  FixtureOriginalWindow();\n}\n")
+            registrations = ""
+            for lib, table in WINDOWS.items():
+                source += f'const KnownTrampoline {table}[] = {{\n'
+                source += '{"ANativeWindow_lock", DoDigitalisANativeWindowLock, nullptr},\n};\n'
+                registrations += (f'REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("{lib}.so", {table})\n')
+                proxy = api / lib / "proxy"
+                proxy.mkdir(parents=True)
+                (proxy / "trampolines_arm64_to_x86_64-inl.h").write_text(
+                    'const KnownTrampoline kKnownTrampolines[] = {\n'
+                    '{"ANativeWindow_lock", GetTrampolineFunc<auto(void*, void*, void*) -> int32_t>(), reinterpret_cast<void*>(NULL)},\n};\n')
+                abi = {"symbols": {"ANativeWindow_lock": {"type": "lock"}},
+                       "types": {"lock": {"kind": "function", "has_variadic_args": False,
+                         "params": ["struct ANativeWindow*", "struct ANativeWindow_Buffer*", "struct ARect*"],
+                         "return_type": "int32"}}}
+                (proxy / "api_arm64.json").write_text(json.dumps(abi))
+            path = directory / "digitalis_extra_libnativewindow_trampolines.cc"
+            path.write_text(source + "const KnownTrampoline kDigitalisExtraLibnativewindowTrampolines[] = {};\n" + registrations)
+            overrides = {lib: {"ANativeWindow_lock"} for lib in WINDOWS}
+            prepared = window_source(api, bt, overrides)
+            self.assertIn("FixtureOriginalWindow();", prepared)
+            self.assertEqual(prepared.count("GetTrampolineFunc<auto(void*, void*, void*) -> int32_t>()"), 2)
+            self.assertNotIn("// @WINDOW_SOURCE@", prepared)
+            with self.assertRaisesRegex(ValueError, "Missing reachable window override"):
+                window_source(api, bt, {"libandroid": {"ANativeWindow_lock"}})
+
+    def test_custom_receipts_exact_vector_count_and_separate_methods(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from custom_forwarding import cases, parse_case, callback_keys, window_keys
+        plan = cases()
+        self.assertEqual(len(plan), 9)
+        self.assertEqual(sum(spec["vectors"] for spec in plan.values()), 35)
+        self.assertFalse(callback_keys() & window_keys())
+        counted = measured_counts(set(plan) | {"mock:builder:shared_a"})
+        self.assertEqual(counted["custom-callback"], 7)
+        self.assertEqual(counted["custom-window-lock"], 2)
+        self.assertEqual(counted["other"], 0)
+        self.assertEqual(counted["builder-route"], 1)
+        self.assertEqual(sum(counted.values()), 10)
+        for key, spec in plan.items():
+            with self.subTest(key=key):
+                words = "1," * spec["words"]
+                rows = [f"C_CUSTOM\t{key}\t{i}\t{words}\t{words}\n"
+                        for i in range(spec["vectors"])]
+                end = f"[       OK ] {spec['suite']}.{spec['test']} (0 ms)\n"
+                expected, actual = parse_case("".join(rows) + end, key)
+                self.assertEqual(expected, actual)
+                bad = rows[0].replace("\t" + words + "\n", "\t" + "2," * spec["words"] + "\n")
+                expected, actual = parse_case(bad + "".join(rows[1:]) + end, key)
+                self.assertNotEqual(expected, actual)
+                for malformed in ("".join(rows[:-1]) + end, rows[0] + "".join(rows) + end,
+                                  "".join(rows), "".join(rows).replace(words, "1,") + end):
+                    with self.assertRaises(ValueError):
+                        parse_case(malformed, key)
 
     def test_row_parser_separates_named_entries(self):
         self.assertEqual(rows('{"first", DoBadTrampoline, nullptr},\n'

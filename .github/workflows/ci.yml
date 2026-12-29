@@ -195,6 +195,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/android-forward-pack"
           python3 -I -B tests/host/signal_diagnostics.py pack "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-forward-pack"
           cp "$RUNNER_TEMP/android-forward-manifest.json" "$RUNNER_TEMP/android-forward-pack/manifest.json"
+          cp "$RUNNER_TEMP/android-custom-manifest.json" "$RUNNER_TEMP/android-forward-pack/custom-manifest.json"
       - name: Upload the Android forwarding test fixture
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -202,6 +203,7 @@ jobs:
           path: |
             ${{ runner.temp }}/android-forward-pack/signal-host-tests.tar.gz
             ${{ runner.temp }}/android-forward-pack/manifest.json
+            ${{ runner.temp }}/android-forward-pack/custom-manifest.json
           if-no-files-found: error
       - name: Package exact upstream Android suite sources (no shipping changes)
         shell: bash
@@ -699,6 +701,9 @@ jobs:
           tar xzf artifacts/signal-host-tests.tar.gz
           (cd signal-host && sha256sum --quiet -c SHA256SUMS)
           python3 -I -B tests/android/mock/forwarding.py run signal-host artifacts/manifest.json results
+      - name: Check the actual callback and window-chain values independently
+        if: always()
+        run: python3 -I -B tests/android/mock/custom_forwarding.py run signal-host artifacts/custom-manifest.json results/custom
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -778,6 +783,16 @@ jobs:
             log="$out/negative-cli-${category//:/-}.txt"
             set +e
             python3 -u -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt"               --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE"               --base "$base" --corrupt-entry "$entry" >"$log" 2>&1
+            rc=$?
+            set -e
+            test "$rc" = 1
+            grep -Fx "Value mismatch: $entry" "$log"
+          done
+          # Each independently measured custom family also traverses the full CLI.
+          for entry in forward:libandroid:AInputQueue_attachLooper forward:libnativewindow:ANativeWindow_lock; do
+            log="$out/negative-cli-${entry//:/-}.txt"
+            set +e
+            python3 -u -I tests/android/coverage.py --inventory "$RUNNER_TEMP/inventory/android-inventory.txt" --receipts "$RUNNER_TEMP/android-receipts" --image-mode "$ANDROID_IMAGE_MODE" --base "$base" --corrupt-entry "$entry" >"$log" 2>&1
             rc=$?
             set -e
             test "$rc" = 1

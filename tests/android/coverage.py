@@ -357,7 +357,7 @@ def monotonic(pending, done, scenarios, before_pending, before_checked, before_s
             before_scenarios - scenarios)
 
 
-def measured_counts(done):
+def base_measured_counts(done):
     # These buckets are disjoint, and the total is still the exact named-key
     # denominator. Resolution is not proof of calling the function.
     sys.path.insert(0, str(HERE / "mock"))
@@ -379,6 +379,22 @@ def measured_counts(done):
     }
 
 
+def measured_counts(done):
+    # The independent custom forwarding groups are not ordinary scalar rows.
+    # Split them out of the base "other" bucket, preserving its other categories.
+    result = base_measured_counts(done)
+    from custom_forwarding import callback_keys, window_keys
+    for category, keys in (("custom-callback", callback_keys()),
+                           ("custom-window-lock", window_keys())):
+        count = len(done & keys)
+        if count:
+            result[category] = count
+            result["other"] -= count
+    if result["other"] < 0:
+        raise ValueError("Measured custom keys overlap another method")
+    return result
+
+
 def same_value(left, right):
     return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
 
@@ -389,13 +405,17 @@ def collect_receipts(directory, image, declared, corrupt):
     sys.path.insert(0, str(HERE / "mock"))
     from forwarding import receipts as mock_receipts, selected as mock_selected
     mock_keys = mock_selected() & declared
+    from custom_forwarding import receipts as custom_receipts, selected as custom_selected
+    custom_keys = custom_selected() & declared
+    if mock_keys & custom_keys:
+        raise ValueError("Overlapping scalar and custom mock entries")
     from upstream import check as upstream_check, resolve as resolve_check
     upstream_groups = {suite: {key for key in declared
                                if key == aggregate or key.startswith(f"upstream-case:{suite}:")}
                        for suite, aggregate in upstream_check.ENTRIES.items()}
     upstream_keys = set().union(*upstream_groups.values())
     resolve_keys = resolve_check.selected() & declared
-    assignments = {"boot": boot_keys, "app": declared - boot_keys - mock_keys - upstream_keys - resolve_keys}
+    assignments = {"boot": boot_keys, "app": declared - boot_keys - mock_keys - custom_keys - upstream_keys - resolve_keys}
     if resolve_keys:
         assignments["upstream-resolve"] = resolve_keys
     assignments.update({f"upstream-{suite}": keys for suite, keys in upstream_groups.items() if keys})
@@ -493,6 +513,20 @@ def collect_receipts(directory, image, declared, corrupt):
                 errors.append(f"Missing mock receipt: {key}")
         except (ValueError, KeyError, OSError) as exc:
             errors.append(f"Missing/invalid Android forwarding results: {exc}")
+    if custom_keys:
+        try:
+            for row in custom_receipts(directory / "android-mock-forwarding/custom"):
+                key = row["entry"]
+                if key not in custom_keys or key in results:
+                    errors.append(f"Duplicate/unassigned custom result: {key}")
+                    continue
+                if key == corrupt:
+                    row["actual"] = {"deliberately_corrupted": True}
+                results[key] = row
+            for key in sorted(custom_keys - results.keys()):
+                errors.append(f"Missing custom receipt: {key}")
+        except (ValueError, KeyError, OSError) as exc:
+            errors.append(f"Missing/invalid custom forwarding results: {exc}")
     if "boot" in sdk:
         for shard, identity in sdk.items():
             for field in ("image", "image_revision", "emulator_revision"):

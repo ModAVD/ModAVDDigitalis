@@ -41,6 +41,20 @@ CI_EXPORT void digitalis_ci_builder_float_arg(float a) {
   std::memcpy(&bits, &a, sizeof(bits));
   Record(6, bits, 0);
 }
+CI_EXPORT void digitalis_ci_builder_float_peer(float a) {
+  uint32_t bits;
+  static_assert(sizeof(a) == sizeof(bits));
+  std::memcpy(&bits, &a, sizeof(bits));
+  Record(9, bits, 0);
+}
+CI_EXPORT uint64_t digitalis_ci_builder_nonvoid_a(uint32_t a, uint64_t b) {
+  Record(10, a, b);
+  return 0x1234abcd00000000ULL | a;
+}
+CI_EXPORT uint64_t digitalis_ci_builder_nonvoid_b(uint32_t a, uint64_t b) {
+  Record(11, a, b);
+  return b + 0x200000001ULL;
+}
 CI_EXPORT void digitalis_ci_builder_override(uint32_t a, uint64_t b) {
   Record(7, a, b);
 }
