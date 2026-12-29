@@ -39,6 +39,9 @@ CONTROLS = {
     "d13-child-signal": (129, 801, 0, 0, -1),
     "s2-openat2-flags": (437, 820, 0, 0, 1),
     "s2-prctl-null-filter": (167, 820, 0, 0, -22),
+    "s2-self-exe-open": (56, 820, 0, 0, -1000),
+    "s2-self-exe-stat": (79, 823, 0, 0, 16384),
+    "s2-self-maps-flags": (56, 820, 0, 0, 0),
 }
 
 

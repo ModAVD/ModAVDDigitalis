@@ -625,6 +625,13 @@ def prepare(work, group, mode):
     b8_prepare(group, oracle)
     return oracle, lock
 
+def prepare_case(work, group, mode, probe):
+    oracle, lock = prepare(work, group, mode)
+    if group.startswith("s2-"):
+        d13_module("s2_fixture").prepare(work, group, oracle, probe, stat_oracle)
+    return oracle, lock
+
+
 def second_cpu(oracle):
     """The second pin is a different nonzero member of the actual affinity."""
     allowed = oracle["sets"]["allowed-cpus"]
@@ -1410,7 +1417,7 @@ def run_groups(args):
             work = Path(tmp)
             lock = None
             try:
-                entry["oracle"], lock = prepare(work, group, args.mode)
+                entry["oracle"], lock = prepare_case(work, group, args.mode, args.probe)
                 if group in ("process-exec-arm", "process-exec-empty", "process-exec-denied"):
                     target = work / "b6-arm-target"
                     target.write_bytes(args.probe.read_bytes())
@@ -1461,7 +1468,9 @@ def run_groups(args):
         index[group] = entry
         if args.mode == "native" and group.startswith(CONTROLLED):
             try:
-                entry["d13_negative"] = d13_module().run_control(args, group, cmd, prepare, ordinary_run)
+                entry["d13_negative"] = d13_module().run_control(
+                    args, group, cmd,
+                    lambda work, name, mode: prepare_case(work, name, mode, args.probe), ordinary_run)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 entry["d13_negative"] = {"error": str(exc)}
         print(f"{args.mode} {group}: exit={entry['returncode']} error={entry['execution_error']} "

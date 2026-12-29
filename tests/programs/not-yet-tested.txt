@@ -187,9 +187,6 @@ syscall/munlockall
 syscall/munmap/protected-mapping-rejection
 syscall/nanosleep/interrupted-remaining-duration
 syscall/newfstatat/main-executable-realpath-direct-runner-path
-syscall/newfstatat/main-executable-realpath-nofollow
-syscall/newfstatat/main-executable-realpath-pid-exe
-syscall/newfstatat/main-executable-realpath-proc-self-exe
 syscall/openat/EROFS
 syscall/openat/O_ASYNC
 syscall/openat/libcxx-linker-script-redirect
@@ -201,11 +198,7 @@ syscall/openat/libcxx-system-path-no-redirect
 syscall/openat/libcxx-unreadable-no-redirect
 syscall/openat/linker64-canonical-redirect
 syscall/openat/linker64-nonmatching-path
-syscall/openat/main-executable-realpath-O_NOCTTY
 syscall/openat/main-executable-realpath-direct-runner-path
-syscall/openat/main-executable-realpath-nofollow
-syscall/openat/main-executable-realpath-pid-exe
-syscall/openat/main-executable-realpath-proc-self-exe
 syscall/openat/mode-setgid
 syscall/openat/null-path-EFAULT
 syscall/openat/proc-cpuinfo-android-alias
@@ -220,11 +213,9 @@ syscall/openat/proc-self-maps-exec-permissions
 syscall/openat/proc-self-maps-fork-signal-bookkeeping
 syscall/openat/proc-self-maps-hide-host-linker
 syscall/openat/proc-self-maps-linker-mapping-consistency
-syscall/openat/proc-self-maps-nofollow
 syscall/openat/proc-self-maps-read-failure-fallback
 syscall/openat/proc-self-maps-replace-guest-linker-path
 syscall/openat/proc-self-maps-split-ranges
-syscall/openat/proc-self-maps-symlink-alias
 syscall/openat/proc-self-maps-unparsable-line
 syscall/openat/unknown-guest-flag-passthrough
 syscall/personality/owned-child-mode-inheritance

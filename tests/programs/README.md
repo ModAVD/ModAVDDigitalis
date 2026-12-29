@@ -1018,3 +1018,9 @@ has to refuse that receipt.
 - `s2-prctl-null-filter`: `PR_SET_SECCOMP` with `SECCOMP_MODE_FILTER` and no
   filter is `EFAULT`. It installs nothing. The case has one record, so a process
   that dies in the call is registered by its exact exit.
+- `s2-self-exe-open`, `s2-self-exe-stat`: `/proc/self/exe` and the same link
+  under the own number, with and without following it. The opened file is
+  recognized by the machine and the entry point in its ELF header, the other one
+  by the inode and size that the host sees for the probe.
+- `s2-self-maps-flags`: `/proc/self/maps` through an own link, and `O_NOFOLLOW`
+  on that link and on the file itself.
