@@ -145,3 +145,92 @@ The unique main system_server must have the current primary zygote as parent. Ca
 
 第5批修订：2026-12-28 的 upstream-jni 第1次重启末端出现额外同名 system_server，旧附件仅有这一次记录，未证明派生者或之后消失，旧轮仍失败。严格认当前 zygote64 下唯一主 system_server，PID、实际内核启动时刻（stat 第22字段）、其他主进程/boot ID 前后不变。只对非主同名项隔约一秒复拍最多三次，必须完全不再出现才过；主进程改变、额外仍在、两个主候选或证据缺失一律红。原始首次和复拍记录、案例之间观察都留存并独立回放，不重试测试，不降低原健康门或数值判据。
 
+## Broader ordinary forwarding and real Builder route (batch 7, first library group)
+
+The previous exact hosted run used 604 host mock cases: the component job
+took 32m36s, the large Soong build invocation took 11m18s, and the isolated
+host mock loop just 13s. Expanding all 2,920 remaining scalar and 1,493
+direct source candidates in a single large C++ unit is not a reasonable
+compile-time plan. This PR selects the following 13 smaller library tables
+(including two verified zero-normal-candidate tables); large EGL/GLES/Vulkan
+tables remain explicitly pending for subsequent groups. The CI generator
+reads the actual already-prepared source tree, checks *every* selected
+candidate against that tree and splits ordinary/direct sources in sorted
+chunks of at most 64 cases per translation unit. No test-generated target
+enters the shipping build. The bounded first group adds 802 per-symbol
+cases (716 C++ marshalling plus 86 generated void adaptors), plus nine
+synthetic real Builder route cases. Estimated component wall-time is about
+33–39 minutes with the smaller parallel host TUs; report actual build/job
+duration and split the next group further if a job exceeds 40 minutes.
+Execution of the fixture loop is a separate job and remains isolated per
+test. These are source/test-plan counts until exact-head hosted receipts pass.
+
+| Library | Ordinary scalar candidates | Shared typed direct candidates |
+|---|---:|---:|
+| libOpenMAXAL | 2 | 0 |
+| libOpenSLES | 2 | 0 |
+| libaaudio | 83 | 19 |
+| libamidi | 13 | 2 |
+| libandroid_runtime | 0 | 0 |
+| libbinder_ndk | 168 | 30 |
+| libcamera2ndk | 57 | 8 |
+| libjnigraphics | 31 | 2 |
+| libmediandk | 205 | 11 |
+| libnativehelper | 12 | 2 |
+| libnativewindow | 68 | 5 |
+| libneuralnetworks | 75 | 7 |
+| libwebviewchromium_plat_support | 0 | 0 |
+| Total | 716 | 86 |
+
+Only the actual registered normal scalar/pointer signatures with a default
+host lookup and no chained override enter the per-function mock catalog.
+Every new ordinary forward receives two independent arguments/return
+vectors and the same genuine per-case raw receipt and negative comparator
+as the first three libraries. The 86 per-name direct-emitter cases use the
+same real typed binding and generated adaptor procedure; their direct
+argument-count distribution is 3 with zero, 53 with one, 22 with two, 2
+with three, and 6 with four. The existing per-function mock keys are
+unchanged. None of these fake targets invokes actual graphics, media, JNI,
+binder, allocator, thread, or platform-service operations. Resolving a
+symbol, interface dispatch, real callbacks, extra/explicit/custom
+registrations or the pointee's full structure contents are not thereby
+measured. Both registered ANativeWindow_lock chained overrides remain
+pending their own actual buffer fixture.
+
+**Actual Builder selection, separate from emitter-only tests.** The
+test-only ordinary target DSO exports simple scalar functions and argument
+recorders. The host test calls the real ProxyLibraryBuilder::Build and
+InterceptSymbol from the source-backed runtime, looks up the resulting
+ordinary wrapped entry through the existing TranslationCache test API and
+executes that exact wrapper with owned synthetic scalar inputs. Each test
+binding carries the real typed direct ABI specification and an observable
+ordinary C++ marshaller which delegates to the original typed marshaller.
+The observation distinguishes actual generated-direct dispatch (marshaller
+count zero, real target called) from actual ordinary dispatch (marshaller
+count and tag recorded, target called). Nine independently named
+`mock:builder:` cases check two same-signature shared targets, same-width
+different typed marshaller, unique signature, explicit target, floating
+argument fallback, chained override precedence, separate single-row Builder,
+and absent DSO symbol fallback. The last case observes the actual ordinary
+missing-placeholder route without calling a nonreturning stub. Compare the
+fixture DSO load count, target count/id/all arguments, ordinary marshaller
+count/tag, override count, missing count and return PC for both vectors.
+The ordinary Linux glibc test loader requires LAZY or NOW; a test-only host
+linker wrapper adapts only this fake library's ordinary dlopen request if
+that mode is missing, never any other library, and leaves real dlsym and
+Builder selection untouched. No private builder state, test-only selection
+algorithm, product source change or real application target is used.
+Report these as distinct `builder-route` scenarios, not claims about real
+exported library symbol dispatch. CI also checks its source-module scoping,
+chunk completeness and separate raw receipt/negative control.
+
+第7批第一组：按表启用13个较小库的实际普通标量/指针主表候选716条、
+同签名生成直接调用86条，逐名双向量，按最多64例/C++编译单元分片；
+另9个真实 Builder 选择场景逐符号核。实际运行 Builder+InterceptSymbol
+和安装后的测试包装，借无真实业务作用的本地测试 DSO 的可观测封送函数
+和目标回执区别直接/普通路，包括不同签名、显式目标、浮点、覆盖、
+独立单表和目标缺失；不读私有状态、不重算规则冒充结果。
+各测试均为 CI 夹具，未测的大图形库、两个 ANativeWindow_lock 链式、
+其余实际回调等仍明确待测。上次 604 项 component 32m36s，本组已按
+64例拆编译单元，估33–39分钟，最终用真实CI时间核对。
+

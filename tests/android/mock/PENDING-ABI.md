@@ -1,6 +1,6 @@
 # Remaining ABI fixture inventory (libc, libm, libandroid)
 
-Source-only inventory for the first three proxy libraries. Pins: native_bridge_support 3d6ed1bcc2f0be54f92cf40458253647e8891176, translator 293807044be2ea9d714d6dd3a14dde50cddaf584; checked against the real registration tables and the current named forward inventory. This is planning, not measured coverage. The remaining shipped libraries still need their own inventories and fixtures. Do not treat an exported symbol, an opaque-pointer test, or a call to a substitute as proof of the handwritten wrapper itself.
+Source-only inventory for the first three proxy libraries. Pins: native_bridge_support 3d6ed1bcc2f0be54f92cf40458253647e8891176, translator 293807044be2ea9d714d6dd3a14dde50cddaf584; checked against the real registration tables and the current named forward inventory. This is planning, not measured coverage. Batch 7 first group selects 13 smaller library tables for normal scalar forwarding (716 ordinary and 86 same-signature direct candidates); actual CI verifies the prepared source inventory. Dedicated callbacks, chain overrides and the remaining large graphics tables still need fixtures. Do not treat an exported symbol, an opaque-pointer test, or a call to a substitute as proof of the handwritten wrapper itself.
 
 ## Handwritten wrappers
 

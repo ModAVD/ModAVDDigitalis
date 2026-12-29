@@ -25,6 +25,23 @@ def runs(numbers):
     return ",".join(str(a) if a == b else f"{a}-{b}" for a,b in answer)
 
 
+def read_transition(path,category,mode):
+    result={}
+    if path.is_file():
+        for record in path.read_text().splitlines():
+            if not record or record.startswith(("#","category\t")): continue
+            cat,m,key,intervals,count,old_digest,new_digest=record.split("\t")
+            if (cat,m)!=(category,mode): continue
+            added=set()
+            for part in intervals.split(","):
+                first,_,last=part.partition("-")
+                added.update(range(int(first),int(last or first)+1))
+            if key in result or len(added)!=int(count):
+                raise ValueError(f"{key}: ambiguous input transition")
+            result[key]=(added,old_digest,new_digest)
+    return result
+
+
 class Registry:
     def __init__(self,category,mode,known_dir):
         if not re.fullmatch(r"[a-z0-9-]+",category) or not re.fullmatch(r"[a-z0-9-]+",mode):
@@ -34,20 +51,13 @@ class Registry:
         self.dicts={k:{} for k in ("diffs","indices","patterns")}
         self.rows={}
         self.old={}
-        self.transition={}
         transition=known_dir/("transition-vector-default.tsv" if category.startswith("vector-") else "transition-41.tsv")
-        if transition.is_file():
-            for record in transition.read_text().splitlines():
-                if not record or record.startswith(("#","category\t")): continue
-                cat,m,key,intervals,count,old_digest,new_digest=record.split("\t")
-                if (cat,m)!=(category,mode): continue
-                added=set()
-                for part in intervals.split(","):
-                    first,_,last=part.partition("-")
-                    added.update(range(int(first),int(last or first)+1))
-                if key in self.transition or len(added)!=int(count):
-                    raise ValueError(f"{key}: ambiguous input transition")
-                self.transition[key]=(added,old_digest,new_digest)
+        self.transition=read_transition(transition,category,mode)
+        # Separate historical additions: the same scalar key can have both
+        # the #41 sweep and later narrowing append. Vector defaults retain
+        # their own #59 transition. Each keeps its exact prior fingerprint.
+        self.narrow_transition=read_transition(known_dir/"transition-fp-narrowing.tsv",category,mode)
+        self.rounding_transition=read_transition(known_dir/"transition-fp-rounding.tsv",category,mode)
         path=known_dir/self.basename
         if path.is_file():
             spec=json.loads(path.read_text())
@@ -105,14 +115,27 @@ class Registry:
         previous=self.old.get(key)
         return {d[0] for _,diffs,_ in previous[1] for d in diffs} if previous else set()
 
-    def confirm_transition(self,key,wrong,boundary):
+    def confirm_transition(self,key,wrong,boundary,transition=None,*,end=None):
         """For the reviewed update, independently recompute the old input digest.
         This audit is additive and never accepts a wrong value or opens a future allowance.
         """
-        if key not in self.transition: return
-        added,old_digest,new_digest=self.transition[key]
-        active=self.rows.get(key)
-        if not active or active[0]!=new_digest: return  # ordinary exact matcher handles drift
+        recorded=self.transition if transition is None else transition
+        if key not in recorded: return
+        added,old_digest,new_digest=recorded[key]
+        if end is None:
+            active=self.rows.get(key)
+            digest=active[0] if active else "-"
+        else:
+            if not 0<=boundary<=end:
+                raise ValueError(f"{key}: invalid transition input bounds")
+            # Historical stage fingerprints use only the wrong cases from
+            # that stage and its prefix, not any later append's cases.
+            wrong=[s for s in wrong if s["case"]<end]
+            h=hashlib.sha256()
+            for s in sorted(wrong,key=lambda s:s["case"]):
+                h.update(struct.pack("<I",s["case"])+bytes.fromhex(s["input"]))
+            digest=h.hexdigest() if wrong else "-"
+        if digest!=new_digest: return  # ordinary exact matcher handles drift
         if {s["case"] for s in wrong if s["case"]>=boundary}!=added:
             raise ValueError(f"{key}: archived additions not exclusively on the new inputs")
         previous=sorted((s for s in wrong if s["case"] not in added),key=lambda s:s["case"])

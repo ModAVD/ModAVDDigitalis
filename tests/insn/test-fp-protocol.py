@@ -236,6 +236,110 @@ with tempfile.TemporaryDirectory() as tmp:
     except ValueError as exc: assert "fingerprint" in str(exc)
     else: raise AssertionError("archived pre-existing inputs changed undetected")
 
+# The additional FCVT narrowing inputs appear after the #41 fixed prefix
+# and before any random tail; both signs are present under each rounding.
+for enc,bits,magnitude in (("1e624020",64,0x3ff0000000000001),
+                           ("1e63c020",64,0x3ff0000020000000),
+                           ("1e23c020",32,0x3f800001)):
+    probe={"key":enc,"word":enc}
+    fixed=fp.seeds(probe,54017,0x600000,False,{},oracle.LAYOUT)
+    boundary=probe["narrow_fixed_start"]
+    assert probe["added_fixed_start"]<=boundary==len(fixed)-8
+    new=fixed[boundary:]
+    assert {(val(b,"FPCR"),val(b,"V1",bits//8)) for b in new}=={
+        (r<<22,magnitude|sign) for r in range(4) for sign in (0,1<<(bits-1))}
+    operands=fp.source_operands(probe,new[-1],oracle.LAYOUT)
+    assert operands==[{"register":"V1","lane":0,"bits":bits,
+                       "value":f"0x{magnitude|(1<<(bits-1)):0{bits//4}x}"}]
+    replay=fp.seeds(probe,7,0x600000,True,{},oracle.LAYOUT)
+    assert replay[:-fp.tail_inputs(7,True)]==fixed and probe["narrow_fixed_start"]==boundary
+
+# The exact input's EOR operand turns both captured V24 lanes into non-NaNs.
+# Classification and its sign/quiet-bit features must use pre-consumer V24.
+overwritten={"key":"probe-consumer","word":"1e224838","asm":"fmax s24,s1,s2",
+             "chain":["eor v24.16b,v24.16b,v25.16b"]}
+xor_input=0x7f800000
+blob=record("V25",xor_input)
+expect=record("V25",xor_input); actual=record("V25",xor_input)
+write(expect,"V24",0x7f800001^xor_input)
+write(actual,"V24",0xffc00001^xor_input)
+recovered=severity.classify(fp,overwritten,blob,expect,actual,oracle.LAYOUT)
+assert recovered["kind"]=="nan" and recovered["derived_overwrite"]
+assert recovered["nan_sign"] and recovered["nan_quiet"]
+write(actual,"V25",xor_input^1)
+assert severity.classify(fp,overwritten,blob,expect,actual,oracle.LAYOUT)["kind"]=="value"
+# The vector path shares the exact same typed NaN-lane flag extraction.
+vp={"key":"probe","word":"0e22f438","form":"fmax","asm":"fmax v24.2s,v1.2s,v2.2s"}
+classification=severity.classify(vector,vp,record("FPCR",0),
+    record("V24",0x7f800001),record("V24",0xffc00001),oracle.LAYOUT)
+assert classification["kind"]=="nan" and classification["nan_sign"] and classification["nan_quiet"]
+
+# Go through the same full value gate as real translated output, including
+# mismatch(), exact fingerprint/bytes/tier registry, and random-tail features.
+# Both fixed cases start with genuine but previously reviewed wrong numbers.
+with tempfile.TemporaryDirectory() as tmp:
+    folder=Path(tmp); mode="interpret-only"
+    probe={"key":"1ee22820","word":"1ee22820","asm":"fadd h0,h1,h2"}
+    blobs=[record("V1",i+0x3c00) for i in range(3)]
+    expected=b"".join(record("V0",0xbc00) for _ in blobs)
+    def judge(values,registry):
+        actual=b"".join(record("V0",v) for v in values)
+        row={"executed_paths":"III","status":"failed"}
+        check.fp_value_result(expected,actual,blobs,probe,mode,54017,{},None,1,
+                              row,fp,registry,"native+qemu")
+        return row
+    fresh=lambda:Registry("fp-arithmetic",mode,folder)
+    builder=fresh()
+    assert judge((0xbbff,0xbbff,0xbc00),builder)["status"]=="failed"
+    builder.write(folder/builder.basename)
+    accepted=judge((0xbbff,0xbbff,0xbc00),fresh())
+    assert accepted["status"]=="known-failure"
+    assert accepted["fp_registry_reference"]=={"cases":"0-1","source":"native+qemu","exact":True}
+    changed=judge((0xbbfe,0xbbff,0xbc00),fresh())
+    assert changed["status"]=="failed" and changed["first_unregistered_mismatch"]["case"]==0
+    partial=judge((0xbc00,0xbbff,0xbc00),fresh())
+    assert partial["status"]=="failed" and partial["missing_reviewed_cases"]==[0]
+    wrong_sign=judge((0xbbff,0xbbff,0x3c00),fresh())
+    assert wrong_sign["status"]=="failed" and wrong_sign["first_unregistered_mismatch"]["case"]==2
+    same_kind=judge((0xbbff,0xbbff,0xbbfe),fresh())
+    assert same_kind["status"]=="known-failure" and same_kind["random_wrong_inputs"]==1
+    assert same_kind["severity"]["details"][-1]["fpcr"]==0
+    assert same_kind["severity"]["details"][-1]["operands"][0]["value"]=="0x3c02"
+print("FCVT narrowing cases, recovered NaN features and production FP gate negative controls passed.")
+
+# The historical #41, #61 narrowing and later rounding appends can share
+# one key. Audit each stage against its own prefix while retaining the
+# combined exact value/tier registry. A corrupt older audit must fail even
+# when the new stage's full fingerprint is correct.
+with tempfile.TemporaryDirectory() as tmp:
+    folder=Path(tmp); mode="two-gear"; key="1e23c020"
+    fixture={"key":key,"mode":mode,"case":0,"input":"00"*32,
+             "diffs":[{"field":"FPSR","expected":"10","actual":"00"}]}
+    samples=[dict(fixture,case=i,input=f"{i:02x}"*32) for i in range(4)]
+    registry=Registry("fp-convert",mode,folder)
+    hashes=[]
+    for count in (1,2,3,4):
+        registry.observe(key,samples[:count],"H"*count)
+        hashes.append(registry.rows[key][0])
+    registry.write(folder/registry.basename)
+    for name,i in (("transition-41.tsv",1),("transition-fp-narrowing.tsv",2),
+                   ("transition-fp-rounding.tsv",3)):
+        (folder/name).write_text(f"fp-convert\t{mode}\t{key}\t{i}\t1\t{hashes[i-1]}\t{hashes[i]}\n")
+    checked=Registry("fp-convert",mode,folder)
+    assert checked.transition[key]==({1},hashes[0],hashes[1])
+    assert checked.narrow_transition[key]==({2},hashes[1],hashes[2])
+    assert checked.rounding_transition[key]==({3},hashes[2],hashes[3])
+    assert checked.observe(key,samples,"HHHH")=="known-failure"
+    for stage,table in ((1,checked.transition),(2,checked.narrow_transition),
+                        (3,checked.rounding_transition)):
+        checked.confirm_transition(key,samples,stage,table,end=stage+1)
+        broken={key:({stage},"f"*64,hashes[stage])}
+        try: checked.confirm_transition(key,samples,stage,broken,end=stage+1)
+        except ValueError as exc: assert "fingerprint" in str(exc)
+        else: raise AssertionError(f"incorrect pre-stage-{stage} fingerprint was accepted")
+print("Historical, narrowing and rounding fixed-input transition audits are independent.")
+
+
 # Exact source bit boundaries for scalar FP conversions. The old fixed prefix
 # (including previous unary/default constraints) and replay/weekly tail remain
 # unchanged. This test is performed by CI, not a local guest process.
@@ -245,6 +349,7 @@ for word,asm,width,centers in (
         ("1e240020","fcvtas w0, s1",32,(0x3f000000,0x3fc00000,0x40200000)),
         ("1e23c020","fcvt h0, s1",32,(0x3f801000,0x3f803000)),
         ("1e624020","fcvt s0, d1",64,(0x3ff0000010000000,0x3ff0000030000000)),
+        ("1e63c020","fcvt h0, d1",64,(0x3ff0020000000000,0x3ff0060000000000)),
         ("1e634020","bfcvt h0, s1",32,(0x3f808000,0x3f818000))):
     entry={"word":word,"key":word,"asm":asm}
     expected={s | (c+d) for c in centers for s in (0,1<<(width-1)) for d in (-1,0,1)}
@@ -255,6 +360,8 @@ for word,asm,width,centers in (
         end=len(got)-fp.tail_inputs(seed,weekly)
         added=got[len(fixed):end]
         assert entry["rounding_fixed_start"]==len(fixed) and got[:len(fixed)]==fixed
+        if "narrow_fixed_start" in entry:
+            assert entry["added_fixed_start"]<=entry["narrow_fixed_start"]==len(fixed)-8
         assert len(added)==len(expected) and len(got)<=fp.MAX_INPUTS
         assert all(val(b,"FPCR")==0 and val(b,"FPSR")==0 for b in added)
         assert {val(b,"V1",width//8) for b in added}==expected

@@ -68,6 +68,15 @@ def error_marks(name,old,new,lanes):
     return marks
 
 
+def nan_lanes(a,b,lanes):
+    """Use the exact producer bytes supplied by classify, never post-EOR bytes."""
+    for lane in lanes:
+        off,width=lane[:2]; kind=lane[2] if len(lane)>2 else None
+        left,right=a[off:off+width],b[off:off+width]
+        if left!=right and is_nan(left,kind) and is_nan(right,kind):
+            yield left,right,7 if kind=="bf16" else {2:10,4:23,8:52}[width]
+
+
 def classify(owner,entry,blob,expected,actual,layout):
     # The vector descriptor exposes typed result lanes; its same assembly-based
     # description is also valid for scalar FP output arrangements. Raw FMOV,
@@ -85,10 +94,15 @@ def classify(owner,entry,blob,expected,actual,layout):
         if isinstance(chain,(tuple,list)) and chain and chain[0]==f"eor v24.16b,v{d}.16b,v25.16b":
             base=field(blob,layout,"V25")
             xor=lambda a,b:bytes(x^y for x,y in zip(a,b))
-            if d==24 and "V25" not in diff:
-                # EOR overwrites the producer itself; invert the known operand.
-                recovered=(xor(field(expected,layout,reg),base),xor(field(actual,layout,reg),base))
-            elif d!=24:
+            if d==24:
+                if field(expected,layout,"V25")==base and field(actual,layout,"V25")==base:
+                    # EOR overwrites the producer itself; invert the known operand.
+                    recovered=(xor(field(expected,layout,reg),base),xor(field(actual,layout,reg),base))
+                else:
+                    # Without proof of the XOR input, the captured bits cannot
+                    # identify the producer's FP type or NaN representation.
+                    typed={}
+            else:
                 if d==25: ebase,abase=field(expected,layout,reg),field(actual,layout,reg)
                 else: ebase=abase=base
                 if (field(expected,layout,"V24")==xor(field(expected,layout,reg),ebase) and
@@ -109,13 +123,10 @@ def classify(owner,entry,blob,expected,actual,layout):
             k=lane_kind(a,b,typed[name])
             kinds.append(k)
             if k=="nan":
-                for lane in typed[name]:
-                    off,width=lane[:2]
-                    left=int.from_bytes(a[off:off+width],"little")
-                    right=int.from_bytes(b[off:off+width],"little")
-                    fraction=7 if len(lane)>2 and lane[2]=="bf16" else {2:10,4:23,8:52}[width]
-                    sign_changed |= bool((left^right)&(1<<(width*8-1)))
-                    quiet_changed |= bool((left^right)&(1<<(fraction-1)))
+                for left,right,fraction in nan_lanes(a,b,typed[name]):
+                    delta=int.from_bytes(left,"little")^int.from_bytes(right,"little")
+                    sign_changed |= bool(delta&(1<<(len(left)*8-1)))
+                    quiet_changed |= bool(delta&(1<<(fraction-1)))
         else:
             marks|=error_marks(name,a,b,())
             kinds.append("value")
@@ -133,6 +144,19 @@ def classify(owner,entry,blob,expected,actual,layout):
             "derived":sorted(diff&derived) if kind=="nan" else [],
             "derived_overwrite":bool(recovered is not None and kind=="nan"),
             "marks":sorted(map(list,marks),key=str)}
+
+
+def input_values(owner,entry,blob,layout):
+    if hasattr(owner,"source_operands"):
+        return owner.source_operands(entry,blob,layout)
+    # A vector arrangement may name an indexed lane, accumulator, or
+    # several registers. Show their complete original bits alongside the
+    # exact disassembly, not a guessed scalar value or input hash alone.
+    if hasattr(owner,"operands"):
+        return [{"register":reg,"bits":len(field(blob,layout,reg))*8,
+                 "value":f"0x{int.from_bytes(field(blob,layout,reg),'little'):0{len(field(blob,layout,reg))*2}x}"}
+                for reg in dict.fromkeys(reg for reg,_,_ in owner.operands(entry) if reg is not None)]
+    return []
 
 
 def bucket(c):
@@ -174,14 +198,16 @@ class Report:
         if c["kind"]=="value" and group in ("default","FZ"):
             self.details.append({**observed,"encoding":self.entry["word"],"asm":self.entry["asm"],
                                  "seed":self.seed,"tier":tier,"fpcr":c["fpcr"],"group":group,
-                                 "input_bytes":blob.hex(),"derived":c["derived"],
+                                 "input_bytes":blob.hex(),"operands":input_values(self.owner,self.entry,blob,self.layout),
+                                 "derived":c["derived"],
                                  "marks":c["marks"]})
     def as_dict(self): return {"counts":dict(self.counts),"details":self.details}
 
 
-def summarize(by_key):
+def summarize(by_key,reference_path=None):
     totals=defaultdict(lambda:{k:0 for k in COUNTS})
     details=[]
+    sources=["key\tmode\tregistered cases (inclusive ranges)\treference source\texact registry match"]
     for key,modes in by_key.items():
         for mode,entry in modes.items():
             report=entry.get("severity",{})
@@ -189,7 +215,13 @@ def summarize(by_key):
                 tier,group=k.split("|",1)
                 total=totals[mode,tier,group]
                 for name in COUNTS: total[name]+=counts[name]
-            details.extend(report.get("details",[]))
+            details.extend({**d,"reference_source":entry.get("source","missing")}
+                           for d in report.get("details",[]))
+            if receipt:=entry.get("fp_registry_reference"):
+                sources.append("\t".join((key,mode,receipt["cases"],receipt["source"],
+                                           str(receipt["exact"]).lower())))
+    if reference_path is not None:
+        Path(reference_path).write_text("\n".join(sources)+"\n")
     lines=["## Wrong-result severity (each input once; flag columns may overlap)",
            "No mismatch is waived by this classification. NaN-to-NaN representation differences and exact consumer propagation are kept as raw wrong results.","",
            "| Mode | Actual tier | FPCR | Different value | NaN representation only | NaN representation and flags | Flags only | FPSR | NZCV | QC differs | QC lost | Derived NaN | NaN sign | NaN quiet bit |",
@@ -209,13 +241,18 @@ def summarize(by_key):
     # actual bytes, mode and actual tier. The step summary stays below 1 MiB.
     with Path("severity-default-fz.jsonl").open("w") as f:
         for d in details: f.write(json.dumps(d,separators=(",",":"))+"\n")
-    lines.extend(["",f"Default/FZ-only genuine value discrepancies: {len(details)}; the complete grouped per-input evidence is in `severity-default-fz.jsonl`."])
+    lines.extend(["",f"Default/FZ-only genuine value discrepancies: {len(details)}; the complete grouped per-input evidence is in `severity-default-fz.jsonl`.",
+                  "Reference provenance for every registered case is in `results/fp-known-reference-sources.tsv`; each inclusive case range identifies the matching mode and registry row.",
+                  "Random inputs with the same reviewed error features as fixed inputs are recorded separately. Changing the concrete wrong value alone does not make that feature new; neither result is a passing value."])
     full=["## Default / FZ-only genuine value discrepancies (complete index)"]
     previous=None
     for d in details:
         group=(d["group"],d["asm"].split()[0])
         if group!=previous:
             full.extend(["",f"### {group[0]} / {group[1]}"]); previous=group
-        full.append(f"- `{d['key']}` {d['asm']}, case {d['case']} {d['mode']}/{d['tier']}, input `{d['input']}`: "+
+        operands=", ".join(f"{r['register']}"+(f"[{r['lane']}]" if 'lane' in r else "")+
+                           f":{r['bits']}={r['value']}" for r in d["operands"])
+        full.append(f"- `{d['key']}` {d['asm']}, case {d['case']} {d['mode']}/{d['tier']}, "+
+                    f"FPCR=0x{d['fpcr']:08x}, {operands or 'no decoded register operands'}, {d['reference_source']}: "+
                     "; ".join(f"{v['field']} {v['expected']} -> {v['actual']}" for v in d["diffs"]))
     return lines,full
