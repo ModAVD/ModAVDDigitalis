@@ -25,6 +25,71 @@
 //   ExpandSimdModifiedImmJit, SimdModifiedImm, SimdLoadLiteral,
 //   SimdLoadStoreImm, SimdLoadStorePair, SimdLoadStoreReg
 
+  // The hot path includes both signed zeros and ordinary inputs even with
+  // FPCR.FZ set. Nonzero inputs at least 2^-40 (S) or 2^-459 (D) are
+  // multiples of 2^-63 or 2^-511 respectively. Even after cancellation
+  // their exact FMA cannot have a nonzero result below the minimum normal.
+  void EmitFcmla(SimdRegister d,
+                 SimdRegister n,
+                 SimdRegister m,
+                 SimdRegister bias,
+                 SimdRegister minimum,
+                 bool is_double,
+                 bool q) {
+    Register bits = AllocTempReg();
+    SimdRegister tmp = AllocTempSimdReg();
+    if (!success()) return;
+    if (!q) {
+      MaskLow64(n);
+      MaskLow64(m);
+      MaskLow64(d);
+    }
+
+    // 2 * bits(x) + INT_MAX ignores the sign, maps zero to INT_MAX and
+    // keeps nonzero magnitudes ordered as signed integers. For doubles
+    // only compare the high dwords, including the borrow from low bits.
+    as_.Pcmpeqd(bias, bias);
+    if (is_double) as_.Psrlq(bias, int8_t{1});
+    else as_.Psrld(bias, int8_t{1});
+    auto magnitude = [&](SimdRegister dst, SimdRegister src) {
+      as_.Movaps(dst, src);
+      if (is_double) {
+        as_.Paddq(dst, dst);
+        as_.Paddq(dst, bias);
+      } else {
+        as_.Paddd(dst, dst);
+        as_.Paddd(dst, bias);
+      }
+    };
+    magnitude(minimum, n);
+    magnitude(tmp, m);
+    as_.Pminsd(minimum, tmp);
+    magnitude(tmp, d);
+    as_.Pminsd(minimum, tmp);
+    as_.Movl(bits, is_double ? -0x39800001 : -0x29000001);
+    as_.Movd(tmp, bits);
+    as_.Pshufd(tmp, tmp, int8_t{0});
+    as_.Pcmpgtd(tmp, minimum);
+    if (is_double) as_.Movmskpd(bits, tmp);
+    else as_.Movmskps(bits, tmp);
+    auto* slow = as_.MakeLabel();
+    as_.Testl(bits, bits);
+    as_.Jcc(Assembler::Condition::kNotZero, *slow);
+
+    // Replay before writing Vd to select NaNs in Arm operand order.
+    if (is_double) {
+      as_.Vfmadd231pd(d, n, m);
+      as_.Cmpunordpd(n, d);
+    } else {
+      as_.Vfmadd231ps(d, n, m);
+      as_.Cmpunordps(n, d);
+    }
+    as_.Movmskps(bits, n);
+    as_.Testl(bits, bits);
+    as_.Jcc(Assembler::Condition::kNotZero, *slow);
+    AddRecoveryExit(slow, /*interpret=*/true);
+  }
+
   // FCADD/FCMLA JIT
   //
   // AdvSIMD complex floating-point (FCADD / FCMLA) JIT path for FP32
@@ -32,7 +97,7 @@
   // spec — see the per-pair scalar math there for the six rotations
   // (FCADD ±90/±270, FCMLA 0/90/180/270).  The JIT path here lowers
   // FP32 (size=0b10, .2S Q=0 and .4S Q=1) and FP64 (size=0b11, .2D
-  // Q=1) to a 4-to-7 SSE-instruction sequence:
+  // Q=1) to packed operations:
   //
   //   * FCADD .4S, rot=#rot:
   //       Vm' = shufps(Vm, Vm, 0xB1)           // pair-swap (re,im)->(im,re)
@@ -55,13 +120,12 @@
   //     psrldq+pand at the end (matches AArch64 vector half-vector semantics
   //     and the interpreter's Q=0 zero-clear at the end of AdvSimdFcma).
   //
-  // FP16 (size=0b01) and FP64 (size=0b11) bail to the interpreter via
-  // `success_ = false` — the interpreter handles them through the same
-  // FpHalfToSingle round-trip / double-precision arithmetic paths used by
-  // the rest of. When AVX-512-FP16 (or F16C) is unconditionally
-  // available on the emulator host CPU, the FP16 path becomes a 2-step
-  // VCVTPH2PS round-trip; that's a follow-up perf row.
   void AdvSimdFcma(const Decoder::FcmaArgs& args) {
+    if (args.size >= 2 && args.opcode == Decoder::FcmaOpcode::kFcmla &&
+        !host_platform::kHasFMA) {
+      CallFpHelper(RunFcmla, PackFcmlaArgs(args), CaptureCallerSavedRegs());
+      return;
+    }
     if (args.size == 0b01) {
       // FP16 vector FCMA JIT
       //
@@ -290,8 +354,8 @@
           as_.Pshufd(xmm_n, xmm_n, static_cast<int8_t>(0xF5));
         }
 
-        as_.Mulps(xmm_n, xmm_m);   // n_broadcast * m_xformed
-        as_.Addps(xmm_d, xmm_n);   // Vd += ...
+        EmitFcmla(xmm_d, xmm_n, xmm_m, xmm_sign, xmm_lane, /*is_double=*/false, args.q);
+        if (!success()) return;
         xmm_result = xmm_d;
       }
     } else {
@@ -367,8 +431,8 @@
           as_.Shufpd(xmm_n, xmm_n, static_cast<int8_t>(0x03));
         }
 
-        as_.Mulpd(xmm_n, xmm_m);
-        as_.Addpd(xmm_d, xmm_n);
+        EmitFcmla(xmm_d, xmm_n, xmm_m, xmm_sign, xmm_lane, /*is_double=*/true, args.q);
+        if (!success()) return;
         xmm_result = xmm_d;
       }
     }
@@ -405,6 +469,10 @@
   // FP16-indexed (size=0b01) bails to the interpreter — same F16C
   // round-trip follow-up as the FP16 FCMA-vector row.
   void AdvSimdFcmaIdx(const Decoder::FcmaIdxArgs& args) {
+    if (args.size == 2 && !host_platform::kHasFMA) {
+      CallFpHelper(RunFcmla, PackFcmlaArgs(args, args.index + 1), CaptureCallerSavedRegs());
+      return;
+    }
     if (args.size == 0b01) {
       // FP16 indexed FCMLA JIT
       //
@@ -601,334 +669,15 @@
       as_.Pshufd(xmm_n, xmm_n, static_cast<int8_t>(0xF5));
     }
 
-    as_.Mulps(xmm_n, xmm_m);   // n_broadcast * m_xformed
-    as_.Addps(xmm_d, xmm_n);   // Vd += ...
+    EmitFcmla(xmm_d, xmm_n, xmm_m, xmm_sign, xmm_lane, /*is_double=*/false, args.q);
+    if (!success()) return;
 
     // FP32-indexed FCMLA mandates Q=1, so no Q=0 zero-clear is needed.
     as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_d);
   }
 
-  // AdvSIMD BFloat16 three-same-extra (BFDOT / BFMMLA / BFMLAL{B,T}).
-  //
-  // Reference: ARM ARM C7.2.40 (BFDOT), C7.2.42 (BFMMLA), C7.2.39
-  // (BFMLALB/BFMLALT).  Per-lane BF16-pair multiply-and-accumulate into
-  // FP32 destination lanes.
-  //
-  // JIT covers BFDOT (vector + indexed) and BFMLAL{B,T} (vector +
-  // indexed).  BFMMLA stays on the interpreter (`success_ = false`) — its
-  // 2x2 matrix-mul shape (each output lane sums 4 BF16-pair products from
-  // interleaved rows/columns) is enough larger that the per-cycle commit
-  // budget keeps it as a follow-on.
-  //
-  // BFMLAL{B,T} semantics (interpreter at `interpreter.h:1515`,1542):
-  //   off = (T ? 1 : 0)                         // B=even, T=odd
-  //   Vector: for i in [0..4):
-  //     Vd.s[i] += Bf16ToFloat(Vn.h[2i + off]) * Bf16ToFloat(Vm.h[2i + off])
-  //   Indexed: m = Bf16ToFloat(Vm.h[idx])  (single BF16, broadcast),
-  //     for i in [0..4):
-  //       Vd.s[i] += Bf16ToFloat(Vn.h[2i + off]) * m
-  //   Q is implicit 1 for BFMLAL (dest always .4s).
-  //
-  // BFMLAL{B,T} lowering: the BF16 we want lives at either the LOW half
-  // (B, off=0) or the HIGH half (T, off=1) of each FP32 lane of the source
-  // vector.  Bf16ToFloat(x) == (uint32_t(x) << 16) reinterpreted as FP32,
-  // so the lane's FP32 representation is "BF16 in the high 16 bits, zero
-  // in the low 16 bits".  Hence:
-  //   B: PSLLD $16        — lifts the low BF16 to the high half of each
-  //                          FP32 lane; low half becomes zero.
-  //   T: PSRLD $16 then PSLLD $16
-  //                      — equivalent to ANDing with 0xFFFF0000 per
-  //                          dword: zeros the low half while keeping the
-  //                          high BF16 in its existing high-half position.
-  // After the widen pass, MULPS pairs lanes and ADDPS accumulates into Vd.
-  // Indexed form broadcasts a single BF16 across all 4 lanes via
-  // PXOR + PINSRW (memory operand) + PSHUFD — the PINSRW into word slot 1
-  // places the BF16 directly in the high 16 bits of FP32 lane 0 (which
-  // already has zero in the low half from the PXOR), so no shift is
-  // needed before PSHUFD broadcasts that lane.  No B/T discriminator
-  // path is taken for indexed M because the index field already picks
-  // the exact BF16; off only affects the Vn widen.
-  //
-  // BFDOT semantics (interpreter at `interpreter.h:1487`):
-  //   For each FP32 output lane i:
-  //     Vd.s[i] = Vd.s[i] + Bf16ToFloat(Vn.h[2i])   * Bf16ToFloat(Vm.h[2i])
-  //                       + Bf16ToFloat(Vn.h[2i+1]) * Bf16ToFloat(Vm.h[2i+1])
-  //   Q=0: 2 output lanes, upper 64 bits of Vd zeroed.
-  //   Q=1: 4 output lanes.
-  //   Indexed form (kBfdotIdx): Vm reads a single BF16 pair at index
-  //   args.index (0..3) and broadcasts it across all output lanes —
-  //   the m operand for every lane is (Vm.h[2*idx], Vm.h[2*idx+1]).
-  //
-  // SSE3/SSE4.1 lowering (no AVX-512-BF16 — host baseline lacks it):
-  //
-  //   1.  Widen BF16 to FP32 in-register.  Bf16ToFloat(x) is just
-  //       (uint32_t(x) << 16) reinterpreted as float, so the widen is
-  //       PMOVZXWD (4 BF16 -> 4 zero-extended dwords) followed by
-  //       PSLLD $16 (lifts the 16-bit value into the high half of each
-  //       dword = the FP32 representation of Bf16ToFloat).  Bit-exact
-  //       across normals, subnormals, zeros, infinities, and NaNs (the
-  //       BF16 NaN encoding maps 1:1 to an FP32 NaN with the same
-  //       quiet/signalling bit pattern in the high 16 bits).
-  //
-  //   2.  MULPS pairs the widened lanes: 4 FP32 products per half.
-  //
-  //   3.  HADDPS sums adjacent pairs.  For Q=1: HADDPS xmm_n_lo,
-  //       xmm_n_hi produces [p0+p1, p2+p3, p4+p5, p6+p7] — exactly the
-  //       4 output lanes.  For Q=0: HADDPS xmm_n_lo, zero produces
-  //       [p0+p1, p2+p3, 0, 0] — 2 valid lanes in the low 64.
-  //
-  //   4.  Accumulate into Vd via ADDPS.  Q=1 reads Vd as memory operand
-  //       and stores 16 bytes.  Q=0 reads only the low 8 bytes via MOVQ
-  //       (zero-extending the upper 64) so the 16-byte MOVDQU store
-  //       naturally zeros Vd's upper half per ARM AArch64 Q=0 layout.
-  //
-  // Indexed form: load a 32-bit dword from Vm at byte offset 4*idx
-  // (containing the BF16 pair Vm.h[2*idx] | Vm.h[2*idx+1]<<16); PSHUFD
-  // imm=0x00 broadcasts that dword across all 4 lanes; PMOVZXWD then
-  // sees [Vm.h[2*idx], Vm.h[2*idx+1], Vm.h[2*idx], Vm.h[2*idx+1]] as
-  // 4 BF16 lanes in the low 64; the widen produces the broadcasted
-  // m operand for every output lane.  Q=1 reuses the same xmm against
-  // both Vn halves.
   void AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameArgs& args) {
-    const bool is_bfdot = (args.opcode == Decoder::Bf16ThreeSameOpcode::kBfdot ||
-                           args.opcode == Decoder::Bf16ThreeSameOpcode::kBfdotIdx);
-    const bool is_bfmlal =
-        (args.opcode == Decoder::Bf16ThreeSameOpcode::kBfmlalbVec ||
-         args.opcode == Decoder::Bf16ThreeSameOpcode::kBfmlaltVec ||
-         args.opcode == Decoder::Bf16ThreeSameOpcode::kBfmlalbIdx ||
-         args.opcode == Decoder::Bf16ThreeSameOpcode::kBfmlaltIdx);
-    const bool is_bfmmla =
-        (args.opcode == Decoder::Bf16ThreeSameOpcode::kBfmmla);
-    if (!is_bfdot && !is_bfmlal && !is_bfmmla) {
-      success_ = false;
-      return;
-    }
-
-    const int32_t vn_off = VRegOffset(args.rn);
-    const int32_t vm_off = VRegOffset(args.rm);
-    const int32_t vd_off = VRegOffset(args.rd);
-
-    if (is_bfmmla) {
-      // BFMMLA: 2x2 FP32 output matrix from 2x4 BF16 row inputs.
-      // Per ARM ARM C7.2.55 (and interpreter.h:1501):
-      //   for i, j in [0..2):
-      //     Vd.s[i*2 + j] += Σ_{k∈[0..4)} Bf16ToFloat(Vn.h[i*4 + k]) *
-      //                                   Bf16ToFloat(Vm.h[j*4 + k])
-      // Q is always 1 (decoder rejects Q=0).
-      //
-      // Output lane layout in Vd:
-      //   lane0 = (0,0) = Vn_row0 · Vm_row0   (h[0..3] · h[0..3])
-      //   lane1 = (0,1) = Vn_row0 · Vm_row1   (h[0..3] · h[4..7])
-      //   lane2 = (1,0) = Vn_row1 · Vm_row0   (h[4..7] · h[0..3])
-      //   lane3 = (1,1) = Vn_row1 · Vm_row1   (h[4..7] · h[4..7])
-      //
-      // SSE3 lowering (no AVX-512-BF16 dependency):
-      //   1. Widen each row to 4 FP32 via PMOVZXWD + PSLLD $16 — 4 temps.
-      //   2. Per row, compute two 4-FP32 product vectors via MULPS, then
-      //      collapse each to a scalar dot via two HADDPS rounds:
-      //        HADDPS prod_a, prod_b  -> [pair0_a, pair1_a, pair0_b, pair1_b]
-      //        HADDPS that, itself   -> [dot_a, dot_b, dot_a, dot_b]
-      //      The low 64 bits then hold (dot_a, dot_b).
-      //   3. MOVLHPS packs the row-1 low-64 (dot_10, dot_11) into the
-      //      high-64 of the row-0 register that already holds (dot_00,
-      //      dot_01), yielding [dot_00, dot_01, dot_10, dot_11] — the
-      //      exact Vd lane order required by the ARM ARM matrix layout.
-      //   4. ADDPS against Vd, MOVDQU store.
-      //
-      // Temp register budget: 5 SimdRegisters
-      //   (xmm_n0, xmm_n1, xmm_m0, xmm_m1, xmm_tmp).  AllocTempSimdReg
-      //   failure routes through success_=false (region-aware spill
-      //   fallback to interpreter).
-      SimdRegister xmm_n0 = AllocTempSimdReg();
-      if (!success()) { return; }
-      SimdRegister xmm_n1 = AllocTempSimdReg();
-      if (!success()) { return; }
-      SimdRegister xmm_m0 = AllocTempSimdReg();
-      if (!success()) { return; }
-      SimdRegister xmm_m1 = AllocTempSimdReg();
-      if (!success()) { return; }
-      SimdRegister xmm_tmp = AllocTempSimdReg();
-      if (!success()) { return; }
-
-      // Widen Vn into row 0 / row 1 FP32 vectors.
-      as_.Pmovzxwd(xmm_n0, {.base = Assembler::rbp, .disp = vn_off + 0});
-      as_.Pslld(xmm_n0, static_cast<int8_t>(16));
-      as_.Pmovzxwd(xmm_n1, {.base = Assembler::rbp, .disp = vn_off + 8});
-      as_.Pslld(xmm_n1, static_cast<int8_t>(16));
-
-      // Widen Vm into row 0 / row 1 FP32 vectors.
-      as_.Pmovzxwd(xmm_m0, {.base = Assembler::rbp, .disp = vm_off + 0});
-      as_.Pslld(xmm_m0, static_cast<int8_t>(16));
-      as_.Pmovzxwd(xmm_m1, {.base = Assembler::rbp, .disp = vm_off + 8});
-      as_.Pslld(xmm_m1, static_cast<int8_t>(16));
-
-      // Row 0 dot products: (0,0) and (0,1).
-      // xmm_tmp = xmm_n0 * xmm_m0 (preserving xmm_n0 for the (0,1) product).
-      as_.Movdqa(xmm_tmp, xmm_n0);
-      as_.Mulps(xmm_tmp, xmm_m0);
-      // xmm_n0 = xmm_n0 * xmm_m1 (xmm_n0 source no longer needed after this).
-      as_.Mulps(xmm_n0, xmm_m1);
-      // HADDPS xmm_tmp, xmm_n0 -> [pair0_00, pair1_00, pair0_01, pair1_01].
-      as_.Haddps(xmm_tmp, xmm_n0);
-      // HADDPS xmm_tmp, xmm_tmp -> [dot_00, dot_01, dot_00, dot_01].
-      as_.Haddps(xmm_tmp, xmm_tmp);
-      // Now xmm_tmp[63:0] = (dot_00, dot_01).
-
-      // Row 1 dot products: (1,0) and (1,1).  Reuse the now-free xmm_n0
-      // as scratch.
-      as_.Movdqa(xmm_n0, xmm_n1);
-      as_.Mulps(xmm_n0, xmm_m0);
-      as_.Mulps(xmm_n1, xmm_m1);
-      as_.Haddps(xmm_n0, xmm_n1);
-      as_.Haddps(xmm_n0, xmm_n0);
-      // Now xmm_n0[63:0] = (dot_10, dot_11).
-
-      // Pack the two row halves into one xmm: MOVLHPS xmm_tmp, xmm_n0
-      // copies xmm_n0[63:0] (= (dot_10, dot_11)) into xmm_tmp[127:64]
-      // while leaving xmm_tmp[63:0] (= (dot_00, dot_01)) untouched.
-      // Result: xmm_tmp = [dot_00, dot_01, dot_10, dot_11].
-      as_.Movlhps(xmm_tmp, xmm_n0);
-
-      // Accumulate into Vd and store all 16 bytes.
-      as_.Addps(xmm_tmp, {.base = Assembler::rbp, .disp = vd_off});
-      as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_tmp);
-      return;
-    }
-
-    if (is_bfmlal) {
-      const bool is_bft =
-          (args.opcode == Decoder::Bf16ThreeSameOpcode::kBfmlaltVec ||
-           args.opcode == Decoder::Bf16ThreeSameOpcode::kBfmlaltIdx);
-      const bool is_indexed_mlal =
-          (args.opcode == Decoder::Bf16ThreeSameOpcode::kBfmlalbIdx ||
-           args.opcode == Decoder::Bf16ThreeSameOpcode::kBfmlaltIdx);
-
-      SimdRegister xmm_n = AllocTempSimdReg();
-      if (!success()) { return; }
-      SimdRegister xmm_m = AllocTempSimdReg();
-      if (!success()) { return; }
-
-      // Stage 1: widen Vn to FP32 across all 4 lanes.  For BFMLALB
-      // (off=0) the wanted BF16 sits in the LOW 16 of each FP32 lane —
-      // PSLLD $16 lifts it to the high half (zeroing the low).  For
-      // BFMLALT (off=1) the wanted BF16 is already in the HIGH 16 — we
-      // just need to clear the LOW 16, which is PSRLD $16 then PSLLD $16
-      // (effective AND with 0xFFFF0000 per dword).
-      as_.Movdqu(xmm_n, {.base = Assembler::rbp, .disp = vn_off});
-      if (is_bft) {
-        as_.Psrld(xmm_n, static_cast<int8_t>(16));
-      }
-      as_.Pslld(xmm_n, static_cast<int8_t>(16));
-
-      // Stage 2: prepare widened/broadcasted Vm operand.
-      if (is_indexed_mlal) {
-        // Indexed: load the single BF16 at Vm.h[idx] (byte offset 2*idx),
-        // place it directly into the high 16 of FP32 lane 0 via PINSRW
-        // (word slot 1).  Lane 0 then holds [0:16]=0, [16:32]=bf16 —
-        // exactly the FP32 representation of Bf16ToFloat(bf16).  PSHUFD
-        // imm=0 broadcasts that lane to all 4 lanes.
-        as_.Pxor(xmm_m, xmm_m);
-        as_.Pinsrw(xmm_m,
-                   {.base = Assembler::rbp, .disp = vm_off + 2 * args.index},
-                   int8_t{1});
-        as_.Pshufd(xmm_m, xmm_m, static_cast<int8_t>(0x00));
-      } else {
-        // Vector: mirror the Vn widen.
-        as_.Movdqu(xmm_m, {.base = Assembler::rbp, .disp = vm_off});
-        if (is_bft) {
-          as_.Psrld(xmm_m, static_cast<int8_t>(16));
-        }
-        as_.Pslld(xmm_m, static_cast<int8_t>(16));
-      }
-
-      // Stage 3: multiply lane-by-lane.
-      as_.Mulps(xmm_n, xmm_m);
-
-      // Stage 4: accumulate into Vd (Q implicit 1, always 4 FP32 lanes)
-      // and store 16 bytes.
-      as_.Addps(xmm_n, {.base = Assembler::rbp, .disp = vd_off});
-      as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_n);
-      return;
-    }
-
-    const bool is_indexed = (args.opcode == Decoder::Bf16ThreeSameOpcode::kBfdotIdx);
-
-    SimdRegister xmm_n_lo = AllocTempSimdReg();
-    if (!success()) { return; }
-    SimdRegister xmm_m_lo = AllocTempSimdReg();
-    if (!success()) { return; }
-
-    SimdRegister xmm_n_hi = no_simd_register;
-    SimdRegister xmm_m_hi = no_simd_register;
-    if (args.q) {
-      xmm_n_hi = AllocTempSimdReg();
-      if (xmm_n_hi == no_simd_register) { success_ = false; return; }
-      if (!is_indexed) {
-        xmm_m_hi = AllocTempSimdReg();
-        if (xmm_m_hi == no_simd_register) { success_ = false; return; }
-      }
-    }
-
-    // Stage 1: widen Vm to FP32.
-    if (is_indexed) {
-      // Load the 32-bit BF16 pair at byte offset 4*idx; broadcast it
-      // across all 4 dword lanes; widen low 4 BF16 words to FP32.
-      as_.Movd(xmm_m_lo, {.base = Assembler::rbp,
-                          .disp = vm_off + 4 * args.index});
-      as_.Pshufd(xmm_m_lo, xmm_m_lo, static_cast<int8_t>(0x00));
-      as_.Pmovzxwd(xmm_m_lo, xmm_m_lo);
-      as_.Pslld(xmm_m_lo, static_cast<int8_t>(16));
-    } else {
-      // Vector form: widen low 4 BF16 of Vm.
-      as_.Pmovzxwd(xmm_m_lo, {.base = Assembler::rbp, .disp = vm_off + 0});
-      as_.Pslld(xmm_m_lo, static_cast<int8_t>(16));
-      if (args.q) {
-        as_.Pmovzxwd(xmm_m_hi, {.base = Assembler::rbp, .disp = vm_off + 8});
-        as_.Pslld(xmm_m_hi, static_cast<int8_t>(16));
-      }
-    }
-
-    // Stage 2: widen Vn to FP32.
-    as_.Pmovzxwd(xmm_n_lo, {.base = Assembler::rbp, .disp = vn_off + 0});
-    as_.Pslld(xmm_n_lo, static_cast<int8_t>(16));
-    if (args.q) {
-      as_.Pmovzxwd(xmm_n_hi, {.base = Assembler::rbp, .disp = vn_off + 8});
-      as_.Pslld(xmm_n_hi, static_cast<int8_t>(16));
-    }
-
-    // Stage 3: pair multiply.
-    as_.Mulps(xmm_n_lo, xmm_m_lo);
-    if (args.q) {
-      // Vector form pairs with xmm_m_hi; indexed reuses xmm_m_lo
-      // (broadcasted m pair is identical for both Vn halves).
-      as_.Mulps(xmm_n_hi, is_indexed ? xmm_m_lo : xmm_m_hi);
-    }
-
-    // Stage 4: horizontal-add adjacent FP32 pairs into output lanes.
-    if (args.q) {
-      // [p0+p1, p2+p3, p4+p5, p6+p7] — the 4 BFDOT output lanes.
-      as_.Haddps(xmm_n_lo, xmm_n_hi);
-    } else {
-      // Q=0: only 2 output lanes; HADDPS against zero clears the
-      // upper 64 bits of the result so the MOVQ-then-MOVDQU path
-      // below naturally writes zero into Vd's upper half.
-      as_.Pxor(xmm_m_lo, xmm_m_lo);
-      as_.Haddps(xmm_n_lo, xmm_m_lo);
-    }
-
-    // Stage 5: accumulate into Vd and store 16 bytes.
-    if (args.q) {
-      as_.Addps(xmm_n_lo, {.base = Assembler::rbp, .disp = vd_off});
-      as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_n_lo);
-    } else {
-      // Read Vd's low 8 bytes (low 2 FP32 lanes) zero-extended into
-      // xmm_m_lo, ADDPS in place (upper 64 of xmm_n_lo is already 0
-      // from HADDPS-vs-zero), MOVDQU 16 bytes so Vd's upper half lands
-      // as zero per ARM AArch64 Q=0 layout.
-      as_.Movq(xmm_m_lo, {.base = Assembler::rbp, .disp = vd_off});
-      as_.Addps(xmm_n_lo, xmm_m_lo);
-      as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_n_lo);
-    }
+    CallFpHelper(RunBf16Accumulate, PackBf16Args(args), CaptureCallerSavedRegs());
   }
 
   // SDOT/UDOT JIT

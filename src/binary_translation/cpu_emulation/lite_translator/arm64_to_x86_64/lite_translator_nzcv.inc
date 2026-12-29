@@ -225,6 +225,11 @@
       }
       return std::nullopt;
     }
+    return IntegerHostCondition(cond, sub);
+  }
+
+  static std::optional<Condition> IntegerHostCondition(Decoder::Condition cond, bool sub) {
+    using C = Decoder::Condition;
     switch (cond) {
       case C::kEq: return Condition::kEqual;
       case C::kNe: return Condition::kNotEqual;

@@ -14,9 +14,9 @@ ALL_CASES={"mem-pair":("fault-ld","fault-st","fault-cross",
                        "fault-ldar","fault-stlr","fault-ldapur","fault-stlur"),
            "mem-lse":("threads-add","threads-swap","exclusive","threads-add-values","threads-swap-values"),
            "mem-order":("mte","ordering","ordering-values")}
-# Actual incomplete cases from run 52261336787, not passing or skipped
-# assertions inside an active case. Keep their source and exact predicates
-# for a later independent run; only completed full-value cases are active.
+# Cases that no guest mode could complete (tagged memory, run 52261336787), not
+# passing or skipped assertions inside an active case. Keep their source and
+# exact predicates for a later independent run; only the others are active.
 PENDING_ROWS=memory.pending_aux()
 if not PENDING_ROWS.keys()<={(cat,case) for cat,cases in ALL_CASES.items() for case in cases}:
     raise ValueError("pending auxiliary scenario no longer has its original fixture")

@@ -323,6 +323,73 @@ def verify_android_case(base, program_report, stored, case):
 
 
 
+LINUX_COVERAGE = {
+    "basename": "syscall/execve/argv0-basename",
+    "label": "syscall/execve/argv0-display-name",
+    "text-name": "syscall/execve/argv0-existing-nonexec-name",
+}
+
+
+def linux_raw_case(base, mode, native, report, case):
+    """Recheck a previously retained ordinary name receipt; run no guest."""
+    if mode not in KNOWN_MODES[:-1] or report.get("mode") != mode:
+        raise ValueError("Wrong Linux ordinary-display receipt identity")
+    if set(report.get("cases", {})) != set(CASES):
+        raise ValueError("Missing or unexpected Linux display-name case")
+    old = report["cases"][case]
+    directory = old["directory"]
+    if not isinstance(directory, str) or not directory.startswith("/"):
+        raise ValueError("Missing ordinary fixture's actual case directory")
+    raw = (base / "argv0-actual" / f"{case}.bin").read_bytes()
+    stderr = (base / "argv0-actual" / f"{case}.err").read_bytes()
+    fresh = checked(raw, stderr, old["actual"]["exit"], directory, CASES[case])
+    fresh["directory"] = directory
+    if fresh["actual"] != native["cases"][case]["actual"]:
+        fresh["errors"].append("different from independent ARM native receipt")
+        fresh["passed"] = False
+    adjudicate(mode, case, fresh, raw, stderr)
+    if fresh != old or not fresh["known_wrong"]:
+        raise ValueError("Linux ordinary raw receipt differs from exact observed registry")
+
+
+def linux_coverage_receipts(reports, available_modes):
+    """Three specific display names; no new execution or unobserved identity claims."""
+    modes = KNOWN_MODES[:-1]
+    result = {item: ["not run"] * 4 for item in LINUX_COVERAGE.values()}
+    errors = []
+    reference = None
+    references_agree = True
+    for index, mode in enumerate(modes, 1):
+        if mode not in available_modes:
+            continue  # the normal shard-presence gate reports this
+        base = reports / f"programs-report-{mode}-syscalls"
+        try:
+            actual = json.loads((base / "argv0-actual/results.json").read_text(encoding="utf-8"))
+            native = read_reference_receipts(base / "reference/argv0", actual["probe_sha256"])
+            if reference is None:
+                reference = native
+            elif native != reference:
+                references_agree = False
+                raise ValueError("Native display-name receipts disagree across modes")
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            errors.append(f"{mode}: missing/invalid independent ordinary display receipts: {error}")
+            continue
+        for case, item in LINUX_COVERAGE.items():
+            try:
+                linux_raw_case(base, mode, native, actual, case)
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                result[item][index] = "failed"
+                errors.append(f"{mode}/{case}: invalid ordinary display-name result: {error}")
+            else:
+                result[item][index] = "known wrong"
+    if reference is not None and references_agree:
+        for statuses in result.values():
+            statuses[0] = "value checked"
+    elif not references_agree:
+        for statuses in result.values():
+            statuses[0] = "failed"
+    return result, errors
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", type=Path, required=True)

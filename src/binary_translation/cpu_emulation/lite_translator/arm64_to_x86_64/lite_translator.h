@@ -38,6 +38,13 @@
 #include "berberis/decoder/arm64/semantics_player.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/interpreter/arm64/bfloat_convert.h"
+#include "berberis/interpreter/arm64/fcvt_away.h"
+#include "berberis/interpreter/arm64/fjcvtzs.h"
+#include "berberis/interpreter/arm64/half_compare.h"
+#include "berberis/interpreter/arm64/half_convert.h"
+#include "berberis/interpreter/arm64/half_mask.h"
+#include "berberis/interpreter/arm64/half_min_max.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -272,6 +279,9 @@ class LiteTranslator {
     FpDataProc1Lowering(args);
     if (args.opcode == 0b000011 && args.ftype <= 0b01) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FSQRT
   }
+  void HalfMinMaxNumber(HalfMinMaxArgs args) {
+    CallFpHelper(RunHalfMinMaxNumber, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+  }
   void FpDataProc2(const Decoder::FpDataProc2Args& args) {
     if (args.ftype > 0b01) return FpDataProc2Lowering(args);
     if (args.opcode >= 0b0100 && args.opcode <= 0b0111) {  // FMAX, FMIN, FMAXNM, FMINNM
@@ -280,6 +290,10 @@ class LiteTranslator {
     FpDataProc2Lowering(args);
     if (args.opcode == 0b0001) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FDIV
   }
+  void HalfCompareMask(HalfMaskArgs args) {
+    CallFpHelper(RunHalfCompareMask, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+  }
+
   void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args) {
     using O = Decoder::AdvSimdThreeSameOpcode;
     const O op = args.opcode;

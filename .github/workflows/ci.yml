@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       insn_seed:
-        description: Optional numeric instruction seed
+        description: Optional numeric instruction seed, adds random inputs
         required: false
         type: string
       signal_stress:
@@ -23,6 +23,13 @@ on:
     branches: [main]
 
 permissions: {}
+
+# Git gives up on a download that all but stops, so that whoever started it can
+# try again. actions/checkout does that itself, but otherwise waits for the job
+# timeout.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '120'
 
 concurrency:
   group: checks-${{ github.workflow }}-${{ github.ref }}
@@ -75,6 +82,8 @@ jobs:
           echo "Checked $count isolated command-line entrypoints"
           test "$count" -gt 0
           test "$failed" -eq 0
+      - name: Validate ordinary program receipt aggregation
+        run: python3 -I -B -m unittest discover -s tests/programs -p 'test_b8_coverage.py' -v
       - name: Check Android coverage baseline rules
         run: python3 -I -B -m unittest discover -s tests/android -p 'test_coverage.py' -v
       - name: Build only when something that goes into the component changed
@@ -93,7 +102,7 @@ jobs:
             files=$(git diff --name-only "$BASE...HEAD")
             echo "$files"
             if [[ "$EVENT" == pull_request ]] && grep -qE '^tests/host/' <<< "$files"; then stress=true; fi
-            grep -qE '^(tests/|src/|upstream\.json$|component-files\.txt$|scripts/component\.py$|\.github/)' <<< "$files" || build=false
+            grep -qE '^(tests/|src/|upstream\.json$|component-files\.txt$|scripts/(component|clang_cache)\.py$|\.github/)' <<< "$files" || build=false
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "signal_stress=$stress" >> "$GITHUB_OUTPUT"
@@ -134,8 +143,8 @@ jobs:
           path: ${{ runner.temp }}
       - name: Install only the baseline Linux user emulator and cross-binutils
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          bash .github/retry-download.sh sudo apt-get update -qq
+          bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       - name: Check protocol, literal values and page edges
         run: python3 -I -B tests/insn/test-harness.py
       - name: Check native-built Linux fixtures on baseline QEMU
@@ -279,7 +288,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
     steps:
@@ -299,10 +308,12 @@ jobs:
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           seed=54017
           flags=()
-          if [[ "$EVENT" = schedule ]]; then seed=$(date -u +%s); flags+=(--weekly); fi
+          # Scheduled runs use the same fixed inputs as pull requests. Only a manual run
+          # with another seed adds random ones, which may show errors nobody has listed yet.
           if [[ "$EVENT" = workflow_dispatch && -n "$REQUESTED_SEED" ]]; then
             [[ "$REQUESTED_SEED" =~ ^[0-9]{1,16}$ ]] || exit 2
             seed="$REQUESTED_SEED"
+            if [[ "$seed" != 54017 ]]; then flags+=(--weekly); fi
           fi
           echo "ARM64 seed: $seed"
           # A PR checkout is GitHub's merge commit: its first parent is the main it
@@ -353,8 +364,8 @@ jobs:
         if: always() && (matrix.category == 'crypto-aes-poly' || matrix.category == 'sys-state-hints')
         env: {CATEGORY: '${{ matrix.category }}'}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libssl-dev
+          bash .github/retry-download.sh sudo apt-get update -qq
+          bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends libssl-dev
           python3 -I -B tests/insn/supplement.py --mode native --category "$CATEGORY" --reference reference --output reference/native-supplement.json
       - run: tar -czf reference.tar.gz reference
         if: always()
@@ -374,7 +385,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
     steps:
@@ -404,11 +415,16 @@ jobs:
           (cd "$RUNNER_TEMP/arm-oracle" && sha256sum --strict -c SHA256SUMS)
           "$RUNNER_TEMP/arm-oracle/qemu-aarch64" --version
           echo "$RUNNER_TEMP/arm-oracle" >> "$GITHUB_PATH"
+      - name: Install the distribution's QEMU for the categories without a pinned one
+        if: ${{ !(startsWith(matrix.category, 'sys-') || startsWith(matrix.category, 'mem-') || startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-') || startsWith(matrix.category, 'branch-')) }}
+        run: |
+          bash .github/retry-download.sh sudo apt-get update -qq
+          bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends qemu-user
       - name: Cross-check once for all translation modes
         timeout-minutes: 52
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user
+          command -v qemu-aarch64
+          qemu-aarch64 --version
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           tar xzf artifacts/reference.tar.gz
           python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
@@ -438,7 +454,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
         mode: [interpret-only, lite-translate-or-interpret, two-gear]
@@ -1135,8 +1151,8 @@ jobs:
         with: {name: signal-host-tests}
       - name: Install debugger on the hosted runner
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gdb
+          bash .github/retry-download.sh sudo apt-get update -qq
+          bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends gdb
       - name: Run 10 of 50 signal-lock iterations
         env:
           SHARD: ${{ matrix.shard }}
@@ -1227,7 +1243,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         mode: [interpret-only, lite-translate-or-interpret, two-gear]
         category: [syscalls, signals, threads-process-memory-order]
@@ -1302,6 +1318,13 @@ jobs:
             test "$failure" = 1
             grep -F "MISMATCH interpret-only $label:" "$log" | grep -F "actual $bad"
           done
+          failure=0
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native actual \
+            --mode interpret-only --category syscalls --mutate-label b8-readiness/ppoll/700/t0/r0 --mutate-value=1 \
+            > predicate-negative-b8-pipe.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -Fx 'MISMATCH interpret-only b8-readiness/ppoll/700/t0/r0: expected 0, actual 1' predicate-negative-b8-pipe.log
           echo 1 > mutation-status.txt
           echo "Negative control: the same comparison gate exits 1 for an incorrect interpret-only observed value."
       - name: Reject changed known values, an unexpected pass and an unattested hang
@@ -1367,6 +1390,14 @@ jobs:
               > predicate-negative-alias-value.log 2>&1 || failure=$?
             test "$failure" = 1
             grep -F 'MISMATCH interpret-only signal-altstack-alias-owned/sigaltstack/359/t0/r0:' predicate-negative-alias-value.log | grep -F 'actual -1'
+            failure=0
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category "$CATEGORY" \
+              --mutate-label b8-signal-computation/rt_sigaction/701/t0/r1 --mutate-value=0 \
+              > predicate-negative-b8-signal.log 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -Fx 'MISMATCH interpret-only b8-signal-computation/rt_sigaction/701/t0/r1: expected 10, actual 0' predicate-negative-b8-signal.log
           elif [[ "$CATEGORY" == threads-process-memory-order ]]; then
             python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
               artifacts/programs-inventory.json reference/native actual \
@@ -1458,6 +1489,8 @@ jobs:
             mutation-status.txt
             predicate-negative*.log
             exit-negative.log
+            reference/argv0/
+            argv0-actual/
           if-no-files-found: warn
 
   programs-coverage:

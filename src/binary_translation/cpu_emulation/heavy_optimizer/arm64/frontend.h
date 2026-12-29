@@ -38,6 +38,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_arch.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+#include "berberis/interpreter/arm64/half_convert.h"
 #include "berberis/intrinsics/intrinsics.h"
 #include "berberis/intrinsics/macro_assembler.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -280,6 +281,7 @@ class HeavyOptimizerFrontend {
     SetReg(dst, value);
   }
 
+  Register UnsignedMinMaxImm(bool is_64bit, bool is_min, Register src, uint8_t imm);
   Register AddSubImmTags(bool is_sub, Register src, uint8_t uimm6, uint8_t uimm4);
 
   Register LogicalImm(Decoder::LogicalImmOpcode opcode, bool is_64bit, Register src, uint64_t imm);
@@ -328,6 +330,8 @@ class HeavyOptimizerFrontend {
 
   // CBZ (is_nonzero=false) / CBNZ (is_nonzero=true).
   void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset);
+
+  void CmpBranch(Decoder::Condition cond, bool is_64bit, Register lhs, Register rhs, int32_t offset);
 
   // TBZ (is_nonzero=false) / TBNZ (is_nonzero=true).
   void TestAndBranch(bool is_nonzero, Register src, uint8_t bit, int32_t offset);
@@ -467,6 +471,7 @@ class HeavyOptimizerFrontend {
                         Register src2,
                         Register src3);
 
+  void Rmif(Register src, uint8_t shift, uint8_t mask);
   Register AddSubWithCarry(Register src1, Register src2, bool is_64bit, bool is_sub, bool set_flags);
 
   Register DataProc1Src(Register src, uint8_t opcode2, bool is_64bit);
@@ -509,14 +514,17 @@ class HeavyOptimizerFrontend {
 
   void FpIntConversion(const Decoder::FpIntConvArgs& args);
 
+  void EmitBfcvt(uint32_t args);
   void FpDataProc1(const Decoder::FpDataProc1Args& args);
 
+  void HalfMinMaxNumber(HalfMinMaxArgs args);
   void FpDataProc2(const Decoder::FpDataProc2Args& args);
   void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args);
 
   // FCMP/FCMPE: compare and set NZCV. Only FCMPE signals on a quiet NaN.
   // Finalize lets readers compare the operands themselves (FpCompareFuser).
   void FpCompare(const Decoder::FpCompareArgs& args);
+  void EmitHalfCompare(uint8_t rn, uint8_t rm, bool with_zero, bool signal_nans);
 
   // FCCMP/FCCMPE: if `cond` holds, perform the FCMP compare + NZCV mapping;
   // otherwise write the 4-bit nzcv immediate without raising exceptions.
@@ -554,15 +562,11 @@ class HeavyOptimizerFrontend {
   // `round_imm >= 0` (an x86 ROUND imm8 for RNE / +inf / -inf) and the source
   // is ROUND-ed to an integer-valued FP first (NaN/±Inf/sign-of-zero pass
   // through unchanged), so the truncating cvtt then yields the rounded integer
-  // with the ARM out-of-range/NaN semantics preserved. FCVTAS/AU (ties-away,
-  // op 100/101) have no x86 round mode; pass `ties_away = true` (FP32 only) to
-  // add a copysign(0.5, x) addend — gated to 0 when |x| >= 2^23, where a 0.5
-  // addend would round the wrong way — before the same truncating ladder.
+  // with the ARM out-of-range/NaN semantics preserved.
   // `fbits != 0` selects the fixed-point form (FCVTZS/FCVTZU fixed): the FP
   // source is pre-multiplied by 2^+fbits (exact power-of-2 scale) before the
   // truncating cvtt + saturation ladder. `fbits == 0` is the plain integer form.
-  // Fixed-point never combines with the rounding/ties-away paths (round_imm < 0,
-  // ties_away false). Mirrors lite_translator.h::FpFixedPointConversion.
+  // Fixed-point never combines with the rounding paths (round_imm < 0).
   // `dest_to_simd` (used by the scalar-SIMD `.d` FCVTZS/FCVTZU Dd,Dn forms):
   // commit the integer result to V[rd]'s low 64-bit lane (via
   // SetVRegScalarFromGp, zeroing Vd[127:64]) instead of the general register
@@ -570,7 +574,6 @@ class HeavyOptimizerFrontend {
   void EmitFcvtz(const Decoder::FpIntConvArgs& args,
                  bool is_double,
                  int8_t round_imm = -1,
-                 bool ties_away = false,
                  uint8_t fbits = 0,
                  bool dest_to_simd = false);
 
@@ -578,6 +581,8 @@ class HeavyOptimizerFrontend {
   // Advanced SIMD (Args-struct forms).
   //
 
+  void EmitSoftFcmla(uint32_t args);
+  void EmitFcmla(FpRegister d, FpRegister n, FpRegister m, bool is_double, bool q);
   void AdvSimdFcma(const Decoder::FcmaArgs& args);
 
   void AdvSimdFcmaIdx(const Decoder::FcmaIdxArgs& args);
@@ -602,6 +607,7 @@ class HeavyOptimizerFrontend {
 
   void AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args);
 
+  void HalfCompareMask(HalfMaskArgs args);
   void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args);
   // guarded_n and guarded_m are the sources of a minimum or maximum behind the NaN guard.
   void AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args,
@@ -1120,6 +1126,8 @@ class HeavyOptimizerFrontend {
   void SetVRegFull(uint8_t reg, FpRegister value, bool q);
 
   void SetVRegNarrow(uint8_t rd, FpRegister narrowed, bool q);
+  void EmitConvertToHalf(uint8_t rd, uint8_t rn, half_convert::Kind kind);
+  void EmitIntegerToHalf(uint8_t rd, uint8_t rn, uint32_t options);
 
   // Lower a scalar FP binary op through the guest-agnostic intrinsic layer.
   // kFunction is intrinsics::FAdd/FSub/FMul/FDiv<FloatN>; passing rm=DYN makes
@@ -1189,6 +1197,8 @@ class HeavyOptimizerFrontend {
 
   // Emit a conditional branch to then_bb when `cond` is met, else_bb otherwise,
   // by testing the NZCV word directly (no 0/1 predicate is built).
+  void BranchOnHostFlags(x86_64::Assembler::Condition cond, Register flags, int32_t offset);
+
   void EmitCondBranch(Decoder::Condition cond,
                       MachineBasicBlock* then_bb,
                       MachineBasicBlock* else_bb);

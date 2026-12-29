@@ -321,7 +321,8 @@ rewrite; it did not itself establish a previously installed translation.
 The later warmed rewrite case established that ordinary feature in completed
 CI 52455682675. Its existing observations remain valid for
 `smc/rewrite-after-installed-translation`, but do not distinguish standalone
-cache-maintenance behavior; `smc/ic-ivau-isb` remains explicitly pending.
+cache-maintenance behavior. That has its own cases, see
+[code rewriting without mprotect](#code-rewriting-without-mprotect).
 No RWX, arbitrary mappings, concurrent executable-page modification,
 internal protected address probes, or product defect reproduction are
 included. Repeated neighbor calls don't by themselves prove the heavy tier.
@@ -339,17 +340,23 @@ and SB with DMB rejects the forbidden double zero. These litmus cases each
 run 128 rounds and have no corresponding no-barrier control; observing no
 forbidden outcome is not proof of correct barrier implementation. Other
 litmus variants remain explicitly pending. The two bare clone workers have
-completed normally in this suite; the causes of the three pthread_join
-scenarios reported in #39 have not been investigated. This test does not
-distinguish the pthread/libc layer from the prior fixture.
+completed normally in this suite. The three pthread_join scenarios reported in
+#39 hung because `clone3` lost `child_tid`; `tests/insn/memory-aux.py` runs them
+again since that is fixed.
 Ordinary futex probes measure mismatch/timeout/private, realtime flag,
 bitset match/nonmatch, actual queued requeue and compare-requeue, WAKE_OP
 including a genuinely queued waiter and its side-effect word, uncontended
 PI/trylock/PI2/unlock ownership words, and legitimate obsolete/invalid command
 and unaligned own-word returns. PI requeue/handoff variants and futex-EINTR
 remain pending, as do out-of-scope unsafe pointer/protection scenarios.
-For WAKE_BITSET, bounded polling of the real owned worker's task state must
-observe sleeping S after readiness just before WAIT. The nonmatching mask 2
+For WAKE_BITSET, bounded polling must observe the real owned worker asleep
+(state S) in its own WAIT: `/proc/self/task/<tid>/syscall` has to name the
+futex call (98 on ARM64, 202 on an x86-64 host) and the address of the word it
+waits on. S alone is not enough, because a worker also sleeps while it waits for
+a lock of the translator on its way to the call. If that file cannot be read,
+the case says so on stderr and exits with 166. All cases below that wait for a
+sleeping worker do this; the pipe case requires write (64 or 1) and the
+descriptor. The recorded value is still 83. The nonmatching mask 2
 must return zero, followed by another sleeping S and an unfinished waiter;
 then the matching mask 4 must return one on its single call, and the waiter's
 actual WAIT_BITSET result must be zero. A premature initial wake cannot
@@ -363,7 +370,8 @@ SIGSEGV case allocates its own page, removes access by ordinary mprotect,
 then checks the denial signal and its real address/register/PC context; its
 handler immediately exits, never bypasses the denial, changes protections,
 or resumes the faulted load. The hot signal case only targets the harness's
-own disposable child; the actual handler must report a PC within the known
+own disposable child, once its main thread has used at least five clock ticks
+of CPU time after its marker; the actual handler must report a PC within the known
 loop, ordinary signal values and real resumption. A two-gear receipt
 additionally requires a separate installed-heavy-region proof covering the
 loop. It cannot infer hot translated execution from a successful exit.
@@ -565,8 +573,8 @@ rewrite, remaining futex and file/mapping cases are expressly not counted.
 ### Queued futex fixture: wait for the real waiter and bound the retry
 
 The native reference and every translated mode use the same test. REQUEUE,
-CMP_REQUEUE and WAKE_OP first require the owned worker to be sleeping
-(state S, recorded as raw value 83). In the earlier completed run the queue operation was issued once.
+CMP_REQUEUE and WAKE_OP first require the owned worker to be sleeping in its
+own WAIT (state S, recorded as raw value 83). In the earlier completed run the queue operation was issued once.
 The original operation arguments and exact final values stay unchanged.
 See the bounded in-process pre-call handling below. The Linux futex wait path
 can retry internally after a spurious wake, restoring the original
@@ -678,7 +686,7 @@ known error is not counted as correct. The catalog is not complete.
   effect of cache maintenance, which remains pending. Reviewed BASE
   requirements cannot be removed.
 - Owned futex WAIT interruption and correctly paired PI wait/requeue use
-  a single worker, real sleeping state, exact waiter result, signal/owner
+  a single worker, seen asleep in that very call, exact waiter result, signal/owner
   identity, PI unlock and final words. The blocking-write signal case fills
   one private pipe, checks the worker actually sleeps, interrupts the owned
   worker once, then verifies every remaining byte and length. No retries
@@ -784,11 +792,11 @@ successful results fail the gate; native values must remain correct.
 Android records these three as measured known-wrong, not value-correct,
 with both independent native and actual raw receipts. Linux also recorded
 all three independently in each translated mode in completed CI 52455682675.
-The separate Linux named-case results are measured known-wrong; the generic
-subitem table does not yet consume those receipts and still shows its
-`syscall/execve/argv0-*` entries as not run. That bookkeeping change requires
-a separate update to the table logic and is deferred; none is claimed
-correct. A distinct executable as a display name remains explicitly untested.
+The separate Linux named-case results are measured known-wrong. In Batch 8
+the generic table is wired to recheck the raw native and actual receipts
+for the three tested names; run 52520811650 shows them as known wrong in every
+mode. The not-reached replaced-image identity and distinct executable-name
+case remain explicitly untested, and no known-wrong result counts as correct.
 
 The same run measured the ordinary self-signal reset query retaining the
 old test handler, and the owned symlink stat returning the observed run-time
@@ -834,3 +842,143 @@ require fresh evidence. No registration is retired by a source assumption.
 The explicit label negative controls and main's independent historical-copy
 negative control both remain. CI and all product changes are inherited from
 main; full CI remains a maintainer decision after main's first full run.
+
+## Batch 8: ordinary read-only state, local I/O and signal delivery
+
+This batch adds seven independent ordinary cases with 1,063 planned
+value observations per mode. The same freestanding AArch64 reference and
+three mode comparisons remain the gate; this section describes planned
+coverage, not a measured result until the exact hosted CI succeeds.
+
+- Ordinary realtime, raw/coarse monotonic and boottime queries use
+  independently read host clock bounds and exact ordinary resolution
+  fields. Raw times, structure guards and combined timestamps are checked.
+  Read-only own UID/GID/group list, inherited NOFILE/STACK limits, scheduler
+  policy/priority range and normal yield use independent host baselines.
+  No credential, limit, scheduling policy or system clock is changed.
+- Zero-timeout pipe readiness before a write, after the exact eight-byte
+  write, and after the matching read checks both ready count and mask with
+  ppoll and pselect6. The ordinary local socket type/error, file advice with
+  data readback, and disarmed nonblocking timer descriptor check actual
+  flags, lengths, bytes and time fields. Other forms and errors remain
+  explicitly cataloged; a normal success is not claimed to cover every
+  supported syscall variant.
+- One ordinary signal sender in the same process sends a single SIGUSR1
+  per epoch while the main thread performs integer, owned data, atomic
+  counter, exact FP and ordinary self-syscall calculations. One hundred
+  epochs, twenty per category, require actual delivery count/signum,
+  recipient identity, phase progress, every checked computation result,
+  zero incorrect chunks and normal worker termination. It does not depend
+  on delivery at any specific machine instruction, read or alter saved
+  signal context, or exercise protection mechanisms. The observed progress
+  is evidence of an active calculation phase, not proof of interruption
+  at every instruction or in an exact optimization tier.
+- The aggregate now imports the three previously separate ordinary Linux
+  display-name receipts and independently rechecks their raw native and
+  actual records against the existing exact registry. Only those three
+  names count as measured known-wrong. A missing, changed or unexpectedly
+  successful raw receipt fails, without erasing other cases. The
+  not-reached replaced-image identity and distinct executable-name case
+  remain pending. The separate fixture and its known values are unchanged.
+
+The actual comparison has new ordinary pipe and signal-number mutations
+in existing category-specific negative controls. Synthetic quick checks
+also prove a changed raw receipt is rejected while other values remain
+available, and an absent shard cannot supply inferred evidence. All
+values are conditional on hosted CI execution; no local builds or tests.
+
+Standalone cache-maintenance isolation, concurrent executable-code
+rewriting, and detailed localization of the previously reported
+executable-rewrite hang are not claimed covered by these ordinary
+functional fixtures. The existing pending entries remain pending; this
+batch does not add executable mappings or targeted runtime-weakness
+probes, investigate protected paths, or modify product sources. The next
+section schedules the first and the last of these three.
+
+## Code rewriting without mprotect
+
+Applications with a just-in-time compiler (browser engines, Mono, LuaJIT)
+rewrite code in their own memory and make it visible with `dc cvau`, `dsb`,
+`ic ivau`, `dsb`, `isb`. A translator has to drop what it translated from the
+old code at `ic ivau`. The earlier rewrite cases call `mprotect` before and
+after the change, and the product already drops the whole page there: with an
+`ic ivau` that does nothing they would still pass.
+
+The eight cases in `smc_cases.h` (228 observations per mode) use one page that
+is readable, writable and executable from the start. In hosted run
+[52520811650](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52520811650)
+all of them had the right value in all three modes. `smc-munmap-remap` was
+changed after that run, see below. They are in the
+`threads-process-memory-order` shard.
+
+| Case | Records | What it measures |
+|---|---|---|
+| `smc-ic-ivau-only` | 10 | A hot function is replaced in place. The next call returns the new value, and so do 128 more. |
+| `smc-ic-ivau-cross-line` | 17 | The function lies across two cache lines, with the line size read from `CTR_EL0`. Both lines change; then only the second; then only the first. Every changed line is maintained. |
+| `smc-ic-ivau-one-immediate` | 10 | One immediate changes, the other instructions stay. |
+| `smc-ic-ivau-hot-loop` | 15 | The changed instruction is in the body of a hot loop. The loop gets hot again and is changed once more. |
+| `smc-ic-ivau-other-thread` | 107 | Thread A rewrites and publishes with store-release. Thread B, which has run the function hot, sees that with load-acquire, does its own `isb` and calls. 32 rounds. |
+| `smc-worker-rewrite` | 20 | A worker from raw `clone` rewrites what the main thread has run hot. Every step has its own record. |
+| `smc-worker-rewrite-clone3` | 20 | The same worker from raw `clone3`, with the thread ID flags of glibc's `pthread_create`. |
+| `smc-munmap-remap` | 29 | Other code at an address that was unmapped in between: anonymous memory, then at another address two pages of an own memfd. |
+
+**No system call hides the effect.** In the first five cases there is none
+between a rewrite and the calls that follow it. In the worker cases the steps
+are recorded with `write`, which changes no mapping; of all system
+calls the product drops translations in `mmap`, `munmap`, `mprotect` and
+`mremap` only. Entering the
+kernel also synchronizes a real ARM CPU, so these two cases say nothing about
+`isb`. In `smc-munmap-remap` the system calls are the subject. Its last two
+rounds map file pages as read-only code and do no cache maintenance in the
+probe, as with `dlclose` and `dlopen`: Linux does that for a new executable
+file mapping, and in the product only `munmap`/`mmap` can drop the old
+translation. These two rounds have an address of their own. In the first version
+they shared the one of the first two rounds, and in lite mode the line of the map
+taken as proof at the second gate belonged to the code of round 2, which was
+already unmapped. `distinct_addresses` in `expectations.json` refuses that.
+
+**The old code really was translated.** The probe stops before each rewrite
+until the harness has found the mode's own tier in the runtime's map: an
+installed `heavy` region over every named instruction for two-gear, a `lite`
+region for lite-translate-or-interpret. At a second gate the map line has to be
+newer than the first gate; for the loop that is the proof that it was
+translated again. interpret-only keeps no translation of the code, so it
+checks the values there but cannot notice an `ic ivau` that does nothing.
+
+**An `ic ivau` that does nothing is red.** `required_smc_proofs` in
+`expectations.json` gives, for each rewrite, the record that sees it and the
+value from before it. A case whose expectation would accept that value is
+refused when the file is loaded. `scripts/test_programs_smc.py` puts each old
+value into an otherwise complete made-up receipt and requires exactly that
+mismatch; the coverage job does the same with a copy of every real row. By hand,
+on the results of a run:
+
+```sh
+python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+    programs-inventory.json reference/native actual --mode two-gear \
+    --category threads-process-memory-order \
+    --mutate-label smc-ic-ivau-only/mmap/520/t0/r0 --mutate-value=17
+```
+
+**A stopped worker is located.** `cache-rewrite` case 2 in `tests/insn` used to hit
+its 120-second deadline in every mode, because `clone3` did not pass `child_tid`
+for `CLONE_CHILD_CLEARTID` alone. The two worker cases have a deadline of 20
+seconds (`timeout` in their case entry). If one stops, all records before that
+are kept, and each missing one is reported as
+`stalled:20s@<syscall number>.<case>.<thread>.<round>`, the last completed
+record. This needs complete records that are an exact beginning of the scheduled
+order and a process that was still alive; any other timeout stays an ordinary
+failure. The text can be registered in `known-failures.txt` once measured, for
+exactly that place; none is registered now. The wait for the worker's exit has
+no timeout of its own, as in `pthread_join`, so that a lost wake-up shows.
+
+Not measured:
+
+- `smc/concurrent-patch-execute` stays pending. Running code while another
+  thread changes it, without synchronization, is only defined for a few
+  instructions (such as `b`, `bl`, `nop`); it needs a case of its own.
+- Changing two cache lines and maintaining one: the architecture does not say
+  which code runs then.
+- A missing `isb` or `dsb`. Removing one would not have to change a value.
+- `clone3` as such: `syscall/clone3` stays pending, one set of flags is not the
+  whole call.
