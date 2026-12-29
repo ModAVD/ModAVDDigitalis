@@ -2501,6 +2501,9 @@ class Decoder {
         // every indirect-branch entry point starts with a BTI guard
         // and all four mnemonics also appear as explicit inline-asm
         // probes — process must not SIGILL.
+        // CHKFEAT X16 (HINT #40) must leave X16 alone too: a bit that stays
+        // set means that the feature is off, and guarded control stack code
+        // then skips GCSPOPM and GCSSS1, which are undefined here.
         insn_consumer_->Nop();
         return;
       }
@@ -3075,8 +3078,8 @@ class Decoder {
   // emulate; without this guard it would decode as an LDRS into Rt (where Rt
   // is the prefetch-type code, typically 0), silently clobbering the
   // destination register — observed clobbering X0 in libsuperpack-jni.so's
-  // Brotli/SP2 decompressor on Facebook startup. NOP it. (Pre/post-index has
-  // no prefetch form, so DecodeLoadStoreImmPostPreIndex does not check this.)
+  // Brotli/SP2 decompressor on Facebook startup. NOP it. (Pre/post-index and
+  // the unprivileged forms have no prefetch: the encoding is undefined there.)
   static bool IsPrfmEncoding(uint8_t size, uint8_t opc) {
     return size == 0b11 && opc == 0b10;
   }
