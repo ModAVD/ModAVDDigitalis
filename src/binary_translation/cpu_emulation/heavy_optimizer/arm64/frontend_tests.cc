@@ -44,6 +44,7 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
 #include "berberis/interpreter/arm64/fcvt_away.h"
+#include "berberis/interpreter/arm64/half_convert.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/code_pool.h"
@@ -8643,6 +8644,9 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FpSlowPathsDoNotBlockLoopOptimizer) {
   // FCVTAS and FCVTAU from S1 and D1, to W3 and X3, S3 and D3.
   check({0x1e240023, 0x1e250023, 0x9e240023, 0x9e250023, 0x1e640023, 0x1e650023,
          0x9e640023, 0x9e650023, 0x5e21c823, 0x7e21c823, 0x5e61c823, 0x7e61c823});
+  if (host_platform::kHasF16C) {
+    check({0x1e23c023, 0x0e216823, 0x4e216823});  // FCVT H3, S1, FCVTN and FCVTN2
+  }
 }
 
 // Multi-instruction FP region: chained FADD/FMUL across S and D, with an FMOV
@@ -10711,6 +10715,95 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, NarrowToHalfRoundsOnce) {
       EXPECT_EQ(VLo64(&state_, 1), c.expected_lo);
       EXPECT_EQ(VUpperHi64(&state_, 1), c.expected_hi);
       EXPECT_EQ(flags, kSticky | c.flags);
+    }
+  }
+}
+
+// Heavy converts S to half inline also with FZ or DN set, unless an active lane is
+// special. In the interval below 2^-14 Arm and x86 differ in FPSR.UFC.
+TEST_F(Arm64HeavyOptimizerFrontendTest, NarrowToHalfInlineLanesAreExact) {
+  if (!host_platform::kHasF16C) GTEST_SKIP() << "no F16C";
+  using half_convert::kAhp;
+  using half_convert::kDn;
+  using half_convert::kFz;
+  struct Form {
+    uint32_t insn;
+    half_convert::Kind kind;
+  };
+  static constexpr Form kForms[] = {
+      {0x1e23c023, half_convert::kSingle},      // FCVT H3, S1
+      {0x0e216823, half_convert::kVector},      // FCVTN V3.4H, V1.4S
+      {0x4e216823, half_convert::kVectorHigh},  // FCVTN2 V3.8H, V1.4S
+  };
+  static constexpr uint32_t kInputs[] = {
+      0, 1, 0x007fffff, 0x00800000,                            // zero, subnormal, normal
+      0x33000000, 0x33000001, 0x33800000, 0x33800001,          // 2^-25, 2^-24
+      0x387fbfff, 0x387fc000, 0x387fffff, 0x38800000,          // the guarded interval
+      0x38800001, 0x3f800000, 0x3f801000, 0x3f803000,          // 2^-14, ties
+      0x477fe000, 0x477fefff, 0x477ff000, 0x7f7fffff,          // 65504, overflow
+      0x7f800000, 0x7f800001, 0x7fa12345, 0x7fc00000, 0x7fc12345};
+  constexpr size_t kNumInputs = std::size(kInputs);
+  constexpr uint32_t kControls[] = {0, kFz, kDn, kFz | kDn, 1u << 19, kAhp, kAhp | kFz};
+  constexpr uint32_t kSticky = 1u << 27;
+  constexpr uint64_t kOld = 0x0123456789abcdef;
+  ThreadState reference{};
+
+  for (const Form& form : kForms) {
+    TranslatedInsn lite(form.insn, /*heavy=*/false);
+    TranslatedInsn heavy(form.insn, /*heavy=*/true);
+    ASSERT_TRUE(lite.success() && heavy.success()) << std::hex << form.insn;
+    const bool scalar = form.kind == half_convert::kSingle;
+    auto check = [&](const uint32_t (&lanes)[4], uint32_t fpcr) {
+      bool is_inline = !(fpcr & kAhp);
+      for (int i = 0; i < (scalar ? 1 : 4); ++i) {
+        const uint32_t magnitude = lanes[i] & 0x7fffffff;
+        is_inline &= magnitude < 0x387fc000 || magnitude >= 0x38800000;
+        if (fpcr & (kFz | kDn)) {
+          is_inline &= magnitude == 0 || (magnitude >= 0x00800000 && magnitude < 0x7f800000);
+        }
+      }
+      __uint128_t input;
+      memcpy(&input, lanes, sizeof(input));
+      reference.cpu.cached_fpcr = fpcr;
+      reference.cpu.emulated_fpsr = kSticky;
+      const uint64_t expected = half_convert::Narrow(&reference, form.kind, input);
+      auto prepare = [&] {
+        state_.cpu.cached_fpcr = fpcr;
+        state_.cpu.emulated_fpsr = kSticky;
+        state_.cpu.v[1] = input;
+        SetV128(&state_, 3, kOld, UINT64_MAX);
+      };
+      for (TranslatedInsn* insn : {&lite, &heavy}) {
+        prepare();
+        const uint32_t host_flags = insn->Run(&state_);
+        const bool high = form.kind == half_convert::kVectorHigh;
+        EXPECT_EQ(VLo64(&state_, 3), high ? kOld : expected);
+        EXPECT_EQ(VUpperHi64(&state_, 3), high ? expected : 0);
+        EXPECT_EQ(state_.cpu.emulated_fpsr | host_flags, reference.cpu.emulated_fpsr);
+      }
+      prepare();
+      EXPECT_EQ(heavy.IsInterpreted(&state_), !is_inline);
+    };
+    for (uint32_t control : kControls) {
+      for (uint32_t i = 0; i < kNumInputs * 2 * 4 * 2; ++i) {
+        const uint32_t input = kInputs[i % kNumInputs];
+        const uint32_t rest = i / kNumInputs;
+        const uint32_t sign = (rest & 1) << 31;
+        const uint32_t mode = (rest >> 1) & 3;
+        const bool mixed = rest >> 3;
+        // Special values in the inactive lanes of a scalar must not matter.
+        uint32_t lanes[4] = {input | sign, 0x7f800001, 1, 0x387fc000};
+        for (uint32_t lane = 0; !scalar && lane < 4; ++lane) {
+          lanes[lane] = lane == i % 4 ? input | sign
+                        : mixed       ? kInputs[(i * 7 + lane * 5) % kNumInputs]
+                                      : 0x3f801000 + lane;
+        }
+        SCOPED_TRACE(::testing::Message() << std::hex << form.insn << " of " << lanes[0] << " "
+                                          << lanes[1] << " " << lanes[2] << " " << lanes[3]
+                                          << " control=" << control << " mode=" << mode);
+        check(lanes, control | (mode << 22));
+        ASSERT_FALSE(HasFailure());
+      }
     }
   }
 }

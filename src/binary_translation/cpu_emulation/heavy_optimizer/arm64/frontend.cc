@@ -17007,7 +17007,7 @@ void HeavyOptimizerFrontend::EmitConvertToHalf(uint8_t rd, uint8_t rn, half_conv
   using namespace half_convert;
   const auto src = GetVRegVector(rn, true);
   FpRegister result = AllocTempSimdReg();
-  auto exact = [&] {
+  if (kind == kDouble || !host_platform::kHasF16C) {
     using Vector = float __attribute__((vector_size(16), may_alias));
     auto convert = +[](ThreadState* state, uint32_t op, Vector v) -> uint64_t {
       return Narrow(state, static_cast<Kind>(op), std::bit_cast<__uint128_t>(v));
@@ -17016,9 +17016,6 @@ void HeavyOptimizerFrontend::EmitConvertToHalf(uint8_t rd, uint8_t rn, half_conv
         std::tuple{x86_64::kMachineRegRBP, static_cast<uint32_t>(kind), src.machine_reg()};
     auto [call, output] = builder_.GenCallImm(convert, GetFlagsRegister(), operands);
     GenRaw<x86_64::MovqXRegReg>(result.machine_reg(), output[0]);
-  };
-  if (kind == kDouble || !host_platform::kHasF16C) {
-    exact();
   } else {
     FpRegister active = src;
     if (kind == kSingle) {
@@ -17036,23 +17033,29 @@ void HeavyOptimizerFrontend::EmitConvertToHalf(uint8_t rd, uint8_t rn, half_conv
         {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}));
     control = std::get<0>(GenInPlace<x86_64::AndlRegImm>(control, int32_t{kSpecialControl}));
     auto flags = std::get<1>(GenInPlace<x86_64::OrlRegReg>(mask, control));
-    auto* ir = builder_.ir();
-    auto* fast = ir->NewBasicBlock();
-    auto* slow = ir->NewBasicBlock();
-    auto* done = ir->NewBasicBlock();
-    slow->MarkAsCold();
-    ir->AddEdge(builder_.bb(), slow);
-    ir->AddEdge(builder_.bb(), fast);
-    builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, slow, fast, flags);
-    builder_.StartBasicBlock(fast);
+    EmitCold(x86_64::Assembler::Condition::kNotZero, flags, [&] {
+      // FZ changes subnormal inputs only, and DN NaNs only. VCVTPS2PH ignores
+      // MXCSR.FTZ. So code that sets them stays in the region, too, unless a
+      // lane is subnormal, infinite or a NaN. The interpreter takes those, the
+      // guarded interval and AHP. A call here would keep the loop optimizer
+      // off the whole loop, although this block is cold.
+      auto twice = CopySimd(active).machine_reg();
+      GenRaw<x86_64::PslldXRegImm>(twice, int8_t{1});
+      auto special = CopySimd(FpRegister{twice}).machine_reg();
+      GenRaw<x86_64::PsrldXRegImm>(special, int8_t{24});
+      GenRaw<x86_64::PcmpeqdXRegXReg>(special, EmitSplat32(255).machine_reg());
+      // 2 * abs(x) in [1, 0x00ffffff], as a signed comparison. Zero becomes INT32_MAX.
+      GenRaw<x86_64::PadddXRegXReg>(twice, EmitSplat32(0x7fffffff).machine_reg());
+      auto subnormal = EmitSplat32(0x80ffffff).machine_reg();
+      GenRaw<x86_64::PcmpgtdXRegXReg>(subnormal, twice);
+      GenRaw<x86_64::PorXRegXReg>(special, subnormal);
+      Register lanes = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(special));
+      // `mask` has the guarded lanes in bits 3:0 and the FPCR bits above.
+      mask = std::get<0>(GenInPlace<x86_64::AndlRegImm>(mask, int32_t{kAhp | 15}));
+      EmitInterpretExit(x86_64::Assembler::Condition::kNotZero,
+                        std::get<1>(GenInPlace<x86_64::OrlRegReg>(lanes, mask)));
+    });
     GenRaw<x86_64::Vcvtps2phXRegXRegImm>(result.machine_reg(), active.machine_reg(), int8_t{4});
-    ir->AddEdge(fast, done);
-    builder_.Gen<berberis::Branch>(done);
-    builder_.StartBasicBlock(slow);
-    exact();
-    ir->AddEdge(slow, done);
-    builder_.Gen<berberis::Branch>(done);
-    builder_.StartBasicBlock(done);
   }
   SetVRegNarrow(rd, result, kind == kVectorHigh);
 }
