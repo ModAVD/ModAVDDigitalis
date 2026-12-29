@@ -1,0 +1,243 @@
+diff --git a/cpu_emulation/decoder/arm64_test/decoder_test.cc b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+index c2c00b5..f679547 100644
+--- a/cpu_emulation/decoder/arm64_test/decoder_test.cc
++++ b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+@@ -738,6 +738,17 @@ TEST(Arm64DecoderTest, Fp16VsFp32Fp64) {
+   EXPECT_TRUE(h.is_fp16);
+ }
+ 
++TEST(Arm64DecoderTest, FmovGeneralHalf) {
++  for (uint32_t insn : {0x1ee60020u, 0x1ee70020u, 0x9ee60020u, 0x9ee70020u}) {
++    EXPECT_STREQ(Decode(insn).name, "FpIntConversion");
++    EXPECT_STREQ(Decode(insn | (1u << 29)).name, "Undefined");
++    EXPECT_STREQ(Decode(insn | (1u << 30)).name, "Undefined");
++    EXPECT_STREQ(Decode(insn & ~(1u << 22)).name, "Undefined");
++  }
++  EXPECT_STREQ(Decode(0x9eae0020).name, "FpIntConversion");  // fmov x0, v1.d[1]
++  EXPECT_STREQ(Decode(0x9eaf0020).name, "FpIntConversion");  // fmov v0.d[1], x1
++}
++
+ // ============================================================================
+ // ADR vs ADRP (bit31 / the PC-relative page flag).
+ // ============================================================================
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+index d46aa33..a222d7a 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+@@ -799,7 +799,7 @@ class Decoder {
+     uint8_t rn;
+     uint8_t opcode;   // sf:ftype:rmode:opcode combined
+     bool sf;          // true = 64-bit int
+-    uint8_t ftype;    // 00=S, 01=D, 10=H, 11=Q(128)
++    uint8_t ftype;    // 00=S, 01=D, 10=V.D[1] for FMOV, 11=H
+     uint8_t rmode;
+     uint8_t op;
+   };
+@@ -4188,6 +4188,14 @@ class Decoder {
+     uint8_t rn = GetBits<5, 5>();
+     uint8_t rd = GetBits<0, 5>();
+ 
++    // Scalar FMOV fixes bits 30:29 to zero. Type 10 is reserved here;
++    // the V.D[1] forms use rmode=01.
++    if (rmode == 0b00 && (opcode == 0b110 || opcode == 0b111) &&
++        (GetBits<29, 2>() != 0 || ftype == 0b10)) {
++      Undefined();
++      return;
++    }
++
+     const FpIntConvArgs args = {
+         .rd = rd,
+         .rn = rn,
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend.cc b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+index 7910515..18cc429 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -5760,8 +5760,7 @@ void HeavyOptimizerFrontend::FpMovImmediate(uint8_t rd, uint8_t imm8, uint8_t ft
+ // toward zero) via CVTT{SS,SD}2SI + the ARM saturation/NaN fix-up (EmitFcvtz).
+ // The FMOV top-half (V.D[1]) forms are handled here; the rounding FP -> int
+ // conversions (FCVTNS/PS/MS) and ties-away FCVTAS/AU are routed through EmitFcvtz
+-// (both S and D). FP16 (ftype == 0b11) bails to the lite tier, whose intrinsics
+-// cover it.
++// (both S and D). FP16 arithmetic conversions bail to the lite tier.
+ // Guest V[] access stays in the XMM domain (GetVRegScalar / SetVRegScalar*),
+ // and the GP<->XMM crossing is an explicit register move, not a forwarded
+ // guest-context GET. Mirrors lite_translator.h::FpIntConversion (FMOV +
+@@ -5798,6 +5797,18 @@ void HeavyOptimizerFrontend::FpIntConversion(const Decoder::FpIntConvArgs& args)
+     }
+     return;
+   }
++  // FMOV H <-> W/X is a raw 16-bit transfer. Neither direction needs F16C.
++  if (args.ftype == 0b11 && args.rmode == 0b00 && (args.op == 0b110 || args.op == 0b111)) {
++    if (args.op == 0b111) {
++      Register half = args.rn == 31 ? GetImm(0)
++                                    : std::get<0>(Gen<x86_64::MovzxwlRegReg>(GetReg(args.rn)));
++      SetVRegScalarFromGp(args.rd, half, /*is_double=*/false);
++    } else if (args.rd != 31) {
++      FpRegister src = GetVRegScalar(args.rn, /*is_double=*/false);
++      SetReg(args.rd, std::get<0>(Gen<x86_64::PextrwRegXRegImm>(src.machine_reg(), int8_t{0})));
++    }
++    return;
++  }
+   if (args.ftype != 0b00 && args.ftype != 0b01) {
+     UndefinedReturningVoid(BailReason::kUnsupportedFpType);
+     return;
+diff --git a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+index ed317ca..3de7be7 100644
+--- a/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
++++ b/cpu_emulation/heavy_optimizer/arm64/frontend_tests.cc
+@@ -6749,6 +6749,32 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FmovRegD) {
+ }
+ 
+ // FMOV (general): move between a general register and a scalar FP register.
++TEST_F(Arm64HeavyOptimizerFrontendTest, FmovGenHalf) {
++  static const uint32_t code[] = {
++      0x1ee60020,  // fmov w0, h1
++      0x9ee60022,  // fmov x2, h1
++      0x1ee70083,  // fmov h3, w4
++      0x9ee70085,  // fmov h5, x4
++      0x1ee703ff,  // fmov h31, wzr
++      0x9ee6003f,  // fmov xzr, h1
++  };
++  state_.cpu.sp = 0x12340;
++  state_.cpu.x[0] = state_.cpu.x[2] = ~uint64_t{0};
++  state_.cpu.x[4] = 0x123456789abcfc01ULL;
++  SetV128(&state_, 1, 0x123456789abc8000ULL, ~uint64_t{0});
++  for (int i : {3, 5, 31}) SetV128(&state_, i, ~uint64_t{0}, ~uint64_t{0});
++  bool ok = false;
++  RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
++  ASSERT_TRUE(ok);
++  EXPECT_EQ(state_.cpu.x[0], 0x8000u);
++  EXPECT_EQ(state_.cpu.x[2], 0x8000u);
++  EXPECT_EQ(state_.cpu.sp, 0x12340u);
++  for (int i : {3, 5, 31}) {
++    EXPECT_EQ(VLo64(&state_, i), i == 31 ? 0u : 0xfc01u);
++    EXPECT_EQ(VUpperHi64(&state_, i), 0u);
++  }
++}
++
+ TEST_F(Arm64HeavyOptimizerFrontendTest, FmovGenDFromX) {
+   // FMOV D0, X1: X -> D (lane 0), upper 64 bits zeroed.
+   static const uint32_t code[] = {0x9E670020u};  // fmov d0, x1
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index f9a739c..9627628 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -3730,13 +3730,8 @@ class Interpreter {
+     uint8_t rmode = args.rmode;
+     uint8_t opcode = args.op;
+ 
+-    // (digitalis FMOV trace removed)
+-
+-    // FMOV between GP and FP registers (rmode=00, opcode=110 or 111)
+-    // ARM64 encoding: opcode=111 → GP to FP (FMOV Dd, Xn)
+-    //                 opcode=110 → FP to GP (FMOV Xd, Dn)
++    // FMOV copies bits. Both W and X forms transfer only the low 16 bits for H.
+     if (rmode == 0b00 && opcode == 0b111) {
+-      // FMOV Sd, Wn (or FMOV Dd, Xn depending on ftype/sf)
+       uint64_t gp_val = (args.rn < 31) ? state_->cpu.x[args.rn] : 0;
+       state_->cpu.v[args.rd] = 0;  // zero upper bits
+       if (args.ftype == 0b00) {
+@@ -3745,6 +3740,8 @@ class Interpreter {
+       } else if (args.ftype == 0b01) {
+         // FMOV Dd, Xn (64-bit)
+         memcpy(&state_->cpu.v[args.rd], &gp_val, 8);
++      } else if (args.ftype == 0b11) {
++        state_->cpu.v[args.rd] = static_cast<uint16_t>(gp_val);
+       } else {
+         Undefined();
+       }
+@@ -3752,7 +3749,6 @@ class Interpreter {
+     }
+ 
+     if (rmode == 0b00 && opcode == 0b110) {
+-      // FMOV Wn, Sd (or FMOV Xn, Dd)
+       uint64_t result = 0;
+       if (args.ftype == 0b00) {
+         // FMOV Wn, Sd (32-bit)
+@@ -3761,6 +3757,8 @@ class Interpreter {
+       } else if (args.ftype == 0b01) {
+         // FMOV Xn, Dd (64-bit)
+         memcpy(&result, &state_->cpu.v[args.rn], 8);
++      } else if (args.ftype == 0b11) {
++        result = static_cast<uint16_t>(state_->cpu.v[args.rn]);
+       } else {
+         Undefined();
+         return;
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index c56f208..0afacfe 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -3657,6 +3657,34 @@ TEST_F(Arm64LiteTranslateRegionTest, AdvSimdByteShiftInsertRoundingJitVsExpected
+   }
+ }
+ 
++TEST_F(Arm64LiteTranslateRegionTest, FmovGenHalf) {
++  static const uint32_t code[] = {
++      0x1ee7003f,  // fmov h31, w1
++      0x9ee603e2,  // fmov x2, h31
++      0x9ee70023,  // fmov h3, x1
++      0x1ee60084,  // fmov w4, h4
++      0x9ee703e6,  // fmov h6, xzr
++      0x1ee6009f,  // fmov wzr, h4
++  };
++  for (bool jit : {false, true}) {
++    state_.cpu.sp = 0x12340;
++    state_.cpu.x[1] = 0x123456789abcfc01ULL;  // Preserve signaling NaN bits.
++    state_.cpu.x[2] = state_.cpu.x[4] = ~uint64_t{0};
++    for (int i : {3, 4, 6, 31}) state_.cpu.v[i] = ~__uint128_t{0};
++    if (jit) {
++      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
++    } else {
++      for (const auto& insn : code) Interpret(insn);
++    }
++    EXPECT_EQ(state_.cpu.v[31], __uint128_t{0xfc01});
++    EXPECT_EQ(state_.cpu.v[3], __uint128_t{0xfc01});
++    EXPECT_EQ(state_.cpu.v[6], __uint128_t{0});
++    EXPECT_EQ(state_.cpu.x[2], 0xfc01u);
++    EXPECT_EQ(state_.cpu.x[4], 0xffffu);
++    EXPECT_EQ(state_.cpu.sp, 0x12340u);
++  }
++}
++
+ // Exhaustive scalar FP<->integer conversion (FpIntConversion) JIT-vs-interpreter
+ // differential.  Covers FCVTZS/FCVTZU (truncate), FCVTNS/NU/PS/PU/MS/MU (round
+ // modes), FCVTAS/AU (ties-away), SCVTF/UCVTF (int->FP), and FMOV GP<->FP across
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
+index 9831627..f549c66 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_fp_scalar.inc
+@@ -535,21 +535,31 @@
+       // One full-width store: a wider read cannot be forwarded from two.
+       if (args.rn == 31) {
+         as_.Pxor(xmm, xmm);
++      } else if (args.ftype == 0b11) {
++        Register src = GetReg(args.rn);
++        Register half = AllocTempReg();
++        if (!success()) { return; }
++        as_.Movzxwl(half, src);
++        as_.Movd(xmm, half);
+       } else if (args.ftype == 0b00) {
+         as_.Movd(xmm, GetReg(args.rn));
+       } else {
+         as_.Movq(xmm, GetReg(args.rn));
+       }
+       if (!success()) { return; }
+-      StoreFpResult(args.rd, xmm, args.ftype == 0b00 ? 4 : 8);
++      StoreFpResult(args.rd, xmm, args.ftype == 0b11 ? 2 : args.ftype == 0b00 ? 4 : 8);
+       return;
+     }
+ 
+     // FMOV FP → GP: opcode=0b110, rmode=0b00
+-    if (rmode == 0b00 && opcode == 0b110 && args.rd < 31) {
++    if (rmode == 0b00 && opcode == 0b110) {
++      if (args.rd == 31) return;  // WZR/XZR
+       Register tmp = AllocTempReg();
++      if (!success()) { return; }
+       int32_t vreg_offset = VRegOffset(args.rn);
+-      if (args.ftype == 0b00) {
++      if (args.ftype == 0b11) {
++        as_.Movzxwl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
++      } else if (args.ftype == 0b00) {
+         // FMOV Wd, Sn: 32-bit (zero-extend to 64)
+         as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
+       } else {

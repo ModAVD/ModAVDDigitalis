@@ -1,5 +1,29 @@
 # Known scalar FP discrepancies
 
+### ARM64 SIMD fixes ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+The three execution modes were checked locally against the fixed native ARM
+and QEMU references from [run 52443114484](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484).
+The following removals are relative to `aff3466`. Every removed row now
+matches both references on every fixed input. All retained rows keep their
+original input fingerprints, execution tiers, case numbers and register differences.
+
+| Instruction | Variant/mode rows removed | Wrong observations resolved |
+|---|---:|---:|
+| FMOV between H and W/X | 8 | 1,218 |
+| SQRDMLAH | 79 | 1,609 |
+| SQRDMLSH | 116 | 1,711 |
+| FRSQRTS | 177 | 72,448 |
+| FRECPE | 465 | 22,749 |
+| FRSQRTE | 222 | 10,314 |
+| Total | 1,067 | 110,049 |
+
+Four interpreter-only FMOV encodings (`1ee60020`, `1ee70020`, `9ee60020`,
+`9ee70020`) also stopped raising SIGILL. Their value checks now pass.
+They are removed separately from [known-sigill.txt](../known-sigill.txt)
+and excluded from the counts above. Earlier transition tables describe
+the measurements at their respective revisions.
+
 ### Follow-up sampling and receipt format
 
 The FCVT narrowing tests for binary64 to binary32, binary64 to binary16,

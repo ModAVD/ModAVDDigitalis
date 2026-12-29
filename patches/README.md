@@ -40,6 +40,9 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0104-fccmp-fallback`](0104-fccmp-fallback.patch) | 优化层仅在连续的 FCCMP 或 FCCMPE 中按已知 NZCV 选择后续路径。单次比较后接条件跳转仍共用原有判断。 | Heavy uses known NZCV values in chains of FCCMP or FCCMPE. A single compare followed by B.cond keeps its shared test. |
 | [`0116-active-faddp-pairs`](0116-active-faddp-pairs.patch) | ARM64 浮点成对相加时只计算有效输入，避免未用元素改变异常标志。 | Add only the active ARM64 FADDP pairs so unused lanes do not raise floating-point exceptions. |
 | [`0117-repeat-input-faddp`](0117-repeat-input-faddp.patch) | 加快 ARM64 四个单精度浮点数的成对求和，输入向量相同时只读取一次。 | Speed up ARM64 pairwise sums of four floats by reading a repeated vector operand once. |
+| [`0121-half-fmov`](0121-half-fmov.patch) | 修正半精度寄存器与通用寄存器之间的 FMOV，只传递低 16 位并清零目标其余位。 | Move only the low 16 bits between half-precision and general registers with FMOV and clear the remaining destination bits. |
+| [`0123-frsqrts-overflow`](0123-frsqrts-overflow.patch) | 单、双精度 FRSQRTS 在折半后舍入，避免中间溢出，并修正特殊输入的结果和异常标志。 | Round single- and double-precision FRSQRTS after halving to avoid intermediate overflow and handle special values and flags. |
+| [`0124-fp-estimates`](0124-fp-estimates.patch) | 修正半精度、单精度和双精度 FRECPE、FRSQRTE 的估算值及异常标志。 | Correct reciprocal and reciprocal square root estimates and exception flags for half, single and double precision. |
 
 ## 整数、向量和加密指令 / Integer, vector and crypto instructions
 
@@ -71,6 +74,7 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0113-signed-halfword-lane-products`](0113-signed-halfword-lane-products.patch) | 用成对乘加加快 ARM64 有符号半字按元素扩宽乘法、乘加和乘减。 | Use paired products for signed ARM64 widening halfword multiplies by element, including adds and subtracts. |
 | [`0114-clear-vector-lanes`](0114-clear-vector-lanes.patch) | 向 ARM64 向量中的 32 位或 64 位元素写零时，直接清空该元素。 | Clear a 32-bit or 64-bit ARM64 vector lane directly on inserts from the zero register. |
 | [`0115-vex-byte-windows`](0115-vex-byte-windows.patch) | 在支持 AVX 的宿主上复用 ARM64 向量提取指令的两个输入。 | Keep both inputs of 128-bit ARM64 EXT instructions available on AVX hosts. |
+| [`0122-round-saturating-multiply`](0122-round-saturating-multiply.patch) | SQRDMLAH 和 SQRDMLSH 先累加或减去完整乘积，再舍入、饱和，并按最终结果设置 QC。 | For SQRDMLAH and SQRDMLSH, add or subtract the full product before rounding and saturating. Set QC only on final saturation. |
 
 ## 内存访问和屏障 / Memory access and barriers
 
