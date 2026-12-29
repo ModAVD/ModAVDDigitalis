@@ -3627,7 +3627,7 @@ func printCustomTrampolies(w io.Writer, sorted_command_names []string, commands 
 		_, err = fmt.Fprintf(w, `void DoCustomTrampolineWithThunk_%[1]s(HostCode callee, ProcessState* state) {
   PFN_%[1]s callee_function = AsFuncPtr(callee);
   auto [%[3]s_guest] = GuestParamsValues<PFN_%[1]s%[2]s>(state);
-  [[maybe_unused]] bool out_of_memory;
+  [[maybe_unused]] bool out_of_memory = false;
   %[5]s;
   %[6]scallee_function(%[4]s_host);
 }
@@ -3689,7 +3689,7 @@ func printCustomGuestRunners(w io.Writer, sorted_command_names []string, command
 		_, err = fmt.Fprintf(w, `void RunGuest_%[1]s(GuestAddr pc, GuestArgumentBuffer* buf) {
   auto [%[3]s_host] = HostArgumentsValues<PFN_%[1]s>(buf);
   {
-    [[maybe_unused]] bool out_of_memory;
+    [[maybe_unused]] bool out_of_memory = false;
     auto [%[2]s_guest] = GuestArgumentsReferences<PFN_%[1]s>(buf);
     %[4]s;
     RunGuestCall(pc, buf);
