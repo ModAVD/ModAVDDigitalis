@@ -106,7 +106,7 @@ three guest modes (`interpret-only`, `lite-translate-or-interpret`,
 `two-gear`) all give the same other result, and the error is listed in
 `tests/known-failures.txt`, run every time and compared exactly:
 
-- SHA512H, SHA512H2, SM3PARTW2, SM3TT1A and SM3TT1B: 66 encodings, 2,980
+- SM3PARTW2, SM3TT1A and SM3TT1B: 17 encodings, 706
   fixed inputs per mode return a wrong Vd. `a7-known-values.tsv` binds each
   input by SHA-256 and gives the expected and actual bytes.
 - IRG with every tag excluded (`9ac21020`): the source register comes back

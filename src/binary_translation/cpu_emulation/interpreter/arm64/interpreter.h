@@ -2508,21 +2508,26 @@ class Interpreter {
 
     uint64_t out[2] = {d[0], d[1]};
     switch (op) {
+      // Two rounds of T1. On entry Vn = {f,g}, Vm = {d,e} and Vd = {g,h} with
+      // K+W already added; lane 1 is the first round, lane 0 the second.
       case Decoder::Sha512Op::kSha512h: {
-        uint64_t e = m[0], f = n[0], g = n[1];
-        uint64_t tmp = ((e & f) ^ (~e & g)) + big_sigma1(e) + d[1];
-        out[1] = d[0] + tmp;
-        out[0] = tmp;
+        auto ch = [](uint64_t e, uint64_t f, uint64_t g) -> uint64_t {
+          return (e & f) ^ (~e & g);
+        };
+        out[1] = d[1] + big_sigma1(m[1]) + ch(m[1], n[0], n[1]);
+        const uint64_t next_e = m[0] + out[1];
+        out[0] = d[0] + big_sigma1(next_e) + ch(next_e, m[1], n[0]);
         break;
       }
+      // Two rounds of T2 added to Vd = T1. Vn[0] = c, Vm = {a,b}.
       case Decoder::Sha512Op::kSha512h2: {
         auto maj = [](uint64_t a, uint64_t b, uint64_t c) -> uint64_t {
           return (a & b) ^ (a & c) ^ (b & c);
         };
         uint64_t new_d1 =
-            d[1] + big_sigma0(n[0]) + maj(n[0], m[0], m[1]);
+            d[1] + big_sigma0(m[0]) + maj(n[0], m[1], m[0]);
         uint64_t new_d0 =
-            d[0] + big_sigma0(new_d1) + maj(new_d1, n[0], m[0]);
+            d[0] + big_sigma0(new_d1) + maj(new_d1, m[0], m[1]);
         out[0] = new_d0;
         out[1] = new_d1;
         break;
