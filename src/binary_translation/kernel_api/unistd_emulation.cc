@@ -26,7 +26,8 @@
 namespace berberis {
 
 ssize_t ReadLinkAtForGuest(int dirfd, const char* path, char* buf, size_t buf_size) {
-  const char* real_path = TryReadLinkToMainExecutableRealPath(dirfd, path);
+  // readlinkat() always takes an empty path for the link that dirfd refers to.
+  const char* real_path = TryReadLinkToMainExecutableRealPath(dirfd, path, AT_EMPTY_PATH);
   if (!real_path) {
     return readlinkat(dirfd, path, buf, buf_size);
   }

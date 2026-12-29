@@ -40,11 +40,11 @@ const char* TryMatchMainExecutableLink(dev_t device, ino_t inode) {
   return nullptr;
 }
 
-const char* TryReadLinkToMainExecutableRealPath(int dirfd, const char* pathname) {
+const char* TryReadLinkToMainExecutableRealPath(int dirfd, const char* pathname, int flags) {
   ScopedErrno scoped_errno;
   struct stat cur_stat;
   if (!GetMainExecutableRealPath() ||
-      fstatat(dirfd, pathname, &cur_stat, AT_SYMLINK_NOFOLLOW) != 0 ||
+      fstatat(dirfd, pathname, &cur_stat, AT_SYMLINK_NOFOLLOW | flags) != 0 ||
       !S_ISLNK(cur_stat.st_mode)) {
     return nullptr;
   }

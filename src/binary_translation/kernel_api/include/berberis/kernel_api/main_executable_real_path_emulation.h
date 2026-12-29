@@ -24,7 +24,8 @@ namespace berberis {
 // A caller with the link's metadata need not walk its pathname again.
 const char* TryMatchMainExecutableLink(dev_t device, ino_t inode);
 
-const char* TryReadLinkToMainExecutableRealPath(int dirfd, const char* pathname);
+// With AT_EMPTY_PATH in flags, an empty pathname stands for the link that dirfd itself refers to.
+const char* TryReadLinkToMainExecutableRealPath(int dirfd, const char* pathname, int flags = 0);
 
 }  // namespace berberis
 

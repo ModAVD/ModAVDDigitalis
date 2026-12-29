@@ -249,6 +249,12 @@ TEST_F(Arm64FileLookupTest, OpenOwnExecutableAndMapsWithLinkFlags) {
     struct stat observed = {};
     EXPECT_EQ(fstat(link, &observed), 0);
     EXPECT_TRUE(S_ISLNK(observed.st_mode));
+    // An empty name is the link itself, which must not show the translator either.
+    char target[4096];
+    const long length =
+        Invoke(78, link, "", reinterpret_cast<uint64_t>(target), sizeof(target));  // readlinkat
+    ASSERT_EQ(length, static_cast<long>(regular_.size()));
+    EXPECT_EQ(std::string(target, length), regular_);
     close(link);
   }
 
