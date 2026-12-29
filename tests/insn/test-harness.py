@@ -946,6 +946,13 @@ with tempfile.TemporaryDirectory() as tmp:
     for line in subprocess.check_output(["aarch64-linux-gnu-nm",path/"branch"],text=True).splitlines():
         bits=line.split()
         if len(bits)==3: symbols[bits[2]]=int(bits[0],16)
+    # The heavy tier follows a forward jump for up to 800 bytes, see Fixture.assembly.
+    flow_ends=[]
+    for i,(key,_,chain) in enumerate(entries):
+        if isinstance(chain,dict) and "flow" in chain:
+            if symbols[f"flow_start_{i}"]>=symbols[f"entry_{i}"]:raise AssertionError(f"{key}: forward jump to the flow")
+            flow_ends.append(symbols[f"end_{i}"])
+    if symbols["branch_land0"]-max(flow_ends)<4096:raise AssertionError("landing code close behind a flow")
     worker=check.Worker(["qemu-aarch64","-cpu","max",str(path/"branch")])
     worker.auth_indices={i for i,(_,w,_) in enumerate(entries) if branch.branch_auth.kind(int(w,16))}
     try:

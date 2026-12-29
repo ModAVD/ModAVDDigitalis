@@ -625,7 +625,7 @@ translator probably does not free the host stack of a handler that was left this
 way: in run 52512796809 the word `94000000` stopped in all three modes after
 about 1,180 such inputs in one process, and every later word passed in a new
 one. A new process per word **avoids** this suspected product error, it does not
-test it. The error has not been confirmed on its own yet (ModAVD/ModAVD#1018). A read timeout now
+test it. `s2-handler-jump-out` in `tests/programs` does (ModAVD/ModAVD#1018). A read timeout now
 says how many inputs of the request had arrived.
 
 Additional fixed-label programs exercise loop promotion, a second entry inside
@@ -643,13 +643,14 @@ and earlier run 52204264998. Do not count these as tested:
 - 550b097f and 551ee37f / RETAASPPC: hosted ARM and pinned QEMU raised SIGILL
   during signing setup, before the actual return instruction was reached.
   Neither word has a measured target result.
-- Synthetic multi-block variants 36000041-topology-nested,
-  36000062-topology-fan-in, and d61f0160-topology-indirect-fanout: the ordinary
-  interpreter and lite execution checks are scheduled. Only the two-gear
-  mode is explicitly not measured because the prior complete run lacked heavy
-  receipts. The exact deferred mode and reason are in branch-pending-modes.tsv;
-  it cannot count as a value pass or an execution receipt. The independently
-  tested ordinary raw instruction words remain scheduled.
+
+The multi-block variants `nested`, `fan-in` and `indirect-fanout` had no heavy
+region in the two-gear mode until their code moved in front of the entries. It
+used to follow them within 800 bytes, and the heavy tier takes code that close
+behind a forward jump into the region of the jump. The entry was promoted first
+and then ran the flow itself, so the counter of the flow stopped short of the
+threshold. The optimizer supports all three. They need the same heavy receipt as
+every other word now.
 
 All other cases keep the original comparison and exact execution-tier gates.
 Every seed preserves all 18 default inputs; only the additional 32 inputs of
@@ -670,5 +671,6 @@ list deletion gate with synthetic text records, not new guest instructions.
 
 Authentication coverage is limited to positive, legitimately paired local
 calls and the existing result/protocol rejection checks. Actual invalid
-signature behavior is not measured by this follow-up, and the two RETAASPPC
+signature behavior is not measured by this follow-up (`s2-altered-signature` in
+`tests/programs` covers one), and the two RETAASPPC
 setup-unsupported rows remain pending.

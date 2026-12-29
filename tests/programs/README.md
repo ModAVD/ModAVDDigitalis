@@ -77,9 +77,8 @@ BSS-only writable PT_LOAD had filesz 0, offset 0xffe8 past the 0x14a0-byte ELF.
 Native Linux executed it, while all three runner modes rejected it before
 the first syscall. To keep this batch about real syscall results, the probe
 now uses a file-backed initialized guard seed and checks its value via
-canaries. CI logs program headers. The zero-filesz loader behavior remains a
-named pending program test, not an accepted syscall mismatch. Reproduce the
-original ELF from the first PR head with its original compile command.
+canaries. CI logs program headers. `s2-zero-filesz-elf` now tests such a
+program on its own.
 The interpret-only job also runs an isolated negative control with an invalid argument for fstat only; the exit checker must fail that family while preserving the independently recorded statuses of all other groups.
 
 ## First-batch revision
@@ -980,5 +979,75 @@ Not measured:
 - Changing two cache lines and maintaining one: the architecture does not say
   which code runs then.
 - A missing `isb` or `dsb`. Removing one would not have to change a value.
-- `clone3` as such: `syscall/clone3` stays pending, one set of flags is not the
-  whole call.
+- `clone3` is split into named child forms. The ordinary thread-created/parent-TID
+  subitem points at existing value receipts; the other forms remain pending.
+
+## D13 application syscall inventory
+
+Each scheduled ordinary case retains independent ARM-native and guest value
+receipts; plans are not measurements. Output fields are poisoned before
+kernel writes, and the negative copy includes the real D13 comparator;
+an unsuccessful or incomplete receipt cannot establish coverage.
+
+The aggregate reconciles three disjoint sets: measured (including exact
+known-wrong observations), pending/failed, and explicitly excluded. Their
+union must equal the supported syscall parents, declared subitems and
+program features. `not-yet-tested.txt` lists pending entries, and
+`pending-forms.tsv` states the exact forms still outstanding for the retained
+umbrella rows. `out-of-scope.tsv` documents inapplicable entries, not passes.
+The ownership fixture starts at the invocation's effective group. With a
+distinct supplementary group, the fd call changes the ordinary owned
+file to that group and the pathname call restores the original group;
+both read back the actual metadata against the host-selected IDs. If no
+distinct supplementary group exists, the recorded oracle explicitly
+reports a same-group return/readback check, not a measured group change.
+
+The checker rejects overlapping or omitted inventory entries instead of
+crediting a parent merely for its first child.
+
+## S2: remaining ordinary forms
+
+The cases are in `s2_cases.h`. They use the same native control as D13: the ARM
+job runs each of them once more with a wrong input, and the normal comparison
+has to refuse that receipt.
+
+- `s2-openat2-flags`: `O_DIRECTORY` on a file, `O_NOFOLLOW` on a symbolic link,
+  and a directory and a file below it that do open. These two flags have other
+  values on AArch64 than on x86-64.
+- `s2-prctl-null-filter`: `PR_SET_SECCOMP` with `SECCOMP_MODE_FILTER` and no
+  filter is `EFAULT`. It installs nothing. The case has one record, so a process
+  that dies in the call is registered by its exact exit.
+- `s2-self-exe-open`, `s2-self-exe-stat`: `/proc/self/exe` and the same link
+  under the own number, with and without following it. The opened file is
+  recognized by the machine and the entry point in its ELF header, the other one
+  by the inode and size that the host sees for the probe.
+- `s2-self-maps-flags`: `/proc/self/maps` through an own link, and `O_NOFOLLOW`
+  on that link and on the file itself.
+- `s2-main-exits`: the main thread exits first. Another thread waits until proc
+  shows it as a zombie, goes on, and ends the process with a status of its own.
+  It also checks that the registered thread word was cleared and that the first
+  stack of the process is still there.
+- `s2-main-exits-last-thread`: the same, but the other thread only ends itself.
+  On Linux 6 the status of the process is then the one of the last thread. The
+  translator runs it without its own optimizer thread, which would otherwise be
+  the last one whenever it had been started within the second before.
+- `s2-worker-exit-group`: `exit_group` from a thread, once the main thread is
+  asleep in a futex and a third one is running.
+- `s2-thread-churn`: 2,000 threads, four at a time, with all counts and results.
+- `s2-zero-filesz-elf`: a second small program, `s2_zero_filesz.c`, whose
+  writable `PT_LOAD` has no bytes in the file. The build puts the unused file
+  offset of that segment behind the end of the file, where `ld` had put it in the
+  first run, so that the case does not depend on the version of `ld`.
+- `s2-elf-file-map`, `s2-elf-container-map`: the file page at the end of a
+  writable segment, in an ELF and in an ELF inside another file. Linux maps the
+  page as it is in the file. The zeros behind the segment come from the loader.
+- `s2-handler-jump-out`: one signal handler is left 3,000 times with a jump of
+  the probe's own. The number of the round is in a file and in the log of the
+  run. If the process stops or a signal ends it, each missing record is reported
+  as `stalled:60s@` or `crashed:<signal>@` and the last completed record, which
+  comes every 500 rounds. The stack limit is 16 MiB in every run.
+- `s2-altered-signature`: a pointer is signed and authenticated, then one bit of
+  the signature is changed. Physical ARM has to refuse that one, with `SIGILL`
+  or with another pointer. The guest declares no pointer signatures, so its
+  result is only written down: `pac/altered-signature-refused` is in
+  `out-of-scope.tsv` and does not count as measured.
