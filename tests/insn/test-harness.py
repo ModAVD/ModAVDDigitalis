@@ -44,6 +44,27 @@ assert tier_fixture("interpret-only",True,True,interp_only)==("I",None)
 assert tier_fixture("lite-translate-or-interpret",True,True,lite_only)==("L",None)
 assert tier_fixture("two-gear",True,True,{**heavy_only,"lite":True})[0]=="?"
 assert tier_fixture("two-gear",True,True,{**heavy_only,"interpreted":2})[0]=="?"
+# A9: a published tier that handed the exact operation back to the
+# interpreter is actionable evidence but never direct translated coverage.
+a9word=next(iter(oracle.a9_memory.INDEX))
+for mode,witness,direct in (("interpret-only",interp_only,"I"),
+                             ("lite-translate-or-interpret",lite_only,"L"),
+                             ("two-gear",heavy_only,"H")):
+    assert check.memory_index_path(mode,True,True,True,witness,a9word)==(direct,None)
+for mode,witness in (("two-gear",dict(heavy_only,interpreted=1)),
+                      ("lite-translate-or-interpret",dict(lite_only,interpreted=1)),
+                      ("two-gear",interp_only),("two-gear",lite_only)):
+    assert check.memory_index_path(mode,True,True,True,witness,a9word)[1]
+rcpc_word=next(iter(oracle.a9_memory.OFFSET))
+for presence,bits,answer in ((1,0,"unknown"),(3,0,"not advertised"),(3,1<<46,"advertised")):
+    receipt={"presence":presence,"hwcap":[2,bits,0,0]}
+    assert oracle.a9_memory.capability(rcpc_word,receipt)==("asimd+lrcpc3",answer)
+a9_entries=[(a9word,a9word,False)]
+for heavy in (set(),{a9word}):
+    asm=oracle.source(a9_entries,heavy,memory_layout=True)
+    region=asm.split("hot_0:\n",1)[1].split("entry_0:",1)[0]
+    assert region.count(".inst 0xaa1f03ff")==2 and region.count(".inst 0x"+a9word)==1
+    assert "b hot_0" in asm
 class MissingLatestTier:
     def require(self,*a,**kw):
         raise check.ProbeError("latest region is lite")

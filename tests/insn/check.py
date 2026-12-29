@@ -131,7 +131,7 @@ def memory_reference_kind(source,target,native,qemu):
     return None
 
 
-def memory_index_path(mode,defined,lite,heavy,receipt):
+def memory_index_path(mode,defined,lite,heavy,receipt,word=None):
     # A single target instruction in each formal mem-index dispatch. Region
     # entry and exact-PC interpreter observations are distinct from perf-map
     # installation. Reject ambiguity rather than infer a tier from the map.
@@ -149,6 +149,8 @@ def memory_index_path(mode,defined,lite,heavy,receipt):
         valid=path in ("L","l")
     else:
         valid=False
+    if word in oracle.a9_memory.INDEX and not oracle.a9_memory.direct_path(mode,path):
+        return path, "exact target did not execute directly in the requested tier"
     return path, None if valid else "executed path does not satisfy requested tier"
 
 
@@ -171,7 +173,7 @@ class MemoryIndexWitness(fp_observer.Mailbox):
             finally:
                 struct.pack_into("<Q",self.mem,16,fp_observer.DISARM)
             witness={"lite":la==lb,"heavy":ha==hb,"interpreted":interp}
-            path,error=memory_index_path(mode,defined,lite,heavy,witness)
+            path,error=memory_index_path(mode,defined,lite,heavy,witness,entry["word"])
             records.append({**witness,"path":path,"error":error})
         return bytes(result),records
 
@@ -792,6 +794,11 @@ def main():
                     value=worker.ask(entry["index"],[blobs[0]])
                     row["source"]=source
                     row["actual_result"]=value.hex()
+                    if word in oracle.a9_memory.OFFSET:
+                        # Keep current bytes and exact input, not a mnemonic-wide
+                        # expected-failure marker imported from the previous build.
+                        row["a9_input_sha256"]=hashlib.sha256(blobs[0]).hexdigest()
+                        row["a9_return_sha256"]=hashlib.sha256(value).hexdigest()
                     raise ProbeError("native and QEMU received SIGILL; Digitalis returned a value")
                 flow=entry["chain"].get("flow") if isinstance(entry.get("chain"),dict) else None
                 warm_blob=blobs[0]
@@ -836,6 +843,13 @@ def main():
                 stage="formal"
                 if index_witness:
                     raw,row["memory_index_witness"]=observer.measure_memory(worker,entry,blobs,a.mode,heavy,lite,defined)
+                    if word in oracle.a9_memory.INDEX:
+                        row["a9_warm_count"]=oracle.WARM_COUNT+1024 if a.mode=="two-gear" and heavy and defined else 0
+                        row["a9_tier_support"]={"defined":defined,"lite":lite,"heavy":heavy}
+                        if profile:
+                            row["a9_regions"]=[{"tier":tier,"published":installed,"guest_bytes":stop-entry["hot_pc"],
+                                                "covers_target":entry["pc"]+4<=stop}
+                                               for tier,_,stop,installed in worker.regions(entry["hot_pc"])]
                     for i,w in enumerate(row["memory_index_witness"]):
                         if w["error"]:
                             row.setdefault("tier_evidence_errors",[]).append(f"formal input {i}: {w['path']} {w['error']}")

@@ -118,6 +118,8 @@ def main():
     advertised_missing=[]
     pending_signal_abi=[]
     sigill_rows=[]
+    a9_caps={}
+    a9_receipts=[]
     branch_pending_modes=[]
     branch_edges=[]
     for category in descriptors.CATEGORIES:
@@ -173,6 +175,15 @@ def main():
             mode_totals[category,mode]=(sum(row["status"]!="not-measured" for row in got.values()),report["elapsed"])
             for key,entry in got.items():
                 by_key.setdefault(key,{})[mode]=entry
+                if memory and key == entry["word"] and key in oracle.a9_memory.ROSTER:
+                    feature,advertised = oracle.a9_memory.capability(key,caps)
+                    a9_caps.setdefault((feature,advertised,mode),set()).add(key)
+                    path_counts={}
+                    for witness in entry.get("memory_index_witness",[]):
+                        p=witness["path"]
+                        path_counts[p]=path_counts.get(p,0)+1
+                    paths=", ".join(f"{p}:{n}" for p,n in sorted(path_counts.items()))
+                    a9_receipts.append((key, mode, advertised, paths or "none", entry["status"]))
                 if fp_registry and (receipt:=entry.get("fp_registry_reference")):
                     n=references.get("native",{}).get(key,{})
                     q=references.get("qemu",{}).get(key,{})
@@ -237,7 +248,7 @@ def main():
                         if len(witnesses)!=entry["case_count"]:
                             errors.append(f"{key}/{mode}: numeric comparison without complete memory-index witness")
                         for i,w in enumerate(witnesses):
-                            path,error=check.memory_index_path(mode,defined,lite,heavy,w)
+                            path,error=check.memory_index_path(mode,defined,lite,heavy,w,entry["word"])
                             if path!=w.get("path") or error!=w.get("error"):
                                 errors.append(f"{key}/{mode}/{i}: inconsistent memory-index witness")
                             if error and entry["status"]!="failed":
@@ -683,6 +694,14 @@ def main():
         for mode,entry in modes.items():
             lines.append(f"| {key} | {entry['asm']} | {mode} | {entry['expected_tier']} | "
                          f"{entry.get('source','-')} | {entry['status']} |")
+    lines+=["","## A9: guest capability is not execution evidence",
+            "Counts below are per distinct exact encoding and mode; rows without a receipt are not passes.",
+            "", "| Requirement | Guest auxv | Mode | Encodings |","|---|---|---|---:|"]
+    for (feature,claim,mode),words in sorted(a9_caps.items()):
+        lines.append(f"| {feature} | {claim} | {mode} | {len(words)} |")
+    lines+=["","| Encoding | Mode | Guest auxv | Direct/fallback path counts | Result |","|---|---|---|---|---|"]
+    for rec in sorted(a9_receipts):
+        lines.append("| "+" | ".join(rec)+" |")
     Path("coverage.md").write_text("\n".join(lines)+"\n")
     Path("branch-condition-edges.tsv").write_text("key\tmode\tproducer\tcondition\tobserved\tmissing\treason\n"+"".join(
         f"{key}\t{mode}\t{edge['producer']}\t{edge['condition']}\t{edge['observed']}\t{edge['missing']}\t{edge['reason']}\n"
