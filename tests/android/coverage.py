@@ -447,6 +447,7 @@ def measured_counts(done):
                            ("dynamic-procedure", dynamic_selected()),
                            ("ordinary-callback", ordinary_callbacks()),
                            ("aggregate-return", {AGGREGATE}),
+                           ("variable-contents", {key for key in done if key.startswith("var:")}),
                            ("from-other-cases", derived.keys() - {"app:ndk-tests-apk", "program:ndk-program-tests-dynamic"}),
                            ("jni-abi", set(c9_jni_cases())),
                            ("ordinary-scalar-procedure", set().union(*(set(c9_proc_cases(g)) for g in c9_proc_groups)))):

@@ -740,7 +740,7 @@ class CoveragePolicy(unittest.TestCase):
                 "mock:builder:shared_a", "mock:direct-return32:libvulkan:vkMapMemory"}
         counts = measured_counts(done)
         self.assertEqual(counts, {"resolver-only": 1, "mock-abi": 1, "direct-adaptor": 1, "direct-return32": 1, "custom-activity": 1, "builder-route": 1, "upstream": 2,
-                                  "app-scenarios": 2, "boot-program": 2, "other": 1})
+                                  "app-scenarios": 2, "boot-program": 2, "variable-contents": 1, "other": 0})
         self.assertEqual(sum(counts.values()), len(done))
 
     def test_device_scenario_cannot_disappear(self):
@@ -1236,6 +1236,9 @@ class CoveragePolicy(unittest.TestCase):
                   for key in names((here / name).read_text(), name) if key.startswith("var:")}
         self.assertEqual(listed, set(resolve.variables()))
         self.assertFalse(resolve.selected() & resolve.candidates())
+        # A checked name of these libraries is looked up in the run that must succeed.
+        checked = names((here / "checked.txt").read_text(), "checked")
+        self.assertEqual(resolve.selected(), {key for key in checked if resolve.KEY.fullmatch(key)})
 
     def test_candidate_lookups_are_kept_apart_from_required_ones(self):
         from unittest import mock
@@ -1504,7 +1507,7 @@ class CoveragePolicy(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/dynamic-manifest.json results/dynamic", workflow)
         self.assertIn("mock:builder custom-activity proc remaining-callback aggregate-return "
-                      "from-other-cases from-host-test whole-suite; do", workflow)
+                      "from-other-cases from-host-test whole-suite var; do", workflow)
         # Both follow-up generators modify the same test-only module; after
         # integration neither may hide the other's source or selected keys.
         from remaining_forwarding import selected as remaining_selected, add_test_sources as add_remaining
@@ -2417,7 +2420,7 @@ class CoveragePolicy(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/remaining-manifest.json results/remaining", workflow)
         self.assertIn("custom-activity proc remaining-callback aggregate-return "
-                      "from-other-cases from-host-test whole-suite; do", workflow)
+                      "from-other-cases from-host-test whole-suite var; do", workflow)
 
     def test_custom_receipts_exact_vector_count_and_separate_methods(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
