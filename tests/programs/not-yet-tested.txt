@@ -201,6 +201,7 @@ syscall/openat/libcxx-system-path-no-redirect
 syscall/openat/libcxx-unreadable-no-redirect
 syscall/openat/linker64-canonical-redirect
 syscall/openat/linker64-nonmatching-path
+syscall/openat/main-executable-realpath-O_NOCTTY
 syscall/openat/main-executable-realpath-direct-runner-path
 syscall/openat/main-executable-realpath-nofollow
 syscall/openat/main-executable-realpath-pid-exe
@@ -226,6 +227,8 @@ syscall/openat/proc-self-maps-split-ranges
 syscall/openat/proc-self-maps-symlink-alias
 syscall/openat/proc-self-maps-unparsable-line
 syscall/openat/unknown-guest-flag-passthrough
+syscall/openat2/directory-and-path-type-flags
+syscall/openat2/final-component-resolution-options
 syscall/openat2/ordinary-owned-directory-fd-relative-file
 syscall/personality/owned-child-mode-inheritance
 syscall/pidfd_getfd
@@ -236,6 +239,7 @@ syscall/pipe2/O_DIRECT-F_GETFL
 syscall/pipe2/O_DIRECT-packet-boundaries
 syscall/pipe2/O_NOTIFICATION_PIPE
 syscall/ppoll/other-forms-and-errors
+syscall/prctl/PR_SET_SECCOMP-null-filter-EFAULT
 syscall/prctl/get-timerslack
 syscall/pread64/other-forms-and-errors
 syscall/preadv/other-forms-and-errors

@@ -9,7 +9,7 @@ source = Path(__file__).resolve().parent
 checker = Path("checker-known-negative")
 actual = Path("actual-known-negative")
 checker.mkdir()
-for name in ("check.py", "features.txt", "syscall-subitems.json", "known-failures.txt"):
+for name in ("check.py", "features.txt", "syscall-subitems.json", "known-failures.txt", "d13_negative.py"):
     shutil.copyfile(source / name, checker / name)
 shutil.copytree("actual", actual)
 with (checker / "known-failures.txt").open("a") as known:

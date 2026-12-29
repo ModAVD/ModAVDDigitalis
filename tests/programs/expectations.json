@@ -220,6 +220,7 @@
   "heavy_groups": ["lseek","fstat","fcntl","close"],
   "ordered_sb_additional_rounds": {"litmus-sb-dmb-warmed":16384,"litmus-sb-ldar-stlr-warmed":16384},
   "records": [
+    {"group":"d13-timer-status","syscall":"getrandom","case":802,"thread":0,"round":0,"label":"d13-timer-status/getrandom/802/t0/r0","description":"normal-byte-count-and-boundaries","expected":1,"covers":["syscall/getrandom/normal-byte-count-and-boundaries"],"nr":278},
     {"group":"d13-local-sockets","syscall":"epoll_pwait","case":850,"thread":0,"round":0,"label":"d13-local-sockets/epoll_pwait/850/t0/r0","description":"EPOLLPRI","expected":1,"covers":["syscall/epoll_pwait/EPOLLPRI"],"nr":22},
     {"group":"d13-local-sockets","syscall":"epoll_pwait","case":851,"thread":0,"round":0,"label":"d13-local-sockets/epoll_pwait/851/t0/r0","description":"EPOLLPRI","expected":2,"covers":["syscall/epoll_pwait/EPOLLPRI"],"nr":22},
     {"group":"d13-local-sockets","syscall":"epoll_pwait","case":852,"thread":0,"round":0,"label":"d13-local-sockets/epoll_pwait/852/t0/r0","description":"EPOLLPRI","expected":1288,"covers":["syscall/epoll_pwait/EPOLLPRI"],"nr":22},

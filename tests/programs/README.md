@@ -980,5 +980,23 @@ Not measured:
 - Changing two cache lines and maintaining one: the architecture does not say
   which code runs then.
 - A missing `isb` or `dsb`. Removing one would not have to change a value.
-- `clone3` as such: `syscall/clone3` stays pending, one set of flags is not the
-  whole call.
+- `clone3` is split into named child forms. The ordinary thread-created/parent-TID
+  subitem points at existing value receipts; the other forms remain pending.
+
+## D13 application syscall inventory
+
+Each scheduled ordinary case retains independent ARM-native and guest value
+receipts; plans are not measurements. Output fields are poisoned before
+kernel writes, and the negative copy includes the real D13 comparator;
+an unsuccessful or incomplete receipt cannot establish coverage.
+
+The aggregate reconciles three disjoint sets: measured (including exact
+known-wrong observations), pending/failed, and explicitly excluded. Their
+union must equal the supported syscall parents, declared subitems and
+program features. `not-yet-tested.txt` lists pending entries, and
+`pending-forms.tsv` states the exact forms still outstanding for the retained
+umbrella rows. `out-of-scope.tsv` documents inapplicable entries, not passes.
+Specialized filter, path-protection, and executable-path flag variants
+remain individually pending; the ordinary `openat2` content read does not
+claim coverage of those forms. The checker rejects overlapping or omitted
+inventory entries instead of crediting a parent merely for its first child.

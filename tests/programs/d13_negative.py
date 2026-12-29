@@ -7,7 +7,8 @@ from pathlib import Path
 # (actual syscall number, row, thread, round, exact output of the bad stimulus)
 CONTROLS = {
     "d13-own-identity": (119, 800, 0, 0, -22),
-    "d13-usage-layout": (165, 800, 0, 0, -22),
+    # Invalid usage selector leaves the poisoned time fields untouched.
+    "d13-usage-layout": (165, 802, 0, 0, 0),
     "d13-clock-signal": (129, 800, 0, 0, -3),
     "d13-local-sockets": (207, 801, 0, 0, 81),
     "d13-file-metadata": (88, 803, 0, 0, 2345),

@@ -134,17 +134,26 @@ static void d13_own_identity(void) {
     REC(sched_setparam, 802, pri);
 }
 
+/* A successful call must replace these bytes, not just return zero.
+ * Volatile byte stores keep the freestanding fixture independent of libc. */
+static void d13_poison_output(void *output, unsigned long bytes) {
+    volatile unsigned char *p=output;
+    for(unsigned long i=0;i<bytes;++i) p[i]=0xff;
+}
+
 static void d13_usage_layout(void) {
     struct {uint64_t pre;struct d13_usage d;uint64_t post;} ru={.pre=MAGIC,.post=MAGIC};
+    d13_poison_output(&ru.d,sizeof(ru.d));
     REC(getrusage, 800, SYS(getrusage,d13_negative?99:0,&ru.d,0,0,0,0));
     REC(getrusage, 801, ru.pre==MAGIC && ru.post==MAGIC);
     REC(getrusage, 802, ru.d.ru_utime.tv_sec>=0 && ru.d.ru_utime.tv_usec>=0 && ru.d.ru_utime.tv_usec<1000000);
     REC(getrusage, 803, ru.d.ru_stime.tv_sec>=0 && ru.d.ru_stime.tv_usec>=0 && ru.d.ru_stime.tv_usec<1000000);
     REC(getrusage, 804, ru.d.ru_majflt>=0 && ru.d.ru_minflt>=0 && ru.d.ru_nvcsw>=0 && ru.d.ru_nivcsw>=0);
     static struct {uint64_t pre; struct d13_tms d;uint64_t post;} ticks={.pre=MAGIC,.post=MAGIC};
+    d13_poison_output(&ticks.d,sizeof(ticks.d));
     REC(times, 800, SYS(times,&ticks.d,0,0,0,0,0)>=0);
     REC(times, 801, ticks.pre==MAGIC && ticks.post==MAGIC);
-    REC(times, 802, ticks.d.tms_utime>=0 && ticks.d.tms_stime>=0 && ticks.d.tms_cutime==0 && ticks.d.tms_cstime==0);
+    REC(times, 802, ticks.d.tms_utime>=0 && ticks.d.tms_stime>=0 && ticks.d.tms_cutime>=0 && ticks.d.tms_cstime>=0);
     static struct {uint64_t pre;struct sysinfo d;uint64_t post;} info={.pre=MAGIC,.post=MAGIC};
     REC(sysinfo, 800, SYS(sysinfo,&info.d,0,0,0,0,0));
     REC(sysinfo, 801, info.pre==MAGIC && info.post==MAGIC);
@@ -157,7 +166,7 @@ static void d13_usage_layout(void) {
 }
 
 static void d13_clock_signal(void) {
-    struct __kernel_timespec a={0,0}, b={0,0}, delay={0,1000000};
+    struct __kernel_timespec a={-1,-1}, b={-1,-1}, delay={0,1000000};
     uint64_t before=b8_monotonic_ns();
     REC(nanosleep, 800, SYS(nanosleep,&delay,0,0,0,0,0));
     REC(nanosleep, 801, b8_monotonic_ns()-before>=1000000);

@@ -39,6 +39,7 @@ static void d13_owned_fds(void) {
 static void d13_timer_status(void) {
     struct {long interval_s,interval_us,value_s,value_us;} it={0,0,0,0}, old={-1,-1,-1,-1};
     REC(setitimer, 800, SYS(setitimer,0,&it,&old,0,0,0));
+    d13_poison_output(&old,sizeof(old));
     REC(getitimer, 800, SYS(getitimer,0,&old,0,0,0,0));
     REC(getitimer, 801, old.interval_s==0 && old.interval_us==0 && old.value_s==0 && old.value_us==0);
     int id=-1234;
@@ -47,6 +48,7 @@ static void d13_timer_status(void) {
     struct {struct __kernel_timespec interval,value;} timer={{-1,-1},{-1,-1}}, disarm={{0,0},{0,0}};
     REC(timer_gettime, 800, SYS(timer_gettime,id,&timer,0,0,0,0));
     REC(timer_gettime, 801, timer.interval.tv_sec==0 && timer.interval.tv_nsec==0 && timer.value.tv_sec==0 && timer.value.tv_nsec==0);
+    d13_poison_output(&timer,sizeof(timer));
     REC(timer_settime, 800, SYS(timer_settime,id,0,&disarm,&timer,0,0));
     REC(timer_settime, 801, timer.interval.tv_sec==0 && timer.interval.tv_nsec==0 && timer.value.tv_sec==0 && timer.value.tv_nsec==0);
     REC(timer_getoverrun, 800, SYS(timer_getoverrun,id,0,0,0,0,0));
@@ -55,6 +57,7 @@ static void d13_timer_status(void) {
     struct {uint64_t left;unsigned char bytes[8];uint64_t right;} rand={.left=MAGIC,.right=MAGIC};
     REC(getrandom, 800, SYS(getrandom,rand.bytes,8,0,0,0,0));
     REC(getrandom, 801, rand.left==MAGIC && rand.right==MAGIC);
+    REC(getrandom, 802, little_value(rand.bytes,sizeof(rand.bytes))!=0);
     char name[16]={0};
     REC(prctl, 800, SYS(prctl,15,d13_negative?"D13-other":"d13-check",0,0,0,0));
     REC(prctl, 801, SYS(prctl,16,name,0,0,0,0));
@@ -255,22 +258,22 @@ static void d13_private_data_pages(void) {
     unsigned long page=b4_pagesize();
     long a=SYS(mmap,0,page*2,3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if(a<0)finish(222);
-    ((unsigned char *)a)[0]=d13_negative?0x63:0x64;
+    ((volatile unsigned char *)a)[0]=d13_negative?0x63:0x64;
     REC(mlock, 800, SYS(mlock,a,page,0,0,0,0));
     REC(munlock, 800, SYS(munlock,a,page,0,0,0,0));
-    REC(munlock, 801, ((unsigned char *)a)[0]);
+    REC(munlock, 801, ((volatile unsigned char *)a)[0]);
     REC(mprotect, 800, SYS(mprotect,a,page-1,1,0,0,0));
-    REC(mprotect, 801, ((unsigned char *)a)[0]);
+    REC(mprotect, 801, ((volatile unsigned char *)a)[0]);
     REC(mprotect, 802, SYS(mprotect,a,page*2,3,0,0,0));
-    ((unsigned char *)a)[0]=0x13;((unsigned char *)a)[page]=0x71;
-    REC(mprotect, 803, ((unsigned char *)a)[0]+((unsigned char *)a)[page]);
+    ((volatile unsigned char *)a)[0]=0x13;((volatile unsigned char *)a)[page]=0x71;
+    REC(mprotect, 803, ((volatile unsigned char *)a)[0]+((volatile unsigned char *)a)[page]);
     REC(mremap, 800, SYS(mremap,a,2*page,2*page,1,0,0)==a);
     long unmapped=SYS(munmap,a,2*page,0,0,0,0);if(unmapped)finish(223);
     long hint=SYS(mmap,a,page,3,MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
     REC(mmap, 800, hint>=0 && !(hint&(page-1)));
     if(hint<0)finish(224);
-    ((unsigned char *)hint)[0]=81;
-    REC(mmap, 801, ((unsigned char *)hint)[0]);
+    ((volatile unsigned char *)hint)[0]=81;
+    REC(mmap, 801, ((volatile unsigned char *)hint)[0]);
     if(SYS(munmap,hint,page,0,0,0,0))finish(225);
     long base=SYS(brk,0,0,0,0,0,0);
     REC(brk, 800, base>0);
