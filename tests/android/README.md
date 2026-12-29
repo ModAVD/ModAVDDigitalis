@@ -1,10 +1,10 @@
-# Android CI checks / 安卓 CI 测试
+# Android CI checks / Õ«ëÕìô CI µÁïÞ»ò
 
 The first batch boots a **fresh API 37 x86_64 AVD** with KVM and runs a freestanding AArch64 ELF through the **program runner and bridge from the same workflow's pinned component**. It compares all five results against an independent host calculation; a deliberately flipped expected bit must be rejected. The guest waits while the check reads the live executable and library mappings. It does not change the default Android native bridge, execute a system-wide APK, or start a game.
 
-第一批只证实开机和显式运行器的实测值。组件压缩包不变，先逐文件核对固定摘要；模拟器内再核运行器和桥的摘要、CPU 属性以及实际进程映射。它不等于验证了应用安装、系统默认桥或游戏。
+þ¼¼õ©Çµë╣ÕÅ¬Þ»üÕ«×Õ╝Çµ£║ÕÆîµÿ¥Õ╝ÅÞ┐ÉÞíîÕÖ¿þÜäÕ«×µÁïÕÇ╝ÒÇéþ╗äõ╗ÂÕÄïþ╝®Õîàõ©ìÕÅÿ´╝îÕàêÚÇÉµûçõ╗Âµá©Õ»╣Õø║Õ«ÜµæÿÞªü´╝øµ¿íµïƒÕÖ¿ÕåàÕåìµá©Þ┐ÉÞíîÕÖ¿ÕÆîµíÑþÜäµæÿÞªüÒÇüCPU Õ▒×µÇºõ╗ÑÕÅèÕ«×ÚÖàÞ┐øþ¿ïµÿáÕ░äÒÇéÕ«âõ©ìþ¡ëõ║ÄÚ¬îÞ»üõ║åÕ║öþö¿Õ«ëÞúàÒÇüþ│╗þ╗ƒÚ╗ÿÞ«ñµíÑµêûµ©©µêÅÒÇé
 
-## Running / 怎么跑
+## Running / µÇÄõ╣êÞÀæ
 
 PRs touching these checks use the existing Checks workflow, as do the weekly run and manual dispatch. The Android job downloads the previously verified component; it never rebuilds it. On a separate disposable Linux x86_64 host with Google Android SDK, KVM, Clang and lld, use the same SDK installation, emulator and artifact paths as CI. **Use a fresh AVD per shard** and never use a real device or existing personal AVD. The complete CI path can be reproduced with the following environment (adjust the SDK and the verified component ZIP path):
 
@@ -26,7 +26,7 @@ ANDROID_IMAGE_MODE=fixed ANDROID_SHARD=app ANDROID_SERIAL=emulator-5560 bash tes
 
 The driver sets `ANDROID_TEST_GPU_MODE=software`, uses `-gpu software -memory 4096 -feature GLDirectMem,HasSharedSlotsHostMemoryAllocator -verbose`, and writes the actual emulator log to the receipt directory. For manual direct invocation, keep those same flags, set `ANDROID_TEST_GPU_MODE=software`, capture installed/catalog SDK listings, export `ANDROID_TEST_SDK_JSON` using sdk_receipt.py, and keep the raw emulator log next to the receipt. The boot shard runs `run.py --component ... --probe ... --seed ... --report ...` after compiling probe.S with Clang's aarch64-linux-android target and verifying its static ELF; the app shard runs `app_check.py --component ... --apk ... --report ...` on a fresh documented writable SDK AVD. Prefer ci.sh to avoid missing any required evidence.
 
-中文：只在另一台一次性 Linux 测试机或 GitHub runner 上复跑。每个分片使用独立临时目录及新 AVD，使用同一份通过 SHA256SUMS 校验的组件 ZIP；app 分片先运行 app/build.sh 生成 ARM64 APK。ci.sh 自动设 GPU 变量、两个 feature、verbose 日志，记录 SDK 版本和健康回执，分别以 ANDROID_SHARD=boot/app 运行。不要对个人设备或已有实例使用 app 分片的可写系统流程。
+õ©¡µûç´╝ÜÕÅ¬Õ£¿ÕÅªõ©ÇÕÅ░õ©Çµ¼íµÇº Linux µÁïÞ»òµ£║µêû GitHub runner õ©èÕñìÞÀæÒÇéµ»Åõ©¬Õêåþëçõ¢┐þö¿þï¼þ½ïõ©┤µùÂþø«Õ¢òÕÅèµû░ AVD´╝îõ¢┐þö¿ÕÉîõ©Çõ╗¢ÚÇÜÞ┐ç SHA256SUMS µáíÚ¬îþÜäþ╗äõ╗Â ZIP´╝øapp ÕêåþëçÕàêÞ┐ÉÞíî app/build.sh þöƒµêÉ ARM64 APKÒÇéci.sh Þç¬Õè¿Þ«¥ GPU ÕÅÿÚçÅÒÇüõ©ñõ©¬ featureÒÇüverbose µùÑÕ┐ù´╝îÞ«░Õ¢ò SDK þëêµ£¼ÕÆîÕüÑÕ║ÀÕø×µëº´╝îÕêåÕê½õ╗Ñ ANDROID_SHARD=boot/app Þ┐ÉÞíîÒÇéõ©ìÞªüÕ»╣õ©¬õ║║Þ«¥ÕñçµêûÕÀ▓µ£ëÕ«×õ¥ïõ¢┐þö¿ app ÕêåþëçþÜäÕÅ»ÕåÖþ│╗þ╗ƒµÁüþ¿ïÒÇé
 Use a new AVD per run. The script refuses to reuse its guest directory. PR CI uses system-images;android-37.0;google_apis;x86_64. The weekly run also tests the newest API 37 Google APIs x86_64 package in a separate matrix job; that job never runs on PRs. CI records the SDK image ID, installed image and emulator revisions, seed, ABI, hashes, expected and actual output, and a negative control. A missing image, KVM, result or mapping is an error, not a pass. There is no automatic test retry. The bounded SDK adb root and adb unroot reconnect helper makes at most five attempts on a restart-related transport drop or the previous adbd still answering with the old UID. Each call retains every actual outcome; refusal, unrelated errors and exhausted attempts still fail. Root and unroot must verify UID 0 and 2000 respectively.
 
 ## Coverage accounting
@@ -44,21 +44,21 @@ If a previously verified key is actually unstable or the old fixture was discove
 
 Summary counts split resolution-only, fake-host ABI, upstream suite/cases, app scenarios, boot/explicit program, and any other actual named checks. These are disjoint measured-key counts (an aggregate upstream key may encompass several separate case receipts); resolution proves symbol identity only, not a call. A returned key is pending, not a pass.
 
-覆盖分母取实际编译的已打补丁源码：补充表注册、ANGLE 动态入口、OpenSL ES/OpenMAX AL 接口方法及 JNIEnv 全表分别计入；数据变量另列 `var:`，将来要核指针值。libc/libm 中未由 guest stub 的 INIT 登记的补充项逐名输出在 `android-unregistered-extras.tsv`，不会被误当作已核对。待测名单允许新增源码证明的漏项，但 `checked.txt` 中上一版已核对的项目必须继续通过，除非按下文追加真实退回记录或源头确实退休；`device-scenarios.txt` 不许无记录删行。CI 对名单外缺项、名存实测、删除场景、无记录的已核项回退均判失败。合法新增或退回不是通过。
+ÞªåþøûÕêåµ»ìÕÅûÕ«×ÚÖàþ╝ûÞ»æþÜäÕÀ▓µëôÞíÑõ©üµ║Éþáü´╝ÜÞíÑÕààÞí¿µ│¿ÕåîÒÇüANGLE Õè¿µÇüÕàÑÕÅúÒÇüOpenSL ES/OpenMAX AL µÄÑÕÅúµû╣µ│òÕÅè JNIEnv Õà¿Þí¿ÕêåÕê½Þ«íÕàÑ´╝øµò░µì«ÕÅÿÚçÅÕÅªÕêù `var:`´╝îÕ░åµØÑÞªüµá©µîçÚÆêÕÇ╝ÒÇélibc/libm õ©¡µ£¬þö▒ guest stub þÜä INIT þÖ╗Þ«░þÜäÞíÑÕààÚí╣ÚÇÉÕÉìÞ¥ôÕç║Õ£¿ `android-unregistered-extras.tsv`´╝îõ©ìõ╝ÜÞó½Þ»»Õ¢ôõ¢£ÕÀ▓µá©Õ»╣ÒÇéÕ¥àµÁïÕÉìÕìòÕàüÞ«©µû░Õó×µ║ÉþáüÞ»üµÿÄþÜäµ╝ÅÚí╣´╝îõ¢å `checked.txt` õ©¡õ©èõ©ÇþëêÕÀ▓µá©Õ»╣þÜäÚí╣þø«Õ┐àÚí╗þ╗ºþ╗¡ÚÇÜÞ┐ç´╝îÚÖñÚØ×µîëõ©ïµûçÞ┐¢Õèáþ£ƒÕ«×ÚÇÇÕø×Þ«░Õ¢òµêûµ║ÉÕñ┤þí«Õ«×ÚÇÇõ╝æ´╝ø`device-scenarios.txt` õ©ìÞ«©µùáÞ«░Õ¢òÕêáÞíîÒÇéCI Õ»╣ÕÉìÕìòÕñûþ╝║Úí╣ÒÇüÕÉìÕ¡ÿÕ«×µÁïÒÇüÕêáÚÖñÕ£║µÖ»ÒÇüµùáÞ«░Õ¢òþÜäÕÀ▓µá©Úí╣Õø×ÚÇÇÕØçÕêñÕñ▒Þ┤ÑÒÇéÕÉêµ│òµû░Õó×µêûÚÇÇÕø×õ©ìµÿ»ÚÇÜÞ┐çÒÇé
 
 In batch 2 the MAXAL inventory also includes Digitalis's extra GetInterface wrapping (XADynamicInterfaceManagement, XASeek and XAPrefetchStatus); all named SLES callback overrides must match a registered interface method. `javavm:` is generated from WrapJavaVM's five registrations. JVMTI is not part of this Android app/NDK/JNI boundary; the optional agent/debugger interface is outside this denominator, not implicitly passed.
 
 An item genuinely removed from pinned sources (or an intentionally retired device scenario) must have an append-only event in `retired.tsv` (key, TAB, retired or restored, TAB, nonempty reason; legacy two-column rows mean retired). A new retirement must correspond exactly to a disappearance from the previous denominator. When an active retirement returns, append a restored event with a reason; the restored key must again be in the actual denominator and either measured or pending. Historical events cannot be changed or deleted; no event may make a still-exported item optional. This applies to both pending and checked items. On a PR the baseline is the first parent of the actual checked-out GitHub merge commit (not the event's potentially stale base SHA).
 
-实际安装版本以 package.xml 的 localPackage revision 为准，与 sdkmanager --list_installed 交叉校验；远端目录宣告及 source.properties 另记，差异不冒充实际已装版本。
+Õ«×ÚÖàÕ«ëÞúàþëêµ£¼õ╗Ñ package.xml þÜä localPackage revision õ©║Õçå´╝îõ©Ä sdkmanager --list_installed õ║ñÕÅëµáíÚ¬î´╝øÞ┐£þ½»þø«Õ¢òÕ«úÕæèÕÅè source.properties ÕÅªÞ«░´╝îÕÀ«Õ╝éõ©ìÕåÆÕààÕ«×ÚÖàÕÀ▓Þúàþëêµ£¼ÒÇé
 
 ## Android app shard (batch 2)
 
 The fixed and scheduled-latest images now use two independent KVM jobs, each downloading the same component artifact: `boot` retains the freestanding explicit-runner test; `app` uses only a newly created SDK debug AVD's documented writable-system / adb root / adb remount path. It checks the stock identity first, copies exactly the verified component paths (plus the narrow stock binfmt-runner compatibility path used by the Manager), installs the corresponding Android file contexts, changes the unique native bridge build property and reboots. It does not change SELinux policy, invoke a separate verity command, or touch a physical device. The ordinary SDK remount on this disposable userdebug image itself reports verity disabled and overlayfs enabled; that real receipt is retained. A normal remount failure is reported rather than worked around. Both shards use the supported SDK software renderer, 4 GiB RAM and the experimentally verified `-feature GLDirectMem,HasSharedSlotsHostMemoryAllocator -verbose` configuration. The native API 37 mapper *requires* the DMA extension: its fatal-if assertion condition is true when the DMA flag is missing. In the stock-AVD fork-only diagnostic matrix (SDK emulator 37.3.10, API 37.0 Google APIs x86_64 revision 8), both renderer controls disabled both gfxstream features automatically, did not report the extension and reproduced the native SurfaceFlinger assertion. With both features explicitly enabled, each rendering mode kept all three platform PIDs stable, had empty crash buffers and reported the DMA, direct-memory and shared-slot extension tokens in the guest GLES list. This was an SDK environment result independent of Digitalis; the temporary diagnostic workflow is not part of this PR. CI requires the raw final `gfxstreamFeature` values (both 1) and the enabled override lines from the actual verbose emulator log, and verifies all three extension tokens in raw `dumpsys SurfaceFlinger` output. For each boot, including the stock boot before installing the bridge and any planned reboot, the receipt records the SurfaceFlinger, system_server and zygote64 PIDs and boot ID at start and end, plus both crash buffers and guest extension dumps. The full process snapshot (PID, PPID, NAME, ARGS), clock/boot ID and raw Zygote log accompany each endpoint. Identify only the unique init-owned primary zygote, require system_server to be its child and SurfaceFlinger to be uniquely init-owned. A second zygote-named process counts as a normal fork only if its PPID is the same primary and that primary logged its exact child PID; unknown candidates, a second primary or a changed main PID fail. This is needed because a just-forked app is still named `zygote64` until it specializes. Before an intentional reboot, the earlier boot's health evidence must pass and is retained; the next boot must have a different boot ID. A crash before the bridge-install reboot cannot disappear into the next boot's results. Missing evidence, changed PID or any platform crash is an environment failure, not a passed ARM value. A target/fixture error with a stable platform is reported separately. The app shard waits for stable platform services and records failures immediately, without retrying a failed case. Verify the default bridge from the actual zygote's namespace hashes, live maps, property and binfmt interpreter hash before doing any APK testing: a stock-translator result is never credited to Digitalis.
 
-`app/build.sh` builds our Apache-2.0 fixture APK from source with the pinned SDK tools and an ARM64-only JNI library (ELF machine and actual APK ABI checked in CI). Signing is a disposable CI identity. Activity launch produces a numeric marker and is checked alongside ABI and live maps. Each JNI scenario is launched separately via instrumentation, so an application crash or wrong result does not skip the following cases. Type tests marshal Java → native → Java → native → Java, verify distinct callback inputs and typed returns, and test object/UTF, void, overflow into stack arguments, dynamic registration, a native-created attached thread and the translation of pending exceptions. The pinned upstream suites and per-function ABI mocks are covered separately below.
+`app/build.sh` builds our Apache-2.0 fixture APK from source with the pinned SDK tools and an ARM64-only JNI library (ELF machine and actual APK ABI checked in CI). Signing is a disposable CI identity. Activity launch produces a numeric marker and is checked alongside ABI and live maps. Each JNI scenario is launched separately via instrumentation, so an application crash or wrong result does not skip the following cases. Type tests marshal Java ÔåÆ native ÔåÆ Java ÔåÆ native ÔåÆ Java, verify distinct callback inputs and typed returns, and test object/UTF, void, overflow into stack arguments, dynamic registration, a native-created attached thread and the translation of pending exceptions. The pinned upstream suites and per-function ABI mocks are covered separately below.
 
-第 2 批通过真实默认桥、ARM64 APK 和 14 个 JNI 场景。app 分片先核原版 AVD 健康，再装同次 CI 组件，用 SDK 官方可写系统和 adb root/remount 流程，不改 SELinux 策略；核 zygote 实际映射、文件摘要、属性和 binfmt。每一次计划重启前封存健康回执，重启后再次核对。所有分片先核宿主实际 GLDirectMem 与 HasSharedSlotsHostMemoryAllocator 均为 1，客体 GLES 扩展齐全；主进程 PID/父子关系、启动 ID、崩溃缓冲都必须成立。第 3 批还核真实客体的 sys.system_server.start_count 在每段起止均为 1，检查系统进程 Java fatal/Watchdog 日志，避免在首个快照前已发生重启却漏判。boolean 同时核 true→false、false→true，栈传参保留宽类型并加窄类型和浮点混排。每项的值和故意改错结果都必须由汇总核对。
+þ¼¼ 2 µë╣ÚÇÜÞ┐çþ£ƒÕ«×Ú╗ÿÞ«ñµíÑÒÇüARM64 APK ÕÆî 14 õ©¬ JNI Õ£║µÖ»ÒÇéapp ÕêåþëçÕàêµá©ÕÄƒþëê AVD ÕüÑÕ║À´╝îÕåìÞúàÕÉîµ¼í CI þ╗äõ╗Â´╝îþö¿ SDK Õ«ÿµû╣ÕÅ»ÕåÖþ│╗þ╗ƒÕÆî adb root/remount µÁüþ¿ï´╝îõ©ìµö╣ SELinux þ¡ûþòÑ´╝øµá© zygote Õ«×ÚÖàµÿáÕ░äÒÇüµûçõ╗ÂµæÿÞªüÒÇüÕ▒×µÇºÕÆî binfmtÒÇéµ»Åõ©Çµ¼íÞ«íÕêÆÚçìÕÉ»ÕëìÕ░üÕ¡ÿÕüÑÕ║ÀÕø×µëº´╝îÚçìÕÉ»ÕÉÄÕåìµ¼íµá©Õ»╣ÒÇéµëÇµ£ëÕêåþëçÕàêµá©Õ«┐õ©╗Õ«×ÚÖà GLDirectMem õ©Ä HasSharedSlotsHostMemoryAllocator ÕØçõ©║ 1´╝îÕ«óõ¢ô GLES µë®Õ▒òÚ¢ÉÕà¿´╝øõ©╗Þ┐øþ¿ï PID/þêÂÕ¡ÉÕà│þ│╗ÒÇüÕÉ»Õè¿ IDÒÇüÕ┤®µ║âþ╝ôÕå▓Úâ¢Õ┐àÚí╗µêÉþ½ïÒÇéþ¼¼ 3 µë╣Þ┐ÿµá©þ£ƒÕ«×Õ«óõ¢ôþÜä sys.system_server.start_count Õ£¿µ»Åµ«ÁÞÁÀµ¡óÕØçõ©║ 1´╝îµúÇµƒÑþ│╗þ╗ƒÞ┐øþ¿ï Java fatal/Watchdog µùÑÕ┐ù´╝îÚü┐ÕàìÕ£¿Úªûõ©¬Õ┐½þàºÕëìÕÀ▓ÕÅæþöƒÚçìÕÉ»Õì┤µ╝ÅÕêñÒÇéboolean ÕÉîµùÂµá© trueÔåÆfalseÒÇüfalseÔåÆtrue´╝îµáêõ╝áÕÅéõ┐ØþòÖÕ«¢þ▒╗Õ×ïÕ╣ÂÕèáþ¬äþ▒╗Õ×ïÕÆîµÁ«þé╣µÀÀµÄÆÒÇéµ»ÅÚí╣þÜäÕÇ╝ÕÆîµòàµäÅµö╣ÚöÖþ╗ôµ×£Úâ¢Õ┐àÚí╗þö▒µ▒çµÇ╗µá©Õ»╣ÒÇé
 Each shard writes an independent receipt with `entry`, `expected`, `actual` and `status`, and the SDK revisions. The summary requires every assigned shard identity, exactly one result per assigned entry and the identical installed SDK identity, then compares the actual typed values independently. It lists missing/failing items even if a job crashed. In CI each measured result is deliberately corrupted and must fail the same value comparator; independent full CLI invocations must also reject the corrupted representatives with exit 1. `checked.txt` describes required measurements, not self-reported passes. Nothing becomes checked if the value or actual bridge evidence is absent.
 
 
@@ -73,17 +73,17 @@ The separate ARM64 dynamic resolver checks **all 2,104 advertised libc/libm/liba
 
 The mock generator reads the actual patched trampoline registration tables and requires the explicit selected inventory to match exactly. It generates per-function C++ fake host targets in the host test library, with two distinct raw AArch64 argument register sets, recorded host arguments and independent raw return-register expectations. A separate hosted job runs each generated case once, and the final Android summary reconstructs each value from raw test output. This batch selects 477 normal scalar/pointer `GetTrampolineFunc` rows (libc 61, libm 2, libandroid 414). It checks the precise registered marshalling template; these are synthetic host targets, not claims about real library side effects or symbol resolution. The expected values follow the signature in the same registration table, so a signature copied wrongly into that table is not caught here. No selected row uses a double or passes an argument on the stack. Custom/explicit thunks, chained overrides, JNIEnv-specific paths, callbacks, structs and varargs remain in the explicit pending list until dedicated fixtures exercise them. No mock source or test artifact enters the shipped component; pinned hashes must still reproduce.
 
-第三批首轮实测：上游 JNI 9/9，APK 9/11，动态 NDK 98/99；两套 GTest 通过 107 条，其中 106 条独立验值；`getauxval_AT_HWCAP2` 在 Digitalis 下一开始就返回，什么也没核，和未完成的整套场景、三条未解决用例一起留在待测名单（见 upstream/deferred.tsv，含失败原因及原 CI 链接）。没有改原判据、放宽系统访问权限或新增功能用例。
+þ¼¼õ©ëµë╣ÚªûÞ¢«Õ«×µÁï´╝Üõ©èµ©© JNI 9/9´╝îAPK 9/11´╝îÕè¿µÇü NDK 98/99´╝øõ©ñÕÑù GTest ÚÇÜÞ┐ç 107 µØí´╝îÕàÂõ©¡ 106 µØíþï¼þ½ïÚ¬îÕÇ╝´╝ø`getauxval_AT_HWCAP2` Õ£¿ Digitalis õ©ïõ©ÇÕ╝ÇÕºïÕ░▒Þ┐öÕø×´╝îõ╗Çõ╣êõ╣ƒµ▓íµá©´╝îÕÆîµ£¬Õ«îµêÉþÜäµò┤ÕÑùÕ£║µÖ»ÒÇüõ©ëµØíµ£¬ÞºúÕå│þö¿õ¥ïõ©ÇÞÁÀþòÖÕ£¿Õ¥àµÁïÕÉìÕìò´╝êÞºü upstream/deferred.tsv´╝îÕÉ½Õñ▒Þ┤ÑÕÄƒÕøáÕÅèÕÄƒ CI Úô¥µÄÑ´╝ëÒÇéµ▓íµ£ëµö╣ÕÄƒÕêñµì«ÒÇüµö¥Õ«¢þ│╗þ╗ƒÞ«┐Úù«µØâÚÖÉµêûµû░Õó×ÕèƒÞâ¢þö¿õ¥ïÒÇé
 
 Every measured key has an individual deliberate wrong-value check using the exact same comparator as the actual summary, including all new resolve/forward keys. The full CLI also must fail with exit 1 for a representative in each category. Missing raw evidence, a failed shard, or an unexplained unknown key remains red.
 
-中文：上游三套件取同次 CI 打过补丁的原始测试源和相同 AOSP gtest，独立 NDK 构建，不改组件。JNI 原断言逐项记录期望/实际；APK 和动态程序逐 GTest 用例核实际 XML、运行名及结果，缺项、跳过、超时照实判失败。库转发先对 libc/libm/libandroid 全部广告符号逐个实测解析（2,104 项），再用真实注册的通用 trampoline 和记录实参/返回值的假宿主逐函数核两个向量（477 项）。期望值按同一张注册表里的签名算，表里签名抄错发现不了；选中的函数没有 double，也没有栈上参数。这里只测标准标量/指针 marshalling；真实库副作用、回调、可变参数、结构体和自定义/链式覆盖仍未计为已测。所有工作在 CI，一项失败不掩盖其它独立项。
+õ©¡µûç´╝Üõ©èµ©©õ©ëÕÑùõ╗ÂÕÅûÕÉîµ¼í CI µëôÞ┐çÞíÑõ©üþÜäÕÄƒÕºïµÁïÞ»òµ║ÉÕÆîþø©ÕÉî AOSP gtest´╝îþï¼þ½ï NDK µ×äÕ╗║´╝îõ©ìµö╣þ╗äõ╗ÂÒÇéJNI ÕÄƒµû¡Þ¿ÇÚÇÉÚí╣Þ«░Õ¢òµ£ƒµ£ø/Õ«×ÚÖà´╝øAPK ÕÆîÕè¿µÇüþ¿ïÕ║ÅÚÇÉ GTest þö¿õ¥ïµá©Õ«×ÚÖà XMLÒÇüÞ┐ÉÞíîÕÉìÕÅèþ╗ôµ×£´╝îþ╝║Úí╣ÒÇüÞÀ│Þ┐çÒÇüÞÂàµùÂþàºÕ«×ÕêñÕñ▒Þ┤ÑÒÇéÕ║ôÞ¢¼ÕÅæÕàêÕ»╣ libc/libm/libandroid Õà¿Úâ¿Õ╣┐Õæèþ¼ªÕÅÀÚÇÉõ©¬Õ«×µÁïÞºúµ×É´╝ê2,104 Úí╣´╝ë´╝îÕåìþö¿þ£ƒÕ«×µ│¿ÕåîþÜäÚÇÜþö¿ trampoline ÕÆîÞ«░Õ¢òÕ«×ÕÅé/Þ┐öÕø×ÕÇ╝þÜäÕüçÕ«┐õ©╗ÚÇÉÕç¢µò░µá©õ©ñõ©¬ÕÉæÚçÅ´╝ê477 Úí╣´╝ëÒÇéµ£ƒµ£øÕÇ╝µîëÕÉîõ©ÇÕ╝áµ│¿ÕåîÞí¿ÚçîþÜäþ¡¥ÕÉìþ«ù´╝îÞí¿Úçîþ¡¥ÕÉìµèäÚöÖÕÅæþÄ░õ©ìõ║å´╝øÚÇëõ©¡þÜäÕç¢µò░µ▓íµ£ë double´╝îõ╣ƒµ▓íµ£ëµáêõ©èÕÅéµò░ÒÇéÞ┐ÖÚçîÕÅ¬µÁïµáçÕçåµáçÚçÅ/µîçÚÆê marshalling´╝øþ£ƒÕ«×Õ║ôÕë»õ¢£þö¿ÒÇüÕø×Þ░âÒÇüÕÅ»ÕÅÿÕÅéµò░ÒÇüþ╗ôµ×äõ¢ôÕÆîÞç¬Õ«Üõ╣ë/Úô¥Õ╝ÅÞªåþøûõ╗ìµ£¬Þ«íõ©║ÕÀ▓µÁïÒÇéµëÇµ£ëÕÀÑõ¢£Õ£¿ CI´╝îõ©ÇÚí╣Õñ▒Þ┤Ñõ©ìµÄ®þøûÕàÂÕ«âþï¼þ½ïÚí╣ÒÇé
 
 ## Mock ABI extension and regression recording (batch 4)
 
-The pinned stock libc, libm and libandroid selected tables contain no normal scalar signatures with double or more than eight integer or floating arguments. Four explicitly synthetic `mock:abi:` scenarios therefore use the real GetTrampolineFunc template with fake host targets: mixed double/float/register input and a double result; >8 integer/pointer arguments; >8 float/double arguments; and both exhausted banks followed by interleaved byte, short, boolean, int, float, double and pointer stack arguments. AAPCS64 slot placement is computed independently (x0–x7 and v0–v7; successive eight-byte stack slots for these scalar types, SP aligned to 16). The inputs include negative and nonzero distinct values, zero/null values, and poisoned unused high bits. Each original argument, host call count and raw return are compared, independently, for both vectors. The four generic cases do not credit any new library function or actual side effect. They are named device-independent scenarios in the source-derived denominator; all measured keys still require raw receipts and negative controls.
+The pinned stock libc, libm and libandroid selected tables contain no normal scalar signatures with double or more than eight integer or floating arguments. Four explicitly synthetic `mock:abi:` scenarios therefore use the real GetTrampolineFunc template with fake host targets: mixed double/float/register input and a double result; >8 integer/pointer arguments; >8 float/double arguments; and both exhausted banks followed by interleaved byte, short, boolean, int, float, double and pointer stack arguments. AAPCS64 slot placement is computed independently (x0ÔÇôx7 and v0ÔÇôv7; successive eight-byte stack slots for these scalar types, SP aligned to 16). The inputs include negative and nonzero distinct values, zero/null values, and poisoned unused high bits. Each original argument, host call count and raw return are compared, independently, for both vectors. The four generic cases do not credit any new library function or actual side effect. They are named device-independent scenarios in the source-derived denominator; all measured keys still require raw receipts and negative controls.
 
-第 4 批：`adb root` 和 `adb unroot` 都只在正常重启导致的短暂断连时有界重试，核对最终 UID 0/2000，保留每次回执。之前已测但确实不稳或发现夹具空过时，把该项从 checked 移回待测并追加 `returned.tsv`（条目、原因、对应 CI 链接）；历史不可删改，新增记录必须与 main 的真实变化一致。此记录不免除仍在执行的测试、不降低健康门或覆盖分母。汇总区分仅符号解析、假宿主 ABI、上游测试、应用场景和开机/程序；另列退回数。新增四个合成 ABI 场景，双精度、整数寄存器耗尽、浮点寄存器耗尽、两者耗尽后混合窄参数走栈，实际记录并核对完整传参和返回值。只验证公开的普通标量 ABI，不声称新增库函数已通过。
+þ¼¼ 4 µë╣´╝Ü`adb root` ÕÆî `adb unroot` Úâ¢ÕÅ¬Õ£¿µ¡úÕ©©ÚçìÕÉ»Õ»╝Þç┤þÜäþƒ¡µÜéµû¡Þ┐×µùÂµ£ëþòîÚçìÞ»ò´╝îµá©Õ»╣µ£Çþ╗ê UID 0/2000´╝îõ┐ØþòÖµ»Åµ¼íÕø×µëºÒÇéõ╣ïÕëìÕÀ▓µÁïõ¢åþí«Õ«×õ©ìþ¿│µêûÕÅæþÄ░Õñ╣ÕàÀþ®║Þ┐çµùÂ´╝îµèèÞ»ÑÚí╣õ╗Ä checked þº╗Õø×Õ¥àµÁïÕ╣ÂÞ┐¢Õèá `returned.tsv`´╝êµØíþø«ÒÇüÕÄƒÕøáÒÇüÕ»╣Õ║ö CI Úô¥µÄÑ´╝ë´╝øÕÄåÕÅ▓õ©ìÕÅ»Õêáµö╣´╝îµû░Õó×Þ«░Õ¢òÕ┐àÚí╗õ©Ä main þÜäþ£ƒÕ«×ÕÅÿÕîûõ©ÇÞç┤ÒÇéµ¡ñÞ«░Õ¢òõ©ìÕàìÚÖñõ╗ìÕ£¿µëºÞíîþÜäµÁïÞ»òÒÇüõ©ìÚÖìõ¢ÄÕüÑÕ║ÀÚù¿µêûÞªåþøûÕêåµ»ìÒÇéµ▒çµÇ╗Õî║Õêåõ╗àþ¼ªÕÅÀÞºúµ×ÉÒÇüÕüçÕ«┐õ©╗ ABIÒÇüõ©èµ©©µÁïÞ»òÒÇüÕ║öþö¿Õ£║µÖ»ÕÆîÕ╝Çµ£║/þ¿ïÕ║Å´╝øÕÅªÕêùÚÇÇÕø×µò░ÒÇéµû░Õó×Õøøõ©¬ÕÉêµêÉ ABI Õ£║µÖ»´╝îÕÅîþ▓¥Õ║ªÒÇüµò┤µò░Õ»äÕ¡ÿÕÖ¿ÞÇùÕ░¢ÒÇüµÁ«þé╣Õ»äÕ¡ÿÕÖ¿ÞÇùÕ░¢ÒÇüõ©ñÞÇàÞÇùÕ░¢ÕÉÄµÀÀÕÉêþ¬äÕÅéµò░ÞÁ░µáê´╝îÕ«×ÚÖàÞ«░Õ¢òÕ╣Âµá©Õ»╣Õ«îµò┤õ╝áÕÅéÕÆîÞ┐öÕø×ÕÇ╝ÒÇéÕÅ¬Ú¬îÞ»üÕà¼Õ╝ÇþÜäµÖ«ÚÇÜµáçÚçÅ ABI´╝îõ©ìÕú░þº░µû░Õó×Õ║ôÕç¢µò░ÕÀ▓ÚÇÜÞ┐çÒÇé
 
 ## Source-backed mock extensions and explicit deferrals (batch 5)
 
@@ -129,13 +129,13 @@ each scalar argument. `custom-activity` counts these separately. They do
 not exercise a real activity lifecycle or service; other handwritten,
 callback and structure cases remain pending.
 
-第 5 批：mock/resolve 暂缓名单必须与 returned.tsv 的真实退回记录逐项一致，
-源目录的分母不缩减；未填理由、仍在选中名单、编造或重复记录均失败。
-原普通 mock 中满足同库同签名的 direct-adaptor 候选是 libc 6、libm 0、
-libandroid 112，共 118 个；按实际绑定和生成适配器分别测两个输入的实参、
-次数、原寄存器及返回 PC，与 C++ 封送计数分开。不是实际库函数的业务验收。
-五条 ANativeActivity 包装用源码原函数和真实 guest 结构，核映射后的 host
-指针与各个参数；callback 等尚未覆盖，不把未测当通过。
+þ¼¼ 5 µë╣´╝Ümock/resolve µÜéþ╝ôÕÉìÕìòÕ┐àÚí╗õ©Ä returned.tsv þÜäþ£ƒÕ«×ÚÇÇÕø×Þ«░Õ¢òÚÇÉÚí╣õ©ÇÞç┤´╝î
+µ║Éþø«Õ¢òþÜäÕêåµ»ìõ©ìþ╝®ÕçÅ´╝øµ£¬Õí½þÉåþö▒ÒÇüõ╗ìÕ£¿ÚÇëõ©¡ÕÉìÕìòÒÇüþ╝ûÚÇáµêûÚçìÕñìÞ«░Õ¢òÕØçÕñ▒Þ┤ÑÒÇé
+ÕÄƒµÖ«ÚÇÜ mock õ©¡µ╗íÞÂ│ÕÉîÕ║ôÕÉîþ¡¥ÕÉìþÜä direct-adaptor ÕÇÖÚÇëµÿ» libc 6ÒÇülibm 0ÒÇü
+libandroid 112´╝îÕà▒ 118 õ©¬´╝øµîëÕ«×ÚÖàþ╗æÕ«ÜÕÆîþöƒµêÉÚÇéÚàìÕÖ¿ÕêåÕê½µÁïõ©ñõ©¬Þ¥ôÕàÑþÜäÕ«×ÕÅéÒÇü
+µ¼íµò░ÒÇüÕÄƒÕ»äÕ¡ÿÕÖ¿ÕÅèÞ┐öÕø× PC´╝îõ©Ä C++ Õ░üÚÇüÞ«íµò░ÕêåÕ╝ÇÒÇéõ©ìµÿ»Õ«×ÚÖàÕ║ôÕç¢µò░þÜäõ©ÜÕèíÚ¬îµöÂÒÇé
+õ║öµØí ANativeActivity ÕîàÞúàþö¿µ║ÉþáüÕÄƒÕç¢µò░ÕÆîþ£ƒÕ«× guest þ╗ôµ×ä´╝îµá©µÿáÕ░äÕÉÄþÜä host
+µîçÚÆêõ©ÄÕÉäõ©¬ÕÅéµò░´╝øcallback þ¡ëÕ░Üµ£¬Þªåþøû´╝îõ©ìµèèµ£¬µÁïÕ¢ôÚÇÜÞ┐çÒÇé
 
 ### Bounded extra system_server name observation (batch 5 revision)
 
@@ -143,7 +143,7 @@ libandroid 112，共 118 个；按实际绑定和生成适配器分别测两个�
 
 The unique main system_server must have the current primary zygote as parent. Capture its actual kernel process starttime (the clock-tick field 22 of its ordinary /proc stat) as well as PID, parent, boot ID and the existing zygote64 and SurfaceFlinger identities. A PID reuse with a changed starttime, missing main, two zygote-owned candidates, unknown zygote child or changed primary is an immediate failure. For extra same-name rows outside the one zygote-owned system_server only, retain their full PID/PPID/name/args and take up to three further snapshots at one-second intervals. All primary identities and the starttime must agree across the observations and with the accepted boot; all extra same-name candidates must be absent in the final snapshot. Persistence, changed identity, unreadable starttime or missing/tampered evidence is red. Do not retry a case, wait for a replacement main process, or loosen any crash-buffer, start-count, feature, extension, bridge or value check. Raw process, zygote log, clock/boot ID and system_server stat fields through starttime are retained for each observation, including between endpoint captures, and replayed independently in the summary. A failed terminal snapshot is never replaced by a later clean one.
 
-第5批修订：2026-12-28 的 upstream-jni 第1次重启末端出现额外同名 system_server，旧附件仅有这一次记录，未证明派生者或之后消失，旧轮仍失败。严格认当前 zygote64 下唯一主 system_server，PID、实际内核启动时刻（stat 第22字段）、其他主进程/boot ID 前后不变。只对非主同名项隔约一秒复拍最多三次，必须完全不再出现才过；主进程改变、额外仍在、两个主候选或证据缺失一律红。原始首次和复拍记录、案例之间观察都留存并独立回放，不重试测试，不降低原健康门或数值判据。
+þ¼¼5µë╣õ┐«Þ«ó´╝Ü2026-12-28 þÜä upstream-jni þ¼¼1µ¼íÚçìÕÉ»µ£½þ½»Õç║þÄ░ÚóØÕñûÕÉîÕÉì system_server´╝îµùºÚÖäõ╗Âõ╗àµ£ëÞ┐Öõ©Çµ¼íÞ«░Õ¢ò´╝îµ£¬Þ»üµÿÄµ┤¥þöƒÞÇàµêûõ╣ïÕÉÄµÂêÕñ▒´╝îµùºÞ¢«õ╗ìÕñ▒Þ┤ÑÒÇéõ©Ñµá╝Þ«ñÕ¢ôÕëì zygote64 õ©ïÕö»õ©Çõ©╗ system_server´╝îPIDÒÇüÕ«×ÚÖàÕåàµá©ÕÉ»Õè¿µùÂÕê╗´╝êstat þ¼¼22Õ¡ùµ«Á´╝ëÒÇüÕàÂõ╗ûõ©╗Þ┐øþ¿ï/boot ID ÕëìÕÉÄõ©ìÕÅÿÒÇéÕÅ¬Õ»╣ÚØ×õ©╗ÕÉîÕÉìÚí╣ÚÜöþ║ªõ©ÇþºÆÕñìµïìµ£ÇÕñÜõ©ëµ¼í´╝îÕ┐àÚí╗Õ«îÕà¿õ©ìÕåìÕç║þÄ░µëìÞ┐ç´╝øõ©╗Þ┐øþ¿ïµö╣ÕÅÿÒÇüÚóØÕñûõ╗ìÕ£¿ÒÇüõ©ñõ©¬õ©╗ÕÇÖÚÇëµêûÞ»üµì«þ╝║Õñ▒õ©ÇÕ¥ïþ║óÒÇéÕÄƒÕºïÚªûµ¼íÕÆîÕñìµïìÞ«░Õ¢òÒÇüµíêõ¥ïõ╣ïÚù┤ÞºéÕ»ƒÚâ¢þòÖÕ¡ÿÕ╣Âþï¼þ½ïÕø×µö¥´╝îõ©ìÚçìÞ»òµÁïÞ»ò´╝îõ©ìÚÖìõ¢ÄÕÄƒÕüÑÕ║ÀÚù¿µêûµò░ÕÇ╝Õêñµì«ÒÇé
 
 ## Broader ordinary forwarding and real Builder route (batch 7, first library group)
 
@@ -223,13 +223,13 @@ Report these as distinct `builder-route` scenarios, not claims about real
 exported library symbol dispatch. CI also checks its source-module scoping,
 chunk completeness and separate raw receipt/negative control.
 
-第7批第一组：按表启用13个较小库的实际普通标量/指针主表候选716条、
-同签名生成直接调用86条，逐名双向量，按最多64例/C++编译单元分片；
-另9个真实 Builder 选择场景逐符号核。实际运行 Builder+InterceptSymbol
-和安装后的测试包装，借无真实业务作用的本地测试 DSO 的可观测封送函数
-和目标回执区别直接/普通路，包括不同签名、显式目标、浮点、覆盖、
-独立单表和目标缺失；不读私有状态、不重算规则冒充结果。
-各测试均为 CI 夹具；大图形库和两个 ANativeWindow_lock 链式、七个回调的独立夹具见以下各节，均须完整 CI 值回执。#65 精确 CI 实测 component 25m02s、1,415/1,415 条通过、all-checks 全绿并已合；新增修订另等实测。
+þ¼¼7µë╣þ¼¼õ©Çþ╗ä´╝ÜµîëÞí¿ÕÉ»þö¿13õ©¬Þ¥âÕ░ÅÕ║ôþÜäÕ«×ÚÖàµÖ«ÚÇÜµáçÚçÅ/µîçÚÆêõ©╗Þí¿ÕÇÖÚÇë716µØíÒÇü
+ÕÉîþ¡¥ÕÉìþöƒµêÉþø┤µÄÑÞ░âþö¿86µØí´╝îÚÇÉÕÉìÕÅîÕÉæÚçÅ´╝îµîëµ£ÇÕñÜ64õ¥ï/C++þ╝ûÞ»æÕìòÕàâÕêåþëç´╝ø
+ÕÅª9õ©¬þ£ƒÕ«× Builder ÚÇëµï®Õ£║µÖ»ÚÇÉþ¼ªÕÅÀµá©ÒÇéÕ«×ÚÖàÞ┐ÉÞíî Builder+InterceptSymbol
+ÕÆîÕ«ëÞúàÕÉÄþÜäµÁïÞ»òÕîàÞúà´╝îÕÇƒµùáþ£ƒÕ«×õ©ÜÕèíõ¢£þö¿þÜäµ£¼Õ£░µÁïÞ»ò DSO þÜäÕÅ»ÞºéµÁïÕ░üÚÇüÕç¢µò░
+ÕÆîþø«µáçÕø×µëºÕî║Õê½þø┤µÄÑ/µÖ«ÚÇÜÞÀ»´╝îÕîàµï¼õ©ìÕÉîþ¡¥ÕÉìÒÇüµÿ¥Õ╝Åþø«µáçÒÇüµÁ«þé╣ÒÇüÞªåþøûÒÇü
+þï¼þ½ïÕìòÞí¿ÕÆîþø«µáçþ╝║Õñ▒´╝øõ©ìÞ»╗þºüµ£ëþèÂµÇüÒÇüõ©ìÚçìþ«ùÞºäÕêÖÕåÆÕààþ╗ôµ×£ÒÇé
+ÕÉäµÁïÞ»òÕØçõ©║ CI Õñ╣ÕàÀ´╝øÕñºÕø¥Õ¢óÕ║ôÕÆîõ©ñõ©¬ ANativeWindow_lock Úô¥Õ╝ÅÒÇüõ©âõ©¬Õø×Þ░âþÜäþï¼þ½ïÕñ╣ÕàÀÞºüõ╗Ñõ©ïÕÉäÞèé´╝îÕØçÚí╗Õ«îµò┤ CI ÕÇ╝Õø×µëºÒÇé#65 þ▓¥þí« CI Õ«×µÁï component 25m02sÒÇü1,415/1,415 µØíÚÇÜÞ┐çÒÇüall-checks Õà¿þ╗┐Õ╣ÂÕÀ▓ÕÉê´╝øµû░Õó×õ┐«Þ«óÕÅªþ¡ëÕ«×µÁïÒÇé
 
 ### Batch 7: independent custom callback and window-chain host receipts
 
@@ -416,6 +416,46 @@ separate receipt including actual length, two required vectors, success
 identity and independent expected/actual values. Results are classified
 as `dynamic-procedure`; the earlier scalar and handwritten test groups
 and all-key negative comparisons remain mandatory. Required=17,696,
-declared checked=7,352, pending=10,344; these are registry counts only.
+declared checked=7,380, pending=10,316; these are registry counts only.
 Other procedure names, handwritten callbacks, structures and variadics
 remain pending, with their own subsequent batches.
+
+## Batch 8 follow-up: remaining ordinary callbacks and aggregate return (draft)
+
+This separate test-only batch from #71 selects 28 previously pending
+ordinary named registrations, each with two independent valid local value
+vectors. Actual normal typed callbacks are taken from the prepared source
+registration and checked against public ARM64 function/callback argument
+and result types: AAudio (5), MediaNDK (5), Camera (1), BinderNDK (8).
+The actual registered typed trampoline calls a process-local fake host
+function, which calls the actual wrapped guest callback with owned
+synthetic context and ordinary arguments. The guest recorder observes
+each supplied scalar or opaque pointer, exact invocation count, and
+applicable return. Neither real Binder connections nor platform services,
+media devices or real applications are used. Opaque pointer bit transport
+is not a claim about their real pointee semantics.
+
+The separate handwritten fixture uses the six actual MediaNDK wrappers:
+image and buffer listeners, async codec callback (the four-function
+AAPCS64 structure by value), and data-source close/size/read callbacks.
+Two actual Camera availability register/unregister thunks use their
+original typed helper and compare callback argument/cookie/return values
+and registration/unregistration callback identity. The actual
+native_bridge_mallinfo wrapper returns all ten distinct bionic unsigned
+64-bit fields into the valid AAPCS64 indirect-return buffer. The public
+source metadata verifies the 80-byte structure and exact offsets.
+
+NeuralNetworks has no normal registered callback in the selected source
+tables. Variadic declarations are independently inventoried from actual
+public API metadata versus primary registrations; a guest-only exported
+declaration is never credited as executed. No new variadic key is
+declared checked. Other camera capture/extended structures, complex
+parcel/allocator callbacks and special typed paths remain pending.
+
+The independent host artifact has per-case raw expected/actual receipts,
+exact vector length, success record and statuses. The coverage summary
+classifies `ordinary-callback` and `aggregate-return` separately and
+retains the old scalar/custom tests and every negative control. Counts
+required=17,696 / declared checked=7,380 / pending=10,316 are the planned
+registry, not measured success. The full hosted CI and original shipping
+SHA comparison must still run after maintainer approval.
