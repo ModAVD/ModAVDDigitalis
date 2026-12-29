@@ -516,7 +516,7 @@ This next set adds eight warmed ordered SB/MP/LB/IRIW variants (DMB and LDAR/STL
 
 The scored branch-free memory access sequences have separate ELF begin/end-of-memory-operations symbols. Each raw worker actually executes its own selected kernel 32,768 times on ordinary private scratch words, reporting the real warm-call count, full return sum and final words. The same function pointer and same immutable instruction bytes are invoked for scoring on the shared owned probe words. Only after every worker's warmup finishes does the guest publish its marker and wait for a host score-release byte. In two-gear, the hosted harness must read a fresh regular profiling map from its own Popen process, proving that a single installed heavy region covers *every* instruction in each required memory-operation span (including DMB, LDAR/STLR); IRIW and MP require both writer and reader kernels. Process identity, layout and exact kernel requirements are revalidated in the comparator and aggregate. Only then is scoring released. Native ARM, lite and interpret warm the same kernels and use the same release handshake, but never claim installed-heavy evidence. Missing any required span fails, and the negative control removes one line from a copy of each actual two-gear receipt to verify this. The earlier SVC-region requirements and all existing observations remain intact.
 
-Non-SB ordered cases score 128 rounds; ordered SB 512 and plain SB 2,048. A fixed small alternating pre-access delay in the SB workers varies relative starts before each kernel, equally across modes; it is bounded independently of observed outcomes. Score records preserve all raw read pairs, high halves for single-word returns, writer returns where applicable, final words, actual worker identities/readiness/termination and the warmup receipts. Full raw values and every round's finite distribution are gated. No equality of legitimate outcome frequencies is required. The exact CI coverage artifact labels each mode with zero observed (0,0) in the plain SB control as low finite-sample sensitivity. It remains a sample, not a proof of barriers, architecture correctness or statistical equivalence. No product implementation, source-layout assumption or protected-address behavior is modified or investigated.
+Non-SB ordered cases score 128 rounds; ordered SB now scores 16,384 and plain SB 2,048. All original 512 ordered SB records remain and the compact additional-round declaration expands into the same three exact per-round records through round 16,384; comparison, summary and future baseline snapshots check every expanded record. The earlier finite-sample distributions below refer to the earlier 512-round gate; new sensitivity remains to be measured in hosted CI. A fixed small alternating pre-access delay in the SB workers varies relative starts before each kernel, equally across modes; it is bounded independently of observed outcomes. Score records preserve all raw read pairs, high halves for single-word returns, writer returns where applicable, final words, actual worker identities/readiness/termination and the warmup receipts. Full raw values and every round's finite distribution are gated. No equality of legitimate outcome frequencies is required. The exact CI coverage artifact labels each mode with zero observed (0,0) in the plain SB control as low finite-sample sensitivity. It remains a sample, not a proof of barriers, architecture correctness or statistical equivalence. No product implementation, source-layout assumption or protected-address behavior is modified or investigated.
 
 ### Ordinary owned process and signal cases
 
@@ -559,10 +559,12 @@ pending-mask/count transitions have explicit criteria. The queue marker is a
 new program feature, not a claim that every rt_tgsigqueueinfo/rt_sigpending
 path is covered. No other process or signal policy is manipulated.
 
-These portions schedule 18 new named cases (nine warmed litmus, five
-process, four signal), with 12,376 explicit new values and 10 new compound
-features; 32 previously pending ordinary subitems have actual fixture
-criteria. These are scheduled until the independent hosted run completes.
+The first B6 portion schedules 19 named cases (nine warmed litmus, five
+process, five signal including the isolated alternate-stack alias).
+The original increase of 12,376 explicit values and 10 compound features
+was before the extra alias and ordered SB expansion; the latter adds
+95,232 per-mode raw score records. The 32 previously pending ordinary
+subitems retain actual fixture criteria. These are scheduled until the independent hosted run completes.
 Later thread/process flag variants, signal cases, ordinary installed-code
 rewrite, remaining futex and file/mapping cases are expressly not counted.
 
@@ -571,8 +573,9 @@ rewrite, remaining futex and file/mapping cases are expressly not counted.
 
 The native reference and every translated mode use the same test. REQUEUE,
 CMP_REQUEUE and WAKE_OP first require the owned worker to be sleeping
-(state S, recorded as raw value 83). The queue operation is then issued
-once, with its original exact values unchanged. The Linux futex wait path
+(state S, recorded as raw value 83). In the earlier completed run the queue operation was issued once.
+The original operation arguments and exact final values stay unchanged.
+See the bounded in-process pre-call handling below. The Linux futex wait path
 can retry internally after a spurious wake, restoring the original
 wait address; see [Linux waitwake.c, __futex_wait](https://github.com/torvalds/linux/blob/master/kernel/futex/waitwake.c).
 This is a possible explanation for the native CMP_REQUEUE result in
@@ -584,8 +587,9 @@ the exact operation/source-wake/destination-wake triple (1,1,0), can start
 a fresh probe with fresh owned worker/words. At most three attempts in
 total; the final attempt must yield (1,0,1), and all other per-attempt
 observations and exit status must satisfy their exact original criteria.
-No retries for WAKE_OP, zero moved, wrong wait result, other wrong values,
-missing records or an abnormal exit. The numbered binary and stderr files,
+No fresh-process retry for WAKE_OP, final zero moved, wrong wait result,
+other wrong values, missing records or an abnormal exit. The new
+in-process handling below does not broaden this outer gate. The numbered binary and stderr files,
 raw observations and attempt count are retained. The final scored binary
 is an unmodified copy of the last attempt. Both comparison and aggregation
 verify history and the final values. A hosted summary negative control
@@ -628,9 +632,10 @@ appends the two host-only configuration entries separately. The runner
 copies only the original entries to the normal guest loader. This avoids
 a shell adding variables to an originally empty environment, and retains
 the original argc, argv0, selector, marker, empty environment and PID
-criteria. No registration on ARM native or other categories, no alternate
-interpreter on setup failure, no skip, and no claim that this new hosted
-setup is verified before it actually runs.
+criteria. No registration on ARM native or other Linux categories, no alternate
+interpreter on setup failure and no skip. The Linux CI entry is explicitly
+test-only. The Android program shard exercises the actual installed
+component's normal system registration, with its ordinary shell identity.
 
 The ordinary alternate-stack alias test is now separate and never sends a
 signal. In all three translated modes the earlier installed pointer was
@@ -721,3 +726,52 @@ or patch changes, and no new known-error allowances. Actual outcomes,
 including any ordinary mismatches or fixture failures, remain for hosted
 CI. This stacked draft is not to receive full CI or merge before the first
 Batch 6 PR is itself accepted and merged; only quick checks run now.
+
+
+### NEXT-b7: extended ordered SB, pre-call queue receipt, ordinary self-exec
+
+The ordered warmed SB variants now schedule 16,384 real rounds each while
+the relaxed sensitivity control stays at 2,048. The same warmed kernels,
+full raw read values, upper halves and final words are retained for all
+rounds. The compact spec extends the original round-512 criteria into
+rounds 513–16,384 in the exact comparison, coverage aggregate and BASE
+protection. The four worker completion observations now require the real
+16,384 final epoch (reviewed old/new entries); ordinary score timeout is
+120 seconds for only these longer variants. Original 128/512/2,048-round
+historical distributions remain in the earlier reports. New per-mode
+distributions, finite sensitivity and elapsed time must come from this
+head's hosted run.
+
+For kind-7 REQUEUE/CMP_REQUEUE, a zero with **still-unset immediately
+before-call marker**, unfinished worker and both owned words unchanged
+may be followed by a five-millisecond wait and new sleep check, at most
+three operations. A zero after the marker is not evidence that waiting
+had not started: ambiguous/internal-sleep zeros remain failures, as do
+all-zero runs. WAKE_OP is never replayed, since it modifies the second
+word even on a zero result. The number of actual operations, each raw
+result and the pre-call proof are independently retained in each numbered
+probe and its coverage receipt; the comparison and summary require
+exact zero/proof pairs followed by one successful count, and sentinel
+slots only for operations not called. The previous narrow whole-process
+requeue retry, actual worker exit, source/destination wake and all
+other exact predicates remain intact. No new known-error allowance.
+
+The three new ordinary self-exec cases run the same owned ARM ELF with
+a basename, an ordinary display label and a path-like display name that
+is only a non-executable text fixture. The executed file supplied by the
+caller is always the single owned test image. No alternative executable,
+protected process or privilege-related path is exercised. Native ARM
+receipts include the actual raw argc/name bytes, name match, preserved PID,
+own /proc/self/exe readlink bytes and actual exit; the Linux three modes
+compare each raw receipt and normalized result against that independently
+verified run. The Linux entry is a test-only adapter, scoped to fixed
+fixture filenames and display names; it does not substitute a different
+executable or change product Run(). The Android program matrix shard
+uses the existing exact installed-component and system-registration checks,
+then the ordinary shell identity, with the same verified ARM ELF and native
+receipts. Each failure or missing field is retained independently, and
+the real CI matrix is a hard gate. These new semantic subitems and Android
+scenarios stay on the pending lists until actual results are reviewed; a
+distinct executable as a display name remains explicitly untested. No
+new observed value or measured coverage is claimed before full CI.
+

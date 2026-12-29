@@ -125,6 +125,11 @@ syscall/epoll_pwait/null-event-pointer-zero-ready
 syscall/epoll_pwait/positive-timeout-elapsed
 syscall/epoll_pwait/sigmask-null-sigsetsize
 syscall/eventfd2/other-forms-and-errors
+syscall/execve/argv0-basename
+syscall/execve/argv0-display-name
+syscall/execve/argv0-distinct-executable-name
+syscall/execve/argv0-existing-nonexec-name
+syscall/execve/argv0-proc-self-exe-identity
 syscall/execve/bad-argv-pointer
 syscall/execve/bad-envp-pointer
 syscall/execve/bad-filename-pointer

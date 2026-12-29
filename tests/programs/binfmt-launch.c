@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Hosted, disposable CI interpreter for only the two owned B6 ELF probes.
+// Hosted, disposable CI interpreter for only the five owned ELF display/exec probes.
 // Kernel P preserves the original argv[0]. Preserve the exact original
 // environment, append host settings after it, and tell the test runner
 // where the original environment ends.
@@ -17,14 +17,31 @@
 int main(int argc, char* argv[], char* envp[]) {
   char cwd[PATH_MAX], actual[PATH_MAX], original[PATH_MAX];
   const size_t n = strlen(B6_WORK);
-  if (argc != 4 || strcmp(argv[2], "./b6-arm-target") ||
-      (strcmp(argv[3], "b6-arm-replacement") &&
-       strcmp(argv[3], "b6-arm-replacement-empty")) ||
+  const char* target = NULL;
+  const char* name = NULL;
+  if (argc == 4) {
+    if (!strcmp(argv[3], "b6-arm-replacement") || !strcmp(argv[3], "b6-arm-replacement-empty")) {
+      target = "./b6-arm-target";
+      name = target;
+    } else if (!strcmp(argv[3], "b7-replace-basename")) {
+      target = "./b7-image/arm-target";
+      name = "arm-target";
+    } else if (!strcmp(argv[3], "b7-replace-label")) {
+      target = "./b7-image/arm-target";
+      name = "ordinary-worker";
+    } else if (!strcmp(argv[3], "b7-replace-text-name")) {
+      target = "./b7-image/arm-target";
+      name = "./display-name.txt";
+    }
+  }
+  /* Validate the actual owned kernel filename separately from the fixed
+   * display name; do not broaden the permissible executable paths. */
+  if (!target || !name || strcmp(argv[2], name) ||
       !getcwd(cwd, sizeof(cwd)) ||
       strncmp(cwd, B6_WORK, n) || cwd[n] != '/' ||
       strncmp(cwd + n + 1, "syscall-", 8) ||
       strchr(cwd + n + 1, '/') ||
-      !realpath(argv[1], actual) || !realpath(argv[2], original) ||
+      !realpath(argv[1], actual) || !realpath(target, original) ||
       strcmp(actual, original)) {
     fputs("B6 exec fixture environment not prepared: binfmt arguments or work directory differ\n", stderr);
     return 125;

@@ -19,6 +19,10 @@ jni:short
 jni:stack-args
 jni:void
 program:arm64-numeric
+program:exec-argv0-basename
+program:exec-argv0-distinct-executable-name
+program:exec-argv0-label
+program:exec-argv0-text-name
 program:ndk-program-tests-dynamic
 mock:abi:double-scalar
 mock:abi:stack-floats

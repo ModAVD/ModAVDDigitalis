@@ -244,6 +244,7 @@ static void b7_worker(unsigned index);
 #include "b5_cases.h"
 #include "b6_cases.h"
 #include "b6_process_cases.h"
+#include "b7_exec_names.h"
 #include "b6_signal_cases.h"
 #include "b7_cases.h"
 
@@ -315,6 +316,7 @@ void program_main(const char *arg, int warm, const uintptr_t *initial) __attribu
 void program_main(const char *arg, int warm, const uintptr_t *initial) {
     warm_requested = warm;
     b6_exec_replacement(arg, initial);
+    b7_exec_names(arg, initial);
     named_case(arg);
     unsigned nr = 0, digits = 0;
     for (; *arg; ++arg) {

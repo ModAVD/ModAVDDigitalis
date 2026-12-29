@@ -111,6 +111,36 @@ def code_rewrite_requirements(spec):
     return set(groups)
 
 
+def spec_records(spec):
+    """Expand only the extra ordered SB scores into ordinary exact rows.
+
+    This keeps the committed spec small while still requiring all three
+    actual observations of every round in compare, aggregate and BASE.
+    The original 512 literal per-round rows are retained unchanged.
+    """
+    yield from spec["records"]
+    extra = spec.get("ordered_sb_additional_rounds", {})
+    allowed = {"litmus-sb-dmb-warmed", "litmus-sb-ldar-stlr-warmed"}
+    if not isinstance(extra, dict) or set(extra) - allowed:
+        raise ValueError("Unexpected additional ordered SB scoring group")
+    for group, last in extra.items():
+        if type(last) is not int or not 16384 <= last <= 32768:
+            raise ValueError("Additional ordered SB score must remain within the reviewed bound")
+        templates = [row for row in spec["records"]
+                     if row["group"] == group and row.get("round") == 512
+                     and row.get("thread") == 0]
+        if (len(templates) != 3 or
+                {(row["nr"], row["case"]) for row in templates} !=
+                {(220, 200), (220, 202), (220, 203)}):
+            raise ValueError(f"Missing original ordered SB criteria: {group}")
+        for rnd in range(513, last + 1):
+            for row in templates:
+                if not row["label"].endswith("/r512"):
+                    raise ValueError(f"Invalid original ordered SB label: {row['label']}")
+                yield dict(row, round=rnd, label=row["label"][:-3] + str(rnd))
+
+
+
 def expected_spec(spec_path, inventory_path):
     spec = read_json(spec_path)
     warmed = warmed_litmus_requirements(spec)
@@ -155,7 +185,7 @@ def expected_spec(spec_path, inventory_path):
     if not groups or len({g["argument"] for g in groups.values()}) != len(groups):
         raise ValueError("Missing or duplicate case argument")
     labels = set()
-    for row in spec["records"]:
+    for row in spec_records(spec):
         key = record_key(row)
         name = row["group"]
         ent = syscalls.get(row["syscall"])
@@ -953,6 +983,25 @@ def queue_rows(group, attempt):
     return values
 
 
+def kind7_operation_valid(group, values):
+    """Retry only an observed zero before the worker's own entry marker.
+
+    The raw slots distinguish uncalled from actual zero and preserve every
+    attempt. WAKE_OP changes the second word even on zero; never replay it.
+    """
+    count = values[(group, 98, 56, 0, 0)]
+    if type(count) is not int or not 1 <= count <= 3:
+        return False
+    if group == "futex-wake-op-queued" and count != 1:
+        return False
+    returns = [values[(group, 98, 57 + i, 0, 0)] for i in range(3)]
+    before_wait = [values[(group, 98, 60 + i, 0, 0)] for i in range(3)]
+    return (returns == [0] * (count - 1) + [1] + [-1000] * (3 - count)
+            and before_wait == [1] * (count - 1) + [0] + [-1000] * (3 - count)
+            and values[(group, 98, 46, 0, 0)] == returns[count - 1])
+
+
+
 def queue_attempt_status(group, g, records, attempt):
     """Only the exact reviewed requeue transition may start another probe."""
     try:
@@ -962,9 +1011,11 @@ def queue_attempt_status(group, g, records, attempt):
                 type(attempt["pid"]) is not int or attempt["pid"] <= 0 or
                 set(values) != set(g["rows"])):
             return "invalid"
-        # The three operation returns are actual raw values. In particular,
-        # no requeue retry for a zero return, a timeout, a missing worker or
-        # any unexpected state/value elsewhere in the attempt.
+        # Every in-process operation attempt must be accounted for. A final
+        # zero, an unproven pre-call zero, repeated WAKE_OP, timeout, missing
+        # worker or other failure cannot turn into a fresh probe retry.
+        if not kind7_operation_valid(group, values):
+            return "invalid"
         triplet = tuple(values[(group, 98, case, 0, 0)] for case in (46, 47, 48))
         retry = group in REQUEUE_GROUPS and triplet == (1, 1, 0)
         if group in REQUEUE_GROUPS and not retry and triplet != (1, 0, 1):
@@ -1094,6 +1145,9 @@ def run_groups(args):
                 if g["litmus_kernels"]:
                     entry["oracle"].update({"litmus-warm-mode": args.mode,
                                             "litmus-kernels": g["litmus_kernels"]})
+                score_timeout = (max(args.timeout, 120)
+                                 if group in ("litmus-sb-dmb-warmed", "litmus-sb-ldar-stlr-warmed")
+                                 else args.timeout)
                 if group in QUEUE_GROUPS:
                     run_queue_attempts(args, group, g, records, cmd, work, entry)
                 else:
@@ -1103,7 +1157,7 @@ def run_groups(args):
                             rc, error, proof, state = heavy_run(cmd, work, out, err, site, args.timeout)
                             entry.update(returncode=rc, execution_error=error, heavy=proof, timeout_state=state)
                         else:
-                            rc, error, state = ordinary_run(cmd, work, out, err, args.timeout, entry["oracle"])
+                            rc, error, state = ordinary_run(cmd, work, out, err, score_timeout, entry["oracle"])
                             entry.update(returncode=rc, execution_error=error, timeout_state=state)
                 if group == "allowed-cpu":
                     pin = second_cpu(entry["oracle"])
@@ -1548,7 +1602,7 @@ def observation_snapshot(spec):
     for name, case in cases.items():
         add({"kind": "exit", "group": name, "argument": str(case["argument"]),
              "expected": case["exit"], "covers": checked_covers(case["covers_exit"])})
-    for row in spec["records"]:
+    for row in spec_records(spec):
         val = row["expected"]
         if isinstance(val, str): val = int(val, 0)
         add({"kind": "record", "group": row["group"], "syscall": row["syscall"],
@@ -1919,6 +1973,9 @@ def summarize(args):
                                 f"- {mode}/{name}/{side}: attempt {attempt['attempt']}/{count}, "
                                 f"PID={attempt['pid']}, sleeping={values.get((name, 98, 55, 0, 0))}, "
                                 f"(46,47,48)={triplet}, "
+                                f"operations={values.get((name, 98, 56, 0, 0))}, "
+                                f"returns={[values.get((name, 98, i, 0, 0)) for i in range(57, 60)]}, "
+                                f"before-wait={[values.get((name, 98, i, 0, 0)) for i in range(60, 63)]}, "
                                 f"{queue_attempt_status(name, groups[name], records, attempt)}")
                         except (KeyError, TypeError, ValueError):
                             queue_lines.append(f"- {mode}/{name}/{side}: invalid raw attempt")
