@@ -911,7 +911,9 @@ def main():
                     elif hasattr(owner,"Fixture"):
                         row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"),start=entry["hot_pc"],end=entry["end_pc"])
                     else:
-                        start=entry["hot_pc"] if memory and isinstance(entry["chain"],dict) and entry["chain"].get("leading") else entry["pc"]
+                        # A9 prefixes the old alignment slot without changing the operand chain.
+                        prefixed=word in oracle.a9_memory.INDEX or (isinstance(entry["chain"],dict) and entry["chain"].get("leading"))
+                        start=entry["hot_pc"] if memory and prefixed else entry["pc"]
                         tier_evidence(worker,row,entry,("lite","lite_range"),start,"tier_after",memory and not a.negative)
                 elif profile:
                     row["tier_after"]="no translated region; support receipt requires interpreter fallback"

@@ -178,6 +178,9 @@ def main():
                 if memory and key == entry["word"] and key in oracle.a9_memory.ROSTER:
                     feature,advertised = oracle.a9_memory.capability(key,caps)
                     a9_caps.setdefault((feature,advertised,mode),set()).add(key)
+                    if key in oracle.a9_memory.INDEX and (not entry.get("numeric_compared") or
+                            entry.get("source")!="native+qemu" or entry.get("case_count",0)<1):
+                        errors.append(f"{category}/{key}/{mode}: A9 requires the complete independent value comparison")
                     path_counts={}
                     for witness in entry.get("memory_index_witness",[]):
                         p=witness["path"]
