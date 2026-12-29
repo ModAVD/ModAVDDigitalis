@@ -103,9 +103,48 @@ def warmed_litmus_requirements(spec):
     return groups
 
 
+def code_rewrite_requirements(spec):
+    groups = spec.get("required_code_rewrite_groups", [])
+    expected = ["memory-code-warmed-rewrite"] if "memory-code-warmed-rewrite" in spec.get("cases", {}) else []
+    if groups != expected:
+        raise ValueError("Missing or invalid owned code rewrite proof requirement")
+    return set(groups)
+
+
+def spec_records(spec):
+    """Expand only the extra ordered SB scores into ordinary exact rows.
+
+    This keeps the committed spec small while still requiring all three
+    actual observations of every round in compare, aggregate and BASE.
+    The original 512 literal per-round rows are retained unchanged.
+    """
+    yield from spec["records"]
+    extra = spec.get("ordered_sb_additional_rounds", {})
+    allowed = {"litmus-sb-dmb-warmed", "litmus-sb-ldar-stlr-warmed"}
+    if not isinstance(extra, dict) or set(extra) - allowed:
+        raise ValueError("Unexpected additional ordered SB scoring group")
+    for group, last in extra.items():
+        if type(last) is not int or not 16384 <= last <= 32768:
+            raise ValueError("Additional ordered SB score must remain within the reviewed bound")
+        templates = [row for row in spec["records"]
+                     if row["group"] == group and row.get("round") == 512
+                     and row.get("thread") == 0]
+        if (len(templates) != 3 or
+                {(row["nr"], row["case"]) for row in templates} !=
+                {(220, 200), (220, 202), (220, 203)}):
+            raise ValueError(f"Missing original ordered SB criteria: {group}")
+        for rnd in range(513, last + 1):
+            for row in templates:
+                if not row["label"].endswith("/r512"):
+                    raise ValueError(f"Invalid original ordered SB label: {row['label']}")
+                yield dict(row, round=rnd, label=row["label"][:-3] + str(rnd))
+
+
+
 def expected_spec(spec_path, inventory_path):
     spec = read_json(spec_path)
     warmed = warmed_litmus_requirements(spec)
+    code_rewrite_requirements(spec)
     syscalls = {r["name"]: r for r in read_json(inventory_path)}
     records, groups = {}, {}
     catalog = read_json(HERE / "syscall-subitems.json")
@@ -146,7 +185,7 @@ def expected_spec(spec_path, inventory_path):
     if not groups or len({g["argument"] for g in groups.values()}) != len(groups):
         raise ValueError("Missing or duplicate case argument")
     labels = set()
-    for row in spec["records"]:
+    for row in spec_records(spec):
         key = record_key(row)
         name = row["group"]
         ent = syscalls.get(row["syscall"])
@@ -239,8 +278,8 @@ def known_failures(records, groups):
         known[name, mode] = (wanted, actual, reason)
     return known
 
-def stat_oracle(path):
-    st = os.stat(path)
+def stat_oracle(path, follow_symlinks=True):
+    st = os.stat(path, follow_symlinks=follow_symlinks)
     fields = {k: getattr(st, "st_" + k) for k in
               ("dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "blksize", "blocks")}
     for name in ("atime", "mtime", "ctime"):
@@ -275,6 +314,115 @@ def flag_baselines(work, group):
         get("file-largefile", work / "fixture", os.O_RDONLY | 0o400000)
     return flags
 
+
+def b7_signed(value):
+    return value - (1 << 64) if value >= (1 << 63) else value
+
+
+def b7_prepare(work, group, mode, oracle):
+    """Independent host references for ordinary disposable file fixtures."""
+    values = oracle["values"]
+    sparse = work / "b7-sparse"
+    if group in ("file-stat-sparse", "file-sparse-offset-seek"):
+        fd = os.open(sparse, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o640)
+        try:
+            os.pwrite(fd, b"start123", 0)
+            os.pwrite(fd, b"large123", 0x100001000)
+            os.fsync(fd)
+            if group == "file-sparse-offset-seek":
+                values["b7-seek-data"] = os.lseek(fd, 0, os.SEEK_DATA)
+                values["b7-seek-hole"] = os.lseek(fd, 0, os.SEEK_HOLE)
+        finally:
+            os.close(fd)
+        os.utime(sparse, ns=(1600000021123456789, 1600000021987654321))
+    targets = {"file-stat-directory": (work / "subdir", True),
+               "file-stat-symlink": (work / "link", False),
+               "file-stat-sparse": (sparse, True),
+               "file-stat-empty-path": (work / "fixture", True),
+               "file-stat-nofollow": (work / "link", False),
+               "file-stat-noautomount": (work / "fixture", True),
+               "file-stat-dirfd": (work / "subdir" / "entry", True)}
+    if group in targets:
+        target, follow = targets[group]
+        # Fixed nanosecond values; actual filesystem IDs and remaining
+        # fields come from the same inode separately on each runner.
+        os.utime(target, ns=(1600000022123456789, 1600000022987654321),
+                 follow_symlinks=follow)
+        oracle["stat"]["b7-target"] = stat_oracle(target, follow)
+    if group in ("memory-owned-file-offset", "memory-shared-sync"):
+        page = os.sysconf("SC_PAGESIZE")
+        pages = bytearray(2 * page)
+        pages[:8], pages[page-8:page] = b"page0001", b"tail0001"
+        pages[page:page+8], pages[-8:] = b"page0002", b"tail0002"
+        (work / "b7-pages").write_bytes(pages)
+    if group in ("file-pipe-partial-write", "file-pipe-interrupted-write"):
+        page = os.sysconf("SC_PAGESIZE")
+        (work / "host-pagesize").write_bytes(struct.pack("<Q", page))
+        values["page-size"] = page
+    if group == "file-cwd-relative-directory":
+        for tag, path in (("root", work), ("sub", work / "subdir")):
+            raw = os.fsencode(path.resolve()) + b"\0"
+            if len(raw) > 256:
+                raise ValueError("Own cwd fixture exceeds its exact buffer")
+            values[f"b7-cwd-{tag}-size"] = len(raw)
+            raw = raw.ljust(256, b"\0")
+            for idx, (chunk,) in enumerate(struct.iter_unpack("<q", raw)):
+                values[f"b7-cwd-{tag}-{idx}"] = chunk
+    if group == "file-dirent-ordinary":
+        # Linux getdents64 uses the same fixed-width entry fields on our two
+        # hosted architectures. Read an independent directory descriptor of
+        # the same disposable directory; preserve the real opaque d_off.
+        import ctypes
+        machine = os.uname().machine
+        nr = {"aarch64": 61, "x86_64": 217}.get(machine)
+        if nr is None:
+            raise ValueError("No independent host dirent ABI for " + machine)
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.restype = ctypes.c_long
+        buf = ctypes.create_string_buffer(512)
+        fd = os.open(work / "subdir", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            size = libc.syscall(ctypes.c_long(nr), ctypes.c_int(fd), ctypes.byref(buf), ctypes.c_uint(512))
+            if size <= 0 or size > 512:
+                raise ValueError("Independent host directory read failed")
+            raw = buf.raw[:size]
+            if libc.syscall(ctypes.c_long(nr), ctypes.c_int(fd), ctypes.byref(buf), ctypes.c_uint(512)) != 0:
+                raise ValueError("Independent directory unexpectedly has more entries")
+        finally:
+            os.close(fd)
+        values["b7-dir-bytes"] = size
+        pos, count, names = 0, 0, set()
+        while pos < size:
+            ino, off, reclen, dtype = struct.unpack_from("<QqHB", raw, pos)
+            if reclen < 20 or pos + reclen > size:
+                raise ValueError("Invalid host directory entry length")
+            name = raw[pos+19:pos+reclen].split(b"\0", 1)[0]
+            if name not in (b".", b"..", b"entry") or name in names:
+                raise ValueError("Unexpected own directory entry")
+            names.add(name)
+            count += 1
+            for key, value in (("ino", b7_signed(ino)), ("off", off), ("reclen", reclen),
+                               ("type", dtype), ("length", len(name)),
+                               ("name", int.from_bytes(name, "little"))):
+                values[f"b7-dir-{count}-{key}"] = value
+            pos += reclen
+        if names != {b".", b"..", b"entry"} or pos != size:
+            raise ValueError("Independent own directory incomplete")
+    if group == "file-owned-path-operations":
+        values["b7-original-ino"] = stat_oracle(work / "fixture")["ino"]
+    if group == "file-ordinary-path-errors-and-umask":
+        # Return the actual inherited mask and immediately restore it before
+        # launching the owned probe. No change persists outside this case.
+        old = os.umask(0)
+        os.umask(old)
+        values["b7-umask"] = old
+    if group in ("futex-interrupted-owned", "process-shared-thread-resources",
+                 "file-ordinary-owner-notify", "signal-self-nodefer",
+                 "signal-self-resethand", "signal-onstack-with-disabled-alt",
+                 "file-pipe-interrupted-write"):
+        oracle["host-pid-fixture"] = True
+    if group == "memory-code-warmed-rewrite":
+        oracle["code-rewrite-mode"] = mode
 
 def prepare(work, group, mode):
     file = work / "fixture"
@@ -348,6 +496,7 @@ def prepare(work, group, mode):
             "printf '\\000\\000\\000\\000\\000\\000\\000\\000'\n"
             "exit 52\n", encoding="ascii")
         target.chmod(0o700)
+    b7_prepare(work, group, mode, oracle)
     return oracle, lock
 
 def second_cpu(oracle):
@@ -390,7 +539,7 @@ def secondary_cpu_errors(oracle, receipt):
 def probe_symbols(probe, litmus_kernels=()):
     mandatory = {"svc_site", "b3_context_after", "b3_ill_site", "b3_ill_after",
               "b3_alt_stack", "b3_context_handler", "b3_legacy_handler",
-              "b4_fault_site", "b4_hot_begin", "b4_hot_end"}
+              "b4_fault_site", "b4_hot_begin", "b4_hot_end", "b7_wait_handler"}
     wanted = mandatory | {name for k in litmus_kernels for name in (k, k + "_ops_end")}
     if litmus_kernels:
         wanted |= {f"b{batch}_{word}" for batch in (5, 6) for word in ("x", "y", "results", "epoch")}
@@ -647,11 +796,73 @@ def has_litmus_warm_proof(oracle, mode, kernels):
         return False
 
 
+def release_code_rewrite(proc, work, oracle, profile_started):
+    """Only the tiny owned return function's real pre-rewrite span is scored."""
+    mode = oracle["code-rewrite-mode"]
+    marker = work / "b7-code-ready"
+    deadline = time.monotonic() + 90
+    while not marker.is_file():
+        if proc.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError("Owned arithmetic function did not finish warmup")
+        time.sleep(0.01)
+    raw = marker.read_bytes()
+    if len(raw) != 16:
+        raise RuntimeError("Invalid owned return function marker")
+    address, length = struct.unpack("<QQ", raw)
+    page = oracle["values"]["page-size"]
+    if length != 8 or address <= 0 or address % page:
+        raise RuntimeError("Invalid ordinary return function span")
+    installed = None
+    if mode == "two-gear":
+        path = Path(f"/data/local/tmp/perf-{proc.pid}.map")
+        deadline = time.monotonic() + 30
+        while proc.poll() is None and time.monotonic() < deadline:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                info = None
+            if (info is not None and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_mtime_ns >= profile_started):
+                path.chmod(0o600)
+                lines = path.read_text(errors="replace").splitlines()
+                installed = next((line for line in lines
+                                  if heavy_kernel_line(line, address, address + length)), None)
+                if installed is not None:
+                    break
+            time.sleep(0.05)
+        if installed is None:
+            raise RuntimeError("Missing installed heavy proof for the complete owned return function")
+    if proc.poll() is not None:
+        raise RuntimeError("Owned return-function probe exited before gate")
+    temporary = work / "b7-code-go.tmp"
+    temporary.write_bytes(b"K")
+    temporary.replace(work / "b7-code-go")
+    oracle["values"]["b7-code-address"] = address
+    oracle["code-rewrite-proof"] = {"pid": proc.pid, "address": address, "length": length,
+                                    "warm_marker": True, "rewrite_released": True,
+                                    "installed": installed}
+
+
+def has_code_rewrite_proof(oracle, mode):
+    try:
+        values, proof = oracle["values"], oracle["code-rewrite-proof"]
+        address = values["b7-code-address"]
+        if (oracle["code-rewrite-mode"] != mode or type(address) is not int or
+                address <= 0 or address % values["page-size"] or
+                proof["address"] != address or proof["length"] != 8 or
+                proof["pid"] != values["pid"] or proof["warm_marker"] is not True or
+                proof["rewrite_released"] is not True):
+            return False
+        return (heavy_kernel_line(proof["installed"], address, address+8) if mode == "two-gear"
+                else proof["installed"] is None)
+    except (TypeError, KeyError, ValueError):
+        return False
+
 def ordinary_run(cmd, cwd, out, err, timeout, oracle):
     before = time.monotonic_ns()
     hot_profile = oracle.get("hot-signal-mode") == "two-gear"
     litmus_profile = oracle.get("litmus-warm-mode") == "two-gear"
-    profile = hot_profile or litmus_profile
+    profile = hot_profile or litmus_profile or oracle.get("code-rewrite-mode") == "two-gear"
     profile_started = time.time_ns()
     env = dict(os.environ, BERBERIS_PROFILING="1") if profile else None
     pinned = oracle["values"].get("pinned-cpu")
@@ -667,7 +878,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
         if original_affinity is not None:
             os.sched_setaffinity(0, original_affinity)
     oracle["values"].update({"pid": proc.pid, "monotonic-before-ns": before,
-                             "monotonic-before-sec": before // 10**9})
+                             "monotonic-before-sec": before // 10**9,
+                             "realtime-before-ns": profile_started})
     try:
         if oracle.get("host-pid-fixture"):
             temporary = cwd / "host-pid.tmp"
@@ -679,6 +891,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
             deliver_hot_signal(proc, cwd, oracle, profile_started)
         if oracle.get("litmus-warm-mode"):
             release_litmus_score(proc, cwd, oracle, profile_started)
+        if oracle.get("code-rewrite-mode"):
+            release_code_rewrite(proc, cwd, oracle, profile_started)
         return proc.wait(timeout=timeout), None, None
     except subprocess.TimeoutExpired:
         state = snapshot_timeout(proc, err)
@@ -702,7 +916,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
                 path.unlink()
         after = time.monotonic_ns()
         oracle["values"].update({"monotonic-after-ns": after,
-                                 "monotonic-after-sec": after // 10**9})
+                                 "monotonic-after-sec": after // 10**9,
+                                 "realtime-after-ns": time.time_ns()})
 
 def heavy_run(cmd, cwd, out, err, site, timeout):
     env = dict(os.environ, BERBERIS_PROFILING="1")
@@ -770,6 +985,25 @@ def queue_rows(group, attempt):
     return values
 
 
+def kind7_operation_valid(group, values):
+    """Retry only an observed zero before the worker's own entry marker.
+
+    The raw slots distinguish uncalled from actual zero and preserve every
+    attempt. WAKE_OP changes the second word even on zero; never replay it.
+    """
+    count = values[(group, 98, 56, 0, 0)]
+    if type(count) is not int or not 1 <= count <= 3:
+        return False
+    if group == "futex-wake-op-queued" and count != 1:
+        return False
+    returns = [values[(group, 98, 57 + i, 0, 0)] for i in range(3)]
+    before_wait = [values[(group, 98, 60 + i, 0, 0)] for i in range(3)]
+    return (returns == [0] * (count - 1) + [1] + [-1000] * (3 - count)
+            and before_wait == [1] * (count - 1) + [0] + [-1000] * (3 - count)
+            and values[(group, 98, 46, 0, 0)] == returns[count - 1])
+
+
+
 def queue_attempt_status(group, g, records, attempt):
     """Only the exact reviewed requeue transition may start another probe."""
     try:
@@ -779,9 +1013,11 @@ def queue_attempt_status(group, g, records, attempt):
                 type(attempt["pid"]) is not int or attempt["pid"] <= 0 or
                 set(values) != set(g["rows"])):
             return "invalid"
-        # The three operation returns are actual raw values. In particular,
-        # no requeue retry for a zero return, a timeout, a missing worker or
-        # any unexpected state/value elsewhere in the attempt.
+        # Every in-process operation attempt must be accounted for. A final
+        # zero, an unproven pre-call zero, repeated WAKE_OP, timeout, missing
+        # worker or other failure cannot turn into a fresh probe retry.
+        if not kind7_operation_valid(group, values):
+            return "invalid"
         triplet = tuple(values[(group, 98, case, 0, 0)] for case in (46, 47, 48))
         retry = group in REQUEUE_GROUPS and triplet == (1, 1, 0)
         if group in REQUEUE_GROUPS and not retry and triplet != (1, 0, 1):
@@ -911,6 +1147,9 @@ def run_groups(args):
                 if g["litmus_kernels"]:
                     entry["oracle"].update({"litmus-warm-mode": args.mode,
                                             "litmus-kernels": g["litmus_kernels"]})
+                score_timeout = (max(args.timeout, 120)
+                                 if group in ("litmus-sb-dmb-warmed", "litmus-sb-ldar-stlr-warmed")
+                                 else args.timeout)
                 if group in QUEUE_GROUPS:
                     run_queue_attempts(args, group, g, records, cmd, work, entry)
                 else:
@@ -920,7 +1159,7 @@ def run_groups(args):
                             rc, error, proof, state = heavy_run(cmd, work, out, err, site, args.timeout)
                             entry.update(returncode=rc, execution_error=error, heavy=proof, timeout_state=state)
                         else:
-                            rc, error, state = ordinary_run(cmd, work, out, err, args.timeout, entry["oracle"])
+                            rc, error, state = ordinary_run(cmd, work, out, err, score_timeout, entry["oracle"])
                             entry.update(returncode=rc, execution_error=error, timeout_state=state)
                 if group == "allowed-cpu":
                     pin = second_cpu(entry["oracle"])
@@ -1001,6 +1240,33 @@ def saved_x0_class(receipt, oracle):
     return 0 if raw == 0 else 1 if raw == pid else 2
 
 
+def reset_action_class(receipt, oracle):
+    """Ordinary one-shot disposition: default, the exact owned handler, other."""
+    raw = receipt["raw_handler"]
+    handler = oracle["values"]["symbol:b7_wait_handler"]
+    if type(raw) is not int or type(handler) is not int or handler <= 0:
+        raise ValueError("missing independently identified owned handler")
+    return 0 if raw == 0 else 1 if raw == handler else 2
+
+
+def symlink_atime_class(receipt, oracle):
+    """Compare the complete sec/nsec pair with the prepared stat and host clock."""
+    stat = oracle["stat"]["b7-target"]
+    values = oracle["values"]
+    sec, ns = receipt["sec"], receipt["nsec"]
+    wanted_sec, wanted_ns = stat["atime_sec"], stat["atime_nsec"]
+    before, after = values["realtime-before-ns"], values["realtime-after-ns"]
+    if (any(type(v) is not int for v in (sec, ns, wanted_sec, wanted_ns, before, after))
+            or not 0 <= wanted_ns < 10**9 or not 0 < before <= after):
+        raise ValueError("invalid independent symlink access-time oracle")
+    if not 0 <= ns < 10**9:
+        return 2
+    if (sec, ns) == (wanted_sec, wanted_ns):
+        return 0
+    return 1 if before <= sec * 10**9 + ns <= after else 2
+
+
+
 def collect(directory, groups):
     index = read_json(directory / "index.json") if (directory / "index.json").exists() else {}
     result = {}
@@ -1049,8 +1315,27 @@ def collect(directory, groups):
                 vals[key] = saved_x0_class(saved_x0, entry.get("oracle"))
             except (KeyError, TypeError, ValueError) as error:
                 errors.append(f"invalid saved-x0 receipt: {error}")
+        reset_action = None
+        symlink_atime = None
+        if name == "signal-self-resethand":
+            key = (name, 134, 8, 0, 0)
+            reset_action = {"raw_handler": vals.get(key)}
+            try:
+                vals[key] = reset_action_class(reset_action, entry.get("oracle"))
+            except (KeyError, TypeError, ValueError) as error:
+                errors.append(f"invalid reset disposition receipt: {error}")
+        if name == "file-stat-symlink":
+            sec_key, ns_key = (name, 80, 30, 0, 0), (name, 80, 31, 0, 0)
+            symlink_atime = {"sec": vals.get(sec_key), "nsec": vals.get(ns_key)}
+            try:
+                classified = symlink_atime_class(symlink_atime, entry.get("oracle"))
+                vals[sec_key] = vals[ns_key] = classified
+            except (KeyError, TypeError, ValueError) as error:
+                errors.append(f"invalid symlink access-time receipt: {error}")
+
         result[name] = {"entry": entry, "values": vals, "errors": errors,
-                        "saved_x0": saved_x0,
+                        "saved_x0": saved_x0, "reset_action": reset_action,
+                        "symlink_atime": symlink_atime,
                         "fault": guest_fault(directory / f"{name}.err", entry, g)}
     return result, sorted(set(index) - groups.keys())
 
@@ -1131,7 +1416,7 @@ def compare(args):
     if aextra: errors.append(f"unexpected {args.mode} groups: {aextra}")
     matched = set()
     rows, group_reports = [], {}
-    mutate_label = next(iter(records.values()))["label"] if args.mutate else args.mutate_label
+    mutate_label = args.mutate_label
     if mutate_label and mutate_label not in selected_labels:
         raise ValueError("Negative-control label not in selected category")
     if args.mutate_exit and args.mutate_exit not in groups:
@@ -1159,6 +1444,11 @@ def compare(args):
                 nerrors.append("no independent native blocked-read signal proof")
             if not has_blocked_read_proof(ae.get("oracle")):
                 aerrors.append("no independent translated blocked-read signal proof")
+        if name == "memory-code-warmed-rewrite":
+            if not has_code_rewrite_proof(ne.get("oracle"), "native"):
+                nerrors.append("no independent native warm-before-rewrite proof")
+            if not has_code_rewrite_proof(ae.get("oracle"), args.mode):
+                aerrors.append("no independent translated warm-before-rewrite proof")
         if name == "signal-hot":
             if not has_hot_signal_proof(ne.get("oracle"), "native"):
                 nerrors.append("no independent native own-hot-loop signal proof")
@@ -1172,7 +1462,7 @@ def compare(args):
         known_exit = False
         for key in g["rows"]:
             if records[key]["label"] == mutate_label and key in a["values"]:
-                a["values"][key] = a["values"][key] ^ 1 if args.mutate else args.mutate_value
+                a["values"][key] = args.mutate_value
         for key in g["rows"]:
             row = records[key]
             label = row["label"]
@@ -1250,6 +1540,10 @@ def compare(args):
             group_reports[name].update(native_secondary_cpu=nsecondary, actual_secondary_cpu=asecondary)
         if name == "signal-registers-all":
             group_reports[name].update(native_saved_x0=n["saved_x0"], actual_saved_x0=a["saved_x0"])
+        if name == "signal-self-resethand":
+            group_reports[name].update(native_reset_action=n["reset_action"], actual_reset_action=a["reset_action"])
+        if name == "file-stat-symlink":
+            group_reports[name].update(native_symlink_atime=n["symlink_atime"], actual_symlink_atime=a["symlink_atime"])
         if g["litmus_kernels"]:
             group_reports[name]["litmus_kernels"] = g["litmus_kernels"]
     stale = {key for key in known if key[1] == args.mode} - matched
@@ -1276,6 +1570,10 @@ def valid_observation(row, reference, mode, known, seen=None, group_report=None,
         group = reference["group"]
         if group in QUEUE_GROUPS and group_report.get("queue_proof_valid") is not True:
             return "failed"
+        if group == "memory-code-warmed-rewrite" and (
+                not has_code_rewrite_proof(group_report.get("native_oracle"), "native") or
+                not has_code_rewrite_proof(group_report.get("actual_oracle"), mode)):
+            return "failed"
         if group in ("signal-interrupt", "signal-restart-read") and (
                 not has_blocked_read_proof(group_report.get("native_oracle")) or
                 not has_blocked_read_proof(group_report.get("actual_oracle"))):
@@ -1298,6 +1596,18 @@ def valid_observation(row, reference, mode, known, seen=None, group_report=None,
                     clazz = saved_x0_class(receipt, group_report[side + "_oracle"])
                     if (receipt["getpid"] != observed[(group, 172, 100, 0, 0)] or
                             clazz != row.get(side)):
+                        return "failed"
+                if reference["label"] == "signal-self-resethand/rt_sigaction/8/t0/r0":
+                    clazz = reset_action_class(group_report[side + "_reset_action"],
+                                               group_report[side + "_oracle"])
+                    if clazz != row.get(side) or clazz != observed[(group, 134, 8, 0, 0)]:
+                        return "failed"
+                if reference["label"] in ("file-stat-symlink/fstat/30/t0/r0",
+                                          "file-stat-symlink/fstat/31/t0/r0"):
+                    clazz = symlink_atime_class(group_report[side + "_symlink_atime"],
+                                               group_report[side + "_oracle"])
+                    if (clazz != row.get(side) or clazz != observed[(group, 80, 30, 0, 0)]
+                            or clazz != observed[(group, 80, 31, 0, 0)]):
                         return "failed"
                 if resolve_expected(reference["expected"], group_report["native_oracle"],
                                     group_report["actual_oracle"], side, observed, group) != expected:
@@ -1356,7 +1666,7 @@ def observation_snapshot(spec):
     for name, case in cases.items():
         add({"kind": "exit", "group": name, "argument": str(case["argument"]),
              "expected": case["exit"], "covers": checked_covers(case["covers_exit"])})
-    for row in spec["records"]:
+    for row in spec_records(spec):
         val = row["expected"]
         if isinstance(val, str): val = int(val, 0)
         add({"kind": "record", "group": row["group"], "syscall": row["syscall"],
@@ -1439,6 +1749,8 @@ def observation_regressions(previous_path, current_path, changes_path,
     new_kernels = warmed_litmus_requirements(current_spec)
     if any(new_kernels.get(name) != kernels for name, kernels in old_kernels.items()):
         failures.append("Baseline warmed litmus kernel requirements removed or changed")
+    if code_rewrite_requirements(previous_spec) - code_rewrite_requirements(current_spec):
+        failures.append("Baseline owned code rewrite proof requirement removed")
     inherited = change_entries(previous_changes_path)
     active = change_entries(changes_path)
     allowed = {}
@@ -1636,6 +1948,27 @@ def summarize(args):
             else:
                 warmed_controls.append(f"- {name}: missing-kernel receipt rejected")
 
+    rewrite_lines = []
+    if "memory-code-warmed-rewrite" in groups:
+        for mode, report in reports.items():
+            case = report["groups"].get("memory-code-warmed-rewrite", {})
+            native, actual = case.get("native_oracle"), case.get("actual_oracle")
+            if not has_code_rewrite_proof(native, "native"):
+                failures.append(f"{mode}: no independent native owned-code warm-before-rewrite proof")
+            if not has_code_rewrite_proof(actual, mode):
+                failures.append(f"{mode}: no independent translated owned-code warm-before-rewrite proof")
+                continue
+            if mode != "two-gear":
+                continue
+            proof = actual["code-rewrite-proof"]
+            address = proof["address"]
+            rewrite_lines.append(f"- two-gear: exact ordinary return span [0x{address:x},0x{address+8:x}) "
+                                 f"covered before rewrite by {proof['installed']}")
+            broken = dict(actual, **{"code-rewrite-proof": dict(proof, installed=None)})
+            if has_code_rewrite_proof(broken, mode):
+                failures.append("Owned code rewrite accepted missing installed-heavy proof")
+            else:
+                rewrite_lines.append("- negative control: removing installed span from actual receipt rejected")
     refs, refs_by_group, values_by_group = {}, {}, {}
     for mode, report in reports.items():
         seen, by_group = {}, {}
@@ -1704,6 +2037,9 @@ def summarize(args):
                                 f"- {mode}/{name}/{side}: attempt {attempt['attempt']}/{count}, "
                                 f"PID={attempt['pid']}, sleeping={values.get((name, 98, 55, 0, 0))}, "
                                 f"(46,47,48)={triplet}, "
+                                f"operations={values.get((name, 98, 56, 0, 0))}, "
+                                f"returns={[values.get((name, 98, i, 0, 0)) for i in range(57, 60)]}, "
+                                f"before-wait={[values.get((name, 98, i, 0, 0)) for i in range(60, 63)]}, "
                                 f"{queue_attempt_status(name, groups[name], records, attempt)}")
                         except (KeyError, TypeError, ValueError):
                             queue_lines.append(f"- {mode}/{name}/{side}: invalid raw attempt")
@@ -1871,6 +2207,7 @@ def summarize(args):
                      f"{states.count('failed')} unexpected wrong, {states.count('not run')} missing values; "
                      f"{len(records)} scheduled observations plus {len(groups)} independent named-case exits.")
     lines += ["", "## Queued futex observations (all attempts, final clean required)"] + queue_lines
+    lines += ["", "## Warmed ordinary own-code rewrite proof"] + rewrite_lines
     lines += ["", "## Independently pinned getcpu observations"] + cpu_lines
     lines += ["", "## Saved x0 in ordinary self-signal receipts"] + saved_x0_lines
     lines += ["", "## Warmed litmus exact installed-heavy access spans"] + warmed_lines
@@ -1958,7 +2295,7 @@ def main():
     p = commands.add_parser("compare")
     for name in ("spec", "inventory", "native", "actual"): p.add_argument(name, type=Path)
     p.add_argument("--mode", choices=("native", *MODES), required=True)
-    p.add_argument("--result", type=Path); p.add_argument("--mutate", action="store_true")
+    p.add_argument("--result", type=Path)
     p.add_argument("--category"); p.add_argument("--mutate-label")
     p.add_argument("--mutate-value", type=int, default=-1); p.add_argument("--mutate-exit")
     p = commands.add_parser("summarize")

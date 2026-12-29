@@ -500,16 +500,27 @@ or whole-run acceptance. Shipping build and pinned SHA gate are
 unchanged. No local compilation or testing is performed.
 
 
-## Batch 9 first ordinary value measurement (C9)
+## Batch 9 ordinary value measurement and ANGLE usage fix (C9)
 
-This is the first measurement of previously pending named JNI operations
-and ordinary EGL/GLES/Vulkan dynamic procedures. The original C9 base
-was ModAVD/ModAVDDigitalis#72 (main ccad2d0f), now merged with the
-complete-source main 8e8d19db (#64, including #75/#77/#78). The
-existing checked/pending ledger (7,380 / 10,316 / 17,696 required) and
-all earlier test paths remain unchanged in this first measurement.
-Candidates, unsupported lookups, incomplete results, and ordinary value
-differences are separate; no candidate is represented as already passed.
+This measures previously pending named JNI operations and ordinary
+EGL/GLES/Vulkan dynamic procedures. The original C9 base was
+ModAVD/ModAVDDigitalis#72 (main ccad2d0f), then complete-source main
+8e8d19db (#64, including #75/#77/#78), now main 8db2eb6e (#70).
+The current main declares 7,384 checked and 10,317 pending named items
+(17,701 total). C9 candidates remain in the pending list until the
+corrected-head remeasurement; the declaration is not receipt evidence.
+
+The first complete four-group hosted measurement was run 52510545478,
+head b9faf858: all groups compiled; 3,907 of 3,909 candidates matched
+both exact vectors (JNI 234/234, EGL0 1,720/1,722, EGL1 1,722/1,722,
+Vulkan 231/231), zero actual null/unsupported lookups and all 16 actual
+negative controls failed as intended. Only the two pixel-local-storage
+ANGLE functions had value differences, both at the trailing usage
+argument. The two ordinary GLbitfield forwarding signatures are now
+corrected. The new head must repeat all 3,909 exact raw comparisons
+before any registration is accepted; unsupported/missing or mismatching
+receipts cannot make the retest pass. Detailed measured evidence and
+static catalogue comparison are in mock/PENDING-ABI.md.
 
 * The JNI catalogue has 229 JNIEnv slots plus all five JavaVM slots.
   Its ordered signatures agree with the Android17 public JNI header
@@ -572,10 +583,12 @@ differences are separate; no candidate is represented as already passed.
   `component-files.txt`; the generated binary archive retains its
   internal SHA256SUMS receipt.
 
-The first candidate run covers 3,909 keys / 7,818 intended vectors, but
-only exact independently verified hosted results can change the ledger
-in a subsequent reviewed registration. Refer to mock/PENDING-ABI.md and
-the named catalogues for all omitted forms.
+The first complete candidate run observed all 3,909 keys / 7,818
+vectors. Exactly 3,907 keys matched and two did not. The corrected
+source does not constitute a result: the strict independent C9 summary
+now requires all 3,909 exact matches, and the subsequent registration
+must use verify_raw against fresh hosted receipts. Refer to
+mock/PENDING-ABI.md and the named catalogues for the still-pending forms.
 
 
 ### C9 pre-measurement review: independent argument slots

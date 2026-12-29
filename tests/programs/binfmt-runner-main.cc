@@ -16,9 +16,20 @@
 
 int main(int argc, char* argv[], char* envp[]) {
   // Host-only prefix: original environment length and kernel filename.
-  if (argc != 5 || std::strcmp(argv[3], "./b6-arm-target") != 0 ||
-      (std::strcmp(argv[4], "b6-arm-replacement") != 0 &&
-       std::strcmp(argv[4], "b6-arm-replacement-empty") != 0)) {
+  const char* name = nullptr;
+  if (argc == 5) {
+    if (!std::strcmp(argv[4], "b6-arm-replacement") ||
+        !std::strcmp(argv[4], "b6-arm-replacement-empty")) {
+      name = "./b6-arm-target";
+    } else if (!std::strcmp(argv[4], "b7-replace-basename")) {
+      name = "arm-target";
+    } else if (!std::strcmp(argv[4], "b7-replace-label")) {
+      name = "ordinary-worker";
+    } else if (!std::strcmp(argv[4], "b7-replace-text-name")) {
+      name = "./display-name.txt";
+    }
+  }
+  if (!name || std::strcmp(argv[3], name) != 0) {
     std::fputs("B6 exec fixture environment not prepared: unexpected runner arguments\n", stderr);
     return 125;
   }

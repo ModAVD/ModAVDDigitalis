@@ -165,7 +165,7 @@ static unsigned char b4_stacks[B4_THREADS][65536] __attribute__((aligned(16)));
 static int b4_ptid[B4_THREADS], b4_ctid[B4_THREADS];
 static int b4_ready[B4_THREADS];
 static unsigned b4_worker_kind;
-static volatile unsigned b4_add_start, b4_wait_finished;
+static volatile unsigned b4_add_start, b4_wait_finished, b4_wait_entering;
 static volatile unsigned b4_total, b4_turn, b4_token;
 static volatile unsigned b4_epoch, b4_done[B4_THREADS], b4_read[B4_THREADS];
 static volatile unsigned b4_x, b4_y, b4_payload, b4_flag, b4_ack;
@@ -205,6 +205,7 @@ static void b4_wait_acquire(volatile unsigned *p, unsigned value) {
  * 6 = bitset wait, 7 = wait for requeue. Each child records its own values. */
 void b4_worker(unsigned index) {
     if (b4_worker_kind != 6) __atomic_store_n(&b4_ready[index], 1, __ATOMIC_RELEASE);
+    if (b4_worker_kind >= 8) { b7_worker(index); return; }
     if (b4_worker_kind == 1) {
         /* Both real workers announce readiness before the parent opens the gate. */
         b4_wait_acquire(&b4_add_start, 1);
@@ -261,6 +262,7 @@ void b4_worker(unsigned index) {
         REC_T(futex, 40, 1, 0, result);
     } else if (b4_worker_kind == 7) {
         const struct __kernel_timespec deadline = {3, 0};
+        b4_release(&b4_wait_entering, 1);
         long result = SYS(futex, &b4_wait_a, FUTEX_WAIT, 3, &deadline, 0, 0);
         b4_release(&b4_wait_finished, 1);
         REC_T(futex, 45, 1, 0, result);
@@ -399,17 +401,41 @@ static void check_futex_queue(unsigned kind, int command) {
         REC(futex, 54, b4_acquire(&b4_wait_finished));
         result = SYS(futex, &b4_wait_a, FUTEX_WAKE_BITSET, 1, 0, 0, 4);
     } else {
-        /* Readiness is announced before FUTEX_WAIT; do not touch the queue
-         * until the owned worker is actually sleeping. A zero return from
-         * the tested command is not retried within this process. */
+        /* Readiness is announced before FUTEX_WAIT. S by itself might be
+         * a transient pre-call sleep. A zero may be retried only when the
+         * worker's own immediately-before-call marker is still unset and
+         * both owned words remain unchanged. A zero after the marker is
+         * not proof of this race and remains a failing value. WAKE_OP is
+         * not idempotent (it writes the second word); never replay it. */
         int state = b4_wait_for_sleep(tid);
         REC(futex, 55, state);
         if (state != 'S') finish(145);
-        if (command == FUTEX_WAKE_OP)
-            result = SYS(futex, &b4_wait_a, FUTEX_WAKE_OP, 1, 0, &b4_wait_b,
-                         FUTEX_OP(FUTEX_OP_SET, 8, FUTEX_OP_CMP_EQ, 6));
-        else
-            result = SYS(futex, &b4_wait_a, command, 0, 1, &b4_wait_b, 3);
+        long returns[3] = {-1000, -1000, -1000};
+        int before_wait[3] = {-1000, -1000, -1000};
+        unsigned count = 0;
+        const struct __kernel_timespec settle = {0, 5000000};
+        do {
+            if (command == FUTEX_WAKE_OP)
+                result = SYS(futex, &b4_wait_a, FUTEX_WAKE_OP, 1, 0, &b4_wait_b,
+                             FUTEX_OP(FUTEX_OP_SET, 8, FUTEX_OP_CMP_EQ, 6));
+            else
+                result = SYS(futex, &b4_wait_a, command, 0, 1, &b4_wait_b, 3);
+            returns[count] = result;
+            before_wait[count] = (result == 0 && command != FUTEX_WAKE_OP &&
+                                  !b4_acquire(&b4_wait_entering) &&
+                                  !b4_acquire(&b4_wait_finished) &&
+                                  b4_wait_a == 3 && b4_wait_b == 6);
+            ++count;
+            if (!before_wait[count - 1] || count == 3) break;
+            (void)SYS(nanosleep, &settle, 0, 0, 0, 0, 0);
+            if (b4_wait_for_sleep(tid) != 'S' ||
+                b4_acquire(&b4_wait_finished)) break;
+        } while (1);
+        REC(futex, 56, count);
+        for (unsigned i = 0; i < 3; ++i) {
+            REC(futex, 57 + i, returns[i]);
+            REC(futex, 60 + i, before_wait[i]);
+        }
     }
     if (kind == 6) {
         REC(futex, 42, result);

@@ -67,8 +67,13 @@ def summarize(root,inventory):
     from c9_procs import cases as proc_cases, GROUPS as PROC_GROUPS
     expected=set(jni_cases()).union(*(set(proc_cases(g)) for g in PROC_GROUPS))
     if all_keys!=expected: bad.append(f"Candidate union missing={len(expected-all_keys)} extra={len(all_keys-expected)}")
-    print(f"C9 first measurement: {len(all_keys)} / {len(expected)} candidates; {dict(total)}")
-    print("Candidate measurements remain pending until independently accepted and registered.")
+    print(f"C9 measurement: {len(all_keys)} / {len(expected)} candidates; {dict(total)}")
+    # The first full run had two genuine value differences. The retest
+    # after their ordinary usage-argument correction must establish all
+    # exact values, not just absence of mismatches among non-null lookups.
+    if total.get("observed", 0) != len(expected):
+        bad.append(f"C9 exact observed values {total.get('observed', 0)} / {len(expected)}")
+    print("Only all exact fresh raw values can satisfy the retest; declaration is not evidence.")
     for failure in bad: print(failure,file=sys.stderr)
     return bool(bad)
 

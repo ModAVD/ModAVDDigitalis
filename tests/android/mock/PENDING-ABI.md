@@ -140,8 +140,13 @@ pointers. The 527 excluded names remain in the pending list. A genuinely
 null product lookup is reported with the lookup call count and source
 registration path as an unsupported result, neither a value pass nor
 a value failure. All 234 JNI named slots are separately selected.
-Candidate registration count 3,909; not yet measured or accepted,
-and none is moved out of the verified pending ledger in the initial run.
+Candidate count 3,909. In the first complete hosted run 52510545478
+(head b9faf858), all groups compiled and all 3,909 keys produced both
+vectors. 3,907 matched, two had exact value differences, and none was
+unsupported. All 16 actual negative controls passed their failure tests.
+All 3,909 remain pending until the corrected head establishes their
+exact successful raw values. The 527 excluded dynamic names remain
+outside the C9 ordinary scope.
 
 
 ### Explicit C9 local buffer/input exceptions
@@ -232,3 +237,55 @@ target test-only module and unchanged copied files outside that module.
 It also verifies the lexical guards on the resulting written sources.
 Only the full hosted compile and run establishes actual link success
 and ordinary values.
+### C9 first complete value result and ordinary ANGLE correction
+
+The third full attempt (run 52510545478, head
+b9faf8586233e486f65c77685ddb654570bb01cf) has the independent raw summary
+in the C9 summary artifact 18142213611 and job 162475541339:
+
+| Group | exact observed | exact mismatches | actual negative GTests |
+| --- | ---: | ---: | ---: |
+| JNI | 234 | 0 | 1 |
+| EGL0 | 1720 | 2 | 5 |
+| EGL1 | 1722 | 0 | 5 |
+| Vulkan | 231 | 0 | 5 |
+| Total | 3907 | 2 | 16 |
+
+There were no unsupported lookups and no missing candidate receipts.
+Both different values are ordinary public scalar arguments, not a
+fixture expectation change. The independent raw summary records:
+
+| Ordinary function | vector 0 expected usage / actual | vector 1 expected usage / actual |
+| --- | --- | --- |
+| glFramebufferMemorylessPixelLocalStorageANGLE | 0x12347 / 0x2f0b6c80 | 0x81234569 / 0x2f0b6c80 |
+| glFramebufferTexturePixelLocalStorageANGLE | 0x12349 / 0x5 | 0x8123456b / 0x5 |
+
+The public ANGLE registry at 3520225609ec9b75e347a52147aa219cd7cab44f
+contains the added GLbitfield usage; ANGLE change 380919fd introduced
+it. The actual extra table in
+src/binary_translation/android_api/digitalis_extra_proxy/digitalis_extra_libegl_trampolines.cc
+still used the former two- and four-argument signatures. This correction
+uses the existing GLbitfield_t alias for the third and fifth arguments.
+The previous ANGLE version ignores the extra argument. The independent
+test expected values and actual receipt comparisons are unchanged.
+
+Static public-signature comparison: the 81 named ANGLE/CHROMIUM rows in
+the Digitalis extra forwarding sources are in that one EGL file. 80
+ordinary WrapAs rows were compared against the pinned ANGLE gl/egl XML
+(and eglGetMscRateANGLE against the pinned Khronos EGL XML); scalar width,
+signedness, ordering and public pointer ABI type agree in the 78 other
+rows. The two corrected rows now also agree statically. Pointer pointee
+semantics are not inferred from that ABI comparison. The one custom
+glBlobCacheCallbacksANGLE callback signature and its SetProc/GetProc
+declarations agree with the ANGLE XML typedefs; it remains outside this
+ordinary measured batch. No other mismatching signature was found or
+changed. This is a static declaration comparison, not device callback,
+structure or graphics-operation verification.
+
+The corrected-head C9 summary must reparse all independent actual raw
+receipts and require all 3,909 to be observed and equal, retaining the
+16 real negative controls. An unsupported or unexecuted candidate
+cannot satisfy this gate. No candidate is registered from the old head
+alone; after the full retest the registration uses verify_raw and the
+normal monotonic Android coverage gate. The 527 excluded forms stay
+pending, as do the other main pending entries outside this batch.
