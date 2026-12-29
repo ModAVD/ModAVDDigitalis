@@ -15,8 +15,11 @@ import re
 HERE=Path(__file__).resolve().parent
 META=json.loads((HERE/"c10-complex.json").read_text())
 SPECIAL=json.loads((HERE/"c10-special.json").read_text())
-ROWS=META["commands"]+SPECIAL["commands"]
-TYPES={**META["types"],**SPECIAL["types"]}
+MORE=json.loads((HERE/"c10-more.json").read_text())
+KNOWN=json.loads((HERE/"c10-known-chains.json").read_text())
+CHAINS=KNOWN["chains"]
+ROWS=META["commands"]+SPECIAL["commands"]+MORE["commands"]
+TYPES={**META["types"],**SPECIAL["types"],**MORE["types"],**KNOWN["types"]}
 GROUPS=tuple(f"vx{i}" for i in range(6))
 NAME=re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 COUNT_TYPES={"uint32_t","uint64_t","size_t","VkDeviceSize"}
@@ -142,7 +145,8 @@ def structs():
         done.add(t)
         if TYPES[t].get("special"):return
         for m in ms:
-            if m["name"] not in ("pNext","sType"):emit(m["base"])
+            if m["name"] not in ("pNext","sType") and m.get("special")!="nullopaque":emit(m["base"])
+        for node in CHAINS.get(t,[]):emit(node)
         typ=public(t)
         groups=groups_for([m for m in ms if m["name"]!="pNext"])
         out.extend([f"template<> struct CFields<{typ}> {{",
@@ -158,16 +162,31 @@ def structs():
                 out.append(f"{field}=::{m['stype']};")
             elif m["depth"]:continue
             elif m.get("special")=="shaderbytes":out.append(f"{field}=sizeof(kShaderWords);")
+            elif m.get("special")=="representation_size":out.append(f"if(!p.values.output){field}=p.values.seed?8u:0u;")
+            elif t=="VkPipelineExecutableInternalRepresentationKHR" and n=="isText":out.append(f"{field}=0;")
+            elif t=="VkRayTracingShaderGroupCreateInfoKHR" and n=="type":out.append(f"{field}=::VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;")
+            elif t=="VkRayTracingShaderGroupCreateInfoKHR" and n=="generalShader":out.append(f"{field}=0;")
+            elif t=="VkRayTracingShaderGroupCreateInfoKHR" and n in ("closestHitShader","anyHitShader","intersectionShader"):out.append(f"{field}=VK_SHADER_UNUSED_KHR;")
+            elif t=="VkMicromapUsageEXT" and n=="format":out.append(f"{field}=p.values.seed?2u:1u;")
+            elif t=="VkMicromapBuildInfoEXT" and n=="usageCountsCount":out.append(f"{field}=p.variation==0?0u:p.variation==1?1u:3u;")
             elif t=="VkPipelineMultisampleStateCreateInfo" and n=="rasterizationSamples":
                 out.append(f"{field}=p.variation==2?::VK_SAMPLE_COUNT_64_BIT : ::VK_SAMPLE_COUNT_1_BIT;")
             elif n in groups:
-                out.append(f"{field}=Count(p.variation,{str(optional(m)).lower()},slot++);")
+                nested_out=any(linked(q)==n and q.get("special")=="nestedoutput" for q in ms)
+                if nested_out:out.append(f"if(!p.values.output){field}=Count(p.variation,true,slot++);else ++slot;")
+                else:out.append(f"{field}=Count(p.variation,{str(optional(m)).lower()},slot++);")
             elif m["array"]:
                 out.append(f"Each({field},[&](auto& e){{{scalar_fill(m['base'],'e','p','slot')}}});")
                 if m["base"]=="char":out.append(f"{field}[std::size({field})-1]=0;")
             else:
                 small=any(k in n.lower() for k in ("count","index","level","layer"))
                 out.append(scalar_fill(m["base"],field,"p","slot",small))
+        if t in ("VkImageToMemoryCopy","VkMemoryToImageCopy"):
+            out.extend(["x.memoryRowLength=0;x.memoryImageHeight=0;",
+                        "x.imageSubresource={::VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};",
+                        "x.imageOffset={0,0,0};x.imageExtent={1+p.values.seed,2,1};"])
+        if t=="VkCopyImageToMemoryInfo":out.append("x.srcImageLayout=::VK_IMAGE_LAYOUT_GENERAL;x.flags=0;")
+        if t=="VkCopyMemoryToImageInfo":out.append("x.dstImageLayout=::VK_IMAGE_LAYOUT_GENERAL;x.flags=0;")
         for m in ms:
             n=m["name"];field=f"x.{n}"
             if n=="pNext" or not m["depth"]:continue
@@ -178,11 +197,29 @@ def structs():
             elif special=="returnedtext":out.append(f"{field}=ReturnedText(p);")
             elif special=="ownedopaque":out.append(f"Scalar({field},p.values,slot);")
             elif special=="presentresults":out.append(f"{field}=OwnedArray<::VkResult>(p,{length},slot,[](auto& e,unsigned&){{e=::VK_SUCCESS;}});")
+            elif special=="nullopaque":out.append(f"{field}=nullptr;")
+            elif special=="usage_direct":out.append(f"{field}=p.variation==2?nullptr:OwnedArray<::VkMicromapUsageEXT>(p,{length},slot,[&](auto& e,unsigned& cursor){{{scalar_fill(m['base'],'e','p','cursor')}}});")
+            elif special=="usage_indirect":out.append(f"{field}=p.variation!=2?nullptr:OwnedPointerArray<::VkMicromapUsageEXT>(p,{length},slot,[&](auto& e,unsigned& cursor){{{scalar_fill(m['base'],'e','p','cursor')}}});")
+            elif special=="nestedoutput":
+                ref=linked(m);base=public(m["base"])
+                out.append(f"if(!p.values.output){field}=OwnedArray<{base}>(p,{length},slot,[&](auto& e,unsigned& cursor){{{scalar_fill(m['base'],'e','p','cursor')}}});")
+                out.append(f"else if({field}&&{length}<=3)for(unsigned j=0;j<{length};++j){{{scalar_fill(m['base'],field+'[j]','p','slot')}}}else if(!{field}&&x.{ref}==0)x.{ref}=2;")
+            elif special=="representation":out.append(f"if(!p.values.output){field}=RepresentationData(p,slot);else WriteRepresentation(x,p);")
+            elif special in ("pixels_input","pixels_output"):out.append(f"{field}=OwnedPixels(p,slot);")
             elif k=="text":out.append(f"{field}=OwnedText(p,slot);")
             elif k=="texts":out.append(f"{field}=OwnedTextArray(p,{length},slot);")
             else:
                 base="uint8_t" if k=="bytes" else m["base"]
                 out.append(f"{field}=OwnedArray<{public(base)}>(p,{length},slot,[&](auto& e,unsigned& cursor){{{scalar_fill(base,'e','p','cursor')}}});")
+        if t in CHAINS:
+            out.append("if(!p.values.output&&p.arena){x.pNext=nullptr;")
+            for i,node in enumerate(CHAINS[t]):
+                out.append(f"if(p.variation>{i}){{auto* node{i}=p.arena->Make<{public(node)},1>();")
+                out.append(f"CFields<{public(node)}>::Fill(*node{i},p,slot);node{i}->pNext=nullptr;")
+                prev="x.pNext" if i==0 else f"node{i-1}->pNext"
+                out.append(f"{prev}=node{i};")
+            out.extend("}" for _ in CHAINS[t])
+            out.append("}")
         out.extend(["}",f"static void Read(const {typ}& x,Words& w) {{","(void)x;(void)w;"])
         for m in ms:
             n=m["name"];field=f"x.{n}"
@@ -197,12 +234,26 @@ def structs():
                 elif special=="samplemask":out.append(f"ReadArray({field},MaskWords(x.rasterizationSamples),w,[](auto e,Words& dst){{dst.push_back(Bits(e));}});")
                 elif special=="ownedopaque":out.append(f"w.push_back(Bits({field}));")
                 elif special=="returnedtext":out.append(f"w.push_back(Bits({field}));ReadText({field},w);")
+                elif special=="nullopaque":out.append(f"w.push_back({field}!=nullptr);")
+                elif special=="usage_indirect":out.append(f"ReadPointerArray({field},{length},w,[](const auto& e,Words& d){{{read(m['base'],'e','d')}}});")
+                elif special=="representation":out.append("ReadRepresentation(x,w);")
+                elif special in ("pixels_input","pixels_output"):out.append(f"ReadPixels({field},x.imageExtent,w,true);")
                 elif k=="text":out.append(f"ReadText({field},w);")
                 elif k=="texts":out.append(f"ReadTextArray({field},{length},w);")
                 else:
                     base="uint8_t" if k=="bytes" else m["base"]
                     ptr=f"static_cast<const uint8_t*>({field})" if k=="bytes" else field
                     out.append(f"ReadArray({ptr},{length},w,[&](const auto& e,Words& dst){{{read(base,'e','dst')}}});")
+        if t in CHAINS:
+            out.append("const void* next=x.pNext;")
+            for node in CHAINS[t]:
+                stype=next(m["stype"] for m in members(node) if m.get("stype"))
+                out.append("w.push_back(next!=nullptr);")
+                out.append("if(!next)return;")
+                out.append(f"const bool {node}_known=ReadNode<{public(node)}>(next,::{stype});w.push_back({node}_known);if(!{node}_known)return;")
+                out.append(f"const auto& typed=*static_cast<const {public(node)}*>(next);".replace("typed",node+"_typed"))
+                out.append(f"CFields<{public(node)}>::Read({node}_typed,w);next={node}_typed.pNext;")
+            out.append("w.push_back(next==nullptr);")
         out.append("}")
         if t=="VkPresentInfoKHR":
             out.extend([f"static void ReadInput(const {typ}& x,Words& w) {{",
@@ -212,10 +263,22 @@ def structs():
                         "ReadArray(x.pSwapchains,Extent(x.swapchainCount),w,[](auto e,Words& d){d.push_back(Bits(e));});",
                         "ReadArray(x.pImageIndices,Extent(x.swapchainCount),w,[](auto e,Words& d){d.push_back(Bits(e));});",
                         "w.insert(w.end(),{x.pResults!=nullptr,Extent(x.swapchainCount)});", "}"])
+        if t=="VkImageToMemoryCopy":
+            out.extend([f"static void ReadInput(const {typ}& x,Words& w) {{",
+                        "w.insert(w.end(),{Bits(x.sType),x.pNext!=nullptr});ReadPixels(x.pHostPointer,x.imageExtent,w,false);",
+                        "w.insert(w.end(),{x.memoryRowLength,x.memoryImageHeight});",
+                        "CFields<::VkImageSubresourceLayers>::Read(x.imageSubresource,w);",
+                        "CFields<::VkOffset3D>::Read(x.imageOffset,w);CFields<::VkExtent3D>::Read(x.imageExtent,w);", "}"])
+        if t=="VkCopyImageToMemoryInfo":
+            out.extend([f"static void ReadInput(const {typ}& x,Words& w) {{",
+                        "w.insert(w.end(),{Bits(x.sType),x.pNext!=nullptr,Bits(x.flags),Bits(x.srcImage),Bits(x.srcImageLayout),x.regionCount});",
+                        "ReadArray(x.pRegions,Extent(x.regionCount),w,[](const auto& e,Words& d){CFields<::VkImageToMemoryCopy>::ReadInput(e,d);});", "}"])
         out.extend([f"static void Header(const {typ}& x,Words& w) {{","(void)x;(void)w;"])
         for m in ms:
             if m["name"]=="pNext":out.append("w.push_back(x.pNext!=nullptr);")
             elif m.get("stype"):out.append("w.push_back(Bits(x.sType));")
+            elif m.get("special")=="nestedoutput":out.append(f"w.insert(w.end(),{{Bits(x.{linked(m)}),x.{m['name']}!=nullptr}});")
+            elif m.get("special")=="representation":out.append("w.insert(w.end(),{Bits(x.dataSize),x.pData!=nullptr});")
         out.extend(["}","};"])
     for t in sorted(TYPES):emit(t)
     return "\n".join(out+["}",""])
@@ -234,7 +297,7 @@ def variant_count(t,seen=None):
     if t in seen:return 1
     seen.add(t)
     special=TYPES.get(t,{}).get("special")
-    result={"clearvalue":4,"clearcolor":3,"performance":5,"statistic":4}.get(special,1)
+    result=max(3 if t in CHAINS else 1,{"clearvalue":4,"clearcolor":3,"performance":5,"statistic":4}.get(special,1))
     for m in members(t) or []:
         if m.get("special")=="samplemask":result=max(result,3)
         if m["name"] not in ("pNext","sType"):result=max(result,variant_count(m["base"],seen))
@@ -326,6 +389,8 @@ def emit_case(row,group,key,test,negative=False):
         elif a["depth"] and k!="opaquevalue":o.append(f"for(auto& x:a{i}.data){{{fill_storage(a,'x','p','slot')}}}")
         else:o.append(fill_storage(a,f"a{i}","p","slot"))
         o.append("}")
+        if row["name"]=="vkGetMicromapBuildSizesEXT" and a["name"]=="buildType":
+            o.append(f"a{i}=::VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_KHR;")
     for ref,slots in grp.items():
         first=ref.split("->")[0]
         idx=next(i for i,a in enumerate(args) if a["name"]==first)
@@ -346,7 +411,7 @@ def emit_case(row,group,key,test,negative=False):
         if k=="texts":o.append(f"ReadTextArray({n}?a{i}.data.data():nullptr,{n},w);");continue
         o.extend([f"{{const unsigned n={n};w.insert(w.end(),{{n!=0,n}});",
                   "for(unsigned j=0;j<n;++j){"])
-        if a["base"]=="VkPresentInfoKHR":o.append(f"CFields<::VkPresentInfoKHR>::ReadInput(a{i}.data[j],w);")
+        if a["base"] in ("VkPresentInfoKHR","VkCopyImageToMemoryInfo"):o.append(f"CFields<{public(a['base'])}>::ReadInput(a{i}.data[j],w);")
         elif a["constant"] or a["name"] in count_args:o.append(read_storage(a,f"a{i}.data[j]","w"))
         else:o.append(f"CFields<{header_type(a)}>::Header(a{i}.data[j],w);")
         o.extend(["}}"])
@@ -354,6 +419,8 @@ def emit_case(row,group,key,test,negative=False):
     for i,a in enumerate(args):
         if a["base"]=="VkPresentInfoKHR":
             o.append(f"PresentResults(a{i}.data[0],seed);");continue
+        if a["base"]=="VkCopyImageToMemoryInfo":
+            o.append(f"WritePixels(a{i}.data[0],seed);");continue
         if not a["depth"] or a["constant"] or kind(a)=="opaquevalue" or a["name"] in count_args:continue
         n=top_count(row,i)
         o.append(f"{{unsigned slot={1+400*i};const unsigned n={n};for(unsigned j=0;j<n;++j){{{fill_storage(a,f'a{i}.data[j]','p','slot')}}}}}")
@@ -381,7 +448,7 @@ def emit_case(row,group,key,test,negative=False):
         ptr=hostptr(a,i)
         o.extend([f"{{const unsigned n={n};host.insert(host.end(),{{h{i}!=nullptr,n}});",
                   f"if(h{i}&&n<=3)for(unsigned j=0;j<n;++j){{"])
-        if a["base"]=="VkPresentInfoKHR":o.append(f"CFields<::VkPresentInfoKHR>::ReadInput({ptr}[j],host);")
+        if a["base"] in ("VkPresentInfoKHR","VkCopyImageToMemoryInfo"):o.append(f"CFields<{public(a['base'])}>::ReadInput({ptr}[j],host);")
         elif a["constant"] or a["name"] in count_args:o.append(read_storage(a,f"{ptr}[j]","host"))
         else:o.append(f"CFields<{header_type(a)}>::Header({ptr}[j],host);")
         o.extend(["}}"])
@@ -389,6 +456,8 @@ def emit_case(row,group,key,test,negative=False):
     for i,a in enumerate(args):
         if a["base"]=="VkPresentInfoKHR":
             o.append(f"if(h{i})PresentResults(*h{i},seed);");continue
+        if a["base"]=="VkCopyImageToMemoryInfo":
+            o.append(f"if(h{i})WritePixels(*h{i},seed);");continue
         if not a["depth"] or a["constant"] or kind(a)=="opaquevalue" or a["name"] in count_args:continue
         ptr=hostptr(a,i,True);n=top_count(row,i,True)
         o.append(f"{{unsigned slot={1+400*i};const unsigned n={n};if(h{i}&&n<=3)for(unsigned j=0;j<n;++j){{{fill_storage(a,f'{ptr}[j]','p','slot')}}}}}")
@@ -414,12 +483,12 @@ def emit_case(row,group,key,test,negative=False):
             n=top_count(row,i,False,"guest.")
             o.append(f"frame.Put({n}?guest.a{i}.data.data():nullptr);")
         else:o.append(f"frame.Put(guest.a{i});")
-    direct=row["route"]=="direct";rt=route(row)
+    direct=row["route"]=="direct";rt=route(row);named=direct and row.get("extra",False)
     handle="0" if direct or rt=="Global" else "Bits(handles.at(16380).data())"
     o.extend([f"const auto target=Bits(&Fake);const uintptr_t handle={handle};",
               f'auto lookup=Lookup("{row["name"]}",target,Route::{rt},handle,{str(direct).lower()});',
-              "const bool invoked=lookup.pc==target&&frame.Invoke(lookup.pc);",
-              f"Words e{{{0 if direct else 1},1,handle,target,1}};Append(e,Frame::ExpectedEntry());",
+              "const bool invoked=lookup.pc==target&&"+("InvokeNamed(frame,lookup.pc);" if named else "frame.Invoke(lookup.pc);"),
+              f"Words e{{{0 if direct else 1},1,handle,target,1}};Append(e,{'ExpectedNamedEntry()' if named else 'Frame::ExpectedEntry()'});",
               f"e.push_back(ExpectedResult<{result}>(Pattern{{seed,1}}));e.push_back(want.size());Append(e,want);Append(e,expected.After());",
               "Words a{lookup.count,lookup.name_ok,lookup.handle,lookup.pc,invoked};",
               f"Append(a,frame.entry);a.push_back(frame.Result<{result}>());a.push_back(host.size());Append(a,host);Append(a,guest.After());",
@@ -440,7 +509,7 @@ def fixture_sources(bt,api,group,catalog):
             match=re.search(r'\{"'+re.escape(n)+r'"\s*,\s*([^,\n]+)',table)
             if not match or match[1].strip()!="DoCustomTrampolineWithThunk_"+n:
                 raise ValueError(f"Actual ordinary direct Vulkan wrapper changed: {n}")
-        elif "handwritten" not in catalog[r["key"]][0]:
+        elif "handwritten" not in catalog[r["key"]][0] and not r.get("extra"):
             chosen=custom.get(n,{}).get("call_method","ordinary/generated")
             if not catalog[r["key"]][0].endswith(";"+chosen):
                 raise ValueError(f"Actual ordinary lookup Vulkan wrapper changed: {n}")
@@ -448,13 +517,28 @@ def fixture_sources(bt,api,group,catalog):
     marker="std::mutex g_primary_command_buffer_mutex;"
     vk=insert(vk,marker,"[[maybe_unused]] "+marker)
     bridge=insert((HERE/"c9_vulkan_bridge.cc").read_text(),"// @UPSTREAM_VULKAN@",vk)
+    named_rows=[r for r in rows if r["route"]=="direct" and r.get("extra")]
+    if named_rows:
+        extra=(bt/"android_api/digitalis_extra_proxy/digitalis_extra_libvulkan_trampolines.cc").read_text()
+        for r in named_rows:
+            if not re.search(r'\{"'+re.escape(r["name"])+r'"\s*,\s*DoTrampoline_'+re.escape(r["name"])+r'\s*,\s*nullptr\}',extra):
+                raise ValueError(f"Actual ordinary extra row changed: {r['name']}")
+        extra=insert(extra,'REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("libvulkan.so", kDigitalisLibVulkanOverrides)',
+                     "// Use the actual named wrapper in the ordinary local fixture.")
+        bridge+="\n"+extra+"\n"
     bridge+='\n#include "digitalis_ci_c10_common.h"\nnamespace berberis::c10 {\n'
     bridge+='GuestAddr Direct(const char* name,uintptr_t target) {\n'
     for r in rows:
         if r["route"]=="direct":
             n=r["name"]
-            bridge+=(f'if(std::strcmp(name,"{n}")==0){{WrapHostFunctionImpl(reinterpret_cast<void*>(target),'
-                     f'DoCustomTrampolineWithThunk_{n},name);return static_cast<GuestAddr>(target);}}\n')
+            if r.get("extra"):
+                bridge+=(f'if(std::strcmp(name,"{n}")==0){{static ChainedTrampoline chain;'
+                         f'chain={{DoCustomTrampolineWithThunk_{n},reinterpret_cast<void*>(target)}};'
+                         f'MakeTrampolineCallable(static_cast<GuestAddr>(target),false,DoTrampoline_{n},&chain,name);'
+                         f'return static_cast<GuestAddr>(target);}}\n')
+            else:
+                bridge+=(f'if(std::strcmp(name,"{n}")==0){{WrapHostFunctionImpl(reinterpret_cast<void*>(target),'
+                         f'DoCustomTrampolineWithThunk_{n},name);return static_cast<GuestAddr>(target);}}\n')
     bridge+='(void)name;(void)target;return 0;\n}\n}\n'
     callbacks=insert((HERE/"remaining_callback_common.h").read_text(),"void OrdinaryReceipt(",
                      "[[maybe_unused]] void OrdinaryReceipt(")

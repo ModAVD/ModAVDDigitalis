@@ -17,7 +17,7 @@ inputs:
     description: Optional isolated ordinary C9 test group (jni, egl0, egl1, vulkan)
     default: ''
   android-c10-group:
-    description: Optional isolated ordinary C10 typed Vulkan group (vk0, vk1, vk2, vkcb, glcb, vx0-vx5, gx2, gx3, eglx, vkm, vkdebug)
+    description: Optional isolated ordinary C10 typed Vulkan group (vk0, vk1, vk2, vkcb, glcb, vx0-vx5, gx2, gx3, eglx, vkm, vkdebug, vkd, vka, vko, vkandroid)
     default: ''
 runs:
   using: composite
@@ -42,7 +42,7 @@ runs:
         fi
         if [[ -n "$C10_GROUP" ]]; then
           [[ "$MOCK_ONLY" == true && -z "$C9_GROUP" ]] || { echo "C10 must be its own host-only group" >&2; exit 1; }
-          case "$C10_GROUP" in vk0|vk1|vk2|vkcb|glcb|vx0|vx1|vx2|vx3|vx4|vx5|gx2|gx3|eglx|vkm|vkdebug) ;; *) echo "Invalid C10 test group" >&2; exit 1;; esac
+          case "$C10_GROUP" in vk0|vk1|vk2|vkcb|glcb|vx0|vx1|vx2|vx3|vx4|vx5|gx2|gx3|eglx|vkm|vkdebug|vkd|vka|vko|vkandroid) ;; *) echo "Invalid C10 test group" >&2; exit 1;; esac
         fi
         python3 -I -B scripts/component.py env >> "$GITHUB_OUTPUT"
     - name: Fetch the pinned packaging tools

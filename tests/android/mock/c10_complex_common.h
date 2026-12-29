@@ -165,3 +165,92 @@ class AllocatorFixture {
   }
 };
 }  // namespace berberis::c10::complex
+
+
+namespace berberis::c10::complex {
+// The shipping named-library builder installs an actual kGuestWrapped entry
+// with its ChainedTrampoline, unlike the dynamic kHostWrapped proc lookup.
+// Keep both kind gates exact and disjoint, never accept an arbitrary entry.
+inline Words ExpectedNamedEntry() {
+  return {1,static_cast<uint64_t>(GuestCodeEntry::Kind::kGuestWrapped),1,1};
+}
+inline bool InvokeNamed(Frame& f,GuestAddr pc) {
+  auto* cached=TranslationCache::GetInstance()->LookupGuestCodeEntryUnsafeForTesting(pc);
+  bool present=cached!=nullptr;
+  const auto kind=present?static_cast<uint64_t>(cached->kind):~uint64_t{0};
+  bool slot=present&&cached->host_code!=nullptr;
+  HostCode code=slot?AsHostCode(cached->host_code->load()):nullptr;
+  f.entry={present,kind,slot,code!=nullptr};
+  const auto required=static_cast<uint64_t>(GuestCodeEntry::Kind::kGuestWrapped);
+  if(!present||kind!=required||!code)return false;
+  TestingRunGeneratedCode(&f.state,code,ToGuestAddr(&f.resume));
+  return f.state.cpu.insn_addr==ToGuestAddr(&f.resume);
+}
+template<class T,class Fill> const T* const* OwnedPointerArray(Context p,unsigned n,unsigned& slot,Fill fill) {
+  if(!n)return nullptr;
+  if(!p.arena||n>3){ADD_FAILURE()<<"Ordinary pointer-array extent is not owned";return nullptr;}
+  auto pp=p.arena->Make<const T*>();
+  for(unsigned i=0;i<3;++i){
+    auto* value=p.arena->Make<T,1>();fill(*value,slot);pp[i]=value;
+  }
+  return pp;
+}
+template<class T,class Read> void ReadPointerArray(const T* const* p,unsigned n,Words& w,Read read) {
+  w.insert(w.end(),{p!=nullptr,n});
+  if(p&&n<=3)for(unsigned j=0;j<n;++j){w.push_back(p[j]!=nullptr);if(p[j])read(*p[j],w);}
+}
+
+// A local mock image is RGBA8, single layer, tightly packed. The public
+// regions for this fixture have width one or two, height two and depth one.
+// Neither direction performs an actual image copy on a graphics device.
+inline unsigned PixelBytes(const ::VkExtent3D& e) {
+  return (e.width==1||e.width==2)&&e.height==2&&e.depth==1?4*e.width*e.height:33u;
+}
+inline uint8_t* OwnedPixels(Context p,unsigned& slot) {
+  if(!p.arena){ADD_FAILURE()<<"Ordinary pixel storage missing";return nullptr;}
+  auto* dst=p.arena->Make<uint8_t,16>();
+  for(unsigned i=0;i<16;++i)Scalar(dst[i],p.values,slot);
+  return dst;
+}
+inline void ReadPixels(const void* ptr,const ::VkExtent3D& extent,Words& w,bool values) {
+  const unsigned n=PixelBytes(extent);
+  w.insert(w.end(),{ptr!=nullptr,n});
+  if(values&&ptr&&n<=16){
+    auto* p=static_cast<const uint8_t*>(ptr);
+    for(unsigned i=0;i<n;++i)w.push_back(p[i]);
+  }
+}
+inline void WritePixels(const ::VkCopyImageToMemoryInfo& x,unsigned seed) {
+  const auto n=Extent(x.regionCount);
+  if(!x.pRegions||n>3)return;
+  for(unsigned j=0;j<n;++j){
+    const auto& region=x.pRegions[j];
+    const unsigned size=PixelBytes(region.imageExtent);
+    if(region.pHostPointer&&size<=16){
+      auto* dst=static_cast<uint8_t*>(region.pHostPointer);
+      for(unsigned i=0;i<size;++i)dst[i]=static_cast<uint8_t>(0x40+seed*16+j*4+i);
+    }
+  }
+}
+inline void* RepresentationData(Context p,unsigned& slot) {
+  if(!p.values.seed)return nullptr; // normal size query
+  if(!p.arena){ADD_FAILURE()<<"Ordinary representation storage missing";return nullptr;}
+  auto* dst=p.arena->Make<uint8_t,16>();
+  for(unsigned i=0;i<16;++i)Scalar(dst[i],p.values,slot);
+  return dst;
+}
+inline void WriteRepresentation(::VkPipelineExecutableInternalRepresentationKHR& x,Context p) {
+  if(!x.pData&&x.dataSize==0){x.dataSize=10;return;}
+  if(x.pData&&x.dataSize<=16){
+    auto* dst=static_cast<uint8_t*>(x.pData);
+    for(size_t i=0;i<x.dataSize;++i)dst[i]=static_cast<uint8_t>(0x61+p.values.seed*11+i);
+  }
+}
+inline void ReadRepresentation(const ::VkPipelineExecutableInternalRepresentationKHR& x,Words& w) {
+  w.push_back(x.pData!=nullptr);
+  if(x.pData&&x.dataSize<=16){
+    auto* src=static_cast<const uint8_t*>(x.pData);
+    for(size_t i=0;i<x.dataSize;++i)w.push_back(src[i]);
+  }
+}
+} // namespace berberis::c10::complex

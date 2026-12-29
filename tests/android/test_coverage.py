@@ -1376,7 +1376,8 @@ class CoveragePolicy(unittest.TestCase):
         pending=names((here/"not-yet-tested.txt").read_text(),"pending")
         checked=names((here/"checked.txt").read_text(),"checked")
         candidates=set()
-        inputs=[proxy/"Android.bp",proxy/"digitalis_extra_libegl_trampolines.cc"]
+        inputs=[proxy/"Android.bp",proxy/"digitalis_extra_libegl_trampolines.cc",
+                proxy/"digitalis_extra_libvulkan_trampolines.cc"]
         inputs += [api/"libvulkan/proxy"/n for n in
                    ("vulkan_trampolines.cc","trampolines_arm64_to_x86_64-inl.h",
                     "custom_trampolines_arm64_to_x86_64.json")]
@@ -1415,7 +1416,7 @@ class CoveragePolicy(unittest.TestCase):
                 for relative in inputs:
                     if relative!=proxy/"Android.bp":
                         self.assertEqual((libs/relative).read_bytes(),(root/relative).read_bytes())
-        self.assertEqual(len(candidates),555)
+        self.assertEqual(len(candidates),600)
         self.assertTrue(candidates <= pending)
         self.assertFalse(candidates & checked)
         self.assertEqual(candidates,{k for k,v in catalog.items() if v[2].startswith("candidate-")})

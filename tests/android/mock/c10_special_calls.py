@@ -27,6 +27,10 @@ CASES={
         "proc:vulkan:vkCreateDebugReportCallbackEXT":"report",
         "proc:vulkan:vkCreateDebugUtilsMessengerEXT":"utils",
     },
+    "vkd":{"forward:libvulkan:vkCmdPushDescriptorSetWithTemplate2":"push_direct","proc:vulkan:vkCmdPushDescriptorSetWithTemplate2":"push_proc","proc:vulkan:vkCmdPushDescriptorSetWithTemplate2KHR":"push_khr","proc:vulkan:vkGetDescriptorEXT":"descriptor","proc:vulkan:vkGetPipelinePropertiesEXT":"pipeline_properties","proc:vulkan:vkGetDeviceFaultInfoEXT":"device_fault"},
+    "vka":{"proc:vulkan:vkBuildAccelerationStructuresKHR":"host_build","proc:vulkan:vkCmdBuildAccelerationStructuresKHR":"command_build","proc:vulkan:vkCmdBuildAccelerationStructuresIndirectKHR":"indirect_build","proc:vulkan:vkGetAccelerationStructureBuildSizesKHR":"build_sizes"},
+    "vko":{"proc:vulkan:vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT":"accelerationstructure","proc:vulkan:vkGetBufferOpaqueCaptureDescriptorDataEXT":"buffer","proc:vulkan:vkGetImageOpaqueCaptureDescriptorDataEXT":"image","proc:vulkan:vkGetImageViewOpaqueCaptureDescriptorDataEXT":"imageview","proc:vulkan:vkGetSamplerOpaqueCaptureDescriptorDataEXT":"sampler","proc:vulkan:vkGetTensorOpaqueCaptureDescriptorDataARM":"tensor","proc:vulkan:vkGetTensorViewOpaqueCaptureDescriptorDataARM":"tensorview","proc:vulkan:vkGetExternalComputeQueueDataNV":"queue_data","proc:vulkan:vkCmdCuLaunchKernelNVX":"cu_launch","proc:vulkan:vkCmdCudaLaunchKernelNV":"cuda_launch"},
+    "vkandroid":{"forward:libvulkan:vkCreateAndroidSurfaceKHR":"surface_direct","proc:vulkan:vkCreateAndroidSurfaceKHR":"surface_proc","forward:libvulkan:vkGetAndroidHardwareBufferPropertiesANDROID":"properties_direct","proc:vulkan:vkGetAndroidHardwareBufferPropertiesANDROID":"properties_proc","forward:libvulkan:vkGetMemoryAndroidHardwareBufferANDROID":"memory_direct","proc:vulkan:vkGetMemoryAndroidHardwareBufferANDROID":"memory_proc"},
     "eglx":{
         "proc:egl:eglDebugMessageControlKHR":"debug_control",
         "proc:egl:glBlobCacheCallbacksANGLE":"blob_cache",
@@ -37,7 +41,7 @@ CASES={
 }
 GROUPS=tuple(CASES)
 def specs(group):
-    return {k:{"test":"DISABLED_DigitalisC10"+group+"."+name,"vectors":6 if name.endswith("_enum") else 2}
+    return {k:{"test":"DISABLED_DigitalisC10"+group+"."+name,"vectors":20 if name=="descriptor" else 6 if group=="vka" or name.endswith(("_enum","_launch")) else 4 if name.startswith("surface_") else 2}
             for k,name in CASES[group].items()}
 def negatives(group):
     return {"negative:c10_blob_swap":{"test":"DISABLED_DigitalisC10eglx.negative_blob_swap",
@@ -88,25 +92,45 @@ def fixtures(bt,api,group):
         bridge+='GuestAddr Direct(const char*,uintptr_t){return 0;}\n}\n'
         files["digitalis_ci_c10_egl_special_bridge.cc"]=bridge
         files["digitalis_ci_c10_egl_special.cc"]=(HERE/"c10_egl_special.cc").read_text()
-    elif group in ("vkm","vkdebug"):
+    elif group in ("vkm","vkdebug","vkd","vka","vko","vkandroid"):
         table=(api/"libvulkan/proxy/trampolines_arm64_to_x86_64-inl.h").read_text()
         vk=source_prefix((api/"libvulkan/proxy/vulkan_trampolines.cc").read_text(),"}  // namespace berberis")
         marker="std::mutex g_primary_command_buffer_mutex;"
         vk=insert(vk,marker,"[[maybe_unused]] "+marker)
         bridge=insert((HERE/"c9_vulkan_bridge.cc").read_text(),"// @UPSTREAM_VULKAN@",vk)
+        named=("vkGetAndroidHardwareBufferPropertiesANDROID","vkGetMemoryAndroidHardwareBufferANDROID") if group=="vkandroid" else ()
+        if named:
+            extra=(bt/"android_api/digitalis_extra_proxy/digitalis_extra_libvulkan_trampolines.cc").read_text()
+            for n in named:
+                if not re.search(r'\{"'+re.escape(n)+r'"\s*,\s*DoTrampoline_'+re.escape(n)+r'\s*,\s*nullptr\}',extra):
+                    raise ValueError(f"Actual ordinary extra row changed: {n}")
+            extra=insert(extra,'REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("libvulkan.so", kDigitalisLibVulkanOverrides)',
+                         "// Actual named wrapper, normal base structures only.")
+            bridge+="\n"+extra+"\n"
         bridge+='\n#include "digitalis_ci_c10_common.h"\nnamespace berberis::c10 {\n'
         bridge+='GuestAddr Direct(const char* name,uintptr_t target) {\n'
-        if group=="vkm":
-            for n in ("vkBeginCommandBuffer","vkAllocateCommandBuffers"):
+        if group in ("vkm","vkd","vkandroid"):
+            names={"vkm":("vkBeginCommandBuffer","vkAllocateCommandBuffers"),
+                   "vkd":("vkCmdPushDescriptorSetWithTemplate2",),
+                   "vkandroid":("vkCreateAndroidSurfaceKHR",)+named}[group]
+            for n in names:
                 match=re.search(r'\{"'+re.escape(n)+r'"\s*,\s*([^,\n]+)',table)
                 if not match or match[1].strip()!="DoCustomTrampolineWithThunk_"+n:
                     raise ValueError(f"Actual ordinary lifecycle row changed: {n}")
-                bridge+=(f'if(std::strcmp(name,"{n}")==0){{WrapHostFunctionImpl(reinterpret_cast<void*>(target),'
-                         f'DoCustomTrampolineWithThunk_{n},name);return static_cast<GuestAddr>(target);}}\n')
+                if n in named:
+                    bridge+=(f'if(std::strcmp(name,"{n}")==0){{static ChainedTrampoline chain;'
+                             f'chain={{DoCustomTrampolineWithThunk_{n},reinterpret_cast<void*>(target)}};'
+                             f'MakeTrampolineCallable(static_cast<GuestAddr>(target),false,DoTrampoline_{n},&chain,name);'
+                             f'return static_cast<GuestAddr>(target);}}\n')
+                else:
+                    bridge+=(f'if(std::strcmp(name,"{n}")==0){{WrapHostFunctionImpl(reinterpret_cast<void*>(target),'
+                             f'DoCustomTrampolineWithThunk_{n},name);return static_cast<GuestAddr>(target);}}\n')
+        if group=="vkm":
             files["digitalis_ci_c10_vk_manual.cc"]=(HERE/"c10_vk_manual.cc").read_text()
         else:
             files["digitalis_ci_c10_complex_common.h"]=(HERE/"c10_complex_common.h").read_text()
-            files["digitalis_ci_c10_vk_debug.cc"]=(HERE/"c10_vk_debug.cc").read_text()
+            stem={"vkdebug":"debug","vkd":"descriptor","vka":"acceleration","vko":"opaque","vkandroid":"android"}[group]
+            files[f"digitalis_ci_c10_vk_{stem}.cc"]=(HERE/f"c10_vk_{stem}.cc").read_text()
         bridge+='(void)name;(void)target;return 0;\n}\n}\n'
         files["digitalis_ci_c10_vk_special_bridge.cc"]=bridge
     else:raise ValueError(group)

@@ -298,11 +298,18 @@ See `c10-inventory.tsv` for each of the 664 original names, the exact
 product route (direct registered wrapper or procedure-address lookup),
 shape and first-measurement/pending reason. Registry evidence for 58
 non-Android platform entries is the platform attribute and extension
-name in Android17 vk.xml at ee4343a1; they are not candidate runs.
-The 216 ordinary flat/by-value/array candidates and 17 ordinary
-callback candidates remain pending until independently measured and
-reviewed; special nested pointers, external resources, manual lifecycles,
-other callback signatures and unrecognized structures remain pending.
-The two C9 ANGLE entries are registered only from actual corrected-head
-run 52518990922. Full scope and limitations are in ../README.md.
+name in Android17 vk.xml at ee4343a1; vkGetFaultData is Vulkan SC.
+The two direct glGetVkProcAddrNV rows select DoBadTrampoline, and the
+AMD callback's distinct public signature remains pending without
+attempting an incompatible callback invocation.
+
+The 600 new ordinary candidates (216 flat, 324 nested, 17 separately
+typed callbacks and 43 specialized calls, 2,508 planned vectors) remain
+pending until independently measured and reviewed. Selected recognized
+public pNext chains are included; unknown/malformed nodes, remaining
+uncovered extension combinations and real platform resources are not.
+No declaration-only or mock setup result is registered as runtime
+evidence. The two C9 ANGLE entries are registered only from actual
+corrected-head run 52518990922. Full scope and limitations are in
+../README.md.
 

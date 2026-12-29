@@ -638,52 +638,85 @@ lookup/host identity, result, raw receipt and CI gates remain unchanged.
 The per-key classification is `mock/c10-inventory.tsv`: all 664 pending
 at the C9 starting head (518 Vulkan dynamic procedures, 127 Vulkan
 forwarding entries, 11 EGL procedures, and four direct entries each
-in GLESv2 and GLESv3). The classification cites the actual direct
-registry row, dynamic lookup category and generated/handwritten or
-Digitalis extra wrapper. Fifty-eight other-platform entries cite their
-exact public vk.xml extension and platform attribute; they remain
-separate pending entries, not Android observations. The two C9 ANGLE
-keys that already measured equal are the only new registrations here.
+in GLESv2 and GLESv3). Each row identifies the actual direct registry
+entry, dynamic lookup category and generated/handwritten or Digitalis
+extra wrapper. There are 59 non-Android-platform/ABI rows (58 explicit
+platform extensions and one Vulkan SC procedure). Three additional
+rows have no safe supported invocation: two direct glGetVkProcAddrNV
+entries select DoBadTrampoline, and the public AMD debug-callback
+signature does not match the ordinary callback fixture. All remain
+pending. The two C9 ANGLE keys that already measured equal are the only
+new registrations here.
 
-This first C10 cohort plans **233 still-pending keys** and **894 ordinary
-value vectors**: 216 flat/by-value structure and bounded top-level array
-Vulkan calls in three disjoint compile jobs, 12 Vulkan allocator
-callback calls (separate direct/procedure create/destroy event, fence,
-semaphore keys), and five ordinary GL debug callback registration
-keys in separate runs. No new C10 declaration is treated as observed.
-There are also five actual changed-input controls (field, array element,
-recognized-chain length, allocator size/alignment, GL debug ID/length).
-Every candidate must have its exact complete actual raw receipt and
-GTest exit status. Missing/unexecuted/null lookup is not a value mismatch
-or a pass; a real mismatch retains both vectors and fails the candidate
-measurement. Per-key process isolation preserves results even if another
-candidate cannot complete. Candidate control validation requires an
-actual different host receipt, not merely a changed guest memory cell.
+This first C10 cohort plans **600 still-pending keys** and **2,508
+ordinary value vectors**, including separate direct and proc routes:
+
+| Fixture group | Keys | Planned vectors |
+| --- | ---: | ---: |
+| vk0 | 73 | 302 |
+| vk1 | 73 | 314 |
+| vk2 | 70 | 280 |
+| vx0 | 55 | 240 |
+| vx1 | 54 | 248 |
+| vx2 | 54 | 240 |
+| vx3 | 54 | 238 |
+| vx4 | 54 | 234 |
+| vx5 | 53 | 214 |
+| vkcb | 12 | 48 |
+| glcb | 5 | 10 |
+| gx2 | 2 | 4 |
+| gx3 | 2 | 4 |
+| vkm | 6 | 20 |
+| vkdebug | 2 | 4 |
+| vkd | 6 | 30 |
+| vka | 4 | 24 |
+| vko | 10 | 28 |
+| vkandroid | 6 | 16 |
+| eglx | 5 | 10 |
+| Total | 600 | 2508 |
+
+This extends the first 233 candidates by 367. There are 216 flat/by-value
+structure and bounded top-level array candidates, 324 nested-field and
+allocator candidates, 17 separately typed ordinary callback candidates,
+and 43 specialized descriptor, geometry, ordinary local lifecycle,
+opaque mock-result, Android base-structure or callback candidates.
+The local opaque result sizes are mock contracts, not actual GPU
+capture-data sizes. There is no driver, device, graphics service,
+external native resource or actual kernel launch involved.
+
+Seven genuine changed-input controls cover ordinary field and array
+values, a shorter recognized public chain, allocator and debug callback
+argument changes, an ordinary nested semaphore value, and swapping two
+ordinary blob callback registrations. Every candidate requires exact
+raw values and terminal GTest exit status. Missing/unexecuted/null
+lookup is not a value mismatch or a pass. A real numerical mismatch
+retains both vectors and fails the candidate measurement. Per-key process
+isolation preserves results even if another candidate cannot complete.
+Actual controls require a changed host receipt rather than a guest-only
+memory difference.
 
 The independently reduced Android17 Vulkan-Headers registry metadata
-is pinned to ee4343a1f27d9faca189b9ac2c064254e23ba2e2. The generated
-typed oracle reads named members (not padding), checks guest output
-members and guards, and uses 0/1/3 elements only where a public optional
-count or count-query permits zero, otherwise 1/2/3. Non-null pNext
-variants are limited to public recognized nodes of
-VkPhysicalDeviceFeatures2, VkPhysicalDeviceProperties2 and
-VkMemoryRequirements2 (the latter has a single selected extension).
-Other selected pNext roots are null-only in this cohort; this is not
-complete structural-chain coverage. Allocator callbacks use all five
-ordinary public callback signatures with owned local data. GL debug
-callbacks use an actual repeated registration followed by normal
-unregister and a dispatch opportunity without any call to a removed
-callback. No actual graphics driver, window/service, external memory,
-malformed or unrecognized sType chain, invalid pointer, or protected
-process is used.
+is pinned to ee4343a1f27d9faca189b9ac2c064254e23ba2e2. The typed oracle
+reads named members rather than padding, checks guest outputs and
+owned-storage guards, and uses 0/1/3 elements only where public optional
+count or query semantics allow zero. The flat and nested metadata name
+20 roots with selected non-null recognized public pNext nodes, including
+ordinary features/properties, format/queue/surface queries and graphics
+creation structures. Chains are checked for order, expected typed fields
+and termination; where only one selected extension exists, the ordinary
+cases are null/single. All other roots remain null-only. Unknown or
+malformed sType, invalid pointers, protection/bypass cases and actual
+device resources are not exercised. This is not exhaustive coverage of
+all permitted extension combinations or all opaque-output contracts.
+Allocator callbacks exercise each of the five ordinary public signatures;
+the separate repeated GL debug fixtures also exercise unregister and a
+dispatch opportunity without invoking a removed callback.
 
-The rest of the original 664-name list remains explicit: 58 other-platform,
-90 additional allocator forms and 281 specialized nested/variable-length,
-manual-lifecycle, extra-override or other public callback/ABI forms are
-not implemented by this first cohort. That is 429 noncandidate pending
-keys plus 233 candidate-pending keys; no additional C10 key is counted
-as tested before hosted value evidence and review. All new C10 fixture
-builds and measurements run only in the hosted CI after the owner-approved
-full-CI gate; fast checks exercise actual source generation and manifest
-validation. No component sources or shipping artifacts are changed.
+No new C10 key is counted as tested before hosted value evidence
+and review, regardless of planned coverage. All new C10 builds and
+measurements run only in hosted CI after the owner-approved full-CI
+gate. Fast checks exercise actual source generation and manifest
+validation in CI; the local machine does not compile, run tests or
+generate/execute fixtures. No component sources or shipping artifacts
+are changed.
 

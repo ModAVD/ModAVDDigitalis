@@ -27,6 +27,7 @@ GROUPS = ("vk0", "vk1", "vk2", "vkcb", "glcb") + COMPLEX.GROUPS + SPECIAL_CALLS.
 META = json.loads((HERE / "c10-vulkan.json").read_text())
 TYPES = META["types"]
 CHAINS = META["chains"]
+INPUT_CHAINS = {"VkPhysicalDeviceImageFormatInfo2", "VkPhysicalDeviceSurfaceInfo2KHR", "VkDepthBiasInfoEXT"}
 ROWS = META["commands"]
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 C9_ANGLE = {
@@ -194,6 +195,8 @@ def structures():
         output += ["}"]
         for method in ("Shape", "Read", "Output"):
             update = method == "Output"
+            if update and root in INPUT_CHAINS:
+                continue  # these public pNext fields are const input chains
             params = "Pattern p,unsigned& slot," if update else "Words& w,"
             output += [f"static void {method}({' ' if update else 'const '}{typ}& x,{params}unsigned count) {{",
                        f"{'void*' if update else 'const void*'} next=x.pNext;"]
@@ -326,7 +329,7 @@ def emit_case(row, group, key, test, fault=None):
         t = public_name(a["base"])
         o.append(f"{'Block<'+t+'>' if a['pointer'] else t} a{i}{{}};")
         if a["pointer"] and a["base"] in CHAINS:
-            o.append(f"Chain<{t}> chain{i};")
+            o.append(f"std::array<Chain<{t}>,3> chain{i}{{}};")
     o += ["void Init() {", "Pattern p{seed,0};", "(void)p;"]
     for i,a in enumerate(args):
         t = public_name(a["base"])
@@ -334,7 +337,7 @@ def emit_case(row, group, key, test, fault=None):
         if a["pointer"]:
             o.append(f"for(auto& x:a{i}.data){{{fill_value(a['base'],'x','p','slot')}}}")
             if a["base"] in CHAINS:
-                o.append(f"chain{i}.Attach(a{i}.data[0],{chain_count(a)},p,slot);")
+                o.append(f"for(unsigned j=0;j<3;++j)chain{i}[j].Attach(a{i}.data[j],{chain_count(a)},p,slot);")
         else:
             o.append(fill_value(a["base"], f"a{i}", "p", "slot"))
         o.append("}")
@@ -381,8 +384,8 @@ def emit_case(row, group, key, test, fault=None):
             o += [f"a{i}.Guard(w);",
                   f"for(const auto& x:a{i}.data){{{read_value(a['base'],'x','w')}}}"]
             if a["base"] in CHAINS:
-                o += [f"Chain<{t}>::Read(a{i}.data[0],w,{chain_count(a)});",
-                      f"chain{i}.Guard(w);"]
+                o += [f"for(unsigned j=0;j<3;++j)Chain<{t}>::Read(a{i}.data[j],w,{chain_count(a)});",
+                      f"for(const auto& chain:chain{i})chain.Guard(w);"]
         else:
             o.append(f"w.push_back(Bits(a{i}));")
     o += ["return w;", "}", "};", f"{result} Fake({sig}) {{",
@@ -449,7 +452,7 @@ def emit_case(row, group, key, test, fault=None):
     elif fault == "chain":
         off=next(i for i,a in enumerate(args) if a["base"]=="VkPhysicalDeviceFeatures2")
         o += ["{unsigned slot=400;Pattern p{seed,0};",
-              f"guest.chain{off}.Attach(guest.a{off}.data[0],variation==0?1:variation-1,p,slot);}}"]
+              f"guest.chain{off}[0].Attach(guest.a{off}.data[0],variation==0?1:variation-1,p,slot);}}"]
     elif fault is not None:
         raise ValueError(fault)
     o += ["Frame frame;"]
