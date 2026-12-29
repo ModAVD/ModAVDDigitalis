@@ -145,3 +145,356 @@ The unique main system_server must have the current primary zygote as parent. Ca
 
 第5批修订：2026-12-28 的 upstream-jni 第1次重启末端出现额外同名 system_server，旧附件仅有这一次记录，未证明派生者或之后消失，旧轮仍失败。严格认当前 zygote64 下唯一主 system_server，PID、实际内核启动时刻（stat 第22字段）、其他主进程/boot ID 前后不变。只对非主同名项隔约一秒复拍最多三次，必须完全不再出现才过；主进程改变、额外仍在、两个主候选或证据缺失一律红。原始首次和复拍记录、案例之间观察都留存并独立回放，不重试测试，不降低原健康门或数值判据。
 
+## Broader ordinary forwarding and real Builder route (batch 7, first library group)
+
+The previous exact hosted run used 604 host mock cases: the component job
+took 32m36s, the large Soong build invocation took 11m18s, and the isolated
+host mock loop just 13s. Expanding all 2,920 remaining scalar and 1,493
+direct source candidates in a single large C++ unit is not a reasonable
+compile-time plan. This PR selects the following 13 smaller library tables
+(including two verified zero-normal-candidate tables); large EGL/GLES/Vulkan
+tables were held for the subsequent graphics group below. The CI generator
+reads the actual already-prepared source tree, checks *every* selected
+candidate against that tree and splits ordinary/direct sources in sorted
+chunks of at most 64 cases per translation unit. No test-generated target
+enters the shipping build. The bounded first group adds 802 per-symbol
+cases (716 C++ marshalling plus 86 generated void adaptors), plus nine
+synthetic real Builder route cases. The exact #65 hosted run
+52402730012 completed successfully: component wall-time 25m02s, Soong main
+build 7m09s, all 1,415/1,415 scalar forwarding/mock values and all-checks
+passed. Execution of the fixture loop is a separate job and remains isolated
+per test. The next group is split further if a job exceeds 40 minutes.
+
+| Library | Ordinary scalar candidates | Shared typed direct candidates |
+|---|---:|---:|
+| libOpenMAXAL | 2 | 0 |
+| libOpenSLES | 2 | 0 |
+| libaaudio | 83 | 19 |
+| libamidi | 13 | 2 |
+| libandroid_runtime | 0 | 0 |
+| libbinder_ndk | 168 | 30 |
+| libcamera2ndk | 57 | 8 |
+| libjnigraphics | 31 | 2 |
+| libmediandk | 205 | 11 |
+| libnativehelper | 12 | 2 |
+| libnativewindow | 68 | 5 |
+| libneuralnetworks | 75 | 7 |
+| libwebviewchromium_plat_support | 0 | 0 |
+| Total | 716 | 86 |
+
+Only the actual registered normal scalar/pointer signatures with a default
+host lookup and no chained override enter the per-function mock catalog.
+Every new ordinary forward receives two independent arguments/return
+vectors and the same genuine per-case raw receipt and negative comparator
+as the first three libraries. The 86 per-name direct-emitter cases use the
+same real typed binding and generated adaptor procedure; their direct
+argument-count distribution is 3 with zero, 53 with one, 22 with two, 2
+with three, and 6 with four. The existing per-function mock keys are
+unchanged. None of these fake targets invokes actual graphics, media, JNI,
+binder, allocator, thread, or platform-service operations. Resolving a
+symbol, interface dispatch, real callbacks, extra/explicit/custom
+registrations or the pointee's full structure contents are not thereby
+measured. Both registered ANativeWindow_lock chained overrides are excluded from this generic list; the dedicated actual buffer fixture follows below.
+
+**Actual Builder selection, separate from emitter-only tests.** The
+test-only ordinary target DSO exports simple scalar functions and argument
+recorders. The host test calls the real ProxyLibraryBuilder::Build and
+InterceptSymbol from the source-backed runtime, looks up the resulting
+ordinary wrapped entry through the existing TranslationCache test API and
+executes that exact wrapper with owned synthetic scalar inputs. Each test
+binding carries the real typed direct ABI specification and an observable
+ordinary C++ marshaller which delegates to the original typed marshaller.
+The observation distinguishes actual generated-direct dispatch (marshaller
+count zero, real target called) from actual ordinary dispatch (marshaller
+count and tag recorded, target called). Nine independently named
+`mock:builder:` cases check two same-signature shared targets, same-width
+different typed marshaller, unique signature, explicit target, floating
+argument fallback, chained override precedence, separate single-row Builder,
+and absent DSO symbol fallback. The last case observes the actual ordinary
+missing-placeholder route without calling a nonreturning stub. Compare the
+fixture DSO load count, target count/id/all arguments, ordinary marshaller
+count/tag, override count, missing count and return PC for both vectors.
+The ordinary Linux glibc test loader requires LAZY or NOW; a test-only host
+linker wrapper adapts only this fake library's ordinary dlopen request if
+that mode is missing, never any other library, and leaves real dlsym and
+Builder selection untouched. No private builder state, test-only selection
+algorithm, product source change or real application target is used.
+Report these as distinct `builder-route` scenarios, not claims about real
+exported library symbol dispatch. CI also checks its source-module scoping,
+chunk completeness and separate raw receipt/negative control.
+
+第7批第一组：按表启用13个较小库的实际普通标量/指针主表候选716条、
+同签名生成直接调用86条，逐名双向量，按最多64例/C++编译单元分片；
+另9个真实 Builder 选择场景逐符号核。实际运行 Builder+InterceptSymbol
+和安装后的测试包装，借无真实业务作用的本地测试 DSO 的可观测封送函数
+和目标回执区别直接/普通路，包括不同签名、显式目标、浮点、覆盖、
+独立单表和目标缺失；不读私有状态、不重算规则冒充结果。
+各测试均为 CI 夹具；大图形库和两个 ANativeWindow_lock 链式、七个回调的独立夹具见以下各节，均须完整 CI 值回执。#65 精确 CI 实测 component 25m02s、1,415/1,415 条通过、all-checks 全绿并已合；新增修订另等实测。
+
+### Batch 7: independent custom callback and window-chain host receipts
+
+The custom-forwarding fixture runs separately from the scalar-forwarding
+fixture within the same hosted job; a scalar failure does not hide the custom
+results. It copies the seven named libandroid handwritten callback wrappers
+and their original looper helper from that CI build's prepared source. The
+registered outer signatures and callback pointee signatures must match the
+public ARM64 API declarations. Fake in-process host targets record exact
+outer arguments, the real guest function wrapper invokes an ordinary guest
+recorder on its own cookie, and the fixture compares every argument, callback
+count and applicable callback/outer return. Frame and storage callbacks use
+two independent valid input/cookie tuples; looper/input/sensor also test the
+permitted absent callback. There are no system-service, file-mount, real
+graphics or third-party calls in these mocks.
+
+The two `ANativeWindow_lock` keys use their actual independent override-table
+entries and primary registered marshals, copying the original chain and
+stride helper bodies from the prepared source. Valid synthetic typed buffers
+and rectangle/window objects, the fake primary return and fields, and a
+test-local lookup of typed allocator functions exercise nine scenarios per
+library: packed RGB, existing nonzero stride, actual YV12 row stride, Y16
+byte/pixel conversion, Y8 describe fallback, allocation rejection, semiplanar
+fallback, primary failure and matching-window cache reuse. Each compares
+the original host lock arguments, return, every buffer field, allocation
+description, allocator call counts and the resulting stride. This is not a
+real gralloc/window service measurement.
+
+The nine existing keys move from pending to selected only with complete
+exact-value receipts, 35 vectors across the two fixture families. The
+independent artifact manifest, raw logs, statuses and full summary
+classify `custom-callback` and `custom-window-lock` separately. Every
+measured key receives the existing all-key negative control, plus each custom
+family's full CLI negative control. No new source dependence on patch
+filenames or the patches directory. Other custom/aggregate/dynamic paths
+remain pending until dedicated value fixtures actually pass.
+
+
+The integrated plan combines the library group and the separate nine custom keys: required=16223, declared checked=3653, pending=12570. These are exact set-union/partition counts, not measured success until the corresponding full CI has passed.
+
+## Remaining ordinary graphics forwarding tables (stacked batch 7)
+
+This integrated batch was merged as #69 at ec0ac2df after the exact hosted
+run [52415612309](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52415612309)
+passed, including all-checks. It includes the earlier #65 and #68 groups;
+the earlier #68 standalone run remains only diagnostic evidence.
+
+| Library | Ordinary scalar/pointer | Same-signature generated direct |
+|---|---:|---:|
+| libEGL | 108 | 11 |
+| libvulkan | 135 | 61 |
+| libGLESv1_CM | 277 | 203 |
+| libGLESv2 | 842 | 566 |
+| libGLESv3 | 842 | 566 |
+| Total | 2,204 | 1,407 |
+
+These are all the previously inventoried ordinary normal candidates in the
+five remaining libraries, from the exact per-name registered scalar
+expressions in their prepared source tables. Chained overrides, explicit
+targets, handwritten wrappers, dynamic proc-address routes, JNI, callback
+pointers and aggregates do not become measured with this change.
+
+The prior #65 component actually completed in 25m02s (Soong build 7m09s,
+1,415 selected tests, scalar loop 44s). To bound compile growth without
+duplicating giant test bodies, graphics cases are sorted/grouped by the
+exact library, typed parameters/return, kind, registered expression and
+direct peer expression. Within each bounded 64-case translation unit,
+identical signatures share the same ordinary typed fake-target/test body.
+The noinline body uses exactly the previous two-vector argument/return,
+register/stack placement and direct-adaptor oracle; there is still a
+distinct named GTest invocation and distinct expected/actual raw pair per
+symbol in its own host process. The actual #69 run reported 2,204 named ordinary graphics cases with 636
+shared bodies, and 1,407 named direct cases with 190 shared bodies, in a
+total of 56 guest ABI and 26 direct-adaptor test translation units.
+Component wall-time was 33m13s, including its 12m30s main Soong invocation.
+All 5,029/5,029 scalar forwarding/mock and 9/9 independent custom entries
+passed. The summary measured 7,267 of 17,633 keys, with 10,366 pending.
+These are measured results for that exact head, not an estimate for
+future additions.
+
+Registry transition from the exact stacked parents: 2,204 known pending
+ordinary keys moved to the selected plan, 1,407 separately named direct
+scenarios added. Exact named counts are selected scalar/direct/activity/
+builder 5,029 (including three additional review Builder scenarios),
+combined declared checked 7,267, pending 10,366, denominator 17,633,
+scenario keys 1,649. Nine separate window/callback keys remain
+included. No function is measured merely because it shares another
+function's signature, or because it resolves; the raw receipt parser and
+summary still require both actual vectors for every name (5,029 scalar
+runner cases), every negative control and all earlier gates.
+
+Only the actual prepared source registration supplies each selected
+expression. No product, device library, graphics service or real external
+application is modified or called by these ordinary ABI fake-target tests.
+The remaining non-scalar/custom/dynamic and actual graphics operation
+semantics are still unmeasured.
+
+### Review correction after #65 (new cases require fresh CI)
+
+The actual #65 run [52402730012](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52402730012) completed successfully, including all-checks, component 25m02s, and 1,415/1,415 scalar forwarding/mock values. The #65 first group is measured; the changes below were measured separately by the successful exact #69 run above.
+
+The original single float signature could not distinguish a disabled direct binding from the lack of a typed peer. A second same-signature float target now shares its exact marshaller; two matching non-void targets likewise share their typed marshaller. Each must select the real ordinary Builder branch despite the available same-signature peer. The pair with an actual uint64_t return also compares the final guest x0 value to an independent constant derived from the two input vectors. This adds three named Builder cases (12 total; the existing nine unchanged in scope). Receipt shape is 10 words for the existing/float cases, 11 for the two non-void returns. The new signed-int64 vectors contain meaningful high words and have the opposite low-32 sign, so a truncated sign-extended value cannot agree. The seven actual callback wrappers now poison only their declared 32-bit integer input slots' upper words, never pointer or long fields. No product behavior or gate is loosened.
+
+## Batch 8: normal Vulkan direct routes and isolated host compile
+
+The exact ModAVD/ModAVDDigitalis#71 run [52431066407](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52431066407) is the measured baseline for this split. Batch 8 separates the
+Android forwarding-specific generated host fixture from the distribution
+component job. Both hosted jobs fetch the same pinned source and apply the
+same product changes. The test job derives a private host-only sibling of
+the pinned packaging build entry point, checking the exact target block and
+build invocations before selecting the existing ARM64 host test target. The
+distribution job no longer generates Android test-only sources and keeps its
+original shipping bundle, host tests, Linux runner, and unchanged
+`SHA256SUMS` comparison. The Android forwarding runner compares the two
+source-pin receipts and verifies the host fixture archive's hashes before
+executing either independent fixture. The new compile job is a required
+dependency of both forwarding and all-checks. The exact accepted run passed
+all-checks (242 successful jobs, two conditional signal-stress skips);
+its 74-entry built SHA256SUMS receipt is byte-identical to the committed
+hash list. The component wall time was 25m43s instead of 33m13s, and the
+separate forwarding host compile job took 17m48s. Soong main invocations
+took 8m35s and 7m58s, respectively. The actual generated graphics catalog
+contained 2,205 ordinary names / 639 shared bodies and 1,429 void direct
+names / 212 shared bodies, plus 37 distinct return32 entries.
+
+The previous 61 named Vulkan void direct cases were only the shared
+same-signature subset. The normal Vulkan registration table's typed
+integer/pointer bindings and library-specific Builder selection yield 83
+void direct candidates (22 previously omitted singleton signatures) and
+37 ordinary 32-bit result candidates, independently derived from source.
+The latter have a separate actual direct-return adaptor and a separate
+`direct-return32` reporting category. The compile-time typed metadata
+comparison covers every normal Vulkan scalar row, including excluded
+signatures. The old ordinary C++ mock coverage is retained; this does not
+credit it as the actual normal Vulkan direct route.
+
+Each candidate has its own process and two independent expected/actual
+vectors, recording argument width metadata, every argument, exact host
+call count, unchanged guest general registers (other than the applicable
+result register), stack pointer and return PC. The return32 cases compare
+the complete guest x0 word to the expected zero-extended 32-bit value,
+including a result with its low-word sign bit set. Four additional actual
+Builder cases use a single registered fake target in otherwise identical
+Vulkan and non-Vulkan library tables (void and 32-bit result); the observed
+ordinary marshaller count/tag, call and result distinguish the actual
+library-specific selection. The local host test DSO is scoped only to
+these ordinary tests; no real graphics operations are called.
+
+Signed 16-bit scalar arguments are included in the actual catalog, adding
+the previously pending `forward:libGLESv1_CM:glDrawTexsOES` ordinary case.
+The exact accepted run measured all 5,093/5,093 scalar mock selections and
+9/9 independent custom cases with matching values. Required=17,696,
+value-checked=7,331, pending=10,365, scenarios=1,712; existing coverage and
+negative controls passed. The focused raw receipt review included all 83
+normal Vulkan void, 37 return32, four library-specific Builder and one
+signed-16 case (125 keys, 250 vectors, 2,522 words, all matching).
+Dynamic proc-address, specialized array paths, other handwritten
+callbacks/aggregates and actual graphics operations were deliberately not
+part of that measured batch.
+
+## Batch 8 follow-up: ordinary dynamic graphics procedures
+
+The ordinary dynamic route is measured separately from ordinary exported
+forward and direct-emitter cases. This fixture uses the actual prepared
+upstream EGL primary wrapper and actual Digitalis ANGLE chain, plus the
+actual prepared Vulkan primary lookup wrappers and the generated ARM64
+procedure table. Only the test-only source copy excludes the shipping
+export registration; the original lookup and marshalling bodies, typed
+registrations and selected generated functions are retained.
+
+The 21 already-inventoried names (42 vectors) include three outer
+procedure queries and 18 returned ordinary procedures. The local fake
+lookup records the complete query name and applicable handle, exact
+count, returned function identity, actual registered wrapper invocation
+and return PC. The fake function records all input values and applicable
+outputs/results. EGL includes normal integer and float calls and an
+actual ANGLE extra table entry. Vulkan includes handle and offset arrays,
+ordinary submit/submit2, barrier/barrier2 and descriptor write/copy
+arrays, including core/KHR names. Public LP64 input sizes and field
+offsets are independently compared with the guest layout, with valid
+owned handles and typed objects only. Small valid arrays and five-element
+ordinary arrays must agree with the exact field/element values; the
+selected borrow-path cases also compare the expected reuse observation.
+The three small descriptor payload kinds are image, buffer and texel.
+No external graphics driver or actual graphics operation is invoked.
+
+The isolated host compile includes the real generated Vulkan definitions;
+the exact third-revision hosted run compiled and linked the fixture and
+measured every selected dynamic value. The strengthened field-value
+checks below still require their own hosted results and full acceptance. Every case emits an exact
+separate receipt including actual length, two required vectors, success
+identity and independent expected/actual values. Results are classified
+as `dynamic-procedure`; the earlier scalar and handwritten test groups
+and all-key negative comparisons remain mandatory. Required=17,696,
+declared checked=7,380, pending=10,316; these are registry counts only.
+The second vector now uses distinct nonzero fields for ordinary submit
+flags, semaphore device indices, command device masks, dependency flags,
+descriptor binding and array indices. Conversion of actual pNext chains
+is still untested; these cases use null pNext. Other procedure names,
+handwritten callbacks, structures and variadics remain pending.
+
+## Batch 8 follow-up: remaining ordinary callbacks and aggregate return
+
+This integrated test-only follow-up from ModAVD/ModAVDDigitalis#71 selects 28 previously pending
+ordinary named registrations, each with two independent valid local value
+vectors. Actual normal typed callbacks are taken from the prepared source
+registration and checked against public ARM64 function/callback argument
+and result types: AAudio (5), MediaNDK (5), Camera (1), BinderNDK (8).
+The actual registered typed trampoline calls a process-local fake host
+function, which calls the actual wrapped guest callback with owned
+synthetic context and ordinary arguments. The guest recorder observes
+each supplied scalar or opaque pointer, exact invocation count, and
+applicable return. Neither real Binder connections nor platform services,
+media devices or real applications are used. Opaque pointer bit transport
+is not a claim about their real pointee semantics.
+
+The separate handwritten fixture uses the six actual MediaNDK wrappers:
+image and buffer listeners, async codec callback (the four-function
+AAPCS64 structure by value), and data-source close/size/read callbacks.
+Two actual Camera availability register/unregister thunks use their
+original typed helper and compare callback argument/cookie/return values
+and registration/unregistration callback identity. The actual
+native_bridge_mallinfo wrapper returns all ten distinct bionic unsigned
+64-bit fields into the valid AAPCS64 indirect-return buffer. The public
+source metadata verifies the 80-byte structure and exact offsets.
+
+NeuralNetworks has no normal registered callback in the selected source
+tables. Variadic declarations were independently inventoried in all 21 source
+libraries: 48 public declarations (39 libc, 9 libandroid_runtime), the latter
+nine primary entries are non-callable stubs, and there are no callable
+variadic primary registrations. No exported declaration or stub is
+credited as executed; the CI preparation retains the actual inventory. Other camera capture/extended structures, complex
+parcel/allocator callbacks and special typed paths remain pending.
+
+The independent host artifact has per-case raw expected/actual receipts,
+exact vector length, success record and statuses. The coverage summary
+classifies `ordinary-callback` and `aggregate-return` separately and
+retains the old scalar/custom tests and every negative control. Each
+ordinary guest recorder now writes its own function identity; the
+independent expected identity is assigned by the callback role. Camera
+swap and duplicate-target negative controls must both show the precise
+identity-only mismatch using the real wrapper and fake local host.
+Signed 32-bit callback arguments include negative values and unsigned
+arguments include high-bit values. The third-revision raw receipts
+measured all 28 entries (56 vectors); the strengthened fourth revision
+must be measured anew. Required=17,696 / declared checked=7,380 /
+pending=10,316 remains the registry; the full gate remains mandatory.
+
+## Integrated follow-up measured baseline
+
+Both follow-ups share the exact accepted shipping baseline and independent
+host compile. Their 21 dynamic and 28 ordinary callback/aggregate keys
+are disjoint additions from the prior pending list: 7,331 + 21 + 28 =
+7,380 registered checked, 10,365 - 21 - 28 = 10,316 pending; denominator
+17,696 unchanged. The original 5,093 scalar mock and 9 custom entries
+remain mandatory. Both additional runners retain separate complete raw
+receipts and run even if an earlier value group failed after fixture
+verification.
+
+The exact third-revision head 5903d3d566976ead83e89632dc9f7ad18d5834cb,
+[run 52455157812](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52455157812),
+measured 16m36s for host compile and 32m38s for the component job.
+The [forwarding job](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52455157812/job/162291288606)
+reported 5,093/5,093 scalar mock, 9/9 custom, 21/21 dynamic (42/42
+vectors) and 28/28 remaining (56/56 vectors); these exact earlier raw
+measurements do not establish the strengthened fourth-revision checks
+or whole-run acceptance. Shipping build and pinned SHA gate are
+unchanged. No local compilation or testing is performed.

@@ -30,6 +30,7 @@
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
+#include "berberis/guest_os_primitives/scoped_pending_signals.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/runtime/berberis.h"
@@ -76,6 +77,9 @@ struct alignas(16) SignalCapture {
   uint64_t info_addr = 0;
   uint64_t ucontext_addr = 0;
   uint64_t handler_sp = 0;
+  uint64_t saved_x0 = 0;
+  uint64_t saved_pc = 0;
+  uint64_t saved_mask = 0;
 };
 
 static_assert(offsetof(SignalCapture, sig) == 0);
@@ -83,6 +87,9 @@ static_assert(offsetof(SignalCapture, info_signo) == 4);
 static_assert(offsetof(SignalCapture, info_addr) == 8);
 static_assert(offsetof(SignalCapture, ucontext_addr) == 16);
 static_assert(offsetof(SignalCapture, handler_sp) == 24);
+static_assert(offsetof(SignalCapture, saved_x0) == 32);
+static_assert(offsetof(SignalCapture, saved_pc) == 40);
+static_assert(offsetof(SignalCapture, saved_mask) == 48);
 
 TEST(GuestSignalHandlingGlibcTest, DeliversSigusr1WithUcontextOnGuestStack) {
   pthread_t worker;
@@ -102,8 +109,8 @@ TEST(GuestSignalHandlingGlibcTest, DeliversSigusr1WithUcontextOnGuestStack) {
                      SignalCapture capture{};
                      uint64_t capture_addr = ToGuestAddr(&capture);
 
-                     alignas(16) uint32_t handler_code[11] = {
-                         0x58000129,  // ldr x9, .+36 (&capture)
+                     alignas(16) uint32_t handler_code[] = {
+                         0x58000229,  // ldr x9, .+68 (&capture)
                          0xb9000120,  // str w0, [x9, #0]
                          0xf9000521,  // str x1, [x9, #8]
                          0xb940002a,  // ldr w10, [x1, #0] (info->si_signo)
@@ -111,6 +118,14 @@ TEST(GuestSignalHandlingGlibcTest, DeliversSigusr1WithUcontextOnGuestStack) {
                          0xf9000922,  // str x2, [x9, #16]
                          0x910003ea,  // mov x10, sp
                          0xf9000d2a,  // str x10, [x9, #24]
+                         0xf9405c4a,  // ldr x10, [x2, #184] (saved x0)
+                         0xf900112a,  // str x10, [x9, #32]
+                         0xf940dc4a,  // ldr x10, [x2, #440] (saved pc)
+                         0xf900152a,  // str x10, [x9, #40]
+                         0xf940144a,  // ldr x10, [x2, #40] (uc_sigmask)
+                         0xf900192a,  // str x10, [x9, #48]
+                         0xd280054a,  // mov x10, #42
+                         0xf9005c4a,  // str x10, [x2, #184] (replace saved x0)
                          0xd65f03c0,  // ret
                          static_cast<uint32_t>(capture_addr & 0xffffffffULL),
                          static_cast<uint32_t>(capture_addr >> 32),
@@ -151,11 +166,23 @@ TEST(GuestSignalHandlingGlibcTest, DeliversSigusr1WithUcontextOnGuestStack) {
                      GuestAddr stop_pc = ToGuestAddr(&caller_code[0]) + sizeof(caller_code);
                      auto* cache = TranslationCache::GetInstance();
                      cache->SetStop(stop_pc);
-                     ExecuteGuest(thread->state());
+                     sigset_t blocked;
+                     sigemptyset(&blocked);
+                     sigaddset(&blocked, SIGUSR2);
+                     EXPECT_EQ(0, pthread_sigmask(SIG_BLOCK, &blocked, nullptr));
+                     {
+                       ScopedPendingSignalsEnabler pending(thread);
+                       ExecuteGuest(thread->state());
+                     }
                      cache->TestingClearStop(stop_pc);
 
                      EXPECT_EQ(cpu.insn_addr, stop_pc);
                      EXPECT_EQ(capture.sig, SIGUSR1);
+                     EXPECT_EQ(capture.saved_x0, 0u);
+                     EXPECT_EQ(capture.saved_pc, ToGuestAddr(&caller_code[1]));
+                     EXPECT_EQ(capture.saved_mask & (1u << (SIGUSR1 - 1)), 0u);
+                     EXPECT_NE(capture.saved_mask & (1u << (SIGUSR2 - 1)), 0u);
+                     EXPECT_EQ(cpu.x[0], 42u);
                      EXPECT_EQ(capture.info_signo, SIGUSR1);
                      EXPECT_NE(capture.info_addr, 0u);
                      EXPECT_NE(capture.ucontext_addr, 0u);
@@ -167,6 +194,33 @@ TEST(GuestSignalHandlingGlibcTest, DeliversSigusr1WithUcontextOnGuestStack) {
                    },
                    nullptr));
   ASSERT_EQ(0, pthread_join(worker, nullptr));
+}
+
+TEST(GuestSignalHandlingGlibcTest, SigAltStackAliasedInputAndOutput) {
+  ThreadState* state = CreateThreadState();
+  ASSERT_NE(nullptr, state);
+  GuestThread* thread = GuestThread::CreateForTest(state);
+  ASSERT_NE(nullptr, thread);
+  alignas(16) char storage[8192];
+  stack_t stack{};
+  stack.ss_sp = storage;
+  stack.ss_size = sizeof(storage);
+  int error = 0;
+  EXPECT_TRUE(thread->SigAltStack(&stack, &stack, &error));
+  EXPECT_EQ(stack.ss_flags, SS_DISABLE);
+  EXPECT_EQ(stack.ss_sp, nullptr);
+  EXPECT_EQ(stack.ss_size, 0u);
+
+  // A rejected update must not write the old stack to the output.
+  stack.ss_flags = -1;
+  EXPECT_FALSE(thread->SigAltStack(&stack, &stack, &error));
+  EXPECT_EQ(stack.ss_flags, -1);
+  stack.ss_flags = SS_DISABLE;
+  EXPECT_TRUE(thread->SigAltStack(&stack, &stack, &error));
+  EXPECT_EQ(stack.ss_sp, static_cast<void*>(storage));
+  EXPECT_EQ(stack.ss_size, sizeof(storage));
+  EXPECT_EQ(stack.ss_flags, 0);
+  GuestThread::Destroy(thread);
 }
 
 TEST(GuestSignalHandlingGlibcTest, SigactionRoundTripPreservesFlagsOnGlibc) {

@@ -241,11 +241,17 @@ static void check_thread_lifecycle(void) {
 #include "b3_signal_cases.h"
 #include "b4_cases.h"
 #include "b5_cases.h"
+#include "b6_cases.h"
+#include "b6_process_cases.h"
+#include "b6_signal_cases.h"
 
 static void named_case(const char *arg) {
     b3_named_case(arg);
     b4_named_case(arg);
     b5_named_case(arg);
+    b6_named_case(arg);
+    b6_process_named_case(arg);
+    b6_signal_named_case(arg);
     if (same_string(arg, "identity-main")) {
         REC(getpid, 1, SYS(getpid, 0, 0, 0, 0, 0, 0));
         REC(gettid, 1, SYS(gettid, 0, 0, 0, 0, 0, 0));
@@ -302,9 +308,10 @@ static void named_case(const char *arg) {
 /* One independent syscall family per invocation. Setup calls are not claimed
  * as additional coverage. The orchestrator preserves the other families if a
  * single one fails, including on signals, a timeout or a bad process exit. */
-void program_main(const char *arg, int warm) __attribute__((noreturn));
-void program_main(const char *arg, int warm) {
+void program_main(const char *arg, int warm, const uintptr_t *initial) __attribute__((noreturn));
+void program_main(const char *arg, int warm, const uintptr_t *initial) {
     warm_requested = warm;
+    b6_exec_replacement(arg, initial);
     named_case(arg);
     unsigned nr = 0, digits = 0;
     for (; *arg; ++arg) {
@@ -642,6 +649,12 @@ void program_main(const char *arg, int warm) {
         if (SYS(pipe2, other_pipe, O_NONBLOCK, 0, 0, 0, 0) != 0) finish(114);
         add_event(ep, pipefds[0], UINT64_C(0x1111222233334444));
         add_event(ep, other_pipe[0], UINT64_C(0x5555666677778888));
+        fill_events();
+        REC(epoll_pwait, 31, SYS(epoll_pwait, ep, array, 4, 0, 0, 8));
+        for (unsigned i = 0; i < 4; ++i) {
+            REC(epoll_pwait, 32 + 2 * i, event_word(i, 0));
+            REC(epoll_pwait, 33 + 2 * i, event_word(i, 1));
+        }
         SYS(write, pipefds[1], payload, sizeof(payload), 0, 0, 0);
         fill_events();
         REC(epoll_pwait, 20, SYS(epoll_pwait, ep, array, 4, 0, 0, 8));

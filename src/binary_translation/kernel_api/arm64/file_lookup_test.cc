@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -119,6 +120,52 @@ class Arm64FileLookupTest : public ::testing::Test {
                                                                         GuestThread::Destroy};
 };
 
+TEST_F(Arm64FileLookupTest, GuestBuffersAtPageBoundary) {
+  const size_t page = getpagesize();
+  void* mapping = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(mapping, MAP_FAILED);
+  auto* end = static_cast<char*>(mapping) + page;
+  ASSERT_EQ(mprotect(end, page, PROT_NONE), 0);
+
+  // Reading names must stop at NUL and never fault in a host string helper.
+  end[-2] = '.';
+  end[-1] = '\0';
+  long fd = Invoke(kGuestOpenat, directory_, end - 2, O_RDONLY, 0);
+  EXPECT_GE(fd, 0);
+  if (fd >= 0) EXPECT_EQ(close(fd), 0);
+  end[-1] = '.';
+  EXPECT_EQ(Invoke(kGuestOpenat, directory_, end - 2, O_RDONLY, 0), -EFAULT);
+  EXPECT_EQ(Invoke(kGuestOpenat, directory_, end, O_RDONLY, 0), -EFAULT);
+
+  constexpr uint64_t kGuestFstat = 80;
+  char* complete = end - sizeof(Guest_stat);
+  EXPECT_EQ(Invoke(kGuestFstat, directory_, complete, 0, 0), 0);
+  EXPECT_TRUE(S_ISDIR(reinterpret_cast<Guest_stat*>(complete)->st_mode));
+  EXPECT_EQ(Invoke(kGuestFstat, directory_, complete + 1, 0, 0), -EFAULT);
+  EXPECT_EQ(Invoke(kGuestFstat, -1, end, 0, 0), -EBADF);
+  EXPECT_EQ(Invoke(kGuestNewfstatat, directory_, "file",
+                   reinterpret_cast<uint64_t>(complete + 1), 0), -EFAULT);
+  EXPECT_EQ(Invoke(kGuestNewfstatat, directory_, "absent",
+                   reinterpret_cast<uint64_t>(end), 0), -ENOENT);
+
+  // ADD needs the entire event. DEL ignores it, so an invalid descriptor wins.
+  auto epoll_ctl_guest = [&](int op, void* event) {
+    state_.cpu.x[8] = 21;
+    state_.cpu.x[0] = -1;
+    state_.cpu.x[1] = op;
+    state_.cpu.x[2] = directory_;
+    state_.cpu.x[3] = reinterpret_cast<uint64_t>(event);
+    RunGuestSyscall(&state_);
+    return static_cast<int64_t>(state_.cpu.x[0]);
+  };
+  EXPECT_EQ(epoll_ctl_guest(EPOLL_CTL_ADD, end - sizeof(Guest_epoll_event)), -EBADF);
+  EXPECT_EQ(epoll_ctl_guest(EPOLL_CTL_ADD, end - 8), -EFAULT);
+  EXPECT_EQ(epoll_ctl_guest(EPOLL_CTL_MOD, end), -EFAULT);
+  EXPECT_EQ(epoll_ctl_guest(EPOLL_CTL_DEL, end), -EBADF);
+  EXPECT_EQ(munmap(mapping, page * 2), 0);
+}
+
 TEST_F(Arm64FileLookupTest, PathAndDirectoryFdLookupsStayFresh) {
   for (bool emulate : {false, true}) {
     *GetMainExecutableRealPathPointer() = emulate ? regular_.c_str() : nullptr;
@@ -175,6 +222,72 @@ TEST_F(Arm64FileLookupTest, MainExecutableRetainsItsLinkIdentity) {
   CheckStat(AT_FDCWD, self, AT_SYMLINK_NOFOLLOW);
   CheckOpen(AT_FDCWD, self, regular_.c_str());
   CheckOpen(AT_FDCWD, pid_path, regular_.c_str());
+}
+
+TEST_F(Arm64FileLookupTest, Pipe2PacketModeAndInvalidFlags) {
+  constexpr int kGuestDirect = 0200000;
+  constexpr int kGuestDirectory = 040000;
+  int fds[2];
+  auto pipe = [&](int flags) {
+    state_.cpu.x[8] = 59;  // ARM64 pipe2
+    state_.cpu.x[0] = reinterpret_cast<uint64_t>(fds);
+    state_.cpu.x[1] = flags;
+    RunGuestSyscall(&state_);
+    return static_cast<int64_t>(state_.cpu.x[0]);
+  };
+  for (int flags : {kGuestDirectory, kGuestDirectory | kGuestDirect, kGuestDirect | 1}) {
+    ASSERT_EQ(pipe(flags), -EINVAL);
+  }
+  ASSERT_EQ(pipe(kGuestDirect | O_CLOEXEC | O_NONBLOCK), 0);
+  for (int fd : fds) {
+    EXPECT_EQ(fcntl(fd, F_GETFD), FD_CLOEXEC);
+    EXPECT_NE(fcntl(fd, F_GETFL) & O_NONBLOCK, 0);
+  }
+  // A short packet read discards the rest of that packet.
+  EXPECT_EQ(write(fds[1], "ab", 2), 2);
+  EXPECT_EQ(write(fds[1], "c", 1), 1);
+  char value = 0;
+  EXPECT_EQ(read(fds[0], &value, 1), 1);
+  EXPECT_EQ(value, 'a');
+  EXPECT_EQ(read(fds[0], &value, 1), 1);
+  EXPECT_EQ(value, 'c');
+  close(fds[0]);
+  close(fds[1]);
+}
+
+TEST_F(Arm64FileLookupTest, OpenFileDescriptionLocks) {
+  auto lock = [&](int fd, int cmd, struct flock* range) {
+    state_.cpu.x[8] = 25;  // ARM64 fcntl
+    state_.cpu.x[0] = fd;
+    state_.cpu.x[1] = cmd;
+    state_.cpu.x[2] = reinterpret_cast<uint64_t>(range);
+    RunGuestSyscall(&state_);
+    return static_cast<int64_t>(state_.cpu.x[0]);
+  };
+  int owner = open(regular_.c_str(), O_RDWR | O_CLOEXEC);
+  ASSERT_GE(owner, 0);
+  int other = open(regular_.c_str(), O_RDWR | O_CLOEXEC);
+  ASSERT_GE(other, 0);
+  struct flock range = {};
+  range.l_type = F_WRLCK;
+  range.l_whence = SEEK_SET;
+  range.l_start = 1LL << 33;
+  range.l_len = 7;
+  EXPECT_EQ(lock(owner, F_OFD_GETLK, nullptr), -EFAULT);
+  EXPECT_EQ(lock(owner, F_OFD_SETLK, &range), 0);
+  struct flock query = range;
+  EXPECT_EQ(lock(other, F_OFD_GETLK, &query), 0);
+  EXPECT_EQ(query.l_type, F_WRLCK);
+  EXPECT_EQ(query.l_pid, -1);
+  EXPECT_EQ(query.l_start, range.l_start);
+  EXPECT_EQ(query.l_len, range.l_len);
+  range.l_type = F_UNLCK;
+  EXPECT_EQ(lock(owner, F_OFD_SETLKW, &range), 0);
+  query.l_pid = 0;
+  EXPECT_EQ(lock(other, F_OFD_GETLK, &query), 0);
+  EXPECT_EQ(query.l_type, F_UNLCK);
+  close(other);
+  close(owner);
 }
 
 }  // namespace

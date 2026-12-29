@@ -137,51 +137,16 @@
       return;
     }
 
-    // SQDMULH / SQRDMULH / SQRDMLAH / SQRDMLSH by-element
-    // (.4h / .8h, size=01).
-    //
-    // Per-lane (SQDMULH/SQRDMULH):
-    //   Vd[i] = SAT16((2 * Vn[i] * Vm[index]) >> 16), with SQRDMULH
-    //   adding a rounding constant 1<<15 to the doubled product before the
-    //   shift.
-    //
-    // Per-lane (SQRDMLAH/SQRDMLSH, Armv8.1-RDM):
-    //   addend = SQRDMULH(Vn[i], Vm[index])
-    //   Vd[i] = SignedSat16(Vd[i] ± addend)
-    // — the stage-1 SQRDMULH lane reuses the PMULHRSW + corner fixup recipe;
-    // stage-2 signed-saturating add/sub against [INT16_MIN, INT16_MAX] is
-    // PADDSW (SQRDMLAH) / PSUBSW (SQRDMLSH), which match the architectural
-    // saturation exactly at 16-bit lane granularity (SSE2).
-    //
-    // SQRDMULH .8h: SSSE3 PMULHRSW computes ((a*b)>>14 + 1)>>1 = SQRDMULH,
-    // except for the single corner case (a=0x8000, b=0x8000) where SQRDMULH
-    // saturates to 0x7FFF but PMULHRSW yields 0x8000.  Fixup: build a mask
-    // where both inputs were 0x8000, then XOR the affected lanes
-    // (0x8000 ^ 0xFFFF = 0x7FFF).
-    //
-    // SQDMULH .8h: full 32-bit signed product, arithmetic right-shift by 15,
-    // then signed-saturating pack back to 16-bit lanes (PACKSSDW) handles
-    // the (INT16_MIN)^2 overflow corner.  PMULLW gives the low 16 bits and
-    // PMULHW gives the high 16 bits (signed); interleave via Punpcklwd /
-    // Punpckhwd to reconstruct the 32-bit signed products.
-    //
-    // .2s/.4s (size=10) and the FP16 / FP32 / FP64 size codes fall through
-    // to the existing FP-only guard below.  SQRDMLAH/SQRDMLSH at size=10
-    // bail to interpreter (handled by the FP-only guard).
-    if ((args.opcode == Op::kSqdmulhIdx ||
-         args.opcode == Op::kSqrdmulhIdx ||
-         args.opcode == Op::kSqrdmlahIdx ||
-         args.opcode == Op::kSqrdmlshIdx) &&
-        args.size == 0b01) {
+    if (args.opcode == Op::kSqrdmlahIdx || args.opcode == Op::kSqrdmlshIdx) {
+      EmitSqrdml(args.rd, args.rn, args.rm, args.size, args.q ? 16 : 8,
+                 args.opcode == Op::kSqrdmlshIdx, args.index);
+      return;
+    }
+
+    // SQDMULH / SQRDMULH by-element, 16-bit lanes.
+    if ((args.opcode == Op::kSqdmulhIdx || args.opcode == Op::kSqrdmulhIdx) && args.size == 1) {
       if (!host_platform::kHasSSSE3) { success_ = false; return; }
-      const bool is_rounded =
-          (args.opcode == Op::kSqrdmulhIdx ||
-           args.opcode == Op::kSqrdmlahIdx ||
-           args.opcode == Op::kSqrdmlshIdx);
-      const bool is_accum =
-          (args.opcode == Op::kSqrdmlahIdx ||
-           args.opcode == Op::kSqrdmlshIdx);
-      const bool is_sub = (args.opcode == Op::kSqrdmlshIdx);
+      const bool is_rounded = args.opcode == Op::kSqrdmulhIdx;
 
       int32_t vn_off = VRegOffset(args.rn);
       int32_t vm_off = VRegOffset(args.rm);
@@ -253,21 +218,6 @@
         xmm_result = x_lo_lanes;
       }
 
-      if (is_accum) {
-        // Stage 2: load Vd and signed-saturating add (SQRDMLAH) or
-        // subtract (SQRDMLSH) the per-lane addend at 16-bit granularity.
-        // PADDSW / PSUBSW saturate to [INT16_MIN, INT16_MAX] natively (SSE2).
-        SimdRegister xd = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Movdqu(xd, {.base = Assembler::rbp, .disp = vd_off});
-        if (is_sub) {
-          as_.Psubsw(xd, xmm_result);
-        } else {
-          as_.Paddsw(xd, xmm_result);
-        }
-        xmm_result = xd;
-      }
-
       if (!args.q) {
         as_.Pslldq(xmm_result, int8_t{8});
         as_.Psrldq(xmm_result, int8_t{8});
@@ -276,63 +226,10 @@
       return;
     }
 
-    // SQDMULH / SQRDMULH / SQRDMLAH / SQRDMLSH by-element
-    // (.2s / .4s, size=10).
-    //
-    // 32-bit-lane sibling of the size=01 arm above.  Stage 1 reconstructs
-    // SQDMULH .4s / SQRDMULH .4s without PSRAQ via PMULDQ at qword
-    // granularity + PSHUFD-to-high-32-bits + PUNPCKLDQ-merge.  Stage 2
-    // (SQRDMLAH / SQRDMLSH only) reuses the 32-bit-lane wrap-add +
-    // overflow-bit-XOR-blend recipe from the SQDMLAL .4s arm below.
-    //
-    // Per-lane (SQDMULH/SQRDMULH .4s):
-    //   product = sext_i64(Vn.s[i]) * sext_i64(Vm.s[index])
-    //   doubled = 2 * product  [+ 0x80000000 for SQRDMULH]
-    //   Vd.s[i] = SAT_INT32(doubled >> 32)
-    // The 32x32 signed product fits in int64 (|INT32_MIN^2| = 2^62), and
-    // doubling overflows int64 only at the lone corner (Vn.s[i] = INT32_MIN
-    // AND Vm.s[index] = INT32_MIN), which wraps to INT64_MIN.  The upper 32
-    // bits of INT64_MIN are 0x80000000 = INT32_MIN, but the architectural
-    // saturated answer is INT32_MAX.  Fixup: detect the corner at 32-bit
-    // lane level (PCMPEQD against INT32_MIN broadcast), then XOR the
-    // affected output lanes (INT32_MIN ^ 0xFFFFFFFF = INT32_MAX).
-    //
-    // Per-lane (SQRDMLAH/SQRDMLSH .4s, Armv8.1-RDM):
-    //   addend = SQRDMULH(Vn.s[i], Vm.s[index])
-    //   Vd.s[i] = SignedSat32(Vd.s[i] ± addend)
-    // Stage 2 is the same wrap-add / wrap-sub + sign-bit / XOR-blend
-    // recipe the size=01 SQDMLAL/SQDMLSL arm uses for its 32-bit-lane
-    // accumulator step.
-    //
-    // PMULDQ uses the low 32 bits of each 64-bit qword.  Vm.s[index] is
-    // broadcast across all 4 dwords of xm, so the same xm serves both the
-    // "lanes 0,2" PMULDQ and the "lanes 1,3" PMULDQ (after PSRLQ 32 of
-    // xn) — Vm's qword-low-32 after PSRLQ 32 equals the unshifted value
-    // because all 4 dwords are identical.
-    //
-    // Verified encodings (aarch64-linux-gnu-as -march=armv8.2-a):
-    //   sqdmulh  v0.2s, v1.2s, v2.s[0]  = 0x0F82C020
-    //   sqdmulh  v0.4s, v1.4s, v2.s[3]  = 0x4FA2C820
-    //   sqrdmulh v0.2s, v1.2s, v2.s[1]  = 0x0FA2D020
-    //   sqrdmulh v0.4s, v1.4s, v2.s[2]  = 0x4F82D820
-    //   sqrdmlah v0.2s, v1.2s, v2.s[0]  = 0x2F82D020
-    //   sqrdmlah v0.4s, v1.4s, v2.s[3]  = 0x6FA2D820
-    //   sqrdmlsh v0.2s, v1.2s, v2.s[1]  = 0x2FA2F020
-    //   sqrdmlsh v0.4s, v1.4s, v2.s[2]  = 0x6F82F820
-    if ((args.opcode == Op::kSqdmulhIdx ||
-         args.opcode == Op::kSqrdmulhIdx ||
-         args.opcode == Op::kSqrdmlahIdx ||
-         args.opcode == Op::kSqrdmlshIdx) &&
-        args.size == 0b10) {
+    // SQDMULH / SQRDMULH by-element, 32-bit lanes.
+    if ((args.opcode == Op::kSqdmulhIdx || args.opcode == Op::kSqrdmulhIdx) && args.size == 2) {
       if (!host_platform::kHasSSE4_1) { success_ = false; return; }
-      const bool is_rounded =
-          (args.opcode == Op::kSqrdmulhIdx ||
-           args.opcode == Op::kSqrdmlahIdx ||
-           args.opcode == Op::kSqrdmlshIdx);
-      const bool is_accum =
-          (args.opcode == Op::kSqrdmlahIdx ||
-           args.opcode == Op::kSqrdmlshIdx);
-      const bool is_sub = (args.opcode == Op::kSqrdmlshIdx);
+      const bool is_rounded = args.opcode == Op::kSqrdmulhIdx;
 
       int32_t vn_off = VRegOffset(args.rn);
       int32_t vm_off = VRegOffset(args.rm);
@@ -426,52 +323,6 @@
       as_.Pxor(xp_lo, corner);
 
       SimdRegister xmm_result = xp_lo;
-
-      if (is_accum) {
-        // Stage 2: 32-bit signed-saturating add/sub of Vd and the
-        // saturated stage-1 product.  Same wrap-add + overflow-bit-XOR-
-        // blend recipe as the SQDMLAL .4s arm (size=01) below.
-        //   sum  = a ± b              (PADDD/PSUBD wraps mod 2^32)
-        //   ovf  = ~(a^b) & (a^sum)   for ADD  (sign bit indicates overflow)
-        //        |  (a^b) & (a^diff)  for SUB
-        //   sat  = (a < 0) ? INT32_MIN : INT32_MAX
-        //   res  = sum ^ ((sum ^ sat) & ovf_mask)
-        SimdRegister xd = AllocTempSimdReg();
-        SimdRegister t_sum = AllocTempSimdReg();
-        SimdRegister t_ovf = AllocTempSimdReg();
-        SimdRegister t_sat = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Movdqu(xd, {.base = Assembler::rbp, .disp = vd_off});
-        as_.Movdqa(t_sum, xd);
-        if (is_sub) {
-          as_.Psubd(t_sum, xmm_result);
-        } else {
-          as_.Paddd(t_sum, xmm_result);
-        }
-        as_.Movdqa(t_ovf, xd);
-        as_.Pxor(t_ovf, xmm_result);
-        as_.Movdqa(t_sat, xd);
-        as_.Pxor(t_sat, t_sum);
-        // xmm_result (the addend 'b') is dead after t_ovf and t_sum are
-        // computed; reuse its slot for the INT32_MAX broadcast.
-        if (!is_sub) {
-          as_.Pcmpeqd(xmm_result, xmm_result);
-          as_.Pxor(t_ovf, xmm_result);   // ~(a^b)
-          as_.Pand(t_ovf, t_sat);        // ~(a^b) & (a^sum)
-          as_.Psrld(xmm_result, int8_t{1});  // INT32_MAX broadcast
-        } else {
-          as_.Pand(t_ovf, t_sat);        // (a^b) & (a^diff)
-          as_.Pcmpeqd(xmm_result, xmm_result);
-          as_.Psrld(xmm_result, int8_t{1});  // INT32_MAX broadcast
-        }
-        as_.Psrad(t_ovf, int8_t{31});    // overflow mask (all-1s or 0)
-        as_.Psrad(xd, int8_t{31});       // xd = (a<0) ? -1 : 0
-        as_.Pxor(xd, xmm_result);        // xd = sat = (a<0) ? INT_MIN : INT_MAX
-        as_.Pxor(xd, t_sum);             // xd = sat ^ sum
-        as_.Pand(xd, t_ovf);             // ... & ovf
-        as_.Pxor(xd, t_sum);             // = sum ^ ((sum^sat) & ovf)
-        xmm_result = xd;
-      }
 
       if (!args.q) {
         as_.Pslldq(xmm_result, int8_t{8});
@@ -1318,111 +1169,9 @@
   // (scalar destination semantics).
   void AdvSimdScalarXIndexedElement(const Decoder::AdvSimdScalarXIdxArgs& args) {
     using Op = Decoder::AdvSimdScalarXIdxOpcode;
-    // SQRDMLAH/SQRDMLSH scalar by-element (Armv8.1-RDM).
-    // Same single-lane saturation recipe as the scalar three-same form,
-    // but reads Vm.lane[index] instead of Vm.lane[0].
-    if (args.opcode == Op::kSqrdmlahScalarIdx ||
-        args.opcode == Op::kSqrdmlshScalarIdx) {
-      if (args.size != 0b01 && args.size != 0b10) {
-        success_ = false; return;
-      }
-      const bool is_sub = (args.opcode == Op::kSqrdmlshScalarIdx);
-      int32_t vn_off = VRegOffset(args.rn);
-      int32_t vm_off = VRegOffset(args.rm);
-      int32_t vd_off = VRegOffset(args.rd);
-      if (args.size == 0b01) {
-        if (!host_platform::kHasSSSE3) { success_ = false; return; }
-        SimdRegister xn = AllocTempSimdReg();
-        SimdRegister xm = AllocTempSimdReg();
-        SimdRegister xd = AllocTempSimdReg();
-        SimdRegister xn_corner = AllocTempSimdReg();
-        SimdRegister xm_corner = AllocTempSimdReg();
-        SimdRegister x_min = AllocTempSimdReg();
-        if (!success()) { return; }
-        const int32_t vm_lane_off = vm_off + static_cast<int32_t>(args.index) * 2;
-        as_.Pxor(xn, xn);
-        as_.Pinsrw(xn, {.base = Assembler::rbp, .disp = vn_off}, int8_t{0});
-        as_.Pxor(xm, xm);
-        as_.Pinsrw(xm, {.base = Assembler::rbp, .disp = vm_lane_off}, int8_t{0});
-        as_.Pxor(xd, xd);
-        as_.Pinsrw(xd, {.base = Assembler::rbp, .disp = vd_off}, int8_t{0});
-        as_.Pcmpeqw(x_min, x_min);
-        as_.Psllw(x_min, int8_t{15});
-        as_.Movdqa(xn_corner, xn);
-        as_.Movdqa(xm_corner, xm);
-        as_.Pmulhrsw(xn, xm);
-        as_.Pcmpeqw(xn_corner, x_min);
-        as_.Pcmpeqw(xm_corner, x_min);
-        as_.Pand(xn_corner, xm_corner);
-        as_.Pxor(xn, xn_corner);
-        if (is_sub) {
-          as_.Psubsw(xd, xn);
-        } else {
-          as_.Paddsw(xd, xn);
-        }
-        as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xd);
-        return;
-      }
-      // size == 0b10 (S form).
-      if (!host_platform::kHasSSE4_1) { success_ = false; return; }
-      SimdRegister xn = AllocTempSimdReg();
-      SimdRegister xm = AllocTempSimdReg();
-      SimdRegister xd = AllocTempSimdReg();
-      SimdRegister x_const = AllocTempSimdReg();
-      SimdRegister corner = AllocTempSimdReg();
-      SimdRegister xp = AllocTempSimdReg();
-      if (!success()) { return; }
-      const int32_t vm_lane_off = vm_off + static_cast<int32_t>(args.index) * 4;
-      as_.Movd(xn, {.base = Assembler::rbp, .disp = vn_off});
-      as_.Movd(xm, {.base = Assembler::rbp, .disp = vm_lane_off});
-      as_.Movd(xd, {.base = Assembler::rbp, .disp = vd_off});
-      as_.Pcmpeqd(x_const, x_const);
-      as_.Pslld(x_const, int8_t{31});
-      as_.Movdqa(corner, xn);
-      as_.Pcmpeqd(corner, x_const);
-      as_.Movdqa(xp, xm);
-      as_.Pcmpeqd(xp, x_const);
-      as_.Pand(corner, xp);
-      as_.Movdqa(xp, xn);
-      as_.Pmuldq(xp, xm);
-      as_.Psllq(xp, int8_t{1});
-      as_.Pcmpeqd(x_const, x_const);
-      as_.Psllq(x_const, int8_t{63});
-      as_.Psrlq(x_const, int8_t{32});
-      as_.Paddq(xp, x_const);
-      as_.Psrlq(xp, int8_t{32});
-      as_.Pxor(xp, corner);
-      SimdRegister t_sum = AllocTempSimdReg();
-      SimdRegister t_ovf = AllocTempSimdReg();
-      SimdRegister t_sat = AllocTempSimdReg();
-      if (!success()) { return; }
-      as_.Movdqa(t_sum, xd);
-      if (is_sub) {
-        as_.Psubd(t_sum, xp);
-      } else {
-        as_.Paddd(t_sum, xp);
-      }
-      as_.Movdqa(t_ovf, xd);
-      as_.Pxor(t_ovf, xp);
-      as_.Movdqa(t_sat, xd);
-      as_.Pxor(t_sat, t_sum);
-      if (!is_sub) {
-        as_.Pcmpeqd(xp, xp);
-        as_.Pxor(t_ovf, xp);
-        as_.Pand(t_ovf, t_sat);
-        as_.Psrld(xp, int8_t{1});
-      } else {
-        as_.Pand(t_ovf, t_sat);
-        as_.Pcmpeqd(xp, xp);
-        as_.Psrld(xp, int8_t{1});
-      }
-      as_.Psrad(t_ovf, int8_t{31});
-      as_.Psrad(xd, int8_t{31});
-      as_.Pxor(xd, xp);
-      as_.Pxor(xd, t_sum);
-      as_.Pand(xd, t_ovf);
-      as_.Pxor(xd, t_sum);
-      as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xd);
+    if (args.opcode == Op::kSqrdmlahScalarIdx || args.opcode == Op::kSqrdmlshScalarIdx) {
+      EmitSqrdml(args.rd, args.rn, args.rm, args.size, 1 << args.size,
+                 args.opcode == Op::kSqrdmlshScalarIdx, args.index);
       return;
     }
     if (args.opcode != Op::kFmulx && args.opcode != Op::kFmul &&

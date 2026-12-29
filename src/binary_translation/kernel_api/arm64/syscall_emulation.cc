@@ -29,6 +29,7 @@
 #include <bit>
 #include <cerrno>
 #include <cstring>
+#include <optional>
 
 #include "berberis/base/config_globals.h"
 #include "berberis/base/macros.h"
@@ -38,9 +39,11 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/instrument/syscall.h"
 #include "berberis/kernel_api/main_executable_real_path_emulation.h"
+#include "berberis/kernel_api/open_emulation.h"
 #include "berberis/kernel_api/runtime_bridge.h"
 #include "berberis/kernel_api/syscall_emulation_common.h"
 
+#include "berberis/guest_os_primitives/gen_syscall_numbers.h"
 #include "berberis/guest_os_primitives/scoped_pending_signals.h"
 #include "berberis/runtime_library/runtime_library.h"
 
@@ -56,6 +59,7 @@ namespace {
 // differ — e.g. guest futex is 98 while host x86_64 __NR_futex is 202 — and must
 // never be used to match guest_nr here. Named so the hot-syscall special-cases
 // below read by name (mirrors kGuestO* in open_emulation.cc).
+constexpr long kGuestNrPipe2 = 59;           // asm-generic __NR_pipe2
 constexpr long kGuestNrFutex = 98;           // asm-generic __NR_futex
 constexpr long kGuestNrClockGettime = 113;   // asm-generic __NR_clock_gettime
 constexpr long kGuestNrUname = 160;          // asm-generic __NR_uname
@@ -171,7 +175,7 @@ long RunGuestSyscall___NR_newfstatat(long arg_1, long arg_2, long arg_3, long ar
                                &host_stat,
                                static_cast<int>(arg_4));  // flags
   if (result != -1) {
-    ConvertHostStatToGuestArch(host_stat, std::bit_cast<GuestAddr>(arg_3));
+    return ConvertHostStatToGuestArch(host_stat, std::bit_cast<GuestAddr>(arg_3));
   }
   return result;
 }
@@ -188,12 +192,15 @@ long RunGuestSyscall___NR_newfstatat(long arg_1, long arg_2, long arg_3, long ar
 }  // namespace
 
 void RunGuestSyscall(ThreadState* state) {
-  // ATTENTION: run guest signal handlers instantly!
-  // If signal arrives while in a syscall, syscall should immediately return with EINTR.
-  // In this case pending signals are OK, as guest handlers will run on return from syscall.
-  // BUT, if signal action has SA_RESTART, certain syscalls will restart instead of returning.
-  // In this case, pending signals will never run...
-  ScopedPendingSignalsDisabler scoped_pending_signals_disabler(state->thread);
+  // Signal sends cannot block waiting for a handler. Keep delivery pending
+  // through the SVC so both the interpreter and generated code publish the
+  // result in x0 and advance the PC before the handler sees the guest frame.
+  // Blocking calls still need immediate delivery, e.g. with SA_RESTART.
+  std::optional<ScopedPendingSignalsDisabler> disabler;
+  const auto nr = state->cpu.x[8];
+  if (nr != GUEST_NR_kill && nr != GUEST_NR_tkill && nr != GUEST_NR_tgkill) {
+    disabler.emplace(state->thread);
+  }
   ScopedErrno scoped_errno;
   FencePendingStlr(state);
 
@@ -210,9 +217,8 @@ void RunGuestSyscall(ThreadState* state) {
   // the host vDSO and avoid kernel entry (measured ~365ns -> ~70ns per call, a
   // 5x win on a clock_gettime-bound loop). We call the wrapper into a host-local
   // buffer (so the vDSO never dereferences a guest pointer) and then copy the
-  // result into guest memory via ToHostAddr, exactly as ConvertHostStatToGuestArch
-  // does for newfstatat (flat-mapped guest addresses; arm64/x86_64 timespec and
-  // timeval layouts are identical under LP64). A null/absent guest pointer falls
+  // result into guest memory via ToHostAddr. The arm64 and x86_64 timespec
+  // and timeval layouts are identical under LP64. A null/absent guest pointer falls
   // through to the normal kernel path, which returns EFAULT rather than crashing.
   if (guest_nr == kGuestNrClockGettime && state->cpu.x[1] != 0) {
     struct timespec ts;
@@ -338,9 +344,15 @@ void RunGuestSyscall(ThreadState* state) {
     }
   }
 
+  // ARM64 swaps O_DIRECT and O_DIRECTORY. Translate both directions so
+  // pipe2 still rejects O_DIRECTORY, and leave unknown bits for the kernel.
+  long arg2 = state->cpu.x[1];
+  if (guest_nr == kGuestNrPipe2) {
+    arg2 = ToHostOpenFlags(static_cast<int>(arg2));
+  }
   long result = RunGuestSyscallImpl(guest_nr,
                                     state->cpu.x[0],
-                                    state->cpu.x[1],
+                                    arg2,
                                     (guest_nr == kGuestNrFutex) ? futex_arg3 : state->cpu.x[2],
                                     state->cpu.x[3],
                                     state->cpu.x[4],

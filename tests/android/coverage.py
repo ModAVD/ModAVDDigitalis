@@ -357,25 +357,49 @@ def monotonic(pending, done, scenarios, before_pending, before_checked, before_s
             before_scenarios - scenarios)
 
 
-def measured_counts(done):
+def base_measured_counts(done):
     # These buckets are disjoint, and the total is still the exact named-key
     # denominator. Resolution is not proof of calling the function.
     sys.path.insert(0, str(HERE / "mock"))
     from forwarding import selected as mock_selected, ACTIVITY_ARGS
     resolver = {k for k in done if k.startswith("resolve:")}
     direct = {k for k in done & mock_selected() if k.startswith("mock:direct:")}
+    return32 = {k for k in done & mock_selected() if k.startswith("mock:direct-return32:")}
     activities = done & mock_selected() & {f"forward:libandroid:{sym}" for sym in ACTIVITY_ARGS}
-    mocks = (done & mock_selected()) - direct - activities
+    builders = {k for k in done & mock_selected() if k.startswith("mock:builder:")}
+    mocks = (done & mock_selected()) - direct - return32 - activities - builders
     upstream = {k for k in done if k.startswith("upstream-case:") or k in {
         "app:upstream-jni-tests", "app:ndk-tests-apk", "program:ndk-program-tests-dynamic"}}
     boot = done & {"boot:android17-x86_64", "program:arm64-numeric"}
     app = {k for k in done - upstream if k.startswith(("app:", "bridge:", "jni:", "gfx:"))}
     return {
         "resolver-only": len(resolver), "mock-abi": len(mocks), "direct-adaptor": len(direct),
-        "custom-activity": len(activities), "upstream": len(upstream),
+        "direct-return32": len(return32),
+        "custom-activity": len(activities), "builder-route": len(builders), "upstream": len(upstream),
         "app-scenarios": len(app), "boot-program": len(boot),
-        "other": len(done - resolver - mocks - direct - activities - upstream - app - boot),
+        "other": len(done - resolver - mocks - direct - return32 - activities - builders - upstream - app - boot),
     }
+
+
+def measured_counts(done):
+    # The independent custom forwarding groups are not ordinary scalar rows.
+    # Split them out of the base "other" bucket, preserving its other categories.
+    result = base_measured_counts(done)
+    from custom_forwarding import callback_keys, window_keys
+    from dynamic_forwarding import selected as dynamic_selected
+    from remaining_forwarding import callback_keys as ordinary_callbacks, AGGREGATE
+    for category, keys in (("custom-callback", callback_keys()),
+                           ("custom-window-lock", window_keys()),
+                           ("dynamic-procedure", dynamic_selected()),
+                           ("ordinary-callback", ordinary_callbacks()),
+                           ("aggregate-return", {AGGREGATE})):
+        count = len(done & keys)
+        if count:
+            result[category] = count
+            result["other"] -= count
+    if result["other"] < 0:
+        raise ValueError("Measured custom keys overlap another method")
+    return result
 
 
 def same_value(left, right):
@@ -388,13 +412,22 @@ def collect_receipts(directory, image, declared, corrupt):
     sys.path.insert(0, str(HERE / "mock"))
     from forwarding import receipts as mock_receipts, selected as mock_selected
     mock_keys = mock_selected() & declared
+    from custom_forwarding import receipts as custom_receipts, selected as custom_selected
+    custom_keys = custom_selected() & declared
+    from dynamic_forwarding import receipts as dynamic_receipts, selected as dynamic_selected
+    dynamic_keys = dynamic_selected() & declared
+    from remaining_forwarding import receipts as remaining_receipts, selected as remaining_selected
+    remaining_keys = remaining_selected() & declared
+    if (mock_keys & custom_keys or dynamic_keys & (mock_keys | custom_keys)
+            or remaining_keys & (mock_keys | custom_keys | dynamic_keys)):
+        raise ValueError("Overlapping scalar, custom, dynamic or ordinary callback mock entries")
     from upstream import check as upstream_check, resolve as resolve_check
     upstream_groups = {suite: {key for key in declared
                                if key == aggregate or key.startswith(f"upstream-case:{suite}:")}
                        for suite, aggregate in upstream_check.ENTRIES.items()}
     upstream_keys = set().union(*upstream_groups.values())
     resolve_keys = resolve_check.selected() & declared
-    assignments = {"boot": boot_keys, "app": declared - boot_keys - mock_keys - upstream_keys - resolve_keys}
+    assignments = {"boot": boot_keys, "app": declared - boot_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - upstream_keys - resolve_keys}
     if resolve_keys:
         assignments["upstream-resolve"] = resolve_keys
     assignments.update({f"upstream-{suite}": keys for suite, keys in upstream_groups.items() if keys})
@@ -492,6 +525,48 @@ def collect_receipts(directory, image, declared, corrupt):
                 errors.append(f"Missing mock receipt: {key}")
         except (ValueError, KeyError, OSError) as exc:
             errors.append(f"Missing/invalid Android forwarding results: {exc}")
+    if custom_keys:
+        try:
+            for row in custom_receipts(directory / "android-mock-forwarding/custom"):
+                key = row["entry"]
+                if key not in custom_keys or key in results:
+                    errors.append(f"Duplicate/unassigned custom result: {key}")
+                    continue
+                if key == corrupt:
+                    row["actual"] = {"deliberately_corrupted": True}
+                results[key] = row
+            for key in sorted(custom_keys - results.keys()):
+                errors.append(f"Missing custom receipt: {key}")
+        except (ValueError, KeyError, OSError) as exc:
+            errors.append(f"Missing/invalid custom forwarding results: {exc}")
+    if dynamic_keys:
+        try:
+            for row in dynamic_receipts(directory / "android-mock-forwarding/dynamic"):
+                key = row["entry"]
+                if key not in dynamic_keys or key in results:
+                    errors.append(f"Duplicate/unassigned ordinary graphics result: {key}")
+                    continue
+                if key == corrupt:
+                    row["actual"] = {"deliberately_corrupted": True}
+                results[key] = row
+            for key in sorted(dynamic_keys - results.keys()):
+                errors.append(f"Missing ordinary graphics receipt: {key}")
+        except (ValueError, KeyError, OSError) as exc:
+            errors.append(f"Missing/invalid ordinary graphics results: {exc}")
+    if remaining_keys:
+        try:
+            for row in remaining_receipts(directory / "android-mock-forwarding/remaining"):
+                key = row["entry"]
+                if key not in remaining_keys or key in results:
+                    errors.append(f"Duplicate/unassigned ordinary callback result: {key}")
+                    continue
+                if key == corrupt:
+                    row["actual"] = {"deliberately_corrupted": True}
+                results[key] = row
+            for key in sorted(remaining_keys - results.keys()):
+                errors.append(f"Missing ordinary callback receipt: {key}")
+        except (ValueError, KeyError, OSError) as exc:
+            errors.append(f"Missing/invalid ordinary callback results: {exc}")
     if "boot" in sdk:
         for shard, identity in sdk.items():
             for field in ("image", "image_revision", "emulator_revision"):

@@ -26,7 +26,7 @@
 //   StorePair, ApplyOffsetExtend, LoadReg, StoreReg, Svc(decl), Brk, Mrs,
 //   Msr, LogicalShiftedReg, AddSubShiftedReg, AddSubExtendedReg,
 //   ConditionalSelect, DataProc2Src, DataProc3Src, Nop, DataMemoryBarrier,
-//   StoreStoreBarrier, Isb, IcIvau, Undefined, MteDataProc, MteLoadStore
+//   StoreStoreBarrier, Clrex, Isb, IcIvau, Undefined, MteDataProc, MteLoadStore
 
   Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit,
                      Register src, uint32_t imm) {
@@ -1586,6 +1586,10 @@
 
   // Only stores to write-combining memory need it on x86.
   void StoreStoreBarrier() { as_.Sfence(); }
+  void Clrex() {
+    as_.Movq({.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.reservation_address)},
+             static_cast<int32_t>(0));
+  }
 
   // Dispatch through the translation cache even on straight-line fall-through.
   void Isb() { Branch(4); }

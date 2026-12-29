@@ -22,6 +22,101 @@
 // Methods:
 //   AdvSimdScalarThreeSame
 
+  // Single and double precision, both scalar and packed. A preliminary
+  // multiply just to detect 0 * infinity would itself raise spurious flags.
+  void EmitFrsqrts(uint8_t rd, uint8_t rn, uint8_t rm, bool is_double, int bytes) {
+    SimdRegister n = AllocTempSimdReg();
+    SimdRegister m = AllocTempSimdReg();
+    SimdRegister result = AllocTempSimdReg();
+    SimdRegister shift = AllocTempSimdReg();
+    SimdRegister unit = AllocTempSimdReg();
+    SimdRegister factor = AllocTempSimdReg();
+    Register tmp = AllocTempReg();
+    if (!success()) return;
+    auto load = [&](SimdRegister dst, uint8_t reg) {
+      if (bytes == 4) {
+        as_.Movss(dst, {.base = Assembler::rbp, .disp = VRegOffset(reg)});
+      } else if (bytes == 8) {
+        as_.Movq(dst, {.base = Assembler::rbp, .disp = VRegOffset(reg)});
+      } else {
+        LoadVReg(dst, reg);
+      }
+    };
+    auto splat = [&](SimdRegister dst, double value) {
+      if (is_double) {
+        as_.Movq(tmp, std::bit_cast<int64_t>(value));
+        as_.Movq(dst, tmp);
+        as_.Punpcklqdq(dst, dst);
+      } else {
+        as_.Movl(tmp, std::bit_cast<int32_t>(static_cast<float>(value)));
+        as_.Movd(dst, tmp);
+        as_.Pshufd(dst, dst, int8_t{0});
+      }
+    };
+    load(n, rn);
+    load(m, rm);
+    // Same integer test as heavy's EmitFpStep. Adding one exponent unit
+    // makes non-finites negative and puts subnormals strictly between one
+    // and two units. Test for zero at full precision, including binary64.
+    splat(unit, is_double ? 0x1p-1022 : 0x1p-126);
+    auto exceptional = [&](SimdRegister dst, SimdRegister x) {
+      as_.Movdqa(dst, x);
+      if (is_double) {
+        as_.Psllq(dst, int8_t{1});
+        as_.Psrlq(dst, int8_t{1});
+      } else {
+        as_.Pslld(dst, int8_t{1});
+        as_.Psrld(dst, int8_t{1});
+      }
+      as_.Paddd(dst, unit);
+      as_.Movdqa(shift, unit);
+      as_.Paddd(shift, unit);
+      as_.Pcmpgtd(shift, dst);
+      if (is_double) as_.Pcmpeqq(dst, unit);
+      else as_.Pcmpeqd(dst, unit);
+      as_.Pandn(dst, shift);
+    };
+    exceptional(result, n);
+    if (rn != rm) {
+      exceptional(factor, m);
+      as_.Por(result, factor);
+    }
+    if (is_double) as_.Movmskpd(tmp, result);
+    else as_.Movmskps(tmp, result);
+    as_.Testl(tmp, tmp);
+    auto* exit = as_.MakeLabel();
+    as_.Jcc(Assembler::Condition::kNotZero, *exit);
+    AddRecoveryExit(exit, /*interpret=*/true);
+
+    splat(result, 3.0);
+    splat(factor, 0.5);
+    // The top exponent bit of (e + 1) selects finite |n| >= 1. Halve
+    // both n and 3 before the FMA in those lanes, so the intermediate
+    // cannot overflow. For |n| < 1 the product fits, and halving n could
+    // lose bits. In binary64 only the high dword contains exponent bits.
+    as_.Movdqa(shift, n);
+    as_.Paddd(shift, unit);
+    as_.Psrld(shift, is_double ? int8_t{10} : int8_t{7});
+    as_.Pand(shift, unit);
+    as_.Psubd(n, shift);
+    as_.Psubd(result, shift);
+    as_.Paddd(factor, shift);
+    if (is_double) {
+      as_.Vfnmadd231pd(result, n, m);
+      as_.Mulpd(result, factor);
+    } else {
+      as_.Vfnmadd231ps(result, n, m);
+      as_.Mulps(result, factor);
+    }
+    if (bytes == 4) {
+      as_.Pslldq(result, int8_t{12});
+      as_.Psrldq(result, int8_t{12});
+    } else if (bytes == 8) {
+      MaskLow64(result);
+    }
+    StoreVReg(rd, result);
+  }
+
   // FMULX / FRECPS / FRSQRTS (scalar three-same, FP32/FP64)
   // JIT.
   //
@@ -50,13 +145,7 @@
   //   - either input NaN  -> default qNaN
   //   - (±0, ±inf) cross  -> +2.0 (unsigned — note: not ±2.0 like FMULX)
   //   - otherwise         -> single-rounded (2.0 - a*b) via VFNMADD231.
-  // FRSQRTS semantics (ARM ARM C7.2.155): FPRSqrtStepFused = FMA(-a,b,3.0)/2.
-  //   - either input NaN  -> default qNaN
-  //   - (±0, ±inf) cross  -> +1.5
-  //   - otherwise         -> (3.0 - a*b) via VFNMADD231, then /2.0 (the
-  //                          divide-by-2 is exact in IEEE binary FP, so
-  //                          the overall single-rounded property carries
-  //                          through from the FMA).
+  // FRSQRTS S/D uses EmitFrsqrts above. H uses a widened FP32 FMA.
   // FRECPS / FRSQRTS strategy: build two masks (input_unord, special_mask)
   // exactly like FMULX, then layered-select between fma_normal, the K_sat
   // saturation constant (+2.0 / +1.5), and the default qNaN.  Saturation
@@ -237,153 +326,11 @@
         !is_uqrshl_scalar_d && !is_sqrshl_scalar_d) {
       success_ = false; return;
     }
-    // SQRDMLAH/SQRDMLSH scalar three-same (Armv8.1-RDM).
-    // Single-lane port of the AdvSimdThreeSame vector lowering:
-    //   size=01 (H): SSSE3 PMULHRSW + (INT16_MIN)² corner fix, then PADDSW /
-    //                PSUBSW for the stage-2 signed-saturating accumulate.
-    //   size=10 (S): SSE4.1 PMULDQ to reconstruct the signed 32×32 → 64
-    //                product in qword 0, PSLLQ 1 to double, PADDQ rounding
-    //                constant 2^31, PSRLQ 32 to extract the upper 32 bits
-    //                into dword 0 (PSRLQ also zero-fills dwords 1..3 because
-    //                qword 1 = 0x80000000 → shifted out), then PCMPEQD-based
-    //                corner XOR, then the wrap-add + overflow-bit-XOR-blend
-    //                signed-saturating 32-bit accumulate.
-    // Vd zero-extends above the lane: Vn/Vm/Vd are loaded with Movd / Pxor +
-    // Pinsrw, so all upper lanes are 0 throughout; the recipe propagates
-    // zeros into the upper lanes of the result; a full 128-bit Movdqu then
-    // writes Vd with Vd[127:bits_local] = 0.
     if (is_sqrdm_scalar) {
-      if (args.size != 0b01 && args.size != 0b10) {
-        success_ = false; return;
-      }
-      const bool is_sub = is_sqrdmlsh_scalar;
-      int32_t vn_off = VRegOffset(args.rn);
-      int32_t vm_off = VRegOffset(args.rm);
-      int32_t vd_off = VRegOffset(args.rd);
-      if (args.size == 0b01) {
-        if (!host_platform::kHasSSSE3) { success_ = false; return; }
-        SimdRegister xn = AllocTempSimdReg();
-        SimdRegister xm = AllocTempSimdReg();
-        SimdRegister xd = AllocTempSimdReg();
-        SimdRegister xn_corner = AllocTempSimdReg();
-        SimdRegister xm_corner = AllocTempSimdReg();
-        SimdRegister x_min = AllocTempSimdReg();
-        if (!success()) { return; }
-        // Load Vn.h[0], Vm.h[0], Vd.h[0] with upper-lane zero.
-        as_.Pxor(xn, xn);
-        as_.Pinsrw(xn, {.base = Assembler::rbp, .disp = vn_off}, int8_t{0});
-        as_.Pxor(xm, xm);
-        as_.Pinsrw(xm, {.base = Assembler::rbp, .disp = vm_off}, int8_t{0});
-        as_.Pxor(xd, xd);
-        as_.Pinsrw(xd, {.base = Assembler::rbp, .disp = vd_off}, int8_t{0});
-        // x_min = 0x8000 broadcast across 8 halfwords.  Upper lanes of xn/xm
-        // are 0 ≠ 0x8000, so the corner mask collapses to 0 in lanes 1..7.
-        as_.Pcmpeqw(x_min, x_min);
-        as_.Psllw(x_min, int8_t{15});
-        // Stage 1: SQRDMULH via PMULHRSW with corner fix at lane 0.
-        as_.Movdqa(xn_corner, xn);
-        as_.Movdqa(xm_corner, xm);
-        as_.Pmulhrsw(xn, xm);
-        as_.Pcmpeqw(xn_corner, x_min);
-        as_.Pcmpeqw(xm_corner, x_min);
-        as_.Pand(xn_corner, xm_corner);
-        as_.Pxor(xn, xn_corner);
-        // Stage 2: signed-saturating PADDSW / PSUBSW into Vd.h[0].
-        if (is_sub) {
-          as_.Psubsw(xd, xn);
-        } else {
-          as_.Paddsw(xd, xn);
-        }
-        // Lanes 1..7 of xd: 0 ± 0 = 0.  Lane 0 holds the saturated result.
-        as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xd);
-        return;
-      }
-      // size == 0b10 (S form).
-      if (!host_platform::kHasSSE4_1) { success_ = false; return; }
-      SimdRegister xn = AllocTempSimdReg();
-      SimdRegister xm = AllocTempSimdReg();
-      SimdRegister xd = AllocTempSimdReg();
-      SimdRegister x_const = AllocTempSimdReg();
-      SimdRegister corner = AllocTempSimdReg();
-      SimdRegister xp = AllocTempSimdReg();
-      if (!success()) { return; }
-      // Load Vn.s[0], Vm.s[0], Vd.s[0] with upper-lane zero.
-      as_.Movd(xn, {.base = Assembler::rbp, .disp = vn_off});
-      as_.Movd(xm, {.base = Assembler::rbp, .disp = vm_off});
-      as_.Movd(xd, {.base = Assembler::rbp, .disp = vd_off});
-      // x_const = INT32_MIN broadcast across 4 dwords.
-      as_.Pcmpeqd(x_const, x_const);
-      as_.Pslld(x_const, int8_t{31});
-      // Corner detection (lane 0 only — lanes 1..3 of xn/xm are 0 ≠
-      // INT32_MIN, so corner mask collapses to 0 there).
-      as_.Movdqa(corner, xn);
-      as_.Pcmpeqd(corner, x_const);
-      as_.Movdqa(xp, xm);
-      as_.Pcmpeqd(xp, x_const);
-      as_.Pand(corner, xp);
-      // Stage 1: PMULDQ → qword 0 = sext(Vn.s[0]) * sext(Vm.s[0]); qword 1 = 0
-      // (since src lanes 2/3 are 0).
-      as_.Movdqa(xp, xn);
-      as_.Pmuldq(xp, xm);
-      // Double via PSLLQ 1.
-      as_.Psllq(xp, int8_t{1});
-      // Rounding constant 2^31 per qword.  Build in x_const.
-      as_.Pcmpeqd(x_const, x_const);
-      as_.Psllq(x_const, int8_t{63});
-      as_.Psrlq(x_const, int8_t{32});
-      as_.Paddq(xp, x_const);
-      // Extract the upper 32 bits of qword 0 into dword 0 via PSRLQ 32.
-      //   qword 0 after shift = (2*product + 0x80000000) >> 32 = high32
-      //   qword 1 after shift = 0x80000000 >> 32 = 0
-      // Resulting layout: dword[0] = high32, dword[1..3] = 0.
-      as_.Psrlq(xp, int8_t{32});
-      // Apply corner mask: INT32_MIN ^ 0xFFFFFFFF = INT32_MAX at lane 0;
-      // lanes 1..3 of corner are 0 so no perturbation there.
-      as_.Pxor(xp, corner);
-      // Stage 2: 32-bit signed-saturating add/sub via wrap+XOR-blend recipe.
-      SimdRegister t_sum = AllocTempSimdReg();
-      SimdRegister t_ovf = AllocTempSimdReg();
-      SimdRegister t_sat = AllocTempSimdReg();
-      if (!success()) { return; }
-      as_.Movdqa(t_sum, xd);
-      if (is_sub) {
-        as_.Psubd(t_sum, xp);
-      } else {
-        as_.Paddd(t_sum, xp);
-      }
-      as_.Movdqa(t_ovf, xd);
-      as_.Pxor(t_ovf, xp);
-      as_.Movdqa(t_sat, xd);
-      as_.Pxor(t_sat, t_sum);
-      if (!is_sub) {
-        as_.Pcmpeqd(xp, xp);
-        as_.Pxor(t_ovf, xp);
-        as_.Pand(t_ovf, t_sat);
-        as_.Psrld(xp, int8_t{1});
-      } else {
-        as_.Pand(t_ovf, t_sat);
-        as_.Pcmpeqd(xp, xp);
-        as_.Psrld(xp, int8_t{1});
-      }
-      as_.Psrad(t_ovf, int8_t{31});
-      as_.Psrad(xd, int8_t{31});
-      as_.Pxor(xd, xp);
-      as_.Pxor(xd, t_sum);
-      as_.Pand(xd, t_ovf);
-      as_.Pxor(xd, t_sum);
-      // Lane-0 = saturated result.  Lanes 1..3 stay zero because xd started
-      // zero in those lanes and the recipe propagates 0 through PSRAD /
-      // PAND / PXOR with t_sum=0 and t_ovf=0.
-      as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xd);
+      EmitSqrdml(args.rd, args.rn, args.rm, args.size, 1 << args.size, is_sqrdmlsh_scalar);
       return;
     }
     // SQDMULH / SQRDMULH scalar (H/S only).
-    //
-    // Single-lane port of stage 1 of the SQRDMLAH/SQRDMLSH scalar recipe
-    // above (same MOVQ/MOVD load shape, same corner-fix XOR), minus the
-    // stage-2 saturating accumulate.  SQDMULH skips the rounding constant;
-    // SQRDMULH includes it.
-    //
     // size=01 (H): two paths.
     //   SQRDMULH .H: SSSE3 PMULHRSW + (INT16_MIN)^2 corner fix at lane 0.
     //                Lanes 1..7 of operands are 0 by construction (Pinsrw
@@ -1847,6 +1794,10 @@
       return;
     }
 
+    if (is_frsqrts && !args.is_fp16) {
+      EmitFrsqrts(args.rd, args.rn, args.rm, is_double, is_double ? 8 : 4);
+      return;
+    }
     if (is_frecps || is_frsqrts) {
       // Constants: K_fma (the additive in FMA(-a,b,K)) and K_sat (the
       // saturation value when (0,inf) cross).

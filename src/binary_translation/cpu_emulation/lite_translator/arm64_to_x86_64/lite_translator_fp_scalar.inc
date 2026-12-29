@@ -535,21 +535,31 @@
       // One full-width store: a wider read cannot be forwarded from two.
       if (args.rn == 31) {
         as_.Pxor(xmm, xmm);
+      } else if (args.ftype == 0b11) {
+        Register src = GetReg(args.rn);
+        Register half = AllocTempReg();
+        if (!success()) { return; }
+        as_.Movzxwl(half, src);
+        as_.Movd(xmm, half);
       } else if (args.ftype == 0b00) {
         as_.Movd(xmm, GetReg(args.rn));
       } else {
         as_.Movq(xmm, GetReg(args.rn));
       }
       if (!success()) { return; }
-      StoreFpResult(args.rd, xmm, args.ftype == 0b00 ? 4 : 8);
+      StoreFpResult(args.rd, xmm, args.ftype == 0b11 ? 2 : args.ftype == 0b00 ? 4 : 8);
       return;
     }
 
     // FMOV FP → GP: opcode=0b110, rmode=0b00
-    if (rmode == 0b00 && opcode == 0b110 && args.rd < 31) {
+    if (rmode == 0b00 && opcode == 0b110) {
+      if (args.rd == 31) return;  // WZR/XZR
       Register tmp = AllocTempReg();
+      if (!success()) { return; }
       int32_t vreg_offset = VRegOffset(args.rn);
-      if (args.ftype == 0b00) {
+      if (args.ftype == 0b11) {
+        as_.Movzxwl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
+      } else if (args.ftype == 0b00) {
         // FMOV Wd, Sn: 32-bit (zero-extend to 64)
         as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
       } else {

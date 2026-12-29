@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -409,6 +410,12 @@ int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
   struct stat link_stat;
   struct stat target_stat;
   const bool found = lstat(path, &link_stat) == 0;
+  // Let the kernel reject an unreadable or unterminated name before any
+  // of the linker redirects below inspect it as a C string. Use the real
+  // openat arguments so flag and descriptor errors retain their priority.
+  if (!found && (errno == EFAULT || errno == ENAMETOOLONG)) {
+    return openat(dirfd, path, host_flags, mode);
+  }
   const bool link = found && S_ISLNK(link_stat.st_mode);
   const struct stat* target = found ? &link_stat : nullptr;
   if (link) {

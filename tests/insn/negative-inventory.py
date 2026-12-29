@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prove the production backlog gate rejects even one missing entry."""
+import argparse
 import sys
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -9,7 +10,10 @@ import shutil
 
 # This runs only inside GitHub's disposable job checkout. Keep the actual list
 # in memory and restore it even on failure. The ordinary gate is called.
-corpus=oracle.read_corpus(Path(sys.argv[1]))
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("corpus", type=Path)
+args = parser.parse_args()
+corpus=oracle.read_corpus(args.corpus)
 path=oracle.HERE/"not-yet-tested.txt"
 prior=path.read_bytes()
 lines=prior.splitlines(keepends=True)

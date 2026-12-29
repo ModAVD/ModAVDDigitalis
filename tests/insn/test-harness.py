@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fast independent QEMU test of the probe protocol before the expensive component build."""
+import argparse
 import subprocess
 from pathlib import Path
 import tempfile
@@ -8,6 +9,8 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 import check
 import oracle
 import memory
+
+argparse.ArgumentParser(description=__doc__).parse_args()
 
 # A terminal host diagnostic is a failure even if its text names the tested
 # instruction. Only a guest wire receipt with exact target and exit is accepted.
@@ -572,6 +575,132 @@ if (other[:len(fixed)]!=fixed or weekly[:len(fixed)]!=fixed or
         len(other)-len(fixed)!=vector.tail_inputs(12345,False) or
         len(weekly)-len(fixed)!=vector.tail_inputs(12345,True)):
     raise ValueError("reviewed fixed vector inputs change when seed/weekly changes")
+# Vector fixed-default extension: compare every legacy byte/case index and the
+# replay-only tail at three seeds/run kinds. No fixture is executed on a
+# developer host; these are the ordinary CI protocol checks.
+from itertools import product
+layout=oracle.LAYOUT
+for case in (
+        {"word":"0e20f400","form":"fmax","asm":"fmax v0.2s, v1.2s, v2.2s"},
+        {"word":"0ef9d839","form":"frecpe","asm":"frecpe v25.4h, v1.4h"},
+        {"word":"4e61f800","form":"frecpe","asm":"frecpe v0.2d, v1.2d"},
+        {"word":"0ea16820","form":"bfcvtn","asm":"bfcvtn v0.4h, v1.4s"},
+        {"word":"0e21d820","form":"scvtf","asm":"scvtf v0.2s, v1.2s"},
+        {"word":"0e22f420","form":"fmax","asm":".inst 0x0e22f420"},
+        {"word":"0e220c20","form":"sqadd","asm":"sqadd v0.8b, v1.8b, v2.8b"}):
+    case["key"]=case["word"]
+    added=vector.default_inputs(case,0x600000,layout)
+    legacy_fixed=vector.legacy_seeds(case,54017,0x600000,False,{},layout)
+    for seed,weekly in ((54017,False),(12345,False),(12345,True)):
+        entry=case.copy()
+        prior=vector.legacy_seeds(entry,seed,0x600000,weekly,{},layout)
+        got=vector.seeds(entry,seed,0x600000,weekly,{},layout)
+        end=len(prior)-vector.tail_inputs(seed,weekly)
+        assert prior[:end]==legacy_fixed and got[:end]==prior[:end]
+        assert got[end:end+len(added)]==added
+        old_tail=prior[end:]
+        if weekly and added:
+            # New policy: explicitly set half of weekly FPCR controls to zero,
+            # without changing any seed operands or non-FPCR input bytes.
+            off,n=layout.offset["FPCR"]
+            old_tail=[b[:off]+bytes(n)+b[off+n:] if i%2==0 else b
+                      for i,b in enumerate(old_tail)]
+            assert sum(severity.field(b,layout,"FPCR")==bytes(n) for b in old_tail)>=8
+        rounding=vector.rounding_cases(entry,prior[0],layout)
+        assert got[end+len(added):end+len(added)+len(rounding)]==rounding
+        assert got[end+len(added)+len(rounding):]==old_tail
+        assert len(got)<=vector.MAX_INPUTS
+        if added:
+            assert entry["added_fixed_start"]==end and len(added)>=32
+            assert all(severity.field(b,layout,"FPCR")==bytes(8) for b in added)
+        else:
+            assert "added_fixed_start" not in entry and got==prior
+    assert bool(added)==case["form"].startswith(("f","bf","scvtf"))
+
+# Every pair of default boundary values occurs for *each* lane of the two
+# physically distinct FP32 sources; no register is a repeated lane splat.
+pair=vector.default_inputs({"word":"0e20f400","form":"fmax",
+                            "asm":"fmax v0.2s, v1.2s, v2.2s"},0x600000,layout)
+palette={x.to_bytes(4,"little") for x in vector.default_edges(32,True)}
+assert len(pair)==vector.DEFAULT_P**2 and len(palette)==vector.DEFAULT_P
+for lane in range(4):
+    def lane_value(b,r): return severity.field(b,layout,r)[4*lane:4*lane+4]
+    assert {(lane_value(b,"V1"),lane_value(b,"V2")) for b in pair}==set(product(palette,palette))
+for b in pair:
+    for r in ("V1","V2"):
+        data=severity.field(b,layout,r)
+        assert len({data[i:i+4] for i in range(0,16,4)})==4
+assert len(set(vector.default_edges(8,True)))==17
+assert all(len(set(row))==16 for row in vector.default_lanes(8,16,True,False))
+
+# Explicit finite rounding boundaries, independent constants rather than the
+# generator's own output. These inspect fixture inputs; ARM/QEMU still supply
+# all of the actual arithmetic expected values in the matrix.
+for mnemonic,asm,word,width,centers in (
+        ("frinta","frinta v0.4s, v1.4s","6e218820",32,(0x3f000000,0x3fc00000,0x40200000)),
+        ("frintn","frintn v0.4s, v1.4s","4e218820",32,(0x3f000000,0x3fc00000,0x40200000)),
+        ("fcvtas","fcvtas v0.4s, v1.4s","4e21c820",32,(0x3f000000,0x3fc00000,0x40200000)),
+        ("fcvtn","fcvtn v0.4h, v1.4s","0e216820",32,(0x3f801000,0x3f803000)),
+        ("fcvtn2","fcvtn2 v0.8h, v1.4s","4e216820",32,(0x3f801000,0x3f803000)),
+        ("fcvtxn","fcvtxn v0.2s, v1.2d","2e616820",64,(0x3ff0000010000000,0x3ff0000030000000)),
+        ("bfcvtn","bfcvtn v0.4h, v1.4s","0ea16820",32,(0x3f808000,0x3f818000))):
+    entry={"word":word,"key":word,"form":mnemonic,"asm":asm}
+    expected={s | (c+d) for c in centers for s in (0,1<<(width-1)) for d in (-1,0,1)}
+    prior=vector.prior_seeds(entry,54017,0x600000,False,{},layout)
+    for seed,weekly in ((54017,False),(19,False),(19,True)):
+        raw=vector.prior_seeds(entry,seed,0x600000,weekly,{},layout)
+        got=vector.seeds(entry,seed,0x600000,weekly,{},layout)
+        assert entry["rounding_fixed_start"]==len(prior) and got[:len(prior)]==prior
+        end=len(got)-vector.tail_inputs(seed,weekly)
+        added=got[len(prior):end]
+        assert len(added)==len(expected) and len(got)<=vector.MAX_INPUTS
+        assert all(severity.field(b,layout,"FPCR")==bytes(8) and
+                   severity.field(b,layout,"FPSR")==bytes(8) for b in added)
+        n=width//8
+        for lane in range(16//n):
+            assert {int.from_bytes(severity.field(b,layout,"V1")[lane*n:(lane+1)*n],"little")
+                    for b in added}==expected
+        assert all(severity.field(b,layout,"V0")==severity.field(prior[0],layout,"V0") for b in added)
+        expected_tail=raw[len(prior):]
+        if weekly:
+            off,n=layout.offset["FPCR"]
+            expected_tail=[b[:off]+bytes(n)+b[off+n:] if i%2==0 else b
+                           for i,b in enumerate(expected_tail)]
+        assert got[end:]==expected_tail
+print("Vector rounding ties, independent lanes, historical fixed prefix and weekly FPCR controls validated.")
+
+# A later request's precise guest fault must retain the global sample number,
+# not be mistaken for an undefined instruction at the first formal input.
+class ChunkFault(check.Worker):
+    def __init__(self): self.requests=[]
+    def ask(self,index,blobs,warm=0):
+        if len(blobs)>oracle.MAX_CASES:
+            return super().ask(index,blobs,warm)
+        self.requests.append(len(blobs))
+        if len(self.requests)==2: raise check.sigill_protocol.GuestFault(4,0x400000)
+        return b"".join(blobs)
+chunked=ChunkFault()
+try: chunked.ask(0,[bytes(oracle.RECORD)]*(oracle.MAX_CASES+1))
+except check.sigill_protocol.GuestFault as exc:
+    assert exc.sample==oracle.MAX_CASES and chunked.requests==[oracle.MAX_CASES,1]
+else: raise ValueError("later chunk SIGILL lost its global sample index")
+
+# The top report groups by instruction name and counts distinct fixtures, not
+# input observations or repeated modes. Only actual default value details
+# belong there; complete input and differing bytes survive in the example.
+from summary import default_value_table
+example={"key":"same-key","encoding":"0e20f400","asm":"fmax v0.2s, v1.2s, v2.2s",
+         "case":3,"mode":"interpret-only","tier":"I","group":"default","fpcr":0,
+         "input_bytes":pair[0].hex(),"diffs":[{"field":"V0","expected":"01000000","actual":"02000000"}],
+         "marks":[["V0","lane",False,False,False]]}
+def report(d,source="native+qemu"): return {"source":source,"severity":{"details":[d,d]}}
+table=default_value_table({"same-key":{"interpret-only":report(example),
+                                      "two-gear":report(dict(example,mode="two-gear",tier="H"))},
+                           "another":{"two-gear":report(dict(example,key="another",mode="two-gear",tier="H"),"qemu")},
+                           "fz-only":{"two-gear":report(dict(example,key="fz-only",group="FZ",fpcr=1<<24))}})
+assert sum(line.startswith("| fmax | 2 (1/1) | interpret-only, two-gear |") for line in table)==1
+assert any("V1=" in line and "01000000" in line and "02000000" in line for line in table)
+print("Default vector pairs, per-lane distinction, exact old prefix, random suffix, chunk fault index and top report validated.")
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
     subprocess.run(["aarch64-linux-gnu-as","-o",path/"caps.o",Path(__file__).with_name("guest-caps.S")],check=True)
@@ -583,14 +712,25 @@ print("Strict vector severity, fixed seed retention and guest capability wire va
 
 # Exercise sparse section layout, real destinations and unchanged state before
 # the costly build. Same bytes, same guest PCs, same invariants as the matrix.
+import branch_condition
+assert branch_condition.unreachable_reason(0x6a020020,2,{1})=="architecturally unreachable: ANDS/BICS always clear C and V"
+assert branch_condition.unreachable_reason(0xea220020,6,{1})=="architecturally unreachable: ANDS/BICS always clear C and V"
+assert branch_condition.unreachable_reason(0xf2400020,4,{1})=="architecturally unreachable: ANDS #1 always clears N (also C and V)"
+assert branch_condition.unreachable_reason(0xb1000420,8,{1})=="architecturally unreachable: ADDS #1 cannot have C=1 and Z=0"
+assert "not reached by deterministic" in branch_condition.unreachable_reason(0xb1000420,2,{1})
+assert branch_condition.unreachable_reason(0xb1000420,2,set())==""
+# Existing branch protocol continues below.
 import branch
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)
     words=("10000001","9000001e","14000001","16000000","95ffffff","54000040",
            "b5ffffe3","b707ffe3","17ffffff","d61f0000","d63f03c0","d65f0020","d63f093f","d73f092a","d65f0bff","d63f0fdf")
     entries=[(w,w,False) for w in words]
-    entries += [(f"{w:08x}-{name}",f"{w:08x}",{"flow":name}) for name,w in branch.branchflows.WORDS.items() if name not in branch.branchflows.PENDING_FLOWS]
-    entries.append(("54000100-flags","54000100",{"producer":0xab020020}))
+    entries += [(f"{w:08x}-{name}",f"{w:08x}",{"flow":name}) for name,w in branch.branchflows.WORDS.items()]
+    # Exercise all producer forms and the four individual flags in the quick
+    # reference job before the full matrix compares all sixteen conditions.
+    entries += [(f"{0x54000100|cc:08x}-flags-{prod:08x}",f"{0x54000100|cc:08x}",{"producer":prod})
+                for prod in branch.flagchains.producers() for cc in (0,2,4,6)]
     heavy_only={"17ffffff"}
     fixture=branch.Fixture(entries,heavy_only)
     (path/"b.S").write_text(oracle.source(entries,heavy_only,fixture=fixture))
@@ -610,6 +750,7 @@ with tempfile.TemporaryDirectory() as tmp:
             inputs=branch.seeds(e,54017,symbols["safe_stack"],False,symbols,oracle.LAYOUT)
             values=worker.ask(i,inputs)
             branch.check_reference(e,inputs,values,oracle.LAYOUT,symbols)
+            branch.condition_edges(e,inputs,values,oracle.LAYOUT)
             # A corrupted sentinel must fail even when the remaining bytes,
             # including the architectural result, exactly match.
             changed=bytearray(values);changed[oracle.LAYOUT["padding"]]^=1
@@ -645,3 +786,39 @@ with tempfile.TemporaryDirectory() as tmp:
             if worker.ask(index,[inputs[0]],16)!=b"W":raise ValueError("self-loop warm failed")
     finally: worker.stop()
     print("Bounded exact-PC self-loops and independent fall-through capture validated.")
+
+    # UDF #0 is an ordinary guaranteed illegal instruction in this separate
+    # fixture-only control; it is not an entry in the branch coverage matrix.
+    # Preparation must not exit early or publish a wire receipt. The formal
+    # request still reports the actual target fault, as does a warm request.
+    illegal_entries=[("fixture-udf","00000000",False)]
+    (path/"ill.S").write_text(branch_zero.assembly(illegal_entries,set(),oracle.LAYOUT))
+    subprocess.run(["aarch64-linux-gnu-as","-o",path/"ill.o",path/"ill.S"],check=True)
+    subprocess.run(branch_zero.link("aarch64-linux-gnu-gcc",path/"ill.o",path/"zero-ill",illegal_entries,
+                                    oracle.LAYOUT,oracle.HERE/"branch-zero.c"),check=True)
+    ill_syms={f[2]:int(f[0],16) for line in subprocess.check_output(
+        ["aarch64-linux-gnu-nm",path/"zero-ill"],text=True).splitlines()
+        if len(f:=line.split())==3}
+    arg=bytearray(oracle.RECORD)
+    offset=oracle.LAYOUT["SP"]
+    arg[offset:offset+8]=ill_syms["safe_stack"].to_bytes(8,"little")
+    for warm in (0,16):
+        illegal=check.Worker(["qemu-aarch64","-cpu","max",str(path/"zero-ill")])
+        caught=None
+        try: illegal.ask(0,[bytes(arg)],warm)
+        except check.sigill_protocol.GuestFault as exc: caught=exc
+        finally: code=illegal.stop()
+        if (caught is None or caught.number!=4 or caught.address!=ill_syms["probe_0"]
+                or caught.sample!=0 or code!=check.sigill_protocol.EXIT):
+            raise ValueError(f"self-loop fixture lost real target SIGILL (warm={warm}, fault={caught}, exit={code})")
+    print("Illegal self-loop fixture target reports its actual SIGILL after preparation and during warm-up.")
+
+# The baseline audit uses synthetic table entries only. Retiring a row without
+# scheduling its raw primary instruction must fail even if another variant exists.
+before={"11111111":("example","synthetic")}
+if oracle.compare_unlisted(before,{},{"11111111"})!={"11111111"}:
+    raise ValueError("scheduled primary row could not retire its unlisted marker")
+try: oracle.compare_unlisted(before,{},{"11111111-extra"})
+except ValueError as exc:
+    if "without formal tests" not in str(exc):raise
+else:raise ValueError("deleted unlisted row accepted without a primary formal test")

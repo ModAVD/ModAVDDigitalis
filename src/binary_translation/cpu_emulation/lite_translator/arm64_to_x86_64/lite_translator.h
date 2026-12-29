@@ -549,6 +549,131 @@ class LiteTranslator {
             int32_t{1 << 27});
   }
 
+  // SQRDMLAH/SQRDMLSH: compute (d << (bits - 1)) +/- n*m + round in
+  // double-width lanes. The entire sum fits, including INT_MIN squared.
+  // Round and saturate once, after the subtraction for SQRDMLSH.
+  void EmitSqrdml(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t size, int bytes, bool sub,
+                  int index = -1) {
+    const bool half = size == 1;
+    if (!half && !host_platform::kHasSSE4_1) {
+      success_ = false;
+      return;
+    }
+    SimdRegister n = AllocTempSimdReg();
+    SimdRegister m = AllocTempSimdReg();
+    SimdRegister d = AllocTempSimdReg();
+    SimdRegister lo = AllocTempSimdReg();
+    SimdRegister hi = AllocTempSimdReg();
+    SimdRegister prod = AllocTempSimdReg();
+    SimdRegister tmp = AllocTempSimdReg();
+    SimdRegister round = AllocTempSimdReg();
+    Register mask = AllocTempReg();
+    if (!success()) return;
+    LoadVReg(n, rn);
+    LoadVReg(m, rm);
+    LoadVReg(d, rd);
+    if (index >= 0) {
+      const int8_t select = static_cast<int8_t>((index & 3) * 0x55);
+      if (half) {
+        if (index >= 4) as_.Psrldq(m, int8_t{8});
+        as_.Pshuflw(m, m, select);
+        as_.Pshufd(m, m, int8_t{0x44});
+      } else {
+        as_.Pshufd(m, m, select);
+      }
+    }
+    if (bytes < 8) {
+      // Inactive lanes must not affect QC. A zero multiplicand is enough.
+      for (SimdRegister x : {n, d}) {
+        as_.Pslldq(x, static_cast<int8_t>(16 - bytes));
+        as_.Psrldq(x, static_cast<int8_t>(16 - bytes));
+      }
+    }
+    as_.Movl(mask, half ? int32_t{1 << 14} : int32_t{1 << 30});
+    as_.Movd(round, mask);
+    as_.Pshufd(round, round, half ? int8_t{0} : int8_t{0x44});
+    auto accumulate = [&](SimdRegister sum, bool upper) {
+      as_.Movdqa(prod, n);
+      as_.Movdqa(tmp, m);
+      if (half) {
+        // PMADDWD with a zero partner produces one full product per lane.
+        as_.Pxor(sum, sum);
+        if (upper) {
+          as_.Punpckhwd(prod, sum);
+          as_.Punpckhwd(tmp, sum);
+          as_.Punpckhwd(sum, d);
+        } else {
+          as_.Punpcklwd(prod, sum);
+          as_.Punpcklwd(tmp, sum);
+          as_.Punpcklwd(sum, d);
+        }
+        as_.Pmaddwd(prod, tmp);
+        as_.Psrad(sum, int8_t{1});  // sign-extended d << 15
+        as_.Paddd(sum, round);
+        if (sub) as_.Psubd(sum, prod);
+        else as_.Paddd(sum, prod);
+      } else {
+        if (upper) {
+          as_.Punpckhdq(prod, prod);
+          as_.Punpckhdq(tmp, tmp);
+          as_.Pshufd(sum, d, static_cast<int8_t>(0xee));
+        } else {
+          as_.Punpckldq(prod, prod);
+          as_.Punpckldq(tmp, tmp);
+          as_.Movdqa(sum, d);
+        }
+        as_.Pmuldq(prod, tmp);
+        as_.Pmovsxdq(sum, sum);
+        as_.Psllq(sum, int8_t{31});
+        as_.Paddq(sum, round);
+        if (sub) as_.Psubq(sum, prod);
+        else as_.Paddq(sum, prod);
+      }
+    };
+    accumulate(lo, false);
+    if (bytes == 16) accumulate(hi, true);
+    else as_.Pxor(hi, hi);
+
+    // Overflow iff the two top bits of the wide sum disagree. MOVMSKPS
+    // extracts these flags without touching the other FPSR bits.
+    if (half) {
+      as_.Movdqa(tmp, lo);
+      as_.Pslld(tmp, int8_t{1});
+      as_.Pxor(tmp, lo);
+      as_.Movdqa(prod, hi);
+      as_.Pslld(prod, int8_t{1});
+      as_.Pxor(prod, hi);
+      as_.Por(tmp, prod);
+      as_.Movmskps(mask, tmp);
+      as_.Psrad(lo, int8_t{15});
+      as_.Psrad(hi, int8_t{15});
+      as_.Packssdw(lo, hi);
+    } else {
+      as_.Movdqa(tmp, lo);
+      as_.Shufps(tmp, hi, static_cast<int8_t>(0xdd));  // bits 63:32
+      as_.Psrlq(lo, int8_t{31});
+      as_.Psrlq(hi, int8_t{31});
+      as_.Shufps(lo, hi, static_cast<int8_t>(0x88));   // bits 62:31
+      as_.Movdqa(prod, tmp);
+      as_.Pxor(prod, lo);
+      as_.Movmskps(mask, prod);
+      as_.Psrad(prod, int8_t{31});  // overflow mask
+      as_.Psrad(tmp, int8_t{31});
+      as_.Pcmpeqd(hi, hi);
+      as_.Psrld(hi, int8_t{1});
+      as_.Pxor(tmp, hi);  // INT_MIN or INT_MAX from the original sign
+      as_.Pxor(tmp, lo);
+      as_.Pand(tmp, prod);
+      as_.Pxor(lo, tmp);
+    }
+    as_.Testl(mask, mask);
+    auto* exact = as_.MakeLabel();
+    as_.Jcc(Assembler::Condition::kZero, *exact);
+    SetFpsrQc();
+    as_.Bind(exact);
+    StoreVReg(rd, lo);
+  }
+
   // The same if one of the qwords is negative.
   void SetFpsrQcIfNegative(SimdRegister qwords) {
     Register mask = AllocTempReg();

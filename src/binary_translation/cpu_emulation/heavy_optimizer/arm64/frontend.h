@@ -233,6 +233,7 @@ class HeavyOptimizerFrontend {
   void DataMemoryBarrier(bool cpus_only);
   // Only stores to write-combining memory need it on x86.
   void StoreStoreBarrier() { GenRaw<x86_64::Sfence>(); }
+  void Clrex() { builder_.GenPutImm(offsetof(ThreadState, cpu.reservation_address), 0); }
 
   // Finalize emits the dispatch to the instruction after ISB.
   void Isb() { ends_with_isb_ = true; }
@@ -1339,7 +1340,8 @@ class HeavyOptimizerFrontend {
                                       uint8_t rm,
                                       bool is_double,
                                       bool is_scalar,
-                                      bool is_rsqrt);
+                                      bool is_rsqrt,
+                                      bool q = true);
 
   // Conversions of four 32-bit lanes.
   [[nodiscard]] FpRegister GetVRegVector(uint8_t reg, bool q);

@@ -20,9 +20,10 @@
 
 namespace berberis {
 
-void ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_addr) {
+int ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_addr) {
   // Stat is compatible, just copy over.
   *ToHostAddr<struct stat>(guest_addr) = host_stat;
+  return 0;
 }
 
 }  // namespace berberis

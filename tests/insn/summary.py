@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import signal
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -33,6 +34,50 @@ def system_registers(corpus,tier,by_key):
         result.append("\t".join((key,mn,operand,rt,"/".join("1" if flag else "0" for flag in tier.get(key,())),
                                  *(rows.get(mode,{}).get("status","not measured") for mode in oracle.MODES))))
     return "\n".join(result)+"\n"
+
+def default_value_table(by_key):
+    """Actionable instruction-name index from actual default-FPCR value receipts."""
+    import vector
+    grouped={}
+    for key,modes in sorted(by_key.items()):
+        for mode,entry in sorted(modes.items()):
+            for d in entry.get("severity",{}).get("details",[]):
+                if d.get("group")!="default" or d.get("fpcr")!=0:
+                    continue
+                op=d["asm"].split()[0].lower()
+                if op in (".inst",".word"): op=entry.get("form",op)
+                source=entry.get("source","missing reference receipt")
+                group=grouped.setdefault(op,{"keys":set(),"dual":set(),"modes":set(),"example":d,"source":source})
+                group["keys"].add(key)
+                group["modes"].add(mode)
+                if source=="native+qemu":
+                    group["dual"].add(key)
+                    if group["source"]!="native+qemu":
+                        group["example"],group["source"]=d,source
+    lines=["## Default FPCR: instructions with wrong numerical values",
+           "Actual numerical differences only; NaN representation and flag-only rows are excluded. Count distinct fixture keys, not inputs or modes. Single-reference differences (tests without a dual-reference difference) are shown separately and are not confirmed known errors.",
+           "The example lists the recorded operand registers in little-endian bytes (including the old destination), flags and case ID. The complete input record and every difference are in `severity-default-fz.jsonl`.","",
+           "| Instruction | Tests (dual / other refs) | Modes | Example input / reference | Expected | Actual |",
+           "|---|---:|---|---|---|---|"]
+    for op,group in sorted(grouped.items()):
+        d=group["example"]
+        blob=bytes.fromhex(d["input_bytes"])
+        # Show actual captured input bytes, not a reconstruction from mnemonic
+        # semantics. Old destinations may be inputs in accumulator/merge forms.
+        regs=list(dict.fromkeys(r for r,_,_ in vector.operands({"asm":d["asm"]}) if r in oracle.LAYOUT.offset))
+        if not regs:
+            n=int(d["encoding"],16)
+            regs=list(dict.fromkeys(f"V{r}" for r in (n&31,n>>5&31,n>>16&31)))
+        regs += ["NZCV","FPSR","FPCR"]
+        inputs=", ".join(f"{r}={severity.field(blob,oracle.LAYOUT,r).hex()}" for r in regs)
+        marked={m[0] for m in d.get("marks",[]) if len(m)>1}
+        diff=next((v for v in d["diffs"] if v["field"] in marked),
+                  next((v for v in d["diffs"] if v["field"] not in ("FPSR","NZCV")),d["diffs"][0]))
+        modes=", ".join(mode for mode in oracle.MODES if mode in group["modes"])
+        lines.append(f"| {op} | {len(group['keys'])} ({len(group['dual'])}/{len(group['keys']-group['dual'])}) | {modes} | `{d['key']}` {d['asm']}, case {d['case']} {d['mode']}/{d['tier']}, {group['source']}; {inputs} | {diff['field']}=`{diff['expected']}` | {diff['field']}=`{diff['actual']}` |")
+    if not grouped:
+        lines.extend(["","No default-FPCR numerical errors in the available receipts; see the missing-shard failures below."])
+    return lines
 
 def main():
     p=argparse.ArgumentParser()
@@ -73,6 +118,8 @@ def main():
     advertised_missing=[]
     pending_signal_abi=[]
     sigill_rows=[]
+    branch_pending_modes=[]
+    branch_edges=[]
     for category in descriptors.CATEGORIES:
         try:
             manifest=json.loads((a.refs/category/"manifest.json").read_text())
@@ -101,7 +148,8 @@ def main():
             for e in slots:
                 pending_layout.setdefault(e["word"],set()).add(e["key"])
         references={}
-        if memory:
+        fp_registry=bool(getattr(oracle.OWNERS[category],"observe_tiers",False))
+        if memory or fp_registry:
             for ref in ("native","qemu"):
                 path=a.refs/category/f"{ref}.json"
                 if not path.is_file():
@@ -122,9 +170,37 @@ def main():
             if caps is None or "error" in caps: errors.append(f"{category}/{mode}: missing guest HWCAP receipt: {caps}")
             if report["mode"]!=mode or report["category"]!=category or report["seed"]!=manifest["seed"] or set(got)!=set(entries):
                 errors.append(f"{category}/{mode}: incomplete or mismatched shard")
-            mode_totals[category,mode]=(len(got),report["elapsed"])
+            mode_totals[category,mode]=(sum(row["status"]!="not-measured" for row in got.values()),report["elapsed"])
             for key,entry in got.items():
                 by_key.setdefault(key,{})[mode]=entry
+                if fp_registry and (receipt:=entry.get("fp_registry_reference")):
+                    n=references.get("native",{}).get(key,{})
+                    q=references.get("qemu",{}).get(key,{})
+                    source=receipt["source"]
+                    if (source!=entry.get("source") or q.get("source")!=source or
+                            q.get("status")!="passed" or
+                            (source=="native+qemu" and n.get("status")!="passed") or
+                            (source=="qemu" and n.get("signal")!=-signal.SIGILL) or
+                            source not in ("native+qemu","qemu")):
+                        errors.append(f"{key}/{mode}: registry reference provenance mismatch")
+                owner=descriptors.OWNERS[category]
+                target=entries.get(key)
+                reason=(owner.pending_mode(target,mode) if target and hasattr(owner,"pending_mode") else None)
+                if reason:
+                    if (entry["status"]!="not-measured" or entry.get("pending_mode_reason")!=reason
+                            or entry["case_count"]!=0 or entry.get("tier_after") or entry.get("heavy_before")):
+                        errors.append(f"{category}/{key}/{mode}: pending mode has a false execution receipt")
+                    branch_pending_modes.append((key,mode,reason))
+                    continue
+                if category=="branch-cond" and target and isinstance(target.get("chain"),dict) and "producer" in target["chain"]:
+                    edges=entry.get("branch_condition_edges")
+                    if (not edges or edges.get("expected")!=edges.get("observed") or
+                            not edges.get("observed") or set(edges["observed"])|set(edges.get("missing",[]))!={0,1} or
+                            set(edges["observed"])&set(edges.get("missing",[])) or
+                            bool(edges.get("missing"))!=bool(edges.get("reason"))):
+                        errors.append(f"{key}/{mode}: missing or inconsistent actual branch-edge receipt")
+                    else:
+                        branch_edges.append((key,mode,edges))
                 if memory and entry.get("numeric_compared"):
                     target=entries.get(key)
                     kind=check.memory_reference_kind(entry.get("source"),target,references.get("native",{}).get(key),
@@ -394,13 +470,15 @@ def main():
             for mode,e in sorted(modes.items()):
                 if transition:=e.get("baseline_changes"):
                     audit.write(json.dumps({"key":key,"word":e["word"],"mode":mode,
-                        "asm":e["asm"],"first_new_input":e.get("added_fixed_start"),
+                        "asm":e["asm"],"first_new_input":e.get("baseline_changes_start"),
+                        **{name:e[name] for name in ("added_fixed_start","narrow_fixed_start","rounding_fixed_start") if name in e},
                         "cases":transition},separators=(",",":"))+"\n")
-    severity_lines,severe_index=severity.summarize(by_key)
+    severity_lines,severe_index=severity.summarize(by_key,a.results/"fp-known-reference-sources.tsv")
     sigill_rows.sort(key=lambda r:(not r["claimed"],not r["defined"],r["key"],r["mode"]))
     with Path("guest-sigill-claims.jsonl").open("w") as f:
         for r in sigill_rows: f.write(json.dumps(r,separators=(",",":"))+"\n")
-    lines=["# ARM64 comparisons",*severity_lines,"", "## Actual guest SIGILL and advertised support",
+    default_lines=default_value_table(by_key)
+    lines=["# ARM64 comparisons",*default_lines,"",*severity_lines,"", "## Actual guest SIGILL and advertised support",
            "An independent numeric oracle, decoder-defined status and advertised feature claims are distinct. These are never value passes.","",
            "Guest HWCAP words and guest-visible Features (not host capabilities): `guest-sigill-claims.jsonl`.","",
            "| Encoding | Instruction | Mode | Decoder defined | Independent source | Required feature | Guest HWCAP | Guest Features | Result class |",
@@ -408,7 +486,7 @@ def main():
     for r in sigill_rows:
         lines.append(f"| `{r['key']}` | {r['asm']} | {r['mode']} | {r['defined']} | {r['reference']} | "+
                      f"{','.join(r['required'] or ['unknown'])} | {r['auxv']} | {r['cpuinfo']} | {r['class']} ({r['status']}) |")
-    severity_index_at=len(severity_lines)+1
+    severity_index_at=len(default_lines)+len(severity_lines)+2
     lines.extend(["", "## A7 advertised optional features that faulted"])
     for key,mode in sorted(advertised_missing):
         r=by_key[key][mode]
@@ -424,7 +502,9 @@ def main():
         errors.append(f"{word}: listed as an unscheduled translation error but no longer pending")
     lines.extend(["", "## Affected by confirmed translation errors, not scheduled yet",
                   f"{len(unlisted)} encodings ("+", ".join(f"{kind} {sum(k==kind for k in unlisted.values())}" for kind in sorted(set(unlisted.values())))+
-                  "). At least 28 were measured wrong, the others take the same decoder path. Not passes: see tests/insn/known-wrong-unlisted.tsv."])
+                  "). Not passes: see tests/insn/known-wrong-unlisted.tsv." if unlisted else "None."])
+    import isolated_run
+    lines.extend(isolated_run.report(by_key,errors))
     lines.extend(["", "## Known wrong results"])
     lines.append(f"Scalar FP and Advanced SIMD: {known_fp_inputs} confirmed wrong input observations in {known_fp_rows} variant/mode rows (not passing results). See tests/insn/known-fp/README.md and the exact per-input manifests.")
     # The GitHub step summary has a 1 MiB ceiling. Enumerate *every* wrong
@@ -520,6 +600,7 @@ def main():
     if a.require_closed:
         if pending_signal_abi: errors.append(f"final closure: {len(pending_signal_abi)} single-reference ABI observations still pending")
         if pending: errors.append(f"final closure: {len(pending)} original words still pending")
+        if branch_pending_modes: errors.append(f"final closure: {len(branch_pending_modes)} branch mode observations still pending")
         if open_deferred: errors.append("final closure: deferred words with missing runtime evidence "+", ".join(open_deferred))
         if partial_undefined: errors.append("final closure: incomplete three-mode undefined receipts "+", ".join(sorted(partial_undefined)))
     lines += ["",f"Heavy-only (lite=0,heavy=1) inventory: {heavy_only_full} words; "
@@ -532,6 +613,7 @@ def main():
               f"Independent ARM/QEMU values exist but Digitalis raises undefined: {len(native_defined_guest_undefined)} encoding/mode entries.",
               f"Decoder marked defined, but actual guest execution signaled SIGILL: {len(decoder_defined_guest_undefined)} encoding/mode entries.",
               f"Pending signal ABI: {len(pending_signal_abi)} exact word/mode observations (QEMU executes, physical Arm lacks the option). Guest SIGILL is measured; full ABI is neither a numerical pass nor a confirmed two-reference mismatch. See pending-signal-abi.tsv.",
+              f"Unmeasured branch modes: {len(branch_pending_modes)} exact key/mode observations; not counted as coverage. See branch-pending-modes.tsv.",
               f"Deferred word inventory: {len(deferred)}; lacking complete three-mode evidence: {len(open_deferred)}.",
               f"Corpus words {len(corpus)}; this batch schedules {len(original)} corpus words, "
               f"{len(selected)} including field variants. Remaining: {counts}.",
@@ -550,14 +632,7 @@ def main():
     fp_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values()
                   if "executed_paths" in e)
     if fp_random:
-        lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. An unreviewed field in the same test and mode, or a default-FPCR numerical error unlike those on the fixed inputs, fails the gate; a different combination of previously reviewed fields alone does not."])
-    uncovered=[(key,mode) for key,modes in sorted(by_key.items()) for mode,e in sorted(modes.items())
-               if e.get("random_default_uncovered")]
-    if uncovered:
-        lines.extend(["", f"Default-FPCR numerical errors that only the random inputs show: {len(uncovered)} vector variant/mode rows. "
-                      "Their fixed inputs show the same kind of error under another FPCR but have too few default ones, so these are "
-                      "counted here and do not fail: "+", ".join(f"`{k}` {m}" for k,m in uncovered[:40])+
-                      (" and more, see random_default_uncovered in the shard JSON" if len(uncovered)>40 else "")+"."])
+        lines.extend(["", f"Wrong results on this run's own random inputs: {fp_random}, counted apart from the reviewed list. An unreviewed field in the same test and mode, or a default-FPCR numerical error unlike those on its fixed default inputs, fails the gate for both scalar and vector probes. For a typed floating lane, wrong numbers of the same sign are the same error kind irrespective of numerical distance; a wrong sign or NaN/number substitution is distinct. A different combination of previously reviewed fields alone does not fail. A random input whose error matches the fixed errors' feature is recorded, not a value pass and not a failure merely because the concrete wrong value changed."])
     mem_random=sum(e.get("random_wrong_inputs",0) for modes in by_key.values() for e in modes.values()
                    if e.get("numeric_compared"))
     mem_novel=sum(e.get("random_novel_inputs",0) for modes in by_key.values() for e in modes.values()
@@ -590,15 +665,18 @@ def main():
     lines += ["",f"Failures (including missing receipts): {len(errors)}."]
     lines.extend("- "+err for err in errors[:40])
     print("\n".join(lines))
+    # The per-case default index comes before FZ and the long denominator
+    # tables, so the step summary prioritizes it as well as the full artifact.
+    lines[severity_index_at:severity_index_at]=["",*severe_index,""]
     if dest:=os.getenv("GITHUB_STEP_SUMMARY"):
         # GitHub truncates a step summary at 1 MiB. Keep the complete coverage
         # and severe-input index in the artifact even if its preview is long.
         text="\n".join(lines)+"\n"
         raw=text.encode()
         if len(raw)>750_000:
-            text=raw[:730_000].decode(errors="ignore")+"\n\nFull untruncated report: insn-coverage artifact.\n"
+            # Never cut a per-case row midway; the artifact keeps every row.
+            text=raw[:730_000].decode(errors="ignore").rsplit("\n",1)[0]+"\n\nFull untruncated report (default and FZ-only): insn-coverage artifact.\n"
         with open(dest,"a") as f:f.write(text)
-    lines[severity_index_at:severity_index_at]=["",*severe_index,""]
     lines+=["","| Encoding | Instruction | Mode | Expected tier | Source | Status |",
              "|---|---|---|---|---|---|"]
     for key,modes in sorted(by_key.items()):
@@ -606,6 +684,10 @@ def main():
             lines.append(f"| {key} | {entry['asm']} | {mode} | {entry['expected_tier']} | "
                          f"{entry.get('source','-')} | {entry['status']} |")
     Path("coverage.md").write_text("\n".join(lines)+"\n")
+    Path("branch-condition-edges.tsv").write_text("key\tmode\tproducer\tcondition\tobserved\tmissing\treason\n"+"".join(
+        f"{key}\t{mode}\t{edge['producer']}\t{edge['condition']}\t{edge['observed']}\t{edge['missing']}\t{edge['reason']}\n"
+        for key,mode,edge in branch_edges))
+    Path("branch-pending-modes.tsv").write_text("key\tmode\treason\n"+"".join("\t".join(row)+"\n" for row in branch_pending_modes))
     Path("errors.json").write_text(json.dumps(errors,indent=2))
     if errors: raise SystemExit(1)
 

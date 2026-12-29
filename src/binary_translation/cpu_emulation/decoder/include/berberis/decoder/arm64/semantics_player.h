@@ -264,6 +264,9 @@ class SemanticsPlayer {
     listener_->Brk(imm);
   }
 
+  // Linux EL0 treats HLT as an illegal instruction, not a breakpoint.
+  void Hlt(uint16_t /*imm*/) { listener_->Undefined(); }
+
   void Mrs(const typename Decoder::MrsArgs& args) {
     Register result = listener_->Mrs(args.sysreg);
     SetRegOrIgnore(args.dst, result);
@@ -375,6 +378,7 @@ class SemanticsPlayer {
 
   // DMB/DSB of stores only (ST/ISHST/...).
   void StoreStoreBarrier() { listener_->StoreStoreBarrier(); }
+  void Clrex() { listener_->Clrex(); }
 
   void Isb() { listener_->Isb(); }
 
@@ -642,6 +646,9 @@ class SemanticsPlayer {
 
   void LoadStoreExclusive(const typename Decoder::LoadStoreExclusiveArgs& args) {
     Register base = GetRegOrSp(args.rn);
+    if (args.offset != 0) {
+      base = listener_->AddImm(base, args.offset);
+    }
     listener_->LoadStoreExclusive(args, base);
   }
 

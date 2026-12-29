@@ -261,7 +261,9 @@ void b4_worker(unsigned index) {
         REC_T(futex, 40, 1, 0, result);
     } else if (b4_worker_kind == 7) {
         const struct __kernel_timespec deadline = {3, 0};
-        REC_T(futex, 45, 1, 0, SYS(futex, &b4_wait_a, FUTEX_WAIT, 3, &deadline, 0, 0));
+        long result = SYS(futex, &b4_wait_a, FUTEX_WAIT, 3, &deadline, 0, 0);
+        b4_release(&b4_wait_finished, 1);
+        REC_T(futex, 45, 1, 0, result);
     } else finish(146);
     REC_T(gettid, 100, index+1, 0, SYS(gettid, 0, 0, 0, 0, 0, 0));
 }
@@ -382,7 +384,6 @@ static void check_futex_queue(unsigned kind, int command) {
     long tid = b4_start(0);
     while (!__atomic_load_n(&b4_ready[0], __ATOMIC_ACQUIRE)) yield_guest();
     long result = 0;
-    const struct __kernel_timespec pause = {0, 1000000};
     if (kind == 6) {
         int state = b4_wait_for_sleep(tid);
         REC(futex, 44, state);
@@ -397,14 +398,18 @@ static void check_futex_queue(unsigned kind, int command) {
         REC(futex, 53, state);
         REC(futex, 54, b4_acquire(&b4_wait_finished));
         result = SYS(futex, &b4_wait_a, FUTEX_WAKE_BITSET, 1, 0, 0, 4);
-    } else for (unsigned i = 0; i < 2000; ++i) {
+    } else {
+        /* Readiness is announced before FUTEX_WAIT; do not touch the queue
+         * until the owned worker is actually sleeping. A zero return from
+         * the tested command is not retried within this process. */
+        int state = b4_wait_for_sleep(tid);
+        REC(futex, 55, state);
+        if (state != 'S') finish(145);
         if (command == FUTEX_WAKE_OP)
             result = SYS(futex, &b4_wait_a, FUTEX_WAKE_OP, 1, 0, &b4_wait_b,
                          FUTEX_OP(FUTEX_OP_SET, 8, FUTEX_OP_CMP_EQ, 6));
         else
             result = SYS(futex, &b4_wait_a, command, 0, 1, &b4_wait_b, 3);
-        if (result != 0) break;
-        (void)SYS(nanosleep, &pause, 0, 0, 0, 0, 0);
     }
     if (kind == 6) {
         REC(futex, 42, result);

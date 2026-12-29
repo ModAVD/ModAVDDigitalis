@@ -2117,20 +2117,9 @@
       //
       // FP32 .2S / .4S:
       //   SCVTF:  single Cvtdq2ps -- x86 signed int32 -> FP32 matches ARM.
-      //   UCVTF:  Cvtdq2ps treats the input as signed, so values with bit31
-      //           set come out as their negative two's-complement
-      //           equivalent.  Recover the unsigned representation by
-      //           per-lane adding 2^32 (FP32 bits 0x4F800000) wherever bit31
-      //           was set:
-      //             msb_mask = Psrad(xn, 31)      // 0 or all-1s
-      //             signed_fp = Cvtdq2ps(xn)
-      //             addend = (FP 2^32) & msb_mask   // 2^32 where MSB set
-      //             result = signed_fp + addend
-      //           For values < 2^31: msb_mask = 0, addend = 0, result =
-      //           signed_fp (correct).  For values >= 2^31: signed
-      //           interpretation = value - 2^32, so adding 2^32 recovers
-      //           the unsigned value.  2^32 = 4294967296.0 is exactly
-      //           representable in FP32 (single power of two).
+      //   UCVTF:  converting as signed and adding 2^32 can round twice.
+      //           As in heavy's EmitUcvtfLanes, both halves and the scale
+      //           are exact. Only the final addition can round or raise IXC.
       //
       // FP64 .2D (Q must be 1; .1D reserved):
       //   SCVTF:  per-lane Cvtsi2sdq from memory.
@@ -2194,32 +2183,31 @@
         // ---------------- FP32 .2S / .4S path ----------------
         SimdRegister xn = AllocTempSimdReg();
         if (!success()) { return; }
-        as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
-        if (!is_unsigned) {
-          // SCVTF V: signed int32 -> FP32 is native.
+        if (args.q) {
+          as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
+        } else {
+          // Inactive lanes must not contribute to FPSR.
+          as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
+        }
+        if (is_unsigned) {
+          SimdRegister high = AllocTempSimdReg();
+          SimdRegister scale = AllocTempSimdReg();
+          Register tmp = AllocTempReg();
+          if (!success()) { return; }
+          as_.Movdqa(high, xn);
+          as_.Psrld(high, int8_t{16});
+          as_.Pslld(xn, int8_t{16});
+          as_.Psrld(xn, int8_t{16});
+          as_.Cvtdq2ps(high, high);
           as_.Cvtdq2ps(xn, xn);
-          if (!args.q) MaskLow64(xn);
-          as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
-          return;
+          as_.Movl(tmp, int32_t{0x47800000});  // 2^16
+          as_.Movd(scale, tmp);
+          as_.Pshufd(scale, scale, int8_t{0});
+          as_.Mulps(high, scale);
+          as_.Addps(xn, high);
+        } else {
+          as_.Cvtdq2ps(xn, xn);
         }
-        // UCVTF V .2S/.4S: Cvtdq2ps + per-lane 2^32 addend for MSB-set
-        // lanes.  Bit-level: addend = (broadcast 0x4F800000) & psrad(xn, 31).
-        SimdRegister msb = AllocTempSimdReg();
-        SimdRegister addend = AllocTempSimdReg();
-        Register gp_tmp = AllocTempReg();
-        if (msb == no_simd_register || addend == no_simd_register ||
-            gp_tmp == no_register) {
-          success_ = false; return;
-        }
-        as_.Movdqa(msb, xn);
-        as_.Psrad(msb, int8_t{31});               // 0 or all-1s per lane
-        as_.Cvtdq2ps(xn, xn);                      // signed convert
-        as_.Movl(gp_tmp, int32_t{0x4F800000});      // 2^32 (FP32 bits)
-        as_.Movd(addend, gp_tmp);
-        as_.Pshufd(addend, addend, int8_t{0x00});
-        as_.Pand(addend, msb);                      // 2^32 where MSB set
-        as_.Addps(xn, addend);
-        if (!args.q) MaskLow64(xn);
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
         return;
       }

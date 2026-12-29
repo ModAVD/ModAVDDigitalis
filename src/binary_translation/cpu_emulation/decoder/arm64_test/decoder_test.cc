@@ -77,6 +77,8 @@ class Recorder {
   int atomic_op = -1;  // AtomicOp value (exclusive / LSE atomics).
   bool is_store = false, is_signed = false, is_64bit_target = false;
   bool q = false, u = false, is_fp16 = false, is_adrp = false, scalar = false;
+  int32_t offset = 0;
+  bool acquire = false, release = false;
   bool is_preindex = false, is_postindex = false;
 
   static int SzBits(Decoder::LoadStoreSize s) {
@@ -148,6 +150,11 @@ class Recorder {
   }
   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& a) {
     name = "LoadStoreExclusive";
+    offset = a.offset;
+    is_signed = a.is_signed;
+    is_64bit_target = a.is_64bit_target;
+    acquire = a.acquire;
+    release = a.release;
     atomic_op = static_cast<int>(a.op);
     rt = a.rt;
     rt2 = a.rt2;
@@ -260,6 +267,7 @@ class Recorder {
   void TestAndBranch(const Decoder::TestAndBranchArgs&) { name = "TestAndBranch"; }
   void Svc(const Decoder::SvcArgs&) { name = "Svc"; }
   void Brk(uint16_t) { name = "Brk"; }
+  void Hlt(uint16_t) { name = "Hlt"; }
   void Mrs(const Decoder::MrsArgs& a) {
     name = "Mrs";
     rd = a.dst;
@@ -282,6 +290,7 @@ class Recorder {
   void Nop() { name = "Nop"; }
   void DataMemoryBarrier(bool) { name = "DataMemoryBarrier"; }
   void StoreStoreBarrier() { name = "StoreStoreBarrier"; }
+  void Clrex() { name = "Clrex"; }
   void Isb() { name = "Isb"; }
   void IcIvau(uint8_t) { name = "IcIvau"; }
   void MteDataProc(const Decoder::MteDataProcArgs&) { name = "MteDataProc"; }
@@ -327,13 +336,28 @@ Recorder Decode(uint32_t enc) {
   return rec;
 }
 
+TEST(Arm64DecoderTest, ExceptionGeneration) {
+  EXPECT_STREQ(Decode(0xd4200020).name, "Brk");
+  EXPECT_STREQ(Decode(0xd4400000).name, "Hlt");
+  EXPECT_STREQ(Decode(0xd4200004).name, "Undefined");
+  EXPECT_STREQ(Decode(0xd4000005).name, "Undefined");
+}
+
+TEST(Arm64DecoderTest, ClearExclusive) {
+  for (uint32_t imm = 0; imm < 16; ++imm) {
+    EXPECT_STREQ(Decode(0xd503305f | (imm << 8)).name, "Clrex") << imm;
+  }
+  EXPECT_STREQ(Decode(0xd503225f).name, "Nop");    // tsb csync
+  EXPECT_STRNE(Decode(0xd5023f5f).name, "Clrex");  // different op1
+  EXPECT_STRNE(Decode(0xd5033f5e).name, "Clrex");  // different Rt
+}
+
 TEST(Arm64DecoderTest, InstructionSynchronizationBarrier) {
   for (uint32_t imm = 0; imm < 16; ++imm) {
     EXPECT_STREQ(Decode(0xd50330df | (imm << 8)).name, "Isb") << imm;
   }
   EXPECT_STREQ(Decode(0xd5033fbf).name, "DataMemoryBarrier");  // dmb sy
   EXPECT_STREQ(Decode(0xd5033f9f).name, "DataMemoryBarrier");  // dsb sy
-  EXPECT_STREQ(Decode(0xd503305f).name, "Nop");                // clrex #0
   EXPECT_STREQ(Decode(0xd50330ff).name, "Nop");                // sb
   EXPECT_STRNE(Decode(0xd5023fdf).name, "Isb");                // different op1
   EXPECT_STRNE(Decode(0xd5033fde).name, "Isb");                // different Rt
@@ -574,6 +598,35 @@ TEST(Arm64DecoderTest, ThreeSameInteger_OpcodeMapping) {
   }
 }
 
+TEST(Arm64DecoderTest, RcpcUnscaled) {
+  Recorder load = Decode(0x1980b2b4);  // ldapursb x20, [x21, #11]
+  EXPECT_EQ(load.atomic_op, static_cast<int>(Dec::AtomicOp::kLdar));
+  EXPECT_TRUE(load.acquire);
+  EXPECT_TRUE(load.is_signed);
+  EXPECT_TRUE(load.is_64bit_target);
+  EXPECT_EQ(load.size, 0);
+  EXPECT_EQ(load.offset, 11);
+
+  Recorder store = Decode(0x9901b301);  // stlur w1, [x24, #27]
+  EXPECT_EQ(store.atomic_op, static_cast<int>(Dec::AtomicOp::kStlr));
+  EXPECT_TRUE(store.release);
+  EXPECT_EQ(store.size, 2);
+  EXPECT_EQ(store.offset, 27);
+
+  Recorder half = Decode(0x59d003e0);  // ldapursh w0, [sp, #-256]
+  EXPECT_EQ(half.rn, 31);
+  EXPECT_EQ(half.offset, -256);
+  EXPECT_TRUE(half.is_signed);
+  EXPECT_FALSE(half.is_64bit_target);
+  EXPECT_EQ(Decode(0x194ff020).offset, 255);  // ldapurb w0, [x1, #255]
+
+  EXPECT_STREQ(Decode(0x99c00020).name, "Undefined");
+  EXPECT_STREQ(Decode(0xd9800020).name, "Undefined");
+  EXPECT_STREQ(Decode(0xd9c00020).name, "Undefined");
+  EXPECT_STREQ(Decode(0xd9601020).name, "MteLoadStore");  // ldg x0, [x1, #16]
+  EXPECT_STREQ(Decode(0xf9401020).name, "LoadStoreImm");  // ldr x0, [x1, #32]
+}
+
 // ============================================================================
 // LSE atomics — SWP vs LDADD and the full opcode fan-out. All decode to
 // LoadStoreExclusive; the AtomicOp discriminator must match the mnemonic (SWP
@@ -736,6 +789,17 @@ TEST(Arm64DecoderTest, Fp16VsFp32Fp64) {
   EXPECT_STREQ(h.name, "AdvSimdThreeSame") << "fadd v6.4h,...";
   EXPECT_EQ(h.opcode, static_cast<int>(Dec::AdvSimdThreeSameOpcode::kFaddV));
   EXPECT_TRUE(h.is_fp16);
+}
+
+TEST(Arm64DecoderTest, FmovGeneralHalf) {
+  for (uint32_t insn : {0x1ee60020u, 0x1ee70020u, 0x9ee60020u, 0x9ee70020u}) {
+    EXPECT_STREQ(Decode(insn).name, "FpIntConversion");
+    EXPECT_STREQ(Decode(insn | (1u << 29)).name, "Undefined");
+    EXPECT_STREQ(Decode(insn | (1u << 30)).name, "Undefined");
+    EXPECT_STREQ(Decode(insn & ~(1u << 22)).name, "Undefined");
+  }
+  EXPECT_STREQ(Decode(0x9eae0020).name, "FpIntConversion");  // fmov x0, v1.d[1]
+  EXPECT_STREQ(Decode(0x9eaf0020).name, "FpIntConversion");  // fmov v0.d[1], x1
 }
 
 // ============================================================================

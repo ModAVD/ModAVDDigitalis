@@ -82,6 +82,8 @@ class GuestContext {
     memcpy(fpsimd->vregs, cpu->v, sizeof(fpsimd->vregs));
   }
 
+  void SetSignalMask(const HostSigset& mask) { ConvertToSmallSigset(mask, &ctx_.uc_sigmask); }
+
   void Restore(CPUState* cpu) const {
     // Restore everything.
     *cpu = cpu_;

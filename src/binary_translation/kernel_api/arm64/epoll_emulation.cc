@@ -18,6 +18,7 @@
 
 #include <linux/unistd.h>
 #include <sys/epoll.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <bit>
@@ -25,6 +26,7 @@
 #include <cstring>
 
 #include "berberis/base/bit_util.h"
+#include "berberis/base/gettid.h"
 #include "berberis/base/tracing.h"
 
 #include "guest_types.h"
@@ -59,14 +61,23 @@ void ConvertHostEPollEventArrayToGuestInPlace(Guest_epoll_event* guest_events, i
 }  // namespace
 
 long RunGuestSyscall___NR_epoll_ctl(long arg_1, long arg_2, long arg_3, long arg_4) {
-  if (arg_4 == 0) {
+  if (arg_4 == 0 || static_cast<int>(arg_2) == EPOLL_CTL_DEL) {
     return syscall(__NR_epoll_ctl, arg_1, arg_2, arg_3, nullptr);
   }
 
-  Guest_epoll_event* guest_event = std::bit_cast<Guest_epoll_event*>(arg_4);
+  // Copy the guest layout before packing it for x86. A guest pointer can
+  // straddle an unreadable page even if the first field is accessible.
+  Guest_epoll_event guest_event;
+  const iovec local{&guest_event, sizeof(guest_event)};
+  const iovec remote{std::bit_cast<void*>(arg_4), sizeof(guest_event)};
+  const ssize_t copied = process_vm_readv(GettidSyscall(), &local, 1, &remote, 1, 0);
+  if (copied != sizeof(guest_event)) {
+    if (copied >= 0) errno = EFAULT;
+    return -1;
+  }
   epoll_event host_event;
-  host_event.events = guest_event->events;
-  host_event.data.u64 = guest_event->data;
+  host_event.events = guest_event.events;
+  host_event.data.u64 = guest_event.data;
   return syscall(__NR_epoll_ctl, arg_1, arg_2, arg_3, &host_event);
 }
 
@@ -77,8 +88,9 @@ long RunGuestSyscall___NR_epoll_pwait(long arg_1,
                                       long arg_5,
                                       long arg_6) {
   long res = syscall(__NR_epoll_pwait, arg_1, arg_2, arg_3, arg_4, arg_5, arg_6);
-  if (res != -1 && arg_2 != 0) {
-    ConvertHostEPollEventArrayToGuestInPlace(std::bit_cast<Guest_epoll_event*>(arg_2), arg_3);
+  if (res > 0) {
+    ConvertHostEPollEventArrayToGuestInPlace(std::bit_cast<Guest_epoll_event*>(arg_2),
+                                            static_cast<int>(res));
   }
   return res;
 }

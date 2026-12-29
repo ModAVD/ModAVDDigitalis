@@ -4,6 +4,7 @@
 The API-level oracle remains native/QEMU. These reports only identify decode
 and translation support, not correct execution. No production source changes.
 """
+import argparse
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -88,4 +89,8 @@ def main(top,report):
 
 
 if __name__=="__main__":
-    main(*(Path(x).resolve() for x in sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("top", type=Path)
+    parser.add_argument("report", type=Path)
+    args = parser.parse_args()
+    main(args.top.resolve(), args.report.resolve())

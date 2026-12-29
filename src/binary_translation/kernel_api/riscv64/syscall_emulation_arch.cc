@@ -35,7 +35,7 @@ std::tuple<bool, int> PtraceForGuestArch(int, pid_t, void*, void*) {
   return {false, -1};
 }
 
-void ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_addr) {
+int ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_addr) {
   auto* guest_stat = ToHostAddr<Guest_stat>(guest_addr);
   guest_stat->st_dev = host_stat.st_dev;
   guest_stat->st_ino = host_stat.st_ino;
@@ -50,6 +50,7 @@ void ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_ad
   guest_stat->st_atim = host_stat.st_atim;
   guest_stat->st_mtim = host_stat.st_mtim;
   guest_stat->st_ctim = host_stat.st_ctim;
+  return 0;
 }
 
 }  // namespace berberis

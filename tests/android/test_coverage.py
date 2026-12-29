@@ -7,6 +7,7 @@ import contextlib
 import io
 import sys
 import json
+import re
 from pathlib import Path
 import tempfile
 from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts, measurement_error, verify_negative_controls
@@ -260,6 +261,64 @@ class CoveragePolicy(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_case(raw.replace(v1, v1[:-4]), direct[one])
 
+    def test_vulkan_direct_candidates_include_unique_normal_signatures(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import (SIMPLE, direct_rows, direct_return32_rows, vulkan_metadata_source,
+                                source_for_direct, source_for_return32, parse_case)
+        stock = {}
+        def add(lib, name, args, result="void"):
+            key = f"forward:{lib}:{name}"
+            stock[key] = {"entry": key, "test": f"{lib}_{name}", "args": args,
+                          "result": result,
+                          "expression": f"GetTrampolineFunc<auto({', '.join(args)}) -> {result}>()"}
+        add("libvulkan", "Unique", ["int32_t", "void*"])
+        add("libEGL", "Unique", ["int32_t", "void*"])
+        add("libvulkan", "UnsignedResult", ["uint32_t", "void*"], "uint32_t")
+        add("libvulkan", "SignedResult", ["int64_t"], "int32_t")
+        add("libEGL", "OtherResult", ["int64_t"], "int32_t")
+        add("libvulkan", "Narrow", ["int16_t"])
+        add("libvulkan", "Floating", ["float"])
+        add("libvulkan", "TooMany", ["uint32_t"]*9)
+        add("libvulkan", "EmptyResult", [], "uint32_t")
+        add("libvulkan", "WideResult", ["uint32_t"], "uint64_t")
+        self.assertIn("int16_t", SIMPLE)
+        voids = direct_rows(stock)
+        result32 = direct_return32_rows(stock)
+        unique = "mock:direct:libvulkan:Unique"
+        unsigned = "mock:direct-return32:libvulkan:UnsignedResult"
+        signed = "mock:direct-return32:libvulkan:SignedResult"
+        self.assertEqual(set(voids), {unique})
+        self.assertTrue(voids[unique]["vulkan_singleton"])
+        self.assertNotIn("peer_expression", voids[unique])
+        self.assertEqual(set(result32), {unsigned, signed})
+        src = source_for_direct(voids[unique])
+        self.assertIn("GenDirectVoidTrampolineAdaptor", src)
+        self.assertIn("kNumGuestRegs", src)
+        self.assertIn("original_sp == state.cpu.sp", src)
+        self.assertNotIn("const auto peer", src)
+        src = source_for_return32(result32[unsigned])
+        self.assertIn("GenDirectReturn32TrampolineAdaptor", src)
+        self.assertIn("0xddaabbcc80000013ULL", src)
+        self.assertIn("0x80000013ULL", src)
+        self.assertIn("state.cpu.x[0]", src)
+        self.assertIn("r = 1; r < kNumGuestRegs", src)
+        rows = [r for r in stock.values() if r["entry"].startswith("forward:libvulkan:")]
+        meta = vulkan_metadata_source(rows)
+        self.assertEqual(meta.count("static_assert("), 2*len(rows))
+        self.assertIn('.direct.enabled() == true, "forward:libvulkan:Unique void ABI"', meta)
+        self.assertIn('.direct_return32.enabled() == true, "forward:libvulkan:SignedResult return32 ABI"', meta)
+        self.assertIn('.direct_return32.enabled() == false, "forward:libvulkan:WideResult return32 ABI"', meta)
+        first = "2,2,1,1,1,1,12345678,0,0,"
+        second = "2,2,1,1,1,1,80000013,12,123,"
+        wrong = second.replace("80000013", "ddaabbcc80000013")
+        raw = f"C_FORWARD\t{unsigned}\t0\t{first}\t{first}\nC_FORWARD\t{unsigned}\t1\t{second}\t{wrong}\n"
+        expected, actual = parse_case(raw, result32[unsigned])
+        self.assertNotEqual(expected, actual)
+        self.assertEqual(expected[-1][6], 0x80000013)
+        self.assertEqual(actual[-1][6], 0xddaabbcc80000013)
+        with self.assertRaises(ValueError):
+            parse_case(raw.replace(first, first[:-2]), result32[unsigned])
+
     def test_direct_test_source_changes_only_arm64_dependency(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from forwarding import add_direct_test_source
@@ -273,6 +332,204 @@ class CoveragePolicy(unittest.TestCase):
             '"code_gen_lib_test.cc"', '"code_gen_lib_test.cc", "digitalis_ci_direct_forward_test.cc"') + other)
         with self.assertRaises(ValueError):
             add_direct_test_source(other)
+
+    def test_forward_fixture_chunks_keep_every_entry_and_bound_each_tu(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import fixture_chunks
+        rows = [{"entry": f"forward:lib:{i:03}"} for i in reversed(range(130))]
+        direct = [{"entry": f"mock:direct:lib:{i:03}", "kind": "direct"} for i in reversed(range(65))]
+        chunks = fixture_chunks(rows + direct)
+        self.assertEqual([len(x) for x in chunks], [64, 64, 2])
+        self.assertEqual([r["entry"] for chunk in chunks for r in chunk],
+                         sorted(r["entry"] for r in rows))
+        chunks = fixture_chunks(rows + direct, "direct")
+        self.assertEqual([len(x) for x in chunks], [64, 1])
+        self.assertEqual([r["entry"] for chunk in chunks for r in chunk],
+                         sorted(r["entry"] for r in direct))
+        with self.assertRaises(ValueError):
+            fixture_chunks(rows, limit=0)
+
+    def test_android_host_build_split_keeps_shipping_and_checks_both_source_trees(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from host_only_build import (TARGET_BLOCK, HOST_ONLY, EXPECTED_INVOCATIONS,
+                                     ORIGINAL_COMPILE, HOST_COMPILE, STATUS_EXIT, host_only_source)
+        pinned_shape = ("preamble\n" + TARGET_BLOCK + "\n" +
+                        "\n".join(EXPECTED_INVOCATIONS) + "\nrest\n" + STATUS_EXIT + "\n")
+        changed = host_only_source(pinned_shape)
+        self.assertEqual(changed, pinned_shape.replace(TARGET_BLOCK, HOST_ONLY)
+                         .replace(ORIGINAL_COMPILE, HOST_COMPILE))
+        self.assertEqual(changed.count(HOST_COMPILE), 1)
+        self.assertIn('m -k0 ', HOST_COMPILE)
+        self.assertIn(' || status=$?', HOST_COMPILE)
+        self.assertTrue(changed.endswith('exit "$status"\n'))
+        self.assertIn("build_targets=()", HOST_ONLY)
+        self.assertIn("berberis_arm64_host_tests", HOST_ONLY)
+        self.assertNotIn("berberis_native_bridge_load_error_tests", HOST_ONLY)
+        self.assertNotIn("package_bundle.py", HOST_ONLY)
+        for changed in (pinned_shape.replace(TARGET_BLOCK, "changed"),
+                        pinned_shape.replace(EXPECTED_INVOCATIONS[1], "changed"),
+                        pinned_shape.replace(ORIGINAL_COMPILE, ORIGINAL_COMPILE.replace("|| status=$?", "|| true")),
+                        pinned_shape.replace(STATUS_EXIT, "exit 0"),
+                        pinned_shape + TARGET_BLOCK):
+            with self.assertRaises(ValueError):
+                host_only_source(changed)
+
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/ci.yml").read_text()
+        action = (root / ".github/actions/build-component/action.yml").read_text()
+        component = workflow.split("\n  component:\n", 1)[1].split("\n  insn-reference:", 1)[0]
+        self.assertIn("host-runner: 'true'", component)
+        self.assertIn("modavd-digitalis", component)
+        self.assertIn("android-upstream-sources", component)
+        self.assertNotIn("android-forward-fixture", component)
+        build = workflow.split("\n  android-forwarding-build:\n", 1)[1].split("\n  android-forwarding:", 1)[0]
+        self.assertIn("needs: [scripts, insn-protocol, approve-full]", build)
+        self.assertIn("if: needs.scripts.outputs.build == 'true'", build)
+        self.assertIn("android-mocks-only: 'true'", build)
+        self.assertIn("android-forward-fixture", build)
+        diagnostics = build.split("      - name: Keep the complete Android forwarding build failure diagnostics", 1)[1]
+        diagnostics = diagnostics.split("\n      - name:", 1)[0]
+        self.assertIn("if: failure()", diagnostics)
+        self.assertIn("android-forward-build-diagnostics", diagnostics)
+        self.assertIn("android-forward-build.log", diagnostics)
+        host = action.split("    - name: Build only the Android forwarding host test\n", 1)[1]
+        host = host.split("\n    - name:", 1)[0]
+        self.assertIn("if: inputs.android-mocks-only == 'true'", host)
+        self.assertIn("set -euo pipefail", host)
+        self.assertIn('2>&1 | tee "$RUNNER_TEMP/android-forward-build.log"', host)
+        self.assertIn(".digitalis-sources.json", build)
+        self.assertNotIn("modavd-digitalis", build)
+        forward = workflow.split("\n  android-forwarding:\n", 1)[1].split("\n  android-summary:", 1)[0]
+        self.assertIn("needs: [component, android-forwarding-build]", forward)
+        self.assertIn("cmp artifacts/component-sources.json artifacts/sources.json", forward)
+        self.assertIn("sha256sum --quiet -c SHA256SUMS", forward)
+        self.assertIn("if: always() && steps.verified.outcome == 'success'", forward)
+        for step in ("Build", "Run the host tests", "Bundle", "Keep the built hash list",
+                     "Pack", "Compare with the pinned hashes"):
+            section = action.split(f"    - name: {step}\n", 1)[1].split("\n    - name:", 1)[0]
+            self.assertIn("if: inputs.android-mocks-only != 'true'", section)
+        self.assertIn("scripts/component.py compare", action)
+        self.assertIn("host_only_build.py", action)
+        self.assertIn('.["android-forwarding-build"].result == "success"', workflow)
+
+    def test_graphics_source_shares_only_exact_library_signatures_and_keeps_each_key(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import (GRAPHICS_LIBS, graphics_fixture_chunks, shared_graphics_source,
+                                signature_group, graphics_library)
+        self.assertEqual(set(GRAPHICS_LIBS), {"libEGL", "libvulkan", "libGLESv1_CM", "libGLESv2", "libGLESv3"})
+
+        def row(lib, name, args, result="void", kind=None):
+            expr = f"GetTrampolineFunc<auto({', '.join(args)}) -> {result}>()"
+            prefix = "mock:direct:" if kind == "direct" else "forward:"
+            item = {"entry": prefix + lib + ":" + name, "test": lib + "_" + name,
+                    "args": args, "result": result, "expression": expr}
+            if kind:
+                item.update(kind=kind, peer_expression=expr)
+            return item
+
+        # Artificial named examples exercising the grouping policy and generated
+        # test registrations only; the actual CI catalog derives real names.
+        first = row("libGLESv2", "First", ["uint32_t", "void*"])
+        second = row("libGLESv2", "Second", ["uint32_t", "void*"])
+        other_type = row("libGLESv2", "Signed", ["int32_t", "void*"])
+        other_lib = row("libGLESv3", "First", ["uint32_t", "void*"])
+        prior = row("libandroid", "Previous", ["uint32_t", "void*"])
+        direct_a = row("libEGL", "DirectA", ["uint32_t"], kind="direct")
+        direct_b = row("libEGL", "DirectB", ["uint32_t"], kind="direct")
+        direct_other_peer = dict(row("libEGL", "DifferentPeer", ["uint32_t"], kind="direct"),
+                                 peer_expression="GetTrampolineFunc<auto(int32_t) -> void>()")
+        self.assertIsNone(graphics_library(prior))
+        self.assertEqual(signature_group(first), signature_group(second))
+        self.assertNotEqual(signature_group(first), signature_group(other_type))
+        self.assertNotEqual(signature_group(first), signature_group(other_lib))
+        self.assertNotEqual(signature_group(direct_a), signature_group(direct_other_peer))
+        items = [other_lib, second, prior, other_type, first, direct_b, direct_a, direct_other_peer]
+        chunks = graphics_fixture_chunks(items, limit=2)
+        self.assertTrue(all(0 < len(c) <= 2 for c in chunks))
+        self.assertEqual({r["entry"] for c in chunks for r in c},
+                         {r["entry"] for r in (first, second, other_type, other_lib)})
+        self.assertEqual(sum(map(len, chunks)), 4)
+        src = shared_graphics_source([first, second, other_type, other_lib])
+        self.assertEqual(src.count("[[gnu::noinline]] void Run_"), 3)
+        self.assertEqual(src.count("TEST(DISABLED_DigitalisForwardMock, "), 4)
+        self.assertIn('Run_libGLESv2_First("forward:libGLESv2:First");', src)
+        self.assertIn('Run_libGLESv2_First("forward:libGLESv2:Second");', src)
+        self.assertIn("GetTrampolineFunc<auto(int32_t, void*) -> void>()", src)
+        self.assertEqual(src.count(r"C_FORWARD\t%s\t"), 6)  # two vectors per actual body
+        direct_chunks = graphics_fixture_chunks(items, "direct", limit=2)
+        self.assertEqual(sum(map(len, direct_chunks)), 3)
+        src = shared_graphics_source([direct_a, direct_b, direct_other_peer])
+        self.assertEqual(src.count("[[gnu::noinline]] void Run_"), 2)
+        self.assertEqual(src.count("TEST(DISABLED_DigitalisForwardMock, "), 3)
+        self.assertEqual(src.count("GenDirectVoidTrampolineAdaptor("), 4)
+        self.assertIn('Run_libEGL_DirectA("mock:direct:libEGL:DirectB");', src)
+        with self.assertRaisesRegex(ValueError, "Duplicate graphics fixture"):
+            shared_graphics_source([first, first])
+        with self.assertRaisesRegex(ValueError, "Not an ordinary graphics fixture"):
+            shared_graphics_source([prior])
+
+    def test_builder_host_link_and_route_receipt_are_separate(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import add_builder_host_link, builder_rows, parse_case
+        with tempfile.TemporaryDirectory() as temp:
+            top = Path(temp)
+            bt = top / "frameworks/libs/binary_translation"
+            bt.mkdir(parents=True)
+            bp = bt / "Android.bp"
+            arm64 = ('cc_test_host {\n    name: "berberis_arm64_host_tests",\n'
+                     '    defaults: ["berberis_guest_agnostic_defaults"],\n'
+                     '    shared_libs: [\n        "liblog",\n    ],\n}\n')
+            other = arm64.replace("berberis_arm64_host_tests", "other_product_module")
+            bp.write_text(other + arm64 + other)
+            add_builder_host_link(top)
+            changed = bp.read_text()
+            self.assertTrue(changed.startswith(other))
+            self.assertTrue(changed.endswith(other))
+            self.assertEqual(changed.count('"libdigitalis_ci_builder_targets",'), 1)
+            self.assertEqual(changed.count("-Wl,--wrap=dlopen"), 1)
+        constructors = builder_rows()
+        self.assertEqual(len(constructors), 16)
+        key = "mock:builder:shared_a"
+        row = constructors[key]
+        correct = "1,1,1,0,0,0,0,0,0,1,"
+        wrong = "1,1,1,0,0,1,1,0,0,1,"
+        raw = f"C_FORWARD\t{key}\t0\t{correct}\t{correct}\nC_FORWARD\t{key}\t1\t{correct}\t{wrong}\n"
+        expected, actual = parse_case(raw, row)
+        self.assertNotEqual(expected, actual)
+        self.assertEqual(actual[-1][5:7], [1, 1])
+        with self.assertRaises(ValueError):
+            parse_case(raw.replace(correct, correct[:-2]), row)
+
+        self.assertIn("mock:builder:float_peer", constructors)
+        for key in ("mock:builder:vulkan_void", "mock:builder:other_void"):
+            self.assertEqual(constructors[key]["result"], "void")
+        for key in ("mock:builder:nonvoid_a", "mock:builder:nonvoid_b",
+                    "mock:builder:vulkan_return32", "mock:builder:other_return32"):
+            self.assertEqual(constructors[key]["result"], "uint32_t" if key.endswith("return32") else "uint64_t")
+            words = correct + "1234abcd00000000,"
+            raw = f"C_FORWARD\t{key}\t0\t{words}\t{words}\nC_FORWARD\t{key}\t1\t{words}\t{words}\n"
+            expected, actual = parse_case(raw, constructors[key])
+            self.assertEqual(expected, actual)
+            self.assertEqual(actual[0][-1], 0x1234abcd00000000)
+            self.assertEqual(len(actual[0]), 11)
+            with self.assertRaises(ValueError):
+                parse_case(raw.replace(words, correct), constructors[key])
+            expected, actual = parse_case(raw.replace(words + "\n", correct + "dead,\n"), constructors[key])
+            self.assertNotEqual(expected, actual)
+
+    def test_signed_int64_vectors_distinguish_32bit_sign_extension(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import value
+        for index in (0, 7, 40):
+            for result in (False, True):
+                pair = []
+                for vector in (0, 1):
+                    _, expected = value("int64_t", index, vector, result)
+                    bits = int(expected.removeprefix("0x").removesuffix("ULL"), 16)
+                    pair.append(bits)
+                    self.assertNotIn(bits >> 32, (0, 0xffffffff))
+                    self.assertNotEqual(bool(bits & (1 << 63)), bool(bits & (1 << 31)))
+                self.assertEqual(pair, [0x1234567880000010 + index, 0xfedcba9870000010 + index])
 
     def test_activity_fixture_uses_selected_source_and_exact_public_signature(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
@@ -323,9 +580,10 @@ class CoveragePolicy(unittest.TestCase):
         done = {"resolve:libc:memcpy", "forward:libc:memcpy", "app:upstream-jni-tests",
                 "upstream-case:ndk:Cpp.Exception", "jni:int", "bridge:zygote-pr-hash",
                 "boot:android17-x86_64", "program:arm64-numeric", "var:libc:environ",
-                "mock:direct:libc:freeaddrinfo", "forward:libandroid:ANativeActivity_finish"}
+                "mock:direct:libc:freeaddrinfo", "forward:libandroid:ANativeActivity_finish",
+                "mock:builder:shared_a", "mock:direct-return32:libvulkan:vkMapMemory"}
         counts = measured_counts(done)
-        self.assertEqual(counts, {"resolver-only": 1, "mock-abi": 1, "direct-adaptor": 1, "custom-activity": 1, "upstream": 2,
+        self.assertEqual(counts, {"resolver-only": 1, "mock-abi": 1, "direct-adaptor": 1, "direct-return32": 1, "custom-activity": 1, "builder-route": 1, "upstream": 2,
                                   "app-scenarios": 2, "boot-program": 2, "other": 1})
         self.assertEqual(sum(counts.values()), len(done))
 
@@ -742,6 +1000,300 @@ class CoveragePolicy(unittest.TestCase):
             self.adb_root(*[("unroot", closed)] * 5, command="unroot")
         with self.assertRaisesRegex(ValueError, "adb unroot failed"):
             self.adb_root(("unroot", ValueError("adb unroot returned 1: error: unknown failure")), command="unroot")
+
+    def test_custom_source_exact_callbacks_and_module_partition(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from custom_forwarding import CALLBACKS, callback_source, verify_callback, add_test_sources
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            proxy = root / "libandroid/proxy"
+            proxy.mkdir(parents=True)
+            api = {"symbols": {}, "types": {}}
+            wrappers = ('typedef int (*ALooper_callbackFunc)(int fd, int events, void* data);\n'
+                        'template <typename ResultType, typename... ArgumentType>\n'
+                        'ALooper_callbackFunc WrapLooperCallback(GuestType<ResultType (*)(ArgumentType...)> callback) {\n'
+                        '  return nullptr;\n}\n')
+            table = "const KnownTrampoline kKnownTrampolines[] = {\n"
+            for index, (name, spec) in enumerate(CALLBACKS.items()):
+                params, result, callback_params, callback_result, _ = spec
+                actual = [f"callback{index}*" if p == "callback" else p for p in params]
+                api["symbols"][name] = {"type": f"outer{index}"}
+                api["types"][f"outer{index}"] = {"kind": "function", "has_variadic_args": False,
+                    "params": actual, "return_type": result}
+                api["types"][f"callback{index}*"] = {"kind": "pointer", "size": 64,
+                    "pointee_type": f"callback{index}"}
+                api["types"][f"callback{index}"] = {"kind": "function", "has_variadic_args": False,
+                    "params": callback_params, "return_type": callback_result}
+                wrappers += (f"void DoCustomTrampoline_{name}(HostCode callee, ProcessState* state) {{\n"
+                             f"  FixtureOriginalMarker{index}();\n}}\n")
+                table += f'{{"{name}", DoCustomTrampoline_{name}, reinterpret_cast<void*>(DoBadThunk)}},\n'
+            (proxy / "libandroid_trampolines.cc").write_text(wrappers)
+            (proxy / "trampolines_arm64_to_x86_64-inl.h").write_text(table + "};\n")
+            (proxy / "api_arm64.json").write_text(json.dumps(api))
+            prepared = callback_source(root, {})
+            for index in range(len(CALLBACKS)):
+                self.assertIn(f"FixtureOriginalMarker{index}();", prepared)
+            self.assertNotIn("// @CALLBACK_WRAPPERS@", prepared)
+            self.assertIn("narrow_indices = {1, 2, 3};", prepared)
+            self.assertIn("for (size_t i : narrow_indices) state.cpu.x[i] |= 0xddaabbcc00000000ULL;", prepared)
+            api["types"]["callback0"]["params"] = ["int32", "void*"]
+            with self.assertRaisesRegex(ValueError, "pointee signature"):
+                verify_callback(api, next(iter(CALLBACKS)))
+            with self.assertRaisesRegex(ValueError, "Unexpected override"):
+                callback_source(root, {"libandroid": {next(iter(CALLBACKS))}})
+
+        shipping = ('cc_library_static {\n    name: "libberberis_digitalis_extra_proxy_arm64",\n'
+                    '        "camera2ndk_shared_capture_callbacks_test.cc",\n}\n')
+        host = ('cc_test_library {\n    name: "libberberis_digitalis_extra_proxy_arm64_unit_tests",\n'
+                '        "berberis_test_utils_headers",\n'
+                '        "camera2ndk_shared_capture_callbacks_test.cc",\n}\n')
+        prepared = add_test_sources(shipping + host)
+        self.assertTrue(prepared.startswith(shipping))
+        self.assertEqual(prepared.count("digitalis_ci_custom_window_test.cc"), 1)
+        self.assertEqual(prepared.count("digitalis_ci_custom_callback_test.cc"), 1)
+        self.assertEqual(prepared.count('"jni_headers"'), 1)
+        with self.assertRaisesRegex(ValueError, "library changed"):
+            add_test_sources(shipping)
+
+    def test_window_fixture_reuses_both_original_chain_entries(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from custom_forwarding import WINDOWS, window_source
+        with tempfile.TemporaryDirectory() as temp:
+            top = Path(temp)
+            bt, api = top / "translator", top / "native"
+            directory = bt / "android_api/digitalis_extra_proxy"
+            directory.mkdir(parents=True)
+            source = ("struct ANativeWindowBuffer {\n  int32_t stride;\n};\n"
+                      "void DoDigitalisANativeWindowLock(HostCode callee, ThreadState* state) {\n"
+                      "  FixtureOriginalWindow();\n}\n")
+            registrations = ""
+            for lib, table in WINDOWS.items():
+                source += f'const KnownTrampoline {table}[] = {{\n'
+                source += '{"ANativeWindow_lock", DoDigitalisANativeWindowLock, nullptr},\n};\n'
+                registrations += (f'REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("{lib}.so", {table})\n')
+                proxy = api / lib / "proxy"
+                proxy.mkdir(parents=True)
+                (proxy / "trampolines_arm64_to_x86_64-inl.h").write_text(
+                    'const KnownTrampoline kKnownTrampolines[] = {\n'
+                    '{"ANativeWindow_lock", GetTrampolineFunc<auto(void*, void*, void*) -> int32_t>(), reinterpret_cast<void*>(NULL)},\n};\n')
+                abi = {"symbols": {"ANativeWindow_lock": {"type": "lock"}},
+                       "types": {"lock": {"kind": "function", "has_variadic_args": False,
+                         "params": ["struct ANativeWindow*", "struct ANativeWindow_Buffer*", "struct ARect*"],
+                         "return_type": "int32"}}}
+                (proxy / "api_arm64.json").write_text(json.dumps(abi))
+            path = directory / "digitalis_extra_libnativewindow_trampolines.cc"
+            path.write_text(source + "const KnownTrampoline kDigitalisExtraLibnativewindowTrampolines[] = {};\n" + registrations)
+            overrides = {lib: {"ANativeWindow_lock"} for lib in WINDOWS}
+            prepared = window_source(api, bt, overrides)
+            self.assertIn("FixtureOriginalWindow();", prepared)
+            self.assertEqual(prepared.count("GetTrampolineFunc<auto(void*, void*, void*) -> int32_t>()"), 2)
+            self.assertNotIn("// @WINDOW_SOURCE@", prepared)
+            with self.assertRaisesRegex(ValueError, "Missing reachable window override"):
+                window_source(api, bt, {"libandroid": {"ANativeWindow_lock"}})
+
+    def test_normal_dynamic_graphics_receipts_are_independent(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from dynamic_forwarding import cases, parse_case, selected, WORDS, ENTRY_WORDS, source_prefix, add_test_sources
+        plan = cases()
+        self.assertEqual(len(plan), 21)
+        self.assertEqual(sum(r["vectors"] for r in plan.values()), 42)
+        done = set(plan)
+        self.assertEqual(measured_counts(done)["dynamic-procedure"], len(done))
+        self.assertEqual(measured_counts(done)["other"], 0)
+        checked = set((Path(__file__).parent / "checked.txt").read_text().splitlines())
+        pending = set((Path(__file__).parent / "not-yet-tested.txt").read_text().splitlines())
+        self.assertTrue(selected() <= checked)
+        self.assertFalse(selected() & pending)
+        for key, spec in plan.items():
+            self.assertEqual(ENTRY_WORDS, 6)
+            # Synthetic receipt: exact enum and all five status bits before
+            # three ordinary result words. A changed kind or missing code
+            # must remain a mismatch, even with an otherwise valid receipt.
+            padding = "0," * (WORDS - 10)
+            first = "9,1,1,4,1,1,1,1,2,3," + padding
+            second = "9,1,1,4,1,1,1,a,b,c," + padding
+            bad = "9,1,1,4,1,1,1,a,b,d," + padding
+            raw = (f"C_DYNAMIC\t{key}\t0\t{first}\t{first}\n"
+                   f"C_DYNAMIC\t{key}\t1\t{second}\t{bad}\n"
+                   f"[       OK ] {spec['suite']}.{spec['test']} (0 ms)\n")
+            expected, actual = parse_case(raw, key)
+            self.assertNotEqual(expected, actual)
+            self.assertEqual(expected[-1][9], 12)
+            self.assertEqual(actual[-1][9], 13)
+            for wrong in ("9,1,1,3,0,1,1,a,b,c," + padding,
+                          "9,1,1,4,1,1,0,a,b,c," + padding):
+                expected, actual = parse_case(raw.replace(bad, wrong), key)
+                self.assertNotEqual(expected, actual)
+            for malformed in (raw.replace(first, "8,1,1,4,1,1,1,1,2,3," + padding),
+                              raw.replace(first, "9,1,1,4,0,1,1,1,2,3," + padding),
+                              raw.replace(second, "4,a,b,c,"),
+                              raw.replace("\t1\t", "\t0\t"),
+                              raw.replace("[       OK ]", "[  FAILED  ]")):
+                with self.assertRaises(ValueError):
+                    parse_case(malformed, key)
+
+        source = ('namespace berberis {\nvoid ordinary() {}\n'
+                  '#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM) && defined(__i386__)\n'
+                  'extern "C" void InitProxyLibrary() {}\n#endif\n}')
+        out = source_prefix(source, "}")
+        self.assertEqual(out, "namespace berberis {\nvoid ordinary() {}\n}\n")
+        with self.assertRaises(ValueError):
+            source_prefix(source.replace("InitProxyLibrary", "Different"), "}")
+        module = ('cc_test_library {\n    name: "libberberis_digitalis_extra_proxy_arm64_unit_tests",\n'
+                  '    header_libs: [\n        "berberis_test_utils_headers",\n    ],\n'
+                  '    srcs: [\n        "digitalis_ci_custom_window_test.cc",\n    ],\n}\n')
+        other = module.replace("libberberis_digitalis_extra_proxy_arm64_unit_tests", "other_module")
+        changed = add_test_sources(other + module + other)
+        self.assertTrue(changed.startswith(other))
+        self.assertTrue(changed.endswith(other))
+        self.assertEqual(changed.count('"digitalis_ci_dynamic_vulkan_test.cc"'), 1)
+        self.assertEqual(changed.count('"digitalis_ci_dynamic_egl_test.cc"'), 1)
+        self.assertEqual(changed.count('"libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"'), 1)
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
+        self.assertIn("artifacts/dynamic-manifest.json results/dynamic", workflow)
+        self.assertIn("mock:builder custom-activity proc remaining-callback aggregate-return; do", workflow)
+        # Both follow-up generators modify the same test-only module; after
+        # integration neither may hide the other's source or selected keys.
+        from remaining_forwarding import selected as remaining_selected, add_test_sources as add_remaining
+        self.assertFalse(selected() & remaining_selected())
+        methods = measured_counts(selected() | remaining_selected())
+        self.assertEqual(methods["dynamic-procedure"], 21)
+        self.assertEqual(methods["ordinary-callback"], 27)
+        self.assertEqual(methods["aggregate-return"], 1)
+        self.assertEqual(methods["other"], 0)
+        integrated = add_remaining(changed)
+        self.assertEqual(integrated.count('"digitalis_ci_dynamic_vulkan_test.cc"'), 1)
+        self.assertEqual(integrated.count('"digitalis_ci_remaining_aggregate.cc"'), 1)
+        self.assertEqual(integrated.count('"libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"'), 1)
+
+    def test_remaining_ordinary_callback_source_and_receipts(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from remaining_forwarding import (cases, parse_case, callback_keys, AGGREGATE, WORDS,
+                                          parse_signature, normal_source, add_test_sources,
+                                          CAMERA_REGISTER, CAMERA_ID_INDEXES, CAMERA_IDS,
+                                          CAMERA_NEGATIVES, verify_camera_negative)
+        plan = cases()
+        self.assertEqual(len(plan), 28)
+        self.assertEqual(len(callback_keys()), 27)
+        self.assertEqual(sum(r["vectors"] for r in plan.values()), 56)
+        counts = measured_counts(set(plan))
+        self.assertEqual(counts["ordinary-callback"], 27)
+        self.assertEqual(counts["aggregate-return"], 1)
+        self.assertEqual(counts["other"], 0)
+        checked = set((Path(__file__).parent / "checked.txt").read_text().splitlines())
+        pending = set((Path(__file__).parent / "not-yet-tested.txt").read_text().splitlines())
+        self.assertTrue(set(plan) <= checked)
+        self.assertFalse(set(plan) & pending)
+        signature = "auto(void*, auto(*)(void*, int32_t) -> int32_t, void*) -> void"
+        args, result = parse_signature(signature, "auto(")
+        self.assertEqual(args, ["void*", "auto(*)(void*, int32_t) -> int32_t", "void*"])
+        self.assertEqual(result, "void")
+        callback, ret = parse_signature(args[1], "auto(*)(")
+        self.assertEqual(callback, ["void*", "int32_t"])
+        self.assertEqual(ret, "int32_t")
+        expression = f"GetTrampolineFunc<{signature}>()"
+        generated = normal_source({"Synthetic": (expression, args, result,
+                                   {1: (callback, ret, 0, 2)})}, "libaaudio")
+        self.assertIn("FireOrdinaryCallback<0>(a1, 0, a2)", generated)
+        self.assertIn("state.cpu.x[2] = CallbackWord(cb_records[0]);", generated)
+        self.assertIn("AppendExpectedCallback<0, int32_t, void*, int32_t>", generated)
+        self.assertIn(expression, generated)
+        self.assertIn("binding.func(AsHostCode(Fake_Synthetic), &state)", generated)
+        self.assertIn("AppendActualCallback(actual, 0)", generated)
+        twin_signature = "auto(auto(*)(void*) -> void, auto(*)(void*) -> void) -> void"
+        twin_args, twin_ret = parse_signature(twin_signature, "auto(")
+        twin_expression = f"GetTrampolineFunc<{twin_signature}>()"
+        twin = normal_source({"SyntheticTwin": (twin_expression, twin_args, twin_ret,
+                             {0: (["void*"], "void", 0, None),
+                              1: (["void*"], "void", 0, None)})}, "libaaudio")
+        ids = re.findall(r"MakeOrdinaryRecorder<0, void, void\*>\((\d+)\)", twin)
+        self.assertEqual(len(ids), 2)
+        self.assertNotEqual(ids[0], ids[1])
+        for slot, function_id in enumerate(ids):
+            self.assertIn(f"AppendExpectedCallback<0, void, void*>(expected, {slot}, {function_id})", twin)
+        # Match the camera's full receipt shape; the compiled host job runs
+        # both negative controls and must observe exactly these ID differences.
+        reference = [30] + list(range(1, 31)) + [0] * (WORDS - 31)
+        for position, function_id in zip(CAMERA_ID_INDEXES, CAMERA_IDS):
+            reference[position] = function_id
+        def encode(row):
+            return "".join(f"{word:x}," for word in row)
+        for test, observed_ids in CAMERA_NEGATIVES.items():
+            altered = reference.copy()
+            for position, function_id in zip(CAMERA_ID_INDEXES, observed_ids):
+                altered[position] = function_id
+            def negative_raw(values):
+                return ("".join(f"C_REMAIN\t{CAMERA_REGISTER}\t{i}\t{encode(reference)}\t{encode(values)}\n"
+                                for i in (0, 1)) +
+                        f"[  FAILED  ] {plan[CAMERA_REGISTER]['suite']}.{test} (1 ms)\n")
+            verify_camera_negative(negative_raw(altered), 1, test)
+            with self.assertRaises(ValueError):
+                verify_camera_negative(negative_raw(altered), 0, test)
+            with self.assertRaises(ValueError):
+                verify_camera_negative(negative_raw(reference), 1, test)
+            wrong_other = altered.copy()
+            wrong_other[1] ^= 1
+            with self.assertRaises(ValueError):
+                verify_camera_negative(negative_raw(wrong_other), 1, test)
+        for key, spec in plan.items():
+            first = "3,1,2,3," + "0," * (WORDS - 4)
+            second = "3,a,b,c," + "0," * (WORDS - 4)
+            bad = "3,a,b,d," + "0," * (WORDS - 4)
+            raw = (f"C_REMAIN\t{key}\t0\t{first}\t{first}\n"
+                   f"C_REMAIN\t{key}\t1\t{second}\t{bad}\n"
+                   f"[       OK ] {spec['suite']}.{spec['test']} (0 ms)\n")
+            expected, actual = parse_case(raw, key)
+            self.assertNotEqual(expected, actual)
+            self.assertEqual(expected[-1][3], 12)
+            self.assertEqual(actual[-1][3], 13)
+            for malformed in (raw.replace(first, "2,1,2,3," + "0," * (WORDS - 4)),
+                              raw.replace(second, "4,a,b,c,"),
+                              raw.replace("\t1\t", "\t0\t"),
+                              raw.replace("[       OK ]", "[  FAILED  ]")):
+                with self.assertRaises(ValueError):
+                    parse_case(malformed, key)
+        module = ('cc_test_library {\n    name: "libberberis_digitalis_extra_proxy_arm64_unit_tests",\n'
+                  '    srcs: [\n        "digitalis_ci_custom_window_test.cc",\n    ],\n}\n')
+        other = module.replace("libberberis_digitalis_extra_proxy_arm64_unit_tests", "other_module")
+        changed = add_test_sources(other + module + other)
+        self.assertTrue(changed.startswith(other))
+        self.assertTrue(changed.endswith(other))
+        self.assertEqual(changed.count('"digitalis_ci_remaining_aggregate.cc"'), 1)
+        self.assertEqual(changed.count('"digitalis_ci_remaining_camera.cc"'), 1)
+        self.assertEqual(changed.count('"digitalis_ci_remaining_media.cc"'), 1)
+        self.assertNotIn('"digitalis_ci_remaining_libneuralnetworks.cc"', changed)
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
+        self.assertIn("artifacts/remaining-manifest.json results/remaining", workflow)
+        self.assertIn("custom-activity proc remaining-callback aggregate-return; do", workflow)
+
+    def test_custom_receipts_exact_vector_count_and_separate_methods(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from custom_forwarding import cases, parse_case, callback_keys, window_keys
+        plan = cases()
+        self.assertEqual(len(plan), 9)
+        self.assertEqual(sum(spec["vectors"] for spec in plan.values()), 35)
+        self.assertFalse(callback_keys() & window_keys())
+        counted = measured_counts(set(plan) | {"mock:builder:shared_a"})
+        self.assertEqual(counted["custom-callback"], 7)
+        self.assertEqual(counted["custom-window-lock"], 2)
+        self.assertEqual(counted["other"], 0)
+        self.assertEqual(counted["builder-route"], 1)
+        self.assertEqual(sum(counted.values()), 10)
+        for key, spec in plan.items():
+            with self.subTest(key=key):
+                words = "1," * spec["words"]
+                rows = [f"C_CUSTOM\t{key}\t{i}\t{words}\t{words}\n"
+                        for i in range(spec["vectors"])]
+                end = f"[       OK ] {spec['suite']}.{spec['test']} (0 ms)\n"
+                expected, actual = parse_case("".join(rows) + end, key)
+                self.assertEqual(expected, actual)
+                bad = rows[0].replace("\t" + words + "\n", "\t" + "2," * spec["words"] + "\n")
+                expected, actual = parse_case(bad + "".join(rows[1:]) + end, key)
+                self.assertNotEqual(expected, actual)
+                for malformed in ("".join(rows[:-1]) + end, rows[0] + "".join(rows) + end,
+                                  "".join(rows), "".join(rows).replace(words, "1,") + end):
+                    with self.assertRaises(ValueError):
+                        parse_case(malformed, key)
 
     def test_row_parser_separates_named_entries(self):
         self.assertEqual(rows('{"first", DoBadTrampoline, nullptr},\n'

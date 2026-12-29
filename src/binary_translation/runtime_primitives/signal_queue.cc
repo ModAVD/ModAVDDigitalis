@@ -18,13 +18,16 @@
 
 #include <atomic>
 #include <bit>
+#include <new>
 
 #include "berberis/base/forever_pool.h"
 
 namespace berberis {
 
 siginfo_t* SignalQueue::AllocSignal() {
-  Node* node = ForeverPool<Node>::Alloc();
+  // The pool returns raw storage, including nodes recycled after a fatal
+  // signal. Construct the optional before anyone can inspect this node.
+  auto* node = new (ForeverPool<Node>::Alloc()) Node;
   return &node->info;
 }
 
@@ -37,9 +40,6 @@ void SignalQueue::EnqueueSignal(siginfo_t* info, const ucontext_t* ucontext) {
   Node* node = std::bit_cast<Node*>(info);
   if (ucontext) {
     node->ucontext = *ucontext;
-  } else {
-    // Nodes are reallocated from the pool, so we need to explicitly reset std::optional.
-    node->ucontext.reset();
   }
   Node* produced = produced_.load(std::memory_order_relaxed);
   do {

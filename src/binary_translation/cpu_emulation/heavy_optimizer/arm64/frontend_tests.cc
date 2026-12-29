@@ -6749,6 +6749,32 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FmovRegD) {
 }
 
 // FMOV (general): move between a general register and a scalar FP register.
+TEST_F(Arm64HeavyOptimizerFrontendTest, FmovGenHalf) {
+  static const uint32_t code[] = {
+      0x1ee60020,  // fmov w0, h1
+      0x9ee60022,  // fmov x2, h1
+      0x1ee70083,  // fmov h3, w4
+      0x9ee70085,  // fmov h5, x4
+      0x1ee703ff,  // fmov h31, wzr
+      0x9ee6003f,  // fmov xzr, h1
+  };
+  state_.cpu.sp = 0x12340;
+  state_.cpu.x[0] = state_.cpu.x[2] = ~uint64_t{0};
+  state_.cpu.x[4] = 0x123456789abcfc01ULL;
+  SetV128(&state_, 1, 0x123456789abc8000ULL, ~uint64_t{0});
+  for (int i : {3, 5, 31}) SetV128(&state_, i, ~uint64_t{0}, ~uint64_t{0});
+  bool ok = false;
+  RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(state_.cpu.x[0], 0x8000u);
+  EXPECT_EQ(state_.cpu.x[2], 0x8000u);
+  EXPECT_EQ(state_.cpu.sp, 0x12340u);
+  for (int i : {3, 5, 31}) {
+    EXPECT_EQ(VLo64(&state_, i), i == 31 ? 0u : 0xfc01u);
+    EXPECT_EQ(VUpperHi64(&state_, i), 0u);
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FmovGenDFromX) {
   // FMOV D0, X1: X -> D (lane 0), upper 64 bits zeroed.
   static const uint32_t code[] = {0x9E670020u};  // fmov d0, x1
@@ -12982,6 +13008,31 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FrsqrtsScalarD) {
 }
 
 // ---- SQRDMLAH / SQRDMLSH (H/S) ----
+TEST_F(Arm64HeavyOptimizerFrontendTest, SqrdmlScalarFullPrecisionAndQc) {
+  static const uint32_t add[] = {SqrdmlScalar(false, 2, 0, 1, 2)};
+  static const uint32_t sub[] = {SqrdmlScalar(true, 1, 0, 1, 2)};
+  state_.cpu.emulated_fpsr = 1;
+  for (int i = 0; i < 3; ++i) SetV128(&state_, i, 0x80000000, UINT64_MAX);
+  bool ok = false;
+  RunRegion(&state_, add, ToGuestAddr(add) + sizeof(add), &ok);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(VLo64(&state_, 0), 0u);
+  EXPECT_EQ(VUpperHi64(&state_, 0), 0u);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, 1u);
+  RunRegion(&state_, add, ToGuestAddr(add) + sizeof(add), &ok);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(VLo64(&state_, 0), 0x7fffffffu);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, (1u << 27) | 1u);
+
+  SetV128(&state_, 0, 0, 0);
+  SetV128(&state_, 1, 1, 0);
+  SetV128(&state_, 2, 0x4000, 0);
+  RunRegion(&state_, sub, ToGuestAddr(sub) + sizeof(sub), &ok);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(VLo64(&state_, 0), 0u);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, (1u << 27) | 1u);
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, SqrdmlahScalarH) {
   static const uint32_t code[] = {SqrdmlScalar(false, 0b01, 0, 1, 2)};
   SetV128(&state_, 1, 0x1111222233334000ULL, 0xAAAAAAAAAAAAAAAAULL);

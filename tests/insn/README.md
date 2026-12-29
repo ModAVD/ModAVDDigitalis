@@ -113,9 +113,15 @@ three guest modes (`interpret-only`, `lite-translate-or-interpret`,
   unchanged instead of with tag 0. `a7-known-mte-frames.tsv` holds the
   complete frame.
 
-Wrong guest results were also seen for RMIF, the UMAX/UMIN immediate forms and
-DC ZVA. They lack a second executing reference or the per-field differences,
-so they are not listed as known errors yet: see `a7-pending.tsv`.
+RMIF (`ba058749`) and the UMAX/UMIN immediate forms (`11c49525`, `11ce0923`)
+also give wrong guest results, on all 18 fixed inputs and in all three modes.
+RMIF runs as `ADCS X9,X26,X5`: it overwrites X9 and sets NZCV from the addition.
+UMAX and UMIN run as ADDG: the destination is the 64-bit source plus 64 or 224,
+with 5 or 2 added to its tag bits. `known-state-values.tsv` has the exact
+differences. It allows several changed fields per input and is switched on by
+its line in `tests/known-failures.txt`. The hosted Arm lacks the UMAX/UMIN
+forms: QEMU 11.1.4 is their only executing reference, and its result must also
+equal the architectural answer computed in `system.py`.
 
 A new, changed or vanished error turns the job red. The whole-block AES
 examples pass; SHA and SM3 are compared per instruction here, which says
@@ -133,7 +139,10 @@ in the summary.
 The signal frame must contain the instruction PC, appropriate si_addr/code,
 fixed X0–X30/SP/NZCV and all 32 vector registers plus FPSR/FPCR. The
 pinned receipts decide where translated-tier installation needs proving.
-The negative control corrupts the expected faulting PC. Application-level
+All 371 fixed trap cases now require the architectural signal and code.
+BRK must deliver SIGTRAP with TRAP_BRKPT. UDF, ordinary HLT and the reserved
+DP1 samples must deliver SIGILL with ILL_ILLOPC. The negative control
+corrupts the expected faulting PC. Application-level
 KATs use the same static OpenSSL executable on all five targets; those KATs
 do not by themselves prove which CPU backend OpenSSL selected. Individual SIMD
 tests independently check exact instruction encodings. EL0 feature probes
@@ -141,8 +150,9 @@ compare each process's own advertised AES/PMULL/SHA/SM capability with a real
 instruction, check virtual-clock progress/frequency, and verify DC ZVA's
 advertised block including both canaries; machine-specific raw values are not
 compared across hosts. The guest modes that completed report DCZID_EL0 as
-prohibiting DC ZVA, so that probe skips it there: DC ZVA is **not tested** on
-the translator side. Reports are named native-, qemu-, or MODE-supplement.json.
+prohibiting DC ZVA, so that probe skips it there. The word itself is measured in
+the `sys-isolated` category below. Reports are named native-, qemu-, or
+MODE-supplement.json.
 
 The coverage artifact includes `system-registers.tsv`, a row per original
 MRS/MSR/SYS operand (including unmeasured, immediate and double-register
@@ -185,6 +195,14 @@ be advertised by either HWCAP2 or the guest's ARM Features list. A newly
 executing word is red until it has a numerical descriptor. Independent ID
 register, cache and clock checks use each target's own reported capabilities.
 
+The 1,164 QEMU-only SME cases still require the complete guest SIGILL
+frame, the exact faulting PC and a positive QEMU result. The six CSSC
+cases and these SME cases remain in `known-sigill.txt` as missing support.
+For CSSC, LSFE and TMOP, `a7-optional-frames.tsv` pins both reference
+frames. The guest must match the native fault frame with its own cpuinfo
+observation. The 23 LSFE and eight TMOP cases that faulted on both
+references are counted as confirmed exceptions.
+
 The additional fixed SME register words are classified by their individual
 SME/SME2/FP8/SMOP4 or combined ISA promises, not merely by the broad SME bit.
 Only pre-reviewed forms are emitted. For the memory forms each base register
@@ -203,7 +221,7 @@ undefined receipts. A decoder report is never a substitute for a guest frame.
 The MTE probes are register-only; they do not dereference a tagged pointer or
 change any tag protection. Only IRG (with all tags excluded, a deterministic
 input) is run, and its error is listed. SUBP, SUBPS and GMI are **not run**:
-`a7-pending.tsv` records what was seen and what is missing for each. This paragraph describes the A7 signal-frame fixtures; the reviewed A3 mem-order register-value fixtures are independent and cannot fill the pending signal-frame cases. In the combined inventory IRG retains the ordinary "9ac21020" key and the existing, separately measured frame uses "9ac21020-mte-frame" (same raw word; the frame table is unchanged). The word contributes to decoder/corpus coverage only once. PACGA checks the architecturally zero
+`a7-pending.tsv` records what was seen and what is missing for each. This paragraph describes the A7 signal-frame fixtures; the reviewed A3 mem-order register-value fixtures are independent and cannot fill the pending signal-frame cases. In the combined inventory IRG retains the ordinary "9ac21020" key and the existing, separately measured frame uses "9ac21020-mte-frame" (same raw word). The IRG value error remains pinned with the following BRK at PC + 4 and code 1. The word contributes to decoder/corpus coverage only once. PACGA checks the architecturally zero
 lower half and deterministic output within one process without exporting its
 code or key. This is explicitly property-only; a full independent numerical
 PACGA expected value remains an open item rather than a false value pass.
@@ -236,7 +254,7 @@ For FP descriptors only, the independently built **Linux test runner** records e
 
 FP comparisons use the same SHA-pinned QEMU 11.1.4 binary as the vector jobs. Both independent references must agree before a value can be attributed to Digitalis. A reference disagreement or an absent execution witness is never a known value error. When both reference CPUs signal SIGILL, the runner records that separate outcome instead of inventing register values. A guest SIGILL on an encoding that a reference executes is missing support: it fails unless `tests/insn/known-sigill.txt` lists that exact test, mode and reference, and a listed one that stops failing is red too.
 
-A failing remote shard emits a **candidate** `<category>--<mode>.json` next to its result. Only a reviewed file committed under `tests/insn/known-fp/` can register a known result. Its row names the exact instruction/chain, a SHA-256 over ordered (little-endian case number, SHA-256 of normalized input bytes) pairs, and a pattern. Patterns join actual tier (H/L/I/h/l), full observed register differences (field, expected little-endian bytes, actual bytes), and exact inclusive case-number ranges. Dictionary entries are shared for size, not generalized across instructions. The fixed seed and input generator reproduce each full input. Changed input, new/different wrong bytes or tier, a missing probe, or an unexpected pass turn the job red. Weekly and replay runs append inputs from their own seed: those are reported apart for each test and mode. An unreviewed field fails the gate; a new combination of previously reviewed fields alone does not. A default-FPCR numerical error of a kind its fixed inputs do not show still fails: another register, a wrong byte outside a floating lane at a new position, a number where a NaN is due or the reverse, or a wrong sign. The lane does not matter. Vector tests have only 2 to 9 default-FPCR fixed inputs, so there a kind reviewed for the same test under another FPCR is counted in the summary instead of failing. Known wrong inputs and ordinary passes are counted separately.
+A failing remote shard emits a **candidate** `<category>--<mode>.json` next to its result. Only a reviewed file committed under `tests/insn/known-fp/` can register a known result. Its row names the exact instruction/chain, a SHA-256 over ordered (little-endian case number, SHA-256 of normalized input bytes) pairs, and a pattern. Patterns join actual tier (H/L/I/h/l), full observed register differences (field, expected little-endian bytes, actual bytes), and exact inclusive case-number ranges. Dictionary entries are shared for size, not generalized across instructions. The fixed seed and input generator reproduce each full input. Changed input, new/different wrong bytes or tier, a missing probe, or an unexpected pass turn the job red. Weekly and replay runs append inputs from their own seed: those are reported apart for each test and mode. An unreviewed field fails the gate; a new combination of previously reviewed fields alone does not. A default-FPCR numerical error of a kind not reviewed on fixed default inputs for this exact test and mode still fails, for scalar and vector alike: another register, a wrong byte outside a floating lane at a new position, a number where a NaN is due or the reverse, or a wrong sign. The lane does not matter: wrong numerical values of the same sign are the same kind of error regardless of their distance from the expected number. Fixed results still compare every exact byte. Vector floating tests append at least 32 default-FPCR fixed inputs before the random suffix, preserving all prior input bytes and case numbers. Known wrong inputs and ordinary passes are counted separately.
 
 原生和 QEMU 的结论不一致不能算作 Digitalis 出错。候选表只是当次记录，不会自动变成基准；必须核对后提交审核。表中逐条列出算错的输入编号、执行档位和寄存器期望/实际值，并绑定输入指纹。漏测、意外修复、出现新或不同的偏差都会报红。
 
@@ -255,7 +273,7 @@ ABI discrepancy. See `pending-signal-abi.tsv` for that distinction.
 
 ### 浮点错值、随机输入与 SIGILL
 
-报告首表按请求档位、实际执行层和 FPCR 区别数值不同、仅 NaN 表示不同、NaN 表示和状态位都不同、仅状态位不同。默认 FPCR 和仅开 FZ 的数值差逐例列出；完整输入、期望/实际寄存器及执行层保存在 severity-default-fz.jsonl。上述分类只为阅读，不放宽固定用例的逐字节登记。随机尾部不进固定名单；错误保留用例号、完整输入、执行层和寄存器差。默认 FPCR 下随机输入算错数值时，只有错法在这条测试的固定输入上登记过才不报错。错法看：哪个寄存器；浮点通道里是「该是 NaN 却得数」、反过来，还是数值错、符号对不对（不管在第几个通道）；浮点通道以外的字节看位置。有一种没登记过就报错。向量每条测试只有 2 到 9 个默认 FPCR 的固定输入，所以同一条测试在别的 FPCR 下登记过的同类错只在汇总里单列计数，不报错。其他随机差按同一用例、同一档已登记字段的并集判断：出现未登记字段才报错，已登记字段的新组合和具体数值不同只记录、不判红。默认 FPCR 的真值错误仍按上面的严格特征判断；固定输入仍逐字节核对。已有错误消失时列出消失的用例号。
+报告首表将默认 FPCR 的数值错误按指令名归并，列受影响测试数、执行档和一组实际输入、期望、结果；后面的表按请求档位、实际执行层和 FPCR 区别数值不同、仅 NaN 表示不同、NaN 表示和状态位都不同、仅状态位不同。默认 FPCR 和仅开 FZ 的数值差逐例列出；完整输入、期望/实际寄存器及执行层保存在 severity-default-fz.jsonl。上述分类只为阅读，不放宽固定用例的逐字节登记。随机尾部不进固定名单；错误保留用例号、完整输入、执行层和寄存器差。默认 FPCR 下随机输入算错数值时，标量和向量用同一条规则：只有错法在同一条测试、同一档的固定默认 FPCR 输入上登记过才不报错。错法看：哪个寄存器；浮点通道里是「该是 NaN 却得数」、反过来，还是数值错、符号对不对（不管在第几个通道）；浮点通道以外的字节看位置。同符号的错数不论差多少都算同一类错法。有一种没登记过就报错；别的 FPCR 下的错不例外。浮点向量测试在旧固定输入之后、随机尾部之前补至少 32 个默认 FPCR 固定输入，保留旧用例号和每个字节。其他随机差按同一用例、同一档已登记字段的并集判断：出现未登记字段才报错，已登记字段的新组合和具体数值不同只记录、不判红。默认 FPCR 的真值错误仍按上面的严格特征判断；固定输入仍逐字节核对。已有错误消失时列出消失的用例号。
 
 程序自身收到 SIGILL 时须核客体故障地址，不能把主机超时当作指令未定义。参考能执行而 Digitalis 发出 SIGILL 的，只能按 known-sigill.txt 登记的指令、档位和参考来源单列：新增或消失都报错，不算数值通过。客体自己的 HWCAP 和 /proc/cpuinfo 声明另列，不能拿原生 ARM 运行器的能力声明代替。
 
@@ -316,13 +334,13 @@ the required behavior. These exact words remain in the outstanding table.
 
 The `mem-pair`, `mem-lse`, and `mem-order` shards also run
 `memory-aux.py` in separate Linux processes. Active complete results are in
-`memory-scenarios.tsv`: SIGSEGV signal/code/address at a private guard page
-and the supplementary value histories described below. Each successful
-scenario is checked against deliberately corrupted measured data.
-The full matched/cleared/different-address exclusive sequence, the original
-two four-thread LSE histories requiring pthread joins, the full ordering/join
-case and tagged anonymous memory are explicitly pending from this batch
-(`memory-scenarios-pending.tsv`), with the original fixture and predicates intact.
+`memory-scenarios.tsv`. Guard-page probes check the signal, code, fault address
+and preceding byte for ordinary accesses, `LDARB`/`STLRB` and `LDAPURB`/`STLURB`.
+Separate probes check matched, cleared and different-address exclusive stores
+and the supplementary value histories below. Each successful scenario must
+reject a deliberately corrupted result. The two four-thread LSE histories requiring pthread joins,
+the full ordering/join case and tagged anonymous memory remain pending in
+`memory-aux-pending.tsv` with their original fixtures and predicates.
 A missing MTE HWCAP is explicitly unavailable, **not** a successful tagged
 memory run. The ordinary MTE instruction probes on a normal mapping cover a
 different condition. The same static Linux executable is used everywhere.
@@ -395,8 +413,10 @@ https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52261336787 .
 The 306 earlier A3-only single-reference known entries are removed from the
 active registry; their literal inputs and outputs remain in the previous
 commit 25b922ba0d27b501e5cf9fb6c5dcc266e38c49e3 and the run receipts.
-The remaining 12,042 exact known numerical observations had both native and
-QEMU agreeing; they are not passing numerical results.
+Native ARM and QEMU agreed on all 12,042 numerical discrepancies recorded
+in that run. The `CLREX` and integer `LDAPUR*`/`STLUR*` fixes removed 7,722 and
+1,026 observations respectively. The 3,294 remaining observations cover
+authenticated loads and the memory-order shard.
 
 On Linux, use the reference and host-runner artifacts described above.
 For example, from a native `mem-lse` artifact and its unpacked QEMU/host
@@ -405,6 +425,72 @@ To add an ISA case, add its encoding and operand role to `memory.py`,
 delete only its matching backlog row and run the complete CI matrix.
 To add a system scenario, declare the independent value predicate and negative
 mutation in `memory-aux.py` alongside its fixture in `memory-system.c`.
+
+## Words that run alone: CMPBR, BLR XZR, DC ZVA
+
+`sys-isolated` holds the words whose wrong translation can be a wrong jump, a
+signal or a hang: the 238 CMPBR words of the corpus (FEAT_CMPBR, compare and
+branch), BLR XZR (`d63f03e0`) and DC ZVA (`d50b7420`). The translator decodes
+CMPBR as CBZ/CBNZ, so it falls through where it must branch, or jumps to an
+unrelated address. `isolated.py` has the words, inputs, model and ELF layout,
+`isolated.c` the program, `isolated_run.py` the clock, the comparison and the list.
+
+- **Layout.** Every word has a page of its own, filled with BRK. The next segment
+  is more than 1 MiB away, the reach of CBZ/CBNZ. A wrong jump therefore ends at
+  one exact PC and cannot wander into other code. QEMU and the translator reserve
+  these gaps with PROT_NONE when they load the program, so the si_code of a wrong
+  jump is the measured one, not a statement about what Linux would report.
+- **Inputs.** Eight fixed inputs per CMPBR word (equal, one above, one below,
+  sign bit, zero, unrelated bits above the compared width), two for the others.
+  Every seed runs the same ones; there is no random tail.
+- **Result.** One line per input: `fall`, `taken`, `sig=` with si_code, PC and
+  si_addr, `loop` with its PC, `exit=` or `timeout=`, followed by every changed
+  X0-X30, SP, NZCV, FPSR, FPCR, V0-V31 and arena byte range, or `state=same`.
+  Addresses are relative to the word. The process continues after a signal and is
+  replaced after an exit or a hang.
+- **Hangs.** The clock of an input starts when the program says it is about to
+  run the word. A program that stays at one PC for five timer samples reports
+  `loop` itself. Otherwise `timeout=spinning` needs 2 seconds **and** 1.5 seconds
+  of the process's own CPU time, so a slow machine only makes the test wait (up
+  to 30 seconds, then `timeout=blocked`). The process is killed and reaped, and a
+  hang counts only if a new process repeats it. A listed hang accepts neither
+  the other kind, nor a loop, nor a signal, nor an exit.
+- **References.** The hosted Arm lacks FEAT_CMPBR and raises SIGILL at the word.
+  CMPBR thus has **one** executing reference, the pinned QEMU 11.1.4. Its
+  result must equal the answer computed from the architecture's definition of
+  each condition. BLR XZR has both references. DC ZVA is judged by the
+  DCZID_EL0 that the same process reads: a permitted DC ZVA clears exactly that
+  block, a prohibited one raises SIGILL.
+- **Tiers.** Lite and two-gear need a receipt that the measured word is in the
+  requested tier. The warm-up uses an input that returns. BLR XZR and the
+  CBZ-like CMPBR words on XZR (`7401fa5f`, `7419f7ff`, `74f0269f`, `f449325f`)
+  have none, so two-gear runs them in lite; the report says heavy is not measured.
+- **List.** `known-isolated.tsv` has one row per wrong input: word, mode, input
+  number and digest, expected line, actual line and the CI run that measured it.
+  A row matches only as a whole. A new wrong line, a changed one and one that has
+  gone are all red, and `summary.py` checks the list against the shards again.
+
+The values come from [CI run 52372231883](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52372231883)
+and are the same in all three modes:
+
+- **CMPBR**: 1,486 of 1,904 inputs are wrong, in 236 of the 238 words. 485 fall
+  through where they must branch, 425 branch to the CBZ/CBNZ target instead of
+  their own, and 576 jump there where they must fall through. The last two end in
+  SIGSEGV at that address. Every wrong input is what CBZ/CBNZ decoding of the same
+  bits gives. No hang was seen. f51238bf and f5c8babf pass: their register is XZR
+  and neither reading ever branches.
+- **BLR XZR**: SIGSEGV with PC 0, si_addr 0 and the right X30, but si_code is
+  SEGV_ACCERR (2) instead of SEGV_MAPERR (1).
+- **DC ZVA**: the guest reads DCZID_EL0 = 0x10, which prohibits the instruction.
+  It must raise SIGILL, but it does nothing and execution continues.
+
+`test-isolated.py` checks all of this before the component is built: the list
+rules, the clock on processes that spin, sleep, answer late or exit, and the real
+program on QEMU, including 144 synthetic CMPBR words.
+
+A row may leave `known-wrong-unlisted.tsv` (confirmed errors that are not
+scheduled) only if its exact encoding is in the formal comparison plan. The
+reference jobs compare that file with the Git baseline.
 
 ## Control flow: exact guest addresses
 
@@ -425,10 +511,16 @@ Authenticated branches and returns use genuine PACIA/PACIB on one of two
 hard-coded local destinations; keys are never read. Any unchanged source is
 checked bit-for-bit inside that worker before the input address is restored for
 cross-process comparison. The numeric return link produced by BL/BLR is never
-masked. Raw self-branches are observed only when a POSIX timer interrupts that
-fixture at its measured PC; ordinary fall-through has another marker.
-The signal handler reads its own registers from its signal frame, never edits
-it, and returns to its own checkpoint.
+masked. Raw self-branches first run an unscored preparation; a permanently
+taken self-loop still needs a bounded watchdog during preparation. A genuine
+SIGILL at the measured PC returns only to the fixture checkpoint during
+discarded preparation, then the formal pass independently reports the
+original wire fault; warm-up reports a real target fault without a success
+acknowledgement or repeated attempts. Unexpected fault PCs remain errors. Formal
+results require two consecutive timer observations at the exact same measured
+PC, with a normal signal return between them. An intervening other PC resets
+the observation count. The signal handler reads its own registers from its
+signal frame, never edits it. Ordinary fall-through is a distinct marker.
 
 Additional fixed-label programs exercise loop promotion, a second entry inside
 the same guest block, a different valid local return continuation, up to 255
@@ -442,33 +534,35 @@ The prior complete/partial evidence is retained in [CI run 52250794665, attempt
 2](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52250794665/attempts/2)
 and earlier run 52204264998. Do not count these as tested:
 
-- **Affected by confirmed translation errors, not yet listed exactly**
-  (`known-wrong-unlisted.tsv`, also counted in the coverage report):
-  - 238 CMPBR corpus encodings (compare and branch on a register or immediate,
-    FEAT_CMPBR). Pinned QEMU executes them and gives a checked landing for
-    every case; the hosted Arm lacks the extension and raises SIGILL. Digitalis
-    does neither. It executes the word as CBZ/CBNZ: it falls through where it
-    must branch, or jumps to an unrelated address and crashes or hangs. In the
-    zero-distance shard 150 of 156 cases were wrong in each mode. At least 27
-    of the 238 words have an explicit wrong result in the logs; the rest take
-    the same decoder path, on which all but two (f51238bf, f5c8babf) go wrong
-    for at least one input.
-  - d63f03e0 / BLR XZR. Arm and QEMU agree on SIGSEGV with PC 0, `si_addr` 0 and
-    `SEGV_MAPERR`; all three guest modes deliver a signal that differs.
-
-  They are not scheduled because most entries must also bind crashes and hangs,
-  which the current lists cannot, and all need one complete run. That is the next batch, not a pass.
 - 550b097f and 551ee37f / RETAASPPC: hosted ARM and pinned QEMU raised SIGILL
   during signing setup, before the actual return instruction was reached.
   Neither word has a measured target result.
 - Synthetic multi-block variants 36000041-topology-nested,
-  36000062-topology-fan-in, and d61f0160-topology-indirect-fanout: repeatable
-  missing heavy receipts even after successful lite translation, so remove
-  these variants from the grading set. The separately tested ordinary raw
-  instruction words remain scheduled. A quick reference result alone is not
-  execution-tier evidence.
+  36000062-topology-fan-in, and d61f0160-topology-indirect-fanout: the ordinary
+  interpreter and lite execution checks are scheduled. Only the two-gear
+  mode is explicitly not measured because the prior complete run lacked heavy
+  receipts. The exact deferred mode and reason are in branch-pending-modes.tsv;
+  it cannot count as a value pass or an execution receipt. The independently
+  tested ordinary raw instruction words remain scheduled.
 
 All other cases keep the original comparison and exact execution-tier gates.
 Every seed preserves all 18 default inputs; only the additional 32 weekly or
 two non-default manual inputs vary. This batch registers no wrong-value
 results, so any mismatch, including a random-tail mismatch, remains red.
+For flag producer/conditional pairs, the canonical 18 inputs are unchanged;
+we append the minimum missing-outcome samples found by a finite ordinary
+arithmetic/NZCV edge search. The actual landing marker is checked separately
+for every input. branch-condition-edges.tsv enumerates the observed and missing
+sides in each mode, including AL/NV (always takes) and other sides the
+finite search did not realize; absence is never called coverage.
+
+An unlisted confirmed-error row may only be removed relative to the actual
+Git baseline if its exact raw primary corpus encoding enters the formal
+comparison plan. A synthetic variant or reserved slot is insufficient; the
+usual full matrix receipt checks still apply. The quick protocol checks the
+list deletion gate with synthetic text records, not new guest instructions.
+
+Authentication coverage is limited to positive, legitimately paired local
+calls and the existing result/protocol rejection checks. Actual invalid
+signature behavior is not measured by this follow-up, and the two RETAASPPC
+setup-unsupported rows remain pending.

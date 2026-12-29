@@ -25,6 +25,23 @@ class MergeQueueTest(unittest.TestCase):
             self.assertRegex(path, pattern[1])
         self.assertNotRegex("docs/changes.md", pattern[1])
 
+    def test_component_failure_skips_dependent_summaries(self):
+        # A failed build leaves no inventory or results, so running a summary
+        # would report a second, misleading failure.
+        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        body = text.split("\njobs:\n", 1)[1]
+        checked = 0
+        for name, job in re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body, re.M | re.S):
+            needs = re.search(r"^    needs: \[([^\]]+)\]$", job, re.M)
+            condition = re.search(r"^    if: (.*always\(\).*)$", job, re.M)
+            if name == "all-checks" or not needs or not condition:
+                continue
+            if "component" in needs[1].split(", ") and "signal_stress" not in condition[1]:
+                checked += 1
+                with self.subTest(job=name):
+                    self.assertIn("needs.component.result == 'success'", condition[1])
+        self.assertGreaterEqual(checked, 3)
+
     def test_full_run_waits_for_approval_on_pull_requests(self):
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         job = re.search(r"^  approve-full:\n(.*?)(?=^  [\w-]+:\n)", text, re.M | re.S)

@@ -43,7 +43,10 @@
 
 namespace berberis {
 
-void ProcessGuestSignal(GuestThread* thread, const Guest_sigaction* sa, Guest_siginfo_t* info) {
+void ProcessGuestSignal(GuestThread* thread,
+                        const Guest_sigaction* sa,
+                        Guest_siginfo_t* info,
+                        [[maybe_unused]] const HostSigset* interrupted_mask) {
   // ATTENTION: action mask is ADDED to currently blocked signals!
   // Should be no-op if invoked from HandleHostSignal, as it must run under guest action mask!
   HostSigset block_mask;
@@ -61,6 +64,7 @@ void ProcessGuestSignal(GuestThread* thread, const Guest_sigaction* sa, Guest_si
   // region digitalis - capture pre-altstack SP for diagnostics (arm64-guest
   // only; consumed by the forensics TRACE below).
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  ctx.SetSignalMask(interrupted_mask ? *interrupted_mask : *signal_blocker.old_mask());
   uint64_t pre_altstack_sp = GetStackRegister(GetCPUState(*state));
 #endif
   // endregion

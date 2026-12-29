@@ -21,6 +21,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -530,15 +531,9 @@ class Interpreter {
     RunGuestSyscall(state_);
   }
 
-  // BRK #imm: software breakpoint. Deliver a synchronous
-  // SIGTRAP at the current guest PC (the BRK), then stop the interpreter batch
-  // so the host signal handler routes it to the guest's SIGTRAP action. The
-  // guest PC stays at the BRK (insn_addr is not advanced), matching the
-  // architectural behaviour debuggers and sanitizers rely on.
   void Brk(uint16_t /*imm*/) {
     CHECK(!exception_raised_);
-    BreakpointInsn(GetInsnAddr());
-    exception_raised_ = true;
+    InstructionTrap(SIGTRAP);
   }
 
   Register Mrs(Decoder::SystemReg sysreg) {
@@ -3383,6 +3378,7 @@ class Interpreter {
 
   // Only stores to write-combining memory need it on x86.
   void StoreStoreBarrier() { asm volatile("sfence" ::: "memory"); }
+  void Clrex() { state_->cpu.reservation_address = 0; }
 
   // The interpreter already fetches each instruction as it executes it.
   void Isb() {}
@@ -3398,9 +3394,20 @@ class Interpreter {
     RunIcIvau(state_->cpu.x[rt]);
   }
 
-  void Undefined() {
-    UndefinedInsn(GetInsnAddr());
+  void Undefined() { InstructionTrap(SIGILL); }
+
+  void InstructionTrap(uint8_t signo) {
     exception_raised_ = true;
+    // FinalizeInsn leaves the PC unchanged. Let the dispatcher deliver the
+    // trap before executing another guest instruction, even in a handler.
+    if (state_->pending_signals_status.load(std::memory_order_relaxed) != kPendingSignalsDisabled) {
+      state_->instruction_signal = signo;
+      state_->pending_signals_status.store(kPendingSignalsPresent, std::memory_order_relaxed);
+    } else if (signo == SIGTRAP) {
+      BreakpointInsn(GetInsnAddr());
+    } else {
+      UndefinedInsn(GetInsnAddr());
+    }
   }
 
   //
@@ -3730,13 +3737,8 @@ class Interpreter {
     uint8_t rmode = args.rmode;
     uint8_t opcode = args.op;
 
-    // (digitalis FMOV trace removed)
-
-    // FMOV between GP and FP registers (rmode=00, opcode=110 or 111)
-    // ARM64 encoding: opcode=111 → GP to FP (FMOV Dd, Xn)
-    //                 opcode=110 → FP to GP (FMOV Xd, Dn)
+    // FMOV copies bits. Both W and X forms transfer only the low 16 bits for H.
     if (rmode == 0b00 && opcode == 0b111) {
-      // FMOV Sd, Wn (or FMOV Dd, Xn depending on ftype/sf)
       uint64_t gp_val = (args.rn < 31) ? state_->cpu.x[args.rn] : 0;
       state_->cpu.v[args.rd] = 0;  // zero upper bits
       if (args.ftype == 0b00) {
@@ -3745,6 +3747,8 @@ class Interpreter {
       } else if (args.ftype == 0b01) {
         // FMOV Dd, Xn (64-bit)
         memcpy(&state_->cpu.v[args.rd], &gp_val, 8);
+      } else if (args.ftype == 0b11) {
+        state_->cpu.v[args.rd] = static_cast<uint16_t>(gp_val);
       } else {
         Undefined();
       }
@@ -3752,7 +3756,6 @@ class Interpreter {
     }
 
     if (rmode == 0b00 && opcode == 0b110) {
-      // FMOV Wn, Sd (or FMOV Xn, Dd)
       uint64_t result = 0;
       if (args.ftype == 0b00) {
         // FMOV Wn, Sd (32-bit)
@@ -3761,6 +3764,8 @@ class Interpreter {
       } else if (args.ftype == 0b01) {
         // FMOV Xn, Dd (64-bit)
         memcpy(&result, &state_->cpu.v[args.rn], 8);
+      } else if (args.ftype == 0b11) {
+        result = static_cast<uint16_t>(state_->cpu.v[args.rn]);
       } else {
         Undefined();
         return;
@@ -4043,14 +4048,20 @@ class Interpreter {
     // LDXR in one and its STXR in the other must agree on a tagged pointer.
     base = ApplyTbi(base);
     void* host_addr = ToHostAddr<void>(base);
-    // Atomic ops use __atomic builtins which handle their own faults via
-    // the registered FaultyLoad/FaultyStore recovery code addresses.
 
     if (args.acquire) FencePendingStlr(state_);
 
     switch (args.op) {
-      case Decoder::AtomicOp::kLdxr:
+      // Use the same fault recovery as ordinary loads and stores, including
+      // for LDAPUR/STLUR with a zero offset. x86 loads already have acquire ordering.
       case Decoder::AtomicOp::kLdar: {
+        Register val = Load(static_cast<Decoder::LoadStoreSize>(args.size), args.is_signed,
+                            args.is_64bit_target, base, 0);
+        if (args.rt < 31) SetReg(args.rt, val);
+        break;
+      }
+
+      case Decoder::AtomicOp::kLdxr: {
         uint64_t val = 0;
         switch (args.size) {
           case 0: val = AtomicLoad<uint8_t>(host_addr); break;
@@ -4058,10 +4069,8 @@ class Interpreter {
           case 2: val = AtomicLoad<uint32_t>(host_addr); break;
           case 3: val = AtomicLoad<uint64_t>(host_addr); break;
         }
-        if (args.op == Decoder::AtomicOp::kLdxr) {
-          state_->cpu.reservation_address = base;
-          memcpy(&state_->cpu.reservation_value, &val, sizeof(val));
-        }
+        state_->cpu.reservation_address = base;
+        memcpy(&state_->cpu.reservation_value, &val, sizeof(val));
         if (args.rt < 31) state_->cpu.x[args.rt] = val;
         break;
       }
@@ -4087,12 +4096,10 @@ class Interpreter {
 
       case Decoder::AtomicOp::kStlr: {
         uint64_t val = (args.rt < 31) ? state_->cpu.x[args.rt] : 0;
-        switch (args.size) {
-          case 0: AtomicStore<uint8_t>(host_addr, val); break;
-          case 1: AtomicStore<uint16_t>(host_addr, val); break;
-          case 2: AtomicStore<uint32_t>(host_addr, val); break;
-          case 3: AtomicStore<uint64_t>(host_addr, val); break;
-        }
+        StoreStoreBarrier();
+        Store(static_cast<Decoder::LoadStoreSize>(args.size), base, 0, val);
+        // Preserve STLR's ordering with subsequent acquire loads.
+        DataMemoryBarrier(/*cpus_only=*/false);
         break;
       }
 
@@ -5042,52 +5049,11 @@ class Interpreter {
             });
         break;
       }
-      // Armv8.1-RDM SQRDMLAH / SQRDMLSH three-same vector.
-      // Decoder restricts size to {01, 10}.  Stage 1 reuses the SQRDMULH
-      // recipe per lane (doubled product + rounding constant, shifted by
-      // bits_local, saturated to the signed narrow range).  Stage 2
-      // signed-saturating-adds (SQRDMLAH) or subtracts (SQRDMLSH) the addend
-      // into the lane's existing Vd value.  Same math as the by-element form
-      // in InsnConsumer::AdvSimdVecXIndexedElement at the kSqrdmlahIdx /
-      // kSqrdmlshIdx arm; only the Vm source changes from a broadcasted
-      // lane to per-lane Vm[i].
       case Decoder::AdvSimdThreeSameOpcode::kSqrdmlahVec:
-      case Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec: {
-        uint8_t bits_local = esize * 8;
-        int64_t smax = (1LL << (bits_local - 1)) - 1;
-        int64_t smin = -(1LL << (bits_local - 1));
-        __int128 round = static_cast<__int128>(1) << (bits_local - 1);
-        bool is_sub = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec);
-        uint8_t shift = (8 - esize) * 8;
-
-        for (uint8_t i = 0; i < num_elements; i++) {
-          uint64_t a_u = 0, b_u = 0;
-          memcpy(&a_u,
-                 reinterpret_cast<const uint8_t*>(&src_n) + i * esize,
-                 esize);
-          memcpy(&b_u,
-                 reinterpret_cast<const uint8_t*>(&src_m) + i * esize,
-                 esize);
-          int64_t a = static_cast<int64_t>(a_u << shift) >> shift;
-          int64_t b = static_cast<int64_t>(b_u << shift) >> shift;
-
-          // Stage 1: SQRDMULH(a, b).  2*a*b fits int64_t for esize<=4.
-          __int128 product = (static_cast<__int128>(2) * a * b) + round;
-          int64_t addend = SatClampSigned(static_cast<int64_t>(product >> bits_local), smin, smax);
-
-          // Stage 2: signed-saturating add/sub into Vd[i].
-          uint64_t acc_u = 0;
-          memcpy(&acc_u,
-                 reinterpret_cast<const uint8_t*>(&dst) + i * esize,
-                 esize);
-          int64_t acc = static_cast<int64_t>(acc_u << shift) >> shift;
-          int64_t out = SatClampSigned(is_sub ? acc - addend : acc + addend, smin, smax);
-          uint64_t out_u = static_cast<uint64_t>(out);
-          memcpy(reinterpret_cast<uint8_t*>(&result) + i * esize, &out_u, esize);
-        }
-        ClearUpperIfNotQ(&result, args.q);
-        break;
-      }
+      case Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec:
+        Sqrdml(args.rd, args.rn, args.rm, args.size, vec_len,
+               args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec);
+        return;
       case Decoder::AdvSimdThreeSameOpcode::kMla: {
         // MLA: Vd[i] = Vd[i] + Vn[i] * Vm[i]
         uint64_t emask = ElementMask(esize);
@@ -5282,7 +5248,7 @@ class Interpreter {
               case Decoder::AdvSimdThreeSameOpcode::kFrecpsV:
                 rh = FpSingleToHalf(FrecpsScalar<float>(a, b)); break;
               case Decoder::AdvSimdThreeSameOpcode::kFrsqrtsV:
-                rh = FpSingleToHalf(FrsqrtsScalar<float>(a, b)); break;
+                rh = FpSingleToHalf(FrsqrtsHalf(a, b)); break;
               default: Undefined(); return;
             }
             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 2, &rh, 2);
@@ -6135,7 +6101,7 @@ class Interpreter {
               r16 = FpSingleToHalf(FrecpsScalar<float>(a, b));
               break;
             case Decoder::AdvSimdScalarThreeSameOpcode::kFrsqrts:
-              r16 = FpSingleToHalf(FrsqrtsScalar<float>(a, b));
+              r16 = FpSingleToHalf(FrsqrtsHalf(a, b));
               break;
             default:
               Undefined();
@@ -6481,45 +6447,11 @@ class Interpreter {
             static_cast<__uint128_t>(static_cast<uint64_t>(res) & mask);
         return;
       }
-      // SQRDMLAH / SQRDMLSH scalar (H/S only, Armv8.1-RDM).
-      //   Vd[0:bits_local] = sat_signed(
-      //       Vd[0:bits_local]
-      //       ± sat_signed((2 * sext(Vn) * sext(Vm) + round) >> bits_local))
-      //   where round = 1 << (bits_local - 1); bits_local = 16 (size=01, H)
-      //   or 32 (size=10, S).  SQRDMLAH adds, SQRDMLSH subtracts.  Both
-      //   stages saturate to the signed narrow range, then the result is
-      //   zero-extended into Vd (the top of the 128-bit vector register).
-      //   Sibling of the vector form kSqrdmlahVec / kSqrdmlshVec.
       case Decoder::AdvSimdScalarThreeSameOpcode::kSqrdmlahScalar:
-      case Decoder::AdvSimdScalarThreeSameOpcode::kSqrdmlshScalar: {
-        const uint8_t esize = uint8_t{1} << args.size;  // 2 or 4
-        const uint8_t bits_local = esize * 8;           // 16 or 32
-        const int shift_to_64 = 64 - bits_local;
-        const int64_t sa =
-            static_cast<int64_t>(static_cast<uint64_t>(state_->cpu.v[args.rn])
-                                 << shift_to_64) >> shift_to_64;
-        const int64_t sb =
-            static_cast<int64_t>(static_cast<uint64_t>(state_->cpu.v[args.rm])
-                                 << shift_to_64) >> shift_to_64;
-        const int64_t sd =
-            static_cast<int64_t>(static_cast<uint64_t>(state_->cpu.v[args.rd])
-                                 << shift_to_64) >> shift_to_64;
-        const __int128 round = static_cast<__int128>(1) << (bits_local - 1);
-        const __int128 product =
-            (static_cast<__int128>(2) * sa * sb) + round;
-        int64_t addend = static_cast<int64_t>(product >> bits_local);
-        const int64_t smax = (int64_t{1} << (bits_local - 1)) - 1;
-        const int64_t smin = -(int64_t{1} << (bits_local - 1));
-        addend = SatClampSigned(addend, smin, smax);
-        const bool is_sub =
-            (args.opcode == Decoder::AdvSimdScalarThreeSameOpcode::kSqrdmlshScalar);
-        int64_t res = is_sub ? sd - addend : sd + addend;
-        res = SatClampSigned(res, smin, smax);
-        const uint64_t mask = (uint64_t{1} << bits_local) - 1;
-        state_->cpu.v[args.rd] =
-            static_cast<__uint128_t>(static_cast<uint64_t>(res) & mask);
+      case Decoder::AdvSimdScalarThreeSameOpcode::kSqrdmlshScalar:
+        Sqrdml(args.rd, args.rn, args.rm, args.size, 1 << args.size,
+               args.opcode == Decoder::AdvSimdScalarThreeSameOpcode::kSqrdmlshScalar);
         return;
-      }
       default:
         break;
     }
@@ -7595,25 +7527,7 @@ class Interpreter {
       case Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV: {
         bool is_rsqrt =
             (args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV);
-        // FP16 form (FRECPE/FRSQRTE v.4h, v.4h).
-        if (args.is_fp16) {
-          uint8_t fp_count = args.q ? 8 : 4;
-          for (uint8_t i = 0; i < fp_count; i++) {
-            uint16_t h;
-            memcpy(&h, reinterpret_cast<const uint8_t*>(&src) + i * 2, 2);
-            float f = FpHalfToSingle(h);
-            float r;
-            if (is_rsqrt) {
-              r = (f <= 0.0f || f != f) ? __builtin_nanf("") : 1.0f / __builtin_sqrtf(f);
-            } else {
-              r = (f == 0.0f) ? __builtin_inff() * (1.0f / f) : 1.0f / f;
-            }
-            uint16_t rh = FpSingleToHalf(r);
-            memcpy(reinterpret_cast<uint8_t*>(&result) + i * 2, &rh, 2);
-          }
-          break;
-        }
-        uint8_t fp_esize = (args.size & 1) ? 8 : 4;
+        const uint8_t fp_esize = args.is_fp16 ? 2 : ((args.size & 1) ? 8 : 4);
         uint8_t fp_count = vec_len / fp_esize;
         for (uint8_t i = 0; i < fp_count; i++) {
           uint64_t x = 0;
@@ -8089,69 +8003,10 @@ class Interpreter {
       return;
     }
 
-    // SQRDMLAH / SQRDMLSH by-element (Armv8.1-RDM).
-    //   size=0b01 -> halfword (.4h/.8h, esize=2).
-    //   size=0b10 -> word     (.2s/.4s, esize=4).
-    // Non-widening: destination lane width matches source lane width.
-    // Per-lane semantics (ARM ARM):
-    //   addend = SignedSat((2 * sn * sm + round) >> esize_bits)   // = SQRDMULH(sn,sm)
-    //   SQRDMLAH: Vd[i] = SignedSat(Vd[i] + addend)
-    //   SQRDMLSH: Vd[i] = SignedSat(Vd[i] - addend)
-    // The addend lives in the narrow range [INT_MIN_out, INT_MAX_out] (SQRDMULH
-    // saturates), so accumulator add/sub is done in the next wider signed type
-    // (int32 for halfword, int64 for word) and re-saturated to the narrow range.
-    // SQRDMLSH reuses the SQRDMLAH path with `addend = -addend`; safe because
-    // `addend != INT_MIN_out` is only reachable when SQRDMULH itself rounded the
-    // (INT_MIN_in, INT_MIN_in) corner to INT_MAX_out (no INT_MIN_out output).
     if (args.opcode == Decoder::AdvSimdVecXIdxOpcode::kSqrdmlahIdx ||
         args.opcode == Decoder::AdvSimdVecXIdxOpcode::kSqrdmlshIdx) {
-      if (args.size != 0b01 && args.size != 0b10) {
-        Undefined();
-        return;
-      }
-      uint8_t esize = (args.size == 0b01) ? 2 : 4;
-      uint8_t num_elements = (args.q ? 16 : 8) / esize;
-      uint8_t bits_local = esize * 8;
-      int64_t smax = (1LL << (bits_local - 1)) - 1;
-      int64_t smin = -(1LL << (bits_local - 1));
-      __int128 round = static_cast<__int128>(1) << (bits_local - 1);
-      bool is_sub = (args.opcode == Decoder::AdvSimdVecXIdxOpcode::kSqrdmlshIdx);
-
-      uint64_t indexed_u = 0;
-      memcpy(&indexed_u,
-             reinterpret_cast<const uint8_t*>(&src_m) + args.index * esize,
-             esize);
-      uint8_t shift = (8 - esize) * 8;
-      int64_t indexed_s =
-          static_cast<int64_t>(indexed_u << shift) >> shift;
-
-      for (uint8_t i = 0; i < num_elements; i++) {
-        uint64_t lane_u = 0;
-        memcpy(&lane_u,
-               reinterpret_cast<const uint8_t*>(&src_n) + i * esize,
-               esize);
-        int64_t lane_s =
-            static_cast<int64_t>(lane_u << shift) >> shift;
-
-        // Stage 1: SQRDMULH(lane_s, indexed_s).  The doubled product
-        // 2*lane_s*indexed_s fits int64_t for esize <= 4 (|product| <= 2^62).
-        __int128 product =
-            (static_cast<__int128>(2) * lane_s * indexed_s) + round;
-        int64_t addend = SatClampSigned(static_cast<int64_t>(product >> bits_local), smin, smax);
-
-        // Stage 2: signed-saturating add/sub of addend into Vd[i].
-        uint64_t acc_u = 0;
-        memcpy(&acc_u,
-               reinterpret_cast<const uint8_t*>(&result) + i * esize,
-               esize);
-        int64_t acc = static_cast<int64_t>(acc_u << shift) >> shift;
-        int64_t out = SatClampSigned(is_sub ? acc - addend : acc + addend, smin, smax);
-        uint64_t out_u = static_cast<uint64_t>(out);
-        memcpy(reinterpret_cast<uint8_t*>(&result) + i * esize, &out_u, esize);
-      }
-
-      ClearUpperIfNotQ(&result, args.q);
-      state_->cpu.v[args.rd] = result;
+      Sqrdml(args.rd, args.rn, args.rm, args.size, args.q ? 16 : 8,
+             args.opcode == Decoder::AdvSimdVecXIdxOpcode::kSqrdmlshIdx, args.index);
       return;
     }
 
@@ -8475,47 +8330,9 @@ class Interpreter {
 
     using Op = typename Decoder::AdvSimdScalarXIdxOpcode;
 
-    // SQRDMLAH / SQRDMLSH scalar by-element (Armv8.1-RDM).
-    //   Vd = sat_signed(
-    //       Vd ± sat_signed((2 * sext(Vn) * sext(Vm[index]) + round) >>
-    //                       bits_local))
-    //   bits_local = 16 (size=01, H) or 32 (size=10, S).  Reads exactly one
-    //   esize-wide lane from Vn and the indexed lane of Vm; saturates to
-    //   the signed narrow range at both stages; zero-extends the result
-    //   into the 128-bit Vd.
-    if (args.opcode == Op::kSqrdmlahScalarIdx ||
-        args.opcode == Op::kSqrdmlshScalarIdx) {
-      if (args.size != 0b01 && args.size != 0b10) {
-        Undefined();
-        return;
-      }
-      const uint8_t esize_rdm = uint8_t{1} << args.size;  // 2 or 4
-      const uint8_t bits_local = esize_rdm * 8;           // 16 or 32
-      const int shift_to_64 = 64 - bits_local;
-      __uint128_t src_n_rdm = state_->cpu.v[args.rn];
-      __uint128_t src_m_rdm = state_->cpu.v[args.rm];
-      __uint128_t src_d_rdm = state_->cpu.v[args.rd];
-      uint64_t n_u = 0, m_u = 0, d_u = 0;
-      memcpy(&n_u, reinterpret_cast<const uint8_t*>(&src_n_rdm), esize_rdm);
-      memcpy(&m_u,
-             reinterpret_cast<const uint8_t*>(&src_m_rdm) + args.index * esize_rdm,
-             esize_rdm);
-      memcpy(&d_u, reinterpret_cast<const uint8_t*>(&src_d_rdm), esize_rdm);
-      const int64_t sa = static_cast<int64_t>(n_u << shift_to_64) >> shift_to_64;
-      const int64_t sb = static_cast<int64_t>(m_u << shift_to_64) >> shift_to_64;
-      const int64_t sd = static_cast<int64_t>(d_u << shift_to_64) >> shift_to_64;
-      const __int128 round = static_cast<__int128>(1) << (bits_local - 1);
-      const __int128 product = (static_cast<__int128>(2) * sa * sb) + round;
-      int64_t addend = static_cast<int64_t>(product >> bits_local);
-      const int64_t smax = (int64_t{1} << (bits_local - 1)) - 1;
-      const int64_t smin = -(int64_t{1} << (bits_local - 1));
-      addend = SatClampSigned(addend, smin, smax);
-      const bool is_sub = (args.opcode == Op::kSqrdmlshScalarIdx);
-      int64_t res = is_sub ? sd - addend : sd + addend;
-      res = SatClampSigned(res, smin, smax);
-      const uint64_t mask = (uint64_t{1} << bits_local) - 1;
-      state_->cpu.v[args.rd] =
-          static_cast<__uint128_t>(static_cast<uint64_t>(res) & mask);
+    if (args.opcode == Op::kSqrdmlahScalarIdx || args.opcode == Op::kSqrdmlshScalarIdx) {
+      Sqrdml(args.rd, args.rn, args.rm, args.size, 1 << args.size,
+             args.opcode == Op::kSqrdmlshScalarIdx, args.index);
       return;
     }
 
@@ -9490,32 +9307,33 @@ class Interpreter {
   static uint64_t FpProcessNaN32(uint32_t x) { return x | 0x00400000u; }
   static uint64_t FpProcessNaN64(uint64_t x) { return x | (uint64_t{1} << 51); }
 
-  // Arm ARM FPRecipEstimate / FPRSqrtEstimate for N = 32 or 64 bits (8-bit estimates;
-  // round-to-nearest overflow; no FPCR.FZ flushing). Raises IOC/DZC/OFC like the pseudocode;
-  // a NaN operand goes through FPProcessNaN (IOC for a signalling NaN, FPCR.DN).
+  // FPRecipEstimate / FPRSqrtEstimate use the same 8-bit estimates at all three widths.
+  // Align fractions at bit 52 so the table index and subnormal shifts are width-independent.
   uint64_t FpEstimate(uint64_t op, unsigned n, bool rsqrt) {
     constexpr uint64_t kFrac52 = (uint64_t{1} << 52) - 1;
-    const unsigned fb = n == 32 ? 23 : 52;
-    const int64_t emax = n == 32 ? 0xff : 0x7ff;
+    const unsigned fb = n == 16 ? 10 : (n == 32 ? 23 : 52);
+    const int64_t bias = n == 16 ? 15 : (n == 32 ? 127 : 1023);
+    const int64_t emax = 2 * bias + 1;
     const uint64_t sign = op & (uint64_t{1} << (n - 1));
     const uint64_t inf = uint64_t(emax) << fb;
+    const uint64_t quiet = uint64_t{1} << (fb - 1);
     uint64_t frac = (op & ((uint64_t{1} << fb) - 1)) << (52 - fb);
     int64_t exp = static_cast<int64_t>(op >> fb) & emax;
+    const uint32_t fpcr = state_->cpu.cached_fpcr;
+    const bool flush = fpcr & (1u << (n == 16 ? 19 : 24));  // FZ16 or FZ
     uint32_t& fpsr = state_->cpu.emulated_fpsr;
     if (exp == emax && frac) {
-      if (n == 32) {
-        float x = std::bit_cast<float>(static_cast<uint32_t>(op));
-        return std::bit_cast<uint32_t>(FpProcessNaNs<float>({x}));
-      }
-      return std::bit_cast<uint64_t>(FpProcessNaNs<double>({std::bit_cast<double>(op)}));
+      if (!(op & quiet)) fpsr |= 1u;  // IOC for a signalling NaN
+      return (fpcr & (1u << 25)) ? (inf | quiet) : (op | quiet);  // DN
     }
-    if (exp == 0 && frac == 0) {
+    if (exp == 0 && (frac == 0 || flush)) {
+      if (frac && n != 16) fpsr |= 1u << 7;  // FZ16 does not raise IDC
       fpsr |= 1u << 1;  // DZC
       return sign | inf;
     }
     if (rsqrt && sign) {
       fpsr |= 1u;  // IOC
-      return n == 32 ? uint64_t{0x7fc00000} : uint64_t{0x7ff8} << 48;
+      return inf | quiet;
     }
     if (exp == emax) return sign;  // 1/±Inf = ±0, 1/sqrt(+Inf) = +0
     if (rsqrt) {
@@ -9527,12 +9345,18 @@ class Interpreter {
         frac = (frac << 1) & kFrac52;
       }
       uint64_t a = (exp & 1) == 0 ? (0x100 | frac >> 44) : (0x80 | frac >> 45);  // RecipSqrtEstimate
-      uint64_t rexp = static_cast<uint64_t>(((n == 32 ? 380 : 3068) - exp) / 2);
+      uint64_t rexp = static_cast<uint64_t>((3 * bias - 1 - exp) / 2);
       return (rexp << fb) | (uint64_t{kRecipSqrtEstimate[a - 128]} << (fb - 8));
     }
     if (exp == 0 && !(frac >> 50)) {
       fpsr |= (1u << 2) | (1u << 4);  // OFC, IXC: |x| < 2^-(bias+1) overflows
-      return sign | inf;
+      const unsigned mode = (fpcr >> 22) & 3;
+      const bool to_inf = mode == 0 || (mode == 1 && !sign) || (mode == 2 && sign);
+      return sign | (to_inf ? inf : inf - 1);
+    }
+    if (flush && exp >= 2 * bias - 1) {
+      fpsr |= 1u << 3;  // UFC without IXC for a flushed result
+      return sign;
     }
     if (exp == 0) {
       if (!(frac >> 51)) {
@@ -9544,7 +9368,7 @@ class Interpreter {
     }
     uint64_t a = (0x100 | frac >> 44) * 2 + 1;  // RecipEstimate
     uint64_t f = ((((uint64_t{1} << 19) / a + 1) / 2) & 0xff) << 44;
-    int64_t rexp = (n == 32 ? 253 : 2045) - exp;
+    int64_t rexp = 2 * bias - 1 - exp;
     if (rexp == 0) {
       f = (uint64_t{1} << 51) | (f >> 1);
     } else if (rexp == -1) {
@@ -9719,6 +9543,26 @@ class Interpreter {
     if (x >= lim) return mask >> 1;
     if (x < -lim) return (mask >> 1) + 1;
     return static_cast<uint64_t>(static_cast<int64_t>(x)) & mask;
+  }
+
+  // Armv8.1-RDM. Divide by 2^(bits-1) instead of doubling the product so
+  // even INT32_MIN squared fits. Subtraction negates before rounding.
+  void Sqrdml(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t size, int bytes, bool sub,
+              int index = -1) {
+    const int bits = 8 << size;
+    const int64_t limit = int64_t{1} << (bits - 1);
+    auto lane = [&](uint8_t reg, int i) -> int64_t {
+      auto v = state_->cpu.v[reg] >> (i * bits);
+      return size == 1 ? static_cast<int16_t>(v) : static_cast<int32_t>(v);
+    };
+    __uint128_t result = 0;
+    for (int i = 0; i < (bytes >> size); ++i) {
+      const int64_t product = lane(rn, i) * lane(rm, index < 0 ? i : index);
+      const int64_t delta = ((sub ? -product : product) + limit / 2) >> (bits - 1);
+      const int64_t value = SatClampSigned(lane(rd, i) + delta, -limit, limit - 1);
+      result |= static_cast<__uint128_t>(value & (2 * limit - 1)) << (i * bits);
+    }
+    state_->cpu.v[rd] = result;
   }
 
   // Clamp a signed value to the inclusive [min, max] range.
@@ -9992,14 +9836,6 @@ class Interpreter {
   }
 
   template <typename T>
-  void AtomicStore(void* addr, uint64_t val) {
-    // ARM STLR is sequentially consistent (RCsc), not merely release: it orders
-    // the store before any subsequent load. x86 release (a plain store) does not
-    // give StoreLoad ordering, so use SEQ_CST (MFENCE / locked xchg on x86).
-    __atomic_store_n(static_cast<T*>(addr), static_cast<T>(val), __ATOMIC_SEQ_CST);
-  }
-
-  template <typename T>
   bool AtomicCAS(void* addr, uint64_t expected, uint64_t desired) {
     T exp = static_cast<T>(expected);
     T des = static_cast<T>(desired);
@@ -10233,24 +10069,30 @@ class Interpreter {
     return HostFma(-a, b, FpType{2});
   }
 
-  // FRSQRTS scalar semantics: (3.0 - a*b)/2, used as a Newton-Raphson
-  // refinement step after FRSQRTE.  Per ARM ARM C7.2.155 FRSQRTS:
-  //   - if either operand is NaN, the default NaN is returned
-  //   - if exactly one operand is ±0 and the other is ±inf, result is +1.5
-  //   - otherwise: FPRSqrtStepFused = FMA(-a, b, 3.0) / 2  (FMA single rounding,
-  //     then divide-by-two is exact since it's just an exponent decrement for
-  //     non-denormals; for denormals the divide-by-two is also exact in IEEE
-  //     binary FP)
+  // The half-precision forms still widen to single before narrowing.
+  static float FrsqrtsHalf(float a, float b) {
+    if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<float>::quiet_NaN();
+    if ((a == 0 && std::isinf(b)) || (std::isinf(a) && b == 0)) return 1.5f;
+    return HostFma(-a, b, 3.0f) / 2.0f;
+  }
+
+  // FPRSqrtStepFused negates the first operand before processing NaNs.
   template <typename FpType>
-  static FpType FrsqrtsScalar(FpType a, FpType b) {
-    if (std::isnan(a) || std::isnan(b)) {
-      return std::numeric_limits<FpType>::quiet_NaN();
-    }
-    if ((a == FpType{0} && std::isinf(b)) ||
-        (std::isinf(a) && b == FpType{0})) {
-      return FpType{1.5};
-    }
-    return HostFma(-a, b, FpType{3}) / FpType{2};
+  FpType FrsqrtsScalar(FpType a, FpType b) {
+    FpCheckFlushedInputs({a, b});
+    a = FpFlushInput(a);
+    b = FpFlushInput(b);
+    if (std::isnan(a) || std::isnan(b)) return FpProcessNaNs({-a, b});
+    if ((a == 0 && std::isinf(b)) || (std::isinf(a) && b == 0)) return FpType{1.5};
+
+    // Halving a tiny input can lose bits. If |a| < 1, even the largest b
+    // cannot overflow the difference. Otherwise halve a and 3 exactly
+    // before the FMA so only the final result can raise overflow.
+    const bool scale = std::fabs(a) >= FpType{1};
+    if (scale) a *= FpType{0.5};
+    const FpType addend = scale ? FpType{1.5} : FpType{3};
+    const FpType result = FpMulAdd(addend, -a, b);
+    return scale ? result : result * FpType{0.5};
   }
 
   // FMAX / FMIN / FMAXNM / FMINNM scalar semantics, parameterized by FP type.

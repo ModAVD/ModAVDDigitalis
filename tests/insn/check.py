@@ -221,7 +221,16 @@ class Worker:
         self.auth_indices=set()
     def ask(self,index,blobs,warm=0):
         if len(blobs) > oracle.MAX_CASES and not warm:
-            return b"".join(self.ask(index,blobs[i:i+oracle.MAX_CASES]) for i in range(0,len(blobs),oracle.MAX_CASES))
+            result = bytearray()
+            for i in range(0,len(blobs),oracle.MAX_CASES):
+                try:
+                    result.extend(self.ask(index,blobs[i:i+oracle.MAX_CASES]))
+                except sigill_protocol.GuestFault as fault:
+                    # strict_read counts inputs within the current request;
+                    # keep the sample number relative to the whole test.
+                    fault.sample += i
+                    raise
+            return bytes(result)
         payload=struct.pack("<QQQ",index,len(blobs),warm)+b"".join(blobs)
         strict_write(self.proc.stdin.fileno(),payload)
         kwargs={"stderr_fd":self.proc.stderr.fileno(),"diagnostics":GuestDiagnostic()} if self.proc.stderr else {}
@@ -345,59 +354,22 @@ def a7_optional_frames():
     records={}
     for line in (oracle.HERE/"a7-optional-frames.tsv").read_text().splitlines():
         if not line or line.startswith("#"): continue
-        key,kind,native,qemu,guest=line.split("\t")
+        key,kind,native,qemu=line.split("\t")
         # Host SME base availability can differ while both independent
         # machines reject the same optional operation. Bind each source's
         # complete frame, but do not claim identical host feature sets.
         arch=lambda data: re.sub(r" base=[01](?= \| observed-signo=)", " base=<host>",data)
         if (key in records or not re.fullmatch(r"[a-f0-9]{8}",key) or
-            kind not in ("dual","qemu-only") or not all((native,qemu,guest)) or
-            kind=="dual" and (arch(native)!=arch(qemu) or arch(native)==arch(guest))):
+            kind not in ("dual","qemu-only") or not all((native,qemu)) or
+            kind=="dual" and arch(native)!=arch(qemu)):
             raise ValueError(f"unqualified A7 optional receipt: {key}")
+        # The guest lacks an ARM Features line. Keep every other field,
+        # including each input's value and the exact fault metadata.
+        guest=native.replace("cpuinfo=0 ", "cpuinfo=-1 ")
         records[key]=(kind,native,qemu,guest)
     return records
 
 def table_records(item):
-    if item.get("table")=="a7-optional-frames.tsv":
-        modes=item.get("modes")
-        if sorted(modes or [])!=sorted(oracle.MODES): raise ValueError("unqualified A7 optional modes")
-        rs=[dict(key=k,case=0,mode=m,kind="a7-optional",expected_frame=n,actual_frame=g,reason=item["reason"])
-            for k,(kind,n,q,g) in a7_optional_frames().items() if kind=="dual" for m in modes]
-        if len(rs)!=len(modes)*item["count"]: raise ValueError("incomplete dual-reference frames")
-        return rs
-    # Fixed allowlisted paths: never load arbitrary paths from the manifest.
-    if item.get("table")=="a7-known-sme-frames.tsv":
-        modes=item.get("modes")
-        if not isinstance(modes,list) or sorted(modes)!=sorted(oracle.MODES) or not item.get("reason"):
-            raise ValueError("unqualified SME frame modes")
-        rows=[]
-        for line in (oracle.HERE/item["table"]).read_text().splitlines():
-            if line.startswith("#") or not line: continue
-            word,src,expected,actual=line.split("\t")
-            if not re.fullmatch(r"[a-f0-9]{8}",word) or (src,expected,actual)!=("qemu","1","-6"):
-                raise ValueError("malformed reproduced SME frame entry")
-            rows.extend(dict(key=word,case=0,mode=m,reference_source=src,
-                             expected_frame=sme_absence_frame(1),actual_frame=sme_absence_frame(-6),
-                             kind="sme-absence-frame",reason=item["reason"]) for m in modes)
-        if not rows or len(rows)!=len(modes)*item["count"]:
-            raise ValueError("incomplete reproduced SME table")
-        return rows
-    if item.get("table")=="a7-known-traps.tsv":
-        modes=item.get("modes")
-        if not isinstance(modes,list) or not modes or set(modes)-set(oracle.MODES) or len(modes)!=len(set(modes)) or not item.get("reason"):
-            raise ValueError("unqualified known signal-frame modes")
-        rows=[]
-        for line in (oracle.HERE/item["table"]).read_text().splitlines():
-            if line.startswith("#") or not line: continue
-            word,es,ec,actual_s,actual_c=line.split("\t")
-            if not re.fullmatch(r"[a-f0-9]{8}",word) or es not in ("4","5") or ec!="1" or actual_s not in ("4","5") or not re.fullmatch(r"-?\d+",actual_c):
-                raise ValueError("malformed known signal-frame observation")
-            e=fixed_frame(es,ec);a=fixed_frame(actual_s,actual_c)
-            if e==a: raise ValueError("known signal frames must differ")
-            rows.extend(dict(key=word,case=0,mode=m,expected_frame=e,actual_frame=a,reason=item["reason"]) for m in modes)
-        if not rows or len(rows)!=len(modes)*item["count"]:
-            raise ValueError("incomplete exact signal-frame observation table")
-        return rows
     if item.get("table")=="a7-known-mte-frames.tsv":
         modes=item.get("modes")
         if not isinstance(modes,list) or sorted(modes)!=sorted(oracle.MODES) or not item.get("reason"):
@@ -418,6 +390,7 @@ def table_records(item):
         if not rows or len(rows)!=len(modes)*item["count"]:
             raise ValueError("incomplete known MTE frame table")
         return rows
+    if item.get("table")=="known-state-values.tsv": return state_value_records(item)
     if "table" not in item: return expand_modes(item)
     if item["table"]!="a7-known-values.tsv" or not item.get("reason") or not item.get("modes"):
         raise ValueError("unrecognized known value table")
@@ -434,6 +407,32 @@ def table_records(item):
             diffs=[dict(field=field,expected=expected,actual=actual)],reason=item["reason"])))
     if not rows or len(rows)!=len(item["modes"])*item["count"]:
         raise ValueError("incomplete exact known observation table")
+    return rows
+
+def state_value_records(item,lines=None):
+    """Known wrong values that may change several fields: key, modes, case, input,
+    field=expected>actual joined by ";" in record order, and the CI run they come from."""
+    if set(item)!={"table","count","reason"} or not item["reason"]: raise ValueError("unqualified known state table")
+    if lines is None: lines=(oracle.HERE/item["table"]).read_text().splitlines()
+    rows=[]; count=0; order=list(oracle.LAYOUT.offset)
+    for line in lines:
+        if line.startswith("#") or not line: continue
+        key,modes,case,input_id,changes,run=line.split("\t")
+        diffs=[]
+        for change in changes.split(";"):
+            match=re.fullmatch(r"(\w+)=([0-9a-f]+)>([0-9a-f]+)",change)
+            if (not match or match[1] not in order or match[2]==match[3] or
+                    {len(match[2]),len(match[3])}!={2*oracle.LAYOUT.offset[match[1]][1]}):
+                raise ValueError("malformed known state difference: "+change)
+            diffs.append(dict(field=match[1],expected=match[2],actual=match[3]))
+        fields=[order.index(d["field"]) for d in diffs]
+        if (not re.fullmatch(r"[0-9a-f]{8}",key) or not re.fullmatch(r"[0-9]+",case)
+                or not re.fullmatch(r"[0-9]{8,}",run) or fields!=sorted(set(fields))):
+            raise ValueError("malformed known state row: "+line[:80])
+        rows.extend(expand_modes(dict(key=key,case=int(case),input=input_id,diffs=diffs,reason=item["reason"],
+                                      modes=list(oracle.MODES) if modes=="all" else modes.split(","))))
+        count+=1
+    if not count or count!=item["count"]: raise ValueError("incomplete known state table")
     return rows
 
 def load_known():
@@ -485,6 +484,95 @@ def mismatch(expected,actual,blobs,entry,mode,seed,known,stack=None,compact=Fals
             print(json.dumps({**observed,"encoding":entry["word"],"asm":entry["asm"],"seed":seed,
                               "input_bytes":blob.hex()}),file=sys.stderr)
     return observations,accepted
+
+
+def fp_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row,owner,frozen,source):
+    # Exact fixed registry comparison and distinct random error features.
+    # This is the production verdict used by the CI-only negative controls.
+    key=entry["key"]
+    paths=row["executed_paths"]
+    limit=len(blobs)-tail
+    if not 0<=tail<len(blobs) or source not in ("native+qemu","qemu"):
+        raise ProbeError("invalid FP value input count or missing independent source")
+    severity_report=severity.Report(owner,entry,mode,paths,seed,oracle.LAYOUT)
+    wrong,accepted=mismatch(expected,actual,blobs,entry,mode,seed,known,stack,
+                            compact=True,severity_report=severity_report)
+    row["source"]=source
+    row["severity"]=severity_report.as_dict()
+    extra=[w for w in wrong if w["case"]>=limit]
+    wrong=[w for w in wrong if w["case"]<limit]
+    verdict=frozen.observe(key,wrong,paths)
+    previous_cases=frozen.reviewed_cases(key)
+    if previous_cases:
+        row["fp_registry_reference"]={
+            "cases":observed_failures.runs(sorted(previous_cases)),
+            "source":source,"exact":verdict=="known-failure"}
+    boundaries=("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start")
+    for name in boundaries:
+        if name in entry:
+            row[name]=entry[name]
+    try:
+        ordered=[entry[name] for name in boundaries if name in entry]
+        if ordered!=sorted(ordered) or any(not 0<=b<=limit for b in ordered):
+            raise ValueError(f"{key}: invalid fixed-input stage boundaries")
+        if "added_fixed_start" in entry:
+            # Independently validate the #41 or #59 archive on its own
+            # fixed-input stage, even when later appends have more errors.
+            end=entry.get("narrow_fixed_start",entry.get("rounding_fixed_start",limit))
+            frozen.confirm_transition(key,wrong,entry["added_fixed_start"],end=end)
+        if key in frozen.narrow_transition:
+            if "narrow_fixed_start" not in entry:
+                raise ValueError(f"{key}: narrowing fixed-input boundary missing")
+            frozen.confirm_transition(key,wrong,entry["narrow_fixed_start"],frozen.narrow_transition,
+                                      end=entry.get("rounding_fixed_start",limit))
+        if key in frozen.rounding_transition:
+            if "rounding_fixed_start" not in entry:
+                raise ValueError(f"{key}: rounding fixed-input boundary missing")
+            frozen.confirm_transition(key,wrong,entry["rounding_fixed_start"],frozen.rounding_transition,end=limit)
+    except ValueError as exc:
+        row["status"]="failed"; row["error"]=str(exc); row["source"]=source
+        if previous_cases: row["fp_registry_reference"]["exact"]=False
+        print(f"{key}: {exc}",file=sys.stderr)
+        return accepted  # preserve other independent results
+    if verdict in ("failed","unexpected-pass"):
+        row["baseline_changes_start"]=entry.get("rounding_fixed_start",limit)
+        row["baseline_changes"]=frozen.changes(key,wrong,paths,row["baseline_changes_start"])
+    reviewed=frozen.reviewed_fields(key)
+    novel=[w for w in extra if not {d["field"] for d in w["diffs"]} <= reviewed]
+    if extra:
+        row["random_wrong_inputs"]=len(extra)
+        row["random_mismatches"]=[{**w,"input_bytes":blobs[w["case"]].hex(),
+            "tier":paths[w["case"]]} for w in extra]
+    new_default,_=severity_report.new_default_errors(limit)
+    if new_default: verdict="failed"
+    if novel: verdict="failed"
+    if wrong: row["wrong_value_inputs"]=len(wrong)
+    if verdict in ("failed","unexpected-pass"):
+        missing=sorted(frozen.reviewed_cases(key).keys()-{w["case"] for w in wrong})
+        if missing:
+            row["missing_reviewed_cases"]=missing
+            row["error"]="listed errors did not appear at cases: "+",".join(map(str,missing))
+            if verdict=="unexpected-pass": print(key+": "+row["error"],file=sys.stderr)
+    if verdict=="failed":
+        serious=next((d for d in severity_report.details if d["group"]=="default" and
+                      d["case"]<limit and frozen.first_new(key,[d],paths)),
+                     new_default[0] if new_default else None)
+        first=serious or frozen.first_new(key,wrong,paths) or (novel[0] if novel else None)
+        if first is None:
+            if row.get("missing_reviewed_cases"):
+                print(key+": "+row["error"],file=sys.stderr)
+            else:
+                row["error"]="fixed input fingerprint or measured execution receipt changed"
+            row["status"]="failed"
+            row["source"]=source
+            return accepted
+        row["first_unregistered_mismatch"]=first
+        if serious:
+            print("DEFAULT FPCR: genuine new numerical discrepancy",file=sys.stderr)
+        print("first unregistered mismatch: "+json.dumps({**first,"encoding":entry["word"],
+              "asm":entry["asm"],"seed":seed,"input_bytes":blobs[first["case"]].hex()}),file=sys.stderr)
+    row["status"]="known-failure" if verdict=="passed" and accepted else verdict
+    return accepted
 
 
 def memory_field_class(name):
@@ -607,6 +695,10 @@ def main():
         import traps
         caps=guest_caps.observe(a.mode,a.root,a.reference/meta["caps_elf"]) if a.mode in oracle.MODES else None
         return traps.run(a,meta,receipts,caps)
+    if meta["category"]=="sys-isolated":
+        import isolated_run
+        caps=guest_caps.observe(a.mode,a.root,a.reference/meta["caps_elf"]) if a.mode in oracle.MODES else None
+        return isolated_run.run(a,meta,receipts,caps)
     profile=a.mode in ("lite-translate-or-interpret","two-gear")
     known=load_known()
     known_sigill=sigill_protocol.read_known(oracle.HERE/"known-sigill.txt")
@@ -676,8 +768,16 @@ def main():
             stage="formal"
             journal(key,"started",word=word,mode=a.mode)
             try:
+                owner=oracle.OWNERS[meta["category"]]
+                if digitalis and hasattr(owner,"pending_mode") and (reason:=owner.pending_mode(entry,a.mode)):
+                    row["status"]="not-measured"
+                    row["pending_mode_reason"]=reason
+                    continue
                 blobs=oracle.entry_seeds(entry,meta,chunk)
                 row["case_count"]=len(blobs)
+                for boundary in ("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start"):
+                    if boundary in entry:
+                        row[boundary]=entry[boundary]
                 if worker is None:
                     t=time.monotonic()
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
@@ -775,9 +875,17 @@ def main():
                         details,_=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],{},chunk["stack"],compact=True)
                         row["scalar_differences"]=details
                         row["source"]=json.loads((a.reference/"answers"/(key+".json")).read_text())["source"]
+                        # The reference still gives the architectural answer. Let the exact
+                        # per-field comparison below judge the guest bytes.
+                        problem=None
                     if problem: raise ProbeError(problem)
                 if not digitalis and hasattr(owner,"check_reference"):
                     try:owner.check_reference(entry,blobs,raw,oracle.LAYOUT,chunk["symbols"])
+                    except ValueError as exc:raise ProbeError(str(exc)) from exc
+                if hasattr(owner,"condition_edges"):
+                    try:
+                        if (edges:=owner.condition_edges(entry,blobs,raw,oracle.LAYOUT)) is not None:
+                            row["branch_condition_edges"]=edges
                     except ValueError as exc:raise ProbeError(str(exc)) from exc
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
@@ -845,68 +953,16 @@ def main():
                             # Logs may be truncated: retain exact, normalized fixed-input
                             # identity plus register-by-register expected/actual bytes.
                             row["mismatches"]=row["new_mismatches"]
+                    elif frozen:
+                        owner=oracle.OWNERS[meta["category"]]
+                        tail=owner.tail_inputs(meta["seed"],meta["weekly"])
+                        accepted=fp_value_result(expected,raw,blobs,entry,a.mode,meta["seed"],known,
+                            chunk["stack"],tail,row,owner,frozen,source)
                     else:
-                        severity_report=severity.Report(oracle.OWNERS[meta["category"]],entry,a.mode,
-                            row["executed_paths"],meta["seed"],oracle.LAYOUT) if frozen else None
                         wrong,accepted=mismatch(expected,raw,blobs,entry,a.mode,meta["seed"],known,chunk["stack"],
-                                                compact=bool(observer),severity_report=severity_report)
-                        if severity_report is not None: row["severity"]=severity_report.as_dict()
+                                                compact=bool(observer))
                     seen.update(accepted)
-                    if frozen:
-                        # Fixed inputs are compared exactly with the reviewed list. Inputs from
-                        # another seed cannot be listed in advance: they are counted apart, and
-                        # are red only when this test gets registers wrong that it never did.
-                        paths=row["executed_paths"]
-                        limit=len(blobs)-oracle.OWNERS[meta["category"]].tail_inputs(meta["seed"],meta["weekly"])
-                        extra=[w for w in wrong if w["case"]>=limit]
-                        wrong=[w for w in wrong if w["case"]<limit]
-                        verdict=frozen.observe(key,wrong,paths)
-                        if "added_fixed_start" in entry:
-                            try:
-                                frozen.confirm_transition(key,wrong,entry["added_fixed_start"])
-                            except ValueError as exc:
-                                row["status"]="failed"; row["error"]=str(exc); row["source"]=source
-                                print(f"{key}: {exc}",file=sys.stderr)
-                                continue  # preserve the other independent encodings' results
-                        if verdict in ("failed","unexpected-pass"):
-                            row["baseline_changes"]=frozen.changes(key,wrong,paths,entry.get("added_fixed_start",limit))
-                        reviewed=frozen.reviewed_fields(key)
-                        novel=[w for w in extra if not {d["field"] for d in w["diffs"]} <= reviewed]
-                        if extra:
-                            row["random_wrong_inputs"]=len(extra)
-                            row["random_mismatches"]=[{**w,"input_bytes":blobs[w["case"]].hex(),
-                                "tier":paths[w["case"]]} for w in extra]
-                        new_default,uncovered=severity_report.new_default_errors(limit)
-                        if uncovered: row["random_default_uncovered"]=[d["case"] for d in uncovered]
-                        if new_default: verdict="failed"
-                        if novel: verdict="failed"
-                        if wrong: row["wrong_value_inputs"]=len(wrong)
-                        if verdict in ("failed","unexpected-pass"):
-                            missing=sorted(frozen.reviewed_cases(key).keys()-{w["case"] for w in wrong})
-                            if missing:
-                                row["missing_reviewed_cases"]=missing
-                                row["error"]="listed errors did not appear at cases: "+",".join(map(str,missing))
-                                if verdict=="unexpected-pass": print(key+": "+row["error"],file=sys.stderr)
-                        if verdict=="failed":
-                            serious=next((d for d in severity_report.details if d["group"]=="default" and
-                                          d["case"]<limit and frozen.first_new(key,[d],paths)),
-                                         new_default[0] if new_default else None)
-                            first=serious or frozen.first_new(key,wrong,paths) or (novel[0] if novel else None)
-                            if first is None:
-                                if row.get("missing_reviewed_cases"):
-                                    print(key+": "+row["error"],file=sys.stderr)
-                                else:
-                                    row["error"]="fixed input fingerprint or measured execution receipt changed"
-                                row["status"]="failed"
-                                row["source"]=source
-                                continue
-                            row["first_unregistered_mismatch"]=first
-                            if serious:
-                                print("DEFAULT FPCR: genuine new numerical discrepancy",file=sys.stderr)
-                            print("first unregistered mismatch: "+json.dumps({**first,"encoding":entry["word"],
-                                  "asm":entry["asm"],"seed":meta["seed"],"input_bytes":blobs[first["case"]].hex()}),file=sys.stderr)
-                        row["status"]="known-failure" if verdict=="passed" and accepted else verdict
-                    elif not memory and not system_values:
+                    if not frozen and not memory and not system_values:
                         row["status"]="failed" if wrong else "known-failure" if accepted else "passed"
                     elif memory and row.get("architectural_check_error") and row["status"]=="passed":
                         raise ProbeError("direct memory invariant failed despite equal reference bytes")

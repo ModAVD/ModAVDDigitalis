@@ -799,7 +799,7 @@ class Decoder {
     uint8_t rn;
     uint8_t opcode;   // sf:ftype:rmode:opcode combined
     bool sf;          // true = 64-bit int
-    uint8_t ftype;    // 00=S, 01=D, 10=H, 11=Q(128)
+    uint8_t ftype;    // 00=S, 01=D, 10=V.D[1] for FMOV, 11=H
     uint8_t rmode;
     uint8_t op;
   };
@@ -866,6 +866,10 @@ class Decoder {
     uint8_t size;      // 0=8bit, 1=16bit, 2=32bit, 3=64bit
     bool acquire;      // Acquire semantics
     bool release;      // Release semantics
+    // LDAPUR*/STLUR* use the LDAR/STLR paths with a signed byte offset.
+    int32_t offset = 0;
+    bool is_signed = false;
+    bool is_64bit_target = false;
   };
 
   enum class AdvSimdCopyOpcode : uint8_t {
@@ -1034,10 +1038,8 @@ class Decoder {
     //   size in {01 (.4h/.8h), 10 (.2s/.4s)}; size=00 / size=11 reserved.
     kSqrdmlahVec,  // SQRDMLAH (vector, three-same): three-same-extra
                    //   U=1, opcode4=0000, size ∈ {01,10}.
-                   // Vd[i] = sat_signed(Vd[i] + SQRDMULH(Vn[i], Vm[i])).
     kSqrdmlshVec,  // SQRDMLSH (vector, three-same): three-same-extra
                    //   U=1, opcode4=0001, size ∈ {01,10}.
-                   // Vd[i] = sat_signed(Vd[i] - SQRDMULH(Vn[i], Vm[i])).
   };
 
   struct AdvSimdThreeSameArgs {
@@ -1656,9 +1658,7 @@ class Decoder {
     //   multiply accumulate / subtract high (H/S only).
     //   size = 01 -> H, 10 -> S.  Lane widths B and D are unallocated for
     //   this opcode; the decoder rejects them as Undefined.
-    //   Stage 1: SQRDMULH(Vn, Vm) (rounding doubling multiply high, signed
-    //   saturated).  Stage 2: signed-saturating ADD (SQRDMLAH) or SUB
-    //   (SQRDMLSH) of stage-1 result into Vd.
+    //   Accumulate the full signed product before rounding and saturating.
     //   See ARM ARM C7.2.299 / .301 (SQRDMLAH / SQRDMLSH, scalar form).
     //   Encoding (scalar three-same-extra):
     //     SQRDMLAH <V>d, <V>n, <V>m  = 01 1 11110 size 0 Rm 1 0000 1 Rn Rd
@@ -1814,14 +1814,8 @@ class Decoder {
     kSqdmlslIdx,   // SQDMLSL/SQDMLSL2 (by element): U=0, opcode=0111, size in {01,10}.
                    // Vd_wide[i] = SignedSat(Vd_wide[i] - SignedSat(2 * sn * sm)).
     kSqrdmlahIdx,  // SQRDMLAH (by element, Armv8.1-RDM): U=1, opcode=1101,
-                   // size in {01,10}.  Non-widening: dst lane width = source
-                   // lane width.  Per-lane: addend = SignedSat(round(2*sn*sm)
-                   // >> esize_bits), then Vd[i] = SignedSat(Vd[i] + addend).
-                   // Reuses the SQRDMULH math for the addend computation.
-    kSqrdmlshIdx,  // SQRDMLSH (by element, Armv8.1-RDM): U=1, opcode=1111,
-                   // size in {01,10}.  Same as kSqrdmlahIdx but subtracts the
-                   // saturated rounded-doubled product: Vd[i] = SignedSat(
-                   // Vd[i] - SignedSat(round(2*sn*sm) >> esize_bits)).
+                   // size in {01,10}. Round and saturate after accumulation.
+    kSqrdmlshIdx,  // U=1, opcode=1111. Subtract the product before rounding.
   };
 
   struct AdvSimdVecXIdxArgs {
@@ -1853,10 +1847,7 @@ class Decoder {
     kFmls,   // FMLS  (scalar by element): U=0, opcode=0101.  Fused negated multiply-add.
     // Armv8.1-RDM scalar by-element saturating rounding
     //   doubling multiply accumulate / subtract high (H/S only).
-    //   Stage 1: SQRDMULH(Vn, broadcast(Vm[index])).  Stage 2: signed-
-    //   saturating ADD (SQRDMLAH) or SUB (SQRDMLSH) of stage-1 result
-    //   into Vd.  Sibling of the vector by-element forms
-    //   kSqrdmlahIdx / kSqrdmlshIdx; same math, scalar lane width.
+    //   As above, with the selected lane of Vm.
     //   See ARM ARM C7.2.300 / .302 (SQRDMLAH / SQRDMLSH, scalar by-element).
     //   Encoding (scalar x indexed element):
     //     SQRDMLAH <V>d, <V>n, <Vm>.<T>[i] = 01 1 11111 size L M Rm 1101 H 0 Rn Rd
@@ -2339,6 +2330,11 @@ class Decoder {
     uint16_t imm16 = GetBits<5, 16>();
     uint8_t ll = GetBits<0, 2>();
 
+    // Reserved encodings must not alias SVC or BRK.
+    if (GetBits<2, 3>() != 0) {
+      Undefined();
+      return;
+    }
     // SVC: opc=000, ll=01
     if (opc == 0b000 && ll == 0b01) {
       const SvcArgs args = {
@@ -2347,16 +2343,12 @@ class Decoder {
       insn_consumer_->Svc(args);
       return;
     }
-    // BRK (opc=001, ll=00) and HLT (opc=010, ll=00) are
-    // breakpoint-class instructions; both deliver a synchronous SIGTRAP to the
-    // guest (so debuggers and sanitizers — HWASan, UBSan trap-on-error — see a
-    // breakpoint at the guest PC rather than an illegal-instruction abort).
     if (opc == 0b001 && ll == 0b00) {  // BRK
       insn_consumer_->Brk(imm16);
       return;
     }
-    if (opc == 0b010 && ll == 0b00) {  // HLT — same SIGTRAP path as BRK
-      insn_consumer_->Brk(imm16);
+    if (opc == 0b010 && ll == 0b00) {  // HLT
+      insn_consumer_->Hlt(imm16);
       return;
     }
     // HVC (opc=000, ll=10), SMC (opc=000, ll=11) and DCPS1-3 (opc=101) are
@@ -2421,7 +2413,6 @@ class Decoder {
         //   DMB   = CRn=0011, CRm=opt,  op2=101
         //   ISB   = CRn=0011, CRm=imm,  op2=110
         //   SB    = CRn=0011, CRm=0000, op2=111  (Armv8.5-SB)
-        //   TSB CSYNC = CRn=0011, CRm=0010, op2=010 (Armv8.4-TRBE)
         //
         // x86_64 TSO provides StoreStore, LoadLoad and LoadStore ordering for
         // free, but NOT StoreLoad. A full DMB/DSB (CRm option type 0b11=full or
@@ -2440,7 +2431,6 @@ class Decoder {
         //
         // IC IVAU drops stale translations, but another thread may still be
         // running one. ISB must fetch the next instruction again on that thread.
-        // CLREX (we model LL/SC as cmpxchg), SB and TSB remain NOPs.
         const bool is_dmb = (op2 == 0b101);
         const bool is_dsb = (op2 == 0b100);
         const uint8_t barrier_type = crm & 0b11;  // 11=full, 00=reserved(full), 10=ST, 01=LD
@@ -2449,6 +2439,9 @@ class Decoder {
           insn_consumer_->DataMemoryBarrier(cpus_only);
         } else if ((is_dmb || is_dsb) && barrier_type == 0b10) {
           insn_consumer_->StoreStoreBarrier();
+        } else if (op1 == 0b011 && op2 == 0b010 && rt == 31) {
+          // CLREX clears the local monitor for every immediate (CRm).
+          insn_consumer_->Clrex();
         } else if (op1 == 0b011 && op2 == 0b110 && rt == 31) {
           insn_consumer_->Isb();
         } else {
@@ -2737,11 +2730,13 @@ class Decoder {
         return;
       }
       if (op_24) {
-        // MTE load/store memory tags (LDG/STG/ST2G/STZG/STZ2G):
-        //   bits[31:24]=11011001, bit[21]=1.
-        // op_29=0 distinguishes from ordinary LDR/STR (unsigned imm), which
-        // has op_29=1. size==11 is required by the MTE encoding; other
-        // bits[31:30] with op_29=0 here are unallocated per ARM ARM.
+        // FEAT_LRCPC2: size 011001 opc 0 imm9 00 Rn Rt. The offset counts
+        // bytes, unlike the scaled imm12 in LDR/STR (bit[29]=1).
+        if (op_29 == 0 && !GetBits<21, 1>() && op4 == 0) {
+          DecodeLoadStoreRcpc();
+          return;
+        }
+        // MTE load/store memory tags: bits[31:24]=11011001, bit[21]=1.
         if (op_29 == 0 && GetBits<30, 2>() == 0b11 && GetBits<21, 1>()) {
           DecodeLoadStoreMemTag();
           return;
@@ -2928,6 +2923,32 @@ class Decoder {
   // no prefetch form, so DecodeLoadStoreImmPostPreIndex does not check this.)
   static bool IsPrfmEncoding(uint8_t size, uint8_t opc) {
     return size == 0b11 && opc == 0b10;
+  }
+
+  void DecodeLoadStoreRcpc() {
+    uint8_t size = GetBits<30, 2>();
+    uint8_t opc = GetBits<22, 2>();
+    // Signed loads must widen the source. There is no prefetch form.
+    if ((opc == 0b10 && size == 0b11) || (opc == 0b11 && size >= 0b10)) {
+      Undefined();
+      return;
+    }
+    LoadStoreOpcFlags flags = DecodeLoadStoreOpcFlags(opc);
+    // As for LDAPR, LDAR provides at least the required acquire ordering.
+    const LoadStoreExclusiveArgs args = {
+        .op = flags.is_store ? AtomicOp::kStlr : AtomicOp::kLdar,
+        .rt = GetBits<0, 5>(),
+        .rt2 = 31,
+        .rn = GetBits<5, 5>(),
+        .rs = 31,
+        .size = size,
+        .acquire = !flags.is_store,
+        .release = flags.is_store,
+        .offset = SignExtend<9>(GetBits<12, 9>()),
+        .is_signed = flags.is_signed,
+        .is_64bit_target = flags.is_64bit_target,
+    };
+    insn_consumer_->LoadStoreExclusive(args);
   }
 
   void DecodeLoadStoreUnsignedImm() {
@@ -4187,6 +4208,14 @@ class Decoder {
     uint8_t opcode = GetBits<16, 3>();
     uint8_t rn = GetBits<5, 5>();
     uint8_t rd = GetBits<0, 5>();
+
+    // Scalar FMOV fixes bits 30:29 to zero. Type 10 is reserved here;
+    // the V.D[1] forms use rmode=01.
+    if (rmode == 0b00 && (opcode == 0b110 || opcode == 0b111) &&
+        (GetBits<29, 2>() != 0 || ftype == 0b10)) {
+      Undefined();
+      return;
+    }
 
     const FpIntConvArgs args = {
         .rd = rd,

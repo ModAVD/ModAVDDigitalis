@@ -18,13 +18,73 @@
 
 #include <setjmp.h>
 #include <signal.h>
+#include <sys/syscall.h>
 #include <sys/ucontext.h>
+#include <unistd.h>
 
+#include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 
 #include "berberis/ndk_program_tests/scoped_sigaction.h"
 
 namespace {
+
+volatile sig_atomic_t g_sent;
+volatile sig_atomic_t g_signo;
+volatile sig_atomic_t g_code;
+volatile sig_atomic_t g_address_matches_pc;
+volatile sig_atomic_t g_sender;
+
+void CaptureInstructionSignal(int sig, siginfo_t* info, void* raw) {
+  g_signo = info->si_signo == sig ? sig : 0;
+  g_code = info->si_code;
+  if (g_sent) {
+    g_sender = info->si_pid;
+    return;
+  }
+  auto& pc = static_cast<ucontext_t*>(raw)->uc_mcontext.pc;
+  g_address_matches_pc = reinterpret_cast<uintptr_t>(info->si_addr) == pc;
+  pc += 4;
+}
+
+TEST(Signal, Arm64InstructionTrapsAndTgkill) {
+  struct sigaction sa{};
+  sa.sa_flags = SA_SIGINFO;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_sigaction = CaptureInstructionSignal;
+  ScopedSigaction ill(SIGILL, &sa);
+  ScopedSigaction trap(SIGTRAP, &sa);
+
+  g_sent = 0;
+  asm volatile(".inst 0x00000001");  // udf #1
+  EXPECT_EQ(g_signo, SIGILL);
+  EXPECT_EQ(g_code, ILL_ILLOPC);
+  EXPECT_EQ(g_address_matches_pc, 1);
+  g_signo = 0;
+  asm volatile("hlt #0");
+  EXPECT_EQ(g_signo, SIGILL);
+  EXPECT_EQ(g_code, ILL_ILLOPC);
+  EXPECT_EQ(g_address_matches_pc, 1);
+  g_signo = 0;
+  asm volatile(".inst 0xd4200004");  // reserved, not BRK
+  EXPECT_EQ(g_signo, SIGILL);
+  EXPECT_EQ(g_code, ILL_ILLOPC);
+  EXPECT_EQ(g_address_matches_pc, 1);
+  asm volatile("brk #1");
+  EXPECT_EQ(g_signo, SIGTRAP);
+  EXPECT_EQ(g_code, TRAP_BRKPT);
+  EXPECT_EQ(g_address_matches_pc, 1);
+
+  g_sent = 1;
+  for (int sig : {SIGILL, SIGTRAP}) {
+    g_signo = 0;
+    ASSERT_EQ(syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), sig), 0);
+    EXPECT_EQ(g_signo, sig);
+    EXPECT_EQ(g_code, SI_TKILL);
+    EXPECT_EQ(g_sender, getpid());
+  }
+}
 
 sigjmp_buf g_recover_arm64;
 

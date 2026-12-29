@@ -57,7 +57,7 @@
 
 namespace berberis {
 
-void ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_stat);
+int ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_stat);
 
 inline long RunGuestSyscall___NR_close(long arg_1) {
   // TODO(b/346604197): Enable on arm64 once guest_os_primitives is ported.
@@ -215,7 +215,7 @@ inline long RunGuestSyscall___NR_fstat(long arg_1, long arg_2) {
     result = syscall(__NR_fstat, arg_1, &host_stat);
   }
   if (result != -1) {
-    ConvertHostStatToGuestArch(host_stat, std::bit_cast<GuestAddr>(arg_2));
+    return ConvertHostStatToGuestArch(host_stat, std::bit_cast<GuestAddr>(arg_2));
   }
   return result;
 #endif

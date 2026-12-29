@@ -487,7 +487,7 @@
       case Decoder::AtomicOp::kLdar: {
         // Load-acquire: x86 TSO provides acquire semantics for all loads.
         PendingStlrFence();
-        Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
+        Register res = Load(lss, args.is_signed, args.is_64bit_target, base, 0);
         if (!success()) return;
         if (args.rt < 31) {
           SetRegNoRename(args.rt, res);

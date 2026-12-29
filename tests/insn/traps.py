@@ -49,11 +49,9 @@ def build(args,entries,meta):
         asm+=[".balign 16",f".global site_{i}",f"site_{i}:",f".inst 0x{word}"]
         lsfe=meta["trap_forms"][word].startswith("lsfe-")
         if lsfe: memory[word]=((int(word,16)>>5)&31,-1,"lsfe")
-        zva=meta["trap_forms"][word]=="cache-zva"
-        if zva: memory[word]=(0,-1,"cache-zva")
         svcr=meta["trap_forms"][word].startswith("svcr-")
         if svcr: asm.append("mrs x15,svcr")  # read actual SM/ZA immediately after the target
-        if cssc or sme or mte or lsfe or zva or svcr: asm.append("brk #0")  # success witness one instruction later
+        if cssc or sme or mte or lsfe or svcr: asm.append("brk #0")  # success witness one instruction later
         asm += [
               # Falling through a supposed trap is itself a failure. Never RET
               # through the deliberately seeded X30 or dispatch another opcode.
@@ -109,7 +107,6 @@ def build(args,entries,meta):
         n=int(word,16); f=meta["trap_forms"][word]
         code=(((n>>10)&63) | (((n>>31)&1)<<8)) if f.startswith("cssc-") else (
             0x400+sme_bits[f.removeprefix("sme-ref-")] if f.startswith("sme-ref-") else 0)
-        if f=="cache-zva": code=0x500
         if f.startswith("svcr-"): code=0x600+((n>>9)&3)+4*((n>>8)&1)
         if f.startswith("lsfe-"): code = 0x80000000 | ((n>>30)<<15) | (((n>>12)&7)<<12) | (((n>>16)&31)<<5) | (n&31)
         if f.startswith("mte-"): code=0x300+("mte-subp","mte-subps","mte-irg","mte-gmi").index(f)
@@ -213,26 +210,6 @@ def svcr_result(row,line,mode,folder,key,native,digitalis):
         if runs and rr["values"]!=fields[2:-1]:raise ValueError("guest SVCR transition differs from independent result")
     row.update(status="passed" if runs else "undefined-confirmed" if digitalis else "native-unsupported",
                source=source,reference_supported=digitalis and not runs,case_count=4,values=fields[2:-1])
-
-def zva_result(row,line,mode,folder,key,native,digitalis):
-    # DCZID_EL0 is model-dependent. Both the line size and the DZP contract
-    # are checked in-process; don't demand the host and guest use equal sizes.
-    m=re.fullmatch(r"dcz-bs=(\d+) dzp=([01]) runs=([01]) signo=(\d+) code=(-?\d+) pc=1 addr=1 preserved=1 exact-bytes=(\d+)",line)
-    if not m: raise ValueError("invalid DC ZVA frame, changed canary or stale bytes: "+line)
-    bs,prohibited,runs,signo,code,size=map(int,m.groups())
-    if not 0<=bs<=15 or runs==prohibited or code!=1 or signo!=(signal.SIGTRAP if runs else signal.SIGILL) or size!=(4<<bs if runs else 0):
-        raise ValueError("DC ZVA disagrees with this process's DCZID or signal ABI: "+line)
-    p=folder/(key+".json")
-    if mode=="qemu":
-        if native.get(key,{}).get("status") not in ("passed","native-unsupported"):
-            raise ValueError("missing native DC ZVA relative invariant")
-        p.write_text(json.dumps({"contract":"complete-private-block-and-both-sentinels","reference_runs":bool(runs or native[key]["status"]=="passed")}))
-    if digitalis:
-        r=json.loads(p.read_text())
-        if r.get("contract")!="complete-private-block-and-both-sentinels": raise ValueError("missing verified DC ZVA contract")
-        row["reference_supported"]=r["reference_runs"] and not runs
-    row.update(status="passed" if runs else "undefined-confirmed" if digitalis else "native-unsupported",
-               source="native" if mode=="native" else "native+qemu/model-relative",dcz_bytes=4<<bs,dcz_prohibited=prohibited)
 
 def lsfe_result(row,line,mode,folder,key,native,digitalis):
     import struct
@@ -343,12 +320,6 @@ def run(args,meta,receipts,caps=None):
     native=json.loads(native_file.read_text())["rows"] if mode=="qemu" else {}
     optional_frames=check.a7_optional_frames()
     known=check.load_known() if digitalis else {}
-    # A QEMU-only positive reference proves missing guest support, not a
-    # two-reference implementation defect. Keep its exact frame as independent
-    # reproducibility evidence, outside the two-reference discrepancy list.
-    provisional={(r["key"],r["mode"]):r for r in check.table_records({
-        "table":"a7-known-sme-frames.tsv","count":1164,"modes":list(oracle.MODES),
-        "reason":"QEMU-only support; conditional guest signal ABI still pending"})} if digitalis else {}
     import sigill_protocol
     reviewed=sigill_protocol.read_known(HERE/"known-sigill.txt") if digitalis else {}
     rows={}; started=time.monotonic()
@@ -397,7 +368,7 @@ def run(args,meta,receipts,caps=None):
                             # CSSC/MTE value tables are written only after a real
                             # positive QEMU result; SME/LSFE explicitly say whether
                             # an independent target executed or both also faulted.
-                            ran=r.get("executes",r.get("reference_runs",bool(r.get("values"))))
+                            ran=r.get("executes",bool(r.get("values")))
                             if ran:
                                 row["observed_positive_reference"]=r.get("source","independent")
                                 if sigill_protocol.verdict(reviewed,k,mode,row["observed_positive_reference"])=="failed":
@@ -433,21 +404,16 @@ def run(args,meta,receipts,caps=None):
                         if json.loads(proof.read_text())!=[arm_frame,qemu_frame]:
                             raise ValueError("both original independently measured frames are required")
                         if old_frame!=guest_frame:
-                            raise ValueError("guest optional frame changed (including unexpected recovery)")
+                            raise ValueError("guest optional frame differs from the native SIGILL frame")
                         if kind=="dual":
-                            if known.get((k,mode,0),{}).get("kind")!="a7-optional":
-                                raise ValueError("missing dual-reference known discrepancy")
-                            row.update(status="known-failure",expected_frame=arm_frame,source="native+qemu-undefined")
+                            row.update(status="undefined-confirmed",source="native+qemu-undefined",reference_supported=False)
                         else:
                             if row.get("observed_positive_reference")!="qemu" or row.get("guest_fault_pc")!=entry["pc"]:
                                 raise ValueError("missing positive QEMU and exact guest SIGILL site")
-                            row.update(status="undefined-confirmed",frame_review_pending=True,source="qemu",reference_supported=True)
+                            row.update(status="undefined-confirmed",source="qemu",reference_supported=True)
                         continue
                 if entry["form"].startswith("svcr-"):
                     svcr_result(row,line,mode,answer_dir,k,native,digitalis)
-                    continue
-                if entry["form"]=="cache-zva":
-                    zva_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue
                 if entry["form"].startswith("lsfe-"):
                     lsfe_result(row,line,mode,answer_dir,k,native,digitalis)
@@ -460,19 +426,11 @@ def run(args,meta,receipts,caps=None):
                         mte_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue
                 if entry["form"].startswith("sme-ref-"):
-                    record=provisional.get((k,mode))
-                    if digitalis and record:
-                        # Independent proof of reference execution and an actual
-                        # guest signal at this precise instruction remain mandatory.
-                        if (row.get("observed_positive_reference")!=record["reference_source"]
-                                or row.get("guest_fault_pc")!=entry["pc"]):
-                            raise ValueError("SME frame lost its positive reference or exact guest fault site")
-                        verdict=check.judge_frame(row["frame"],record["expected_frame"],record)
-                        if verdict!="known-failure":
-                            raise ValueError(f"{verdict}: the recorded SME absence frame changed")
-                        row.update(status="undefined-confirmed",expected_frame=record["expected_frame"],
-                                   frame_review_pending=True,source=record["reference_source"],reference_supported=True)
-                        continue
+                    if digitalis:
+                        if (row.get("observed_positive_reference")!="qemu" or
+                                row.get("guest_fault_pc")!=entry["pc"] or
+                                row["frame"]!=check.sme_absence_frame(1)):
+                            raise ValueError("missing positive QEMU or incorrect SME SIGILL frame")
                     sme_result(row,line,mode,answer_dir,k,native,digitalis)
                     continue
                 if entry["form"].startswith("cssc-"):

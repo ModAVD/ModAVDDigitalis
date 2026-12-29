@@ -175,6 +175,7 @@ class Recorder {
   void TestAndBranch(const Decoder::TestAndBranchArgs&) { h = "TestAndBranch"; }
   void Svc(const Decoder::SvcArgs&) { h = "Svc"; }
   void Brk(uint16_t) { h = "Brk"; }
+  void Hlt(uint16_t) { h = "Hlt"; }
   void Mrs(const Decoder::MrsArgs&) { h = "Mrs"; }
   void Msr(const Decoder::MsrArgs&) { h = "Msr"; }
   void LogicalShiftedReg(const Decoder::LogicalShiftedRegArgs&) { h = "LogicalShiftedReg"; }
@@ -189,6 +190,7 @@ class Recorder {
   void Nop() { h = "Nop"; }
   void DataMemoryBarrier(bool) { h = "DataMemoryBarrier"; }
   void StoreStoreBarrier() { h = "StoreStoreBarrier"; }
+  void Clrex() { h = "Clrex"; }
   void Isb() { h = "Isb"; }
   void IcIvau(uint8_t) { h = "IcIvau"; }
   void MteDataProc(const Decoder::MteDataProcArgs&) { h = "MteDataProc"; }

@@ -1,5 +1,81 @@
 # Known scalar FP discrepancies
 
+### ARM64 SIMD fixes ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+The three execution modes were checked locally against the fixed native ARM
+and QEMU references from [run 52443114484](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484).
+The following removals are relative to `aff3466`. Every removed row now
+matches both references on every fixed input. All retained rows keep their
+original input fingerprints, execution tiers, case numbers and register differences.
+
+| Instruction | Variant/mode rows removed | Wrong observations resolved |
+|---|---:|---:|
+| FMOV between H and W/X | 8 | 1,218 |
+| SQRDMLAH | 79 | 1,609 |
+| SQRDMLSH | 116 | 1,711 |
+| FRSQRTS | 177 | 72,448 |
+| FRECPE | 465 | 22,749 |
+| FRSQRTE | 222 | 10,314 |
+| Total | 1,067 | 110,049 |
+
+Four interpreter-only FMOV encodings (`1ee60020`, `1ee70020`, `9ee60020`,
+`9ee70020`) also stopped raising SIGILL. Their value checks now pass.
+They are removed separately from [known-sigill.txt](../known-sigill.txt)
+and excluded from the counts above. Earlier transition tables describe
+the measurements at their respective revisions.
+
+### Follow-up sampling and receipt format
+
+The FCVT narrowing tests for binary64 to binary32, binary64 to binary16,
+and binary32 to binary16 append both signs of values just above unit
+magnitude (not exactly representable in the narrower type) under all four
+FPCR rounding modes, after the historical fixed inputs and before the
+seed-dependent tail. The fixed registry still requires every case's
+exact normalized input fingerprint, tier, expected bytes, and observed
+bytes, not just its error feature.
+
+CI's `insn-coverage` artifact includes `severity-default-fz.jsonl` with
+the actual source operand bits and FPCR for each genuine value error at
+default and FZ-only settings. The Markdown preview places the default
+index ahead of the FZ index; the full artifact is never truncated.
+The `results/fp-known-reference-sources.tsv` ranges identify every
+registered case by variant and mode, its independent reference source,
+and whether the full fixed registry matched in that run. Native+QEMU and
+QEMU-only references are distinguished, and an unavailable or different
+reference is not a value pass.
+
+### Narrowing comparison (#61)
+
+[Run 52381770028](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52381770028)
+at `1b8627b2` measured 55 narrowing variants with eight new fixed
+inputs each in all three modes (1,320 comparisons). Native ARM and
+QEMU agreed for every added case. The three conversion candidate
+registries preserve all 167,391 previously recorded wrong inputs,
+including their tier and expected/actual bytes. All 2,518 unchanged
+variant/mode rows keep their exact input fingerprints.
+
+| Mode | New comparisons | New wrong numerical values | NaN representation only | Flags only |
+|---|---:|---:|---:|---:|
+| Interpreter | 440 | 40 | 0 | 120 |
+| Lite or interpreter | 440 | 40 | 0 | 0 |
+| Two-gear | 440 | 40 | 0 | 0 |
+
+All 240 new wrong observations are on the newly appended inputs in
+[60 variant/mode rows](transition-fp-narrowing.tsv). For 19 S-to-H
+variants and one D-to-H variant, positive round-toward-positive and
+negative round-toward-negative inputs return a result one half-precision
+ULP toward zero from the reference: expected `0x3c01` or `0xbc01`,
+actual `0x3c00` or `0xbc00`. In the interpreter those 40 numerical
+differences also miss the inexact flag (IXC), and the other 120 wrong
+observations miss IXC alone. All 840 new D-to-S comparisons match.
+
+The transition table records each added case set and the old and new
+fingerprints independently from the #41 historical sweep. The CI
+comparison reconstructs the old fingerprint from the current real
+case IDs and input bytes, while the registry still checks the complete
+new tier/byte fingerprint. No change to a previously recorded value
+is granted by the transition. These observations are not new passes.
+
 ### Scalar FADDP in two-gear mode (#30)
 
 [The reference run](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52272830968) and [the first run with the scalar FADDP fix](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52289793169) used the same 697 fixed inputs for each of 72 scalar FADDP encodings. All 50,184 inputs ran in the heavy tier. The probe files and input manifest were identical. Native ARM and QEMU agreed on every reference result in both runs.
@@ -46,3 +122,38 @@ For an exact fixture, look up its key in `rows` in `<category>--<mode>.json`. Ea
 ## AdvSIMD vector registries
 
 The 36 "vector-NN--MODE.json" files record the dual-reference fixed-seed matrix in the same schema; see [Advanced SIMD oracle](../vector.md#first-complete-fixed-seed-matrix-2026-12-28) for precise receipt counts and pending cases, and [the update after #30](../vector.md#vector-faddp-2s-after-30). Only the indexed "rows" register particular errors. The source artifact's compression dictionaries may contain unreferenced entries after the one-reference-only rows are removed; these confer no accepted error. Newly observed errors must remain exact and separately reviewed.
+
+### Vector default-FPCR fixed-input extension
+
+The exact vector candidate registries from [run 52369048206](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52369048206), head 607dc341 and baseline e01b60ea after the FADDP fix, contain all 20,702 previously registered vector variant/mode rows. Native ARM and QEMU each passed all twelve reference shards and every value row has matching independent references. Independent table comparison reproduced every prior error's old case index, execution tier, differing field and expected/actual bytes. All 8,395 changed rows append only newly measured wrong fixed default-FPCR cases (922,605 additional wrong bitwise observations); 12,307 prior rows and their fingerprints are unchanged. No prior difference vanished, no old input gained a new error, and there are no new variant/mode keys. The complete [transition audit](transition-vector-default.tsv) names every newly failing case range with its old/new fingerprint; a subsequent CI run recomputes the original digest from the historical inputs. The prior 690 precise guest SIGILL outcomes remain separate from value comparisons.
+
+Together these registries record 2,440,503 wrong observations out of 17,278,440 comparable inputs: 1,517,898 prior wrong values plus 922,605 newly measured wrong default-FPCR results. They are **not passes**. 77,693 of the added discrepancies are genuine numerical differences in the severity classification. See [the detailed vector matrix](../vector.md#default-fpcr-extension-measured-vector-matrix) for the per-mode counts and real timing. The original run deliberately failed on the newly unregistered cases; registration retains them exactly, without weakening any comparison or accepting a missing reference.
+
+### Rounding-boundary follow-up
+
+The fixed inputs are ordered as the historical #41/#59 prefix, then #61's scalar narrowing additions (`narrow_fixed_start`), then the new finite rounding boundaries (`rounding_fixed_start`), with the seed-dependent tail last. `transition-41.tsv` / `transition-vector-default.tsv`, `transition-fp-narrowing.tsv`, and the separately loaded `transition-fp-rounding.tsv` are never merged into one audit. A stage is checked on its own input prefix (excluding later appends), and the combined value/tier registry still requires exact agreement. The rounding transition table gains rows only after independently measured ARM/QEMU values agree and the translated result differs; no values are registered in advance.
+
+#### Measured finite rounding-boundary extension
+
+[Run 52419997672](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52419997672), head `93c278aeb7a0c0576b1732c497ceea4f72119d30`, baseline `25110a12`: all 17 native ARM and 17 QEMU FP/vector reference jobs passed. The 45 affected guest shards deliberately failed on the newly unregistered inputs (the remaining six FP/vector shards passed). Comparing the 51 exact candidate tables independently against the prior registries retained all 29,895 prior rows: 25,886 unchanged and 4,009 append-only, with no new variant/mode key and no change/disappearance of an old case, actual tier, differing field, expected byte or observed byte. The 45 candidates are retained verbatim; [transition-fp-rounding.tsv](transition-fp-rounding.tsv) records the exact added ranges and original/new input fingerprints for the next CI to verify. All additions use matching independent ARM/QEMU values. No historical transition table is modified.
+
+| Mode | Rows with additions | New wrong fixed inputs | Genuine value differences | NaN only | NaN + flags | Flags only |
+|---|---:|---:|---:|---:|---:|---:|
+| Interpreter | 1,547 | 23,782 | 120 | 0 | 0 | 23,662 |
+| Lite or interpreter | 1,231 | 19,051 | 4 | 0 | 0 | 19,047 |
+| Two-gear | 1,231 | 18,955 | 4 | 0 | 0 | 18,951 |
+| Total | 4,009 | 61,788 | 128 | 0 | 0 | 61,660 |
+
+The 33,592 additional vector errors are flags only. The 128 real numerical differences are ordinary scalar FCVT narrowing, summarized below; each class includes both signs, with a positive measured example. All FPCRs are zero. Above/below refers to magnitude by one representable source ULP; the displayed expected and actual output are the low FP16 destination bits, while the exact manifests retain the entire register bytes.
+
+| Narrowing and rounding input | Interpreter / lite / two-gear | Encoding | Input bits | Expected → actual |
+|---|---:|---|---|---|
+| S→H, even lower significand, above tie | 38 / 0 / 0 | `1e23c000` | `3f801001` | `3c01` → `3c00` |
+| S→H, odd lower significand, exact tie | 38 / 0 / 0 | `1e23c000` | `3f803000` | `3c02` → `3c01` |
+| S→H, odd lower significand, above tie | 38 / 0 / 0 | `1e23c000` | `3f803001` | `3c02` → `3c01` |
+| D→H, even lower significand, above tie | 2 / 2 / 2 | `1e63c020` | `3ff0020000000001` | `3c01` → `3c00` |
+| D→H, odd lower significand, exact tie | 2 / 0 / 0 | `1e63c020` | `3ff0060000000000` | `3c02` → `3c01` |
+| D→H, odd lower significand, above tie | 2 / 0 / 0 | `1e63c020` | `3ff0060000000001` | `3c02` → `3c01` |
+| D→H, odd lower significand, below tie | 0 / 2 / 2 | `1e63c020` | `3ff005ffffffffff` | `3c01` → `3c02` |
+
+The added FRINTA/FRINTN (158/68 variants per mode), FCVTAS/AU (158/115), FCVTNS/NU (163/74) probes constitute 39,744 dual-reference comparisons across all three modes. Every variant received eighteen new finite inputs (both signs of 0.5, 1.5, 2.5 and their immediate source neighbors). None was missing and no numerical error was observed on those new inputs; these measurements do not show away-vs-even tie confusion. This is not a claim that all flags agree. The measured run uses fixed seed 54017; weekly-tail FPCR balancing is covered by the quick protocol, not a claim of a completed weekly matrix.

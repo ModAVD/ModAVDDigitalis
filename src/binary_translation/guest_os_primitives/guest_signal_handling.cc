@@ -48,6 +48,7 @@
 #include "berberis/guest_state/guest_state.h"
 // endregion
 #include "berberis/runtime_primitives/crash_reporter.h"
+#include "berberis/runtime_primitives/interpret_helpers.h"
 #include "berberis/runtime_primitives/recovery_code.h"
 
 #include "guest_signal_action.h"
@@ -177,7 +178,10 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
   // and for this signal now. While running the handlers, enable nested signals
   // to be pending.
   bool prev_pending_signals_enabled = thread->TestAndEnablePendingSignals();
-  thread->EnqueueSignalFromHost(*info, ucontext);
+  // A deferred handler runs after the kernel has restored the mask. Only
+  // immediate delivery and fatal signal reporting need the host context.
+  const bool save_context = !prev_pending_signals_enabled || IsPotentiallyFatalSignal(sig);
+  thread->EnqueueSignalFromHost(*info, save_context ? ucontext : nullptr);
   if (!prev_pending_signals_enabled) {
     CHECK_EQ(GetResidence(*thread->state()), kOutsideGeneratedCode);
     // region digitalis
@@ -419,6 +423,46 @@ GuestSignalActionsTable* g_default_signal_actions;
 
 const GuestAddr kFatalGuestHandlerStub = ToGuestAddr(&kFatalGuestHandlerStub);
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// Only deliver a decoded instruction trap to a guest handler. Keep default
+// dispositions and the crash reporter on the existing host signal path.
+void DeliverInstructionTrap(GuestThread* thread, int signo) {
+  const GuestAddr pc = GetInsnAddr(GetCPUState(*thread->state()));
+  Guest_sigaction action{};
+  {
+    ScopedSignalBlocker blocked;
+    std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
+    auto& entry = thread->GetSignalActionsTable()->at(signo - 1);
+    const auto* sa = entry.TryGetGuestAction();
+    if (sa && sa->guest_sa_sigaction != kFatalGuestHandlerStub &&
+        !sigismember(blocked.old_mask(), signo)) {
+      action = *sa;
+      // The kernel normally resets a one-shot handler on signal entry.
+      if (action.sa_flags & SA_RESETHAND) {
+        Guest_sigaction reset{};
+        int error;
+        if (!entry.Change(signo, &reset, HandleHostSignal, nullptr, &error)) {
+          action = {};
+        }
+      }
+    }
+  }
+  if (action.guest_sa_sigaction == Guest_SIG_DFL) {
+    if (signo == SIGTRAP) {
+      BreakpointInsn(pc);
+    } else {
+      UndefinedInsn(pc);
+    }
+    return;
+  }
+  Guest_siginfo_t info{};
+  info.si_signo = signo;
+  info.si_code = signo == SIGTRAP ? int{TRAP_BRKPT} : int{ILL_ILLOPC};
+  info.si_addr = ToHostAddr<void>(pc);
+  ProcessGuestSignal(thread, &action, &info);
+}
+#endif
+
 }  // namespace
 
 void InitGuestSignalHandling() {
@@ -481,9 +525,14 @@ void GuestThread::EnqueueSignalFromHost(const siginfo_t& host_info, const uconte
 
   // This is never interrupted by code that clears queue or status,
   // so the order in which to set them is not important.
-  // As an optimization do not memorize ucontext for non-fatal signals since it won't be used.
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // The interrupted mask precedes both sa_mask and the signal's automatic
+  // blocking. The live mask already includes them during immediate delivery.
+  pending_signals_.EnqueueSignal(allocated_info, ucontext);
+#else
   pending_signals_.EnqueueSignal(allocated_info,
                                  IsPotentiallyFatalSignal(host_info.si_signo) ? ucontext : nullptr);
+#endif
 
   // Check that pending signals are not disabled and mark them as present.
   uint8_t old_status = GetPendingSignalsStatusAtomic(*state_).exchange(kPendingSignalsPresent,
@@ -495,15 +544,16 @@ bool GuestThread::SigAltStack(const stack_t* ss, stack_t* old_ss, int* error) {
   // The following code is not reentrant!
   ScopedSignalBlocker signal_blocker;
 
+  // Copy out the old stack only after accepting the new one. In
+  // particular, ss and old_ss may point to the same stack_t.
+  stack_t previous{};
   if (old_ss) {
     if (sig_alt_stack_) {
-      old_ss->ss_sp = sig_alt_stack_;
-      old_ss->ss_size = sig_alt_stack_size_;
-      old_ss->ss_flags = IsOnSigAltStack() ? SS_ONSTACK : 0;
+      previous.ss_sp = sig_alt_stack_;
+      previous.ss_size = sig_alt_stack_size_;
+      previous.ss_flags = IsOnSigAltStack() ? SS_ONSTACK : 0;
     } else {
-      old_ss->ss_sp = nullptr;
-      old_ss->ss_size = 0;
-      old_ss->ss_flags = SS_DISABLE;
+      previous.ss_flags = SS_DISABLE;
     }
   }
   if (ss) {
@@ -514,19 +564,18 @@ bool GuestThread::SigAltStack(const stack_t* ss, stack_t* old_ss, int* error) {
     if (ss->ss_flags == SS_DISABLE) {
       sig_alt_stack_ = nullptr;
       sig_alt_stack_size_ = 0;
-      return true;
-    }
-    if (ss->ss_flags != 0) {
+    } else if (ss->ss_flags != 0) {
       *error = EINVAL;
       return false;
-    }
-    if (ss->ss_size < GetGuest_MINSIGSTKSZ()) {
+    } else if (ss->ss_size < GetGuest_MINSIGSTKSZ()) {
       *error = ENOMEM;
       return false;
+    } else {
+      sig_alt_stack_ = ss->ss_sp;
+      sig_alt_stack_size_ = ss->ss_size;
     }
-    sig_alt_stack_ = ss->ss_sp;
-    sig_alt_stack_size_ = ss->ss_size;
   }
+  if (old_ss) *old_ss = previous;
   return true;
 }
 
@@ -590,6 +639,14 @@ void GuestThread::ProcessPendingSignalsImpl() {
   // no pending signals status but with non-empty queue!
   GetPendingSignalsStatusAtomic(*state_).store(kPendingSignalsEnabled, std::memory_order_relaxed);
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // Consume before entering the handler, which may itself trap or longjmp.
+  if (int signo = state_->instruction_signal) {
+    state_->instruction_signal = 0;
+    DeliverInstructionTrap(this, signo);
+  }
+#endif
+
   siginfo_t* signal_info;
   while ((signal_info = pending_signals_.DequeueSignalUnsafe())) {
     const Guest_sigaction* sa = FindSignalHandler(*signal_actions_.get(), signal_info->si_signo);
@@ -599,7 +656,13 @@ void GuestThread::ProcessPendingSignalsImpl() {
     // paths below saw guest values. Upstream converts at dequeue instead, in the
     // branch this one replaces, so convert here -- once, ahead of both paths,
     // because the SIGSYS arm rewrites si_syscall and is not idempotent.
-    ConvertHostSiginfoToGuest(signal_info, state_);
+    // A real kill/tgkill carries sender credentials in the same union as
+    // si_addr. Do not overwrite them with the PC of the interrupted guest.
+    const bool sent = (signal_info->si_signo == SIGILL || signal_info->si_signo == SIGTRAP) &&
+                      !SI_FROMKERNEL(signal_info);
+    if (!sent || !sa || sa->guest_sa_sigaction == kFatalGuestHandlerStub) {
+      ConvertHostSiginfoToGuest(signal_info, state_);
+    }
     if (sa && sa->guest_sa_sigaction == kFatalGuestHandlerStub) {
       // InitGuestSignalHandling claims SIGSEGV/SIGILL/SIGBUS/SIGFPE with this
       // stub so that HandleHostSignal runs first and restores a consistent
@@ -636,7 +699,8 @@ void GuestThread::ProcessPendingSignalsImpl() {
       HandleFatalSignal(signal_info->si_signo, signal_info, &host_ucontext->value());
       pending_signals_.FreeSignal(signal_info);
     } else if (sa) {
-      ProcessGuestSignal(this, sa, signal_info);
+      const auto& interrupted = *pending_signals_.GetUcontext(signal_info);
+      ProcessGuestSignal(this, sa, signal_info, interrupted ? &interrupted->uc_sigmask : nullptr);
       pending_signals_.FreeSignal(signal_info);
     } else {
       int signo = signal_info->si_signo;

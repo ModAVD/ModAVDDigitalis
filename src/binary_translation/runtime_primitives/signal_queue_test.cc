@@ -51,6 +51,11 @@ TEST(SignalQueue, EnqueueDequeue) {
   EXPECT_EQ(0, memcmp(&q.GetUcontext(p)->value(), &ucontext, sizeof(ucontext)));
   q.FreeSignal(p);
 
+  // A new signal must not expose a previous signal's saved context, even
+  // before it has been enqueued.
+  p = q.AllocSignal();
+  EXPECT_FALSE(q.GetUcontext(p)->has_value());
+  q.FreeSignal(p);
   EXPECT_EQ(nullptr, q.DequeueSignalUnsafe());
 }
 

@@ -86,6 +86,7 @@ struct Guest_stat {
   alignas(8) int64_t padding;
   alignas(8) int64_t st_size;
   uint32_t st_blksize;
+  uint32_t padding1;
   alignas(8) uint64_t st_blocks;
   timespec st_atim;
   timespec st_mtim;

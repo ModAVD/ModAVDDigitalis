@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single source of instruction categories; adding a descriptor needs no CI edit."""
+import argparse
 import importlib
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ import integer
 import flagchains
 
 # Explicit allowed descriptors: do not import arbitrary files from the tree.
-MODULES = [integer] + [importlib.import_module(name) for name in ("memory", "fp", "vector", "branch", "system")
+MODULES = [integer] + [importlib.import_module(name) for name in ("memory", "fp", "vector", "branch", "isolated", "system")
                        if (HERE / (name + ".py")).is_file()]
 OWNERS = {}
 for module in MODULES:
@@ -85,4 +86,5 @@ def entries(selected, category):
 
 
 if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__).parse_args()
     print(json.dumps(CATEGORIES, separators=(",", ":")))

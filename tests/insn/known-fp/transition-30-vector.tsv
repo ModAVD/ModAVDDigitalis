@@ -1,5 +1,5 @@
 # Vector FADDP .2S after the FADDP change in #30. Old results: https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52261284106. New results: https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52341307367.
-# Each changed input lost only extra FPSR bits: 0x01 (IOC), 0x04 (OFC), 0x10 (IXC) or a combination. Fixed = matches both references. Partial = still wrong. Cases are zero-based inclusive ranges after the cleared bits. A dash means no cases.
+# Each changed input lost only the extra FPSR IOC bit (0x01). Fixed = matches both references. Partial = still wrong. Cases are zero-based inclusive ranges after the cleared bits. A dash means no cases.
 category	mode	key	old_count	new_count	fixed	partial	old_failing_input_fingerprint	new_failing_input_fingerprint
 vector-01	lite-translate-or-interpret	2e20d41f	21	18	0x01:3,15,23	0x01:11	4c6a117762ef200779e1f5c457301ddd6e9beb21b4460872584a2fb1a2d66388	6d7c9b77351ca596abf37b914b219acfddb541b35bdfb509068e86ae53255bc1
 vector-01	lite-translate-or-interpret	2e20d41f-chain	21	18	0x01:3,15,23	0x01:11	4c6a117762ef200779e1f5c457301ddd6e9beb21b4460872584a2fb1a2d66388	6d7c9b77351ca596abf37b914b219acfddb541b35bdfb509068e86ae53255bc1

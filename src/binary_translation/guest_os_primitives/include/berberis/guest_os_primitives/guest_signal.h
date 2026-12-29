@@ -82,7 +82,10 @@ void ResetSigactionRestorer(Guest_sigaction* guest_sa);
 
 GuestAddr WrapHostSigactionForGuest(const HostStructSigaction& host_sa);
 
-void ProcessGuestSignal(GuestThread* thread, const Guest_sigaction* sa, Guest_siginfo_t* info);
+void ProcessGuestSignal(GuestThread* thread,
+                        const Guest_sigaction* sa,
+                        Guest_siginfo_t* info,
+                        const HostSigset* interrupted_mask = nullptr);
 
 void InitGuestSignalHandling();
 // region digitalis

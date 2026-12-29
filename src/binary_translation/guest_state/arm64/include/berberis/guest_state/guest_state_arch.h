@@ -68,6 +68,10 @@ struct ThreadState {
   // the order: these loads, and host code, which relies on fences next to stores.
   // Not in CPUState, where a guest signal handler's return would take it back.
   bool is_stlr_fence_pending = false;
+
+  // A synchronous instruction trap stops the interpreter at the faulting PC.
+  // Only this thread can set or consume it, separately from host signals.
+  uint8_t instruction_signal = 0;
 };
 
 // The fence translated code left out, for host code.

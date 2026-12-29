@@ -3657,6 +3657,34 @@ TEST_F(Arm64LiteTranslateRegionTest, AdvSimdByteShiftInsertRoundingJitVsExpected
   }
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, FmovGenHalf) {
+  static const uint32_t code[] = {
+      0x1ee7003f,  // fmov h31, w1
+      0x9ee603e2,  // fmov x2, h31
+      0x9ee70023,  // fmov h3, x1
+      0x1ee60084,  // fmov w4, h4
+      0x9ee703e6,  // fmov h6, xzr
+      0x1ee6009f,  // fmov wzr, h4
+  };
+  for (bool jit : {false, true}) {
+    state_.cpu.sp = 0x12340;
+    state_.cpu.x[1] = 0x123456789abcfc01ULL;  // Preserve signaling NaN bits.
+    state_.cpu.x[2] = state_.cpu.x[4] = ~uint64_t{0};
+    for (int i : {3, 4, 6, 31}) state_.cpu.v[i] = ~__uint128_t{0};
+    if (jit) {
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+    } else {
+      for (const auto& insn : code) Interpret(insn);
+    }
+    EXPECT_EQ(state_.cpu.v[31], __uint128_t{0xfc01});
+    EXPECT_EQ(state_.cpu.v[3], __uint128_t{0xfc01});
+    EXPECT_EQ(state_.cpu.v[6], __uint128_t{0});
+    EXPECT_EQ(state_.cpu.x[2], 0xfc01u);
+    EXPECT_EQ(state_.cpu.x[4], 0xffffu);
+    EXPECT_EQ(state_.cpu.sp, 0x12340u);
+  }
+}
+
 // Exhaustive scalar FP<->integer conversion (FpIntConversion) JIT-vs-interpreter
 // differential.  Covers FCVTZS/FCVTZU (truncate), FCVTNS/NU/PS/PU/MS/MU (round
 // modes), FCVTAS/AU (ties-away), SCVTF/UCVTF (int->FP), and FMOV GP<->FP across
@@ -11419,27 +11447,25 @@ TEST_F(Arm64LiteTranslateRegionTest, ScvtfV2dBasic) {
   EXPECT_EQ(out[1], -9007199254740992.0);
 }
 
-// UCVTF .4S: unsigned int32 -> FP32.  Values >= 2^31 require the MSB-set
-// addend (otherwise signed conversion would yield negative results).
-TEST_F(Arm64LiteTranslateRegionTest, UcvtfV4sMsbAddend) {
+// Rounding 0xAAAAAAAA as a signed integer before adding 2^32 loses one ULP.
+TEST_F(Arm64LiteTranslateRegionTest, UcvtfV4sRoundsOnce) {
   state_.cpu.v[0] = 0;
   auto* in = reinterpret_cast<uint32_t*>(&state_.cpu.v[0]);
   in[0] = 0u;
-  in[1] = 1u;
+  in[1] = 0xAAAAAAAAu;
   in[2] = uint32_t{1} << 31;     // 2^31, MSB just set
   in[3] = UINT32_MAX;             // 2^32 - 1 (rounds up to 2^32 in FP32)
   static const uint32_t code[] = {kUcvtfV4s00};
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
   auto* out = reinterpret_cast<float*>(&state_.cpu.v[0]);
   EXPECT_EQ(out[0], 0.0f);
-  EXPECT_EQ(out[1], 1.0f);
+  EXPECT_EQ(std::bit_cast<uint32_t>(out[1]), 0x4F2AAAABu);
   EXPECT_EQ(out[2], 2147483648.0f);   // 2^31
   // UINT32_MAX = 4294967295; nearest FP32 is 2^32 = 4294967296.0f.
   EXPECT_EQ(out[3], 4294967296.0f);
 }
 
-// UCVTF .2S (Q=0): low 64 bits computed, upper 64 zeroed; also exercises
-// the unsigned MSB-addend path with bit31 set in lane 1.
+// Only the inactive lanes would raise IXC if converted.
 TEST_F(Arm64LiteTranslateRegionTest, UcvtfV2sZeroesUpperHalf) {
   state_.cpu.v[0] = 0;
   auto* in = reinterpret_cast<uint32_t*>(&state_.cpu.v[0]);
@@ -11448,7 +11474,13 @@ TEST_F(Arm64LiteTranslateRegionTest, UcvtfV2sZeroesUpperHalf) {
   in[2] = 0xDEADBEEFu;
   in[3] = 0xCAFEBABEu;
   static const uint32_t code[] = {kUcvtfV2s00};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(0x1f80u);
+  const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+  const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(fpsr & (1u << 4), 0u);
   auto* out = reinterpret_cast<float*>(&state_.cpu.v[0]);
   EXPECT_EQ(out[0], 5.0f);
   EXPECT_EQ(out[1], 2147483648.0f);
@@ -11864,7 +11896,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FmulxScalarSZeroTimesFinite) {
 }
 
 // FRECPS / FRSQRTS scalar three-same JIT (FP32/FP64).
-// FRECPS  = std::fma(-a, b, 2.0); FRSQRTS = std::fma(-a, b, 3.0)/2.
+// FRECPS = 2 - a*b; FRSQRTS = (3 - a*b)/2. Both round only once.
 // Special cases: NaN input -> default qNaN; (±0,±inf) cross -> +2.0/+1.5.
 // Encoding (per ARM ARM C7.2.151/155 and llvm-mc verification):
 //   FRECPS  Sd, Sn, Sm = 0x5E22FC00 | (rm<<16) | (rn<<5) | rd
@@ -16007,6 +16039,53 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4SNaNInputDefaultsToQnan) {
   EXPECT_FLOAT_EQ(r[2], 1.0f);
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, FrsqrtsSpecialInputs) {
+  if (!host_platform::kHasFMA) GTEST_SKIP();
+  const auto saved = _mm_getcsr();
+  static const uint32_t code[] = {FrsqrtsVec2S(1, 1, 2)};
+  for (bool dn : {false, true}) {
+    // A subnormal flushed to zero times infinity gives 1.5 and IDC, not
+    // invalid. The first NaN is negated before payload selection.
+    state_.cpu.v[1] = 0x7fc0012300000001ULL;
+    state_.cpu.v[2] = 0x3f8000007f800000ULL;
+    state_.cpu.emulated_fpsr = 1u << 27;
+    state_.cpu.cached_fpcr = (1u << 24) | (dn ? 1u << 25 : 0u);
+    _mm_setcsr(0x9fc0u);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    const uint64_t expected = dn ? 0x7fc000003fc00000ULL : 0xffc001233fc00000ULL;
+    EXPECT_EQ(state_.cpu.v[1], static_cast<__uint128_t>(expected));
+    EXPECT_EQ(flags, (1u << 27) | (1u << 7));
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FrsqrtsRoundsAfterHalving) {
+  if (!host_platform::kHasFMA) GTEST_SKIP();
+  constexpr float max = std::numeric_limits<float>::max();
+  const auto saved = _mm_getcsr();
+  static const uint32_t code[] = {FrsqrtsVec2S(1, 1, 2), FrsqrtsScalarD(3, 3, 6)};
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    // The inactive lanes would overflow even after halving.
+    StoreVec4S(state_.cpu, 1, -max, 0.5f, max, max);
+    StoreVec4S(state_.cpu, 2, 2.0f, 4.0f, max, max);
+    StoreScalarToV<double>(state_.cpu, 3, -std::numeric_limits<double>::max());
+    StoreScalarToV<double>(state_.cpu, 6, 2.0);
+    state_.cpu.emulated_fpsr = 0;
+    _mm_setcsr(0x1f80u | (mode << 13));
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    // max + 1.5 rounds to infinity only toward positive infinity.
+    const bool up = mode == 2;
+    EXPECT_EQ(state_.cpu.v[1], static_cast<__uint128_t>(0x3f0000007f7fffffull + up));
+    EXPECT_EQ(state_.cpu.v[3], static_cast<__uint128_t>(0x7fefffffffffffffull + up));
+    EXPECT_EQ(flags & 0x1fu, up ? 0x14u : 0x10u);
+  }
+}
+
 // FRSQRTS .4S — Newton step for reciprocal-sqrt: result = (3 - a*b) / 2.
 TEST_F(Arm64LiteTranslateRegionTest, FrsqrtsVec4SAllLanes) {
   StoreVec4S(state_.cpu, 1, 1.0f, 2.0f, -1.0f, 0.5f);
@@ -18799,24 +18878,21 @@ TEST_F(Arm64LiteTranslateRegionTest, BrkDeliversSigtrap) {
   EXPECT_EQ(g_brk_signal, SIGTRAP);
 }
 
-// HLT is a breakpoint-class exception and shares BRK's synchronous-SIGTRAP
-// path. HVC/SMC/DCPS1-3 are UNDEFINED at EL0 and deliver SIGILL. Each test
-// confirms the opcode decodes and routes to a guest signal (never a translator
-// abort). All reuse BrkTrapHandler (records the signal, then siglongjmps out).
-TEST_F(Arm64LiteTranslateRegionTest, HltDeliversSigtrap) {
+// Linux user space sees HLT, HVC, SMC and DCPS as undefined instructions.
+TEST_F(Arm64LiteTranslateRegionTest, HltDeliversSigill) {
   struct sigaction sa = {};
   struct sigaction old_sa = {};
   sa.sa_handler = BrkTrapHandler;
   sigemptyset(&sa.sa_mask);
-  ASSERT_EQ(sigaction(SIGTRAP, &sa, &old_sa), 0);
+  ASSERT_EQ(sigaction(SIGILL, &sa, &old_sa), 0);
   static const uint32_t code[] = {0xD4400000u};  // HLT #0
   state_.cpu.insn_addr = ToGuestAddr(code);
   g_brk_signal = 0;
   if (sigsetjmp(g_brk_jmp, 1) == 0) {
     InterpretInsn(&state_);
   }
-  sigaction(SIGTRAP, &old_sa, nullptr);
-  EXPECT_EQ(g_brk_signal, SIGTRAP);
+  sigaction(SIGILL, &old_sa, nullptr);
+  EXPECT_EQ(g_brk_signal, SIGILL);
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, HvcDeliversSigill) {
@@ -21500,14 +21576,10 @@ constexpr uint32_t SqrdmlshIdx4S(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t k) 
          (static_cast<uint32_t>(rn) << 5) | rd;
 }
 
-// SQRDMLAH/SQRDMLSH by element are interpreter-only — the JIT path bails
-// via the FP opcode whitelist further down.  These tests drive
-// InterpretInsn directly.
+// Indexed forms executed directly by the interpreter.
 
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HAccumulatesRoundedDoubledHigh) {
-  // SQRDMLAH .4h, .4h, .h[0]: Vd[i] = SignedSat(Vd[i] + SQRDMULH(Vn[i],
-  // Vm.h[0])).  Inputs avoid both stage-1 and stage-2 saturation so every
-  // lane equals Vd_pre + ((2*sn*sm + 0x8000) >> 16).
+  // Non-saturating lanes with a product equal to half the source.
   // Vm.h[0] = 0x4000; per lane: addend = (2 * Vn * 0x4000 + 0x8000) >> 16
   //                                   = (Vn * 0x8000 + 0x8000) >> 16.
   //   Vn=0x4000: (0x4000*0x8000 + 0x8000)>>16 = (0x20008000)>>16 = 0x2000.
@@ -21536,7 +21608,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HAccumulatesRoundedDoubledHi
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HStage2PositiveSaturates) {
-  // Stage-2 saturation: addend = 0x2000 (rounded high), Vd_pre near INT16_MAX
+  // Saturation: addend = 0x2000 (rounded high), Vd_pre near INT16_MAX
   // so Vd_pre + addend exceeds INT16_MAX and must clamp to INT16_MAX.  Lane 1
   // accumulator stays inside range as a sanity check.
   uint16_t n_lanes[8] = {0x4000, 0x4000, 0, 0, 0, 0, 0, 0};
@@ -21556,9 +21628,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HStage2PositiveSaturates) {
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec8HIntMinSquaredCornerClamps) {
-  // Stage-1 saturation: sn = sm = INT16_MIN.  SQRDMULH would produce 0x8000
-  // pre-saturation; ARM SQRDMULH clamps to INT16_MAX, so addend = 0x7FFF.
-  // Stage-2: Vd_pre = 0 means result = 0 + 0x7FFF = 0x7FFF (no overflow).
+  // INT16_MIN squared adds 32768, so a zero accumulator saturates.
   // Q=1 uses all 8 lanes; lane 7 cross-checks the broadcast.
   uint16_t n_lanes[8] = {0x8000, 0x8000, 0x8000, 0x8000,
                          0x8000, 0x8000, 0x8000, 0x8000};
@@ -21580,9 +21650,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec8HIntMinSquaredCornerClamps) 
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshIdxVec4HSubtractsRoundedAddend) {
-  // SQRDMLSH .4h: Vd[i] = SignedSat(Vd[i] - SQRDMULH(Vn[i], Vm.h[0])).
-  // Same inputs as SqrdmlahIdxVec4HAccumulatesRoundedDoubledHigh except we
-  // subtract; result = Vd_pre - addend.
+  // All products divide exactly. Subtract half of each input lane.
   uint16_t n_lanes[8] = {0x4000, 0x2000, 0x1000, 0x0800, 0, 0, 0, 0};
   uint16_t m_lanes[8] = {0x4000, 0, 0, 0, 0, 0, 0, 0};
   StoreVec8H(state_.cpu, 1, n_lanes);
@@ -21602,7 +21670,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshIdxVec4HSubtractsRoundedAddend) {
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshIdxVec4HStage2NegativeSaturates) {
-  // Stage-2 negative saturation: Vd_pre near INT16_MIN; subtracting a positive
+  // Negative saturation: Vd_pre near INT16_MIN; subtracting a positive
   // addend drives accumulator below INT16_MIN.  Lane 0 saturates; lane 1
   // fits without saturation.
   uint16_t n_lanes[8] = {0x4000, 0x4000, 0, 0, 0, 0, 0, 0};
@@ -21618,7 +21686,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshIdxVec4HStage2NegativeSaturates) {
   EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(code) + 4);
   uint16_t r[8];
   LoadVec8H(state_.cpu, 0, r);
-  EXPECT_EQ(r[0], 0x8000u);    // INT16_MIN after stage-2 saturation.
+  EXPECT_EQ(r[0], 0x8000u);    // INT16_MIN after saturation.
   // Lane 1: -0x1000 - 0x2000 = -0x3000 = 0xD000 as uint16_t.
   EXPECT_EQ(r[1], 0xD000u);
 }
@@ -21788,10 +21856,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec8HSubtractsPerLaneNoSaturation) 
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahVec8HStage1CornerSaturates) {
-  // Stage-1 (INT16_MIN, INT16_MIN) corner: SQRDMULH of (-2^15, -2^15) wraps to
-  // INT16_MIN in raw arithmetic; the architectural output is INT16_MAX.
-  // After saturation, lane 0 receives addend=INT16_MAX; Vd_pre[0]=0 -> result
-  // is INT16_MAX.  Other lanes verify no spurious side effects.
+  // Lane 0 saturates on adding 32768 to zero.
   uint16_t n_lanes[8] = {0x8000, 0x4000, 0, 0, 0, 0, 0, 0};
   uint16_t m_lanes[8] = {0x8000, 0x4000, 0, 0, 0, 0, 0, 0};
   StoreVec8H(state_.cpu, 1, n_lanes);
@@ -21804,7 +21869,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahVec8HStage1CornerSaturates) {
   EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(code) + 4);
   uint16_t r[8];
   LoadVec8H(state_.cpu, 0, r);
-  EXPECT_EQ(r[0], 0x7FFFu);                       // stage-1 corner saturated.
+  EXPECT_EQ(r[0], 0x7FFFu);                       // Final sum saturated.
   // Lane 1: addend = ((2 * 0x4000 * 0x4000) + 0x8000) >> 16
   //               = (0x20000000 + 0x8000) >> 16 = 0x2000.  result = 0x100 + 0x2000.
   EXPECT_EQ(r[1], 0x2100u);
@@ -21812,7 +21877,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahVec8HStage1CornerSaturates) {
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4HStage2NegativeSaturates) {
-  // Stage-2 negative saturation: Vd_pre near INT16_MIN; subtracting a positive
+  // Negative saturation: Vd_pre near INT16_MIN; subtracting a positive
   // addend drives the accumulator below INT16_MIN.  Lane 0 saturates to
   // INT16_MIN; lane 1 fits.
   uint16_t n_lanes[8] = {0x4000, 0x4000, 0, 0, 0, 0, 0, 0};
@@ -21858,13 +21923,8 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahVec2SUpperZero) {
   EXPECT_EQ(r[3], 0);
 }
 
-TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4SStage1CornerAndStage2Sat) {
-  // Combines the (INT32_MIN, INT32_MIN) stage-1 corner with a Vd_pre near
-  // INT32_MAX for stage-2 positive saturation.  Lane 0: stage-1 corner saturates
-  // addend to INT32_MAX, then Vd_pre - addend = INT32_MIN + 100 - INT32_MAX
-  // underflows -> INT32_MIN.  Lane 1: ordinary subtract.  Lane 2: stage-2
-  // negative saturation (Vd_pre = INT32_MAX - 100, addend = INT32_MAX -> the
-  // negative result fits).  Lane 3: zero-zero -> addend=0.
+TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4SFullProduct) {
+  // Subtract 2^31 in lanes 0 and 2. Only lane 0 underflows.
   int32_t n_lanes[4] = {INT32_MIN, 0x40000000, INT32_MIN, 0};
   int32_t m_lanes[4] = {INT32_MIN, 0x40000000, INT32_MIN, 0};
   StoreVec4SInt(state_.cpu, 1, n_lanes[0], n_lanes[1], n_lanes[2], n_lanes[3]);
@@ -21877,9 +21937,9 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4SStage1CornerAndStage2Sat) {
   EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(code) + 4);
   int32_t r[4];
   LoadVec4SInt(state_.cpu, 0, r);
-  EXPECT_EQ(r[0], INT32_MIN);                       // stage-2 underflow.
+  EXPECT_EQ(r[0], INT32_MIN);                       // underflow.
   EXPECT_EQ(r[1], 0x100 - 0x20000000);              // ordinary subtract.
-  EXPECT_EQ(r[2], (INT32_MAX - 100) - INT32_MAX);   // fits: -100.
+  EXPECT_EQ(r[2], -101);
   EXPECT_EQ(r[3], 0x42);                            // 0 - 0 = 0; pre unchanged.
 }
 
@@ -21925,8 +21985,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec8HSubtractsPerLaneNoSaturationJi
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahVec8HStage1CornerSaturatesJit) {
-  // Stage-1 (INT16_MIN, INT16_MIN) corner must saturate to INT16_MAX before
-  // stage-2 accumulates.  Lane 0 receives addend=INT16_MAX -> result INT16_MAX.
+  // Lane 0 saturates on adding 32768 to zero.
   uint16_t n_lanes[8] = {0x8000, 0x4000, 0, 0, 0, 0, 0, 0};
   uint16_t m_lanes[8] = {0x8000, 0x4000, 0, 0, 0, 0, 0, 0};
   StoreVec8H(state_.cpu, 1, n_lanes);
@@ -21976,7 +22035,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahVec2SUpperZeroJit) {
   EXPECT_EQ(r[3], 0);
 }
 
-TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4SStage1CornerAndStage2SatJit) {
+TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4SFullProductJit) {
   int32_t n_lanes[4] = {INT32_MIN, 0x40000000, INT32_MIN, 0};
   int32_t m_lanes[4] = {INT32_MIN, 0x40000000, INT32_MIN, 0};
   StoreVec4SInt(state_.cpu, 1, n_lanes[0], n_lanes[1], n_lanes[2], n_lanes[3]);
@@ -21989,7 +22048,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshVec4SStage1CornerAndStage2SatJit) {
   LoadVec4SInt(state_.cpu, 0, r);
   EXPECT_EQ(r[0], INT32_MIN);
   EXPECT_EQ(r[1], 0x100 - 0x20000000);
-  EXPECT_EQ(r[2], (INT32_MAX - 100) - INT32_MAX);
+  EXPECT_EQ(r[2], -101);
   EXPECT_EQ(r[3], 0x42);
 }
 
@@ -22060,8 +22119,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahScalarHAccumulates) {
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), uint64_t{0});
 }
 
-// Stage-1 corner: SQRDMULH(INT16_MIN, INT16_MIN) saturates to INT16_MAX;
-// added into Vd_pre=0 -> INT16_MAX.
+// Adding 32768 to zero saturates to INT16_MAX.
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahScalarHStage1CornerSaturates) {
   state_.cpu.v[1] = static_cast<__uint128_t>(uint16_t{0x8000});
   state_.cpu.v[2] = static_cast<__uint128_t>(uint16_t{0x8000});
@@ -22072,9 +22130,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahScalarHStage1CornerSaturates) {
   EXPECT_EQ(static_cast<uint16_t>(state_.cpu.v[0]), uint16_t{0x7FFF});
 }
 
-// Stage-2 negative saturation at H form: addend = INT16_MAX (corner) above,
-// Vd_pre = INT16_MIN + 100 (= 0x8064 as uint16_t), SQRDMLSH subtracts so
-// result = (INT16_MIN + 100) - INT16_MAX saturates to INT16_MIN = 0x8000.
+// Subtracting 32768 from INT16_MIN + 100 saturates to INT16_MIN.
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarHStage2NegativeSaturates) {
   state_.cpu.v[1] = static_cast<__uint128_t>(uint16_t{0x8000});  // INT16_MIN
   state_.cpu.v[2] = static_cast<__uint128_t>(uint16_t{0x8000});
@@ -22100,9 +22156,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahScalarSAccumulates) {
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), uint64_t{0});
 }
 
-// S form stage-1 corner + stage-2 underflow combined: SQRDMULH(INT32_MIN,
-// INT32_MIN) saturates to INT32_MAX; SQRDMLSH from Vd_pre=INT32_MIN+100
-// underflows to INT32_MIN.
+// Subtracting 2^31 from INT32_MIN + 100 saturates to INT32_MIN.
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarSStage1AndStage2Saturate) {
   state_.cpu.v[1] = static_cast<__uint128_t>(uint32_t{0x80000000u});  // INT32_MIN
   state_.cpu.v[2] = static_cast<__uint128_t>(uint32_t{0x80000000u});
@@ -22114,10 +22168,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarSStage1AndStage2Saturate) {
   EXPECT_EQ(static_cast<int32_t>(state_.cpu.v[0]), INT32_MIN);
 }
 
-// Armv8.1-RDM scalar by-element (SQRDMLAH / SQRDMLSH).  Reads one indexed
-// lane from Vm; same two-stage saturation semantics as the scalar
-// three-same form above.  JIT bails to interpreter.  Encoding (per
-// ARM ARM C7.2.300 / .302):
+// Scalar RDM by element reads one lane of Vm (ARM ARM C7.2.300 / .302).
 //   01 1 11111 size L M Rm4 1 opcode3 H 0 Rn Rd
 // where U=1, bit30=1, bits[28:24]=11111, bit10=0, bits[15:13]=110,
 // bit12=op (0=SQRDMLAH, 1=SQRDMLSH), bit11=H, size ∈ {01,10}.
@@ -22201,10 +22252,8 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahScalarIdxHReadsLane) {
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), uint64_t{0});
 }
 
-// S form by-element with subtract path and stage-1 corner: Vn=INT32_MIN,
-// Vm.4s with INT32_MIN at lane index 2; SQRDMLSH subtracts the saturated
-// stage-1 (= INT32_MAX) from Vd_pre=INT32_MAX -> result 0.
-TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarIdxSStage1CornerSubtracts) {
+// INT32_MAX minus 2^31 is exactly -1.
+TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarIdxSFullProduct) {
   state_.cpu.v[1] = static_cast<__uint128_t>(uint32_t{0x80000000u});
   __uint128_t vm = 0;
   uint32_t m_lanes[4] = {0, 0, 0x80000000u, 0};
@@ -22215,7 +22264,42 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarIdxSStage1CornerSubtracts) {
   static const uint32_t code[] = {SqrdmlxScalarIdxS(/*is_sub=*/true, 0, 1, 2, 2)};
   state_.cpu.insn_addr = ToGuestAddr(code);
   InterpretInsn(&state_);
-  EXPECT_EQ(static_cast<int32_t>(state_.cpu.v[0]), 0);
+  EXPECT_EQ(static_cast<int32_t>(state_.cpu.v[0]), -1);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, SqrdmlFullPrecisionAndQc) {
+  static const uint32_t add[] = {0x2f82d020};  // sqrdmlah v0.2s, v1.2s, v2.s[0]
+  static const uint32_t sub[] = {0x2e428c20};  // sqrdmlsh v0.4h, v1.4h, v2.4h
+  constexpr uint32_t qc = 1u << 27;
+  for (bool jit : {false, true}) {
+    auto run = [&](const auto& code) {
+      if (jit) {
+        ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      } else {
+        state_.cpu.insn_addr = ToGuestAddr(code);
+        InterpretInsn(&state_);
+      }
+    };
+    // The product cancels the accumulator. Inactive lanes would saturate.
+    StoreVec4SInt(state_.cpu, 0, INT32_MIN, INT32_MIN, 0, 0);
+    StoreVec4SInt(state_.cpu, 1, INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN);
+    StoreVec4SInt(state_.cpu, 2, INT32_MIN, 0, 0, 0);
+    state_.cpu.emulated_fpsr = 1;
+    run(add);
+    EXPECT_EQ(state_.cpu.v[0], 0u);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, 1u);
+    run(add);
+    EXPECT_EQ(state_.cpu.v[0], 0x7fffffff7fffffffULL);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, qc | 1u);
+
+    // Round -0.5 to 0 and +0.5 to 1. Previous QC must stay set.
+    state_.cpu.v[0] = 0;
+    state_.cpu.v[1] = 0xffff0001;
+    state_.cpu.v[2] = 0x40004000;
+    run(sub);
+    EXPECT_EQ(state_.cpu.v[0], 0x00010000u);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, qc | 1u);
+  }
 }
 
 // JIT-driven coverage for SQRDMLAH/SQRDMLSH scalar three-same and scalar
@@ -22290,7 +22374,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahScalarIdxHReadsLaneJit) {
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), uint64_t{0});
 }
 
-TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarIdxSStage1CornerSubtractsJit) {
+TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarIdxSFullProductJit) {
   state_.cpu.v[1] = static_cast<__uint128_t>(uint32_t{0x80000000u});
   __uint128_t vm = 0;
   uint32_t m_lanes[4] = {0, 0, 0x80000000u, 0};
@@ -22300,7 +22384,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshScalarIdxSStage1CornerSubtractsJit)
       static_cast<__uint128_t>(static_cast<uint32_t>(INT32_MAX));
   static const uint32_t code[] = {SqrdmlxScalarIdxS(/*is_sub=*/true, 0, 1, 2, 2)};
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(static_cast<int32_t>(state_.cpu.v[0]), 0);
+  EXPECT_EQ(static_cast<int32_t>(state_.cpu.v[0]), -1);
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]) >> 32, uint64_t{0});
   EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), uint64_t{0});
 }
@@ -30134,17 +30218,10 @@ TEST_F(Arm64LiteTranslateRegionTest,
   EXPECT_EQ(r[7], 0xF800u);
 }
 
-// JIT-driven coverage for SQRDMLAH/SQRDMLSH by-element at size=01
-// (.4h/.8h).  Stage-1 reuses the SQRDMULH PMULHRSW + corner fixup path;
-// stage-2 signed-saturating add/sub uses PADDSW/PSUBSW at 16-bit lane
-// granularity.  The interpreter-driven tests earlier in this file
-// continue to pin the interpreter math; the tests below drive Run() so
-// the lite_translator lowering is exercised.
+// JIT coverage of halfword SQRDMLAH/SQRDMLSH by element.
 
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HAccumulatesRoundedJit) {
-  // No saturation in either stage.  Vm.h[0] = 0x4000; per-lane addend
-  // = SQRDMULH(Vn, 0x4000) = ((2*Vn*0x4000) + 0x8000) >> 16
-  //                        = (Vn*0x8000 + 0x8000) >> 16.
+  // Vm.h[0] = 0x4000. Each lane adds half of Vn without saturation.
   //   Vn=0x4000 -> 0x2000.  Vn=0x2000 -> 0x1000.
   //   Vn=0x1000 -> 0x0800.  Vn=0x0800 -> 0x0400.
   uint16_t n_lanes[8] = {0x4000, 0x2000, 0x1000, 0x0800, 0, 0, 0, 0};
@@ -30167,9 +30244,8 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HAccumulatesRoundedJit) {
 
 TEST_F(Arm64LiteTranslateRegionTest,
        SqrdmlahIdxVec4HStage2PositiveOverflowSaturatesJit) {
-  // Stage-2 saturation: addend = 0x2000 (rounded high), Vd_pre near
+  // Saturation: addend = 0x2000 (rounded high), Vd_pre near
   // INT16_MAX so Vd_pre + addend exceeds INT16_MAX and must clamp.
-  // Pins the PADDSW saturation behavior.
   uint16_t n_lanes[8] = {0x4000, 0x4000, 0, 0, 0, 0, 0, 0};
   uint16_t m_lanes[8] = {0x4000, 0, 0, 0, 0, 0, 0, 0};
   StoreVec8H(state_.cpu, 1, n_lanes);
@@ -30180,16 +30256,13 @@ TEST_F(Arm64LiteTranslateRegionTest,
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
   uint16_t r[8];
   LoadVec8H(state_.cpu, 0, r);
-  EXPECT_EQ(r[0], 0x7FFFu);    // saturated to INT16_MAX via PADDSW.
+  EXPECT_EQ(r[0], 0x7FFFu);    // saturated to INT16_MAX.
   EXPECT_EQ(r[1], 0x3000u);    // 0x1000 + 0x2000, fits.
 }
 
 TEST_F(Arm64LiteTranslateRegionTest,
        SqrdmlahIdxVec8HStage1CornerSaturatesJit) {
-  // Stage-1 saturation: sn = sm = INT16_MIN.  PMULHRSW yields 0x8000
-  // pre-fixup; the corner-mask XOR flips it to 0x7FFF, then stage-2
-  // PADDSW(0 + 0x7FFF) = 0x7FFF.  Q=1 covers all 8 lanes; broadcast
-  // index 7 from the high half of Vm.
+  // Each lane adds 32768 from broadcast index 7 and saturates.
   uint16_t n_lanes[8] = {0x8000, 0x8000, 0x8000, 0x8000,
                          0x8000, 0x8000, 0x8000, 0x8000};
   uint16_t m_lanes[8] = {0, 0, 0, 0, 0, 0, 0, 0x8000};
@@ -30205,8 +30278,7 @@ TEST_F(Arm64LiteTranslateRegionTest,
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshIdxVec4HSubtractsRoundedJit) {
-  // SQRDMLSH .4h: Vd[i] = SignedSat(Vd[i] - SQRDMULH(Vn[i], Vm.h[0])).
-  // Same lane math as the SQRDMLAH basic case but with subtraction.
+  // All products divide exactly. Subtract half of each input lane.
   uint16_t n_lanes[8] = {0x4000, 0x2000, 0x1000, 0x0800, 0, 0, 0, 0};
   uint16_t m_lanes[8] = {0x4000, 0, 0, 0, 0, 0, 0, 0};
   StoreVec8H(state_.cpu, 1, n_lanes);
@@ -30226,9 +30298,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlshIdxVec4HSubtractsRoundedJit) {
 
 TEST_F(Arm64LiteTranslateRegionTest,
        SqrdmlshIdxVec4HStage2NegativeOverflowSaturatesJit) {
-  // Stage-2 negative saturation: subtracting a positive addend from a
-  // Vd_pre close to INT16_MIN underflows.  Pins the PSUBSW saturation
-  // direction.
+  // Subtracting the positive product from a value near INT16_MIN underflows.
   uint16_t n_lanes[8] = {0x4000, 0x4000, 0, 0, 0, 0, 0, 0};
   uint16_t m_lanes[8] = {0x4000, 0, 0, 0, 0, 0, 0, 0};
   StoreVec8H(state_.cpu, 1, n_lanes);
@@ -30240,16 +30310,15 @@ TEST_F(Arm64LiteTranslateRegionTest,
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
   uint16_t r[8];
   LoadVec8H(state_.cpu, 0, r);
-  EXPECT_EQ(r[0], 0x8000u);    // INT16_MIN after PSUBSW saturation.
+  EXPECT_EQ(r[0], 0x8000u);    // INT16_MIN after saturation.
   // Lane 1: -0x1000 - 0x2000 = -0x3000 = 0xD000 as uint16_t.
   EXPECT_EQ(r[1], 0xD000u);
 }
 
 TEST_F(Arm64LiteTranslateRegionTest,
-       SqrdmlshIdxVec8HStage1CornerSaturatesJit) {
+       SqrdmlshIdxVec8HExactMinimumJit) {
   // Q=1 SQRDMLSH with the (INT16_MIN, INT16_MIN) corner in every lane.
-  // Stage-1 SQRDMULH clamps to 0x7FFF via the corner fixup; stage-2
-  // Vd_pre = 0 then PSUBSW(0, 0x7FFF) = -0x7FFF (= 0x8001 as uint16_t).
+  // Subtracting 32768 from zero is exact.
   uint16_t n_lanes[8] = {0x8000, 0x8000, 0x8000, 0x8000,
                          0x8000, 0x8000, 0x8000, 0x8000};
   uint16_t m_lanes[8] = {0x8000, 0, 0, 0, 0, 0, 0, 0};
@@ -30264,7 +30333,8 @@ TEST_F(Arm64LiteTranslateRegionTest,
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
   uint16_t r[8];
   LoadVec8H(state_.cpu, 0, r);
-  for (int i = 0; i < 8; i++) EXPECT_EQ(r[i], 0x8001u) << "lane " << i;
+  for (int i = 0; i < 8; i++) EXPECT_EQ(r[i], 0x8000u) << "lane " << i;
+  EXPECT_EQ(state_.cpu.emulated_fpsr & (1u << 27), 0u);
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4HUpperZeroJit) {
@@ -30415,9 +30485,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmulhIdxVec4SHighLaneJit) {
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4SAccumulatesRoundedJit) {
-  // SQRDMLAH .4s: Vd[i] = SignedSat(Vd[i] + SQRDMULH(Vn[i], Vm.s[index])).
-  // Vm.s[0] = 0x40000000 broadcast.  Per-lane addend math matches
-  // SqrdmulhIdxVec4S*.
+  // Vm.s[0] = 0x40000000. Each lane adds half of Vn.
   int32_t n_lanes[4] = {0x40000000, 0x20000000, 0x10000000, 0x08000000};
   int32_t m_lanes[4] = {0x40000000, 0, 0, 0};
   StoreVec4SInt(state_.cpu, 1, n_lanes[0], n_lanes[1], n_lanes[2], n_lanes[3]);
@@ -30435,7 +30503,7 @@ TEST_F(Arm64LiteTranslateRegionTest, SqrdmlahIdxVec4SAccumulatesRoundedJit) {
 
 TEST_F(Arm64LiteTranslateRegionTest,
        SqrdmlahIdxVec4SStage2PositiveOverflowSaturatesJit) {
-  // Stage-2 positive saturation: addend = 0x20000000, Vd_pre near INT32_MAX
+  // Positive saturation: addend = 0x20000000, Vd_pre near INT32_MAX
   // so a+b overflows; result must clamp to INT32_MAX.  Lane 1 fits to
   // sanity-check the non-overflow path runs through the same arm.
   int32_t n_lanes[4] = {0x40000000, 0x40000000, 0, 0};
@@ -30453,9 +30521,7 @@ TEST_F(Arm64LiteTranslateRegionTest,
 
 TEST_F(Arm64LiteTranslateRegionTest,
        SqrdmlshIdxVec4SStage2NegativeOverflowSaturatesJit) {
-  // Stage-2 negative saturation via PSUBD-based wrap path: Vd_pre near
-  // INT32_MIN minus a positive addend underflows; result must clamp to
-  // INT32_MIN.  Lane 1 fits without saturation.
+  // Only lane 0 underflows on subtracting the positive product.
   int32_t n_lanes[4] = {0x40000000, 0x40000000, 0, 0};
   int32_t m_lanes[4] = {0x40000000, 0, 0, 0};
   StoreVec4SInt(state_.cpu, 1, n_lanes[0], n_lanes[1], n_lanes[2], n_lanes[3]);
@@ -30471,9 +30537,7 @@ TEST_F(Arm64LiteTranslateRegionTest,
 
 TEST_F(Arm64LiteTranslateRegionTest,
        SqrdmlahIdxVec4SStage1CornerSaturatesJit) {
-  // Stage-1 (INT32_MIN, INT32_MIN) corner in every lane: SQRDMULH would
-  // produce 0x80000000 without the corner XOR fixup; the architectural
-  // result is INT32_MAX.  Then stage-2 PADDD(0 + 0x7FFFFFFF) = 0x7FFFFFFF.
+  // Adding 2^31 to zero saturates in every lane.
   int32_t n_lanes[4] = {static_cast<int32_t>(0x80000000),
                         static_cast<int32_t>(0x80000000),
                         static_cast<int32_t>(0x80000000),
@@ -52352,6 +52416,44 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteInterpVsExpected) {
     state_.cpu.v[0] = c.in;
     Interpret(kFrsqrteD[0]);
     EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), c.frsqrte) << std::hex << c.in;
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FpEstimateFpcrAndStickyFlags) {
+  constexpr uint32_t kFz16 = 1u << 19;
+  constexpr uint32_t kFz = 1u << 24;
+  constexpr uint32_t kDn = 1u << 25;
+  constexpr uint32_t kQc = 1u << 27;
+  constexpr uint32_t kRec4H = 0x0ef9d800;
+  constexpr uint32_t kSqrt8H = 0x6ef9d800;
+  constexpr uint32_t kRecS = 0x5ea1d800;
+  constexpr uint32_t kSqrtD = 0x7ee1d800;
+
+  auto check = [&](uint32_t insn, uint32_t fpcr, __uint128_t src,
+                   __uint128_t expected, uint32_t flags) {
+    SCOPED_TRACE(::testing::Message() << std::hex << insn << " FPCR=" << fpcr);
+    state_.cpu.cached_fpcr = fpcr;
+    state_.cpu.emulated_fpsr = kQc;
+    state_.cpu.v[0] = src;
+    Interpret(insn);
+    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), static_cast<uint64_t>(expected));
+    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), static_cast<uint64_t>(expected >> 64));
+    EXPECT_EQ(state_.cpu.emulated_fpsr, kQc | flags);
+  };
+
+  // An inactive upper half full of signalling NaNs must not raise IOC.
+  check(kRec4H, kFz, (__uint128_t{0x7c017c017c017c01} << 64) | 0x7400010040003c00,
+        0x03fe7bfc37fc3bfc, 0);
+  check(kRec4H, kFz16, 0xf400740080010001, 0x80000000fc007c00, 0x0a);
+  check(kRec4H, kDn, 0xfc23fe0380000000, 0x7e007e00fc007c00, 0x03);
+  check(kSqrt8H, 0, (__uint128_t{0xfc23fe03bc008000} << 64) | 0x00013c0040007c00,
+        (__uint128_t{0xfe23fe037e00fc00} << 64) | 0x6bfc3bfc39a40000, 0x03);
+  check(kSqrtD, kFz, 0x8000000000000001, 0xfff0000000000000, 0x82);
+  check(kRecS, kFz, 0xfe800000, 0x80000000, 0x08);
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    const uint32_t fpcr = kFz16 | (mode << 22);
+    check(kRecS, fpcr, 1, mode < 2 ? 0x7f800000 : 0x7f7fffff, 0x14);
+    check(kRecS, fpcr, 0x80000001, mode & 1 ? 0xff7fffff : 0xff800000, 0x14);
   }
 }
 
