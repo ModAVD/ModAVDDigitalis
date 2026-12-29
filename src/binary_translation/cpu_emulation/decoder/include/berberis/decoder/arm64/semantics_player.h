@@ -64,6 +64,16 @@ struct HalfFmaArgs {
 };
 static_assert(sizeof(HalfFmaArgs) == sizeof(uint32_t));
 
+struct HalfFixedArgs {
+  uint8_t rd;
+  uint8_t rn;
+  uint8_t fbits;
+  uint8_t is_unsigned : 1;
+  uint8_t to_integer : 1;
+  uint8_t reserved : 6 = 0;
+};
+static_assert(sizeof(HalfFixedArgs) == sizeof(uint32_t));
+
 // Decoded half comparisons produce one all-ones or all-zero mask per lane.
 // Both JITs can pass the descriptor as one immediate.
 struct HalfMaskArgs {
@@ -533,6 +543,8 @@ class SemanticsPlayer {
     listener_->AdvSimdFcmaIdx(args);
   }
 
+  void Fhm(const typename Decoder::FhmArgs& args) { listener_->Fhm(args); }
+
   // AdvSIMD BFloat16 three-same-extra (Armv8.6-BF16): BFDOT / BFMMLA.
   // The listener owns BF16-to-FP32 widening and the 2x4 * 4x2 matrix
   // iteration pattern because doing that through GetSimd*/SetSimd* would
@@ -927,6 +939,14 @@ class SemanticsPlayer {
   }
 
   void AdvSimdShiftByImm(const typename Decoder::AdvSimdShiftImmArgs& args) {
+    if (args.scalar && (args.immh == 2 || args.immh == 3)) {
+      using Op = typename Decoder::AdvSimdShiftImmOpcode;
+      const bool to_integer = args.opcode == Op::kFcvtzsFixed || args.opcode == Op::kFcvtzuFixed;
+      if (to_integer || args.opcode == Op::kScvtfFixed || args.opcode == Op::kUcvtfFixed) {
+        const auto fbits = static_cast<uint8_t>(32 - ((args.immh << 3) | args.immb));
+        return listener_->HalfFixed({args.rd, args.rn, fbits, args.u, to_integer});
+      }
+    }
     listener_->AdvSimdShiftByImm(args);
   }
 

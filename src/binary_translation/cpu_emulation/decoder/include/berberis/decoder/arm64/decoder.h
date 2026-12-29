@@ -329,6 +329,19 @@ class Decoder {
     bool q;           // bit[30] — false = .2s (1 pair), true = .4s (2 pairs).
   };
 
+  // FMLAL, FMLSL, FMLAL2 and FMLSL2 use two or four FP32 accumulators.
+  struct FhmArgs {
+    uint32_t rd : 5;
+    uint32_t rn : 5;
+    uint32_t rm : 5;
+    uint32_t lanes : 3;
+    uint32_t upper : 1;
+    uint32_t subtract : 1;
+    uint32_t index : 4;  // Zero for vector, otherwise the selected half index plus one.
+    uint32_t reserved : 8 = 0;
+  };
+  static_assert(sizeof(FhmArgs) == sizeof(uint32_t));
+
   // Advanced SIMD BFloat16 three-same-extra (Armv8.6-BF16):
   //   BFDOT (vector), BFMMLA.
   //
@@ -1768,8 +1781,7 @@ class Decoder {
     // Opcodes 11100 (SCVTF/UCVTF) and 11111 (FCVTZS/FCVTZU) of
     // DecodeAdvSimdScalarShiftByImm — convert between fixed-point integer
     // and floating-point with the encoded shift as fractional-bit count.
-    // S (immh=01xx) and D (immh=1xxx) widths only; FP16 (immh=001x) is
-    // deferred and rejected by the decoder. The Fixed suffix distinguishes
+    // Scalar forms accept H/S/D and vector forms support S/D. The Fixed suffix distinguishes
     // these from the no-shift AdvSimd two-reg-misc SCVTF/UCVTF/FCVTZS/FCVTZU
     // already present in AdvSimdScalarTwoRegMiscOpcode / AdvSimdTwoRegMiscOpcode.
     kScvtfFixed,
@@ -5200,6 +5212,12 @@ class Decoder {
       // can dispatch element width purely from args.size.
       bool op_high = (size >> 1) & 1;
       uint8_t sz = size & 1;
+      // FHM occupies the sz=0 slots beside FACGE/FACGT and FMLA/FMLS.
+      // U selects the upper half, bit 23 selects subtraction.
+      if (!sz && opcode == (u ? 0b11001 : 0b11101)) {
+        insn_consumer_->Fhm(FhmArgs{rd, rn, rm, q ? 4u : 2u, u, op_high, 0});
+        return;
+      }
       bool ok = true;
       if (!op_high) {
         switch (opcode) {
@@ -6322,6 +6340,15 @@ class Decoder {
     uint8_t rn = GetBits<5, 5>();
     uint8_t rd = GetBits<0, 5>();
 
+    // FMLAL/FMLSL (U=0, op=0x0/0x4) and FMLAL2/FMLSL2 (U=1, op=0x8/0xc).
+    // The upper form offsets only Vn. H:L:M always selects one of all
+    // eight halves of Vm, so M is not part of the register number.
+    if (size == 0b10 && (opcode & 0b1011) == (u ? 0b1000 : 0)) {
+      const unsigned index = (H << 2) | (L << 1) | M;
+      insn_consumer_->Fhm(FhmArgs{rd, rn, Rm4, q ? 4u : 2u, u, (opcode & 4) != 0, index + 1});
+      return;
+    }
+
     // BF16 indexed
     //
     // Armv8.6-BF16 by-element forms route through the vector x indexed
@@ -6656,19 +6683,7 @@ class Decoder {
                : AdvSimdVecXIdxOpcode::kFmul;
         break;
       case 0b1000:
-        // follow-up: reject reserved
-        // opcode=1000 with U=1.  Per ARM ARM C7.2 AdvSIMD-vector-x-indexed-element:
-        //   U=0, opcode=1000 -> MUL (by element) — kept as kMul.
-        //   U=1, opcode=1000 -> RESERVED — there is no instruction at this slot.
-        //     MLA-by-element is encoded at opcode=0000 with U=1 (handled by the
-        //     `case 0b0000` arm below); SQRDMLAH-by-element (Armv8.1-RDM) is at
-        //     opcode=1101 (not implemented here yet).
-        // The previous code silently mapped this reserved slot to kMla, which
-        // produced wrong results without any SIGILL — a textbook silent decoder
-        // mis-route.  We now route reserved encodings to Undefined so a guest
-        // emitting (size=10/11, U=1, opcode=1000) at least gets a diagnostic
-        // SIGILL instead of corrupted vector arithmetic.  size=01 with U=1
-        // opcode=1000 is already rejected by the size==0b01 guard above.
+        // FMLAL2 (U=1, size=10) was handled above. MUL requires U=0.
         if (u) {
           Undefined();
           return;
@@ -7078,10 +7093,7 @@ class Decoder {
   // scalar D-only; the saturating shifts (rows 01100/01110) accept all
   // four sizes; the narrow shifts (rows 10000..10011) accept B/H/S
   // destination (source is 2*dest_esize bits) — immh=1xxx is unallocated
-  // for them because there is no scalar narrow-to-D form. Fixed-point
-  // conversion (opcode 11xxx) still falls through to Undefined() until a
-  // follow-up cycle adds its single-lane interpreter arm — see the
-  // carried "what should be done next" list.
+  // for them because there is no scalar narrow-to-D form.
   //
   void DecodeAdvSimdScalarShiftByImm() {
     bool u = GetBits<29, 1>();
@@ -7191,18 +7203,15 @@ class Decoder {
       //   -------+---------+---------
       //   11100  | SCVTF   | UCVTF
       //   11111  | FCVTZS  | FCVTZU
-      // Width comes from immh: immh=01xx → S (32-bit float, 32-bit fixed),
-      // immh=1xxx → D (64-bit float, 64-bit fixed). immh=001x is the FP16
-      // variant (deferred — rejected here so SIGILL fires rather than
-      // silent wrong-result), immh=0001/0000 are unallocated for these
-      // opcodes (top-level dispatch already gates immh!=0).
+      // immh=001x selects H, 01xx selects S, 1xxx selects D.
+      // There is no byte form. immh=0000 is excluded above.
       case 0b11100:
-        if (!(immh & 0b1100)) { Undefined(); return; }
+        if (immh < 2) { Undefined(); return; }
         op = u ? AdvSimdShiftImmOpcode::kUcvtfFixed
                : AdvSimdShiftImmOpcode::kScvtfFixed;
         break;
       case 0b11111:
-        if (!(immh & 0b1100)) { Undefined(); return; }
+        if (immh < 2) { Undefined(); return; }
         op = u ? AdvSimdShiftImmOpcode::kFcvtzuFixed
                : AdvSimdShiftImmOpcode::kFcvtzsFixed;
         break;

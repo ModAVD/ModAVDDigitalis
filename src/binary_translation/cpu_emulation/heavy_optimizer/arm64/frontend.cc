@@ -46,6 +46,7 @@
 #include "berberis/interpreter/arm64/half_binary.h"
 #include "berberis/interpreter/arm64/half_compare.h"
 #include "berberis/interpreter/arm64/half_complex.h"
+#include "berberis/interpreter/arm64/half_fixed.h"
 #include "berberis/interpreter/arm64/half_fma.h"
 #include "berberis/interpreter/arm64/half_mask.h"
 #include "berberis/interpreter/arm64/half_min_max.h"
@@ -6575,6 +6576,16 @@ void HeavyOptimizerFrontend::AdvSimdFcmaIdx(const Decoder::FcmaIdxArgs& args) {
   EmitFcmla(xd, n_bcast, xm, /*is_double=*/false, args.q);
   // FP32-indexed FCMLA mandates Q=1 (decoder rejects Q=0), so no D-form clear.
   builder_.GenSetSimd<16>(vd_off, xd.machine_reg());
+}
+
+void HeavyOptimizerFrontend::Fhm(const Decoder::FhmArgs& args) {
+  if (!success()) return;
+  auto load = [&](unsigned reg) { return GetVRegVector(reg, true).machine_reg(); };
+  auto operands = std::tuple{x86_64::kMachineRegRBP, std::bit_cast<uint32_t>(args),
+                             load(args.rd), load(args.rn), load(args.rm)};
+  auto [call, result] =
+      builder_.GenCallImm(&AccumulateFhm, GetFlagsRegister(), operands, "AccumulateFhm");
+  SetVRegFull(args.rd, FpRegister{result[0]}, true);
 }
 
 void HeavyOptimizerFrontend::AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameArgs& args) {
@@ -17681,6 +17692,15 @@ void HeavyOptimizerFrontend::HalfBinary(HalfBinaryArgs args) {
   builder_.Gen<berberis::Branch>(done);
   builder_.StartBasicBlock(done);
   SetVRegFull(args.rd, result, true);
+}
+
+void HeavyOptimizerFrontend::HalfFixed(HalfFixedArgs args) {
+  if (!success()) return;
+  const auto src = GetVRegScalar(args.rn, /*is_double=*/false);
+  auto bits = std::get<0>(Gen<x86_64::PextrwRegXRegImm>(src.machine_reg(), int8_t{0}));
+  auto operands = std::tuple{x86_64::kMachineRegRBP, bits, std::bit_cast<uint32_t>(args)};
+  auto [call, result] = builder_.GenCallImm(&half_convert::ConvertFixed, GetFlagsRegister(), operands);
+  SetVRegScalarFromGp(args.rd, result[0], /*is_double=*/false);
 }
 
 void HeavyOptimizerFrontend::HalfMinMaxNumber(HalfMinMaxArgs args) {

@@ -257,6 +257,22 @@ A failing remote shard emits a **candidate** `<category>--<mode>.json` next to i
 
 原生和 QEMU 的结论不一致不能算作 Digitalis 出错。候选表只是当次记录，不会自动变成基准；必须核对后提交审核。表中逐条列出算错的输入编号、执行档位和寄存器期望/实际值，并绑定输入指纹。漏测、意外修复、出现新或不同的偏差都会报红。
 
+### Half-precision SIGILL checks / 半精度 SIGILL 复测
+
+For [#1018](https://github.com/ModAVD/ModAVD/issues/1018), the baseline
+`9989d76` raised SIGILL at the target PC for 186 FHM encodings and
+8 scalar SIMD half-precision fixed-point conversion encodings. Including
+consumer chains, these accounted for 239 tests per mode. All 130,161
+fixed inputs per mode (seed 54017) matched both the
+[Arm recordings](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484)
+and QEMU 11.1.4 after the fix. The 717 corresponding rows were removed
+from `known-sigill.txt`. No guest HWCAP bits changed.
+
+基线 `9989d76` 在 186 条 FHM 编码和 8 条 SIMD 标量半精度定点转换编码处触发
+SIGILL。含消费链在内，每种模式均复测了 239 个用例、130,161 组固定输入
+（种子 54017）。修复后，三种模式的输出都与原生 ARM 记录和 QEMU 11.1.4
+一致，因此移除对应的 717 条 SIGILL 记录。客体 HWCAP 声明不变。
+
 ### Interpreting pending and known results
 
 The per-word reasons in `a7-pending.tsv` are unresolved work, not passes.

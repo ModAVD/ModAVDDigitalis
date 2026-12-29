@@ -45,6 +45,7 @@
 #include "berberis/interpreter/arm64/half_compare.h"
 #include "berberis/interpreter/arm64/half_convert.h"
 #include "berberis/interpreter/arm64/half_complex.h"
+#include "berberis/interpreter/arm64/half_fixed.h"
 #include "berberis/interpreter/arm64/half_fma.h"
 #include "berberis/interpreter/arm64/half_mask.h"
 #include "berberis/interpreter/arm64/half_min_max.h"
@@ -283,6 +284,9 @@ class LiteTranslator {
   void FpDataProc1(const Decoder::FpDataProc1Args& args) {
     FpDataProc1Lowering(args);
     if (args.opcode == 0b000011 && args.ftype <= 0b01) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FSQRT
+  }
+  void HalfFixed(HalfFixedArgs args) {
+    CallFpHelper(half_convert::RunFixed, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
   }
   void HalfMinMaxNumber(HalfMinMaxArgs args) {
     CallFpHelper(RunHalfMinMaxNumber, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());

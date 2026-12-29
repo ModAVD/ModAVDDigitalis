@@ -10076,6 +10076,72 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtHtoD) {
   EXPECT_EQ(VUpperHi64(&state_, 0), 0u);
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, ScalarHalfFixedPointAllTiers) {
+  constexpr uint32_t kSticky = 1u << 27;
+  constexpr uint32_t kFz16 = 1u << 19;
+  struct Case {
+    uint32_t insn;
+    uint32_t fpcr;
+    uint16_t input;
+    uint16_t expected;
+    uint32_t flags;
+  };
+  // All instructions update H1 in place. No upper lane may contribute.
+  static constexpr Case kCases[] = {
+      // SCVTF/UCVTF H1, H1, #16 and #1. FZ does not flush half results.
+      {0x5f10e421, 0, 0x8000, 0xb800, 0},
+      {0x5f10e421, 1u << 24, 1, 0x100, 0},
+      {0x5f10e421, kFz16, 1, 0, 8},
+      {0x7f10e421, 0, 0xffff, 0x3c00, 16},
+      {0x7f1fe421, 3u << 22, 0xffff, 0x77ff, 16},
+      // FCVTZS/FCVTZU truncate before checking the integer range.
+      {0x5f10fc21, 0, 0x3800, 0x7fff, 1},
+      {0x5f10fc21, 0, 0xb800, 0x8000, 0},
+      {0x5f1ffc21, 1u << 22, 0x3bff, 1, 16},
+      {0x5f1ffc21, 0, 0x7e01, 0, 1},
+      {0x5f10fc21, 0, 1, 0, 16},
+      {0x5f10fc21, kFz16, 1, 0, 0},
+      {0x7f1ffc21, 0, 0xb400, 0, 16},
+      {0x7f1ffc21, 0, 0xb800, 0, 1},
+      {0x7f10fc21, 0, 0x3c00, 0xffff, 1},
+      {0x7f10fc21, 0, 0x7c00, 0xffff, 1},
+  };
+  for (const auto& c : kCases) {
+    for (int tier = 0; tier != 3; ++tier) {
+      SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
+      const GuestAddr pc = ToGuestAddr(&c.insn);
+      state_.cpu.insn_addr = pc;
+      state_.cpu.cached_fpcr = c.fpcr;
+      state_.cpu.emulated_fpsr = kSticky;
+      SetV128(&state_, 1, 0x7c117c117c110000ull | c.input, ~uint64_t{0});
+      const auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, c.fpcr));
+      bool ok = true;
+      if (tier == 0) {
+        InterpretInsn(&state_);
+      } else if (tier == 1) {
+        MachineCode mc;
+        auto [success, stop] =
+            TryLiteTranslateRegion(pc, &mc, {.end_pc = pc + 4, .allow_dispatch = false});
+        ok = success && stop == pc + 4;
+        if (ok) {
+          TranslationCache::GetInstance()->InvalidateGuestRange(pc, stop + 4);
+          ScopedExecRegion exec(&mc);
+          TestingRunGeneratedCode(&state_, exec.get(), stop);
+        }
+      } else {
+        ok = RunOneInstruction(&state_, pc + 4);
+      }
+      uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(VLo64(&state_, 1), c.expected);
+      EXPECT_EQ(VUpperHi64(&state_, 1), 0u);
+      EXPECT_EQ(flags, kSticky | c.flags);
+    }
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, NarrowToHalfRoundsOnce) {
   constexpr uint32_t kUp = 1u << 22;
   constexpr uint32_t kDown = 2u << 22;
@@ -10828,6 +10894,46 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcmgtVecH8H) {
   EXPECT_EQ(VLo64(&state_, 0), 0x000000000000FFFFULL);
   EXPECT_EQ(VUpperHi64(&state_, 0), 0xFFFF00000000FFFFULL);
 }
+TEST_F(Arm64HeavyOptimizerFrontendTest, FhmIndexed) {
+  using Halves = std::array<uint16_t, 8>;
+  using Singles = std::array<uint32_t, 4>;
+  static constexpr struct {
+    uint32_t insn;
+    Halves n, m;
+    Singles acc, expected;
+    uint32_t flags;
+  } cases[] = {
+      // FMLAL V0.2S,V1.2H,V0.H[1]. Snapshot the indexed lane before V0 changes.
+      {0x0f900020, {0x3c00, 0x3c00, 0x7c01}, {}, {0x3f800000, 0xbf800000},
+       {0x40380000, 0x3f600000}, 0},
+      // FMLAL2 V0.2S,V1.2H,V2.H[7]. Vn starts at lane 2, not lane 4.
+      {0x2fb28820, {0x7c01, 0x7c01, 0x4200, 0x4400, 0x7c01},
+       {0x7c01, 0, 0, 0, 0, 0, 0, 0x4000}, {}, {0x40c00000, 0x41000000}, 0},
+      // FMLSL negates Vn before quieting a signaling NaN.
+      {0x4f824020, {0x7c11}, {0x3c00}, {}, {0xffc22000}, 1},
+      // FMLSL2 V0.4S,V1.4H,V15.H[7]. All four upper elements participate.
+      {0x6fbfc820, {0x7c01, 0, 0, 0, 0x4500, 0x4600, 0x4700, 0x4800},
+       {0x7c01, 0, 0, 0, 0, 0, 0, 0x4000}, {},
+       {0xc1200000, 0xc1400000, 0xc1600000, 0xc1800000}, 0},
+  };
+  for (const auto& c : cases) {
+    const GuestAddr pc = ToGuestAddr(&c.insn);
+    state_.cpu.insn_addr = pc;
+    state_.cpu.v[0] = std::bit_cast<__uint128_t>(c.acc);
+    state_.cpu.v[1] = std::bit_cast<__uint128_t>(c.n);
+    state_.cpu.v[2] = state_.cpu.v[15] = std::bit_cast<__uint128_t>(c.m);
+    state_.cpu.emulated_fpsr = 1u << 27;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    const bool ok = RunOneInstruction(&state_, pc + 4);
+    const auto fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(std::bit_cast<Singles>(state_.cpu.v[0]), c.expected);
+    EXPECT_EQ(fpsr, (1u << 27) | c.flags);
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, HalfCompareMasksAndFlags) {
   using Lanes = std::array<uint16_t, 8>;
   constexpr uint32_t kFz16 = 1u << 19;
@@ -11603,6 +11709,43 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcmlaIdx270_Idx1) {
   ASSERT_TRUE(ok);
   EXPECT_EQ(VLo64(&state_, 0), 0xC160000041B00000ULL);      // (22, -14)
   EXPECT_EQ(VUpperHi64(&state_, 0), 0xC1C0000042100000ULL);  // (36, -24)
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, FhmVectorHalfSelectionAndFlush) {
+  using H = std::array<uint16_t, 8>;
+  using S = std::array<uint32_t, 4>;
+  static constexpr struct {
+    uint32_t insn, fpcr;
+    H n, m;
+    S expected;
+    uint32_t flags;
+  } cases[] = {
+      // The inactive lanes hold signaling NaNs. FMLAL2 .2S begins at H[2].
+      {0x2e22cc20, 0, {0x7c01, 0x7c01, 0x4000, 0x4200, 0x7c01},
+       {0, 0, 0x4200, 0x4400}, {0x40c00000, 0x41400000}, 0},
+      // FZ only flushes single inputs. FZ16 flushes the half without IDC.
+      {0x0e22ec20, 1u << 24, {1}, {0x7bff}, {0x3b7fe000}, 0},
+      {0x0e22ec20, 1u << 19, {1}, {0x7bff}, {}, 0},
+      {0x4ea2ec20, 0, {0x7c11}, {0x3c00}, {0xffc22000}, 1},
+      {0x6ea2cc20, 0, {0, 0, 0, 0, 0x3c00, 0, 0, 0x4000},
+       {0, 0, 0, 0, 0x4000, 0, 0, 0x4200}, {0xc0000000, 0, 0, 0xc0c00000}, 0},
+  };
+  for (const auto& c : cases) {
+    state_.cpu.insn_addr = ToGuestAddr(&c.insn);
+    state_.cpu.cached_fpcr = c.fpcr;
+    state_.cpu.emulated_fpsr = 1u << 27;
+    state_.cpu.v[0] = 0;
+    state_.cpu.v[1] = std::bit_cast<__uint128_t>(c.n);
+    state_.cpu.v[2] = std::bit_cast<__uint128_t>(c.m);
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    const bool ok = RunOneInstruction(&state_, ToGuestAddr(&c.insn) + 4);
+    const auto fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(std::bit_cast<S>(state_.cpu.v[0]), c.expected);
+    EXPECT_EQ(fpsr, (1u << 27) | c.flags);
+  }
 }
 
 // ---- BFDOT ----

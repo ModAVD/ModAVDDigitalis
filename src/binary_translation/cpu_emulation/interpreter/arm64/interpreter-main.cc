@@ -298,6 +298,41 @@ void RunFcmla(ThreadState* state, uint32_t args) {
       std::bit_cast<FcmlaVector>(v[(args >> 10) & 31])));
 }
 
+FhmVector AccumulateFhm(ThreadState* state,
+                        uint32_t packed,
+                        FhmVector vd,
+                        FhmVector vn,
+                        FhmVector vm) {
+  const auto args = std::bit_cast<Interpreter::Decoder::FhmArgs>(packed);
+  const auto n = std::bit_cast<std::array<uint16_t, 8>>(vn);
+  const auto m = std::bit_cast<std::array<uint16_t, 8>>(vm);
+  const bool fz16 = state->cpu.cached_fpcr & (1u << 19);
+  auto widen = [fz16](uint16_t h) {
+    // Flush half inputs without IDC. Keep the NaN payload and signaling
+    // bit intact until the FP32 fused operation selects a result.
+    if (fz16 && (h & 0x7c00) == 0) h &= 0x8000;
+    return Interpreter::FpHalfToSingle(h);
+  };
+  Interpreter interpreter(state);
+  FhmVector result{};
+  for (unsigned i = 0; i < args.lanes; ++i) {
+    // The upper half begins at H[2] for .2S and H[4] for .4S.
+    // An indexed Vm always uses the full register independently of Q.
+    const unsigned j = args.upper ? args.lanes + i : i;
+    const float x = widen(n[j] ^ (args.subtract ? 0x8000 : 0));
+    const float y = widen(m[args.index ? args.index - 1 : j]);
+    result[i] = interpreter.FpMulAdd(vd[i], x, y);
+  }
+  return result;
+}
+
+void RunFhm(ThreadState* state, uint32_t packed) {
+  const auto args = std::bit_cast<Interpreter::Decoder::FhmArgs>(packed);
+  auto load = [state](unsigned r) { return std::bit_cast<FhmVector>(state->cpu.v[r]); };
+  state->cpu.v[args.rd] = std::bit_cast<__uint128_t>(
+      AccumulateFhm(state, packed, load(args.rd), load(args.rn), load(args.rm)));
+}
+
 Bf16Vector AccumulateBf16(ThreadState* state,
                           uint32_t args,
                           Bf16Vector vd,

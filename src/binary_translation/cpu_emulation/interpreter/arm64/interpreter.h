@@ -45,6 +45,7 @@
 #include "berberis/interpreter/arm64/half_compare.h"
 #include "berberis/interpreter/arm64/half_convert.h"
 #include "berberis/interpreter/arm64/half_complex.h"
+#include "berberis/interpreter/arm64/half_fixed.h"
 #include "berberis/interpreter/arm64/half_fma.h"
 #include "berberis/interpreter/arm64/half_mask.h"
 #include "berberis/interpreter/arm64/half_min_max.h"
@@ -1686,6 +1687,11 @@ class Interpreter {
     }
 
     return sign | mant_f;
+  }
+
+  void Fhm(const Decoder::FhmArgs& args) {
+    CHECK(!exception_raised_);
+    RunFhm(state_, std::bit_cast<uint32_t>(args));
   }
 
   void AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameArgs& args) {
@@ -5493,6 +5499,11 @@ class Interpreter {
     half_arithmetic::RunBinary(state_, std::bit_cast<uint32_t>(args));
   }
 
+  void HalfFixed(HalfFixedArgs args) {
+    CHECK(!exception_raised_);
+    half_convert::RunFixed(state_, std::bit_cast<uint32_t>(args));
+  }
+
   void HalfMinMaxNumber(HalfMinMaxArgs args) {
     CHECK(!exception_raised_);
     RunHalfMinMaxNumber(state_, std::bit_cast<uint32_t>(args));
@@ -9079,6 +9090,7 @@ class Interpreter {
 
  private:
   friend void RunFmaSingle(ThreadState*, uint32_t);
+  friend FhmVector AccumulateFhm(ThreadState*, uint32_t, FhmVector, FhmVector, FhmVector);
   friend Bf16Vector AccumulateBf16(ThreadState*, uint32_t, Bf16Vector, Bf16Vector, Bf16Vector);
   friend void RunFpEstimate(ThreadState*, uint32_t);
 

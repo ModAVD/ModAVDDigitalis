@@ -518,6 +518,7 @@ class HeavyOptimizerFrontend {
   void FpDataProc1(const Decoder::FpDataProc1Args& args);
 
   void HalfBinary(HalfBinaryArgs args);
+  void HalfFixed(HalfFixedArgs args);
   void HalfMinMaxNumber(HalfMinMaxArgs args);
   void FpDataProc2(const Decoder::FpDataProc2Args& args);
   void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args);
@@ -588,6 +589,7 @@ class HeavyOptimizerFrontend {
 
   void AdvSimdFcmaIdx(const Decoder::FcmaIdxArgs& args);
 
+  void Fhm(const Decoder::FhmArgs& args);
   void AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameArgs& args);
 
   void AdvSimdMatMul(const Decoder::MatMulArgs& args);

@@ -60,6 +60,15 @@ constexpr uint32_t PackFpEstimateArgs(uint8_t rd,
 // Only touches V registers and FP state, like RunFmaSingle.
 void RunFpEstimate(ThreadState* state, uint32_t args);
 
+// FHM uses half-precision inputs and a single-precision accumulator.
+using FhmVector = float __attribute__((vector_size(16)));
+FhmVector AccumulateFhm(ThreadState* state,
+                        uint32_t packed,
+                        FhmVector vd,
+                        FhmVector vn,
+                        FhmVector vm);
+void RunFhm(ThreadState* state, uint32_t packed);
+
 // Pack decoded BFDOT, BFMMLA and BFMLAL operands for the JITs.
 template <typename Args>
 constexpr uint32_t PackBf16Args(const Args& args) {

@@ -556,6 +556,10 @@
     as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_d);
   }
 
+  void Fhm(const Decoder::FhmArgs& args) {
+    CallFpHelper(RunFhm, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+  }
+
   void AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameArgs& args) {
     CallFpHelper(RunBf16Accumulate, PackBf16Args(args), CaptureCallerSavedRegs());
   }
