@@ -55,8 +55,10 @@
 
 #include "gtest/gtest.h"
 
+#include <elf.h>
 #include <unistd.h>
 
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -80,12 +82,37 @@
 // those within shared libraries.
 static bool g_forbid_static_initialization = false;
 extern "C" const char __ehdr_start[];
+
+// Prints the (mangled) name of what is at `addr` in the test binary. CI does not keep the binary,
+// and an address alone says nothing about a build that cannot be repeated elsewhere.
+static void PrintSymbol(const char* what, const void* addr) {
+  const uint64_t value = static_cast<const char*>(addr) - __ehdr_start;
+  std::string elf;
+  if (android::base::ReadFileToString("/proc/self/exe", &elf, /* follow_symlinks = */ true) &&
+      elf.size() > sizeof(Elf64_Ehdr)) {
+    auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(elf.data());
+    auto* sections = reinterpret_cast<const Elf64_Shdr*>(elf.data() + ehdr->e_shoff);
+    for (int i = 0; ehdr->e_shoff != 0 && i < ehdr->e_shnum; i++) {
+      if (sections[i].sh_type != SHT_SYMTAB) continue;
+      const char* names = elf.data() + sections[sections[i].sh_link].sh_offset;
+      auto* symbols = reinterpret_cast<const Elf64_Sym*>(elf.data() + sections[i].sh_offset);
+      for (size_t n = 0; n < sections[i].sh_size / sizeof(Elf64_Sym); n++) {
+        if (value - symbols[n].st_value < symbols[n].st_size) {
+          dprintf(STDERR_FILENO, "%s: %s\n", what, names + symbols[n].st_name);
+          return;
+        }
+      }
+    }
+  }
+  dprintf(STDERR_FILENO, "%s: 0x%" PRIx64 " in the test binary\n", what, value);
+}
+
 extern "C" int __real___cxa_guard_acquire(uint64_t* guard);
 extern "C" int __wrap___cxa_guard_acquire(uint64_t* guard) {
   if (g_forbid_static_initialization) {
-    dprintf(STDERR_FILENO,
-            "static initialized at 0x%tx in the test binary, see InitConfigGlobals\n",
-            static_cast<const char*>(__builtin_return_address(0)) - __ehdr_start);
+    g_forbid_static_initialization = false;
+    PrintSymbol("static initialized, see InitConfigGlobals", guard);
+    PrintSymbol("by", __builtin_return_address(0));
     _exit(2);
   }
   return __real___cxa_guard_acquire(guard);
