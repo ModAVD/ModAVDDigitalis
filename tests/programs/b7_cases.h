@@ -868,7 +868,7 @@ static void b7_inheritance(unsigned variant) {
     }
     REC(clone,1,child); if(child<0) finish(163);
     int status=-1;
-    REC(wait4,1,SYS(wait4,child,&status,0,0,0));
+    REC(wait4,1,SYS(wait4,child,&status,0,0,0,0));
     REC(wait4,2,status);
     REC(mmap,1,*(volatile uint64_t*)p);
     REC(munmap,1,SYS(munmap,p,page,0,0,0,0));
@@ -1016,7 +1016,7 @@ static void check_b7_nochildwait(void) {
     if(child==0) finish(42);
     REC(clone,1,child); if(child<0) finish(164);
     int status=-1;
-    REC(wait4,1,SYS(wait4,child,&status,0,0,0));
+    REC(wait4,1,SYS(wait4,child,&status,0,0,0,0));
     REC(wait4,2,status);
     const struct __kernel_timespec pause={0,1000000};
     for(unsigned n=0;n<1000 && !b7_child_seen;++n) (void)SYS(nanosleep,&pause,0,0,0,0,0);

@@ -51,6 +51,8 @@ jobs:
           echo "categories=$categories" >> "$GITHUB_OUTPUT"
       - name: Test the release scripts
         run: python3 -B -I -X utf8 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Compile the native program fixture launcher before approval (no execution or registration)
+        run: python3 -I -B tests/programs/binfmt.py compile-only "$RUNNER_TEMP/arm64-fixture-launcher-compile"
       - name: Check Android coverage baseline rules
         run: python3 -I -B -m unittest discover -s tests/android -p 'test_coverage.py' -v
       - name: Build only when something that goes into the component changed
@@ -87,6 +89,8 @@ jobs:
       - run: |
           cc -O2 -static -pthread -march=armv8.5-a+memtag tests/insn/memory-system.c -o "$RUNNER_TEMP/arm-memory-system"
           tar czf "$RUNNER_TEMP/memory-fixture.tgz" -C "$RUNNER_TEMP" arm-memory-system
+      - name: Compile and link the full ARM64 program fixture before approval (no execution)
+        run: bash tests/programs/build-probe.sh "$RUNNER_TEMP/arm64-programs-probe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: insn-memory-fixture
@@ -912,9 +916,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p reference/work
-          gcc -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector \
-            -fno-pie -no-pie -static -nostdlib -Wl,-e,_start \
-            tests/programs/syscalls.c tests/programs/start.S -o reference/probe
+          bash tests/programs/build-probe.sh reference/probe
           readelf -lW reference/probe
           python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
             artifacts/programs-inventory.json reference/probe reference/work reference/native --mode native
