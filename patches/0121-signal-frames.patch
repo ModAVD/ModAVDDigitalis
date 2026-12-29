@@ -1,0 +1,351 @@
+diff --git a/guest_os_primitives/arm64/guest_context_arch.h b/guest_os_primitives/arm64/guest_context_arch.h
+index 0950ff2..96293a3 100644
+--- a/guest_os_primitives/arm64/guest_context_arch.h
++++ b/guest_os_primitives/arm64/guest_context_arch.h
+@@ -82,6 +82,8 @@ class GuestContext {
+     memcpy(fpsimd->vregs, cpu->v, sizeof(fpsimd->vregs));
+   }
+ 
++  void SetSignalMask(const HostSigset& mask) { ConvertToSmallSigset(mask, &ctx_.uc_sigmask); }
++
+   void Restore(CPUState* cpu) const {
+     // Restore everything.
+     *cpu = cpu_;
+diff --git a/guest_os_primitives/arm64/guest_signal_handling_glibc_test.cc b/guest_os_primitives/arm64/guest_signal_handling_glibc_test.cc
+index fb79f7f..9e47420 100644
+--- a/guest_os_primitives/arm64/guest_signal_handling_glibc_test.cc
++++ b/guest_os_primitives/arm64/guest_signal_handling_glibc_test.cc
+@@ -30,6 +30,7 @@
+ #include "berberis/guest_os_primitives/guest_signal.h"
+ #include "berberis/guest_os_primitives/guest_thread.h"
+ #include "berberis/guest_os_primitives/guest_thread_manager.h"
++#include "berberis/guest_os_primitives/scoped_pending_signals.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/runtime/berberis.h"
+@@ -76,6 +77,9 @@ struct alignas(16) SignalCapture {
+   uint64_t info_addr = 0;
+   uint64_t ucontext_addr = 0;
+   uint64_t handler_sp = 0;
++  uint64_t saved_x0 = 0;
++  uint64_t saved_pc = 0;
++  uint64_t saved_mask = 0;
+ };
+ 
+ static_assert(offsetof(SignalCapture, sig) == 0);
+@@ -83,6 +87,9 @@ static_assert(offsetof(SignalCapture, info_signo) == 4);
+ static_assert(offsetof(SignalCapture, info_addr) == 8);
+ static_assert(offsetof(SignalCapture, ucontext_addr) == 16);
+ static_assert(offsetof(SignalCapture, handler_sp) == 24);
++static_assert(offsetof(SignalCapture, saved_x0) == 32);
++static_assert(offsetof(SignalCapture, saved_pc) == 40);
++static_assert(offsetof(SignalCapture, saved_mask) == 48);
+ 
+ TEST(GuestSignalHandlingGlibcTest, DeliversSigusr1WithUcontextOnGuestStack) {
+   pthread_t worker;
+@@ -102,8 +109,8 @@ TEST(GuestSignalHandlingGlibcTest, DeliversSigusr1WithUcontextOnGuestStack) {
+                      SignalCapture capture{};
+                      uint64_t capture_addr = ToGuestAddr(&capture);
+ 
+-                     alignas(16) uint32_t handler_code[11] = {
+-                         0x58000129,  // ldr x9, .+36 (&capture)
++                     alignas(16) uint32_t handler_code[] = {
++                         0x58000229,  // ldr x9, .+68 (&capture)
+                          0xb9000120,  // str w0, [x9, #0]
+                          0xf9000521,  // str x1, [x9, #8]
+                          0xb940002a,  // ldr w10, [x1, #0] (info->si_signo)
+@@ -111,6 +118,14 @@ TEST(GuestSignalHandlingGlibcTest, DeliversSigusr1WithUcontextOnGuestStack) {
+                          0xf9000922,  // str x2, [x9, #16]
+                          0x910003ea,  // mov x10, sp
+                          0xf9000d2a,  // str x10, [x9, #24]
++                         0xf9405c4a,  // ldr x10, [x2, #184] (saved x0)
++                         0xf900112a,  // str x10, [x9, #32]
++                         0xf940dc4a,  // ldr x10, [x2, #440] (saved pc)
++                         0xf900152a,  // str x10, [x9, #40]
++                         0xf940144a,  // ldr x10, [x2, #40] (uc_sigmask)
++                         0xf900192a,  // str x10, [x9, #48]
++                         0xd280054a,  // mov x10, #42
++                         0xf9005c4a,  // str x10, [x2, #184] (replace saved x0)
+                          0xd65f03c0,  // ret
+                          static_cast<uint32_t>(capture_addr & 0xffffffffULL),
+                          static_cast<uint32_t>(capture_addr >> 32),
+@@ -151,11 +166,23 @@ TEST(GuestSignalHandlingGlibcTest, DeliversSigusr1WithUcontextOnGuestStack) {
+                      GuestAddr stop_pc = ToGuestAddr(&caller_code[0]) + sizeof(caller_code);
+                      auto* cache = TranslationCache::GetInstance();
+                      cache->SetStop(stop_pc);
+-                     ExecuteGuest(thread->state());
++                     sigset_t blocked;
++                     sigemptyset(&blocked);
++                     sigaddset(&blocked, SIGUSR2);
++                     EXPECT_EQ(0, pthread_sigmask(SIG_BLOCK, &blocked, nullptr));
++                     {
++                       ScopedPendingSignalsEnabler pending(thread);
++                       ExecuteGuest(thread->state());
++                     }
+                      cache->TestingClearStop(stop_pc);
+ 
+                      EXPECT_EQ(cpu.insn_addr, stop_pc);
+                      EXPECT_EQ(capture.sig, SIGUSR1);
++                     EXPECT_EQ(capture.saved_x0, 0u);
++                     EXPECT_EQ(capture.saved_pc, ToGuestAddr(&caller_code[1]));
++                     EXPECT_EQ(capture.saved_mask & (1u << (SIGUSR1 - 1)), 0u);
++                     EXPECT_NE(capture.saved_mask & (1u << (SIGUSR2 - 1)), 0u);
++                     EXPECT_EQ(cpu.x[0], 42u);
+                      EXPECT_EQ(capture.info_signo, SIGUSR1);
+                      EXPECT_NE(capture.info_addr, 0u);
+                      EXPECT_NE(capture.ucontext_addr, 0u);
+@@ -169,6 +196,33 @@ TEST(GuestSignalHandlingGlibcTest, DeliversSigusr1WithUcontextOnGuestStack) {
+   ASSERT_EQ(0, pthread_join(worker, nullptr));
+ }
+ 
++TEST(GuestSignalHandlingGlibcTest, SigAltStackAliasedInputAndOutput) {
++  ThreadState* state = CreateThreadState();
++  ASSERT_NE(nullptr, state);
++  GuestThread* thread = GuestThread::CreateForTest(state);
++  ASSERT_NE(nullptr, thread);
++  alignas(16) char storage[8192];
++  stack_t stack{};
++  stack.ss_sp = storage;
++  stack.ss_size = sizeof(storage);
++  int error = 0;
++  EXPECT_TRUE(thread->SigAltStack(&stack, &stack, &error));
++  EXPECT_EQ(stack.ss_flags, SS_DISABLE);
++  EXPECT_EQ(stack.ss_sp, nullptr);
++  EXPECT_EQ(stack.ss_size, 0u);
++
++  // A rejected update must not write the old stack to the output.
++  stack.ss_flags = -1;
++  EXPECT_FALSE(thread->SigAltStack(&stack, &stack, &error));
++  EXPECT_EQ(stack.ss_flags, -1);
++  stack.ss_flags = SS_DISABLE;
++  EXPECT_TRUE(thread->SigAltStack(&stack, &stack, &error));
++  EXPECT_EQ(stack.ss_sp, static_cast<void*>(storage));
++  EXPECT_EQ(stack.ss_size, sizeof(storage));
++  EXPECT_EQ(stack.ss_flags, 0);
++  GuestThread::Destroy(thread);
++}
++
+ TEST(GuestSignalHandlingGlibcTest, SigactionRoundTripPreservesFlagsOnGlibc) {
+   ScopedGuestSignalAction restore(SIGUSR2);
+ 
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index 58fd00a..9a2be23 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -177,7 +177,10 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
+   // and for this signal now. While running the handlers, enable nested signals
+   // to be pending.
+   bool prev_pending_signals_enabled = thread->TestAndEnablePendingSignals();
+-  thread->EnqueueSignalFromHost(*info, ucontext);
++  // A deferred handler runs after the kernel has restored the mask. Only
++  // immediate delivery and fatal signal reporting need the host context.
++  const bool save_context = !prev_pending_signals_enabled || IsPotentiallyFatalSignal(sig);
++  thread->EnqueueSignalFromHost(*info, save_context ? ucontext : nullptr);
+   if (!prev_pending_signals_enabled) {
+     CHECK_EQ(GetResidence(*thread->state()), kOutsideGeneratedCode);
+     // region digitalis
+@@ -481,9 +484,14 @@ void GuestThread::EnqueueSignalFromHost(const siginfo_t& host_info, const uconte
+ 
+   // This is never interrupted by code that clears queue or status,
+   // so the order in which to set them is not important.
+-  // As an optimization do not memorize ucontext for non-fatal signals since it won't be used.
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++  // The interrupted mask precedes both sa_mask and the signal's automatic
++  // blocking. The live mask already includes them during immediate delivery.
++  pending_signals_.EnqueueSignal(allocated_info, ucontext);
++#else
+   pending_signals_.EnqueueSignal(allocated_info,
+                                  IsPotentiallyFatalSignal(host_info.si_signo) ? ucontext : nullptr);
++#endif
+ 
+   // Check that pending signals are not disabled and mark them as present.
+   uint8_t old_status = GetPendingSignalsStatusAtomic(*state_).exchange(kPendingSignalsPresent,
+@@ -495,15 +503,16 @@ bool GuestThread::SigAltStack(const stack_t* ss, stack_t* old_ss, int* error) {
+   // The following code is not reentrant!
+   ScopedSignalBlocker signal_blocker;
+ 
++  // Copy out the old stack only after accepting the new one. In
++  // particular, ss and old_ss may point to the same stack_t.
++  stack_t previous{};
+   if (old_ss) {
+     if (sig_alt_stack_) {
+-      old_ss->ss_sp = sig_alt_stack_;
+-      old_ss->ss_size = sig_alt_stack_size_;
+-      old_ss->ss_flags = IsOnSigAltStack() ? SS_ONSTACK : 0;
++      previous.ss_sp = sig_alt_stack_;
++      previous.ss_size = sig_alt_stack_size_;
++      previous.ss_flags = IsOnSigAltStack() ? SS_ONSTACK : 0;
+     } else {
+-      old_ss->ss_sp = nullptr;
+-      old_ss->ss_size = 0;
+-      old_ss->ss_flags = SS_DISABLE;
++      previous.ss_flags = SS_DISABLE;
+     }
+   }
+   if (ss) {
+@@ -514,19 +523,18 @@ bool GuestThread::SigAltStack(const stack_t* ss, stack_t* old_ss, int* error) {
+     if (ss->ss_flags == SS_DISABLE) {
+       sig_alt_stack_ = nullptr;
+       sig_alt_stack_size_ = 0;
+-      return true;
+-    }
+-    if (ss->ss_flags != 0) {
++    } else if (ss->ss_flags != 0) {
+       *error = EINVAL;
+       return false;
+-    }
+-    if (ss->ss_size < GetGuest_MINSIGSTKSZ()) {
++    } else if (ss->ss_size < GetGuest_MINSIGSTKSZ()) {
+       *error = ENOMEM;
+       return false;
++    } else {
++      sig_alt_stack_ = ss->ss_sp;
++      sig_alt_stack_size_ = ss->ss_size;
+     }
+-    sig_alt_stack_ = ss->ss_sp;
+-    sig_alt_stack_size_ = ss->ss_size;
+   }
++  if (old_ss) *old_ss = previous;
+   return true;
+ }
+ 
+@@ -636,7 +644,8 @@ void GuestThread::ProcessPendingSignalsImpl() {
+       HandleFatalSignal(signal_info->si_signo, signal_info, &host_ucontext->value());
+       pending_signals_.FreeSignal(signal_info);
+     } else if (sa) {
+-      ProcessGuestSignal(this, sa, signal_info);
++      const auto& interrupted = *pending_signals_.GetUcontext(signal_info);
++      ProcessGuestSignal(this, sa, signal_info, interrupted ? &interrupted->uc_sigmask : nullptr);
+       pending_signals_.FreeSignal(signal_info);
+     } else {
+       int signo = signal_info->si_signo;
+diff --git a/guest_os_primitives/guest_signal_handling_arch.cc b/guest_os_primitives/guest_signal_handling_arch.cc
+index 10e853d..2689bd9 100644
+--- a/guest_os_primitives/guest_signal_handling_arch.cc
++++ b/guest_os_primitives/guest_signal_handling_arch.cc
+@@ -43,7 +43,10 @@
+ 
+ namespace berberis {
+ 
+-void ProcessGuestSignal(GuestThread* thread, const Guest_sigaction* sa, Guest_siginfo_t* info) {
++void ProcessGuestSignal(GuestThread* thread,
++                        const Guest_sigaction* sa,
++                        Guest_siginfo_t* info,
++                        [[maybe_unused]] const HostSigset* interrupted_mask) {
+   // ATTENTION: action mask is ADDED to currently blocked signals!
+   // Should be no-op if invoked from HandleHostSignal, as it must run under guest action mask!
+   HostSigset block_mask;
+@@ -61,6 +64,7 @@ void ProcessGuestSignal(GuestThread* thread, const Guest_sigaction* sa, Guest_si
+   // region digitalis - capture pre-altstack SP for diagnostics (arm64-guest
+   // only; consumed by the forensics TRACE below).
+ #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++  ctx.SetSignalMask(interrupted_mask ? *interrupted_mask : *signal_blocker.old_mask());
+   uint64_t pre_altstack_sp = GetStackRegister(GetCPUState(*state));
+ #endif
+   // endregion
+diff --git a/guest_os_primitives/include/berberis/guest_os_primitives/guest_signal.h b/guest_os_primitives/include/berberis/guest_os_primitives/guest_signal.h
+index 2a655eb..56c3941 100644
+--- a/guest_os_primitives/include/berberis/guest_os_primitives/guest_signal.h
++++ b/guest_os_primitives/include/berberis/guest_os_primitives/guest_signal.h
+@@ -82,7 +82,10 @@ void ResetSigactionRestorer(Guest_sigaction* guest_sa);
+ 
+ GuestAddr WrapHostSigactionForGuest(const HostStructSigaction& host_sa);
+ 
+-void ProcessGuestSignal(GuestThread* thread, const Guest_sigaction* sa, Guest_siginfo_t* info);
++void ProcessGuestSignal(GuestThread* thread,
++                        const Guest_sigaction* sa,
++                        Guest_siginfo_t* info,
++                        const HostSigset* interrupted_mask = nullptr);
+ 
+ void InitGuestSignalHandling();
+ // region digitalis
+diff --git a/kernel_api/arm64/syscall_emulation.cc b/kernel_api/arm64/syscall_emulation.cc
+index 151bc9b..e413be8 100644
+--- a/kernel_api/arm64/syscall_emulation.cc
++++ b/kernel_api/arm64/syscall_emulation.cc
+@@ -29,6 +29,7 @@
+ #include <bit>
+ #include <cerrno>
+ #include <cstring>
++#include <optional>
+ 
+ #include "berberis/base/config_globals.h"
+ #include "berberis/base/macros.h"
+@@ -41,6 +42,7 @@
+ #include "berberis/kernel_api/runtime_bridge.h"
+ #include "berberis/kernel_api/syscall_emulation_common.h"
+ 
++#include "berberis/guest_os_primitives/gen_syscall_numbers.h"
+ #include "berberis/guest_os_primitives/scoped_pending_signals.h"
+ #include "berberis/runtime_library/runtime_library.h"
+ 
+@@ -188,12 +190,15 @@ long RunGuestSyscall___NR_newfstatat(long arg_1, long arg_2, long arg_3, long ar
+ }  // namespace
+ 
+ void RunGuestSyscall(ThreadState* state) {
+-  // ATTENTION: run guest signal handlers instantly!
+-  // If signal arrives while in a syscall, syscall should immediately return with EINTR.
+-  // In this case pending signals are OK, as guest handlers will run on return from syscall.
+-  // BUT, if signal action has SA_RESTART, certain syscalls will restart instead of returning.
+-  // In this case, pending signals will never run...
+-  ScopedPendingSignalsDisabler scoped_pending_signals_disabler(state->thread);
++  // Signal sends cannot block waiting for a handler. Keep delivery pending
++  // through the SVC so both the interpreter and generated code publish the
++  // result in x0 and advance the PC before the handler sees the guest frame.
++  // Blocking calls still need immediate delivery, e.g. with SA_RESTART.
++  std::optional<ScopedPendingSignalsDisabler> disabler;
++  const auto nr = state->cpu.x[8];
++  if (nr != GUEST_NR_kill && nr != GUEST_NR_tkill && nr != GUEST_NR_tgkill) {
++    disabler.emplace(state->thread);
++  }
+   ScopedErrno scoped_errno;
+   FencePendingStlr(state);
+ 
+diff --git a/runtime_primitives/signal_queue.cc b/runtime_primitives/signal_queue.cc
+index 701835a..d8c12f0 100644
+--- a/runtime_primitives/signal_queue.cc
++++ b/runtime_primitives/signal_queue.cc
+@@ -18,13 +18,16 @@
+ 
+ #include <atomic>
+ #include <bit>
++#include <new>
+ 
+ #include "berberis/base/forever_pool.h"
+ 
+ namespace berberis {
+ 
+ siginfo_t* SignalQueue::AllocSignal() {
+-  Node* node = ForeverPool<Node>::Alloc();
++  // The pool returns raw storage, including nodes recycled after a fatal
++  // signal. Construct the optional before anyone can inspect this node.
++  auto* node = new (ForeverPool<Node>::Alloc()) Node;
+   return &node->info;
+ }
+ 
+@@ -37,9 +40,6 @@ void SignalQueue::EnqueueSignal(siginfo_t* info, const ucontext_t* ucontext) {
+   Node* node = std::bit_cast<Node*>(info);
+   if (ucontext) {
+     node->ucontext = *ucontext;
+-  } else {
+-    // Nodes are reallocated from the pool, so we need to explicitly reset std::optional.
+-    node->ucontext.reset();
+   }
+   Node* produced = produced_.load(std::memory_order_relaxed);
+   do {
+diff --git a/runtime_primitives/signal_queue_test.cc b/runtime_primitives/signal_queue_test.cc
+index 54754ce..559ff3d 100644
+--- a/runtime_primitives/signal_queue_test.cc
++++ b/runtime_primitives/signal_queue_test.cc
+@@ -51,6 +51,11 @@ TEST(SignalQueue, EnqueueDequeue) {
+   EXPECT_EQ(0, memcmp(&q.GetUcontext(p)->value(), &ucontext, sizeof(ucontext)));
+   q.FreeSignal(p);
+ 
++  // A new signal must not expose a previous signal's saved context, even
++  // before it has been enqueued.
++  p = q.AllocSignal();
++  EXPECT_FALSE(q.GetUcontext(p)->has_value());
++  q.FreeSignal(p);
+   EXPECT_EQ(nullptr, q.DequeueSignalUnsafe());
+ }
+ 

@@ -1,0 +1,301 @@
+diff --git a/kernel_api/arm/syscall_emulation_arch.cc b/kernel_api/arm/syscall_emulation_arch.cc
+index 83669d0..899394e 100644
+--- a/kernel_api/arm/syscall_emulation_arch.cc
++++ b/kernel_api/arm/syscall_emulation_arch.cc
+@@ -20,9 +20,10 @@
+ 
+ namespace berberis {
+ 
+-void ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_addr) {
++int ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_addr) {
+   // Stat is compatible, just copy over.
+   *ToHostAddr<struct stat>(guest_addr) = host_stat;
++  return 0;
+ }
+ 
+ }  // namespace berberis
+diff --git a/kernel_api/arm64/epoll_emulation.cc b/kernel_api/arm64/epoll_emulation.cc
+index 274d07e..3ed21cc 100644
+--- a/kernel_api/arm64/epoll_emulation.cc
++++ b/kernel_api/arm64/epoll_emulation.cc
+@@ -18,6 +18,7 @@
+ 
+ #include <linux/unistd.h>
+ #include <sys/epoll.h>
++#include <sys/uio.h>
+ #include <unistd.h>
+ 
+ #include <bit>
+@@ -25,6 +26,7 @@
+ #include <cstring>
+ 
+ #include "berberis/base/bit_util.h"
++#include "berberis/base/gettid.h"
+ #include "berberis/base/tracing.h"
+ 
+ #include "guest_types.h"
+@@ -59,14 +61,23 @@ void ConvertHostEPollEventArrayToGuestInPlace(Guest_epoll_event* guest_events, i
+ }  // namespace
+ 
+ long RunGuestSyscall___NR_epoll_ctl(long arg_1, long arg_2, long arg_3, long arg_4) {
+-  if (arg_4 == 0) {
++  if (arg_4 == 0 || static_cast<int>(arg_2) == EPOLL_CTL_DEL) {
+     return syscall(__NR_epoll_ctl, arg_1, arg_2, arg_3, nullptr);
+   }
+ 
+-  Guest_epoll_event* guest_event = std::bit_cast<Guest_epoll_event*>(arg_4);
++  // Copy the guest layout before packing it for x86. A guest pointer can
++  // straddle an unreadable page even if the first field is accessible.
++  Guest_epoll_event guest_event;
++  const iovec local{&guest_event, sizeof(guest_event)};
++  const iovec remote{std::bit_cast<void*>(arg_4), sizeof(guest_event)};
++  const ssize_t copied = process_vm_readv(GettidSyscall(), &local, 1, &remote, 1, 0);
++  if (copied != sizeof(guest_event)) {
++    if (copied >= 0) errno = EFAULT;
++    return -1;
++  }
+   epoll_event host_event;
+-  host_event.events = guest_event->events;
+-  host_event.data.u64 = guest_event->data;
++  host_event.events = guest_event.events;
++  host_event.data.u64 = guest_event.data;
+   return syscall(__NR_epoll_ctl, arg_1, arg_2, arg_3, &host_event);
+ }
+ 
+diff --git a/kernel_api/arm64/file_lookup_test.cc b/kernel_api/arm64/file_lookup_test.cc
+index a5ab867..f2e8c97 100644
+--- a/kernel_api/arm64/file_lookup_test.cc
++++ b/kernel_api/arm64/file_lookup_test.cc
+@@ -5,6 +5,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+@@ -119,6 +120,52 @@ class Arm64FileLookupTest : public ::testing::Test {
+                                                                         GuestThread::Destroy};
+ };
+ 
++TEST_F(Arm64FileLookupTest, GuestBuffersAtPageBoundary) {
++  const size_t page = getpagesize();
++  void* mapping = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE,
++                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  ASSERT_NE(mapping, MAP_FAILED);
++  auto* end = static_cast<char*>(mapping) + page;
++  ASSERT_EQ(mprotect(end, page, PROT_NONE), 0);
++
++  // Reading names must stop at NUL and never fault in a host string helper.
++  end[-2] = '.';
++  end[-1] = '\0';
++  long fd = Invoke(kGuestOpenat, directory_, end - 2, O_RDONLY, 0);
++  EXPECT_GE(fd, 0);
++  if (fd >= 0) EXPECT_EQ(close(fd), 0);
++  end[-1] = '.';
++  EXPECT_EQ(Invoke(kGuestOpenat, directory_, end - 2, O_RDONLY, 0), -EFAULT);
++  EXPECT_EQ(Invoke(kGuestOpenat, directory_, end, O_RDONLY, 0), -EFAULT);
++
++  constexpr uint64_t kGuestFstat = 80;
++  char* complete = end - sizeof(Guest_stat);
++  EXPECT_EQ(Invoke(kGuestFstat, directory_, complete, 0, 0), 0);
++  EXPECT_TRUE(S_ISDIR(reinterpret_cast<Guest_stat*>(complete)->st_mode));
++  EXPECT_EQ(Invoke(kGuestFstat, directory_, complete + 1, 0, 0), -EFAULT);
++  EXPECT_EQ(Invoke(kGuestFstat, -1, end, 0, 0), -EBADF);
++  EXPECT_EQ(Invoke(kGuestNewfstatat, directory_, "file",
++                   reinterpret_cast<uint64_t>(complete + 1), 0), -EFAULT);
++  EXPECT_EQ(Invoke(kGuestNewfstatat, directory_, "absent",
++                   reinterpret_cast<uint64_t>(end), 0), -ENOENT);
++
++  // ADD needs the entire event. DEL ignores it, so an invalid descriptor wins.
++  auto epoll_ctl_guest = [&](int op, void* event) {
++    state_.cpu.x[8] = 21;
++    state_.cpu.x[0] = -1;
++    state_.cpu.x[1] = op;
++    state_.cpu.x[2] = directory_;
++    state_.cpu.x[3] = reinterpret_cast<uint64_t>(event);
++    RunGuestSyscall(&state_);
++    return static_cast<int64_t>(state_.cpu.x[0]);
++  };
++  EXPECT_EQ(epoll_ctl_guest(EPOLL_CTL_ADD, end - sizeof(Guest_epoll_event)), -EBADF);
++  EXPECT_EQ(epoll_ctl_guest(EPOLL_CTL_ADD, end - 8), -EFAULT);
++  EXPECT_EQ(epoll_ctl_guest(EPOLL_CTL_MOD, end), -EFAULT);
++  EXPECT_EQ(epoll_ctl_guest(EPOLL_CTL_DEL, end), -EBADF);
++  EXPECT_EQ(munmap(mapping, page * 2), 0);
++}
++
+ TEST_F(Arm64FileLookupTest, PathAndDirectoryFdLookupsStayFresh) {
+   for (bool emulate : {false, true}) {
+     *GetMainExecutableRealPathPointer() = emulate ? regular_.c_str() : nullptr;
+diff --git a/kernel_api/arm64/guest_types.h b/kernel_api/arm64/guest_types.h
+index 9ce4b07..6b3c6bf 100644
+--- a/kernel_api/arm64/guest_types.h
++++ b/kernel_api/arm64/guest_types.h
+@@ -86,6 +86,7 @@ struct Guest_stat {
+   alignas(8) int64_t padding;
+   alignas(8) int64_t st_size;
+   uint32_t st_blksize;
++  uint32_t padding1;
+   alignas(8) uint64_t st_blocks;
+   timespec st_atim;
+   timespec st_mtim;
+diff --git a/kernel_api/arm64/syscall_emulation.cc b/kernel_api/arm64/syscall_emulation.cc
+index f3d2077..abe22d4 100644
+--- a/kernel_api/arm64/syscall_emulation.cc
++++ b/kernel_api/arm64/syscall_emulation.cc
+@@ -175,7 +175,7 @@ long RunGuestSyscall___NR_newfstatat(long arg_1, long arg_2, long arg_3, long ar
+                                &host_stat,
+                                static_cast<int>(arg_4));  // flags
+   if (result != -1) {
+-    ConvertHostStatToGuestArch(host_stat, std::bit_cast<GuestAddr>(arg_3));
++    return ConvertHostStatToGuestArch(host_stat, std::bit_cast<GuestAddr>(arg_3));
+   }
+   return result;
+ }
+@@ -217,9 +217,8 @@ void RunGuestSyscall(ThreadState* state) {
+   // the host vDSO and avoid kernel entry (measured ~365ns -> ~70ns per call, a
+   // 5x win on a clock_gettime-bound loop). We call the wrapper into a host-local
+   // buffer (so the vDSO never dereferences a guest pointer) and then copy the
+-  // result into guest memory via ToHostAddr, exactly as ConvertHostStatToGuestArch
+-  // does for newfstatat (flat-mapped guest addresses; arm64/x86_64 timespec and
+-  // timeval layouts are identical under LP64). A null/absent guest pointer falls
++  // result into guest memory via ToHostAddr. The arm64 and x86_64 timespec
++  // and timeval layouts are identical under LP64. A null/absent guest pointer falls
+   // through to the normal kernel path, which returns EFAULT rather than crashing.
+   if (guest_nr == kGuestNrClockGettime && state->cpu.x[1] != 0) {
+     struct timespec ts;
+diff --git a/kernel_api/arm64/syscall_emulation_arch.cc b/kernel_api/arm64/syscall_emulation_arch.cc
+index bcc31f5..7784255 100644
+--- a/kernel_api/arm64/syscall_emulation_arch.cc
++++ b/kernel_api/arm64/syscall_emulation_arch.cc
+@@ -17,11 +17,14 @@
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ #include <sys/syscall.h>
++#include <sys/uio.h>
+ #include <unistd.h>
+ 
++#include <cerrno>
+ #include <cstddef>
+ #include <tuple>
+ 
++#include "berberis/base/gettid.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/kernel_api/fcntl_emulation.h"
+ #include "berberis/kernel_api/sys_ptrace_emulation.h"
+@@ -50,21 +53,32 @@ std::tuple<bool, int> PtraceForGuestArch(int, pid_t, void*, void*) {
+   return {false, -1};
+ }
+ 
+-void ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_addr) {
+-  auto* guest_stat = ToHostAddr<Guest_stat>(guest_addr);
+-  guest_stat->st_dev = host_stat.st_dev;
+-  guest_stat->st_ino = host_stat.st_ino;
+-  guest_stat->st_mode = host_stat.st_mode;
+-  guest_stat->st_nlink = host_stat.st_nlink;
+-  guest_stat->st_uid = host_stat.st_uid;
+-  guest_stat->st_gid = host_stat.st_gid;
+-  guest_stat->st_rdev = host_stat.st_rdev;
+-  guest_stat->st_size = host_stat.st_size;
+-  guest_stat->st_blksize = host_stat.st_blksize;
+-  guest_stat->st_blocks = host_stat.st_blocks;
+-  guest_stat->st_atim = host_stat.st_atim;
+-  guest_stat->st_mtim = host_stat.st_mtim;
+-  guest_stat->st_ctim = host_stat.st_ctim;
++int ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_addr) {
++  Guest_stat guest_stat{};
++  guest_stat.st_dev = host_stat.st_dev;
++  guest_stat.st_ino = host_stat.st_ino;
++  guest_stat.st_mode = host_stat.st_mode;
++  guest_stat.st_nlink = host_stat.st_nlink;
++  guest_stat.st_uid = host_stat.st_uid;
++  guest_stat.st_gid = host_stat.st_gid;
++  guest_stat.st_rdev = host_stat.st_rdev;
++  guest_stat.st_size = host_stat.st_size;
++  guest_stat.st_blksize = host_stat.st_blksize;
++  guest_stat.st_blocks = host_stat.st_blocks;
++  guest_stat.st_atim = host_stat.st_atim;
++  guest_stat.st_mtim = host_stat.st_mtim;
++  guest_stat.st_ctim = host_stat.st_ctim;
++
++  // The host stat is larger and cannot be written to the guest buffer.
++  // Have the kernel perform just the final copy to the guest in this process.
++  const iovec local{&guest_stat, sizeof(guest_stat)};
++  const iovec remote{ToHostAddr<void>(guest_addr), sizeof(guest_stat)};
++  const ssize_t copied = process_vm_writev(GettidSyscall(), &local, 1, &remote, 1, 0);
++  if (copied != sizeof(guest_stat)) {
++    if (copied >= 0) errno = EFAULT;
++    return -1;
++  }
++  return 0;
+ }
+ 
+ }  // namespace berberis
+diff --git a/kernel_api/include/berberis/kernel_api/syscall_emulation_common.h b/kernel_api/include/berberis/kernel_api/syscall_emulation_common.h
+index 54b883e..4f0a5f5 100644
+--- a/kernel_api/include/berberis/kernel_api/syscall_emulation_common.h
++++ b/kernel_api/include/berberis/kernel_api/syscall_emulation_common.h
+@@ -57,7 +57,7 @@
+ 
+ namespace berberis {
+ 
+-void ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_stat);
++int ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_stat);
+ 
+ inline long RunGuestSyscall___NR_close(long arg_1) {
+   // TODO(b/346604197): Enable on arm64 once guest_os_primitives is ported.
+@@ -215,7 +215,7 @@ inline long RunGuestSyscall___NR_fstat(long arg_1, long arg_2) {
+     result = syscall(__NR_fstat, arg_1, &host_stat);
+   }
+   if (result != -1) {
+-    ConvertHostStatToGuestArch(host_stat, std::bit_cast<GuestAddr>(arg_2));
++    return ConvertHostStatToGuestArch(host_stat, std::bit_cast<GuestAddr>(arg_2));
+   }
+   return result;
+ #endif
+diff --git a/kernel_api/open_emulation.cc b/kernel_api/open_emulation.cc
+index 03b1899..ca1cdbc 100644
+--- a/kernel_api/open_emulation.cc
++++ b/kernel_api/open_emulation.cc
+@@ -20,6 +20,7 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++#include <cerrno>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
+@@ -409,6 +410,12 @@ int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
+   struct stat link_stat;
+   struct stat target_stat;
+   const bool found = lstat(path, &link_stat) == 0;
++  // Let the kernel reject an unreadable or unterminated name before any
++  // of the linker redirects below inspect it as a C string. Use the real
++  // openat arguments so flag and descriptor errors retain their priority.
++  if (!found && (errno == EFAULT || errno == ENAMETOOLONG)) {
++    return openat(dirfd, path, host_flags, mode);
++  }
+   const bool link = found && S_ISLNK(link_stat.st_mode);
+   const struct stat* target = found ? &link_stat : nullptr;
+   if (link) {
+diff --git a/kernel_api/riscv64/syscall_emulation_arch.cc b/kernel_api/riscv64/syscall_emulation_arch.cc
+index fc65337..aaf07cf 100644
+--- a/kernel_api/riscv64/syscall_emulation_arch.cc
++++ b/kernel_api/riscv64/syscall_emulation_arch.cc
+@@ -35,7 +35,7 @@ std::tuple<bool, int> PtraceForGuestArch(int, pid_t, void*, void*) {
+   return {false, -1};
+ }
+ 
+-void ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_addr) {
++int ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_addr) {
+   auto* guest_stat = ToHostAddr<Guest_stat>(guest_addr);
+   guest_stat->st_dev = host_stat.st_dev;
+   guest_stat->st_ino = host_stat.st_ino;
+@@ -50,6 +50,7 @@ void ConvertHostStatToGuestArch(const struct stat& host_stat, GuestAddr guest_ad
+   guest_stat->st_atim = host_stat.st_atim;
+   guest_stat->st_mtim = host_stat.st_mtim;
+   guest_stat->st_ctim = host_stat.st_ctim;
++  return 0;
+ }
+ 
+ }  // namespace berberis

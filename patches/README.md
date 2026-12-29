@@ -22,6 +22,8 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0068-isb-refetch`](0068-isb-refetch.patch) | 两层翻译器都在 `ISB` 处结束当前翻译，重新查找下一条指令，避免继续执行其他线程已替换的旧代码。 | Both translators end the region at `ISB` and look up the next instruction again, so they see code replaced by another thread. |
 | [`0069-guest-fork-locks`](0069-guest-fork-locks.patch) | 派生子进程时保护回调包装表。不共享内存的 `CLONE_VFORK` 也保护各张表，并让父进程的其他线程继续运行。共享内存的独立进程可能比创建者活得更久，两边改用同步优化。 | Protects the callback cache across fork. A `CLONE_VFORK` that copies memory also protects the other tables while allowing other parent threads to continue. When a process shares memory and can outlive its creator, both use synchronous optimization. |
 | [`0071-libc-fork-locks`](0071-libc-fork-locks.patch) | 应用通过 libc 的 `fork()` 派生子进程时，也按相同顺序锁住转译层的各张表，子进程会清掉其他线程未完成的翻译。 | Host `fork()`, including calls from the guest libc proxy, locks the runtime tables in the same order as `clone`. The child discards unfinished translations from other threads. |
+| [`0121-signal-frames`](0121-signal-frames.patch) | ARM64 应用给自己发信号时，处理函数能读到系统调用的返回值和下一条指令地址。保留被中断时的信号掩码，允许 sigaltstack 共用输入输出缓冲区。 | Deliver self-signals after the ARM64 syscall returns. Save the interrupted mask and handle aliased sigaltstack buffers. |
+| [`0122-arm64-trap-info`](0122-arm64-trap-info.patch) | ARM64 断点和非法指令报告各自的信号、原因和指令地址。应用主动发出的信号保留发送方信息。 | Report the signal, code and faulting PC for ARM64 breakpoints and illegal instructions. Keep sender information on signals sent by the app. |
 
 ## 浮点 / Floating point
 
@@ -157,6 +159,8 @@ The lite translator translates quickly and is used first. The optimizing transla
 | [`0083-vulkan-typed-direct-calls`](0083-vulkan-typed-direct-calls.patch) | 签名已验证的 Vulkan 空返回值调用不再要求共享包装函数，允许直接传入只读描述符集句柄数组。 | Allow typed Vulkan void calls without a shared wrapper and pass read-only descriptor set handle arrays to eligible result calls. |
 | [`0084-vulkan-short-command-dispatch`](0084-vulkan-short-command-dispatch.patch) | 已验证签名的短 Vulkan 命令通过设备或实例函数指针调用时也可直接转发。 | Forward short Vulkan commands with verified signatures directly through device and instance procedure addresses. |
 | [`0106-file-metadata`](0106-file-metadata.patch) | ARM64 应用查询文件状态或打开文件时，只在当次调用中复用路径信息。 | Reuse path metadata within a single ARM64 file status or open call. |
+| [`0123-pipe-and-ofd-locks`](0123-pipe-and-ofd-locks.patch) | 转换 ARM64 的 pipe2 标志，支持查询、设置和等待打开文件描述锁（OFD 锁）。 | Translate ARM64 pipe2 flags and support querying, setting and waiting for open file description locks. |
+| [`0124-guest-syscall-buffers`](0124-guest-syscall-buffers.patch) | ARM64 应用向 openat、fstat、newfstatat 和 epoll_ctl 传入无效缓冲区时，返回系统调用错误。 | Return syscall errors for invalid ARM64 buffers passed to openat, fstat, newfstatat and epoll_ctl. |
 
 ## Vulkan 代理 / Vulkan proxy (`native_bridge_support/`)
 

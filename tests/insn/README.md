@@ -139,7 +139,10 @@ in the summary.
 The signal frame must contain the instruction PC, appropriate si_addr/code,
 fixed X0–X30/SP/NZCV and all 32 vector registers plus FPSR/FPCR. The
 pinned receipts decide where translated-tier installation needs proving.
-The negative control corrupts the expected faulting PC. Application-level
+All 371 fixed trap cases now require the architectural signal and code.
+BRK must deliver SIGTRAP with TRAP_BRKPT. UDF, ordinary HLT and the reserved
+DP1 samples must deliver SIGILL with ILL_ILLOPC. The negative control
+corrupts the expected faulting PC. Application-level
 KATs use the same static OpenSSL executable on all five targets; those KATs
 do not by themselves prove which CPU backend OpenSSL selected. Individual SIMD
 tests independently check exact instruction encodings. EL0 feature probes
@@ -192,6 +195,14 @@ be advertised by either HWCAP2 or the guest's ARM Features list. A newly
 executing word is red until it has a numerical descriptor. Independent ID
 register, cache and clock checks use each target's own reported capabilities.
 
+The 1,164 QEMU-only SME cases still require the complete guest SIGILL
+frame, the exact faulting PC and a positive QEMU result. The six CSSC
+cases and these SME cases remain in `known-sigill.txt` as missing support.
+For CSSC, LSFE and TMOP, `a7-optional-frames.tsv` pins both reference
+frames. The guest must match the native fault frame with its own cpuinfo
+observation. The 23 LSFE and eight TMOP cases that faulted on both
+references are counted as confirmed exceptions.
+
 The additional fixed SME register words are classified by their individual
 SME/SME2/FP8/SMOP4 or combined ISA promises, not merely by the broad SME bit.
 Only pre-reviewed forms are emitted. For the memory forms each base register
@@ -210,7 +221,7 @@ undefined receipts. A decoder report is never a substitute for a guest frame.
 The MTE probes are register-only; they do not dereference a tagged pointer or
 change any tag protection. Only IRG (with all tags excluded, a deterministic
 input) is run, and its error is listed. SUBP, SUBPS and GMI are **not run**:
-`a7-pending.tsv` records what was seen and what is missing for each. This paragraph describes the A7 signal-frame fixtures; the reviewed A3 mem-order register-value fixtures are independent and cannot fill the pending signal-frame cases. In the combined inventory IRG retains the ordinary "9ac21020" key and the existing, separately measured frame uses "9ac21020-mte-frame" (same raw word; the frame table is unchanged). The word contributes to decoder/corpus coverage only once. PACGA checks the architecturally zero
+`a7-pending.tsv` records what was seen and what is missing for each. This paragraph describes the A7 signal-frame fixtures; the reviewed A3 mem-order register-value fixtures are independent and cannot fill the pending signal-frame cases. In the combined inventory IRG retains the ordinary "9ac21020" key and the existing, separately measured frame uses "9ac21020-mte-frame" (same raw word). The IRG value error remains pinned with the following BRK at PC + 4 and code 1. The word contributes to decoder/corpus coverage only once. PACGA checks the architecturally zero
 lower half and deterministic output within one process without exporting its
 code or key. This is explicitly property-only; a full independent numerical
 PACGA expected value remains an open item rather than a false value pass.

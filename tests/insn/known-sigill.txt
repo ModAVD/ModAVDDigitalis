@@ -729,8 +729,8 @@
 6fbd8185 lite-translate-or-interpret native+qemu
 6fbd8185 two-gear native+qemu
 # A7 reviewed exact guest SIGILL and independent source: SME sites from run 52203824447, CSSC and
-# user register reads from run 52250665066. Registers were unchanged. These are real guest SIGILLs
-# even where si_code differs: neither a value pass nor a signal-ABI pass.
+# user register reads from run 52250665066. These SIGILLs still indicate missing support.
+# The trap probes independently require the complete architectural frame.
 80000000 interpret-only qemu
 80000000 lite-translate-or-interpret qemu
 80000000 two-gear qemu

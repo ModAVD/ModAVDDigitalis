@@ -1,0 +1,151 @@
+diff --git a/kernel_api/arm64/file_lookup_test.cc b/kernel_api/arm64/file_lookup_test.cc
+index 5c0876b..a5ab867 100644
+--- a/kernel_api/arm64/file_lookup_test.cc
++++ b/kernel_api/arm64/file_lookup_test.cc
+@@ -177,5 +177,71 @@ TEST_F(Arm64FileLookupTest, MainExecutableRetainsItsLinkIdentity) {
+   CheckOpen(AT_FDCWD, pid_path, regular_.c_str());
+ }
+ 
++TEST_F(Arm64FileLookupTest, Pipe2PacketModeAndInvalidFlags) {
++  constexpr int kGuestDirect = 0200000;
++  constexpr int kGuestDirectory = 040000;
++  int fds[2];
++  auto pipe = [&](int flags) {
++    state_.cpu.x[8] = 59;  // ARM64 pipe2
++    state_.cpu.x[0] = reinterpret_cast<uint64_t>(fds);
++    state_.cpu.x[1] = flags;
++    RunGuestSyscall(&state_);
++    return static_cast<int64_t>(state_.cpu.x[0]);
++  };
++  for (int flags : {kGuestDirectory, kGuestDirectory | kGuestDirect, kGuestDirect | 1}) {
++    ASSERT_EQ(pipe(flags), -EINVAL);
++  }
++  ASSERT_EQ(pipe(kGuestDirect | O_CLOEXEC | O_NONBLOCK), 0);
++  for (int fd : fds) {
++    EXPECT_EQ(fcntl(fd, F_GETFD), FD_CLOEXEC);
++    EXPECT_NE(fcntl(fd, F_GETFL) & O_NONBLOCK, 0);
++  }
++  // A short packet read discards the rest of that packet.
++  EXPECT_EQ(write(fds[1], "ab", 2), 2);
++  EXPECT_EQ(write(fds[1], "c", 1), 1);
++  char value = 0;
++  EXPECT_EQ(read(fds[0], &value, 1), 1);
++  EXPECT_EQ(value, 'a');
++  EXPECT_EQ(read(fds[0], &value, 1), 1);
++  EXPECT_EQ(value, 'c');
++  close(fds[0]);
++  close(fds[1]);
++}
++
++TEST_F(Arm64FileLookupTest, OpenFileDescriptionLocks) {
++  auto lock = [&](int fd, int cmd, struct flock* range) {
++    state_.cpu.x[8] = 25;  // ARM64 fcntl
++    state_.cpu.x[0] = fd;
++    state_.cpu.x[1] = cmd;
++    state_.cpu.x[2] = reinterpret_cast<uint64_t>(range);
++    RunGuestSyscall(&state_);
++    return static_cast<int64_t>(state_.cpu.x[0]);
++  };
++  int owner = open(regular_.c_str(), O_RDWR | O_CLOEXEC);
++  ASSERT_GE(owner, 0);
++  int other = open(regular_.c_str(), O_RDWR | O_CLOEXEC);
++  ASSERT_GE(other, 0);
++  struct flock range = {};
++  range.l_type = F_WRLCK;
++  range.l_whence = SEEK_SET;
++  range.l_start = 1LL << 33;
++  range.l_len = 7;
++  EXPECT_EQ(lock(owner, F_OFD_GETLK, nullptr), -EFAULT);
++  EXPECT_EQ(lock(owner, F_OFD_SETLK, &range), 0);
++  struct flock query = range;
++  EXPECT_EQ(lock(other, F_OFD_GETLK, &query), 0);
++  EXPECT_EQ(query.l_type, F_WRLCK);
++  EXPECT_EQ(query.l_pid, -1);
++  EXPECT_EQ(query.l_start, range.l_start);
++  EXPECT_EQ(query.l_len, range.l_len);
++  range.l_type = F_UNLCK;
++  EXPECT_EQ(lock(owner, F_OFD_SETLKW, &range), 0);
++  query.l_pid = 0;
++  EXPECT_EQ(lock(other, F_OFD_GETLK, &query), 0);
++  EXPECT_EQ(query.l_type, F_UNLCK);
++  close(other);
++  close(owner);
++}
++
+ }  // namespace
+ }  // namespace berberis
+diff --git a/kernel_api/arm64/syscall_emulation.cc b/kernel_api/arm64/syscall_emulation.cc
+index e413be8..f3d2077 100644
+--- a/kernel_api/arm64/syscall_emulation.cc
++++ b/kernel_api/arm64/syscall_emulation.cc
+@@ -39,6 +39,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/instrument/syscall.h"
+ #include "berberis/kernel_api/main_executable_real_path_emulation.h"
++#include "berberis/kernel_api/open_emulation.h"
+ #include "berberis/kernel_api/runtime_bridge.h"
+ #include "berberis/kernel_api/syscall_emulation_common.h"
+ 
+@@ -58,6 +59,7 @@ namespace {
+ // differ — e.g. guest futex is 98 while host x86_64 __NR_futex is 202 — and must
+ // never be used to match guest_nr here. Named so the hot-syscall special-cases
+ // below read by name (mirrors kGuestO* in open_emulation.cc).
++constexpr long kGuestNrPipe2 = 59;           // asm-generic __NR_pipe2
+ constexpr long kGuestNrFutex = 98;           // asm-generic __NR_futex
+ constexpr long kGuestNrClockGettime = 113;   // asm-generic __NR_clock_gettime
+ constexpr long kGuestNrUname = 160;          // asm-generic __NR_uname
+@@ -343,9 +345,15 @@ void RunGuestSyscall(ThreadState* state) {
+     }
+   }
+ 
++  // ARM64 swaps O_DIRECT and O_DIRECTORY. Translate both directions so
++  // pipe2 still rejects O_DIRECTORY, and leave unknown bits for the kernel.
++  long arg2 = state->cpu.x[1];
++  if (guest_nr == kGuestNrPipe2) {
++    arg2 = ToHostOpenFlags(static_cast<int>(arg2));
++  }
+   long result = RunGuestSyscallImpl(guest_nr,
+                                     state->cpu.x[0],
+-                                    state->cpu.x[1],
++                                    arg2,
+                                     (guest_nr == kGuestNrFutex) ? futex_arg3 : state->cpu.x[2],
+                                     state->cpu.x[3],
+                                     state->cpu.x[4],
+diff --git a/kernel_api/arm64/syscall_emulation_arch.cc b/kernel_api/arm64/syscall_emulation_arch.cc
+index 973da1b..bcc31f5 100644
+--- a/kernel_api/arm64/syscall_emulation_arch.cc
++++ b/kernel_api/arm64/syscall_emulation_arch.cc
+@@ -14,7 +14,10 @@
+  * limitations under the License.
+  */
+ 
++#include <fcntl.h>
+ #include <sys/stat.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ 
+ #include <cstddef>
+ #include <tuple>
+@@ -27,8 +30,20 @@
+ 
+ namespace berberis {
+ 
+-std::tuple<bool, int> GuestFcntlArch(int, int, long) {
+-  return {false, -1};
++std::tuple<bool, int> GuestFcntlArch(int fd, int cmd, long arg) {
++  // ARM64 and x86_64 use the same OFD commands and LP64 flock layout.
++  // Keep the pointer in the kernel for GETLK writeback and EFAULT.
++  static_assert(F_OFD_GETLK == 36 && F_OFD_SETLK == 37 && F_OFD_SETLKW == 38);
++  static_assert(sizeof(struct flock) == 32 && offsetof(struct flock, l_start) == 8 &&
++                offsetof(struct flock, l_len) == 16 && offsetof(struct flock, l_pid) == 24);
++  switch (cmd) {
++    case F_OFD_GETLK:
++    case F_OFD_SETLK:
++    case F_OFD_SETLKW:
++      return {true, static_cast<int>(syscall(__NR_fcntl, fd, cmd, arg))};
++    default:
++      return {false, -1};
++  }
+ }
+ 
+ std::tuple<bool, int> PtraceForGuestArch(int, pid_t, void*, void*) {

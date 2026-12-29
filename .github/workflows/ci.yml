@@ -1059,34 +1059,9 @@ jobs:
         if: ${{ always() && matrix.mode == 'interpret-only' && matrix.category == 'syscalls' && steps.compare_programs.outcome != 'skipped' }}
         run: |
           set -euo pipefail
-          cp -a actual actual-known-negative
-          python3 -I -B - <<'PY'
-          from pathlib import Path
-          import struct
-
-          root = Path('actual-known-negative')
-          def change_record(file, nr, case, actual, replacement):
-              path = root / file
-              raw = bytearray(path.read_bytes())
-              matches = [i for i, row in enumerate(struct.iter_unpack('<IIqII', raw))
-                         if row == (nr, case, actual, 0, 0)]
-              assert len(matches) == 1, (file, nr, case)
-              struct.pack_into('<q', raw, 24 * matches[0] + 8, replacement)
-              path.write_bytes(raw)
-
-          change_record('pipe2-1.bin', 59, 10, -22, 0)    # unexpected pass
-          change_record('fcntl-3.bin', 25, 60, -38, -22) # different wrong errno
-          for file, before, after in (
-              ('fstat-2.err', 'fault_addr=0x1,', 'fault_addr=0x2,'),
-              ('openat-2.err', 'Guest signal 11', 'Missing guest signal evidence 11'),
-          ):
-              path = root / file
-              raw = path.read_text()
-              assert raw.count(before) == 1, file
-              path.write_text(raw.replace(before, after))
-          PY
+          python3 -I -B tests/programs/known-negative.py
           failure=0
-          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+          python3 -I -B checker-known-negative/check.py compare tests/programs/expectations.json \
             artifacts/programs-inventory.json reference/native actual-known-negative \
             --mode interpret-only --category syscalls > known-negative.log 2>&1 || failure=$?
           cat known-negative.log

@@ -1,0 +1,356 @@
+diff --git a/cpu_emulation/decoder/arm64_test/decoder_test.cc b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+index c2c00b5..8ea78e1 100644
+--- a/cpu_emulation/decoder/arm64_test/decoder_test.cc
++++ b/cpu_emulation/decoder/arm64_test/decoder_test.cc
+@@ -260,6 +260,7 @@ class Recorder {
+   void TestAndBranch(const Decoder::TestAndBranchArgs&) { name = "TestAndBranch"; }
+   void Svc(const Decoder::SvcArgs&) { name = "Svc"; }
+   void Brk(uint16_t) { name = "Brk"; }
++  void Hlt(uint16_t) { name = "Hlt"; }
+   void Mrs(const Decoder::MrsArgs& a) {
+     name = "Mrs";
+     rd = a.dst;
+@@ -327,6 +328,13 @@ Recorder Decode(uint32_t enc) {
+   return rec;
+ }
+ 
++TEST(Arm64DecoderTest, ExceptionGeneration) {
++  EXPECT_STREQ(Decode(0xd4200020).name, "Brk");
++  EXPECT_STREQ(Decode(0xd4400000).name, "Hlt");
++  EXPECT_STREQ(Decode(0xd4200004).name, "Undefined");
++  EXPECT_STREQ(Decode(0xd4000005).name, "Undefined");
++}
++
+ TEST(Arm64DecoderTest, InstructionSynchronizationBarrier) {
+   for (uint32_t imm = 0; imm < 16; ++imm) {
+     EXPECT_STREQ(Decode(0xd50330df | (imm << 8)).name, "Isb") << imm;
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+index d46aa33..8c42953 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/decoder.h
+@@ -2339,6 +2339,11 @@ class Decoder {
+     uint16_t imm16 = GetBits<5, 16>();
+     uint8_t ll = GetBits<0, 2>();
+ 
++    // Reserved encodings must not alias SVC or BRK.
++    if (GetBits<2, 3>() != 0) {
++      Undefined();
++      return;
++    }
+     // SVC: opc=000, ll=01
+     if (opc == 0b000 && ll == 0b01) {
+       const SvcArgs args = {
+@@ -2347,16 +2352,12 @@ class Decoder {
+       insn_consumer_->Svc(args);
+       return;
+     }
+-    // BRK (opc=001, ll=00) and HLT (opc=010, ll=00) are
+-    // breakpoint-class instructions; both deliver a synchronous SIGTRAP to the
+-    // guest (so debuggers and sanitizers — HWASan, UBSan trap-on-error — see a
+-    // breakpoint at the guest PC rather than an illegal-instruction abort).
+     if (opc == 0b001 && ll == 0b00) {  // BRK
+       insn_consumer_->Brk(imm16);
+       return;
+     }
+-    if (opc == 0b010 && ll == 0b00) {  // HLT — same SIGTRAP path as BRK
+-      insn_consumer_->Brk(imm16);
++    if (opc == 0b010 && ll == 0b00) {  // HLT
++      insn_consumer_->Hlt(imm16);
+       return;
+     }
+     // HVC (opc=000, ll=10), SMC (opc=000, ll=11) and DCPS1-3 (opc=101) are
+diff --git a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+index 27754bb..17fb8bd 100644
+--- a/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -264,6 +264,9 @@ class SemanticsPlayer {
+     listener_->Brk(imm);
+   }
+ 
++  // Linux EL0 treats HLT as an illegal instruction, not a breakpoint.
++  void Hlt(uint16_t /*imm*/) { listener_->Undefined(); }
++
+   void Mrs(const typename Decoder::MrsArgs& args) {
+     Register result = listener_->Mrs(args.sysreg);
+     SetRegOrIgnore(args.dst, result);
+diff --git a/cpu_emulation/interpreter/arm64/interpreter.h b/cpu_emulation/interpreter/arm64/interpreter.h
+index f9a739c..9d3bafe 100644
+--- a/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -21,6 +21,7 @@
+ #include <bit>
+ #include <chrono>
+ #include <cmath>
++#include <csignal>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+@@ -530,15 +531,9 @@ class Interpreter {
+     RunGuestSyscall(state_);
+   }
+ 
+-  // BRK #imm: software breakpoint. Deliver a synchronous
+-  // SIGTRAP at the current guest PC (the BRK), then stop the interpreter batch
+-  // so the host signal handler routes it to the guest's SIGTRAP action. The
+-  // guest PC stays at the BRK (insn_addr is not advanced), matching the
+-  // architectural behaviour debuggers and sanitizers rely on.
+   void Brk(uint16_t /*imm*/) {
+     CHECK(!exception_raised_);
+-    BreakpointInsn(GetInsnAddr());
+-    exception_raised_ = true;
++    InstructionTrap(SIGTRAP);
+   }
+ 
+   Register Mrs(Decoder::SystemReg sysreg) {
+@@ -3398,9 +3393,20 @@ class Interpreter {
+     RunIcIvau(state_->cpu.x[rt]);
+   }
+ 
+-  void Undefined() {
+-    UndefinedInsn(GetInsnAddr());
++  void Undefined() { InstructionTrap(SIGILL); }
++
++  void InstructionTrap(uint8_t signo) {
+     exception_raised_ = true;
++    // FinalizeInsn leaves the PC unchanged. Let the dispatcher deliver the
++    // trap before executing another guest instruction, even in a handler.
++    if (state_->pending_signals_status.load(std::memory_order_relaxed) != kPendingSignalsDisabled) {
++      state_->instruction_signal = signo;
++      state_->pending_signals_status.store(kPendingSignalsPresent, std::memory_order_relaxed);
++    } else if (signo == SIGTRAP) {
++      BreakpointInsn(GetInsnAddr());
++    } else {
++      UndefinedInsn(GetInsnAddr());
++    }
+   }
+ 
+   //
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
+index ab1b116..804a557 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/decoder_objdump_diff_test.cc
+@@ -175,6 +175,7 @@ class Recorder {
+   void TestAndBranch(const Decoder::TestAndBranchArgs&) { h = "TestAndBranch"; }
+   void Svc(const Decoder::SvcArgs&) { h = "Svc"; }
+   void Brk(uint16_t) { h = "Brk"; }
++  void Hlt(uint16_t) { h = "Hlt"; }
+   void Mrs(const Decoder::MrsArgs&) { h = "Mrs"; }
+   void Msr(const Decoder::MsrArgs&) { h = "Msr"; }
+   void LogicalShiftedReg(const Decoder::LogicalShiftedRegArgs&) { h = "LogicalShiftedReg"; }
+diff --git a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index c56f208..1bae2e9 100644
+--- a/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -18799,24 +18799,21 @@ TEST_F(Arm64LiteTranslateRegionTest, BrkDeliversSigtrap) {
+   EXPECT_EQ(g_brk_signal, SIGTRAP);
+ }
+ 
+-// HLT is a breakpoint-class exception and shares BRK's synchronous-SIGTRAP
+-// path. HVC/SMC/DCPS1-3 are UNDEFINED at EL0 and deliver SIGILL. Each test
+-// confirms the opcode decodes and routes to a guest signal (never a translator
+-// abort). All reuse BrkTrapHandler (records the signal, then siglongjmps out).
+-TEST_F(Arm64LiteTranslateRegionTest, HltDeliversSigtrap) {
++// Linux user space sees HLT, HVC, SMC and DCPS as undefined instructions.
++TEST_F(Arm64LiteTranslateRegionTest, HltDeliversSigill) {
+   struct sigaction sa = {};
+   struct sigaction old_sa = {};
+   sa.sa_handler = BrkTrapHandler;
+   sigemptyset(&sa.sa_mask);
+-  ASSERT_EQ(sigaction(SIGTRAP, &sa, &old_sa), 0);
++  ASSERT_EQ(sigaction(SIGILL, &sa, &old_sa), 0);
+   static const uint32_t code[] = {0xD4400000u};  // HLT #0
+   state_.cpu.insn_addr = ToGuestAddr(code);
+   g_brk_signal = 0;
+   if (sigsetjmp(g_brk_jmp, 1) == 0) {
+     InterpretInsn(&state_);
+   }
+-  sigaction(SIGTRAP, &old_sa, nullptr);
+-  EXPECT_EQ(g_brk_signal, SIGTRAP);
++  sigaction(SIGILL, &old_sa, nullptr);
++  EXPECT_EQ(g_brk_signal, SIGILL);
+ }
+ 
+ TEST_F(Arm64LiteTranslateRegionTest, HvcDeliversSigill) {
+diff --git a/guest_os_primitives/guest_signal_handling.cc b/guest_os_primitives/guest_signal_handling.cc
+index 9a2be23..a956fa4 100644
+--- a/guest_os_primitives/guest_signal_handling.cc
++++ b/guest_os_primitives/guest_signal_handling.cc
+@@ -48,6 +48,7 @@
+ #include "berberis/guest_state/guest_state.h"
+ // endregion
+ #include "berberis/runtime_primitives/crash_reporter.h"
++#include "berberis/runtime_primitives/interpret_helpers.h"
+ #include "berberis/runtime_primitives/recovery_code.h"
+ 
+ #include "guest_signal_action.h"
+@@ -422,6 +423,46 @@ GuestSignalActionsTable* g_default_signal_actions;
+ 
+ const GuestAddr kFatalGuestHandlerStub = ToGuestAddr(&kFatalGuestHandlerStub);
+ 
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++// Only deliver a decoded instruction trap to a guest handler. Keep default
++// dispositions and the crash reporter on the existing host signal path.
++void DeliverInstructionTrap(GuestThread* thread, int signo) {
++  const GuestAddr pc = GetInsnAddr(GetCPUState(*thread->state()));
++  Guest_sigaction action{};
++  {
++    ScopedSignalBlocker blocked;
++    std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
++    auto& entry = thread->GetSignalActionsTable()->at(signo - 1);
++    const auto* sa = entry.TryGetGuestAction();
++    if (sa && sa->guest_sa_sigaction != kFatalGuestHandlerStub &&
++        !sigismember(blocked.old_mask(), signo)) {
++      action = *sa;
++      // The kernel normally resets a one-shot handler on signal entry.
++      if (action.sa_flags & SA_RESETHAND) {
++        Guest_sigaction reset{};
++        int error;
++        if (!entry.Change(signo, &reset, HandleHostSignal, nullptr, &error)) {
++          action = {};
++        }
++      }
++    }
++  }
++  if (action.guest_sa_sigaction == Guest_SIG_DFL) {
++    if (signo == SIGTRAP) {
++      BreakpointInsn(pc);
++    } else {
++      UndefinedInsn(pc);
++    }
++    return;
++  }
++  Guest_siginfo_t info{};
++  info.si_signo = signo;
++  info.si_code = signo == SIGTRAP ? int{TRAP_BRKPT} : int{ILL_ILLOPC};
++  info.si_addr = ToHostAddr<void>(pc);
++  ProcessGuestSignal(thread, &action, &info);
++}
++#endif
++
+ }  // namespace
+ 
+ void InitGuestSignalHandling() {
+@@ -598,6 +639,14 @@ void GuestThread::ProcessPendingSignalsImpl() {
+   // no pending signals status but with non-empty queue!
+   GetPendingSignalsStatusAtomic(*state_).store(kPendingSignalsEnabled, std::memory_order_relaxed);
+ 
++#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
++  // Consume before entering the handler, which may itself trap or longjmp.
++  if (int signo = state_->instruction_signal) {
++    state_->instruction_signal = 0;
++    DeliverInstructionTrap(this, signo);
++  }
++#endif
++
+   siginfo_t* signal_info;
+   while ((signal_info = pending_signals_.DequeueSignalUnsafe())) {
+     const Guest_sigaction* sa = FindSignalHandler(*signal_actions_.get(), signal_info->si_signo);
+@@ -607,7 +656,13 @@ void GuestThread::ProcessPendingSignalsImpl() {
+     // paths below saw guest values. Upstream converts at dequeue instead, in the
+     // branch this one replaces, so convert here -- once, ahead of both paths,
+     // because the SIGSYS arm rewrites si_syscall and is not idempotent.
+-    ConvertHostSiginfoToGuest(signal_info, state_);
++    // A real kill/tgkill carries sender credentials in the same union as
++    // si_addr. Do not overwrite them with the PC of the interrupted guest.
++    const bool sent = (signal_info->si_signo == SIGILL || signal_info->si_signo == SIGTRAP) &&
++                      !SI_FROMKERNEL(signal_info);
++    if (!sent || !sa || sa->guest_sa_sigaction == kFatalGuestHandlerStub) {
++      ConvertHostSiginfoToGuest(signal_info, state_);
++    }
+     if (sa && sa->guest_sa_sigaction == kFatalGuestHandlerStub) {
+       // InitGuestSignalHandling claims SIGSEGV/SIGILL/SIGBUS/SIGFPE with this
+       // stub so that HandleHostSignal runs first and restores a consistent
+diff --git a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+index f7de98a..998b724 100644
+--- a/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
++++ b/guest_state/arm64/include/berberis/guest_state/guest_state_arch.h
+@@ -68,6 +68,10 @@ struct ThreadState {
+   // the order: these loads, and host code, which relies on fences next to stores.
+   // Not in CPUState, where a guest signal handler's return would take it back.
+   bool is_stlr_fence_pending = false;
++
++  // A synchronous instruction trap stops the interpreter at the faulting PC.
++  // Only this thread can set or consume it, separately from host signals.
++  uint8_t instruction_signal = 0;
+ };
+ 
+ // The fence translated code left out, for host code.
+diff --git a/tests/ndk_program_tests/arm64/sigill_test.cc b/tests/ndk_program_tests/arm64/sigill_test.cc
+index 38f2e18..e1a7d07 100644
+--- a/tests/ndk_program_tests/arm64/sigill_test.cc
++++ b/tests/ndk_program_tests/arm64/sigill_test.cc
+@@ -18,14 +18,74 @@
+ 
+ #include <setjmp.h>
+ #include <signal.h>
++#include <sys/syscall.h>
+ #include <sys/ucontext.h>
++#include <unistd.h>
+ 
++#include <cstdint>
+ #include <cstdio>
++#include <initializer_list>
+ 
+ #include "berberis/ndk_program_tests/scoped_sigaction.h"
+ 
+ namespace {
+ 
++volatile sig_atomic_t g_sent;
++volatile sig_atomic_t g_signo;
++volatile sig_atomic_t g_code;
++volatile sig_atomic_t g_address_matches_pc;
++volatile sig_atomic_t g_sender;
++
++void CaptureInstructionSignal(int sig, siginfo_t* info, void* raw) {
++  g_signo = info->si_signo == sig ? sig : 0;
++  g_code = info->si_code;
++  if (g_sent) {
++    g_sender = info->si_pid;
++    return;
++  }
++  auto& pc = static_cast<ucontext_t*>(raw)->uc_mcontext.pc;
++  g_address_matches_pc = reinterpret_cast<uintptr_t>(info->si_addr) == pc;
++  pc += 4;
++}
++
++TEST(Signal, Arm64InstructionTrapsAndTgkill) {
++  struct sigaction sa{};
++  sa.sa_flags = SA_SIGINFO;
++  sigemptyset(&sa.sa_mask);
++  sa.sa_sigaction = CaptureInstructionSignal;
++  ScopedSigaction ill(SIGILL, &sa);
++  ScopedSigaction trap(SIGTRAP, &sa);
++
++  g_sent = 0;
++  asm volatile(".inst 0x00000001");  // udf #1
++  EXPECT_EQ(g_signo, SIGILL);
++  EXPECT_EQ(g_code, ILL_ILLOPC);
++  EXPECT_EQ(g_address_matches_pc, 1);
++  g_signo = 0;
++  asm volatile("hlt #0");
++  EXPECT_EQ(g_signo, SIGILL);
++  EXPECT_EQ(g_code, ILL_ILLOPC);
++  EXPECT_EQ(g_address_matches_pc, 1);
++  g_signo = 0;
++  asm volatile(".inst 0xd4200004");  // reserved, not BRK
++  EXPECT_EQ(g_signo, SIGILL);
++  EXPECT_EQ(g_code, ILL_ILLOPC);
++  EXPECT_EQ(g_address_matches_pc, 1);
++  asm volatile("brk #1");
++  EXPECT_EQ(g_signo, SIGTRAP);
++  EXPECT_EQ(g_code, TRAP_BRKPT);
++  EXPECT_EQ(g_address_matches_pc, 1);
++
++  g_sent = 1;
++  for (int sig : {SIGILL, SIGTRAP}) {
++    g_signo = 0;
++    ASSERT_EQ(syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), sig), 0);
++    EXPECT_EQ(g_signo, sig);
++    EXPECT_EQ(g_code, SI_TKILL);
++    EXPECT_EQ(g_sender, getpid());
++  }
++}
++
+ sigjmp_buf g_recover_arm64;
+ 
+ extern "C" char illegal_instruction_arm64;

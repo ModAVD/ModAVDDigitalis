@@ -156,20 +156,10 @@ removed or changed. When a change is really needed, add an entry to
 `reason`; `observation_snapshot` in check.py defines the snapshot fields. An entry already present in BASE is never active again; it may remain or be removed,
 and Git history preserves its review reason. Neither choice re-authorizes it.
 
-The B1 review audit traced openat through `open_emulation.cc`, ARM64 flag
-conversion and main-executable path handling (proc maps/cpuinfo, paths and
-redirect/nonredirect branches). fstat and close include emulated maps fd
-state, signal/fork bookkeeping and Android-only fdsan branches; newfstatat
-includes executable-link routing. fcntl includes Linux UAPI commands in the
-default ENOSYS branch, flag conversion and host ABI conditional paths. The
-three existing POSIX lock names now explicitly say return, and the self-owned
-l_type result remains separately measured; another process verifying the
-actual byte-range lock held/released is still pending. epoll_ctl/pwait include
-null/non-null and successful/error buffer conversion paths. The generated
-read/write/lseek/pipe2/epoll_create1/exit_group routes are direct host syscalls;
-there are no additional translator-specific branch bodies for those six in
-this pinned source. Android-only branches remain named pending, not passed
-by the Linux host runner.
+The ARM64 guest translates pipe2 flags before dispatch. fcntl forwards
+the three OFD lock commands with the LP64 flock layout. File metadata
+and epoll event conversions check the guest buffer before reporting success.
+The Linux runner still leaves Android-only branches pending.
 
 ## Named cases, categories and real process/thread observations (batch 2)
 
@@ -177,7 +167,7 @@ The specification now declares each case independently in `expectations.json`:
 a stable arbitrary name, guest argument, category, coverage children, and the
 expected termination `{"code": n}` or `{"signal": n}`. Every declared child has
 one or more exact observed records or a covered case exit. The old 37 selectors
-and 184 observations retain their labels and 57 exact known-failure records.
+and 184 observations retain their labels. The initial run recorded 57 exact failures.
 A record's identity is now (case name, syscall number, observation number,
 thread, round). The raw guest wire format is little-endian `<IIqII>` (24 bytes).
 Each record is a separate write, preserving earlier values if a later record,
@@ -650,3 +640,16 @@ dependent on-stack and pointer failures are not suppressed or given
 variable-value exemptions. Known unexpected passes and other values
 still fail. A report-only negative mutation rejects a different pointer
 value. All previous 66 exact known errors stay unchanged.
+
+## Current program failures after #1018
+
+The three modes now check the native results for packet-mode pipes, OFD
+locks, four invalid file and epoll pointers, saved signal state, synchronous
+SIGILL and alternate stack aliasing. These 16 observations per mode retain
+their original criteria. Only the ten epoll_pwait discrepancies per mode
+remain in the active list. The batch counts above describe historical runs.
+
+The interpret-only negative control copies the real syscall transcripts
+and checker into separate directories. Only that copy receives four
+historical exceptions. It must reject a now-correct result, a changed
+errno, a fault at another address and an exit without signal evidence.
