@@ -217,6 +217,8 @@ class Decoder {
     kStgm,   // store tag multiple — NOP without MTE backing
     kStzgm,  // store tag multiple + zero block — tag NOP; block size is
              // GMID_EL1-defined (not emulated), so treated as a tag NOP
+    // Not FEAT_MTE, but it zeroes memory in the same way.
+    kDcZva,  // DC ZVA, Xt: zero the 64-byte block with the address in rt
   };
 
   struct MteLoadStoreArgs {
@@ -511,6 +513,7 @@ class Decoder {
     // unzeroed.  Symptom: VkCapsViewer bucket-array corruption.
     kCtrEl0 = SysRegEncoding(3, 3, 0, 0, 1),    // CTR_EL0
     kDczidEl0 = SysRegEncoding(3, 3, 0, 0, 7),  // DCZID_EL0
+    kTpidrroEl0 = SysRegEncoding(3, 3, 13, 0, 3),  // TPIDRRO_EL0 (read-only at EL0)
     // MIDR_EL1. Read by code that decides whether to use vectorised fast paths;
     // returning a real ARM CPU id (Cortex-A53 here) keeps Bionic and
     // third-party compression libs (Facebook superpack, etc.) on the
@@ -2500,6 +2503,9 @@ class Decoder {
         // every indirect-branch entry point starts with a BTI guard
         // and all four mnemonics also appear as explicit inline-asm
         // probes — process must not SIGILL.
+        // CHKFEAT X16 (HINT #40) must leave X16 alone too: a bit that stays
+        // set means that the feature is off, and guarded control stack code
+        // then skips GCSPOPM and GCSSS1, which are undefined here.
         insn_consumer_->Nop();
         return;
       }
@@ -2585,6 +2591,18 @@ class Decoder {
       // riscv_flush_icache syscall; ARM64 has no such syscall.)
       if (op1 == 0b011 && crn == 0b0111 && op2 == 0b001) {
         switch (crm) {
+          case 0b0100:
+            // DC ZVA. DCZID_EL0.DZP prohibits it, and by the architecture it is then undefined.
+            // It zeroes a block all the same, on purpose: every Arm device permits it, so some
+            // programs never read DCZID_EL0. The size is the one they expect.
+            insn_consumer_->MteLoadStore({
+                .opcode = MteLoadStoreOpcode::kDcZva,
+                .rn = 0,
+                .rt = rt,
+                .imm = 0,
+                .op2 = 0b10,
+            });
+            return;
           case 0b0101:
             insn_consumer_->IcIvau(rt);
             return;
@@ -2599,9 +2617,8 @@ class Decoder {
             break;
         }
       }
-      // DC ZVA is undefined because DCZID_EL0.DZP prohibits it. As a NOP it would leave memory
-      // unchanged that the program expects to be zero. The others are DC operations of extensions
-      // that are not declared (DC CVADP, DC GVA, GCSPUSHM, ...), or not for user space (AT, TLBI).
+      // The others are DC operations of extensions that are not declared (DC CVADP, DC GVA,
+      // GCSPUSHM, ...), or not for user space (AT, TLBI).
       Undefined();
       return;
     }
@@ -3074,8 +3091,8 @@ class Decoder {
   // emulate; without this guard it would decode as an LDRS into Rt (where Rt
   // is the prefetch-type code, typically 0), silently clobbering the
   // destination register — observed clobbering X0 in libsuperpack-jni.so's
-  // Brotli/SP2 decompressor on Facebook startup. NOP it. (Pre/post-index has
-  // no prefetch form, so DecodeLoadStoreImmPostPreIndex does not check this.)
+  // Brotli/SP2 decompressor on Facebook startup. NOP it. (Pre/post-index and
+  // the unprivileged forms have no prefetch: the encoding is undefined there.)
   static bool IsPrfmEncoding(uint8_t size, uint8_t opc) {
     return size == 0b11 && opc == 0b10;
   }

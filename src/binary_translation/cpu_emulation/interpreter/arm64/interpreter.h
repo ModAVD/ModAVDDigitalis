@@ -583,6 +583,8 @@ class Interpreter {
     switch (sysreg) {
       case Decoder::SystemReg::kTpidrEl0:
         return state_->tls;
+      case Decoder::SystemReg::kTpidrroEl0:
+        return 0;  // Linux only uses it for the TLS of 32-bit programs.
       case Decoder::SystemReg::kNzcv: {
         // Convert internal flags to NZCV format: N[31] Z[30] C[29] V[28].
         uint32_t nzcv = 0;
@@ -609,8 +611,9 @@ class Interpreter {
         return 0x8444c004ULL;
       case Decoder::SystemReg::kDczidEl0:
         // DCZID_EL0: Data Cache Zero ID Register.
-        // DZP=1 (DC ZVA prohibited), BS=4 (log2 of 64-byte block)
-        return 0x10ULL;  // DZP=1: DC ZVA not available
+        // DZP=1: programs that ask use ordinary stores, which are translated. DC ZVA still
+        // works for those that do not ask, see Decoder::MteLoadStoreOpcode::kDcZva.
+        return 0x10ULL;
       case Decoder::SystemReg::kMidrEl1:
         // MIDR_EL1: Main ID Register. Cortex-A53 r0p4 layout.
         //   Implementer 0x41 ('A' = ARM Ltd)
@@ -1160,6 +1163,23 @@ class Interpreter {
         for (int i = 0; i < 32; i += 8) {
           if (FaultyStore(ToHostAddr<void>(ApplyTbi(aligned + i)), 8, 0)) {
             HandleMemoryFault(aligned + i);
+            return;
+          }
+        }
+        break;
+      }
+      case Decoder::MteLoadStoreOpcode::kDcZva: {
+        const uint64_t addr = (args.rt == 31) ? 0 : state_->cpu.x[args.rt];
+        // A fault reports the address in the register, not the start of the block. The block is
+        // within one page, so probe that byte, which becomes zero anyway.
+        if (FaultyStore(ToHostAddr<void>(ApplyTbi(addr)), 1, 0)) {
+          HandleMemoryFault(addr);
+          return;
+        }
+        const uint64_t block = addr & ~uint64_t{0x3F};
+        for (int i = 0; i < 64; i += 8) {
+          if (FaultyStore(ToHostAddr<void>(ApplyTbi(block + i)), 8, 0)) {
+            HandleMemoryFault(block + i);
             return;
           }
         }

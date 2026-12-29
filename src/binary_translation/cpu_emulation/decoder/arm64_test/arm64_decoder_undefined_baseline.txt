@@ -60,7 +60,6 @@ cpyp
 cpypn
 cpyprtrn
 cpypwtwn
-dc
 dcps1
 dcps2
 dcps3

@@ -19392,6 +19392,24 @@ TEST_F(Arm64LiteTranslateRegionTest, Stz2gNeedsNo32ByteAlignment) {
   }
 }
 
+// DC ZVA zeroes the 64-byte block around the address, whatever its low bits and top byte are.
+TEST_F(Arm64LiteTranslateRegionTest, DcZvaZeroesOneBlock) {
+  alignas(64) static uint8_t buf[192];
+  static const uint32_t zva[] = {0xD50B7421u};  // dc zva, x1
+  for (size_t offset : {size_t{64}, size_t{64 + 29}, size_t{127}}) {
+    memset(buf, 0xA5, sizeof(buf));
+    const uint64_t address = ToGuestAddr(&buf[offset]) | (uint64_t{0xB4} << 56);
+    state_.cpu.x[1] = address;
+    state_.cpu.insn_addr = ToGuestAddr(zva);
+    InterpretInsn(&state_);
+    EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(zva) + 4);
+    EXPECT_EQ(state_.cpu.x[1], address);
+    for (size_t i = 0; i < sizeof(buf); ++i) {
+      EXPECT_EQ(buf[i], i >= 64 && i < 128 ? 0 : 0xA5) << offset << " " << i;
+    }
+  }
+}
+
 // LDGM/STGM/STZGM (FEAT_MTE tag-block): without MTE
 // backing, LDGM reads tags as zero (Rt=0) and STGM/STZGM are tag NOPs.
 TEST_F(Arm64LiteTranslateRegionTest, LdgmStgmStzgmTagBlock) {
@@ -50405,6 +50423,14 @@ TEST_F(Arm64LiteTranslateRegionTest, MrsCounterTimer) {
   EXPECT_GT(t0, 0ULL);
   Interpret(0xd53be041U);  // mrs x1, cntvct_el0
   EXPECT_GE(state_.cpu.x[1], t0);
+}
+
+// Linux keeps zero there for 64-bit programs.
+TEST_F(Arm64LiteTranslateRegionTest, MrsReadOnlyThreadPointerIsZero) {
+  state_.cpu.x[1] = UINT64_MAX;
+  state_.tls = 0x1234;
+  Interpret(0xd53bd061U);  // mrs x1, tpidrro_el0
+  EXPECT_EQ(state_.cpu.x[1], 0ULL);
 }
 
 // Linux keeps the physical counter from user space.
