@@ -8421,14 +8421,30 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, NarrowToHalfRoundsOnce) {
        0x33800000387fffff,
        0x00007c0000010400,
        0x18},
+      // SCVTF and UCVTF from W1/X1, including a bit below binary64 precision.
+      {0x1ec2fc21, 3u << 22, 0x80000000, 1, 0xfbff, 0, 0x14},
+      {0x9ec30821, 0, (2049ULL << 51) + 1, 1, 0x3c01, 0, 0x10},
+      {0x9ec20021, 0, 0x8000000000000000, 1, 0xb800, 0, 0},
+      {0x1ec38021, kUp, 1, 1, 1, 0, 0x18},
+      {0x1ec38021, kUp | (1u << 19), 1, 1, 0, 0, 8},
+      {0x9ee203e1, kDown, 0xffff, 1, 0, 0, 0},  // SCVTF H1, XZR
+      {0x1ee30021, 0, 0xffffffff00000801, 1, 0x6800, 0, 0x10},
+      // In-place UCVTF V1.8H and SCVTF V1.4H.
+      {0x6e79d821, 0, 0x00007ffe7fffffff, 0x0003000200010000,
+       0x0000780078007c00, 0x420040003c000000, 0x14},
+      {0x0e79d821, 0, 0x000080000001ffff, 0x7fff, 0x0000f8003c00bc00, 0, 0},
   };
   for (const auto& c : kCases) {
     for (int tier = 0; tier != 3; ++tier) {
+      // Vector integer-to-half needs F16C in both JITs.
+      if (tier && !host_platform::kHasF16C &&
+          (c.insn == 0x6e79d821 || c.insn == 0x0e79d821)) continue;
       SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
       const GuestAddr pc = ToGuestAddr(&c.insn);
       state_.cpu.insn_addr = pc;
       state_.cpu.cached_fpcr = c.fpcr;
       state_.cpu.emulated_fpsr = kSticky;
+      state_.cpu.x[1] = c.lo;
       SetV128(&state_, 1, c.lo, c.hi);
       const auto saved = _mm_getcsr();
       _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, c.fpcr));

@@ -2132,9 +2132,31 @@
       //           the conversion correctly rounded.
       case Decoder::AdvSimdTwoRegMiscOpcode::kScvtfV:
       case Decoder::AdvSimdTwoRegMiscOpcode::kUcvtfV: {
-        if (args.is_fp16) { success_ = false; return; }
         const bool is_unsigned =
             (args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kUcvtfV);
+        if (args.is_fp16) {
+          if (!host_platform::kHasF16C) { success_ = false; return; }
+          // All 16-bit integers are exact in FP32. Only the last step rounds.
+          auto convert = [&](SimdRegister x) {
+            if (is_unsigned) as_.Pmovzxwd(x, x);
+            else as_.Pmovsxwd(x, x);
+            as_.Cvtdq2ps(x, x);
+            as_.Vcvtps2ph(x, x, int8_t{4});
+          };
+          auto lo = AllocTempSimdReg();
+          if (!success()) return;
+          as_.Movq(lo, {.base = Assembler::rbp, .disp = vn_off});
+          convert(lo);
+          if (args.q) {
+            auto hi = AllocTempSimdReg();
+            if (!success()) return;
+            as_.Movq(hi, {.base = Assembler::rbp, .disp = vn_off + 8});
+            convert(hi);
+            as_.Punpcklqdq(lo, hi);
+          }
+          as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, lo);
+          return;
+        }
         if ((args.size & 1) == 1) {
           // ---------------- FP64 .2D path ----------------
           if (!args.q) { success_ = false; return; }   // .1D reserved

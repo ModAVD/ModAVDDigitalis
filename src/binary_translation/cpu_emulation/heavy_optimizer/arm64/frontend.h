@@ -1122,6 +1122,7 @@ class HeavyOptimizerFrontend {
 
   void SetVRegNarrow(uint8_t rd, FpRegister narrowed, bool q);
   void EmitConvertToHalf(uint8_t rd, uint8_t rn, half_convert::Kind kind);
+  void EmitIntegerToHalf(uint8_t rd, uint8_t rn, uint32_t options);
 
   // Lower a scalar FP binary op through the guest-agnostic intrinsic layer.
   // kFunction is intrinsics::FAdd/FSub/FMul/FDiv<FloatN>; passing rm=DYN makes

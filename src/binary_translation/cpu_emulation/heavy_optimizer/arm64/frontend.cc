@@ -5583,19 +5583,24 @@ void HeavyOptimizerFrontend::FpCondSelect(uint8_t rd, uint8_t rn, uint8_t rm, ui
 // 2^-fbits; FCVTZS/FCVTZU pre-multiply the FP source by 2^+fbits). The scale is
 // an exact power-of-2 multiply, so the helpers' single-rounding CVTSI2 and
 // truncating-cvtt + saturation/NaN ladder carry through verbatim. Mirrors
-// lite_translator.h::FpFixedPointConversion. FP16 (ftype 0b1x) bails to lite.
+// lite_translator.h::FpFixedPointConversion. Integer to half rounds in EmitIntegerToHalf.
 void HeavyOptimizerFrontend::FpFixedPointConversion(const Decoder::FpFixedPointArgs& args) {
   if (!success()) {
     return;
   }
   using Op = Decoder::FpFixedPointOp;
-  if (args.ftype != 0b00 && args.ftype != 0b01) {
-    UndefinedReturningVoid(BailReason::kUnsupportedFpType);
-    return;
-  }
   const uint8_t fbits = args.fbits;
   if (fbits == 0 || fbits > (args.sf ? 64u : 32u)) {
     UndefinedReturningVoid();
+    return;
+  }
+  if (args.ftype == 0b11 && (args.op == Op::kScvtf || args.op == Op::kUcvtf)) {
+    EmitIntegerToHalf(args.rd, args.rn,
+                      half_convert::IntegerOptions(args.sf, args.op == Op::kUcvtf, fbits));
+    return;
+  }
+  if (args.ftype != 0b00 && args.ftype != 0b01) {
+    UndefinedReturningVoid(BailReason::kUnsupportedFpType);
     return;
   }
   const bool is_double = (args.ftype == 0b01);
@@ -5796,6 +5801,10 @@ void HeavyOptimizerFrontend::FpIntConversion(const Decoder::FpIntConvArgs& args)
         SetReg(args.rd, gp);
       }
     }
+    return;
+  }
+  if (args.ftype == 0b11 && args.rmode == 0 && (args.op == 0b010 || args.op == 0b011)) {
+    EmitIntegerToHalf(args.rd, args.rn, half_convert::IntegerOptions(args.sf, args.op == 0b011, 0));
     return;
   }
   // FMOV H <-> W/X is a raw 16-bit transfer. Neither direction needs F16C.
@@ -12628,13 +12637,34 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
     // no packed conversion of 64-bit integers: convert each lane.
     case Decoder::AdvSimdTwoRegMiscOpcode::kScvtfV:
     case Decoder::AdvSimdTwoRegMiscOpcode::kUcvtfV: {
-      if (args.is_fp16) {
-        UndefinedReturningVoid();
-        return;
-      }
       const bool is_unsigned =
           (args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kUcvtfV);
       FpRegister xn = GetVRegVector(args.rn, args.q);
+      if (args.is_fp16) {
+        if (!host_platform::kHasF16C) {
+          UndefinedReturningVoid();
+          return;
+        }
+        // Widen to FP32 exactly, then round once under MXCSR.RC.
+        auto convert = [&](FpRegister reg) {
+          auto x = reg.machine_reg();
+          if (is_unsigned) GenRaw<x86_64::PmovzxwdXRegXReg>(x, x);
+          else GenRaw<x86_64::PmovsxwdXRegXReg>(x, x);
+          GenRaw<x86_64::Cvtdq2psXRegXReg>(x, x);
+          GenRaw<x86_64::Vcvtps2phXRegXRegImm>(x, x, int8_t{4});
+        };
+        if (args.q) {
+          auto hi = AllocTempSimdReg();
+          GenRaw<x86_64::PshufdXRegXRegImm>(hi.machine_reg(), xn.machine_reg(), int8_t{0x0e});
+          convert(hi);
+          convert(xn);
+          GenRaw<x86_64::PunpcklqdqXRegXReg>(xn.machine_reg(), hi.machine_reg());
+        } else {
+          convert(xn);
+        }
+        SetVRegFull(args.rd, xn, args.q);
+        return;
+      }
       FpRegister result;
       if ((args.size & 1) == 1) {
         auto convert = [&](Register lane) {
@@ -17437,6 +17467,12 @@ void HeavyOptimizerFrontend::SetVRegFull(uint8_t reg, FpRegister value, bool q) 
   FpRegister merged = AllocTempSimdReg();
   GenRaw<x86_64::MovqXRegXReg>(merged.machine_reg(), value.machine_reg());
   builder_.GenSetSimd<16>(off, merged.machine_reg());
+}
+
+void HeavyOptimizerFrontend::EmitIntegerToHalf(uint8_t rd, uint8_t rn, uint32_t options) {
+  auto operands = std::tuple{x86_64::kMachineRegRBP, rn == 31 ? GetImm(0) : GetReg(rn), options};
+  auto [call, result] = builder_.GenCallImm(&half_convert::FromInteger, GetFlagsRegister(), operands);
+  SetVRegScalarFromGp(rd, result[0], /*is_double=*/false);
 }
 
 // Keep the usual FP32 conversion in generated code. VCVTPS2PH with

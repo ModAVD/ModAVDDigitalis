@@ -36,13 +36,18 @@ inline uint16_t Round(ThreadState* state,
                       uint16_t sign,
                       uint64_t magnitude,
                       int scale,
-                      bool alternative) {
+                      bool alternative,
+                      bool flush = false) {
   if (!magnitude) return sign;
   auto& fpsr = state->cpu.emulated_fpsr;
   const unsigned mode = (state->cpu.cached_fpcr >> 22) & 3;
   const bool away = mode == (sign ? 2u : 1u);
   const int exponent = 63 - std::countl_zero(magnitude) + scale;
   const bool tiny = exponent < -14;
+  if (tiny && flush) {
+    fpsr |= kUnderflow;  // FZ16 flushes before rounding, without IXC.
+    return sign;
+  }
   const int shift = (tiny ? -14 : exponent) - 10 - scale;
   uint64_t rounded;
   bool inexact = false;
@@ -122,6 +127,33 @@ inline void Run(ThreadState* state, uint32_t args) {
   const auto kind = static_cast<Kind>(args >> 10);
   const uint64_t result = Narrow(state, kind, state->cpu.v[(args >> 5) & 31]);
   dst = kind == kVectorHigh ? (__uint128_t{result} << 64) | static_cast<uint64_t>(dst) : result;
+}
+
+// Keep the entire integer and apply the fixed-point scale to its exponent.
+// Even binary64 can lose the low bit that decides a half-way case.
+constexpr uint32_t IntegerOptions(bool wide, bool is_unsigned, uint8_t fbits) {
+  return (wide << 8) | (is_unsigned << 7) | fbits;
+}
+
+inline uint32_t FromInteger(ThreadState* state, uint64_t raw, uint32_t options) {
+  const bool wide = options & 0x100;
+  const bool is_unsigned = options & 0x80;
+  const int fbits = options & 0x7f;
+  if (!wide) raw = is_unsigned ? static_cast<uint32_t>(raw) : uint64_t(int64_t(int32_t(raw)));
+  const bool negative = !is_unsigned && (raw >> 63);
+  const uint64_t magnitude = negative ? 0 - raw : raw;
+  return Round(state,
+               negative ? kSign : 0,
+               magnitude,
+               -fbits,
+               /*alternative=*/false,
+               state->cpu.cached_fpcr & (1u << 19));
+}
+
+inline void RunInteger(ThreadState* state, uint32_t args) {
+  const unsigned rn = (args >> 5) & 31;
+  const uint64_t raw = rn == 31 ? 0 : state->cpu.x[rn];
+  state->cpu.v[args & 31] = FromInteger(state, raw, args >> 10);
 }
 
 }  // namespace berberis::half_convert

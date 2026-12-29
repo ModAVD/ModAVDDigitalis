@@ -73,6 +73,17 @@
     as_.Movdqu({.base = Assembler::rbp, .disp = v_rd_off}, xmm);
   }
 
+  void EmitIntegerToHalf(uint8_t rd, uint8_t rn, uint32_t options) {
+    // RunInteger reads Xn from ThreadState. A previous instruction may
+    // still hold the latest value in a mapped register.
+    if (rn != 31 && IsRegMappingEnabled() && gp_maintainer_.IsMapped(rn)) {
+      const int32_t off = offsetof(ThreadState, cpu.x[0]) + rn * 8;
+      as_.Movq({.base = as_.rbp, .disp = off}, gp_maintainer_.GetMapped(rn));
+    }
+    CallFpHelper(half_convert::RunInteger,
+                 rd | (rn << 5) | (options << 10), CaptureCallerSavedRegs());
+  }
+
   // FP <-> fixed-point conversion (GPR↔FPR, FpFixedPoint encoding family).
   //
   //   SCVTF / UCVTF: signed/unsigned integer in Wn/Xn → FP in Sd/Dd,
@@ -86,17 +97,20 @@
   // Multiplication by a power of 2 is exact in IEEE-754 (it only biases
   // the exponent), so the single-rounding semantics of CVTSI2{SS,SD}
   // (int→FP) and the saturation classification post-CVTT (FP→int)
-  // carry through verbatim.
-  //
-  // FP16 (ftype != 00 && != 01) falls back to interpreter.
+  // carry through verbatim. Integer to half uses a single integer rounding.
   void FpFixedPointConversion(const Decoder::FpFixedPointArgs& args) {
     using Op = Decoder::FpFixedPointOp;
-    if (args.ftype != 0b00 && args.ftype != 0b01) {
+    const uint8_t fbits = args.fbits;
+    if (fbits == 0 || fbits > (args.sf ? 64u : 32u)) {
       success_ = false;
       return;
     }
-    const uint8_t fbits = args.fbits;
-    if (fbits == 0 || fbits > (args.sf ? 64u : 32u)) {
+    if (args.ftype == 0b11 && (args.op == Op::kScvtf || args.op == Op::kUcvtf)) {
+      EmitIntegerToHalf(args.rd, args.rn,
+                        half_convert::IntegerOptions(args.sf, args.op == Op::kUcvtf, fbits));
+      return;
+    }
+    if (args.ftype != 0b00 && args.ftype != 0b01) {
       success_ = false;
       return;
     }
@@ -528,6 +542,10 @@
     uint8_t rmode = args.rmode;
     uint8_t opcode = args.op;
 
+    if (args.ftype == 0b11 && args.rmode == 0 && (args.op == 0b010 || args.op == 0b011)) {
+      EmitIntegerToHalf(args.rd, args.rn, half_convert::IntegerOptions(args.sf, args.op == 0b011, 0));
+      return;
+    }
     // FMOV GP → FP: opcode=0b111, rmode=0b00
     if (rmode == 0b00 && opcode == 0b111) {
       SimdRegister xmm = AllocTempSimdReg();
