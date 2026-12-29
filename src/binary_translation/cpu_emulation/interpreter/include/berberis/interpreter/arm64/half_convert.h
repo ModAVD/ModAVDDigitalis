@@ -129,6 +129,41 @@ inline void Run(ThreadState* state, uint32_t args) {
   dst = kind == kVectorHigh ? (__uint128_t{result} << 64) | static_cast<uint64_t>(dst) : result;
 }
 
+enum class Direction { kDown, kUp, kZero };
+
+// Round a half directly to a signed or unsigned 16-, 32- or 64-bit integer.
+// FZ16 applies before the optional fixed-point scale, independently of FZ.
+inline uint64_t ToInteger(ThreadState* state,
+                          uint16_t bits,
+                          unsigned width,
+                          bool is_unsigned,
+                          Direction direction,
+                          int fbits = 0) {
+  const bool negative = bits & kSign;
+  const unsigned exponent = (bits >> 10) & 31;
+  const unsigned fraction = bits & 1023;
+  if (!exponent && (state->cpu.cached_fpcr & (1u << 19))) return 0;
+  const uint64_t mask = UINT64_MAX >> (64 - width);
+  const uint64_t limit = is_unsigned ? (negative ? 0 : mask) : (mask >> 1) + negative;
+  const uint64_t significand = exponent ? 1024 + fraction : fraction;
+  const int shift = static_cast<int>(exponent ? exponent : 1) - 25 + fbits;
+  auto& flags = state->cpu.emulated_fpsr;
+  // A normal significand has 11 bits. A larger shift overflows even Xd.
+  if (exponent != 31 && shift <= 53) {
+    uint64_t value = shift < 0 ? significand >> -shift : significand << shift;
+    const bool inexact = shift < 0 && (value << -shift) != significand;
+    if (inexact && direction == (negative ? Direction::kDown : Direction::kUp)) ++value;
+    if (value <= limit) {
+      if (inexact) flags |= kInexact;
+      return (negative ? -value : value) & mask;
+    }
+  }
+  // Invalid replaces inexact for this lane, preserving all earlier flags.
+  flags |= kInvalid;
+  if (exponent == 31 && fraction) return 0;
+  return (negative ? -limit : limit) & mask;
+}
+
 // Keep the entire integer and apply the fixed-point scale to its exponent.
 // Even binary64 can lose the low bit that decides a half-way case.
 constexpr uint32_t IntegerOptions(bool wide, bool is_unsigned, uint8_t fbits) {

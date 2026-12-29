@@ -145,13 +145,7 @@
   //   - either input NaN  -> default qNaN
   //   - (±0, ±inf) cross  -> +2.0 (unsigned — note: not ±2.0 like FMULX)
   //   - otherwise         -> single-rounded (2.0 - a*b) via VFNMADD231.
-  // FRSQRTS S/D uses EmitFrsqrts above. H uses a widened FP32 FMA.
-  // FRECPS / FRSQRTS strategy: build two masks (input_unord, special_mask)
-  // exactly like FMULX, then layered-select between fma_normal, the K_sat
-  // saturation constant (+2.0 / +1.5), and the default qNaN.  Saturation
-  // constant is sign-fixed positive here (no XOR-sign step).  NaN input must
-  // be replaced with the default qNaN even though FMA naturally propagates
-  // one of the input NaNs — the ARM ARM mandates the default-NaN payload.
+  // FRSQRTS S/D uses EmitFrsqrts above. HalfStep handles both H forms.
   //
   // FABD scalar (FP32/FP64) lowers to SUBSS/SUBSD followed by an AND with
   // the non-sign-bit mask (clear bit 31 / bit 63 of the result lane).  This
@@ -1629,18 +1623,11 @@
       as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
       return;
     }
-    // FP16 path is JIT-emitted for FCMxx / FACxx (mask out),
-    // FMULX (real-FP out), FABD (real-FP out), FRECPS (real-FP out), and
-    // FRSQRTS (real-FP out) via an F16C round-trip (each FP16 source lane is
-    // lifted to FP32 in xmm lane 0; the existing FP32 core runs unchanged;
-    // result narrowed back to FP16).  Mask-producing ops narrow with Packssdw
-    // (against a zero scratch); real-FP ops narrow with Vcvtps2ph (which also
-    // auto-zeroes the upper 64 bits of the dst xmm).
+    // Remaining half-precision operations use F16C.
     if (args.is_fp16 && !host_platform::kHasF16C) {
       success_ = false; return;
     }
-    if (args.is_fp16 && !is_cmp && !is_fmulx && !is_fabd && !is_frecps &&
-        !is_frsqrts) {
+    if (args.is_fp16 && !is_cmp && !is_fmulx && !is_fabd) {
       success_ = false; return;
     }
     if ((is_frecps || is_frsqrts) && !host_platform::kHasFMA) {
@@ -1794,25 +1781,17 @@
       return;
     }
 
-    if (is_frsqrts && !args.is_fp16) {
+    if (is_frsqrts) {
       EmitFrsqrts(args.rd, args.rn, args.rm, is_double, is_double ? 8 : 4);
       return;
     }
-    if (is_frecps || is_frsqrts) {
-      // Constants: K_fma (the additive in FMA(-a,b,K)) and K_sat (the
-      // saturation value when (0,inf) cross).
-      const int64_t k_fma_bits_d  = is_frecps ? int64_t{0x4000000000000000LL}
-                                              : int64_t{0x4008000000000000LL};
-      const int32_t k_fma_bits_s  = is_frecps ? int32_t{0x40000000}
-                                              : int32_t{0x40400000};
-      const int64_t k_sat_bits_d  = is_frecps ? int64_t{0x4000000000000000LL}
-                                              : int64_t{0x3FF8000000000000LL};
-      const int32_t k_sat_bits_s  = is_frecps ? int32_t{0x40000000}
-                                              : int32_t{0x3FC00000};
+    if (is_frecps) {
+      const int64_t k_fma_bits_d = 0x4000000000000000LL;
+      const int32_t k_fma_bits_s = 0x40000000;
+      const int64_t k_sat_bits_d = k_fma_bits_d;
+      const int32_t k_sat_bits_s = k_fma_bits_s;
       const int64_t qnan_bits_d   = int64_t{0x7FF8000000000000LL};
       const int32_t qnan_bits_s   = int32_t{0x7FC00000};
-      const int64_t two_bits_d    = int64_t{0x4000000000000000LL};
-      const int32_t two_bits_s    = int32_t{0x40000000};
 
       SimdRegister xmm_n = AllocTempSimdReg();
       SimdRegister xmm_m = AllocTempSimdReg();
@@ -1821,29 +1800,8 @@
       SimdRegister xmm_special = AllocTempSimdReg();
       if (!success()) { return; }
 
-      // FP16 lift via F16C round-trip — Pxor + Pinsrw +
-      // Vcvtph2ps widens each FP16 source lane to FP32 in xmm lane 0.  The
-      // existing FP32 FRECPS/FRSQRTS Newton-step core (Vfnmadd231ss of
-      // K_fma - a*b, plus a Divss-by-2 step for FRSQRTS, with K_sat blend on
-      // special_mask and qnan blend on input_unord) then runs unchanged on
-      // the lifted operands.  Lanes 1..3 of xmm_n / xmm_m stay FP32 +0 by
-      // Vcvtph2ps zero-fill, and all subsequent FP32-width primitives in the
-      // core preserve that upper-zero invariant (Mulss / Cmpunordps / Pand /
-      // Por / Vfnmadd231ss / Divss / Movd-zero-extended-into-xmm all leave
-      // lanes 1..3 == 0).  Divss of (lane0=fma_result, lanes1..3=+0) by
-      // (lane0=+2, lanes1..3=+0) is undefined per SSE — but Divss only writes
-      // lane 0 and leaves lanes 1..3 of the dst unchanged, so the upper
-      // zeroes survive.  The narrow at the store path uses Vcvtps2ph
-      // (real-FP output), not Packssdw (mask output).
-      const bool use_single = args.is_fp16 || !is_double;
-      if (args.is_fp16) {
-        as_.Pxor(xmm_n, xmm_n);
-        as_.Pinsrw(xmm_n, {.base = Assembler::rbp, .disp = src_n_off}, int8_t{0});
-        as_.Vcvtph2ps(xmm_n, xmm_n);
-        as_.Pxor(xmm_m, xmm_m);
-        as_.Pinsrw(xmm_m, {.base = Assembler::rbp, .disp = src_m_off}, int8_t{0});
-        as_.Vcvtph2ps(xmm_m, xmm_m);
-      } else if (is_double) {
+      const bool use_single = !is_double;
+      if (is_double) {
         as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
         as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
       } else {
@@ -1884,19 +1842,6 @@
         as_.Vfnmadd231sd(xmm_mul, xmm_n, xmm_m);
       }
 
-      // FRSQRTS: divide by 2 (exact one-exponent decrement).  Reuse xmm_n
-      // as scratch — a is no longer needed past this point.
-      if (is_frsqrts) {
-        if (use_single) {
-          as_.Movl(tmp_gpr, two_bits_s);
-          as_.Movd(xmm_n, tmp_gpr);
-          as_.Divss(xmm_mul, xmm_n);
-        } else {
-          as_.Movq(tmp_gpr, two_bits_d);
-          as_.Movq(xmm_n, tmp_gpr);
-          as_.Divsd(xmm_mul, xmm_n);
-        }
-      }
       // xmm_mul now holds fma_result.  xmm_n, xmm_m are free as scratch
       // (we reuse them as constant-load targets below).
 
@@ -1926,25 +1871,12 @@
       as_.Pandn(xmm_iu, xmm_n);           // xmm_iu = (NOT iu) AND result_first
       as_.Por(xmm_m, xmm_iu);             // xmm_m = result_final
 
-      // FP16 narrow via Vcvtps2ph (real-FP output, NOT a
-      // mask).  Rounds 4 FP32 lanes to 4 FP16 word lanes in dst xmm's low
-      // 64 bits and zero-fills the upper 64 bits.  Lanes 1..3 of xmm_m are
-      // FP32 +0 throughout the Pand/Por blend pipeline (the upper-zero
-      // invariant is preserved by all primitives above), so the narrowed
-      // word lanes 1..3 are 0x0000.  Full 128-bit Movdqu writes Vd[15:0] =
-      // FP16 result with Vd[127:16] = 0.
-      if (args.is_fp16) {
-        as_.Vcvtps2ph(xmm_m, xmm_m, int8_t{0});
-        as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_m);
+      as_.Pxor(xmm_n, xmm_n);
+      as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_n);
+      if (is_double) {
+        as_.Movsd({.base = Assembler::rbp, .disp = dst_off}, xmm_m);
       } else {
-        // Zero Vd above the result lane, then write the scalar lane 0.
-        as_.Pxor(xmm_n, xmm_n);
-        as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_n);
-        if (is_double) {
-          as_.Movsd({.base = Assembler::rbp, .disp = dst_off}, xmm_m);
-        } else {
-          as_.Movss({.base = Assembler::rbp, .disp = dst_off}, xmm_m);
-        }
+        as_.Movss({.base = Assembler::rbp, .disp = dst_off}, xmm_m);
       }
       return;
     }

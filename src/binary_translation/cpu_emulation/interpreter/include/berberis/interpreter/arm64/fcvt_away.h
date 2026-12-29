@@ -24,13 +24,22 @@ constexpr uint32_t PackFcvtAwayArgs(const Args& args) {
   return args.ftype | (args.sf << 2) | ((args.op & 1) << 3) | (args.rn << 4) | (args.rd << 9);
 }
 
-// FCVTAS and FCVTAU to a general register. Round the magnitude before
-// applying signed or unsigned saturation. No host arithmetic should depend
-// on FPCR.RMode or raise a spurious IXC on an integral or invalid input.
-inline uint64_t FcvtAway(ThreadState* state, uint32_t args, uint64_t bits) {
-  const unsigned type = args & 3;
-  const bool wide = args & 4;
-  const bool is_unsigned = args & 8;
+// SIMD scalar S and D use the same width for the input and the result.
+template <typename Args>
+constexpr uint32_t PackSimdFcvtAwayArgs(const Args& args) {
+  using O = decltype(args.opcode);
+  return args.size | (args.size << 2) | ((args.opcode == O::kFcvtau) << 3) |
+         (args.rn << 4) | (args.rd << 9);
+}
+
+// Round the magnitude before saturation, independently of FPCR.RMode.
+// FCVTN selects ties to even and FCVTA selects ties away from zero.
+inline uint64_t FcvtNearest(ThreadState* state,
+                            unsigned type,
+                            unsigned width,
+                            bool is_unsigned,
+                            bool ties_away,
+                            uint64_t bits) {
   const unsigned fraction = type == 3 ? 10 : type == 0 ? 23 : 52;
   const unsigned exponent = type == 3 ? 5 : type == 0 ? 8 : 11;
   const unsigned exp_mask = (1u << exponent) - 1;
@@ -49,7 +58,7 @@ inline uint64_t FcvtAway(ThreadState* state, uint32_t args, uint64_t bits) {
     return 0;
   }
 
-  const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
+  const uint64_t mask = UINT64_MAX >> (64 - width);
   const uint64_t bound = is_unsigned ? (negative ? 0 : mask) : (mask >> 1) + negative;
   const int power = static_cast<int>(biased) - static_cast<int>(exp_mask >> 1);
   uint64_t magnitude = 0;
@@ -59,10 +68,14 @@ inline uint64_t FcvtAway(ThreadState* state, uint32_t args, uint64_t bits) {
     if (power < -1) {
       inexact = true;
     } else if (power < static_cast<int>(fraction)) {
-      // The highest discarded bit alone decides ties away from zero.
+      // The shift is 1..53. At an exact midpoint only a retained
+      // odd low bit is incremented for round-to-even.
       const unsigned shift = static_cast<int>(fraction) - power;
-      magnitude = (significand >> shift) + ((significand >> (shift - 1)) & 1);
-      inexact = (significand & ((uint64_t{1} << shift) - 1)) != 0;
+      const uint64_t half = uint64_t{1} << (shift - 1);
+      const uint64_t remainder = significand & (2 * half - 1);
+      magnitude = significand >> shift;
+      if (remainder > half || (remainder == half && (ties_away || (magnitude & 1)))) ++magnitude;
+      inexact = remainder != 0;
     } else {
       magnitude = significand << (power - fraction);
     }
@@ -77,11 +90,21 @@ inline uint64_t FcvtAway(ThreadState* state, uint32_t args, uint64_t bits) {
   return (negative ? -bound : bound) & mask;
 }
 
+inline uint64_t FcvtAway(ThreadState* state, uint32_t args, uint64_t bits) {
+  return FcvtNearest(state, args & 3, (args & 4) ? 64 : 32, args & 8, true, bits);
+}
+
 inline void RunFcvtAway(ThreadState* state, uint32_t args) {
   const unsigned rd = args >> 9;
   const unsigned rn = (args >> 4) & 31;
   const uint64_t result = FcvtAway(state, args, static_cast<uint64_t>(state->cpu.v[rn]));
   if (rd != 31) state->cpu.x[rd] = result;
+}
+
+inline void RunSimdFcvtAway(ThreadState* state, uint32_t args) {
+  // V31 is an ordinary vector register. Read before writing for Vd == Vn.
+  const unsigned rn = (args >> 4) & 31;
+  state->cpu.v[args >> 9] = FcvtAway(state, args, static_cast<uint64_t>(state->cpu.v[rn]));
 }
 
 }  // namespace berberis
