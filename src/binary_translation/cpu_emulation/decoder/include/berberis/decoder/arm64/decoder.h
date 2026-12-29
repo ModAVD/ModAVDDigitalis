@@ -173,7 +173,7 @@ class Decoder {
   //   subps x0, x1, x2 = 0xbac20020  (sf=1, S=1, Rm=2,          opc=000000, Rn=1, Rd=0)
   enum class MteDataProcOpcode : uint8_t {
     kSubp = 0b000000,    // SUBP  Xd, Xn|SP, Xm|SP — 56-bit signed Rn - Rm
-    kIrg  = 0b000100,    // IRG   Xd|SP, Xn|SP{, Xm} — identity (no MTE)
+    kIrg  = 0b000100,    // IRG   Xd|SP, Xn|SP{, Xm} — tag 0 (no MTE)
     kGmi  = 0b000101,    // GMI   Xd, Xn|SP, Xm — pass-through Rm (no MTE)
     kSubps = 0b1000000,  // SUBPS Xd, Xn|SP, Xm|SP — SUBP + set NZCV
                          // (synthetic high bit; not on the wire)
@@ -2154,10 +2154,9 @@ class Decoder {
   }
 
   // ADDG/SUBG (add/subtract immediate, with tags).
-  // Encoding: sf=1 op S=0 100011 0 uimm6[21:16] xx uimm4[13:10] Rn Rd.
-  // Keep accepting bits 15:14 as in the existing ADDG/SUBG corpus.
+  // Encoding: sf=1 op S=0 100011 0 uimm6[21:16] 00 uimm4[13:10] Rn Rd.
   void DecodeAddSubImmTags() {
-    if (!GetBits<31, 1>() || GetBits<29, 1>()) {
+    if (!GetBits<31, 1>() || GetBits<29, 1>() || GetBits<14, 2>() != 0) {
       Undefined();
       return;
     }

@@ -129,9 +129,6 @@ three guest modes (`interpret-only`, `lite-translate-or-interpret`,
 - SHA512H, SHA512H2, SM3PARTW2, SM3TT1A and SM3TT1B: 66 encodings, 2,980
   fixed inputs per mode return a wrong Vd. `a7-known-values.tsv` binds each
   input by SHA-256 and gives the expected and actual bytes.
-- IRG with every tag excluded (`9ac21020`): the source register comes back
-  unchanged instead of with tag 0. `a7-known-mte-frames.tsv` holds the
-  complete frame.
 
 RMIF (`ba058749`) and the UMAX/UMIN immediate forms (`11c49525`, `11ce0923`)
 now match all 18 fixed inputs in each mode. The 54 records in
@@ -242,8 +239,8 @@ undefined receipts. A decoder report is never a substitute for a guest frame.
 
 The MTE probes are register-only; they do not dereference a tagged pointer or
 change any tag protection. Only IRG (with all tags excluded, a deterministic
-input) is run, and its error is listed. SUBP, SUBPS and GMI are **not run**:
-`a7-pending.tsv` records what was seen and what is missing for each. This paragraph describes the A7 signal-frame fixtures; the reviewed A3 mem-order register-value fixtures are independent and cannot fill the pending signal-frame cases. In the combined inventory IRG retains the ordinary "9ac21020" key and the existing, separately measured frame uses "9ac21020-mte-frame" (same raw word). The IRG value error remains pinned with the following BRK at PC + 4 and code 1. The word contributes to decoder/corpus coverage only once. PACGA checks the architecturally zero
+input) is run. SUBP, SUBPS and GMI are **not run**:
+`a7-pending.tsv` records what was seen and what is missing for each. This paragraph describes the A7 signal-frame fixtures; the reviewed A3 mem-order register-value fixtures are independent and cannot fill the pending signal-frame cases. In the combined inventory IRG retains the ordinary "9ac21020" key and the existing, separately measured frame uses "9ac21020-mte-frame" (same raw word). The frame ends at the following BRK, at PC + 4 with code 1. The word contributes to decoder/corpus coverage only once. PACGA checks the architecturally zero
 lower half and deterministic output within one process without exporting its
 code or key. This is explicitly property-only; a full independent numerical
 PACGA expected value remains an open item rather than a false value pass.
@@ -430,11 +427,9 @@ encoding of any other extension must raise SIGILL, unless the translator impleme
 anyway. `memory-known-outcomes.tsv` lists memory encodings where the ordinary comparison is
 not enough, and `known_outcomes.py` has the rules:
 
-- **Known errors.** The 45 ADDG and SUBG words come back with a value. The architecture
-  requires bits [15:14] of these instructions to be zero. Here they are not, so the words
-  must raise SIGILL even if the translator declares MTE one day. Arm and QEMU do. Each row
-  gives the outcome exactly, and each mode runs the word once, with the first fixed input and
-  without warming up.
+- **Known errors**, where the word comes back with a value or ends with another signal. There
+  are none now. A row gives the outcome exactly, and each mode runs the word once, with the
+  first fixed input and without warming up.
 - **`undefined`.** 13 FEAT_LSE128 and 21 FEAT_MOPS words that only QEMU runs, because the Arm
   runner lacks both extensions. The run requires SIGILL at the encoding in all three modes and
   a guest that does not declare the extension. This is reported apart, never as a value pass.
@@ -448,10 +443,10 @@ once and the row changes in the same pull request: it is removed if both referen
 SIGILL, and becomes `undefined` if only QEMU runs the word.
 
 The decoder used to ignore the bits that tell FEAT_LSUI, FEAT_LRCPC3, FEAT_LSE128 and
-FEAT_MOPS from older instructions: `LDAPUR B8,[X3,#-48]` ran as `LDR S8` (literal). 301 rows
-with both references, the 17 words of `memory-a9-known-returns.tsv` and 36 pending
-STTXR/STLTXR words now belong to the ordinary check that Arm, QEMU and the guest all raise
-SIGILL.
+FEAT_MOPS from older instructions: `LDAPUR B8,[X3,#-48]` ran as `LDR S8` (literal). It also
+ran ADDG and SUBG with bits [15:14] set, which must be zero. 346 rows with both references,
+the 17 words of `memory-a9-known-returns.tsv` and 36 pending STTXR/STLTXR words now belong to
+the ordinary check that Arm, QEMU and the guest all raise SIGILL.
 
 ### A3 closeout and exact unfinished inventory
 

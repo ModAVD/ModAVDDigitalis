@@ -23,6 +23,7 @@
 #
 # Regenerate the corpus with decoder/arm64_test/harvest_encodings.py.
 abs
+addg
 addha
 bfmla
 bfmlal
@@ -172,6 +173,7 @@ stnt1w
 sttnp
 sttp
 sttxr
+subg
 sumlall
 sumopa
 sumops

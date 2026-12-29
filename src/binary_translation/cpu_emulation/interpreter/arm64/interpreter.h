@@ -154,18 +154,16 @@ class Interpreter {
   // masking on write-back would corrupt the tag it expects to read back.
   static GuestAddr ApplyTbi(GuestAddr addr) { return addr & 0x00FF'FFFF'FFFF'FFFFULL; }
 
+  // The logical tag of FEAT_MTE.
+  static constexpr uint64_t kTagMask = uint64_t{0xF} << 56;
+
   // ADDG/SUBG (FEAT_MTE). The address part is Xn +/- the
-  // 16-byte-scaled offset; bits[59:56] are then replaced by the logical tag
-  // (start tag +/- uimm4, mod 16). Digitalis does not enforce MTE, so tag
-  // exclusion (GCR_EL1) is ignored — the tag nibble is updated arithmetically,
-  // keeping tagged-pointer math consistent under top-byte-ignore.
-  Register AddSubImmTags(bool is_sub, Register src, uint8_t uimm6, uint8_t uimm4) {
+  // 16-byte-scaled offset; bits[59:56] are then replaced by a tag that the
+  // process may use. Linux excludes every tag until the process enables MTE,
+  // which is not possible here, and the result then has tag 0.
+  Register AddSubImmTags(bool is_sub, Register src, uint8_t uimm6, uint8_t /*uimm4*/) {
     uint64_t offset = static_cast<uint64_t>(uimm6) << 4;
-    uint64_t addr = is_sub ? (src - offset) : (src + offset);
-    uint8_t start_tag = static_cast<uint8_t>((src >> 56) & 0xF);
-    uint8_t new_tag = static_cast<uint8_t>(
-        (is_sub ? (start_tag - uimm4) : (start_tag + uimm4)) & 0xF);
-    return (addr & ~(0xFULL << 56)) | (static_cast<uint64_t>(new_tag) << 56);
+    return (is_sub ? (src - offset) : (src + offset)) & ~kTagMask;
   }
 
   Register LogicalImm(Decoder::LogicalImmOpcode opcode, bool is_64bit,
@@ -1065,10 +1063,9 @@ class Interpreter {
         break;
       }
       case Decoder::MteDataProcOpcode::kIrg: {
-        // IRG Xd|SP, Xn|SP{, Xm}. With no MTE backing, the
-        // "random tag" is the existing tag bits of Rn — i.e., act as a
-        // move. The exclusion-mask in Rm is ignored.
-        uint64_t result = read_x_or_sp(args.src1);
+        // IRG Xd|SP, Xn|SP{, Xm}. Every tag is excluded, whatever Rm
+        // adds, so the "random" tag is 0. See AddSubImmTags.
+        uint64_t result = read_x_or_sp(args.src1) & ~kTagMask;
         if (args.dst == 31) {
           state_->cpu.sp = result;
         } else {

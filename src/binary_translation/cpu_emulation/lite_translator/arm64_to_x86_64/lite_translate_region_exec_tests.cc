@@ -20051,18 +20051,22 @@ TEST_F(Arm64LiteTranslateRegionTest, MmlaJitMatchesInterpreter) {
   check(usmmla);
 }
 
-// ADDG/SUBG (FEAT_MTE): add/sub a 16-byte-scaled offset to
-// the address and adjust the logical tag in bits[59:56]. Interpreter-only.
-TEST_F(Arm64LiteTranslateRegionTest, AddgSubgTagArithmetic) {
-  state_.cpu.x[1] = 0x0500000000001000ULL;  // tag 5, address 0x1000
+// ADDG/SUBG/IRG (FEAT_MTE): every tag is excluded, so the logical tag in
+// bits[59:56] of the result is 0. The other bits are kept. Interpreter-only.
+TEST_F(Arm64LiteTranslateRegionTest, AddgSubgIrgExcludeAllTags) {
+  state_.cpu.x[1] = 0xA500000000001000ULL;  // tag 5, address 0x1000
   static const uint32_t addg[] = {0x91810820u};  // addg x0, x1, #16, #2
   state_.cpu.insn_addr = ToGuestAddr(addg);
   InterpretInsn(&state_);
-  EXPECT_EQ(state_.cpu.x[0], 0x0700000000001010ULL);  // tag (5+2)=7, addr 0x1010
+  EXPECT_EQ(state_.cpu.x[0], 0xA000000000001010ULL);
   static const uint32_t subg[] = {0xD1820C20u};  // subg x0, x1, #32, #3
   state_.cpu.insn_addr = ToGuestAddr(subg);
   InterpretInsn(&state_);
-  EXPECT_EQ(state_.cpu.x[0], 0x0200000000000FE0ULL);  // tag (5-3)=2, addr 0xFE0
+  EXPECT_EQ(state_.cpu.x[0], 0xA000000000000FE0ULL);
+  static const uint32_t irg[] = {0x9AC21020u};  // irg x0, x1, x2
+  state_.cpu.insn_addr = ToGuestAddr(irg);
+  InterpretInsn(&state_);
+  EXPECT_EQ(state_.cpu.x[0], 0xA000000000001000ULL);
 }
 
 // Pure SUBP/SUBPS semantics (Arm A64): SignExtend address[55:0] individually,
