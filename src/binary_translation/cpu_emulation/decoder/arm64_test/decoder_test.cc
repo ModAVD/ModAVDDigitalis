@@ -673,6 +673,7 @@ TEST(Arm64DecoderTest, Mrs_SystemRegs) {
   };
   const Row rows[] = {
       {0xd53bd040, "mrs x0,tpidr_el0", Dec::SystemReg::kTpidrEl0, 0},
+      {0xd53bd060, "mrs x0,tpidrro_el0", Dec::SystemReg::kTpidrroEl0, 0},
       {0xd53b0021, "mrs x1,ctr_el0", Dec::SystemReg::kCtrEl0, 1},
       {0xd53b00e2, "mrs x2,dczid_el0", Dec::SystemReg::kDczidEl0, 2},
       {0xd53b4203, "mrs x3,nzcv", Dec::SystemReg::kNzcv, 3},

@@ -511,6 +511,7 @@ class Decoder {
     // unzeroed.  Symptom: VkCapsViewer bucket-array corruption.
     kCtrEl0 = SysRegEncoding(3, 3, 0, 0, 1),    // CTR_EL0
     kDczidEl0 = SysRegEncoding(3, 3, 0, 0, 7),  // DCZID_EL0
+    kTpidrroEl0 = SysRegEncoding(3, 3, 13, 0, 3),  // TPIDRRO_EL0 (read-only at EL0)
     // MIDR_EL1. Read by code that decides whether to use vectorised fast paths;
     // returning a real ARM CPU id (Cortex-A53 here) keeps Bionic and
     // third-party compression libs (Facebook superpack, etc.) on the

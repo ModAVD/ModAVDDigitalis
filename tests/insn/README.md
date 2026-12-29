@@ -115,7 +115,7 @@ reason for each: PACGA (property only), MTE signal frames and FP8 forms.
 registers and memory against native ARM and QEMU using pairwise fixed-edge
 and seeded random SIMD values. AES-128 and AES-256 additionally run a whole
 block and compare V0 to the published [FIPS 197 examples](https://csrc.nist.gov/pubs/fips/197/final).
-The EL0 NZCV/FPCR/FPSR/TPIDR_EL0 probes compare exact register values;
+The EL0 NZCV/FPCR/FPSR/TPIDR_EL0/TPIDRRO_EL0 probes compare exact register values;
 an FPCR write is followed immediately by FRINTI on a signed halfway operand.
 Use the same reference/check commands above, replacing the category with
 `crypto-aes-poly`, `crypto-sha-sm` or `sys-state-hints`. A probe being listed

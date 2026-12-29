@@ -50407,6 +50407,14 @@ TEST_F(Arm64LiteTranslateRegionTest, MrsCounterTimer) {
   EXPECT_GE(state_.cpu.x[1], t0);
 }
 
+// Linux keeps zero there for 64-bit programs.
+TEST_F(Arm64LiteTranslateRegionTest, MrsReadOnlyThreadPointerIsZero) {
+  state_.cpu.x[1] = UINT64_MAX;
+  state_.tls = 0x1234;
+  Interpret(0xd53bd061U);  // mrs x1, tpidrro_el0
+  EXPECT_EQ(state_.cpu.x[1], 0ULL);
+}
+
 // Linux keeps the physical counter from user space.
 TEST_F(Arm64LiteTranslateRegionTest, MrsPhysicalCounterDeliversSigill) {
   struct sigaction sa = {};
