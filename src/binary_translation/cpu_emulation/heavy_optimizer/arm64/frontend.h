@@ -38,6 +38,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_arch.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+#include "berberis/interpreter/arm64/half_convert.h"
 #include "berberis/intrinsics/intrinsics.h"
 #include "berberis/intrinsics/macro_assembler.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -1120,6 +1121,7 @@ class HeavyOptimizerFrontend {
   void SetVRegFull(uint8_t reg, FpRegister value, bool q);
 
   void SetVRegNarrow(uint8_t rd, FpRegister narrowed, bool q);
+  void EmitConvertToHalf(uint8_t rd, uint8_t rn, half_convert::Kind kind);
 
   // Lower a scalar FP binary op through the guest-agnostic intrinsic layer.
   // kFunction is intrinsics::FAdd/FSub/FMul/FDiv<FloatN>; passing rm=DYN makes

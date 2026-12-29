@@ -38,6 +38,7 @@
 #include "berberis/decoder/arm64/semantics_player.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/interpreter/arm64/half_convert.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/runtime_primitives/interpret_helpers.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -5473,14 +5474,9 @@ class Interpreter {
           memcpy(&state_->cpu.v[args.rd], &d, 8);
           return;
         }
-        case 0b000111: {  // FCVT Hd, Sn (single -> half) - approximate
-          // Store as half-precision using truncation to 16-bit float.
-          // For simplicity, store the lower 16 bits of the float representation.
-          uint16_t half = FpSingleToHalf(src);
-          state_->cpu.v[args.rd] = 0;
-          memcpy(&state_->cpu.v[args.rd], &half, 2);
+        case 0b000111:  // FCVT Hd, Sn
+          state_->cpu.v[args.rd] = half_convert::FromFloat(state_, std::bit_cast<uint32_t>(src));
           return;
-        }
         case 0b001000: result = Frint<0x08>(src); break;  // FRINTN
         case 0b001001: result = Frint<0x0a>(src); break;  // FRINTP
         case 0b001010: result = Frint<0x09>(src); break;  // FRINTM
@@ -5530,13 +5526,9 @@ class Interpreter {
           memcpy(&state_->cpu.v[args.rd], &f, 4);
           return;
         }
-        case 0b000111: {  // FCVT Hd, Dn (double -> half) - approximate
-          float f = static_cast<float>(src);
-          uint16_t half = FpSingleToHalf(f);
-          state_->cpu.v[args.rd] = 0;
-          memcpy(&state_->cpu.v[args.rd], &half, 2);
+        case 0b000111:  // FCVT Hd, Dn
+          state_->cpu.v[args.rd] = half_convert::FromFloat(state_, std::bit_cast<uint64_t>(src));
           return;
-        }
         case 0b000110: {  // BFCVT Hd, Sn (single -> BF16)
           // The encoding uses ftype=01 even though the *source* is single-
           // precision (Sn), so explicitly reload the source as a 32-bit
@@ -7822,19 +7814,9 @@ class Interpreter {
             memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 4, &f, 4);
           }
         } else if (args.size == 0b00) {
-          // FP32 -> FP16 narrow (4 lanes), round-to-nearest-even (the _Float16
-          // conversion matches the JIT's VCVTPS2PH imm8=0). FCVTN2 (Q=1) writes
-          // the high 64 bits and preserves the low half.
-          result = args.q ? state_->cpu.v[args.rd] : static_cast<__uint128_t>(0);
-          uint8_t dst_off = args.q ? 8 : 0;
-          for (uint8_t i = 0; i < 4; i++) {
-            float f;
-            memcpy(&f, reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
-            _Float16 hf = static_cast<_Float16>(f);
-            uint16_t h;
-            memcpy(&h, &hf, 2);
-            memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 2, &h, 2);
-          }
+          const auto half = half_convert::Narrow(state_, half_convert::kVector, src);
+          result = args.q ? (__uint128_t{half} << 64) | static_cast<uint64_t>(state_->cpu.v[args.rd])
+                          : half;
         } else {
           Undefined();
           return;

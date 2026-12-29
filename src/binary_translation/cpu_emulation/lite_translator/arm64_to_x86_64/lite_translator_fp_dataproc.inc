@@ -80,6 +80,51 @@
     if (hi != no_simd_register) round(hi);
   }
 
+  void EmitConvertToHalf(uint8_t rd, uint8_t rn, half_convert::Kind kind) {
+    using namespace half_convert;
+    const auto exact = [&] {
+      CallFpHelper(half_convert::Run, rd | (rn << 5) | (kind << 10), CaptureCallerSavedRegs());
+    };
+    if (kind == kDouble || !host_platform::kHasF16C) return exact();
+
+    auto* slow = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    SimdRegister src = AllocTempSimdReg();
+    SimdRegister check = AllocTempSimdReg();
+    SimdRegister bound = AllocTempSimdReg();
+    if (!success()) return;
+    as_.Movl(as_.rax, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
+    as_.Testl(as_.rax, int32_t{kSpecialControl});
+    as_.Jcc(Condition::kNotZero, *slow);
+    if (kind == kSingle) {
+      as_.Movss(src, {.base = as_.rbp, .disp = VRegOffset(rn)});
+    } else {
+      as_.Movdqu(src, {.base = as_.rbp, .disp = VRegOffset(rn)});
+    }
+    // Arm detects tininess before rounding. Check bits 30:14 as in heavy.
+    as_.Movdqa(check, src);
+    as_.Pslld(check, int8_t{1});
+    as_.Psrld(check, int8_t{15});
+    as_.Movl(as_.rax, int32_t{kBoundary});
+    as_.Movd(bound, as_.rax);
+    as_.Pshufd(bound, bound, int8_t{0});
+    as_.Pcmpeqd(check, bound);
+    as_.Movmskps(as_.rax, check);
+    as_.Testl(as_.rax, as_.rax);
+    as_.Jcc(Condition::kNotZero, *slow);
+    as_.Vcvtps2ph(src, src, int8_t{4});  // MXCSR.RC
+    if (kind == kVectorHigh) {
+      as_.Movq(check, {.base = as_.rbp, .disp = VRegOffset(rd)});
+      as_.Punpcklqdq(check, src);
+      src = check;
+    }
+    as_.Movdqu({.base = as_.rbp, .disp = VRegOffset(rd)}, src);
+    as_.Jmp(*done);
+    as_.Bind(slow);
+    exact();
+    as_.Bind(done);
+  }
+
   void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args) {
     // JIT path for FP one-source ops across FP16/FP32/FP64.
     //
@@ -276,24 +321,8 @@
       as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_dst);
       return;
     }
-    // FCVT Hd, Sn / FCVT Hd, Dn — narrow to half.  Needs F16C for VCVTPS2PH.
-    // For FP64 source, first narrow double->single via CVTSD2SS into a
-    // zeroed XMM, then VCVTPS2PH narrows single->half and zeroes upper 64.
     if (args.opcode == 0b000111) {
-      if (!host_platform::kHasF16C) { success_ = false; return; }
-      SimdRegister xmm_src = AllocTempSimdReg();
-      SimdRegister xmm_dst = AllocTempSimdReg();
-      if (!success()) { return; }
-      if (is_double) {
-        as_.Movsd(xmm_src, {.base = Assembler::rbp, .disp = src_offset});
-        as_.Pxor(xmm_dst, xmm_dst);
-        as_.Cvtsd2ss(xmm_dst, xmm_src);            // single in xmm_dst lane 0
-        as_.Vcvtps2ph(xmm_dst, xmm_dst, int8_t{0}); // half in xmm_dst lane 0
-      } else {
-        as_.Movss(xmm_src, {.base = Assembler::rbp, .disp = src_offset});
-        as_.Vcvtps2ph(xmm_dst, xmm_src, int8_t{0}); // half in xmm_dst lane 0
-      }
-      as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_dst);
+      EmitConvertToHalf(args.rd, args.rn, is_double ? half_convert::kDouble : half_convert::kSingle);
       return;
     }
 

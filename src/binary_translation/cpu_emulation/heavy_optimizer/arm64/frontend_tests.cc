@@ -42,6 +42,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+#include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -8374,6 +8375,85 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FpAcrossLanesMinMaxSignedZeros) {
             << std::hex << "insn 0x" << code[0] << " pattern 0x" << pattern;
         EXPECT_EQ(VUpperHi64(&state_, 0), 0u);
       }
+    }
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, NarrowToHalfRoundsOnce) {
+  constexpr uint32_t kUp = 1u << 22;
+  constexpr uint32_t kDown = 2u << 22;
+  constexpr uint32_t kSticky = (1u << 27) | 2u;
+  struct Case {
+    uint32_t insn;
+    uint32_t fpcr;
+    uint64_t lo;
+    uint64_t hi;
+    uint64_t expected_lo;
+    uint64_t expected_hi;
+    uint32_t flags;
+  };
+  // V1 aliases the destination. Inactive lanes must not raise invalid.
+  static constexpr Case kCases[] = {
+      // FCVT H1, D1. Both values would become midpoints in binary32.
+      {0x1e63c021, 0, 0x3ff0020000000001, 0, 0x3c01, 0, 0x10},
+      {0x1e63c021, 0, 0x3ff005ffffffffff, 0, 0x3c01, 0, 0x10},
+      // FCVT H1, S1. Test directed rounding, FZ16 vs FZ, and DN.
+      {0x1e23c021, kUp, 0x7f8000013f800001, 1, 0x3c01, 0, 0x10},
+      {0x1e23c021, kDown, 0xbf800001, 1, 0xbc01, 0, 0x10},
+      {0x1e23c021, 1u << 19, 0x33800000, 1, 1, 0, 0},
+      {0x1e23c021, 1u << 24, 0x80000001, 1, 0x8000, 0, 0x80},
+      {0x1e23c021, 1u << 25, 0xff810000, 1, 0x7e00, 0, 1},
+      {0x1e23c021, 1u << 26, 0x7f800000, 1, 0x7fff, 0, 1},
+      {0x1e23c021, 0, 0x387fffff, 1, 0x0400, 0, 0x18},
+      // FCVTN and FCVTN2. Only the second form preserves Vd.low.
+      {0x0e216821, kUp, 0xbf8000013f800001, 0x800000007f800001, 0x80007e00bc003c01, 0, 0x11},
+      {0x4e216821,
+       kDown,
+       0xbf8000013f800001,
+       0x800000007f800001,
+       0xbf8000013f800001,
+       0x80007e00bc013c00,
+       0x11},
+      {0x4e216821,
+       0,
+       0x33800000387fffff,
+       0x000000007f800000,
+       0x33800000387fffff,
+       0x00007c0000010400,
+       0x18},
+  };
+  for (const auto& c : kCases) {
+    for (int tier = 0; tier != 3; ++tier) {
+      SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
+      const GuestAddr pc = ToGuestAddr(&c.insn);
+      state_.cpu.insn_addr = pc;
+      state_.cpu.cached_fpcr = c.fpcr;
+      state_.cpu.emulated_fpsr = kSticky;
+      SetV128(&state_, 1, c.lo, c.hi);
+      const auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, c.fpcr));
+      bool ok = true;
+      if (tier == 0) {
+        InterpretInsn(&state_);
+      } else if (tier == 1) {
+        MachineCode mc;
+        auto [success, stop] =
+            TryLiteTranslateRegion(pc, &mc, {.end_pc = pc + 4, .allow_dispatch = false});
+        ok = success && stop == pc + 4;
+        if (ok) {
+          TranslationCache::GetInstance()->InvalidateGuestRange(pc, stop + 4);
+          ScopedExecRegion exec(&mc);
+          TestingRunGeneratedCode(&state_, exec.get(), stop);
+        }
+      } else {
+        ok = RunOneInstruction(&state_, pc + 4);
+      }
+      uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(VLo64(&state_, 1), c.expected_lo);
+      EXPECT_EQ(VUpperHi64(&state_, 1), c.expected_hi);
+      EXPECT_EQ(flags, kSticky | c.flags);
     }
   }
 }

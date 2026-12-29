@@ -369,20 +369,18 @@
         return;
       }
       case Decoder::AdvSimdTwoRegMiscOpcode::kFcvtn: {
-        SimdRegister xn = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
-        if (args.size == 0b01) {
-          as_.Cvtpd2ps(xn, xn);  // 2 doubles -> 2 floats in low 64, upper zeroed
-        } else if (args.size == 0b00) {
-          // FP32 -> FP16 narrow (4 lanes) via F16C, round-to-nearest-even
-          // (imm8=0). Result in low 64, upper zeroed.
-          if (!host_platform::kHasF16C) { success_ = false; return; }
-          as_.Vcvtps2ph(xn, xn, int8_t{0});
-        } else {
+        if (args.size == 0) {
+          EmitConvertToHalf(args.rd, args.rn, args.q ? half_convert::kVectorHigh : half_convert::kVector);
+          return;
+        }
+        if (args.size != 1) {
           success_ = false;
           return;
         }
+        SimdRegister xn = AllocTempSimdReg();
+        if (!success()) return;
+        as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
+        as_.Cvtpd2ps(xn, xn);
         if (!args.q) {
           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
         } else {
