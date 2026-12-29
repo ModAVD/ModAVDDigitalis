@@ -556,15 +556,11 @@ class HeavyOptimizerFrontend {
   // `round_imm >= 0` (an x86 ROUND imm8 for RNE / +inf / -inf) and the source
   // is ROUND-ed to an integer-valued FP first (NaN/±Inf/sign-of-zero pass
   // through unchanged), so the truncating cvtt then yields the rounded integer
-  // with the ARM out-of-range/NaN semantics preserved. FCVTAS/AU (ties-away,
-  // op 100/101) have no x86 round mode; pass `ties_away = true` (FP32 only) to
-  // add a copysign(0.5, x) addend — gated to 0 when |x| >= 2^23, where a 0.5
-  // addend would round the wrong way — before the same truncating ladder.
+  // with the ARM out-of-range/NaN semantics preserved.
   // `fbits != 0` selects the fixed-point form (FCVTZS/FCVTZU fixed): the FP
   // source is pre-multiplied by 2^+fbits (exact power-of-2 scale) before the
   // truncating cvtt + saturation ladder. `fbits == 0` is the plain integer form.
-  // Fixed-point never combines with the rounding/ties-away paths (round_imm < 0,
-  // ties_away false). Mirrors lite_translator.h::FpFixedPointConversion.
+  // Fixed-point never combines with the rounding paths (round_imm < 0).
   // `dest_to_simd` (used by the scalar-SIMD `.d` FCVTZS/FCVTZU Dd,Dn forms):
   // commit the integer result to V[rd]'s low 64-bit lane (via
   // SetVRegScalarFromGp, zeroing Vd[127:64]) instead of the general register
@@ -572,7 +568,6 @@ class HeavyOptimizerFrontend {
   void EmitFcvtz(const Decoder::FpIntConvArgs& args,
                  bool is_double,
                  int8_t round_imm = -1,
-                 bool ties_away = false,
                  uint8_t fbits = 0,
                  bool dest_to_simd = false);
 

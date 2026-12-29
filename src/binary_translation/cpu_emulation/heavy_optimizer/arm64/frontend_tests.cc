@@ -7716,9 +7716,26 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtpsWFromSPosOverflow) {
   EXPECT_EQ(state_.cpu.x[0], static_cast<uint64_t>(uint32_t{0x7FFFFFFFu}));  // INT32_MAX
 }
 
-// FCVTAS/FCVTAU: round-to-nearest, ties AWAY from zero (distinct from fcvtns'
-// ties-to-even). x86 has no ties-away mode; the heavy path adds copysign(0.5,x)
-// gated off at |x| >= 2^23, then truncates.
+// FCVTAS and FCVTAU round to nearest, with ties away from zero.
+TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtAwayUsesLowBitsAndKeepsFlagsForZeroReg) {
+  static const uint32_t code[] = {
+      0x1e240003,  // FCVTAS W3, S0
+      0x9ee50024,  // FCVTAU X4, H1
+      0x9e64005f,  // FCVTAS XZR, D2
+  };
+  SetV128(&state_, 0, 0x7f8000013fc00000ULL, UINT64_MAX);
+  SetV128(&state_, 1, 0xffffffffffff4100ULL, UINT64_MAX);  // 2.5
+  SetV128(&state_, 2, 0x7ff0000000000000ULL, 0);
+  state_.cpu.cached_fpcr = 2u << 22;
+  state_.cpu.emulated_fpsr = 1u << 27;
+  bool ok = false;
+  RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(state_.cpu.x[3], 2u);
+  EXPECT_EQ(state_.cpu.x[4], 3u);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, (1u << 27) | 17u);
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtasWFromSTieAway) {
   static const uint32_t code[] = {0x1e240020u};  // fcvtas w0, s1
   SetVf32(&state_, 1, 2.5f);                      // ties away -> 3 (fcvtns would give 2)

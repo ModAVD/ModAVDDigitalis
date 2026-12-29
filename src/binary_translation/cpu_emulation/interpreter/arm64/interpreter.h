@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "berberis/interpreter/arm64/fcvt_away.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 
 #include <array>
@@ -3890,33 +3891,8 @@ class Interpreter {
       return;
     }
 
-    // FCVTAS/FCVTAU: rmode=00, opcode=100 (signed) or 101 (unsigned)
-    // Round to nearest, ties away from zero
-    if (rmode == 0b00 && (opcode == 0b100 || opcode == 0b101)) {
-      bool is_signed = (opcode == 0b100);
-      uint64_t result = 0;
-      double dval = 0;
-      if (args.ftype == 0b00) {
-        float f; memcpy(&f, &state_->cpu.v[args.rn], 4);
-        dval = f;
-      } else if (args.ftype == 0b01) {
-        memcpy(&dval, &state_->cpu.v[args.rn], 8);
-      } else if (args.ftype == 0b11) {
-        uint16_t h; memcpy(&h, &state_->cpu.v[args.rn], 2);
-        dval = static_cast<double>(FpHalfToSingle(h));  // fp16 widen is exact
-      } else { Undefined(); return; }
-      // Round to nearest, ties away from zero
-      double rounded = round(dval);
-      if (is_signed) {
-        if (args.sf) result = static_cast<uint64_t>(sat_to_int64(rounded));
-        else result = static_cast<uint64_t>(static_cast<uint32_t>(sat_to_int32(rounded)));
-      } else {
-        if (args.sf) result = sat_to_uint64(rounded);
-        else result = sat_to_uint32(rounded);
-      }
-      if (args.rd < 31) {
-        state_->cpu.x[args.rd] = args.sf ? result : (result & 0xFFFFFFFFULL);
-      }
+    if (rmode == 0 && (opcode == 4 || opcode == 5) && args.ftype != 2) {
+      RunFcvtAway(state_, PackFcvtAwayArgs(args));
       return;
     }
 

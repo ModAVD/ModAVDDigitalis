@@ -9183,6 +9183,52 @@ constexpr uint32_t kFcvtauXs0 = 0x9E250000;
 constexpr uint32_t kFcvtauWd0 = 0x1E650000;
 constexpr uint32_t kFcvtauXd0 = 0x9E650000;
 
+TEST_F(Arm64LiteTranslateRegionTest, FcvtAwayGprModeAndFlags) {
+  constexpr uint32_t kFz = 1u << 24;
+  constexpr uint32_t kFz16 = 1u << 19;
+  constexpr uint32_t kSticky = 1u << 27;
+  struct Case {
+    uint32_t op;
+    uint32_t fpcr;
+    uint64_t input;
+    uint64_t result;
+    uint32_t fpsr;
+  };
+  constexpr Case cases[] = {
+      {kFcvtasWs0, 0, 0x3fc00000, 2, 16},  // +1.5
+      {kFcvtasWs0, 0, 0xbfc00000, 0xfffffffe, 16},
+      {kFcvtasWs0, 0, 0x3effffff, 0, 16},  // predecessor of 0.5
+      {kFcvtauXs0, 0, 0x3f800000, 1, 0},
+      {kFcvtauWs0, 0, 0xbeffffff, 0, 16},
+      {kFcvtauWs0, 0, 0xbf000000, 0, 1},  // -0.5 rounds out of range
+      {kFcvtasWd0, 0, 0x41dfffffffe00000ULL, INT32_MAX, 1},  // 2^31 - 0.5
+      {kFcvtasXd0, 0, 0xc3e0000000000000ULL, 1ULL << 63, 0},
+      {kFcvtauXd0, 0, 0x43f0000000000000ULL, UINT64_MAX, 1},
+      {kFcvtauXd0, 0, 0x7ff8000000000001ULL, 0, 1},
+      {kFcvtasWs0, kFz, 1, 0, 128},
+      {0x1ee40000, kFz, 1, 0, 16},    // FZ does not flush H inputs.
+      {0x9ee50000, kFz16, 1, 0, 0},  // FZ16 flushes without IDC.
+  };
+  for (const auto& c : cases) {
+    for (uint32_t mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(::testing::Message() << std::hex << c.op << " mode=" << mode);
+      const uint32_t code[] = {MovzX(3, 42), c.op | 3u, AddImmX(4, 3, 0)};
+      state_.cpu.v[0] = c.input;
+      state_.cpu.cached_fpcr = (mode << 22) | c.fpcr;
+      state_.cpu.emulated_fpsr = kSticky;
+      const auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, state_.cpu.cached_fpcr));
+      const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+      const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(state_.cpu.x[3], c.result);
+      EXPECT_EQ(state_.cpu.x[4], c.result);  // Also check the live mapping.
+      EXPECT_EQ(flags, kSticky | c.fpsr);
+    }
+  }
+}
+
 // Halfway tie: FCVTAS rounds 2.5 -> 3 (away from zero), NOT 2 (RNE round-
 // to-even).  This is the load-bearing distinguishing case vs FCVTNS.
 TEST_F(Arm64LiteTranslateRegionTest, FcvtasWs2p5TiesAway) {

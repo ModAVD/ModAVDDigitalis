@@ -42,6 +42,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/bfloat_convert.h"
+#include "berberis/interpreter/arm64/fcvt_away.h"
 
 namespace berberis {
 
@@ -2135,7 +2136,6 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitIntToFp(Register 
 void HeavyOptimizerFrontend::EmitFcvtz(const Decoder::FpIntConvArgs& args,
                                        bool is_double,
                                        int8_t round_imm,
-                                       bool ties_away,
                                        uint8_t fbits,
                                        bool dest_to_simd) {
   if (!success()) {
@@ -2150,8 +2150,8 @@ void HeavyOptimizerFrontend::EmitFcvtz(const Decoder::FpIntConvArgs& args,
       SetReg(args.rd, result);
     }
   };
-  // Unsigned forms: FCVTZU/FCVTNU/FCVTPU/FCVTMU (op 001) and FCVTAU (op 101).
-  const bool is_unsigned = (args.op == 0b001 || args.op == 0b101);
+  // Unsigned forms: FCVTZU/FCVTNU/FCVTPU/FCVTMU (op 001).
+  const bool is_unsigned = args.op == 0b001;
   auto* ir = builder_.ir();
 
   FpRegister xmm = GetVRegScalar(args.rn, is_double);
@@ -2160,7 +2160,7 @@ void HeavyOptimizerFrontend::EmitFcvtz(const Decoder::FpIntConvArgs& args,
   // 2^+fbits (exact power-of-2 scale) in a private temp, leaving the guest v[]
   // slot untouched. The truncating cvtt + sign/NaN saturation ladder below then
   // operates on the scaled value, matching lite. Fixed-point never combines with
-  // the rounding/ties-away paths (round_imm < 0, ties_away false), so this runs
+  // the rounding paths (round_imm < 0), so this runs
   // first and independently.
   if (fbits != 0) {
     FpRegister scaled = AllocTempSimdReg();
@@ -2176,57 +2176,6 @@ void HeavyOptimizerFrontend::EmitFcvtz(const Decoder::FpIntConvArgs& args,
       GenRaw<x86_64::MulssXRegXReg>(scaled.machine_reg(), xscale.machine_reg());
     }
     xmm = scaled;
-  }
-
-  // FCVTAS/FCVTAU (ties-away): add copysign(0.5, x), gated to 0 when |x| is
-  // already an integer (>= 2^23 for FP32, >= 2^52 for FP64, where a 0.5 addend
-  // would round the wrong way), then let the truncating cvtt + saturation ladder
-  // below finish. NaN/±Inf pass through: their |bits| exceed the threshold, so
-  // the addend is gated to 0 and the downstream NaN/overflow branches still fire.
-  // Mirrors lite's FCVTAS/AU path. Round into a private temp so the guest v[] slot is untouched.
-  // The magnitude compare is a signed PCMPGT on |bits(x)| (top bit cleared, so
-  // signed == unsigned).
-  if (ties_away) {
-    FpRegister sign = AllocZeroedSimdReg();
-    FpRegister absx = AllocZeroedSimdReg();
-    FpRegister half = AllocTempSimdReg();
-    FpRegister thresh = AllocTempSimdReg();
-    FpRegister rounded = AllocTempSimdReg();
-    GenRaw<x86_64::MovdqaXRegXReg>(rounded.machine_reg(), xmm.machine_reg());
-    if (is_double) {
-      // addend = copysign(0.5d, x) = (x & sign_bit) | bits(0.5d).
-      GenRaw<x86_64::PcmpeqdXRegXReg>(sign.machine_reg(), sign.machine_reg());
-      GenRaw<x86_64::PsllqXRegImm>(sign.machine_reg(), int8_t{63});  // 0x8000...0
-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), xmm.machine_reg());
-      GenRaw<x86_64::MovqXRegReg>(half.machine_reg(),
-                                  GetImm(uint64_t{0x3FDFFFFFFFFFFFFF}));  // pred(0.5d): 0.5 rounds 0.4999.. up
-      GenRaw<x86_64::PorXRegXReg>(sign.machine_reg(), half.machine_reg());
-      // gate = (|x| < 2^52) ? all-ones : 0, via thresh > |x|.
-      GenRaw<x86_64::PcmpeqdXRegXReg>(absx.machine_reg(), absx.machine_reg());
-      GenRaw<x86_64::PsrlqXRegImm>(absx.machine_reg(), int8_t{1});  // 0x7FFF...F
-      GenRaw<x86_64::PandXRegXReg>(absx.machine_reg(), xmm.machine_reg());
-      GenRaw<x86_64::MovqXRegReg>(thresh.machine_reg(),
-                                  GetImm(uint64_t{0x4330000000000000}));  // 2^52
-      GenRaw<x86_64::PcmpgtqXRegXReg>(thresh.machine_reg(), absx.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), thresh.machine_reg());
-      GenRaw<x86_64::AddpdXRegXReg>(rounded.machine_reg(), sign.machine_reg());
-    } else {
-      // addend = copysign(0.5f, x) = (x & sign_bit) | bits(0.5f).
-      GenRaw<x86_64::PcmpeqdXRegXReg>(sign.machine_reg(), sign.machine_reg());
-      GenRaw<x86_64::PslldXRegImm>(sign.machine_reg(), int8_t{31});  // 0x80000000
-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), xmm.machine_reg());
-      GenRaw<x86_64::MovdXRegReg>(half.machine_reg(), GetImm(uint64_t{0x3EFFFFFF}));  // pred(0.5f): 0.5 rounds 0.4999.. up
-      GenRaw<x86_64::PorXRegXReg>(sign.machine_reg(), half.machine_reg());
-      // |x| = x & 0x7FFFFFFF; gate the addend to 0 where |x| >= 2^23.
-      GenRaw<x86_64::PcmpeqdXRegXReg>(absx.machine_reg(), absx.machine_reg());
-      GenRaw<x86_64::PsrldXRegImm>(absx.machine_reg(), int8_t{1});  // 0x7FFFFFFF
-      GenRaw<x86_64::PandXRegXReg>(absx.machine_reg(), xmm.machine_reg());
-      GenRaw<x86_64::MovdXRegReg>(thresh.machine_reg(), GetImm(uint64_t{0x4B000000}));  // 2^23
-      GenRaw<x86_64::PcmpgtdXRegXReg>(thresh.machine_reg(), absx.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), thresh.machine_reg());
-      GenRaw<x86_64::AddpsXRegXReg>(rounded.machine_reg(), sign.machine_reg());
-    }
-    xmm = rounded;
   }
 
   // Rounding FP->int conversions (FCVTNS/NU/PS/PU/MS/MU) prepend an x86 ROUND
@@ -5623,11 +5572,11 @@ void HeavyOptimizerFrontend::FpFixedPointConversion(const Decoder::FpFixedPointA
       return;
     case Op::kFcvtzs:
       iargs.op = 0b000;
-      EmitFcvtz(iargs, is_double, /*round_imm=*/-1, /*ties_away=*/false, fbits);
+      EmitFcvtz(iargs, is_double, /*round_imm=*/-1, fbits);
       return;
     case Op::kFcvtzu:
       iargs.op = 0b001;
-      EmitFcvtz(iargs, is_double, /*round_imm=*/-1, /*ties_away=*/false, fbits);
+      EmitFcvtz(iargs, is_double, /*round_imm=*/-1, fbits);
       return;
   }
 }
@@ -5766,8 +5715,8 @@ void HeavyOptimizerFrontend::FpMovImmediate(uint8_t rd, uint8_t imm8, uint8_t ft
 // x86 CVTSI2SS/SD ops (EmitScvtfUcvtf) and FCVTZS/FCVTZU (FP -> int, truncate
 // toward zero) via CVTT{SS,SD}2SI + the ARM saturation/NaN fix-up (EmitFcvtz).
 // The FMOV top-half (V.D[1]) forms are handled here; the rounding FP -> int
-// conversions (FCVTNS/PS/MS) and ties-away FCVTAS/AU are routed through EmitFcvtz
-// (both S and D). FP16 arithmetic conversions bail to the lite tier.
+// conversions (FCVTNS/PS/MS) use EmitFcvtz, and FCVTAS/AU use FcvtAway
+// for all three input widths.
 // Guest V[] access stays in the XMM domain (GetVRegScalar / SetVRegScalar*),
 // and the GP<->XMM crossing is an explicit register move, not a forwarded
 // guest-context GET. Mirrors lite_translator.h::FpIntConversion (FMOV +
@@ -5820,6 +5769,14 @@ void HeavyOptimizerFrontend::FpIntConversion(const Decoder::FpIntConvArgs& args)
     }
     return;
   }
+  if (args.rmode == 0 && (args.op == 4 || args.op == 5) && args.ftype != 2) {
+    FpRegister src = GetVRegScalar(args.rn, args.ftype == 1);
+    Register bits = std::get<0>(Gen<x86_64::MovqRegXReg>(src.machine_reg()));
+    auto operands = std::tuple{x86_64::kMachineRegRBP, PackFcvtAwayArgs(args), bits};
+    auto [call, result] = builder_.GenCallImm(&FcvtAway, GetFlagsRegister(), operands, "FcvtAway");
+    if (args.rd != 31) SetReg(args.rd, result[0]);
+    return;
+  }
   if (args.ftype != 0b00 && args.ftype != 0b01) {
     UndefinedReturningVoid(BailReason::kUnsupportedFpType);
     return;
@@ -5858,8 +5815,7 @@ void HeavyOptimizerFrontend::FpIntConversion(const Decoder::FpIntConvArgs& args)
   }
   // Rounding FP -> int conversions FCVTNS/NU (rmode 00, round-to-nearest
   // ties-even), FCVTPS/PU (rmode 01, toward +inf) and FCVTMS/MU (rmode 10,
-  // toward -inf). ARM ties-away FCVTAS/AU (op 100/101) has no x86 round mode
-  // and still bails. Route through EmitFcvtz with the matching x86 ROUND imm8
+  // toward -inf). Route through EmitFcvtz with the matching x86 ROUND imm8
   // so the shared saturation/NaN ladder handles out-of-range/NaN.
   if ((args.op == 0b000 || args.op == 0b001) &&
       (args.rmode == 0b00 || args.rmode == 0b01 || args.rmode == 0b10)) {
@@ -5867,14 +5823,6 @@ void HeavyOptimizerFrontend::FpIntConversion(const Decoder::FpIntConvArgs& args)
                              : (args.rmode == 0b01) ? int8_t{0x0A}  // toward +inf
                                                     : int8_t{0x09};  // toward -inf
     EmitFcvtz(args, is_double, round_imm);
-    return;
-  }
-  // FCVTAS (op 100) / FCVTAU (op 101): FP->int, round-to-nearest ties-away.
-  // x86 has no ties-away round mode; EmitFcvtz's ties_away path adds
-  // copysign(0.5, x) (gated at |x| >= 2^23 FP32 / 2^52 FP64) before the
-  // truncating saturation ladder. Both FP32 (S) and FP64 (D) are covered.
-  if ((args.op == 0b100 || args.op == 0b101) && args.rmode == 0b00) {
-    EmitFcvtz(args, is_double, /*round_imm=*/-1, /*ties_away=*/true);
     return;
   }
   // Everything else (rmode==01 V.D[1] FMOV) bails to lite.
@@ -13440,7 +13388,7 @@ void HeavyOptimizerFrontend::AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScala
       EmitScvtfUcvtf(fargs, /*is_double=*/true, /*fbits=*/0, /*src_from_simd=*/true);
     } else {
       fargs.op = is_fcvtzu ? uint8_t{0b001} : uint8_t{0b000};
-      EmitFcvtz(fargs, /*is_double=*/true, /*round_imm=*/-1, /*ties_away=*/false,
+      EmitFcvtz(fargs, /*is_double=*/true, /*round_imm=*/-1,
                 /*fbits=*/0, /*dest_to_simd=*/true);
     }
     return;
