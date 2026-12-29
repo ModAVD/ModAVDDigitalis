@@ -25,6 +25,10 @@ namespace berberis {
 void InitVirtualGuestCallFrameReturnAddress(GuestAddr pc) {
   ScopedVirtualGuestCallFrame::SetReturnAddress(pc);
   CHECK(TranslationCache::GetInstance()->SetStop(pc));
+  // region digitalis
+  CHECK(TranslationCache::GetInstance()->SetStop(
+      ScopedVirtualGuestCallFrame::GetSignalReturnAddress()));
+  // endregion
 }
 
 }  // namespace berberis
