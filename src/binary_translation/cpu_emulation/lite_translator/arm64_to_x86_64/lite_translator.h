@@ -39,6 +39,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/half_compare.h"
+#include "berberis/interpreter/arm64/half_mask.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -281,6 +282,10 @@ class LiteTranslator {
     FpDataProc2Lowering(args);
     if (args.opcode == 0b0001) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FDIV
   }
+  void HalfCompareMask(HalfMaskArgs args) {
+    CallFpHelper(RunHalfCompareMask, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+  }
+
   void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args) {
     using O = Decoder::AdvSimdThreeSameOpcode;
     const O op = args.opcode;

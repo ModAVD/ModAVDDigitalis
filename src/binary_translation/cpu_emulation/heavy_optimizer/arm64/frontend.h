@@ -603,6 +603,7 @@ class HeavyOptimizerFrontend {
 
   void AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args);
 
+  void HalfCompareMask(HalfMaskArgs args);
   void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args);
   // guarded_n and guarded_m are the sources of a minimum or maximum behind the NaN guard.
   void AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args,

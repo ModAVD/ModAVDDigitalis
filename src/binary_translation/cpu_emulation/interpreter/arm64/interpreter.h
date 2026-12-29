@@ -39,6 +39,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/half_compare.h"
+#include "berberis/interpreter/arm64/half_mask.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/runtime_primitives/interpret_helpers.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -4511,6 +4512,11 @@ class Interpreter {
         Undefined();
         break;
     }
+  }
+
+  void HalfCompareMask(HalfMaskArgs args) {
+    CHECK(!exception_raised_);
+    RunHalfCompareMask(state_, std::bit_cast<uint32_t>(args));
   }
 
   //

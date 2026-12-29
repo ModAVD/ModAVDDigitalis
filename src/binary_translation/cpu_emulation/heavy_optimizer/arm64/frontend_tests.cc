@@ -10345,6 +10345,61 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcmgtVecH8H) {
   EXPECT_EQ(VLo64(&state_, 0), 0x000000000000FFFFULL);
   EXPECT_EQ(VUpperHi64(&state_, 0), 0xFFFF00000000FFFFULL);
 }
+TEST_F(Arm64HeavyOptimizerFrontendTest, HalfCompareMasksAndFlags) {
+  using Lanes = std::array<uint16_t, 8>;
+  constexpr uint32_t kFz16 = 1u << 19;
+  constexpr uint32_t kSticky = 1u << 27;
+  constexpr uint16_t kTrue = 0xffff;
+  static const struct {
+    uint32_t insn;
+    uint32_t fpcr;
+    Lanes lhs;
+    Lanes rhs;
+    Lanes expected;
+    bool invalid;
+  } cases[] = {
+      // FCMEQ V1.4H, V1.4H, V2.4H ignores a signaling NaN in the upper half.
+      {0x0e422421, kFz16, {0, 1, 0x7e01, 0x8000, 0x7c01},
+       {0x8000, 0, 1, 0}, {kTrue, kTrue, 0, kTrue}, false},
+      // FCMGT V2.8H, V1.8H, V2.8H raises IOC for a quiet NaN.
+      {0x6ec22422, 0, {1, 0x7e00, 0x8000, 0, 0, 0, 0, 0x7c00},
+       {0, 0, 0, 0x8001}, {kTrue, 0, 0, kTrue, 0, 0, 0, kTrue}, true},
+      // FCMLE V1.4H, V1.4H, #0.0 flushes both signs of subnormal without IDC.
+      {0x2ef8d821, kFz16, {1, 0x8001, 0x3c00, 0xfc00}, {}, {kTrue, kTrue, 0, kTrue}, false},
+      {0x5e422421, 0, {0x7c01}, {0}, {}, true},              // FCMEQ H1, H1, H2
+      {0x7e422422, 0, {0x8000}, {0}, {kTrue}, false},       // FCMGE H2, H1, H2
+      {0x5ef8e821, 0, {0x8001, 0x7c01}, {}, {kTrue}, false},  // FCMLT H1, H1, #0.0
+      {0x5ef8d821, 0, {0x7e00}, {}, {}, false},             // FCMEQ H1, H1, #0.0
+  };
+  for (const auto& c : cases) {
+    for (int tier = 0; tier < 3; ++tier) {
+      SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
+      const GuestAddr pc = ToGuestAddr(&c.insn);
+      state_.cpu.insn_addr = pc;
+      state_.cpu.cached_fpcr = c.fpcr;
+      state_.cpu.emulated_fpsr = kSticky;
+      state_.cpu.v[1] = std::bit_cast<__uint128_t>(c.lhs);
+      state_.cpu.v[2] = std::bit_cast<__uint128_t>(c.rhs);
+      if (tier == 0) {
+        InterpretInsn(&state_);
+      } else if (tier == 1) {
+        MachineCode mc;
+        auto [ok, stop] =
+            TryLiteTranslateRegion(pc, &mc, {.end_pc = pc + 4, .allow_dispatch = false});
+        ASSERT_TRUE(ok);
+        ASSERT_EQ(stop, pc + 4);
+        TranslationCache::GetInstance()->InvalidateGuestRange(pc, stop + 4);
+        ScopedExecRegion exec(&mc);
+        TestingRunGeneratedCode(&state_, exec.get(), stop);
+      } else {
+        ASSERT_TRUE(RunOneInstruction(&state_, pc + 4));
+      }
+      EXPECT_EQ(std::bit_cast<Lanes>(state_.cpu.v[c.insn & 31]), c.expected);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, kSticky | c.invalid);
+    }
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FcmgeVecH4H) {
   if (!host_platform::kHasF16C) GTEST_SKIP() << "no F16C";
   static const uint32_t code[] = {FcmgeVecH(/*q=*/false, 0, 1, 2)};

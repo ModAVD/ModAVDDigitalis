@@ -224,7 +224,8 @@ class Recorder {
   void AdvSimdScalarThreeSame(const Decoder::AdvSimdScalarThreeSameArgs&) {
     name = "AdvSimdScalarThreeSame";
   }
-  void AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScalarTwoRegMiscArgs&) {
+  void AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScalarTwoRegMiscArgs& args) {
+    is_fp16 = args.is_fp16;
     name = "AdvSimdScalarTwoRegMisc";
   }
   void AdvSimdScalarPairwise(const Decoder::AdvSimdScalarPairwiseArgs&) {
@@ -764,6 +765,16 @@ TEST(Arm64DecoderTest, ScalarVsVectorThreeSame) {
   EXPECT_EQ(ve.opcode, static_cast<int>(Dec::AdvSimdThreeSameOpcode::kAdd));
   EXPECT_EQ(ve.size, 3);  // .2d -> size field 3
   EXPECT_TRUE(ve.q);
+}
+
+TEST(Arm64DecoderTest, ScalarHalfCompareZero) {
+  for (uint32_t word : {0x5ef8c820u, 0x7ef8c820u, 0x5ef8d820u, 0x7ef8d820u, 0x5ef8e820u}) {
+    Recorder rec = Decode(word);
+    EXPECT_STREQ(rec.name, "AdvSimdScalarTwoRegMisc");
+    EXPECT_TRUE(rec.is_fp16);
+  }
+  EXPECT_STREQ(Decode(0x7ef8e820).name, "Undefined");  // U=1, opcode 01110
+  EXPECT_FALSE(Decode(0x5ee0d820).is_fp16);           // FCMEQ D0, D1, #0
 }
 
 // ============================================================================

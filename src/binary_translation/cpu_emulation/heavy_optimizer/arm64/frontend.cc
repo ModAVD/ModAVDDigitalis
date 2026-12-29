@@ -42,6 +42,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/half_compare.h"
+#include "berberis/interpreter/arm64/half_mask.h"
 
 namespace berberis {
 
@@ -17935,6 +17936,19 @@ void HeavyOptimizerFrontend::FpDataProc2(const Decoder::FpDataProc2Args& args) {
     FpNaNGuardSources(args.rn, args.rm, args.ftype == 0b01, 1);
   }
   FpDataProc2Lowering(args);
+}
+
+void HeavyOptimizerFrontend::HalfCompareMask(HalfMaskArgs args) {
+  if (!success()) return;
+  const auto n = GetVRegVector(args.rn, true);
+  const auto m = args.rn == args.rm ? n : GetVRegVector(args.rm, true);
+  auto [call, result] = builder_.GenCallImm(
+      &CompareHalfLanes,
+      GetFlagsRegister(),
+      std::tuple{x86_64::kMachineRegRBP, std::bit_cast<uint32_t>(args),
+                 n.machine_reg(), m.machine_reg()},
+      "CompareHalfLanes");
+  SetVRegFull(args.rd, FpRegister{result[0]}, true);
 }
 
 void HeavyOptimizerFrontend::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args) {
