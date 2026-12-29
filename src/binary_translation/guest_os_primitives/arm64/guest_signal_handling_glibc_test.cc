@@ -26,6 +26,8 @@
 #include <cstring>
 
 #include "berberis/base/gettid.h"
+#include "berberis/guest_abi/function_wrappers.h"
+#include "berberis/guest_abi/guest_call.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
@@ -194,6 +196,222 @@ TEST(GuestSignalHandlingGlibcTest, DeliversSigusr1WithUcontextOnGuestStack) {
                    },
                    nullptr));
   ASSERT_EQ(0, pthread_join(worker, nullptr));
+}
+
+// Installs a SIGUSR1 handler, calls code with args, and puts the old handler back.
+template <size_t kHandlerSize, size_t kCodeSize, typename... Args>
+void CallWithSigusr1Handler(const uint32_t (&handler)[kHandlerSize],
+                            const uint32_t (&code)[kCodeSize],
+                            unsigned long flags,
+                            Args... args) {
+  ScopedGuestSignalAction restore(SIGUSR1);
+  ScopedExecutableCode exec_handler(handler, sizeof(handler));
+  ScopedExecutableCode exec_code(code, sizeof(code));
+  Guest_sigaction action{};
+  action.guest_sa_sigaction = ToGuestAddr(&handler[0]);
+  action.sa_flags = SA_SIGINFO | flags;
+  int err = 0;
+  EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &action, nullptr, &err));
+  GuestCall call;
+  (call.AddArgInt64(args), ...);
+  call.RunVoid(ToGuestAddr(&code[0]));
+}
+
+struct HostStackUse {
+  uintptr_t first = 0;
+  uintptr_t last = 0;
+  uint32_t calls = 0;
+};
+
+void RecordHostStackUse(HostStackUse* use) {
+  use->last = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  if (use->calls++ == 0) {
+    use->first = use->last;
+  }
+}
+
+// The guest leaves its handler by a jump, as siglongjmp of a static libc does. Neither the host nor
+// the guest can tell that from a handler that takes long, so a delivery must not leave anything on
+// the host stack in the first place.
+TEST(GuestSignalHandlingGlibcTest, HandlerLeftByJumpLeavesNothingOnHostStack) {
+  static constexpr uint32_t kRounds = 64;
+  HostStackUse use;
+  pthread_t worker;
+  ASSERT_EQ(0, pthread_create(
+                   &worker,
+                   nullptr,
+                   [](void* use) -> void* {
+                     InitBerberis();
+                     WrapHostFunction(RecordHostStackUse, "RecordHostStackUse");
+                     alignas(16) static const uint32_t handler[] = {
+                         0x9100029f,  // mov sp, x20
+                         0xd61f0340,  // br x26
+                     };
+                     alignas(16) static const uint32_t code[] = {
+                         0xa9bf7bfd,                   // stp x29, x30, [sp, #-16]!
+                         0xaa0003f5,                   // mov x21, x0 (pid)
+                         0xaa0103f6,                   // mov x22, x1 (tid)
+                         0xaa0203f7,                   // mov x23, x2 (HostStackUse)
+                         0xaa0303f8,                   // mov x24, x3 (RecordHostStackUse)
+                         0xd2800019 | (kRounds << 5),  // mov x25, #kRounds
+                         0xaa1703e0,                   // 1: mov x0, x23
+                         0xd63f0300,                   // blr x24
+                         0x910003f4,                   // mov x20, sp
+                         0x100000fa,                   // adr x26, 2f
+                         0xaa1503e0,                   // mov x0, x21
+                         0xaa1603e1,                   // mov x1, x22
+                         0xd2800142,                   // mov x2, #10 (SIGUSR1)
+                         0xd2801068,                   // mov x8, #131 (tgkill)
+                         0xd4000001,                   // svc #0
+                         0x14000000,                   // b . (the handler does not come back)
+                         0xf1000739,                   // 2: subs x25, x25, #1
+                         0x54fffea1,                   // b.ne 1b
+                         0xa8c17bfd,                   // ldp x29, x30, [sp], #16
+                         0xd65f03c0,                   // ret
+                     };
+                     // SA_NODEFER, so the handler need not unblock the signal.
+                     CallWithSigusr1Handler(handler,
+                                            code,
+                                            SA_NODEFER,
+                                            static_cast<uint64_t>(getpid()),
+                                            static_cast<uint64_t>(GettidSyscall()),
+                                            static_cast<uint64_t>(ToGuestAddr(use)),
+                                            static_cast<uint64_t>(ToGuestAddr(&RecordHostStackUse)));
+                     return nullptr;
+                   },
+                   &use));
+  ASSERT_EQ(0, pthread_join(worker, nullptr));
+  EXPECT_EQ(use.calls, kRounds);
+  // A nested call of the handler takes more than 4 KiB for the ucontext alone.
+  EXPECT_LT(use.first, use.last + 4096);
+}
+
+struct alignas(16) TwoStacks {
+  uint64_t pid;           // 0
+  uint64_t tid;           // 8
+  uint64_t num_entered;   // 16
+  uint64_t handler1_sp;   // 24
+  uint64_t handler2_sp;   // 32
+  uint64_t x27_of_main;   // 40
+  uint64_t main_sp;       // 48
+  uint64_t x27_of_other;  // 56
+  uint64_t other_stack;   // 64
+  uint64_t other_pc;      // 72
+};
+
+static_assert(offsetof(TwoStacks, handler1_sp) == 24);
+static_assert(offsetof(TwoStacks, main_sp) == 48);
+static_assert(offsetof(TwoStacks, other_pc) == 72);
+
+// A preemptive scheduler of user threads: the handler goes on with another stack, whose own handler
+// goes back to the first. So the handler that was entered first also returns first, and the second
+// one returns when the first is long gone. Both have to get their own registers back.
+TEST(GuestSignalHandlingGlibcTest, HandlersOnTwoStacksReturnInAnyOrder) {
+  TwoStacks stacks{};
+  pthread_t worker;
+  ASSERT_EQ(
+      0,
+      pthread_create(
+          &worker,
+          nullptr,
+          [](void* arg) -> void* {
+            InitBerberis();
+            auto* stacks = static_cast<TwoStacks*>(arg);
+            alignas(16) static const uint32_t handler[] = {
+                0xf81f0ffe,  // str x30, [sp, #-16]!
+                0x910003e9,  // mov x9, sp
+                0xf9400aaa,  // ldr x10, [x21, #16] (num_entered)
+                0x9100054b,  // add x11, x10, #1
+                0xf9000aab,  // str x11, [x21, #16]
+                0xb50000ca,  // cbnz x10, 1f
+                0xf9000ea9,  // str x9, [x21, #24] (handler1_sp)
+                0xf94022a9,  // ldr x9, [x21, #64] (other_stack)
+                0xf94026aa,  // ldr x10, [x21, #72] (other_pc)
+                0x9100013f,  // mov sp, x9
+                0xd61f0140,  // br x10
+                0xf90012a9,  // 1: str x9, [x21, #32] (handler2_sp)
+                0xf9400ea9,  // ldr x9, [x21, #24] (handler1_sp)
+                0x9100013f,  // mov sp, x9
+                0xf84107fe,  // ldr x30, [sp], #16
+                0xd65f03c0,  // ret (from the first handler)
+            };
+            alignas(16) static const uint32_t code[] = {
+                0xa9bf7bfd,  // stp x29, x30, [sp, #-16]!
+                0xaa0003f5,  // mov x21, x0 (TwoStacks)
+                0xd280015b,  // mov x27, #10
+                0xa94006a0,  // ldp x0, x1, [x21] (pid, tid)
+                0xd2800142,  // mov x2, #10 (SIGUSR1)
+                0xd2801068,  // mov x8, #131 (tgkill)
+                0xd4000001,  // svc #0
+                0xf90016bb,  // str x27, [x21, #40] (x27_of_main)
+                0x910003e9,  // mov x9, sp
+                0xf9001aa9,  // str x9, [x21, #48] (main_sp)
+                0xf94012a9,  // ldr x9, [x21, #32] (handler2_sp)
+                0x9100013f,  // mov sp, x9
+                0xf84107fe,  // ldr x30, [sp], #16
+                0xd65f03c0,  // ret (from the second handler)
+                0xf9401aa9,  // 1: ldr x9, [x21, #48] (main_sp)
+                0x9100013f,  // mov sp, x9
+                0xa8c17bfd,  // ldp x29, x30, [sp], #16
+                0xd65f03c0,  // ret
+                0xd280017b,  // other_pc: mov x27, #11
+                0xa94006a0,  // ldp x0, x1, [x21] (pid, tid)
+                0xd2800142,  // mov x2, #10 (SIGUSR1)
+                0xd2801068,  // mov x8, #131 (tgkill)
+                0xd4000001,  // svc #0
+                0xf9001ebb,  // str x27, [x21, #56] (x27_of_other)
+                0x17fffff6,  // b 1b
+            };
+            alignas(16) static uint8_t other_stack[64 * 1024];
+            stacks->pid = getpid();
+            stacks->tid = GettidSyscall();
+            stacks->other_stack = ToGuestAddr(other_stack) + sizeof(other_stack);
+            stacks->other_pc = ToGuestAddr(&code[18]);
+            CallWithSigusr1Handler(
+                handler, code, SA_NODEFER, static_cast<uint64_t>(ToGuestAddr(stacks)));
+            return nullptr;
+          },
+          &stacks));
+  ASSERT_EQ(0, pthread_join(worker, nullptr));
+  EXPECT_EQ(stacks.num_entered, 2u);
+  EXPECT_EQ(stacks.x27_of_main, 10u);
+  EXPECT_EQ(stacks.x27_of_other, 11u);
+}
+
+// rt_sigreturn takes the mask from the ucontext, so a handler can change it for the code it returns
+// to.
+TEST(GuestSignalHandlingGlibcTest, HandlerReturnsToMaskInUcontext) {
+  sigset_t mask;
+  sigemptyset(&mask);
+  pthread_t worker;
+  ASSERT_EQ(0, pthread_create(
+                   &worker,
+                   nullptr,
+                   [](void* mask) -> void* {
+                     InitBerberis();
+                     alignas(16) static const uint32_t handler[] = {
+                         0xd281000a,  // mov x10, #0x800 (only SIGUSR2)
+                         0xf900144a,  // str x10, [x2, #40] (uc_sigmask)
+                         0xd65f03c0,  // ret
+                     };
+                     alignas(16) static const uint32_t code[] = {
+                         0xd2800142,  // mov x2, #10 (SIGUSR1)
+                         0xd2801068,  // mov x8, #131 (tgkill)
+                         0xd4000001,  // svc #0
+                         0xd65f03c0,  // ret
+                     };
+                     CallWithSigusr1Handler(handler,
+                                            code,
+                                            0,
+                                            static_cast<uint64_t>(getpid()),
+                                            static_cast<uint64_t>(GettidSyscall()));
+                     pthread_sigmask(SIG_SETMASK, nullptr, static_cast<sigset_t*>(mask));
+                     return nullptr;
+                   },
+                   &mask));
+  ASSERT_EQ(0, pthread_join(worker, nullptr));
+  EXPECT_EQ(sigismember(&mask, SIGUSR1), 0);
+  EXPECT_EQ(sigismember(&mask, SIGUSR2), 1);
 }
 
 TEST(GuestSignalHandlingGlibcTest, SigAltStackAliasedInputAndOutput) {

@@ -83,6 +83,35 @@ class GuestContext {
   }
 
   void SetSignalMask(const HostSigset& mask) { ConvertToSmallSigset(mask, &ctx_.uc_sigmask); }
+  void GetSignalMask(HostSigset* mask) const { ConvertToBigSigset(ctx_.uc_sigmask, mask); }
+
+  // The guest gets a copy of ptr() to size(), and Load is all there is later. So put what else
+  // Restore needs into it: at the end of __reserved, far behind the empty record at which readers
+  // stop. This does not make the frame larger, unlike a place outside of the ucontext.
+  void SaveHostPart() {
+    HostPart part{};
+    part.magic = kHostPartMagic;
+#if defined(__x86_64__)
+    part.mxcsr = mxcsr_;
+#endif
+    part.cpu = cpu_;
+    memcpy(&ctx_.uc_mcontext.__reserved[kHostPartOffset], &part, sizeof(part));
+  }
+
+  // Takes a ucontext back from the guest, for Restore. A handler may have replaced it by one of its
+  // own. If that has no host part, everything the guest does not see stays as it is in cpu now.
+  void Load(const void* ucontext, const CPUState* cpu) {
+    Save(cpu);
+    memcpy(&ctx_, ucontext, sizeof(ctx_));
+    HostPart part;
+    memcpy(&part, &ctx_.uc_mcontext.__reserved[kHostPartOffset], sizeof(part));
+    if (part.magic == kHostPartMagic) {
+      cpu_ = part.cpu;
+#if defined(__x86_64__)
+      mxcsr_ = part.mxcsr;
+#endif
+    }
+  }
 
   void Restore(CPUState* cpu) const {
     // Restore everything.
@@ -201,6 +230,16 @@ class GuestContext {
   CHECK_FIELD_LAYOUT(Guest_ucontext, uc_stack, 128, 192);
   CHECK_FIELD_LAYOUT(Guest_ucontext, uc_sigmask, 320, 64);
   CHECK_FIELD_LAYOUT(Guest_ucontext, uc_mcontext, 1408, 35072);
+
+  static constexpr uint64_t kHostPartMagic = 0x74726150'74736f48;
+  struct HostPart {
+    uint64_t magic;
+    uint32_t mxcsr;
+    CPUState cpu;
+  };
+  static constexpr size_t kHostPartOffset =
+      sizeof(Guest_sigcontext::__reserved) - sizeof(HostPart);
+  static_assert(sizeof(Guest_fpsimd_context) + sizeof(Guest_aarch64_ctx) <= kHostPartOffset);
 
   Guest_ucontext ctx_;
   CPUState cpu_;

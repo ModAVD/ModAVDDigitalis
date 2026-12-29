@@ -90,6 +90,15 @@ void ProcessGuestSignal(GuestThread* thread,
 void InitGuestSignalHandling();
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// Like the kernel on delivery: saves the guest state and the signal mask on the stack of the handler,
+// and sets both for the handler. The caller has to continue with the guest state.
+// Returns false if the handler cannot run. Then guest state and mask are as before.
+bool EnterGuestSignalHandler(GuestThread* thread,
+                             const Guest_sigaction* sa,
+                             const Guest_siginfo_t* info);
+// Like rt_sigreturn: takes the guest state and the signal mask from what is on the stack now.
+void LeaveGuestSignalHandler(ThreadState* state);
+
 // Register HandleHostSignal for fault signals (SIGSEGV, SIGBUS) so that
 // FaultyLoad/FaultyStore recovery works before guest code sets up handlers.
 void ClaimHostFaultSignals();

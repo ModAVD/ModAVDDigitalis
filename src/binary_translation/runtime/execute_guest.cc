@@ -27,6 +27,9 @@
 #include "berberis/runtime_primitives/optimizer_thread.h"
 // endregion
 #include "berberis/runtime_primitives/translation_cache.h"
+// region digitalis
+#include "berberis/runtime_primitives/virtual_guest_call_frame.h"
+// endregion
 
 namespace berberis {
 
@@ -64,6 +67,14 @@ void ExecuteGuest(ThreadState* state) {
     }
     // endregion
     if (code == kEntryStop) {
+      // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+      if (pc == ScopedVirtualGuestCallFrame::GetSignalReturnAddress()) {
+        thread->ReturnFromSignalHandler();
+        continue;
+      }
+#endif
+      // endregion
       break;
     }
 

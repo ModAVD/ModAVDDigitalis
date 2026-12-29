@@ -40,7 +40,6 @@
 #include "berberis/guest_os_primitives/scoped_pending_signals.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
-#include "berberis/runtime/execute_guest.h"
 #include "berberis/runtime_library/runtime_library.h"
 #include "berberis/runtime_primitives/code_pool.h"
 // region digitalis
@@ -238,7 +237,11 @@ int RunClonedGuestThread(void* arg) {
   // TODO(b/77574158): Ensure caller has a chance to handle the notification.
   sched_yield();
 
-  ExecuteGuest(thread->state());
+  // region digitalis
+  // ExecuteGuest(thread->state());
+  // A signal handler of this thread may call setjmp. That needs a guest call to jump back into.
+  ExecuteGuestCall(thread->state());
+  // endregion
 
   LOG_ALWAYS_FATAL("cloned thread didn't exit");
   return 0;
