@@ -76,6 +76,22 @@ static void b6_alt_outer(int sig, siginfo_t *info, void *vp) {
     REC(rt_sigprocmask, 344, current_mask());
 }
 
+static void check_b6_altstack_alias(void) {
+    /* Only the ordinary sigaltstack input/output alias behavior. No signal
+     * is sent; isolate this case from subsequent nested delivery. */
+    struct b3_stack both = {b3_alt_stack, 0, 0, sizeof(b3_alt_stack)};
+    struct b3_stack state = {(void *)(uintptr_t)1, -1, 0, 99};
+    REC(sigaltstack, 354, SYS(sigaltstack, &both, &both, 0, 0, 0, 0));
+    REC(sigaltstack, 355, (uintptr_t)both.sp);
+    REC(sigaltstack, 356, both.flags);
+    REC(sigaltstack, 357, both.size);
+    REC(sigaltstack, 358, SYS(sigaltstack, 0, &state, 0, 0, 0, 0));
+    REC(sigaltstack, 359, (uintptr_t)state.sp);
+    REC(sigaltstack, 360, state.size);
+    REC(sigaltstack, 365, state.flags);
+    finish(EXIT_STATUS);
+}
+
 static void check_b6_altstack_nested(void) {
     clear_mask();
     b6_self = get_verified_self();
@@ -84,14 +100,18 @@ static void check_b6_altstack_nested(void) {
     REC(sigaltstack, 351, (uintptr_t)state.sp);
     REC(sigaltstack, 352, state.size);
     REC(sigaltstack, 353, SYS(sigaltstack, 0, 0, 0, 0, 0, 0));
-    struct b3_stack both = {b3_alt_stack, 0, 0, sizeof(b3_alt_stack)};
-    REC(sigaltstack, 354, SYS(sigaltstack, &both, &both, 0, 0, 0, 0));
-    REC(sigaltstack, 355, (uintptr_t)both.sp);
-    REC(sigaltstack, 356, both.flags);
-    REC(sigaltstack, 357, both.size);
+    /* Separate input/output so the nested test actually installs its own
+     * alternate stack independently of the alias fixture. */
+    struct b3_stack next = {b3_alt_stack, 0, 0, sizeof(b3_alt_stack)};
+    struct b3_stack old = {(void *)(uintptr_t)1, -1, 0, 99};
+    REC(sigaltstack, 354, SYS(sigaltstack, &next, &old, 0, 0, 0, 0));
+    REC(sigaltstack, 355, (uintptr_t)old.sp);
+    REC(sigaltstack, 356, old.flags);
+    REC(sigaltstack, 357, old.size);
     REC(sigaltstack, 358, SYS(sigaltstack, 0, &state, 0, 0, 0, 0));
     REC(sigaltstack, 359, (uintptr_t)state.sp);
     REC(sigaltstack, 360, state.size);
+    REC(sigaltstack, 365, state.flags);
     b6_nested_order = 0;
     install_b3_action(SIGUSR1, (uintptr_t)b6_alt_outer, SA_SIGINFO | SA_ONSTACK, 0);
     install_b3_action(SIGUSR2, (uintptr_t)b6_alt_inner, SA_SIGINFO | SA_ONSTACK, 0);
@@ -177,6 +197,7 @@ static void check_b6_realtime_queue(void) {
 
 static void b6_signal_named_case(const char *arg) {
     if (same_string(arg, "signal-mask-owned-extended")) check_b6_signal_mask();
+    if (same_string(arg, "signal-altstack-alias-owned")) check_b6_altstack_alias();
     if (same_string(arg, "signal-altstack-nested-owned")) check_b6_altstack_nested();
     if (same_string(arg, "signal-restart-read")) check_b6_restart_read();
     if (same_string(arg, "signal-realtime-owned")) check_b6_realtime_queue();

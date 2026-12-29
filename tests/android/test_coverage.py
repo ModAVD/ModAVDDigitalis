@@ -274,6 +274,54 @@ class CoveragePolicy(unittest.TestCase):
         with self.assertRaises(ValueError):
             add_direct_test_source(other)
 
+    def test_forward_fixture_chunks_keep_every_entry_and_bound_each_tu(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import fixture_chunks
+        rows = [{"entry": f"forward:lib:{i:03}"} for i in reversed(range(130))]
+        direct = [{"entry": f"mock:direct:lib:{i:03}", "kind": "direct"} for i in reversed(range(65))]
+        chunks = fixture_chunks(rows + direct)
+        self.assertEqual([len(x) for x in chunks], [64, 64, 2])
+        self.assertEqual([r["entry"] for chunk in chunks for r in chunk],
+                         sorted(r["entry"] for r in rows))
+        chunks = fixture_chunks(rows + direct, "direct")
+        self.assertEqual([len(x) for x in chunks], [64, 1])
+        self.assertEqual([r["entry"] for chunk in chunks for r in chunk],
+                         sorted(r["entry"] for r in direct))
+        with self.assertRaises(ValueError):
+            fixture_chunks(rows, limit=0)
+
+    def test_builder_host_link_and_route_receipt_are_separate(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from forwarding import add_builder_host_link, builder_rows, parse_case
+        with tempfile.TemporaryDirectory() as temp:
+            top = Path(temp)
+            bt = top / "frameworks/libs/binary_translation"
+            bt.mkdir(parents=True)
+            bp = bt / "Android.bp"
+            arm64 = ('cc_test_host {\n    name: "berberis_arm64_host_tests",\n'
+                     '    defaults: ["berberis_guest_agnostic_defaults"],\n'
+                     '    shared_libs: [\n        "liblog",\n    ],\n}\n')
+            other = arm64.replace("berberis_arm64_host_tests", "other_product_module")
+            bp.write_text(other + arm64 + other)
+            add_builder_host_link(top)
+            changed = bp.read_text()
+            self.assertTrue(changed.startswith(other))
+            self.assertTrue(changed.endswith(other))
+            self.assertEqual(changed.count('"libdigitalis_ci_builder_targets",'), 1)
+            self.assertEqual(changed.count("-Wl,--wrap=dlopen"), 1)
+        constructors = builder_rows()
+        self.assertEqual(len(constructors), 9)
+        key = "mock:builder:shared_a"
+        row = constructors[key]
+        correct = "1,1,1,0,0,0,0,0,0,1,"
+        wrong = "1,1,1,0,0,1,1,0,0,1,"
+        raw = f"C_FORWARD\t{key}\t0\t{correct}\t{correct}\nC_FORWARD\t{key}\t1\t{correct}\t{wrong}\n"
+        expected, actual = parse_case(raw, row)
+        self.assertNotEqual(expected, actual)
+        self.assertEqual(actual[-1][5:7], [1, 1])
+        with self.assertRaises(ValueError):
+            parse_case(raw.replace(correct, correct[:-2]), row)
+
     def test_activity_fixture_uses_selected_source_and_exact_public_signature(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from forwarding import ACTIVITY_ARGS, ACTIVITY_TYPES, activity_rows, activity_source
@@ -323,9 +371,10 @@ class CoveragePolicy(unittest.TestCase):
         done = {"resolve:libc:memcpy", "forward:libc:memcpy", "app:upstream-jni-tests",
                 "upstream-case:ndk:Cpp.Exception", "jni:int", "bridge:zygote-pr-hash",
                 "boot:android17-x86_64", "program:arm64-numeric", "var:libc:environ",
-                "mock:direct:libc:freeaddrinfo", "forward:libandroid:ANativeActivity_finish"}
+                "mock:direct:libc:freeaddrinfo", "forward:libandroid:ANativeActivity_finish",
+                "mock:builder:shared_a"}
         counts = measured_counts(done)
-        self.assertEqual(counts, {"resolver-only": 1, "mock-abi": 1, "direct-adaptor": 1, "custom-activity": 1, "upstream": 2,
+        self.assertEqual(counts, {"resolver-only": 1, "mock-abi": 1, "direct-adaptor": 1, "custom-activity": 1, "builder-route": 1, "upstream": 2,
                                   "app-scenarios": 2, "boot-program": 2, "other": 1})
         self.assertEqual(sum(counts.values()), len(done))
 

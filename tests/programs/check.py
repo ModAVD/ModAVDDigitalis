@@ -216,6 +216,18 @@ def criterion_text(value):
         value, separators=(",", ":"), sort_keys=True)
 
 
+def known_expected_text(row, resolved):
+    # This one ordinary alias result has an independently identified ELF
+    # address that can change across builds. Pin the exact symbolic
+    # reference, resolved separately by the native/actual oracle, and the
+    # observed raw zero only. No generic dynamic-value allowance.
+    if (row["label"] == "signal-altstack-alias-owned/sigaltstack/359/t0/r0" and
+            row["expected"] == {"host_value": "symbol:b3_alt_stack"} and
+            type(resolved) is int and resolved > 0):
+        return criterion_text(row["expected"])
+    return criterion_text(resolved)
+
+
 def known_failures(records, groups):
     known = {}
     valid = {r["label"] for r in records.values()} | {"@exit/" + name for name in groups}
@@ -1374,7 +1386,7 @@ def compare(args):
                 if exact:
                     errors.append(f"{args.mode} {label}: known failure unexpectedly passed")
             elif nstatus == "value checked" and aw is not None and exact and (
-                    exact[0] == criterion_text(aw) and exact[1] == observed and
+                    exact[0] == known_expected_text(row, aw) and exact[1] == observed and
                     (av is not None or (len(g["rows"]) == 1 and arc != exit_value(g) and
                      ((arc is not None and not ae.get("execution_error")) or fault)))):
                 status = "known wrong"
@@ -1492,7 +1504,7 @@ def valid_observation(row, reference, mode, known, seen=None, group_report=None,
     label = reference["label"]
     entry = known.get((label, mode))
     if (status == "known wrong" and entry and entry[:2] ==
-            (criterion_text(aw), row.get("observed")) and
+            (known_expected_text(reference, aw), row.get("observed")) and
             (row.get("actual") is None or str(row["actual"]) == row.get("observed"))):
         return status
     return "not run" if row.get("actual") is None else "failed"

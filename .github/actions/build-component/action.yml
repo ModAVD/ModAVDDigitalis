@@ -58,6 +58,21 @@ runs:
         file="$RUNNER_TEMP/packaging/scripts/build.sh"
         test "$(grep -Fxc 'host_test_targets=(' "$file")" = 1
         sed -i '/^host_test_targets=($/a\  out/host/linux-x86/bin/berberis_program_runner_arm64' "$file"
+        sed -i '/^host_test_targets=($/a\  out/host/linux-x86/bin/modavd_programs_binfmt_runner_arm64' "$file"
+        # Test-only entry beside the real standalone runner in this ephemeral
+        # AOSP build tree; it links the same product Run() and runtime without
+        # changing product files, patches or the distributed Android component.
+        runner_src="$DIGITALIS_WORK/aosp/frameworks/libs/binary_translation/program_runner"
+        install -m 0644 tests/programs/binfmt-runner-main.cc "$runner_src/modavd_programs_binfmt_main.cc"
+        cat >> "$runner_src/Android.bp" <<'BP'
+
+        cc_binary {
+            name: "modavd_programs_binfmt_runner_arm64",
+            defaults: ["berberis_program_runner_defaults_arm64_to_x86_64"],
+            device_supported: false,
+            srcs: ["modavd_programs_binfmt_main.cc"],
+        }
+        BP
     - name: Generate the exact decoder and translator support receipts
       if: inputs.host-runner == 'true'
       shell: bash
