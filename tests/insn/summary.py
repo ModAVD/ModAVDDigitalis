@@ -411,10 +411,8 @@ def main():
                     try: actual_cases=json.loads(record.get("output") or "{}")
                     except (ValueError,TypeError): actual_cases={}
                     if not isinstance(actual_cases,dict): actual_cases={}
-                    if set(actual_cases)!={"0","1"} or set(record.get("pending_cases",{}))!={"2"}:
+                    if set(actual_cases)!={"0","1","2"}:
                         errors.append(f"{category}/{mode}: partial or unplanned cache case inventory")
-                    supplement_status.append(f"cache-rewrite case 2, {mode}: pending (worker-thread publication); not a pass")
-                    if a.require_closed: errors.append(f"final closure: cache rewrite case 2 pending in {mode}")
                 supplement_status.append(f"{category}: {program}, {mode}: {'passed' if ok else 'FAILED'} (scheduled cases only)")
                 if not ok: errors.append(f"{category}/{mode}/{program}: {record}")
     # A mode count can hide two missing modes for a given word. Only a

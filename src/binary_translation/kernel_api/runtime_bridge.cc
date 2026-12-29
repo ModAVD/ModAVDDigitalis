@@ -198,7 +198,9 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
   }
 
   GuestAddr child_tid_arg = kNullGuestAddr;
-  if (local_args.flags & CLONE_CHILD_SETTID) {
+  // pthread_create in glibc only sets CLONE_CHILD_CLEARTID. Without the address, the word that
+  // pthread_join waits for is never cleared.
+  if (local_args.flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)) {
     child_tid_arg = local_args.child_tid;
   }
 
