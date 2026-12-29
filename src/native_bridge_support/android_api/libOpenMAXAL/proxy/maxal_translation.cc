@@ -382,7 +382,9 @@ uint32_t DoThunk_xaCreateEngine(Guest_XAObjectItf* engine,
                                 uint32_t* interface_required) {
   auto res = xaCreateEngine(
       engine, num_options, engine_options, num_interfaces, interface_ids, interface_required);
-  RegisterXAObjectItfMethods(*engine);
+  if (res == XA_RESULT_SUCCESS) {
+    RegisterXAObjectItfMethods(*engine);
+  }
   return res;
 }
 

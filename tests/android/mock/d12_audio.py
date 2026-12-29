@@ -123,6 +123,7 @@ D12Interface<{p}ObjectItf> myObject;
 D12Interface<{p}EngineItf> myEngine;
 D12Interface<{p}PlayItf> myPlay;
 unsigned d12_method_calls, d12_selected;
+bool d12_fail;
 uintptr_t d12_table_seen;
 using IdRecord=std::remove_cv_t<std::remove_pointer_t<{p}InterfaceID>>;
 IdRecord d12_ids[128]{{}};
@@ -155,6 +156,7 @@ void RegisterMethodsById(SLInterfaceID iid, void* dest) {
 {p}result CollectGet({p}ObjectItf self, {p}InterfaceID iid, void* dest) {{
  ++cb_outer_calls; cb_outer_observed={{CallbackWord(self),CallbackWord(iid),CallbackWord(dest)}};
  if (!dest || self!=myObject.self()) {{ ADD_FAILURE(); return 2; }}
+ if (d12_fail) {{ *static_cast<void**>(dest)=nullptr; return 12; }}
  if (iid=={p}_IID_ENGINE) *static_cast<{p}EngineItf*>(dest)=myEngine.self();
  else if (iid=={p}_IID_PLAY) *static_cast<{p}PlayItf*>(dest)=myPlay.self();
  else {{ ADD_FAILURE(); return 2; }}
@@ -175,6 +177,10 @@ TEST_F(DISABLED_DigitalisOrdinaryCallback,{o}_GetInterface) {{
   CallbackWords a{{cb_outer_calls}}; a.insert(a.end(),cb_outer_observed.begin(),cb_outer_observed.end());
   a.insert(a.end(),{{state.cpu.x[0],v?CallbackWord(play):CallbackWord(engine),d12_method_calls,d12_selected,d12_table_seen}});
   OrdinaryReceipt("{itf(o,'GetInterface')}",e,a);
+  // The host clears the output when it fails. There is nothing to register then.
+  d12_fail=true; state.cpu.x[0]=ToGuestAddr(myObject.self());
+  {wrap}(AsHostCode(myObject.table.GetInterface),&state);
+  d12_fail=false; EXPECT_EQ(state.cpu.x[0],12u); EXPECT_EQ(d12_method_calls,1u);
  }}
 }}""")
     out.append(f"""{p}result D12_make({p}ObjectItf* dst,{p}uint32 nopt,const {p}EngineOption* opts,
@@ -182,6 +188,7 @@ TEST_F(DISABLED_DigitalisOrdinaryCallback,{o}_GetInterface) {{
  ++cb_outer_calls;
  cb_outer_observed={{CallbackWord(dst),nopt,CallbackWord(opts),nids,CallbackWord(ids),CallbackWord(required)}};
  if (!dst || nopt!=1 || !opts || nids!=1 || !ids || !required) {{ ADD_FAILURE(); return 2; }}
+ if (d12_fail) {{ *dst=nullptr; return 12; }}
  cb_outer_observed.insert(cb_outer_observed.end(),{{opts[0].feature,opts[0].data,CallbackWord(ids[0]),required[0]}});
  *dst=myObject.self(); return 0;
 }}
@@ -200,11 +207,18 @@ TEST_F(DISABLED_DigitalisOrdinaryCallback,{make}) {{
   CallbackWords e{{1,state.cpu.x[0],1,state.cpu.x[2],1,state.cpu.x[4],state.cpu.x[5],
     opt.feature,opt.data,CallbackWord(requested),required,0,CallbackWord(myObject.self()),1,4,CallbackWord(myObject.self())}};
 """)
-    if sl: out.append("  DoCustomTrampoline_slCreateEngine(AsHostCode(&D12_make),&state);")
-    else: out.append(f"  auto binding={bind}; binding.func(AsHostCode(DoThunk_xaCreateEngine),&state);")
+    if sl: call="DoCustomTrampoline_slCreateEngine(AsHostCode(&D12_make),&state);"
+    else:
+        out.append(f"  auto binding={bind};")
+        call="binding.func(AsHostCode(DoThunk_xaCreateEngine),&state);"
+    out.append("  "+call)
     out.append(f"""  CallbackWords a{{cb_outer_calls}}; a.insert(a.end(),cb_outer_observed.begin(),cb_outer_observed.end());
   a.insert(a.end(),{{state.cpu.x[0],CallbackWord(created),d12_method_calls,d12_selected,d12_table_seen}});
   OrdinaryReceipt("{key}",e,a);
+  // The host clears the output when it fails. There is nothing to register then.
+  d12_fail=true; state.cpu.x[0]=ToGuestAddr(&created);
+  {call}
+  d12_fail=false; EXPECT_EQ(state.cpu.x[0],12u); EXPECT_EQ(d12_method_calls,1u);
  }}
 }}""")
     return out
