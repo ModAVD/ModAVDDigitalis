@@ -41,19 +41,44 @@ runs:
         "$RUNNER_TEMP/packaging/scripts/free-runner-disk.sh" modavd-digitalis
         sudo apt-get update -qq
         sudo apt-get install -y -qq --no-install-recommends binutils e2fsprogs erofs-utils jq
+    # Only the measured upstream pin is cacheable in this experiment. A new
+    # packaging/Android pin uses the original download path until remeasured.
+    - name: Restore verified fixed Clang input
+      id: clang-cache
+      if: github.workflow == 'Checks' && runner.os == 'Linux' && runner.arch == 'X64' && steps.pins.outputs.android == 'android17' && steps.pins.outputs.packaging == '631dc9b3fae1a55bff2aa9f67bc546a09c3365fc' && steps.pins.outputs.packaging_url == 'https://github.com/DigitalisX64/digitalis_prebuilts'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ env.DIGITALIS_WORK }}/aosp/prebuilts/clang/host/linux-x86
+        key: digitalis-clang-v1-Linux-X64-android17-631dc9b3fae1a55bff2aa9f67bc546a09c3365fc-29182889399818f97baa65ea238c80e8117981eb
     - name: Fetch the AOSP libraries and sources
       shell: bash
       env:
         ANDROID_BRANCH: ${{ steps.pins.outputs.android }}
         TRANSLATOR: ${{ steps.pins.outputs.translator }}
+        CLANG_CACHE_HIT: ${{ steps.clang-cache.outputs.cache-hit }}
       run: |
         set -euo pipefail
         tools="$RUNNER_TEMP/packaging/scripts"
         python3 "$tools/fetch_aosp_libs.py" --android "$ANDROID_BRANCH" \
           --framework-out "$DIGITALIS_WORK/framework-libs" \
           --guest-out "$DIGITALIS_WORK/guest-libs" --work-dir "$DIGITALIS_WORK"
-        python3 "$tools/fetch_source.py" --android "$ANDROID_BRANCH" \
-          --top "$DIGITALIS_WORK/aosp" --jobs 8 --bt-ref "$TRANSLATOR"
+        if [[ "$CLANG_CACHE_HIT" == true ]]; then
+          python3 -I -B scripts/clang_cache.py --packaging "$RUNNER_TEMP/packaging" \
+            --android "$ANDROID_BRANCH" --top "$DIGITALIS_WORK/aosp" --translator "$TRANSLATOR"
+        else
+          python3 "$tools/fetch_source.py" --android "$ANDROID_BRANCH" \
+            --top "$DIGITALIS_WORK/aosp" --jobs 8 --bt-ref "$TRANSLATOR"
+        fi
+    - name: Verify cold Clang input before caching
+      if: steps.clang-cache.outcome == 'success' && steps.clang-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: python3 -I -B scripts/clang_cache.py --top "$DIGITALIS_WORK/aosp"
+    - name: Save verified fixed Clang input before source replacement and build
+      if: steps.clang-cache.outcome == 'success' && steps.clang-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ env.DIGITALIS_WORK }}/aosp/prebuilts/clang/host/linux-x86
+        key: digitalis-clang-v1-Linux-X64-android17-631dc9b3fae1a55bff2aa9f67bc546a09c3365fc-29182889399818f97baa65ea238c80e8117981eb
     - name: Install the verified source trees
       shell: bash
       run: |
