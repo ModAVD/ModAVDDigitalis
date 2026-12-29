@@ -41,10 +41,15 @@
 #include "berberis/interpreter/arm64/bfloat_convert.h"
 #include "berberis/interpreter/arm64/fcvt_away.h"
 #include "berberis/interpreter/arm64/fjcvtzs.h"
+#include "berberis/interpreter/arm64/half_binary.h"
 #include "berberis/interpreter/arm64/half_compare.h"
 #include "berberis/interpreter/arm64/half_convert.h"
+#include "berberis/interpreter/arm64/half_complex.h"
+#include "berberis/interpreter/arm64/half_fma.h"
 #include "berberis/interpreter/arm64/half_mask.h"
 #include "berberis/interpreter/arm64/half_min_max.h"
+#include "berberis/interpreter/arm64/half_sqrt.h"
+#include "berberis/interpreter/arm64/half_step.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/platform.h"
@@ -290,6 +295,18 @@ class LiteTranslator {
     FpDataProc2Lowering(args);
     if (args.opcode == 0b0001) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FDIV
   }
+  void HalfComplex(HalfComplexArgs args) {
+    CallFpHelper(RunHalfComplex, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+  }
+
+  void HalfStep(HalfStepArgs args) {
+    CallFpHelper(RunHalfStep, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+  }
+
+  void HalfFma(HalfFmaArgs args) {
+    CallFpHelper(RunHalfFma, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
+  }
+
   void HalfCompareMask(HalfMaskArgs args) {
     CallFpHelper(RunHalfCompareMask, std::bit_cast<uint32_t>(args), CaptureCallerSavedRegs());
   }

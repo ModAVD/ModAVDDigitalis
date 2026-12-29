@@ -265,6 +265,7 @@ class Decoder {
     uint8_t size;     // raw bits[23:22] — 10 = single, 11 = double.
     uint8_t rot;      // FCADD: 0=#90, 1=#270; FCMLA: 0=#0, 1=#90, 2=#180, 3=#270.
     bool q;           // bit[30] — 0 = 64-bit vector, 1 = 128-bit vector.
+    bool u;           // Only U=1 encodes FCMA. U=0 includes unrelated FP8 operations.
   };
 
   // indexed FCMLA
@@ -3514,7 +3515,8 @@ class Decoder {
     // pinning bit15=1, bit14=1, bit10=1 carves the FCMA subspace cleanly.
     // Other three-same-extra opcodes (SDOT, UDOT, SQRDMLAH, SQRDMLSH,
     // USDOT, BF*) all have bit14=0 in their opcode field, so the
-    // bit14=1 guard keeps this branch FCMA-only.
+    // bit14=1 guard excludes them. This legacy dispatch also accepts U=0.
+    // Preserve that bit so the FP16 arithmetic path only handles U=1.
     if (!bit31 && GetBits<24, 5>() == 0b01110 && !GetBits<21, 1>() &&
         GetBits<15, 1>() && GetBits<14, 1>() && GetBits<10, 1>()) {
       DecodeAdvSimdFcma();
@@ -4616,10 +4618,7 @@ class Decoder {
   //   - FCADD with bit11 != 0 (unallocated).
   //
   // size == 01 (FP16): both Q=0 (.4h, 2 pairs) and Q=1 (.8h, 4 pairs) are
-  // accepted (FP16 SIMD FCMA). Interpreter promotes
-  // each half-precision lane to binary32 via FpHalfToSingle, applies the
-  // FCMA rotation table, and narrows back via FpSingleToHalf — same
-  // round-trip pattern as FP16 vector three-same / two-reg-misc.
+  // accepted for U=1 and use the half-precision arithmetic helpers.
   void DecodeAdvSimdFcma() {
     bool q = GetBits<30, 1>();
     uint8_t size = GetBits<22, 2>();
@@ -4651,6 +4650,7 @@ class Decoder {
         .size = size,
         .rot = rot,
         .q = q,
+        .u = GetBits<29, 1>() != 0,
     };
     insn_consumer_->AdvSimdFcma(args);
   }

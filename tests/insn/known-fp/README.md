@@ -1,5 +1,29 @@
 # Known scalar FP discrepancies
 
+### ARM64 half-precision arithmetic ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+Relative to `9989d76`, the following 312 encodings and their instruction
+chains matched all 203,641 fixed inputs in each of the three modes. The
+same inputs (seed 54017) were checked against the native Arm recordings
+from [run 52443114484](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484)
+and a fresh run of QEMU 11.1.4. Both references agreed byte for byte.
+
+| Half-precision operations | Encodings | Variant/mode rows removed | Wrong observations resolved |
+|---|---:|---:|---:|
+| FADD, FADDP, FSUB, FABD | 36 | 123 | 21,120 |
+| FMUL, FMULX, FNMUL, FDIV | 34 | 138 | 31,824 |
+| FMADD, FMSUB, FNMADD, FNMSUB, FMLA, FMLS | 94 | 315 | 117,996 |
+| FRECPS, FRSQRTS | 27 | 102 | 43,309 |
+| FCMLA, including indexed pairs | 97 | 357 | 120,337 |
+| FCADD | 17 | 96 | 24,492 |
+| FSQRT | 7 | 27 | 2,445 |
+| Total | 312 | 1,158 | 361,523 |
+
+In two-gear mode, 245 variants now run in Heavy instead of Lite.
+Every retained row kept its exact input fingerprint, failing case numbers,
+execution tier and register differences. Half-precision FRINT
+operations remain outside this update.
+
 ### BF16 accumulation, complex multiply-add and FP16 min/max ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
 
 The baseline is `8e8d19d`. The three modes ran the same fixed inputs (seed 54017)

@@ -517,6 +517,7 @@ class HeavyOptimizerFrontend {
   void EmitBfcvt(uint32_t args);
   void FpDataProc1(const Decoder::FpDataProc1Args& args);
 
+  void HalfBinary(HalfBinaryArgs args);
   void HalfMinMaxNumber(HalfMinMaxArgs args);
   void FpDataProc2(const Decoder::FpDataProc2Args& args);
   void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args);
@@ -607,6 +608,10 @@ class HeavyOptimizerFrontend {
 
   void AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args);
 
+  void HalfComplex(HalfComplexArgs args);
+  void HalfSqrt(uint8_t rd, uint8_t rn, uint8_t lanes);
+  void HalfStep(HalfStepArgs args);
+  void HalfFma(HalfFmaArgs args);
   void HalfCompareMask(HalfMaskArgs args);
   void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args);
   // guarded_n and guarded_m are the sources of a minimum or maximum behind the NaN guard.
@@ -1104,11 +1109,6 @@ class HeavyOptimizerFrontend {
     GenRaw<x86_64::PcmpeqdXRegXReg>(ones.machine_reg(), ones.machine_reg());
     return ones;
   }
-
-  // Packed-single FMULX saturation blend: FMUL except (+-0 * +-inf) lanes return
-  // +-2.0 (sign = sign(a) XOR sign(b)) instead of NaN. Op-for-op mirror of the
-  // scalar/by-element FP32 FMULX blends. Destroys `a`; returns the result reg.
-  [[nodiscard]] FpRegister EmitFmulxF32Packed(FpRegister a, FpRegister b);
 
   // Packed-single pairwise-style min/max with ARM's +-0 tie and NaN rules:
   // FMAXP/FMINP (is_nm=false) propagate NaN; FMAXNMP/FMINNMP (is_nm=true)

@@ -245,7 +245,11 @@ class Recorder {
   void SimdModifiedImm(const Decoder::SimdModifiedImmArgs&) { name = "SimdModifiedImm"; }
   void AdvSimdDotProduct(const Decoder::DotProductArgs&) { name = "AdvSimdDotProduct"; }
   void AdvSimdMatMul(const Decoder::MatMulArgs&) { name = "AdvSimdMatMul"; }
-  void AdvSimdFcma(const Decoder::FcmaArgs&) { name = "AdvSimdFcma"; }
+  bool fcma_u = false;
+  void AdvSimdFcma(const Decoder::FcmaArgs& args) {
+    name = "AdvSimdFcma";
+    fcma_u = args.u;
+  }
   void AdvSimdFcmaIdx(const Decoder::FcmaIdxArgs&) { name = "AdvSimdFcmaIdx"; }
   void AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameArgs&) { name = "AdvSimdBf16ThreeSame"; }
 
@@ -358,6 +362,14 @@ TEST(Arm64DecoderTest, CompareBranchEncodings) {
   for (uint32_t word : {0x74810040u, 0x75a00040u, 0x74014040u, 0xf4018040u,
                         0xf401c040u, 0x75004040u}) {
     EXPECT_STREQ(Decode(word).name, "Undefined");
+  }
+}
+
+TEST(Arm64DecoderTest, HalfComplexRequiresU) {
+  // The FP8 encodings share the old dispatch, but cannot use FP16 FCMA.
+  for (uint32_t word : {0x0e4ef709u, 0x4e54c5d6u}) {
+    EXPECT_FALSE(Decode(word).fcma_u);
+    EXPECT_TRUE(Decode(word | (1u << 29)).fcma_u);
   }
 }
 

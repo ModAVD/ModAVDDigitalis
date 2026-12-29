@@ -8507,6 +8507,182 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FpAcrossLanesMinMaxSignedZeros) {
   }
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, HalfSqrtAllTiers) {
+  using Lanes = std::array<uint16_t, 8>;
+  constexpr uint32_t kSticky = 1u << 27;
+  struct Case {
+    uint32_t insn;
+    uint32_t fpcr;
+    Lanes n;
+    Lanes expected;
+    uint32_t flags;
+  };
+  // V1 aliases the input. Unused lanes contain signaling NaNs.
+  static constexpr Case kCases[] = {
+      // FSQRT H1, H1. Rounding of a positive subnormal, exact and inexact roots.
+      {0x1ee1c021, 0, {3, 0x7c01}, {0x0eee}, 0x10},
+      {0x1ee1c021, 0, {0x4400, 0x7c01}, {0x4000}, 0},
+      {0x1ee1c021, 1u << 22, {0x4000}, {0x3da9}, 0x10},
+      {0x1ee1c021, 2u << 22, {0x4000}, {0x3da8}, 0x10},
+      {0x1ee1c021, 3u << 22, {3}, {0x0eed}, 0x10},
+      {0x1ee1c021, 0, {0xfc00}, {0x7e00}, 1},
+      {0x1ee1c021, 1u << 19, {0x8001}, {0x8000}, 0},
+      // FSQRT V1.4H, V1.4H. FZ alone must not flush half subnormals.
+      {0x2ef9f821, 1u << 24, {0, 1, 0x3ff, 0x7c00, 0x7c01}, {0, 0x0c00, 0x1fff, 0x7c00}, 0x10},
+      {0x2ef9f821, 1u << 19, {0, 1, 0x8001, 0x8000, 0x7c01}, {0, 0, 0x8000, 0x8000}, 0},
+      {0x2ef9f821, 1u << 25, {0xfe03, 0x7d23, 0xfc00, 0x8000}, {0x7e00, 0x7e00, 0x7e00, 0x8000}, 1},
+      // FSQRT V1.8H, V1.8H. Exercise both packed groups and a high-lane invalid.
+      {0x6ef9f821,
+       0,
+       {0x3c00, 0x4400, 1, 0, 3, 0x4000, 0x3400, 0x7c00},
+       {0x3c00, 0x4000, 0x0c00, 0, 0x0eee, 0x3da8, 0x3800, 0x7c00},
+       0x10},
+      {0x6ef9f821,
+       0,
+       {0x7c11, 0x7e22, 0x8000, 1, 0xfc04, 0xfe03, 0xbc00, 0x4400},
+       {0x7e11, 0x7e22, 0x8000, 0x0c00, 0xfe04, 0xfe03, 0x7e00, 0x4000},
+       1},
+  };
+  for (const auto& c : kCases) {
+    for (int tier = 0; tier != 3; ++tier) {
+      SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
+      const GuestAddr pc = ToGuestAddr(&c.insn);
+      state_.cpu.insn_addr = pc;
+      state_.cpu.cached_fpcr = c.fpcr;
+      state_.cpu.emulated_fpsr = kSticky;
+      memcpy(&state_.cpu.v[1], c.n.data(), 16);
+      const auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, c.fpcr));
+      bool ok = true;
+      if (tier == 0) {
+        InterpretInsn(&state_);
+      } else if (tier == 1) {
+        MachineCode mc;
+        auto [success, stop] =
+            TryLiteTranslateRegion(pc, &mc, {.end_pc = pc + 4, .allow_dispatch = false});
+        ok = success && stop == pc + 4;
+        if (ok) {
+          TranslationCache::GetInstance()->InvalidateGuestRange(pc, stop + 4);
+          ScopedExecRegion exec(&mc);
+          TestingRunGeneratedCode(&state_, exec.get(), stop);
+        }
+      } else {
+        ok = RunOneInstruction(&state_, pc + 4);
+      }
+      uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      Lanes actual;
+      memcpy(actual.data(), &state_.cpu.v[c.insn & 31], 16);
+      EXPECT_EQ(actual, c.expected);
+      EXPECT_EQ(flags, kSticky | c.flags);
+    }
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, HalfBinaryAllTiers) {
+  using Lanes = std::array<uint16_t, 8>;
+  constexpr uint32_t kSticky = 1u << 27;
+  struct Case {
+    uint32_t insn;
+    uint32_t fpcr;
+    Lanes n;
+    Lanes m;
+    Lanes expected;
+    uint32_t flags;
+  };
+  // Vd aliases a source. Several inactive lanes contain signaling NaNs.
+  static constexpr Case kCases[] = {
+      // fadd h1,h1,h2
+      {0x1ee22821, 1u << 22, {0x3c00, 0x7c01}, {0x1000}, {0x3c01}, 0x10},
+      // fsub h2,h1,h2
+      {0x1ee23822, 2u << 22, {0x3c00}, {0x3c00}, {0x8000}, 0x0},
+      // faddp h1,v1.2h
+      {0x5e30d821, 0, {0x7e23, 0xfc45, 0x7c01}, {}, {0xfe45}, 0x1},
+      // faddp v2.8h,v1.8h,v2.8h
+      {0x6e421422,
+       0,
+       {0x3c00, 0x4000, 0x4000, 0x4200, 1, 1, 0x8000, 0x8000},
+       {0xbc00, 0xc000, 0x3c00, 0xbc00, 3, 4, 1, 0x8001},
+       {0x4200, 0x4500, 2, 0x8000, 0xc200, 0, 7},
+       0x0},
+      // fabd h1,h1,h2
+      {0x7ec21421, 0, {0xfc01}, {0x7e22}, {0x7e01}, 0x1},
+      // fmul h1,h1,h2
+      {0x1ee20821, 0, {0x400}, {0x3bff}, {0x400}, 0x18},
+      // fmul h1,h1,h2
+      {0x1ee20821, 1u << 19, {0x400}, {0x3800}, {}, 0x8},
+      // fmul v2.4h,v1.4h,v2.h[7]
+      {0x0f329822,
+       1u << 24,
+       {1, 0x400, 0x8000, 0x7bff, 0x7c11},
+       {0x7c22, 0, 0, 0, 0, 0, 0, 0x4000},
+       {2, 0x800, 0x8000, 0x7c00},
+       0x14},
+      // fmulx h1,h1,v2.h[7]
+      {0x7f329821, 1u << 19, {0x8001}, {0x7c11, 0, 0, 0, 0, 0, 0, 0x7c00}, {0xc000}, 0x0},
+      // fmulx v2.4h,v1.4h,v2.4h
+      {0x0e421c22,
+       1u << 25,
+       {0, 0x7c11, 0x8000, 0x4000},
+       {0x7c00, 0x3c00, 0x7c00, 0x4000},
+       {0x4000, 0x7e00, 0xc000, 0x4400},
+       0x1},
+      // fnmul h1,h1,h2
+      {0x1ee28821, 1u << 22, {0x3c01}, {0x3c01}, {0xbc03}, 0x10},
+      // fdiv v1.4h,v1.4h,v2.4h
+      {0x2e423c21,
+       0,
+       {0x3c00, 0, 0x4000, 1, 0x7c01},
+       {0, 0, 0x4200, 0x4200},
+       {0x7c00, 0x7e00, 0x3955},
+       0x1b},
+      // fdiv v1.8h,v1.8h,v2.8h
+      {0x6e423c21,
+       2u << 22,
+       {0x3c00, 0xbc00, 0x4000, 1, 0x400, 0x8001, 0x8000, 0x7bff},
+       {0x4200, 0x4200, 0x4200, 0x4200, 0x4200, 0x4200, 0x4200, 0x4200},
+       {0x3555, 0xb556, 0x3955, 0, 0x155, 0x8001, 0x8000, 0x7554},
+       0x18},
+  };
+  for (const auto& c : kCases) {
+    for (int tier = 0; tier != 3; ++tier) {
+      SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
+      const GuestAddr pc = ToGuestAddr(&c.insn);
+      state_.cpu.insn_addr = pc;
+      state_.cpu.cached_fpcr = c.fpcr;
+      state_.cpu.emulated_fpsr = kSticky;
+      memcpy(&state_.cpu.v[1], c.n.data(), 16);
+      memcpy(&state_.cpu.v[2], c.m.data(), 16);
+      const auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, c.fpcr));
+      bool ok = true;
+      if (tier == 0) {
+        InterpretInsn(&state_);
+      } else if (tier == 1) {
+        MachineCode mc;
+        auto [success, stop] =
+            TryLiteTranslateRegion(pc, &mc, {.end_pc = pc + 4, .allow_dispatch = false});
+        ok = success && stop == pc + 4;
+        if (ok) {
+          TranslationCache::GetInstance()->InvalidateGuestRange(pc, stop + 4);
+          ScopedExecRegion exec(&mc);
+          TestingRunGeneratedCode(&state_, exec.get(), stop);
+        }
+      } else {
+        ok = RunOneInstruction(&state_, pc + 4);
+      }
+      uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      Lanes actual;
+      memcpy(actual.data(), &state_.cpu.v[c.insn & 31], 16);
+      EXPECT_EQ(actual, c.expected);
+      EXPECT_EQ(flags, kSticky | c.flags);
+    }
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, HalfMinMaxNumberAllTiers) {
   using Lanes = std::array<uint16_t, 8>;
   constexpr uint32_t kDn = 1u << 25;
@@ -10703,6 +10879,71 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, HalfCompareMasksAndFlags) {
       }
       EXPECT_EQ(std::bit_cast<Lanes>(state_.cpu.v[c.insn & 31]), c.expected);
       EXPECT_EQ(state_.cpu.emulated_fpsr, kSticky | c.invalid);
+    }
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, FusedHalfArithmetic) {
+  using Lanes = std::array<uint16_t, 8>;
+  constexpr uint32_t kSticky = 1u << 27;
+  static constexpr struct {
+    uint32_t insn;
+    uint32_t fpcr;
+    Lanes n, m, a;
+    Lanes expected;
+    uint32_t flags;
+  } cases[] = {
+      // FMADD H0,H1,H2,H3: subtracting the smallest subnormal from the
+      // exact halfway product breaks the tie, even though FP32 loses it.
+      {0x1fc20c20, 0, {0x3e00}, {0x3c01}, {0x8001}, {0x3e01}, 0x10},
+      {0x1fc20c20, 1u << 19, {0x3e00}, {0x3c01}, {0x8001}, {0x3e02}, 0x10},
+      {0x1fc20c20, 0, {0x7bff}, {0x4000}, {0xfbff}, {0x7bff}, 0},
+      {0x1fc20c20, 0, {1}, {0x3800}, {}, {}, 0x18},
+      {0x1fc20c20, 0, {}, {0x7c00}, {0xfe55}, {0x7e00}, 1},
+      // FMSUB changes the sign of the first multiplicand before quieting it.
+      {0x1fc28c20, 0, {0x7c22}, {0x7c33}, {0x7e11}, {0xfe22}, 1},
+      // FNMADD preserves the quieted addend's new sign for 0 * infinity.
+      {0x1fe20c20, 0, {}, {0x7c00}, {0x7c11}, {0xfe11}, 1},
+      // FNMSUB with exact cancellation rounds to -0 toward minus infinity.
+      {0x1fe28c20, 2u << 22, {0x3c00}, {0x3c00}, {0x3c00}, {0x8000}, 0},
+      // FMLA V2.4H,V1.4H,V2.H[0]: read the broadcast element before
+      // overwriting V2. Inactive signaling NaNs must not raise IOC.
+      {0x0f021022, 0, {0x3c00, 0x3c00, 0x3c00, 0x3c00, 0x7c11},
+       {0x4000, 0x3c00, 0x3c00, 0x3c00, 0x7c11}, {}, {0x4400, 0x4200, 0x4200, 0x4200}, 0},
+      // FMLS V0.4H,V1.4H,V2.4H
+      {0x0ec20c20, 0, {0x3c00, 0x4000}, {0x4000, 0x3c00}, {}, {0xc000, 0xc000}, 0},
+  };
+  for (const auto& c : cases) {
+    for (int tier = 0; tier < 3; ++tier) {
+      SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
+      const GuestAddr pc = ToGuestAddr(&c.insn);
+      state_.cpu.insn_addr = pc;
+      state_.cpu.cached_fpcr = c.fpcr;
+      state_.cpu.emulated_fpsr = kSticky;
+      state_.cpu.v[0] = 0;
+      state_.cpu.v[1] = std::bit_cast<__uint128_t>(c.n);
+      state_.cpu.v[2] = std::bit_cast<__uint128_t>(c.m);
+      state_.cpu.v[3] = std::bit_cast<__uint128_t>(c.a);
+      const auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, c.fpcr));
+      if (tier == 0) {
+        InterpretInsn(&state_);
+      } else if (tier == 1) {
+        MachineCode mc;
+        auto [ok, stop] =
+            TryLiteTranslateRegion(pc, &mc, {.end_pc = pc + 4, .allow_dispatch = false});
+        ASSERT_TRUE(ok);
+        ASSERT_EQ(stop, pc + 4);
+        TranslationCache::GetInstance()->InvalidateGuestRange(pc, stop + 4);
+        ScopedExecRegion exec(&mc);
+        TestingRunGeneratedCode(&state_, exec.get(), stop);
+      } else {
+        ASSERT_TRUE(RunOneInstruction(&state_, pc + 4));
+      }
+      const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      EXPECT_EQ(std::bit_cast<Lanes>(state_.cpu.v[c.insn & 31]), c.expected);
+      EXPECT_EQ(fpsr, kSticky | c.flags);
     }
   }
 }
