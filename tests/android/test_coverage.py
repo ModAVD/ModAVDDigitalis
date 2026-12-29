@@ -1270,6 +1270,41 @@ class CoveragePolicy(unittest.TestCase):
         with self.assertRaises(ValueError): parse(unsupported+raw,key,spec,0)
         with self.assertRaises(ValueError): parse(unsupported,key,spec,1)
 
+    def test_c9_all_generated_cpp_lexical_guards(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from c9_jni import fixture_sources as jni_sources
+        from c9_procs import fixture_sources as proc_sources, GROUPS, NO_CORE_PFN
+        from c9_receipts import validate_cpp_sources
+
+        root = Path(__file__).resolve().parents[2]
+        bt = root / "src/binary_translation"
+        api = root / "src/native_bridge_support/android_api"
+        # Exact texts used by hosted Soong generation, including the copied
+        # product prefixes, shared headers and every disjoint generated TU.
+        self.assertEqual(validate_cpp_sources(jni_sources(bt)), 4)
+        counts = {"egl0": 21, "egl1": 21, "vulkan": 6}
+        for group in GROUPS:
+            with self.subTest(group=group):
+                files, controls = proc_sources(bt, api, group)
+                self.assertEqual(len(controls), 5)
+                self.assertEqual(validate_cpp_sources(files), counts[group])
+                if group == "vulkan":
+                    body = "\n".join(files.values())
+                    self.assertIn("#include <vulkan/vk_android_native_buffer.h>", body)
+                    for name in ("vkAcquireImageANDROID", "vkQueueSignalReleaseImageANDROID",
+                                 "vkGetSwapchainGrallocUsageANDROID", "vkGetSwapchainGrallocUsage2ANDROID"):
+                        self.assertIn(f",::PFN_{name}>", body)
+                    self.assertEqual(NO_CORE_PFN, {"vkGetPhysicalDeviceRefreshableObjectTypesKHR"})
+
+        self.assertEqual(validate_cpp_sources({"good.cc":
+            'void f() { const char* s = "}"; /* { */ int x = 0x808e + 1; }'}), 1)
+        for text, error in (("namespace x { } }", "extra closing"),
+                            ("namespace x {", "unclosed"),
+                            ("int x = 0x808e+1;", "hex literal"),
+                            ("int x = 0XABCE+1;", "hex literal")):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, error):
+                validate_cpp_sources({"bad.cc": text})
+
     def test_remaining_ordinary_callback_source_and_receipts(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from remaining_forwarding import (cases, parse_case, callback_keys, AGGREGATE, WORDS,

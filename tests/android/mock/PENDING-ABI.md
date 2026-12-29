@@ -109,8 +109,15 @@ sources (public revisions) are:
 * Android17 Vulkan-Headers registry
   ee4343a1f27d9faca189b9ac2c064254e23ba2e2 (including Android extensions);
   normal Vulkan signatures also compile against the actual public PFN
-  declarations. Android hardware/private-header and one SC-registry
-  name without a core PFN use the exact independent XML declaration.
+  declarations. Android17 frameworks/native
+  ae266dcb706d083868578cfedce381ef44488a07 supplies
+  vulkan/include/vulkan/vk_android_native_buffer.h, including
+  VkSwapchainImageUsageFlagsANDROID (VkFlags) and all four ordinary
+  Android native-buffer PFNs. The fixture includes it and asserts
+  their exact types. Only the SC registry name
+  vkGetPhysicalDeviceRefreshableObjectTypesKHR has no regular PFN in
+  the Android17 Vulkan-Headers include/vulkan/vulkan_core.h; its
+  signature uses the independent XML declaration and ordinary public types.
 
 | Primary classification (disjoint) | EGL/GLES | Vulkan |
 | --- | ---: | ---: |

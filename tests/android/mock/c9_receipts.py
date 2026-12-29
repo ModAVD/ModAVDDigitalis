@@ -195,7 +195,33 @@ def verify_raw(directory, declared):
     return result
 
 
+# Cheap lexical guard for the generated fixture code. Discard comments
+# and string/character literals; braces in those are not C++ scopes.
+# Raw strings use their own closing delimiter. No C++ compiler is needed.
+CPP_NON_CODE = re.compile(
+    r'//[^\n]*|/\*[\s\S]*?\*/|R"([^\s()\\]{0,16})\([\s\S]*?\)\1"'
+    r'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+)
+BAD_HEX_PLUS = re.compile(r'\b0[xX][0-9a-fA-F]*[eE]\+')
+
+
+def validate_cpp_sources(files):
+    for name, source in files.items():
+        code = CPP_NON_CODE.sub(" ", source)
+        depth = 0
+        for brace in re.findall(r'[{}]', code):
+            depth += 1 if brace == '{' else -1
+            if depth < 0:
+                raise ValueError(f"{name}: extra closing C++ brace")
+        if depth:
+            raise ValueError(f"{name}: {depth} unclosed C++ braces")
+        if BAD_HEX_PLUS.search(code):
+            raise ValueError(f"{name}: hex literal ending in e/E must be separated from +")
+    return len(files)
+
+
 def write_sources(directory, files):
+    validate_cpp_sources(files)
     hashes = {}
     for name, source in files.items():
         (directory / name).write_text(source)

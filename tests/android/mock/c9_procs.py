@@ -18,12 +18,14 @@ from custom_forwarding import insert
 GROUPS=("egl0","egl1","vulkan")
 SCALAR={"void","void*","uint8_t","int8_t","uint16_t","int16_t","uint32_t","int32_t",
         "uint64_t","int64_t","float","double"}
-# Four Android hardware-private header extensions and one Vulkan SC registry
-# name have public XML signatures but no core PFN typedef. We construct the
-# exact XML signature; actual lookup still decides if they are supported.
-NO_CORE_PFN={"vkAcquireImageANDROID","vkQueueSignalReleaseImageANDROID",
-             "vkGetSwapchainGrallocUsageANDROID","vkGetSwapchainGrallocUsage2ANDROID",
-             "vkGetPhysicalDeviceRefreshableObjectTypesKHR"}
+# Android17 frameworks/native ae266dcb706d083868578cfedce381ef44488a07
+# vulkan/include/vulkan/vk_android_native_buffer.h declares the four
+# Android-native-buffer PFNs and VkSwapchainImageUsageFlagsANDROID as
+# VkFlags. Include that actual header and assert all four signatures.
+# Only this SC registry name lacks a regular Vulkan PFN in the Android17
+# Vulkan-Headers include/vulkan/vulkan_core.h. Its independent XML
+# signature uses already public VkPhysicalDevice, uint32_t and VkObjectType.
+NO_CORE_PFN={"vkGetPhysicalDeviceRefreshableObjectTypesKHR"}
 
 # The only named scalar/pointer constraints. Android17 Vulkan registry
 # len/altlen metadata specifies these ordinary arrays/data buffers. The
@@ -239,7 +241,9 @@ def emit(group,rows,ids,controls):
     suite="DISABLED_DigitalisC9"+group.capitalize()
     head=['#include "digitalis_ci_c9_proc_common.h"']
     is_vk=group=="vulkan"
-    if is_vk: head += ["#include <hardware/hwvulkan.h>","#include <vulkan/vulkan.h>"]
+    if is_vk:
+        head += ["#include <hardware/hwvulkan.h>", "#include <vulkan/vulkan.h>",
+                 "#include <vulkan/vk_android_native_buffer.h>"]
     head += ["namespace berberis::c9::proc { namespace {"]
     out=head
     for row in rows:
@@ -262,11 +266,8 @@ def emit(group,rows,ids,controls):
     return "\n".join(out+["} }",""])
 
 
-def prepare(top,out,group):
-    # CI has already installed both checkout source trees at these AOSP
-    # build locations (component.py apply); read the installed product files.
-    bt=top/"frameworks/libs/binary_translation"
-    api=top/"frameworks/libs/native_bridge_support/android_api"
+def fixture_sources(bt,api,group):
+    """Produce all exact bridge and test-chunk texts without editing files."""
     extra=verify_registry_sources(api,bt)
     verify_sources(api,bt) # preserve original exact lookup source anchors
     is_vk=group=="vulkan"
@@ -281,7 +282,9 @@ def prepare(top,out,group):
         bridge=insert(bridge,"// @EXTRA_EGL@",extra)
         files["digitalis_ci_c9_egl_bridge.cc"]=bridge
     else:
-        vk=source_prefix((api/"libvulkan/proxy/vulkan_trampolines.cc").read_text(),"}  // namespace\n}  // namespace berberis")
+        # Unlike EGL, Vulkan has already closed its anonymous namespace
+        # at the architecture-selection anchor. Close only berberis here.
+        vk=source_prefix((api/"libvulkan/proxy/vulkan_trampolines.cc").read_text(),"}  // namespace berberis")
         marker="std::mutex g_primary_command_buffer_mutex;"
         vk=insert(vk,marker,"[[maybe_unused]] "+marker)
         files["digitalis_ci_c9_vk_bridge.cc"]=insert((HERE/"c9_vulkan_bridge.cc").read_text(),"// @UPSTREAM_VULKAN@",vk)
@@ -292,7 +295,17 @@ def prepare(top,out,group):
     for n,start in enumerate(range(0,len(rows),96)):
         chunk=rows[start:start+96]
         files[f"digitalis_ci_c9_proc_{n}.cc"]=emit(group,chunk,ids,controls if n==0 else [])
+    return files,controls
+
+
+def prepare(top,out,group):
+    # CI has already installed both checkout source trees at these AOSP
+    # build locations (component.py apply); read the installed product files.
+    bt=top/"frameworks/libs/binary_translation"
+    api=top/"frameworks/libs/native_bridge_support/android_api"
+    is_vk=group=="vulkan"
     dst=bt/"android_api/digitalis_extra_proxy"
+    files,controls=fixture_sources(bt,api,group)
     hashes=write_sources(dst,files)
     bp=dst/"Android.bp"
     bp.write_text(add_test_module(bp.read_text(),[k for k in files if k.endswith(".cc")],

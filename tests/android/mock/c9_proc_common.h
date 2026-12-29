@@ -58,7 +58,7 @@ inline uint64_t Bound(unsigned slot,ArgumentRule rule) {
     case ArgumentRule::SampleCount: return local.vector?64:1;
     case ArgumentRule::SmallCount: return 2+local.vector;
     case ArgumentRule::Stride: return 8+8*local.vector;
-    case ArgumentRule::PointerQuery: return 0x808e+local.vector;
+    case ArgumentRule::PointerQuery: return 0x808e + local.vector;
     case ArgumentRule::Full: break;
   }
   ADD_FAILURE() << "Unexpected bounded ordinary argument rule";
@@ -202,7 +202,7 @@ struct Procedure<R(*)(A...)> {
     }
   }
 };
-class ProcTest final:public ::testing::Test {
+class ProcTest:public ::testing::Test {
  public:
   using Runner=void(*)(const Row&);
   ProcTest(Row row,Runner run):row_(row),run_(run){}

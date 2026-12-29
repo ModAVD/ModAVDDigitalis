@@ -226,7 +226,7 @@ void InvokeNative(JNIEnv* env, const JNINativeMethod* methods, jint count) {
   native_words.fill(0);
   HostCode code=WrapGuestJNIFunction(native_pc,kNativeShorty,kNativeName,true);
   ASSERT_NE(code,nullptr);
-  auto fn=reinterpret_cast<NativeFn>(code);
+  auto fn=reinterpret_cast<NativeFn>(const_cast<void*>(code));
   auto result=fn(env,reinterpret_cast<jobject>(native_words.data()),
         Argument<jboolean>(0),Argument<jbyte>(1),Argument<jchar>(2),Argument<jshort>(3),
         Argument<jint>(4),Argument<jlong>(5),Argument<jfloat>(6),Argument<jdouble>(7),

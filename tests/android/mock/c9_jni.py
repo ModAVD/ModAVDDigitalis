@@ -266,12 +266,9 @@ def generated():
     return text
 
 
-def prepare(top,out):
-    # CI installs the checkout's src/binary_translation via component.py apply
-    # before generation; this is its AOSP build location, not the fetched base.
-    bt=top/"frameworks/libs/binary_translation"
+def fixture_sources(bt):
+    """Produce the exact host fixture texts without editing product files."""
     verify_source(bt)
-    dst=bt/"android_api/digitalis_extra_proxy"
     # Compile the installed repository product source and original generated JNI
     # registration headers in a host-only test module. The local runtime
     # implements only ordinary fake method metadata and JNI host table.
@@ -282,9 +279,17 @@ def prepare(top,out):
     helper='#include <memory>\n#if !defined(__BIONIC__)\nconstexpr uint64_t ANDROID_DLEXT_USE_NAMESPACE=0x200;\n#endif\n'+helper
     # Include cstdint before the ordinary host compatibility constant.
     helper='#include <cstdint>\n'+helper
-    files={HEADER:(HERE/"c9_common.h").read_text(),SOURCE:generated(),
-           "digitalis_ci_c9_jni_product.cc":(bt/"jni/jni_trampolines.cc").read_text(),
-           "digitalis_ci_c9_jni_helper.cc":helper}
+    return {HEADER:(HERE/"c9_common.h").read_text(),SOURCE:generated(),
+            "digitalis_ci_c9_jni_product.cc":(bt/"jni/jni_trampolines.cc").read_text(),
+            "digitalis_ci_c9_jni_helper.cc":helper}
+
+
+def prepare(top,out):
+    # CI installs the checkout's src/binary_translation via component.py apply
+    # before generation; this is its AOSP build location, not the fetched base.
+    bt=top/"frameworks/libs/binary_translation"
+    dst=bt/"android_api/digitalis_extra_proxy"
+    files=fixture_sources(bt)
     hashes=write_sources(dst,files)
     bp=dst/"Android.bp"
     bp.write_text(add_test_module(bp.read_text(),[k for k in files if k.endswith(".cc")],
