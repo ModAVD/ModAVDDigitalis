@@ -4,5 +4,3 @@
 # The whole line must match. A new, missing or different one fails.
 d50b7420	all	0	19534c70b14bf2d5	sig=4 code=1 pc=pc+0x0 addr=pc+0x0 state=same dczid=0x10 zeroed=0+0 dirtied=0	fall state=same dczid=0x10 zeroed=0+0 dirtied=0	52372231883
 d50b7420	all	1	95e4fee66e5aeb2c	sig=4 code=1 pc=pc+0x0 addr=pc+0x0 state=same dczid=0x10 zeroed=0+0 dirtied=0	fall state=same dczid=0x10 zeroed=0+0 dirtied=0	52372231883
-d63f03e0	all	0	347536f23c48e0be	sig=11 code=1 pc=0x0 addr=0x0 X30=pc+0x4	sig=11 code=2 pc=0x0 addr=0x0 X30=pc+0x4	52372231883
-d63f03e0	all	1	e2129ef4b8893210	sig=11 code=1 pc=0x0 addr=0x0 X30=pc+0x4	sig=11 code=2 pc=0x0 addr=0x0 X30=pc+0x4	52372231883

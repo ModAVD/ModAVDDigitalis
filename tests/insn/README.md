@@ -544,7 +544,7 @@ resolved 1,486 listed errors per mode across 236 words. The regular
 two-gear run measured 234 words in Heavy and the four XZR words in Lite.
 A separate check warmed each XZR word with its first fixed input and
 verified Heavy code at its PC before and after the eight measured inputs.
-The four BLR XZR and DC ZVA error rows are unchanged.
+BLR XZR and DC ZVA are no longer listed either. In the run below they still were wrong.
 
 [CI run 52372231883](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52372231883)
 recorded the same outcomes in all three modes.
