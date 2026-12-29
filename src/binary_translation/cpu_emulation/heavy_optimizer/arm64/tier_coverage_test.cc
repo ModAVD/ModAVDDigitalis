@@ -55,6 +55,8 @@
 
 #include "gtest/gtest.h"
 
+#include <unistd.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -72,6 +74,22 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+
+// The test binary is linked with --wrap=__cxa_guard_acquire, so this sees every
+// first use of a function-local static that is not constant-initialized, but not
+// those within shared libraries.
+static bool g_forbid_static_initialization = false;
+extern "C" const char __ehdr_start[];
+extern "C" int __real___cxa_guard_acquire(uint64_t* guard);
+extern "C" int __wrap___cxa_guard_acquire(uint64_t* guard) {
+  if (g_forbid_static_initialization) {
+    dprintf(STDERR_FILENO,
+            "static initialized at 0x%tx in the test binary, see InitConfigGlobals\n",
+            static_cast<const char*>(__builtin_return_address(0)) - __ehdr_start);
+    _exit(2);
+  }
+  return __real___cxa_guard_acquire(guard);
+}
 
 namespace berberis {
 
@@ -193,6 +211,32 @@ TEST(Arm64TierCoverage, NoTierLosesCoverage) {
   std::string detail;
   for (const auto& r : regressions) detail += "\n  " + r;
   EXPECT_TRUE(regressions.empty()) << "tier coverage regressed:" << detail;
+}
+
+// The child of a fork may not be able to initialize a static, see InitConfigGlobals.
+// InitBerberis has to leave none to the translators. This takes a new process: other
+// tests translate, too.
+TEST(Arm64TierCoverage, TranslatorsInitializeNoStatics) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto run = [] {
+    std::vector<uint32_t> encodings;
+    std::ifstream f(DataPath(kCorpusFile));
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.empty() || line[0] == '#') continue;
+      encodings.push_back(static_cast<uint32_t>(std::strtoul(line.c_str(), nullptr, 16)));
+    }
+    if (encodings.empty()) {
+      _exit(1);
+    }
+    g_forbid_static_initialization = true;
+    for (uint32_t enc : encodings) {
+      LiteTranslates(enc);
+      HeavyTranslates(enc);
+    }
+    _exit(0);
+  };
+  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
 }
 
 // Writes a fresh table to stdout when asked. Keeping the generator in the test

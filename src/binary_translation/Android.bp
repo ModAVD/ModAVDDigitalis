@@ -413,6 +413,8 @@ cc_test_host {
     ],
     arch: {
         x86_64: {
+            // See tier_coverage_test.cc.
+            ldflags: ["-Wl,--wrap=__cxa_guard_acquire"],
             static_libs: [
                 "libberberis_backend_arm64_to_x86_64",
                 "libberberis_code_gen_lib_arm64",
