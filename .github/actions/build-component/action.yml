@@ -7,6 +7,9 @@ inputs:
   android-mocks-only:
     description: Compile only the separate Android forwarding host test fixture, never shipping artifacts
     default: 'false'
+  artifact-retention-days:
+    description: Retention for the build's diagnostic artifacts (0 uses the repository default)
+    default: '0'
 runs:
   using: composite
   steps:
@@ -178,6 +181,7 @@ runs:
       with:
         name: host-test-reports-${{ github.job }}
         path: ${{ env.DIGITALIS_WORK }}/reports/
+        retention-days: ${{ inputs.artifact-retention-days }}
         if-no-files-found: warn
     - name: Bundle
       if: inputs.android-mocks-only != 'true'
@@ -208,6 +212,7 @@ runs:
       with:
         name: built-SHA256SUMS
         path: ${{ runner.temp }}/built/SHA256SUMS
+        retention-days: ${{ inputs.artifact-retention-days }}
         if-no-files-found: error
     - name: Pack
       if: inputs.android-mocks-only != 'true'
