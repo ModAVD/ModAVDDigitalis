@@ -578,6 +578,7 @@ class HeavyOptimizerFrontend {
   // Advanced SIMD (Args-struct forms).
   //
 
+  void EmitFcmla(FpRegister d, FpRegister n, FpRegister m, bool is_double, bool q);
   void AdvSimdFcma(const Decoder::FcmaArgs& args);
 
   void AdvSimdFcmaIdx(const Decoder::FcmaIdxArgs& args);

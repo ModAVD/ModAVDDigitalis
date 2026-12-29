@@ -6363,16 +6363,63 @@ void HeavyOptimizerFrontend::FpDataProc2Lowering(const Decoder::FpDataProc2Args&
   SetVRegScalar(args.rd, result, is_double);
 }
 
-// FCADD / FCMLA (complex vector arithmetic), FP32 (.2s/.4s) only. FP16 (size=01)
-// and FP64 (size=11) fall back to the lite tier, which handles them. Mirrors
-// lite_translator_simd_fp_misc.inc's FP32 AdvSimdFcma: build a per-lane sign mask,
-// transform Vm (real/imag swap + selective negation per the rotation), then for
-// FCADD add to Vn and for FCMLA add Vd + broadcast(Vn)*Vm_xformed.
+// Same guard as LiteTranslator::EmitFcmla. Inputs at least 2^-40 (S)
+// or 2^-459 (D) have products that are multiples of the minimum normal.
+// Zero also stays on this path, including with FPCR.FZ set.
+void HeavyOptimizerFrontend::EmitFcmla(FpRegister d,
+                                       FpRegister n,
+                                       FpRegister m,
+                                       bool is_double,
+                                       bool q) {
+  if (!q) {
+    for (FpRegister r : {n, m, d}) {
+      GenRaw<x86_64::MovqXRegXReg>(r.machine_reg(), r.machine_reg());
+    }
+  }
+  MachineReg bias = AllocZeroedSimdReg().machine_reg();
+  GenRaw<x86_64::PcmpeqdXRegXReg>(bias, bias);
+  if (is_double) GenRaw<x86_64::PsrlqXRegImm>(bias, int8_t{1});
+  else GenRaw<x86_64::PsrldXRegImm>(bias, int8_t{1});
+  auto magnitude = [&](FpRegister x) {
+    MachineReg r = CopySimd(x).machine_reg();
+    if (is_double) {
+      GenRaw<x86_64::PaddqXRegXReg>(r, r);
+      GenRaw<x86_64::PaddqXRegXReg>(r, bias);
+    } else {
+      GenRaw<x86_64::PadddXRegXReg>(r, r);
+      GenRaw<x86_64::PadddXRegXReg>(r, bias);
+    }
+    return r;
+  };
+  MachineReg minimum = magnitude(n);
+  GenRaw<x86_64::PminsdXRegXReg>(minimum, magnitude(m));
+  GenRaw<x86_64::PminsdXRegXReg>(minimum, magnitude(d));
+  Register limit = std::get<0>(Gen<x86_64::MovlRegImm>(is_double ? -0x39800001 : -0x29000001));
+  MachineReg mask = AllocTempSimdReg().machine_reg();
+  GenRaw<x86_64::MovdXRegReg>(mask, limit);
+  GenRaw<x86_64::PshufdXRegXRegImm>(mask, mask, int8_t{0});
+  GenRaw<x86_64::PcmpgtdXRegXReg>(mask, minimum);
+  Register bits = is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(mask))
+                            : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(mask));
+  Register flags = std::get<0>(Gen<x86_64::TestlRegReg>(bits, bits));
+  EmitInterpretExit(x86_64::Assembler::Condition::kNotZero, flags);
+
+  if (is_double) {
+    GenRaw<x86_64::Vfmadd231pdXRegXRegXReg>(d.machine_reg(), n.machine_reg(), m.machine_reg());
+    GenRaw<x86_64::CmpunordpdXRegXReg>(n.machine_reg(), d.machine_reg());
+  } else {
+    GenRaw<x86_64::Vfmadd231psXRegXRegXReg>(d.machine_reg(), n.machine_reg(), m.machine_reg());
+    GenRaw<x86_64::CmpunordpsXRegXReg>(n.machine_reg(), d.machine_reg());
+  }
+  EmitInterpretExit(x86_64::Assembler::Condition::kNotZero, TestNaNMask(n, 16));
+}
+
 void HeavyOptimizerFrontend::AdvSimdFcma(const Decoder::FcmaArgs& args) {
   if (!success()) {
     return;
   }
-  if (args.size != 0b10 && args.size != 0b11) {
+  if ((args.size != 0b10 && args.size != 0b11) ||
+      (args.opcode == Decoder::FcmaOpcode::kFcmla && !host_platform::kHasFMA)) {
     UndefinedReturningVoid();
     return;
   }
@@ -6442,8 +6489,7 @@ void HeavyOptimizerFrontend::AdvSimdFcma(const Decoder::FcmaArgs& args) {
       const int8_t bcast =
           (args.rot == 0 || args.rot == 2) ? int8_t{0x00} : int8_t{0x03};
       GenRaw<x86_64::ShufpdXRegXRegImm>(xn.machine_reg(), xn.machine_reg(), bcast);
-      GenRaw<x86_64::MulpdXRegXReg>(xn.machine_reg(), xm.machine_reg());
-      GenRaw<x86_64::AddpdXRegXReg>(xd.machine_reg(), xn.machine_reg());
+      EmitFcmla(xd, xn, xm, /*is_double=*/true, args.q);
       result = xd;
     }
     // FP64 is always Q=1; SetVRegFull(q=true) stores the full 128 bits.
@@ -6511,8 +6557,7 @@ void HeavyOptimizerFrontend::AdvSimdFcma(const Decoder::FcmaArgs& args) {
                                                           : static_cast<int8_t>(0xF5);
     FpRegister n_bcast =
         FpRegister{std::get<0>(Gen<x86_64::PshufdXRegXRegImm>(xn.machine_reg(), bcast))};
-    GenRaw<x86_64::MulpsXRegXReg>(n_bcast.machine_reg(), xm.machine_reg());
-    GenRaw<x86_64::AddpsXRegXReg>(xd.machine_reg(), n_bcast.machine_reg());
+    EmitFcmla(xd, n_bcast, xm, /*is_double=*/false, args.q);
     result = xd;
   }
 
@@ -6536,7 +6581,7 @@ void HeavyOptimizerFrontend::AdvSimdFcmaIdx(const Decoder::FcmaIdxArgs& args) {
   if (!success()) {
     return;
   }
-  if (args.size != 0b10) {
+  if (args.size != 0b10 || !host_platform::kHasFMA) {
     UndefinedReturningVoid();
     return;
   }
@@ -6598,8 +6643,7 @@ void HeavyOptimizerFrontend::AdvSimdFcmaIdx(const Decoder::FcmaIdxArgs& args) {
                                                         : static_cast<int8_t>(0xF5);
   FpRegister n_bcast =
       FpRegister{std::get<0>(Gen<x86_64::PshufdXRegXRegImm>(xn.machine_reg(), bcast))};
-  GenRaw<x86_64::MulpsXRegXReg>(n_bcast.machine_reg(), xm.machine_reg());
-  GenRaw<x86_64::AddpsXRegXReg>(xd.machine_reg(), n_bcast.machine_reg());
+  EmitFcmla(xd, n_bcast, xm, /*is_double=*/false, args.q);
   // FP32-indexed FCMLA mandates Q=1 (decoder rejects Q=0), so no D-form clear.
   builder_.GenSetSimd<16>(vd_off, xd.machine_reg());
 }

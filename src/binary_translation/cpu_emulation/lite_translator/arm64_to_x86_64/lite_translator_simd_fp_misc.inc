@@ -25,6 +25,75 @@
 //   ExpandSimdModifiedImmJit, SimdModifiedImm, SimdLoadLiteral,
 //   SimdLoadStoreImm, SimdLoadStorePair, SimdLoadStoreReg
 
+  // The hot path includes both signed zeros and ordinary inputs even with
+  // FPCR.FZ set. Nonzero inputs at least 2^-40 (S) or 2^-459 (D) are
+  // multiples of 2^-63 or 2^-511 respectively. Even after cancellation
+  // their exact FMA cannot have a nonzero result below the minimum normal.
+  void EmitFcmla(SimdRegister d,
+                 SimdRegister n,
+                 SimdRegister m,
+                 SimdRegister bias,
+                 SimdRegister minimum,
+                 bool is_double,
+                 bool q) {
+    if (!host_platform::kHasFMA) {
+      success_ = false;
+      return;
+    }
+    Register bits = AllocTempReg();
+    SimdRegister tmp = AllocTempSimdReg();
+    if (!success()) return;
+    if (!q) {
+      MaskLow64(n);
+      MaskLow64(m);
+      MaskLow64(d);
+    }
+
+    // 2 * bits(x) + INT_MAX ignores the sign, maps zero to INT_MAX and
+    // keeps nonzero magnitudes ordered as signed integers. For doubles
+    // only compare the high dwords, including the borrow from low bits.
+    as_.Pcmpeqd(bias, bias);
+    if (is_double) as_.Psrlq(bias, int8_t{1});
+    else as_.Psrld(bias, int8_t{1});
+    auto magnitude = [&](SimdRegister dst, SimdRegister src) {
+      as_.Movaps(dst, src);
+      if (is_double) {
+        as_.Paddq(dst, dst);
+        as_.Paddq(dst, bias);
+      } else {
+        as_.Paddd(dst, dst);
+        as_.Paddd(dst, bias);
+      }
+    };
+    magnitude(minimum, n);
+    magnitude(tmp, m);
+    as_.Pminsd(minimum, tmp);
+    magnitude(tmp, d);
+    as_.Pminsd(minimum, tmp);
+    as_.Movl(bits, is_double ? -0x39800001 : -0x29000001);
+    as_.Movd(tmp, bits);
+    as_.Pshufd(tmp, tmp, int8_t{0});
+    as_.Pcmpgtd(tmp, minimum);
+    if (is_double) as_.Movmskpd(bits, tmp);
+    else as_.Movmskps(bits, tmp);
+    auto* slow = as_.MakeLabel();
+    as_.Testl(bits, bits);
+    as_.Jcc(Assembler::Condition::kNotZero, *slow);
+
+    // Replay before writing Vd to select NaNs in Arm operand order.
+    if (is_double) {
+      as_.Vfmadd231pd(d, n, m);
+      as_.Cmpunordpd(n, d);
+    } else {
+      as_.Vfmadd231ps(d, n, m);
+      as_.Cmpunordps(n, d);
+    }
+    as_.Movmskps(bits, n);
+    as_.Testl(bits, bits);
+    as_.Jcc(Assembler::Condition::kNotZero, *slow);
+    AddRecoveryExit(slow, /*interpret=*/true);
+  }
+
   // FCADD/FCMLA JIT
   //
   // AdvSIMD complex floating-point (FCADD / FCMLA) JIT path for FP32
@@ -32,7 +101,7 @@
   // spec — see the per-pair scalar math there for the six rotations
   // (FCADD ±90/±270, FCMLA 0/90/180/270).  The JIT path here lowers
   // FP32 (size=0b10, .2S Q=0 and .4S Q=1) and FP64 (size=0b11, .2D
-  // Q=1) to a 4-to-7 SSE-instruction sequence:
+  // Q=1) to packed operations:
   //
   //   * FCADD .4S, rot=#rot:
   //       Vm' = shufps(Vm, Vm, 0xB1)           // pair-swap (re,im)->(im,re)
@@ -55,12 +124,6 @@
   //     psrldq+pand at the end (matches AArch64 vector half-vector semantics
   //     and the interpreter's Q=0 zero-clear at the end of AdvSimdFcma).
   //
-  // FP16 (size=0b01) and FP64 (size=0b11) bail to the interpreter via
-  // `success_ = false` — the interpreter handles them through the same
-  // FpHalfToSingle round-trip / double-precision arithmetic paths used by
-  // the rest of. When AVX-512-FP16 (or F16C) is unconditionally
-  // available on the emulator host CPU, the FP16 path becomes a 2-step
-  // VCVTPH2PS round-trip; that's a follow-up perf row.
   void AdvSimdFcma(const Decoder::FcmaArgs& args) {
     if (args.size == 0b01) {
       // FP16 vector FCMA JIT
@@ -290,8 +353,8 @@
           as_.Pshufd(xmm_n, xmm_n, static_cast<int8_t>(0xF5));
         }
 
-        as_.Mulps(xmm_n, xmm_m);   // n_broadcast * m_xformed
-        as_.Addps(xmm_d, xmm_n);   // Vd += ...
+        EmitFcmla(xmm_d, xmm_n, xmm_m, xmm_sign, xmm_lane, /*is_double=*/false, args.q);
+        if (!success()) return;
         xmm_result = xmm_d;
       }
     } else {
@@ -367,8 +430,8 @@
           as_.Shufpd(xmm_n, xmm_n, static_cast<int8_t>(0x03));
         }
 
-        as_.Mulpd(xmm_n, xmm_m);
-        as_.Addpd(xmm_d, xmm_n);
+        EmitFcmla(xmm_d, xmm_n, xmm_m, xmm_sign, xmm_lane, /*is_double=*/true, args.q);
+        if (!success()) return;
         xmm_result = xmm_d;
       }
     }
@@ -601,8 +664,8 @@
       as_.Pshufd(xmm_n, xmm_n, static_cast<int8_t>(0xF5));
     }
 
-    as_.Mulps(xmm_n, xmm_m);   // n_broadcast * m_xformed
-    as_.Addps(xmm_d, xmm_n);   // Vd += ...
+    EmitFcmla(xmm_d, xmm_n, xmm_m, xmm_sign, xmm_lane, /*is_double=*/false, args.q);
+    if (!success()) return;
 
     // FP32-indexed FCMLA mandates Q=1, so no Q=0 zero-clear is needed.
     as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_d);

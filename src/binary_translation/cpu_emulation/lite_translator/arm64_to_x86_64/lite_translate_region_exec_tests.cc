@@ -16039,6 +16039,63 @@ TEST_F(Arm64LiteTranslateRegionTest, FrecpsVec4SNaNInputDefaultsToQnan) {
   EXPECT_FLOAT_EQ(r[2], 1.0f);
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, FcmlaFusedPairsAndFlags) {
+  if (!host_platform::kHasFMA) GTEST_SKIP();
+  auto pair = [](uint64_t lo, uint64_t hi) { return (__uint128_t{hi} << 64) | lo; };
+  auto check = [&](uint32_t insn, uint32_t fpcr, __uint128_t expected, uint32_t fpsr) {
+    SCOPED_TRACE(::testing::Message() << std::hex << insn << " fpcr=" << fpcr);
+    const uint32_t code[] = {insn};
+    constexpr uint32_t kSticky = 1u << 27;
+    state_.cpu.cached_fpcr = fpcr;
+    state_.cpu.emulated_fpsr = kSticky;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80u, fpcr));
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    const auto flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.v[insn & 31], expected);
+    EXPECT_EQ(flags, kSticky | fpsr);
+  };
+
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    // Vd == Vn. The inactive signalling NaNs must not raise IOC.
+    state_.cpu.v[1] = pair(0xbf8000003f800001ULL, 0x7f8000017f800001ULL);
+    state_.cpu.v[2] = 0x3f7ffffebf7fffffULL;
+    check(0x2e82c421, mode << 22, 0xa880000033800001ULL, 0);  // .2S #0
+
+    // Vd == Vm. Broadcast the original high pair and ignore both real
+    // components of Vn. The third lane rounds down for RM and RZ.
+    state_.cpu.v[1] = pair(0x3f8000017f800001ULL, 0x3f8000017f800001ULL);
+    state_.cpu.v[2] = pair(0xbf800000bf800000ULL, 0xbf7ffffe3f7ffffeULL);
+    check(0x6f823822, mode << 22,
+          pair(0xa8800000a8800000ULL, 0x33fffffe3fffffffULL - (mode >= 2)), 0x10);  // .4S [1] #90
+  }
+
+  // (1 + 2^-52) * (1 - 2^-52) leaves an exact residual in both lanes.
+  StoreVec2D(state_.cpu, 0, 1.0, -1.0);
+  StoreVec2D(state_.cpu, 1, 0x1.0000000000001p0, 0.0);
+  StoreVec2D(state_.cpu, 2, 0x1.ffffffffffffep-1, -0x1.ffffffffffffep-1);
+  check(0x6ec2d420, 1u << 24, pair(0x3970000000000000ULL, 0xb970000000000000ULL), 0);  // .2D #180
+
+  for (bool fz : {false, true}) {
+    // Just below the smallest normal: Arm flushes before rounding, so FZ
+    // produces signed zeros and UFC without IXC.
+    state_.cpu.v[0] = 0;
+    state_.cpu.v[1] = pair(0x0010000000000000ULL, 0x7ff0000000000001ULL);
+    state_.cpu.v[2] = pair(0x3fefffffffffffffULL, 0xbfefffffffffffffULL);
+    const uint64_t mag = fz ? 0 : 0x0010000000000000ULL;
+    check(0x6ec2c420, fz ? 1u << 24 : 0, pair(mag, mag | (1ULL << 63)), fz ? 8 : 0x18);
+
+    // .4S #270: tiny negative product, signed NaN payload and signalling NaN.
+    state_.cpu.v[0] = 0;
+    state_.cpu.v[1] = pair(0x8080000000000001ULL, 0x8080000000000001ULL);
+    state_.cpu.v[2] = pair(0x0000000100000001ULL, 0x7f8000457fc00023ULL);
+    check(0x6e82dc20, fz ? 1u << 24 : 0,
+          pair(fz ? 0 : 0x80000000u, 0xffc000237fc00045ULL), fz ? 0x81 : 0x19);
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, FrsqrtsSpecialInputs) {
   if (!host_platform::kHasFMA) GTEST_SKIP();
   const auto saved = _mm_getcsr();

@@ -1135,6 +1135,60 @@ class Interpreter {
     }
   }
 
+  double FcmlaDouble(double a, double n, double m) {
+    FpCheckFlushedInputs({a, n, m});
+#if defined(__x86_64__)
+    // Arm detects tininess before rounding. With FZ it flushes even an exact
+    // tiny result and sets UFC alone, whereas x86 FTZ sets both UE and PE.
+    constexpr uint64_t kSign = uint64_t{1} << 63;
+    constexpr uint64_t kMin = uint64_t{1} << 52;
+    const bool fz = state_->cpu.cached_fpcr & (1u << 24);
+    uint32_t before = 0;
+    if (fz) asm volatile("stmxcsr %0" : "=m"(before));
+    double result = FpMulAdd(a, n, m);
+    const auto mag = std::bit_cast<uint64_t>(result) & ~kSign;
+    if (mag == kMin || (fz && mag < kMin)) {
+      // Truncation without FTZ distinguishes an exact cancellation from
+      // a tiny result rounded up to the smallest normal (or down to zero).
+      uint32_t after;
+      asm volatile("stmxcsr %0" : "=m"(after));
+      const uint32_t truncate = (after & ~0x803fu) | 0x6000u;
+      asm volatile("ldmxcsr %0" : : "m"(truncate));
+      const auto bits = std::bit_cast<uint64_t>(HostFma(n, m, a));
+      uint32_t status;
+      asm volatile("stmxcsr %0" : "=m"(status));
+      if ((bits & ~kSign) < kMin && ((bits & ~kSign) || (status & 0x20u))) {
+        state_->cpu.emulated_fpsr |= 1u << 3;
+        if (fz) {
+          result = std::bit_cast<double>(bits & kSign);
+          after = before;
+        }
+      }
+      asm volatile("ldmxcsr %0" : : "m"(after));
+    }
+    return result;
+#else
+    return FpMulAdd(a, n, m);
+#endif
+  }
+
+  template <typename F>
+  void FcmlaPair(uint8_t rot, F n_re, F n_im, F m_re, F m_im, F d_re, F d_im, F& r_re, F& r_im) {
+    // Rotate Vm before NaN selection. Only the selected component of Vn
+    // participates in either FMA, including input denormal and NaN checks.
+    const F n = rot & 1 ? n_im : n_re;
+    if (rot & 1) std::swap(m_re, m_im);
+    if (rot == 1 || rot == 2) m_re = -m_re;
+    if (rot >= 2) m_im = -m_im;
+    if constexpr (std::is_same_v<F, double>) {
+      r_re = FcmlaDouble(d_re, n, m_re);
+      r_im = FcmlaDouble(d_im, n, m_im);
+    } else {
+      r_re = FpMulAdd(d_re, n, m_re);
+      r_im = FpMulAdd(d_im, n, m_im);
+    }
+  }
+
   // Advanced SIMD complex floating-point (Armv8.3-FCMA): FCADD / FCMLA.
   //
   // FCADD <Vd>.<T>, <Vn>.<T>, <Vm>.<T>, #<rotation>:
@@ -1234,12 +1288,7 @@ class Interpreter {
             r_im = n_im - m_re;
           }
         } else {                         // FCMLA
-          switch (args.rot) {
-            case 0:  r_re = d_re + n_re * m_re;  r_im = d_im + n_re * m_im;  break;
-            case 1:  r_re = d_re + n_im * -m_im; r_im = d_im + n_im * m_re;  break;
-            case 2:  r_re = d_re + n_re * -m_re; r_im = d_im + n_re * -m_im; break;
-            default: r_re = d_re + n_im * m_im;  r_im = d_im + n_im * -m_re; break;
-          }
+          FcmlaPair(args.rot, n_re, n_im, m_re, m_im, d_re, d_im, r_re, r_im);
         }
         memcpy(reinterpret_cast<uint8_t*>(&result) + lane_re * 4, &r_re, 4);
         memcpy(reinterpret_cast<uint8_t*>(&result) + lane_im * 4, &r_im, 4);
@@ -1264,12 +1313,7 @@ class Interpreter {
           r_im = n_im - m_re;
         }
       } else {
-        switch (args.rot) {
-          case 0:  r_re = d_re + n_re * m_re;  r_im = d_im + n_re * m_im;  break;
-          case 1:  r_re = d_re + n_im * -m_im; r_im = d_im + n_im * m_re;  break;
-          case 2:  r_re = d_re + n_re * -m_re; r_im = d_im + n_re * -m_im; break;
-          default: r_re = d_re + n_im * m_im;  r_im = d_im + n_im * -m_re; break;
-        }
+        FcmlaPair(args.rot, n_re, n_im, m_re, m_im, d_re, d_im, r_re, r_im);
       }
       memcpy(reinterpret_cast<uint8_t*>(&result) + 0, &r_re, 8);
       memcpy(reinterpret_cast<uint8_t*>(&result) + 8, &r_im, 8);
@@ -1367,12 +1411,7 @@ class Interpreter {
         memcpy(&d_re, reinterpret_cast<const uint8_t*>(&dst)   + lane_re * 4, 4);
         memcpy(&d_im, reinterpret_cast<const uint8_t*>(&dst)   + lane_im * 4, 4);
         float r_re, r_im;
-        switch (args.rot) {
-          case 0:  r_re = d_re + n_re *  m_re; r_im = d_im + n_re *  m_im; break;
-          case 1:  r_re = d_re + n_im * -m_im; r_im = d_im + n_im *  m_re; break;
-          case 2:  r_re = d_re + n_re * -m_re; r_im = d_im + n_re * -m_im; break;
-          default: r_re = d_re + n_im *  m_im; r_im = d_im + n_im * -m_re; break;
-        }
+        FcmlaPair(args.rot, n_re, n_im, m_re, m_im, d_re, d_im, r_re, r_im);
         memcpy(reinterpret_cast<uint8_t*>(&result) + lane_re * 4, &r_re, 4);
         memcpy(reinterpret_cast<uint8_t*>(&result) + lane_im * 4, &r_im, 4);
       }
