@@ -35,6 +35,9 @@ using AStorageManager_obbCallbackFunc = void (*)(const char*, int, void*);
 
 uint64_t Word(const void* ptr) { return reinterpret_cast<uintptr_t>(ptr); }
 uint64_t Word(int32_t value) { return static_cast<uint32_t>(value); }
+uint64_t SignedCallbackWord(int32_t value) { return static_cast<uint64_t>(static_cast<int64_t>(value)); }
+constexpr int32_t kNegativeLooperArgument = -0x61234567;
+constexpr int32_t kNegativeStorageStatus = -0x71234567;
 std::string Hex(const std::vector<uint64_t>& words) {
   std::ostringstream result;
   for (auto v : words) result << std::hex << v << ',';
@@ -66,12 +69,13 @@ void DeliverFrame(AChoreographer_frameCallback callback, void* data) {
 }
 void DeliverLooper(ALooper_callbackFunc callback, void* data) {
   if (callback != nullptr && data == expected_cookie) {
-    callback_return = Word(callback(variant == 0 ? 9 : 4, variant == 0 ? 8 : 4, data));
+    callback_return = Word(callback(variant == 0 ? 9 : kNegativeLooperArgument,
+                                    variant == 0 ? 8 : kNegativeLooperArgument, data));
   }
 }
 void DeliverStorage(AStorageManager_obbCallbackFunc callback, void* data) {
   if (callback != nullptr && data == expected_cookie) {
-    callback(callback_name, variant == 0 ? 1 : 2, data);
+    callback(callback_name, variant == 0 ? 1 : kNegativeStorageStatus, data);
   }
 }
 
@@ -142,15 +146,18 @@ class DISABLED_DigitalisCallbackForward : public TranslationTest {
         0xd65f03c0, // ret
     }) : storage_case ? MakeGuestExecRegion<uint32_t>({
         0xf9000040, // str x0, [x2]
-        0xb9000841, // str w1, [x2,#8]
+        0x93407c23, // sxtw x3, w1
+        0xf9000443, // str x3, [x2,#8]
         0xf9000842, // str x2, [x2,#16]
         0xf9400c43, // ldr x3, [x2,#24]
         0x91000463, // add x3,x3,#1
         0xf9000c43, // str x3, [x2,#24]
         0xd65f03c0, // ret
     }) : MakeGuestExecRegion<uint32_t>({
-        0xb9000040, // str w0, [x2]
-        0xb9000841, // str w1, [x2,#8]
+        0x93407c03, // sxtw x3, w0
+        0xf9000043, // str x3, [x2]
+        0x93407c23, // sxtw x3, w1
+        0xf9000443, // str x3, [x2,#8]
         0xf9000842, // str x2, [x2,#16]
         0xf9400c43, // ldr x3, [x2,#24]
         0x91000463, // add x3,x3,#1
@@ -243,10 +250,12 @@ class DISABLED_DigitalisCallbackForward : public TranslationTest {
         expected.insert(expected.end(), {variant == 0 ? 1234567890123ULL : 2345678901234ULL,
                                         0, Word(cookie), 1});
       } else if (storage_case) {
-        expected.insert(expected.end(), {Word(callback_name), static_cast<uint64_t>(variant + 1),
+        expected.insert(expected.end(), {Word(callback_name),
+                                        SignedCallbackWord(variant == 0 ? 1 : kNegativeStorageStatus),
                                         Word(cookie), 1});
       } else {
-        expected.insert(expected.end(), {variant == 0 ? 9ULL : 4ULL, variant == 0 ? 8ULL : 4ULL,
+        expected.insert(expected.end(), {SignedCallbackWord(variant == 0 ? 9 : kNegativeLooperArgument),
+                                        SignedCallbackWord(variant == 0 ? 8 : kNegativeLooperArgument),
                                         Word(cookie), 1});
       }
       expected.push_back(expected_outer_return);

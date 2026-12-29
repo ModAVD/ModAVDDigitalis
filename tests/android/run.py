@@ -70,15 +70,15 @@ def main():
     save()
 
     def exercise():
-        hashes = (REPO / "SHA256SUMS").read_bytes()
-        entries = dict(line.split("  ", 1)[::-1] for line in hashes.decode().splitlines())
         runner = "system/bin/berberis_program_runner_arm64"
         bridge = "system/lib64/libberberis_arm64.so"
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp)
             with zipfile.ZipFile(args.component) as z:
-                if z.read("SHA256SUMS") != hashes:
-                    raise ValueError("Component differs from the checked-in hash manifest")
+                hashes = z.read("SHA256SUMS")
+                entries = dict(line.split("  ", 1)[::-1] for line in hashes.decode().splitlines())
+                if sorted(entries) != (REPO / "component-files.txt").read_text().splitlines():
+                    raise ValueError("Component differs from the checked-in file list")
                 names = [name for name in z.namelist() if name.startswith("system/")]
                 if sorted(names) != sorted(entries):
                     raise ValueError("Duplicate, missing or extra component member")

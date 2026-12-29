@@ -1,5 +1,4 @@
 app:ndk-tests-apk
-forward:libEGL:eglGetProcAddress
 forward:libGLESv2:glDebugMessageCallback
 forward:libGLESv2:glDebugMessageCallbackKHR
 forward:libGLESv2:glGetPointervKHR
@@ -10,11 +9,6 @@ forward:libGLESv3:glGetPointervKHR
 forward:libGLESv3:glGetVkProcAddrNV
 forward:libOpenMAXAL:xaCreateEngine
 forward:libOpenSLES:slCreateEngine
-forward:libaaudio:AAudioStreamBuilder_setDataCallback
-forward:libaaudio:AAudioStreamBuilder_setErrorCallback
-forward:libaaudio:AAudioStreamBuilder_setPartialDataCallback
-forward:libaaudio:AAudioStreamBuilder_setPresentationEndCallback
-forward:libaaudio:AAudioStreamBuilder_setRoutingChangedCallback
 forward:libamidi:AMidiDevice_fromJava
 forward:libandroid:AActivityManager_ProcessObserver_setOnForegroundActivitiesChanged
 forward:libandroid:AActivityManager_ProcessObserver_setOnForegroundServicesChanged
@@ -65,12 +59,7 @@ forward:libandroid:AThermal_unregisterThermalStatusListener
 forward:libandroid_runtime:_ZN7android14AndroidRuntime21registerNativeMethodsEP7_JNIEnvPKcPK15JNINativeMethodi
 forward:libbinder_ndk:ABinderRpc_Accessor_new
 forward:libbinder_ndk:ABinderRpc_registerAccessorProvider
-forward:libbinder_ndk:AIBinder_Class_define
 forward:libbinder_ndk:AIBinder_Class_setHandleShellCommand
-forward:libbinder_ndk:AIBinder_Class_setOnDump
-forward:libbinder_ndk:AIBinder_DeathRecipient_new
-forward:libbinder_ndk:AIBinder_DeathRecipient_setOnUnlinked
-forward:libbinder_ndk:AIBinder_FrozenStateChangeCallback_new
 forward:libbinder_ndk:AIBinder_fromJavaBinder
 forward:libbinder_ndk:AIBinder_toJavaBinder
 forward:libbinder_ndk:AParcel_fromJavaParcel
@@ -104,10 +93,7 @@ forward:libbinder_ndk:APersistableBundle_getStringKeys
 forward:libbinder_ndk:APersistableBundle_getStringVector
 forward:libbinder_ndk:APersistableBundle_getStringVectorKeys
 forward:libbinder_ndk:AServiceManager_NotificationRegistration_delete
-forward:libbinder_ndk:AServiceManager_forEachDeclaredInstance
-forward:libbinder_ndk:AServiceManager_getUpdatableApexName
 forward:libbinder_ndk:AServiceManager_registerForServiceNotifications
-forward:libbinder_ndk:AServiceManager_setActiveServicesCallback
 forward:libbinder_ndk:_Z25AIBinder_toPlatformBinderP8AIBinder
 forward:libc:__clone_for_fork
 forward:libc:__get_thread_stack_top
@@ -122,7 +108,6 @@ forward:libc:native_bridge_aligned_alloc
 forward:libc:native_bridge_calloc
 forward:libc:native_bridge_exit
 forward:libc:native_bridge_free
-forward:libc:native_bridge_mallinfo
 forward:libc:native_bridge_malloc
 forward:libc:native_bridge_malloc_disable
 forward:libc:native_bridge_malloc_enable
@@ -161,14 +146,11 @@ forward:libcamera2ndk:ACameraCaptureSession_logicalCamera_setRepeatingRequest
 forward:libcamera2ndk:ACameraCaptureSession_logicalCamera_setRepeatingRequestV2
 forward:libcamera2ndk:ACameraCaptureSession_setRepeatingRequest
 forward:libcamera2ndk:ACameraCaptureSession_setRepeatingRequestV2
-forward:libcamera2ndk:ACameraCaptureSession_setWindowPreparedCallback
 forward:libcamera2ndk:ACameraDevice_createCaptureSession
 forward:libcamera2ndk:ACameraDevice_createCaptureSessionWithSessionParameters
 forward:libcamera2ndk:ACameraManager_openCamera
 forward:libcamera2ndk:ACameraManager_openSharedCamera
-forward:libcamera2ndk:ACameraManager_registerAvailabilityCallback
 forward:libcamera2ndk:ACameraManager_registerExtendedAvailabilityCallback
-forward:libcamera2ndk:ACameraManager_unregisterAvailabilityCallback
 forward:libcamera2ndk:ACameraManager_unregisterExtendedAvailabilityCallback
 forward:libcamera2ndk:ACameraMetadata_fromCameraMetadata
 forward:libjnigraphics:AImageDecoderFrameInfo_getFrameRect
@@ -179,17 +161,6 @@ forward:libjnigraphics:AndroidBitmap_getHardwareBuffer
 forward:libjnigraphics:AndroidBitmap_getInfo
 forward:libjnigraphics:AndroidBitmap_lockPixels
 forward:libjnigraphics:AndroidBitmap_unlockPixels
-forward:libmediandk:AImageReader_setBufferRemovedListener
-forward:libmediandk:AImageReader_setImageListener
-forward:libmediandk:AMediaCodec_setAsyncNotifyCallback
-forward:libmediandk:AMediaCodec_setOnFrameRenderedCallback
-forward:libmediandk:AMediaDataSource_setClose
-forward:libmediandk:AMediaDataSource_setGetAvailableSize
-forward:libmediandk:AMediaDataSource_setGetSize
-forward:libmediandk:AMediaDataSource_setReadAt
-forward:libmediandk:AMediaDrm_setOnEventListener
-forward:libmediandk:AMediaDrm_setOnExpirationUpdateListener
-forward:libmediandk:AMediaDrm_setOnKeysChangeListener
 forward:libnativehelper:AFileDescriptor_create
 forward:libnativehelper:AFileDescriptor_getFd
 forward:libnativehelper:AFileDescriptor_setFd
@@ -311,12 +282,10 @@ forward:libvulkan:vkGetDeviceImageMemoryRequirements
 forward:libvulkan:vkGetDeviceImageSparseMemoryRequirements
 forward:libvulkan:vkGetDeviceImageSubresourceLayout
 forward:libvulkan:vkGetDeviceMemoryOpaqueCaptureAddress
-forward:libvulkan:vkGetDeviceProcAddr
 forward:libvulkan:vkGetDeviceQueue2
 forward:libvulkan:vkGetImageMemoryRequirements2
 forward:libvulkan:vkGetImageSparseMemoryRequirements2
 forward:libvulkan:vkGetImageSubresourceLayout2
-forward:libvulkan:vkGetInstanceProcAddr
 forward:libvulkan:vkGetMemoryAndroidHardwareBufferANDROID
 forward:libvulkan:vkGetPhysicalDeviceExternalBufferProperties
 forward:libvulkan:vkGetPhysicalDeviceExternalFenceProperties
@@ -1206,7 +1175,6 @@ proc:egl:glBindRenderbufferOES
 proc:egl:glBindSampler
 proc:egl:glBindSamplers
 proc:egl:glBindTexGenParameterEXT
-proc:egl:glBindTexture
 proc:egl:glBindTextureEXT
 proc:egl:glBindTextureUnit
 proc:egl:glBindTextureUnitParameterEXT
@@ -1309,7 +1277,6 @@ proc:egl:glClearBufferfi
 proc:egl:glClearBufferfv
 proc:egl:glClearBufferiv
 proc:egl:glClearBufferuiv
-proc:egl:glClearColor
 proc:egl:glClearColorIiEXT
 proc:egl:glClearColorIuiEXT
 proc:egl:glClearColorx
@@ -2043,7 +2010,6 @@ proc:egl:glGetDoublei_vEXT
 proc:egl:glGetDoublev
 proc:egl:glGetDriverControlStringQCOM
 proc:egl:glGetDriverControlsQCOM
-proc:egl:glGetError
 proc:egl:glGetFenceivNV
 proc:egl:glGetFinalCombinerInputParameterfvNV
 proc:egl:glGetFinalCombinerInputParameterivNV
@@ -2105,7 +2071,6 @@ proc:egl:glGetIntegeri_vEXT
 proc:egl:glGetIntegeri_vRobustANGLE
 proc:egl:glGetIntegerui64i_vNV
 proc:egl:glGetIntegerui64vNV
-proc:egl:glGetIntegerv
 proc:egl:glGetIntegervRobustANGLE
 proc:egl:glGetInternalformatSampleivNV
 proc:egl:glGetInternalformati64v
@@ -3416,7 +3381,6 @@ proc:egl:glReplacementCodeuiVertex3fvSUN
 proc:egl:glReplacementCodeuivSUN
 proc:egl:glReplacementCodeusSUN
 proc:egl:glReplacementCodeusvSUN
-proc:egl:glRequestExtensionANGLE
 proc:egl:glRequestResidentProgramsNV
 proc:egl:glResetHistogram
 proc:egl:glResetHistogramEXT
@@ -4467,7 +4431,6 @@ proc:vulkan:vkCmdBeginVideoCodingKHR
 proc:vulkan:vkCmdBindDescriptorBufferEmbeddedSamplers2EXT
 proc:vulkan:vkCmdBindDescriptorBufferEmbeddedSamplersEXT
 proc:vulkan:vkCmdBindDescriptorBuffersEXT
-proc:vulkan:vkCmdBindDescriptorSets
 proc:vulkan:vkCmdBindDescriptorSets2
 proc:vulkan:vkCmdBindDescriptorSets2KHR
 proc:vulkan:vkCmdBindIndexBuffer
@@ -4538,7 +4501,6 @@ proc:vulkan:vkCmdDispatchGraphIndirectAMDX
 proc:vulkan:vkCmdDispatchGraphIndirectCountAMDX
 proc:vulkan:vkCmdDispatchIndirect
 proc:vulkan:vkCmdDispatchTileQCOM
-proc:vulkan:vkCmdDraw
 proc:vulkan:vkCmdDrawClusterHUAWEI
 proc:vulkan:vkCmdDrawClusterIndirectHUAWEI
 proc:vulkan:vkCmdDrawIndexed
@@ -4583,9 +4545,6 @@ proc:vulkan:vkCmdNextSubpass
 proc:vulkan:vkCmdNextSubpass2
 proc:vulkan:vkCmdNextSubpass2KHR
 proc:vulkan:vkCmdOpticalFlowExecuteNV
-proc:vulkan:vkCmdPipelineBarrier
-proc:vulkan:vkCmdPipelineBarrier2
-proc:vulkan:vkCmdPipelineBarrier2KHR
 proc:vulkan:vkCmdPreprocessGeneratedCommandsNV
 proc:vulkan:vkCmdPushConstants
 proc:vulkan:vkCmdPushConstants2
@@ -4869,14 +4828,12 @@ proc:vulkan:vkDestroyTensorViewARM
 proc:vulkan:vkDestroyValidationCacheEXT
 proc:vulkan:vkDestroyVideoSessionKHR
 proc:vulkan:vkDestroyVideoSessionParametersKHR
-proc:vulkan:vkDeviceWaitIdle
 proc:vulkan:vkDisplayPowerControlEXT
 proc:vulkan:vkEndCommandBuffer
 proc:vulkan:vkEnumerateDeviceExtensionProperties
 proc:vulkan:vkEnumerateDeviceLayerProperties
 proc:vulkan:vkEnumerateInstanceExtensionProperties
 proc:vulkan:vkEnumerateInstanceLayerProperties
-proc:vulkan:vkEnumerateInstanceVersion
 proc:vulkan:vkEnumeratePhysicalDeviceGroups
 proc:vulkan:vkEnumeratePhysicalDeviceGroupsKHR
 proc:vulkan:vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR
@@ -5133,9 +5090,6 @@ proc:vulkan:vkQueueNotifyOutOfBandNV
 proc:vulkan:vkQueuePresentKHR
 proc:vulkan:vkQueueSetPerformanceConfigurationINTEL
 proc:vulkan:vkQueueSignalReleaseImageANDROID
-proc:vulkan:vkQueueSubmit
-proc:vulkan:vkQueueSubmit2
-proc:vulkan:vkQueueSubmit2KHR
 proc:vulkan:vkQueueWaitIdle
 proc:vulkan:vkRegisterDeviceEventEXT
 proc:vulkan:vkRegisterDisplayEventEXT
@@ -5150,7 +5104,6 @@ proc:vulkan:vkResetCommandBuffer
 proc:vulkan:vkResetCommandPool
 proc:vulkan:vkResetDescriptorPool
 proc:vulkan:vkResetEvent
-proc:vulkan:vkResetFences
 proc:vulkan:vkResetQueryPool
 proc:vulkan:vkResetQueryPoolEXT
 proc:vulkan:vkSetBufferCollectionBufferConstraintsFUCHSIA
@@ -5178,9 +5131,7 @@ proc:vulkan:vkUnmapMemory2
 proc:vulkan:vkUnmapMemory2KHR
 proc:vulkan:vkUpdateDescriptorSetWithTemplate
 proc:vulkan:vkUpdateDescriptorSetWithTemplateKHR
-proc:vulkan:vkUpdateDescriptorSets
 proc:vulkan:vkUpdateVideoSessionParametersKHR
-proc:vulkan:vkWaitForFences
 proc:vulkan:vkWaitForPresent2KHR
 proc:vulkan:vkWaitForPresentKHR
 proc:vulkan:vkWaitSemaphores

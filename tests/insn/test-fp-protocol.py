@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent CI sanity checks for FP role addressing, sticky state and real result capture."""
+import argparse
 from pathlib import Path
 import struct
 import subprocess
@@ -7,6 +8,8 @@ import sys
 import tempfile
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import check, fp, fp_observer, oracle
+
+argparse.ArgumentParser(description=__doc__).parse_args()
 
 def val(blob, name, size=None, lane=0):
     off, width = oracle.LAYOUT.offset[name]
@@ -594,6 +597,17 @@ with tempfile.TemporaryDirectory() as tmp:
     builder=fresh()
     assert judge_refined((0x3bff,),builder)["status"]=="failed"
     h0=builder.rows[key][0]
+    # New main has no fourth transition or reviewed A8 values yet. Both
+    # appended subsegments are new, and any unregistered value is still red.
+    builder.write(folder/builder.basename)
+    main_only=fresh()
+    assert not main_only.double_transition_present
+    whole=judge_refined((0x3bff,0x3bff,0x3bff),main_only,2)
+    assert whole["status"]=="failed" and whole["baseline_changes"]=={"new-input errors":"1-2"}
+    assert whole["baseline_changes_start"]==1
+    old_error=judge_refined((0x3bfe,0x3bff,0x3bff),fresh(),2)
+    assert old_error["status"]=="failed" and old_error["baseline_changes"]["changed tier or bytes"]=="0"
+    builder=fresh()
     assert judge_refined((0x3bff,0x3bff),builder)["status"]=="failed"
     h1=builder.rows[key][0]
     builder.write(folder/builder.basename)
@@ -611,4 +625,12 @@ with tempfile.TemporaryDirectory() as tmp:
     table.write_text(f"fp-arithmetic\t{mode}\t{key}\t1-2\t2\t{h0}\t{h2}\n")
     final=judge_refined((0x3bff,0x3bff,0x3bff),fresh(),2)
     assert final["status"]=="known-failure" and not final.get("baseline_changes")
+    # A product fix may remove the current reviewed row while its historical
+    # transition remains documentary evidence. The archived table alone
+    # cannot authorize a wrong current result, even if its digest matches.
+    (folder/builder.basename).unlink()
+    repaired=judge_refined((0x3c00,0x3c00,0x3c00),fresh(),2)
+    assert repaired["status"]=="passed"
+    reappeared=judge_refined((0x3bff,0x3bff,0x3bff),fresh(),2)
+    assert reappeared["status"]=="failed" and reappeared["first_unregistered_mismatch"]["case"]==0
 print("A8 second-round exact step hypotheses, integer overflow/subnormal, fused signs/parity, per-lane prior prefix and strict combined registry validated.")

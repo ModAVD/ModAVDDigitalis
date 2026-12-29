@@ -139,7 +139,10 @@ in the summary.
 The signal frame must contain the instruction PC, appropriate si_addr/code,
 fixed X0–X30/SP/NZCV and all 32 vector registers plus FPSR/FPCR. The
 pinned receipts decide where translated-tier installation needs proving.
-The negative control corrupts the expected faulting PC. Application-level
+All 371 fixed trap cases now require the architectural signal and code.
+BRK must deliver SIGTRAP with TRAP_BRKPT. UDF, ordinary HLT and the reserved
+DP1 samples must deliver SIGILL with ILL_ILLOPC. The negative control
+corrupts the expected faulting PC. Application-level
 KATs use the same static OpenSSL executable on all five targets; those KATs
 do not by themselves prove which CPU backend OpenSSL selected. Individual SIMD
 tests independently check exact instruction encodings. EL0 feature probes
@@ -192,6 +195,14 @@ be advertised by either HWCAP2 or the guest's ARM Features list. A newly
 executing word is red until it has a numerical descriptor. Independent ID
 register, cache and clock checks use each target's own reported capabilities.
 
+The 1,164 QEMU-only SME cases still require the complete guest SIGILL
+frame, the exact faulting PC and a positive QEMU result. The six CSSC
+cases and these SME cases remain in `known-sigill.txt` as missing support.
+For CSSC, LSFE and TMOP, `a7-optional-frames.tsv` pins both reference
+frames. The guest must match the native fault frame with its own cpuinfo
+observation. The 23 LSFE and eight TMOP cases that faulted on both
+references are counted as confirmed exceptions.
+
 The additional fixed SME register words are classified by their individual
 SME/SME2/FP8/SMOP4 or combined ISA promises, not merely by the broad SME bit.
 Only pre-reviewed forms are emitted. For the memory forms each base register
@@ -210,7 +221,7 @@ undefined receipts. A decoder report is never a substitute for a guest frame.
 The MTE probes are register-only; they do not dereference a tagged pointer or
 change any tag protection. Only IRG (with all tags excluded, a deterministic
 input) is run, and its error is listed. SUBP, SUBPS and GMI are **not run**:
-`a7-pending.tsv` records what was seen and what is missing for each. This paragraph describes the A7 signal-frame fixtures; the reviewed A3 mem-order register-value fixtures are independent and cannot fill the pending signal-frame cases. In the combined inventory IRG retains the ordinary "9ac21020" key and the existing, separately measured frame uses "9ac21020-mte-frame" (same raw word; the frame table is unchanged). The word contributes to decoder/corpus coverage only once. PACGA checks the architecturally zero
+`a7-pending.tsv` records what was seen and what is missing for each. This paragraph describes the A7 signal-frame fixtures; the reviewed A3 mem-order register-value fixtures are independent and cannot fill the pending signal-frame cases. In the combined inventory IRG retains the ordinary "9ac21020" key and the existing, separately measured frame uses "9ac21020-mte-frame" (same raw word). The IRG value error remains pinned with the following BRK at PC + 4 and code 1. The word contributes to decoder/corpus coverage only once. PACGA checks the architecturally zero
 lower half and deterministic output within one process without exporting its
 code or key. This is explicitly property-only; a full independent numerical
 PACGA expected value remains an open item rather than a false value pass.
@@ -323,13 +334,13 @@ the required behavior. These exact words remain in the outstanding table.
 
 The `mem-pair`, `mem-lse`, and `mem-order` shards also run
 `memory-aux.py` in separate Linux processes. Active complete results are in
-`memory-scenarios.tsv`: SIGSEGV signal/code/address at a private guard page
-and the supplementary value histories described below. Each successful
-scenario is checked against deliberately corrupted measured data.
-The full matched/cleared/different-address exclusive sequence, the original
-two four-thread LSE histories requiring pthread joins, the full ordering/join
-case and tagged anonymous memory are explicitly pending from this batch
-(`memory-scenarios-pending.tsv`), with the original fixture and predicates intact.
+`memory-scenarios.tsv`. Guard-page probes check the signal, code, fault address
+and preceding byte for ordinary accesses, `LDARB`/`STLRB` and `LDAPURB`/`STLURB`.
+Separate probes check matched, cleared and different-address exclusive stores
+and the supplementary value histories below. Each successful scenario must
+reject a deliberately corrupted result. The two four-thread LSE histories requiring pthread joins,
+the full ordering/join case and tagged anonymous memory remain pending in
+`memory-aux-pending.tsv` with their original fixtures and predicates.
 A missing MTE HWCAP is explicitly unavailable, **not** a successful tagged
 memory run. The ordinary MTE instruction probes on a normal mapping cover a
 different condition. The same static Linux executable is used everywhere.
@@ -402,8 +413,10 @@ https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52261336787 .
 The 306 earlier A3-only single-reference known entries are removed from the
 active registry; their literal inputs and outputs remain in the previous
 commit 25b922ba0d27b501e5cf9fb6c5dcc266e38c49e3 and the run receipts.
-The remaining 12,042 exact known numerical observations had both native and
-QEMU agreeing; they are not passing numerical results.
+Native ARM and QEMU agreed on all 12,042 numerical discrepancies recorded
+in that run. The `CLREX` and integer `LDAPUR*`/`STLUR*` fixes removed 7,722 and
+1,026 observations respectively. The 3,294 remaining observations cover
+authenticated loads and the memory-order shard.
 
 On Linux, use the reference and host-runner artifacts described above.
 For example, from a native `mem-lse` artifact and its unpacked QEMU/host
@@ -556,7 +569,7 @@ setup-unsupported rows remain pending.
 
 ### Integer conversion and staged-rounding witnesses
 
-The A8 fixed extension starts at `double_fixed_start`, after all earlier #41/#59, narrowing and rounding-boundary inputs, before the seed-dependent tail. The scalar weekly tail now explicitly clears FPCR on every other random probe without changing any other input byte; the reviewed fixed seed and manual replay tail remain unchanged. The first A8 fixed extension was measured in run 52445003070 and exactly registered in `known-fp/transition-fp-double-rounding.tsv`; run 52456991329 remeasured it with 242 successful jobs, two conditional skips and the final all-checks job green. Of 95,301 new dual-reference input states, 24,866 are exact registered wrong observations (3,721 genuine numerical differences and 21,145 flags-only), not passes. Its second-round extension starts at `double_refinement_fixed_start` within the same A8 stage. It preserves those prior input indices and the registry byte-for-byte, and only appends currently unmeasured ordinary witnesses before the identical random/replay tail. Every old transition retains its own prefix audit; the complete exact value/tier matcher always includes the new inputs. New values are not registered before measurement.
+The A8 fixed extension starts at `double_fixed_start`, after all earlier #41/#59, narrowing and rounding-boundary inputs, before the seed-dependent tail. The scalar weekly tail now explicitly clears FPCR on every other random probe without changing any other input byte; the reviewed fixed seed and manual replay tail remain unchanged. The two A8 fixed extensions retain their exact previously generated input bytes and case order; `double_refinement_fixed_start` is the diagnostic sub-boundary within `double_fixed_start`. Earlier independent measurements (runs 52445003070, 52456991329 and 52470983098) belong to the previous product baseline, not to the current source tree. With the source import and numerical fixes in main 8e8d19db, all earlier A8 registrations are discarded; the official main registry is retained exactly and `known-fp/transition-fp-double-rounding.tsv` is absent pending a single fresh measurement of both A8 subsegments. When that table is absent, both A8 subsegments are reported as new inputs relative to main. Every historical transition preserves its own prefix audit, and the complete exact value/tier matcher includes every fixed input; a new or changed error is never accepted just because of the reporting boundary.
 
 The integer-to-FP generator constructs exact integer halfway values for both odd and even lower destination significands and the adjacent integers, including signed pairs, unsigned high-bit magnitudes, and the normal exponent range after an explicit `#fbits` scale. Each physical vector lane receives every selected value. For possible conversion through FP32/FP64, choose larger integer exponents so the immediate integer neighbours can collapse onto a staged midpoint. For normal narrowing, use additional exponent bands around both midpoint parities, comparing D→H via FP32 and FP32→BF16 via FP16. The deliberately hypothetical p40/p16 stages for D→S/S→H are mathematical reduced-precision diagnostics, not claimed hardware intermediates. Round-to-odd probes do not use RN-even hypotheses.
 

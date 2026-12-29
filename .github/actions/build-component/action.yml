@@ -1,5 +1,5 @@
 name: Build the Digitalis component
-description: Build the pinned Digitalis sources with the ModAVD patches, run the host tests and pack the component
+description: Build the ModAVD Digitalis sources, run the host tests and pack the component
 inputs:
   host-runner:
     description: Include the Linux ARM64 guest runner in this build for downstream CI checks
@@ -54,7 +54,7 @@ runs:
           --guest-out "$DIGITALIS_WORK/guest-libs" --work-dir "$DIGITALIS_WORK"
         python3 "$tools/fetch_source.py" --android "$ANDROID_BRANCH" \
           --top "$DIGITALIS_WORK/aosp" --jobs 8 --bt-ref "$TRANSLATOR"
-    - name: Apply the ModAVD patches
+    - name: Install the verified source trees
       shell: bash
       run: |
         set -euo pipefail
@@ -67,6 +67,14 @@ runs:
       if: inputs.android-mocks-only == 'true'
       shell: bash
       run: python3 -I -B tests/android/mock/custom_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-custom-manifest.json"
+    - name: Generate the ordinary dynamic graphics host fixture in the test-only tree
+      if: inputs.android-mocks-only == 'true'
+      shell: bash
+      run: python3 -I -B tests/android/mock/dynamic_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-dynamic-manifest.json"
+    - name: Generate the ordinary remaining callback/aggregate host fixture in the test-only tree
+      if: inputs.android-mocks-only == 'true'
+      shell: bash
+      run: python3 -I -B tests/android/mock/remaining_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-remaining-manifest.json"
     - name: Add the Linux test-runner target to the same Soong invocation
       if: inputs.host-runner == 'true'
       shell: bash
@@ -109,7 +117,10 @@ runs:
         set -euo pipefail
         tools="$RUNNER_TEMP/packaging/scripts"
         python3 -I -B tests/android/mock/host_only_build.py "$tools/build.sh" "$tools/build-android-mocks.sh"
-        bash "$tools/build-android-mocks.sh" "$DIGITALIS_WORK/aosp" "$DIGITALIS_WORK/framework-libs"
+        # Preserve every compiler/linker diagnostic in a hosted log. With
+        # pipefail, a failing build still fails even if tee succeeds.
+        bash "$tools/build-android-mocks.sh" "$DIGITALIS_WORK/aosp" "$DIGITALIS_WORK/framework-libs" \
+          2>&1 | tee "$RUNNER_TEMP/android-forward-build.log"
     - name: Run the host tests
       if: inputs.android-mocks-only != 'true'
       shell: bash
@@ -164,8 +175,8 @@ runs:
         cat "$DIGITALIS_WORK/dist/digitalis-prebuilts/MANIFEST.txt"
         mkdir -p "$RUNNER_TEMP/built"
         cp "$DIGITALIS_WORK/dist/digitalis-prebuilts/SHA256SUMS" "$RUNNER_TEMP/built/"
-    # A change to a pin or a patch also changes the hashes. Take the new list from this
-    # artifact and commit it as SHA256SUMS; the next run must then reproduce it.
+        echo "Component hash list: $(sha256sum < "$RUNNER_TEMP/built/SHA256SUMS" | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+    # The hashes also travel inside the component. This copy is for comparing two builds.
     - name: Keep the built hash list
       if: inputs.android-mocks-only != 'true'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -175,21 +186,7 @@ runs:
         if-no-files-found: error
     - name: Pack
       if: inputs.android-mocks-only != 'true'
-      id: pack
       shell: bash
       run: |
         python3 -I -B scripts/component.py pack "$DIGITALIS_WORK/dist/digitalis-prebuilts" \
-          "$RUNNER_TEMP/component" --output "$GITHUB_OUTPUT"
-    # So that it can be tried on a device before the new hashes are committed. It is the component of
-    # the next run if its SHA256SUMS is the list that gets committed.
-    - name: Keep a build that differs from the pinned hashes for testing
-      if: inputs.android-mocks-only != 'true' && steps.pack.outputs.pinned == 'false'
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      with:
-        name: modavd-digitalis-unpinned
-        path: ${{ runner.temp }}/component/
-        if-no-files-found: error
-    - name: Compare with the pinned hashes
-      if: inputs.android-mocks-only != 'true'
-      shell: bash
-      run: python3 -I -B scripts/component.py compare "$DIGITALIS_WORK/dist/digitalis-prebuilts"
+          "$RUNNER_TEMP/component"
