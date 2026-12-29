@@ -470,7 +470,8 @@ def main():
             for mode,e in sorted(modes.items()):
                 if transition:=e.get("baseline_changes"):
                     audit.write(json.dumps({"key":key,"word":e["word"],"mode":mode,
-                        "asm":e["asm"],"first_new_input":e.get("added_fixed_start"),
+                        "asm":e["asm"],"first_new_input":e.get("baseline_changes_start"),
+                        **{name:e[name] for name in ("added_fixed_start","narrow_fixed_start","rounding_fixed_start") if name in e},
                         "cases":transition},separators=(",",":"))+"\n")
     severity_lines,severe_index=severity.summarize(by_key,a.results/"fp-known-reference-sources.tsv")
     sigill_rows.sort(key=lambda r:(not r["claimed"],not r["defined"],r["key"],r["mode"]))

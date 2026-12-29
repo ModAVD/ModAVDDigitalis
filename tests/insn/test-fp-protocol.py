@@ -297,6 +297,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert accepted["fp_registry_reference"]=={"cases":"0-1","source":"native+qemu","exact":True}
     changed=judge((0xbbfe,0xbbff,0xbc00),fresh())
     assert changed["status"]=="failed" and changed["first_unregistered_mismatch"]["case"]==0
+    assert changed["baseline_changes_start"]==2
     partial=judge((0xbc00,0xbbff,0xbc00),fresh())
     assert partial["status"]=="failed" and partial["missing_reviewed_cases"]==[0]
     wrong_sign=judge((0xbbff,0xbbff,0x3c00),fresh())

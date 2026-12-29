@@ -572,7 +572,8 @@ def fp_value_result(expected,actual,blobs,entry,mode,seed,known,stack,tail,row,o
         print(f"{key}: {exc}",file=sys.stderr)
         return accepted  # preserve other independent results
     if verdict in ("failed","unexpected-pass"):
-        row["baseline_changes"]=frozen.changes(key,wrong,paths,entry.get("rounding_fixed_start",limit))
+        row["baseline_changes_start"]=entry.get("rounding_fixed_start",limit)
+        row["baseline_changes"]=frozen.changes(key,wrong,paths,row["baseline_changes_start"])
     reviewed=frozen.reviewed_fields(key)
     novel=[w for w in extra if not {d["field"] for d in w["diffs"]} <= reviewed]
     if extra:
