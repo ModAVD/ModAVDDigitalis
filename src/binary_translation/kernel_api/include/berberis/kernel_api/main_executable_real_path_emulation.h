@@ -24,7 +24,7 @@ namespace berberis {
 // A caller with the link's metadata need not walk its pathname again.
 const char* TryMatchMainExecutableLink(dev_t device, ino_t inode);
 
-const char* TryReadLinkToMainExecutableRealPath(const char* pathname);
+const char* TryReadLinkToMainExecutableRealPath(int dirfd, const char* pathname);
 
 }  // namespace berberis
 

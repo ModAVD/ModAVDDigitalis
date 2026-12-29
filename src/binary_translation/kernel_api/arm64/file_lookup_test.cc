@@ -224,6 +224,98 @@ TEST_F(Arm64FileLookupTest, MainExecutableRetainsItsLinkIdentity) {
   CheckOpen(AT_FDCWD, pid_path, regular_.c_str());
 }
 
+constexpr int kOpenNofollow = 0100000;
+constexpr int kOpenPath = 010000000;
+
+TEST_F(Arm64FileLookupTest, OpenOwnExecutableAndMapsWithLinkFlags) {
+  *GetMainExecutableRealPathPointer() = regular_.c_str();
+  struct stat expected = {};
+  ASSERT_EQ(stat(regular_.c_str(), &expected), 0);
+  for (const std::string& self :
+       {std::string("/proc/self/exe"), "/proc/" + std::to_string(getpid()) + "/exe"}) {
+    EXPECT_EQ(Invoke(kGuestOpenat, AT_FDCWD, self.c_str(), O_RDONLY | kOpenNofollow, 0), -ELOOP);
+    for (int flags : {O_RDONLY | O_NOCTTY, O_RDONLY | kOpenPath}) {
+      const long fd = Invoke(kGuestOpenat, AT_FDCWD, self.c_str(), flags, 0);
+      ASSERT_GE(fd, 0);
+      struct stat observed = {};
+      EXPECT_EQ(fstat(fd, &observed), 0);
+      EXPECT_EQ(observed.st_ino, expected.st_ino);
+      EXPECT_EQ(observed.st_dev, expected.st_dev);
+      close(fd);
+    }
+    const long link =
+        Invoke(kGuestOpenat, AT_FDCWD, self.c_str(), O_RDONLY | kOpenPath | kOpenNofollow, 0);
+    ASSERT_GE(link, 0);
+    struct stat observed = {};
+    EXPECT_EQ(fstat(link, &observed), 0);
+    EXPECT_TRUE(S_ISLNK(observed.st_mode));
+    close(link);
+  }
+
+  // The emulated list of mappings is a memfd, and a descriptor of a place cannot be read.
+  ASSERT_EQ(unlink(link_.c_str()), 0);
+  ASSERT_EQ(symlink("/proc/self/maps", link_.c_str()), 0);
+  char byte;
+  EXPECT_EQ(Invoke(kGuestOpenat, AT_FDCWD, link_.c_str(), O_RDONLY | kOpenNofollow, 0), -ELOOP);
+  for (const char* name : {"/proc/self/maps", link_.c_str()}) {
+    const long fd = Invoke(kGuestOpenat, AT_FDCWD, name, O_RDONLY | O_NOCTTY, 0);
+    ASSERT_GE(fd, 0);
+    EXPECT_GT(lseek(fd, 0, SEEK_END), 0);  // A file of proc has no end to seek to.
+    close(fd);
+    const long place = Invoke(kGuestOpenat, AT_FDCWD, name, O_RDONLY | kOpenPath, 0);
+    ASSERT_GE(place, 0);
+    const ssize_t count = read(place, &byte, 1);
+    const int error = errno;
+    EXPECT_EQ(count, -1);
+    EXPECT_EQ(error, EBADF);
+    close(place);
+  }
+}
+
+TEST_F(Arm64FileLookupTest, SpecialNamesAreRelativeToTheDirectoryDescriptor) {
+  *GetMainExecutableRealPathPointer() = regular_.c_str();
+  int self = open("/proc/self", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(self, 0);
+  CheckOpen(self, "exe", regular_.c_str());
+  CheckStat(self, "exe", 0, regular_.c_str());
+  char target[4096];
+  state_.cpu.x[8] = 78;  // ARM64 readlinkat
+  state_.cpu.x[0] = self;
+  state_.cpu.x[1] = reinterpret_cast<uint64_t>("exe");
+  state_.cpu.x[2] = reinterpret_cast<uint64_t>(target);
+  state_.cpu.x[3] = sizeof(target);
+  RunGuestSyscall(&state_);
+  ASSERT_EQ(state_.cpu.x[0], regular_.size());
+  EXPECT_EQ(std::string(target, regular_.size()), regular_);
+
+  // The same name in the working directory is another file.
+  ASSERT_EQ(symlinkat("file", directory_, "exe"), 0);
+  int working = open(".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(working, 0);
+  ASSERT_EQ(fchdir(self), 0);
+  *GetMainExecutableRealPathPointer() = "/dev/null";
+  CheckOpen(directory_, "exe");
+  CheckStat(directory_, "exe", 0);
+  EXPECT_EQ(fchdir(working), 0);
+  EXPECT_EQ(unlinkat(directory_, "exe", 0), 0);
+  close(working);
+  close(self);
+}
+
+TEST_F(Arm64FileLookupTest, OpeningALinkItselfKeepsItsAccessTime) {
+  const struct timespec times[2] = {{.tv_sec = 1000000000, .tv_nsec = 123456789},
+                                    {.tv_sec = 1000000001, .tv_nsec = 987654321}};
+  ASSERT_EQ(utimensat(AT_FDCWD, link_.c_str(), times, AT_SYMLINK_NOFOLLOW), 0);
+  const long fd =
+      Invoke(kGuestOpenat, AT_FDCWD, link_.c_str(), O_RDONLY | kOpenPath | kOpenNofollow, 0);
+  ASSERT_GE(fd, 0);
+  struct stat observed = {};
+  EXPECT_EQ(fstat(fd, &observed), 0);
+  EXPECT_EQ(observed.st_atim.tv_sec, times[0].tv_sec);
+  EXPECT_EQ(observed.st_atim.tv_nsec, times[0].tv_nsec);
+  close(fd);
+}
+
 TEST_F(Arm64FileLookupTest, Pipe2PacketModeAndInvalidFlags) {
   constexpr int kGuestDirect = 0200000;
   constexpr int kGuestDirectory = 040000;

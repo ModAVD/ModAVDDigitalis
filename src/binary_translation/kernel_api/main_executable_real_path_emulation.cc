@@ -16,6 +16,7 @@
 
 #include "berberis/kernel_api/main_executable_real_path_emulation.h"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 
 #include "berberis/base/config_globals.h"
@@ -39,10 +40,11 @@ const char* TryMatchMainExecutableLink(dev_t device, ino_t inode) {
   return nullptr;
 }
 
-const char* TryReadLinkToMainExecutableRealPath(const char* pathname) {
+const char* TryReadLinkToMainExecutableRealPath(int dirfd, const char* pathname) {
   ScopedErrno scoped_errno;
   struct stat cur_stat;
-  if (!GetMainExecutableRealPath() || lstat(pathname, &cur_stat) != 0 ||
+  if (!GetMainExecutableRealPath() ||
+      fstatat(dirfd, pathname, &cur_stat, AT_SYMLINK_NOFOLLOW) != 0 ||
       !S_ISLNK(cur_stat.st_mode)) {
     return nullptr;
   }
