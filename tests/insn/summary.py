@@ -8,7 +8,7 @@ import signal
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle,descriptors,check,sigill_protocol,severity,guest_caps
+import oracle,descriptors,check,sigill_protocol,severity,guest_caps,word_lists
 
 
 def system_registers(corpus,tier,by_key):
@@ -93,10 +93,16 @@ def main():
     if not set(corpus)<=support.keys() or not set(selected)<=support.keys():
         errors.append("missing per-word support inventory")
     pending=oracle.read_corpus(oracle.HERE/"not-yet-tested.txt",allow_empty=True)
+    not_tested=word_lists.not_tested()
+    excluded=word_lists.scope(not_tested,"corpus")
+    elsewhere=word_lists.elsewhere()
+    try: word_lists.check_partition({w:mn for w,mn in corpus.items() if w not in original},pending,excluded,
+                                    {w:row[0] for w,row in elsewhere.items()})
+    except ValueError as exc: errors.append(f"word lists: {exc}")
     memory_excluded=["encoding\tmnemonic\toperand_constraint\tstatus"]
     mem=next((m for m in descriptors.MODULES if m.__name__=="memory"),None)
     if mem:
-        for w,mn in pending.items():
+        for w,mn in {**pending,**excluded}.items():
             n=int(w,16); f=mem.form(n,mn)
             if f and (why:=mem.restricted(n,f)):
                 memory_excluded.append(f"{w}\t{mn}\t{why}\tuncertain-operand-only; not a value pass")
@@ -381,8 +387,8 @@ def main():
     for word,r in pending_words.items():
         if len(pending_layout.get(word,set()))!=int(r["layout_variants"]):
             errors.append(f"{word}: pending layout does not retain every original variant")
-        if word in selected or (r["scope"]=="corpus" and word not in pending):
-            errors.append(f"{word}: pending word still scheduled or omitted from corpus backlog")
+        if word in selected or (r["scope"]=="corpus" and word not in pending and word not in excluded):
+            errors.append(f"{word}: reserved word still scheduled or in none of the word lists")
     Path("memory-index-tiers.tsv").write_text("\n".join(index_tiers)+"\n")
     Path("memory-native-feature-gaps.tsv").write_text("category\tkey\ttarget word\tprerequisite word\tprerequisite PC\tnative HWCAP2\treference source\n"+
         "".join("\t".join(row)+"\n" for row in native_feature_gaps))
@@ -590,7 +596,7 @@ def main():
         for k,modes in sorted(memory_known.items()):
             lines.append("| "+k+" | "+" | ".join(str(modes.get(mode,"-")) for mode in oracle.MODES)+" |")
     lines.append(f"Memory auxiliary scenarios deferred, not passed: {len(auxiliary_pending)-1}. See memory-scenarios-pending.tsv.")
-    lines.append(f"Exact memory words deferred after completed matrix, not counted as coverage: {len(pending_words)} "
+    lines.append(f"Memory words with a reserved place that do not run (pending or not tested), not counted as coverage: {len(pending_words)} "
                  f"({sum(r['scope']=='corpus' for r in pending_words.values())} corpus, "
                  f"{sum(r['scope']=='synthetic' for r in pending_words.values())} synthetic; "
                  f"{sum(int(r['layout_variants']) for r in pending_words.values())} retained layout-only variants). "
@@ -638,6 +644,13 @@ def main():
         if branch_pending_modes: errors.append(f"final closure: {len(branch_pending_modes)} branch mode observations still pending")
         if open_deferred: errors.append("final closure: deferred words with missing runtime evidence "+", ".join(open_deferred))
         if partial_undefined: errors.append("final closure: incomplete three-mode undefined receipts "+", ".join(sorted(partial_undefined)))
+    unscheduled=set(corpus)-original
+    lines += ["","## Where every corpus word is",
+              f"{len(corpus)} words: {len(original)} scheduled here, {len(elsewhere)} run by another suite, {len(pending)} not yet tested, "
+              f"{len(excluded)} not tested on purpose (reasons in tests/insn/not-tested.tsv).",
+              f"Outside the corpus: {len(word_lists.scope(not_tested,'synthetic'))} generated words and {len(word_lists.scope(not_tested,'scenario'))} scenario not tested on purpose, "
+              f"{len(word_lists.deferred())} words in deferred-encodings.txt."]
+    if len(unscheduled)!=len(elsewhere)+len(pending)+len(excluded): errors.append("word lists do not add up to the corpus")
     lines += ["",f"Heavy-only (lite=0,heavy=1) inventory: {heavy_only_full} words; "
               f"selected and evidenced: {len(heavy_only_passed)} entries: {', '.join(heavy_only_passed)}.",
               f"Verified as undefined in all three modes (not value passes): {len(full_undefined)} word/chain entries; "

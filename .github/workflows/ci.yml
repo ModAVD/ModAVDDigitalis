@@ -340,10 +340,18 @@ jobs:
               git show "$BASE:tests/insn/memory-aux-pending.tsv" > "$RUNNER_TEMP/base-memory-aux-pending.tsv"
               flags+=(--base-aux-pending "$RUNNER_TEMP/base-memory-aux-pending.tsv")
             fi
+            mkdir "$RUNNER_TEMP/base-lists"
+            for list in not-tested.tsv covered-elsewhere.tsv deferred-encodings.txt; do
+              if git cat-file -e "$BASE:tests/insn/$list" 2>/dev/null; then
+                git show "$BASE:tests/insn/$list" > "$RUNNER_TEMP/base-lists/$list"
+              fi
+            done
+            flags+=(--base-lists "$RUNNER_TEMP/base-lists")
           else
             cp tests/insn/not-yet-tested.txt "$RUNNER_TEMP/base.txt"
             if [[ -f tests/insn/memory-pending.tsv ]]; then flags+=(--base-memory-pending tests/insn/memory-pending.tsv); fi
             if [[ -f tests/insn/memory-aux-pending.tsv ]]; then flags+=(--base-aux-pending tests/insn/memory-aux-pending.tsv); fi
+            flags+=(--base-lists tests/insn)
           fi
           python3 -I -B tests/insn/oracle.py --category "$CATEGORY" --output reference --seed "$seed" --base-list "$RUNNER_TEMP/base.txt" \
             --inventory arm64-host-runner/inventory --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt "${flags[@]}"
@@ -613,6 +621,8 @@ jobs:
             memory-native-feature-gaps.tsv
             memory-index-tiers.tsv
             tests/insn/not-yet-tested.txt
+            tests/insn/not-tested.tsv
+            tests/insn/covered-elsewhere.tsv
             results/
           if-no-files-found: error
 

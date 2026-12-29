@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fast independent QEMU test of the probe protocol before the expensive component build."""
 import argparse
+import re
 import subprocess
 from pathlib import Path
 import tempfile
@@ -204,6 +205,41 @@ for current,base in (({"one","new"},{"one","two"}),
     try: memory.check_pending_baseline(current,base,"protocol fixture")
     except ValueError: pass
     else: raise ValueError("pending baseline growth accepted")
+
+def word_list_checks():
+    # The word lists: every corpus word once, and no way out of the plan for a word that was tested.
+    import word_lists
+    def refused(message,call,*arguments):
+        try: call(*arguments)
+        except ValueError as error:
+            if message not in str(error): raise ValueError(f"unclear refusal: {error}")
+        else: raise ValueError("word list error accepted: "+message)
+    rest={"00000001":"a","00000002":"b","00000003":"c"}
+    one,two,three=({word:name} for word,name in rest.items())
+    word_lists.check_partition(rest,one,two,three)
+    refused("missing-not-listed=['00000003']",word_lists.check_partition,rest,one,two,{})
+    refused("tested-but-listed=['00000004']",word_lists.check_partition,rest,{**one,"00000004":"d"},two,three)
+    refused("other-name=['00000001']",word_lists.check_partition,rest,{"00000001":"z"},two,three)
+    refused("listed as pending and as not tested",word_lists.check_partition,rest,rest,two,{})
+    refused("listed as pending and as covered elsewhere",word_lists.check_partition,rest,rest,{},three)
+    word_lists.check_transition(one,rest,two,{},three)
+    word_lists.check_transition({**one,**two},one,{},two)
+    refused("pending list grew",word_lists.check_transition,rest,one,{},{})
+    refused("tested before, now not run here: ['00000002']",word_lists.check_transition,one,one,two,{})
+    refused("tested before, now not run here: ['00000003']",word_lists.check_transition,one,one,{},{},three)
+    word_lists.check_synthetic_transition(two,{},two)
+    refused("tested before",word_lists.check_synthetic_transition,two,one,three)
+    listed=word_lists.not_tested()
+    assert set(kind for _,kind,_ in listed.values())==word_lists.SCOPES and all(len(reason)>20 for _,_,reason in listed.values())
+    assert not listed.keys()&word_lists.deferred().keys() and not listed.keys()&word_lists.elsewhere().keys()
+    import json
+    programs=Path(__file__).resolve().parent.parent/"programs"
+    covered=set(re.findall(r'"([a-z]+/[^"]+)"',(programs/"expectations.json").read_text()))
+    open_items=set((programs/"not-yet-tested.txt").read_text().splitlines())
+    for word,(name,case,_) in word_lists.elsewhere().items():
+        if case not in covered or case in open_items: raise ValueError(f"{word}: {case} is not measured by the program tests")
+    print("Word lists verified.")
+word_list_checks()
 
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)

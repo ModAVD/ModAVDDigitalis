@@ -88,14 +88,26 @@ known error all fail the corresponding shard. Negative controls exercise actual
 wrong values, missing heavy evidence and a missing backlog entry.
 
 The coverage artifact includes a per-mode table, source, tier and timing
-receipts and an exact pending.tsv. not-yet-tested.txt is a monotonically
-shrinking inventory of corpus encodings left to measure. Decoder reports allow
-separating supported-pending from decoder-undefined-but-not-execution-tested.
+receipts and an exact pending.tsv. Every corpus encoding is in exactly one place:
+the comparison plan, `not-yet-tested.txt`, `not-tested.tsv` or
+`covered-elsewhere.tsv`. `word_lists.py` holds the rules, the reference jobs and the
+summary apply them, and `negative-inventory.py` shows that a dropped or doubled
+word is refused.
+
+- `not-yet-tested.txt` is a monotonically shrinking inventory of corpus encodings
+  left to measure. Decoder reports allow separating supported-pending from
+  decoder-undefined-but-not-execution-tested.
+- `not-tested.tsv` has the encodings this suite will not test, each with its reason:
+  a field that should be one is not, or registers overlap, so the architecture leaves
+  the result open; the extension is not declared to the guest; EL0 may not use the
+  encoding. A word that was tested before cannot move there. These words are not passes.
+- `covered-elsewhere.tsv` has the words that another suite of the same run executes,
+  with the item that covers them. It holds `SVC #0`, which every program test uses.
+
 An encoding counts as tested when every mode either returned compared values or
 raised a confirmed undefined exception; missing support is listed, never a pass. deferred-encodings.txt
-lists the words outside that inventory with the reason for each: scheduled
-trap checks, PACGA (property only), MTE signal frames and memory or vector
-forms that still lack a complete result.
+lists the generated words outside the corpus that still lack a complete result, with the
+reason for each: PACGA (property only), MTE signal frames and FP8 forms.
 
 ## Crypto and EL0 state
 
@@ -180,7 +192,9 @@ also participates, a pass demonstrates the complete publication sequence, not
 that an individual cache instruction alone invalidates a translation. PAC
 HINTs operate only on valid test pointers: sign/authenticate in one process,
 compare the recovered value and preserved registers. They never compare raw
-signature bits from different keys. WFE consumes a pre-set local event.
+signature bits from different keys. WFE consumes a pre-set local event. WFI, CHKFEAT
+and PACM must leave the whole state unchanged: Linux lets EL0 run WFI and skips it, and
+the other two do nothing without their extension.
 
 The reserved DP1 samples are an explicit finite family (opcodes 9–63, W and
 X, Rd=0, Rn=1), not arbitrary instruction streams. They require a signal
@@ -269,7 +283,7 @@ A failing remote shard emits a **candidate** `<category>--<mode>.json` next to i
 ### Interpreting pending and known results
 
 The per-word reasons in `a7-pending.tsv` are unresolved work, not passes.
-The original corpus entries also stay in `not-yet-tested.txt`; synthetic
+The original corpus entries also stay in `not-yet-tested.txt`, except SVC; synthetic
 deferred words stay in `deferred-encodings.txt`. A timeout, missing tier
 receipt or lack of a common reference is not a confirmed implementation bug.
 A known discrepancy is keyed by a full observed frame and exact mode. A
@@ -350,8 +364,8 @@ reject a deliberately corrupted result. The two four-thread LSE histories
 (`threads-add`, `threads-swap`) and the full ordering case (`ordering`) also
 require successful pthread joins. They timed out in run 52261336787 with all
 workers done, because `clone3` lost `child_tid`; they are required since that is
-fixed. Tagged anonymous memory remains pending in `memory-aux-pending.tsv` with
-its original fixture and predicate.
+fixed. Tagged anonymous memory is not tested (`not-tested.tsv`) until the translator
+declares MTE; its fixture and predicate stay.
 A missing MTE HWCAP is explicitly unavailable, **not** a successful tagged
 memory run. The ordinary MTE instruction probes on a normal mapping cover a
 different condition. The same static Linux executable is used everywhere.
@@ -405,7 +419,9 @@ suspected errors); nine MOPS words with a QEMU value but guest SIGSEGV
 (suspected errors), and 228 with insufficient execution-tier evidence.
 See [the A9 retest](A9-memory.md) for what is scheduled on the current baseline.
 These historical results are **not** known-value passes. The corpus words return to
-not-yet-tested.txt and synthetic words to deferred-encodings.txt. Once
+not-yet-tested.txt and synthetic words to deferred-encodings.txt. Today the 124 words with
+only a native value are in not-tested.tsv, and memory-pending.tsv also keeps the reserved ELF
+place of words that are not tested. Once
 memory-pending.tsv and memory-aux-pending.tsv exist in the actual Git
 baseline, the synthetic raw-word identifiers and auxiliary category/case
 identifiers may only shrink; changing a recorded reason is allowed, adding
