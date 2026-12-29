@@ -327,6 +327,52 @@ static void check_s2_elf_map(unsigned pages_before) {
     close_fd(fd);
 }
 
+/* Leave the same signal handler by a jump again and again, as siglongjmp does.
+ * It never returns, so nothing of it may be kept. The number of the current
+ * round goes into a file each time; every 500 rounds there is a record. */
+#define S2_JUMP_ROUNDS 3000
+extern int s2_jump_save(uint64_t *buffer) __attribute__((returns_twice));
+extern void s2_jump_to(const uint64_t *buffer) __attribute__((noreturn));
+static uint64_t s2_jump_buffer[21];  /* 168 bytes */
+static volatile unsigned s2_jump_round, s2_jumps_handled, s2_jumps_landed;
+static volatile uint64_t s2_jump_sum;
+static volatile long s2_jump_pid, s2_jump_file;
+
+static void s2_jump_handler(int sig) {
+    if (sig != SIGUSR1) finish(163);
+    ++s2_jumps_handled;
+    clear_mask();
+    s2_jump_to(s2_jump_buffer);
+}
+
+static __attribute__((noinline)) void s2_jump_once(void) {
+    if (s2_jump_save(s2_jump_buffer) == 0) {
+        if (d13_negative && s2_jump_round == S2_JUMP_ROUNDS) s2_jump_to(s2_jump_buffer);
+        if (SYS(tgkill, s2_jump_pid, s2_jump_pid, SIGUSR1, 0, 0, 0) != 0) finish(164);
+        for (;;) yield_guest();  /* The handler does not come back here. */
+    }
+    ++s2_jumps_landed;
+}
+
+static void check_s2_handler_jump_out(void) {
+    clear_mask();
+    s2_jump_pid = get_verified_self();
+    s2_jump_file = SYS(openat, AT_FDCWD, "s2-jump-round", O_WRONLY | O_CREAT | O_EXCL, 0600, 0, 0);
+    if (s2_jump_file < 0) finish(165);
+    install_b3_action(SIGUSR1, (uintptr_t)s2_jump_handler, 0, 0);
+    for (s2_jump_round = 1; s2_jump_round <= S2_JUMP_ROUNDS; ++s2_jump_round) {
+        uint64_t round = s2_jump_round;
+        if (SYS(pwrite64, s2_jump_file, &round, sizeof(round), 0, 0, 0) != (long)sizeof(round)) finish(166);
+        s2_jump_once();
+        s2_jump_sum += round;
+        if (round % 500 == 0) REC_T(tgkill, 820, 0, round / 500, s2_jumps_landed);
+    }
+    REC(tgkill, 821, s2_jumps_handled);
+    REC(tgkill, 822, s2_jump_sum);
+    REC(tgkill, 823, (current_mask() & B3_USR1) != 0);
+    close_fd(s2_jump_file);
+}
+
 static void s2_named_case(const char *arg) {
     if (b6_has_prefix(arg, "neg-")) { d13_negative = 1; arg += 4; }
     if (same_string(arg, "s2-openat2-flags")) check_s2_openat2_flags();
@@ -340,6 +386,7 @@ static void s2_named_case(const char *arg) {
     else if (same_string(arg, "s2-worker-exit-group")) check_s2_group_exit();
     else if (same_string(arg, "s2-elf-file-map")) check_s2_elf_map(0);
     else if (same_string(arg, "s2-elf-container-map")) check_s2_elf_map(4);
+    else if (same_string(arg, "s2-handler-jump-out")) check_s2_handler_jump_out();
     else return;
     finish(EXIT_STATUS);
 }

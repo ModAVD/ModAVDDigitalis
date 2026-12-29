@@ -23,6 +23,8 @@ MODES = ("interpret-only", "lite-translate-or-interpret", "two-gear")
 HERE = Path(__file__).resolve().parent
 # Native ARM runs these cases once more with a wrong input, see d13_negative.py.
 CONTROLLED = ("d13-", "s2-")
+# May end early at one exact record, like the smc- cases that declare a deadline.
+STAGED = ("s2-handler-jump-out",)
 LOCK_START = 0x100000005
 REQUEUE_GROUPS = ("futex-requeue", "futex-cmp-requeue")
 QUEUE_GROUPS = REQUEUE_GROUPS + ("futex-wake-op-queued",)
@@ -226,7 +228,7 @@ def expected_spec(spec_path, inventory_path):
                 len(set(covered_exit)) != len(covered_exit) or
                 not set(covered_exit) <= set(covered) <= catalog_items):
             raise ValueError(f"Invalid coverage declaration {name}")
-        if "timeout" in case and (name not in smc or type(case["timeout"]) is not int
+        if "timeout" in case and (name not in smc and name not in STAGED or type(case["timeout"]) is not int
                                   or not 5 <= case["timeout"] <= 60):
             raise ValueError(f"Invalid deadline {name}")
         groups[name] = dict(case, expected_exit=rc, rows=[], litmus_kernels=warmed.get(name, []),
@@ -328,7 +330,7 @@ def known_failures(records, groups):
         except (ValueError, TypeError) as error:
             raise ValueError(f"Invalid known expected value for {name}: {error}") from error
         if not re.fullmatch(r"(?:(?:exit:)?-?\d+|guest-signal:\d+@0x[0-9a-f]+/(?:timeout:\d+s|exit:-\d+)|"
-                            r"stalled:\d+s@\d+(?:\.\d+){3})", actual):
+                            r"(?:stalled:\d+s|crashed:\d+)@\d+(?:\.\d+){3})", actual):
             raise ValueError(f"Known failure must pin an exact numeric value, exit, or verified guest fault: {line}")
         known[name, mode] = (wanted, actual, reason)
     return known
@@ -1146,7 +1148,11 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
     env = dict(os.environ, **extra) if extra else None
     pinned = oracle["values"].get("pinned-cpu")
     original_affinity = os.sched_getaffinity(0) if pinned is not None else None
+    stack_bytes = oracle.get("s2-stack-bytes")
+    original_stack = resource.getrlimit(resource.RLIMIT_STACK) if stack_bytes is not None else None
     try:
+        if stack_bytes is not None:
+            resource.setrlimit(resource.RLIMIT_STACK, (stack_bytes, original_stack[1]))
         if pinned is not None:
             os.sched_setaffinity(0, {pinned})
             if os.sched_getaffinity(0) != {pinned}:
@@ -1156,6 +1162,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
     finally:
         if original_affinity is not None:
             os.sched_setaffinity(0, original_affinity)
+        if original_stack is not None:
+            resource.setrlimit(resource.RLIMIT_STACK, original_stack)
     oracle["values"].update({"pid": proc.pid, "monotonic-before-ns": before,
                              "monotonic-before-sec": before // 10**9,
                              "realtime-before-ns": profile_started})
@@ -1467,6 +1475,9 @@ def run_groups(args):
                         entry["secondary_cpu"] = {"status": "run", "pinned": pin,
                             "returncode": rc, "execution_error": error, "timeout_state": state}
                         print(f"{args.mode} allowed-cpu secondary pin={pin}, exit={rc}, error={error}")
+                if group.startswith("s2-"):
+                    entry["s2"] = d13_module("s2_fixture").receipt(work, group)
+                    if entry["s2"]: print(f"{args.mode} {group}: {json.dumps(entry['s2'])}", flush=True)
             except (OSError, ValueError, RuntimeError) as error:
                 entry["execution_error"] = str(error)
             finally:
@@ -1535,12 +1546,19 @@ def stage_timeout(path, entry, group):
     Such a case writes its records in one fixed order. Only the case's declared
     deadline, a process that was still alive, and complete records that are an
     exact beginning of that order identify the stop; anything else stays an
-    ordinary failure. The last completed record names the place.
+    ordinary failure. The last completed record names the place. The same goes for
+    a case in STAGED that a signal ended.
     """
-    limit = group.get("timeout")
-    if (type(limit) is not int or entry.get("returncode") is not None or
-            not entry.get("timeout_state") or
-            entry.get("execution_error") != f"timeout after {limit}s"):
+    limit, rc = group.get("timeout"), entry.get("returncode")
+    if type(limit) is not int:
+        return None
+    if (rc is None and entry.get("timeout_state") and
+            entry.get("execution_error") == f"timeout after {limit}s"):
+        ending = f"stalled:{limit}s"
+    elif (group["argument"] in STAGED and type(rc) is int and rc < 0 and
+            not entry.get("execution_error")):
+        ending = f"crashed:{-rc}"
+    else:
         return None
     try:
         data = path.read_bytes()
@@ -1552,7 +1570,7 @@ def stage_timeout(path, entry, group):
     scheduled = [key[1:] for key in group["rows"]]
     if done != scheduled[:len(done)]:
         return None
-    return {"observed": f"stalled:{limit}s@" + ".".join(map(str, done[-1])),
+    return {"observed": ending + "@" + ".".join(map(str, done[-1])),
             "completed": len(done), "scheduled": len(scheduled)}
 
 
@@ -1890,6 +1908,8 @@ def compare(args):
             group_reports[name]["litmus_kernels"] = g["litmus_kernels"]
         if g["smc"]:
             group_reports[name].update(smc=g["smc"], stage_timeout=a.get("stall"))
+        if name in STAGED:
+            group_reports[name].update(stage_timeout=a.get("stall"), native_s2=ne.get("s2"), actual_s2=ae.get("s2"))
     stale = {key for key in known if key[1] == args.mode} - matched
     if stale: errors.append(f"known failure changed, passed, or not observed: {sorted(stale)}")
     output = {"mode": args.mode, "category": args.category or "all",
@@ -2511,7 +2531,7 @@ def summarize(args):
                     fault = g.get("guest_fault") or {}
                     if fault.get("observed") != row.get("observed") or fault.get("syscall_nr") != key[1]:
                         status = "failed"
-                if status == "known wrong" and str(row.get("observed")).startswith("stalled:"):
+                if status == "known wrong" and str(row.get("observed")).startswith(("stalled:", "crashed:")):
                     if (g.get("stage_timeout") or {}).get("observed") != row.get("observed"):
                         status = "failed"
                 if mode == "two-gear" and records[key]["group"] in heavy_groups and not g.get("heavy"):

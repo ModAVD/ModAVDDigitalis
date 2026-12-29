@@ -48,6 +48,7 @@ signal/nested
 signal/ordinary-computation-under-delivery
 signal/realtime-queued-payload-order
 signal/register-restoration
+signal/repeated-nonlocal-exit-from-handler
 signal/segv-address-registers
 signal/synchronous
 smc/adjacent-data-repeated-execution

@@ -1041,3 +1041,8 @@ has to refuse that receipt.
 - `s2-elf-file-map`, `s2-elf-container-map`: the file page at the end of a
   writable segment, in an ELF and in an ELF inside another file. Linux maps the
   page as it is in the file. The zeros behind the segment come from the loader.
+- `s2-handler-jump-out`: one signal handler is left 3,000 times with a jump of
+  the probe's own. The number of the round is in a file and in the log of the
+  run. If the process stops or a signal ends it, each missing record is reported
+  as `stalled:60s@` or `crashed:<signal>@` and the last completed record, which
+  comes every 500 rounds. The stack limit is 16 MiB in every run.

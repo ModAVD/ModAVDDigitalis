@@ -1,5 +1,6 @@
 {
   "cases": {
+    "s2-handler-jump-out": {"argument":"s2-handler-jump-out","category":"signals","exit":{"code":37},"covers_exit":[],"covers":["signal/repeated-nonlocal-exit-from-handler"],"timeout":60},
     "s2-zero-filesz-elf": {"argument":"s2-zero-filesz-elf","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["loader/zero-filesz-pt-load"]},
     "s2-elf-file-map": {"argument":"s2-elf-file-map","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["syscall/mmap/file-backed-ELF-load-bss"]},
     "s2-elf-container-map": {"argument":"s2-elf-container-map","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["syscall/mmap/container-file-ELF-segment"]},
@@ -232,6 +233,15 @@
   "heavy_groups": ["lseek","fstat","fcntl","close"],
   "ordered_sb_additional_rounds": {"litmus-sb-dmb-warmed":16384,"litmus-sb-ldar-stlr-warmed":16384},
   "records": [
+    {"group":"s2-handler-jump-out","syscall":"tgkill","case":820,"thread":0,"round":1,"label":"s2-handler-jump-out/tgkill/820/t0/r1","description":"handlers left by a jump so far","expected":500,"covers":["signal/repeated-nonlocal-exit-from-handler"],"nr":131},
+    {"group":"s2-handler-jump-out","syscall":"tgkill","case":820,"thread":0,"round":2,"label":"s2-handler-jump-out/tgkill/820/t0/r2","description":"handlers left by a jump so far","expected":1000,"covers":["signal/repeated-nonlocal-exit-from-handler"],"nr":131},
+    {"group":"s2-handler-jump-out","syscall":"tgkill","case":820,"thread":0,"round":3,"label":"s2-handler-jump-out/tgkill/820/t0/r3","description":"handlers left by a jump so far","expected":1500,"covers":["signal/repeated-nonlocal-exit-from-handler"],"nr":131},
+    {"group":"s2-handler-jump-out","syscall":"tgkill","case":820,"thread":0,"round":4,"label":"s2-handler-jump-out/tgkill/820/t0/r4","description":"handlers left by a jump so far","expected":2000,"covers":["signal/repeated-nonlocal-exit-from-handler"],"nr":131},
+    {"group":"s2-handler-jump-out","syscall":"tgkill","case":820,"thread":0,"round":5,"label":"s2-handler-jump-out/tgkill/820/t0/r5","description":"handlers left by a jump so far","expected":2500,"covers":["signal/repeated-nonlocal-exit-from-handler"],"nr":131},
+    {"group":"s2-handler-jump-out","syscall":"tgkill","case":820,"thread":0,"round":6,"label":"s2-handler-jump-out/tgkill/820/t0/r6","description":"handlers left by a jump so far","expected":3000,"covers":["signal/repeated-nonlocal-exit-from-handler"],"nr":131},
+    {"group":"s2-handler-jump-out","syscall":"tgkill","case":821,"thread":0,"round":0,"label":"s2-handler-jump-out/tgkill/821/t0/r0","description":"handlers entered","expected":3000,"covers":["signal/repeated-nonlocal-exit-from-handler"],"nr":131},
+    {"group":"s2-handler-jump-out","syscall":"tgkill","case":822,"thread":0,"round":0,"label":"s2-handler-jump-out/tgkill/822/t0/r0","description":"sum of the rounds","expected":4501500,"covers":["signal/repeated-nonlocal-exit-from-handler"],"nr":131},
+    {"group":"s2-handler-jump-out","syscall":"tgkill","case":823,"thread":0,"round":0,"label":"s2-handler-jump-out/tgkill/823/t0/r0","description":"signal blocked at the end","expected":0,"covers":["signal/repeated-nonlocal-exit-from-handler"],"nr":131},
     {"group":"s2-zero-filesz-elf","syscall":"mmap","case":820,"thread":0,"round":0,"label":"s2-zero-filesz-elf/mmap/820/t0/r0","description":"zero data at the start and two bytes written","expected":255,"covers":["loader/zero-filesz-pt-load"],"nr":222},
     {"group":"s2-elf-file-map","syscall":"mmap","case":820,"thread":0,"round":0,"label":"s2-elf-file-map/mmap/820/t0/r0","description":"mapped at the wanted address","expected":1,"covers":["syscall/mmap/file-backed-ELF-load-bss"],"nr":222},
     {"group":"s2-elf-file-map","syscall":"mmap","case":821,"thread":0,"round":0,"label":"s2-elf-file-map/mmap/821/t0/r0","description":"last byte of the segment in the file","expected":90,"covers":["syscall/mmap/file-backed-ELF-load-bss"],"nr":222},

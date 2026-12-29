@@ -49,6 +49,7 @@ CONTROLS = {
     "s2-zero-filesz-elf": (222, 820, 0, 0, 182),
     "s2-elf-file-map": (222, 821, 0, 0, 0),
     "s2-elf-container-map": (222, 821, 0, 0, 0),
+    "s2-handler-jump-out": (131, 821, 0, 0, 2999),
 }
 
 

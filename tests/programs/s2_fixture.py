@@ -80,6 +80,11 @@ def prepare(work, group, oracle, probe, stat_oracle):
     if group == "s2-elf-container-map":
         # Not an ELF itself, like an archive with an uncompressed library.
         (work / "s2-elf").write_bytes(b"container".ljust(4 * page, b"\1") + shared_object(page))
+    if group == "s2-handler-jump-out":
+        oracle["host-pid-fixture"] = True
+        # The usual size on the hosted runners, so that a leak of the stack ends
+        # in the same place even if their default changes.
+        oracle["s2-stack-bytes"] = 16 << 20
     if group == "s2-main-exits-last-thread":
         # The optimizer thread of two-gear mode goes away after a second without
         # work. If it were there, it would be the last thread instead, depending
@@ -87,6 +92,16 @@ def prepare(work, group, oracle, probe, stat_oracle):
         oracle["s2-env"] = {"BERBERIS_OPTIMIZER_THREAD": "0"}
     if group == "s2-self-exe-stat":
         oracle["stat"]["probe"] = stat_oracle(probe)
+
+
+def receipt(work, group):
+    """What a case left in its directory, also when it did not finish."""
+    if group != "s2-handler-jump-out":
+        return None
+    try:
+        return {"started_jumps": struct.unpack("<Q", (work / "s2-jump-round").read_bytes())[0]}
+    except (OSError, struct.error) as error:
+        return {"error": str(error)}
 
 
 def main():
