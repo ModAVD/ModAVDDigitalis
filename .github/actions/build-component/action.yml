@@ -10,6 +10,9 @@ inputs:
   artifact-retention-days:
     description: Retention for the build's diagnostic artifacts (0 uses the repository default)
     default: '0'
+  read-clang-cache:
+    description: Read the fixed Clang cache from the approved manual host-runner workflow only
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -53,12 +56,21 @@ runs:
       with:
         path: ${{ env.DIGITALIS_WORK }}/aosp/prebuilts/clang/host/linux-x86
         key: digitalis-clang-v1-Linux-X64-android17-631dc9b3fae1a55bff2aa9f67bc546a09c3365fc-29182889399818f97baa65ea238c80e8117981eb
+    # The manual host runner can only restore the same public, pinned input.
+    # Cache writes remain exclusive to the existing Checks path below.
+    - name: Restore fixed Clang input for the manual host runner
+      id: host-clang-cache
+      if: inputs.read-clang-cache == 'true' && github.workflow == 'Host runner validation' && github.event_name == 'workflow_dispatch' && runner.os == 'Linux' && runner.arch == 'X64' && steps.pins.outputs.android == 'android17' && steps.pins.outputs.packaging == '631dc9b3fae1a55bff2aa9f67bc546a09c3365fc' && steps.pins.outputs.packaging_url == 'https://github.com/DigitalisX64/digitalis_prebuilts'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ env.DIGITALIS_WORK }}/aosp/prebuilts/clang/host/linux-x86
+        key: digitalis-clang-v1-Linux-X64-android17-631dc9b3fae1a55bff2aa9f67bc546a09c3365fc-29182889399818f97baa65ea238c80e8117981eb
     - name: Fetch the AOSP libraries and sources
       shell: bash
       env:
         ANDROID_BRANCH: ${{ steps.pins.outputs.android }}
         TRANSLATOR: ${{ steps.pins.outputs.translator }}
-        CLANG_CACHE_HIT: ${{ steps.clang-cache.outputs.cache-hit }}
+        CLANG_CACHE_HIT: ${{ steps.clang-cache.outputs.cache-hit == 'true' || steps.host-clang-cache.outputs.cache-hit == 'true' }}
       run: |
         set -euo pipefail
         tools="$RUNNER_TEMP/packaging/scripts"
