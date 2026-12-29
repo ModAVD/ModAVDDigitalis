@@ -153,6 +153,14 @@ void InitTranslatorArch() {
   UpdateTranslationMode();
 }
 
+// Exported for testing only. A test that expects a check to fail needs this: code of an earlier test
+// at a multiple of 64 KiB from it may have left a record in the slot, and then there is no check.
+void ClearFailedTagChecksForTesting() {
+  for (auto& regs : g_failed_tag_checks) {
+    regs.store(0, std::memory_order_relaxed);
+  }
+}
+
 // Exported for testing only.
 std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAndInstallRegion(
     GuestAddr pc,

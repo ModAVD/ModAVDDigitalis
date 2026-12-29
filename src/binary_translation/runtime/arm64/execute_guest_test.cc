@@ -55,6 +55,9 @@
 
 namespace berberis {
 
+// Defined in translator_x86_64.cc, which has no header for it.
+void ClearFailedTagChecksForTesting();
+
 namespace {
 
 TEST(Arm64ExecuteGuest, Basic) {
@@ -1087,6 +1090,7 @@ TEST(Arm64ExecuteGuest, OptimizedCodeMeetsAddressTags) {
   static uint64_t pointer;
 
   InitBerberis();
+  ClearFailedTagChecksForTesting();
   GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
   auto* cache = TranslationCache::GetInstance();
   const GuestAddr callee = ToGuestAddr(code);
@@ -1128,27 +1132,23 @@ TEST(Arm64ExecuteGuest, OptimizedCodeMeetsAddressTags) {
 // region runs in the lite tier until it is hot again, and then has no check. An index of 32 bits is
 // never checked.
 TEST(Arm64ExecuteGuest, OptimizedCodeMeetsNegativeIndex) {
-  // The record of failed checks is never cleared, and an instruction shares its slot there with all
-  // others at a multiple of 64 KiB from it. Tests that run random code at random addresses may have
-  // used the slot of a copy: its index is not checked from the start then. The copies are less than
-  // 64 KiB in total, so that each has a slot of its own.
-  constexpr size_t kCopies = 8, kCopyInsns = 1028;
   constexpr uint64_t kHotLoops = 2 * config::kGearSwitchThreshold;
   constexpr auto kLite = GuestCodeEntry::Kind::kLiteTranslated;
   constexpr auto kHeavy = GuestCodeEntry::Kind::kHeavyOptimized;
-  alignas(16) static uint32_t code[kCopies + 1][kCopyInsns];
-  static_assert(sizeof(code) < 64 * 1024);
   static const uint64_t data[] = {0x0123456789abcdef, 0x1122334455667788, 0xfedcba9876543210};
   // The exit is in front: the optimizer goes on at the target of a forward branch, which is not
   // meant to be part of the region.
-  for (auto& copy : code) {
-    copy[0] = 0xd503201f;  // nop  (stop_pc)
-    copy[1] = 0xf8656822;  // ldr x2, [x1, x5]
-    copy[2] = 0x17fffffe;  // b .-8  (exit the region to stop_pc)
-  }
-  code[kCopies][1] = 0xf865c822;  // ldr x2, [x1, w5, sxtw]
+  alignas(16) static const uint32_t code[] = {
+      0xd503201f,  // nop  (stop_pc of the first load)
+      0xf8656822,  // ldr x2, [x1, x5]
+      0x17fffffe,  // b .-8  (exit the region to stop_pc)
+      0xd503201f,  // nop  (stop_pc of the second load)
+      0xf865c822,  // ldr x2, [x1, w5, sxtw]
+      0x17fffffe,  // b .-8  (exit the region to stop_pc)
+  };
 
   InitBerberis();
+  ClearFailedTagChecksForTesting();
   GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
   auto* cache = TranslationCache::GetInstance();
   ThreadState* state = GetCurrentGuestThread()->state();
@@ -1181,20 +1181,12 @@ TEST(Arm64ExecuteGuest, OptimizedCodeMeetsNegativeIndex) {
     return cache->GetHostCodePtr(ToGuestAddr(insns))->load();
   };
 
-  const uint32_t* checked = nullptr;
-  HostCodeAddr checks_index = kNullHostCodeAddr;
-  for (size_t i = 0; i < kCopies && !checked; i++) {
-    const uint32_t* insns = &code[i][1];
-    load(insns, 8, kHotLoops);
-    ASSERT_EQ(get_kind(insns), kHeavy);
-    checks_index = get_host_code(insns);
-    load(insns, -8, 1);
-    if (get_kind(insns) != kHeavy || get_host_code(insns) != checks_index) {
-      checked = insns;
-    }
-  }
-  ASSERT_NE(checked, nullptr) << "a negative index did not leave the optimized code of any copy";
-  EXPECT_EQ(get_kind(checked), kLite);
+  const uint32_t* checked = &code[1];
+  load(checked, 8, kHotLoops);
+  ASSERT_EQ(get_kind(checked), kHeavy);
+  const HostCodeAddr checks_index = get_host_code(checked);
+  load(checked, -8, 1);
+  ASSERT_EQ(get_kind(checked), kLite) << "a negative index did not leave the optimized code";
   load(checked, -8, kHotLoops);
   ASSERT_EQ(get_kind(checked), kHeavy);
   const HostCodeAddr checks_none = get_host_code(checked);
@@ -1205,7 +1197,7 @@ TEST(Arm64ExecuteGuest, OptimizedCodeMeetsNegativeIndex) {
     EXPECT_EQ(get_host_code(checked), checks_none) << i;
   }
 
-  const uint32_t* extended = &code[kCopies][1];
+  const uint32_t* extended = &code[4];
   load(extended, 8, kHotLoops);
   ASSERT_EQ(get_kind(extended), kHeavy);
   const HostCodeAddr extended_code = get_host_code(extended);
@@ -1238,6 +1230,7 @@ TEST(Arm64ExecuteGuest, OptimizedCodeMeetsTaggedObject) {
   static uint64_t pointer;
 
   InitBerberis();
+  ClearFailedTagChecksForTesting();
   GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
   auto* cache = TranslationCache::GetInstance();
   const GuestAddr callee = ToGuestAddr(code);
