@@ -107,14 +107,6 @@ def entries(subset,category):
 signal_receipt=True
 
 
-def pending_mode(entry,mode):
-    if mode!="two-gear":return None
-    for name in branchflows.PENDING_HEAVY_FLOWS:
-        word=f"{branchflows.WORDS[name]:08x}"
-        if entry["key"]==f"{word}-topology-{name}" and entry["word"]==word:
-            return "heavy execution receipt missing in run 52250794665 attempt 2"
-    return None
-
 def tail_inputs(seed,weekly):
     return 32 if weekly else 2 if seed!=54017 else 0
 
@@ -234,9 +226,16 @@ class Fixture:
                     f"str x0,[x30,#{layout['X0']}]",f"mov x0,#{marker}",
                     f"str x0,[x30,#{layout['padding']}]",f"ldr x0,[x30,#{layout['X0']}]",
                     "mrs x30,tpidr_el0","b capture"]
-        for ix,(_,w,chain) in enumerate(self.items):
-            if isinstance(chain,dict) and "flow" in chain:
-                out += [".balign 16",*branchflows.body(chain["flow"],ix)]
+        # The entry of a flow must be a backward jump, as it is for every other
+        # word. The heavy tier takes code up to 800 bytes behind a forward jump
+        # into the region of the jump. The entry gets hot first, so a flow close
+        # behind it was run as a part of the entry from then on, its own counter
+        # stopped short of the threshold and it never got a heavy region.
+        flows=[line for ix,(_,_,chain) in enumerate(self.items) if isinstance(chain,dict) and "flow" in chain
+               for line in (".balign 16",*branchflows.body(chain["flow"],ix))]
+        if flows:
+            # For the same reason keep the landing code away from the last flow.
+            out += ['.section .flow,"ax",@progbits',*flows,".balign 4096",".space 4096"]
         for side in ("lo","hi"):
             out += [f'.section .br{side},"ax",@progbits']
             for marker in range(3):
@@ -253,7 +252,7 @@ class Fixture:
         # the outermost landing and to the shared capture routine in .text.
         groups=[(".brlo",CENTER-0x05000000),(".brhi",CENTER+0x05000000)]
         groups += [(f".br{p:x}",min(r)) for p,r in sorted(self.pages.items())]
-        segs=[("text",0x55000000,".text : { *(.text) *(.rodata) } :text",5),
+        segs=[("text",0x55000000,".text : { *(.flow) *(.text) *(.rodata) } :text",5),
               ("data",0x55100000,".data : { *(.data) } :data\n.bss (NOLOAD) : { *(.bss) } :data",6)]
         segs += [(f"br{i}",at,f"{name} : {{ *({name}) }} :br{i}",5)
                  for i,(name,at) in enumerate(groups)]
