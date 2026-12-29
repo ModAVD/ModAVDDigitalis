@@ -44,7 +44,9 @@ JNIVALS = {
     "stack-args": "89797|1|44880;-3945|1|-1991",
     "register-natives": "1122334455667788",
     "attach": "-2,0,0,4667,0,-2|1|4660",
-    "exception": "java.lang.RuntimeException:probe-from-native|1|java-threw"
+    "exception": "java.lang.RuntimeException:probe-from-native|1|java-threw",
+    # As libsigchain does it on a device: the handler ran for both faults and is still there.
+    "one-shot-fault": "2,1;2,1;"
 }
 
 def component_hashes(component):
@@ -406,8 +408,7 @@ def main():
                     for case, value in actual["cases"].items():
                         row = results[f"program:exec-argv0-{case}"]
                         row.update(actual=value["actual"],
-                                   status="known wrong" if value["known_wrong"] else "error",
-                                   known_observed=value["known_observed"],
+                                   status="observed" if value["passed"] else "error",
                                    diagnostic=value["errors"])
                         save()
                 except (ValueError, KeyError, OSError, sp.SubprocessError) as error:
@@ -501,10 +502,7 @@ def main():
         d12 = []
     if d12:
         raise SystemExit("D12 cases are not as expected:\n" + "\n".join(d12))
-    if args.program_reference:
-        if any(not argv0_fixture.android_known_measurement(key, row) for key, row in results.items()):
-            raise SystemExit("Android ordinary display-name result changed; all available cases were recorded")
-    elif any(row["status"] != "observed" or row["actual"] != row["expected"] for row in results.values()):
+    if any(row["status"] != "observed" or row["actual"] != row["expected"] for row in results.values()):
         raise SystemExit("One or more Android app receipts failed; all available cases were recorded")
 
 

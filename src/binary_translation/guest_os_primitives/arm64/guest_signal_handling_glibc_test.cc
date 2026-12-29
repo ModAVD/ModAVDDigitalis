@@ -20,6 +20,7 @@
 
 #include <pthread.h>
 #include <signal.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -250,6 +251,60 @@ TEST(GuestSignalHandlingGlibcTest, SigactionRoundTripPreservesFlagsOnGlibc) {
   EXPECT_EQ(err, 0);
   EXPECT_EQ(prev.guest_sa_sigaction, new_sa.guest_sa_sigaction);
   EXPECT_EQ(prev.sa_flags, static_cast<unsigned long>(SA_SIGINFO | SA_RESTART));
+}
+
+TEST(GuestSignalHandlingGlibcTest, OneShotHandlerIsResetWhenItRuns) {
+  pthread_t worker;
+  auto body = [](void*) -> void* {
+    InitBerberis();
+    GetCurrentGuestThread();
+    ScopedGuestSignalAction restore(SIGUSR1);
+
+    uint64_t sum = 0;
+    alignas(8) uint32_t handler[8] = {
+        0x580000c9,  // ldr x9, &handler[6]
+        0xf940012a,  // ldr x10, [x9]
+        0x9100114b,  // add x11, x10, #4
+        0xf900012b,  // str x11, [x9]
+        0xd65f03c0,  // ret
+    };
+    const GuestAddr sum_addr = ToGuestAddr(&sum);
+    memcpy(&handler[6], &sum_addr, sizeof(sum_addr));
+    ScopedExecutableCode exec_handler(handler, sizeof(handler));
+
+    // As in the kernel only the handler is reset, for each kind of handler.
+    for (unsigned long flags : {0ul, static_cast<unsigned long>(SA_SIGINFO | SA_RESTART)}) {
+      flags |= SA_RESETHAND;
+      sum = 0;
+      Guest_sigaction action{};
+      action.guest_sa_sigaction = ToGuestAddr(&handler[0]);
+      action.sa_flags = flags;
+      action.sa_mask.__bits[0] = 1ul << (SIGUSR2 - 1);
+      int error = 0;
+      EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &action, nullptr, &error));
+
+      Guest_sigaction queried{};
+      EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, nullptr, &queried, &error));
+      EXPECT_EQ(queried.guest_sa_sigaction, action.guest_sa_sigaction);
+      EXPECT_EQ(queried.sa_flags, flags);
+      // The host handler may only queue the signal, so the kernel must not reset it.
+      struct sigaction host{};
+      EXPECT_EQ(sigaction(SIGUSR1, nullptr, &host), 0);
+      EXPECT_EQ(static_cast<unsigned int>(host.sa_flags) & SA_RESETHAND, 0u);
+
+      EXPECT_EQ(syscall(SYS_tgkill, getpid(), GettidSyscall(), SIGUSR1), 0);
+      EXPECT_EQ(sum, 4u);
+      EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, nullptr, &queried, &error));
+      EXPECT_EQ(queried.guest_sa_sigaction, Guest_SIG_DFL);
+      EXPECT_EQ(queried.sa_flags, flags);
+      EXPECT_EQ(queried.sa_mask.__bits[0], action.sa_mask.__bits[0]);
+      EXPECT_EQ(sigaction(SIGUSR1, nullptr, &host), 0);
+      EXPECT_EQ(host.sa_handler, SIG_DFL);
+    }
+    return nullptr;
+  };
+  ASSERT_EQ(0, pthread_create(&worker, nullptr, body, nullptr));
+  ASSERT_EQ(0, pthread_join(worker, nullptr));
 }
 
 }  // namespace

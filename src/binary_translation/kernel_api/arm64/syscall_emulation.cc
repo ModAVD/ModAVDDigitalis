@@ -23,6 +23,7 @@
 #include <sys/sysinfo.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <time.h>
 
@@ -32,6 +33,7 @@
 #include <optional>
 
 #include "berberis/base/config_globals.h"
+#include "berberis/base/gettid.h"
 #include "berberis/base/macros.h"
 #include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
@@ -83,7 +85,7 @@ int FstatatForGuest(int dirfd, const char* path, struct stat* buf, int flags) {
     }
     // For other failures, retry with exactly the original guest flags.
   } else if ((flags & AT_SYMLINK_NOFOLLOW) == 0) {
-    real_path = TryReadLinkToMainExecutableRealPath(path);
+    real_path = TryReadLinkToMainExecutableRealPath(dirfd, path);
   }
   return syscall(__NR_newfstatat, dirfd, real_path ? real_path : path, buf, flags);
 }
@@ -178,6 +180,38 @@ long RunGuestSyscall___NR_newfstatat(long arg_1, long arg_2, long arg_3, long ar
     return ConvertHostStatToGuestArch(host_stat, std::bit_cast<GuestAddr>(arg_3));
   }
   return result;
+}
+
+long RunGuestSyscall___NR_openat2(long arg_1, long arg_2, long arg_3, long arg_4) {
+  constexpr long kNrOpenat2 = 437;       // The same on x86_64.
+  constexpr size_t kMinHowSize = 24;     // OPEN_HOW_SIZE_VER0
+  constexpr size_t kMaxHowSize = 4096;   // The kernel refuses more than a page.
+  const size_t size = static_cast<size_t>(arg_4);
+  if (size < kMinHowSize) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (size > kMaxHowSize) {
+    errno = E2BIG;
+    return -1;
+  }
+  // Change the flags in a copy. The kernel checks everything else, including
+  // the bytes behind the part of the structure that it knows.
+  alignas(uint64_t) uint8_t how[kMaxHowSize];
+  const iovec local{how, size};
+  const iovec remote{std::bit_cast<void*>(arg_3), size};
+  const ssize_t copied = process_vm_readv(GettidSyscall(), &local, 1, &remote, 1, 0);
+  if (copied != static_cast<ssize_t>(size)) {
+    if (copied >= 0) errno = EFAULT;
+    return -1;
+  }
+  uint64_t flags;  // The first field.
+  memcpy(&flags, how, sizeof(flags));
+  // The upper half has no flags, and the kernel refuses any bit in it.
+  flags = (flags & ~uint64_t{0xffff'ffff}) |
+          static_cast<uint32_t>(ToHostOpenFlags(static_cast<int>(flags)));
+  memcpy(how, &flags, sizeof(flags));
+  return syscall(kNrOpenat2, arg_1, arg_2, how, arg_4);
 }
 
 // RunGuestSyscallImpl.

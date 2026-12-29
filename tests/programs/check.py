@@ -2571,9 +2571,8 @@ def summarize(args):
         statuses[item] = [nstate, *modes]
 
     # Reuse the separate ordinary display-name raw receipts instead of
-    # claiming a successful replacement or silently leaving measured named
-    # cases pending. The not-reached self-image field and alternate-name
-    # execution remain pending. Only this aggregate imports the helper;
+    # silently leaving measured named cases pending. The self-image and
+    # alternate-name items remain pending. Only this aggregate imports the helper;
     # the isolated main known-negative checker copy is unchanged.
     from importlib.util import module_from_spec, spec_from_file_location
     spec = spec_from_file_location("programs_ordinary_names", HERE / "argv0_fixture.py")
@@ -2587,8 +2586,9 @@ def summarize(args):
             failures.append(f"Unexpected overlapping ordinary display-name coverage: {item}")
             continue
         statuses[item] = observed
-        if observed == ["value checked", *(["known wrong"] * len(MODES))]:
+        if observed == ["value checked"] * (1 + len(MODES)):
             measured.add(item)
+            correct.add(item)
 
     if args.previous_features:
         removed = read_names(args.previous_features) - feature_names

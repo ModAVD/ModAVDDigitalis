@@ -243,13 +243,12 @@ int OpenatProcSelfMapsForGuest(int dirfd, int flags, mode_t mode) {
   return mem_fd;
 }
 
-bool IsProcSelfMaps(const struct stat& cur_stat, int flags) {
+bool IsProcSelfMaps(const struct stat& cur_stat) {
   struct stat proc_stat;
-  // This check works for /proc/self/maps itself as well as symlinks (unless AT_SYMLINK_NOFOLLOW is
-  // requested). The caller has already resolved the target for this lookup.
-  return stat(PROC_SELF_MAPS, &proc_stat) == 0 &&
-         !(S_ISLNK(cur_stat.st_mode) && (flags & AT_SYMLINK_NOFOLLOW)) &&
-         cur_stat.st_ino == proc_stat.st_ino && cur_stat.st_dev == proc_stat.st_dev;
+  // This check works for /proc/self/maps itself as well as symlinks. The caller has already
+  // resolved the target for this lookup.
+  return stat(PROC_SELF_MAPS, &proc_stat) == 0 && cur_stat.st_ino == proc_stat.st_ino &&
+         cur_stat.st_dev == proc_stat.st_dev;
 }
 
 // In zygote this is not needed because native bridge is mounting
@@ -259,15 +258,11 @@ bool IsProcSelfMaps(const struct stat& cur_stat, int flags) {
 // Note that current selinux policies prevent us from mounting /proc/cpuinfo
 // (replicating what zygote process does) for executables hence we need to
 // emulate it here.
-const char* TryTranslateProcCpuinfoPath(const char* path, int flags, const struct stat& cur_stat) {
+const char* TryTranslateProcCpuinfoPath(const char* path, const struct stat& cur_stat) {
 #if defined(__ANDROID__)
   struct stat cpuinfo_stat;
 
   if (stat("/proc/cpuinfo", &cpuinfo_stat) == -1) {
-    return nullptr;
-  }
-
-  if (S_ISLNK(cur_stat.st_mode) && (flags & AT_SYMLINK_NOFOLLOW)) {
     return nullptr;
   }
 
@@ -276,7 +271,7 @@ const char* TryTranslateProcCpuinfoPath(const char* path, int flags, const struc
     return kGuestCpuinfoPath;
   }
 #else
-  UNUSED(path, flags, cur_stat);
+  UNUSED(path, cur_stat);
 #endif
   return nullptr;
 }
@@ -344,7 +339,7 @@ inline constexpr char kSystemArm64LibcxxPath[] = "/system/lib64/arm64/libc++.so"
 // the broken script, crashing QQInput's TinkerSimpleApplication at startup. When
 // the guest opens such a script, redirect to the real system libc++.so, which
 // provides the same C++ runtime symbols.
-const char* TryRedirectNdkLibcxxLinkerScript(const char* path) {
+const char* TryRedirectNdkLibcxxLinkerScript(int dirfd, const char* path) {
   if (path == nullptr) {
     return nullptr;
   }
@@ -357,7 +352,7 @@ const char* TryRedirectNdkLibcxxLinkerScript(const char* path) {
   if (strcmp(path, kSystemArm64LibcxxPath) == 0) {
     return nullptr;  // already the real system copy
   }
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  int fd = openat(dirfd, path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     return nullptr;
   }
@@ -409,7 +404,7 @@ int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
   // link's own identity for /proc/self/exe and always perform the real open.
   struct stat link_stat;
   struct stat target_stat;
-  const bool found = lstat(path, &link_stat) == 0;
+  const bool found = fstatat(dirfd, path, &link_stat, AT_SYMLINK_NOFOLLOW) == 0;
   // Let the kernel reject an unreadable or unterminated name before any
   // of the linker redirects below inspect it as a C string. Use the real
   // openat arguments so flag and descriptor errors retain their priority.
@@ -417,27 +412,42 @@ int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
     return openat(dirfd, path, host_flags, mode);
   }
   const bool link = found && S_ISLNK(link_stat.st_mode);
-  const struct stat* target = found ? &link_stat : nullptr;
-  if (link) {
-    target = stat(path, &target_stat) == 0 ? &target_stat : nullptr;
+  // The kernel does not follow this link: it returns ELOOP or EEXIST, or opens the link itself
+  // with O_PATH. Nothing behind the link matters then, and looking there would change the access
+  // time of the link. Like the kernel, take O_CREAT | O_EXCL for O_NOFOLLOW.
+  constexpr int kExclusive = O_CREAT | O_EXCL;
+  if (link && ((host_flags & O_NOFOLLOW) != 0 || (host_flags & kExclusive) == kExclusive)) {
+    return openat(dirfd, path, host_flags, mode);
   }
-  if (target && IsProcSelfMaps(*target, host_flags)) {
+  // O_PATH opens a place in the file system and no contents, so there are none to emulate.
+  const struct stat* target = nullptr;
+  if (found && (host_flags & O_PATH) == 0) {
+    if (!link) {
+      target = &link_stat;
+    } else if (fstatat(dirfd, path, &target_stat, 0) == 0) {
+      target = &target_stat;
+    }
+  }
+  if (target && IsProcSelfMaps(*target)) {
     return OpenatProcSelfMapsForGuest(dirfd, host_flags, mode);
   }
 
   const char* real_path = nullptr;
-  if (link && (host_flags & AT_SYMLINK_NOFOLLOW) == 0) {
+  if (link) {
     real_path = TryMatchMainExecutableLink(link_stat.st_dev, link_stat.st_ino);
   }
 
   if (target && real_path == nullptr) {
-    real_path = TryTranslateProcCpuinfoPath(path, host_flags, *target);
+    real_path = TryTranslateProcCpuinfoPath(path, *target);
   }
 
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  if (real_path == nullptr) {
-    real_path = TryRedirectNdkLibcxxLinkerScript(path);
+  // Only for reading: a program may also write its own copy, for example when it unpacks one.
+  const bool read_only =
+      (host_flags & O_ACCMODE) == O_RDONLY && (host_flags & (O_CREAT | O_TRUNC)) == 0;
+  if (real_path == nullptr && read_only) {
+    real_path = TryRedirectNdkLibcxxLinkerScript(dirfd, path);
   }
   if (real_path == nullptr) {
     real_path = TryRedirectGuestLinker64(path);
