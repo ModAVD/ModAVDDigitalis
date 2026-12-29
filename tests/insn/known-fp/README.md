@@ -1,5 +1,23 @@
 # Known scalar FP discrepancies
 
+### ARM64 conversion fixes ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+The fixed inputs for every removed row matched the native ARM and QEMU
+answers from [run 52443114484](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484).
+The baseline is `8e8d19d`. All three execution modes used seed 54017.
+
+| Conversion | Instruction/mode rows removed | Wrong observations resolved |
+|---|---:|---:|
+| FCVT, FCVTN and FCVTN2 to half precision | 519 | 80,262 |
+| SCVTF and UCVTF to half precision | 57 | 5,079 |
+| BFCVT, BFCVTN and BFCVTN2 to BF16 | 609 | 133,135 |
+| FCVTAS and FCVTAU to general registers | 327 | 29,090 |
+| Total | 1,512 | 247,566 |
+
+Each retained row has the same input fingerprint, execution tier, failing
+cases and register differences as before. FCVTAS and FCVTAU with a SIMD
+destination remain outside this update.
+
 ### ARM64 SIMD fixes ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
 
 The three execution modes were checked locally against the fixed native ARM
