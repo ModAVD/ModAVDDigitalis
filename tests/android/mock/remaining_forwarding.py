@@ -16,8 +16,10 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
 from coverage import TABLE, array, cpp_text, extra_tables
 from custom_forwarding import one, insert, api_function
+from forwarding import LIBS
 
 WORDS = 65
 # Per callback: argument carrying the owned record, and actual outer user-data
@@ -301,6 +303,13 @@ def media_source(api_root, overrides):
         decl = api_function(abi, name)
         if len(decl["params"]) != arity:
             raise ValueError(f"Unexpected media outer arity: {name}")
+        verify_type(abi, decl["params"][0], "void*")
+        if arity == 3:
+            if decl["params"][1] != "struct AMediaCodecOnAsyncNotifyCallback":
+                raise ValueError("Unexpected by-value media callback structure")
+            verify_type(abi, decl["params"][2], "void*")
+        else:
+            verify_type(abi, decl["params"][1], "void*")
         verify_type(abi, decl["return_type"], "uint32_t")
     table = array(cpp_text(api_root / "libmediandk" / TABLE), "KnownTrampoline", "kKnownTrampolines")
     source = (proxy / "media_trampolines.cc").read_text()
@@ -340,6 +349,8 @@ def camera_source(api_root, overrides):
         decl = api_function(abi, name)
         if len(decl["params"]) != 2:
             raise ValueError(f"Unexpected camera outer declaration: {name}")
+        for param in decl["params"]:
+            verify_type(abi, param, "void*")
         verify_type(abi, decl["return_type"], "uint32_t")
         expression = one(rf'\{{\s*"{name}"\s*,\s*(GetTrampolineFunc<auto\(void\*, void\*\) -> '
                          rf'uint32_t>\(\))\s*,\s*reinterpret_cast<void\*>\({thunk}\)\s*\}}',
@@ -378,7 +389,6 @@ def aggregate_source(api_root, overrides):
 def variadic_inventory(api_root):
     # Source inventory only: never invent callable variadic primary tests from
     # guest-only exported symbols. Retain all actual pending keys.
-    from forwarding import LIBS
     result = {}
     for lib in LIBS:
         abi = json.loads((api_root / lib / "proxy/api_arm64.json").read_text())

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent CI sanity checks for FP role addressing, sticky state and real result capture."""
+import argparse
 from pathlib import Path
 import struct
 import subprocess
@@ -7,6 +8,8 @@ import sys
 import tempfile
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import check, fp, fp_observer, oracle
+
+argparse.ArgumentParser(description=__doc__).parse_args()
 
 def val(blob, name, size=None, lane=0):
     off, width = oracle.LAYOUT.offset[name]

@@ -16,6 +16,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
 from coverage import TABLE, array, cpp_text, extra_tables
 from custom_forwarding import one, insert
 
@@ -77,16 +78,25 @@ def verify_sources(api, bt):
     egl_table = (api / "libEGL/proxy/opengl_trampolines-inl.h").read_text()
     extra = bt / "android_api/digitalis_extra_proxy/digitalis_extra_libegl_trampolines.cc"
     angle_table = array(cpp_text(extra), "AngleProc", "kAngleProcs")
+    core_signatures = {
+        "glGetError": "uint32_t(void)",
+        "glBindTexture": "void(uint32_t, uint32_t)",
+        "glClearColor": "void(float, float, float, float)",
+        "glGetIntegerv": "void(uint32_t, void*)",
+    }
     for key in EGL:
         if not key.startswith("proc:"):
             continue
         name = key.split(":")[-1]
         if name == "glRequestExtensionANGLE":
-            one(rf'\{{\s*"{name}"\s*,\s*WrapAs<', angle_table, name + " actual ANGLE registration")
+            one(rf'\{{\s*"{name}"\s*,\s*WrapAs<void \(\*\)\(const char\*\)>',
+                angle_table, name + " actual ANGLE registration")
             if f'"{name}"' in egl_table:
                 raise ValueError("ANGLE case no longer demonstrates the actual extra registration")
         else:
-            one(rf'\{{\s*"{name}"\s*,\s*GetTrampolineFunc<', egl_table, name + " ordinary EGL registration")
+            signature = re.escape(core_signatures[name])
+            one(rf'\{{\s*"{name}"\s*,\s*GetTrampolineFunc<{signature}>\(\)',
+                egl_table, name + " ordinary EGL registration")
     one(r'\{\s*"eglGetProcAddress"\s*,\s*DoDigitalisEglGetProcAddress\s*,\s*nullptr\s*\}',
         array(cpp_text(extra), "KnownTrampoline", "kDigitalisLibEGLOverrides"), "ordinary EGL chain")
     return extra.read_text()
@@ -134,6 +144,10 @@ def prepare(top, out):
     extra = insert(extra, registration, "// The host fixture calls the actual row locally.")
     egl = source_prefix((api / "libEGL/proxy/egl_trampolines.cc").read_text(),
                         "}  // namespace\n}  // namespace berberis")
+    # The guest-to-host EGL helper is retained for fidelity but its only caller
+    # follows the omitted export-table block; avoid -Wunused-function in this TU.
+    egl = insert(egl, "HostCode WrapEglGuestFunction(",
+                 "[[maybe_unused]] HostCode WrapEglGuestFunction(")
     vulkan = source_prefix((api / "libvulkan/proxy/vulkan_trampolines.cc").read_text(),
                            "}  // namespace berberis")
     egl_fixture = insert((HERE / "dynamic_egl_test.cc").read_text(), "// @UPSTREAM_EGL@", egl)

@@ -332,10 +332,18 @@ CHECK_MEMBER(VkCopyDescriptorSet, srcSet); CHECK_MEMBER(VkCopyDescriptorSet, src
 CHECK_MEMBER(VkCopyDescriptorSet, srcArrayElement); CHECK_MEMBER(VkCopyDescriptorSet, dstSet);
 CHECK_MEMBER(VkCopyDescriptorSet, dstBinding); CHECK_MEMBER(VkCopyDescriptorSet, dstArrayElement);
 CHECK_MEMBER(VkCopyDescriptorSet, descriptorCount);
-CHECK_MEMBER(VkDescriptorImageInfo, sampler); CHECK_MEMBER(VkDescriptorImageInfo, imageView);
-CHECK_MEMBER(VkDescriptorImageInfo, imageLayout);
-CHECK_MEMBER(VkDescriptorBufferInfo, buffer); CHECK_MEMBER(VkDescriptorBufferInfo, offset);
-CHECK_MEMBER(VkDescriptorBufferInfo, range);
+// The two non-extensible payload structs use the generic GuestType<T>,
+// whose private value_ stores the entire compatible host struct. The public
+// layout oracle is therefore the underlying T plus wrapper size/alignment,
+// not nonexistent members on GuestType<T>.
+#define CHECK_COMPAT_MEMBER(T, f) \
+  static_assert(std::is_same_v<typename GuestType<T>::Type, T>); \
+  static_assert(offsetof(::T, f) == offsetof(T, f))
+CHECK_COMPAT_MEMBER(VkDescriptorImageInfo, sampler); CHECK_COMPAT_MEMBER(VkDescriptorImageInfo, imageView);
+CHECK_COMPAT_MEMBER(VkDescriptorImageInfo, imageLayout);
+CHECK_COMPAT_MEMBER(VkDescriptorBufferInfo, buffer); CHECK_COMPAT_MEMBER(VkDescriptorBufferInfo, offset);
+CHECK_COMPAT_MEMBER(VkDescriptorBufferInfo, range);
+#undef CHECK_COMPAT_MEMBER
 #undef CHECK_IMAGE
 #undef CHECK_BUFFER
 #undef CHECK_BARRIER2

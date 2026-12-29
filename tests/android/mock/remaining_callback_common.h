@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <sstream>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <vector>
@@ -150,7 +151,7 @@ void FireOrdinaryCallback(R (*cb)(A...), unsigned slot, const void* context) {
   if constexpr (std::is_void_v<R>) std::apply(cb, args);
   else cb_returns[slot] = CallbackWord(std::apply(cb, args));
 }
-void AppendActualCallback(CallbackWords& values, unsigned slot) {
+[[maybe_unused]] void AppendActualCallback(CallbackWords& values, unsigned slot) {
   if (!cb_records[slot]) {
     ADD_FAILURE() << "Missing ordinary callback record";
     return;

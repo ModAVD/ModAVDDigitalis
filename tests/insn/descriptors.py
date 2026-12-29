@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single source of instruction categories; adding a descriptor needs no CI edit."""
+import argparse
 import importlib
 import json
 from pathlib import Path
@@ -85,4 +86,5 @@ def entries(selected, category):
 
 
 if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__).parse_args()
     print(json.dumps(CATEGORIES, separators=(",", ":")))
