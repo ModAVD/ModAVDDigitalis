@@ -520,7 +520,7 @@ class HeavyOptimizerFrontend {
   void HalfBinary(HalfBinaryArgs args);
   void HalfFixed(HalfFixedArgs args);
   void Fcvtxn(uint8_t rd, uint8_t rn, bool scalar, bool high);
-  void HalfMinMaxNumber(HalfMinMaxArgs args);
+  void HalfMinMax(HalfMinMaxArgs args);
   void FpDataProc2(const Decoder::FpDataProc2Args& args);
   void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args);
 
@@ -613,6 +613,8 @@ class HeavyOptimizerFrontend {
   void AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args);
 
   void HalfComplex(HalfComplexArgs args);
+  MachineBasicBlock* GuardHalfFrint(uint8_t rd, uint8_t rn, unsigned lanes, int8_t imm);
+  void FinishHalfFrint(MachineBasicBlock* done);
   void HalfSqrt(uint8_t rd, uint8_t rn, uint8_t lanes);
   void HalfStep(HalfStepArgs args);
   void HalfFma(HalfFmaArgs args);

@@ -1,5 +1,21 @@
 # Known scalar FP discrepancies
 
+### Half-precision comparisons and rounding ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
+
+With seed 54017, 155 encodings and their consumer chains covered 188 cases
+and 81,106 inputs per mode. The regenerated programs used the same input
+bytes as the [native Arm run](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52443114484).
+QEMU 11.1.4 reproduced the recorded answers. Each mode cleared all 188
+rows, including the two FRINTM cases that only differed in the NaN payload
+with DN enabled. The 86,003 corrected observations across the three modes
+break down as follows.
+
+| Operation | Rows removed | Corrected observations |
+|---|---:|---:|
+| FMAX, FMIN, FMAXP, FMINP | 288 | 76,269 |
+| FACGE, FACGT | 138 | 4,019 |
+| FRINTI, FRINTM, FRINTP, FRINTX | 138 | 5,715 |
+
 ### Rounding and flush-to-zero ([#1018](https://github.com/ModAVD/ModAVD/issues/1018))
 
 Relative to `9989d76`, 233 instruction and consumer-chain cases covered

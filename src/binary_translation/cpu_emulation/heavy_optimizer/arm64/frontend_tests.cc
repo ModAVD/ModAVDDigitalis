@@ -8290,6 +8290,66 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FnmaddD) {
   EXPECT_EQ(VUpperHi64(&state_, 0), 0u);
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, FrintHalfSignedZeroAndFlags) {
+  constexpr uint32_t kFz16 = 1u << 19;
+  constexpr uint32_t kDn = 1u << 25;
+  constexpr uint32_t kDown = 2u << 22;
+  constexpr uint32_t kUp = 1u << 22;
+  constexpr uint64_t kInactive = 0x7c017c017c017c01ull;
+  // All operands alias. Inactive signaling NaNs must not affect FPSR.
+  struct Case {
+    uint32_t insn, fpcr;
+    uint64_t lo, hi, want_lo, want_hi;
+    uint32_t flags;
+  };
+  static constexpr Case cases[] = {
+      {0x1ee74000, kFz16 | kDown, 0x7c017c017c018001, kInactive, 0x8000, 0, 0},
+      {0x1ee74000, kDown, 0x8001, kInactive, 0xbc00, 0, 16},
+      {0x1ee74000, kFz16, 0x4100, kInactive, 0x4000, 0, 16},
+      {0x1ee7c000, kDn, 0xfd01, kInactive, 0x7e00, 0, 1},
+      {0x1ee7c000, kUp, 0x0400, kInactive, 0x3c00, 0, 0},
+      {0x1ee7c000, kFz16 | kUp, 1, kInactive, 0, 0, 0},
+      {0x0ef98800, kFz16 | kDown, 0x800103ff040083ff, kInactive, 0x800000003c008000, 0, 0},
+      {0x4e799800, kFz16 | kUp, 0x800103ff840083ff, 0x3800b8003e00be00,
+       0x80000000bc008000, 0x0000bc003c00c000, 0},
+  };
+  for (const auto& c : cases) {
+    for (int tier : {0, 1, 2}) {
+      if (tier && !host_platform::kHasF16C) continue;
+      SCOPED_TRACE(::testing::Message() << "tier=" << tier << " insn=" << std::hex << c.insn);
+      const GuestAddr pc = ToGuestAddr(&c.insn);
+      state_.cpu.insn_addr = pc;
+      state_.cpu.cached_fpcr = c.fpcr;
+      state_.cpu.emulated_fpsr = 1u << 27;
+      SetV128(&state_, 0, c.lo, c.hi);
+      const auto saved = _mm_getcsr();
+      _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, c.fpcr));
+      bool ok = true;
+      if (!tier) {
+        InterpretInsn(&state_);
+      } else if (tier == 1) {
+        MachineCode mc;
+        auto [success, stop] =
+            TryLiteTranslateRegion(pc, &mc, {.end_pc = pc + 4, .allow_dispatch = false});
+        ok = success && stop == pc + 4;
+        if (ok) {
+          TranslationCache::GetInstance()->InvalidateGuestRange(pc, stop + 4);
+          ScopedExecRegion exec(&mc);
+          TestingRunGeneratedCode(&state_, exec.get(), stop);
+        }
+      } else {
+        ok = RunOneInstruction(&state_, pc + 4);
+      }
+      const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(VLo64(&state_, 0), c.want_lo);
+      EXPECT_EQ(VUpperHi64(&state_, 0), c.want_hi);
+      EXPECT_EQ(flags, (1u << 27) | c.flags);
+    }
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FnmsubS) {
   static const uint32_t code[] = {0x1f228c20u};  // fnmsub s0, s1, s2, s3
   SetVf32(&state_, 1, 2.0f);
@@ -8786,6 +8846,36 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, HalfMinMaxNumberAllTiers) {
   };
   // Each destination aliases a source. Poison inactive lanes with sNaNs.
   static constexpr Case kCases[] = {
+      // FMAX and FMIN propagate a lone qNaN, unlike FMAXNM and FMINNM.
+      {0x1ee24821, 0, {0x3c00, 0x7c01}, {0xfe03}, {0xfe03}, false},
+      {0x1ee25822, 0, {0x7e08}, {0xfc05}, {0xfe05}, true},
+      {0x1ee24821, kDn, {0x8000}, {0xfe03}, {0x7e00}, false},
+      {0x1ee25822, kFz16, {0x8001, 0x7c01}, {0}, {0x8000}, false},
+      // FMAXP/FMINP scalar only read the first pair.
+      {0x5e30f821, kFz16, {0x8001, 1, 0x7c01}, {}, {0}, false},
+      {0x5eb0f821, 1u << 24, {0x8001, 0, 0x7c01}, {}, {0x8001}, false},
+      // FMIN V2.4H and FMAX V1.8H, including signed zeros and infinities.
+      {0x0ec23422,
+       kFz16,
+       {0, 1, 0x8001, 0x3c00, 0x7c01},
+       {0x8000, 0x0400, 0x8000, 0xbc00, 0xfc01},
+       {0x8000, 0, 0x8000, 0xbc00},
+       false},
+      {0x4e423421,
+       0,
+       {0x8000, 0, 0xffff, 0xfc00, 0x7c00, 0x4000, 0, 0x7c03},
+       {0, 0x8000, 0x7c02, 0x8001, 0, 0xfe03, 1, 0x7c02},
+       {0, 0, 0x7e02, 0x8001, 0x7c00, 0xfe03, 1, 0x7e03},
+       true},
+      // FMAXP V1.4H and FMINP V2.8H pack Vn's pairs before Vm's pairs.
+      {0x2e423421, 0, {0x8001, 0x8000, 2, 1, 0xfc01}, {3, 4, 0xfc00, 0xbc00},
+       {0x8000, 2, 4, 0xbc00}, false},
+      {0x6ec23422,
+       kFz16,
+       {0x8001, 0, 2, 3, 0x3c00, 0x4000, 0x7c00, 0x4400},
+       {0xbc00, 0xc000, 0x8000, 0x8001, 0xfc00, 0xc400, 0, 0x3c00},
+       {0x8000, 0, 0x3c00, 0x4400, 0xc000, 0x8000, 0xfc00, 0},
+       false},
       // FMAXNM H1, H1, H2 and FMINNM H2, H1, H2. The first sNaN wins.
       {0x1ee26821, 0, {0xfc05}, {0x7c01}, {0xfe05}, true},
       {0x1ee27822, 0, {0x7e01}, {0xfc05}, {0xfe05}, true},
@@ -11089,6 +11179,38 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FhmIndexed) {
     ASSERT_TRUE(ok);
     EXPECT_EQ(std::bit_cast<Singles>(state_.cpu.v[0]), c.expected);
     EXPECT_EQ(fpsr, (1u << 27) | c.flags);
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, HalfAbsoluteCompare) {
+  using Lanes = std::array<uint16_t, 8>;
+  constexpr uint16_t kTrue = 0xffff;
+  static constexpr struct {
+    uint32_t insn, fpcr;
+    Lanes n, m, expected;
+    uint32_t invalid;
+  } cases[] = {
+      // FACGE H0, H1, H2. Inactive signaling NaNs cannot raise IOC.
+      {0x7e422c20, 0, {0xbc00, 0x7c01}, {0x3c00, 0x7c01}, {kTrue}, 0},
+      {0x7ec22c20, 0, {0xfe03}, {0x4000}, {}, 1},
+      // FACGT V1.4H, V1.4H, V2.4H. Both signed subnormals flush.
+      {0x2ec22c21, 1u << 19, {0x8001, 0xc000, 0x8000, 0x0400, 0x7c01},
+       {0, 0x3c00, 0, 0x83ff}, {0, kTrue, 0, kTrue}, 0},
+      // FZ does not flush halves. Compare signed zeros, infinities and NaNs.
+      {0x6e422c22, 1u << 24, {0x8000, 0, 1, 0xfc00, 0x7bff, 0xfe00, 0x8001, 0x3c00},
+       {0, 1, 0, 0x7c00, 0xfc00, 0, 0x8001, 0x7c01},
+       {kTrue, 0, kTrue, kTrue, 0, 0, kTrue, 0}, 1},
+  };
+  for (const auto& c : cases) {
+    state_.cpu.insn_addr = ToGuestAddr(&c.insn);
+    state_.cpu.v[0] = ~__uint128_t{0};
+    state_.cpu.v[1] = std::bit_cast<__uint128_t>(c.n);
+    state_.cpu.v[2] = std::bit_cast<__uint128_t>(c.m);
+    state_.cpu.cached_fpcr = c.fpcr;
+    state_.cpu.emulated_fpsr = 1u << 27;
+    ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(&c.insn) + 4));
+    EXPECT_EQ(std::bit_cast<Lanes>(state_.cpu.v[c.insn & 31]), c.expected);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, (1u << 27) | c.invalid);
   }
 }
 

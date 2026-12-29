@@ -172,6 +172,22 @@
     as_.Bind(done);
   }
 
+  // Widening with F16C cannot see FPCR.FZ16 or FPCR.DN. Handle
+  // those controls before a subnormal can raise IXC in FRINTX.
+  Assembler::Label* GuardHalfFrint(uint8_t rd, uint8_t rn, unsigned lanes, int8_t imm) {
+    using namespace half_arithmetic;
+    if (imm != kMinus && imm != kPlus && imm != kExact && imm != kCurrent) return nullptr;
+    auto* fast = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    as_.Movl(as_.rax, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
+    as_.Testl(as_.rax, int32_t{kFrintControl});
+    as_.Jcc(Condition::kZero, *fast);
+    CallFpHelper(RunFrint, rd | (rn << 5) | (lanes << 10) | (imm << 14), CaptureCallerSavedRegs());
+    as_.Jmp(*done);
+    as_.Bind(fast);
+    return done;
+  }
+
   void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args) {
     // JIT path for FP one-source ops across FP16/FP32/FP64.
     //
@@ -279,6 +295,7 @@
           return;
       }
 
+      auto* done = GuardHalfFrint(args.rd, args.rn, 1, round_imm);
       SimdRegister xmm = AllocTempSimdReg();
       if (!success()) { return; }
       as_.Pxor(xmm, xmm);
@@ -292,6 +309,7 @@
       }
       as_.Vcvtps2ph(xmm, xmm, int8_t{0});
       as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm);
+      if (done) as_.Bind(done);
       return;
     }
 
@@ -656,7 +674,7 @@
     as_.Bind(done);
   }
 
-  // HalfBinary handles half arithmetic. Only half min/max reaches this lowering.
+  // HalfBinary and HalfMinMax handle valid half operations before this lowering.
   void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args) {
     // Only handle single (ftype=00), double (ftype=01), and half (ftype=11).
     if (args.ftype == 0b10) { Undefined(); return; }

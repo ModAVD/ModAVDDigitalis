@@ -1343,6 +1343,8 @@
           SimdRegister lo = AllocTempSimdReg();
           SimdRegister hi = args.q ? AllocTempSimdReg() : no_simd_register;
           if (!success()) return;
+          auto* done = ties_away ? nullptr
+                                 : GuardHalfFrint(args.rd, args.rn, args.q ? 8 : 4, round_imm);
           LoadVReg(lo, args.rn);
           if (args.q) {
             as_.Movdqa(hi, lo);
@@ -1364,6 +1366,7 @@
             as_.Por(lo, hi);
           }
           StoreVReg(args.rd, lo);
+          if (done) as_.Bind(done);
           return;
         }
         const bool is_double = args.size & 1;

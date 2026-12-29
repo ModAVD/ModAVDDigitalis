@@ -50,6 +50,7 @@
 #include "berberis/interpreter/arm64/half_fma.h"
 #include "berberis/interpreter/arm64/half_mask.h"
 #include "berberis/interpreter/arm64/half_min_max.h"
+#include "berberis/interpreter/arm64/half_frint.h"
 #include "berberis/interpreter/arm64/half_sqrt.h"
 #include "berberis/interpreter/arm64/half_step.h"
 #include "berberis/interpreter/arm64/interpreter.h"
@@ -5239,6 +5240,16 @@ class Interpreter {
     return std::nearbyint(x);
   }
 
+  // Match the JIT: use the active MXCSR rounding direction unless
+  // FPCR requests the dedicated half-precision handling.
+  template <int8_t mode>
+  uint16_t FrintHalf(uint16_t bits) {
+    if (state_->cpu.cached_fpcr & half_arithmetic::kFrintControl) {
+      return half_arithmetic::Integral(state_, bits, mode);
+    }
+    return FpSingleToHalf(Frint<mode>(FpHalfToSingle(bits)));
+  }
+
   template <typename F>
   static F Frinta(F x) {
     F rounded = Frint<0x08>(x);
@@ -5397,12 +5408,12 @@ class Interpreter {
           result_bits = bits ^ 0x8000;
           break;
         case 0b001000: result_bits = FpSingleToHalf(Frint<0x08>(FpHalfToSingle(bits))); break;  // FRINTN
-        case 0b001001: result_bits = FpSingleToHalf(Frint<0x0a>(FpHalfToSingle(bits))); break;  // FRINTP
-        case 0b001010: result_bits = FpSingleToHalf(Frint<0x09>(FpHalfToSingle(bits))); break;  // FRINTM
+        case 0b001001: result_bits = FrintHalf<half_arithmetic::kPlus>(bits); break;  // FRINTP
+        case 0b001010: result_bits = FrintHalf<half_arithmetic::kMinus>(bits); break;  // FRINTM
         case 0b001011: result_bits = FpSingleToHalf(Frint<0x0b>(FpHalfToSingle(bits))); break;  // FRINTZ
         case 0b001100: result_bits = FpSingleToHalf(Frinta(FpHalfToSingle(bits))); break;  // FRINTA
-        case 0b001110: result_bits = FpSingleToHalf(Frint<0x04>(FpHalfToSingle(bits))); break;  // FRINTX
-        case 0b001111: result_bits = FpSingleToHalf(Frint<0x0c>(FpHalfToSingle(bits))); break;  // FRINTI
+        case 0b001110: result_bits = FrintHalf<half_arithmetic::kExact>(bits); break;  // FRINTX
+        case 0b001111: result_bits = FrintHalf<half_arithmetic::kCurrent>(bits); break;  // FRINTI
         default:
           Undefined();
           return;
@@ -5434,9 +5445,9 @@ class Interpreter {
     fcvtxn::Run(state_, rd | (rn << 5) | (form << 10));
   }
 
-  void HalfMinMaxNumber(HalfMinMaxArgs args) {
+  void HalfMinMax(HalfMinMaxArgs args) {
     CHECK(!exception_raised_);
-    RunHalfMinMaxNumber(state_, std::bit_cast<uint32_t>(args));
+    RunHalfMinMax(state_, std::bit_cast<uint32_t>(args));
   }
 
   void FpDataProc2(const Decoder::FpDataProc2Args& args) {
@@ -7240,7 +7251,16 @@ class Interpreter {
           for (uint8_t i = 0; i < fp_count; i++) {
             uint16_t h;
             memcpy(&h, reinterpret_cast<const uint8_t*>(&src) + i * 2, 2);
-            uint16_t rh = FpSingleToHalf(apply_round(FpHalfToSingle(h)));
+            using Op = Decoder::AdvSimdTwoRegMiscOpcode;
+            using namespace half_arithmetic;
+            uint16_t rh;
+            switch (args.opcode) {
+              case Op::kFrintmV: rh = FrintHalf<kMinus>(h); break;
+              case Op::kFrintpV: rh = FrintHalf<kPlus>(h); break;
+              case Op::kFrintxV: rh = FrintHalf<kExact>(h); break;
+              case Op::kFrintiV: rh = FrintHalf<kCurrent>(h); break;
+              default: rh = FpSingleToHalf(apply_round(FpHalfToSingle(h))); break;
+            }
             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 2, &rh, 2);
           }
           break;

@@ -51,6 +51,7 @@
 #include "berberis/interpreter/arm64/half_fma.h"
 #include "berberis/interpreter/arm64/half_mask.h"
 #include "berberis/interpreter/arm64/half_min_max.h"
+#include "berberis/interpreter/arm64/half_frint.h"
 #include "berberis/interpreter/arm64/half_sqrt.h"
 #include "berberis/interpreter/arm64/half_step.h"
 #include "berberis/interpreter/arm64/interpreter.h"
@@ -6073,6 +6074,7 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
         UndefinedReturningVoid();
         return;
     }
+    auto* done = GuardHalfFrint(args.rd, args.rn, 1, round_imm);
     FpRegister w = EmitWidenHalfToF32(args.rn);  // [f32,+0,+0,+0]
     if (args.opcode == 0b001100) {
       EmitFrinta(w, /*is_double=*/false);
@@ -6081,6 +6083,7 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
           ->set_has_side_effects();
     }
     EmitNarrowF32ToHalfAndStore(args.rd, w);
+    FinishHalfFrint(done);
     return;
   }
   const bool is_double = (args.ftype == 0b01);
@@ -12437,10 +12440,14 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
       if (args.is_fp16) {
         if (!host_platform::kHasF16C) { UndefinedReturningVoid(); return; }
         FpRegister lo = no_fp_register, hi = no_fp_register;
+        auto* done = args.opcode == Op::kFrintaV
+                         ? nullptr
+                         : GuardHalfFrint(args.rd, args.rn, args.q ? 8 : 4, round_imm);
         EmitWidenHalfVec(vn_off, args.q, &lo, &hi);
         round(lo, false);
         if (args.q) round(hi, false);
         EmitNarrowHalfVecAndStore(args.rd, lo, hi, args.q);
+        FinishHalfFrint(done);
         return;
       }
       FpRegister xn = AllocTempSimdReg();
@@ -17628,25 +17635,110 @@ void HeavyOptimizerFrontend::Fcvtxn(uint8_t rd, uint8_t rn, bool scalar, bool hi
   SetVRegNarrow(rd, out, high);
 }
 
-void HeavyOptimizerFrontend::HalfMinMaxNumber(HalfMinMaxArgs args) {
+void HeavyOptimizerFrontend::HalfMinMax(HalfMinMaxArgs args) {
   if (!success()) return;
-  // Let the optimizer see both vector reads and the destination write.
-  // Only FPCR/FPSR are accessed through ThreadState by the helper.
-  using Vector = float __attribute__((vector_size(16), may_alias));
-  auto compute = +[](ThreadState* state, uint32_t packed, Vector n, Vector m) -> Vector {
-    return std::bit_cast<Vector>(HalfMinMaxNumberResult(state,
-                                                        std::bit_cast<HalfMinMaxArgs>(packed),
-                                                        std::bit_cast<HalfLanes>(n),
-                                                        std::bit_cast<HalfLanes>(m)));
+  const auto n = GetVRegVector(args.rn, args.lanes == 8);
+  const auto m = args.rn == args.rm ? n : GetVRegVector(args.rm, args.lanes == 8);
+  auto result = AllocTempSimdReg();
+  auto exact = [&] {
+    using Vector = float __attribute__((vector_size(16), may_alias));
+    auto compute = +[](ThreadState* state, uint32_t packed, Vector x, Vector y) -> Vector {
+      return std::bit_cast<Vector>(HalfMinMaxResult(state,
+                                                   std::bit_cast<HalfMinMaxArgs>(packed),
+                                                   std::bit_cast<HalfLanes>(x),
+                                                   std::bit_cast<HalfLanes>(y)));
+    };
+    auto [call, values] = builder_.GenCallImm(
+        compute,
+        GetFlagsRegister(),
+        std::tuple{
+            x86_64::kMachineRegRBP, std::bit_cast<uint32_t>(args), n.machine_reg(), m.machine_reg()});
+    GenRaw<x86_64::MovdqaXRegXReg>(result.machine_reg(), values[0]);
   };
-  const auto n = GetVRegVector(args.rn, true);
-  const auto m = args.rn == args.rm ? n : GetVRegVector(args.rm, true);
-  const auto result = builder_.GenCallImm(
-      compute,
-      GetFlagsRegister(),
-      std::tuple{
-          x86_64::kMachineRegRBP, std::bit_cast<uint32_t>(args), n.machine_reg(), m.machine_reg()});
-  SetVRegFull(args.rd, FpRegister{std::get<1>(result)[0]}, true);
+  if (!args.propagate_nan) {
+    exact();
+    return SetVRegFull(args.rd, result, true);
+  }
+  auto load = [&](FpRegister src, int8_t lane) {
+    if (args.lanes > 2) return CopySimd(src).machine_reg();
+    auto value = std::get<0>(Gen<x86_64::PextrwRegXRegImm>(src.machine_reg(), lane));
+    return std::get<0>(Gen<x86_64::MovdXRegReg>(value));
+  };
+  MachineReg a = load(n, 0);
+  MachineReg b = load(m, args.lanes == 2 ? 1 : 0);
+  auto mag = EmitSplat32(0x7fff7fff).machine_reg();
+  auto t = CopySimd(FpRegister{a}).machine_reg();
+  auto u = CopySimd(FpRegister{b}).machine_reg();
+  GenRaw<x86_64::PandXRegXReg>(t, mag);
+  GenRaw<x86_64::PandXRegXReg>(u, mag);
+  GenRaw<x86_64::PmaxswXRegXReg>(t, u);
+  GenRaw<x86_64::PcmpgtwXRegXReg>(t, EmitSplat32(0x7c007c00).machine_reg());
+  // MOVMSKPS sees only the high word, so fold the low-word flags into it.
+  u = CopySimd(FpRegister{t}).machine_reg();
+  GenRaw<x86_64::PslldXRegImm>(u, int8_t{16});
+  GenRaw<x86_64::PorXRegXReg>(t, u);
+  auto mask = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(t));
+  auto flags = std::get<0>(Gen<x86_64::TestlRegReg>(mask, mask));
+  auto* ir = builder_.ir();
+  auto* slow = ir->NewBasicBlock();
+  slow->MarkAsCold();
+  auto* fast = ir->NewBasicBlock();
+  ir->AddEdge(builder_.bb(), slow);
+  ir->AddEdge(builder_.bb(), fast);
+  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, slow, fast, flags);
+  builder_.StartBasicBlock(fast);
+  if (args.form == HalfMinMaxArgs::kPairwise) {
+    if (args.lanes == 4) {
+      GenRaw<x86_64::PunpcklqdqXRegXReg>(a, b);
+      b = AllocZeroedSimdReg().machine_reg();
+    }
+    t = CopySimd(FpRegister{a}).machine_reg();
+    u = CopySimd(FpRegister{b}).machine_reg();
+    GenRaw<x86_64::PslldXRegImm>(a, int8_t{16});
+    GenRaw<x86_64::PslldXRegImm>(b, int8_t{16});
+    GenRaw<x86_64::PsradXRegImm>(a, int8_t{16});
+    GenRaw<x86_64::PsradXRegImm>(b, int8_t{16});
+    GenRaw<x86_64::PackssdwXRegXReg>(a, b);
+    GenRaw<x86_64::PsradXRegImm>(t, int8_t{16});
+    GenRaw<x86_64::PsradXRegImm>(u, int8_t{16});
+    GenRaw<x86_64::PackssdwXRegXReg>(t, u);
+    b = t;
+  }
+  // Reverse the negative magnitudes to use signed word order (-0 < +0).
+  auto flip = [&](MachineReg x) {
+    auto sign = CopySimd(FpRegister{x}).machine_reg();
+    GenRaw<x86_64::PsrawXRegImm>(sign, int8_t{15});
+    GenRaw<x86_64::PandXRegXReg>(sign, mag);
+    GenRaw<x86_64::PxorXRegXReg>(x, sign);
+  };
+  flip(a);
+  flip(b);
+  if (args.is_min) GenRaw<x86_64::PminswXRegXReg>(a, b);
+  else GenRaw<x86_64::PmaxswXRegXReg>(a, b);
+  flip(a);
+
+  // FZ16 is monotone even at signed zero. Flush just the winning value.
+  Register limit = std::get<0>(Gen<x86_64::MovlRegOp>(
+      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}));
+  limit = std::get<0>(GenInPlace<x86_64::AndlRegImm>(limit, int32_t{half_compare::kFz16}));
+  limit = std::get<0>(GenInPlace<x86_64::ShrlRegImm>(limit, int8_t{9}));
+  t = std::get<0>(Gen<x86_64::MovdXRegReg>(limit));
+  GenRaw<x86_64::PshuflwXRegXRegImm>(t, t, int8_t{0});
+  GenRaw<x86_64::PunpcklqdqXRegXReg>(t, t);
+  GenRaw<x86_64::PandXRegXReg>(mag, a);
+  GenRaw<x86_64::PcmpgtwXRegXReg>(t, mag);
+  GenRaw<x86_64::PandXRegXReg>(t, mag);
+  GenRaw<x86_64::PxorXRegXReg>(a, t);
+  GenRaw<x86_64::MovdqaXRegXReg>(result.machine_reg(), a);
+  auto* done = ir->NewBasicBlock();
+  ir->AddEdge(builder_.bb(), done);
+  builder_.Gen<berberis::Branch>(done);
+  builder_.StartBasicBlock(slow);
+  exact();
+  ir->AddEdge(slow, done);
+  builder_.Gen<berberis::Branch>(done);
+  builder_.StartBasicBlock(done);
+  SetVRegFull(args.rd, result, true);
 }
 
 void HeavyOptimizerFrontend::FpDataProc2(const Decoder::FpDataProc2Args& args) {
@@ -17673,6 +17765,43 @@ void HeavyOptimizerFrontend::HalfComplex(HalfComplexArgs args) {
 // an odd numerator over 2^22. Its distance from the scaled half input
 // is at least 2^-22, so the root is more than half a binary32 ulp from
 // the midpoint. Directed rounding composes when both stages use the same RC.
+MachineBasicBlock* HeavyOptimizerFrontend::GuardHalfFrint(
+    uint8_t rd, uint8_t rn, unsigned lanes, int8_t imm) {
+  using namespace half_arithmetic;
+  if (imm != kMinus && imm != kPlus && imm != kExact && imm != kCurrent) return nullptr;
+  auto fpcr = std::get<0>(Gen<x86_64::MovlRegOp>(
+      {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}));
+  auto flags = std::get<0>(Gen<x86_64::TestlRegImm>(fpcr, int32_t{kFrintControl}));
+  auto* ir = builder_.ir();
+  auto* fast = ir->NewBasicBlock();
+  auto* slow = ir->NewBasicBlock();
+  auto* done = ir->NewBasicBlock();
+  slow->MarkAsCold();
+  ir->AddEdge(builder_.bb(), slow);
+  ir->AddEdge(builder_.bb(), fast);
+  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, slow, fast, flags);
+  builder_.StartBasicBlock(slow);
+  using Vector = float __attribute__((vector_size(16), may_alias));
+  auto compute = +[](ThreadState* state, uint32_t args, Vector value) -> Vector {
+    return std::bit_cast<Vector>(ApplyFrint(state, args, std::bit_cast<FrintLanes>(value)));
+  };
+  auto operands = std::tuple{x86_64::kMachineRegRBP, lanes | (imm << 4),
+                             GetVRegVector(rn, true).machine_reg()};
+  auto [call, result] = builder_.GenCallImm(compute, GetFlagsRegister(), operands);
+  builder_.GenSetSimd<16>(GetVRegOffset(rd), result[0]);
+  ir->AddEdge(slow, done);
+  builder_.Gen<berberis::Branch>(done);
+  builder_.StartBasicBlock(fast);
+  return done;
+}
+
+void HeavyOptimizerFrontend::FinishHalfFrint(MachineBasicBlock* done) {
+  if (!done) return;
+  builder_.ir()->AddEdge(builder_.bb(), done);
+  builder_.Gen<berberis::Branch>(done);
+  builder_.StartBasicBlock(done);
+}
+
 void HeavyOptimizerFrontend::HalfSqrt(uint8_t rd, uint8_t rn, uint8_t lanes) {
   if (!success()) return;
   const auto src = GetVRegVector(rn, true);

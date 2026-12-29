@@ -22,13 +22,13 @@
 
 namespace berberis {
 
-// FMAXNM / FMINNM must classify the original half bits. Widening through
+// Half min/max must classify the original half bits. Widening through
 // F16C would quiet a signalling NaN before we know which operand wins.
-inline uint16_t HalfMinMaxNumberLane(uint16_t a,
-                                     uint16_t b,
-                                     bool is_min,
-                                     uint32_t fpcr,
-                                     uint32_t& fpsr) {
+inline uint16_t HalfMinMaxLane(uint16_t a,
+                               uint16_t b,
+                               HalfMinMaxArgs args,
+                               uint32_t fpcr,
+                               uint32_t& fpsr) {
   constexpr uint16_t kInf = 0x7c00;
   constexpr uint16_t kQuiet = 0x0200;
   constexpr uint16_t kDefaultNaN = kInf | kQuiet;
@@ -40,28 +40,28 @@ inline uint16_t HalfMinMaxNumberLane(uint16_t a,
   const bool nan_b = (b & 0x7fff) > kInf;
   const bool signal_a = nan_a && !(a & kQuiet);
   const bool signal_b = nan_b && !(b & kQuiet);
-  if (signal_a || signal_b || (nan_a && nan_b)) {
+  if (signal_a || signal_b || (args.propagate_nan ? (nan_a || nan_b) : (nan_a && nan_b))) {
     if (signal_a || signal_b) fpsr |= 1u;       // IOC
     if (fpcr & (1u << 25)) return kDefaultNaN;  // DN
-    return ((signal_b && !signal_a) ? b : a) | kQuiet;
+    return (signal_a || (!signal_b && nan_a) ? a : b) | kQuiet;
   }
   if (nan_a) return b;
   if (nan_b) return a;
 
   // Reverse the magnitude ordering of negatives and put -0 just below +0.
   auto key = [](uint16_t x) { return x ^ ((x & 0x8000) ? 0xffff : 0x8000); };
-  return ((key(a) < key(b)) == is_min) ? a : b;
+  return ((key(a) < key(b)) == args.is_min) ? a : b;
 }
 
 using HalfLanes = std::array<uint16_t, 8>;
 
-inline HalfLanes HalfMinMaxNumberResult(ThreadState* state,
-                                        HalfMinMaxArgs args,
-                                        HalfLanes n,
-                                        HalfLanes m) {
+inline HalfLanes HalfMinMaxResult(ThreadState* state,
+                                  HalfMinMaxArgs args,
+                                  HalfLanes n,
+                                  HalfLanes m) {
   auto combine = [&](uint16_t a, uint16_t b) {
-    return HalfMinMaxNumberLane(
-        a, b, args.is_min, state->cpu.cached_fpcr, state->cpu.emulated_fpsr);
+    return HalfMinMaxLane(
+        a, b, args, state->cpu.cached_fpcr, state->cpu.emulated_fpsr);
   };
   HalfLanes result{};
   const unsigned lanes = args.lanes;
@@ -87,11 +87,11 @@ inline HalfLanes HalfMinMaxNumberResult(ThreadState* state,
   return result;
 }
 
-inline void RunHalfMinMaxNumber(ThreadState* state, uint32_t packed) {
+inline void RunHalfMinMax(ThreadState* state, uint32_t packed) {
   const auto args = std::bit_cast<HalfMinMaxArgs>(packed);
   const auto n = std::bit_cast<HalfLanes>(state->cpu.v[args.rn]);
   const auto m = std::bit_cast<HalfLanes>(state->cpu.v[args.rm]);
-  state->cpu.v[args.rd] = std::bit_cast<__uint128_t>(HalfMinMaxNumberResult(state, args, n, m));
+  state->cpu.v[args.rd] = std::bit_cast<__uint128_t>(HalfMinMaxResult(state, args, n, m));
 }
 
 }  // namespace berberis
