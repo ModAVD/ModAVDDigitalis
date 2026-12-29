@@ -423,52 +423,35 @@ tier and its evidence basis; unreviewed fields are reported explicitly.
 SP、状态字段和 V 寄存器分别按名字），只记录不同具体数值、不单独判红。新字段仍报红，
 已有随机错并不算数值通过，也不放宽真实执行档的判据。JSON 保存完整输入、期望、实际和档位证据。
 
-### Undeclared extensions that run instead of raising SIGILL
+### Extensions that the guest does not declare
 
 The guest declares FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, LSE and CPUID. An
-encoding of any other extension must raise SIGILL. For 380 memory encodings it does
-not. The 45 ADDG and SUBG words are translated although MTE is not declared. The
-architecture also requires bits [15:14] of ADDG and SUBG to be zero. In these 45 words
-they are not, and the decoder ignores that, so the words must raise SIGILL even if the
-translator declares MTE one day. For the others the decoder does not look at the bits
-that tell the extension apart, and runs the word as an older instruction:
-`LDAPUR B8,[X3,#-48]`, for example, runs as `LDR S8` (literal).
-`memory-known-outcomes.tsv` lists them, and `known_outcomes.py` has the rules:
+encoding of any other extension must raise SIGILL, unless the translator implements it
+anyway. `memory-known-outcomes.tsv` lists memory encodings where the ordinary comparison is
+not enough, and `known_outcomes.py` has the rules:
 
-| Extension | Encodings | What happens | References |
-|---|---:|---|---|
-| FEAT_LSUI, FEAT_MTE, FEAT_LRCPC3 | 318 | a value comes back | Arm and QEMU raise SIGILL |
-| FEAT_LRCPC3 (SIMD LDAPUR/STLUR) | 28 | the guest ends with SIGSEGV | Arm and QEMU raise SIGILL |
-| FEAT_LSE128, FEAT_MOPS | 25 | the value differs | QEMU only, the Arm runner lacks both |
-| FEAT_MOPS | 9 | the guest ends with SIGSEGV | QEMU only |
+- **Known errors.** The 45 ADDG and SUBG words come back with a value. The architecture
+  requires bits [15:14] of these instructions to be zero. Here they are not, so the words
+  must raise SIGILL even if the translator declares MTE one day. Arm and QEMU do. Each row
+  gives the outcome exactly, and each mode runs the word once, with the first fixed input and
+  without warming up.
+- **`undefined`.** 13 FEAT_LSE128 and 21 FEAT_MOPS words that only QEMU runs, because the Arm
+  runner lacks both extensions. The run requires SIGILL at the encoding in all three modes and
+  a guest that does not declare the extension. This is reported apart, never as a value pass.
+  For 15 of the MOPS rows, the main and epilogue instructions, SIGILL may come at the first
+  instruction of their group, as on an Arm CPU without the feature; the encoding itself is
+  then not reached, and the summary says how many those are.
 
-The 17 SIMD words in `memory-a9-known-returns.tsv` are the same error. Each row gives
-the outcome exactly: the hash of the returned record, of both sets of records, or the
-signal with its PC and address. All three modes gave the same one in run 52261336787.
-For the 346 rows where Arm and QEMU raise SIGILL, each mode runs the encoding once, with
-the first fixed input and without warming up. Two-gear then has not optimized it yet, so
-**what the optimizer does with these encodings is not tested.**
-A different outcome, a correct one, a missing one or a lost reference turns the job
-red, and the summary computes every outcome again from the receipts.
+A different outcome, a missing one or a lost reference turns the job red, and the summary
+computes every outcome again from the receipts. Once an error is corrected, the job turns red
+once and the row changes in the same pull request: it is removed if both references raise
+SIGILL, and becomes `undefined` if only QEMU runs the word.
 
-When the translator raises SIGILL for these encodings, the job turns red once and the
-list changes in the same pull request:
-
-- 346 rows with both references behind them are removed. The words then pass the ordinary
-  check that all three saw SIGILL.
-- For the 34 rows with QEMU alone the outcome becomes `undefined`. The run then requires
-  SIGILL at the encoding in all three modes and a guest that does not declare the
-  extension. This is reported apart, never as a value pass. For 15 of the 21 MOPS rows,
-  the main and epilogue instructions, SIGILL may come at the first instruction of their
-  group, as on an Arm CPU without the feature; the encoding itself is then not reached,
-  and the summary says how many those are.
-
-The 17 words of `memory-a9-known-returns.tsv` need the same; `a9_memory.py` has their fixed
-number. Applications that look at HWCAP do not reach these encodings.
-
-36 STTXR/STLTXR words have the same error, but their old results predate the
-correction of CLREX (#75), which changes them. They stay pending. Each run records what
-they do now in `memory-pending-observations.tsv` without judging it.
+The decoder used to ignore the bits that tell FEAT_LSUI, FEAT_LRCPC3, FEAT_LSE128 and
+FEAT_MOPS from older instructions: `LDAPUR B8,[X3,#-48]` ran as `LDR S8` (literal). 301 rows
+with both references, the 17 words of `memory-a9-known-returns.tsv` and 36 pending
+STTXR/STLTXR words now belong to the ordinary check that Arm, QEMU and the guest all raise
+SIGILL.
 
 ### A3 closeout and exact unfinished inventory
 

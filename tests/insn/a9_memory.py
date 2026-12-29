@@ -22,10 +22,8 @@ if (len(ROSTER) != len(rows) or len(INDEX) != 228 or len(OFFSET) != 45 or
     raise ValueError("unexpected A9 baseline cohort; review rather than silently dropping a row")
 
 
-# Current first-round ordinary, full-record return receipts only.
-# No wildcard, fault-only, or single-reference allowance.
-RETURN_WORDS={w for w in OFFSET if ROSTER[w]["previous_reason"]==
-              "both-independent-references-SIGILL-guest-returned-value"}
+# Exact full-record returns of words that must raise SIGILL. No wildcard, fault-only, or
+# single-reference allowance. Empty since the translator refuses all 45 offset words.
 MODES=("interpret-only","lite-translate-or-interpret","two-gear")
 with Path(__file__).with_name("memory-a9-known-returns.tsv").open(encoding="utf-8",newline="") as stream:
     reader=csv.DictReader(stream,delimiter="\t")
@@ -33,7 +31,8 @@ with Path(__file__).with_name("memory-a9-known-returns.tsv").open(encoding="utf-
         raise ValueError("invalid A9 exact return registry")
     reviewed=list(reader)
 KNOWN_RETURNS={(r["word"],r["mode"]):r for r in reviewed}
-if (len(RETURN_WORDS)!=17 or len(reviewed)!=len(KNOWN_RETURNS) or
+RETURN_WORDS={w for w,_ in KNOWN_RETURNS}
+if (not RETURN_WORDS<=OFFSET or len(reviewed)!=len(KNOWN_RETURNS) or
         set(KNOWN_RETURNS)!={(w,m) for w in RETURN_WORDS for m in MODES} or
         any(r["run"]!="52516199862" or any(not re.fullmatch(r"[a-f0-9]{64}",r[k])
             for k in ("input_sha256","return_sha256")) for r in reviewed)):

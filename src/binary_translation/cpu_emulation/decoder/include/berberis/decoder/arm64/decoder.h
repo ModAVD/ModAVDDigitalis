@@ -2717,6 +2717,11 @@ class Decoder {
     // Load/store exclusive/atomic: bit29=0, op_28_27=01, op_26=0
     // Includes: LDXR, STXR, LDAXR, STLXR, LDAR, STLR, CAS, CASP
     if (op_28_27 == 0b01 && op_26 == 0 && op_29 == 0) {
+      // bit24=1 is FEAT_LSUI (LDTXR, STTXR, CAST, CASPT, ...), which is not declared.
+      if (op_24) {
+        Undefined();
+        return;
+      }
       DecodeLoadStoreExclusive();
       return;
     }
@@ -2732,7 +2737,9 @@ class Decoder {
     //   bit[24]=0: multiple structures (LD1-4, ST1-4)
     //   bit[24]=1: single structure (LD1/ST1 to one lane, LD1R-LD4R replicate)
     if (op_29 == 0 && op_28_27 == 0b01 && op_26 == 1) {
-      if (!op_24) {
+      if (GetBits<31, 1>()) {
+        Undefined();
+      } else if (!op_24) {
         DecodeAdvSimdMultiStruct();
       } else {
         DecodeAdvSimdSingleStruct();
@@ -2758,6 +2765,12 @@ class Decoder {
       //   `ldr d0, =literal` = 0x5C000000 | (imm19<<5) | rt   (opc=01)
       //   `ldr q0, =literal` = 0x9C000000 | (imm19<<5) | rt   (opc=10)
       if (op_29 == 0) {
+        // bit24=1 has the SIMD LDAPUR/STLUR (FEAT_LRCPC3) and CPY*/SETG* (FEAT_MOPS), which are not
+        // declared.
+        if (op_24) {
+          Undefined();
+          return;
+        }
         DecodeSimdLoadLiteral();
         return;
       }
@@ -2829,6 +2842,13 @@ class Decoder {
           DecodeLoadStoreMemTag();
           return;
         }
+        // The rest of bit[29]=0 belongs to extensions that are not declared: FEAT_MOPS (CPYF*,
+        // SET*), FEAT_LSE128 (SWPP, LDCLRP, LDSETP), FEAT_LSUI (LDTADD, SWPT, ...), FEAT_LRCPC3
+        // (STILP, LDIAPP, ...), FEAT_THE (RCW*) and FEAT_GCS (GCSSTR).
+        if (op_29 == 0) {
+          Undefined();
+          return;
+        }
         // bit[24]=1: Load/store register (unsigned immediate).
         DecodeLoadStoreUnsignedImm();
         return;
@@ -2864,6 +2884,8 @@ class Decoder {
         // imm9 as rm/option/S — either Undefined or a wrong-address load.
         if (GetBits<21, 1>()) {
           DecodeLoadStoreRegOffset();
+        } else if (IsPrfmEncoding(GetBits<30, 2>(), GetBits<22, 2>())) {
+          Undefined();  // There is no unprivileged prefetch.
         } else {
           DecodeLoadStoreUnscaled();
         }
@@ -2978,11 +3000,11 @@ class Decoder {
   //   size=00/01/10, opc=00 -> STR          (flags row 00)
   //   size=00/01/10, opc=01 -> LDR          (flags row 01)
   //   size=00/01/10, opc=10 -> LDRS ->64    (flags row 10)
-  //   size=00/01/10, opc=11 -> LDRS ->32    (flags row 11)
+  //   size=00/01,    opc=11 -> LDRS ->32    (flags row 11)
   //   size=11,       opc=00 -> STR (64-bit) (flags row 00)
   //   size=11,       opc=01 -> LDR (64-bit) (flags row 01)
   //   size=11,       opc=10 -> PRFM         (NOP, via IsPrfmEncoding)
-  //   size=11,       opc=11 -> LDRS ->32    (flags row 11)
+  //   size=10/11,    opc=11 -> unallocated  (IsUnallocatedLoadStore)
   struct LoadStoreOpcFlags {
     bool is_store;
     bool is_signed;         // For loads: sign-extend the value.
@@ -3013,11 +3035,16 @@ class Decoder {
     return size == 0b11 && opc == 0b10;
   }
 
+  // Signed loads to a W register must widen the source.
+  static bool IsUnallocatedLoadStore(uint8_t size, uint8_t opc) {
+    return size >= 0b10 && opc == 0b11;
+  }
+
   void DecodeLoadStoreRcpc() {
     uint8_t size = GetBits<30, 2>();
     uint8_t opc = GetBits<22, 2>();
-    // Signed loads must widen the source. There is no prefetch form.
-    if ((opc == 0b10 && size == 0b11) || (opc == 0b11 && size >= 0b10)) {
+    // There is no prefetch form.
+    if (IsPrfmEncoding(size, opc) || IsUnallocatedLoadStore(size, opc)) {
       Undefined();
       return;
     }
@@ -3050,6 +3077,10 @@ class Decoder {
       insn_consumer_->Nop();
       return;
     }
+    if (IsUnallocatedLoadStore(size, opc)) {
+      Undefined();
+      return;
+    }
 
     LoadStoreOpcFlags flags = DecodeLoadStoreOpcFlags(opc);
 
@@ -3077,6 +3108,10 @@ class Decoder {
 
     int32_t offset = SignExtend<9>(imm9);
 
+    if (IsPrfmEncoding(size, opc) || IsUnallocatedLoadStore(size, opc)) {
+      Undefined();
+      return;
+    }
     LoadStoreOpcFlags flags = DecodeLoadStoreOpcFlags(opc);
 
     // For pre/post index, we encode using LoadStoreImm and the interpreter handles the writeback.
@@ -3109,6 +3144,10 @@ class Decoder {
       insn_consumer_->Nop();
       return;
     }
+    if (IsUnallocatedLoadStore(size, opc)) {
+      Undefined();
+      return;
+    }
 
     int32_t offset = SignExtend<9>(imm9);
 
@@ -3135,11 +3174,6 @@ class Decoder {
     uint8_t rn = GetBits<5, 5>();
     uint8_t rt = GetBits<0, 5>();
 
-    if (IsPrfmEncoding(size, opc)) {
-      insn_consumer_->Nop();
-      return;
-    }
-
     LoadStoreOpcFlags flags = DecodeLoadStoreOpcFlags(opc);
 
     uint8_t shift_amount = s_bit ? size : 0;
@@ -3155,6 +3189,13 @@ class Decoder {
         break;
       default:
         return Undefined();
+    }
+    if (IsPrfmEncoding(size, opc)) {
+      insn_consumer_->Nop();
+      return;
+    }
+    if (IsUnallocatedLoadStore(size, opc)) {
+      return Undefined();
     }
 
     const LoadStoreRegArgs args = {
@@ -3182,6 +3223,12 @@ class Decoder {
     bool opc_low = GetBits<30, 1>();
     uint8_t type = GetBits<23, 2>(); // 01=post-index, 10=signed-offset, 11=pre-index
     bool is_load = GetBits<22, 1>();
+    // opc=11 is FEAT_LSUI (LDTP, STTP, LDTNP, STTNP), which is not declared. The non-temporal form
+    // (type=00) has no opc=01.
+    if (opc_low && (is_64bit || type == 0b00)) {
+      Undefined();
+      return;
+    }
     uint32_t imm7 = GetBits<15, 7>();
     uint8_t rt2 = GetBits<10, 5>();
     uint8_t rn = GetBits<5, 5>();
@@ -4126,6 +4173,11 @@ class Decoder {
     uint8_t rn = GetBits<5, 5>();
     uint8_t rt = GetBits<0, 5>();
 
+    if (GetBits<21, 1>() || (!postindex && rm != 0)) {
+      Undefined();
+      return;
+    }
+
     uint8_t num_regs;
     bool is_interleaved;
     switch (opcode) {
@@ -4140,6 +4192,10 @@ class Decoder {
       case 0b0100: num_regs = 3; is_interleaved = true; break;
       case 0b0000: num_regs = 4; is_interleaved = true; break;
       default: Undefined(); return;
+    }
+    if (is_interleaved && size == 0b11 && !q) {  // LD2-4 and ST2-4 have no .1D form.
+      Undefined();
+      return;
     }
 
     insn_consumer_->AdvSimdMultiStruct(rt, rn, num_regs, size, q, !is_load, postindex, rm,
@@ -4165,6 +4221,12 @@ class Decoder {
     uint8_t size = GetBits<10, 2>();
     uint8_t rn = GetBits<5, 5>();
     uint8_t rt = GetBits<0, 5>();
+
+    // Rm=00001 without post-index is LDAP1/STL1 (FEAT_LRCPC3), which is not declared.
+    if (!postindex && rm != 0) {
+      Undefined();
+      return;
+    }
 
     // Replicate loads: opcode=110 or 111 with L=1
     if (opcode >= 0b110 && is_load) {
@@ -7253,6 +7315,14 @@ class Decoder {
     uint8_t rn = GetBits<5, 5>();
     uint8_t rt = GetBits<0, 5>();
 
+    // The compare-and-swap forms have ones in Rt2, and CASP takes even register pairs.
+    if (o1 && (o2 || size < 0b10)) {
+      if (GetBits<10, 5>() != 0b11111 || (!o2 && ((rs | rt) & 1))) {
+        Undefined();
+        return;
+      }
+    }
+
     // o2 distinguishes exclusive (o2=0) from ordered/CAS (o2=1):
     //   o2=0, o1=0: STXR/LDXR/STLXR/LDAXR (exclusive)
     //   o2=0, o1=1: CASP (exclusive pair CAS)
@@ -7314,12 +7384,6 @@ class Decoder {
             args.release = (o0 != 0);  // STLXP
           }
         } else {
-          // CASP: bits[14:10] must be 11111.
-          uint8_t rt2 = GetBits<10, 5>();
-          if (rt2 != 0b11111) {
-            Undefined();
-            return;
-          }
           args.op = AtomicOp::kCasp;
           args.acquire = (L != 0);   // CASPA/CASPAL
           args.release = (o0 != 0);  // CASPL/CASPAL
@@ -7391,8 +7455,7 @@ class Decoder {
       //   ldapr w0,[x1]  = 0xB8BFC020
       //   ldaprb w0,[x1] = 0x38BFC020
       //   ldaprh w0,[x1] = 0x78BFC020
-      // The architectural distinguishers are Rs=11111 and A=1, R=0; we
-      // gate on Rs=11111 here (A/R live in args.acquire/release set above).
+      // The architectural distinguishers are Rs=11111 and A=1, R=0.
       // RCpc is *weaker* than ARM release-consistency; x86-TSO is *stronger*
       // than both, so routing to kLdar (which the interpreter and JIT
       // already implement as a plain x86 load) is correctness-preserving.
@@ -7401,16 +7464,11 @@ class Decoder {
       // the bug surfaced when hello-lrcpc issued the explicit instruction
       // via inline asm and SIGILL'd on the first probe.
       case 0b1100: {
-        if (rs != 0b11111) {
+        if (rs != 0b11111 || !A || R) {
           Undefined();
           return;
         }
         args.op = AtomicOp::kLdar;
-        // args.acquire/release are already (A,R)=(1,0) from above — match
-        // them to LDAR's canonical (acquire=true, release=false) so the
-        // interpreter/JIT see the same shape as a real LDAR.
-        args.acquire = true;
-        args.release = false;
         break;
       }
       default: Undefined(); return;

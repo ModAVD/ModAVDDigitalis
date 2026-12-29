@@ -711,6 +711,96 @@ TEST(Arm64DecoderTest, RcpcUnscaled) {
   EXPECT_STREQ(Decode(0xf9401020).name, "LoadStoreImm");  // ldr x0, [x1, #32]
 }
 
+// Extensions that the guest does not declare share most bits with older loads and stores. They must
+// not run as those. Names and encodings from llvm-objdump with every extension enabled.
+TEST(Arm64DecoderTest, UndeclaredLoadStoreExtensions) {
+  struct Row {
+    uint32_t enc;
+    const char* asmtext;
+  };
+  const Row rows[] = {
+      // FEAT_LSUI
+      {0x890269ea, "sttxr"},
+      {0x894d368d, "ldtxr"},
+      {0x8941c9fe, "ldatxr"},
+      {0xc98250ec, "cast"},
+      {0x499a1954, "caspt"},
+      {0xe880ee77, "sttp"},
+      {0xe8c198a7, "ldtp"},
+      {0xe8025fa5, "sttnp"},
+      {0xe840f18d, "ldtnp"},
+      {0xecc10440, "ldtp q0, q1, [x2], #32"},
+      {0x193505b0, "ldtadd"},
+      {0x592c84af, "swpt"},
+      // FEAT_LRCPC3
+      {0x1d0c4a08, "stlur b"},
+      {0x1d485914, "ldapur b"},
+      {0x9d400820, "ldapur s0, [x1]"},
+      {0x990a0bbf, "stilp"},
+      {0x994019b3, "ldiapp"},
+      {0x99c00960, "ldapr post-index"},
+      {0xd9800a71, "stlr pre-index"},
+      {0x0d418420, "ldap1 {v0.d}[0], [x1]"},
+      // FEAT_LSE128
+      {0x19a28023, "swppa"},
+      {0x19221023, "ldclrp"},
+      {0x19223023, "ldsetp"},
+      // FEAT_MOPS
+      {0x1902b615, "cpyfptrn"},
+      {0x195007b4, "cpyfm"},
+      {0x19c6465a, "setm"},
+      {0x1d010443, "cpyp"},
+      {0x1d810443, "cpye"},
+      {0x1dd0a446, "setgen"},
+      // FEAT_THE, FEAT_GCS
+      {0x19300b29, "rcwcas"},
+      {0x5923b295, "rcwssetp"},
+      {0xd91f0c00, "gcsstr"},
+  };
+  for (const auto& r : rows) {
+    EXPECT_STREQ(Decode(r.enc).name, "Undefined") << r.asmtext;
+  }
+  // The older encodings next to them.
+  EXPECT_STREQ(Decode(0x88027c41).name, "LoadStoreExclusive");  // stxr w2, w1, [x2]
+  EXPECT_STREQ(Decode(0xa9010440).name, "LoadStorePair");       // stp x0, x1, [x2, #16]
+  EXPECT_STREQ(Decode(0xa8010440).name, "LoadStorePair");       // stnp x0, x1, [x2, #16]
+  EXPECT_STREQ(Decode(0x28410440).name, "LoadStorePair");       // ldnp w0, w1, [x2, #8]
+  EXPECT_STREQ(Decode(0x1c000040).name, "SimdLoadLiteral");     // ldr s0, 0x8
+  EXPECT_STREQ(Decode(0x3d400020).name, "SimdLoadStoreImm");    // ldr b0, [x1]
+  EXPECT_STREQ(Decode(0x39400020).name, "LoadStoreImm");        // ldrb w0, [x1]
+  EXPECT_STREQ(Decode(0x99000020).name, "LoadStoreExclusive");  // stlur w0, [x1]
+  EXPECT_STREQ(Decode(0x0d408420).name, "AdvSimdSingleStruct");  // ld1 {v0.d}[0], [x1]
+  EXPECT_STREQ(Decode(0x0dc18420).name, "AdvSimdSingleStruct");  // ld1 {v0.d}[0], [x1], x1
+}
+
+TEST(Arm64DecoderTest, UnallocatedLoadStore) {
+  const uint32_t words[] = {
+      0xb8c00020, 0xf8c00020,              // LDURSW and LDUR to a W register
+      0xb9c00020, 0xf9c00020,              // the same with an unsigned offset
+      0xb8e26820, 0xf8e26820,              // the same with a register offset
+      0xb8c00420, 0xf8c00c20, 0xf8800420,  // the same post- and pre-indexed, PRFM post-indexed
+      0xf8800820, 0xf8c00820, 0xb8c00820,  // PRFM and wrong signed loads, unprivileged
+      0xf8a20820,                          // PRFM with a reserved extension
+      0x68010440, 0x68410440,              // opc=01 without write-back or offset
+      0x8c407020, 0x0c417020, 0x0c607020,  // LD1 with bit 31, with Rm, with bit 21
+      0x0c408c20, 0x0cdf0c20,              // LD2 and LD4 of .1d
+      0x88a10402,                          // CAS with Rt2=1
+      0x08217c40, 0x08207c41, 0x08200440,  // CASP of an odd pair, twice, and with Rt2=1
+      0xf83fc020, 0xf8ffc020, 0xf8a0c020,  // LDAPR with A=0, with R=1, with Rs=0
+  };
+  for (uint32_t word : words) {
+    EXPECT_STREQ(Decode(word).name, "Undefined") << std::hex << word;
+  }
+  EXPECT_STREQ(Decode(0xf8bfc020).name, "LoadStoreExclusive");  // ldapr x0, [x1]
+  EXPECT_STREQ(Decode(0x88a17c02).name, "LoadStoreExclusive");  // cas w1, w2, [x0]
+  EXPECT_STREQ(Decode(0x08207c42).name, "LoadStoreExclusive");  // casp w0, w1, w2, w3, [x2]
+  EXPECT_STREQ(Decode(0xf8826820).name, "Undefined");           // bit 21 clear: unprivileged, opc=10
+  EXPECT_STREQ(Decode(0xf8a26820).name, "Nop");                 // prfm pldl1keep, [x1, x2]
+  EXPECT_STREQ(Decode(0xf8800020).name, "Nop");                 // prfum pldl1keep, [x1]
+  EXPECT_STREQ(Decode(0x4c408c20).name, "AdvSimdMultiStruct");  // ld2 {v0.2d, v1.2d}, [x1]
+  EXPECT_STREQ(Decode(0x0c407c20).name, "AdvSimdMultiStruct");  // ld1 {v0.1d}, [x1]
+}
+
 // ============================================================================
 // LSE atomics — SWP vs LDADD and the full opcode fan-out. All decode to
 // LoadStoreExclusive; the AtomicOp discriminator must match the mnemonic (SWP
