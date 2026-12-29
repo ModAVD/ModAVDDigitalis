@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.os.Bundle;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.WindowManager;
 import java.util.concurrent.CountDownLatch;
 
 public final class D12Surface extends Activity implements SurfaceHolder.Callback {
@@ -12,6 +13,10 @@ public final class D12Surface extends Activity implements SurfaceHolder.Callback
     private boolean created;
     @Override public void onCreate(Bundle b) {
         super.onCreate(b);
+        // A display that went to sleep gives a stopped activity no surface.
+        setShowWhenLocked(true);
+        setTurnScreenOn(true);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         SurfaceView view = new SurfaceView(this);
         holder = view.getHolder();
         holder.addCallback(this);

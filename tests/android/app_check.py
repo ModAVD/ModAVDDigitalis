@@ -459,6 +459,11 @@ def main():
                 # First measurements, not coverage registration. The app gate
                 # is still strict and retains every independent raw receipt.
                 rows = report["d12_candidates"] = {}
+                try:
+                    # The window case needs a display that is on.
+                    adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+                except (ValueError, OSError, sp.SubprocessError) as error:
+                    print(f"D12 wake-up key: {error}", flush=True)
                 for name in (*d12_oracle.VALUES, "pixels-mutant", "asset-mutant"):
                     try:
                         rows[name] = jni_case("d12-" + name)
