@@ -11700,6 +11700,55 @@ TEST_F(Arm64LiteTranslateRegionTest, FjcvtzsNegativeZero) {
   EXPECT_EQ(state_.cpu.flags & 0xC101, uint16_t{0x4000});  // Z=1
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, FjcvtzsFlagsAndWriteback) {
+  struct Case {
+    uint64_t bits;
+    uint32_t word;
+    uint32_t flags;
+    uint32_t fpsr;
+  };
+  constexpr Case cases[] = {
+      {0, 0, CPUState::kFlagZero, 0},
+      {1ULL << 63, 0, 0, 0},
+      {0x3ff8000000000000ULL, 1, 0, 16},  // 1.5
+      {0xc1e0000000000000ULL, 0x80000000, CPUState::kFlagZero, 0},
+      {0xc1e0000000000001ULL, 0x80000000, 0, 16},
+      {0x41e0000000000000ULL, 0x80000000, 0, 1},
+      {0x41f0000000580000ULL, 5, 0, 1},  // 2^32 + 5.5
+      {0xc1f0000000500000ULL, 0xfffffffb, 0, 1},
+      {0x7ff8000000000001ULL, 0, 0, 1},
+      {0xfff0000000000000ULL, 0, 0, 1},
+  };
+  for (bool jit : {false, true}) {
+    for (bool flush : {false, true}) {
+      auto check = [&](Case c) {
+        static const uint32_t code[] = {kFjcvtzsW2D0};
+        state_.cpu.v[0] = c.bits;
+        state_.cpu.x[2] = UINT64_MAX;
+        state_.cpu.flags = 0xc101;
+        state_.cpu.cached_fpcr = flush ? 1u << 24 : 0;
+        state_.cpu.emulated_fpsr = 2;
+        const auto saved = _mm_getcsr();
+        _mm_setcsr(HostMxcsrWithGuestFpcr(0x1f80, state_.cpu.cached_fpcr));
+        if (jit) {
+          EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+        } else {
+          state_.cpu.insn_addr = ToGuestAddr(code);
+          InterpretInsn(&state_);
+        }
+        const auto flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+        _mm_setcsr(saved);
+        EXPECT_EQ(state_.cpu.x[2], c.word);
+        EXPECT_EQ(state_.cpu.flags & 0xc101u, c.flags);
+        EXPECT_EQ(flags, 2u | c.fpsr);
+      };
+      for (const auto& c : cases) check(c);
+      check({1, 0, 0, flush ? 128u : 16u});
+      check({0x8000000000000001ULL, 0, 0, flush ? 128u : 16u});
+    }
+  }
+}
+
 // 8. Out-of-range positive: 2^31 = 2147483648.0 → ECMAScript ToInt32 = -2^31
 //    (signed-wrap of 0x80000000), zero-extended to 64-bit Wd = 0x80000000.
 //    Not exact (Z=0, since 2147483648 != -2147483648 as doubles).
