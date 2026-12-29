@@ -825,7 +825,11 @@ def main():
                         row[boundary]=entry[boundary]
                 phased_a9=(digitalis and index_witness and not a.negative and
                            word in oracle.a9_memory.INDEX and a.mode=="two-gear" and heavy and defined)
-                if phased_a9 and worker is not None:
+                source=observed_failures.reference_source(a.reference/"answers",key) if digitalis else None
+                # Such a word can read memory that has nothing to do with it, so what it returns
+                # may depend on the words before it. A process of its own makes it repeatable.
+                undefined_by_both=digitalis and source=="native+qemu-undefined" and defined
+                if (phased_a9 or undefined_by_both) and worker is not None:
                     worker.stop()
                     worker=None
                 if worker is None:
@@ -835,8 +839,7 @@ def main():
                     worker=Worker(cmd,profile,extra,guest_diagnostics=digitalis and memory)
                     if meta["category"]=="branch-auth":worker.auth_indices={e["index"] for e in chunk["entries"]}
                     timings["start"]=time.monotonic()-t
-                source=observed_failures.reference_source(a.reference/"answers",key) if digitalis else None
-                if digitalis and source=="native+qemu-undefined" and defined:
+                if undefined_by_both:
                     # Do not synthesize register values for a word that both independent
                     # references rejected. Check an actual call, not a warm-up success.
                     value=worker.ask(entry["index"],[blobs[0]])
