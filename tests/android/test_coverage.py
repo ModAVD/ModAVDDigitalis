@@ -1520,6 +1520,274 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(integrated.count('"libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"'), 1)
 
 
+    def test_d12_plan_checks_published_bindings_without_granting_coverage(self):
+        sys.path.insert(0,str(Path(__file__).parent/"mock"))
+        from remaining_forwarding import (
+            attempt_cases, cases, D12_CALLBACKS, NORMAL, normal_rows, normal_source,
+            extra_tables, array, cpp_text, TABLE)
+        import d12_audio, d12_camera, d12_shared_camera, d12_thermal, d12_heap, d12_env, d12_extended_camera
+        from c9_receipts import validate_cpp_sources
+        from remaining_forwarding import verify_type
+        types={"a":{"kind":"int","size":8,"signed":False},
+               "p":{"kind":"pointer","size":64,"pointee_type":"a"},
+               "q":{"kind":"const","size":64,"base_type":"p"},
+               "wrong":{"kind":"const","size":32,"base_type":"p"},
+               "f":{"kind":"function","size":0},
+               "pf":{"kind":"pointer","size":64,"pointee_type":"f"},
+               "incomplete":{"kind":"incomplete"},
+               "qualified-incomplete":{"kind":"const","size":0,"base_type":"incomplete"},
+               "opaque-p":{"kind":"pointer","size":64,"pointee_type":"qualified-incomplete"}}
+        verify_type({"types":types},"q","void*")
+        verify_type({"types":types},"opaque-p","void*")
+        for t in ("a","wrong","pf"):
+            with self.assertRaises(ValueError):
+                verify_type({"types":types},t,"void*")
+        root = Path(__file__).resolve().parents[2]/"src"
+        bt,api = root/"binary_translation",root/"native_bridge_support/android_api"
+        _,overrides=extra_tables(bt)
+        self.assertEqual(len(cases()),28)
+        self.assertEqual(len(D12_CALLBACKS),79)
+        self.assertEqual(len(d12_audio.ALL),36)
+        self.assertEqual(len(d12_heap.CASES),3)
+        self.assertEqual(len(attempt_cases()),146)
+        self.assertTrue(set(cases()).isdisjoint(D12_CALLBACKS | set(d12_audio.ALL) | set(d12_heap.CASES)))
+        generated=[d12_camera.source(api,overrides), d12_shared_camera.source(api,bt),
+                   d12_thermal.fixture(api,[0xd65f03c0]), d12_heap.source(api),
+                   d12_extended_camera.source(api,overrides)]
+        # The singleton word checks only translation-unit construction. The host
+        # component job compiles and executes the real record-only thermal callback.
+        audio_sources=d12_audio.sources(api)
+        generated.extend(audio_sources.values())
+        maxal_source=(api/"libOpenMAXAL/proxy/maxal_translation.cc").read_text()
+        get_body=d12_audio.body(maxal_source,"DoCustomTrampoline_XAObject_GetInterface")
+        selected_methods=set(re.findall(r"\b(RegisterXA\w+ItfMethods)\s*\(",get_body))
+        definitions=set(re.findall(r"\bvoid\s+(RegisterXA\w+ItfMethods)\s*\(",
+                                   audio_sources[d12_audio.SOURCES[1]]))
+        self.assertIn("RegisterXAVideoDecoderCapabilitiesItfMethods",selected_methods)
+        self.assertTrue(selected_methods<=definitions,sorted(selected_methods-definitions))
+        for lib,group in NORMAL.items():
+            if not group:
+                continue
+            table=array(cpp_text(api/lib/TABLE),"KnownTrampoline","kKnownTrampolines")
+            abi=json.loads((api/lib/"proxy/api_arm64.json").read_text())
+            generated.append(normal_source(normal_rows(table,abi,lib,overrides),lib))
+        self.assertEqual(validate_cpp_sources({str(i):text for i,text in enumerate(generated)}),len(generated))
+        actual="\n".join(generated)
+        for key in D12_CALLBACKS | set(d12_audio.ALL) | set(d12_heap.CASES):
+            self.assertIn('"'+key+'"',actual,key)
+        self.assertIn("DIGITALIS_D12_DROP_EVENT", actual)
+        self.assertIn("DIGITALIS_D12_BAD_DURATION", actual)
+        # The two physical camera fields are compared as memory and never called.
+        for name in d12_extended_camera.NAMES:
+            self.assertIn(f"TEST_F(DISABLED_DigitalisOrdinaryCallback, {name})",generated[4])
+            self.assertIn(f"binding.func(AsHostCode(DoThunk_{name}), &state);",generated[4])
+        self.assertEqual(generated[4].count("std::memset(&host, v ? 0xa5 : 0x5a, sizeof(host));"),2)
+        self.assertNotIn("@",generated[4])
+        self.assertIsNone(re.search(r"(?:cb|host)(?:->|\.)onPhysicalCamera",
+                                    "\n".join(line for line in generated[4].splitlines() if "offsetof" not in line)))
+        self.assertIn("guest.onClientSharedAccessPriorityChanged=",generated[0])
+        self.assertEqual(generated[0].count("D12_FIELD"),1)
+        field="D12_FIELD\tACameraManager_openSharedCamera\tonClientSharedAccessPriorityChanged\t{}\t{}\n"
+        self.assertEqual(d12_camera.shared_field(field.format(0,"empty")+field.format(1,"empty")),"empty")
+        self.assertEqual(d12_camera.shared_field(field.format(0,"wrapped")+field.format(1,"wrapped")),"wrapped")
+        for text in ("",field.format(0,"empty"),field.format(0,"empty")*2,
+                     field.format(0,"empty")+field.format(1,"wrapped"),
+                     field.format(0,"other")+field.format(1,"other")):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                d12_camera.shared_field(text)
+        # The guest closes Java's descriptor with a real system call, and then one of its own.
+        descriptor=(Path(__file__).parent/"app/d12_env.cc").read_text()
+        self.assertIn("syscall(SYS_close, fd) != 0",descriptor)
+        self.assertIn("errno != EBADF",descriptor)
+        env=d12_env.source(api)
+        self.assertEqual(len(d12_env.cases()),33)
+        self.assertIn("env_wrong_receiver",env)
+        for name in ("JNI_CreateJavaVM","JNI_GetCreatedJavaVMs"):
+            self.assertIn(f"#define {name} D12_{name}",env)
+            self.assertIn(f"#undef {name}",env)
+            self.assertIn(f"jint D12_{name}(",env)
+            self.assertNotIn(f"jint {name}(",env)
+        from upstream.d12_ndk import ACTIVE, BIONIC, FILE
+        self.assertNotIn("D12.StackTop",BIONIC)
+        bionic_source=(Path(__file__).parent/"upstream/d12_bionic.cc").read_text()
+        self.assertNotIn("TEST(D12, StackTop)",bionic_source)
+        self.assertIn("unsigned nulls;",generated[1])
+        self.assertEqual(len(ACTIVE & FILE),31)
+        self.assertEqual(FILE-ACTIVE,{"File.Getdents","File.FdPrintf"})
+
+    def test_d12_known_wrong_entries_are_exact(self):
+        # Made-up receipts for the parser and the rules only. The real file is
+        # checked at the end; nothing here is written to it.
+        import copy
+        import d12_known, d12_oracle, d12_program
+        from upstream import d12_ndk
+        run_url = "https://github.com/ModAVD/ModAVDDigitalis/actions/runs/1/job/2"
+
+        def policy(entries):
+            return d12_known.read_policy(json.dumps({"schema": 1, "entries": {
+                key: {"receipt": receipt, "reason": "example", "evidence": run_url}
+                for key, receipt in entries.items()}}), d12_known.candidates())
+
+        # Host GTests, as in the C9 group and the callback run.
+        key, test = "forward:libandroid:AAssetManager_fromJava", "DISABLED_Suite.case"
+
+        def log(value, *, vectors=2, end="FAILED", place="a/b/fake.cc:12"):
+            lines = [f"[ RUN      ] {test}"]
+            for i in range(vectors):
+                lines.append(f"C9\t{key}\t{i}\t2,7,8,\t2,7,{value:x},")
+                if value != 8:
+                    lines += [f"{place}: Failure", "Expected equality of these values:"]
+            if end:
+                lines.append(f"[{end:>8}  ] {test} (1 ms)")
+            return "\n".join(lines) + "\n"
+
+        def host(raw, code):
+            return d12_known.host_result(raw, "C9", key, test, 2, code)
+
+        self.assertEqual(host(log(8, end="OK"), 0), ("observed", None))
+        status, wrong = host(log(9), 1)
+        self.assertEqual(status, "mismatch")
+        self.assertEqual(wrong["failures"], ["fake.cc:12", "fake.cc:12"])
+        self.assertEqual(wrong["vectors"][1]["differences"], [[2, 8, 9]])
+        status, ended = host(log(9, vectors=1, end=""), -11)
+        self.assertEqual((status, ended["signal"], len(ended["vectors"])), ("signal", "SIGSEGV", 1))
+        for raw, code in ((log(8, end="OK"), 1), (log(9), 0), (log(8), 1), (log(9, end=""), -9),
+                          (log(9, end=""), 1), (log(9, end=""), None), ("", -11),
+                          (log(9) + log(9), 1), (log(8, vectors=1, end="OK"), 0)):
+            with self.subTest(raw=raw, code=code), self.assertRaises(ValueError):
+                host(raw, code)
+
+        entries = policy({key: wrong})
+        self.assertEqual(d12_known.verdict(key, "mismatch", wrong, entries), "known-wrong")
+        self.assertEqual(d12_known.verdict(key, "mismatch", wrong, {}), "mismatch")
+        for status, receipt in (host(log(10), 1), host(log(9, place="fake.cc:13"), 1),
+                                host(log(8, end="OK"), 0), ("signal", ended)):
+            self.assertEqual(d12_known.verdict(key, status, receipt, entries), "known-wrong-changed")
+
+        # App cases.
+        good = {name: {"actual": value} for name, value in (d12_oracle.VALUES | d12_oracle.MUTANTS).items()}
+        crash_log = ("INSTRUMENTATION_RESULT: shortMsg=Native crash\n"
+                     "INSTRUMENTATION_RESULT: longMsg=Native crash: Segmentation fault\nINSTRUMENTATION_CODE: 0\n")
+        crash = d12_oracle.failed_result(crash_log, "pfd")
+        self.assertEqual(crash["kind"], "crash")
+        self.assertIsNone(d12_oracle.failed_result("INSTRUMENTATION_CODE: -1\n", "pfd"))
+        self.assertIsNone(d12_oracle.failed_result("", "pfd"))
+        # Program cases.
+        programs = {"cpu": {"exit": 0, "output": "cpu=2,2,2"}, "lib-mutant": {"exit": 0, "output": "lib=22"},
+                    **{name: {"exit": 0, "output": value} for name, value in d12_program.VALUES.items()}}
+        # Guest GTests.
+        xml = ('<testsuites><testsuite><testcase name="{}" status="run" result="completed" classname="{}">'
+               '{}</testcase></testsuite></testsuites>')
+        fail = '<failure message="/home/x/d12_bionic.cc:9&#x0A;{}" type=""></failure>'
+
+        def guest(case, code, inner="", text=None):
+            group, name = case.split(".")
+            text = f"[ RUN      ] {case}\n" if text is None else text
+            status, receipt = d12_ndk.measure(case, code, text, lambda: xml.format(name, group, inner).encode())
+            return {"status": status, "receipt": receipt}
+
+        guests = {case: guest(case, 0) for case in d12_ndk.ACTIVE}
+        guests["D12.Mutant"] = guest("D12.Mutant", 1, fail.format("d12-owned-byte=86"))
+        lost = {"error": "no connection"}
+        with contextlib.redirect_stdout(io.StringIO()):
+            for module, rows, case, section, bad in (
+                    (d12_oracle, good, "pfd", "app", {"actual": "java fd: closed by the guest"}),
+                    (d12_oracle, good, "window", "app", {"failed": crash}),
+                    (d12_program, programs, "cpu", "program", {"exit": 1, "output": "cpu=2,1,2"}),
+                    (d12_program, programs, "fdsan", "program", {"exit": 139, "output": "Segmentation fault"}),
+                    (d12_ndk, guests, "D12.Stack", "ndk", guest("D12.Stack", 1, fail.format("not equal"))),
+                    (d12_ndk, guests, "File.Pipe", "ndk", guest("File.Pipe", 134))):
+                with self.subTest(case=case):
+                    name = f"d12:{section}:{case}"
+                    self.assertEqual(module.problems(rows, {}), [])
+                    broken = {**rows, case: bad}
+                    self.assertEqual(len(module.problems(broken, {})), 1)
+                    receipt = bad.get("receipt") or module.result(case, bad)[1]
+                    entries = policy({name: receipt})
+                    self.assertEqual(module.problems(broken, entries), [])
+                    # Repaired, changed and unfinished cases are all red.
+                    self.assertEqual(len(module.problems(rows, entries)), 1)
+                    other = copy.deepcopy(receipt)
+                    if other["kind"] == "signal":
+                        other.update(exit=135, signal="SIGBUS")
+                    else:
+                        field = {"value": "actual", "crash": "long", "failure": "messages"}[other["kind"]]
+                        other[field] = ["other"] if field == "messages" else "other"
+                    self.assertEqual(len(module.problems(broken, policy({name: other}))), 1)
+                    unfinished = {"status": "error", **lost} if module is d12_ndk else lost
+                    self.assertEqual(len(module.problems({**rows, case: unfinished}, entries)), 1)
+                    self.assertTrue(module.problems({k: v for k, v in rows.items() if k != case}, entries))
+            for module, rows, mutant in ((d12_oracle, good, "pixels-mutant"), (d12_oracle, good, "asset-mutant"),
+                                         (d12_program, programs, "lib-mutant"), (d12_ndk, guests, "D12.Mutant")):
+                self.assertEqual(len(module.problems({**rows, mutant: {"status": "error", **lost}}, {})), 1)
+                self.assertTrue(module.problems({"setup": "no fixture"}, {}))
+        for case, code, inner, text in (("D12.Stack", 124, "", None), ("D12.Stack", 137, "", None),
+                                        ("D12.Stack", 139, "", ""), ("D12.Stack", 1, "", None),
+                                        ("D12.Stack", 0, fail.format("x"), None)):
+            with self.subTest(case=case, code=code), self.assertRaises(ValueError):
+                guest(case, code, inner, text)
+        self.assertEqual(guest("D12.Stack", 1, fail.format("x"))["receipt"]["messages"], ["d12_bionic.cc:9\nx"])
+
+        # Only the exit code of the program may be taken out of adb's message.
+        def shell(*args, **options):
+            raise ValueError(args[1])
+        self.assertEqual(d12_program.exit_and_output(shell, "adb shell returned 139: core\ndump"), (139, "core\ndump"))
+        with self.assertRaises(ValueError):
+            d12_program.exit_and_output(shell, "adb push returned 1: x")
+
+        entry = {"receipt": wrong, "reason": "example", "evidence": run_url}
+        for name, change in ((key, {"reason": " "}), (key, {"evidence": "https://example.com/1"}),
+                             (key, {"receipt": {**wrong, "failures": []}}),
+                             (key, {"receipt": {**wrong, "kind": "value"}}),
+                             (key, {"receipt": {**ended, "signal": "SIGKILL"}}),
+                             ("forward:libandroid:*", {}), ("d12:ndk:D12.Mutant", {}),
+                             ("d12:app:pixels-mutant", {}), ("d12:program:lib-mutant", {})):
+            with self.subTest(name=name, change=change), self.assertRaises(ValueError):
+                d12_known.read_policy(json.dumps({"schema": 1, "entries": {name: {**entry, **change}}}),
+                                      d12_known.candidates())
+        with self.assertRaises(ValueError):
+            d12_known.read_policy('{"schema":1,"entries":{},"entries":{}}', d12_known.candidates())
+        actual, digest = d12_known.load()
+        self.assertIsInstance(actual, dict)
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+    def test_d12_known_wrong_jni_case_reaches_the_c9_gate(self):
+        import d12_known
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        import c9_receipts, d12_env
+        from unittest import mock
+        key, spec = next(iter(d12_env.cases().items()))
+        plan = {"cases": {key: spec}, "negative": {}}
+
+        def text(value, end):
+            lines = [f"[ RUN      ] {spec['test']}"]
+            for i in range(2):
+                lines.append(f"C9\t{key}\t{i}\t2,7,8,\t2,7,{value:x},")
+                if value != 8:
+                    lines.append("fake.cc:3: Failure")
+            return "\n".join([*lines, f"[{end:>8}  ] {spec['test']} (1 ms)"]) + "\n"
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            out = Path(tmp)
+            log = out / (spec["test"] + ".txt")
+            log.write_text(text(9, "FAILED"))
+            _, receipt = d12_known.host_result(log.read_text(), "C9", key, spec["test"], 2, 1)
+            entries = {key: {"receipt": receipt, "reason": "example", "evidence": "example"}}
+
+            def verdict(code):
+                return c9_receipts.d12_verdicts(out, plan, {key: {"entry": key, "exit": code}})[key]
+            self.assertEqual(verdict(1), "mismatch")
+            with mock.patch.object(d12_known, "load", return_value=(entries, "")):
+                self.assertEqual(verdict(1), "known-wrong")
+                self.assertEqual(verdict(None), "error")
+                log.write_text(text(10, "FAILED"))
+                self.assertEqual(verdict(1), "known-wrong-changed")
+                log.write_text(text(8, "OK"))
+                self.assertEqual(verdict(0), "known-wrong-changed")
+            self.assertEqual(verdict(0), "observed")
+            # C9's own cases never use the file.
+            self.assertEqual(c9_receipts.d12_verdicts(out, {"cases": {"jnienv:GetVersion": spec}}, {}), {})
+
     def test_c9_candidate_inventory_and_actual_receipt_policy(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from c9_jni import cases as jni_cases, generated, verify_source
@@ -1543,7 +1811,8 @@ class CoveragePolicy(unittest.TestCase):
         for script in ("c9_jni.py", "c9_procs.py"):
             self.assertLess(install, action.index("tests/android/mock/" + script))
         jni = jni_cases()
-        self.assertEqual(len(jni), 234)
+        self.assertEqual(len(jni), 267)
+        self.assertEqual(sum(k.startswith("forward:") for k in jni), 33)
         self.assertEqual(sum(k.startswith("jnienv:") for k in jni), 229)
         self.assertEqual(sum(k.startswith("javavm:") for k in jni), 5)
         source = generated()
@@ -1678,6 +1947,8 @@ class CoveragePolicy(unittest.TestCase):
                   ("api.json", "jni_trampolines.cc", "guest_jni_trampolines.cc")]
         inputs += [proxy / "Android.bp"]
         inputs += [p.relative_to(root) for p in (root / proxy).glob("digitalis_extra_*_trampolines.cc")]
+        import d12_env
+        inputs += [api / p for p in d12_env.inputs()]
         inputs += [api / lib / TABLE for lib in ("libEGL", "libvulkan")]
         inputs += [api / "libEGL/proxy" / x for x in
                    ("egl_trampolines.cc", "opengl_trampolines-inl.h")]
@@ -1695,7 +1966,7 @@ class CoveragePolicy(unittest.TestCase):
             self.assertLessEqual(len(matches), 1)
             return re.findall(r'"([^"]+)"', matches[0]) if matches else []
 
-        sizes = {"jni": (234, 5, 1), "egl0": (1722, 21, 5),
+        sizes = {"jni": (267, 5, 2), "egl0": (1722, 21, 5),
                  "egl1": (1722, 21, 5), "vulkan": (231, 6, 5)}
         for group in ("jni", *GROUPS):
             with self.subTest(group=group), tempfile.TemporaryDirectory() as temp:

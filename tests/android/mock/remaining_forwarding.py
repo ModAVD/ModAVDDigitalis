@@ -20,6 +20,19 @@ sys.path.insert(0, str(HERE))
 from coverage import TABLE, array, cpp_text, extra_tables
 from custom_forwarding import one, insert, api_function
 from forwarding import LIBS
+from d12_callbacks import EXTRA as D12_EXTRA, ALL_KEYS as D12_PLAIN
+import d12_camera
+import d12_audio
+import d12_heap
+import d12_thermal
+import d12_shared_camera
+import d12_extended_camera
+import d12_known
+D12_CALLBACKS = (D12_PLAIN | d12_camera.KEYS | d12_thermal.KEYS | d12_shared_camera.KEYS
+                 | d12_extended_camera.KEYS)
+D12_KEYS = D12_CALLBACKS | set(d12_audio.ALL) | set(d12_heap.CASES)
+D12_SOURCES = [d12_camera.SRC,d12_thermal.SRC,d12_shared_camera.SRC,d12_extended_camera.SRC,
+               d12_heap.SRC,*d12_audio.SOURCES]
 
 WORDS = 65
 # Per callback: argument carrying the owned record, and actual outer user-data
@@ -56,6 +69,10 @@ NORMAL = {
     },
     "libneuralnetworks": {},
 }
+for _lib, _group in D12_EXTRA.items():
+    if set(NORMAL.get(_lib, {})) & set(_group):
+        raise ValueError(f"duplicate D12 callback binding: {_lib}")
+    NORMAL.setdefault(_lib, {}).update(_group)
 MEDIA = ("AImageReader_setImageListener", "AImageReader_setBufferRemovedListener",
          "AMediaCodec_setAsyncNotifyCallback", "AMediaDataSource_setClose",
          "AMediaDataSource_setGetSize", "AMediaDataSource_setReadAt")
@@ -75,7 +92,7 @@ HEADER = "digitalis_ci_remaining_callback_common.h"
 NORMAL_FILES = [f"digitalis_ci_remaining_{lib}.cc" for lib, group in NORMAL.items() if group]
 SPECIAL_FILES = ["digitalis_ci_remaining_media.cc", "digitalis_ci_remaining_camera.cc",
                  "digitalis_ci_remaining_aggregate.cc"]
-FILES = [HEADER] + NORMAL_FILES + SPECIAL_FILES
+FILES = [HEADER] + NORMAL_FILES + SPECIAL_FILES + D12_SOURCES
 WIDTHS = {"int8_t": (8, True), "uint8_t": (8, False), "int16_t": (16, True),
           "uint16_t": (16, False), "int32_t": (32, True), "uint32_t": (32, False),
           "int64_t": (64, True), "uint64_t": (64, False), "size_t": (64, False)}
@@ -91,7 +108,17 @@ def cases():
                        for name in group})
     result[AGGREGATE] = {"suite": "DISABLED_DigitalisOrdinaryCallback",
                          "test": "native_bridge_mallinfo", "vectors": 2, "words": WORDS}
-    return result
+    return {key: value for key, value in result.items() if key not in D12_CALLBACKS}
+
+
+def attempt_cases():
+    # Keep the older registered inventory untouched until each new candidate
+    # has its own passing digitalis guest/host values reviewed.
+    return cases() | {key: {"suite": "DISABLED_DigitalisOrdinaryCallback",
+                            "test": key.split(":")[-1], "vectors": 2, "words": WORDS}
+                      for key in D12_CALLBACKS} | {
+        k: {"suite": "DISABLED_DigitalisOrdinaryCallback", "test": n, "vectors": 2, "words": WORDS}
+        for k,n in (d12_audio.ALL | d12_heap.CASES).items()}
 
 
 def callback_keys():
@@ -130,13 +157,33 @@ def parse_signature(text, prefix):
     return args, result
 
 
-def verify_type(abi, type_name, expected):
+def unqualified(abi, type_name):
     dtype = abi["types"][type_name]
+    # The published ABI describes top-level cv qualification separately.
+    # A qualified pointer is still passed as an address; retain its width
+    # and underlying kind rather than mistaking it for another scalar.
+    seen = {type_name}
+    while dtype["kind"] in ("const", "volatile", "restrict"):
+        underlying = dtype["base_type"]
+        base = abi["types"][underlying]
+        # Opaque public handles (incomplete pointees) do not have a size;
+        # the source describes their qualified forms with size 0. Only
+        # their enclosing pointer needs an exact 64-bit size.
+        width = base.get("size", 0) if base["kind"] == "incomplete" else base["size"]
+        if underlying in seen or width != dtype["size"]:
+            raise ValueError(f"Invalid qualified ABI type: {type_name}")
+        seen.add(underlying)
+        dtype = base
+    return dtype
+
+
+def verify_type(abi, type_name, expected):
+    dtype = unqualified(abi,type_name)
     if expected == "void":
         valid = type_name == "void"
     elif expected == "void*":
         valid = dtype["kind"] == "pointer" and dtype["size"] == 64 and \
-                abi["types"][dtype["pointee_type"]]["kind"] != "function"
+                unqualified(abi,dtype["pointee_type"])["kind"] != "function"
     else:
         size, signed = WIDTHS[expected]
         valid = dtype["kind"] == "int" and dtype["size"] == size and dtype["signed"] == signed
@@ -155,8 +202,8 @@ def verify_normal(api, name, args, result, callbacks):
             verify_type(api, actual, typ)
             continue
         cb_args, cb_result, cookie, context = callbacks[i]
-        pointer = api["types"][actual]
-        target = api["types"][pointer["pointee_type"]]
+        pointer = unqualified(api,actual)
+        target = unqualified(api,pointer["pointee_type"])
         if (pointer["kind"] != "pointer" or pointer["size"] != 64 or target["kind"] != "function"
                 or target["has_variadic_args"] or len(target["params"]) != len(cb_args)):
             raise ValueError(f"Public callback signature differs: {name}")
@@ -198,6 +245,7 @@ def normal_source(rows, lib):
     for row_index, (name, (expression, args, ret, callbacks)) in enumerate(rows.items()):
         # Distinct bounded IDs for each emitted recorder in all generated TUs.
         recorder_base = 0x1000 + (list(NORMAL).index(lib) + 1) * 0x100 + row_index * 8
+        new = f"forward:{lib}:{name}" in D12_CALLBACKS
         by_context = {ctx: j for j, (_, _, _, ctx) in enumerate(callbacks.values()) if ctx is not None}
         aliases = {i: f"Cb_{name}_{j}" for j, i in enumerate(callbacks)}
         for i, (ca, cr, _, _) in callbacks.items():
@@ -208,7 +256,13 @@ def normal_source(rows, lib):
                                                             f"CallbackWord(a{i})" for i in range(len(args))) + "};"])
         for j, (i, (ca, cr, cookie, ctx)) in enumerate(callbacks.items()):
             context = f"a{ctx}" if ctx is not None else f"cb_records[{j}]"
-            pieces.append(f"  FireOrdinaryCallback<{cookie}>(a{i}, {j}, {context});")
+            if new:
+                guard = f"a{i}"
+                if name == "AChoreographer_postFrameCallback64":
+                    guard += ' && !std::getenv("DIGITALIS_D12_DROP_EVENT")'
+                pieces.append(f"  if ({guard}) FireOrdinaryCallback<{cookie}>(a{i}, {j}, {context});")
+            else:
+                pieces.append(f"  FireOrdinaryCallback<{cookie}>(a{i}, {j}, {context});")
         if ret != "void":
             pieces.append(f"  return CallbackResult<{ret}>(6);")
         pieces += ["}", f"TEST_F(DISABLED_DigitalisOrdinaryCallback, {name}) {{"]
@@ -248,7 +302,18 @@ def normal_source(rows, lib):
             pieces.append(f"    AppendActualCallback(actual, {j});")
         pieces += [f"    actual.push_back({'0' if ret == 'void' else 'state.cpu.x[0]'});",
                    f'    OrdinaryReceipt("forward:{lib}:{name}", expected, actual);',
-                   "  }", "}", ""]
+                   "  }"]
+        if new:
+            pieces += ["  ResetOrdinaryCallbacks(0);", "  ThreadState empty{};"]
+            for i, typ in enumerate(args):
+                if i not in callbacks:
+                    pieces.append(f"  empty.cpu.x[{i}] = CallbackWord(CallbackValue<{typ}>({i}));")
+            pieces += [f"  {expression}.func(AsHostCode(Fake_{name}), &empty);",
+                       "  ASSERT_EQ(cb_outer_calls, 1u);", f"  ASSERT_EQ(cb_outer_observed.size(), {len(args)}u);"]
+            for i in callbacks:
+                pieces.append(f"  EXPECT_EQ(cb_outer_observed[{i}], 0u);")
+            pieces.append(f'  std::printf("D12_NULL {name} %u\\n", unsigned(cb_outer_calls));')
+        pieces += ["}", ""]
     return "\n".join(pieces + ["} }", ""])
 
 
@@ -426,7 +491,13 @@ def add_test_sources(text):
         raise ValueError("Malformed ordinary callback host test module")
     anchor = '        "digitalis_ci_custom_window_test.cc",'
     body = insert(body, anchor, anchor + "\n" +
-                  "\n".join(f'        "{n}",' for n in NORMAL_FILES + SPECIAL_FILES))
+                  "\n".join(f'        "{n}",' for n in NORMAL_FILES + SPECIAL_FILES + D12_SOURCES))
+    headers = '    include_dirs: ['
+    wilhelm = '"frameworks/wilhelm/include"'
+    if headers in body:
+        body = insert(body, headers, headers + "\n        " + wilhelm + ",")
+    else:
+        body += "\n" + headers + wilhelm + "],"
     return before + marker + body + end + rest
 
 
@@ -450,6 +521,12 @@ def prepare(top, out):
     files[SPECIAL_FILES[0]] = media_source(api, overrides)
     files[SPECIAL_FILES[1]] = camera_source(api, overrides)
     files[SPECIAL_FILES[2]] = aggregate_source(api, overrides)
+    files[d12_camera.SRC] = d12_camera.source(api, overrides)
+    files[d12_shared_camera.SRC] = d12_shared_camera.source(api,bt)
+    files[d12_extended_camera.SRC] = d12_extended_camera.source(api, overrides)
+    files[d12_thermal.SRC] = d12_thermal.source(api,top)
+    files[d12_heap.SRC] = d12_heap.source(api)
+    files.update(d12_audio.sources(api))
     dst = bt / "android_api/digitalis_extra_proxy"
     hashes = {}
     for name, source in files.items():
@@ -459,7 +536,7 @@ def prepare(top, out):
     bp.write_text(add_test_sources(bp.read_text()))
     varargs = variadic_inventory(api)
     print("Ordinary variance inventory: " + json.dumps(varargs, sort_keys=True))
-    out.write_text(json.dumps({"cases": cases(), "fixture_sha256": hashes,
+    out.write_text(json.dumps({"cases": attempt_cases(), "fixture_sha256": hashes,
                                "variadic_inventory": varargs}, indent=2) + "\n")
     print(f"Remaining ordinary callbacks/aggregate: {len(cases())} keys, {2*len(cases())} vectors")
 
@@ -467,14 +544,14 @@ def prepare(top, out):
 def read_manifest(path):
     plan = json.loads(path.read_text())
     hashes = plan["fixture_sha256"]
-    if (plan["cases"] != cases() or set(hashes) != set(FILES)
+    if (plan["cases"] != attempt_cases() or set(hashes) != set(FILES)
             or any(not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in hashes.values())):
         raise ValueError("Compiled ordinary callback fixtures differ from selected cases")
     return plan
 
 
 def parse_vectors(raw, key):
-    spec = cases()[key]
+    spec = attempt_cases()[key]
     found = {}
     for line in raw.splitlines():
         if not line.startswith("C_REMAIN\t"):
@@ -496,10 +573,12 @@ def parse_vectors(raw, key):
 
 def parse_case(raw, key):
     expected, actual = parse_vectors(raw, key)
-    spec = cases()[key]
+    spec = attempt_cases()[key]
     passage = f"{spec['suite']}.{spec['test']}"
     if not re.search(r"^\[\s*OK\s*\] " + re.escape(passage) + r" \(", raw, re.M):
         raise ValueError(f"Actual ordinary callback GTest passage absent: {key}")
+    if (key in D12_CALLBACKS or key in d12_audio.CB) and raw.splitlines().count(f"D12_NULL {spec['test']} 1") != 1:
+        raise ValueError(f"Missing/null callback delivery observation: {key}")
     return expected, actual
 
 
@@ -549,14 +628,26 @@ def run_camera_negatives(binary, env, out):
     return passed == len(CAMERA_NEGATIVES)
 
 
+def d12_result(raw, key, exit_code):
+    """Status and receipt of a D12 case. It is right only with its null-callback line too."""
+    spec = attempt_cases()[key]
+    status, receipt = d12_known.host_result(raw, "C_REMAIN", key, f"{spec['suite']}.{spec['test']}",
+                                            spec["vectors"], exit_code)
+    if status == "observed":
+        parse_case(raw, key)
+    return status, receipt
+
+
 def run(root, manifest, out):
     plan = read_manifest(manifest)
+    known, known_sha = d12_known.load()
+    d12_rows = {}
     out.mkdir(parents=True, exist_ok=True)
     (out / "manifest.json").write_text(json.dumps(plan, indent=2) + "\n")
     binary = root / "bin/berberis_arm64_host_tests"
     env = dict(os.environ, LD_LIBRARY_PATH=str(root / "lib64"))
     statuses = {}
-    for key, spec in cases().items():
+    for key, spec in attempt_cases().items():
         name = f"{spec['suite']}.{spec['test']}"
         log = out / (name + ".txt")
         try:
@@ -564,6 +655,17 @@ def run(root, manifest, out):
                            f"--gtest_filter={name}"], cwd=binary.parent, env=env,
                           text=True, errors="replace", stdout=sp.PIPE, stderr=sp.STDOUT, timeout=30)
             log.write_text(proc.stdout)
+            if key in D12_KEYS:
+                row = d12_rows[key] = {"exit": proc.returncode}
+                if key == d12_camera.SHARED_KEY and proc.returncode == 0:
+                    row["fields"] = {d12_camera.SHARED_FIELD: d12_camera.shared_field(proc.stdout)}
+                    print(f"{key}: observed only, {d12_camera.SHARED_FIELD} reached the host "
+                          f"{row['fields'][d12_camera.SHARED_FIELD]}")
+                status, receipt = d12_result(proc.stdout, key, proc.returncode)
+                statuses[key] = d12_known.verdict(key, status, receipt, known)
+                row.update(status=status, receipt=receipt, verdict=statuses[key])
+                d12_known.describe(key, status, receipt, statuses[key], known)
+                continue
             exp, actual = parse_case(proc.stdout, key)
             if proc.returncode != 0 or exp != actual:
                 raise ValueError(f"ordinary callback value mismatch or exit {proc.returncode}")
@@ -576,10 +678,67 @@ def run(root, manifest, out):
                 log.write_text(prefix + "\n" + str(error))
             statuses[key] = "error"
             print(f"{key}: {error}", file=sys.stderr)
-    (out / "statuses.json").write_text(json.dumps(statuses, indent=2) + "\n")
-    print(f"Ordinary callbacks/aggregate: {sum(v == 'observed' for v in statuses.values())}/{len(cases())}")
+    (out / "statuses.json").write_text(json.dumps({k: statuses[k] for k in cases()}, indent=2) + "\n")
+    (out / "d12-callback-statuses.json").write_text(json.dumps({k: statuses[k] for k in sorted(D12_CALLBACKS)}, indent=2) + "\n")
+    (out / "d12-audio-statuses.json").write_text(json.dumps({k: statuses[k] for k in sorted(d12_audio.ALL)}, indent=2) + "\n")
+    (out / "d12-heap-abi-statuses.json").write_text(json.dumps({k: statuses[k] for k in sorted(d12_heap.CASES)}, indent=2) + "\n")
+    (out / "d12-results.json").write_text(json.dumps(
+        {"known_wrong_sha256": known_sha, "rows": d12_rows}, indent=2) + "\n")
+    print(f"Ordinary callback/interface candidates: {sum(v == 'observed' for v in statuses.values())}/{len(statuses)}, "
+          f"known wrong {sum(v == 'known-wrong' for v in statuses.values())}")
     negatives_ok = run_camera_negatives(binary, env, out)
-    return any(s != "observed" for s in statuses.values()) or not negatives_ok
+    d12_negative_ok = dropped_event_control(binary, env, out)
+    audio_ok=audio_control(binary,env,out)
+    print(f"D12 controls: dropped event {'rejected' if d12_negative_ok else 'NOT REJECTED'}, "
+          f"wrong duration {'rejected' if audio_ok else 'NOT REJECTED'}")
+    return (any(s not in d12_known.ACCEPTED for s in statuses.values())
+            or not negatives_ok or not d12_negative_ok or not audio_ok)
+
+
+def audio_control(binary, env, out):
+    key = "itf:libOpenSLES:SLPlay::GetDuration"
+    name = "DISABLED_DigitalisOrdinaryCallback.SLPlay_GetDuration"
+    try:
+        job = sp.run([str(binary),"--gtest_color=no","--gtest_also_run_disabled_tests","--gtest_filter="+name],
+                     cwd=binary.parent,env=dict(env,DIGITALIS_D12_BAD_DURATION="1"),
+                     text=True,errors="replace",stdout=sp.PIPE,stderr=sp.STDOUT,timeout=30)
+        (out/"d12-duration-mutant.txt").write_text(job.stdout)
+        if job.returncode != 1 or not re.search(r"^\[\s*FAILED\s*\] "+re.escape(name)+r" \(",job.stdout,re.M):
+            return False
+        reference,observed=parse_vectors(job.stdout,key)
+        for v,(e,a) in enumerate(zip(reference,observed)):
+            if e[0]!=5 or e[4]!=2+v: return False
+            want=e[:]; want[4]+=1
+            if a!=want: return False
+        return True
+    except (ValueError, KeyError, OSError, sp.SubprocessError) as error:
+        print(f"D12 duration control: {error}",file=sys.stderr)
+        return False
+
+def dropped_event_control(binary, env, out):
+    key = "forward:libandroid:AChoreographer_postFrameCallback64"
+    name = "DISABLED_DigitalisOrdinaryCallback.AChoreographer_postFrameCallback64"
+    try:
+        job = sp.run([str(binary), "--gtest_color=no", "--gtest_also_run_disabled_tests", "--gtest_filter=" + name],
+                     cwd=binary.parent, env=dict(env, DIGITALIS_D12_DROP_EVENT="1"),
+                     text=True, errors="replace", stdout=sp.PIPE, stderr=sp.STDOUT, timeout=30)
+        (out / "d12-missing-event.txt").write_text(job.stdout)
+        if job.returncode != 1 or not re.search(r"^\[\s*FAILED\s*\] " + re.escape(name) + r" \(", job.stdout, re.M):
+            return False
+        reference, observed = parse_vectors(job.stdout, key)
+        for ref, got in zip(reference, observed):
+            # Length; then outer-call count + 3 args; then 11 guest callback
+            # words and final return. Only the missing guest call may change.
+            if ref[0] != 16 or ref[13] != 1 or ref[15] == 0:
+                return False
+            want = ref[:]
+            want[5:16] = [0] * 11
+            if got != want:
+                return False
+        return True
+    except (ValueError, KeyError, OSError, sp.SubprocessError) as error:
+        print(f"D12 dropped-event control: {error}", file=sys.stderr)
+        return False
 
 
 def receipts(directory):

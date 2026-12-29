@@ -8,7 +8,8 @@ from pathlib import Path
 import sys
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
-from c9_receipts import GROUPS, read_plan, validate_manifest, parse, negative_ok
+from c9_receipts import GROUPS, read_plan, validate_manifest, parse, negative_ok, d12_verdicts
+from d12_known import ACCEPTED
 
 
 def summarize(root,inventory):
@@ -27,7 +28,16 @@ def summarize(root,inventory):
                 raise ValueError(f"{group}: cross-group duplicate keys")
             all_keys.update(by_key)
             count=collections.Counter()
+            verdicts=d12_verdicts(directory,plan,by_key)
             for key,row in sorted(by_key.items()):
+                if verdicts.get(key)=="known-wrong":
+                    # The raw output still has exactly the registered error.
+                    count["known-wrong"]+=1
+                    continue
+                if key in verdicts and verdicts[key] not in ACCEPTED:
+                    count[verdicts[key]]+=1
+                    bad.append(f"{group}:{key}: {verdicts[key]}")
+                    continue
                 spec=plan["cases"][key]
                 raw=(directory/(spec["test"]+".txt")).read_text()
                 if row["status"]=="error":
@@ -71,7 +81,9 @@ def summarize(root,inventory):
     # The first full run had two genuine value differences. The retest
     # after their ordinary usage-argument correction must establish all
     # exact values, not just absence of mismatches among non-null lookups.
-    if total.get("observed", 0) != len(expected):
+    # Only D12 cases can be known wrong, and those stay pending.
+    accounted = total.get("observed", 0) + total.get("known-wrong", 0)
+    if accounted != len(expected):
         bad.append(f"C9 exact observed values {total.get('observed', 0)} / {len(expected)}")
     print("Only all exact fresh raw values can satisfy the retest; declaration is not evidence.")
     for failure in bad: print(failure,file=sys.stderr)

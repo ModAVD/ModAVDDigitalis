@@ -10,6 +10,7 @@ import re
 import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import d12_env
 from c9_receipts import add_test_module, write_sources, write_plan
 SUITE = "DISABLED_DigitalisC9Jni"
 VM = ["DestroyJavaVM", "AttachCurrentThread", "DetachCurrentThread", "GetEnv", "AttachCurrentThreadAsDaemon"]
@@ -36,7 +37,7 @@ def catalog():
 
 
 def cases():
-    return {f"{kind}:{name}": {"test": f"{SUITE}.{kind}_{name}","vectors":2}
+    return d12_env.cases() | {f"{kind}:{name}": {"test": f"{SUITE}.{kind}_{name}","vectors":2}
             for kind,names in (("jnienv",[r[0] for r in catalog()]),("javavm", VM))
             for name in names}
 
@@ -284,7 +285,7 @@ def fixture_sources(bt):
     # host test binary does not link it). The four unused locale-helper
     # references have strict local failure-only definitions; never supply a
     # usable loader or return a pretend-success value.
-    return {HEADER:(HERE/"c9_common.h").read_text(),SOURCE:generated(),
+    return {HEADER:(HERE/"c9_common.h").read_text(),SOURCE:generated().replace("// @D12@",d12_env.source(bt.parent/"native_bridge_support/android_api")),
             "digitalis_ci_c9_jni_product.cc":(bt/"jni/jni_trampolines.cc").read_text(),
             "digitalis_ci_c9_jni_helper.cc":helper,
             "digitalis_ci_c9_jni_loader_guard.cc":(HERE/"c9_jni_loader_guard.cc").read_text()}
@@ -306,6 +307,7 @@ def prepare(top,out):
                    "libberberis_jvmti_ext_gen_headers"),
         include_dirs=("frameworks/libs/binary_translation/jni",)))
     control={"negative:JNI_wrong_slot":{"test":f"{SUITE}.negative_wrong_slot","vectors":2}}
+    control["negative:D12_env"]={"test":f"{SUITE}.env_wrong_receiver","vectors":2,"fault":"D12Env"}
     write_plan(out,cases(),control,hashes)
     print(f"JNI C9 catalogue: {len(cases())} keys, {2*len(cases())} ordinary vectors")
 

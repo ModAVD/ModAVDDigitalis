@@ -642,3 +642,41 @@ the parser rejects any other change, equal operands or false success.
 The old JNI Count(2 + index + vector) was audited: it is injective within
 one call; no JNI change is needed. The candidate ledger and all actual
 lookup/host identity, result, raw receipt and CI gates remain unchanged.
+
+
+## Android program, app and callback cases (D12)
+
+These cases run in the jobs that were there before. None of them is in
+`checked.txt` yet, but each one has to give its expected value or have a
+registered known error, so a wrong value fails its job.
+
+* App shard: an offscreen EGL frame, an asset, a bitmap, a surface, shared
+  memory, and a pipe whose read end belongs to a `ParcelFileDescriptor`. In the
+  pipe case the guest closes Java's descriptor with a system call. That must
+  return 0 and leave the descriptor open, because a host object owns it. The
+  same call on a pipe of the guest must close it (`EBADF`).
+* Program shard: `/proc/cpuinfo`, fdsan, `libc++.so` and `linker64`.
+* `upstream-ndk` shard: the stock `file_test.cc` and `d12_bionic.cc`, one
+  process per case. `File.Getdents`, `File.FdPrintf` and
+  `__get_thread_stack_top` have no public ARM64 symbol and are not run.
+* Forwarding mocks: the remaining callbacks, the camera callback structures,
+  OpenSL ES and OpenMAX AL. The C9 JNI group has the 33 functions that take a
+  `JNIEnv` or an `ARect`.
+
+The two extended camera availability registrations also check two fields that
+the thunk leaves on its stack. The product's own conversion fills a structure
+whose bytes are known beforehand, and the test copies the two fields as memory:
+each must be empty or the wrapper of the guest's callback. It never calls them.
+For `ACameraManager_openSharedCamera` the run only records what the host gets in
+`onClientSharedAccessPriorityChanged`; see `fields` in `d12-results.json`.
+
+`d12-known-wrong.json` holds the known errors of these cases, in the form of the
+C10 file `mock/c10-known-wrong.json`. It starts empty. Add an entry only from a
+CI run: the key, the receipt that the failed job prints, the reason and the link
+to the run. A case that then fails in another way, does not fail any more or
+does not finish is an error. A known error stays in `not-yet-tested.txt`.
+Negative controls cannot have an entry. `d12_known.py` lists the receipts.
+
+中文：D12 的用例都放在原有作业里，还没登记为已测，但值不对就会让所在作业失败。
+`d12-known-wrong.json` 登记已知错，格式和 C10 的一样，一开始是空的，只按 CI 实测
+登记：现象变了、没了、修好了或没跑完，都算失败。登记过的仍留在待测名单。
