@@ -510,6 +510,7 @@ class HeavyOptimizerFrontend {
 
   void FpIntConversion(const Decoder::FpIntConvArgs& args);
 
+  void EmitBfcvt(uint32_t args);
   void FpDataProc1(const Decoder::FpDataProc1Args& args);
 
   void FpDataProc2(const Decoder::FpDataProc2Args& args);

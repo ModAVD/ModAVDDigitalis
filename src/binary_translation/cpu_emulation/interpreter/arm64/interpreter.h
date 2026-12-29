@@ -38,6 +38,7 @@
 #include "berberis/decoder/arm64/semantics_player.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/interpreter/arm64/bfloat_convert.h"
 #include "berberis/interpreter/arm64/half_convert.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/runtime_primitives/interpret_helpers.h"
@@ -1495,23 +1496,6 @@ class Interpreter {
     float f;
     memcpy(&f, &bits, 4);
     return f;
-  }
-
-  // Narrow one FP32 to BF16 with round-to-nearest-even.  NaN becomes a
-  // quiet BF16 NaN; ±Inf and zeros pass through structurally identical.
-  static uint16_t FloatToBf16(float f) {
-    uint32_t bits;
-    memcpy(&bits, &f, 4);
-    // NaN: force MSB of the BF16 mantissa to 1 so it stays quiet, and
-    // make sure the BF16 keeps at least one mantissa bit set.
-    if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0) {
-      return static_cast<uint16_t>((bits >> 16) | 0x0040u);
-    }
-    // Round to nearest, ties to even: add half-ulp plus low-bit-of-result
-    // (so a tie rounds toward even).
-    uint32_t lsb = (bits >> 16) & 1u;
-    uint32_t rounded = bits + 0x7FFFu + lsb;
-    return static_cast<uint16_t>(rounded >> 16);
   }
 
   // Narrow one FP64 to FP32 with the ARMv8 "Round to Odd" mode (used only by
@@ -5519,17 +5503,9 @@ class Interpreter {
         case 0b000111:  // FCVT Hd, Dn
           state_->cpu.v[args.rd] = half_convert::FromFloat(state_, std::bit_cast<uint64_t>(src));
           return;
-        case 0b000110: {  // BFCVT Hd, Sn (single -> BF16)
-          // The encoding uses ftype=01 even though the *source* is single-
-          // precision (Sn), so explicitly reload the source as a 32-bit
-          // float rather than reusing `src` (a 64-bit double from above).
-          float src_single;
-          memcpy(&src_single, &state_->cpu.v[args.rn], 4);
-          uint16_t bf = FloatToBf16(src_single);
-          state_->cpu.v[args.rd] = 0;
-          memcpy(&state_->cpu.v[args.rd], &bf, 2);
+        case 0b000110:  // BFCVT Hd, Sn reads a single despite ftype=01.
+          RunBfcvt(state_, PackBfcvtArgs(args.rd, args.rn, BfcvtForm::kScalar));
           return;
-        }
         case 0b001000: result = Frint<0x08>(src); break;  // FRINTN
         case 0b001001: result = Frint<0x0a>(src); break;  // FRINTP
         case 0b001010: result = Frint<0x09>(src); break;  // FRINTM
@@ -7818,15 +7794,9 @@ class Interpreter {
       // Decoder pins size=10 (only valid FP32 source).
       case Decoder::AdvSimdTwoRegMiscOpcode::kBfcvtn: {
         if (args.size != 0b10) { Undefined(); return; }
-        result = args.q ? state_->cpu.v[args.rd] : static_cast<__uint128_t>(0);
-        uint8_t dst_off = args.q ? 8 : 0;
-        for (uint8_t i = 0; i < 4; i++) {
-          float f;
-          memcpy(&f, reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
-          uint16_t bf = FloatToBf16(f);
-          memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 2, &bf, 2);
-        }
-        break;
+        RunBfcvt(state_, PackBfcvtArgs(args.rd, args.rn,
+                                       args.q ? BfcvtForm::kHigh : BfcvtForm::kLow));
+        return;
       }
       // FCVTXN / FCVTXN2 (vector narrow FP64->FP32, RtO).
       // Decoder pins size=01 (FP64 source). Q=0 writes 2 narrow FP32 lanes

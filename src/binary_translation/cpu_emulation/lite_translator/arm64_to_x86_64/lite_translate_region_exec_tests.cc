@@ -31252,11 +31252,6 @@ TEST_F(Arm64LiteTranslateRegionTest, FcmpHUnordered) {
 //
 // llvm-mc-verified: `bfcvt h0, s1` = 0x1e634020.
 //
-// The JIT lowering at lite_translator.h FpDataProc1 (just before the
-// FSQRT/FRINT switch) mirrors the interpreter's FloatToBf16 helper at
-// interpreter.h:1330 — RTNE bias with quiet-NaN forcing — and emits
-// pure GP ops + one PXOR + one MOVDQU + one MOVW (no AVX-512-BF16
-// dependency).
 constexpr uint32_t BfcvtHS(uint8_t rd, uint8_t rn) {
   return 0x1E634000 | (static_cast<uint32_t>(rn) << 5) | rd;
 }
@@ -31334,10 +31329,6 @@ TEST_F(Arm64LiteTranslateRegionTest, BfcvtScalarSignallingNanQuieted) {
 //   bfcvtn  v0.4h, v1.4s   = 0x0EA16820
 //   bfcvtn2 v0.8h, v1.4s   = 0x4EA16820
 //
-// JIT lowering in `lite_translator.h` AdvSimdTwoRegMisc kBfcvtn case applies
-// the same RTNE primitive as scalar BFCVT vectorized over 4
-// FP32 lanes via PCMPEQD/PSRLD/PSLLD/PADDD/PANDN/PACKUSDW.  Constants are
-// synthesized from PCMPEQD all-ones via shifts (no rodata, no AVX-512-BF16).
 constexpr uint32_t BfcvtnVec(uint8_t rd, uint8_t rn) {
   return 0x0EA16800u | (static_cast<uint32_t>(rn) << 5) | rd;
 }
@@ -31352,6 +31343,41 @@ inline uint16_t LoadBf16Lane(const CPUState& cpu, uint8_t v, uint8_t lane) {
   uint16_t bits;
   std::memcpy(&bits, reinterpret_cast<const uint8_t*>(&cpu.v[v]) + lane * 2, 2);
   return bits;
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, BfcvtDirectedRoundingPreservesStickyFlags) {
+  static const uint32_t code[] = {BfcvtHS(0, 0)};
+  constexpr uint16_t positive[] = {0x3f80, 0x3f81, 0x3f80, 0x3f80};
+  constexpr uint16_t negative[] = {0xbf80, 0xbf80, 0xbf81, 0xbf80};
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    for (bool neg : {false, true}) {
+      // A signaling NaN in the inactive lane must not raise IOC.
+      state_.cpu.v[0] = ~__uint128_t{0};
+      StoreFp32LaneBits(state_.cpu, 0, 0, neg ? 0xbf808000u : 0x3f808000u);
+      StoreFp32LaneBits(state_.cpu, 0, 1, 0x7f800001u);
+      state_.cpu.cached_fpcr = mode << 22;
+      state_.cpu.emulated_fpsr = 2;
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(state_.cpu.v[0], __uint128_t{neg ? negative[mode] : positive[mode]});
+      EXPECT_EQ(state_.cpu.emulated_fpsr, 0x12u);
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, Bfcvtn2AliasedFlagsAndNaNs) {
+  static const uint32_t code[] = {Bfcvtn2Vec(1, 1)};
+  for (bool flush : {false, true}) {
+    state_.cpu.v[1] = (__uint128_t{0xffc100017f800001ULL} << 64) | 0x7f7fffff807fffffULL;
+    state_.cpu.cached_fpcr = flush ? (3u << 24) : 0;
+    state_.cpu.emulated_fpsr = 0;
+    ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[1]), 0x7f7fffff807fffffULL);
+    EXPECT_EQ(LoadBf16Lane(state_.cpu, 1, 4), flush ? 0x8000 : 0x8080);
+    EXPECT_EQ(LoadBf16Lane(state_.cpu, 1, 5), 0x7f80);
+    EXPECT_EQ(LoadBf16Lane(state_.cpu, 1, 6), 0x7fc0);
+    EXPECT_EQ(LoadBf16Lane(state_.cpu, 1, 7), flush ? 0x7fc0 : 0xffc1);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, flush ? 0x95u : 0x1du);
+  }
 }
 
 // BFCVTN basic: 4 FP32 inputs -> 4 BF16 outputs in low 64; upper 64 bits of

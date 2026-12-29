@@ -41,6 +41,7 @@
 #include "berberis/base/tracing.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/interpreter/arm64/bfloat_convert.h"
 
 namespace berberis {
 
@@ -5927,6 +5928,19 @@ void HeavyOptimizerFrontend::EmitFrinta(FpRegister input, bool is_double) {
   }
 }
 
+void HeavyOptimizerFrontend::EmitBfcvt(uint32_t args) {
+  const unsigned rd = args & 31;
+  const unsigned rn = (args >> 5) & 31;
+  const auto n = GetVRegVector(rn, true);
+  const auto d = rd == rn ? n : GetVRegVector(rd, true);
+  auto [call, result] = builder_.GenCallImm(
+      &ConvertBfloat,
+      GetFlagsRegister(),
+      std::tuple{x86_64::kMachineRegRBP, args, d.machine_reg(), n.machine_reg()},
+      "ConvertBfloat");
+  builder_.GenSetSimd<16>(GetVRegOffset(rd), result[0]);
+}
+
 // FMOV(reg) / FABS / FNEG for FP32 (ftype=00) and FP64 (ftype=01). These are
 // pure bit operations: copy (FMOV), sign-bit clear (FABS), sign-bit flip
 // (FNEG). Everything stays in the XMM domain — read the scalar into an XMM,
@@ -5940,6 +5954,7 @@ void HeavyOptimizerFrontend::EmitFrinta(FpRegister input, bool is_double) {
 // FSQRT, FRINT*, FCVT (precision change) are lowered below (SQRTSS/SQRTSD,
 // ROUNDSS/ROUNDSD, CVTSS2SD/CVTSD2SS). EmitConvertToHalf handles
 // FCVT Hd, Sn and FCVT Hd, Dn. The ftype=10 encoding is reserved.
+// BFCVT uses the same integer conversion as the interpreter and lite translator.
 void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
   if (!success()) {
     return;
@@ -6048,70 +6063,8 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
     return;
   }
 
-  // BFCVT Hd, Sn (opcode 0b000110, ftype=01): narrow FP32 -> BF16 (bfloat16) with
-  // round-to-nearest-even and NaN quieting. The source is read as FP32 (Sn)
-  // despite ftype=01 — the discriminant is a pure opcode-namespace selector, not
-  // a "source is double" hint. Pure integer bit-manip on the raw FP32 bits, so no
-  // AVX-512-BF16 dependency. Bit-exact with interpreter.h::FloatToBf16 and
-  // lite_translator_fp_dataproc.inc's BFCVT:
-  //   if (exp==0xFF && mant!=0): out = (bits >> 16) | 0x0040   (quiet NaN)
-  //   else:                      out = (bits + 0x7FFF + ((bits>>16)&1)) >> 16
-  // The FP32 bits are read via the XMM domain (MOVD out of GetVRegScalar) — a GP
-  // read of the v[] slot would break the local optimizer's MOVDQA forwarding.
   if (args.opcode == 0b000110) {
-    FpRegister src = GetVRegScalar(args.rn, /*is_double=*/false);
-    Register bits = std::get<0>(Gen<x86_64::MovdRegXReg>(src.machine_reg()));
-
-    auto* ir = builder_.ir();
-    Register out = AllocTempReg();
-
-    MachineBasicBlock* checkmant_bb = ir->NewBasicBlock();
-    MachineBasicBlock* rtne_bb = ir->NewBasicBlock();
-    MachineBasicBlock* nan_bb = ir->NewBasicBlock();
-    MachineBasicBlock* done_bb = ir->NewBasicBlock();
-
-    // exp == 0xFF ? Compute (bits & 0x7F800000) ^ 0x7F800000; ZF set iff all-ones.
-    Register exp = std::get<0>(GenInPlace<x86_64::AndlRegImm>(Copy(bits), int32_t{0x7F800000}));
-    exp = std::get<0>(GenInPlace<x86_64::XorlRegImm>(exp, int32_t{0x7F800000}));
-    Register exp_flags = std::get<0>(Gen<x86_64::TestlRegReg>(exp, exp));
-    auto* cur_bb = builder_.bb();
-    ir->AddEdge(cur_bb, checkmant_bb);
-    ir->AddEdge(cur_bb, rtne_bb);
-    builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kZero, checkmant_bb, rtne_bb, exp_flags);
-
-    // exp all-ones: mantissa != 0 -> NaN, else (±Inf) -> RTNE.
-    builder_.StartBasicBlock(checkmant_bb);
-    Register mant = std::get<0>(GenInPlace<x86_64::AndlRegImm>(Copy(bits), int32_t{0x007FFFFF}));
-    Register mant_flags = std::get<0>(Gen<x86_64::TestlRegReg>(mant, mant));
-    ir->AddEdge(checkmant_bb, nan_bb);
-    ir->AddEdge(checkmant_bb, rtne_bb);
-    builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, nan_bb, rtne_bb, mant_flags);
-
-    // RTNE: out = (bits + 0x7FFF + ((bits>>16)&1)) >> 16.
-    builder_.StartBasicBlock(rtne_bb);
-    Register lsb = std::get<0>(GenInPlace<x86_64::ShrlRegImm>(Copy(bits), int8_t{16}));
-    lsb = std::get<0>(GenInPlace<x86_64::AndlRegImm>(lsb, int32_t{1}));
-    Register r = std::get<0>(GenInPlace<x86_64::AddlRegImm>(Copy(bits), int32_t{0x7FFF}));
-    r = std::get<0>(GenInPlace<x86_64::AddlRegReg>(r, lsb));
-    r = std::get<0>(GenInPlace<x86_64::ShrlRegImm>(r, int8_t{16}));
-    builder_.Gen<berberis::Copy>(out, r, kMeta<&x86_64::kGeneralReg64>);
-    ir->AddEdge(rtne_bb, done_bb);
-    builder_.Gen<berberis::Branch>(done_bb);
-
-    // NaN: out = (bits >> 16) | 0x0040 (force BF16 mantissa MSB -> quiet).
-    builder_.StartBasicBlock(nan_bb);
-    Register n = std::get<0>(GenInPlace<x86_64::ShrlRegImm>(Copy(bits), int8_t{16}));
-    n = std::get<0>(GenInPlace<x86_64::OrlRegImm>(n, int32_t{0x0040}));
-    builder_.Gen<berberis::Copy>(out, n, kMeta<&x86_64::kGeneralReg64>);
-    ir->AddEdge(nan_bb, done_bb);
-    builder_.Gen<berberis::Branch>(done_bb);
-
-    // Commit: BF16 in bits[15:0] of V[rd] (out's high 16 are already 0), rest
-    // zeroed. MOVD zero-extends into lane 0; SetVRegScalar zeroes the upper bytes.
-    builder_.StartBasicBlock(done_bb);
-    FpRegister res = AllocTempSimdReg();
-    GenRaw<x86_64::MovdXRegReg>(res.machine_reg(), out);
-    SetVRegScalar(args.rd, res, /*is_double=*/false);
+    EmitBfcvt(PackBfcvtArgs(args.rd, args.rn, BfcvtForm::kScalar));
     return;
   }
 
@@ -11088,91 +11041,13 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
   const int32_t vn_off = GetVRegOffset(args.rn);
 
   switch (args.opcode) {
-    // BFCVTN/BFCVTN2: narrow 4 FP32 lanes to 4 BF16 lanes. BF16 is the top 16
-    // bits of an FP32, so the conversion is a round-to-nearest-even of the
-    // discarded low half plus one architectural exception: a NaN input must
-    // produce a quiet BF16 NaN rather than whatever the rounded truncation
-    // happens to give, because rounding can carry into the exponent and turn a
-    // NaN into an infinity.
-    //
-    //   rounded  = (n + ((n >> 16) & 1) + 0x7FFF) >> 16     (RTNE)
-    //   nan_val  = (n >> 16) | 0x0040                       (quiet bit set)
-    //   nan_mask = (exp == 0xFF) & (mantissa != 0)
-    //   out      = nan_mask ? nan_val : rounded
-    //
-    // Branchless throughout, op-for-op mirror of the lite tier's recipe so both
-    // tiers round identically. Q selects which half of Vd is written: BFCVTN
-    // (Q=0) writes the low 64 bits and zeroes the rest, BFCVTN2 (Q=1) writes the
-    // high 64 bits and preserves the low half of Vd.
     case Decoder::AdvSimdTwoRegMiscOpcode::kBfcvtn: {
       if (args.size != 0b10) {
         UndefinedReturningVoid();
         return;
       }
-      // Constants are materialized with AllocOnesSimdReg/AllocZeroedSimdReg
-      // rather than the assembler idiom of self-PCMPEQD/self-PXOR on a fresh
-      // temp: in MachineIR that reads the register before anything defines it
-      // and trips the lifetime analyzer's use-before-def check.
-      FpRegister xn = AllocTempSimdReg();
-      FpRegister xnan_val = AllocTempSimdReg();
-      FpRegister xtmp = AllocTempSimdReg();
-      FpRegister xexp = AllocTempSimdReg();
-      builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
-
-      // nan_val = (n >> 16) | 0x0040.
-      FpRegister xone = AllocOnesSimdReg();
-      GenRaw<x86_64::PsrldXRegImm>(xone.machine_reg(), int8_t{31});  // 0x00000001
-      GenRaw<x86_64::MovdqaXRegXReg>(xnan_val.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::PsrldXRegImm>(xnan_val.machine_reg(), int8_t{16});
-      GenRaw<x86_64::MovdqaXRegXReg>(xtmp.machine_reg(), xone.machine_reg());
-      GenRaw<x86_64::PslldXRegImm>(xtmp.machine_reg(), int8_t{6});  // 0x00000040
-      GenRaw<x86_64::PorXRegXReg>(xnan_val.machine_reg(), xtmp.machine_reg());
-
-      // bias = ((n >> 16) & 1) + 0x7FFF.
-      GenRaw<x86_64::MovdqaXRegXReg>(xtmp.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::PsrldXRegImm>(xtmp.machine_reg(), int8_t{16});
-      GenRaw<x86_64::PandXRegXReg>(xtmp.machine_reg(), xone.machine_reg());
-      FpRegister x7fff = AllocOnesSimdReg();
-      GenRaw<x86_64::PsrldXRegImm>(x7fff.machine_reg(), int8_t{17});  // 0x00007FFF
-      GenRaw<x86_64::PadddXRegXReg>(xtmp.machine_reg(), x7fff.machine_reg());
-
-      // rounded = (n + bias) >> 16, kept in the low 16 bits of each dword. The
-      // original lanes are needed afterwards for the NaN test, so keep a copy.
-      FpRegister xorig = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(xorig.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::PadddXRegXReg>(xn.machine_reg(), xtmp.machine_reg());
-      GenRaw<x86_64::PsrldXRegImm>(xn.machine_reg(), int8_t{16});
-
-      // nan_mask = (n & 0x7F800000) == 0x7F800000  AND  (n & 0x007FFFFF) != 0.
-      FpRegister xexpmask = AllocOnesSimdReg();
-      GenRaw<x86_64::PsrldXRegImm>(xexpmask.machine_reg(), int8_t{24});  // 0x000000FF
-      GenRaw<x86_64::PslldXRegImm>(xexpmask.machine_reg(), int8_t{23});  // 0x7F800000
-      GenRaw<x86_64::MovdqaXRegXReg>(xexp.machine_reg(), xorig.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(xexp.machine_reg(), xexpmask.machine_reg());
-      GenRaw<x86_64::PcmpeqdXRegXReg>(xexp.machine_reg(), xexpmask.machine_reg());
-
-      FpRegister xmantmask = AllocOnesSimdReg();
-      GenRaw<x86_64::PsrldXRegImm>(xmantmask.machine_reg(), int8_t{9});  // 0x007FFFFF
-      GenRaw<x86_64::MovdqaXRegXReg>(xtmp.machine_reg(), xorig.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(xtmp.machine_reg(), xmantmask.machine_reg());
-      FpRegister xzero = AllocZeroedSimdReg();
-      GenRaw<x86_64::PcmpeqdXRegXReg>(xtmp.machine_reg(), xzero.machine_reg());
-      FpRegister xallones = AllocOnesSimdReg();
-      GenRaw<x86_64::PxorXRegXReg>(xtmp.machine_reg(), xallones.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(xexp.machine_reg(), xtmp.machine_reg());
-
-      // out = (nan_mask & nan_val) | (~nan_mask & rounded).
-      GenRaw<x86_64::PandXRegXReg>(xnan_val.machine_reg(), xexp.machine_reg());
-      GenRaw<x86_64::MovdqaXRegXReg>(xtmp.machine_reg(), xexp.machine_reg());
-      GenRaw<x86_64::PandnXRegXReg>(xtmp.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::PorXRegXReg>(xnan_val.machine_reg(), xtmp.machine_reg());
-
-      // 4 dwords -> 4 words. PACKUSDW saturates unsigned, and every dword here
-      // holds a 16-bit value, so no lane is clamped; the result is duplicated
-      // into both 64-bit halves.
-      GenRaw<x86_64::PackusdwXRegXReg>(xnan_val.machine_reg(), xnan_val.machine_reg());
-
-      SetVRegNarrow(args.rd, xnan_val, args.q);
+      const auto form = args.q ? BfcvtForm::kHigh : BfcvtForm::kLow;
+      EmitBfcvt(PackBfcvtArgs(args.rd, args.rn, form));
       return;
     }
 
