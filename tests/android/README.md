@@ -683,10 +683,22 @@ direct fixtures select the actual registry wrapper and call a local fake
 target, not the shipping ProxyLibraryBuilder installation path. The
 existing proxy-library builder tests cover installation separately.
 
-Seven genuine changed-input controls cover ordinary field and array
+Two more receipts, 4 vectors, belong to entries of this table and are
+kept apart from their normal values, under the name `<entry>#<what>`
+(`mock/c10_vk_unknown.cc`, group vkspecial):
+
+- `#unknown-node`: a pNext chain with a structure type that no registry
+  defines between two known ones. Vulkan lets newer extensions add such
+  nodes, so the host has to see all three in the same order. For the
+  unknown one only the type, the address and the successor are compared.
+  `vkCreateBuffer` has a root the product rebuilds,
+  `vkCmdBindDescriptorBuffersEXT` one that it forwards as it is.
+
+Eight genuine changed-input controls cover ordinary field and array
 values, a shorter recognized public chain, allocator and debug callback
-argument changes, an ordinary nested semaphore value, and swapping two
-ordinary blob callback registrations. Every candidate requires exact
+argument changes, an ordinary nested semaphore value, swapping two
+ordinary blob callback registrations, and a chain without its unknown
+node. Every candidate requires exact
 raw values and terminal GTest exit status. Missing/unexecuted/null
 lookup is not a value mismatch or a pass. Natural process termination
 retains the independent exit signal and complete prefix vectors; each
@@ -723,10 +735,10 @@ count or query semantics allow zero. The flat and nested metadata name
 ordinary features/properties, format/queue/surface queries and graphics
 creation structures. Chains are checked for order, expected typed fields
 and termination; where only one selected extension exists, the ordinary
-cases are null/single. All other roots remain null-only. Unknown or
-malformed sType, invalid pointers, protection/bypass cases and actual
-device resources are not exercised. This is not exhaustive coverage of
-all permitted extension combinations or all opaque-output contracts.
+cases are null/single. All other roots remain null-only. Malformed
+chains, invalid pointers and actual device resources are not exercised.
+This is not exhaustive coverage of all permitted extension combinations
+or all opaque-output contracts.
 The three named Android extra create/allocate entries have ordinary
 null-allocator base/recognized-chain variants; targeted AHB special
 passthrough-chain behavior is not a measured candidate variant.

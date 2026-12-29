@@ -3,8 +3,9 @@
 """Generate ordinary Vulkan typed-host fixtures in the ephemeral CI source tree.
 
 The checked-in metadata is an independently reduced Android17 vk.xml catalog.
-This batch uses flat, named members and bounded, owned top-level arrays.
-No actual driver, platform service, invalid pointer or unrecognized chain node.
+The generated cases use flat, named members, bounded, owned top-level arrays
+and known chain nodes; c10_vk_unknown.cc adds a chain with an unknown one.
+No actual driver, platform service or invalid pointer.
 """
 import argparse
 import collections
@@ -31,7 +32,7 @@ COMPILE_GROUPS = {
     "vkflat": FLAT_GROUPS,
     "vxearly": COMPLEX.GROUPS[:3],
     "vxlate": COMPLEX.GROUPS[3:],
-    "vkspecial": ("vkcb","vkm","vkdebug","vkd","vka","vko","vkandroid"),
+    "vkspecial": ("vkcb","vkm","vkdebug","vkd","vka","vko","vkandroid","vkunknown"),
     "glpair2": ("glcb","gx2"),
     "glpair3": ("eglx","gx3"),
 }
@@ -134,6 +135,8 @@ def validate_catalog():
     special_keys=SPECIAL_CALLS.validate()
     if special_keys != {k for k,v in catalog.items() if v[2]=="candidate-special-calls"} or special_keys & (complex_keys | callbacks | set(keys)):
         raise ValueError("Additional special call candidate inventory differs")
+    if not SPECIAL_CALLS.scenario_entries() <= special_keys | complex_keys | callbacks | set(keys):
+        raise ValueError("A C10 scenario does not belong to a candidate")
     for r in ROWS:
         if not NAME.fullmatch(r["name"]) or r["key"].rsplit(":", 1)[-1] != r["name"]:
             raise ValueError("C10 candidate identity changed")
@@ -694,6 +697,10 @@ def fixture_sources(bt, api, group):
                 direct.add("vkAllocateCommandBuffers")  # ordinary lifecycle setup for vkBeginCommandBuffer
             if case_group=="vkandroid":
                 named_extra.update(("vkGetAndroidHardwareBufferPropertiesANDROID","vkGetMemoryAndroidHardwareBufferANDROID"))
+        elif case_group in SPECIAL_CALLS.SCENARIOS:
+            entries = {key.partition("#")[0] for key in SPECIAL_CALLS.names(case_group) if key.startswith("forward:")}
+            direct.update(key.rsplit(":",1)[1] for key in entries)
+            named_extra.update(key.rsplit(":",1)[1] for key in entries if catalog[key][0].endswith(":override"))
     if group in ("vkflat","vxearly","vxlate","vkspecial"):
         for name, source in bridge_sources(bt,api,direct,named_extra).items():
             if name in files:raise ValueError(f"Unexpected duplicate Vulkan bridge file {name}")

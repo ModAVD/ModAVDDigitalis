@@ -1399,6 +1399,7 @@ class CoveragePolicy(unittest.TestCase):
                           "proc:vulkan:vkFake*\t2\t0123456789abcdef\tNot an exact row")
         self.assertEqual(len(GROUPS),6)
         candidates=set()
+        scenarios=set()
         inputs=[proxy/"Android.bp",proxy/"digitalis_extra_libegl_trampolines.cc",
                 proxy/"digitalis_extra_libvulkan_trampolines.cc"]
         inputs += [api/"libvulkan/proxy"/n for n in
@@ -1423,7 +1424,8 @@ class CoveragePolicy(unittest.TestCase):
                 self.assertEqual(plan["negative"],negative_specs(group))
                 self.assertTrue(plan["cases"])
                 self.assertFalse(candidates & set(plan["cases"]))
-                candidates.update(plan["cases"])
+                candidates.update(k for k in plan["cases"] if "#" not in k)
+                scenarios.update(k for k in plan["cases"] if "#" in k)
                 files={n:libs/proxy/n for n in plan["fixture_sha256"]}
                 self.assertTrue(all(p.is_file() for p in files.values()))
                 if group in ("vkflat","vxearly","vxlate","vkspecial"):
@@ -1448,7 +1450,10 @@ class CoveragePolicy(unittest.TestCase):
                     if relative!=proxy/"Android.bp":
                         self.assertEqual((libs/relative).read_bytes(),(root/relative).read_bytes())
         self.assertEqual(len(candidates),598)
-        self.assertEqual(sum(spec["vectors"] for group in GROUPS for spec in case_specs(group).values()),2726)
+        self.assertEqual(sum(spec["vectors"] for group in GROUPS for key,spec in case_specs(group).items()
+                             if "#" not in key),2726)
+        self.assertEqual(len(scenarios),2)
+        self.assertTrue({k.partition("#")[0] for k in scenarios} <= candidates)
         self.assertTrue(candidates <= pending)
         self.assertFalse(candidates & checked)
         self.assertEqual(candidates,{k for k,v in catalog.items() if v[2].startswith("candidate-")})

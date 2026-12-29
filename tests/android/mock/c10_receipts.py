@@ -35,7 +35,8 @@ def read_plan(path, group, inventory=None):
         raise ValueError(f"{group}: missing fixture-source hashes")
     if inventory is not None:
         required=set(inventory.read_text().splitlines())
-        if not set(plan["cases"])<=required:
+        # "<entry>#<what>" is one more receipt for an entry of the inventory.
+        if not {k.partition("#")[0] for k in plan["cases"]}<=required:
             raise ValueError(f"{group}: candidate not in actual product inventory")
     tests=[s["test"] for s in (*plan["cases"].values(),*plan["negative"].values())]
     if len(tests)!=len(set(tests)):
@@ -233,9 +234,10 @@ def load_policy():
     specs={key:spec for group in GROUPS for key,spec in case_specs(group).items()}
     text=KNOWN_WRONG.read_bytes()
     entries=read_policy(text.decode("utf-8"),specs)
-    # A known failure is not a tested entry.
+    # A known failure is not a tested entry. A scenario stands beside the
+    # entry's own values, so it does not hold the entry back.
     pending=names((HERE.parent/"not-yet-tested.txt").read_text(),"pending")
-    tested=sorted(k for k in entries if k not in pending)
+    tested=sorted(k for k in entries if "#" not in k and k not in pending)
     if tested:
         raise ValueError(f"Known-wrong C10 entries must stay in not-yet-tested.txt: {tested}")
     return entries,hashlib.sha256(text).hexdigest()
