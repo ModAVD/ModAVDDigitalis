@@ -62,6 +62,8 @@ constexpr size_t kFpsimdFpsrOff = 8;
 constexpr size_t kFpsimdFpcrOff = 12;
 constexpr size_t kFpsimdVregsOff = 16;
 constexpr size_t kFpsimdContextSize = 528;
+// Not Bionic's: what GuestContext::SaveHostPart adds behind the empty record.
+constexpr size_t kHostPartOff = 544;
 constexpr uint32_t kFpsimdMagic = 0x46508001U;
 
 // Helper: byte-precise read at a known offset within an arbitrary-aligned
@@ -214,6 +216,15 @@ TEST(UContextLayout, LoadTakesHostPartFromUcontext) {
   loaded.Restore(&restored);
   const uint32_t mxcsr = _mm_getcsr();
 
+  // Reserved bits set, exceptions unmasked.
+  const uint32_t bad_mxcsr = 0xdead0000u | _MM_ROUND_UP;
+  std::memcpy(reserved + kHostPartOff + 8, &bad_mxcsr, sizeof(bad_mxcsr));
+  CPUState restored_bad_mxcsr = current;
+  GuestContext loaded_bad_mxcsr;
+  loaded_bad_mxcsr.Load(frame, &current);
+  loaded_bad_mxcsr.Restore(&restored_bad_mxcsr);
+  const uint32_t mxcsr_repaired = _mm_getcsr();
+
   std::memset(reserved + kFpsimdContextSize, 0, 4096 - kFpsimdContextSize);
   _mm_setcsr(_MM_MASK_MASK | _MM_ROUND_NEAREST);
   CPUState restored_guest_part = current;
@@ -224,6 +235,7 @@ TEST(UContextLayout, LoadTakesHostPartFromUcontext) {
   _mm_setcsr(test_mxcsr);
 
   EXPECT_EQ(mxcsr, kMxcsr);
+  EXPECT_EQ(mxcsr_repaired, static_cast<uint32_t>(_MM_MASK_MASK | _MM_ROUND_UP));
   EXPECT_EQ(restored.reservation_address, orig.reservation_address);
   EXPECT_TRUE(restored.reservation_value == orig.reservation_value);
   // FPCR changes from 0 to rounding toward zero and FZ.

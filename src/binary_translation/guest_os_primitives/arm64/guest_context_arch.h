@@ -86,8 +86,9 @@ class GuestContext {
   void GetSignalMask(HostSigset* mask) const { ConvertToBigSigset(ctx_.uc_sigmask, mask); }
 
   // The guest gets a copy of ptr() to size(), and Load is all there is later. So put what else
-  // Restore needs into it: at the end of __reserved, far behind the empty record at which readers
-  // stop. This does not make the frame larger, unlike a place outside of the ucontext.
+  // Restore needs into it: behind the empty record at which readers of __reserved stop. This does not
+  // make the frame larger, unlike a place outside of the ucontext. And it is some 2.8 KB below the
+  // interrupted SP, in case a handler pushes something there for the code it returns to.
   void SaveHostPart() {
     HostPart part{};
     part.magic = kHostPartMagic;
@@ -108,7 +109,8 @@ class GuestContext {
     if (part.magic == kHostPartMagic) {
       cpu_ = part.cpu;
 #if defined(__x86_64__)
-      mxcsr_ = part.mxcsr;
+      // The guest can write here. Reserved bits would fault, and FP instructions never raise SIGFPE.
+      mxcsr_ = (part.mxcsr & 0xffffu) | _MM_MASK_MASK;
 #endif
     }
   }
@@ -237,9 +239,10 @@ class GuestContext {
     uint32_t mxcsr;
     CPUState cpu;
   };
+  // Behind the FPSIMD context and the empty record, aligned to 16.
   static constexpr size_t kHostPartOffset =
-      sizeof(Guest_sigcontext::__reserved) - sizeof(HostPart);
-  static_assert(sizeof(Guest_fpsimd_context) + sizeof(Guest_aarch64_ctx) <= kHostPartOffset);
+      (sizeof(Guest_fpsimd_context) + sizeof(Guest_aarch64_ctx) + 15) / 16 * 16;
+  static_assert(kHostPartOffset + sizeof(HostPart) <= sizeof(Guest_sigcontext::__reserved));
 
   Guest_ucontext ctx_;
   CPUState cpu_;

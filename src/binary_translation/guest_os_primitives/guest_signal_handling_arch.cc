@@ -245,6 +245,11 @@ void ProcessGuestSignal(GuestThread* thread,
   memcpy(ctx.ptr(), ToHostAddr<void>(ucontext_addr), ctx.size());
   // endregion
   // Restore state from ucontext, it may be updated by the handler.
+  // region digitalis
+  // Except for uc_sigmask: signal_blocker, and the return from the host handler, go back to the old
+  // mask whatever the handler has written there. Only LeaveGuestSignalHandler takes it from the
+  // ucontext, as Linux does. So a change of it has no effect if the signal arrived in a syscall.
+  // endregion
   ctx.Restore(&state->cpu);
 }
 

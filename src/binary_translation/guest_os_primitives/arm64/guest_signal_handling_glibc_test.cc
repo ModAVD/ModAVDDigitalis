@@ -20,6 +20,7 @@
 
 #include <pthread.h>
 #include <signal.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -198,13 +199,14 @@ TEST(GuestSignalHandlingGlibcTest, DeliversSigusr1WithUcontextOnGuestStack) {
   ASSERT_EQ(0, pthread_join(worker, nullptr));
 }
 
-// Installs a SIGUSR1 handler, calls code with args, and puts the old handler back.
+// Installs a handler of SIGUSR1 and SIGUSR2, calls code with args, and puts the old ones back.
 template <size_t kHandlerSize, size_t kCodeSize, typename... Args>
-void CallWithSigusr1Handler(const uint32_t (&handler)[kHandlerSize],
-                            const uint32_t (&code)[kCodeSize],
-                            unsigned long flags,
-                            Args... args) {
-  ScopedGuestSignalAction restore(SIGUSR1);
+void CallWithSignalHandler(const uint32_t (&handler)[kHandlerSize],
+                           const uint32_t (&code)[kCodeSize],
+                           unsigned long flags,
+                           Args... args) {
+  ScopedGuestSignalAction restore1(SIGUSR1);
+  ScopedGuestSignalAction restore2(SIGUSR2);
   ScopedExecutableCode exec_handler(handler, sizeof(handler));
   ScopedExecutableCode exec_code(code, sizeof(code));
   Guest_sigaction action{};
@@ -212,6 +214,7 @@ void CallWithSigusr1Handler(const uint32_t (&handler)[kHandlerSize],
   action.sa_flags = SA_SIGINFO | flags;
   int err = 0;
   EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &action, nullptr, &err));
+  EXPECT_TRUE(SetGuestSignalHandler(SIGUSR2, &action, nullptr, &err));
   GuestCall call;
   (call.AddArgInt64(args), ...);
   call.RunVoid(ToGuestAddr(&code[0]));
@@ -270,7 +273,7 @@ TEST(GuestSignalHandlingGlibcTest, HandlerLeftByJumpLeavesNothingOnHostStack) {
                          0xd65f03c0,                   // ret
                      };
                      // SA_NODEFER, so the handler need not unblock the signal.
-                     CallWithSigusr1Handler(handler,
+                     CallWithSignalHandler(handler,
                                             code,
                                             SA_NODEFER,
                                             static_cast<uint64_t>(getpid()),
@@ -367,7 +370,7 @@ TEST(GuestSignalHandlingGlibcTest, HandlersOnTwoStacksReturnInAnyOrder) {
             stacks->tid = GettidSyscall();
             stacks->other_stack = ToGuestAddr(other_stack) + sizeof(other_stack);
             stacks->other_pc = ToGuestAddr(&code[18]);
-            CallWithSigusr1Handler(
+            CallWithSignalHandler(
                 handler, code, SA_NODEFER, static_cast<uint64_t>(ToGuestAddr(stacks)));
             return nullptr;
           },
@@ -400,7 +403,7 @@ TEST(GuestSignalHandlingGlibcTest, HandlerReturnsToMaskInUcontext) {
                          0xd4000001,  // svc #0
                          0xd65f03c0,  // ret
                      };
-                     CallWithSigusr1Handler(handler,
+                     CallWithSignalHandler(handler,
                                             code,
                                             0,
                                             static_cast<uint64_t>(getpid()),
@@ -412,6 +415,110 @@ TEST(GuestSignalHandlingGlibcTest, HandlerReturnsToMaskInUcontext) {
   ASSERT_EQ(0, pthread_join(worker, nullptr));
   EXPECT_EQ(sigismember(&mask, SIGUSR1), 0);
   EXPECT_EQ(sigismember(&mask, SIGUSR2), 1);
+}
+
+void SendTwoSignals() {
+  syscall(SYS_tgkill, getpid(), GettidSyscall(), SIGUSR1);
+  syscall(SYS_tgkill, getpid(), GettidSyscall(), SIGUSR2);
+}
+
+struct alignas(16) TwoSignals {
+  uint64_t num_handled;  // 0
+  uint64_t x27;          // 8
+  uint64_t unused[2];
+  struct {
+    uint64_t signo;    // 0
+    uint64_t sigmask;  // 8, uc_sigmask
+    uint64_t sp;       // 16
+    uint64_t unused;
+  } handled[2];  // 32
+  // Set before.
+  void* alt_stack;
+  size_t alt_stack_size;
+};
+
+static_assert(offsetof(TwoSignals, x27) == 8);
+static_assert(offsetof(TwoSignals, handled) == 32);
+static_assert(sizeof(TwoSignals::handled) == 64);
+
+// Two signals arrive while host code runs that the guest has called. So both are in the queue when
+// the dispatcher gets there. It enters the handler of the first, and must come back for the second.
+void HandleTwoPendingSignals(TwoSignals* signals) {
+  pthread_t worker;
+  ASSERT_EQ(0, pthread_create(
+                   &worker,
+                   nullptr,
+                   [](void* arg) -> void* {
+                     InitBerberis();
+                     auto* signals = static_cast<TwoSignals*>(arg);
+                     WrapHostFunction(SendTwoSignals, "SendTwoSignals");
+                     alignas(16) static const uint32_t handler[] = {
+                         0xf94002a9,  // ldr x9, [x21] (num_handled)
+                         0x9100052a,  // add x10, x9, #1
+                         0xf90002aa,  // str x10, [x21]
+                         0x8b0916a9,  // add x9, x21, x9, lsl #5
+                         0xf940144a,  // ldr x10, [x2, #40] (uc_sigmask)
+                         0xa9022920,  // stp x0, x10, [x9, #32] (signo, sigmask)
+                         0x910003ea,  // mov x10, sp
+                         0xf900192a,  // str x10, [x9, #48] (sp)
+                         0xd280001b,  // mov x27, #0
+                         0xd65f03c0,  // ret
+                     };
+                     alignas(16) static const uint32_t code[] = {
+                         0xa9bf7bfd,  // stp x29, x30, [sp, #-16]!
+                         0xaa0003f5,  // mov x21, x0 (TwoSignals)
+                         0xd280015b,  // mov x27, #10
+                         0xd63f0020,  // blr x1 (SendTwoSignals)
+                         0xf90006bb,  // str x27, [x21, #8]
+                         0xa8c17bfd,  // ldp x29, x30, [sp], #16
+                         0xd65f03c0,  // ret
+                     };
+                     stack_t stack{};
+                     stack.ss_sp = signals->alt_stack;
+                     stack.ss_size = signals->alt_stack_size;
+                     stack.ss_flags = signals->alt_stack ? 0 : SS_DISABLE;
+                     int err = 0;
+                     EXPECT_TRUE(GetCurrentGuestThread()->SigAltStack(&stack, nullptr, &err));
+                     CallWithSignalHandler(handler,
+                                           code,
+                                           SA_ONSTACK,
+                                           static_cast<uint64_t>(ToGuestAddr(signals)),
+                                           static_cast<uint64_t>(ToGuestAddr(&SendTwoSignals)));
+                     return nullptr;
+                   },
+                   signals));
+  ASSERT_EQ(0, pthread_join(worker, nullptr));
+  ASSERT_EQ(signals->num_handled, 2u);
+  EXPECT_EQ(signals->x27, 10u);
+  EXPECT_EQ(signals->handled[0].signo, static_cast<uint64_t>(SIGUSR1));
+  EXPECT_EQ(signals->handled[1].signo, static_cast<uint64_t>(SIGUSR2));
+  // Neither blocks the other: the first handler had returned, and its mask was gone.
+  constexpr uint64_t kBoth = (1u << (SIGUSR1 - 1)) | (1u << (SIGUSR2 - 1));
+  EXPECT_EQ(signals->handled[0].sigmask & kBoth, 0u);
+  EXPECT_EQ(signals->handled[1].sigmask & kBoth, 0u);
+}
+
+TEST(GuestSignalHandlingGlibcTest, TwoPendingSignals) {
+  TwoSignals signals{};
+  HandleTwoPendingSignals(&signals);
+}
+
+TEST(GuestSignalHandlingGlibcTest, TwoPendingSignalsOnSmallestAltStack) {
+  constexpr size_t kMinSigStackSize = 5120;
+  ASSERT_EQ(GetGuest_MINSIGSTKSZ(), kMinSigStackSize);
+  alignas(16) static uint8_t memory[1024 + kMinSigStackSize];
+  memset(memory, 0xa5, sizeof(memory));
+  TwoSignals signals{};
+  signals.alt_stack = &memory[1024];
+  signals.alt_stack_size = kMinSigStackSize;
+  HandleTwoPendingSignals(&signals);
+  for (const auto& handled : signals.handled) {
+    EXPECT_GT(handled.sp, ToGuestAddr(&memory[1024]));
+    EXPECT_LT(handled.sp, ToGuestAddr(&memory[0]) + sizeof(memory));
+  }
+  for (size_t i = 0; i < 1024; i++) {
+    ASSERT_EQ(memory[i], 0xa5) << "written below the stack at " << i;
+  }
 }
 
 TEST(GuestSignalHandlingGlibcTest, SigAltStackAliasedInputAndOutput) {
