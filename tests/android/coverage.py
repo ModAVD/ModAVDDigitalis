@@ -439,7 +439,7 @@ def measured_counts(done):
     result = base_measured_counts(done)
     from custom_forwarding import callback_keys, window_keys
     from dynamic_forwarding import selected as dynamic_selected
-    from remaining_forwarding import callback_keys as ordinary_callbacks, AGGREGATE
+    from remaining_forwarding import callback_keys as ordinary_callbacks, AGGREGATE, D12_KEYS
     from c9_jni import cases as c9_jni_cases
     from c9_procs import cases as c9_proc_cases, GROUPS as c9_proc_groups
     from c10_receipts import entry_receipts as c10_entries
@@ -448,6 +448,7 @@ def measured_counts(done):
                            ("dynamic-procedure", dynamic_selected()),
                            ("ordinary-callback", ordinary_callbacks()),
                            ("aggregate-return", {AGGREGATE}),
+                           ("callback-structure-or-interface-table", D12_KEYS),
                            ("variable-contents", {key for key in done if key.startswith("var:")}),
                            ("from-other-cases", derived.keys() - {"app:ndk-tests-apk", "program:ndk-program-tests-dynamic"}),
                            ("jni-abi", set(c9_jni_cases())),
@@ -476,8 +477,8 @@ def collect_receipts(directory, image, declared, corrupt):
     custom_keys = custom_selected() & declared
     from dynamic_forwarding import receipts as dynamic_receipts, selected as dynamic_selected
     dynamic_keys = dynamic_selected() & declared
-    from remaining_forwarding import receipts as remaining_receipts, selected as remaining_selected
-    remaining_keys = remaining_selected() & declared
+    from remaining_forwarding import receipts as remaining_receipts, attempt_cases as remaining_cases
+    remaining_keys = set(remaining_cases()) & declared
     # Candidate C9 keys stay pending on the initial measurement. If a
     # reviewed later commit registers exact successful keys, only their
     # independent hosted raw receipts may count, never an address lookup
@@ -666,7 +667,7 @@ def collect_receipts(directory, image, declared, corrupt):
             errors.append(f"Missing/invalid ordinary graphics results: {exc}")
     if remaining_keys:
         try:
-            for row in remaining_receipts(directory / "android-mock-forwarding/remaining"):
+            for row in remaining_receipts(directory / "android-mock-forwarding/remaining", remaining_keys):
                 key = row["entry"]
                 if key not in remaining_keys or key in results:
                     errors.append(f"Duplicate/unassigned ordinary callback result: {key}")

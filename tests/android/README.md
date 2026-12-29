@@ -646,9 +646,13 @@ lookup/host identity, result, raw receipt and CI gates remain unchanged.
 
 ## Android program, app and callback cases (D12)
 
-These cases run in the jobs that were there before. None of them is in
-`checked.txt` yet, but each one has to give its expected value or have a
-registered known error, so a wrong value fails its job.
+These cases run in the jobs that were there before. Each one has to give its
+expected value or have a registered known error, so a wrong value fails its job.
+148 of the 151 forwarding and JNI entries are in `checked.txt`: they were equal
+in run [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148),
+and the summary computes them again from the raw output and process exit of
+every run. The other three are camera registrations, see below. The app,
+program and NDK cases are not registered yet.
 
 * App shard: an offscreen EGL frame, an asset, a bitmap, a surface, shared
   memory, and a pipe whose read end belongs to a `ParcelFileDescriptor`. In the
@@ -671,6 +675,9 @@ none. It never calls them.
 For `ACameraManager_openSharedCamera` the host must get the wrapper of the
 guest's `onClientSharedAccessPriorityChanged`; see `fields` in
 `d12-results.json`.
+In that first run the two extended registrations left both fields unset, and
+the shared callback did not reach the host. So these three entries stay pending
+until a run has measured the corrected product.
 
 `d12-known-wrong.json` holds the known errors of these cases, in the form of the
 C10 file `mock/c10-known-wrong.json`. It starts empty. Add an entry only from a
@@ -679,7 +686,9 @@ to the run. A case that then fails in another way, does not fail any more or
 does not finish is an error. A known error stays in `not-yet-tested.txt`.
 Negative controls cannot have an entry. `d12_known.py` lists the receipts.
 
-中文：D12 的用例都放在原有作业里，还没登记为已测，但值不对就会让所在作业失败。
+中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。转发和 JNI 的 151 条里，
+148 条按运行 52621461148 登记为已测，每次运行都从原始输出和退出码重算；相机的两条扩展注册
+和 `ACameraManager_openSharedCamera` 首轮量到产品错，留在待测，等修好后的运行量过再登记。
 `d12-known-wrong.json` 登记已知错，格式和 C10 的一样，一开始是空的，只按 CI 实测
 登记：现象变了、没了、修好了或没跑完，都算失败。登记过的仍留在待测名单。
 

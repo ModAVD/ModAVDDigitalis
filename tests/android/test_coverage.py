@@ -1507,7 +1507,7 @@ class CoveragePolicy(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/dynamic-manifest.json results/dynamic", workflow)
         self.assertIn("mock:builder custom-activity proc remaining-callback aggregate-return "
-                      "from-other-cases from-host-test whole-suite var typed-graphics; do", workflow)
+                      "from-other-cases from-host-test whole-suite var typed-graphics callback-structure itf; do", workflow)
         # Both follow-up generators modify the same test-only module; after
         # integration neither may hide the other's source or selected keys.
         from remaining_forwarding import selected as remaining_selected, add_test_sources as add_remaining
@@ -1753,6 +1753,63 @@ class CoveragePolicy(unittest.TestCase):
         actual, digest = d12_known.load()
         self.assertIsInstance(actual, dict)
         self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+    def test_d12_host_cases_count_only_from_their_raw_output(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        import remaining_forwarding as remaining
+        from remaining_forwarding import FILES, WORDS, attempt_cases, d12_audio, d12_camera, d12_heap
+        plan = attempt_cases()
+        callback = "forward:libcamera2ndk:ACameraDevice_createCaptureSession"
+        shared, table = d12_camera.SHARED_KEY, "itf:libOpenSLES:SLPlay::GetDuration"
+        heap, older = next(iter(d12_heap.CASES)), "forward:libaaudio:AAudioStreamBuilder_setDataCallback"
+        self.assertIn(table, d12_audio.ALL)
+        keys = {callback, shared, table, heap, older}
+
+        def raw(key, value=7, field="wrapped", null=True):
+            spec = plan[key]
+            name = f"{spec['suite']}.{spec['test']}"
+            encode = lambda word: f"2,1,{word:x}," + "0," * (WORDS - 3)
+            lines = [f"[ RUN      ] {name}"]
+            for i in (0, 1):
+                lines.append(f"C_REMAIN\t{key}\t{i}\t{encode(7)}\t{encode(value)}")
+                if value != 7:
+                    lines.append("a/fake.cc:12: Failure")
+                if key == shared:
+                    lines.append(f"D12_FIELD\t{spec['test']}\t{d12_camera.SHARED_FIELD}\t{i}\t{field}")
+            if null and key != heap:
+                lines.append(f"D12_NULL {spec['test']} 1")
+            lines.append(f"[{'OK' if value == 7 else 'FAILED':>8}  ] {name} (1 ms)")
+            return "\n".join(lines) + "\n"
+
+        def verdicts(accepted=keys, drop=None, exits=None, **changed):
+            with tempfile.TemporaryDirectory() as temp:
+                out = Path(temp)
+                (out / "manifest.json").write_text(json.dumps(
+                    {"cases": plan, "fixture_sha256": dict.fromkeys(FILES, "0" * 64)}))
+                (out / "statuses.json").write_text(json.dumps(dict.fromkeys(remaining.cases(), "observed")))
+                rows_ = {}
+                for key in keys:
+                    text = raw(key, **changed.get("texts", {}).get(key, {}))
+                    if key != drop:
+                        (out / f"{plan[key]['suite']}.{plan[key]['test']}.txt").write_text(text)
+                    if key != older:
+                        rows_[key] = {"exit": 0, "status": "observed", "verdict": "observed", **(exits or {}).get(key, {})}
+                (out / "d12-results.json").write_text(json.dumps({"known_wrong_sha256": "", "rows": rows_}))
+                return {row["entry"]: measurement_error(row["entry"], row, set())
+                        for row in remaining.receipts(out, accepted)}
+
+        self.assertEqual(verdicts(), dict.fromkeys(keys))
+        self.assertEqual(verdicts(accepted={table}), {table: None})
+        for key in (callback, shared, table, heap):
+            for change in ({"drop": key}, {"texts": {key: {"value": 8}}}, {"exits": {key: {"exit": 1}}},
+                           {"exits": {key: {"exit": -11}}}, {"exits": {key: {"status": "mismatch"}}},
+                           {"exits": {key: {"verdict": "known-wrong"}}}):
+                with self.subTest(key=key, change=change):
+                    found = verdicts(**change)
+                    self.assertTrue(found.pop(key).startswith("Unverified: "))
+                    self.assertEqual(found, dict.fromkeys(keys - {key}))
+        self.assertIsNotNone(verdicts(texts={shared: {"field": "empty"}})[shared])
+        self.assertIsNotNone(verdicts(texts={callback: {"null": False}})[callback])
 
     def test_d12_known_wrong_jni_case_reaches_the_c9_gate(self):
         import d12_known
@@ -2498,7 +2555,7 @@ class CoveragePolicy(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/remaining-manifest.json results/remaining", workflow)
         self.assertIn("custom-activity proc remaining-callback aggregate-return "
-                      "from-other-cases from-host-test whole-suite var typed-graphics; do", workflow)
+                      "from-other-cases from-host-test whole-suite var typed-graphics callback-structure itf; do", workflow)
 
     def test_custom_receipts_exact_vector_count_and_separate_methods(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
