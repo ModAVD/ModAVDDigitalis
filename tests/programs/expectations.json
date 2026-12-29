@@ -1,5 +1,6 @@
 {
   "cases": {
+    "s2-openat2-flags": {"argument":"s2-openat2-flags","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["syscall/openat2/O_DIRECTORY-regular-file-ENOTDIR","syscall/openat2/O_NOFOLLOW-symlink-ELOOP","syscall/openat2/O_DIRECTORY-owned-directory","syscall/openat2/ordinary-owned-directory-fd-relative-file"]},
     "d13-file-content": {"argument":"d13-file-content","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["syscall/openat2/ordinary-regular-file-content","syscall/fstat/proc-self-maps-fd-return","syscall/close/proc-self-maps-close-return","syscall/fstat/proc-self-maps-fd-after-reuse","syscall/close/proc-self-maps-close-fd-reuse-clears-bookkeeping","syscall/personality/query-only-current-mode"]},
     "d13-page-shapes": {"argument":"d13-page-shapes","category":"syscalls","exit":{"code":37},"covers_exit":[],"covers":["syscall/mremap/grow-blocked-existing-mapping","syscall/mprotect/owned-unmapped-range","syscall/mremap/DONTUNMAP-flag"]},
     "d13-child-observations": {"argument":"d13-child-observations","category":"threads-process-memory-order","exit":{"code":37},"covers_exit":[],"covers":["syscall/clone/CLONE_PIDFD","syscall/exit_group/exit-with-signal-pending","syscall/exit/last-thread-exit-status"]},
@@ -220,6 +221,13 @@
   "heavy_groups": ["lseek","fstat","fcntl","close"],
   "ordered_sb_additional_rounds": {"litmus-sb-dmb-warmed":16384,"litmus-sb-ldar-stlr-warmed":16384},
   "records": [
+    {"group":"s2-openat2-flags","syscall":"openat2","case":820,"thread":0,"round":0,"label":"s2-openat2-flags/openat2/820/t0/r0","description":"O_DIRECTORY on a regular file","expected":-20,"covers":["syscall/openat2/O_DIRECTORY-regular-file-ENOTDIR"],"nr":437},
+    {"group":"s2-openat2-flags","syscall":"openat2","case":821,"thread":0,"round":0,"label":"s2-openat2-flags/openat2/821/t0/r0","description":"O_NOFOLLOW on a symbolic link","expected":-40,"covers":["syscall/openat2/O_NOFOLLOW-symlink-ELOOP"],"nr":437},
+    {"group":"s2-openat2-flags","syscall":"openat2","case":822,"thread":0,"round":0,"label":"s2-openat2-flags/openat2/822/t0/r0","description":"O_DIRECTORY on a directory","expected":1,"covers":["syscall/openat2/O_DIRECTORY-owned-directory"],"nr":437},
+    {"group":"s2-openat2-flags","syscall":"openat2","case":823,"thread":0,"round":0,"label":"s2-openat2-flags/openat2/823/t0/r0","description":"type of the opened directory","expected":16384,"covers":["syscall/openat2/O_DIRECTORY-owned-directory"],"nr":437},
+    {"group":"s2-openat2-flags","syscall":"openat2","case":824,"thread":0,"round":0,"label":"s2-openat2-flags/openat2/824/t0/r0","description":"file relative to a directory descriptor","expected":1,"covers":["syscall/openat2/ordinary-owned-directory-fd-relative-file"],"nr":437},
+    {"group":"s2-openat2-flags","syscall":"openat2","case":825,"thread":0,"round":0,"label":"s2-openat2-flags/openat2/825/t0/r0","description":"its length","expected":8,"covers":["syscall/openat2/ordinary-owned-directory-fd-relative-file"],"nr":437},
+    {"group":"s2-openat2-flags","syscall":"openat2","case":826,"thread":0,"round":0,"label":"s2-openat2-flags/openat2/826/t0/r0","description":"its content","expected":2406448775844492659,"covers":["syscall/openat2/ordinary-owned-directory-fd-relative-file"],"nr":437},
     {"group":"d13-own-identity","syscall":"fchown","case":804,"thread":0,"round":0,"label":"d13-own-identity/fchown/804/t0/r0","description":"own-fd-owner-and-group","expected":0,"covers":["syscall/fchown/own-fd-owner-and-group"],"nr":55},
     {"group":"d13-own-identity","syscall":"fchown","case":805,"thread":0,"round":0,"label":"d13-own-identity/fchown/805/t0/r0","description":"own-fd-owner-and-group","expected":{"host_value":"d13-egid"},"covers":["syscall/fchown/own-fd-owner-and-group"],"nr":55},
     {"group":"d13-timer-status","syscall":"setitimer","case":801,"thread":0,"round":0,"label":"d13-timer-status/setitimer/801/t0/r0","description":"disarm-real-readback","expected":1,"covers":["syscall/setitimer/disarm-real-readback"],"nr":103},

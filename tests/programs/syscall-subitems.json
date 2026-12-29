@@ -1,5 +1,5 @@
 {
-  "openat2": ["syscall/openat2/directory-and-path-type-flags","syscall/openat2/final-component-resolution-options","syscall/openat2/ordinary-regular-file-content","syscall/openat2/ordinary-owned-directory-fd-relative-file"],
+  "openat2": ["syscall/openat2/O_DIRECTORY-regular-file-ENOTDIR","syscall/openat2/O_DIRECTORY-owned-directory","syscall/openat2/O_NOFOLLOW-symlink-ELOOP","syscall/openat2/ordinary-regular-file-content","syscall/openat2/ordinary-owned-directory-fd-relative-file"],
   "personality": ["syscall/personality/query-only-current-mode","syscall/personality/owned-child-mode-inheritance"],
   "rt_sigsuspend": ["syscall/rt_sigsuspend/temporarily-unblocked-owned-signal","syscall/rt_sigsuspend/own-pending-signal-mask-restored"],
   "futex_waitv": ["syscall/futex_waitv/own-word-already-differs","syscall/futex_waitv/owned-aligned-words-value-mismatch"],

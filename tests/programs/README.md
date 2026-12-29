@@ -1003,7 +1003,15 @@ both read back the actual metadata against the host-selected IDs. If no
 distinct supplementary group exists, the recorded oracle explicitly
 reports a same-group return/readback check, not a measured group change.
 
-Specialized filter, path-protection, and executable-path flag variants
-remain individually pending; the ordinary `openat2` content read does not
-claim coverage of those forms. The checker rejects overlapping or omitted
-inventory entries instead of crediting a parent merely for its first child.
+The checker rejects overlapping or omitted inventory entries instead of
+crediting a parent merely for its first child.
+
+## S2: remaining ordinary forms
+
+The cases are in `s2_cases.h`. They use the same native control as D13: the ARM
+job runs each of them once more with a wrong input, and the normal comparison
+has to refuse that receipt.
+
+- `s2-openat2-flags`: `O_DIRECTORY` on a file, `O_NOFOLLOW` on a symbolic link,
+  and a directory and a file below it that do open. These two flags have other
+  values on AArch64 than on x86-64.

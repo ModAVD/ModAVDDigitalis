@@ -21,6 +21,8 @@ import time
 
 MODES = ("interpret-only", "lite-translate-or-interpret", "two-gear")
 HERE = Path(__file__).resolve().parent
+# Native ARM runs these cases once more with a wrong input, see d13_negative.py.
+CONTROLLED = ("d13-", "s2-")
 LOCK_START = 0x100000005
 REQUEUE_GROUPS = ("futex-requeue", "futex-cmp-requeue")
 QUEUE_GROUPS = REQUEUE_GROUPS + ("futex-wake-op-queued",)
@@ -1457,7 +1459,7 @@ def run_groups(args):
             finally:
                 if lock is not None: os.close(lock)
         index[group] = entry
-        if args.mode == "native" and group.startswith("d13-"):
+        if args.mode == "native" and group.startswith(CONTROLLED):
             try:
                 entry["d13_negative"] = d13_module().run_control(args, group, cmd, prepare, ordinary_run)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -1736,7 +1738,7 @@ def compare(args):
         nrc, arc = ne.get("returncode"), ae.get("returncode")
         if args.mutate_exit == name: arc = (exit_value(g) + 1) & 255
         nerrors, aerrors = list(n["errors"]), list(a["errors"])
-        if name.startswith("d13-"):
+        if name.startswith(CONTROLLED):
             nerrors.extend(d13_module().inspect(args.native, name, ne, g, records,
                                                  transcript, resolve_expected, matches))
         if name in QUEUE_GROUPS:

@@ -227,9 +227,6 @@ syscall/openat/proc-self-maps-split-ranges
 syscall/openat/proc-self-maps-symlink-alias
 syscall/openat/proc-self-maps-unparsable-line
 syscall/openat/unknown-guest-flag-passthrough
-syscall/openat2/directory-and-path-type-flags
-syscall/openat2/final-component-resolution-options
-syscall/openat2/ordinary-owned-directory-fd-relative-file
 syscall/personality/owned-child-mode-inheritance
 syscall/pidfd_getfd
 syscall/pidfd_open/cloexec-flag-readback
