@@ -49,6 +49,7 @@ jint D12_JNI_CreateJavaVM(JavaVM** vm,JNIEnv** env,void* arg) {
 }
 jint D12_JNI_GetCreatedJavaVMs(JavaVM** vm,jsize n,jsize* size) {
   ++calls; observed={vm!=nullptr,Bits(n),size!=nullptr};
+  if(n==0 && size){ *size=0; return JNI_OK; }
   if(vm && n==1 && size){ *vm=&host_vm; *size=1; return JNI_OK; } return JNI_ERR;
 }
 template <typename F> void Check_JNI_CreateJavaVM(const char* key,int v,F wrapper) {
@@ -62,4 +63,8 @@ template <typename F> void Check_JNI_GetCreatedJavaVMs(const char* key,int v,F w
   wrapper(nullptr,&f.state); auto a=observed;
   Append(a,{calls,Bits(vm),Bits(n),f.Result<jint>()});
   Receipt(key,v,{1,1,1,1,Bits(guest_vm),1,Bits(JNI_OK)},a);
+  // No room for a VM: the count is zero and the buffer stays as it is.
+  Frame none; vm=nullptr; n=-1; none.Put(&vm); none.Put(static_cast<jsize>(0)); none.Put(&n);
+  wrapper(nullptr,&none.state);
+  EXPECT_EQ(vm,nullptr); EXPECT_EQ(n,0); EXPECT_EQ(none.Result<jint>(),Bits(JNI_OK));
 }

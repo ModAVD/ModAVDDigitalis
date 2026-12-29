@@ -66,11 +66,12 @@ void DoCustomTrampoline_JNI_GetCreatedJavaVMs(HostCode /* callee */, ProcessStat
       GuestParamsValues<decltype(JNI_GetCreatedJavaVMs)>(state);
   auto&& [ret] = GuestReturnReference<decltype(JNI_GetCreatedJavaVMs)>(state);
 
-  // There could be only one VM in Android.
+  // There could be only one VM in Android. A caller without room for it, often with a null buffer,
+  // gets a count of zero.
   JavaVM* host_vm;
-  ret = JNI_GetCreatedJavaVMs(&host_vm, 1, output_size);
+  ret = JNI_GetCreatedJavaVMs(&host_vm, input_size == 0 ? 0 : 1, output_size);
 
-  if (ret == JNI_ERR) {
+  if (ret == JNI_ERR || *output_size == 0) {
     return;
   }
 
