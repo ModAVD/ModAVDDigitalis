@@ -123,6 +123,7 @@ def validate():
     for t,meta in TYPES.items():
         fields=meta.get("members",[])
         by_name={m["name"]:m for m in fields}
+        if len(by_name)!=len(fields):raise ValueError(f"Duplicate public member: {t}")
         for m in fields:
             if m["name"]=="pNext" or meta.get("special") or m.get("special"):continue
             if m["depth"] and (not m["constant"] or (m["depth"]==2 and kind(m)!="texts")):
@@ -181,6 +182,11 @@ def structs():
             else:
                 small=any(k in n.lower() for k in ("count","index","level","layer"))
                 out.append(scalar_fill(m["base"],field,"p","slot",small))
+        if t=="VkConvertCooperativeVectorMatrixInfoNV":
+            out.extend(["x.srcSize=16;x.numRows=2;x.numColumns=2;x.srcStride=8;x.dstStride=8;",
+                        "x.srcComponentType=::VK_COMPONENT_TYPE_FLOAT32_KHR;x.dstComponentType=::VK_COMPONENT_TYPE_FLOAT32_KHR;",
+                        "x.srcLayout=::VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_ROW_MAJOR_NV;x.dstLayout=::VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_ROW_MAJOR_NV;",
+                        "if(!address_device&&!p.values.seed)x.dstData.hostAddress=nullptr;"])
         if t in ("VkImageToMemoryCopy","VkMemoryToImageCopy"):
             out.extend(["x.memoryRowLength=0;x.memoryImageHeight=0;",
                         "x.imageSubresource={::VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};",
@@ -204,6 +210,7 @@ def structs():
                 ref=linked(m);base=public(m["base"])
                 out.append(f"if(!p.values.output){field}=OwnedArray<{base}>(p,{length},slot,[&](auto& e,unsigned& cursor){{{scalar_fill(m['base'],'e','p','cursor')}}});")
                 out.append(f"else if({field}&&{length}<=3)for(unsigned j=0;j<{length};++j){{{scalar_fill(m['base'],field+'[j]','p','slot')}}}else if(!{field}&&x.{ref}==0)x.{ref}=2;")
+            elif special=="matrix_size":out.append(f"{field}=OwnedArray<size_t>(p,1,slot,[&](auto& e,unsigned&){{e=address_device||p.values.seed?16u:0u;}});")
             elif special=="representation":out.append(f"if(!p.values.output){field}=RepresentationData(p,slot);else WriteRepresentation(x,p);")
             elif special in ("pixels_input","pixels_output"):out.append(f"{field}=OwnedPixels(p,slot);")
             elif k=="text":out.append(f"{field}=OwnedText(p,slot);")
@@ -417,6 +424,8 @@ def emit_case(row,group,key,test,negative=False):
         o.extend(["}}"])
     o+=["return w;","}","void Output(){","Context p{Pattern{seed,1},variation,nullptr};","(void)p;"]
     for i,a in enumerate(args):
+        if a["base"]=="VkConvertCooperativeVectorMatrixInfoNV" and row["name"]=="vkConvertCooperativeVectorMatrixNV":
+            o.append(f"if(a{i}.data[0].pDstSize)*a{i}.data[0].pDstSize=16;");continue
         if a["base"]=="VkPresentInfoKHR":
             o.append(f"PresentResults(a{i}.data[0],seed);");continue
         if a["base"]=="VkCopyImageToMemoryInfo":
@@ -454,6 +463,8 @@ def emit_case(row,group,key,test,negative=False):
         o.extend(["}}"])
     o+=["Context p{Pattern{seed,1},variation,nullptr};","(void)p;"]
     for i,a in enumerate(args):
+        if a["base"]=="VkConvertCooperativeVectorMatrixInfoNV" and row["name"]=="vkConvertCooperativeVectorMatrixNV":
+            o.append(f"if(h{i}&&h{i}->pDstSize)*h{i}->pDstSize=16;");continue
         if a["base"]=="VkPresentInfoKHR":
             o.append(f"if(h{i})PresentResults(*h{i},seed);");continue
         if a["base"]=="VkCopyImageToMemoryInfo":
