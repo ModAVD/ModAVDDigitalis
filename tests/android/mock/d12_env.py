@@ -29,7 +29,12 @@ def source(api):
             original = (api/lib/"proxy"/fil).read_text()
             matches = re.findall(r"^void "+re.escape(binding)+r"\([^{}]*\)\s*\{.*?^\}",original,re.M|re.S)
             if len(matches) != 1: raise ValueError("Missing or duplicate product body "+name)
-            out.append(matches[0])
+            # Keep fake targets distinct from the real global declarations
+            # in jni.h (including argument-dependent lookup).
+            if name in {"JNI_CreateJavaVM","JNI_GetCreatedJavaVMs"}:
+                out.extend([f"#define {name} D12_{name}",matches[0],f"#undef {name}"])
+            else:
+                out.append(matches[0])
             out.append(f'TEST({SUITE},d12_{name}) {{ Init(); for(int v=0;v<2;++v) {{ Reset(v); '
                        f'Check_{name}("forward:{lib}:{name}",v,{binding}); }} }}')
             continue

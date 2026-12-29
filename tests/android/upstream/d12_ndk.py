@@ -3,16 +3,17 @@
 import hashlib
 import json
 import re
+import shlex
 import subprocess as sp
 import xml.etree.ElementTree as ET
 
 from . import check
 
 FILE = frozenset(["File.Mkstemp","File.Mkstemps","File.Fdopen","File.ReadWrite","File.PReadWrite","File.fileno","File.Ftell","File.Lseek","File.Ftruncate","File.Reopen","File.ODirectoryFlag","File.TempFile","File.Stat","File.PrintfScanf","File.PositionalPrintf","File.FdPrintf","File.GetPut","File.Feof","File.Ungetc","File.Setvbuf","File.SetBuffer","File.StringPrintfScanf","File.Select","File.Pipe","File.TempDir","File.Readdir","File.Getdents","File.Readdir_r","File.Rewinddir","File.Scandir","File.FlockAlwaysSucceeds","File.Funopen","File.UmaskActsSanely"])
-BIONIC = frozenset(["D12.Stack","D12.StackTop","D12.DetachedHandshake","D12.ThreadIdentity","D12.Scheduling","D12.SignalPayload","D12.Jumps","D12.Aligned","D12.Resize","D12.AllocatorXml","D12.Property","D12.TlsDtor","D12.HeapControlQuery","D12.Mutant","D12.FdPrintfAvailable"])
-# The source is shared with 32-bit ARM; the weak getdents entry point is not
-# defined on the supported arm64 ABI. Listing it does not execute its body.
-ACTIVE = (FILE | BIONIC) - {"File.Getdents"}
+BIONIC = frozenset(["D12.Stack","D12.StackTop","D12.DetachedHandshake","D12.ThreadIdentity","D12.Scheduling","D12.SignalPayload","D12.Jumps","D12.Aligned","D12.Resize","D12.AllocatorXml","D12.Property","D12.TlsDtor","D12.HeapControlQuery","D12.Mutant"])
+# The stock suite includes ARM32-only getdents and fdprintf symbols.
+# They are listed by GTest but neither exists in the supported ARM64 ABI.
+ACTIVE = (FILE | BIONIC) - {"File.Getdents", "File.FdPrintf"}
 
 
 def run(root, out, adb, stable):
@@ -33,12 +34,18 @@ def run(root, out, adb, stable):
         txt = "d12-" + case + ".txt"
         xml = check.REMOTE + "/d12-" + case + ".xml"
         try:
-            if case == "File.FdPrintf" and result.get("D12.FdPrintfAvailable") != "observed":
-                raise ValueError("fdprintf symbol not confirmed; did not invoke it")
             before = stable()
             try:
-                adb("shell", "timeout", "90", remote, "--gtest_color=no", "--gtest_filter=" + case,
-                    "--gtest_output=xml:" + xml, timeout=120, log=txt)
+                command = ["timeout", "90", remote, "--gtest_color=no",
+                           "--gtest_filter=" + case, "--gtest_output=xml:" + xml]
+                # Stock File.Select tests stdout read/write readiness. A
+                # write-only pipe is deterministic; do not make that test
+                # depend on whether adb's forwarded stdin is at EOF.
+                if case == "File.Select":
+                    adb("shell", "set -o pipefail; " + shlex.join(command) + " | cat",
+                        timeout=120, log=txt)
+                else:
+                    adb("shell", *command, timeout=120, log=txt)
                 failed = False
             except ValueError:
                 failed = True

@@ -137,7 +137,7 @@ IdRecord d12_ids[128]{{}};
             out.append(f'#define {k} (&d12_ids[{i+3}])')
         aliases=sorted(set(re.findall(r"\bGuest_(XA\w+)\b", get+" "+create)))
         for k in aliases: out.append(f"using Guest_{k}={k};")
-        for it in sorted(set(re.findall(r"Register(XA\w+Itf)Methods\(\*static_cast<",get))):
+        for it in sorted(set(re.findall(r"Register(XA\w+Itf)Methods\(\s*\*static_cast<",get))):
             token=1 if it=="XAEngineItf" else 2 if it=="XAPlayItf" else 3
             out.append(f"void Register{it}Methods({it} value) {{ ++d12_method_calls; d12_table_seen=CallbackWord(value); d12_selected={token}; }}")
     else:

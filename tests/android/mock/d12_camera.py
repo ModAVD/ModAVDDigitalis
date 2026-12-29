@@ -77,7 +77,8 @@ def source(api, overrides):
         out.append("};")
         if group==DEVICE:
             # This candidate claims only the two ordinary public notification slots.
-            # Never diagnose or call an optional field not initialized by the wrapper.
+            # The optional shared-client priority notification is not one
+            # of the ordinary state events exercised by these fixtures.
             groups[group]={k:v for k,v in groups[group].items() if k in ('onDisconnected','onError')}
         helper = one(rf"^{group}\*\s+ToHost{group}\([^{{}}]*\)\s*\{{.*?^\}}",
                      text, "actual " + group + " helper")

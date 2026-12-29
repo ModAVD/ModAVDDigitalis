@@ -1251,7 +1251,15 @@ class CoveragePolicy(unittest.TestCase):
                    d12_thermal.fixture(api,[0xd65f03c0]), d12_heap.source(api)]
         # The singleton word checks only translation-unit construction. The host
         # component job compiles and executes the real record-only thermal callback.
-        generated.extend(d12_audio.sources(api).values())
+        audio_sources=d12_audio.sources(api)
+        generated.extend(audio_sources.values())
+        maxal_source=(api/"libOpenMAXAL/proxy/maxal_translation.cc").read_text()
+        get_body=d12_audio.body(maxal_source,"DoCustomTrampoline_XAObject_GetInterface")
+        selected_methods=set(re.findall(r"\b(RegisterXA\w+ItfMethods)\s*\(",get_body))
+        definitions=set(re.findall(r"\bvoid\s+(RegisterXA\w+ItfMethods)\s*\(",
+                                   audio_sources[d12_audio.SOURCES[1]]))
+        self.assertIn("RegisterXAVideoDecoderCapabilitiesItfMethods",selected_methods)
+        self.assertTrue(selected_methods<=definitions,sorted(selected_methods-definitions))
         for lib,group in NORMAL.items():
             if not group:
                 continue
@@ -1267,6 +1275,14 @@ class CoveragePolicy(unittest.TestCase):
         env=d12_env.source(api)
         self.assertEqual(len(d12_env.cases()),33)
         self.assertIn("env_wrong_receiver",env)
+        for name in ("JNI_CreateJavaVM","JNI_GetCreatedJavaVMs"):
+            self.assertIn(f"#define {name} D12_{name}",env)
+            self.assertIn(f"#undef {name}",env)
+            self.assertIn(f"jint D12_{name}(",env)
+            self.assertNotIn(f"jint {name}(",env)
+        from upstream.d12_ndk import ACTIVE, FILE
+        self.assertEqual(len(ACTIVE & FILE),31)
+        self.assertEqual(FILE-ACTIVE,{"File.Getdents","File.FdPrintf"})
 
     def test_c9_candidate_inventory_and_actual_receipt_policy(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))

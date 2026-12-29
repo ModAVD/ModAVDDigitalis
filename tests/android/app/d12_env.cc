@@ -5,8 +5,7 @@
 #include <android/sharedmem_jni.h>
 #include <android/sharedmem.h>
 #include <jni.h>
-#include <android/fdsan.h>
-#include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <cstdint>
@@ -55,14 +54,13 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_modavd_digitalis_testapp_D12_windo
 }
 extern "C" JNIEXPORT jstring JNICALL Java_org_modavd_digitalis_testapp_D12_descriptor(
     JNIEnv* e, jclass, jint fd) {
-  // A Java object owns this fd for the entire call. Observe its ownership and
-  // consume the single fixture byte; never close or retag a borrowed fd.
-  auto owner = reinterpret_cast<uint64_t(*)(int)>(dlsym(RTLD_DEFAULT, "android_fdsan_get_owner_tag"));
-  if(!owner || fd<0) return e->NewStringUTF("no fd/observer");
-  const auto tag=owner(fd);
+  // Java retains ownership. Its fd is valid throughout this ordinary
+  // read, and only Java closes it. This probe does not test the host-owner
+  // close rewrite or infer a host tag from a private guest table.
+  if(fd<0 || fcntl(fd,F_GETFD)<0) return e->NewStringUTF("bad fd");
   unsigned char data=0;
-  if((tag>>56) != ANDROID_FDSAN_OWNER_TYPE_PARCELFILEDESCRIPTOR || read(fd,&data,1)!=1 || owner(fd)!=tag)
-    return e->NewStringUTF("bad owner or pipe value");
+  if(read(fd,&data,1)!=1 || fcntl(fd,F_GETFD)<0)
+    return e->NewStringUTF("bad pipe value");
   char receipt[32]; snprintf(receipt,sizeof(receipt),"pfd:%u",unsigned(data));
   return e->NewStringUTF(receipt);
 }

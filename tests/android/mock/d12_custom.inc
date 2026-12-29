@@ -44,10 +44,10 @@ template <typename F> void Check_AFileDescriptor_setFd(const char* key,int v,F w
   Append(e,{1}); Append(a,{calls}); Receipt(key,v,e,a);
 }
 // These final two accept VM OUT parameters, not input JNIEnv pointers.
-jint JNI_CreateJavaVM(JavaVM** vm,JNIEnv** env,void* arg) {
+jint D12_JNI_CreateJavaVM(JavaVM** vm,JNIEnv** env,void* arg) {
   ++calls; observed={vm!=nullptr,env!=nullptr,Bits(arg)}; return JNI_ERR;
 }
-jint JNI_GetCreatedJavaVMs(JavaVM** vm,jsize n,jsize* size) {
+jint D12_JNI_GetCreatedJavaVMs(JavaVM** vm,jsize n,jsize* size) {
   ++calls; observed={vm!=nullptr,Bits(n),size!=nullptr};
   if(vm && n==1 && size){ *vm=&host_vm; *size=1; return JNI_OK; } return JNI_ERR;
 }
