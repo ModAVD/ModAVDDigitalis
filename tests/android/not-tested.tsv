@@ -5,8 +5,6 @@
 # checked before can never move here (coverage.py).
 resolve:libandroid_runtime:*	1431	Platform library, not in the NDK and not in the public library list: an app's linker namespace cannot open it.
 forward:libandroid_runtime:*	1	Same library: an app cannot reach this forward.
-resolve:libwebviewchromium_plat_support:*	18	Loaded only by the system WebView provider, not in the NDK and not in the public library list.
-forward:libwebviewchromium_plat_support:*	17	Same library: an app cannot reach these forwards.
 resolve:libEGL:_Z*	41	C++ names internal to the platform library: libEGL.map.txt (frameworks/native ae266dcb706d) exports none, so dlsym fails on a real device too.
 resolve:libvulkan:_Z*	4	C++ names internal to the platform library: libvulkan.map.txt (frameworks/native ae266dcb706d) exports none, so dlsym fails on a real device too.
 var:libvulkan:_Z*	1	C++ vtable internal to the platform library, not public data.

@@ -15,7 +15,7 @@ from coverage import names, not_tested_items, not_tested_rows, returned_rows, ve
 LIBS = ("libc", "libm", "libandroid",
         "libEGL", "libGLESv1_CM", "libGLESv2", "libGLESv3", "libOpenMAXAL", "libOpenSLES", "libaaudio",
         "libamidi", "libbinder_ndk", "libcamera2ndk", "libjnigraphics", "libmediandk", "libnativehelper",
-        "libnativewindow", "libneuralnetworks", "libvulkan")
+        "libnativewindow", "libneuralnetworks", "libvulkan", "libwebviewchromium_plat_support")
 KEY = re.compile(r"^(resolve|var):(" + "|".join(LIBS) + r"):([^:\s]+)$")
 ENVIRON = "var:libc:environ"
 
