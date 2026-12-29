@@ -21,6 +21,32 @@
 
 namespace berberis {
 
+// The two JITs pass a decoded instruction in a single 32-bit immediate.
+// A scalar pairwise instruction is a reduction of two input lanes.
+struct HalfMinMaxArgs {
+  enum Form : uint8_t { kElementwise, kPairwise, kReduce };
+  uint8_t rd;
+  uint8_t rn;
+  uint8_t rm;
+  uint8_t lanes : 4;
+  uint8_t is_min : 1;
+  Form form : 3;
+};
+static_assert(sizeof(HalfMinMaxArgs) == sizeof(uint32_t));
+
+// Decoded half comparisons produce one all-ones or all-zero mask per lane.
+// Both JITs can pass the descriptor as one immediate.
+struct HalfMaskArgs {
+  enum Predicate : uint8_t { kEq, kGe, kGt, kLe, kLt };
+  uint8_t rd;
+  uint8_t rn;
+  uint8_t rm;
+  uint8_t lanes : 4;
+  Predicate predicate : 3;
+  uint8_t zero : 1;
+};
+static_assert(sizeof(HalfMaskArgs) == sizeof(uint32_t));
+
 // This class expresses the semantics of ARM64 instructions by calling a sequence of
 // SemanticsListener callbacks.
 template <class SemanticsListener>
@@ -54,6 +80,13 @@ class SemanticsPlayer {
       // When S is not set, Rd=31 means SP.
       SetRegOrSp(args.dst, result);
     }
+  }
+
+  // Both operands use ZR for register 31, unlike the adjacent tagged adds.
+  void UnsignedMinMaxImm(const typename Decoder::UnsignedMinMaxImmArgs& args) {
+    Register src = GetRegOrZero(args.src);
+    Register result = listener_->UnsignedMinMaxImm(args.is_64bit, args.is_min, src, args.imm);
+    SetRegOrIgnore(args.dst, result);
   }
 
   // ADDG/SUBG (add/subtract immediate, with tags).
@@ -152,6 +185,20 @@ class SemanticsPlayer {
   void CompareAndBranch(const typename Decoder::CompareAndBranchArgs& args) {
     Register src = GetRegOrZero(args.src);
     listener_->CompareAndBranch(args.is_nonzero, args.is_64bit, src, args.offset);
+  }
+
+  void CmpBranch(const typename Decoder::CmpBranchArgs& args) {
+    Register lhs = GetRegOrZero(args.rt);
+    Register rhs = args.immediate ? listener_->GetImm(args.operand) : GetRegOrZero(args.operand);
+    if (args.width < 32) {
+      // CBB and CBH compare the low byte or halfword of both registers.
+      using C = typename Decoder::Condition;
+      using B = typename Decoder::BitfieldOpcode;
+      const auto extend = args.cond == C::kGt || args.cond == C::kGe ? B::kSbfm : B::kUbfm;
+      lhs = listener_->Bitfield(extend, false, lhs, lhs, 0, args.width - 1);
+      rhs = listener_->Bitfield(extend, false, rhs, rhs, 0, args.width - 1);
+    }
+    listener_->CmpBranch(args.cond, args.width == 64, lhs, rhs, args.offset);
   }
 
   void TestAndBranch(const typename Decoder::TestAndBranchArgs& args) {
@@ -534,6 +581,27 @@ class SemanticsPlayer {
   }
 
   void AdvSimdThreeSame(const typename Decoder::AdvSimdThreeSameArgs& args) {
+    using O = typename Decoder::AdvSimdThreeSameOpcode;
+    if (args.is_fp16) {
+      const auto op = args.opcode;
+      const bool pair = op == O::kFmaxnmpV || op == O::kFminnmpV;
+      if (pair || op == O::kFmaxnmV || op == O::kFminnmV) {
+        return listener_->HalfMinMaxNumber(
+            {args.rd, args.rn, args.rm, static_cast<uint8_t>(args.q ? 8 : 4),
+             op == O::kFminnmV || op == O::kFminnmpV,
+             pair ? HalfMinMaxArgs::kPairwise : HalfMinMaxArgs::kElementwise});
+      }
+      auto emit = [&](HalfMaskArgs::Predicate predicate) {
+        listener_->HalfCompareMask(
+            {args.rd, args.rn, args.rm, static_cast<uint8_t>(args.q ? 8 : 4), predicate, false});
+      };
+      switch (args.opcode) {
+        case O::kFcmeqV: return emit(HalfMaskArgs::kEq);
+        case O::kFcmgtV: return emit(HalfMaskArgs::kGt);
+        case O::kFcmgeV: return emit(HalfMaskArgs::kGe);
+        default: break;
+      }
+    }
     listener_->AdvSimdThreeSame(args);
   }
 
@@ -618,6 +686,12 @@ class SemanticsPlayer {
     listener_->AdvSimdSingleStruct(args);
   }
 
+  void Rmif(uint8_t rn, uint8_t shift, uint8_t mask) {
+    if (mask != 0) {
+      listener_->Rmif(GetRegOrZero(rn), shift, mask);
+    }
+  }
+
   void AddSubWithCarry(uint8_t rd, uint8_t rn, uint8_t rm, bool is_64bit, bool is_sub, bool set_flags) {
     Register src1 = GetRegOrZero(rn);
     Register src2 = GetRegOrZero(rm);
@@ -657,6 +731,10 @@ class SemanticsPlayer {
   }
 
   void FpDataProc2(const typename Decoder::FpDataProc2Args& args) {
+    if (args.ftype == 0b11 && (args.opcode == 0b0110 || args.opcode == 0b0111)) {
+      return listener_->HalfMinMaxNumber(
+          {args.rd, args.rn, args.rm, 1, args.opcode == 0b0111, HalfMinMaxArgs::kElementwise});
+    }
     listener_->FpDataProc2(args);
   }
 
@@ -669,18 +747,71 @@ class SemanticsPlayer {
   }
 
   void AdvSimdTwoRegMisc(const typename Decoder::AdvSimdTwoRegMiscArgs& args) {
+    using O = typename Decoder::AdvSimdTwoRegMiscOpcode;
+    if (args.is_fp16 && (args.opcode == O::kFmaxnmv || args.opcode == O::kFminnmv)) {
+      return listener_->HalfMinMaxNumber(
+          {args.rd, args.rn, args.rn, static_cast<uint8_t>(args.q ? 8 : 4),
+           args.opcode == O::kFminnmv, HalfMinMaxArgs::kReduce});
+    }
+    if (args.is_fp16) {
+      auto emit = [&](HalfMaskArgs::Predicate predicate) {
+        listener_->HalfCompareMask(
+            {args.rd, args.rn, args.rn, static_cast<uint8_t>(args.q ? 8 : 4), predicate, true});
+      };
+      switch (args.opcode) {
+        case O::kCmeqZero: return emit(HalfMaskArgs::kEq);
+        case O::kCmgtZero: return emit(HalfMaskArgs::kGt);
+        case O::kCmgeZero: return emit(HalfMaskArgs::kGe);
+        case O::kCmleZero: return emit(HalfMaskArgs::kLe);
+        case O::kCmltZero: return emit(HalfMaskArgs::kLt);
+        default: break;
+      }
+    }
     listener_->AdvSimdTwoRegMisc(args);
   }
 
   void AdvSimdScalarTwoRegMisc(const typename Decoder::AdvSimdScalarTwoRegMiscArgs& args) {
+    if (args.is_fp16) {
+      using O = typename Decoder::AdvSimdScalarTwoRegMiscOpcode;
+      auto emit = [&](HalfMaskArgs::Predicate predicate) {
+        listener_->HalfCompareMask(
+            {args.rd, args.rn, args.rn, 1, predicate, true});
+      };
+      switch (args.opcode) {
+        case O::kFcmeqZero: return emit(HalfMaskArgs::kEq);
+        case O::kFcmgtZero: return emit(HalfMaskArgs::kGt);
+        case O::kFcmgeZero: return emit(HalfMaskArgs::kGe);
+        case O::kFcmleZero: return emit(HalfMaskArgs::kLe);
+        case O::kFcmltZero: return emit(HalfMaskArgs::kLt);
+        default: break;
+      }
+    }
     listener_->AdvSimdScalarTwoRegMisc(args);
   }
 
   void AdvSimdScalarThreeSame(const typename Decoder::AdvSimdScalarThreeSameArgs& args) {
+    if (args.is_fp16) {
+      using O = typename Decoder::AdvSimdScalarThreeSameOpcode;
+      auto emit = [&](HalfMaskArgs::Predicate predicate) {
+        listener_->HalfCompareMask(
+            {args.rd, args.rn, args.rm, 1, predicate, false});
+      };
+      switch (args.opcode) {
+        case O::kFcmeq: return emit(HalfMaskArgs::kEq);
+        case O::kFcmgt: return emit(HalfMaskArgs::kGt);
+        case O::kFcmge: return emit(HalfMaskArgs::kGe);
+        default: break;
+      }
+    }
     listener_->AdvSimdScalarThreeSame(args);
   }
 
   void AdvSimdScalarPairwise(const typename Decoder::AdvSimdScalarPairwiseArgs& args) {
+    using O = typename Decoder::AdvSimdScalarPairwiseOpcode;
+    if (args.is_fp16 && (args.opcode == O::kFmaxnmpScalar || args.opcode == O::kFminnmpScalar)) {
+      return listener_->HalfMinMaxNumber(
+          {args.rd, args.rn, args.rn, 2, args.opcode == O::kFminnmpScalar, HalfMinMaxArgs::kReduce});
+    }
     listener_->AdvSimdScalarPairwise(args);
   }
 

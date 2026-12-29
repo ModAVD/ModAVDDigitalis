@@ -3308,4 +3308,3 @@ insn {"key":"d9fd2498","mode":"two-gear","case":3,"input":"3a689c0d7346e395fde1f
 # A7 numerical errors, including the entire frame for IRG.
 insn {"table":"a7-known-values.tsv","count":2980,"modes":["interpret-only","lite-translate-or-interpret","two-gear"],"reason":"Translator miscalculates SHA512H, SHA512H2, SM3PARTW2, SM3TT1A, SM3TT1B: physical Arm and QEMU agree, all three guest modes return the same wrong Vd. CI runs 52199288442, 52203824447, 52259342933."}
 insn {"table":"a7-known-mte-frames.tsv","count":1,"modes":["interpret-only","lite-translate-or-interpret","two-gear"],"reason":"Translator miscalculates IRG with all tags excluded (returns the source unchanged): physical Arm and QEMU agree on tag 0. CI runs 52250665066, 52259342933."}
-insn {"table":"known-state-values.tsv","count":54,"reason":"RMIF runs as ADCS X9,X26,X5; UMAX and UMIN immediate run as ADDG (run 52372231883)"}

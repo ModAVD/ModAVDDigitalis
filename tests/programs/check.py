@@ -750,6 +750,21 @@ def kill_own_group(proc):
         pass
 
 
+def main_thread_cpu_ticks(pid):
+    """utime + stime of the main thread alone, without the runtime's other threads."""
+    fields = Path(f"/proc/{pid}/task/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(fields[11]) + int(fields[12])
+
+
+def wait_for_cpu_time(proc, until, ticks=5):
+    """Wait until the main thread of our own Popen has run for this long from now on."""
+    start = main_thread_cpu_ticks(proc.pid)
+    while main_thread_cpu_ticks(proc.pid) < start + ticks:
+        if proc.poll() is not None or time.monotonic() >= until:
+            raise RuntimeError("own hot loop did not use the CPU after its marker")
+        time.sleep(0.01)
+
+
 def deliver_hot_signal(proc, work, oracle, profile_started):
     """Ordinary asynchronous SIGUSR1 to our own hot-loop Popen only."""
     mode = oracle["hot-signal-mode"]
@@ -760,8 +775,10 @@ def deliver_hot_signal(proc, work, oracle, profile_started):
             raise RuntimeError("own hot-loop marker missing")
         time.sleep(0.01)
     # The marker is immediately followed by entering a local computation loop.
-    # The handler also returns the exact saved PC delta against its symbols.
-    time.sleep(0.05)
+    # That takes CPU time, and the thread may not get a CPU for a while: do not
+    # guess from the clock. The handler also returns the exact saved PC delta
+    # against its symbols.
+    wait_for_cpu_time(proc, until)
     proof = None
     if mode == "two-gear":
         path = Path(f"/data/local/tmp/perf-{proc.pid}.map")

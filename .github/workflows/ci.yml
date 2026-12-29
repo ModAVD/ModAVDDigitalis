@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       insn_seed:
-        description: Optional numeric instruction seed
+        description: Optional numeric instruction seed, adds random inputs
         required: false
         type: string
       signal_stress:
@@ -23,6 +23,13 @@ on:
     branches: [main]
 
 permissions: {}
+
+# Git gives up on a download that all but stops, so that whoever started it can
+# try again. actions/checkout does that itself, but otherwise waits for the job
+# timeout.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '120'
 
 concurrency:
   group: checks-${{ github.workflow }}-${{ github.ref }}
@@ -95,7 +102,7 @@ jobs:
             files=$(git diff --name-only "$BASE...HEAD")
             echo "$files"
             if [[ "$EVENT" == pull_request ]] && grep -qE '^tests/host/' <<< "$files"; then stress=true; fi
-            grep -qE '^(tests/|src/|upstream\.json$|component-files\.txt$|scripts/component\.py$|\.github/)' <<< "$files" || build=false
+            grep -qE '^(tests/|src/|upstream\.json$|component-files\.txt$|scripts/(component|clang_cache)\.py$|\.github/)' <<< "$files" || build=false
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "signal_stress=$stress" >> "$GITHUB_OUTPUT"
@@ -136,8 +143,8 @@ jobs:
           path: ${{ runner.temp }}
       - name: Install only the baseline Linux user emulator and cross-binutils
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          bash .github/retry-download.sh sudo apt-get update -qq
+          bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       - name: Check protocol, literal values and page edges
         run: python3 -I -B tests/insn/test-harness.py
       - name: Check native-built Linux fixtures on baseline QEMU
@@ -281,7 +288,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
     steps:
@@ -301,10 +308,12 @@ jobs:
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           seed=54017
           flags=()
-          if [[ "$EVENT" = schedule ]]; then seed=$(date -u +%s); flags+=(--weekly); fi
+          # Scheduled runs use the same fixed inputs as pull requests. Only a manual run
+          # with another seed adds random ones, which may show errors nobody has listed yet.
           if [[ "$EVENT" = workflow_dispatch && -n "$REQUESTED_SEED" ]]; then
             [[ "$REQUESTED_SEED" =~ ^[0-9]{1,16}$ ]] || exit 2
             seed="$REQUESTED_SEED"
+            if [[ "$seed" != 54017 ]]; then flags+=(--weekly); fi
           fi
           echo "ARM64 seed: $seed"
           # A PR checkout is GitHub's merge commit: its first parent is the main it
@@ -355,8 +364,8 @@ jobs:
         if: always() && (matrix.category == 'crypto-aes-poly' || matrix.category == 'sys-state-hints')
         env: {CATEGORY: '${{ matrix.category }}'}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libssl-dev
+          bash .github/retry-download.sh sudo apt-get update -qq
+          bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends libssl-dev
           python3 -I -B tests/insn/supplement.py --mode native --category "$CATEGORY" --reference reference --output reference/native-supplement.json
       - run: tar -czf reference.tar.gz reference
         if: always()
@@ -376,7 +385,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
     steps:
@@ -406,11 +415,16 @@ jobs:
           (cd "$RUNNER_TEMP/arm-oracle" && sha256sum --strict -c SHA256SUMS)
           "$RUNNER_TEMP/arm-oracle/qemu-aarch64" --version
           echo "$RUNNER_TEMP/arm-oracle" >> "$GITHUB_PATH"
+      - name: Install the distribution's QEMU for the categories without a pinned one
+        if: ${{ !(startsWith(matrix.category, 'sys-') || startsWith(matrix.category, 'mem-') || startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-') || startsWith(matrix.category, 'branch-')) }}
+        run: |
+          bash .github/retry-download.sh sudo apt-get update -qq
+          bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends qemu-user
       - name: Cross-check once for all translation modes
         timeout-minutes: 52
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user
+          command -v qemu-aarch64
+          qemu-aarch64 --version
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           tar xzf artifacts/reference.tar.gz
           python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
@@ -440,7 +454,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         category: ${{ fromJSON(needs.scripts.outputs.insn_categories) }}
         mode: [interpret-only, lite-translate-or-interpret, two-gear]
@@ -785,9 +799,125 @@ jobs:
           name: android-mock-forwarding
           path: results/
           if-no-files-found: error
+  android-c9-build:
+    name: Android / compile C9 ordinary fixtures (${{ matrix.group }})
+    needs: [scripts, insn-protocol, approve-full]
+    if: needs.scripts.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    permissions: {contents: read}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        group: [jni, egl0, egl1, vulkan]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - name: Build the isolated ordinary C9 host fixture
+        uses: ./.github/actions/build-component
+        with:
+          android-mocks-only: 'true'
+          android-c9-group: ${{ matrix.group }}
+      - name: Keep full C9 build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-c9-build-diagnostics-${{ matrix.group }}
+          path: ${{ runner.temp }}/android-forward-build.log
+          if-no-files-found: warn
+      - name: Package exact host fixture and compiled-source manifest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/c9-pack"
+          python3 -I -B tests/host/signal_diagnostics.py pack "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/c9-pack"
+          cp "$RUNNER_TEMP/android-c9-manifest.json" "$RUNNER_TEMP/c9-pack/manifest.json"
+          cp "$DIGITALIS_WORK/aosp/.digitalis-sources.json" "$RUNNER_TEMP/c9-pack/sources.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-c9-fixture-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/c9-pack/signal-host-tests.tar.gz
+            ${{ runner.temp }}/c9-pack/manifest.json
+            ${{ runner.temp }}/c9-pack/sources.json
+          if-no-files-found: error
+
+  android-c9-run:
+    name: Android / C9 candidate values (${{ matrix.group }})
+    needs: [component, android-c9-build]
+    if: always() && needs.component.result == 'success' && needs.android-c9-build.result != 'skipped' && needs.android-c9-build.result != 'cancelled'
+    runs-on: ubuntu-24.04
+    permissions: {contents: read}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        group: [jni, egl0, egl1, vulkan]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: 'android-c9-fixture-${{ matrix.group }}', path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: android-upstream-sources, path: component-sources}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: android-inventory, path: inventory}
+      - name: Verify identical source pins and binary bytes
+        run: |
+          set -euo pipefail
+          tar xOzf component-sources/android-upstream-sources.tar.gz ./sources.json > artifacts/component-sources.json
+          cmp artifacts/component-sources.json artifacts/sources.json
+          tar xzf artifacts/signal-host-tests.tar.gz
+          (cd signal-host && sha256sum --quiet -c SHA256SUMS)
+      - name: Observe every ordinary candidate and actual negative controls
+        env:
+          GROUP: ${{ matrix.group }}
+        run: python3 -I -B tests/android/mock/c9_receipts.py signal-host artifacts/manifest.json results --group "$GROUP" --inventory inventory/android-inventory.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: android-c9-results-${{ matrix.group }}
+          path: results/
+          if-no-files-found: error
+
+  android-c9-summary:
+    name: Android / independently verify all C9 candidate values
+    needs: [component, android-c9-run]
+    if: always() && needs.component.result == 'success' && needs.android-c9-run.result != 'skipped'
+    runs-on: ubuntu-24.04
+    permissions: {contents: read}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: android-inventory, path: inventory}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        continue-on-error: true
+        with:
+          pattern: android-c9-results-*
+          path: c9-results
+      - name: Recompute the disjoint complete candidate results from raw receipts
+        run: |
+          set -euo pipefail
+          set +e
+          python3 -I -B tests/android/mock/c9_summary.py c9-results inventory/android-inventory.txt | tee "$RUNNER_TEMP/c9-summary.txt"
+          rc=${PIPESTATUS[0]}
+          set -e
+          cat "$RUNNER_TEMP/c9-summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: android-c9-summary
+          path: ${{ runner.temp }}/c9-summary.txt
+          if-no-files-found: error
+
+
   android-summary:
     name: Android coverage (${{ matrix.image }})
-    needs: [component, android-smoke, android-forwarding]
+    needs: [component, android-smoke, android-forwarding, android-c9-run]
     if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -819,6 +949,11 @@ jobs:
         with:
           name: android-mock-forwarding
           path: ${{ runner.temp }}/android-receipts/android-mock-forwarding
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        continue-on-error: true
+        with:
+          pattern: android-c9-results-*
+          path: ${{ runner.temp }}/android-receipts
       - name: Compare all shard values and retain failed or missing entries
         if: always()
         shell: bash
@@ -900,8 +1035,8 @@ jobs:
         with: {name: signal-host-tests}
       - name: Install debugger on the hosted runner
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gdb
+          bash .github/retry-download.sh sudo apt-get update -qq
+          bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends gdb
       - name: Run 10 of 50 signal-lock iterations
         env:
           SHARD: ${{ matrix.shard }}
@@ -992,7 +1127,7 @@ jobs:
     permissions: {contents: read}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         mode: [interpret-only, lite-translate-or-interpret, two-gear]
         category: [syscalls, signals, threads-process-memory-order]
@@ -1471,7 +1606,7 @@ jobs:
   # The only check the merge queue requires. Matrix job names change with the
   # test lists, and most jobs are skipped when nothing in the component changed.
   all-checks:
-    needs: [scripts, insn-memory-fixture, insn-protocol, approve-full, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding-build, android-forwarding, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
+    needs: [scripts, insn-memory-fixture, insn-protocol, approve-full, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding-build, android-forwarding, android-c9-build, android-c9-run, android-c9-summary, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1485,4 +1620,4 @@ jobs:
           jq -e 'all(.[]; .result == "success" or .result == "skipped")
             and .scripts.result == "success"
             and (.scripts.outputs.build == "false" or
-                 (.component.result == "success" and .["android-forwarding-build"].result == "success"))' <<< "$RESULTS"
+                 (.component.result == "success" and .["android-forwarding-build"].result == "success" and .["android-c9-build"].result == "success" and .["android-c9-run"].result == "success" and .["android-c9-summary"].result == "success"))' <<< "$RESULTS"

@@ -54,7 +54,7 @@ An item genuinely removed from pinned sources (or an intentionally retired devic
 
 ## Android app shard (batch 2)
 
-The fixed and scheduled-latest images now use two independent KVM jobs, each downloading the same component artifact: `boot` retains the freestanding explicit-runner test; `app` uses only a newly created SDK debug AVD's documented writable-system / adb root / adb remount path. It checks the stock identity first, copies exactly the verified component paths (plus the narrow stock binfmt-runner compatibility path used by the Manager), installs the corresponding Android file contexts, changes the unique native bridge build property and reboots. It does not change SELinux policy, invoke a separate verity command, or touch a physical device. The ordinary SDK remount on this disposable userdebug image itself reports verity disabled and overlayfs enabled; that real receipt is retained. A normal remount failure is reported rather than worked around. Both shards use the supported SDK software renderer, 4 GiB RAM and the experimentally verified `-feature GLDirectMem,HasSharedSlotsHostMemoryAllocator -verbose` configuration. The native API 37 mapper *requires* the DMA extension: its fatal-if assertion condition is true when the DMA flag is missing. In the stock-AVD fork-only diagnostic matrix (SDK emulator 37.3.10, API 37.0 Google APIs x86_64 revision 8), both renderer controls disabled both gfxstream features automatically, did not report the extension and reproduced the native SurfaceFlinger assertion. With both features explicitly enabled, each rendering mode kept all three platform PIDs stable, had empty crash buffers and reported the DMA, direct-memory and shared-slot extension tokens in the guest GLES list. This was an SDK environment result independent of Digitalis; the temporary diagnostic workflow is not part of this PR. CI requires the raw final `gfxstreamFeature` values (both 1) and the enabled override lines from the actual verbose emulator log, and verifies all three extension tokens in raw `dumpsys SurfaceFlinger` output. For each boot, including the stock boot before installing the bridge and any planned reboot, the receipt records the SurfaceFlinger, system_server and zygote64 PIDs and boot ID at start and end, plus both crash buffers and guest extension dumps. The full process snapshot (PID, PPID, NAME, ARGS), clock/boot ID and raw Zygote log accompany each endpoint. Identify only the unique init-owned primary zygote, require system_server to be its child and SurfaceFlinger to be uniquely init-owned. A second zygote-named process counts as a normal fork only if its PPID is the same primary and that primary logged its exact child PID; unknown candidates, a second primary or a changed main PID fail. This is needed because a just-forked app is still named `zygote64` until it specializes. Before an intentional reboot, the earlier boot's health evidence must pass and is retained; the next boot must have a different boot ID. A crash before the bridge-install reboot cannot disappear into the next boot's results. Missing evidence, changed PID or any platform crash is an environment failure, not a passed ARM value. A target/fixture error with a stable platform is reported separately. The app shard waits for stable platform services and records failures immediately, without retrying a failed case. Verify the default bridge from the actual zygote's namespace hashes, live maps, property and binfmt interpreter hash before doing any APK testing: a stock-translator result is never credited to Digitalis.
+The fixed and scheduled-latest images now use two independent KVM jobs, each downloading the same component artifact: `boot` retains the freestanding explicit-runner test; `app` uses only a newly created SDK debug AVD's documented writable-system / adb root / adb remount path. It checks the stock identity first, copies exactly the verified component paths (plus the narrow stock binfmt-runner compatibility path used by the Manager), installs the corresponding Android file contexts, changes the unique native bridge build property and reboots. It does not change SELinux policy, invoke a separate verity command, or touch a physical device. The ordinary SDK remount on this disposable userdebug image itself reports verity disabled and overlayfs enabled; that real receipt is retained. A normal remount failure is reported rather than worked around. Both shards use the supported SDK software renderer, 4 GiB RAM and the experimentally verified `-feature GLDirectMem,HasSharedSlotsHostMemoryAllocator -verbose` configuration. The native API 37 mapper *requires* the DMA extension: its fatal-if assertion condition is true when the DMA flag is missing. In the stock-AVD fork-only diagnostic matrix (SDK emulator 37.3.10, API 37.0 Google APIs x86_64 revision 8), both renderer controls disabled both gfxstream features automatically, did not report the extension and reproduced the native SurfaceFlinger assertion. With both features explicitly enabled, each rendering mode kept all three platform PIDs stable, had empty crash buffers and reported the DMA, direct-memory and shared-slot extension tokens in the guest GLES list. This was an SDK environment result independent of Digitalis; the temporary diagnostic workflow is not part of this PR. CI requires the raw final `gfxstreamFeature` values (both 1) and the enabled override lines from the actual verbose emulator log, and verifies all three extension tokens in raw `dumpsys SurfaceFlinger` output. For each boot, including the stock boot before installing the bridge and any planned reboot, the receipt records the SurfaceFlinger, system_server and zygote64 PIDs and boot ID at start and end, plus both crash buffers and guest extension dumps. The full process snapshot (PID, PPID, NAME, ARGS), clock/boot ID and raw Zygote log accompany each endpoint. Identify only the unique init-owned primary zygote, require system_server to be its child and SurfaceFlinger to be uniquely init-owned. A second zygote-named process counts as a normal fork only if its PPID is the same primary and that primary logged its exact child PID; unknown candidates, a second primary or a changed main PID fail. This is needed because a just-forked app is still named `zygote64` until it specializes. Its fork can reach the log a moment after it is in the process table: if that record is all that is missing, only the Zygote log is read again, at most three times at one-second intervals, and the last one is kept as the evidence. The process table is not taken again, and a record that never comes still fails. Before an intentional reboot, the earlier boot's health evidence must pass and is retained; the next boot must have a different boot ID. `adb reboot` itself may lose the connection before the answer arrives, which alone is not a failure: only the new boot ID proves the restart, and without it the shard fails after 360 seconds. Any other `adb reboot` error fails at once. A crash before the bridge-install reboot cannot disappear into the next boot's results. Missing evidence, changed PID or any platform crash is an environment failure, not a passed ARM value. A target/fixture error with a stable platform is reported separately. The app shard waits for stable platform services and records failures immediately, without retrying a failed case. Verify the default bridge from the actual zygote's namespace hashes, live maps, property and binfmt interpreter hash before doing any APK testing: a stock-translator result is never credited to Digitalis.
 
 `app/build.sh` builds our Apache-2.0 fixture APK from source with the pinned SDK tools and an ARM64-only JNI library (ELF machine and actual APK ABI checked in CI). Signing is a disposable CI identity. Activity launch produces a numeric marker and is checked alongside ABI and live maps. Each JNI scenario is launched separately via instrumentation, so an application crash or wrong result does not skip the following cases. Type tests marshal Java → native → Java → native → Java, verify distinct callback inputs and typed returns, and test object/UTF, void, overflow into stack arguments, dynamic registration, a native-created attached thread and the translation of pending exceptions. The pinned upstream suites and per-function ABI mocks are covered separately below.
 
@@ -498,3 +498,135 @@ vectors) and 28/28 remaining (56/56 vectors); these exact earlier raw
 measurements do not establish the strengthened fourth-revision checks
 or whole-run acceptance. Shipping build and pinned SHA gate are
 unchanged. No local compilation or testing is performed.
+
+
+## Batch 9 ordinary value measurement and ANGLE usage fix (C9)
+
+This measures previously pending named JNI operations and ordinary
+EGL/GLES/Vulkan dynamic procedures. The original C9 base was
+ModAVD/ModAVDDigitalis#72 (main ccad2d0f), then complete-source main
+8e8d19db (#64, including #75/#77/#78), now main 8db2eb6e (#70).
+The 3,907 candidates that already matched are registered here: 11,291
+checked and 6,410 pending named items (17,701 total). The two corrected
+ANGLE functions stay pending until a run has measured the fix; the
+declaration is not receipt evidence.
+
+The first complete four-group hosted measurement was run 52510545478,
+head b9faf858: all groups compiled; 3,907 of 3,909 candidates matched
+both exact vectors (JNI 234/234, EGL0 1,720/1,722, EGL1 1,722/1,722,
+Vulkan 231/231), zero actual null/unsupported lookups and all 16 actual
+negative controls failed as intended. Only the two pixel-local-storage
+ANGLE functions had value differences, both at the trailing usage
+argument. The two ordinary GLbitfield forwarding signatures are now
+corrected. The new head must repeat all 3,909 exact raw comparisons
+for the registrations to pass; unsupported/missing or mismatching
+receipts cannot make the retest pass. Detailed measured evidence and
+static catalogue comparison are in mock/PENDING-ABI.md.
+
+* The JNI catalogue has 229 JNIEnv slots plus all five JavaVM slots.
+  Its ordered signatures agree with the Android17 public JNI header
+  (the 31 A-form jvalue pointers are const-qualified in that header).
+  Every fake target has its own identity and a typed signature and
+  independent slot-offset assertion. The actual original product
+  jni_trampolines.cc and generated headers (not a second implementation)
+  wrap the two owned fake JNIEnv objects and one owned fake JavaVM.
+  Two independent ordinary vectors call each wrapped slot from the guest
+  ABI frame, recording argument values, actual target identity, host
+  receiver, return bits, applicable out values and return PC. Ordinary
+  method calls include A, V and direct variadic variants, public AAPCS64
+  GP and FP stack spills, default float promotion, and signed/narrow
+  values. RegisterNatives records its actual method record and uses the
+  real guest-JNI callback wrapper to enter a self-contained ARM64
+  function, checking owned output words and its return. Field/array/
+  reference/string, two-way environment/VM mapping and other ordinary
+  entries are included. The JVM and all method data are process-local
+  test stand-ins; no real Java class loading, abort, service or platform
+  policy is exercised. Existing real Android JNI scenarios are preserved.
+* The dynamic catalog covers all 4,202 previously pending proc names. It
+  records independent public Khronos/ANGLE/Android registry declarations
+  and separates ordinary scalar/handle/address ABI candidates from
+  structure, callback, pNext and platform-specific forms. The ordinary
+  candidates (3,444 EGL/GLES and 231 Vulkan) genuinely call the prepared
+  eglGetProcAddress (including its actual ANGLE chain) or the device/
+  instance Vulkan lookup wrapper. The fake host records exact requested
+  name, applicable handle, expected address, each target's unique ID,
+  every public typed argument, result and returned PC. Only an actual
+  kHostWrapped cache entry is invoked. All buffers and handles are
+  bounded owned local test stand-ins; pointer ABI transport does not
+  demonstrate actual pointee semantics or a real graphics operation.
+  A genuine null from the registered lookup is reported separately as
+  unsupported, not an observed successful value. The actual lookup
+  route and original source registrations remain checkable.
+* There are four parallel independent hosted host-only compile groups:
+  JNI (234 entries), EGL 0/1 (1,722 each) and Vulkan (231). Name-specific
+  fake targets delegate to shared bodies for the same public signature;
+  each raw result is isolated, and each group retains its own compile
+  and execution logs. All four run only after the existing approval
+  gate. Source pins and packed binary SHA are independently compared
+  with the shipping component. Actual wrong-slot/identity, missing or
+  extra argument and width controls must produce their exact intended
+  mismatch; the raw parser also independently rejects missing or extra
+  vectors. Candidate summary re-parses every group; one group's failure
+  does not erase the others. All new jobs are covered by all-checks.
+  Build times will be reported from CI; subdivide again if a group
+  exceeds the 25-minute compile target. No Windows-local build or test.
+
+* Product source provenance: the repository paths are
+  `src/binary_translation/` and `src/native_bridge_support/`.
+  The composite build action runs `scripts/component.py apply` before
+  C9 generation, installing these checkout trees into the pinned AOSP
+  build directories; both generators read those installed sources.
+  The scripts quick check verifies the JNI declaration and ordinary
+  graphics registrations directly against the checked-out source trees,
+  and checks that the install precedes C9 fixture generation. The
+  separate binary receipt hashes and existing independent value
+  checks are retained. The repository component file list is
+  `component-files.txt`; the generated binary archive retains its
+  internal SHA256SUMS receipt.
+
+The first complete candidate run observed all 3,909 keys / 7,818
+vectors. Exactly 3,907 keys matched and two did not. The corrected
+source does not constitute a result: the strict independent C9 summary
+now requires all 3,909 exact matches, and the subsequent registration
+must use verify_raw against fresh hosted receipts. Refer to
+mock/PENDING-ABI.md and the named catalogues for the still-pending forms.
+
+
+### C9 pre-measurement review: independent argument slots
+
+Ordinary unbounded scalar slots now always use the full-width independent
+value oracle indexed by the exact slot, never a modulo counter. The
+second vector supplies negative signed 8/16/32/64 values, unsigned 8/16/32
+high bits, and nonzero high and low 32-bit halves for 64-bit values.
+Public ordinary Vulkan enum arguments use distinct representable integer
+values in a separate range (not real driver commands). The runtime
+fixture rejects any duplicate expected argument word before invocation.
+There are at most 17 arguments in this catalogue, no actual C++ bool
+argument, so even 8-bit values suffice. GLboolean/EGLBoolean/VkBool32
+and enum returns keep their ordinary two alternatives; all other
+integer returns use the full-width values, including GLushort
+glGetStageIndexNV with the second vector's high bit set.
+
+The only constraints are the explicitly named 42 Vulkan length-bearing
+signatures in c9_procs.py's BOUNDED table and three ordinary
+glGetPointerv aliases. Public registry len/altlen associates these array
+or byte-size slots with the owned data. The actual generated Vulkan
+HostArrayHolder path uses Length() for a non-compatible array; the
+manually handled vkFreeCommandBuffers also has a conditional count
+loop. Preserve legal counts/sizes even when a compatible LP64 array is
+borrowed in place. Each cell has 256 bytes and up to 32 initialized
+typed elements; the associated counts, byte lengths and relevant
+stride/count combinations remain inside that cell. Other scalar slots
+of these names still have the full-width values. The ordinary GL
+pointer-query pnames stay on non-callback pointer queries.
+
+In addition to the prior 13 controls, each of the three dynamic groups
+now has a true same-type integer argument-swap control. The real guest
+frame swaps glColor4i slots 0/3, glUniform4i slots 1/4, and
+vkCmdDrawIndexed slots 2/5 before invoking the actual wrapper. The
+independent expected list and fake receiver's own recording remain
+unchanged. Both vectors must fail exactly at the two swapped positions;
+the parser rejects any other change, equal operands or false success.
+The old JNI Count(2 + index + vector) was audited: it is injective within
+one call; no JNI change is needed. The candidate ledger and all actual
+lookup/host identity, result, raw receipt and CI gates remain unchanged.

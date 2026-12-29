@@ -1,5 +1,8 @@
+import os
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -55,6 +58,42 @@ class MergeQueueTest(unittest.TestCase):
         self.assertIn("approve-full", component.group(1).split(", "))
         # An explicit status function here would let a rejected approval through.
         self.assertEqual(component.group(2), "needs.scripts.outputs.build == 'true'")
+
+
+class DownloadRetryTest(unittest.TestCase):
+    SCRIPT = ROOT / ".github/retry-download.sh"
+
+    def test_only_downloads_are_tried_again(self):
+        allowed = re.compile(r'''git -C "\$RUNNER_TEMP/packaging" fetch |sdkmanager --install '''
+                             r'''|bash -c 'sdkmanager --list >"\$1"' |sudo apt-get (?:update|install) ''')
+        needs_it = re.compile(r"\bapt-get |\bsdkmanager --(?:install|list) |fetch -q --depth 1 ")
+        found = 0
+        for folder in (".github", "tests"):
+            for path in sorted((ROOT / folder).rglob("*")):
+                if path.suffix not in (".yml", ".sh") or path == self.SCRIPT:
+                    continue
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    command = line.partition(".github/retry-download.sh ")[2]
+                    if command or needs_it.search(line):
+                        found += 1
+                        with self.subTest(file=path.name, line=line.strip()):
+                            self.assertIsNotNone(allowed.match(command))
+        self.assertGreaterEqual(found, 17)
+
+    @unittest.skipUnless(os.name == "posix", "runs a Bash script with a replaced sleep")
+    def test_gives_up_after_three_attempts_with_the_real_exit_code(self):
+        for good, code, wanted in ((1, 0, "try"), (2, 0, "try 10 try"), (3, 0, "try 10 try 20 try"),
+                                   (4, 7, "try 10 try 20 try")):
+            with self.subTest(good=good), tempfile.TemporaryDirectory() as temp:
+                log = Path(temp) / "log"
+                for name, text in (("sleep", 'echo "$1" >>"$LOG"'),
+                                   ("download", 'echo try >>"$LOG"\n[ "$(grep -c try "$LOG")" -ge "$GOOD" ] || exit 7')):
+                    file = Path(temp) / name
+                    file.write_text("#!/bin/sh\n" + text + "\n")
+                    file.chmod(0o755)
+                env = dict(os.environ, PATH=f"{temp}{os.pathsep}{os.environ['PATH']}", LOG=str(log), GOOD=str(good))
+                result = subprocess.run(["bash", self.SCRIPT, "download"], env=env, capture_output=True)
+                self.assertEqual((result.returncode, " ".join(log.read_text().split())), (code, wanted))
 
 
 if __name__ == "__main__":

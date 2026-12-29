@@ -340,17 +340,23 @@ and SB with DMB rejects the forbidden double zero. These litmus cases each
 run 128 rounds and have no corresponding no-barrier control; observing no
 forbidden outcome is not proof of correct barrier implementation. Other
 litmus variants remain explicitly pending. The two bare clone workers have
-completed normally in this suite; the causes of the three pthread_join
-scenarios reported in #39 have not been investigated. This test does not
-distinguish the pthread/libc layer from the prior fixture.
+completed normally in this suite. The three pthread_join scenarios reported in
+#39 hung because `clone3` lost `child_tid`; `tests/insn/memory-aux.py` runs them
+again since that is fixed.
 Ordinary futex probes measure mismatch/timeout/private, realtime flag,
 bitset match/nonmatch, actual queued requeue and compare-requeue, WAKE_OP
 including a genuinely queued waiter and its side-effect word, uncontended
 PI/trylock/PI2/unlock ownership words, and legitimate obsolete/invalid command
 and unaligned own-word returns. PI requeue/handoff variants and futex-EINTR
 remain pending, as do out-of-scope unsafe pointer/protection scenarios.
-For WAKE_BITSET, bounded polling of the real owned worker's task state must
-observe sleeping S after readiness just before WAIT. The nonmatching mask 2
+For WAKE_BITSET, bounded polling must observe the real owned worker asleep
+(state S) in its own WAIT: `/proc/self/task/<tid>/syscall` has to name the
+futex call (98 on ARM64, 202 on an x86-64 host) and the address of the word it
+waits on. S alone is not enough, because a worker also sleeps while it waits for
+a lock of the translator on its way to the call. If that file cannot be read,
+the case says so on stderr and exits with 166. All cases below that wait for a
+sleeping worker do this; the pipe case requires write (64 or 1) and the
+descriptor. The recorded value is still 83. The nonmatching mask 2
 must return zero, followed by another sleeping S and an unfinished waiter;
 then the matching mask 4 must return one on its single call, and the waiter's
 actual WAIT_BITSET result must be zero. A premature initial wake cannot
@@ -364,7 +370,8 @@ SIGSEGV case allocates its own page, removes access by ordinary mprotect,
 then checks the denial signal and its real address/register/PC context; its
 handler immediately exits, never bypasses the denial, changes protections,
 or resumes the faulted load. The hot signal case only targets the harness's
-own disposable child; the actual handler must report a PC within the known
+own disposable child, once its main thread has used at least five clock ticks
+of CPU time after its marker; the actual handler must report a PC within the known
 loop, ordinary signal values and real resumption. A two-gear receipt
 additionally requires a separate installed-heavy-region proof covering the
 loop. It cannot infer hot translated execution from a successful exit.
@@ -566,8 +573,8 @@ rewrite, remaining futex and file/mapping cases are expressly not counted.
 ### Queued futex fixture: wait for the real waiter and bound the retry
 
 The native reference and every translated mode use the same test. REQUEUE,
-CMP_REQUEUE and WAKE_OP first require the owned worker to be sleeping
-(state S, recorded as raw value 83). In the earlier completed run the queue operation was issued once.
+CMP_REQUEUE and WAKE_OP first require the owned worker to be sleeping in its
+own WAIT (state S, recorded as raw value 83). In the earlier completed run the queue operation was issued once.
 The original operation arguments and exact final values stay unchanged.
 See the bounded in-process pre-call handling below. The Linux futex wait path
 can retry internally after a spurious wake, restoring the original
@@ -679,7 +686,7 @@ known error is not counted as correct. The catalog is not complete.
   effect of cache maintenance, which remains pending. Reviewed BASE
   requirements cannot be removed.
 - Owned futex WAIT interruption and correctly paired PI wait/requeue use
-  a single worker, real sleeping state, exact waiter result, signal/owner
+  a single worker, seen asleep in that very call, exact waiter result, signal/owner
   identity, PI unlock and final words. The blocking-write signal case fills
   one private pipe, checks the worker actually sleeps, interrupts the owned
   worker once, then verifies every remaining byte and length. No retries

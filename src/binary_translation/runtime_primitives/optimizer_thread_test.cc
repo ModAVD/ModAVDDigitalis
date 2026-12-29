@@ -274,8 +274,11 @@ TEST_F(OptimizerThreadTest, PutsOffWhatDoesNotFit) {
 TEST_F(OptimizerThreadTest, Stop) {
   Hold(0);
   ASSERT_TRUE(Add(1));
-  std::thread release([] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  std::thread release([this] {
+    // Region 1 must still wait when the thread is told to stop.
+    while (!thread_->IsStoppingForTesting()) {
+      std::this_thread::yield();
+    }
     g_hold = false;
   });
   thread_->Stop();
