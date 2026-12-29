@@ -482,8 +482,8 @@ active registry; their literal inputs and outputs remain in the previous
 commit 25b922ba0d27b501e5cf9fb6c5dcc266e38c49e3 and the run receipts.
 Native ARM and QEMU agreed on all 12,042 numerical discrepancies recorded
 in that run. The `CLREX` and integer `LDAPUR*`/`STLUR*` fixes removed 7,722 and
-1,026 observations respectively. The 3,294 remaining observations cover
-authenticated loads and the memory-order shard.
+1,026 observations respectively. The offsets of authenticated loads, the tag 0 of
+ADDG, SUBG and IRG, and the offsets and alignment of STGP and STZ2G removed the rest.
 
 On Linux, use the reference and host-runner artifacts described above.
 For example, from a native `mem-lse` artifact and its unpacked QEMU/host

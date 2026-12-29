@@ -98,6 +98,7 @@ class Recorder {
   // --- load/store (field-checked) ---
   void LoadStoreImm(const Decoder::LoadStoreImmArgs& a) {
     name = "LoadStoreImm";
+    offset = a.offset;
     rt = a.rt;
     rn = a.rn;
     size = SzBits(a.size);
@@ -107,6 +108,7 @@ class Recorder {
   }
   void LoadStoreImmPreIndex(const Decoder::LoadStoreImmArgs& a) {
     name = "LoadStoreImmPreIndex";
+    offset = a.offset;
     rt = a.rt;
     rn = a.rn;
     size = SzBits(a.size);
@@ -771,6 +773,38 @@ TEST(Arm64DecoderTest, UndeclaredLoadStoreExtensions) {
   EXPECT_STREQ(Decode(0x99000020).name, "LoadStoreExclusive");  // stlur w0, [x1]
   EXPECT_STREQ(Decode(0x0d408420).name, "AdvSimdSingleStruct");  // ld1 {v0.d}[0], [x1]
   EXPECT_STREQ(Decode(0x0dc18420).name, "AdvSimdSingleStruct");  // ld1 {v0.d}[0], [x1], x1
+}
+
+TEST(Arm64DecoderTest, LoadAuthenticated) {
+  struct Row {
+    uint32_t enc;
+    const char* name;
+    int32_t offset;
+    int rt, rn;
+  };
+  const Row rows[] = {
+      {0xf825ce7c, "LoadStoreImmPreIndex", 736, 28, 19},    // ldraa x28, [x19, #736]!
+      {0xf8200420, "LoadStoreImm", 0, 0, 1},                // ldraa x0, [x1]
+      {0xf83ff420, "LoadStoreImm", 4088, 0, 1},             // ldraa x0, [x1, #4088]
+      {0xf8e00420, "LoadStoreImm", -4096, 0, 1},            // ldrab x0, [x1, #-4096]
+      {0xf8fffc20, "LoadStoreImmPreIndex", -8, 0, 1},       // ldrab x0, [x1, #-8]!
+      {0xf8a08fff, "LoadStoreImmPreIndex", 64, 31, 31},     // ldrab xzr, [sp, #64]!
+  };
+  for (const auto& r : rows) {
+    const Recorder rec = Decode(r.enc);
+    SCOPED_TRACE(::testing::Message() << std::hex << r.enc);
+    EXPECT_STREQ(rec.name, r.name);
+    EXPECT_EQ(rec.offset, r.offset);
+    EXPECT_EQ(rec.rt, r.rt);
+    EXPECT_EQ(rec.rn, r.rn);
+    EXPECT_EQ(rec.size, 64);
+    EXPECT_FALSE(rec.is_store);
+    EXPECT_FALSE(rec.is_signed);
+  }
+  // Only the 64-bit size is allocated.
+  for (uint32_t word : {0x38200420u, 0x78200c20u, 0xb8600420u}) {
+    EXPECT_STREQ(Decode(word).name, "Undefined") << std::hex << word;
+  }
 }
 
 TEST(Arm64DecoderTest, UnallocatedLoadStore) {

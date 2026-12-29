@@ -2853,6 +2853,10 @@ class Decoder {
         return;
       }
       // bit[24]=0: Sub-dispatch on bits[11:10].
+      if ((op4 & 1) && GetBits<21, 1>()) {
+        DecodeLoadAuthenticated();
+        return;
+      }
       if (op4 == 0b01) {
         // Post-index.
         DecodeLoadStoreImmPostPreIndex(false);
@@ -3129,6 +3133,31 @@ class Decoder {
       insn_consumer_->LoadStoreImmPreIndex(args);
     } else {
       insn_consumer_->LoadStoreImmPostIndex(args);
+    }
+  }
+
+  // LDRAA/LDRAB (FEAT_PAuth): 11 111 0 00 M S 1 imm9 W 1 Rn Rt. The offset S:imm9 counts
+  // doublewords, and W=1 writes the address back. Pointers never get a signature here, so there is
+  // nothing to authenticate, whichever key M selects.
+  void DecodeLoadAuthenticated() {
+    if (GetBits<30, 2>() != 0b11) {
+      Undefined();
+      return;
+    }
+    const uint32_t imm10 = (uint32_t{GetBits<22, 1>()} << 9) | GetBits<12, 9>();
+    const LoadStoreImmArgs args = {
+        .rt = GetBits<0, 5>(),
+        .rn = GetBits<5, 5>(),
+        .offset = SignExtend<10>(imm10) * 8,
+        .size = LoadStoreSize::k64bit,
+        .is_store = false,
+        .is_signed = false,
+        .is_64bit_target = false,
+    };
+    if (GetBits<11, 1>()) {
+      insn_consumer_->LoadStoreImmPreIndex(args);
+    } else {
+      insn_consumer_->LoadStoreImm(args);
     }
   }
 
