@@ -78,6 +78,17 @@ Bf16Vector AccumulateBf16(ThreadState* state,
                           Bf16Vector vn,
                           Bf16Vector vm);
 
+// On hosts without FMA3 both JITs call the same pair operation as the
+// interpreter. A zero selector means vector, 1 and 2 select Vm[0] and Vm[1].
+template <typename Args>
+constexpr uint32_t PackFcmlaArgs(const Args& args, unsigned selector = 0) {
+  return args.rd | (args.rn << 5) | (args.rm << 10) | (args.rot << 15) |
+         (args.q << 17) | ((args.size == 3) << 18) | (selector << 19);
+}
+using FcmlaVector = float __attribute__((vector_size(16)));
+FcmlaVector AccumulateFcmla(ThreadState*, uint32_t, FcmlaVector, FcmlaVector, FcmlaVector);
+void RunFcmla(ThreadState*, uint32_t);
+
 // IC IVAU for JITs: drops the translations of a cache line. The caller must look up the code that
 // follows in the translation cache.
 void RunIcIvau(GuestAddr addr);

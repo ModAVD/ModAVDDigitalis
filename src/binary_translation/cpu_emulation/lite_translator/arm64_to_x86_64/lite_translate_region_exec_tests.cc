@@ -16079,8 +16079,23 @@ TEST_F(Arm64LiteTranslateRegionTest, FcmlaDoubleSoftwareRounding) {
   check(kFz, 0, 0x1p-1022, -0.5, 1ULL << 63, 8);
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, FcmlaHostHelperIndexedAlias) {
+  // Run the no-FMA helper directly on a host with or without FMA3.
+  struct {
+    unsigned rd, rn, rm, rot, q, size;
+  } args{2, 1, 2, 1, 1, 2};
+  StoreVec4S(state_.cpu, 1, 0, 2, 0, 3);
+  StoreVec4S(state_.cpu, 2, 1, 2, 3, 4);
+  RunFcmla(&state_, PackFcmlaArgs(args, 2));
+  float out[4];
+  LoadVec4S(state_.cpu, 2, out);
+  EXPECT_EQ(out[0], -7.0f);
+  EXPECT_EQ(out[1], 8.0f);
+  EXPECT_EQ(out[2], -9.0f);
+  EXPECT_EQ(out[3], 13.0f);
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, FcmlaFusedPairsAndFlags) {
-  if (!host_platform::kHasFMA) GTEST_SKIP();
   auto pair = [](uint64_t lo, uint64_t hi) { return (__uint128_t{hi} << 64) | lo; };
   auto check = [&](uint32_t insn, uint32_t fpcr, __uint128_t expected, uint32_t fpsr) {
     SCOPED_TRACE(::testing::Message() << std::hex << insn << " fpcr=" << fpcr);

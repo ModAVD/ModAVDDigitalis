@@ -264,6 +264,40 @@ uint32_t BfAdd(uint32_t x, uint32_t y) {
 
 }  // namespace
 
+FcmlaVector AccumulateFcmla(ThreadState* state,
+                            uint32_t args,
+                            FcmlaVector vd,
+                            FcmlaVector vn,
+                            FcmlaVector vm) {
+  Interpreter interpreter(state);
+  auto compute = [&]<typename F>() {
+    using Lanes = std::array<F, 16 / sizeof(F)>;
+    auto d = std::bit_cast<Lanes>(vd);
+    const auto n = std::bit_cast<Lanes>(vn);
+    const auto m = std::bit_cast<Lanes>(vm);
+    const unsigned selector = args >> 19;
+    const unsigned count = (args & (1u << 17) ? 16 : 8) / sizeof(F);
+    Lanes out{};
+    for (unsigned i = 0; i < count; i += 2) {
+      const unsigned j = selector ? (selector - 1) * 2 : i;
+      interpreter.FcmlaPair((args >> 15) & 3, n[i], n[i + 1], m[j], m[j + 1],
+                            d[i], d[i + 1], out[i], out[i + 1]);
+    }
+    return std::bit_cast<FcmlaVector>(out);
+  };
+  return args & (1u << 18) ? compute.template operator()<double>()
+                           : compute.template operator()<float>();
+}
+
+void RunFcmla(ThreadState* state, uint32_t args) {
+  auto& v = state->cpu.v;
+  auto& vd = v[args & 31];
+  vd = std::bit_cast<__uint128_t>(AccumulateFcmla(state, args,
+      std::bit_cast<FcmlaVector>(vd),
+      std::bit_cast<FcmlaVector>(v[(args >> 5) & 31]),
+      std::bit_cast<FcmlaVector>(v[(args >> 10) & 31])));
+}
+
 Bf16Vector AccumulateBf16(ThreadState* state,
                           uint32_t args,
                           Bf16Vector vd,

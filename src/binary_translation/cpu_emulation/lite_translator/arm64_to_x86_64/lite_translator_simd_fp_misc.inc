@@ -36,10 +36,6 @@
                  SimdRegister minimum,
                  bool is_double,
                  bool q) {
-    if (!host_platform::kHasFMA) {
-      success_ = false;
-      return;
-    }
     Register bits = AllocTempReg();
     SimdRegister tmp = AllocTempSimdReg();
     if (!success()) return;
@@ -125,6 +121,11 @@
   //     and the interpreter's Q=0 zero-clear at the end of AdvSimdFcma).
   //
   void AdvSimdFcma(const Decoder::FcmaArgs& args) {
+    if (args.size >= 2 && args.opcode == Decoder::FcmaOpcode::kFcmla &&
+        !host_platform::kHasFMA) {
+      CallFpHelper(RunFcmla, PackFcmlaArgs(args), CaptureCallerSavedRegs());
+      return;
+    }
     if (args.size == 0b01) {
       // FP16 vector FCMA JIT
       //
@@ -468,6 +469,10 @@
   // FP16-indexed (size=0b01) bails to the interpreter — same F16C
   // round-trip follow-up as the FP16 FCMA-vector row.
   void AdvSimdFcmaIdx(const Decoder::FcmaIdxArgs& args) {
+    if (args.size == 2 && !host_platform::kHasFMA) {
+      CallFpHelper(RunFcmla, PackFcmlaArgs(args, args.index + 1), CaptureCallerSavedRegs());
+      return;
+    }
     if (args.size == 0b01) {
       // FP16 indexed FCMLA JIT
       //

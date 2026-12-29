@@ -6365,6 +6365,15 @@ void HeavyOptimizerFrontend::FpDataProc2Lowering(const Decoder::FpDataProc2Args&
   SetVRegScalar(args.rd, result, is_double);
 }
 
+void HeavyOptimizerFrontend::EmitSoftFcmla(uint32_t args) {
+  auto load = [&](unsigned reg) { return GetVRegVector(reg & 31, true).machine_reg(); };
+  auto operands = std::tuple{x86_64::kMachineRegRBP, args, load(args), load(args >> 5),
+                             load(args >> 10)};
+  auto [call, result] =
+      builder_.GenCallImm(&AccumulateFcmla, GetFlagsRegister(), operands, "AccumulateFcmla");
+  builder_.GenSetSimd<16>(GetVRegOffset(args & 31), result[0]);
+}
+
 // Same guard as LiteTranslator::EmitFcmla. Inputs at least 2^-40 (S)
 // or 2^-459 (D) have products that are multiples of the minimum normal.
 // Zero also stays on this path, including with FPCR.FZ set.
@@ -6420,8 +6429,10 @@ void HeavyOptimizerFrontend::AdvSimdFcma(const Decoder::FcmaArgs& args) {
   if (!success()) {
     return;
   }
-  if ((args.size != 0b10 && args.size != 0b11) ||
-      (args.opcode == Decoder::FcmaOpcode::kFcmla && !host_platform::kHasFMA)) {
+  if (args.opcode == Decoder::FcmaOpcode::kFcmla && args.size >= 2 && !host_platform::kHasFMA) {
+    return EmitSoftFcmla(PackFcmlaArgs(args));
+  }
+  if (args.size != 0b10 && args.size != 0b11) {
     UndefinedReturningVoid();
     return;
   }
@@ -6583,7 +6594,10 @@ void HeavyOptimizerFrontend::AdvSimdFcmaIdx(const Decoder::FcmaIdxArgs& args) {
   if (!success()) {
     return;
   }
-  if (args.size != 0b10 || !host_platform::kHasFMA) {
+  if (args.size == 2 && !host_platform::kHasFMA) {
+    return EmitSoftFcmla(PackFcmlaArgs(args, args.index + 1));
+  }
+  if (args.size != 0b10) {
     UndefinedReturningVoid();
     return;
   }
