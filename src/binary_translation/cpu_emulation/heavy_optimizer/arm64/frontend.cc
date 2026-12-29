@@ -6728,7 +6728,7 @@ void HeavyOptimizerFrontend::AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameAr
   auto operands = std::tuple{x86_64::kMachineRegRBP, PackBf16Args(args),
                              load(vd_off), load(vn_off), load(vm_off)};
   auto [call, result] = builder_.GenCallImm(
-      &AccumulateBf16, builder_.ir()->AllocVReg(), operands, "AccumulateBf16");
+      &AccumulateBf16, GetFlagsRegister(), operands, "AccumulateBf16");
   builder_.GenSetSimd<16>(vd_off, result[0]);
 }
 
