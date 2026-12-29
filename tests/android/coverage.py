@@ -12,6 +12,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from platform_health import health_errors
+import derived
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "tests/programs"))
 import argv0_fixture
@@ -133,6 +134,7 @@ def inventory(root):
     from upstream.check import deferred_cases
     upstream_cases = case_inventory(bt / "tests")
     deferred_cases(upstream_cases)  # all deferred IDs must still exist in the source
+    derived.verify_sources(bt)
     result.update(case_key(suite, case) for suite in ("apk", "ndk")
                   for case in upstream_cases[suite])
     extra, overrides = extra_tables(bt)
@@ -438,6 +440,7 @@ def measured_counts(done):
                            ("dynamic-procedure", dynamic_selected()),
                            ("ordinary-callback", ordinary_callbacks()),
                            ("aggregate-return", {AGGREGATE}),
+                           ("from-other-cases", derived.keys() - {"app:ndk-tests-apk", "program:ndk-program-tests-dynamic"}),
                            ("jni-abi", set(c9_jni_cases())),
                            ("ordinary-scalar-procedure", set().union(*(set(c9_proc_cases(g)) for g in c9_proc_groups)))):
         count = len(done & keys)
@@ -482,13 +485,15 @@ def collect_receipts(directory, image, declared, corrupt):
             or remaining_keys & (mock_keys | custom_keys | dynamic_keys)):
         raise ValueError("Overlapping scalar, custom, dynamic or ordinary callback mock entries")
     from upstream import check as upstream_check, resolve as resolve_check
-    upstream_groups = {suite: {key for key in declared
+    # Computed below from the cases, not reported by a shard of their own.
+    derived_keys = derived.keys() & declared
+    upstream_groups = {suite: {key for key in declared - derived_keys
                                if key == aggregate or key.startswith(f"upstream-case:{suite}:")}
                        for suite, aggregate in upstream_check.ENTRIES.items()}
     upstream_keys = set().union(*upstream_groups.values())
     resolve_keys = resolve_check.selected() & declared
     program_keys = PROGRAM_KNOWN_KEYS & declared
-    assignments = {"boot": boot_keys, "app": declared - boot_keys - program_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - c9_keys - upstream_keys - resolve_keys}
+    assignments = {"boot": boot_keys, "app": declared - boot_keys - program_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - c9_keys - upstream_keys - resolve_keys - derived_keys}
     if program_keys:
         assignments["program"] = program_keys
     if resolve_keys:
@@ -669,6 +674,17 @@ def collect_receipts(directory, image, declared, corrupt):
                 errors.append(f"Missing accepted C9 receipt: {key}")
         except (ValueError, KeyError, OSError) as exc:
             errors.append(f"Missing/invalid C9 exact raw results: {exc}")
+    if derived_keys & results.keys():
+        raise ValueError("A derived item also has a receipt of its own")
+    try:
+        for row in derived.receipts(directory, image, results, failed_platform, derived_keys):
+            if row["entry"] == corrupt:
+                row["actual"] = {"deliberately_corrupted": True}
+            results[row["entry"]] = row
+    except (ValueError, KeyError, OSError) as exc:
+        errors.append(f"Missing/invalid evidence for derived items: {exc}")
+    for key in sorted(derived_keys - results.keys()):
+        errors.append(f"Missing derived receipt: {key}")
     if "boot" in sdk:
         for shard, identity in sdk.items():
             for field in ("image", "image_revision", "emulator_revision"):

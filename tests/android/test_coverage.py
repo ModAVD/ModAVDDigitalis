@@ -208,6 +208,71 @@ class CoveragePolicy(unittest.TestCase):
                 status, text = run(**change)
                 self.assertEqual(status, 1)
                 self.assertIn(message, text)
+    def test_derived_items_need_every_case_they_stand_on(self):
+        import derived
+        key, case = "forward:libc:pthread_kill", "upstream-case:ndk:Signal.PthreadKillTest"
+        passed = {"case": "Signal.PthreadKillTest", "gtest": "passed"}
+        def verdict(row=None, failed=frozenset(), item=key, root=Path("missing")):
+            results = {case: row} if row else {}
+            result, = derived.receipts(root, "fixed", results, failed, {item})
+            return measurement_error(item, result, set())
+        good = {"entry": case, "expected": passed, "actual": passed, "status": "observed"}
+        self.assertIsNone(verdict(good))
+        for row in (None, dict(good, status="error"), dict(good, actual=dict(passed, gtest="failed")),
+                    dict(good, actual={"case": "Signal.PthreadKillTest", "error": "timeout"})):
+            with self.subTest(row=row):
+                self.assertEqual(verdict(row), f"Value mismatch: {key}")
+        self.assertEqual(verdict(good, failed={case}), f"Value mismatch: {key}")
+        with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp) / derived.HOST_REPORT
+            report.parent.mkdir()
+            stub = "forward:libbinder_ndk:_Z25AIBinder_toPlatformBinderP8AIBinder"
+            name = "Arm64ProxyNoCrash.AIBinderToPlatformBinderReturnsNullSp"
+            def host(text, code="0\n"):
+                report.with_suffix(".txt").write_text(text)
+                report.with_suffix(".exit").write_text(code)
+                return verdict(item=stub, root=Path(temp))
+            line = f"[       OK ] {name} (0 ms)\n"
+            self.assertIsNone(host(line))
+            for text, code in (("", "0\n"), (line, "1\n"), (line + line, "0\n"),
+                               (f"[  FAILED  ] {name} (0 ms)\n", "0\n"), (f"[ RUN      ] {name}\n", "0\n")):
+                with self.subTest(text=text, code=code):
+                    self.assertEqual(host(text, code), f"Value mismatch: {stub}")
+            report.with_suffix(".exit").unlink()
+            self.assertEqual(verdict(item=stub, root=Path(temp)), f"Value mismatch: {stub}")
+
+    def test_whole_suite_item_needs_every_active_case(self):
+        import derived
+        item, names_ = "app:ndk-tests-apk", ["A.One", "A.Two"]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            shard = root / "android-fixed-upstream-apk"
+            shard.mkdir()
+            from unittest import mock
+            (shard / "upstream-manifest.json").write_text(json.dumps({"cases": {"apk": names_}}))
+            rows_ = {f"upstream-case:apk:{name}": {"actual": {"case": name, "gtest": "passed"}, "status": "observed"}
+                     for name in names_}
+            with mock.patch("upstream.check.active_names", return_value=names_):
+                def verdict(results):
+                    result, = derived.receipts(root, "fixed", results, set(), {item})
+                    return measurement_error(item, result, set())
+                self.assertIsNone(verdict(rows_))
+                self.assertEqual(verdict({k: v for k, v in rows_.items() if "Two" not in k}),
+                                 f"Value mismatch: {item}")
+
+    def test_derived_list_matches_the_sources(self):
+        import derived
+        bt = Path(__file__).resolve().parents[2] / "src/binary_translation"
+        listed = derived.rows()
+        derived.verify_sources(bt)
+        key = "forward:libc:pthread_kill"
+        for change, message in ((dict(listed[key], call="pthread_detach"), "no longer calls pthread_detach"),
+                                (dict(listed[key], cases=["Signal.Gone"]), "expected one source file")):
+            with self.assertRaisesRegex(ValueError, message):
+                derived.verify_sources(bt, {key: change})
+        checked = names((Path(__file__).parent / "checked.txt").read_text(), "checked")
+        self.assertLessEqual(derived.keys(), checked)
+
     def test_explicit_return_with_evidence_only_for_actual_transition(self):
         key = "forward:libc:memcpy"
         url = "https://github.com/ModAVD/ModAVDDigitalis/actions/runs/123/job/456"

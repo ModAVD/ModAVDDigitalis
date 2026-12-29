@@ -954,6 +954,12 @@ jobs:
         with:
           pattern: android-c9-results-*
           path: ${{ runner.temp }}/android-receipts
+      # Two items stand on unit tests of the component job (tests/android/derived.tsv).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        continue-on-error: true
+        with:
+          name: host-test-reports-component
+          path: ${{ runner.temp }}/android-receipts/host-test-reports
       - name: Compare all shard values and retain failed or missing entries
         if: always()
         shell: bash
@@ -986,11 +992,14 @@ jobs:
           test "$(grep -c '^Value mismatch: ' "$out/negative-all.txt")" = "$(grep -cv '^#\|^$' tests/android/checked.txt)"
           # Also drive the complete executable to its genuine failure exit for
           # a representative from every newly measured category.
-          for category in boot program app bridge jni forward resolve upstream-case mock mock:direct mock:direct-return32 mock:builder custom-activity proc remaining-callback aggregate-return; do
+          for category in boot program app bridge jni forward resolve upstream-case mock mock:direct mock:direct-return32 mock:builder custom-activity proc remaining-callback aggregate-return from-other-cases from-host-test whole-suite; do
             prefix="$category:"
             if [[ "$category" == custom-activity ]]; then prefix="forward:libandroid:ANativeActivity_"; fi
             if [[ "$category" == remaining-callback ]]; then prefix="forward:libaaudio:AAudioStreamBuilder_setDataCallback"; fi
             if [[ "$category" == aggregate-return ]]; then prefix="forward:libc:native_bridge_mallinfo"; fi
+            if [[ "$category" == from-other-cases ]]; then prefix="forward:libc:pthread_create"; fi
+            if [[ "$category" == from-host-test ]]; then prefix="forward:libbinder_ndk:_Z25AIBinder_toPlatformBinder"; fi
+            if [[ "$category" == whole-suite ]]; then prefix="program:ndk-program-tests-dynamic"; fi
             entry=$(awk -v prefix="$prefix" 'index($0,prefix)==1 {print; exit}' tests/android/checked.txt)
             log="$out/negative-cli-${category//:/-}.txt"
             set +e

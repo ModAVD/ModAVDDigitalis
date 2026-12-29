@@ -66,7 +66,7 @@ def expected_rows(manifest, suite):
 def measurements(suite, rows):
     # The already complete upstream Java suite retains its aggregate result.
     # Partial GTest suites use separate original case identifiers, never
-    # a blanket success. The two suite aggregate IDs stay explicitly pending.
+    # a blanket success. ../derived.py computes the two whole-suite items from them.
     if suite == "jni":
         return {ENTRIES[suite]: rows}
     return {case_key(suite, row["case"]): row for row in rows}
