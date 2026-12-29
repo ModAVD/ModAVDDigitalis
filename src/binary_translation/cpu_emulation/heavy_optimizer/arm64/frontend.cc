@@ -5680,7 +5680,11 @@ void HeavyOptimizerFrontend::FpFixedPointConversion(const Decoder::FpFixedPointA
   }
 }
 
-void HeavyOptimizerFrontend::EmitFmaFlush(FpRegister a,
+// FmaFlush runs in a block that leaves the region. In one that comes back, the
+// call would keep the loop optimizer off the whole loop, also without FZ. The
+// interpreter is no substitute: its NaNs and FPSR.IDC differ from FmaFlush.
+void HeavyOptimizerFrontend::EmitFmaFlush(uint8_t rd,
+                                          FpRegister a,
                                           FpRegister n,
                                           FpRegister m,
                                           uint32_t kind) {
@@ -5688,8 +5692,9 @@ void HeavyOptimizerFrontend::EmitFmaFlush(FpRegister a,
   auto* test = ir->NewBasicBlock();
   auto* fast = ir->NewBasicBlock();
   auto* slow = ir->NewBasicBlock();
-  auto* done = ir->NewBasicBlock();
+  auto* exact = ir->NewBasicBlock();
   slow->MarkAsCold();
+  exact->MarkAsCold();
 
   Register control = std::get<0>(Gen<x86_64::MovlRegOp>(
       {.base = x86_64::kMachineRegRBP, .disp = offsetof(ThreadState, cpu.cached_fpcr)}));
@@ -5711,6 +5716,22 @@ void HeavyOptimizerFrontend::EmitFmaFlush(FpRegister a,
   ir->AddEdge(test, fast);
   builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, slow, fast, flags);
 
+  // Most often the addend is just zero.
+  builder_.StartBasicBlock(slow);
+  Register small = EmitSmallFmaInputs(a, n, m, /*is_double=*/kind == kFnmsubD);
+  flags = std::get<0>(Gen<x86_64::TestlRegImm>(small, int32_t{kind == kFmls4S ? 15 : 1}));
+  ir->AddEdge(slow, exact);
+  ir->AddEdge(slow, fast);
+  builder_.Gen<CondBranch>(x86_64::Assembler::Condition::kNotZero, exact, fast, flags);
+
+  builder_.StartBasicBlock(exact);
+  auto operands = std::tuple{x86_64::kMachineRegRBP, kind, a.machine_reg(),
+                             n.machine_reg(), m.machine_reg()};
+  auto [call, result] = builder_.GenCallImm(&FmaFlush, GetFlagsRegister(), operands, "FmaFlush");
+  // FmaFlush clears the lanes above a scalar.
+  builder_.GenSetSimd<16>(GetVRegOffset(rd), result[0]);
+  ExitGeneratedCode(GetInsnAddr() + kInsnSize);
+
   builder_.StartBasicBlock(fast);
   if (kind == kFmls4S) {
     GenRaw<x86_64::Vfnmadd231psXRegXRegXReg>(a.machine_reg(), n.machine_reg(), m.machine_reg());
@@ -5719,17 +5740,6 @@ void HeavyOptimizerFrontend::EmitFmaFlush(FpRegister a,
   } else {
     GenRaw<x86_64::Vfmsub231ssXRegXRegXReg>(a.machine_reg(), n.machine_reg(), m.machine_reg());
   }
-  ir->AddEdge(fast, done);
-  builder_.Gen<berberis::Branch>(done);
-
-  builder_.StartBasicBlock(slow);
-  auto operands = std::tuple{x86_64::kMachineRegRBP, kind, a.machine_reg(),
-                             n.machine_reg(), m.machine_reg()};
-  auto [call, result] = builder_.GenCallImm(&FmaFlush, GetFlagsRegister(), operands, "FmaFlush");
-  GenRaw<x86_64::MovdqaXRegXReg>(a.machine_reg(), result[0]);
-  ir->AddEdge(slow, done);
-  builder_.Gen<berberis::Branch>(done);
-  builder_.StartBasicBlock(done);
 }
 
 // FMADD/FMSUB/FNMADD/FNMSUB (FP data-processing, 3 source) at S/D. Lowered to
@@ -5787,7 +5797,7 @@ void HeavyOptimizerFrontend::FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uin
           acc.machine_reg(), xmm_n.machine_reg(), xmm_m.machine_reg());
     }
   } else {  // FNMSUB
-    EmitFmaFlush(acc, xmm_n, xmm_m, is_double ? kFnmsubD : kFnmsubS);
+    EmitFmaFlush(rd, acc, xmm_n, xmm_m, is_double ? kFnmsubD : kFnmsubS);
   }
   SetVRegScalar(rd, acc, is_double);
 }
@@ -6392,17 +6402,11 @@ void HeavyOptimizerFrontend::EmitSoftFcmla(uint32_t args) {
 
 // Same guard as LiteTranslator::EmitFcmla. Inputs at least 2^-40 (S)
 // or 2^-459 (D) have products that are multiples of the minimum normal.
-// Zero also stays on this path, including with FPCR.FZ set.
-void HeavyOptimizerFrontend::EmitFcmla(FpRegister d,
-                                       FpRegister n,
-                                       FpRegister m,
-                                       bool is_double,
-                                       bool q) {
-  if (!q) {
-    for (FpRegister r : {n, m, d}) {
-      GenRaw<x86_64::MovqXRegXReg>(r.machine_reg(), r.machine_reg());
-    }
-  }
+// Zero is no small input, including with FPCR.FZ set.
+Register HeavyOptimizerFrontend::EmitSmallFmaInputs(FpRegister a,
+                                                    FpRegister n,
+                                                    FpRegister m,
+                                                    bool is_double) {
   MachineReg bias = AllocZeroedSimdReg().machine_reg();
   GenRaw<x86_64::PcmpeqdXRegXReg>(bias, bias);
   if (is_double) GenRaw<x86_64::PsrlqXRegImm>(bias, int8_t{1});
@@ -6420,14 +6424,27 @@ void HeavyOptimizerFrontend::EmitFcmla(FpRegister d,
   };
   MachineReg minimum = magnitude(n);
   GenRaw<x86_64::PminsdXRegXReg>(minimum, magnitude(m));
-  GenRaw<x86_64::PminsdXRegXReg>(minimum, magnitude(d));
+  GenRaw<x86_64::PminsdXRegXReg>(minimum, magnitude(a));
   Register limit = std::get<0>(Gen<x86_64::MovlRegImm>(is_double ? -0x39800001 : -0x29000001));
   MachineReg mask = AllocTempSimdReg().machine_reg();
   GenRaw<x86_64::MovdXRegReg>(mask, limit);
   GenRaw<x86_64::PshufdXRegXRegImm>(mask, mask, int8_t{0});
   GenRaw<x86_64::PcmpgtdXRegXReg>(mask, minimum);
-  Register bits = is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(mask))
-                            : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(mask));
+  return is_double ? std::get<0>(Gen<x86_64::MovmskpdRegXReg>(mask))
+                   : std::get<0>(Gen<x86_64::MovmskpsRegXReg>(mask));
+}
+
+void HeavyOptimizerFrontend::EmitFcmla(FpRegister d,
+                                       FpRegister n,
+                                       FpRegister m,
+                                       bool is_double,
+                                       bool q) {
+  if (!q) {
+    for (FpRegister r : {n, m, d}) {
+      GenRaw<x86_64::MovqXRegXReg>(r.machine_reg(), r.machine_reg());
+    }
+  }
+  Register bits = EmitSmallFmaInputs(d, n, m, is_double);
   Register flags = std::get<0>(Gen<x86_64::TestlRegReg>(bits, bits));
   EmitInterpretExit(x86_64::Assembler::Condition::kNotZero, flags);
 
@@ -8380,7 +8397,7 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
         GenRaw<x86_64::Vfnmadd231pdXRegXRegXReg>(
             xd.machine_reg(), xn.machine_reg(), xm.machine_reg());
       } else if (args.q) {
-        EmitFmaFlush(xd, xn, xm, kFmls4S);
+        EmitFmaFlush(args.rd, xd, xn, xm, kFmls4S);
       } else {
         GenRaw<x86_64::Vfnmadd231psXRegXRegXReg>(
             xd.machine_reg(), xn.machine_reg(), xm.machine_reg());
@@ -15464,7 +15481,7 @@ void HeavyOptimizerFrontend::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVec
           GenRaw<x86_64::Vfnmadd231pdXRegXRegXReg>(
               fxd.machine_reg(), fxn.machine_reg(), fxm.machine_reg());
         } else if (args.q) {
-          EmitFmaFlush(fxd, fxn, fxm, kFmls4S);
+          EmitFmaFlush(args.rd, fxd, fxn, fxm, kFmls4S);
         } else {
           GenRaw<x86_64::Vfnmadd231psXRegXRegXReg>(
               fxd.machine_reg(), fxn.machine_reg(), fxm.machine_reg());

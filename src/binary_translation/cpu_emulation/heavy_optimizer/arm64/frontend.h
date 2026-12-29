@@ -587,7 +587,14 @@ class HeavyOptimizerFrontend {
   // Advanced SIMD (Args-struct forms).
   //
 
-  void EmitFmaFlush(FpRegister a, FpRegister n, FpRegister m, uint32_t kind);
+  // FNMSUB or FMLS .4S. The result replaces the addend a.
+  void EmitFmaFlush(uint8_t rd, FpRegister a, FpRegister n, FpRegister m, uint32_t kind);
+  // One bit for each lane with a nonzero input below 2^-40 (S) or 2^-459 (D).
+  // Only then can a fused multiply-add of the lane be tiny.
+  [[nodiscard]] Register EmitSmallFmaInputs(FpRegister a,
+                                            FpRegister n,
+                                            FpRegister m,
+                                            bool is_double);
   void EmitSoftFcmla(uint32_t args);
   void EmitFcmla(FpRegister d, FpRegister n, FpRegister m, bool is_double, bool q);
   void AdvSimdFcma(const Decoder::FcmaArgs& args);

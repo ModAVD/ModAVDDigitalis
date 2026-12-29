@@ -17,6 +17,7 @@
 #include "gtest/gtest.h"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -8601,7 +8602,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FmaFlushBeforeRounding) {
         TestingRunGeneratedCode(&state_, exec.get(), end);
       }
     } else {
-      ok = RunRegion(&state_, code, end) == end;
+      // Heavy leaves the region behind each of these.
+      for (unsigned i = 1; i <= 4; ++i) {
+        ok = ok && RunOneInstruction(&state_, pc + 4 * i) && state_.cpu.insn_addr == pc + 4 * i;
+      }
     }
     const uint32_t fpsr = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
     _mm_setcsr(saved);
@@ -8612,6 +8616,123 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FmaFlushBeforeRounding) {
     EXPECT_EQ(VLo64(&state_, 6), 0u);
     for (int reg : {0, 2, 4, 6}) EXPECT_EQ(VUpperHi64(&state_, reg), 0u);
     EXPECT_EQ(fpsr, (1u << 27) | (1u << 3)) << tier;
+  }
+}
+
+// With FZ, FNMSUB and FMLS .4S with a small addend leave the region for FmaFlush, but
+// only if a product or a sum may be tiny. Zero is the most common small addend.
+TEST_F(Arm64HeavyOptimizerFrontendTest, FmaFlushLeavesRegionOnlyForSmallInputs) {
+  if (!host_platform::kHasFMA) GTEST_SKIP() << "host lacks FMA";
+  struct Form {
+    uint32_t insn;
+    uint32_t kind;
+    unsigned addend;
+    bool by_element;
+  };
+  static constexpr Form kForms[] = {
+      {0x1f228c20, kFnmsubS, 3, false},  // FNMSUB S0, S1, S2, S3
+      {0x1f628c20, kFnmsubD, 3, false},  // FNMSUB D0, D1, D2, D3
+      {0x4ea2cc20, kFmls4S, 0, false},   // FMLS V0.4S, V1.4S, V2.4S
+      {0x4f825020, kFmls4S, 0, true},    // FMLS V0.4S, V1.4S, V2.S[0]
+  };
+  // The last addend is the largest one that needs a look at the factors.
+  static constexpr uint64_t kSingleAddends[] = {0, 1u << 31, 1, 0x00800000, 0x1fffffff};
+  static constexpr uint64_t kDoubleAddends[] = {
+      0, 1ULL << 63, 1, 0x0010000000000000, 0x07ffffffffffffff};
+  static constexpr uint64_t kSingleFactors[] = {
+      0, 1u << 31, 1, 0x00800000, 0x2b7fffff, 0x2b800000, 0xab800001, 0x3f800000,
+      0xbfc00001, 0x7f7fffff, 0x7f800000, 0x7fc12345, 0x7f800001};
+  static constexpr uint64_t kDoubleFactors[] = {
+      0, 1ULL << 63, 1, 0x0010000000000000, 0x233fffffffffffff, 0x2340000000000000,
+      0xa340000000000001, 0x3ff0000000000000, 0xbff8000000000001, 0x7fefffffffffffff,
+      0x7ff0000000000000, 0x7ff8000000012345, 0x7ff0000000000001};
+  ThreadState reference{};
+
+  for (const Form& form : kForms) {
+    const bool is_double = form.kind == kFnmsubD;
+    const uint32_t code[] = {form.insn, MovzX(7, 1)};
+    const GuestAddr pc = ToGuestAddr(code);
+    MachineCode mc;
+    auto [stop, ok, n] = HeavyOptimizeRegion(pc, &mc, HeavyOptimizeParams{.end_pc = pc + 8});
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(stop, pc + 8);
+    TranslationCache::GetInstance()->InvalidateGuestRange(pc, pc + 12);
+    ScopedExecRegion exec(&mc);
+
+    auto is_small = [&](uint64_t bits) {
+      const uint64_t magnitude = bits & (is_double ? UINT64_MAX >> 1 : uint64_t{0x7fffffff});
+      const uint64_t limit = is_double ? 0x2340000000000000 : 0x2b800000;  // 2^-459, 2^-40
+      return magnitude != 0 && magnitude < limit;
+    };
+    auto check = [&](uint64_t a, uint64_t x, uint64_t y, unsigned lane, uint32_t fpcr) {
+      auto vector = [&](uint64_t bits, uint32_t other) {
+        if (form.kind != kFmls4S) return __uint128_t{bits};
+        __uint128_t result = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+          result |= __uint128_t{i == lane ? static_cast<uint32_t>(bits) : other} << (32 * i);
+        }
+        return result;
+      };
+      const __uint128_t addends = vector(a, 0x3f800000);
+      const __uint128_t lhs = vector(x, 0x3fc00000);
+      const __uint128_t rhs = vector(y, form.by_element ? static_cast<uint32_t>(y) : 0x40200000);
+      const uint32_t host = HostMxcsrWithGuestFpcr(0x1f80, fpcr);
+
+      reference.cpu.cached_fpcr = fpcr;
+      reference.cpu.emulated_fpsr = 0;
+      const auto saved = _mm_getcsr();
+      _mm_setcsr(host);
+      const auto expected = std::bit_cast<__uint128_t>(FmaFlush(&reference,
+                                                                form.kind,
+                                                                std::bit_cast<FmaVector>(addends),
+                                                                std::bit_cast<FmaVector>(lhs),
+                                                                std::bit_cast<FmaVector>(rhs)));
+      const uint32_t expected_flags = reference.cpu.emulated_fpsr | GetHostFpsrFlags();
+
+      state_.cpu.insn_addr = pc;
+      state_.cpu.cached_fpcr = fpcr;
+      state_.cpu.emulated_fpsr = 0;
+      state_.cpu.x[7] = 0;
+      state_.cpu.v[0] = ~__uint128_t{0};
+      state_.cpu.v[1] = lhs;
+      state_.cpu.v[2] = rhs;
+      state_.cpu.v[form.addend] = addends;
+      _mm_setcsr(host);
+      TestingRunGeneratedCode(&state_, exec.get(), pc + 8);
+      const uint32_t flags = state_.cpu.emulated_fpsr | GetHostFpsrFlags();
+      _mm_setcsr(saved);
+
+      const bool flush = fpcr & (1u << 24);
+      const bool leaves = flush && (is_small(a) || is_small(x) || is_small(y));
+      EXPECT_EQ(state_.cpu.insn_addr, leaves ? pc + 4 : pc + 8);
+      EXPECT_EQ(state_.cpu.x[7], leaves ? 0u : 1u);
+      // Without FZ the hardware instruction alone decides, as before.
+      if (!flush) return;
+      EXPECT_TRUE(state_.cpu.v[0] == expected);
+      EXPECT_EQ(flags, expected_flags);
+    };
+    auto check_all = [&](const auto& addends, const auto& factors) {
+      unsigned lane = 0;
+      for (uint64_t a : addends) {
+        for (uint64_t x : factors) {
+          for (uint64_t y : factors) {
+            lane = (lane + 1) % 4;
+            for (uint32_t mode = 0; mode < 8; ++mode) {
+              SCOPED_TRACE(::testing::Message() << std::hex << form.insn << " a=" << a << " x=" << x
+                                                << " y=" << y << " mode=" << mode);
+              check(a, x, y, lane, ((mode & 3) << 22) | ((mode >> 2) << 24));
+              if (HasFailure()) return;
+            }
+          }
+        }
+      }
+    };
+    if (is_double) {
+      check_all(kDoubleAddends, kDoubleFactors);
+    } else {
+      check_all(kSingleAddends, kSingleFactors);
+    }
+    ASSERT_FALSE(HasFailure());
   }
 }
 
@@ -8646,6 +8767,9 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FpSlowPathsDoNotBlockLoopOptimizer) {
          0x9e640023, 0x9e650023, 0x5e21c823, 0x7e21c823, 0x5e61c823, 0x7e61c823});
   if (host_platform::kHasF16C) {
     check({0x1e23c023, 0x0e216823, 0x4e216823});  // FCVT H3, S1, FCVTN and FCVTN2
+  }
+  if (host_platform::kHasFMA) {
+    check({0x1f228c20, 0x1f628c20, 0x4ea2cc20, 0x4f825020});  // FNMSUB S and D, FMLS .4S
   }
 }
 
