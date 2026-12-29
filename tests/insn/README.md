@@ -426,6 +426,9 @@ older instruction: `LDAPUR B8,[X3,#-48]`, for example, runs as `LDR S8` (literal
 The 17 SIMD words in `memory-a9-known-returns.tsv` are the same error. Each row gives
 the outcome exactly: the hash of the returned record, of both sets of records, or the
 signal with its PC and address. All three modes gave the same one in run 52261336787.
+For the 346 rows where Arm and QEMU raise SIGILL, each mode runs the encoding once, with
+the first fixed input and without warming up. Two-gear then has not optimized it yet, so
+**what the optimizer does with these encodings is not tested.**
 A different outcome, a correct one, a missing one or a lost reference turns the job
 red, and the summary computes every outcome again from the receipts.
 

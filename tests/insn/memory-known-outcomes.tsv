@@ -4,7 +4,7 @@
 # encoding, TAB, name, TAB, extension, TAB, references, TAB, outcome of the guest in all three modes.
 # native+qemu-undefined: both references raised SIGILL at the encoding. qemu, qemu-mops-native-feature-unavailable: the
 # Arm runner lacks the extension, so the pinned QEMU is the only reference with a value.
-# returned SHA-256: the record after the first fixed input. values SHA-256 SHA-256: reference and guest records of all six
+# returned SHA-256: the record after the first fixed input, run once and without warming up, so not in optimized code. values SHA-256 SHA-256: reference and guest records of all six
 # inputs. signal N pc+D address A: the guest process ends there; D and pc in A are relative to the encoding.
 # undefined (none yet): the guest now raises SIGILL, for encodings that only QEMU runs. Right, but not a value pass.
 # When the translator is corrected, a native+qemu-undefined row is removed and any other row becomes undefined.
