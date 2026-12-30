@@ -790,6 +790,12 @@ receipt. The generic table rechecks the raw native and actual receipts for the
 three names. The replaced-image identity and distinct executable-name items
 remain listed as untested.
 
+A fourth case gives argv[0] the name of a second executable copy of the same ELF in
+the working directory. The kernel starts the file it was asked for, so
+/proc/self/exe has to be that file and not the copy. Its Linux receipts are in the
+same reports, but no item of the syscall catalog stands on them yet. The Android
+item is `program:exec-argv0-distinct-executable-name`.
+
 The same run measured the ordinary self-signal reset query retaining the
 old test handler, and the owned symlink stat returning the observed run-time
 access timestamp in place of its preset time. The exact classes preserve

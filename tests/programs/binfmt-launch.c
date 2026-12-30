@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Hosted, disposable CI interpreter for only the five owned ELF display/exec probes.
+// Hosted, disposable CI interpreter for only the six owned ELF display/exec probes.
 // Kernel P preserves the original argv[0]. Preserve the exact original
 // environment, append host settings after it, and tell the test runner
 // where the original environment ends.
@@ -32,6 +32,9 @@ int main(int argc, char* argv[], char* envp[]) {
     } else if (!strcmp(argv[3], "b7-replace-text-name")) {
       target = "./b7-image/arm-target";
       name = "./display-name.txt";
+    } else if (!strcmp(argv[3], "b7-replace-distinct-executable-name")) {
+      target = "./b7-image/arm-target";
+      name = "./other-program";
     }
   }
   /* Validate the actual owned kernel filename separately from the fixed
