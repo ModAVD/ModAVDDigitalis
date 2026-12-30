@@ -308,8 +308,8 @@ attempting an incompatible callback invocation.
 
 The 598 new ordinary candidates (215 flat, 323 nested, 17 separately
 typed callbacks and 43 specialized calls, 2,726 planned vectors) were
-first measured in run 52621461148. The 587 whose receipts were all equal
-are registered, the other 11 remain pending. Six compiled groups
+first measured in run 52621461148. After the product was corrected all of
+them were equal (run 52638379785) and are registered. Six compiled groups
 retain the original disjoint case names. Selected recognized public
 pNext chains and ordinary null/non-null allocators are included, and five
 further receipts cover an unknown node in a chain and the Android

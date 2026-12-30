@@ -648,12 +648,13 @@ lookup/host identity, result, raw receipt and CI gates remain unchanged.
 
 These cases run in the jobs that were there before. Each one has to give its
 expected value or have a registered known error, so a wrong value fails its job.
-All of the guest cases and 148 of the 151 forwarding and JNI entries are in
+All of the guest cases and all 151 forwarding and JNI entries are in
 `checked.txt`: they had their expected values in run
-[52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148).
+[52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148),
+three camera registrations only in [52638379785](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52638379785),
+after the product was corrected.
 The summary computes them again from the raw output of every run, and a missing
-or different one fails it. The other three entries are camera registrations,
-see below.
+or different one fails it.
 
 A guest case is an item under the name of its case, `d12:app:*`,
 `d12:program:*` or `d12:ndk:*` (`d12_receipts.py`); only the EGL frame has an
@@ -683,9 +684,8 @@ none. It never calls them.
 For `ACameraManager_openSharedCamera` the host must get the wrapper of the
 guest's `onClientSharedAccessPriorityChanged`; see `fields` in
 `d12-results.json`.
-In that first run the two extended registrations left both fields unset, and
-the shared callback did not reach the host. So these three entries stay pending
-until a run has measured the corrected product.
+In the first run the two extended registrations left both fields unset, and the
+shared callback did not reach the host. The corrected product passed all three.
 
 `d12-known-wrong.json` holds the known errors of these cases, in the form of the
 C10 file `mock/c10-known-wrong.json`. It starts empty. Add an entry only from a
@@ -694,11 +694,11 @@ to the run. A case that then fails in another way, does not fail any more or
 does not finish is an error. A known error stays in `not-yet-tested.txt`.
 Negative controls cannot have an entry. `d12_known.py` lists the receipts.
 
-中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。客体用例全部、转发和 JNI 的 151 条里
-148 条，按运行 52621461148 登记为已测，每次运行都从原始输出重算，缺一条或不一致就失败。
+中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。客体用例和转发、JNI 的 151 条
+全部登记为已测，每次运行都从原始输出重算，缺一条或不一致就失败。
 客体用例用自己的名字（`d12:app:*`、`d12:program:*`、`d12:ndk:*`）作条目，读回像素沿用
 `gfx:gles-readback`，场景因此多 52 条；另有 24 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`。相机的两条扩展注册
-和 `ACameraManager_openSharedCamera` 首轮量到产品错，留在待测，等修好后的运行量过再登记。
+和 `ACameraManager_openSharedCamera` 首轮量到产品错，修好后在运行 52638379785 量过。
 `d12-known-wrong.json` 登记已知错，格式和 C10 的一样，一开始是空的，只按 CI 实测
 登记：现象变了、没了、修好了或没跑完，都算失败。登记过的仍留在待测名单。
 
@@ -719,8 +719,8 @@ ANGLE keys measured equal in the prior corrected-head CI and were
 registered with C9.
 
 This C10 cohort measures **598 entries** with **2,726 ordinary value
-vectors**, including separate direct and proc routes. 587 of them are
-registered, see the first measurement below:
+vectors**, including separate direct and proc routes. All of them are
+registered, see the measurements below:
 
 | Compile / receipt group | Keys | Planned vectors |
 | --- | ---: | ---: |
@@ -778,10 +778,12 @@ groups. A known error of the extra receipt keeps the entry pending.
 First measurement, run
 [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148),
 head a4d1f16d, before any product fix: 592 of the 603 receipts were equal,
-six had different values and five ended with SIGSEGV. 587 entries had all
-their receipts equal and are in `checked.txt`. `coverage.py` computes them
-again from the raw output and process exit of every run, so one that is
-missing or not equal fails the summary. These 11 stay pending:
+six had different values and five ended with SIGSEGV. The product was then
+corrected, and all 603 receipts were equal in run
+[52638379785](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52638379785).
+All 598 entries are in `checked.txt`. `coverage.py` computes them again from
+the raw output and process exit of every run, so one that is missing or not
+equal fails the summary. These 11 were wrong at first:
 
 | Entry (`proc:vulkan:`) | First measurement |
 | --- | --- |
@@ -852,6 +854,6 @@ generate/execute fixtures. No component sources or shipping artifacts
 are changed.
 
 中文：C10 共 598 个条目、603 份回执。首轮（运行 52621461148，还没有产品修复）592 份一致，
-6 份值不对，5 份段错误。登记了 587 个条目，每次运行都从原始输出和退出码重算，缺一条或不一致就失败。
-带 `#场景` 的条目，自己的值和场景两份都一致才算已测，所以 `vkCreateBuffer` 和上表另外 10 条留在待测。
+6 份值不对，5 份段错误；修好产品后 603 份全部一致（运行 52638379785）。598 个条目都已登记，每次运行都从原始输出和退出码重算，缺一条或不一致就失败。
+带 `#场景` 的条目，自己的值和场景两份都一致才算已测。
 

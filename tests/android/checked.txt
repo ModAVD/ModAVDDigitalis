@@ -15814,3 +15814,17 @@ d12:program:cpu
 d12:program:fdsan
 d12:program:lib
 d12:program:linker
+proc:vulkan:vkBuildAccelerationStructuresKHR
+proc:vulkan:vkCmdBuildAccelerationStructuresKHR
+proc:vulkan:vkCmdBuildAccelerationStructuresIndirectKHR
+proc:vulkan:vkGetAccelerationStructureBuildSizesKHR
+proc:vulkan:vkGetDeviceFaultInfoEXT
+proc:vulkan:vkCreatePipelineBinariesKHR
+proc:vulkan:vkGetExternalComputeQueueDataNV
+proc:vulkan:vkGetPipelineExecutableInternalRepresentationsKHR
+proc:vulkan:vkGetQueueCheckpointDataNV
+proc:vulkan:vkGetQueueCheckpointData2NV
+proc:vulkan:vkCreateBuffer
+forward:libcamera2ndk:ACameraManager_registerExtendedAvailabilityCallback
+forward:libcamera2ndk:ACameraManager_unregisterExtendedAvailabilityCallback
+forward:libcamera2ndk:ACameraManager_openSharedCamera
