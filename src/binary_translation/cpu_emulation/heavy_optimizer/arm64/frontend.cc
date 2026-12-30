@@ -3921,6 +3921,7 @@ void HeavyOptimizerFrontend::Finalize(GuestAddr stop_pc) {
   }
 
   ResolveJumps();
+  CombineExactQc();
   ReuseShaStates();
   if (!fp_compares_.empty()) {
     FpCompareFuser(this).Run();
@@ -7698,6 +7699,40 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitSqdmulhVec(FpRegi
   return xp_lo;
 }
 
+void HeavyOptimizerFrontend::EmitExactQc(FpRegister exact, bool full) {
+  auto& insns = builder_.bb()->insn_list();
+  auto compare = std::prev(insns.end());
+  Register mask = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(exact.machine_reg()));
+  if (!full) {
+    mask = std::get<0>(GenInPlace<x86_64::AndlRegImm>(mask, int32_t{3}));
+  }
+  // A missing active bit borrows through bit 27.
+  EmitOrFpsrQc(std::get<0>(GenInPlace<x86_64::SublRegImm>(mask, full ? 15 : 3)));
+  exact_qc_.push_back(
+      {GetInsnAddr(), exact.machine_reg(), full, std::next(compare), std::prev(insns.end())});
+}
+
+// Consecutive non-faulting SIMD operations can share one FPSR update. A lane
+// stayed exact only if it stayed exact in every operation. Wait for ResolveJumps
+// so a branch into the sequence never inherits a mask from a skipped instruction.
+void HeavyOptimizerFrontend::CombineExactQc() {
+  for (size_t i = 1; i < exact_qc_.size(); ++i) {
+    const auto& prev = exact_qc_[i - 1];
+    const auto& curr = exact_qc_[i];
+    if (curr.pc != prev.pc + kInsnSize || curr.full != prev.full) {
+      continue;
+    }
+    auto* bb = FindInsnPosition(curr.pc)->first;
+    if (!bb || FindInsnPosition(prev.pc)->first != bb) {
+      continue;
+    }
+    auto& insns = bb->insn_list();
+    insns.erase(prev.first, std::next(prev.last));
+    auto* both = builder_.ir()->NewInsn<x86_64::PandXRegXReg, x86_64::kNoSSA>(curr.mask, prev.mask);
+    insns.insert(curr.first, both);
+  }
+}
+
 void HeavyOptimizerFrontend::EmitOrFpsrQc(Register bits) {
   const x86_64::MemoryOperand fpsr_slot{.base = x86_64::kMachineRegRBP,
                                         .disp = offsetof(ThreadState, cpu.emulated_fpsr)};
@@ -9100,7 +9135,7 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
         }
       }
       GenRaw<x86_64::PcmpeqdXRegXReg>(wrap.machine_reg(), a);
-      set_dword_qc(wrap, /*mask_is_exact=*/true);
+      EmitExactQc(wrap, args.q);
       SetVRegFull(args.rd, xn, args.q);
       return;
     }
@@ -11056,8 +11091,7 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
   // dword leaves a zero movemask bit; borrowing from 15 sets FPSR.QC.
   auto set_qc_if_changed = [&](FpRegister before, FpRegister after) {
     GenRaw<x86_64::PcmpeqdXRegXReg>(before.machine_reg(), after.machine_reg());
-    Register mask = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(before.machine_reg()));
-    EmitOrFpsrQc(std::get<0>(GenInPlace<x86_64::SublRegImm>(mask, int32_t{15})));
+    EmitExactQc(before, /*full=*/true);
   };
 
   switch (args.opcode) {
@@ -11720,15 +11754,18 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
           GenRaw<x86_64::PackssdwXRegXReg>(xn.machine_reg(), xz.machine_reg());
         }
       }
-      // Unpack the narrowed result to its original lane width before testing QC.
+      // Re-extend the low half for the exactness check. Keep the SSE2 fallback.
       FpRegister restored = CopySimd(xn);
-      if (args.size == 0b00) {
-        if (opc == Decoder::AdvSimdTwoRegMiscOpcode::kSqxtn) {
+      const bool signed_result = opc == Decoder::AdvSimdTwoRegMiscOpcode::kSqxtn;
+      if (host_platform::kHasSSE4_1) {
+        WidenIntegerLanes({restored}, args.size, /*high=*/false, signed_result);
+      } else if (args.size == 0b00) {
+        if (signed_result) {
           GenRaw<x86_64::PcmpgtbXRegXReg>(xz.machine_reg(), xn.machine_reg());
         }
         GenRaw<x86_64::PunpcklbwXRegXReg>(restored.machine_reg(), xz.machine_reg());
       } else {
-        if (opc == Decoder::AdvSimdTwoRegMiscOpcode::kSqxtn) {
+        if (signed_result) {
           GenRaw<x86_64::PcmpgtwXRegXReg>(xz.machine_reg(), xn.machine_reg());
         }
         GenRaw<x86_64::PunpcklwdXRegXReg>(restored.machine_reg(), xz.machine_reg());
@@ -13475,8 +13512,8 @@ void HeavyOptimizerFrontend::AdvSimdScalarThreeSame(const Decoder::AdvSimdScalar
   // the lite tier's D-form-and-BHS scalar saturating block: load Vn/Vm full,
   // scrub to lane 0 (keep the low (1<<size) bytes, zero the rest via PSLLDQ N +
   // PSRLDQ N) so lanes 1.. compute sat(0,0)=0, apply the per-width recipe, and
-  // commit with SetVRegFull q=false (Vd[esize:]=0). QC is left unmodeled, exactly
-  // as in the lite tier and the existing heavy SQADD-class vector lowerings.
+  // commit with SetVRegFull q=false (Vd[esize:]=0). The B/H/S scalar forms
+  // still do not update QC.
   if (args.opcode == ScOp::kSqaddScalar || args.opcode == ScOp::kUqaddScalar ||
       args.opcode == ScOp::kSqsubScalar || args.opcode == ScOp::kUqsubScalar) {
     const bool is_add =

@@ -124,6 +124,7 @@ class HeavyOptimizerFrontend {
         flag_register_(machine_ir->AllocVReg()),
         is_uncond_branch_(false),
         insn_positions_(machine_ir->arena()),
+        exact_qc_(machine_ir->arena()),
         forward_targets_(machine_ir->arena()),
         fused_cond_branches_(machine_ir->arena()),
         cond_selects_(machine_ir->arena()),
@@ -1042,6 +1043,9 @@ class HeavyOptimizerFrontend {
 
   // Sets FPSR.QC if bit 27 of bits is set.
   void EmitOrFpsrQc(Register bits);
+  // Consumes a temporary mask with all ones in dwords that did not saturate.
+  void EmitExactQc(FpRegister exact, bool full);
+  void CombineExactQc();
   [[nodiscard]] FpRegister EmitSaturatingAddSub64(FpRegister xn,
                                                   FpRegister xm,
                                                   bool is_add,
@@ -1440,6 +1444,14 @@ class HeavyOptimizerFrontend {
   // IR positions of all guest instructions of the current region, from
   // start_pc_. A jump to an instruction without a basic block exits the region.
   ArenaVector<MachineInsnPosition> insn_positions_;
+  struct ExactQc {
+    GuestAddr pc;
+    MachineReg mask;
+    bool full;
+    MachineInsnList::iterator first;
+    MachineInsnList::iterator last;
+  };
+  ArenaVector<ExactQc> exact_qc_;
   // The jump targets that were behind the end of the region at that time.
   ArenaVector<GuestAddr> forward_targets_;
   // Every B.cond of the region that BranchCond fused with its setter.
