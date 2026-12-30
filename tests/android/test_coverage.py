@@ -258,13 +258,13 @@ class CoveragePolicy(unittest.TestCase):
         checked = names((here / "checked.txt").read_text(), "checked")
         scenarios = names((here / "device-scenarios.txt").read_text(), "scenarios")
         listed = set().union(*map(d12_receipts.items, d12_receipts.SHARDS))
-        self.assertEqual(len(listed), 53)
+        self.assertEqual(len(listed), 57)
         self.assertLessEqual(listed, scenarios)
         self.assertEqual({key for key in scenarios if key.startswith("d12:")}, listed - {d12_receipts.FRAME})
         self.assertFalse(any("mutant" in key.lower() for key in listed))
         self.assertLessEqual(listed, checked | names((here / "not-yet-tested.txt").read_text(), "pending"))
         counts = measured_counts(listed)
-        self.assertEqual((counts["guest-case"], counts["app-scenarios"], counts["other"]), (52, 1, 0))
+        self.assertEqual((counts["guest-case"], counts["app-scenarios"], counts["other"]), (56, 1, 0))
 
         def app(value, name="d12-pixels", code=-1):
             return (f"INSTRUMENTATION_RESULT: case={name}\n"

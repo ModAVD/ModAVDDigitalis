@@ -3,6 +3,9 @@
 #include <android/fdsan.h>
 #include <sys/system_properties.h>
 #include <dlfcn.h>
+#include <elf.h>
+#include <fcntl.h>
+#include <link.h>
 #include <malloc.h>
 #include <pthread.h>
 #include <semaphore.h>
@@ -10,6 +13,7 @@
 #include <signal.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -17,6 +21,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
+#include <string>
 
 namespace {
 template<typename F> F Sym(const char* name) { return reinterpret_cast<F>(dlsym(RTLD_DEFAULT,name)); }
@@ -126,8 +132,65 @@ TEST(D12, HeapControlQuery) {
   // Documented positive operation, not a deliberately corrupt allocation.
   EXPECT_EQ(mallopt(M_PURGE,0),1);
 }
-TEST(D12, Mutant) {
-  // Deliberate producer corruption in a valid private allocation. The driver
+std::string Contents(int fd) {
+  std::string text; char part[4096]; ssize_t n;
+  while((n=read(fd,part,sizeof(part)))>0) text.append(part,n);
+  return n==0 ? text : std::string();
+}
+TEST(D12, CpuinfoThroughOtherNames) {
+  // The list of processors is made for the guest, also behind a link of our own.
+  int fd=open("/proc/cpuinfo",O_RDONLY|O_CLOEXEC); ASSERT_GE(fd,0);
+  const std::string direct=Contents(fd); close(fd);
+  ASSERT_NE(direct.find("CPU architecture: 8"),std::string::npos);
+  char name[]="/data/local/tmp/digitalis-d12-XXXXXX"; ASSERT_NE(mkdtemp(name),nullptr);
+  const std::string link=std::string(name)+"/processors";
+  const int made=symlink("/proc/cpuinfo",link.c_str());
+  int followed=open(link.c_str(),O_RDONLY|O_CLOEXEC); const std::string through=Contents(followed);
+  errno=0; const int refused=open(link.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC); const int error=errno;
+  // The name itself is not a link, so O_NOFOLLOW changes nothing there.
+  int plain=open("/proc/cpuinfo",O_RDONLY|O_NOFOLLOW|O_CLOEXEC); const std::string again=Contents(plain);
+  for(int each : {followed,refused,plain}) if(each>=0) close(each);
+  unlink(link.c_str()); rmdir(name);
+  ASSERT_EQ(made,0); EXPECT_EQ(through,direct);
+  EXPECT_EQ(refused,-1); EXPECT_EQ(error,ELOOP); EXPECT_EQ(again,direct);
+}
+TEST(D12, OwnMapsShowTheGuestLinker) {
+  // Programs look for the dynamic linker under the name it has on a device, and
+  // take what is mapped there for ARM64 code.
+  struct Linker { uintptr_t base=0; int found=0; } linker;
+  dl_iterate_phdr([](dl_phdr_info* info,size_t,void* cookie) {
+    auto& linker=*static_cast<Linker*>(cookie);
+    const std::string name=info->dlpi_name ? info->dlpi_name : "";
+    if(name.size()>=9 && name.compare(name.size()-9,9,"/linker64")==0) { linker.base=info->dlpi_addr; ++linker.found; }
+    return 0;
+  },&linker);
+  ASSERT_EQ(linker.found,1);
+  int fd=open("/proc/self/maps",O_RDONLY|O_CLOEXEC); ASSERT_GE(fd,0);
+  std::istringstream maps(Contents(fd)); close(fd);
+  uintptr_t lowest=UINTPTR_MAX; int lines=0; std::string line;
+  while(std::getline(maps,line)) {
+    EXPECT_EQ(line.find("/system/bin/arm64/linker64"),std::string::npos) << line;
+    if(line.find("/apex/com.android.runtime/bin/linker64")==std::string::npos) continue;
+    ++lines; lowest=std::min(lowest,static_cast<uintptr_t>(strtoull(line.c_str(),nullptr,16)));
+  }
+  ASSERT_GT(lines,0); EXPECT_EQ(lowest,linker.base);
+  Elf64_Ehdr header; memcpy(&header,reinterpret_cast<const void*>(linker.base),sizeof(header));
+  EXPECT_EQ(memcmp(header.e_ident,ELFMAG,SELFMAG),0); EXPECT_EQ(header.e_machine,EM_AARCH64);
+}
+TEST(D12, ReadOnlyFileSystem) {
+  errno=0; const int fd=open("/apex/com.android.runtime/lib64/bionic/libc.so",O_WRONLY|O_CLOEXEC);
+  const int error=errno; if(fd>=0) close(fd);
+  EXPECT_EQ(fd,-1); EXPECT_EQ(error,EROFS);
+}
+TEST(D12, CloseTwice) {
+  // A number that no other thread gets in between.
+  int own[2]; ASSERT_EQ(pipe2(own,O_CLOEXEC),0);
+  const int high=fcntl(own[0],F_DUPFD_CLOEXEC,900); ASSERT_GE(high,900);
+  EXPECT_EQ(syscall(SYS_close,high),0);
+  errno=0; EXPECT_EQ(syscall(SYS_close,high),-1); EXPECT_EQ(errno,EBADF);
+  close(own[0]); close(own[1]);
+}
+TEST(D12, Mutant) {  // Deliberate producer corruption in a valid private allocation. The driver
   // requires this exact 64-bit-independent wrong value, not just a red exit.
   unsigned char* p=static_cast<unsigned char*>(malloc(4)); ASSERT_NE(p,nullptr);
   p[1]=0x57; p=static_cast<unsigned char*>(realloc(p,16)); ASSERT_NE(p,nullptr);

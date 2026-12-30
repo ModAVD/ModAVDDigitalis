@@ -1,3 +1,7 @@
+d12:ndk:D12.CloseTwice
+d12:ndk:D12.CpuinfoThroughOtherNames
+d12:ndk:D12.OwnMapsShowTheGuestLinker
+d12:ndk:D12.ReadOnlyFileSystem
 forward:libGLESv2:glGetVkProcAddrNV
 forward:libGLESv3:glGetVkProcAddrNV
 forward:libbinder_ndk:AServiceManager_NotificationRegistration_delete
