@@ -725,8 +725,10 @@ from the AOSP headers and must match the platform's description of the ARM64 lib
   call: the pending exception with its class and text, and the result. An exception that
   was pending before is replaced. If the class is missing or the throw fails, the result
   is -1 and the exception of that failure stays pending. The library formats with
-  `vsnprintf`. The product has a formatter of its own that knows no `%i`, `%X`, `%f`,
-  precision or `%-5s` and drops the rest of the text there, so each of them has a call.
+  `vsnprintf`. The product had a formatter of its own that knew no `%i`, `%X`, `%f`,
+  precision or `%-5s` and dropped the rest of the text there, so each of them has a call.
+  Now it converts the list and calls the library. Three calls have more arguments than
+  registers, two of them from functions with fewer than two named arguments.
 * `AServiceManager_registerForServiceNotifications` delivers one notification to a
   guest callback, and passes a missing callback on as missing.
 
@@ -736,8 +738,9 @@ swapped. A wrong value of these cases can be listed in `d12-known-wrong.json`.
 中文：上游表里直接终止程序、由 Digitalis 表补上的 32 个转发：`libnativehelper` 的 `jni*` 13 个、
 WebView 支持库 17 个、`libbinder_ndk` 2 个。用例取产品自己表里的那一行，换上本地的宿主函数，并进 C9 的
 JNI 组。首轮量过之前是候选，留在待测。`jniThrowExceptionFmt` 按库的真实声明用 `va_list` 调，核应用看得见的结果：
-挂着的异常是哪个类、什么文本，返回值是多少。真库用 `vsnprintf`；产品自己的格式化不认 `%i`、`%X`、`%f`、精度和
-`%-5s`，遇到就把后面的文字丢掉，这几种各有一次调用，修好之前这一条不能登记。
+挂着的异常是哪个类、什么文本，返回值是多少。真库用 `vsnprintf`；产品原来自己格式化，不认 `%i`、`%X`、`%f`、精度和
+`%-5s`，遇到就把后面的文字丢掉，这几种各有一次调用。现在产品把参数列表转成宿主的格式再调真库；
+另有三次调用的参数比寄存器多，其中两次来自只有一个或没有具名参数的函数。
 
 `program:exec-argv0-distinct-executable-name` is a candidate as well: argv[0] names a second
 executable in the working directory, and the file that was started must still be the one that
