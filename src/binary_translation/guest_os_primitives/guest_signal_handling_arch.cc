@@ -27,6 +27,8 @@
 #include <csignal>
 
 #include "berberis/base/gettid.h"
+#include "berberis/guest_os_primitives/scoped_pending_signals.h"
+#include "berberis/runtime_library/runtime_library.h"
 #include "berberis/runtime_primitives/virtual_guest_call_frame.h"
 #endif
 #include <cstring>
@@ -76,6 +78,40 @@ bool TerminateIfMisaligned(const Guest_sigaction* sa, const Guest_siginfo_t* inf
   return true;
 }
 
+// The ucontext is behind the siginfo, which is at the SP that the handler starts with. Unwinders
+// look for it there. See struct rt_sigframe in the kernel's arch/arm64/kernel/signal.c.
+constexpr size_t kUcontextOffset = sizeof(Guest_siginfo_t);
+static_assert(kUcontextOffset == 128);
+
+// Like setup_rt_frame in the kernel: saves ctx and info on the stack of the handler, and sets the
+// state to the start of the handler. On top of the frame is a record with the interrupted x29 and
+// x30, and x29 points to it. So whoever follows the frame records gets from the handler to the
+// interrupted code. This takes no more stack than the kernel does: MINSIGSTKSZ is enough.
+// Returns the address of the ucontext.
+GuestAddr PushSignalFrame(CPUState* cpu,
+                          const Guest_sigaction* sa,
+                          const Guest_siginfo_t* info,
+                          GuestContext* ctx,
+                          GuestAddr return_address) {
+  const uint64_t frame_record[] = {cpu->x[29], cpu->x[30]};
+  const GuestAddr record_addr = AlignDown(GetStackRegister(*cpu) - sizeof(frame_record), 16);
+  const GuestAddr ucontext_addr = AlignDown(record_addr - ctx->size(), 16);
+  const GuestAddr info_addr = ucontext_addr - kUcontextOffset;
+  memcpy(ToHostAddr<void>(record_addr), frame_record, sizeof(frame_record));
+  memcpy(ToHostAddr<void>(ucontext_addr), ctx->ptr(), ctx->size());
+  memcpy(ToHostAddr<void>(info_addr), info, sizeof(*info));
+
+  // void (*sa_sigaction)(int, siginfo_t*, void*), or a sa_handler that ignores the rest.
+  cpu->x[0] = info->si_signo;
+  cpu->x[1] = info_addr;
+  cpu->x[2] = ucontext_addr;
+  cpu->x[29] = record_addr;
+  cpu->x[30] = return_address;
+  SetStackRegister(*cpu, info_addr);
+  SetInsnAddr(*cpu, sa->guest_sa_sigaction);
+  return ucontext_addr;
+}
+
 }  // namespace
 
 bool EnterGuestSignalHandler(GuestThread* thread,
@@ -106,17 +142,6 @@ bool EnterGuestSignalHandler(GuestThread* thread,
     thread->SwitchToSigAltStack();
   }
 
-  // From the interrupted SP down: siginfo, ucontext, and the frame that ScopedVirtualGuestCallFrame
-  // makes, with x29 and x30. It takes no more stack than the kernel, which has the same three: a
-  // stack of MINSIGSTKSZ is enough.
-  const GuestAddr info_addr = AlignDown(GetStackRegister(cpu) - sizeof(*info), 16);
-  const GuestAddr ucontext_addr = AlignDown(info_addr - ctx.size(), 16);
-  const uint64_t frame_record[] = {cpu.x[29], cpu.x[30]};
-  const GuestAddr frame_addr = ucontext_addr - sizeof(frame_record);
-  memcpy(ToHostAddr<void>(info_addr), info, sizeof(*info));
-  memcpy(ToHostAddr<void>(ucontext_addr), ctx.ptr(), ctx.size());
-  memcpy(ToHostAddr<void>(frame_addr), frame_record, sizeof(frame_record));
-
   TRACE(
       "berberis: entering handler=%p of signal %d guest_pc=0x%lx "
       "fault_addr=%p si_code=%d pre_sp=0x%lx post_sp=0x%lx sa_flags=0x%lx",
@@ -126,17 +151,9 @@ bool EnterGuestSignalHandler(GuestThread* thread,
       info->si_addr,
       info->si_code,
       (unsigned long)interrupted_sp,
-      (unsigned long)frame_addr,
+      (unsigned long)GetStackRegister(cpu),
       (unsigned long)sa->sa_flags);
-
-  // void (*sa_sigaction)(int, siginfo_t*, void*), or a sa_handler that ignores the rest.
-  cpu.x[0] = info->si_signo;
-  cpu.x[1] = info_addr;
-  cpu.x[2] = ucontext_addr;
-  cpu.x[29] = frame_addr;
-  cpu.x[30] = ScopedVirtualGuestCallFrame::GetSignalReturnAddress();
-  SetStackRegister(cpu, frame_addr);
-  SetInsnAddr(cpu, sa->guest_sa_sigaction);
+  PushSignalFrame(&cpu, sa, info, &ctx, ScopedVirtualGuestCallFrame::GetSignalReturnAddress());
   return true;
 }
 
@@ -144,9 +161,8 @@ void LeaveGuestSignalHandler(ThreadState* state) {
   CPUState& cpu = GetCPUState(*state);
   // Go by SP alone, like the kernel. The handler that returns need not be the last one entered: the
   // guest may have left that one by a jump, or it is still waiting on another stack.
-  constexpr size_t kFrameRecordSize = 2 * sizeof(uint64_t);
   GuestContext ctx;
-  ctx.Load(ToHostAddr<void>(GetStackRegister(cpu) + kFrameRecordSize), &cpu);
+  ctx.Load(ToHostAddr<void>(GetStackRegister(cpu) + kUcontextOffset), &cpu);
   ctx.Restore(&cpu);
   HostSigset mask;
   ctx.GetSignalMask(&mask);
@@ -227,6 +243,17 @@ void ProcessGuestSignal(GuestThread* thread,
   // suspends a thread in a signal handler and scans its stack from the
   // handler's SP up, so the interrupted registers must be saved in that range.
   CPUState& cpu = GetCPUState(*state);
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // The same frame as in EnterGuestSignalHandler. Only the return address is that of a guest call,
+  // as this one waits for the handler.
+  const GuestAddr ucontext_addr = PushSignalFrame(
+      &cpu, sa, info, &ctx, ScopedVirtualGuestCallFrame::GetReturnAddress());
+  {
+    ScopedPendingSignalsEnabler scoped_pending_signals_enabler(thread);
+    ExecuteGuestCall(state);
+    FencePendingStlr(state);
+  }
+#else
   GuestAddr ucontext_addr = AlignDown(GetStackRegister(cpu) - ctx.size(), 16);
   memcpy(ToHostAddr<void>(ucontext_addr), ctx.ptr(), ctx.size());
   SetStackRegister(cpu, ucontext_addr);
@@ -239,6 +266,9 @@ void ProcessGuestSignal(GuestThread* thread,
   guest_call.AddArgGuestAddr(ucontext_addr);
   // endregion
   guest_call.RunVoid(sa->guest_sa_sigaction);
+  // region digitalis
+#endif
+  // endregion
   TRACE("signal %d delivered", info->si_signo);
 
   // region digitalis

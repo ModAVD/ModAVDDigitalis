@@ -87,7 +87,7 @@ class GuestContext {
 
   // The guest gets a copy of ptr() to size(), and Load is all there is later. So put what else
   // Restore needs into it: behind the empty record at which readers of __reserved stop. This does not
-  // make the frame larger, unlike a place outside of the ucontext. And it is some 2.8 KB below the
+  // make the frame larger, unlike a place outside of the ucontext. And it is some 2.7 KB below the
   // interrupted SP, in case a handler pushes something there for the code it returns to.
   void SaveHostPart() {
     HostPart part{};
