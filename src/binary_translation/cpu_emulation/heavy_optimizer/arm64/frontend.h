@@ -124,6 +124,7 @@ class HeavyOptimizerFrontend {
         flag_register_(machine_ir->AllocVReg()),
         is_uncond_branch_(false),
         insn_positions_(machine_ir->arena()),
+        exact_qc_(machine_ir->arena()),
         forward_targets_(machine_ir->arena()),
         fused_cond_branches_(machine_ir->arena()),
         cond_selects_(machine_ir->arena()),
@@ -969,7 +970,7 @@ class HeavyOptimizerFrontend {
   // Vector SQDMULH/SQRDMULH (size 01 or 10) on loaded operands; the caller
   // bails first unless SqdmulhVecSupported. Clobbers xn.
   [[nodiscard]] static bool SqdmulhVecSupported(uint8_t size, bool is_round);
-  [[nodiscard]] FpRegister EmitSqdmulhVec(FpRegister xn, FpRegister xm, uint8_t size, bool is_round);
+  [[nodiscard]] FpRegister EmitSqdmulhVec(FpRegister xn, FpRegister xm, uint8_t size, bool is_round, bool q);
 
   // Broadcast lane `index` of xm (16-bit lanes when is_halfword, else 32-bit).
   void EmitBroadcastVmLane(FpRegister xm, bool is_halfword, uint8_t index);
@@ -1042,6 +1043,9 @@ class HeavyOptimizerFrontend {
 
   // Sets FPSR.QC if bit 27 of bits is set.
   void EmitOrFpsrQc(Register bits);
+  // Consumes an exactness mask or the reverse difference of an unsigned subtract.
+  void EmitExactQc(FpRegister exact, bool full, bool underflow = false);
+  void CombineExactQc();
   [[nodiscard]] FpRegister EmitSaturatingAddSub64(FpRegister xn,
                                                   FpRegister xm,
                                                   bool is_add,
@@ -1440,6 +1444,15 @@ class HeavyOptimizerFrontend {
   // IR positions of all guest instructions of the current region, from
   // start_pc_. A jump to an instruction without a basic block exits the region.
   ArenaVector<MachineInsnPosition> insn_positions_;
+  struct ExactQc {
+    GuestAddr pc;
+    MachineReg mask;
+    bool full;
+    std::optional<MachineInsnList::iterator> zero_test;
+    MachineInsnList::iterator first;
+    MachineInsnList::iterator last;
+  };
+  ArenaVector<ExactQc> exact_qc_;
   // The jump targets that were behind the end of the region at that time.
   ArenaVector<GuestAddr> forward_targets_;
   // Every B.cond of the region that BranchCond fused with its setter.

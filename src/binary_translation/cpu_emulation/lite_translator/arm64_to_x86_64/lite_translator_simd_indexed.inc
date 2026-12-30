@@ -191,6 +191,14 @@
         as_.Pcmpeqw(xm_save, x_min);   // lanes where Vm was 0x8000 -> 0xFFFF.
         as_.Pand(xn_save, xm_save);    // combined corner mask.
         as_.Pxor(xn, xn_save);         // 0x8000 ^ 0xFFFF = 0x7FFF on corner.
+        Register qc_mask = AllocTempReg();
+        if (!success()) return;
+        as_.Pmovmskb(qc_mask, xn_save);
+        as_.Testl(qc_mask, args.q ? int32_t{0xffff} : int32_t{0x00ff});
+        auto* exact = as_.MakeLabel();
+        as_.Jcc(Assembler::Condition::kZero, *exact);
+        SetFpsrQc();
+        as_.Bind(exact);
         xmm_result = xn;
       } else {
         // SQDMULH .8h via 32-bit reconstruction + arithmetic shift + signed
@@ -214,6 +222,27 @@
         as_.Psrad(x_lo_lanes, int8_t{15});  // (a*b) >> 15 as 32-bit signed.
         as_.Psrad(x_low, int8_t{15});
 
+        // The only value outside int16 before PACK is +32768. Reuse dead
+        // x_high / xn to detect it, with no new host ISA requirement.
+        as_.Pcmpeqd(x_high, x_high);
+        as_.Psrld(x_high, int8_t{31});
+        as_.Pslld(x_high, int8_t{15});
+        if (args.q) {
+          as_.Movdqa(xn, x_high);
+          as_.Pcmpeqd(xn, x_low);
+        }
+        as_.Pcmpeqd(x_high, x_lo_lanes);
+        if (args.q) {
+          as_.Por(x_high, xn);
+        }
+        Register qc_mask = AllocTempReg();
+        if (!success()) return;
+        as_.Movmskps(qc_mask, x_high);
+        as_.Testl(qc_mask, qc_mask);
+        auto* exact = as_.MakeLabel();
+        as_.Jcc(Assembler::Condition::kZero, *exact);
+        SetFpsrQc();
+        as_.Bind(exact);
         as_.Packssdw(x_lo_lanes, x_low);    // signed-saturating pack to 16-bit.
         xmm_result = x_lo_lanes;
       }
@@ -321,6 +350,14 @@
       // INT32_MIN with INT32_MAX in corner lanes and leaves the rest
       // unchanged.
       as_.Pxor(xp_lo, corner);
+      Register qc_mask = AllocTempReg();
+      if (!success()) return;
+      as_.Pmovmskb(qc_mask, corner);
+      as_.Testl(qc_mask, args.q ? int32_t{0xffff} : int32_t{0x00ff});
+      auto* exact = as_.MakeLabel();
+      as_.Jcc(Assembler::Condition::kZero, *exact);
+      SetFpsrQc();
+      as_.Bind(exact);
 
       SimdRegister xmm_result = xp_lo;
 
@@ -631,6 +668,14 @@
       as_.Pxor(xn_full, x_const);
 
       if (!is_accum) {
+        Register qc_mask = AllocTempReg();
+        if (!success()) return;
+        as_.Movmskps(qc_mask, corner);
+        as_.Testl(qc_mask, qc_mask);
+        auto* exact = as_.MakeLabel();
+        as_.Jcc(Assembler::Condition::kZero, *exact);
+        SetFpsrQc();
+        as_.Bind(exact);
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn_full);
         return;
       }
@@ -671,6 +716,15 @@
         as_.Psrld(xn_full, int8_t{1});  // INT32_MAX broadcast.
       }
       as_.Psrad(t_ovf, int8_t{31});     // overflow mask (all-1s or 0).
+      as_.Por(corner, t_ovf);  // Either saturation stage contributes QC.
+      Register qc_mask = AllocTempReg();
+      if (!success()) return;
+      as_.Movmskps(qc_mask, corner);
+      as_.Testl(qc_mask, qc_mask);
+      auto* exact = as_.MakeLabel();
+      as_.Jcc(Assembler::Condition::kZero, *exact);
+      SetFpsrQc();
+      as_.Bind(exact);
       as_.Psrad(xd, int8_t{31});        // xd = (a<0)?-1:0.
       as_.Pxor(xd, xn_full);            // xd = sat = (a<0)?INT_MIN:INT_MAX.
       as_.Pxor(xd, t_sum);              // xd = sat ^ sum (or sat ^ diff).
@@ -790,6 +844,14 @@
       as_.Pxor(xn_full, x_const);
 
       if (!is_accum) {
+        Register qc_mask = AllocTempReg();
+        if (!success()) return;
+        as_.Movmskps(qc_mask, corner);
+        as_.Testl(qc_mask, qc_mask);
+        auto* exact = as_.MakeLabel();
+        as_.Jcc(Assembler::Condition::kZero, *exact);
+        SetFpsrQc();
+        as_.Bind(exact);
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn_full);
         return;
       }
@@ -833,6 +895,15 @@
       // ovf_mask in x_const: x_const = (0 > t_ovf) per qword (SSE4.2).
       as_.Pxor(x_const, x_const);
       as_.Pcmpgtq(x_const, t_ovf);
+      as_.Por(corner, x_const);  // Either saturation stage contributes QC.
+      Register qc_mask = AllocTempReg();
+      if (!success()) return;
+      as_.Movmskps(qc_mask, corner);
+      as_.Testl(qc_mask, qc_mask);
+      auto* exact = as_.MakeLabel();
+      as_.Jcc(Assembler::Condition::kZero, *exact);
+      SetFpsrQc();
+      as_.Bind(exact);
       // a_sign_mask in t_ovf: t_ovf = (0 > xd) per qword.
       as_.Pxor(t_ovf, t_ovf);
       as_.Pcmpgtq(t_ovf, xd);

@@ -365,6 +365,9 @@
       // via wrap-add/sub + PMAXUD/PMINUD-based overflow detect (unsigned) or
       // sign-bit / XOR-blend (signed). 64-bit lanes: EmitSaturatingAddSub64.
       case Decoder::AdvSimdThreeSameOpcode::kSqadd: {
+        if (args.size < 0b10) {
+          return SaturatingAddSub8Or16(args, /*is_add=*/true, /*is_signed=*/true);
+        }
         if (args.size == 0b11) {
           return SaturatingAddSub2D(args, /*is_add=*/true, /*is_signed=*/true);
         }
@@ -373,11 +376,7 @@
         if (!success()) { return; }
         LoadVReg(xn, args.rn);
         LoadVReg(xm, args.rm);
-        if (args.size == 0b00) {
-          as_.Paddsb(xn, xm);
-        } else if (args.size == 0b01) {
-          as_.Paddsw(xn, xm);
-        } else {
+        {
           // 32-bit signed saturating add: emulate via wrap-add + sign-bit
           // overflow detect (~(a^b) & (a^sum) has MSB set iff overflow).
           // sat = (a < 0) ? INT_MIN : INT_MAX = (a >> 31 signed) ^ 0x7FFFFFFF.
@@ -396,6 +395,8 @@
           as_.Pxor(t_ovf, xm);                        // t_ovf = ~(a ^ b).
           as_.Pand(t_ovf, t_sat);                     // t_ovf = ~(a^b) & (a^sum).
           as_.Psrad(t_ovf, int8_t{31});               // t_ovf = overflow mask.
+          SetFpsrQcFromDwordMask(t_ovf, args.q);
+          if (!success()) return;
           as_.Psrad(xn, int8_t{31});                  // xn = -1 if a<0, 0 else.
           as_.Psrld(xm, int8_t{1});                   // xm = 0x7FFFFFFF lane.
           as_.Pxor(xn, xm);                           // xn = (a<0)?INT_MIN:INT_MAX = sat.
@@ -408,6 +409,9 @@
         return;
       }
       case Decoder::AdvSimdThreeSameOpcode::kUqadd: {
+        if (args.size < 0b10) {
+          return SaturatingAddSub8Or16(args, /*is_add=*/true, /*is_signed=*/false);
+        }
         if (args.size == 0b11) {
           return SaturatingAddSub2D(args, /*is_add=*/true, /*is_signed=*/false);
         }
@@ -419,11 +423,7 @@
         if (!success()) { return; }
         LoadVReg(xn, args.rn);
         LoadVReg(xm, args.rm);
-        if (args.size == 0b00) {
-          as_.Paddusb(xn, xm);
-        } else if (args.size == 0b01) {
-          as_.Paddusw(xn, xm);
-        } else {
+        {
           // 32-bit unsigned saturating add. sum = a + b (wrap). Overflow iff
           // sum < a (unsigned), detected via PMAXUD: max(a, sum) == sum iff no
           // overflow. Saturate overflowed lanes to UINT32_MAX.
@@ -436,6 +436,8 @@
           as_.Pcmpeqd(t_save_a, xn);                  // -1 where sum == max, i.e. no overflow.
           as_.Pcmpeqd(t_ones, t_ones);                // t_ones = -1.
           as_.Pxor(t_save_a, t_ones);                 // invert: -1 where overflow.
+          SetFpsrQcFromDwordMask(t_save_a, args.q);
+          if (!success()) return;
           as_.Por(xn, t_save_a);                      // saturate overflowed lanes to UINT32_MAX.
         }
         if (!args.q) MaskLow64(xn);
@@ -443,6 +445,9 @@
         return;
       }
       case Decoder::AdvSimdThreeSameOpcode::kSqsub: {
+        if (args.size < 0b10) {
+          return SaturatingAddSub8Or16(args, /*is_add=*/false, /*is_signed=*/true);
+        }
         if (args.size == 0b11) {
           return SaturatingAddSub2D(args, /*is_add=*/false, /*is_signed=*/true);
         }
@@ -451,11 +456,7 @@
         if (!success()) { return; }
         LoadVReg(xn, args.rn);
         LoadVReg(xm, args.rm);
-        if (args.size == 0b00) {
-          as_.Psubsb(xn, xm);
-        } else if (args.size == 0b01) {
-          as_.Psubsw(xn, xm);
-        } else {
+        {
           // 32-bit signed saturating sub. Overflow iff (a^b) & (a^diff) has
           // MSB set; sat = (a < 0) ? INT_MIN : INT_MAX (same as SQADD).
           SimdRegister t_diff = AllocTempSimdReg();
@@ -470,6 +471,8 @@
           as_.Pxor(t_sat, t_diff);                    // t_sat = a ^ diff.
           as_.Pand(t_ovf, t_sat);                     // t_ovf = (a^b) & (a^diff).
           as_.Psrad(t_ovf, int8_t{31});               // overflow mask.
+          SetFpsrQcFromDwordMask(t_ovf, args.q);
+          if (!success()) return;
           as_.Psrad(xn, int8_t{31});                  // xn = -1 if a<0, 0 else.
           as_.Pcmpeqd(xm, xm);                        // xm = -1.
           as_.Psrld(xm, int8_t{1});                   // xm = 0x7FFFFFFF.
@@ -483,6 +486,9 @@
         return;
       }
       case Decoder::AdvSimdThreeSameOpcode::kUqsub: {
+        if (args.size < 0b10) {
+          return SaturatingAddSub8Or16(args, /*is_add=*/false, /*is_signed=*/false);
+        }
         if (args.size == 0b11) {
           return SaturatingAddSub2D(args, /*is_add=*/false, /*is_signed=*/false);
         }
@@ -494,11 +500,7 @@
         if (!success()) { return; }
         LoadVReg(xn, args.rn);
         LoadVReg(xm, args.rm);
-        if (args.size == 0b00) {
-          as_.Psubusb(xn, xm);
-        } else if (args.size == 0b01) {
-          as_.Psubusw(xn, xm);
-        } else {
+        {
           // 32-bit unsigned saturating sub. result = (a >= b) ? a - b : 0.
           // Mask: PMINUD(a, b) == b iff a >= b.
           SimdRegister t_mask = AllocTempSimdReg();
@@ -506,6 +508,8 @@
           as_.Movdqa(t_mask, xn);
           as_.Pminud(t_mask, xm);                     // t_mask = min(a, b).
           as_.Pcmpeqd(t_mask, xm);                    // -1 where min == b, i.e. a >= b.
+          SetFpsrQcFromDwordMask(t_mask, args.q, /*mask_is_exact=*/true);
+          if (!success()) return;
           as_.Psubd(xn, xm);                          // xn = a - b (wrap).
           as_.Pand(xn, t_mask);                       // zero out underflow lanes.
         }
@@ -2283,6 +2287,14 @@
             as_.Pcmpeqw(xm_corner, x_min);
             as_.Pand(xn_corner, xm_corner);
             as_.Pxor(xn, xn_corner);
+            Register qc_mask = AllocTempReg();
+            if (!success()) return;
+            as_.Pmovmskb(qc_mask, xn_corner);
+            as_.Testl(qc_mask, args.q ? int32_t{0xffff} : int32_t{0x00ff});
+            auto* exact = as_.MakeLabel();
+            as_.Jcc(Assembler::Condition::kZero, *exact);
+            SetFpsrQc();
+            as_.Bind(exact);
             if (!args.q) MaskLow64(xn);
             StoreVReg(args.rd, xn);
             return;
@@ -2311,6 +2323,14 @@
           as_.Pcmpeqw(xm_corner, x_min);
           as_.Pand(xn_corner, xm_corner);
           as_.Pxor(xn, xn_corner);            // INT16_MIN ^ 0xFFFF = INT16_MAX
+          Register qc_mask = AllocTempReg();
+          if (!success()) return;
+          as_.Pmovmskb(qc_mask, xn_corner);
+          as_.Testl(qc_mask, args.q ? int32_t{0xffff} : int32_t{0x00ff});
+          auto* exact = as_.MakeLabel();
+          as_.Jcc(Assembler::Condition::kZero, *exact);
+          SetFpsrQc();
+          as_.Bind(exact);
           if (!args.q) MaskLow64(xn);
           StoreVReg(args.rd, xn);
           return;
@@ -2377,6 +2397,14 @@
 
           // Apply corner mask: INT32_MIN ^ 0xFFFFFFFF = INT32_MAX.
           as_.Pxor(xp_lo, corner);
+          Register qc_mask = AllocTempReg();
+          if (!success()) return;
+          as_.Pmovmskb(qc_mask, corner);
+          as_.Testl(qc_mask, args.q ? int32_t{0xffff} : int32_t{0x00ff});
+          auto* exact = as_.MakeLabel();
+          as_.Jcc(Assembler::Condition::kZero, *exact);
+          SetFpsrQc();
+          as_.Bind(exact);
 
           if (!args.q) MaskLow64(xp_lo);
           StoreVReg(args.rd, xp_lo);

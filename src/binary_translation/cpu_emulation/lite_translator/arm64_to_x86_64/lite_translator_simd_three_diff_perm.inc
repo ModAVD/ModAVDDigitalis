@@ -365,6 +365,8 @@
       const int32_t vm_o = VRegOffset(args.rm);
       const int32_t vd_o = VRegOffset(args.rd);
       const int32_t extra = args.q ? 8 : 0;
+      Register qc_mask = AllocTempReg();
+      if (!success()) return;
       if (args.size == 0b01) {  // .4S form (manual 32-bit saturation)
         SimdRegister xn = AllocTempSimdReg();
         SimdRegister xm = AllocTempSimdReg();
@@ -382,6 +384,7 @@
         as_.Movq(xmask, t);
         as_.Punpcklqdq(xmask, xmask);
         as_.Pcmpeqd(xmask, xn);  // lanes where product == INT16_MIN^2
+        as_.Movmskps(qc_mask, xmask);
         as_.Paddd(xn, xn);       // double (saturating lanes are wrong here)
         as_.Movq(t, int64_t{0x7FFFFFFF7FFFFFFFLL});
         as_.Movq(xsat, t);
@@ -390,6 +393,11 @@
         as_.Pandn(xmask, xn);    // ~mask & doubled (non-saturating lanes)
         as_.Por(xmask, xsat);    // xmask = doubled saturated product P
         if (!is_acc) {
+          as_.Testl(qc_mask, qc_mask);
+          auto* exact = as_.MakeLabel();
+          as_.Jcc(Assembler::Condition::kZero, *exact);
+          SetFpsrQc();
+          as_.Bind(exact);
           as_.Movdqu({.base = Assembler::rbp, .disp = vd_o}, xmask);
           return;
         }
@@ -418,6 +426,13 @@
           as_.Pand(xof, xtmp);        // overflow when (a^sum)&(P^sum) sign set
         }
         as_.Psrad(xof, int8_t{31});   // all-ones lanes where the add overflowed
+        as_.Movmskps(t, xof);
+        as_.Orl(qc_mask, t);
+        as_.Testl(qc_mask, qc_mask);
+        auto* exact = as_.MakeLabel();
+        as_.Jcc(Assembler::Condition::kZero, *exact);
+        SetFpsrQc();
+        as_.Bind(exact);
         as_.Psrad(xd, int8_t{31});    // a's sign extended (0 or -1)
         as_.Movq(t, int64_t{0x7FFFFFFF7FFFFFFFLL});
         as_.Movq(xmask, t);           // reuse xmask (P consumed) for the const
@@ -447,6 +462,7 @@
         as_.Movq(xmask, t);
         as_.Punpcklqdq(xmask, xmask);
         as_.Pcmpeqq(xmask, xn);  // lanes where product == 2^62
+        as_.Movmskps(qc_mask, xmask);
         as_.Paddq(xn, xn);       // double
         as_.Movq(t, int64_t{0x7FFFFFFFFFFFFFFFLL});
         as_.Movq(xsat, t);
@@ -455,6 +471,11 @@
         as_.Pandn(xmask, xn);    // doubled in non-saturating lanes
         as_.Por(xmask, xsat);    // xmask = doubled saturated product P
         if (!is_acc) {
+          as_.Testl(qc_mask, qc_mask);
+          auto* exact = as_.MakeLabel();
+          as_.Jcc(Assembler::Condition::kZero, *exact);
+          SetFpsrQc();
+          as_.Bind(exact);
           as_.Movdqu({.base = Assembler::rbp, .disp = vd_o}, xmask);
           return;
         }
@@ -487,6 +508,13 @@
         // overflow_mask (xtmp) = all-ones per qword where xof < 0 (sign set).
         as_.Movdqa(xtmp, xzero);
         as_.Pcmpgtq(xtmp, xof);
+        as_.Movmskps(t, xtmp);
+        as_.Orl(qc_mask, t);
+        as_.Testl(qc_mask, qc_mask);
+        auto* exact = as_.MakeLabel();
+        as_.Jcc(Assembler::Condition::kZero, *exact);
+        SetFpsrQc();
+        as_.Bind(exact);
         // sat = sign(a) ^ INT64_MAX  (INT64_MIN if a<0, else INT64_MAX).
         as_.Pcmpgtq(xzero, xd);      // xzero = all-ones where a < 0
         as_.Movq(t, int64_t{0x7FFFFFFFFFFFFFFFLL});

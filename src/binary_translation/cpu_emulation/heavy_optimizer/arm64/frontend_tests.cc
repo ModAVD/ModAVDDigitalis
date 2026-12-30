@@ -13645,6 +13645,74 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SqaddVec16B) {
   EXPECT_EQ(VUpperHi64(&state_, 0), 0x8080808000000000ULL);
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, SaturationQcAcrossAdjacentResults) {
+  static const uint32_t code[] = {SqaddVec(0, true, 0, 1, 2),
+                                  SqxtnVec(0, false, 3, 4),
+                                  UqsubVec(1, true, 5, 6, 7)};
+  constexpr uint32_t kQc = 1u << 27;
+  for (uint32_t initial : {1u, 1u | kQc}) {
+    for (int sat = 0; sat <= 3; ++sat) {
+      state_.cpu.emulated_fpsr = initial;
+      SetV128(&state_, 1, 0, sat == 1 ? 127 : 2);
+      SetV128(&state_, 2, 0, 1);
+      SetV128(&state_, 4, sat == 2 ? 128 : 3, 0);
+      SetV128(&state_, 6, 4, 0);
+      SetV128(&state_, 7, sat == 3 ? 5 : 1, 0);
+      bool ok = false;
+      RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(state_.cpu.emulated_fpsr, initial | (sat ? kQc : 0u));
+      EXPECT_EQ(VUpperHi64(&state_, 0), sat == 1 ? 127u : 3u);
+      EXPECT_EQ(VLo64(&state_, 3), sat == 2 ? 127u : 3u);
+      EXPECT_EQ(VLo64(&state_, 5), sat == 3 ? 0u : 3u);
+    }
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, SaturationQcReverseDifferences) {
+  static const uint32_t code[] = {UqsubVec(0, true, 0, 1, 2),
+                                  UqsubVec(1, true, 3, 4, 5),
+                                  SqaddVec(0, true, 6, 7, 8),
+                                  UqsubVec(0, true, 9, 10, 11),
+                                  UqsubVec(0, true, 12, 13, 14)};
+  for (int sat = 0; sat <= 5; ++sat) {
+    for (int reg = 1; reg <= 14; ++reg) {
+      SetV128(&state_, reg, 1, 1);
+    }
+    SetV128(&state_, 2, 1, sat == 1 ? 2 : 1);
+    SetV128(&state_, 5, sat == 2 ? 2 : 1, 1);
+    SetV128(&state_, 8, 1, sat == 3 ? 127 : 1);
+    SetV128(&state_, 11, sat == 4 ? 2 : 1, 1);
+    SetV128(&state_, 14, 1, sat == 5 ? 2 : 1);
+    state_.cpu.emulated_fpsr = 1;
+    bool ok = false;
+    RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, 1u | (sat ? 1u << 27 : 0u));
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, SaturationQcAlternateEntryAndInactiveLanes) {
+  static const uint32_t code[] = {CbzX(0, 8),
+                                  SqaddVec(0, false, 0, 1, 2),
+                                  SqaddVec(0, false, 3, 4, 2),
+                                  SqaddVec(0, true, 5, 6, 2)};
+  for (unsigned enter : {0u, 1u}) {
+    state_.cpu.x[0] = enter;
+    state_.cpu.emulated_fpsr = 0;
+    SetV128(&state_, 1, 127, 0);
+    SetV128(&state_, 2, 1, 1);
+    SetV128(&state_, 4, 0, 127);
+    SetV128(&state_, 6, 0, 0);
+    bool ok = false;
+    RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, enter << 27);
+    EXPECT_EQ(VUpperHi64(&state_, 3), 0u);
+    EXPECT_EQ(VUpperHi64(&state_, 5), 1u);
+  }
+}
+
 // SQADD .4S (Q=1): 32-bit signed saturating add via the emulation path. Lanes
 // exercise no-overflow, positive-overflow (INT_MAX+1), and negative-overflow
 // (INT_MIN+-1).
