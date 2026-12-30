@@ -25,6 +25,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <span>
 
 #include "berberis/base/gettid.h"
@@ -632,6 +633,8 @@ TEST(GuestSignalHandlingGlibcTest, OneShotHandlerIsResetWhenItRuns) {
   ASSERT_EQ(0, pthread_join(worker, nullptr));
 }
 
+constexpr unsigned long kSaRestorer = 0x0400'0000;  // Not in glibc.
+
 // Where the handler of a signal starts: at the dispatcher, or in the middle of a system call, which
 // waits for it.
 enum class Arrival { kAtDispatcher, kInSyscall };
@@ -655,14 +658,18 @@ static_assert(offsetof(SignalRun, tid) == 48);
 static_assert(offsetof(SignalRun, seen) == 64);
 
 // Guest code gets SIGUSR1 in one of the two ways and goes on once its handler is done.
-SignalRun DeliverSignal(Arrival arrival, unsigned long flags, std::span<const uint32_t> handler) {
+SignalRun DeliverSignal(Arrival arrival,
+                        unsigned long flags,
+                        std::span<const uint32_t> handler,
+                        std::span<const uint32_t> restorer = {}) {
   struct Args {
     Arrival arrival;
     unsigned long flags;
     std::span<const uint32_t> handler;
+    std::span<const uint32_t> restorer;
     SignalRun run;
   };
-  Args args{arrival, flags, handler, {}};
+  Args args{arrival, flags, handler, restorer, {}};
   auto body = [](void* arg) -> void* {
     InitBerberis();
     auto* args = static_cast<Args*>(arg);
@@ -705,6 +712,12 @@ SignalRun DeliverSignal(Arrival arrival, unsigned long flags, std::span<const ui
     Guest_sigaction action{};
     action.guest_sa_sigaction = ToGuestAddr(args->handler.data());
     action.sa_flags = SA_SIGINFO | args->flags;
+    std::optional<ScopedExecutableCode> exec_restorer;
+    if (!args->restorer.empty()) {
+      exec_restorer.emplace(args->restorer.data(), args->restorer.size_bytes());
+      action.sa_flags |= kSaRestorer;
+      action.sa_restorer = ToGuestAddr(args->restorer.data());
+    }
     int err = 0;
     EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &action, nullptr, &err));
     const bool is_in_syscall = args->arrival == Arrival::kInSyscall;
@@ -778,6 +791,36 @@ TEST(GuestSignalHandlingGlibcTest, HandlerEndsWithSigreturn) {
     EXPECT_EQ(run.x27, 10u);
   }
 }
+
+// The kernel has the handler return to sa_restorer, which may do something else before it ends the
+// signal.
+TEST(GuestSignalHandlingGlibcTest, HandlerReturnsToRestorer) {
+  alignas(16) static const uint32_t handler[] = {
+      0xf94002a9,  // ldr x9, [x21]
+      0x91000529,  // add x9, x9, #1
+      0xf90002a9,  // str x9, [x21] (handled)
+      0xd280001b,  // mov x27, #0
+      0xd65f03c0,  // ret
+  };
+  alignas(16) static const uint32_t restorer[] = {
+      0xf94006a9,  // ldr x9, [x21, #8]
+      0x91000529,  // add x9, x9, #1
+      0xf90006a9,  // str x9, [x21, #8] (restored)
+      0xd2801168,  // mov x8, #139 (rt_sigreturn)
+      0xd4000001,  // svc #0
+      0xf9000aa9,  // str x9, [x21, #16] (came_back)
+      0xd65f03c0,  // ret
+  };
+  for (Arrival arrival : {Arrival::kAtDispatcher, Arrival::kInSyscall}) {
+    SCOPED_TRACE(arrival == Arrival::kInSyscall ? "in syscall" : "at dispatcher");
+    const SignalRun run = DeliverSignal(arrival, 0, handler, restorer);
+    EXPECT_EQ(run.handled, 1u);
+    EXPECT_EQ(run.restored, 1u);
+    EXPECT_EQ(run.came_back, 0u);
+    EXPECT_EQ(run.x27, 10u);
+  }
+}
+
 }  // namespace
 
 }  // namespace berberis

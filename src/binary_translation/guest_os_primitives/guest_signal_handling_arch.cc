@@ -83,10 +83,15 @@ bool TerminateIfMisaligned(const Guest_sigaction* sa, const Guest_siginfo_t* inf
 constexpr size_t kUcontextOffset = sizeof(Guest_siginfo_t);
 static_assert(kUcontextOffset == 128);
 
+// SA_RESTORER, which glibc does not define.
+constexpr unsigned long kGuestSaRestorer = 0x0400'0000;
+
 // Like setup_rt_frame in the kernel: saves ctx and info on the stack of the handler, and sets the
 // state to the start of the handler. On top of the frame is a record with the interrupted x29 and
 // x30, and x29 points to it. So whoever follows the frame records gets from the handler to the
 // interrupted code. This takes no more stack than the kernel does: MINSIGSTKSZ is enough.
+// The handler returns to return_address, or to the guest's restorer if it has one. That is expected
+// to call rt_sigreturn.
 // Returns the address of the ucontext.
 GuestAddr PushSignalFrame(CPUState* cpu,
                           const Guest_sigaction* sa,
@@ -106,7 +111,7 @@ GuestAddr PushSignalFrame(CPUState* cpu,
   cpu->x[1] = info_addr;
   cpu->x[2] = ucontext_addr;
   cpu->x[29] = record_addr;
-  cpu->x[30] = return_address;
+  cpu->x[30] = (sa->sa_flags & kGuestSaRestorer) ? sa->sa_restorer : return_address;
   SetStackRegister(*cpu, info_addr);
   SetInsnAddr(*cpu, sa->guest_sa_sigaction);
   return ucontext_addr;
