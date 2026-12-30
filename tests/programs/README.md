@@ -970,14 +970,14 @@ no timeout of its own, as in `pthread_join`, so that a lost wake-up shows.
 
 Not measured:
 
-- `smc/concurrent-patch-execute` stays pending. Running code while another
-  thread changes it, without synchronization, is only defined for a few
-  instructions (such as `b`, `bl`, `nop`); it needs a case of its own.
+- Running code while another thread changes it, without synchronization, is only
+  defined for a few instructions (such as `b`, `bl`, `nop`). It has a case of its
+  own, `last-patch-while-running` (`smc/concurrent-patch-execute`).
 - Changing two cache lines and maintaining one: the architecture does not say
   which code runs then.
 - A missing `isb` or `dsb`. Removing one would not have to change a value.
 - `clone3` is split into named child forms. The ordinary thread-created/parent-TID
-  subitem points at existing value receipts; the other forms remain pending.
+  subitem points at existing value receipts; the others have cases of their own.
 
 ## D13 application syscall inventory
 
@@ -1063,6 +1063,14 @@ measured in this run". Only then take them out of `candidates.txt`,
 measured and still waits is no error. A pending entry with a test that is not a
 candidate is one, and so is a candidate without a test. A wrong value fails the
 run in either case.
+
+Run [52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004)
+measured 339 of the 346 candidates: 298 with the right value in every mode, 41 with
+exact known errors, which are measured but no passes. They have left the lists. The
+other seven stand on `d12:ndk:D12.*` cases that were registered in
+`tests/android/checked.txt` from that same run, so run
+[52688410941](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52688410941) was
+the first that could list them. Both lists are empty since then.
 
 ### Cases
 

@@ -3538,7 +3538,7 @@ dac02020 interpret-only qemu
 dac02020 lite-translate-or-interpret qemu
 dac02020 two-gear qemu
 # FCVTN and FMLALLTT of FEAT_FP8, SMSTART and SMSTOP of FEAT_SME. The guest declares neither extension
-# and the decoder refuses the words, so SIGILL is right here. Only QEMU runs them.
+# and the decoder refuses the words, so SIGILL is right here. Only QEMU runs them. Reviewed against CI run 52676873004.
 0e4ef700 interpret-only qemu
 0e4ef700 lite-translate-or-interpret qemu
 0e4ef700 two-gear qemu
