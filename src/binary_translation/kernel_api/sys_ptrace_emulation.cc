@@ -76,15 +76,10 @@ int PtraceForGuest(int int_request, pid_t pid, void* addr, void* data) {
       // The kernel only knows the host registers of the tracee. The guest's are in its ThreadState,
       // and out of date there while it runs translated code.
       TRACE("not implemented: ptrace(PTRACE_GETREGSET, ...)");
-      if (data) {
-        // Even in case of error, kernel sets iov_len to amount of data written.
-        auto iov = reinterpret_cast<iovec*>(data);
-        const size_t no_data = 0;
-        if (CopyToUser(&iov->iov_len, &no_data, sizeof(no_data))) {
-          errno = EINVAL;
-        }
-      } else {
-        errno = EFAULT;
+      // The kernel reads the iovec first, and writes its length back only if the request succeeds.
+      iovec iov;
+      if (CopyFromUser(&iov, data, sizeof(iov))) {
+        errno = EINVAL;
       }
       return -1;
     }

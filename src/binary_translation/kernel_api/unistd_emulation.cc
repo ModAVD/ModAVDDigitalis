@@ -48,6 +48,11 @@ ssize_t ReadLinkAtForGuest(int dirfd, const char* path, char* buf, size_t buf_si
   // }
   // memcpy(buf, real_path, real_path_len + 1);
   // return real_path_len;
+  // The kernel takes the size as an int.
+  if (static_cast<int>(buf_size) <= 0) {
+    errno = EINVAL;
+    return -1;
+  }
   // Never add the null byte: what is behind the path may be no memory of the guest.
   const size_t size = std::min(real_path_len, buf_size);
   return CopyToUser(buf, real_path, size) ? static_cast<ssize_t>(size) : -1;

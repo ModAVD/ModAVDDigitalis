@@ -195,16 +195,16 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
   GuestAddr guest_args_addr = static_cast<GuestAddr>(arg_1);
   size_t guest_args_size = static_cast<size_t>(arg_2);
 
-  if (guest_args_size == 0) {
-    errno = EINVAL;
-    return -1;
-  }
-
   // region digitalis
+  // if (guest_args_size == 0) {
+  //   errno = EINVAL;
+  //   return -1;
+  // }
   // Like copy_clone_args_from_user in Linux.
   constexpr size_t kMaxArgsSize = 4096;
-  if (guest_args_size > kMaxArgsSize) {
-    errno = E2BIG;
+  constexpr size_t kMinArgsSize = 64;  // CLONE_ARGS_SIZE_VER0
+  if (guest_args_size > kMaxArgsSize || guest_args_size < kMinArgsSize) {
+    errno = guest_args_size > kMaxArgsSize ? E2BIG : EINVAL;
     return -1;
   }
   // endregion

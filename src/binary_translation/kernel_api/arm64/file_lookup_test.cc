@@ -299,6 +299,12 @@ TEST_F(Arm64BadPointerTest, Clone3) {
   EXPECT_EQ(Call(kGuestClone3, nullptr, kArgsSize), -EFAULT);
   EXPECT_EQ(Call(kGuestClone3, reinterpret_cast<char*>(1), kArgsSize), -EFAULT);
 
+  // The first version of the arguments had 64 bytes, and the size is checked before the address.
+  EXPECT_EQ(Call(kGuestClone3, last, 64), -EINVAL);
+  EXPECT_EQ(Call(kGuestClone3, end(), 64), -EFAULT);
+  EXPECT_EQ(Call(kGuestClone3, end(), 63), -EINVAL);
+  EXPECT_EQ(Call(kGuestClone3, end(), 0), -EINVAL);
+
   // What a later version has added has to be zero, and there is at most a page of it.
   EXPECT_EQ(Call(kGuestClone3, last, kArgsSize + 8), -EFAULT);
   memcpy(last - 8, &kUnknownFlag, sizeof(kUnknownFlag));
@@ -326,6 +332,7 @@ TEST_F(Arm64BadPointerTest, ReadlinkatOfOwnExecutable) {
   EXPECT_EQ(memcmp(end() - 5, kPath, 5), 0);
   for (char* bad : {last + 1, end(), static_cast<char*>(nullptr)}) {
     EXPECT_EQ(read_link(bad, 4096), -EFAULT);
+    EXPECT_EQ(read_link(bad, 0), -EINVAL);
   }
   *GetMainExecutableRealPathPointer() = saved;
 }
@@ -336,7 +343,7 @@ TEST_F(Arm64BadPointerTest, PtraceGetregset) {
   constexpr int kNtPrstatus = 1;
   struct iovec registers = {nullptr, 77};
   EXPECT_EQ(Call(kGuestPtrace, int{PTRACE_GETREGSET}, getpid(), kNtPrstatus, &registers), -EINVAL);
-  EXPECT_EQ(registers.iov_len, 0u);
+  EXPECT_EQ(registers.iov_len, 77u);
   for (char* bad : {end() - 8, end(), static_cast<char*>(nullptr)}) {
     EXPECT_EQ(Call(kGuestPtrace, int{PTRACE_GETREGSET}, getpid(), kNtPrstatus, bad), -EFAULT);
   }
