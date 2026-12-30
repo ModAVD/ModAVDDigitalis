@@ -21,6 +21,7 @@
 
 #if defined(__x86_64__)
 
+#include <android/log.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -73,6 +74,12 @@ namespace {
   } while (0)
 
 #define EXPECT_SUCCESS(...) EXPECT_EXIT((__VA_ARGS__)(), ::testing::ExitedWithCode(0), "")
+
+// Call after InitBerberis, which makes the process ignore SIGALRM.
+void SetTimeout() {
+  signal(SIGALRM, SIG_DFL);
+  alarm(60);
+}
 
 // Compilers cannot see through this, like through a GOT slot.
 template <typename Func>
@@ -449,7 +456,7 @@ TEST(NativeCallsGuest, ThreadIsAttachedAndStaysSo) {
 TEST(NativeCallsGuest, FirstCallsInManyThreads) {
   EXPECT_SUCCESS([] {
     InitBerberis();
-    alarm(60);
+    SetTimeout();
     constexpr int kNumFunctions = 200, kNumThreads = 16;
     static uint32_t code[kNumFunctions][32];
     for (auto& function : code) {
@@ -631,7 +638,7 @@ TEST(NativeCallsGuest, WhileSignalsArrive) {
     action.sa_flags = SA_SIGINFO | SA_RESTART;
     int error = 0;
     REQUIRE(SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error));
-    alarm(60);
+    SetTimeout();
     static const pid_t tid = syscall(SYS_gettid);
     std::thread([] {
       for (;;) {
@@ -652,6 +659,44 @@ TEST(NativeCallsGuest, WhileSignalsArrive) {
       }
     }
     REQUIRE(handled > 100);
+    _exit(0);
+  });
+}
+
+// The first call in a process is logged. A guest signal handler must not run within that: it has to
+// be translated and may log, too, and then waits for a lock that its own thread holds.
+TEST(NativeCallsGuest, NoGuestSignalHandlerWhileLogging) {
+  EXPECT_SUCCESS([] {
+    InitBerberis();
+    alignas(8) static uint32_t handler[] = {
+        0x58000069,  // ldr x9, &handler[3]
+        0xb9000120,  // str w0, [x9]
+        0xd65f03c0,  // ret
+        0,           // &handled
+        0,
+        0,
+    };
+    static volatile uint32_t handled;
+    static bool logged;
+    const GuestAddr handled_addr = ToGuestAddr(const_cast<uint32_t*>(&handled));
+    memcpy(&handler[3], &handled_addr, sizeof(handled_addr));
+    SetExecutable(handler);
+    Guest_sigaction action{}, old_action{};
+    action.guest_sa_sigaction = ToGuestAddr(handler);
+    action.sa_flags = SA_SIGINFO;
+    int error = 0;
+    REQUIRE(SetGuestSignalHandler(SIGUSR1, &action, &old_action, &error));
+    SetExecutable(kAdd);
+    __android_log_set_logger([](const __android_log_message* message) {
+      if (strstr(message->message, "by its address") != nullptr) {
+        raise(SIGUSR1);
+        REQUIRE(handled == 0);
+        logged = true;
+      }
+    });
+    REQUIRE(InGot<AddFunc>(kAdd)(3, 4) == 7);
+    REQUIRE(logged);
+    REQUIRE(handled == SIGUSR1);
     _exit(0);
   });
 }

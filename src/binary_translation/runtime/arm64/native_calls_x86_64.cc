@@ -121,7 +121,6 @@ __attribute__((used, __visibility__("hidden"))) void berberis_RunNativeCallToGue
   // The guest shares errno with native code. Neither attaching the thread nor anything else here
   // may change what the caller left there, or what the guest function leaves there.
   const int caller_errno = errno;
-  LogFirstCall(pc, *stack);
   uint64_t stack_args[kNumStackArgs];
   ReadStackArgs(stack_args, reinterpret_cast<uintptr_t>(stack + 1), kNumStackArgs);
 
@@ -132,6 +131,9 @@ __attribute__((used, __visibility__("hidden"))) void berberis_RunNativeCallToGue
     ThreadState* state = thread->state();
     CPUState& cpu = state->cpu;
     ScopedPendingSignalsEnabler scoped_pending_signals_enabler(thread);
+    // Only now guest signal handlers have to wait. One that runs while this holds a lock of liblog
+    // or libc++ could need the same.
+    LogFirstCall(pc, *stack);
     ScopedVirtualGuestCallFrame virtual_guest_call_frame(&cpu, pc);
 
     constexpr size_t kInRegisters = kNumStackArgsInGuestRegisters * sizeof(uint64_t);
