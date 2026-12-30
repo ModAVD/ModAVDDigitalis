@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
@@ -339,6 +340,50 @@ TEST_F(Arm64BadPointerTest, PtraceGetregset) {
   for (char* bad : {end() - 8, end(), static_cast<char*>(nullptr)}) {
     EXPECT_EQ(Call(kGuestPtrace, int{PTRACE_GETREGSET}, getpid(), kNtPrstatus, bad), -EFAULT);
   }
+}
+
+// The kernel stores 12 bytes for each event here, and the guest gets 16.
+TEST_F(Arm64BadPointerTest, EpollPwait) {
+  constexpr uint64_t kGuestEpollPwait = 22;
+  static_assert(sizeof(epoll_event) == 12 && sizeof(Guest_epoll_event) == 16);
+  constexpr uint64_t kData[] = {0x1122334455667788, 0x99aabbccddeeff00};
+  const int epoll = epoll_create1(EPOLL_CLOEXEC);
+  ASSERT_GE(epoll, 0);
+  int ready[2];
+  for (int i = 0; i < 2; i++) {
+    ready[i] = eventfd(1, EFD_CLOEXEC);
+    ASSERT_GE(ready[i], 0);
+    epoll_event event = {};
+    event.events = EPOLLIN;
+    event.data.u64 = kData[i];
+    ASSERT_EQ(epoll_ctl(epoll, EPOLL_CTL_ADD, ready[i], &event), 0);
+  }
+  auto wait = [&](char* events) { return Call(kGuestEpollPwait, epoll, events, 2, 0, nullptr, 8); };
+  auto check = [&](const char* events, int count) {
+    uint64_t seen = 0;
+    for (int i = 0; i < count; i++) {
+      Guest_epoll_event event;
+      memcpy(&event, events + i * sizeof(event), sizeof(event));
+      EXPECT_EQ(event.events, uint32_t{EPOLLIN});
+      EXPECT_TRUE(event.data == kData[0] || event.data == kData[1]);
+      EXPECT_NE(event.data, seen);
+      seen = event.data;
+    }
+  };
+  char* const last = end() - 2 * sizeof(Guest_epoll_event);
+  ASSERT_EQ(wait(last), 2);
+  check(last, 2);
+  // There is room for both events of the kernel, but only for one of the guest.
+  char* const short_of_one = end() - 2 * sizeof(epoll_event);
+  ASSERT_EQ(wait(short_of_one), 1);
+  check(short_of_one, 1);
+  // The kernel has room for one, and the guest for none.
+  EXPECT_EQ(wait(end() - sizeof(epoll_event)), -EFAULT);
+  EXPECT_EQ(wait(end()), -EFAULT);
+  EXPECT_EQ(wait(nullptr), -EFAULT);
+  close(ready[0]);
+  close(ready[1]);
+  close(epoll);
 }
 
 TEST_F(Arm64FileLookupTest, PathAndDirectoryFdLookupsStayFresh) {
