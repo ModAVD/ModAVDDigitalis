@@ -35,6 +35,9 @@ int main(int argc, char* argv[], char* envp[]) {
     } else if (!strcmp(argv[3], "last-replacement")) {
       target = "./last-image-b";
       name = "a-name-of-its-own";
+    } else if (!strcmp(argv[3], "b7-replace-distinct-executable-name")) {
+      target = "./b7-image/arm-target";
+      name = "./other-program";
     }
   }
   /* Validate the actual owned kernel filename separately from the fixed

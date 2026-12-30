@@ -16,6 +16,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from coverage import names
 import d12_known
 import d12_oracle
 import d12_program
@@ -108,8 +109,10 @@ def main():
             raise ValueError("Program shard is independent of APK/upstream suites")
         native = argv0_fixture.read_reference(args.program_reference / "argv0",
                                                args.program_reference / "probe")
+        # A pending case runs too. Its receipt is kept, but it can neither pass nor fail the run.
+        pending = names((HERE / "not-yet-tested.txt").read_text(), "pending")
         all_expected = {f"program:exec-argv0-{case}": row["actual"]
-                        for case, row in native["cases"].items()}
+                        for case, row in native["cases"].items() if f"program:exec-argv0-{case}" not in pending}
         shard = "program"
     elif args.upstream_suite:
         if not args.upstream_artifacts:
@@ -406,7 +409,10 @@ def main():
                         out / "argv0", serial, adb, stable_program_platform,
                         "/data/local/tmp/digitalis-argv0-ci")
                     for case, value in actual["cases"].items():
-                        row = results[f"program:exec-argv0-{case}"]
+                        row = results.get(f"program:exec-argv0-{case}")
+                        if row is None:
+                            print(f"Pending display name {case}: {'right' if value['passed'] else value['errors']}", flush=True)
+                            continue
                         row.update(actual=value["actual"],
                                    status="observed" if value["passed"] else "error",
                                    diagnostic=value["errors"])

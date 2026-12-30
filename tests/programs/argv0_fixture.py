@@ -16,9 +16,13 @@ CASES = {
     "basename": "arm-target",
     "label": "ordinary-worker",
     "text-name": "./display-name.txt",
+    "distinct-executable-name": "./other-program",
 }
 IMAGE = "b7-image/arm-target"
 TEXT_NAME = "display-name.txt"
+# A second copy of the same ELF. It has the name that one case gives as argv[0], and
+# /proc/self/exe tells whether that copy started instead of IMAGE.
+OTHER = "other-program"
 TEXT = b"Ordinary display-name fixture, not an executable.\n"
 ROW = struct.Struct("<IIqII")
 LINUX_MODES = ("interpret-only", "lite-translate-or-interpret", "two-gear")
@@ -141,6 +145,9 @@ def local(probe, work, out, mode, runner, root, reference):
             inert = directory / TEXT_NAME
             inert.write_bytes(TEXT)
             inert.chmod(0o600)
+            other = directory / OTHER
+            shutil.copyfile(probe, other)
+            other.chmod(0o700)
             prefix = [] if mode == "native" else [
                 "bash", str(runner.resolve()), mode, str(root.resolve())]
             cmd = prefix + [str(target), "exec-argv0-" + case]
@@ -183,7 +190,8 @@ def android(probe, reference, out, serial, adb, check_platform, remote):
                 path = directory + "/" + IMAGE
                 adb("push", probe, path)
                 adb("push", inert, directory + "/" + TEXT_NAME)
-                adb("shell", "chmod", "700", path)
+                adb("push", probe, directory + "/" + OTHER)
+                adb("shell", "chmod", "700", path, directory + "/" + OTHER)
                 adb("shell", "chmod", "600", directory + "/" + TEXT_NAME)
                 if adb("shell", "sha256sum", path).split()[0] != report["probe_sha256"]:
                     raise ValueError("Android owned fixture differs from native ARM ELF")
@@ -275,7 +283,7 @@ def linux_raw_case(base, mode, native, report, case):
 
 
 def linux_coverage_receipts(reports, available_modes):
-    """Three specific display names; no new execution or unobserved identity claims."""
+    """The named items of LINUX_COVERAGE; no new execution or unobserved identity claims."""
     result = {item: ["not run"] * 4 for item in LINUX_COVERAGE.values()}
     errors = []
     reference = None

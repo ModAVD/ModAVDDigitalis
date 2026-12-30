@@ -13,6 +13,7 @@ d12:ndk:D12.AllocatorXml
 d12:ndk:D12.CloseTwice
 d12:ndk:D12.CpuinfoThroughOtherNames
 d12:ndk:D12.DetachedHandshake
+d12:ndk:D12.FrameWalk
 d12:ndk:D12.HeapControlQuery
 d12:ndk:D12.Jumps
 d12:ndk:D12.OwnMapsShowTheGuestLinker

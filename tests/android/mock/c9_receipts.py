@@ -18,6 +18,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 import d12_env
 import d12_known
+import extra_forwards
 HEX = re.compile(r"(?:[0-9a-f]{1,16},)+")
 GROUPS = ("jni", "egl0", "egl1", "vulkan")
 
@@ -95,7 +96,8 @@ def validate_manifest(plan, group, inventory):
             raise ValueError(f"Candidate source inventory differs: {sorted(selected-required)[:5]}")
     if group=="jni":
         controls={"negative:JNI_wrong_slot":{"test":"DISABLED_DigitalisC9Jni.negative_wrong_slot","vectors":2},
-                  "negative:D12_env":{"test":"DISABLED_DigitalisC9Jni.env_wrong_receiver","vectors":2,"fault":"D12Env"}}
+                  "negative:D12_env":{"test":"DISABLED_DigitalisC9Jni.env_wrong_receiver","vectors":2,"fault":"D12Env"},
+                  **extra_forwards.CONTROLS}
     else:
         controls=negative_specs(group)
     if plan.get("negative")!=controls:
@@ -107,7 +109,7 @@ def negative_ok(row, spec):
     if row["status"] != "mismatch":
         return False
     fault=spec.get("fault","JNIIdentity")
-    if fault not in {"D12Env","JNIIdentity","Identity","DropArg","ExtraArg","Width","SwapIntegers"}:
+    if fault not in {"D12Env","ExtraSwap","JNIIdentity","Identity","DropArg","ExtraArg","Width","SwapIntegers"}:
         return False
     if len(row["expected"])!=2 or len(row["actual"])!=2:
         return False
@@ -120,6 +122,7 @@ def negative_ok(row, spec):
             if len(expected)!=len(actual): return False
             changes={i for i,(a,b) in enumerate(zip(expected,actual)) if a!=b}
             if fault=="D12Env" and changes!={2}: return False
+            if fault=="ExtraSwap" and (changes!={2,3} or actual[2:4]!=expected[3:1:-1]): return False
             if fault=="Identity" and changes!={4,12}: return False
             if fault=="JNIIdentity" and changes!={8,len(expected)-1}: return False
             if fault=="Width":
@@ -139,12 +142,12 @@ def negative_ok(row, spec):
 
 
 def d12_verdicts(directory, plan, rows):
-    """The D12 cases of this group against the known-wrong file, from each raw output.
+    """The D12 and extra table cases of this group against the known-wrong file, from each raw output.
 
     C9's own cases have no such file. Without an entry the verdict is the
-    measured status, so a wrong D12 value fails the group as well.
+    measured status, so a wrong value fails the group as well.
     """
-    keys = sorted(set(plan["cases"]) & set(d12_env.cases()))
+    keys = sorted(set(plan["cases"]) & set(d12_env.cases() | extra_forwards.cases()))
     entries = d12_known.load()[0] if keys else {}
     verdicts = {}
     for key in keys:
@@ -208,7 +211,7 @@ def execute(root, manifest, out, *, workers=4, group=None, inventory=None):
     wrong += [key for key, result in verdicts.items()
               if result not in d12_known.ACCEPTED and key not in wrong]
     if verdicts:
-        print("D12 JNI and ARect cases:", dict(collections.Counter(verdicts.values())))
+        print("D12 and extra table cases:", dict(collections.Counter(verdicts.values())))
     # Controls exercise an actual local fake-host wrong target. Demand an
     # actual failed comparison with both vector receipts, never a crash.
     controls_ok = (len(controls) == len(plan.get("negative", {})) and controls and

@@ -12,9 +12,10 @@ from d12_program import exit_and_output
 from . import check
 
 FILE = frozenset(["File.Mkstemp","File.Mkstemps","File.Fdopen","File.ReadWrite","File.PReadWrite","File.fileno","File.Ftell","File.Lseek","File.Ftruncate","File.Reopen","File.ODirectoryFlag","File.TempFile","File.Stat","File.PrintfScanf","File.PositionalPrintf","File.FdPrintf","File.GetPut","File.Feof","File.Ungetc","File.Setvbuf","File.SetBuffer","File.StringPrintfScanf","File.Select","File.Pipe","File.TempDir","File.Readdir","File.Getdents","File.Readdir_r","File.Rewinddir","File.Scandir","File.FlockAlwaysSucceeds","File.Funopen","File.UmaskActsSanely"])
-BIONIC = frozenset(["D12.Stack","D12.DetachedHandshake","D12.ThreadIdentity","D12.Scheduling","D12.SignalPayload","D12.Jumps","D12.Aligned","D12.Resize","D12.AllocatorXml","D12.Property","D12.TlsDtor","D12.HeapControlQuery","D12.CpuinfoThroughOtherNames","D12.OwnMapsShowTheGuestLinker","D12.ReadOnlyFileSystem","D12.CloseTwice","D12.Mutant"])
-# StackTop is omitted from the new fixture: the private stack-top symbol is
-# not an exported ARM64 libc entry. Keep it unmeasured.
+BIONIC = frozenset(["D12.Stack","D12.FrameWalk","D12.DetachedHandshake","D12.ThreadIdentity","D12.Scheduling","D12.SignalPayload","D12.Jumps","D12.Aligned","D12.Resize","D12.AllocatorXml","D12.Property","D12.TlsDtor","D12.HeapControlQuery","D12.CpuinfoThroughOtherNames","D12.OwnMapsShowTheGuestLinker","D12.ReadOnlyFileSystem","D12.CloseTwice","D12.Mutant"])
+# D12.FrameWalk is how a guest reaches __get_thread_stack_top, which the ARM64
+# libc.so does not export. That forward gets its row in ../derived.tsv once the
+# case has been measured.
 # The stock suite includes ARM32-only getdents and fdprintf symbols.
 # They are listed by GTest but neither exists in the supported ARM64 ABI.
 ACTIVE = (FILE | BIONIC) - {"File.Getdents", "File.FdPrintf"}

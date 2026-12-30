@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Known wrong results of the D12 and interface method cases, in d12-known-wrong.json.
+"""Known wrong results of the D12, extra table and interface method cases, in d12-known-wrong.json.
 
 The file has the same form and rules as mock/c10-known-wrong.json: one entry for
 one case, with the exact receipt of a CI run, the reason and the link to that
@@ -41,11 +41,12 @@ def candidates():
     import d12_env
     import d12_oracle
     import d12_program
+    import extra_forwards
     import itf_forwarding
     import remaining_forwarding
     from upstream import d12_ndk
-    return (set(d12_env.cases()) | set(remaining_forwarding.D12_KEYS) | set(itf_forwarding.cases())
-            | set(d12_oracle.keys())
+    return (set(d12_env.cases()) | set(extra_forwards.cases()) | set(remaining_forwarding.D12_KEYS)
+            | set(itf_forwarding.cases()) | set(d12_oracle.keys())
             | set(d12_program.keys()) | set(d12_ndk.keys()))
 
 

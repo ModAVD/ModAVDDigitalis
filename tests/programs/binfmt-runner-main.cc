@@ -29,6 +29,8 @@ int main(int argc, char* argv[], char* envp[]) {
       name = "./display-name.txt";
     } else if (!std::strcmp(argv[4], "last-replacement")) {
       name = "a-name-of-its-own";
+    } else if (!std::strcmp(argv[4], "b7-replace-distinct-executable-name")) {
+      name = "./other-program";
     }
   }
   if (!name || std::strcmp(argv[3], name) != 0) {

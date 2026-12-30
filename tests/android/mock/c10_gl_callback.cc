@@ -81,6 +81,63 @@ void Check(const char* key,const char* name,bool direct,bool bad=false) {
   }
   swap_values=false;
 }
+
+// GLDEBUGPROCAMD has no source argument: id, category, severity, length, message and
+// user pointer. The product table describes this callback like the ordinary one, with
+// seven arguments. The six that exist must still arrive in their places.
+using DebugAmd=void(*)(uint32_t,uint32_t,uint32_t,int32_t,const char*,void*);
+constexpr uint32_t kCategoryOtherAmd=0x9150;
+DebugAmd active_amd=nullptr;
+void DispatchAmdIfRegistered() {
+  if(!active_amd || active_cookie!=cookie)return;
+  ++dispatches;*cookie={};
+  active_amd(DebugId(),kCategoryOtherAmd,kSeverityLow,DebugLength(),message,cookie);
+  host.insert(host.end(),std::begin(cookie->args),std::end(cookie->args));
+  host.insert(host.end(),{cookie->calls,cookie->function_id});
+}
+void FakeRegisterAmd(DebugAmd cb,void* user) {
+  ++calls;
+  active_amd=cb;active_cookie=user;
+  host.insert(host.end(),{calls,cb!=nullptr,Bits(user)});
+  DispatchAmdIfRegistered();
+  host.insert(host.end(),{dispatches,active_amd!=nullptr});
+}
+void CheckAmd(const char* key,const char* name) {
+  InitBerberis();
+  ResetOrdinaryCallbacks(0);
+  cookie=NewCallbackRecord<void>(0);ASSERT_NE(cookie,nullptr);
+  auto cb=reinterpret_cast<DebugAmd>(
+      MakeOrdinaryRecorder<5,void,uint32_t,uint32_t,uint32_t,int32_t,const char*,void*>(0x402));
+  for(seed=0;seed<2;++seed) {
+    calls=0;dispatches=0;active_amd=nullptr;active_cookie=nullptr;host.clear();*cookie={};
+    const auto target=Bits(&FakeRegisterAmd);
+    auto lookup=Lookup(name,target,Route::EglCore,0,false);
+    Words expected_host,entries;
+    bool invoked=lookup.pc==target;
+    for(unsigned n=0;n<2;++n) {  // register, then remove
+      Frame frame;
+      frame.Put(n?nullptr:cb);frame.Put(n?nullptr:cookie);
+      invoked=invoked && frame.Invoke(lookup.pc);
+      Append(entries,frame.entry);
+      expected_host.insert(expected_host.end(),{n+1,n==0,n?0:Bits(cookie)});
+      if(n==0) {
+        expected_host.insert(expected_host.end(),{DebugId(),kCategoryOtherAmd,kSeverityLow,
+            static_cast<uint64_t>(DebugLength()),Bits(message),Bits(cookie),0,0,1,0x402});
+      }
+      expected_host.insert(expected_host.end(),{1,n==0});
+    }
+    DispatchAmdIfRegistered();
+    expected_host.insert(expected_host.end(),{1,0});
+    host.insert(host.end(),{dispatches,active_amd!=nullptr});
+    Words e{1,1,0,target,1};Append(e,Frame::ExpectedEntry());e.push_back(0);
+    Words a{lookup.count,lookup.name_ok,lookup.handle,lookup.pc,invoked};
+    Append(a,Words(entries.begin(),entries.begin()+std::min<size_t>(entries.size(),4)));a.push_back(0);
+    e.push_back(expected_host.size());Append(e,expected_host);
+    Append(e,Frame::ExpectedEntry());Append(e,Frame::ExpectedEntry());
+    a.push_back(host.size());Append(a,host);Append(a,entries);
+    Receipt(key,seed,e,a);
+  }
+}
 }
 class DISABLED_DigitalisC10glcb:public TranslationTest {};
 TEST_F(DISABLED_DigitalisC10glcb,gles2_debug) {Check("forward:libGLESv2:glDebugMessageCallback","glDebugMessageCallback",true);}
@@ -88,5 +145,6 @@ TEST_F(DISABLED_DigitalisC10glcb,gles3_debug) {Check("forward:libGLESv3:glDebugM
 TEST_F(DISABLED_DigitalisC10glcb,proc_debug) {Check("proc:egl:glDebugMessageCallback","glDebugMessageCallback",false);}
 TEST_F(DISABLED_DigitalisC10glcb,proc_debug_arb) {Check("proc:egl:glDebugMessageCallbackARB","glDebugMessageCallbackARB",false);}
 TEST_F(DISABLED_DigitalisC10glcb,proc_debug_khr) {Check("proc:egl:glDebugMessageCallbackKHR","glDebugMessageCallbackKHR",false);}
+TEST_F(DISABLED_DigitalisC10glcb,proc_debug_amd) {CheckAmd("proc:egl:glDebugMessageCallbackAMD","glDebugMessageCallbackAMD");}
 TEST_F(DISABLED_DigitalisC10glcb,negative_debug_swap) {Check("negative:c10_debug_swap","glDebugMessageCallback",true,true);}
 } // namespace berberis::c10

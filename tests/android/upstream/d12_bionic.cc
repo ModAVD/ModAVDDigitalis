@@ -39,8 +39,43 @@ TEST(D12, Stack) {
   const uintptr_t lo=reinterpret_cast<uintptr_t>(bottom), here=reinterpret_cast<uintptr_t>(&a);
   EXPECT_GE(here,lo); EXPECT_LT(here-lo,size);
 }
-// __get_thread_stack_top is not exported by the ARM64 public libc ABI.
-// Do not invoke an unavailable private entry in a guest GTest.
+// The ARM64 libc.so keeps __get_thread_stack_top for itself. Its one caller there,
+// android_unsafe_frame_pointer_chase, is exported and follows the frame pointers up to that
+// address. With a top below the caller's frame the walk ends after one return address.
+using Chase=size_t(*)(uintptr_t*,size_t);
+struct Walk {
+  static constexpr size_t kRoom=64;
+  uintptr_t found[kRoom]{};
+  uintptr_t own[3]{};  // the return addresses as the functions themselves see them
+  void* frames[3]{};
+  size_t count=0;
+};
+#define WALK_NOTE(w,i) (w)->own[i]=reinterpret_cast<uintptr_t>(__builtin_return_address(0)); (w)->frames[i]=__builtin_frame_address(0)
+__attribute__((noinline)) void WalkInner(Walk* w,Chase chase) {
+  WALK_NOTE(w,0); w->count=chase(w->found,Walk::kRoom); __asm__ volatile("":::"memory");
+}
+__attribute__((noinline)) void WalkMiddle(Walk* w,Chase chase) {
+  WALK_NOTE(w,1); WalkInner(w,chase); __asm__ volatile("":::"memory");
+}
+__attribute__((noinline)) void WalkOuter(Walk* w,Chase chase) {
+  WALK_NOTE(w,2); WalkMiddle(w,chase); __asm__ volatile("":::"memory");
+}
+#undef WALK_NOTE
+void CheckWalk(const Walk& w) {
+  // The first address is in WalkInner, then come those of the three functions.
+  ASSERT_GE(w.count,4u);
+  EXPECT_NE(w.found[0],0u);
+  for(size_t i=0;i<3;++i) EXPECT_EQ(w.found[i+1],w.own[i])<<i;
+}
+TEST(D12, FrameWalk) {
+  static Chase chase;
+  chase=Sym<Chase>("android_unsafe_frame_pointer_chase"); ASSERT_NE(chase,nullptr);
+  Walk main_walk; WalkOuter(&main_walk,chase); CheckWalk(main_walk);
+  // Another thread has another stack, and so another top.
+  Walk thread_walk; pthread_t t;
+  ASSERT_EQ(pthread_create(&t,nullptr,[](void* w)->void* { WalkOuter(static_cast<Walk*>(w),chase); return nullptr; },&thread_walk),0);
+  ASSERT_EQ(pthread_join(t,nullptr),0); CheckWalk(thread_walk);
+}
 TEST(D12, DetachedHandshake) {
   struct Context { sem_t start,done; int value=0; };
   static Context c;

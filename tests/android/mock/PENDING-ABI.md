@@ -302,9 +302,10 @@ shape and first-measurement/pending reason. Registry evidence for 58
 non-Android platform entries is the platform attribute and extension
 name in Android17 vk.xml at ee4343a1; vkGetFaultData,
 vkGetCommandPoolMemoryConsumption and vkCmdRefreshObjectsKHR are
-Vulkan SC. The two direct glGetVkProcAddrNV rows select DoBadTrampoline,
-and the AMD callback's distinct public signature remains pending without
-attempting an incompatible callback invocation.
+Vulkan SC, so they are in ../not-tested.tsv as well. The two direct
+glGetVkProcAddrNV rows select DoBadTrampoline, which the product replaces
+by a stub; ../derived.tsv names its unit test. The AMD callback has a
+fixture with its own public signature and is a candidate.
 
 The 598 new ordinary candidates (215 flat, 323 nested, 17 separately
 typed callbacks and 43 specialized calls, 2,726 planned vectors) were
@@ -320,6 +321,6 @@ as runtime evidence. The exact ordinary failure policy starts empty in
 `c10-known-wrong.json`; a subsequently reviewed actual value mismatch
 or natural process termination may match it exactly, but remains pending.
 Unknown or changed results, repaired values and invalid receipts fail. The two C9 ANGLE entries were observed in actual
-corrected-head run 52518990922. The 58 exact platform rows are in
+corrected-head run 52518990922. The 61 exact platform rows are in
 not-tested.tsv. Full scope and limitations are in ../README.md.
 
