@@ -108,7 +108,10 @@
       const uint32_t opcode = (insn >> 12) & 0xF;
       return opcode == 0b0000 || opcode == 0b0010 || opcode == 0b0011;
     }
-    if ((insn & 0xFFC0'0000) == 0x1F40'0000) return host_platform::kHasFMA;  // FMADD.. (D)
+    if ((insn & 0xFFC0'0000) == 0x1F40'0000) {  // FMADD, FMSUB, FNMADD (D)
+      // FNMSUB tests FPCR.FZ, which changes EFLAGS.
+      return (insn & 0x0020'8000) != 0x0020'8000 && host_platform::kHasFMA;
+    }
     return false;
   }
 
