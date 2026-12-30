@@ -305,6 +305,28 @@ TEST_F(Arm64BadPointerTest, Clone3) {
   EXPECT_EQ(Call(kGuestClone3, last, 4097), -E2BIG);
 }
 
+TEST_F(Arm64BadPointerTest, ReadlinkatOfOwnExecutable) {
+  constexpr uint64_t kGuestReadlinkat = 78;
+  const char* const saved = GetMainExecutableRealPath();
+  constexpr char kPath[] = "/main/executable";
+  constexpr int64_t kLength = sizeof(kPath) - 1;
+  *GetMainExecutableRealPathPointer() = kPath;
+  auto read_link = [&](char* buffer, size_t size) {
+    return Call(kGuestReadlinkat, AT_FDCWD, "/proc/self/exe", buffer, size);
+  };
+  // The kernel only needs the room for the path, however long the guest says the buffer is.
+  char* const last = end() - kLength;
+  EXPECT_EQ(read_link(last, 4096), kLength);
+  EXPECT_EQ(memcmp(last, kPath, kLength), 0);
+  memset(last, 0, kLength);
+  EXPECT_EQ(read_link(end() - 5, 5), 5);
+  EXPECT_EQ(memcmp(end() - 5, kPath, 5), 0);
+  for (char* bad : {last + 1, end(), static_cast<char*>(nullptr)}) {
+    EXPECT_EQ(read_link(bad, 4096), -EFAULT);
+  }
+  *GetMainExecutableRealPathPointer() = saved;
+}
+
 TEST_F(Arm64FileLookupTest, PathAndDirectoryFdLookupsStayFresh) {
   for (bool emulate : {false, true}) {
     *GetMainExecutableRealPathPointer() = emulate ? regular_.c_str() : nullptr;
