@@ -98,6 +98,12 @@ class GuestSignalActionsTable : public std::array<GuestSignalAction, Guest__KERN
 // See TranslationCache::LockForFork.
 void LockSignalActionsForFork();
 void UnlockSignalActionsAfterFork();
+
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// Sets the signals that thread has a guest handler for to SIG_DFL. Ignored signals stay ignored.
+// Call it in the process of thread, which must not share its actions with another one.
+void ClearGuestSignalHandlers(GuestThread* thread);
+#endif
 // endregion
 
 }  // namespace berberis

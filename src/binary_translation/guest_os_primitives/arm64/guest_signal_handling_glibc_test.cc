@@ -579,6 +579,41 @@ TEST(GuestSignalHandlingGlibcTest, SigactionRoundTripPreservesFlagsOnGlibc) {
   EXPECT_EQ(prev.sa_flags, static_cast<unsigned long>(SA_SIGINFO | SA_RESTART));
 }
 
+// What clone3 does in the child for CLONE_CLEAR_SIGHAND.
+TEST(GuestSignalHandlingGlibcTest, ClearedHandlersAreDefaultAndIgnoredSignalsStay) {
+  pthread_t worker;
+  auto body = [](void*) -> void* {
+    InitBerberis();
+    GuestThread* thread = GetCurrentGuestThread();
+    ScopedGuestSignalAction restore_handled(SIGUSR1);
+    ScopedGuestSignalAction restore_ignored(SIGUSR2);
+    alignas(16) static const uint32_t handler[] = {
+        0xd65f03c0,  // ret
+    };
+    Guest_sigaction handled{}, ignored{}, fault{}, queried{};
+    handled.guest_sa_sigaction = ToGuestAddr(&handler[0]);
+    handled.sa_flags = SA_SIGINFO;
+    ignored.guest_sa_sigaction = Guest_SIG_IGN;
+    int error = 0;
+    EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &handled, nullptr, &error));
+    EXPECT_TRUE(SetGuestSignalHandler(SIGUSR2, &ignored, nullptr, &error));
+    EXPECT_TRUE(SetGuestSignalHandler(SIGSEGV, nullptr, &fault, &error));
+
+    ClearGuestSignalHandlers(thread);
+
+    EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, nullptr, &queried, &error));
+    EXPECT_EQ(queried.guest_sa_sigaction, Guest_SIG_DFL);
+    EXPECT_EQ(queried.sa_flags, 0u);
+    EXPECT_TRUE(SetGuestSignalHandler(SIGUSR2, nullptr, &queried, &error));
+    EXPECT_EQ(queried.guest_sa_sigaction, Guest_SIG_IGN);
+    // The translator still needs its own handler of faults.
+    EXPECT_TRUE(SetGuestSignalHandler(SIGSEGV, nullptr, &queried, &error));
+    EXPECT_EQ(queried.guest_sa_sigaction, fault.guest_sa_sigaction);
+    return nullptr;
+  };
+  ASSERT_EQ(0, pthread_create(&worker, nullptr, body, nullptr));
+  ASSERT_EQ(0, pthread_join(worker, nullptr));
+}
 TEST(GuestSignalHandlingGlibcTest, OneShotHandlerIsResetWhenItRuns) {
   pthread_t worker;
   auto body = [](void*) -> void* {
