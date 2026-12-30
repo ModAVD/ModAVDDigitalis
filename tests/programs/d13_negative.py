@@ -114,6 +114,8 @@ CONTROLS = {
     "last-sigaction-bad-new": (134, 900, 0, 0, 0),
     "last-sigaction-bad-old": (134, 900, 0, 0, 0),
     "last-abort-handler": (134, 901, 0, 0, 0),
+    "last-abort-ignored": (134, 900, 0, 0, 6),
+    "last-siginfo-without-handler": (134, 901, 0, 0, 1),
     "last-signal-restorers": (134, 901, 0, 0, 1),
     "last-counting-restorer": (134, 901, 0, 0, 0),
     "last-explicit-return": (139, 900, 0, 0, 10),

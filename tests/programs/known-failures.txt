@@ -23,6 +23,9 @@ last-ptrace-registers/ptrace/900/t0/r0 lite-translate-or-interpret 0 -22 fork ru
 last-ptrace-registers/ptrace/902/t0/r0 lite-translate-or-interpret 129 0 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
 last-ptrace-registers/ptrace/900/t0/r0 two-gear 0 -22 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
 last-ptrace-registers/ptrace/902/t0/r0 two-gear 129 0 fork run 52666806088: PTRACE_GETREGSET is not implemented, the registers of the traced process are those of the host.
+last-abort-ignored/rt_sigaction/900/t0/r0 interpret-only 18688 6 Test first, from the code and not from a run: with SIG_IGN for SIGABRT the host keeps its own action, see SetGuestSignalHandler and RaiseAbortInGuest, so the signal ends the process.
+last-abort-ignored/rt_sigaction/900/t0/r0 lite-translate-or-interpret 18688 6 Test first, from the code and not from a run: with SIG_IGN for SIGABRT the host keeps its own action, see SetGuestSignalHandler and RaiseAbortInGuest, so the signal ends the process.
+last-abort-ignored/rt_sigaction/900/t0/r0 two-gear 18688 6 Test first, from the code and not from a run: with SIG_IGN for SIGABRT the host keeps its own action, see SetGuestSignalHandler and RaiseAbortInGuest, so the signal ends the process.
 last-high-half/mmap/900/t0/r0 interpret-only 1 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
 last-high-half/mmap/901/t0/r0 interpret-only 1 -17 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.
 last-high-half/mprotect/900/t0/r0 interpret-only 0 -13 fork run 52671419669: The third and fourth gigabyte are kept for translated code on purpose, see mmap_posix.cc.

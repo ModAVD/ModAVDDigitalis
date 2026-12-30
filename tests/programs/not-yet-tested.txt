@@ -1,1 +1,3 @@
 # Pending supported syscall subitems/unsplit parents and program features.
+syscall/rt_sigaction/SA_SIGINFO-SIG_IGN
+syscall/rt_sigaction/SIGABRT-ignored

@@ -49,6 +49,42 @@ static void last_abort_handler(void) {
     REC(rt_sigaction, 902, last_wait(child));
 }
 
+static void last_abort_ignored(void) {
+    /* The child goes on, as after any other ignored signal. */
+    const struct b3_action ignored = {1, 0, 0, 0};
+    const long child = last_fork(0);
+    if (child == 0) {
+        last_done(SYS(rt_sigaction, d13_negative ? SIGUSR1 : SIGABRT, &ignored, 0, 8, 0, 0));
+        last_raise(SIGABRT);
+        finish(73);
+    }
+    /* Whether there is a core file as well depends on the machine. */
+    REC(rt_sigaction, 900, last_wait(child) & ~128);
+}
+
+static void last_siginfo_without_handler(void) {
+    /* SA_SIGINFO only says how to call a handler. The kernel keeps it, but does not
+     * look at it for SIG_IGN and SIG_DFL. */
+    clear_mask();
+    const unsigned long flags = SA_SIGINFO | SA_RESTART;
+    const struct b3_action ignored = {d13_negative ? (uintptr_t)d13_saw_signal : 1, flags, 0, 0};
+    const struct b3_action standard = {0, flags, 0, 0};
+    struct b3_action now = {0, 0, 0, 0};
+    REC(rt_sigaction, 900, SYS(rt_sigaction, SIGUSR1, &ignored, 0, 8, 0, 0));
+    last_raise(SIGUSR1);
+    REC(rt_sigaction, 901, d13_sigcount);
+    last_done(SYS(rt_sigaction, SIGUSR1, 0, &now, 8, 0, 0));
+    REC(rt_sigaction, 902, now.handler);
+    REC(rt_sigaction, 903, now.flags);
+    const long child = last_fork(0);
+    if (child == 0) {
+        last_done(SYS(rt_sigaction, SIGUSR1, &standard, 0, 8, 0, 0));
+        last_raise(SIGUSR1);
+        finish(73);
+    }
+    REC(rt_sigaction, 904, last_wait(child));
+}
+
 /* What runs after a handler. One stub is exactly the kernel's own; the other one
  * counts first. The third is a handler that ends itself in the same way. */
 extern void last_plain_restorer(void), last_counting_restorer(void), last_returning_handler(int);

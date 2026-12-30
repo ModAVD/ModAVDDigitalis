@@ -648,8 +648,9 @@ lookup/host identity, result, raw receipt and CI gates remain unchanged.
 
 These cases run in the jobs that were there before. Each one has to give its
 expected value or have a registered known error, so a wrong value fails its job.
-All of the guest cases and all 151 forwarding and JNI entries are in
-`checked.txt`: they had their expected values in run
+All 151 forwarding and JNI entries and all of the guest cases but
+`D12.AbortHandler`, which waits for its first run, are in `checked.txt`: they had
+their expected values in run
 [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148),
 three camera registrations only in [52638379785](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52638379785),
 after the product was corrected, and five later guest cases in
@@ -659,7 +660,7 @@ or different one fails it.
 
 A guest case is an item under the name of its case, `d12:app:*`,
 `d12:program:*` or `d12:ndk:*` (`d12_receipts.py`); only the EGL frame has an
-older name, `gfx:gles-readback`. That makes 57 more device scenarios. 25 libc
+older name, `gfx:gles-readback`. That makes 58 more device scenarios. 25 libc
 functions that had no case of their own stand on the `d12:ndk:D12.*` cases, see
 `derived.tsv` for what each of them establishes. The changed-input controls are
 no items. They must fail in their own way, or the shard fails.
@@ -676,6 +677,9 @@ no items. They must fail in their own way, or the shard fails.
   exported `android_unsafe_frame_pointer_chase` calls it: `D12.FrameWalk` lets it
   walk through three functions on the main thread and on another one, and compares
   the return addresses. The forward stands on this case, see `derived.tsv`.
+  `D12.AbortHandler` calls `abort()` in a child whose own `SIGABRT` handler ends it
+  with exit code 73, before the system would report a crash. Its control,
+  `D12.AbortHandlerMutant`, ends the child with another code.
 * Forwarding mocks: the remaining callbacks, the camera callback structures,
   OpenSL ES and OpenMAX AL. The C9 JNI group has the 33 functions that take a
   `JNIEnv` or an `ARect`.
@@ -699,10 +703,10 @@ not fail any more or does not finish is an error. A known error stays in
 `not-yet-tested.txt`. Negative controls cannot have an entry. `d12_known.py` lists
 the receipts.
 
-中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。客体用例和转发、JNI 的 151 条
-全部登记为已测，每次运行都从原始输出重算，缺一条或不一致就失败。
+中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。转发、JNI 的 151 条和客体用例
+都已登记为已测（只有 `D12.AbortHandler` 还等首轮实测），每次运行都从原始输出重算，缺一条或不一致就失败。
 客体用例用自己的名字（`d12:app:*`、`d12:program:*`、`d12:ndk:*`）作条目，读回像素沿用
-`gfx:gles-readback`，场景因此多 57 条（其中 5 条后加的客体用例在运行 52676873004 量过后登记）；另有 25 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`，`__get_thread_stack_top` 靠的是 `D12.FrameWalk`。相机的两条扩展注册
+`gfx:gles-readback`，场景因此多 58 条（其中 5 条后加的客体用例在运行 52676873004 量过后登记，`D12.AbortHandler` 待测）；另有 25 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`，`__get_thread_stack_top` 靠的是 `D12.FrameWalk`。相机的两条扩展注册
 和 `ACameraManager_openSharedCamera` 首轮量到产品错，修好后在运行 52638379785 量过。
 `d12-known-wrong.json` 登记已知错，格式和 C10 的一样，现在是空的，只按 CI 实测
 登记：现象变了、没了、修好了或没跑完，都算失败。登记过的仍留在待测名单。

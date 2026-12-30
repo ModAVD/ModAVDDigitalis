@@ -26,7 +26,7 @@ def items(shard):
     if shard == "program":
         return {f"d12:program:{case}": case for case in d12_program.CASES}
     if shard == "upstream-ndk":
-        return {f"d12:ndk:{case}": case for case in d12_ndk.ACTIVE - {d12_ndk.MUTANT}}
+        return {f"d12:ndk:{case}": case for case in d12_ndk.CASES}
     raise ValueError(f"No D12 cases in shard {shard}")
 
 

@@ -1,1 +1,2 @@
+d12:ndk:D12.AbortHandler
 resolve:libwebviewchromium_plat_support:JNI_OnLoad

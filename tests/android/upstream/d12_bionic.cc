@@ -7,11 +7,13 @@
 #include <fcntl.h>
 #include <link.h>
 #include <malloc.h>
+#include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <algorithm>
 #include <array>
@@ -224,6 +226,39 @@ TEST(D12, CloseTwice) {
   EXPECT_EQ(syscall(SYS_close,high),0);
   errno=0; EXPECT_EQ(syscall(SYS_close,high),-1); EXPECT_EQ(errno,EBADF);
   close(own[0]); close(own[1]);
+}
+// Calls abort() in a child whose SIGABRT handler ends it with exit_code, like programs that report
+// their own crashes. The system's crash report must not get to see it. Returns the wait status.
+volatile sig_atomic_t abort_exit;
+int AbortInChild(int exit_code) {
+  int ends[2]; if(pipe2(ends,O_CLOEXEC)) return -1;
+  abort_exit=exit_code;
+  const pid_t child=fork();
+  if(child==0) {
+    struct sigaction action{}; action.sa_flags=SA_SIGINFO;
+    action.sa_sigaction=[](int sig,siginfo_t* info,void*) { _exit(sig==SIGABRT && info->si_signo==SIGABRT ? abort_exit : 75); };
+    if(sigaction(SIGABRT,&action,nullptr)) _exit(76);
+    abort();
+  }
+  close(ends[1]);
+  // The other end closes when the child has ended. A child that hangs is killed, which is its status then.
+  pollfd end{ends[0],POLLIN,0}; int ready;
+  do { ready=poll(&end,1,60000); } while(ready<0 && errno==EINTR);
+  int status=-1;
+  if(child>0) {
+    if(ready!=1) kill(child,SIGKILL);
+    pid_t got;
+    do { got=waitpid(child,&status,0); } while(got<0 && errno==EINTR);
+    if(got!=child) status=-1;
+  }
+  close(ends[0]); return status;
+}
+TEST(D12, AbortHandler) {
+  const int status=AbortInChild(73); EXPECT_EQ(status,73<<8);
+}
+TEST(D12, AbortHandlerMutant) {  // The handler gives another exit code. The driver requires
+  // that this very status is refused.
+  const int status=AbortInChild(74); EXPECT_EQ(status,73<<8)<<"d12-abort-status="<<status;
 }
 TEST(D12, Mutant) {  // Deliberate producer corruption in a valid private allocation. The driver
   // requires this exact 64-bit-independent wrong value, not just a red exit.
