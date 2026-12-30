@@ -151,6 +151,39 @@ TEST_F(FutexEintrTest, FutexWaitReturnsEintrOnSignal) {
   EXPECT_GE(g_sigusr1_count.load(std::memory_order_relaxed), 1);
 }
 
+int64_t FutexWait(void* word, uint32_t expected, const timespec* timeout) {
+  ThreadState state{};
+  std::unique_ptr<GuestThread, decltype(&GuestThread::Destroy)> guest_thread(
+      GuestThread::CreateForTest(&state), GuestThread::Destroy);
+  state.thread = guest_thread.get();
+  state.cpu.x[0] = reinterpret_cast<uint64_t>(word);
+  state.cpu.x[1] = static_cast<uint64_t>(kFutexOp);
+  state.cpu.x[2] = expected;
+  state.cpu.x[3] = reinterpret_cast<uint64_t>(timeout);
+  state.cpu.x[8] = kArm64NrFutex;
+  RunGuestSyscall(&state);
+  return static_cast<int64_t>(state.cpu.x[0]);
+}
+
+TEST(FutexWaitTest, BadAddressIsEfault) {
+  void* page = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(page, MAP_FAILED);
+  EXPECT_EQ(FutexWait(page, 1, nullptr), -EFAULT);
+  ASSERT_EQ(munmap(page, 4096), 0);
+}
+
+// Bionic compares the 16 bits of a mutex state with a word that may have garbage in its upper half.
+TEST(FutexWaitTest, SleepsWithGarbageInPadding) {
+  const timespec timeout{0, 1000 * 1000};
+  alignas(4) uint32_t word = 0x7f450002;
+  EXPECT_EQ(FutexWait(&word, 2, &timeout), -ETIMEDOUT);
+  word = 0xff450002;
+  EXPECT_EQ(FutexWait(&word, 2, &timeout), -ETIMEDOUT);
+  // Another state, or an expected value with an upper half, is a real difference.
+  EXPECT_EQ(FutexWait(&word, 1, &timeout), -EAGAIN);
+  EXPECT_EQ(FutexWait(&word, 0x10002, &timeout), -EAGAIN);
+}
+
 }  // namespace
 
 }  // namespace berberis
