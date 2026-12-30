@@ -77,9 +77,8 @@ BSS-only writable PT_LOAD had filesz 0, offset 0xffe8 past the 0x14a0-byte ELF.
 Native Linux executed it, while all three runner modes rejected it before
 the first syscall. To keep this batch about real syscall results, the probe
 now uses a file-backed initialized guard seed and checks its value via
-canaries. CI logs program headers. The zero-filesz loader behavior remains a
-named pending program test, not an accepted syscall mismatch. Reproduce the
-original ELF from the first PR head with its original compile command.
+canaries. CI logs program headers. `s2-zero-filesz-elf` now tests such a
+program on its own.
 The interpret-only job also runs an isolated negative control with an invalid argument for fstat only; the exit checker must fail that family while preserving the independently recorded statuses of all other groups.
 
 ## First-batch revision
@@ -782,28 +781,21 @@ executable or change product Run(). The Android program matrix shard
 uses the existing exact installed-component and system-registration checks,
 then the ordinary shell identity, with the same verified ARM ELF and native
 receipts. Each failure or missing field is retained independently, and
-the real CI matrix is a hard gate. The first full run verified the native results and measured three failures in
-each translated mode and on Android. The exact known-error registry
-`argv0-known-failures.json` requires the entire diagnostic (only the
-individual case directory is normalized), actual status 125 for the
-test-only Linux launcher or 255 for the Android product, and exactly one
-initial own-process observation. Missing, changed, additional, or newly
-successful results fail the gate; native values must remain correct.
-Android records these three as measured known-wrong, not value-correct,
-with both independent native and actual raw receipts. Linux also recorded
-all three independently in each translated mode in completed CI 52455682675.
-The separate Linux named-case results are measured known-wrong. In Batch 8
-the generic table is wired to recheck the raw native and actual receipts
-for the three tested names; run 52520811650 shows them as known wrong in every
-mode. The not-reached replaced-image identity and distinct executable-name
-case remain explicitly untested, and no known-wrong result counts as correct.
+the real CI matrix is a hard gate. The first full runs (52455682675 and
+52520811650) verified the native results and measured all three names as wrong
+in each translated mode and on Android: the runner looked for the program under
+its argv[0]. It now uses the path that the kernel gives it, and there is no list
+of known errors for these cases any more: each one has to match the native
+receipt. The generic table rechecks the raw native and actual receipts for the
+three names. The replaced-image identity and distinct executable-name items
+remain listed as untested.
 
 The same run measured the ordinary self-signal reset query retaining the
 old test handler, and the owned symlink stat returning the observed run-time
 access timestamp in place of its preset time. The exact classes preserve
 raw receipts and compare against an independent ELF symbol or independently
-observed case start/end plus preset stat. Any other class or a newly
-correct value fails. Six ordinary memory/file cases had never run in a
+observed case start/end plus preset stat. Any other class fails. Both errors
+have been fixed since, and their entries are gone. Six ordinary memory/file cases had never run in a
 matrix shard (84 missing values); they were assigned to existing syscalls
 or threads shards and the spec/matrix category sets are checked in quick
 CI. Their first translated measurements and the completed CI 52455682675
@@ -875,11 +867,9 @@ coverage, not a measured result until the exact hosted CI succeeds.
   at every instruction or in an exact optimization tier.
 - The aggregate now imports the three previously separate ordinary Linux
   display-name receipts and independently rechecks their raw native and
-  actual records against the existing exact registry. Only those three
-  names count as measured known-wrong. A missing, changed or unexpectedly
-  successful raw receipt fails, without erasing other cases. The
-  not-reached replaced-image identity and distinct executable-name case
-  remain pending. The separate fixture and its known values are unchanged.
+  actual records. A missing, changed or wrong raw receipt fails, without
+  erasing other cases. The replaced-image identity and distinct
+  executable-name items remain pending.
 
 The actual comparison has new ordinary pipe and signal-number mutations
 in existing category-specific negative controls. Synthetic quick checks
@@ -980,5 +970,75 @@ Not measured:
 - Changing two cache lines and maintaining one: the architecture does not say
   which code runs then.
 - A missing `isb` or `dsb`. Removing one would not have to change a value.
-- `clone3` as such: `syscall/clone3` stays pending, one set of flags is not the
-  whole call.
+- `clone3` is split into named child forms. The ordinary thread-created/parent-TID
+  subitem points at existing value receipts; the other forms remain pending.
+
+## D13 application syscall inventory
+
+Each scheduled ordinary case retains independent ARM-native and guest value
+receipts; plans are not measurements. Output fields are poisoned before
+kernel writes, and the negative copy includes the real D13 comparator;
+an unsuccessful or incomplete receipt cannot establish coverage.
+
+The aggregate reconciles three disjoint sets: measured (including exact
+known-wrong observations), pending/failed, and explicitly excluded. Their
+union must equal the supported syscall parents, declared subitems and
+program features. `not-yet-tested.txt` lists pending entries, and
+`pending-forms.tsv` states the exact forms still outstanding for the retained
+umbrella rows. `out-of-scope.tsv` documents inapplicable entries, not passes.
+The ownership fixture starts at the invocation's effective group. With a
+distinct supplementary group, the fd call changes the ordinary owned
+file to that group and the pathname call restores the original group;
+both read back the actual metadata against the host-selected IDs. If no
+distinct supplementary group exists, the recorded oracle explicitly
+reports a same-group return/readback check, not a measured group change.
+
+The checker rejects overlapping or omitted inventory entries instead of
+crediting a parent merely for its first child.
+
+## S2: remaining ordinary forms
+
+The cases are in `s2_cases.h`. They use the same native control as D13: the ARM
+job runs each of them once more with a wrong input, and the normal comparison
+has to refuse that receipt.
+
+- `s2-openat2-flags`: `O_DIRECTORY` on a file, `O_NOFOLLOW` on a symbolic link,
+  and a directory and a file below it that do open. These two flags have other
+  values on AArch64 than on x86-64.
+- `s2-prctl-null-filter`: `PR_SET_SECCOMP` with `SECCOMP_MODE_FILTER` and no
+  filter is `EFAULT`. It installs nothing. The case has one record, so a process
+  that dies in the call is registered by its exact exit.
+- `s2-self-exe-open`, `s2-self-exe-stat`: `/proc/self/exe` and the same link
+  under the own number, with and without following it. The opened file is
+  recognized by the machine and the entry point in its ELF header, the other one
+  by the inode and size that the host sees for the probe.
+- `s2-self-maps-flags`: `/proc/self/maps` through an own link, and `O_NOFOLLOW`
+  on that link and on the file itself.
+- `s2-main-exits`: the main thread exits first. Another thread waits until proc
+  shows it as a zombie, goes on, and ends the process with a status of its own.
+  It also checks that the registered thread word was cleared and that the first
+  stack of the process is still there.
+- `s2-main-exits-last-thread`: the same, but the other thread only ends itself.
+  On Linux 6 the status of the process is then the one of the last thread. The
+  translator runs it without its own optimizer thread, which would otherwise be
+  the last one whenever it had been started within the second before.
+- `s2-worker-exit-group`: `exit_group` from a thread, once the main thread is
+  asleep in a futex and a third one is running.
+- `s2-thread-churn`: 2,000 threads, four at a time, with all counts and results.
+- `s2-zero-filesz-elf`: a second small program, `s2_zero_filesz.c`, whose
+  writable `PT_LOAD` has no bytes in the file. The build puts the unused file
+  offset of that segment behind the end of the file, where `ld` had put it in the
+  first run, so that the case does not depend on the version of `ld`.
+- `s2-elf-file-map`, `s2-elf-container-map`: the file page at the end of a
+  writable segment, in an ELF and in an ELF inside another file. Linux maps the
+  page as it is in the file. The zeros behind the segment come from the loader.
+- `s2-handler-jump-out`: one signal handler is left 3,000 times with a jump of
+  the probe's own. The number of the round is in a file and in the log of the
+  run. If the process stops or a signal ends it, each missing record is reported
+  as `stalled:60s@` or `crashed:<signal>@` and the last completed record, which
+  comes every 500 rounds. The stack limit is 16 MiB in every run.
+- `s2-altered-signature`: a pointer is signed and authenticated, then one bit of
+  the signature is changed. Physical ARM has to refuse that one, with `SIGILL`
+  or with another pointer. The guest declares no pointer signatures, so its
+  result is only written down: `pac/altered-signature-refused` is in
+  `out-of-scope.tsv` and does not count as measured.

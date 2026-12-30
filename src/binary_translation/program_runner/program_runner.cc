@@ -22,7 +22,8 @@
 
 namespace berberis {
 
-bool Run(const char* vdso_path,
+bool Run(const char* executable_path,
+         const char* vdso_path,
          const char* loader_path,
          int argc,
          const char* argv[],
@@ -31,8 +32,8 @@ bool Run(const char* vdso_path,
   InitBerberis();
 
   std::string executable_realpath;
-  if (!Realpath(argv[0], &executable_realpath)) {
-    *error_msg = std::string("Unable to get realpath of ") + argv[0];
+  if (!Realpath(executable_path, &executable_realpath)) {
+    *error_msg = std::string("Unable to get realpath of ") + executable_path;
     return false;
   }
 

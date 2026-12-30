@@ -26,8 +26,7 @@ def native_values(name, directory):
 
 class OrdinaryReceiptCoverage(unittest.TestCase):
     def make_reports(self, root):
-        modes = NAMES.KNOWN_MODES[:-1]
-        registry = NAMES.known_registry()
+        modes = NAMES.LINUX_MODES
         for mode in modes:
             base = root / f"programs-report-{mode}-syscalls"
             ref = base / "reference/argv0"
@@ -43,26 +42,22 @@ class OrdinaryReceiptCoverage(unittest.TestCase):
                 self.assertTrue(nr["passed"])
                 native_report["cases"][case] = nr
                 directory = "/tmp/ordinary-actual-receipt"
-                want = registry[mode][case]
-                raw = NAMES.ROW.pack(172, 410, 456, 0, 0)
-                err = want["stderr"].replace("<CASE_DIR>", directory).encode()
-                ar = NAMES.retain(actual, case, raw, err, want["exit"], directory, name)
-                ar["errors"].append("different from independent ARM native receipt")
-                ar["passed"] = False
-                NAMES.adjudicate(mode, case, ar, raw, err)
+                raw, err = native_values(name, directory)
+                ar = NAMES.retain(actual, case, raw, err, 53, directory, name)
+                self.assertTrue(ar["passed"])
                 actual_report["cases"][case] = ar
             NAMES.save(ref / "results.json", native_report)
             NAMES.save(actual / "results.json", actual_report)
         return modes
 
-    def test_exact_known_wrong_counts_and_independent_native_values(self):
+    def test_correct_names_count_in_every_mode(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             modes = self.make_reports(root)
             result, errors = NAMES.linux_coverage_receipts(root, set(modes))
             self.assertEqual(errors, [])
             self.assertEqual(set(result), set(NAMES.LINUX_COVERAGE.values()))
-            self.assertTrue(all(value == ["value checked", "known wrong", "known wrong", "known wrong"]
+            self.assertTrue(all(value == ["value checked"] * 4
                                 for value in result.values()))
             self.assertNotIn("syscall/execve/argv0-distinct-executable-name", result)
             self.assertNotIn("syscall/execve/argv0-proc-self-exe-identity", result)
@@ -72,13 +67,34 @@ class OrdinaryReceiptCoverage(unittest.TestCase):
             root = Path(temporary)
             modes = self.make_reports(root)
             base = root / f"programs-report-{modes[0]}-syscalls" / "argv0-actual"
-            # Mutate only synthetic diagnostic bytes, never execute a guest.
-            (base / "label.err").write_bytes((base / "label.err").read_bytes() + b"extra")
+            # Mutate only synthetic receipt bytes, never execute a guest. The
+            # last record has the last part of the name.
+            raw = bytearray((base / "label.bin").read_bytes())
+            raw[-NAMES.ROW.size + 8] ^= 1
+            (base / "label.bin").write_bytes(raw)
             result, errors = NAMES.linux_coverage_receipts(root, set(modes))
             self.assertTrue(errors)
             self.assertEqual(result[NAMES.LINUX_COVERAGE["label"]][1], "failed")
-            self.assertEqual(result[NAMES.LINUX_COVERAGE["basename"]][1], "known wrong")
-            self.assertEqual(result[NAMES.LINUX_COVERAGE["label"]][2:], ["known wrong", "known wrong"])
+            self.assertEqual(result[NAMES.LINUX_COVERAGE["basename"]][1], "value checked")
+            self.assertEqual(result[NAMES.LINUX_COVERAGE["label"]][2:], ["value checked", "value checked"])
+
+    def test_failed_start_is_red_even_if_its_report_says_so(self):
+        # What the runner did when it looked for the program under its argv[0].
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            modes = self.make_reports(root)
+            base = root / f"programs-report-{modes[0]}-syscalls" / "argv0-actual"
+            report = json.loads((base / "results.json").read_text())
+            row = NAMES.retain(base, "label", NAMES.ROW.pack(172, 410, 456, 0, 0),
+                               b"Unable to get realpath of ordinary-worker\n", 125,
+                               "/tmp/ordinary-actual-receipt", NAMES.CASES["label"])
+            self.assertFalse(row["passed"])
+            row["errors"].append("different from independent ARM native receipt")
+            report["cases"]["label"] = row
+            NAMES.save(base / "results.json", report)
+            result, errors = NAMES.linux_coverage_receipts(root, set(modes))
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(result[NAMES.LINUX_COVERAGE["label"]][1], "failed")
 
     def test_missing_shard_does_not_infer_its_results(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -86,7 +102,7 @@ class OrdinaryReceiptCoverage(unittest.TestCase):
             modes = self.make_reports(root)
             result, errors = NAMES.linux_coverage_receipts(root, set(modes[1:]))
             self.assertEqual(errors, [])
-            self.assertTrue(all(value == ["value checked", "not run", "known wrong", "known wrong"]
+            self.assertTrue(all(value == ["value checked", "not run", "value checked", "value checked"]
                                 for value in result.values()))
 
     def test_signal_round_and_new_labels_are_explicit(self):

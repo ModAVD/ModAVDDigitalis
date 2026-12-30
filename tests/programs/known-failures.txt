@@ -1,10 +1,28 @@
 # case mode expected actual reason
-signal-self-resethand/rt_sigaction/8/t0/r0 interpret-only 0 1 #70 run 52443642176: ordinary one-shot signal disposition remains exactly the owned ELF handler b7_wait_handler after delivery, independently read from same probe; raw retained.
-file-stat-symlink/fstat/30/t0/r0 interpret-only 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
-file-stat-symlink/fstat/31/t0/r0 interpret-only 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
-signal-self-resethand/rt_sigaction/8/t0/r0 lite-translate-or-interpret 0 1 #70 run 52443642176: ordinary one-shot signal disposition remains exactly the owned ELF handler b7_wait_handler after delivery, independently read from same probe; raw retained.
-file-stat-symlink/fstat/30/t0/r0 lite-translate-or-interpret 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
-file-stat-symlink/fstat/31/t0/r0 lite-translate-or-interpret 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
-signal-self-resethand/rt_sigaction/8/t0/r0 two-gear 0 1 #70 run 52443642176: ordinary one-shot signal disposition remains exactly the owned ELF handler b7_wait_handler after delivery, independently read from same probe; raw retained.
-file-stat-symlink/fstat/30/t0/r0 two-gear 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
-file-stat-symlink/fstat/31/t0/r0 two-gear 0 1 #70 run 52443642176: ordinary O_PATH|O_NOFOLLOW symlink access-time pair updated within this case, native preserved prepared timestamp; raw sec/nsec retained.
+s2-elf-file-map/mmap/822/t0/r0 interpret-only 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-file-map/mmap/823/t0/r0 interpret-only 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-container-map/mmap/822/t0/r0 interpret-only 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-container-map/mmap/823/t0/r0 interpret-only 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-file-map/mmap/822/t0/r0 lite-translate-or-interpret 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-file-map/mmap/823/t0/r0 lite-translate-or-interpret 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-container-map/mmap/822/t0/r0 lite-translate-or-interpret 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-container-map/mmap/823/t0/r0 lite-translate-or-interpret 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-file-map/mmap/822/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-file-map/mmap/823/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-container-map/mmap/822/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-elf-container-map/mmap/823/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
+s2-handler-jump-out/tgkill/820/t0/r5 interpret-only 2500 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2442.
+s2-handler-jump-out/tgkill/820/t0/r6 interpret-only 3000 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2442.
+s2-handler-jump-out/tgkill/821/t0/r0 interpret-only 3000 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2442.
+s2-handler-jump-out/tgkill/822/t0/r0 interpret-only 4501500 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2442.
+s2-handler-jump-out/tgkill/823/t0/r0 interpret-only 0 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2442.
+s2-handler-jump-out/tgkill/820/t0/r5 lite-translate-or-interpret 2500 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2443.
+s2-handler-jump-out/tgkill/820/t0/r6 lite-translate-or-interpret 3000 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2443.
+s2-handler-jump-out/tgkill/821/t0/r0 lite-translate-or-interpret 3000 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2443.
+s2-handler-jump-out/tgkill/822/t0/r0 lite-translate-or-interpret 4501500 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2443.
+s2-handler-jump-out/tgkill/823/t0/r0 lite-translate-or-interpret 0 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2443.
+s2-handler-jump-out/tgkill/820/t0/r5 two-gear 2500 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2442.
+s2-handler-jump-out/tgkill/820/t0/r6 two-gear 3000 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2442.
+s2-handler-jump-out/tgkill/821/t0/r0 two-gear 3000 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2442.
+s2-handler-jump-out/tgkill/822/t0/r0 two-gear 4501500 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2442.
+s2-handler-jump-out/tgkill/823/t0/r0 two-gear 0 crashed:11@131.820.0.4 run 52621461148: each jump out of a handler leaves a layer on the host stack; it was used up in round 2442.

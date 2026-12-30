@@ -41,11 +41,7 @@ LIBS = {
 }
 # Rows known to differ from the NDK header: library and function, then the exact signature in the table and why.
 # Known errors, not exceptions: a row that is gone, changed or right again fails until it is removed here.
-KNOWN = {
-    ("libc", "memcmp"): ("auto(void*, void*, int32_t) -> int32_t",
-                         "The length is a size_t. Without effect so far: ProxyLibraryBuilder gives memcmp a call of its own, "
-                         "Arm64LibcMemcmp or a direct one, and does not use this signature."),
-}
+KNOWN = {}
 PRELUDE = """
 #include <cstddef>
 #include <cstdint>

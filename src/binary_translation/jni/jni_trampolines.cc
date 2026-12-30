@@ -17,6 +17,7 @@
 #include "berberis/jni/jni_trampolines.h"
 
 #include <sys/mman.h>
+#include <algorithm>
 #include <atomic>
 #include <bit>
 

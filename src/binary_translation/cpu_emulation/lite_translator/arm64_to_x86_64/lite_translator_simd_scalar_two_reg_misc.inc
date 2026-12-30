@@ -295,9 +295,22 @@
       }
 
       case Opcode::kFcvtas:
-      case Opcode::kFcvtau:
-        CallFpHelper(RunSimdFcvtAway, PackSimdFcvtAwayArgs(args), CaptureCallerSavedRegs());
+      case Opcode::kFcvtau: {
+        const bool is_double = args.size == 1;
+        const int32_t vd_off = VRegOffset(args.rd);
+        const bool is_unsigned = args.opcode == Opcode::kFcvtau;
+        Register result =
+            EmitFcvtAway(args.rn, is_double, /*wide=*/is_double, is_unsigned, [&](Register value) {
+              CallFpHelper(RunSimdFcvtAway, PackSimdFcvtAwayArgs(args), CaptureCallerSavedRegs());
+              as_.Movq(value, {.base = as_.rbp, .disp = vd_off});
+            });
+        SimdRegister xmm = AllocTempSimdReg();
+        if (!success()) return;
+        // The upper half of a 32-bit result is zero.
+        as_.Movq(xmm, result);
+        StoreVReg(args.rd, xmm);
         return;
+      }
 
       case Opcode::kSqabs:
       case Opcode::kSqneg: {

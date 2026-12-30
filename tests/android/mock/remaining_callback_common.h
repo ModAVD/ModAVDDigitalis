@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <string>
@@ -214,6 +215,7 @@ void OrdinaryReceipt(const char* key, CallbackWords expected, CallbackWords actu
   actual.resize(kCallbackReceiptWords);
   std::printf("C_REMAIN\t%s\t%d\t%s\t%s\n", key, cb_vector,
               HexOrdinary(expected).c_str(), HexOrdinary(actual).c_str());
+  std::fflush(stdout);  // Keep the vectors that were complete before a fault.
   EXPECT_EQ(expected, actual);
 }
 }  // namespace

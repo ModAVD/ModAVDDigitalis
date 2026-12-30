@@ -21,6 +21,10 @@ import time
 
 MODES = ("interpret-only", "lite-translate-or-interpret", "two-gear")
 HERE = Path(__file__).resolve().parent
+# Native ARM runs these cases once more with a wrong input, see d13_negative.py.
+CONTROLLED = ("d13-", "s2-")
+# May end early at one exact record, like the smc- cases that declare a deadline.
+STAGED = ("s2-handler-jump-out",)
 LOCK_START = 0x100000005
 REQUEUE_GROUPS = ("futex-requeue", "futex-cmp-requeue")
 QUEUE_GROUPS = REQUEUE_GROUPS + ("futex-wake-op-queued",)
@@ -28,6 +32,17 @@ QUEUE_GROUPS = REQUEUE_GROUPS + ("futex-wake-op-queued",)
 # the code again every time, and native ARM has no translation at all.
 SMC_TIERS = {"native": None, "interpret-only": None,
              "lite-translate-or-interpret": "lite", "two-gear": "heavy"}
+
+
+def d13_module(name="d13_negative"):
+    from importlib.util import module_from_spec, spec_from_file_location
+    info = spec_from_file_location(name, HERE / (name + ".py"))
+    mod = module_from_spec(info)
+    info.loader.exec_module(mod)
+    return mod
+
+
+
 
 
 def digest(path):
@@ -213,7 +228,7 @@ def expected_spec(spec_path, inventory_path):
                 len(set(covered_exit)) != len(covered_exit) or
                 not set(covered_exit) <= set(covered) <= catalog_items):
             raise ValueError(f"Invalid coverage declaration {name}")
-        if "timeout" in case and (name not in smc or type(case["timeout"]) is not int
+        if "timeout" in case and (name not in smc and name not in STAGED or type(case["timeout"]) is not int
                                   or not 5 <= case["timeout"] <= 60):
             raise ValueError(f"Invalid deadline {name}")
         groups[name] = dict(case, expected_exit=rc, rows=[], litmus_kernels=warmed.get(name, []),
@@ -315,7 +330,7 @@ def known_failures(records, groups):
         except (ValueError, TypeError) as error:
             raise ValueError(f"Invalid known expected value for {name}: {error}") from error
         if not re.fullmatch(r"(?:(?:exit:)?-?\d+|guest-signal:\d+@0x[0-9a-f]+/(?:timeout:\d+s|exit:-\d+)|"
-                            r"stalled:\d+s@\d+(?:\.\d+){3})", actual):
+                            r"(?:stalled:\d+s|crashed:\d+)@\d+(?:\.\d+){3})", actual):
             raise ValueError(f"Known failure must pin an exact numeric value, exit, or verified guest fault: {line}")
         known[name, mode] = (wanted, actual, reason)
     return known
@@ -506,6 +521,7 @@ def b8_prepare(group, oracle):
 def b8_clock_bound(oracle, side):
     values = oracle["values"]
     for clock in oracle.get("b8-clock-ids", []):
+
         ns = time.clock_gettime_ns(clock)
         values[f"b8-clock-{clock}-{side}-ns"] = ns
         values[f"b8-clock-{clock}-{side}-sec"] = ns // 10**9
@@ -555,6 +571,29 @@ def prepare(work, group, mode):
     oracle["values"]["parent-pid"] = os.getpid()
     oracle["sets"] = {"allowed-cpus": sorted(os.sched_getaffinity(0))}
     oracle["values"]["uid"] = os.getuid()
+    if group == "d13-own-identity":
+        # A regular fixture owned by this unprivileged invocation only.
+        # Start from the effective group, not a possibly setgid directory.
+        gid = os.getegid()
+        alternate = next((g for g in sorted(os.getgroups()) if g != gid), gid)
+        os.chown(file, -1, gid)
+        oracle["stat"]["fixture"] = stat_oracle(file)
+        if oracle["stat"]["fixture"]["gid"] != gid:
+            raise ValueError("D13 owner fixture has the wrong starting group")
+        (work / "d13-owner-gid").write_bytes(struct.pack("<Q", alternate))
+        oracle["values"].update({"d13-uid": os.getuid(), "d13-euid": os.geteuid(),
+                                 "d13-gid": os.getgid(), "d13-egid": gid,
+                                 "d13-owner-target-gid": alternate})
+        oracle["d13-ownership-fixture"] = ("alternate-group-and-restore" if alternate != gid
+                                            else "same-group-return-only")
+        print(f"{mode} {group}: ownership scope={oracle['d13-ownership-fixture']}", flush=True)
+    if group == "d13-owned-limits":
+        oracle["d13-tai"] = True
+    if group in ("d13-wait-epoll", "d13-wait-suspend"):
+        oracle["d13-wait"] = group
+    if group in ("d13-mapped-data", "d13-private-data-pages", "d13-owned-maps",
+                 "d13-page-shapes", "d13-plain-path-and-pipe"):
+        (work / "host-pagesize").write_bytes(struct.pack("<Q", os.sysconf("SC_PAGESIZE")))
     if group == "allowed-cpu":
         candidates = [cpu for cpu in oracle["sets"]["allowed-cpus"] if cpu != 0]
         if not candidates:
@@ -587,6 +626,17 @@ def prepare(work, group, mode):
     b7_prepare(work, group, mode, oracle)
     b8_prepare(group, oracle)
     return oracle, lock
+
+def prepare_case(work, group, mode, probe):
+    oracle, lock = prepare(work, group, mode)
+    if group.startswith("s2-"):
+        d13_module("s2_fixture").prepare(work, group, oracle, probe, stat_oracle)
+    return oracle, lock
+
+
+def case_receipt(work, group):
+    return d13_module("s2_fixture").receipt(work, group) if group.startswith("s2-") else None
+
 
 def second_cpu(oracle):
     """The second pin is a different nonzero member of the actual affinity."""
@@ -1094,10 +1144,19 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
                or smc_tier is not None)
     profile_started = time.time_ns()
     b8_clock_bound(oracle, "before")
-    env = dict(os.environ, BERBERIS_PROFILING="1") if profile else None
+    if oracle.get("d13-tai"):
+        oracle["values"]["d13-tai-before"] = time.clock_gettime_ns(11) // 10**9
+    extra = dict(oracle.get("s2-env", {}))
+    if profile:
+        extra["BERBERIS_PROFILING"] = "1"
+    env = dict(os.environ, **extra) if extra else None
     pinned = oracle["values"].get("pinned-cpu")
     original_affinity = os.sched_getaffinity(0) if pinned is not None else None
+    stack_bytes = oracle.get("s2-stack-bytes")
+    original_stack = resource.getrlimit(resource.RLIMIT_STACK) if stack_bytes is not None else None
     try:
+        if stack_bytes is not None:
+            resource.setrlimit(resource.RLIMIT_STACK, (stack_bytes, original_stack[1]))
         if pinned is not None:
             os.sched_setaffinity(0, {pinned})
             if os.sched_getaffinity(0) != {pinned}:
@@ -1107,10 +1166,14 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
     finally:
         if original_affinity is not None:
             os.sched_setaffinity(0, original_affinity)
+        if original_stack is not None:
+            resource.setrlimit(resource.RLIMIT_STACK, original_stack)
     oracle["values"].update({"pid": proc.pid, "monotonic-before-ns": before,
                              "monotonic-before-sec": before // 10**9,
                              "realtime-before-ns": profile_started})
     try:
+        if oracle.get("d13-wait"):
+            d13_module("d13_wait").deliver(proc, cwd, oracle)
         if oracle.get("host-pid-fixture"):
             temporary = cwd / "host-pid.tmp"
             temporary.write_bytes(struct.pack("<q", proc.pid))
@@ -1151,6 +1214,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
                                  "monotonic-after-sec": after // 10**9,
                                  "realtime-after-ns": time.time_ns()})
         b8_clock_bound(oracle, "after")
+        if oracle.get("d13-tai"):
+            oracle["values"]["d13-tai-after"] = time.clock_gettime_ns(11) // 10**9
 
 def heavy_run(cmd, cwd, out, err, site, timeout):
     env = dict(os.environ, BERBERIS_PROFILING="1")
@@ -1359,7 +1424,10 @@ def run_groups(args):
         raise ValueError("Invalid negative-control group")
     for group, g in sorted(groups.items()):
         argument = "not-a-number" if group == args.simulate_failure_group else g["argument"]
-        cmd = prefix + [str(args.probe.resolve()), argument]
+        program = args.probe
+        if group.startswith("s2-"):
+            program = d13_module("s2_fixture").program(group, args.probe)
+        cmd = prefix + [str(program.resolve()), argument]
         entry = {"argument": g["argument"], "returncode": None, "execution_error": None,
                  "oracle": None, "heavy": None, "kernel": kernel, "svc_site": site,
                  "core_pattern": core_pattern, "timeout_state": None}
@@ -1367,7 +1435,7 @@ def run_groups(args):
             work = Path(tmp)
             lock = None
             try:
-                entry["oracle"], lock = prepare(work, group, args.mode)
+                entry["oracle"], lock = prepare_case(work, group, args.mode, args.probe)
                 if group in ("process-exec-arm", "process-exec-empty", "process-exec-denied"):
                     target = work / "b6-arm-target"
                     target.write_bytes(args.probe.read_bytes())
@@ -1411,11 +1479,21 @@ def run_groups(args):
                         entry["secondary_cpu"] = {"status": "run", "pinned": pin,
                             "returncode": rc, "execution_error": error, "timeout_state": state}
                         print(f"{args.mode} allowed-cpu secondary pin={pin}, exit={rc}, error={error}")
+                entry["s2"] = case_receipt(work, group)
+                if entry["s2"]: print(f"{args.mode} {group}: {json.dumps(entry['s2'])}", flush=True)
             except (OSError, ValueError, RuntimeError) as error:
                 entry["execution_error"] = str(error)
             finally:
                 if lock is not None: os.close(lock)
         index[group] = entry
+        if args.mode == "native" and group.startswith(CONTROLLED):
+            try:
+                entry["d13_negative"] = d13_module().run_control(
+                    args, group, cmd,
+                    lambda work, name, mode: prepare_case(work, name, mode, args.probe),
+                    ordinary_run, case_receipt)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                entry["d13_negative"] = {"error": str(exc)}
         print(f"{args.mode} {group}: exit={entry['returncode']} error={entry['execution_error']} "
               f"heavy={entry['heavy']}; argument={argument}; {shlex.join(cmd)}", flush=True)
         write_json(args.output / "index.json", index)
@@ -1472,12 +1550,19 @@ def stage_timeout(path, entry, group):
     Such a case writes its records in one fixed order. Only the case's declared
     deadline, a process that was still alive, and complete records that are an
     exact beginning of that order identify the stop; anything else stays an
-    ordinary failure. The last completed record names the place.
+    ordinary failure. The last completed record names the place. The same goes for
+    a case in STAGED that a signal ended.
     """
-    limit = group.get("timeout")
-    if (type(limit) is not int or entry.get("returncode") is not None or
-            not entry.get("timeout_state") or
-            entry.get("execution_error") != f"timeout after {limit}s"):
+    limit, rc = group.get("timeout"), entry.get("returncode")
+    if type(limit) is not int:
+        return None
+    if (rc is None and entry.get("timeout_state") and
+            entry.get("execution_error") == f"timeout after {limit}s"):
+        ending = f"stalled:{limit}s"
+    elif (group["argument"] in STAGED and type(rc) is int and rc < 0 and
+            not entry.get("execution_error")):
+        ending = f"crashed:{-rc}"
+    else:
         return None
     try:
         data = path.read_bytes()
@@ -1489,7 +1574,7 @@ def stage_timeout(path, entry, group):
     scheduled = [key[1:] for key in group["rows"]]
     if done != scheduled[:len(done)]:
         return None
-    return {"observed": f"stalled:{limit}s@" + ".".join(map(str, done[-1])),
+    return {"observed": ending + "@" + ".".join(map(str, done[-1])),
             "completed": len(done), "scheduled": len(scheduled)}
 
 
@@ -1690,6 +1775,15 @@ def compare(args):
         nrc, arc = ne.get("returncode"), ae.get("returncode")
         if args.mutate_exit == name: arc = (exit_value(g) + 1) & 255
         nerrors, aerrors = list(n["errors"]), list(a["errors"])
+        if name.startswith(CONTROLLED):
+            nerrors.extend(d13_module().inspect(args.native, name, ne, g, records,
+                                                 transcript, resolve_expected, matches))
+        if name == "s2-altered-signature":
+            signatures = d13_module("s2_fixture")
+            nerrors.extend(signatures.signature_errors(ne.get("s2"), native=True))
+            aerrors.extend(signatures.signature_errors(ae.get("s2"), native=args.mode == "native"))
+            if not signatures.accepts_unaltered((ne.get("d13_negative") or {}).get("s2")):
+                nerrors.append("negative control: an unaltered signature was not accepted")
         if name in QUEUE_GROUPS:
             for case, entry, diagnostics in ((n, ne, nerrors), (a, ae, aerrors)):
                 diagnostics.extend(queue_history_errors(
@@ -1824,6 +1918,10 @@ def compare(args):
             group_reports[name]["litmus_kernels"] = g["litmus_kernels"]
         if g["smc"]:
             group_reports[name].update(smc=g["smc"], stage_timeout=a.get("stall"))
+        if name in STAGED:
+            group_reports[name].update(stage_timeout=a.get("stall"))
+        if ne.get("s2") or ae.get("s2"):
+            group_reports[name].update(native_s2=ne.get("s2"), actual_s2=ae.get("s2"))
     stale = {key for key in known if key[1] == args.mode} - matched
     if stale: errors.append(f"known failure changed, passed, or not observed: {sorted(stale)}")
     output = {"mode": args.mode, "category": args.category or "all",
@@ -2380,6 +2478,20 @@ def summarize(args):
     items = {name: [] for names in catalog.values() for name in names}
     items.update({name: [] for name in feature_names})
     exits = {name: [] for name in items}
+
+    # Separate actual already-emitted receipts for these parent calls. Never
+    # infer coverage by syscall number alone, nor modify baseline observations.
+    aliases = {
+        "syscall/rt_sigpending/blocked-standard-bit-and-clear": (("signal-mask-owned-extended", 136, 330, 0, 0), ("signal-mask-owned-extended", 136, 331, 0, 0), ("signal-mask-owned-extended", 136, 332, 0, 0), ("signal-mask-owned-extended", 136, 333, 0, 0)),
+        "syscall/rt_sigpending/queued-realtime-bit-and-clear": (("signal-realtime-owned", 136, 380, 0, 0), ("signal-realtime-owned", 136, 381, 0, 0), ("signal-realtime-owned", 136, 382, 0, 0), ("signal-realtime-owned", 136, 383, 0, 0)),
+        "syscall/wait4/owned-child-return-and-status": (("process-fork-owned", 260, 300, 0, 0), ("process-fork-owned", 260, 301, 0, 0)),
+        "syscall/clone3/own-thread-created-parent-tid": (("smc-worker-rewrite-clone3", 435, 530, 0, 0), ("smc-worker-rewrite-clone3", 435, 531, 0, 0)),
+    }
+    for item, keys in aliases.items():
+        if item not in items or not all(key in records for key in keys):
+            failures.append(f"Missing original rows for former unsplit parent: {item}")
+        else:
+            items[item].extend(keys)
     for key, row in records.items():
         for item in row["covers"]:
             if item in items: items[item].append(key)
@@ -2431,7 +2543,7 @@ def summarize(args):
                     fault = g.get("guest_fault") or {}
                     if fault.get("observed") != row.get("observed") or fault.get("syscall_nr") != key[1]:
                         status = "failed"
-                if status == "known wrong" and str(row.get("observed")).startswith("stalled:"):
+                if status == "known wrong" and str(row.get("observed")).startswith(("stalled:", "crashed:")):
                     if (g.get("stage_timeout") or {}).get("observed") != row.get("observed"):
                         status = "failed"
                 if mode == "two-gear" and records[key]["group"] in heavy_groups and not g.get("heavy"):
@@ -2459,9 +2571,8 @@ def summarize(args):
         statuses[item] = [nstate, *modes]
 
     # Reuse the separate ordinary display-name raw receipts instead of
-    # claiming a successful replacement or silently leaving measured named
-    # cases pending. The not-reached self-image field and alternate-name
-    # execution remain pending. Only this aggregate imports the helper;
+    # silently leaving measured named cases pending. The self-image and
+    # alternate-name items remain pending. Only this aggregate imports the helper;
     # the isolated main known-negative checker copy is unchanged.
     from importlib.util import module_from_spec, spec_from_file_location
     spec = spec_from_file_location("programs_ordinary_names", HERE / "argv0_fixture.py")
@@ -2475,8 +2586,9 @@ def summarize(args):
             failures.append(f"Unexpected overlapping ordinary display-name coverage: {item}")
             continue
         statuses[item] = observed
-        if observed == ["value checked", *(["known wrong"] * len(MODES))]:
+        if observed == ["value checked"] * (1 + len(MODES)):
             measured.add(item)
+            correct.add(item)
 
     if args.previous_features:
         removed = read_names(args.previous_features) - feature_names
@@ -2500,6 +2612,15 @@ def summarize(args):
     unseen_parents = {f"syscall/{name}" for name in supported - catalog.keys()}
     remaining = (set(items) | unseen_parents | feature_names) - measured
     pending = read_names(args.pending)
+    from importlib.util import module_from_spec, spec_from_file_location
+    inv_module = spec_from_file_location("d13_inventory", HERE / "d13_inventory.py")
+    d13_inventory = module_from_spec(inv_module)
+    inv_module.loader.exec_module(d13_inventory)
+    excluded, accounting_errors = d13_inventory.reconciled(
+        HERE / "out-of-scope.tsv", HERE / "pending-forms.tsv",
+        set(items) | unseen_parents | feature_names, measured, pending)
+    failures.extend(accounting_errors)
+    remaining -= set(excluded)
     reused = retired & (set(items) | pending)
     if reused:
         failures.append(f"Retired subitem names must not be used again: {sorted(reused)}")
@@ -2547,7 +2668,7 @@ def summarize(args):
     lines += ["", f"Fully measured syscall parents: **{len(complete)} / {len(supported)}**; "
               f"fully correct syscall parents **{len(complete_correct)} / {len(supported)}**; "
               f"measured subitems **{len(measured)}**, correct in all modes **{len(correct)}**, "
-              f"pending or failed **{len(remaining)}**.",
+              f"pending or failed **{len(remaining)}**, excluded (not measured) **{len(excluded)}**.",
               "Representatives with required heavy SVC evidence: " + ", ".join(sorted(heavy_groups)) + ".",
               ""]
     for mode in MODES:

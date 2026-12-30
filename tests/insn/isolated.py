@@ -185,14 +185,16 @@ UNDEFINED="sig=4 code=1 pc=pc+0x0 addr=pc+0x0"
 
 def expected(entry,given,seen=None):
     """The architectural answer. No reference or guest result is used for it,
-    except that DC ZVA is judged by the DCZID_EL0 the same process has read."""
+    except that DC ZVA is judged by the DCZID_EL0 the same process has read.
+    A prohibited DC ZVA is the one deliberate difference from the architecture:
+    the translator zeroes 64 bytes instead of raising SIGILL (README.md)."""
     n=int(entry["word"],16); before=unpack(given)
     if n==BLR_XZR: return line("sig=11 code=1 pc=0x0 addr=0x0",("X30=pc+0x4",))
     if n==DC_ZVA_X0:
         if seen is None: return "no DCZID_EL0 from this process"
         dczid=unpack(seen)["dczid"]
-        if dczid&16: return line(UNDEFINED,(),(f"dczid={dczid:#x}","zeroed=0+0","dirtied=0"))
-        return line("fall",(),(f"dczid={dczid:#x}",f"zeroed={ARENA_BLOCK}+{4<<(dczid&15)}","dirtied=0"))
+        size=64 if dczid&16 else 4<<(dczid&15)
+        return line("fall",(),(f"dczid={dczid:#x}",f"zeroed={ARENA_BLOCK}+{size}","dirtied=0"))
     operands=compare_branch(n)
     if operands is None: raise ValueError(f"no model for {entry['word']}")
     bits,imm,cc=operands

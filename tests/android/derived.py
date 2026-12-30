@@ -8,6 +8,7 @@ HERE = Path(__file__).resolve().parent
 PASSED = "passed"
 # These two items stand for a whole suite. They hold when every case that is run holds.
 AGGREGATES = {"apk": "app:ndk-tests-apk", "ndk": "program:ndk-program-tests-dynamic"}
+GUEST = "d12-ndk"
 HOST_REPORT = "host-test-reports/berberis_arm64_host_tests"
 
 
@@ -21,7 +22,7 @@ def rows(path=None):
             raise ValueError(f"Malformed derived item: {line}")
         key, suite, cases, call, reason = cols
         cases = cases.split(",")
-        if (key in result or not key.startswith("forward:") or suite not in {"ndk", "host"}
+        if (key in result or not key.startswith("forward:") or suite not in {"ndk", GUEST, "host"}
                 or any(not re.fullmatch(r"\w+\.\w+", case) for case in cases) or len(set(cases)) != len(cases)
                 or not re.fullmatch(r"\w+|-", call) or not reason.strip()):
             raise ValueError(f"Malformed or duplicate derived item: {line}")
@@ -35,9 +36,10 @@ def keys():
 
 def verify_sources(bt, listed=None):
     """Each named case still exists, and its file still calls the function."""
-    roots = {"ndk": bt / "tests/ndk_program_tests", "host": bt / "android_api/digitalis_extra_proxy"}
+    roots = {"ndk": bt / "tests/ndk_program_tests", "host": bt / "android_api/digitalis_extra_proxy",
+             GUEST: HERE / "upstream/d12_bionic.cc"}
     texts = {suite: [re.sub(r"/\*.*?\*/|//[^\n]*", "", path.read_text(), flags=re.S)
-                     for path in sorted(root.rglob("*.cc"))] for suite, root in roots.items()}
+                     for path in sorted(root.rglob("*.cc") if root.is_dir() else [root])] for suite, root in roots.items()}
     for key, row in (rows() if listed is None else listed).items():
         for case in row["cases"]:
             group, name = case.split(".")
@@ -45,7 +47,12 @@ def verify_sources(bt, listed=None):
                      if re.search(rf"\bTEST(?:_F)?\(\s*{group}\s*,\s*{name}\s*\)", text)]
             if len(found) != 1:
                 raise ValueError(f"{key}: expected one source file for {case}, found {len(found)}")
-            if row["call"] != "-" and not re.search(rf"\b{row['call']}\s*\(", found[0]):
+            text, called = found[0], rf"\b{row['call']}\s*\("
+            if row["suite"] == GUEST:
+                # All of them are in one file, so look at this case alone. It gets two functions by name, with dlsym.
+                text = re.split(rf"\bTEST\(\s*{group}\s*,\s*{name}\s*\)", text)[1].split("\nTEST(")[0]
+                called += rf'|"{row["call"]}"'
+            if row["call"] != "-" and not re.search(called, text):
                 raise ValueError(f"{key}: {case} no longer calls {row['call']}")
 
 
@@ -67,7 +74,7 @@ def receipts(directory, image, results, failed_platform, wanted):
     from upstream import check
 
     def upstream(suite, case):
-        key = check.case_key(suite, case)
+        key = f"d12:ndk:{case}" if suite == GUEST else check.case_key(suite, case)
         row = results.get(key)
         if row is None or key in failed_platform or row["status"] != "observed":
             return f"not measured: {row['status'] if row else 'no receipt'}"

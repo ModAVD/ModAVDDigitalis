@@ -288,6 +288,60 @@ TEST(DigitalisBench, Fp) {
 TEST(DigitalisBench, Mem) {
   RunKernel({"mem", kMem, std::size(kMem), std::size(kMem) * 4u, 3'000'000, 10});
 }
+
+// Conversions and multiply-subtracts with a slow path for special inputs. A call there keeps
+// the optimizing tier from holding guest registers in host registers in the whole loop, also
+// if it never runs (ModAVD/ModAVD#1039). Compare each with its control in the same run.
+void RunFpLoop(const char* name, uint32_t insn, uint32_t input = 0x4f00f481, bool flush = false) {
+  const uint32_t code[] = {
+      0xaa0003e9,                                // mov  x9, x0
+      0xd2a0000a | (flush ? 0x100u << 5 : 0u),  // movz x10, #0x100 or #0, lsl #16
+      0xd51b440a,                                // msr  fpcr, x10
+      input,                                     // fmov v1.4s, #2.5 by default
+      0x4f03f602,                                // fmov v2.4s, #1.0
+      0x6f00e403,                                // movi v3.2d, #0
+      0x6f00e404,                                // movi v4.2d, #0
+      0x6f00e405,                                // movi v5.2d, #0
+      0x6f00e406,                                // movi v6.2d, #0
+      0x3d800041,                                // str  q1, [x2]
+      0x3dc00041,                                // ldr  q1, [x2]        loop
+      insn,                                      // from v1, v2 to x3 or v3
+      insn + 1,                                  // to x4 or v4
+      insn + 2,                                  // to x5 or v5
+      insn + 3,                                  // to x6 or v6
+      0x3d800443,                                // str  q3, [x2, #16]
+      0xf9001043,                                // str  x3, [x2, #32]
+      0xf1000529,                                // subs x9, x9, #1
+      0x54ffff01,                                // b.ne loop
+      0xd51b441f,                                // msr  fpcr, xzr
+  };
+  RunKernel({name, code, std::size(code), sizeof(code), 1'000'000, 9});
+}
+TEST(DigitalisBench, FpSlowPaths) {
+  constexpr uint32_t kZero = 0x6f00e401;      // movi v1.2d, #0
+  constexpr uint32_t kNegative = 0x4f04f481;  // fmov v1.4s, #-2.5
+  constexpr uint32_t kNormal = 0x4f00f481;    // fmov v1.4s, #2.5
+  RunFpLoop("fcvtzs-ws (control)", 0x1e380023);
+  RunFpLoop("fcvtas-ws", 0x1e240023);
+  RunFpLoop("fcvtas-xd", 0x9e640023);
+  RunFpLoop("fcvtas-ss", 0x5e21c823);
+  RunFpLoop("fcvtau-ws", 0x1e250023);
+  RunFpLoop("fcvtau-xd", 0x9e650023);
+  RunFpLoop("fcvtas-ws zero", 0x1e240023, kZero);
+  RunFpLoop("fcvtau-ws negative", 0x1e250023, kNegative);
+  RunFpLoop("fcvtl (control)", 0x0e217823);
+  RunFpLoop("fcvt-hs", 0x1e23c023);
+  RunFpLoop("fcvtn", 0x0e216823);
+  RunFpLoop("fcvtn2", 0x4e216823);
+  RunFpLoop("fcvtn fz", 0x0e216823, kNormal, /*flush=*/true);
+  RunFpLoop("fmla-4s (control)", 0x4e22cc23);
+  RunFpLoop("fmls-4s", 0x4ea2cc23);
+  RunFpLoop("fmls-4s fz", 0x4ea2cc23, kNormal, /*flush=*/true);
+  RunFpLoop("fmsub-s (control)", 0x1f028c23);
+  RunFpLoop("fnmsub-s", 0x1f228c23);
+  RunFpLoop("fnmsub-d", 0x1f628c23);
+  RunFpLoop("fnmsub-s fz", 0x1f228c23, kNormal, /*flush=*/true);
+}
 TEST(DigitalisBench, Syscall) {
   // Fewer iters: each carries a clock_gettime. insns/iter counts the 5 loop-body
   // guest instructions; the figure is syscall-bound, so a vDSO fast path shows.

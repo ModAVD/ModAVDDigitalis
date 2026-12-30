@@ -21,10 +21,16 @@
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <bit>
+#include <cerrno>
+#include <cstddef>
 
+#include "berberis/base/arena_alloc.h"
+#include "berberis/base/arena_vector.h"
+#include "berberis/base/gettid.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/syscall_numbers.h"
 // region digitalis
@@ -33,15 +39,50 @@
 
 namespace berberis {
 
+namespace {
+
+// Lets the kernel read guest memory, so that a bad pointer is an error and not a fault.
+bool CopyFromGuest(void* to, const void* from, size_t size) {
+  const iovec local{to, size};
+  const iovec remote{const_cast<void*>(from), size};
+  return process_vm_readv(GettidSyscall(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
+}
+
+}  // namespace
+
 int PrctlForGuest(int option,
                   unsigned long arg2,
                   unsigned long arg3,
                   unsigned long arg4,
                   unsigned long arg5) {
   if (option == PR_SET_SECCOMP && arg2 == SECCOMP_MODE_FILTER) {
-    auto prog = std::bit_cast<struct sock_fprog*>(arg3);
-    for (int i = 0; i < prog->len; i++) {
-      struct sock_filter& filter = prog->filter[i];
+    struct sock_fprog prog;
+    if (!CopyFromGuest(&prog, std::bit_cast<const void*>(arg3), sizeof(prog))) {
+      errno = EFAULT;
+      return -1;
+    }
+    // Avoid malloc: a guest signal handler may run right here and need its lock.
+    Arena arena;
+    ArenaVector<struct sock_filter> filters(&arena);
+    const bool valid_length = prog.len > 0 && prog.len <= BPF_MAXINSNS;
+    if (valid_length) {
+      filters.resize(prog.len);
+    }
+    if (!valid_length ||
+        !CopyFromGuest(filters.data(), prog.filter, prog.len * sizeof(struct sock_filter))) {
+      // Nothing gets installed. The kernel knows which error comes first.
+      return prctl(option, arg2, &prog, arg4, arg5);
+    }
+    // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    // As for seccomp() in arm64/syscall_emulation.cc, which has the reasons: report success and
+    // install nothing. The filter is for AArch64. It would refuse the first system call of the
+    // translator, which the kernel sees as an x86-64 process, and so end the program.
+    TRACE("ignoring guest prctl(PR_SET_SECCOMP) filter with %d instructions", prog.len);
+    return 0;
+#else
+    // endregion
+    for (struct sock_filter& filter : filters) {
       if (BPF_CLASS(filter.code) != BPF_JMP) {
         continue;
       }
@@ -57,6 +98,11 @@ int PrctlForGuest(int option,
     }
     // region digitalis
     OptimizerThread::GetInstance()->Disable();
+    // endregion
+    prog.filter = filters.data();
+    return prctl(option, arg2, &prog, arg4, arg5);
+    // region digitalis
+#endif
     // endregion
   }
 
