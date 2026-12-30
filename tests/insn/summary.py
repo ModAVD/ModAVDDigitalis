@@ -424,8 +424,8 @@ def main():
     for word,r in pending_words.items():
         if len(pending_layout.get(word,set()))!=int(r["layout_variants"]):
             errors.append(f"{word}: pending layout does not retain every original variant")
-        if word in selected or (r["scope"]=="corpus" and word not in pending and word not in excluded):
-            errors.append(f"{word}: reserved word still scheduled or in none of the word lists")
+        if word in selected or word not in not_tested:
+            errors.append(f"{word}: reserved word still scheduled, or not in not-tested.tsv")
     Path("memory-index-tiers.tsv").write_text("\n".join(index_tiers)+"\n")
     Path("memory-native-feature-gaps.tsv").write_text("category\tkey\ttarget word\tprerequisite word\tprerequisite PC\tnative HWCAP2\treference source\n"+
         "".join("\t".join(row)+"\n" for row in native_feature_gaps))
@@ -645,7 +645,7 @@ def main():
                  "listed encoding. Right, but not value passes and not part of the counts of undefined encodings below.")
     lines.append(f"Pending words whose guest outcome was recorded without judging it: {len(pending_observations)-1} observations. See memory-pending-observations.tsv.")
     lines.append(f"Memory auxiliary scenarios deferred, not passed: {len(auxiliary_pending)-1}. See memory-scenarios-pending.tsv.")
-    lines.append(f"Memory words with a reserved place that do not run (pending or not tested), not counted as coverage: {len(pending_words)} "
+    lines.append(f"Memory words with a reserved place that do not run, all in not-tested.tsv and not counted as coverage: {len(pending_words)} "
                  f"({sum(r['scope']=='corpus' for r in pending_words.values())} corpus, "
                  f"{sum(r['scope']=='synthetic' for r in pending_words.values())} synthetic; "
                  f"{sum(int(r['layout_variants']) for r in pending_words.values())} retained layout-only variants). "

@@ -1,20 +1,2 @@
 # SPDX-License-Identifier: Apache-2.0
-# Generated words (not in the corpus, apart from the two named fcvtn and fmlalltt) without a complete result: exact word,
-# name, reason. "pending-a7" words have no scheduled signal-frame check (see a7-pending.tsv; mem-order compares only their
-# ordinary register values), and "property-only" compares no exact value.
-9ac23020 pacga property-only:private-process-key-no-cross-machine-value-oracle
-9ac20020 subp pending-a7: X0/NZCV match in interpret-only and lite, integrity unresolved, two-gear timeout
-bac20020 subps pending-a7: X0/NZCV match in interpret-only and lite, integrity unresolved, two-gear timeout
-9ac21420 gmi pending-a7: X0/NZCV match in all three modes, integrity unresolved
-# FP8 forms that only QEMU runs. The guest returned another value in run 52261284106. The decoder refuses them since;
-# not measured again yet.
-0e4ef700 synthetic-vector vector-single-reference-value-mismatch-native-unsupported
-0e4ef709 fcvtn vector-single-reference-value-mismatch-native-unsupported
-0e4ef70e synthetic-vector vector-single-reference-value-mismatch-native-unsupported
-0e4ef718 synthetic-vector vector-single-reference-value-mismatch-native-unsupported
-0e4ef71f synthetic-vector vector-single-reference-value-mismatch-native-unsupported
-4e54c5c0 synthetic-vector vector-single-reference-value-mismatch-native-unsupported
-4e54c5ce synthetic-vector vector-single-reference-value-mismatch-native-unsupported
-4e54c5d4 synthetic-vector vector-single-reference-value-mismatch-native-unsupported
-4e54c5d6 fmlalltt vector-single-reference-value-mismatch-native-unsupported
-4e54c5df synthetic-vector vector-single-reference-value-mismatch-native-unsupported
+# Generated words without a complete result: word, name, reason. There are none now.

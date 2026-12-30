@@ -135,8 +135,7 @@ summary apply them, and `negative-inventory.py` shows that a dropped or doubled
 word is refused.
 
 - `not-yet-tested.txt` is a monotonically shrinking inventory of corpus encodings
-  left to measure. Decoder reports allow separating supported-pending from
-  decoder-undefined-but-not-execution-tested.
+  left to measure. It is empty now: every corpus word is in one of the other places.
 - `not-tested.tsv` has the encodings this suite will not test, each with its reason:
   a field that should be one or zero is not, or registers overlap, so the architecture
   leaves the result open; the extension is not declared to the guest; EL0 may not use the
@@ -147,7 +146,7 @@ word is refused.
 An encoding counts as tested when every mode either returned compared values or
 raised a confirmed undefined exception; missing support is listed, never a pass. deferred-encodings.txt
 lists the generated words outside the corpus that still lack a complete result, with the
-reason for each: PACGA (property only), MTE signal frames and FP8 forms.
+reason for each. It is empty now as well.
 
 ## Crypto and EL0 state
 
@@ -282,11 +281,14 @@ undefined receipts. A decoder report is never a substitute for a guest frame.
 
 The MTE probes are register-only; they do not dereference a tagged pointer or
 change any tag protection. Only IRG (with all tags excluded, a deterministic
-input) is run. SUBP, SUBPS and GMI are **not run**:
-`a7-pending.tsv` records what was seen and what is missing for each. This paragraph describes the A7 signal-frame fixtures; the reviewed A3 mem-order register-value fixtures are independent and cannot fill the pending signal-frame cases. In the combined inventory IRG retains the ordinary "9ac21020" key and the existing, separately measured frame uses "9ac21020-mte-frame" (same raw word). The frame ends at the following BRK, at PC + 4 with code 1. The word contributes to decoder/corpus coverage only once. PACGA checks the architecturally zero
+input) has a signal frame. SUBP, SUBPS and GMI run in `mem-order`, which compares
+all registers, SP, the flags, FPSR and FPCR with Arm and QEMU and requires the
+optimized code of SUBP and SUBPS in two-gear mode. Their inputs give a negative, a zero
+and a positive difference, different tags, and an address with bit 55 set. In the combined inventory IRG retains the ordinary "9ac21020" key and the existing, separately measured frame uses "9ac21020-mte-frame" (same raw word). The frame ends at the following BRK, at PC + 4 with code 1. The word contributes to decoder/corpus coverage only once. PACGA checks the architecturally zero
 lower half and deterministic output within one process without exporting its
-code or key. This is explicitly property-only; a full independent numerical
-PACGA expected value remains an open item rather than a false value pass.
+code or key. No other value can be checked: the result depends on a key that Linux
+draws for each process and EL0 cannot read, and the architecture leaves the
+algorithm to the implementation.
 
 Eight register-only FEAT_SME_TMOP cases use the separate SME_STMOP
 advertisement and their encoded arithmetic type. Pinned QEMU 11.1.4
@@ -338,9 +340,10 @@ SIGILL。含消费链在内，每种模式均复测了 239 个用例、130,161 �
 
 ### Interpreting pending and known results
 
-The per-word reasons in `a7-pending.tsv` are unresolved work, not passes.
-The original corpus entries also stay in `not-yet-tested.txt`, except SVC; synthetic
-deferred words stay in `deferred-encodings.txt`. A timeout, missing tier
+A reason in `a7-pending.tsv` is unresolved work, not a pass. The list is empty.
+SMSTART and SMSTOP were its last corpus words: only QEMU runs them, the guest does not
+declare SME, and `sys-traps` requires SIGILL at the word with an unchanged state for all
+four starting values of SM and ZA. A timeout, missing tier
 receipt or lack of a common reference is not a confirmed implementation bug.
 A known discrepancy is keyed by a full observed frame and exact mode. A
 changed result or unexpected recovery still fails for review. In particular,
@@ -392,23 +395,23 @@ complete group values and satisfy all state checks to establish a diagnostic
 single reference; this is never a target SIGILL or a dual-reference comparison.
 These single-reference words are deferred from this batch. Only the implementation's valid algorithm selector (PSTATE.C) is
 normalized for cross-CPU comparisons; its original A/B choice is recorded.
-The two SETG corpus words stay pending until allocation tags are compared on
-a tagged mapping, and the R31 copy is reported as an operand constraint.
+The two SETG corpus words need allocation tags, which the guest does not have, so
+they are in `not-tested.tsv`. The R31 copy is reported as an operand constraint.
 Negative controls for ordinary transfers flip one memory byte, each guard and
 the writeback base independently; SIMD structure loads additionally corrupt
 the high lane. An expected failure must name the exact field and input.
 
 Instructions whose register overlap makes writeback architecturally
-CONSTRAINED UNPREDICTABLE stay listed at their exact encodings. Unscheduled
-address forms likewise remain in the monotonic inventory, not counted as passes.
-In particular, remaining LDTP operand-overlap encodings (ldtp, seven
+CONSTRAINED UNPREDICTABLE are in `not-tested.tsv` at their exact encodings. Unscheduled
+address forms are listed there likewise, not counted as passes.
+In particular, the LDTP operand-overlap encodings (ldtp, seven
 encodings), stgp (five), and stxp (four) have duplicate destinations,
 writeback/base overlap or store-status overlap. Other non-overlapping
 encodings of these mnemonics are scheduled. Five additional SIMD LDTP/LDTNP
 words have duplicate vector destinations, and RCW/THE and RCWS forms need
 the architectural checked-memory-domain result (Arm DDI0487 C3.2.17);
 neither ordinary CAS/SWP nor a guessed ordinary-memory check establishes
-the required behavior. These exact words remain in the outstanding table.
+the required behavior. These exact words are in `not-tested.tsv`.
 
 The `mem-pair`, `mem-lse`, and `mem-order` shards also run
 `memory-aux.py` in separate Linux processes. Active complete results are in
@@ -490,6 +493,10 @@ FEAT_MOPS from older instructions: `LDAPUR B8,[X3,#-48]` ran as `LDR S8` (litera
 301 rows with both references, the 17 words of `memory-a9-known-returns.tsv` and 36 pending
 STTXR/STLTXR words now belong to the ordinary check that Arm, QEMU and the guest all raise SIGILL.
 
+The 10 FCVTN and FMLALLTT words of FEAT_FP8, with four chains, and SMSTART and SMSTOP of
+FEAT_SME are in `known-sigill.txt` for the same reason: only QEMU runs them, and the guest has to
+raise SIGILL at the word in all three modes. The decoder used to run the FP8 words as FCADD or FCMLA.
+
 45 ADDG and SUBG words were in this list until the Arm runners were found to disagree
 about them. Bits [15:14] of both instructions should be zero, and in these words they are
 not. The architecture leaves the result open then: CPU part 0xd49 raises SIGILL, 0xd84
@@ -507,9 +514,12 @@ suspected errors); nine MOPS words with a QEMU value but guest SIGSEGV
 (suspected errors), and 228 with insufficient execution-tier evidence.
 See [the A9 retest](A9-memory.md) for what is scheduled on the current baseline.
 These historical results are **not** known-value passes. The corpus words return to
-not-yet-tested.txt and synthetic words to deferred-encodings.txt. Today the 124 words with
-only a native value and 45 ADDG and SUBG words are in not-tested.tsv, and memory-pending.tsv also keeps the reserved ELF
-place of words that are not tested. Once
+not-yet-tested.txt and synthetic words to deferred-encodings.txt.
+
+Today memory-pending.tsv is history and layout, not a list of open work. It has 169 words: the 124 with
+only a native value and 45 ADDG and SUBG words. All of them are in not-tested.tsv with their reason,
+and the quick check and the summary fail on a word that is not. The rows only keep the place
+of these words in the ELF. memory-aux-pending.tsv is empty. Once
 memory-pending.tsv and memory-aux-pending.tsv exist in the actual Git
 baseline, the synthetic raw-word identifiers and auxiliary category/case
 identifiers may only shrink; changing a recorded reason is allowed, adding
@@ -702,4 +712,4 @@ Authentication coverage is limited to positive, legitimately paired local
 calls and the existing result/protocol rejection checks. Actual invalid
 signature behavior is not measured by this follow-up (`s2-altered-signature` in
 `tests/programs` covers one), and the two RETAASPPC
-setup-unsupported rows remain pending.
+setup-unsupported rows are in `not-tested.tsv`.
