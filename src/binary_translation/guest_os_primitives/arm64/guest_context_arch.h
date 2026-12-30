@@ -85,6 +85,9 @@ class GuestContext {
   void SetSignalMask(const HostSigset& mask) { ConvertToSmallSigset(mask, &ctx_.uc_sigmask); }
   void GetSignalMask(HostSigset* mask) const { ConvertToBigSigset(ctx_.uc_sigmask, mask); }
 
+  void SetSigAltStack(const stack_t& stack) { ctx_.uc_stack = stack; }
+  const stack_t& GetSigAltStack() const { return ctx_.uc_stack; }
+
   // The guest gets a copy of ptr() to size(), and Load is all there is later. So put what else
   // Restore needs into it: behind the empty record at which readers of __reserved stop. This does not
   // make the frame larger, unlike a place outside of the ucontext. And it is some 2.7 KB below the

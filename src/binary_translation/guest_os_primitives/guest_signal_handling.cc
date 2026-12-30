@@ -455,6 +455,15 @@ void ConvertHostSiginfoToGuest(siginfo_t* signal_info, const ThreadState* state)
   }
 }
 
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// SS_AUTODISARM, which glibc does not define.
+constexpr int kSsAutodisarm = static_cast<int>(1u << 31);
+#else
+constexpr int kSsAutodisarm = 0;  // Not supported.
+#endif
+// endregion
+
 GuestSignalActionsTable* g_default_signal_actions;
 
 const GuestAddr kFatalGuestHandlerStub = ToGuestAddr(&kFatalGuestHandlerStub);
@@ -604,16 +613,18 @@ bool GuestThread::SigAltStack(const stack_t* ss, stack_t* old_ss, int* error) {
     } else {
       previous.ss_flags = SS_DISABLE;
     }
+    previous.ss_flags |= sig_alt_stack_flags_ & kSsAutodisarm;
   }
   if (ss) {
     if (sig_alt_stack_ && IsOnSigAltStack()) {
       *error = EPERM;
       return false;
     }
-    if (ss->ss_flags == SS_DISABLE) {
+    const int mode = ss->ss_flags & ~kSsAutodisarm;
+    if (mode == SS_DISABLE) {
       sig_alt_stack_ = nullptr;
       sig_alt_stack_size_ = 0;
-    } else if (ss->ss_flags != 0) {
+    } else if (mode != 0 && mode != SS_ONSTACK) {
       *error = EINVAL;
       return false;
     } else if (ss->ss_size < GetGuest_MINSIGSTKSZ()) {
@@ -623,10 +634,37 @@ bool GuestThread::SigAltStack(const stack_t* ss, stack_t* old_ss, int* error) {
       sig_alt_stack_ = ss->ss_sp;
       sig_alt_stack_size_ = ss->ss_size;
     }
+    sig_alt_stack_flags_ = ss->ss_flags;
   }
   if (old_ss) *old_ss = previous;
   return true;
 }
+
+// region digitalis
+stack_t GuestThread::GetSigAltStack() const {
+  stack_t stack{};
+  stack.ss_sp = sig_alt_stack_;
+  stack.ss_size = sig_alt_stack_size_;
+  stack.ss_flags = sig_alt_stack_flags_;
+  return stack;
+}
+
+void GuestThread::DisarmSigAltStack() {
+  if (sig_alt_stack_flags_ & kSsAutodisarm) {
+    sig_alt_stack_ = nullptr;
+    sig_alt_stack_size_ = 0;
+    sig_alt_stack_flags_ = SS_DISABLE;
+  }
+}
+
+void GuestThread::RestoreSigAltStack(const stack_t& stack) {
+  if (stack.ss_sp != sig_alt_stack_ || stack.ss_size != sig_alt_stack_size_ ||
+      stack.ss_flags != sig_alt_stack_flags_) {
+    int error;  // The kernel ignores it as well.
+    SigAltStack(&stack, nullptr, &error);
+  }
+}
+// endregion
 
 void GuestThread::SwitchToSigAltStack() {
   if (sig_alt_stack_ && !IsOnSigAltStack()) {
@@ -638,6 +676,12 @@ void GuestThread::SwitchToSigAltStack() {
 
 bool GuestThread::IsOnSigAltStack() const {
   CHECK_NE(sig_alt_stack_, nullptr);
+  // region digitalis
+  if (sig_alt_stack_flags_ & kSsAutodisarm) {
+    // See on_sig_stack in the kernel: the handler that runs there has disarmed it.
+    return false;
+  }
+  // endregion
   const char* ss_start = static_cast<const char*>(sig_alt_stack_);
   const char* ss_curr = ToHostAddr<const char>(GetStackRegister(GetCPUState(*state_)));
   return ss_curr >= ss_start && ss_curr < ss_start + sig_alt_stack_size_;

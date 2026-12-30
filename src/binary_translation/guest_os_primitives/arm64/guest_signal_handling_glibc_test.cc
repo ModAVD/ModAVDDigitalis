@@ -657,19 +657,22 @@ static_assert(offsetof(SignalRun, mask) == 32);
 static_assert(offsetof(SignalRun, tid) == 48);
 static_assert(offsetof(SignalRun, seen) == 64);
 
-// Guest code gets SIGUSR1 in one of the two ways and goes on once its handler is done.
+// Guest code gets SIGUSR1 in one of the two ways and goes on once its handler is done. The thread
+// has alt_stack as its alternate stack, which is replaced by what the thread has in the end.
 SignalRun DeliverSignal(Arrival arrival,
                         unsigned long flags,
                         std::span<const uint32_t> handler,
-                        std::span<const uint32_t> restorer = {}) {
+                        std::span<const uint32_t> restorer = {},
+                        stack_t* alt_stack = nullptr) {
   struct Args {
     Arrival arrival;
     unsigned long flags;
     std::span<const uint32_t> handler;
     std::span<const uint32_t> restorer;
+    stack_t* alt_stack;
     SignalRun run;
   };
-  Args args{arrival, flags, handler, restorer, {}};
+  Args args{arrival, flags, handler, restorer, alt_stack, {}};
   auto body = [](void* arg) -> void* {
     InitBerberis();
     auto* args = static_cast<Args*>(arg);
@@ -720,6 +723,9 @@ SignalRun DeliverSignal(Arrival arrival,
     }
     int err = 0;
     EXPECT_TRUE(SetGuestSignalHandler(SIGUSR1, &action, nullptr, &err));
+    if (args->alt_stack != nullptr) {
+      EXPECT_TRUE(GetCurrentGuestThread()->SigAltStack(args->alt_stack, nullptr, &err));
+    }
     const bool is_in_syscall = args->arrival == Arrival::kInSyscall;
     if (is_in_syscall) {
       sigset_t mask;
@@ -731,6 +737,9 @@ SignalRun DeliverSignal(Arrival arrival,
     GuestCall call;
     call.AddArgGuestAddr(ToGuestAddr(&run));
     call.RunVoid(ToGuestAddr(is_in_syscall ? &unblocks_signal[0] : &sends_signal[0]));
+    if (args->alt_stack != nullptr) {
+      EXPECT_TRUE(GetCurrentGuestThread()->SigAltStack(nullptr, args->alt_stack, &err));
+    }
     return nullptr;
   };
   pthread_t worker;
@@ -863,6 +872,47 @@ TEST(GuestSignalHandlingGlibcTest, GuestCanHandleSigsegvOfDamagedFrame) {
   EXPECT_NE(run.seen[1], 0u);
   EXPECT_EQ(run.seen[1], run.seen[2]);
   EXPECT_EQ(run.x27, 10u);
+}
+
+// The stack is switched off while the handler runs on it, and the signal frame brings it back.
+TEST(GuestSignalHandlingGlibcTest, AutodisarmedAltStackComesBack) {
+  constexpr int kSsAutodisarm = static_cast<int>(1u << 31);  // Not in glibc.
+  alignas(16) static const uint32_t handler[] = {
+      0x910003e9,  // mov x9, sp
+      0xf90022a9,  // str x9, [x21, #64]
+      0xd2800000,  // mov x0, #0
+      0x910142a1,  // add x1, x21, #80
+      0xd2801088,  // mov x8, #132 (sigaltstack)
+      0xd4000001,  // svc #0
+      0xd65f03c0,  // ret
+  };
+  alignas(16) static uint8_t memory[16 * 1024];
+  for (Arrival arrival : {Arrival::kAtDispatcher, Arrival::kInSyscall}) {
+    SCOPED_TRACE(arrival == Arrival::kInSyscall ? "in syscall" : "at dispatcher");
+    for (int flags : {0, kSsAutodisarm}) {
+      stack_t stack{};
+      stack.ss_sp = memory;
+      stack.ss_size = sizeof(memory);
+      stack.ss_flags = flags;
+      const SignalRun run = DeliverSignal(arrival, SA_ONSTACK, handler, {}, &stack);
+      EXPECT_EQ(run.x27, 10u);
+      EXPECT_GE(run.seen[0], ToGuestAddr(&memory[0]));
+      EXPECT_LT(run.seen[0], ToGuestAddr(&memory[0]) + sizeof(memory));
+      stack_t in_handler;
+      static_assert(sizeof(in_handler) == 3 * sizeof(run.seen[0]));
+      memcpy(&in_handler, &run.seen[2], sizeof(in_handler));
+      if (flags == 0) {
+        EXPECT_EQ(in_handler.ss_sp, static_cast<void*>(memory));
+        EXPECT_EQ(in_handler.ss_flags, SS_ONSTACK);
+      } else {
+        EXPECT_EQ(in_handler.ss_sp, nullptr);
+        EXPECT_EQ(in_handler.ss_flags, SS_DISABLE);
+      }
+      EXPECT_EQ(stack.ss_sp, static_cast<void*>(memory));
+      EXPECT_EQ(stack.ss_size, sizeof(memory));
+      EXPECT_EQ(stack.ss_flags, flags);
+    }
+  }
 }
 
 }  // namespace

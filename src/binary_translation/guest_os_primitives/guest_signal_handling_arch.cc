@@ -117,15 +117,18 @@ GuestAddr PushSignalFrame(CPUState* cpu,
   return ucontext_addr;
 }
 
-// Like restore_sigframe in the kernel, for all but the signal mask. If the handler has damaged the
-// frame, the thread gets SIGSEGV as soon as it goes on: its FP registers are lost.
+// Like restore_sigframe and restore_altstack in the kernel, for all but the signal mask. If the
+// handler has damaged the frame, the FP registers are lost, and the thread gets SIGSEGV as soon as
+// it goes on.
 void RestoreFromFrame(ThreadState* state, const GuestContext& ctx) {
   ctx.Restore(&GetCPUState(*state));
   if (!ctx.IsValid()) {
     TRACE("berberis: a signal handler has damaged its ucontext");
     state->instruction_signal = SIGSEGV;
     SetPendingSignalsStatusAtomic(*state, kPendingSignalsPresent);
+    return;
   }
+  GetGuestThread(*state)->RestoreSigAltStack(ctx.GetSigAltStack());
 }
 
 }  // namespace
@@ -152,11 +155,13 @@ bool EnterGuestSignalHandler(GuestThread* thread,
   GuestContext ctx;
   ctx.Save(&cpu);
   ctx.SetSignalMask(old_mask);
+  ctx.SetSigAltStack(thread->GetSigAltStack());
   ctx.SaveHostPart();
   const uint64_t interrupted_sp = GetStackRegister(cpu);
   if (sa->sa_flags & SA_ONSTACK) {
     thread->SwitchToSigAltStack();
   }
+  thread->DisarmSigAltStack();
 
   TRACE(
       "berberis: entering handler=%p of signal %d guest_pc=0x%lx "
@@ -220,6 +225,7 @@ void ProcessGuestSignal(GuestThread* thread,
   // only; consumed by the forensics TRACE below).
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   ctx.SetSignalMask(interrupted_mask ? *interrupted_mask : *signal_blocker.old_mask());
+  ctx.SetSigAltStack(thread->GetSigAltStack());
   uint64_t pre_altstack_sp = GetStackRegister(GetCPUState(*state));
 #endif
   // endregion
@@ -232,6 +238,7 @@ void ProcessGuestSignal(GuestThread* thread,
   // region digitalis - signal-delivery forensics for FB-breakpad and similar
   // (arm64-guest only).
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  thread->DisarmSigAltStack();
   TRACE(
       "berberis: delivering signal %d to handler=%p guest_pc=0x%lx "
       "fault_addr=%p si_code=%d pre_sp=0x%lx post_sp=0x%lx sa_flags=0x%lx",

@@ -140,6 +140,15 @@ class GuestThread {
   bool SigAltStack(const stack_t* ss, stack_t* old_ss, int* error);
   void SwitchToSigAltStack();
   bool IsOnSigAltStack() const;
+  // region digitalis
+  // For the signal frame: what SigAltStack has got last, with its flags.
+  [[nodiscard]] stack_t GetSigAltStack() const;
+  // A handler starts without the alternate stack if that has SS_AUTODISARM. So the handler may
+  // switch to other code, and that can use the same stack for its signals.
+  void DisarmSigAltStack();
+  // From the signal frame, with the SP the handler returns to.
+  void RestoreSigAltStack(const stack_t& stack);
+  // endregion
 
   void DisallowStackUnmap() { mmap_size_ = 0; }
   [[nodiscard]] GuestAddr GetStackTop() const { return stack_top_; }
@@ -210,6 +219,7 @@ class GuestThread {
   // At the end: the proxy libraries read the members above.
   void* last_jni_env_ = nullptr;
   bool is_sigreturn_requested_ = false;
+  int sig_alt_stack_flags_ = 0;
   // endregion
 };
 
