@@ -102,6 +102,14 @@ class GuestContext {
     memcpy(&ctx_.uc_mcontext.__reserved[kHostPartOffset], &part, sizeof(part));
   }
 
+  // Whether the ucontext in a signal frame has what SaveHostPart adds.
+  static bool HasHostPart(const void* ucontext) {
+    const auto* ctx = static_cast<const Guest_ucontext*>(ucontext);
+    uint64_t magic;  // The first field of HostPart.
+    memcpy(&magic, &ctx->uc_mcontext.__reserved[kHostPartOffset], sizeof(magic));
+    return magic == kHostPartMagic;
+  }
+
   // Takes a ucontext back from the guest, for Restore. A handler may have replaced it by one of its
   // own. If that has no host part, everything the guest does not see stays as it is in cpu now.
   void Load(const void* ucontext, const CPUState* cpu) {

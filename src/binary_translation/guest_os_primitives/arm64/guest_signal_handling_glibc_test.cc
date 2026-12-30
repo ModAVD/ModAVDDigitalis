@@ -830,6 +830,47 @@ TEST(GuestSignalHandlingGlibcTest, HandlerReturnsToRestorer) {
   }
 }
 
+// The handler of a signal that arrived in a system call jumps away, as siglongjmp of a static libc
+// does. The host still waits for it when the next handler starts at the same place of the alternate
+// stack, and must not take the end of that one for the end of the first.
+TEST(GuestSignalHandlingGlibcTest, SigreturnAfterHandlerInSyscallWasLeftByJump) {
+  alignas(16) static const uint32_t handler[] = {
+      0xf94002a9,  // ldr x9, [x21]
+      0x9100052a,  // add x10, x9, #1
+      0xf90002aa,  // str x10, [x21] (handled)
+      0x910003ea,  // mov x10, sp
+      0xb5000169,  // cbnz x9, 1f
+      0xf90022aa,  // str x10, [x21, #64]
+      0xf94003bd,  // ldr x29, [x29] (of the interrupted code, the same as its sp)
+      0x910003bf,  // mov sp, x29
+      0xa94286a0,  // ldp x0, x1, [x21, #40]
+      0xd2800142,  // mov x2, #10 (SIGUSR1)
+      0xd2801068,  // mov x8, #131 (tgkill)
+      0xd4000001,  // svc #0
+      0xf9002abb,  // str x27, [x21, #80]
+      0xa8c17bfd,  // ldp x29, x30, [sp], #16
+      0xd65f03c0,  // ret (from the interrupted code)
+      0xf90026aa,  // 1: str x10, [x21, #72]
+      0xd280001b,  // mov x27, #0
+      0xd2801168,  // mov x8, #139 (rt_sigreturn)
+      0xd4000001,  // svc #0
+      0xf9000aa9,  // str x9, [x21, #16] (came_back)
+      0xd65f03c0,  // ret
+  };
+  alignas(16) static uint8_t memory[16 * 1024];
+  stack_t stack{};
+  stack.ss_sp = memory;
+  stack.ss_size = sizeof(memory);
+  const SignalRun run =
+      DeliverSignal(Arrival::kInSyscall, SA_ONSTACK | SA_NODEFER, handler, {}, &stack);
+  EXPECT_EQ(run.handled, 2u);
+  EXPECT_NE(run.seen[0], 0u);
+  EXPECT_EQ(run.seen[0], run.seen[1]) << "the case under test";
+  EXPECT_EQ(run.came_back, 0u);
+  EXPECT_EQ(run.seen[2], 10u) << "did not go on behind the second system call";
+  EXPECT_EQ(run.x27, 0u) << "went on behind the first system call";
+}
+
 // The kernel refuses a frame that it does not understand, and the thread gets SIGSEGV.
 alignas(16) const uint32_t kDamagesFrame[] = {
     0x52800029,  // mov w9, #1

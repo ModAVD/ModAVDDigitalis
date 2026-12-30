@@ -193,7 +193,11 @@ void LeaveGuestSignalHandler(ThreadState* state) {
 void RunGuestSigreturn(GuestThread* thread) {
   CPUState& cpu = GetCPUState(*thread->state());
   const GuestCallExecution* guest_call = thread->guest_call_execution();
-  if (guest_call != nullptr && guest_call->sp == GetStackRegister(cpu)) {
+  // The SP alone does not tell. If the guest has left a handler of ProcessGuestSignal by a jump,
+  // its guest call is still the last one, and the next handler on the same alternate stack has the
+  // same SP. Only the frames of EnterGuestSignalHandler have a host part.
+  if (guest_call != nullptr && guest_call->sp == GetStackRegister(cpu) &&
+      !GuestContext::HasHostPart(ToHostAddr<void>(guest_call->sp + kUcontextOffset))) {
     // ProcessGuestSignal started this handler and waits for it. It takes the state from the frame.
     SetInsnAddr(cpu, ScopedVirtualGuestCallFrame::GetReturnAddress());
     return;
