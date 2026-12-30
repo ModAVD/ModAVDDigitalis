@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Corpus words outside this suite's plan that another suite of the same run executes and compares:
+# word, TAB, name, TAB, item of tests/programs that covers it, TAB, CI run that showed it, TAB, how.
+# test-harness.py requires the item to be covered there and not pending.
+d4000001	svc	syscall/lseek/SEEK_SET-64-bit	52518990922	Every system call of the program tests goes through one "svc #0" (svc_site in start.S). Three modes match native Arm, and two-gear needs heavy evidence for this very site. The two-call chain of this suite still lacks a two-gear result, see a7-pending.tsv.

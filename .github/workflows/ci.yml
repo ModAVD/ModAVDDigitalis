@@ -340,10 +340,18 @@ jobs:
               git show "$BASE:tests/insn/memory-aux-pending.tsv" > "$RUNNER_TEMP/base-memory-aux-pending.tsv"
               flags+=(--base-aux-pending "$RUNNER_TEMP/base-memory-aux-pending.tsv")
             fi
+            mkdir "$RUNNER_TEMP/base-lists"
+            for list in not-tested.tsv covered-elsewhere.tsv deferred-encodings.txt; do
+              if git cat-file -e "$BASE:tests/insn/$list" 2>/dev/null; then
+                git show "$BASE:tests/insn/$list" > "$RUNNER_TEMP/base-lists/$list"
+              fi
+            done
+            flags+=(--base-lists "$RUNNER_TEMP/base-lists")
           else
             cp tests/insn/not-yet-tested.txt "$RUNNER_TEMP/base.txt"
             if [[ -f tests/insn/memory-pending.tsv ]]; then flags+=(--base-memory-pending tests/insn/memory-pending.tsv); fi
             if [[ -f tests/insn/memory-aux-pending.tsv ]]; then flags+=(--base-aux-pending tests/insn/memory-aux-pending.tsv); fi
+            flags+=(--base-lists tests/insn)
           fi
           python3 -I -B tests/insn/oracle.py --category "$CATEGORY" --output reference --seed "$seed" --base-list "$RUNNER_TEMP/base.txt" \
             --inventory arm64-host-runner/inventory --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt "${flags[@]}"
@@ -608,11 +616,15 @@ jobs:
             memory-supplementary-values.tsv
             memory-scenarios-pending.tsv
             tests/insn/memory-pending.tsv
+            tests/insn/memory-known-outcomes.tsv
+            memory-pending-observations.tsv
             tests/insn/memory-aux-pending.tsv
             memory-operand-constraints.tsv
             memory-native-feature-gaps.tsv
             memory-index-tiers.tsv
             tests/insn/not-yet-tested.txt
+            tests/insn/not-tested.tsv
+            tests/insn/covered-elsewhere.tsv
             results/
           if-no-files-found: error
 
@@ -660,6 +672,14 @@ jobs:
           mkdir -p sources "$RUNNER_TEMP/android-upstream"
           tar xzf artifacts/android-upstream-sources.tar.gz -C sources
           bash tests/android/upstream/build.sh sources "$RUNNER_TEMP/android-upstream" "$SUITE"
+      # Uses the NDK that the step above installed. The fixture is already built, so a difference here
+      # does not keep the device tests from running.
+      - name: Compare the forwarding signatures with the NDK headers
+        if: matrix.suite == 'resolve'
+        run: |
+          llvm="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64"
+          python3 -I -B tests/android/upstream/signatures.py --sysroot "$llvm/sysroot" \
+            --clang "$llvm/bin/aarch64-linux-android35-clang++" --out "$RUNNER_TEMP/android-upstream"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -954,6 +974,12 @@ jobs:
         with:
           pattern: android-c9-results-*
           path: ${{ runner.temp }}/android-receipts
+      # Two items stand on unit tests of the component job (tests/android/derived.tsv).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        continue-on-error: true
+        with:
+          name: host-test-reports-component
+          path: ${{ runner.temp }}/android-receipts/host-test-reports
       - name: Compare all shard values and retain failed or missing entries
         if: always()
         shell: bash
@@ -986,11 +1012,14 @@ jobs:
           test "$(grep -c '^Value mismatch: ' "$out/negative-all.txt")" = "$(grep -cv '^#\|^$' tests/android/checked.txt)"
           # Also drive the complete executable to its genuine failure exit for
           # a representative from every newly measured category.
-          for category in boot program app bridge jni forward resolve upstream-case mock mock:direct mock:direct-return32 mock:builder custom-activity proc remaining-callback aggregate-return; do
+          for category in boot program app bridge jni forward resolve upstream-case mock mock:direct mock:direct-return32 mock:builder custom-activity proc remaining-callback aggregate-return from-other-cases from-host-test whole-suite; do
             prefix="$category:"
             if [[ "$category" == custom-activity ]]; then prefix="forward:libandroid:ANativeActivity_"; fi
             if [[ "$category" == remaining-callback ]]; then prefix="forward:libaaudio:AAudioStreamBuilder_setDataCallback"; fi
             if [[ "$category" == aggregate-return ]]; then prefix="forward:libc:native_bridge_mallinfo"; fi
+            if [[ "$category" == from-other-cases ]]; then prefix="forward:libc:pthread_create"; fi
+            if [[ "$category" == from-host-test ]]; then prefix="forward:libbinder_ndk:_Z25AIBinder_toPlatformBinder"; fi
+            if [[ "$category" == whole-suite ]]; then prefix="program:ndk-program-tests-dynamic"; fi
             entry=$(awk -v prefix="$prefix" 'index($0,prefix)==1 {print; exit}' tests/android/checked.txt)
             log="$out/negative-cli-${category//:/-}.txt"
             set +e
@@ -1094,6 +1123,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p reference/work
+          python3 -I -B tests/insn/machines.py reference/machine.json
           bash tests/programs/build-probe.sh reference/probe
           readelf -lW reference/probe
           python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
@@ -1111,7 +1141,7 @@ jobs:
             --work reference/work --out reference/argv0 --mode native || argv0_status=$?
           echo "$argv0_status" > reference/argv0-check-exit.txt
           (cd reference && sha256sum probe native/* native-report.json native-check-exit.txt \
-            argv0/* argv0-check-exit.txt > SHA256SUMS)
+            argv0/* argv0-check-exit.txt machine.json > SHA256SUMS)
           tar -czf programs-reference.tar.gz reference
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

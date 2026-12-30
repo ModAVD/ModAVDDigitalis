@@ -10,17 +10,20 @@ import time
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
 import memory
+import word_lists
 ALL_CASES={"mem-pair":("fault-ld","fault-st","fault-cross",
                        "fault-ldar","fault-stlr","fault-ldapur","fault-stlur"),
            "mem-lse":("threads-add","threads-swap","exclusive","threads-add-values","threads-swap-values"),
            "mem-order":("mte","ordering","ordering-values")}
-# Cases that no guest mode could complete (tagged memory, run 52261336787), not
-# passing or skipped assertions inside an active case. Keep their source and
-# exact predicates for a later independent run; only the others are active.
+# Cases that no guest mode could complete yet, and cases that are not tested on purpose
+# (tagged memory, see not-tested.tsv). Neither is a pass or a skipped assertion inside an
+# active case. Keep their source and exact predicates; only the others are active.
 PENDING_ROWS=memory.pending_aux()
-if not PENDING_ROWS.keys()<={(cat,case) for cat,cases in ALL_CASES.items() for case in cases}:
-    raise ValueError("pending auxiliary scenario no longer has its original fixture")
-CASES={cat:tuple(case for case in cases if (cat,case) not in PENDING_ROWS)
+NOT_TESTED={tuple(item.split("/")) for item in word_lists.scope(word_lists.not_tested(),"scenario")}
+if not PENDING_ROWS.keys()|NOT_TESTED<={(cat,case) for cat,cases in ALL_CASES.items() for case in cases}:
+    raise ValueError("auxiliary scenario that is not run no longer has its original fixture")
+if PENDING_ROWS.keys()&NOT_TESTED: raise ValueError("auxiliary scenario is both pending and not tested")
+CASES={cat:tuple(case for case in cases if (cat,case) not in PENDING_ROWS.keys()|NOT_TESTED)
        for cat,cases in ALL_CASES.items()}
 def validate(case,text):
     if case.startswith("fault-"):

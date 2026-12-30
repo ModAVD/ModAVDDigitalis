@@ -10,7 +10,9 @@ HASH = set("""sha1c sha1m sha1p sha1h sha1su0 sha1su1
     sha256h sha256h2 sha256su0 sha256su1 sha512h sha512h2 sha512su0 sha512su1
     eor3 bcax rax1 xar sm3ss1 sm3tt1a sm3tt1b sm3tt2a sm3tt2b sm3partw1 sm3partw2
     sm4e sm4ekey""".split())
-HINTS = {"nop", "yield", "bti", "sev", "sevl", "wfe"}
+# CHKFEAT and PACM are hints too: without their extension they do nothing. Linux lets EL0 run
+# WFI and skips it.
+HINTS = {"nop", "yield", "bti", "sev", "sevl", "wfe", "wfi", "chkfeat", "pacm"}
 # Match only the architectural HINT encodings, not PAuth branches or key registers.
 # The same process signs and authenticates a valid pointer. Signatures from
 # different processes are not portable known answers; no fabricated signatures.

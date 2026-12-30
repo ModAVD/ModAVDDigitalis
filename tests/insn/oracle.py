@@ -14,6 +14,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 from descriptors import CATEGORIES, inventory, entries as plan_entries, OWNERS, category_form, IRG_WORD, IRG_FRAME_KEY
 from integer import form_for
 import a9_memory
+import word_lists
 
 HERE=Path(__file__).resolve().parent
 MODES=("interpret-only","lite-translate-or-interpret","two-gear")
@@ -83,17 +84,29 @@ def compare_unlisted(base,current,formal):
     return removed
 
 
-def inventory_check(rows,base,base_memory_pending=None,base_aux_pending=None,base_unlisted=None):
+def inventory_check(rows,base,base_memory_pending=None,base_aux_pending=None,base_unlisted=None,base_lists=None):
     selected,original=inventory(rows)
     pending=read_corpus(HERE/"not-yet-tested.txt",allow_empty=True)
     missing={k:v for k,v in rows.items() if k not in original}
-    if missing!=pending:
-        raise ValueError(f"missing-not-listed={sorted(set(missing)-set(pending))[:20]} "
-                         f"tested-but-listed={sorted(set(pending)-set(missing))[:20]}")
+    listed=word_lists.not_tested()
+    excluded=word_lists.scope(listed,"corpus"); synthetic=word_lists.scope(listed,"synthetic")
+    covered={word:name for word,(name,_,_) in word_lists.elsewhere().items()}
+    word_lists.check_partition(missing,pending,excluded,covered)
+    if synthetic.keys()&(rows.keys()|selected.keys()|word_lists.deferred().keys()):
+        raise ValueError("a generated word listed as not tested is in the corpus, scheduled or deferred")
     if base is not None:
-        prev=read_corpus(base,allow_empty=True)
-        if set(pending.items())-set(prev.items()):
-            raise ValueError("pending list grew or changed")
+        def before(name,read):
+            path=base_lists/name if base_lists else None
+            return read(path) if path and path.is_file() else {}
+        old=before("not-tested.tsv",word_lists.not_tested)
+        word_lists.check_transition(pending,read_corpus(base,allow_empty=True),excluded,word_lists.scope(old,"corpus"),
+            covered,{word:row[0] for word,row in before("covered-elsewhere.tsv",word_lists.elsewhere).items()})
+        word_lists.check_synthetic_transition(synthetic,word_lists.scope(old,"synthetic"),
+                                              before("deferred-encodings.txt",word_lists.deferred))
+        scenarios=word_lists.scope(listed,"scenario").keys()-word_lists.scope(old,"scenario").keys()
+        open_scenarios={"/".join(key) for key in OWNERS["mem-order"].pending_aux(base_aux_pending)} if base_aux_pending else set()
+        if scenarios-open_scenarios:
+            raise ValueError(f"tested before, now not run here: {sorted(scenarios-open_scenarios)}")
     if base_memory_pending is not None or base_aux_pending is not None:
         mem=OWNERS.get("mem-offset")
         if mem is None:
@@ -340,7 +353,7 @@ def mops_prerequisites(entry,asm):
 
 def build(args):
     rows=read_corpus(args.corpus)
-    selected,original,pending=inventory_check(rows,args.base_list,args.base_memory_pending,args.base_aux_pending,args.base_unlisted)
+    selected,original,pending=inventory_check(rows,args.base_list,args.base_memory_pending,args.base_aux_pending,args.base_unlisted,args.base_lists)
     args.output.mkdir(parents=True,exist_ok=True)
     active_entries=plan_entries(selected,args.category)
     active_keys={k for k,_,_ in active_entries}
@@ -449,6 +462,7 @@ if __name__=="__main__":
     p.add_argument("--base-memory-pending",type=Path)
     p.add_argument("--base-aux-pending",type=Path)
     p.add_argument("--base-unlisted",type=Path)
+    p.add_argument("--base-lists",type=Path,help="Directory with the baseline's other word lists")
     p.add_argument("--seed",type=int,default=54017)
     p.add_argument("--weekly",action="store_true")
     p.add_argument("--category",choices=CATEGORIES,required=True)

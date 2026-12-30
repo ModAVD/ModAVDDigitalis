@@ -66,7 +66,7 @@ def expected_rows(manifest, suite):
 def measurements(suite, rows):
     # The already complete upstream Java suite retains its aggregate result.
     # Partial GTest suites use separate original case identifiers, never
-    # a blanket success. The two suite aggregate IDs stay explicitly pending.
+    # a blanket success. ../derived.py computes the two whole-suite items from them.
     if suite == "jni":
         return {ENTRIES[suite]: rows}
     return {case_key(suite, row["case"]): row for row in rows}
@@ -235,15 +235,43 @@ def run_resolve(root, out, adb, stable_platform):
     before = stable_platform()
     adb("shell", "mkdir", REMOTE)
     adb("push", root / "resolve-probe", REMOTE + "/resolve-probe")
-    adb("push", resolve.HERE / "resolve-selected.txt", REMOTE + "/symbols.txt")
     adb("shell", "chmod", "755", REMOTE + "/resolve-probe")
     if adb("shell", "sha256sum", REMOTE + "/resolve-probe").split()[0] != hashes["resolve-probe"]:
         raise ValueError("Guest resolver differs from built ARM64 fixture")
-    expected_hash = hashlib.sha256((resolve.HERE / "resolve-selected.txt").read_bytes()).hexdigest()
-    if adb("shell", "sha256sum", REMOTE + "/symbols.txt").split()[0] != expected_hash:
-        raise ValueError("Guest resolver symbol list differs from the checked source inventory")
-    raw = adb("shell", REMOTE + "/resolve-probe", REMOTE + "/symbols.txt",
-              timeout=180, log="resolve-values.txt")
+
+    def look_up(name, keys, must_finish):
+        """One process per library, see resolve.cc. The raw lines of all of them."""
+        requests, remote = out / f"resolve-{name}-requests.txt", f"{REMOTE}/{name}.txt"
+        requests.write_text(resolve.request_lines(keys))
+        adb("push", requests, remote)
+        if adb("shell", "sha256sum", remote).split()[0] != hashlib.sha256(requests.read_bytes()).hexdigest():
+            raise ValueError("Guest resolver symbol list differs from the checked source inventory")
+        text = ""
+        for lib in resolve.LIBS:
+            if not any(key.split(":")[1] == lib for key in keys):
+                continue
+            log = f"resolve-{name}-{lib}.txt"
+            try:
+                text += adb("shell", REMOTE + "/resolve-probe", remote, lib, timeout=180, log=log)
+            except (ValueError, sp.SubprocessError) as error:
+                if must_finish:
+                    raise
+                # What it printed before it stopped is still an answer.
+                print(f"Candidate lookup stopped in {lib}: {error}", flush=True)
+                if (out / log).is_file():
+                    text += (out / log).read_text(errors="replace") + "\n"
+        return text
+
+    raw = look_up("required", resolve.selected(), True)
+    (out / "resolve-values.txt").write_text(raw)
+    waiting = resolve.candidates()
+    if waiting:
+        others = look_up("candidate", waiting, False)
+        (out / "resolve-candidate-values.txt").write_text(others)
+        report = resolve.candidate_report(others, waiting)
+        (out / "resolve-candidates.tsv").write_text("".join(
+            f"{key}\t{state}\t{json.dumps(actual, sort_keys=True)}\n" for key, (state, actual) in report.items()))
+        print(resolve.candidate_summary(report), flush=True)
     if stable_platform() != before:
         raise ValueError("Platform restarted during actual symbol resolution")
     return resolve.parse(raw)

@@ -1,0 +1,21 @@
+# Checked items whose value comes out of another case of the same run: item, TAB, suite, TAB, cases, TAB, function the
+# case calls, TAB, what the case establishes. All listed cases must pass in the run at hand (derived.py), and their
+# source must still call the function. "-" means the call is made for every program, not by the case itself.
+# ndk: upstream-case:ndk:<case>, the pinned upstream program run on the device. Default translation mode only.
+# host: a unit test of the component job, from its test report.
+# First seen in run 52518990922 (android-fixed-upstream-ndk, host-test-reports-component).
+forward:libbinder_ndk:_Z25AIBinder_toPlatformBinderP8AIBinder	host	Arm64ProxyNoCrash.AIBinderToPlatformBinderReturnsNullSp	DoStub_AIBinder_toPlatformBinder	The stub writes a null sp to the result buffer and returns its address.
+forward:libc:__clone_for_fork	ndk	Ptrace.PeekPokeData	fork	Both sides of fork return, and the child has its own copy of the data.
+forward:libc:__pthread_cleanup_push	ndk	Thread.PushPop	pthread_cleanup_push	The guest handler runs with its argument on pop(1) and on pthread_exit, and not on pop(0).
+forward:libc:__system_property_foreach	ndk	SystemProperties.ForEach	__system_property_foreach	Returns 0 and calls the guest callback with the cookie for ro.build.version.sdk.
+forward:libc:longjmp	ndk	SetJmp.Jmp,SetJmp.LongjmpZeroReturnsOne,SetJmp.JmpFromSignalHandler	longjmp	setjmp returns the value passed to longjmp, and 1 for 0.
+forward:libc:native_bridge_calloc	ndk	ZLib.Deflate	calloc	zlib works on the returned blocks, and the text survives compression.
+forward:libc:native_bridge_exit	ndk	String.Strcmp	-	Every program ends through exit(); adb shell reports its status, here 0. A nonzero status is not covered.
+forward:libc:native_bridge_free	ndk	ZLib.Deflate,String.Strdup	free	Takes the blocks that calloc and malloc returned. Nothing else is visible: the allocator would stop the program on a wrong pointer.
+forward:libc:native_bridge_malloc	ndk	String.Strdup	strdup	strdup returns a new block that holds the same text.
+forward:libc:pthread_create	ndk	Thread.CreateJoin,Thread.CreateWithAttrs	pthread_create	Returns 0 and runs the guest function with its argument, with and without attributes.
+forward:libc:pthread_join	ndk	Thread.CreateJoin,Thread.Keys	pthread_join	Returns 0 after the thread ended and hands over the pointer it returned.
+forward:libc:pthread_key_create	ndk	Thread.Keys	pthread_key_create	Returns 0, and the guest destructor runs once at thread exit.
+forward:libc:pthread_kill	ndk	Signal.PthreadKillTest	pthread_kill	Returns 0, and each target thread receives the signal.
+forward:libc:setjmp	ndk	SetJmp.Jmp,SetJmp.LongjmpZeroReturnsOne	setjmp	Returns 0 first and the longjmp value the second time.
+forward:libnativewindow:ANativeWindow_setPerformInterceptor	host	Arm64ProxyNoCrash.SetPerformInterceptorIsNoOpNoAbort	DoStub_ANativeWindow_setPerformInterceptor	The stub returns without stopping the program. It has no result, so no value is compared.

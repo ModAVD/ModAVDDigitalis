@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Derive the denominator from the patched sources used in this build."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from platform_health import health_errors
+import derived
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "tests/programs"))
 import argv0_fixture
@@ -24,6 +26,52 @@ def names(lines, source):
     if len(set(rows)) != len(rows):
         raise ValueError(f"{source}: duplicate item")
     return set(rows)
+
+
+def not_tested_rows(lines, source):
+    """Rules for what is deliberately not measured: exact name or prefix*, number and check value of the names, reason."""
+    result = []
+    for line in lines.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if (len(cols) != 4 or not re.fullmatch(r"[^\s*]*[^\s*:]:[^\s*]*\*?", cols[0])
+                or not re.fullmatch(r"[1-9][0-9]*", cols[1]) or not cols[3].strip()
+                or not (re.fullmatch(r"[0-9a-f]{16}", cols[2]) if cols[0].endswith("*") else cols[1:3] == ["1", "-"])):
+            raise ValueError(f"{source}: expected item, count, check value and reason: {line}")
+        result.append((cols[0], int(cols[1]), cols[2], cols[3]))
+    if len({row[0] for row in result}) != len(result):
+        raise ValueError(f"{source}: duplicate rule")
+    return tuple(result)
+
+
+def names_check(keys):
+    return hashlib.sha256("\n".join(sorted(keys)).encode()).hexdigest()[:16]
+
+
+def not_tested_items(rules, universe):
+    """The names these rules cover, and every rule that no longer describes the inventory."""
+    owner, errors = {}, []
+    for rule, count, check, _ in rules:
+        found = ({key for key in universe if key.startswith(rule[:-1])} if rule.endswith("*")
+                 else {rule} & universe)
+        if len(found) != count:
+            errors.append(f"Not-tested rule covers {len(found)} items, not {count}: {rule}")
+        if rule.endswith("*") and names_check(found) != check:
+            errors.append(f"Not-tested rule covers other names than listed: {rule}: now {len(found)} names, {names_check(found)}")
+        for key in sorted(found & owner.keys()):
+            errors.append(f"Covered by two not-tested rules: {key}: {owner[key]} and {rule}")
+        owner.update(dict.fromkeys(found, rule))
+    return set(owner), errors
+
+
+def partition_errors(required, checked, pending, excluded, before_checked):
+    """Checked, pending and not tested must be exactly the inventory, each item once."""
+    listed = checked | pending | excluded
+    return (("Listed in no list", required - listed),
+            ("Listed in more than one list", (checked & pending) | (checked & excluded) | (pending & excluded)),
+            ("Listed but not in the inventory", listed - required),
+            ("Checked before, now excluded from testing", excluded & before_checked))
 
 
 def cpp_text(path):
@@ -93,6 +141,7 @@ def inventory(root):
     from upstream.check import deferred_cases
     upstream_cases = case_inventory(bt / "tests")
     deferred_cases(upstream_cases)  # all deferred IDs must still exist in the source
+    derived.verify_sources(bt)
     result.update(case_key(suite, case) for suite in ("apk", "ndk")
                   for case in upstream_cases[suite])
     extra, overrides = extra_tables(bt)
@@ -398,6 +447,7 @@ def measured_counts(done):
                            ("dynamic-procedure", dynamic_selected()),
                            ("ordinary-callback", ordinary_callbacks()),
                            ("aggregate-return", {AGGREGATE}),
+                           ("from-other-cases", derived.keys() - {"app:ndk-tests-apk", "program:ndk-program-tests-dynamic"}),
                            ("jni-abi", set(c9_jni_cases())),
                            ("ordinary-scalar-procedure", set().union(*(set(c9_proc_cases(g)) for g in c9_proc_groups)))):
         count = len(done & keys)
@@ -442,13 +492,15 @@ def collect_receipts(directory, image, declared, corrupt):
             or remaining_keys & (mock_keys | custom_keys | dynamic_keys)):
         raise ValueError("Overlapping scalar, custom, dynamic or ordinary callback mock entries")
     from upstream import check as upstream_check, resolve as resolve_check
-    upstream_groups = {suite: {key for key in declared
+    # Computed below from the cases, not reported by a shard of their own.
+    derived_keys = derived.keys() & declared
+    upstream_groups = {suite: {key for key in declared - derived_keys
                                if key == aggregate or key.startswith(f"upstream-case:{suite}:")}
                        for suite, aggregate in upstream_check.ENTRIES.items()}
     upstream_keys = set().union(*upstream_groups.values())
     resolve_keys = resolve_check.selected() & declared
     program_keys = PROGRAM_KNOWN_KEYS & declared
-    assignments = {"boot": boot_keys, "app": declared - boot_keys - program_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - c9_keys - upstream_keys - resolve_keys}
+    assignments = {"boot": boot_keys, "app": declared - boot_keys - program_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - c9_keys - upstream_keys - resolve_keys - derived_keys}
     if program_keys:
         assignments["program"] = program_keys
     if resolve_keys:
@@ -509,6 +561,11 @@ def collect_receipts(directory, image, declared, corrupt):
                         if (key not in resolve_keys or not same_value(row.get("expected"), resolve_check.expected(key))
                                 or not same_value(row.get("actual"), actual.get(key))):
                             raise ValueError(f"Raw symbol resolution differs from receipt: {key}")
+                    # Information only: candidates are pending, whatever they returned.
+                    others = path.parent / "resolve-candidate-values.txt"
+                    if others.is_file():
+                        print(resolve_check.candidate_summary(resolve_check.candidate_report(
+                            others.read_text(), resolve_check.candidates())))
                 else:
                     manifest = json.loads((path.parent / "upstream-manifest.json").read_text())
                     actual = upstream_check.measurements(
@@ -629,6 +686,17 @@ def collect_receipts(directory, image, declared, corrupt):
                 errors.append(f"Missing accepted C9 receipt: {key}")
         except (ValueError, KeyError, OSError) as exc:
             errors.append(f"Missing/invalid C9 exact raw results: {exc}")
+    if derived_keys & results.keys():
+        raise ValueError("A derived item also has a receipt of its own")
+    try:
+        for row in derived.receipts(directory, image, results, failed_platform, derived_keys):
+            if row["entry"] == corrupt:
+                row["actual"] = {"deliberately_corrupted": True}
+            results[row["entry"]] = row
+    except (ValueError, KeyError, OSError) as exc:
+        errors.append(f"Missing/invalid evidence for derived items: {exc}")
+    for key in sorted(derived_keys - results.keys()):
+        errors.append(f"Missing derived receipt: {key}")
     if "boot" in sdk:
         for shard, identity in sdk.items():
             for field in ("image", "image_revision", "emulator_revision"):
@@ -710,7 +778,10 @@ def main():
     required = names(args.inventory.read_text(), "build inventory")
     pending = names((HERE / "not-yet-tested.txt").read_text(), "pending")
     declared = names((HERE / "checked.txt").read_text(), "checked")
+    excluded, rule_errors = not_tested_items(
+        not_tested_rows((HERE / "not-tested.tsv").read_text(), "not-tested"), required)
     done, measurement_errors, results = collect_receipts(args.receipts, args.image_mode, declared, args.corrupt_entry)
+    measurement_errors += rule_errors
     for error in measurement_errors: print(error, file=sys.stderr)
     scenarios = names((HERE / "device-scenarios.txt").read_text(), "device scenarios")
     before_pending, before_checked, before_scenarios, before_retired, before_returned = base_sets(args.base)
@@ -722,7 +793,10 @@ def main():
         # Weekly/menu runs have no transition to compare; the append-only
         # records were checked when entering main. All normal gates still run.
         returns = (set(), set(), set(), set())
-    omitted = required - pending - done
+    # An item that was returned to pending was checked once. Two changes in a row cannot exclude it either.
+    partition = partition_errors(required, declared, pending, excluded,
+                                 before_checked | {key for key, _, _ in returned})
+    omitted = required - pending - done - excluded
     stale = (pending & done) | ((done | pending) - required)
     regression, reopened, missing_scenarios = monotonic(
         pending, done, scenarios, before_pending, before_checked, before_scenarios, returns[0])
@@ -737,15 +811,15 @@ def main():
     wrong = {key for key in done if results[key].get("status") == "known wrong"}
     if args.table:
         args.table.write_text("item\tstatus\n" + "".join(
-            f"{item}\t{('known-wrong' if item in wrong else 'value-checked' if item in done else 'pending' if item in pending else 'missing/failed')}\n"
+            f"{item}\t{('known-wrong' if item in wrong else 'value-checked' if item in done else 'pending' if item in pending else 'not-tested' if item in excluded else 'missing/failed')}\n"
             for item in sorted(required)))
 
-    print(f"required={len(required)} value-checked={len(done - wrong)} known-wrong={len(wrong)} explicitly pending={len(pending)}")
+    print(f"required={len(required)} value-checked={len(done - wrong)} known-wrong={len(wrong)} explicitly pending={len(pending)} not tested={len(excluded)}")
     counts = measured_counts(done)
     print("measured by method: " + " ".join(f"{key}={value}" for key, value in counts.items()))
     print(f"returned-to-pending={len(returns[0])} historical-return-events={len(returned)} "
           f"previously-returned-still-pending={len(pending & {key for key, _, _ in returned})}")
-    errors = (("Unaccounted", omitted), ("Stale/unknown", stale),
+    errors = (*partition, ("Unaccounted", omitted), ("Stale/unknown", stale),
               ("Previously checked but not checked now", regression),
               ("Reopened checked item", reopened), ("Deleted device scenario", missing_scenarios),
               ("Declared/receipt disagreement", undeclared),

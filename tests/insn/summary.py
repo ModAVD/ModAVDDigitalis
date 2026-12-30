@@ -8,7 +8,7 @@ import signal
 from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle,descriptors,check,sigill_protocol,severity,guest_caps
+import oracle,descriptors,check,sigill_protocol,severity,guest_caps,known_outcomes,word_lists,machines
 
 
 def system_registers(corpus,tier,by_key):
@@ -93,15 +93,22 @@ def main():
     if not set(corpus)<=support.keys() or not set(selected)<=support.keys():
         errors.append("missing per-word support inventory")
     pending=oracle.read_corpus(oracle.HERE/"not-yet-tested.txt",allow_empty=True)
+    not_tested=word_lists.not_tested()
+    excluded=word_lists.scope(not_tested,"corpus")
+    elsewhere=word_lists.elsewhere()
+    try: word_lists.check_partition({w:mn for w,mn in corpus.items() if w not in original},pending,excluded,
+                                    {w:row[0] for w,row in elsewhere.items()})
+    except ValueError as exc: errors.append(f"word lists: {exc}")
     memory_excluded=["encoding\tmnemonic\toperand_constraint\tstatus"]
     mem=next((m for m in descriptors.MODULES if m.__name__=="memory"),None)
     if mem:
-        for w,mn in pending.items():
+        for w,mn in {**pending,**excluded}.items():
             n=int(w,16); f=mem.form(n,mn)
             if f and (why:=mem.restricted(n,f)):
                 memory_excluded.append(f"{w}\t{mn}\t{why}\tuncertain-operand-only; not a value pass")
     Path("memory-operand-constraints.tsv").write_text("\n".join(memory_excluded)+"\n")
     by_key={}
+    natives=dict.fromkeys(descriptors.CATEGORIES)
     mode_totals={}
     heavy_only_full=sum(defined and heavy and not lite for defined,lite,heavy in support.values())
     heavy_only_passed=[]
@@ -121,9 +128,18 @@ def main():
     a9_caps={}
     a9_receipts=[]
     a9_seen_returns=set()
+    seen_outcomes=set()
+    refused_outcomes={}
+    mode_caps={}
+    pending_observations=["category\tkey\tmode\toutcome"]
     branch_pending_modes=[]
     branch_edges=[]
     for category in descriptors.CATEGORIES:
+        native=a.refs/category/"native.json"
+        if native.is_file():
+            report=json.loads(native.read_text())
+            natives[category]={"machine":report.get("machine"),
+                               "rows":{key:{"status":row.get("status")} for key,row in report["rows"].items()}}
         try:
             manifest=json.loads((a.refs/category/"manifest.json").read_text())
             entries={e["key"]:e for c in manifest["chunks"] for e in c["entries"]}
@@ -169,7 +185,10 @@ def main():
                 errors.append(f"{category}/{mode}: missing shard");continue
             report=json.loads(path.read_text())
             got=report["rows"]
+            pending_observations+=[f"{category}\t{key}\t{mode}\t{seen}" for key,seen in
+                                   sorted(report.get("pending_observations",{}).items())]
             caps=report.get("guest_caps")
+            mode_caps[category,mode]=caps
             if caps is None or "error" in caps: errors.append(f"{category}/{mode}: missing guest HWCAP receipt: {caps}")
             if report["mode"]!=mode or report["category"]!=category or report["seed"]!=manifest["seed"] or set(got)!=set(entries):
                 errors.append(f"{category}/{mode}: incomplete or mismatched shard")
@@ -276,7 +295,9 @@ def main():
                            else guest_caps.claim(caps,entry))
                     source=entry.get("source","-")
                     defined=support[entry["word"]][0]
-                    classification=("missing independent evidence" if source not in ("native+qemu","qemu","native+qemu-undefined")
+                    classification=("undeclared extension that only QEMU runs: rightly refused"
+                        if entry["status"]=="undefined-confirmed" and memory and known_outcomes.expects_undefined(key)
+                        else "missing independent evidence" if source not in ("native+qemu","qemu","native+qemu-undefined")
                         else "all three saw SIGILL" if source=="native+qemu-undefined"
                         else "error: decoder claims support, reference has value" if defined
                         else "decoder unsupported; architectural reference has value")
@@ -317,7 +338,8 @@ def main():
                     pending_signal_abi.append((key,mode,entry["source"],entry["frame"]))
                 if entry.get("observed_positive_reference") and entry["status"]!="undefined-confirmed":
                     faults_with_suspect_frame.append((key,mode))
-                if entry["status"]=="undefined-confirmed":
+                # The listed ones that only QEMU runs are judged with their references below.
+                if entry["status"]=="undefined-confirmed" and not (memory and known_outcomes.expects_undefined(key)):
                     if memory:
                         target=entries.get(key)
                         kind=check.memory_reference_kind(entry.get("source"),target,
@@ -356,6 +378,24 @@ def main():
                         for mode,row in by_key.get(key,{}).items():
                             if row["status"] in ("passed","known-failure","undefined-confirmed") and row.get("source")!=source:
                                 errors.append(f"{category}/{key}/{mode}: lost single-reference provenance")
+                known=known_outcomes.ROWS.get(key)
+                if known:
+                    # Recomputed from the receipts, not taken from the shard's own verdict.
+                    kind=check.memory_reference_kind(known["reference"],entry,n,q)
+                    for mode in oracle.MODES:
+                        row=by_key.get(key,{}).get(mode,{})
+                        listed=row.get("known_outcome")==known_outcomes.RUN
+                        if known_outcomes.expects_undefined(key):
+                            if (listed and row.get("status")=="undefined-confirmed" and known_outcomes.confirms_undefined(
+                                    entry,row.get("source"),kind,mode_caps.get((category,mode)),check.guest_refusal(row,entry))):
+                                refused_outcomes[key,mode]=check.guest_refusal(row,entry)
+                                continue
+                        elif (listed and row.get("status")=="known-failure" and
+                                known_outcomes.accepts(row,entry,row.get("source"),kind)):
+                            seen_outcomes.add((key,mode))
+                            continue
+                        errors.append(f"{category}/{key}/{mode}: listed outcome absent or changed")
+                    continue
                 if check.memory_reference_kind("native+qemu-undefined",entry,n,q)!="dual-sigill":
                     continue
                 modes=by_key.get(key,{})
@@ -378,11 +418,14 @@ def main():
                     dual_sigill.append((category,key,entry["word"],str(int(support[entry["word"]][0]))))
     if a9_seen_returns!=set(oracle.a9_memory.KNOWN_RETURNS):
         errors.append("A9 ordinary return registry differs from independently measured receipts")
+    if seen_outcomes|refused_outcomes.keys()!={(key,mode) for key in known_outcomes.ROWS for mode in oracle.MODES}:
+        errors.append("memory-known-outcomes.tsv differs from the receipts")
+    Path("memory-pending-observations.tsv").write_text("\n".join(pending_observations)+"\n")
     for word,r in pending_words.items():
         if len(pending_layout.get(word,set()))!=int(r["layout_variants"]):
             errors.append(f"{word}: pending layout does not retain every original variant")
-        if word in selected or (r["scope"]=="corpus" and word not in pending):
-            errors.append(f"{word}: pending word still scheduled or omitted from corpus backlog")
+        if word in selected or (r["scope"]=="corpus" and word not in pending and word not in excluded):
+            errors.append(f"{word}: reserved word still scheduled or in none of the word lists")
     Path("memory-index-tiers.tsv").write_text("\n".join(index_tiers)+"\n")
     Path("memory-native-feature-gaps.tsv").write_text("category\tkey\ttarget word\tprerequisite word\tprerequisite PC\tnative HWCAP2\treference source\n"+
         "".join("\t".join(row)+"\n" for row in native_feature_gaps))
@@ -513,7 +556,9 @@ def main():
     with Path("guest-sigill-claims.jsonl").open("w") as f:
         for r in sigill_rows: f.write(json.dumps(r,separators=(",",":"))+"\n")
     default_lines=default_value_table(by_key)
-    lines=["# ARM64 comparisons",*default_lines,"",*severity_lines,"", "## Actual guest SIGILL and advertised support",
+    # First, so that a truncated step summary still has it.
+    machine_lines=machines.report(natives,errors)
+    lines=["# ARM64 comparisons",*machine_lines,"",*default_lines,"",*severity_lines,"", "## Actual guest SIGILL and advertised support",
            "An independent numeric oracle, decoder-defined status and advertised feature claims are distinct. These are never value passes.","",
            "Guest HWCAP words and guest-visible Features (not host capabilities): `guest-sigill-claims.jsonl`.","",
            "| Encoding | Instruction | Mode | Decoder defined | Independent source | Required feature | Guest HWCAP | Guest Features | Result class |",
@@ -521,7 +566,7 @@ def main():
     for r in sigill_rows:
         lines.append(f"| `{r['key']}` | {r['asm']} | {r['mode']} | {r['defined']} | {r['reference']} | "+
                      f"{','.join(r['required'] or ['unknown'])} | {r['auxv']} | {r['cpuinfo']} | {r['class']} ({r['status']}) |")
-    severity_index_at=len(default_lines)+len(severity_lines)+2
+    severity_index_at=len(machine_lines)+1+len(default_lines)+len(severity_lines)+2
     lines.extend(["", "## A7 advertised optional features that faulted"])
     for key,mode in sorted(advertised_missing):
         r=by_key[key][mode]
@@ -589,8 +634,18 @@ def main():
                       "|---|"+"---:|"*len(oracle.MODES)])
         for k,modes in sorted(memory_known.items()):
             lines.append("| "+k+" | "+" | ".join(str(modes.get(mode,"-")) for mode in oracle.MODES)+" |")
+    wrong_outcomes={key:row for key,row in known_outcomes.ROWS.items() if not known_outcomes.expects_undefined(key)}
+    extensions={}
+    for row in wrong_outcomes.values(): extensions[row["extension"]]=extensions.get(row["extension"],0)+1
+    lines.append(f"Undeclared extensions that run instead of raising SIGILL: {len(wrong_outcomes)} encodings ("+
+                 ", ".join(f"{name} {count}" for name,count in sorted(extensions.items()))+"), exactly the listed outcome in "
+                 f"{len(seen_outcomes)} of {3*len(wrong_outcomes)} encoding/mode observations. Not passes. See tests/insn/memory-known-outcomes.tsv.")
+    lines.append(f"Undeclared extensions that only QEMU runs and the guest refuses: {len(refused_outcomes)} encoding/mode observations, "
+                 f"{sum(where=='group' for where in refused_outcomes.values())} of them at the first instruction of the CPY/SET group, before the "
+                 "listed encoding. Right, but not value passes and not part of the counts of undefined encodings below.")
+    lines.append(f"Pending words whose guest outcome was recorded without judging it: {len(pending_observations)-1} observations. See memory-pending-observations.tsv.")
     lines.append(f"Memory auxiliary scenarios deferred, not passed: {len(auxiliary_pending)-1}. See memory-scenarios-pending.tsv.")
-    lines.append(f"Exact memory words deferred after completed matrix, not counted as coverage: {len(pending_words)} "
+    lines.append(f"Memory words with a reserved place that do not run (pending or not tested), not counted as coverage: {len(pending_words)} "
                  f"({sum(r['scope']=='corpus' for r in pending_words.values())} corpus, "
                  f"{sum(r['scope']=='synthetic' for r in pending_words.values())} synthetic; "
                  f"{sum(int(r['layout_variants']) for r in pending_words.values())} retained layout-only variants). "
@@ -638,6 +693,13 @@ def main():
         if branch_pending_modes: errors.append(f"final closure: {len(branch_pending_modes)} branch mode observations still pending")
         if open_deferred: errors.append("final closure: deferred words with missing runtime evidence "+", ".join(open_deferred))
         if partial_undefined: errors.append("final closure: incomplete three-mode undefined receipts "+", ".join(sorted(partial_undefined)))
+    unscheduled=set(corpus)-original
+    lines += ["","## Where every corpus word is",
+              f"{len(corpus)} words: {len(original)} scheduled here, {len(elsewhere)} run by another suite, {len(pending)} not yet tested, "
+              f"{len(excluded)} not tested on purpose (reasons in tests/insn/not-tested.tsv).",
+              f"Outside the corpus: {len(word_lists.scope(not_tested,'synthetic'))} generated words and {len(word_lists.scope(not_tested,'scenario'))} scenario not tested on purpose, "
+              f"{len(word_lists.deferred())} words in deferred-encodings.txt."]
+    if len(unscheduled)!=len(elsewhere)+len(pending)+len(excluded): errors.append("word lists do not add up to the corpus")
     lines += ["",f"Heavy-only (lite=0,heavy=1) inventory: {heavy_only_full} words; "
               f"selected and evidenced: {len(heavy_only_passed)} entries: {', '.join(heavy_only_passed)}.",
               f"Verified as undefined in all three modes (not value passes): {len(full_undefined)} word/chain entries; "

@@ -4,6 +4,7 @@
 import unittest
 import base64
 import contextlib
+import hashlib
 import io
 import sys
 import json
@@ -12,6 +13,7 @@ from pathlib import Path
 import tempfile
 from coverage import monotonic, rows, retirement_errors, retirement_rows, active_retirements, same_value, collect_receipts, measurement_error, verify_negative_controls
 from coverage import returned_rows, return_errors, measured_counts
+from coverage import names, names_check, not_tested_rows, not_tested_items, partition_errors
 from platform_health import (FEATURES, REQUESTED, EXTENSIONS, feature_lines, health_errors,
                              process_identity, PlatformGuard, ProcessIdentityError, connection_dropped, restart_adbd, SYSTEM_SERVER_COUNT)
 
@@ -130,6 +132,158 @@ class CoveragePolicy(unittest.TestCase):
                          older_pending, checked, set())
         self.assertEqual(errs[:2], (checked, checked))
 
+    def test_not_tested_rules_are_exact_and_counted(self):
+        universe = {"resolve:libx:a", "resolve:libx:b", "resolve:liby:a", "forward:libx:a"}
+        both = names_check({"resolve:libx:a", "resolve:libx:b"})
+        self.assertEqual(both, "835cae66afb1d2cb")  # sha256sum of the two lines without a final line feed
+        rules = not_tested_rows(f"# comment\nresolve:libx:*\t2\t{both}\tinternal library\nforward:libx:a\t1\t-\thook\n", "fixture")
+        self.assertEqual(not_tested_items(rules, universe),
+                         ({"resolve:libx:a", "resolve:libx:b", "forward:libx:a"}, []))
+        # A name the source adds under a rule, or drops, is reported, not absorbed.
+        self.assertIn("covers 3 items, not 2: resolve:libx:*",
+                      "".join(not_tested_items(rules, universe | {"resolve:libx:new"})[1]))
+        self.assertIn("covers 0 items, not 1: forward:libx:a",
+                      "".join(not_tested_items(rules, universe - {"forward:libx:a"})[1]))
+        # One name replaced by another: the number stays right.
+        replaced = universe - {"resolve:libx:b"} | {"resolve:libx:new"}
+        self.assertEqual([error.split(": now")[0] for error in not_tested_items(rules, replaced)[1]],
+                         ["Not-tested rule covers other names than listed: resolve:libx:*"])
+        twice = not_tested_rows(f"resolve:libx:*\t2\t{both}\tone\nresolve:libx:a\t1\t-\ttwo\n", "fixture")
+        self.assertIn("two not-tested rules: resolve:libx:a", "".join(not_tested_items(twice, universe)[1]))
+        for bad in (f"resolve:libx:*\t2\t{both}\t\n", f"resolve:libx:*\t0\t{both}\tno\n", "resolve:libx:*\tno count\n",
+                    f"*\t4\t{both}\teverything\n", f"resolve:*:a\t2\t{both}\tinner star\n", "forward:libx:a\t2\t-\tnot one\n",
+                    "resolve:libx:*\t2\t-\tno check value\n", f"forward:libx:a\t1\t{both}\tneeds none\n",
+                    f"resolve:libx:*\t2\t{both}\tone\nresolve:libx:*\t2\t{both}\tagain\n"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                not_tested_rows(bad, "fixture")
+
+    def test_three_lists_are_exactly_the_inventory(self):
+        required = {"a:1", "a:2", "a:3"}
+        def problems(checked, pending, excluded, before=frozenset()):
+            return {title: items for title, items in
+                    partition_errors(required, checked, pending, excluded, before) if items}
+        self.assertEqual(problems({"a:1"}, {"a:2"}, {"a:3"}), {})
+        self.assertEqual(problems({"a:1"}, {"a:2"}, set()), {"Listed in no list": {"a:3"}})
+        for lists in (({"a:1", "a:3"}, {"a:2"}, {"a:3"}), ({"a:1"}, {"a:2", "a:3"}, {"a:3"}),
+                      ({"a:1", "a:3"}, {"a:2", "a:3"}, set())):
+            self.assertEqual(problems(*lists), {"Listed in more than one list": {"a:3"}})
+        self.assertEqual(problems({"a:1"}, {"a:2"}, {"a:3", "a:4"}), {"Listed but not in the inventory": {"a:4"}})
+        # Leaving the pending list this way is fine, leaving the checked list is not.
+        self.assertEqual(problems({"a:1"}, {"a:2"}, {"a:3"}, {"a:1"}), {})
+        self.assertEqual(problems({"a:1"}, {"a:2"}, {"a:3"}, {"a:3"}),
+                         {"Checked before, now excluded from testing": {"a:3"}})
+
+    def test_repository_lists_do_not_overlap(self):
+        here = Path(__file__).resolve().parent
+        checked = names((here / "checked.txt").read_text(), "checked")
+        pending = names((here / "not-yet-tested.txt").read_text(), "pending")
+        rules = not_tested_rows((here / "not-tested.tsv").read_text(), "not-tested")
+        self.assertFalse(checked & pending)
+        self.assertEqual(not_tested_items(rules, checked | pending)[0], set())
+
+    def test_the_summary_program_applies_the_three_list_gate(self):
+        import coverage
+        from unittest import mock
+        lists = {"checked.txt": "boot:a\n", "not-yet-tested.txt": "gfx:b\n", "not-tested.tsv": "app:c\t1\t-\tnot public\n",
+                 "device-scenarios.txt": "", "retired.tsv": "", "returned.tsv": ""}
+        row = {"entry": "boot:a", "expected": 1, "actual": 1, "status": "observed"}
+        def run(inventory="app:c\nboot:a\ngfx:b\n", **changed):
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                for name, text in lists.items():
+                    (root / name).write_text(changed.get(name.split(".")[0].replace("-", "_"), text))
+                (root / "inventory.txt").write_text(inventory)
+                argv = ["coverage.py", "--inventory", str(root / "inventory.txt"), "--receipts", str(root)]
+                out, status = io.StringIO(), 0
+                with mock.patch.object(coverage, "HERE", root), mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(coverage, "collect_receipts", return_value=({"boot:a"}, [], {"boot:a": row})), \
+                        mock.patch.object(coverage, "measured_counts", return_value={}), \
+                        mock.patch.object(coverage, "base_sets", return_value=(set(), set(), set(), (), ())), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    try:
+                        coverage.main()
+                    except SystemExit as error:
+                        status = error.code
+                return status, out.getvalue()
+        self.assertEqual(run()[0], 0)
+        for change, message in (
+                ({"not_tested": ""}, "Listed in no list: app:c"),
+                ({"not_yet_tested": "app:c\ngfx:b\n"}, "Listed in more than one list: app:c"),
+                ({"inventory": "app:c\napp:c2\nboot:a\ngfx:b\n", "not_tested": f"app:c*\t1\t{names_check({'app:c'})}\tnot public\n"},
+                 "Not-tested rule covers 2 items, not 1: app:c*"),
+                ({"inventory": "boot:a\ngfx:b\n"}, "Not-tested rule covers 0 items, not 1: app:c"),
+                # Returned to pending by an earlier change, excluded by this one.
+                ({"returned": "app:c\tunstable\thttps://github.com/ModAVD/ModAVDDigitalis/actions/runs/123\n"},
+                 "Checked before, now excluded from testing: app:c")):
+            with self.subTest(change=change):
+                status, text = run(**change)
+                self.assertEqual(status, 1)
+                self.assertIn(message, text)
+    def test_derived_items_need_every_case_they_stand_on(self):
+        import derived
+        key, case = "forward:libc:pthread_kill", "upstream-case:ndk:Signal.PthreadKillTest"
+        passed = {"case": "Signal.PthreadKillTest", "gtest": "passed"}
+        def verdict(row=None, failed=frozenset(), item=key, root=Path("missing")):
+            results = {case: row} if row else {}
+            result, = derived.receipts(root, "fixed", results, failed, {item})
+            return measurement_error(item, result, set())
+        good = {"entry": case, "expected": passed, "actual": passed, "status": "observed"}
+        self.assertIsNone(verdict(good))
+        for row in (None, dict(good, status="error"), dict(good, actual=dict(passed, gtest="failed")),
+                    dict(good, actual={"case": "Signal.PthreadKillTest", "error": "timeout"})):
+            with self.subTest(row=row):
+                self.assertEqual(verdict(row), f"Value mismatch: {key}")
+        self.assertEqual(verdict(good, failed={case}), f"Value mismatch: {key}")
+        with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp) / derived.HOST_REPORT
+            report.parent.mkdir()
+            stub = "forward:libbinder_ndk:_Z25AIBinder_toPlatformBinderP8AIBinder"
+            name = "Arm64ProxyNoCrash.AIBinderToPlatformBinderReturnsNullSp"
+            def host(text, code="0\n"):
+                report.with_suffix(".txt").write_text(text)
+                report.with_suffix(".exit").write_text(code)
+                return verdict(item=stub, root=Path(temp))
+            line = f"[       OK ] {name} (0 ms)\n"
+            self.assertIsNone(host(line))
+            for text, code in (("", "0\n"), (line, "1\n"), (line + line, "0\n"),
+                               (f"[  FAILED  ] {name} (0 ms)\n", "0\n"), (f"[ RUN      ] {name}\n", "0\n")):
+                with self.subTest(text=text, code=code):
+                    self.assertEqual(host(text, code), f"Value mismatch: {stub}")
+            report.with_suffix(".exit").unlink()
+            self.assertEqual(verdict(item=stub, root=Path(temp)), f"Value mismatch: {stub}")
+
+    def test_whole_suite_item_needs_every_active_case(self):
+        import derived
+        item, names_ = "app:ndk-tests-apk", ["A.One", "A.Two"]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            shard = root / "android-fixed-upstream-apk"
+            shard.mkdir()
+            from unittest import mock
+            (shard / "upstream-manifest.json").write_text(json.dumps({"cases": {"apk": names_}}))
+            rows_ = {f"upstream-case:apk:{name}": {"actual": {"case": name, "gtest": "passed"}, "status": "observed"}
+                     for name in names_}
+            with mock.patch("upstream.check.active_names", return_value=names_):
+                def verdict(results):
+                    result, = derived.receipts(root, "fixed", results, set(), {item})
+                    return measurement_error(item, result, set())
+                self.assertIsNone(verdict(rows_))
+                self.assertEqual(verdict({k: v for k, v in rows_.items() if "Two" not in k}),
+                                 f"Value mismatch: {item}")
+
+    def test_derived_list_matches_the_sources(self):
+        import derived
+        bt = Path(__file__).resolve().parents[2] / "src/binary_translation"
+        listed = derived.rows()
+        derived.verify_sources(bt)
+        key = "forward:libc:pthread_kill"
+        for change, message in ((dict(listed[key], call="pthread_detach"), "no longer calls pthread_detach"),
+                                (dict(listed[key], cases=["Signal.Gone"]), "expected one source file")):
+            with self.assertRaisesRegex(ValueError, message):
+                derived.verify_sources(bt, {key: change})
+        checked = names((Path(__file__).parent / "checked.txt").read_text(), "checked")
+        self.assertLessEqual(derived.keys(), checked)
+
     def test_explicit_return_with_evidence_only_for_actual_transition(self):
         key = "forward:libc:memcpy"
         url = "https://github.com/ModAVD/ModAVDDigitalis/actions/runs/123/job/456"
@@ -189,6 +343,7 @@ class CoveragePolicy(unittest.TestCase):
                 checked = root / "checked.txt"
                 pending = root / "not-yet-tested.txt"
                 inventory = root / "inventory.txt"
+                (root / "not-tested.tsv").write_text("")
                 inventory.write_text(f"{keep}\n{returned}\n")
                 advertised = inventory if prefix.startswith("resolve:") else {keep, returned}
                 def run(active):
@@ -975,6 +1130,153 @@ class CoveragePolicy(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve.parse(raw + raw)
 
+    def test_variable_contents_and_null_are_compared(self):
+        from upstream import resolve
+        def raw(key, value, kind=None, module=None):
+            wanted = resolve.expected(key)
+            text = value if wanted["kind"] == "uuid" or value == "-" else value.encode().hex()
+            return f"C_VARIABLE\t{key}\t{module or wanted['module']}\t{kind or wanted['kind']}\t{text}\n"
+        for key, other in (("var:libmediandk:AMEDIAFORMAT_KEY_WIDTH", "height"),
+                           ("var:libOpenSLES:SL_IID_PLAY", resolve.variables()["var:libOpenSLES:SL_IID_SEEK"]["value"]),
+                           (resolve.ENVIRON, "DIGITALIS_ENVIRON_PROBE=other")):
+            good = resolve.expected(key)["value"]
+            def verdict(text):
+                row = {"entry": key, "expected": resolve.expected(key), "actual": resolve.parse(text, {key}).get(key),
+                       "status": "observed"}
+                return measurement_error(key, row, set())
+            with self.subTest(key=key):
+                self.assertIsNone(verdict(raw(key, good)))
+                for text in (raw(key, other), raw(key, "-"), raw(key, good, module="libc++.so"), ""):
+                    self.assertEqual(verdict(text), f"Value mismatch: {key}")
+                for text in (raw(key, good) * 2, raw(key, good).replace("C_VARIABLE", "C_RESOLVE"),
+                             raw(key, good).replace(":", ".", 1), f"C_VARIABLE\t{key}\n"):
+                    with self.assertRaises(ValueError):
+                        resolve.parse(text, {key})
+        self.assertEqual(resolve.expected("var:libmediandk:AMEDIAFORMAT_KEY_WIDTH")["value"], "width")
+        # SLInterfaceID_ is a 32-bit field, three 16-bit fields and six bytes.
+        self.assertEqual(resolve.expected("var:libOpenSLES:SL_IID_PLAY")["value"], "c0d90bef" "d7dd" "db11" "49bf" "0002a5d5c51b")
+
+    def test_forwarding_signatures_against_headers_and_platform(self):
+        from upstream import signatures as check
+        text = ('    {"f", GetTrampolineFunc<auto(void*, auto(*)(void*, int32_t) -> int32_t) -> uint8_t>(), reinterpret_cast<void*>(NULL)},\n'
+                '    {"g", GetTrampolineFunc<auto(void) -> void>(), reinterpret_cast<void*>(DoBadThunk)},\n'
+                '    {"h", DoCustomTrampoline_h, reinterpret_cast<void*>(DoBadThunk)},\n')
+        rows_ = check.table_rows(text)
+        self.assertEqual(rows_, {"f": "auto(void*, auto(*)(void*, int32_t) -> int32_t) -> uint8_t", "g": "auto(void) -> void"})
+        self.assertEqual(check.classes(rows_["f"]), (["pointer", "pointer"], "uint8"))
+        self.assertEqual(check.classes(rows_["g"]), ([], "void"))
+        # The compiler's messages, line by line.
+        source, owners = check.source(["android/looper.h"], ["X"], rows_)
+        lines = {owner: number for number, owner in owners.items()}
+        for name in rows_:
+            self.assertIn(f"decltype(&::{name})", source.splitlines()[lines[name] - 1])
+        def message(owner, reason):
+            return f"/tmp/t.cc:{lines[owner]}:15: error: {reason}\n"
+        differs = "static assertion failed due to requirement 'a != b': DIFFERS"
+        controls = "".join(message(i, differs) for i, (_, _, agrees) in enumerate(check.CONTROLS) if not agrees)
+        def verdicts(more=""):
+            return check.verdicts(controls + more, "t.cc", owners)
+        self.assertEqual(verdicts(), {"f": "same", "g": "same"})
+        self.assertEqual(verdicts(message("f", differs)), {"f": "differs", "g": "same"})
+        self.assertEqual(verdicts(message("f", "no member named 'f' in the global namespace")),
+                         {"f": "not declared", "g": "same"})
+        # A name that the compiler replaced by a similar one was not compared, in either order of the messages.
+        gone = message("f", "no member named 'f' in the global namespace; did you mean 'g'?")
+        for more in (gone + message("f", differs), message("f", differs) + gone, gone + message("f", "anything")):
+            self.assertEqual(verdicts(more), {"f": "not declared", "g": "same"})
+        for reason in ("reference to overloaded function could not be resolved; did you mean to call it?",
+                       differs.replace("DIFFERS", "OTHER")):
+            self.assertEqual(verdicts(message("f", reason)), {"f": "cannot compare", "g": "same"})
+        self.assertEqual(check.judge("libx", {"f": "s", "g": "s", "h": "s"}, {"f": "same", "g": "not declared", "h": "cannot compare"},
+                                     lambda symbol, _: {"g": "no signature", "h": "differs"}[symbol]),
+                         ({"f": ("same", "-"), "g": ("not declared", "no signature"), "h": ("cannot compare", "differs")},
+                          ["libx: h: s differs from api_arm64.json"]))
+        self.assertEqual(verdicts("/ndk/usr/include/x.h:3:1: error: unknown type name 'y'\n"), {"f": "same", "g": "same"})
+        right = [i for i, (_, _, agrees) in enumerate(check.CONTROLS) if agrees]
+        self.assertEqual({check.CONTROLS[i][0] for i in right}, {"signature_check_control", "signature_check_enum_control"})
+        for broken in ("", *(controls + message(i, differs) for i in right), controls + "/tmp/t.cc:2:10: fatal error: 'a.h' file not found\n"):
+            with self.assertRaises(ValueError):
+                check.verdicts(broken, "t.cc", owners)
+        # A known difference is one exact row that still differs, and nothing more.
+        row, known = "auto(void*, int32_t) -> void", {("libx", "f"): ("auto(void*, int32_t) -> void", "length")}
+        def judged(rows_, found, lib="libx"):
+            results, wrong = check.judge(lib, rows_, found, lambda *_: "no signature", known)
+            return {symbol: header for symbol, (header, _) in results.items()}, wrong
+        self.assertEqual(judged({"f": row, "g": row}, {"f": "differs", "g": "same"}),
+                         ({"f": "known difference", "g": "same"}, []))
+        self.assertEqual(judged({"g": row}, {"g": "same"}, "liby")[1], [])
+        for rows_, found, message_ in (
+                ({"f": "auto(void*, int64_t) -> void"}, {"f": "differs"}, "f: auto(void*, int64_t) -> void differs"),
+                ({"g": row}, {"g": "same"}, "f: no longer the known difference: no such row"),
+                ({"f": row}, {"f": "same"}, "f: no longer the known difference"),
+                ({"f": row}, {"f": "not declared"}, "f: no longer the known difference"),
+                ({"f": row, "g": row}, {"f": "differs", "g": "differs"}, "g: auto(void*, int32_t) -> void differs")):
+            with self.subTest(rows=rows_, found=found):
+                self.assertIn(message_, "\n".join(judged(rows_, found)[1]))
+        self.assertEqual({key: (check.table_rows((check.API / key[0] / check.TABLE).read_text())[key[1]])
+                          for key in check.KNOWN}, {key: row for key, (row, _) in check.KNOWN.items()})
+        # The fallback, on the real files: nothing differs, and a changed row does.
+        total = unsettled = 0
+        for lib in check.LIBS:
+            rows_ = check.table_rows((check.API / lib / check.TABLE).read_text())
+            api = json.loads((check.API / lib / "proxy/api_arm64.json").read_text())
+            total += len(rows_)
+            unsettled += sum(check.platform_verdict(api, name, text) == "no signature" for name, text in rows_.items())
+            self.assertEqual([name for name, text in rows_.items() if check.platform_verdict(api, name, text) == "differs"], [])
+        self.assertEqual((total, unsettled), (3560, 26))
+        for changed in ("auto(void*, int32_t) -> void", "auto(int64_t) -> void", "auto(void*) -> int32_t"):
+            android = json.loads((check.API / "libandroid/proxy/api_arm64.json").read_text())
+            self.assertEqual(check.platform_verdict(android, "AAsset_close", "auto(void*) -> void"), "same")
+            self.assertEqual(check.platform_verdict(android, "AAsset_close", changed), "differs")
+
+    def test_every_variable_has_expected_contents(self):
+        from upstream import resolve
+        here = Path(__file__).resolve().parent
+        listed = {key for name in ("checked.txt", "not-yet-tested.txt")
+                  for key in names((here / name).read_text(), name) if key.startswith("var:")}
+        self.assertEqual(listed, set(resolve.variables()))
+        self.assertFalse(resolve.selected() & resolve.candidates())
+
+    def test_candidate_lookups_are_kept_apart_from_required_ones(self):
+        from unittest import mock
+        from upstream import check, resolve
+        required = {"resolve:libm:powf"}
+        waiting = {"resolve:libneuralnetworks:a", "resolve:libneuralnetworks:b", "resolve:libvulkan:c",
+                   "resolve:libvulkan:d"}
+        def run(broken):
+            pushed = {}
+            def adb(*cmd, timeout=0, log=None):
+                if cmd[0] == "push":
+                    pushed[cmd[2]] = Path(cmd[1])
+                if cmd[1] == "sha256sum":
+                    path = pushed[cmd[2]]
+                    return ("probe" if path.name == "resolve-probe" else
+                            hashlib.sha256(path.read_bytes()).hexdigest()) + "  file\n"
+                if cmd[0] != "shell" or not str(cmd[1]).endswith("/resolve-probe"):
+                    return ""
+                keys = [line.split("\t")[0] for line in pushed[cmd[2]].read_text().splitlines()]
+                lines = [f"C_RESOLVE\t{key}\t{'0' if key.endswith(':d') else '10'}\t{cmd[3]}.so\n"
+                         for key in keys if key.split(":")[1] == cmd[3]]
+                if cmd[3] == broken:
+                    (out / log).write_text(lines[0] + "Aborted")
+                    raise ValueError("adb shell returned 134")
+                return "".join(lines)
+            with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch.object(check, "checked_artifacts", return_value=(None, {"resolve-probe": "probe"})), \
+                    mock.patch.object(check, "restart_adbd"), \
+                    mock.patch.object(resolve, "selected", return_value=required), \
+                    mock.patch.object(resolve, "candidates", return_value=waiting):
+                out = Path(temp)
+                values = check.run_resolve(out, out, adb, lambda: 1)
+                report = [line.split("\t")[:2] for line in (out / "resolve-candidates.tsv").read_text().splitlines()]
+                return values, dict(report)
+        values, report = run("libneuralnetworks")
+        self.assertEqual(values, {key: resolve.expected(key) for key in required})
+        self.assertEqual(report, {"resolve:libneuralnetworks:a": "match", "resolve:libneuralnetworks:b": "missing",
+                                  "resolve:libvulkan:c": "match", "resolve:libvulkan:d": "differs"})
+        with self.assertRaisesRegex(ValueError, "134"):
+            run("libm")
+
     def test_upstream_requires_actual_case_and_value(self):
         from upstream import check
         complete = b'<testsuites><testsuite><testcase name="F" classname="S" status="run" result="completed"/></testsuite></testsuites>'
@@ -1201,7 +1503,8 @@ class CoveragePolicy(unittest.TestCase):
         self.assertEqual(changed.count('"libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"'), 1)
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/dynamic-manifest.json results/dynamic", workflow)
-        self.assertIn("mock:builder custom-activity proc remaining-callback aggregate-return; do", workflow)
+        self.assertIn("mock:builder custom-activity proc remaining-callback aggregate-return "
+                      "from-other-cases from-host-test whole-suite; do", workflow)
         # Both follow-up generators modify the same test-only module; after
         # integration neither may hide the other's source or selected keys.
         from remaining_forwarding import selected as remaining_selected, add_test_sources as add_remaining
@@ -1564,7 +1867,8 @@ class CoveragePolicy(unittest.TestCase):
         self.assertNotIn('"digitalis_ci_remaining_libneuralnetworks.cc"', changed)
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("artifacts/remaining-manifest.json results/remaining", workflow)
-        self.assertIn("custom-activity proc remaining-callback aggregate-return; do", workflow)
+        self.assertIn("custom-activity proc remaining-callback aggregate-return "
+                      "from-other-cases from-host-test whole-suite; do", workflow)
 
     def test_custom_receipts_exact_vector_count_and_separate_methods(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))

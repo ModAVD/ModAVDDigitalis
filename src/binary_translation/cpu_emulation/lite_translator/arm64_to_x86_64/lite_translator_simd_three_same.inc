@@ -2287,6 +2287,14 @@
             as_.Pcmpeqw(xm_corner, x_min);
             as_.Pand(xn_corner, xm_corner);
             as_.Pxor(xn, xn_corner);
+            Register qc_mask = AllocTempReg();
+            if (!success()) return;
+            as_.Pmovmskb(qc_mask, xn_corner);
+            as_.Testl(qc_mask, args.q ? int32_t{0xffff} : int32_t{0x00ff});
+            auto* exact = as_.MakeLabel();
+            as_.Jcc(Assembler::Condition::kZero, *exact);
+            SetFpsrQc();
+            as_.Bind(exact);
             if (!args.q) MaskLow64(xn);
             StoreVReg(args.rd, xn);
             return;
@@ -2315,6 +2323,14 @@
           as_.Pcmpeqw(xm_corner, x_min);
           as_.Pand(xn_corner, xm_corner);
           as_.Pxor(xn, xn_corner);            // INT16_MIN ^ 0xFFFF = INT16_MAX
+          Register qc_mask = AllocTempReg();
+          if (!success()) return;
+          as_.Pmovmskb(qc_mask, xn_corner);
+          as_.Testl(qc_mask, args.q ? int32_t{0xffff} : int32_t{0x00ff});
+          auto* exact = as_.MakeLabel();
+          as_.Jcc(Assembler::Condition::kZero, *exact);
+          SetFpsrQc();
+          as_.Bind(exact);
           if (!args.q) MaskLow64(xn);
           StoreVReg(args.rd, xn);
           return;
@@ -2381,6 +2397,14 @@
 
           // Apply corner mask: INT32_MIN ^ 0xFFFFFFFF = INT32_MAX.
           as_.Pxor(xp_lo, corner);
+          Register qc_mask = AllocTempReg();
+          if (!success()) return;
+          as_.Pmovmskb(qc_mask, corner);
+          as_.Testl(qc_mask, args.q ? int32_t{0xffff} : int32_t{0x00ff});
+          auto* exact = as_.MakeLabel();
+          as_.Jcc(Assembler::Condition::kZero, *exact);
+          SetFpsrQc();
+          as_.Bind(exact);
 
           if (!args.q) MaskLow64(xp_lo);
           StoreVReg(args.rd, xp_lo);

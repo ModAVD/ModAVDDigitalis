@@ -6,6 +6,7 @@ import random
 from pathlib import Path
 import re
 import rounding_inputs
+import word_lists
 
 # Keep every shard below the Actions time budget without fragmenting instruction
 # forms into separate CI jobs. Each word has exactly one stable owner.
@@ -93,12 +94,14 @@ def inventory(rows):
     # The reviewed one-reference-only failures stay pending, rather than being
     # accepted as numerical comparisons. Keep synthesis and chain selection on
     # the original complete set so a deferred head cannot create a new chain.
-    deferred = set()
-    for line in Path(__file__).with_name("deferred-encodings.txt").read_text().splitlines():
-        if line and not line.startswith("#"):
-            word, _, reason = line.split(maxsplit=2)
-            if reason.startswith("vector-single-reference-"):
-                deferred.add(word)
+    deferred = {word for word, (_, reason) in word_lists.deferred().items()
+                if reason.startswith("vector-single-reference-")}
+    # The same for the words that are not tested on purpose. Each must still be one of ours.
+    excluded = {word for word, (name, scope, _) in word_lists.not_tested().items()
+                if scope != "scenario" and in_scope(int(word, 16), name)}
+    if excluded - selected.keys():
+        raise ValueError(f"not-tested.tsv: unknown vector words {sorted(excluded - selected.keys())[:20]}")
+    deferred |= excluded
     if selected.keys() & deferred:
         heads = {w for cat in CATEGORIES
                  for key, w, _ in entries({w: f for w, f in selected.items()

@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Items that other cases of the same run establish. The list is derived.tsv."""
+import json
+from pathlib import Path
+import re
+
+HERE = Path(__file__).resolve().parent
+PASSED = "passed"
+# These two items stand for a whole suite. They hold when every case that is run holds.
+AGGREGATES = {"apk": "app:ndk-tests-apk", "ndk": "program:ndk-program-tests-dynamic"}
+HOST_REPORT = "host-test-reports/berberis_arm64_host_tests"
+
+
+def rows(path=None):
+    result = {}
+    for line in (path or HERE / "derived.tsv").read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) != 5:
+            raise ValueError(f"Malformed derived item: {line}")
+        key, suite, cases, call, reason = cols
+        cases = cases.split(",")
+        if (key in result or not key.startswith("forward:") or suite not in {"ndk", "host"}
+                or any(not re.fullmatch(r"\w+\.\w+", case) for case in cases) or len(set(cases)) != len(cases)
+                or not re.fullmatch(r"\w+|-", call) or not reason.strip()):
+            raise ValueError(f"Malformed or duplicate derived item: {line}")
+        result[key] = {"suite": suite, "cases": cases, "call": call}
+    return result
+
+
+def keys():
+    return set(rows()) | set(AGGREGATES.values())
+
+
+def verify_sources(bt, listed=None):
+    """Each named case still exists, and its file still calls the function."""
+    roots = {"ndk": bt / "tests/ndk_program_tests", "host": bt / "android_api/digitalis_extra_proxy"}
+    texts = {suite: [re.sub(r"/\*.*?\*/|//[^\n]*", "", path.read_text(), flags=re.S)
+                     for path in sorted(root.rglob("*.cc"))] for suite, root in roots.items()}
+    for key, row in (rows() if listed is None else listed).items():
+        for case in row["cases"]:
+            group, name = case.split(".")
+            found = [text for text in texts[row["suite"]]
+                     if re.search(rf"\bTEST(?:_F)?\(\s*{group}\s*,\s*{name}\s*\)", text)]
+            if len(found) != 1:
+                raise ValueError(f"{key}: expected one source file for {case}, found {len(found)}")
+            if row["call"] != "-" and not re.search(rf"\b{row['call']}\s*\(", found[0]):
+                raise ValueError(f"{key}: {case} no longer calls {row['call']}")
+
+
+def host_result(report, case):
+    """PASSED only for one clean result of this unit test in a finished, successful report."""
+    try:
+        text = report.with_suffix(".txt").read_text(errors="replace")
+        code = report.with_suffix(".exit").read_text().strip()
+    except OSError as error:
+        return f"no host test report: {error}"
+    if code != "0":
+        return f"host tests exit {code}"
+    ends = re.findall(rf"^\[ +(OK|FAILED|SKIPPED) +\] {re.escape(case)} \(\d+ ms\)$", text, re.M)
+    return PASSED if ends == ["OK"] else f"results: {ends}"
+
+
+def receipts(directory, image, results, failed_platform, wanted):
+    """One ordinary receipt per item, recomputed from the receipts of the cases it stands on."""
+    from upstream import check
+
+    def upstream(suite, case):
+        key = check.case_key(suite, case)
+        row = results.get(key)
+        if row is None or key in failed_platform or row["status"] != "observed":
+            return f"not measured: {row['status'] if row else 'no receipt'}"
+        return row["actual"]
+
+    listed = rows()
+    for key in sorted(wanted):
+        if key in listed:
+            suite, cases = listed[key]["suite"], listed[key]["cases"]
+        else:
+            suite = next(name for name, item in AGGREGATES.items() if item == key)
+            manifest = json.loads(
+                (directory / f"android-{image}-upstream-{suite}" / "upstream-manifest.json").read_text())
+            cases = check.active_names(manifest, suite)
+        if suite == "host":
+            expected = {case: PASSED for case in cases}
+            actual = {case: host_result(directory / HOST_REPORT, case) for case in cases}
+        else:
+            expected = {case: {"case": case, "gtest": "passed"} for case in cases}
+            actual = {case: upstream(suite, case) for case in cases}
+        yield {"entry": key, "expected": expected, "actual": actual, "status": "observed"}

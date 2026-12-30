@@ -9,6 +9,45 @@ the Digitalis jobs consume. Native and QEMU compare bit-for-bit when both
 succeed. A native SIGILL is eligible for QEMU fallback; other native failures
 are not silently accepted.
 
+## The Arm machines
+
+GitHub gives every `ubuntu-24.04-arm` job one of several machines, so the shards of one
+run have different ones. Two kinds were seen in 957 jobs of 79 runs from 27 to 29 December 2026:
+
+| CPU part | Core | HWCAP | HWCAP2 | Share of the jobs |
+|---|---|---|---|---:|
+| 0xd49 | Neoverse N2 | 0xeeffffff | 0x73f7 | about 3 in 4 |
+| 0xd84 | Neoverse V3 | 0xeeffffff | 0x1973f7: also RNG, ECV and AFP | about 1 in 4 |
+
+The native answers of both were compared for every scheduled test. They differ in two places:
+
+- 45 ADDG and SUBG words with bits [15:14] not zero. 0xd49 raises SIGILL, 0xd84 ignores
+  the bits. The architecture allows both, so the words are in `not-tested.tsv`.
+- The five RNDR and RNDRRS words. Only 0xd84 has them. There Arm and QEMU are both
+  references, on 0xd49 only QEMU is. The guest has to pass the same status check either way.
+
+Everything else has the same values, or SIGILL on both. CHKFEAT, PACM and WFI have no 0xd84 run
+yet. The older reports of `sys-traps` and `sys-isolated` do not name their machine, but all 73 and
+53 of them agree. The program references do not name it either: 114 of 115 passed every check, and
+one lost a race between two threads in a futex test that has been corrected since.
+
+A test must not depend on the machine that a run happens to get:
+
+- Every native report has the CPU part and the HWCAP words of its machine. The summary
+  starts with the machine of each category. The program tests keep theirs in
+  `machine.json` of the `programs-reference` artifact and in the step summary.
+- `native-sigill.tsv` lists the tests where Arm raises SIGILL: always, or only on a
+  machine that does not declare a named feature. The summary compares it with the native
+  reports. A machine that disagrees fails the summary, which names the test, the CPU part
+  and both results. A new test that Arm refuses needs a row there.
+- A word belongs in `not-tested.tsv` if the architecture leaves its result open. If it
+  depends on a feature, its row names the feature. Running the job again until it gets the
+  other machine is not a fix.
+
+143 LDXR, LDXP and STXR words have a field that should be one and is not. The architecture
+leaves these open too, but both machines and QEMU give the same values, so they stay tested.
+Should another machine disagree, they belong in `not-tested.tsv`.
+
 ## Integer batches
 
 The first batch covered unshifted register ADD. The second introduces a
@@ -88,14 +127,26 @@ known error all fail the corresponding shard. Negative controls exercise actual
 wrong values, missing heavy evidence and a missing backlog entry.
 
 The coverage artifact includes a per-mode table, source, tier and timing
-receipts and an exact pending.tsv. not-yet-tested.txt is a monotonically
-shrinking inventory of corpus encodings left to measure. Decoder reports allow
-separating supported-pending from decoder-undefined-but-not-execution-tested.
+receipts and an exact pending.tsv. Every corpus encoding is in exactly one place:
+the comparison plan, `not-yet-tested.txt`, `not-tested.tsv` or
+`covered-elsewhere.tsv`. `word_lists.py` holds the rules, the reference jobs and the
+summary apply them, and `negative-inventory.py` shows that a dropped or doubled
+word is refused.
+
+- `not-yet-tested.txt` is a monotonically shrinking inventory of corpus encodings
+  left to measure. Decoder reports allow separating supported-pending from
+  decoder-undefined-but-not-execution-tested.
+- `not-tested.tsv` has the encodings this suite will not test, each with its reason:
+  a field that should be one or zero is not, or registers overlap, so the architecture
+  leaves the result open; the extension is not declared to the guest; EL0 may not use the
+  encoding. A word that was tested before cannot move there. These words are not passes.
+- `covered-elsewhere.tsv` has the words that another suite of the same run executes,
+  with the item that covers them. It holds `SVC #0`, which every program test uses.
+
 An encoding counts as tested when every mode either returned compared values or
 raised a confirmed undefined exception; missing support is listed, never a pass. deferred-encodings.txt
-lists the words outside that inventory with the reason for each: scheduled
-trap checks, PACGA (property only), MTE signal frames and memory or vector
-forms that still lack a complete result.
+lists the generated words outside the corpus that still lack a complete result, with the
+reason for each: PACGA (property only), MTE signal frames and FP8 forms.
 
 ## Crypto and EL0 state
 
@@ -180,7 +231,9 @@ also participates, a pass demonstrates the complete publication sequence, not
 that an individual cache instruction alone invalidates a translation. PAC
 HINTs operate only on valid test pointers: sign/authenticate in one process,
 compare the recovered value and preserved registers. They never compare raw
-signature bits from different keys. WFE consumes a pre-set local event.
+signature bits from different keys. WFE consumes a pre-set local event. WFI, CHKFEAT
+and PACM must leave the whole state unchanged: Linux lets EL0 run WFI and skips it, and
+the other two do nothing without their extension.
 
 The reserved DP1 samples are an explicit finite family (opcodes 9–63, W and
 X, Rd=0, Rn=1), not arbitrary instruction streams. They require a signal
@@ -285,7 +338,7 @@ SIGILL。含消费链在内，每种模式均复测了 239 个用例、130,161 �
 ### Interpreting pending and known results
 
 The per-word reasons in `a7-pending.tsv` are unresolved work, not passes.
-The original corpus entries also stay in `not-yet-tested.txt`; synthetic
+The original corpus entries also stay in `not-yet-tested.txt`, except SVC; synthetic
 deferred words stay in `deferred-encodings.txt`. A timeout, missing tier
 receipt or lack of a common reference is not a confirmed implementation bug.
 A known discrepancy is keyed by a full observed frame and exact mode. A
@@ -366,8 +419,8 @@ reject a deliberately corrupted result. The two four-thread LSE histories
 (`threads-add`, `threads-swap`) and the full ordering case (`ordering`) also
 require successful pthread joins. They timed out in run 52261336787 with all
 workers done, because `clone3` lost `child_tid`; they are required since that is
-fixed. Tagged anonymous memory remains pending in `memory-aux-pending.tsv` with
-its original fixture and predicate.
+fixed. Tagged anonymous memory is not tested (`not-tested.tsv`) until the translator
+declares MTE; its fixture and predicate stay.
 A missing MTE HWCAP is explicitly unavailable, **not** a successful tagged
 memory run. The ordinary MTE instruction probes on a normal mapping cover a
 different condition. The same static Linux executable is used everywhere.
@@ -409,6 +462,55 @@ tier and its evidence basis; unreviewed fields are reported explicitly.
 SP、状态字段和 V 寄存器分别按名字），只记录不同具体数值、不单独判红。新字段仍报红，
 已有随机错并不算数值通过，也不放宽真实执行档的判据。JSON 保存完整输入、期望、实际和档位证据。
 
+### Undeclared extensions that run instead of raising SIGILL
+
+The guest declares FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, LSE and CPUID. An
+encoding of any other extension must raise SIGILL. For 335 memory encodings it does
+not. The decoder does not look at the bits that tell the extension apart, and runs the
+word as an older instruction: `LDAPUR B8,[X3,#-48]`, for example, runs as `LDR S8`
+(literal).
+`memory-known-outcomes.tsv` lists them, and `known_outcomes.py` has the rules:
+
+| Extension | Encodings | What happens | References |
+|---|---:|---|---|
+| FEAT_LSUI, FEAT_LRCPC3 | 273 | a value comes back | Arm and QEMU raise SIGILL |
+| FEAT_LRCPC3 (SIMD LDAPUR/STLUR) | 28 | the guest ends with SIGSEGV | Arm and QEMU raise SIGILL |
+| FEAT_LSE128, FEAT_MOPS | 25 | the value differs | QEMU only, the Arm runner lacks both |
+| FEAT_MOPS | 9 | the guest ends with SIGSEGV | QEMU only |
+
+The 17 SIMD words in `memory-a9-known-returns.tsv` are the same error. Each row gives
+the outcome exactly: the hash of the returned record, of both sets of records, or the
+signal with its PC and address. All three modes gave the same one in run 52261336787.
+For the 301 rows where Arm and QEMU raise SIGILL, each mode runs the encoding once, with
+the first fixed input and without warming up. Two-gear then has not optimized it yet, so
+**what the optimizer does with these encodings is not tested.**
+A different outcome, a correct one, a missing one or a lost reference turns the job
+red, and the summary computes every outcome again from the receipts.
+
+When the translator raises SIGILL for these encodings, the job turns red once and the
+list changes in the same pull request:
+
+- 301 rows with both references behind them are removed. The words then pass the ordinary
+  check that all three saw SIGILL.
+- For the 34 rows with QEMU alone the outcome becomes `undefined`. The run then requires
+  SIGILL at the encoding in all three modes and a guest that does not declare the
+  extension. This is reported apart, never as a value pass. For 15 of the 21 MOPS rows,
+  the main and epilogue instructions, SIGILL may come at the first instruction of their
+  group, as on an Arm CPU without the feature; the encoding itself is then not reached,
+  and the summary says how many those are.
+
+The 17 words of `memory-a9-known-returns.tsv` need the same; `a9_memory.py` has their fixed
+number. Applications that look at HWCAP do not reach these encodings.
+
+36 STTXR/STLTXR words have the same error, but their old results predate the
+correction of CLREX (#75), which changes them. They stay pending. Each run records what
+they do now in `memory-pending-observations.tsv` without judging it.
+
+45 ADDG and SUBG words were in this list until the Arm runners were found to disagree
+about them. Bits [15:14] of both instructions should be zero, and in these words they are
+not. The architecture leaves the result open then: CPU part 0xd49 raises SIGILL, 0xd84
+ignores the two bits. The guest may do either, so the words are in `not-tested.tsv`. ADDG and SUBG with the bits at zero stay tested.
+
 ### A3 closeout and exact unfinished inventory
 
 The completed run 52261336787 measured 26,901 variant/mode observations.
@@ -421,7 +523,9 @@ suspected errors); nine MOPS words with a QEMU value but guest SIGSEGV
 (suspected errors), and 228 with insufficient execution-tier evidence.
 See [the A9 retest](A9-memory.md) for what is scheduled on the current baseline.
 These historical results are **not** known-value passes. The corpus words return to
-not-yet-tested.txt and synthetic words to deferred-encodings.txt. Once
+not-yet-tested.txt and synthetic words to deferred-encodings.txt. Today the 124 words with
+only a native value and 45 ADDG and SUBG words are in not-tested.tsv, and memory-pending.tsv also keeps the reserved ELF
+place of words that are not tested. Once
 memory-pending.tsv and memory-aux-pending.tsv exist in the actual Git
 baseline, the synthetic raw-word identifiers and auxiliary category/case
 identifiers may only shrink; changing a recorded reason is allowed, adding

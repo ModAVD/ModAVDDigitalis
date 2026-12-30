@@ -7,9 +7,6 @@ inputs:
   android-mocks-only:
     description: Compile only the separate Android forwarding host test fixture, never shipping artifacts
     default: 'false'
-  android-c9-group:
-    description: Optional isolated ordinary C9 test group (jni, egl0, egl1, vulkan)
-    default: ''
   artifact-retention-days:
     description: Retention for the build's diagnostic artifacts (0 uses the repository default)
     default: '0'

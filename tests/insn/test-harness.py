@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fast independent QEMU test of the probe protocol before the expensive component build."""
 import argparse
+import re
 import subprocess
 from pathlib import Path
 import tempfile
@@ -204,6 +205,170 @@ for current,base in (({"one","new"},{"one","two"}),
     try: memory.check_pending_baseline(current,base,"protocol fixture")
     except ValueError: pass
     else: raise ValueError("pending baseline growth accepted")
+
+def word_list_checks():
+    # The word lists: every corpus word once, and no way out of the plan for a word that was tested.
+    import word_lists
+    def refused(message,call,*arguments):
+        try: call(*arguments)
+        except ValueError as error:
+            if message not in str(error): raise ValueError(f"unclear refusal: {error}")
+        else: raise ValueError("word list error accepted: "+message)
+    rest={"00000001":"a","00000002":"b","00000003":"c"}
+    one,two,three=({word:name} for word,name in rest.items())
+    word_lists.check_partition(rest,one,two,three)
+    refused("missing-not-listed=['00000003']",word_lists.check_partition,rest,one,two,{})
+    refused("tested-but-listed=['00000004']",word_lists.check_partition,rest,{**one,"00000004":"d"},two,three)
+    refused("other-name=['00000001']",word_lists.check_partition,rest,{"00000001":"z"},two,three)
+    refused("listed as pending and as not tested",word_lists.check_partition,rest,rest,two,{})
+    refused("listed as pending and as covered elsewhere",word_lists.check_partition,rest,rest,{},three)
+    word_lists.check_transition(one,rest,two,{},three)
+    word_lists.check_transition({**one,**two},one,{},two)
+    refused("pending list grew",word_lists.check_transition,rest,one,{},{})
+    refused("tested before, now not run here: ['00000002']",word_lists.check_transition,one,one,two,{})
+    refused("tested before, now not run here: ['00000003']",word_lists.check_transition,one,one,{},{},three)
+    word_lists.check_synthetic_transition(two,{},two)
+    refused("tested before",word_lists.check_synthetic_transition,two,one,three)
+    listed=word_lists.not_tested()
+    assert set(kind for _,kind,_ in listed.values())==word_lists.SCOPES and all(len(reason)>20 for _,_,reason in listed.values())
+    assert not listed.keys()&word_lists.deferred().keys() and not listed.keys()&word_lists.elsewhere().keys()
+    import json
+    programs=Path(__file__).resolve().parent.parent/"programs"
+    covered=set(re.findall(r'"([a-z]+/[^"]+)"',(programs/"expectations.json").read_text()))
+    open_items=set((programs/"not-yet-tested.txt").read_text().splitlines())
+    for word,(name,case,_) in word_lists.elsewhere().items():
+        if case not in covered or case in open_items: raise ValueError(f"{word}: {case} is not measured by the program tests")
+
+    # Known errors of undeclared extensions: only the exact outcome, against the exact references, counts.
+    import hashlib
+    import known_outcomes
+    payload=bytes(range(64))
+    entry={"key":"e8000820","word":"e8000820","pc":0x401000}
+    def listed_row(reference,outcome): return {"reference":reference,"outcome":outcome}
+    row={"actual_result":payload.hex()}
+    known=listed_row(known_outcomes.DUAL,"returned "+hashlib.sha256(payload).hexdigest())
+    def accepted(row,known,source=None,kind="dual-sigill",entry=entry):
+        return known_outcomes.accepts(row,entry,source or known["reference"],kind,known)
+    assert accepted(row,known)
+    assert not accepted({"actual_result":(b"\x01"+payload[1:]).hex()},known)      # another value
+    assert not accepted({**row,"signal":-11},known)                                # a signal instead
+    assert not accepted({},known) and not accepted(row,known,kind=None)             # nothing, or a lost reference
+    assert not accepted(row,known,source="native+qemu",kind="value")
+    assert not accepted(row,known,entry={**entry,"key":"e8000820-consumer"})
+    fault={"number":11,"address":0x401000+0x500,"pc":0x401000}
+    known=listed_row(known_outcomes.DUAL,"signal 11 pc+0 address pc+1280")
+    assert accepted({"terminal_fault":fault},known)
+    for change in ({"number":4},{"address":0x401504},{"pc":0x401004}):
+        assert not accepted({"terminal_fault":{**fault,**change}},known)
+    assert not accepted(row,known)                                                  # a value instead of the signal
+    known=listed_row("qemu","signal 11 pc+0 address 0x191")
+    assert accepted({"terminal_fault":{**fault,"address":0x191}},known,kind="value")
+    assert not accepted({"terminal_fault":{**fault,"address":0x192}},known,kind="value")
+    first,second=hashlib.sha256(b"q").hexdigest(),hashlib.sha256(b"g").hexdigest()
+    known=listed_row("qemu",f"values {first} {second}")
+    row={"reference_value_sha256":first,"actual_value_sha256":second}
+    assert accepted(row,known,kind="value")
+    assert not accepted({**row,"actual_value_sha256":first},known,kind="value")     # now right: no longer this error
+    assert not accepted({**row,"tier_evidence_errors":["missing"]},known,kind="value")
+    with tempfile.TemporaryDirectory() as tmp:
+        table=Path(tmp)/"rows.tsv"
+        good=f"e8000820\tstp\tFEAT_X\t{known_outcomes.DUAL}\treturned {first}\n"
+        table.write_text(good); assert len(known_outcomes.read(table))==1
+        for bad in (good+good,good.replace("returned","values"),good.replace(known_outcomes.DUAL,"qemu"),
+                    good.replace(known_outcomes.DUAL,"native"),good.replace("FEAT_X",""),good.replace(first,"any"),
+                    f"e8000820\tstp\tFEAT_X\tqemu\tvalues {first} {first}\n"):
+            table.write_text(bad)
+            refused("malformed",known_outcomes.read,table)
+    assert len(known_outcomes.ROWS)==335
+    # After a fix: a listed encoding that only QEMU runs may be refused, while its extension is not declared.
+    def refusing(entry,fault,**changes):
+        row={"word":entry["word"],"pc":entry["pc"],"guest_fault_pc":fault["pc"],"guest_fault_word":fault["word"],"guest_fault_number":4,
+             "guest_fault_stage":"formal","process_exit":132,"signal":-4,"guest_fault_input":0,**changes}
+        return check.guest_refusal(row,entry)
+    swp={"key":"19ba82a9","word":"19ba82a9","pc":0x401000,"chain":False}
+    prologue={"pc":0x401000,"word":"1d010443"}
+    copy={"key":"1d410443","word":"1d410443","pc":0x401004,"mops_prerequisites":[prologue],
+          "chain":{"leading":[".inst 0x1d010443"],"after":[".inst 0x1d810443"],"mops":True}}
+    assert refusing(swp,swp)=="encoding" and refusing(copy,copy)=="encoding" and refusing(copy,prologue)=="group"
+    assert refusing(swp,prologue) is None and refusing(copy,{**prologue,"pc":0x400ffc}) is None
+    assert refusing(copy,{**prologue,"word":"1d010444"}) is None
+    for change in ({"signal":None},{"process_exit":-9},{"guest_fault_stage":"warm"},{"guest_fault_input":1},{"guest_fault_number":11}):
+        assert refusing(swp,swp,**change) is None and refusing(copy,prologue,**change) is None
+    today={"presence":1,"hwcap":[2555,0,0,0]}                                      # no AT_HWCAP2 at all
+    listed_swp={"reference":"qemu","outcome":known_outcomes.UNDEFINED,"extension":"FEAT_LSE128"}
+    def right(entry=swp,source="qemu",kind="value",caps=today,refusal="encoding",listed=listed_swp):
+        return known_outcomes.confirms_undefined(entry,source,kind,caps,refusal,listed)
+    assert right() and right(caps={"presence":3,"hwcap":[2555,1<<43,0,0]})             # MOPS declared, not LSE128
+    assert not right(caps={"presence":3,"hwcap":[2555,1<<47,0,0]})                     # declared: refusing it is wrong
+    assert not right(caps=None) and not right(caps={"error":"no receipt"}) and not right(refusal=None)
+    assert not right(kind=None) and not right(source="native+qemu") and not right(entry={**swp,"key":"19ba82a9-consumer"})
+    assert not right(listed={**listed_swp,"outcome":f"values {'0'*64} {'1'*64}"})        # still listed as an error
+    assert not known_outcomes.accepts({"guest_fault_number":4},swp,"qemu","value",listed_swp)  # and never as a value
+    assert not any(known_outcomes.expects_undefined(key) for key in known_outcomes.ROWS)
+    with tempfile.TemporaryDirectory() as tmp:
+        table=Path(tmp)/"rows.tsv"
+        good="19ba82a9\tswppa\tFEAT_LSE128\tqemu\tundefined\n"
+        table.write_text(good); assert known_outcomes.read(table)["19ba82a9"]["outcome"]==known_outcomes.UNDEFINED
+        for bad in (good.replace("\tqemu\t",f"\t{known_outcomes.DUAL}\t"),good.replace("FEAT_LSE128","FEAT_LSUI"),
+                    good.replace("undefined","undefined 1")):
+            table.write_text(bad)
+            refused("malformed",known_outcomes.read,table)
+    error=check.TerminalGuestFault(terminal.strip())
+    assert error.fault=={"number":4,"address":0x403650,"pc":0x403650}
+    print("Word lists and exact known outcomes verified.")
+word_list_checks()
+
+def machine_checks():
+    # The Arm machine of a reference job: its receipt, and the list of its SIGILLs.
+    import machines
+    cpuinfo="".join(f"processor\t: {i}\nCPU implementer\t: 0x41\nCPU part\t: 0xd84\n\n" for i in range(4))
+    new=machines.parse(cpuinfo,[0xeeffffff,0x1973f7,None]); old=machines.parse(cpuinfo.replace("0xd84","0xd49"),[0xeeffffff,0x73f7,0])
+    assert new["part"]=="0xd84" and machines.valid(new) and machines.valid(old)
+    assert machines.has(new,"rng") and not machines.has(old,"rng")
+    assert "0xd84 (Neoverse V3)" in machines.describe(new) and "HWCAP2=0x1973f7" in machines.describe(new)
+    assert "not seen before" in machines.describe({**new,"part":"0xd4f"})
+    for bad in (None,{},machines.parse("model name: x86\n",[1,2,3]),{**new,"hwcap":[1,None,None]},{**new,"hwcap":[1,2]}):
+        assert not machines.valid(bad) and machines.compare("mem-order",bad,{},{})
+    listed={"00000001":None,"00000002":"rng"}
+    ill,value={"status":"native-unsupported"},{"status":"passed"}
+    same={"00000001":{"status":"native-mops-feature-unavailable"},"00000003":value}
+    assert machines.compare("c",old,{**same,"00000002":ill},listed)==[]
+    assert machines.compare("c",new,{**same,"00000002":value},listed)==[]
+    def one(machine,rows,*parts):
+        errors=machines.compare("c",machine,{**same,"00000002":value if machines.has(machine,"rng") else ill,**rows},listed)
+        if len(errors)!=1 or any(part not in errors[0] for part in parts): raise ValueError(f"machine difference not named: {errors}")
+    # Every way in which one machine can answer unlike the others is an error that names the word and the machine.
+    one(new,{"00000001":value},"c/00000001","gave a value on CPU part 0xd84")
+    one(old,{"00000003":ill},"c/00000003","raised SIGILL on CPU part 0xd49")
+    one(new,{"00000002":ill},"has rng","raised SIGILL")
+    one(old,{"00000002":value},"lacks rng","gave a value")
+    assert machines.compare("c",old,{"00000001":ill},listed)==["c/00000002: in native-sigill.tsv, but not in the native report"]
+    assert machines.compare("c",old,{**same,"00000001":{"status":"failed"},"00000002":ill},listed)==[]  # an error of its own
+    for machine,answer,text in ((old,ill,"QEMU is the only reference"),(new,value,"Arm and QEMU are the references")):
+        errors=[]
+        lines="\n".join(machines.report({"c":{"machine":machine,"rows":{**same,"00000002":answer}}},errors,{"c":listed}))
+        assert not errors and f"{machine['part']} (" in lines and ": c\n" in lines and text in lines
+    errors=[]; lines="\n".join(machines.report({"c":{"rows":{**same,"00000002":ill}},"d":None},errors,{"c":listed,"e":{}}))
+    assert errors==["c: no valid receipt of the Arm machine","d: no native report","e: in native-sigill.tsv, but not a category"]
+    assert all("- "+error in lines for error in errors)
+    with tempfile.TemporaryDirectory() as tmp:
+        table=Path(tmp)/"rows.tsv"; good="# note\nmem-order\t91818e90\talways\nsys-state-hints\td53b2400\trng\n"
+        table.write_text(good); assert machines.read(table)=={"mem-order":{"91818e90":None},"sys-state-hints":{"d53b2400":"rng"}}
+        for bad in (good+good,good.replace("always","sometimes"),good.replace("\trng",""),good.replace("91818e90","")):
+            table.write_text(bad)
+            try: machines.read(table)
+            except ValueError: pass
+            else: raise ValueError("malformed native SIGILL list accepted")
+    # The list itself: scheduled tests only, and none of the words with several right answers.
+    import descriptors, word_lists
+    corpus=oracle.read_corpus(oracle.HERE.parent.parent/"src/binary_translation/cpu_emulation/decoder/arm64_test/arm64_decoder_encodings.txt")
+    selected,_=descriptors.inventory(corpus)
+    for category,rows in machines.read().items():
+        if extra:=rows.keys()-{key for key,_,_ in descriptors.entries(selected,category)}:
+            raise ValueError(f"{category}: native SIGILL of a test that is not scheduled: {sorted(extra)[:20]}")
+        assert not rows.keys()&word_lists.not_tested().keys()
+    print("Arm machine receipts and the list of native SIGILLs verified.")
+machine_checks()
 
 with tempfile.TemporaryDirectory() as tmp:
     path=Path(tmp)

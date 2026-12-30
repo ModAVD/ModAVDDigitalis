@@ -1780,6 +1780,16 @@
           if (cnt_b != 0) {
             as_.Psllw(xn_b, cnt_b);
           }
+          const bool check_qc = cnt_b != 0 ||
+              args.opcode == Decoder::AdvSimdShiftImmOpcode::kSqshlu;
+          SimdRegister unbounded_b = no_simd_register;
+          Register qc_mask = no_register;
+          if (check_qc) {
+            unbounded_b = AllocTempSimdReg();
+            qc_mask = AllocTempReg();
+            if (!success()) return;
+            as_.Movdqa(unbounded_b, xn_b);
+          }
           if (is_signed_dst) {
             // SQSHL byte: clamp to [INT8_MIN, INT8_MAX].
             as_.Pcmpeqw(xclamp_b, xclamp_b);
@@ -1801,6 +1811,15 @@
             as_.Pcmpeqw(xclamp_b, xclamp_b);
             as_.Psrlw(xclamp_b, int8_t{8});
             as_.Pminsw(xn_b, xclamp_b);
+          }
+          if (check_qc) {
+            as_.Pcmpeqw(unbounded_b, xn_b);
+            as_.Pmovmskb(qc_mask, unbounded_b);
+            as_.Testl(qc_mask, int32_t{1});
+            auto* fits = as_.MakeLabel();
+            as_.Jcc(Assembler::Condition::kNotZero, *fits);
+            SetFpsrQc();
+            as_.Bind(fits);
           }
           // Width-truncate: keep only byte 0 of lane 0; zero Vd[127:8].
           // Mirrors the byte-granular upper-zero pattern below for H/S.
@@ -1871,13 +1890,13 @@
           as_.Shlq(candidate, cnt);
           as_.Movq(back, candidate);
           as_.Sarq(back, cnt);
-          // If back == a: no overflow → result is candidate.
-          // Else: result stays at the precomputed saturation target.
-          Assembler::Label* L_overflow = as_.MakeLabel();
+          // Reuse the same comparison for the selected result and QC.
+          auto* exact = as_.MakeLabel();
           as_.Cmpq(back, a);
-          as_.Jcc(Assembler::Condition::kNotEqual, *L_overflow);
-          as_.Movq(sat, candidate);
-          as_.Bind(L_overflow);
+          as_.Cmovq(Assembler::Condition::kEqual, sat, candidate);
+          as_.Jcc(Assembler::Condition::kEqual, *exact);
+          SetFpsrQc();
+          as_.Bind(exact);
           as_.Movq({.base = Assembler::rbp, .disp = vd_off}, sat);
           as_.Movq({.base = Assembler::rbp, .disp = vd_off + 8},
                    int32_t{0});
@@ -1939,11 +1958,19 @@
           as_.Shlq(candidate, cnt);
           as_.Movq(back, candidate);
           as_.Sarq(back, cnt);
-          Assembler::Label* L_lo_overflow = as_.MakeLabel();
           as_.Cmpq(back, a_lo);
-          as_.Jcc(Assembler::Condition::kNotEqual, *L_lo_overflow);
-          as_.Movq(sat, candidate);
-          as_.Bind(L_lo_overflow);
+          as_.Cmovq(Assembler::Condition::kEqual, sat, candidate);
+          if (args.q) {
+            // a_lo is dead: keep the first lane's saturation as a 0/1.
+            as_.Movq(a_lo, int32_t{0});
+            as_.Movq(back, int32_t{1});
+            as_.Cmovq(Assembler::Condition::kNotEqual, a_lo, back);
+          } else {
+            auto* exact = as_.MakeLabel();
+            as_.Jcc(Assembler::Condition::kEqual, *exact);
+            SetFpsrQc();
+            as_.Bind(exact);
+          }
           as_.Movq({.base = Assembler::rbp, .disp = vd_off}, sat);
           if (!args.q) {
             as_.Movq({.base = Assembler::rbp, .disp = vd_off + 8},
@@ -1959,11 +1986,15 @@
           as_.Shlq(candidate, cnt);
           as_.Movq(back, candidate);
           as_.Sarq(back, cnt);
-          Assembler::Label* L_hi_overflow = as_.MakeLabel();
           as_.Cmpq(back, a_hi);
-          as_.Jcc(Assembler::Condition::kNotEqual, *L_hi_overflow);
-          as_.Movq(sat, candidate);
-          as_.Bind(L_hi_overflow);
+          as_.Cmovq(Assembler::Condition::kEqual, sat, candidate);
+          as_.Movq(back, int32_t{1});
+          as_.Cmovq(Assembler::Condition::kNotEqual, a_lo, back);
+          as_.Testq(a_lo, a_lo);
+          auto* exact = as_.MakeLabel();
+          as_.Jcc(Assembler::Condition::kZero, *exact);
+          SetFpsrQc();
+          as_.Bind(exact);
           as_.Movq({.base = Assembler::rbp, .disp = vd_off + 8}, sat);
           return;
         }
@@ -2001,12 +2032,15 @@
           }
           // xt = neg_mask (0xFFFF / 0xFFFFFFFF / 0xFFFFFFFFFFFFFFFF
           // where xn < 0).
-          as_.Pandn(xt, xn);                   // xt = ~neg_mask & xn = pos_xn
-          as_.Movdqa(xn, xt);                  // xn := pos_xn for the rest
+          as_.Movdqa(xs, xt);
+          as_.Pandn(xs, xn);                   // xs = ~neg_mask & xn = pos_xn
+          as_.Movdqa(xn, xs);                  // keep xt as the negative mask
         }
 
-        // xs = xn << shift_count.
-        as_.Movdqa(xs, xn);
+        // xs already holds pos_xn for SQSHLU.
+        if (!is_sqshlu) {
+          as_.Movdqa(xs, xn);
+        }
         switch (esize_bits) {
           case 16: as_.Psllw(xs, cnt); break;
           case 32: as_.Pslld(xs, cnt); break;
@@ -2033,6 +2067,27 @@
           case 16: as_.Pcmpeqw(xm, xn); break;
           case 32: as_.Pcmpeqd(xm, xn); break;
           case 64: as_.Pcmpeqq(xm, xn); break;  // SSE4.1
+        }
+
+        if (shift_count != 0 || is_sqshlu) {
+          Register qc_mask = AllocTempReg();
+          if (!success()) return;
+          SimdRegister exact = xm;
+          if (is_sqshlu) {
+            as_.Pandn(xt, xm);                 // ~negative & exact shift
+            exact = xt;
+          }
+          const int32_t active_bytes = args.scalar ? esize_bits / 8 : (args.q ? 16 : 8);
+          const int32_t active = (int32_t{1} << active_bytes) - 1;
+          as_.Pmovmskb(qc_mask, exact);
+          if (active_bytes != 16) {
+            as_.Andl(qc_mask, active);
+          }
+          as_.Cmpl(qc_mask, active);
+          auto* fits = as_.MakeLabel();
+          as_.Jcc(Assembler::Condition::kEqual, *fits);
+          SetFpsrQc();
+          as_.Bind(fits);
         }
 
         // Build saturation value in xt.
@@ -2265,10 +2320,8 @@
         // exactly INT32_MAX, which is the correct signed-saturating
         // narrow result.
         //
-        // FPSR.QC is not updated here, mirroring the existing SQSHL .D
-        // scalar GPR fallback at `lite_translator.h:19880` — neither
-        // path sets QC.  This is perf-only and matches the historical
-        // behaviour of the interpreter-bailout path for these forms.
+        // For non-rounding narrow shifts reuse the existing clamp flags
+        // for QC. Rounding variants keep their existing handling.
         if (args.scalar && uses_signed_shift && src_bits == 64 &&
             !(is_rounding && is_saturating_signed_to_unsigned)) {
           const uint16_t immh_immb_local =
@@ -2322,9 +2375,21 @@
           as_.Movq(max_reg, clamp_max);
           as_.Cmpq(a, max_reg);
           as_.Cmovq(Assembler::Condition::kGreater, a, max_reg);
+          if (!is_rounding && narrow_rshift_local < 32) {
+            auto* fits = as_.MakeLabel();
+            as_.Jcc(Assembler::Condition::kLessEqual, *fits);
+            SetFpsrQc();
+            as_.Bind(fits);
+          }
           as_.Movq(min_reg, clamp_min);
           as_.Cmpq(a, min_reg);
           as_.Cmovq(Assembler::Condition::kLess, a, min_reg);
+          if (!is_rounding && (is_saturating_signed_to_unsigned || narrow_rshift_local < 32)) {
+            auto* fits = as_.MakeLabel();
+            as_.Jcc(Assembler::Condition::kGreaterEqual, *fits);
+            SetFpsrQc();
+            as_.Bind(fits);
+          }
           // Zero Vd, then overlay the saturated int32 in Vd[31:0].
           as_.Pxor(xzero, xzero);
           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xzero);
@@ -2551,6 +2616,11 @@
           }
           return;
         }
+        const bool check_scalar_qc = args.scalar && !is_rounding && uses_signed_shift &&
+            (is_saturating_signed_to_unsigned || narrow_rshift < src_bits / 2);
+        if (check_scalar_qc) {
+          as_.Movdqa(xmask, xn);
+        }
         if (is_saturating_signed) {
           // Clamp each src-element-wide lane to the signed dst range:
           //   dst 8:  [-128, 127] as signed 16-bit = [0xFF80, 0x007F].
@@ -2679,6 +2749,21 @@
               break;
             }
           }
+        }
+        if (check_scalar_qc) {
+          if (src_bits == 16) {
+            as_.Pcmpeqw(xmask, xn);
+          } else {
+            as_.Pcmpeqd(xmask, xn);
+          }
+          // Only lane zero contributes for a scalar. Every byte of an equal
+          // lane is all ones, so its first byte's sign bit is sufficient.
+          as_.Pmovmskb(r1, xmask);
+          as_.Testl(r1, int32_t{1});
+          auto* fits = as_.MakeLabel();
+          as_.Jcc(Assembler::Condition::kNotZero, *fits);
+          SetFpsrQc();
+          as_.Bind(fits);
         }
         // PSHUFB selectors: 0x80 in the upper 8 entries zeros the upper
         // 64 bits of the result; the lower 8 entries gather the bytes
