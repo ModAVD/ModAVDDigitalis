@@ -766,6 +766,7 @@ jobs:
           cp "$RUNNER_TEMP/android-custom-manifest.json" "$RUNNER_TEMP/android-forward-pack/custom-manifest.json"
           cp "$RUNNER_TEMP/android-dynamic-manifest.json" "$RUNNER_TEMP/android-forward-pack/dynamic-manifest.json"
           cp "$RUNNER_TEMP/android-remaining-manifest.json" "$RUNNER_TEMP/android-forward-pack/remaining-manifest.json"
+          cp "$RUNNER_TEMP/android-itf-manifest.json" "$RUNNER_TEMP/android-forward-pack/itf-manifest.json"
           cp "$DIGITALIS_WORK/aosp/.digitalis-sources.json" "$RUNNER_TEMP/android-forward-pack/sources.json"
       - name: Upload the Android forwarding test fixture
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -777,6 +778,7 @@ jobs:
             ${{ runner.temp }}/android-forward-pack/custom-manifest.json
             ${{ runner.temp }}/android-forward-pack/dynamic-manifest.json
             ${{ runner.temp }}/android-forward-pack/remaining-manifest.json
+            ${{ runner.temp }}/android-forward-pack/itf-manifest.json
             ${{ runner.temp }}/android-forward-pack/sources.json
           if-no-files-found: error
 
@@ -813,6 +815,9 @@ jobs:
       - name: Check remaining ordinary callback and aggregate-return values independently
         if: always() && steps.verified.outcome == 'success'
         run: python3 -I -B tests/android/mock/remaining_forwarding.py run signal-host artifacts/remaining-manifest.json results/remaining
+      - name: Call every OpenSL ES and OpenMAX AL interface method from ARM64 code
+        if: always() && steps.verified.outcome == 'success'
+        run: python3 -I -B tests/android/mock/itf_forwarding.py run signal-host artifacts/itf-manifest.json results/itf
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

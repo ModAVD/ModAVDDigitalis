@@ -1897,6 +1897,153 @@ class CoveragePolicy(unittest.TestCase):
         self.assertIsNotNone(verdicts(texts={shared: {"field": "empty"}})[shared])
         self.assertIsNotNone(verdicts(texts={callback: {"null": False}})[callback])
 
+    def test_interface_methods_are_the_listed_ones_and_generated_from_the_product(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        import custom_forwarding, d12_audio, d12_known, itf_forwarding, remaining_forwarding
+        from c9_receipts import validate_cpp_sources
+        found = itf_forwarding.all_interfaces()
+        plan = itf_forwarding.cases(found)
+        here = Path(__file__).parent
+        listed = {key for name in ("not-yet-tested.txt", "checked.txt")
+                  for key in names((here / name).read_text(), name) if key.startswith("itf:")}
+        self.assertEqual(set(plan), listed - set(d12_audio.ALL))
+        self.assertEqual([sum(key.startswith(f"itf:{lib}:") for key in plan) for lib in itf_forwarding.LIBS],
+                         [167, 62])
+        self.assertEqual(len({(spec["suite"], spec["test"]) for spec in plan.values()}), 229)
+        self.assertLessEqual(set(plan), d12_known.candidates())
+        self.assertFalse(set(plan) & (set(remaining_forwarding.attempt_cases()) | set(custom_forwarding.cases())))
+        files = itf_forwarding.sources(found, itf_forwarding.API, itf_forwarding.BT)
+        self.assertEqual(sorted(files), sorted(itf_forwarding.FILES))
+        self.assertEqual(validate_cpp_sources(files), 3)
+        text = "\n".join(files.values())
+        self.assertNotIn("DEFINE_INIT_PROXY_LIBRARY", text)
+        self.assertNotIn('#include "trampolines_arm64_to_x86_64-inl.h"', text)
+        for key, spec in plan.items():
+            self.assertEqual(text.count(f'"{key}"'), 1, key)
+            self.assertEqual(text.count(f"TEST_F({spec['suite']}, {spec['test']})"), 1, key)
+        # Each method of every table has a host function with a number of its own.
+        numbers = re.findall(r"\.table\.\w+ = &Itf\w+<(\d+), ", text)
+        self.assertEqual(len(numbers), len(set(numbers)))
+        self.assertEqual(len(numbers) + 2, sum(len(row["methods"]) for rows_ in found.values() for row in rows_))
+        # The product files are compiled as they are, except for the library entry point.
+        for lib in itf_forwarding.LIBS:
+            override = itf_forwarding.product_texts(lib, itf_forwarding.API, itf_forwarding.BT)[1]
+            self.assertIn(override, files[itf_forwarding.LIBS[lib]["out"]])
+        blueprint = (itf_forwarding.BT / "android_api/digitalis_extra_proxy/Android.bp").read_text()
+        module = remaining_forwarding.add_test_sources(custom_forwarding.add_test_sources(blueprint))
+        module = itf_forwarding.add_test_sources(module)
+        for name in itf_forwarding.FILES[1:]:
+            self.assertEqual(module.count(f'"{name}"'), 1)
+        with self.assertRaises(ValueError):
+            itf_forwarding.add_test_sources(custom_forwarding.add_test_sources(blueprint))
+
+        # The tables of the headers and the registrations must be the same.
+        lib, rows_ = next(iter(found.items()))
+        header = "".join(
+            f"struct {row['itf']}_;\nstruct {row['itf']}_ {{\n" + "".join(
+                f"  SLresult (*{method}) (\n    {row['itf']} self, /* in; */\n    SLuint32 *value\n  );\n"
+                for _, _, method in row["methods"]) + "};\n" for row in rows_)
+        declared = itf_forwarding.signatures(lib, rows_, [header])
+        self.assertEqual(declared["itf:libOpenSLES:SLSeek::SetLoop"], "SLSeekItf self, SLuint32 *value")
+        self.assertEqual(len(declared), sum(len(row["methods"]) for row in rows_))
+        for old, new in (("(*SetLoop)", "(*SetLoops)"), ("struct SLSeekItf_ {\n", "struct SLSeekItf_ {\n  int a;\n"),
+                         ("struct SLSeekItf_ {", "struct SLOtherItf_ {"),
+                         ("struct SLSeekItf_ {\n", "struct SLSeekItf_ {\n  void (*Added) (SLSeekItf self);\n")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                self.assertIn(old, header)
+                itf_forwarding.signatures(lib, rows_, [header.replace(old, new)])
+
+    def test_interface_method_results_count_only_from_their_raw_output(self):
+        # Made-up output for the parser and the gates. No binary runs here.
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        import d12_known, itf_forwarding
+        from unittest import mock
+        plan = itf_forwarding.cases()
+        good = [7, 1, 0x80000009, 0x1000, 0xffffffffffff92a5, 0xffffffffffff93a6, 5, 6, 7, 8, 9, 10, 0]
+
+        def changed(control, vector):
+            _, _, words = itf_forwarding.CONTROLS[control]
+            return [word ^ (words[i] or 0x30 + vector) if i in words else word for i, word in enumerate(good)]
+
+        def raw(key, actual=None, vectors=(0, 1)):
+            spec = plan[key]
+            name = f"{spec['suite']}.{spec['test']}"
+            encode = lambda words: "".join(f"{word:x}," for word in words)
+            lines, failed = [f"[ RUN      ] {name}"], False
+            for i in vectors:
+                got = actual(i) if actual else good
+                lines.append(f"C_ITF\t{key}\t{i}\t{encode(good)}\t{encode(got)}")
+                if got != good:
+                    failed = True
+                    lines.append("a/digitalis_ci_itf_common.h:12: Failure")
+            lines.append(f"[{'FAILED' if failed else 'OK':>8}  ] {name} (1 ms)")
+            return int(failed), "\n".join(lines) + "\n"
+
+        # A control counts only if exactly the planned words changed in both vectors.
+        for name, (key, _, words) in itf_forwarding.CONTROLS.items():
+            with self.subTest(control=name):
+                def problem(actual=None, vectors=(0, 1)):
+                    code, text = raw(key, actual, vectors)
+                    return itf_forwarding.control_problem(
+                        name, *itf_forwarding.measure(text, key, plan[key], code))
+                self.assertIsNone(problem(lambda i: changed(name, i)))
+                self.assertIsNotNone(problem())
+                self.assertIsNotNone(problem(lambda i: changed(name, i) if i else good))
+                self.assertIsNotNone(problem(lambda i: [*changed(name, i)[:-1], 1]))
+                self.assertIsNotNone(problem(lambda i: changed(name, i)[:-1]))
+                self.assertIsNotNone(problem(lambda i: changed(name, i), vectors=(0,)))
+                if None not in words.values():
+                    first = next(iter(words))
+                    self.assertIsNotNone(problem(
+                        lambda i: [word ^ (2 if j == first else 0) for j, word in enumerate(changed(name, i))]))
+
+        wrong = "itf:libOpenSLES:SLSeek::GetLoop"
+
+        def job(broken=(), controls=True, entries=None):
+            def execute(root, spec, log, control=None):
+                key = next(key for key, value in plan.items() if value == spec)
+                actual = None
+                if control:
+                    name = next(name for name, row in itf_forwarding.CONTROLS.items() if row[1] == control)
+                    actual = (lambda i: changed(name, i)) if controls else None
+                elif key in broken:
+                    actual = lambda i: [*good[:-1], 3]
+                code, text = raw(key, actual)
+                log.write_text(text)
+                return code, text
+            with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch.object(itf_forwarding, "execute", execute), \
+                    mock.patch.object(d12_known, "load", return_value=(entries or {}, "")):
+                out = Path(temp)
+                manifest = out / "plan.json"
+                manifest.write_text(json.dumps({
+                    "cases": plan, "fixture_sha256": dict.fromkeys(itf_forwarding.FILES, "0" * 64),
+                    "signatures": dict.fromkeys(plan, "")}))
+                failed = itf_forwarding.run(out, manifest, out / "itf")
+                results = {row["entry"]: measurement_error(row["entry"], row, set())
+                           for row in itf_forwarding.receipts(out / "itf", set(plan))}
+                self.assertEqual(itf_forwarding.receipts(out / "itf", set()), [])
+                text = next((out / "itf").glob("*SLSeek_SetLoop.txt"))
+                text.write_text(text.read_text().replace(" OK  ]", " NO  ]"))
+                lost = [row["status"] for row in itf_forwarding.receipts(
+                    out / "itf", {"itf:libOpenSLES:SLSeek::SetLoop"})]
+                self.assertEqual(lost, ["error"])
+                return failed, results
+
+        self.assertEqual(job(), (False, dict.fromkeys(plan)))
+        self.assertTrue(job(controls=False)[0])
+        failed, results = job(broken={wrong})
+        self.assertTrue(failed)
+        self.assertTrue(results.pop(wrong).startswith("Unverified: "))
+        self.assertEqual(results, dict.fromkeys(set(plan) - {wrong}))
+        # A registered known error lets the job pass and never counts as tested.
+        code, text = raw(wrong, lambda i: [*good[:-1], 3])
+        receipt = itf_forwarding.measure(text, wrong, plan[wrong], code)[1]
+        failed, results = job(broken={wrong}, entries={wrong: {"receipt": receipt}})
+        self.assertFalse(failed)
+        self.assertTrue(results[wrong].startswith("Unverified: "))
+        self.assertTrue(job(entries={wrong: {"receipt": receipt}})[0])
+
     def test_d12_known_wrong_jni_case_reaches_the_c9_gate(self):
         import d12_known
         sys.path.insert(0, str(Path(__file__).parent / "mock"))

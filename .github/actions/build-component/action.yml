@@ -133,6 +133,11 @@ runs:
       if: inputs.android-mocks-only == 'true' && inputs.android-c9-group == '' && inputs.android-c10-group == ''
       shell: bash
       run: python3 -I -B tests/android/mock/remaining_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-remaining-manifest.json"
+    # After the step above, which adds the OpenSL ES headers to the same test module.
+    - name: Generate the OpenSL ES and OpenMAX AL interface tables in the test-only tree
+      if: inputs.android-mocks-only == 'true' && inputs.android-c9-group == '' && inputs.android-c10-group == ''
+      shell: bash
+      run: python3 -I -B tests/android/mock/itf_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-itf-manifest.json"
     - name: Generate the ordinary C9 JNI host fixture
       if: inputs.android-mocks-only == 'true' && inputs.android-c9-group == 'jni'
       shell: bash

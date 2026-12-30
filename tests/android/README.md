@@ -702,6 +702,54 @@ Negative controls cannot have an entry. `d12_known.py` lists the receipts.
 `d12-known-wrong.json` 登记已知错，格式和 C10 的一样，一开始是空的，只按 CI 实测
 登记：现象变了、没了、修好了或没跑完，都算失败。登记过的仍留在待测名单。
 
+## OpenSL ES and OpenMAX AL interface methods
+
+`mock/itf_forwarding.py` covers the 229 interface methods that the D12 cases do
+not: 167 of OpenSL ES and 62 of OpenMAX AL. They run in the forwarding mocks
+job, one process per method, and are candidates until `checked.txt` lists them.
+
+A fake host library hands out complete interface tables. ARM64 code calls the
+create function, gets the interface from the product's own `GetInterface`
+trampoline and calls the method through the table it was given. The product
+files are compiled whole, so the trampolines are the ones that the product
+installs, including the Digitalis overrides. A table with a method that got no
+trampoline fails its cases.
+
+* The list of methods comes from the registrations of the product. It has to be
+  equal to the interface tables in the public headers, both when the fixture is
+  generated and in the compiler. The types come from the headers alone.
+* Every method runs with two sets of values. Each argument has a value of its
+  own. Integers have the top bit set in one set and clear in the other, and the
+  register bits above a narrow argument are the opposite of its sign, so a wrong
+  position, a value that is not cut to its type and a wrong sign extension all
+  differ.
+* The host compares nothing. It records the method, the number of calls, all
+  arguments and the memory behind each pointer, writes one object of the
+  declared type through each pointer that is not const, and returns a value that
+  belongs to the method. The bytes around every block must stay as they were.
+* For the five callback registrations the host calls the callback it was given.
+  An ARM64 function records the arguments, up to eight, and its return value has
+  to arrive. The registration is then repeated with a null pointer, which must
+  arrive as null.
+* Nine controls change an input after the expected values are complete: a sign
+  bit, the upper half of a value, two swapped arguments, an argument on the
+  stack, another method, input memory, output memory, the result and a callback
+  argument. Each has to be reported in exactly the planned words.
+
+What this does not show: that Android's own library accepts the values, and the
+layout of structures, which both sides share. Only the low 32 bits of a result
+are compared, since the rest of `x0` is undefined. Known errors go into
+`d12-known-wrong.json` under the rules above.
+
+中文：`mock/itf_forwarding.py` 核 D12 没核的 229 个接口方法，OpenSL ES 167 个、OpenMAX AL 62 个，
+在原有的转发作业里跑，每个方法一个进程，登记进 `checked.txt` 之前只算候选。宿主放一个假库，
+给出完整的接口表；ARM64 代码建对象，经产品自己的 `GetInterface` 取到接口，再从表里调用每个方法。
+产品源文件整份编译，方法清单取自产品的登记，必须和公开头文件里的接口表一致，类型只取自头文件。
+每个方法两组参数，各参数的值都不同，一组最高位是 1、一组是 0，窄参数上方的寄存器位填成和符号相反，
+参数错位、没截断、符号扩展错都看得出来。宿主记下全部参数和指针指向的内存，写输出参数，返回指定值；
+五个登记回调的方法还核回调的参数、返回值和传空指针。九个改过输入的反例必须正好在预定的位置报错。
+没有核安卓自带的库是否接受这些值，也没有核结构体布局（两边共用）。
+
 ### C10: first ordinary typed graphics measurement
 
 The per-key classification is `mock/c10-inventory.tsv`: all 664 pending
