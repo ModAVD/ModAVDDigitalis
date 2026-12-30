@@ -13669,6 +13669,29 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SaturationQcAcrossAdjacentResults) {
   }
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, SaturationQcReverseDifferences) {
+  static const uint32_t code[] = {UqsubVec(0, true, 0, 1, 2),
+                                  UqsubVec(1, true, 3, 4, 5),
+                                  SqaddVec(0, true, 6, 7, 8),
+                                  UqsubVec(0, true, 9, 10, 11),
+                                  UqsubVec(0, true, 12, 13, 14)};
+  for (int sat = 0; sat <= 5; ++sat) {
+    for (int reg = 1; reg <= 14; ++reg) {
+      SetV128(&state_, reg, 1, 1);
+    }
+    SetV128(&state_, 2, 1, sat == 1 ? 2 : 1);
+    SetV128(&state_, 5, sat == 2 ? 2 : 1, 1);
+    SetV128(&state_, 8, 1, sat == 3 ? 127 : 1);
+    SetV128(&state_, 11, sat == 4 ? 2 : 1, 1);
+    SetV128(&state_, 14, 1, sat == 5 ? 2 : 1);
+    state_.cpu.emulated_fpsr = 1;
+    bool ok = false;
+    RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, 1u | (sat ? 1u << 27 : 0u));
+  }
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, SaturationQcAlternateEntryAndInactiveLanes) {
   static const uint32_t code[] = {CbzX(0, 8),
                                   SqaddVec(0, false, 0, 1, 2),

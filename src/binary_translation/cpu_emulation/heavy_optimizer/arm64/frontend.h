@@ -1043,8 +1043,8 @@ class HeavyOptimizerFrontend {
 
   // Sets FPSR.QC if bit 27 of bits is set.
   void EmitOrFpsrQc(Register bits);
-  // Consumes a temporary mask with all ones in dwords that did not saturate.
-  void EmitExactQc(FpRegister exact, bool full);
+  // Consumes an exactness mask or the reverse difference of an unsigned subtract.
+  void EmitExactQc(FpRegister exact, bool full, bool underflow = false);
   void CombineExactQc();
   [[nodiscard]] FpRegister EmitSaturatingAddSub64(FpRegister xn,
                                                   FpRegister xm,
@@ -1448,6 +1448,7 @@ class HeavyOptimizerFrontend {
     GuestAddr pc;
     MachineReg mask;
     bool full;
+    std::optional<MachineInsnList::iterator> zero_test;
     MachineInsnList::iterator first;
     MachineInsnList::iterator last;
   };

@@ -7699,8 +7699,15 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitSqdmulhVec(FpRegi
   return xp_lo;
 }
 
-void HeavyOptimizerFrontend::EmitExactQc(FpRegister exact, bool full) {
+void HeavyOptimizerFrontend::EmitExactQc(FpRegister exact, bool full, bool underflow) {
   auto& insns = builder_.bb()->insn_list();
+  std::optional<MachineInsnList::iterator> zero_test;
+  if (underflow) {
+    auto last_value = std::prev(insns.end());
+    auto zero = AllocZeroedSimdReg();
+    GenRaw<x86_64::PcmpeqdXRegXReg>(exact.machine_reg(), zero.machine_reg());
+    zero_test = std::next(last_value);
+  }
   auto compare = std::prev(insns.end());
   Register mask = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(exact.machine_reg()));
   if (!full) {
@@ -7708,8 +7715,12 @@ void HeavyOptimizerFrontend::EmitExactQc(FpRegister exact, bool full) {
   }
   // A missing active bit borrows through bit 27.
   EmitOrFpsrQc(std::get<0>(GenInPlace<x86_64::SublRegImm>(mask, full ? 15 : 3)));
-  exact_qc_.push_back(
-      {GetInsnAddr(), exact.machine_reg(), full, std::next(compare), std::prev(insns.end())});
+  exact_qc_.push_back({GetInsnAddr(),
+                       exact.machine_reg(),
+                       full,
+                       zero_test,
+                       std::next(compare),
+                       std::prev(insns.end())});
 }
 
 // Consecutive non-faulting SIMD operations can share one FPSR update. A lane
@@ -7718,7 +7729,7 @@ void HeavyOptimizerFrontend::EmitExactQc(FpRegister exact, bool full) {
 void HeavyOptimizerFrontend::CombineExactQc() {
   for (size_t i = 1; i < exact_qc_.size(); ++i) {
     const auto& prev = exact_qc_[i - 1];
-    const auto& curr = exact_qc_[i];
+    auto& curr = exact_qc_[i];
     if (curr.pc != prev.pc + kInsnSize || curr.full != prev.full) {
       continue;
     }
@@ -7727,6 +7738,15 @@ void HeavyOptimizerFrontend::CombineExactQc() {
       continue;
     }
     auto& insns = bb->insn_list();
+    // For adjacent unsigned subtracts, OR the reverse differences and test
+    // once. A mixed chain instead combines the exactness masks after the test.
+    if (prev.zero_test && curr.zero_test) {
+      insns.erase(*prev.zero_test, std::next(prev.last));
+      auto* any = builder_.ir()->NewInsn<x86_64::PorXRegXReg, x86_64::kNoSSA>(curr.mask, prev.mask);
+      insns.insert(*curr.zero_test, any);
+      continue;
+    }
+    curr.zero_test.reset();
     insns.erase(prev.first, std::next(prev.last));
     auto* both = builder_.ir()->NewInsn<x86_64::PandXRegXReg, x86_64::kNoSSA>(curr.mask, prev.mask);
     insns.insert(curr.first, both);
@@ -9109,10 +9129,23 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
                              args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqsub;
       const bool is_add = args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqadd ||
                           args.opcode == Decoder::AdvSimdThreeSameOpcode::kUqadd;
-      FpRegister wrap = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(wrap.machine_reg(), xn.machine_reg());
       const auto a = xn.machine_reg();
       const auto b = xm.machine_reg();
+      if (!is_signed && !is_add) {
+        // max(b - a, 0) is nonzero exactly when a - b underflows.
+        FpRegister underflow = CopySimd(xm);
+        if (args.size == 0) {
+          GenRaw<x86_64::PsubusbXRegXReg>(underflow.machine_reg(), a);
+          GenRaw<x86_64::PsubusbXRegXReg>(a, b);
+        } else {
+          GenRaw<x86_64::PsubuswXRegXReg>(underflow.machine_reg(), a);
+          GenRaw<x86_64::PsubuswXRegXReg>(a, b);
+        }
+        EmitExactQc(underflow, args.q, /*underflow=*/true);
+        SetVRegFull(args.rd, xn, args.q);
+        return;
+      }
+      FpRegister wrap = CopySimd(xn);
       if (args.size == 0b00) {
         if (is_add) {
           GenRaw<x86_64::PaddbXRegXReg>(wrap.machine_reg(), b);
@@ -9120,8 +9153,7 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
           else GenRaw<x86_64::PaddusbXRegXReg>(a, b);
         } else {
           GenRaw<x86_64::PsubbXRegXReg>(wrap.machine_reg(), b);
-          if (is_signed) GenRaw<x86_64::PsubsbXRegXReg>(a, b);
-          else GenRaw<x86_64::PsubusbXRegXReg>(a, b);
+          GenRaw<x86_64::PsubsbXRegXReg>(a, b);
         }
       } else {
         if (is_add) {
@@ -9130,8 +9162,7 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
           else GenRaw<x86_64::PadduswXRegXReg>(a, b);
         } else {
           GenRaw<x86_64::PsubwXRegXReg>(wrap.machine_reg(), b);
-          if (is_signed) GenRaw<x86_64::PsubswXRegXReg>(a, b);
-          else GenRaw<x86_64::PsubuswXRegXReg>(a, b);
+          GenRaw<x86_64::PsubswXRegXReg>(a, b);
         }
       }
       GenRaw<x86_64::PcmpeqdXRegXReg>(wrap.machine_reg(), a);
