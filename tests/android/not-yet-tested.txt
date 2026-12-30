@@ -1,5 +1,4 @@
-forward:libGLESv2:glGetVkProcAddrNV
-forward:libGLESv3:glGetVkProcAddrNV
+d12:ndk:D12.FrameWalk
 forward:libbinder_ndk:AServiceManager_NotificationRegistration_delete
 forward:libbinder_ndk:AServiceManager_registerForServiceNotifications
 forward:libc:__get_thread_stack_top
@@ -263,8 +262,4 @@ itf:libOpenSLES:SLVolume::SetMute
 itf:libOpenSLES:SLVolume::SetStereoPosition
 itf:libOpenSLES:SLVolume::SetVolumeLevel
 proc:egl:glDebugMessageCallbackAMD
-proc:vulkan:vkCmdRefreshObjectsKHR
-proc:vulkan:vkGetCommandPoolMemoryConsumption
-proc:vulkan:vkGetFaultData
 program:exec-argv0-distinct-executable-name
-resolve:libwebviewchromium_plat_support:JNI_OnLoad

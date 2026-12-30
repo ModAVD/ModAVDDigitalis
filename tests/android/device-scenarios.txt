@@ -11,6 +11,7 @@ d12:app:window
 d12:ndk:D12.Aligned
 d12:ndk:D12.AllocatorXml
 d12:ndk:D12.DetachedHandshake
+d12:ndk:D12.FrameWalk
 d12:ndk:D12.HeapControlQuery
 d12:ndk:D12.Jumps
 d12:ndk:D12.Property

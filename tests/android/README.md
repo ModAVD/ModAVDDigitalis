@@ -73,15 +73,15 @@ The component job exports the **same patched upstream test source tree**, the pi
 
 The first complete run of these upstream fixtures ([Checks 52256504143](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52256504143), head 8c22df1) measured 9/9 JNI methods, 9/11 APK cases and 98/99 dynamic NDK cases. The APK and program GTest inventories are tracked by original per-case IDs (from the actual pinned sources, not a manually shortened list). Of the 107 GTest cases that passed, 106 are independent required measurements; `Arm64CpuFeatures.getauxval_AT_HWCAP2` returns at once under any bridge but libndk_translation, so its pass checks nothing. It and the three other cases that are not run are in `not-tested.tsv`, with their exact evidence and reason in `upstream/deferred.tsv`: the API 37 greylisted-library lookup, system-library symbol assertion and the upstream-disabled signal/semaphore case (adb exit 158, no completed GTest XML). They are not run, not silently skipped or treated as known-correct. The two whole-suite items `app:ndk-tests-apk` and `program:ndk-program-tests-dynamic` hold when every case of their suite that is run holds; `derived.py` computes them from the same receipts. Their original failing CI run and raw receipts remain linked; no expectation or platform policy was changed. A new source case must enter the real pending or checked inventory, and each required case must still have a successful raw measured receipt. Remove a deferral only once the case can be measured under its original expectation.
 
-`derived.tsv` lists forwards that another case of the same run really calls and checks: 13 libc functions through the dynamic NDK program (`pthread_create`, `setjmp`, `fork`, `malloc`), 24 through the D12 program (`sigsetjmp`, `realloc`, `pthread_setname_np`) and two stubs through host unit tests of the component job. Each row names the cases, the function they call and what they establish, including what they do not: `free` and the interceptor stub have no result to compare. The summary takes the result from the receipts of those cases in the run at hand, and the component job checks that their source still calls the function. Both programs run only in the default translation mode on Android.
+`derived.tsv` lists forwards that another case of the same run really calls and checks: 13 libc functions through the dynamic NDK program (`pthread_create`, `setjmp`, `fork`, `malloc`), 24 through the D12 program (`sigsetjmp`, `realloc`, `pthread_setname_np`) and four entries with a stub through host unit tests of the component job. Each row names the cases, the function they call and what they establish, including what they do not: `free` and the interceptor stub have no result to compare. The summary takes the result from the receipts of those cases in the run at hand, and the component job checks that their source still calls the function. Both programs run only in the default translation mode on Android.
 
 The separate ARM64 dynamic resolver checks **5,540 advertised symbol names of 20 libraries** without calling them: 2,104 of libc, libm and libandroid, and 3,436 of 17 more libraries that an application can open. Each actual address must be nonzero and `dladdr` must identify the corresponding library; the request list is checked against the exact patched build inventory and its guest hash. This only credits resolution, not invocation.
 
-The resolver also reads the contents of 257 exported variables. The expected contents are in `upstream/variables.tsv`, taken from the AOSP sources with their commits: 162 strings and 94 interface IDs of 16 bytes. `environ` has no fixed contents, so the probe sets a variable and requires its entry in this very list, at the address that `getenv` returns. The names of the 17 libraries and all the variables were registered from run [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148), where 3,693 of 3,694 matched. Every run looks them up again, and a name that is missing or differs fails. The one that is left is `JNI_OnLoad` of `libwebviewchromium_plat_support`: the ARM64 stub does not export it. A name that is still pending is a **candidate**: it is looked up too, but its result can neither pass nor fail the run until it moves to `checked.txt` and `upstream/resolve-selected.txt`. `resolve-candidates.tsv` in the artifact says for each candidate whether it matched. Every library has a process of its own, because the bridge stops the process when the host has no library of that name.
+The resolver also reads the contents of 257 exported variables. The expected contents are in `upstream/variables.tsv`, taken from the AOSP sources with their commits: 162 strings and 94 interface IDs of 16 bytes. `environ` has no fixed contents, so the probe sets a variable and requires its entry in this very list, at the address that `getenv` returns. The names of the 17 libraries and all the variables were registered from run [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148), where 3,693 of 3,694 matched. Every run looks them up again, and a name that is missing or differs fails. The other one is `JNI_OnLoad` of `libwebviewchromium_plat_support`: the ARM64 stub does not export it. ART calls it, not an app, so it is in `not-tested.tsv`. A name that is still pending is a **candidate**: it is looked up too, but its result can neither pass nor fail the run until it moves to `checked.txt` and `upstream/resolve-selected.txt`. `resolve-candidates.tsv` in the artifact says for each candidate whether it matched. Every library has a process of its own, because the bridge stops the process when the host has no library of that name.
 
 The mock generator reads the actual patched trampoline registration tables and requires the explicit selected inventory to match exactly. It generates per-function C++ fake host targets in the host test library, with two distinct raw AArch64 argument register sets, recorded host arguments and independent raw return-register expectations. A separate hosted job runs each generated case once, and the final Android summary reconstructs each value from raw test output. This batch selects 477 normal scalar/pointer `GetTrampolineFunc` rows (libc 61, libm 2, libandroid 414). It checks the precise registered marshalling template; these are synthetic host targets, not claims about real library side effects or symbol resolution. The expected values follow the signature in the same registration table, so a signature copied wrongly into that table is not caught here, but by `upstream/signatures.py` below. No selected row uses a double or passes an argument on the stack. Custom/explicit thunks, chained overrides, JNIEnv-specific paths, callbacks, structs and varargs remain in the explicit pending list until dedicated fixtures exercise them. No mock source or test artifact enters the shipped component; pinned hashes must still reproduce.
 
-符号解析共查 20 个应用能打开的库的 5,540 个名字，并读 257 个导出变量的内容；期望值取 AOSP 源码（`upstream/variables.tsv`，带提交号），`environ` 核和 `getenv` 看到的是同一份。后加的 17 个库和全部变量按运行 52621461148 登记，3,694 条里对上 3,693 条，每次运行都重新查，缺一条或不一样就失败。剩下的一条是 `libwebviewchromium_plat_support` 的 `JNI_OnLoad`，ARM64 空壳没有导出它，留在待测，逐条结果在 `resolve-candidates.tsv`。只查到名字不等于核过参数。
+符号解析共查 20 个应用能打开的库的 5,540 个名字，并读 257 个导出变量的内容；期望值取 AOSP 源码（`upstream/variables.tsv`，带提交号），`environ` 核和 `getenv` 看到的是同一份。后加的 17 个库和全部变量按运行 52621461148 登记，3,694 条里对上 3,693 条，每次运行都重新查，缺一条或不一样就失败。另一条是 `libwebviewchromium_plat_support` 的 `JNI_OnLoad`：ARM64 空壳没有导出它，它由 ART 调用、应用不会自己调，写进了 `not-tested.tsv`。还在待测的名字也会查，逐条结果在 `resolve-candidates.tsv`。只查到名字不等于核过参数。
 
 第三批首轮实测：上游 JNI 9/9，APK 9/11，动态 NDK 98/99；两套 GTest 通过 107 条，其中 106 条独立验值；`getauxval_AT_HWCAP2` 在 Digitalis 下一开始就返回，什么也没核，和未完成的整套场景、三条未解决用例一起留在待测名单（见 upstream/deferred.tsv，含失败原因及原 CI 链接）。没有改原判据、放宽系统访问权限或新增功能用例。
 
@@ -658,7 +658,7 @@ or different one fails it.
 
 A guest case is an item under the name of its case, `d12:app:*`,
 `d12:program:*` or `d12:ndk:*` (`d12_receipts.py`); only the EGL frame has an
-older name, `gfx:gles-readback`. That makes 52 more device scenarios. 24 libc
+older name, `gfx:gles-readback`. That makes 53 more device scenarios. 24 libc
 functions that had no case of their own stand on the `d12:ndk:D12.*` cases, see
 `derived.tsv` for what each of them establishes. The changed-input controls are
 no items. They must fail in their own way, or the shard fails.
@@ -670,8 +670,12 @@ no items. They must fail in their own way, or the shard fails.
   same call on a pipe of the guest must close it (`EBADF`).
 * Program shard: `/proc/cpuinfo`, fdsan, `libc++.so` and `linker64`.
 * `upstream-ndk` shard: the stock `file_test.cc` and `d12_bionic.cc`, one
-  process per case. `File.Getdents`, `File.FdPrintf` and
-  `__get_thread_stack_top` have no public ARM64 symbol and are not run.
+  process per case. `File.Getdents` and `File.FdPrintf` have no public ARM64
+  symbol and are not run. `__get_thread_stack_top` has none either, but the
+  exported `android_unsafe_frame_pointer_chase` calls it: `D12.FrameWalk` lets it
+  walk through three functions on the main thread and on another one, and compares
+  the return addresses. This case is a candidate. Once it has been measured, the
+  forward gets its row in `derived.tsv`.
 * Forwarding mocks: the remaining callbacks, the camera callback structures,
   OpenSL ES and OpenMAX AL. The C9 JNI group has the 33 functions that take a
   `JNIEnv` or an `ARect`.
@@ -697,10 +701,41 @@ Negative controls cannot have an entry. `d12_known.py` lists the receipts.
 中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。客体用例和转发、JNI 的 151 条
 全部登记为已测，每次运行都从原始输出重算，缺一条或不一致就失败。
 客体用例用自己的名字（`d12:app:*`、`d12:program:*`、`d12:ndk:*`）作条目，读回像素沿用
-`gfx:gles-readback`，场景因此多 52 条；另有 24 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`。相机的两条扩展注册
+`gfx:gles-readback`，场景因此多 53 条（`D12.FrameWalk` 是后加的候选，量过后再登记，`__get_thread_stack_top` 靠它推出）；另有 24 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`。相机的两条扩展注册
 和 `ACameraManager_openSharedCamera` 首轮量到产品错，修好后在运行 52638379785 量过。
 `d12-known-wrong.json` 登记已知错，格式和 C10 的一样，一开始是空的，只按 CI 实测
 登记：现象变了、没了、修好了或没跑完，都算失败。登记过的仍留在待测名单。
+
+### Forwards that only the Digitalis tables have
+
+The upstream tables stop the program for 13 `jni*` functions of `libnativehelper`,
+the 17 functions of `libwebviewchromium_plat_support` and two of `libbinder_ndk`.
+The Digitalis tables provide them. `mock/extra_forwards.py` adds these 32 to the C9
+JNI group, as candidates until a run has measured them. Each case takes the row out
+of the product's own table and gives it a local host function. The signatures come
+from the AOSP headers and must match the platform's description of the ARM64 library.
+
+* The functions with a `JNIEnv` get the host's environment, the others their plain
+  arguments and results. No result is compared where the library returns nothing.
+* The three `Register` functions of the WebView support library: the environment
+  comes from the host VM, once for a thread the VM knows and once for one that has to
+  be attached and detached. If there is none, the host function must not run.
+* `jniThrowExceptionFmt`: the library takes a `va_list`; the variadic form of the
+  header is an inline function around it. The text and every JNI call are compared,
+  also for a text that is longer than the buffer.
+* `AServiceManager_registerForServiceNotifications` delivers one notification to a
+  guest callback, and passes a missing callback on as missing.
+
+Two controls must fail: another thread's `JNIEnv`, and a size with its two values
+swapped. A wrong value of these cases can be listed in `d12-known-wrong.json`.
+
+中文：上游表里直接终止程序、由 Digitalis 表补上的 32 个转发：`libnativehelper` 的 `jni*` 13 个、
+WebView 支持库 17 个、`libbinder_ndk` 2 个。用例取产品自己表里的那一行，换上本地的宿主函数，并进 C9 的
+JNI 组。首轮量过之前是候选，留在待测。`jniThrowExceptionFmt` 按库的真实声明用 `va_list` 调。
+
+`program:exec-argv0-distinct-executable-name` is a candidate as well: argv[0] names a second
+executable in the working directory, and the file that was started must still be the one that
+runs. Its result is printed and kept, but does not count until the item is registered.
 
 ### C10: first ordinary typed graphics measurement
 
@@ -710,17 +745,19 @@ forwarding entries, 11 EGL procedures, and four direct entries each
 in GLESv2 and GLESv3). Each row identifies the actual direct registry
 entry, dynamic lookup category and generated/handwritten or Digitalis
 extra wrapper. There are 61 non-Android-platform/ABI rows (58 explicit
-platform extensions and three Vulkan SC procedures). Three additional
-rows have no safe supported invocation: two direct glGetVkProcAddrNV
-entries select DoBadTrampoline, and the public AMD debug-callback
-signature does not match the ordinary callback fixture. The 58 platform
-rows are in `not-tested.tsv`, the other six stay pending. The two C9
+platform extensions and three Vulkan SC procedures). All 61 are in
+`not-tested.tsv`. The two direct glGetVkProcAddrNV entries have no primary
+wrapper. The product's stub for them returns null, which a unit test of the
+component job checks (`derived.tsv`). The callback of the AMD debug
+registration has six arguments, while the product table describes seven.
+Its case calls it with the public signature. The two C9
 ANGLE keys measured equal in the prior corrected-head CI and were
 registered with C9.
 
-This C10 cohort measures **598 entries** with **2,726 ordinary value
-vectors**, including separate direct and proc routes. All of them are
-registered, see the measurements below:
+This C10 cohort measures **599 entries** with **2,728 ordinary value
+vectors**, including separate direct and proc routes. All of them but
+`proc:egl:glDebugMessageCallbackAMD`, which was added later and is a
+candidate, are registered, see the measurements below:
 
 | Compile / receipt group | Keys | Planned vectors |
 | --- | ---: | ---: |
@@ -728,9 +765,9 @@ registered, see the measurements below:
 | vxearly | 162 | 824 |
 | vxlate | 161 | 786 |
 | vkspecial | 46 | 194 |
-| glpair2 | 7 | 14 |
+| glpair2 | 8 | 16 |
 | glpair3 | 7 | 14 |
-| Total | 598 | 2726 |
+| Total | 599 | 2728 |
 
 Twenty distinct original case groups keep their GTest/receipt names.
 Six compilation groups share common test-only sources across those
@@ -781,7 +818,7 @@ head a4d1f16d, before any product fix: 592 of the 603 receipts were equal,
 six had different values and five ended with SIGSEGV. The product was then
 corrected, and all 603 receipts were equal in run
 [52638379785](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52638379785).
-All 598 entries are in `checked.txt`. `coverage.py` computes them again from
+These 598 entries are in `checked.txt`. `coverage.py` computes them again from
 the raw output and process exit of every run, so one that is missing or not
 equal fails the summary. These 11 were wrong at first:
 
@@ -853,7 +890,7 @@ validation in CI; the local machine does not compile, run tests or
 generate/execute fixtures. No component sources or shipping artifacts
 are changed.
 
-中文：C10 共 598 个条目、603 份回执。首轮（运行 52621461148，还没有产品修复）592 份一致，
+中文：C10 首批 598 个条目、603 份回执（之后加的 `glDebugMessageCallbackAMD` 是候选，还没量）。首轮（运行 52621461148，还没有产品修复）592 份一致，
 6 份值不对，5 份段错误；修好产品后 603 份全部一致（运行 52638379785）。598 个条目都已登记，每次运行都从原始输出和退出码重算，缺一条或不一致就失败。
 带 `#场景` 的条目，自己的值和场景两份都一致才算已测。
 

@@ -8,6 +8,7 @@ resolve:libandroid_runtime:*	1431	0024159dcecf7704	Platform library, not in the 
 forward:libandroid_runtime:*	1	3781ad7c6b493038	Same library: an app cannot reach this forward.
 resolve:libEGL:_Z*	41	f90fcf7abd11c94f	C++ names internal to the platform library: libEGL.map.txt (frameworks/native ae266dcb706d) exports none, so dlsym fails on a real device too.
 resolve:libvulkan:_Z*	4	51ff5157962e3ede	C++ names internal to the platform library: libvulkan.map.txt (frameworks/native ae266dcb706d) exports none, so dlsym fails on a real device too.
+resolve:libwebviewchromium_plat_support:JNI_OnLoad	1	-	Not a function that an app calls: ART looks it up when Java loads this library, which only the WebView provider does, and that runs as x86_64 code here. The ARM64 stub has no such entry, so dlsym fails (run 52650268802). The three Register functions that it calls are forward: items of their own.
 var:libvulkan:_Z*	1	d64f3d5a1f25b288	C++ vtable internal to the platform library, not public data.
 forward:libnativewindow:ANativeWindow_setCancelBufferInterceptor	1	-	Platform-internal hook (system/window.h), not in the NDK.
 forward:libnativewindow:ANativeWindow_setDequeueBufferInterceptor	1	-	Platform-internal hook (system/window.h), not in the NDK.
@@ -70,6 +71,9 @@ proc:vulkan:vkImportSemaphoreZirconHandleFUCHSIA	1	-	Vulkan command of another p
 proc:vulkan:vkReleaseFullScreenExclusiveModeEXT	1	-	Vulkan command of another platform in vk.xml: VK_EXT_full_screen_exclusive (win32).
 proc:vulkan:vkSetBufferCollectionBufferConstraintsFUCHSIA	1	-	Vulkan command of another platform in vk.xml: VK_FUCHSIA_buffer_collection (fuchsia).
 proc:vulkan:vkSetBufferCollectionImageConstraintsFUCHSIA	1	-	Vulkan command of another platform in vk.xml: VK_FUCHSIA_buffer_collection (fuchsia).
+proc:vulkan:vkCmdRefreshObjectsKHR	1	-	Vulkan SC command: vk.xml has VK_KHR_object_refresh for the API "vulkansc" only. Android's loader and drivers implement Vulkan, not Vulkan SC, and its headers do not declare the command.
+proc:vulkan:vkGetCommandPoolMemoryConsumption	1	-	Vulkan SC command: vk.xml has it in VKSC_VERSION_1_0, for the API "vulkansc" only. Android's loader and drivers implement Vulkan, not Vulkan SC, and its headers do not declare the command.
+proc:vulkan:vkGetFaultData	1	-	Vulkan SC command: vk.xml has it in VKSC_VERSION_1_0, for the API "vulkansc" only. Android's loader and drivers implement Vulkan, not Vulkan SC, and its headers do not declare the command.
 itf:libOpenSLES:SL3DCommit::*	2	562c01127cbcfc8b	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
 itf:libOpenSLES:SL3DDoppler::*	5	05b698be875b0543	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
 itf:libOpenSLES:SL3DGrouping::*	2	312d069fd9b5ad7b	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.

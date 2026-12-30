@@ -4443,6 +4443,7 @@ forward:libGLESv2:glGetVertexAttribIuiv
 forward:libGLESv2:glGetVertexAttribPointerv
 forward:libGLESv2:glGetVertexAttribfv
 forward:libGLESv2:glGetVertexAttribiv
+forward:libGLESv2:glGetVkProcAddrNV
 forward:libGLESv2:glGetnUniformfv
 forward:libGLESv2:glGetnUniformfvEXT
 forward:libGLESv2:glGetnUniformfvKHR
@@ -5285,6 +5286,7 @@ forward:libGLESv3:glGetVertexAttribIuiv
 forward:libGLESv3:glGetVertexAttribPointerv
 forward:libGLESv3:glGetVertexAttribfv
 forward:libGLESv3:glGetVertexAttribiv
+forward:libGLESv3:glGetVkProcAddrNV
 forward:libGLESv3:glGetnUniformfv
 forward:libGLESv3:glGetnUniformfvEXT
 forward:libGLESv3:glGetnUniformfvKHR

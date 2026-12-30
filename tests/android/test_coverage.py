@@ -258,13 +258,13 @@ class CoveragePolicy(unittest.TestCase):
         checked = names((here / "checked.txt").read_text(), "checked")
         scenarios = names((here / "device-scenarios.txt").read_text(), "scenarios")
         listed = set().union(*map(d12_receipts.items, d12_receipts.SHARDS))
-        self.assertEqual(len(listed), 53)
+        self.assertEqual(len(listed), 54)
         self.assertLessEqual(listed, scenarios)
         self.assertEqual({key for key in scenarios if key.startswith("d12:")}, listed - {d12_receipts.FRAME})
         self.assertFalse(any("mutant" in key.lower() for key in listed))
         self.assertLessEqual(listed, checked | names((here / "not-yet-tested.txt").read_text(), "pending"))
         counts = measured_counts(listed)
-        self.assertEqual((counts["guest-case"], counts["app-scenarios"], counts["other"]), (52, 1, 0))
+        self.assertEqual((counts["guest-case"], counts["app-scenarios"], counts["other"]), (53, 1, 0))
 
         def app(value, name="d12-pixels", code=-1):
             return (f"INSTRUMENTATION_RESULT: case={name}\n"
@@ -1957,8 +1957,8 @@ class CoveragePolicy(unittest.TestCase):
         for script in ("c9_jni.py", "c9_procs.py"):
             self.assertLess(install, action.index("tests/android/mock/" + script))
         jni = jni_cases()
-        self.assertEqual(len(jni), 267)
-        self.assertEqual(sum(k.startswith("forward:") for k in jni), 33)
+        self.assertEqual(len(jni), 299)
+        self.assertEqual(sum(k.startswith("forward:") for k in jni), 65)
         self.assertEqual(sum(k.startswith("jnienv:") for k in jni), 229)
         self.assertEqual(sum(k.startswith("javavm:") for k in jni), 5)
         source = generated()
@@ -2039,6 +2039,41 @@ class CoveragePolicy(unittest.TestCase):
         with self.assertRaises(ValueError): parse(unsupported+raw,key,spec,0)
         with self.assertRaises(ValueError): parse(unsupported,key,spec,1)
 
+    def test_extra_forwards_use_the_product_rows_and_real_signatures(self):
+        sys.path.insert(0, str(Path(__file__).parent / "mock"))
+        from unittest import mock
+        import derived, extra_forwards
+        from c9_jni import table_slots
+        from c9_receipts import negative_ok
+        from coverage import extra_tables
+        here = Path(__file__).resolve().parent
+        bt = here.parents[1] / "src/binary_translation"
+        api = here.parents[1] / "src/native_bridge_support/android_api"
+        cases = extra_forwards.cases()
+        self.assertEqual(len(cases), 32)
+        extra, _ = extra_tables(bt)
+        self.assertEqual(set(cases), {f"forward:{lib}:{name}" for lib in extra_forwards.TABLES for name in extra[lib]}
+                         - derived.keys())
+        self.assertLessEqual(set(cases), names((here / "checked.txt").read_text(), "checked")
+                             | names((here / "not-yet-tested.txt").read_text(), "pending"))
+        text = extra_forwards.source(api, table_slots())
+        for key, spec in {**cases, **extra_forwards.CONTROLS}.items():
+            suite, test = spec["test"].split(".")
+            self.assertEqual(len(re.findall(rf"^TEST\({suite},\s*{test}\)", text, re.M)), 1, key)
+            self.assertIn(f'"{key}"', text)
+        # A signature that the ARM64 library does not have is refused.
+        for lib, name, wrong in (("libnativehelper", "jniThrowIOException", ("int", "JNIEnv*", "const char*")),
+                                 ("libnativehelper", "jniCreateString", ("jstring", "JNIEnv*", "const jchar*")),
+                                 ("libwebviewchromium_plat_support", "_ZN7android17GraphicBufferImpl7ReleaseEl",
+                                  ("int", "int64_t"))):
+            with (self.subTest(name=name), mock.patch.dict(extra_forwards.PLAIN[lib], {name: wrong}),
+                  self.assertRaisesRegex(ValueError, "another signature")):
+                extra_forwards.verify(api)
+        swap = extra_forwards.CONTROLS["negative:extra_swap"]
+        want, got = [5, 1013, 3, 4, 1, 9], [5, 1013, 4, 3, 1, 9]
+        for actual, rejected in ((got, True), (want, False), ([5, 1013, 4, 4, 1, 9], False), ([5, 1013, 4, 3, 1, 8], False)):
+            self.assertEqual(negative_ok({"status": "mismatch", "expected": [want] * 2, "actual": [actual] * 2}, swap), rejected)
+
     def test_c9_all_generated_cpp_lexical_guards(self):
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
         from c9_jni import fixture_sources as jni_sources
@@ -2050,7 +2085,7 @@ class CoveragePolicy(unittest.TestCase):
         api = root / "src/native_bridge_support/android_api"
         # Exact texts used by hosted Soong generation, including the copied
         # product prefixes, shared headers and every disjoint generated TU.
-        self.assertEqual(validate_cpp_sources(jni_sources(bt)), 5)
+        self.assertEqual(validate_cpp_sources(jni_sources(bt)), 8)
         counts = {"egl0": 21, "egl1": 21, "vulkan": 6}
         for group in GROUPS:
             with self.subTest(group=group):
@@ -2099,7 +2134,7 @@ class CoveragePolicy(unittest.TestCase):
         # Registered candidates are in the checked list; the two ANGLE
         # entries were measured before them.
         platform = {k for k, v in catalog.items() if v[1] == "platform-specific"}
-        self.assertEqual(len(platform), 58)
+        self.assertEqual(len(platform), 61)
         prior_pending = pending | platform | C9_ANGLE
         prior_checked = checked - C9_ANGLE
         check_catalog_partition(catalog, prior_pending, prior_checked, excluded_graphics(""))
@@ -2172,9 +2207,9 @@ class CoveragePolicy(unittest.TestCase):
                 for relative in inputs:
                     if relative!=proxy/"Android.bp":
                         self.assertEqual((libs/relative).read_bytes(),(root/relative).read_bytes())
-        self.assertEqual(len(candidates),598)
+        self.assertEqual(len(candidates),599)
         self.assertEqual(sum(spec["vectors"] for group in GROUPS for key,spec in case_specs(group).items()
-                             if "#" not in key),2726)
+                             if "#" not in key),2728)
         self.assertEqual(len(scenarios),5)
         self.assertTrue({k.partition("#")[0] for k in scenarios} <= candidates)
         self.assertTrue(candidates <= pending | checked)
@@ -2450,7 +2485,8 @@ class CoveragePolicy(unittest.TestCase):
         inputs += [proxy / "Android.bp"]
         inputs += [p.relative_to(root) for p in (root / proxy).glob("digitalis_extra_*_trampolines.cc")]
         import d12_env
-        inputs += [api / p for p in d12_env.inputs()]
+        import extra_forwards
+        inputs += [api / p for p in (*d12_env.inputs(), *extra_forwards.inputs())]
         inputs += [api / lib / TABLE for lib in ("libEGL", "libvulkan")]
         inputs += [api / "libEGL/proxy" / x for x in
                    ("egl_trampolines.cc", "opengl_trampolines-inl.h")]
@@ -2468,7 +2504,7 @@ class CoveragePolicy(unittest.TestCase):
             self.assertLessEqual(len(matches), 1)
             return re.findall(r'"([^"]+)"', matches[0]) if matches else []
 
-        sizes = {"jni": (267, 5, 2), "egl0": (1722, 21, 5),
+        sizes = {"jni": (299, 8, 4), "egl0": (1722, 21, 5),
                  "egl1": (1722, 21, 5), "vulkan": (231, 6, 5)}
         for group in ("jni", *GROUPS):
             with self.subTest(group=group), tempfile.TemporaryDirectory() as temp:
