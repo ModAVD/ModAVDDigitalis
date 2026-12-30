@@ -122,6 +122,18 @@ int GuestFcntl(int fd, int cmd, long arg_3) {
     return result;
   }
 
+  // region digitalis
+  // From include/uapi/linux/fcntl.h and asm-generic/fcntl.h of Linux, the same for all
+  // architectures. Not all headers have them yet.
+  constexpr int kGetOwnerUids = 17;     // F_GETOWNER_UIDS
+  constexpr int kDupfdQuery = 1027;     // F_DUPFD_QUERY
+  constexpr int kCreatedQuery = 1028;   // F_CREATED_QUERY
+  constexpr int kGetRwHint = 1035;      // F_GET_RW_HINT
+  constexpr int kSetRwHint = 1036;      // F_SET_RW_HINT
+  constexpr int kGetFileRwHint = 1037;  // F_GET_FILE_RW_HINT
+  constexpr int kSetFileRwHint = 1038;  // F_SET_FILE_RW_HINT
+  // endregion
+
   switch (cmd) {
     case F_GETFD:
     case F_GETOWN:
@@ -145,6 +157,16 @@ int GuestFcntl(int fd, int cmd, long arg_3) {
       // process; returning ENOSYS here broke tombstones for guest crashes.
       return fcntl(fd, cmd, arg_3);
 #endif
+    case kGetOwnerUids:
+    case kDupfdQuery:
+    case kCreatedQuery:
+    case kGetRwHint:
+    case kSetRwHint:
+    case kGetFileRwHint:
+    case kSetFileRwHint:
+      // A descriptor, nothing, or a pointer to integers of a fixed size. A kernel that does not
+      // have the command returns EINVAL.
+      return fcntl(fd, cmd, arg_3);
     // endregion digitalis
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
@@ -188,7 +210,12 @@ int GuestFcntl(int fd, int cmd, long arg_3) {
       return fcntl(fd, cmd, ToHostOpenFlags(arg_3));
     default:
       TRACE("Unknown fcntl command: %d", cmd);
-      errno = ENOSYS;
+      // region digitalis
+      // errno = ENOSYS;
+      // Like do_fcntl in Linux. Its F_CANCELLK is one of these.
+      // A descriptor that is not open comes first.
+      errno = fcntl(fd, F_GETFD) == -1 ? EBADF : EINVAL;
+      // endregion
       return -1;
   }
 #endif
