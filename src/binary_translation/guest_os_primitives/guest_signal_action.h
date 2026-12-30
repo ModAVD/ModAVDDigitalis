@@ -70,6 +70,13 @@ class GuestSignalAction {
   void Unclaim() { claimed_guest_sa_.guest_sa_sigaction = Guest_SIG_DFL; }
 
   Guest_sigaction claimed_guest_sa_;  // Guest_SIG_DFL when not claimed.
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // The last action the guest has set without a handler of its own, for its SA_RESTORER and
+  // sa_restorer: the action the host has instead does not keep them.
+  Guest_sigaction unclaimed_guest_sa_{};
+#endif
+  // endregion
 };
 
 // It's essentially a typedef. But we make it a class to forward declare in guest_thread.h.

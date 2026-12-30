@@ -38,8 +38,6 @@ last-ptrace-registers/ptrace/903/t0/r0 interpret-only 0 -1 fork run 52666806088:
 last-ptrace-registers/ptrace/904/t0/r0 interpret-only 19 0 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
 last-clock-bad-output/clock_gettime/900/t0/r0 interpret-only -14 guest-signal:11@0x1/exit:-11 fork run 52666806088: The result is stored through the guest's pointer without a check.
 last-futex-bad-pointer/futex/900/t0/r0 interpret-only -14 guest-signal:11@0x1000/exit:-11 fork run 52666806088: The futex word is read through the guest's pointer without a check.
-last-sigaction-forms/rt_sigaction/906/t0/r0 interpret-only 67108864 0 fork run 52666806088: SA_RESTORER and the restorer of an ignored signal are not given back.
-last-sigaction-forms/rt_sigaction/907/t0/r0 interpret-only 1193046 0 fork run 52666806088: SA_RESTORER and the restorer of an ignored signal are not given back.
 last-sigaction-bad-new/rt_sigaction/900/t0/r0 interpret-only -14 exit:-11 fork run 52666806088: The new action is read through the guest's pointer without a check.
 last-sigaction-bad-old/rt_sigaction/900/t0/r0 interpret-only -14 exit:-11 fork run 52666806088: The old action is stored through the guest's pointer without a check.
 last-abort-handler/rt_sigaction/901/t0/r0 interpret-only 1 0 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
@@ -79,8 +77,6 @@ last-ptrace-registers/ptrace/903/t0/r0 lite-translate-or-interpret 0 -1 fork run
 last-ptrace-registers/ptrace/904/t0/r0 lite-translate-or-interpret 19 0 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
 last-clock-bad-output/clock_gettime/900/t0/r0 lite-translate-or-interpret -14 guest-signal:11@0x1/exit:-11 fork run 52666806088: The result is stored through the guest's pointer without a check.
 last-futex-bad-pointer/futex/900/t0/r0 lite-translate-or-interpret -14 guest-signal:11@0x1000/exit:-11 fork run 52666806088: The futex word is read through the guest's pointer without a check.
-last-sigaction-forms/rt_sigaction/906/t0/r0 lite-translate-or-interpret 67108864 0 fork run 52666806088: SA_RESTORER and the restorer of an ignored signal are not given back.
-last-sigaction-forms/rt_sigaction/907/t0/r0 lite-translate-or-interpret 1193046 0 fork run 52666806088: SA_RESTORER and the restorer of an ignored signal are not given back.
 last-sigaction-bad-new/rt_sigaction/900/t0/r0 lite-translate-or-interpret -14 exit:-11 fork run 52666806088: The new action is read through the guest's pointer without a check.
 last-sigaction-bad-old/rt_sigaction/900/t0/r0 lite-translate-or-interpret -14 exit:-11 fork run 52666806088: The old action is stored through the guest's pointer without a check.
 last-abort-handler/rt_sigaction/901/t0/r0 lite-translate-or-interpret 1 0 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
@@ -120,8 +116,6 @@ last-ptrace-registers/ptrace/903/t0/r0 two-gear 0 -1 fork run 52666806088: PTRAC
 last-ptrace-registers/ptrace/904/t0/r0 two-gear 19 0 fork run 52666806088: PTRACE_GETREGSET and PTRACE_GETSIGINFO are not implemented.
 last-clock-bad-output/clock_gettime/900/t0/r0 two-gear -14 guest-signal:11@0x1/exit:-11 fork run 52666806088: The result is stored through the guest's pointer without a check.
 last-futex-bad-pointer/futex/900/t0/r0 two-gear -14 guest-signal:11@0x1000/exit:-11 fork run 52666806088: The futex word is read through the guest's pointer without a check.
-last-sigaction-forms/rt_sigaction/906/t0/r0 two-gear 67108864 0 fork run 52666806088: SA_RESTORER and the restorer of an ignored signal are not given back.
-last-sigaction-forms/rt_sigaction/907/t0/r0 two-gear 1193046 0 fork run 52666806088: SA_RESTORER and the restorer of an ignored signal are not given back.
 last-sigaction-bad-new/rt_sigaction/900/t0/r0 two-gear -14 exit:-11 fork run 52666806088: The new action is read through the guest's pointer without a check.
 last-sigaction-bad-old/rt_sigaction/900/t0/r0 two-gear -14 exit:-11 fork run 52666806088: The old action is stored through the guest's pointer without a check.
 last-abort-handler/rt_sigaction/901/t0/r0 two-gear 1 0 fork run 52666806088: A handler for SIGABRT is accepted and not installed.

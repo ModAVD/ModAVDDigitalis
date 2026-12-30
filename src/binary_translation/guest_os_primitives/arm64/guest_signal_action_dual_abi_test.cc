@@ -215,4 +215,35 @@ TEST(GuestSignalActionDualAbi, ResettingSaHandlerStyleToDfl) {
   EXPECT_EQ(0u, old.sa_flags);
 }
 
+// The kernel keeps the whole action, also if nothing will ever return to the restorer.
+TEST(GuestSignalActionDualAbi, RestorerIsGivenBackForEveryAction) {
+  ScopedHostSigaction restore(SIGUSR1);
+  constexpr unsigned long kSaRestorer = 0x0400'0000;  // Not in glibc.
+
+  GuestSignalAction action;
+  int error = 0;
+  for (GuestAddr handler : {FakeGuestHandlerAddr(), Guest_SIG_IGN, Guest_SIG_DFL}) {
+    Guest_sigaction new_sa{};
+    new_sa.guest_sa_sigaction = handler;
+    new_sa.sa_flags = kSaRestorer | SA_RESTART;
+    new_sa.sa_restorer = 0x123450 + handler % 16;
+    ASSERT_TRUE(action.Change(SIGUSR1, &new_sa, ClaimedHostSaSigaction, nullptr, &error));
+    Guest_sigaction old{};
+    ASSERT_TRUE(action.Change(SIGUSR1, nullptr, nullptr, &old, &error));
+    EXPECT_EQ(old.guest_sa_sigaction, handler);
+    EXPECT_EQ(old.sa_flags, new_sa.sa_flags);
+    EXPECT_EQ(old.sa_restorer, new_sa.sa_restorer);
+  }
+
+  // Host code sets another action, which is not the guest's.
+  struct sigaction ignore{};
+  ignore.sa_handler = SIG_IGN;
+  ASSERT_EQ(0, sigaction(SIGUSR1, &ignore, nullptr));
+  Guest_sigaction old{};
+  ASSERT_TRUE(action.Change(SIGUSR1, nullptr, nullptr, &old, &error));
+  EXPECT_EQ(old.guest_sa_sigaction, Guest_SIG_IGN);
+  EXPECT_EQ(old.sa_flags & kSaRestorer, 0u);
+  EXPECT_EQ(old.sa_restorer, 0u);
+}
+
 }  // namespace berberis

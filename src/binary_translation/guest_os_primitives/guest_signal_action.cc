@@ -208,6 +208,15 @@ bool GuestSignalAction::Change(int sig,
       *old_sa = GetClaimedGuestAction();
     } else {
       ConvertHostSigactionToGuest(old_host_sa, old_sa);
+      // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+      // Host code may have set another action since then.
+      if (old_sa->guest_sa_sigaction == unclaimed_guest_sa_.guest_sa_sigaction) {
+        old_sa->sa_flags |= unclaimed_guest_sa_.sa_flags & SA_RESTORER;
+        old_sa->sa_restorer = unclaimed_guest_sa_.sa_restorer;
+      }
+#endif
+      // endregion
     }
   }
 
@@ -216,6 +225,11 @@ bool GuestSignalAction::Change(int sig,
       Claim(new_sa);
     } else {
       Unclaim();
+      // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+      unclaimed_guest_sa_ = *new_sa;
+#endif
+      // endregion
     }
   }
 
