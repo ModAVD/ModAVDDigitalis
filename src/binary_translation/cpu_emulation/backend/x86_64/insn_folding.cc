@@ -124,21 +124,6 @@ void ContextAccessInfo::ProcessInsn(const berberis::MachineInsn* insn) {
   }
 }
 
-// region digitalis
-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-// A value carried into a successor needs its register load even if the
-// only local consumer folds. Count the final mapping, including copies,
-// so folding does not add a second load from the same context slot.
-void ContextAccessInfo::CountLiveOutUses(const MachineBasicBlock& bb) {
-  for (auto reg : bb.live_out()) {
-    if (!reg.IsVReg()) continue;
-    const auto offset = reg_to_offset_map_.at(reg.GetVRegIndex());
-    if (offset != kNoOffset) ++context_read_usage_map_.at(offset);
-  }
-}
-#endif
-// endregion
-
 void ContextAccessInfo::Initialize(MachineInsnList::const_iterator first_read_it,
                                    MachineInsnList::const_iterator end_it) {
   for (uint32_t offset : context_read_offsets_) {
@@ -1160,11 +1145,6 @@ void FoldInsns(MachineIR* machine_ir) {
       // Nothing behind this insn has been folded yet, and insns before it don't matter.
       if (!has_context_read && machine_ir->IsCPUStateGet(*insn_it)) {
         context_access_info.Initialize(insn_it, insn_list.end());
-        // region digitalis
-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-        context_access_info.CountLiveOutUses(*bb);
-#endif
-        // endregion
         has_context_read = true;
       }
       auto [folding_type, new_insn] = insn_folding.TryFoldInsn(insn_it, bb);

@@ -661,11 +661,6 @@ void LiteTranslator::ExitRegionIndirect(Register target, bool is_link) {
     EmitExitGeneratedCode(&as_, target);
     return;
   }
-  if (!is_link && params_.return_hint &&
-      *static_cast<const uint32_t*>(GetInsnPtr(GetInsnAddr())) == 0xd65f03c0) {
-    EmitPredictedIndirectDispatch(&as_, target, params_.return_hint, 0);
-    return;
-  }
   if (is_link && !IsConfigFlagSet(kOptimizedInterRegionABI) &&
       !IsConfigFlagSet(kDisableLinkJumpsBetweenRegions)) {
     if (params_.enable_self_profiling && params_.indirect_call_profile_out) {

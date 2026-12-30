@@ -277,8 +277,7 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
     GuestAddr pc,
     const void* code,
     size_t code_size,
-    const IndirectCallProfile* indirect_call_profile,
-    GuestAddr return_hint = 0) {
+    const IndirectCallProfile* indirect_call_profile) {
   MachineCode machine_code;
   bool has_in_region_backedge = false;
   auto [stop_pc, success, number_of_instructions] =
@@ -292,7 +291,6 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
                            .min_number_of_instructions_with_fma_single = kGearUpMinInsnsWithFmaSingle,
                            .skip_bailed_without_backedge = true,
                            .indirect_call_profile = indirect_call_profile,
-                           .return_hint = return_hint,
                            .has_run = HasRun,
                            .snapshot_size = code ? code_size : 0},
                           &has_in_region_backedge);
@@ -376,15 +374,13 @@ void TranslateLockedRegion(GuestAddr pc,
     // bails on an instruction it does not yet handle, re-lite so the hot region
     // stays JIT-compiled; only then interpret.
     std::tie(success, host_code_piece, size, kind) =
-        HeavyOptimizeAndInstallRegionWithProfile(
-            pc, code, code_size, entry->indirect_call_profile, entry->return_hint);
+        HeavyOptimizeAndInstallRegionWithProfile(pc, code, code_size, entry->indirect_call_profile);
     if (!success) {
       // The region is hot and settles on the lite tier for good (no
       // self-profiling), so let a loop back to its start run in-region.
       LiteTranslateParams params;
       params.allow_in_region_loops = true;
       params.indirect_call_profile = entry->indirect_call_profile;
-      params.return_hint = entry->return_hint;
       if (code) {
         params.code = code;
         params.end_pc = pc + std::min(code_size, OptimizerThread::kMaxCodeSize);
@@ -543,7 +539,7 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
   // self-profiling is enabled, which the default (single-gear) mode never does.
   CHECK(g_translation_mode == TranslationMode::kTwoGear);
   const GuestAddr pc = GetInsnPc(state->cpu.insn_addr);
-  if (!TranslationCache::GetInstance()->IsGearUpDue(pc, state->cpu.x[30])) {
+  if (!TranslationCache::GetInstance()->IsGearUpDue(pc)) {
     return;
   }
   ScopedErrno scoped_errno;

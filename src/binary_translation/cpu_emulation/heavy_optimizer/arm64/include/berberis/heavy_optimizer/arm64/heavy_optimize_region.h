@@ -51,7 +51,6 @@ struct HeavyOptimizeParams {
   // code for one that did not.
   bool skip_bailed_without_backedge = false;
   const IndirectCallProfile* indirect_call_profile = nullptr;
-  GuestAddr return_hint = 0;
   // If set, a region does not end at an unconditional branch: it goes on at the
   // next instruction that it jumps to and that has run before, says this
   // function, and leaves out the ones in between.
