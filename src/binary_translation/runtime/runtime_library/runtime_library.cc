@@ -24,6 +24,7 @@
 #include "berberis/base/bit_util.h"
 #include "berberis/base/checks.h"
 #include "berberis/base/page_size.h"
+#include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
@@ -41,6 +42,7 @@ HandleNoExecHook g_handle_no_exec_hook = nullptr;
 // The kernel reports SEGV_MAPERR for an address without a mapping, and SEGV_ACCERR for a mapping
 // that is not executable.
 bool IsMapped(GuestAddr addr) {
+  ScopedErrno scoped_errno;
   unsigned char resident;
   return mincore(ToHostAddr<void>(AlignDown(addr, kPageSize)), 1, &resident) == 0 ||
          errno != ENOMEM;

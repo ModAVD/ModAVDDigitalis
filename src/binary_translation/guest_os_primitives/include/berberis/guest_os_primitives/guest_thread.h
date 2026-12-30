@@ -66,6 +66,11 @@ struct GuestCallExecution {
   GuestCallExecution* parent = nullptr;
   GuestAddr sp = {};
   jmp_buf buf;
+  // region digitalis
+  // Native code called this function as if it was native, see RedirectNativeCallToGuest. So it has
+  // replaced a native function, and may call that by its address in turn.
+  bool called_by_address = false;
+  // endregion
 };
 
 // ATTENTION: GuestThread object can only be used by the current thread!
