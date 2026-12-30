@@ -157,10 +157,24 @@ long RunGuestSyscall___NR_sigaltstack(long stack, long old_stack) {
 
 long RunGuestSyscall___NR_timer_create(long arg_1, long arg_2, long arg_3) {
   struct sigevent host_sigevent;
-  return syscall(__NR_timer_create,
-                 arg_1,
-                 ConvertGuestSigeventToHost(std::bit_cast<struct sigevent*>(arg_2), &host_sigevent),
-                 arg_3);
+  // region digitalis
+  // return syscall(__NR_timer_create,
+  //                arg_1,
+  //                ConvertGuestSigeventToHost(std::bit_cast<struct sigevent*>(arg_2),
+  //                                           &host_sigevent),
+  //                arg_3);
+  // See rt_sigaction.
+  struct sigevent guest_sigevent{};
+  if (arg_2 != 0 &&
+      !CopyFromUser(&guest_sigevent, std::bit_cast<const void*>(arg_2), sizeof(guest_sigevent))) {
+    return -1;
+  }
+  return syscall(
+      __NR_timer_create,
+      arg_1,
+      ConvertGuestSigeventToHost(arg_2 != 0 ? &guest_sigevent : nullptr, &host_sigevent),
+      arg_3);
+  // endregion
 }
 
 long RunGuestSyscall___NR_exit(long code) {

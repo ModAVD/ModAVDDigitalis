@@ -5,11 +5,14 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -260,6 +263,24 @@ TEST_F(Arm64BadPointerTest, Uname) {
   for (char* bad : {last + 1, end(), static_cast<char*>(nullptr)}) {
     EXPECT_EQ(Call(kGuestUname, bad), -EFAULT);
   }
+}
+
+TEST_F(Arm64BadPointerTest, TimerCreate) {
+  constexpr uint64_t kGuestTimerCreate = 107;
+  struct sigevent event = {};
+  event.sigev_notify = SIGEV_NONE;
+  char* const last = end() - sizeof(event);
+  memcpy(last, &event, sizeof(event));
+  int timer = -1;
+  // Without an event the timer has the default one.
+  for (char* good : {last, static_cast<char*>(nullptr)}) {
+    ASSERT_EQ(Call(kGuestTimerCreate, CLOCK_MONOTONIC, good, &timer), 0);
+    EXPECT_EQ(syscall(SYS_timer_delete, timer), 0);
+  }
+  for (char* bad : {last + 1, end() - 16, end(), reinterpret_cast<char*>(1)}) {
+    EXPECT_EQ(Call(kGuestTimerCreate, CLOCK_MONOTONIC, bad, &timer), -EFAULT);
+  }
+  EXPECT_EQ(Call(kGuestTimerCreate, CLOCK_MONOTONIC, last, end()), -EFAULT);
 }
 
 TEST_F(Arm64FileLookupTest, PathAndDirectoryFdLookupsStayFresh) {
