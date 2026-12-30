@@ -613,6 +613,10 @@ bool DeliverInstructionTrap(GuestThread* thread, int signo, bool from_dispatcher
 }  // namespace
 
 void InitGuestSignalHandling() {
+  // region digitalis
+  // NewForever has less than a page for it, and only checks that at run time.
+  static_assert(sizeof(GuestSignalActionsTable) < 4096);
+  // endregion
   g_default_signal_actions = NewForever<GuestSignalActionsTable>();
 
   // Let crash reporter memorize the original sigactions before we redefine them.

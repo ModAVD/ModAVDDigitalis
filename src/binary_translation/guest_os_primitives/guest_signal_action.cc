@@ -218,9 +218,9 @@ bool GuestSignalAction::Change(int sig,
       // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
       // Host code may have set another action since then.
-      if (old_sa->guest_sa_sigaction == unclaimed_guest_sa_.guest_sa_sigaction) {
-        old_sa->sa_flags |= unclaimed_guest_sa_.sa_flags & SA_RESTORER;
-        old_sa->sa_restorer = unclaimed_guest_sa_.sa_restorer;
+      if (old_sa->guest_sa_sigaction == unclaimed_guest_sa_.handler) {
+        old_sa->sa_flags |= unclaimed_guest_sa_.flags & SA_RESTORER;
+        old_sa->sa_restorer = unclaimed_guest_sa_.restorer;
       }
 #endif
       // endregion
@@ -234,7 +234,7 @@ bool GuestSignalAction::Change(int sig,
       Unclaim();
       // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-      unclaimed_guest_sa_ = *new_sa;
+      unclaimed_guest_sa_ = {new_sa->guest_sa_sigaction, new_sa->sa_flags, new_sa->sa_restorer};
 #endif
       // endregion
     }

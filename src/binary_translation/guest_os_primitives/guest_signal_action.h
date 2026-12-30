@@ -80,8 +80,13 @@ class GuestSignalAction {
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   // The last action the guest has set without a handler of its own, for its SA_RESTORER and
-  // sa_restorer: the action the host has instead does not keep them.
-  Guest_sigaction unclaimed_guest_sa_{};
+  // sa_restorer: the action the host has instead does not keep them. Not a Guest_sigaction, with
+  // its mask the table of all signals would not fit into the page NewForever has for it.
+  struct {
+    GuestAddr handler;
+    unsigned long flags;
+    GuestAddr restorer;
+  } unclaimed_guest_sa_{};
 #endif
   // endregion
 };
