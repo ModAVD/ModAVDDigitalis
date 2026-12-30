@@ -87,6 +87,18 @@
     int32_t vn_off = VRegOffset(args.rn);
     int32_t vd_off = VRegOffset(args.rd);
 
+    // A saturating narrow changes a widened value iff saturation occurred.
+    // All 128 bits of each compared source half are active. Clobbers before.
+    auto set_qc_if_changed = [&](SimdRegister before, SimdRegister after, Register mask) {
+      as_.Pcmpeqd(before, after);
+      as_.Movmskps(mask, before);
+      as_.Cmpl(mask, int32_t{15});
+      auto* exact = as_.MakeLabel();
+      as_.Jcc(Condition::kEqual, *exact);
+      SetFpsrQc();
+      as_.Bind(exact);
+    };
+
     switch (args.opcode) {
       case Decoder::AdvSimdTwoRegMiscOpcode::kCmeqZero: {
         SimdRegister xn = AllocTempSimdReg();
@@ -274,6 +286,9 @@
             as_.Pxor(t, t); as_.Pcmpeqq(m, t);                // mask: high32 == 0 (keep x)
             as_.Movdqa(t, x); as_.Pxor(t, c); as_.Pandn(m, t); as_.Pxor(x, m);
           }
+          // Compare the fully clamped wide lanes before gathering their low dwords.
+          as_.Movdqu(t, {.base = Assembler::rbp, .disp = vn_off});
+          set_qc_if_changed(t, x, gp);
           as_.Pshufd(x, x, int8_t{0x08});  // {dword0, dword2} -> low 64
           if (!args.q) {
             MaskLow64(x);
@@ -323,6 +338,22 @@
             as_.Packssdw(xn, xz);
           }
         }
+        // Widen the packed result back using SSE2 unpacking, including sign
+        // extension for SQXTN. Compare with the original full-width source.
+        SimdRegister restored = AllocTempSimdReg();
+        SimdRegister original = AllocTempSimdReg();
+        Register mask = AllocTempReg();
+        if (!success()) return;
+        as_.Movdqa(restored, xn);
+        if (args.size == 0b00) {
+          if (opc == Decoder::AdvSimdTwoRegMiscOpcode::kSqxtn) as_.Pcmpgtb(xz, xn);
+          as_.Punpcklbw(restored, xz);
+        } else {
+          if (opc == Decoder::AdvSimdTwoRegMiscOpcode::kSqxtn) as_.Pcmpgtw(xz, xn);
+          as_.Punpcklwd(restored, xz);
+        }
+        as_.Movdqu(original, {.base = Assembler::rbp, .disp = vn_off});
+        set_qc_if_changed(original, restored, mask);
         if (!args.q) {
           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
         } else {
@@ -591,6 +622,13 @@
         // Apply: lanes where src==INT_MIN flip from 0x80..0 (INT_MIN) to
         // 0x7F..F (INT_MAX); other lanes XOR with 0 (no-op).
         as_.Pxor(xres, xtmp);
+        // The existing mask is also the exact QC condition; ignore inactive bytes.
+        as_.Pmovmskb(gp_min, xtmp);
+        as_.Testl(gp_min, args.q ? int32_t{0xffff} : int32_t{0x00ff});
+        auto* exact = as_.MakeLabel();
+        as_.Jcc(Assembler::Condition::kZero, *exact);
+        SetFpsrQc();
+        as_.Bind(exact);
         if (!args.q) MaskLow64(xres);
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xres);
         return;
@@ -1050,12 +1088,14 @@
               as_.Testq(acc, acc);
               as_.Jcc(Condition::kGreaterEqual, *ge0);
               as_.Xorl(acc, acc);
+              SetFpsrQc();
               as_.Bind(ge0);
               auto* le_max = as_.MakeLabel();
               as_.Movq(lim, int64_t{0xFFFFFFFFLL});
               as_.Cmpq(acc, lim);
               as_.Jcc(Condition::kLessEqual, *le_max);
               as_.Movq(acc, int64_t{0xFFFFFFFFLL});
+              SetFpsrQc();
               as_.Bind(le_max);
             } else {
               // clamp to [INT32_MIN, INT32_MAX]
@@ -1064,12 +1104,14 @@
               as_.Cmpq(acc, lim);
               as_.Jcc(Condition::kLessEqual, *le_max);
               as_.Movq(acc, int64_t{0x7FFFFFFFLL});
+              SetFpsrQc();
               as_.Bind(le_max);
               auto* ge_min = as_.MakeLabel();
               as_.Movq(lim, static_cast<int64_t>(0xFFFFFFFF80000000ULL));  // INT32_MIN
               as_.Cmpq(acc, lim);
               as_.Jcc(Condition::kGreaterEqual, *ge_min);
               as_.Movq(acc, static_cast<int64_t>(0xFFFFFFFF80000000ULL));
+              SetFpsrQc();
               as_.Bind(ge_min);
             }
             as_.Pinsrd(xres, acc, static_cast<int8_t>(i));
@@ -1118,11 +1160,23 @@
         } else {
           as_.Pxor(hi, hi);
         }
+        Register mask = AllocTempReg();
+        if (!success()) return;
+        as_.Movdqa(xd, dlo);  // preserve the low wide sums; input registers are dead
         // Narrow with the destination-signedness saturating pack.
         if (args.size == 0b00) {
           if (usqadd) as_.Packuswb(dlo, hi); else as_.Packsswb(dlo, hi);
         } else {
           if (usqadd) as_.Packusdw(dlo, hi); else as_.Packssdw(dlo, hi);
+        }
+        as_.Movdqa(xn, dlo);
+        widen_lo(xn, /*is_signed=*/!usqadd);
+        set_qc_if_changed(xd, xn, mask);
+        if (args.q) {
+          as_.Movdqa(xn, dlo);
+          as_.Psrldq(xn, int8_t{8});
+          widen_lo(xn, /*is_signed=*/!usqadd);
+          set_qc_if_changed(hi, xn, mask);
         }
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, dlo);
         return;

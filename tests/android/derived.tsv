@@ -1,0 +1,51 @@
+# Checked items whose value comes out of another case of the same run: item, TAB, suite, TAB, cases, TAB, function the
+# case calls, TAB, what the case establishes. All listed cases must pass in the run at hand (derived.py), and their
+# source must still call the function. "-" means that no call stands in the case itself; the last column says who makes it.
+# ndk: upstream-case:ndk:<case>, the pinned upstream program run on the device. Default translation mode only.
+# host: a unit test of the component job, from its test report. The product's table must register the function for the
+#   library and name of the item, because the unit test calls it directly.
+# d12-ndk: d12:ndk:<case>, a case of d12_bionic.cc run on the device. Default translation mode only.
+# First seen in run 52518990922 (android-fixed-upstream-ndk, host-test-reports-component),
+# the d12-ndk rows in run 52621461148 (android-fixed-upstream-ndk), D12.FrameWalk in run 52676873004.
+forward:libGLESv2:glGetVkProcAddrNV	host	Arm64ProxyNoCrash.GlGetVkProcAddrNvReturnsNull	DoStub_glGetVkProcAddrNV	The stub returns a null function pointer, the documented answer for an entry point that is not there.
+forward:libGLESv3:glGetVkProcAddrNV	host	Arm64ProxyNoCrash.GlGetVkProcAddrNvReturnsNull	DoStub_glGetVkProcAddrNV	The stub returns a null function pointer, the documented answer for an entry point that is not there.
+forward:libbinder_ndk:_Z25AIBinder_toPlatformBinderP8AIBinder	host	Arm64ProxyNoCrash.AIBinderToPlatformBinderReturnsNullSp	DoStub_AIBinder_toPlatformBinder	The stub writes a null sp to the result buffer and returns its address.
+forward:libc:__clone_for_fork	ndk	Ptrace.PeekPokeData	fork	Both sides of fork return, and the child has its own copy of the data.
+forward:libc:__get_thread_stack_top	d12-ndk	D12.FrameWalk	android_unsafe_frame_pointer_chase	Nothing exported returns the address itself. The walk over the frame pointers, which stops at it, finds the return addresses of three functions, on the main thread and on another one.
+forward:libc:__pthread_cleanup_push	ndk	Thread.PushPop	pthread_cleanup_push	The guest handler runs with its argument on pop(1) and on pthread_exit, and not on pop(0).
+forward:libc:__system_property_foreach	ndk	SystemProperties.ForEach	__system_property_foreach	Returns 0 and calls the guest callback with the cookie for ro.build.version.sdk.
+forward:libc:__system_property_read_callback	d12-ndk	D12.Property	__system_property_read_callback	Calls the guest callback once with the cookie, the name and the value of ro.build.version.sdk.
+forward:libc:_longjmp	d12-ndk	D12.Jumps	_longjmp	_setjmp returns the value passed to _longjmp.
+forward:libc:_setjmp	d12-ndk	D12.Jumps	_setjmp	Returns 0 first and the _longjmp value the second time.
+forward:libc:longjmp	ndk	SetJmp.Jmp,SetJmp.LongjmpZeroReturnsOne,SetJmp.JmpFromSignalHandler	longjmp	setjmp returns the value passed to longjmp, and 1 for 0.
+forward:libc:native_bridge___cxa_thread_atexit_impl	d12-ndk	D12.TlsDtor	-	The compiler registers the destructor of the thread_local object. It runs in the guest before pthread_join returns.
+forward:libc:native_bridge_aligned_alloc	d12-ndk	D12.Aligned	aligned_alloc	Returns a block with the requested alignment.
+forward:libc:native_bridge_calloc	ndk	ZLib.Deflate	calloc	zlib works on the returned blocks, and the text survives compression.
+forward:libc:native_bridge_exit	ndk	String.Strcmp	-	Every program ends through exit(); adb shell reports its status, here 0. A nonzero status is not covered.
+forward:libc:native_bridge_free	ndk	ZLib.Deflate,String.Strdup	free	Takes the blocks that calloc and malloc returned. Nothing else is visible: the allocator would stop the program on a wrong pointer.
+forward:libc:native_bridge_malloc	ndk	String.Strdup	strdup	strdup returns a new block that holds the same text.
+forward:libc:native_bridge_malloc_info_helper	d12-ndk	D12.AllocatorXml	malloc_info	Returns 0 and writes the XML into the guest's file. Only its start is compared.
+forward:libc:native_bridge_malloc_usable_size	d12-ndk	D12.Aligned	malloc_usable_size	At least the requested size.
+forward:libc:native_bridge_mallopt	d12-ndk	D12.HeapControlQuery	mallopt	Returns 1 for M_PURGE. No other option is covered.
+forward:libc:native_bridge_memalign	d12-ndk	D12.Aligned	memalign	Returns a block with the requested alignment.
+forward:libc:native_bridge_posix_memalign	d12-ndk	D12.Aligned	posix_memalign	Returns 0 and a writable block with the requested alignment.
+forward:libc:native_bridge_realloc	d12-ndk	D12.Resize	realloc	The larger block keeps the first and the last byte that were written.
+forward:libc:native_bridge_reallocarray	d12-ndk	D12.Resize	reallocarray	The larger block keeps two bytes that were written before.
+forward:libc:pthread_create	ndk	Thread.CreateJoin,Thread.CreateWithAttrs	pthread_create	Returns 0 and runs the guest function with its argument, with and without attributes.
+forward:libc:pthread_detach	d12-ndk	D12.DetachedHandshake	pthread_detach	Returns 0 for a running thread, which then still finishes its work.
+forward:libc:pthread_getattr_np	d12-ndk	D12.Stack	pthread_getattr_np	Returns 0, and the reported stack holds a local variable of the thread.
+forward:libc:pthread_getcpuclockid	d12-ndk	D12.ThreadIdentity	pthread_getcpuclockid	Returns 0 and a clock that can be read and does not go back.
+forward:libc:pthread_getname_np	d12-ndk	D12.ThreadIdentity	pthread_getname_np	Returns 0 and the name that was set before.
+forward:libc:pthread_getschedparam	d12-ndk	D12.Scheduling	pthread_getschedparam	Returns 0, and the same policy and priority after both were set again.
+forward:libc:pthread_gettid_np	d12-ndk	D12.ThreadIdentity	pthread_gettid_np	The number that the gettid system call returns.
+forward:libc:pthread_join	ndk	Thread.CreateJoin,Thread.Keys	pthread_join	Returns 0 after the thread ended and hands over the pointer it returned.
+forward:libc:pthread_key_create	ndk	Thread.Keys	pthread_key_create	Returns 0, and the guest destructor runs once at thread exit.
+forward:libc:pthread_kill	ndk	Signal.PthreadKillTest	pthread_kill	Returns 0, and each target thread receives the signal.
+forward:libc:pthread_setname_np	d12-ndk	D12.ThreadIdentity	pthread_setname_np	Returns 0, and the new name can be read back.
+forward:libc:pthread_setschedparam	d12-ndk	D12.Scheduling	pthread_setschedparam	Returns 0 for the current policy and priority. A change is not covered.
+forward:libc:pthread_setschedprio	d12-ndk	D12.Scheduling	pthread_setschedprio	Returns 0 for the current priority. A change is not covered.
+forward:libc:pthread_sigqueue	d12-ndk	D12.SignalPayload	pthread_sigqueue	Returns 0, and the thread receives the signal with its integer value.
+forward:libc:setjmp	ndk	SetJmp.Jmp,SetJmp.LongjmpZeroReturnsOne	setjmp	Returns 0 first and the longjmp value the second time.
+forward:libc:siglongjmp	d12-ndk	D12.Jumps	siglongjmp	sigsetjmp returns the value passed to siglongjmp.
+forward:libc:sigsetjmp	d12-ndk	D12.Jumps	sigsetjmp	Returns 0 first and the siglongjmp value the second time, with the mask saved. The mask itself is not compared.
+forward:libnativewindow:ANativeWindow_setPerformInterceptor	host	Arm64ProxyNoCrash.SetPerformInterceptorIsNoOpNoAbort	DoStub_ANativeWindow_setPerformInterceptor	The stub returns without stopping the program. It has no result, so no value is compared.

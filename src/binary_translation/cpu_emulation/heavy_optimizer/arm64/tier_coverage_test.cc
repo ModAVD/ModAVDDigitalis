@@ -55,6 +55,10 @@
 
 #include "gtest/gtest.h"
 
+#include <elf.h>
+#include <unistd.h>
+
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -72,6 +76,47 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+
+// The test binary is linked with --wrap=__cxa_guard_acquire, so this sees every
+// first use of a function-local static that is not constant-initialized, but not
+// those within shared libraries.
+static bool g_forbid_static_initialization = false;
+extern "C" const char __ehdr_start[];
+
+// Prints the (mangled) name of what is at `addr` in the test binary. CI does not keep the binary,
+// and an address alone says nothing about a build that cannot be repeated elsewhere.
+static void PrintSymbol(const char* what, const void* addr) {
+  const uint64_t value = static_cast<const char*>(addr) - __ehdr_start;
+  std::string elf;
+  if (android::base::ReadFileToString("/proc/self/exe", &elf, /* follow_symlinks = */ true) &&
+      elf.size() > sizeof(Elf64_Ehdr)) {
+    auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(elf.data());
+    auto* sections = reinterpret_cast<const Elf64_Shdr*>(elf.data() + ehdr->e_shoff);
+    for (int i = 0; ehdr->e_shoff != 0 && i < ehdr->e_shnum; i++) {
+      if (sections[i].sh_type != SHT_SYMTAB) continue;
+      const char* names = elf.data() + sections[sections[i].sh_link].sh_offset;
+      auto* symbols = reinterpret_cast<const Elf64_Sym*>(elf.data() + sections[i].sh_offset);
+      for (size_t n = 0; n < sections[i].sh_size / sizeof(Elf64_Sym); n++) {
+        if (value - symbols[n].st_value < symbols[n].st_size) {
+          dprintf(STDERR_FILENO, "%s: %s\n", what, names + symbols[n].st_name);
+          return;
+        }
+      }
+    }
+  }
+  dprintf(STDERR_FILENO, "%s: 0x%" PRIx64 " in the test binary\n", what, value);
+}
+
+extern "C" int __real___cxa_guard_acquire(uint64_t* guard);
+extern "C" int __wrap___cxa_guard_acquire(uint64_t* guard) {
+  if (g_forbid_static_initialization) {
+    g_forbid_static_initialization = false;
+    PrintSymbol("static initialized, see InitConfigGlobals", guard);
+    PrintSymbol("by", __builtin_return_address(0));
+    _exit(2);
+  }
+  return __real___cxa_guard_acquire(guard);
+}
 
 namespace berberis {
 
@@ -193,6 +238,32 @@ TEST(Arm64TierCoverage, NoTierLosesCoverage) {
   std::string detail;
   for (const auto& r : regressions) detail += "\n  " + r;
   EXPECT_TRUE(regressions.empty()) << "tier coverage regressed:" << detail;
+}
+
+// The child of a fork may not be able to initialize a static, see InitConfigGlobals.
+// InitBerberis has to leave none to the translators. This takes a new process: other
+// tests translate, too.
+TEST(Arm64TierCoverage, TranslatorsInitializeNoStatics) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto run = [] {
+    std::vector<uint32_t> encodings;
+    std::ifstream f(DataPath(kCorpusFile));
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.empty() || line[0] == '#') continue;
+      encodings.push_back(static_cast<uint32_t>(std::strtoul(line.c_str(), nullptr, 16)));
+    }
+    if (encodings.empty()) {
+      _exit(1);
+    }
+    g_forbid_static_initialization = true;
+    for (uint32_t enc : encodings) {
+      LiteTranslates(enc);
+      HeavyTranslates(enc);
+    }
+    _exit(0);
+  };
+  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
 }
 
 // Writes a fresh table to stdout when asked. Keeping the generator in the test

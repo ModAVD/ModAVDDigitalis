@@ -1,0 +1,33 @@
+libamidi	AMidiDevice_fromJava	GetTrampolineFunc<auto(JNIEnv*, void*, void*) -> uint32_t>()
+libandroid	AAssetManager_fromJava	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	AHardwareBuffer_fromHardwareBuffer	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	AHardwareBuffer_toHardwareBuffer	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	AInputEvent_toJava	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	AInputQueue_fromJava	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	AInputTransferToken_fromJava	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	AInputTransferToken_toJava	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	AKeyEvent_fromJava	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	AMotionEvent_fromJava	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	ANativeWindow_fromSurface	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	ANativeWindow_toSurface	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	APerformanceHint_borrowSessionFromJava	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	ASharedMemory_dupFromJava	GetTrampolineFunc<auto(JNIEnv*, void*) -> int32_t>()
+libandroid	ASurfaceControl_fromJava	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	ASurfaceTexture_fromSurfaceTexture	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libandroid	ASurfaceTransaction_fromJava	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libbinder_ndk	AIBinder_fromJavaBinder	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libbinder_ndk	AIBinder_toJavaBinder	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libbinder_ndk	AParcel_fromJavaParcel	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libcamera2ndk	ACameraMetadata_fromCameraMetadata	GetTrampolineFunc<auto(JNIEnv*, void*) -> void*>()
+libjnigraphics	AImageDecoderFrameInfo_getFrameRect	DoCustomTrampoline_AImageDecoderFrameInfo_getFrameRect
+libjnigraphics	AImageDecoder_setCrop	DoCustomTrampoline_AImageDecoder_setCrop
+libjnigraphics	AndroidBitmap_getDataSpace	GetTrampolineFunc<auto(JNIEnv*, void*) -> int32_t>()
+libjnigraphics	AndroidBitmap_getHardwareBuffer	GetTrampolineFunc<auto(JNIEnv*, void*, void*) -> int32_t>()
+libjnigraphics	AndroidBitmap_getInfo	GetTrampolineFunc<auto(JNIEnv*, void*, void*) -> int32_t>()
+libjnigraphics	AndroidBitmap_lockPixels	GetTrampolineFunc<auto(JNIEnv*, void*, void*) -> int32_t>()
+libjnigraphics	AndroidBitmap_unlockPixels	GetTrampolineFunc<auto(JNIEnv*, void*) -> int32_t>()
+libnativehelper	AFileDescriptor_create	DoCustomTrampoline_AFileDescriptor_create
+libnativehelper	AFileDescriptor_getFd	DoCustomTrampoline_AFileDescriptor_getFd
+libnativehelper	AFileDescriptor_setFd	DoCustomTrampoline_AFileDescriptor_setFd
+libnativehelper	JNI_CreateJavaVM	DoCustomTrampoline_JNI_CreateJavaVM
+libnativehelper	JNI_GetCreatedJavaVMs	DoCustomTrampoline_JNI_GetCreatedJavaVMs

@@ -314,7 +314,8 @@ class Arm64DifferentialFuzz : public ::testing::Test {
     const uint32_t cond = (Rnd() % 16) << 12, nzcv = Rnd() % 16, imm = (Rnd() % 4096) << 10;
     const uint32_t shift = (Rnd() % 32) << 10, frd = 24 + Rnd() % 4;
     const uint32_t frn = (16 + Rnd() % 4) << 5, frm = (16 + Rnd() % 4) << 16;
-    switch (Rnd() % 28) {
+    const uint32_t fra = (16 + Rnd() % 4) << 10;
+    switch (Rnd() % 29) {
       case 0: return 0x31000000 | sf | op | imm | rn | rd;                // adds/subs imm
       case 1: return 0x31000000 | sf | op | rn | rd;                      // adds/subs #0
       case 2: return 0x2B000000 | sf | op | rm | rn | rd;                 // adds/subs
@@ -342,6 +343,8 @@ class Arm64DifferentialFuzz : public ::testing::Test {
       case 24: return 0x11000000 | sf | op | imm | rn | x;                // add/sub imm
       case 25: return 0x0B000000 | sf | rm | ((Rnd() % 5) << 10) | rn | x;  // add, LSL #0-4
       case 26: return 0x1E200800 | d | frm | ((Rnd() % 2) << 13) | frn | frd;  // fmul/fadd
+      case 27: return 0x1F000000 | d | ((Rnd() & 1) << 21) | frm | ((Rnd() & 1) << 15) | fra |
+                      frn | frd;                                          // fmadd/fmsub/fnmadd/fnmsub
       default: return 0x4A000000 | sf | rm | rn | x;                      // eor
     }
   }

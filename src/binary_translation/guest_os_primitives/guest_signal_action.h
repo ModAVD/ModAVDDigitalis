@@ -50,6 +50,13 @@ class GuestSignalAction {
   }
 
   // region digitalis
+  // Like Change for a signal whose host action must stay as it is. So only a guest handler can be
+  // set, and who sends the signal has to look for it here. Anything else takes the handler away.
+  bool ChangeGuestOnly(int sig,
+                       const Guest_sigaction* new_sa,
+                       Guest_sigaction* old_sa,
+                       int* error);
+
   // Returns guest action if a handler is registered, nullptr otherwise.
   // Unlike GetClaimedGuestAction(), this does not CHECK-fail for unclaimed signals,
   // allowing callers to apply the kernel default action instead.
@@ -70,6 +77,18 @@ class GuestSignalAction {
   void Unclaim() { claimed_guest_sa_.guest_sa_sigaction = Guest_SIG_DFL; }
 
   Guest_sigaction claimed_guest_sa_;  // Guest_SIG_DFL when not claimed.
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // The last action the guest has set without a handler of its own, for its SA_RESTORER and
+  // sa_restorer: the action the host has instead does not keep them. Not a Guest_sigaction, with
+  // its mask the table of all signals would not fit into the page NewForever has for it.
+  struct {
+    GuestAddr handler;
+    unsigned long flags;
+    GuestAddr restorer;
+  } unclaimed_guest_sa_{};
+#endif
+  // endregion
 };
 
 // It's essentially a typedef. But we make it a class to forward declare in guest_thread.h.
@@ -84,6 +103,12 @@ class GuestSignalActionsTable : public std::array<GuestSignalAction, Guest__KERN
 // See TranslationCache::LockForFork.
 void LockSignalActionsForFork();
 void UnlockSignalActionsAfterFork();
+
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// Sets the signals that thread has a guest handler for to SIG_DFL. Ignored signals stay ignored.
+// Call it in the process of thread, which must not share its actions with another one.
+void ClearGuestSignalHandlers(GuestThread* thread);
+#endif
 // endregion
 
 }  // namespace berberis

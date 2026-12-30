@@ -124,6 +124,7 @@ class HeavyOptimizerFrontend {
         flag_register_(machine_ir->AllocVReg()),
         is_uncond_branch_(false),
         insn_positions_(machine_ir->arena()),
+        exact_qc_(machine_ir->arena()),
         forward_targets_(machine_ir->arena()),
         fused_cond_branches_(machine_ir->arena()),
         cond_selects_(machine_ir->arena()),
@@ -580,11 +581,22 @@ class HeavyOptimizerFrontend {
                  uint8_t fbits = 0,
                  bool dest_to_simd = false);
 
+  // FCVTAS/FCVTAU of S or D. Returns the integer, zero-extended from 32 bits if not `wide`.
+  Register EmitFcvtAway(uint8_t rn, bool is_double, bool wide, bool is_unsigned);
+
   //
   // Advanced SIMD (Args-struct forms).
   //
 
-  void EmitFmaFlush(FpRegister a, FpRegister n, FpRegister m, uint32_t kind);
+  // FNMSUB or FMLS .4S. The result replaces the addend a.
+  void EmitFmaFlush(uint8_t rd, FpRegister a, FpRegister n, FpRegister m, uint32_t kind);
+  // One bit for each lane with a nonzero input below 2^-40 (S) or 2^-459 (D).
+  // Only then can a fused multiply-add of the lane be tiny. For D this compares
+  // the upper words only, so inputs from 0x233fffff80000001 on count as 2^-459.
+  [[nodiscard]] Register EmitSmallFmaInputs(FpRegister a,
+                                            FpRegister n,
+                                            FpRegister m,
+                                            bool is_double);
   void EmitSoftFcmla(uint32_t args);
   void EmitFcmla(FpRegister d, FpRegister n, FpRegister m, bool is_double, bool q);
   void AdvSimdFcma(const Decoder::FcmaArgs& args);
@@ -958,7 +970,7 @@ class HeavyOptimizerFrontend {
   // Vector SQDMULH/SQRDMULH (size 01 or 10) on loaded operands; the caller
   // bails first unless SqdmulhVecSupported. Clobbers xn.
   [[nodiscard]] static bool SqdmulhVecSupported(uint8_t size, bool is_round);
-  [[nodiscard]] FpRegister EmitSqdmulhVec(FpRegister xn, FpRegister xm, uint8_t size, bool is_round);
+  [[nodiscard]] FpRegister EmitSqdmulhVec(FpRegister xn, FpRegister xm, uint8_t size, bool is_round, bool q);
 
   // Broadcast lane `index` of xm (16-bit lanes when is_halfword, else 32-bit).
   void EmitBroadcastVmLane(FpRegister xm, bool is_halfword, uint8_t index);
@@ -1031,6 +1043,9 @@ class HeavyOptimizerFrontend {
 
   // Sets FPSR.QC if bit 27 of bits is set.
   void EmitOrFpsrQc(Register bits);
+  // Consumes an exactness mask or the reverse difference of an unsigned subtract.
+  void EmitExactQc(FpRegister exact, bool full, bool underflow = false);
+  void CombineExactQc();
   [[nodiscard]] FpRegister EmitSaturatingAddSub64(FpRegister xn,
                                                   FpRegister xm,
                                                   bool is_add,
@@ -1429,6 +1444,15 @@ class HeavyOptimizerFrontend {
   // IR positions of all guest instructions of the current region, from
   // start_pc_. A jump to an instruction without a basic block exits the region.
   ArenaVector<MachineInsnPosition> insn_positions_;
+  struct ExactQc {
+    GuestAddr pc;
+    MachineReg mask;
+    bool full;
+    std::optional<MachineInsnList::iterator> zero_test;
+    MachineInsnList::iterator first;
+    MachineInsnList::iterator last;
+  };
+  ArenaVector<ExactQc> exact_qc_;
   // The jump targets that were behind the end of the region at that time.
   ArenaVector<GuestAddr> forward_targets_;
   // Every B.cond of the region that BranchCond fused with its setter.

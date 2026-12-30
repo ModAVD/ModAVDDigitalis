@@ -14,6 +14,11 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+import d12_env
+import d12_known
+import extra_forwards
 HEX = re.compile(r"(?:[0-9a-f]{1,16},)+")
 GROUPS = ("jni", "egl0", "egl1", "vulkan")
 
@@ -90,7 +95,9 @@ def validate_manifest(plan, group, inventory):
         if not selected <= required:
             raise ValueError(f"Candidate source inventory differs: {sorted(selected-required)[:5]}")
     if group=="jni":
-        controls={"negative:JNI_wrong_slot":{"test":"DISABLED_DigitalisC9Jni.negative_wrong_slot","vectors":2}}
+        controls={"negative:JNI_wrong_slot":{"test":"DISABLED_DigitalisC9Jni.negative_wrong_slot","vectors":2},
+                  "negative:D12_env":{"test":"DISABLED_DigitalisC9Jni.env_wrong_receiver","vectors":2,"fault":"D12Env"},
+                  **extra_forwards.CONTROLS}
     else:
         controls=negative_specs(group)
     if plan.get("negative")!=controls:
@@ -102,7 +109,7 @@ def negative_ok(row, spec):
     if row["status"] != "mismatch":
         return False
     fault=spec.get("fault","JNIIdentity")
-    if fault not in {"JNIIdentity","Identity","DropArg","ExtraArg","Width","SwapIntegers"}:
+    if fault not in {"D12Env","ExtraSwap","JNIIdentity","Identity","DropArg","ExtraArg","Width","SwapIntegers"}:
         return False
     if len(row["expected"])!=2 or len(row["actual"])!=2:
         return False
@@ -114,6 +121,8 @@ def negative_ok(row, spec):
         else:
             if len(expected)!=len(actual): return False
             changes={i for i,(a,b) in enumerate(zip(expected,actual)) if a!=b}
+            if fault=="D12Env" and changes!={2}: return False
+            if fault=="ExtraSwap" and (changes!={2,3} or actual[2:4]!=expected[3:1:-1]): return False
             if fault=="Identity" and changes!={4,12}: return False
             if fault=="JNIIdentity" and changes!={8,len(expected)-1}: return False
             if fault=="Width":
@@ -132,6 +141,30 @@ def negative_ok(row, spec):
     return True
 
 
+def d12_verdicts(directory, plan, rows):
+    """The D12 and extra table cases of this group against the known-wrong file, from each raw output.
+
+    C9's own cases have no such file. Without an entry the verdict is the
+    measured status, so a wrong value fails the group as well.
+    """
+    keys = sorted(set(plan["cases"]) & set(d12_env.cases() | extra_forwards.cases()))
+    entries = d12_known.load()[0] if keys else {}
+    verdicts = {}
+    for key in keys:
+        spec = plan["cases"][key]
+        try:
+            raw = (directory / (spec["test"] + ".txt")).read_text()
+            status, receipt = d12_known.host_result(raw, "C9", key, spec["test"], spec["vectors"],
+                                                    rows[key].get("exit"))
+        except (ValueError, OSError) as error:
+            print(f"{key}: {error}")
+            verdicts[key] = "error"
+            continue
+        verdicts[key] = d12_known.verdict(key, status, receipt, entries)
+        d12_known.describe(key, status, receipt, verdicts[key], entries)
+    return verdicts
+
+
 def execute(root, manifest, out, *, workers=4, group=None, inventory=None):
     plan = read_plan(manifest)
     if group is not None: validate_manifest(plan,group,inventory)
@@ -143,6 +176,7 @@ def execute(root, manifest, out, *, workers=4, group=None, inventory=None):
         key, spec = item
         name = spec["test"]
         log = out / (name + ".txt")
+        proc = None
         try:
             proc = sp.run([str(binary), "--gtest_color=no", "--gtest_also_run_disabled_tests",
                            f"--gtest_filter={name}"], cwd=binary.parent, env=env,
@@ -155,7 +189,8 @@ def execute(root, manifest, out, *, workers=4, group=None, inventory=None):
                 if isinstance(prefix, bytes):
                     prefix = prefix.decode(errors="replace")
                 log.write_text(prefix + "\n" + str(error))
-            return {"entry":key,"status":"error","diagnostic":str(error)}
+            row = {"entry":key,"status":"error","diagnostic":str(error)}
+            return row if proc is None else {**row, "exit": proc.returncode}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         rows = list(pool.map(one, sorted(plan["cases"].items())))
     controls = []
@@ -169,12 +204,20 @@ def execute(root, manifest, out, *, workers=4, group=None, inventory=None):
             print(row["entry"], row["status"], row.get("diagnostic", ""))
     counts = collections.Counter(row["status"] for row in rows)
     print("C9 candidate results:", dict(counts))
+    verdicts = d12_verdicts(out, plan, {row["entry"]: row for row in rows})
+    known = {key for key, result in verdicts.items() if result == "known-wrong"}
+    wrong = [row["entry"] for row in rows
+             if row["status"] in ("mismatch", "error") and row["entry"] not in known]
+    wrong += [key for key, result in verdicts.items()
+              if result not in d12_known.ACCEPTED and key not in wrong]
+    if verdicts:
+        print("D12 and extra table cases:", dict(collections.Counter(verdicts.values())))
     # Controls exercise an actual local fake-host wrong target. Demand an
     # actual failed comparison with both vector receipts, never a crash.
     controls_ok = (len(controls) == len(plan.get("negative", {})) and controls and
                    all(negative_ok(row, plan["negative"][row["entry"]]) for row in controls))
     print("C9 actual negative GTests:", sum(negative_ok(row, plan["negative"][row["entry"]]) for row in controls), "/", len(controls))
-    return not controls_ok or bool(counts["mismatch"] or counts["error"])
+    return not controls_ok or bool(wrong)
 
 
 def verify_raw(directory, declared):

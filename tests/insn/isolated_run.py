@@ -190,7 +190,7 @@ def negative_control(entry,blobs,frames,digests,expect,actual,listed):
     raise SystemExit(1)
 
 
-def run(args,meta,receipts,caps=None):
+def run(args,meta,receipts,caps=None,machine=None):
     mode=args.mode; digitalis=mode in oracle.MODES
     began=time.monotonic()
     answers=args.reference/"answers"; answers.mkdir(exist_ok=True)
@@ -250,7 +250,7 @@ def run(args,meta,receipts,caps=None):
                 print(f"{key} {entry['form']} {mode}: {row['status']}: {row.get('error','')[:600]}",flush=True)
     if not rows: raise ValueError("no selected words")
     args.results.write_text(json.dumps({"mode":mode,"category":meta["category"],"seed":meta["seed"],
-        "elapsed":time.monotonic()-began,"guest_caps":caps,"rows":rows},indent=2))
+        "elapsed":time.monotonic()-began,"guest_caps":caps,"rows":rows,**({"machine":machine} if machine else {})},indent=2))
     if args.negative: raise ValueError("negative control produced no expected rejection")
     if any(r["status"] in ("failed","unexpected-pass") for r in rows.values()):
         print(f"reproduce: {sys.executable} tests/insn/check.py --reference {args.reference} --inventory {args.inventory} "

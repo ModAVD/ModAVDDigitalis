@@ -7,15 +7,18 @@ inputs:
   android-mocks-only:
     description: Compile only the separate Android forwarding host test fixture, never shipping artifacts
     default: 'false'
-  android-c9-group:
-    description: Optional isolated ordinary C9 test group (jni, egl0, egl1, vulkan)
-    default: ''
   artifact-retention-days:
     description: Retention for the build's diagnostic artifacts (0 uses the repository default)
     default: '0'
   read-clang-cache:
     description: Read the fixed Clang cache from the approved manual host-runner workflow only
     default: 'false'
+  android-c9-group:
+    description: Optional isolated ordinary C9 test group (jni, egl0, egl1, vulkan)
+    default: ''
+  android-c10-group:
+    description: Optional isolated ordinary C10 graphics compilation group (vkflat, vxearly, vxlate, vkspecial, glpair2, glpair3)
+    default: ''
 runs:
   using: composite
   steps:
@@ -26,6 +29,7 @@ runs:
         HOST_RUNNER: ${{ inputs.host-runner }}
         MOCK_ONLY: ${{ inputs.android-mocks-only }}
         C9_GROUP: ${{ inputs.android-c9-group }}
+        C10_GROUP: ${{ inputs.android-c10-group }}
       run: |
         set -euo pipefail
         if [[ "$HOST_RUNNER" == true && "$MOCK_ONLY" == true ]]; then
@@ -36,6 +40,10 @@ runs:
           [[ "$MOCK_ONLY" == true ]] || { echo "C9 must be host-only" >&2; exit 1; }
           case "$C9_GROUP" in jni|egl0|egl1|vulkan) ;; *) echo "Invalid C9 test group" >&2; exit 1;; esac
         fi
+        if [[ -n "$C10_GROUP" ]]; then
+          [[ "$MOCK_ONLY" == true && -z "$C9_GROUP" ]] || { echo "C10 must be its own host-only group" >&2; exit 1; }
+          case "$C10_GROUP" in vkflat|vxearly|vxlate|vkspecial|glpair2|glpair3) ;; *) echo "Invalid C10 test group" >&2; exit 1;; esac
+        fi
         python3 -I -B scripts/component.py env >> "$GITHUB_OUTPUT"
     - name: Fetch the pinned packaging tools
       shell: bash
@@ -45,7 +53,7 @@ runs:
       run: |
         set -euo pipefail
         git init -q "$RUNNER_TEMP/packaging"
-        git -C "$RUNNER_TEMP/packaging" fetch -q --depth 1 "$URL" "$COMMIT"
+        bash .github/retry-download.sh git -C "$RUNNER_TEMP/packaging" fetch -q --depth 1 "$URL" "$COMMIT"
         git -C "$RUNNER_TEMP/packaging" checkout -q --detach "$COMMIT"
         test "$(git -C "$RUNNER_TEMP/packaging" rev-parse HEAD)" = "$COMMIT"
     - name: Free disk space and install tools
@@ -53,8 +61,8 @@ runs:
       run: |
         set -euo pipefail
         "$RUNNER_TEMP/packaging/scripts/free-runner-disk.sh" modavd-digitalis
-        sudo apt-get update -qq
-        sudo apt-get install -y -qq --no-install-recommends binutils e2fsprogs erofs-utils jq
+        bash .github/retry-download.sh sudo apt-get update -qq
+        bash .github/retry-download.sh sudo apt-get install -y -qq --no-install-recommends binutils e2fsprogs erofs-utils jq
     # Only the measured upstream pin is cacheable. A new
     # packaging/Android pin uses the original download path until remeasured.
     - name: Restore verified fixed Clang input
@@ -76,6 +84,8 @@ runs:
     - name: Fetch the AOSP libraries and sources
       shell: bash
       env:
+        # The server sends almost nothing while it prepares a large repository.
+        GIT_HTTP_LOW_SPEED_TIME: '600'
         ANDROID_BRANCH: ${{ steps.pins.outputs.android }}
         TRANSLATOR: ${{ steps.pins.outputs.translator }}
         CLANG_CACHE_HIT: ${{ steps.clang-cache.outputs.cache-hit == 'true' || steps.host-clang-cache.outputs.cache-hit == 'true' }}
@@ -108,21 +118,26 @@ runs:
         set -euo pipefail
         python3 -I -B scripts/component.py apply "$DIGITALIS_WORK/aosp"
     - name: Generate the Android scalar forwarding host mocks in the test-only tree
-      if: inputs.android-mocks-only == 'true' && inputs.android-c9-group == ''
+      if: inputs.android-mocks-only == 'true' && inputs.android-c9-group == '' && inputs.android-c10-group == ''
       shell: bash
       run: python3 -I -B tests/android/mock/forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-forward-manifest.json"
     - name: Generate the Android custom forwarding host mocks in the test-only tree
-      if: inputs.android-mocks-only == 'true' && inputs.android-c9-group == ''
+      if: inputs.android-mocks-only == 'true' && inputs.android-c9-group == '' && inputs.android-c10-group == ''
       shell: bash
       run: python3 -I -B tests/android/mock/custom_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-custom-manifest.json"
     - name: Generate the ordinary dynamic graphics host fixture in the test-only tree
-      if: inputs.android-mocks-only == 'true' && inputs.android-c9-group == ''
+      if: inputs.android-mocks-only == 'true' && inputs.android-c9-group == '' && inputs.android-c10-group == ''
       shell: bash
       run: python3 -I -B tests/android/mock/dynamic_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-dynamic-manifest.json"
     - name: Generate the ordinary remaining callback/aggregate host fixture in the test-only tree
-      if: inputs.android-mocks-only == 'true' && inputs.android-c9-group == ''
+      if: inputs.android-mocks-only == 'true' && inputs.android-c9-group == '' && inputs.android-c10-group == ''
       shell: bash
       run: python3 -I -B tests/android/mock/remaining_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-remaining-manifest.json"
+    # After the step above, which adds the OpenSL ES headers to the same test module.
+    - name: Generate the OpenSL ES and OpenMAX AL interface tables in the test-only tree
+      if: inputs.android-mocks-only == 'true' && inputs.android-c9-group == '' && inputs.android-c10-group == ''
+      shell: bash
+      run: python3 -I -B tests/android/mock/itf_forwarding.py prepare "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-itf-manifest.json"
     - name: Generate the ordinary C9 JNI host fixture
       if: inputs.android-mocks-only == 'true' && inputs.android-c9-group == 'jni'
       shell: bash
@@ -133,6 +148,12 @@ runs:
       env:
         C9_GROUP: ${{ inputs.android-c9-group }}
       run: python3 -I -B tests/android/mock/c9_procs.py "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-c9-manifest.json" "$C9_GROUP"
+    - name: Generate the disjoint ordinary C10 typed Vulkan fixture
+      if: inputs.android-mocks-only == 'true' && inputs.android-c10-group != ''
+      shell: bash
+      env:
+        C10_GROUP: ${{ inputs.android-c10-group }}
+      run: python3 -I -B tests/android/mock/c10_prepare.py "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/android-c10-manifest.json" "$C10_GROUP"
     - name: Add the Linux test-runner target to the same Soong invocation
       if: inputs.host-runner == 'true'
       shell: bash

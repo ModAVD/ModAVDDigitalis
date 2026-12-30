@@ -17,7 +17,7 @@ public final class ProbeInstrumentation extends Instrumentation {
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {
-            String actual = Probe.run(name);
+            String actual = name.startsWith("d12-") ? D12.run(name.substring(4), this) : Probe.run(name);
             result.putString("case", name);
             result.putString("value64", Base64.encodeToString(
                 actual.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));

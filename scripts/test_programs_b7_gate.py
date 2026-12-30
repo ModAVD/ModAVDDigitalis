@@ -3,6 +3,10 @@ from pathlib import Path
 import json
 import re
 import shlex
+import subprocess
+import sys
+import tempfile
+import time
 import unittest
 
 
@@ -140,6 +144,21 @@ class NextB7GateTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "not in"):
                     check_mutation_categories(workflow.replace(before, after, 1), labels, exits)
 
+    def test_hot_signal_waits_until_the_loop_has_run(self):
+        def start(*command):
+            proc = subprocess.Popen(command)
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+            return proc
+        busy = start(sys.executable, "-I", "-c", "while True: pass")
+        before = CHECK.main_thread_cpu_ticks(busy.pid)
+        CHECK.wait_for_cpu_time(busy, time.monotonic() + 60)
+        self.assertGreaterEqual(CHECK.main_thread_cpu_ticks(busy.pid), before + 5)
+        # A process that never gets into a loop must not get the signal.
+        idle = start("sleep", "600")
+        with self.assertRaisesRegex(RuntimeError, "did not use the CPU"):
+            CHECK.wait_for_cpu_time(idle, time.monotonic() + 0.5)
+
     def test_reset_disposition_requires_exact_owned_symbol(self):
         oracle = {"values": {"symbol:b7_wait_handler": 123}}
         self.assertEqual(CHECK.reset_action_class({"raw_handler": 0}, oracle), 0)
@@ -213,42 +232,45 @@ class NextB7GateTest(unittest.TestCase):
                                       53, directory, name)["passed"])
         self.assertFalse(ARGV0.checked(data, stderr, 0, directory, name)["passed"])
 
+    def test_android_display_name_summary_has_to_match_the_raw_receipts(self):
+        def rows(name, path):
+            words = name.encode().ljust(24, b"\x00")
+            data = [(172, 410, 123, 0, 0), (172, 411, 123, 0, 0), (78, 410, len(path), 0, 0),
+                    (221, 411, 2, 0, 0), (221, 412, len(name), 0, 0), (221, 413, 1, 0, 0)]
+            data += [(221, 414+i, int.from_bytes(words[i*8:(i+1)*8], "little"), 0, 0)
+                     for i in range(3)]
+            return b"".join(ARGV0.ROW.pack(*row) for row in data)
 
-    def test_exact_display_name_failure_receipt(self):
-        for mode, cases in ARGV0.known_registry().items():
-            for case, want in cases.items():
-                with self.subTest(mode=mode, case=case):
-                    directory = "/tmp/owned-fixture"
-                    name = ARGV0.CASES[case]
-                    raw = ARGV0.ROW.pack(172, 410, 123, 0, 0)
-                    stderr = want["stderr"].replace("<CASE_DIR>", directory).encode()
-
-                    def receipt(data, err, rc):
-                        row = ARGV0.checked(data, err, rc, directory, name)
-                        row["directory"] = directory
-                        return ARGV0.adjudicate(mode, case, row, data, err)
-
-                    ok = receipt(raw, stderr, want["exit"])
-                    self.assertTrue(ok["known_wrong"])
-                    self.assertFalse(ok["passed"])
-                    self.assertFalse(receipt(raw, stderr + b"\n", want["exit"])["known_wrong"])
-                    self.assertFalse(receipt(raw, b"", want["exit"])["known_wrong"])
-                    self.assertFalse(receipt(raw + raw, stderr, want["exit"])["known_wrong"])
-                    self.assertFalse(receipt(b"", stderr, want["exit"])["known_wrong"])
-                    self.assertFalse(receipt(raw, stderr, 53)["known_wrong"])
-                    if case == "text-name":
-                        self.assertFalse(receipt(raw, stderr.replace(directory.encode(), b"/other"),
-                                                 want["exit"])["known_wrong"])
-                    ok["passed"] = True
-                    self.assertFalse(ARGV0.adjudicate(mode, case, ok, raw, stderr)["known_wrong"])
-                    if mode == "android":
-                        row = {"status": "known wrong", "expected": ARGV0.expected(name),
-                               "actual": ARGV0.failed_normalized(want["exit"]), "known_observed": want}
-                        key = "program:exec-argv0-" + case
-                        self.assertTrue(ARGV0.android_known_measurement(key, row))
-                        self.assertFalse(ARGV0.android_known_measurement(key, dict(row, status="observed")))
-                        self.assertFalse(ARGV0.android_known_measurement(key, dict(
-                            row, actual=ARGV0.expected(name))))
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            reports = {}
+            for part, mode, root in (("argv0-reference", "native", "/tmp/native-"),
+                                     ("argv0", "android", "/data/local/tmp/digitalis-argv0-ci/")):
+                (base / part).mkdir()
+                reports[mode] = {"mode": mode, "probe_sha256": "a" * 64, "cases": {}}
+                for case, name in ARGV0.CASES.items():
+                    path = (root + case + "/" + ARGV0.IMAGE).encode()
+                    reports[mode]["cases"][case] = ARGV0.retain(
+                        base / part, case, rows(name, path), b"B7_SELF_IMAGE=" + path + b"\n", 53,
+                        root + case, name)
+                ARGV0.save(base / part / "results.json", reports[mode])
+            report = reports["android"]
+            stored = {"status": "observed", "expected": ARGV0.expected("ordinary-worker"),
+                      "actual": ARGV0.expected("ordinary-worker")}
+            ARGV0.verify_android_case(base, report, stored, "label")
+            with self.assertRaises(ValueError):
+                ARGV0.verify_android_case(base, report, dict(stored, status="error"), "label")
+            with self.assertRaises(ValueError):
+                ARGV0.verify_android_case(base, report, dict(
+                    stored, actual=ARGV0.expected("arm-target")), "label")
+            # The runner looked for the program under its argv[0] and gave up.
+            report["cases"]["label"] = ARGV0.retain(
+                base / "argv0", "label", ARGV0.ROW.pack(172, 410, 123, 0, 0),
+                b"Unable to get realpath of ordinary-worker", 255,
+                "/data/local/tmp/digitalis-argv0-ci/label", "ordinary-worker")
+            self.assertFalse(report["cases"]["label"]["passed"])
+            with self.assertRaises(ValueError):
+                ARGV0.verify_android_case(base, report, stored, "label")
 
 if __name__ == "__main__":
     unittest.main()

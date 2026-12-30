@@ -20,6 +20,7 @@
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <thread>
 
@@ -113,6 +114,50 @@ TEST(SeccompNeuterTest, SetModeFilterReportsSuccessButInstallsNothing) {
   EXPECT_EQ(r.seccomp_mode_post, 0)
       << "no seccomp filter should be installed under translation (got mode "
       << r.seccomp_mode_post << ")";
+}
+
+// Programs ask this way whether the kernel has filters. The translator reads the
+// program itself, but a bad pointer still has to be the kernel's error.
+TEST(SeccompPrctlTest, BadFilterProgramIsAnErrorAndAGoodOneIsNotInstalled) {
+  constexpr long kArm64NrPrctl = 167;
+  std::thread worker([] {
+    // Otherwise the missing right to install a filter comes before a bad filter pointer.
+    ASSERT_EQ(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+    ThreadState state{};
+    GuestThread* guest_thread = GuestThread::CreateForTest(&state);
+    ASSERT_NE(guest_thread, nullptr);
+    state.thread = guest_thread;
+    auto set_filter = [&state](const void* program) {
+      state.cpu.x[0] = PR_SET_SECCOMP;
+      state.cpu.x[1] = SECCOMP_MODE_FILTER;
+      state.cpu.x[2] = reinterpret_cast<uint64_t>(program);
+      state.cpu.x[3] = 0;
+      state.cpu.x[4] = 0;
+      state.cpu.x[8] = kArm64NrPrctl;
+      RunGuestSyscall(&state);
+      return static_cast<int64_t>(state.cpu.x[0]);
+    };
+    EXPECT_EQ(set_filter(nullptr), -EFAULT);
+    EXPECT_EQ(set_filter(reinterpret_cast<const void*>(1)), -EFAULT);
+    struct sock_fprog program = {.len = 1, .filter = reinterpret_cast<struct sock_filter*>(8)};
+    EXPECT_EQ(set_filter(&program), -EFAULT);
+    program.filter = nullptr;  // The kernel has a check of its own for this one.
+    EXPECT_EQ(set_filter(&program), -EINVAL);
+    program.len = 0;
+    EXPECT_EQ(set_filter(&program), -EINVAL);
+    program.len = BPF_MAXINSNS + 1;
+    EXPECT_EQ(set_filter(&program), -EINVAL);
+
+    // A good program is accepted but not installed, as with seccomp(). It allows everything, so
+    // that installing it would be seen here and not end the test.
+    struct sock_filter allow[] = {BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+    program.filter = allow;
+    program.len = 1;
+    EXPECT_EQ(set_filter(&program), 0);
+    EXPECT_EQ(prctl(PR_GET_SECCOMP), 0);
+    GuestThread::Destroy(guest_thread);
+  });
+  worker.join();
 }
 
 }  // namespace

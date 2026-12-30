@@ -55,7 +55,9 @@ pid_t CloneGuestThread(GuestThread* thread,
                        GuestAddr parent_tid,
                        GuestAddr new_tls,
                        GuestAddr child_tid,
-                       ForkFileLocks files = {});
+                       ForkFileLocks files = {},
+                       // Like CLONE_CLEAR_SIGHAND, which only clone3 can have in its flags.
+                       bool clear_signal_handlers = false);
 
 struct GuestArgumentBuffer;
 void RunGuestPthreadKeyDtor(GuestAddr pc, GuestArgumentBuffer* buf);
@@ -64,6 +66,11 @@ struct GuestCallExecution {
   GuestCallExecution* parent = nullptr;
   GuestAddr sp = {};
   jmp_buf buf;
+  // region digitalis
+  // Native code called this function as if it was native, see RedirectNativeCallToGuest. So it has
+  // replaced a native function, and may call that by its address in turn.
+  bool called_by_address = false;
+  // endregion
 };
 
 // ATTENTION: GuestThread object can only be used by the current thread!
@@ -100,7 +107,22 @@ class GuestThread {
   void set_last_jni_env(void* jni_env) { last_jni_env_ = jni_env; }
   // endregion
 
+  // region digitalis
+  // For ExecuteGuest only, with the guest state in sync. For ARM64 this does not run a guest handler,
+  // but enters it as the kernel does: it saves the interrupted state on the guest stack and sets the
+  // state to the start of the handler. So nothing stays on the host stack if the handler never
+  // returns, but jumps out (siglongjmp) or switches to another stack.
+  // endregion
   void ProcessPendingSignals();
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // For ExecuteGuest, once such a handler has returned. Goes back to the state on the guest stack.
+  void ReturnFromSignalHandler();
+  // For the system call rt_sigreturn. The dispatcher runs it, before any other guest code: whoever
+  // runs the SVC goes on with the PC behind it.
+  void RequestSigreturn();
+#endif
+  // endregion
 
   // Both return *previous* pending signals status (false: disabled, true: enabled).
   bool ProcessAndDisablePendingSignals();
@@ -125,6 +147,15 @@ class GuestThread {
   bool SigAltStack(const stack_t* ss, stack_t* old_ss, int* error);
   void SwitchToSigAltStack();
   bool IsOnSigAltStack() const;
+  // region digitalis
+  // For the signal frame: what SigAltStack has got last, with its flags.
+  [[nodiscard]] stack_t GetSigAltStack() const;
+  // A handler starts without the alternate stack if that has SS_AUTODISARM. So the handler may
+  // switch to other code, and that can use the same stack for its signals.
+  void DisarmSigAltStack();
+  // From the signal frame, with the SP the handler returns to.
+  void RestoreSigAltStack(const stack_t& stack);
+  // endregion
 
   void DisallowStackUnmap() { mmap_size_ = 0; }
   [[nodiscard]] GuestAddr GetStackTop() const { return stack_top_; }
@@ -144,7 +175,12 @@ class GuestThread {
   bool AllocShadowCallStack();
   bool AllocStaticTls();
 
-  void ProcessPendingSignalsImpl();
+  // region digitalis
+  // void ProcessPendingSignalsImpl();
+  // Returns whether the guest state now is at the start of a handler. That needs from_dispatcher.
+  // Without it, the host code that called this waits for the handlers, so they run in here.
+  bool ProcessPendingSignalsImpl(bool from_dispatcher);
+  // endregion
 
   // Set the default table for the main process.
   void SetDefaultSignalActionsTable();
@@ -189,6 +225,8 @@ class GuestThread {
   // region digitalis
   // At the end: the proxy libraries read the members above.
   void* last_jni_env_ = nullptr;
+  bool is_sigreturn_requested_ = false;
+  int sig_alt_stack_flags_ = 0;
   // endregion
 };
 

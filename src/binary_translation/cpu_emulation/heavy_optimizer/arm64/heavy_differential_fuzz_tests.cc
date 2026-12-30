@@ -2413,7 +2413,8 @@ TEST_F(Arm64HeavyDifferentialFuzz, ShiftByRegister) {
   if (host_platform::kHasAVX2) EXPECT_GT(compared, kIters / 2);
 }
 
-// Translated code sets FPSR.QC for 64-bit lanes only.
+// The scalar B/H/S forms still lack QC. Compare FPSR for every vector-only
+// sequence as well as the original 64-bit runs.
 TEST_F(Arm64HeavyDifferentialFuzz, SaturatingAddSub) {
   Seed(0x5ADD5BULL);
   const int kIters = 6000 * FuzzScale();
@@ -2427,7 +2428,16 @@ TEST_F(Arm64HeavyDifferentialFuzz, SaturatingAddSub) {
     InitState in = RandomInit();
     FillShiftOperands([this] { return Rnd(); }, in.v);
     std::string desc;
-    Result r = RunDifferential(code, 1 + Rnd() % 3, in, /*compare_fpsr=*/only_64bit, &desc);
+    const unsigned count = 1 + Rnd() % 3;
+    bool compare_fpsr = true;
+    for (unsigned i = 0; i < count; ++i) {
+      const bool scalar = code[i] & (1u << 28);
+      const unsigned size = (code[i] >> 22) & 3;
+      if (scalar && size != 3) {
+        compare_fpsr = false;
+      }
+    }
+    Result r = RunDifferential(code, count, in, compare_fpsr, &desc);
     ASSERT_NE(r, kDiverge) << "iter " << iter << " " << desc;
     if (r == kMatch) compared++;
   }

@@ -71,6 +71,7 @@ struct ThreadState {
 
   // A synchronous instruction trap stops the interpreter at the faulting PC.
   // Only this thread can set or consume it, separately from host signals.
+  // SIGSEGV here means that the signal frame it has returned from was damaged.
   uint8_t instruction_signal = 0;
 };
 

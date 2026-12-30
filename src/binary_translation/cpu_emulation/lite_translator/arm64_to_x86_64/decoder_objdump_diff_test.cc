@@ -455,11 +455,11 @@ TEST(DecoderObjdumpDiff, UndefinedCoverageBaseline) {
       << "these mnemonics newly decode to Undefined (decoder coverage regression):" << detail;
 }
 
-// MSR (immediate) to a PSTATE field (CRn=0b0100) must decode to Nop, not
-// Undefined. Found via the rasterizer-range decoder diff: Chromium's MTE-
-// hardened Scudo toggles `msr TCO, #imm`, which previously decoded as
-// Undefined (a latent SIGILL had that dead MTE path ever executed). All PSTATE
-// immediates are EL0-irrelevant for translation and must be NOPs.
+// MSR (immediate) to a PSTATE field that user code may write must decode to
+// Nop, not Undefined. Found via the rasterizer-range decoder diff: Chromium's
+// MTE-hardened Scudo toggles `msr TCO, #imm`, which previously decoded as
+// Undefined (a latent SIGILL had that dead MTE path ever executed). The
+// privileged fields are undefined at EL0.
 TEST(DecoderObjdumpDiff, MsrImmediatePstateIsNop) {
   // Base MSR-immediate encoding; insert op1/CRm/op2. Verified: TCO #0 == the
   // 0xD503409F seen in libchrome's disassembly.
@@ -470,11 +470,12 @@ TEST(DecoderObjdumpDiff, MsrImmediatePstateIsNop) {
     const char* name;
     uint32_t op1;
     uint32_t op2;
+    const char* decoded = "UNDEF";
   };
   // (op1, op2) per the ARM ARM PSTATE field selectors.
   const Case cases[] = {
       {"UAO", 0b000, 0b011},     {"PAN", 0b000, 0b100},  {"SPSel", 0b000, 0b101},
-      {"SSBS", 0b011, 0b001},    {"DIT", 0b011, 0b010},  {"TCO", 0b011, 0b100},
+      {"SSBS", 0b011, 0b001, "Nop"}, {"DIT", 0b011, 0b010, "Nop"}, {"TCO", 0b011, 0b100, "Nop"},
       {"DAIFSet", 0b011, 0b110}, {"DAIFClr", 0b011, 0b111},
   };
   EXPECT_EQ(msr_imm(0b011, 0, 0b100), 0xD503409Fu);  // TCO #0 ground truth
@@ -485,7 +486,7 @@ TEST(DecoderObjdumpDiff, MsrImmediatePstateIsNop) {
       Recorder::Decoder dec(&rec);
       rec.h.clear();
       dec.Decode(reinterpret_cast<const uint16_t*>(&enc));
-      EXPECT_EQ(rec.h, "Nop") << "msr " << c.name << ", #" << crm << " (0x" << std::hex << enc
+      EXPECT_EQ(rec.h, c.decoded) << "msr " << c.name << ", #" << crm << " (0x" << std::hex << enc
                               << ") decoded as [" << rec.h << "]";
     }
   }

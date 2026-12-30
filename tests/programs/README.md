@@ -77,9 +77,8 @@ BSS-only writable PT_LOAD had filesz 0, offset 0xffe8 past the 0x14a0-byte ELF.
 Native Linux executed it, while all three runner modes rejected it before
 the first syscall. To keep this batch about real syscall results, the probe
 now uses a file-backed initialized guard seed and checks its value via
-canaries. CI logs program headers. The zero-filesz loader behavior remains a
-named pending program test, not an accepted syscall mismatch. Reproduce the
-original ELF from the first PR head with its original compile command.
+canaries. CI logs program headers. `s2-zero-filesz-elf` now tests such a
+program on its own.
 The interpret-only job also runs an isolated negative control with an invalid argument for fstat only; the exit checker must fail that family while preserving the independently recorded statuses of all other groups.
 
 ## First-batch revision
@@ -321,7 +320,8 @@ rewrite; it did not itself establish a previously installed translation.
 The later warmed rewrite case established that ordinary feature in completed
 CI 52455682675. Its existing observations remain valid for
 `smc/rewrite-after-installed-translation`, but do not distinguish standalone
-cache-maintenance behavior; `smc/ic-ivau-isb` remains explicitly pending.
+cache-maintenance behavior. That has its own cases, see
+[code rewriting without mprotect](#code-rewriting-without-mprotect).
 No RWX, arbitrary mappings, concurrent executable-page modification,
 internal protected address probes, or product defect reproduction are
 included. Repeated neighbor calls don't by themselves prove the heavy tier.
@@ -339,17 +339,23 @@ and SB with DMB rejects the forbidden double zero. These litmus cases each
 run 128 rounds and have no corresponding no-barrier control; observing no
 forbidden outcome is not proof of correct barrier implementation. Other
 litmus variants remain explicitly pending. The two bare clone workers have
-completed normally in this suite; the causes of the three pthread_join
-scenarios reported in #39 have not been investigated. This test does not
-distinguish the pthread/libc layer from the prior fixture.
+completed normally in this suite. The three pthread_join scenarios reported in
+#39 hung because `clone3` lost `child_tid`; `tests/insn/memory-aux.py` runs them
+again since that is fixed.
 Ordinary futex probes measure mismatch/timeout/private, realtime flag,
 bitset match/nonmatch, actual queued requeue and compare-requeue, WAKE_OP
 including a genuinely queued waiter and its side-effect word, uncontended
 PI/trylock/PI2/unlock ownership words, and legitimate obsolete/invalid command
 and unaligned own-word returns. PI requeue/handoff variants and futex-EINTR
 remain pending, as do out-of-scope unsafe pointer/protection scenarios.
-For WAKE_BITSET, bounded polling of the real owned worker's task state must
-observe sleeping S after readiness just before WAIT. The nonmatching mask 2
+For WAKE_BITSET, bounded polling must observe the real owned worker asleep
+(state S) in its own WAIT: `/proc/self/task/<tid>/syscall` has to name the
+futex call (98 on ARM64, 202 on an x86-64 host) and the address of the word it
+waits on. S alone is not enough, because a worker also sleeps while it waits for
+a lock of the translator on its way to the call. If that file cannot be read,
+the case says so on stderr and exits with 166. All cases below that wait for a
+sleeping worker do this; the pipe case requires write (64 or 1) and the
+descriptor. The recorded value is still 83. The nonmatching mask 2
 must return zero, followed by another sleeping S and an unfinished waiter;
 then the matching mask 4 must return one on its single call, and the waiter's
 actual WAIT_BITSET result must be zero. A premature initial wake cannot
@@ -363,7 +369,8 @@ SIGSEGV case allocates its own page, removes access by ordinary mprotect,
 then checks the denial signal and its real address/register/PC context; its
 handler immediately exits, never bypasses the denial, changes protections,
 or resumes the faulted load. The hot signal case only targets the harness's
-own disposable child; the actual handler must report a PC within the known
+own disposable child, once its main thread has used at least five clock ticks
+of CPU time after its marker; the actual handler must report a PC within the known
 loop, ordinary signal values and real resumption. A two-gear receipt
 additionally requires a separate installed-heavy-region proof covering the
 loop. It cannot infer hot translated execution from a successful exit.
@@ -565,8 +572,8 @@ rewrite, remaining futex and file/mapping cases are expressly not counted.
 ### Queued futex fixture: wait for the real waiter and bound the retry
 
 The native reference and every translated mode use the same test. REQUEUE,
-CMP_REQUEUE and WAKE_OP first require the owned worker to be sleeping
-(state S, recorded as raw value 83). In the earlier completed run the queue operation was issued once.
+CMP_REQUEUE and WAKE_OP first require the owned worker to be sleeping in its
+own WAIT (state S, recorded as raw value 83). In the earlier completed run the queue operation was issued once.
 The original operation arguments and exact final values stay unchanged.
 See the bounded in-process pre-call handling below. The Linux futex wait path
 can retry internally after a spurious wake, restoring the original
@@ -678,7 +685,7 @@ known error is not counted as correct. The catalog is not complete.
   effect of cache maintenance, which remains pending. Reviewed BASE
   requirements cannot be removed.
 - Owned futex WAIT interruption and correctly paired PI wait/requeue use
-  a single worker, real sleeping state, exact waiter result, signal/owner
+  a single worker, seen asleep in that very call, exact waiter result, signal/owner
   identity, PI unlock and final words. The blocking-write signal case fills
   one private pipe, checks the worker actually sleeps, interrupts the owned
   worker once, then verifies every remaining byte and length. No retries
@@ -774,28 +781,27 @@ executable or change product Run(). The Android program matrix shard
 uses the existing exact installed-component and system-registration checks,
 then the ordinary shell identity, with the same verified ARM ELF and native
 receipts. Each failure or missing field is retained independently, and
-the real CI matrix is a hard gate. The first full run verified the native results and measured three failures in
-each translated mode and on Android. The exact known-error registry
-`argv0-known-failures.json` requires the entire diagnostic (only the
-individual case directory is normalized), actual status 125 for the
-test-only Linux launcher or 255 for the Android product, and exactly one
-initial own-process observation. Missing, changed, additional, or newly
-successful results fail the gate; native values must remain correct.
-Android records these three as measured known-wrong, not value-correct,
-with both independent native and actual raw receipts. Linux also recorded
-all three independently in each translated mode in completed CI 52455682675.
-The separate Linux named-case results are measured known-wrong; the generic
-subitem table does not yet consume those receipts and still shows its
-`syscall/execve/argv0-*` entries as not run. That bookkeeping change requires
-a separate update to the table logic and is deferred; none is claimed
-correct. A distinct executable as a display name remains explicitly untested.
+the real CI matrix is a hard gate. The first full runs (52455682675 and
+52520811650) verified the native results and measured all three names as wrong
+in each translated mode and on Android: the runner looked for the program under
+its argv[0]. It now uses the path that the kernel gives it, and there is no list
+of known errors for these cases any more: each one has to match the native
+receipt. The generic table rechecks the raw native and actual receipts for the
+three names. The replaced-image identity and distinct executable-name items
+remain listed as untested.
+
+A fourth case gives argv[0] the name of a second executable copy of the same ELF in
+the working directory. The kernel starts the file it was asked for, so
+/proc/self/exe has to be that file and not the copy. Its Linux receipts are in the
+same reports, but no item of the syscall catalog stands on them yet. The Android
+item is `program:exec-argv0-distinct-executable-name`.
 
 The same run measured the ordinary self-signal reset query retaining the
 old test handler, and the owned symlink stat returning the observed run-time
 access timestamp in place of its preset time. The exact classes preserve
 raw receipts and compare against an independent ELF symbol or independently
-observed case start/end plus preset stat. Any other class or a newly
-correct value fails. Six ordinary memory/file cases had never run in a
+observed case start/end plus preset stat. Any other class fails. Both errors
+have been fixed since, and their entries are gone. Six ordinary memory/file cases had never run in a
 matrix shard (84 missing values); they were assigned to existing syscalls
 or threads shards and the spec/matrix category sets are checked in quick
 CI. Their first translated measurements and the completed CI 52455682675
@@ -834,3 +840,326 @@ require fresh evidence. No registration is retired by a source assumption.
 The explicit label negative controls and main's independent historical-copy
 negative control both remain. CI and all product changes are inherited from
 main; full CI remains a maintainer decision after main's first full run.
+
+## Batch 8: ordinary read-only state, local I/O and signal delivery
+
+This batch adds seven independent ordinary cases with 1,063 planned
+value observations per mode. The same freestanding AArch64 reference and
+three mode comparisons remain the gate; this section describes planned
+coverage, not a measured result until the exact hosted CI succeeds.
+
+- Ordinary realtime, raw/coarse monotonic and boottime queries use
+  independently read host clock bounds and exact ordinary resolution
+  fields. Raw times, structure guards and combined timestamps are checked.
+  Read-only own UID/GID/group list, inherited NOFILE/STACK limits, scheduler
+  policy/priority range and normal yield use independent host baselines.
+  No credential, limit, scheduling policy or system clock is changed.
+- Zero-timeout pipe readiness before a write, after the exact eight-byte
+  write, and after the matching read checks both ready count and mask with
+  ppoll and pselect6. The ordinary local socket type/error, file advice with
+  data readback, and disarmed nonblocking timer descriptor check actual
+  flags, lengths, bytes and time fields. Other forms and errors remain
+  explicitly cataloged; a normal success is not claimed to cover every
+  supported syscall variant.
+- One ordinary signal sender in the same process sends a single SIGUSR1
+  per epoch while the main thread performs integer, owned data, atomic
+  counter, exact FP and ordinary self-syscall calculations. One hundred
+  epochs, twenty per category, require actual delivery count/signum,
+  recipient identity, phase progress, every checked computation result,
+  zero incorrect chunks and normal worker termination. It does not depend
+  on delivery at any specific machine instruction, read or alter saved
+  signal context, or exercise protection mechanisms. The observed progress
+  is evidence of an active calculation phase, not proof of interruption
+  at every instruction or in an exact optimization tier.
+- The aggregate now imports the three previously separate ordinary Linux
+  display-name receipts and independently rechecks their raw native and
+  actual records. A missing, changed or wrong raw receipt fails, without
+  erasing other cases. The replaced-image identity and distinct
+  executable-name items remain pending.
+
+The actual comparison has new ordinary pipe and signal-number mutations
+in existing category-specific negative controls. Synthetic quick checks
+also prove a changed raw receipt is rejected while other values remain
+available, and an absent shard cannot supply inferred evidence. All
+values are conditional on hosted CI execution; no local builds or tests.
+
+Standalone cache-maintenance isolation, concurrent executable-code
+rewriting, and detailed localization of the previously reported
+executable-rewrite hang are not claimed covered by these ordinary
+functional fixtures. The existing pending entries remain pending; this
+batch does not add executable mappings or targeted runtime-weakness
+probes, investigate protected paths, or modify product sources. The next
+section schedules the first and the last of these three.
+
+## Code rewriting without mprotect
+
+Applications with a just-in-time compiler (browser engines, Mono, LuaJIT)
+rewrite code in their own memory and make it visible with `dc cvau`, `dsb`,
+`ic ivau`, `dsb`, `isb`. A translator has to drop what it translated from the
+old code at `ic ivau`. The earlier rewrite cases call `mprotect` before and
+after the change, and the product already drops the whole page there: with an
+`ic ivau` that does nothing they would still pass.
+
+The eight cases in `smc_cases.h` (228 observations per mode) use one page that
+is readable, writable and executable from the start. In hosted run
+[52520811650](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52520811650)
+all of them had the right value in all three modes. `smc-munmap-remap` was
+changed after that run, see below. They are in the
+`threads-process-memory-order` shard.
+
+| Case | Records | What it measures |
+|---|---|---|
+| `smc-ic-ivau-only` | 10 | A hot function is replaced in place. The next call returns the new value, and so do 128 more. |
+| `smc-ic-ivau-cross-line` | 17 | The function lies across two cache lines, with the line size read from `CTR_EL0`. Both lines change; then only the second; then only the first. Every changed line is maintained. |
+| `smc-ic-ivau-one-immediate` | 10 | One immediate changes, the other instructions stay. |
+| `smc-ic-ivau-hot-loop` | 15 | The changed instruction is in the body of a hot loop. The loop gets hot again and is changed once more. |
+| `smc-ic-ivau-other-thread` | 107 | Thread A rewrites and publishes with store-release. Thread B, which has run the function hot, sees that with load-acquire, does its own `isb` and calls. 32 rounds. |
+| `smc-worker-rewrite` | 20 | A worker from raw `clone` rewrites what the main thread has run hot. Every step has its own record. |
+| `smc-worker-rewrite-clone3` | 20 | The same worker from raw `clone3`, with the thread ID flags of glibc's `pthread_create`. |
+| `smc-munmap-remap` | 29 | Other code at an address that was unmapped in between: anonymous memory, then at another address two pages of an own memfd. |
+
+**No system call hides the effect.** In the first five cases there is none
+between a rewrite and the calls that follow it. In the worker cases the steps
+are recorded with `write`, which changes no mapping; of all system
+calls the product drops translations in `mmap`, `munmap`, `mprotect` and
+`mremap` only. Entering the
+kernel also synchronizes a real ARM CPU, so these two cases say nothing about
+`isb`. In `smc-munmap-remap` the system calls are the subject. Its last two
+rounds map file pages as read-only code and do no cache maintenance in the
+probe, as with `dlclose` and `dlopen`: Linux does that for a new executable
+file mapping, and in the product only `munmap`/`mmap` can drop the old
+translation. These two rounds have an address of their own. In the first version
+they shared the one of the first two rounds, and in lite mode the line of the map
+taken as proof at the second gate belonged to the code of round 2, which was
+already unmapped. `distinct_addresses` in `expectations.json` refuses that.
+
+**The old code really was translated.** The probe stops before each rewrite
+until the harness has found the mode's own tier in the runtime's map: an
+installed `heavy` region over every named instruction for two-gear, a `lite`
+region for lite-translate-or-interpret. At a second gate the map line has to be
+newer than the first gate; for the loop that is the proof that it was
+translated again. interpret-only keeps no translation of the code, so it
+checks the values there but cannot notice an `ic ivau` that does nothing.
+
+**An `ic ivau` that does nothing is red.** `required_smc_proofs` in
+`expectations.json` gives, for each rewrite, the record that sees it and the
+value from before it. A case whose expectation would accept that value is
+refused when the file is loaded. `scripts/test_programs_smc.py` puts each old
+value into an otherwise complete made-up receipt and requires exactly that
+mismatch; the coverage job does the same with a copy of every real row. By hand,
+on the results of a run:
+
+```sh
+python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+    programs-inventory.json reference/native actual --mode two-gear \
+    --category threads-process-memory-order \
+    --mutate-label smc-ic-ivau-only/mmap/520/t0/r0 --mutate-value=17
+```
+
+**A stopped worker is located.** `cache-rewrite` case 2 in `tests/insn` used to hit
+its 120-second deadline in every mode, because `clone3` did not pass `child_tid`
+for `CLONE_CHILD_CLEARTID` alone. The two worker cases have a deadline of 20
+seconds (`timeout` in their case entry). If one stops, all records before that
+are kept, and each missing one is reported as
+`stalled:20s@<syscall number>.<case>.<thread>.<round>`, the last completed
+record. This needs complete records that are an exact beginning of the scheduled
+order and a process that was still alive; any other timeout stays an ordinary
+failure. The text can be registered in `known-failures.txt` once measured, for
+exactly that place; none is registered now. The wait for the worker's exit has
+no timeout of its own, as in `pthread_join`, so that a lost wake-up shows.
+
+Not measured:
+
+- Running code while another thread changes it, without synchronization, is only
+  defined for a few instructions (such as `b`, `bl`, `nop`). It has a case of its
+  own, `last-patch-while-running` (`smc/concurrent-patch-execute`).
+- Changing two cache lines and maintaining one: the architecture does not say
+  which code runs then.
+- A missing `isb` or `dsb`. Removing one would not have to change a value.
+- `clone3` is split into named child forms. The ordinary thread-created/parent-TID
+  subitem points at existing value receipts; the others have cases of their own.
+
+## D13 application syscall inventory
+
+Each scheduled ordinary case retains independent ARM-native and guest value
+receipts; plans are not measurements. Output fields are poisoned before
+kernel writes, and the negative copy includes the real D13 comparator;
+an unsuccessful or incomplete receipt cannot establish coverage.
+
+The aggregate reconciles three disjoint sets: measured (including exact
+known-wrong observations), pending/failed, and explicitly excluded. Their
+union must equal the supported syscall parents, declared subitems and
+program features. `not-yet-tested.txt` lists pending entries, and
+`pending-forms.tsv` states the exact forms behind the retained umbrella rows. `out-of-scope.tsv` documents inapplicable entries, not passes.
+The ownership fixture starts at the invocation's effective group. With a
+distinct supplementary group, the fd call changes the ordinary owned
+file to that group and the pathname call restores the original group;
+both read back the actual metadata against the host-selected IDs. If no
+distinct supplementary group exists, the recorded oracle explicitly
+reports a same-group return/readback check, not a measured group change.
+
+The checker rejects overlapping or omitted inventory entries instead of
+crediting a parent merely for its first child.
+
+## S2: remaining ordinary forms
+
+The cases are in `s2_cases.h`. They use the same native control as D13: the ARM
+job runs each of them once more with a wrong input, and the normal comparison
+has to refuse that receipt.
+
+- `s2-openat2-flags`: `O_DIRECTORY` on a file, `O_NOFOLLOW` on a symbolic link,
+  and a directory and a file below it that do open. These two flags have other
+  values on AArch64 than on x86-64.
+- `s2-prctl-null-filter`: `PR_SET_SECCOMP` with `SECCOMP_MODE_FILTER` and no
+  filter is `EFAULT`. It installs nothing. The case has one record, so a process
+  that dies in the call is registered by its exact exit.
+- `s2-self-exe-open`, `s2-self-exe-stat`: `/proc/self/exe` and the same link
+  under the own number, with and without following it. The opened file is
+  recognized by the machine and the entry point in its ELF header, the other one
+  by the inode and size that the host sees for the probe.
+- `s2-self-maps-flags`: `/proc/self/maps` through an own link, and `O_NOFOLLOW`
+  on that link and on the file itself.
+- `s2-main-exits`: the main thread exits first. Another thread waits until proc
+  shows it as a zombie, goes on, and ends the process with a status of its own.
+  It also checks that the registered thread word was cleared and that the first
+  stack of the process is still there.
+- `s2-main-exits-last-thread`: the same, but the other thread only ends itself.
+  On Linux 6 the status of the process is then the one of the last thread. The
+  translator runs it without its own optimizer thread, which would otherwise be
+  the last one whenever it had been started within the second before.
+- `s2-worker-exit-group`: `exit_group` from a thread, once the main thread is
+  asleep in a futex and a third one is running.
+- `s2-thread-churn`: 2,000 threads, four at a time, with all counts and results.
+- `s2-zero-filesz-elf`: a second small program, `s2_zero_filesz.c`, whose
+  writable `PT_LOAD` has no bytes in the file. The build puts the unused file
+  offset of that segment behind the end of the file, where `ld` had put it in the
+  first run, so that the case does not depend on the version of `ld`.
+- `s2-elf-file-map`, `s2-elf-container-map`: the file page at the end of a
+  writable segment, in an ELF and in an ELF inside another file. Linux maps the
+  page as it is in the file. The zeros behind the segment come from the loader.
+- `s2-handler-jump-out`: one signal handler is left 3,000 times with a jump of
+  the probe's own. The number of the round is in a file and in the log of the
+  run. If the process stops or a signal ends it, each missing record is reported
+  as `stalled:60s@` or `crashed:<signal>@` and the last completed record, which
+  comes every 500 rounds. The stack limit is 16 MiB in every run.
+- `s2-altered-signature`: a pointer is signed and authenticated, then one bit of
+  the signature is changed. Physical ARM has to refuse that one, with `SIGILL`
+  or with another pointer. The guest declares no pointer signatures, so its
+  result is only written down: `pac/altered-signature-refused` is in
+  `out-of-scope.tsv` and does not count as measured.
+
+## The rest of the list
+
+With this batch every entry of `not-yet-tested.txt` has a test, and the entries
+that cannot have one are in `out-of-scope.tsv` with the reason.
+
+### Candidates
+
+`candidates.txt` names the pending entries that have a test which no run of the
+full CI has measured yet. The summary recomputes them from the receipts of the
+run at hand, like everything else, and lists what it measured under "Candidates
+measured in this run". Only then take them out of `candidates.txt`,
+`not-yet-tested.txt` and `pending-forms.tsv`, in one change. A candidate that was
+measured and still waits is no error. A pending entry with a test that is not a
+candidate is one, and so is a candidate without a test. A wrong value fails the
+run in either case.
+
+Run [52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004)
+measured 339 of the 346 candidates: 298 with the right value in every mode, 41 with
+exact known errors, which are measured but no passes. They have left the lists. The
+other seven stand on `d12:ndk:D12.*` cases that were registered in
+`tests/android/checked.txt` from that same run, so run
+[52688410941](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52688410941) was
+the first that could list them.
+
+Two entries came later, `syscall/rt_sigaction/SA_SIGINFO-SIG_IGN` and
+`syscall/rt_sigaction/SIGABRT-ignored`. Run [52742310348](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52742310348)
+measured them, the second one with a known error.
+
+### Cases
+
+The `last-*` cases are in the `last_*_cases.h` files. They follow S2: physical ARM
+is the reference, and it runs each case once more with one wrong input, which the
+comparison has to refuse (`d13_negative.py`). `last_fixture.py` prepares files, and
+values that differ from machine to machine: whether the machine has a clock that
+can wake it, what the file system says to an unaligned `O_DIRECT` request, limits,
+swap and processors.
+
+| File | Subject |
+|---|---|
+| `last_file_cases.h` | Paths, permissions, names, extended attributes, open flags, the names that the translator treats in a special way |
+| `last_io_cases.h` | Positioned and vectored I/O, file ranges, pipes, epoll, readiness, inotify, descriptor limits, `fcntl` |
+| `last_socket_cases.h` | UDP, TCP, datagram and stream pairs, all on this machine |
+| `last_process_cases.h` | `clone` flags and errors, own children and their memory, descriptors, limits and registers, orphans, accounting |
+| `last_query_cases.h` | Identity, limits, scheduling, clocks and timers, `seccomp` queries |
+| `last_signal_cases.h` | Actions, restorers, the signal frame, queues, the alternate stack |
+| `last_memory_cases.h` | `brk`, advice, locking, mapping forms and errors, the addresses that the translator keeps, executable pages, `/proc/self/maps`, code patched while it runs, `execve` with linker variables |
+
+A bad pointer that ends the process has a case of its own with a single record, so
+that the exact end can be registered. Nothing is judged by how long it took. Waits
+end with an event and have a limit, and times are only compared with "not before".
+
+- `kill(-1, 0)` asks for permission only. A real signal to every process of the
+  user would end the CI runner, and a PID namespace needs privileges.
+- `clock_gettime` with a descriptor as the clock is measured with a file that is no
+  clock. A right answer needs a hardware clock in `/dev`, which apps cannot open.
+- `getresuid` and `getresgid` are measured with one bad pointer of the three. Three
+  different IDs need `CAP_SETUID`.
+- `mlockall` is measured for one page mapped after the call, not for everything
+  that is mapped already: that would be the whole translator.
+- `last-patch-while-running` changes one instruction between `nop` and `b` while
+  another thread runs it. Arm allows that for these two. Every call has to give the
+  old or the new value, and after both threads have met only the new one.
+- `last-siginfo-without-handler` sets `SIG_IGN` and `SIG_DFL` together with
+  `SA_SIGINFO`. The process goes on after the ignored signal and reads the action and
+  its flags back. The default action ends a child by that signal.
+- `last-abort-ignored` is a test ahead of its correction. A child ignores `SIGABRT`,
+  sends it to itself and has to go on. The translator leaves the host's action for
+  this signal in place, so the child ends by it in every mode, as run
+  [52742310348](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52742310348) measured.
+
+The other known errors of these cases are in `known-failures.txt` with the run that
+measured them. They came from trial runs on a fork with the component of the base
+commit, not from a full CI run, and were the same in every repeated run. `last-exec-environment` needs the test runner that is
+built from `binfmt-runner-main.cc` of the same commit.
+
+### Tests outside this suite
+
+`elsewhere.tsv` names entries that another test establishes, with the assertion that
+does it. `elsewhere.py` checks in every run that the assertion is still in that test,
+for a GoogleTest case between its own braces.
+For a unit test of the translator it reads the report of the component job of the
+same run. For an Android item it wants the item in `tests/android/checked.txt`; the
+Android summary measures each of those again in the same run, and `all-checks` needs
+both. An entry that is a whole upstream file needs every test in it.
+
+### Whole programs
+
+`programs-whole-build` compiles static ARM64 programs with the NDK, and
+`programs-whole` runs them on physical ARM and in the three modes. The summary judges
+what they left behind (`upstream_programs.py`).
+
+- Upstream's `ndk_program_tests_static` with the files that `Android.bp` names,
+  plus `file_test.cc` and `futex_test.cc`, which it builds for 32-bit ARM only. Two
+  functions of bionic that `futex_test.cc` calls exist on 32-bit ARM only;
+  `upstream_support.cc` has them. Each test has a process of its own. Four files are
+  measured on Android instead, see `elsewhere.tsv`. Left out are the tests of
+  `tests/android/upstream/deferred.tsv` and `File.Getdents` and `File.FdPrintf`,
+  which are about 32-bit system calls and symbols.
+- Upstream's `inline_asm_tests`, 860 tests with their own expected values, and a few
+  with parameters. Each of the two programs runs all its tests in one process, and
+  only that run counts. A test that fails there is run once more in a process of its
+  own. The message shows that result too, but it changes nothing. A program that
+  crashes, runs out of time or exits with another status than its results call for is
+  an error of its own, `inline_asm_tests.all`.
+- CoreMark, unchanged, from https://github.com/eembc/coremark at the commit in
+  `build-upstream.sh` (Apache-2.0, with its own terms for published scores). Its four
+  documented checksums have to be right and the final one has to be the one of the ARM
+  run. No score is read or published.
+- `zlib_filter.c` with the NDK's zlib. Python's zlib reads what the guest compressed
+  at three levels and writes what it decompresses, and compares both checksums.
+
+Each kind has a control that has to be refused: a changed byte in a test, other seeds
+for CoreMark, a changed byte in the compressed data. `upstream-known.tsv` holds exact
+results: where a test expects something else than physical ARM does, and where the
+translator differs from ARM.

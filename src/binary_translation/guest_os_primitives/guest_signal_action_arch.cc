@@ -27,13 +27,15 @@
 namespace berberis {
 
 GuestAddr WrapHostSigactionForGuest(const HostStructSigaction& host_sa) {
-  if (host_sa.sa_flags & SA_SIGINFO) {
-    WrapHostFunction(host_sa.sa_sigaction, "<host-sa_sigaction>");
-    return ToGuestAddr(host_sa.sa_sigaction);
-  } else if (host_sa.sa_handler == SIG_DFL) {
+  if (host_sa.sa_handler == SIG_DFL) {
+    // Also with SA_SIGINFO, which a one-shot action keeps when its handler is reset.
     return Guest_SIG_DFL;
   } else if (host_sa.sa_handler == SIG_IGN) {
+    // Also with SA_SIGINFO, see ConvertGuestSigactionToHost.
     return Guest_SIG_IGN;
+  } else if (host_sa.sa_flags & SA_SIGINFO) {
+    WrapHostFunction(host_sa.sa_sigaction, "<host-sa_sigaction>");
+    return ToGuestAddr(host_sa.sa_sigaction);
   } else if (host_sa.sa_handler == SIG_ERR) {
     return Guest_SIG_ERR;
   } else {

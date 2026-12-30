@@ -106,7 +106,8 @@ void ConvertHostSigactionToGuest(const HostStructSigaction* host_sa, Guest_sigac
     }
   }
 
-  guest_sa->sa_flags = host_sa->sa_flags & ~SA_RESTORER;
+  // The host has an int here. SA_RESETHAND is its sign bit.
+  guest_sa->sa_flags = static_cast<unsigned int>(host_sa->sa_flags) & ~SA_RESTORER;
   ResetSigactionRestorer(guest_sa);
   ConvertToSmallSigset(host_sa->sa_mask, &guest_sa->sa_mask);
 }
@@ -115,7 +116,14 @@ bool ConvertGuestSigactionToHost(const Guest_sigaction* guest_sa,
                                  GuestSignalAction::host_sa_sigaction_t claimed_host_sa_sigaction,
                                  HostStructSigaction* host_sa) {
   bool claim = false;
-  if (guest_sa->sa_flags & SA_SIGINFO) {
+  // region digitalis
+  // if (guest_sa->sa_flags & SA_SIGINFO) {
+  // SA_SIGINFO only says how to call a handler. The kernel does not look at it for SIG_IGN and
+  // SIG_DFL.
+  if (guest_sa->guest_sa_sigaction == Guest_SIG_IGN) {
+    host_sa->sa_handler = SIG_IGN;
+  } else if (guest_sa->sa_flags & SA_SIGINFO) {
+    // endregion
     if (guest_sa->guest_sa_sigaction == 0) {
       // It can happen that we are requested to set SIG_DFL (= 0) _sigaction_ (not _handler_)!
       // Don't claim and just keep host responsible for this!
@@ -151,6 +159,14 @@ bool ConvertGuestSigactionToHost(const Guest_sigaction* guest_sa,
   host_sa->sa_restorer = nullptr;
   if (claim) {
     host_sa->sa_flags |= SA_SIGINFO;
+    // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    // The host handler often only queues the signal. If the kernel reset the action already then,
+    // the next signal would end the process before the guest's handler had a chance to run and to
+    // install itself again. TakeSignalHandler resets it when the guest's handler starts.
+    host_sa->sa_flags &= ~SA_RESETHAND;
+#endif
+    // endregion
   }
 
   // ATTENTION: it might seem tempting to run claimed_host_sa_sigaction with all signals blocked.
@@ -199,6 +215,15 @@ bool GuestSignalAction::Change(int sig,
       *old_sa = GetClaimedGuestAction();
     } else {
       ConvertHostSigactionToGuest(old_host_sa, old_sa);
+      // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+      // Host code may have set another action since then.
+      if (old_sa->guest_sa_sigaction == unclaimed_guest_sa_.handler) {
+        old_sa->sa_flags |= unclaimed_guest_sa_.flags & SA_RESTORER;
+        old_sa->sa_restorer = unclaimed_guest_sa_.restorer;
+      }
+#endif
+      // endregion
     }
   }
 
@@ -207,10 +232,40 @@ bool GuestSignalAction::Change(int sig,
       Claim(new_sa);
     } else {
       Unclaim();
+      // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+      unclaimed_guest_sa_ = {new_sa->guest_sa_sigaction, new_sa->sa_flags, new_sa->sa_restorer};
+#endif
+      // endregion
     }
   }
 
   return true;
 }
+
+// region digitalis
+bool GuestSignalAction::ChangeGuestOnly(int sig,
+                                        const Guest_sigaction* new_sa,
+                                        Guest_sigaction* old_sa,
+                                        int* error) {
+  // new_sa and old_sa might point to the same object here, too.
+  Guest_sigaction saved_new_sa{};
+  if (new_sa) {
+    saved_new_sa = *new_sa;
+  }
+  if (!Change(sig, nullptr, nullptr, old_sa, error)) {
+    return false;
+  }
+  if (new_sa) {
+    HostStructSigaction unused{};
+    if (ConvertGuestSigactionToHost(&saved_new_sa, nullptr, &unused)) {
+      Claim(&saved_new_sa);
+    } else {
+      Unclaim();
+    }
+  }
+  return true;
+}
+// endregion
 
 }  // namespace berberis

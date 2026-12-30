@@ -437,7 +437,7 @@ bool TinyElfLoader::LoadSegments(int fd, size_t file_size, ElfHalf e_type,
   for (size_t i = 0; i < phdr_num; ++i) {
     const ElfPhdr* phdr = &phdr_table[i];
 
-    if (phdr->p_type != PT_LOAD) {
+    if (phdr->p_type != PT_LOAD || phdr->p_memsz == 0) {
       continue;
     }
 
@@ -462,7 +462,11 @@ bool TinyElfLoader::LoadSegments(int fd, size_t file_size, ElfHalf e_type,
       return false;
     }
 
-    if (file_end > static_cast<size_t>(file_size)) {
+    // Like the kernel, do not look at the file offset of a segment without bytes in the file. It
+    // may be anywhere, also behind the end of the file.
+    const bool has_file_bytes = phdr->p_filesz != 0;
+
+    if (has_file_bytes && file_end > static_cast<size_t>(file_size)) {
       set_error_msg(&error_msg_,
                     "invalid ELF file \"%s\" load segment[%zd]:"
                     " p_offset (%p) + p_filesz (%p) ( = %p) past end of file (0x%zx)",
@@ -475,7 +479,7 @@ bool TinyElfLoader::LoadSegments(int fd, size_t file_size, ElfHalf e_type,
       return false;
     }
 
-    if (file_length != 0) {
+    if (has_file_bytes) {
       int prot = PFLAGS_TO_PROT(phdr->p_flags);
       if ((prot & (PROT_EXEC | PROT_WRITE)) == (PROT_EXEC | PROT_WRITE)) {
         set_error_msg(&error_msg_, "\"%s\": W + E load segments are not allowed", name_);
@@ -497,12 +501,13 @@ bool TinyElfLoader::LoadSegments(int fd, size_t file_size, ElfHalf e_type,
 
     // if the segment is writable, and does not end on a page boundary,
     // zero-fill it until the page limit.
-    if ((phdr->p_flags & PF_W) != 0 && page_offset(seg_file_end) > 0) {
+    if (has_file_bytes && (phdr->p_flags & PF_W) != 0 && page_offset(seg_file_end) > 0) {
       memset(
           std::bit_cast<void*>(seg_file_end), 0, berberis::kPageSize - page_offset(seg_file_end));
     }
 
-    seg_file_end = page_align_up(seg_file_end);
+    // Without file content the anonymous map starts with the first page of the segment.
+    seg_file_end = has_file_bytes ? page_align_up(seg_file_end) : seg_page_start;
 
     // seg_file_end is now the first page address after the file
     // content. If seg_end is larger, we need to zero anything
