@@ -117,6 +117,17 @@ GuestAddr PushSignalFrame(CPUState* cpu,
   return ucontext_addr;
 }
 
+// Like restore_sigframe in the kernel, for all but the signal mask. If the handler has damaged the
+// frame, the thread gets SIGSEGV as soon as it goes on: its FP registers are lost.
+void RestoreFromFrame(ThreadState* state, const GuestContext& ctx) {
+  ctx.Restore(&GetCPUState(*state));
+  if (!ctx.IsValid()) {
+    TRACE("berberis: a signal handler has damaged its ucontext");
+    state->instruction_signal = SIGSEGV;
+    SetPendingSignalsStatusAtomic(*state, kPendingSignalsPresent);
+  }
+}
+
 }  // namespace
 
 bool EnterGuestSignalHandler(GuestThread* thread,
@@ -168,7 +179,7 @@ void LeaveGuestSignalHandler(ThreadState* state) {
   // guest may have left that one by a jump, or it is still waiting on another stack.
   GuestContext ctx;
   ctx.Load(ToHostAddr<void>(GetStackRegister(cpu) + kUcontextOffset), &cpu);
-  ctx.Restore(&cpu);
+  RestoreFromFrame(state, ctx);
   HostSigset mask;
   ctx.GetSignalMask(&mask);
   RTSigprocmaskSyscallOrDie(SIG_SETMASK, &mask, nullptr);
@@ -295,8 +306,14 @@ void ProcessGuestSignal(GuestThread* thread,
   // Except for uc_sigmask: signal_blocker, and the return from the host handler, go back to the old
   // mask whatever the handler has written there. Only LeaveGuestSignalHandler takes it from the
   // ucontext, as Linux does. So a change of it has no effect if the signal arrived in a syscall.
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  RestoreFromFrame(state, ctx);
+#else
   // endregion
   ctx.Restore(&state->cpu);
+  // region digitalis
+#endif
+  // endregion
 }
 
 }  // namespace berberis

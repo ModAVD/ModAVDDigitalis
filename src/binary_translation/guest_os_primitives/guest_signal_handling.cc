@@ -40,6 +40,9 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/config_globals.h"
 #include "berberis/base/forever_alloc.h"
+// region digitalis
+#include "berberis/base/gettid.h"
+// endregion
 #include "berberis/base/host_signal.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
@@ -459,9 +462,19 @@ const GuestAddr kFatalGuestHandlerStub = ToGuestAddr(&kFatalGuestHandlerStub);
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 // Only deliver a decoded instruction trap to a guest handler. Keep default
 // dispositions and the crash reporter on the existing host signal path.
+// SIGSEGV is for a damaged signal frame, see arm64_notify_segfault in the kernel.
 // Returns the same as GuestThread::ProcessPendingSignalsImpl.
 bool DeliverInstructionTrap(GuestThread* thread, int signo, bool from_dispatcher) {
   const GuestAddr pc = GetInsnAddr(GetCPUState(*thread->state()));
+  Guest_siginfo_t info{};
+  info.si_signo = signo;
+  if (signo == SIGSEGV) {
+    info.si_code = SEGV_ACCERR;
+    info.si_addr = ToHostAddr<void>(GetStackRegister(GetCPUState(*thread->state())));
+  } else {
+    info.si_code = signo == SIGTRAP ? int{TRAP_BRKPT} : int{ILL_ILLOPC};
+    info.si_addr = ToHostAddr<void>(pc);
+  }
   Guest_sigaction action{};
   {
     ScopedSignalBlocker blocked;
@@ -479,15 +492,18 @@ bool DeliverInstructionTrap(GuestThread* thread, int signo, bool from_dispatcher
   if (action.guest_sa_sigaction == Guest_SIG_DFL) {
     if (signo == SIGTRAP) {
       BreakpointInsn(pc);
+    } else if (signo == SIGSEGV) {
+      // The kernel does not let the thread block it. HandleHostSignal takes it for a fault without
+      // recovery code and reports the crash.
+      HostSigset mask{};
+      HostSigaddset(&mask, SIGSEGV);
+      RTSigprocmaskSyscallOrDie(SIG_UNBLOCK, &mask, nullptr);
+      syscall(SYS_rt_tgsigqueueinfo, GetpidSyscall(), GettidSyscall(), SIGSEGV, &info);
     } else {
       UndefinedInsn(pc);
     }
     return false;
   }
-  Guest_siginfo_t info{};
-  info.si_signo = signo;
-  info.si_code = signo == SIGTRAP ? int{TRAP_BRKPT} : int{ILL_ILLOPC};
-  info.si_addr = ToHostAddr<void>(pc);
   if (from_dispatcher) {
     return EnterGuestSignalHandler(thread, &action, &info);
   }

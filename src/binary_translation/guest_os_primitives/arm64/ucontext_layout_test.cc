@@ -298,6 +298,64 @@ TEST(UContextLayout, RestoreHonorsHandlerWritesToReserved) {
       << "Restore must read fpcr from __reserved so handler writes propagate";
 }
 
+// What rt_sigreturn of the kernel accepts, and what it answers with SIGSEGV.
+TEST(UContextLayout, IsValidLikeInKernel) {
+  constexpr uint32_t kEsrMagic = 0x45535201U;
+  constexpr uint32_t kEsrSize = 16;
+  constexpr uint32_t kSveMagic = 0x53564501U;
+  GuestContext ctx;
+  CPUState cpu{};
+  FillCpuState(&cpu);
+  uint8_t* reserved = static_cast<uint8_t*>(ctx.ptr()) + kUcMcontextOff + kReservedOff;
+  auto write_record = [reserved](size_t offset, uint32_t magic, uint32_t size) {
+    std::memcpy(reserved + offset, &magic, sizeof(magic));
+    std::memcpy(reserved + offset + 4, &size, sizeof(size));
+  };
+
+  ctx.Save(&cpu);
+  EXPECT_TRUE(ctx.IsValid());
+  ctx.SaveHostPart();
+  EXPECT_TRUE(ctx.IsValid());
+
+  // The kernel ignores the fault information.
+  ctx.Save(&cpu);
+  write_record(kFpsimdContextSize, kEsrMagic, kEsrSize);
+  EXPECT_TRUE(ctx.IsValid());
+  // A record that the guest cannot know.
+  write_record(kFpsimdContextSize, kSveMagic, kEsrSize);
+  EXPECT_FALSE(ctx.IsValid());
+  // The FPSIMD state twice.
+  write_record(kFpsimdContextSize, kFpsimdMagic, kFpsimdContextSize);
+  EXPECT_FALSE(ctx.IsValid());
+  // An empty record has no size.
+  write_record(kFpsimdContextSize, 0, kEsrSize);
+  EXPECT_FALSE(ctx.IsValid());
+
+  for (uint32_t size : {0u, 8u, 512u, 544u, 4096u, 0xffffffffu}) {
+    ctx.Save(&cpu);
+    write_record(0, kFpsimdMagic, size);
+    EXPECT_FALSE(ctx.IsValid()) << "size " << size;
+  }
+  ctx.Save(&cpu);
+  write_record(0, kFpsimdMagic + 1, kFpsimdContextSize);
+  EXPECT_FALSE(ctx.IsValid());
+  // No FPSIMD state at all.
+  write_record(0, 0, 0);
+  EXPECT_FALSE(ctx.IsValid());
+
+  // The order does not matter.
+  ctx.Save(&cpu);
+  std::memmove(reserved + kEsrSize, reserved, kFpsimdContextSize);
+  write_record(0, kEsrMagic, kEsrSize);
+  ASSERT_TRUE(ctx.IsValid());
+  const uint32_t test_mxcsr = _mm_getcsr();
+  CPUState restored{};
+  ctx.Restore(&restored);
+  _mm_setcsr(test_mxcsr);
+  EXPECT_TRUE(restored.v[31] == cpu.v[31]);
+  EXPECT_EQ(restored.cached_fpcr, cpu.cached_fpcr);
+}
+
 TEST(UContextLayout, RestoreOnlyChangedFloatingPointFields) {
   constexpr uint32_t kQc = 1u << 27;
   constexpr uint32_t kFz = 1u << 24;

@@ -821,6 +821,50 @@ TEST(GuestSignalHandlingGlibcTest, HandlerReturnsToRestorer) {
   }
 }
 
+// The kernel refuses a frame that it does not understand, and the thread gets SIGSEGV.
+alignas(16) const uint32_t kDamagesFrame[] = {
+    0x52800029,  // mov w9, #1
+    0xb901d049,  // str w9, [x2, #464] (fpsimd_context.head.magic)
+    0xd65f03c0,  // ret
+};
+
+TEST(GuestSignalHandlingGlibcTest, DamagedFrameEndsWithSigsegv) {
+  for (Arrival arrival : {Arrival::kAtDispatcher, Arrival::kInSyscall}) {
+    SCOPED_TRACE(arrival == Arrival::kInSyscall ? "in syscall" : "at dispatcher");
+    EXPECT_EXIT(
+        {
+          DeliverSignal(arrival, 0, kDamagesFrame);
+          _exit(0);
+        },
+        ::testing::KilledBySignal(SIGSEGV),
+        "");
+  }
+}
+
+TEST(GuestSignalHandlingGlibcTest, GuestCanHandleSigsegvOfDamagedFrame) {
+  alignas(16) static const uint32_t sigsegv_handler[] = {
+      0xb9400829,  // ldr w9, [x1, #8] (si_code)
+      0xf940082a,  // ldr x10, [x1, #16] (si_addr)
+      0xa9042aa9,  // stp x9, x10, [x21, #64]
+      0xf940d849,  // ldr x9, [x2, #432] (saved sp)
+      0xf9002aa9,  // str x9, [x21, #80]
+      0xd65f03c0,  // ret
+  };
+  InitBerberis();
+  ScopedExecutableCode exec_sigsegv_handler(sigsegv_handler, sizeof(sigsegv_handler));
+  ScopedGuestSignalAction restore(SIGSEGV);
+  Guest_sigaction action{};
+  action.guest_sa_sigaction = ToGuestAddr(&sigsegv_handler[0]);
+  action.sa_flags = SA_SIGINFO;
+  int err = 0;
+  ASSERT_TRUE(SetGuestSignalHandler(SIGSEGV, &action, nullptr, &err));
+  const SignalRun run = DeliverSignal(Arrival::kAtDispatcher, 0, kDamagesFrame);
+  EXPECT_EQ(run.seen[0], static_cast<uint64_t>(SEGV_ACCERR));
+  EXPECT_NE(run.seen[1], 0u);
+  EXPECT_EQ(run.seen[1], run.seen[2]);
+  EXPECT_EQ(run.x27, 10u);
+}
+
 }  // namespace
 
 }  // namespace berberis
