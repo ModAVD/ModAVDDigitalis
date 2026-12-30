@@ -508,7 +508,14 @@ bool DeliverInstructionTrap(GuestThread* thread, int signo, bool from_dispatcher
     if (signo == SIGTRAP) {
       BreakpointInsn(pc);
     } else if (signo == SIGSEGV) {
-      // The kernel does not let the thread block it. HandleHostSignal takes it for a fault without
+      // The kernel does not let the thread ignore or block it, see force_sig_info_to_task.
+      struct sigaction host_action {};
+      if (sigaction(SIGSEGV, nullptr, &host_action) == 0 && host_action.sa_handler == SIG_IGN) {
+        host_action = {};
+        host_action.sa_handler = SIG_DFL;
+        sigaction(SIGSEGV, &host_action, nullptr);
+      }
+      // Unless the guest has set SIG_IGN or SIG_DFL, HandleHostSignal takes it for a fault without
       // recovery code and reports the crash.
       HostSigset mask{};
       HostSigaddset(&mask, SIGSEGV);

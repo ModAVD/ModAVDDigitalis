@@ -891,6 +891,26 @@ TEST(GuestSignalHandlingGlibcTest, DamagedFrameEndsWithSigsegv) {
   }
 }
 
+TEST(GuestSignalHandlingGlibcTest, GuestCannotIgnoreSigsegvOfDamagedFrame) {
+  for (Arrival arrival : {Arrival::kAtDispatcher, Arrival::kInSyscall}) {
+    SCOPED_TRACE(arrival == Arrival::kInSyscall ? "in syscall" : "at dispatcher");
+    EXPECT_EXIT(
+        {
+          InitBerberis();
+          Guest_sigaction action{};
+          action.guest_sa_sigaction = Guest_SIG_IGN;
+          int err = 0;
+          if (!SetGuestSignalHandler(SIGSEGV, &action, nullptr, &err)) {
+            _exit(1);
+          }
+          DeliverSignal(arrival, 0, kDamagesFrame);
+          _exit(0);
+        },
+        ::testing::KilledBySignal(SIGSEGV),
+        "");
+  }
+}
+
 TEST(GuestSignalHandlingGlibcTest, GuestCanHandleSigsegvOfDamagedFrame) {
   alignas(16) static const uint32_t sigsegv_handler[] = {
       0xb9400829,  // ldr w9, [x1, #8] (si_code)
