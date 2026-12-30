@@ -757,6 +757,27 @@ TEST(GuestSignalHandlingGlibcTest, FrameHasLayoutOfKernel) {
     EXPECT_EQ(run.x27, 10u);
   }
 }
+
+// Code that brings its own way out of a handler, as runtimes and static libraries do.
+TEST(GuestSignalHandlingGlibcTest, HandlerEndsWithSigreturn) {
+  alignas(16) static const uint32_t handler[] = {
+      0xf94002a9,  // ldr x9, [x21]
+      0x91000529,  // add x9, x9, #1
+      0xf90002a9,  // str x9, [x21] (handled)
+      0xd280001b,  // mov x27, #0
+      0xd2801168,  // mov x8, #139 (rt_sigreturn)
+      0xd4000001,  // svc #0
+      0xf9000aa9,  // str x9, [x21, #16] (came_back)
+      0xd65f03c0,  // ret
+  };
+  for (Arrival arrival : {Arrival::kAtDispatcher, Arrival::kInSyscall}) {
+    SCOPED_TRACE(arrival == Arrival::kInSyscall ? "in syscall" : "at dispatcher");
+    const SignalRun run = DeliverSignal(arrival, 0, handler);
+    EXPECT_EQ(run.handled, 1u);
+    EXPECT_EQ(run.came_back, 0u);
+    EXPECT_EQ(run.x27, 10u);
+  }
+}
 }  // namespace
 
 }  // namespace berberis

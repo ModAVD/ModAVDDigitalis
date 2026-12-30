@@ -98,6 +98,9 @@ bool EnterGuestSignalHandler(GuestThread* thread,
                              const Guest_siginfo_t* info);
 // Like rt_sigreturn: takes the guest state and the signal mask from what is on the stack now.
 void LeaveGuestSignalHandler(ThreadState* state);
+// The same for the system call. It has to find out whether host code waits for the handler: the
+// return addresses differ, but the call is the same.
+void RunGuestSigreturn(GuestThread* thread);
 
 // Register HandleHostSignal for fault signals (SIGSEGV, SIGBUS) so that
 // FaultyLoad/FaultyStore recovery works before guest code sets up handlers.

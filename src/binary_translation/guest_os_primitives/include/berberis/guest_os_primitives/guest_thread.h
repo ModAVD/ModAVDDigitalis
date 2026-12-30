@@ -111,6 +111,9 @@ class GuestThread {
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   // For ExecuteGuest, once such a handler has returned. Goes back to the state on the guest stack.
   void ReturnFromSignalHandler();
+  // For the system call rt_sigreturn. The dispatcher runs it, before any other guest code: whoever
+  // runs the SVC goes on with the PC behind it.
+  void RequestSigreturn();
 #endif
   // endregion
 
@@ -206,6 +209,7 @@ class GuestThread {
   // region digitalis
   // At the end: the proxy libraries read the members above.
   void* last_jni_env_ = nullptr;
+  bool is_sigreturn_requested_ = false;
   // endregion
 };
 

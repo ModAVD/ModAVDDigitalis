@@ -168,6 +168,17 @@ void LeaveGuestSignalHandler(ThreadState* state) {
   ctx.GetSignalMask(&mask);
   RTSigprocmaskSyscallOrDie(SIG_SETMASK, &mask, nullptr);
 }
+
+void RunGuestSigreturn(GuestThread* thread) {
+  CPUState& cpu = GetCPUState(*thread->state());
+  const GuestCallExecution* guest_call = thread->guest_call_execution();
+  if (guest_call != nullptr && guest_call->sp == GetStackRegister(cpu)) {
+    // ProcessGuestSignal started this handler and waits for it. It takes the state from the frame.
+    SetInsnAddr(cpu, ScopedVirtualGuestCallFrame::GetReturnAddress());
+    return;
+  }
+  LeaveGuestSignalHandler(thread->state());
+}
 #endif  // NATIVE_BRIDGE_GUEST_ARCH_ARM64
 // endregion
 

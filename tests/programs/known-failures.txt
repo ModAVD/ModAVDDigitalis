@@ -45,7 +45,6 @@ last-sigaction-bad-old/rt_sigaction/900/t0/r0 interpret-only -14 exit:-11 fork r
 last-abort-handler/rt_sigaction/901/t0/r0 interpret-only 1 0 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
 last-abort-handler/rt_sigaction/902/t0/r0 interpret-only 18688 6 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
 last-counting-restorer/rt_sigaction/901/t0/r0 interpret-only 1 0 fork run 52666806088: The guest's own sa_restorer does not run after the handler.
-last-explicit-return/rt_sigreturn/900/t0/r0 interpret-only 1 -38 fork run 52666806088: The system call rt_sigreturn is not implemented.
 @exit/last-context-bad-magic interpret-only -11 exit:37 fork run 52666806088: A damaged signal frame is accepted, Linux ends the process with SIGSEGV.
 last-altstack-autodisarm/sigaltstack/900/t0/r0 interpret-only 0 -22 fork run 52666806088: SS_AUTODISARM is refused.
 last-altstack-autodisarm/sigaltstack/901/t0/r0 interpret-only -2147483648 2 fork run 52666806088: SS_AUTODISARM is refused.
@@ -88,7 +87,6 @@ last-sigaction-bad-old/rt_sigaction/900/t0/r0 lite-translate-or-interpret -14 ex
 last-abort-handler/rt_sigaction/901/t0/r0 lite-translate-or-interpret 1 0 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
 last-abort-handler/rt_sigaction/902/t0/r0 lite-translate-or-interpret 18688 6 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
 last-counting-restorer/rt_sigaction/901/t0/r0 lite-translate-or-interpret 1 0 fork run 52666806088: The guest's own sa_restorer does not run after the handler.
-last-explicit-return/rt_sigreturn/900/t0/r0 lite-translate-or-interpret 1 -38 fork run 52666806088: The system call rt_sigreturn is not implemented.
 @exit/last-context-bad-magic lite-translate-or-interpret -11 exit:37 fork run 52666806088: A damaged signal frame is accepted, Linux ends the process with SIGSEGV.
 last-altstack-autodisarm/sigaltstack/900/t0/r0 lite-translate-or-interpret 0 -22 fork run 52666806088: SS_AUTODISARM is refused.
 last-altstack-autodisarm/sigaltstack/901/t0/r0 lite-translate-or-interpret -2147483648 2 fork run 52666806088: SS_AUTODISARM is refused.
@@ -131,7 +129,6 @@ last-sigaction-bad-old/rt_sigaction/900/t0/r0 two-gear -14 exit:-11 fork run 526
 last-abort-handler/rt_sigaction/901/t0/r0 two-gear 1 0 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
 last-abort-handler/rt_sigaction/902/t0/r0 two-gear 18688 6 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
 last-counting-restorer/rt_sigaction/901/t0/r0 two-gear 1 0 fork run 52666806088: The guest's own sa_restorer does not run after the handler.
-last-explicit-return/rt_sigreturn/900/t0/r0 two-gear 1 -38 fork run 52666806088: The system call rt_sigreturn is not implemented.
 @exit/last-context-bad-magic two-gear -11 exit:37 fork run 52666806088: A damaged signal frame is accepted, Linux ends the process with SIGSEGV.
 last-altstack-autodisarm/sigaltstack/900/t0/r0 two-gear 0 -22 fork run 52666806088: SS_AUTODISARM is refused.
 last-altstack-autodisarm/sigaltstack/901/t0/r0 two-gear -2147483648 2 fork run 52666806088: SS_AUTODISARM is refused.

@@ -651,6 +651,11 @@ void GuestThread::ReturnFromSignalHandler() {
   // Signals that were pending together with the one of this handler are still in the queue.
   GetPendingSignalsStatusAtomic(*state_).store(kPendingSignalsPresent, std::memory_order_relaxed);
 }
+
+void GuestThread::RequestSigreturn() {
+  is_sigreturn_requested_ = true;
+  GetPendingSignalsStatusAtomic(*state_).store(kPendingSignalsPresent, std::memory_order_relaxed);
+}
 #endif
 // endregion
 
@@ -694,6 +699,11 @@ bool GuestThread::ProcessPendingSignalsImpl([[maybe_unused]] bool from_dispatche
   GetPendingSignalsStatusAtomic(*state_).store(kPendingSignalsEnabled, std::memory_order_relaxed);
 
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // Before the signals in the queue: the frame may unblock them.
+  if (is_sigreturn_requested_) {
+    is_sigreturn_requested_ = false;
+    RunGuestSigreturn(this);
+  }
   // Consume before entering the handler, which may itself trap or longjmp.
   if (int signo = state_->instruction_signal) {
     state_->instruction_signal = 0;

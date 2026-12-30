@@ -232,6 +232,11 @@ void RunGuestSyscall(ThreadState* state) {
   // Blocking calls still need immediate delivery, e.g. with SA_RESTART.
   std::optional<ScopedPendingSignalsDisabler> disabler;
   const auto nr = state->cpu.x[8];
+  if (nr == GUEST_NR_rt_sigreturn) {
+    // It replaces the whole guest state, and the caller will still set the PC.
+    state->thread->RequestSigreturn();
+    return;
+  }
   if (nr != GUEST_NR_kill && nr != GUEST_NR_tkill && nr != GUEST_NR_tgkill) {
     disabler.emplace(state->thread);
   }
