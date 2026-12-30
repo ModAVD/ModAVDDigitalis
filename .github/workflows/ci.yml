@@ -300,6 +300,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            /.github/retry-download.sh
             /tests/
             !/tests/insn/known-fp/*.json
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -344,7 +345,8 @@ jobs:
             # Ask the tree which optional lists the base has. Asking for the file itself needs the network here, and
             # a network error would look like a missing list and skip its check.
             lists=$(git ls-tree --name-only "$BASE" -- tests/insn/known-wrong-unlisted.tsv \
-              tests/insn/memory-pending.tsv tests/insn/memory-aux-pending.tsv)
+              tests/insn/memory-pending.tsv tests/insn/memory-aux-pending.tsv tests/insn/not-tested.tsv \
+              tests/insn/covered-elsewhere.tsv tests/insn/deferred-encodings.txt)
             if grep -Fxq tests/insn/known-wrong-unlisted.tsv <<< "$lists"; then
               retry git show "$BASE:tests/insn/known-wrong-unlisted.tsv" > "$RUNNER_TEMP/base-unlisted.tsv"
               flags+=(--base-unlisted "$RUNNER_TEMP/base-unlisted.tsv")
@@ -359,8 +361,8 @@ jobs:
             fi
             mkdir "$RUNNER_TEMP/base-lists"
             for list in not-tested.tsv covered-elsewhere.tsv deferred-encodings.txt; do
-              if git cat-file -e "$BASE:tests/insn/$list" 2>/dev/null; then
-                git show "$BASE:tests/insn/$list" > "$RUNNER_TEMP/base-lists/$list"
+              if grep -Fxq "tests/insn/$list" <<< "$lists"; then
+                retry git show "$BASE:tests/insn/$list" > "$RUNNER_TEMP/base-lists/$list"
               fi
             done
             flags+=(--base-lists "$RUNNER_TEMP/base-lists")
@@ -419,6 +421,7 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            /.github/retry-download.sh
             /tests/
             !/tests/insn/known-fp/*.json
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
