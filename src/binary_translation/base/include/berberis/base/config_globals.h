@@ -17,6 +17,7 @@
 #ifndef BERBERIS_BASE_CONFIG_GLOBALS_H_
 #define BERBERIS_BASE_CONFIG_GLOBALS_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -53,6 +54,10 @@ bool AreMfenceBarriersForced();
 // Optimize hot regions on a thread of their own instead of the one that runs them. On by default;
 // berberis.optimizer_thread=0 turns it off.
 [[nodiscard]] bool IsOptimizerThreadEnabled();
+
+// The heavy optimizer traces how often it gave up on a region, and why, every that many times.
+// 0 (default): never. For diagnosis.
+size_t GetHeavyBailDumpEvery();
 
 uintptr_t GetEntryPointOverride();
 
@@ -115,6 +120,13 @@ inline bool RuntimeDiagnosticsEnabled() {
   static const bool enabled = IsConfigFlagSet(kRuntimeDiagnostics);
   return enabled;
 }
+
+// Reads the settings that are used while guest code runs. InitBerberis does this because the first
+// use of a function-local static that is not constant-initialized calls __cxa_guard_acquire, which
+// takes the one lock libc++ has for this. If another thread holds that lock when the guest forks,
+// nobody releases it in the child. So whatever the translator needs has to be constant-initialized
+// or initialized by InitBerberis.
+void InitConfigGlobals();
 
 }  // namespace berberis
 
