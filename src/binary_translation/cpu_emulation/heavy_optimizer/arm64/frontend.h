@@ -958,7 +958,7 @@ class HeavyOptimizerFrontend {
   // Vector SQDMULH/SQRDMULH (size 01 or 10) on loaded operands; the caller
   // bails first unless SqdmulhVecSupported. Clobbers xn.
   [[nodiscard]] static bool SqdmulhVecSupported(uint8_t size, bool is_round);
-  [[nodiscard]] FpRegister EmitSqdmulhVec(FpRegister xn, FpRegister xm, uint8_t size, bool is_round);
+  [[nodiscard]] FpRegister EmitSqdmulhVec(FpRegister xn, FpRegister xm, uint8_t size, bool is_round, bool q);
 
   // Broadcast lane `index` of xm (16-bit lanes when is_halfword, else 32-bit).
   void EmitBroadcastVmLane(FpRegister xm, bool is_halfword, uint8_t index);
