@@ -64,9 +64,9 @@ runs:
         # build together use about 23 GB. Only delete when space is short; the rest of the script always runs.
         file="$RUNNER_TEMP/packaging/scripts/free-runner-disk.sh"
         test "$(grep -Fxc 'sudo rm -rf \' "$file")" = 1
-        test "$(grep -Fxc 'sudo apt-get clean' "$file")" = 1
+        test "$(grep -Fxc 'free_gib() {' "$file")" = 1
         sed -i -e '/^sudo rm -rf \\$/i\if (( $(df -k --output=avail / | tail -n 1) < 40 * 1024 * 1024 )); then' \
-          -e '/^sudo apt-get clean$/i\fi' "$file"
+          -e '/^free_gib() {$/i\fi' "$file"
         "$file" modavd-digitalis
         bash .github/retry-download.sh sudo apt-get update -qq
         bash .github/retry-download.sh sudo apt-get install -y -qq --no-install-recommends binutils e2fsprogs erofs-utils jq
