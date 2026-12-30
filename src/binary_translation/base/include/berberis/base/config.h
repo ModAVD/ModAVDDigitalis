@@ -34,8 +34,9 @@ inline constexpr enum {
   kPrintCallIntrinsicFullNames
 } kPrintCallIntrinsicNamesMode = kPrintCallIntrinsicStemNames;
 
-// Guest page size
-inline const size_t kGuestPageSize = berberis::kPageSize;
+// Guest page size. Not inline: initializing an inline variable takes the lock that InitConfigGlobals
+// is about, whenever a library that includes this is loaded.
+const size_t kGuestPageSize = berberis::kPageSize;
 
 // Size of the stack frame allocated in translated code prologue.
 // As translated code ('slow') prologue executes much less frequently than
