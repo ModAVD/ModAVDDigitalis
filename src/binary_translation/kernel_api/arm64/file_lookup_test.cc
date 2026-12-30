@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 
@@ -329,6 +330,32 @@ TEST_F(Arm64FileLookupTest, LinkerScriptIsReplacedOnlyForReading) {
   EXPECT_TRUE(is_script(O_RDONLY | O_CREAT));
   EXPECT_TRUE(is_script(O_WRONLY | O_CREAT | O_TRUNC));
   EXPECT_EQ(unlink(script.c_str()), 0);
+}
+
+TEST_F(Arm64FileLookupTest, ShortFileOrDirectoryIsNoLinkerScript) {
+  const std::string name = root_ + "/libc++.so";
+  auto check_own = [&] {
+    struct stat expected = {}, observed = {};
+    ASSERT_EQ(stat(name.c_str(), &expected), 0);
+    const long fd = Invoke(kGuestOpenat, AT_FDCWD, name.c_str(), O_RDONLY, 0);
+    ASSERT_GE(fd, 0);
+    EXPECT_EQ(fstat(fd, &observed), 0);
+    EXPECT_EQ(observed.st_dev, expected.st_dev);
+    EXPECT_EQ(observed.st_ino, expected.st_ino);
+    close(fd);
+  };
+  for (const char* content : {"", "abc"}) {
+    const int file = open(name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    ASSERT_GE(file, 0);
+    const ssize_t size = strlen(content);
+    EXPECT_EQ(write(file, content, size), size);
+    close(file);
+    check_own();
+    EXPECT_EQ(unlink(name.c_str()), 0);
+  }
+  ASSERT_EQ(mkdir(name.c_str(), 0700), 0);
+  check_own();
+  EXPECT_EQ(rmdir(name.c_str()), 0);
 }
 
 TEST_F(Arm64FileLookupTest, OpeningALinkItselfKeepsItsAccessTime) {

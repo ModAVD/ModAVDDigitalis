@@ -11,8 +11,6 @@ s2-elf-file-map/mmap/822/t0/r0 two-gear 231 0 run 52621461148: the bytes behind 
 s2-elf-file-map/mmap/823/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
 s2-elf-container-map/mmap/822/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
 s2-elf-container-map/mmap/823/t0/r0 two-gear 231 0 run 52621461148: the bytes behind the segment on its last page are cleared on purpose, sys_mman_emulation.cc says why.
-last-library-name-short/openat/900/t0/r0 interpret-only 6513249 -2 fork run 52666806088: A file named libc++.so with less than four bytes is taken for a linker script and replaced by the system library, which this host does not have.
-last-library-name-directory/openat/900/t0/r0 interpret-only 1 -2 fork run 52666806088: A directory named libc++.so is taken for a linker script and replaced by the system library, which this host does not have.
 last-fcntl-queries/fcntl/900/t0/r0 interpret-only 1 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
 last-fcntl-queries/fcntl/901/t0/r0 interpret-only 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
 last-fcntl-queries/fcntl/902/t0/r0 interpret-only 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
@@ -41,8 +39,6 @@ last-sigaction-bad-old/rt_sigaction/900/t0/r0 interpret-only -14 exit:-11 fork r
 last-altstack-bad-new/sigaltstack/900/t0/r0 interpret-only -14 exit:-11 fork run 52666806088: The new stack is read through the guest's pointer without a check.
 last-altstack-bad-old/sigaltstack/900/t0/r0 interpret-only -14 exit:-11 fork run 52666806088: The old stack is stored through the guest's pointer without a check.
 last-exec-bad-environment/execve/900/t0/r0 interpret-only -14 guest-signal:11@0x8/exit:-11 fork run 52666806088: The environment is read through the guest's pointer without a check.
-last-library-name-short/openat/900/t0/r0 lite-translate-or-interpret 6513249 -2 fork run 52666806088: A file named libc++.so with less than four bytes is taken for a linker script and replaced by the system library, which this host does not have.
-last-library-name-directory/openat/900/t0/r0 lite-translate-or-interpret 1 -2 fork run 52666806088: A directory named libc++.so is taken for a linker script and replaced by the system library, which this host does not have.
 last-fcntl-queries/fcntl/900/t0/r0 lite-translate-or-interpret 1 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
 last-fcntl-queries/fcntl/901/t0/r0 lite-translate-or-interpret 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
 last-fcntl-queries/fcntl/902/t0/r0 lite-translate-or-interpret 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
@@ -71,8 +67,6 @@ last-sigaction-bad-old/rt_sigaction/900/t0/r0 lite-translate-or-interpret -14 ex
 last-altstack-bad-new/sigaltstack/900/t0/r0 lite-translate-or-interpret -14 exit:-11 fork run 52666806088: The new stack is read through the guest's pointer without a check.
 last-altstack-bad-old/sigaltstack/900/t0/r0 lite-translate-or-interpret -14 exit:-11 fork run 52666806088: The old stack is stored through the guest's pointer without a check.
 last-exec-bad-environment/execve/900/t0/r0 lite-translate-or-interpret -14 guest-signal:11@0x8/exit:-11 fork run 52666806088: The environment is read through the guest's pointer without a check.
-last-library-name-short/openat/900/t0/r0 two-gear 6513249 -2 fork run 52666806088: A file named libc++.so with less than four bytes is taken for a linker script and replaced by the system library, which this host does not have.
-last-library-name-directory/openat/900/t0/r0 two-gear 1 -2 fork run 52666806088: A directory named libc++.so is taken for a linker script and replaced by the system library, which this host does not have.
 last-fcntl-queries/fcntl/900/t0/r0 two-gear 1 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
 last-fcntl-queries/fcntl/901/t0/r0 two-gear 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.
 last-fcntl-queries/fcntl/902/t0/r0 two-gear 0 -38 fork run 52666806088: GuestFcntl passes on only the commands it lists and answers ENOSYS to all others.

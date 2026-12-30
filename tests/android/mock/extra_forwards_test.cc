@@ -76,25 +76,30 @@ int HostThrowFmt(JNIEnv* env, const char* type, const char* format, va_list args
   if(!found) return -1;  // The exception of the lookup stays pending.
   return env->ThrowNew(found, text)==JNI_OK ? 0 : -1;
 }
-// The list that a variadic function with three named arguments passes on: the next five
-// integers are in the saved registers, eight doubles in the vector registers, the others
-// on the stack.
+// The list that a variadic function passes on: the integers after its named arguments are
+// in the saved registers up to x7, eight doubles in the vector registers, the others on the
+// stack.
 struct GuestList {
   alignas(16) std::array<uint64_t, 8> saved{};
   alignas(16) std::array<uint64_t, 16> vectors{};
   alignas(16) std::array<uint64_t, 8> stack{};
-  size_t general=3, floating=0, spilled=0;
-  VaList va{stack.data(), saved.data()+saved.size(), vectors.data()+vectors.size(), -5*8, -8*16};
+  size_t general, floating=0, spilled=0;
+  VaList va;
+  explicit GuestList(size_t named)
+      : general(named), va{stack.data(), saved.data()+saved.size(), vectors.data()+vectors.size(),
+                           -static_cast<int32_t>((8-named)*8), -8*16} {}
   template<typename T> void Put(T value) {
-    if constexpr (std::is_floating_point_v<T>) vectors.at(2*floating++)=Bits(value);
-    else if(general<saved.size()) saved[general++]=Bits(value);
+    if constexpr (std::is_floating_point_v<T>) {
+      if(floating<8) vectors[2*floating++]=Bits(value);
+      else stack.at(spilled++)=Bits(value);
+    } else if(general<saved.size()) saved[general++]=Bits(value);
     else stack.at(spilled++)=Bits(value);
   }
 };
 // One call. The words are the environment, whether an exception is pending, its type,
 // its text and the result. A wrong text only shows as 0, so that a receipt has no
 // addresses; the text itself is in the failure message.
-template<typename... A>
+template<size_t kNamed=3, typename... A>
 void CheckThrow(TrampolineFunc call, Jvm state, Words& e, Words& a, const char* format, A... args) {
   char text[512];
   std::snprintf(text, sizeof(text), format, args...);
@@ -108,7 +113,7 @@ void CheckThrow(TrampolineFunc call, Jvm state, Words& e, Words& a, const char* 
   current={};
   // An exception that is pending already has to make way for the new one.
   if(vector_id) current={true, "java/lang/Error", "older"};
-  GuestList list;
+  GuestList list(kNamed);
   (list.Put(args), ...);
   Frame frame;
   frame.Put(guest_env[vector_id]); frame.Put(type); frame.Put(format); frame.Put(&list.va);
@@ -146,6 +151,14 @@ TEST(DISABLED_DigitalisC9Jni, extra_jniThrowExceptionFmt) {
     CheckThrow(call, Jvm::kWorks, e, a, "[%-5s] end", "ab");
     CheckThrow(call, Jvm::kWorks, e, a, "[%f] end", v ? -2.25 : 1.5);
     CheckThrow(call, Jvm::kWorks, e, a, "%d [%f] %s [%f] end", 7, 0.5, "between", -1024.125);
+    // More of both kinds than there are registers: the rest shares the stack, in order.
+    CheckThrow(call, Jvm::kWorks, e, a, "%d%d%d%d%d %d [%.1f%.1f%.1f%.1f%.1f%.1f%.1f%.1f %.1f] %d %s", 1, 2, 3, 4,
+               5, 6, 0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 7, "end");
+    // A function with one or no named argument leaves more registers than x86-64 has.
+    CheckThrow<1>(call, Jvm::kWorks, e, a, "%d%d%d%d%d%d%d %d %s [%.1f] %ld", 1, 2, 3, 4, 5, 6, 7, 8, "text",
+                  2.5, -9L);
+    CheckThrow<0>(call, Jvm::kWorks, e, a, "%d%d%d%d%d%d%d%d %d %s [%.1f] %ld", 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                  "text", 2.5, -10L);
     // Without the class, or when the throw fails, the exception of that failure stays pending.
     CheckThrow(call, Jvm::kNoClass, e, a, "text %d", 1);
     CheckThrow(call, Jvm::kNoMemory, e, a, "text %d", 1);

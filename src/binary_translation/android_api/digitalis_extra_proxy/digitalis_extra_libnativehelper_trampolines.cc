@@ -28,19 +28,20 @@
 // libnativehelper. If host libnativehelper does not export the symbol, callee is
 // DoBadThunk and the call still aborts cleanly — verify reachability per symbol.
 //
-// jniThrowExceptionFmt is the lone variadic helper. It cannot be forwarded as a
-// host varargs call, but its documented semantics are exactly
-// `vsnprintf(msgBuf, 512, fmt, args); jniThrowException(env, className, msgBuf)`,
-// so it is covered in-surface by walking the guest variadic tail per AAPCS64 with
-// GuestVAListParams and formatting host-side (see its trampoline below). It does
-// not use `callee` — the host inlines jniThrowExceptionFmt as a static header
-// function, so no host symbol exists to dlsym.
+// jniThrowExceptionFmt takes a va_list. The two ABIs lay it out differently, so its
+// trampoline builds a host list first (see HostVaList below).
 
 #if defined(__x86_64__)
 
 #include <jni.h>
 
-#include "berberis/base/format_buffer.h"
+#include <algorithm>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
 #include "berberis/guest_abi/guest_params.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/jni/jni_trampolines.h"
@@ -56,6 +57,7 @@ namespace {
 // and for casting `callee`. JNIEnv* is the translated first argument.
 using Sig_ThrowException = int(JNIEnv*, const char*, const char*);
 using Sig_ThrowMsg = int(JNIEnv*, const char*);
+using Sig_ThrowExceptionFmt = int(JNIEnv*, const char*, const char*, va_list);
 using Sig_ThrowIO = int(JNIEnv*, int);
 using Sig_ThrowErrno = int(JNIEnv*, const char*, int);
 using Sig_LogException = void(JNIEnv*, int, const char*, jthrowable);
@@ -158,84 +160,96 @@ void DoCustomTrampoline_jniRegisterNativeMethods(HostCode callee, ProcessState* 
       ToHostJNIEnv(guest_env), arg_class, arg_methods, arg_num);
 }
 
-// jniThrowExceptionFmt(JNIEnv*, const char* className, const char* fmt, ...) is the
-// one true-varargs JNIHelp helper. A host varargs call cannot be reconstructed from
-// a dynamic argument list portably, but its documented behavior is precisely:
-//     char msgBuf[512]; vsnprintf(msgBuf, sizeof(msgBuf), fmt, args);
-//     return jniThrowException(env, className, msgBuf);
-// We reproduce it entirely in-surface:
-//   1. Read the three named params (JNIEnv* translated, two const char* pass-through).
-//   2. Walk the guest variadic tail per AAPCS64 with GuestVAListParams — the same
-//      path Berberis uses for guest-side tracing (guest_loader.cc's TraceCallback).
-//   3. Format host-side with FormatBufferImpl into a fixed 512-byte buffer (matching
-//      the header's msgBuf[512]).
-//   4. Throw on the host VM via the translated JNIEnv (FindClass + ThrowNew), which
-//      is what jniThrowException does — so no host libnativehelper symbol is needed.
+// The va_list of AAPCS64. The caller passes its address.
+struct GuestVaList {
+  GuestAddr stack;   // next argument on the stack
+  GuestAddr gr_top;  // end of the saved general registers
+  GuestAddr vr_top;  // end of the saved vector registers
+  int32_t gr_offs;   // from gr_top to the next one, not negative if none is left
+  int32_t vr_offs;   // the same for vr_top
+};
+static_assert(sizeof(GuestVaList) == 32);
+
+// The arguments of a guest va_list as a va_list of the x86-64 ABI, for a printf format.
 //
-// Specifier coverage equals FormatBufferImpl: %s %d %u %x %c %p, the l / ll integer
-// length forms, and %z size_t. Floating-point specifiers (%f/%g/%e) are NOT handled
-// by FormatBufferImpl (the shared guest-trace formatter) and are not emitted by
-// libnativehelper's exception callers; a %f stops formatting at that point with the
-// preceding text preserved (callers use integer/string formats only).
-using Sig_ThrowExceptionFmt = int(JNIEnv*, const char*, const char*, ...);
-
-// Bridges GuestVAListParams to FormatBufferImpl's argument-extraction contract.
-// Mirrors guest_loader.cc's file-local FormatBufferGuestParamsArgs.
-class GuestFmtArgs {
+// Both ABIs keep integers and floating point values in register save areas of their own and
+// take what did not fit there from the stack, in the order of the arguments and in slots of
+// the same size. So the registers that the guest has left become the last ones of the host's
+// save area, and the host goes on with the guest's own stack.
+//
+// The host has room for six general registers, the guest for eight. More than six are only
+// left if the variadic function has fewer than two named arguments. Then the rest is put in
+// front of a copy of the stack. (That order would be wrong only for a ninth floating point
+// value ahead of the seventh integer.)
+class HostVaList {
  public:
-  explicit GuestFmtArgs(GuestVAListParams&& params) : params_(params) {}
+  HostVaList(const GuestVaList& guest, const char* format) {
+    const size_t general =
+        guest.gr_offs < 0 ? std::min<size_t>(-guest.gr_offs / 8, kGuestRegisters) : 0;
+    const size_t vectors =
+        guest.vr_offs < 0 ? std::min<size_t>(-guest.vr_offs / 16, kGuestRegisters) : 0;
+    const size_t in_area = std::min(general, kHostGeneral);
+    const uint64_t* saved = ToHostAddr<const uint64_t>(guest.gr_top - general * 8);
+    memcpy(area_.general + kHostGeneral - in_area, saved, in_area * 8);
+    memcpy(area_.vectors + kGuestRegisters - vectors,
+           ToHostAddr<const void>(guest.vr_top - vectors * 16),
+           vectors * 16);
+    list_[0].gp_offset = static_cast<unsigned>((kHostGeneral - in_area) * 8);
+    list_[0].fp_offset =
+        static_cast<unsigned>(offsetof(SaveArea, vectors) + (kGuestRegisters - vectors) * 16);
+    list_[0].reg_save_area = &area_;
+    list_[0].overflow_arg_area = ToHostAddr<void>(guest.stack);
+    if (general <= kHostGeneral) {
+      return;
+    }
+    // Each conversion takes one value at most, and so does each '*'.
+    const size_t values = std::count_if(
+        format, format + strlen(format), [](char c) { return c == '%' || c == '*'; });
+    if (values <= kHostGeneral) {
+      return;  // The seventh integer is never read.
+    }
+    // At most this much is on the stack: all values are integers, or all are long doubles.
+    const size_t words = std::max(values - std::min(values, general),
+                                  2 * (values - std::min(values, vectors)));
+    // The copy keeps the alignment of the stack: a long double is aligned to 16 bytes.
+    const size_t rest = general - kHostGeneral;
+    const size_t padding = (guest.stack / 8 + rest) % 2;
+    stack_.resize(padding + rest + words);
+    uint64_t* copy = stack_.data() + padding;
+    memcpy(copy, saved + kHostGeneral, rest * 8);
+    memcpy(copy + rest, ToHostAddr<const void>(guest.stack), words * 8);
+    list_[0].overflow_arg_area = copy;
+  }
 
-  const char* GetCStr() { return params_.GetPointerParam<const char>(); }
-  uintmax_t GetPtrAsUInt() { return params_.GetParam<GuestAddr>(); }
-  intmax_t GetInt() { return params_.GetParam<int>(); }
-  intmax_t GetLong() { return params_.GetParam<long>(); }
-  intmax_t GetLongLong() { return params_.GetParam<long long>(); }
-  uintmax_t GetUInt() { return params_.GetParam<unsigned int>(); }
-  uintmax_t GetULong() { return params_.GetParam<unsigned long>(); }
-  uintmax_t GetULongLong() { return params_.GetParam<unsigned long long>(); }
-  intmax_t GetChar() { return params_.GetParam<int>(); }
-  uintmax_t GetSizeT() { return params_.GetParam<GuestAddr>(); }
+  HostVaList(const HostVaList&) = delete;
+  HostVaList& operator=(const HostVaList&) = delete;
+
+  va_list& get() { return list_; }
 
  private:
-  GuestVAListParams params_;
+  static constexpr size_t kGuestRegisters = 8;  // of each kind; the host has eight vectors too
+  static constexpr size_t kHostGeneral = 6;
+
+  struct SaveArea {
+    uint64_t general[kHostGeneral];
+    __uint128_t vectors[kGuestRegisters];
+  };
+  static_assert(offsetof(SaveArea, vectors) == 48 && sizeof(SaveArea) == 176);
+
+  SaveArea area_{};
+  std::vector<uint64_t> stack_;
+  va_list list_;
 };
 
-void DoCustomTrampoline_jniThrowExceptionFmt(HostCode /*callee*/, ProcessState* state) {
-  auto [guest_env, arg_class, arg_fmt] = GuestParamsValues<Sig_ThrowExceptionFmt>(state);
+// The library formats the text with vsnprintf and throws. If the class is missing or the throw
+// fails, it returns -1 and leaves the exception of that failure pending. The variadic form in
+// JNIHelp.h is an inline function in the caller.
+void DoCustomTrampoline_jniThrowExceptionFmt(HostCode callee, ProcessState* state) {
+  auto [guest_env, arg_class, arg_fmt, arg_args] = GuestParamsValues<Sig_ThrowExceptionFmt>(state);
   auto&& [ret] = GuestReturnReference<Sig_ThrowExceptionFmt>(state);
-
-  char msg_buf[512];
-  if (arg_fmt != nullptr) {
-    GuestFmtArgs fmt_args{GuestParamsValues<Sig_ThrowExceptionFmt>(state)};
-    CStrBuffer out(msg_buf, sizeof(msg_buf) - 1);
-    FormatBufferImpl(&out, arg_fmt, &fmt_args);
-    msg_buf[out.Size()] = '\0';
-  } else {
-    msg_buf[0] = '\0';
-  }
-
-  JNIEnv* env = ToHostJNIEnv(guest_env);
-  if (env == nullptr) {
-    ret = -1;
-    return;
-  }
-  // Mirror jniThrowException: a pending exception is logged-and-cleared upstream;
-  // here we just clear it so the new throw is the live one.
-  if (env->ExceptionCheck()) {
-    env->ExceptionClear();
-  }
-  jclass exc_class = env->FindClass(arg_class);
-  if (exc_class == nullptr) {
-    // FindClass left a pending NoClassDefFoundError; clear it and report failure,
-    // matching jniThrowException's nonzero return when the class can't be found.
-    if (env->ExceptionCheck()) {
-      env->ExceptionClear();
-    }
-    ret = -1;
-    return;
-  }
-  ret = (env->ThrowNew(exc_class, msg_buf) == JNI_OK) ? 0 : -1;
-  env->DeleteLocalRef(exc_class);
+  HostVaList host_args(*ToHostAddr<const GuestVaList>(ToGuestAddr(arg_args)), arg_fmt);
+  ret = HostFn<Sig_ThrowExceptionFmt>(callee)(
+      ToHostJNIEnv(guest_env), arg_class, arg_fmt, host_args.get());
 }
 
 const KnownTrampoline kDigitalisExtraLibnativehelperTrampolines[] = {

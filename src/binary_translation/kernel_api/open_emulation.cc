@@ -359,8 +359,12 @@ const char* TryRedirectNdkLibcxxLinkerScript(int dirfd, const char* path) {
   char magic[4] = {};
   ssize_t n = read(fd, magic, sizeof(magic));
   close(fd);
+  // A directory cannot be read, and so few bytes are no linker script.
+  if (n < static_cast<ssize_t>(sizeof(magic))) {
+    return nullptr;
+  }
   // A real ELF starts with 0x7f 'E' 'L' 'F' — leave those alone.
-  if (n >= 4 && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F') {
+  if (magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F') {
     return nullptr;
   }
   // Non-ELF (the NDK GNU-ld linker script): redirect to the real system libc++.so.
