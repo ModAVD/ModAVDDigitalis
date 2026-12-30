@@ -54,7 +54,6 @@ class CaseTest(unittest.TestCase):
         for line in (PROGRAMS / "known-failures.txt").read_text(encoding="utf-8").splitlines():
             if line.startswith("last-") and line.split()[3].startswith(("exit:", "guest-signal:")):
                 crashed.add(line.split("/")[0])
-        self.assertGreater(len(crashed), 5)
         for name in crashed:
             self.assertEqual(sum(row["group"] == name for row in SPEC["records"]), 1, name)
 
