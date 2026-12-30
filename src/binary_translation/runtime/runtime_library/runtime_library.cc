@@ -82,16 +82,26 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
   }
 #endif
   // endregion
-  // We are about to raise SIGSEGV. Let guest handler (if any) run immediately.
+  // We are about to raise SIGSEGV (or SIGBUS). Let guest handler (if any) run immediately.
   // It's safe since guest state is synchronized here. More context at b/143786256.
   ScopedPendingSignalsDisabler disable_pending_signals(GetGuestThread(*state));
   siginfo_t info{};
   info.si_signo = SIGSEGV;
   // region digitalis
   info.si_code = IsMapped(GetInsnAddr(cpu)) ? SEGV_ACCERR : SEGV_MAPERR;
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // Arm checks the alignment of the PC before it looks for the page. See do_sp_pc_abort in Linux.
+  if (pc % 4 != 0) {
+    info.si_signo = SIGBUS;
+    info.si_code = BUS_ADRALN;
+  }
+#endif
   // endregion
   info.si_addr = ToHostAddr<void>(GetInsnAddr(cpu));
-  syscall(SYS_rt_tgsigqueueinfo, GetpidSyscall(), GettidSyscall(), SIGSEGV, &info);
+  // region digitalis
+  // syscall(SYS_rt_tgsigqueueinfo, GetpidSyscall(), GettidSyscall(), SIGSEGV, &info);
+  syscall(SYS_rt_tgsigqueueinfo, GetpidSyscall(), GettidSyscall(), info.si_signo, &info);
+  // endregion
 }
 
 // Invalidate regions overlapping with the range. Could be pretty slow.
