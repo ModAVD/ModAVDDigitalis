@@ -2105,6 +2105,9 @@ sys-traps	c1f9da8d	always
 sys-traps	c1f9db0e	always
 sys-traps	c1f9db8f	always
 sys-traps	c1ffc018	always
+sys-traps	d503447f	always
+sys-traps	d503467f	always
+sys-traps	d503477f	always
 sys-traps	dac01820	always
 sys-traps	dac01c20	always
 sys-traps	dac02020	always
@@ -2337,3 +2340,17 @@ sys-traps	fc317371	always
 sys-traps	fc3a62e7	always
 sys-traps	fc7c73b1	always
 sys-traps	fcae0229	always
+vector-01	4e54c5ce	always
+vector-01	4e54c5ce-chain	always
+vector-01	4e54c5d4	always
+vector-03	0e4ef70e	always
+vector-03	4e54c5d6	always
+vector-03	4e54c5d6-chain	always
+vector-05	4e54c5c0	always
+vector-05	4e54c5c0-chain	always
+vector-07	0e4ef709	always
+vector-09	0e4ef71f	always
+vector-10	0e4ef718	always
+vector-10	4e54c5df	always
+vector-10	4e54c5df-chain	always
+vector-11	0e4ef700	always

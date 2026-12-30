@@ -10,10 +10,15 @@ d12:app:shared
 d12:app:window
 d12:ndk:D12.Aligned
 d12:ndk:D12.AllocatorXml
+d12:ndk:D12.CloseTwice
+d12:ndk:D12.CpuinfoThroughOtherNames
 d12:ndk:D12.DetachedHandshake
+d12:ndk:D12.FrameWalk
 d12:ndk:D12.HeapControlQuery
 d12:ndk:D12.Jumps
+d12:ndk:D12.OwnMapsShowTheGuestLinker
 d12:ndk:D12.Property
+d12:ndk:D12.ReadOnlyFileSystem
 d12:ndk:D12.Resize
 d12:ndk:D12.Scheduling
 d12:ndk:D12.SignalPayload

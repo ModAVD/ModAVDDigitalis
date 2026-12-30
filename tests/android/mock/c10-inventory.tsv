@@ -2,11 +2,11 @@
 forward:libGLESv2:glDebugMessageCallback	libGLES registry: typed callback wrapper	callback	candidate-ordinary-callback
 forward:libGLESv2:glDebugMessageCallbackKHR	libGLES registry: custom/DoBadThunk	callback	candidate-special-calls
 forward:libGLESv2:glGetPointervKHR	libGLES registry: custom/DoBadThunk	pointer query	candidate-special-calls
-forward:libGLESv2:glGetVkProcAddrNV	libGLES registry: DoBadTrampoline	procedure-return	pending unsupported product row (DoBadTrampoline); not invoked
+forward:libGLESv2:glGetVkProcAddrNV	libGLES registry: DoBadTrampoline;extra stub	procedure-return	host-test in ../derived.tsv
 forward:libGLESv3:glDebugMessageCallback	libGLES registry: typed callback wrapper	callback	candidate-ordinary-callback
 forward:libGLESv3:glDebugMessageCallbackKHR	libGLES registry: custom/DoBadThunk	callback	candidate-special-calls
 forward:libGLESv3:glGetPointervKHR	libGLES registry: custom/DoBadThunk	pointer query	candidate-special-calls
-forward:libGLESv3:glGetVkProcAddrNV	libGLES registry: DoBadTrampoline	procedure-return	pending unsupported product row (DoBadTrampoline); not invoked
+forward:libGLESv3:glGetVkProcAddrNV	libGLES registry: DoBadTrampoline;extra stub	procedure-return	host-test in ../derived.tsv
 forward:libvulkan:vkAcquireNextImage2KHR	trampolines_arm64_to_x86_64-inl.h:DoCustomTrampolineWithThunk_vkAcquireNextImage2KHR	pNext-structure	candidate-flat-fields
 forward:libvulkan:vkAllocateCommandBuffers	vulkan_trampolines.cc:handwritten	pNext-structure	candidate-nested-fields
 forward:libvulkan:vkAllocateDescriptorSets	trampolines_arm64_to_x86_64-inl.h:DoCustomTrampolineWithThunk_vkAllocateDescriptorSets	pNext-structure	candidate-nested-fields
@@ -140,7 +140,7 @@ proc:egl:eglGetNativeClientBufferANDROID	c9-procs.tsv:egl-core	structure	candida
 proc:egl:eglGetProcAddress	c9-procs.tsv:egl-core	callback	candidate-special-calls
 proc:egl:glBlobCacheCallbacksANGLE	c9-procs.tsv:egl-angle	callback	candidate-special-calls
 proc:egl:glDebugMessageCallback	c9-procs.tsv:egl-core	callback	candidate-ordinary-callback
-proc:egl:glDebugMessageCallbackAMD	c9-procs.tsv:egl-core	callback	pending public AMD callback has a different signature; no unsafe callback invocation
+proc:egl:glDebugMessageCallbackAMD	c9-procs.tsv:egl-core	callback	candidate-ordinary-callback
 proc:egl:glDebugMessageCallbackARB	c9-procs.tsv:egl-core	callback	candidate-ordinary-callback
 proc:egl:glDebugMessageCallbackKHR	c9-procs.tsv:egl-core	callback	candidate-ordinary-callback
 proc:egl:glFramebufferMemorylessPixelLocalStorageANGLE	c9-procs.tsv:egl-angle	ordinary prior measured	C9 observed in exact run 52518990922; ledger registration belongs to #93
@@ -249,7 +249,7 @@ proc:vulkan:vkCmdPushDescriptorSet2KHR	vkGetProcAddr:device;custom_trampoline_wi
 proc:vulkan:vkCmdPushDescriptorSetKHR	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-nested-fields
 proc:vulkan:vkCmdPushDescriptorSetWithTemplate2	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-special-calls
 proc:vulkan:vkCmdPushDescriptorSetWithTemplate2KHR	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-special-calls
-proc:vulkan:vkCmdRefreshObjectsKHR	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	other Vulkan SC public ABI, not Android Vulkan
+proc:vulkan:vkCmdRefreshObjectsKHR	vkGetProcAddr:device;custom_trampoline_with_thunk	platform-specific	Vulkan SC public ABI, not Android Vulkan
 proc:vulkan:vkCmdResolveImage	vkGetProcAddr:device;ordinary/generated	structure-array	candidate-flat-fields
 proc:vulkan:vkCmdResolveImage2	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-nested-fields
 proc:vulkan:vkCmdResolveImage2KHR	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-nested-fields
@@ -453,7 +453,7 @@ proc:vulkan:vkGetBufferOpaqueCaptureAddressKHR	vkGetProcAddr:device;custom_tramp
 proc:vulkan:vkGetBufferOpaqueCaptureDescriptorDataEXT	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-special-calls
 proc:vulkan:vkGetCalibratedTimestampsEXT	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-flat-fields
 proc:vulkan:vkGetCalibratedTimestampsKHR	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-flat-fields
-proc:vulkan:vkGetCommandPoolMemoryConsumption	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	other Vulkan SC public ABI, not Android Vulkan
+proc:vulkan:vkGetCommandPoolMemoryConsumption	vkGetProcAddr:device;custom_trampoline_with_thunk	platform-specific	Vulkan SC public ABI, not Android Vulkan
 proc:vulkan:vkGetCudaModuleCacheNV	vkGetProcAddr:device;ordinary/generated	other public ABI	candidate-nested-fields
 proc:vulkan:vkGetDescriptorEXT	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-special-calls
 proc:vulkan:vkGetDescriptorSetLayoutHostMappingInfoVALVE	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-flat-fields
@@ -487,7 +487,7 @@ proc:vulkan:vkGetEncodedVideoSessionParametersKHR	vkGetProcAddr:device;custom_tr
 proc:vulkan:vkGetExecutionGraphPipelineNodeIndexAMDX	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-nested-fields
 proc:vulkan:vkGetExecutionGraphPipelineScratchSizeAMDX	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-flat-fields
 proc:vulkan:vkGetExternalComputeQueueDataNV	vkGetProcAddr:instance;custom_trampoline_with_thunk	pNext-structure	candidate-special-calls
-proc:vulkan:vkGetFaultData	vkGetProcAddr:device;ordinary/generated	pNext-structure	other Vulkan SC public ABI, not Android Vulkan
+proc:vulkan:vkGetFaultData	vkGetProcAddr:device;ordinary/generated	platform-specific	Vulkan SC public ABI, not Android Vulkan
 proc:vulkan:vkGetFenceFdKHR	vkGetProcAddr:device;custom_trampoline_with_thunk	pNext-structure	candidate-nested-fields
 proc:vulkan:vkGetFenceSciSyncFenceNV	vkGetProcAddr:device;custom_trampoline_with_thunk	platform-specific	pending VK_NV_external_sci_sync platform=sci; VK_NV_external_sci_sync2 platform=sci; public pNext-structure; no Android platform fixture
 proc:vulkan:vkGetFenceSciSyncObjNV	vkGetProcAddr:device;custom_trampoline_with_thunk	platform-specific	pending VK_NV_external_sci_sync platform=sci; VK_NV_external_sci_sync2 platform=sci; public pNext-structure; no Android platform fixture

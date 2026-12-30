@@ -100,7 +100,19 @@ class GuestThread {
   void set_last_jni_env(void* jni_env) { last_jni_env_ = jni_env; }
   // endregion
 
+  // region digitalis
+  // For ExecuteGuest only, with the guest state in sync. For ARM64 this does not run a guest handler,
+  // but enters it as the kernel does: it saves the interrupted state on the guest stack and sets the
+  // state to the start of the handler. So nothing stays on the host stack if the handler never
+  // returns, but jumps out (siglongjmp) or switches to another stack.
+  // endregion
   void ProcessPendingSignals();
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // For ExecuteGuest, once such a handler has returned. Goes back to the state on the guest stack.
+  void ReturnFromSignalHandler();
+#endif
+  // endregion
 
   // Both return *previous* pending signals status (false: disabled, true: enabled).
   bool ProcessAndDisablePendingSignals();
@@ -144,7 +156,12 @@ class GuestThread {
   bool AllocShadowCallStack();
   bool AllocStaticTls();
 
-  void ProcessPendingSignalsImpl();
+  // region digitalis
+  // void ProcessPendingSignalsImpl();
+  // Returns whether the guest state now is at the start of a handler. That needs from_dispatcher.
+  // Without it, the host code that called this waits for the handlers, so they run in here.
+  bool ProcessPendingSignalsImpl(bool from_dispatcher);
+  // endregion
 
   // Set the default table for the main process.
   void SetDefaultSignalActionsTable();

@@ -4,7 +4,7 @@ import argparse
 import sys
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-import oracle
+import oracle, word_lists
 from tempfile import TemporaryDirectory
 import shutil
 
@@ -34,14 +34,14 @@ def without_first(lines):
     return b"".join(lines[:rows[0]]+lines[rows[0]+1:])
 
 
-for name in ("not-yet-tested.txt","not-tested.tsv","covered-elsewhere.tsv"):
+pending=oracle.read_corpus(oracle.HERE/"not-yet-tested.txt",allow_empty=True)
+for name in (*(["not-yet-tested.txt"] if len(pending)>1 else []),"not-tested.tsv","covered-elsewhere.tsv"):
     # The last list has one word, so it needs no second one to stay readable.
     change=without_first if name!="covered-elsewhere.tsv" else lambda lines:b"".join(l for l in lines if l.startswith(b"#"))
     message=rejected(name,change)
     if "missing-not-listed=['" not in message: raise ValueError(f"{name}: {message}")
     print(f"negative control: word dropped from {name} rejected")
-first=next(line for line in (oracle.HERE/"not-yet-tested.txt").read_bytes().splitlines() if not line.startswith(b"#"))
-word,mnemonic=first.decode().split()
-message=rejected("not-tested.tsv",lambda lines:b"".join(lines)+f"{word}\t{mnemonic}\tcorpus\tnegative control\n".encode())
+word,mnemonic=next(iter(word_lists.scope(word_lists.not_tested(),"corpus").items()))
+message=rejected("not-yet-tested.txt",lambda lines:b"".join(lines)+f"{word} {mnemonic}\n".encode())
 if "listed as pending and as not tested" not in message: raise ValueError(message)
 print("negative control: word listed as pending and as not tested rejected")

@@ -23,14 +23,16 @@
 #include <bit>
 #include <bitset>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
-#include <cstdlib>  // strtoull
+#include <cstdlib>  // strtoul, strtoull
 #include <cstring>
 #include <string>
 #include <string_view>
 
 #include "berberis/base/checks.h"
 #include "berberis/base/forever_alloc.h"
+#include "berberis/base/macros.h"  // UNUSED
 #include "berberis/base/strings.h"  // Split
 #include "berberis/base/tracing.h"
 
@@ -260,6 +262,22 @@ bool IsOptimizerThreadEnabled() {
   return enabled;
 }
 
+size_t GetHeavyBailDumpEvery() {
+  static const size_t value = []() -> size_t {
+    static ConfigStr config("BERBERIS_HEAVY_BAIL_DUMP_EVERY", "berberis.heavy_bail_dump_every");
+    const char* str = config.get();
+    if (str) {
+      char* end = nullptr;
+      unsigned long parsed = strtoul(str, &end, 10);
+      if (end != str && (*end == '\0' || *end == '\n')) {
+        return static_cast<size_t>(parsed);
+      }
+    }
+    return 0;  // disabled
+  }();
+  return value;
+}
+
 uintptr_t GetEntryPointOverride() {
   static ConfigStr var("BERBERIS_ENTRY_POINT", "berberis.entry_point");
   static uintptr_t entry_point = ParseAddr(var.get());
@@ -275,6 +293,14 @@ bool IsConfigFlagSet(ConfigFlag flag) {
     return true;
   }
   return flags_set.test(flag);
+}
+
+void InitConfigGlobals() {
+  UNUSED(GetProfilingConfig());
+  UNUSED(AreMfenceBarriersForced());
+  UNUSED(IsOptimizerThreadEnabled());
+  UNUSED(GetHeavyBailDumpEvery());
+  UNUSED(RuntimeDiagnosticsEnabled());
 }
 
 }  // namespace berberis

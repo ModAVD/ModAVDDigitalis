@@ -454,7 +454,12 @@ def seeds(entry,seed,stack,weekly,symbols,layout):
             # excluding all tags but zero; the PROT_MTE auxiliary case checks
             # explicit nonzero tags with Linux's tag mask enabled.
             if rn!=31: put(f"X{rn}",(arena+64)|((i+1)<<56))
-            if mn in ("subp","subps","gmi","irg") and rm!=31:
+            if mn in ("subp","subps") and rm!=31:
+                # A difference of -32, 0, 4, -4 and 16 with different tags, and one
+                # address with bit 55 set, which both operands extend into the tag.
+                other=(arena+96,arena+64,arena+60,arena+68,arena+48,arena+64+(1<<55))[i%6]
+                put(f"X{rm}",other|((i+2)<<56))
+            elif mn in ("gmi","irg") and rm!=31:
                 put(f"X{rm}",0xfffe if mn=="irg" else (arena+96)|((i+2)<<56))
         elif mn=="rprfm":
             if rn==rm and rn!=31: raise ValueError("range metadata aliases base; needs a separate fixture")

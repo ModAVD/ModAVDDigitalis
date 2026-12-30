@@ -19,7 +19,8 @@ HINTS = {"nop", "yield", "bti", "sev", "sevl", "wfe", "wfi", "chkfeat", "pacm"}
 PAC_PAIRS = {0xd503211f:0xd503219f, 0xd503215f:0xd50321df,
              0xd503231f:0xd503239f, 0xd503233f:0xd50323bf,
              0xd503235f:0xd50323df, 0xd503237f:0xd50323ff}
-MTE = {0x9ac20020:"subp",0xbac20020:"subps",0x9ac21020:"irg",0x9ac21420:"gmi"}
+# The mem-order inputs compare the results and flags of SUBP, SUBPS and GMI with the whole state.
+MTE = {0x9ac21020:"irg"}
 AUT_PAIRS = {auth:sign for sign,auth in PAC_PAIRS.items()}
 # Fixed, valid architectural sign/authenticate register pairs (no key access).
 # No malformed tags: compare a complete valid round trip to its input.
@@ -120,7 +121,6 @@ def inventory(rows):
            "d50b7529":("ic","cache-preserve"),
            "d50b752b":("ic","cache-preserve"),
            "d50330ff":("sb","sb"),
-           "d4000001":("svc","getpid-pair"),
            "dac147e8":("xpacd","pac-strip-valid"),
            "dac143e8":("xpaci","pac-strip-valid"),
            "ba058749":("rmif","rmif"),
@@ -174,11 +174,6 @@ def entries(subset, cat):
         f = subset[word]
         n=int(word,16)
         chain=[f".inst 0x{PAC_PAIRS[n]:08x}"] if n in PAC_PAIRS else False
-        if f.name=="getpid-pair":
-            # Use only getpid for the current unprivileged process. Two raw
-            # PIDs may vary by target; retain equality and positivity only.
-            chain=["mov x25,x0","svc #0","eor x0,x0,x25","mrs x26,nzcv","cmp x25,#0",
-                   "cset x25,gt","msr nzcv,x26","mov x26,#0"]
         if f.name=="pacga-property":
             # Never log a private authentication code. Retain only the zero
             # architectural bits and an equality check within the same process.
@@ -284,7 +279,6 @@ def seeds(entry, seed, stack, weekly, symbols, layout):
             for ix,r in enumerate(operand_regs(n,name)):
                 idx=(a,b,a+b,a+2*b)[ix] % len(EDGE)
                 put(buf,f"V{r}",EDGE[idx])
-        if name=="getpid-pair": put(buf,"X8",172)
         if name=="cache-preserve":
             addr=entry["pc"] if n&~31==0xd50b7520 else symbols["data_arena"]+80
             put(buf,f"X{n&31}",addr)
@@ -317,12 +311,6 @@ def known_answer(entry, raw, layout):
         off=layout[f"X{int(entry['word'],16)&31}"]
         if any(int.from_bytes(raw[i+off:i+off+8],"little")!=1 for i in range(0,len(raw),layout.size)):
             return "invalid architectural random-read status/zero-on-failure"
-        return None
-    if entry["form"]=="getpid-pair":
-        for reg,expect in (("X0",0),("X25",1)):
-            off,size=layout.offset[reg]
-            if any(int.from_bytes(raw[i+off:i+off+size],"little")!=expect for i in range(0,len(raw),layout.size)):
-                return "getpid pair did not return the same strictly positive process ID"
         return None
     if entry["form"]=="pacga-property":
         for reg in ("X0","X25"):

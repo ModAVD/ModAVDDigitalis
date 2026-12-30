@@ -64,7 +64,7 @@ class DownloadRetryTest(unittest.TestCase):
     SCRIPT = ROOT / ".github/retry-download.sh"
 
     def test_only_downloads_are_tried_again(self):
-        allowed = re.compile(r'''git -C "\$RUNNER_TEMP/packaging" fetch |sdkmanager --install '''
+        allowed = re.compile(r'''git -C "\$(?:RUNNER_TEMP/packaging|work/coremark)" fetch |sdkmanager --install '''
                              r'''|bash -c 'sdkmanager --list >"\$1"' |sudo apt-get (?:update|install) ''')
         needs_it = re.compile(r"\bapt-get |\bsdkmanager --(?:install|list) |fetch -q --depth 1 ")
         found = 0

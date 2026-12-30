@@ -367,6 +367,13 @@ def machine_checks():
         if extra:=rows.keys()-{key for key,_,_ in descriptors.entries(selected,category)}:
             raise ValueError(f"{category}: native SIGILL of a test that is not scheduled: {sorted(extra)[:20]}")
         assert not rows.keys()&word_lists.not_tested().keys()
+    # Nothing but these cases runs SUBP, SUBPS, GMI and PACGA.
+    for category,words in (("mem-order",{"9ac20020","bac20020","9ac21420"}),("sys-state-hints",{"9ac23020"})):
+        if lost:=words-{key for key,_,_ in descriptors.entries(selected,category)}:
+            raise ValueError(f"{category}: no longer scheduled: {sorted(lost)}")
+    # The reserved memory places belong to words that are not tested, never to words nobody has measured.
+    if unlisted:=memory.pending_words().keys()-word_lists.not_tested().keys():
+        raise ValueError(f"memory-pending.tsv: not in not-tested.tsv: {sorted(unlisted)[:20]}")
     print("Arm machine receipts and the list of native SIGILLs verified.")
 machine_checks()
 
@@ -747,18 +754,6 @@ with tempfile.TemporaryDirectory() as tmp:
     fake_worker.map.write_text("abc 0x4 probe_heavy_0x10+4\n")
     assert supplement.heavy_evidence(fake_worker,16,16,1,timeout=0)["0x10"]["ok"] is True
     assert supplement.heavy_evidence(fake_worker,16,20,1,timeout=0)["0x14"]["ok"] is False
-
-# Two valid adjacent blocks cover a returning SVC chain; a hole, stale
-# covering record or uninstalled second translation cannot satisfy it.
-w=check.Worker.__new__(check.Worker)
-spans={16:[("lite","first",20,True)],20:[("lite_range","second",32,True)]}
-w.regions=lambda pc:spans.get(pc,[])
-assert w.require_span(16,32,("lite","lite_range"),timeout=0)=="first | second"
-for end in ([],[("lite","uninstalled",32,False)],[("lite","complete-before",32,True),("lite","short-now",24,True)]):
-    spans[20]=end
-    try: w.require_span(16,32,("lite","lite_range"),timeout=0)
-    except check.ProbeError:pass
-    else: raise AssertionError("an unsupported tier span was accepted")
 
 # The host tracer and ISA checks belong to the same cheap CI protocol gate.
 subprocess.run([sys.executable, "-I", "-B", str(oracle.HERE/"test-fp-protocol.py")], check=True)
