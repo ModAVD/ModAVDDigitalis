@@ -27,6 +27,7 @@
 #include <csignal>
 
 #include "berberis/base/gettid.h"
+#include "berberis/runtime_primitives/virtual_guest_call_frame.h"
 #endif
 #include <cstring>
 
@@ -42,6 +43,117 @@
 #include "scoped_signal_blocker.h"
 
 namespace berberis {
+
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+namespace {
+
+// An ARM64 signal handler entry PC must be 4-byte aligned; a misaligned
+// handler cannot execute — real hardware raises a PC-alignment fault and, for
+// a synchronous fatal signal masked in its own handler, terminates the
+// process. Some hardened/anti-tamper libraries deliberately register random,
+// misaligned handlers as tamper traps that are never meant to fire; delivering
+// to one here makes the interpreter fetch 4-byte-misaligned garbage, raise
+// SIGILL, deliver that to another misaligned handler, and livelock forever
+// (the app "hangs at a black screen", pinning a CPU). Match hardware: take the
+// signal's default action (terminate) instead of jumping into garbage.
+// Returns whether it did so. The signal is sent once more for that, so it must
+// not stay blocked.
+bool TerminateIfMisaligned(const Guest_sigaction* sa, const Guest_siginfo_t* info) {
+  if ((static_cast<uint64_t>(sa->guest_sa_sigaction) & 3) == 0) {
+    return false;
+  }
+  TRACE("berberis: guest signal %d handler=%p is misaligned (invalid ARM64 PC); "
+        "taking default action (terminate) instead of livelocking",
+        info->si_signo,
+        ToHostAddr<void>(sa->guest_sa_sigaction));
+  // Reset to the host default disposition and re-raise so the host kernel
+  // performs the default action for this signal (terminate + tombstone).
+  struct sigaction dfl {};
+  dfl.sa_handler = SIG_DFL;
+  sigaction(info->si_signo, &dfl, nullptr);
+  syscall(__NR_tgkill, GetpidSyscall(), GettidSyscall(), info->si_signo);
+  return true;
+}
+
+}  // namespace
+
+bool EnterGuestSignalHandler(GuestThread* thread,
+                             const Guest_sigaction* sa,
+                             const Guest_siginfo_t* info) {
+  CHECK_NE(sa->guest_sa_sigaction, Guest_SIG_DFL);
+  CHECK_NE(sa->guest_sa_sigaction, Guest_SIG_IGN);
+  CHECK_NE(sa->guest_sa_sigaction, Guest_SIG_ERR);
+  if (TerminateIfMisaligned(sa, info)) {
+    return false;
+  }
+
+  HostSigset block_mask;
+  ConvertToBigSigset(sa->sa_mask, &block_mask);
+  if ((sa->sa_flags & SA_NODEFER) == 0u) {
+    HostSigaddset(&block_mask, info->si_signo);
+  }
+  HostSigset old_mask{};
+  RTSigprocmaskSyscallOrDie(SIG_BLOCK, &block_mask, &old_mask);
+
+  CPUState& cpu = GetCPUState(*thread->state());
+  GuestContext ctx;
+  ctx.Save(&cpu);
+  ctx.SetSignalMask(old_mask);
+  ctx.SaveHostPart();
+  const uint64_t interrupted_sp = GetStackRegister(cpu);
+  if (sa->sa_flags & SA_ONSTACK) {
+    thread->SwitchToSigAltStack();
+  }
+
+  // From the interrupted SP down: siginfo, ucontext, and the frame that ScopedVirtualGuestCallFrame
+  // makes, with x29 and x30. It takes no more stack than the kernel, which has the same three: a
+  // stack of MINSIGSTKSZ is enough.
+  const GuestAddr info_addr = AlignDown(GetStackRegister(cpu) - sizeof(*info), 16);
+  const GuestAddr ucontext_addr = AlignDown(info_addr - ctx.size(), 16);
+  const uint64_t frame_record[] = {cpu.x[29], cpu.x[30]};
+  const GuestAddr frame_addr = ucontext_addr - sizeof(frame_record);
+  memcpy(ToHostAddr<void>(info_addr), info, sizeof(*info));
+  memcpy(ToHostAddr<void>(ucontext_addr), ctx.ptr(), ctx.size());
+  memcpy(ToHostAddr<void>(frame_addr), frame_record, sizeof(frame_record));
+
+  TRACE(
+      "berberis: entering handler=%p of signal %d guest_pc=0x%lx "
+      "fault_addr=%p si_code=%d pre_sp=0x%lx post_sp=0x%lx sa_flags=0x%lx",
+      ToHostAddr<void>(sa->guest_sa_sigaction),
+      info->si_signo,
+      (unsigned long)GetInsnAddr(cpu),
+      info->si_addr,
+      info->si_code,
+      (unsigned long)interrupted_sp,
+      (unsigned long)frame_addr,
+      (unsigned long)sa->sa_flags);
+
+  // void (*sa_sigaction)(int, siginfo_t*, void*), or a sa_handler that ignores the rest.
+  cpu.x[0] = info->si_signo;
+  cpu.x[1] = info_addr;
+  cpu.x[2] = ucontext_addr;
+  cpu.x[29] = frame_addr;
+  cpu.x[30] = ScopedVirtualGuestCallFrame::GetSignalReturnAddress();
+  SetStackRegister(cpu, frame_addr);
+  SetInsnAddr(cpu, sa->guest_sa_sigaction);
+  return true;
+}
+
+void LeaveGuestSignalHandler(ThreadState* state) {
+  CPUState& cpu = GetCPUState(*state);
+  // Go by SP alone, like the kernel. The handler that returns need not be the last one entered: the
+  // guest may have left that one by a jump, or it is still waiting on another stack.
+  constexpr size_t kFrameRecordSize = 2 * sizeof(uint64_t);
+  GuestContext ctx;
+  ctx.Load(ToHostAddr<void>(GetStackRegister(cpu) + kFrameRecordSize), &cpu);
+  ctx.Restore(&cpu);
+  HostSigset mask;
+  ctx.GetSignalMask(&mask);
+  RTSigprocmaskSyscallOrDie(SIG_SETMASK, &mask, nullptr);
+}
+#endif  // NATIVE_BRIDGE_GUEST_ARCH_ARM64
+// endregion
 
 void ProcessGuestSignal(GuestThread* thread,
                         const Guest_sigaction* sa,
@@ -97,26 +209,7 @@ void ProcessGuestSignal(GuestThread* thread,
   CHECK_NE(sa->guest_sa_sigaction, Guest_SIG_ERR);
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  // An ARM64 signal handler entry PC must be 4-byte aligned; a misaligned
-  // handler cannot execute — real hardware raises a PC-alignment fault and, for
-  // a synchronous fatal signal masked in its own handler, terminates the
-  // process. Some hardened/anti-tamper libraries deliberately register random,
-  // misaligned handlers as tamper traps that are never meant to fire; delivering
-  // to one here makes the interpreter fetch 4-byte-misaligned garbage, raise
-  // SIGILL, deliver that to another misaligned handler, and livelock forever
-  // (the app "hangs at a black screen", pinning a CPU). Match hardware: take the
-  // signal's default action (terminate) instead of jumping into garbage.
-  if ((static_cast<uint64_t>(sa->guest_sa_sigaction) & 3) != 0) {
-    TRACE("berberis: guest signal %d handler=%p is misaligned (invalid ARM64 PC); "
-          "taking default action (terminate) instead of livelocking",
-          info->si_signo,
-          ToHostAddr<void>(sa->guest_sa_sigaction));
-    // Reset to the host default disposition and re-raise so the host kernel
-    // performs the default action for this signal (terminate + tombstone).
-    struct sigaction dfl {};
-    dfl.sa_handler = SIG_DFL;
-    sigaction(info->si_signo, &dfl, nullptr);
-    syscall(__NR_tgkill, GetpidSyscall(), GettidSyscall(), info->si_signo);
+  if (TerminateIfMisaligned(sa, info)) {
     // The re-raised signal fires once the ScopedSignalBlocker at the top of this
     // function unblocks it on return; nothing below should run.
     return;
@@ -152,6 +245,11 @@ void ProcessGuestSignal(GuestThread* thread,
   memcpy(ctx.ptr(), ToHostAddr<void>(ucontext_addr), ctx.size());
   // endregion
   // Restore state from ucontext, it may be updated by the handler.
+  // region digitalis
+  // Except for uc_sigmask: signal_blocker, and the return from the host handler, go back to the old
+  // mask whatever the handler has written there. Only LeaveGuestSignalHandler takes it from the
+  // ucontext, as Linux does. So a change of it has no effect if the signal arrived in a syscall.
+  // endregion
   ctx.Restore(&state->cpu);
 }
 

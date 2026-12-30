@@ -41,6 +41,7 @@ alignas(4) uint32_t g_native_bridge_call_guest[] = {
     // <native_bridge_call_guest>:
     0xd503'201f,  // nop
     0xd503'201f,  // nop  <--
+    0xd503'201f,  // nop  <-- for signal handlers, see GetSignalReturnAddress
     0xd503'201f,  // nop
 };
 
