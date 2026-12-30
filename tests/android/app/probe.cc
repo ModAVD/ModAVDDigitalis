@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <jni.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -201,6 +205,51 @@ extern "C" JNIEXPORT void JNICALL Java_org_modavd_digitalis_testapp_Probe_native
   bool ok = pending == JNI_TRUE && incoming && illegal && env->IsInstanceOf(incoming, illegal);
   jclass runtime = env->FindClass("java/lang/RuntimeException");
   if (runtime) env->ThrowNew(runtime, ok ? "probe-from-native" : "bad-incoming-exception");
+}
+
+namespace {
+sigjmp_buf fault_jump;
+volatile sig_atomic_t fault_count;
+void OnFault(int) {
+  fault_count = fault_count + 1;
+  siglongjmp(fault_jump, 1);
+}
+void OnFaultWithInfo(int signal, siginfo_t*, void*) { OnFault(signal); }
+__attribute__((noinline)) void ReadAndRecover(const volatile int* address) {
+  if (sigsetjmp(fault_jump, 1) == 0) (void)*address;
+}
+}  // namespace
+
+// In an app SIGSEGV belongs to ART's libsigchain, which passes it on and ignores SA_RESETHAND. So a
+// one-shot handler gets every fault of the app's own code, unlike in an ordinary program. For both
+// kinds of handler: how often it ran for two faults, and whether it is still installed.
+extern "C" JNIEXPORT jstring JNICALL Java_org_modavd_digitalis_testapp_Probe_nativeOneShotFault(
+    JNIEnv* env, jclass) {
+  const size_t size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  void* hidden = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (hidden == MAP_FAILED) return nullptr;
+  std::string result;
+  for (int with_info = 1; with_info >= 0; --with_info) {
+    struct sigaction action = {}, old = {}, now = {};
+    action.sa_flags = static_cast<int>(SA_RESETHAND);
+    if (with_info) {
+      action.sa_flags |= SA_SIGINFO;
+      action.sa_sigaction = OnFaultWithInfo;
+    } else {
+      action.sa_handler = OnFault;
+    }
+    fault_count = 0;
+    if (sigaction(SIGSEGV, &action, &old) != 0) return nullptr;
+    ReadAndRecover(static_cast<const int*>(hidden));
+    ReadAndRecover(static_cast<const int*>(hidden));
+    const bool queried = sigaction(SIGSEGV, nullptr, &now) == 0;
+    sigaction(SIGSEGV, &old, nullptr);
+    const bool installed = queried && (with_info ? now.sa_sigaction == OnFaultWithInfo
+                                                 : now.sa_handler == OnFault);
+    result += std::to_string(fault_count) + "," + std::to_string(installed) + ";";
+  }
+  munmap(hidden, size);
+  return env->NewStringUTF(result.c_str());
 }
 
 extern "C" JNIEXPORT jint JNICALL Java_org_modavd_digitalis_testapp_Probe_nativeApp(

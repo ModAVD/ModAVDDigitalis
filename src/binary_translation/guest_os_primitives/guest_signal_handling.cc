@@ -24,6 +24,10 @@
 #include <mutex>
 // region digitalis
 #include <android/log.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <cstdint>
 #if defined(__x86_64__)
 #include <xmmintrin.h>
 #endif
@@ -102,14 +106,43 @@ std::mutex* GetSignalActionsGuardMutex() {
 
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+void HandleHostSignal(int sig, siginfo_t* info, void* context);
+
+// The kernel resets a one-shot action on signal entry, together with choosing it. Only the handler
+// changes, the flags and the mask stay. Call with the lock of the actions.
+bool ResetHandler(GuestSignalAction& entry, int signal) {
+  // In an app some signals, SIGSEGV for one, belong to ART's libsigchain, which passes them on to
+  // the app's action and ignores SA_RESETHAND. So on a device such a handler stays, and here it
+  // has to stay as well: libsigchain would call the null handler. Its sigaction() shows the app's
+  // action, only the kernel knows who gets the signal.
+  uintptr_t kernel_action[4]{};  // The handler comes first, the mask has 8 bytes.
+  if (syscall(SYS_rt_sigaction, signal, nullptr, kernel_action, _NSIG / 8) == 0 &&
+      kernel_action[0] != reinterpret_cast<uintptr_t>(&HandleHostSignal)) {
+    return true;
+  }
+  Guest_sigaction reset = *entry.TryGetGuestAction();
+  reset.guest_sa_sigaction = Guest_SIG_DFL;
+  int error;
+  return entry.Change(signal, &reset, HandleHostSignal, nullptr, &error);
+}
+
 // For ARM64, return a nullable pointer so unclaimed signals get the kernel
 // default action (terminate) instead of CHECK-failing.
-const Guest_sigaction* FindSignalHandler(const GuestSignalActionsTable& signal_actions,
-                                         int signal) {
+// A one-shot action is reset here (see ResetHandler), and *one_shot has the copy to run.
+const Guest_sigaction* TakeSignalHandler(GuestSignalActionsTable& signal_actions,
+                                         int signal,
+                                         Guest_sigaction* one_shot) {
   CHECK_GT(signal, 0);
   CHECK_LE(signal, Guest__KERNEL__NSIG);
   std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
-  return signal_actions.at(signal - 1).TryGetGuestAction();
+  GuestSignalAction& entry = signal_actions.at(signal - 1);
+  const Guest_sigaction* sa = entry.TryGetGuestAction();
+  if (sa && (sa->sa_flags & SA_RESETHAND)) {
+    *one_shot = *sa;
+    ResetHandler(entry, signal);
+    return one_shot;
+  }
+  return sa;
 }
 #else
 // endregion
@@ -438,7 +471,8 @@ const GuestAddr kFatalGuestHandlerStub = ToGuestAddr(&kFatalGuestHandlerStub);
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 // Only deliver a decoded instruction trap to a guest handler. Keep default
 // dispositions and the crash reporter on the existing host signal path.
-void DeliverInstructionTrap(GuestThread* thread, int signo) {
+// Returns the same as GuestThread::ProcessPendingSignalsImpl.
+bool DeliverInstructionTrap(GuestThread* thread, int signo, bool from_dispatcher) {
   const GuestAddr pc = GetInsnAddr(GetCPUState(*thread->state()));
   Guest_sigaction action{};
   {
@@ -449,13 +483,8 @@ void DeliverInstructionTrap(GuestThread* thread, int signo) {
     if (sa && sa->guest_sa_sigaction != kFatalGuestHandlerStub &&
         !sigismember(blocked.old_mask(), signo)) {
       action = *sa;
-      // The kernel normally resets a one-shot handler on signal entry.
-      if (action.sa_flags & SA_RESETHAND) {
-        Guest_sigaction reset{};
-        int error;
-        if (!entry.Change(signo, &reset, HandleHostSignal, nullptr, &error)) {
-          action = {};
-        }
+      if ((action.sa_flags & SA_RESETHAND) && !ResetHandler(entry, signo)) {
+        action = {};
       }
     }
   }
@@ -465,13 +494,17 @@ void DeliverInstructionTrap(GuestThread* thread, int signo) {
     } else {
       UndefinedInsn(pc);
     }
-    return;
+    return false;
   }
   Guest_siginfo_t info{};
   info.si_signo = signo;
   info.si_code = signo == SIGTRAP ? int{TRAP_BRKPT} : int{ILL_ILLOPC};
   info.si_addr = ToHostAddr<void>(pc);
+  if (from_dispatcher) {
+    return EnterGuestSignalHandler(thread, &action, &info);
+  }
   ProcessGuestSignal(thread, &action, &info);
+  return false;
 }
 #endif
 
@@ -614,9 +647,24 @@ void GuestThread::ProcessPendingSignals() {
     if (status == kPendingSignalsEnabled) {
       return;
     }
-    ProcessPendingSignalsImpl();
+    // region digitalis
+    // ProcessPendingSignalsImpl();
+    if (ProcessPendingSignalsImpl(/* from_dispatcher= */ true)) {
+      return;
+    }
+    // endregion
   }
 }
+
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+void GuestThread::ReturnFromSignalHandler() {
+  LeaveGuestSignalHandler(state_);
+  // Signals that were pending together with the one of this handler are still in the queue.
+  GetPendingSignalsStatusAtomic(*state_).store(kPendingSignalsPresent, std::memory_order_relaxed);
+}
+#endif
+// endregion
 
 bool GuestThread::ProcessAndDisablePendingSignals() {
   for (;;) {
@@ -630,7 +678,10 @@ bool GuestThread::ProcessAndDisablePendingSignals() {
     if (old_status == kPendingSignalsDisabled) {
       return false;
     }
-    ProcessPendingSignalsImpl();
+    // region digitalis
+    // ProcessPendingSignalsImpl();
+    ProcessPendingSignalsImpl(/* from_dispatcher= */ false);
+    // endregion
   }
 }
 
@@ -644,7 +695,10 @@ bool GuestThread::TestAndEnablePendingSignals() {
 
 // Return if another iteration is needed.
 // ATTENTION: Can be interrupted by SetSignal!
-void GuestThread::ProcessPendingSignalsImpl() {
+// region digitalis
+// void GuestThread::ProcessPendingSignalsImpl() {
+bool GuestThread::ProcessPendingSignalsImpl([[maybe_unused]] bool from_dispatcher) {
+  // endregion
   // Clear pending signals status and queue.
   // ATTENTION: It is important to change status before the queue!
   // Otherwise if interrupted by SetSignal, we might end up with
@@ -655,15 +709,19 @@ void GuestThread::ProcessPendingSignalsImpl() {
   // Consume before entering the handler, which may itself trap or longjmp.
   if (int signo = state_->instruction_signal) {
     state_->instruction_signal = 0;
-    DeliverInstructionTrap(this, signo);
+    if (DeliverInstructionTrap(this, signo, from_dispatcher)) {
+      return true;
+    }
   }
 #endif
 
   siginfo_t* signal_info;
   while ((signal_info = pending_signals_.DequeueSignalUnsafe())) {
-    const Guest_sigaction* sa = FindSignalHandler(*signal_actions_.get(), signal_info->si_signo);
     // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    Guest_sigaction one_shot;
+    const Guest_sigaction* sa =
+        TakeSignalHandler(*signal_actions_, signal_info->si_signo, &one_shot);
     // Android 16 converted the host siginfo as the signal was enqueued, so both
     // paths below saw guest values. Upstream converts at dequeue instead, in the
     // branch this one replaces, so convert here -- once, ahead of both paths,
@@ -710,6 +768,12 @@ void GuestThread::ProcessPendingSignalsImpl() {
       CHECK(host_ucontext->has_value());
       HandleFatalSignal(signal_info->si_signo, signal_info, &host_ucontext->value());
       pending_signals_.FreeSignal(signal_info);
+    } else if (sa && from_dispatcher) {
+      const bool entered = EnterGuestSignalHandler(this, sa, signal_info);
+      pending_signals_.FreeSignal(signal_info);
+      if (entered) {
+        return true;
+      }
     } else if (sa) {
       const auto& interrupted = *pending_signals_.GetUcontext(signal_info);
       ProcessGuestSignal(this, sa, signal_info, interrupted ? &interrupted->uc_sigmask : nullptr);
@@ -742,6 +806,7 @@ void GuestThread::ProcessPendingSignalsImpl() {
     }
 #else
     // endregion
+    const Guest_sigaction* sa = FindSignalHandler(*signal_actions_.get(), signal_info->si_signo);
     if (sa->guest_sa_sigaction == kFatalGuestHandlerStub) {
       auto* host_ucontext = pending_signals_.GetUcontext(signal_info);
       CHECK(host_ucontext->has_value());
@@ -755,6 +820,9 @@ void GuestThread::ProcessPendingSignalsImpl() {
 #endif
     // endregion
   }
+  // region digitalis
+  return false;
+  // endregion
 }
 
 bool SetGuestSignalHandler(int signal,

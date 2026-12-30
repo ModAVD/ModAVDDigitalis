@@ -34,17 +34,21 @@ Use a new AVD per run. The script refuses to reuse its guest directory. PR CI us
 The denominator is generated from the exact patched build tree, not just the upstream ABI list:
 
 - `resolve:` lists advertised ARM64 ABI symbols. `forward:` lists callable static dispatch, including Digitalis extra registrations that replace a missing/bad primary in ProxyLibraryBuilder. A chained override stays under its existing function's key. Each shipped proxy must have callable entries.
-- `var:` comes from `KnownVariable` (including environ, SL/XA IID and media-key slots); its future test must verify the pointer value, not call a function. `proc:` includes both upstream EGL/Vulkan dynamic dispatch and Digitalis kAngleProcs.
+- `var:` comes from `KnownVariable` (including environ, SL/XA IID and media-key slots); the resolver reads what the variable points at and compares it. `proc:` includes both upstream EGL/Vulkan dynamic dispatch and Digitalis kAngleProcs.
 - `itf:` lists each interface method registered by OpenSL ES and OpenMAX AL, including custom callback wrappers. `jnienv:` lists all functions in the JNIEnv API JSON; neither interface dispatch is inferred from exported symbols. Device scenarios have an additional explicit list.
-- The libc/libm guest stubs deliberately register only a subset of libc/libm's exported functions. Merely adding a host-side extra table cannot intercept an ordinary guest implementation: its ARM64 stub needs an `INIT_INTERCEPTABLE_STUB_FUNCTION` call. CI writes **every unregistered supplement and the reason** to `android-unregistered-extras.tsv`; the current pin has 32 libc and 15 libm extras without that registration. The 12 chained libc pthread overrides do have registered, working primary entries. They remain pending forwards. An unregistered extra for another library, or an unreachable chained override, is an inventory error rather than a silent omission.
+- The libc/libm guest stubs deliberately register only a subset of libc/libm's exported functions. Merely adding a host-side extra table cannot intercept an ordinary guest implementation: its ARM64 stub needs an `INIT_INTERCEPTABLE_STUB_FUNCTION` call. CI writes **every unregistered supplement and the reason** to `android-unregistered-extras.tsv`; the current pin has 32 libc and 15 libm extras without that registration. The 12 chained libc pthread overrides do have registered, working primary entries. They are measured through guest programs (`derived.tsv`). An unregistered extra for another library, or an unreachable chained override, is an inventory error rather than a silent omission.
 
-Each new coverage key must either be in the independent value receipt and `checked.txt`, or be explicitly pending. Both sets must match the generated denominator exactly, without overlap. Against the base commit, checked keys must still be checked unless genuinely returned to pending with evidence (below) or retired from the source. Device scenario names may not disappear unless their actual retirement is recorded. A newly discovered item may enter the pending list only if it was absent from the previous combined checked/pending denominator and is present in the new source-derived inventory. A removed pending item is not proof of success.
+Each coverage key is in exactly one of three lists: checked (an independent value receipt in this run and a line in `checked.txt`), pending (`not-yet-tested.txt`) or not tested (`not-tested.tsv`). Together they must match the generated denominator exactly, without overlap. Against the base commit, checked keys must still be checked unless genuinely returned to pending with evidence (below) or retired from the source. Device scenario names may not disappear unless their actual retirement is recorded. A newly discovered item may enter the pending list only if it was absent from the previous combined checked/pending denominator and is present in the new source-derived inventory. A removed pending item is not proof of success.
+
+`not-tested.tsv` holds what this suite will not measure: platform-internal libraries and C++ names an app cannot reach, Vulkan commands of other platforms, OpenSL ES interfaces that Android never hands out, and obsolete upstream cases. Each row is an exact name or a prefix ending in `*`, the number of names it covers, a check value and the reason. The check value of a prefix is a hash of the names it covers, so a name that a source update adds, drops or replaces is reported instead of slipping in unseen. A key that was ever checked can never move here, also not after a return to pending (`returned.tsv`). These keys are counted apart and are not tested.
 
 If a previously verified key is actually unstable or the old fixture was discovered to have passed without measuring, append a row to `returned.tsv` (key, TAB, nonempty reason, TAB, GitHub Actions run or job URL for the failing or invalid evidence), move the key from checked to pending, and adjust the specific measurement plan to leave that case pending. Keep it in the source-derived denominator. A journal entry alone cannot waive a still-declared test, a current bad or missing receipt, a platform-health failure, or removal of a device scenario. Entries must exactly match a real checked-to-pending transition against the base; past entries cannot be changed/deleted. A later recheck must meet the original acceptance and a later regression requires new evidence. The reviewer can inspect the referenced CI; the policy checks URL shape and transition, not remote availability. CI separately reports newly returned items, total historical events, and formerly returned keys still pending. Weekly/manual runs without a base do not invent transitions.
 
 Summary counts split resolution-only, fake-host ABI, upstream suite/cases, app scenarios, boot/explicit program, and any other actual named checks. These are disjoint measured-key counts (an aggregate upstream key may encompass several separate case receipts); resolution proves symbol identity only, not a call. A returned key is pending, not a pass.
 
-覆盖分母取实际编译的已打补丁源码：补充表注册、ANGLE 动态入口、OpenSL ES/OpenMAX AL 接口方法及 JNIEnv 全表分别计入；数据变量另列 `var:`，将来要核指针值。libc/libm 中未由 guest stub 的 INIT 登记的补充项逐名输出在 `android-unregistered-extras.tsv`，不会被误当作已核对。待测名单允许新增源码证明的漏项，但 `checked.txt` 中上一版已核对的项目必须继续通过，除非按下文追加真实退回记录或源头确实退休；`device-scenarios.txt` 不许无记录删行。CI 对名单外缺项、名存实测、删除场景、无记录的已核项回退均判失败。合法新增或退回不是通过。
+覆盖分母取实际编译的已打补丁源码：补充表注册、ANGLE 动态入口、OpenSL ES/OpenMAX AL 接口方法及 JNIEnv 全表分别计入；数据变量另列 `var:`，核它指向的内容。libc/libm 中未由 guest stub 的 INIT 登记的补充项逐名输出在 `android-unregistered-extras.tsv`，不会被误当作已核对。待测名单允许新增源码证明的漏项，但 `checked.txt` 中上一版已核对的项目必须继续通过，除非按下文追加真实退回记录或源头确实退休；`device-scenarios.txt` 不许无记录删行。CI 对名单外缺项、名存实测、删除场景、无记录的已核项回退均判失败。合法新增或退回不是通过。
+
+`not-tested.tsv` 是「不测」名单：应用够不着的系统内部库和内部符号、别的平台的 Vulkan 函数、安卓拿不到的 OpenSL ES 接口、过时的上游用例。每行写条目（或以 `*` 结尾的前缀）、覆盖条数、校验值和原因。前缀的校验值是所覆盖名字的哈希，名字有增、有减、有替换都会报红。已测、待测、不测三份加起来必须正好等于全部、互不重叠；测过的不许移进来，先退回待测（`returned.tsv`）再移也不行；不测的不算通过。
 
 In batch 2 the MAXAL inventory also includes Digitalis's extra GetInterface wrapping (XADynamicInterfaceManagement, XASeek and XAPrefetchStatus); all named SLES callback overrides must match a registered interface method. `javavm:` is generated from WrapJavaVM's five registrations. JVMTI is not part of this Android app/NDK/JNI boundary; the optional agent/debugger interface is outside this denominator, not implicitly passed.
 
@@ -54,7 +58,7 @@ An item genuinely removed from pinned sources (or an intentionally retired devic
 
 ## Android app shard (batch 2)
 
-The fixed and scheduled-latest images now use two independent KVM jobs, each downloading the same component artifact: `boot` retains the freestanding explicit-runner test; `app` uses only a newly created SDK debug AVD's documented writable-system / adb root / adb remount path. It checks the stock identity first, copies exactly the verified component paths (plus the narrow stock binfmt-runner compatibility path used by the Manager), installs the corresponding Android file contexts, changes the unique native bridge build property and reboots. It does not change SELinux policy, invoke a separate verity command, or touch a physical device. The ordinary SDK remount on this disposable userdebug image itself reports verity disabled and overlayfs enabled; that real receipt is retained. A normal remount failure is reported rather than worked around. Both shards use the supported SDK software renderer, 4 GiB RAM and the experimentally verified `-feature GLDirectMem,HasSharedSlotsHostMemoryAllocator -verbose` configuration. The native API 37 mapper *requires* the DMA extension: its fatal-if assertion condition is true when the DMA flag is missing. In the stock-AVD fork-only diagnostic matrix (SDK emulator 37.3.10, API 37.0 Google APIs x86_64 revision 8), both renderer controls disabled both gfxstream features automatically, did not report the extension and reproduced the native SurfaceFlinger assertion. With both features explicitly enabled, each rendering mode kept all three platform PIDs stable, had empty crash buffers and reported the DMA, direct-memory and shared-slot extension tokens in the guest GLES list. This was an SDK environment result independent of Digitalis; the temporary diagnostic workflow is not part of this PR. CI requires the raw final `gfxstreamFeature` values (both 1) and the enabled override lines from the actual verbose emulator log, and verifies all three extension tokens in raw `dumpsys SurfaceFlinger` output. For each boot, including the stock boot before installing the bridge and any planned reboot, the receipt records the SurfaceFlinger, system_server and zygote64 PIDs and boot ID at start and end, plus both crash buffers and guest extension dumps. The full process snapshot (PID, PPID, NAME, ARGS), clock/boot ID and raw Zygote log accompany each endpoint. Identify only the unique init-owned primary zygote, require system_server to be its child and SurfaceFlinger to be uniquely init-owned. A second zygote-named process counts as a normal fork only if its PPID is the same primary and that primary logged its exact child PID; unknown candidates, a second primary or a changed main PID fail. This is needed because a just-forked app is still named `zygote64` until it specializes. Before an intentional reboot, the earlier boot's health evidence must pass and is retained; the next boot must have a different boot ID. A crash before the bridge-install reboot cannot disappear into the next boot's results. Missing evidence, changed PID or any platform crash is an environment failure, not a passed ARM value. A target/fixture error with a stable platform is reported separately. The app shard waits for stable platform services and records failures immediately, without retrying a failed case. Verify the default bridge from the actual zygote's namespace hashes, live maps, property and binfmt interpreter hash before doing any APK testing: a stock-translator result is never credited to Digitalis.
+The fixed and scheduled-latest images now use two independent KVM jobs, each downloading the same component artifact: `boot` retains the freestanding explicit-runner test; `app` uses only a newly created SDK debug AVD's documented writable-system / adb root / adb remount path. It checks the stock identity first, copies exactly the verified component paths (plus the narrow stock binfmt-runner compatibility path used by the Manager), installs the corresponding Android file contexts, changes the unique native bridge build property and reboots. It does not change SELinux policy, invoke a separate verity command, or touch a physical device. The ordinary SDK remount on this disposable userdebug image itself reports verity disabled and overlayfs enabled; that real receipt is retained. A normal remount failure is reported rather than worked around. Both shards use the supported SDK software renderer, 4 GiB RAM and the experimentally verified `-feature GLDirectMem,HasSharedSlotsHostMemoryAllocator -verbose` configuration. The native API 37 mapper *requires* the DMA extension: its fatal-if assertion condition is true when the DMA flag is missing. In the stock-AVD fork-only diagnostic matrix (SDK emulator 37.3.10, API 37.0 Google APIs x86_64 revision 8), both renderer controls disabled both gfxstream features automatically, did not report the extension and reproduced the native SurfaceFlinger assertion. With both features explicitly enabled, each rendering mode kept all three platform PIDs stable, had empty crash buffers and reported the DMA, direct-memory and shared-slot extension tokens in the guest GLES list. This was an SDK environment result independent of Digitalis; the temporary diagnostic workflow is not part of this PR. CI requires the raw final `gfxstreamFeature` values (both 1) and the enabled override lines from the actual verbose emulator log, and verifies all three extension tokens in raw `dumpsys SurfaceFlinger` output. For each boot, including the stock boot before installing the bridge and any planned reboot, the receipt records the SurfaceFlinger, system_server and zygote64 PIDs and boot ID at start and end, plus both crash buffers and guest extension dumps. The full process snapshot (PID, PPID, NAME, ARGS), clock/boot ID and raw Zygote log accompany each endpoint. Identify only the unique init-owned primary zygote, require system_server to be its child and SurfaceFlinger to be uniquely init-owned. A second zygote-named process counts as a normal fork only if its PPID is the same primary and that primary logged its exact child PID; unknown candidates, a second primary or a changed main PID fail. This is needed because a just-forked app is still named `zygote64` until it specializes. Its fork can reach the log a moment after it is in the process table: if that record is all that is missing, only the Zygote log is read again, at most three times at one-second intervals, and the last one is kept as the evidence. The process table is not taken again, and a record that never comes still fails. Before an intentional reboot, the earlier boot's health evidence must pass and is retained; the next boot must have a different boot ID. `adb reboot` itself may lose the connection before the answer arrives, which alone is not a failure: only the new boot ID proves the restart, and without it the shard fails after 360 seconds. Any other `adb reboot` error fails at once. A crash before the bridge-install reboot cannot disappear into the next boot's results. Missing evidence, changed PID or any platform crash is an environment failure, not a passed ARM value. A target/fixture error with a stable platform is reported separately. The app shard waits for stable platform services and records failures immediately, without retrying a failed case. Verify the default bridge from the actual zygote's namespace hashes, live maps, property and binfmt interpreter hash before doing any APK testing: a stock-translator result is never credited to Digitalis.
 
 `app/build.sh` builds our Apache-2.0 fixture APK from source with the pinned SDK tools and an ARM64-only JNI library (ELF machine and actual APK ABI checked in CI). Signing is a disposable CI identity. Activity launch produces a numeric marker and is checked alongside ABI and live maps. Each JNI scenario is launched separately via instrumentation, so an application crash or wrong result does not skip the following cases. Type tests marshal Java → native → Java → native → Java, verify distinct callback inputs and typed returns, and test object/UTF, void, overflow into stack arguments, dynamic registration, a native-created attached thread and the translation of pending exceptions. The pinned upstream suites and per-function ABI mocks are covered separately below.
 
@@ -67,17 +71,25 @@ Each shard writes an independent receipt with `entry`, `expected`, `actual` and 
 
 The component job exports the **same patched upstream test source tree**, the pinned AOSP googletest sources and the source manifest, separately from the shipping ZIP. The hosted NDK job builds the original jni_tests, tests_apk and dynamic ARM64 ndk_program_tests sources. The small JNI instrumentation adapter records every actual assertion from the unchanged upstream Java source and compares it against independent host expectations. The APK adapter calls the original native GTest runner one case at a time (exact source list checked by upstream VerifyTestList), retaining actual XML and app maps. The program shard runs the actual ARM64 dynamic binary as the ordinary SDK shell, verifies the compiled case list and the binary hash, and runs each case once in an isolated timed process. Disabled or skipped cases remain visible; a zero exit without the expected executed testcase does not pass. The test-only APK uses a normal supported target SDK; no low-target or platform access bypass is performed. Failures (including obsolete upstream assumptions) are recorded rather than erasing any case. Each of the three suites runs in a separate disposable SDK AVD, with the same strict default bridge proof and pre-reboot health gates.
 
-The first complete run of these upstream fixtures ([Checks 52256504143](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52256504143), head 8c22df1) measured 9/9 JNI methods, 9/11 APK cases and 98/99 dynamic NDK cases. The APK and program GTest inventories are tracked by original per-case IDs (from the actual pinned sources, not a manually shortened list). Of the 107 GTest cases that passed, 106 are independent required measurements; `Arm64CpuFeatures.getauxval_AT_HWCAP2` returns at once under any bridge but libndk_translation, so its pass checks nothing and it stays pending. The two incomplete aggregate scenarios stay pending, as do the three other unresolved cases listed with their exact evidence and reason in `upstream/deferred.tsv`: the API 37 greylisted-library lookup, system-library symbol assertion and the upstream-disabled signal/semaphore case (adb exit 158, no completed GTest XML). Those three are explicitly not run in the current gated batch, not silently skipped or treated as known-correct. Their original failing CI run and raw receipts remain linked; no expectation or platform policy was changed. A new source case must enter the real pending or checked inventory, and each required case must still have a successful raw measured receipt. Remove a deferral only once the case can be measured under its original expectation.
+The first complete run of these upstream fixtures ([Checks 52256504143](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52256504143), head 8c22df1) measured 9/9 JNI methods, 9/11 APK cases and 98/99 dynamic NDK cases. The APK and program GTest inventories are tracked by original per-case IDs (from the actual pinned sources, not a manually shortened list). Of the 107 GTest cases that passed, 106 are independent required measurements; `Arm64CpuFeatures.getauxval_AT_HWCAP2` returns at once under any bridge but libndk_translation, so its pass checks nothing. It and the three other cases that are not run are in `not-tested.tsv`, with their exact evidence and reason in `upstream/deferred.tsv`: the API 37 greylisted-library lookup, system-library symbol assertion and the upstream-disabled signal/semaphore case (adb exit 158, no completed GTest XML). They are not run, not silently skipped or treated as known-correct. The two whole-suite items `app:ndk-tests-apk` and `program:ndk-program-tests-dynamic` hold when every case of their suite that is run holds; `derived.py` computes them from the same receipts. Their original failing CI run and raw receipts remain linked; no expectation or platform policy was changed. A new source case must enter the real pending or checked inventory, and each required case must still have a successful raw measured receipt. Remove a deferral only once the case can be measured under its original expectation.
 
-The separate ARM64 dynamic resolver checks **all 2,104 advertised libc/libm/libandroid symbol names** without calling them. Each actual address must be nonzero and `dladdr` must identify the corresponding library; the request list is checked against the exact patched build inventory and its guest hash. This only credits resolution, not invocation.
+`derived.tsv` lists forwards that another case of the same run really calls and checks: 13 libc functions through the dynamic NDK program (`pthread_create`, `setjmp`, `fork`, `malloc`), 24 through the D12 program (`sigsetjmp`, `realloc`, `pthread_setname_np`) and two stubs through host unit tests of the component job. Each row names the cases, the function they call and what they establish, including what they do not: `free` and the interceptor stub have no result to compare. The summary takes the result from the receipts of those cases in the run at hand, and the component job checks that their source still calls the function. Both programs run only in the default translation mode on Android.
 
-The mock generator reads the actual patched trampoline registration tables and requires the explicit selected inventory to match exactly. It generates per-function C++ fake host targets in the host test library, with two distinct raw AArch64 argument register sets, recorded host arguments and independent raw return-register expectations. A separate hosted job runs each generated case once, and the final Android summary reconstructs each value from raw test output. This batch selects 477 normal scalar/pointer `GetTrampolineFunc` rows (libc 61, libm 2, libandroid 414). It checks the precise registered marshalling template; these are synthetic host targets, not claims about real library side effects or symbol resolution. The expected values follow the signature in the same registration table, so a signature copied wrongly into that table is not caught here. No selected row uses a double or passes an argument on the stack. Custom/explicit thunks, chained overrides, JNIEnv-specific paths, callbacks, structs and varargs remain in the explicit pending list until dedicated fixtures exercise them. No mock source or test artifact enters the shipped component; pinned hashes must still reproduce.
+The separate ARM64 dynamic resolver checks **5,540 advertised symbol names of 20 libraries** without calling them: 2,104 of libc, libm and libandroid, and 3,436 of 17 more libraries that an application can open. Each actual address must be nonzero and `dladdr` must identify the corresponding library; the request list is checked against the exact patched build inventory and its guest hash. This only credits resolution, not invocation.
+
+The resolver also reads the contents of 257 exported variables. The expected contents are in `upstream/variables.tsv`, taken from the AOSP sources with their commits: 162 strings and 94 interface IDs of 16 bytes. `environ` has no fixed contents, so the probe sets a variable and requires its entry in this very list, at the address that `getenv` returns. The names of the 17 libraries and all the variables were registered from run [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148), where 3,693 of 3,694 matched. Every run looks them up again, and a name that is missing or differs fails. The one that is left is `JNI_OnLoad` of `libwebviewchromium_plat_support`: the ARM64 stub does not export it. A name that is still pending is a **candidate**: it is looked up too, but its result can neither pass nor fail the run until it moves to `checked.txt` and `upstream/resolve-selected.txt`. `resolve-candidates.tsv` in the artifact says for each candidate whether it matched. Every library has a process of its own, because the bridge stops the process when the host has no library of that name.
+
+The mock generator reads the actual patched trampoline registration tables and requires the explicit selected inventory to match exactly. It generates per-function C++ fake host targets in the host test library, with two distinct raw AArch64 argument register sets, recorded host arguments and independent raw return-register expectations. A separate hosted job runs each generated case once, and the final Android summary reconstructs each value from raw test output. This batch selects 477 normal scalar/pointer `GetTrampolineFunc` rows (libc 61, libm 2, libandroid 414). It checks the precise registered marshalling template; these are synthetic host targets, not claims about real library side effects or symbol resolution. The expected values follow the signature in the same registration table, so a signature copied wrongly into that table is not caught here, but by `upstream/signatures.py` below. No selected row uses a double or passes an argument on the stack. Custom/explicit thunks, chained overrides, JNIEnv-specific paths, callbacks, structs and varargs remain in the explicit pending list until dedicated fixtures exercise them. No mock source or test artifact enters the shipped component; pinned hashes must still reproduce.
+
+符号解析共查 20 个应用能打开的库的 5,540 个名字，并读 257 个导出变量的内容；期望值取 AOSP 源码（`upstream/variables.tsv`，带提交号），`environ` 核和 `getenv` 看到的是同一份。后加的 17 个库和全部变量按运行 52621461148 登记，3,694 条里对上 3,693 条，每次运行都重新查，缺一条或不一样就失败。剩下的一条是 `libwebviewchromium_plat_support` 的 `JNI_OnLoad`，ARM64 空壳没有导出它，留在待测，逐条结果在 `resolve-candidates.tsv`。只查到名字不等于核过参数。
 
 第三批首轮实测：上游 JNI 9/9，APK 9/11，动态 NDK 98/99；两套 GTest 通过 107 条，其中 106 条独立验值；`getauxval_AT_HWCAP2` 在 Digitalis 下一开始就返回，什么也没核，和未完成的整套场景、三条未解决用例一起留在待测名单（见 upstream/deferred.tsv，含失败原因及原 CI 链接）。没有改原判据、放宽系统访问权限或新增功能用例。
 
+`upstream/signatures.py` compares the 3,560 ordinary signatures of the forwarding tables of 19 libraries with the real declarations in the NDK headers. The NDK compiler decides, one line per function: pointer, float, and integer width and signedness must agree. Of an enum only the width counts, because the platform data behind the tables calls every enum unsigned, also one with negative values. Functions that the headers do not declare, or declare in a way that cannot be compared (overloaded, variadic, a structure by value), are compared with the platform's `api_arm64.json` instead. The tables were generated from that file, so this part finds an edited row but is not independent. 26 libc functions have no usable signature there; those of them that the headers do not settle either are compared with nothing. A known difference can be listed in `KNOWN`; there is none now. A new difference, or a listed one that changed or went away, fails. The report `signatures.tsv` has both answers for each row, and the job log ends with the three totals. Every compiled file also has eight wrong signatures that must be reported and three right ones that must not. This checks the tables, not a call, and changes no coverage count. `scripts/test_syscall_numbers.py` does the same for the system call numbers, against the tables of Linux v6.12.
+
 Every measured key has an individual deliberate wrong-value check using the exact same comparator as the actual summary, including all new resolve/forward keys. The full CLI also must fail with exit 1 for a representative in each category. Missing raw evidence, a failed shard, or an unexplained unknown key remains red.
 
-中文：上游三套件取同次 CI 打过补丁的原始测试源和相同 AOSP gtest，独立 NDK 构建，不改组件。JNI 原断言逐项记录期望/实际；APK 和动态程序逐 GTest 用例核实际 XML、运行名及结果，缺项、跳过、超时照实判失败。库转发先对 libc/libm/libandroid 全部广告符号逐个实测解析（2,104 项），再用真实注册的通用 trampoline 和记录实参/返回值的假宿主逐函数核两个向量（477 项）。期望值按同一张注册表里的签名算，表里签名抄错发现不了；选中的函数没有 double，也没有栈上参数。这里只测标准标量/指针 marshalling；真实库副作用、回调、可变参数、结构体和自定义/链式覆盖仍未计为已测。所有工作在 CI，一项失败不掩盖其它独立项。
+中文：上游三套件取同次 CI 打过补丁的原始测试源和相同 AOSP gtest，独立 NDK 构建，不改组件。JNI 原断言逐项记录期望/实际；APK 和动态程序逐 GTest 用例核实际 XML、运行名及结果，缺项、跳过、超时照实判失败。库转发先对 libc/libm/libandroid 全部广告符号逐个实测解析（2,104 项），再用真实注册的通用 trampoline 和记录实参/返回值的假宿主逐函数核两个向量（477 项）。期望值按同一张注册表里的签名算，表里签名抄错要靠 `upstream/signatures.py`：用 NDK 头文件里的真实声明编译期核对，头文件没有的才比平台 json（表就是由它生成的，不算独立依据）；选中的函数没有 double，也没有栈上参数。这里只测标准标量/指针 marshalling；真实库副作用、回调、可变参数、结构体和自定义/链式覆盖仍未计为已测。所有工作在 CI，一项失败不掩盖其它独立项。
 
 ## Mock ABI extension and regression recording (batch 4)
 
@@ -506,10 +518,10 @@ This measures previously pending named JNI operations and ordinary
 EGL/GLES/Vulkan dynamic procedures. The original C9 base was
 ModAVD/ModAVDDigitalis#72 (main ccad2d0f), then complete-source main
 8e8d19db (#64, including #75/#77/#78), now main 8db2eb6e (#70).
-The 3,907 candidates that already matched are registered here: 11,291
-checked and 6,410 pending named items (17,701 total). The two corrected
-ANGLE functions stay pending until a run has measured the fix; the
-declaration is not receipt evidence.
+All 3,909 C9 candidates now matched in corrected-head hosted run
+52518990922, head 414d8a18. The two remaining measured ANGLE keys are
+registered by #93 rather than this C10 change. The registration is based
+on actual exact receipts, not on the declaration or code change alone.
 
 The first complete four-group hosted measurement was run 52510545478,
 head b9faf858: all groups compiled; 3,907 of 3,909 candidates matched
@@ -518,7 +530,7 @@ Vulkan 231/231), zero actual null/unsupported lookups and all 16 actual
 negative controls failed as intended. Only the two pixel-local-storage
 ANGLE functions had value differences, both at the trailing usage
 argument. The two ordinary GLbitfield forwarding signatures are now
-corrected. The new head must repeat all 3,909 exact raw comparisons
+corrected. Corrected head 414d8a18 repeated all 3,909 exact raw comparisons
 for the registrations to pass; unsupported/missing or mismatching
 receipts cannot make the retest pass. Detailed measured evidence and
 static catalogue comparison are in mock/PENDING-ABI.md.
@@ -585,11 +597,11 @@ static catalogue comparison are in mock/PENDING-ABI.md.
   internal SHA256SUMS receipt.
 
 The first complete candidate run observed all 3,909 keys / 7,818
-vectors. Exactly 3,907 keys matched and two did not. The corrected
-source does not constitute a result: the strict independent C9 summary
-now requires all 3,909 exact matches, and the subsequent registration
-must use verify_raw against fresh hosted receipts. Refer to
-mock/PENDING-ABI.md and the named catalogues for the still-pending forms.
+vectors; exactly 3,907 matched and two did not. Corrected C9 head
+414d8a18 subsequently measured all 3,909 equal on run 52518990922.
+The last two ANGLE keys are registered by #93, not C10; the strict
+independent C9 summary and verify_raw still require fresh exact hosted
+receipts. Refer to mock/PENDING-ABI.md for still-pending forms.
 
 
 ### C9 pre-measurement review: independent argument slots
@@ -630,3 +642,218 @@ the parser rejects any other change, equal operands or false success.
 The old JNI Count(2 + index + vector) was audited: it is injective within
 one call; no JNI change is needed. The candidate ledger and all actual
 lookup/host identity, result, raw receipt and CI gates remain unchanged.
+
+
+## Android program, app and callback cases (D12)
+
+These cases run in the jobs that were there before. Each one has to give its
+expected value or have a registered known error, so a wrong value fails its job.
+All of the guest cases and all 151 forwarding and JNI entries are in
+`checked.txt`: they had their expected values in run
+[52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148),
+three camera registrations only in [52638379785](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52638379785),
+after the product was corrected.
+The summary computes them again from the raw output of every run, and a missing
+or different one fails it.
+
+A guest case is an item under the name of its case, `d12:app:*`,
+`d12:program:*` or `d12:ndk:*` (`d12_receipts.py`); only the EGL frame has an
+older name, `gfx:gles-readback`. That makes 52 more device scenarios. 24 libc
+functions that had no case of their own stand on the `d12:ndk:D12.*` cases, see
+`derived.tsv` for what each of them establishes. The changed-input controls are
+no items. They must fail in their own way, or the shard fails.
+
+* App shard: an offscreen EGL frame, an asset, a bitmap, a surface, shared
+  memory, and a pipe whose read end belongs to a `ParcelFileDescriptor`. In the
+  pipe case the guest closes Java's descriptor with a system call. That must
+  return 0 and leave the descriptor open, because a host object owns it. The
+  same call on a pipe of the guest must close it (`EBADF`).
+* Program shard: `/proc/cpuinfo`, fdsan, `libc++.so` and `linker64`.
+* `upstream-ndk` shard: the stock `file_test.cc` and `d12_bionic.cc`, one
+  process per case. `File.Getdents`, `File.FdPrintf` and
+  `__get_thread_stack_top` have no public ARM64 symbol and are not run.
+* Forwarding mocks: the remaining callbacks, the camera callback structures,
+  OpenSL ES and OpenMAX AL. The C9 JNI group has the 33 functions that take a
+  `JNIEnv` or an `ARect`.
+
+The two extended camera availability registrations also check two fields that
+the thunk leaves on its stack. The product's own conversion fills a structure
+whose bytes are known beforehand, and the test copies the two fields as memory:
+each must be the wrapper of the guest's callback, or empty when the guest has
+none. It never calls them.
+For `ACameraManager_openSharedCamera` the host must get the wrapper of the
+guest's `onClientSharedAccessPriorityChanged`; see `fields` in
+`d12-results.json`.
+In the first run the two extended registrations left both fields unset, and the
+shared callback did not reach the host. The corrected product passed all three.
+
+`d12-known-wrong.json` holds the known errors of these cases, in the form of the
+C10 file `mock/c10-known-wrong.json`. It starts empty. Add an entry only from a
+CI run: the key, the receipt that the failed job prints, the reason and the link
+to the run. A case that then fails in another way, does not fail any more or
+does not finish is an error. A known error stays in `not-yet-tested.txt`.
+Negative controls cannot have an entry. `d12_known.py` lists the receipts.
+
+中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。客体用例和转发、JNI 的 151 条
+全部登记为已测，每次运行都从原始输出重算，缺一条或不一致就失败。
+客体用例用自己的名字（`d12:app:*`、`d12:program:*`、`d12:ndk:*`）作条目，读回像素沿用
+`gfx:gles-readback`，场景因此多 52 条；另有 24 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`。相机的两条扩展注册
+和 `ACameraManager_openSharedCamera` 首轮量到产品错，修好后在运行 52638379785 量过。
+`d12-known-wrong.json` 登记已知错，格式和 C10 的一样，一开始是空的，只按 CI 实测
+登记：现象变了、没了、修好了或没跑完，都算失败。登记过的仍留在待测名单。
+
+### C10: first ordinary typed graphics measurement
+
+The per-key classification is `mock/c10-inventory.tsv`: all 664 pending
+at the C9 starting head (518 Vulkan dynamic procedures, 127 Vulkan
+forwarding entries, 11 EGL procedures, and four direct entries each
+in GLESv2 and GLESv3). Each row identifies the actual direct registry
+entry, dynamic lookup category and generated/handwritten or Digitalis
+extra wrapper. There are 61 non-Android-platform/ABI rows (58 explicit
+platform extensions and three Vulkan SC procedures). Three additional
+rows have no safe supported invocation: two direct glGetVkProcAddrNV
+entries select DoBadTrampoline, and the public AMD debug-callback
+signature does not match the ordinary callback fixture. The 58 platform
+rows are in `not-tested.tsv`, the other six stay pending. The two C9
+ANGLE keys measured equal in the prior corrected-head CI and were
+registered with C9.
+
+This C10 cohort measures **598 entries** with **2,726 ordinary value
+vectors**, including separate direct and proc routes. All of them are
+registered, see the measurements below:
+
+| Compile / receipt group | Keys | Planned vectors |
+| --- | ---: | ---: |
+| vkflat | 215 | 894 |
+| vxearly | 162 | 824 |
+| vxlate | 161 | 786 |
+| vkspecial | 46 | 194 |
+| glpair2 | 7 | 14 |
+| glpair3 | 7 | 14 |
+| Total | 598 | 2726 |
+
+Twenty distinct original case groups keep their GTest/receipt names.
+Six compilation groups share common test-only sources across those
+groups (matrix max-parallel four); the two GLES local driver fakes
+remain in different binaries. There are 215 flat/by-value structure
+and bounded top-level array candidates, 323 nested-field and allocator
+candidates, 17 separately typed callbacks, and 43 specialized descriptor,
+geometry, ordinary local lifecycle, opaque mock-result, Android
+base-structure or callback candidates. The local opaque result sizes are
+mock contracts, not actual GPU capture-data sizes. There is no actual
+driver, device, graphics service, external native resource or CUDA launch.
+
+The exact public Vulkan registry and normal typed arguments determine
+the value oracle; the Vulkan SC-only commands and types are not in the
+Android fixtures. Android's public native-buffer declarations supply
+the two gralloc types. The fixed two-element fragment combiner array
+is passed and compared as an array, not a scalar. The extra Vulkan
+table is compiled in a separate test-only translation unit. Its actual
+row supplies the normal named extra wrapper; the ordinary primary
+direct fixtures select the actual registry wrapper and call a local fake
+target, not the shipping ProxyLibraryBuilder installation path. The
+existing proxy-library builder tests cover installation separately.
+
+Five more receipts, 16 vectors, belong to entries of this table and are
+kept apart from their normal values, under the name `<entry>#<what>`
+(`mock/c10_vk_unknown.cc` and `mock/c10_vk_ahb.cc`, group vkspecial):
+
+- `#unknown-node`: a pNext chain with a structure type that no registry
+  defines between two known ones. Vulkan lets newer extensions add such
+  nodes, so the host has to see all three in the same order. For the
+  unknown one only the type, the address and the successor are compared.
+  `vkCreateBuffer` has a root the product rebuilds,
+  `vkCmdBindDescriptorBuffersEXT` one that it forwards as it is.
+- `#android-chain`: `VkImportAndroidHardwareBufferInfoANDROID` or
+  `VkExternalFormatANDROID`, alone and next to known nodes, with the
+  default allocator, on the direct `vkAllocateMemory`, `vkCreateImage` and
+  `vkCreateSamplerYcbcrConversion`. These entries then hand the guest's own
+  chain to the host, so the address of every node is compared as well. The
+  buffer is an opaque token, never a real AHardwareBuffer.
+
+An entry with such a receipt counts as tested only if its own values and
+the extra receipt are both equal, also when they are measured in different
+groups. A known error of the extra receipt keeps the entry pending.
+
+First measurement, run
+[52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148),
+head a4d1f16d, before any product fix: 592 of the 603 receipts were equal,
+six had different values and five ended with SIGSEGV. The product was then
+corrected, and all 603 receipts were equal in run
+[52638379785](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52638379785).
+All 598 entries are in `checked.txt`. `coverage.py` computes them again from
+the raw output and process exit of every run, so one that is missing or not
+equal fails the summary. These 11 were wrong at first:
+
+| Entry (`proc:vulkan:`) | First measurement |
+| --- | --- |
+| `vkBuildAccelerationStructuresKHR`, `vkCmdBuildAccelerationStructuresKHR`, `vkCmdBuildAccelerationStructuresIndirectKHR`, `vkGetAccelerationStructureBuildSizesKHR`, `vkGetDeviceFaultInfoEXT` | SIGSEGV |
+| `vkCreatePipelineBinariesKHR`, `vkGetExternalComputeQueueDataNV`, `vkGetPipelineExecutableInternalRepresentationsKHR`, `vkGetQueueCheckpointDataNV`, `vkGetQueueCheckpointData2NV` | different values |
+| `vkCreateBuffer` | its own values equal, `#unknown-node` different |
+
+Nine genuine changed-input controls cover ordinary field and array
+values, a shorter recognized public chain, allocator and debug callback
+argument changes, an ordinary nested semaphore value, swapping two
+ordinary blob callback registrations, a chain without its unknown node
+and another imported buffer. Every candidate requires exact
+raw values and terminal GTest exit status. Missing/unexecuted/null
+lookup is not a value mismatch or a pass. Natural process termination
+retains the independent exit signal and complete prefix vectors; each
+test has its own process, stdout and exit receipt. Per-key isolation
+preserves results even if another candidate cannot complete. Actual
+controls require a changed host receipt rather than a guest-only
+memory difference.
+
+The reviewed ordinary known-wrong policy is
+`mock/c10-known-wrong.json`; it starts with no entries. A later exact
+measurement may be reviewed into the policy using the candidate key,
+reason, actual CI evidence link and complete differing-word/length
+receipt (or a naturally observed fault termination with its signal
+and completed-vector prefix). Differing values are never masked. An
+address is different in every process, so a differing one is written as
+the first word with the same address: `expected[4]`, or `actual[9]` if it
+is not expected at all. A failed check that the receipt does not show
+makes the case an error, whether or not the rest matches.
+An exact known-wrong match is reported separately, remains pending
+and does not count as a successful value. New errors, changed
+phenomena, repaired values, invalid receipts or missing execution
+fail the gate. The summary rechecks raw values, process exits and
+the policy digest independently; negative controls cannot be waived
+by this policy. The job page of the summary lists every case that is not
+equal: its signal and the number of vectors before it, or the words that
+differ. The complete receipts are in the job log and the artifacts.
+
+The independently reduced Android17 Vulkan-Headers registry metadata
+is pinned to ee4343a1f27d9faca189b9ac2c064254e23ba2e2. The typed oracle
+reads named members rather than padding, checks guest outputs and
+owned-storage guards, and uses 0/1/3 elements only where public optional
+count or query semantics allow zero. The flat and nested metadata name
+20 roots with selected non-null recognized public pNext nodes, including
+ordinary features/properties, format/queue/surface queries and graphics
+creation structures. Chains are checked for order, expected typed fields
+and termination; where only one selected extension exists, the ordinary
+cases are null/single. All other roots remain null-only. Malformed
+chains, invalid pointers and actual device resources are not exercised.
+This is not exhaustive coverage of all permitted extension combinations
+or all opaque-output contracts.
+The 149 typed allocator candidates exercise both non-null callbacks
+and the ordinary default allocator. The separate create/destroy
+allocator fixtures include null as well as two real callback uses.
+GL debug registers twice and checks the ordinary null unregister
+arguments and pointer results. Vulkan debug callbacks check actual
+registration, delivery values and normal destroy handle/allocator
+arguments; synthetic host lifetime is not evidence that the product
+cannot invoke a destroyed callback.
+
+A C10 entry is counted as tested only after hosted value evidence
+and review, regardless of planned coverage. All C10 builds and
+measurements run only in hosted CI after the owner-approved full-CI
+gate. Fast checks exercise actual source generation and manifest
+validation in CI; the local machine does not compile, run tests or
+generate/execute fixtures. No component sources or shipping artifacts
+are changed.
+
+中文：C10 共 598 个条目、603 份回执。首轮（运行 52621461148，还没有产品修复）592 份一致，
+6 份值不对，5 份段错误；修好产品后 603 份全部一致（运行 52638379785）。598 个条目都已登记，每次运行都从原始输出和退出码重算，缺一条或不一致就失败。
+带 `#场景` 的条目，自己的值和场景两份都一致才算已测。
+

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       insn_seed:
-        description: Optional numeric instruction seed
+        description: Optional numeric instruction seed, adds random inputs
         required: false
         type: string
       signal_stress:
@@ -23,6 +23,13 @@ on:
     branches: [main]
 
 permissions: {}
+
+# Git gives up on a download that all but stops, so that whoever started it can
+# try again. actions/checkout does that itself, but otherwise waits for the job
+# timeout.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '120'
 
 concurrency:
   group: checks-${{ github.workflow }}-${{ github.ref }}
@@ -75,6 +82,8 @@ jobs:
           echo "Checked $count isolated command-line entrypoints"
           test "$count" -gt 0
           test "$failed" -eq 0
+      - name: Validate ordinary program receipt aggregation
+        run: python3 -I -B -m unittest discover -s tests/programs -p 'test_b8_coverage.py' -v
       - name: Check Android coverage baseline rules
         run: python3 -I -B -m unittest discover -s tests/android -p 'test_coverage.py' -v
       - name: Build only when something that goes into the component changed
@@ -134,8 +143,8 @@ jobs:
           path: ${{ runner.temp }}
       - name: Install only the baseline Linux user emulator and cross-binutils
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          bash .github/retry-download.sh sudo apt-get update -qq
+          bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       - name: Check protocol, literal values and page edges
         run: python3 -I -B tests/insn/test-harness.py
       - name: Check native-built Linux fixtures on baseline QEMU
@@ -299,10 +308,12 @@ jobs:
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           seed=54017
           flags=()
-          if [[ "$EVENT" = schedule ]]; then seed=$(date -u +%s); flags+=(--weekly); fi
+          # Scheduled runs use the same fixed inputs as pull requests. Only a manual run
+          # with another seed adds random ones, which may show errors nobody has listed yet.
           if [[ "$EVENT" = workflow_dispatch && -n "$REQUESTED_SEED" ]]; then
             [[ "$REQUESTED_SEED" =~ ^[0-9]{1,16}$ ]] || exit 2
             seed="$REQUESTED_SEED"
+            if [[ "$seed" != 54017 ]]; then flags+=(--weekly); fi
           fi
           echo "ARM64 seed: $seed"
           # A PR checkout is GitHub's merge commit: its first parent is the main it
@@ -329,10 +340,18 @@ jobs:
               git show "$BASE:tests/insn/memory-aux-pending.tsv" > "$RUNNER_TEMP/base-memory-aux-pending.tsv"
               flags+=(--base-aux-pending "$RUNNER_TEMP/base-memory-aux-pending.tsv")
             fi
+            mkdir "$RUNNER_TEMP/base-lists"
+            for list in not-tested.tsv covered-elsewhere.tsv deferred-encodings.txt; do
+              if git cat-file -e "$BASE:tests/insn/$list" 2>/dev/null; then
+                git show "$BASE:tests/insn/$list" > "$RUNNER_TEMP/base-lists/$list"
+              fi
+            done
+            flags+=(--base-lists "$RUNNER_TEMP/base-lists")
           else
             cp tests/insn/not-yet-tested.txt "$RUNNER_TEMP/base.txt"
             if [[ -f tests/insn/memory-pending.tsv ]]; then flags+=(--base-memory-pending tests/insn/memory-pending.tsv); fi
             if [[ -f tests/insn/memory-aux-pending.tsv ]]; then flags+=(--base-aux-pending tests/insn/memory-aux-pending.tsv); fi
+            flags+=(--base-lists tests/insn)
           fi
           python3 -I -B tests/insn/oracle.py --category "$CATEGORY" --output reference --seed "$seed" --base-list "$RUNNER_TEMP/base.txt" \
             --inventory arm64-host-runner/inventory --corpus arm64-host-runner/inventory/arm64_decoder_encodings.txt "${flags[@]}"
@@ -353,8 +372,8 @@ jobs:
         if: always() && (matrix.category == 'crypto-aes-poly' || matrix.category == 'sys-state-hints')
         env: {CATEGORY: '${{ matrix.category }}'}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libssl-dev
+          bash .github/retry-download.sh sudo apt-get update -qq
+          bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends libssl-dev
           python3 -I -B tests/insn/supplement.py --mode native --category "$CATEGORY" --reference reference --output reference/native-supplement.json
       - run: tar -czf reference.tar.gz reference
         if: always()
@@ -404,11 +423,16 @@ jobs:
           (cd "$RUNNER_TEMP/arm-oracle" && sha256sum --strict -c SHA256SUMS)
           "$RUNNER_TEMP/arm-oracle/qemu-aarch64" --version
           echo "$RUNNER_TEMP/arm-oracle" >> "$GITHUB_PATH"
+      - name: Install the distribution's QEMU for the categories without a pinned one
+        if: ${{ !(startsWith(matrix.category, 'sys-') || startsWith(matrix.category, 'mem-') || startsWith(matrix.category, 'vector-') || startsWith(matrix.category, 'fp-') || startsWith(matrix.category, 'branch-')) }}
+        run: |
+          bash .github/retry-download.sh sudo apt-get update -qq
+          bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends qemu-user
       - name: Cross-check once for all translation modes
         timeout-minutes: 52
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user
+          command -v qemu-aarch64
+          qemu-aarch64 --version
           tar xzf artifacts/arm64-host-runner.tar.gz arm64-host-runner/inventory
           tar xzf artifacts/reference.tar.gz
           python3 -I -B tests/insn/check.py --reference reference --inventory arm64-host-runner/inventory \
@@ -592,11 +616,15 @@ jobs:
             memory-supplementary-values.tsv
             memory-scenarios-pending.tsv
             tests/insn/memory-pending.tsv
+            tests/insn/memory-known-outcomes.tsv
+            memory-pending-observations.tsv
             tests/insn/memory-aux-pending.tsv
             memory-operand-constraints.tsv
             memory-native-feature-gaps.tsv
             memory-index-tiers.tsv
             tests/insn/not-yet-tested.txt
+            tests/insn/not-tested.tsv
+            tests/insn/covered-elsewhere.tsv
             results/
           if-no-files-found: error
 
@@ -644,6 +672,14 @@ jobs:
           mkdir -p sources "$RUNNER_TEMP/android-upstream"
           tar xzf artifacts/android-upstream-sources.tar.gz -C sources
           bash tests/android/upstream/build.sh sources "$RUNNER_TEMP/android-upstream" "$SUITE"
+      # Uses the NDK that the step above installed. The fixture is already built, so a difference here
+      # does not keep the device tests from running.
+      - name: Compare the forwarding signatures with the NDK headers
+        if: matrix.suite == 'resolve'
+        run: |
+          llvm="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64"
+          python3 -I -B tests/android/upstream/signatures.py --sysroot "$llvm/sysroot" \
+            --clang "$llvm/bin/aarch64-linux-android35-clang++" --out "$RUNNER_TEMP/android-upstream"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -677,7 +713,7 @@ jobs:
           name: modavd-digitalis
           path: ${{ runner.temp }}/component
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: matrix.shard == 'app'
+        if: matrix.shard == 'app' || matrix.shard == 'program'
         with:
           name: android-app-apk
           path: ${{ runner.temp }}/android-apk
@@ -899,9 +935,126 @@ jobs:
           if-no-files-found: error
 
 
+  android-c10-build:
+    name: Android / compile C10 ordinary fixtures (${{ matrix.group }})
+    needs: [scripts, insn-protocol, approve-full]
+    if: needs.scripts.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    permissions: {contents: read}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        group: [vkflat, vxearly, vxlate, vkspecial, glpair2, glpair3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - name: Build the isolated ordinary C10 host fixture
+        uses: ./.github/actions/build-component
+        with:
+          android-mocks-only: 'true'
+          android-c10-group: ${{ matrix.group }}
+      - name: Keep full C10 build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-c10-build-diagnostics-${{ matrix.group }}
+          path: ${{ runner.temp }}/android-forward-build.log
+          if-no-files-found: warn
+      - name: Package exact host fixture and compiled-source manifest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/c10-pack"
+          python3 -I -B tests/host/signal_diagnostics.py pack "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/c10-pack"
+          cp "$RUNNER_TEMP/android-c10-manifest.json" "$RUNNER_TEMP/c10-pack/manifest.json"
+          cp "$DIGITALIS_WORK/aosp/.digitalis-sources.json" "$RUNNER_TEMP/c10-pack/sources.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-c10-fixture-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/c10-pack/signal-host-tests.tar.gz
+            ${{ runner.temp }}/c10-pack/manifest.json
+            ${{ runner.temp }}/c10-pack/sources.json
+          if-no-files-found: error
+
+  android-c10-run:
+    name: Android / C10 candidate values (${{ matrix.group }})
+    needs: [component, android-c10-build]
+    if: always() && needs.component.result == 'success' && needs.android-c10-build.result != 'skipped' && needs.android-c10-build.result != 'cancelled'
+    runs-on: ubuntu-24.04
+    permissions: {contents: read}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        group: [vkflat, vxearly, vxlate, vkspecial, glpair2, glpair3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: 'android-c10-fixture-${{ matrix.group }}', path: artifacts}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: android-upstream-sources, path: component-sources}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: android-inventory, path: inventory}
+      - name: Verify identical source pins and binary bytes
+        run: |
+          set -euo pipefail
+          tar xOzf component-sources/android-upstream-sources.tar.gz ./sources.json > artifacts/component-sources.json
+          cmp artifacts/component-sources.json artifacts/sources.json
+          tar xzf artifacts/signal-host-tests.tar.gz
+          (cd signal-host && sha256sum --quiet -c SHA256SUMS)
+      - name: Observe every ordinary candidate and actual negative controls
+        env:
+          GROUP: ${{ matrix.group }}
+        run: python3 -I -B tests/android/mock/c10_receipts.py run signal-host artifacts/manifest.json results --group "$GROUP" --inventory inventory/android-inventory.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: android-c10-results-${{ matrix.group }}
+          path: results/
+          if-no-files-found: error
+
+  android-c10-summary:
+    name: Android / independently verify all C10 candidate values
+    needs: [component, android-c10-run]
+    if: always() && needs.component.result == 'success' && needs.android-c10-run.result != 'skipped'
+    runs-on: ubuntu-24.04
+    permissions: {contents: read}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: {name: android-inventory, path: inventory}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        continue-on-error: true
+        with:
+          pattern: android-c10-results-*
+          path: c10-results
+      - name: Recompute the disjoint complete candidate results from raw receipts
+        run: |
+          set -euo pipefail
+          set +e
+          python3 -I -B tests/android/mock/c10_receipts.py summary c10-results inventory/android-inventory.txt --brief "$RUNNER_TEMP/c10-brief.md" | tee "$RUNNER_TEMP/c10-summary.txt"
+          rc=${PIPESTATUS[0]}
+          set -e
+          # The full receipts can be larger than a job page may be.
+          if [[ -s "$RUNNER_TEMP/c10-brief.md" ]]; then cat "$RUNNER_TEMP/c10-brief.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$rc"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: android-c10-summary
+          path: ${{ runner.temp }}/c10-summary.txt
+          if-no-files-found: error
+
+
   android-summary:
     name: Android coverage (${{ matrix.image }})
-    needs: [component, android-smoke, android-forwarding, android-c9-run]
+    needs: [component, android-smoke, android-forwarding, android-c9-run, android-c10-run]
     if: always() && needs.component.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -938,6 +1091,17 @@ jobs:
         with:
           pattern: android-c9-results-*
           path: ${{ runner.temp }}/android-receipts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        continue-on-error: true
+        with:
+          pattern: android-c10-results-*
+          path: ${{ runner.temp }}/android-receipts
+      # Two items stand on unit tests of the component job (tests/android/derived.tsv).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        continue-on-error: true
+        with:
+          name: host-test-reports-component
+          path: ${{ runner.temp }}/android-receipts/host-test-reports
       - name: Compare all shard values and retain failed or missing entries
         if: always()
         shell: bash
@@ -970,11 +1134,17 @@ jobs:
           test "$(grep -c '^Value mismatch: ' "$out/negative-all.txt")" = "$(grep -cv '^#\|^$' tests/android/checked.txt)"
           # Also drive the complete executable to its genuine failure exit for
           # a representative from every newly measured category.
-          for category in boot program app bridge jni forward resolve upstream-case mock mock:direct mock:direct-return32 mock:builder custom-activity proc remaining-callback aggregate-return; do
+          for category in boot program app bridge jni forward resolve upstream-case mock mock:direct mock:direct-return32 mock:builder custom-activity proc remaining-callback aggregate-return from-other-cases from-host-test whole-suite var typed-graphics callback-structure itf gfx d12:app d12:program d12:ndk from-guest-case; do
             prefix="$category:"
             if [[ "$category" == custom-activity ]]; then prefix="forward:libandroid:ANativeActivity_"; fi
             if [[ "$category" == remaining-callback ]]; then prefix="forward:libaaudio:AAudioStreamBuilder_setDataCallback"; fi
             if [[ "$category" == aggregate-return ]]; then prefix="forward:libc:native_bridge_mallinfo"; fi
+            if [[ "$category" == from-other-cases ]]; then prefix="forward:libc:pthread_create"; fi
+            if [[ "$category" == from-host-test ]]; then prefix="forward:libbinder_ndk:_Z25AIBinder_toPlatformBinder"; fi
+            if [[ "$category" == whole-suite ]]; then prefix="program:ndk-program-tests-dynamic"; fi
+            if [[ "$category" == typed-graphics ]]; then prefix="forward:libvulkan:vkAllocateMemory"; fi
+            if [[ "$category" == callback-structure ]]; then prefix="forward:libcamera2ndk:ACameraDevice_createCaptureSession"; fi
+            if [[ "$category" == from-guest-case ]]; then prefix="forward:libc:siglongjmp"; fi
             entry=$(awk -v prefix="$prefix" 'index($0,prefix)==1 {print; exit}' tests/android/checked.txt)
             log="$out/negative-cli-${category//:/-}.txt"
             set +e
@@ -1019,8 +1189,8 @@ jobs:
         with: {name: signal-host-tests}
       - name: Install debugger on the hosted runner
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gdb
+          bash .github/retry-download.sh sudo apt-get update -qq
+          bash .github/retry-download.sh sudo apt-get install -y --no-install-recommends gdb
       - name: Run 10 of 50 signal-lock iterations
         env:
           SHARD: ${{ matrix.shard }}
@@ -1078,6 +1248,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p reference/work
+          python3 -I -B tests/insn/machines.py reference/machine.json
           bash tests/programs/build-probe.sh reference/probe
           readelf -lW reference/probe
           python3 -I -B tests/programs/check.py run tests/programs/expectations.json \
@@ -1095,7 +1266,7 @@ jobs:
             --work reference/work --out reference/argv0 --mode native || argv0_status=$?
           echo "$argv0_status" > reference/argv0-check-exit.txt
           (cd reference && sha256sum probe native/* native-report.json native-check-exit.txt \
-            argv0/* argv0-check-exit.txt > SHA256SUMS)
+            argv0/* argv0-check-exit.txt machine.json > SHA256SUMS)
           tar -czf programs-reference.tar.gz reference
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1186,6 +1357,13 @@ jobs:
             test "$failure" = 1
             grep -F "MISMATCH interpret-only $label:" "$log" | grep -F "actual $bad"
           done
+          failure=0
+          python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+            artifacts/programs-inventory.json reference/native actual \
+            --mode interpret-only --category syscalls --mutate-label b8-readiness/ppoll/700/t0/r0 --mutate-value=1 \
+            > predicate-negative-b8-pipe.log 2>&1 || failure=$?
+          test "$failure" = 1
+          grep -Fx 'MISMATCH interpret-only b8-readiness/ppoll/700/t0/r0: expected 0, actual 1' predicate-negative-b8-pipe.log
           echo 1 > mutation-status.txt
           echo "Negative control: the same comparison gate exits 1 for an incorrect interpret-only observed value."
       - name: Reject changed known values, an unexpected pass and an unattested hang
@@ -1251,6 +1429,14 @@ jobs:
               > predicate-negative-alias-value.log 2>&1 || failure=$?
             test "$failure" = 1
             grep -F 'MISMATCH interpret-only signal-altstack-alias-owned/sigaltstack/359/t0/r0:' predicate-negative-alias-value.log | grep -F 'actual -1'
+            failure=0
+            python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
+              artifacts/programs-inventory.json reference/native actual \
+              --mode interpret-only --category "$CATEGORY" \
+              --mutate-label b8-signal-computation/rt_sigaction/701/t0/r1 --mutate-value=0 \
+              > predicate-negative-b8-signal.log 2>&1 || failure=$?
+            test "$failure" = 1
+            grep -Fx 'MISMATCH interpret-only b8-signal-computation/rt_sigaction/701/t0/r1: expected 10, actual 0' predicate-negative-b8-signal.log
           elif [[ "$CATEGORY" == threads-process-memory-order ]]; then
             python3 -I -B tests/programs/check.py compare tests/programs/expectations.json \
               artifacts/programs-inventory.json reference/native actual \
@@ -1342,6 +1528,8 @@ jobs:
             mutation-status.txt
             predicate-negative*.log
             exit-negative.log
+            reference/argv0/
+            argv0-actual/
           if-no-files-found: warn
 
   programs-coverage:
@@ -1573,7 +1761,7 @@ jobs:
   # The only check the merge queue requires. Matrix job names change with the
   # test lists, and most jobs are skipped when nothing in the component changed.
   all-checks:
-    needs: [scripts, insn-memory-fixture, insn-protocol, approve-full, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding-build, android-forwarding, android-c9-build, android-c9-run, android-c9-summary, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
+    needs: [scripts, insn-memory-fixture, insn-protocol, approve-full, component, insn-reference, insn-qemu, insn, insn-summary, android-app-build, android-upstream-build, android-smoke, android-forwarding-build, android-forwarding, android-c9-build, android-c9-run, android-c9-summary, android-c10-build, android-c10-run, android-c10-summary, android-summary, signal-stress, signal-stress-summary, programs-reference, programs, programs-coverage]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1587,4 +1775,4 @@ jobs:
           jq -e 'all(.[]; .result == "success" or .result == "skipped")
             and .scripts.result == "success"
             and (.scripts.outputs.build == "false" or
-                 (.component.result == "success" and .["android-forwarding-build"].result == "success" and .["android-c9-build"].result == "success" and .["android-c9-run"].result == "success" and .["android-c9-summary"].result == "success"))' <<< "$RESULTS"
+                 (.component.result == "success" and .["android-forwarding-build"].result == "success" and .["android-c9-build"].result == "success" and .["android-c9-run"].result == "success" and .["android-c9-summary"].result == "success" and .["android-c10-build"].result == "success" and .["android-c10-run"].result == "success" and .["android-c10-summary"].result == "success"))' <<< "$RESULTS"

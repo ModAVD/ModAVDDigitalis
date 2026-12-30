@@ -106,7 +106,8 @@ void ConvertHostSigactionToGuest(const HostStructSigaction* host_sa, Guest_sigac
     }
   }
 
-  guest_sa->sa_flags = host_sa->sa_flags & ~SA_RESTORER;
+  // The host has an int here. SA_RESETHAND is its sign bit.
+  guest_sa->sa_flags = static_cast<unsigned int>(host_sa->sa_flags) & ~SA_RESTORER;
   ResetSigactionRestorer(guest_sa);
   ConvertToSmallSigset(host_sa->sa_mask, &guest_sa->sa_mask);
 }
@@ -151,6 +152,14 @@ bool ConvertGuestSigactionToHost(const Guest_sigaction* guest_sa,
   host_sa->sa_restorer = nullptr;
   if (claim) {
     host_sa->sa_flags |= SA_SIGINFO;
+    // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    // The host handler often only queues the signal. If the kernel reset the action already then,
+    // the next signal would end the process before the guest's handler had a chance to run and to
+    // install itself again. TakeSignalHandler resets it when the guest's handler starts.
+    host_sa->sa_flags &= ~SA_RESETHAND;
+#endif
+    // endregion
   }
 
   // ATTENTION: it might seem tempting to run claimed_host_sa_sigaction with all signals blocked.

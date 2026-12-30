@@ -8,7 +8,7 @@ suite="$3"
 case "$suite" in jni|apk|ndk|resolve) ;; *) echo "Invalid suite" >&2; exit 2 ;; esac
 mkdir -p "$out"
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-sdkmanager --install 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.3.13750724'
+bash .github/retry-download.sh sdkmanager --install 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.3.13750724'
 ndk="$ANDROID_HOME/ndk/27.3.13750724"
 tools="$ANDROID_HOME/build-tools/37.0.0"
 jar="$ANDROID_HOME/platforms/android-37.0/android.jar"
@@ -34,6 +34,11 @@ mapfile -t ndk_files < <(python3 -I -c 'import json,sys; print("\n".join(json.lo
 test "${#ndk_files[@]}" -gt 20
 for i in "${!ndk_files[@]}"; do ndk_files[$i]="$src/tests/ndk_program_tests/${ndk_files[$i]}"; done
 "$cxx" "${common[@]}" "${inc[@]}" -I"$cpufeatures" -I"$src/tests/ndk_program_tests/include"   "${ndk_files[@]}" "$work/gtest.o" "$work/gtest-main.o" "$work/cpu-features.o"   -lz -ldl -o "$out/ndk_program_tests"
+"$cxx" "${common[@]}" "${inc[@]}" -I"$src/tests/ndk_program_tests/include" \
+  "$src/tests/ndk_program_tests/file_test.cc" tests/android/upstream/d12_bionic.cc \
+  "$work/gtest.o" "$work/gtest-main.o" -ldl -o "$out/d12-ndk"
+readelf -h "$out/d12-ndk" | grep -q 'Machine:.*AArch64'
+(cd "$out" && sha256sum d12-ndk >d12-ndk.sha256)
 readelf -h "$out/ndk_program_tests" >"$out/ndk-program-elf.txt"
 readelf -l "$out/ndk_program_tests" >"$out/ndk-program-phdrs.txt"
 grep -q 'Machine:.*AArch64' "$out/ndk-program-elf.txt"

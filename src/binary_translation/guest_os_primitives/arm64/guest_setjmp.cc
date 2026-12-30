@@ -139,6 +139,10 @@ void RestoreRegsFromJumpBuf(ThreadState* state, void* guest_jmp_buf, int retval)
   if (buf[kJmpBufSigFlagAndCookieWord] & 0x1) {
     RTSigprocmaskSyscallOrDie(
         SIG_SETMASK, reinterpret_cast<const HostSigset*>(buf + kJmpBufSigMaskWord), nullptr);
+    // This may leave a signal handler. Signals that were pending together with the one of that
+    // handler are still in the queue, and nobody returns to look there: have the dispatcher do it.
+    // Not without the mask of setjmp, as that of the handler may block them.
+    SetPendingSignalsStatusAtomic(*state, kPendingSignalsPresent);
   }
 
   // x19-x28

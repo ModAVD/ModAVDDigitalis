@@ -51,7 +51,7 @@ namespace {
 int Fstatat64ForGuest(int dirfd, const char* path, struct stat64* buf, int flags) {
   const char* real_path = nullptr;
   if ((flags & AT_SYMLINK_NOFOLLOW) == 0) {
-    real_path = TryReadLinkToMainExecutableRealPath(path);
+    real_path = TryReadLinkToMainExecutableRealPath(dirfd, path);
   }
   return syscall(__NR_fstatat64, dirfd, real_path ? real_path : path, buf, flags);
 }

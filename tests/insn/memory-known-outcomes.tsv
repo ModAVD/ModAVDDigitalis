@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# Memory encodings of extensions that the guest does not declare. They must raise SIGILL. A row is either a known error,
+# where the translator runs the word, or "undefined". Neither is a pass: a different outcome, or none, fails (known_outcomes.py).
+# encoding, TAB, name, TAB, extension, TAB, references, TAB, outcome of the guest in all three modes.
+# native+qemu-undefined: both references raised SIGILL at the encoding. qemu, qemu-mops-native-feature-unavailable: the
+# Arm runner lacks the extension, so the pinned QEMU is the only reference with a value.
+# returned SHA-256: the record after the first fixed input, run once and without warming up, so not in optimized code. values SHA-256 SHA-256: reference and guest records of all six
+# inputs. signal N pc+D address A: the guest process ends there; D and pc in A are relative to the encoding.
+# undefined: the guest raises SIGILL, for encodings that only QEMU runs. Right, but not a value pass.
+# When the translator is corrected, a native+qemu-undefined row is removed and any other row becomes undefined.
+19221023	ldclrp	FEAT_LSE128	qemu	undefined
+19223023	ldsetp	FEAT_LSE128	qemu	undefined
+19228023	swpp	FEAT_LSE128	qemu	undefined
+19621023	ldclrpl	FEAT_LSE128	qemu	undefined
+19623023	ldsetpl	FEAT_LSE128	qemu	undefined
+19628023	swppl	FEAT_LSE128	qemu	undefined
+19a21023	ldclrpa	FEAT_LSE128	qemu	undefined
+19a23023	ldsetpa	FEAT_LSE128	qemu	undefined
+19a28023	swppa	FEAT_LSE128	qemu	undefined
+19ba82a9	swppa	FEAT_LSE128	qemu	undefined
+19e21023	ldclrpal	FEAT_LSE128	qemu	undefined
+19e23023	ldsetpal	FEAT_LSE128	qemu	undefined
+19e28023	swppal	FEAT_LSE128	qemu	undefined
+1902b615	cpyfptrn	FEAT_MOPS	qemu	undefined
+190bc6ea	cpyfpn	FEAT_MOPS	qemu	undefined
+194e4530	cpyfmwn	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+195007b4	cpyfm	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+195c6647	cpyfmrtwn	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+198dc4f4	cpyfen	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+19992551	cpyfert	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+19c6465a	setm	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+19ddb72b	setetn	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+1d010443	cpyp	FEAT_MOPS	qemu	undefined
+1d03a42f	cpyprtrn	FEAT_MOPS	qemu	undefined
+1d11c793	cpypn	FEAT_MOPS	qemu	undefined
+1d1d56a7	cpypwtwn	FEAT_MOPS	qemu	undefined
+1d410443	cpym	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+1d5e06c7	cpym	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+1d810443	cpye	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+1d84b7ab	cpyetrn	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+1d92844b	cpyern	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+1d9377b4	cpyetwn	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+1d93f58f	cpyetn	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined
+1d960690	cpye	FEAT_MOPS	qemu-mops-native-feature-unavailable	undefined

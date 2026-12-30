@@ -94,6 +94,8 @@ final class Probe {
         throw new IllegalArgumentException("probe-from-java");
     }
 
+    private static native String nativeOneShotFault();
+
     static native int nativeApp(int input);
 
     static String run(String name) {
@@ -126,6 +128,7 @@ final class Probe {
                 return Long.toHexString(registeredCalc(0x1020304050607080L));
             case "attach":
                 return result(nativeAttach());
+            case "one-shot-fault": return nativeOneShotFault();
             case "exception":
                 try {
                     nativeException();

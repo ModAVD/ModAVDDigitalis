@@ -108,15 +108,17 @@ class HostHolderBase {
 static const void* ConvertOptionalStructures(GuestType<const void*> head,
                                              std::unique_ptr<HostHolderBase>& holder,
                                              bool& out_of_memory);
-static void* ConvertOptionalStructures(GuestType<void*> head,
-                                       std::unique_ptr<HostHolderBase>& holder,
-                                       bool& out_of_memory);
+// The two variants for output are unused if all output structures are handed over in place.
+[[maybe_unused]] static void* ConvertOptionalStructures(GuestType<void*> head,
+                                                        std::unique_ptr<HostHolderBase>& holder,
+                                                        bool& out_of_memory);
 static GuestType<const void*> ConvertOptionalStructures(const void* head,
                                                         std::unique_ptr<GuestHolderBase>& holder,
                                                         bool& out_of_memory);
-static GuestType<void*> ConvertOptionalStructures(void* head,
-                                                  std::unique_ptr<GuestHolderBase>& holder,
-                                                  bool& out_of_memory);
+[[maybe_unused]] static GuestType<void*> ConvertOptionalStructures(
+    void* head,
+    std::unique_ptr<GuestHolderBase>& holder,
+    bool& out_of_memory);
 #endif  // BERBERIS_LAYOUT_CHECK_ONLY
 
 namespace {

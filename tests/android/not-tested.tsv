@@ -1,0 +1,102 @@
+# Items this suite will not measure: item, TAB, number of names it covers, TAB, check value, TAB, reason.
+# An item is an exact name with "-" as its check value, or a prefix ending in "*". The check value of a prefix is the
+# start of the SHA-256 of the covered names, sorted and joined by line feeds. Any name that a source update adds, drops
+# or replaces under a prefix turns the summary red, which prints the new values. Nothing here counts as tested.
+# Checked + pending + not tested must be exactly the inventory of the build, without overlap, and an item that was
+# ever checked, also one returned to pending since, can never move here (coverage.py).
+resolve:libandroid_runtime:*	1431	0024159dcecf7704	Platform library, not in the NDK and not in the public library list: an app's linker namespace cannot open it.
+forward:libandroid_runtime:*	1	3781ad7c6b493038	Same library: an app cannot reach this forward.
+resolve:libEGL:_Z*	41	f90fcf7abd11c94f	C++ names internal to the platform library: libEGL.map.txt (frameworks/native ae266dcb706d) exports none, so dlsym fails on a real device too.
+resolve:libvulkan:_Z*	4	51ff5157962e3ede	C++ names internal to the platform library: libvulkan.map.txt (frameworks/native ae266dcb706d) exports none, so dlsym fails on a real device too.
+var:libvulkan:_Z*	1	d64f3d5a1f25b288	C++ vtable internal to the platform library, not public data.
+forward:libnativewindow:ANativeWindow_setCancelBufferInterceptor	1	-	Platform-internal hook (system/window.h), not in the NDK.
+forward:libnativewindow:ANativeWindow_setDequeueBufferInterceptor	1	-	Platform-internal hook (system/window.h), not in the NDK.
+forward:libnativewindow:ANativeWindow_setQueueBufferInterceptor	1	-	Platform-internal hook (system/window.h), not in the NDK.
+proc:vulkan:vkAcquireFullScreenExclusiveModeEXT	1	-	Vulkan command of another platform in vk.xml: VK_EXT_full_screen_exclusive (win32).
+proc:vulkan:vkAcquireWinrtDisplayNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_acquire_winrt_display (win32).
+proc:vulkan:vkAcquireXlibDisplayEXT	1	-	Vulkan command of another platform in vk.xml: VK_EXT_acquire_xlib_display (xlib_xrandr).
+proc:vulkan:vkCreateBufferCollectionFUCHSIA	1	-	Vulkan command of another platform in vk.xml: VK_FUCHSIA_buffer_collection (fuchsia).
+proc:vulkan:vkCreateDirectFBSurfaceEXT	1	-	Vulkan command of another platform in vk.xml: VK_EXT_directfb_surface (directfb).
+proc:vulkan:vkCreateIOSSurfaceMVK	1	-	Vulkan command of another platform in vk.xml: VK_MVK_ios_surface (ios).
+proc:vulkan:vkCreateImagePipeSurfaceFUCHSIA	1	-	Vulkan command of another platform in vk.xml: VK_FUCHSIA_imagepipe_surface (fuchsia).
+proc:vulkan:vkCreateMacOSSurfaceMVK	1	-	Vulkan command of another platform in vk.xml: VK_MVK_macos_surface (macos).
+proc:vulkan:vkCreateMetalSurfaceEXT	1	-	Vulkan command of another platform in vk.xml: VK_EXT_metal_surface (metal).
+proc:vulkan:vkCreateScreenSurfaceQNX	1	-	Vulkan command of another platform in vk.xml: VK_QNX_screen_surface (screen).
+proc:vulkan:vkCreateSemaphoreSciSyncPoolNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_external_sci_sync2 (sci).
+proc:vulkan:vkCreateStreamDescriptorSurfaceGGP	1	-	Vulkan command of another platform in vk.xml: VK_GGP_stream_descriptor_surface (ggp).
+proc:vulkan:vkCreateViSurfaceNN	1	-	Vulkan command of another platform in vk.xml: VK_NN_vi_surface (vi).
+proc:vulkan:vkCreateWaylandSurfaceKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_wayland_surface (wayland).
+proc:vulkan:vkCreateWin32SurfaceKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_win32_surface (win32).
+proc:vulkan:vkCreateXcbSurfaceKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_xcb_surface (xcb).
+proc:vulkan:vkCreateXlibSurfaceKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_xlib_surface (xlib).
+proc:vulkan:vkDestroyBufferCollectionFUCHSIA	1	-	Vulkan command of another platform in vk.xml: VK_FUCHSIA_buffer_collection (fuchsia).
+proc:vulkan:vkDestroySemaphoreSciSyncPoolNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_external_sci_sync2 (sci).
+proc:vulkan:vkExportMetalObjectsEXT	1	-	Vulkan command of another platform in vk.xml: VK_EXT_metal_objects (metal).
+proc:vulkan:vkGetBufferCollectionPropertiesFUCHSIA	1	-	Vulkan command of another platform in vk.xml: VK_FUCHSIA_buffer_collection (fuchsia).
+proc:vulkan:vkGetDeviceGroupSurfacePresentModes2EXT	1	-	Vulkan command of another platform in vk.xml: VK_EXT_full_screen_exclusive (win32).
+proc:vulkan:vkGetFenceSciSyncFenceNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_external_sci_sync (sci), VK_NV_external_sci_sync2 (sci).
+proc:vulkan:vkGetFenceSciSyncObjNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_external_sci_sync (sci), VK_NV_external_sci_sync2 (sci).
+proc:vulkan:vkGetFenceWin32HandleKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_external_fence_win32 (win32).
+proc:vulkan:vkGetMemoryMetalHandleEXT	1	-	Vulkan command of another platform in vk.xml: VK_EXT_external_memory_metal (metal).
+proc:vulkan:vkGetMemoryMetalHandlePropertiesEXT	1	-	Vulkan command of another platform in vk.xml: VK_EXT_external_memory_metal (metal).
+proc:vulkan:vkGetMemorySciBufNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_external_memory_sci_buf (sci).
+proc:vulkan:vkGetMemoryWin32HandleKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_external_memory_win32 (win32).
+proc:vulkan:vkGetMemoryWin32HandleNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_external_memory_win32 (win32).
+proc:vulkan:vkGetMemoryWin32HandlePropertiesKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_external_memory_win32 (win32).
+proc:vulkan:vkGetMemoryZirconHandleFUCHSIA	1	-	Vulkan command of another platform in vk.xml: VK_FUCHSIA_external_memory (fuchsia).
+proc:vulkan:vkGetMemoryZirconHandlePropertiesFUCHSIA	1	-	Vulkan command of another platform in vk.xml: VK_FUCHSIA_external_memory (fuchsia).
+proc:vulkan:vkGetPhysicalDeviceDirectFBPresentationSupportEXT	1	-	Vulkan command of another platform in vk.xml: VK_EXT_directfb_surface (directfb).
+proc:vulkan:vkGetPhysicalDeviceExternalMemorySciBufPropertiesNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_external_memory_sci_buf (sci).
+proc:vulkan:vkGetPhysicalDeviceSciBufAttributesNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_external_memory_sci_buf (sci).
+proc:vulkan:vkGetPhysicalDeviceSciSyncAttributesNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_external_sci_sync (sci), VK_NV_external_sci_sync2 (sci).
+proc:vulkan:vkGetPhysicalDeviceScreenPresentationSupportQNX	1	-	Vulkan command of another platform in vk.xml: VK_QNX_screen_surface (screen).
+proc:vulkan:vkGetPhysicalDeviceSurfacePresentModes2EXT	1	-	Vulkan command of another platform in vk.xml: VK_EXT_full_screen_exclusive (win32).
+proc:vulkan:vkGetPhysicalDeviceWaylandPresentationSupportKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_wayland_surface (wayland).
+proc:vulkan:vkGetPhysicalDeviceWin32PresentationSupportKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_win32_surface (win32).
+proc:vulkan:vkGetPhysicalDeviceXcbPresentationSupportKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_xcb_surface (xcb).
+proc:vulkan:vkGetPhysicalDeviceXlibPresentationSupportKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_xlib_surface (xlib).
+proc:vulkan:vkGetRandROutputDisplayEXT	1	-	Vulkan command of another platform in vk.xml: VK_EXT_acquire_xlib_display (xlib_xrandr).
+proc:vulkan:vkGetScreenBufferPropertiesQNX	1	-	Vulkan command of another platform in vk.xml: VK_QNX_external_memory_screen_buffer (screen).
+proc:vulkan:vkGetSemaphoreSciSyncObjNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_external_sci_sync (sci).
+proc:vulkan:vkGetSemaphoreWin32HandleKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_external_semaphore_win32 (win32).
+proc:vulkan:vkGetSemaphoreZirconHandleFUCHSIA	1	-	Vulkan command of another platform in vk.xml: VK_FUCHSIA_external_semaphore (fuchsia).
+proc:vulkan:vkGetWinrtDisplayNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_acquire_winrt_display (win32).
+proc:vulkan:vkImportFenceSciSyncFenceNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_external_sci_sync (sci), VK_NV_external_sci_sync2 (sci).
+proc:vulkan:vkImportFenceSciSyncObjNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_external_sci_sync (sci), VK_NV_external_sci_sync2 (sci).
+proc:vulkan:vkImportFenceWin32HandleKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_external_fence_win32 (win32).
+proc:vulkan:vkImportSemaphoreSciSyncObjNV	1	-	Vulkan command of another platform in vk.xml: VK_NV_external_sci_sync (sci).
+proc:vulkan:vkImportSemaphoreWin32HandleKHR	1	-	Vulkan command of another platform in vk.xml: VK_KHR_external_semaphore_win32 (win32).
+proc:vulkan:vkImportSemaphoreZirconHandleFUCHSIA	1	-	Vulkan command of another platform in vk.xml: VK_FUCHSIA_external_semaphore (fuchsia).
+proc:vulkan:vkReleaseFullScreenExclusiveModeEXT	1	-	Vulkan command of another platform in vk.xml: VK_EXT_full_screen_exclusive (win32).
+proc:vulkan:vkSetBufferCollectionBufferConstraintsFUCHSIA	1	-	Vulkan command of another platform in vk.xml: VK_FUCHSIA_buffer_collection (fuchsia).
+proc:vulkan:vkSetBufferCollectionImageConstraintsFUCHSIA	1	-	Vulkan command of another platform in vk.xml: VK_FUCHSIA_buffer_collection (fuchsia).
+itf:libOpenSLES:SL3DCommit::*	2	562c01127cbcfc8b	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SL3DDoppler::*	5	05b698be875b0543	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SL3DGrouping::*	2	312d069fd9b5ad7b	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SL3DLocation::*	8	03d14539c5ad1f08	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SL3DMacroscopic::*	6	ba65c298ba88e7c7	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SL3DSource::*	14	4d5446e90fcca823	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLAudioDecoderCapabilities::*	2	b8ebdb884a6ff78c	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLAudioEncoderCapabilities::*	2	5c458e58eec78a81	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLAudioIODeviceCapabilities::*	8	07a0e5dbe79a6ce2	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLAudioIODeviceCapabilitiesItf::*	3	87f939a71ef343e1	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLDeviceVolume::*	3	3c777b767541cb66	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLDynamicSource::*	1	c5a19f1b2f546cbb	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLEngineCapabilities::*	7	4c978b92d8a72ee5	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLLEDArray::*	4	5a601927c54d5b2b	Android never hands out this interface: only listed by classes that are not compiled (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLMIDIMessage::*	3	e74717549d0c3819	Android never hands out this interface: only listed by classes that are not compiled (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLMIDIMessageItf::*	2	e5eb06c6610aeea6	Android never hands out this interface: only listed by classes that are not compiled (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLMIDIMuteSolo::*	9	97d19fed638402a3	Android never hands out this interface: only listed by classes that are not compiled (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLMIDITempo::*	4	af2e5f438ab874a9	Android never hands out this interface: only listed by classes that are not compiled (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLMIDITime::*	5	5b9f2d68be93d119	Android never hands out this interface: only listed by classes that are not compiled (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLMetadataTraversal::*	5	e033cf13a845e2f7	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLPitch::*	3	2befa79fca6f822d	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLRatePitch::*	3	e3381a127d63c600	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLThreadSync::*	2	89aefb7a1879d8db	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLVibra::*	6	29e92b77983d7dce	Android never hands out this interface: only listed by classes that are not compiled (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLVisualization::*	1	5cc63811d2150867	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+itf:libOpenSLES:SLVisualizationItf::*	1	6313e56c37f077e6	Android never hands out this interface: marked INTERFACE_UNAVAILABLE in every class that lists it (wilhelm cbc8f246 (android-17.0.0_r1) src/classes.cpp, built with USE_PROFILES=0), so GetInterface fails and the wrapper is not reached.
+upstream-case:apk:Shared.DlOpenGreylistedLibrariesAndroidM	1	-	Obsolete upstream case, see upstream/deferred.tsv: it expects Android M to open two private system libraries, which API 37 refuses.
+upstream-case:apk:Shared.DlOpenSystemLibraries	1	-	Obsolete upstream case, see upstream/deferred.tsv: its ICU symbol names stop at version 60.
+upstream-case:ndk:Arm64CpuFeatures.getauxval_AT_HWCAP2	1	-	See upstream/deferred.tsv: the case returns at once under any bridge but libndk_translation, so it cannot check anything here.
+upstream-case:ndk:Signal.DISABLED_SignalKillAndSemWaitTest	1	-	Disabled upstream, see upstream/deferred.tsv: the signal that ends the child is a race in the case itself.

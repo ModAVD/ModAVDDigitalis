@@ -154,18 +154,16 @@ class Interpreter {
   // masking on write-back would corrupt the tag it expects to read back.
   static GuestAddr ApplyTbi(GuestAddr addr) { return addr & 0x00FF'FFFF'FFFF'FFFFULL; }
 
+  // The logical tag of FEAT_MTE.
+  static constexpr uint64_t kTagMask = uint64_t{0xF} << 56;
+
   // ADDG/SUBG (FEAT_MTE). The address part is Xn +/- the
-  // 16-byte-scaled offset; bits[59:56] are then replaced by the logical tag
-  // (start tag +/- uimm4, mod 16). Digitalis does not enforce MTE, so tag
-  // exclusion (GCR_EL1) is ignored — the tag nibble is updated arithmetically,
-  // keeping tagged-pointer math consistent under top-byte-ignore.
-  Register AddSubImmTags(bool is_sub, Register src, uint8_t uimm6, uint8_t uimm4) {
+  // 16-byte-scaled offset; bits[59:56] are then replaced by a tag that the
+  // process may use. Linux excludes every tag until the process enables MTE,
+  // which is not possible here, and the result then has tag 0.
+  Register AddSubImmTags(bool is_sub, Register src, uint8_t uimm6, uint8_t /*uimm4*/) {
     uint64_t offset = static_cast<uint64_t>(uimm6) << 4;
-    uint64_t addr = is_sub ? (src - offset) : (src + offset);
-    uint8_t start_tag = static_cast<uint8_t>((src >> 56) & 0xF);
-    uint8_t new_tag = static_cast<uint8_t>(
-        (is_sub ? (start_tag - uimm4) : (start_tag + uimm4)) & 0xF);
-    return (addr & ~(0xFULL << 56)) | (static_cast<uint64_t>(new_tag) << 56);
+    return (is_sub ? (src - offset) : (src + offset)) & ~kTagMask;
   }
 
   Register LogicalImm(Decoder::LogicalImmOpcode opcode, bool is_64bit,
@@ -585,6 +583,8 @@ class Interpreter {
     switch (sysreg) {
       case Decoder::SystemReg::kTpidrEl0:
         return state_->tls;
+      case Decoder::SystemReg::kTpidrroEl0:
+        return 0;  // Linux only uses it for the TLS of 32-bit programs.
       case Decoder::SystemReg::kNzcv: {
         // Convert internal flags to NZCV format: N[31] Z[30] C[29] V[28].
         uint32_t nzcv = 0;
@@ -611,8 +611,9 @@ class Interpreter {
         return 0x8444c004ULL;
       case Decoder::SystemReg::kDczidEl0:
         // DCZID_EL0: Data Cache Zero ID Register.
-        // DZP=1 (DC ZVA prohibited), BS=4 (log2 of 64-byte block)
-        return 0x10ULL;  // DZP=1: DC ZVA not available
+        // DZP=1: programs that ask use ordinary stores, which are translated. DC ZVA still
+        // works for those that do not ask, see Decoder::MteLoadStoreOpcode::kDcZva.
+        return 0x10ULL;
       case Decoder::SystemReg::kMidrEl1:
         // MIDR_EL1: Main ID Register. Cortex-A53 r0p4 layout.
         //   Implementer 0x41 ('A' = ARM Ltd)
@@ -633,12 +634,12 @@ class Interpreter {
       }
       case Decoder::SystemReg::kCntfrqEl0:
         // Counter frequency: 19.2 MHz, the de-facto Android generic-timer rate.
-        // CNTVCT/CNTPCT below are scaled to match, so cntvct/cntfrq = seconds.
+        // CNTVCT below is scaled to match, so cntvct/cntfrq = seconds.
         return 19200000ULL;
-      case Decoder::SystemReg::kCntvctEl0:
-      case Decoder::SystemReg::kCntpctEl0: {
-        // Monotonic virtual/physical counter backed by the host steady clock,
+      case Decoder::SystemReg::kCntvctEl0: {
+        // Monotonic virtual counter backed by the host steady clock,
         // expressed in 19.2 MHz ticks. __uint128_t intermediate avoids overflow.
+        // Linux does not let user space read the physical one, CNTPCT_EL0.
         uint64_t ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
@@ -1065,10 +1066,9 @@ class Interpreter {
         break;
       }
       case Decoder::MteDataProcOpcode::kIrg: {
-        // IRG Xd|SP, Xn|SP{, Xm}. With no MTE backing, the
-        // "random tag" is the existing tag bits of Rn — i.e., act as a
-        // move. The exclusion-mask in Rm is ignored.
-        uint64_t result = read_x_or_sp(args.src1);
+        // IRG Xd|SP, Xn|SP{, Xm}. Every tag is excluded, whatever Rm
+        // adds, so the "random" tag is 0. See AddSubImmTags.
+        uint64_t result = read_x_or_sp(args.src1) & ~kTagMask;
         if (args.dst == 31) {
           state_->cpu.sp = result;
         } else {
@@ -1105,9 +1105,9 @@ class Interpreter {
   //   op2=01 (post-index): addr = Xn,       writeback Xn = Xn + imm.
   //   op2=10 (offset):     addr = Xn + imm, no writeback.
   //   op2=11 (pre-index):  addr = Xn + imm, writeback Xn = Xn + imm.
-  // The effective address must be granule-aligned (16 for the 'g' forms,
-  // 32 for the '2g' forms); we mask defensively before zeroing so a
-  // misaligned guest address can't tear a host page.
+  // The effective address must be aligned to 16 bytes, for the '2g' forms
+  // too; we mask defensively before zeroing so a misaligned guest address
+  // can't tear a host page.
   void MteLoadStore(const Decoder::MteLoadStoreArgs& args) {
     CHECK(!exception_raised_);
 
@@ -1158,11 +1158,28 @@ class Interpreter {
         break;
       }
       case Decoder::MteLoadStoreOpcode::kStz2g: {
-        // Zero the 32-byte granule containing access_addr.
-        uint64_t aligned = access_addr & ~uint64_t{0x1F};
+        // Zero the 16-byte granule containing access_addr and the next one.
+        uint64_t aligned = access_addr & ~uint64_t{0x0F};
         for (int i = 0; i < 32; i += 8) {
           if (FaultyStore(ToHostAddr<void>(ApplyTbi(aligned + i)), 8, 0)) {
             HandleMemoryFault(aligned + i);
+            return;
+          }
+        }
+        break;
+      }
+      case Decoder::MteLoadStoreOpcode::kDcZva: {
+        const uint64_t addr = (args.rt == 31) ? 0 : state_->cpu.x[args.rt];
+        // A fault reports the address in the register, not the start of the block. The block is
+        // within one page, so probe that byte, which becomes zero anyway.
+        if (FaultyStore(ToHostAddr<void>(ApplyTbi(addr)), 1, 0)) {
+          HandleMemoryFault(addr);
+          return;
+        }
+        const uint64_t block = addr & ~uint64_t{0x3F};
+        for (int i = 0; i < 64; i += 8) {
+          if (FaultyStore(ToHostAddr<void>(ApplyTbi(block + i)), 8, 0)) {
+            HandleMemoryFault(block + i);
             return;
           }
         }
@@ -2400,6 +2417,7 @@ class Interpreter {
   // published SM3("abc") digest. P0(x)=x^rol(x,9)^rol(x,17),
   // P1(x)=x^rol(x,15)^rol(x,23).
   static uint32_t Sm3P0(uint32_t x) { return x ^ Sm4Rol(x, 9) ^ Sm4Rol(x, 17); }
+  static uint32_t Sm3P1(uint32_t x) { return x ^ Sm4Rol(x, 15) ^ Sm4Rol(x, 23); }
   static uint32_t Sm3Ror(uint32_t x, int n) { return Sm4Rol(x, 32 - n); }
   // SM3SS1: Vd[3] = rol(rol(Vn[3],12) + Vm[3] + Va[3], 7); Vd[2:0] = 0.
   void Sm3ss1(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
@@ -2415,8 +2433,8 @@ class Interpreter {
     state_->cpu.v[rd] = vd;
   }
   // SM3TT: op 00=TT1A, 01=TT1B, 10=TT2A, 11=TT2B. Vd holds the working state
-  // (D,C,B,A) for TT1 / (H,G,F,E) for TT2 in lanes 0..3; Vn[3] is SS2 (TT1) or
-  // SS1 (TT2); Vm[imm2] is W'[j] (TT1) or W[j] (TT2).
+  // (D,C,B,A) for TT1 / (H,G,F,E) for TT2 in lanes 0..3; Vn[3] is SS1 for both,
+  // TT1 derives SS2 = SS1 ^ rol(A, 12) itself; Vm[imm2] is W'[j] (TT1) or W[j] (TT2).
   void Sm3tt(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t imm2, uint8_t op) {
     CHECK(!exception_raised_);
     uint32_t d[4], n[4], m[4];
@@ -2431,7 +2449,8 @@ class Interpreter {
     if (!is_tt2) {
       uint32_t ff = is_b ? ((d[3] & d[2]) | (d[3] & d[1]) | (d[2] & d[1]))
                          : (d[3] ^ d[2] ^ d[1]);
-      uint32_t t = ff + d[0] + n[3] + wj;
+      uint32_t ss2 = n[3] ^ Sm4Rol(d[3], 12);
+      uint32_t t = ff + d[0] + ss2 + wj;
       out[0] = d[1];
       out[1] = Sm3Ror(d[2], 23);
       out[2] = d[3];
@@ -2456,16 +2475,16 @@ class Interpreter {
     memcpy(d, &vd, 16);
     memcpy(n, &vn, 16);
     memcpy(m, &vm, 16);
-    auto p1 = [](uint32_t x) { return x ^ Sm4Rol(x, 15) ^ Sm4Rol(x, 23); };
     uint32_t t;
-    t = d[0] ^ n[0] ^ Sm4Rol(m[1], 15); d[0] = p1(t);
-    t = d[1] ^ n[1] ^ Sm4Rol(m[2], 15); d[1] = p1(t);
-    t = d[2] ^ n[2] ^ Sm4Rol(m[3], 15); d[2] = p1(t);
-    t = d[3] ^ n[3] ^ Sm4Rol(d[0], 15); d[3] = p1(t);
+    t = d[0] ^ n[0] ^ Sm4Rol(m[1], 15); d[0] = Sm3P1(t);
+    t = d[1] ^ n[1] ^ Sm4Rol(m[2], 15); d[1] = Sm3P1(t);
+    t = d[2] ^ n[2] ^ Sm4Rol(m[3], 15); d[2] = Sm3P1(t);
+    t = d[3] ^ n[3] ^ Sm4Rol(d[0], 15); d[3] = Sm3P1(t);
     memcpy(&vd, d, 16);
     state_->cpu.v[rd] = vd;
   }
-  // SM3PARTW2: Vd[i] ^= rol(Vn[i],7) ^ Vm[i].
+  // SM3PARTW2: tmp[i] = Vn[i] ^ rol(Vm[i],7); Vd[i] ^= tmp[i]. Lane 3 also takes
+  // P1(rol(tmp[0],15)): W[j+3] depends on W[j], which this instruction produces.
   void Sm3partw2(uint8_t rd, uint8_t rn, uint8_t rm) {
     CHECK(!exception_raised_);
     uint32_t d[4], n[4], m[4];
@@ -2473,7 +2492,11 @@ class Interpreter {
     memcpy(d, &vd, 16);
     memcpy(n, &vn, 16);
     memcpy(m, &vm, 16);
-    for (int i = 0; i < 4; i++) d[i] ^= Sm4Rol(n[i], 7) ^ m[i];
+    for (int i = 0; i < 4; i++) {
+      n[i] ^= Sm4Rol(m[i], 7);
+      d[i] ^= n[i];
+    }
+    d[3] ^= Sm3P1(Sm4Rol(n[0], 15));
     memcpy(&vd, d, 16);
     state_->cpu.v[rd] = vd;
   }
@@ -2508,21 +2531,26 @@ class Interpreter {
 
     uint64_t out[2] = {d[0], d[1]};
     switch (op) {
+      // Two rounds of T1. On entry Vn = {f,g}, Vm = {d,e} and Vd = {g,h} with
+      // K+W already added; lane 1 is the first round, lane 0 the second.
       case Decoder::Sha512Op::kSha512h: {
-        uint64_t e = m[0], f = n[0], g = n[1];
-        uint64_t tmp = ((e & f) ^ (~e & g)) + big_sigma1(e) + d[1];
-        out[1] = d[0] + tmp;
-        out[0] = tmp;
+        auto ch = [](uint64_t e, uint64_t f, uint64_t g) -> uint64_t {
+          return (e & f) ^ (~e & g);
+        };
+        out[1] = d[1] + big_sigma1(m[1]) + ch(m[1], n[0], n[1]);
+        const uint64_t next_e = m[0] + out[1];
+        out[0] = d[0] + big_sigma1(next_e) + ch(next_e, m[1], n[0]);
         break;
       }
+      // Two rounds of T2 added to Vd = T1. Vn[0] = c, Vm = {a,b}.
       case Decoder::Sha512Op::kSha512h2: {
         auto maj = [](uint64_t a, uint64_t b, uint64_t c) -> uint64_t {
           return (a & b) ^ (a & c) ^ (b & c);
         };
         uint64_t new_d1 =
-            d[1] + big_sigma0(n[0]) + maj(n[0], m[0], m[1]);
+            d[1] + big_sigma0(m[0]) + maj(n[0], m[1], m[0]);
         uint64_t new_d0 =
-            d[0] + big_sigma0(new_d1) + maj(new_d1, n[0], m[0]);
+            d[0] + big_sigma0(new_d1) + maj(new_d1, m[0], m[1]);
         out[0] = new_d0;
         out[1] = new_d1;
         break;

@@ -28,7 +28,7 @@
 // the host GLES driver, GL_ANGLE_robust_client_memory IS advertised, Chromium
 // enables the robust paths, and the very first state query calls the NULL that
 // our proxy returned for glGetIntegervRobustANGLE — the guest jumps to address
-// 0, berberis_HandleNoExec raises SIGSEGV(SEGV_ACCERR, addr=0), and the
+// 0, berberis_HandleNoExec raises SIGSEGV(SEGV_MAPERR, addr=0), and the
 // Chromium GPU process dies in a loop until the browser aborts with "Timed out
 // waiting for GPU channel" (observed as the Helium crash on any heavy page).
 //

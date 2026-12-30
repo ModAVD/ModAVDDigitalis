@@ -16,8 +16,12 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from platform_health import PlatformGuard, ProcessIdentityError, restart_adbd
+import d12_known
+import d12_oracle
+import d12_program
+from platform_health import PlatformGuard, ProcessIdentityError, connection_dropped, restart_adbd
 from upstream import check as upstream_check, resolve as resolve_check
+from upstream import d12_ndk
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "tests/programs"))
 import argv0_fixture
@@ -40,7 +44,9 @@ JNIVALS = {
     "stack-args": "89797|1|44880;-3945|1|-1991",
     "register-natives": "1122334455667788",
     "attach": "-2,0,0,4667,0,-2|1|4660",
-    "exception": "java.lang.RuntimeException:probe-from-native|1|java-threw"
+    "exception": "java.lang.RuntimeException:probe-from-native|1|java-threw",
+    # As libsigchain does it on a device: the handler ran for both faults and is still there.
+    "one-shot-fault": "2,1;2,1;"
 }
 
 def component_hashes(component):
@@ -77,6 +83,7 @@ def main():
     parser.add_argument("--component", type=Path, required=True)
     parser.add_argument("--apk", type=Path)
     parser.add_argument("--program-reference", type=Path)
+    parser.add_argument("--d12-program-artifacts", type=Path)
     parser.add_argument("--upstream-suite", choices=(*upstream_check.ENTRIES, "resolve"))
     parser.add_argument("--upstream-artifacts", type=Path)
     parser.add_argument("--report", type=Path, required=True)
@@ -154,7 +161,15 @@ def main():
         old = adb("shell", "cat", "/proc/sys/kernel/random/boot_id").strip()
         guard.before_planned_reboot()
         save()
-        adb("reboot")
+        try:
+            adb("reboot")
+        except ValueError as error:
+            # The device can go away before it answers. The new boot ID below
+            # tells whether it did restart.
+            (out / f"adb-reboot-{len(guard.report['prior_boots'])}.txt").write_text(
+                str(error), encoding="utf-8")
+            if not connection_dropped(str(error)):
+                raise
         adb("wait-for-device", timeout=240)
         deadline = time.monotonic() + 360
         while time.monotonic() < deadline:
@@ -357,7 +372,7 @@ def main():
         if after_stop != before:
             raise ValueError(f"Android restarted services during force-stop: {before} -> {after_stop}")
         data = adb("shell", "am", "instrument", "-w", "-r", "-e", "case", name,
-                   PACKAGE + "/.ProbeInstrumentation", timeout=90, log=f"jni-{name}.txt")
+                   PACKAGE + "/.ProbeInstrumentation", timeout=150, log=f"jni-{name}.txt")
         cases = re.findall(r"^INSTRUMENTATION_RESULT: case=(.*)$", data, re.M)
         values = re.findall(r"^INSTRUMENTATION_RESULT: value64=([A-Za-z0-9+/=]+)$", data, re.M)
         if cases != [name] or len(values) != 1 or not re.search(
@@ -393,8 +408,7 @@ def main():
                     for case, value in actual["cases"].items():
                         row = results[f"program:exec-argv0-{case}"]
                         row.update(actual=value["actual"],
-                                   status="known wrong" if value["known_wrong"] else "error",
-                                   known_observed=value["known_observed"],
+                                   status="observed" if value["passed"] else "error",
                                    diagnostic=value["errors"])
                         save()
                 except (ValueError, KeyError, OSError, sp.SubprocessError) as error:
@@ -402,6 +416,11 @@ def main():
                         if row["status"] == "not-reached":
                             row.update(status="error", diagnostic=str(error))
                     save()
+                try:
+                    report["d12_program"] = d12_program.run(args.d12_program_artifacts, adb, stable_program_platform)
+                except (KeyError, ValueError, OSError, sp.SubprocessError) as error:
+                    report["d12_program"] = {"setup": str(error)}
+                save()
             elif args.upstream_suite == "resolve":
                 try:
                     actual = upstream_check.run_resolve(args.upstream_artifacts, out, adb, stable_program_platform)
@@ -427,6 +446,11 @@ def main():
                     for row in results.values():
                         row.update(status="error", diagnostic=str(error))
                     diagnostics("upstream-failed")
+                if args.upstream_suite == "ndk":
+                    try:
+                        report["d12_ndk"] = d12_ndk.run(args.upstream_artifacts, out, adb, stable_program_platform)
+                    except (KeyError, ValueError, OSError, sp.SubprocessError) as error:
+                        report["d12_ndk"] = {"setup": str(error)}
                 save()
             else:
                 # Even if activity launch fails, try every independent instrumentation
@@ -434,6 +458,24 @@ def main():
                 measure("app:apk-arm64", start_app)
                 for name in JNIVALS:
                     measure(f"jni:{name}", lambda name=name: jni_case(name))
+                # The coverage summary reads these again from the raw output of
+                # each case (d12_receipts.py).
+                rows = report["d12_candidates"] = {}
+                try:
+                    # The window case needs a display that is on.
+                    adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+                except (ValueError, OSError, sp.SubprocessError) as error:
+                    print(f"D12 wake-up key: {error}", flush=True)
+                for name in (*d12_oracle.VALUES, *d12_oracle.MUTANTS):
+                    try:
+                        rows[name] = {"actual": jni_case("d12-" + name)}
+                    except (ValueError, OSError, sp.SubprocessError) as error:
+                        log = out / f"jni-d12-{name}.txt"
+                        failed = d12_oracle.failed_result(
+                            log.read_text(encoding="utf-8"), name) if log.is_file() else None
+                        rows[name] = {"failed": failed} if failed else {"error": str(error)}
+                        diagnostics("d12-" + name)
+                    save()
         else:
             # Never treat values produced via the stock bridge as Digitalis results.
             for key, row in results.items():
@@ -449,10 +491,18 @@ def main():
         save()
     if guard.report["status"] != "passed":
         raise SystemExit(f"Platform environment failed: {guard.report['errors']}")
+    known, _ = d12_known.load()
     if args.program_reference:
-        if any(not argv0_fixture.android_known_measurement(key, row) for key, row in results.items()):
-            raise SystemExit("Android ordinary display-name result changed; all available cases were recorded")
-    elif any(row["status"] != "observed" or row["actual"] != row["expected"] for row in results.values()):
+        d12 = d12_program.problems(report.get("d12_program", {}), known)
+    elif args.upstream_suite == "ndk":
+        d12 = d12_ndk.problems(report.get("d12_ndk", {}), known)
+    elif not args.upstream_suite:
+        d12 = d12_oracle.problems(report.get("d12_candidates", {}), known)
+    else:
+        d12 = []
+    if d12:
+        raise SystemExit("D12 cases are not as expected:\n" + "\n".join(d12))
+    if any(row["status"] != "observed" or row["actual"] != row["expected"] for row in results.values()):
         raise SystemExit("One or more Android app receipts failed; all available cases were recorded")
 
 

@@ -2,6 +2,8 @@
 
 Source-only inventory for the first three proxy libraries. Pins: native_bridge_support 3d6ed1bcc2f0be54f92cf40458253647e8891176, translator 293807044be2ea9d714d6dd3a14dde50cddaf584; checked against the real registration tables and the current named forward inventory. This is planning, not measured coverage. Batch 7 first group selects 13 smaller library tables for normal scalar forwarding (716 ordinary and 86 same-signature direct candidates); actual CI verifies the prepared source inventory. The separate dedicated callback and chain fixtures below are included; the next graphics group registers the remaining normal scalar/direct candidates; dynamic and other custom forms still need fixtures. Do not treat an exported symbol, an opaque-pointer test, or a call to a substitute as proof of the handwritten wrapper itself.
 
+Since then most of the names below have been measured, last in run 52621461148 (callbacks, JNIEnv rows, thread, allocator and jump functions). `../checked.txt` and `../not-yet-tested.txt` say what holds now; this file keeps why each form needed a fixture.
+
 ## Handwritten wrappers
 
 All 24 primary custom-trampoline rows in these three libraries use more than the ordinary direct scalar template. Batch 5 selects the five native-activity cases below for actual source-wrapper CI checks; the next dedicated batch registers seven callbacks; the other 12 still need dedicated fixtures. An actual source check (libc proxy files and libandroid_trampolines.cc) found that they ignore the incoming HostCode rather than calling a substitutable fake callee. Do not route them through a generic GetTrampolineFunc and claim the custom wrapper passed. The fixture must include the actual wrapper (or a hosted test-only link substitution of its underlying library target), with the original declarations and independent expected observations.
@@ -144,8 +146,9 @@ Candidate count 3,909. In the first complete hosted run 52510545478
 (head b9faf858), all groups compiled and all 3,909 keys produced both
 vectors. 3,907 matched, two had exact value differences, and none was
 unsupported. All 16 actual negative controls passed their failure tests.
-The 3,907 that matched are registered; the two corrected ANGLE functions
-remain pending until a run has measured the fix. The 527 excluded dynamic names remain
+All 3,909 now have actual equal-value receipts from corrected C9 head 414d8a18,
+run 52518990922. #93 registers the two previously pending ANGLE keys; C10 does not duplicate that ledger change.
+The 527 excluded dynamic names remain
 outside the C9 ordinary scope.
 
 
@@ -282,10 +285,41 @@ ordinary measured batch. No other mismatching signature was found or
 changed. This is a static declaration comparison, not device callback,
 structure or graphics-operation verification.
 
-The corrected-head C9 summary must reparse all independent actual raw
-receipts and require all 3,909 to be observed and equal, retaining the
-16 real negative controls. An unsupported or unexecuted candidate
-cannot satisfy this gate. No candidate is registered from the old head
-alone; after the full retest the registration uses verify_raw and the
-normal monotonic Android coverage gate. The 527 excluded forms stay
-pending, as do the other main pending entries outside this batch.
+Corrected C9 head 414d8a18684bffdfcdf066e418bc37e60966e7f7, run
+52518990922 (job 162501629679), independently measured all 3,909 keys
+and 7,818 vectors equal, retaining all 16 real negative controls. The
+two remaining ANGLE keys are registered by #93 from that exact receipt,
+not from the old source change; this C10 change does not register them again. Memoryless usage: 0x12347, 0x81234569;
+texture usage: 0x12349, 0x8123456b. Fresh CI still reparses the independent
+raw receipts with verify_raw and the monotonic Android coverage gate.
+The 527 excluded forms and other pending entries are not registered.
+
+## C10 remaining graphics ABI classification
+
+See `c10-inventory.tsv` for each of the 664 original names, the exact
+product route (direct registered wrapper or procedure-address lookup),
+shape and first-measurement/pending reason. Registry evidence for 58
+non-Android platform entries is the platform attribute and extension
+name in Android17 vk.xml at ee4343a1; vkGetFaultData,
+vkGetCommandPoolMemoryConsumption and vkCmdRefreshObjectsKHR are
+Vulkan SC. The two direct glGetVkProcAddrNV rows select DoBadTrampoline,
+and the AMD callback's distinct public signature remains pending without
+attempting an incompatible callback invocation.
+
+The 598 new ordinary candidates (215 flat, 323 nested, 17 separately
+typed callbacks and 43 specialized calls, 2,726 planned vectors) were
+first measured in run 52621461148. After the product was corrected all of
+them were equal (run 52638379785) and are registered. Six compiled groups
+retain the original disjoint case names. Selected recognized public
+pNext chains and ordinary null/non-null allocators are included, and five
+further receipts cover an unknown node in a chain and the Android
+hardware-buffer chains of the three direct create/allocate entries.
+Malformed chains, remaining uncovered extension combinations and real
+platform resources are not included. No declaration-only or mock setup result is registered
+as runtime evidence. The exact ordinary failure policy starts empty in
+`c10-known-wrong.json`; a subsequently reviewed actual value mismatch
+or natural process termination may match it exactly, but remains pending.
+Unknown or changed results, repaired values and invalid receipts fail. The two C9 ANGLE entries were observed in actual
+corrected-head run 52518990922. The 58 exact platform rows are in
+not-tested.tsv. Full scope and limitations are in ../README.md.
+

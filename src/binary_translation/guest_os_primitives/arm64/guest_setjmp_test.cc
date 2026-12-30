@@ -45,6 +45,18 @@ TEST(GuestSetjmpArm64, LongjmpZeroReturnsOne) {
   EXPECT_EQ(SetjmpResultAfterLongjmp(0), 1u);
 }
 
+// If siglongjmp leaves a signal handler, other signals may still wait in the queue.
+TEST(GuestSetjmpArm64, SiglongjmpHasPendingSignalsChecked) {
+  for (bool save_sig_mask : {false, true}) {
+    ThreadState state{};
+    SetPendingSignalsStatusAtomic(state, kPendingSignalsEnabled);
+    uint64_t jmp_buf[32];
+    SaveRegsToJumpBuf(&state, jmp_buf, save_sig_mask);
+    RestoreRegsFromJumpBuf(&state, jmp_buf, 1);
+    EXPECT_EQ(ArePendingSignalsPresent(state), save_sig_mask);
+  }
+}
+
 }  // namespace
 
 }  // namespace berberis

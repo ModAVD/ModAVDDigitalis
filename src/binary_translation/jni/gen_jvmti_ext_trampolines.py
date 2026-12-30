@@ -71,8 +71,12 @@ def _gen_trampoline(out, decl):
         arg_name = f'arg_{i}'
 
         if p_type == 'const jvmtiHeapCallbacks*':
-            print(f'  auto host_callbacks_{i} = WrapGuestJvmtiHeapCallbacks({arg_name});', file=out)
-            call_args.append(f'&host_callbacks_{i}')
+            # The host reports null callbacks as an error.
+            print(f'  jvmtiHeapCallbacks host_callbacks_{i}{{}};', file=out)
+            print(f'  if ({arg_name} != nullptr) {{', file=out)
+            print(f'    host_callbacks_{i} = WrapGuestJvmtiHeapCallbacks({arg_name});', file=out)
+            print('  }', file=out)
+            call_args.append(f'{arg_name} != nullptr ? &host_callbacks_{i} : nullptr')
         # Add other special conversions here if needed.
         # For now, pass others directly (assuming GuestParamsValues handles simple types,
         # and we assume pointers are compatible or handled elsewhere).

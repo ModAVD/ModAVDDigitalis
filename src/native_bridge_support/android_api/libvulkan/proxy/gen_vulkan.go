@@ -1289,6 +1289,11 @@ func printGuestStructPointerConversionsType(w io.Writer, name string, typе cpp_
 	// We support extensions with data structures we are familiar with, but not unknown ones.
 	extensible_type := isExtensibleType(typе)
 
+	// Structures which are used for output are handed over in place if possible, see hasIdenticalLayout.
+	// So is the geometry of the acceleration structures: which member of its union is in use depends on geometryType,
+	// and it comes either as an array or as an array of pointers. The conversions below don't cover all of that.
+	pass_through := isInputCompatible(typе, host_arch, guest_arch) || hasIdenticalLayout(typе, host_arch, guest_arch)
+
 	_, err := fmt.Fprintf(w, `inline GuestType<%[1]s*>::GuestType(GuestType<%[1]s>* const& new_value) : value_(ToGuestAddr(new_value)) {}
 inline GuestType<%[1]s*>::GuestType(GuestType<%[1]s>*&& new_value) : value_(ToGuestAddr(new_value)) {}
 
@@ -1325,7 +1330,7 @@ inline GuestType<const %[1]s*>::GuestType(GuestType<%[1]s>*&& new_value) : value
 			holder = "std::unique_ptr<GuestHolderBase> extensions_;\n  "
 		}
 		holder += "GuestType<" + name + "> data_;"
-		if isInputCompatible(typе, host_arch, guest_arch) {
+		if pass_through {
 			_, err = fmt.Fprintf(w, `  friend GuestType<%[1]s*>;
 
  private:
@@ -1396,7 +1401,7 @@ inline GuestType<%[1]s*>::GuestType(%[1]s* const new_value, GuestType<%[1]s*>::G
 		if name == "VkCommandBufferBeginInfo" {
 			extra_holder_argument = "bool has_inheritance_info, "
 		}
-		if isInputCompatible(typе, host_arch, guest_arch) {
+		if pass_through {
 			_, err = fmt.Fprintf(w, `  friend %[1]s* ToHostType(const GuestType<%[1]s*>& new_value, GuestType<%[1]s*>::HostHolder& holder, bool& out_of_memory);
 
  private:
@@ -1456,7 +1461,7 @@ inline %[1]s* ToHostType(const GuestType<%[1]s*>& new_value, GuestType<%[1]s*>::
 			holder = "std::unique_ptr<GuestHolderBase> extensions_;\n  "
 		}
 		holder += "GuestType<" + name + ">* data_ = nullptr;"
-		if isInputCompatible(typе, host_arch, guest_arch) {
+		if pass_through {
 			_, err = fmt.Fprintf(w, `class GuestType<%[1]s*>::GuestArrayHolder {
  public:
   ~GuestArrayHolder();
@@ -1532,7 +1537,7 @@ inline GuestType<%[1]s*>::GuestType(%[1]s* const new_value, GuestType<%[1]s*>::G
 			holder = "std::unique_ptr<HostHolderBase> extensions_;\n  "
 		}
 		holder += name + "* data_ = nullptr;"
-		if isInputCompatible(typе, host_arch, guest_arch) {
+		if pass_through {
 			_, err = fmt.Fprintf(w, `class GuestType<%[1]s*>::HostArrayHolder {
  public:
   ~HostArrayHolder();
@@ -1606,7 +1611,7 @@ inline %[1]s* ToHostType(const GuestType<%[1]s*>& new_value, GuestType<%[1]s*>::
 
 	if conversion[name].need_const_convertor {
 		if name == "VkAccelerationStructureBuildGeometryInfoKHR" {
-			if isInputCompatible(typе, host_arch, guest_arch) {
+			if pass_through {
 				_, err = fmt.Fprintf(w, `class GuestType<const VkAccelerationStructureBuildGeometryInfoKHR*>::GuestHolder {
  public:
   friend GuestType<const VkAccelerationStructureBuildGeometryInfoKHR*>;
@@ -2073,7 +2078,7 @@ inline const %[1]s* ToHostType(const GuestType<const %[1]s*>& new_value, GuestTy
 
 	if conversion[name].need_const_array_convertor {
 		if name == "VkAccelerationStructureGeometryKHR" {
-			if isInputCompatible(typе, host_arch, guest_arch) {
+			if pass_through {
 				_, err = fmt.Fprintf(w, `class GuestType<const VkAccelerationStructureGeometryKHR*>::GuestArrayHolder {
  public:
   ~GuestArrayHolder();
@@ -2258,7 +2263,7 @@ inline const VkAccelerationStructureGeometryKHR* ToHostType(
 				return err
 			}
 		} else if name == "VkAccelerationStructureBuildGeometryInfoKHR" {
-			if isInputCompatible(typе, host_arch, guest_arch) {
+			if pass_through {
 				_, err = fmt.Fprintf(w, `class GuestType<const VkAccelerationStructureBuildGeometryInfoKHR*>::GuestArrayHolder {
  public:
   ~GuestArrayHolder();
@@ -3363,6 +3368,12 @@ func printGuestStructVerification(w io.Writer, sorted_type_names []string, types
 
 func printConvertOptionalStructures(w io.Writer, sorted_type_names []string, types map[string]cpp_types.Type, conversion map[string]*NeededConvertor, host_arch, guest_arch cpp_types.Arch) (err error) {
 	var compatible_structs []string
+	// The loader puts these two into the chain for the layers. vk.xml only has their numbers. They hold function
+	// pointers, so do not treat them like the other structures which we do not know.
+	incompatible_structs := []string{
+		"BERBERIS_VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO",
+		"BERBERIS_VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO",
+	}
 	var convert_guest_in_structure []string
 	var convert_host_in_structure []string
 	var convert_guest_out_structure []string
@@ -3378,8 +3389,10 @@ func printConvertOptionalStructures(w io.Writer, sorted_type_names []string, typ
 		optional_value := typе.(vulkan_xml.ExtendedStructInfo).OptionalValue()
 		if cpp_types.IsInputCompatible(typе, host_arch, guest_arch) {
 			compatible_structs = append(compatible_structs, "BERBERIS_"+optional_value)
+		} else {
+			incompatible_structs = append(incompatible_structs, "BERBERIS_"+optional_value)
 		}
-		if conversion[name].need_base_convertor {
+		if conversion[name].need_base_convertor && !hasIdenticalLayout(typе, host_arch, guest_arch) {
 			convert_guest_out_structure = append(convert_guest_out_structure, fmt.Sprintf(`      case %[1]s: {
         auto new_holder = new (std::nothrow) GuestType<%[2]s*>::HostHolder;
         if (new_holder == nullptr) {
@@ -3453,15 +3466,25 @@ func printConvertOptionalStructures(w io.Writer, sorted_type_names []string, typ
 		}
 	}
 
+	// An application may put structures of newer extensions into the chain and the driver must get to see them. With
+	// two LP64 ABIs they look the same for the guest and the host, so only the structures which are known to hold
+	// function pointers need a conversion. With other ABIs we can only pass on the structures which we know.
+	//
+	// Note: a structure which we do not know can't be copied, because we don't know its size. If something behind it in
+	// the chain needs a conversion then it is still left out. Only instance and device creation may have such chains.
+	var compatibility_cases string
+	if isLP64(host_arch) && isLP64(guest_arch) {
+		compatibility_cases = "      case " + strings.Join(incompatible_structs, ":\n      case ") + ":\n        return false;\n      default:\n        continue;"
+	} else {
+		compatibility_cases = "      case " + strings.Join(compatible_structs, ":\n      case ") + ":\n        continue;\n      default:\n        return false;"
+	}
+
 	_, err = fmt.Fprintf(w,
 		`
 bool AreAllOptionalStructuresCompatible(GuestType<const void*> head) {
   for (auto ptr = StaticCast<GuestType<const VkBaseInStructure*>>(head); ToGuestAddr(ptr) != kNullGuestAddr; ptr = ToHostAddr<GuestType<VkBaseInStructure>>(ToGuestAddr(ptr))->pNext) {
     switch (VkStructureType(ToHostAddr<GuestType<const VkBaseInStructure>>(ToGuestAddr(ptr))->sType)) {
-      case %[1]s:
-        continue;
-      default:
-        return false;
+%[1]s
     }
   }
   return true;
@@ -3470,10 +3493,7 @@ bool AreAllOptionalStructuresCompatible(GuestType<const void*> head) {
 bool AreAllOptionalStructuresCompatible(GuestType<void*> head) {
   for (auto ptr = StaticCast<GuestType<VkBaseOutStructure*>>(head); ToGuestAddr(ptr) != kNullGuestAddr; ptr = ToHostAddr<GuestType<VkBaseOutStructure>>(ToGuestAddr(ptr))->pNext) {
     switch (VkStructureType(ToHostAddr<GuestType<VkBaseOutStructure>>(ToGuestAddr(ptr))->sType)) {
-      case %[1]s:
-        continue;
-      default:
-        return false;
+%[1]s
     }
   }
   return true;
@@ -3482,10 +3502,7 @@ bool AreAllOptionalStructuresCompatible(GuestType<void*> head) {
 bool AreAllOptionalStructuresCompatible(const void* head) {
   for (auto* ptr = static_cast<const VkBaseInStructure*>(head); ptr != nullptr; ptr = ptr->pNext) {
     switch (ptr->sType) {
-      case %[1]s:
-        continue;
-      default:
-        return false;
+%[1]s
     }
   }
   return true;
@@ -3494,10 +3511,7 @@ bool AreAllOptionalStructuresCompatible(const void* head) {
 bool AreAllOptionalStructuresCompatible(void* head) {
   for (auto* ptr = static_cast<VkBaseOutStructure*>(head); ptr != nullptr; ptr = ptr->pNext) {
     switch (ptr->sType) {
-      case %[1]s:
-        continue;
-      default:
-        return false;
+%[1]s
     }
   }
   return true;
@@ -3517,7 +3531,7 @@ const void* ConvertOptionalStructures(GuestType<const void*> head, std::unique_p
   return nullptr;
 }
 
-void* ConvertOptionalStructures(GuestType<void*> head, std::unique_ptr<HostHolderBase>& holder, bool& out_of_memory) {
+void* ConvertOptionalStructures(GuestType<void*> head, [[maybe_unused]] std::unique_ptr<HostHolderBase>& holder, [[maybe_unused]] bool& out_of_memory) {
   if (AreAllOptionalStructuresCompatible(head)) {
     return ToHostAddr(head);
   }
@@ -3545,7 +3559,7 @@ GuestType<const void*> ConvertOptionalStructures(const void* head, std::unique_p
   return GuestType<const void*>(nullptr);
 }
 
-GuestType<void*> ConvertOptionalStructures(void* head, std::unique_ptr<GuestHolderBase>& holder, bool& out_of_memory) {
+GuestType<void*> ConvertOptionalStructures(void* head, [[maybe_unused]] std::unique_ptr<GuestHolderBase>& holder, [[maybe_unused]] bool& out_of_memory) {
   if (AreAllOptionalStructuresCompatible(head)) {
     return GuestType<void*>(head);
   }
@@ -3560,7 +3574,7 @@ GuestType<void*> ConvertOptionalStructures(void* head, std::unique_ptr<GuestHold
 }
 
 `,
-		strings.Join(compatible_structs, ":\n      case "),
+		compatibility_cases,
 		strings.Join(convert_guest_in_structure, ""),
 		strings.Join(convert_guest_out_structure, ""),
 		strings.Join(convert_host_in_structure, ""),
@@ -3627,7 +3641,7 @@ func printCustomTrampolies(w io.Writer, sorted_command_names []string, commands 
 		_, err = fmt.Fprintf(w, `void DoCustomTrampolineWithThunk_%[1]s(HostCode callee, ProcessState* state) {
   PFN_%[1]s callee_function = AsFuncPtr(callee);
   auto [%[3]s_guest] = GuestParamsValues<PFN_%[1]s%[2]s>(state);
-  [[maybe_unused]] bool out_of_memory;
+  [[maybe_unused]] bool out_of_memory = false;
   %[5]s;
   %[6]scallee_function(%[4]s_host);
 }
@@ -3689,7 +3703,7 @@ func printCustomGuestRunners(w io.Writer, sorted_command_names []string, command
 		_, err = fmt.Fprintf(w, `void RunGuest_%[1]s(GuestAddr pc, GuestArgumentBuffer* buf) {
   auto [%[3]s_host] = HostArgumentsValues<PFN_%[1]s>(buf);
   {
-    [[maybe_unused]] bool out_of_memory;
+    [[maybe_unused]] bool out_of_memory = false;
     auto [%[2]s_guest] = GuestArgumentsReferences<PFN_%[1]s>(buf);
     %[4]s;
     RunGuestCall(pc, buf);
@@ -3893,6 +3907,21 @@ func isInputCompatible(typе cpp_types.Type, host_arch, guest_arch cpp_types.Arc
 		return false
 	}
 	return cpp_types.IsInputCompatible(typе, host_arch, guest_arch)
+}
+
+func isLP64(arch cpp_types.Arch) bool {
+	return cpp_types.PointerType(cpp_types.VoidType).Bits(arch) == 64
+}
+
+// isInputCompatible rejects every extensible structure, because its chain may hold something which needs a conversion.
+//
+// This one tells whether the structure itself, and everything it points to, is the same for the guest and the host.
+// Vulkan allows a structure with a function pointer only in the chains of VkInstanceCreateInfo and VkDeviceCreateInfo.
+// Any other structure with identical layout can be used in place, like the structures without a chain. That matters for
+// output: a copy would have to carry input members to the callee, bring everything back, including the pointers which
+// the callee has stored, and leave optional parameters alone.
+func hasIdenticalLayout(typе cpp_types.Type, host_arch, guest_arch cpp_types.Arch) bool {
+	return isLP64(host_arch) && isLP64(guest_arch) && cpp_types.IsInputCompatible(typе, host_arch, guest_arch)
 }
 
 func isExtensibleType(typе cpp_types.Type) bool {

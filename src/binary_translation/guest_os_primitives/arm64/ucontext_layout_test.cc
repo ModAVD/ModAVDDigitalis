@@ -62,6 +62,8 @@ constexpr size_t kFpsimdFpsrOff = 8;
 constexpr size_t kFpsimdFpcrOff = 12;
 constexpr size_t kFpsimdVregsOff = 16;
 constexpr size_t kFpsimdContextSize = 528;
+// Not Bionic's: what GuestContext::SaveHostPart adds behind the empty record.
+constexpr size_t kHostPartOff = 544;
 constexpr uint32_t kFpsimdMagic = 0x46508001U;
 
 // Helper: byte-precise read at a known offset within an arbitrary-aligned
@@ -184,6 +186,68 @@ TEST(UContextLayout, RestoreRoundTrip) {
   EXPECT_EQ(restored.cached_fpcr, orig.cached_fpcr) << "fpcr round-trip";
   for (size_t i = 0; i < 32; ++i) {
     EXPECT_EQ(restored.v[i], orig.v[i]) << "v[" << i << "] round-trip";
+  }
+}
+
+// The guest only has the ucontext. Everything else comes back with it, or from the current state if
+// the handler has replaced it by a ucontext of its own.
+TEST(UContextLayout, LoadTakesHostPartFromUcontext) {
+  CPUState orig{};
+  FillCpuState(&orig);
+  orig.reservation_address = 0x1230;
+  orig.reservation_value = 0x4567;
+  const uint32_t test_mxcsr = _mm_getcsr();
+  constexpr uint32_t kMxcsr = _MM_MASK_MASK | _MM_ROUND_UP | _MM_EXCEPT_INEXACT;
+  _mm_setcsr(kMxcsr);
+  GuestContext ctx;
+  ctx.Save(&orig);
+  ctx.SaveHostPart();
+  alignas(16) uint8_t frame[sizeof(GuestContext)];
+  std::memcpy(frame, ctx.ptr(), ctx.size());
+  uint8_t* reserved = frame + kUcMcontextOff + kReservedOff;
+  EXPECT_EQ(ReadAt<uint64_t>(reserved, kFpsimdContextSize), 0u) << "readers must stop here";
+
+  CPUState current{};
+  current.reservation_address = 0x89a0;
+  _mm_setcsr(_MM_MASK_MASK | _MM_ROUND_DOWN);
+  CPUState restored = current;
+  GuestContext loaded;
+  loaded.Load(frame, &current);
+  loaded.Restore(&restored);
+  const uint32_t mxcsr = _mm_getcsr();
+
+  // Reserved bits set, exceptions unmasked.
+  const uint32_t bad_mxcsr = 0xdead0000u | _MM_ROUND_UP;
+  std::memcpy(reserved + kHostPartOff + 8, &bad_mxcsr, sizeof(bad_mxcsr));
+  CPUState restored_bad_mxcsr = current;
+  GuestContext loaded_bad_mxcsr;
+  loaded_bad_mxcsr.Load(frame, &current);
+  loaded_bad_mxcsr.Restore(&restored_bad_mxcsr);
+  const uint32_t mxcsr_repaired = _mm_getcsr();
+
+  std::memset(reserved + kFpsimdContextSize, 0, 4096 - kFpsimdContextSize);
+  _mm_setcsr(_MM_MASK_MASK | _MM_ROUND_NEAREST);
+  CPUState restored_guest_part = current;
+  GuestContext loaded_guest_part;
+  loaded_guest_part.Load(frame, &current);
+  loaded_guest_part.Restore(&restored_guest_part);
+  const uint32_t mxcsr_guest_part = _mm_getcsr();
+  _mm_setcsr(test_mxcsr);
+
+  EXPECT_EQ(mxcsr, kMxcsr);
+  EXPECT_EQ(mxcsr_repaired, static_cast<uint32_t>(_MM_MASK_MASK | _MM_ROUND_UP));
+  EXPECT_EQ(restored.reservation_address, orig.reservation_address);
+  EXPECT_TRUE(restored.reservation_value == orig.reservation_value);
+  // FPCR changes from 0 to rounding toward zero and FZ.
+  EXPECT_EQ(mxcsr_guest_part, HostMxcsrWithGuestFpcr(_MM_MASK_MASK, orig.cached_fpcr));
+  EXPECT_EQ(restored_guest_part.reservation_address, current.reservation_address);
+  for (const CPUState& cpu : {restored, restored_guest_part}) {
+    EXPECT_EQ(cpu.x[30], orig.x[30]);
+    EXPECT_EQ(cpu.sp, orig.sp);
+    EXPECT_EQ(cpu.insn_addr, orig.insn_addr);
+    EXPECT_EQ(cpu.flags, orig.flags);
+    EXPECT_EQ(cpu.cached_fpcr, orig.cached_fpcr);
+    EXPECT_TRUE(cpu.v[31] == orig.v[31]);
   }
 }
 

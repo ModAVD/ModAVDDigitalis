@@ -42,7 +42,8 @@ Guest_ANativeActivityCallbacks* GetGuestCallbacks(Guest_ANativeActivity* activit
 }
 
 Guest_ANativeActivity* AllocGuestNativeActivity() {
-  Guest_ANativeActivity* guest_activity = new Guest_ANativeActivity;
+  // Zeroed, as on a device: the app may look at `instance` before it sets it.
+  Guest_ANativeActivity* guest_activity = new Guest_ANativeActivity();
   Guest_ANativeActivityCallbacks* guest_callbacks = new Guest_ANativeActivityCallbacks;
   memset(guest_callbacks, 0, sizeof(*guest_callbacks));
   guest_activity->callbacks = ToGuestAddr(guest_callbacks);
