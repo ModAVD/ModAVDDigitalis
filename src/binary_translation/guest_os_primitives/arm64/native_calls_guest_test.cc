@@ -1165,6 +1165,104 @@ TEST(NativeCallsGuest, OnlyMarksTheInnermostCall) {
   });
 }
 
+// --- Which calls are taken over ---
+
+// What the first fault that is no call has to look like.
+struct ExpectedFault {
+  int num_redirected;  // Calls that are taken over before it.
+  int code;
+  const void* addr;
+  bool is_fetch;  // Of an instruction. Then addr is the pc.
+};
+
+ExpectedFault g_expected_fault;
+int g_num_redirected;
+int g_num_rejected;
+struct sigaction g_next_action;
+
+// Runs before the handler of Berberis and asks RedirectNativeCallToGuest itself. That a process
+// dies of SIGSEGV does not tell whether the fault was left alone, or taken for a call that crashed
+// then.
+void WatchRedirect(int sig, siginfo_t* info, void* context) {
+  auto& gregs = static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
+  gregset_t expected_gregs;
+  memcpy(expected_gregs, gregs, sizeof(gregs));
+  const auto pc = static_cast<uintptr_t>(gregs[REG_RIP]);
+  const int old_errno = errno;
+  constexpr int kErrno = 4321;
+  errno = kErrno;
+
+  const bool redirected = RedirectNativeCallToGuest(sig, info, context);
+  REQUIRE(errno == kErrno);
+  errno = old_errno;
+  if (redirected) {
+    expected_gregs[REG_R11] = pc;
+    expected_gregs[REG_RIP] = reinterpret_cast<greg_t>(&berberis_entry_NativeCallsGuest);
+  }
+  REQUIRE(memcmp(gregs, expected_gregs, sizeof(gregs)) == 0);
+  if (redirected) {
+    g_num_redirected++;
+    REQUIRE(g_num_redirected <= g_expected_fault.num_redirected);
+    return;
+  }
+
+  if (g_num_rejected++ == 0) {
+    REQUIRE(g_num_redirected == g_expected_fault.num_redirected);
+    REQUIRE(info->si_code == g_expected_fault.code);
+    REQUIRE(info->si_addr == g_expected_fault.addr);
+    REQUIRE((pc == reinterpret_cast<uintptr_t>(info->si_addr)) == g_expected_fault.is_fetch);
+    fprintf(stderr, "left alone\n");
+  }
+  g_next_action.sa_sigaction(sig, info, context);
+}
+
+// Call after InitBerberis.
+void WatchRedirects(const ExpectedFault& expected_fault) {
+  g_expected_fault = expected_fault;
+  REQUIRE(sigaction(SIGSEGV, nullptr, &g_next_action) == 0);
+  REQUIRE((g_next_action.sa_flags & SA_SIGINFO) != 0);
+  struct sigaction action = g_next_action;
+  action.sa_sigaction = WatchRedirect;
+  REQUIRE(sigaction(SIGSEGV, &action, nullptr) == 0);
+}
+
+TEST(NativeCallsGuest, EachCallIsTakenOverOnce) {
+  EXPECT_SUCCESS([] {
+    InitBerberis();
+    SetExecutable(kAdd);
+    WatchRedirects({.num_redirected = 5});
+    for (uint64_t i = 0; i < 5; i++) {
+      REQUIRE(InGot<AddFunc>(kAdd)(i, 10) == i + 10);
+      REQUIRE(g_num_redirected == static_cast<int>(i + 1));
+    }
+    REQUIRE(g_num_rejected == 0);
+    _exit(0);
+  });
+}
+
+// A wrong address that is one of guest code cannot be told from the right one. It is as on a
+// device: whatever is there runs.
+TEST(NativeCallsGuest, AnyInstructionCanBeCalled) {
+  EXPECT_SUCCESS([] {
+    InitBerberis();
+    SetExecutable(kAdd);
+    WatchRedirects({.num_redirected = 1});
+    REQUIRE(InGot<AddFunc>(&kAdd[1])(3, 4) == 3);  // Only the ret.
+    REQUIRE(g_num_redirected == 1 && g_num_rejected == 0);
+    _exit(0);
+  });
+  EXPECT_EXIT(([] {
+                InitBerberis();
+                alignas(8) static const uint32_t undefined[] = {0, 0};  // udf #0
+                SetExecutable(undefined);
+                WatchRedirects({.num_redirected = 1});
+                InGot<void()>(undefined)();
+                _exit(0);
+              }()),
+              ::testing::KilledBySignal(SIGILL),
+              "");
+}
+
 // --- Everything else is an error as before ---
 
 void* MapPage(int prot) {
@@ -1178,13 +1276,16 @@ void* MapPage(int prot) {
   return page;
 }
 
+// The code has to call WatchRedirects. The process dies of the fault that this expects.
 #define EXPECT_SEGV(...) \
-  EXPECT_EXIT(((__VA_ARGS__)(), _exit(0)), ::testing::KilledBySignal(SIGSEGV), "")
+  EXPECT_EXIT(((__VA_ARGS__)(), _exit(0)), ::testing::KilledBySignal(SIGSEGV), "left alone\n")
 
 TEST(NativeCallsGuest, DataIsNoFunction) {
   EXPECT_SEGV([] {
     InitBerberis();
-    InGot<void()>(MapPage(PROT_READ))();
+    void* page = MapPage(PROT_READ);
+    WatchRedirects({.code = SEGV_ACCERR, .addr = page, .is_fetch = true});
+    InGot<void()>(page)();
   });
 }
 
@@ -1194,10 +1295,15 @@ TEST(NativeCallsGuest, UnmappedMemoryIsNoFunction) {
     void* page = MapPage(PROT_READ);
     GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(page), getpagesize());
     munmap(page, getpagesize());
+    WatchRedirects({.code = SEGV_MAPERR, .addr = page, .is_fetch = true});
     InGot<void()>(page)();
   });
+}
+
+TEST(NativeCallsGuest, NullIsNoFunction) {
   EXPECT_SEGV([] {
     InitBerberis();
+    WatchRedirects({.code = SEGV_MAPERR, .addr = nullptr, .is_fetch = true});
     InGot<void()>(nullptr)();
   });
 }
@@ -1207,6 +1313,7 @@ TEST(NativeCallsGuest, MisalignedAddressIsNoFunction) {
     InitBerberis();
     char* page = static_cast<char*>(MapPage(PROT_READ));
     GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(page), getpagesize());
+    WatchRedirects({.code = SEGV_ACCERR, .addr = page + 2, .is_fetch = true});
     InGot<void()>(page + 2)();
   });
 }
@@ -1216,6 +1323,7 @@ TEST(NativeCallsGuest, DataAccessIsNoCall) {
     InitBerberis();
     char* page = static_cast<char*>(MapPage(PROT_READ));
     GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(page), getpagesize());
+    WatchRedirects({.code = SEGV_ACCERR, .addr = page});
     *static_cast<volatile char*>(page) = 1;
   });
 }
@@ -1231,17 +1339,42 @@ TEST(NativeCallsGuest, ReturnIsNoCall) {
   EXPECT_SEGV([] {
     InitBerberis();
     SetExecutable(kAdd);
+    WatchRedirects({.code = SEGV_ACCERR, .addr = kAdd, .is_fetch = true});
     ReturnTo(kAdd, 0);
   });
   EXPECT_SEGV([] {
     InitBerberis();
     SetExecutable(kAdd);
     static const uint8_t data[64] = {};
+    WatchRedirects({.code = SEGV_ACCERR, .addr = kAdd, .is_fetch = true});
     ReturnTo(kAdd, ToGuestAddr(&data[32]));
   });
 }
 
-// A guest function that crashes does so after it has been called by address, too.
+// Translated code goes to guest code through the translation cache. If it ends up at the address
+// itself, it is broken.
+TEST(NativeCallsGuest, TranslatedCodeDoesNotCallByAddress) {
+  EXPECT_SUCCESS([] {
+    InitBerberis();
+    SetExecutable(kAdd);
+    static ThreadState* state = GetCurrentGuestThread()->state();
+    REQUIRE(sigaction(SIGSEGV, nullptr, &g_next_action) == 0);
+    struct sigaction action = g_next_action;
+    action.sa_sigaction = [](int sig, siginfo_t* info, void* context) {
+      SetResidence(*state, kInsideGeneratedCode);
+      REQUIRE(!RedirectNativeCallToGuest(sig, info, context));
+      // The very same fault is a call otherwise.
+      SetResidence(*state, kOutsideGeneratedCode);
+      REQUIRE(RedirectNativeCallToGuest(sig, info, context));
+    };
+    REQUIRE(sigaction(SIGSEGV, &action, nullptr) == 0);
+    REQUIRE(InGot<AddFunc>(kAdd)(3, 4) == 7);
+    _exit(0);
+  });
+}
+
+// A guest function that crashes does so after it has been called by address, too. The fault is the
+// one of its load.
 TEST(NativeCallsGuest, CrashInGuestFunction) {
   EXPECT_SEGV([] {
     InitBerberis();
@@ -1250,10 +1383,10 @@ TEST(NativeCallsGuest, CrashInGuestFunction) {
         0xd65f03c0,  // ret
     };
     SetExecutable(load);
+    WatchRedirects({.num_redirected = 1, .code = SEGV_MAPERR, .addr = reinterpret_cast<void*>(16)});
     InGot<uint64_t(uint64_t)>(load)(16);
   });
 }
-
 }  // namespace
 
 }  // namespace berberis

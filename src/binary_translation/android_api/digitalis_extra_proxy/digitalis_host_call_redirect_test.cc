@@ -181,7 +181,11 @@ TEST(DigitalisHostCallRedirect, GuestFunctionsInGotOfHostLibrary) {
   EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
 }
 
+int g_num_host_calls;
+
 int HostFunction() {
+  g_num_host_calls++;
+  REQUIRE(g_num_host_calls <= 2);  // See below.
   return 42;
 }
 
@@ -202,10 +206,12 @@ TEST(DigitalisHostCallRedirect, OtherGuestFunctionsCannotCallHostFunctions) {
     int (*volatile by_address)() = reinterpret_cast<int (*)()>(code);
     REQUIRE(by_address() == 42);
     REQUIRE(by_address() == 42);  // Remembers the function.
+    REQUIRE(g_num_host_calls == 2);
+    fprintf(stderr, "now by the guest\n");
     GuestCall().RunVoid(ToGuestAddr(code));
     _exit(0);
   };
-  EXPECT_EXIT(run(), ::testing::KilledBySignal(SIGSEGV), "");
+  EXPECT_EXIT(run(), ::testing::KilledBySignal(SIGSEGV), "now by the guest\n");
 }
 
 }  // namespace
