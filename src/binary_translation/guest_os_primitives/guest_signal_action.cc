@@ -236,4 +236,29 @@ bool GuestSignalAction::Change(int sig,
   return true;
 }
 
+// region digitalis
+bool GuestSignalAction::ChangeGuestOnly(int sig,
+                                        const Guest_sigaction* new_sa,
+                                        Guest_sigaction* old_sa,
+                                        int* error) {
+  // new_sa and old_sa might point to the same object here, too.
+  Guest_sigaction saved_new_sa{};
+  if (new_sa) {
+    saved_new_sa = *new_sa;
+  }
+  if (!Change(sig, nullptr, nullptr, old_sa, error)) {
+    return false;
+  }
+  if (new_sa) {
+    HostStructSigaction unused{};
+    if (ConvertGuestSigactionToHost(&saved_new_sa, nullptr, &unused)) {
+      Claim(&saved_new_sa);
+    } else {
+      Unclaim();
+    }
+  }
+  return true;
+}
+// endregion
+
 }  // namespace berberis

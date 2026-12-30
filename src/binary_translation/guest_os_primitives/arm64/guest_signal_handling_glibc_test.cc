@@ -915,6 +915,76 @@ TEST(GuestSignalHandlingGlibcTest, AutodisarmedAltStackComesBack) {
   }
 }
 
+// abort() of guest code gets to the guest's handler. The action of the host stays, so that a failed
+// check of the translator ends and is reported as if there was no such handler.
+TEST(GuestSignalHandlingGlibcTest, GuestHandlesItsOwnAbort) {
+  auto run = [] {
+    InitBerberis();
+    alignas(16) static const uint32_t handler[] = {
+        0xf94002a9,  // ldr x9, [x21]
+        0x91000529,  // add x9, x9, #1
+        0xf90002a9,  // str x9, [x21] (handled)
+        0xb9400829,  // ldr w9, [x1, #8] (si_code)
+        0xf90022a9,  // str x9, [x21, #64]
+        0xd65f03c0,  // ret
+    };
+    alignas(16) static const uint32_t code[] = {
+        0xa9bf7bfd,  // stp x29, x30, [sp, #-16]!
+        0x910003fd,  // mov x29, sp
+        0xaa0503f5,  // mov x21, x5
+        0xaa0003e8,  // mov x8, x0
+        0xaa0103e0,  // mov x0, x1
+        0xaa0203e1,  // mov x1, x2
+        0xaa0303e2,  // mov x2, x3
+        0xaa0403e3,  // mov x3, x4
+        0xd4000001,  // svc #0
+        0xa8c17bfd,  // ldp x29, x30, [sp], #16
+        0xd65f03c0,  // ret
+    };
+    ScopedExecutableCode exec_handler(handler, sizeof(handler));
+    ScopedExecutableCode exec_code(code, sizeof(code));
+    struct sigaction host_before{}, host_after{};
+    sigaction(SIGABRT, nullptr, &host_before);
+    siginfo_t info{};
+    info.si_code = SI_QUEUE;
+    struct Call {
+      uint64_t nr;
+      int si_code;
+    };
+    bool ok = true;
+    // tgkill, and rt_tgsigqueueinfo, which bionic's abort() uses.
+    for (const Call& call : {Call{131, SI_TKILL}, Call{240, SI_QUEUE}}) {
+      for (unsigned long flags : {0ul, static_cast<unsigned long>(SA_RESETHAND)}) {
+        Guest_sigaction action{}, now{};
+        action.guest_sa_sigaction = ToGuestAddr(&handler[0]);
+        action.sa_flags = SA_SIGINFO | flags;
+        int err = 0;
+        ok &= SetGuestSignalHandler(SIGABRT, &action, nullptr, &err);
+        ok &= SetGuestSignalHandler(SIGABRT, nullptr, &now, &err);
+        ok &= now.guest_sa_sigaction == action.guest_sa_sigaction;
+        ok &= now.sa_flags == action.sa_flags;
+        SignalRun result{};
+        GuestCall guest_call;
+        guest_call.AddArgInt64(call.nr);
+        guest_call.AddArgInt64(getpid());
+        guest_call.AddArgInt64(GettidSyscall());
+        guest_call.AddArgInt64(SIGABRT);
+        guest_call.AddArgGuestAddr(ToGuestAddr(&info));
+        guest_call.AddArgGuestAddr(ToGuestAddr(&result));
+        ok &= guest_call.RunResInt64(ToGuestAddr(&code[0])) == 0;
+        ok &= result.handled == 1;
+        ok &= result.seen[0] == static_cast<uint32_t>(call.si_code);
+        ok &= SetGuestSignalHandler(SIGABRT, nullptr, &now, &err);
+        ok &= (now.guest_sa_sigaction == action.guest_sa_sigaction) == (flags == 0);
+      }
+    }
+    sigaction(SIGABRT, nullptr, &host_after);
+    ok &= host_before.sa_handler == host_after.sa_handler;
+    _exit(ok ? 0 : 1);
+  };
+  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+}
+
 }  // namespace
 
 }  // namespace berberis

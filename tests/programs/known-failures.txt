@@ -38,8 +38,6 @@ last-clock-bad-output/clock_gettime/900/t0/r0 interpret-only -14 guest-signal:11
 last-futex-bad-pointer/futex/900/t0/r0 interpret-only -14 guest-signal:11@0x1000/exit:-11 fork run 52666806088: The futex word is read through the guest's pointer without a check.
 last-sigaction-bad-new/rt_sigaction/900/t0/r0 interpret-only -14 exit:-11 fork run 52666806088: The new action is read through the guest's pointer without a check.
 last-sigaction-bad-old/rt_sigaction/900/t0/r0 interpret-only -14 exit:-11 fork run 52666806088: The old action is stored through the guest's pointer without a check.
-last-abort-handler/rt_sigaction/901/t0/r0 interpret-only 1 0 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
-last-abort-handler/rt_sigaction/902/t0/r0 interpret-only 18688 6 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
 last-altstack-bad-new/sigaltstack/900/t0/r0 interpret-only -14 exit:-11 fork run 52666806088: The new stack is read through the guest's pointer without a check.
 last-altstack-bad-old/sigaltstack/900/t0/r0 interpret-only -14 exit:-11 fork run 52666806088: The old stack is stored through the guest's pointer without a check.
 last-exec-bad-environment/execve/900/t0/r0 interpret-only -14 guest-signal:11@0x8/exit:-11 fork run 52666806088: The environment is read through the guest's pointer without a check.
@@ -70,8 +68,6 @@ last-clock-bad-output/clock_gettime/900/t0/r0 lite-translate-or-interpret -14 gu
 last-futex-bad-pointer/futex/900/t0/r0 lite-translate-or-interpret -14 guest-signal:11@0x1000/exit:-11 fork run 52666806088: The futex word is read through the guest's pointer without a check.
 last-sigaction-bad-new/rt_sigaction/900/t0/r0 lite-translate-or-interpret -14 exit:-11 fork run 52666806088: The new action is read through the guest's pointer without a check.
 last-sigaction-bad-old/rt_sigaction/900/t0/r0 lite-translate-or-interpret -14 exit:-11 fork run 52666806088: The old action is stored through the guest's pointer without a check.
-last-abort-handler/rt_sigaction/901/t0/r0 lite-translate-or-interpret 1 0 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
-last-abort-handler/rt_sigaction/902/t0/r0 lite-translate-or-interpret 18688 6 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
 last-altstack-bad-new/sigaltstack/900/t0/r0 lite-translate-or-interpret -14 exit:-11 fork run 52666806088: The new stack is read through the guest's pointer without a check.
 last-altstack-bad-old/sigaltstack/900/t0/r0 lite-translate-or-interpret -14 exit:-11 fork run 52666806088: The old stack is stored through the guest's pointer without a check.
 last-exec-bad-environment/execve/900/t0/r0 lite-translate-or-interpret -14 guest-signal:11@0x8/exit:-11 fork run 52666806088: The environment is read through the guest's pointer without a check.
@@ -102,8 +98,6 @@ last-clock-bad-output/clock_gettime/900/t0/r0 two-gear -14 guest-signal:11@0x1/e
 last-futex-bad-pointer/futex/900/t0/r0 two-gear -14 guest-signal:11@0x1000/exit:-11 fork run 52666806088: The futex word is read through the guest's pointer without a check.
 last-sigaction-bad-new/rt_sigaction/900/t0/r0 two-gear -14 exit:-11 fork run 52666806088: The new action is read through the guest's pointer without a check.
 last-sigaction-bad-old/rt_sigaction/900/t0/r0 two-gear -14 exit:-11 fork run 52666806088: The old action is stored through the guest's pointer without a check.
-last-abort-handler/rt_sigaction/901/t0/r0 two-gear 1 0 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
-last-abort-handler/rt_sigaction/902/t0/r0 two-gear 18688 6 fork run 52666806088: A handler for SIGABRT is accepted and not installed.
 last-altstack-bad-new/sigaltstack/900/t0/r0 two-gear -14 exit:-11 fork run 52666806088: The new stack is read through the guest's pointer without a check.
 last-altstack-bad-old/sigaltstack/900/t0/r0 two-gear -14 exit:-11 fork run 52666806088: The old stack is stored through the guest's pointer without a check.
 last-exec-bad-environment/execve/900/t0/r0 two-gear -14 guest-signal:11@0x8/exit:-11 fork run 52666806088: The environment is read through the guest's pointer without a check.

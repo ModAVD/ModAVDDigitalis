@@ -50,6 +50,13 @@ class GuestSignalAction {
   }
 
   // region digitalis
+  // Like Change for a signal whose host action must stay as it is. So only a guest handler can be
+  // set, and who sends the signal has to look for it here. Anything else takes the handler away.
+  bool ChangeGuestOnly(int sig,
+                       const Guest_sigaction* new_sa,
+                       Guest_sigaction* old_sa,
+                       int* error);
+
   // Returns guest action if a handler is registered, nullptr otherwise.
   // Unlike GetClaimedGuestAction(), this does not CHECK-fail for unclaimed signals,
   // allowing callers to apply the kernel default action instead.

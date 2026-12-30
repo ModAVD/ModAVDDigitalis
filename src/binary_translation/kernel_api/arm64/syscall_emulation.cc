@@ -46,6 +46,7 @@
 #include "berberis/kernel_api/syscall_emulation_common.h"
 
 #include "berberis/guest_os_primitives/gen_syscall_numbers.h"
+#include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/scoped_pending_signals.h"
 #include "berberis/runtime_library/runtime_library.h"
 
@@ -223,6 +224,42 @@ long RunGuestSyscall___NR_openat2(long arg_1, long arg_2, long arg_3, long arg_4
 #error "Unsupported host arch"
 #endif
 
+// SIGABRT that the guest sends to its own thread, as abort() does. Returns false for everything
+// else, and if the guest has no handler for it.
+bool RaiseOwnAbortInGuest(ThreadState* state) {
+  auto& x = state->cpu.x;
+  const auto nr = x[8];
+  const bool has_tgid = nr == GUEST_NR_tgkill || nr == GUEST_NR_rt_tgsigqueueinfo;
+  if (static_cast<int>(x[has_tgid ? 2 : 1]) != SIGABRT) {
+    return false;
+  }
+  ScopedErrno scoped_errno;
+  const pid_t pid = GetpidSyscall();
+  const pid_t tid = GettidSyscall();
+  if (static_cast<pid_t>(x[0]) != (nr == GUEST_NR_tkill ? tid : pid) ||
+      (has_tgid && static_cast<pid_t>(x[1]) != tid)) {
+    return false;
+  }
+  siginfo_t info{};
+  if (nr == GUEST_NR_rt_tgsigqueueinfo) {
+    const iovec local{&info, sizeof(info)};
+    const iovec remote{std::bit_cast<void*>(x[3]), sizeof(info)};
+    if (process_vm_readv(tid, &local, 1, &remote, 1, 0) != static_cast<ssize_t>(sizeof(info))) {
+      return false;
+    }
+  } else {
+    info.si_code = nr == GUEST_NR_kill ? int{SI_USER} : int{SI_TKILL};
+    info.si_pid = pid;
+    info.si_uid = getuid();
+  }
+  info.si_signo = SIGABRT;
+  if (!RaiseAbortInGuest(state->thread, info)) {
+    return false;
+  }
+  x[0] = 0;
+  return true;
+}
+
 }  // namespace
 
 void RunGuestSyscall(ThreadState* state) {
@@ -237,7 +274,11 @@ void RunGuestSyscall(ThreadState* state) {
     state->thread->RequestSigreturn();
     return;
   }
-  if (nr != GUEST_NR_kill && nr != GUEST_NR_tkill && nr != GUEST_NR_tgkill) {
+  const bool is_kill = nr == GUEST_NR_kill || nr == GUEST_NR_tkill || nr == GUEST_NR_tgkill;
+  if ((is_kill || nr == GUEST_NR_rt_tgsigqueueinfo) && RaiseOwnAbortInGuest(state)) {
+    return;
+  }
+  if (!is_kill) {
     disabler.emplace(state->thread);
   }
   ScopedErrno scoped_errno;

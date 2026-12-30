@@ -107,6 +107,12 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context);
 // The kernel resets a one-shot action on signal entry, together with choosing it. Only the handler
 // changes, the flags and the mask stay. Call with the lock of the actions.
 bool ResetHandler(GuestSignalAction& entry, int signal) {
+  if (signal == SIGABRT) {
+    // The host does not have this handler, see SetGuestSignalHandler.
+    const Guest_sigaction reset{};
+    int error;
+    return entry.ChangeGuestOnly(signal, &reset, nullptr, &error);
+  }
   // In an app some signals, SIGSEGV for one, belong to ART's libsigchain, which passes them on to
   // the app's action and ignores SA_RESETHAND. So on a device such a handler stays, and here it
   // has to stay as well: libsigchain would call the null handler. Its sigaction() shows the app's
@@ -896,6 +902,20 @@ bool SetGuestSignalHandler(int signal,
     return false;
   }
 
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  if (signal == SIGABRT) {
+    // The host keeps its own action, whatever the guest sets. So a failed check of the translator
+    // or of other host code is always reported, and not by guest code that may need what is broken.
+    // The guest's handler gets the signals that the guest sends, see RaiseAbortInGuest.
+    ScopedSignalBlocker signal_blocker;
+    std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
+    GuestSignalAction& action = GetCurrentGuestThread()->GetSignalActionsTable()->at(signal - 1);
+    return action.ChangeGuestOnly(signal, act, old_act, error);
+  }
+#endif
+  // endregion
+
   if (act && IsReservedSignal(signal)) {
     TRACE("sigaction for reserved signal %d not set", signal);
     act = nullptr;
@@ -911,6 +931,21 @@ bool SetGuestSignalHandler(int signal,
 }
 
 // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+bool RaiseAbortInGuest(GuestThread* thread, const siginfo_t& info) {
+  {
+    ScopedSignalBlocker blocked;
+    std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
+    if (sigismember(blocked.old_mask(), SIGABRT) ||
+        thread->GetSignalActionsTable()->at(SIGABRT - 1).TryGetGuestAction() == nullptr) {
+      return false;
+    }
+  }
+  thread->EnqueueSignalFromHost(info, nullptr);
+  return true;
+}
+#endif
+
 void LockSignalActionsForFork() {
   GetSignalActionsGuardMutex()->lock();
 }
