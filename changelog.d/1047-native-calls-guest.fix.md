@@ -1,2 +1,2 @@
-修复一类加固过的 ARM64 应用启动时闪退 (ModAVD/ModAVD#1047)
-Fix crashes at startup of some ARM64 apps with app protection (ModAVD/ModAVD#1047)
+修复《阴阳师》国服等加固过的 ARM64 应用一启动就闪退 (ModAVD/ModAVD#1047)
+Fix Onmyoji (CN) and other protected ARM64 apps crashing at startup (ModAVD/ModAVD#1047)
