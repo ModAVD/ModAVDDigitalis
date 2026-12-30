@@ -142,7 +142,8 @@ class CodeRewritingCases(unittest.TestCase):
         self.assertEqual(len(covered), len(COUNTS))
         self.assertLessEqual(covered, self.check.read_names(PROGRAMS / "features.txt"))
         self.assertFalse(covered & pending)
-        self.assertIn("smc/concurrent-patch-execute", pending)
+        # Another case measures this one, see last_memory_cases.h.
+        self.assertNotIn("smc/concurrent-patch-execute", covered)
 
     def test_no_system_call_between_a_rewrite_and_its_calls(self):
         for name in ("mprotect", "mremap", "madvise"):
