@@ -7,10 +7,12 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -325,6 +327,18 @@ TEST_F(Arm64BadPointerTest, ReadlinkatOfOwnExecutable) {
     EXPECT_EQ(read_link(bad, 4096), -EFAULT);
   }
   *GetMainExecutableRealPathPointer() = saved;
+}
+
+// It is not supported, but says so only if it can.
+TEST_F(Arm64BadPointerTest, PtraceGetregset) {
+  constexpr uint64_t kGuestPtrace = 117;
+  constexpr int kNtPrstatus = 1;
+  struct iovec registers = {nullptr, 77};
+  EXPECT_EQ(Call(kGuestPtrace, int{PTRACE_GETREGSET}, getpid(), kNtPrstatus, &registers), -EINVAL);
+  EXPECT_EQ(registers.iov_len, 0u);
+  for (char* bad : {end() - 8, end(), static_cast<char*>(nullptr)}) {
+    EXPECT_EQ(Call(kGuestPtrace, int{PTRACE_GETREGSET}, getpid(), kNtPrstatus, bad), -EFAULT);
+  }
 }
 
 TEST_F(Arm64FileLookupTest, PathAndDirectoryFdLookupsStayFresh) {
