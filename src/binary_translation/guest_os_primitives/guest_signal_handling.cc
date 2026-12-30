@@ -75,7 +75,7 @@ namespace berberis {
 
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
-// See store_to_guest.h. Only the first two instructions can fault.
+// See store_to_guest.h. Only the stores to (%rdi) and 8(%rdi) can fault.
 extern "C" __attribute__((__visibility__("hidden"))) const char berberis_StorePairToGuest_second[];
 extern "C" __attribute__((__visibility__("hidden"))) const char berberis_StorePairToGuest_failed[];
 
@@ -100,6 +100,16 @@ berberis_StorePairToGuest_failed:
    xorl %eax, %eax
    ret
    .size berberis_StorePairToGuest, .-berberis_StorePairToGuest
+
+   .globl berberis_StoreWordToGuest
+   .hidden berberis_StoreWordToGuest
+   .type berberis_StoreWordToGuest, @function
+   .balign 16
+berberis_StoreWordToGuest:
+   movq %rsi, (%rdi)
+   movl $1, %eax
+   ret
+   .size berberis_StoreWordToGuest, .-berberis_StoreWordToGuest
    .popsection
 )");
 #endif
@@ -238,14 +248,15 @@ void SetHostRegIP(ucontext_t* ucontext, uintptr_t addr) {
 static thread_local int g_handle_host_signal_depth = 0;
 
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
-// If this is a fault of one of the stores in berberis_StorePairToGuest, has it return false.
-bool RecoverStorePairToGuest(int sig, const siginfo_t* info, ucontext_t* ucontext) {
+// If this is a fault of one of the stores in store_to_guest.h, has that function return false.
+bool RecoverStoreToGuest(int sig, const siginfo_t* info, ucontext_t* ucontext) {
   if ((sig != SIGSEGV && sig != SIGBUS) || !SI_FROMKERNEL(info)) {
     return false;
   }
   const uintptr_t pc = GetHostRegIP(ucontext);
   if (pc != reinterpret_cast<uintptr_t>(&berberis_StorePairToGuest) &&
-      pc != reinterpret_cast<uintptr_t>(berberis_StorePairToGuest_second)) {
+      pc != reinterpret_cast<uintptr_t>(berberis_StorePairToGuest_second) &&
+      pc != reinterpret_cast<uintptr_t>(&berberis_StoreWordToGuest)) {
     return false;
   }
   SetHostRegIP(ucontext, reinterpret_cast<uintptr_t>(berberis_StorePairToGuest_failed));
@@ -270,7 +281,7 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
 
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
-  if (RecoverStorePairToGuest(sig, info, ucontext)) {
+  if (RecoverStoreToGuest(sig, info, ucontext)) {
     --g_handle_host_signal_depth;
     return;
   }

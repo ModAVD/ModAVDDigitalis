@@ -358,11 +358,14 @@ void RunGuestSyscall(ThreadState* state) {
     struct timezone tz;
     int r = gettimeofday(&tv, &tz);
     if (r == 0) {
-      *ToHostAddr<struct timeval>(state->cpu.x[0]) = tv;
-      if (state->cpu.x[1] != 0) {
-        *ToHostAddr<struct timezone>(state->cpu.x[1]) = tz;
-      }
-      state->cpu.x[0] = 0;
+      static_assert(sizeof(tv) == 16 && sizeof(tv.tv_sec) == 8 && sizeof(tv.tv_usec) == 8);
+      static_assert(sizeof(tz) == 8);
+      const bool stored =
+          berberis_StorePairToGuest(
+              ToHostAddr<void>(state->cpu.x[0]), tv.tv_sec, tv.tv_usec) &&
+          (state->cpu.x[1] == 0 || berberis_StoreWordToGuest(ToHostAddr<void>(state->cpu.x[1]),
+                                                             std::bit_cast<uint64_t>(tz)));
+      state->cpu.x[0] = stored ? 0 : -EFAULT;
     } else {
       state->cpu.x[0] = -errno;
     }

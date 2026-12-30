@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -20,6 +21,7 @@
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
+#include "berberis/runtime/berberis.h"
 #include "guest_types.h"
 
 namespace berberis {
@@ -165,6 +167,83 @@ TEST_F(Arm64FileLookupTest, GuestBuffersAtPageBoundary) {
   EXPECT_EQ(epoll_ctl_guest(EPOLL_CTL_MOD, end), -EFAULT);
   EXPECT_EQ(epoll_ctl_guest(EPOLL_CTL_DEL, end), -EBADF);
   EXPECT_EQ(munmap(mapping, page * 2), 0);
+}
+
+// For system calls that the translator does itself. Nothing from end() on can be accessed.
+class Arm64BadPointerTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    // Some results are stored directly, and HandleHostSignal finds out that the guest cannot have
+    // them.
+    InitBerberis();
+    thread_.reset(GuestThread::CreateForTest(&state_));
+    ASSERT_NE(thread_.get(), nullptr);
+    state_.thread = thread_.get();
+    void* mapping =
+        mmap(nullptr, 2 * page_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(mapping, MAP_FAILED);
+    mapping_ = static_cast<char*>(mapping);
+    ASSERT_EQ(mprotect(end(), page_, PROT_NONE), 0);
+  }
+
+  void TearDown() override {
+    if (mapping_ != nullptr) {
+      munmap(mapping_, 2 * page_);
+    }
+  }
+
+  char* end() const { return mapping_ + page_; }
+
+  template <typename... Args>
+  int64_t Call(uint64_t nr, Args... args) {
+    const uint64_t values[6] = {ToRegister(args)...};
+    for (int i = 0; i < 6; i++) {
+      state_.cpu.x[i] = values[i];
+    }
+    state_.cpu.x[8] = nr;
+    RunGuestSyscall(&state_);
+    return static_cast<int64_t>(state_.cpu.x[0]);
+  }
+
+ private:
+  static uint64_t ToRegister(const void* pointer) { return reinterpret_cast<uint64_t>(pointer); }
+  static uint64_t ToRegister(int64_t value) { return static_cast<uint64_t>(value); }
+
+  const size_t page_ = getpagesize();
+  char* mapping_ = nullptr;
+  ThreadState state_{};
+  std::unique_ptr<GuestThread, decltype(&GuestThread::Destroy)> thread_{nullptr,
+                                                                        GuestThread::Destroy};
+};
+
+TEST_F(Arm64BadPointerTest, Gettimeofday) {
+  constexpr uint64_t kGuestGettimeofday = 169;
+  struct timeval before, now, after;
+  struct timezone host_zone, zone;
+  char* const last_time = end() - sizeof(now);
+  char* const last_zone = end() - sizeof(zone);
+  ASSERT_EQ(gettimeofday(&before, &host_zone), 0);
+  ASSERT_EQ(Call(kGuestGettimeofday, last_time, nullptr), 0);
+  ASSERT_EQ(gettimeofday(&after, nullptr), 0);
+  memcpy(&now, last_time, sizeof(now));
+  EXPECT_FALSE(timercmp(&now, &before, <));
+  EXPECT_FALSE(timercmp(&now, &after, >));
+
+  memset(last_zone, 0x55, sizeof(zone));
+  EXPECT_EQ(Call(kGuestGettimeofday, &now, last_zone), 0);
+  memcpy(&zone, last_zone, sizeof(zone));
+  EXPECT_EQ(zone.tz_minuteswest, host_zone.tz_minuteswest);
+  EXPECT_EQ(zone.tz_dsttime, host_zone.tz_dsttime);
+
+  for (char* bad : {last_time + 1, last_time + 8, end(), reinterpret_cast<char*>(1)}) {
+    EXPECT_EQ(Call(kGuestGettimeofday, bad, nullptr), -EFAULT);
+    EXPECT_EQ(Call(kGuestGettimeofday, bad, &zone), -EFAULT);
+  }
+  for (char* bad : {last_zone + 1, end(), reinterpret_cast<char*>(1)}) {
+    EXPECT_EQ(Call(kGuestGettimeofday, &now, bad), -EFAULT);
+    // The kernel does this one.
+    EXPECT_EQ(Call(kGuestGettimeofday, nullptr, bad), -EFAULT);
+  }
 }
 
 TEST_F(Arm64FileLookupTest, PathAndDirectoryFdLookupsStayFresh) {

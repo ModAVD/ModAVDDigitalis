@@ -31,6 +31,10 @@ namespace berberis {
 // SIG_DFL, a bad address still ends the process.
 extern "C" __attribute__((__visibility__("hidden"))) bool berberis_StorePairToGuest(
     void* addr, uint64_t first, uint64_t second);
+
+// The same for one word.
+extern "C" __attribute__((__visibility__("hidden"))) bool berberis_StoreWordToGuest(void* addr,
+                                                                                    uint64_t word);
 #endif
 
 }  // namespace berberis
