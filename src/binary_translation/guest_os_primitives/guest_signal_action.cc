@@ -116,7 +116,14 @@ bool ConvertGuestSigactionToHost(const Guest_sigaction* guest_sa,
                                  GuestSignalAction::host_sa_sigaction_t claimed_host_sa_sigaction,
                                  HostStructSigaction* host_sa) {
   bool claim = false;
-  if (guest_sa->sa_flags & SA_SIGINFO) {
+  // region digitalis
+  // if (guest_sa->sa_flags & SA_SIGINFO) {
+  // SA_SIGINFO only says how to call a handler. The kernel does not look at it for SIG_IGN and
+  // SIG_DFL.
+  if (guest_sa->guest_sa_sigaction == Guest_SIG_IGN) {
+    host_sa->sa_handler = SIG_IGN;
+  } else if (guest_sa->sa_flags & SA_SIGINFO) {
+    // endregion
     if (guest_sa->guest_sa_sigaction == 0) {
       // It can happen that we are requested to set SIG_DFL (= 0) _sigaction_ (not _handler_)!
       // Don't claim and just keep host responsible for this!

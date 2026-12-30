@@ -215,6 +215,41 @@ TEST(GuestSignalActionDualAbi, ResettingSaHandlerStyleToDfl) {
   EXPECT_EQ(0u, old.sa_flags);
 }
 
+// SA_SIGINFO only says how to call a handler. Without one the kernel keeps it, but does not look at
+// it.
+TEST(GuestSignalActionDualAbi, IgnoreAndDefaultWithSigInfo) {
+  ScopedHostSigaction restore(SIGUSR1);
+
+  int error = 0;
+  for (GuestAddr handler : {Guest_SIG_IGN, Guest_SIG_DFL}) {
+    for (unsigned long flags : {0ul, static_cast<unsigned long>(SA_SIGINFO | SA_RESTART)}) {
+      GuestSignalAction action;
+      // The guest had a handler before.
+      Guest_sigaction new_sa{};
+      new_sa.guest_sa_sigaction = FakeGuestHandlerAddr();
+      new_sa.sa_flags = SA_SIGINFO;
+      ASSERT_TRUE(action.Change(SIGUSR1, &new_sa, ClaimedHostSaSigaction, nullptr, &error));
+
+      new_sa.guest_sa_sigaction = handler;
+      new_sa.sa_flags = flags;
+      ASSERT_TRUE(action.Change(SIGUSR1, &new_sa, ClaimedHostSaSigaction, nullptr, &error));
+      EXPECT_EQ(action.TryGetGuestAction(), nullptr);
+
+      struct sigaction host{};
+      ASSERT_EQ(0, sigaction(SIGUSR1, nullptr, &host));
+      EXPECT_EQ(host.sa_handler, handler == Guest_SIG_IGN ? SIG_IGN : SIG_DFL);
+      if (host.sa_handler == SIG_IGN) {
+        EXPECT_EQ(0, raise(SIGUSR1));
+      }
+
+      Guest_sigaction old{};
+      ASSERT_TRUE(action.Change(SIGUSR1, nullptr, nullptr, &old, &error));
+      EXPECT_EQ(old.guest_sa_sigaction, handler);
+      EXPECT_EQ(old.sa_flags, flags);
+    }
+  }
+}
+
 // The kernel keeps the whole action, also if nothing will ever return to the restorer.
 TEST(GuestSignalActionDualAbi, RestorerIsGivenBackForEveryAction) {
   ScopedHostSigaction restore(SIGUSR1);
