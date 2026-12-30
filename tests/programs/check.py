@@ -22,7 +22,7 @@ import time
 MODES = ("interpret-only", "lite-translate-or-interpret", "two-gear")
 HERE = Path(__file__).resolve().parent
 # Native ARM runs these cases once more with a wrong input, see d13_negative.py.
-CONTROLLED = ("d13-", "s2-")
+CONTROLLED = ("d13-", "s2-", "last-")
 # May end early at one exact record, like the smc- cases that declare a deadline.
 STAGED = ("s2-handler-jump-out",)
 LOCK_START = 0x100000005
@@ -631,6 +631,8 @@ def prepare_case(work, group, mode, probe):
     oracle, lock = prepare(work, group, mode)
     if group.startswith("s2-"):
         d13_module("s2_fixture").prepare(work, group, oracle, probe, stat_oracle)
+    if group.startswith("last-"):
+        d13_module("last_fixture").prepare(work, group, oracle, probe, stat_oracle)
     return oracle, lock
 
 
@@ -1144,6 +1146,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
                or smc_tier is not None)
     profile_started = time.time_ns()
     b8_clock_bound(oracle, "before")
+    if oracle.get("last-clocks"):
+        d13_module("last_fixture").clock_bounds(oracle, "before")
     if oracle.get("d13-tai"):
         oracle["values"]["d13-tai-before"] = time.clock_gettime_ns(11) // 10**9
     extra = dict(oracle.get("s2-env", {}))
@@ -1214,6 +1218,8 @@ def ordinary_run(cmd, cwd, out, err, timeout, oracle):
                                  "monotonic-after-sec": after // 10**9,
                                  "realtime-after-ns": time.time_ns()})
         b8_clock_bound(oracle, "after")
+        if oracle.get("last-clocks"):
+            d13_module("last_fixture").clock_bounds(oracle, "after")
         if oracle.get("d13-tai"):
             oracle["values"]["d13-tai-after"] = time.clock_gettime_ns(11) // 10**9
 
