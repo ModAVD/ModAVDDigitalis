@@ -155,6 +155,7 @@ class Recorder {
   void AdvSimdDotProduct(const Decoder::DotProductArgs&) { h = "SimdDot"; }
   void AdvSimdMatMul(const Decoder::MatMulArgs&) { h = "SimdMatMul"; }
   void AdvSimdFcma(const Decoder::FcmaArgs&) { h = "SimdFcma"; }
+  void Fhm(const Decoder::FhmArgs&) { h = "SimdFhm"; }
   void AdvSimdFcmaIdx(const Decoder::FcmaIdxArgs&) { h = "SimdFcmaIdx"; }
   void AdvSimdBf16ThreeSame(const Decoder::Bf16ThreeSameArgs&) { h = "SimdBf16"; }
 

@@ -1,0 +1,230 @@
+# name<TAB>return<TAB>parameters in public JNI table order
+GetVersion	jint	JNIEnv *
+DefineClass	jclass	JNIEnv *|const char *|jobject|const jbyte *|jsize
+FindClass	jclass	JNIEnv *|const char *
+FromReflectedMethod	jmethodID	JNIEnv *|jobject
+FromReflectedField	jfieldID	JNIEnv *|jobject
+ToReflectedMethod	jobject	JNIEnv *|jclass|jmethodID|jboolean
+GetSuperclass	jclass	JNIEnv *|jclass
+IsAssignableFrom	jboolean	JNIEnv *|jclass|jclass
+ToReflectedField	jobject	JNIEnv *|jclass|jfieldID|jboolean
+Throw	jint	JNIEnv *|jthrowable
+ThrowNew	jint	JNIEnv *|jclass|const char *
+ExceptionOccurred	jthrowable	JNIEnv *
+ExceptionDescribe	void	JNIEnv *
+ExceptionClear	void	JNIEnv *
+FatalError	void	JNIEnv *|const char *
+PushLocalFrame	jint	JNIEnv *|jint
+PopLocalFrame	jobject	JNIEnv *|jobject
+NewGlobalRef	jobject	JNIEnv *|jobject
+DeleteGlobalRef	void	JNIEnv *|jobject
+DeleteLocalRef	void	JNIEnv *|jobject
+IsSameObject	jboolean	JNIEnv *|jobject|jobject
+NewLocalRef	jobject	JNIEnv *|jobject
+EnsureLocalCapacity	jint	JNIEnv *|jint
+AllocObject	jobject	JNIEnv *|jclass
+NewObject	jobject	JNIEnv *|jclass|jmethodID|...
+NewObjectV	jobject	JNIEnv *|jclass|jmethodID|va_list
+NewObjectA	jobject	JNIEnv *|jclass|jmethodID|const jvalue *
+GetObjectClass	jclass	JNIEnv *|jobject
+IsInstanceOf	jboolean	JNIEnv *|jobject|jclass
+GetMethodID	jmethodID	JNIEnv *|jclass|const char *|const char *
+CallObjectMethod	jobject	JNIEnv *|jobject|jmethodID|...
+CallObjectMethodV	jobject	JNIEnv *|jobject|jmethodID|va_list
+CallObjectMethodA	jobject	JNIEnv *|jobject|jmethodID|const jvalue *
+CallBooleanMethod	jboolean	JNIEnv *|jobject|jmethodID|...
+CallBooleanMethodV	jboolean	JNIEnv *|jobject|jmethodID|va_list
+CallBooleanMethodA	jboolean	JNIEnv *|jobject|jmethodID|const jvalue *
+CallByteMethod	jbyte	JNIEnv *|jobject|jmethodID|...
+CallByteMethodV	jbyte	JNIEnv *|jobject|jmethodID|va_list
+CallByteMethodA	jbyte	JNIEnv *|jobject|jmethodID|const jvalue *
+CallCharMethod	jchar	JNIEnv *|jobject|jmethodID|...
+CallCharMethodV	jchar	JNIEnv *|jobject|jmethodID|va_list
+CallCharMethodA	jchar	JNIEnv *|jobject|jmethodID|const jvalue *
+CallShortMethod	jshort	JNIEnv *|jobject|jmethodID|...
+CallShortMethodV	jshort	JNIEnv *|jobject|jmethodID|va_list
+CallShortMethodA	jshort	JNIEnv *|jobject|jmethodID|const jvalue *
+CallIntMethod	jint	JNIEnv *|jobject|jmethodID|...
+CallIntMethodV	jint	JNIEnv *|jobject|jmethodID|va_list
+CallIntMethodA	jint	JNIEnv *|jobject|jmethodID|const jvalue *
+CallLongMethod	jlong	JNIEnv *|jobject|jmethodID|...
+CallLongMethodV	jlong	JNIEnv *|jobject|jmethodID|va_list
+CallLongMethodA	jlong	JNIEnv *|jobject|jmethodID|const jvalue *
+CallFloatMethod	jfloat	JNIEnv *|jobject|jmethodID|...
+CallFloatMethodV	jfloat	JNIEnv *|jobject|jmethodID|va_list
+CallFloatMethodA	jfloat	JNIEnv *|jobject|jmethodID|const jvalue *
+CallDoubleMethod	jdouble	JNIEnv *|jobject|jmethodID|...
+CallDoubleMethodV	jdouble	JNIEnv *|jobject|jmethodID|va_list
+CallDoubleMethodA	jdouble	JNIEnv *|jobject|jmethodID|const jvalue *
+CallVoidMethod	void	JNIEnv *|jobject|jmethodID|...
+CallVoidMethodV	void	JNIEnv *|jobject|jmethodID|va_list
+CallVoidMethodA	void	JNIEnv *|jobject|jmethodID|const jvalue *
+CallNonvirtualObjectMethod	jobject	JNIEnv *|jobject|jclass|jmethodID|...
+CallNonvirtualObjectMethodV	jobject	JNIEnv *|jobject|jclass|jmethodID|va_list
+CallNonvirtualObjectMethodA	jobject	JNIEnv *|jobject|jclass|jmethodID|const jvalue *
+CallNonvirtualBooleanMethod	jboolean	JNIEnv *|jobject|jclass|jmethodID|...
+CallNonvirtualBooleanMethodV	jboolean	JNIEnv *|jobject|jclass|jmethodID|va_list
+CallNonvirtualBooleanMethodA	jboolean	JNIEnv *|jobject|jclass|jmethodID|const jvalue *
+CallNonvirtualByteMethod	jbyte	JNIEnv *|jobject|jclass|jmethodID|...
+CallNonvirtualByteMethodV	jbyte	JNIEnv *|jobject|jclass|jmethodID|va_list
+CallNonvirtualByteMethodA	jbyte	JNIEnv *|jobject|jclass|jmethodID|const jvalue *
+CallNonvirtualCharMethod	jchar	JNIEnv *|jobject|jclass|jmethodID|...
+CallNonvirtualCharMethodV	jchar	JNIEnv *|jobject|jclass|jmethodID|va_list
+CallNonvirtualCharMethodA	jchar	JNIEnv *|jobject|jclass|jmethodID|const jvalue *
+CallNonvirtualShortMethod	jshort	JNIEnv *|jobject|jclass|jmethodID|...
+CallNonvirtualShortMethodV	jshort	JNIEnv *|jobject|jclass|jmethodID|va_list
+CallNonvirtualShortMethodA	jshort	JNIEnv *|jobject|jclass|jmethodID|const jvalue *
+CallNonvirtualIntMethod	jint	JNIEnv *|jobject|jclass|jmethodID|...
+CallNonvirtualIntMethodV	jint	JNIEnv *|jobject|jclass|jmethodID|va_list
+CallNonvirtualIntMethodA	jint	JNIEnv *|jobject|jclass|jmethodID|const jvalue *
+CallNonvirtualLongMethod	jlong	JNIEnv *|jobject|jclass|jmethodID|...
+CallNonvirtualLongMethodV	jlong	JNIEnv *|jobject|jclass|jmethodID|va_list
+CallNonvirtualLongMethodA	jlong	JNIEnv *|jobject|jclass|jmethodID|const jvalue *
+CallNonvirtualFloatMethod	jfloat	JNIEnv *|jobject|jclass|jmethodID|...
+CallNonvirtualFloatMethodV	jfloat	JNIEnv *|jobject|jclass|jmethodID|va_list
+CallNonvirtualFloatMethodA	jfloat	JNIEnv *|jobject|jclass|jmethodID|const jvalue *
+CallNonvirtualDoubleMethod	jdouble	JNIEnv *|jobject|jclass|jmethodID|...
+CallNonvirtualDoubleMethodV	jdouble	JNIEnv *|jobject|jclass|jmethodID|va_list
+CallNonvirtualDoubleMethodA	jdouble	JNIEnv *|jobject|jclass|jmethodID|const jvalue *
+CallNonvirtualVoidMethod	void	JNIEnv *|jobject|jclass|jmethodID|...
+CallNonvirtualVoidMethodV	void	JNIEnv *|jobject|jclass|jmethodID|va_list
+CallNonvirtualVoidMethodA	void	JNIEnv *|jobject|jclass|jmethodID|const jvalue *
+GetFieldID	jfieldID	JNIEnv *|jclass|const char *|const char *
+GetObjectField	jobject	JNIEnv *|jobject|jfieldID
+GetBooleanField	jboolean	JNIEnv *|jobject|jfieldID
+GetByteField	jbyte	JNIEnv *|jobject|jfieldID
+GetCharField	jchar	JNIEnv *|jobject|jfieldID
+GetShortField	jshort	JNIEnv *|jobject|jfieldID
+GetIntField	jint	JNIEnv *|jobject|jfieldID
+GetLongField	jlong	JNIEnv *|jobject|jfieldID
+GetFloatField	jfloat	JNIEnv *|jobject|jfieldID
+GetDoubleField	jdouble	JNIEnv *|jobject|jfieldID
+SetObjectField	void	JNIEnv *|jobject|jfieldID|jobject
+SetBooleanField	void	JNIEnv *|jobject|jfieldID|jboolean
+SetByteField	void	JNIEnv *|jobject|jfieldID|jbyte
+SetCharField	void	JNIEnv *|jobject|jfieldID|jchar
+SetShortField	void	JNIEnv *|jobject|jfieldID|jshort
+SetIntField	void	JNIEnv *|jobject|jfieldID|jint
+SetLongField	void	JNIEnv *|jobject|jfieldID|jlong
+SetFloatField	void	JNIEnv *|jobject|jfieldID|jfloat
+SetDoubleField	void	JNIEnv *|jobject|jfieldID|jdouble
+GetStaticMethodID	jmethodID	JNIEnv *|jclass|const char *|const char *
+CallStaticObjectMethod	jobject	JNIEnv *|jclass|jmethodID|...
+CallStaticObjectMethodV	jobject	JNIEnv *|jclass|jmethodID|va_list
+CallStaticObjectMethodA	jobject	JNIEnv *|jclass|jmethodID|const jvalue *
+CallStaticBooleanMethod	jboolean	JNIEnv *|jclass|jmethodID|...
+CallStaticBooleanMethodV	jboolean	JNIEnv *|jclass|jmethodID|va_list
+CallStaticBooleanMethodA	jboolean	JNIEnv *|jclass|jmethodID|const jvalue *
+CallStaticByteMethod	jbyte	JNIEnv *|jclass|jmethodID|...
+CallStaticByteMethodV	jbyte	JNIEnv *|jclass|jmethodID|va_list
+CallStaticByteMethodA	jbyte	JNIEnv *|jclass|jmethodID|const jvalue *
+CallStaticCharMethod	jchar	JNIEnv *|jclass|jmethodID|...
+CallStaticCharMethodV	jchar	JNIEnv *|jclass|jmethodID|va_list
+CallStaticCharMethodA	jchar	JNIEnv *|jclass|jmethodID|const jvalue *
+CallStaticShortMethod	jshort	JNIEnv *|jclass|jmethodID|...
+CallStaticShortMethodV	jshort	JNIEnv *|jclass|jmethodID|va_list
+CallStaticShortMethodA	jshort	JNIEnv *|jclass|jmethodID|const jvalue *
+CallStaticIntMethod	jint	JNIEnv *|jclass|jmethodID|...
+CallStaticIntMethodV	jint	JNIEnv *|jclass|jmethodID|va_list
+CallStaticIntMethodA	jint	JNIEnv *|jclass|jmethodID|const jvalue *
+CallStaticLongMethod	jlong	JNIEnv *|jclass|jmethodID|...
+CallStaticLongMethodV	jlong	JNIEnv *|jclass|jmethodID|va_list
+CallStaticLongMethodA	jlong	JNIEnv *|jclass|jmethodID|const jvalue *
+CallStaticFloatMethod	jfloat	JNIEnv *|jclass|jmethodID|...
+CallStaticFloatMethodV	jfloat	JNIEnv *|jclass|jmethodID|va_list
+CallStaticFloatMethodA	jfloat	JNIEnv *|jclass|jmethodID|const jvalue *
+CallStaticDoubleMethod	jdouble	JNIEnv *|jclass|jmethodID|...
+CallStaticDoubleMethodV	jdouble	JNIEnv *|jclass|jmethodID|va_list
+CallStaticDoubleMethodA	jdouble	JNIEnv *|jclass|jmethodID|const jvalue *
+CallStaticVoidMethod	void	JNIEnv *|jclass|jmethodID|...
+CallStaticVoidMethodV	void	JNIEnv *|jclass|jmethodID|va_list
+CallStaticVoidMethodA	void	JNIEnv *|jclass|jmethodID|const jvalue *
+GetStaticFieldID	jfieldID	JNIEnv *|jclass|const char *|const char *
+GetStaticObjectField	jobject	JNIEnv *|jclass|jfieldID
+GetStaticBooleanField	jboolean	JNIEnv *|jclass|jfieldID
+GetStaticByteField	jbyte	JNIEnv *|jclass|jfieldID
+GetStaticCharField	jchar	JNIEnv *|jclass|jfieldID
+GetStaticShortField	jshort	JNIEnv *|jclass|jfieldID
+GetStaticIntField	jint	JNIEnv *|jclass|jfieldID
+GetStaticLongField	jlong	JNIEnv *|jclass|jfieldID
+GetStaticFloatField	jfloat	JNIEnv *|jclass|jfieldID
+GetStaticDoubleField	jdouble	JNIEnv *|jclass|jfieldID
+SetStaticObjectField	void	JNIEnv *|jclass|jfieldID|jobject
+SetStaticBooleanField	void	JNIEnv *|jclass|jfieldID|jboolean
+SetStaticByteField	void	JNIEnv *|jclass|jfieldID|jbyte
+SetStaticCharField	void	JNIEnv *|jclass|jfieldID|jchar
+SetStaticShortField	void	JNIEnv *|jclass|jfieldID|jshort
+SetStaticIntField	void	JNIEnv *|jclass|jfieldID|jint
+SetStaticLongField	void	JNIEnv *|jclass|jfieldID|jlong
+SetStaticFloatField	void	JNIEnv *|jclass|jfieldID|jfloat
+SetStaticDoubleField	void	JNIEnv *|jclass|jfieldID|jdouble
+NewString	jstring	JNIEnv *|const jchar *|jsize
+GetStringLength	jsize	JNIEnv *|jstring
+GetStringChars	const jchar *	JNIEnv *|jstring|jboolean *
+ReleaseStringChars	void	JNIEnv *|jstring|const jchar *
+NewStringUTF	jstring	JNIEnv *|const char *
+GetStringUTFLength	jsize	JNIEnv *|jstring
+GetStringUTFChars	const char *	JNIEnv *|jstring|jboolean *
+ReleaseStringUTFChars	void	JNIEnv *|jstring|const char *
+GetArrayLength	jsize	JNIEnv *|jarray
+NewObjectArray	jobjectArray	JNIEnv *|jsize|jclass|jobject
+GetObjectArrayElement	jobject	JNIEnv *|jobjectArray|jsize
+SetObjectArrayElement	void	JNIEnv *|jobjectArray|jsize|jobject
+NewBooleanArray	jbooleanArray	JNIEnv *|jsize
+NewByteArray	jbyteArray	JNIEnv *|jsize
+NewCharArray	jcharArray	JNIEnv *|jsize
+NewShortArray	jshortArray	JNIEnv *|jsize
+NewIntArray	jintArray	JNIEnv *|jsize
+NewLongArray	jlongArray	JNIEnv *|jsize
+NewFloatArray	jfloatArray	JNIEnv *|jsize
+NewDoubleArray	jdoubleArray	JNIEnv *|jsize
+GetBooleanArrayElements	jboolean *	JNIEnv *|jbooleanArray|jboolean *
+GetByteArrayElements	jbyte *	JNIEnv *|jbyteArray|jboolean *
+GetCharArrayElements	jchar *	JNIEnv *|jcharArray|jboolean *
+GetShortArrayElements	jshort *	JNIEnv *|jshortArray|jboolean *
+GetIntArrayElements	jint *	JNIEnv *|jintArray|jboolean *
+GetLongArrayElements	jlong *	JNIEnv *|jlongArray|jboolean *
+GetFloatArrayElements	jfloat *	JNIEnv *|jfloatArray|jboolean *
+GetDoubleArrayElements	jdouble *	JNIEnv *|jdoubleArray|jboolean *
+ReleaseBooleanArrayElements	void	JNIEnv *|jbooleanArray|jboolean *|jint
+ReleaseByteArrayElements	void	JNIEnv *|jbyteArray|jbyte *|jint
+ReleaseCharArrayElements	void	JNIEnv *|jcharArray|jchar *|jint
+ReleaseShortArrayElements	void	JNIEnv *|jshortArray|jshort *|jint
+ReleaseIntArrayElements	void	JNIEnv *|jintArray|jint *|jint
+ReleaseLongArrayElements	void	JNIEnv *|jlongArray|jlong *|jint
+ReleaseFloatArrayElements	void	JNIEnv *|jfloatArray|jfloat *|jint
+ReleaseDoubleArrayElements	void	JNIEnv *|jdoubleArray|jdouble *|jint
+GetBooleanArrayRegion	void	JNIEnv *|jbooleanArray|jsize|jsize|jboolean *
+GetByteArrayRegion	void	JNIEnv *|jbyteArray|jsize|jsize|jbyte *
+GetCharArrayRegion	void	JNIEnv *|jcharArray|jsize|jsize|jchar *
+GetShortArrayRegion	void	JNIEnv *|jshortArray|jsize|jsize|jshort *
+GetIntArrayRegion	void	JNIEnv *|jintArray|jsize|jsize|jint *
+GetLongArrayRegion	void	JNIEnv *|jlongArray|jsize|jsize|jlong *
+GetFloatArrayRegion	void	JNIEnv *|jfloatArray|jsize|jsize|jfloat *
+GetDoubleArrayRegion	void	JNIEnv *|jdoubleArray|jsize|jsize|jdouble *
+SetBooleanArrayRegion	void	JNIEnv *|jbooleanArray|jsize|jsize|const jboolean *
+SetByteArrayRegion	void	JNIEnv *|jbyteArray|jsize|jsize|const jbyte *
+SetCharArrayRegion	void	JNIEnv *|jcharArray|jsize|jsize|const jchar *
+SetShortArrayRegion	void	JNIEnv *|jshortArray|jsize|jsize|const jshort *
+SetIntArrayRegion	void	JNIEnv *|jintArray|jsize|jsize|const jint *
+SetLongArrayRegion	void	JNIEnv *|jlongArray|jsize|jsize|const jlong *
+SetFloatArrayRegion	void	JNIEnv *|jfloatArray|jsize|jsize|const jfloat *
+SetDoubleArrayRegion	void	JNIEnv *|jdoubleArray|jsize|jsize|const jdouble *
+RegisterNatives	jint	JNIEnv *|jclass|const JNINativeMethod *|jint
+UnregisterNatives	jint	JNIEnv *|jclass
+MonitorEnter	jint	JNIEnv *|jobject
+MonitorExit	jint	JNIEnv *|jobject
+GetJavaVM	jint	JNIEnv *|JavaVM * *
+GetStringRegion	void	JNIEnv *|jstring|jsize|jsize|jchar *
+GetStringUTFRegion	void	JNIEnv *|jstring|jsize|jsize|char *
+GetPrimitiveArrayCritical	void *	JNIEnv *|jarray|jboolean *
+ReleasePrimitiveArrayCritical	void	JNIEnv *|jarray|void *|jint
+GetStringCritical	const jchar *	JNIEnv *|jstring|jboolean *
+ReleaseStringCritical	void	JNIEnv *|jstring|const jchar *
+NewWeakGlobalRef	jweak	JNIEnv *|jobject
+DeleteWeakGlobalRef	void	JNIEnv *|jweak
+ExceptionCheck	jboolean	JNIEnv *
+NewDirectByteBuffer	jobject	JNIEnv *|void *|jlong
+GetDirectBufferAddress	void *	JNIEnv *|jobject
+GetDirectBufferCapacity	jlong	JNIEnv *|jobject
+GetObjectRefType	jobjectRefType	JNIEnv *|jobject

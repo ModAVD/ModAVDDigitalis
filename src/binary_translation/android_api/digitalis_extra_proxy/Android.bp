@@ -78,6 +78,7 @@ cc_library_static {
         "digitalis_extra_libvulkan_trampolines.cc",
         "digitalis_extra_libwebviewchromium_plat_support_trampolines.cc",
         "digitalis_host_call_redirect.cc",
+        "digitalis_host_native_bridge.cc",
     ],
     // Sources are #ifdef'd on __x86_64__ so non-x86_64 builds get an
     // empty static lib.
@@ -110,6 +111,8 @@ cc_test_library {
         "arm64_libc_bytes_test.cc",
         "camera2ndk_shared_capture_callbacks_test.cc",
         "digitalis_extra_proxy_no_crash_test.cc",
+        "digitalis_host_native_bridge.cc",
+        "digitalis_host_native_bridge_test.cc",
         "named_trampoline_override.cc",
         "named_trampoline_override_test.cc",
         "proxy_symbol_search_test.cc",

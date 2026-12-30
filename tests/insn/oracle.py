@@ -13,6 +13,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 
 from descriptors import CATEGORIES, inventory, entries as plan_entries, OWNERS, category_form, IRG_WORD, IRG_FRAME_KEY
 from integer import form_for
+import a9_memory
 
 HERE=Path(__file__).resolve().parent
 MODES=("interpret-only","lite-translate-or-interpret","two-gear")
@@ -206,13 +207,22 @@ def source(entries,heavy_only=frozenset(),literal_pattern=None,signal_receipt=Fa
             start_label=fixture.start(ix,word,heavy_only)
         else:
             leading=chain.get("leading",[]) if isinstance(chain,dict) else []
-            if word in heavy_only or leading:
+            a9_index = memory_layout and key == word and word in a9_memory.INDEX
+            if a9_index and chain:
+                raise ValueError("A9 index target unexpectedly has additional measured instructions")
+            if word in heavy_only or leading or a9_index:
                 start_label=f"hot_{ix}"
                 # ORR XZR,XZR,XZR changes no recorded architectural state and has
                 # a lite translation, letting a hot region grow over a heavy-only
                 # target such as CLS. The tested PC remains a separate symbol.
                 out += [f".global {start_label}",f"{start_label}:"]
-                if word in heavy_only: out.append(".inst 0xaa1f03ff")
+                if a9_index:
+                    # Use the old alignment padding for two state-neutral translated
+                    # instructions before the exact probe. The slot stays 16 bytes;
+                    # unrelated absolute PCs and data addresses stay unchanged.
+                    out.extend([".inst 0xaa1f03ff"] * 2)
+                elif word in heavy_only:
+                    out.append(".inst 0xaa1f03ff")
                 out.extend(leading)
             out += [f".global probe_{ix}",f"probe_{ix}:",f".inst 0x{word}"]
             if isinstance(chain,dict):

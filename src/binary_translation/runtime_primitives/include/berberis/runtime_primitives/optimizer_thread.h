@@ -89,6 +89,7 @@ class OptimizerThread {
   void ResetAfterFork();
 
   void WaitUntilIdleForTesting();
+  [[nodiscard]] bool IsStoppingForTesting();
 
  private:
   struct WaitingRegion {

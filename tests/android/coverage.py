@@ -391,11 +391,15 @@ def measured_counts(done):
     from custom_forwarding import callback_keys, window_keys
     from dynamic_forwarding import selected as dynamic_selected
     from remaining_forwarding import callback_keys as ordinary_callbacks, AGGREGATE
+    from c9_jni import cases as c9_jni_cases
+    from c9_procs import cases as c9_proc_cases, GROUPS as c9_proc_groups
     for category, keys in (("custom-callback", callback_keys()),
                            ("custom-window-lock", window_keys()),
                            ("dynamic-procedure", dynamic_selected()),
                            ("ordinary-callback", ordinary_callbacks()),
-                           ("aggregate-return", {AGGREGATE})):
+                           ("aggregate-return", {AGGREGATE}),
+                           ("jni-abi", set(c9_jni_cases())),
+                           ("ordinary-scalar-procedure", set().union(*(set(c9_proc_cases(g)) for g in c9_proc_groups)))):
         count = len(done & keys)
         if count:
             result[category] = count
@@ -421,6 +425,19 @@ def collect_receipts(directory, image, declared, corrupt):
     dynamic_keys = dynamic_selected() & declared
     from remaining_forwarding import receipts as remaining_receipts, selected as remaining_selected
     remaining_keys = remaining_selected() & declared
+    # Candidate C9 keys stay pending on the initial measurement. If a
+    # reviewed later commit registers exact successful keys, only their
+    # independent hosted raw receipts may count, never an address lookup
+    # or unreviewed candidate aggregate.
+    from c9_jni import cases as c9_jni_cases
+    from c9_procs import cases as c9_proc_cases, GROUPS as c9_proc_groups
+    from c9_receipts import verify_raw as c9_receipts
+    c9_groups = {"jni": set(c9_jni_cases()) & declared}
+    c9_groups.update({g: set(c9_proc_cases(g)) & declared for g in c9_proc_groups})
+    c9_keys = set().union(*c9_groups.values())
+    if (sum(map(len, c9_groups.values())) != len(c9_keys)
+            or c9_keys & (mock_keys | custom_keys | dynamic_keys | remaining_keys)):
+        raise ValueError("Overlapping C9 candidate or previous mock keys")
     if (mock_keys & custom_keys or dynamic_keys & (mock_keys | custom_keys)
             or remaining_keys & (mock_keys | custom_keys | dynamic_keys)):
         raise ValueError("Overlapping scalar, custom, dynamic or ordinary callback mock entries")
@@ -431,7 +448,7 @@ def collect_receipts(directory, image, declared, corrupt):
     upstream_keys = set().union(*upstream_groups.values())
     resolve_keys = resolve_check.selected() & declared
     program_keys = PROGRAM_KNOWN_KEYS & declared
-    assignments = {"boot": boot_keys, "app": declared - boot_keys - program_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - upstream_keys - resolve_keys}
+    assignments = {"boot": boot_keys, "app": declared - boot_keys - program_keys - mock_keys - custom_keys - dynamic_keys - remaining_keys - c9_keys - upstream_keys - resolve_keys}
     if program_keys:
         assignments["program"] = program_keys
     if resolve_keys:
@@ -595,6 +612,23 @@ def collect_receipts(directory, image, declared, corrupt):
                 errors.append(f"Missing ordinary callback receipt: {key}")
         except (ValueError, KeyError, OSError) as exc:
             errors.append(f"Missing/invalid ordinary callback results: {exc}")
+    for group, accepted in c9_groups.items():
+        if not accepted:
+            continue
+        try:
+            rows = c9_receipts(directory / f"android-c9-results-{group}", accepted)
+            for row in rows:
+                key = row["entry"]
+                if key not in accepted or key in results:
+                    errors.append(f"Duplicate/unassigned C9 result: {key}")
+                    continue
+                if key == corrupt:
+                    row["actual"] = {"deliberately_corrupted": True}
+                results[key] = row
+            for key in sorted(accepted - results.keys()):
+                errors.append(f"Missing accepted C9 receipt: {key}")
+        except (ValueError, KeyError, OSError) as exc:
+            errors.append(f"Missing/invalid C9 exact raw results: {exc}")
     if "boot" in sdk:
         for shard, identity in sdk.items():
             for field in ("image", "image_revision", "emulator_revision"):

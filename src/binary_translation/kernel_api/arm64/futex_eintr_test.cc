@@ -63,16 +63,18 @@ void NoopSigusr1Handler(int /*sig*/) {
 
 struct KickerArgs {
   pthread_t target;
+  std::atomic<bool> done{false};
 };
 
 void* KickerThread(void* raw) {
   auto* args = static_cast<KickerArgs*>(raw);
-  // Sleep long enough for the main thread to be parked in futex_wait.
-  // 50 ms is well above the futex setup overhead and avoids races with
-  // a missed wakeup if the signal lands before the main thread blocks.
-  const timespec delay{0, 50 * 1000 * 1000};
-  nanosleep(&delay, nullptr);
-  pthread_kill(args->target, SIGUSR1);
+  // A signal that lands before the main thread is parked in futex_wait wakes
+  // nobody, so go on until the call has returned.
+  const timespec delay{0, 1000 * 1000};
+  while (!args->done) {
+    nanosleep(&delay, nullptr);
+    pthread_kill(args->target, SIGUSR1);
+  }
   return nullptr;
 }
 
@@ -126,14 +128,15 @@ TEST_F(FutexEintrTest, FutexWaitReturnsEintrOnSignal) {
   state.cpu.x[5] = 0;
   state.cpu.x[8] = kArm64NrFutex;
 
-  // Spawn the kicker thread which will deliver SIGUSR1 to us once we're
-  // parked in the kernel's futex_wait.
+  // Spawn the kicker thread which will deliver SIGUSR1 to us until we have
+  // returned from the kernel's futex_wait.
   KickerArgs args{pthread_self()};
   pthread_t kicker{};
   ASSERT_EQ(pthread_create(&kicker, nullptr, KickerThread, &args), 0);
 
   // Blocks until the kicker thread's SIGUSR1 interrupts the syscall.
   RunGuestSyscall(&state);
+  args.done = true;
 
   ASSERT_EQ(pthread_join(kicker, nullptr), 0);
   ASSERT_EQ(munmap(page, 4096), 0);

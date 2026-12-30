@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <iterator>
 #include <mutex>
+#include <new>
 #include <thread>
 
 #include "berberis/assembler/machine_code.h"
@@ -54,6 +55,9 @@
 #include "berberis/runtime_primitives/translation_cache.h"
 
 namespace berberis {
+
+// Defined in translator_x86_64.cc, which has no header for it.
+void ClearFailedTagChecksForTesting();
 
 namespace {
 
@@ -670,8 +674,10 @@ TEST(Arm64ExecuteGuest, TranslateNextToChangingPage) {
   WriteFunctions(code, kFunctions);
   shadow->SetExecutable(ToGuestAddr(ptr), page_size);
   std::atomic<bool> stop = false;
+  std::atomic<bool> started = false;
   std::atomic<uint32_t> num_changes = 0, num_cancelled = 0;
   std::thread other([&] {
+    started = true;
     while (!stop) {
       for (size_t i = 0; i < kFunctions; i++) {
         const GuestAddr pc = ToGuestAddr(code + i * 8);
@@ -684,10 +690,18 @@ TEST(Arm64ExecuteGuest, TranslateNextToChangingPage) {
       }
     }
   });
-  for (int i = 0; i < 2000; i++) {
+  while (!started) {
+    std::this_thread::yield();
+  }
+  // The other thread may not get a CPU for a while. Without a change this has tested nothing. The
+  // limit is there because each translation takes new code memory.
+  for (int i = 0; i < 2000 || (num_changes == 0 && i < 20'000); i++) {
     CallFunctions(code, kFunctions, 1);
     // Nothing is being translated now.
     InvalidateGuestRange(ToGuestAddr(code), next_page);
+    if (i >= 2000) {
+      std::this_thread::yield();
+    }
   }
   stop = true;
   other.join();
@@ -759,7 +773,11 @@ TEST(Arm64ExecuteGuest, OptimizesDuringVfork) {
   auto* shadow = GuestMapShadow::GetInstance();
   shadow->SetExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
   shadow->SetExecutable(ToGuestAddr(code), sizeof(code));
-  std::atomic<int> rounds = 0;
+  // The child has its own copy of everything else.
+  void* shared = mmap(
+      nullptr, sizeof(std::atomic<int>), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(shared, MAP_FAILED);
+  auto& rounds = *new (shared) std::atomic<int>(0);
   std::atomic<bool> stop = false;
   std::thread other([&] {
     for (; !stop; rounds++) {
@@ -775,7 +793,13 @@ TEST(Arm64ExecuteGuest, OptimizesDuringVfork) {
   pid_t pid = CloneGuestThread(GetCurrentGuestThread(), CLONE_VFORK | SIGCHLD, 0, 0, 0, 0);
   ASSERT_NE(pid, -1);
   if (pid == 0) {
-    usleep(300'000);
+    // Ends when the other thread has gone on, or fails when that takes too long.
+    for (int ms = 0; rounds <= rounds_before + 10; ms++) {
+      if (ms == 10'000) {
+        _exit(1);
+      }
+      usleep(1000);
+    }
     _exit(0);
   }
   EXPECT_GT(rounds, rounds_before + 10);
@@ -784,6 +808,7 @@ TEST(Arm64ExecuteGuest, OptimizesDuringVfork) {
   int status;
   ASSERT_EQ(waitpid(pid, &status, 0), pid);
   EXPECT_EQ(status, 0);
+  munmap(shared, sizeof(std::atomic<int>));
   shadow->ClearExecutable(ToGuestAddr(code), sizeof(code));
   shadow->ClearExecutable(ToGuestAddr(kCallFunctions), sizeof(kCallFunctions));
 }
@@ -1087,6 +1112,7 @@ TEST(Arm64ExecuteGuest, OptimizedCodeMeetsAddressTags) {
   static uint64_t pointer;
 
   InitBerberis();
+  ClearFailedTagChecksForTesting();
   GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
   auto* cache = TranslationCache::GetInstance();
   const GuestAddr callee = ToGuestAddr(code);
@@ -1124,6 +1150,88 @@ TEST(Arm64ExecuteGuest, OptimizedCodeMeetsAddressTags) {
   GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(code), sizeof(code));
 }
 
+// A 64-bit index is checked together with the base, so a negative one fails like a tag does: the
+// region runs in the lite tier until it is hot again, and then has no check. An index of 32 bits is
+// never checked.
+TEST(Arm64ExecuteGuest, OptimizedCodeMeetsNegativeIndex) {
+  constexpr uint64_t kHotLoops = 2 * config::kGearSwitchThreshold;
+  constexpr auto kLite = GuestCodeEntry::Kind::kLiteTranslated;
+  constexpr auto kHeavy = GuestCodeEntry::Kind::kHeavyOptimized;
+  static const uint64_t data[] = {0x0123456789abcdef, 0x1122334455667788, 0xfedcba9876543210};
+  // The exit is in front: the optimizer goes on at the target of a forward branch, which is not
+  // meant to be part of the region.
+  alignas(16) static const uint32_t code[] = {
+      0xd503201f,  // nop  (stop_pc of the first load)
+      0xf8656822,  // ldr x2, [x1, x5]
+      0x17fffffe,  // b .-8  (exit the region to stop_pc)
+      0xd503201f,  // nop  (stop_pc of the second load)
+      0xf865c822,  // ldr x2, [x1, w5, sxtw]
+      0x17fffffe,  // b .-8  (exit the region to stop_pc)
+  };
+
+  InitBerberis();
+  ClearFailedTagChecksForTesting();
+  GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
+  auto* cache = TranslationCache::GetInstance();
+  ThreadState* state = GetCurrentGuestThread()->state();
+  auto& cpu = state->cpu;
+  // A failed check is recorded for all registers with high bits. Let that be x5 only: the other
+  // tests of these checks have it in no address.
+  std::fill(std::begin(cpu.x), std::end(cpu.x), 0);
+  auto load = [&](const uint32_t* insns, int64_t index, uint64_t loops) {
+    const uint64_t expected = data[1 + index / 8];
+    const GuestAddr stop_pc = ToGuestAddr(&insns[-1]);
+    uint64_t num_wrong = 0;
+    ASSERT_TRUE(cache->SetStop(stop_pc));
+    for (uint64_t i = 0; i < loops; i++) {
+      cpu.x[1] = ToGuestAddr(&data[1]);
+      cpu.x[2] = 0;
+      cpu.x[5] = static_cast<uint64_t>(index);
+      cpu.insn_addr = ToGuestAddr(insns);
+      ExecuteGuest(state);
+      num_wrong += cpu.x[2] != expected;
+    }
+    cache->TestingClearStop(stop_pc);
+    EXPECT_EQ(num_wrong, 0u) << "index " << index;
+    OptimizerThread::GetInstance()->WaitUntilIdleForTesting();
+  };
+  auto get_kind = [&](const uint32_t* insns) {
+    auto* entry = cache->LookupGuestCodeEntryUnsafeForTesting(ToGuestAddr(insns));
+    return entry ? entry->kind : GuestCodeEntry::Kind::kInterpreted;
+  };
+  auto get_host_code = [&](const uint32_t* insns) {
+    return cache->GetHostCodePtr(ToGuestAddr(insns))->load();
+  };
+
+  const uint32_t* checked = &code[1];
+  load(checked, 8, kHotLoops);
+  ASSERT_EQ(get_kind(checked), kHeavy);
+  const HostCodeAddr checks_index = get_host_code(checked);
+  load(checked, -8, 1);
+  ASSERT_EQ(get_kind(checked), kLite) << "a negative index did not leave the optimized code";
+  load(checked, -8, kHotLoops);
+  ASSERT_EQ(get_kind(checked), kHeavy);
+  const HostCodeAddr checks_none = get_host_code(checked);
+  EXPECT_NE(checks_none, checks_index);
+  for (int i = 0; i < 16; i++) {
+    load(checked, i % 2 == 0 ? 8 : -8, 1);
+    EXPECT_EQ(get_kind(checked), kHeavy) << i;
+    EXPECT_EQ(get_host_code(checked), checks_none) << i;
+  }
+
+  const uint32_t* extended = &code[4];
+  load(extended, 8, kHotLoops);
+  ASSERT_EQ(get_kind(extended), kHeavy);
+  const HostCodeAddr extended_code = get_host_code(extended);
+  for (int i = 0; i < 16; i++) {
+    load(extended, i % 2 == 0 ? -8 : 8, 1);
+    EXPECT_EQ(get_kind(extended), kHeavy) << i;
+    EXPECT_EQ(get_host_code(extended), extended_code) << i;
+  }
+
+  GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(code), sizeof(code));
+}
+
 // Not once for each access through the same tagged pointer.
 TEST(Arm64ExecuteGuest, OptimizedCodeMeetsTaggedObject) {
   alignas(16) static const uint32_t code[] = {
@@ -1144,6 +1252,7 @@ TEST(Arm64ExecuteGuest, OptimizedCodeMeetsTaggedObject) {
   static uint64_t pointer;
 
   InitBerberis();
+  ClearFailedTagChecksForTesting();
   GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
   auto* cache = TranslationCache::GetInstance();
   const GuestAddr callee = ToGuestAddr(code);

@@ -92,3 +92,200 @@ identity and nonzero-field checks still need exact hosted receipts.
 The registry is 7,380 checked and 10,316 pending of 17,696 required.
 Actual pNext chain conversion and all other pending dynamic/handwritten
 names and real pointee/service semantics remain unmeasured.
+
+
+## Batch 9 public declaration inventory (first measurement)
+
+The C9 catalogue covers the exact 4,202 previously pending dynamic
+names, not merely exports found in a proxy DSO. Independent declaration
+sources (public revisions) are:
+
+* JNI libnativehelper android17-release 5b63a7e308ca88c5c4a2a74dfda9c73ed17cfebb,
+  Android JNI header include_jni/jni.h.
+* Khronos OpenGL-Registry XML 6af574a14089ccfee87efe230ebcdd8742859813,
+  EGL-Registry XML aa39a34729e6d20b0b982e279c351976a5c91075.
+* ANGLE's public gl_angle_ext.xml and egl_angle_ext.xml
+  3520225609ec9b75e347a52147aa219cd7cab44f.
+* Android17 Vulkan-Headers registry
+  ee4343a1f27d9faca189b9ac2c064254e23ba2e2 (including Android extensions);
+  normal Vulkan signatures also compile against the actual public PFN
+  declarations. Android17 frameworks/native
+  ae266dcb706d083868578cfedce381ef44488a07 supplies
+  vulkan/include/vulkan/vk_android_native_buffer.h, including
+  VkSwapchainImageUsageFlagsANDROID (VkFlags) and all four ordinary
+  Android native-buffer PFNs. The fixture includes it and asserts
+  their exact types. Only the SC registry name
+  vkGetPhysicalDeviceRefreshableObjectTypesKHR has no regular PFN in
+  the Android17 Vulkan-Headers include/vulkan/vulkan_core.h; its
+  signature uses the independent XML declaration and ordinary public types.
+
+| Primary classification (disjoint) | EGL/GLES | Vulkan |
+| --- | ---: | ---: |
+| Ordinary scalar, handle, address transport candidate | 3444 | 231 |
+| Function pointer / callback form | 7 | 130 |
+| Structure with pNext | 0 | 309 |
+| Other structure array | 0 | 41 |
+| Other structure | 2 | 20 |
+| Other platform / type | 0 | 18 |
+| Variadic | 0 | 0 |
+| Total pending names catalogued | 3453 | 749 |
+
+Some forms have multiple out-of-scope characteristics; use the primary
+classification in c9-procs.tsv to count each named entry once. No actual
+pNext chain, structure-array/content, callback or foreign-platform
+call is credited by this ordinary batch; typed opaque address transport
+does not measure pointee semantics. EGL's Vulkan image-export structure
+form remains pending even though its declared parameters include void
+pointers. The 527 excluded names remain in the pending list. A genuinely
+null product lookup is reported with the lookup call count and source
+registration path as an unsupported result, neither a value pass nor
+a value failure. All 234 JNI named slots are separately selected.
+Candidate count 3,909. In the first complete hosted run 52510545478
+(head b9faf858), all groups compiled and all 3,909 keys produced both
+vectors. 3,907 matched, two had exact value differences, and none was
+unsupported. All 16 actual negative controls passed their failure tests.
+The 3,907 that matched are registered; the two corrected ANGLE functions
+remain pending until a run has measured the fix. The 527 excluded dynamic names remain
+outside the C9 ordinary scope.
+
+
+### Explicit C9 local buffer/input exceptions
+
+The BOUNDED table in c9_procs.py names the public length slots from
+Android17 Vulkan-Headers, with no global scalar clamp. These are fixture
+input constraints, not evidence that every compatible LP64 wrapper
+copies the array. The source generator printCustomTrampolies only needs
+Length()/HostArrayHolder for non-compatible inputs; the original
+vulkan_trampolines.cc contains the conditional count loop for
+vkFreeCommandBuffers. The named input constraints are:
+
+- Element count: vkCmdBeginTransformFeedbackEXT, vkCmdBindShadersEXT,
+  vkCmdBindTransformFeedbackBuffersEXT, vkCmdBindVertexBuffers,
+  vkCmdBindVertexBuffers2, vkCmdBindVertexBuffers2EXT,
+  vkCmdEndTransformFeedbackEXT, vkCmdExecuteCommands,
+  vkCmdSetColorBlendEnableEXT, vkCmdSetColorWriteEnableEXT,
+  vkCmdSetColorWriteMaskEXT, vkCmdSetCoverageModulationTableNV,
+  vkCmdSetDescriptorBufferOffsetsEXT, vkCmdWriteAccelerationStructuresPropertiesKHR,
+  vkCmdWriteAccelerationStructuresPropertiesNV, vkCmdWriteMicromapsPropertiesEXT,
+  vkFreeCommandBuffers, vkFreeDescriptorSets, vkMergePipelineCaches,
+  vkMergeValidationCachesEXT, vkQueueSignalReleaseImageANDROID.
+- Byte length or sample-mask size: vkCmdPushConstants,
+  vkCmdSetSampleMaskEXT, vkCmdUpdateBuffer,
+  vkGetAccelerationStructureHandleNV, vkGetQueryPoolResults,
+  vkGetRayTracingCaptureReplayShaderGroupHandlesKHR,
+  vkGetRayTracingShaderGroupHandlesKHR, vkGetRayTracingShaderGroupHandlesNV,
+  vkWriteAccelerationStructuresPropertiesKHR, vkWriteMicromapsPropertiesEXT.
+  For buffer/stride and group-count relationships, the specific
+  associated fields are also bounded within the owned 256-byte cell.
+- Count pointer: vkEnumeratePhysicalDevices,
+  vkGetDisplayPlaneSupportedDisplaysKHR,
+  vkGetPhysicalDeviceCalibrateableTimeDomainsEXT,
+  vkGetPhysicalDeviceCalibrateableTimeDomainsKHR,
+  vkGetPhysicalDeviceRefreshableObjectTypesKHR,
+  vkGetPhysicalDeviceSurfacePresentModesKHR, vkGetSwapchainImagesKHR.
+- Byte-size pointer: vkGetPipelineCacheData, vkGetShaderBinaryDataEXT,
+  vkGetShaderInfoAMD, vkGetValidationCacheDataEXT.
+- Ordinary non-callback pointer query enum: glGetPointerv,
+  glGetPointervEXT, glGetPointervKHR, because the actual EGL custom
+  wrapper distinguishes pointer queries. No real GPU or callback is used.
+
+The 42 Vulkan names and three EGL names above are the only exceptions;
+the integer-argument uniqueness guard is still applied per invocation.
+No change to the candidate or pending counts.
+
+### C9 ordinary host fixture link audit (second compile revision)
+
+The exact previous four-group CI run 52506015690 reached the linker for
+JNI and reported only the four unresolved GuestLoader methods. The other
+three groups stopped at the final status print in prepare(), after
+generation, before compiling. This is a static dependency inventory, not
+a claim that the new full build has already passed.
+
+| Test-only source group / non-header symbol family | Provider in the existing ARM64 host test target |
+| --- | --- |
+| All four: InitBerberis | libberberis_runtime_arm64; runtime/berberis.cc |
+| All four: TranslationCache::GetInstance and backing operations for the inline cache and test entry helpers | libberberis_runtime_primitives (also linked via libberberis_runtime_primitives_arm64); runtime_primitives/translation_cache.cc |
+| All four: berberis_RunGeneratedCode, ordinary guest calls, RunGuestCall / ExecuteGuestCall | libberberis_runtime_arm64, including libberberis_runtime_library_arm64; runtime/arm64/run_guest_call.cc and runtime/execute_guest_call.cc |
+| JNI and graphics: compiled host/guest function wrapper implementations, registration and MakeTrampolineCallable | libberberis_runtime_primitives and its ARM64 variant; runtime_primitives/guest_function_wrapper_impl.cc, host_function_wrapper_impl.cc, host_function_wrapper_impl_arm64.cc and known_guest_function_wrapper.cc |
+| JNI: GuestCall::AddArg*, RunVoid, RunResInt32 and the local guest recorder's MmapForGuest | libberberis_guest_abi_arm64 (guest_abi/arm64/guest_call.cc) and libberberis_kernel_api_arm64 (kernel_api/sys_mman_emulation.cc) |
+| JNI: ToGuestJNIEnv, ToGuestJavaVM, WrapGuestJNIFunction, normal JNI table wrappers and locale-helper references | exact copied jni/jni_trampolines.cc, guest_jni_trampolines.cc and the three generated JNI/JVMTI headers; the locally owned fixture supplies GetJMethodShorty and its fake JNI tables |
+| JNI only: four missing GuestLoader::GetInstance, GetExportedNamespace, DlSym, DlOpenExt | test-only c9_jni_loader_guard.cc, using the existing declarations; every call logs a GTest failure and aborts, never returns a value or performs a loader operation |
+| EGL0/EGL1: LookupProcedure, named fake targets, ordinary EGL and ANGLE lookup wrappers | each group's own generated bridge and case files; product source prefixes are the same as the already tested dynamic_forwarding.py fixture; wrapper runtime provided as above |
+| Vulkan: LookupProcedure, fake target, ordinary Vulkan lookup wrappers | own generated Vulkan bridge and case files; same product prefix as dynamic_forwarding.py (including generated vulkan_xml.h), actual public PFNs; wrapper runtime provided as above |
+| All four: logging, checks, test registration (including RegisterTest), test assertions and C/C++ runtime | existing libberberis_base / liblog / libbase, cc_test_host GTest / libgmock, host C and C++ runtime |
+
+The host test target already links these runtime, guest-ABI, kernel-API
+and proxy-loader static libraries. Its guest-loader unit-test library
+contains only guest_loader_arch.cc and the matching arch tests, not the
+real loader. Adding the whole libberberis_guest_loader_arm64 would pull
+the device/ELF and linker callback sources and additional loader
+dependencies, including the tinyloader which is not a dependency of the
+current host test target. The C9 fake JVM intentionally uses only its owned
+objects and does not implement a loader. The four explicit failure-only
+definitions are therefore linked only in the JNI fixture. An accidental
+call terminates that isolated candidate with a conspicuous error, not a
+successful value receipt. No new product/library behavior or shipping
+source is introduced.
+
+To catch a generator failure after source/manifest writing, the hosted
+scripts quick check now calls all four actual prepare() entrypoints from
+start to return in separate miniature AOSP trees containing their source
+inputs and Android.bp. It independently checks the generated filenames,
+each source digest, candidate and negative-control inventories, output
+count, exact source/header/generated-header/include/flag entries in the
+target test-only module and unchanged copied files outside that module.
+It also verifies the lexical guards on the resulting written sources.
+Only the full hosted compile and run establishes actual link success
+and ordinary values.
+### C9 first complete value result and ordinary ANGLE correction
+
+The third full attempt (run 52510545478, head
+b9faf8586233e486f65c77685ddb654570bb01cf) has the independent raw summary
+in the C9 summary artifact 18142213611 and job 162475541339:
+
+| Group | exact observed | exact mismatches | actual negative GTests |
+| --- | ---: | ---: | ---: |
+| JNI | 234 | 0 | 1 |
+| EGL0 | 1720 | 2 | 5 |
+| EGL1 | 1722 | 0 | 5 |
+| Vulkan | 231 | 0 | 5 |
+| Total | 3907 | 2 | 16 |
+
+There were no unsupported lookups and no missing candidate receipts.
+Both different values are ordinary public scalar arguments, not a
+fixture expectation change. The independent raw summary records:
+
+| Ordinary function | vector 0 expected usage / actual | vector 1 expected usage / actual |
+| --- | --- | --- |
+| glFramebufferMemorylessPixelLocalStorageANGLE | 0x12347 / 0x2f0b6c80 | 0x81234569 / 0x2f0b6c80 |
+| glFramebufferTexturePixelLocalStorageANGLE | 0x12349 / 0x5 | 0x8123456b / 0x5 |
+
+The public ANGLE registry at 3520225609ec9b75e347a52147aa219cd7cab44f
+contains the added GLbitfield usage; ANGLE change 380919fd introduced
+it. The actual extra table in
+src/binary_translation/android_api/digitalis_extra_proxy/digitalis_extra_libegl_trampolines.cc
+still used the former two- and four-argument signatures. This correction
+uses the existing GLbitfield_t alias for the third and fifth arguments.
+The previous ANGLE version ignores the extra argument. The independent
+test expected values and actual receipt comparisons are unchanged.
+
+Static public-signature comparison: the 81 named ANGLE/CHROMIUM rows in
+the Digitalis extra forwarding sources are in that one EGL file. 80
+ordinary WrapAs rows were compared against the pinned ANGLE gl/egl XML
+(and eglGetMscRateANGLE against the pinned Khronos EGL XML); scalar width,
+signedness, ordering and public pointer ABI type agree in the 78 other
+rows. The two corrected rows now also agree statically. Pointer pointee
+semantics are not inferred from that ABI comparison. The one custom
+glBlobCacheCallbacksANGLE callback signature and its SetProc/GetProc
+declarations agree with the ANGLE XML typedefs; it remains outside this
+ordinary measured batch. No other mismatching signature was found or
+changed. This is a static declaration comparison, not device callback,
+structure or graphics-operation verification.
+
+The corrected-head C9 summary must reparse all independent actual raw
+receipts and require all 3,909 to be observed and equal, retaining the
+16 real negative controls. An unsupported or unexecuted candidate
+cannot satisfy this gate. No candidate is registered from the old head
+alone; after the full retest the registration uses verify_raw and the
+normal monotonic Android coverage gate. The 527 excluded forms stay
+pending, as do the other main pending entries outside this batch.

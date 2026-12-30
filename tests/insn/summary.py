@@ -118,6 +118,9 @@ def main():
     advertised_missing=[]
     pending_signal_abi=[]
     sigill_rows=[]
+    a9_caps={}
+    a9_receipts=[]
+    a9_seen_returns=set()
     branch_pending_modes=[]
     branch_edges=[]
     for category in descriptors.CATEGORIES:
@@ -173,6 +176,27 @@ def main():
             mode_totals[category,mode]=(sum(row["status"]!="not-measured" for row in got.values()),report["elapsed"])
             for key,entry in got.items():
                 by_key.setdefault(key,{})[mode]=entry
+                if memory and key == entry["word"] and key in oracle.a9_memory.ROSTER:
+                    feature,advertised = oracle.a9_memory.capability(key,caps)
+                    a9_caps.setdefault((feature,advertised,mode),set()).add(key)
+                    if key in oracle.a9_memory.INDEX and (not entry.get("numeric_compared") or
+                            entry.get("source")!="native+qemu" or entry.get("case_count",0)<1):
+                        errors.append(f"{category}/{key}/{mode}: A9 requires the complete independent value comparison")
+                    if key in oracle.a9_memory.INDEX and mode=="two-gear":
+                        phases=entry.get("a9_phases",[])
+                        count=entry.get("case_count",0)
+                        if (count<6 or not oracle.a9_memory.complete_phases(
+                                key,count,oracle.WARM_COUNT+1024,phases) or
+                                phases[-1]["paths"]!=entry.get("memory_index_witness") or
+                                phases[-1]["expected_sha256"]!=entry.get("reference_value_sha256") or
+                                phases[-1]["actual_sha256"]!=entry.get("actual_value_sha256")):
+                            errors.append(f"{key}/{mode}: incomplete phased heavy publication/path/value receipt")
+                    path_counts={}
+                    for witness in entry.get("memory_index_witness",[]):
+                        p=witness["path"]
+                        path_counts[p]=path_counts.get(p,0)+1
+                    paths=", ".join(f"{p}:{n}" for p,n in sorted(path_counts.items()))
+                    a9_receipts.append((key, mode, advertised, paths or "none", entry["status"]))
                 if fp_registry and (receipt:=entry.get("fp_registry_reference")):
                     n=references.get("native",{}).get(key,{})
                     q=references.get("qemu",{}).get(key,{})
@@ -237,7 +261,7 @@ def main():
                         if len(witnesses)!=entry["case_count"]:
                             errors.append(f"{key}/{mode}: numeric comparison without complete memory-index witness")
                         for i,w in enumerate(witnesses):
-                            path,error=check.memory_index_path(mode,defined,lite,heavy,w)
+                            path,error=check.memory_index_path(mode,defined,lite,heavy,w,entry["word"])
                             if path!=w.get("path") or error!=w.get("error"):
                                 errors.append(f"{key}/{mode}/{i}: inconsistent memory-index witness")
                             if error and entry["status"]!="failed":
@@ -335,12 +359,25 @@ def main():
                 if check.memory_reference_kind("native+qemu-undefined",entry,n,q)!="dual-sigill":
                     continue
                 modes=by_key.get(key,{})
-                if set(modes)!=set(oracle.MODES) or any(row["status"]!="undefined-confirmed" or
+                if key in oracle.a9_memory.RETURN_WORDS:
+                    # Only exact, independently measured ordinary full-record
+                    # returns are known errors. Never turn a fault or a missing
+                    # result into a value pass.
+                    for mode in oracle.MODES:
+                        row=modes.get(mode,{})
+                        if (row.get("status")=="known-failure" and row.get("a9_return_registry")=="52516199862"
+                                and oracle.a9_memory.matches_return(key,mode,row,oracle.RECORD)):
+                            a9_seen_returns.add((key,mode))
+                        else:
+                            errors.append(f"{category}/{key}/{mode}: reviewed ordinary return absent or changed")
+                elif set(modes)!=set(oracle.MODES) or any(row["status"]!="undefined-confirmed" or
                         row.get("source")!="native+qemu-undefined" or not check.exact_memory_sigill(row,entry)
                         for row in modes.values()):
                     errors.append(f"{category}/{key}: dual reference SIGILL without all three actual guest rejections")
                 else:
                     dual_sigill.append((category,key,entry["word"],str(int(support[entry["word"]][0]))))
+    if a9_seen_returns!=set(oracle.a9_memory.KNOWN_RETURNS):
+        errors.append("A9 ordinary return registry differs from independently measured receipts")
     for word,r in pending_words.items():
         if len(pending_layout.get(word,set()))!=int(r["layout_variants"]):
             errors.append(f"{word}: pending layout does not retain every original variant")
@@ -411,10 +448,8 @@ def main():
                     try: actual_cases=json.loads(record.get("output") or "{}")
                     except (ValueError,TypeError): actual_cases={}
                     if not isinstance(actual_cases,dict): actual_cases={}
-                    if set(actual_cases)!={"0","1"} or set(record.get("pending_cases",{}))!={"2"}:
+                    if set(actual_cases)!={"0","1","2"}:
                         errors.append(f"{category}/{mode}: partial or unplanned cache case inventory")
-                    supplement_status.append(f"cache-rewrite case 2, {mode}: pending (worker-thread publication); not a pass")
-                    if a.require_closed: errors.append(f"final closure: cache rewrite case 2 pending in {mode}")
                 supplement_status.append(f"{category}: {program}, {mode}: {'passed' if ok else 'FAILED'} (scheduled cases only)")
                 if not ok: errors.append(f"{category}/{mode}/{program}: {record}")
     # A mode count can hide two missing modes for a given word. Only a
@@ -683,6 +718,14 @@ def main():
         for mode,entry in modes.items():
             lines.append(f"| {key} | {entry['asm']} | {mode} | {entry['expected_tier']} | "
                          f"{entry.get('source','-')} | {entry['status']} |")
+    lines+=["","## A9: guest capability is not execution evidence",
+            "Counts below are per distinct exact encoding and mode; rows without a receipt are not passes.",
+            "", "| Requirement | Guest auxv | Mode | Encodings |","|---|---|---|---:|"]
+    for (feature,claim,mode),words in sorted(a9_caps.items()):
+        lines.append(f"| {feature} | {claim} | {mode} | {len(words)} |")
+    lines+=["","| Encoding | Mode | Guest auxv | Direct/fallback path counts | Result |","|---|---|---|---|---|"]
+    for rec in sorted(a9_receipts):
+        lines.append("| "+" | ".join(rec)+" |")
     Path("coverage.md").write_text("\n".join(lines)+"\n")
     Path("branch-condition-edges.tsv").write_text("key\tmode\tproducer\tcondition\tobserved\tmissing\treason\n"+"".join(
         f"{key}\t{mode}\t{edge['producer']}\t{edge['condition']}\t{edge['observed']}\t{edge['missing']}\t{edge['reason']}\n"

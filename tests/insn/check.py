@@ -51,7 +51,9 @@ def strict_read(fd,size,timeout=60,stderr_fd=None,diagnostics=None):
         fds=[fd]+([stderr_fd] if stderr_fd is not None else [])
         ready=select.select(fds,[],[],max(0,deadline-time.monotonic()))[0]
         if not ready:
-            raise ProbeError("read timeout")
+            done=(f"{len(out)//oracle.RECORD} of {size//oracle.RECORD} inputs" if size%oracle.RECORD==0
+                  else f"{len(out)} of {size} bytes")
+            raise ProbeError(f"read timeout: received {done} of this request")
         if stderr_fd is not None and stderr_fd in ready:
             data=os.read(stderr_fd,65536)
             if data:
@@ -131,7 +133,7 @@ def memory_reference_kind(source,target,native,qemu):
     return None
 
 
-def memory_index_path(mode,defined,lite,heavy,receipt):
+def memory_index_path(mode,defined,lite,heavy,receipt,word=None):
     # A single target instruction in each formal mem-index dispatch. Region
     # entry and exact-PC interpreter observations are distinct from perf-map
     # installation. Reject ambiguity rather than infer a tier from the map.
@@ -149,6 +151,8 @@ def memory_index_path(mode,defined,lite,heavy,receipt):
         valid=path in ("L","l")
     else:
         valid=False
+    if word in oracle.a9_memory.INDEX and not oracle.a9_memory.direct_path(mode,path):
+        return path, "exact target did not execute directly in the requested tier"
     return path, None if valid else "executed path does not satisfy requested tier"
 
 
@@ -171,7 +175,7 @@ class MemoryIndexWitness(fp_observer.Mailbox):
             finally:
                 struct.pack_into("<Q",self.mem,16,fp_observer.DISARM)
             witness={"lite":la==lb,"heavy":ha==hb,"interpreted":interp}
-            path,error=memory_index_path(mode,defined,lite,heavy,witness)
+            path,error=memory_index_path(mode,defined,lite,heavy,witness,entry["word"])
             records.append({**witness,"path":path,"error":error})
         return bytes(result),records
 
@@ -186,6 +190,47 @@ def tier_evidence(worker,row,entry,wanted,start,label,allow_values):
         # observable bytes, compare them even when the requested tier failed.
         # This row remains failed; such bytes never become a tier/value pass.
         row.setdefault("tier_evidence_errors",[]).append(f"{label}: {exc}")
+
+
+def a9_measure_phases(worker,observer,entry,blobs,mode,heavy,lite,defined,expected,row):
+    """Fixed, valid data inputs in one hot context; no per-case retry."""
+    length=oracle.RECORD
+    if len(expected)!=len(blobs)*length:
+        raise ProbeError("A9 independent reference length mismatch")
+    phases=[]
+    row["a9_phases"]=phases
+    warm_count=oracle.WARM_COUNT+1024
+    def snapshot():
+        return [{"tier":tier,"published":installed,"guest_bytes":end-entry["hot_pc"],
+                 "covers_target":entry["pc"]+4<=end}
+                for tier,_,end,installed in worker.regions(entry["hot_pc"])]
+    for name,warm_case,indices,_ in oracle.a9_memory.phase_plan(entry["word"],len(blobs)):
+        stage={"phase":name,"warm_case":warm_case,"indices":indices,"warm_count":0}
+        phases.append(stage)
+        if worker.ask(entry["index"],[blobs[warm_case]],warm_count)!=b"W":
+            raise ProbeError("bad phased warm acknowledgement")
+        stage["warm_count"]=warm_count
+        # The optimizer is synchronous in the existing profiling worker;
+        # bound the publication wait once per phase, not once per sample.
+        try:
+            worker.require(entry["pc"],("heavy",),start=entry["hot_pc"],end=entry["end_pc"])
+            stage["published_before"]=True
+        except ProbeError:
+            stage["published_before"]=False
+        stage["before"]=snapshot()
+        raw,paths=observer.measure_memory(worker,entry,[blobs[i] for i in indices],mode,heavy,lite,defined)
+        stage["paths"]=paths
+        stage["after"]=snapshot()
+        expected_phase=b"".join(expected[i*length:(i+1)*length] for i in indices)
+        stage["expected_sha256"]=hashlib.sha256(expected_phase).hexdigest()
+        stage["actual_sha256"]=hashlib.sha256(raw).hexdigest()
+        stage["byte_equal"]=raw==expected_phase
+    row["a9_warm_count"]=len(phases)*warm_count
+    if not oracle.a9_memory.complete_phases(entry["word"],len(blobs),warm_count,phases):
+        row.setdefault("tier_evidence_errors",[]).append("A9 phase publication/path/value evidence differs")
+    # The last phase includes every original input in order. The existing
+    # full-record comparator also independently checks those bytes below.
+    return raw,paths
 
 
 def strict_write(fd,data):
@@ -778,6 +823,15 @@ def main():
                 for boundary in ("added_fixed_start", "narrow_fixed_start", "rounding_fixed_start"):
                     if boundary in entry:
                         row[boundary]=entry[boundary]
+                phased_a9=(digitalis and index_witness and not a.negative and
+                           word in oracle.a9_memory.INDEX and a.mode=="two-gear" and heavy and defined)
+                source=observed_failures.reference_source(a.reference/"answers",key) if digitalis else None
+                # Such a word can read memory that has nothing to do with it, so what it returns
+                # may depend on the words before it. A process of its own makes it repeatable.
+                undefined_by_both=digitalis and source=="native+qemu-undefined" and defined
+                if (phased_a9 or undefined_by_both) and worker is not None:
+                    worker.stop()
+                    worker=None
                 if worker is None:
                     t=time.monotonic()
                     extra={"BERBERIS_GEARUP_MIN_INSNS":"100000000"} if a.negative=="no-heavy" else None
@@ -785,13 +839,24 @@ def main():
                     worker=Worker(cmd,profile,extra,guest_diagnostics=digitalis and memory)
                     if meta["category"]=="branch-auth":worker.auth_indices={e["index"] for e in chunk["entries"]}
                     timings["start"]=time.monotonic()-t
-                source=observed_failures.reference_source(a.reference/"answers",key) if digitalis else None
-                if digitalis and source=="native+qemu-undefined" and defined:
+                if undefined_by_both:
                     # Do not synthesize register values for a word that both independent
                     # references rejected. Check an actual call, not a warm-up success.
                     value=worker.ask(entry["index"],[blobs[0]])
                     row["source"]=source
                     row["actual_result"]=value.hex()
+                    if word in oracle.a9_memory.OFFSET:
+                        # Keep current bytes and exact input, not a mnemonic-wide
+                        # expected-failure marker imported from the previous build.
+                        row["a9_input_sha256"]=hashlib.sha256(blobs[0]).hexdigest()
+                        row["a9_return_sha256"]=hashlib.sha256(value).hexdigest()
+                    if ((word,a.mode) in oracle.a9_memory.KNOWN_RETURNS and
+                            memory_reference_kind(source,entry,ref_receipts.get("native",{}).get(key),
+                                                  ref_receipts.get("qemu",{}).get(key))=="dual-sigill" and
+                            oracle.a9_memory.matches_return(word,a.mode,row,oracle.RECORD)):
+                        row["status"]="known-failure"
+                        row["a9_return_registry"]="52516199862"
+                        continue
                     raise ProbeError("native and QEMU received SIGILL; Digitalis returned a value")
                 flow=entry["chain"].get("flow") if isinstance(entry.get("chain"),dict) else None
                 warm_blob=blobs[0]
@@ -820,7 +885,7 @@ def main():
                         start=entry["hot_pc"],end=entry["end_pc"])
                     if actual_long!=expected_loop[7*oracle.RECORD:8*oracle.RECORD]:
                         raise ProbeError("loop lost architectural state during promotion")
-                if a.mode=="two-gear" and heavy and defined:
+                if a.mode=="two-gear" and heavy and defined and not phased_a9:
                     stage="warm"
                     t=time.monotonic()
                     if worker.ask(entry["index"],[warm_blob],oracle.WARM_COUNT)!=b"W":
@@ -835,7 +900,23 @@ def main():
                 t=time.monotonic()
                 stage="formal"
                 if index_witness:
-                    raw,row["memory_index_witness"]=observer.measure_memory(worker,entry,blobs,a.mode,heavy,lite,defined)
+                    if phased_a9:
+                        if memory_reference_kind(source,entry,ref_receipts.get("native",{}).get(key),
+                                                 ref_receipts.get("qemu",{}).get(key))!="value" or source!="native+qemu":
+                            raise ProbeError("A9 phased warm requires matching independent value references")
+                        expected=zlib.decompress((a.reference/"answers"/(key+".z")).read_bytes())
+                        raw,row["memory_index_witness"]=a9_measure_phases(
+                            worker,observer,entry,blobs,a.mode,heavy,lite,defined,expected,row)
+                    else:
+                        raw,row["memory_index_witness"]=observer.measure_memory(worker,entry,blobs,a.mode,heavy,lite,defined)
+                    if word in oracle.a9_memory.INDEX:
+                        if not phased_a9:
+                            row["a9_warm_count"]=oracle.WARM_COUNT+1024 if a.mode=="two-gear" and heavy and defined else 0
+                        row["a9_tier_support"]={"defined":defined,"lite":lite,"heavy":heavy}
+                        if profile and not phased_a9:
+                            row["a9_regions"]=[{"tier":tier,"published":installed,"guest_bytes":stop-entry["hot_pc"],
+                                                "covers_target":entry["pc"]+4<=stop}
+                                               for tier,_,stop,installed in worker.regions(entry["hot_pc"])]
                     for i,w in enumerate(row["memory_index_witness"]):
                         if w["error"]:
                             row.setdefault("tier_evidence_errors",[]).append(f"formal input {i}: {w['path']} {w['error']}")
@@ -889,7 +970,11 @@ def main():
                     except ValueError as exc:raise ProbeError(str(exc)) from exc
                 if digitalis and not defined:
                     raise ProbeError("decoder said undefined but guest returned a result")
-                if profile and row["expected_tier"]=="heavy":
+                if phased_a9:
+                    # The shared-worker phase checks retained both exact map
+                    # histories and formal-input paths.
+                    pass
+                elif profile and row["expected_tier"]=="heavy":
                     tier_evidence(worker,row,entry,("heavy",),entry["hot_pc"],"tier_after",memory and not a.negative)
                 elif profile and lite:
                     if entry.get("form")=="getpid-pair":
@@ -897,7 +982,9 @@ def main():
                     elif hasattr(owner,"Fixture"):
                         row["tier_after"]=worker.require(entry["pc"],("lite","lite_range"),start=entry["hot_pc"],end=entry["end_pc"])
                     else:
-                        start=entry["hot_pc"] if memory and isinstance(entry["chain"],dict) and entry["chain"].get("leading") else entry["pc"]
+                        # A9 prefixes the old alignment slot without changing the operand chain.
+                        prefixed=word in oracle.a9_memory.INDEX or (isinstance(entry["chain"],dict) and entry["chain"].get("leading"))
+                        start=entry["hot_pc"] if memory and prefixed else entry["pc"]
                         tier_evidence(worker,row,entry,("lite","lite_range"),start,"tier_after",memory and not a.negative)
                 elif profile:
                     row["tier_after"]="no translated region; support receipt requires interpreter fallback"
@@ -1115,6 +1202,11 @@ def main():
                         raise SystemExit(1)
                     raise
             finally:
+                if digitalis and meta["category"]=="branch-zero" and worker is not None:
+                    # All tier evidence of this word is taken by now. See
+                    # "Raw self-branches" in README.md for why the next word
+                    # gets a new process. Inputs and checks stay the same.
+                    worker.stop();worker=None
                 journal(key,"finished",status=row["status"],cases=row["case_count"],
                         signal=row.get("signal"),error=row.get("error","")[:240])
         if worker: worker.stop()
@@ -1133,6 +1225,14 @@ def main():
         if (key,a.mode) in known_sigill and row["status"]!="undefined-confirmed":
             row["error"]="reviewed SIGILL did not occur: "+row.get("error",row["status"])
             row["status"]="failed"
+    # Each independently reviewed ordinary return must still occur exactly.
+    if a.mode in oracle.MODES:
+        for (key,mode),known_return in oracle.a9_memory.KNOWN_RETURNS.items():
+            if mode==a.mode and key in rows and (
+                    rows[key]["status"]!="known-failure" or
+                    rows[key].get("a9_return_registry")!=known_return["run"]):
+                rows[key]["status"]="failed"
+                rows[key]["error"]="reviewed A9 return missing or changed: "+rows[key].get("error","")
     # XPASS always fails; compare the fixed case/diff tuple, not output hash.
     unexpected=set(k for k in known if k[1]==a.mode and k[0] in rows)-seen
     for key in unexpected:

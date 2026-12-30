@@ -294,4 +294,9 @@ void OptimizerThread::WaitUntilIdleForTesting() {
   changed_.wait(lock, [this] { return num_waiting_ == 0 && !is_optimizing_; });
 }
 
+bool OptimizerThread::IsStoppingForTesting() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return is_stopping_;
+}
+
 }  // namespace berberis

@@ -30,14 +30,55 @@ struct HalfMinMaxArgs {
   uint8_t rm;
   uint8_t lanes : 4;
   uint8_t is_min : 1;
-  Form form : 3;
+  Form form : 2;
+  uint8_t propagate_nan : 1;
 };
 static_assert(sizeof(HalfMinMaxArgs) == sizeof(uint32_t));
+
+// FP16 binary arithmetic. The optional index selects a lane of Vm.8H.
+struct HalfBinaryArgs {
+  enum Op : uint32_t { kMul, kDiv, kAdd, kSub, kNegMul, kMulX, kAbsDiff, kPairAdd };
+  uint32_t rd : 5;
+  uint32_t rn : 5;
+  uint32_t rm : 5;
+  uint32_t lanes : 4;
+  uint32_t index : 4;  // zero for unindexed, otherwise lane + 1
+  Op op : 3;
+  uint32_t rot : 2 = 0;  // FCADD rotates Vm by 1 or 3 quarter turns.
+  uint32_t reserved : 4 = 0;
+};
+static_assert(sizeof(HalfBinaryArgs) == sizeof(uint32_t));
+
+// One immediate describes scalar, vector and indexed half-precision FMAs.
+// An index of 8 means use the corresponding lane rather than a broadcast.
+struct HalfFmaArgs {
+  static constexpr uint8_t kByLane = 8;
+  uint32_t rd : 5;
+  uint32_t rn : 5;
+  uint32_t rm : 5;
+  uint32_t ra : 5;
+  uint32_t lanes : 4;
+  uint32_t index : 4;
+  uint32_t negate_n : 1;
+  uint32_t negate_a : 1;
+  uint32_t reserved : 2 = 0;
+};
+static_assert(sizeof(HalfFmaArgs) == sizeof(uint32_t));
+
+struct HalfFixedArgs {
+  uint8_t rd;
+  uint8_t rn;
+  uint8_t fbits;
+  uint8_t is_unsigned : 1;
+  uint8_t to_integer : 1;
+  uint8_t reserved : 6 = 0;
+};
+static_assert(sizeof(HalfFixedArgs) == sizeof(uint32_t));
 
 // Decoded half comparisons produce one all-ones or all-zero mask per lane.
 // Both JITs can pass the descriptor as one immediate.
 struct HalfMaskArgs {
-  enum Predicate : uint8_t { kEq, kGe, kGt, kLe, kLt };
+  enum Predicate : uint8_t { kEq, kGe, kGt, kLe, kLt, kAbsGe, kAbsGt };
   uint8_t rd;
   uint8_t rn;
   uint8_t rm;
@@ -46,6 +87,26 @@ struct HalfMaskArgs {
   uint8_t zero : 1;
 };
 static_assert(sizeof(HalfMaskArgs) == sizeof(uint32_t));
+
+struct HalfComplexArgs {
+  uint32_t rd : 5;
+  uint32_t rn : 5;
+  uint32_t rm : 5;
+  uint32_t lanes : 4;
+  uint32_t rot : 2;    // Quarter turns.
+  uint32_t index : 3;  // Zero for vector, otherwise complex pair index + 1.
+  uint32_t reserved : 8 = 0;
+};
+static_assert(sizeof(HalfComplexArgs) == sizeof(uint32_t));
+
+struct HalfStepArgs {
+  uint8_t rd;
+  uint8_t rn;
+  uint8_t rm;
+  uint8_t lanes : 7;
+  uint8_t rsqrt : 1;
+};
+static_assert(sizeof(HalfStepArgs) == sizeof(uint32_t));
 
 // This class expresses the semantics of ARM64 instructions by calling a sequence of
 // SemanticsListener callbacks.
@@ -456,6 +517,16 @@ class SemanticsPlayer {
   // by ±90°" and FCMLA's four-rot table) since exposing every variant via
   // GetSimd*/SetSimd* would mean four method shapes on this template.
   void AdvSimdFcma(const typename Decoder::FcmaArgs& args) {
+    // Do not send overlapping FP8 encodings to half arithmetic. Their
+    // earlier decoder and tier behavior stays separate from this change.
+    if (args.u && args.size == 1) {
+      const unsigned lanes = args.q ? 8u : 4u;
+      if (args.opcode == Decoder::FcmaOpcode::kFcadd) {
+        return listener_->HalfBinary(
+            {args.rd, args.rn, args.rm, lanes, 0, HalfBinaryArgs::kAdd, args.rot * 2u + 1u});
+      }
+      return listener_->HalfComplex({args.rd, args.rn, args.rm, lanes, args.rot, 0});
+    }
     listener_->AdvSimdFcma(args);
   }
 
@@ -466,8 +537,14 @@ class SemanticsPlayer {
   // GetSimd*/SetSimd* would require a separate by-element lane shape that
   // no other player path needs.
   void AdvSimdFcmaIdx(const typename Decoder::FcmaIdxArgs& args) {
+    if (args.size == 1) {
+      return listener_->HalfComplex(
+          {args.rd, args.rn, args.rm, args.q ? 8u : 4u, args.rot, args.index + 1u});
+    }
     listener_->AdvSimdFcmaIdx(args);
   }
+
+  void Fhm(const typename Decoder::FhmArgs& args) { listener_->Fhm(args); }
 
   // AdvSIMD BFloat16 three-same-extra (Armv8.6-BF16): BFDOT / BFMMLA.
   // The listener owns BF16-to-FP32 widening and the 2x4 * 4x2 matrix
@@ -564,6 +641,9 @@ class SemanticsPlayer {
 
   void FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra,
                    uint8_t ftype, bool o1, bool o0) {
+    if (ftype == 0b11) {
+      return listener_->HalfFma({rd, rn, rm, ra, 1, HalfFmaArgs::kByLane, o0 != o1, o1});
+    }
     listener_->FpDataProc3(rd, rn, rm, ra, ftype, o1, o0);
   }
 
@@ -584,21 +664,54 @@ class SemanticsPlayer {
     using O = typename Decoder::AdvSimdThreeSameOpcode;
     if (args.is_fp16) {
       const auto op = args.opcode;
-      const bool pair = op == O::kFmaxnmpV || op == O::kFminnmpV;
-      if (pair || op == O::kFmaxnmV || op == O::kFminnmV) {
-        return listener_->HalfMinMaxNumber(
-            {args.rd, args.rn, args.rm, static_cast<uint8_t>(args.q ? 8 : 4),
-             op == O::kFminnmV || op == O::kFminnmpV,
-             pair ? HalfMinMaxArgs::kPairwise : HalfMinMaxArgs::kElementwise});
+      using B = HalfBinaryArgs;
+      auto binary = [&](B::Op operation) {
+        listener_->HalfBinary({args.rd, args.rn, args.rm, args.q ? 8u : 4u, 0, operation});
+      };
+      switch (op) {
+        case O::kFaddV: return binary(B::kAdd);
+        case O::kFsubV: return binary(B::kSub);
+        case O::kFmulV: return binary(B::kMul);
+        case O::kFmulxV: return binary(B::kMulX);
+        case O::kFdivV: return binary(B::kDiv);
+        case O::kFabdV: return binary(B::kAbsDiff);
+        case O::kFaddpV: return binary(B::kPairAdd);
+        default: break;
+      }
+      if (op == O::kFmlaV || op == O::kFmlsV) {
+        return listener_->HalfFma({args.rd, args.rn, args.rm, args.rd,
+                                   args.q ? 8u : 4u, HalfFmaArgs::kByLane, op == O::kFmlsV, 0});
+      }
+      auto minmax = [&](bool is_min, bool pair, bool propagate_nan) {
+        listener_->HalfMinMax({args.rd, args.rn, args.rm, static_cast<uint8_t>(args.q ? 8 : 4),
+                               is_min, pair ? HalfMinMaxArgs::kPairwise : HalfMinMaxArgs::kElementwise,
+                               propagate_nan});
+      };
+      switch (op) {
+        case O::kFmaxV: return minmax(false, false, true);
+        case O::kFminV: return minmax(true, false, true);
+        case O::kFmaxpV: return minmax(false, true, true);
+        case O::kFminpV: return minmax(true, true, true);
+        case O::kFmaxnmV: return minmax(false, false, false);
+        case O::kFminnmV: return minmax(true, false, false);
+        case O::kFmaxnmpV: return minmax(false, true, false);
+        case O::kFminnmpV: return minmax(true, true, false);
+        default: break;
       }
       auto emit = [&](HalfMaskArgs::Predicate predicate) {
         listener_->HalfCompareMask(
             {args.rd, args.rn, args.rm, static_cast<uint8_t>(args.q ? 8 : 4), predicate, false});
       };
       switch (args.opcode) {
+        case O::kFrecpsV:
+        case O::kFrsqrtsV:
+          return listener_->HalfStep({args.rd, args.rn, args.rm,
+                                      static_cast<uint8_t>(args.q ? 8 : 4), op == O::kFrsqrtsV});
         case O::kFcmeqV: return emit(HalfMaskArgs::kEq);
         case O::kFcmgtV: return emit(HalfMaskArgs::kGt);
         case O::kFcmgeV: return emit(HalfMaskArgs::kGe);
+        case O::kFacgeV: return emit(HalfMaskArgs::kAbsGe);
+        case O::kFacgtV: return emit(HalfMaskArgs::kAbsGt);
         default: break;
       }
     }
@@ -727,13 +840,22 @@ class SemanticsPlayer {
   }
 
   void FpDataProc1(const typename Decoder::FpDataProc1Args& args) {
+    if (args.ftype == 0b11 && args.opcode == 0b000011) {
+      return listener_->HalfSqrt(args.rd, args.rn, 1);
+    }
     listener_->FpDataProc1(args);
   }
 
   void FpDataProc2(const typename Decoder::FpDataProc2Args& args) {
-    if (args.ftype == 0b11 && (args.opcode == 0b0110 || args.opcode == 0b0111)) {
-      return listener_->HalfMinMaxNumber(
-          {args.rd, args.rn, args.rm, 1, args.opcode == 0b0111, HalfMinMaxArgs::kElementwise});
+    if (args.ftype == 0b11 && args.opcode >= 4 && args.opcode <= 7) {
+      return listener_->HalfMinMax({args.rd, args.rn, args.rm, 1, (args.opcode & 1u) != 0,
+                                    HalfMinMaxArgs::kElementwise, args.opcode < 6});
+    }
+    if (args.ftype == 0b11 && (args.opcode < 4 || args.opcode == 8)) {
+      // Opcodes 0..3 are FMUL, FDIV, FADD and FSUB in that order.
+      const auto op = args.opcode == 8 ? HalfBinaryArgs::kNegMul
+                                       : static_cast<HalfBinaryArgs::Op>(args.opcode);
+      return listener_->HalfBinary({args.rd, args.rn, args.rm, 1, 0, op});
     }
     listener_->FpDataProc2(args);
   }
@@ -748,10 +870,13 @@ class SemanticsPlayer {
 
   void AdvSimdTwoRegMisc(const typename Decoder::AdvSimdTwoRegMiscArgs& args) {
     using O = typename Decoder::AdvSimdTwoRegMiscOpcode;
+    if (args.is_fp16 && args.opcode == O::kFsqrtV) {
+      return listener_->HalfSqrt(args.rd, args.rn, args.q ? 8 : 4);
+    }
     if (args.is_fp16 && (args.opcode == O::kFmaxnmv || args.opcode == O::kFminnmv)) {
-      return listener_->HalfMinMaxNumber(
+      return listener_->HalfMinMax(
           {args.rd, args.rn, args.rn, static_cast<uint8_t>(args.q ? 8 : 4),
-           args.opcode == O::kFminnmv, HalfMinMaxArgs::kReduce});
+           args.opcode == O::kFminnmv, HalfMinMaxArgs::kReduce, false});
     }
     if (args.is_fp16) {
       auto emit = [&](HalfMaskArgs::Predicate predicate) {
@@ -766,6 +891,9 @@ class SemanticsPlayer {
         case O::kCmltZero: return emit(HalfMaskArgs::kLt);
         default: break;
       }
+    }
+    if (args.opcode == O::kFcvtxn) {
+      return listener_->Fcvtxn(args.rd, args.rn, /*scalar=*/false, args.q);
     }
     listener_->AdvSimdTwoRegMisc(args);
   }
@@ -786,6 +914,9 @@ class SemanticsPlayer {
         default: break;
       }
     }
+    if (args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kFcvtxn) {
+      return listener_->Fcvtxn(args.rd, args.rn, /*scalar=*/true, /*high=*/false);
+    }
     listener_->AdvSimdScalarTwoRegMisc(args);
   }
 
@@ -797,9 +928,18 @@ class SemanticsPlayer {
             {args.rd, args.rn, args.rm, 1, predicate, false});
       };
       switch (args.opcode) {
+        case O::kFabd:
+          return listener_->HalfBinary({args.rd, args.rn, args.rm, 1, 0, HalfBinaryArgs::kAbsDiff});
+        case O::kFmulx:
+          return listener_->HalfBinary({args.rd, args.rn, args.rm, 1, 0, HalfBinaryArgs::kMulX});
+        case O::kFrecps:
+        case O::kFrsqrts:
+          return listener_->HalfStep({args.rd, args.rn, args.rm, 1, args.opcode == O::kFrsqrts});
         case O::kFcmeq: return emit(HalfMaskArgs::kEq);
         case O::kFcmgt: return emit(HalfMaskArgs::kGt);
         case O::kFcmge: return emit(HalfMaskArgs::kGe);
+        case O::kFacge: return emit(HalfMaskArgs::kAbsGe);
+        case O::kFacgt: return emit(HalfMaskArgs::kAbsGt);
         default: break;
       }
     }
@@ -808,22 +948,54 @@ class SemanticsPlayer {
 
   void AdvSimdScalarPairwise(const typename Decoder::AdvSimdScalarPairwiseArgs& args) {
     using O = typename Decoder::AdvSimdScalarPairwiseOpcode;
-    if (args.is_fp16 && (args.opcode == O::kFmaxnmpScalar || args.opcode == O::kFminnmpScalar)) {
-      return listener_->HalfMinMaxNumber(
-          {args.rd, args.rn, args.rn, 2, args.opcode == O::kFminnmpScalar, HalfMinMaxArgs::kReduce});
+    const bool propagate = args.opcode == O::kFmaxpScalar || args.opcode == O::kFminpScalar;
+    if (args.is_fp16 && (propagate || args.opcode == O::kFmaxnmpScalar ||
+                         args.opcode == O::kFminnmpScalar)) {
+      return listener_->HalfMinMax({args.rd, args.rn, args.rn, 2,
+                                    args.opcode == O::kFminpScalar || args.opcode == O::kFminnmpScalar,
+                                    HalfMinMaxArgs::kReduce, propagate});
+    }
+    if (args.is_fp16 && args.opcode == O::kFaddpScalar) {
+      return listener_->HalfBinary({args.rd, args.rn, args.rn, 1, 0, HalfBinaryArgs::kPairAdd});
     }
     listener_->AdvSimdScalarPairwise(args);
   }
 
   void AdvSimdShiftByImm(const typename Decoder::AdvSimdShiftImmArgs& args) {
+    if (args.scalar && (args.immh == 2 || args.immh == 3)) {
+      using Op = typename Decoder::AdvSimdShiftImmOpcode;
+      const bool to_integer = args.opcode == Op::kFcvtzsFixed || args.opcode == Op::kFcvtzuFixed;
+      if (to_integer || args.opcode == Op::kScvtfFixed || args.opcode == Op::kUcvtfFixed) {
+        const auto fbits = static_cast<uint8_t>(32 - ((args.immh << 3) | args.immb));
+        return listener_->HalfFixed({args.rd, args.rn, fbits, args.u, to_integer});
+      }
+    }
     listener_->AdvSimdShiftByImm(args);
   }
 
   void AdvSimdVecXIndexedElement(const typename Decoder::AdvSimdVecXIdxArgs& args) {
+    using O = typename Decoder::AdvSimdVecXIdxOpcode;
+    if (args.size == 0 && (args.opcode == O::kFmul || args.opcode == O::kFmulx)) {
+      return listener_->HalfBinary({args.rd, args.rn, args.rm, args.q ? 8u : 4u, args.index + 1u,
+                                    args.opcode == O::kFmul ? HalfBinaryArgs::kMul : HalfBinaryArgs::kMulX});
+    }
+    if (args.size == 0 && (args.opcode == O::kFmla || args.opcode == O::kFmls)) {
+      return listener_->HalfFma({args.rd, args.rn, args.rm, args.rd,
+                                 args.q ? 8u : 4u, args.index, args.opcode == O::kFmls, 0});
+    }
     listener_->AdvSimdVecXIndexedElement(args);
   }
 
   void AdvSimdScalarXIndexedElement(const typename Decoder::AdvSimdScalarXIdxArgs& args) {
+    using O = typename Decoder::AdvSimdScalarXIdxOpcode;
+    if (args.size == 0 && (args.opcode == O::kFmul || args.opcode == O::kFmulx)) {
+      return listener_->HalfBinary({args.rd, args.rn, args.rm, 1, args.index + 1u,
+                                    args.opcode == O::kFmul ? HalfBinaryArgs::kMul : HalfBinaryArgs::kMulX});
+    }
+    if (args.size == 0 && (args.opcode == O::kFmla || args.opcode == O::kFmls)) {
+      return listener_->HalfFma({args.rd, args.rn, args.rm, args.rd,
+                                 1, args.index, args.opcode == O::kFmls, 0});
+    }
     listener_->AdvSimdScalarXIndexedElement(args);
   }
 

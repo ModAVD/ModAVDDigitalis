@@ -255,13 +255,13 @@ void b4_worker(unsigned index) {
     } else if (b4_worker_kind == 6) {
         struct __kernel_timespec deadline = {0, 0};
         if (SYS(clock_gettime, 1, &deadline, 0, 0, 0, 0) != 0) finish(145);
-        deadline.tv_sec += 3;
+        deadline.tv_sec += B3_WORKER_SECONDS;
         __atomic_store_n(&b4_ready[index], 1, __ATOMIC_RELEASE);
         long result = SYS(futex, &b4_wait_a, FUTEX_WAIT_BITSET, 3, &deadline, 0, 4);
         b4_release(&b4_wait_finished, 1);
         REC_T(futex, 40, 1, 0, result);
     } else if (b4_worker_kind == 7) {
-        const struct __kernel_timespec deadline = {3, 0};
+        const struct __kernel_timespec deadline = {B3_WORKER_SECONDS, 0};
         b4_release(&b4_wait_entering, 1);
         long result = SYS(futex, &b4_wait_a, FUTEX_WAIT, 3, &deadline, 0, 0);
         b4_release(&b4_wait_finished, 1);
@@ -348,35 +348,95 @@ static void check_futex_ops(void) {
     finish(EXIT_STATUS);
 }
 
-/* Read only our own just-created worker's task state. The proc stat comm
- * is parenthesized and may contain spaces or right parentheses. */
-static int b4_worker_state(long tid) {
+/* Read one proc file, "/stat" or "/syscall", of only our own just-created
+ * worker. Returns its length or a negative error number. */
+static long b4_read_worker(long tid, const char *file, char *text, unsigned size) {
     char path[64] = "/proc/self/task/", digits[24];
     unsigned n = sizeof("/proc/self/task/") - 1, count = 0;
-    if (tid <= 0) return 0;
+    if (tid <= 0) return -3;  /* ESRCH */
     unsigned long id = (unsigned long)tid;
     do { digits[count++] = '0' + id % 10; id /= 10; } while (id);
     while (count) path[n++] = digits[--count];
-    const char suffix[] = "/stat";
-    for (unsigned i = 0; i < sizeof(suffix); ++i) path[n+i] = suffix[i];
+    while (*file) path[n++] = *file++;
+    path[n] = 0;
     long fd = SYS(openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0, 0, 0);
-    if (fd < 0) return 0;
-    char data[1024];
-    long bytes = SYS(read, fd, data, sizeof(data), 0, 0, 0);
+    if (fd < 0) return fd;
+    long bytes = SYS(read, fd, text, size, 0, 0, 0);
     close_fd(fd);
+    return bytes;
+}
+
+/* The proc stat comm is parenthesized and may contain spaces or right
+ * parentheses. */
+static int b4_worker_state(long tid) {
+    char data[1024];
+    long bytes = b4_read_worker(tid, "/stat", data, sizeof(data));
     if (bytes < 4) return 0;
     for (long i = bytes-3; i >= 0; --i)
         if (data[i] == ')' && data[i+1] == ' ') return data[i+2];
     return 0;
 }
 
-static int b4_wait_for_sleep(long tid) {
+/* The numbers of the calls that workers block in when the host is x86-64. On
+ * an ARM64 host they are the guest's own. */
+#define B4_X86_64_WRITE 1
+#define B4_X86_64_FUTEX 202
+
+/* Whether the worker is blocked in this very call: 1 or 0, or a negative error
+ * number if its proc file cannot be read. For a blocked thread the file has the
+ * number of the call in decimal and then the arguments in hexadecimal. It says
+ * "running" for one that is not blocked, and -1 for one blocked elsewhere. */
+static int b4_worker_blocked_in(long tid, unsigned long nr, unsigned long host_nr,
+                                uint64_t first_argument) {
+    char text[256];
+    long bytes = b4_read_worker(tid, "/syscall", text, sizeof(text));
+    if (bytes <= 0) return bytes < 0 ? (int)bytes : -5;  /* EIO */
+    unsigned long number = 0;
+    uint64_t argument = 0;
+    long i = 0;
+    for (; i < bytes && text[i] >= '0' && text[i] <= '9'; ++i)
+        number = 10 * number + (unsigned long)(text[i] - '0');
+    if (i == 0 || i + 3 >= bytes || text[i] != ' ' || text[i+1] != '0' || text[i+2] != 'x')
+        return 0;
+    for (i += 3; i < bytes; ++i) {
+        unsigned digit;
+        if (text[i] >= '0' && text[i] <= '9') digit = (unsigned)(text[i] - '0');
+        else if (text[i] >= 'a' && text[i] <= 'f') digit = (unsigned)(text[i] - 'a') + 10;
+        else break;
+        argument = 16 * argument + digit;
+    }
+    return (number == nr || number == host_nr) && argument == first_argument;
+}
+
+/* Without the file there is no proof that the worker is in its call. Its state
+ * alone must not take the place of that. */
+static __attribute__((noreturn)) void b4_no_worker_syscall(long error) {
+    static char text[] = "Cannot read /proc/self/task/TID/syscall of the own worker: error 000\n";
+    unsigned value = (unsigned)-error;
+    for (unsigned i = sizeof(text) - 3; value; value /= 10) text[i--] = (char)('0' + value % 10);
+    (void)SYS(write, 2, text, sizeof(text) - 1, 0, 0, 0);
+    finish(166);
+}
+
+/* A worker also sleeps (S) while it waits for a lock of the translator on its
+ * way to the call. So require that it is blocked in the call itself. */
+static int b4_wait_for_sleep(long tid, unsigned long nr, unsigned long host_nr,
+                             uint64_t first_argument) {
     const struct __kernel_timespec pause = {0, 1000000};
-    for (unsigned i = 0; i < 1000 && !b4_acquire(&b4_wait_finished); ++i) {
-        if (b4_worker_state(tid) == 'S') return 'S';
+    for (unsigned i = 0; i < 10000 && !b4_acquire(&b4_wait_finished); ++i) {
+        int blocked = b4_worker_blocked_in(tid, nr, host_nr, first_argument);
+        if (blocked < 0) {
+            if (b4_acquire(&b4_wait_finished)) break;  /* It may be gone by now. */
+            b4_no_worker_syscall(blocked);
+        }
+        if (blocked && b4_worker_state(tid) == 'S') return 'S';
         (void)SYS(nanosleep, &pause, 0, 0, 0, 0, 0);
     }
     return 0;
+}
+
+static int b4_wait_for_futex_sleep(long tid) {
+    return b4_wait_for_sleep(tid, __NR_futex, B4_X86_64_FUTEX, (uintptr_t)&b4_wait_a);
 }
 
 static void check_futex_queue(unsigned kind, int command) {
@@ -387,7 +447,7 @@ static void check_futex_queue(unsigned kind, int command) {
     while (!__atomic_load_n(&b4_ready[0], __ATOMIC_ACQUIRE)) yield_guest();
     long result = 0;
     if (kind == 6) {
-        int state = b4_wait_for_sleep(tid);
+        int state = b4_wait_for_futex_sleep(tid);
         REC(futex, 44, state);
         if (state != 'S') finish(145);
         REC(futex, 41, SYS(futex, &b4_wait_a, FUTEX_WAKE_BITSET, 1, 0, 0, 2));
@@ -396,18 +456,18 @@ static void check_futex_queue(unsigned kind, int command) {
          * next mask exactly once; a zero-count retry cannot hide the failure. */
         const struct __kernel_timespec settle = {0, 10000000};
         (void)SYS(nanosleep, &settle, 0, 0, 0, 0, 0);
-        state = b4_wait_for_sleep(tid);
+        state = b4_wait_for_futex_sleep(tid);
         REC(futex, 53, state);
         REC(futex, 54, b4_acquire(&b4_wait_finished));
         result = SYS(futex, &b4_wait_a, FUTEX_WAKE_BITSET, 1, 0, 0, 4);
     } else {
-        /* Readiness is announced before FUTEX_WAIT. S by itself might be
-         * a transient pre-call sleep. A zero may be retried only when the
+        /* Readiness is announced before FUTEX_WAIT, so first see the worker
+         * blocked in that call. A zero may be retried only when the
          * worker's own immediately-before-call marker is still unset and
          * both owned words remain unchanged. A zero after the marker is
          * not proof of this race and remains a failing value. WAKE_OP is
          * not idempotent (it writes the second word); never replay it. */
-        int state = b4_wait_for_sleep(tid);
+        int state = b4_wait_for_futex_sleep(tid);
         REC(futex, 55, state);
         if (state != 'S') finish(145);
         long returns[3] = {-1000, -1000, -1000};
@@ -428,7 +488,7 @@ static void check_futex_queue(unsigned kind, int command) {
             ++count;
             if (!before_wait[count - 1] || count == 3) break;
             (void)SYS(nanosleep, &settle, 0, 0, 0, 0, 0);
-            if (b4_wait_for_sleep(tid) != 'S' ||
+            if (b4_wait_for_futex_sleep(tid) != 'S' ||
                 b4_acquire(&b4_wait_finished)) break;
         } while (1);
         REC(futex, 56, count);
