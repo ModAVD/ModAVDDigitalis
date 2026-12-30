@@ -749,6 +749,7 @@ are compared, since the rest of `x0` is undefined. Known errors go into
 参数错位、没截断、符号扩展错都看得出来。宿主记下全部参数和指针指向的内存，写输出参数，返回指定值；
 五个登记回调的方法还核回调的参数、返回值和传空指针。九个改过输入的反例必须正好在预定的位置报错。
 没有核安卓自带的库是否接受这些值，也没有核结构体布局（两边共用）。
+
 ### C10: first ordinary typed graphics measurement
 
 The per-key classification is `mock/c10-inventory.tsv`: all 664 pending

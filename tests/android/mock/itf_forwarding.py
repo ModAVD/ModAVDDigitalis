@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 from coverage import TABLE, not_tested_rows
-from custom_forwarding import insert, one
+from custom_forwarding import insert
 import d12_audio
 import d12_known
 
@@ -51,7 +51,9 @@ FILES = [COMMON, *(lib["out"] for lib in LIBS.values())]
 # Negative controls: a changed input that has to be reported in exactly these
 # words of both vectors. A number is the exact difference (exclusive or); None
 # only requires a difference. Word 0 is the method, 2 the result, 3 the
-# interface, and the other arguments follow.
+# interface, and the other arguments follow. A control needs a method that is
+# right without the change: if one of these goes into d12-known-wrong.json, move
+# its control to a right method with a similar signature.
 SIGN16 = 0xffffffffffff8000
 CONTROLS = {
     "sign": ("itf:libOpenSLES:SLVolume::SetStereoPosition", "arg,1,8000", {4: SIGN16}),

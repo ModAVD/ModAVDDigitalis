@@ -2043,6 +2043,7 @@ class CoveragePolicy(unittest.TestCase):
         self.assertFalse(failed)
         self.assertTrue(results[wrong].startswith("Unverified: "))
         self.assertTrue(job(entries={wrong: {"receipt": receipt}})[0])
+
     def test_d12_known_wrong_jni_case_reaches_the_c9_gate(self):
         import d12_known
         sys.path.insert(0, str(Path(__file__).parent / "mock"))
