@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+// region digitalis
+#include "berberis/base/config_globals.h"
+// endregion
 #include "berberis/base/large_mmap.h"
 #include "berberis/base/macros.h"
 #include "berberis/base/tracing.h"
@@ -47,6 +50,9 @@ bool InitBerberisUnsafe() {
   InitLargeMmap();
   InitHostEntries();
   Tracing::Init();
+  // region digitalis
+  InitConfigGlobals();
+  // endregion
   InitGuestThreadManager(
       {LockEmulatedFileDescriptorsForFork, UnlockEmulatedFileDescriptorsAfterFork});
   InitGuestFunctionWrapper(&IsAddressGuestExecutable);

@@ -35,7 +35,7 @@ namespace berberis {
 
 // No translated region is longer than this: translators look at no more than
 // what is left of the first guest page, and one more page.
-inline const size_t kMaxGuestRegionSize = 2 * config::kGuestPageSize;
+const size_t kMaxGuestRegionSize = 2 * config::kGuestPageSize;
 
 struct IndirectCallProfile;
 

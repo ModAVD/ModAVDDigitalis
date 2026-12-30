@@ -19,6 +19,7 @@
 
 #include "gtest/gtest.h"
 
+#include <cxxabi.h>
 #include <linux/futex.h>
 #include <linux/sched.h>
 #include <pthread.h>
@@ -40,6 +41,7 @@
 #include <mutex>
 #include <thread>
 
+#include "berberis/base/config.h"
 #include "berberis/base/mmap.h"
 #include "berberis/guest_abi/guest_call.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
@@ -1015,6 +1017,62 @@ bool Reap(pid_t pid, int seconds, int index) {
     usleep(50);
   }
   return status == 0;
+}
+
+// Initializing a function-local static takes a lock of libc++ that is common to all statics, and a
+// fork cannot take it. See InitConfigGlobals.
+TEST(GuestFork, WhileOtherThreadInitializesStatics) {
+  // Needs a process that has not optimized anything yet.
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto run = [] {
+    InitBerberis();
+    alignas(64) static const uint32_t code[] = {
+        0xaa1e03ea,  // mov x10, x30
+        0xd5033bbf,  // loop: dmb ish
+        0x4ea1c800,  // urecpe v0.4s, v0.4s
+        0x6ea1c821,  // ursqrte v1.4s, v1.4s
+        0x4c408002,  // ld2 {v2.16b, v3.16b}, [x0]
+        0x10000049,  // adr x9, next
+        0xd63f0120,  // blr x9
+        0xf1000421,  // next: subs x1, x1, #1
+        0x54ffff21,  // b.ne loop
+        0xd65f0140,  // ret x10
+    };
+    alignas(64) static const uint32_t ret = 0xd65f03c0;
+    const GuestAddr loop = ToGuestAddr(&code[1]);
+    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(code), sizeof(code));
+    GuestMapShadow::GetInstance()->SetExecutable(ToGuestAddr(&ret), sizeof(ret));
+    // The parent has run guest code, but none that is hot.
+    GuestCall().RunVoid(ToGuestAddr(&ret));
+    static std::atomic<bool> started = false;
+    std::thread([] {
+      for (;;) {
+        uint64_t guard = 0;  // Of a static that nobody has used yet.
+        abi::__cxa_guard_acquire(&guard);
+        abi::__cxa_guard_release(&guard);
+        started = true;
+      }
+    }).detach();
+    while (!started) {
+      usleep(20);
+    }
+    for (int i = 0; i < 200; i++) {
+      pid_t pid = CloneGuestThread(GetCurrentGuestThread(), SIGCHLD, 0, 0, 0, 0);
+      if (pid == 0) {
+        GuestCall call;
+        call.AddArgInt64(ToGuestAddr(code));
+        call.AddArgInt64(2 * config::kGearSwitchThreshold);
+        call.RunVoid(ToGuestAddr(code));
+        auto* entry = TranslationCache::GetInstance()->LookupGuestCodeEntryUnsafeForTesting(loop);
+        _exit(entry && entry->kind == GuestCodeEntry::Kind::kHeavyOptimized ? 0 : 3);
+      }
+      if (!Reap(pid, 5, i)) {
+        _exit(1);
+      }
+    }
+    _exit(0);
+  };
+  EXPECT_EXIT(run(), ::testing::ExitedWithCode(0), "");
 }
 
 // A thread whose host TLS is shared with a raw clone looks itself up in the table of threads when

@@ -30,6 +30,7 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/config.h"
 #include "berberis/base/config_globals.h"
+#include "berberis/base/macros.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
@@ -142,6 +143,8 @@ void HandleFailedTagCheck(const ThreadState& state) {
 
 }  // namespace
 
+size_t GetGearUpMinInsns();
+
 void InitTranslatorArch() {
   // Install Berberis's host SIGSEGV/SIGBUS handler. This used to live in
   // runtime/berberis.cc inside `#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)`,
@@ -151,6 +154,7 @@ void InitTranslatorArch() {
   // claimed for arm64 guest processes.
   ClaimHostFaultSignals();
   UpdateTranslationMode();
+  UNUSED(GetGearUpMinInsns());  // See InitConfigGlobals.
 }
 
 // Exported for testing only. A test that expects a check to fail needs this: code of an earlier test

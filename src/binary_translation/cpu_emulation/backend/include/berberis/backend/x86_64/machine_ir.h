@@ -781,7 +781,7 @@ class MachineInsn final : public MachineInsnX86_64 {
     if constexpr (device_arch_info::kCountMemoryOperands<typename DeviceInsnInfo_::Operands> == 0) {
       return kInfo;
     } else {
-      static const auto kInfos = GenMachineInsnInfos();
+      static constexpr auto kInfos = GenMachineInsnInfos();
       return kInfos[ValuesToValues::ProduceWithTemporary(
           std::move(args),
           /* index = */ size_t{0},

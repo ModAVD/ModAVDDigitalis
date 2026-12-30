@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <new>
 
 #include "berberis/assembler/machine_code.h"
 #include "berberis/assembler/x86_64.h"
@@ -364,13 +365,15 @@ IndirectCallProfile* AllocateIndirectCallProfile(GuestAddr branch_pc) {
   // stale generated code can still contain their addresses. Exhaustion is
   // entirely benign: the call remains on the baseline dispatch path.
   static constexpr size_t kCapacity = 65536;
-  static IndirectCallProfile profiles[kCapacity];
+  // Not an array of IndirectCallProfile: the first call would initialize all of it, which touches
+  // every page and takes a lock (see InitConfigGlobals).
+  alignas(IndirectCallProfile) static std::byte profiles[kCapacity * sizeof(IndirectCallProfile)];
   static std::atomic<size_t> next{0};
   size_t i = next.load(std::memory_order_relaxed);
   while (i < kCapacity) {
     if (next.compare_exchange_weak(i, i + 1, std::memory_order_relaxed)) {
-      profiles[i].branch_pc = branch_pc;
-      return &profiles[i];
+      return new (&profiles[i * sizeof(IndirectCallProfile)])
+          IndirectCallProfile{.branch_pc = branch_pc};
     }
   }
 #else

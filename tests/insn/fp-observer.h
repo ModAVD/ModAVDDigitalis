@@ -22,23 +22,25 @@ struct Box {
 };
 static_assert(sizeof(Box) == (3 + 7 * kSlots) * 8);
 
-inline Box* Mailbox() {
-  static Box* const box = []() -> Box* {
-    const char* name = std::getenv("DIGITALIS_INSN_FP_OBSERVER");
-    if (!name) return nullptr;
-    int fd = open(name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-    struct stat s{};
-    if (fd < 0 || fstat(fd, &s) || !S_ISREG(s.st_mode) ||
-        s.st_uid != getuid() || s.st_size != static_cast<off_t>(sizeof(Box))) std::abort();
-    void* p = mmap(nullptr, sizeof(Box), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (p == MAP_FAILED) std::abort();
-    auto* b = static_cast<Box*>(p);
-    if (b->magic != kMagic || b->count > kSlots) std::abort();
-    return b;
-  }();
-  return box;
+inline Box* OpenMailbox() {
+  const char* name = std::getenv("DIGITALIS_INSN_FP_OBSERVER");
+  if (!name) return nullptr;
+  int fd = open(name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+  struct stat s{};
+  if (fd < 0 || fstat(fd, &s) || !S_ISREG(s.st_mode) ||
+      s.st_uid != getuid() || s.st_size != static_cast<off_t>(sizeof(Box))) std::abort();
+  void* p = mmap(nullptr, sizeof(Box), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if (p == MAP_FAILED) std::abort();
+  auto* b = static_cast<Box*>(p);
+  if (b->magic != kMagic || b->count > kSlots) std::abort();
+  return b;
 }
+
+// Opened when the program is loaded, not on first use: translators must not initialize a
+// function-local static, see Arm64TierCoverage.TranslatorsInitializeNoStatics.
+inline Box* const g_mailbox = OpenMailbox();
+inline Box* Mailbox() { return g_mailbox; }
 
 inline void Interpreted(uint64_t pc) {
   auto* box = Mailbox();
