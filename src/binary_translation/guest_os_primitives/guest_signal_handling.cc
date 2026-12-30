@@ -207,6 +207,8 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
 #endif
   ++g_handle_host_signal_depth;
   int depth = g_handle_host_signal_depth;
+  // Only a handler of the guest may change what the interrupted code finds in errno.
+  const int interrupted_errno = errno;
   // endregion
   TRACE("Handle host signal %s (%d) at pc=%p si_addr=%p depth=%d",
         strsignal(sig),
@@ -235,9 +237,11 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
     // of the interrupted code.
     _mm_setcsr(ucontext->uc_mcontext.fpregs->mxcsr);
 #endif
+    errno = interrupted_errno;
     // endregion
     thread->ProcessAndDisablePendingSignals();
     // region digitalis
+    const int handler_errno = errno;
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
     // sigreturn sets MXCSR and the signal mask. The handler may have changed FPCR or FPSR, see
     // GuestContext::Restore. So may the handler of another signal, until they are blocked.
@@ -250,7 +254,14 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
     if (attached) {
       DetachCurrentThread();
     }
+    // region digitalis
+    errno = handler_errno;
+    // endregion
   } else {
+    // region digitalis
+    errno = interrupted_errno;
+    ScopedErrno scoped_errno;  // There are several returns below.
+    // endregion
     // We can't make signals pendings as we need to detach the thread!
     CHECK(!attached);
 

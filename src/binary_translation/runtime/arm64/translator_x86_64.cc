@@ -30,6 +30,7 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/config.h"
 #include "berberis/base/config_globals.h"
+#include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
@@ -455,10 +456,14 @@ constexpr OptimizerThread::Callbacks kOptimizerCallbacks{
         },
 };
 
+// The guest shares errno with native code, and translating may leave something there even if it
+// succeeds. So the functions that generated code or ExecuteGuest call for that have to keep it.
+
 // ATTENTION: This symbol gets called directly, without PLT. To keep text
 // sharable we should prevent preemption of this symbol, so do not export it!
 extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleNotTranslated(
     ThreadState* state) {
+  ScopedErrno scoped_errno;
   TranslateRegion(GetInsnPc(state->cpu.insn_addr));
 }
 
@@ -480,6 +485,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleI
   const bool is_failed_tag_check = state->cpu.insn_addr & kTagCheckFailed;
   state->cpu.insn_addr = GetInsnPc(state->cpu.insn_addr);
   if (is_failed_tag_check) {
+    ScopedErrno scoped_errno;
     HandleFailedTagCheck(*state);
     return;
   }
@@ -536,6 +542,7 @@ berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
   if (!TranslationCache::GetInstance()->IsGearUpDue(pc, state->cpu.x[30])) {
     return;
   }
+  ScopedErrno scoped_errno;
   if (!IsOptimizerThreadEnabled() ||
       !OptimizerThread::GetInstance()->Add(pc, kOptimizerCallbacks)) {
     TranslateRegion<TranslationGear::kSecond>(pc);

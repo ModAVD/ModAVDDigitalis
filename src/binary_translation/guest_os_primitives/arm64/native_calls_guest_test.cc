@@ -22,9 +22,12 @@
 #if defined(__x86_64__)
 
 #include <android/log.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -406,6 +409,33 @@ TEST(NativeCallsGuest, Errno) {
     const int error = errno;
     REQUIRE(sum == 3);
     REQUIRE(error == ENOTTY);
+    _exit(0);
+  });
+}
+
+// A function that gets hot is translated once more, by a thread that is started for this. The
+// system calls for that may fail. That is not the business of the code that runs.
+TEST(NativeCallsGuest, ErrnoWhenHot) {
+  EXPECT_SUCCESS([] {
+    InitBerberis();
+    // Without this call the optimizer cannot start.
+    sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_process_vm_readv, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    const sock_fprog program{std::size(filter), filter};
+    REQUIRE(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
+    REQUIRE(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0);
+    SetExecutable(kAdd);
+    for (uint64_t i = 0; i < 20000; i++) {
+      errno = ENOTTY;
+      const uint64_t sum = InGot<AddFunc>(kAdd)(i, 1);
+      const int error = errno;
+      REQUIRE(sum == i + 1);
+      REQUIRE(error == ENOTTY);
+    }
     _exit(0);
   });
 }
@@ -1269,6 +1299,9 @@ void WatchRedirects(const ExpectedFault& expected_fault) {
   struct sigaction action = g_next_action;
   action.sa_sigaction = WatchRedirect;
   REQUIRE(sigaction(SIGSEGV, &action, nullptr) == 0);
+  // Some of these processes crash. A core dump with all the address space that is reserved takes
+  // half a minute.
+  REQUIRE(prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0);
 }
 
 TEST(NativeCallsGuest, EachCallIsTakenOverOnce) {

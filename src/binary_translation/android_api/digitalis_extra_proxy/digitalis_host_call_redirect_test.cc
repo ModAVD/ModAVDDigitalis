@@ -22,6 +22,7 @@
 #include <elf.h>
 #include <link.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -208,6 +209,7 @@ TEST(DigitalisHostCallRedirect, OtherGuestFunctionsCannotCallHostFunctions) {
     REQUIRE(by_address() == 42);  // Remembers the function.
     REQUIRE(g_num_host_calls == 2);
     fprintf(stderr, "now by the guest\n");
+    REQUIRE(prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0);  // A core dump takes minutes.
     GuestCall().RunVoid(ToGuestAddr(code));
     _exit(0);
   };
