@@ -984,8 +984,7 @@ The aggregate reconciles three disjoint sets: measured (including exact
 known-wrong observations), pending/failed, and explicitly excluded. Their
 union must equal the supported syscall parents, declared subitems and
 program features. `not-yet-tested.txt` lists pending entries, and
-`pending-forms.tsv` states the exact forms still outstanding for the retained
-umbrella rows. `out-of-scope.tsv` documents inapplicable entries, not passes.
+`pending-forms.tsv` states the exact forms behind the retained umbrella rows. `out-of-scope.tsv` documents inapplicable entries, not passes.
 The ownership fixture starts at the invocation's effective group. With a
 distinct supplementary group, the fd call changes the ordinary owned
 file to that group and the pathname call restores the original group;
@@ -1042,3 +1041,94 @@ has to refuse that receipt.
   or with another pointer. The guest declares no pointer signatures, so its
   result is only written down: `pac/altered-signature-refused` is in
   `out-of-scope.tsv` and does not count as measured.
+
+## The rest of the list
+
+With this batch every entry of `not-yet-tested.txt` has a test, and the entries
+that cannot have one are in `out-of-scope.tsv` with the reason.
+
+### Candidates
+
+`candidates.txt` names the pending entries that have a test which no run of the
+full CI has measured yet. The summary recomputes them from the receipts of the
+run at hand, like everything else, and lists what it measured under "Candidates
+measured in this run". Only then take them out of `candidates.txt`,
+`not-yet-tested.txt` and `pending-forms.tsv`, in one change. A candidate that was
+measured and still waits is no error. A pending entry with a test that is not a
+candidate is one, and so is a candidate without a test. A wrong value fails the
+run in either case.
+
+### Cases
+
+The `last-*` cases are in the `last_*_cases.h` files. They follow S2: physical ARM
+is the reference, and it runs each case once more with one wrong input, which the
+comparison has to refuse (`d13_negative.py`). `last_fixture.py` prepares files, and
+values that differ from machine to machine: whether the machine has a clock that
+can wake it, what the file system says to an unaligned `O_DIRECT` request, limits,
+swap and processors.
+
+| File | Subject |
+|---|---|
+| `last_file_cases.h` | Paths, permissions, names, extended attributes, open flags, the names that the translator treats in a special way |
+| `last_io_cases.h` | Positioned and vectored I/O, file ranges, pipes, epoll, readiness, inotify, descriptor limits, `fcntl` |
+| `last_socket_cases.h` | UDP, TCP, datagram and stream pairs, all on this machine |
+| `last_process_cases.h` | `clone` flags and errors, own children and their memory, descriptors, limits and registers, orphans, accounting |
+| `last_query_cases.h` | Identity, limits, scheduling, clocks and timers, `seccomp` queries |
+| `last_signal_cases.h` | Actions, restorers, the signal frame, queues, the alternate stack |
+| `last_memory_cases.h` | `brk`, advice, locking, mapping forms and errors, the addresses that the translator keeps, executable pages, `/proc/self/maps`, code patched while it runs, `execve` with linker variables |
+
+A bad pointer that ends the process has a case of its own with a single record, so
+that the exact end can be registered. Nothing is judged by how long it took. Waits
+end with an event and have a limit, and times are only compared with "not before".
+
+- `kill(-1, 0)` asks for permission only. A real signal to every process of the
+  user would end the CI runner, and a PID namespace needs privileges.
+- `clock_gettime` with a descriptor as the clock is measured with a file that is no
+  clock. A right answer needs a hardware clock in `/dev`, which apps cannot open.
+- `getresuid` and `getresgid` are measured with one bad pointer of the three. Three
+  different IDs need `CAP_SETUID`.
+- `mlockall` is measured for one page mapped after the call, not for everything
+  that is mapped already: that would be the whole translator.
+- `last-patch-while-running` changes one instruction between `nop` and `b` while
+  another thread runs it. Arm allows that for these two. Every call has to give the
+  old or the new value, and after both threads have met only the new one.
+
+The known errors of these cases are in `known-failures.txt`, with the run that
+measured them. They came from trial runs on a fork with the component of the base
+commit, not from a full CI run, and were the same in every repeated run. `last-exec-environment` needs the test runner that is
+built from `binfmt-runner-main.cc` of the same commit.
+
+### Tests outside this suite
+
+`elsewhere.tsv` names entries that another test establishes, with the assertion that
+does it. `elsewhere.py` checks in every run that the assertion is still in that test.
+For a unit test of the translator it reads the report of the component job of the
+same run. For an Android item it wants the item in `tests/android/checked.txt`; the
+Android summary measures each of those again in the same run, and `all-checks` needs
+both. An entry that is a whole upstream file needs every test in it.
+
+### Whole programs
+
+`programs-whole-build` compiles static ARM64 programs with the NDK, and
+`programs-whole` runs them on physical ARM and in the three modes. The summary judges
+what they left behind (`upstream_programs.py`).
+
+- Upstream's `ndk_program_tests_static` with the files that `Android.bp` names,
+  plus `file_test.cc` and `futex_test.cc`, which it builds for 32-bit ARM only. Two
+  functions of bionic that `futex_test.cc` calls exist on 32-bit ARM only;
+  `upstream_support.cc` has them. Each test has a process of its own. Four files are
+  measured on Android instead, see `elsewhere.tsv`. Left out are the tests of
+  `tests/android/upstream/deferred.tsv` and `File.Getdents` and `File.FdPrintf`,
+  which are about 32-bit system calls and symbols.
+- Upstream's `inline_asm_tests`, 860 tests with their own expected values.
+- CoreMark, unchanged, from https://github.com/eembc/coremark at the commit in
+  `build-upstream.sh` (Apache-2.0, with its own terms for published scores). Its four
+  documented checksums have to be right and the final one has to be the one of the ARM
+  run. No score is read or published.
+- `zlib_filter.c` with the NDK's zlib. Python's zlib reads what the guest compressed
+  at three levels and writes what it decompresses, and compares both checksums.
+
+Each kind has a control that has to be refused: a changed byte in a test, other seeds
+for CoreMark, a changed byte in the compressed data. `upstream-known.tsv` holds exact
+results: where a test expects something else than physical ARM does, and where the
+translator differs from ARM.

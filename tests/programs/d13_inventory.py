@@ -31,11 +31,25 @@ def partition(inventory, measured, pending, excluded):
     return errors
 
 
-def reconciled(excluded_path, forms_path, inventory, measured, pending):
+def candidate_errors(candidates, pending, scheduled):
+    """A candidate has a test and stays pending until a run has measured it."""
+    errors = []
+    if candidates - pending:
+        errors.append(f"Candidates that are not pending: {sorted(candidates - pending)}")
+    if candidates - scheduled:
+        errors.append(f"Candidates without any test: {sorted(candidates - scheduled)}")
+    if (pending & scheduled) - candidates:
+        errors.append(f"Pending items with a test that are not candidates: {sorted((pending & scheduled) - candidates)}")
+    return errors
+
+
+def reconciled(excluded_path, forms_path, inventory, measured, pending, ready=frozenset()):
+    """ready: candidates that this run has measured. They are still in the pending list."""
     excluded = reasons(excluded_path)
     forms = reasons(forms_path)
+    listed, pending = set(pending), set(pending) - set(ready)
     errors = partition(inventory, measured, pending, excluded)
-    expected_forms = {x for x in pending if x.endswith("/other-forms-and-errors")}
+    expected_forms = {x for x in listed if x.endswith("/other-forms-and-errors")}
     if set(forms) != expected_forms:
         errors.append(f"Generic pending scope differs: missing {sorted(expected_forms - forms.keys())}, "
                       f"stale {sorted(forms.keys() - expected_forms)}")
