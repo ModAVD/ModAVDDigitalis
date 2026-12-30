@@ -283,6 +283,28 @@ TEST_F(Arm64BadPointerTest, TimerCreate) {
   EXPECT_EQ(Call(kGuestTimerCreate, CLOCK_MONOTONIC, last, end()), -EFAULT);
 }
 
+// No call here makes a process: the only arguments that can be read have an unknown flag.
+TEST_F(Arm64BadPointerTest, Clone3) {
+  constexpr uint64_t kGuestClone3 = 435;
+  constexpr size_t kArgsSize = 88;
+  constexpr uint64_t kUnknownFlag = uint64_t{1} << 40;
+  char* const last = end() - kArgsSize;
+  memcpy(last, &kUnknownFlag, sizeof(kUnknownFlag));
+  EXPECT_EQ(Call(kGuestClone3, last, kArgsSize), -EINVAL);
+  EXPECT_EQ(Call(kGuestClone3, last + 1, kArgsSize), -EFAULT);
+  EXPECT_EQ(Call(kGuestClone3, end(), kArgsSize), -EFAULT);
+  EXPECT_EQ(Call(kGuestClone3, nullptr, kArgsSize), -EFAULT);
+  EXPECT_EQ(Call(kGuestClone3, reinterpret_cast<char*>(1), kArgsSize), -EFAULT);
+
+  // What a later version has added has to be zero, and there is at most a page of it.
+  EXPECT_EQ(Call(kGuestClone3, last, kArgsSize + 8), -EFAULT);
+  memcpy(last - 8, &kUnknownFlag, sizeof(kUnknownFlag));
+  EXPECT_EQ(Call(kGuestClone3, last - 8, kArgsSize + 8), -EINVAL);
+  end()[-1] = 1;
+  EXPECT_EQ(Call(kGuestClone3, last - 8, kArgsSize + 8), -E2BIG);
+  EXPECT_EQ(Call(kGuestClone3, last, 4097), -E2BIG);
+}
+
 TEST_F(Arm64FileLookupTest, PathAndDirectoryFdLookupsStayFresh) {
   for (bool emulate : {false, true}) {
     *GetMainExecutableRealPathPointer() = emulate ? regular_.c_str() : nullptr;

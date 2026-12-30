@@ -200,6 +200,15 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
     return -1;
   }
 
+  // region digitalis
+  // Like copy_clone_args_from_user in Linux.
+  constexpr size_t kMaxArgsSize = 4096;
+  if (guest_args_size > kMaxArgsSize) {
+    errno = E2BIG;
+    return -1;
+  }
+  // endregion
+
   Guest_clone_args local_args = {};
   size_t copy_size = std::min(guest_args_size, sizeof(Guest_clone_args));
 
@@ -210,7 +219,14 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
 
   // Copy to ensure that when copy_size is less than sizeof(Guest_clone_args)
   // the rest of the struct is zero-initialized.
-  memcpy(&local_args, std::bit_cast<void*>(guest_args_addr), copy_size);
+  // region digitalis
+  // memcpy(&local_args, std::bit_cast<void*>(guest_args_addr), copy_size);
+  char guest_args[kMaxArgsSize];
+  if (!CopyFromUser(guest_args, std::bit_cast<const void*>(guest_args_addr), guest_args_size)) {
+    return -1;
+  }
+  memcpy(&local_args, guest_args, copy_size);
+  // endregion
 
   // If guest_args_size is larger than the size we know about, we must verify
   // that all additional bytes are zero, following the extensible system call
@@ -218,8 +234,11 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
   // If any extra byte is non-zero, it means the guest is trying to use a newer
   // feature that we don't support, so we must fail with E2BIG.
   if (guest_args_size > sizeof(Guest_clone_args)) {
-    const char* extra_bytes =
-        std::bit_cast<const char*>(guest_args_addr) + sizeof(Guest_clone_args);
+    // region digitalis
+    // const char* extra_bytes =
+    //     std::bit_cast<const char*>(guest_args_addr) + sizeof(Guest_clone_args);
+    const char* extra_bytes = guest_args + sizeof(Guest_clone_args);
+    // endregion
     size_t extra_size = guest_args_size - sizeof(Guest_clone_args);
     for (size_t i = 0; i < extra_size; ++i) {
       if (extra_bytes[i] != 0) {
