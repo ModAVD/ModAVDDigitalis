@@ -9,6 +9,15 @@ the Digitalis jobs consume. Native and QEMU compare bit-for-bit when both
 succeed. A native SIGILL is eligible for QEMU fallback; other native failures
 are not silently accepted.
 
+## How CI runs the categories
+
+`shard.py` divides the categories of `descriptors.py` among 4 ARM jobs (native records) and 8 x86-64 jobs (QEMU, then
+all three modes) and runs those of one job one after another, each in a new directory. A failed category does not stop
+the others; the table in the job summary shows which category and stage failed, and the log has a group for every
+command. A new category is included without a CI edit. The artifact `insn-answers-<job>` contains
+`insn-answers-<category>/answers.tar.gz` for every category of that job, `insn-results-<job>` the results by category
+and mode.
+
 ## The Arm machines
 
 GitHub gives every `ubuntu-24.04-arm` job one of several machines, so the shards of one
@@ -361,7 +370,7 @@ ABI discrepancy. See `pending-signal-abi.tsv` for that distinction.
 ## Memory batches
 
 `memory.py` selects individual corpus encodings, not only mnemonics. The
-registry in `descriptors.py` owns the native, QEMU, and three-mode CI matrix.
+registry in `descriptors.py` owns the categories of the native, QEMU, and three-mode CI jobs.
 The guarded data area straddles a 64 KiB boundary (also a boundary on 4 or 16 KiB Linux pages). Cases vary effective
 offsets across byte, 16-byte and page boundaries, preserve base/SP and
 writeback, and seed extended W/X indices (including conflicting high W/X halves).
