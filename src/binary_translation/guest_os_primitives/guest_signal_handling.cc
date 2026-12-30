@@ -136,16 +136,21 @@ std::mutex* GetSignalActionsGuardMutex() {
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 void HandleHostSignal(int sig, siginfo_t* info, void* context);
 
+// In an app some signals, SIGSEGV for one, belong to ART's libsigchain, which passes them on to
+// the app's action. Its sigaction() shows the app's action, only the kernel knows who gets the
+// signal.
+bool BelongsToLibsigchain(int signal) {
+  uintptr_t kernel_action[4]{};  // The handler comes first, the mask has 8 bytes.
+  return syscall(SYS_rt_sigaction, signal, nullptr, kernel_action, _NSIG / 8) == 0 &&
+         kernel_action[0] != reinterpret_cast<uintptr_t>(&HandleHostSignal);
+}
+
 // The kernel resets a one-shot action on signal entry, together with choosing it. Only the handler
 // changes, the flags and the mask stay. Call with the lock of the actions.
 bool ResetHandler(GuestSignalAction& entry, int signal) {
-  // In an app some signals, SIGSEGV for one, belong to ART's libsigchain, which passes them on to
-  // the app's action and ignores SA_RESETHAND. So on a device such a handler stays, and here it
-  // has to stay as well: libsigchain would call the null handler. Its sigaction() shows the app's
-  // action, only the kernel knows who gets the signal.
-  uintptr_t kernel_action[4]{};  // The handler comes first, the mask has 8 bytes.
-  if (syscall(SYS_rt_sigaction, signal, nullptr, kernel_action, _NSIG / 8) == 0 &&
-      kernel_action[0] != reinterpret_cast<uintptr_t>(&HandleHostSignal)) {
+  // libsigchain ignores SA_RESETHAND. So on a device such a handler stays, and here it has to stay
+  // as well: libsigchain would call the null handler.
+  if (BelongsToLibsigchain(signal)) {
     return true;
   }
   Guest_sigaction reset = *entry.TryGetGuestAction();
@@ -910,6 +915,27 @@ void UnlockSignalActionsAfterFork() {
 }
 
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+void ClearGuestSignalHandlers(GuestThread* thread) {
+  // A signal that is handled right here would lock the mutex again.
+  ScopedSignalBlocker signal_blocker;
+  std::lock_guard<std::mutex> lock(*GetSignalActionsGuardMutex());
+  for (int signal = 1; signal <= Guest__KERNEL__NSIG; signal++) {
+    GuestSignalAction& entry = thread->GetSignalActionsTable()->at(signal - 1);
+    const Guest_sigaction* sa = entry.TryGetGuestAction();
+    // The stub stands for the default action already. libsigchain has its own idea of the actions,
+    // which a child that shares the memory must not change: there the handler stays.
+    if (sa == nullptr || sa->guest_sa_sigaction == kFatalGuestHandlerStub ||
+        BelongsToLibsigchain(signal)) {
+      continue;
+    }
+    const Guest_sigaction default_action{};
+    int error;
+    if (!entry.Change(signal, &default_action, HandleHostSignal, nullptr, &error)) {
+      TRACE("Clearing the handler of signal %d failed with error=%d", signal, error);
+    }
+  }
+}
+
 namespace {
 
 // Fault handler for FaultyLoad/FaultyStore recovery.

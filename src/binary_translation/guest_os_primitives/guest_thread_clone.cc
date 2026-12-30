@@ -31,6 +31,9 @@
 #include <cstring>  // strerror
 
 #include "berberis/base/checks.h"
+// region digitalis
+#include "berberis/base/copy_user.h"
+// endregion
 #include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
@@ -70,6 +73,7 @@ struct GuestThreadCloneInfo {
   HostSigset mask;
   sem_t sem;
   // region digitalis
+  bool clear_signal_handlers;
 #if defined(__GLIBC__)
   int flags;
   GuestAddr parent_tid;
@@ -225,6 +229,14 @@ int RunClonedGuestThread(void* arg) {
   // ExecuteGuest requires pending signals enabled.
   ScopedPendingSignalsEnabler scoped_pending_signals_enabler(thread);
 
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  if (info->clear_signal_handlers) {
+    ClearGuestSignalHandlers(thread);
+  }
+#endif
+  // endregion
+
   // Host signals are blocked in parent before the clone,
   // and remain blocked in child until this point.
   RTSigprocmaskSyscallOrDie(SIG_SETMASK, &info->mask, nullptr);
@@ -257,11 +269,12 @@ void* RunClonedGuestThreadOnPthread(void* arg) {
   GuestThreadCloneInfo* info = static_cast<GuestThreadCloneInfo*>(arg);
   pid_t tid = GettidSyscall();
   info->tid = tid;
+  // The kernel does not mind if it cannot store them (put_user in kernel_clone and schedule_tail).
   if (info->flags & CLONE_PARENT_SETTID) {
-    *ToHostAddr<pid_t>(info->parent_tid) = tid;
+    CopyToUser(ToHostAddr<void>(info->parent_tid), &tid, sizeof(tid));
   }
   if (info->flags & CLONE_CHILD_SETTID) {
-    *ToHostAddr<pid_t>(info->child_tid) = tid;
+    CopyToUser(ToHostAddr<void>(info->child_tid), &tid, sizeof(tid));
   }
   if (info->flags & CLONE_CHILD_CLEARTID) {
     // The kernel clears and futex-wakes the guest's word at thread exit. glibc then never sees
@@ -283,7 +296,8 @@ pid_t CloneGuestThread(GuestThread* thread,
                        GuestAddr parent_tid,
                        GuestAddr new_tls,
                        GuestAddr child_tid,
-                       ForkFileLocks files) {
+                       ForkFileLocks files,
+                       [[maybe_unused]] bool clear_signal_handlers) {
   ThreadState& thread_state = *thread->state();
   if (!(flags & CLONE_VM)) {
     // Memory is *not* shared with the child.
@@ -308,6 +322,13 @@ pid_t CloneGuestThread(GuestThread* thread,
     if (pid == 0) {
       // Child, reset thread table.
       ResetCurrentGuestThreadAfterFork(thread);
+      // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+      if (clear_signal_handlers) {
+        ClearGuestSignalHandlers(thread);
+      }
+#endif
+      // endregion
       if (guest_stack_top) {
         SetStackRegister(GetCPUState(thread_state), guest_stack_top);
         // TODO(b/280551726): Reset stack attributes?
@@ -324,12 +345,33 @@ pid_t CloneGuestThread(GuestThread* thread,
   // cannot use host local variables. For now, use clone function to pass parameters to the child.
   // The child needs new instance of guest thread object.
 
+  // region digitalis
+  // Not all threads below are made by the kernel's clone with these flags.
+  if ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND)) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (guest_stack_top == kNullGuestAddr && !(flags & CLONE_VFORK)) {
+    // Linux lets both run on one stack.
+    TRACE("CLONE_VM with NULL guest stack and not in CLONE_VFORK mode, returning EINVAL");
+    errno = EINVAL;
+    return -1;
+  }
+  // endregion
+
   GuestThreadCloneInfo info;
 
   info.thread = GuestThread::CreateClone(thread, (flags & CLONE_SIGHAND) != 0);
   if (info.thread == nullptr) {
-    return EAGAIN;
+    // region digitalis
+    // return EAGAIN;
+    errno = EAGAIN;
+    return -1;
+    // endregion
   }
+  // region digitalis
+  info.clear_signal_handlers = clear_signal_handlers;
+  // endregion
 
   ThreadState& clone_thread_state = *info.thread->state();
 
@@ -345,12 +387,17 @@ pid_t CloneGuestThread(GuestThread* thread,
 
   if (guest_stack_top != kNullGuestAddr) {
     SetStackRegister(GetCPUState(clone_thread_state), guest_stack_top);
-    SetLinkRegister(clone_cpu, kNullGuestAddr);
+    // region digitalis
+    // Linux changes only the stack pointer, the return value and the TLS (copy_thread).
+    // SetLinkRegister(clone_cpu, kNullGuestAddr);
+    // endregion
   } else {
-    if (!(flags & CLONE_VFORK)) {
-      TRACE("CLONE_VM with NULL guest stack and not in CLONE_VFORK mode, returning EINVAL");
-      return EINVAL;
-    }
+    // region digitalis
+    // if (!(flags & CLONE_VFORK)) {
+    //   TRACE("CLONE_VM with NULL guest stack and not in CLONE_VFORK mode, returning EINVAL");
+    //   return EINVAL;
+    // }
+    // endregion
     // See b/323981318 and b/156400255.
     TRACE("CLONE_VFORK with CLONE_VM and NULL guest stack, will share guest stack with parent");
     // GuestThread::CreateClone has already copied stack and link pointers to new thread.

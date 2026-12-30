@@ -66,7 +66,8 @@ long CloneCurrentGuestThread(int flags,
                              GuestAddr guest_stack_top,
                              GuestAddr parent_tid,
                              GuestAddr new_tls,
-                             GuestAddr child_tid) {
+                             GuestAddr child_tid,
+                             bool clear_signal_handlers = false) {
   return CloneGuestThread(
       GetCurrentGuestThread(),
       flags,
@@ -74,7 +75,8 @@ long CloneCurrentGuestThread(int flags,
       parent_tid,
       new_tls,
       child_tid,
-      {LockEmulatedFileDescriptorsForFork, UnlockEmulatedFileDescriptorsAfterFork});
+      {LockEmulatedFileDescriptorsForFork, UnlockEmulatedFileDescriptorsAfterFork},
+      clear_signal_handlers);
 }
 // endregion
 
@@ -213,8 +215,25 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
     }
   }
 
+  // region digitalis
+  // The upper half has the flags that only clone3 knows. Not all headers have them.
+  constexpr uint64_t kCloneClearSighand = uint64_t{1} << 32;  // CLONE_CLEAR_SIGHAND
+  constexpr uint64_t kCloneIntoCgroup = uint64_t{1} << 33;    // CLONE_INTO_CGROUP
+  const bool clear_signal_handlers = (local_args.flags & kCloneClearSighand) != 0;
+  // Like clone3_args_valid in Linux.
+  if ((local_args.flags & ~(uint64_t{0xffff'ffff} | kCloneClearSighand | kCloneIntoCgroup)) != 0 ||
+      (clear_signal_handlers && (local_args.flags & CLONE_SIGHAND) != 0)) {
+    errno = EINVAL;
+    return -1;
+  }
+  // endregion
+
   // Check for unsupported features.
-  if (local_args.set_tid != 0 || local_args.cgroup != 0) {
+  // region digitalis
+  // if (local_args.set_tid != 0 || local_args.cgroup != 0) {
+  if (local_args.set_tid != 0 || local_args.cgroup != 0 ||
+      (local_args.flags & kCloneIntoCgroup) != 0) {
+    // endregion
     TRACE("clone3: set_tid or cgroup is not supported");
     errno = ENOSYS;
     return -1;
@@ -264,8 +283,12 @@ long RunGuestSyscall___NR_clone3(long arg_1, long arg_2) {
   //                         parent_tid_arg,
   //                         tls_arg,
   //                         child_tid_arg);
-  return CloneCurrentGuestThread(
-      legacy_flags, guest_stack_top, parent_tid_arg, tls_arg, child_tid_arg);
+  return CloneCurrentGuestThread(legacy_flags,
+                                 guest_stack_top,
+                                 parent_tid_arg,
+                                 tls_arg,
+                                 child_tid_arg,
+                                 clear_signal_handlers);
   // endregion
 }
 

@@ -55,7 +55,9 @@ pid_t CloneGuestThread(GuestThread* thread,
                        GuestAddr parent_tid,
                        GuestAddr new_tls,
                        GuestAddr child_tid,
-                       ForkFileLocks files = {});
+                       ForkFileLocks files = {},
+                       // Like CLONE_CLEAR_SIGHAND, which only clone3 can have in its flags.
+                       bool clear_signal_handlers = false);
 
 struct GuestArgumentBuffer;
 void RunGuestPthreadKeyDtor(GuestAddr pc, GuestArgumentBuffer* buf);
