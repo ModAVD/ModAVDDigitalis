@@ -1072,8 +1072,9 @@ other seven stand on `d12:ndk:D12.*` cases that were registered in
 [52688410941](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52688410941) was
 the first that could list them.
 
-Two entries came later and wait for their first measurement:
-`syscall/rt_sigaction/SA_SIGINFO-SIG_IGN` and `syscall/rt_sigaction/SIGABRT-ignored`.
+Two entries came later, `syscall/rt_sigaction/SA_SIGINFO-SIG_IGN` and
+`syscall/rt_sigaction/SIGABRT-ignored`. Run [52742310348](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52742310348)
+measured them, the second one with a known error.
 
 ### Cases
 
@@ -1114,8 +1115,8 @@ end with an event and have a limit, and times are only compared with "not before
   its flags back. The default action ends a child by that signal.
 - `last-abort-ignored` is a test ahead of its correction. A child ignores `SIGABRT`,
   sends it to itself and has to go on. The translator leaves the host's action for
-  this signal in place, so the child is expected to end by it. That value was
-  registered from the code, before any run.
+  this signal in place, so the child ends by it in every mode, as run
+  [52742310348](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52742310348) measured.
 
 The other known errors of these cases are in `known-failures.txt` with the run that
 measured them. They came from trial runs on a fork with the component of the base

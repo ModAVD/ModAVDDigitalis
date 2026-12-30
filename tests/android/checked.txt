@@ -15831,6 +15831,7 @@ proc:vulkan:vkCreateBuffer
 forward:libcamera2ndk:ACameraManager_registerExtendedAvailabilityCallback
 forward:libcamera2ndk:ACameraManager_unregisterExtendedAvailabilityCallback
 forward:libcamera2ndk:ACameraManager_openSharedCamera
+d12:ndk:D12.AbortHandler
 d12:ndk:D12.CloseTwice
 d12:ndk:D12.CpuinfoThroughOtherNames
 d12:ndk:D12.FrameWalk

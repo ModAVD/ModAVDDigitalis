@@ -1,4 +1,2 @@
 # Pending items that have a test. They leave this list, not-yet-tested.txt and pending-forms.tsv together,
 # once the summary of a CI run lists them as measured.
-syscall/rt_sigaction/SA_SIGINFO-SIG_IGN
-syscall/rt_sigaction/SIGABRT-ignored

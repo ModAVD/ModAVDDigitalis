@@ -648,13 +648,14 @@ lookup/host identity, result, raw receipt and CI gates remain unchanged.
 
 These cases run in the jobs that were there before. Each one has to give its
 expected value or have a registered known error, so a wrong value fails its job.
-All 151 forwarding and JNI entries and all of the guest cases but
-`D12.AbortHandler`, which waits for its first run, are in `checked.txt`: they had
-their expected values in run
+All 151 forwarding and JNI entries and all of the guest cases are in
+`checked.txt`: they had their expected values in run
 [52621461148](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52621461148),
 three camera registrations only in [52638379785](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52638379785),
-after the product was corrected, and five later guest cases in
-[52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004).
+after the product was corrected, five later guest cases in
+[52676873004](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52676873004)
+and `D12.AbortHandler` in
+[52742310348](https://github.com/ModAVD/ModAVDDigitalis/actions/runs/52742310348).
 The summary computes them again from the raw output of every run, and a missing
 or different one fails it.
 
@@ -704,9 +705,9 @@ not fail any more or does not finish is an error. A known error stays in
 the receipts.
 
 中文：D12 的用例都放在原有作业里，值不对就会让所在作业失败。转发、JNI 的 151 条和客体用例
-都已登记为已测（只有 `D12.AbortHandler` 还等首轮实测），每次运行都从原始输出重算，缺一条或不一致就失败。
+都已登记为已测，每次运行都从原始输出重算，缺一条或不一致就失败。
 客体用例用自己的名字（`d12:app:*`、`d12:program:*`、`d12:ndk:*`）作条目，读回像素沿用
-`gfx:gles-readback`，场景因此多 58 条（其中 5 条后加的客体用例在运行 52676873004 量过后登记，`D12.AbortHandler` 待测）；另有 25 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`，`__get_thread_stack_top` 靠的是 `D12.FrameWalk`。相机的两条扩展注册
+`gfx:gles-readback`，场景因此多 58 条（其中 5 条后加的客体用例在运行 52676873004 量过后登记，`D12.AbortHandler` 在运行 52742310348 量过）；另有 25 个 libc 函数由 `d12:ndk:D12.*` 用例推出，见 `derived.tsv`，`__get_thread_stack_top` 靠的是 `D12.FrameWalk`。相机的两条扩展注册
 和 `ACameraManager_openSharedCamera` 首轮量到产品错，修好后在运行 52638379785 量过。
 `d12-known-wrong.json` 登记已知错，格式和 C10 的一样，现在是空的，只按 CI 实测
 登记：现象变了、没了、修好了或没跑完，都算失败。登记过的仍留在待测名单。
