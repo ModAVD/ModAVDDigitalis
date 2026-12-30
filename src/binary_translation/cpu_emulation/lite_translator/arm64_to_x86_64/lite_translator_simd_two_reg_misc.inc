@@ -622,6 +622,13 @@
         // Apply: lanes where src==INT_MIN flip from 0x80..0 (INT_MIN) to
         // 0x7F..F (INT_MAX); other lanes XOR with 0 (no-op).
         as_.Pxor(xres, xtmp);
+        // The existing mask is also the exact QC condition; ignore inactive bytes.
+        as_.Pmovmskb(gp_min, xtmp);
+        as_.Testl(gp_min, args.q ? int32_t{0xffff} : int32_t{0x00ff});
+        auto* exact = as_.MakeLabel();
+        as_.Jcc(Assembler::Condition::kZero, *exact);
+        SetFpsrQc();
+        as_.Bind(exact);
         if (!args.q) MaskLow64(xres);
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xres);
         return;

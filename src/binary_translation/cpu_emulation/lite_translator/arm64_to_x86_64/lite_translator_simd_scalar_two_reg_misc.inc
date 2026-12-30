@@ -374,6 +374,11 @@
         as_.Cmpq(src, int_min_reg);
         as_.Movq(int_max_reg, int_max);  // Movq imm does not touch EFLAGS.
         as_.Cmovq(Assembler::Condition::kZero, result, int_max_reg);
+        // Reuse the original equality flags, preserved by MOV and CMOV.
+        auto* exact = as_.MakeLabel();
+        as_.Jcc(Assembler::Condition::kNotZero, *exact);
+        SetFpsrQc();
+        as_.Bind(exact);
         // Zero Vd, then store result at lane 0 at the right width.
         as_.Pxor(xzero, xzero);
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xzero);

@@ -12856,6 +12856,23 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
           break;
       }
       GenRaw<x86_64::PxorXRegXReg>(xres.machine_reg(), xmin.machine_reg());
+      // Reuse the saturation mask. Byte/halfword lanes need dword equality
+      // against zero so saturation in any lane of an active dword is seen.
+      const bool mask_is_exact = args.size < 0b10;
+      if (mask_is_exact) {
+        GenRaw<x86_64::PxorXRegXReg>(xn.machine_reg(), xn.machine_reg());
+        GenRaw<x86_64::PcmpeqdXRegXReg>(xmin.machine_reg(), xn.machine_reg());
+      }
+      const int32_t active = args.q ? 0b1111 : 0b0011;
+      Register qc_mask = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(xmin.machine_reg()));
+      if (!args.q) {
+        qc_mask = std::get<0>(GenInPlace<x86_64::AndlRegImm>(qc_mask, active));
+      }
+      if (mask_is_exact) {
+        EmitOrFpsrQc(std::get<0>(GenInPlace<x86_64::SublRegImm>(qc_mask, active)));
+      } else {
+        EmitOrFpsrQc(std::get<0>(GenInPlace<x86_64::AddlRegImm>(qc_mask, int32_t{(1 << 27) - 1})));
+      }
       // Q=0 zeroes Vd[127:64] via SetVRegFull's D-form merge.
       SetVRegFull(args.rd, xres, args.q);
       return;
@@ -13134,6 +13151,9 @@ void HeavyOptimizerFrontend::AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScala
         break;
     }
     GenRaw<x86_64::PxorXRegXReg>(xres.machine_reg(), xtmp.machine_reg());
+    // The scrubbed scalar saturation mask has bit 0 set iff lane 0 saturated.
+    Register qc = std::get<0>(Gen<x86_64::MovdRegXReg>(xtmp.machine_reg()));
+    EmitOrFpsrQc(std::get<0>(GenInPlace<x86_64::ShllRegImm>(qc, int8_t{27})));
     SetVRegFull(args.rd, xres, /*q=*/false);
     return;
   }
